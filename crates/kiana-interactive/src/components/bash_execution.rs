@@ -18,7 +18,7 @@
 //! 上下文）命令时，用本组件在会话流里就地展示这次执行。组件只负责**渲染与状态展示**：
 //! 命令由 `kiana-session` / `kiana-tools` 执行，宿主在流式回调里调用
 //! [`BashExecutionComponent::append_output`] 推入 chunk，结束后调用
-//! [`BashExecutionComponent::set_complete`] 或 [`BashExecutionComponent::set_executor_error`] 收尾。实时执行的调用方见
+//! [`BashExecutionComponent::set_complete`] 或 `set_executor_error` 收尾。实时执行的调用方见
 //! [`crate::interactive_mode::commands::bash_compact`]；历史消息重放的调用方见
 //! [`crate::interactive_mode::render`]。
 //!
@@ -56,7 +56,6 @@
 //!   渲染时的截断结果。
 
 use kiana_core::ansi::strip_ansi;
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationOptions, TruncationResult, truncate_tail,
 };
@@ -65,9 +64,10 @@ use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::StyleFn;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::text::visible_width;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Container, Timer};
-use kiana_ui_kit::visual_truncate::{Keep, truncate_to_visual_lines};
-use kiana_ui_kit::{DynamicBorder, key_hint, key_text};
+use kiana_tui::ui_kit::visual_truncate::{Keep, truncate_to_visual_lines};
+use kiana_tui::ui_kit::{DynamicBorder, key_hint, key_text};
 
 use crate::display_text::escape_display_text;
 
@@ -85,13 +85,13 @@ enum BashStatus {
 }
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn executor_error_sanitizes_multiline_reason_and_wraps_at_render_width() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let mut component = BashExecutionComponent::new("echo test", None, false, 1);
         component.append_output("partial output");
         component

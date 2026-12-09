@@ -81,7 +81,6 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use kiana_config::keybindings::{AppKeybinding, KeybindingsManager};
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::components::editor::{
     Editor, EditorImageAttachment, EditorImageSubmitCallback, EditorOptions, EditorTheme,
     EditorTui, PasteCollapseConfig, PasteStore,
@@ -90,6 +89,7 @@ use kiana_tui::editor_component::{
     AutocompleteProviderObject, EditorBorderColor, EditorComponent, EditorTextCallback,
 };
 use kiana_tui::text::{truncate_to_width, visible_width};
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::{Component, Focusable, TuiMouseEvent, TuiMouseEventResult};
 
 use super::status_indicator::StatusIndicator;
@@ -764,7 +764,7 @@ impl CustomEditor {
             lines[0].push_str(&(self.editor.border_color)(&scroll));
         }
 
-        let theme = kiana_theme::theme::current_theme();
+        let theme = kiana_tui::theme::theme::current_theme();
         if bottom == 2 && autocomplete_rows == 0 && self.editor.get_text().is_empty() {
             // Keep the editor's hardware and software cursor markers at the actual insertion point.
             let cursor = lines[1].trim_end_matches(' ');

@@ -1,40 +1,19 @@
-//! cron scheduler 与 `AgentSession` 的接线层。
+//! Dispatches due jobs through the managed script and isolated turn boundaries.
 //!
-//! [`CronScheduler`] 只负责“何时该派发”，不持有会话；本模块把
-//! [`DispatchRequest`] 变成一次可执行的 turn 请求：
-//!
-//! 1. `SessionJobDispatcher` 校验 job，解析受管脚本并在 `job.workdir` 下执行；
-//! 2. 通过 [`CronTurnRunner`] 交给宿主（通常是 LocalSet 上持有 `AgentSession` 的
-//!    任务）执行 prompt；
-//! 3. [`run_cron_loop`] 提供“启动先 tick 一次、之后每 30s tick”的循环。
-//!
-//! # 为什么用 trait/通道而不是直接持有 `AgentSession`
-//!
-//! `AgentSession` 是 `!Send`（扩展运行时基于线程本地的 rquickjs），而
-//! [`JobDispatcher`] 要求 `Send + Sync`（scheduler 的 tick future 会跨进 tokio
-//! 任务）。因此生产用法是：
-//!
-//! ```text
-//! let (runner, mut receiver) = cron::runner::cron_turn_channel();
-//! // LocalSet 上的宿主任务：
-//! tokio::task::spawn_local(async move {
-//!     while let Some(request) = receiver.recv().await {
-//!         let result = run_cron_turn(&session, request).await;
-//!         // request.reply 由 ChannelTurnRunner 内部持有；见 cron_turn_channel。
-//!     }
-//! });
-//! let dispatcher = SessionJobDispatcher::new(Arc::new(runner), Some(script_dir));
-//! ```
-//!
-//! `run_cron_turn` 的宿主实现需要应用 `skills`/`model`/`context_from`（这些不是
-//! [`PromptOptions`](kiana_session::agent_session::PromptOptions) 的字段）：
-//! 先切换模型、激活技能/加载上下文摘要，再 `prompt(request.prompt, ...)`。
+//! The scheduler is Send + Sync. Agent sessions run on a LocalSet, and the
+//! channel transfers only job input and a completion result between them.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
+use kiana_policy::PermissionMode;
+use kiana_sandbox::SandboxManager;
+use kiana_session::agent_session::sandbox_config::{
+    SandboxResolveInputs, SandboxResolveSource, resolve_sandbox,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::scheduler::{CronConfig, CronScheduler, DispatchRequest, JobDispatcher, TickReport};
@@ -110,21 +89,12 @@ pub fn cron_turn_channel() -> (Arc<ChannelTurnRunner>, mpsc::Receiver<CronTurnEn
     (Arc::new(ChannelTurnRunner::new(sender)), receiver)
 }
 
-/// LocalSet 上的生产 worker：串行执行 cron turn。
-///
-/// `AgentSession` 是 `!Send`，因此只能在持有会话的 `LocalSet` 上运行；`ChannelTurnRunner`
-/// 的 async trait 把请求跨进 tokio 任务，worker 再把结果用 oneshot 回执。每个请求依次：
-///
-/// 1. 会话正在流式时拒绝（不打断用户 turn）；
-/// 2. 按 `request.model`（`provider/model` 或模型 id）切换模型；
-/// 3. 激活 `request.skills`；
-/// 4. 把 `request.context_from` 指向的会话文件内容作为 `cron.context-from` 自定义消息注入；
-/// 5. 把受管脚本输出附到 prompt，并发出一次 `prompt`。
+/// Execute each queued request with a fresh Cron session on the LocalSet.
 pub async fn run_cron_worker(
-    session: kiana_session::agent_session::AgentSession,
+    host: super::turn::CronSessionHost,
     receiver: mpsc::Receiver<CronTurnEnvelope>,
 ) {
-    run_cron_worker_with(session, receiver).await
+    run_cron_worker_with(host, receiver).await
 }
 
 /// 与 [`run_cron_worker`] 相同，但对任意 [`CronTurnHost`] 工作（测试替身）。
@@ -150,186 +120,21 @@ pub trait CronTurnHost {
     async fn execute_cron_turn(&self, request: &CronTurnRequest) -> Result<(), String>;
 }
 
-#[async_trait(?Send)]
-impl CronTurnHost for kiana_session::agent_session::AgentSession {
-    async fn execute_cron_turn(&self, request: &CronTurnRequest) -> Result<(), String> {
-        execute_cron_turn(self, request).await
-    }
-}
+pub(super) fn append_xml_data(prompt: &mut String, tag: &str, value: &str) {
+    use std::fmt::Write as _;
 
-/// 执行一次 cron turn（worker 的主体，测试可直接调用）。
-pub async fn execute_cron_turn(
-    session: &kiana_session::agent_session::AgentSession,
-    request: &CronTurnRequest,
-) -> Result<(), String> {
-    if session.is_streaming() {
-        return Err("session is busy with another run; cron turn deferred".to_string());
-    }
-    // 校验 context_from 等所有可能提前返回的输入，再修改共享会话状态。
-    for source in &request.context_from {
-        let path = Path::new(source);
-        if !path.is_file() {
-            return Err(format!(
-                "cron context_from {source:?} is not a readable session file"
-            ));
-        }
-        let entries =
-            kiana_session_core::session_manager::load_entries_from_file(&path.to_string_lossy())
-                .map_err(|error| format!("cannot read cron context {source:?}: {error}"))?;
-        let context = render_context_entries(&entries, 64 * 1024);
-        if context.is_empty() {
-            continue;
-        }
-        session
-            .send_custom_message(
-                kiana_session_core::messages::CustomMessage {
-                    role: kiana_session_core::messages::CustomRole::Custom,
-                    custom_type: "cron.context-from".to_string(),
-                    content: serde_json::Value::String(context),
-                    display: false,
-                    details: Some(serde_json::json!({ "source": source })),
-                    timestamp: now_millis() as f64,
-                },
-                Some(false),
-                None,
-            )
-            .await
-            .map_err(|error| format!("cannot inject cron context from {source:?}: {error}"))?;
-    }
-    let mut prompt = request.prompt.clone();
-    if !request.workdir.as_os_str().is_empty() {
-        prompt.push_str(&format!(
-            "\n\n<cron-workdir>\n{}\n</cron-workdir>",
-            request.workdir.display()
-        ));
-    }
-    if let Some(output) = &request.script_output
-        && !output.trim().is_empty()
-    {
-        prompt.push_str("\n\n<managed-script-output>\n");
-        prompt.push_str(output);
-        prompt.push_str("\n</managed-script-output>");
-    }
-
-    // cron 与交互式回合共享同一个 `AgentSession`（`session.clone()` 是 Arc 句柄）。
-    // 模型/技能覆盖必须在本回合结束后恢复，否则会泄漏到用户的下一次输入。
-    let previous_model = session.model();
-    let previous_thinking = session.thinking_level();
-    let previous_skills: std::collections::HashSet<String> = session
-        .active_skill_activations()
-        .into_iter()
-        .map(|activation| activation.skill_name)
-        .collect();
-    let mut activated: Vec<String> = Vec::new();
-    let mut model_changed = false;
-    let outcome = async {
-        if let Some(name) = &request.model {
-            let model = resolve_cron_model(session, name)?;
-            let same = previous_model.as_ref().is_some_and(|previous| {
-                previous.provider == model.provider && previous.id == model.id
-            });
-            if !same {
-                session
-                    .set_model(
-                        model,
-                        kiana_session::agent_session::ModelMutationOptions::default(),
-                    )
-                    .await
-                    .map_err(|error| format!("cannot switch cron model: {error}"))?;
-                model_changed = true;
-            }
-        }
-        for skill in &request.skills {
-            session
-                .activate_skill(skill)
-                .map_err(|error| format!("cannot activate cron skill {skill:?}: {error}"))?;
-            if !previous_skills.contains(skill) {
-                activated.push(skill.clone());
-            }
-        }
-        session
-            .prompt(
-                prompt,
-                kiana_session::agent_session::PromptOptions {
-                    source: Some(kiana_ext_api::events::InputSource::Extension),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|error| format!("cron turn failed: {error}"))
-    }
-    .await;
-
-    for skill in activated {
-        session.deactivate_skill(&skill);
-    }
-    if model_changed && let Some(previous) = previous_model {
-        let _ = session
-            .set_model(
-                previous,
-                kiana_session::agent_session::ModelMutationOptions::default(),
-            )
-            .await;
-        // `set_model` 会按模型重新推导 thinking；恢复会话原来的显式级别。
-        session.set_thinking_level(
-            previous_thinking,
-            kiana_session::agent_session::ModelMutationOptions::default(),
-        );
-    }
-    outcome
-}
-
-fn resolve_cron_model(
-    session: &kiana_session::agent_session::AgentSession,
-    name: &str,
-) -> Result<kiana_ai::types::Model, String> {
-    let models = session.model_runtime().get_available_snapshot();
-    models
-        .into_iter()
-        .find(|model| model.id == name || format!("{}/{}", model.provider, model.id) == name)
-        .ok_or_else(|| {
-            format!("unknown cron model {name:?}; available models: {}", {
-                session
-                    .model_runtime()
-                    .get_available_snapshot()
-                    .iter()
-                    .map(|model| format!("{}/{}", model.provider, model.id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-        })
-}
-
-fn render_context_entries(
-    entries: &[kiana_session_core::session_manager::FileEntry],
-    max_bytes: usize,
-) -> String {
-    let mut rendered = String::new();
-    // 最近 50 条，保持时间顺序；超过上限时保留最新尾部。
-    for entry in entries.iter().rev().take(50).rev() {
-        let Ok(value) = serde_json::to_value(entry) else {
-            continue;
-        };
-        rendered.push_str(&kiana_json::js_object::stringify(&value));
-        rendered.push('\n');
-        if rendered.len() > max_bytes {
-            let mut cut = max_bytes;
-            while cut > 0 && !rendered.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            rendered.truncate(cut);
-            rendered.push_str("\n[context truncated]\n");
-            break;
+    let _ = write!(prompt, "\n\n<{tag}>\n");
+    for character in value.chars() {
+        match character {
+            '&' => prompt.push_str("&amp;"),
+            '<' => prompt.push_str("&lt;"),
+            '>' => prompt.push_str("&gt;"),
+            '"' => prompt.push_str("&quot;"),
+            '\'' => prompt.push_str("&apos;"),
+            character => prompt.push(character),
         }
     }
-    rendered
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    let _ = write!(prompt, "\n</{tag}>");
 }
 
 #[async_trait]
@@ -350,6 +155,8 @@ impl CronTurnRunner for ChannelTurnRunner {
 pub struct SessionJobDispatcher {
     runner: Arc<dyn CronTurnRunner>,
     managed_script_dir: Option<PathBuf>,
+    sandbox_layers: ConfigLayers,
+    default_workdir: Option<PathBuf>,
     script_timeout_secs: u64,
     max_script_output_bytes: usize,
 }
@@ -370,9 +177,23 @@ impl SessionJobDispatcher {
         Self {
             runner,
             managed_script_dir,
+            sandbox_layers: restrict_sandbox_layers(ConfigLayers::new()),
+            default_workdir: None,
             script_timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
             max_script_output_bytes: DEFAULT_MAX_SCRIPT_OUTPUT_BYTES,
         }
+    }
+
+    /// Set the trusted settings and CLI sandbox layers for unattended runs.
+    pub(crate) fn with_sandbox_layers(mut self, layers: ConfigLayers) -> Self {
+        self.sandbox_layers = layers;
+        self
+    }
+
+    /// Use the invocation workspace when a job does not select a workdir.
+    pub(crate) fn with_default_workdir(mut self, workdir: PathBuf) -> Self {
+        self.default_workdir = Some(workdir);
+        self
     }
 
     /// 覆盖脚本超时。
@@ -395,9 +216,10 @@ impl SessionJobDispatcher {
             return Err("script is set but no managed script directory is configured".to_string());
         };
         let path = resolve_script_path(directory, script).map_err(|error| error.to_string())?;
+        let manager = resolve_cron_script_sandbox(&self.sandbox_layers, workdir)?;
         let output = run_script_with_cap(
+            &manager,
             &path,
-            workdir,
             self.script_timeout_secs,
             self.max_script_output_bytes,
         )
@@ -424,14 +246,18 @@ impl JobDispatcher for SessionJobDispatcher {
         let job = &request.job;
         job.validate(self.managed_script_dir.as_deref())
             .map_err(|error| error.to_string())?;
-        let workdir = match &job.workdir {
-            Some(workdir) => PathBuf::from(workdir),
-            None => std::env::current_dir()
+        let workdir = match (&job.workdir, &self.default_workdir) {
+            (Some(workdir), _) => PathBuf::from(workdir),
+            (None, Some(workdir)) => workdir.clone(),
+            (None, None) => std::env::current_dir()
                 .map_err(|error| format!("cannot resolve current directory: {error}"))?,
         };
+        let workdir = workdir.canonicalize().map_err(|error| {
+            format!("cannot resolve cron workdir {}: {error}", workdir.display())
+        })?;
         if !workdir.is_dir() {
             return Err(format!(
-                "cron workdir {} does not exist or is not a directory",
+                "cron workdir {} is not a directory",
                 workdir.display()
             ));
         }
@@ -482,26 +308,53 @@ where
     kept
 }
 
-/// 在 `workdir` 下执行受管脚本。
-///
-/// 沙箱语义与 `bash` 工具一致：`KIANA_SANDBOX_POLICY` 配置了策略时，脚本通过
-/// [`kiana_sandbox::SandboxManager`] 启动（bubblewrap / Landlock，失败即不执行）；
-/// 未配置沙箱时退化为宿主机 `sh`。cron 是无人值守执行，不存在交互式审批通道，
-/// 因此这里不经过权限引擎的 Ask 流程——脚本本身必须位于 0700 的受管目录
-/// （`resolve_script_path` 已拒绝绝对路径、`..` 与符号链接逃逸）。
-async fn run_script_with_cap(
-    script: &Path,
+pub(crate) fn restrict_sandbox_layers(layers: ConfigLayers) -> ConfigLayers {
+    layers.with_layer(ConfigLayer::new(
+        ConfigLayerSource::Session,
+        serde_json::json!({"sandbox": {"network": {"enabled": false}}}),
+    ))
+}
+
+fn resolve_cron_script_sandbox(
+    layers: &ConfigLayers,
     workdir: &Path,
+) -> Result<SandboxManager, String> {
+    let inputs = SandboxResolveInputs {
+        cwd: workdir.to_owned(),
+        workspace_roots: vec![workdir.to_owned()],
+        additional_roots: Vec::new(),
+        session_override: Default::default(),
+        env: Default::default(),
+        platform: kiana_session::agent_session::sandbox_config::SandboxPlatform::current(),
+        probe: Default::default(),
+    };
+    let resolution = resolve_sandbox(
+        layers,
+        PermissionMode::ReadOnly,
+        SandboxResolveSource::Host(&inputs),
+    );
+    resolution
+        .manager
+        .native_manager()
+        .map_err(|error| error.to_string())
+}
+
+/// Run a managed script under a resolved sandbox and drain both output streams within its deadline.
+async fn run_script_with_cap(
+    manager: &SandboxManager,
+    script: &Path,
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<ScriptOutput, String> {
     use tokio::time::timeout;
 
-    let mut child = spawn_managed_script(script, workdir)
-        .map_err(|error| format!("cannot start managed script: {error}"))?;
+    let mut child = ManagedScriptChild(
+        spawn_managed_script(manager, script)
+            .map_err(|error| format!("cannot start managed script: {error}"))?,
+    );
 
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    let mut stdout = child.0.stdout.take();
+    let mut stderr = child.0.stderr.take();
     // 持续排空管道（超过上限后只丢弃，不再写入 buffer），否则脚本写满 pipe 会阻塞在
     // 写端。**read 与 wait 必须在同一个 timeout 内**：脚本关闭 stdout/stderr 后继续运行
     // 时排空会立即 EOF，若 wait 在超时之外，一个静默长跑脚本会永久挂住 tick 循环。
@@ -510,14 +363,14 @@ async fn run_script_with_cap(
             drain_capped(&mut stdout, max_bytes),
             drain_capped(&mut stderr, max_bytes),
         );
-        let status = child.wait().await;
+        let status = child.0.wait().await;
         (out, err, status)
     };
     let (out, err, status) = match timeout(Duration::from_secs(timeout_secs), wait_and_read).await {
         Ok((out, err, status)) => (out, err, status),
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            child.terminate();
+            let _ = child.0.wait().await;
             return Err(format!(
                 "managed script {} timed out after {timeout_secs}s",
                 script.display()
@@ -548,36 +401,66 @@ async fn run_script_with_cap(
     })
 }
 
-/// 按 `KIANA_SANDBOX_POLICY` 启动受管脚本。
-///
-/// 与 `bash` 工具共用 [`kiana_sandbox::SandboxManager::from_env`]：策略要求沙箱时走
-/// bubblewrap/Landlock，后端不可用直接报错（脚本不执行，fail-closed）；未配置策略时
-/// 才是宿主 `sh`。
-fn spawn_managed_script(script: &Path, workdir: &Path) -> Result<tokio::process::Child, String> {
-    use kiana_sandbox::{SpawnOptions, StdioMode};
-    use std::process::Stdio;
+struct ManagedScriptChild(tokio::process::Child);
 
-    let script_arg = script.to_string_lossy().into_owned();
+impl ManagedScriptChild {
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self
+            .0
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|id| *id > 1)
+        {
+            // SAFETY: The unreaped child leads the process group created at spawn.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        let _ = self.0.start_kill();
+    }
+}
+
+impl Drop for ManagedScriptChild {
+    fn drop(&mut self) {
+        if self.0.id().is_some() {
+            self.terminate();
+        }
+    }
+}
+
+fn spawn_managed_script(
+    manager: &SandboxManager,
+    script: &Path,
+) -> Result<tokio::process::Child, String> {
+    use kiana_sandbox::{SpawnOptions, StdioMode};
+
+    if !manager.sandbox_type().is_sandboxed()
+        || !manager.policy().requires_sandbox()
+        || manager.policy().network_access()
+        || !manager.policy().writable_roots().is_empty()
+    {
+        return Err(
+            "managed Cron scripts require a read-only sandbox without network access".to_owned(),
+        );
+    }
+    let script_arg = script.to_str().ok_or("managed script path must be UTF-8")?;
+    let metadata = std::fs::symlink_metadata(script).map_err(|error| error.to_string())?;
+    super::security_fs::validate_file(&metadata)
+        .and_then(|()| super::security_fs::validate_trusted_permissions(&metadata))
+        .map_err(|error| error.to_string())?;
     let options = SpawnOptions {
-        cwd: Some(workdir.to_path_buf()),
+        cwd: Some(manager.cwd().to_owned()),
+        detached: cfg!(unix),
         stdin: StdioMode::Ignore,
         stdout: StdioMode::Pipe,
         stderr: StdioMode::Pipe,
+        env: Some(vec![(
+            "PATH".into(),
+            "/usr/bin:/bin:/usr/sbin:/sbin".into(),
+        )]),
         ..Default::default()
     };
-    if let Some(manager) = kiana_sandbox::SandboxManager::from_env(workdir) {
-        return manager
-            .spawn("sh", &[script_arg], &options)
-            .map_err(|error| error.to_string());
-    }
-    tokio::process::Command::new("sh")
-        .arg(script)
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+    manager
+        .spawn("/bin/sh", &[script_arg.to_owned()], &options)
         .map_err(|error| error.to_string())
 }
 
@@ -622,14 +505,13 @@ pub fn build_cron_scheduler(
 ) -> Result<CronScheduler<super::store::FileCronStore>, CronError> {
     let root = cron_root.as_ref();
     let scripts = root.join("scripts");
-    std::fs::create_dir_all(&scripts).map_err(|source| super::store::CronStoreError::Io {
-        path: scripts.clone(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&scripts, std::fs::Permissions::from_mode(0o700));
+    for directory in [root, &root.join("jobs"), &root.join("executions"), &scripts] {
+        super::security_fs::ensure_private_directory(directory).map_err(|source| {
+            super::store::CronStoreError::Io {
+                path: directory.to_owned(),
+                source,
+            }
+        })?;
     }
     let store = super::store::FileCronStore::new(root)?;
     Ok(CronScheduler::new(
@@ -644,238 +526,4 @@ pub fn build_cron_scheduler(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cron::ScheduleSpec;
-    use crate::cron::store::{CronStore, ExecutionStatus, FileCronStore};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Default)]
-    struct RecordingRunner {
-        requests: Mutex<Vec<CronTurnRequest>>,
-    }
-
-    #[async_trait]
-    impl CronTurnRunner for RecordingRunner {
-        async fn run_turn(&self, request: CronTurnRequest) -> Result<(), String> {
-            self.requests.lock().expect("requests").push(request);
-            Ok(())
-        }
-    }
-
-    fn job_due_now(store: &FileCronStore, now: i64) -> CronJob {
-        let mut job = CronJob::new("daily", "review open PRs", ScheduleSpec::every("60s"));
-        job.grace_minutes = 5;
-        job.skills = vec!["review".to_string()];
-        job.model = Some("fake/model".to_string());
-        job.context_from = vec!["session-1".to_string()];
-        job.workdir = Some(std::env::temp_dir().to_string_lossy().into_owned());
-        job.initialize_schedule(now).expect("initialize");
-        job.next_run_at = Some(now);
-        store.save_job(&job).expect("save job");
-        job
-    }
-
-    #[tokio::test]
-    async fn dispatcher_executes_managed_script_and_forwards_turn_fields() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scripts = temp.path().join("scripts");
-        std::fs::create_dir_all(&scripts).expect("scripts dir");
-        let script = scripts.join("run.sh");
-        std::fs::write(&script, "echo script-ok\n").expect("script");
-        let store = FileCronStore::new(temp.path()).expect("store");
-        let now = now_secs();
-        let mut job = job_due_now(&store, now);
-        job.script = Some("run.sh".to_string());
-        job.schedule = ScheduleSpec::every("60s");
-        store.save_job(&job).expect("save job");
-
-        let runner = Arc::new(RecordingRunner::default());
-        let dispatcher = SessionJobDispatcher::new(runner.clone(), Some(scripts));
-        let scheduler = CronScheduler::new(
-            Arc::new(FileCronStore::new(temp.path()).expect("store")),
-            crate::cron::store::ProcessFingerprint::current(),
-            CronConfig {
-                managed_script_dir: Some(temp.path().join("scripts")),
-                ..Default::default()
-            },
-            Arc::new(dispatcher),
-        );
-        let report = scheduler.tick(now + 1).await.expect("tick");
-        assert_eq!(report.dispatched, vec!["daily".to_string()]);
-        let requests = runner.requests.lock().expect("requests").clone();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].prompt, "review open PRs");
-        assert_eq!(requests[0].skills, vec!["review".to_string()]);
-        assert_eq!(requests[0].model.as_deref(), Some("fake/model"));
-        assert_eq!(requests[0].context_from, vec!["session-1".to_string()]);
-        assert!(
-            requests[0]
-                .script_output
-                .as_deref()
-                .is_some_and(|output| output.contains("script-ok")),
-            "{:?}",
-            requests[0].script_output
-        );
-        let executions = store.list_executions().expect("executions");
-        assert!(executions.iter().any(|execution| {
-            execution.job_id == "daily" && execution.status == ExecutionStatus::Completed
-        }));
-    }
-
-    #[tokio::test]
-    async fn failed_script_marks_execution_failed_and_does_not_run_a_turn() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scripts = temp.path().join("scripts");
-        std::fs::create_dir_all(&scripts).expect("scripts dir");
-        std::fs::write(scripts.join("bad.sh"), "echo boom >&2\nexit 7\n").expect("script");
-        let store = FileCronStore::new(temp.path()).expect("store");
-        let now = now_secs();
-        let mut job = job_due_now(&store, now);
-        job.script = Some("bad.sh".to_string());
-        store.save_job(&job).expect("save job");
-
-        let runner = Arc::new(RecordingRunner::default());
-        let dispatcher = SessionJobDispatcher::new(runner.clone(), Some(scripts));
-        let scheduler = CronScheduler::new(
-            Arc::new(FileCronStore::new(temp.path()).expect("store")),
-            crate::cron::store::ProcessFingerprint::current(),
-            CronConfig {
-                managed_script_dir: Some(temp.path().join("scripts")),
-                ..Default::default()
-            },
-            Arc::new(dispatcher),
-        );
-        let report = scheduler.tick(now + 1).await.expect("tick");
-        assert_eq!(report.failed, vec!["daily".to_string()]);
-        assert!(runner.requests.lock().expect("requests").is_empty());
-        let executions = store.list_executions().expect("executions");
-        assert!(executions.iter().any(|execution| {
-            execution.job_id == "daily" && execution.status == ExecutionStatus::Failed
-        }));
-    }
-
-    #[tokio::test]
-    async fn cron_loop_ticks_immediately_and_stops_on_shutdown() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(FileCronStore::new(temp.path()).expect("store"));
-        let runner = Arc::new(RecordingRunner::default());
-        let dispatcher = SessionJobDispatcher::new(runner, Some(temp.path().join("scripts")));
-        let scheduler = Arc::new(CronScheduler::new(
-            store,
-            crate::cron::store::ProcessFingerprint::current(),
-            CronConfig::default(),
-            Arc::new(dispatcher),
-        ));
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&ticks);
-        let loop_future = run_cron_loop(
-            scheduler,
-            Duration::from_millis(5),
-            shutdown_rx,
-            move |_report| {
-                counter.fetch_add(1, Ordering::SeqCst);
-            },
-        );
-        // 立即 tick 一次后由 shutdown 结束。
-        let handle = tokio::spawn(loop_future);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        shutdown_tx.send(true).expect("shutdown");
-        handle.await.expect("loop");
-        assert!(ticks.load(Ordering::SeqCst) >= 1);
-    }
-
-    #[tokio::test]
-    async fn cron_loop_exits_when_shutdown_is_already_set() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(FileCronStore::new(temp.path()).expect("store"));
-        let runner = Arc::new(RecordingRunner::default());
-        let dispatcher = SessionJobDispatcher::new(runner, Some(temp.path().join("scripts")));
-        let scheduler = Arc::new(CronScheduler::new(
-            store,
-            crate::cron::store::ProcessFingerprint::current(),
-            CronConfig::default(),
-            Arc::new(dispatcher),
-        ));
-        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(true);
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&ticks);
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            run_cron_loop(
-                scheduler,
-                Duration::from_millis(5),
-                shutdown_rx,
-                move |_report| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                },
-            ),
-        )
-        .await
-        .expect("loop must exit when shutdown is already set");
-        assert_eq!(ticks.load(Ordering::SeqCst), 0);
-    }
-
-    #[derive(Default, Clone)]
-    struct RecordingHost {
-        requests: Arc<Mutex<Vec<CronTurnRequest>>>,
-    }
-
-    #[async_trait(?Send)]
-    impl CronTurnHost for RecordingHost {
-        async fn execute_cron_turn(&self, request: &CronTurnRequest) -> Result<(), String> {
-            self.requests
-                .lock()
-                .expect("requests")
-                .push(request.clone());
-            Ok(())
-        }
-    }
-
-    /// worker 真正消费通道并回执：宿主拿到请求，`ChannelTurnRunner` 得到 Ok。
-    #[tokio::test]
-    async fn cron_worker_consumes_channel_requests_and_replies() {
-        let (runner, receiver) = cron_turn_channel();
-        let host = RecordingHost::default();
-        let worker = run_cron_worker_with(host.clone(), receiver);
-        let client = async move {
-            let request = CronTurnRequest {
-                job_id: "daily".to_string(),
-                prompt: "do it".to_string(),
-                skills: Vec::new(),
-                model: None,
-                context_from: Vec::new(),
-                workdir: std::env::temp_dir(),
-                script_output: None,
-                execution_id: "exec-1".to_string(),
-                slot: 1,
-            };
-            runner.run_turn(request).await.expect("worker replies");
-            // worker 在 sender 全部 drop 后退出。
-            drop(runner);
-        };
-        tokio::join!(worker, client);
-        assert_eq!(host.requests.lock().expect("requests").len(), 1);
-    }
-
-    /// 脚本关闭 stdout/stderr 后静默长跑：read 会立即 EOF，wait 必须在同一个 timeout
-    /// 内被杀死，否则 tick 循环永久挂起，`timeout_secs` 形同虚设。
-    #[tokio::test]
-    async fn silent_long_running_script_is_killed_by_the_timeout() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let script = temp.path().join("silent.sh");
-        // 关闭两个管道后 sleep；没有超时的实现会永远等 wait。
-        std::fs::write(&script, "exec 1>&- 2>&-\nsleep 30\n").expect("script");
-        let workdir = temp.path().to_path_buf();
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_script_with_cap(&script, &workdir, 1, 4096),
-        )
-        .await
-        .expect("timeout must not hang the caller");
-        let error = result.expect_err("silent long-running script must time out");
-        assert!(error.contains("timed out"), "{error}");
-    }
-}
+mod tests;

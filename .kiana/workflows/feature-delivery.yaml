@@ -1,0 +1,193 @@
+# ${...} resolves typed values, including resolved nodes.<id>.inputs.
+# Edges forward node output as incoming; routers forward incoming unchanged.
+# Commands execute argv directly and return snapshot, stdout, stderr, exit_code and receipt.
+# A human gate emits the approved plan and follows next only on approval.
+schema_version: 1
+id: feature-delivery
+entry: scout
+inputs:
+  type: object
+  required: [goal, base_snapshot, acceptance_criteria, write_scope, frozen_interfaces]
+  properties:
+    goal: {type: string, minLength: 1}
+    base_snapshot: {type: string, minLength: 1}
+    acceptance_criteria: {type: array, minItems: 1, items: {type: string}}
+    write_scope: {type: array, minItems: 1, items: {type: string, minLength: 1}}
+    frozen_interfaces: {type: array, items: {type: string}}
+nodes:
+  - id: scout
+    type: agent
+    role: scout
+    inputs: "${inputs}"
+    prompt: >-
+      Investigate the base snapshot. Cite file:line evidence, record gaps, and propose
+      bounded work packages with non-overlapping write scopes and explicit deliverables.
+      List the flat, deduplicated union of package scopes as integration_write_scope.
+      Keep every package within the authorized workflow write_scope. Flag work that
+      needs to be serialized because it shares a frozen interface.
+    output_schema: &plan_schema
+      type: object
+      required: [findings, gaps, work_packages, integration_write_scope]
+      properties:
+        findings: {type: array}
+        gaps: {type: array}
+        integration_write_scope:
+          type: array
+          minItems: 1
+          items: {type: string, minLength: 1}
+        work_packages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id, task, write_scope, deliverables]
+            properties:
+              id: {type: string, minLength: 1}
+              task: {type: string, minLength: 1}
+              write_scope: {type: array, minItems: 1, items: {type: string, minLength: 1}}
+              deliverables: {type: array, minItems: 1, items: {type: string, minLength: 1}}
+    next: approve_plan
+
+  - id: approve_plan
+    type: human_gate
+    inputs:
+      plan: "${incoming}"
+      contract: "${inputs}"
+    prompt: >-
+      Confirm the plan, acceptance criteria, frozen interfaces and each package's
+      deliverables and write scope. Require nonempty, disjoint package scopes within
+      the workflow's authorized write scope. Confirm integration_write_scope is their
+      flat union. Resolve dependencies before releasing the approved plan.
+    output_schema: *plan_schema
+    next: implement
+
+  - id: implement
+    type: fleet
+    fan_out:
+      items: "${incoming.work_packages}"
+      as: package
+      role: builder
+      isolation: worktree
+      write_scope: "${package.write_scope}"
+      inputs:
+        package_id: "${package.id}"
+        task: "${package.task}"
+        deliverables: "${package.deliverables}"
+        base_snapshot: "${inputs.base_snapshot}"
+        frozen_interfaces: "${inputs.frozen_interfaces}"
+      prompt: Deliver the assigned package with its patch artifact and Builder receipt.
+    aggregate: all
+    next: assemble_candidate
+
+  - id: assemble_candidate
+    type: agent
+    role: builder
+    write_scope: "${nodes.approve_plan.output.integration_write_scope}"
+    inputs:
+      base_snapshot: "${inputs.base_snapshot}"
+      contract: "${inputs}"
+      plan: "${nodes.approve_plan.output}"
+      submissions: "${incoming}"
+    prompt: >-
+      Compose the submitted patches on the approved base in work-package order.
+      Stop on a missing package, patch conflict, scope violation or frozen interface
+      change. Return the host's immutable composed snapshot reference and your receipt.
+    output_schema: &candidate_schema
+      type: object
+      required: [snapshot, receipt]
+      properties:
+        snapshot: {type: string, minLength: 1}
+        receipt: {type: object}
+    next: build_and_test
+
+  - id: build_and_test
+    type: command
+    snapshot: "${incoming.snapshot}"
+    argv: &feature_check [cargo, test, --locked, --workspace]
+    next: route_build
+
+  - id: route_build
+    type: router
+    cases:
+      - when: incoming.exit_code == 0
+        next: review
+    default:
+      next: repair
+
+  - id: repair
+    type: loop
+    max_iterations: 3
+    # state begins with the failed command result. Each recheck replaces state;
+    # a successful loop forwards the last recheck result.
+    body:
+      - id: fix
+        type: agent
+        role: builder
+        write_scope: "${nodes.approve_plan.output.integration_write_scope}"
+        inputs:
+          base_snapshot: "${state.snapshot}"
+          contract: "${inputs}"
+          failed_check: "${state}"
+        prompt: >-
+          Start from the failed check's exact snapshot. Use its command receipt
+          to make a minimal in-scope repair. Return the host's new immutable
+          snapshot reference and your receipt, or report the blocker.
+        output_schema: *candidate_schema
+        next: recheck
+      - id: recheck
+        type: command
+        snapshot: "${incoming.snapshot}"
+        argv: *feature_check
+    until: state.exit_code == 0
+    on_exhausted: failed
+    next: review
+
+  - id: review
+    type: agent
+    role: reviewer
+    inputs:
+      contract: "${inputs}"
+      plan: "${nodes.approve_plan.output}"
+      checked_candidate: "${incoming}"
+    prompt: >-
+      Review the exact checked snapshot against the approved plan and frozen
+      interfaces. Cite defects by severity and file:line. List blocking findings
+      under blockers, including missing evidence that prevents a review conclusion.
+    output_schema:
+      type: object
+      required: [blockers, findings]
+      properties:
+        blockers: {type: array}
+        findings: {type: array}
+    next: verify
+
+  - id: verify
+    type: agent
+    role: verifier
+    inputs:
+      contract: "${inputs}"
+      checked_candidate: "${nodes.review.inputs.checked_candidate}"
+      review: "${incoming}"
+    prompt: >-
+      Verify the same immutable snapshot against the acceptance criteria with
+      controlled evidence. Check command receipts and adjudicate review findings
+      independently. Report SpecTestConflict for a demonstrated contradiction.
+      Return the verdict under kind with evidence and unresolved gaps.
+    output_schema:
+      type: object
+      required: [kind, evidence, gaps]
+      properties:
+        kind: {enum: [Passed, Failed, Unverifiable, SpecTestConflict]}
+        evidence: {type: array}
+        gaps: {type: array}
+    next: finish
+
+  - id: finish
+    type: router
+    cases:
+      - when: >-
+          incoming.kind == "Passed" && length(incoming.evidence) > 0 &&
+          length(incoming.gaps) == 0 && length(nodes.review.output.blockers) == 0
+        end: passed
+    default:
+      end: failed

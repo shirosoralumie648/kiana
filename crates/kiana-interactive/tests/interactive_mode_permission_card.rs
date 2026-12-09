@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use kiana_config::settings::TuiMode;
 use kiana_ext_api::ui::{
-    ExtensionUiContext, PermissionCardChoice, PermissionCardRequest, PermissionScopeKind,
+    AskUserPromptOption, AskUserPromptQuestion, AskUserRequest, ExtensionUiContext,
+    PermissionCardChoice, PermissionCardRequest, PermissionScopeKind,
 };
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 
@@ -29,7 +30,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -322,6 +323,73 @@ async fn always_allow_returns_the_selected_scope() {
             ))
         );
         common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 0).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_tab_rejects_with_reason_then_resumes_the_question_and_composer() {
+    let _theme = theme();
+    common::run_local(async {
+        let fixture = fixture().await;
+        let mut mode = fixture.mode.borrow().clone();
+        mode.init().await;
+        fixture
+            .mode
+            .borrow_mut()
+            .test_set_editor_text("composer draft");
+        let ui = context(&fixture.mode);
+        let ask_ui = Arc::clone(&ui);
+        let question = tokio::task::spawn_local(async move {
+            ask_ui
+                .ask_user(
+                    AskUserRequest {
+                        questions: vec![AskUserPromptQuestion {
+                            question: "Which approach?".into(),
+                            header: "Approach".into(),
+                            multi_select: false,
+                            options: vec![AskUserPromptOption {
+                                label: "A".into(),
+                                description: None,
+                            }],
+                        }],
+                    },
+                    None,
+                )
+                .await
+        });
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 1).await;
+
+        let pending = tokio::task::spawn_local(async move {
+            ui.permission_card(bash_card("echo review", true)).await
+        });
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 2).await;
+        fixture.mode.borrow_mut().test_ui_handle_input("\t");
+        fixture.mode.borrow_mut().test_ui_handle_input("\r");
+        assert!(!pending.is_finished());
+        assert!(!question.is_finished());
+        fixture.mode.borrow_mut().test_ui_handle_input("请缩小范围");
+        fixture.mode.borrow_mut().test_ui_handle_input("\r");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+                .await
+                .expect("permission card should resolve")
+                .unwrap(),
+            Some(PermissionCardChoice::Reject {
+                reason: Some("请缩小范围".into()),
+            })
+        );
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 1).await;
+
+        fixture.mode.borrow_mut().test_ui_handle_input("\r");
+        let answers = tokio::time::timeout(std::time::Duration::from_secs(5), question)
+            .await
+            .expect("clarification should resume")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answers[0].selected_indices, vec![0]);
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 0).await;
+        assert_eq!(fixture.mode.borrow().test_editor_text(), "composer draft");
     })
     .await;
 }

@@ -1,67 +1,7 @@
-//! runtime/host.ts：worker 线程后端（`CodemodeSandbox`）。
+//! Worker 沙箱的准入、启动、终止和退出记账。
 //!
-//! TS 源：`packages/codemode/src/runtime/host.ts`（88 行）。
-//!
-//! 每次执行都有自己的 worker 线程与 QuickJS VM。每次都用新 worker 让终止保持简单：失控脚本
-//! （包括只在微任务队列里打转的）被终止后不会污染下一次执行。终止之前，宿主先设置 VM 轮询的
-//! 中断标志；停止只请求终止、不等待退出：有些内建不轮询该标志，因此 worker 可以比结果活得更久。
-//!
-//! # Rust 映射（ARCHITECTURE.md §8 第 8 条 / spec §A.6 第 9 条）
-//!
-//! `std::thread` 无法强杀，所以「终止」= 设置中断标志 + 请求本线程退出 + **detach 且不 join**：
-//! - `terminate()` 与 `unref()` 分开保留（测试要断言调用次数与先后顺序，见 TS 的 spy）；
-//! - `onWorkerStarted(exited)` 的 `exited` 用一个 oneshot 在**真实退出**时 resolve，而不是在结果
-//!   结算或 `close()` 时；
-//! - `acquireWorker` 在 wasm 加载之后、worker 构造之前**同步**调用；构造失败或真实退出时
-//!   release 恰好一次。
-//!
-//! [`WorkerSpawner`] 是这段逻辑的接缝：默认实现（[`ThreadSpawner`]，feature `wasm`）在独立
-//! `std::thread` 上跑 [`crate::runtime::worker::run_worker`]；测试注入假 spawner 来断言上述
-//! 记账（admission、release、terminate/unref），不需要真的启动 VM。
-//!
-//! 冻结的 `CodemodeSandboxOptions` 以 `Option<String>` 表示 `workerUrl`（TS 是 `string | URL`）。
-//! Rust 没有「从 URL 载入 worker 入口」的机制：`worker_url` 被当作**入口是否存在**的检查，
-//! 字符串形态逐字复刻 Node 26 的 `new Worker(specifier)`（见 `check_worker_url`）：既非绝对
-//! 路径、也不以 `./`/`../` 开头 → 同步 `Failed to start worker: The worker script or module
-//! filename must be an absolute path or a relative path starting with './' or '../'. … Received
-//! "<specifier>"`；路径不存在 → 异步 `Failed to start worker: Cannot find module '<path>'`
-//! （`name: "Error"`），像 Node 一样先 `error` 再 `exit` 1。真正执行的一律是编译进二进制的
-//! worker 入口——这是 `string | URL` 收窄成 `Option<String>` 后剩下的最小偏差：URL 对象形态
-//! （`new URL(...)`）在 Rust 侧没有对应类型。
-//!
-//! # 一次执行的生命周期（每次实际启动的执行一次）
-//!
-//! 1. [`CodemodeSandbox::new`]（或测试用 [`CodemodeSandbox::with_spawner`]）把
-//!    [`worker_launcher_with`] 交给 [`CodemodeSandboxBase`]；之后**每次实际启动的执行**
-//!    （sandbox 未关闭，且 signal 没有在启动前就取消）调用 launcher 一次，因此每个真正启动
-//!    的执行都有独立的 worker 线程与 VM。sandbox 已关闭时 `execute()`/`start()` 在启动前
-//!    返回；signal 已预先取消时 `Execution::start` 先以 `aborted` 结算，launcher 不会被
-//!    调用，也就没有 worker/VM（`tests/execution.rs` 的
-//!    `an_already_cancelled_signal_finishes_before_launching` 锁定后者）。
-//! 2. `launch_worker` 先准备 wasm：`options.wasm` 优先，否则 `spawner.load_wasm()`；失败直接
-//!    返回 `Failed to load QuickJS: …`，此时还没有占用准入配额（见测试
-//!    `does_not_acquire_admission_when_wasm_loading_fails`）。
-//! 3. 新建中断标志（`Arc<AtomicI32>`，VM 侧轮询它），然后同步调用 `options.acquire_worker`
-//!    （panic = 拒绝准入，见 `CodemodeAcquireWorker` 的文档）。
-//! 4. `spawner.spawn(...)` 构造 worker；失败时调用一次 release，并把文本包成
-//!    `Failed to start worker: …`。
-//! 5. 构造成功且给了 `on_worker_started` 时，回调收到一个只在 worker **真实退出**时 resolve
-//!    的 future；回调 panic 会请求终止该 worker，并让执行以 panic 文本失败。
-//!
-//! `launch_worker` 返回的 `Err(String)` 由 [`crate::runtime::execution`] 的 launcher future
-//! 路径转成 `kind: "sandbox"` 的结果；本模块不构造结果，负责产生错误文本（wasm 加载与
-//! worker 构造失败带前缀，准入或 `on_worker_started` 回调 panic 的原文本不带前缀）。
-//!
-//! # 生命周期约束
-//!
-//! - 结果结算**不等待** worker 退出：`WorkerChannel::stop` 只设置中断标志、`terminate`、`unref`，
-//!   从不 join。worker 线程可能比执行结果活得更久（`runtime/worker.rs` 的线程入口）。
-//! - release 至多一次：构造失败时立即调用；构造成功时挂在 `exit` 事件上（`ReleaseOnce` 用
-//!   `Arc<Mutex<Option<…>>>` 的 `take` 保证并发/迟到事件也只生效一次）。
-//! - `exited` 通知也只在 `exit` 事件里 resolve，不在结果结算或 `close()` 时——测试
-//!   `settles_without_waiting_for_worker_exit` 断言 terminate 之后 `exited` 仍未完成。
-//! - `exit` 事件总会再报一次 `Worker exited with code {code} before the script settled`
-//!   （即使 code 为 0）；执行业已结算时由 `execution.rs` 的 `finished` 丢弃。
+//! 先加载 wasm，再申请准入。配额在构造失败或 worker 退出时释放一次。执行结果只等停止
+//! 请求发出，`on_worker_started` 收到的 future 等待 worker 真正退出。
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,11 +9,13 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::runtime::execution::{CodemodeSandboxBase, StartError, VmChannel, VmEvents, VmLauncher};
+use crate::runtime::execution::{
+    CodemodeSandboxBase, CodemodeToolCallLimits, StartError, VmChannel, VmEvents, VmLauncher,
+};
 use crate::runtime::protocol::{HostToWorkerMessage, VmStartData};
 use crate::types::{
     BoxFuture, CodemodeError, CodemodeErrorKind, CodemodeExecuteOptions, CodemodeResult,
-    CodemodeRun, CodemodeRunOptions, CodemodeSandboxOptions, CodemodeTool,
+    CodemodeRun, CodemodeRunOptions, CodemodeSandboxOptions, CodemodeTool, CodemodeWorkerHooks,
 };
 
 /// 启动 worker 后可投递/终止的句柄（TS 的 `Worker` 对象在本单元用到的那一面）。
@@ -103,6 +45,8 @@ pub trait WorkerHandle: Send + Sync {
 /// `on_worker_started` 的 `exited`。重复调用 `exit` 不会重复 release（`ReleaseOnce`），但会
 /// 让 [`VmEvents::failure`] 再收到一次「Worker exited …」。
 pub trait WorkerObserver: Send + Sync {
+    /// The native VM has finished preparation and is about to execute the script.
+    fn script_ready(&self) {}
     /// 一条 worker → 宿主消息（已过滤 Node `--watch` 的依赖报告）。
     fn message(&self, message: Value);
     /// worker 报告了一个错误。
@@ -129,6 +73,11 @@ pub type WorkerWasm = Arc<dyn std::any::Any + Send + Sync>;
 /// - `spawn` 返回 `Ok` 后，实现必须在 worker 真实退出时调用 `observer.exit` 恰好一次，
 ///   否则 `on_worker_started` 的 `exited` 永远不会 resolve、release 也不会发生。
 pub trait WorkerSpawner: Send + Sync {
+    /// Whether the worker reports the exact script start via its observer.
+    fn reports_script_ready(&self) -> bool {
+        false
+    }
+
     /// 加载（并编译）QuickJS 模块。失败文本进入 `Failed to load QuickJS: ${message}`。
     ///
     /// TS: `options.wasm ?? loadQuickJSWasm()`。
@@ -167,29 +116,42 @@ pub fn is_watch_notification(message: &Value) -> bool {
 /// 只作为公开标识与测试断言存在，不参与 spawn 路径。
 pub const DEFAULT_WORKER_ENTRY: &str = "kiana-codemode/worker";
 
-/// `workerLauncher(options)`：一个执行一个 worker 线程。
-///
-/// 返回的 [`VmLauncher`] 可以被多次调用（每次实际启动的执行调用一次：sandbox 未关闭且
-/// signal 未预先取消），每次克隆 `options` 并新建一个 worker。启动失败不会 panic，而是从
-/// launcher future 返回 `Err(String)`，随后由 `execution.rs` 记成 `kind: "sandbox"`。文本有
-/// 三种来源：wasm 加载失败带 `Failed to load QuickJS:` 前缀；worker 构造失败带
-/// `Failed to start worker:` 前缀；`acquire_worker` 准入回调或 `on_worker_started` 回调
-/// panic 时是 panic 的原始文本，没有前缀（TS 侧同样是裸 throw 文本）。
-///
-/// TS: `host.ts#workerLauncher`。
+/// 为每次执行构造一个 worker。
 pub fn worker_launcher(options: CodemodeSandboxOptions) -> VmLauncher {
     worker_launcher_with(options, default_spawner())
 }
 
-/// [`worker_launcher`] 的可注入版本：测试用它断言 admission / release / terminate / unref。
+/// 支持注入 worker spawner 的启动器。
 pub fn worker_launcher_with(
     options: CodemodeSandboxOptions,
     spawner: Arc<dyn WorkerSpawner>,
 ) -> VmLauncher {
-    Arc::new(move |data: VmStartData, events: Arc<dyn VmEvents>| {
+    worker_launcher_with_hooks(options, spawner, CodemodeWorkerHooks::default())
+}
+
+fn worker_launcher_with_hooks(
+    mut options: CodemodeSandboxOptions,
+    spawner: Arc<dyn WorkerSpawner>,
+    mut hooks: CodemodeWorkerHooks,
+) -> VmLauncher {
+    // 适配现有直接构造 options 的下游。新回调直接通过 Result 报告拒绝或失败。
+    if hooks.acquire_worker.is_none()
+        && let Some(acquire) = options.acquire_worker.take()
+    {
+        hooks.acquire_worker = Some(Arc::new(move || catch_legacy_worker_hook(|| acquire())));
+    }
+    if hooks.on_worker_started.is_none()
+        && let Some(started) = options.on_worker_started.take()
+    {
+        hooks.on_worker_started = Some(Arc::new(move |exited| {
+            catch_legacy_worker_hook(|| started(exited))
+        }));
+    }
+    Arc::new(move |data, events| {
         let options = options.clone();
         let spawner = Arc::clone(&spawner);
-        Box::pin(async move { launch_worker(options, spawner, data, events).await })
+        let hooks = hooks.clone();
+        Box::pin(async move { launch_worker(options, spawner, hooks, data, events).await })
     })
 }
 
@@ -235,6 +197,10 @@ struct HostObserver {
 }
 
 impl WorkerObserver for HostObserver {
+    fn script_ready(&self) {
+        self.events.script_ready();
+    }
+
     fn message(&self, message: Value) {
         // Node `--watch` 的依赖报告（nodejs/node#65044）不交给宿主。
         if is_watch_notification(&message) {
@@ -291,114 +257,81 @@ impl VmChannel for WorkerChannel {
     }
 }
 
-/// 一次执行的启动序列：wasm → 中断标志 → 准入 → 构造 worker → `on_worker_started`。
-///
-/// 成功返回 VM channel；`Err` 文本由 `Execution` 转成 `kind: "sandbox"`，来源有三种：
-/// wasm 加载失败带 `Failed to load QuickJS:` 前缀，worker 构造失败带
-/// `Failed to start worker:` 前缀，`acquire_worker` 准入回调或 `on_worker_started` 回调
-/// panic 时则是该 panic 的原始文本（无前缀，见 `panic_message`）。
-/// 准入配额（`acquire_worker` 返回的 release）只会在两条路径上被调用：worker 构造失败，
-/// 或 worker 真实退出。`start_vm` 式的失败不会在这里发生——VM 的创建在 worker 线程内，
-/// 以 `crash` 消息回报。
+/// 加载 wasm，申请准入，构造 worker，再发送启动通知。
 async fn launch_worker(
     options: CodemodeSandboxOptions,
     spawner: Arc<dyn WorkerSpawner>,
+    hooks: CodemodeWorkerHooks,
     data: VmStartData,
     events: Arc<dyn VmEvents>,
 ) -> Result<Arc<dyn VmChannel>, String> {
-    // 1. wasm：`options.wasm` 优先，否则加载并编译。失败不占配额。
-    let module = match options.wasm.clone() {
-        Some(module) => Ok(Arc::new(module) as WorkerWasm),
-        None => spawner.load_wasm().await,
+    events.preparing_sandbox();
+    let module = match options.wasm {
+        Some(module) => Arc::new(module) as WorkerWasm,
+        None => spawner
+            .load_wasm()
+            .await
+            .map_err(|error| format!("Failed to load QuickJS: {error}"))?,
     };
-    let module = match module {
-        Ok(module) => module,
-        Err(message) => return Err(format!("Failed to load QuickJS: {message}")),
-    };
+    if events
+        .force_stop()
+        .is_some_and(|stop| stop.load(Ordering::SeqCst))
+    {
+        return Err("The script already settled".to_owned());
+    }
+    let release = ReleaseOnce::new(hooks.acquire_worker.map(|acquire| acquire()).transpose()?);
 
-    // 2. 中断标志（TS: `new SharedArrayBuffer(4)`）。
     let interrupt = Arc::new(AtomicI32::new(0));
-
-    // 3. `acquireWorker?.()`：在 worker 构造之前、wasm 加载之后同步调用；抛错 = 拒绝准入。
-    let release = match &options.acquire_worker {
-        Some(acquire) => {
-            let acquire = Arc::clone(acquire);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| acquire())) {
-                Ok(release) => Some(release),
-                Err(payload) => return Err(panic_message(payload)),
-            }
-        }
-        None => None,
-    };
-    let release = ReleaseOnce::new(release);
-
-    // 4. 构造 worker：失败 → release 一次，并报 `Failed to start worker:`。
     let (exited_tx, exited_rx) = oneshot::channel();
+    if !spawner.reports_script_ready() {
+        events.script_ready();
+    }
     let observer: Arc<dyn WorkerObserver> = Arc::new(HostObserver {
-        events: Arc::clone(&events),
+        events,
         release: release.clone(),
         exited: Mutex::new(Some(exited_tx)),
         exited_flag: AtomicBool::new(false),
     });
-    let worker = match spawner.spawn(
-        options.worker_url.as_deref(),
-        data,
-        module,
-        Arc::clone(&interrupt),
-        observer,
-    ) {
-        Ok(worker) => worker,
-        Err(error) => {
+    let worker = spawner
+        .spawn(
+            options.worker_url.as_deref(),
+            data,
+            module,
+            Arc::clone(&interrupt),
+            observer,
+        )
+        .map_err(|error| {
             release.call();
-            return Err(format!("Failed to start worker: {error}"));
-        }
-    };
-
-    // 5. `onWorkerStarted(exited)`：`exited` 在 worker 真正退出时 resolve；回调抛错 →
-    //    请求终止并把错误抛给执行（`kind: "sandbox"`）。
-    if let Some(on_worker_started) = &options.on_worker_started {
-        let on_worker_started = Arc::clone(on_worker_started);
-        let exited: BoxFuture<'static, ()> = Box::pin(async move {
-            let _ = exited_rx.await;
-        });
-        let channel = Arc::new(WorkerChannel {
-            worker: Arc::clone(&worker),
-            interrupt: Arc::clone(&interrupt),
-            stopped: AtomicBool::new(false),
-        });
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_worker_started(exited)));
-        if let Err(payload) = outcome {
-            // `void stop()`：请求终止，不等退出。
-            let stop = channel.stop();
-            tokio::spawn(stop);
-            return Err(panic_message(payload));
-        }
-        return Ok(channel);
-    }
-    // 没有 `on_worker_started` 时丢弃接收端：没人等待 `exited`，但 `HostObserver::exit` 仍会
-    // 释放准入配额（release 不依赖这个通道）。
-    drop(exited_rx);
-
-    Ok(Arc::new(WorkerChannel {
+            format!("Failed to start worker: {error}")
+        })?;
+    let channel = Arc::new(WorkerChannel {
         worker,
         interrupt,
         stopped: AtomicBool::new(false),
-    }))
+    });
+
+    if let Some(started) = hooks.on_worker_started {
+        let exited = Box::pin(async move {
+            let _ = exited_rx.await;
+        });
+        if let Err(error) = started(exited) {
+            tokio::spawn(channel.stop());
+            return Err(error);
+        }
+    }
+    Ok(channel)
 }
 
-/// panic 载荷 → 文本：TS 的 `throw` 在 Rust 侧用 panic 表达，回调文本要原样进入错误结果。
-///
-/// `&str` 与 `String` 载荷可以还原成文本；其它载荷（例如 `panic_any` 进来的自定义类型）没有
-/// JS 对应物，统一记为 `an unknown error`（`worker.rs` 有同形的辅助函数）。
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(text) = payload.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "an unknown error".to_string()
-    }
+fn catch_legacy_worker_hook<T>(callback: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).map_err(|payload| {
+        if let Some(text) = payload.downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "an unknown error".to_string()
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +350,10 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 pub struct ThreadSpawner;
 
 impl WorkerSpawner for ThreadSpawner {
+    fn reports_script_ready(&self) -> bool {
+        true
+    }
+
     fn load_wasm(&self) -> BoxFuture<'static, Result<WorkerWasm, String>> {
         Box::pin(async move {
             match crate::wasm::load_quickjs_wasm(None).await {
@@ -438,10 +375,10 @@ impl WorkerSpawner for ThreadSpawner {
         if let Some(path) = path
             && !path.exists()
         {
-            // Node 的 MODULE_NOT_FOUND 是异步错误（见 `check_worker_url` 的文档）。
+            // Missing files are reported after launch, unlike invalid path syntax.
             let worker = Arc::new(MissingWorker {
                 observer: Arc::clone(&observer),
-                message: format!("Cannot find module '{}'", resolved_path(&path).display()),
+                message: format!("Worker entry file not found at {:?}.", resolved_path(&path)),
                 reported: AtomicBool::new(false),
             });
             let reported = Arc::clone(&worker);
@@ -463,34 +400,8 @@ pub fn default_spawner() -> Arc<dyn WorkerSpawner> {
     Arc::new(ThreadSpawner)
 }
 
-/// `workerUrl` 的同步校验：逐字复刻 Node 26 `new Worker(specifier)` 的 `ERR_WORKER_PATH` 规则。
-///
-/// node 26 的 `internal/worker` 源码（`process.binding("natives")["internal/worker"]`）：
-///
-/// ```text
-/// if (isURL(filename)) { url = filename; filename = fileURLToPath(filename); }
-/// else if (typeof filename !== 'string') { throw ERR_INVALID_ARG_TYPE(...) }
-/// else if (path.isAbsolute(filename) || /^\.\.?[\\/]/.test(filename)) {
-///   filename = path.resolve(filename); url = pathToFileURL(filename);
-/// } else { throw new ERR_WORKER_PATH(filename); }
-/// ```
-///
-/// 也就是说**字符串**形态只接受绝对路径或 `./`、`../` 开头；其余（空串、裸名字
-/// `nope.js`、`file:///x.js`、`https://…`、`data:…`、`node:fs`）都同步抛
-/// `ERR_WORKER_PATH`，文本是
-/// `The worker script or module filename must be an absolute path or a relative path starting with
-/// './' or '../'.` + （`file://` 前缀 → `` Wrap file:// URLs with `new URL`. ``；`data:text/javascript`
-/// 前缀 → `` Wrap data: URLs with `new URL`. ``）+ ` Received "<specifier>"`。
-/// 冻结的 `CodemodeSandboxOptions::worker_url` 是 `Option<String>`（TS 是 `string | URL`），
-/// 因此只有字符串这条路径；`Some("")` 不再静默回落到内置 worker，而是与 Node 一样报错。
-///
-/// 文件缺失**不是**同步错误：worker 稍后发 `error`（`Cannot find module '<绝对路径>'`，
-/// `MODULE_NOT_FOUND`）再 `exit` 1，由 [`ThreadSpawner::spawn`] 用一条异步失败句柄复刻。
-///
-/// 返回值 `Some(path)` 表示调用方给了 `worker_url`（`None` 表示用内置入口）。**是否合法**的
-/// 判定按字节前缀做（`/` 开头，或 `./`、`../` 开头；复刻 Node 的 `/^\.\.?[\\/]/`，因此
-/// Windows 分隔符变体 `.\`、`..\` 也被接受），不走 `Path::is_absolute`；测试
-/// `reports_a_missing_worker_file_as_a_sandbox_error` 锁定了这组输入（含被拒的 `C:/x.js`）。
+/// Validate the worker entry's path syntax before launch. The spawner handles missing files.
+/// An unset path selects the built-in worker.
 fn check_worker_url(worker_url: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
     let Some(url) = worker_url else {
         return Ok(None);
@@ -512,30 +423,12 @@ fn check_worker_url(worker_url: Option<&str>) -> Result<Option<std::path::PathBu
     if relative {
         return Ok(Some(absolute(std::path::Path::new(url))));
     }
-    Err(node_worker_path_error(url))
+    Err(format!(
+        "CodemodeSandboxOptions::worker_url must be an absolute path starting with '/' or a relative path starting with './' or '../'. Received {url:?}."
+    ))
 }
 
-/// `ERR_WORKER_PATH(specifier)` 的逐字文本（node 26 的 `internal/errors`）。
-fn node_worker_path_error(specifier: &str) -> String {
-    let mut message = String::from(
-        "The worker script or module filename must be an absolute path or a relative path starting with './' or '../'.",
-    );
-    if specifier.starts_with("file://") {
-        message.push_str(" Wrap file:// URLs with `new URL`.");
-    }
-    if specifier.starts_with("data:text/javascript") {
-        message.push_str(" Wrap data: URLs with `new URL`.");
-    }
-    message.push_str(&format!(" Received \"{specifier}\""));
-    message
-}
-
-/// `path.resolve(path)` 的第一步：相对路径按 cwd 展开。
-///
-/// 这里只做 `cwd.join(path)`，不消解 `.`/`..`（消解在 `resolved_path` 里做）。Node 的
-/// `Cannot find module` 报文使用解析后的绝对路径，`./x.js` 因此在这里按 cwd 展开成绝对路径；
-/// 裸名字 `x.js` 既非绝对也不以 `./`/`../` 开头，在 `check_worker_url` 就被拒绝，不会走到
-/// 这里。`current_dir()` 失败时退回未展开的路径（测试环境正常时不会走这条分支）。
+/// Resolve relative paths against the current working directory when available.
 fn absolute(path: &std::path::Path) -> std::path::PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -546,7 +439,7 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// Node 的 `require.resolve` 报文用的路径：绝对化后再消掉 `.`/`..`（不解析符号链接）。
+/// Normalize the absolute path lexically for the error message.
 fn resolved_path(path: &std::path::Path) -> std::path::PathBuf {
     let absolute = absolute(path);
     let mut out = std::path::PathBuf::new();
@@ -628,8 +521,25 @@ impl CodemodeSandbox {
         options: CodemodeSandboxOptions,
         spawner: Arc<dyn WorkerSpawner>,
     ) -> Result<Self, StartError> {
+        Self::with_spawner_and_worker_hooks(options, spawner, CodemodeWorkerHooks::default())
+    }
+
+    /// 构造沙箱。类型化回调优先于 `options` 中对应的旧版回调。
+    pub fn with_worker_hooks(
+        options: CodemodeSandboxOptions,
+        hooks: CodemodeWorkerHooks,
+    ) -> Result<Self, StartError> {
+        Self::with_spawner_and_worker_hooks(options, default_spawner(), hooks)
+    }
+
+    /// 构造带自定义 spawner 和类型化回调的沙箱。
+    pub fn with_spawner_and_worker_hooks(
+        options: CodemodeSandboxOptions,
+        spawner: Arc<dyn WorkerSpawner>,
+        hooks: CodemodeWorkerHooks,
+    ) -> Result<Self, StartError> {
         let base_options = options.base.clone();
-        let launch = worker_launcher_with(options, spawner);
+        let launch = worker_launcher_with_hooks(options, spawner, hooks);
         let base = CodemodeSandboxBase::new(base_options, launch)?;
         Ok(CodemodeSandbox {
             base: Arc::new(base),
@@ -639,6 +549,13 @@ impl CodemodeSandbox {
     /// 基类（工具表、`execute`/`start`/`close`）。
     pub fn base(&self) -> &Arc<CodemodeSandboxBase> {
         &self.base
+    }
+
+    /// 配置后续执行的并发和总调用上限。已启动的执行保留启动时的限额。
+    #[must_use]
+    pub fn with_tool_call_limits(self, limits: CodemodeToolCallLimits) -> Self {
+        self.base.set_tool_call_limits(limits);
+        self
     }
 
     /// TS: `CodemodeSandboxBase.execute`。
@@ -652,6 +569,16 @@ impl CodemodeSandbox {
         options: CodemodeExecuteOptions,
     ) -> BoxFuture<'static, Result<CodemodeResult, crate::runtime::execution::SandboxClosed>> {
         self.base.execute(code, options)
+    }
+
+    /// Execute with live sandbox, tool and console events.
+    pub fn execute_with_events(
+        &self,
+        code: &str,
+        options: CodemodeExecuteOptions,
+        on_event: crate::runtime::execution::CodemodeEventHandler,
+    ) -> BoxFuture<'static, Result<CodemodeResult, crate::runtime::execution::SandboxClosed>> {
+        self.base.execute_with_events(code, options, on_event)
     }
 
     /// TS: `CodemodeSandboxBase.start`。

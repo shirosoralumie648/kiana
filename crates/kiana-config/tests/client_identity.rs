@@ -43,7 +43,9 @@ fn nvidia_target() -> ClientIdentityTarget {
 
 #[test]
 fn identifies_kiana_with_a_detailed_user_agent_and_attribution_as_a_cli_agent() {
-    let identity = get_client_identity_with_env(&settings(), None);
+    let settings = settings();
+    settings.set_enable_install_telemetry(true);
+    let identity = get_client_identity_with_env(&settings, None);
 
     assert_eq!(identity, expected_identity(Some(KIANA_ATTRIBUTION.clone())));
     // `attribution: undefined` 与 `attribution: null` 不同：这里必须是 `Some(Some(..))`。
@@ -91,7 +93,7 @@ fn identifies_kiana_with_a_detailed_user_agent_and_attribution_as_a_cli_agent() 
 #[test]
 fn turns_attribution_off_when_telemetry_is_disabled() {
     let settings = settings();
-    settings.set_enable_install_telemetry(false);
+    assert!(!settings.get_enable_install_telemetry());
     let identity = get_client_identity_with_env(&settings, None);
 
     assert_eq!(identity, expected_identity(None));
@@ -110,8 +112,7 @@ fn turns_attribution_off_when_telemetry_is_disabled() {
 #[test]
 fn turns_attribution_off_with_kiana_telemetry_0() {
     let settings = settings();
-    // 设置里保持默认（开启）；环境变量优先。
-    assert!(settings.get_enable_install_telemetry());
+    settings.set_enable_install_telemetry(true);
     let identity = get_client_identity_with_env(&settings, Some("0"));
     assert_eq!(identity.attribution, Some(None));
     assert_eq!(identity, expected_identity(None));
@@ -127,15 +128,15 @@ fn environment_value_wins_over_settings_in_both_directions() {
     );
 
     let enabled_by_settings = settings();
-    // `isTruthyEnvFlag`：`"1"` / `"true"` / `"yes"`（大小写不敏感）为真，其余为假。
-    for truthy in ["1", "true", "TRUE", "yes", "Yes"] {
+    enabled_by_settings.set_enable_install_telemetry(true);
+    for truthy in ["1", "true", "TRUE", "yes", "Yes", "on"] {
         assert_eq!(
             get_client_identity_with_env(&enabled_by_settings, Some(truthy)).attribution,
             Some(Some(KIANA_ATTRIBUTION.clone())),
             "KIANA_TELEMETRY={truthy} should keep attribution"
         );
     }
-    for falsy in ["0", "false", "no", "", "on"] {
+    for falsy in ["0", "false", "no", "", "off"] {
         assert_eq!(
             get_client_identity_with_env(&enabled_by_settings, Some(falsy)).attribution,
             Some(None),

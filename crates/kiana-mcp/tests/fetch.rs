@@ -243,27 +243,34 @@ async fn timeout_covers_response_body_reads() {
     keep.abort();
 }
 
-/// 回归测试（评审 finding #11）：Node `Response` 的体只能读一次，`json()` 失败是 `SyntaxError`。
 #[tokio::test]
-async fn response_body_semantics_match_node() {
+async fn response_body_can_only_be_read_once_and_invalid_json_has_a_safe_diagnostic() {
     let mut response = FetchResponse::from_bytes(200, http::HeaderMap::new(), b"not json".to_vec());
     let error = response.json().await.expect_err("invalid JSON");
     assert_eq!(error.name(), "SyntaxError");
+    assert!(error.message().contains("in the HTTP response body"));
+    assert!(error.message().contains("Check the server or gateway logs"));
+    assert!(!error.message().contains("not json"));
 
     let mut response = FetchResponse::from_bytes(200, http::HeaderMap::new(), b"hello".to_vec());
     assert_eq!(response.text().await.unwrap(), "hello");
     let error = response.text().await.expect_err("body already read");
     assert_eq!(error.name(), "TypeError");
-    assert_eq!(
-        error.to_string(),
-        "Body is unusable: Body has already been read"
+    assert!(
+        error
+            .message()
+            .contains("Reuse the data from the first read")
     );
 
     let mut response = FetchResponse::from_bytes(200, http::HeaderMap::new(), b"{}".to_vec());
     response.discard().await;
-    assert_eq!(
-        response.text().await.unwrap_err().to_string(),
-        "Body is unusable: Body has already been read"
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap_err()
+            .message()
+            .contains("send a new request")
     );
 }
 
@@ -294,10 +301,8 @@ async fn get_and_head_requests_reject_bodies() {
             Err(error) => error,
         };
         assert_eq!(error.name(), "TypeError");
-        assert_eq!(
-            error.to_string(),
-            "Request with GET/HEAD method cannot have body."
-        );
+        assert!(error.message().contains(&label));
+        assert!(error.message().contains("Remove the body"));
     }
 }
 
@@ -356,22 +361,9 @@ async fn status_text_is_the_reason_phrase_from_the_status_line() {
     }
 }
 
-/// 回归测试（评审 finding #8，minor）：`ReqwestFetch` 的线上头与 Node 的 `fetch` 对齐。
-///
-/// 本机 Node 26 抓包实测（`/home/ctyun/kiana-work/scratch/kiana-mcp__core-protocol/srv*.mjs`）：
-/// - 无显式头时 Node 发 `accept: */*`、`accept-language: *`、`sec-fetch-mode: cors`、
-///   `accept-encoding: gzip, deflate`、`user-agent: node`；
-/// - 字符串体在没有 `content-type` 时补 `text/plain;charset=UTF-8`；
-/// - `URLSearchParams` 补 `application/x-www-form-urlencoded;charset=UTF-8`；
-/// - 显式设置的头（含 `user-agent` / `accept-encoding`）保留调用方的值。
-///
-/// 第二轮评审（finding 7，minor）补上原先漏掉的后两项：`accept-language` 与
-/// `sec-fetch-mode`（Node 26 实测，`scratch/gate__kiana-mcp/probe_headers.mjs`）。
-///
-/// 大小写差异（hyper 只写小写名）无法用 reqwest 复刻，见模块文档的偏差说明；这里比较头名
-/// 大小写不敏感。
+/// 从真实 HTTP 请求中检查原生默认头、请求体类型与调用方覆盖。
 #[tokio::test]
-async fn request_headers_match_node_fetch_defaults() {
+async fn request_headers_use_native_defaults_and_allow_overrides() {
     async fn capture(build: impl FnOnce() -> FetchInit) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -418,24 +410,23 @@ async fn request_headers_match_node_fetch_defaults() {
         FetchInit::with_method(Method::POST).with_body(FetchBody::Text("hi".to_owned()))
     })
     .await;
-    assert_eq!(header_of(&request, "user-agent"), Some("node"), "{request}");
+    assert_eq!(
+        header_of(&request, "user-agent"),
+        Some(concat!("kiana-mcp/", env!("CARGO_PKG_VERSION"))),
+        "{request}"
+    );
     assert_eq!(
         header_of(&request, "accept-encoding"),
         Some("gzip, deflate"),
         "{request}"
     );
     assert_eq!(header_of(&request, "accept"), Some("*/*"), "{request}");
-    // Node 26 的另外两个默认头（finding 7）。
     assert_eq!(
         header_of(&request, "accept-language"),
         Some("*"),
         "{request}"
     );
-    assert_eq!(
-        header_of(&request, "sec-fetch-mode"),
-        Some("cors"),
-        "{request}"
-    );
+    assert_eq!(header_of(&request, "sec-fetch-mode"), None, "{request}");
     assert_eq!(
         header_of(&request, "content-type"),
         Some("text/plain;charset=UTF-8"),

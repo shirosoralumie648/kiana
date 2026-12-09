@@ -12,12 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kiana_config::keybindings::{KeyIdList, KeybindingsConfig, KeybindingsManager};
-use kiana_theme::theme::get_editor_theme;
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::editor::EditorTui;
 use kiana_tui::components::loader::LoaderIndicatorOptions;
 use kiana_tui::components::text_component::StyleFn;
 use kiana_tui::text::visible_width;
+use kiana_tui::theme::theme::get_editor_theme;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Timer};
 
 use kiana_interactive::components::custom_editor::{CustomEditor, CustomEditorOptions};
@@ -111,20 +111,20 @@ fn keeps_idle_status_at_the_same_height_as_standalone_status_indicators() {
 
 #[test]
 fn keeps_the_top_border_unchanged_unless_the_editor_opts_in() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut editor = new_editor(false);
     let mut indicator = WorkingStatusIndicator::new(None, "Working", None, None);
     let standalone_line = indicator.render(20)[1].clone();
     assert!(
         standalone_line.contains(
-            &kiana_theme::THEME
+            &kiana_tui::theme::THEME
                 .get_fg_ansi(ThemeColor::Accent)
                 .expect("theme")
         )
     );
     assert!(
         standalone_line.contains(
-            &kiana_theme::THEME
+            &kiana_tui::theme::THEME
                 .get_fg_ansi(ThemeColor::Muted)
                 .expect("theme")
         )
@@ -139,11 +139,11 @@ fn keeps_the_top_border_unchanged_unless_the_editor_opts_in() {
 
 #[test]
 fn embeds_the_working_indicator_when_the_editor_opts_in() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut editor = new_editor(true);
     assert!(editor.embed_working_status());
     let border: Arc<dyn Fn(&str) -> String + Send + Sync> = Arc::from(
-        kiana_theme::THEME
+        kiana_tui::theme::THEME
             .current()
             .expect("theme")
             .get_thinking_border_color("high"),
@@ -167,7 +167,7 @@ fn embeds_the_working_indicator_when_the_editor_opts_in() {
     assert_eq!(
         top_border
             .split(
-                &kiana_theme::THEME
+                &kiana_tui::theme::THEME
                     .get_fg_ansi(ThemeColor::ThinkingHigh)
                     .expect("theme")
             )
@@ -194,7 +194,7 @@ fn embeds_the_working_indicator_when_the_editor_opts_in() {
 
 #[test]
 fn embeds_compaction_summary_and_retry_labels_within_the_border_width() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut editor = new_editor(true);
     let labels = golden_map("status_labels");
 
@@ -273,7 +273,7 @@ fn embeds_compaction_summary_and_retry_labels_within_the_border_width() {
 
 #[test]
 fn disposes_retry_countdown_updates() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let requests = Rc::new(AtomicUsize::new(0));
     let counter = Rc::clone(&requests);
     let mut retry = RetryStatusIndicator::new(
@@ -296,7 +296,7 @@ fn disposes_retry_countdown_updates() {
 
 #[test]
 fn retry_status_indicator_keeps_an_external_message_until_the_next_countdown_tick() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let pending: PendingCallback = Rc::new(RefCell::new(None));
     let mut retry = RetryStatusIndicator::new(None, 1, 3, 3000.0);
     retry.set_countdown_timer(Box::new(FakeTimer {
@@ -323,7 +323,7 @@ fn retry_status_indicator_keeps_an_external_message_until_the_next_countdown_tic
 
 #[test]
 fn status_indicator_trait_exposes_indicator_and_timer_controls() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let calls = Rc::new(AtomicUsize::new(0));
     let counter = Rc::clone(&calls);
     let request: kiana_tui::components::loader::RequestRenderCallback = Rc::new(move || {
@@ -360,7 +360,7 @@ fn status_indicator_trait_exposes_indicator_and_timer_controls() {
 
 #[test]
 fn retry_status_indicator_exposes_its_countdown_through_the_trait() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut indicator: Box<dyn StatusIndicator> =
         Box::new(RetryStatusIndicator::new(None, 1, 3, 3000.0));
     let pending: PendingCallback = Rc::new(RefCell::new(None));
@@ -375,7 +375,7 @@ fn retry_status_indicator_exposes_its_countdown_through_the_trait() {
 
 #[test]
 fn status_indicator_kinds_and_standalone_rendering_match_the_ts_component() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut working = WorkingStatusIndicator::new(None, "Working", None, None);
     assert_eq!(
         working.kind(),
@@ -524,10 +524,11 @@ fn editor_escape_and_exit_handlers_follow_the_ts_order() {
 
 #[test]
 fn embeds_status_with_scroll_overflow_labels_and_spinner_fallback() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
+    // A ten-row terminal leaves two visible input rows to preserve transcript space.
     let mut editor = new_editor_sized(true, 80, 10);
     let border: Arc<dyn Fn(&str) -> String + Send + Sync> = Arc::from(
-        kiana_theme::THEME
+        kiana_tui::theme::THEME
             .current()
             .expect("theme")
             .get_thinking_border_color("high"),
@@ -548,6 +549,8 @@ fn embeds_status_with_scroll_overflow_labels_and_spinner_fallback() {
             .join("\n"),
     );
     let goldens = golden_map("hidden_borders");
+    let wide = editor.render(120);
+    assert_eq!(wide.len(), 4, "two input rows plus top and bottom borders");
     for width in [120, 80, 40, 20, 14, 13, 12, 10, 8, 4, 1] {
         assert_eq!(
             editor.render(width)[0],

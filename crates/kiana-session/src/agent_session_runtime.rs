@@ -23,8 +23,8 @@
 //!    不做任何替换）
 //! 2. 记录 previous_session_file，准备新的 SessionManager（open / create / in_memory /
 //!    create_branched_session，取决于操作与当前会话是否持久化）
-//! 3. teardown_current：结算旧会话并触发 session_shutdown（顺序见该函数注释）
-//! 4. 调用 create_runtime 工厂重建会话与服务（附 session_start 事件）
+//! 3. 调用 create_runtime 工厂重建候选会话与服务（失败时旧会话完全保持原样）
+//! 4. teardown_current：结算旧会话并触发 session_shutdown（顺序见该函数注释）
 //! 5. apply：把新结果写回 Mutex 后的状态
 //! 6. finish_session_replacement：依次 await rebind_session 与 with_session 回调
 //! ```
@@ -35,7 +35,7 @@
 //! # 宿主回调
 //!
 //! kiana-interactive 通过两者挂接 UI（前者在旧会话 dispose 前**同步**调用，宿主在此
-//! 拆除旧 UI 状态）；kiana-rpc-print 只注册 `set_rebind_session`。后者在每次替换完成
+//! 拆除旧 UI 状态）；kiana-server 只注册 `set_rebind_session`。后者在每次替换完成
 //! 后带上新会话被 await（重新绑定订阅、设置等）。一次完整替换的回调顺序为
 //! `session_shutdown → before_session_invalidate → …工厂重建… → rebind_session → with_session`。
 //!
@@ -43,9 +43,7 @@
 //!
 //! - 所有可失败操作统一返回 [`AgentSessionRuntimeError`]；`Display` 文本逐字对齐 TS 的
 //!   `error.message`，`tests/agent_session_runtime.rs` 用整串比较锁定。
-//! - `session_before_switch` / `session_before_fork` 被取消时返回 `cancelled: true`，
-//!   旧会话保持原样。但替换一旦进入 teardown 就不可回退：工厂失败时旧会话已 dispose、
-//!   `apply` 未执行，getter 仍返回已失效的旧会话（与 TS 的执行顺序一致）。
+//! - `session_before_switch` / `session_before_fork` 被取消或工厂失败时旧会话保持原样。
 //! - `import_from_jsonl` 把 `std::fs` 错误映射成 Node 风格错误文本（`node_fs_error`），
 //!   并保留源文件权限；这些行为由同文件的 import_* 测试锁定。
 //! - TS 用真值判断区分“没给”与“空串”（`parentSession`、`targetLeafId`、
@@ -53,6 +51,8 @@
 //!   空字符串等价于没传。
 
 #![allow(clippy::result_large_err)]
+
+mod cleanup;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -605,7 +605,7 @@ impl AgentSessionRuntime {
             callback();
         }
         session.finish_telemetry().await;
-        session.dispose();
+        session.dispose_and_reap().await;
         // 打断 CacheWarmer 与会话的引用环（见 sdk.rs#CACHE_WARMER_SESSIONS）。
         crate::sdk::release_cache_warmer_session(&session.session_id());
     }
@@ -671,12 +671,7 @@ impl AgentSessionRuntime {
         let cwd = self.cwd();
         assert_session_cwd(&session_manager, &cwd)
             .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
-        self.teardown_current(
-            &session,
-            kiana_ext_api::events::SessionShutdownReason::Resume,
-            session_manager.get_session_file().map(str::to_string),
-        )
-        .await;
+        let target_file = session_manager.get_session_file().map(str::to_string);
         let services = self.services();
         let project_trust_context = options
             .project_trust_context_factory
@@ -693,6 +688,12 @@ impl AgentSessionRuntime {
             project_trust_context,
         })
         .await?;
+        self.teardown_current(
+            &session,
+            kiana_ext_api::events::SessionShutdownReason::Resume,
+            target_file,
+        )
+        .await;
         self.apply(result);
         self.finish_session_replacement(options.with_session).await;
         Ok(SessionReplacementResult { cancelled: false })
@@ -751,12 +752,7 @@ impl AgentSessionRuntime {
             }))?;
         }
         let services = self.services();
-        self.teardown_current(
-            &session,
-            kiana_ext_api::events::SessionShutdownReason::New,
-            session_manager.get_session_file().map(str::to_string),
-        )
-        .await;
+        let target_file = session_manager.get_session_file().map(str::to_string);
         let result = (self.create_runtime)(CreateAgentSessionRuntimeFactoryOptions {
             cwd: cwd.clone(),
             agent_dir: services.agent_dir.clone(),
@@ -768,6 +764,12 @@ impl AgentSessionRuntime {
             project_trust_context: None,
         })
         .await?;
+        self.teardown_current(
+            &session,
+            kiana_ext_api::events::SessionShutdownReason::New,
+            target_file,
+        )
+        .await;
         self.apply(result);
         // TS: `if (options?.setup) { await options.setup(this.session.sessionManager); this.session.refreshContext(); }`
         //
@@ -909,12 +911,7 @@ impl AgentSessionRuntime {
                     id: None,
                     parent_session: Some(current_session_file),
                 }))?;
-                self.teardown_current(
-                    &session,
-                    kiana_ext_api::events::SessionShutdownReason::Fork,
-                    session_manager.get_session_file().map(str::to_string),
-                )
-                .await;
+                let target_file = session_manager.get_session_file().map(str::to_string);
                 let result = (self.create_runtime)(CreateAgentSessionRuntimeFactoryOptions {
                     cwd: cwd.clone(),
                     agent_dir: services.agent_dir.clone(),
@@ -926,6 +923,12 @@ impl AgentSessionRuntime {
                     project_trust_context: None,
                 })
                 .await?;
+                self.teardown_current(
+                    &session,
+                    kiana_ext_api::events::SessionShutdownReason::Fork,
+                    target_file,
+                )
+                .await;
                 self.apply(result);
                 self.finish_session_replacement(options.with_session).await;
                 return Ok(ForkSessionResult {
@@ -947,12 +950,7 @@ impl AgentSessionRuntime {
                 return Err(AgentSessionRuntimeError::FailedToCreateForkedSession);
             }
             let cwd_of_session = session_manager.get_cwd().to_string();
-            self.teardown_current(
-                &session,
-                kiana_ext_api::events::SessionShutdownReason::Fork,
-                session_manager.get_session_file().map(str::to_string),
-            )
-            .await;
+            let target_file = session_manager.get_session_file().map(str::to_string);
             let result = (self.create_runtime)(CreateAgentSessionRuntimeFactoryOptions {
                 cwd: cwd_of_session,
                 agent_dir: services.agent_dir.clone(),
@@ -964,6 +962,12 @@ impl AgentSessionRuntime {
                 project_trust_context: None,
             })
             .await?;
+            self.teardown_current(
+                &session,
+                kiana_ext_api::events::SessionShutdownReason::Fork,
+                target_file,
+            )
+            .await;
             self.apply(result);
             self.finish_session_replacement(options.with_session).await;
             return Ok(ForkSessionResult {
@@ -979,18 +983,8 @@ impl AgentSessionRuntime {
         // 工厂把换出的管理器移交给新会话。分支方式与 persist 模式相同：
         // 无 target_leaf_id 时新开父会话，否则 `create_branched_session`（内存态返回
         // `None` 路径，直接重写内存中的条目链）。
-        self.teardown_current(
-            &session,
-            kiana_ext_api::events::SessionShutdownReason::Fork,
-            session
-                .session_manager()
-                .get_session_file()
-                .map(str::to_string),
-        )
-        .await;
-        let placeholder = SessionManager::in_memory(&cwd, None, None)?;
-        let mut session_manager =
-            session.with_session_manager_mut(|manager| std::mem::replace(manager, placeholder));
+        let mut session_manager = session.with_session_manager_mut(|manager| manager.clone());
+        let target_file = None;
         if is_falsy_id(&target_leaf_id) {
             session_manager.new_session(Some(NewSessionOptions {
                 id: None,
@@ -1011,6 +1005,12 @@ impl AgentSessionRuntime {
             project_trust_context: None,
         })
         .await?;
+        self.teardown_current(
+            &session,
+            kiana_ext_api::events::SessionShutdownReason::Fork,
+            target_file,
+        )
+        .await;
         self.apply(result);
         self.finish_session_replacement(options.with_session).await;
         Ok(ForkSessionResult {
@@ -1032,16 +1032,9 @@ impl AgentSessionRuntime {
     ///    不存在则递归创建（失败映射为 Node 风格 mkdir 错误文本）。
     /// 3. **决定目标文件名**：与源文件同名则原地导入（不复制）；否则撞名时从 1 起追加
     ///    `name-1.ext`、`name-2.ext` … 后缀。
-    /// 4. **替换骨架**：`before_switch("resume", destinationPath)`（可取消）→
-    ///    暂存并打开副本校验 cwd → `copy_file_exclusive`（`COPYFILE_EXCL` 语义）→ 打开
-    ///    最终文件 → teardown → 工厂重建 → apply。与 `switch_session` 不同，本方法不向
-    ///    `finish_session_replacement` 传 `with_session`（TS 伪代码同样调用无参的
-    ///    `finishSessionReplacement()`）。
-    ///
-    /// 复制失败的错误文本、权限保留等行为由 `tests/agent_session_runtime.rs` 的
-    /// `import_maps_copyfile_failures_to_node_error_text`、
-    /// `import_preserves_the_source_file_permissions`、
-    /// `import_maps_mkdir_failures_to_node_error_text` 锁定。
+    /// 4. **替换骨架**：`before_switch("resume", destinationPath)` → 校验 cwd →
+    ///    `copy_file_exclusive` → 打开目标文件 → 工厂重建候选会话 → teardown → apply。
+    ///    工厂失败时清理本次新建副本且旧会话保持原样。
     pub async fn import_from_jsonl(
         &self,
         input_path: &str,
@@ -1165,20 +1158,21 @@ impl AgentSessionRuntime {
             copy_file_exclusive(&staging_path_string, &destination_path, &resolved_path)?;
         }
 
+        let cleanup_copy = || {
+            if !source_already_stored {
+                let _ = std::fs::remove_file(&destination_path);
+            }
+        };
         let session_manager =
-            SessionManager::open(&destination_path, Some(&session_dir), cwd_override)?;
+            SessionManager::open(&destination_path, Some(&session_dir), cwd_override)
+                .inspect_err(|_| cleanup_copy())?;
         if source_already_stored {
             let cwd = self.cwd();
             assert_session_cwd(&session_manager, &cwd)
                 .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
         }
+        let target_file = session_manager.get_session_file().map(str::to_string);
         let services = self.services();
-        self.teardown_current(
-            &session,
-            kiana_ext_api::events::SessionShutdownReason::Resume,
-            session_manager.get_session_file().map(str::to_string),
-        )
-        .await;
         let result = (self.create_runtime)(CreateAgentSessionRuntimeFactoryOptions {
             cwd: session_manager.get_cwd().to_string(),
             agent_dir: services.agent_dir.clone(),
@@ -1189,7 +1183,14 @@ impl AgentSessionRuntime {
             )),
             project_trust_context: None,
         })
-        .await?;
+        .await
+        .inspect_err(|_| cleanup_copy())?;
+        self.teardown_current(
+            &session,
+            kiana_ext_api::events::SessionShutdownReason::Resume,
+            target_file,
+        )
+        .await;
         self.apply(result);
         self.finish_session_replacement(None).await;
         Ok(SessionReplacementResult { cancelled: false })
@@ -1224,15 +1225,9 @@ impl AgentSessionRuntime {
             callback();
         }
         session.finish_telemetry().await;
-        session.dispose();
+        session.dispose_and_reap().await;
         // 打断 CacheWarmer 与会话的引用环（见 sdk.rs#CACHE_WARMER_SESSIONS）。
         crate::sdk::release_cache_warmer_session(&session.session_id());
-    }
-}
-
-impl Drop for AgentSessionRuntime {
-    fn drop(&mut self) {
-        self.session().cancel_telemetry();
     }
 }
 

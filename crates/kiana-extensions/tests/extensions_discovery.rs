@@ -563,7 +563,7 @@ async fn resolves_dependencies_from_extension_s_own_node_modules() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn registers_message_and_entry_renderers() {
+async fn loads_an_extension_registering_markdown_and_visual_renderers() {
     let harness = LoaderHarness::new();
     let root = temp_root();
     write_file(
@@ -589,11 +589,13 @@ export default function(kiana) {
     assert_eq!(result.errors, Vec::new());
     assert_eq!(result.extensions.len(), 1);
     assert!(result.extensions[0].markdown_transformer.is_some());
+    #[cfg(feature = "tui")]
     assert!(
         result.extensions[0]
             .message_renderers
             .contains_key("my-custom-type")
     );
+    #[cfg(feature = "tui")]
     assert!(
         result.extensions[0]
             .entry_renderers

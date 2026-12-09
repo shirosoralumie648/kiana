@@ -15,7 +15,7 @@ fn snapshot_text(text: &str) -> String {
 #[tokio::test]
 async fn preview_apply_cancel() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let temp = tempfile::tempdir().unwrap();
         let custom = temp.path().join("custom.json");
         std::fs::write(
@@ -42,20 +42,26 @@ async fn preview_apply_cancel() {
         mode.test_dispatch_submit("/theme");
         let entered = mode.test_selector_render_text();
         assert!(
-            entered.contains("(builtin)") && entered.contains("(custom)"),
+            entered.contains("(builtin)") && entered.contains("islands-dark"),
             "{entered}"
         );
         insta::assert_snapshot!("enter", snapshot_text(&entered));
         mode.test_ui_handle_input("\x1b[B");
         common::yield_tasks(5).await;
-        assert_eq!(kiana_theme::current_theme_name().as_deref(), Some("light"));
+        assert_eq!(
+            kiana_tui::theme::current_theme_name().as_deref(),
+            Some("light")
+        );
         let preview = mode.test_selector_render_text();
         assert_ne!(preview, entered);
         insta::assert_snapshot!("preview", snapshot_text(&preview));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         mode.test_ui_handle_input("\x1b");
         common::yield_tasks(5).await;
-        assert_eq!(kiana_theme::current_theme_name().as_deref(), Some("dark"));
+        assert_eq!(
+            kiana_tui::theme::current_theme_name().as_deref(),
+            Some("dark")
+        );
         assert_eq!(std::fs::read(&path).unwrap(), original);
         mode.test_dispatch_submit("/theme nosuch");
         assert!(mode.chat_render_text().contains("Unknown theme: nosuch"));
@@ -63,9 +69,14 @@ async fn preview_apply_cancel() {
         mode.test_dispatch_submit("/theme");
         mode.test_ui_handle_input("\x1b[A");
         common::yield_tasks(5).await;
+        let custom_preview = mode.test_selector_render_text();
+        assert!(custom_preview.contains("custom") && custom_preview.contains("(custom)"));
         mode.test_ui_handle_input("\r");
         common::yield_tasks(8).await;
-        assert_eq!(kiana_theme::current_theme_name().as_deref(), Some("custom"));
+        assert_eq!(
+            kiana_tui::theme::current_theme_name().as_deref(),
+            Some("custom")
+        );
         let mut expected = kiana_json::parse(&String::from_utf8(original).unwrap()).unwrap();
         expected["theme"] = json!("custom");
         assert_eq!(
@@ -76,12 +87,20 @@ async fn preview_apply_cancel() {
         insta::assert_snapshot!("saved", snapshot_text(&mode.test_selector_render_text()));
         let saved = std::fs::read(&path).unwrap();
         let lock = kiana_config::atomic_file::acquire_lock_sync_with_retry(&path).unwrap();
-        mode.test_ui_handle_input("\x1b[A");
-        common::yield_tasks(5).await;
-        assert_eq!(kiana_theme::current_theme_name().as_deref(), Some("system"));
+        for _ in 0..3 {
+            mode.test_ui_handle_input("\x1b[B");
+            common::yield_tasks(5).await;
+        }
+        assert_eq!(
+            kiana_tui::theme::current_theme_name().as_deref(),
+            Some("system")
+        );
         mode.test_ui_handle_input("\r");
         common::yield_tasks(8).await;
-        assert_eq!(kiana_theme::current_theme_name().as_deref(), Some("custom"));
+        assert_eq!(
+            kiana_tui::theme::current_theme_name().as_deref(),
+            Some("custom")
+        );
         assert!(!mode.test_has_active_selector());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         drop(lock);

@@ -3,7 +3,7 @@
 //! TS: `packages/ai/src/providers/google.ts`
 //!
 //! 固定参数：id `google`、base URL `https://generativelanguage.googleapis.com/v1beta`、
-//! 环境变量鉴权 `GEMINI_API_KEY`、chat 实现 `google-generative-ai`，模型目录来自编译期
+//! 环境变量鉴权优先使用 `GEMINI_API_KEY`，其次使用 `GOOGLE_API_KEY`。模型目录来自编译期
 //! 静态表。Google AI Studio 只有 API key，没有 OAuth 分支。
 //!
 //! 调用方：[`crate::providers::all::builtin_providers`]；`expect` 的依据见 `providers`
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::api::google_generative_ai::google_generative_ai_api;
 use crate::auth::helpers::env_api_key_auth;
 use crate::auth::types::ProviderAuth;
+use crate::env_api_keys::GEMINI_API_KEY_ENV_VARS;
 use crate::models::{CreateProviderOptions, Provider, create_provider};
 use crate::providers::catalog_chat_models;
 
@@ -26,7 +27,7 @@ pub fn google_provider() -> Arc<dyn Provider> {
         name: Some("Google".into()),
         base_url: Some("https://generativelanguage.googleapis.com/v1beta".into()),
         auth: ProviderAuth {
-            api_key: Some(env_api_key_auth("Gemini API key", &["GEMINI_API_KEY"])),
+            api_key: Some(env_api_key_auth("Gemini API key", GEMINI_API_KEY_ENV_VARS)),
             oauth: None,
         },
         models: catalog_chat_models("google"),

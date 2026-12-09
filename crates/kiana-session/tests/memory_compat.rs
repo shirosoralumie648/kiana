@@ -10,7 +10,10 @@ use std::process::Command;
 use common::{HarnessOptions, create_harness, run};
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::schema::Settings;
-use kiana_memory::{FileExtractionStore, MemoryConfig, MemoryScope, MemoryStore, ScopePaths};
+use kiana_memory::{
+    EXTRACTION_STATE_FORMAT_VERSION, FileExtractionStore, MemoryConfig, MemoryScope, MemoryStore,
+    ScopePaths,
+};
 use kiana_session::memory_admin::{AuditRecord, MemoryAdmin, MemoryEntrySummary, format_list};
 use kiana_session::memory_config::resolve_memory_settings_for_session_with_override;
 use serde_json::json;
@@ -139,7 +142,7 @@ fn v1_fixture_lists_unchanged() {
     let state = FileExtractionStore::for_scope(&paths, config.lock_timeout)
         .load()
         .unwrap();
-    assert_eq!(state.version, 1);
+    assert_eq!(state.version, EXTRACTION_STATE_FORMAT_VERSION);
     assert_eq!(state.revision, 1);
     assert_eq!(state.watermark_ms, 1_736_164_800_000);
     assert_eq!(state.watermark_session.as_deref(), Some("deployment-notes"));
@@ -248,14 +251,10 @@ async fn system_prompt_bytes_unchanged_without_summary() {
 }
 
 #[tokio::test]
-async fn system_prompt_includes_summary_block() {
+async fn system_prompt_excludes_untrusted_summary() {
     run(async {
         let with_summary = system_prompt_index(Some(SUMMARY)).await;
-        assert_eq!(
-            with_summary,
-            format!("{BASELINE_INDEX}\n<memory-summary>\n{SUMMARY}\n</memory-summary>")
-        );
-        insta::assert_snapshot!("memory_prompt_with_summary", with_summary);
+        assert_eq!(with_summary, BASELINE_INDEX);
     })
     .await;
 }

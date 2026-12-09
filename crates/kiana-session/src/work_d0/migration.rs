@@ -1,23 +1,25 @@
 //! v2 Work 账本的只读预演、显式切换和隔离回退。
 
+mod backup;
+
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use kiana_chord::context::BACKGROUND_CONTEXT;
-use kiana_durable::session::create_session;
-use kiana_durable::storage::jsonl::{JsonlStorageOptions, open_node_jsonl_storage};
-use kiana_durable::{
+use kiana_core::storage::jsonl::{JsonlStorageOptions, open_node_jsonl_storage};
+use kiana_core::storage::session::create_session;
+use kiana_core::storage::{
     BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, JsonObject, SessionChange, Tx,
     define_doc,
 };
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use backup::{backup_manifest, read_backup, read_backup_json, sync_directory, write_backup};
 
 use crate::acceptance::AcceptanceStatus;
 use crate::subagent::work::{RunId, WORK_PROTOCOL_VERSION, WorkTerminal};
@@ -33,7 +35,6 @@ use super::types::{
 };
 
 const V2_SCHEMA_VERSION: u32 = 2;
-const SOURCE_FILE: &str = "work-ledger-v2.json";
 const MANIFEST_FILE: &str = "work-ledger-backup.json";
 const MAIN_FILE: &str = "main.jsonl";
 
@@ -247,14 +248,13 @@ async fn scan_native(
         temp.path()
             .to_str()
             .ok_or_else(|| io::Error::other("temporary path is not UTF-8"))?,
-        &**BACKGROUND_CONTEXT,
-        JsonlStorageOptions { fsync: false },
+        JsonlStorageOptions { fsync: true },
     )
     .await
     .map_err(storage_failure)?;
     let session = create_session(Arc::new(storage));
     let source = session
-        .snapshot(&legacy_target(), &**BACKGROUND_CONTEXT)
+        .snapshot(&legacy_target())
         .await
         .map_err(storage_failure)?;
     Ok(source.map(|source| {
@@ -413,6 +413,8 @@ struct V2Header {
     #[serde(default)]
     runs: BTreeMap<String, V2Run>,
     objective: String,
+    #[serde(default)]
+    control: super::control::WorkControl,
     default_profile: String,
     #[serde(rename = "createdAtMs")]
     _created_at_ms: u64,
@@ -489,7 +491,7 @@ fn legacy_u64(value: &Value) -> Option<u64> {
 }
 
 fn convert(key: &str, raw: &Value) -> Result<(MigrationIdentity, WorkConversion), String> {
-    let header: V2Header =
+    let mut header: V2Header =
         serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
     let work_id = legacy_id(&header.work_id)
         .filter(|id| *id > 0 && id.to_string() == key)
@@ -562,7 +564,7 @@ fn convert(key: &str, raw: &Value) -> Result<(MigrationIdentity, WorkConversion)
         work_uid: header.work_uid.clone(),
         legacy_work_id: key.to_owned(),
         owner: header.owner_conversation_id.clone(),
-        conversation_id: header.conversation_id,
+        conversation_id: header.conversation_id.clone(),
         detached,
     };
     let mut gaps = vec![LegacyEvidenceGap::NoIndependentVerdictBinding];
@@ -604,7 +606,7 @@ fn convert(key: &str, raw: &Value) -> Result<(MigrationIdentity, WorkConversion)
         lifecycle = WorkLifecycleV3::Submitted;
     }
     // 只读引用和待对账的历史活动 Run 只保留在归档中。
-    let mut active_run = header.active_run_id;
+    let mut active_run = header.active_run_id.take();
     if (detached || manual_reconciliation) && active_run.take().is_some() {
         lifecycle = WorkLifecycleV3::NeedsManualReconciliation;
         gaps.push(LegacyEvidenceGap::ActiveRunNeedsReconciliation);
@@ -613,18 +615,29 @@ fn convert(key: &str, raw: &Value) -> Result<(MigrationIdentity, WorkConversion)
         work_uid: header.work_uid.clone(),
         legacy_lifecycle: header.state,
         legacy_evidence_gaps: gaps,
-        state: WorkLedgerV3 {
-            work_uid: header.work_uid,
-            owner: header.owner_conversation_id,
-            detached,
-            revision: WorkRevision(1),
-            lifecycle,
-            active_run,
-            run_terminal: terminal,
-            journal_cursor: JournalSeq(1),
-        },
+        state: adopted_state(header, detached, lifecycle, active_run, terminal),
     };
     Ok((identity, conversion))
+}
+
+fn adopted_state(
+    header: V2Header,
+    detached: bool,
+    lifecycle: WorkLifecycleV3,
+    active_run: Option<RunId>,
+    terminal: Option<RunTerminalProjection>,
+) -> WorkLedgerV3 {
+    WorkLedgerV3 {
+        work_uid: header.work_uid,
+        owner: header.owner_conversation_id,
+        detached,
+        revision: WorkRevision(1),
+        lifecycle,
+        active_run,
+        run_terminal: terminal,
+        journal_cursor: JournalSeq(1),
+        control: header.control,
+    }
 }
 
 fn terminal_outcome(terminal: &WorkTerminal) -> RunTerminalOutcome {
@@ -654,14 +667,6 @@ pub struct AdoptionReceipt {
 pub struct MigrationProjection {
     pub cursor: JournalSeq,
     pub replay_count: usize,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BackupManifest {
-    slot: String,
-    migration_id: String,
-    source_fingerprint: Digest,
 }
 
 type CrashHook<'a> = dyn Fn(MigrationCrashPoint) -> bool + Send + Sync + 'a;
@@ -834,91 +839,9 @@ fn storage_failure(error: impl ToString) -> MigrationError {
     CommitError::Storage(error.to_string()).into()
 }
 
-fn backup_manifest(store: &DurableWorkLedgerV3, receipt: &AdoptionReceipt) -> BackupManifest {
-    BackupManifest {
-        slot: store.slot().to_owned(),
-        migration_id: receipt.migration_id.clone(),
-        source_fingerprint: receipt.source_fingerprint.clone(),
-    }
-}
-
-fn write_backup(
-    store: &DurableWorkLedgerV3,
-    dir: &Path,
-    receipt: &AdoptionReceipt,
-    source: &str,
-) -> Result<(), MigrationError> {
-    if let Some(slot) = store.storage_path()
-        && let Some(ancestor) = dir.ancestors().find(|path| path.is_dir())
-        && ancestor.canonicalize()?.starts_with(slot.canonicalize()?)
-    {
-        return Err(MigrationError::BackupMismatch(
-            "backup is inside the live work slot".into(),
-        ));
-    }
-    fs::create_dir_all(dir)?;
-    let manifest = backup_manifest(store, receipt);
-    persist_backup_file(dir, SOURCE_FILE, source.as_bytes())?;
-    persist_backup_file(dir, MANIFEST_FILE, canonical(&manifest)?.as_bytes())?;
-    let (verified, bytes) = read_backup(dir)?;
-    if verified != manifest || bytes != source.as_bytes() {
-        return Err(MigrationError::BackupMismatch(
-            "backup differs from frozen source".into(),
-        ));
-    }
-    sync_directory(dir)?;
-    if let Some(parent) = dir.canonicalize()?.parent() {
-        sync_directory(parent)?;
-    }
-    Ok(())
-}
-
-fn persist_backup_file(dir: &Path, name: &str, contents: &[u8]) -> Result<(), MigrationError> {
-    let path = dir.join(name);
-    if !path.exists() {
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(contents)?;
-        temp.as_file().sync_all()?;
-        if let Err(error) = temp.persist_noclobber(&path)
-            && error.error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error.error.into());
-        }
-    }
-    if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != contents {
-        return Err(MigrationError::BackupMismatch(format!(
-            "backup file {name} differs"
-        )));
-    }
-    Ok(())
-}
-
-fn read_backup(dir: &Path) -> Result<(BackupManifest, Vec<u8>), MigrationError> {
-    let manifest: BackupManifest = read_backup_json(&fs::read(dir.join(MANIFEST_FILE))?)?;
-    let bytes = fs::read(dir.join(SOURCE_FILE))?;
-    if Digest::from_bytes(&bytes) != manifest.source_fingerprint {
-        return Err(MigrationError::BackupMismatch(
-            "source SHA-256 differs".into(),
-        ));
-    }
-    Ok((manifest, bytes))
-}
-
-fn read_backup_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MigrationError> {
-    serde_json::from_slice(bytes).map_err(|error| MigrationError::BackupMismatch(error.to_string()))
-}
-
 fn canonical(value: &impl Serialize) -> Result<String, MigrationError> {
     let value = serde_json::to_value(value).map_err(storage_failure)?;
     Ok(canonical_json_string(&value))
-}
-
-fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 /// 从已提交的迁移事件补齐独立投影。游标与计数原子更新，重复恢复为空操作。
@@ -1043,7 +966,7 @@ struct RestoreV2<'a>(&'a JsonObject);
 impl SessionChange for RestoreV2<'_> {
     async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn Any + Send>, BoxError> {
         let mut draft = tx.doc(&legacy_target()).await?;
-        if !legacy_absent(draft.value()) {
+        if !legacy_absent(&draft.value()) {
             return Err(MigrationError::AdoptionConflict.into());
         }
         *draft.value_mut() = self.0.clone();

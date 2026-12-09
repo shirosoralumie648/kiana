@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ContentCapture;
 use crate::capture::{CAPTURE_MESSAGE_CONTENT_ENV, DEFAULT_CONTENT_CAPTURE_MAX_CHARS};
+use crate::env::parse_env_bool;
+use crate::privacy_pipelines::{REDACTED, scrub_text};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MAX_QUEUED_PER_SIGNAL: usize = 2_048;
@@ -214,8 +216,16 @@ fn signal_endpoint(
     Some(url.into())
 }
 
-pub(super) fn offline(settings: &TelemetrySettings, env: &impl Fn(&str) -> Option<String>) -> bool {
-    settings.offline || env("KIANA_OFFLINE").is_some_and(|value| !value.is_empty())
+pub(super) fn export_enabled(
+    settings: &TelemetrySettings,
+    env: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    settings.enabled
+        && !settings.offline
+        && !env("KIANA_OFFLINE").is_some_and(|value| parse_env_bool(&value) == Some(true))
+        && !env("OTEL_SDK_DISABLED").is_some_and(|value| parse_env_bool(&value) == Some(true))
+        // Treat every explicit value outside the true set as an opt-out.
+        && env("KIANA_TELEMETRY").is_none_or(|value| parse_env_bool(&value) == Some(true))
 }
 
 /// Resolves a signal field by field. The environment lookup can be supplied by the caller.
@@ -224,73 +234,231 @@ pub fn resolve_signal(
     signal: OtlpSignal,
     env: impl Fn(&str) -> Option<String>,
 ) -> ResolvedSignalConfig {
+    resolve_signal_with_headers_source(settings, signal, &env).0
+}
+
+pub(super) fn resolve_signal_with_headers_source(
+    settings: &TelemetrySettings,
+    signal: OtlpSignal,
+    env: &impl Fn(&str) -> Option<String>,
+) -> (ResolvedSignalConfig, String) {
     let config = match signal {
         OtlpSignal::Traces => &settings.traces,
         OtlpSignal::Metrics => &settings.metrics,
         OtlpSignal::Logs => &settings.logs,
     };
-    let specific = |field| env(&format!("OTEL_EXPORTER_OTLP_{}_{field}", signal.env_name()));
-    let generic = |field| env(&format!("OTEL_EXPORTER_OTLP_{field}"));
-    let field = |name| specific(name).or_else(|| generic(name));
-
-    let specific_endpoint = specific("ENDPOINT");
-    let endpoint = specific_endpoint
-        .clone()
-        .or_else(|| generic("ENDPOINT"))
-        .or_else(|| config.endpoint.clone())
-        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned());
-    let protocol = field("PROTOCOL")
-        .or_else(|| config.protocol.clone())
-        .as_deref()
-        .map_or(Some(OtlpProtocol::HttpProtobuf), OtlpProtocol::parse);
-    let timeout_ms = field("TIMEOUT")
-        .map_or(config.timeout_ms.or(Some(DEFAULT_TIMEOUT_MS)), |value| {
-            value.trim().parse().ok()
+    let specific_key = |field| format!("OTEL_EXPORTER_OTLP_{}_{field}", signal.env_name());
+    let field = |name| {
+        let specific = specific_key(name);
+        env(&specific).map(|value| (value, specific)).or_else(|| {
+            let generic = format!("OTEL_EXPORTER_OTLP_{name}");
+            env(&generic).map(|value| (value, generic))
         })
-        .filter(|&value| {
-            value > 0
-                && std::time::Instant::now()
-                    .checked_add(std::time::Duration::from_millis(value))
-                    .is_some()
-        });
-    let headers = field("HEADERS")
-        .map(|raw| parse_headers(&raw))
-        .or_else(|| config.headers.clone())
-        .unwrap_or_default();
+    };
+    let setting = |field| format!("telemetry.{}.{field}", signal.as_str());
+
+    let (endpoint, endpoint_source) = field("ENDPOINT").unwrap_or_else(|| {
+        (
+            config
+                .endpoint
+                .as_deref()
+                .unwrap_or(DEFAULT_ENDPOINT)
+                .to_owned(),
+            setting("endpoint"),
+        )
+    });
+    let (protocol_value, protocol_source) = field("PROTOCOL").unwrap_or_else(|| {
+        (
+            config
+                .protocol
+                .as_deref()
+                .unwrap_or("http/protobuf")
+                .to_owned(),
+            setting("protocol"),
+        )
+    });
+    let protocol = OtlpProtocol::parse(&protocol_value);
+    let (timeout_value, timeout_source) = field("TIMEOUT").unwrap_or_else(|| {
+        (
+            config.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).to_string(),
+            setting("timeoutMs"),
+        )
+    });
+    let timeout_ms = timeout_value.trim().parse().ok().filter(|&value| {
+        value > 0
+            && std::time::Instant::now()
+                .checked_add(std::time::Duration::from_millis(value))
+                .is_some()
+    });
+    let (headers, headers_source) = field("HEADERS").map_or_else(
+        || {
+            (
+                config.headers.clone().unwrap_or_default(),
+                setting("headers"),
+            )
+        },
+        |(raw, source)| (parse_headers(&raw), source),
+    );
     let resolved_endpoint = signal_endpoint(
         &endpoint,
         signal,
         protocol.unwrap_or(OtlpProtocol::HttpProtobuf),
-        specific_endpoint.is_some(),
+        endpoint_source == specific_key("ENDPOINT"),
     );
     let invalid_field = if resolved_endpoint.is_none() {
-        Some("endpoint")
+        Some((
+            "endpoint",
+            &endpoint,
+            &endpoint_source,
+            "Expected an http:// or https:// URL (for example, http://localhost:4318).",
+        ))
     } else if protocol.is_none() {
-        Some("protocol")
+        Some((
+            "protocol",
+            &protocol_value,
+            &protocol_source,
+            "Valid values: http/protobuf, http/json, grpc (aliases: http_protobuf, protobuf, http_json, json).",
+        ))
     } else if timeout_ms.is_none() {
-        Some("timeout")
+        Some((
+            "timeout",
+            &timeout_value,
+            &timeout_source,
+            "Expected a positive integer in milliseconds within the supported range (for example, 5000).",
+        ))
     } else {
         None
     };
-    let error = invalid_field.map(|field| format!("{}: invalid OTLP {field}", signal.as_str()));
+    let error = invalid_field.map(|(field, value, source, hint)| {
+        let value = diagnostic_value(value);
+        format!(
+            "{}: invalid OTLP {field} {value:?} (from {source}). {hint}",
+            signal.as_str()
+        )
+    });
     let enabled = error.is_none()
-        && settings.enabled
-        && !offline(settings, &env)
-        && !env("OTEL_SDK_DISABLED").is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
-        && !env("KIANA_TELEMETRY").is_some_and(|value| value.trim() == "0")
+        && export_enabled(settings, env)
         && !env(&format!("OTEL_{}_EXPORTER", signal.env_name()))
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"));
 
-    ResolvedSignalConfig {
-        enabled,
-        endpoint: resolved_endpoint.unwrap_or(endpoint),
-        protocol: protocol.unwrap_or(OtlpProtocol::HttpProtobuf),
-        headers,
-        timeout_ms: timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
-        max_queued_per_signal: config
-            .max_queued_per_signal
-            .unwrap_or(settings.max_queued_per_signal)
-            .clamp(64, 65_536),
-        error,
+    (
+        ResolvedSignalConfig {
+            enabled,
+            endpoint: resolved_endpoint.unwrap_or(endpoint),
+            protocol: protocol.unwrap_or(OtlpProtocol::HttpProtobuf),
+            headers,
+            timeout_ms: timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+            max_queued_per_signal: config
+                .max_queued_per_signal
+                .unwrap_or(settings.max_queued_per_signal)
+                .clamp(64, 65_536),
+            error,
+        },
+        headers_source,
+    )
+}
+
+pub(super) fn diagnostic_value(value: &str) -> String {
+    // Drop URL query/fragment contents and userinfo even for a malformed URL.
+    let value = value.split(['?', '#']).next().unwrap_or_default();
+    let mut value = match value.rsplit_once('@') {
+        Some((prefix, target)) => {
+            let scheme = prefix.split_once("://").map_or("", |(scheme, _)| scheme);
+            if scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
+            {
+                format!("{scheme}://{REDACTED}@{target}")
+            } else {
+                format!("{REDACTED}@{target}")
+            }
+        }
+        None => value.to_owned(),
+    };
+    scrub_text(&mut value, true);
+    if let Some((end, _)) = value.char_indices().nth(120) {
+        value.truncate(end);
+        value.push('…');
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_error_reports_the_invalid_value_source_and_supported_protocols() {
+        let settings = TelemetrySettings {
+            traces: OtlpSignalConfig {
+                protocol: Some("http".into()),
+                ..OtlpSignalConfig::default()
+            },
+            ..TelemetrySettings::default()
+        };
+        let signal = OtlpSignal::Traces;
+        let from_settings = resolve_signal(&settings, signal, |_| None);
+        assert!(!from_settings.enabled);
+        let from_settings = from_settings.error.unwrap();
+        assert!(from_settings.contains("invalid OTLP protocol \"http\""));
+        assert!(from_settings.contains("from telemetry.traces.protocol"));
+
+        let env = |key: &str| (key == "OTEL_EXPORTER_OTLP_PROTOCOL").then(|| "http".into());
+        let generic = resolve_signal(&settings, signal, env).error.unwrap();
+        assert!(generic.contains("invalid OTLP protocol \"http\""));
+        assert!(generic.contains("from OTEL_EXPORTER_OTLP_PROTOCOL"));
+        assert!(generic.contains("Valid values: http/protobuf, http/json, grpc"));
+        assert!(generic.contains("http_protobuf, protobuf, http_json, json"));
+
+        let signal_override = |key: &str| match key {
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL" => Some("other".into()),
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => Some(" GrPC ".into()),
+            _ => None,
+        };
+        let specific = resolve_signal(&settings, signal, signal_override)
+            .error
+            .unwrap();
+        assert!(specific.contains("invalid OTLP protocol \"other\""));
+        assert!(specific.contains("from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"));
+        let metrics = resolve_signal(&settings, OtlpSignal::Metrics, signal_override);
+        assert!(metrics.enabled);
+        assert_eq!(metrics.protocol, OtlpProtocol::Grpc);
+    }
+
+    #[test]
+    fn invalid_configuration_diagnostics_redact_credentials_and_show_expected_formats() {
+        let settings = TelemetrySettings::default();
+        let traces = resolve_signal(&settings, OtlpSignal::Traces, |key| {
+            (key == "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                .then(|| "ftp://collector-user:collector-pass@collector?opaque=hidden-query".into())
+        });
+        let endpoint_error = traces.error.unwrap();
+        assert!(endpoint_error.contains("from OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"));
+        assert!(endpoint_error.contains("Expected an http:// or https:// URL"));
+        assert!(endpoint_error.contains("ftp://[REDACTED]@collector"));
+        for secret in ["collector-user", "collector-pass", "hidden-query"] {
+            assert!(!endpoint_error.contains(secret));
+        }
+
+        let protocol_error = resolve_signal(&settings, OtlpSignal::Logs, |key| {
+            (key == "OTEL_EXPORTER_OTLP_PROTOCOL")
+                .then(|| "Authorization=Bearer sensitive-credential\ninvalid".into())
+        })
+        .error
+        .unwrap();
+        assert!(protocol_error.contains(REDACTED));
+        assert!(!protocol_error.contains("sensitive-credential"));
+        assert!(!protocol_error.contains('\n'));
+
+        let timeout_error = resolve_signal(&settings, OtlpSignal::Metrics, |key| {
+            (key == "OTEL_EXPORTER_OTLP_TIMEOUT").then(|| "0".into())
+        })
+        .error
+        .unwrap();
+        assert!(
+            timeout_error.contains("invalid OTLP timeout \"0\" (from OTEL_EXPORTER_OTLP_TIMEOUT)")
+        );
+        assert!(timeout_error.contains("Expected a positive integer in milliseconds"));
     }
 }

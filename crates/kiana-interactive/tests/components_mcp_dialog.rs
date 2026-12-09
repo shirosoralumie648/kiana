@@ -1,9 +1,5 @@
 //! `McpDialog` 的渲染/按键/启停回调测试。
 //!
-//! 组件文件通过 `#[path]` 直接编进测试 crate：`components/mod.rs` 由 Integrate agent
-//! 统一声明，本任务不修改共享文件。组件内部不引用 `crate::components::…` 的其它组件，
-//! 因此这里不需要 `components` 命名空间垫片（与 `tests/permissions_dialog.rs` 的差别）。
-//!
 //! 锁定行为：
 //! - 配置读取复用 `load_mcp_config`：全局 + 项目 `mcp.json`、项目覆盖的 `override` 路径、
 //!   未受信时不读项目文件；
@@ -24,10 +20,10 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 use indexmap::IndexMap;
-use kiana_builtin_extensions::mcp::config::{
+use kiana_extensions::builtins::mcp::config::{
     LoadMcpConfigOptions, McpExposure, McpServerScope, load_mcp_config,
 };
-use kiana_builtin_extensions::mcp::runtime::{McpServerStatus, McpServerStatusState};
+use kiana_extensions::builtins::mcp::runtime::{McpServerStatus, McpServerStatusState};
 use kiana_tui::text::visible_width;
 use kiana_tui::tui::Component;
 use mcp_dialog::{
@@ -43,7 +39,7 @@ use mcp_dialog::{
 fn setup() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 

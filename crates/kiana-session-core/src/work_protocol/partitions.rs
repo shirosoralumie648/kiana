@@ -1,3 +1,5 @@
+//! Parameters and projections for v3 partition reads.
+
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -8,128 +10,24 @@ use super::commands::{AcceptanceKey, ApprovalRequest};
 use super::errors::ErrorCode;
 use super::foreground::{AcceptanceView, InboxCounts, ReceiptStatus, WorkLifecycle};
 
+mod pagination;
+
+pub use pagination::{
+    CompileReadParams, FactsListParams, MAX_PAGE_LIMIT, MemoryCandidatesParams, NotModified,
+    PageMeta, ReadPage, ReadPageResult, ReadParams, ReadResult, ReadView, ReceiptReadParams,
+    ReceiptsListParams, WorkReadParams,
+};
+
+/// Number of distinct partition projections in the v3 read protocol.
 pub const READ_PARTITION_COUNT: usize = 17;
+/// Number of v3 methods that read a partition or session view.
 pub const READ_METHOD_COUNT: usize = 19;
-pub const MAX_PAGE_LIMIT: u32 = 200;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadParams {
-    pub limit: Option<u32>,
-    pub cursor: Option<String>,
-    pub etag: Option<String>,
-    pub as_of_seq: Option<u64>,
-}
-
-impl ReadParams {
-    pub fn effective_limit(&self, default: u32) -> u32 {
-        self.limit.unwrap_or(default).clamp(1, MAX_PAGE_LIMIT)
-    }
-
-    pub fn check_retention(&self, earliest_seq: u64) -> Result<(), super::errors::ProtocolError> {
-        if self.as_of_seq.is_some_and(|seq| seq < earliest_seq) {
-            return Err(super::errors::ProtocolError::with_data(
-                ErrorCode::RetentionExpired,
-                serde_json::json!({"earliest_seq": earliest_seq}),
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkReadParams {
-    pub work_uid: String,
-    #[serde(flatten)]
-    pub page: ReadParams,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReceiptReadParams {
-    pub work_uid: String,
-    pub receipt_id: String,
-    #[serde(flatten)]
-    pub page: ReadParams,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReceiptsListParams {
-    pub work_uid: String,
-    pub status: Option<ReceiptStatus>,
-    #[serde(flatten)]
-    pub page: ReadParams,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FactsListParams {
-    pub work_uid: String,
-    pub state: Option<FactState>,
-    #[serde(flatten)]
-    pub page: ReadParams,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryCandidatesParams {
-    pub work_uid: String,
-    pub state: Option<MemoryCandidateState>,
-    #[serde(flatten)]
-    pub page: ReadParams,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompileReadParams {
-    pub work_uid: String,
-    pub run_id: String,
-    #[serde(flatten)]
-    pub page: ReadParams,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageMeta {
-    pub as_of_seq: u64,
-    pub etag: String,
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadPage<T> {
-    pub items: Vec<T>,
-    #[serde(flatten)]
-    pub meta: PageMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadView<T> {
-    pub view: T,
-    pub as_of_seq: u64,
-    pub etag: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NotModified {
-    pub not_modified: bool,
-    pub as_of_seq: u64,
-    pub etag: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ReadResult<T> {
-    View(ReadView<T>),
-    NotModified(NotModified),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ReadPageResult<T> {
-    Page(ReadPage<T>),
-    NotModified(NotModified),
-}
-
-wire_enum!(MustNotChangeKind {
+wire_enum!("Specifies whether a Work constraint is active or has been removed.", MustNotChangeKind {
     Active => "active",
     Tombstone => "tombstone",
 });
 
+/// Versioned constraint that scopes acceptable Work changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MustNotChange {
     pub constraint_id: String,
@@ -138,6 +36,7 @@ pub struct MustNotChange {
     pub constraint: Option<String>,
 }
 
+/// Objective and constraints bound to a Work's current intent revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalContract {
     pub objective: String,
@@ -145,6 +44,7 @@ pub struct GoalContract {
     pub must_not: Vec<MustNotChange>,
 }
 
+/// Identity, lifecycle, current goal, and revisions for a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkHeader {
     pub work_uid: String,
@@ -156,7 +56,7 @@ pub struct WorkHeader {
     pub goal_contract: GoalContract,
 }
 
-wire_enum!(PlanNodeState {
+wire_enum!("Lifecycle state of an individual plan node.", PlanNodeState {
     Pending => "Pending",
     Ready => "Ready",
     Running => "Running",
@@ -166,6 +66,7 @@ wire_enum!(PlanNodeState {
     Cancelled => "Cancelled",
 });
 
+/// Projected plan node with its execution state and dependencies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanNodeView {
     pub node_id: String,
@@ -175,6 +76,7 @@ pub struct PlanNodeView {
     pub child_work_uid: Option<String>,
 }
 
+/// Progress counters belonging to a Work plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressView {
     pub completed: u32,
@@ -182,6 +84,7 @@ pub struct ProgressView {
     pub blocked: u32,
 }
 
+/// Plan nodes and progress currently relevant to executing a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanFrontier {
     pub work_uid: String,
@@ -191,6 +94,7 @@ pub struct PlanFrontier {
     pub progress: ProgressView,
 }
 
+/// Parameters for reading the plan changes between graph revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanDiffParams {
     pub work_uid: String,
@@ -200,6 +104,7 @@ pub struct PlanDiffParams {
     pub page: ReadParams,
 }
 
+/// Changes to the Work plan between two graph revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanDiff {
     pub from_revision: u64,
@@ -211,6 +116,7 @@ pub struct PlanDiff {
     pub summary_ref: Option<String>,
 }
 
+/// Recorded domain decision and the context behind it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionRecord {
     pub decision_id: String,
@@ -222,6 +128,7 @@ pub struct DecisionRecord {
     pub decided_at_ms: u64,
 }
 
+/// Attestation for Work evidence, with its status and retained handles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub receipt_id: String,
@@ -238,19 +145,20 @@ pub struct Receipt {
     pub finished_at_ms: u64,
 }
 
-wire_enum!(EvidenceStatus {
+wire_enum!("Availability and verification state of an evidence reference.", EvidenceStatus {
     Available => "Available",
     Moved => "Moved",
     Stale => "Stale",
     Missing => "Missing",
 });
 
-wire_enum!(EvidenceVerdict {
+wire_enum!("Evaluation result reported for evidence.", EvidenceVerdict {
     Verified => "Verified",
     Failed => "Failed",
     Unverifiable => "Unverifiable",
 });
 
+/// Reference to an evidence artifact and its validation metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceHandle {
     pub evidence_id: String,
@@ -260,6 +168,7 @@ pub struct EvidenceHandle {
     pub verdict: WireState<EvidenceVerdict>,
 }
 
+/// Kind and bounds of a requested evidence preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreviewRequest {
@@ -270,6 +179,7 @@ pub enum PreviewRequest {
 }
 
 impl PreviewRequest {
+    /// Checks preview input limits and cursor compatibility.
     pub fn validate(&self, has_cursor: bool) -> Result<(), ErrorCode> {
         let (requested, maximum) = match *self {
             Self::Text { max_bytes } => (max_bytes, if has_cursor { 65_536 } else { 4096 }),
@@ -308,6 +218,7 @@ pub fn evidence_path(workspace: &Path, relative: &str) -> Result<PathBuf, ErrorC
     Ok(candidate)
 }
 
+/// Bounded payload returned for an evidence preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreviewResponse {
@@ -337,6 +248,7 @@ pub enum PreviewResponse {
     },
 }
 
+/// Request to preview evidence belonging to a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidencePreviewParams {
     pub work_uid: String,
@@ -346,18 +258,20 @@ pub struct EvidencePreviewParams {
     pub page: ReadParams,
 }
 
+/// Preview result with an evidence handle and any returned content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidencePreview {
     pub evidence: EvidenceHandle,
     pub preview: Option<PreviewResponse>,
 }
 
-wire_enum!(FactState {
+wire_enum!("Lifecycle state of a versioned domain fact.", FactState {
     Current => "Current",
     Historical => "Historical",
     Unknown => "Unknown",
 });
 
+/// Tracked fact at a particular revision and state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactVersion {
     pub fact_id: String,
@@ -367,7 +281,7 @@ pub struct FactVersion {
     pub evidence_refs: Vec<String>,
 }
 
-wire_enum!(AcceptanceReason {
+wire_enum!("Reason associated with the Work's acceptance state.", AcceptanceReason {
     CriteriaMissing => "CriteriaMissing",
     CriteriaNotEvaluable => "CriteriaNotEvaluable",
     CriteriaChanged => "CriteriaChanged",
@@ -396,13 +310,14 @@ wire_enum!(AcceptanceReason {
     LegacyRecord => "LegacyRecord",
 });
 
-wire_enum!(FindingSeverity { P0 => "P0", P1 => "P1", P2 => "P2", P3 => "P3" });
-wire_enum!(AcceptanceDecider {
+wire_enum!("Severity levels for evaluation findings.", FindingSeverity { P0 => "P0", P1 => "P1", P2 => "P2", P3 => "P3" });
+wire_enum!("Kind of principal that made an acceptance decision.", AcceptanceDecider {
     Gate => "Gate",
     UserOverride => "UserOverride",
     ManualReconciliation => "ManualReconciliation",
 });
 
+/// Evaluation finding associated with Work acceptance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptanceFinding {
     pub severity: WireState<FindingSeverity>,
@@ -411,6 +326,7 @@ pub struct AcceptanceFinding {
     pub evidence_refs: Vec<String>,
 }
 
+/// Current acceptance decision and the findings and evidence that support it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptanceSnapshot {
     pub acceptance_key: Option<AcceptanceKey>,
@@ -424,13 +340,14 @@ pub struct AcceptanceSnapshot {
     pub deadline_at_ms: Option<u64>,
 }
 
-wire_enum!(InboxKind {
+wire_enum!("Category of a Work inbox entry.", InboxKind {
     Approval => "approval",
     Attention => "attention",
     Acceptance => "acceptance",
     Notification => "notification",
 });
 
+/// Client-visible item requiring attention or reporting a Work update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub id: String,
@@ -444,6 +361,7 @@ pub struct InboxItem {
     pub detail_id: String,
 }
 
+/// Parameters for reading inbox entries with optional filters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxReadParams {
     pub kind: Option<InboxKind>,
@@ -452,6 +370,7 @@ pub struct InboxReadParams {
     pub page: ReadParams,
 }
 
+/// Result page of projected inbox entries and summary counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxList {
     pub items: Vec<InboxItem>,
@@ -460,6 +379,7 @@ pub struct InboxList {
     pub meta: PageMeta,
 }
 
+/// Inbox totals for the requested scopes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxListCounts {
     pub counts: InboxCounts,
@@ -467,13 +387,14 @@ pub struct InboxListCounts {
     pub etag: String,
 }
 
-wire_enum!(BudgetThreshold {
+wire_enum!("Threshold reached by a budget's measured usage.", BudgetThreshold {
     Normal => "normal",
     Half => "half",
     NearLimit => "near_limit",
     Exhausted => "exhausted",
 });
 
+/// Usage and limit for a single budget dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetNode {
     pub budget_id: String,
@@ -484,6 +405,7 @@ pub struct BudgetNode {
 }
 
 impl BudgetThreshold {
+    /// Determines the budget threshold from current usage and optional limit.
     pub fn for_usage(used: u64, limit: Option<u64>) -> Self {
         let Some(limit) = limit else {
             return Self::Normal;
@@ -502,19 +424,21 @@ impl BudgetThreshold {
     }
 }
 
+/// Current usage and budget limits for the Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSnapshot {
     pub work_uid: String,
     pub root: BudgetNode,
 }
 
-wire_enum!(MemoryCandidateState {
+wire_enum!("Review state of a proposed memory item.", MemoryCandidateState {
     Proposed => "Proposed",
     Promoted => "Promoted",
     Discarded => "Discarded",
     Invalidated => "Invalidated",
 });
 
+/// A memory observation proposed for promotion or discard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryCandidate {
     pub candidate_id: String,
@@ -524,6 +448,7 @@ pub struct MemoryCandidate {
     pub summary_ref: String,
 }
 
+/// Read parameters for the collection of Works related to a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortfolioParams {
     pub principal_id: Option<String>,
@@ -531,6 +456,7 @@ pub struct PortfolioParams {
     pub page: ReadParams,
 }
 
+/// Relationship connecting a Work to another Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRelation {
     pub source_work_uid: String,
@@ -538,6 +464,7 @@ pub struct WorkRelation {
     pub relation: String,
 }
 
+/// Projected status and progress for one subordinate project manager.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubPmSummary {
     pub work_uid: String,
@@ -545,15 +472,27 @@ pub struct SubPmSummary {
     pub output_ref: Option<String>,
 }
 
+/// Subordinate project managers and their relationships within a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubPmTree {
     pub work_uid: String,
     pub children: Vec<SubPmSummary>,
 }
 
-wire_enum!(CompileStrategy { C1 => "C1", C2ReFold => "C2_ReFold", C3Sch => "C3_SCH" });
-wire_enum!(CompileItemState { Fresh => "Fresh", Patched => "Patched", Suppressed => "Suppressed", Failed => "Failed", Unknown => "Unknown" });
+wire_enum!("Context compilation strategy identified on the wire.", CompileStrategy {
+    C1 => "C1",
+    C2ReFold => "C2_ReFold",
+    C3Sch => "C3_SCH",
+});
+wire_enum!("Freshness and processing state of an item in a context compilation report.", CompileItemState {
+    Fresh => "Fresh",
+    Patched => "Patched",
+    Suppressed => "Suppressed",
+    Failed => "Failed",
+    Unknown => "Unknown",
+});
 
+/// Counts of context compilation items by agreement state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConcordCounts {
     pub fresh: u32,
@@ -561,12 +500,14 @@ pub struct ConcordCounts {
     pub suppressed: u32,
 }
 
+/// Counters for invalidations observed during compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidationCounts {
     pub checked: u32,
     pub invalidated: u32,
 }
 
+/// Context compilation item with its current state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileItem {
     pub id: String,
@@ -574,6 +515,7 @@ pub struct CompileItem {
     pub reason: Option<String>,
 }
 
+/// Context compilation strategy, items, and diagnostic counts for a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileReport {
     pub work_uid: String,
@@ -588,12 +530,14 @@ pub struct CompileReport {
     pub attestation_ref: Option<String>,
 }
 
+/// Reference to a Work included in a return view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturnWorkRef {
     pub work_uid: String,
     pub evidence_staleness: Vec<EvidenceHandle>,
 }
 
+/// Context and Work references presented when returning to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturnView {
     pub work: ReturnWorkRef,
@@ -605,6 +549,7 @@ pub struct ReturnView {
     pub generated_at_ms: u64,
 }
 
+/// Portable Work handoff projection with its current goal and evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffPacket {
     pub state: String,
@@ -621,7 +566,7 @@ pub struct HandoffPacket {
     pub source_version: String,
 }
 
-wire_enum!(DetailKind {
+wire_enum!("Requested projection for a control-plane detail read.", DetailKind {
     ReturnView => "return_view",
     Handoff => "handoff",
     Approval => "approval",
@@ -634,6 +579,7 @@ wire_enum!(DetailKind {
     Receipt => "receipt",
 });
 
+/// Parameters for reading one structured detail projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetailReadParams {
     pub kind: DetailKind,
@@ -643,6 +589,7 @@ pub struct DetailReadParams {
     pub page: ReadParams,
 }
 
+/// Typed data variants returned by the control-plane detail read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum DetailView {
@@ -658,6 +605,7 @@ pub enum DetailView {
     Receipt(Receipt),
 }
 
+/// Structured detail projection at a specific sequence version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DetailRead {
     pub view: DetailView,
@@ -665,6 +613,7 @@ pub struct DetailRead {
     pub source_version: String,
 }
 
+/// Response to an inbox list read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum InboxListResponse {
@@ -672,6 +621,7 @@ pub enum InboxListResponse {
     NotModified(NotModified),
 }
 
+/// Response to an inbox count read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum InboxCountsResponse {
@@ -679,6 +629,7 @@ pub enum InboxCountsResponse {
     NotModified(NotModified),
 }
 
+/// Response to a structured detail read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DetailReadResponse {
@@ -686,6 +637,7 @@ pub enum DetailReadResponse {
     NotModified(NotModified),
 }
 
+/// Summary metadata for a session exposed by a partition read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHeader {
     pub session_id: String,
@@ -694,6 +646,7 @@ pub struct SessionHeader {
     pub updated_at_ms: u64,
 }
 
+/// Read options for a specified session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReadParams {
     pub session_id: String,
@@ -701,6 +654,7 @@ pub struct SessionReadParams {
     pub page: ReadParams,
 }
 
+/// Projected message from a session transcript.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessage {
     pub entry_id: String,
@@ -708,22 +662,41 @@ pub struct SessionMessage {
     pub message: Value,
 }
 
+/// Conditional read response for a Work header.
 pub type WorkHeaderResponse = ReadResult<WorkHeader>;
+/// Conditional read response for a Work plan frontier.
 pub type PlanFrontierResponse = ReadResult<PlanFrontier>;
+/// Conditional read response for a Work plan diff.
 pub type PlanDiffResponse = ReadResult<PlanDiff>;
+/// Paginated Work receipt response.
 pub type ReceiptsListResponse = ReadPageResult<Receipt>;
+/// Conditional read response for one receipt.
 pub type ReceiptResponse = ReadResult<Receipt>;
+/// Conditional read response for one evidence preview.
 pub type EvidencePreviewResponse = ReadResult<EvidencePreview>;
+/// Conditional read response for the Work acceptance projection.
 pub type AcceptanceResponse = ReadResult<AcceptanceSnapshot>;
+/// Paginated decision record response.
 pub type DecisionsListResponse = ReadPageResult<DecisionRecord>;
+/// Paginated fact revision response.
 pub type FactsListResponse = ReadPageResult<FactVersion>;
+/// Conditional read response for the Work budget projection.
 pub type BudgetResponse = ReadResult<BudgetSnapshot>;
+/// Conditional read response for a context compilation report.
 pub type CompileReportResponse = ReadResult<CompileReport>;
+/// Conditional read response for the subordinate project manager tree.
 pub type SubPmTreeResponse = ReadResult<SubPmTree>;
+/// Conditional read response containing a Work handoff packet.
 pub type HandoffResponse = ReadResult<HandoffPacket>;
+/// Conditional read response containing a Work return view.
 pub type ReturnViewResponse = ReadResult<ReturnView>;
+/// Paginated memory candidate response.
 pub type MemoryCandidatesResponse = ReadPageResult<MemoryCandidate>;
+/// Paginated response for related Works.
 pub type PortfolioResponse = ReadPageResult<WorkRelation>;
+/// Paginated session header response.
 pub type SessionsListResponse = ReadPageResult<SessionHeader>;
+/// Conditional read response for one session header.
 pub type SessionGetResponse = ReadResult<SessionHeader>;
+/// Paginated response for projected session messages.
 pub type SessionMessagesResponse = ReadPageResult<SessionMessage>;

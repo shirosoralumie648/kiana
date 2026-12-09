@@ -3,8 +3,6 @@ mod session_support;
 
 use std::fs;
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Harness, HarnessOptions, create_harness, run};
@@ -15,8 +13,8 @@ use kiana_config::settings::{
     SettingsScope,
 };
 use kiana_config::trust::manager::ProjectTrustStore;
-use kiana_hooks::{HookAuditOutcome, HookEvent, HookSource, TrustHasher};
-use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+use kiana_policy::hooks::{HookAuditOutcome, HookEvent, HookSource, TrustHasher};
+use kiana_session::agent_session::PromptOptions;
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::{Value, json};
@@ -166,12 +164,18 @@ fn runs(harness: &Harness) -> Vec<(String, String)> {
         .collect()
 }
 
-fn pending(harness: &Harness) -> Vec<String> {
+fn pending(harness: &Harness) -> Vec<(HookEvent, &'static str)> {
     harness
         .session
-        .settings_config_diagnostics()
+        .hook_listing_snapshot()
+        .events
         .into_iter()
-        .filter(|message| message.contains("pendingApproval"))
+        .flat_map(|(event, entries)| {
+            entries
+                .into_iter()
+                .filter(|entry| entry.pending_approval_hash().is_some())
+                .map(move |entry| (event, entry.source.as_str()))
+        })
         .collect()
 }
 
@@ -218,49 +222,32 @@ async fn settings_load_error_aborts_session() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn killed_session_state_is_not_restored() {
+async fn async_hook_diagnostics_are_session_local() {
     run(async {
         let sdk = session_support::sdk_fixture(None).await;
         let fixture = Fixture::new();
-        let hooks: Vec<_> = (0..101)
-            .map(|index| {
-                json!({
-                    "type": "command",
-                    "command": format!("printf 'old-session-{index}' >&2; exit 2"),
-                    "asyncRewake": true,
-                })
-            })
-            .collect();
         fixture.write(
             ConfigLayerSource::User,
-            json!({"hooks": {"SessionStart": [{"hooks": hooks}]}}),
+            json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": "printf 'old-session-wakeup' >&2; exit 2",
+                "asyncRewake": true
+            }]}]}}),
         );
         let previous = create_agent_session(fixture.sdk_options(&sdk).await)
             .await
             .unwrap()
             .session;
-        let overflow = Arc::new(tokio::sync::Notify::new());
-        let notice = Arc::clone(&overflow);
-        let _unsubscribe = previous.subscribe(Arc::new(move |event| {
-            if matches!(event, AgentSessionEvent::HookNotification { message, .. }
-                if message.contains("rewake queue is full"))
-            {
-                notice.notify_one();
-            }
-        }));
         previous.run_session_start_hook("startup").await;
-        // 等待队列溢出的诊断，确认旧会话确实有尚未领取的唤醒。
-        tokio::time::timeout(Duration::from_secs(5), overflow.notified())
-            .await
-            .expect("the previous session queued its wakeups");
-        assert_eq!(
-            previous
-                .hook_audit_records()
-                .iter()
-                .filter(|record| record.outcome == HookAuditOutcome::Blocked)
-                .count(),
-            101
-        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !previous.hook_audit_records().iter().any(|record| {
+                record.exit_code == Some(2) && record.outcome == HookAuditOutcome::Warning
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the previous session recorded its async hook diagnostic");
 
         // 在旧会话执行清理之前构造新会话，模拟异常退出时没有清空内存状态。
         let fresh = create_agent_session(fixture.sdk_options(&sdk).await)
@@ -337,9 +324,14 @@ async fn policy_disable_all_hooks_blocks_including_managed() {
 async fn non_policy_disable_all_hooks_false_restores() {
     run(async {
         let fixture = Fixture::new();
-        fixture.populate_layers();
+        for source in NON_POLICY_LAYERS {
+            fixture.write(
+                source,
+                start_hook(&command(&format!(": {}", source.as_str()))),
+            );
+        }
         let manager = fixture.manager(true);
-        for (disabled, expected) in [(true, 3), (false, 6)] {
+        for (disabled, expected) in [(true, 0), (false, 3)] {
             manager
                 .set_value(
                     SettingsScope::Global,
@@ -382,18 +374,23 @@ async fn managed_only_runs_all_policy_layers() {
 }
 
 #[tokio::test]
-async fn managed_runs_last_in_matching_order() {
+async fn managed_hook_declarations_enforce_policy_matching_order() {
     run(async {
         let fixture = Fixture::new();
         fixture.populate_layers();
         let harness = fixture.start(true).await;
+        let actual = runs(&harness);
+        assert_eq!(source_names(&actual), ["managed"; 3]);
         assert_eq!(
-            source_names(&runs(&harness)),
-            ["local", "project", "user", "managed", "managed", "managed"]
+            actual
+                .iter()
+                .map(|(_, command)| command.as_str())
+                .collect::<Vec<_>>(),
+            [": system", ": managed", ": enterprise"]
         );
         let audit = harness.session.hook_audit_records();
-        assert!(matches!(audit[3].source, HookSource::Managed));
-        assert_eq!(audit[3].source.priority(), 3);
+        assert!(matches!(audit[0].source, HookSource::Managed));
+        assert_eq!(audit[0].source.priority(), 3);
         harness.cleanup();
     })
     .await;
@@ -439,9 +436,7 @@ async fn unapproved_hook_is_pending_and_does_not_run() {
         );
         let harness = fixture.start(true).await;
         assert!(runs(&harness).is_empty());
-        let messages = pending(&harness);
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].contains("project hook at hooks.SessionStart.0.hooks.0"));
+        assert_eq!(pending(&harness), [(HookEvent::SessionStart, "project")]);
         let resolved = harness.settings_manager.resolved();
         assert_eq!(
             resolved
@@ -604,21 +599,18 @@ async fn disable_all_hooks_suppresses_new_events() {
         user["hooksRequireApproval"] = json!(true);
         fixture.write(ConfigLayerSource::User, user.clone());
         let enabled = fixture.start(true).await;
-        let messages = pending(&enabled);
-        assert_eq!(messages.len(), NEW_EVENTS.len());
+        let pending_hooks = pending(&enabled);
+        assert_eq!(pending_hooks.len(), NEW_EVENTS.len());
         for event in NEW_EVENTS {
-            assert!(
-                messages
-                    .iter()
-                    .any(|message| message.contains(event.as_str()))
-            );
+            assert!(pending_hooks.contains(&(event, "user")));
         }
         enabled.cleanup();
 
         user["disableAllHooks"] = json!(true);
         fixture.write(ConfigLayerSource::User, user);
         let disabled = fixture.start(true).await;
-        assert!(pending(&disabled).is_empty());
+        assert!(disabled.session.hook_listing_snapshot().disable_all_hooks);
+        assert_eq!(pending(&disabled), pending_hooks);
         assert!(runs(&disabled).is_empty());
         disabled.cleanup();
     })
@@ -641,9 +633,9 @@ async fn untrusted_project_new_events_do_not_run() {
             event_hooks(&NEW_EVENTS, ": local"),
         );
         let harness = fixture.start(false).await;
-        let messages = pending(&harness);
-        assert_eq!(messages.len(), NEW_EVENTS.len());
-        assert!(messages.iter().all(|message| message.contains("user hook")));
+        let pending_hooks = pending(&harness);
+        assert_eq!(pending_hooks.len(), NEW_EVENTS.len());
+        assert!(pending_hooks.iter().all(|(_, source)| *source == "user"));
         assert!(runs(&harness).is_empty());
         harness.cleanup();
     })

@@ -93,17 +93,8 @@ impl Core {
             match slot.as_ref() {
                 Some(runner) => Arc::clone(runner),
                 None => {
-                    let initial = self.get_callable_tools();
-                    let signature = initial
-                        .iter()
-                        .map(|tool| (tool.name.clone(), tool.execution_mode))
-                        .collect();
                     let host = SessionNestedHost {
                         core: lock(&self.self_ref).clone(),
-                        tools: Mutex::new(NestedToolCache {
-                            signature,
-                            tools: Box::leak(initial.into_boxed_slice()),
-                        }),
                     };
                     let runner = Arc::new(NestedToolCallRunner::new(host));
                     *slot = Some(Arc::clone(&runner));

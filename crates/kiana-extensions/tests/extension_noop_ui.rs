@@ -15,7 +15,7 @@ use kiana_extensions::runner::noop_ui::{UI_NOT_AVAILABLE, is_no_op_ui_context, n
 use kiana_extensions::runner::ui_prompt::{UiPromptContext, UiPromptHost};
 use kiana_tui::tui::Component;
 
-/// `kiana_theme` 的全局主题是进程级的；改动全局状态的测试与读取 `theme` 的测试串行化。
+/// `kiana_tui::theme` 的全局主题是进程级的；改动全局状态的测试与读取 `theme` 的测试串行化。
 static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn custom_factory() -> CustomFactory {
@@ -174,11 +174,11 @@ async fn matches_the_ts_noop_defaults_member_by_member() {
     // 稳定 Proxy；Rust 的 `ExtensionUiContext::theme` 是冻结的 `&Theme`（无法表达“未初始化
     // 即抛错”，见报告 deviations），这里只固定“读到当前主题 + 同一主题引用稳定”。
     let _guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::theme::init_theme(Some("dark"), false);
     let theme = ui.theme();
     assert_eq!(theme.name(), Some("dark"));
     assert!(std::ptr::eq(theme, ui.theme()));
-    let current = kiana_theme::theme::current_theme().expect("theme initialized");
+    let current = kiana_tui::theme::theme::current_theme().expect("theme initialized");
     assert!(std::ptr::eq(theme, current.as_ref()));
 
     // 工具展开状态。
@@ -192,10 +192,10 @@ async fn matches_the_ts_noop_defaults_member_by_member() {
 fn theme_reads_the_current_global_theme_on_each_access() {
     let _guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let ui = no_op_ui_context();
-    kiana_theme::theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::theme::init_theme(Some("dark"), false);
     assert_eq!(ui.theme().name(), Some("dark"));
-    kiana_theme::theme::init_theme(Some("light"), false);
+    kiana_tui::theme::theme::init_theme(Some("light"), false);
     assert_eq!(ui.theme().name(), Some("light"));
-    kiana_theme::theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::theme::init_theme(Some("dark"), false);
     assert_eq!(ui.theme().name(), Some("dark"));
 }

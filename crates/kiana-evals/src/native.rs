@@ -35,11 +35,10 @@
 //! # 一次 trial
 //!
 //! 1. 删除并重建 `artifacts/<suite>/workspaces/<task>/trial-<n>/workspace`；
-//! 2. 从任务目录复制 solution/test/example 文件（solution 因此每次都被重置）；
+//! 2. 将 solution/example 复制到 Agent 工作区，将 tests 捕获到内存；
 //! 3. 用命名 mock 轨迹驱动 `kiana-agent-core` 的完整工具循环（`write_file` / `read_file`
 //!    / `bash`）；
-//! 4. 通过 [`CommandRunner`] 执行测试命令（CLI 的默认实现是 [`SandboxCommandRunner`]，
-//!    所有命令都在 `kiana-sandbox` 的 workspace-write 策略下运行）；
+//! 4. 在独立验证工作区重建候选与测试真值，并通过 [`CommandRunner`] 执行测试命令；
 //! 5. 失败时把测试输出追加到下一次 prompt（`Test failed ... Fix the solution`），再次尝试；
 //! 6. 候选结果逐条写入 `results.json`，进程中断后只跳过 `passed/failed/error` 的完整记录。
 //!
@@ -55,7 +54,15 @@
 //! `dry_run` 在 fingerprint 相同时直接返回旧结果（零模型调用），不同时拒绝运行。`replay`
 //! 只读取既有 results.json，不接触模型与沙箱。
 
+mod cli;
+mod filesystem;
+mod model;
+mod summary;
+mod trial;
+mod verification;
+
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,22 +71,20 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use kiana_agent_core::agent_loop::{AgentEventSink, AgentLoopError, run_agent_loop};
-use kiana_agent_core::budget::{BudgetConfig, BudgetController};
-use kiana_agent_core::loop_guard::{LoopGuard, LoopGuardConfig};
 use kiana_agent_core::types::{
-    AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, AgentToolExecute,
-    AgentToolResult, AgentToolUpdateCallback, BoxFuture, StreamFn,
+    AgentTool, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
-use kiana_ai::models::ProviderStreams;
-use kiana_ai::providers::mock::{
-    MockLlm, MockLlmAdmin, MockModelOptions, MockResponse, MockStep, MockTrajectory,
-};
-use kiana_ai::types::{
-    AssistantMessage, ModelCost, StopReason, TextContent, TextKind, UserContent, UserContentBlock,
-    UserMessage, UserRole,
-};
+use kiana_ai::providers::mock::MockLlmAdmin;
+use kiana_ai::types::{ModelCost, TextContent, TextKind, UserContentBlock};
 use kiana_sandbox::{SandboxManager, SandboxPolicy, SpawnOptions, StdioMode};
+
+pub use cli::{parse_cli, print_summary, run_cli};
+pub use model::ModelBackend;
+pub use summary::NativeTaskMetrics;
+
+use filesystem::{WorkspaceFiles, is_link, relative_path};
+use model::{live_model, mock_model};
+use verification::role_relative_path;
 
 // ---------------------------------------------------------------------------
 // 错误
@@ -144,12 +149,16 @@ pub struct NativeRunOptions {
     pub dry_run: bool,
     /// 只跑某个任务。
     pub task_filter: Option<String>,
-    /// 每次尝试的最大模型轮数。
-    pub max_attempts: u32,
+    /// 覆盖任务声明的最大尝试次数。
+    pub max_attempts: Option<u32>,
     /// 单条命令超时。
     pub command_timeout: Duration,
     /// mock 模型费用表。
     pub model_cost: ModelCost,
+    /// Model used to drive the agent loop.
+    pub backend: ModelBackend,
+    /// Names of tools to expose to the agent.
+    pub tools: Vec<String>,
 }
 
 impl Default for NativeRunOptions {
@@ -163,16 +172,23 @@ impl Default for NativeRunOptions {
             replay: None,
             dry_run: false,
             task_filter: None,
-            max_attempts: 2,
+            max_attempts: None,
             command_timeout: Duration::from_secs(120),
             model_cost: ModelCost {
                 input: 3.0,
                 output: 15.0,
                 ..Default::default()
             },
+            backend: ModelBackend::Mock,
+            tools: DEFAULT_TOOLS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
         }
     }
 }
+
+const DEFAULT_TOOLS: [&str; 3] = ["write_file", "read_file", "bash"];
 
 /// 默认 suite 根目录：优先 `KIANA_EVAL_SUITE_ROOT`，否则仓库内 `crates/kiana-evals/suites`。
 pub fn default_suite_root() -> PathBuf {
@@ -309,8 +325,9 @@ pub struct SuiteSpec {
 impl SuiteSpec {
     /// 发现 suite。
     pub fn discover(suite_root: &Path, suite: &str) -> Result<Self, NativeError> {
+        validate_identifier(suite)?;
         let root = suite_root.join(suite);
-        if !root.is_dir() {
+        if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
             return Err(NativeError::SuiteNotFound(
                 suite.to_string(),
                 suite_root.display().to_string(),
@@ -320,7 +337,9 @@ impl SuiteSpec {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&root)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
+            .filter(|path| {
+                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+            })
             .collect();
         entries.sort();
         for task_root in entries {
@@ -328,7 +347,9 @@ impl SuiteSpec {
             if !meta_path.is_file() {
                 continue;
             }
-            let meta: TaskMeta = serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
+            let filesystem = WorkspaceFiles::open(&task_root)?;
+            let meta: TaskMeta =
+                serde_json::from_str(&filesystem.read_text(Path::new("meta.json"))?)?;
             let id = meta
                 .id
                 .clone()
@@ -339,6 +360,7 @@ impl SuiteSpec {
                         .map(str::to_string)
                 })
                 .ok_or_else(|| NativeError::message("task directory has no name"))?;
+            validate_identifier(&id)?;
             let files = collect_files(&task_root, &meta, &id)?;
             let test_command = resolve_test_command(&meta, &id)?;
             let timeout = Duration::from_millis(meta.timeout_ms.unwrap_or(120_000).max(1));
@@ -378,10 +400,11 @@ impl SuiteSpec {
     /// suite 内容指纹：所有任务文件 + meta + 模型配置。
     pub fn fingerprint(&self, model_cost: &ModelCost) -> Result<String, NativeError> {
         let mut hasher = Sha256::new();
+        hasher.update(b"native-workspace-verification-v2\0");
         hasher.update(self.name.as_bytes());
         for task in &self.tasks {
             hasher.update(task.id.as_bytes());
-            hasher.update(serde_json::to_vec(&task.meta)?);
+            hasher.update(crate::stringify(&task.meta)?);
             let mut files = Vec::new();
             collect_all_files(&task.root, &task.root, &mut files)?;
             files.sort_by(|left, right| left.0.cmp(&right.0));
@@ -406,9 +429,12 @@ fn collect_files(
 ) -> Result<Vec<TaskFile>, NativeError> {
     if let Some(files) = &meta.files {
         let mut collected = Vec::new();
+        let source = WorkspaceFiles::open(task_root)?;
         for file in files {
-            validate_relative_path(&file.path, id)?;
-            if !task_root.join(&file.path).is_file() {
+            let path = Path::new(&file.path);
+            relative_path(path)
+                .map_err(|_| NativeError::task(id, format!("unsafe file path `{}`", file.path)))?;
+            if source.read_file(path).is_err() {
                 return Err(NativeError::task(
                     id,
                     format!("file `{}` does not exist", file.path),
@@ -424,7 +450,8 @@ fn collect_files(
     let mut collected = Vec::new();
     for role in [FileRole::Solution, FileRole::Test, FileRole::Example] {
         let directory = task_root.join(role.directory());
-        if !directory.is_dir() {
+        if !std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+        {
             continue;
         }
         let mut files = Vec::new();
@@ -480,9 +507,16 @@ fn collect_all_files(
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if is_link(&metadata) {
+            return Err(NativeError::message(format!(
+                "suite fixture cannot be a symlink: {}",
+                path.display()
+            )));
+        }
+        if metadata.is_dir() {
             collect_all_files(&path, base, output)?;
-        } else if path.is_file() {
+        } else if metadata.is_file() {
             let relative = path
                 .strip_prefix(base)
                 .unwrap_or(&path)
@@ -494,14 +528,13 @@ fn collect_all_files(
     Ok(())
 }
 
-fn validate_relative_path(path: &str, id: &str) -> Result<(), NativeError> {
-    let parsed = Path::new(path);
-    if parsed.is_absolute()
-        || parsed
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
-    {
-        return Err(NativeError::task(id, format!("unsafe file path `{path}`")));
+fn validate_identifier(id: &str) -> Result<(), NativeError> {
+    let path = Path::new(id);
+    relative_path(path)?;
+    if id.contains(['/', '\\']) || !matches!(path.components().next(), Some(Component::Normal(_))) {
+        return Err(NativeError::message(format!(
+            "invalid suite or task ID `{id}`"
+        )));
     }
     Ok(())
 }
@@ -536,16 +569,39 @@ impl CommandOutput {
     }
 }
 
-/// 命令执行器；CLI 用 [`SandboxCommandRunner`]，测试可注入假实现。
+/// 在指定工作目录执行命令。CLI 用 [`SandboxCommandRunner`]，测试可注入假实现。
 #[async_trait]
 pub trait CommandRunner: Send + Sync {
-    /// 在 `cwd` 里执行 `command`。
+    #[must_use = "await the returned future to execute the command"]
     async fn run(
         &self,
         command: &[String],
         cwd: &Path,
         timeout: Duration,
     ) -> Result<CommandOutput, NativeError>;
+
+    /// Run an agent command while hiding the test suite source directory.
+    #[must_use = "await the returned future to execute the command"]
+    async fn run_agent(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        _unreadable_paths: &[PathBuf],
+    ) -> Result<CommandOutput, NativeError> {
+        self.run(command, cwd, timeout).await
+    }
+
+    /// Run a grading command against an immutable verification workspace.
+    #[must_use = "await the returned future to execute the command"]
+    async fn run_verification(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<CommandOutput, NativeError> {
+        self.run(command, cwd, timeout).await
+    }
 }
 
 /// 所有命令都走 `kiana-sandbox` 的执行器。
@@ -584,11 +640,57 @@ impl CommandRunner for SandboxCommandRunner {
         cwd: &Path,
         timeout: Duration,
     ) -> Result<CommandOutput, NativeError> {
+        self.run_sandboxed(
+            command,
+            cwd,
+            timeout,
+            SandboxPolicy::workspace_write(cwd),
+            None,
+        )
+        .await
+    }
+
+    async fn run_agent(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        unreadable_paths: &[PathBuf],
+    ) -> Result<CommandOutput, NativeError> {
+        let policy =
+            SandboxPolicy::workspace_write(cwd).with_unreadable_paths(unreadable_paths.to_vec());
+        self.run_sandboxed(command, cwd, timeout, policy, None)
+            .await
+    }
+
+    async fn run_verification(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<CommandOutput, NativeError> {
+        let scratch = cwd.join(format!(".kiana-eval-tmp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&scratch)?;
+        let policy = SandboxPolicy::workspace_write(&scratch);
+        self.run_sandboxed(command, cwd, timeout, policy, Some(&scratch))
+            .await
+    }
+}
+
+impl SandboxCommandRunner {
+    async fn run_sandboxed(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        policy: SandboxPolicy,
+        verification_scratch: Option<&Path>,
+    ) -> Result<CommandOutput, NativeError> {
         if command.is_empty() {
             return Err(NativeError::message("refusing to run an empty command"));
         }
         std::fs::create_dir_all(cwd)?;
-        let manager = SandboxManager::new(SandboxPolicy::workspace_write(cwd), cwd);
+        let manager = SandboxManager::new(policy, cwd);
         if !manager.sandbox_type().is_sandboxed() {
             return Err(NativeError::SandboxUnavailable(format!(
                 "sandbox backend selected `{}`",
@@ -596,7 +698,8 @@ impl CommandRunner for SandboxCommandRunner {
             )));
         }
         let started = Instant::now();
-        let mut child = manager
+        let deadline = tokio::time::Instant::now() + timeout;
+        let child = manager
             .spawn(
                 &command[0],
                 &command[1..],
@@ -605,70 +708,178 @@ impl CommandRunner for SandboxCommandRunner {
                     stdin: StdioMode::Ignore,
                     stdout: StdioMode::Pipe,
                     stderr: StdioMode::Pipe,
-                    detached: false,
+                    detached: cfg!(unix),
                     windows_hide: true,
-                    env: Some(sandbox_env(cwd)),
+                    env: Some(sandbox_env(cwd, verification_scratch)),
                     ..SpawnOptions::default()
                 },
             )
             .map_err(|error| NativeError::SandboxUnavailable(error.to_string()))?;
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let read_stdout = tokio::spawn(async move {
-            let mut buffer = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                use tokio::io::AsyncReadExt;
-                let _ = pipe.read_to_end(&mut buffer).await;
-            }
-            buffer
-        });
-        let read_stderr = tokio::spawn(async move {
-            let mut buffer = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                use tokio::io::AsyncReadExt;
-                let _ = pipe.read_to_end(&mut buffer).await;
-            }
-            buffer
-        });
-        let (timed_out, status) = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(status) => (false, status.ok()),
-            Err(_) => {
-                let _ = child.kill().await;
-                (true, child.wait().await.ok())
-            }
-        };
-        let stdout = read_stdout.await.unwrap_or_default();
-        let stderr = read_stderr.await.unwrap_or_default();
+        let (status, timed_out, stdout, stderr) = capture_child(child, deadline).await;
         let duration = started.elapsed();
         Ok(CommandOutput {
             command: command.to_vec(),
             exit_code: status.and_then(|status| status.code()),
             timed_out,
-            stdout: truncate_output(String::from_utf8_lossy(&stdout).into_owned()),
-            stderr: truncate_output(String::from_utf8_lossy(&stderr).into_owned()),
+            stdout,
+            stderr,
             duration_ms: duration.as_millis() as u64,
         })
     }
 }
 
-fn sandbox_env(cwd: &Path) -> Vec<(OsString, OsString)> {
+async fn capture_child(
+    mut child: tokio::process::Child,
+    deadline: tokio::time::Instant,
+) -> (Option<std::process::ExitStatus>, bool, String, String) {
+    #[cfg(unix)]
+    let _group = ProcessGroup(child.id().and_then(|id| i32::try_from(id).ok()));
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_capture = Arc::new(Mutex::new(BoundedPipeCapture::default()));
+    let stderr_capture = Arc::new(Mutex::new(BoundedPipeCapture::default()));
+    let stdout_sink = Arc::clone(&stdout_capture);
+    let stderr_sink = Arc::clone(&stderr_capture);
+    let read_stdout = tokio::spawn(async move {
+        read_pipe_bounded(stdout_pipe, OUTPUT_LIMIT_BYTES, stdout_sink).await;
+    });
+    let read_stderr = tokio::spawn(async move {
+        read_pipe_bounded(stderr_pipe, OUTPUT_LIMIT_BYTES, stderr_sink).await;
+    });
+    let status = tokio::time::timeout_at(deadline, child.wait()).await;
+    let (stdout, stdout_timed_out) =
+        collect_bounded_pipe(read_stdout, stdout_capture, deadline).await;
+    let (stderr, stderr_timed_out) =
+        collect_bounded_pipe(read_stderr, stderr_capture, deadline).await;
+    let timed_out = status.is_err() || stdout_timed_out || stderr_timed_out;
+    if status.is_err() {
+        let _ = child.kill().await;
+    }
+    (
+        status.ok().and_then(Result::ok),
+        timed_out,
+        format_bounded_output(stdout),
+        format_bounded_output(stderr),
+    )
+}
+
+#[cfg(unix)]
+struct ProcessGroup(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.filter(|pid| *pid > 1) {
+            // SAFETY: the child was spawned in its own process group. Terminate residual
+            // commands on success, timeout and cancellation of the tool future.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
+fn sandbox_env(cwd: &Path, verification_scratch: Option<&Path>) -> Vec<(OsString, OsString)> {
     let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    vec![
+    let mut environment = vec![
         (OsString::from("PATH"), path),
         (OsString::from("HOME"), cwd.as_os_str().to_os_string()),
         (OsString::from("TMPDIR"), cwd.join(".tmp").into_os_string()),
         (OsString::from("LANG"), OsString::from("C.UTF-8")),
         (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
-    ]
+    ];
+    if let Some(scratch) = verification_scratch {
+        environment[1].1 = scratch.as_os_str().to_owned();
+        environment[2].1 = scratch.as_os_str().to_owned();
+        environment.push((
+            OsString::from("CARGO_TARGET_DIR"),
+            scratch.join("target").into_os_string(),
+        ));
+        environment.push((
+            OsString::from("PYTHONPYCACHEPREFIX"),
+            scratch.join("pycache").into_os_string(),
+        ));
+        if let Some(toolchains) = std::env::var_os("RUSTUP_HOME")
+            .or_else(|| dirs::home_dir().map(|home| home.join(".rustup").into_os_string()))
+        {
+            environment.push((OsString::from("RUSTUP_HOME"), toolchains));
+        }
+    }
+    environment
+}
+
+const OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct BoundedPipeCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+async fn read_pipe_bounded<R>(pipe: Option<R>, limit: usize, sink: Arc<Mutex<BoundedPipeCapture>>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut capture = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if capture.bytes.len() < limit {
+                    let remaining = limit - capture.bytes.len();
+                    let keep = read.min(remaining);
+                    capture.bytes.extend_from_slice(&chunk[..keep]);
+                    if read > keep {
+                        capture.truncated = true;
+                    }
+                } else {
+                    capture.truncated = true;
+                }
+            }
+        }
+    }
+}
+
+async fn collect_bounded_pipe(
+    mut handle: tokio::task::JoinHandle<()>,
+    sink: Arc<Mutex<BoundedPipeCapture>>,
+    deadline: tokio::time::Instant,
+) -> (BoundedPipeCapture, bool) {
+    let timed_out = match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(_) => false,
+        Err(_) => {
+            handle.abort();
+            let _ = handle.await;
+            true
+        }
+    };
+    let mut capture =
+        std::mem::take(&mut *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    if timed_out {
+        capture.truncated = true;
+    }
+    (capture, timed_out)
+}
+
+fn format_bounded_output(capture: BoundedPipeCapture) -> String {
+    let mut text = String::from_utf8_lossy(&capture.bytes).into_owned();
+    if capture.truncated {
+        text.push_str("\n… (truncated)");
+        return text;
+    }
+    truncate_output(text)
 }
 
 fn truncate_output(mut text: String) -> String {
-    const LIMIT: usize = 64 * 1024;
-    if text.len() <= LIMIT {
+    if text.len() <= OUTPUT_LIMIT_BYTES {
         return text;
     }
-    let mut split = LIMIT;
+    let mut split = OUTPUT_LIMIT_BYTES;
     while split > 0 && !text.is_char_boundary(split) {
         split -= 1;
     }
@@ -691,8 +902,14 @@ pub enum TrialStatus {
     Passed,
     /// 测试失败。
     Failed,
-    /// 运行错误。
+    /// Historical infrastructure error, accepted when replaying older results.
     Error,
+    /// Infrastructure failure. It is unscored and eligible for retry on resume.
+    InfraError,
+    /// The model hit LoopGuard's hard stop.
+    LoopDetected,
+    /// A protected test path was shadowed or modified.
+    Tampered,
 }
 
 impl TrialStatus {
@@ -700,13 +917,16 @@ impl TrialStatus {
     pub fn is_complete(self) -> bool {
         matches!(
             self,
-            TrialStatus::Passed | TrialStatus::Failed | TrialStatus::Error
+            TrialStatus::Passed
+                | TrialStatus::Failed
+                | TrialStatus::LoopDetected
+                | TrialStatus::Tampered
         )
     }
 }
 
 /// 一次尝试的记录。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttemptResult {
     /// 1-based 尝试序号。
@@ -774,24 +994,48 @@ pub struct TrialResult {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSummary {
-    /// 任务数。
+    /// Tasks represented by recorded trials.
     pub tasks: usize,
-    /// trial 数。
+    /// Total tasks in the discovered suite, including filtered-out tasks.
+    #[serde(default)]
+    pub planned_tasks: usize,
+    /// Planned trials per task.
     pub trials: u32,
-    /// pass@1（通过 trial / 总 trial）。
+    /// Pooled successful scored trials divided by all scored trials.
     pub pass_at_1: f64,
-    /// pass@k（按任务：前 k 个 trial 至少一个通过）。
+    /// Average unbiased pass@k among tasks with sufficient scored trials.
     pub pass_at_k: f64,
-    /// `k`（等于 trials）。
+    /// Average unbiased pass^k among tasks with sufficient scored trials.
+    #[serde(default)]
+    pub pass_pow_k: Option<f64>,
+    /// Wilson 95% interval over the pooled scored trials.
+    #[serde(default)]
+    pub pass_at_1_ci: Option<crate::metrics::WilsonInterval>,
+    /// Number of trials sampled by the pass@k and pass^k metrics.
     pub k: u32,
-    /// 格式正确率（0-100）。
+    /// Tasks with enough scored results to estimate pass@k and pass^k.
+    #[serde(default)]
+    pub eligible_tasks_at_k: usize,
+    /// Number of scored trials across the evaluated tasks.
+    #[serde(default)]
+    pub scored_trials: usize,
+    /// Number of current records with infrastructure errors.
+    #[serde(default)]
+    pub infra_errors: usize,
+    /// Number of provider requests made across resumed invocations.
+    #[serde(default)]
+    pub total_model_calls: u64,
+    /// Percentage of observed assistant turns that were well formed.
     pub well_formed_percent: f64,
-    /// cost 合计。
+    /// Total known cost in USD.
     pub total_cost: f64,
-    /// 是否有未知价格。
+    /// Indicates that at least one record has unknown prices.
     pub cost_unknown: bool,
-    /// 是否全部通过。
+    /// Every planned task is fully scored and has a successful trial.
     pub all_passed: bool,
+    /// Observed statistical coverage by task ID.
+    #[serde(default)]
+    pub per_task: std::collections::BTreeMap<String, NativeTaskMetrics>,
 }
 
 /// suite 结果文件。
@@ -815,7 +1059,7 @@ pub struct NativeSuiteResults {
     pub records: Vec<TrialResult>,
     /// 汇总。
     pub summary: NativeSummary,
-    /// mock provider 收到的请求总数。
+    /// Provider requests made by the latest invocation.
     pub model_calls: u64,
 }
 
@@ -844,85 +1088,12 @@ impl NativeSuiteResults {
             finished_at: None,
             records: Vec::new(),
             summary: NativeSummary {
-                tasks: 0,
                 trials,
-                pass_at_1: 0.0,
-                pass_at_k: 0.0,
                 k: trials,
-                well_formed_percent: 0.0,
-                total_cost: 0.0,
-                cost_unknown: false,
-                all_passed: false,
+                ..NativeSummary::default()
             },
             model_calls: 0,
         }
-    }
-
-    /// 重新计算 summary。
-    pub fn recompute_summary(&mut self) {
-        let mut task_ids: Vec<String> = self
-            .records
-            .iter()
-            .map(|record| record.task.clone())
-            .collect();
-        task_ids.sort();
-        task_ids.dedup();
-        let completed: Vec<&TrialResult> = self
-            .records
-            .iter()
-            .filter(|record| record.status.is_complete())
-            .collect();
-        let total_trials = completed.len().max(1);
-        let passed_trials = completed.iter().filter(|record| record.pass).count();
-        let pass_at_1 = passed_trials as f64 / total_trials as f64;
-        let mut pass_at_k_sum = 0.0;
-        for task in &task_ids {
-            let mut trials: Vec<&TrialResult> = completed
-                .iter()
-                .copied()
-                .filter(|record| &record.task == task)
-                .collect();
-            trials.sort_by_key(|record| record.trial);
-            let any = trials
-                .iter()
-                .take(self.trials.max(1) as usize)
-                .any(|record| record.pass);
-            if any {
-                pass_at_k_sum += 1.0;
-            }
-        }
-        let pass_at_k = if task_ids.is_empty() {
-            0.0
-        } else {
-            pass_at_k_sum / task_ids.len() as f64
-        };
-        let attempts: u64 = completed
-            .iter()
-            .map(|record| record.attempts.len() as u64)
-            .sum();
-        let malformed: u64 = completed.iter().map(|record| record.malformed as u64).sum();
-        let well_formed_percent = if attempts == 0 {
-            100.0
-        } else {
-            (attempts.saturating_sub(malformed)) as f64 / attempts as f64 * 100.0
-        };
-        self.summary = NativeSummary {
-            tasks: task_ids.len(),
-            trials: self.trials,
-            pass_at_1,
-            pass_at_k,
-            k: self.trials,
-            well_formed_percent,
-            total_cost: completed.iter().map(|record| record.cost).sum(),
-            cost_unknown: completed.iter().any(|record| record.cost_unknown),
-            all_passed: !task_ids.is_empty()
-                && task_ids.iter().all(|task| {
-                    completed
-                        .iter()
-                        .filter(|record| &record.task == task)
-                        .any(|record| record.pass)
-                }),
-        };
     }
 
     fn record_for(&mut self, task: &str, trial: u32) -> Option<&mut TrialResult> {
@@ -974,13 +1145,17 @@ impl NativeRunner {
             return Ok(results);
         }
         let suite = SuiteSpec::discover(&self.options.suite_root, &self.options.suite)?;
-        let fingerprint = suite.fingerprint(&self.options.model_cost)?;
+        let fingerprint = self.fingerprint(&suite)?;
         let results_path = self.suite_results_path();
         let existing = read_results(&results_path)?;
 
         if self.options.dry_run {
             return match existing {
-                Some(results) if results.fingerprint == fingerprint => Ok(results),
+                Some(mut results) if results.fingerprint == fingerprint => {
+                    results.summary.planned_tasks = suite.tasks.len();
+                    results.recompute_summary();
+                    Ok(results)
+                }
                 Some(_) => Err(NativeError::message(
                     "dry-run fingerprint changed; refusing to call the model",
                 )),
@@ -999,17 +1174,35 @@ impl NativeRunner {
         };
         results.fingerprint = fingerprint.clone();
         results.trials = self.options.trials;
-        results.model = format!("mock:{}", suite.name);
+        results.model = self.options.backend.label(&suite.name);
         results.finished_at = None;
 
-        let mut model_calls = 0u64;
+        results.summary.total_model_calls =
+            results.summary.total_model_calls.max(results.model_calls);
+        results.model_calls = 0;
+        results.summary.planned_tasks = suite.tasks.len();
+        let live = live_model(&self.options.backend).await?;
+        if let Some(filter) = &self.options.task_filter
+            && !suite.tasks.iter().any(|task| &task.id == filter)
+        {
+            return Err(NativeError::task(
+                filter,
+                "task is not in the selected suite",
+            ));
+        }
         for task in &suite.tasks {
             if let Some(filter) = &self.options.task_filter
                 && filter != &task.id
             {
                 continue;
             }
-            let provider = self.register_task(task)?;
+            let mock;
+            let provider = if let Some(live) = &live {
+                live
+            } else {
+                mock = mock_model(&self.admin, task, &self.options.model_cost)?;
+                &mock
+            };
             for trial in 1..=self.options.trials {
                 let completed = results
                     .record_for(&task.id, trial)
@@ -1041,24 +1234,46 @@ impl NativeRunner {
                 write_task_results(&self.task_results_path(&task.id), &results, &task.id)?;
 
                 let (record, trial_calls) = self
-                    .run_trial(task, &provider, trial)
+                    .run_trial(task, provider, trial)
                     .await
                     .map_err(|error| NativeError::task(&task.id, error.to_string()))?;
-                model_calls += trial_calls;
+                results.model_calls += trial_calls;
+                results.summary.total_model_calls += trial_calls;
                 if let Some(slot) = results.record_for(&task.id, trial) {
                     *slot = record;
                 }
-                results.model_calls = model_calls;
                 results.recompute_summary();
                 write_results(&results_path, &results)?;
                 write_task_results(&self.task_results_path(&task.id), &results, &task.id)?;
             }
         }
-        results.model_calls = model_calls;
         results.finished_at = Some(chrono::Utc::now().to_rfc3339());
         results.recompute_summary();
         write_results(&results_path, &results)?;
         Ok(results)
+    }
+
+    fn fingerprint(&self, suite: &SuiteSpec) -> Result<String, NativeError> {
+        let base = suite.fingerprint(&self.options.model_cost)?;
+        if self.options.backend == ModelBackend::Mock
+            && self
+                .options
+                .tools
+                .iter()
+                .map(String::as_str)
+                .eq(DEFAULT_TOOLS)
+            && self.options.max_attempts.is_none()
+            && self.options.command_timeout == NativeRunOptions::default().command_timeout
+        {
+            return Ok(base);
+        }
+        let options = crate::stringify(&(
+            &self.options.backend,
+            &self.options.tools,
+            self.options.max_attempts,
+            self.options.command_timeout,
+        ))?;
+        Ok(hex::encode(Sha256::digest(format!("{base}\n{options}"))))
     }
 
     /// results.json 路径。
@@ -1087,306 +1302,15 @@ impl NativeRunner {
             .join(format!("trial-{trial}"))
             .join("workspace")
     }
-
-    fn register_task(
-        &self,
-        task: &TaskSpec,
-    ) -> Result<kiana_ai::providers::mock::MockProviderHandle, NativeError> {
-        let spec = task.meta.mock.clone().ok_or_else(|| {
-            NativeError::task(
-                &task.id,
-                "task has no deterministic `mock` trajectory; add meta.mock",
-            )
-        })?;
-        let step = MockStep::dynamic(move |request| {
-            if !request.changed_files.is_empty() {
-                return MockResponse::text(spec.final_text.clone());
-            }
-            let content = if request.prompt_text.contains("Test failed") {
-                spec.repair.clone()
-            } else {
-                spec.initial.clone()
-            };
-            mock_write_call(&spec.path, &content)
-        });
-        // 每次尝试会 reset，单个尝试最多 2-3 个请求；32 份克隆足够覆盖长轨迹。
-        let trajectory = MockTrajectory::from_steps(vec![step; 32]);
-        self.admin.register(&task.id, trajectory);
-        self.admin
-            .provider(
-                &task.id,
-                MockModelOptions {
-                    id: Some(format!("mock-{}", task.id)),
-                    cost: Some(self.options.model_cost.clone()),
-                    ..Default::default()
-                },
-            )
-            .map_err(|error| NativeError::task(&task.id, error.to_string()))
-    }
-
-    async fn run_trial(
-        &self,
-        task: &TaskSpec,
-        provider: &kiana_ai::providers::mock::MockProviderHandle,
-        trial: u32,
-    ) -> Result<(TrialResult, u64), NativeError> {
-        let workspace = self.workspace_path(&task.id, trial);
-        if workspace.exists() {
-            std::fs::remove_dir_all(&workspace)?;
-        }
-        std::fs::create_dir_all(&workspace)?;
-        reset_workspace(task, &workspace)?;
-
-        let started = Instant::now();
-        let max_attempts = task.max_attempts.max(self.options.max_attempts);
-        let mut attempts: Vec<AttemptResult> = Vec::new();
-        let mut feedback = String::new();
-        let mut passed = false;
-        let mut error: Option<String> = None;
-        let mut model_calls = 0u64;
-
-        for attempt in 1..=max_attempts {
-            // 每次尝试都从轨迹起点开始；请求记录仍保留在 attempts 里。
-            let _ = self.admin.reset(&task.id);
-            let prompt = build_prompt(task, &workspace, &feedback);
-            let attempt_started = Instant::now();
-            let agent = self
-                .run_agent_attempt(task, provider, &workspace, &prompt)
-                .await;
-            model_calls += self
-                .admin
-                .requests(&task.id)
-                .map(|requests| requests.len() as u64)
-                .unwrap_or(0);
-            let mut attempt_result = match agent {
-                Ok(result) => result,
-                Err(failure) => {
-                    attempts.push(AttemptResult {
-                        attempt,
-                        prompt_preview: tail_preview(&prompt, 1200),
-                        assistant_turns: 0,
-                        tools: Vec::new(),
-                        test: None,
-                        tokens: 0,
-                        cost: 0.0,
-                        cost_unknown: false,
-                        malformed: 0,
-                        context_exhausted: matches!(failure, AgentFailure::ContextExhausted),
-                        duration_ms: attempt_started.elapsed().as_millis() as u64,
-                        error: Some(failure.to_string()),
-                    });
-                    error = Some(failure.to_string());
-                    break;
-                }
-            };
-            attempt_result.attempt = attempt;
-            attempt_result.duration_ms = attempt_started.elapsed().as_millis() as u64;
-
-            let test = self
-                .command_runner
-                .run(&task.test_command, &workspace, task.timeout)
-                .await?;
-            let success = test.success();
-            attempt_result.test = Some(test.clone());
-            attempts.push(attempt_result);
-            if success {
-                passed = true;
-                break;
-            }
-            let stdout = test.stdout.trim();
-            let stderr = test.stderr.trim();
-            feedback = format!(
-                "Test failed (attempt {attempt}/{max_attempts}).\n\
-                 Exit code: {:?}\n\
-                 STDOUT:\n{}\n\
-                 STDERR:\n{}\n\n\
-                 Fix the solution and try again. The workspace is at `{}`.",
-                test.exit_code,
-                truncate_for_prompt(stdout),
-                truncate_for_prompt(stderr),
-                workspace.display()
-            );
-        }
-
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let tokens = attempts.iter().map(|attempt| attempt.tokens).sum();
-        let cost: f64 = attempts.iter().map(|attempt| attempt.cost).sum();
-        let cost_unknown = attempts.iter().any(|attempt| attempt.cost_unknown);
-        let malformed: u32 = attempts.iter().map(|attempt| attempt.malformed).sum();
-        let context_exhausted = attempts.iter().any(|attempt| attempt.context_exhausted);
-        let status = if passed {
-            TrialStatus::Passed
-        } else if error.is_some() {
-            TrialStatus::Error
-        } else {
-            TrialStatus::Failed
-        };
-        Ok((
-            TrialResult {
-                task: task.id.clone(),
-                trial,
-                status,
-                pass: passed,
-                attempts,
-                duration_ms,
-                tokens,
-                cost,
-                cost_unknown,
-                malformed,
-                context_exhausted,
-                error,
-                workspace: workspace.display().to_string(),
-            },
-            model_calls,
-        ))
-    }
-
-    async fn run_agent_attempt(
-        &self,
-        task: &TaskSpec,
-        provider: &kiana_ai::providers::mock::MockProviderHandle,
-        workspace: &Path,
-        prompt: &str,
-    ) -> Result<AttemptResult, AgentFailure> {
-        let tools = native_tools(workspace, self.command_runner.clone(), task.timeout);
-        let context = AgentContext {
-            messages: Vec::new(),
-            tools: Some(tools),
-        };
-        let budget = Arc::new(Mutex::new(BudgetController::new(
-            BudgetConfig::new().with_max_turns(8),
-            &provider.model,
-        )));
-        let guard = Arc::new(Mutex::new(LoopGuard::new(LoopGuardConfig::default())));
-        let config = AgentLoopConfig {
-            model: provider.model.clone(),
-            budget: Some(budget),
-            loop_guard: Some(guard),
-            ..Default::default()
-        };
-        let core: MockLlm = provider.core.clone();
-        let stream_fn: StreamFn = Arc::new(move |model, context, options| {
-            let core = core.clone();
-            let stream = core.stream_simple(&model, &context, options.unwrap_or_default());
-            Box::pin(async move { Ok(stream) })
-        });
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink_events = events.clone();
-        let emit: AgentEventSink = Arc::new(move |event| {
-            sink_events
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(event);
-            Box::pin(async {})
-        });
-        let result = run_agent_loop(
-            vec![AgentMessage::Standard(kiana_ai::types::Message::User(
-                UserMessage {
-                    role: UserRole::User,
-                    content: UserContent::Text(prompt.to_string()),
-                    timestamp: now_unix_ms(),
-                },
-            ))],
-            context,
-            config,
-            emit,
-            None,
-            Some(stream_fn),
-        )
-        .await;
-
-        let events = events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Err(error) = &result {
-            if matches!(error, AgentLoopError::LoopDetected(_)) {
-                return Err(AgentFailure::Loop(error.to_string()));
-            }
-            let message = error.to_string();
-            if is_context_error_text(&message) {
-                return Err(AgentFailure::ContextExhausted);
-            }
-            return Err(AgentFailure::Error(message));
-        }
-
-        let mut assistant_turns = 0u32;
-        let mut tokens = 0u64;
-        let mut cost = 0.0f64;
-        let mut malformed = 0u32;
-        let mut context_exhausted = false;
-        let mut tool_names = Vec::new();
-        for event in &events {
-            if let AgentEvent::ToolExecutionStart { tool_name, .. } = event {
-                tool_names.push(tool_name.clone());
-            }
-            let AgentEvent::MessageEnd {
-                message: AgentMessage::Standard(kiana_ai::types::Message::Assistant(message)),
-            } = event
-            else {
-                continue;
-            };
-            assistant_turns += 1;
-            tokens += if message.usage.total_tokens > 0 {
-                message.usage.total_tokens
-            } else {
-                message.usage.input
-                    + message.usage.output
-                    + message.usage.cache_read
-                    + message.usage.cache_write
-            };
-            cost += message.usage.cost.total;
-            if is_malformed(message) {
-                malformed += 1;
-            }
-            if is_context_exhausted(message) {
-                context_exhausted = true;
-            }
-        }
-        if !result.is_ok() {
-            return Err(AgentFailure::Error("agent loop failed".to_string()));
-        }
-        Ok(AttemptResult {
-            attempt: 0,
-            prompt_preview: tail_preview(prompt, 1200),
-            assistant_turns,
-            tools: tool_names,
-            test: None,
-            tokens,
-            cost,
-            cost_unknown: false,
-            malformed,
-            context_exhausted,
-            duration_ms: 0,
-            error: None,
-        })
-    }
-}
-
-/// agent attempt 的失败分类。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AgentFailure {
-    ContextExhausted,
-    Loop(String),
-    Error(String),
-}
-
-impl std::fmt::Display for AgentFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AgentFailure::ContextExhausted => formatter.write_str("context exhausted"),
-            AgentFailure::Loop(message) => write!(formatter, "loop detected: {message}"),
-            AgentFailure::Error(message) => formatter.write_str(message),
-        }
-    }
 }
 
 fn native_tools(
-    workspace: &Path,
+    workspace: Arc<WorkspaceFiles>,
+    unreadable_paths: Vec<PathBuf>,
     runner: Arc<dyn CommandRunner>,
     timeout: Duration,
+    selected: &[String],
 ) -> Vec<AgentTool> {
-    let workspace = Arc::new(workspace.to_path_buf());
     let write_workspace = workspace.clone();
     let read_workspace = workspace.clone();
     let bash_workspace = workspace.clone();
@@ -1411,21 +1335,12 @@ fn native_tools(
                     .get("content")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                match safe_join(&write_workspace, path) {
-                    Ok(target) => {
-                        if let Some(parent) = target.parent()
-                            && let Err(error) = std::fs::create_dir_all(parent)
-                        {
-                            return error_result(&format!("failed to create directory: {error}"));
-                        }
-                        match std::fs::write(&target, content) {
-                            Ok(()) => {
-                                text_result(&format!("wrote {} bytes to {path}", content.len()))
-                            }
-                            Err(error) => error_result(&format!("failed to write {path}: {error}")),
-                        }
-                    }
-                    Err(message) => error_result(&message),
+                match write_workspace
+                    .write_file(Path::new(path))
+                    .and_then(|mut file| file.write_all(content.as_bytes()))
+                {
+                    Ok(()) => text_result(&format!("wrote {} bytes to {path}", content.len())),
+                    Err(error) => error_result(&format!("failed to write {path}: {error}")),
                 }
             }),
         ),
@@ -1442,12 +1357,9 @@ fn native_tools(
                     .get("path")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                match safe_join(&read_workspace, path) {
-                    Ok(target) => match std::fs::read_to_string(&target) {
-                        Ok(content) => text_result(&content),
-                        Err(error) => error_result(&format!("failed to read {path}: {error}")),
-                    },
-                    Err(message) => error_result(&message),
+                match read_workspace.read_text(Path::new(path)) {
+                    Ok(content) => text_result(&content),
+                    Err(error) => error_result(&format!("failed to read {path}: {error}")),
                 }
             }),
         ),
@@ -1468,16 +1380,21 @@ fn native_tools(
             execute: Arc::new(BashExec {
                 runner,
                 workspace: bash_workspace,
+                unreadable_paths,
                 timeout,
             }),
         },
     ]
+    .into_iter()
+    .filter(|tool| selected.contains(&tool.name))
+    .collect()
 }
 
 /// `bash` 工具：异步等待命令执行器（不阻塞 agent loop 的任务）。
 struct BashExec {
     runner: Arc<dyn CommandRunner>,
-    workspace: Arc<PathBuf>,
+    workspace: Arc<WorkspaceFiles>,
+    unreadable_paths: Vec<PathBuf>,
     timeout: Duration,
 }
 
@@ -1498,7 +1415,16 @@ impl AgentToolExecute for BashExec {
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
             let argv = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
-            match self.runner.run(&argv, &self.workspace, self.timeout).await {
+            match self
+                .runner
+                .run_agent(
+                    &argv,
+                    self.workspace.root(),
+                    self.timeout,
+                    &self.unreadable_paths,
+                )
+                .await
+            {
                 Ok(output) => {
                     let mut text = output.stdout.clone();
                     if !output.stderr.is_empty() {
@@ -1576,37 +1502,7 @@ fn error_result(message: &str) -> AgentToolResult<serde_json::Value> {
     result
 }
 
-fn safe_join(workspace: &Path, path: &str) -> Result<PathBuf, String> {
-    let parsed = Path::new(path);
-    if parsed.is_absolute()
-        || parsed
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
-    {
-        return Err(format!("unsafe path `{path}`"));
-    }
-    Ok(workspace.join(parsed))
-}
-
-fn mock_write_call(path: &str, content: &str) -> MockResponse {
-    MockResponse::tool_call(
-        "write_file",
-        [
-            (
-                "path".to_string(),
-                serde_json::Value::String(path.to_string()),
-            ),
-            (
-                "content".to_string(),
-                serde_json::Value::String(content.to_string()),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    )
-}
-
-fn build_prompt(task: &TaskSpec, workspace: &Path, feedback: &str) -> String {
+fn build_prompt(task: &TaskSpec, workspace: &Path, tools: &[String], feedback: &str) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!("# Evaluation task: {}\n\n", task.id));
     if let Some(instructions) = &task.meta.instructions {
@@ -1614,11 +1510,12 @@ fn build_prompt(task: &TaskSpec, workspace: &Path, feedback: &str) -> String {
         prompt.push_str("\n\n");
     }
     prompt.push_str(
-        "You are working inside an isolated workspace. Use `write_file` to create or edit \
-         files, `read_file` to inspect them, and `bash` for shell commands. Do not use paths \
-         outside the workspace. When you are done, reply with a short final message; the \
-         test command is run automatically.\n\n",
+        "You are working inside an isolated workspace. Do not use paths outside the workspace. \
+         When you are done, reply with a short final message. Tests run automatically.\n\n",
     );
+    if !tools.is_empty() {
+        prompt.push_str(&format!("Available tools: {}\n\n", tools.join(", ")));
+    }
     let mut examples = Vec::new();
     for file in &task.files {
         if file.role == FileRole::Example {
@@ -1638,59 +1535,6 @@ fn build_prompt(task: &TaskSpec, workspace: &Path, feedback: &str) -> String {
         prompt.push('\n');
     }
     prompt
-}
-
-fn reset_workspace(task: &TaskSpec, workspace: &Path) -> Result<(), NativeError> {
-    for file in &task.files {
-        let source = task.root.join(&file.path);
-        let relative = role_relative_path(file);
-        let destination = workspace.join(&relative);
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(&source, &destination).map_err(|error| {
-            NativeError::task(&task.id, format!("failed to copy `{}`: {error}", file.path))
-        })?;
-    }
-    Ok(())
-}
-
-fn role_relative_path(file: &TaskFile) -> String {
-    let directory = file.role.directory();
-    file.path
-        .strip_prefix(&format!("{directory}/"))
-        .unwrap_or(&file.path)
-        .to_string()
-}
-
-fn is_malformed(message: &AssistantMessage) -> bool {
-    if message.stop_reason == StopReason::Pending {
-        return true;
-    }
-    message.content.iter().any(|block| {
-        matches!(
-            block,
-            kiana_ai::types::AssistantContentBlock::ToolCall(call)
-                if call.arguments_error.is_some()
-        )
-    })
-}
-
-fn is_context_exhausted(message: &AssistantMessage) -> bool {
-    message
-        .error_message
-        .as_deref()
-        .is_some_and(is_context_error_text)
-}
-
-fn is_context_error_text(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    (lower.contains("context") || lower.contains("prompt"))
-        && (lower.contains("exceed")
-            || lower.contains("overflow")
-            || lower.contains("too long")
-            || lower.contains("maximum")
-            || lower.contains("limit"))
 }
 
 fn tail_preview(text: &str, limit: usize) -> String {
@@ -1735,7 +1579,7 @@ fn write_results(path: &Path, results: &NativeSuiteResults) -> Result<(), Native
         std::fs::create_dir_all(parent)?;
     }
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_string_pretty(results)?)?;
+    std::fs::write(&temporary, crate::stringify_pretty(results)?)?;
     std::fs::rename(temporary, path)?;
     Ok(())
 }
@@ -1760,116 +1604,14 @@ fn write_task_results(
             .collect(),
     };
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_string_pretty(&task_results)?)?;
+    std::fs::write(&temporary, crate::stringify_pretty(&task_results)?)?;
     std::fs::rename(temporary, path)?;
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
-
-/// replay / dry-run 的占位执行器：这些路径不会真正运行命令。
-struct NoopRunner;
-
-#[async_trait]
-impl CommandRunner for NoopRunner {
-    async fn run(
-        &self,
-        _command: &[String],
-        _cwd: &Path,
-        _timeout: Duration,
-    ) -> Result<CommandOutput, NativeError> {
-        Err(NativeError::message(
-            "command runner is not available in replay/dry-run mode",
-        ))
-    }
-}
-
-/// `kiana-evals run ...` 的入口。
-pub async fn run_cli(args: &[String]) -> Result<i32, NativeError> {
-    let mut options = NativeRunOptions::default();
-    let mut index = 0;
-    while index < args.len() {
-        let argument = &args[index];
-        let mut next = |name: &str| -> Result<String, NativeError> {
-            index += 1;
-            args.get(index)
-                .cloned()
-                .ok_or_else(|| NativeError::message(format!("Missing value for {name}.")))
-        };
-        match argument.as_str() {
-            "--suite" => options.suite = next("--suite")?,
-            "--trials" => {
-                let value = next("--trials")?;
-                options.trials = value
-                    .parse::<u32>()
-                    .map_err(|_| NativeError::message(format!("Invalid --trials value: {value}")))?
-                    .max(1);
-            }
-            "--suite-root" => options.suite_root = PathBuf::from(next("--suite-root")?),
-            "--artifacts" => options.artifacts_dir = PathBuf::from(next("--artifacts")?),
-            "--task" => options.task_filter = Some(next("--task")?),
-            "--max-attempts" => {
-                let value = next("--max-attempts")?;
-                options.max_attempts = value.parse::<u32>().map_err(|_| {
-                    NativeError::message(format!("Invalid --max-attempts value: {value}"))
-                })?;
-            }
-            "--timeout-ms" => {
-                let value = next("--timeout-ms")?;
-                let millis = value.parse::<u64>().map_err(|_| {
-                    NativeError::message(format!("Invalid --timeout-ms value: {value}"))
-                })?;
-                options.command_timeout = Duration::from_millis(millis.max(1));
-            }
-            "--replay" => options.replay = Some(PathBuf::from(next("--replay")?)),
-            "--sandbox" => options.sandbox = true,
-            "--dry-run" => options.dry_run = true,
-            other => {
-                return Err(NativeError::message(format!(
-                    "Unknown argument: {other}. Usage: kiana-evals run --suite <name> [--trials N] [--sandbox] [--suite-root DIR] [--artifacts DIR] [--task ID] [--max-attempts N] [--timeout-ms N] [--dry-run] [--replay FILE]"
-                )));
-            }
-        }
-        index += 1;
-    }
-
-    // replay / dry-run 不需要沙箱与模型；只有真正跑任务时才探测沙箱后端。
-    let mut runner = if options.replay.is_some() || options.dry_run {
-        NativeRunner::with_command_runner(options, Arc::new(NoopRunner))
-    } else {
-        NativeRunner::with_sandbox(options)?
-    };
-    let results = runner.run().await?;
-    print_summary(&results);
-    Ok(if results.summary.all_passed { 0 } else { 1 })
-}
-
-/// 打印汇总（CLI 与测试共用）。
-pub fn print_summary(results: &NativeSuiteResults) {
-    println!(
-        "suite {}: {} task(s) × {} trial(s)",
-        results.suite, results.summary.tasks, results.summary.trials
-    );
-    println!(
-        "pass@1 {:.1}%  pass@{k} {:.1}%  well-formed {:.1}%  cost ${:.6}{}",
-        results.summary.pass_at_1 * 100.0,
-        results.summary.pass_at_k * 100.0,
-        results.summary.well_formed_percent,
-        results.summary.total_cost,
-        if results.summary.cost_unknown {
-            " (cost_unknown)"
-        } else {
-            ""
-        },
-        k = results.summary.k
-    );
-}
-
 /// 生成结果文件的 JSON 文本（测试/文档用）。
 pub fn results_json(results: &NativeSuiteResults) -> Result<String, NativeError> {
-    Ok(serde_json::to_string_pretty(results)?)
+    Ok(crate::stringify_pretty(results)?)
 }
 
 /// replay 入口（CLI 的 `--replay` 路径也走 [`NativeRunner::run`]）。
@@ -1879,3 +1621,9 @@ pub fn replay_results(path: &Path) -> Result<NativeSuiteResults, NativeError> {
     results.recompute_summary();
     Ok(results)
 }
+
+#[cfg(test)]
+mod bounded_pipe_tests;
+
+#[cfg(test)]
+mod security_tests;

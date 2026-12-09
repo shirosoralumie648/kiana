@@ -122,23 +122,16 @@ fn deep_structures_compare_without_recursion() {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
-            fn items(depth: usize) -> String {
-                format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+            fn nested(depth: usize, leaf: serde_json::Value) -> serde_json::Value {
+                (0..depth).fold(leaf, |child, _| serde_json::Value::Array(vec![child]))
             }
             let depth = 100_000;
-            let a = parse(&items(depth)).unwrap();
-            let b = parse(&items(depth)).unwrap();
+            let a = nested(depth - 1, serde_json::json!([]));
+            let b = nested(depth - 1, serde_json::json!([]));
             assert!(deep_equal(&a, &b));
-            // 末端多一个元素 -> false（长度不同）。
-            let longer = parse(&format!("{}1{}", "[".repeat(depth), "]".repeat(depth))).unwrap();
+            let longer = nested(depth, serde_json::json!(1));
             assert!(!deep_equal(&a, &longer));
-            // 同深度但叶子不同 -> false。
-            let other = parse(&format!(
-                "{}true{}",
-                "[".repeat(depth - 1),
-                "]".repeat(depth - 1)
-            ))
-            .unwrap();
+            let other = nested(depth - 1, serde_json::json!(true));
             assert!(!deep_equal(&a, &other));
         })
         .expect("thread spawns")

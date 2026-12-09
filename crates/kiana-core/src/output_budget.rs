@@ -438,7 +438,7 @@ mod tests {
             })).collect::<Vec<_>>(),
             "meta": {"total": 1000, "page": 1}
         });
-        let content = serde_json::to_string_pretty(&payload).unwrap();
+        let content = kiana_json::stringify_pretty(&payload, 2);
         let result = apply_output_budget("bash", &content, Some(&store));
         assert!(result.spilled);
         let outline = result.outline.expect("json outline");

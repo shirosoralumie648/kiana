@@ -53,7 +53,7 @@ async fn prompt_can_be_postponed_or_dismissed_from_the_tui() {
     use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let agent_dir = std::path::PathBuf::from(&host.agent_dir);
         let mut mode = InteractiveMode::new(

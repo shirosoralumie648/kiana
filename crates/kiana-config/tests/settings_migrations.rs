@@ -302,7 +302,7 @@ fn rejects_top_level_scalars_with_the_javascript_in_operator_message() {
 
 fn storage_with_global(value: Value) -> Arc<dyn SettingsStorage> {
     let storage = InMemorySettingsStorage::new();
-    let text = serde_json::to_string(&value).expect("serialize");
+    let text = kiana_json::stringify_native(&value);
     storage
         .with_lock(SettingsScope::Global, &mut |_| Ok(Some(text.clone())))
         .expect("seed storage");
@@ -605,12 +605,11 @@ fn accepts_schema_in_settings_json_and_preserves_unknown_settings() {
     let directory = temp.path().to_path_buf();
     fs::write(
         directory.join("settings.json"),
-        serde_json::to_string(&json!({
+        kiana_json::stringify_native(&json!({
             "$schema": schema_url,
             "theme": "light",
             "extensionSetting": { "enabled": true },
-        }))
-        .expect("serialize"),
+        })),
     )
     .expect("write settings");
 

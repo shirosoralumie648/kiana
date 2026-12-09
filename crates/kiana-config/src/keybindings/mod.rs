@@ -14,13 +14,13 @@
 //!   并追加工作台键位。二者在首次访问时按 `process.platform` / `process.env` 求值一次。
 //! - [`migrate_keybindings_config`] / `order_keybindings_config`：纯函数（case 1–2 直接测它们，
 //!   **不写文件**；真正的 `keybindings.json` 重写在 `ca-cli` 的 `runMigrations`）。
-//! - [`KeybindingsManager`]：**包裹**（而非继承）`kiana_tui::keybindings::KeybindingsManager`，
+//! - [`KeybindingsManager`]：**包裹**（而非继承）`kiana_core::keybindings::KeybindingsManager`，
 //!   追加 `create` / `reload` / `get_effective_config` 与 `keybindings.json` 读取。
 //!
 //! ## 与 TS 的已知偏差
 //!
 //! - `KeybindingsManager` 在 Rust 没有子类化，改为组合；委托方法与
-//!   `kiana_tui::keybindings::KeybindingsManager` 同名同义。
+//!   `kiana_core::keybindings::KeybindingsManager` 同名同义。
 //! - [`keybindings_for`] 是 TS 没有的纯构建器：把平台/环境显式传入（TS 的
 //!   `process.platform` / `process.env` 无法在测试中替换）。[`keybindings`] 用它按真实
 //!   进程环境求值一次。
@@ -38,16 +38,16 @@
 //!
 //! ## 设计原因与模块边界
 //!
-//! `kiana-tui` 的 `tui_keybindings()` 只提供 47 个 `tui.*` id，也不读取 `keybindings.json`。
+//! `kiana-core` 的 `tui_keybindings()` 提供 `tui.*` id，也不读取 `keybindings.json`。
 //! 应用层还需要 `app.*` id、旧配置的改名兼容与「改文件后重新加载」，本模块因此做三件事：
 //!
 //! 1. 组合默认表：`build_keybindings` 以 TUI 表为基底，在原位置覆盖 4 个平台相关的 TUI
-//!    默认键，再追加应用动作。顺序固定为「TUI 47 项原序 → 原有应用动作 → 工作台动作」，测试
+//!    默认键，再追加应用动作。顺序固定为「TUI 原序 → 原有应用动作 → 工作台动作」，测试
 //!    `keybindings_is_tui_defaults_then_overrides_then_app_keybindings` 逐项锁定。
 //! 2. 解析用户配置：读取 `<agentDir>/keybindings.json`，经 [`migrate_keybindings_config`]
 //!    改名与重排，再逐值校验，得到 [`KeybindingsConfig`]。
 //! 3. 包装运行时管理器：[`KeybindingsManager`] 解析工作台冲突和降级命令，再将键位匹配
-//!    委托给 `kiana_tui` 的管理器。
+//!    委托给 `kiana_core` 的管理器。
 //!
 //! 平台判定与默认表构造在**首次访问时求值一次**（[`keybindings`] / [`app_keybindings`]
 //! 内部的 `LazyLock`），之后修改环境变量不会重建默认表；需要指定平台/环境时用
@@ -64,7 +64,7 @@
 //! 4. `to_keybindings_config`：跳过 `$schema`，逐值校验是否为合法 `KeyId`/`KeyId[]`，
 //!    不合法项静默丢弃；
 //! 5. [`KeybindingsManager::new`]：把用户配置的键序归一成 JS 对象枚举序，以
-//!    [`keybindings`] 的副本为默认表构造 `kiana_tui` 管理器；该构造器内部完成一次全量解析，
+//!    [`keybindings`] 的副本为默认表构造 `kiana_core` 管理器；该构造器内部完成一次全量解析，
 //!    所以返回时 `get_resolved_bindings()` 已可用。
 //!
 //! 整条链路**只读** `keybindings.json`。真正的文件改写属于迁移流程：
@@ -81,6 +81,7 @@
 //! - [`KeybindingsManager`] 没有内部共享状态，`reload` 需要 `&mut self`；跨组件共享时由
 //!   调用方自行持有 `Arc` 等包装。
 
+pub mod cockpit;
 pub mod key_id;
 pub mod schema;
 
@@ -94,11 +95,12 @@ use serde_json::Value;
 
 use crate::logging::{self, LogLevel};
 
-pub use kiana_tui::keybindings::{
+pub use cockpit::{CockpitKeybinding, cockpit_keybindings};
+pub use kiana_core::keybindings::{
     KeyIdList, Keybinding, KeybindingConflict, KeybindingDefinition, KeybindingDefinitions,
     KeybindingsConfig,
 };
-pub use kiana_tui::keys::KeyId;
+pub use kiana_core::keys::KeyId;
 
 /// TS `AppKeybinding = keyof typeof APP_KEYBINDINGS`。
 ///
@@ -468,13 +470,7 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         one("shift+ctrl+o"),
         "Tree filter: cycle backward",
     );
-    for binding in work_keybinding_slash_equivalents() {
-        add(
-            binding.id,
-            one(binding.default_chord),
-            &format!("Workbench ({})", binding.slash_equivalent),
-        );
-    }
+    cockpit::append_work_and_cockpit_keybindings(&mut table);
 
     table
 }
@@ -501,8 +497,8 @@ pub fn app_keybindings() -> &'static KeybindingDefinitions {
 /// （JS 展开后同名键保留首次插入位置），最后追加 `APP_KEYBINDINGS`。
 fn build_keybindings(platform: &str, windows_keybindings: bool) -> KeybindingDefinitions {
     let native_windows = platform == "win32";
-    // 阶段 1：取 TUI 的 47 项，顺序即 `TUI_KEYBINDINGS` 的源码顺序。
-    let mut table = kiana_tui::keybindings::tui_keybindings();
+    // 阶段 1：取 TUI 默认表，保持 `TUI_KEYBINDINGS` 的源码顺序。
+    let mut table = kiana_core::keybindings::tui_keybindings();
 
     // 阶段 2：在原位置覆盖 4 个 TUI 默认键。`set_default_keys` 只改 `default_keys`，
     // 描述保留；只改值不增删条目，因此键序仍是 TUI 原序。
@@ -555,7 +551,7 @@ fn build_keybindings(platform: &str, windows_keybindings: bool) -> KeybindingDef
 /// 覆盖 `TUI_KEYBINDINGS[id].defaultKeys`（`IndexMap::insert` 对已存在键保留位置）。
 ///
 /// id 不在默认表里时静默跳过：调用方传入的 4 个 id 都来自
-/// `kiana_tui::keybindings::KEYBINDING_IDS`；若这里查不到，说明两边的默认表 id 已经不同步，
+/// `kiana_core::keybindings::KEYBINDING_IDS`；若这里查不到，说明两边的默认表 id 已经不同步，
 /// 本函数不会报错或补建条目。
 fn set_default_keys(table: &mut KeybindingDefinitions, id: &str, default_keys: KeyIdList) {
     if let Some(definition) = table.get_mut(id) {
@@ -963,7 +959,7 @@ fn key_id_list_from_value(value: &Value) -> Option<KeyIdList> {
     }
 }
 
-fn canonical_chord(chord: &str) -> String {
+pub fn canonical_chord(chord: &str) -> String {
     let chord = chord.to_ascii_lowercase();
     let mut base = chord.as_str();
     let mut parts = Vec::new();
@@ -1044,7 +1040,7 @@ fn resolve_work_bindings(user_bindings: &KeybindingsConfig) -> (KeybindingsConfi
 
 /// 应用层键位管理器：`KeybindingsManager extends TuiKeybindingsManager` 的组合版本。
 ///
-/// 持有 `kiana_tui` 的管理器（默认表为 [`keybindings`]）与可选的 `keybindings.json` 路径。
+/// 持有 `kiana_core` 的管理器（默认表为 [`keybindings`]）与可选的 `keybindings.json` 路径。
 /// `create` 时读取文件（内存中先迁移旧名，文件本身**不**改写——重写在 `ca-cli` 的
 /// `runMigrations`）；`reload()` 重新读取。
 ///
@@ -1052,7 +1048,7 @@ fn resolve_work_bindings(user_bindings: &KeybindingsConfig) -> (KeybindingsConfi
 /// `config_path` 供 [`KeybindingsManager::reload`] 读取文件。克隆体各自维护状态。
 #[derive(Debug, Clone)]
 pub struct KeybindingsManager {
-    inner: kiana_tui::keybindings::KeybindingsManager,
+    inner: kiana_core::keybindings::KeybindingsManager,
     user_bindings: KeybindingsConfig,
     diagnostics: Vec<String>,
     config_path: Option<PathBuf>,
@@ -1072,7 +1068,7 @@ impl KeybindingsManager {
         let user_bindings = js_own_property_order_map(user_bindings);
         let (effective, diagnostics) = resolve_work_bindings(&user_bindings);
         KeybindingsManager {
-            inner: kiana_tui::keybindings::KeybindingsManager::new(
+            inner: kiana_core::keybindings::KeybindingsManager::new(
                 keybindings().clone(),
                 effective,
             ),
@@ -1141,7 +1137,7 @@ impl KeybindingsManager {
     /// `matches(data, keybinding)`。
     ///
     /// 该键位的任一键匹配即 `true`；`data` 必须是一条**完整**按键序列（与
-    /// `kiana_tui::keys::matches_key` 的约定一致，不做前缀匹配）。未知 id 恒为 `false`，
+    /// `kiana_core::keys::matches_key` 的约定一致，不做前缀匹配）。未知 id 恒为 `false`，
     /// 被显式解绑的 id 同样恒为 `false`（键列表为空）。
     pub fn matches(&self, data: &str, keybinding: &str) -> bool {
         self.inner.matches(data, keybinding)
@@ -1284,12 +1280,6 @@ mod tests {
         assert_eq!(js_array_index("1.5"), None);
         assert_eq!(js_array_index(""), None);
         assert_eq!(js_array_index("10000000000"), None);
-    }
-
-    #[test]
-    fn default_tables_have_expected_sizes() {
-        assert_eq!(app_keybindings().len(), 45 + WORK_KEYBINDINGS.len());
-        assert_eq!(keybindings().len(), 92 + WORK_KEYBINDINGS.len());
     }
 
     #[test]

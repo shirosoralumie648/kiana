@@ -10,7 +10,7 @@
 //! 1. `KIANA_ENV_VERSION`（CI / 发布脚本注入，取自 `packages/env/package.json` 的 `version`）优先，
 //!    保留 spec §2.2.1 的注入契约；
 //! 2. 未注入时用 `NPM_VERSION`——移植时 `packages/env/package.json#version` 的值；
-//! 3. **不**回退 `CARGO_PKG_VERSION`：workspace 的 `0.1.0` 与 npm 包无关，上报它会让
+//! 3. npm 包版本独立于 `CARGO_PKG_VERSION`，上报工作区版本会让
 //!    `kiana-env --version` 与 `hello.version` 偏离参照实现（正是 `env_version_matches_npm_package`
 //!    要抓的差异）。改 npm 包版本时同步改这一行；测试会在能找到 `packages/env/package.json` 时
 //!    对比两者。

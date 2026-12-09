@@ -100,12 +100,12 @@ use crate::tui_renderer::{InteractiveTuiReference, SharedComponentProxy, compone
 use super::super::InteractiveMode;
 use super::{SelectorCreation, SelectorFocus, shared_component};
 
-/// 用主题色给文本着色（`kiana_theme::THEME.fg` 的薄包装）。
+/// 用主题色给文本着色（`kiana_tui::theme::THEME.fg` 的薄包装）。
 ///
 /// 主题未初始化时 `fg` 返回 `Err`；这里按调用点的 `expect` 直接 panic（错误文案注明
 /// TS 也在同一位置抛错），因此调用方必须保证渲染前主题已经就绪。
-fn fg(color: kiana_theme::theme_tokens::ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+fn fg(color: kiana_tui::theme::theme_tokens::ThemeColor, text: &str) -> String {
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -1210,12 +1210,12 @@ impl InteractiveMode {
             let docs_path = kiana_core::config::get_docs_path().join("providers.md");
             let lines = [
                 fg(
-                    kiana_theme::theme_tokens::ThemeColor::Text,
+                    kiana_tui::theme::theme_tokens::ThemeColor::Text,
                     "You can also use an AWS profile, IAM keys, or role-based credentials.",
                 ),
-                fg(kiana_theme::theme_tokens::ThemeColor::Muted, "See:"),
+                fg(kiana_tui::theme::theme_tokens::ThemeColor::Muted, "See:"),
                 fg(
-                    kiana_theme::theme_tokens::ThemeColor::Accent,
+                    kiana_tui::theme::theme_tokens::ThemeColor::Accent,
                     &format!("  {}", docs_path.to_string_lossy()),
                 ),
             ];
@@ -1352,11 +1352,11 @@ impl InteractiveMode {
             sender: sender.clone(),
         };
         let container = Rc::clone(&self.inner.borrow().editor_container);
-        let renderer = Rc::clone(&self.inner.borrow().renderer);
+        let ui = self.inner.borrow().ui.clone();
         spawn_auth_ui_loop(
             Rc::clone(dialog),
             container,
-            renderer,
+            ui,
             receiver,
             provider_id.to_string(),
         );
@@ -1430,8 +1430,8 @@ impl InteractiveMode {
     fn mount_login_dialog(&mut self, dialog: &Rc<RefCell<LoginDialogComponent>>) {
         let container = Rc::clone(&self.inner.borrow().editor_container);
         let shared: kiana_tui::layout_node::SharedComponent = dialog.clone();
-        let renderer = Rc::clone(&self.inner.borrow().renderer);
-        mount_shared_component(&container, &renderer, shared);
+        let ui = self.inner.borrow().ui.clone();
+        mount_shared_component(&container, &ui, shared);
     }
 
     /// `restoreEditor()`（登录结束）。
@@ -1452,7 +1452,7 @@ impl InteractiveMode {
     ///
     /// `auth` 与 `oauth` 互斥：写入 `auth` 时必须清空 `oauth`（TS：`delete config.oauth`）。
     fn offer_radius_mcp_server(&mut self, provider_id: &str, provider_name: &str) {
-        use kiana_builtin_extensions::mcp::config::{
+        use kiana_extensions::builtins::mcp::config::{
             LoadMcpConfigOptions, McpServerConfig, add_mcp_server_config, load_mcp_config,
         };
         let agent_dir = kiana_core::config::get_agent_dir();
@@ -1770,9 +1770,17 @@ pub(crate) fn login_provider_options(
 /// 之后由调用方负责把编辑器/对话框重新挂回去。
 fn mount_shared_component(
     container: &Rc<RefCell<Container>>,
-    renderer: &Rc<RefCell<crate::tui_renderer::InteractiveRenderer>>,
+    ui: &InteractiveTuiReference,
     component: kiana_tui::layout_node::SharedComponent,
 ) {
+    if ui.renderer().try_borrow_mut().is_err() {
+        let container = Rc::clone(container);
+        let ui = ui.clone();
+        tokio::task::spawn_local(async move {
+            mount_shared_component(&container, &ui, component);
+        });
+        return;
+    }
     let address = {
         let mut container = container.borrow_mut();
         container.clear();
@@ -1783,7 +1791,7 @@ fn mount_shared_component(
             .map(|child| component_address(child.as_ref()))
     };
     if let Some(address) = address {
-        let mut ui = InteractiveTuiReference::new(Rc::clone(renderer));
+        let mut ui = ui.clone();
         ui.set_focus_to_address(address);
         ui.request_render(false);
     }
@@ -1799,7 +1807,7 @@ fn mount_shared_component(
 fn spawn_auth_ui_loop(
     dialog: Rc<RefCell<LoginDialogComponent>>,
     container: Rc<RefCell<Container>>,
-    renderer: Rc<RefCell<crate::tui_renderer::InteractiveRenderer>>,
+    ui: InteractiveTuiReference,
     mut receiver: UnboundedReceiver<AuthUiMessage>,
     provider_id: String,
 ) {
@@ -1809,8 +1817,7 @@ fn spawn_auth_ui_loop(
                 AuthUiMessage::Notify(event) => notify_auth_dialog(&dialog, &event),
                 AuthUiMessage::Prompt { request, respond } => {
                     let result =
-                        show_auth_prompt_ui(&dialog, request, &container, &renderer, &provider_id)
-                            .await;
+                        show_auth_prompt_ui(&dialog, request, &container, &ui, &provider_id).await;
                     let _ = respond.send(result);
                 }
             }
@@ -1872,7 +1879,7 @@ async fn show_auth_prompt_ui(
     dialog: &Rc<RefCell<LoginDialogComponent>>,
     request: AuthPromptRequest,
     container: &Rc<RefCell<Container>>,
-    renderer: &Rc<RefCell<crate::tui_renderer::InteractiveRenderer>>,
+    ui: &InteractiveTuiReference,
     provider_id: &str,
 ) -> Result<String, kiana_ai::auth::types::AuthError> {
     // 已经中止的提示不再展示，避免输入框一闪而过。
@@ -1888,8 +1895,7 @@ async fn show_auth_prompt_ui(
         >,
     > = match &request.prompt {
         AuthPrompt::Select { message, options } => {
-            let future =
-                show_auth_select(dialog, message, options, container, renderer, provider_id);
+            let future = show_auth_select(dialog, message, options, container, ui, provider_id);
             Box::pin(future)
         }
         AuthPrompt::ManualCode { message, .. } => {
@@ -1950,7 +1956,7 @@ async fn show_auth_select(
     message: &str,
     options: &[kiana_ai::auth::types::AuthSelectOption],
     container: &Rc<RefCell<Container>>,
-    renderer: &Rc<RefCell<crate::tui_renderer::InteractiveRenderer>>,
+    ui: &InteractiveTuiReference,
     provider_id: &str,
 ) -> Result<String, kiana_ai::auth::types::AuthError> {
     let (sender, receiver) = tokio::sync::oneshot::channel::<Option<String>>();
@@ -1961,17 +1967,13 @@ async fn show_auth_select(
         .collect();
     let dialog_restore: kiana_tui::layout_node::SharedComponent = dialog.clone();
     let container_restore = Rc::clone(container);
-    let renderer_restore = Rc::clone(renderer);
+    let ui_restore = ui.clone();
     let sender_select = Rc::new(RefCell::new(Some(sender)));
     // 选择与取消共享这个槽：先 take() 再发送，保证只应答一次。
     let sender_cancel = Rc::clone(&sender_select);
     let on_select = move |label: &str| {
         // 恢复对话框，然后返回选中项的 id。
-        mount_shared_component(
-            &container_restore,
-            &renderer_restore,
-            Rc::clone(&dialog_restore),
-        );
+        mount_shared_component(&container_restore, &ui_restore, Rc::clone(&dialog_restore));
         let id = options_by_label
             .iter()
             .find(|(option_label, _)| option_label == label)
@@ -1982,13 +1984,9 @@ async fn show_auth_select(
     };
     let dialog_cancel: kiana_tui::layout_node::SharedComponent = dialog.clone();
     let container_cancel = Rc::clone(container);
-    let renderer_cancel = Rc::clone(renderer);
+    let ui_cancel = ui.clone();
     let on_cancel = move || {
-        mount_shared_component(
-            &container_cancel,
-            &renderer_cancel,
-            Rc::clone(&dialog_cancel),
-        );
+        mount_shared_component(&container_cancel, &ui_cancel, Rc::clone(&dialog_cancel));
         if let Some(sender) = sender_cancel.borrow_mut().take() {
             let _ = sender.send(None);
         }
@@ -2006,7 +2004,7 @@ async fn show_auth_select(
     );
     let shared = shared_component(selector);
     // 选择器临时占用编辑器槽位；on_select / on_cancel 负责把对话框挂回去。
-    mount_shared_component(container, renderer, Rc::clone(&shared));
+    mount_shared_component(container, ui, Rc::clone(&shared));
     // 取消与 label 未命中都发送 None → 统一按 “Login cancelled” 返回。
     match receiver.await {
         Ok(Some(id)) => Ok(id),

@@ -3,7 +3,7 @@ source: crates/kiana-interactive/tests/help_dialog.rs
 expression: general
 ---
 Help · General
-Version: 0.1.0
+Version: 1.0.0
 Model: faux/faux-1
 Cwd: <cwd>
 Docs: docs/guide/interactive-mode.md

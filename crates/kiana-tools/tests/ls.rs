@@ -290,7 +290,7 @@ async fn entry_limit_notice_precedes_the_truncation_notice() {
         &output[output.len().saturating_sub(200)..]
     );
     // 键顺序：entryLimitReached 先插入，truncation 后插入。
-    let serialized = serde_json::to_string(&result.details).expect("serialize");
+    let serialized = kiana_json::stringify(&result.details);
     assert!(serialized.starts_with("{\"entryLimitReached\":500,\"truncation\":"));
 }
 

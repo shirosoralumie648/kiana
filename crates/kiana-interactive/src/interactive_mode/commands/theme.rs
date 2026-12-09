@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use kiana_config::settings::{FingerprintExpectation, SettingsManager, SettingsScope};
-use kiana_theme::{AvailableTheme, ThemeSource};
 use kiana_tui::components::select_list::SelectItem;
+use kiana_tui::theme::{AvailableTheme, ThemeSource};
 
 use crate::components::theme_selector::ThemeSelectorComponent;
 
@@ -44,7 +44,7 @@ pub(in crate::interactive_mode) fn register_session_themes(session: &kiana_sessi
         paths.push(default_path);
     }
     if !paths.is_empty() {
-        for entry in kiana_theme::list_available_themes(&paths).themes {
+        for entry in kiana_tui::theme::list_available_themes(&paths).themes {
             if matches!(entry.source, ThemeSource::Custom(_))
                 && registered
                     .iter()
@@ -55,7 +55,7 @@ pub(in crate::interactive_mode) fn register_session_themes(session: &kiana_sessi
             }
         }
     }
-    let _ = kiana_theme::set_registered_themes(registered);
+    let _ = kiana_tui::theme::set_registered_themes(registered);
 }
 
 impl InteractiveMode {
@@ -67,7 +67,7 @@ impl InteractiveMode {
         if default_path.exists() {
             paths.push(default_path);
         }
-        let available = kiana_theme::list_available_themes(&paths);
+        let available = kiana_tui::theme::list_available_themes(&paths);
         for diagnostic in available.diagnostics {
             self.show_warning(&format!(
                 "{}: {}",
@@ -85,12 +85,12 @@ impl InteractiveMode {
             return;
         }
 
-        let original = kiana_theme::current_theme();
-        let original_name = kiana_theme::current_theme_name();
+        let original = kiana_tui::theme::current_theme();
+        let original_name = kiana_tui::theme::current_theme_name();
         let current = settings
             .get_theme_setting()
-            .or_else(kiana_theme::current_theme_name)
-            .unwrap_or_else(|| kiana_theme::SYSTEM_THEME_NAME.to_owned());
+            .or_else(kiana_tui::theme::current_theme_name)
+            .unwrap_or_else(|| kiana_tui::theme::SYSTEM_THEME_NAME.to_owned());
         let items = themes
             .iter()
             .map(|theme| SelectItem {
@@ -146,8 +146,9 @@ impl InteractiveMode {
                             {
                                 match theme.resolve(None) {
                                     Ok(resolved) => {
-                                        if !kiana_theme::set_theme(&theme.name, false).success {
-                                            kiana_theme::set_theme_instance(resolved);
+                                        if !kiana_tui::theme::set_theme(&theme.name, false).success
+                                        {
+                                            kiana_tui::theme::set_theme_instance(resolved);
                                         }
                                         mode.inner.borrow_mut().ui.invalidate();
                                         mode.request_render();
@@ -165,9 +166,9 @@ impl InteractiveMode {
                         && let Some(original) = &original
                     {
                         if !original_name.as_ref().is_some_and(|name| {
-                            name != "<in-memory>" && kiana_theme::set_theme(name, true).success
+                            name != "<in-memory>" && kiana_tui::theme::set_theme(name, true).success
                         }) {
-                            kiana_theme::set_theme_instance(original.clone());
+                            kiana_tui::theme::set_theme_instance(original.clone());
                         }
                         run_after_dispatch(&weak, |mode| {
                             mode.inner.borrow_mut().ui.invalidate();
@@ -203,7 +204,7 @@ impl InteractiveMode {
         if self.inner.borrow().theme_controller.is_some() {
             self.apply_theme_setting(&theme.name);
         } else {
-            kiana_theme::set_theme_instance(resolved);
+            kiana_tui::theme::set_theme_instance(resolved);
             self.inner.borrow_mut().ui.invalidate();
         }
         self.show_status(&format!("Theme: {}", theme.name));

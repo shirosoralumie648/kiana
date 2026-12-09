@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 
 const SESSION: &str = "{\"type\":\"session\"}\n";
 
+fn stringify(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    Ok(kiana_json::stringify(&serde_json::to_value(value)?))
+}
+
 fn task() -> EvalTask {
     EvalTask {
         file: "evals/example.docs.eval.ts".to_string(),
@@ -28,7 +32,7 @@ fn task() -> EvalTask {
 fn write_task_report(directory: &Path, status: &str, meta: Value) -> PathBuf {
     let report = task_report(status, meta);
     let path = directory.join("vitest.json");
-    std::fs::write(&path, serde_json::to_string(&report).unwrap()).unwrap();
+    std::fs::write(&path, stringify(&report).unwrap()).unwrap();
     path
 }
 
@@ -221,7 +225,7 @@ async fn reads_a_scored_harness_run_and_persists_the_session_artifact() {
     let expected = scored_observation();
     assert_eq!(observation, expected);
     assert_eq!(
-        serde_json::to_string(&observation).unwrap(),
+        stringify(&observation).unwrap(),
         r#"{"evalSet":"Example workflow","caseId":"handles the case","variant":"without_docs","model":"fixture/model","runNumber":1,"inputTokens":10,"outputTokens":5,"cacheReadTokens":2,"cacheWriteTokens":3,"totalTokens":15,"toolCalls":1,"totalMs":1234,"estimatedCostUsd":0.01,"outcome":"scored","score":0.5}"#
     );
     assert_single_session_file(directory.path());
@@ -584,7 +588,7 @@ async fn requires_exactly_one_assertion() {
         }]
     });
     let report_path = directory.path().join("vitest.json");
-    std::fs::write(&report_path, serde_json::to_string(&report).unwrap()).unwrap();
+    std::fs::write(&report_path, stringify(&report).unwrap()).unwrap();
     let observation = read_task_observation(&task(), &report_path, directory.path())
         .await
         .unwrap();
@@ -611,7 +615,7 @@ async fn rejects_a_mismatched_assertion_name() {
         }]
     });
     let report_path = directory.path().join("vitest.json");
-    std::fs::write(&report_path, serde_json::to_string(&report).unwrap()).unwrap();
+    std::fs::write(&report_path, stringify(&report).unwrap()).unwrap();
     let observation = read_task_observation(&task(), &report_path, directory.path())
         .await
         .unwrap();
@@ -672,7 +676,7 @@ fn unscored_observation_json_omits_score() {
         score: None,
     };
     assert_eq!(
-        serde_json::to_string(&observation).unwrap(),
+        stringify(&observation).unwrap(),
         r#"{"evalSet":"Example workflow","caseId":"handles the case","variant":"without_docs","model":"fixture/model","runNumber":1,"totalTokens":15,"outcome":"unscored"}"#
     );
 }
@@ -681,7 +685,7 @@ fn unscored_observation_json_omits_score() {
 #[test]
 fn observations_round_trip_through_json() {
     let observation = scored_observation();
-    let text = serde_json::to_string(&observation).unwrap();
+    let text = stringify(&observation).unwrap();
     let parsed: EvalObservation = serde_json::from_str(&text).unwrap();
     assert_eq!(parsed, observation);
 }
@@ -857,7 +861,7 @@ fn transcript_events_serialize_with_typescript_key_order() {
     use kiana_evals::report::{TranscriptEvent, TranscriptRole};
 
     assert_eq!(
-        serde_json::to_string(&TranscriptEvent::Message {
+        stringify(&TranscriptEvent::Message {
             role: TranscriptRole::User,
             content: Some(json!("prompt")),
             metadata: None,
@@ -866,7 +870,7 @@ fn transcript_events_serialize_with_typescript_key_order() {
         r#"{"type":"message","role":"user","content":"prompt"}"#
     );
     assert_eq!(
-        serde_json::to_string(&TranscriptEvent::ToolCall {
+        stringify(&TranscriptEvent::ToolCall {
             id: "call-1".to_string(),
             name: "read".to_string(),
             arguments: None,
@@ -879,7 +883,7 @@ fn transcript_events_serialize_with_typescript_key_order() {
         r#"{"type":"tool_call","id":"call-1","name":"read","startedAt":"2026-01-01T00:00:00.000Z","durationMs":5}"#
     );
     assert_eq!(
-        serde_json::to_string(&TranscriptEvent::ToolResult {
+        stringify(&TranscriptEvent::ToolResult {
             tool_call_id: "call-1".to_string(),
             name: Some("read".to_string()),
             content: Some(json!("text")),
@@ -958,7 +962,7 @@ async fn read_raw_report(directory: &Path, text: &str) -> EvalObservation {
 #[tokio::test]
 async fn treats_an_overflowing_avg_score_as_unscored() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -976,7 +980,7 @@ async fn treats_an_overflowing_avg_score_as_unscored() {
 #[tokio::test]
 async fn treats_an_overflowing_score_item_as_null() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -996,7 +1000,7 @@ async fn treats_an_overflowing_score_item_as_null() {
 #[tokio::test]
 async fn ignores_overflowing_file_timestamps() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1015,7 +1019,7 @@ async fn ignores_overflowing_file_timestamps() {
 #[tokio::test]
 async fn rejects_an_overflowing_assertion_duration() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1035,7 +1039,7 @@ async fn rejects_an_overflowing_assertion_duration() {
 #[tokio::test]
 async fn rejects_overflowing_numbers_inside_the_harness_meta() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1055,7 +1059,7 @@ async fn rejects_overflowing_numbers_inside_the_harness_meta() {
 #[tokio::test]
 async fn rejects_an_overflowing_usage_metric() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1073,7 +1077,7 @@ async fn rejects_an_overflowing_usage_metric() {
 async fn accepts_lone_surrogate_escapes() {
     let directory = tempfile::tempdir().unwrap();
     let backslash = '\\';
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1093,7 +1097,7 @@ async fn accepts_lone_surrogate_escapes() {
 #[tokio::test]
 async fn last_duplicate_key_wins_like_json_parse() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1109,7 +1113,7 @@ async fn last_duplicate_key_wins_like_json_parse() {
 #[tokio::test]
 async fn duplicate_typed_fields_take_the_last_value() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))
@@ -1128,7 +1132,7 @@ async fn duplicate_typed_fields_take_the_last_value() {
 #[tokio::test]
 async fn ignores_overflowing_numbers_in_unknown_passthrough_fields() {
     let directory = tempfile::tempdir().unwrap();
-    let text = serde_json::to_string(&task_report(
+    let text = stringify(&task_report(
         "passed",
         scored_meta(MetaOverrides::default()),
     ))

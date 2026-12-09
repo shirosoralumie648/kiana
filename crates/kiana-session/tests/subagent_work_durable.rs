@@ -722,17 +722,16 @@ async fn resume_work_continues_an_interrupted_transcript() {
         assert_eq!(resumed_record.resumed_from, Some(WorkId(48)));
         assert_eq!(resumed_record.attempts, 2);
 
-        // 同一个锚点只能成功恢复一次：第二次必须被账本拒绝，不能再建一条记录。
-        let error = harness
+        // A subsequent continuation targets the new tip while the original Run remains terminal.
+        harness.set_responses(vec![text_message("third")]);
+        let continued = harness
             .session
             .resume_work(WorkId(48), "again", None)
             .await
-            .expect_err("an anchor can only be resumed once");
-        assert!(
-            error.to_string().contains("not interrupted")
-                || error.to_string().contains("already been resumed"),
-            "{error}"
-        );
+            .expect("continue the terminal tip");
+        assert_eq!(continued.result.terminal.status(), "success");
+        assert_ne!(continued.request.run_id, resumed.request.run_id);
+        assert_eq!(continued.request.work_id, WorkId(48));
         assert_eq!(
             resumed_record
                 .terminal_result()
@@ -747,9 +746,9 @@ async fn resume_work_continues_an_interrupted_transcript() {
     .await;
 }
 
-/// 只有 `interrupted` 终态可以恢复；正常完成的 Work 不能被“重跑”。
+/// A completed, resumable worker can continue in the same transcript.
 #[tokio::test]
-async fn resume_work_rejects_a_successful_record() {
+async fn resume_work_continues_a_successful_record() {
     run(async {
         let state = tempfile::tempdir().expect("state");
         let state_dir = state.path().join("continuity");
@@ -781,12 +780,15 @@ async fn resume_work_rejects_a_successful_record() {
             .await
             .expect("work run");
 
-        let error = harness
-            .session
-            .resume_work(WorkId(49), "again", None)
-            .await
-            .expect_err("a successful work must not be resumed");
-        assert!(error.to_string().contains("not interrupted"), "{error}");
+        harness.set_responses(vec![text_message("continued")]);
+        let continued = harness.session.resume_work(WorkId(49), "again", None).await
+            .expect("continue from a successful record");
+        assert_eq!(continued.result.terminal.status(), "success");
+        assert_ne!(continued.request.run_id, RunId::new("run-49"));
+        assert_eq!(continued.request.work_id, WorkId(49));
+        assert!(continued.outcome.messages.iter().any(|message| message.as_assistant().is_some_and(|assistant| {
+            assistant.content.iter().any(|block| matches!(block, kiana_ai::types::AssistantContentBlock::Text(text) if text.text == "done"))
+        })));
 
         harness.cleanup();
     })

@@ -341,3 +341,30 @@ fn crate_root_exports_bash_operations_like_index_ts() {
         kiana_tools::create_local_bash_operations;
     let _ = creator;
 }
+
+#[test]
+fn static_concurrency_safety_keeps_mutations_exclusive() {
+    use kiana_agent_core::ConcurrencySafety;
+
+    for name in ["read", "grep", "find", "ls", "lsp"] {
+        let tool = create_tool(name, "/workspace", None).unwrap();
+        assert_eq!(
+            tool.concurrency_safety(&json!({})),
+            ConcurrencySafety::Shared,
+            "{name}"
+        );
+    }
+    for name in ["write", "edit", "bash"] {
+        let tool = create_tool(name, "/workspace", None).unwrap();
+        assert_eq!(
+            tool.concurrency_safety(&json!({})),
+            ConcurrencySafety::Exclusive,
+            "{name}"
+        );
+    }
+    let patch = kiana_tools::apply_patch::create_apply_patch_tool("/workspace", None);
+    assert_eq!(
+        patch.concurrency_safety(&json!({})),
+        ConcurrencySafety::Exclusive
+    );
+}

@@ -5,7 +5,7 @@
 //! 组件只保存快照、推进状态并回报选择。
 //!
 //! 每次变化都重建整个子树（主题预览要重着色所有文本）；选择移动 **clamp** 不环绕
-//! （到边界即停）；默认主题 `system`、默认高亮 `true`（分享）。
+//! （到边界即停）；默认主题 `system`、默认高亮 `false`（不分享，严格 opt-in）。
 //!
 //! ## 状态机
 //!
@@ -38,26 +38,26 @@
 //!
 //! - 主题名取自 `theme_options()[theme_index]`（`system` / `dark` / `light`），不是界面上
 //!   的高亮标签文本；`system` 用 `SYSTEM_THEME_NAME` 常量。
-//! - `analytics_index = 0` 对应 `(true, "Share anonymous usage data")`，因此默认分享。
+//! - `analytics_index = 1` 对应 `(false, "Don't share")`，默认不分享（opt-in，非 opt-out）。
 
 use std::any::Any;
 
-use kiana_theme::{SYSTEM_THEME_NAME, ThemeColor};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::theme::{SYSTEM_THEME_NAME, ThemeColor};
 use kiana_tui::tui::{Component, Container};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::{key_hint, raw_key_hint};
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::{key_hint, raw_key_hint};
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -252,7 +252,7 @@ pub struct FirstTimeSetupComponent {
 impl FirstTimeSetupComponent {
     /// TS `constructor(options)`。
     ///
-    /// 初始状态为 `Theme`、`theme_index = 0`（`system`）、`analytics_index = 0`（分享）。
+    /// 初始状态为 `Theme`、`theme_index = 0`（`system`）、`analytics_index = 1`（不分享）。
     /// 构造末尾立即调用一次 `update()`，因此 `new` 返回后无需额外渲染即可拿到完整对话框。
     pub fn new(options: FirstTimeSetupOptions) -> Self {
         let mut component = FirstTimeSetupComponent {
@@ -262,7 +262,7 @@ impl FirstTimeSetupComponent {
             model_index: 0,
             selected_model: None,
             guidance_scroll: 0,
-            analytics_index: 0,
+            analytics_index: 1,
             options,
         };
         component.update();

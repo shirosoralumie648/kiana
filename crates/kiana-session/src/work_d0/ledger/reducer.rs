@@ -1,0 +1,156 @@
+use super::*;
+use kiana_session_core::work_protocol::commands::WorkCommand;
+
+pub(super) fn authorize(
+    request: &LedgerRequest,
+    owner: &ConversationId,
+    detached: bool,
+) -> Result<(), CommitError> {
+    if detached {
+        return Err(CommitError::DetachedWork {
+            work: request.work_uid.clone(),
+        });
+    }
+    if &request.caller != owner {
+        return Err(CommitError::OwnerMismatch {
+            work: request.work_uid.clone(),
+            caller: request.caller.clone(),
+            owner: owner.clone(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn reduce(
+    current: Option<&WorkLedgerV3>,
+    expected: WorkRevision,
+    change: &LedgerChange,
+    seq: JournalSeq,
+) -> Result<WorkLedgerV3, CommitError> {
+    change.preflight()?;
+    let request = change.request();
+    if let Some(state) = current {
+        authorize(request, &state.owner, state.detached)?;
+    }
+    let actual = current.map_or(WorkRevision::ZERO, |state| state.revision);
+    if request.expected != expected {
+        return Err(CommitError::InvalidChange(
+            "request and commit revisions differ".into(),
+        ));
+    }
+    if actual != expected {
+        return Err(CommitError::RevisionConflict { expected, actual });
+    }
+    let revision = actual
+        .next()
+        .filter(|revision| revision.0 <= MAX_SAFE_JSON_INTEGER)
+        .ok_or_else(|| CommitError::InvalidTransition("work revision exhausted".into()))?;
+    if let LedgerChange::CreateWork { owner, .. } = change {
+        if current.is_some() {
+            return Err(CommitError::InvalidTransition("work already exists".into()));
+        }
+        return Ok(WorkLedgerV3 {
+            work_uid: request.work_uid.clone(),
+            owner: owner.clone(),
+            detached: false,
+            revision,
+            lifecycle: WorkLifecycleV3::Open,
+            active_run: None,
+            run_terminal: None,
+            journal_cursor: seq,
+            control: WorkControl::default(),
+        });
+    }
+
+    let mut state = current
+        .cloned()
+        .ok_or_else(|| CommitError::InvalidTransition("work does not exist".into()))?;
+    apply_change(&mut state, change)?;
+    state.revision = revision;
+    state.journal_cursor = seq;
+    Ok(state)
+}
+
+fn apply_change(state: &mut WorkLedgerV3, change: &LedgerChange) -> Result<(), CommitError> {
+    match change {
+        LedgerChange::BeginTopLevelRun { run_id, .. } => {
+            if let Some(active_run) = &state.active_run {
+                return Err(CommitError::ActiveRunConflict {
+                    work: state.work_uid.clone(),
+                    active_run: active_run.0.clone(),
+                });
+            }
+            if run_id.0.trim().is_empty() {
+                return Err(CommitError::InvalidChange(
+                    "run ID must be non-empty".into(),
+                ));
+            }
+            if !matches!(
+                state.lifecycle,
+                WorkLifecycleV3::Open | WorkLifecycleV3::Submitted | WorkLifecycleV3::Rejected
+            ) {
+                return Err(CommitError::InvalidTransition(
+                    "work cannot begin a new run".into(),
+                ));
+            }
+            if !state.control.can_start_run(0) {
+                return Err(CommitError::InvalidTransition(
+                    "Work admission is paused".into(),
+                ));
+            }
+            state.control.reset_run();
+            state.active_run = Some(run_id.clone());
+            state.lifecycle = WorkLifecycleV3::Running;
+        }
+        LedgerChange::FinishTopLevelRun { terminal, .. } => {
+            if state.active_run.as_ref() != Some(&terminal.run_id) {
+                return Err(CommitError::InvalidTransition(
+                    "run is not the active run".into(),
+                ));
+            }
+            state.active_run = None;
+            state.control.finish_run();
+            state.run_terminal = Some(terminal.clone());
+            state.lifecycle = WorkLifecycleV3::Submitted;
+        }
+        LedgerChange::UpdateLifecycle { lifecycle, .. } => {
+            if !state.lifecycle.permits_update_to(*lifecycle)
+                || state.active_run.is_some() != lifecycle.requires_active_run()
+            {
+                return Err(CommitError::InvalidTransition(format!(
+                    "cannot change work lifecycle from {:?} to {lifecycle:?}",
+                    state.lifecycle
+                )));
+            }
+            state.lifecycle = *lifecycle;
+        }
+        LedgerChange::ProposeMemoryCandidate { candidate, .. } => {
+            state.control.propose_memory_candidate(candidate.clone())?;
+        }
+        LedgerChange::ApplyControl { change, .. } => {
+            state.control.apply(
+                &mut state.lifecycle,
+                state.active_run.as_ref().map(|run| run.0.as_str()),
+                change,
+            )?;
+            if change.command == WorkCommand::RunCancel {
+                let run_id = state.active_run.take().expect("checked active run");
+                state.control.finish_run();
+                state.run_terminal = Some(RunTerminalProjection {
+                    run_id,
+                    outcome: RunTerminalOutcome::Cancelled,
+                });
+                state.lifecycle = WorkLifecycleV3::Submitted;
+            }
+        }
+        LedgerChange::RecordAuditEvent { event, .. } => {
+            if event.trim().is_empty() {
+                return Err(CommitError::InvalidChange(
+                    "audit event must be non-empty".into(),
+                ));
+            }
+        }
+        LedgerChange::CreateWork { .. } => unreachable!(),
+    }
+    Ok(())
+}

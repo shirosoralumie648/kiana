@@ -22,10 +22,10 @@ use kiana_ext_api::ui::{
     HeaderFactory, NotifyKind, PlanApprovalChoice, PlanApprovalRequest, TerminalInputHandler,
     ThemeInfo, ThemeOrName, ThemeResult, WidgetContent, WorkingIndicatorOptions,
 };
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::{AgentSession, ExtensionBindings, PromptOptions};
 use kiana_session_core::session_manager::{SessionEntry, SessionManager, diagnose_session_file};
-use kiana_theme::theme::Theme;
+use kiana_tui::theme::theme::Theme;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 

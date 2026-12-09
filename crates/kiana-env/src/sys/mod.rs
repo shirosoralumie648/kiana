@@ -4,7 +4,7 @@
 //!
 //! 划分：
 //! - `unix.rs`：错误名、定位读、临时目录、打开读者、启动与杀进程；
-//! - `windows.rs`：Job Object、`CreateFileW` 模式映射、`search_path`、`quote_argument`、`GetLastError` 表。
+//! - `windows/`：Job Object、`CreateFileW` 模式映射、`search_path`、`quote_argument`、`GetLastError` 表。
 //!
 //! 两者都只被 `main.rs` / `exec.rs` / `pty.rs` / `fs.rs` / `watch.rs` 调用；公共签名放在本文件，
 //! `cfg` 分派到唯一实现。

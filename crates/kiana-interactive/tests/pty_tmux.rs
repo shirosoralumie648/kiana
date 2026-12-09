@@ -123,7 +123,15 @@ mod unix {
                 .args(["--exact", "unix::pty_worker", "--nocapture"])
                 .env(CHILD, "1")
                 .env("TERM", "tmux-256color")
-                .env("TMUX", "/tmp/test,1,0")
+                // TERM supplies the probe's tmux profile. This PTY worker has no
+                // real multiplexer connection or desktop terminal of its own.
+                .env_remove("TMUX")
+                .env_remove("STY")
+                .env_remove("TERM_PROGRAM")
+                .env_remove("VTE_VERSION")
+                .env_remove("GHOSTTY_RESOURCES_DIR")
+                .env_remove("KITTY_WINDOW_ID")
+                .env_remove("KIANA_NOTIFICATIONS")
                 .env("SSH_CONNECTION", "192.0.2.1 2000 192.0.2.2 22")
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
                 .stderr(Stdio::from(slave.try_clone().unwrap()))
@@ -146,7 +154,7 @@ mod unix {
             assert!(child.wait().unwrap().success(), "{output}");
             let (_, visible) = output.split_once("VISIBLE\r\n").unwrap();
             let (rendered, _) = visible
-                .split_once("\x1bPtmux;\x1b\x1b]9;Kiana: Work has an update\x07\x1b\\")
+                .split_once("\x1bPtmux;\x1b\x1b]9;Kiana: Work has an update\x1b\x1b\\\x1b\\")
                 .unwrap();
             assert!(
                 rendered

@@ -1,0 +1,159 @@
+# ${...} resolves typed values, including resolved nodes.<id>.inputs.
+# Edges forward node output as incoming; routers forward incoming unchanged.
+# Commands execute argv directly and return snapshot, stdout, stderr, exit_code and receipt.
+schema_version: 1
+id: bugfix-loop
+entry: scout
+inputs:
+  type: object
+  required:
+    - issue
+    - base_snapshot
+    - acceptance_criteria
+    - write_scope
+    - frozen_interfaces
+    - regression_argv
+    - expected_failure_marker
+  properties:
+    issue: {type: string, minLength: 1}
+    base_snapshot: {type: string, minLength: 1}
+    acceptance_criteria: {type: array, minItems: 1, items: {type: string}}
+    write_scope: {type: array, minItems: 1, items: {type: string, minLength: 1}}
+    frozen_interfaces: {type: array, items: {type: string}}
+    regression_argv:
+      description: Operator-supplied, host-authorized argument vector for the exact regression check.
+      type: array
+      minItems: 1
+      items: {type: string}
+    expected_failure_marker: {type: string, minLength: 1}
+nodes:
+  - id: scout
+    type: agent
+    role: scout
+    inputs: "${inputs}"
+    prompt: >-
+      Trace the reported symptom on the base snapshot and locate the likely
+      cause. Give minimal reproduction steps with expected and observed behavior,
+      file:line evidence, and gaps. Identify how the authorized regression test
+      distinguishes the reported failure from a setup error.
+    output_schema:
+      type: object
+      required: [reproduction, findings, gaps]
+      properties:
+        reproduction: {type: string}
+        findings: {type: array}
+        gaps: {type: array}
+    next: reproduce
+
+  - id: reproduce
+    type: command
+    snapshot: "${inputs.base_snapshot}"
+    argv: "${inputs.regression_argv}"
+    next: route_reproduction
+
+  - id: route_reproduction
+    type: router
+    cases:
+      - when: >-
+          incoming.exit_code != 0 &&
+          (contains(incoming.stdout, inputs.expected_failure_marker) ||
+          contains(incoming.stderr, inputs.expected_failure_marker))
+        next: patch
+    default:
+      end: failed
+
+  - id: patch
+    type: agent
+    role: builder
+    write_scope: "${inputs.write_scope}"
+    inputs:
+      base_snapshot: "${incoming.snapshot}"
+      contract: "${inputs}"
+      findings: "${nodes.scout.output}"
+      baseline: "${incoming}"
+    prompt: >-
+      Fix the demonstrated cause with the smallest in-scope patch. Preserve
+      frozen interfaces and the regression assertion. Return the host's
+      immutable candidate snapshot reference and your Builder receipt.
+    output_schema: &candidate_schema
+      type: object
+      required: [snapshot, receipt]
+      properties:
+        snapshot: {type: string, minLength: 1}
+        receipt: {type: object}
+    next: regression
+
+  - id: regression
+    type: command
+    snapshot: "${incoming.snapshot}"
+    argv: "${inputs.regression_argv}"
+    next: route_regression
+
+  - id: route_regression
+    type: router
+    cases:
+      - when: incoming.exit_code == 0
+        next: verify
+    default:
+      next: repair
+
+  - id: repair
+    type: loop
+    max_iterations: 3
+    # state begins with the failed command result. Each recheck replaces state;
+    # a successful loop forwards the last recheck result.
+    body:
+      - id: fix
+        type: agent
+        role: builder
+        write_scope: "${inputs.write_scope}"
+        inputs:
+          base_snapshot: "${state.snapshot}"
+          contract: "${inputs}"
+          failed_check: "${state}"
+          baseline: "${nodes.reproduce.output}"
+        prompt: >-
+          Start from the failed check's exact snapshot and address its concrete
+          failure within scope. Preserve the regression assertion. Return the
+          host's new immutable snapshot reference and your receipt, or report the blocker.
+        output_schema: *candidate_schema
+        next: recheck
+      - id: recheck
+        type: command
+        snapshot: "${incoming.snapshot}"
+        argv: "${inputs.regression_argv}"
+    until: state.exit_code == 0
+    on_exhausted: failed
+    next: verify
+
+  - id: verify
+    type: agent
+    role: verifier
+    inputs:
+      contract: "${inputs}"
+      baseline: "${nodes.reproduce.output}"
+      checked_candidate: "${incoming}"
+    prompt: >-
+      Verify the exact checked candidate against the frozen criteria. Corroborate
+      that the same authorized command demonstrates the expected failure on the
+      base. Use direct evidence to confirm that the intended regression assertion
+      ran and passed on the candidate without being weakened. Check the versions
+      and return the verdict under kind with evidence and gaps.
+    output_schema:
+      type: object
+      required: [kind, evidence, gaps]
+      properties:
+        kind: {enum: [Passed, Failed, Unverifiable, SpecTestConflict]}
+        evidence: {type: array}
+        gaps: {type: array}
+    next: finish
+
+  - id: finish
+    type: router
+    cases:
+      - when: >-
+          incoming.kind == "Passed" && length(incoming.evidence) > 0 &&
+          length(incoming.gaps) == 0
+        end: passed
+    default:
+      end: failed

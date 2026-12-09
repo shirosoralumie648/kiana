@@ -248,6 +248,7 @@ impl<'a> ManagedWorktrees<'a> {
             nested_repos: Vec::new(),
             created_at_ms,
             pid: Some(std::process::id()),
+            process_start_token: crate::process_identity::current_process_start_token(),
             // 主会话显式创建的 worktree 独立于当前进程的生命周期。
             retained: options.retained,
         };
@@ -485,6 +486,7 @@ impl<'a> ManagedWorktrees<'a> {
         force: bool,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
+        let _lease = lease(ownership, true)?;
         let path = &ownership.workspace_root;
         let status = self.status(path, cancel).await?;
         if status == WorktreeStatus::Dirty && !force {
@@ -567,9 +569,7 @@ impl<'a> ManagedWorktrees<'a> {
                     || reference
                         .canonicalize()
                         .is_ok_and(|resolved| resolved.starts_with(&path))
-            }) || ownership
-                .pid
-                .is_some_and(|pid| cfg!(not(unix)) || crate::durable_store::process_is_alive(pid))
+            }) || ownership.owner_is_alive()
             {
                 SweepReason::LiveSession
             } else {
@@ -817,5 +817,50 @@ fn lock_directory(path: &Path) -> io::Result<File> {
             .open(lock_path)?
     };
     file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
+pub fn lease(entry: &WorkspaceOwnership, exclusive: bool) -> Result<File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    options.write(exclusive);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let path = entry.record_path();
+    let file = options.open(&path).map_err(|error| error.to_string())?;
+    if !file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("Invalid worktree ownership file".to_owned());
+    }
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    result.map_err(|error| {
+        let error = io::Error::from(error);
+        if error.kind() == io::ErrorKind::WouldBlock {
+            "worktree is used by a live session".to_owned()
+        } else {
+            format!("Could not lock worktree ownership: {error}")
+        }
+    })?;
+    // A removal can unlink the opened record before try_lock succeeds.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata().map_err(fs_error)?;
+        let current = fs::symlink_metadata(&path).map_err(fs_error)?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err("worktree ownership changed during entry".into());
+        }
+    }
     Ok(file)
 }

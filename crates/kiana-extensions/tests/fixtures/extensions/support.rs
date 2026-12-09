@@ -24,9 +24,14 @@ impl LoaderHarness {
         let engine = Rc::new(JsEngine::new().expect("create engine"));
         js_host::install_intl(&engine).expect("install intl");
         engine::install(&engine).expect("install prelude");
-        js_host::install(&engine).expect("install node globals");
+        js_host::install_with_config(&engine, js_host::JsHostConfig::trusted_compatibility())
+            .expect("install node globals");
         virtual_modules::register_module_sources(&engine).expect("register virtual sources");
-        loader::install(Rc::clone(&engine)).expect("install extension loader + api.js");
+        loader::install_with_host_config(
+            Rc::clone(&engine),
+            &js_host::JsHostConfig::trusted_compatibility(),
+        )
+        .expect("install extension loader + api.js");
         match virtual_modules::install(&engine) {
             Ok(()) => {}
             Err(error) => {

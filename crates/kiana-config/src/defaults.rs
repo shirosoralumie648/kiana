@@ -128,21 +128,6 @@ pub fn get_radius_gateway_url_from(snapshot: &EnvSnapshot) -> String {
     )
 }
 
-/// `isTruthyEnvFlag(value)`：`"1"` / `"true"` / `"yes"`（大小写不敏感）。
-///
-/// `None`、空串以及除 `"1"`/`"true"`/`"yes"` 外的其它字符串均为 `false`，包括
-/// `"0"`、`"no"`、`"on"`、`"2"`。不做
-/// trim，因此 `" true"` 也是 `false`——真值只有这三个字面量（大小写折叠后比较）。
-fn is_truthy_env_flag(value: Option<&str>) -> bool {
-    let Some(value) = value else {
-        return false;
-    };
-    if value.is_empty() {
-        return false;
-    }
-    value == "1" || value.to_lowercase() == "true" || value.to_lowercase() == "yes"
-}
-
 /// `isInstallTelemetryEnabled(settingsManager)`：`KIANA_TELEMETRY` 只要**已定义**（含空串）
 /// 就完全覆盖设置；空串 → `false`。
 ///
@@ -171,7 +156,9 @@ pub fn is_install_telemetry_enabled_with_env(
     telemetry_env: Option<&str>,
 ) -> bool {
     match telemetry_env {
-        Some(value) => is_truthy_env_flag(Some(value)),
+        Some(value) => ["1", "true", "yes", "on"]
+            .iter()
+            .any(|flag| value.eq_ignore_ascii_case(flag)),
         None => settings_manager.get_enable_install_telemetry(),
     }
 }

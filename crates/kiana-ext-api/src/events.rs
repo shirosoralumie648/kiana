@@ -35,7 +35,7 @@
 //!   warmer 与 `kiana-core` 的 MCP 注册表分别提供 `CacheWarmingDecisionEvent`、
 //!   `RegisteredMcpServer`。
 //! - 下游（事件消费方）：`kiana-extensions`（派发与结果解析）、`kiana-interactive`
-//!   （UI 与 `ProjectTrustUi`）、`kiana-rpc-print`、`kiana-builtin-extensions` 等。
+//!   （UI 与 `ProjectTrustUi`）、`kiana-server`、`kiana-extensions::builtins` 等。
 //! - crate 根 barrel（`index.rs`）只再导出 TS `types.ts` 的 186 个公开名字；
 //!   [`ExtensionEventKind`]、[`OptionalPatch`]、`*EventType` 等 Rust-only helper 只能经
 //!   `kiana_ext_api::events::...` 路径访问。
@@ -68,8 +68,8 @@ use kiana_ai::types::{
     Api, AssistantMessageEvent, ImageContent, JsonObject, JsonValue, Message as AiMessage, Model,
     ModelThinkingLevel, ProviderHeaders, ProviderId, ToolResultMessage, Usage, UserContent,
 };
-use kiana_compaction::{CompactionPreparation, CompactionResult};
 use kiana_config::cache::warmer::CacheWarmingAction;
+use kiana_session_core::compaction::{CompactionPreparation, CompactionResult};
 // TS: `types.ts` 在事件段内再导出 `core/cache-warmer.ts` 的两个名字（types.ts:60/1452）。
 // 事件联合与 [`ExtensionEventResult::CacheWarming`] 都暴露它们，因此本模块也必须是
 // 可用路径：`kiana_ext_api::events::CacheWarmingDecisionEvent`。
@@ -95,6 +95,12 @@ use crate::tool_types::{
     WriteToolName,
 };
 use crate::types::{ExtensionContextApi, ExtensionMode};
+
+mod result_patches;
+pub use result_patches::{
+    BeforeAgentStartEventResult, BeforeAgentStartEventResultWithPatch, ToolCallEventResult,
+    ToolCallEventResultWithPatch,
+};
 
 // ============================================================================
 // 固定判别值（unit 枚举，对照 kiana_ai::types::TextKind）
@@ -3304,25 +3310,6 @@ pub type AgentBeforeSettleEventResult = BoundaryResult;
 /// TS: `types.ts#BeforeProviderRequestEventResult = unknown`。
 pub type BeforeProviderRequestEventResult = JsonValue;
 
-/// `tool_call` 的结果。TS: `types.ts#ToolCallEventResult`。
-///
-/// 多个 handler 的结果按注册顺序合并：最后一个返回非空结果的 handler 获胜；
-/// 任一步返回 `block: true` 立即短路（`kiana-extensions/js/dispatch.js` 的
-/// `emitToolCall`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolCallEventResult {
-    /// 阻止工具执行（要修改参数请原地改 `event.input`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block: Option<bool>,
-    /// 阻止原因。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// 提示 agent 在当前工具批次后停止（批次内每个最终结果都为 true 才提前结束）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminate: Option<bool>,
-}
-
 /// `user_bash` 的结果。TS: `types.ts#UserBashEventResult`。
 ///
 /// 两个变体：提供自定义执行操作，或提供完整替换结果。含 [`BashOperations`] trait 对象，
@@ -3486,21 +3473,6 @@ pub struct MessageEndEventResult {
     /// 替换最终消息（必须保持原 role）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<AgentMessage>,
-}
-
-/// `before_agent_start` 的结果。TS: `types.ts#BeforeAgentStartEventResult`。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BeforeAgentStartEventResult {
-    /// 用一条自定义消息启动本次 run。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<crate::types::CustomMessagePayload>,
-    /// 替换本 turn 的完整系统提示（后续 handler 看到这个覆盖值）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
-    /// 按键更新系统提示段落。字符串写入段落，`None`（JSON `null`）删除段落。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_prompt_sections: Option<IndexMap<String, Option<String>>>,
 }
 
 /// `session_before_switch` 的结果。TS: `types.ts#SessionBeforeSwitchResult`。

@@ -1,13 +1,15 @@
 //! 提供会话树导航、统计、上下文、导出和替换会话上下文。
 //! 会话前端和扩展通过这些方法访问历史分支与上下文。
 
+mod html_export;
+
 use super::*;
 use helpers::ai_thinking_level;
 use kiana_ai::types::Usage;
-use kiana_compaction::branch_summarization::{
+use kiana_ext_api::events::{SessionTreeEvent, SessionTreeEventType};
+use kiana_session_core::compaction::branch_summarization::{
     GenerateBranchSummaryOptions, collect_entries_for_branch_summary, generate_branch_summary,
 };
-use kiana_ext_api::events::{SessionTreeEvent, SessionTreeEventType};
 use kiana_session_core::session_export::export_session_to_jsonl;
 use replaced_context::SessionReplacedContext;
 
@@ -289,86 +291,6 @@ impl AgentSession {
     /// `getContextUsage()`。
     pub fn get_context_usage(&self) -> Option<kiana_ext_api::types::ContextUsage> {
         self.core.get_context_usage_inner()
-    }
-
-    /// `exportToHtml(outputPath?, options?)`。
-    pub fn export_to_html(
-        &self,
-        output_path: Option<String>,
-        options: Option<ExportThemeOptions>,
-    ) -> Result<String, AgentSessionError> {
-        let theme_name = options
-            .as_ref()
-            .and_then(|options| options.theme_name.clone())
-            .filter(|name| kiana_theme::theme::get_theme_by_name(name).is_some())
-            .or_else(|| {
-                self.core
-                    .settings_manager
-                    .get_theme()
-                    .filter(|name| kiana_theme::theme::get_theme_by_name(name).is_some())
-            });
-        let state = self.core.agent.state();
-        let tools: Vec<kiana_export::ExportToolInfo> = state
-            .tools
-            .iter()
-            .map(|tool| kiana_export::ExportToolInfo {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                parameters: tool.parameters.clone(),
-            })
-            .collect();
-        let export_state = kiana_export::ExportSessionState {
-            system_prompt: Some(state.system_prompt),
-            tools: Some(tools),
-        };
-        // TS 直接把**实时** SessionManager 交给导出：会话文件、名称、leaf 与持久化状态
-        // 都来自它（内存会话则按 TS 报错）。同时构造扩展工具渲染器。
-        let core = Arc::downgrade(&self.core);
-        let runner = self.core.runner();
-        let get_tool_renderers: kiana_export::GetToolRenderersFn = Arc::new(move |name: &str| {
-            let base = || -> Option<kiana_ext_api::tool_types::ToolRenderers> {
-                let core = core.upgrade()?;
-                let definition = lock(&core.tool_definitions)
-                    .get(name)
-                    .map(|entry| entry.definition.clone())?;
-                Some(kiana_ext_api::tool_types::ToolRenderers {
-                    render_shell: definition.render_shell,
-                    render_call: definition.render_call.clone(),
-                    render_result: definition.render_result.clone(),
-                })
-            };
-            match &runner {
-                Some(runner) => runner.resolve_tool_renderers(name, &base),
-                None => base(),
-            }
-        });
-        let theme = kiana_theme::theme::current_theme()
-            .or_else(|| kiana_theme::theme::get_theme_by_name("dark"))
-            .ok_or_else(|| AgentSessionError::other("No theme available"))?;
-        let mut renderer =
-            kiana_export::create_tool_html_renderer(kiana_export::ToolHtmlRendererDeps {
-                get_tool_renderers,
-                theme,
-                cwd: self.core.session_cwd(),
-                width: None,
-            });
-        // 导出器会在同步渲染扩展工具时回调会话 API（`kiana.getSessionName()` 等）。
-        // 如果此时仍持有 `core.session_manager` 的锁，回调会在同一线程再次加锁并死锁。
-        // 导出是只读操作，先克隆一份会话快照、释放锁，再把快照交给导出器。
-        let manager = {
-            let guard = lock(&self.core.session_manager);
-            guard.clone()
-        };
-        kiana_export::export_session_to_html(
-            &manager,
-            Some(&export_state),
-            Some(kiana_export::ExportOptions {
-                output_path,
-                theme_name,
-                tool_renderer: Some(&mut renderer),
-            }),
-        )
-        .map_err(|error| AgentSessionError::other(error.to_string()))
     }
 
     /// `exportToJsonl(outputPath?)`。

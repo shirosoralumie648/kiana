@@ -36,8 +36,8 @@ use kiana_interactive::components::config_selector::{
     ConfigSelectorComponent, ConfigSelectorOptions as InteractiveConfigSelectorOptions,
     ConfigWriteScope, ScopedResolvedPaths,
 };
-use kiana_theme::{init_theme, stop_theme_watcher};
 use kiana_tui::main_screen::TuiMainScreen;
+use kiana_tui::theme::{init_theme, stop_theme_watcher};
 use kiana_tui::tui::{FocusTarget, Tui, TuiStopOptions};
 
 use crate::cli::setup::{CliExit, CliResult};

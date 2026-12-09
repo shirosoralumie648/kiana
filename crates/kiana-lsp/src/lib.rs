@@ -1,75 +1,36 @@
-//! LocalSet-based LSP client for language servers that communicate over stdio.
+//! Thread-safe LSP client for language servers that communicate over stdio.
+//!
+//! The manager selects a configured server for a file, starts it on demand, and
+//! shares the resulting client across requests. The client tracks document
+//! versions and correlates JSON-RPC replies while collecting diagnostics and
+//! work progress. Callers can normalize responses and preview workspace edits
+//! before applying them. Startup errors and unexpected process exits include
+//! diagnostics where available.
 
 pub mod client;
 pub mod config;
+mod discovery;
+mod error;
 pub mod jsonrpc;
 pub mod manager;
 pub mod normalize;
+pub mod workspace_edit;
 
-use std::path::PathBuf;
-use std::process::ExitStatus;
+pub use client::{
+    DEFAULT_OPEN_DOCUMENT_LIMIT, Diagnostic, DiagnosticCode, DiagnosticCodeDescription,
+    DiagnosticRelatedInformation, DiagnosticReport, DiagnosticSeverity, FileChangeKind, LspClient,
+    LspNotification, PrepareRenameResult, ProgressToken, WorkDoneProgress,
+};
+pub use config::{DiscoveryPolicy, LspConfig, LspConfigError, LspServerConfig};
+pub use error::{LspError, ProcessDiagnostics};
+pub use manager::{
+    LspServerManager, ServerId, ServerLifecyclePolicy, ServerResult, ServerState, ServerStatus,
+};
+pub use normalize::{LspOperation, LspResponse, resolve_symbol_position};
+pub use workspace_edit::{WorkspaceEditError, WorkspaceEditPlan, WorkspaceFileEdit};
 
-use serde_json::Value;
-
-pub use client::{LspClient, LspNotification};
-pub use config::{LspConfig, LspConfigError, LspServerConfig};
-pub use manager::{LspServerManager, ServerState, ServerStatus};
-pub use normalize::{LspOperation, LspResponse};
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum LspError {
-    #[error("LSP request cancelled")]
-    Cancelled,
-    #[error("LSP {method} timed out after {timeout:?}")]
-    Timeout {
-        method: String,
-        timeout: std::time::Duration,
-    },
-    #[error("LSP server executable not found: {command}")]
-    ServerNotFound { command: String },
-    #[error("no LSP server configured for {}", .path.display())]
-    NoServerForFile { path: PathBuf },
-    #[error("LSP server process exited: {command}")]
-    ProcessExited {
-        command: String,
-        status: Option<ExitStatus>,
-    },
-    #[error("LSP server {command} failed after its restart")]
-    ServerFailed { command: String },
-    #[error("LSP I/O error during {operation}: {message}")]
-    Io {
-        operation: &'static str,
-        message: String,
-    },
-    #[error("cannot represent {} as a file URI", .path.display())]
-    InvalidFilePath { path: PathBuf },
-    #[error("LSP framing error: {0}")]
-    Protocol(String),
-    #[error("LSP server error {code}: {message}")]
-    Rpc {
-        code: i64,
-        message: String,
-        data: Option<Value>,
-    },
-    #[error("invalid LSP {method} response: {message}")]
-    InvalidResponse {
-        method: &'static str,
-        message: String,
-    },
-}
-
-impl LspError {
-    fn io(operation: &'static str, error: std::io::Error) -> Self {
-        Self::Io {
-            operation,
-            message: error.to_string(),
-        }
-    }
-
-    fn timeout(method: &str, timeout: std::time::Duration) -> Self {
-        Self::Timeout {
-            method: method.to_owned(),
-            timeout,
-        }
-    }
+fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

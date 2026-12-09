@@ -26,35 +26,6 @@ fn model(provider: &str, id: &str) -> Model {
     get_model(provider, id).unwrap_or_else(|| panic!("model {provider}/{id} not found"))
 }
 
-fn clone_options(options: &StreamOptions) -> StreamOptions {
-    StreamOptions {
-        api_key: options.api_key.clone(),
-        env: options.env.clone(),
-        headers: options.headers.clone(),
-        identity: options.identity.clone(),
-        timeout_ms: options.timeout_ms,
-        max_retries: options.max_retries,
-        max_retry_delay_ms: options.max_retry_delay_ms,
-        temperature: options.temperature,
-        sampling_params: options.sampling_params.clone(),
-        max_tokens: options.max_tokens,
-        transport: options.transport,
-        cache_retention: options.cache_retention,
-        session_id: options.session_id.clone(),
-        websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
-        metadata: options.metadata.clone(),
-        extra: options.extra.clone(),
-        signal: options.signal.clone(),
-        on_payload: options.on_payload.clone(),
-
-        on_payload_async: options.on_payload_async.clone(),
-        on_response: options.on_response.clone(),
-        on_provider_stream_event: options.on_provider_stream_event.clone(),
-        fetch: options.fetch.clone(),
-        telemetry: options.telemetry.clone(),
-    }
-}
-
 fn opts(api_key: Option<String>, extras: &[(&str, serde_json::Value)]) -> StreamOptions {
     let mut options = StreamOptions {
         api_key,
@@ -148,7 +119,7 @@ async fn test_emoji_in_tool_results(llm: &Model, options: &StreamOptions) {
         .messages
         .push(user("Summarize the tool result briefly."));
 
-    let response = complete(llm, &context, clone_options(options)).await;
+    let response = complete(llm, &context, options.duplicate()).await;
     assert_ne!(response.stop_reason, StopReason::Error);
     assert!(
         response.error_message.is_none(),
@@ -185,7 +156,7 @@ async fn test_real_world_linkedin_data(llm: &Model, options: &StreamOptions) {
     ));
     context.messages.push(user("How many comments are there?"));
 
-    let response = complete(llm, &context, clone_options(options)).await;
+    let response = complete(llm, &context, options.duplicate()).await;
     assert_ne!(response.stop_reason, StopReason::Error);
     assert!(
         response.error_message.is_none(),

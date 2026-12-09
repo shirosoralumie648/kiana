@@ -222,7 +222,10 @@ fn stale_temp_file_is_ignored() {
         .map(|entry| entry.unwrap().path())
         .collect();
     files.sort();
-    assert_eq!(files, [path, stale]);
+    assert_eq!(
+        files,
+        [path, root.path().join("settings.json.lockfile"), stale]
+    );
 }
 
 #[test]
@@ -288,12 +291,13 @@ fn successful_write_leaves_no_temp_file() {
         fs::read_to_string(&path).unwrap(),
         kiana_json::stringify_pretty(&json!({"settingsVersion": 1, "hookTrust": [HASH_B]}), 2)
     );
-    let files: Vec<_> = fs::read_dir(root.path())
+    let mut files: Vec<_> = fs::read_dir(root.path())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.is_file())
         .collect();
-    assert_eq!(files, [path]);
+    files.sort();
+    assert_eq!(files, [path, root.path().join("settings.json.lockfile")]);
 }
 
 #[test]

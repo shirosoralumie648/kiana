@@ -10,7 +10,6 @@ use kiana_ai::types::{
     ImageContent, ImageKind, JsonValue, Message, Model, ModelCost, ModelInputModality, Usage,
     UserContent, UserContentBlock,
 };
-use kiana_compaction::{CompactionPreparation, CompactionResult};
 use kiana_config::cache::warmer::{CacheWarmingAction, CacheWarmingDecisionEvent};
 use kiana_core::mcp_servers::{RegisteredMcpServer, validate_mcp_server_config};
 use kiana_core::source_info::{SourceInfo, SourceOrigin, SourceScope};
@@ -60,14 +59,17 @@ use kiana_ext_api::tool_types::{
     ShellToolDiagnostic, ToolExposure, TruncatedBy, TruncationResult, WriteToolInput,
     WriteToolName,
 };
+#[cfg(feature = "tui")]
+use kiana_ext_api::types::MessageRenderOptions;
 use kiana_ext_api::types::{
     ContextUsage, CustomMessagePayload, DeliverAs, ExtensionError, ExtensionFlag, FlagType,
-    MarkdownMessageType, MarkdownTransformContext, MessageRenderOptions, ProviderChatModelConfig,
-    ProviderChatModelType, ProviderClassifierModelConfig, ProviderClassifierModelType,
-    ProviderImageModelConfig, ProviderImageModelType, ProviderModelConfig, SendMessageOptions,
-    SendUserMessageDeliverAs, SendUserMessageOptions,
+    MarkdownMessageType, MarkdownTransformContext, ProviderChatModelConfig, ProviderChatModelType,
+    ProviderClassifierModelConfig, ProviderClassifierModelType, ProviderImageModelConfig,
+    ProviderImageModelType, ProviderModelConfig, SendMessageOptions, SendUserMessageDeliverAs,
+    SendUserMessageOptions,
 };
 use kiana_ext_api::ui::WidgetPlacement;
+use kiana_session_core::compaction::{CompactionPreparation, CompactionResult};
 use kiana_session_core::messages::CustomMessage;
 use kiana_session_core::session_manager::{BranchSummaryEntry, CompactionEntry, SessionEntry};
 use serde::de::DeserializeOwned;
@@ -285,6 +287,7 @@ fn markdown_transform_context_assistant_thinking() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn message_render_options_shape() {
     let options = MessageRenderOptions {

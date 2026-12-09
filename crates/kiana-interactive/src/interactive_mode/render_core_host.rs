@@ -8,7 +8,7 @@
 //! * 用户提交时 `note_submission` 入队（显示文本 = 用户输入，匹配键 = 实际发送内容）；
 //! * `MessageStart` 的 user 回显调用 `note_echo`：按 trimmed 内容与服务端时间戳围栏
 //!   消费，避免同一条消息回显两次；
-//! * 10ms 宿主循环调用 `tick`：150s 无回显转可重试错误；
+//! * watchdog 调用 `tick`：150s 无回显转可重试错误；
 //! * `update_pending_messages_display` 读取 `pending_lines`，把尚未回显的消息显示在
 //!   排队消息容器里（与 steering/follow-up 同一区域）。
 //!
@@ -19,12 +19,18 @@
 //! 也没有开关（见 [`crate::render_core`] 模块文档）。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::Message;
 
+use super::terminal_runtime::cockpit_surfaces::CockpitSurfaces;
 use crate::render_core::i18n::{LocaleLoader, LocalePack, Translator, builtin_pack};
-use crate::render_core::pending_user::{PendingStatus, PendingUserQueue};
+use crate::render_core::pending_user::{
+    PENDING_MESSAGE_TIMEOUT_MS, PendingStatus, PendingUserQueue,
+};
+
+use super::extension_ui::cockpit_bottom::BottomSlots;
 
 fn english_translator() -> Translator {
     let pack = builtin_pack("en").unwrap_or_else(|| LocalePack::empty("en"));
@@ -33,22 +39,26 @@ fn english_translator() -> Translator {
 
 /// 渲染核心在交互模式里的宿主状态。
 pub(crate) struct RenderCoreHost {
+    pub(super) cockpit_surfaces: CockpitSurfaces,
     enabled: bool,
     pending_users: PendingUserQueue,
     /// 最近一次提交的 pending id（prompt 失败时标记错误）。
     last_submission: Option<String>,
     /// UI 文案翻译器（默认英文；构造时按 settings 的 `ui.locale` / `language` 加载）。
     translator: Translator,
+    pub(super) bottom_slots: BottomSlots,
 }
 
 impl RenderCoreHost {
     /// 显式开关（单元测试/宿主注入）。
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
+            cockpit_surfaces: CockpitSurfaces::default(),
             enabled,
             pending_users: PendingUserQueue::new(),
             last_submission: None,
             translator: english_translator(),
+            bottom_slots: BottomSlots::default(),
         }
     }
 
@@ -214,10 +224,29 @@ impl crate::interactive_mode::InteractiveMode {
             .note_prompt_error(message)
     }
 
-    /// 10ms 宿主循环：推进 watchdog，返回本次变为错误的条数。
+    /// 推进 watchdog，返回本次变为错误的条数。
     pub(crate) fn tick_render_core(&mut self) -> usize {
         let now = kiana_ai::model_catalog::now_epoch_millis() as i64;
         self.inner.borrow_mut().render_core_host.tick(now)
+    }
+
+    pub(super) fn render_core_deadline(&self) -> Option<tokio::time::Instant> {
+        let now_ms = kiana_ai::model_catalog::now_epoch_millis() as i64;
+        let inner = self.inner.borrow();
+        let next_ms = inner
+            .render_core_host
+            .pending_users
+            .messages()
+            .iter()
+            .filter(|message| matches!(message.status, PendingStatus::Sending))
+            .map(|message| {
+                message
+                    .timestamp_ms
+                    .saturating_add(PENDING_MESSAGE_TIMEOUT_MS)
+            })
+            .min()?;
+        let delay = Duration::from_millis(next_ms.saturating_sub(now_ms).max(0) as u64);
+        Some(tokio::time::Instant::now() + delay)
     }
 
     /// 当前会话尚未回显的用户消息展示行。

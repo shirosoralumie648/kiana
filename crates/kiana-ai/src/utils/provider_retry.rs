@@ -1349,7 +1349,7 @@ fn make_time(hour: f64, minute: f64, second: f64, millisecond: f64) -> Option<f6
 /// - 夏令时回拨造成的歧义 → 取较早的偏移（`Ambiguous` 的第一个值）；
 /// - 夏令时跳变造成的“不存在的墙上时间” → 退回“把同一数值当作 UTC 时刻”所在时区的偏移；
 ///   这是一个近似值，但保证总能给出一个偏移（V8/ICU 在缺口时也会返回某个偏移）。
-fn system_local_offset_ms(local_ms: f64) -> Option<f64> {
+pub(crate) fn system_local_offset_ms(local_ms: f64) -> Option<f64> {
     if local_ms < i64::MIN as f64 || local_ms > i64::MAX as f64 {
         return None;
     }
@@ -1586,7 +1586,7 @@ fn now_ms() -> f64 {
 /// `retry_index` 是 0 基的重试序号（第一次重试为 0）。指数退避的基值是
 /// `min(0.5 * 2^index, 8)` 秒（0.5s、1s、2s、4s，之后封顶 8s），再乘
 /// `(1 - random*0.25)`，所以实际延迟落在基值的 75%..100%。
-fn get_retry_delay_ms(
+pub(crate) fn get_retry_delay_ms(
     error: &ProviderError,
     retry_index: u32,
     max_retry_delay_ms: Option<u64>,

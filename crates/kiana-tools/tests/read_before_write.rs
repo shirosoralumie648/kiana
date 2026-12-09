@@ -488,7 +488,7 @@ async fn re_reading_after_an_external_change_unlocks_the_write() {
 async fn a_non_text_read_does_not_unlock_edit_or_write() {
     let harness = Harness::new();
     let path = harness.file("picture.png");
-    let png = kiana_tui::terminal_image::base64_decode(TINY_PNG_BASE64);
+    let png = kiana_core::base64_decode(TINY_PNG_BASE64);
     fs::write(&path, &png).expect("fixture");
 
     // read 的图片分支：内容被当作附件，记录为 text=false。

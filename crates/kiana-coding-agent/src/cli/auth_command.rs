@@ -319,7 +319,7 @@ pub(crate) fn parse_account_auth_args(
                 explicit_provider |= arg == "--provider";
                 common.extend([arg.clone(), value.clone()]);
             }
-            (_, "--no-config" | "--approve" | "--no-approve" | "--offline") => {
+            (_, "--no-config" | "--approve" | "--no-approve" | "--offline" | "--ephemeral") => {
                 common.push(arg.clone())
             }
             (Logout, provider) if !provider.starts_with('-') && positional.is_none() => {
@@ -442,7 +442,11 @@ pub fn validate_auth_command_args(
             get_auth_command_name(kind)
         )));
     }
-    if args.api_key.is_some() || !args.messages.is_empty() || !args.file_args.is_empty() {
+    if args.api_key.is_some()
+        || args.api_key_stdin
+        || !args.messages.is_empty()
+        || !args.file_args.is_empty()
+    {
         return Err(AuthCommandError::new(
             "Auth commands only accept --provider and --model",
         ));
@@ -498,35 +502,6 @@ pub fn get_auth_credential(auth: Option<&AuthResult>) -> Option<String> {
     BEARER_RE
         .captures(&authorization)
         .and_then(|captures| captures.get(1).map(|value| value.as_str().to_string()))
-}
-
-pub(crate) async fn read_login_api_key() -> Result<String, super::auth_status::AuthStatusError> {
-    use std::io::Read;
-
-    use super::auth_status::AuthStatusError;
-
-    let value = tokio::task::spawn_blocking(|| {
-        let mut value = String::new();
-        std::io::stdin().lock().read_to_string(&mut value)?;
-        Ok::<_, std::io::Error>(value)
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| {
-        AuthStatusError::new("invalid_api_key", "Could not read the API key from stdin")
-    })?;
-    let key = kiana_json::js_trim(&value);
-    if key.is_empty() {
-        return Err(AuthStatusError::new("empty_api_key", "api key is empty"));
-    }
-    if key.chars().any(char::is_control) {
-        return Err(AuthStatusError::new(
-            "invalid_api_key",
-            "api key contains a control character",
-        ));
-    }
-    Ok(key.to_owned())
 }
 
 pub(crate) struct TerminalAuthInteraction {

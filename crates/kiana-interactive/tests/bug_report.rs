@@ -15,7 +15,6 @@ use kiana_interactive::tui_renderer::SharedComponentProxy;
 use kiana_resources::bug_report::{redact_json_value, redact_url};
 use kiana_session::agent_session::AgentSession;
 use kiana_session_core::session_manager::SessionManagerError;
-use kiana_theme::init_theme;
 use kiana_tui::components::editor::EditorTui;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::keybindings::{
@@ -23,6 +22,7 @@ use kiana_tui::keybindings::{
 };
 use kiana_tui::layout_node::SharedComponent;
 use kiana_tui::terminal_colors::Terminal;
+use kiana_tui::theme::init_theme;
 use kiana_tui::tui::{Component, Container, Tui};
 use serde_json::json;
 

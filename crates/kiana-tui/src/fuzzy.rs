@@ -290,6 +290,16 @@ fn swap_alpha_numeric(query_lower: &str) -> Option<String> {
 /// 做大小写归一——[`fuzzy_match`] 会在内部处理。只含分隔符的 query（例如 `"/"`）分词后没有
 /// token，同样原样返回。
 pub fn fuzzy_filter<T>(items: Vec<T>, query: &str, get_text: impl Fn(&T) -> String) -> Vec<T> {
+    fuzzy_filter_fields(items, query, |item| [get_text(item)])
+}
+
+/// Score each token against the best matching field so additional searchable text cannot
+/// change how a match on the primary field is scored.
+pub(crate) fn fuzzy_filter_fields<T, const N: usize>(
+    items: Vec<T>,
+    query: &str,
+    get_fields: impl Fn(&T) -> [String; N],
+) -> Vec<T> {
     if trim_js(query).is_empty() {
         return items;
     }
@@ -306,18 +316,21 @@ pub fn fuzzy_filter<T>(items: Vec<T>, query: &str, get_text: impl Fn(&T) -> Stri
 
     let mut results: Vec<(T, f64)> = Vec::new();
     for item in items {
-        // 每个 item 只取一次文本：get_text 可能较贵（例如克隆 label），多个 token 复用它。
-        let text = get_text(&item);
+        let fields = get_fields(&item);
         let mut total_score = 0.0f64;
         let mut all_match = true;
         for token in &tokens {
-            let m = fuzzy_match(token, &text);
-            if m.matches {
-                total_score += m.score;
-            } else {
+            let best_score = fields
+                .iter()
+                .map(|field| fuzzy_match(token, field))
+                .filter(|result| result.matches)
+                .map(|result| result.score)
+                .min_by(f64::total_cmp);
+            let Some(score) = best_score else {
                 all_match = false;
                 break;
-            }
+            };
+            total_score += score;
         }
         if all_match {
             results.push((item, total_score));

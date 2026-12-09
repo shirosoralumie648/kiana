@@ -50,7 +50,7 @@ fn create_agent_dir(config: &Value) -> TempDir {
     let agent_dir = TempDir::new().expect("agent dir");
     std::fs::write(
         agent_dir.path().join("keybindings.json"),
-        format!("{}\n", serde_json::to_string_pretty(config).expect("json")),
+        format!("{}\n", kiana_json::stringify_pretty(config, 2)),
     )
     .expect("write keybindings");
     agent_dir

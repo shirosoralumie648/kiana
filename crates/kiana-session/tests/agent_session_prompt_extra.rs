@@ -87,7 +87,7 @@ fn create_bmp_100x100() -> Vec<u8> {
 }
 
 fn png_dimensions(data: &str) -> (u32, u32) {
-    let bytes = kiana_tui::terminal_image::base64_decode(data);
+    let bytes = kiana_core::base64_decode(data);
     assert!(bytes.len() >= 24, "not a PNG");
     assert_eq!(&bytes[1..4], b"PNG");
     (
@@ -466,7 +466,7 @@ async fn throws_when_prompted_during_manual_compaction() {
                                     kiana_ext_api::events::SessionBeforeCompactResult {
                                         cancel: None,
                                         compaction: Some(
-                                            kiana_compaction::compaction::CompactionResult {
+                                            kiana_session_core::compaction::CompactionResult {
                                                 summary: "manual compacted".to_string(),
                                                 first_kept_entry_id: before
                                                     .preparation
@@ -562,8 +562,7 @@ async fn queues_custom_message_sent_while_before_agent_start_runs() {
         let sink = Arc::clone(&requests);
         harness.set_responses(vec![FauxResponseStep::message_factory(move |input| {
             let sink = Arc::clone(&sink);
-            let text =
-                serde_json::to_string(&input.context.as_context().messages).unwrap_or_default();
+            let text = common::json_text(&input.context.as_context().messages).unwrap_or_default();
             async move {
                 sink.lock().unwrap().push(text);
                 faux_assistant_message("handled both", Default::default())

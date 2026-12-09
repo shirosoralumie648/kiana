@@ -1,23 +1,4 @@
-//! `run_command` / `run_command_capture` / `run_command_sync` / spawn 辅助（`kiana_core::exec` 之上）。
-//!
-//! 被 `super::npm` / `super::git` 调用（npm 与 git 的所有子命令都经这里的三个入口，
-//! `NETWORK_TIMEOUT_MS` 也由它们引用），`super::resolve` 与 `super::paths` 另用
-//! `get_home_dir` 定位用户目录；`js_trim` 是 parse / settings_io / discover 共用的
-//! JS `trim` 复刻。
-//!
-//! TS: `package-manager.ts` 的私有 `spawnCommand` / `spawnCaptureCommand` / `runCommand` /
-//! `runCommandCapture` / `runCommandSync`。
-//!
-//! 关键语义（`spec/ca-resources.md` §8.4 第 2 条）：
-//! - `runCommand` 等价 `child.on("exit")`：进程退出即返回，非零退出用
-//!   `"{command} {args} failed with code {code}"`（被信号杀死时 `code` 是字面量 `null`）。
-//! - `runCommandCapture` 等待 stdout/stderr 都到 EOF（Node 的 `close`），成功时返回
-//!   `stdout.trim()`（**不含** stderr）；失败时用 stderr（为空则 stdout）。
-//! - 超时先 kill 子进程，但**仍等管道 EOF 再 reject**；错误文案由 `timedOut` 标志选择。
-//! - `isStdoutTakenOver()` 时 stdio 是 `["ignore", 2, 2]`：Unix 上 dup 一份 fd 2 给
-//!   stdout/stderr；Windows 无对应物，退化为 `inherit`。
-//! - `runCommandSync` 的 `status !== 0` 与 `result.error` 都算失败，错误文案是
-//!   `error.message || stderr || stdout`。
+//! Package subprocess execution, including deadlines and noninteractive Git configuration.
 
 use std::ffi::OsString;
 use std::io;
@@ -26,10 +7,26 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
-use super::{PackageManagerError, err};
+use super::{DefaultPackageManager, PackageManagerError, err};
 
-/// `NETWORK_TIMEOUT_MS`。
-pub(crate) const NETWORK_TIMEOUT_MS: u64 = 10_000;
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(10);
+const MUTATION_TIMEOUT: Duration = Duration::from_secs(300);
+const GIT_CONFIG_ARGS: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+];
+
+impl DefaultPackageManager {
+    pub(crate) fn package_mutation_timeout(&self) -> Duration {
+        self.command_timeout.unwrap_or(MUTATION_TIMEOUT)
+    }
+
+    pub(crate) fn package_query_timeout(&self) -> Duration {
+        self.command_timeout.unwrap_or(NETWORK_TIMEOUT)
+    }
+}
 
 /// JS `String.prototype.trim()` 的空白集合（`WhiteSpace` + `LineTerminator`）。
 fn is_js_whitespace(c: char) -> bool {
@@ -99,24 +96,6 @@ pub(crate) fn get_home_dir() -> String {
     dirs::home_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// `SpawnOptions.env` 的形态：`None` 继承宿主环境；`Some` 用 `env_clear + envs` 替换。
-///
-/// `CaptureOptions.env` 里的变量覆盖到 `get_env()` 之上：已存在的键原地替换、新键追加，
-/// 其余环境变量原样保留——对应 Node spawn 默认不设 `env` 时的继承语义；TS 里显式传
-/// `env: { ...process.env, ...overrides }` 的写法在这里由 [`env_for_spawn`] 统一实现。
-fn env_for_spawn(overrides: &[(String, String)]) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<(OsString, OsString)> = get_env();
-    for (key, value) in overrides {
-        let os_key = OsString::from(key);
-        if let Some(slot) = env.iter_mut().find(|(existing, _)| *existing == os_key) {
-            slot.1 = OsString::from(value);
-        } else {
-            env.push((os_key, OsString::from(value)));
-        }
-    }
-    env
 }
 
 /// 把 [`io::Error`] 的 message 包成公开错误。
@@ -241,8 +220,7 @@ fn signal_name(signal: i32) -> String {
 
 /// 把底层 [`io::Error`] 转成 Node 的 spawn 错误文本：`spawn <command> ENOENT`。
 ///
-/// `kiana_core::child_process` 的同类映射是 crate 私有；stdout 被接管时本模块直接使用
-/// `tokio::process`（为了把 stdout/stderr 都指向 fd 2），因此在这里复刻同一文案。
+/// 同步和异步的命令执行路径统一使用 Node 风格的错误文本。
 /// errno 只按 `ErrorKind` 近似映射（`NotFound -> ENOENT` 等），没有精确复刻每个
 /// 平台的 errno 值；测试 `takeover_spawn_errors_use_node_error_message` 锁定 ENOENT 情形。
 fn node_spawn_error(command: &str, verb: &str, error: io::Error) -> io::Error {
@@ -256,70 +234,82 @@ fn node_spawn_error(command: &str, verb: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{verb} {command} {code}"))
 }
 
-/// `spawnCommand`：inherit（或 stdout 被接管时 `["ignore", 2, 2]`）。
-///
-/// 两个分支的关键差异：
-/// - **普通路径**：`StdioMode::Inherit`，由 `kiana_core::child_process` 处理错误文案；
-/// - **stdout 被接管路径**（仅 Unix）：子进程输出必须可见，但父进程的 stdout 已被
-///   换成接管用的 fd，因此把 stdout/stderr 都 dup 到 fd 2。这里必须用
-///   `tokio::process` 直接构造（`kiana_core` 的 `SpawnOptions` 表达不了这种 stdio），
-///   并且 spawn 前先 `env_clear`——`tokio::process` 的 `envs` 只是追加而非替换。
-///   空命令名的检查是为了复刻 Node `spawn("")` 的 `TypeError` 文案。
+#[cfg(windows)]
+fn windows_command_path(command: &str) -> std::path::PathBuf {
+    use std::path::{Path, PathBuf};
+
+    let path = Path::new(command);
+    if path.extension().is_some() {
+        return path.to_path_buf();
+    }
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let search_dirs = if path.components().count() == 1 {
+        std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default()
+    } else {
+        vec![PathBuf::new()]
+    };
+    for directory in search_dirs {
+        for extension in extensions
+            .split(';')
+            .filter_map(|value| value.strip_prefix('.'))
+        {
+            let candidate = directory.join(path).with_extension(extension);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn spawn_command(
     command: &str,
     args: &[String],
     cwd: Option<&str>,
+    capture: bool,
+    error_verb: &str,
 ) -> io::Result<tokio::process::Child> {
-    let env = env_for_spawn(&[]);
-    if kiana_core::output_guard::is_stdout_taken_over() {
+    if command.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The argument 'file' cannot be empty. Received ''",
+        ));
+    }
+    #[cfg(windows)]
+    let mut child = tokio::process::Command::new(windows_command_path(command));
+    #[cfg(not(windows))]
+    let mut child = tokio::process::Command::new(command);
+    child.env_clear().envs(get_env());
+    if command == "git" {
+        child.args(GIT_CONFIG_ARGS).env("GIT_TERMINAL_PROMPT", "0");
+    }
+    child.args(args).kill_on_drop(true);
+    if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
+        child.current_dir(cwd);
+    }
+    if capture {
+        child
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    } else {
+        child
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
         #[cfg(unix)]
-        {
-            if command.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "The argument 'file' cannot be empty. Received ''",
-                ));
-            }
-            let mut cmd = tokio::process::Command::new(command);
-            cmd.args(args);
-            if let Some(cwd) = cwd
-                && !cwd.is_empty()
-            {
-                cmd.current_dir(cwd);
-            }
-            cmd.stdin(Stdio::null());
-            // Node 的 `["ignore", 2, 2]`：stdout 与 stderr 都指向 fd 2。dup 一份 fd 2，
-            // 避免 `Stdio` 在 drop 时关闭父进程真正的 stderr。
-            let stderr_dup = stderr_dup_stdio()?;
-            cmd.stdout(stderr_dup);
-            cmd.stderr(stderr_dup_stdio()?);
-            cmd.env_clear();
-            cmd.envs(env);
-            // Node 的 `error.message` 是 `spawn <cmd> <ERRNO>`，与普通分支一致。
-            return cmd
-                .spawn()
-                .map_err(|error| node_spawn_error(command, "spawn", error));
-        }
-        #[cfg(not(unix))]
-        {
-            let options = kiana_core::child_process::SpawnOptions {
-                cwd: cwd.map(std::path::PathBuf::from),
-                env: Some(env),
-                ..kiana_core::child_process::SpawnOptions::with_stdio(
-                    kiana_core::child_process::StdioMode::Inherit,
-                )
-            };
-            return kiana_core::child_process::spawn_process(command, args, &options);
+        if kiana_core::output_guard::is_stdout_taken_over() {
+            child
+                .stdin(Stdio::null())
+                .stdout(stderr_dup_stdio()?)
+                .stderr(stderr_dup_stdio()?);
         }
     }
-    let options = kiana_core::child_process::SpawnOptions {
-        cwd: cwd.map(std::path::PathBuf::from),
-        env: Some(env),
-        ..kiana_core::child_process::SpawnOptions::with_stdio(
-            kiana_core::child_process::StdioMode::Inherit,
-        )
-    };
-    kiana_core::child_process::spawn_process(command, args, &options)
+    child
+        .spawn()
+        .map_err(|error| node_spawn_error(command, error_verb, error))
 }
 
 #[cfg(unix)]
@@ -330,42 +320,27 @@ fn stderr_dup_stdio() -> io::Result<Stdio> {
     Ok(Stdio::from(owned))
 }
 
-/// `spawnCaptureCommand`：stdio `["ignore", "pipe", "pipe"]`，环境为 base + options.env。
-///
-/// stdin 用 `Ignore`（读端立即 EOF）而不是 `Null`：行为对子进程不可区分，这里跟随
-/// TS 的 `ignore`。capture 路径不需要接管分支，因为它的输出进管道而不进终端。
-fn spawn_capture_command(
-    command: &str,
-    args: &[String],
-    cwd: Option<&str>,
-    env_overrides: &[(String, String)],
-) -> io::Result<tokio::process::Child> {
-    let env = env_for_spawn(env_overrides);
-    let options = kiana_core::child_process::SpawnOptions {
-        cwd: cwd.map(std::path::PathBuf::from),
-        stdin: kiana_core::child_process::StdioMode::Ignore,
-        stdout: kiana_core::child_process::StdioMode::Pipe,
-        stderr: kiana_core::child_process::StdioMode::Pipe,
-        env: Some(env),
-        ..Default::default()
-    };
-    kiana_core::child_process::spawn_process(command, args, &options)
+fn timeout_error(command: &str, args: &[String], timeout: Duration) -> PackageManagerError {
+    err(format!(
+        "{command} {} timed out after {}ms",
+        join_args(args),
+        timeout.as_millis()
+    ))
 }
 
-/// `runCommand(command, args, options?): Promise<void>`。
-///
-/// 等价 Node 的 `child.on("exit")`：进程退出即返回，不等管道 EOF，也不读任何输出
-/// （stdio 是 inherit 或 dup 到 fd 2，输出直接进宿主的终端）。非零退出（含信号终止）
-/// 返回 `"{command} {args} failed with code {code}"`；spawn 失败（如 ENOENT）也是
-/// `Err`，文案见 [`node_spawn_error`]。
+/// Run a command with inherited output and a bounded execution time.
 pub(crate) async fn run_command(
     command: &str,
     args: &[String],
     cwd: Option<&str>,
+    timeout: Duration,
 ) -> Result<(), PackageManagerError> {
-    let mut child = spawn_command(command, args, cwd).map_err(io_error)?;
-    let status = child.wait().await.map_err(io_error)?;
-    if status.code() == Some(0) {
+    let mut child = spawn_command(command, args, cwd, false, "spawn").map_err(io_error)?;
+    let status = tokio::time::timeout(timeout, child.wait())
+        .await
+        .map_err(|_| timeout_error(command, args, timeout))?
+        .map_err(io_error)?;
+    if status.success() {
         return Ok(());
     }
     Err(err(format!(
@@ -373,17 +348,6 @@ pub(crate) async fn run_command(
         join_args(args),
         exit_code_text(status)
     )))
-}
-
-/// `runCommandCapture` 的选项（`cwd` / `timeoutMs` / `env`）。
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CaptureOptions {
-    /// 工作目录。
-    pub cwd: Option<String>,
-    /// 超时毫秒数（Node 的 `setTimeout`）。
-    pub timeout_ms: Option<u64>,
-    /// 追加/覆盖的环境变量。
-    pub env: Vec<(String, String)>,
 }
 
 /// 按 Node 的可读流行为解码管道：每个数据块单独 `Buffer.toString()`。
@@ -406,79 +370,29 @@ async fn decode_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> String
     output
 }
 
-/// `runCommandCapture(command, args, options?): Promise<string>`。
-///
-/// 生命周期与 Node 的 `close` 事件对齐，按顺序：
-/// 1. spawn（stdio `["ignore", "pipe", "pipe"]`），并起两个任务分别按块解码
-///    stdout/stderr；
-/// 2. `select` 押注 `child.wait()` 与超时；超时只负责 kill，之后仍要等两条管道到 EOF
-///    才返回（Node 的 `close` 在 stdio 流关闭时触发，而非进程退出时）；
-/// 3. 成功返回 `js_trim(stdout)`（不含 stderr）；非零退出/信号返回
-///    `"{command} {args} failed with {code|signal}: {stderr 或 stdout}"`。
-///
-/// 失败不可重试，也不清理已产生的外部副作用：调用方拿到 `Err` 时子进程已经退出。
+async fn collect_command_output(
+    mut child: tokio::process::Child,
+) -> io::Result<(ExitStatus, String, String)> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (status, stdout, stderr) =
+        tokio::join!(child.wait(), decode_pipe(stdout), decode_pipe(stderr));
+    Ok((status?, stdout, stderr))
+}
+
+/// Cap both the child lifetime and the wait for EOF on its output pipes.
 pub(crate) async fn run_command_capture(
     command: &str,
     args: &[String],
-    options: &CaptureOptions,
+    cwd: Option<&str>,
+    timeout: Duration,
 ) -> Result<String, PackageManagerError> {
-    let mut child = spawn_capture_command(command, args, options.cwd.as_deref(), &options.env)
+    let child = spawn_command(command, args, cwd, true, "spawn").map_err(io_error)?;
+    let (status, stdout, stderr) = tokio::time::timeout(timeout, collect_command_output(child))
+        .await
+        .map_err(|_| timeout_error(command, args, timeout))?
         .map_err(io_error)?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(decode_pipe(stdout_pipe));
-    let stderr_task = tokio::spawn(decode_pipe(stderr_pipe));
-
-    let timeout_ms = options.timeout_ms;
-    let sleep = async move {
-        match timeout_ms {
-            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(sleep);
-
-    let mut timed_out = false;
-    let mut status: Option<io::Result<ExitStatus>> = None;
-    {
-        let wait = child.wait();
-        tokio::pin!(wait);
-        tokio::select! {
-            result = &mut wait => {
-                status = Some(result);
-            }
-            _ = &mut sleep, if options.timeout_ms.is_some() => {
-                timed_out = true;
-            }
-        }
-    }
-    if timed_out {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
-
-    // Node 的 `close`：stdout/stderr 都到 EOF 才结束。
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
-
-    let status = match status {
-        // select 押注 `child.wait()` 成功时拿到退出状态。
-        Some(result) => result.map_err(io_error)?,
-        // 超时分支：上面已 kill 并 `child.wait().await` 回收过一次，这里再次 wait 只是
-        // 取回（随后因 timed_out 提前返回而被丢弃的）退出状态，也保证对 `Child` 的
-        // wait 是顺序而非并发的。
-        None => child.wait().await.map_err(io_error)?,
-    };
-
-    if timed_out {
-        return Err(err(format!(
-            "{command} {} timed out after {}ms",
-            join_args(args),
-            options.timeout_ms.unwrap_or(0)
-        )));
-    }
-    if status.code() == Some(0) {
+    if status.success() {
         return Ok(js_trim(&stdout).to_string());
     }
     Err(err(format!(
@@ -489,62 +403,49 @@ pub(crate) async fn run_command_capture(
     )))
 }
 
-/// `runCommandSync(command, args): string`。
-///
-/// 同步版 `runCommandCapture`（`spawn_process_sync` 阻塞当前线程直到子进程退出），
-/// 但细节有三点不同：
-/// - spawn 失败文案是 `Failed to run {command} {args}: {error}`，不是 `spawn <cmd> <ERRNO>`；
-/// - 非零退出（或没有退出码）的文案也是 `Failed to run ...`，细节取 stderr，为空则
-///   stdout，再为空就是空串（对应 TS 的 `error.message || stderr || stdout` 中后两段
-///   （`stderr || stdout`））；
-/// - 成功时返回 `stdout`，stdout 为空则退回 `stderr`，最后统一 `trim`（与 capture 的
-///   “只用 stdout”不同）。
+/// Synchronous legacy lookup, using the same command deadline even from inside an async runtime.
 pub(crate) fn run_command_sync(
     command: &str,
     args: &[String],
+    timeout: Duration,
 ) -> Result<String, PackageManagerError> {
-    let options = kiana_core::child_process::SpawnSyncOptions {
-        stdin: kiana_core::child_process::StdioMode::Ignore,
-        stdout: kiana_core::child_process::StdioMode::Pipe,
-        stderr: kiana_core::child_process::StdioMode::Pipe,
-        env: Some(get_env()),
-        ..Default::default()
-    };
-    let result = kiana_core::child_process::spawn_process_sync(command, args, &options);
-    if let Some(error) = result.error {
-        return Err(err(format!(
-            "Failed to run {command} {}: {}",
-            join_args(args),
-            error
-        )));
-    }
-    if result.status != Some(0) {
-        let detail = if !result.stderr.is_empty() {
-            result.stderr.clone()
-        } else {
-            result.stdout.clone()
-        };
-        return Err(err(format!(
+    let failed = |detail: &str| {
+        err(format!(
             "Failed to run {command} {}: {detail}",
             join_args(args)
-        )));
-    }
-    let value = if !result.stdout.is_empty() {
-        result.stdout
-    } else if !result.stderr.is_empty() {
-        result.stderr
-    } else {
-        String::new()
+        ))
     };
-    Ok(js_trim(&value).to_string())
+    let result = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(io_error)?;
+                runtime.block_on(async {
+                    let child = spawn_command(command, args, None, true, "spawnSync")
+                        .map_err(|error| failed(&error.to_string()))?;
+                    tokio::time::timeout(timeout, collect_command_output(child))
+                        .await
+                        .map_err(|_| timeout_error(command, args, timeout))?
+                        .map_err(io_error)
+                })
+            })
+            .map_err(io_error)?
+            .join()
+            .map_err(|_| failed("command worker panicked"))?
+    })?;
+    let (status, stdout, stderr) = result;
+    if !status.success() {
+        return Err(failed(if stderr.is_empty() { &stdout } else { &stderr }));
+    }
+    Ok(js_trim(if stdout.is_empty() { &stderr } else { &stdout }).to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
-
-    /// 按预设块返回数据的 reader（模拟 Node 的 `data` 事件边界）。
     struct ChunkedReader {
         chunks: Vec<&'static [u8]>,
         index: usize,
@@ -565,7 +466,6 @@ mod tests {
             Poll::Ready(Ok(()))
         }
     }
-
     #[cfg(unix)]
     #[test]
     fn signal_names_use_the_platform_table() {
@@ -598,7 +498,6 @@ mod tests {
             index: 0,
         };
         assert_eq!(decode_pipe(Some(reader)).await, "\u{FFFD}\u{FFFD}\u{FFFD}");
-        // 完整的多字节序列在同一块里正常解码。
         let reader = ChunkedReader {
             chunks: vec!["€ ok".as_bytes()],
             index: 0,
@@ -607,7 +506,6 @@ mod tests {
     }
 
     use super::*;
-
     #[test]
     fn js_trim_uses_js_whitespace() {
         assert_eq!(js_trim("\u{FEFF} a \u{3000}"), "a");
@@ -622,7 +520,7 @@ mod tests {
             vec!["-c".to_string(), "echo hi; echo err 1>&2".to_string()]
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
-        let output = run_command_capture(command, &script, &CaptureOptions::default())
+        let output = run_command_capture(command, &script, None, NETWORK_TIMEOUT)
             .await
             .expect("capture");
         assert_eq!(output, "hi");
@@ -636,7 +534,7 @@ mod tests {
             vec!["-c".to_string(), "echo boom 1>&2; exit 3".to_string()]
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
-        let error = run_command_capture(command, &script, &CaptureOptions::default())
+        let error = run_command_capture(command, &script, None, NETWORK_TIMEOUT)
             .await
             .expect_err("must fail");
         assert!(error.message().starts_with("sh -c"));
@@ -651,11 +549,7 @@ mod tests {
             vec!["-c".to_string(), "exec sleep 10".to_string()]
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
-        let options = CaptureOptions {
-            timeout_ms: Some(50),
-            ..Default::default()
-        };
-        let error = run_command_capture(command, &script, &options)
+        let error = run_command_capture(command, &script, None, Duration::from_millis(50))
             .await
             .expect_err("must time out");
         assert!(error.message().ends_with("timed out after 50ms"));
@@ -665,7 +559,7 @@ mod tests {
     async fn takeover_spawn_errors_use_node_error_message() {
         let command = "kiana-fixer-missing-command-xyz";
         kiana_core::output_guard::take_over_stdout();
-        let result = run_command(command, &[], None).await;
+        let result = run_command(command, &[], None, MUTATION_TIMEOUT).await;
         kiana_core::output_guard::restore_stdout();
         let error = result.expect_err("missing command");
         assert_eq!(error.message(), format!("spawn {command} ENOENT"));
@@ -685,7 +579,10 @@ mod tests {
             ]
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
-        assert_eq!(run_command_sync(command, &args).expect("sync"), value);
+        assert_eq!(
+            run_command_sync(command, &args, NETWORK_TIMEOUT).expect("sync"),
+            value
+        );
     }
 
     #[tokio::test]
@@ -700,7 +597,7 @@ mod tests {
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
         let started = std::time::Instant::now();
-        let output = run_command_capture(command, &args, &CaptureOptions::default())
+        let output = run_command_capture(command, &args, None, NETWORK_TIMEOUT)
             .await
             .expect("capture");
         assert_eq!(output, "earlylate");
@@ -720,7 +617,9 @@ mod tests {
             vec!["-c".to_string(), "kill -TERM $$".to_string()]
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
-        let error = run_command(command, &args, None).await.expect_err("signal");
+        let error = run_command(command, &args, None, MUTATION_TIMEOUT)
+            .await
+            .expect_err("signal");
         let expected = if cfg!(windows) {
             "failed with code 1"
         } else {
@@ -737,7 +636,7 @@ mod tests {
             vec!["-c".to_string(), "kill -TERM $$".to_string()]
         };
         let command = if cfg!(windows) { "cmd" } else { "sh" };
-        let error = run_command_capture(command, &args, &CaptureOptions::default())
+        let error = run_command_capture(command, &args, None, NETWORK_TIMEOUT)
             .await
             .expect_err("signal");
         let needle = if cfg!(windows) {
@@ -755,14 +654,17 @@ mod tests {
         } else {
             ("sh", vec!["-c".to_string(), "echo value".to_string()])
         };
-        assert_eq!(run_command_sync(command, &args).expect("ok"), "value");
+        assert_eq!(
+            run_command_sync(command, &args, NETWORK_TIMEOUT).expect("ok"),
+            "value"
+        );
 
         let (command, args) = if cfg!(windows) {
             ("cmd", vec!["/C".to_string(), "exit 2".to_string()])
         } else {
             ("sh", vec!["-c".to_string(), "exit 2".to_string()])
         };
-        let error = run_command_sync(command, &args).expect_err("fail");
+        let error = run_command_sync(command, &args, NETWORK_TIMEOUT).expect_err("fail");
         assert_eq!(error.message(), "Failed to run sh -c exit 2: ");
     }
 }

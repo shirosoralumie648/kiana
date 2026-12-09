@@ -761,32 +761,32 @@ async fn does_not_fabricate_an_api_key_method_for_an_extension_oauth_only_provid
 }
 
 // ---------------------------------------------------------------------------
-// 2 个 OpenCode session 头用例（sdk-client-identity.test.ts）
+// Provider 请求头装配用例
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn adds_open_code_session_headers_for_custom_open_code_providers() {
+async fn does_not_add_opencode_session_headers_for_custom_providers() {
     let runtime = runtime_with_store(Arc::new(AuthStorage::in_memory(auth_data_from_value(
         json!({}),
     ))))
     .await;
     runtime
         .register_provider(
-            "custom-opencode",
+            "custom-gateway",
             ProviderConfigInput {
-                base_url: Some("https://opencode.ai/zen/v1".to_string()),
+                base_url: Some("https://gateway.example.test/v1".to_string()),
                 api_key: Some("test-key".to_string()),
                 api: Some("openai-completions".to_string()),
                 models: Some(vec![chat_model_config(
-                    "custom-opencode-test-model",
-                    "custom-opencode-test-model",
+                    "custom-gateway-test-model",
+                    "custom-gateway-test-model",
                 )]),
                 ..Default::default()
             },
         )
         .expect("register");
     let model = runtime
-        .get_model("custom-opencode", "custom-opencode-test-model")
+        .get_model("custom-gateway", "custom-gateway-test-model")
         .expect("model");
 
     let prepared = runtime
@@ -794,7 +794,7 @@ async fn adds_open_code_session_headers_for_custom_open_code_providers() {
             &model,
             kiana_ai::models::ModelsStreamOptions {
                 base: StreamOptions {
-                    session_id: Some("opencode-session".to_string()),
+                    session_id: Some("session-1".to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -803,30 +803,32 @@ async fn adds_open_code_session_headers_for_custom_open_code_providers() {
         .await
         .expect("prepare");
 
-    let headers = prepared.options.headers.expect("headers");
-    assert_eq!(
-        header_value(&headers, "x-opencode-session"),
-        Some(Some("opencode-session"))
+    assert!(
+        prepared
+            .options
+            .headers
+            .as_ref()
+            .and_then(|headers| header_value(headers, "x-opencode-session"))
+            .is_none()
     );
 }
 
 #[tokio::test]
-async fn lets_configured_open_code_headers_override_the_session_header() {
+async fn applies_configured_provider_headers_to_prepared_requests() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "opencode": {
-            "headers": { "x-opencode-session": "configured-session" }
+        "providers": { "openai": {
+            "headers": { "x-custom-session": "configured-session" }
         }}
     }));
     let runtime = harness.create().await;
     let model = runtime
-        .get_models(Some("opencode"))
+        .get_models(Some("openai"))
         .into_iter()
         .next()
-        .expect("opencode model");
-    // SDK 会话在请求前已解析凭证；这里直接给内置 provider 一个运行时 key。
+        .expect("openai model");
     runtime
-        .set_runtime_api_key("opencode", "sk-opencode", AuthOperationOptions::default())
+        .set_runtime_api_key("openai", "sk-openai", AuthOperationOptions::default())
         .await
         .expect("runtime key");
 
@@ -835,7 +837,7 @@ async fn lets_configured_open_code_headers_override_the_session_header() {
             &model,
             kiana_ai::models::ModelsStreamOptions {
                 base: StreamOptions {
-                    session_id: Some("opencode-session".to_string()),
+                    session_id: Some("session-1".to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -846,7 +848,7 @@ async fn lets_configured_open_code_headers_override_the_session_header() {
 
     let headers = prepared.options.headers.expect("headers");
     assert_eq!(
-        header_value(&headers, "x-opencode-session"),
+        header_value(&headers, "x-custom-session"),
         Some(Some("configured-session"))
     );
 }

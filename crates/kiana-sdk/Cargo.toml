@@ -9,7 +9,7 @@ description = "Kiana 轻量 Rust SDK：通过子进程 stream-json 协议驱动 
 
 [dependencies]
 futures = { workspace = true }
-kiana-headless-protocol = { workspace = true }
+kiana-protocol = { workspace = true }
 kiana-json = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

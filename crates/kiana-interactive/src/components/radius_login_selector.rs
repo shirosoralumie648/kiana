@@ -68,11 +68,11 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use kiana_theme::ThemeColor;
 use kiana_tui::colors::Color;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::terminal_colors::ColorMixSpace;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Timer};
 use kiana_tui::{foreground_ansi, mix_colors, parse_color};
 
@@ -99,7 +99,7 @@ const ANIMATION_FRAME_MS: u64 = 50;
 /// 主题未初始化时 `THEME.fg` 返回 `Err`，这里直接 `expect` panic：TS 版本访问未初始化的
 /// 主题同样会抛错，移植时保留这一失败模式而不是静默降级成无色文本。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -124,7 +124,7 @@ fn js_slice_utf16(text: &str, start: usize) -> String {
 /// 相邻色带之间用 smoothstep（`t²(3-2t)`）平滑混合。返回值自带 ANSI 前景色序列，末尾补
 /// `\x1b[39m` 复位默认前景色，调用方在其后拼接的文本不会被染色。
 fn radius_shimmer(text: &str, elapsed_ms: f64) -> String {
-    let mode = kiana_theme::THEME
+    let mode = kiana_tui::theme::THEME
         .get_color_mode()
         .expect("theme must be initialized before rendering (TS throws here)");
     let cycle = (RADIUS_COLORS.len() * CHARS_PER_COLOR) as f64;

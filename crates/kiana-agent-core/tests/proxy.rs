@@ -66,7 +66,7 @@ fn zero_usage_json() -> serde_json::Value {
 fn sse_body(events: &[serde_json::Value]) -> String {
     events
         .iter()
-        .map(|event| format!("data: {}\n\n", serde_json::to_string(event).unwrap()))
+        .map(|event| format!("data: {}\n\n", kiana_json::stringify(event)))
         .collect()
 }
 
@@ -273,11 +273,10 @@ async fn emits_an_error_instead_of_hanging_when_the_stream_ends_without_a_termin
 #[tokio::test]
 async fn shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block() {
     let content = "line \"quoted\" \\ end\n".repeat(20_000);
-    let text = serde_json::to_string(&serde_json::json!({
+    let text = kiana_json::stringify(&serde_json::json!({
         "path": "a.ts",
         "content": content,
-    }))
-    .unwrap();
+    }));
 
     let mut events = vec![
         serde_json::json!({ "type": "start" }),
@@ -477,13 +476,8 @@ async fn reports_status_line_and_json_error_for_non_2xx() {
     );
 }
 
-/// null body 状态：`fetch` 对 204/205 返回 `response.ok === true` 但 `body === null`，
-/// TS 的 `response.body!.getReader()` 于是抛 TypeError；Rust 保留同一条文案。
-///
-/// 304 不同：`response.ok` 为 false，先走非 2xx 分支（`response.json()` 失败后保留
-/// 状态行文案），永远到不了 `getReader()`。
 #[tokio::test]
-async fn reports_the_null_body_type_error_for_no_content_responses() {
+async fn reports_no_content_responses_with_the_status_and_route() {
     for status in [204, 205] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -496,10 +490,10 @@ async fn reports_the_null_body_type_error_for_no_content_responses() {
         let (events, result) = collect(&stream).await;
         assert_eq!(event_types(&events), ["error"], "status {status}");
         assert_eq!(result.stop_reason, StopReason::Error);
-        assert_eq!(
-            result.error_message.as_deref(),
-            Some("Cannot read properties of null (reading 'getReader')")
-        );
+        let error = result.error_message.expect("proxy error message");
+        assert!(error.contains(&format!("HTTP {status}")), "{error}");
+        assert!(error.contains("no response body"), "{error}");
+        assert!(error.contains("/api/stream"), "{error}");
     }
 
     let server = MockServer::start().await;
@@ -514,6 +508,22 @@ async fn reports_the_null_body_type_error_for_no_content_responses() {
         result.error_message.as_deref(),
         Some("Proxy error: 304 Not Modified")
     );
+}
+
+#[tokio::test]
+async fn reports_null_and_malformed_event_payloads() {
+    for (payload, explanation) in [("null", "JSON null"), ("{broken", "invalid JSON")] {
+        let server = MockServer::start().await;
+        mount_stream(&server, format!("data: {payload}\n\n")).await;
+
+        let stream = stream_proxy(test_model(), empty_context(), options(server.uri()));
+        let (events, result) = collect(&stream).await;
+        assert_eq!(event_types(&events), ["error"], "payload {payload}");
+        assert_eq!(result.stop_reason, StopReason::Error);
+        let error = result.error_message.expect("proxy error message");
+        assert!(error.contains(explanation), "{error}");
+        assert!(error.contains("/api/stream"), "{error}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -620,7 +630,7 @@ async fn abort_while_waiting_for_headers_uses_the_fetch_abort_message() {
     assert_eq!(result.stop_reason, StopReason::Aborted);
     assert_eq!(
         result.error_message.as_deref(),
-        Some("This operation was aborted")
+        Some("Proxy request cancelled before receiving response headers")
     );
 }
 

@@ -1058,8 +1058,9 @@ async fn times_out_while_waiting_for_response_headers() {
     ))
     .await;
     assert_eq!(result.stop_reason, StopReason::Error);
-    // SDK `APIConnectionTimeoutError` 的文案。
-    assert_eq!(result.error_message.as_deref(), Some("Request timed out."));
+    let error = result.error_message.unwrap();
+    assert!(error.contains("timed out"));
+    assert!(error.contains("https://api.anthropic.com"));
 }
 
 #[tokio::test]
@@ -1194,8 +1195,7 @@ async fn keeps_an_explicit_empty_anthropic_beta_header() {
 
 #[tokio::test]
 async fn reports_a_json_null_sse_payload_as_a_wrapped_parse_error() {
-    // TS 的 `iterateAnthropicEvents` 在 try 里访问 `event.type`：JSON null 抛 TypeError，
-    // 被包装成 “Could not parse Anthropic SSE event …” 并结束流。
+    // The parse diagnostic names the malformed event without repeating the payload.
     let model = catalog_model("anthropic", "claude-haiku-4-5");
     let mut events = minimal_events();
     events[2] = ("content_block_delta".into(), "null".into());
@@ -1209,7 +1209,7 @@ async fn reports_a_json_null_sse_payload_as_a_wrapped_parse_error() {
     assert_eq!(
         result.error_message.as_deref(),
         Some(
-            "Could not parse Anthropic SSE event content_block_delta: Cannot read properties of null (reading 'type'); data=null; raw=event: content_block_delta\\ndata: null"
+            "Anthropic SSE event content_block_delta contains null instead of an event object. Retry the request or check your gateway's streaming response."
         )
     );
 }

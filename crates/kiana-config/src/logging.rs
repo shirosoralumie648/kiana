@@ -1,19 +1,11 @@
 //! 通用滚动日志：`<agentDir>/logs/kiana.log`。
 //!
-//! # 这个模块解决什么问题
+//! 默认启用的滚动日志记录进程启动、模式判定、设置诊断计数和退出码等元数据，
+//! 用于排查启动故障或命令无响应。它补充渲染调试日志 `kiana-debug.log` 与
+//! `crashes.json`，独立于终端输出。CLI 提示经本模块的专用函数写入对应的标准流。
 //!
-//! Kiana 之前只有零散的 `kiana-debug.log`（主题/渲染调试）与 `crashes.json`，没有一份
-//! 覆盖整个进程的通用日志。用户报告“启动失败 / 命令没有反应”时，缺少可交给他查看的
-//! 时间线；TUI 模式下 stdout 被界面占用，也不能把诊断打到终端。本模块提供一份默认开启、
-//! 只写文件的滚动日志：进程启动、模式判定、设置诊断计数、退出码等元数据按行追加，
-//! 尺寸超限时自行轮转并只保留固定份数，避免无限增长。
-//!
-//! # 为什么自己实现轮转
-//!
-//! 工作区依赖精确 pin，新增依赖需要同步 `ARCHITECTURE.md` 附录 A；`tracing-appender`
-//! 不在 `Cargo.lock` 中，因此这里只用 `std::fs` 实现“按大小轮转 + 保留 N 份”的朴素
-//! 策略。策略被拆成 [`should_rotate`]、[`rotation_plan`] 这样的纯函数，便于单测；
-//! [`RollingLog`] 只负责把计划落到文件系统。
+//! `tracing-appender` 不在 `Cargo.lock` 中。轮转策略由 [`should_rotate`] 和
+//! [`rotation_plan`] 决定，[`RollingLog`] 通过 `std::fs` 执行计划。
 //!
 //! # 隐私边界
 //!
@@ -25,21 +17,17 @@
 //!
 //! # 级别
 //!
-//! 默认 `info`；环境变量 `KIANA_LOG` 可设为 `off`/`error`/`warn`/`info`/`debug`/`trace`
-//! （大小写不敏感，`warning` 等同 `warn`）。无法识别的值回退到 `info`，不会让进程
-//! 启动失败。日志初始化失败（目录不可写等）同样静默降级为“不记录”，因为日志是
-//! 辅助能力，不能反过来阻止 CLI 工作。
+//! [`parse_level`] 解析 `KIANA_LOG`，缺失或无效值采用 `info`。初始化失败时关闭文件日志，
+//! CLI 继续启动。
 //!
 //! # 轮转约定
 //!
-//! - 活跃文件：`kiana.log`；
-//! - 轮转文件：`kiana.log.1`（最新）… `kiana.log.{N}`（最旧）；
+//! - 活跃文件为 `kiana.log`，轮转文件为 `kiana.log.1`（最新）… `kiana.log.{N}`（最旧）。
 //! - [`DEFAULT_MAX_LOG_FILES`] 计的是**文件总数**，包含活跃文件。默认 5 表示
 //!   `kiana.log` 加 4 份轮转；
 //! - 触发条件：当前文件非空，且“当前长度 + 本次要写的字节数”超过
 //!   [`DEFAULT_MAX_LOG_BYTES`]。空文件即使单行超限也直接写入，避免反复轮转却写不进去；
-//! - 轮转步骤：先删除最旧文件，再按索引从大到小重命名，最后把活跃文件改名为 `.1`
-//!   并新建活跃文件。删除/重命名遇到 `NotFound` 视为正常（首次启动、或用户手工清理过）。
+//! - [`rotation_plan`] 排定删除和重命名的顺序。执行轮转时允许文件缺失。
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -47,6 +35,16 @@ use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Write an explicit CLI message to the process stdout.
+pub(crate) fn write_cli_stdout_line(message: &str) {
+    println!("{message}");
+}
+
+/// Write an explicit CLI message to the process stderr.
+pub(crate) fn write_cli_stderr_line(message: &str) {
+    eprintln!("{message}");
+}
 
 /// agent 目录下存放日志的子目录名。
 pub const LOG_DIR_NAME: &str = "logs";

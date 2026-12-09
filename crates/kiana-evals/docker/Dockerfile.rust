@@ -1,0 +1,5 @@
+FROM node:24-slim
+WORKDIR /opt/kiana-eval
+COPY --chmod=0755 kiana /usr/local/bin/kiana
+COPY credential-broker.ts rust-entrypoint.ts ./
+ENTRYPOINT ["node", "/opt/kiana-eval/rust-entrypoint.ts"]

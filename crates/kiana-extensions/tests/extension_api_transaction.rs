@@ -833,6 +833,7 @@ fn minimal_tool(name: &str) -> ToolDefinition {
         prompt_guidelines: None,
         parameters: json!({ "type": "object", "properties": {} }),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: None,
         prepare_arguments: None,
         output_schema: None,
@@ -844,7 +845,9 @@ fn minimal_tool(name: &str) -> ToolDefinition {
         prepare_loadout: None,
         execution_mode: None,
         execute: Arc::new(NoopExecute),
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }
@@ -882,6 +885,7 @@ async fn late_registrations_reach_the_live_extension_state() {
         "late-command",
         kiana_ext_api::types::RegisterCommandOptions {
             description: None,
+            #[cfg(feature = "tui")]
             get_argument_completions: None,
             handler: Arc::new(|_args, _ctx| Box::pin(async {})),
         },
@@ -1084,6 +1088,7 @@ export default function(kiana) {
         extensions[0].handlers.get("agent_start").map(Vec::len),
         Some(2)
     );
+    #[cfg(feature = "tui")]
     assert!(extensions[0].message_renderers.contains_key("m"));
 }
 

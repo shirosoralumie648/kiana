@@ -279,7 +279,7 @@ fn exec_error_carries_safety_conclusion(error: &(dyn std::error::Error + Send + 
 /// 取消时仍返回已产生的输出；未取消的失败把错误透传（TS 的 `catch` + rethrow）。
 ///
 /// 例外：`exec` 的错误携带安全结论时（`|unconfirmed`、沙箱状态/拒绝前缀，见
-/// [`exec_error_carries_safety_conclusion`]），即使取消也会返回 `Err`——此时
+/// `exec_error_carries_safety_conclusion`），即使取消也会返回 `Err`——此时
 /// 命令可能已经执行，不能把它降级成普通的 `cancelled` 结果。
 ///
 /// `cwd` 原样交给 [`BashOperations::exec`]，本模块不校验目录是否存在；`timeout` 与 `env`

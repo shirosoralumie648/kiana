@@ -103,15 +103,15 @@ use kiana_ext_api::ui::{
     ExtensionWidgetOptions, HeaderFactory, ReadonlyFooterDataProvider, TerminalInputHandler,
     WidgetContent, WidgetFactory,
 };
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::loader::{LoaderIndicatorOptions, RequestRenderCallback};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::{StyleFn, Text};
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{
     Component, Container, Focusable, OverlayHandle, OverlayOptions, Tui, TuiMode, TuiMouseEvent,
     TuiMouseEventResult, TuiStopOptions,
 };
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use crate::components::assistant_message::AssistantMessageComponent;
 use crate::components::status_indicator::{IdleStatus, StatusIndicator, StatusIndicatorKind};
@@ -119,7 +119,8 @@ use crate::components::todo_panel::TodoPanel;
 use crate::tui_renderer::{InteractiveTuiReference, SharedComponentProxy};
 
 use super::super::{
-    Expandable, HeaderComponent, InteractiveMode, MAX_WIDGET_LINES, SharedComponent,
+    Expandable, HeaderComponent, InteractiveMode, InteractiveModeInner, MAX_WIDGET_LINES,
+    SharedComponent,
 };
 
 /// 用全局主题给 `text` 着色（本文件只用于 widget 的截断提示行）。
@@ -128,7 +129,7 @@ use super::super::{
 /// `Result<String, ThemeError>`），这里 `expect` panic；调用方必须保证启动流程
 /// 已初始化主题。`extension_ui` 模块里有同约定的同名辅助函数。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -426,20 +427,19 @@ pub(crate) fn shared_from_boxed(component: Box<dyn Component>) -> SharedComponen
     Rc::new(RefCell::new(OwnedComponent(component)))
 }
 
-/// `Arc<dyn Tui>` 适配：扩展工厂拿到的是渲染器的稳定句柄。
-///
-/// 实现 `Component` 与 `Tui` 两套方法并全部转发给 `InteractiveTuiReference`。转发目标是
-/// “当前渲染器”而不是某个快照：`InteractiveRenderer` 被包在
-/// `Rc<RefCell<...>>` 里，`switch_tui_mode` 原地替换其内容，已经交给扩展的句柄仍然指向
-/// 同一渲染器槽位。`Arc` 只用于满足冻结的扩展 API 签名，不表示可以跨线程使用。
+/// 扩展使用宿主的稳定渲染器句柄，切换屏幕布局后仍转发给当前渲染器。
+/// 弱引用防止外部编辑器晚于会话关停返回时重新启动终端。
 pub(crate) struct TuiArcAdapter {
     reference: InteractiveTuiReference,
+    mode: Weak<RefCell<InteractiveModeInner>>,
 }
 
 impl TuiArcAdapter {
-    /// 包装一个渲染器引用。
-    pub(crate) fn new(reference: InteractiveTuiReference) -> Self {
-        TuiArcAdapter { reference }
+    pub(crate) fn new(mode: &InteractiveMode) -> Self {
+        Self {
+            reference: mode.inner.borrow().ui.clone(),
+            mode: mode.downgrade(),
+        }
     }
 }
 
@@ -462,6 +462,10 @@ impl Component for TuiArcAdapter {
 }
 
 impl Tui for TuiArcAdapter {
+    fn busy(&self) -> bool {
+        self.reference.renderer().try_borrow_mut().is_err()
+    }
+
     fn mode(&self) -> TuiMode {
         self.reference.mode()
     }
@@ -506,7 +510,13 @@ impl Tui for TuiArcAdapter {
         self.reference.has_overlay()
     }
     fn start(&mut self) {
-        self.reference.start()
+        if self
+            .mode
+            .upgrade()
+            .is_some_and(|inner| inner.try_borrow().is_ok_and(|mode| !mode.is_shutting_down))
+        {
+            self.reference.start();
+        }
     }
     fn stop(&mut self, options: TuiStopOptions) {
         self.reference.stop(options)
@@ -542,26 +552,21 @@ impl Tui for TuiArcAdapter {
     }
 }
 
-/// 当前渲染器的 `Arc<dyn Tui>`。
-///
-/// 每次调用都会新建一个 `TuiArcAdapter`（内部克隆渲染器的 `Rc`），不缓存实例；工厂拿到
-/// 的句柄只在 UI 线程使用。`Arc` 的存在是因为扩展 API 的工厂签名固定为 `Arc<dyn Tui>`，
-/// 它不提供 `Send`/`Sync` 语义（见下方 `clippy::arc_with_non_send_sync` 的说明）。
+/// 为扩展工厂创建只在 UI 线程使用的渲染器句柄。
 #[allow(
     clippy::arc_with_non_send_sync,
     reason = "InteractiveTuiReference 持有 Rc<RefCell<渲染器>>；Arc 仅用于把稳定句柄交给扩展工厂（单线程 UI）"
 )]
-pub(crate) fn tui_arc(mode: &InteractiveMode) -> Arc<dyn Tui> {
-    let renderer = Rc::clone(&mode.inner.borrow().renderer);
-    Arc::new(TuiArcAdapter::new(InteractiveTuiReference::new(renderer)))
+pub(crate) fn tui_arc(mode: &InteractiveMode) -> Arc<kiana_tui::tui::ExtensionTui> {
+    Arc::new(kiana_tui::tui::ExtensionTui::new(TuiArcAdapter::new(mode)))
 }
 
 /// 当前主题实例。
 ///
 /// 返回全局主题的 `Arc` 克隆，供工厂调用期间通过 `&Theme` 借用。主题尚未初始化时
 /// `expect` panic：widget/footer/header 工厂和 `fg` 都要求启动流程已调用过主题初始化。
-pub(crate) fn current_theme_arc() -> Arc<kiana_theme::theme::Theme> {
-    kiana_theme::theme::current_theme()
+pub(crate) fn current_theme_arc() -> Arc<kiana_tui::theme::theme::Theme> {
+    kiana_tui::theme::theme::current_theme()
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
@@ -1344,6 +1349,7 @@ impl InteractiveMode {
             return;
         }
         self.inner.borrow_mut().tool_output_expanded = expanded;
+        self.set_cockpit_exec_cells_expanded(expanded);
         // header
         {
             if let Some(HeaderComponent::BuiltIn(handle)) = &self.inner.borrow().built_in_header {
@@ -1431,7 +1437,7 @@ impl InteractiveMode {
 
 /// widget/footer/header 工厂的调用句柄。
 struct UiHandles {
-    tui: Arc<dyn Tui>,
+    tui: Arc<kiana_tui::tui::ExtensionTui>,
 }
 
 fn create_widget(factory: WidgetFactory, handles: &UiHandles) -> Box<dyn Component> {

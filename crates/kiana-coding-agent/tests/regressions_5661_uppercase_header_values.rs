@@ -80,18 +80,20 @@ async fn keeps_uppercase_header_strings_as_literals_during_startup_migrations() 
     let models_path = agent_dir.path().join("models.json");
     let contents = format!(
         "{}\n",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "providers": {
-                "my-provider": {
-                    "baseUrl": "https://example.com/v1",
-                    "apiKey": "CUSTOM_API_KEY",
-                    "api": "openai-completions",
-                    "headers": { "Authorization": "BEARER" },
-                    "models": [{ "id": "my-model" }],
+        kiana_json::stringify_pretty(
+            &serde_json::json!({
+                "providers": {
+                    "my-provider": {
+                        "baseUrl": "https://example.com/v1",
+                        "apiKey": "CUSTOM_API_KEY",
+                        "api": "openai-completions",
+                        "headers": { "Authorization": "BEARER" },
+                        "models": [{ "id": "my-model" }],
+                    },
                 },
-            },
-        }))
-        .expect("json")
+            }),
+            2
+        )
     );
     std::fs::write(&models_path, &contents).expect("write models");
 

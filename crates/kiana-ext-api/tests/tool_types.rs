@@ -2,6 +2,7 @@
 //! 工具名/输入/详情类型、`BashOperations` 对象安全。
 
 use std::error::Error;
+#[cfg(feature = "tui")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -19,11 +20,14 @@ use kiana_ext_api::tool_types::{
     FindToolDetails, FindToolInput, FindToolName, GrepToolDetails, GrepToolInput, GrepToolName,
     LsToolDetails, LsToolInput, LsToolName, PowerShellToolDetails, PowerShellToolInput,
     PowerShellToolName, PrepareArgumentsFn, PrepareLoadoutFn, ReachesToolsFn, ReachesToolsResult,
-    ReadToolDetails, ReadToolInput, ReadToolName, RenderCallFn, RenderResultFn, RenderShell,
-    RenderState, ReplaceEdit, ToolAnnotations, ToolDefinition, ToolDefinitionExecute, ToolExposure,
-    ToolLoadoutChanges, ToolNamespace, ToolRenderContext, ToolRenderResultOptions,
-    ToolRendererResolver, ToolRenderers, TruncatedBy, TruncationResult, WriteToolInput,
-    WriteToolName, define_tool,
+    ReadToolDetails, ReadToolInput, ReadToolName, ReplaceEdit, ToolAnnotations, ToolDefinition,
+    ToolDefinitionExecute, ToolExposure, ToolLoadoutChanges, ToolNamespace, TruncatedBy,
+    TruncationResult, WriteToolInput, WriteToolName, define_tool,
+};
+#[cfg(feature = "tui")]
+use kiana_ext_api::tool_types::{
+    RenderCallFn, RenderResultFn, RenderShell, RenderState, ToolRenderContext,
+    ToolRenderResultOptions, ToolRendererResolver, ToolRenderers,
 };
 use kiana_ext_api::types::ExtensionToolContextApi;
 use serde_json::json;
@@ -54,18 +58,20 @@ impl ToolDefinitionExecute for NoopExecute {
     }
 }
 
+#[cfg(feature = "tui")]
 fn panic_render_call(
     _args: &JsonValue,
-    _theme: &kiana_theme::theme::Theme,
+    _theme: &kiana_tui::theme::theme::Theme,
     _context: &ToolRenderContext,
 ) -> Box<dyn kiana_tui::tui::Component> {
     panic!("测试不渲染")
 }
 
+#[cfg(feature = "tui")]
 fn panic_render_result(
     _result: &AgentToolResult<JsonValue>,
     _options: &ToolRenderResultOptions,
-    _theme: &kiana_theme::theme::Theme,
+    _theme: &kiana_tui::theme::theme::Theme,
     _context: &ToolRenderContext,
 ) -> Box<dyn kiana_tui::tui::Component> {
     panic!("测试不渲染")
@@ -80,6 +86,7 @@ fn definition() -> ToolDefinition {
         prompt_guidelines: Some(vec!["be nice".into()]),
         parameters: json!({ "type": "object", "properties": {} }),
         constrained_sampling: Some(ConstrainedSampling::Disabled(false)),
+        #[cfg(feature = "tui")]
         render_shell: Some(RenderShell::SelfRender),
         prepare_arguments: Some(Arc::new(|params: &mut JsonValue| {
             if params.get("legacy").is_some() {
@@ -114,7 +121,9 @@ fn definition() -> ToolDefinition {
         ),
         execution_mode: Some(ToolExecutionMode::Sequential),
         execute: Arc::new(NoopExecute),
+        #[cfg(feature = "tui")]
         render_call: Some(Arc::new(panic_render_call) as RenderCallFn),
+        #[cfg(feature = "tui")]
         render_result: Some(Arc::new(panic_render_result) as RenderResultFn),
     }
 }
@@ -168,6 +177,7 @@ fn tool_definition_exposes_all_twenty_fields() {
         tool.constrained_sampling,
         Some(ConstrainedSampling::Disabled(false))
     ));
+    #[cfg(feature = "tui")]
     assert_eq!(tool.render_shell, Some(RenderShell::SelfRender));
     assert!(tool.prepare_arguments.is_some());
     assert_eq!(tool.output_schema, Some(json!({ "type": "object" })));
@@ -185,10 +195,13 @@ fn tool_definition_exposes_all_twenty_fields() {
     assert!(tool.prepare_loadout.is_some());
     assert_eq!(tool.execution_mode, Some(ToolExecutionMode::Sequential));
     let _: &dyn ToolDefinitionExecute = tool.execute.as_ref();
+    #[cfg(feature = "tui")]
     assert!(tool.render_call.is_some());
+    #[cfg(feature = "tui")]
     assert!(tool.render_result.is_some());
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn tool_render_context_has_all_fourteen_fields() {
     let state: RenderState = Arc::new(Mutex::new(json!({ "n": 1 })));
@@ -230,6 +243,7 @@ fn tool_render_context_has_all_fourteen_fields() {
     assert_eq!(context.output_pad, 2);
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn tool_render_result_options_serde() {
     assert_eq!(
@@ -285,6 +299,7 @@ fn tool_loadout_changes_serde() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn renderers_and_resolver() {
     let renderers = ToolRenderers {
@@ -318,10 +333,12 @@ fn renderers_and_resolver() {
 
 #[test]
 fn render_shell_and_exposure_spellings() {
+    #[cfg(feature = "tui")]
     assert_eq!(
         serde_json::to_string(&RenderShell::Default).unwrap(),
         r#""default""#
     );
+    #[cfg(feature = "tui")]
     assert_eq!(
         serde_json::to_string(&RenderShell::SelfRender).unwrap(),
         r#""self""#

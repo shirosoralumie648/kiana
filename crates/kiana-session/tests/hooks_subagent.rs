@@ -20,8 +20,8 @@ use kiana_ai::types::{
     AssistantContentBlock, Message, StopReason, TextContent, TextKind, ToolResultMessage,
     UserContentBlock,
 };
-use kiana_hooks::{DEFAULT_MAX_DENIES_PER_TURN, HookAuditOutcome, HookError, HookEvent};
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_policy::hooks::{DEFAULT_MAX_DENIES_PER_TURN, HookAuditOutcome, HookError, HookEvent};
+use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_session::agent_definition::{AgentDefinition, builtin_agent_definitions};
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
 use kiana_session::approval_broker::{ApprovalBinding, args_digest, fold_executions};
@@ -612,7 +612,7 @@ async fn deny_cap_is_shared_across_subagent_boundary() {
 
 #[tokio::test]
 async fn hook_depth_includes_subagent_depth() {
-    use kiana_hooks::HOOK_DEPTH_ENV;
+    use kiana_policy::hooks::HOOK_DEPTH_ENV;
     const WORKER: &str = "KIANA_TEST_SUBAGENT_HOOK_DEPTH";
     if let Ok(depth) = std::env::var(WORKER) {
         run(async {

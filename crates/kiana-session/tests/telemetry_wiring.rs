@@ -11,7 +11,8 @@ use kiana_agent_core::SessionTelemetry;
 use kiana_ai::providers::faux::{FauxAssistantMessageOptions, FauxResponseStep, faux_tool_call};
 use kiana_ai::types::StopReason;
 use kiana_session::agent_session::PromptOptions;
-use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol};
+use kiana_telemetry::metrics::DropReason;
+use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol, OtlpSignal};
 use serde_json::json;
 
 fn bash_step(command: &str) -> FauxResponseStep {
@@ -99,8 +100,8 @@ async fn flush_exports_traces_logs_and_metrics() {
         } else {
             config = config.with_header(INVALID_HEADER, "invalid");
         }
-        let exporter = OtlpExporter::new(config).expect("exporter");
-        let telemetry = Arc::new(SessionTelemetry::new().with_exporter(Arc::new(exporter)));
+        let exporter = Arc::new(OtlpExporter::new(config).expect("exporter"));
+        let telemetry = Arc::new(SessionTelemetry::new().with_exporter(Arc::clone(&exporter)));
         let harness = create_harness(HarnessOptions {
             telemetry: Some(Arc::clone(&telemetry)),
             settings: Some(settings_from_json(
@@ -137,7 +138,17 @@ async fn flush_exports_traces_logs_and_metrics() {
         } else {
             assert_eq!(outcome.failures.len(), 3, "{outcome:?}");
             assert!(telemetry.recorded_logs().is_empty());
-            assert_eq!(telemetry.flush().await.attempted_requests, 0);
+            let failed = |signal| exporter.dropped_count(signal, DropReason::ExportFailed);
+            let counts = OtlpSignal::ALL.map(failed);
+            assert!(counts.into_iter().all(|count| count > 0));
+            let diagnostics = telemetry.flush().await;
+            assert_eq!(diagnostics.attempted_requests, 1, "{diagnostics:?}");
+            assert_eq!(diagnostics.failures.len(), 1, "{diagnostics:?}");
+            assert!(
+                diagnostics.failures[0].contains("metrics:"),
+                "{diagnostics:?}"
+            );
+            assert_eq!(OtlpSignal::ALL.map(failed), counts);
         }
         harness.cleanup();
     })

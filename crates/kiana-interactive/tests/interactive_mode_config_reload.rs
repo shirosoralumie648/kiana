@@ -26,7 +26,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -43,7 +43,7 @@ struct Fixture {
 fn doctor_checks() -> Vec<kiana_core::doctor::Check> {
     use kiana_core::doctor::Check;
     vec![
-        Check::ok("version", "kiana 0.1.0"),
+        Check::ok("version", concat!("kiana ", env!("CARGO_PKG_VERSION"))),
         Check::ok("terminal", "TERM=xterm-256color"),
         Check::ok("settings.global", "valid"),
         Check::ok("settings.project", "valid"),
@@ -114,7 +114,10 @@ async fn external_settings_edit_applies_theme_within_one_second() {
         let mut fixture = fixture().await;
         fixture.mode.init().await;
         assert!(fixture.mode.settings_manager().is_project_trusted());
-        assert_eq!(kiana_theme::current_theme_name().as_deref(), Some("dark"));
+        assert_eq!(
+            kiana_tui::theme::current_theme_name().as_deref(),
+            Some("dark")
+        );
 
         fs::write(
             Path::new(&fixture.cwd).join(".kiana/settings.json"),
@@ -125,7 +128,7 @@ async fn external_settings_edit_applies_theme_within_one_second() {
         let deadline = Instant::now() + Duration::from_secs(1);
         let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
         timeout_at(deadline, async {
-            while kiana_theme::current_theme_name().as_deref() != Some("light") {
+            while kiana_tui::theme::current_theme_name().as_deref() != Some("light") {
                 sleep(poll_interval).await;
             }
         })

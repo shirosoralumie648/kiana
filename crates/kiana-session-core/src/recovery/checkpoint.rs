@@ -1,12 +1,17 @@
+//! Versions Work context checkpoints and verifies their binding to transcript entries.
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::json_string;
 
+/// Current validation policy version for Work context checkpoints.
 pub const WORK_CHECKPOINT_POLICY_VERSION: u32 = 3;
+/// Current schema for replayed recovery state.
 pub const RECOVERY_REPLAY_SCHEMA_VERSION: u32 = 1;
 
+/// Identifies a transcript record by ID and digest of its original bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptEntryFact {
     pub entry_id: String,
@@ -15,6 +20,7 @@ pub struct TranscriptEntryFact {
 }
 
 impl TranscriptEntryFact {
+    /// Binds an entry ID to a digest calculated from its persisted bytes.
     pub fn from_bytes(entry_id: String, bytes: &[u8]) -> Self {
         Self {
             entry_id,
@@ -28,6 +34,7 @@ pub fn covered_entries_digest(entries: &[TranscriptEntryFact]) -> String {
     sha256_hex(json_string(entries).as_bytes())
 }
 
+/// Version-three Work checkpoint bound to a covered transcript prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkContextCheckpointV3 {
     pub work_uid: String,
@@ -43,6 +50,7 @@ pub struct WorkContextCheckpointV3 {
 }
 
 impl WorkContextCheckpointV3 {
+    /// Verifies a checkpoint against the expected identity and available transcript evidence.
     pub fn validates(
         &self,
         work_uid: &str,
@@ -68,6 +76,7 @@ impl WorkContextCheckpointV3 {
                 .is_some_and(|covered| self.covered_digest == covered_entries_digest(&covered))
     }
 
+    /// Serializes this checkpoint in its current wire format.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }
@@ -113,18 +122,21 @@ impl<'a> TranscriptIndex<'a> {
     }
 }
 
+/// Persisted version-two checkpoint accepted as an older recovery input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkContextCheckpointV2 {
     pub covered_entry_ids: Vec<String>,
     pub summary: String,
 }
 
+/// Legacy checkpoint metadata available for display or diagnostic use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnboundCheckpointHint {
     pub checkpoint: WorkContextCheckpointV2,
     pub unbound: bool,
 }
 
+/// How the recovered Work context was selected and validated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "source")]
 pub enum ContextSource {
@@ -137,6 +149,7 @@ pub enum ContextSource {
     },
 }
 
+/// Expected identities and digests used to validate a resumed Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeBinding {
     pub profile_hash: String,
@@ -145,6 +158,7 @@ pub struct ResumeBinding {
     pub contract_sha256: Option<String>,
 }
 
+/// A mismatch between the checkpoint binding and current recovery inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResumeDrift {
@@ -155,6 +169,7 @@ pub enum ResumeDrift {
     MissingBinding,
 }
 
+/// Recorded and current binding values to compare before resuming.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeBindingCheck {
     pub recorded: ResumeBinding,
@@ -162,6 +177,7 @@ pub struct ResumeBindingCheck {
 }
 
 impl ResumeBindingCheck {
+    /// Returns all detected differences between the recorded and current resume bindings.
     pub fn drift(&self) -> Vec<ResumeDrift> {
         use ResumeDrift::*;
 
@@ -197,6 +213,7 @@ impl ResumeBindingCheck {
     }
 }
 
+/// Evidence explaining why a recorded recovery state cannot be replayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreplayable {
     pub replay_schema_version: u32,

@@ -10,7 +10,7 @@ use kiana_config::settings::schema::FindSortSetting;
 use kiana_config::settings::{IdeDiffTool, PlanTracking, ReadOnlyShellSettings};
 use kiana_ext_api::tool_types::{ToolDefinitionExecute, ToolExposure};
 use kiana_ext_api::types::ExtensionToolContextApi;
-use kiana_permissions::ReadOnlyShellConfig;
+use kiana_policy::ReadOnlyShellConfig;
 use kiana_tools::bash::{
     BashExecOptions, BashExecResult, BashOperationError, BashOperations,
     create_bash_tool_definition,
@@ -22,6 +22,9 @@ use kiana_tools::index::{
 };
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
+mod read_options;
+mod shell_options;
+
 use super::*;
 use crate::integrations::ide::{IdeDiffOutcome, IdeDiffRequest, IdeIntegrationError};
 use crate::subagent::task_tool::{TASK_TOOL_NAME, create_task_tool_family};
@@ -113,7 +116,7 @@ impl ToolDefinitionExecute for SessionBashExecute {
         let replacement = self.core.upgrade().and_then(|core| {
             // 同一批次可能在 EnterPlanMode 后执行 bash，此时工具注册表仍持有旧定义。
             (!Arc::ptr_eq(&self.policy, &core.execution_policy())).then(|| {
-                create_bash_tool_definition(core.cwd.clone(), core.builtin_tool_options().bash)
+                create_bash_tool_definition(core.cwd.clone(), core.builtin_tool_options(None).bash)
                     .execute
             })
         });
@@ -203,16 +206,22 @@ impl Core {
         let Some(runner) = runner else {
             return;
         };
-        if self.settings_manager.get_shell_settings().persist_cwd {
+        if self.remote_tools.is_none() && self.settings_manager.get_shell_settings().persist_cwd {
             runner.set_shell_cwd(Arc::clone(&self.shell_cwd), self.bash_cwd_roots());
         } else {
             runner.clear_shell_cwd();
         }
     }
 
+    pub(super) fn workspace_execution_cwd(&self) -> &str {
+        self.remote_tools
+            .as_ref()
+            .map_or(&self.cwd, |remote| remote.cwd())
+    }
+
     /// 从会话启动目录和当前权限配置收集 bash cwd 可以停留的根目录。
     pub(super) fn bash_cwd_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![PathBuf::from(&self.cwd)];
+        let mut roots = vec![PathBuf::from(self.workspace_execution_cwd())];
         roots.extend(lock(&self.additional_writable_roots).iter().cloned());
         if let Some(engine) = lock(&self.permissions).as_ref() {
             roots.extend(engine.policy().workspace_roots.iter().cloned());
@@ -224,10 +233,10 @@ impl Core {
 
     /// 读取通过工作区校验的启动目录，由内建 bash 工具负责写回重置并提示。
     pub(super) fn bash_cwd_for_spawn(&self) -> PathBuf {
-        if self.settings_manager.get_shell_settings().persist_cwd {
+        if self.remote_tools.is_none() && self.settings_manager.get_shell_settings().persist_cwd {
             self.shell_cwd.current_or_initial(&self.bash_cwd_roots())
         } else {
-            PathBuf::from(&self.cwd)
+            PathBuf::from(self.workspace_execution_cwd())
         }
     }
 
@@ -243,7 +252,7 @@ impl Core {
                 .as_ref()
                 .is_some_and(|engine| engine.mode().is_bypass());
             if !allow_bypass
-                && kiana_permissions::sensitive_path_reason(path, &core.bash_cwd_roots()).is_some()
+                && kiana_policy::sensitive_path_reason(path, &core.bash_cwd_roots()).is_some()
             {
                 return false;
             }
@@ -251,8 +260,11 @@ impl Core {
                 return true;
             };
             // 保留扫描器返回的路径，避免再次按模型输入的路径语法变换文件名。
-            let mut request =
-                PermissionRequest::from_tool_call("read", &JsonValue::Null, &core.cwd);
+            let mut request = PermissionRequest::from_tool_call(
+                "read",
+                &JsonValue::Null,
+                core.workspace_execution_cwd(),
+            );
             request.paths.push(path.to_owned());
             !matches!(engine.evaluate(&request), PermissionDecision::Deny { .. })
         })
@@ -260,7 +272,8 @@ impl Core {
 
     /// 内建工具的构造选项：read/write/edit 共用会话读记录表，write/edit/bash 共用
     /// 同一份执行策略。
-    fn builtin_tool_options(&self) -> ToolsOptions {
+    fn builtin_tool_options(&self, lsp: Option<LspToolOptions>) -> ToolsOptions {
+        let diagnostics_on_edit = lsp.as_ref().and_then(|_| self.edit_diagnostics_bridge());
         let read_state = Arc::clone(&self.read_state);
         let (execution_policy, sandbox) = {
             let _snapshot = lock(&self.sandbox_resolution);
@@ -269,46 +282,7 @@ impl Core {
                 lock(&self.sandbox).clone(),
             )
         };
-        let shell_settings = self.settings_manager.get_shell_settings();
-        let shell_path = shell_settings.path.clone();
-        let timeout_policy = kiana_tools::bash::TimeoutPolicy::from_shell_settings(&shell_settings);
-        let shell_snapshot = self
-            .shell_snapshot
-            .get_or_init(|| ShellSnapshot::from_settings(&shell_settings.snapshot).map(Arc::new))
-            .clone();
-        // `BashToolOptions::sandbox = None` 的含义是“由 KIANA_SANDBOX_POLICY 决定”，
-        // 不是“明确不隔离”。会话策略若已经是 DangerFullAccess（例如 bypass 模式），
-        // 必须显式给一个不带沙箱的执行器，否则工具会绕过会话策略重新读环境变量。
-        let disabled_sandbox = sandbox.as_deref().is_some_and(shell_sandbox_is_disabled);
-        let bash_operations: Option<Arc<dyn BashOperations>> = if disabled_sandbox {
-            Some(Arc::new(DisabledSandboxShellOperations))
-        } else if sandbox.is_none() {
-            Some(
-                kiana_tools::bash::create_local_bash_operations_with_snapshot(
-                    shell_path.as_deref(),
-                    shell_snapshot.clone(),
-                ),
-            )
-        } else {
-            None
-        };
-        // PowerShell 与会话里的 bash 共用同一个沙箱 manager；策略明确
-        // DangerFullAccess（`sandbox = None`）时显式给无沙箱执行器，避免工具自行读
-        // `KIANA_SANDBOX_POLICY` 把会话的 bypass 结论覆盖掉。
-        let powershell_operations: Option<Arc<dyn BashOperations>> = if disabled_sandbox {
-            Some(Arc::new(DisabledSandboxShellOperations))
-        } else {
-            sandbox
-                .is_none()
-                .then(kiana_tools::powershell::create_local_power_shell_operations)
-        };
-        // 当前 run 的 W3C trace context 注入 bash 子进程（`TRACEPARENT`/`TRACESTATE`）。
-        let telemetry_for_bash = Arc::clone(&self.telemetry);
-        let trace_context_provider: kiana_tools::bash::TraceContextProvider = Arc::new(move || {
-            telemetry_for_bash
-                .current_trace_context()
-                .map(|trace| (trace.traceparent.to_header(), trace.tracestate))
-        });
+        let (bash, powershell) = self.builtin_shell_options(sandbox);
         let settings = self.settings_manager.get_settings();
         let find_settings = settings
             .tools
@@ -328,62 +302,32 @@ impl Core {
             .and_then(|tools| tools.ls.as_ref())
             .and_then(|ls| ls.max_entries)
             .and_then(|value| usize::try_from(value).ok());
-        let lsp_options = settings
-            .raw("tools")
-            .as_ref()
-            .and_then(LspToolOptions::from_tools_value);
         let path_filter = self.builtin_read_path_filter();
         let diff_presenter: Arc<dyn DiffPresenter> = Arc::new(SessionIdeDiffPresenter {
             core: lock(&self.self_ref).clone(),
         });
         ToolsOptions {
-            read: Some(ReadToolOptions {
-                auto_resize_images: self.settings_manager.get_image_auto_resize(),
-                read_state: Some(Arc::clone(&read_state)),
-                ..Default::default()
-            }),
+            read: Some(self.builtin_read_options(&settings)),
             write: Some(WriteToolOptions {
                 read_state: Some(Arc::clone(&read_state)),
                 execution_policy: Some(Arc::clone(&execution_policy)),
                 diff_presenter: Some(Arc::clone(&diff_presenter)),
+                diagnostics_on_edit: diagnostics_on_edit.clone(),
                 ..Default::default()
             }),
             edit: Some(EditToolOptions {
                 read_state: Some(Arc::clone(&read_state)),
                 execution_policy: Some(Arc::clone(&execution_policy)),
                 diff_presenter: Some(diff_presenter),
+                diagnostics_on_edit,
                 ..Default::default()
             }),
             notebook_edit: Some(NotebookEditToolOptions {
                 read_state: Some(read_state),
                 execution_policy: Some(execution_policy),
             }),
-            bash: Some(BashToolOptions {
-                operations: bash_operations,
-                command_prefix: self.settings_manager.get_shell_command_prefix(),
-                shell_path,
-                sandbox: sandbox.clone(),
-                trace_context: Some(Arc::clone(&trace_context_provider)),
-                settings_env: self.effective_env.child_env(),
-                timeout_policy: Some(timeout_policy),
-                login: shell_settings.login,
-                snapshot: shell_snapshot,
-                shell_cwd: shell_settings
-                    .persist_cwd
-                    .then(|| Arc::clone(&self.shell_cwd)),
-                workspace_roots: self.bash_cwd_roots(),
-                cwd_capture_temp_dir: None,
-                shell_cwd_is_scoped: Some(|| kiana_extensions::current_cwd_override().is_some()),
-                ..Default::default()
-            }),
-            powershell: Some(PowerShellToolOptions {
-                operations: powershell_operations,
-                settings_env: self.effective_env.child_env(),
-                sandbox: sandbox.clone(),
-                trace_context: Some(trace_context_provider),
-                timeout_policy: Some(timeout_policy),
-                ..Default::default()
-            }),
+            bash: Some(bash),
+            powershell: Some(powershell),
             grep: Some(GrepToolOptions {
                 path_filter: Some(Arc::clone(&path_filter)),
                 ..Default::default()
@@ -399,8 +343,34 @@ impl Core {
                 max_entries: ls_max_entries,
                 ..Default::default()
             }),
-            lsp: lsp_options,
+            lsp,
         }
+    }
+
+    fn remote_tool_options(&self) -> Option<ToolsOptions> {
+        let remote = self.remote_tools.as_ref()?;
+        let mut options = self.builtin_tool_options(None);
+        if let Some(read) = &mut options.read {
+            read.operations = Some(remote.clone());
+        }
+        if let Some(write) = &mut options.write {
+            write.operations = Some(remote.clone());
+            write.diff_presenter = None;
+        }
+        if let Some(edit) = &mut options.edit {
+            edit.operations = Some(remote.clone());
+            edit.diff_presenter = None;
+        }
+        if let Some(ls) = &mut options.ls {
+            ls.operations = Some(remote.clone());
+        }
+        if let Some(find) = &mut options.find {
+            find.operations = Some(remote.clone());
+        }
+        if let Some(grep) = &mut options.grep {
+            grep.operations = Some(remote.clone());
+        }
+        Some(options)
     }
 
     /// `tools.apply_patch.models` 配置。
@@ -425,19 +395,30 @@ impl Core {
     pub(super) fn builtin_tool_definitions(&self) -> IndexMap<String, ToolDefinition> {
         let planning = self.settings_manager.get_planning_settings();
         self.sync_read_only_shell(&planning.read_only_shell);
-        let apply_patch_settings = self.apply_patch_settings();
+        let apply_patch_settings = if self.remote_tools.is_some() {
+            ApplyPatchSettings::default()
+        } else {
+            self.apply_patch_settings()
+        };
         let model_id = self.current_model().map(|model| model.id);
         let expose_apply_patch =
             should_expose_apply_patch(model_id.as_deref(), &apply_patch_settings);
+        let options = self
+            .remote_tool_options()
+            .unwrap_or_else(|| self.builtin_tool_options(self.builtin_lsp_options()));
         let apply_patch_options = ApplyPatchToolOptions {
             read_state: Some(Arc::clone(&self.read_state)),
             execution_policy: Some(self.execution_policy()),
+            diagnostics_on_edit: options
+                .write
+                .as_ref()
+                .and_then(|write| write.diagnostics_on_edit.clone()),
             ..Default::default()
         }
         .with_settings(&apply_patch_settings);
         let definitions = create_all_tool_definitions_for_model(
             self.cwd.clone(),
-            Some(self.builtin_tool_options()),
+            Some(options),
             model_id.as_deref(),
             &apply_patch_settings,
             Some(apply_patch_options),
@@ -450,6 +431,13 @@ impl Core {
         };
         let mut definitions: IndexMap<_, _> = definitions
             .into_iter()
+            .filter(|(name, _)| {
+                self.remote_tools.is_none()
+                    || matches!(
+                        name.as_str(),
+                        "bash" | "read" | "write" | "edit" | "ls" | "find" | "grep"
+                    )
+            })
             .map(|(name, definition)| (name.as_str().to_string(), definition))
             .collect();
         if self.uses_default_tools
@@ -708,7 +696,7 @@ mod tests {
                 .await
                 .unwrap()
                 .session;
-                let options = session.core.builtin_tool_options();
+                let options = session.core.builtin_tool_options(None);
                 let filters = [
                     options.grep.unwrap().path_filter.unwrap(),
                     options.find.unwrap().path_filter.unwrap(),
@@ -773,6 +761,7 @@ mod tests {
             )]),
             ..Default::default()
         });
+        settings.set_project_trusted(true);
         tokio::task::LocalSet::new()
             .run_until(async {
                 let session = create_agent_session(CreateAgentSessionOptions {
@@ -788,12 +777,10 @@ mod tests {
                 .session;
 
                 session.set_permission_mode(PermissionMode::BypassPermissions);
-                let options = session.core.builtin_tool_options().bash.unwrap();
+                let options = session.core.builtin_tool_options(None).bash.unwrap();
                 assert!(options.login);
                 assert!(options.operations.is_some());
                 let provider = options.snapshot.unwrap();
-                assert!(!snapshots.exists());
-
                 let bash = session
                     .core
                     .get_callable_tools()
@@ -804,7 +791,7 @@ mod tests {
                     .execute
                     .execute(
                         "login-snapshot",
-                        serde_json::json!({"command": "shopt -q login_shell && echo LOGIN; type ll"}),
+                        serde_json::json!({"command": "shopt -q login_shell && echo LOGIN || echo NOLOGIN; type ll >/dev/null 2>&1 || echo NOALIAS"}),
                         None,
                         None,
                     )
@@ -813,12 +800,13 @@ mod tests {
                 let [UserContentBlock::Text(text)] = result.content.as_slice() else {
                     panic!("expected one text output");
                 };
-                assert!(text.text.contains("LOGIN"));
-                assert!(text.text.contains("ll is aliased"));
-                assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 1);
+                assert_eq!(text.text.trim(), "NOLOGIN\nNOALIAS");
+                let diagnostics = kiana_json::stringify(&result.details);
+                assert_eq!(diagnostics.matches("HOME comes from shell settings").count(), 2);
+                assert!(!snapshots.exists());
 
                 session.set_permission_mode(PermissionMode::ReadOnly);
-                let options = session.core.builtin_tool_options().bash.unwrap();
+                let options = session.core.builtin_tool_options(None).bash.unwrap();
                 assert!(options.sandbox.is_some());
                 assert!(options.operations.is_none());
                 assert!(Arc::ptr_eq(&provider, &options.snapshot.unwrap()));

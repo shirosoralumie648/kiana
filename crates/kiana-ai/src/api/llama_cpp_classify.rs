@@ -19,7 +19,7 @@
 //! 分布就是分类结果。这样不生成任何文本也能得到可比较的置信度。
 //!
 //! 本模块是 [`ProviderClassifier`] 的实现（入口 [`llama_cpp_classify_api`]），不是聊天用
-//! 的 `ProviderStreams`；`kiana-builtin-extensions` 的 llama provider 把它注册为分类器。
+//! 的 `ProviderStreams`；`kiana-extensions::builtins` 的 llama provider 把它注册为分类器。
 //!
 //! # 一次典型调用
 //!
@@ -133,7 +133,7 @@ pub struct LabeledQuestion {
 /// The server root: chat models use the OpenAI-compatible `/v1` URL as their base URL, while classifier models usually use the server root.
 ///
 /// chat 模型的 `base_url` 是 `<server>/v1`；classifier 模型（本模块 `classify` 处理的对象）
-/// 通常已经是服务器根——`kiana-builtin-extensions` 的 `to_kiana_classifier_model` 对非
+/// 通常已经是服务器根——`kiana-extensions::builtins` 的 `to_kiana_classifier_model` 对非
 /// decision 模型直接使用 `server_url`。`/tokenize`、`/apply-template`、`/completion` 挂在
 /// 服务器根路径，所以两种形式都要归一化：先去尾斜杠，若仍以 `/v1` 结尾再剥掉；不是以
 /// `/v1` 结尾的 URL 只去尾斜杠后原样返回。

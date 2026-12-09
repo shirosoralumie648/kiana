@@ -70,12 +70,22 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::background::background_schema;
 use super::integrations::{GitSettingsInput, IdeSettingsInput, ReviewSettingsInput, closed_object};
 use super::planning::{PlanningSettingsInput, planning_schema};
 use super::sandbox::SandboxSettings;
+use super::shell::shell_schema;
 use super::strict::{
     FieldSchema, SettingsRecord, checkpoint_retention_schema, credentials_schema, http_schema,
     validate_closed_schema, validate_known_schema,
+};
+
+mod memory;
+
+use memory::memory_schema;
+pub use memory::{
+    MemoryExtractionSettings, MemoryLimitsSettings, MemoryRecallSettings, MemoryScopesSettings,
+    MemorySettings, MemoryWritesSettings,
 };
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
@@ -878,6 +888,7 @@ settings_object! {
     /// 里，`SettingsManager::get_ui_locale` 会在 `ui.locale` 缺失时回退读取它。
     pub struct UiSettings {
         locale: String = "locale",
+        output_language: String = "outputLanguage",
         paste: PasteSettingsInput = "paste",
     }
 }
@@ -994,12 +1005,14 @@ pub struct AccessibilitySettings {
 }
 
 settings_object! {
-    /// `ThinkingBudgetsSettingsSchema`：四个思考级别各自的 token 预算。
+    /// `ThinkingBudgetsSettingsSchema`：六个思考级别各自的 token 预算。
     pub struct ThinkingBudgetsSettings {
         minimal: f64 = "minimal",
         low: f64 = "low",
         medium: f64 = "medium",
         high: f64 = "high",
+        xhigh: f64 = "xhigh",
+        max: f64 = "max",
     }
 }
 
@@ -1255,6 +1268,7 @@ impl FieldTypeSchema for ApplyPatchSetting {
 
 settings_object! {
     pub struct LspSettings {
+        diagnostics_on_edit: bool = "diagnosticsOnEdit",
         servers: IndexMap<String, Value> = "servers" => FieldSchema::record(FieldSchema::object_open([])),
     }
 }
@@ -1504,6 +1518,7 @@ settings_object! {
         terminal: TerminalSettings = "terminal",
         images: ImageSettings = "images",
         ui: UiSettings = "ui",
+        output_language: String = "output_language",
         notifications: NotificationsSettings = "notifications",
         enabled_models: Vec<String> = "enabledModels",
         default_tools: Vec<String> = "defaultTools",
@@ -1540,6 +1555,7 @@ settings_object! {
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
         sandbox: SandboxSettings = "sandbox",
+        memory: MemorySettings = "memory" => memory_schema(),
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
         fast_mode: bool = "fastMode",
         fast_mode_per_session_opt_in: bool = "fastModePerSessionOptIn",
@@ -1607,6 +1623,7 @@ settings_object! {
         terminal: TerminalSettings = "terminal",
         images: ImageSettings = "images",
         ui: UiSettings = "ui",
+        output_language: String = "output_language",
         notifications: NotificationsSettings = "notifications",
         enabled_models: Vec<String> = "enabledModels",
         default_tools: Vec<String> = "defaultTools",
@@ -1641,6 +1658,7 @@ settings_object! {
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
         sandbox: SandboxSettings = "sandbox",
+        memory: MemorySettings = "memory" => memory_schema(),
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
         fast_mode: bool = "fastMode",
         fast_mode_per_session_opt_in: bool = "fastModePerSessionOptIn",
@@ -1660,33 +1678,6 @@ settings_object! {
         terminal_title: TerminalTitleSettingsInput = "terminalTitle",
         accessibility: AccessibilitySettingsInput = "accessibility",
     }
-}
-
-fn shell_schema() -> FieldSchema {
-    FieldSchema::object_open([
-        ("path", FieldSchema::string()),
-        ("commandPrefix", FieldSchema::string()),
-        ("login", FieldSchema::boolean()),
-        ("persistCwd", FieldSchema::boolean()),
-        ("defaultTimeoutMs", FieldSchema::number()),
-        ("maxTimeoutMs", FieldSchema::number()),
-        ("maxOutputChars", FieldSchema::number()),
-        (
-            "snapshot",
-            FieldSchema::object_open([
-                ("enabled", FieldSchema::boolean()),
-                ("dir", FieldSchema::string()),
-                ("timeoutMs", FieldSchema::number()),
-            ]),
-        ),
-    ])
-}
-
-fn background_schema() -> FieldSchema {
-    FieldSchema::object_open([
-        ("maxConcurrency", FieldSchema::number()),
-        ("retentionMs", FieldSchema::number()),
-    ])
 }
 
 // ---------------------------------------------------------------------------

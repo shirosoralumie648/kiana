@@ -473,7 +473,7 @@ fn empty_session_dir_env_falls_back_to_the_settings_session_dir() {
         agent.join("settings.json"),
         format!(
             "{{\"sessionDir\":{}}}",
-            serde_json::to_string(&custom.to_string_lossy()).expect("json")
+            kiana_json::js_quote(&custom.to_string_lossy())
         ),
     )
     .expect("settings");

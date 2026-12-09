@@ -120,27 +120,6 @@
 (allow file-read*)
 (allow file-write*
   (require-all
-    (subpath "/private/tmp")
-    (require-not (literal "/private/tmp/ws with space/.git"))
-    (require-not (subpath "/private/tmp/ws with space/.git"))
-    (require-not (literal "/private/tmp/ws with space/.kiana"))
-    (require-not (subpath "/private/tmp/ws with space/.kiana"))
-    (require-not (literal "/private/tmp/ws\"quote/.git"))
-    (require-not (subpath "/private/tmp/ws\"quote/.git"))
-    (require-not (literal "/private/tmp/ws\"quote/.kiana"))
-    (require-not (subpath "/private/tmp/ws\"quote/.kiana"))
-    (require-not (literal "/private/tmp/ws(paren)/.git"))
-    (require-not (subpath "/private/tmp/ws(paren)/.git"))
-    (require-not (literal "/private/tmp/ws(paren)/.kiana"))
-    (require-not (subpath "/private/tmp/ws(paren)/.kiana"))
-    (require-not (literal "/private/tmp/ws\\back/.git"))
-    (require-not (subpath "/private/tmp/ws\\back/.git"))
-    (require-not (literal "/private/tmp/ws\\back/.kiana"))
-    (require-not (subpath "/private/tmp/ws\\back/.kiana"))
-  ))
-(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_0")) (vnode-type DIRECTORY)))
-(allow file-write*
-  (require-all
     (subpath "/private/tmp/ws with space")
     (require-not (literal "/private/tmp/ws with space/.git"))
     (require-not (subpath "/private/tmp/ws with space/.git"))
@@ -156,7 +135,7 @@
     (require-not (literal "/private/tmp/ws\"quote/.kiana"))
     (require-not (subpath "/private/tmp/ws\"quote/.kiana"))
   ))
-(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_2")) (vnode-type DIRECTORY)))
+(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_1")) (vnode-type DIRECTORY)))
 (allow file-write*
   (require-all
     (subpath "/private/tmp/ws(paren)")
@@ -165,7 +144,7 @@
     (require-not (literal "/private/tmp/ws(paren)/.kiana"))
     (require-not (subpath "/private/tmp/ws(paren)/.kiana"))
   ))
-(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_3")) (vnode-type DIRECTORY)))
+(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_2")) (vnode-type DIRECTORY)))
 (allow file-write*
   (require-all
     (subpath "/private/tmp/ws\\back")
@@ -174,9 +153,7 @@
     (require-not (literal "/private/tmp/ws\\back/.kiana"))
     (require-not (subpath "/private/tmp/ws\\back/.kiana"))
   ))
-(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_4")) (vnode-type DIRECTORY)))
-(allow file-write* (subpath "/private/var/tmp"))
-(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_5")) (vnode-type DIRECTORY)))
+(deny file-write-unlink (require-all (literal (param "WRITABLE_ROOT_3")) (vnode-type DIRECTORY)))
 
 ;; 来源: reference_project/codex/codex-rs/sandboxing/src/seatbelt_preferences_policy.sbpl (Apache-2.0)
 ; Preferences IPC can expose data outside the filesystem read roots.
@@ -354,7 +331,6 @@
 (allow file-read* (regex "^/dev/fd/(0|1|2)$"))
 (allow file-write* (regex "^/dev/fd/(1|2)$"))
 (allow file-read* file-write* (literal "/dev/null"))
-(allow file-read* file-write* (literal "/dev/tty"))
 (allow file-read-metadata (literal "/dev"))
 (allow file-read-metadata (regex "^/dev/.*$"))
 (allow file-read-metadata (literal "/dev/stdin"))
@@ -362,9 +338,6 @@
 (allow file-read-metadata (literal "/dev/stderr"))
 (allow file-read-metadata (regex "^/dev/tty[^/]*$"))
 (allow file-read-metadata (regex "^/dev/pty[^/]*$"))
-(allow file-read* file-write* (regex "^/dev/ttys[0-9]+$"))
-(allow file-read* file-write* (literal "/dev/ptmx"))
-(allow file-ioctl (regex "^/dev/ttys[0-9]+$"))
 
 ; Allow metadata traversal for firmlink parents.
 (allow file-read-metadata (literal "/System/Volumes") (vnode-type DIRECTORY))
@@ -378,5 +351,44 @@
 (allow file-read* (subpath "/Applications"))
 
 (deny mach-lookup (xpc-service-name-prefix ""))
+(deny file-read*
+  (require-all
+    (require-any (literal "/private/tmp") (subpath "/private/tmp"))
+    (require-not (require-any (literal "/private/tmp/ws with space") (subpath "/private/tmp/ws with space")))
+    (require-not (require-any (literal "/private/tmp/ws\"quote") (subpath "/private/tmp/ws\"quote")))
+    (require-not (require-any (literal "/private/tmp/ws(paren)") (subpath "/private/tmp/ws(paren)")))
+    (require-not (require-any (literal "/private/tmp/ws\\back") (subpath "/private/tmp/ws\\back")))
+  ))
+(deny file-write*
+  (require-all
+    (require-any (literal "/private/tmp") (subpath "/private/tmp"))
+    (require-not (require-any (literal "/private/tmp/ws with space") (subpath "/private/tmp/ws with space")))
+    (require-not (require-any (literal "/private/tmp/ws\"quote") (subpath "/private/tmp/ws\"quote")))
+    (require-not (require-any (literal "/private/tmp/ws(paren)") (subpath "/private/tmp/ws(paren)")))
+    (require-not (require-any (literal "/private/tmp/ws\\back") (subpath "/private/tmp/ws\\back")))
+  ))
+(deny network-outbound
+  (require-all
+    (require-any (remote unix-socket (literal "/private/tmp")) (remote unix-socket (subpath "/private/tmp")))
+    (require-not (require-any (remote unix-socket (literal "/private/tmp/ws with space")) (remote unix-socket (subpath "/private/tmp/ws with space"))))
+    (require-not (require-any (remote unix-socket (literal "/private/tmp/ws\"quote")) (remote unix-socket (subpath "/private/tmp/ws\"quote"))))
+    (require-not (require-any (remote unix-socket (literal "/private/tmp/ws(paren)")) (remote unix-socket (subpath "/private/tmp/ws(paren)"))))
+    (require-not (require-any (remote unix-socket (literal "/private/tmp/ws\\back")) (remote unix-socket (subpath "/private/tmp/ws\\back"))))
+  ))
+(deny file-read*
+  (require-all
+    (require-any (literal "/private/var/tmp") (subpath "/private/var/tmp"))
+  ))
+(deny file-write*
+  (require-all
+    (require-any (literal "/private/var/tmp") (subpath "/private/var/tmp"))
+  ))
+(deny network-outbound
+  (require-all
+    (require-any (remote unix-socket (literal "/private/var/tmp")) (remote unix-socket (subpath "/private/var/tmp")))
+  ))
+
+; deny unreadable paths
+; end unreadable paths
 (deny system-fcntl (fcntl-command 80 110))
 (deny file-ioctl (ioctl-command 2147578994))

@@ -1,15 +1,17 @@
-import { spawnSync } from "node:child_process";
-import { chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, existsSync, lchownSync, lstatSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createAgentDirectory, startCredentialBroker } from "./credential-broker.ts";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const variant = process.env.KIANA_EVAL_VARIANT;
 
-function parseId(name: string): number {
+function parseId(name: string, minimum = 1): number {
 	const value = Number(process.env[name]);
-	if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer.`);
+	if (!Number.isSafeInteger(value) || value < minimum) throw new Error(`${name} has an invalid user or group ID.`);
 	return value;
 }
 
@@ -67,7 +69,7 @@ function chownTree(path: string, uid: number, gid: number): void {
 	if (stats.isDirectory() && !stats.isSymbolicLink()) {
 		for (const entry of readdirSync(path)) chownTree(join(path, entry), uid, gid);
 	}
-	chownSync(path, uid, gid);
+	lchownSync(path, uid, gid);
 }
 
 function assertRootOnly(path: string): void {
@@ -104,18 +106,6 @@ if (codingAgentEntry !== "/repo/node_modules/@earendil-works/kiana-coding-agent/
 	throw new Error(`Eval does not resolve kiana-coding-agent from dist: ${codingAgentEntry}`);
 }
 
-const agentDir = "/tmp/kiana-eval-host-agent";
-mkdirSync(agentDir, { recursive: true });
-const authSource = "/run/kiana-eval-secrets/auth.json";
-if (existsSync(authSource)) copyFileSync(authSource, join(agentDir, "auth.json"));
-chownTree(agentDir, sandboxUid, sandboxGid);
-chownTree("/artifacts", sandboxUid, sandboxGid);
-process.env.HOME = "/tmp/kiana-eval-bootstrap";
-process.env.USERPROFILE = process.env.HOME;
-process.env.KIANA_CODING_AGENT_DIR = agentDir;
-process.env.KIANA_EVAL_CONTAINER = "1";
-process.umask(0o022);
-
 const require = createRequire(import.meta.url);
 const vitestCli = resolve(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
 const inputArgs = process.argv.slice(2);
@@ -141,12 +131,60 @@ const commandArgs = discover
 			"--reporter=json",
 			"--outputFile=/artifacts/vitest.json",
 		];
-const result = spawnSync(process.execPath, commandArgs, { cwd: packageRoot, stdio: "inherit", env: process.env });
-if (result.error) throw result.error;
+async function main(): Promise<number> {
+	const provider = process.env.KIANA_PROVIDER;
+	const modelId = process.env.KIANA_MODEL;
+	if (!provider || !modelId) throw new Error("Legacy evaluation requires a provider and model.");
+	let broker: Awaited<ReturnType<typeof startCredentialBroker>> | undefined;
+	try {
+		if (!discover) {
+			const { ModelRuntime } = await import("@earendil-works/kiana-coding-agent");
+			const catalog = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
+			const model = catalog.getModel(provider, modelId);
+			if (!model) throw new Error(`Legacy evaluation model not found: ${provider}/${modelId}`);
+			broker = await startCredentialBroker(model);
+		}
+		const agentDir = createAgentDirectory(sandboxUid, sandboxGid, provider, broker?.origin);
+		chownTree("/artifacts", sandboxUid, sandboxGid);
+		const env = {
+			...process.env,
+			HOME: "/tmp/kiana-eval-bootstrap",
+			USERPROFILE: "/tmp/kiana-eval-bootstrap",
+			KIANA_CODING_AGENT_DIR: agentDir,
+			KIANA_EVAL_CONTAINER: "1",
+		};
+		if (broker) Object.assign(env, legacyFetchEnvironment(broker));
+		process.umask(0o022);
+		// The retired harness starts with privilege to load the judges, then drops permanently.
+		const child = spawn(process.execPath, commandArgs, {
+			cwd: packageRoot,
+			stdio: ["ignore", "inherit", "inherit"],
+			env,
+		});
+		const [status] = await once(child, "close");
+		return status ?? 1;
+	} finally {
+		broker?.close();
+	}
+}
+
+function legacyFetchEnvironment(broker: { origin: string; route: string; upstream: string }) {
+	const directory = mkdtempSync("/tmp/kiana-eval-hook-");
+	const hook = join(directory, "legacy-fetch.ts");
+	writeFileSync(hook, readFileSync(new URL("./legacy-fetch.ts", import.meta.url)), { mode: 0o444, flag: "wx" });
+	chmodSync(directory, 0o755);
+	return {
+		NODE_OPTIONS: `--import=${hook}`,
+		KIANA_EVAL_LEGACY_UPSTREAM: broker.upstream,
+		KIANA_EVAL_LEGACY_BROKER: broker.origin + broker.route,
+	};
+}
+
+const status = await main();
 
 const artifactUid = process.env.KIANA_EVAL_ARTIFACT_UID;
 const artifactGid = process.env.KIANA_EVAL_ARTIFACT_GID;
 if (artifactUid !== undefined && artifactGid !== undefined) {
-	chownTree("/artifacts", parseId("KIANA_EVAL_ARTIFACT_UID"), parseId("KIANA_EVAL_ARTIFACT_GID"));
+	chownTree("/artifacts", parseId("KIANA_EVAL_ARTIFACT_UID", 0), parseId("KIANA_EVAL_ARTIFACT_GID", 0));
 }
-process.exit(result.status ?? 1);
+process.exit(status);

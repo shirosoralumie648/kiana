@@ -128,6 +128,7 @@ async fn save_record(
         created_at_ms: spec.created_at_ms,
         updated_at_ms: spec.updated_at_ms,
         pid: spec.pid,
+        process_start_token: None,
         work_backed: spec.work_backed,
         work_id: None,
         run_id: None,
@@ -364,7 +365,10 @@ async fn background_prune_rejects_external_paths_and_continues_after_errors() {
     };
 
     let report = fixture.manager.prune_expired(now, RETENTION).await.unwrap();
-    assert_eq!(report.removed, [interior.task_id.clone()]);
+    assert_eq!(
+        report.removed.as_slice(),
+        std::slice::from_ref(&interior.task_id)
+    );
     assert_eq!(report.removed_bytes, 6);
     assert!(report.missing.is_empty());
     assert_retained(&outside).await;

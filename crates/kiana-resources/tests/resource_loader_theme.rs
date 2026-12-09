@@ -1,8 +1,10 @@
 //! 移植 `packages/coding-agent/test/resource-loader-theme.test.ts`（3 个测试）。
 //!
-//! `setThemeJsonValidator(validateThemeJson)` 对应 `kiana_theme::set_theme_json_validator`；
+//! `setThemeJsonValidator(validateThemeJson)` 对应 `kiana_tui::theme::set_theme_json_validator`；
 //! 主题颜色模式从 `settingsManager.getTerminalCapabilityOverrides()` 叠加到
 //! `detectCapabilities(() => false)` 的结果上（固定为 false，保证结果与终端无关）。
+
+#![cfg(feature = "tui")]
 
 #[path = "resource_loader_support/mod.rs"]
 mod support;
@@ -11,7 +13,7 @@ use std::path::Path;
 
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::schema::{BooleanOrAuto, Settings, TerminalSettings};
-use kiana_theme::ThemeBg;
+use kiana_tui::theme::ThemeBg;
 use kiana_tui::{
     detect_capabilities, get_terminal_color_mode, reset_capabilities_cache,
     set_capability_overrides,
@@ -28,7 +30,7 @@ fn s(path: &Path) -> String {
 
 fn theme_json(name: &str) -> serde_json::Value {
     let mut theme: serde_json::Value =
-        serde_json::from_str(kiana_theme::DARK_JSON).expect("parse dark theme");
+        serde_json::from_str(kiana_tui::theme::DARK_JSON).expect("parse dark theme");
     theme["name"] = serde_json::Value::String(name.to_string());
     theme["colors"]["userMessageBg"] = serde_json::Value::String("#3c3544".to_string());
     theme
@@ -46,7 +48,7 @@ fn fixture() -> ThemeFixture {
     let theme_path = write_file(
         dirs.temp.path(),
         "capability-test.json",
-        &serde_json::to_string(&theme_json).expect("serialize theme"),
+        &kiana_json::stringify(&theme_json),
     );
     ThemeFixture {
         dirs,
@@ -188,7 +190,7 @@ async fn returns_to_automatic_detection_after_an_explicit_setting_is_removed() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn applies_strict_validation_on_initial_load_and_reload() {
-    kiana_theme::set_theme_json_validator(Box::new(kiana_theme::validate_theme_json));
+    kiana_tui::theme::set_theme_json_validator(Box::new(kiana_tui::theme::validate_theme_json));
 
     let fixture = fixture();
     let theme_path = fixture.theme_path.clone();
@@ -203,11 +205,7 @@ async fn applies_strict_validation_on_initial_load_and_reload() {
     });
 
     theme_json["unsupported"] = serde_json::Value::Bool(true);
-    std::fs::write(
-        &theme_path,
-        serde_json::to_string(&theme_json).expect("serialize"),
-    )
-    .expect("write theme");
+    std::fs::write(&theme_path, kiana_json::stringify(&theme_json)).expect("write theme");
     loader.reload(None).await.expect("reload");
     let initial_diagnostics = loader.get_themes().diagnostics;
     assert_eq!(initial_diagnostics.len(), 1);
@@ -220,7 +218,9 @@ async fn applies_strict_validation_on_initial_load_and_reload() {
         Some(s(&theme_path).as_str())
     );
     assert!(
-        initial_diagnostics[0].message.contains("/unsupported"),
+        initial_diagnostics[0]
+            .message
+            .contains("unsupported: unknown theme field."),
         "{}",
         initial_diagnostics[0].message
     );
@@ -229,11 +229,7 @@ async fn applies_strict_validation_on_initial_load_and_reload() {
         .as_object_mut()
         .expect("object")
         .remove("unsupported");
-    std::fs::write(
-        &theme_path,
-        serde_json::to_string(&theme_json).expect("serialize"),
-    )
-    .expect("write theme");
+    std::fs::write(&theme_path, kiana_json::stringify(&theme_json)).expect("write theme");
     loader.reload(None).await.expect("reload");
     assert_eq!(loader.get_themes().diagnostics, Vec::new());
     assert!(
@@ -245,15 +241,11 @@ async fn applies_strict_validation_on_initial_load_and_reload() {
     );
 
     theme_json["unsupported"] = serde_json::Value::Bool(true);
-    std::fs::write(
-        &theme_path,
-        serde_json::to_string(&theme_json).expect("serialize"),
-    )
-    .expect("write theme");
+    std::fs::write(&theme_path, kiana_json::stringify(&theme_json)).expect("write theme");
     loader.reload(None).await.expect("reload");
     assert_eq!(loader.get_themes().diagnostics, initial_diagnostics);
 
-    kiana_theme::clear_theme_json_validator();
+    kiana_tui::theme::clear_theme_json_validator();
 }
 
 #[test]
@@ -267,7 +259,7 @@ fn themes_load_in_node_readdir_name_order() {
         write_file(
             &themes_dir,
             &format!("{name}.json"),
-            &serde_json::to_string(&json).expect("serialize"),
+            &kiana_json::stringify(&json),
         );
     }
     let mut themes = Vec::new();

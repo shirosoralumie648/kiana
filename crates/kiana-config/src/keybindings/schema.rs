@@ -24,7 +24,7 @@
 //!
 //! 键位集合、顺序与描述全部来自父模块的 [`keybindings`]，按定义表渲染成 TypeBox 形态的 JSON。
 //! 当前仓库中的调用方只有本文件的单元测试与 `tests/keybindings_schema.rs`，后者用
-//! `tests/fixtures/keybindings_schema.json`（TS 生成）逐字节验证原有属性、描述和嵌套结构。
+//! `tests/fixtures/keybindings_schema.json` 固定了属性、描述和嵌套结构。
 //!
 //! ## 构建流程
 //!
@@ -52,7 +52,7 @@ use serde_json::{Map, Value};
 
 pub use super::key_id::{KEY_ID_SCHEMA, KEYBINDING_VALUE_SCHEMA};
 use super::key_id::{keybinding_value_schema, keybinding_value_schema_with_description};
-use super::keybindings;
+use super::{cockpit_keybindings, keybindings};
 
 /// `KeybindingsSchema` 的 JSON 值（TypeBox `Type.Object` 形态）。
 ///
@@ -78,6 +78,9 @@ pub fn keybindings_schema() -> Value {
             id.clone(),
             keybinding_value_schema_with_description(description),
         );
+    }
+    for binding in cockpit_keybindings() {
+        properties[binding.id]["default"] = Value::String(binding.default_chord.to_owned());
     }
 
     // 顶层键序 type → properties → additionalProperties 对应 JSON.stringify；

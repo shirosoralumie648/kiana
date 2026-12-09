@@ -1,11 +1,16 @@
 //! Converts the result shapes of the nine LSP tool operations into typed values.
 
+mod messages;
+mod symbol_position;
+pub(crate) use messages::operation_name;
+pub use symbol_position::resolve_symbol_position;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::LspError;
-
+/// Supported language-server operations with typed response normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LspOperation {
@@ -21,20 +26,6 @@ pub enum LspOperation {
 }
 
 impl LspOperation {
-    pub fn method(self) -> &'static str {
-        match self {
-            Self::GoToDefinition => "textDocument/definition",
-            Self::FindReferences => "textDocument/references",
-            Self::Hover => "textDocument/hover",
-            Self::DocumentSymbol => "textDocument/documentSymbol",
-            Self::WorkspaceSymbol => "workspace/symbol",
-            Self::GoToImplementation => "textDocument/implementation",
-            Self::PrepareCallHierarchy => "textDocument/prepareCallHierarchy",
-            Self::IncomingCalls => "callHierarchy/incomingCalls",
-            Self::OutgoingCalls => "callHierarchy/outgoingCalls",
-        }
-    }
-
     /// The document URI supplies the source for hierarchical document symbols.
     pub fn normalize(self, value: Value, document_uri: &str) -> Result<LspResponse, LspError> {
         self.decode(value, document_uri)
@@ -47,13 +38,7 @@ impl LspOperation {
     fn decode(self, value: Value, document_uri: &str) -> serde_json::Result<LspResponse> {
         Ok(match self {
             Self::GoToDefinition | Self::FindReferences | Self::GoToImplementation => {
-                let result: Option<OneOrMany<WireLocation>> = serde_json::from_value(value)?;
-                let locations = match result {
-                    None => Vec::new(),
-                    Some(OneOrMany::One(item)) => vec![item.into()],
-                    Some(OneOrMany::Many(items)) => items.into_iter().map(Into::into).collect(),
-                };
-                LspResponse::Locations(locations)
+                LspResponse::Locations(decode_locations(value)?)
             }
             Self::Hover => {
                 let hover: Option<WireHover> = serde_json::from_value(value)?;
@@ -73,6 +58,15 @@ impl LspOperation {
     }
 }
 
+pub(crate) fn decode_locations(value: Value) -> serde_json::Result<Vec<Location>> {
+    let result: Option<OneOrMany<WireLocation>> = serde_json::from_value(value)?;
+    Ok(match result {
+        None => Vec::new(),
+        Some(OneOrMany::One(item)) => vec![item.into()],
+        Some(OneOrMany::Many(items)) => items.into_iter().map(Into::into).collect(),
+    })
+}
+/// Normalized result of a supported language-server operation.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum LspResponse {
@@ -84,26 +78,26 @@ pub enum LspResponse {
     IncomingCalls(Vec<IncomingCall>),
     OutgoingCalls(Vec<OutgoingCall>),
 }
-
 /// LSP coordinates stay zero-based and use the server's character encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub line: u32,
     pub character: u32,
 }
-
+/// A start-inclusive, end-exclusive LSP span measured in UTF-16 code units within each line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Range {
     pub start: Position,
     pub end: Position,
 }
-
+/// A document URI and the source range it identifies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
     pub uri: String,
     pub range: Range,
 }
 
+/// Hover content together with the optional source range to highlight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hover {
     pub contents: Vec<HoverContent>,
@@ -111,6 +105,7 @@ pub struct Hover {
     pub range: Option<Range>,
 }
 
+/// Text forms used for language-server hover content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum HoverContent {
@@ -119,6 +114,7 @@ pub enum HoverContent {
     Code { language: String, value: String },
 }
 
+/// A symbol declared in a document, with selection and enclosing ranges and optional children.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentSymbol {
@@ -138,6 +134,7 @@ pub struct DocumentSymbol {
     pub children: Vec<Self>,
 }
 
+/// A symbol result with metadata and a location payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolInformation<L = SymbolLocation> {
@@ -158,6 +155,7 @@ pub struct SymbolInformation<L = SymbolLocation> {
     pub data: Option<Value>,
 }
 
+/// The document URI and optional range returned for a symbol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolLocation {
     pub uri: String,
@@ -186,6 +184,7 @@ pub struct CallHierarchyItem {
     pub data: Option<Value>,
 }
 
+/// A caller and its source ranges for one incoming call hierarchy edge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncomingCall {
@@ -193,6 +192,7 @@ pub struct IncomingCall {
     pub from_ranges: Vec<Range>,
 }
 
+/// A callee and the source ranges of calls to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingCall {

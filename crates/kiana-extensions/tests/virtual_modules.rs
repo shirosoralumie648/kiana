@@ -1433,10 +1433,9 @@ fn js_overflow_and_diagnostic_helpers_match_the_typescript_reference() {
                 attribution: [
                     ai.getAttributionHeaders({ provider: "openrouter", baseUrl: "x" }, { attribution: { name: "kiana", url: "https://kiana.dev", categories: ["cli-agent"] } }),
                     ai.getAttributionHeaders({ provider: "nvidia", baseUrl: "x" }, { attribution: { name: "kiana", url: "u" } }),
-                    ai.getAttributionHeaders({ provider: "opencode", baseUrl: "x" }, { attribution: { name: "kiana", url: "u" } }),
-                    ai.getAttributionHeaders({ provider: "other", baseUrl: "https://opencode.ai/v1" }, { attribution: { name: "kiana", url: "u" } }),
+                    ai.getAttributionHeaders({ provider: "other", baseUrl: "https://example.test/v1" }, { attribution: { name: "kiana", url: "u" } }),
                 ],
-                opencode: [ai.getOpenCodeSessionHeaders({ provider: "opencode", baseUrl: "x" }, "sid") ?? null, ai.getOpenCodeSessionHeaders({ provider: "openai", baseUrl: "x" }, "sid") ?? null],
+                opencode: [ai.getOpenCodeSessionHeaders({ provider: "other", baseUrl: "x" }, "sid") ?? null, ai.getOpenCodeSessionHeaders({ provider: "openai", baseUrl: "x" }, "sid") ?? null],
             };
         })()"#,
     );
@@ -1567,10 +1566,20 @@ fn tool_factories_return_the_typescript_agent_tool_shape() {
             "outputSchema",
             "constrainedSampling",
             "prepareArguments",
-            "executionMode",
         ] {
             assert_eq!(actual_tool[field], expected_tool[field], "{family}.{field}");
         }
+        // W17-S2 explicitly schedules the built-in read-only tools in parallel.
+        let execution_mode = match family {
+            "read" | "find" | "grep" | "ls" => "parallel",
+            _ => expected_tool["executionMode"]
+                .as_str()
+                .expect("fixture mode"),
+        };
+        assert_eq!(
+            actual_tool["executionMode"], execution_mode,
+            "{family}.executionMode"
+        );
     }
     // TS `createBashTool` 在 wrapToolDefinition 之后 Object.assign 了 prompt 元数据。
     assert_eq!(

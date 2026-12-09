@@ -186,15 +186,34 @@ async fn landlock_blocks_tcp_connect_when_network_is_disabled() {
         return;
     };
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
-    let port = listener.local_addr().expect("local addr").port();
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => Some(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("host forbids creating a TCP listener: {error}");
+            None
+        }
+        Err(error) => panic!("bind listener: {error}"),
+    };
+    let port = listener.as_ref().map_or(9, |listener| {
+        listener.local_addr().expect("local addr").port()
+    });
     let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
-    let output = run_program(&manager, "/bin/bash", &script, workspace.path(), Vec::new()).await;
+    let output = run_program(
+        &manager,
+        "/bin/bash",
+        &script,
+        workspace.path(),
+        vec![("LC_ALL", "C".into())],
+    )
+    .await;
     assert!(
         !output.status.success(),
         "Landlock 应拒绝 TCP connect；stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if listener.is_none() {
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"));
+    }
 }
 
 #[tokio::test]
@@ -278,4 +297,38 @@ fn auto_detection_picks_a_backend_when_available() {
         manager.sandbox_type().is_sandboxed(),
         "available manager should report a sandboxed backend"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn landlock_relay_child_has_no_status_writer() {
+    let workspace = tempdir("kiana-relay-status-");
+    let policy = SandboxPolicy::workspace_write(workspace.path()).with_network_access(true);
+    let Ok(manager) =
+        SandboxManager::with_type(SandboxType::LinuxLandlock, policy, workspace.path())
+    else {
+        return;
+    };
+    let args = ["-c".into(), "! ( : >&3 ) 2>/dev/null".into()];
+    let mut child = manager
+        .spawn_relayed(
+            "/bin/sh",
+            &args,
+            &SpawnOptions {
+                cwd: Some(workspace.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.child_mut().wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(
+        child.outcome(),
+        kiana_sandbox::ExecutionStatus::ConfirmedExit { code: 0, .. }
+    ));
 }

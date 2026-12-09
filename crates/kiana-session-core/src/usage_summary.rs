@@ -6,6 +6,7 @@ use crate::cache_stats::{ModelPriceSource, compute_cache_waste};
 use crate::cost_summary::{ModelCostEntry, model_cost_entries, session_usage_totals, total_tokens};
 use crate::session_manager::SessionEntry;
 
+/// Token and usage totals accumulated from persisted session entries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSummary {
@@ -21,6 +22,7 @@ pub struct UsageSummary {
 }
 
 impl UsageSummary {
+    /// Aggregates usage for the supplied session entries and scope.
     pub fn from_entries(
         entries: &[SessionEntry],
         prices: &dyn ModelPriceSource,
@@ -40,6 +42,7 @@ impl UsageSummary {
         }
     }
 
+    /// Serializes the usage summary using the shared JSON formatter.
     pub fn to_json_string(&self) -> String {
         kiana_json::js_object::stringify(
             &serde_json::to_value(self).expect("usage summary contains only JSON values"),

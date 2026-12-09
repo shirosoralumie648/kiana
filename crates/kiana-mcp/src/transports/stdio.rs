@@ -7,35 +7,31 @@
 //!
 //! 每条消息是 `JSON.stringify(message) + "\n"`（紧凑、无 CR）。读取侧按 `0x0A` 切行：
 //! 剥**一个**尾随 `\r`、`trim()` 后为空的行走跳过、超过 `maxMessageBytes` 的行发
-//! `` `MCP stdio message exceeds ${max} bytes` `` 并继续（未换行的缓冲超限则清空缓冲并报错）。
+//! `` `MCP stdio message exceeds ${max} bytes` ``，丢弃该行直至换行后再读下一行。
 //! 子进程 `close` 时若缓冲里还有非空白内容，发
 //! `MCP stdio server closed with an incomplete JSON-RPC message` 后再 `emitClose()`。
 //! `JSON.parse` 或 `parseJsonRpcMessage` 失败只发 error，传输保持打开（§15.4）。
 //!
 //! # stderr（§15.5）
 //!
-//! 尾部缓冲保留**最后** `maxStderrBytes`（默认 64 KiB）字节，`stderr()` 用 UTF-8 lossy 解码
-//! （截断处可能产生 U+FFFD，与 Node 的 `Buffer.toString("utf8")` 等价）；`on_stderr` 收到的是
-//! **每个原始 chunk** 的解码，不是缓冲。
+//! 尾部缓冲按 UTF-8 字符边界保留最近的日志，默认最多 64 KiB。`on_stderr` 接收新解码的文本，
+//! 跨读取边界的字符会在读完后一起交给回调。进程退出后可通过传输诊断读取退出码、信号与日志尾部。
 //!
 //! # 关闭阶梯（§15.3 / §20.1）
 //!
 //! `stdin.end()` → `min(500, close_timeout_ms)` 后向**进程组**发 SIGTERM →
-//! `close_timeout_ms` 后再发 SIGKILL → 子进程 `close` 后再次向进程组发 SIGTERM
-//! （回收忽略 stdin EOF 的孙进程）。`close()` 时子进程**已退出**（`wait()` 已返回、`close`
-//! 事件尚未派发）只 `end()` stdin 且**不**发 close；子进程已关闭或从未启动时才 `emitClose()`。
+//! `close_timeout_ms` 后再发 SIGKILL。直接子进程退出后继续保留进程组，关闭事件处理完毕时
+//! 再发 SIGKILL 收尾。等待输出管道结束及最后等待关闭事件各有 3 秒上限。
 //!
-//! # spawn 的失败分类（逐字复刻 Node）
+//! # 子进程启动失败分类
 //!
 //! `crossSpawn` 的失败分三层，各有不同的可观察行为：
 //!
-//! 1. **JS 层的参数校验**（`normalizeSpawnArguments`）：空 `command`、`args`/`command`/`cwd`/
-//!    `env` 里的 NUL → `TypeError`（`code = ERR_INVALID_ARG_VALUE`，消息里带 `util.inspect`
-//!    渲染的值）。没有 child、**没有** error/close 事件；`started` 仍是 true。
-//! 2. **异步 spawn 错误**（`ENOENT`/`EACCES`/`EAGAIN`/`EMFILE`/`ENFILE`）：`` `spawn <file> <CODE>` ``
-//!    （带文件名），随后照常触发 close（因此会 emitClose 一次）。
-//! 3. **同步抛出的 errno**（`E2BIG`、`ENAMETOOLONG`、`ENOTDIR`、`ELOOP` …）：`` `spawn <CODE>` ``
-//!    （**不带**文件名），没有 child、没有 close 事件。
+//! 1. **参数校验**：空 `command` 或配置中含 NUL → `TypeError`（`code = ERR_INVALID_ARG_VALUE`）。
+//!    消息指出问题字段和修复方法。没有 child、**没有** error/close 事件；`started` 仍是 true。
+//! 2. **异步启动错误**（`ENOENT`/`EACCES`/`EAGAIN`/`EMFILE`/`ENFILE`）：返回错误后触发一次 close。
+//! 3. **同步启动错误**（`E2BIG`、`ENAMETOOLONG`、`ENOTDIR`、`ELOOP` 等）：返回错误，没有 child，
+//!    也没有后续 close 事件。
 //!
 //! 错误 `name` 都是 `Error`，`code` 是 libuv 的 `Exxx` 名。`ENOEXEC` 由 libuv 换成
 //! `/bin/sh <file> <args...>` 重试，Rust 侧显式补上这个回退。
@@ -43,7 +39,7 @@
 //! # 与 TS 的实现差异（全部是被迫或已文档化的）
 //!
 //! 1. **进程组**：Unix 用 `pre_exec(setsid)` 建独立会话/进程组（与 Node `detached: true` 相同），
-//!    用 `libc::killpg` 杀组；失败回退 `libc::kill(pid, signal)`（TS 回退 `child.kill(signal)`）。
+//!    用 `libc::killpg` 向该进程组发信号。
 //! 2. **退出钩子**：TS 用 `process.once("exit")`；Rust 用 `Once` + `libc::atexit` 注册的 C 函数，
 //!    对注册表里每个存活进程组尝试 SIGTERM。宿主被 SIGKILL 时同样没有清理（Node 也一样）。
 //!    `atexit` 在进程正常退出时运行；注册表锁被 poison（持锁线程 panic）时钩子会跳过清理；
@@ -57,28 +53,22 @@
 //!    子进程；Rust 的 `StdioTransportOptions` 按值持有 `IndexMap`，[`StdioTransport::new`] 会
 //!    克隆它（与 `args` 一样），因此构造后的修改不会生效。这是所有权模型的必然差异
 //!    （要在 Rust 里别名就得引入 `Arc<Mutex<..>>`，会改变公开字段类型，§4.9 冻结）。
-//! 4. **spawn 失败的错误文本**：见上；`io::Error` 的 errno 由 `node_errno_code` 映射成 Node 的
-//!    `Exxx`，表外的罕见 errno 是 `UNKNOWN`（Node 对未映射 errno 同样给出 `UNKNOWN`）。
+//! 4. **启动错误码**：保留 `Exxx`，表外的 errno 是 `UNKNOWN`。
 //! 5. **stdin 写错误**：Node 的 `EPIPE` 错误同时经 `stdin.on("error")` 发 error 并 reject `send`，
 //!    流随后 `destroy()`；之后的 `send()` 抛 `McpConnectionClosedError` 且不再发 error 事件。
-//!    Rust 同样三件事都做（错误文本 `write EPIPE`）。写路径按 Node 的 `Writable` 语义分成两条：
+//!    写路径按 `Writable` 的语义分成两条：
 //!    流空闲时**同步** `write(2)`（成功立刻返回；`EPIPE` 当场 destroy，因此同一批并发 `send()`
-//!    里只有第一个报 `write EPIPE`，其余抛 closed）；管道写满时进入内部缓冲，断流后缓冲里的
+//!    里只有第一个报 `EPIPE`，其余抛 closed）；管道写满时进入内部缓冲，断流后缓冲里的
 //!    写入**全部**以同一个错误失败，而流只发**一个** error 事件。
-//! 6. **UTF-16 截断**：`ERR_INVALID_ARG_VALUE` 的消息按 Node 的 `inspected.length > 128` /
-//!    `slice(0, 128)` 截断，计数单位是 **UTF-16 码元**（emoji 算 2 个），切点落在代理对中间时
-//!    Node 留下孤立代理项；Rust 的 `String` 无法表示它，写成 U+FFFD（见 `truncate_utf16`）。
+//! 6. **参数错误诊断**：报告配置字段，以免在错误消息中输出可能含凭据的实参或环境变量值。
 //! 7. **监听器异常**：TS 里 error listener 再抛会冲出 `handleStdout` 进入 Node 的 data 回调
 //!    （未捕获异常）；Rust 的读取任务没有调用方，只能丢弃（§30.4 已记录该差异）。
 //! 8. **非 Unix**：没有进程组；关闭阶梯用 `taskkill /pid <pid> /T /F`（与 TS 的 win32 分支一致）。
 //!    Windows 分支未经本机（linux）验证，属"编译通过、行为按 TS 分支复刻"的占位实现。
-//! 9. **stderr 分块**：读缓冲是 64 KiB（libuv 的 `data` chunk 上限），因此 `on_stderr` 的分块
-//!    边界与 Node 相同；单个 chunk 内的 lossy 解码与 `Buffer.toString("utf8")` 一致（跨块的半个
-//!    多字节字符同样变成 U+FFFD）。
-//! 10. **setTimeout 钳位**：> 2^31-1 的 `closeTimeoutMs` 与 0 都按 1 ms 生效（Node 的
-//!     `TimeoutOverflowWarning` 路径），见 `node_timer_delay`。钳位后 SIGKILL 定时器可能**早于**
-//!     SIGTERM 定时器到期；Node 的定时器按到期时间触发，因此关闭阶梯也按"两个截止时间里较早的
-//!     一个"等待，而不是固定先等 SIGTERM。
+//! 9. **stderr 分块**：读缓冲是 64 KiB。解码跨读取边界的多字节字符，遇到实际无效的 UTF-8
+//!    字节时使用替换字符。
+//! 10. **定时器上限**：关闭截止时间最长为 `crate::MAX_TIMER_DELAY_MS` 毫秒，至少为 1 ms。
+//!     到达截止时间时依次发送 SIGTERM 和 SIGKILL。
 //! 11. **并发 start/close**：TS 的 `start()` 在第一个 await 之前就发布 `this.child`，因此
 //!     `close()` 总能看见它。Rust 用"同一把锁内完成 spawn 与发布"复刻（见
 //!     `start_impl`），否则会出现 close 先返回、子进程被泄漏的竞态。
@@ -86,13 +76,13 @@
 //! # 职责与调用方
 //!
 //! 本文件把子进程的 stdin/stdout 接入统一的 [`McpTransport`] 抽象：上层（`client.rs` 的
-//! `McpClient`、`kiana-builtin-extensions` 的 MCP runtime）只看到"发 Value、收 Value、关连接"，
+//! `McpClient`、`kiana-extensions::builtins` 的 MCP runtime）只看到"发 Value、收 Value、关连接"，
 //! 不需要区分本地进程与 HTTP。边界是**进程生命周期 + 按行分帧**：JSON 语法校验由
 //! `kiana_json::js_parse` 负责，JSON-RPC 形状校验由 `parse_json_rpc_message_value` 负责，
 //! 本文件只把它们的 `Result` 转成 message / error 事件。请求与响应的配对、超时和取消由
 //! `client.rs` 的 pending 表负责；本传输只按消息到达的顺序派发，不保存任何请求状态。
 //!
-//! `kiana-builtin-extensions` 会直接构造 `StdioTransport` 并在创建时登记，以便连接关闭后取
+//! `kiana-extensions::builtins` 会直接构造 `StdioTransport` 并在创建时登记，以便连接关闭后取
 //! `stderr()` 拼错误提示（TS 用 `instanceof StdioTransport`；Rust 的 trait object 不能
 //! 向下转型，所以只能另存一份 `Arc`）。crate 根只再导出 `StdioTransport` 与
 //! `StdioTransportOptions`（见 `index.rs`）；`StdioStderrMode`、`StdioStderrListener` 等
@@ -107,8 +97,7 @@
 //! - `StdinPipe` 复刻 Node `Writable` 的两条写路径：流空闲时同步 `write(2)`，流忙或写满时
 //!   进入 FIFO 缓冲，由唯一的 `run_stdin_writer` 任务串行冲刷。
 //! - `start` 最多派生四个任务：stdout 读取、stderr 读取、stdin 写入、`child.wait()`。
-//!   两个读任务在 EOF/读错误后把各自的 `watch` 电平置 true；`wait` 任务要等两个读任务都
-//!   结束后才调用 `handle_child_close`，因此 stdout 的残余字节总在 `emitClose` 之前处理。
+//!   `wait` 任务在直接子进程退出后有界等待两个读任务结束，再处理关闭事件。
 //!
 //! # 一次完整生命周期
 //!
@@ -116,18 +105,15 @@
 //! 2. `start`：校验参数 → spawn → 发布 pid 与 stdin 写入口（同一互斥区）→ 启动后台任务。
 //! 3. 运行中：stdout 的行变成消息/错误事件；stderr 只保留尾部；`send` 把序列化后的行写进
 //!    stdin，进入内部缓冲时等待写任务真正写入。
-//! 4. 子进程退出：`child.wait()` 返回 → `handle_child_exit`（stdin 立即不可写、注销进程组）
-//!    → stdout/stderr 读到 EOF → `handle_child_close`（残留缓冲报错、`emitClose`、置位
-//!    `child_closed`）。
-//! 5. `close`：见上面的"关闭阶梯"，幂等；它在某些状态下**不**立刻 `emitClose`（子进程已
-//!    退出但 close 事件未到、或 spawn 失败且 close 事件在途），close 事件由后台任务补发
-//!    （正常路径是第 4 步的 wait 任务；spawn 失败时是 `start_impl` 单独派生的那个任务）。
+//! 4. 子进程退出：`child.wait()` 返回 → stdin 关闭 → 等待 stdout/stderr（最多 3 秒）
+//!    → `handle_child_close`（残留缓冲报错、`emitClose`）→ 清理并注销进程组。
+//! 5. `close`：见上面的关闭阶梯。spawn 异步失败时，关闭事件仍由后台任务发出。
 //!
 //! # 阅读顺序
 //!
-//! `node_timer_delay` → `computed_env`/`configure_command`/`spawn_child`（怎么起进程）→
+//! `computed_env`/`configure_command`/`spawn_child`（怎么起进程）→
 //! `StdinPipe`/`try_inline_write`/`run_stdin_writer`（怎么写）→
-//! `Inner::handle_stdout`/`handle_stderr`/`handle_child_exit`/`handle_child_close`
+//! `Inner::handle_stdout`/`handle_stderr`/`handle_child_close`
 //! （怎么读与收尾）→ `StdioTransport::start_impl`/`send_impl`/`close_impl`（三个对外入口）。
 
 use std::collections::VecDeque;
@@ -136,7 +122,7 @@ use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
@@ -148,15 +134,20 @@ use kiana_sandbox::{
 use serde_json::Value;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+mod diagnostics;
+mod process;
 
 use crate::auth_provider::McpTransportError;
 use crate::jsonrpc::{McpError, parse_json_rpc_message_value};
 use crate::transports::{
     McpTransport, McpTransportCloseListener, McpTransportErrorListener,
-    McpTransportMessageListener, McpTransportSendOptions, Subscription, TransportEvents,
+    McpTransportMessageListener, McpTransportSendOptions, Subscription, TransportDiagnostics,
+    TransportEvents,
 };
 
 /// `DEFAULT_MAX_STDERR_BYTES = 64 * 1024`（§15）。
@@ -201,125 +192,8 @@ const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000;
 /// `STDIN_CLOSE_GRACE_MS = 500`：关掉 stdin 后给服务器自己退出的时间（§15）。
 const STDIN_CLOSE_GRACE_MS: u64 = 500;
 
-/// `setTimeout(delay)` 的实际延迟（Node/libuv 的钳位规则）。
-///
-/// `2^31-1` 是 libuv 定时器能接受的最大值；更大的值触发 `TimeoutOverflowWarning` 并在 1 ms
-/// 后触发（Node 把 `delay > 2^31-1 || delay < 1` 统一改成 1）。见 §30.25 第 4 条。
-const NODE_MAX_TIMER_MS: u64 = 2_147_483_647;
-
-/// 把毫秒延迟换算成 `setTimeout` 实际使用的值。
-///
-/// Node 的 `setTimeout` 对 `!(delay >= 1 && delay <= 2^31-1)` 一律改成 1 ms（含 `0`、`NaN`
-/// 与超上限）。
-fn node_timer_delay(delay_ms: u64) -> u64 {
-    if (1..=NODE_MAX_TIMER_MS).contains(&delay_ms) {
-        delay_ms
-    } else {
-        1
-    }
-}
-
 /// `USE_PROCESS_GROUPS = process.platform !== "win32"`。
 const USE_PROCESS_GROUPS: bool = cfg!(unix);
-
-// ---------------------------------------------------------------------------
-// 存活进程组注册表 + 退出钩子（§15.3）
-// ---------------------------------------------------------------------------
-
-/// 存活进程组 pid 的全局注册表；`OnceLock` 让 `atexit` 钩子也能访问它。
-#[cfg(unix)]
-fn live_process_groups() -> &'static Mutex<std::collections::HashSet<i32>> {
-    static LIVE: OnceLock<Mutex<std::collections::HashSet<i32>>> = OnceLock::new();
-    LIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
-
-/// `process.once("exit")` 的等价物：正常退出时对每个存活进程组发 SIGTERM。
-#[cfg(unix)]
-extern "C" fn kill_live_process_groups_at_exit() {
-    // 先把注册表复制出来再解锁：随后逐个进程组发信号时不再持有互斥锁。
-    let Some(groups) = live_process_groups()
-        .lock()
-        .ok()
-        .map(|groups| groups.clone())
-    else {
-        return;
-    };
-    for pid in groups {
-        // SAFETY: `killpg` 只读内核状态；错误一律忽略（与 TS 的 `try { process.kill(-pid) } catch {}` 一致）。
-        unsafe {
-            libc::killpg(pid, libc::SIGTERM);
-        }
-    }
-}
-
-/// `installExitHook()`：只安装一次。
-#[cfg(unix)]
-fn install_exit_hook() {
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        // SAFETY: `atexit` 注册一个只做 `killpg` 的 C 函数；`kill_live_process_groups_at_exit`
-        // 不 panic、不做 I/O。注册失败（内存不足）时静默放弃，与 Node 无 exit 钩子的情形等价。
-        unsafe {
-            libc::atexit(kill_live_process_groups_at_exit);
-        }
-    });
-}
-
-/// 把 pid 加入 `liveProcessGroups`。
-#[cfg(unix)]
-fn register_process_group(pid: u32) {
-    install_exit_hook();
-    if let Ok(mut groups) = live_process_groups().lock() {
-        groups.insert(pid as i32);
-    }
-}
-
-/// `child.once("exit", () => liveProcessGroups.delete(pid))`。
-#[cfg(unix)]
-fn unregister_process_group(pid: u32) {
-    if let Ok(mut groups) = live_process_groups().lock() {
-        groups.remove(&(pid as i32));
-    }
-}
-
-/// `killProcessTree(child, signal)`（§15.3）。
-///
-/// Unix：负 pid（整个进程组）发信号；组不在（ESRCH）时回退直接子进程。错误一律吞掉，
-/// 与 TS 的 `try/catch {}` / `child.kill(signal)` 一致。
-#[cfg(unix)]
-fn kill_process_tree(pid: u32, signal: i32) {
-    if USE_PROCESS_GROUPS && unsafe { libc::killpg(pid as i32, signal) } == 0 {
-        return;
-    }
-    unsafe {
-        libc::kill(pid as i32, signal);
-    }
-}
-
-/// `killProcessTree` 的 win32 分支：`taskkill /pid <pid> /T /F`（信号只有一种，忽略 `signal`）。
-#[cfg(not(unix))]
-fn kill_process_tree(pid: u32, _signal: i32) {
-    use std::process::{Command as StdCommand, Stdio};
-    let _ = StdCommand::new("taskkill")
-        .arg("/pid")
-        .arg(pid.to_string())
-        .args(["/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
-/// SIGTERM 的编号（TS 传的是信号名；Rust 传编号）。
-#[cfg(unix)]
-const SIGTERM: i32 = libc::SIGTERM;
-/// SIGKILL 的编号。
-#[cfg(unix)]
-const SIGKILL: i32 = libc::SIGKILL;
-#[cfg(not(unix))]
-const SIGTERM: i32 = 15;
-#[cfg(not(unix))]
-const SIGKILL: i32 = 9;
 
 // ---------------------------------------------------------------------------
 // 选项
@@ -327,8 +201,8 @@ const SIGKILL: i32 = 9;
 
 /// `onStderr?: (chunk: string) => void`。
 ///
-/// 每个从管道读到的原始 chunk 调用一次（不是尾部缓冲的内容）；回调在 stderr 读取任务里
-/// 同步执行，阻塞会推迟后续 chunk 的读取。`stderr = "inherit"` 时没有管道，回调不会被调用。
+/// 每次读取时交付新解码的文本，暂存跨读取边界的字符。回调在 stderr 读取任务里同步执行，
+/// 阻塞会推迟后续读取。`stderr = "inherit"` 时没有管道。
 pub type StdioStderrListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// `stderr: "pipe" | "inherit"`。
@@ -337,7 +211,7 @@ pub type StdioStderrListener = Arc<dyn Fn(&str) + Send + Sync>;
 /// （`stderr === "inherit" ? "inherit" : "pipe"`）；Rust 用枚举把这一点收窄成两个合法值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StdioStderrMode {
-    /// `"pipe"`（默认）：捕获 stderr 并保留尾部；每个原始 chunk 解码后也交给 `on_stderr`。
+    /// `"pipe"`（默认）：捕获 stderr 并保留尾部，将新解码的文本交给 `on_stderr`。
     #[default]
     Pipe,
     /// `"inherit"`：直接继承父进程的 stderr（不捕获、没有 `stderr()` 内容）。
@@ -391,8 +265,7 @@ pub struct StdioTransportOptions {
     pub max_stderr_bytes: Option<usize>,
     /// SIGTERM 之后等待子进程退出的时间（默认 2000 ms）。
     ///
-    /// 参与定时器计算时按 `setTimeout` 的钳位规则处理（见 `node_timer_delay` 与模块文档
-    /// "与 TS 的实现差异"第 10 条）；超过 `2^31-1` 的值会让 SIGKILL 定时器早于 SIGTERM 到期。
+    /// 自关闭 stdin 起算，SIGKILL 的总等待时间最多为 `2_147_483_647` ms（含 SIGTERM 前的等待）。
     pub close_timeout_ms: Option<u64>,
     /// stdio 子进程的沙箱。`None` 时保持原有行为（直接 spawn，不隔离）。
     ///
@@ -450,7 +323,7 @@ impl std::fmt::Debug for StdioTransportOptions {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("cwd", &self.cwd)
-            .field("env", &self.env)
+            .field("env_count", &self.env.as_ref().map(IndexMap::len))
             .field("settings_env_count", &self.settings_env.len())
             .field("inherit_env", &self.inherit_env)
             .field("env_policy", &self.env_policy)
@@ -747,176 +620,97 @@ fn error_code(error: &io::Error) -> &'static str {
     io_error_code(error)
 }
 
-/// `` `write ${code}` ``（`ErrnoException(err, "write")`）。
 fn write_error(error: &io::Error) -> McpTransportError {
     let code = error_code(error);
-    McpTransportError::with_code(format!("write {code}"), code)
+    let reason = if code == "EPIPE" {
+        "The local MCP server closed its input."
+    } else {
+        "Writing to the local MCP server failed."
+    };
+    McpTransportError::with_code(
+        format!(
+            "{reason} Kiana could not send a request over stdio. Check the server logs and reconnect."
+        ),
+        code,
+    )
 }
 
-/// Node `child_process.spawn` 的失败错误（`ErrnoException`），返回 `(error, emits_close)`。
-///
-/// Node 把 errno 分成两类（`ChildProcess.prototype.spawn` + `onexit`）：
-/// - **异步**（`EACCES` / `EAGAIN` / `EMFILE` / `ENFILE` / `ENOENT`）：`spawn()` 返回 child，
-///   下一个 tick 触发 `error`（`` `spawn ${file} ${code}` ``、`errno` 为负、`path` 为文件名），
-///   随后 `exit`/`close` 事件照常触发（`exitCode = -errno`）。
-/// - **同步抛出**（其余 errno，如 `E2BIG`、`ENAMETOOLONG`、`ENOTDIR`、`ELOOP`）：
-///   `` `spawn ${code}` ``（**不带**文件名），没有 child、没有后续 `close` 事件。
+/// 返回启动错误，并标明对应的失败类型是否仍需触发关闭事件。
 fn spawn_error(command: &str, error: &io::Error) -> (McpTransportError, bool) {
     let code = error_code(error);
     let emitted = matches!(code, "ENOENT" | "EACCES" | "EAGAIN" | "EMFILE" | "ENFILE");
-    let message = if emitted {
-        format!("spawn {command} {code}")
-    } else {
-        format!("spawn {code}")
+    let (reason, action) = match code {
+        "ENOENT" => (
+            "The executable or a required path could not be found.",
+            "Install the executable, add it to PATH or use its absolute path, and verify the working directory.",
+        ),
+        "EACCES" | "EPERM" => (
+            "Permission to launch the executable was denied.",
+            "Check that the executable and its directory grant the required permissions.",
+        ),
+        "E2BIG" => (
+            "The arguments and environment exceed the operating system limit.",
+            "Shorten the arguments or remove unnecessary environment entries.",
+        ),
+        "EAGAIN" | "EMFILE" | "ENFILE" => (
+            "The operating system could not allocate resources for a new process.",
+            "Close unused processes or files and retry.",
+        ),
+        "ENAMETOOLONG" | "ENOTDIR" | "ELOOP" => (
+            "A path used to launch the executable could not be resolved.",
+            "Check the command path and the configured working directory.",
+        ),
+        _ => (
+            "The operating system could not launch the executable.",
+            "Check that the command runs from the configured working directory.",
+        ),
     };
+    let message =
+        format!("{reason} The local MCP server is configured to run {command:?}. {action}");
     (McpTransportError::with_code(message, code), emitted)
 }
 
-/// `util.inspect(str)` 对**单个字符串**的输出（无 ANSI 颜色、无换行）。
-///
-/// `ERR_INVALID_ARG_VALUE` 的消息是 `` `... Received ${inspect(value)}` ``，所以需要逐字复刻：
-/// 引号选择（默认 `'`；含 `'` 且不含 `"` 时用 `"`；两者都有且不含 `` ` ``/`${` 时用反引号）、
-/// 控制字符与 `\x7f`–`\x9f` 写成 `\xNN`（**大写**十六进制）、`\b \t \n \f \r` 用短转义、`\\`，
-/// 以及所选引号自身的转义。Rust `String` 里没有孤立代理项，故省略该分支。
-fn inspect_string(value: &str) -> String {
-    let quote = if !value.contains('\'') {
-        '\''
-    } else if !value.contains('"') {
-        '"'
-    } else if !value.contains('`') && !value.contains("${") {
-        '`'
-    } else {
-        '\''
-    };
-    let mut escaped = String::with_capacity(value.len() + 2);
-    for ch in value.chars() {
-        let code = ch as u32;
-        if ch == quote || ch == '\\' || code < 0x20 || (0x7f..=0x9f).contains(&code) {
-            match ch {
-                '\u{08}' => escaped.push_str("\\b"),
-                '\t' => escaped.push_str("\\t"),
-                '\n' => escaped.push_str("\\n"),
-                '\u{0c}' => escaped.push_str("\\f"),
-                '\r' => escaped.push_str("\\r"),
-                '\\' => escaped.push_str("\\\\"),
-                '\'' if quote == '\'' => escaped.push_str("\\'"),
-                _ => escaped.push_str(&format!("\\x{code:02X}")),
-            }
-        } else {
-            escaped.push(ch);
-        }
-    }
-    let mut out = String::with_capacity(escaped.len() + 2);
-    out.push(quote);
-    out.push_str(&escaped);
-    out.push(quote);
-    out
-}
-
-/// `new ERR_INVALID_ARG_VALUE(name, value, reason)`（`TypeError`，`code = ERR_INVALID_ARG_VALUE`）。
-///
-/// 消息是 `` `The ${type} '${name}' ${reason}. Received ${inspect(value)}` ``；`name` 含 `.`
-/// 时用 `property`（`options.cwd` / `options.env['K']`），否则用 `argument`（`file` /
-/// `args[0]`）。`inspect` 结果超过 128 个字符时截断并加 `...`。
-fn invalid_arg_value(name: &str, value: &str, reason: &str) -> McpTransportError {
-    let mut inspected = inspect_string(value);
-    // Node 的 `inspected.length` / `StringPrototypeSlice(inspected, 0, 128)` 按 **UTF-16 码元**
-    // 计数与切分，不是 Unicode 标量：emoji 占 2 个码元（评审 finding #2）。
-    if inspected.encode_utf16().count() > 128 {
-        inspected = truncate_utf16(&inspected, 128) + "...";
-    }
-    let kind = if name.contains('.') {
-        "property"
-    } else {
-        "argument"
-    };
+fn null_spawn_value(field: &str) -> McpTransportError {
     McpTransportError::type_error_with_code(
-        format!("The {kind} '{name}' {reason}. Received {inspected}"),
+        format!(
+            "A null byte prevents the local MCP server from starting. The {field} setting contains a null byte. Remove it from the server configuration and retry."
+        ),
         "ERR_INVALID_ARG_VALUE",
     )
 }
 
-/// `String.prototype.slice(0, units)`（按 UTF-16 码元截断）。
-///
-/// 切点落在代理对中间时 Node 会留下一个**孤立代理项**；Rust 的 `String` 不能表示它，这里写成
-/// U+FFFD（与把该字符串编码成 UTF-8 时 Node 的 `Buffer.from(str, "utf8")` 同样的替换）。见模块
-/// 文档"与 TS 的实现差异"第 6 条。
-fn truncate_utf16(value: &str, units: usize) -> String {
-    let mut out = String::with_capacity(value.len().min(units * 4));
-    let mut used = 0;
-    for ch in value.chars() {
-        let width = ch.len_utf16();
-        if used + width > units {
-            out.push('\u{FFFD}');
-            break;
-        }
-        out.push(ch);
-        used += width;
-        if used == units {
-            break;
-        }
-    }
-    out
-}
-
-/// `child_process` 在 spawn 之前的同步参数校验（`normalizeSpawnArguments`）。
-///
-/// 任一项失败时 Node 抛 `TypeError`（`code = ERR_INVALID_ARG_VALUE`）：`start()` reject，
-/// **没有** error/close 事件，`this.child` 保持 undefined（之后的 `close()` 只会 `emitClose()`）。
-/// 校验顺序逐字：file 的 NUL → file 为空 → args 逐项 NUL → cwd 的 NUL → env 键/值 NUL。
+/// 同步校验启动参数。参数无效时 `start()` 直接返回错误，后续 `close()` 只发一次关闭事件。
 fn validate_spawn_arguments(options: &StdioTransportOptions) -> Result<(), McpTransportError> {
     if options.command.contains('\0') {
-        return Err(invalid_arg_value(
-            "file",
-            &options.command,
-            "must be a string without null bytes",
-        ));
+        return Err(null_spawn_value("command"));
     }
     if options.command.is_empty() {
-        return Err(invalid_arg_value(
-            "file",
-            &options.command,
-            "cannot be empty",
+        return Err(McpTransportError::type_error_with_code(
+            "No executable was specified for the local MCP server. The command setting is empty. Set command to an executable name or absolute path.",
+            "ERR_INVALID_ARG_VALUE",
         ));
     }
     if let Some(args) = &options.args {
         for (index, arg) in args.iter().enumerate() {
             if arg.contains('\0') {
-                return Err(invalid_arg_value(
-                    &format!("args[{index}]"),
-                    arg,
-                    "must be a string without null bytes",
-                ));
+                return Err(null_spawn_value(&format!("args[{index}]")));
             }
         }
     }
-    if let Some(cwd) = &options.cwd {
-        // `getValidatedPath(cwd, "options.cwd")`：NUL 检查作用在路径字符串上。
-        let cwd = cwd.to_string_lossy();
-        if cwd.contains('\0') {
-            return Err(invalid_arg_value(
-                "options.cwd",
-                &cwd,
-                "must be a string, Uint8Array, or URL without null bytes",
-            ));
-        }
+    if options
+        .cwd
+        .as_ref()
+        .is_some_and(|cwd| cwd.to_string_lossy().contains('\0'))
+    {
+        return Err(null_spawn_value("cwd"));
     }
     if let Some(env) = &options.env {
         for (key, value) in env {
-            let name = format!("options.env['{key}']");
             if key.contains('\0') {
-                return Err(invalid_arg_value(
-                    &name,
-                    key,
-                    "must be a string without null bytes",
-                ));
+                return Err(null_spawn_value("environment variable name"));
             }
             if value.contains('\0') {
-                return Err(invalid_arg_value(
-                    &name,
-                    value,
-                    "must be a string without null bytes",
-                ));
+                return Err(null_spawn_value(&format!("env[{key:?}]")));
             }
         }
     }
@@ -1122,16 +916,21 @@ struct State {
     closed: bool,
     /// 子进程 pid（`child` 存在时才有；TS 的 `this.child?.pid`）。
     pid: Option<u32>,
-    /// 子进程尚未被回收（TS 的 `child.exitCode === null && child.signalCode === null`）。
-    child_alive: bool,
+    /// 进程组可以在直接子进程退出后继续持有管道，保留至关闭清理完成。
+    process_group_id: Option<i32>,
     /// 子进程 `close` 事件的处理已排定但还没跑（spawn 失败时 Node 也会在下一个 tick 触发 `close`）。
     close_pending: bool,
     /// stdin 写端（`None` = 不可写：`end()` 之后、写失败之后、或子进程已退出）。
     stdin: Option<Arc<StdinPipe>>,
     /// 未按行切分的 stdout 原始字节。
     stdout_buffer: Vec<u8>,
-    /// stderr 尾部（最多 `max_stderr_bytes` 字节）。
-    stderr_buffer: VecDeque<u8>,
+    discarding_oversized_line: bool,
+    /// stderr 尾部（UTF-8 字符边界安全的有界缓冲）。
+    stderr_tail: diagnostics::StderrTail,
+    /// 子进程退出码（若正常退出）。
+    exit_code: Option<i32>,
+    /// 子进程终止信号（Unix 下若被信号杀死）。
+    exit_signal: Option<i32>,
 }
 
 /// 传输共享状态。任务（stdout/stderr 读取、子进程等待）与传输对象都持有它。
@@ -1141,6 +940,7 @@ struct Inner {
     state: Mutex<State>,
     /// 子进程 `close` 事件已处理（`watch` 是电平触发的，订阅方不会错过）。
     child_closed: watch::Sender<bool>,
+    stop_output: CancellationToken,
 }
 
 impl Inner {
@@ -1165,54 +965,53 @@ impl Inner {
         let mut outputs: Vec<StdoutOutput> = Vec::new();
         {
             let mut state = self.lock();
-            state.stdout_buffer.extend_from_slice(chunk);
-            // 两种超限路径：带换行的超长行整行丢弃后继续读下一行；没有换行的
-            // 缓冲超限则清空整段缓冲，避免缓冲无界增长（该段剩余字节不会拼回后续输入）。
-            loop {
-                let Some(newline) = state.stdout_buffer.iter().position(|byte| *byte == b'\n')
-                else {
-                    if state.stdout_buffer.len() > max_message_bytes {
-                        state.stdout_buffer.clear();
-                        outputs.push(StdoutOutput::Error(McpTransportError::new(format!(
-                            "MCP stdio message exceeds {max_message_bytes} bytes"
-                        ))));
-                    }
-                    break;
+            for fragment in chunk.split_inclusive(|byte| *byte == b'\n') {
+                let (bytes, complete) = match fragment.strip_suffix(b"\n") {
+                    Some(bytes) => (bytes, true),
+                    None => (fragment, false),
                 };
-                let line: Vec<u8> = state.stdout_buffer.drain(..=newline).collect();
-                let line = &line[..newline];
-                // 长度检查发生在剥 `\r` 与空白行判定之前，所以 `line` 仍含尾随 `\r`。
-                if line.len() > max_message_bytes {
-                    outputs.push(StdoutOutput::Error(McpTransportError::new(format!(
-                        "MCP stdio message exceeds {max_message_bytes} bytes"
-                    ))));
+                if state.discarding_oversized_line {
+                    state.discarding_oversized_line = !complete;
                     continue;
                 }
-                // 整行按 UTF-8 lossy 解码：无法解码的字节变成 U+FFFD。替换若落在 JSON 字符串
-                // 内部，U+FFFD 是合法字符串字符，`kiana_json::js_parse::parse` 仍会解析成功并
-                // 照常经 `emit_message` 派发（传输保持打开）；只有替换落在字符串外或使 JSON
-                // 结构非法时，才会走下面的 SyntaxError 分支（传输同样保持打开）。
-                let text = String::from_utf8_lossy(line);
-                // `.replace(/\r$/, "")`：只剥一个尾随 CR。
-                let text = text.strip_suffix('\r').unwrap_or(&text);
-                if kiana_json::js_string::js_trim(text).is_empty() {
+                if bytes.len() > max_message_bytes - state.stdout_buffer.len() {
+                    let (error, synthetic_response) = diagnostics::oversized_stdout(
+                        &state.stdout_buffer,
+                        bytes,
+                        max_message_bytes,
+                    );
+                    state.stdout_buffer.clear();
+                    state.discarding_oversized_line = !complete;
+                    outputs.push(StdoutOutput::Error(error));
+                    if let Some(response) = synthetic_response {
+                        outputs.push(StdoutOutput::Message(response));
+                    }
                     continue;
                 }
-                match kiana_json::js_parse::parse(text) {
-                    // `parseJsonRpcMessage(JSON.parse(text))`：TS 通过类型守卫后返回同一个对象，
-                    // 所以派发的是**原值**（未知顶层键、键序、params 的原始形状都保留）。
-                    Ok(value) => match parse_json_rpc_message_value(&value) {
-                        Ok(message) => outputs.push(StdoutOutput::Message(message)),
-                        Err(error) => outputs.push(StdoutOutput::Error(error.into())),
-                    },
-                    // TS 的 `JSON.parse` 抛 `SyntaxError`（`name === "SyntaxError"`），不是普通 Error。
-                    Err(error) => outputs.push(StdoutOutput::Error(McpTransportError::syntax(
-                        error.message,
-                    ))),
+                state.stdout_buffer.extend_from_slice(bytes);
+                if complete {
+                    outputs.extend(Self::parse_stdout_line(&state.stdout_buffer));
+                    state.stdout_buffer.clear();
                 }
             }
         }
         self.dispatch_stdout(outputs);
+    }
+
+    fn parse_stdout_line(line: &[u8]) -> Option<StdoutOutput> {
+        // 只剥一个尾随 CR，允许合法 JSON 字符串中的 UTF-8 替换字符。
+        let text = String::from_utf8_lossy(line);
+        let text = text.strip_suffix('\r').unwrap_or(&text);
+        if kiana_json::js_string::js_trim(text).is_empty() {
+            return None;
+        }
+        Some(match kiana_json::js_parse::parse(text) {
+            Ok(value) => match parse_json_rpc_message_value(&value) {
+                Ok(message) => StdoutOutput::Message(message),
+                Err(error) => StdoutOutput::Error(error.into()),
+            },
+            Err(_) => StdoutOutput::Error(diagnostics::invalid_stdout_json(text)),
+        })
     }
 
     /// 派发 `handleStdout` 的事件（锁外；监听器可以安全地回调 `send`/`close`）。
@@ -1233,65 +1032,40 @@ impl Inner {
         }
     }
 
-    /// `handleStderr(chunk)`（§15.5）。
+    /// `handleStderr(chunk)`（§15.5）：按 UTF-8 字符边界截断与解码，避免多字节中文被劈裂成 U+FFFD。
     fn handle_stderr(&self, chunk: &[u8]) {
-        let max_stderr_bytes = self
-            .options
-            .max_stderr_bytes
-            .unwrap_or(DEFAULT_MAX_STDERR_BYTES);
-        {
-            let mut state = self.lock();
-            state.stderr_buffer.extend(chunk.iter().copied());
-            // TS 是 `subarray(-max)`：`max === 0` 时 `subarray(-0)` 就是 `subarray(0)`，
-            // 即**整段保留**（缓冲无限增长）。用 `len - max` 会错误地清空，所以先判 0。
-            if max_stderr_bytes > 0 && state.stderr_buffer.len() > max_stderr_bytes {
-                let excess = state.stderr_buffer.len() - max_stderr_bytes;
-                state.stderr_buffer.drain(..excess);
-            }
-        }
+        let text = self
+            .lock()
+            .stderr_tail
+            .push(chunk, self.options.max_stderr_bytes);
         // 回调在锁外执行，因此回调里可以安全地再调用 `stderr()`/`pid()`；它在读取任务里
         // 同步运行，回调阻塞多久，后续 stderr chunk 的读取就被推迟多久。
-        if let Some(on_stderr) = &self.options.on_stderr {
-            on_stderr(&String::from_utf8_lossy(chunk));
+        if !text.is_empty()
+            && let Some(on_stderr) = &self.options.on_stderr
+        {
+            on_stderr(&text);
         }
     }
 
-    /// 子进程 `exit`：`liveProcessGroups.delete(pid)`，标记已退出（`close` 事件还没到）。
-    ///
-    /// Node 在 `exit` 时销毁子进程的 stdio 流（stdin 不再 `writable`），因此这里同时让 `send`
-    /// 走 `McpConnectionClosedError`，而不是把字节写进已断开的管道。写任务若正卡在一笔写入上，
-    /// 内核会给出 `EPIPE`（Node 同样如此：`write EPIPE` + 一个 error 事件）；`End` 只是让空闲的
-    /// 写任务退出。
-    fn handle_child_exit(&self) {
-        let (pid, stdin) = {
-            let mut state = self.lock();
-            state.child_alive = false;
-            (state.pid, state.stdin.take())
-        };
-        if let Some(stdin) = stdin {
-            stdin.close_write();
-            stdin.push(StdinJob::End);
-        }
-        if let Some(pid) = pid {
-            #[cfg(unix)]
-            unregister_process_group(pid);
-            #[cfg(not(unix))]
-            let _ = pid;
-        }
-    }
-
-    /// 子进程 `close`：残留缓冲报错 → 清缓冲 → `emitClose()`（§15.1）。
+    /// 子进程 `close`：冲刷尾随 stderr、残留缓冲报错 → 清缓冲 → `emitClose()`（§15.1）。
     fn handle_child_close(&self) {
-        let (incomplete, stdin) = {
+        let _cleanup = process::ChildClose(self);
+        let (incomplete, stdin, trailing_stderr) = {
             let mut state = self.lock();
             state.pid = None;
-            state.child_alive = false;
-            state.close_pending = false;
             let stdin = state.stdin.take();
-            let leftover = String::from_utf8_lossy(&state.stdout_buffer).into_owned();
+            let leftover = String::from_utf8_lossy(&state.stdout_buffer);
+            let incomplete = !kiana_json::js_string::js_trim(&leftover).is_empty();
             state.stdout_buffer.clear();
-            (!kiana_json::js_string::js_trim(&leftover).is_empty(), stdin)
+            state.discarding_oversized_line = false;
+            let trailing_stderr = state.stderr_tail.finish(self.options.max_stderr_bytes);
+            (incomplete, stdin, trailing_stderr)
         };
+        if !trailing_stderr.is_empty()
+            && let Some(on_stderr) = &self.options.on_stderr
+        {
+            on_stderr(&trailing_stderr);
+        }
         // `child.stdin` 随 child 一起消失：之后的 `send()` 抛 `McpConnectionClosedError`。
         if let Some(stdin) = stdin {
             stdin.close_write();
@@ -1302,8 +1076,6 @@ impl Inner {
             ));
         }
         let _ = self.events.emit_close();
-        // 置位放在 `emit_close` 之后：`close_impl` 的等待者被唤醒时，close 监听器已经跑完。
-        self.child_closed.send_replace(true);
     }
 
     /// `child.stdin?.end()`（同时让后续 `send` 走 `McpConnectionClosedError`）。
@@ -1329,8 +1101,7 @@ impl Inner {
         pipe.close_write();
         {
             let mut state = self.lock();
-            // 只有共享状态里登记的仍是本 pipe 时才清空：`close()`/`handle_child_exit()` 可能
-            // 已经把它取走，此时不应再改动状态。
+            // 关闭流程可能已经取走这个写端，只在共享状态仍登记本写端时清空。
             if state
                 .stdin
                 .as_ref()
@@ -1376,13 +1147,17 @@ impl StdioTransport {
                     started: false,
                     closed: false,
                     pid: None,
-                    child_alive: false,
+                    process_group_id: None,
                     close_pending: false,
                     stdin: None,
                     stdout_buffer: Vec::new(),
-                    stderr_buffer: VecDeque::new(),
+                    discarding_oversized_line: false,
+                    stderr_tail: diagnostics::StderrTail::default(),
+                    exit_code: None,
+                    exit_signal: None,
                 }),
                 child_closed,
+                stop_output: CancellationToken::new(),
             }),
         }
     }
@@ -1396,20 +1171,26 @@ impl StdioTransport {
 
     /// `get pid()`：子进程 pid；从未启动、spawn 失败、或子进程 `close` 事件处理之后为 `None`。
     ///
-    /// 子进程已退出（`wait()` 已返回）但 stdio 尚未全部读到 EOF 时，`pid` 仍是旧值，直到
-    /// `handle_child_close` 清空它。
+    /// 直接子进程被回收后返回 `None`，其进程组单独跟踪。
     pub fn pid(&self) -> Option<u32> {
         self.inner.lock().pid
     }
 
-    /// `get stderr()`：stderr 尾部缓冲的 UTF-8 解码（最后 `maxStderrBytes` 字节）。
+    /// `get stderr()`：stderr 尾部缓冲的 UTF-8 解码（按字符边界截断，避免产生 U+FFFD 乱码）。
     ///
-    /// 解码是 lossy 的：截断点落在多字节字符中间时，相关字节变成 U+FFFD。`stderr = "inherit"`
-    /// 时没有管道读取，所以永远返回空串；`max_stderr_bytes = 0` 时返回全部已读内容。
+    /// `stderr = "inherit"` 时没有管道读取，所以永远返回空串；`max_stderr_bytes = 0` 时返回全部已读内容。
     pub fn stderr(&self) -> String {
-        let mut state = self.inner.lock();
-        let buffer = state.stderr_buffer.make_contiguous();
-        String::from_utf8_lossy(buffer).into_owned()
+        self.inner.lock().stderr_tail.text()
+    }
+
+    /// 子进程退出码（尚未退出或因信号终止时为 `None`）。
+    pub fn exit_code(&self) -> Option<i32> {
+        self.inner.lock().exit_code
+    }
+
+    /// 子进程终止信号（Unix 下仅当被信号终止时有值）。
+    pub fn exit_signal(&self) -> Option<i32> {
+        self.inner.lock().exit_signal
     }
 
     /// `start()`（§15.1）。
@@ -1463,113 +1244,20 @@ impl StdioTransport {
 
         let pid = child.id();
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
 
         // 发布 child（pid + stdin 写入口）之后再解锁：`close()` 从这里开始就能走关闭阶梯，
         // 且 `stdin.end()` 一定作用在已发布的写入口上（TS 里 `this.child` 与 `child.stdin`
         // 是同一个同步赋值，不存在"close 先到、stdin 后装"的窗口）。
         let stdin_pipe = stdin.map(|stdin| Arc::new(StdinPipe::new(stdin)));
         state.pid = pid;
-        state.child_alive = true;
+        state.process_group_id = process::register_process_group(&self.inner, pid);
         state.stdin = stdin_pipe.clone();
         drop(state);
 
-        #[cfg(unix)]
-        if USE_PROCESS_GROUPS && let Some(pid) = pid {
-            register_process_group(pid);
-        }
-
-        // stdout / stderr 读取任务。
-        // 读任务在 EOF 或读错误后把对应的 `watch` 置 true（流为 `None` 时立即置位）；
-        // 下面的 wait 任务用它判断两个 stdio 流都已读到结尾。
-        let (stdout_done_tx, stdout_done) = watch::channel(false);
-        match stdout {
-            Some(mut stdout) => {
-                let inner = Arc::clone(&self.inner);
-                tokio::spawn(async move {
-                    let mut buffer = vec![0u8; 64 * 1024];
-                    loop {
-                        match stdout.read(&mut buffer).await {
-                            Ok(0) => break,
-                            Ok(read) => inner.handle_stdout(&buffer[..read]),
-                            Err(error) => {
-                                // TS: `child.stdout.on("error", (e) => this.emitError(e))`——
-                                // **没有** `closed` 守卫（只有 stdin 的处理器有）。
-                                let _ = inner
-                                    .events
-                                    .emit_error(&McpTransportError::new(error.to_string()));
-                                break;
-                            }
-                        }
-                    }
-                    stdout_done_tx.send_replace(true);
-                });
-            }
-            None => {
-                stdout_done_tx.send_replace(true);
-            }
-        }
-
-        let (stderr_done_tx, stderr_done) = watch::channel(false);
-        match stderr {
-            Some(mut stderr) => {
-                let inner = Arc::clone(&self.inner);
-                tokio::spawn(async move {
-                    // 与 libuv 的 `data` chunk 上限一致（64 KiB）：`on_stderr` 的**分块边界**
-                    // 因而与 Node 相同，跨块的多字节字符在相同的字节位置被 lossy 解码成 U+FFFD
-                    // （Node 的 `Buffer.toString("utf8")` 同样不跨块保留半个字符，已实测）。
-                    let mut buffer = vec![0u8; 64 * 1024];
-                    loop {
-                        match stderr.read(&mut buffer).await {
-                            Ok(0) => break,
-                            Ok(read) => inner.handle_stderr(&buffer[..read]),
-                            Err(error) => {
-                                // TS: `child.stderr.on("error", (e) => this.emitError(e))`——同样
-                                // 没有 `closed` 守卫。
-                                let _ = inner
-                                    .events
-                                    .emit_error(&McpTransportError::new(error.to_string()));
-                                break;
-                            }
-                        }
-                    }
-                    stderr_done_tx.send_replace(true);
-                });
-            }
-            None => {
-                stderr_done_tx.send_replace(true);
-            }
-        }
-
-        // stdin 写任务：冲刷 `submit` 排进内部缓冲的写入，`End` 时关闭写端。
         if let Some(stdin) = stdin_pipe {
-            let inner = Arc::clone(&self.inner);
-            tokio::spawn(run_stdin_writer(inner, stdin));
+            tokio::spawn(run_stdin_writer(Arc::clone(&self.inner), stdin));
         }
-
-        // `child.on("close", ...)`：先等 `wait()`（exit），再等 stdio 全部 EOF（close），
-        // 之后才处理"不完整消息"与 `emitClose()`——与 Node 的 exit/close 次序一致。
-        // 因此子进程已经退出、但孙进程仍持有 stdout 管道时，这个任务会停在 EOF 等待上，
-        // `close` 事件（以及 `emitClose`）随之推迟。
-        let inner = Arc::clone(&self.inner);
-        tokio::spawn(async move {
-            let wait_result = child.wait().await;
-            inner.handle_child_exit();
-            if let Err(error) = wait_result
-                && !inner.is_closed()
-            {
-                // 关闭流程已经开始（`closed` 已置位）时不再上报 wait 的错误。
-                let _ = inner
-                    .events
-                    .emit_error(&McpTransportError::new(error.to_string()));
-            }
-            let mut stdout_done = stdout_done;
-            let mut stderr_done = stderr_done;
-            let _ = stdout_done.wait_for(|done| *done).await;
-            let _ = stderr_done.wait_for(|done| *done).await;
-            inner.handle_child_close();
-        });
+        tokio::spawn(process::monitor_child(Arc::clone(&self.inner), child));
 
         Ok(())
     }
@@ -1612,101 +1300,27 @@ impl StdioTransport {
     }
 
     /// `close()`（§15.3）：幂等；关闭阶梯见模块文档。
-    ///
-    /// 返回 `Ok` 不代表 `emitClose` 已经发生：子进程已退出但 stdio 未关、或 spawn 失败且
-    /// close 事件在途时，本调用只结束 stdin，close 事件由后台任务稍后发出。
     async fn close_impl(&self) -> Result<(), McpTransportError> {
-        let (pid, child_alive, close_pending) = {
+        let (has_process_tree, close_pending) = {
             let mut state = self.inner.lock();
             if state.closed {
                 return Ok(());
             }
             state.closed = true;
-            (state.pid, state.child_alive, state.close_pending)
+            (
+                state.pid.is_some() || state.process_group_id.is_some(),
+                state.close_pending,
+            )
         };
-        let Some(pid) = pid else {
-            if close_pending {
-                // spawn 失败的 close 事件已在路上：TS 在那里走 `exitCode !== null` 分支（只 end stdin，
-                // 不 emitClose），close 事件随后由 `close` 处理器发出。
-                self.inner.end_stdin();
-                return Ok(());
-            }
-            // 没有子进程（从未启动，或 close 事件已处理）→ emitClose（每个 transport 最多一次）。
+        if has_process_tree {
+            // 关闭请求的调用方即使取消等待，进程组清理也继续执行。
+            tokio::spawn(process::close_child(Arc::clone(&self.inner)))
+                .await
+                .map_err(|error| McpTransportError::new(error.to_string()))?;
+        } else if !close_pending {
             self.inner.events.emit_close()?;
-            return Ok(());
-        };
-        if !child_alive {
-            // 子进程已退出但 close 事件还没派发：只 end stdin，**不** emitClose（§15.3）。
-            self.inner.end_stdin();
-            return Ok(());
         }
-
-        let close_timeout_ms = self
-            .inner
-            .options
-            .close_timeout_ms
-            .unwrap_or(DEFAULT_CLOSE_TIMEOUT_MS);
-        let grace = STDIN_CLOSE_GRACE_MS.min(close_timeout_ms);
-        let start = tokio::time::Instant::now();
-        // Node 的 `setTimeout` 把任何 > 2^31-1 的延迟钳到 1 ms（`TimeoutOverflowWarning`），
-        // 负延迟同样按 1 ms 处理。`grace` 恒 <= 500，因此只有第二个定时器可能溢出；溢出后它的
-        // 截止时间会**早于** SIGTERM 定时器——Node 的定时器按到期时间排序，所以 SIGKILL 先触发
-        // 并直接结束子进程（实测 closeTimeoutMs >= 2^31 时约 5 ms 就关闭）。这里按两个截止时间的
-        // 较早者等待，而不是按注册顺序把 SIGTERM 排在前面（§30.25 第 4 条）。
-        let term_deadline = start + std::time::Duration::from_millis(node_timer_delay(grace));
-        let kill_deadline = start
-            + std::time::Duration::from_millis(node_timer_delay(
-                grace.saturating_add(close_timeout_ms),
-            ));
-
-        let mut child_closed = self.inner.child_closed.subscribe();
-        // 先订阅再读电平，保证"已经关闭"不会因为订阅晚于 `send_replace` 而丢失。
-        if *child_closed.borrow() {
-            // 读 pid 时子进程还活着，但 close 处理器可能在那之后、订阅之前已经跑完（此时
-            // `pid` 是旧值）。电平为 true 时补一次进程组 SIGTERM 再返回；进程组已不存在时
-            // `kill_process_tree` 忽略错误。
-            kill_process_tree(pid, SIGTERM);
-            return Ok(());
-        }
-        // 与 TS 相同的次序：先起定时器，再 `stdin.end()`。
-        self.inner.end_stdin();
-
-        let mut term_deadline = Some(term_deadline);
-        let mut kill_deadline = Some(kill_deadline);
-        loop {
-            // 两个定时器各按自己的到期时间触发；同时到期时按注册顺序（SIGTERM 先、SIGKILL 后）。
-            let next = match (term_deadline, kill_deadline) {
-                (Some(term), Some(kill)) => Some(term.min(kill)),
-                (Some(term), None) => Some(term),
-                (None, Some(kill)) => Some(kill),
-                (None, None) => None,
-            };
-            let Some(deadline) = next else {
-                // 两个信号都发过了：等 close 事件，再补一次进程组 SIGTERM 回收孙进程。
-                let _ = child_closed.wait_for(|closed| *closed).await;
-                kill_process_tree(pid, SIGTERM);
-                return Ok(());
-            };
-            tokio::select! {
-                () = async {
-                    let _ = child_closed.wait_for(|closed| *closed).await;
-                } => {
-                    // 子进程关闭后再次 SIGTERM 进程组：回收忽略 stdin EOF 的孙进程。
-                    kill_process_tree(pid, SIGTERM);
-                    return Ok(());
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    if term_deadline.is_some_and(|term| term <= deadline) {
-                        kill_process_tree(pid, SIGTERM);
-                        term_deadline = None;
-                    }
-                    if kill_deadline.is_some_and(|kill| kill <= deadline) {
-                        kill_process_tree(pid, SIGKILL);
-                        kill_deadline = None;
-                    }
-                }
-            }
-        }
+        Ok(())
     }
 }
 
@@ -1798,11 +1412,37 @@ impl McpTransport for StdioTransport {
     fn on_close(&self, listener: McpTransportCloseListener) -> Subscription {
         self.inner.events.on_close(move || listener())
     }
+
+    fn transport_mode(&self) -> &'static str {
+        "stdio"
+    }
+
+    fn diagnostics(&self) -> TransportDiagnostics {
+        let mut state = self.inner.lock();
+        let tail = state.stderr_tail.text();
+        TransportDiagnostics {
+            mode: "stdio",
+            session_id: None,
+            exit_code: state.exit_code,
+            exit_signal: state.exit_signal,
+            stderr_tail: (!tail.trim().is_empty()).then_some(tail),
+        }
+    }
 }
 
 #[cfg(test)]
 mod env_policy_tests {
     use super::*;
+
+    #[test]
+    fn debug_omits_child_environment_values() {
+        let mut options = StdioTransportOptions::new("test");
+        options.env = Some(IndexMap::from([(
+            "SECRET".to_owned(),
+            "sensitive-value".to_owned(),
+        )]));
+        assert!(!format!("{options:?}").contains("sensitive-value"));
+    }
 
     #[test]
     fn computed_env_settings_env_before_options_env() {

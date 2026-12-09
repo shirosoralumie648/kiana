@@ -5,14 +5,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use globset::{GlobBuilder, GlobMatcher};
 use kiana_config::trust::manager::PROJECT_INSTRUCTION_FILE_CANDIDATES;
 use kiana_core::diagnostics::{DiagnosticKind, ResourceDiagnostic};
 use kiana_core::paths::{PathInputOptions, canonicalize_path, resolve_path};
-use kiana_core::text::strip_bom;
 use kiana_ext_api::system_prompt::ContextFile;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -23,13 +20,19 @@ use crate::skills::prompt::escape_xml;
 
 use super::AgentsFilesResult;
 use super::instruction_imports::expand_imports;
-use super::source_info_map::{basename, dirname, join_path, node_error_to_string};
+use super::source_info_map::{basename, dirname, join_path};
+
+mod files;
+mod settings;
+pub(super) use files::{
+    InstructionExcludes, absolute_lexical_path, is_sensitive_path, read_canonical_file, read_file,
+};
 
 /// 系统提示视图采用的转义方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstructionEscape {
-    /// 转义路径并中和正文里的项目指令闭合定界符。
+    /// 转义路径并中和正文里的项目指令定界符。
     #[default]
     Xml,
     /// 保留旧视图的路径和正文。
@@ -37,14 +40,38 @@ pub enum InstructionEscape {
 }
 
 impl InstructionEscape {
-    /// 中和正文里的项目指令闭合定界符，保留其余 Markdown。
+    /// 中和正文里的项目指令定界符，保留其余 Markdown 和标签大小写。
     pub fn escape_content(self, content: &str) -> Cow<'_, str> {
-        match self {
-            Self::Xml if content.contains("</project_instructions") => {
-                Cow::Owned(content.replace("</project_instructions", "&lt;/project_instructions"))
-            }
-            _ => Cow::Borrowed(content),
+        if self == Self::Off {
+            return Cow::Borrowed(content);
         }
+        let mut tags = content
+            .match_indices('<')
+            .filter(|&(index, _)| {
+                let tag = &content[index + 1..];
+                let name = tag.strip_prefix('/').unwrap_or(tag);
+                [b"project_instructions".as_slice(), b"project_context"]
+                    .iter()
+                    .any(|prefix| {
+                        name.as_bytes()
+                            .get(..prefix.len())
+                            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
+                    })
+            })
+            .peekable();
+        if tags.peek().is_none() {
+            return Cow::Borrowed(content);
+        }
+
+        let mut escaped = String::with_capacity(content.len());
+        let mut start = 0;
+        for (index, _) in tags {
+            escaped.push_str(&content[start..index]);
+            escaped.push_str("&lt;");
+            start = index + 1;
+        }
+        escaped.push_str(&content[start..]);
+        Cow::Owned(escaped)
     }
 }
 
@@ -61,7 +88,7 @@ pub struct InstructionsConfig {
     pub managed_file: Option<String>,
     /// 总预算，单位为解码后的 UTF-8 字节，`0` 表示不限。
     pub max_bytes: usize,
-    /// 单文件预算，单位为解码后的 UTF-8 字节，`0` 表示不限。
+    /// 单文件提示预算，单位为解码后的 UTF-8 字节，`0` 表示无提示限制。文件读取另有固定上限。
     pub max_file_bytes: usize,
     /// 一次加载最多导入的文件数，`0` 表示不限。
     pub max_import_files: usize,
@@ -410,8 +437,8 @@ pub(super) fn load_root_instructions(
         .iter()
         .filter_map(|path| relative_instruction_path(path))
         .collect();
-    let excludes = compile_excludes(&config, &mut diagnostics);
-    let include = |path: &Path| !is_excluded(path, Path::new(cwd), &excludes);
+    let excludes = InstructionExcludes::new(cwd, &config.exclude, &mut diagnostics);
+    let include = |path: &Path| !excludes.matches(path, None);
     let mut seen_paths = HashSet::new();
     let mut files = Vec::new();
     if let Some(path) = config.managed_file.as_mut().filter(|path| !path.is_empty()) {
@@ -431,7 +458,7 @@ pub(super) fn load_root_instructions(
     }
     let mut read_dir = |dir: &str, origin, shadowed: Option<&str>| {
         let mut files = Vec::new();
-        if let Some(file) = first_candidate(dir, &config.files, &include, Some(&mut diagnostics))
+        if let Some(file) = first_candidate(dir, &config.files, include, Some(&mut diagnostics))
             && shadowed.is_none_or(|path| {
                 join_path(&canonicalize_path(dir), &basename(&file.path)) != path
             })
@@ -458,7 +485,7 @@ pub(super) fn load_root_instructions(
         .filter(|dir| *dir != Path::new(agent_dir));
     let load_project = !config.require_trust || project_trusted;
     if load_project {
-        let shadowed = find_shadowed_candidate(cwd, &config.files, &include);
+        let shadowed = find_shadowed_candidate(cwd, &config.files, include);
         // 先从 cwd 向上去重，再按目录组反转，使同目录额外文件始终跟在主候选后。
         let project_dirs: Vec<_> = project_dirs
             .map(|dir| {
@@ -544,17 +571,15 @@ pub(super) fn load_root_instructions(
         }
     }
     let mut result = InstructionsResult { files, diagnostics };
-    if load_project {
-        expand_imports(&mut result, cwd, agent_dir, additional_dirs, &config);
-    } else {
-        // 空 cwd 不贡献导入根。追加目录先按实际 cwd 解析，再与用户、管理目录一起参与导入。
-        let additional_dirs: Vec<_> = additional_dirs
-            .iter()
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| resolve_path(dir, cwd, &PathInputOptions::default()))
-            .collect();
-        expand_imports(&mut result, "", agent_dir, &additional_dirs, &config);
-    }
+    expand_imports(
+        &mut result,
+        cwd,
+        agent_dir,
+        additional_dirs,
+        &config,
+        &excludes,
+        load_project,
+    );
     result.apply_budgets(&config);
     result.deduplicate_diagnostics();
     result
@@ -572,11 +597,11 @@ pub(super) fn load_nested_instructions(
     let Ok(project_dir) = Path::new(cwd).canonicalize() else {
         return result;
     };
-    let excludes = compile_excludes(config, &mut result.diagnostics);
+    let excludes = InstructionExcludes::new(cwd, &config.exclude, &mut result.diagnostics);
     let include = |path: &Path| {
         path.canonicalize()
             .map_or(true, |path| path.starts_with(&project_dir))
-            && !is_excluded(path, Path::new(cwd), &excludes)
+            && !excludes.matches(path, None)
     };
     let mut seen_dirs = HashSet::new();
     let mut seen_paths = HashSet::new();
@@ -603,7 +628,7 @@ pub(super) fn load_nested_instructions(
         let candidate = first_candidate(
             &source_dir.to_string_lossy(),
             &config.files,
-            &include,
+            include,
             Some(&mut result.diagnostics),
         );
         let extras = project_files.iter().filter_map(|path| {
@@ -628,47 +653,18 @@ pub(super) fn load_nested_instructions(
             }
         }
     }
-    expand_imports(&mut result, cwd, agent_dir, additional_dirs, config);
+    expand_imports(
+        &mut result,
+        cwd,
+        agent_dir,
+        additional_dirs,
+        config,
+        &excludes,
+        true,
+    );
     result.apply_budgets(config);
     result.deduplicate_diagnostics();
     result
-}
-
-fn compile_excludes(
-    config: &InstructionsConfig,
-    diagnostics: &mut Vec<ResourceDiagnostic>,
-) -> Vec<GlobMatcher> {
-    config
-        .exclude
-        .iter()
-        .filter_map(
-            |pattern| match GlobBuilder::new(pattern).literal_separator(false).build() {
-                Ok(glob) => Some(glob.compile_matcher()),
-                Err(error) => {
-                    diagnostics.push(warning(
-                        format!("Invalid instruction exclude pattern {pattern}: {error}"),
-                        None,
-                    ));
-                    None
-                }
-            },
-        )
-        .collect()
-}
-
-fn is_excluded(path: &Path, cwd: &Path, excludes: &[GlobMatcher]) -> bool {
-    if excludes.is_empty() {
-        return false;
-    }
-    let relative = path.strip_prefix(cwd).ok();
-    let canonical = path.canonicalize().ok();
-    excludes.iter().any(|matcher| {
-        matcher.is_match(path)
-            || relative.is_some_and(|path| matcher.is_match(path))
-            || canonical
-                .as_ref()
-                .is_some_and(|path| matcher.is_match(path))
-    })
 }
 
 fn first_candidate(
@@ -682,41 +678,6 @@ fn first_candidate(
         .map(|name| join_path(dir, name))
         .filter(|path| include(Path::new(path)))
         .find_map(|path| read_file(path, diagnostics.as_deref_mut()))
-}
-
-pub(super) fn read_file(
-    path: impl AsRef<Path>,
-    diagnostics: Option<&mut Vec<ResourceDiagnostic>>,
-) -> Option<ContextFile> {
-    let path = path.as_ref();
-    // 先检查文件类型，以免遇到 FIFO 时等待写端，或把目录误报为读取失败。
-    let (result, operation) = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => (std::fs::read(path), "open"),
-        Ok(_) => return None,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return None;
-        }
-        Err(error) => (Err(error), "stat"),
-    };
-    match result {
-        Ok(bytes) => Some(ContextFile {
-            path: path.to_string_lossy().into_owned(),
-            content: strip_bom(&String::from_utf8_lossy(&bytes)),
-        }),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => {
-            if let Some(diagnostics) = diagnostics {
-                let path = path.to_string_lossy().into_owned();
-                let message = node_error_to_string(&error, operation, &path);
-                tracing::warn!("Warning: Could not read {path}: {message}");
-                diagnostics.push(warning(
-                    format!("Instruction file could not be read: {path}"),
-                    Some(path),
-                ));
-            }
-            None
-        }
-    }
 }
 
 fn find_shadowed_candidate(

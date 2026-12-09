@@ -4,6 +4,10 @@
 use super::*;
 use setup::workspace_paths;
 
+type PermissionEvaluator = dyn Fn(&kiana_policy::PermissionRequest) -> Option<kiana_policy::PermissionDecision>
+    + Send
+    + Sync;
+
 impl AgentSession {
     // -- permissions --------------------------------------------------------
 
@@ -16,15 +20,7 @@ impl AgentSession {
     }
 
     /// 返回绑定当前会话动态权限引擎的只读评估器（供 `web_fetch` 重定向复核等调用）。
-    pub fn permission_evaluator(
-        &self,
-    ) -> Arc<
-        dyn Fn(
-                &kiana_permissions::PermissionRequest,
-            ) -> Option<kiana_permissions::PermissionDecision>
-            + Send
-            + Sync,
-    > {
+    pub fn permission_evaluator(&self) -> Arc<PermissionEvaluator> {
         let core = lock(&self.core.self_ref).clone();
         Arc::new(move |request| {
             let core = core.upgrade()?;
@@ -89,7 +85,7 @@ impl AgentSession {
                 .map(|path| {
                     (
                         ConfigLayerSource::CliFlag,
-                        kiana_permissions::resolve_permission_path(cwd, &path.to_string_lossy()),
+                        kiana_policy::resolve_permission_path(cwd, &path.to_string_lossy()),
                     )
                 }),
         );

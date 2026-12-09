@@ -25,7 +25,7 @@ use kiana_ext_api::types::{
     ExtensionToolContextApi,
 };
 use kiana_ext_api::ui::ExtensionUiContext;
-use kiana_session_core::session_manager::ReadonlySessionManager;
+use kiana_session_core::session_manager::{ReadonlySessionManager, SessionManager};
 use tokio_util::sync::CancellationToken;
 
 /// 占位上下文的进程级实例（`model_registry` 等未覆写成员从这里借用）。
@@ -42,6 +42,7 @@ pub struct TestContext {
     pub cwd: PathBuf,
     /// `ctx.model`。
     pub model: Option<Model>,
+    session: Option<SessionManager>,
 }
 
 impl TestContext {
@@ -54,6 +55,16 @@ impl TestContext {
         Arc::new(TestContext {
             cwd: cwd.into(),
             model: None,
+            session: None,
+        })
+    }
+
+    pub fn with_session(cwd: &Path) -> Arc<dyn ExtensionToolContextApi> {
+        let session = SessionManager::in_memory(&cwd.to_string_lossy(), None, None).unwrap();
+        Arc::new(TestContext {
+            cwd: cwd.to_owned(),
+            model: None,
+            session: Some(session),
         })
     }
 
@@ -62,6 +73,7 @@ impl TestContext {
         Arc::new(TestContext {
             cwd: cwd.into(),
             model: Some(model),
+            session: None,
         })
     }
 }
@@ -84,7 +96,10 @@ impl ExtensionContextApi for TestContext {
     }
 
     fn session_manager(&self) -> &dyn ReadonlySessionManager {
-        fallback().session_manager()
+        self.session.as_ref().map_or_else(
+            || fallback().session_manager(),
+            |session| session as &dyn ReadonlySessionManager,
+        )
     }
 
     fn model_registry(&self) -> &ModelRegistry {

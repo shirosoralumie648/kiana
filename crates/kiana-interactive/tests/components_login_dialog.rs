@@ -14,8 +14,8 @@ use kiana_core::ansi::strip_ansi;
 use kiana_interactive::components::login_dialog::{
     LoginCancelledError, LoginClipboardCopy, LoginDialogComponent, LoginOpenBrowser, LoginSpawn,
 };
-use kiana_theme::init_theme;
 use kiana_tui::keybindings::{KeybindingsConfig, KeybindingsManager, set_keybindings};
+use kiana_tui::theme::init_theme;
 use kiana_tui::tui::{Component, Focusable, TuiMouseButton, TuiMouseEvent, TuiMouseEventType};
 
 const DEVICE_URI: &str = "https://example.com/device";

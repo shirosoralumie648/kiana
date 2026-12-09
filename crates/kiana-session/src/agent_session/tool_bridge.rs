@@ -1,6 +1,8 @@
 //! 管理 Bash 取消登记，并把自定义工具与 Task 委派桥接到会话线程。
 //! 会话门面和工具安装逻辑使用这些执行桥。
 
+mod continuation;
+
 use std::future::Future;
 
 use super::*;
@@ -29,18 +31,11 @@ impl Drop for BashAbortRegistration {
     }
 }
 
-/// 扩展 / SDK 工具的执行桥：把执行送回会话线程的常驻 `LocalSet`。
-///
-/// `Agent::begin_run` 用 `tokio::spawn` 驱动模型循环，任务不带 `LocalSet` 上下文；
-/// 扩展工具的 JavaScript 回调内部使用 `spawn_local`，直接在 agent 任务里执行会 panic
-/// （`spawn_local called from outside of a task::LocalSet`）。会话线程同时也是扩展
-/// 引擎所在线程，因此桥回会话 `LocalSet` 是唯一安全的位置。
-///
-/// task-local 不跨 `spawn_local` 传播：派生点必须捕获子代理的 cwd 覆盖与嵌套工具
-/// 作用域，并在桥内部重新安装。否则 `ctx.executeTool` 会退回父会话工具表，绕过
-/// SEC-01 的子代理授权边界。
+/// 在会话线程运行扩展工具，并恢复派发前捕获的子代理 cwd 和权限作用域。
+/// task-local 不跨 spawn_local 传播，直接使用父会话工具表会绕过 SEC-01。
 struct SessionThreadToolExecute {
     inner: Arc<dyn kiana_agent_core::types::AgentToolExecute>,
+    bridge: SessionThreadBridge,
 }
 
 impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
@@ -58,6 +53,7 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
         >,
     > {
         let inner = Arc::clone(&self.inner);
+        let bridge = self.bridge.clone();
         let tool_call_id = tool_call_id.to_string();
         let signal = signal.cloned();
         Box::pin(async move {
@@ -66,7 +62,8 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
             // 就会退回父会话工具表。
             let cwd = kiana_extensions::current_cwd_override();
             let nested_scope = kiana_extensions::current_nested_tool_scope();
-            let dispatch = async move {
+            let cancel = signal.clone();
+            let dispatch = move || async move {
                 // `execute()` 必须在作用域内**构造并轮询**：部分实现会在返回 future
                 // 之前同步读取 cwd/scope，先构造再包作用域会让它们看到 None。
                 let run = async move {
@@ -80,11 +77,10 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
                     None => run.await,
                 }
             };
-            match dispatch_local_abortable(dispatch).await {
-                Some(result) => result,
-                None => Err(kiana_agent_core::types::AgentToolError {
-                    message: "the session LocalSet is not running; cannot execute the custom tool"
-                        .to_string(),
+            match bridge.dispatch(cancel, dispatch).await {
+                Ok(result) => result,
+                Err(error) => Err(kiana_agent_core::types::AgentToolError {
+                    message: format!("cannot execute the custom tool: {error}"),
                     name: Some("SessionThreadToolError".to_string()),
                     stack: None,
                 }),
@@ -96,8 +92,10 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
 pub(super) fn bridge_custom_tool_execute(
     mut tool: kiana_agent_core::types::AgentTool,
 ) -> kiana_agent_core::types::AgentTool {
-    let inner = tool.execute.clone();
-    tool.execute = Arc::new(SessionThreadToolExecute { inner });
+    tool.execute = Arc::new(SessionThreadToolExecute {
+        inner: tool.execute.clone(),
+        bridge: SessionThreadBridge::bind(),
+    });
     tool
 }
 
@@ -106,6 +104,7 @@ pub(super) struct SessionTaskDelegator {
     pub(super) core: std::sync::Weak<Core>,
     pub(super) resource_loader_id: usize,
     pub(super) events: Arc<TaskEvents>,
+    pub(super) thread_bridge: SessionThreadBridge,
 }
 
 type RunKey = (String, WorkId, RunId);
@@ -198,20 +197,17 @@ impl SessionTaskDelegator {
         let core = self.core.clone();
         let resource_loader_id = self.resource_loader_id;
         let events = Arc::clone(&self.events);
-        Box::pin(async move {
-            run_on_session_thread(async move {
-                let core = core
-                    .upgrade()
-                    .ok_or_else(|| tool_error("the parent session has been dropped"))?;
-                let session = AgentSession {
-                    core,
-                    resource_loader_id,
-                };
-                run(session, events).await
-            })
-            .await
-            .ok_or_else(|| tool_error("the session LocalSet is not running"))?
-        })
+        let task = self.thread_bridge.dispatch_detached(move || async move {
+            let core = core
+                .upgrade()
+                .ok_or_else(|| tool_error("the parent session has been dropped"))?;
+            let session = AgentSession {
+                core,
+                resource_loader_id,
+            };
+            run(session, events).await
+        });
+        Box::pin(async move { task.await.map_err(|error| tool_error(error.to_string()))? })
     }
 }
 
@@ -278,15 +274,6 @@ impl AgentSession {
         if let Some(reason) = self.execution_refusal() {
             return Err(tool_error(format!("execution_refused: {reason}")));
         }
-        // Session agent budgets do not cover usage from an independent worker.
-        // Reject bounded launches until a host reservation can account for both.
-        if let Some(budget) = self.core.agent.budget()
-            && lock(&budget).config().is_enabled()
-        {
-            return Err(tool_error(
-                "worker_budget_unavailable: the session budget cannot reserve delegated usage",
-            ));
-        }
         Ok(())
     }
 
@@ -326,12 +313,23 @@ impl AgentSession {
                     .as_ref()
                     .and_then(|run| lock(&run.terminal).clone());
                 if let Some(status) = target.terminal.or(emitted_terminal.as_deref()) {
-                    return Ok(task_control_outcome(
-                        &handle,
-                        target.generation,
-                        "terminal",
-                        Some(status),
-                    ));
+                    let mut outcome =
+                        task_control_outcome(&handle, target.generation, "terminal", Some(status));
+                    // A terminal event follows the durable commit. Refresh an earlier running
+                    // snapshot and use the exact run if a continuation has already started.
+                    let work = if target.terminal.is_none() {
+                        self.load_task_work(&session_id, handle.work_id).await?
+                    } else {
+                        target.work
+                    };
+                    outcome.details["isolation"] = serde_json::json!(
+                        work.as_ref()
+                            .and_then(|work| work.runs.get(&handle.run_id.0))
+                            .filter(|run| run.parent_session_id == session_id)
+                            .and_then(|run| run.terminal_result())
+                            .and_then(|result| result.isolation.as_ref())
+                    );
+                    return Ok(outcome);
                 }
                 if cancel.is_cancelled() {
                     return Ok(task_control_outcome(
@@ -378,9 +376,17 @@ impl AgentSession {
         match operation {
             TaskControl::Send { mode, message } => {
                 if target.terminal.is_some() {
-                    return Err(tool_error(
-                        "task_is_terminal: the run cannot receive messages",
-                    ));
+                    if !target
+                        .work
+                        .as_ref()
+                        .and_then(WorkHeader::tip_run)
+                        .is_some_and(|run| run.request.resumable)
+                    {
+                        return Err(tool_error("task_is_terminal: the run is not resumable"));
+                    }
+                    return self
+                        .continue_task(events, session_id, &handle, target, message, cancel)
+                        .await;
                 }
                 let Some(agent) = target
                     .live
@@ -419,12 +425,17 @@ impl AgentSession {
                     return Err(tool_error("execution_refused: the session is read-only"));
                 }
                 if let Some(status) = target.terminal {
-                    return Ok(task_control_outcome(
-                        &handle,
-                        target.generation,
-                        "terminal",
-                        Some(status),
-                    ));
+                    let mut outcome =
+                        task_control_outcome(&handle, target.generation, "terminal", Some(status));
+                    outcome.details["isolation"] = serde_json::json!(
+                        target
+                            .work
+                            .as_ref()
+                            .and_then(WorkHeader::tip_run)
+                            .and_then(|run| run.terminal_result())
+                            .and_then(|result| result.isolation.as_ref())
+                    );
+                    return Ok(outcome);
                 }
                 if let Some(run) = target.live {
                     run.cancel.cancel();
@@ -461,42 +472,8 @@ impl AgentSession {
                 ))
             }
             TaskControl::Resume { prompt } => {
-                self.check_task_launch()?;
-                let work = target
-                    .work
-                    .ok_or_else(|| tool_error("task_resume_requires_work_store"))?;
-                if work.state.is_final() {
-                    return Err(tool_error("task_resume_not_resumable: Work is closed"));
-                }
-                let continuation = cancel.child_token();
-                let outcome = self
-                    .resume_work_with_options(
-                        handle.work_id,
-                        prompt,
-                        Some(continuation.clone()),
-                        WorkOptions::default()
-                            .with_event_sink(events.sink(session_id, continuation)),
-                    )
+                self.continue_task(events, session_id, &handle, target, prompt, cancel)
                     .await
-                    .map_err(|error| tool_error(format!("task_resume_rejected: {error}")))?;
-                let details = serde_json::json!({
-                    "workId": outcome.request.work_id,
-                    "runId": outcome.request.run_id,
-                    "generation": target.generation.saturating_add(1),
-                    "attempt": target.generation.saturating_add(1),
-                    "status": outcome.result.terminal.status(),
-                    "terminal": outcome.result.terminal,
-                    "storeError": outcome.store_error,
-                });
-                Ok(TaskOutcome {
-                    content: format!("task resumed as {}", outcome.request.run_id.0),
-                    details,
-                    is_error: outcome.store_error.is_some()
-                        || !matches!(
-                            outcome.result.terminal,
-                            crate::subagent::WorkTerminal::Success { .. }
-                        ),
-                })
             }
             TaskControl::Wait { .. } => unreachable!("wait handled above"),
         }
@@ -508,11 +485,6 @@ impl AgentSession {
         session_id: &str,
         handle: &TaskHandle,
     ) -> Result<TaskTarget, AgentToolError> {
-        if self.session_id() != session_id {
-            return Err(tool_error(
-                "task_handle_cross_domain: the conversation changed",
-            ));
-        }
         let live = lock(&events.active)
             .get(&(
                 session_id.to_string(),
@@ -520,20 +492,7 @@ impl AgentSession {
                 handle.run_id.clone(),
             ))
             .cloned();
-        let work = match self.durable_work_store() {
-            Some(store) => store
-                .load_work(session_id, handle.work_id)
-                .await
-                .map_err(task_store_error)?,
-            None => None,
-        };
-        if let Some(work) = &work
-            && !work.is_writable_by(session_id)
-        {
-            return Err(tool_error(
-                "task_handle_cross_domain: Work is owned by another conversation",
-            ));
-        }
+        let work = self.load_task_work(session_id, handle.work_id).await?;
         if let Some(record) = work.as_ref().and_then(WorkHeader::tip_run)
             && record.run_id == handle.run_id
         {
@@ -606,6 +565,34 @@ impl AgentSession {
         Err(tool_error(
             "task_handle_stale_or_unknown: work_id and run_id do not identify the current run",
         ))
+    }
+
+    async fn load_task_work(
+        &self,
+        session_id: &str,
+        work_id: WorkId,
+    ) -> Result<Option<WorkHeader>, AgentToolError> {
+        if self.session_id() != session_id {
+            return Err(tool_error(
+                "task_handle_cross_domain: the conversation changed",
+            ));
+        }
+        let work = match self.durable_work_store() {
+            Some(store) => store
+                .load_work(session_id, work_id)
+                .await
+                .map_err(task_store_error)?,
+            None => None,
+        };
+        if work
+            .as_ref()
+            .is_some_and(|work| !work.is_writable_by(session_id))
+        {
+            return Err(tool_error(
+                "task_handle_cross_domain: Work is owned by another conversation",
+            ));
+        }
+        Ok(work)
     }
 
     fn cleanup_task_approvals(&self, handle: &TaskHandle) -> Result<(), AgentToolError> {

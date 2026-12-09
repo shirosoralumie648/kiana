@@ -236,7 +236,7 @@ impl ContextHost for FakeHost {
                 on_error(Box::new(std::io::Error::other("compaction failed")));
             }
         } else if let Some(on_complete) = options.on_complete {
-            on_complete(kiana_compaction::CompactionResult {
+            on_complete(kiana_session_core::compaction::CompactionResult {
                 summary: "summary text".to_owned(),
                 first_kept_entry_id: "entry-1".to_owned(),
                 tokens_before: 42,
@@ -402,7 +402,7 @@ impl ContextHost for FakeHost {
         self.update(|state| state.execute_signal_cancelled = cancelled);
         let call = format!(
             "executeTool:{tool_call_id}:{name}:{}:{signal}",
-            serde_json::to_string(&args).unwrap_or_default()
+            kiana_json::stringify(&args)
         );
         self.record(call);
         let name = name.to_owned();
@@ -602,10 +602,11 @@ fn new_engine() -> Harness {
 
 /// 建一个 `ModelRegistry`（禁网、无凭证）。
 async fn new_model_registry() -> Arc<ModelRegistry> {
+    use kiana_ai::auth::credential_store::InMemoryCredentialStore;
     use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
-    let runtime = ModelRuntime::create(CreateModelRuntimeOptions::default())
-        .await
-        .expect("model runtime");
+    let options =
+        CreateModelRuntimeOptions::with_credentials(Arc::new(InMemoryCredentialStore::new()));
+    let runtime = ModelRuntime::create(options).await.expect("model runtime");
     Arc::new(ModelRegistry::new(Arc::new(runtime)))
 }
 
@@ -2527,7 +2528,7 @@ async fn model_registry_exposes_get_provider_and_a_map_refresh_result() {
         );
         assert!(harness.eval::<bool>("__ctx.modelRegistry.getProvider('nope') === undefined"));
         if let Some(provider) = &known_provider {
-            let literal = serde_json::to_string(provider).expect("provider literal");
+            let literal = kiana_json::js_string::js_quote(provider);
             assert!(harness.eval::<bool>(&format!(
                 "(() => {{ const p = __ctx.modelRegistry.getProvider({literal});                   return p !== undefined && p.id === {literal} &&                     Array.isArray(p.getModels()) && p.getModels().length > 0; }})()"
             )));
@@ -2634,7 +2635,9 @@ async fn model_registry_streams_events_and_the_final_result_to_js() {
         );
         assert_eq!(
             harness.eval::<String>("JSON.stringify(__events)"),
-            r#"["start","text_start","text_delta","text_end","done"]"#
+            r#"["start","text_start","text_delta","text_end","done"]"#,
+            "final stream error: {}",
+            harness.eval::<String>("String(globalThis.__result?.errorMessage)"),
         );
         assert_eq!(harness.eval::<String>("globalThis.__text"), "custom provider response");
         assert_eq!(
@@ -2745,7 +2748,11 @@ impl RegisteredHarness {
         let engine = std::rc::Rc::new(JsEngine::new().expect("create engine"));
         kiana_extensions::engine::install(&engine).expect("install prelude");
         context::install(&engine).expect("install context.js");
-        kiana_extensions::loader::install(std::rc::Rc::clone(&engine)).expect("install loader");
+        kiana_extensions::loader::install_with_host_config(
+            std::rc::Rc::clone(&engine),
+            &kiana_extensions::loader::js_host::JsHostConfig::trusted_compatibility(),
+        )
+        .expect("install loader");
         Self { engine }
     }
 

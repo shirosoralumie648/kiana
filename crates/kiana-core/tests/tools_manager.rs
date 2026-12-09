@@ -289,6 +289,27 @@ async fn get_latest_version_decodes_percent_encoded_tags() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn rejects_path_separators_in_percent_encoded_tags() {
+    let _guard = lock();
+    let _env = EnvGuard::clear(&ENV_KEYS);
+    let server = MockServer::start().await;
+    mount_redirect(
+        &server,
+        "sharkdp/fd",
+        "/sharkdp/fd/releases/tag/v1.0.0%2Fextra",
+        302,
+        "",
+    )
+    .await;
+    assert!(
+        get_latest_version_with_base("sharkdp/fd", &server.uri())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn get_latest_version_reports_malformed_percent_escapes() {
     let _guard = lock();
     let _env = EnvGuard::clear(&ENV_KEYS);
@@ -400,7 +421,7 @@ async fn ensure_tool_reports_offline_mode_through_the_callback() {
         statuses,
         vec![ToolStatus {
             kind: ToolStatusKind::Warning,
-            message: "fd not found. Offline mode enabled, skipping download.".to_string(),
+            message: "fd not found. Offline mode is enabled (KIANA_OFFLINE), skipping automatic download of fd. Unset KIANA_OFFLINE or set KIANA_OFFLINE=0 to allow network access.".to_string(),
         }]
     );
 }
@@ -413,7 +434,7 @@ async fn ensure_tool_treats_truthy_offline_values() {
     let directory = tempfile::tempdir().expect("temp dir");
     let env = injected_env("linux", "x64", directory.path());
 
-    for value in ["1", "true", "TRUE", "yes", "Yes"] {
+    for value in ["1", "true", " TRUE ", "yes", "Yes", " ON "] {
         // SAFETY: 测试串行化。
         unsafe { std::env::set_var("KIANA_OFFLINE", value) };
         let mut statuses: Vec<ToolStatus> = Vec::new();
@@ -422,8 +443,7 @@ async fn ensure_tool_treats_truthy_offline_values() {
         assert_eq!(statuses.len(), 1, "KIANA_OFFLINE={value}");
     }
 
-    // "0"/"no" 不是离线（与 version-check 的真值判定不同）。
-    for value in ["0", "no", ""] {
+    for value in ["0", " FaLsE ", "no", "off", ""] {
         // SAFETY: 测试串行化。
         unsafe { std::env::set_var("KIANA_OFFLINE", value) };
         let mut statuses: Vec<ToolStatus> = Vec::new();
@@ -439,6 +459,23 @@ async fn ensure_tool_treats_truthy_offline_values() {
             "KIANA_OFFLINE={value} must not be treated as offline"
         );
     }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn direct_tool_release_lookup_reports_offline_guidance() {
+    let _guard = lock();
+    let _env = EnvGuard::clear(&ENV_KEYS);
+    // SAFETY: The environment is serialized by the test lock.
+    unsafe { std::env::set_var("KIANA_OFFLINE", "on") };
+
+    let error = get_latest_version_with_base("sharkdp/fd", "invalid URL")
+        .await
+        .expect_err("offline mode blocks the lookup");
+    assert_eq!(
+        error.to_string(),
+        "Offline mode is enabled (KIANA_OFFLINE), skipping tool release lookup. Unset KIANA_OFFLINE or set KIANA_OFFLINE=0 to allow network access."
+    );
 }
 
 #[tokio::test]
@@ -613,6 +650,8 @@ async fn ensure_tool_downloads_extracts_and_installs_the_binary() {
     let asset_stem = "fd-v10.4.2-x86_64-unknown-linux-musl";
     let asset_name = format!("{asset_stem}.tar.gz");
     let archive = build_fd_archive(asset_stem);
+    use sha2::Digest;
+    let checksum = hex::encode(sha2::Sha256::digest(&archive));
 
     let server = MockServer::start().await;
     let location = format!("{}/sharkdp/fd/releases/tag/v10.4.2", server.uri());
@@ -621,7 +660,11 @@ async fn ensure_tool_downloads_extracts_and_installs_the_binary() {
         .and(path(format!(
             "/sharkdp/fd/releases/download/v10.4.2/{asset_name}"
         )))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-checksum-sha256", checksum.as_str())
+                .set_body_bytes(archive),
+        )
         .mount(&server)
         .await;
 

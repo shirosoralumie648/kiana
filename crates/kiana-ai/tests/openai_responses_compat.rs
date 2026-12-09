@@ -5,9 +5,10 @@ mod mock_http;
 
 use std::sync::Arc;
 
-use kiana_ai::api::openai_responses::OpenAIResponsesOptions;
+use kiana_ai::api::openai_responses::{OpenAIResponsesOptions, stream_simple};
 use kiana_ai::types::{
-    CacheRetention, Context, Model, ProviderHeaders, SimpleStreamOptions, StreamOptions, Tool,
+    CacheRetention, Context, Model, ModelThinkingLevel, ProviderHeaders, SimpleStreamOptions,
+    StreamOptions, ThinkingLevel, Tool,
 };
 use serde_json::{Value, json};
 
@@ -88,6 +89,54 @@ async fn omits_reasoning_when_no_reasoning_is_requested() {
 }
 
 #[tokio::test]
+async fn sends_distinct_efforts_and_clamps_an_unsupported_level_down() {
+    let mut model = mock_http::catalog_model("openai", "gpt-5.6-sol");
+    let adaptive = mock_http::catalog_model("openai", "gpt-6-sol");
+    for (level, effort) in [
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+    ] {
+        assert_eq!(
+            simple_reasoning_payload(&model, level).await["reasoning"]["effort"],
+            effort
+        );
+        let payload = simple_reasoning_payload(&adaptive, level).await;
+        let update = payload["input"]
+            .as_array()
+            .expect("request input")
+            .iter()
+            .find(|item| item["type"] == "configuration_update")
+            .expect("effort update");
+        assert_eq!(update["reasoning"]["effort"], effort);
+    }
+
+    model
+        .thinking_level_map
+        .as_mut()
+        .expect("seed effort map")
+        .insert(ModelThinkingLevel::Xhigh, None);
+    let payload = simple_reasoning_payload(&model, ThinkingLevel::Xhigh).await;
+    assert_eq!(payload["reasoning"]["effort"], "high");
+}
+
+async fn simple_reasoning_payload(model: &Model, level: ThinkingLevel) -> Value {
+    let mock = mock_http::MockHttp::single(completed_sse());
+    let stream = stream_simple(
+        model,
+        &mock_http::text_context("hi"),
+        SimpleStreamOptions {
+            base: mock_http::stream_options(&mock, "sk-test-key"),
+            reasoning: Some(level),
+            ..Default::default()
+        },
+    )
+    .expect("stream");
+    let _ = stream.result().await.expect("response");
+    mock.last_body()
+}
+
+#[tokio::test]
 async fn forwards_required_tool_choice() {
     let model = mock_http::catalog_model("openai", "gpt-5.4");
     let context = Context {
@@ -138,10 +187,10 @@ async fn sets_strict_mode_explicitly_for_cloudflare_openai_responses_tools() {
         ..Context::default()
     };
     let (payload, _) = capture_with_context(&model, context, "sk-test-key", None, None, None).await;
-    assert_eq!(payload["tools"][0]["name"], json!("ordinary"));
-    assert_eq!(payload["tools"][0]["strict"], json!(false));
-    assert_eq!(payload["tools"][1]["name"], json!("constrained"));
-    assert_eq!(payload["tools"][1]["strict"], json!(true));
+    assert_eq!(payload["tools"][0]["name"], json!("constrained"));
+    assert_eq!(payload["tools"][0]["strict"], json!(true));
+    assert_eq!(payload["tools"][1]["name"], json!("ordinary"));
+    assert_eq!(payload["tools"][1]["strict"], json!(false));
 }
 
 #[tokio::test]
@@ -228,7 +277,7 @@ async fn sets_cache_affinity_headers_and_clamps_prompt_cache_key() {
 #[tokio::test]
 async fn sets_cache_affinity_headers_for_proxy_requests() {
     let mut model = mock_http::catalog_model("openai", "gpt-5.4");
-    model.provider = "opencode".into();
+    model.provider = "proxy".into();
     model.base_url = "https://proxy.example.com/v1".into();
     let (_, mock) = capture_with_context(
         &model,
@@ -316,30 +365,6 @@ async fn uses_openai_no_session_format_when_configured() {
     );
     assert!(mock.last_header("x-session-id").is_none());
     assert_eq!(payload["prompt_cache_key"], json!("session-proxy"));
-
-    let opencode = mock_http::catalog_model("opencode", "gpt-5.4");
-    assert_eq!(
-        opencode
-            .compat
-            .as_ref()
-            .and_then(|c| c.get("sessionAffinityFormat")),
-        Some(&json!("openai-nosession"))
-    );
-    let (payload, mock) = capture_with_context(
-        &opencode,
-        Context::default(),
-        "sk-test-key",
-        Some("session-opencode"),
-        None,
-        None,
-    )
-    .await;
-    assert!(mock.last_header("session_id").is_none());
-    assert_eq!(
-        mock.last_header("x-client-request-id").as_deref(),
-        Some("session-opencode")
-    );
-    assert_eq!(payload["prompt_cache_key"], json!("session-opencode"));
 }
 
 #[tokio::test]

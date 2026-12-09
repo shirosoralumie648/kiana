@@ -166,6 +166,7 @@ impl ExecutionRecord {
             arguments: Some(arguments.clone()),
             output: None,
             status,
+            host_builtin: Some(true),
             seq,
         };
         Self {
@@ -178,7 +179,11 @@ impl ExecutionRecord {
 
     /// 重新计算并比对凭证（防止持久化后被改写）。
     pub fn verify(&self) -> bool {
-        if self.receipt.tool != self.tool || self.receipt.seq == 0 || self.receipt.tool.is_empty() {
+        if self.receipt.host_builtin != Some(true)
+            || self.receipt.tool != self.tool
+            || self.receipt.seq == 0
+            || self.receipt.tool.is_empty()
+        {
             return false;
         }
         if !is_sha256(&self.receipt.args_sha256) || !is_sha256(&self.receipt.output_sha256) {
@@ -1021,7 +1026,8 @@ fn contains_zero_test_shape(output: &str) -> bool {
     })
 }
 
-pub(crate) fn is_shell_tool(tool: &str) -> bool {
+/// 是否是允许提供测试执行证据的 shell 工具名（与离线 `work check` 共用单一定义）。
+pub fn is_shell_tool(tool: &str) -> bool {
     matches!(
         tool.to_ascii_lowercase().as_str(),
         "bash"

@@ -13,6 +13,11 @@ use kiana_codemode::runtime::protocol::{
 use kiana_codemode::{CodemodeDuring, CodemodeOutputItem};
 use serde_json::json;
 
+#[path = "support/json.rs"]
+mod test_json;
+
+use crate::test_json::serialize_json;
+
 // 守卫只检查对象与 `type` 标签（TS 的 `isWorkerToHostMessage`）。
 #[test]
 fn worker_to_host_guard_accepts_only_the_six_types() {
@@ -122,7 +127,7 @@ fn done_success_and_failure_share_the_done_tag() {
 
     // 往返。
     for message in [ok, error] {
-        let text = serde_json::to_string(&message).unwrap();
+        let text = serialize_json(&message).unwrap();
         assert_eq!(
             serde_json::from_str::<WorkerToHostMessage>(&text).unwrap(),
             message
@@ -224,7 +229,7 @@ fn host_result_fields_and_optional_keys() {
     // 写出文本是 JS 的 `1700000000000`（`JSON.stringify` 对该数字的输出）：
     // 直接 `to_string` 与「先 `to_value` 再走 `js_object::stringify`」两种路径一致。
     let expected = r#"{"type":"result","id":5,"ok":false,"payload":"boom","seq":2,"now":1700000000000,"properties":"{\"structuredOutput\":1}"}"#;
-    assert_eq!(serde_json::to_string(&deterministic).unwrap(), expected);
+    assert_eq!(serialize_json(&deterministic).unwrap(), expected);
     assert_eq!(
         kiana_json::js_object::stringify(&serde_json::to_value(&deterministic).unwrap()),
         expected
@@ -270,7 +275,7 @@ fn vm_start_data_serializes_with_camel_case_and_omits_undefined() {
     // JS 的 `JSON.stringify({memoryLimitBytes: 33554432})` 写 `33554432`（不是 `33554432.0`）。
     assert_eq!(encoded["memoryLimitBytes"], json!(33_554_432));
     assert!(
-        serde_json::to_string(&data)
+        serialize_json(&data)
             .unwrap()
             .contains("\"memoryLimitBytes\":33554432,"),
         "the JSON text must use the JavaScript number form"
@@ -282,7 +287,7 @@ fn vm_start_data_serializes_with_camel_case_and_omits_undefined() {
     assert_eq!(keys, vec!["first", "second"]);
 
     // 往返（key 序不变）。
-    let text = serde_json::to_string(&data).unwrap();
+    let text = serialize_json(&data).unwrap();
     assert_eq!(serde_json::from_str::<VmStartData>(&text).unwrap(), data);
 }
 
@@ -315,6 +320,7 @@ fn worker_data_wraps_start_data() {
 // 写入 journal / wire 的文本；这是当前稳定契约，改动需同步黄金值。
 // ---------------------------------------------------------------------------
 mod json_text_golden {
+    use crate::test_json::serialize_json;
     use kiana_codemode::runtime::protocol::{
         HostResult, HostToWorkerMessage, VmDeterministic, VmStartData,
     };
@@ -353,19 +359,19 @@ mod json_text_golden {
             duration_ms,
         };
         assert_eq!(
-            serde_json::to_string(&call(3.0)).unwrap(),
+            serialize_json(&call(3.0)).unwrap(),
             expected("call_duration")
         );
         assert_eq!(
-            serde_json::to_string(&call(1.5)).unwrap(),
+            serialize_json(&call(1.5)).unwrap(),
             expected("call_duration_frac")
         );
         assert_eq!(
-            serde_json::to_string(&call(0.000001)).unwrap(),
+            serialize_json(&call(0.000001)).unwrap(),
             expected("call_duration_small")
         );
         assert_eq!(
-            serde_json::to_string(&call(1e-7)).unwrap(),
+            serialize_json(&call(1e-7)).unwrap(),
             expected("call_duration_exp")
         );
     }
@@ -383,7 +389,7 @@ mod json_text_golden {
             (f64::INFINITY, "host_now_inf"),
         ] {
             assert_eq!(
-                serde_json::to_string(&host_result_with_now(now)).unwrap(),
+                serialize_json(&host_result_with_now(now)).unwrap(),
                 expected(name),
                 "now = {now:?}"
             );
@@ -407,7 +413,7 @@ mod json_text_golden {
                 seed: 7.0,
             }),
         };
-        assert_eq!(serde_json::to_string(&data).unwrap(), expected("vm_start"));
+        assert_eq!(serialize_json(&data).unwrap(), expected("vm_start"));
     }
 
     // `CodemodeSourceOptions` 的两个可选数字（`@options` 行解析结果）。
@@ -418,7 +424,7 @@ mod json_text_golden {
             timeout_ms: Some(1500.0),
         };
         assert_eq!(
-            serde_json::to_string(&options).unwrap(),
+            serialize_json(&options).unwrap(),
             expected("source_options")
         );
     }
@@ -434,10 +440,7 @@ mod json_text_golden {
             set,
             delete: vec![],
         };
-        assert_eq!(
-            serde_json::to_string(&writes).unwrap(),
-            expected("store_writes")
-        );
+        assert_eq!(serialize_json(&writes).unwrap(), expected("store_writes"));
 
         // 前导零键不是数组索引（`"01"` 保持插入序的末位）。
         let mut set = indexmap::IndexMap::new();
@@ -449,7 +452,7 @@ mod json_text_golden {
             delete: vec!["k".into()],
         };
         assert_eq!(
-            serde_json::to_string(&writes).unwrap(),
+            serialize_json(&writes).unwrap(),
             expected("store_writes_index_order")
         );
     }
@@ -467,7 +470,7 @@ mod json_text_golden {
             ])),
         };
         assert_eq!(
-            serde_json::to_string(&error).unwrap(),
+            serialize_json(&error).unwrap(),
             expected("outcome_properties")
         );
 
@@ -482,7 +485,7 @@ mod json_text_golden {
             store,
             deterministic: None,
         };
-        assert_eq!(serde_json::to_string(&data).unwrap(), expected("vm_store"));
+        assert_eq!(serialize_json(&data).unwrap(), expected("vm_store"));
     }
 
     // `"value": null` 是脚本返回的 JSON `null`；键缺失才是 `undefined`。
@@ -493,7 +496,7 @@ mod json_text_golden {
         )
         .unwrap();
         assert_eq!(
-            serde_json::to_string(&result).unwrap(),
+            serialize_json(&result).unwrap(),
             expected("result_null_value")
         );
         let CodemodeResult::Ok(ok) = &result else {
@@ -503,13 +506,13 @@ mod json_text_golden {
 
         let outcome: CodemodeOutcome = serde_json::from_str(r#"{"ok":true,"value":null}"#).unwrap();
         assert_eq!(
-            serde_json::to_string(&outcome).unwrap(),
+            serialize_json(&outcome).unwrap(),
             expected("outcome_null_value")
         );
 
         // 缺失 == `undefined`：写回时省略键。
         let absent: CodemodeOutcome = serde_json::from_str(r#"{"ok":true}"#).unwrap();
-        assert_eq!(serde_json::to_string(&absent).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(serialize_json(&absent).unwrap(), r#"{"ok":true}"#);
         assert_ne!(absent, outcome);
     }
 
@@ -521,11 +524,11 @@ mod json_text_golden {
         let without: kiana_codemode::CodemodeHostCall =
             serde_json::from_str(r#"{"id":1,"target":"tool","name":"x"}"#).unwrap();
         assert_eq!(
-            serde_json::to_string(&with_null).unwrap(),
+            serialize_json(&with_null).unwrap(),
             expected("host_call_null_args")
         );
         assert_eq!(
-            serde_json::to_string(&without).unwrap(),
+            serialize_json(&without).unwrap(),
             expected("host_call_absent_args")
         );
         assert_ne!(with_null, without);
@@ -537,6 +540,7 @@ mod json_text_golden {
     // `1e21`、`2^53` 附近、次正规数、最大有限数；键集合覆盖整数索引、前导零、`4294967295`、
     // 负数、非 ASCII 与插入序。
     mod differential_corpus {
+        use crate::test_json::serialize_json;
         use kiana_codemode::runtime::protocol::{HostResult, HostToWorkerMessage, VmStartData};
         use kiana_codemode::types::CodemodeOutcomeErr;
         use kiana_codemode::{CodemodeCall, CodemodeCallStatus, CodemodeStoreWrites};
@@ -553,7 +557,7 @@ mod json_text_golden {
                 let text = row["text"].as_str().expect("text");
                 let value: f64 = text.parse().expect("f64");
                 assert_eq!(
-                    serde_json::to_string(&CodemodeCall {
+                    serialize_json(&CodemodeCall {
                         name: "t".into(),
                         status: CodemodeCallStatus::Ok,
                         duration_ms: value,
@@ -570,7 +574,7 @@ mod json_text_golden {
                     now: Some(value),
                     properties: None,
                 });
-                let encoded = serde_json::to_string(&host).unwrap();
+                let encoded = serialize_json(&host).unwrap();
                 // `now` 的文本与 `JSON.stringify({now: value})` 的 `now` 部分相同。
                 let expected_now = row["value"].as_str().unwrap();
                 let start = encoded.find("\"now\":").expect("now key") + 6;
@@ -594,7 +598,7 @@ mod json_text_golden {
                     set.insert(key.clone(), serde_json::json!(index));
                 }
                 assert_eq!(
-                    serde_json::to_string(&CodemodeStoreWrites {
+                    serialize_json(&CodemodeStoreWrites {
                         set: set.clone(),
                         delete: vec![],
                     })
@@ -603,7 +607,7 @@ mod json_text_golden {
                     "store writes for {keys:?}"
                 );
                 assert_eq!(
-                    serde_json::to_string(&CodemodeOutcomeErr {
+                    serialize_json(&CodemodeOutcomeErr {
                         ok: false,
                         message: "m".into(),
                         properties: Some(set),
@@ -617,7 +621,7 @@ mod json_text_golden {
                     store.insert(key.clone(), index.to_string());
                 }
                 assert_eq!(
-                    serde_json::to_string(&VmStartData {
+                    serialize_json(&VmStartData {
                         code: "1".into(),
                         tools: vec![],
                         globals: vec![],

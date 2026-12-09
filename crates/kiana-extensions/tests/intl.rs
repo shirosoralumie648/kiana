@@ -134,8 +134,8 @@ fn segmenter_word_uses_the_cjk_dictionary() {
         assert_eq!(
             harness.eval::<String>(&format!(
                 r#"JSON.stringify([...new Intl.Segmenter({locale}, {{granularity:"word"}}).segment({text})].map(s => [s.segment, s.index, s.isWordLike]))"#,
-                locale = serde_json::to_string(locale).expect("locale json"),
-                text = serde_json::to_string(text).expect("text json"),
+                locale = kiana_json::js_string::js_quote(locale),
+                text = kiana_json::js_string::js_quote(text),
             )),
             expected,
             "word segmentation for {locale} {text}"

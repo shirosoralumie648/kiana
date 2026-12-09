@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiana_mcp::auth_provider::{
-    AuthProvider, FetchByteStream, FetchResponse, McpFetch, McpTransportError, ReqwestFetch,
-    UnauthorizedContext,
+    AuthProvider, FetchBody, FetchByteStream, FetchInit, FetchResponse, McpFetch,
+    McpTransportError, ReqwestFetch, UnauthorizedContext,
 };
+use kiana_mcp::client::{ConnectionState, McpClient, McpClientOptions};
 use kiana_mcp::protocol_types::LATEST_PROTOCOL_VERSION;
 use kiana_mcp::transports::streamable_http::{
     ConsumeSseOptions, SseEvent, StreamableHttpReconnectOptions, StreamableHttpTransport,
@@ -723,6 +724,109 @@ async fn resumes_a_response_stream_the_server_closed_before_answering() {
     );
     assert_eq!(*resume_headers.lock().unwrap(), vec!["1".to_owned()]);
     assert!(harness.drain_errors().is_empty());
+    harness.transport().close().await.expect("close");
+}
+
+struct StreamRecoveryFetch {
+    get_status: u16,
+    get_cursors: Mutex<Vec<Option<String>>>,
+    deletes: AtomicUsize,
+}
+
+impl StreamRecoveryFetch {
+    fn new(get_status: u16) -> Self {
+        Self {
+            get_status,
+            get_cursors: Mutex::new(Vec::new()),
+            deletes: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl McpFetch for StreamRecoveryFetch {
+    async fn fetch(&self, _url: &Url, init: FetchInit) -> Result<FetchResponse, McpTransportError> {
+        let mut headers = http::HeaderMap::new();
+        let (status, body) = match init.method {
+            http::Method::GET => {
+                self.get_cursors
+                    .lock()
+                    .unwrap()
+                    .push(init.headers.get("last-event-id").map(ToOwned::to_owned));
+                (self.get_status, Vec::new())
+            }
+            http::Method::DELETE => {
+                self.deletes.fetch_add(1, Ordering::SeqCst);
+                (204, Vec::new())
+            }
+            http::Method::POST => {
+                let Some(FetchBody::Text(body)) = init.body else {
+                    panic!("expected an MCP message");
+                };
+                let message: Value = serde_json::from_str(&body).expect("MCP message");
+                match message["method"].as_str() {
+                    Some("initialize") => {
+                        headers.insert("content-type", "application/json".parse().unwrap());
+                        headers.insert("mcp-session-id", "session-1".parse().unwrap());
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {
+                                "protocolVersion": LATEST_PROTOCOL_VERSION,
+                                "capabilities": {},
+                                "serverInfo": { "name": "sse-fixture", "version": "1.0.0" },
+                            },
+                        });
+                        (
+                            200,
+                            serde_json::to_vec(&response).expect("MCP initialize result"),
+                        )
+                    }
+                    Some("notifications/initialized") => (202, Vec::new()),
+                    Some("tools/call") => {
+                        headers.insert("content-type", "text/event-stream".parse().unwrap());
+                        (200, b"id: response-1\ndata:\n\n".to_vec())
+                    }
+                    method => panic!("unexpected MCP method {method:?}"),
+                }
+            }
+            method => panic!("unexpected HTTP method {method}"),
+        };
+        Ok(FetchResponse::from_bytes(status, headers, body))
+    }
+}
+
+#[tokio::test]
+async fn stops_response_stream_recovery_on_the_first_http_405() {
+    let fetch = Arc::new(StreamRecoveryFetch::new(405));
+    let harness = Harness::new(
+        StreamableHttpTransport::new(StreamableHttpTransportOptions {
+            fetch: Some(fetch.clone()),
+            open_get_stream: Some(false),
+            reconnect: Some(StreamableHttpReconnectOptions {
+                initial_delay_ms: Some(100),
+                max_delay_ms: Some(100),
+                ..StreamableHttpReconnectOptions::default()
+            }),
+            ..options("http://127.0.0.1/mcp")
+        })
+        .expect("transport"),
+    );
+    connect(&harness).await;
+    send_request(&harness, 2.0, "tools/call", None).await;
+    let message = harness
+        .next_message(|message| id_matches(message, 2.0))
+        .await;
+    assert_eq!(message["error"]["code"], -32603);
+    assert!(
+        message["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("HTTP 405"))
+    );
+    assert_eq!(
+        *fetch.get_cursors.lock().unwrap(),
+        [Some("response-1".to_owned())]
+    );
     harness.transport().close().await.expect("close");
 }
 
@@ -1712,20 +1816,64 @@ async fn classifies_an_expired_established_session() {
     harness.transport().close().await.expect("close");
 }
 
+#[tokio::test]
+async fn an_expired_get_stream_closes_the_client_and_notifies_its_listener() {
+    let fetch = Arc::new(StreamRecoveryFetch::new(404));
+    let client = McpClient::new(McpClientOptions::new("test", "1").with_session_recovery(false));
+    let (close_tx, mut close_rx) = unbounded_channel();
+    let _close = client.on_close(Arc::new(move || {
+        close_tx.send(()).expect("close receiver");
+        Ok(())
+    }));
+    let (error_tx, mut error_rx) = unbounded_channel();
+    let _error = client.on_error(Arc::new(move |error| {
+        error_tx.send(error.clone()).expect("error receiver");
+        Ok(())
+    }));
+    let transport = Arc::new(
+        StreamableHttpTransport::new(StreamableHttpTransportOptions {
+            fetch: Some(fetch.clone()),
+            ..options("http://127.0.0.1/mcp")
+        })
+        .expect("transport"),
+    );
+    client.connect(transport.clone()).await.expect("connect");
+    let expiry = tokio::time::timeout(Duration::from_secs(2), error_rx.recv())
+        .await
+        .expect("session expiry notification")
+        .expect("typed error");
+    assert!(expiry.is_session_expired());
+    tokio::time::timeout(Duration::from_secs(2), close_rx.recv())
+        .await
+        .expect("close notification")
+        .expect("close event");
+    assert_eq!(client.connection_state(), ConnectionState::Closed);
+    let error = transport
+        .send(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            McpTransportSendOptions::none(),
+        )
+        .await
+        .expect_err("expired transport is closed");
+    assert_eq!(error.name(), "McpConnectionClosedError");
+    transport.close().await.expect("idempotent close");
+    assert!(close_rx.try_recv().is_err());
+    assert_eq!(*fetch.get_cursors.lock().unwrap(), [None]);
+    assert_eq!(fetch.deletes.load(Ordering::SeqCst), 0);
+}
+
 // ---------------------------------------------------------------------------
 // 黄金向量：由 TS 参考实现生成（`tests/fixtures/sse_vectors.json`）
 // ---------------------------------------------------------------------------
 
-/// `crates/kiana-mcp/tests/fixtures/sse_vectors.json` 由
-/// `/home/ctyun/kiana-work/scratch/kiana-mcp__transports-http/sse_vectors.mjs` 在 node 26 上跑
-/// **未修改的** TS 实现生成（§17.1 的逐字测试与 §30.28 的实测向量）。
+/// TS 参考实现的行为向量与 EOF 回归用例。截断事件应保留上一个完整事件的恢复点。
 ///
 /// 覆盖：CRLF/注释/多行 data、只有 id 的事件、空 id、含 NUL 的 id、`retry` 的
-/// `+5`/`5.0`/` 5`/`-5`/`007`/`Infinity`/空串、无冒号字段、自定义/空 event、EOF 冲刷、
+/// `+5`/`5.0`/` 5`/`-5`/`007`/`Infinity`/空串、无冒号字段、自定义/空 event、EOF 丢弃未完成的事件、
 /// 纯注释、dispatch 后 id 清空、冒号后的空格/tab、裸 CR、未知字段、跨 chunk 拆分的多字节字符、
 /// 流首 BOM、非法 UTF-8。
 #[tokio::test]
-async fn matches_the_typescript_reference_on_sse_vectors() {
+async fn parses_sse_test_vectors() {
     let raw = include_str!("fixtures/sse_vectors.json");
     let cases: Vec<Value> = serde_json::from_str(raw).expect("fixture");
     assert!(cases.len() >= 30);
@@ -2024,13 +2172,7 @@ async fn unsupported_content_types_and_get_content_types_use_the_typescript_mess
 async fn a_null_body_json_response_is_a_syntax_error_like_response_json() {
     // 回归：评审 finding #1（major）。
     //
-    // TS 的 JSON 分支只写 `const body = await response.json()`，**不**看 `response.body`。
-    // fetch 把 101/103/204/205/304 定为无体状态，`Response.text()` 一律是 `""`，于是
-    // `JSON.parse("")` 抛 `SyntaxError: Unexpected end of JSON input`——服务器在 205 上发的
-    // 字节被丢弃。TS 参考实测（真实 socket、205 + `{"jsonrpc":"2.0","id":2,…}`）：
-    // `SyntaxError | "Unexpected end of JSON input"`，`messages: []`。
-    //
-    // 204 与 202 先被 202/204 分支拦截，205 是唯一走得到的无体 JSON 状态。
+    // HTTP 205 禁止响应体。即使服务端错误地发送了字节，也不得派发为 JSON-RPC 消息。
     let server = start_server(|request, response, _records| async move {
         if request.method != "POST" {
             return protocol_handler(request, response, None).await;
@@ -2066,7 +2208,9 @@ async fn a_null_body_json_response_is_a_syntax_error_like_response_json() {
         .await
         .expect_err("205 + JSON must fail like Response.json() on a null body");
     assert_eq!(error.name(), "SyntaxError");
-    assert_eq!(error.to_string(), "Unexpected end of JSON input");
+    assert!(error.message().contains("HTTP 205"));
+    assert!(error.message().contains("tools/call"));
+    assert!(error.message().contains("Check that the endpoint"));
     // 什么都不能发出去（TS 在 `emitMessage` 之前就抛了）。
     assert_eq!(harness.drain_messages().len(), 0);
     harness.transport().close().await.expect("close");

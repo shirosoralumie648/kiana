@@ -3,18 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use kiana_session::work_d0::{CandidateRevision, ClauseId, IntentRevision, WorkUid};
-use kiana_session::work_d3::verifier::{
+use crate::work_d3::verifier::{
     ConflictGate, ConflictReproducer, HostSuiteRunner, IndependentHostVerifier, VerificationInputs,
 };
-use kiana_session::work_d3::workspace::{
+use crate::work_d3::workspace::{
     ArtifactBlobs, ArtifactEntry, BaseFiles, EnvironmentFingerprint, FrozenManifest, FrozenSpec,
     TestSuiteManifest, baseline_digest,
 };
-use kiana_session::work_d3::{
+use crate::work_d3::{
     AcceptanceProjection, IndependentVerifier, VerificationReceipt, VerificationRequest,
     VerifierError, VerifierProfileDigest,
 };
+use kiana_session::work_d0::{CandidateRevision, ClauseId, IntentRevision, WorkUid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;

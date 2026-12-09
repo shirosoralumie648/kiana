@@ -60,7 +60,7 @@
 //! # 失败模式
 //!
 //! - 非 2xx：按 `content-type` 决定是否 `JSON.parse` 响应体，再包成 [`GoogleFailure`]；
-//!   只有 400–599 才带 `status`，而 `status` 决定 [`retry_google_request`] 是否重试。
+//!   只有 400–599 才公开 `status`，重试依据实际 HTTP 状态与 `Retry-After`。
 //! - 流内错误：每个原始 chunk 先整体试解析，若 `error.code` 在 400–599 立即终止。
 //! - 取消：`StreamOptions.signal` 在重试退避与读 chunk 时都会检查，分别产生
 //!   `"Request aborted"` 与 `ABORTED_MESSAGE`。
@@ -79,21 +79,34 @@ use base64::Engine as _;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+mod adc_cache;
+
+use self::adc_cache::{
+    AccessToken, impersonated_token_lifetime, relative_token_lifetime, vertex_access_token,
+};
 use crate::api::constrained_sampling::{
     get_json_schema_tool_parameters, resolve_json_schema_strict_sampling,
 };
 use crate::api::kiana_messages::{Utf8StreamDecoder, next_chunk};
+use crate::api::simple_options::{
+    clamp_max_tokens_to_context, clamp_thinking_budget_to_answer_room,
+    thinking_budget_for_model_level,
+};
 use crate::api::transform_messages::{NormalizeToolCallIdFn, transform_messages_with};
 use crate::error::{AiError, AiErrorKind};
 use crate::http::{ByteStream, HttpRequest};
+use crate::models::clamp_thinking_level;
 use crate::types::{
-    AssistantContentBlock, ClientIdentity, ImageContent, JsonObject, Message, Model, ProviderEnv,
-    ProviderHeaders, StopReason, StreamOptions, TextContent, Tool, TranscriptContext, UserContent,
+    AssistantContentBlock, ClientIdentity, ImageContent, JsonObject, Message, Model,
+    ModelThinkingLevel, ProviderEnv, ProviderHeaders, SimpleStreamOptions, StopReason,
+    StreamOptions, TextContent, ThinkingLevel, Tool, TranscriptContext, UserContent,
     UserContentBlock,
 };
 use crate::utils::identity::{ClientIdentityTarget, get_identity_headers};
 use crate::utils::provider_env::get_provider_env_value;
-use crate::utils::provider_retry::{ProviderError, is_retryable_provider_error};
+use crate::utils::provider_retry::{
+    ProviderError, get_retry_delay_ms, is_retryable_provider_error,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::transcript::{
     collapse_system_messages, get_initial_system_message, without_initial_system_message,
@@ -118,12 +131,14 @@ pub enum GoogleApiThinkingLevel {
     Medium,
     /// Kiana `high` 映射到的档位。
     High,
+    /// Google 原生 `XHIGH` 档位。
+    Xhigh,
 }
 
 impl GoogleApiThinkingLevel {
     /// SDK 枚举的字符串值（线上逐字）。
     ///
-    /// 与 [`GoogleApiThinkingLevel::parse`] 互为逆映射（仅限五个已知值）。
+    /// 与 [`GoogleApiThinkingLevel::parse`] 互为逆映射。
     pub fn as_str(self) -> &'static str {
         match self {
             GoogleApiThinkingLevel::Unspecified => "THINKING_LEVEL_UNSPECIFIED",
@@ -131,12 +146,13 @@ impl GoogleApiThinkingLevel {
             GoogleApiThinkingLevel::Low => "LOW",
             GoogleApiThinkingLevel::Medium => "MEDIUM",
             GoogleApiThinkingLevel::High => "HIGH",
+            GoogleApiThinkingLevel::Xhigh => "XHIGH",
         }
     }
 
     /// 从线上字符串解析（**区分大小写**；未知值按 `Unspecified`）。
     ///
-    /// 只接受 [`GoogleApiThinkingLevel::as_str`] 产出的五个全大写值；小写或空串都会落到
+    /// 只接受 [`GoogleApiThinkingLevel::as_str`] 产出的全大写值；小写或空串都会落到
     /// `Unspecified`，不会报错。调用方是 `google_generative_ai::parse_google_thinking`，
     /// 用来解析 `extra.thinking.level`。
     pub fn parse(value: &str) -> Self {
@@ -145,16 +161,13 @@ impl GoogleApiThinkingLevel {
             "LOW" => GoogleApiThinkingLevel::Low,
             "MEDIUM" => GoogleApiThinkingLevel::Medium,
             "HIGH" => GoogleApiThinkingLevel::High,
+            "XHIGH" => GoogleApiThinkingLevel::Xhigh,
             _ => GoogleApiThinkingLevel::Unspecified,
         }
     }
 }
 
-/// `ResolvedGoogleThinkingLevel = Exclude<ThinkingLevel, "xhigh" | "max">`。
-///
-/// Google 只认四档思考等级；`xhigh`/`max` 必须由模型的 `thinking_level_map` 先折到某一档，
-/// 否则 [`resolve_google_thinking_level`] 会返回错误。该类型只在小写等级名之间转换
-/// （见 [`ResolvedGoogleThinkingLevel::as_str`]），不会直接上线。
+/// GenerateContent 离散思考档位。`max` 需要显式映射至服务端支持的档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResolvedGoogleThinkingLevel {
     /// Kiana 等级名 `minimal`。
@@ -165,6 +178,8 @@ pub enum ResolvedGoogleThinkingLevel {
     Medium,
     /// Kiana 等级名 `high`。
     High,
+    /// Kiana 等级名 `xhigh`。
+    Xhigh,
 }
 
 impl ResolvedGoogleThinkingLevel {
@@ -176,18 +191,18 @@ impl ResolvedGoogleThinkingLevel {
             ResolvedGoogleThinkingLevel::Low => "low",
             ResolvedGoogleThinkingLevel::Medium => "medium",
             ResolvedGoogleThinkingLevel::High => "high",
+            ResolvedGoogleThinkingLevel::Xhigh => "xhigh",
         }
     }
 }
 
 /// `resolveGoogleThinkingLevel(model, level)`。
 ///
-/// 把 Kiana 的 [`crate::types::ThinkingLevel`] 解析成 Google 支持的四个档位之一。解析顺序：
+/// 把 Kiana 的 [`crate::types::ThinkingLevel`] 解析成 Google 的离散档位。解析顺序：
 ///
 /// 1. 用 `model.thinking_level_map` 做模型级覆盖：查到字符串就取小写值；字段缺失或映射值
 ///    为 `null` 都回退到 Kiana 等级名本身（对应 TS 的 `typeof mapped === "string"`）；
-/// 2. 只接受 `minimal` / `low` / `medium` / `high`。`xhigh`、`max` 没有 Google 对应档位，
-///    除非模型映射把它们折到上述四档，否则报错。
+/// 2. 只接受 `minimal` / `low` / `medium` / `high` / `xhigh`。
 ///
 /// # 错误
 ///
@@ -202,7 +217,7 @@ pub fn resolve_google_thinking_level(
     let mapped = model
         .thinking_level_map
         .as_ref()
-        .and_then(|map| map.get(&google_model_thinking_level(level)));
+        .and_then(|map| map.get(&ModelThinkingLevel::from(level)));
     let resolved = match mapped {
         Some(Some(value)) => value.to_lowercase(),
         _ => thinking_level_name(level).to_string(),
@@ -212,6 +227,7 @@ pub fn resolve_google_thinking_level(
         "low" => Ok(ResolvedGoogleThinkingLevel::Low),
         "medium" => Ok(ResolvedGoogleThinkingLevel::Medium),
         "high" => Ok(ResolvedGoogleThinkingLevel::High),
+        "xhigh" => Ok(ResolvedGoogleThinkingLevel::Xhigh),
         _ => Err(AiError::new(
             AiErrorKind::Request,
             format!(
@@ -222,19 +238,6 @@ pub fn resolve_google_thinking_level(
                 js_string_of_option(mapped)
             ),
         )),
-    }
-}
-
-fn google_model_thinking_level(
-    level: crate::types::ThinkingLevel,
-) -> crate::types::ModelThinkingLevel {
-    match level {
-        crate::types::ThinkingLevel::Minimal => crate::types::ModelThinkingLevel::Minimal,
-        crate::types::ThinkingLevel::Low => crate::types::ModelThinkingLevel::Low,
-        crate::types::ThinkingLevel::Medium => crate::types::ModelThinkingLevel::Medium,
-        crate::types::ThinkingLevel::High => crate::types::ModelThinkingLevel::High,
-        crate::types::ThinkingLevel::Xhigh => crate::types::ModelThinkingLevel::Xhigh,
-        crate::types::ThinkingLevel::Max => crate::types::ModelThinkingLevel::Max,
     }
 }
 
@@ -361,7 +364,7 @@ pub fn uses_google_thinking_level(model: &Model) -> bool {
 
 /// `toGoogleThinkingLevel(level)`。
 ///
-/// 四档一一映射（`minimal` → `MINIMAL` …）。输入已由 [`resolve_google_thinking_level`]
+/// 档位一一映射（`minimal` → `MINIMAL` …）。输入已由 [`resolve_google_thinking_level`]
 /// 校验过，所以本函数不会失败，也没有兜底分支。
 pub fn to_google_thinking_level(level: ResolvedGoogleThinkingLevel) -> GoogleApiThinkingLevel {
     match level {
@@ -369,6 +372,7 @@ pub fn to_google_thinking_level(level: ResolvedGoogleThinkingLevel) -> GoogleApi
         ResolvedGoogleThinkingLevel::Low => GoogleApiThinkingLevel::Low,
         ResolvedGoogleThinkingLevel::Medium => GoogleApiThinkingLevel::Medium,
         ResolvedGoogleThinkingLevel::High => GoogleApiThinkingLevel::High,
+        ResolvedGoogleThinkingLevel::Xhigh => GoogleApiThinkingLevel::Xhigh,
     }
 }
 
@@ -381,52 +385,14 @@ pub fn to_google_sdk_thinking_level(level: GoogleApiThinkingLevel) -> &'static s
     level.as_str()
 }
 
-/// `getDisabledGoogleThinkingConfig(model)`。
-///
-/// TS: `clampThinkingLevel(model, "off")` → `resolveGoogleThinkingLevel(model, fallback)`，
-/// 因此自定义 `thinkingLevelMap` 会参与映射，映射非法时抛错。
-///
-/// 返回要写进 `generationConfig.thinkingConfig` 的对象，三种结果：
-///
-/// - 模型不支持离散等级 → `{"thinkingBudget": 0}`（用预算关闭思考）；
-/// - 支持离散等级、且 `clampThinkingLevel(model, "off")` 仍是 `off` → 同样发
-///   `thinkingBudget: 0`；
-/// - `off` 被模型钳到更高的最低档 → 发该档的 `{"thinkingLevel": "..."}`，
-///   因为这类模型无法真正关闭思考。
-///
-/// # 错误
-///
-/// 仅当模型级映射把回退档映射到四档之外时返回 [`AiErrorKind::Request`]。
+/// 允许关闭时返回零预算。模型无法关闭思考时返回 `null`，请求不发送档位覆盖。
 pub fn get_disabled_google_thinking_config(model: &Model) -> Result<Value, AiError> {
-    // 旧协议模型没有 thinkingLevel 字段，只能发预算 0。
-    if !uses_google_thinking_level(model) {
-        return Ok(object([("thinkingBudget", Value::from(0))]));
+    if !crate::models::get_supported_thinking_levels(model).contains(&ModelThinkingLevel::Off)
+        || model.id.contains("gemini-2.5-pro")
+    {
+        return Ok(Value::Null);
     }
-    let fallback =
-        crate::models::clamp_thinking_level(model, crate::types::ModelThinkingLevel::Off);
-    // 钳完仍是 off：模型允许真正关闭思考。
-    if fallback == crate::types::ModelThinkingLevel::Off {
-        return Ok(object([("thinkingBudget", Value::from(0))]));
-    }
-    let resolved = resolve_google_thinking_level(model, model_level_to_thinking_level(fallback))?;
-    Ok(object([(
-        "thinkingLevel",
-        Value::String(to_google_thinking_level(resolved).as_str().into()),
-    )]))
-}
-
-fn model_level_to_thinking_level(
-    level: crate::types::ModelThinkingLevel,
-) -> crate::types::ThinkingLevel {
-    match level {
-        crate::types::ModelThinkingLevel::Off => crate::types::ThinkingLevel::Minimal,
-        crate::types::ModelThinkingLevel::Minimal => crate::types::ThinkingLevel::Minimal,
-        crate::types::ModelThinkingLevel::Low => crate::types::ThinkingLevel::Low,
-        crate::types::ModelThinkingLevel::Medium => crate::types::ThinkingLevel::Medium,
-        crate::types::ModelThinkingLevel::High => crate::types::ThinkingLevel::High,
-        crate::types::ModelThinkingLevel::Xhigh => crate::types::ThinkingLevel::Xhigh,
-        crate::types::ModelThinkingLevel::Max => crate::types::ThinkingLevel::Max,
-    }
+    Ok(object([("thinkingBudget", Value::from(0))]))
 }
 
 /// `isThinkingPart(part)`：`part.thought === true`。
@@ -1140,8 +1106,7 @@ pub struct GoogleHttpOptions {
 ///
 /// 两个适配器分别用 [`create_gemini_client`]（Gemini Developer API）和
 /// [`build_vertex_http_options`] + `google_vertex::create_client`（Vertex）构造它，再交给
-/// [`request_stream`]。本结构只保存构造参数，不持有 HTTP 连接或 token 缓存——
-/// 每次请求都会重新走一遍凭据链（见 `vertex_access_token`）。
+/// [`request_stream`]。本结构只保存构造参数，HTTP 连接与 ADC 令牌由共享缓存管理。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GoogleClientConfig {
     /// `true` 走 Vertex AI（`aiplatform.googleapis.com` 或区域域名 + `projects/...` 路径）；
@@ -1448,8 +1413,6 @@ pub fn base_url_includes_api_version(base_url: &str) -> bool {
 
 /// Google 请求失败（`ApiError` 的可观察形态）。
 ///
-/// TS 的 `@google/genai` 抛 `ApiError`：有 `status` 属性、没有 `headers`。Rust 用这个轻量
-/// 结构承载同样的两个可观察字段：`status` 供 [`retry_google_request`] 判断可重试性，
 /// [`GoogleFailure::display`] 供适配器写进错误事件的 `error_message`。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoogleFailure {
@@ -1457,13 +1420,12 @@ pub struct GoogleFailure {
     pub message: String,
     /// HTTP 状态。主请求的 `throw_error_if_not_ok` 与流内 `error.code` 只在 400–599 设置；
     /// ADC token、impersonation、metadata 等辅助路径对任意非 2xx（如 302/304）也会通过
-    /// [`GoogleFailure::with_status`] 设置。`None` 表示传输错误或 JSON 解析错误，
-    /// **不会**被重试。
+    /// [`GoogleFailure::with_status`] 设置。`None` 表示缺少可公开的 HTTP 状态。
     pub status: Option<u16>,
 }
 
 impl GoogleFailure {
-    /// 构造不带状态的失败（传输/解析错误），这类错误不会被重试。
+    /// 构造不带状态的失败（传输或解析错误）。
     pub fn new(message: impl Into<String>) -> Self {
         GoogleFailure {
             message: message.into(),
@@ -1471,8 +1433,7 @@ impl GoogleFailure {
         }
     }
 
-    /// 构造带 HTTP 状态的失败；只有带状态且状态可重试的错误才会被
-    /// [`retry_google_request`] 重试。
+    /// 构造带 HTTP 状态的失败。
     pub fn with_status(message: impl Into<String>, status: u16) -> Self {
         GoogleFailure {
             message: message.into(),
@@ -1491,27 +1452,7 @@ impl GoogleFailure {
     }
 }
 
-/// `retryGoogleRequest(request, options)`。
-///
-/// 重试条件与 `utils::provider_retry` 相同（`max_retries` 默认 0；只重试
-/// 408/409/429/5xx），区别是 Google 的 `ApiError` 没有 `headers`，所以永远走指数退避：
-/// 不读 `retry-after`，也不会用到 `max_retry_delay_ms`。
-///
-/// 只重试 `status.is_some()` 的错误：TS 用 `"status" in error` 区分 SDK 的 `ApiError`
-/// 与 fetch 抛出的 `TypeError`，后者第一次就原样返回。退避公式：
-/// `min(0.5 * 2^retry_index, 8) 秒 * (1 - random * 0.25)`，`random` 是 `[0, 1)`。
-///
-/// # 取消
-///
-/// 请求失败后先检查取消；退避期间用 `tokio::select!` 与取消令牌竞争，收到取消立即返回
-/// `"Request aborted"`，而不是等睡眠结束。调用方（[`request_stream`]）用它包住「发出请求
-/// 直到拿到响应头」的过程：非 2xx 时错误体会在每次尝试内读完，成功响应的流式 body 读取
-/// 不在重试范围内。
-///
-/// # 错误
-///
-/// 不可重试或重试耗尽时返回**最后一次**的 [`GoogleFailure`]（不改写消息）；取消时返回
-/// 新建的 `GoogleFailure("Request aborted")`。
+/// 按 `max_retries` 重试暂时性 HTTP 和传输故障。退避期间可以取消。
 pub async fn retry_google_request<T, F, Fut>(
     mut request: F,
     options: &StreamOptions,
@@ -1520,67 +1461,122 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, GoogleFailure>>,
 {
-    let max_retries = options.max_retries.unwrap_or(0);
-    let mut retries_remaining = max_retries;
-    let mut retry_index: u32 = 0;
-    loop {
-        match request().await {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                if options.signal.as_ref().is_some_and(|s| s.is_cancelled()) {
-                    return Err(GoogleFailure::new("Request aborted"));
-                }
-                // GoogleFailure 没有响应头，`header` 留空，于是只按 status 判断可重试性。
-                let provider_error = ProviderError {
-                    message: error.message.clone(),
-                    status: error.status,
-                    header: None,
-                };
-                // TS 只重试 `"status" in error` 的 SDK 错误（ApiError）；fetch 抛出的
-                // TypeError 没有 status 属性，第一次就原样返回。
-                if error.status.is_none()
-                    || retries_remaining == 0
-                    || !is_retryable_provider_error(&provider_error)
-                {
-                    return Err(error);
-                }
-                retries_remaining -= 1;
-                // 指数退避：0.5s、1s、2s、4s、8s，封顶 8s；再乘 0.75–1.0 的抖动。
-                let exponential = (0.5 * 2f64.powi(retry_index as i32)).min(8.0) * 1000.0;
-                let jitter = random_fraction();
-                let delay_ms = exponential * (1.0 - jitter * 0.25);
-                retry_index += 1;
-                // TS 的 `abortableSleep`：退避期间 abort 会立刻清掉定时器并以
-                // `AbortError("Request aborted")` 结束，而不是等睡眠跑完。
-                if let Some(signal) = options.signal.as_ref() {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(
-                            delay_ms.max(0.0) as u64,
-                        )) => {}
-                        _ = signal.cancelled() => {
-                            return Err(GoogleFailure::new("Request aborted"));
-                        }
-                    }
-                } else {
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64))
-                        .await;
-                }
-            }
+    retry_google_attempt(
+        || {
+            let attempt = request();
+            async move { attempt.await.map_err(GoogleAttemptFailure::from) }
+        },
+        options,
+        options.max_retries,
+    )
+    .await
+}
+
+struct GoogleAttemptFailure {
+    error: GoogleFailure,
+    response_status: Option<u16>,
+    retry_after: Option<String>,
+    transport_retryable: Option<bool>,
+}
+
+impl From<GoogleFailure> for GoogleAttemptFailure {
+    fn from(error: GoogleFailure) -> Self {
+        Self {
+            error,
+            response_status: None,
+            retry_after: None,
+            transport_retryable: None,
         }
     }
 }
 
-/// `Math.random()` 的等价物：`[0, 1)` 上的均匀小数。
-///
-/// 用 8 字节随机数的高 53 位构造 f64；`getrandom` 失败时返回 0.5，让退避抖动取中间值，
-/// 不影响重试的正确性。
-fn random_fraction() -> f64 {
-    let mut bytes = [0u8; 8];
-    if getrandom::fill(&mut bytes).is_err() {
-        return 0.5;
+async fn retry_google_attempt<T, F, Fut>(
+    mut request: F,
+    options: &StreamOptions,
+    max_retries: Option<u32>,
+) -> Result<T, GoogleFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, GoogleAttemptFailure>>,
+{
+    let max_retries = max_retries.unwrap_or(0);
+    let mut retry_index = 0;
+    loop {
+        let attempt = match request().await {
+            Ok(value) => return Ok(value),
+            Err(attempt) => attempt,
+        };
+        if options.signal.as_ref().is_some_and(|s| s.is_cancelled()) {
+            return Err(GoogleFailure::new("Request aborted"));
+        }
+        let status = attempt.response_status.or(attempt.error.status);
+        let provider_error = ProviderError {
+            message: attempt.error.message.clone(),
+            status,
+            header: attempt.retry_after.map(|retry_after| {
+                std::sync::Arc::new(move |name: &str| {
+                    (name == "retry-after").then(|| retry_after.clone())
+                }) as _
+            }),
+        };
+        let retryable = if let Some(retryable) = attempt.transport_retryable {
+            retryable
+        } else if status.is_some() {
+            is_retryable_provider_error(&provider_error)
+        } else {
+            transient_google_transport(&attempt.error.message)
+        };
+        if retry_index == max_retries || !retryable {
+            return Err(attempt.error);
+        }
+        let delay_ms = get_retry_delay_ms(
+            &provider_error,
+            retry_index.min(4),
+            options.max_retry_delay_ms,
+        )
+        .map_err(|message| GoogleFailure {
+            message,
+            ..attempt.error
+        })?;
+        let delay = tokio::time::sleep(std::time::Duration::from_millis(delay_ms.max(0.0) as u64));
+        if let Some(signal) = options.signal.as_ref() {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => return Err(GoogleFailure::new("Request aborted")),
+                _ = delay => {}
+            }
+        } else {
+            delay.await;
+        }
+        retry_index += 1;
     }
-    let value = u64::from_le_bytes(bytes) >> 11;
-    value as f64 / (1u64 << 53) as f64
+}
+
+fn transient_google_transport(message: &str) -> bool {
+    use crate::http::reqwest_client::{TERMINATED_MESSAGE, TIMEOUT_MESSAGE};
+
+    // Compatibility for errors returned without a transport category.
+    if matches!(
+        message,
+        "fetch failed" | TERMINATED_MESSAGE | TIMEOUT_MESSAGE
+    ) {
+        return true;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "network error",
+        "connection reset",
+        "connection closed",
+        "connection refused",
+        "econnreset",
+        "eai_again",
+        "socket hang up",
+        "broken pipe",
+        "epipe",
+        "timed out",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// `patchHttpOptions(base, request)`：请求级 `config.httpOptions` 覆盖客户端选项。
@@ -1704,15 +1700,14 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 ///    api key / authorization / content-type 仅在缺失时添加（查找大小写不敏感）；
 /// 3. 用 [`build_wire_body`] 生成请求体，深合并 `extraBody`，再用 JS `JSON.stringify`
 ///    序列化（不是 serde 的序列化，保证数字格式与字符串转义和 V8 一致）；
-/// 4. 在 [`retry_google_request`] 里执行 POST；非 2xx 时读完整 body（可取消）并转成
+/// 4. 在重试循环里执行 POST；非 2xx 时读完整 body（可取消）并转成
 ///    [`GoogleFailure`]。
 ///
 /// # 约束与失败模式
 ///
 /// - 返回的是响应体流，**尚未读取**响应体；读取阶段的错误由 [`read_google_events`]
 ///   处理，因此不会被重试。
-/// - `content-type` 从响应头按小写键查找——默认 reqwest 客户端会把头名小写化；自定义
-///   `HttpClient` 若保留原始大小写，可能取不到该头（按“非 JSON”处理）。
+/// - `content-type` 和 `retry-after` 的响应头查找不区分大小写。
 /// - 传输错误在取消令牌已触发时统一改写成 `ABORTED_MESSAGE`，否则保留原始 message。
 /// - 没有 API key 且不是 Vertex 时不会添加 `authorization`，由服务端返回 401。
 pub async fn request_stream(
@@ -1730,10 +1725,16 @@ pub async fn request_stream(
         .cloned();
     let base_http = client.http_options.clone().unwrap_or_default();
     let http = patch_http_options(&base_http, request_http.as_ref());
-    let url = client.construct_url(
-        &format!("{model_path}:streamGenerateContent?alt=sse"),
-        &http,
-    )?;
+    let route = format!("{model_path}:streamGenerateContent?alt=sse");
+    let gateway = options
+        .upstream_gateway
+        .as_ref()
+        .filter(|_| !client.vertexai);
+    let url_string = if gateway.is_some() {
+        String::new()
+    } else {
+        client.construct_url(&route, &http)?.to_string()
+    };
 
     // 头按 SDK 的顺序拼接：已有头优先，默认头只在缺失时补；`X-Server-Timeout` 例外，总是追加。
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -1770,17 +1771,21 @@ pub async fn request_stream(
         apply_extra_body(&mut body, extra_body);
     }
     let body_bytes = kiana_json::js_object::stringify(&body).into_bytes();
-    let url_string = url.to_string();
     let timeout_ms = http
         .timeout
         .filter(|timeout| *timeout > 0.0)
         .map(|timeout| timeout as u64);
 
-    // fetch 注入点：默认 reqwest，测试用 CaptureClient；解析失败直接变成无状态失败。
-    let client_handle = crate::api::kiana_messages::resolve_client(options)
-        .map_err(|error| GoogleFailure::new(error.message))?;
+    // fetch 注入点使用共享的默认 reqwest 连接池。
+    let (client_handle, max_retries) = if let Some(gateway) = gateway {
+        (gateway.client(format!("/v1beta/{route}"), None), Some(0))
+    } else {
+        let client = crate::api::kiana_messages::resolve_client(options)
+            .map_err(|error| GoogleFailure::new(error.message))?;
+        (client, options.max_retries)
+    };
 
-    retry_google_request(
+    retry_google_attempt(
         || {
             // 每次重试都重新构造 HttpRequest（头与体各克隆一次），失败后可安全重发。
             let request = HttpRequest {
@@ -1801,45 +1806,64 @@ pub async fn request_stream(
                             .as_ref()
                             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
                         {
-                            GoogleFailure::new(crate::http::reqwest_client::ABORTED_MESSAGE)
+                            GoogleFailure::new(crate::http::reqwest_client::ABORTED_MESSAGE).into()
                         } else {
-                            GoogleFailure::new(error.message)
+                            let transport_retryable = error.kind().map(|_| error.is_retryable());
+                            GoogleAttemptFailure {
+                                error: GoogleFailure::new(error.message),
+                                transport_retryable,
+                                response_status: None,
+                                retry_after: None,
+                            }
                         }
                     })?;
                 if !(200..300).contains(&response.response.status) {
-                    // 非 2xx：先按取消感知的方式读完 body，再决定怎么解析错误。
-                    let status = response.response.status;
-                    // 头名按小写查找（默认 reqwest 客户端会把响应头名小写化）。
-                    let content_type = response.response.headers.get("content-type").cloned();
-                    let body =
-                        crate::api::kiana_messages::read_body_text(response.body, signal.as_ref())
-                            .await
-                            .map_err(|error| GoogleFailure::new(error.message))?;
-                    return Err(throw_error_if_not_ok(
-                        status,
-                        content_type.as_deref(),
-                        &body,
-                    ));
+                    return Err(google_response_failure(response, signal.as_ref()).await);
                 }
                 Ok(response.body)
             }
         },
         options,
+        max_retries,
     )
     .await
+}
+
+async fn google_response_failure(
+    response: crate::http::HttpResponse,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) -> GoogleAttemptFailure {
+    let status = response.response.status;
+    let find_header = |key: &str| {
+        response
+            .response
+            .headers
+            .iter()
+            .find_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value.as_str()))
+    };
+    let error = match crate::api::kiana_messages::read_body_text(response.body, signal).await {
+        Ok(body) => throw_error_if_not_ok(status, find_header("content-type"), &body),
+        Err(error) => GoogleFailure::new(error.message),
+    };
+    GoogleAttemptFailure {
+        error,
+        response_status: Some(status),
+        retry_after: find_header("retry-after").map(str::to_owned),
+        transport_retryable: None,
+    }
 }
 
 /// `throwErrorIfNotOK(response)`。
 ///
 /// SDK 只在 `content-type` 含 `application/json` 时 `response.json()`（解析失败抛出
-/// `SyntaxError`，没有 status → 不重试）；否则把原始文本包成
+/// 不公开 HTTP 状态的 `SyntaxError`）；否则把原始文本包成
 /// `{error:{message, code, status}}`。message 是 `JSON.stringify(errorBody)`，只有
 /// 400 <= status < 600 才是带 `status` 的 `ApiError`。
 fn throw_error_if_not_ok(status: u16, content_type: Option<&str>, body: &str) -> GoogleFailure {
     // SDK 用 `content-type.includes("application/json")`（大小写敏感）决定是否解析 JSON。
     let is_json = content_type.is_some_and(|value| value.contains("application/json"));
     let error_message = if is_json {
-        // 解析失败等价于 `response.json()` 抛 SyntaxError：没有 status，因此不重试。
+        // 解析失败等价于 `response.json()` 抛不公开 HTTP 状态的 SyntaxError。
         match kiana_json::js_parse::parse(body) {
             Ok(parsed) => kiana_json::js_object::stringify(&parsed),
             Err(error) => return GoogleFailure::new(error.message),
@@ -1859,7 +1883,7 @@ fn throw_error_if_not_ok(status: u16, content_type: Option<&str>, body: &str) ->
             ]),
         )]))
     };
-    // 只有 4xx/5xx 才构造成带 status 的 ApiError；304 之类没有 status，因此不重试。
+    // 只有 4xx/5xx 才构造成带 status 的 ApiError。
     if (400..600).contains(&status) {
         GoogleFailure::with_status(error_message, status)
     } else {
@@ -2786,55 +2810,6 @@ pub fn build_wire_body(
     Ok(Value::Object(body))
 }
 
-/// `GoogleAuth` 的默认凭据链（`getApplicationDefault` 的等价物）。
-///
-/// 顺序与 google-auth-library 一致：`keyFilename` / `GOOGLE_APPLICATION_CREDENTIALS`
-/// → `~/.config/gcloud/application_default_credentials.json` → GCE metadata server
-/// → `NO_ADC_FOUND`。
-///
-/// 注意：一旦选中某个凭据文件，读取或换取 token 失败就立即返回错误，**不会**悄悄回退到
-/// 下一种凭据（与 google-auth-library 的行为一致）。显式 `keyFilename` /
-/// `GOOGLE_APPLICATION_CREDENTIALS` 指向的文件读取失败会直接报错；只有默认 ADC 文件不存在
-/// （`is_file()` 为假）时才继续到 metadata server。
-///
-/// 返回 `Bearer` 后面的 token 字符串。`api_key` 存在时直接返回它——正常情况下
-/// [`request_stream`] 已提前处理，这里是防御性分支。
-async fn vertex_access_token(
-    client: &GoogleClientConfig,
-    options: &StreamOptions,
-) -> Result<String, GoogleFailure> {
-    if let Some(api_key) = &client.api_key {
-        return Ok(api_key.clone());
-    }
-    let env = options.env.as_ref();
-    let key_filename = client
-        .google_auth_key_filename
-        .clone()
-        .or_else(|| get_provider_env_value("GOOGLE_APPLICATION_CREDENTIALS", env))
-        .or_else(|| get_provider_env_value("google_application_credentials", env));
-    if let Some(path) = key_filename {
-        let credentials = read_adc_credentials(&path).map_err(|error| {
-            GoogleFailure::new(format!(
-                "Unable to read the credential file specified by the GOOGLE_APPLICATION_CREDENTIALS environment variable: {}",
-                error.message
-            ))
-        })?;
-        return adc_credentials_access_token(&credentials, options).await;
-    }
-    if let Some(path) = default_adc_path(env)
-        && std::path::Path::new(&path).is_file()
-    {
-        let credentials = read_adc_credentials(&path)?;
-        return adc_credentials_access_token(&credentials, options).await;
-    }
-    if google_metadata_available(options).await? {
-        return google_metadata_access_token(options).await;
-    }
-    Err(GoogleFailure::new(NO_ADC_FOUND))
-}
-
-/// `NO_ADC_FOUND`。
-const NO_ADC_FOUND: &str = "Could not load the default credentials. Browse to https://cloud.google.com/docs/authentication/getting-started for more information.";
 /// `REQUIRED_VERTEX_AI_SCOPE`（`AuthClient` 的 scopes）。
 const GOOGLE_CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// gtoken 硬编码的 token endpoint（`GOOGLE_TOKEN_URL`，也用作 JWT 的 `aud`）。
@@ -2847,36 +2822,6 @@ const GOOGLE_JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bear
 const GOOGLE_STS_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 /// RFC 8693 请求的 token 类型。
 const GOOGLE_STS_REQUESTED_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-
-/// 默认 ADC 文件路径：`$HOME/.config/gcloud/application_default_credentials.json`。
-///
-/// `HOME` 从 [`ProviderEnv`]（可覆盖进程环境）读取；读不到时返回 `None`，调用方跳过该
-/// 来源。这里不处理 Windows 的 `APPDATA` 路径。
-fn default_adc_path(env: Option<&ProviderEnv>) -> Option<String> {
-    let home = get_provider_env_value("HOME", env)?;
-    Some(
-        std::path::PathBuf::from(home)
-            .join(".config")
-            .join("gcloud")
-            .join("application_default_credentials.json")
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
-/// 读取并解析 ADC JSON 文件。
-///
-/// 用 `serde_json` 而不是 `kiana_json`：这是本地配置文件，错误文案只用于诊断，不要求与
-/// V8 的 `JSON.parse` 一致。文件不存在与 JSON 非法给出两种不同的消息。
-fn read_adc_credentials(path: &str) -> Result<Value, GoogleFailure> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        GoogleFailure::new(format!(
-            "The file at {path} does not exist, or it is not a file. {error}"
-        ))
-    })?;
-    serde_json::from_str(&text)
-        .map_err(|error| GoogleFailure::new(format!("Invalid JSON key file: {error}")))
-}
 
 /// `GoogleAuth.fromJSON` + 各 client 的 `getRequestHeaders`。
 ///
@@ -2891,7 +2836,7 @@ fn read_adc_credentials(path: &str) -> Result<Value, GoogleFailure> {
 async fn adc_credentials_access_token(
     credentials: &Value,
     options: &StreamOptions,
-) -> Result<String, GoogleFailure> {
+) -> Result<AccessToken, GoogleFailure> {
     match credentials.get("type").and_then(Value::as_str) {
         Some("authorized_user") => refresh_authorized_user_token(credentials, options).await,
         Some("external_account") => external_account_access_token(credentials, options).await,
@@ -2932,7 +2877,7 @@ fn adc_token_uri(credentials: &Value) -> &str {
 async fn service_account_access_token(
     credentials: &Value,
     options: &StreamOptions,
-) -> Result<String, GoogleFailure> {
+) -> Result<AccessToken, GoogleFailure> {
     let client_email = credentials
         .get("client_email")
         .and_then(Value::as_str)
@@ -2974,7 +2919,7 @@ async fn service_account_access_token(
     response
         .get("access_token")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(|token| (token.to_owned(), relative_token_lifetime(&response)))
         .ok_or_else(|| GoogleFailure::new("Google ADC token response has no access_token"))
 }
 
@@ -2994,7 +2939,7 @@ async fn service_account_access_token(
 async fn external_account_access_token(
     credentials: &Value,
     options: &StreamOptions,
-) -> Result<String, GoogleFailure> {
+) -> Result<AccessToken, GoogleFailure> {
     let audience = credentials
         .get("audience")
         .and_then(Value::as_str)
@@ -3056,7 +3001,7 @@ async fn external_account_access_token(
         .map(str::to_string)
         .ok_or_else(|| GoogleFailure::new("Google STS token response has no access_token"))?;
     let Some(impersonation_url) = impersonation_url else {
-        return Ok(sts_token);
+        return Ok((sts_token, relative_token_lifetime(&response)));
     };
     let lifetime = credentials
         .get("service_account_impersonation")
@@ -3089,7 +3034,7 @@ async fn external_account_access_token(
         .get("accessToken")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
+        .map(|token| (token.to_owned(), impersonated_token_lifetime(&parsed)))
         .ok_or_else(|| GoogleFailure::new("Google impersonation response has no accessToken"))
 }
 
@@ -3211,44 +3156,24 @@ fn metadata_base_url(env: Option<&ProviderEnv>) -> String {
     format!("{}/computeMetadata/v1", base.trim_end_matches('/'))
 }
 
-/// `_checkIsGCE()`：`METADATA_SERVER_DETECTION` 覆盖 + metadata server ping。
-///
-/// `METADATA_SERVER_DETECTION` 的取值：`assume-present` 直接返回真、`none` 直接返回假、
-/// `bios-only` 只看 `gcp_residency`、`ping-only` 或未设置才真的去 ping；其它值报错。
-///
-/// ping 是 `GET <base>/instance`（3 秒超时）。网络错误、非 2xx、缺少
-/// `Metadata-Flavor: Google` 都当作“不可用”返回 `false`，不向上抛错。
-async fn google_metadata_available(options: &StreamOptions) -> Result<bool, GoogleFailure> {
-    let detection = get_provider_env_value("METADATA_SERVER_DETECTION", options.env.as_ref());
-    if let Some(value) = detection {
-        match value.trim().to_lowercase().as_str() {
-            "assume-present" => return Ok(true),
-            "none" => return Ok(false),
-            "bios-only" => return Ok(gcp_residency(options.env.as_ref())),
-            "ping-only" => {}
-            other => {
-                return Err(GoogleFailure::new(format!(
-                    "Unknown `METADATA_SERVER_DETECTION` env variable. Got `{other}`, but it should be `assume-present`, `none`, `bios-only`, `ping-only`, or unset"
-                )));
-            }
-        }
-    }
+/// GCE metadata 探测要求 2xx 与 `Metadata-Flavor: Google`。
+async fn ping_google_metadata(base: &str, options: &StreamOptions) -> bool {
     let request = HttpRequest {
         method: "GET".into(),
-        url: format!("{}/instance", metadata_base_url(options.env.as_ref())),
+        url: format!("{base}/instance"),
         headers: vec![("metadata-flavor".into(), "Google".into())],
         body: None,
         timeout_ms: Some(3000),
     };
     let client = match crate::api::kiana_messages::resolve_client(options) {
         Ok(client) => client,
-        Err(_) => return Ok(false),
+        Err(_) => return false,
     };
     let Ok(response) = client.execute(request, options.signal.as_ref()).await else {
-        return Ok(false);
+        return false;
     };
     if !(200..300).contains(&response.response.status) {
-        return Ok(false);
+        return false;
     }
     // `metadataAccessor` 要求响应带 `Metadata-Flavor: Google`。
     let flavor = response
@@ -3257,7 +3182,7 @@ async fn google_metadata_available(options: &StreamOptions) -> Result<bool, Goog
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("metadata-flavor"))
         .map(|(_, value)| value.as_str());
-    Ok(flavor == Some("Google"))
+    flavor == Some("Google")
 }
 
 /// bios 检测：先看常见 Cloud Run / Functions 环境变量，再读 DMI。
@@ -3283,11 +3208,11 @@ fn gcp_residency(env: Option<&ProviderEnv>) -> bool {
 /// GET `<base>/instance/service-accounts/default/token?scopes=<cloud-platform>`（scope 做
 /// form percent-encode），带 `Metadata-Flavor: Google`，3 秒超时。非 2xx 报带 status 的
 /// 错误；响应缺少非空 `access_token` 也报错。
-async fn google_metadata_access_token(options: &StreamOptions) -> Result<String, GoogleFailure> {
-    let mut url = format!(
-        "{}/instance/service-accounts/default/token",
-        metadata_base_url(options.env.as_ref())
-    );
+async fn google_metadata_access_token(
+    base: &str,
+    options: &StreamOptions,
+) -> Result<AccessToken, GoogleFailure> {
+    let mut url = format!("{base}/instance/service-accounts/default/token");
     url.push_str("?scopes=");
     url.push_str(&encode_form_component(GOOGLE_CLOUD_PLATFORM_SCOPE));
     let request = HttpRequest {
@@ -3307,7 +3232,7 @@ async fn google_metadata_access_token(options: &StreamOptions) -> Result<String,
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
+        .map(|token| (token.to_owned(), relative_token_lifetime(&parsed)))
         .ok_or_else(|| GoogleFailure::new("Google metadata token response has no access_token"))
 }
 
@@ -3320,7 +3245,7 @@ async fn google_metadata_access_token(options: &StreamOptions) -> Result<String,
 async fn refresh_authorized_user_token(
     credentials: &Value,
     options: &StreamOptions,
-) -> Result<String, GoogleFailure> {
+) -> Result<AccessToken, GoogleFailure> {
     let client_id = credentials
         .get("client_id")
         .and_then(Value::as_str)
@@ -3344,7 +3269,7 @@ async fn refresh_authorized_user_token(
     response
         .get("access_token")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(|token| (token.to_owned(), relative_token_lifetime(&response)))
         .ok_or_else(|| GoogleFailure::new("Google ADC token response has no access_token"))
 }
 
@@ -3693,7 +3618,7 @@ pub async fn read_google_events(
         }
         buffer.push_str(&chunk_string);
         // 一条事件 = 上一个分隔符之后、下一个分隔符之前的文本；drain 掉已消费的前缀。
-        while let Some((index, length)) = find_google_delimiter(&buffer) {
+        while let Some((index, length)) = crate::utils::sse::find_delimiter(&buffer) {
             let event_string = buffer[..index].to_string();
             buffer.drain(..index + length);
             let trimmed = kiana_json::js_string::js_trim(&event_string);
@@ -3718,16 +3643,6 @@ pub async fn read_google_events(
         return Err(GoogleFailure::new("Incomplete JSON segment at the end"));
     }
     Ok(())
-}
-
-/// SDK 的三种分隔符里**最先出现**的一个，返回 `(起始下标, 分隔符字节长度)`。
-///
-/// 三种都找不到时返回 `None`；同时出现多个时取下标最小的那个，保证不跳过更早的事件边界。
-fn find_google_delimiter(buffer: &str) -> Option<(usize, usize)> {
-    ["\n\n", "\r\r", "\r\n\r\n"]
-        .iter()
-        .filter_map(|delimiter| buffer.find(delimiter).map(|index| (index, delimiter.len())))
-        .min_by_key(|(index, _)| *index)
 }
 
 // ---------------------------------------------------------------------------
@@ -3812,15 +3727,12 @@ pub struct GoogleThinkingOption {
     pub level: Option<GoogleApiThinkingLevel>,
 }
 
-/// `getGoogleBudget` 的两种变体（Vertex 没有 `2.5-flash-lite` 分支）。
-///
-/// 变体只影响 2.5 系列的默认预算表；自定义 `ThinkingBudgets` 与 `2.5-pro`/`2.5-flash`
-/// 分支两者相同。
+/// Google 预算入口的服务类型。两种服务使用同一套预算限制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoogleBudgetFlavor {
-    /// `google-generative-ai`：pro / flash-lite / flash 三个分支。
+    /// `google-generative-ai`。
     GenerativeAi,
-    /// `google-vertex`：pro / flash 两个分支。
+    /// `google-vertex`。
     Vertex,
 }
 
@@ -3851,7 +3763,7 @@ pub fn build_params(
     let contents = convert_messages(model, context);
     let initial_system_message = get_initial_system_message(&context.0.messages);
     // 只取当前上下文里可见的工具，而不是历史累积的全部工具。
-    let current_tools = crate::utils::transcript::get_current_tools(&context.0.messages);
+    let current_tools = crate::cache_engineering::tools_for_request(&context.0.messages);
 
     let mut generation_config = Map::new();
     if let Some(temperature) = options.temperature {
@@ -3917,10 +3829,10 @@ pub fn build_params(
             }
             config.insert("thinkingConfig".into(), Value::Object(thinking_config));
         } else if model.reasoning == Some(true) && !thinking.enabled {
-            config.insert(
-                "thinkingConfig".into(),
-                get_disabled_google_thinking_config(model)?,
-            );
+            let disabled = get_disabled_google_thinking_config(model)?;
+            if !disabled.is_null() {
+                config.insert("thinkingConfig".into(), disabled);
+            }
         }
     }
 
@@ -3936,49 +3848,73 @@ pub fn build_params(
     Ok(Value::Object(params))
 }
 
-/// `getGoogleBudget(model, level, customBudgets?)`。
-///
-/// 返回 token 预算，优先级：
-///
-/// 1. `custom_budgets` 中对应档位的值；
-/// 2. 按模型 id 的默认表：`2.5-pro` → 128/2048/8192/32768；`2.5-flash-lite`（仅
-///    [`GoogleBudgetFlavor::GenerativeAi`]）→ 512/2048/8192/24576；`2.5-flash` →
-///    128/2048/8192/24576；
-/// 3. 都不匹配 → `-1.0`（动态预算哨兵，来自 TS 的 `budgetTokens: -1 for dynamic`）。
-///
-/// 匹配是子串判断，`2.5-flash-lite` 必须排在 `2.5-flash` 之前检查，否则会被后者吞掉——
-/// 代码顺序就是这条约束。
+/// 获取配置和供应商上限约束后的预算。
 pub fn get_google_budget(
     model: &Model,
     level: ResolvedGoogleThinkingLevel,
     custom_budgets: Option<&crate::types::ThinkingBudgets>,
-    flavor: GoogleBudgetFlavor,
+    _flavor: GoogleBudgetFlavor,
 ) -> f64 {
-    let custom = custom_budgets.and_then(|budgets| match level {
-        ResolvedGoogleThinkingLevel::Minimal => budgets.minimal,
-        ResolvedGoogleThinkingLevel::Low => budgets.low,
-        ResolvedGoogleThinkingLevel::Medium => budgets.medium,
-        ResolvedGoogleThinkingLevel::High => budgets.high,
-    });
-    if let Some(custom) = custom {
-        return custom as f64;
-    }
-    let pick = |minimal: f64, low: f64, medium: f64, high: f64| match level {
-        ResolvedGoogleThinkingLevel::Minimal => minimal,
-        ResolvedGoogleThinkingLevel::Low => low,
-        ResolvedGoogleThinkingLevel::Medium => medium,
-        ResolvedGoogleThinkingLevel::High => high,
+    let level = match level {
+        ResolvedGoogleThinkingLevel::Minimal => ThinkingLevel::Minimal,
+        ResolvedGoogleThinkingLevel::Low => ThinkingLevel::Low,
+        ResolvedGoogleThinkingLevel::Medium => ThinkingLevel::Medium,
+        ResolvedGoogleThinkingLevel::High => ThinkingLevel::High,
+        ResolvedGoogleThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
     };
-    if model.id.contains("2.5-pro") {
-        return pick(128.0, 2048.0, 8192.0, 32768.0);
+    google_thinking_budget(model, level, custom_budgets) as f64
+}
+
+fn google_thinking_budget(
+    model: &Model,
+    level: ThinkingLevel,
+    request_budgets: Option<&crate::types::ThinkingBudgets>,
+) -> u64 {
+    let budget = thinking_budget_for_model_level(model, level, request_budgets);
+    if model.id.contains("gemini-2.5-pro") {
+        budget.min(32_768)
+    } else if model.id.contains("gemini-2.5-flash") {
+        budget.min(24_576)
+    } else {
+        budget
     }
-    if flavor == GoogleBudgetFlavor::GenerativeAi && model.id.contains("2.5-flash-lite") {
-        return pick(512.0, 2048.0, 8192.0, 24576.0);
+}
+
+pub(crate) fn build_simple_google_thinking(
+    model: &Model,
+    context: &TranscriptContext,
+    options: &SimpleStreamOptions,
+) -> Result<GoogleThinkingOption, AiError> {
+    let Some(level) = options
+        .reasoning
+        .and_then(|level| clamp_thinking_level(model, level.into()).as_reasoning())
+    else {
+        return Ok(GoogleThinkingOption::default());
+    };
+    if uses_google_thinking_level(model) {
+        let level = resolve_google_thinking_level(model, level)?;
+        return Ok(GoogleThinkingOption {
+            enabled: true,
+            level: Some(to_google_thinking_level(level)),
+            budget_tokens: None,
+        });
     }
-    if model.id.contains("2.5-flash") {
-        return pick(128.0, 2048.0, 8192.0, 24576.0);
-    }
-    -1.0
+    let ceiling = options
+        .base
+        .max_tokens
+        .into_iter()
+        .chain(model.max_tokens)
+        .min()
+        .unwrap_or(u64::MAX);
+    let budget = clamp_thinking_budget_to_answer_room(
+        google_thinking_budget(model, level, options.thinking_budgets.as_ref()),
+        clamp_max_tokens_to_context(model, context, ceiling),
+    );
+    Ok(GoogleThinkingOption {
+        enabled: budget > 0,
+        budget_tokens: Some(budget as f64),
+        level: None,
+    })
 }
 
 /// 把 f64 写成 JSON 数字：整数值用 i64（避免序列化成 `100.0`），其余用最短往返表示。
@@ -4313,11 +4249,11 @@ pub fn finish_google_block(
 }
 
 #[cfg(test)]
-mod tests {
-    //! 模块内单测：锁定错误体形状（JSON/非 JSON/无 status）、wire body 的键序与
-    //! 模式差异、Vertex URL 拼接、请求级 httpOptions 的覆盖，以及 RS256 的 OpenSSL
-    //! 已知答案。跨模块的 convertMessages/tools/retry 用例在 `tests/google_shared_*.rs`。
+mod regression_tests;
 
+#[cfg(test)]
+mod tests {
+    //! SDK 线协议与签名回归测试。
     use super::*;
     use serde_json::json;
 

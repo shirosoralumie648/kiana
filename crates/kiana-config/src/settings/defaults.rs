@@ -17,7 +17,7 @@
 //!
 //! - `settings::mod` 的 getter：类型化字段缺失时回落到 `SETTINGS_DEFAULTS.<字段>`；
 //! - `trust/project_trust.rs`：读 `default_project_trust` 决定未配置时的信任策略；
-//! - `kiana-interactive` 的 settings 选择器与 `kiana-builtin-extensions` 的 codemode：
+//! - `kiana-interactive` 的 settings 选择器与 `kiana-extensions::builtins` 的 codemode：
 //!   用这些值显示/实现「未设置时的行为」。
 //!
 //! 新增带默认值的设置项时，要同时改 [`SettingsDefaults`] 的字段和 [`SETTINGS_DEFAULTS`]
@@ -282,7 +282,7 @@ pub const SETTINGS_DEFAULTS: SettingsDefaults = SettingsDefaults {
     quiet_startup: QuietStartup::Boolean(false),
     default_project_trust: DefaultProjectTrust::Ask,
     collapse_changelog: false,
-    enable_install_telemetry: true,
+    enable_install_telemetry: false,
     enable_analytics: false,
     enable_skill_commands: true,
     terminal: TerminalDefaults {
@@ -316,8 +316,8 @@ pub const SETTINGS_DEFAULTS: SettingsDefaults = SettingsDefaults {
         mode: CodemodeMode::On,
         inline_budget: 3_000.0,
     },
-    cache_warming: CacheWarmingMode::Streaming,
-    tui_mode: TuiMode::Fullscreen,
+    cache_warming: CacheWarmingMode::Off,
+    tui_mode: TuiMode::Regular,
     fullscreen_exit_output: FullscreenExitOutput::Transcript,
     fullscreen_scrollbar: FullscreenScrollbar::Auto,
     fullscreen_copy_on_select: true,

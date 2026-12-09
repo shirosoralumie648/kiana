@@ -215,3 +215,35 @@ fn rebuild_index_with_tolerates_corruption_and_is_idempotent() {
     assert_eq!(fs::read(&paths.audit_path).unwrap(), audit);
     assert_eq!(fs::read_to_string(backup).unwrap(), unsupported);
 }
+
+#[test]
+fn kernel_releases_lock_when_holder_is_killed() {
+    const FIXTURE: &str = "KIANA_TEST_MEMORY_LOCK_HOLDER_DIR";
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let dir = PathBuf::from(dir);
+        let _held = FileLock::acquire(dir.join("lock"), Duration::ZERO).unwrap();
+        fs::write(dir.join("ready"), []).unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "kernel_releases_lock_when_holder_is_killed"])
+        .env(FIXTURE, dir.path())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !dir.path().join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let path = dir.path().join("lock");
+    assert!(matches!(
+        FileLock::acquire(&path, Duration::ZERO),
+        Err(MemoryError::LockTimeout { .. })
+    ));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _held = FileLock::acquire(path, Duration::ZERO).unwrap();
+}

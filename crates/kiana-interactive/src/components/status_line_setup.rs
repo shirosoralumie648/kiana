@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn ops_snapshot(settings: &SettingsManager) -> Value {
-    let offline = std::env::var_os("KIANA_OFFLINE").is_some_and(|value| !value.is_empty());
+    let offline = kiana_core::config::is_offline_mode_nonempty();
     let telemetry_enabled = !offline
         && settings.get_telemetry_settings().enabled != Some(false)
         && !std::env::var("OTEL_SDK_DISABLED")

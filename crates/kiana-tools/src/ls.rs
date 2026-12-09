@@ -6,7 +6,7 @@
 //! # 排序
 //!
 //! TS: `entries.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))`。
-//! Rust 侧用 [`kiana_tui::autocomplete::locale_compare`]（ICU4X，按进程 locale，与 Node 26
+//! Rust 侧用 [`kiana_core::locale_compare`]（ICU4X，按进程 locale，与 Node 26
 //! 的 `Intl.Collator` 对拍过），比较的是 `to_lowercase()` 结果；`sort_by` 是稳定排序，
 //! 与 ES2019 起的 `Array.prototype.sort` 一致。已知偏差：Rust 的 `to_lowercase` 不做
 //! 词尾 sigma 的上下文替换，非 ASCII 希腊语用例可能不同（单元测试用 ASCII）。
@@ -50,13 +50,10 @@
 //! - 条目上限与字节上限互相独立：条目先到就截条目，字节先到就截断文本；两者都命中时
 //!   通知按 `entries limit reached. 50.0KB limit reached` 的顺序拼接。
 //!
-//! # 修改影响
-//!
-//! [`LS_TOOL_DESCRIPTION`]、[`ls_parameters_schema`] 与通知文案都是逐字契约
-//! （`tests/ls.rs` 的 `definition_shape_matches_the_reference` /
-//! `parameters_schema_is_verbatim` 与 `tests/fixtures` 里的黄金用例），改动会破坏与
-//! TS 的输出对齐。`details` 的键序由插入顺序决定（TS 的赋值顺序），不是
-//! `LsToolDetails` 的字段序。
+//! [`LS_TOOL_DESCRIPTION`]、[`ls_parameters_schema`] 与通知文案由黄金用例校验。
+//! `details` 的键序由 TS 的赋值顺序决定。
+
+mod path;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -66,9 +63,7 @@ use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
 pub use kiana_ext_api::tool_types::LsToolDetails;
-use kiana_ext_api::tool_types::{
-    LsToolInput, ToolDefinition, ToolDefinitionExecute, ToolRenderers,
-};
+use kiana_ext_api::tool_types::{LsToolInput, ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use tokio_util::sync::CancellationToken;
 
@@ -76,6 +71,7 @@ use crate::definition::wrap_tool_definition;
 use crate::find::PathFilter;
 use crate::path_utils::{path_exists, resolve_to_cwd};
 use crate::read::{ToolOperationError, effective_cwd};
+#[cfg(feature = "tui")]
 use crate::renderers::ls::ls_renderers;
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size, truncate_head};
 
@@ -140,6 +136,11 @@ const MAX_SAFE_INTEGER: usize = usize::MAX;
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait LsOperations: Send + Sync {
+    /// Workspace backend when the operation resolves paths on a remote daemon.
+    fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
+        None
+    }
+
     /// 路径是否存在（任何错误都算不存在，与 `pathExists` 一致）。
     async fn exists(&self, absolute_path: &Path) -> Result<bool, ToolOperationError>;
     /// 路径是否是目录；文件不存在时返回错误。
@@ -340,8 +341,9 @@ impl LsExecute {
         ctx: &Arc<dyn ExtensionToolContextApi>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         // 阶段 1：解析目录与上限。`path` 缺省 "."；显式 `limit` 优先于配置默认值。
-        let cwd = effective_cwd(ctx, &self.cwd);
-        let dir_path: PathBuf = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
+        let operations = self.operations.as_deref().unwrap_or(&LocalLsOperations);
+        let dir_path =
+            path::resolve_directory(operations, input.path.as_deref(), ctx, &self.cwd).await?;
         let effective_limit = input.limit.unwrap_or(self.max_entries as f64);
         if self
             .path_filter
@@ -354,33 +356,7 @@ impl LsExecute {
                 stack: None,
             });
         }
-        let operations = self.operations.as_deref().unwrap_or(&LocalLsOperations);
-
-        // 阶段 2：存在性与目录类型。只有 `Ok(false)` 会产生下面的固定文案；操作返回的
-        // `Err` 走 `operation_error`，保留实现给的 message。
-        if !operations
-            .exists(&dir_path)
-            .await
-            .map_err(operation_error)?
-        {
-            return Err(AgentToolError {
-                message: format!("Path not found: {}", dir_path.display()),
-                name: None,
-                stack: None,
-            });
-        }
-
-        if !operations
-            .stat_is_directory(&dir_path)
-            .await
-            .map_err(operation_error)?
-        {
-            return Err(AgentToolError {
-                message: format!("Not a directory: {}", dir_path.display()),
-                name: None,
-                stack: None,
-            });
-        }
+        path::check_directory(operations, &dir_path).await?;
 
         // 阶段 3：枚举文件名。`readdir` 返回的是目录内的名字（不含父路径），其顺序由
         // 实现决定；默认实现已按原始字节排序，这里再用 localeCompare 统一重排。
@@ -409,7 +385,7 @@ impl LsExecute {
         // 大小写不敏感的 localeCompare（稳定排序）。折叠后相等的名字（如 `Apple` /
         // `apple`）因此保持 `readdir` 的原始字节序——默认实现的排序就是为此存在。
         entries.sort_by(|left, right| {
-            kiana_tui::autocomplete::locale_compare(&left.to_lowercase(), &right.to_lowercase())
+            kiana_core::locale_compare(&left.to_lowercase(), &right.to_lowercase())
         });
 
         // 阶段 4：按排好序的顺序取前 limit 条并补 "/" 后缀。上限判断在 stat 之前：
@@ -537,7 +513,8 @@ pub fn create_ls_tool_definition(
 ) -> ToolDefinition {
     let options = options.unwrap_or_default();
     let contribution = ls_tool_system_prompt_contribution();
-    let renderers: ToolRenderers = ls_renderers();
+    #[cfg(feature = "tui")]
+    let renderers = ls_renderers();
     ToolDefinition {
         name: "ls".to_string(),
         label: "ls".to_string(),
@@ -548,6 +525,7 @@ pub fn create_ls_tool_definition(
         prompt_guidelines: None,
         parameters: ls_parameters_schema(),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: None,
@@ -557,14 +535,16 @@ pub fn create_ls_tool_definition(
         annotations: None,
         default_active: None,
         prepare_loadout: None,
-        execution_mode: None,
+        execution_mode: Some(kiana_agent_core::ToolExecutionMode::Parallel),
         execute: Arc::new(LsExecute {
             cwd: cwd.into(),
             operations: options.operations,
             path_filter: options.path_filter,
             max_entries: options.max_entries.unwrap_or(DEFAULT_MAX_ENTRIES),
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }

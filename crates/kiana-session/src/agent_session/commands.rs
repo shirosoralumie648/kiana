@@ -190,7 +190,7 @@ impl Core {
         let mut normalized = Vec::new();
         let mut hints = Vec::new();
         for image in images {
-            let bytes = kiana_tui::terminal_image::base64_decode(&image.data);
+            let bytes = kiana_core::base64_decode(&image.data);
             let processed = kiana_core::image_process::process_image(
                 &bytes,
                 &image.mime_type,

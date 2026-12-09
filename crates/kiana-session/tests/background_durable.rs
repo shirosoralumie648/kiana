@@ -27,6 +27,7 @@ fn running_record(task_id: &str, session_id: &str, output_path: &str) -> Backgro
         created_at_ms: 1,
         updated_at_ms: 1,
         pid: Some(std::process::id()),
+        process_start_token: None,
         work_backed: false,
         work_id: None,
         run_id: None,

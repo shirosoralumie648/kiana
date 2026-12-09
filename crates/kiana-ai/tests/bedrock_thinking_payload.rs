@@ -5,8 +5,8 @@ use kiana_ai::api::bedrock_converse_stream::{
     build_command_input,
 };
 use kiana_ai::types::{
-    CacheRetention, Context, Message, Model, ModelInputModality, StreamOptions, ThinkingLevel,
-    UserContent, UserMessage, UserRole,
+    CacheRetention, Context, Message, Model, ModelInputModality, ModelThinkingLevel, StreamOptions,
+    ThinkingLevel, UserContent, UserMessage, UserRole,
 };
 use kiana_ai::utils::transcript::normalize_context;
 use serde_json::{Value, json};
@@ -37,6 +37,18 @@ fn request_fields(model: &Model, options: &BedrockOptions) -> Option<Value> {
     build_additional_model_request_fields(model, options)
 }
 
+fn with_native_ultra(mut model: Model) -> Model {
+    model.thinking_level_map = Some(
+        [
+            (ModelThinkingLevel::Xhigh, Some("xhigh".into())),
+            (ModelThinkingLevel::Max, Some("max".into())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    model
+}
+
 #[test]
 fn uses_adaptive_thinking_for_claude_opus_48() {
     let model = make_model(
@@ -57,21 +69,23 @@ fn uses_adaptive_thinking_for_claude_opus_48() {
 }
 
 #[test]
-fn maps_xhigh_reasoning_to_effort_xhigh() {
-    let model = make_model(
+fn sends_each_advertised_adaptive_effort() {
+    let model = with_native_ultra(make_model(
         "global.anthropic.claude-opus-4-8-v1",
         "Claude Opus 4.8 (Global)",
-    );
-    let fields = request_fields(&model, &options(Some(ThinkingLevel::Xhigh))).expect("fields");
-    assert_eq!(fields["output_config"], json!({"effort": "xhigh"}));
-    assert_eq!(
-        fields["anthropic_beta"],
-        json!([THINKING_BINDING_CONTROLS_BETA])
-    );
-
-    let model = make_model("global.anthropic.claude-opus-5", "Claude Opus 5");
-    let fields = request_fields(&model, &options(Some(ThinkingLevel::Xhigh))).expect("fields");
-    assert_eq!(fields["output_config"], json!({"effort": "xhigh"}));
+    ));
+    for (level, effort) in [
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+    ] {
+        let fields = request_fields(&model, &options(Some(level))).expect("fields");
+        assert_eq!(fields["output_config"], json!({"effort": effort}));
+        assert_eq!(
+            fields["anthropic_beta"],
+            json!([THINKING_BINDING_CONTROLS_BETA])
+        );
+    }
 }
 
 #[test]
@@ -166,7 +180,7 @@ fn sends_gpt_reasoning_effort() {
             "us.openai.gpt-6-luna",
             "global.openai.gpt-5.6-sol",
         ] {
-            let model = make_model(id, id);
+            let model = with_native_ultra(make_model(id, id));
             let fields = request_fields(&model, &options(Some(reasoning))).expect("fields");
             assert_eq!(
                 fields,
@@ -275,6 +289,51 @@ fn falls_back_to_fixed_budget_thinking_for_non_adaptive_claude_via_name() {
         fields["anthropic_beta"],
         json!(["interleaved-thinking-2025-05-14"])
     );
+}
+
+#[test]
+fn fixed_bedrock_budgets_increase_and_respect_output_and_context_limits() {
+    let mut model = make_model(
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "Claude Sonnet 4.5",
+    );
+    model.max_tokens = Some(128_000);
+    let context = normalize_context(&Context::default());
+    for (level, budget) in [
+        (ThinkingLevel::High, 16_384),
+        (ThinkingLevel::Xhigh, 32_768),
+        (ThinkingLevel::Max, 65_536),
+    ] {
+        let payload = build_command_input(
+            &model,
+            &context,
+            CacheRetention::Short,
+            &options(Some(level)),
+            false,
+        )
+        .expect("payload");
+        assert_eq!(
+            payload["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+            budget
+        );
+    }
+
+    model.context_window = Some(36_000);
+    let mut limited = options(Some(ThinkingLevel::Max));
+    limited.base.max_tokens = Some(50_000);
+    let payload = build_command_input(&model, &context, CacheRetention::Short, &limited, false)
+        .expect("payload");
+    let output = payload["inferenceConfig"]["maxTokens"]
+        .as_u64()
+        .expect("output limit");
+    assert!(output < 36_000);
+    assert_eq!(
+        payload["additionalModelRequestFields"]["thinking"]["budget_tokens"],
+        output - 1_024
+    );
+
+    limited.base.max_tokens = Some(1_500);
+    assert!(request_fields(&model, &limited).is_none());
 }
 
 #[test]

@@ -830,13 +830,13 @@
         {
           "keyword": "boolean",
           "instancePath": "",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
           "keyword": "boolean",
           "instancePath": "",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -2617,7 +2617,7 @@
         {
           "keyword": "boolean",
           "instancePath": "",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -4275,7 +4275,7 @@
         {
           "keyword": "boolean",
           "instancePath": "/1",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -5893,7 +5893,7 @@
         {
           "keyword": "boolean",
           "instancePath": "",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -6355,13 +6355,13 @@
         {
           "keyword": "boolean",
           "instancePath": "/a",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
           "keyword": "boolean",
           "instancePath": "/ab",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -10344,7 +10344,7 @@
         {
           "keyword": "boolean",
           "instancePath": "/0",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -13762,7 +13762,7 @@
         {
           "keyword": "boolean",
           "instancePath": "",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
@@ -14466,13 +14466,13 @@
         {
           "keyword": "boolean",
           "instancePath": "/1",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {
           "keyword": "boolean",
           "instancePath": "/1",
-          "message": "schema is false",
+          "message": "the schema rejects every value",
           "params": {}
         },
         {

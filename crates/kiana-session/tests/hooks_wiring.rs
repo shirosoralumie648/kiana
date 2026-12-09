@@ -15,7 +15,7 @@ use kiana_ai::providers::faux::{
 };
 use kiana_ai::types::{Message, StopReason, ToolResultMessage};
 use kiana_config::settings::{ConfigPaths, SettingsManager};
-use kiana_hooks::{HookAuditOutcome, HookEvent, HookSource};
+use kiana_policy::hooks::{HookAuditOutcome, HookEvent, HookSource};
 use kiana_session::agent_session::{AgentSession, PromptOptions};
 use serde_json::{Value, json};
 
@@ -229,7 +229,7 @@ async fn pre_tool_use_exit_two_blocks_before_execution() {
         assert!(
             audit.iter().any(|record| {
                 record.event == HookEvent::PreToolUse
-                    && record.outcome == kiana_hooks::HookAuditOutcome::Blocked
+                    && record.outcome == kiana_policy::hooks::HookAuditOutcome::Blocked
             }),
             "deny should be audited as blocked: {audit:?}"
         );
@@ -1008,12 +1008,12 @@ async fn overflow_compaction_keeps_hook_and_recovery_context_in_the_request() {
 
     use kiana_ai::providers::faux::FauxModelDefinition;
     use kiana_ai::types::{Usage, UserContent, UserMessage, UserRole};
-    use kiana_compaction::compaction::CompactionResult;
     use kiana_ext_api::events::{
         CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
         SessionBeforeCompactResult, SessionEvent,
     };
     use kiana_session::agent_session::AgentSessionEvent;
+    use kiana_session_core::compaction::CompactionResult;
 
     run(async {
         let mut settings = session_start_context_settings();
@@ -1168,7 +1168,10 @@ async fn http_hook_url_allowlist_is_read_from_settings() {
             .iter()
             .find(|record| record.event == HookEvent::PreToolUse)
             .expect("PreToolUse audit record");
-        assert_eq!(record.outcome, kiana_hooks::HookAuditOutcome::SpawnError);
+        assert_eq!(
+            record.outcome,
+            kiana_policy::hooks::HookAuditOutcome::SpawnError
+        );
         assert!(
             record
                 .warnings

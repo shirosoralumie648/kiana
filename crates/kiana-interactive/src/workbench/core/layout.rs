@@ -111,6 +111,10 @@ impl BoardState {
         if matches_key(key, "f4") {
             return self.open(WorkbenchTab::Inbox);
         }
+        self.handle_navigation_key(key)
+    }
+
+    pub(crate) fn handle_navigation_key(&mut self, key: &str) -> ScreenAction {
         if !self.open {
             return ScreenAction::Unhandled;
         }
@@ -135,6 +139,7 @@ impl BoardState {
 #[derive(Default)]
 pub struct BoardContent {
     pub drawer: Vec<String>,
+    pub focus_keys: Option<Vec<String>>,
     pub sub_pm_trees: Vec<SubPmTree>,
     pub filtered_empty: bool,
 }
@@ -487,7 +492,15 @@ fn focus_lines(store: &WorkbenchStore, content: &BoardContent) -> Vec<String> {
     let mut lines = vec![title];
     lines.extend(candidates.into_iter().enumerate().map(|(index, item)| {
         let shortcut = if snapshot.focus == FocusResolution::Required && index < 9 {
-            format!("Alt+{} · ", index + 1)
+            let keys = content.focus_keys.as_ref().map_or_else(
+                || format!("Alt+{}", index + 1),
+                |keys| keys.get(index).cloned().unwrap_or_default(),
+            );
+            if keys.is_empty() {
+                String::new()
+            } else {
+                format!("{keys} · ")
+            }
         } else {
             String::new()
         };

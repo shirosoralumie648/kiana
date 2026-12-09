@@ -361,6 +361,7 @@ async fn falls_back_to_the_gce_metadata_server_when_no_credentials_file_exists()
     env.insert("METADATA_SERVER_DETECTION".into(), "ping-only".into());
     // 把 well-known ADC 路径固定到空目录，避免机器上真实的 gcloud 凭据干扰。
     env.insert("HOME".into(), empty_home.path().into());
+    env.insert("APPDATA".into(), empty_home.path().into());
     let (fetch, requests) = mock(|request| {
         if request.url == "http://metadata.example.test/computeMetadata/v1/instance" {
             (
@@ -414,6 +415,7 @@ async fn reports_the_google_auth_library_no_adc_found_error() {
     let mut env = ProviderEnv::new();
     env.insert("METADATA_SERVER_DETECTION".into(), "none".into());
     env.insert("HOME".into(), empty_home.path().into());
+    env.insert("APPDATA".into(), empty_home.path().into());
     let (fetch, requests) = mock(|_| sse_response());
     let client = GoogleClientConfig {
         vertexai: true,

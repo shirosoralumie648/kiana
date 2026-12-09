@@ -38,6 +38,9 @@
 //! 另实现了 kiana-config 的 `DiagnosticLike`，可与 settings 诊断共用同一去重函数。
 #![allow(clippy::result_large_err)]
 
+mod loop_guard_settings;
+use loop_guard_settings::loop_guard_config_from_settings;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -586,6 +589,8 @@ pub async fn create_agent_session_from_services(
 /// 从已创建服务构造会话时的扩展透传参数（WP13 / WP-D1 / WP20 共用）。
 #[derive(Default, Clone)]
 pub struct SessionRuntimeExtensions {
+    /// Transport-backed workspace for the built-in tools.
+    pub remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     /// 本次会话的记忆开关。
     pub memory_enabled_override: Option<bool>,
     /// 仅供宿主调用的工具名（对模型隐藏）。
@@ -661,6 +666,7 @@ pub async fn create_agent_session_from_services_with_continuity_default(
         options.budget_overrides.as_ref(),
     );
     let session_options = CreateAgentSessionOptions {
+        remote_tools: extensions.remote_tools,
         cwd: Some(options.services.cwd.clone()),
         agent_dir: Some(options.services.agent_dir.clone()),
         model_runtime: Some(options.services.model_runtime.clone()),
@@ -689,98 +695,6 @@ pub async fn create_agent_session_from_services_with_continuity_default(
     create_agent_session_with_env(session_options, options.services.effective_env).await
 }
 
-/// 读取 `settings.loopGuard`，保留显式的开关和阈值。
-///
-/// 支持 `enabled`、`stopOnDetection`、`softToolCallsPerTurn`、
-/// `hardToolCallMultiplier`、`globalWindow`、`thresholds`（
-/// `{ consecutiveToolCalls: { reminderAt, stopAt }, ... }`）和连续工具调用的简写 `stopAt`。
-/// 未知字段忽略，类型不符时用默认值。
-fn loop_guard_config_from_settings(
-    settings: &kiana_config::settings::schema::Settings,
-) -> Option<LoopGuardConfig> {
-    let object = settings.extra.get("loopGuard")?.as_object()?;
-    let mut config = LoopGuardConfig::default();
-    if let Some(enabled) = object.get("enabled").and_then(serde_json::Value::as_bool) {
-        config.enabled = enabled;
-    }
-    if let Some(stop) = object
-        .get("stopOnDetection")
-        .and_then(serde_json::Value::as_bool)
-    {
-        config.stop_on_detection = stop;
-    }
-    if let Some(value) = object
-        .get("softToolCallsPerTurn")
-        .and_then(serde_json::Value::as_u64)
-    {
-        config.soft_tool_calls_per_turn = value as u32;
-    }
-    if let Some(value) = object
-        .get("hardToolCallMultiplier")
-        .and_then(serde_json::Value::as_u64)
-    {
-        config.hard_tool_call_multiplier = value as u32;
-    }
-    if let Some(value) = object
-        .get("globalWindow")
-        .and_then(serde_json::Value::as_u64)
-    {
-        config.global_window = value as usize;
-    }
-    if let Some(stop_at) = object
-        .get("stopAt")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-    {
-        let kind = LoopDetectorKind::ConsecutiveToolCalls;
-        let reminder_at = config.thresholds[&kind].reminder_at;
-        config
-            .thresholds
-            .insert(kind, DetectorThreshold::new(reminder_at, stop_at));
-    }
-    if let Some(thresholds) = object
-        .get("thresholds")
-        .and_then(serde_json::Value::as_object)
-    {
-        for (name, threshold) in thresholds {
-            let Some(kind) = loop_detector_kind_from_str(name) else {
-                continue;
-            };
-            let reminder = threshold
-                .get("reminderAt")
-                .and_then(serde_json::Value::as_u64);
-            let stop = threshold.get("stopAt").and_then(serde_json::Value::as_u64);
-            if let (Some(reminder), Some(stop)) = (reminder, stop) {
-                config
-                    .thresholds
-                    .insert(kind, DetectorThreshold::new(reminder as u32, stop as u32));
-            }
-        }
-    }
-    Some(config)
-}
-
-/// settings 的检测器名（camelCase）→ 枚举。未知名字忽略。
-fn loop_detector_kind_from_str(name: &str) -> Option<LoopDetectorKind> {
-    use LoopDetectorKind::*;
-    Some(match name {
-        "consecutiveToolCalls" => ConsecutiveToolCalls,
-        "globalRepeatedToolCalls" => GlobalRepeatedToolCalls,
-        "alternatingToolCalls" => AlternatingToolCalls,
-        "readFileLoop" => ReadFileLoop,
-        "shellStagnation" => ShellStagnation,
-        "actionStagnation" => ActionStagnation,
-        "invalidArgumentRepeat" => InvalidArgumentRepeat,
-        "executionFailureRepeat" => ExecutionFailureRepeat,
-        "repeatedThought" => RepeatedThought,
-        "contentChanting" => ContentChanting,
-        "longCycleRepetition" => LongCycleRepetition,
-        "turnToolCallLimit" => TurnToolCallLimit,
-        _ => return None,
-    })
-}
-
-/// 读取 `settings.budget`，由合并结果决定是否启用预算。
 fn budget_config_from_settings(
     settings: &kiana_config::settings::schema::Settings,
 ) -> Option<BudgetConfig> {

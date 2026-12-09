@@ -130,14 +130,13 @@ fn read_crash_log_filters_invalid_records_and_does_not_strip_bom() {
     let path = temp.path().join("crashes.json");
     std::fs::write(
         &path,
-        serde_json::to_string(&json!([
+        kiana_json::stringify(&json!([
             { "timestamp": "2026-01-01T00:00:00.000Z", "message": "ok" },
             { "timestamp": 1, "message": "bad" },
             { "message": "missing timestamp" },
             "not an object",
             { "timestamp": "x", "message": "y", "extra": 1 }
-        ]))
-        .expect("json"),
+        ])),
     )
     .expect("write");
     let records = read_crash_log(path.to_str().expect("path"));

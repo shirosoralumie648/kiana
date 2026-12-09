@@ -946,28 +946,28 @@ impl fmt::Debug for CodemodeSandboxBaseOptions {
 /// 被 `catch_unwind` 吞掉，不会影响 worker 或执行结果。
 pub type CodemodeWorkerRelease = Box<dyn Fn() + Send + Sync>;
 
-/// `acquireWorker?(): () => void`：创建 worker 前同步预留容量。
-///
-/// # 不可失败的已知差异（冻结签名）
-///
-/// TS 的 `acquireWorker` 可以 `throw` 来拒绝准入：`host.ts` 让它同步抛出，launcher
-/// 因此拒绝，整次执行以 `kind: "sandbox"` + 抛出文本结束。冻结的 Rust 签名返回
-/// [`CodemodeWorkerRelease`] 而不是 `Result`，因此“拒绝准入”用 panic 表达：
-/// `runtime::host` 用 `catch_unwind` 接住，效果与 TS 相同（不启动 worker、执行以
-/// `kind: "sandbox"` + panic 文本失败），panic 不会展开到调用方。若要改成显式的
-/// `Fn() -> Result<CodemodeWorkerRelease, String>`，属于签名变更，不在本单元权限内，
-/// 记录在此供合并者决策。
+/// 旧版 worker 准入回调。可拒绝准入的调用方使用 [`CodemodeWorkerHooks`]。
 pub type CodemodeAcquireWorker = Arc<dyn Fn() -> CodemodeWorkerRelease + Send + Sync>;
 
-/// `onWorkerStarted?(exited: Promise<void>)`：worker 启动回调，`exited` 在真正退出时 resolve。
-///
-/// # 不可失败的已知差异（冻结签名）
-///
-/// TS 里该回调抛错会让执行失败并请求终止 worker（`host.ts`）。冻结的 Rust 签名返回
-/// `()`，同样用 panic 表达失败：`runtime::host` 接住后请求终止 worker，并让执行以
-/// `kind: "sandbox"` + panic 文本失败（panic 不会展开到调用方）。恢复一个
-/// `Result<(), String>` 返回类型属于签名变更；记录在此供合并者决策。
+/// 旧版 worker 启动回调。可返回启动错误的调用方使用 [`CodemodeWorkerHooks`]。
 pub type CodemodeWorkerStarted = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
+
+/// 成功时返回释放回调。拒绝准入时返回诊断文本。
+pub type CodemodeTryAcquireWorker =
+    Arc<dyn Fn() -> Result<CodemodeWorkerRelease, String> + Send + Sync>;
+
+/// 处理启动通知，收到的 future 在 worker 退出时完成。返回错误时请求停止 worker。
+pub type CodemodeTryWorkerStarted =
+    Arc<dyn Fn(BoxFuture<'static, ()>) -> Result<(), String> + Send + Sync>;
+
+/// 支持类型化错误的 worker 生命周期回调。
+#[derive(Clone, Default)]
+pub struct CodemodeWorkerHooks {
+    /// 创建 worker 前同步申请准入。
+    pub acquire_worker: Option<CodemodeTryAcquireWorker>,
+    /// worker 创建成功后的通知。
+    pub on_worker_started: Option<CodemodeTryWorkerStarted>,
+}
 
 /// `CodemodeSandboxOptions`：worker 后端（`CodemodeSandbox`）的选项。
 #[derive(Clone, Default)]
@@ -1048,10 +1048,7 @@ pub struct CodemodeRunOptions {
     pub on_started: Option<Arc<dyn Fn(String) + Send + Sync>>,
     /// 脚本发起调用；用 [`CodemodeRun::deliver`] 回答。
     ///
-    /// `None` 时，脚本一旦发起调用，执行就以 `kind: "sandbox"`、消息
-    /// `Sandbox host failed: control.onCall is not a function` 结束
-    /// （`runtime/execution.rs` 的 `forward_call`）；脚本从不发起调用时不会走到这条
-    /// 失败路径，`start()` 可以正常完成。
+    /// 声明了工具或全局函数时，必须在调用 `start()` 前设置此回调。
     pub on_call: Option<Arc<dyn Fn(CodemodeHostCall) + Send + Sync>>,
     /// VM 处理完结果 `seq` 并再次等待时调用。
     pub on_idle: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
@@ -1141,20 +1138,20 @@ impl CodemodeRun {
 // `tests/protocol.rs` 还有 Node 26 生成的差分语料。
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{test_json::serialize_json, types::*};
 
     #[test]
     fn output_item_json_shape_matches_typescript() {
         assert_eq!(
-            serde_json::to_string(&CodemodeOutputItem::text("hi")).unwrap(),
+            serialize_json(&CodemodeOutputItem::text("hi")).unwrap(),
             r#"{"type":"text","text":"hi"}"#
         );
         assert_eq!(
-            serde_json::to_string(&CodemodeOutputItem::console("hi")).unwrap(),
+            serialize_json(&CodemodeOutputItem::console("hi")).unwrap(),
             r#"{"type":"text","text":"hi","console":true}"#
         );
         assert_eq!(
-            serde_json::to_string(&CodemodeOutputItem::image("AA==", "image/png")).unwrap(),
+            serialize_json(&CodemodeOutputItem::image("AA==", "image/png")).unwrap(),
             r#"{"type":"image","data":"AA==","mimeType":"image/png"}"#
         );
     }
@@ -1173,7 +1170,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            serde_json::to_string(&result).unwrap(),
+            serialize_json(&result).unwrap(),
             r#"{"ok":true,"value":{"a":1},"output":[],"calls":[{"name":"t","status":"ok","durationMs":1.5}],"storeWrites":{"set":{},"delete":[]}}"#
         );
 
@@ -1189,7 +1186,7 @@ mod tests {
             Some(CodemodeDuring { seq: 2, issued: 3 }),
         );
         assert_eq!(
-            serde_json::to_string(&failure).unwrap(),
+            serialize_json(&failure).unwrap(),
             r#"{"ok":false,"error":{"kind":"script","name":"TypeError","message":"boom","stack":"TypeError: boom"},"output":[],"calls":[],"during":{"seq":2,"issued":3}}"#
         );
     }
@@ -1198,7 +1195,7 @@ mod tests {
     fn result_round_trips_through_untagged() {
         let ok =
             CodemodeResult::success(None, vec![], vec![], CodemodeStoreWrites::default(), None);
-        let text = serde_json::to_string(&ok).unwrap();
+        let text = serialize_json(&ok).unwrap();
         assert_eq!(serde_json::from_str::<CodemodeResult>(&text).unwrap(), ok);
 
         let err = CodemodeResult::failure(
@@ -1207,7 +1204,7 @@ mod tests {
             vec![],
             None,
         );
-        let text = serde_json::to_string(&err).unwrap();
+        let text = serialize_json(&err).unwrap();
         assert_eq!(serde_json::from_str::<CodemodeResult>(&text).unwrap(), err);
     }
 
@@ -1217,10 +1214,7 @@ mod tests {
             ok: true,
             value: Some(serde_json::json!([1])),
         });
-        assert_eq!(
-            serde_json::to_string(&ok).unwrap(),
-            r#"{"ok":true,"value":[1]}"#
-        );
+        assert_eq!(serialize_json(&ok).unwrap(), r#"{"ok":true,"value":[1]}"#);
         let err = CodemodeOutcome::Err(CodemodeOutcomeErr {
             ok: false,
             message: "nope".into(),
@@ -1229,7 +1223,7 @@ mod tests {
                 serde_json::json!({"x": 1}),
             )])),
         });
-        let text = serde_json::to_string(&err).unwrap();
+        let text = serialize_json(&err).unwrap();
         assert_eq!(
             text,
             r#"{"ok":false,"message":"nope","properties":{"structuredOutput":{"x":1}}}"#

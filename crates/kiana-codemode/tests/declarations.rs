@@ -3,14 +3,15 @@
 //! 每个 `describe`/`it` 标题逐字保留（ARCHITECTURE.md §4.8 第 1 条），便于与黄金样例及历史失败报告对照。
 //! 另外三组测试锁定从 TS 参照实现生成的黄金样例（`tests/fixtures/declarations/`）：
 //! - `schema_cases.json`：`declarations.test.ts` 的每条断言 + 探针用例，由 TS 的 `schemaToType` 生成；
-//! - `tool_cases.json`：`renderToolSignature`/`renderToolSample`/`renderToolOutputType` 的逐字输出；
-//! - `declaration_cases.json`：`renderDeclarations` 的逐字节输出（节分隔、命名空间、doc comment）；
+//! - `tool_cases.json`：工具签名、样例与输出类型的逐字输出，包括 Rust 的可选参数签名；
+//! - `declaration_cases.json`：整块声明的节分隔、命名空间、doc comment 与工具签名；
 //! - `fuzz_cases.json`：300 条确定性随机 schema，覆盖 tag 组合、`$ref`、预算与排序的交叉情形。
 
 use std::sync::Arc;
 
 use kiana_codemode::declarations::{
-    DEFAULT_INPUT_SCHEMA_MAX_CHARS, RenderDeclarationsOptions, render_declarations,
+    BUILTIN_GLOBALS_DECLARATIONS, DEFAULT_INPUT_SCHEMA_MAX_CHARS, DEFAULT_OUTPUT_SCHEMA_MAX_CHARS,
+    RenderDeclarationsOptions, render_declarations, render_declarations_with_builtins,
     render_tool_output_type, render_tool_sample, render_tool_signature, schema_to_type,
 };
 use kiana_codemode::types::{CodemodeJsonSchema, CodemodeTool, CodemodeToolExecute};
@@ -351,9 +352,9 @@ fn renders_types_over_the_budget_as_unknown() {
 
 // describe("tool declarations")
 
-// it("renders signatures with normalized identifiers")
+// it("renders signatures with exact tool property names")
 #[test]
-fn renders_signatures_with_normalized_identifiers() {
+fn renders_signatures_with_exact_tool_property_names() {
     let tool = tool_from_json(&json!({
         "name": "hidden-dynamic-tool",
         "inputSchema": {
@@ -366,13 +367,124 @@ fn renders_signatures_with_normalized_identifiers() {
     }));
     assert_eq!(
         render_tool_signature(&tool, None),
-        "hidden_dynamic_tool(args: { city: string; }): Promise<{ ok: boolean; }>;"
+        "\"hidden-dynamic-tool\"(args: { city: string; }): Promise<{ ok: boolean; }>;"
     );
     let free = tool_from_json(&json!({ "name": "free" }));
     assert_eq!(
         render_tool_signature(&free, None),
         "free(args: unknown): Promise<unknown>;"
     );
+}
+
+#[test]
+fn tool_declarations_disambiguate_normalized_names_and_show_the_exact_call() {
+    let tools = ["搜索文档", "读取文件", "my-tool", "my_tool"]
+        .map(|name| tool_from_json(&json!({"name": name})));
+    let declarations = render_declarations(RenderDeclarationsOptions::tools(&tools));
+    for name in [r#""搜索文档""#, r#""读取文件""#, r#""my-tool""#, "my_tool"] {
+        assert!(
+            declarations.contains(&format!("{name}(args: unknown)")),
+            "{declarations}"
+        );
+    }
+    assert!(render_tool_sample(&tools[0], None).contains(r#"tools["搜索文档"](...)"#));
+}
+
+#[test]
+fn oversized_tool_schema_retains_full_structure_after_dropping_descriptions() {
+    let tool = tool_from_json(&json!({
+        "name": "search",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "words ".repeat(5_000) },
+                "mode": { "enum": ["recent", "exact"] }
+            },
+            "required": ["query"]
+        }
+    }));
+    assert_eq!(
+        render_tool_signature(&tool, None),
+        r#"search(args: { mode?: "recent" | "exact"; query: string; }): Promise<unknown>;"#,
+    );
+}
+
+#[test]
+fn large_tool_summary_prefers_required_fields_and_documented_defaults() {
+    let mut properties = serde_json::Map::new();
+    for index in 0..768 {
+        properties.insert(format!("optional_field_{index}"), json!({"type": "string"}));
+    }
+    properties.insert("查询".to_owned(), json!({"$ref": "#/$defs/term"}));
+    properties.insert(
+        "limit".to_owned(),
+        json!({"type": "integer", "default": 20}),
+    );
+    let tool = tool_from_json(&json!({
+        "name": "search",
+        "inputSchema": {
+            "$ref": "#/$defs/query",
+            "$defs": {
+                "query": { "type": "object", "properties": properties, "required": ["查询"] },
+                "term": { "type": "string" }
+            }
+        },
+    }));
+    for budget in [96, DEFAULT_INPUT_SCHEMA_MAX_CHARS] {
+        let signature = render_tool_signature(&tool, Some(budget));
+        assert!(
+            signature.starts_with(r#"search(args: { "查询": string; limit?: number;"#),
+            "{signature}"
+        );
+        assert!(signature.ends_with("/* ...truncated */ }): Promise<unknown>;"));
+        let input = signature
+            .trim_start_matches("search(args: ")
+            .trim_end_matches("): Promise<unknown>;");
+        assert!(input.encode_utf16().count() <= budget);
+    }
+}
+
+#[test]
+fn renders_input_arity_from_the_schema_constraints() {
+    let cases = [
+        (
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            "\"list-items\"(): Promise<unknown>;",
+        ),
+        (
+            json!({"type": "object", "additionalProperties": false, "required": []}),
+            "\"list-items\"(): Promise<unknown>;",
+        ),
+        (
+            json!({"properties": {"query": {"type": "string"}}}),
+            "\"list-items\"(args?: { query?: string; }): Promise<unknown>;",
+        ),
+        (
+            json!({"type": "object", "properties": {}, "additionalProperties": {"type": "string"}}),
+            "\"list-items\"(args?: { [key: string]: string; }): Promise<unknown>;",
+        ),
+        (
+            json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}),
+            "\"list-items\"(args: { query: string; }): Promise<unknown>;",
+        ),
+        (
+            json!({"type": "object", "minProperties": 1}),
+            "\"list-items\"(args: { [key: string]: unknown; }): Promise<unknown>;",
+        ),
+        (
+            json!({"type": "object", "anyOf": [{"required": ["query"]}, {"required": ["page"]}]}),
+            "\"list-items\"(args: { [key: string]: unknown; }): Promise<unknown>;",
+        ),
+        (
+            json!({"type": "string"}),
+            "\"list-items\"(args: string): Promise<unknown>;",
+        ),
+    ];
+    for (schema, expected) in cases {
+        let tool = tool_from_json(&json!({"name": "list-items", "inputSchema": schema}));
+        assert_eq!(render_tool_signature(&tool, None), expected, "{schema}");
+        assert!(render_tool_sample(&tool, None).contains(expected));
+    }
 }
 
 // it("renders output schemas shaped like an MCP CallToolResult as plain types")
@@ -393,7 +505,7 @@ fn renders_output_schemas_shaped_like_an_mcp_call_tool_result_as_plain_types() {
     }));
     assert_eq!(
         render_tool_signature(&tool, None),
-        "plain(args: { [key: string]: unknown; }): Promise<{ _meta?: { [key: string]: unknown; }; content: Array<{ [key: string]: unknown; }>; isError?: boolean; }>;"
+        "plain(args?: { [key: string]: unknown; }): Promise<{ _meta?: { [key: string]: unknown; }; content: Array<{ [key: string]: unknown; }>; isError?: boolean; }>;"
     );
 }
 
@@ -441,7 +553,7 @@ fn renders_tools_and_globals() {
             "   * Second line.",
             "   */",
             "  read(args: { path: string; }): Promise<string>;",
-            "  remote_api(args: unknown): Promise<unknown>;",
+            "  \"remote-api\"(args: unknown): Promise<unknown>;",
             "};",
             "",
             "/** Attach it. */",
@@ -525,11 +637,106 @@ fn render_declarations_options_helpers_match_partial_options() {
 }
 
 #[test]
+fn renders_all_prelude_globals_with_optional_tool_and_global_declarations() {
+    let builtins = render_declarations_with_builtins(RenderDeclarationsOptions::default());
+    assert_eq!(builtins, BUILTIN_GLOBALS_DECLARATIONS);
+    for definition in [
+        "declare function text(value: unknown): void;",
+        "declare function image(value: string | { image_url: string }",
+        "declare function store(key: string, value: unknown): void;",
+        "declare function load(key: string): unknown;",
+        "declare function sleep(ms: number): Promise<void>;",
+        "declare function exit(): never;",
+        "declare const ALL_TOOLS: readonly { readonly name: string; readonly rawName: string; readonly description: string }[];",
+        "declare const console: {",
+        "  log(...values: unknown[]): void;",
+        "  info(...values: unknown[]): void;",
+        "  warn(...values: unknown[]): void;",
+        "  error(...values: unknown[]): void;",
+        "  debug(...values: unknown[]): void;",
+    ] {
+        assert!(builtins.contains(definition), "{definition}");
+    }
+    let tools = [tool_from_json(&json!({
+        "name": "list-items",
+        "inputSchema": {"type": "object", "additionalProperties": false},
+        "outputSchema": {"type": "array", "items": {"type": "string"}},
+    }))];
+    let globals = [tool_from_json(
+        &json!({"name": "host.status", "signature": "(): string"}),
+    )];
+    let options = RenderDeclarationsOptions {
+        tools: &tools,
+        globals: &globals,
+    };
+    let merged = render_declarations_with_builtins(options);
+    assert_eq!(
+        merged,
+        format!("{builtins}\n\n{}", render_declarations(options))
+    );
+    assert!(merged.contains("\"list-items\"(): Promise<Array<string>>;"));
+    assert!(merged.contains("declare const host: {\n  status(): string;\n};"));
+}
+
+#[test]
 fn render_tool_output_type_defaults_to_unknown() {
     assert_eq!(render_tool_output_type(None), "unknown");
     assert_eq!(
         render_tool_output_type(Some(&json!({ "type": "string" }))),
         "string"
+    );
+}
+
+#[test]
+fn tool_and_global_output_schemas_obey_the_default_utf16_cap() {
+    let at_limit = "🦀".repeat((DEFAULT_OUTPUT_SCHEMA_MAX_CHARS - 2) / 2);
+    let schema = json!({ "const": at_limit });
+    let rendered = render_tool_output_type(Some(&schema));
+    assert_eq!(
+        rendered.encode_utf16().count(),
+        DEFAULT_OUTPUT_SCHEMA_MAX_CHARS
+    );
+
+    let oversized = format!("{at_limit}a");
+    let tool = tool_from_json(&json!({
+        "name": "foo",
+        "inputSchema": { "const": oversized },
+        "outputSchema": { "const": oversized },
+    }));
+    assert_eq!(
+        render_tool_output_type(tool.output_schema.as_ref()),
+        "unknown"
+    );
+    assert_eq!(
+        render_declarations(RenderDeclarationsOptions::globals(&[tool])),
+        "declare function foo(args: unknown): Promise<unknown>;"
+    );
+}
+
+#[test]
+fn render_work_limits_shared_ref_expansion_even_when_output_would_be_small() {
+    let reference = |name| json!({ "$ref": format!("#/$defs/{name}") });
+    let branches = || vec![reference("branch"); 4];
+    let schema = |enum_count| {
+        json!({
+            "anyOf": branches(),
+            "$defs": {
+                "branch": { "anyOf": vec![reference("leaf"); 4] },
+                "leaf": { "enum": vec!["deduplicated literal"; enum_count] },
+            },
+        })
+    };
+    assert_eq!(render(&schema(2)), r#""deduplicated literal""#);
+    assert_eq!(render(&schema(1024)), "unknown");
+}
+
+#[test]
+fn oversized_literals_are_bounded_before_schema_serialization() {
+    let large_literal = "\u{7}".repeat(100_000);
+    assert_eq!(render(&json!({ "const": large_literal })), "unknown");
+    assert_eq!(
+        render(&json!({ "properties": { "a": { "type": "string", "default": large_literal } } })),
+        "{ a?: string; }"
     );
 }
 
@@ -541,47 +748,37 @@ fn render_tool_signature_honours_input_max_chars() {
     }));
     assert_eq!(
         render_tool_signature(&tool, None),
-        "big(args: {\n  // @integer @minimum 1\n  n?: number;\n}): Promise<unknown>;"
+        "big(args?: {\n  // @integer @minimum 1\n  n?: number;\n}): Promise<unknown>;"
     );
     assert_eq!(
         render_tool_signature(&tool, Some(20)),
-        "big(args: { n?: number; }): Promise<unknown>;"
+        "big(args?: { n?: number; }): Promise<unknown>;"
     );
     assert_eq!(
         render_tool_signature(&tool, Some(10)),
-        "big(args: unknown): Promise<unknown>;"
+        "big(args?: unknown): Promise<unknown>;"
     );
 }
 
 // --- 黄金样例（TS 参照实现生成） ---
 
-/// 畸形百分号转义在 TS 里抛 `URIError: URI malformed`，`schemaToType` 没有错误通道。
-///
-/// 冻结的 Rust 签名返回 `String`，因此与 `kiana-json::to_radix_string` 对越界 radix 的先例一致：
-/// panic 而不是静默当作 `unknown`（模块文档「已知差异」；已上报架构者）。
 #[test]
-fn malformed_percent_escapes_panic_like_uri_error() {
+fn malformed_percent_escapes_render_unknown() {
     for reference in [
         "#/$defs/%ZZ",
-        "#/$defs/%",
+        "#/$defs/100%",
         "#/$defs/%E0%A4%A",
         "#/$defs/%ED%A0%80",
         "#/$defs/%4",
+        "#/$defs/%C0%AF",
+        "#/$defs/%F4%90%80%80",
     ] {
-        // `$defs` 必须在：逐段下钻，前一段不存在时 TS 直接返回 `undefined`，不会解码后面的段。
         let schema = json!({
             "type": "object",
             "properties": { "a": { "$ref": reference } },
             "$defs": { "ok": { "const": 1 } },
         });
-        let outcome = std::panic::catch_unwind(|| schema_to_type(&schema, None));
-        let payload = outcome.expect_err("malformed escape must panic like URIError");
-        let message = payload
-            .downcast_ref::<&str>()
-            .map(|text| (*text).to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        assert_eq!(message, "URI malformed", "reference {reference}");
+        assert_eq!(render(&schema), "{ a?: unknown; }", "reference {reference}");
     }
     // 合法的百分号转义（含 UTF-8 多字节）照常解码。
     let schema = json!({
@@ -773,7 +970,7 @@ fn golden_schema_cases_match_the_typescript_reference() {
 }
 
 #[test]
-fn golden_tool_cases_match_the_typescript_reference() {
+fn golden_tool_cases_match_the_declaration_contract() {
     let cases = load_fixture("tool_cases");
     let cases = cases.as_array().expect("array");
     assert!(!cases.is_empty());
@@ -812,7 +1009,7 @@ fn golden_tool_cases_match_the_typescript_reference() {
 }
 
 #[test]
-fn golden_declaration_cases_match_the_typescript_reference() {
+fn golden_declaration_cases_match_the_declaration_contract() {
     let cases = load_fixture("declaration_cases");
     let cases = cases.as_array().expect("array");
     assert!(!cases.is_empty());
@@ -1195,90 +1392,66 @@ fn non_finite_inside_json_stringify_matches_the_typescript_reference() {
 // `$ref` 解析协议：百分号转义与 `in` 的原型链语义
 // ---------------------------------------------------------------------------
 
-/// `$ref` 段在**解码之前**就决定了「是否抛错」，而「段是否存在」用的是 JS 的 `key in current`
-/// ——它走原型链，所以 `#/toString/%ZZ` 这种 ref 在 TS 里照样抛 `URIError`（`toString` 是
-/// `Object.prototype` 的成员，`in` 为真；随后的畸形段先解码、再发现 `current` 不是普通对象）。
-/// Rust 若只用 `map.get`，会在第一个不存在的自有键处提前返回 `unknown`，漏掉那次抛错。
-///
-/// 这是 reviewer 清单之外由差分测试发现的一条：`{"$ref":"#/toString/%ZZ"}` 在 TS 抛
-/// `URIError: URI malformed`，修复前在这里返回 `"unknown"`。
 #[test]
-fn ref_segments_walk_the_prototype_chain_like_the_in_operator() {
-    // 抛错类：原型链成员 + 畸形百分号段。
+fn references_resolve_only_own_properties() {
     for raw in [
         r##"{"$ref":"#/toString/%ZZ"}"##,
         r##"{"$ref":"#/__proto__/%ZZ"}"##,
-        r##"{"$ref":"#/valueOf/%ZZ"}"##,
         r##"{"$ref":"#/constructor/%ZZ"}"##,
-        r##"{"$ref":"#/hasOwnProperty/%ZZ"}"##,
-        r##"{"$ref":"#/__lookupGetter__/%ZZ"}"##,
-        r##"{"$ref":"#/toLocaleString/%ZZ"}"##,
-        // 普通对象上的原型链成员后面跟一个正常段：不抛，渲染 `unknown`。
+        r##"{"$ref":"#/toString/x"}"##,
+        r##"{"$ref":"#/__proto__/constructor/x"}"##,
+        r##"{"$ref":"#/__proto__/__proto__"}"##,
+        r##"{"$ref":"#/nope/%ZZ"}"##,
     ] {
         let schema = kiana_json::parse(raw).expect("parses");
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            schema_to_type(&schema, None)
-        }));
-        assert!(outcome.is_err(), "schema {raw} must panic like URIError");
+        assert_eq!(render(&schema), "unknown", "schema {raw}");
     }
-    // 非抛错类：原型链成员后面是**合法**段时仍是 `unknown`（函数不是普通对象）。
-    for (raw, expected) in [
-        (r##"{"$ref":"#/toString/x"}"##, "unknown"),
-        (r##"{"$ref":"#/toString"}"##, "unknown"),
-        (r##"{"$ref":"#/constructor"}"##, "unknown"),
-        (r##"{"$ref":"#/__proto__"}"##, "unknown"),
-        (r##"{"$ref":"#/__proto__/constructor/x"}"##, "unknown"),
-        (r##"{"$ref":"#/__proto__/__proto__"}"##, "unknown"),
-        // 自有键优先：同名自有键正常解析。
-        (
-            r##"{"$ref":"#/toString","toString":{"const":"own"}}"##,
-            "\"own\"",
-        ),
-        // 不存在的普通键：`unknown`，且不会误触原型链。
-        (r##"{"$ref":"#/nope"}"##, "unknown"),
-        (r##"{"$ref":"#/nope/%ZZ"}"##, "unknown"),
-    ] {
-        let schema = kiana_json::parse(raw).expect("parses");
-        assert_eq!(schema_to_type(&schema, None), expected, "schema {raw}");
+    for key in ["toString", "constructor", "__proto__"] {
+        let schema =
+            json!({ "$ref": format!("#/$defs/{key}"), "$defs": { (key): { "const": "own" } } });
+        assert_eq!(render(&schema), r#""own""#, "key {key}");
     }
 }
 
-/// 与 TS 参照实现的黄金样例：640 条 `$ref` 解析用例（原型链成员、`~0`/`~1` 反转义顺序、
-/// 空段、合法/畸形百分号转义、`$defs` 为 null/数组/字符串、自有键遮蔽原型成员、以及
-/// `__proto__` 链上的 `Object.prototype` 与 JS `null`）。每条要么给出
-/// 逐字相同的类型，要么同样抛错（无效百分号转义触发 panic，与黄金样例一致）。
-///
-/// 由 `packages/codemode/src/declarations.ts` 的 `schemaToType` 生成后按下标取自
-/// `/home/ctyun/kiana-work/scratch/kiana-codemode__declarations/`（见 fixture 里的 `error` 字段）。
 #[test]
-fn golden_ref_protocol_cases_match_the_typescript_reference() {
-    let cases = load_fixture("ref_protocol_cases");
-    let mut checked = 0;
-    for case in cases.as_array().expect("array of cases") {
-        let schema = &case["schema"];
-        let expects_error = !case["error"].is_null();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            schema_to_type(schema, None)
-        }));
-        match (outcome, expects_error) {
-            (Ok(actual), false) => {
-                let expected = case["expected"].as_str().expect("expected string");
-                assert_eq!(actual, expected, "schema {}", kiana_json::stringify(schema));
-            }
-            (Err(_), true) => {}
-            (Ok(actual), true) => panic!(
-                "schema {} must panic like URIError, got {actual:?}",
-                kiana_json::stringify(schema)
-            ),
-            (Err(_), false) => panic!(
-                "schema {} must render {:?}, but panicked",
-                kiana_json::stringify(schema),
-                case["expected"]
-            ),
-        }
-        checked += 1;
+fn percent_encoded_ref_bytes_are_checked_as_utf8() {
+    for byte in 0..=u8::MAX {
+        let reference = format!("#/$defs/%{byte:02X}");
+        let key = char::from(byte).to_string();
+        let schema = json!({
+            "$ref": reference,
+            "$defs": { (key): { "const": 1 } },
+        });
+        let expected = if byte.is_ascii() { "1" } else { "unknown" };
+        assert_eq!(render(&schema), expected, "reference {reference}");
     }
-    assert_eq!(checked, 640, "fixture case count");
+}
+
+/// 640 条 TS 参照样例覆盖本地引用、指针转义和自有属性。参照实现抛出的 URIError
+/// 在 Rust 中降级为该引用位置的 `unknown`。
+#[test]
+fn golden_ref_protocol_cases_render_invalid_references_as_unknown() {
+    let cases = load_fixture("ref_protocol_cases");
+    let cases = cases.as_array().expect("array of cases");
+    assert_eq!(cases.len(), 640, "fixture case count");
+    for case in cases {
+        let schema = &case["schema"];
+        let expected = if case["error"].is_null() {
+            case["expected"].as_str().expect("expected string")
+        } else if schema.get("$ref").is_some() {
+            "unknown"
+        } else if schema["properties"].get("b").is_some() {
+            "{ a?: unknown; b?: unknown; }"
+        } else {
+            "{ a?: unknown; }"
+        };
+        assert_eq!(
+            render(schema),
+            expected,
+            "schema {}",
+            kiana_json::stringify(schema)
+        );
+    }
 }
 
 /// 与 TS 参照实现的黄金样例：33 条含非有限数（`1e400`）的 schema，`ts` 是 TS 的逐字输出。

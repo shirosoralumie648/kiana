@@ -26,11 +26,9 @@
 //! JS 的 `Number::toString` 与 `ryu` 都要求「最短且能往返」的有效数字串，二者在
 //! **位数**上是同一个结果，差异只在排版（小数点位置与指数写法）。因此本模块复用
 //! `ryu` 的最短数字，再由 `decompose` 归一成 `(digits, n)`，最后按 ECMA-262 的四条
-//! 排版规则拼字符串。这样 `kiana-json` **内部**只有一套最短表示算法和一处排版实现；
-//! 工作区里另有两处本地复刻（`kiana-env-client/src/lib.rs` 与
-//! `kiana-evals/src/report.rs`），修改排版规则时需要同步检查它们。`kiana-env-client`
-//! 是因为 `kiana-json` 不在其依赖边内（`ARCHITECTURE.md` §2.2）；`kiana-evals` 现已
-//! 声明 `kiana-json` 依赖，其副本属于待清理的重复实现。
+//! 排版规则拼字符串。本模块是整个工作区唯一的 JS 数字格式化实现（`kiana-tools::remote`
+//! 复用 [`to_radix_string`]，`kiana-evals` 复用 [`format_js_number`]，由
+//! `scripts/check_architecture.py --check-dag` 强制守护不出现第二份副本）。
 //!
 //! 这条「位数来自 ryu、排版来自 ECMA」的分工是硬约束：修改 `decompose` 或任一排版
 //! 分支时，必须同时对照 `tests/js_number.rs` 的黄金表与 `tests/properties.rs` 的
@@ -57,8 +55,12 @@
 //!   必须在更上层保存信息。
 //! - `-0` 的文本也是 `"0"`；符号只保留在 `f64` 内存表示里（`parse_js_number("-0")`
 //!   会保留它，`format_js_number(-0.0)` 会写出零）。
-//! - [`to_radix_string`] 对越界 radix 直接 `panic!`（JS 抛 `RangeError`，但该函数签名
-//!   没有 `Result`）；调用方必须自行保证 `2..=36`。
+//! - [`to_radix_string`] 对越界 radix 使用十进制；[`try_to_radix_string`] 返回范围错误。
+
+use std::fmt::Write;
+
+// Ryu 的 f64 输出（含负号、指数等）最多使用 24 字节。
+const RYU_BUFFER_LEN: usize = 24;
 
 /// 把 `f64` 写成与 JS `JSON.stringify` 一致的文本（不含引号）。
 ///
@@ -81,65 +83,59 @@
 /// f64 语义（[`crate::js_parse::normalize_numbers`]），或直接走
 /// [`crate::js_object::stringify`]——它在写文本时统一按 f64 处理。
 pub fn format_js_number(value: f64) -> String {
-    if value.is_nan() || value.is_infinite() {
-        return "null".to_string();
+    let mut out = String::new();
+    write_js_number(&mut out, value);
+    out
+}
+
+pub(crate) fn write_js_number(out: &mut String, value: f64) {
+    if !value.is_finite() {
+        out.push_str("null");
+        return;
     }
     if value == 0.0 {
         // -0 与 +0 都是 "0"。
-        return "0".to_string();
+        out.push('0');
+        return;
     }
 
     // ryu 给出最短往返表示，但格式不一定是 JS 的规则；先解析成 (digits, decimal_exponent)。
     let mut buf = ryu::Buffer::new();
-    let ryu_text = buf.format_finite(value);
-    let (digits, n) = decompose(ryu_text);
+    let mut digits_buf = [0; RYU_BUFFER_LEN];
+    let (digits, n) = decompose(buf.format_finite(value.abs()), &mut digits_buf);
+    if value.is_sign_negative() {
+        out.push('-');
+    }
 
-    let negative = value.is_sign_negative();
     let k = digits.len() as i32;
-    let body = if k <= n && n <= 21 {
-        let mut s = digits;
+    if k <= n && n <= 21 {
+        out.push_str(digits);
         for _ in 0..(n - k) {
-            s.push('0');
+            out.push('0');
         }
-        s
     } else if 0 < n && n <= 21 {
         let n_usize = n as usize;
-        let mut s = String::with_capacity(digits.len() + 1);
-        s.push_str(&digits[..n_usize]);
-        s.push('.');
-        s.push_str(&digits[n_usize..]);
-        s
+        out.push_str(&digits[..n_usize]);
+        out.push('.');
+        out.push_str(&digits[n_usize..]);
     } else if -6 < n && n <= 0 {
-        let mut s = String::with_capacity(digits.len() + 2 + (-n) as usize);
-        s.push_str("0.");
+        out.push_str("0.");
         for _ in 0..(-n) {
-            s.push('0');
+            out.push('0');
         }
-        s.push_str(&digits);
-        s
+        out.push_str(digits);
     } else {
-        let mut s = String::with_capacity(digits.len() + 6);
-        s.push_str(&digits[..1]);
+        out.push_str(&digits[..1]);
         if digits.len() > 1 {
-            s.push('.');
-            s.push_str(&digits[1..]);
+            out.push('.');
+            out.push_str(&digits[1..]);
         }
-        s.push('e');
+        out.push('e');
         let e = n - 1;
         if e > 0 {
-            s.push('+');
+            out.push('+');
         }
-        s.push_str(&e.to_string());
-        s
-    };
-
-    if negative {
-        let mut s = String::with_capacity(body.len() + 1);
-        s.push('-');
-        s.push_str(&body);
-        s
-    } else {
-        body
+        let _ = write!(out, "{e}");
     }
 }
 
@@ -148,58 +144,21 @@ pub fn format_js_number(value: f64) -> String {
 /// ryu 的 `format_finite` 输出形如 `1234.5`、`1e-7`、`1.2345e21`、`0.0001`；
 /// 统一改写为 `digits`（无前导/尾随零）与十进制指数 `n`。
 ///
-/// # 关键假设
-/// 输入只来自 `ryu::Buffer::format_finite`：有限、非零（零与非有限值已在
-/// [`format_js_number`] 入口提前返回），可能带 `-`，指数部分若存在必为合法整数。
-/// 因此 `e[1..].parse().unwrap_or(0)` 只是防御性兜底——若升级 `ryu` 或改用其他
-/// 格式化器，必须重跑 `tests/js_number.rs` 的黄金表；否则格式变化会被这个兜底
-/// 静默变成数值错误，而不是显式失败。
-///
-/// # 为什么先拼接再裁零
-/// 指数写法（`1.2345e21`）与定点写法（`0.0001`）的小数点位置不同；先把整数位与
-/// 小数位拼成一条数字串，再用「整数部分长度 + 指数」统一算出小数点位置 `n`，
-/// 后面才能用同一组 ECMA 规则排版。
-fn decompose(text: &str) -> (String, i32) {
-    let text = text.strip_prefix('-').unwrap_or(text);
+/// 输入来自 `ryu::Buffer::format_finite`，已经过滤掉零和非有限值并取绝对值。
+fn decompose<'a>(text: &str, buf: &'a mut [u8; RYU_BUFFER_LEN]) -> (&'a str, i32) {
+    let (mantissa, exp) = text.split_once(['e', 'E']).map_or((text, 0), |(m, e)| {
+        (m, e.parse::<i32>().expect("ryu emits an integer exponent"))
+    });
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = &mut buf[..int_part.len() + frac_part.len()];
+    digits[..int_part.len()].copy_from_slice(int_part.as_bytes());
+    digits[int_part.len()..].copy_from_slice(frac_part.as_bytes());
 
-    let (mantissa, exp) = match text.find(['e', 'E']) {
-        Some(i) => {
-            let (m, e) = text.split_at(i);
-            let e: i32 = e[1..].parse().unwrap_or(0);
-            (m, e)
-        }
-        None => (text, 0),
-    };
-
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
-        None => (mantissa, ""),
-    };
-
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-
-    // 小数点位置：整数部分长度 + 指数。
-    let mut n = int_part.len() as i32 + exp;
-
-    // 去掉前导零，同时左移小数点位置。
-    let leading = digits.chars().take_while(|c| *c == '0').count() as i32;
-    if leading > 0 {
-        digits.drain(..leading as usize);
-        n -= leading;
-    }
-    // 去掉尾随零；若全是零，则值本身为 0（已在入口处理）。
-    let trailing = digits.chars().rev().take_while(|c| *c == '0').count();
-    if trailing > 0 && trailing < digits.len() {
-        let new_len = digits.len() - trailing;
-        digits.truncate(new_len);
-    }
-    if digits.is_empty() {
-        digits.push('0');
-        n = 1;
-    }
-    (digits, n)
+    let digits = str::from_utf8(digits).expect("ryu emits ASCII digits");
+    let significant = digits.trim_start_matches('0');
+    let leading = digits.len() - significant.len();
+    let n = int_part.len() as i32 + exp - leading as i32;
+    (significant.trim_end_matches('0'), n)
 }
 
 /// 判断一个 `f64` 在 JS 里是否是「整数」（`Number.isInteger` 语义）。
@@ -225,7 +184,7 @@ const RADIX_DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// `DoubleToRadixStringView` 逐位实现——整数部分反复除以 radix（每一步都重新对 f64 取整），
 /// 小数部分用 `delta`（0.5 ulp）控制位数并在余数过半时向偶数舍入、必要时回溯进位。
 ///
-/// radix 越界时与 JS 一样抛错：JS 抛 `RangeError`，签名返回 `String`，因此用 `panic!`。
+/// radix 越界时使用十进制。需要显式处理范围错误时用 [`try_to_radix_string`]。
 ///
 /// `NaN`/`±Infinity` 分别写作 `"NaN"`/`"Infinity"`/`"-Infinity"`；`-0` 写作 `"0"`。
 ///
@@ -236,7 +195,7 @@ const RADIX_DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// - 整数部分始终用 f64 运算（与 V8 的 `DoubleToRadixStringView` 相同），因此
 ///   超过 2^53 时每一步除法都会按 f64 舍入。改成精确整数运算不是「纯优化」，
 ///   需要重新对照 V8 的输出。
-/// - 只有越界 radix 会失败（`panic!`，见上）；任何 `f64` bit 模式都有确定输出。
+/// - 任何 `f64` bit 模式都有确定输出。
 ///
 /// # 与 `format_js_number` 的关系
 /// radix 为 10 且值有限时两者产生相同文本（`tests/properties.rs` 的
@@ -244,7 +203,26 @@ const RADIX_DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// `String(v)` 语境（`"NaN"`/`"Infinity"`/`"-Infinity"`），后者是 JSON 语境
 /// （`"null"`）。
 pub fn to_radix_string(value: f64, radix: u32) -> String {
-    assert!((2..=36).contains(&radix), "radix out of range");
+    try_to_radix_string(value, radix).unwrap_or_else(|_| format_radix(value, 10))
+}
+
+/// 请求了 `2..=36` 以外的进制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("radix {radix} is out of range (expected 2..=36)")]
+pub struct RadixOutOfRangeError {
+    /// 调用方请求的原始进制。
+    pub radix: u32,
+}
+
+/// 转换为指定进制，越界时返回范围错误，对应 JS 的 `RangeError`。
+pub fn try_to_radix_string(value: f64, radix: u32) -> Result<String, RadixOutOfRangeError> {
+    if !(2..=36).contains(&radix) {
+        return Err(RadixOutOfRangeError { radix });
+    }
+    Ok(format_radix(value, radix))
+}
+
+fn format_radix(value: f64, radix: u32) -> String {
     // 非有限值与 ±0 先于进制分派：`(NaN).toString(10)` 是 `"NaN"`（不是 JSON 的 `"null"`），
     // 而 `format_js_number` 是 JSON 语境（`JSON.stringify(NaN) === "null"`）。
     if value.is_nan() {
@@ -445,9 +423,18 @@ pub fn parse_js_number(text: &str) -> f64 {
             // 整数再转 f64。用 f64 累加（`acc = acc * base + d`）在超过 53 位后每步都可能丢位，
             // 实测 `Number("0xc6C03A14c6c8a41691E9CCEaeec18c")` 会差 1 ulp。这里改用 BigUint
             // 精确累加，最后 `to_f64()` 一次舍入（round-half-to-even，与 V8 一致）。
+            let digits = t[2..].trim_start_matches('0').as_bytes();
+            let max_digits = 1024usize.div_ceil(base.ilog2() as usize);
+            if digits.len() > max_digits {
+                return if digits.iter().copied().all(valid) {
+                    f64::INFINITY
+                } else {
+                    f64::NAN
+                };
+            }
             let mut acc = num_bigint::BigUint::from(0u8);
             let big_base = num_bigint::BigUint::from(base);
-            for &b in &bytes[2..] {
+            for &b in digits {
                 if !valid(b) {
                     return f64::NAN;
                 }
@@ -618,6 +605,18 @@ pub(crate) fn parse_decimal_literal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_numbers_handle_overflow_and_still_validate_digits() {
+        let digits = "f".repeat(100_000);
+        assert_eq!(
+            super::parse_js_number(&format!("0x{digits}")),
+            f64::INFINITY
+        );
+        assert!(super::parse_js_number(&format!("0x{digits}z")).is_nan());
+        assert_eq!(super::parse_js_number("1e10000000"), f64::INFINITY);
+        assert_eq!(super::parse_js_number("1e-10000000"), 0.0);
+    }
+
     use super::format_js_number;
 
     #[test]

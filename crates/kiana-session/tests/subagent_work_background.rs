@@ -87,6 +87,7 @@ fn running_journal_record(
         created_at_ms: 1,
         updated_at_ms: 1,
         pid: None,
+        process_start_token: None,
         // 模拟后台 Work attempt：sweep 不能替 Work 账本宣告终态。
         work_backed: true,
         work_id: None,

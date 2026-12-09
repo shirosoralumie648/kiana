@@ -5,8 +5,7 @@
 //! - "validates keybinding syntax"
 //! - "accepts $schema in keybindings.json without treating it as an action"
 //!
-//! 另外用 TS 参考实现生成的 `tests/fixtures/keybindings_schema.json`
-//! （`JSON.stringify(KeybindingsSchema, null, 2)`，未经过 `addDefinitions`）逐字节校验
+//! 另外用 `tests/fixtures/keybindings_schema.json`（基于 TS 参考实现，包含当前 TUI 键位）逐字节校验
 //! 属性集、顺序、描述与 §2.25 的正则模式（`spec/ca-config-models.md` §4.8）。
 
 use std::fs;
@@ -158,16 +157,15 @@ fn keybinding_value_schema_matches_the_ts_union_shape() {
 }
 
 #[test]
-fn legacy_schema_matches_the_typescript_golden() {
-    // `JSON.stringify(KeybindingsSchema, null, 2)` 的逐字节输出：
+fn schema_matches_the_golden() {
     // 覆盖属性顺序、描述、模式与 additionalProperties。
     let expected = read_fixture("keybindings_schema.json");
-    let mut legacy_schema = keybindings_schema();
-    legacy_schema["properties"]
+    let mut schema = keybindings_schema();
+    schema["properties"]
         .as_object_mut()
         .unwrap()
-        .retain(|id, _| !id.starts_with("app.work."));
-    let actual = kiana_json::js_object::stringify_pretty(&legacy_schema, 2);
+        .retain(|id, _| !id.starts_with("app.work.") && !id.starts_with("app.cockpit."));
+    let actual = kiana_json::js_object::stringify_pretty(&schema, 2);
     assert_eq!(actual, expected);
     assert_eq!(&*KEYBINDINGS_SCHEMA, &keybindings_schema());
 }

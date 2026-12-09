@@ -1,0 +1,2252 @@
+{
+  "crates/kiana-agent-core/src/agent.rs": {
+    "max_fn_lines": 99,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2393
+  },
+  "crates/kiana-agent-core/src/agent_loop.rs": {
+    "max_fn_lines": 503,
+    "max_inline_test_lines": 41,
+    "max_prod_lines": 2984
+  },
+  "crates/kiana-agent-core/src/budget.rs": {
+    "max_fn_lines": 94,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 658
+  },
+  "crates/kiana-agent-core/src/context_report.rs": {
+    "max_fn_lines": 250,
+    "max_inline_test_lines": 193,
+    "max_prod_lines": 702
+  },
+  "crates/kiana-agent-core/src/loop_guard.rs": {
+    "max_fn_lines": 102,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1332
+  },
+  "crates/kiana-agent-core/src/proxy.rs": {
+    "max_fn_lines": 245,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1451
+  },
+  "crates/kiana-agent-core/src/run_collector.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 403,
+    "max_prod_lines": 1011
+  },
+  "crates/kiana-agent-core/src/session_telemetry.rs": {
+    "max_fn_lines": 128,
+    "max_inline_test_lines": 356,
+    "max_prod_lines": 1075
+  },
+  "crates/kiana-agent-core/src/types.rs": {
+    "max_fn_lines": 27,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1090
+  },
+  "crates/kiana-agent-core/src/wire_keys.rs": {
+    "max_fn_lines": 161,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 785
+  },
+  "crates/kiana-ai/src/api/anthropic_messages.rs": {
+    "max_fn_lines": 692,
+    "max_inline_test_lines": 453,
+    "max_prod_lines": 4015
+  },
+  "crates/kiana-ai/src/api/azure_openai_config.rs": {
+    "max_fn_lines": 68,
+    "max_inline_test_lines": 375,
+    "max_prod_lines": 595
+  },
+  "crates/kiana-ai/src/api/azure_openai_responses.rs": {
+    "max_fn_lines": 144,
+    "max_inline_test_lines": 84,
+    "max_prod_lines": 918
+  },
+  "crates/kiana-ai/src/api/classifier_shared.rs": {
+    "max_fn_lines": 243,
+    "max_inline_test_lines": 118,
+    "max_prod_lines": 1116
+  },
+  "crates/kiana-ai/src/api/constrained_sampling.rs": {
+    "max_fn_lines": 156,
+    "max_inline_test_lines": 326,
+    "max_prod_lines": 1045
+  },
+  "crates/kiana-ai/src/api/google_shared.rs": {
+    "max_fn_lines": 289,
+    "max_inline_test_lines": 452,
+    "max_prod_lines": 4314
+  },
+  "crates/kiana-ai/src/api/google_vertex.rs": {
+    "max_fn_lines": 120,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 648
+  },
+  "crates/kiana-ai/src/api/kiana_messages.rs": {
+    "max_fn_lines": 293,
+    "max_inline_test_lines": 27,
+    "max_prod_lines": 1746
+  },
+  "crates/kiana-ai/src/api/lazy.rs": {
+    "max_fn_lines": 56,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 737
+  },
+  "crates/kiana-ai/src/api/llama_cpp_classify.rs": {
+    "max_fn_lines": 56,
+    "max_inline_test_lines": 76,
+    "max_prod_lines": 1029
+  },
+  "crates/kiana-ai/src/api/mistral_conversations.rs": {
+    "max_fn_lines": 242,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2113
+  },
+  "crates/kiana-ai/src/api/openai_codex_responses.rs": {
+    "max_fn_lines": 441,
+    "max_inline_test_lines": 2246,
+    "max_prod_lines": 1460
+  },
+  "crates/kiana-ai/src/api/openai_completions.rs": {
+    "max_fn_lines": 454,
+    "max_inline_test_lines": 87,
+    "max_prod_lines": 3384
+  },
+  "crates/kiana-ai/src/api/openai_responses.rs": {
+    "max_fn_lines": 201,
+    "max_inline_test_lines": 61,
+    "max_prod_lines": 1258
+  },
+  "crates/kiana-ai/src/api/openai_responses_shared.rs": {
+    "max_fn_lines": 564,
+    "max_inline_test_lines": 152,
+    "max_prod_lines": 3026
+  },
+  "crates/kiana-ai/src/api/openrouter_images.rs": {
+    "max_fn_lines": 150,
+    "max_inline_test_lines": 413,
+    "max_prod_lines": 841
+  },
+  "crates/kiana-ai/src/api/simple_options.rs": {
+    "max_fn_lines": 56,
+    "max_inline_test_lines": 475,
+    "max_prod_lines": 366
+  },
+  "crates/kiana-ai/src/api/system_one_shared.rs": {
+    "max_fn_lines": 88,
+    "max_inline_test_lines": 174,
+    "max_prod_lines": 812
+  },
+  "crates/kiana-ai/src/api/transform_messages.rs": {
+    "max_fn_lines": 257,
+    "max_inline_test_lines": 419,
+    "max_prod_lines": 622
+  },
+  "crates/kiana-ai/src/auth/credential_store.rs": {
+    "max_fn_lines": 39,
+    "max_inline_test_lines": 307,
+    "max_prod_lines": 305
+  },
+  "crates/kiana-ai/src/auth/helpers.rs": {
+    "max_fn_lines": 42,
+    "max_inline_test_lines": 275,
+    "max_prod_lines": 263
+  },
+  "crates/kiana-ai/src/auth/oauth/callback_server.rs": {
+    "max_fn_lines": 143,
+    "max_inline_test_lines": 15,
+    "max_prod_lines": 943
+  },
+  "crates/kiana-ai/src/auth/oauth/github_copilot.rs": {
+    "max_fn_lines": 103,
+    "max_inline_test_lines": 113,
+    "max_prod_lines": 1260
+  },
+  "crates/kiana-ai/src/auth/oauth/kimi_coding.rs": {
+    "max_fn_lines": 139,
+    "max_inline_test_lines": 30,
+    "max_prod_lines": 711
+  },
+  "crates/kiana-ai/src/auth/oauth/mod.rs": {
+    "max_fn_lines": 57,
+    "max_inline_test_lines": 174,
+    "max_prod_lines": 1084
+  },
+  "crates/kiana-ai/src/auth/oauth/openai_chatgpt.rs": {
+    "max_fn_lines": 128,
+    "max_inline_test_lines": 112,
+    "max_prod_lines": 1130
+  },
+  "crates/kiana-ai/src/auth/oauth/openai_codex.rs": {
+    "max_fn_lines": 108,
+    "max_inline_test_lines": 59,
+    "max_prod_lines": 954
+  },
+  "crates/kiana-ai/src/auth/oauth/radius.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 164,
+    "max_prod_lines": 776
+  },
+  "crates/kiana-ai/src/auth/resolve.rs": {
+    "max_fn_lines": 107,
+    "max_inline_test_lines": 872,
+    "max_prod_lines": 622
+  },
+  "crates/kiana-ai/src/auth/types.rs": {
+    "max_fn_lines": 17,
+    "max_inline_test_lines": 236,
+    "max_prod_lines": 1136
+  },
+  "crates/kiana-ai/src/cli.rs": {
+    "max_fn_lines": 85,
+    "max_inline_test_lines": 202,
+    "max_prod_lines": 1106
+  },
+  "crates/kiana-ai/src/compat.rs": {
+    "max_fn_lines": 44,
+    "max_inline_test_lines": 307,
+    "max_prod_lines": 919
+  },
+  "crates/kiana-ai/src/http/reqwest_client.rs": {
+    "max_fn_lines": 114,
+    "max_inline_test_lines": 1166,
+    "max_prod_lines": 1075
+  },
+  "crates/kiana-ai/src/image_models.rs": {
+    "max_fn_lines": 17,
+    "max_inline_test_lines": 156,
+    "max_prod_lines": 356
+  },
+  "crates/kiana-ai/src/model_catalog.rs": {
+    "max_fn_lines": 980,
+    "max_inline_test_lines": 70,
+    "max_prod_lines": 10255
+  },
+  "crates/kiana-ai/src/models/mod.rs": {
+    "max_fn_lines": 169,
+    "max_inline_test_lines": 38,
+    "max_prod_lines": 2675
+  },
+  "crates/kiana-ai/src/models/provider.rs": {
+    "max_fn_lines": 62,
+    "max_inline_test_lines": 97,
+    "max_prod_lines": 1285
+  },
+  "crates/kiana-ai/src/models/store.rs": {
+    "max_fn_lines": 47,
+    "max_inline_test_lines": 158,
+    "max_prod_lines": 461
+  },
+  "crates/kiana-ai/src/providers/faux.rs": {
+    "max_fn_lines": 215,
+    "max_inline_test_lines": 77,
+    "max_prod_lines": 2224
+  },
+  "crates/kiana-ai/src/providers/mock.rs": {
+    "max_fn_lines": 116,
+    "max_inline_test_lines": 393,
+    "max_prod_lines": 1129
+  },
+  "crates/kiana-ai/src/providers/openrouter.rs": {
+    "max_fn_lines": 129,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 338
+  },
+  "crates/kiana-ai/src/providers/radius_config.rs": {
+    "max_fn_lines": 74,
+    "max_inline_test_lines": 227,
+    "max_prod_lines": 525
+  },
+  "crates/kiana-ai/src/request_policy/cache.rs": {
+    "max_fn_lines": 56,
+    "max_inline_test_lines": 228,
+    "max_prod_lines": 281
+  },
+  "crates/kiana-ai/src/request_policy/classification.rs": {
+    "max_fn_lines": 61,
+    "max_inline_test_lines": 187,
+    "max_prod_lines": 625
+  },
+  "crates/kiana-ai/src/request_policy/declarative.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 146,
+    "max_prod_lines": 426
+  },
+  "crates/kiana-ai/src/session_resources.rs": {
+    "max_fn_lines": 29,
+    "max_inline_test_lines": 243,
+    "max_prod_lines": 190
+  },
+  "crates/kiana-ai/src/telemetry.rs": {
+    "max_fn_lines": 285,
+    "max_inline_test_lines": 92,
+    "max_prod_lines": 798
+  },
+  "crates/kiana-ai/src/types.rs": {
+    "max_fn_lines": 27,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2106
+  },
+  "crates/kiana-ai/src/utils/error_body.rs": {
+    "max_fn_lines": 25,
+    "max_inline_test_lines": 161,
+    "max_prod_lines": 303
+  },
+  "crates/kiana-ai/src/utils/event_stream.rs": {
+    "max_fn_lines": 10,
+    "max_inline_test_lines": 225,
+    "max_prod_lines": 108
+  },
+  "crates/kiana-ai/src/utils/identity.rs": {
+    "max_fn_lines": 36,
+    "max_inline_test_lines": 179,
+    "max_prod_lines": 800
+  },
+  "crates/kiana-ai/src/utils/node_http_proxy.rs": {
+    "max_fn_lines": 45,
+    "max_inline_test_lines": 169,
+    "max_prod_lines": 389
+  },
+  "crates/kiana-ai/src/utils/provider_retry.rs": {
+    "max_fn_lines": 172,
+    "max_inline_test_lines": 264,
+    "max_prod_lines": 1755
+  },
+  "crates/kiana-ai/src/utils/streaming_json.rs": {
+    "max_fn_lines": 74,
+    "max_inline_test_lines": 184,
+    "max_prod_lines": 1752
+  },
+  "crates/kiana-ai/src/utils/transcript.rs": {
+    "max_fn_lines": 57,
+    "max_inline_test_lines": 258,
+    "max_prod_lines": 569
+  },
+  "crates/kiana-codemode/src/declarations.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1241
+  },
+  "crates/kiana-codemode/src/runtime/execution/calls.rs": {
+    "max_fn_lines": 140,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 321
+  },
+  "crates/kiana-codemode/src/runtime/execution/mod.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 2,
+    "max_prod_lines": 594
+  },
+  "crates/kiana-codemode/src/runtime/host.rs": {
+    "max_fn_lines": 86,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 708
+  },
+  "crates/kiana-codemode/src/runtime/inline.rs": {
+    "max_fn_lines": 155,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 506
+  },
+  "crates/kiana-codemode/src/runtime/protocol.rs": {
+    "max_fn_lines": 10,
+    "max_inline_test_lines": 184,
+    "max_prod_lines": 467
+  },
+  "crates/kiana-codemode/src/runtime/remote.rs": {
+    "max_fn_lines": 142,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1061
+  },
+  "crates/kiana-codemode/src/source.rs": {
+    "max_fn_lines": 62,
+    "max_inline_test_lines": 279,
+    "max_prod_lines": 340
+  },
+  "crates/kiana-codemode/src/types.rs": {
+    "max_fn_lines": 17,
+    "max_inline_test_lines": 98,
+    "max_prod_lines": 1141
+  },
+  "crates/kiana-codemode/src/wasm.rs": {
+    "max_fn_lines": 44,
+    "max_inline_test_lines": 360,
+    "max_prod_lines": 747
+  },
+  "crates/kiana-coding-agent/src/cli/args.rs": {
+    "max_fn_lines": 573,
+    "max_inline_test_lines": 26,
+    "max_prod_lines": 1559
+  },
+  "crates/kiana-coding-agent/src/cli/auth_command.rs": {
+    "max_fn_lines": 147,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 762
+  },
+  "crates/kiana-coding-agent/src/cli/credential_print.rs": {
+    "max_fn_lines": 175,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 257
+  },
+  "crates/kiana-coding-agent/src/cli/file_processor.rs": {
+    "max_fn_lines": 121,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 245
+  },
+  "crates/kiana-coding-agent/src/cli/list_models.rs": {
+    "max_fn_lines": 171,
+    "max_inline_test_lines": 28,
+    "max_prod_lines": 270
+  },
+  "crates/kiana-coding-agent/src/cli/project_trust.rs": {
+    "max_fn_lines": 96,
+    "max_inline_test_lines": 222,
+    "max_prod_lines": 390
+  },
+  "crates/kiana-coding-agent/src/cli/settings_command.rs": {
+    "max_fn_lines": 89,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 957
+  },
+  "crates/kiana-coding-agent/src/cli/setup.rs": {
+    "max_fn_lines": 142,
+    "max_inline_test_lines": 102,
+    "max_prod_lines": 780
+  },
+  "crates/kiana-coding-agent/src/cli/startup_ui.rs": {
+    "max_fn_lines": 81,
+    "max_inline_test_lines": 576,
+    "max_prod_lines": 1180
+  },
+  "crates/kiana-coding-agent/src/cron/runner.rs": {
+    "max_fn_lines": 120,
+    "max_inline_test_lines": 250,
+    "max_prod_lines": 658
+  },
+  "crates/kiana-coding-agent/src/cron/schedule.rs": {
+    "max_fn_lines": 64,
+    "max_inline_test_lines": 185,
+    "max_prod_lines": 507
+  },
+  "crates/kiana-coding-agent/src/cron/scheduler.rs": {
+    "max_fn_lines": 69,
+    "max_inline_test_lines": 352,
+    "max_prod_lines": 498
+  },
+  "crates/kiana-coding-agent/src/cron/store.rs": {
+    "max_fn_lines": 31,
+    "max_inline_test_lines": 150,
+    "max_prod_lines": 637
+  },
+  "crates/kiana-coding-agent/src/doctor.rs": {
+    "max_fn_lines": 100,
+    "max_inline_test_lines": 639,
+    "max_prod_lines": 1858
+  },
+  "crates/kiana-coding-agent/src/ide/lockfile.rs": {
+    "max_fn_lines": 52,
+    "max_inline_test_lines": 164,
+    "max_prod_lines": 345
+  },
+  "crates/kiana-coding-agent/src/ide/protocol.rs": {
+    "max_fn_lines": 48,
+    "max_inline_test_lines": 440,
+    "max_prod_lines": 814
+  },
+  "crates/kiana-coding-agent/src/ide/runtime.rs": {
+    "max_fn_lines": 60,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 637
+  },
+  "crates/kiana-coding-agent/src/migrations.rs": {
+    "max_fn_lines": 74,
+    "max_inline_test_lines": 72,
+    "max_prod_lines": 903
+  },
+  "crates/kiana-coding-agent/src/package_manager_cli.rs": {
+    "max_fn_lines": 307,
+    "max_inline_test_lines": 430,
+    "max_prod_lines": 2868
+  },
+  "crates/kiana-coding-agent/src/sessions_cli.rs": {
+    "max_fn_lines": 126,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 535
+  },
+  "crates/kiana-coding-agent/src/web/fetch.rs": {
+    "max_fn_lines": 167,
+    "max_inline_test_lines": 325,
+    "max_prod_lines": 499
+  },
+  "crates/kiana-coding-agent/src/web/http.rs": {
+    "max_fn_lines": 87,
+    "max_inline_test_lines": 232,
+    "max_prod_lines": 529
+  },
+  "crates/kiana-coding-agent/src/web/markdown.rs": {
+    "max_fn_lines": 133,
+    "max_inline_test_lines": 64,
+    "max_prod_lines": 2826
+  },
+  "crates/kiana-coding-agent/src/web/search.rs": {
+    "max_fn_lines": 71,
+    "max_inline_test_lines": 492,
+    "max_prod_lines": 845
+  },
+  "crates/kiana-coding-agent/src/web/tools.rs": {
+    "max_fn_lines": 73,
+    "max_inline_test_lines": 564,
+    "max_prod_lines": 856
+  },
+  "crates/kiana-coding-agent/src/work_cli.rs": {
+    "max_fn_lines": 222,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 986
+  },
+  "crates/kiana-config/src/auth/keyring/mod.rs": {
+    "max_fn_lines": 51,
+    "max_inline_test_lines": 39,
+    "max_prod_lines": 659
+  },
+  "crates/kiana-config/src/auth/lock.rs": {
+    "max_fn_lines": 104,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1217
+  },
+  "crates/kiana-config/src/auth/models_store.rs": {
+    "max_fn_lines": 53,
+    "max_inline_test_lines": 34,
+    "max_prod_lines": 753
+  },
+  "crates/kiana-config/src/auth/storage.rs": {
+    "max_fn_lines": 79,
+    "max_inline_test_lines": 73,
+    "max_prod_lines": 2316
+  },
+  "crates/kiana-config/src/cache/warmer.rs": {
+    "max_fn_lines": 138,
+    "max_inline_test_lines": 71,
+    "max_prod_lines": 1694
+  },
+  "crates/kiana-config/src/keybindings/mod.rs": {
+    "max_fn_lines": 202,
+    "max_inline_test_lines": 65,
+    "max_prod_lines": 1246
+  },
+  "crates/kiana-config/src/logging.rs": {
+    "max_fn_lines": 31,
+    "max_inline_test_lines": 166,
+    "max_prod_lines": 534
+  },
+  "crates/kiana-config/src/models/catalog_http.rs": {
+    "max_fn_lines": 167,
+    "max_inline_test_lines": 203,
+    "max_prod_lines": 1254
+  },
+  "crates/kiana-config/src/models/composer.rs": {
+    "max_fn_lines": 236,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2909
+  },
+  "crates/kiana-config/src/models/config_file.rs": {
+    "max_fn_lines": 231,
+    "max_inline_test_lines": 29,
+    "max_prod_lines": 1319
+  },
+  "crates/kiana-config/src/models/remote_catalog.rs": {
+    "max_fn_lines": 129,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 871
+  },
+  "crates/kiana-config/src/models/resolver.rs": {
+    "max_fn_lines": 145,
+    "max_inline_test_lines": 145,
+    "max_prod_lines": 4503
+  },
+  "crates/kiana-config/src/models/runtime.rs": {
+    "max_fn_lines": 136,
+    "max_inline_test_lines": 133,
+    "max_prod_lines": 3563
+  },
+  "crates/kiana-config/src/resolve_config_value.rs": {
+    "max_fn_lines": 226,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1081
+  },
+  "crates/kiana-config/src/settings/layers.rs": {
+    "max_fn_lines": 176,
+    "max_inline_test_lines": 718,
+    "max_prod_lines": 3250
+  },
+  "crates/kiana-config/src/settings/schema.rs": {
+    "max_fn_lines": 62,
+    "max_inline_test_lines": 19,
+    "max_prod_lines": 2012
+  },
+  "crates/kiana-config/src/settings/schema_meta.rs": {
+    "max_fn_lines": 153,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 384
+  },
+  "crates/kiana-config/src/settings/storage.rs": {
+    "max_fn_lines": 41,
+    "max_inline_test_lines": 184,
+    "max_prod_lines": 615
+  },
+  "crates/kiana-config/src/settings/strict.rs": {
+    "max_fn_lines": 154,
+    "max_inline_test_lines": 163,
+    "max_prod_lines": 1629
+  },
+  "crates/kiana-config/src/settings/watch.rs": {
+    "max_fn_lines": 55,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 620
+  },
+  "crates/kiana-config/src/trust/manager.rs": {
+    "max_fn_lines": 60,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 651
+  },
+  "crates/kiana-core/src/changelog.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 27,
+    "max_prod_lines": 1208
+  },
+  "crates/kiana-core/src/child_process.rs": {
+    "max_fn_lines": 152,
+    "max_inline_test_lines": 43,
+    "max_prod_lines": 1342
+  },
+  "crates/kiana-core/src/clipboard.rs": {
+    "max_fn_lines": 108,
+    "max_inline_test_lines": 169,
+    "max_prod_lines": 1000
+  },
+  "crates/kiana-core/src/config.rs": {
+    "max_fn_lines": 145,
+    "max_inline_test_lines": 122,
+    "max_prod_lines": 1704
+  },
+  "crates/kiana-core/src/exec.rs": {
+    "max_fn_lines": 182,
+    "max_inline_test_lines": 54,
+    "max_prod_lines": 479
+  },
+  "crates/kiana-core/src/git.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1113
+  },
+  "crates/kiana-core/src/http_dispatcher.rs": {
+    "max_fn_lines": 97,
+    "max_inline_test_lines": 249,
+    "max_prod_lines": 1109
+  },
+  "crates/kiana-core/src/image_process.rs": {
+    "max_fn_lines": 122,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1663
+  },
+  "crates/kiana-core/src/kiana_manifest.rs": {
+    "max_fn_lines": 33,
+    "max_inline_test_lines": 161,
+    "max_prod_lines": 108
+  },
+  "crates/kiana-core/src/mcp_servers.rs": {
+    "max_fn_lines": 155,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1649
+  },
+  "crates/kiana-core/src/native/linux_x11.rs": {
+    "max_fn_lines": 63,
+    "max_inline_test_lines": 199,
+    "max_prod_lines": 1028
+  },
+  "crates/kiana-core/src/paths.rs": {
+    "max_fn_lines": 88,
+    "max_inline_test_lines": 380,
+    "max_prod_lines": 1501
+  },
+  "crates/kiana-core/src/shell.rs": {
+    "max_fn_lines": 54,
+    "max_inline_test_lines": 170,
+    "max_prod_lines": 895
+  },
+  "crates/kiana-core/src/syntax_highlight.rs": {
+    "max_fn_lines": 477,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 6304
+  },
+  "crates/kiana-core/src/tools_manager.rs": {
+    "max_fn_lines": 107,
+    "max_inline_test_lines": 62,
+    "max_prod_lines": 1286
+  },
+  "crates/kiana-env/src/dispatch.rs": {
+    "max_fn_lines": 167,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 370
+  },
+  "crates/kiana-env/src/frame.rs": {
+    "max_fn_lines": 33,
+    "max_inline_test_lines": 153,
+    "max_prod_lines": 168
+  },
+  "crates/kiana-env/src/list.rs": {
+    "max_fn_lines": 84,
+    "max_inline_test_lines": 199,
+    "max_prod_lines": 278
+  },
+  "crates/kiana-env/src/pty/mod.rs": {
+    "max_fn_lines": 191,
+    "max_inline_test_lines": 2,
+    "max_prod_lines": 508
+  },
+  "crates/kiana-env/src/watch/mod.rs": {
+    "max_fn_lines": 0,
+    "max_inline_test_lines": 521,
+    "max_prod_lines": 53
+  },
+  "crates/kiana-env/src/watch/native.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 214
+  },
+  "crates/kiana-env/src/window.rs": {
+    "max_fn_lines": 72,
+    "max_inline_test_lines": 220,
+    "max_prod_lines": 317
+  },
+  "crates/kiana-evals/src/cli.rs": {
+    "max_fn_lines": 204,
+    "max_inline_test_lines": 587,
+    "max_prod_lines": 872
+  },
+  "crates/kiana-evals/src/docker.rs": {
+    "max_fn_lines": 49,
+    "max_inline_test_lines": 589,
+    "max_prod_lines": 1117
+  },
+  "crates/kiana-evals/src/harness.rs": {
+    "max_fn_lines": 478,
+    "max_inline_test_lines": 506,
+    "max_prod_lines": 2727
+  },
+  "crates/kiana-evals/src/native.rs": {
+    "max_fn_lines": 120,
+    "max_inline_test_lines": 84,
+    "max_prod_lines": 1966
+  },
+  "crates/kiana-evals/src/report.rs": {
+    "max_fn_lines": 132,
+    "max_inline_test_lines": 357,
+    "max_prod_lines": 3255
+  },
+  "crates/kiana-evals/src/work_d2_ablation.rs": {
+    "max_fn_lines": 394,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1652
+  },
+  "crates/kiana-ext-api/src/events.rs": {
+    "max_fn_lines": 61,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 3695
+  },
+  "crates/kiana-ext-api/src/tool_types.rs": {
+    "max_fn_lines": 8,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 891
+  },
+  "crates/kiana-ext-api/src/types.rs": {
+    "max_fn_lines": 27,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2077
+  },
+  "crates/kiana-ext-api/src/ui.rs": {
+    "max_fn_lines": 80,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 879
+  },
+  "crates/kiana-extensions/src/builtins/codemode/execute.rs": {
+    "max_fn_lines": 436,
+    "max_inline_test_lines": 419,
+    "max_prod_lines": 2475
+  },
+  "crates/kiana-extensions/src/builtins/codemode/renderer.rs": {
+    "max_fn_lines": 194,
+    "max_inline_test_lines": 49,
+    "max_prod_lines": 572
+  },
+  "crates/kiana-extensions/src/builtins/codemode/tool.rs": {
+    "max_fn_lines": 106,
+    "max_inline_test_lines": 127,
+    "max_prod_lines": 1127
+  },
+  "crates/kiana-extensions/src/builtins/llama/client.rs": {
+    "max_fn_lines": 119,
+    "max_inline_test_lines": 345,
+    "max_prod_lines": 1439
+  },
+  "crates/kiana-extensions/src/builtins/llama/huggingface.rs": {
+    "max_fn_lines": 80,
+    "max_inline_test_lines": 195,
+    "max_prod_lines": 628
+  },
+  "crates/kiana-extensions/src/builtins/llama/index.rs": {
+    "max_fn_lines": 127,
+    "max_inline_test_lines": 262,
+    "max_prod_lines": 692
+  },
+  "crates/kiana-extensions/src/builtins/llama/provider.rs": {
+    "max_fn_lines": 195,
+    "max_inline_test_lines": 190,
+    "max_prod_lines": 1066
+  },
+  "crates/kiana-extensions/src/builtins/llama/ui.rs": {
+    "max_fn_lines": 103,
+    "max_inline_test_lines": 624,
+    "max_prod_lines": 1821
+  },
+  "crates/kiana-extensions/src/builtins/mcp/cli.rs": {
+    "max_fn_lines": 256,
+    "max_inline_test_lines": 226,
+    "max_prod_lines": 2067
+  },
+  "crates/kiana-extensions/src/builtins/mcp/config.rs": {
+    "max_fn_lines": 131,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1042
+  },
+  "crates/kiana-extensions/src/builtins/mcp/index/install.rs": {
+    "max_fn_lines": 205,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 277
+  },
+  "crates/kiana-extensions/src/builtins/mcp/index/lifecycle.rs": {
+    "max_fn_lines": 147,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 546
+  },
+  "crates/kiana-extensions/src/builtins/mcp/index/manager_menu.rs": {
+    "max_fn_lines": 125,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 381
+  },
+  "crates/kiana-extensions/src/builtins/mcp/index/tool_registration.rs": {
+    "max_fn_lines": 167,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 406
+  },
+  "crates/kiana-extensions/src/builtins/mcp/oauth.rs": {
+    "max_fn_lines": 134,
+    "max_inline_test_lines": 15,
+    "max_prod_lines": 2104
+  },
+  "crates/kiana-extensions/src/builtins/mcp/resources.rs": {
+    "max_fn_lines": 118,
+    "max_inline_test_lines": 487,
+    "max_prod_lines": 1042
+  },
+  "crates/kiana-extensions/src/builtins/mcp/runtime.rs": {
+    "max_fn_lines": 155,
+    "max_inline_test_lines": 251,
+    "max_prod_lines": 2137
+  },
+  "crates/kiana-extensions/src/builtins/mcp/tools.rs": {
+    "max_fn_lines": 104,
+    "max_inline_test_lines": 173,
+    "max_prod_lines": 1405
+  },
+  "crates/kiana-extensions/src/builtins/mcp/ui.rs": {
+    "max_fn_lines": 103,
+    "max_inline_test_lines": 47,
+    "max_prod_lines": 995
+  },
+  "crates/kiana-extensions/src/builtins/tool_search/tool.rs": {
+    "max_fn_lines": 86,
+    "max_inline_test_lines": 99,
+    "max_prod_lines": 830
+  },
+  "crates/kiana-extensions/src/engine/mod.rs": {
+    "max_fn_lines": 51,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 814
+  },
+  "crates/kiana-extensions/src/engine/promise.rs": {
+    "max_fn_lines": 67,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 959
+  },
+  "crates/kiana-extensions/src/lib.rs": {
+    "max_fn_lines": 163,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 838
+  },
+  "crates/kiana-extensions/src/loader/cjs.rs": {
+    "max_fn_lines": 84,
+    "max_inline_test_lines": 236,
+    "max_prod_lines": 926
+  },
+  "crates/kiana-extensions/src/loader/js_host.rs": {
+    "max_fn_lines": 350,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 6252
+  },
+  "crates/kiana-extensions/src/loader/loader_impl.rs": {
+    "max_fn_lines": 288,
+    "max_inline_test_lines": 266,
+    "max_prod_lines": 2441
+  },
+  "crates/kiana-extensions/src/loader/resolver.rs": {
+    "max_fn_lines": 98,
+    "max_inline_test_lines": 159,
+    "max_prod_lines": 1135
+  },
+  "crates/kiana-extensions/src/loader/transpile.rs": {
+    "max_fn_lines": 81,
+    "max_inline_test_lines": 162,
+    "max_prod_lines": 623
+  },
+  "crates/kiana-extensions/src/loader/wasm.rs": {
+    "max_fn_lines": 150,
+    "max_inline_test_lines": 19,
+    "max_prod_lines": 1073
+  },
+  "crates/kiana-extensions/src/runner/context.rs": {
+    "max_fn_lines": 213,
+    "max_inline_test_lines": 46,
+    "max_prod_lines": 4970
+  },
+  "crates/kiana-extensions/src/runner/dispatch.rs": {
+    "max_fn_lines": 114,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2076
+  },
+  "crates/kiana-extensions/src/runner/mod.rs": {
+    "max_fn_lines": 240,
+    "max_inline_test_lines": 55,
+    "max_prod_lines": 2820
+  },
+  "crates/kiana-extensions/src/runner/ui_prompt.rs": {
+    "max_fn_lines": 34,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 754
+  },
+  "crates/kiana-extensions/src/ui/adapter.rs": {
+    "max_fn_lines": 43,
+    "max_inline_test_lines": 21,
+    "max_prod_lines": 1609
+  },
+  "crates/kiana-extensions/src/virtual_modules.rs": {
+    "max_fn_lines": 167,
+    "max_inline_test_lines": 126,
+    "max_prod_lines": 2534
+  },
+  "crates/kiana-host/src/lifecycle.rs": {
+    "max_fn_lines": 114,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 927
+  },
+  "crates/kiana-interactive/src/bug_report.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 31,
+    "max_prod_lines": 773
+  },
+  "crates/kiana-interactive/src/components/assistant_message.rs": {
+    "max_fn_lines": 198,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 455
+  },
+  "crates/kiana-interactive/src/components/bash_execution.rs": {
+    "max_fn_lines": 135,
+    "max_inline_test_lines": 38,
+    "max_prod_lines": 497
+  },
+  "crates/kiana-interactive/src/components/config_selector.rs": {
+    "max_fn_lines": 137,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2573
+  },
+  "crates/kiana-interactive/src/components/custom_editor.rs": {
+    "max_fn_lines": 90,
+    "max_inline_test_lines": 97,
+    "max_prod_lines": 1024
+  },
+  "crates/kiana-interactive/src/components/first_time_setup.rs": {
+    "max_fn_lines": 103,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 630
+  },
+  "crates/kiana-interactive/src/components/footer.rs": {
+    "max_fn_lines": 284,
+    "max_inline_test_lines": 68,
+    "max_prod_lines": 1049
+  },
+  "crates/kiana-interactive/src/components/login_dialog.rs": {
+    "max_fn_lines": 82,
+    "max_inline_test_lines": 9,
+    "max_prod_lines": 944
+  },
+  "crates/kiana-interactive/src/components/mcp_dialog.rs": {
+    "max_fn_lines": 67,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1433
+  },
+  "crates/kiana-interactive/src/components/mermaid.rs": {
+    "max_fn_lines": 124,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 3005
+  },
+  "crates/kiana-interactive/src/components/model_selector.rs": {
+    "max_fn_lines": 158,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1566
+  },
+  "crates/kiana-interactive/src/components/scoped_models_selector.rs": {
+    "max_fn_lines": 181,
+    "max_inline_test_lines": 95,
+    "max_prod_lines": 1105
+  },
+  "crates/kiana-interactive/src/components/session_selector.rs": {
+    "max_fn_lines": 163,
+    "max_inline_test_lines": 324,
+    "max_prod_lines": 2933
+  },
+  "crates/kiana-interactive/src/components/session_selector_search.rs": {
+    "max_fn_lines": 170,
+    "max_inline_test_lines": 82,
+    "max_prod_lines": 1493
+  },
+  "crates/kiana-interactive/src/components/settings_submenu.rs": {
+    "max_fn_lines": 68,
+    "max_inline_test_lines": 198,
+    "max_prod_lines": 900
+  },
+  "crates/kiana-interactive/src/components/status_indicator.rs": {
+    "max_fn_lines": 63,
+    "max_inline_test_lines": 152,
+    "max_prod_lines": 983
+  },
+  "crates/kiana-interactive/src/components/tool_execution.rs": {
+    "max_fn_lines": 236,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1254
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/auth.rs": {
+    "max_fn_lines": 214,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2015
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/bash_compact.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 371
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/diff.rs": {
+    "max_fn_lines": 91,
+    "max_inline_test_lines": 426,
+    "max_prod_lines": 1039
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/misc.rs": {
+    "max_fn_lines": 187,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 565
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/mod.rs": {
+    "max_fn_lines": 460,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1537
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/model.rs": {
+    "max_fn_lines": 274,
+    "max_inline_test_lines": 86,
+    "max_prod_lines": 695
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/permissions.rs": {
+    "max_fn_lines": 140,
+    "max_inline_test_lines": 62,
+    "max_prod_lines": 696
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/queue.rs": {
+    "max_fn_lines": 127,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 189
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/session.rs": {
+    "max_fn_lines": 213,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1171
+  },
+  "crates/kiana-interactive/src/interactive_mode/commands/settings.rs": {
+    "max_fn_lines": 787,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1199
+  },
+  "crates/kiana-interactive/src/interactive_mode/events.rs": {
+    "max_fn_lines": 821,
+    "max_inline_test_lines": 132,
+    "max_prod_lines": 1306
+  },
+  "crates/kiana-interactive/src/interactive_mode/extension_ui/mod.rs": {
+    "max_fn_lines": 183,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 3428
+  },
+  "crates/kiana-interactive/src/interactive_mode/extension_ui/widgets.rs": {
+    "max_fn_lines": 66,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1730
+  },
+  "crates/kiana-interactive/src/interactive_mode/input.rs": {
+    "max_fn_lines": 101,
+    "max_inline_test_lines": 66,
+    "max_prod_lines": 705
+  },
+  "crates/kiana-interactive/src/interactive_mode/lifecycle.rs": {
+    "max_fn_lines": 51,
+    "max_inline_test_lines": 55,
+    "max_prod_lines": 923
+  },
+  "crates/kiana-interactive/src/interactive_mode/render.rs": {
+    "max_fn_lines": 212,
+    "max_inline_test_lines": 15,
+    "max_prod_lines": 2166
+  },
+  "crates/kiana-interactive/src/interactive_mode/resources.rs": {
+    "max_fn_lines": 284,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1140
+  },
+  "crates/kiana-interactive/src/interactive_mode/session.rs": {
+    "max_fn_lines": 222,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1108
+  },
+  "crates/kiana-interactive/src/interactive_mode/workbench_runtime.rs": {
+    "max_fn_lines": 166,
+    "max_inline_test_lines": 38,
+    "max_prod_lines": 1154
+  },
+  "crates/kiana-interactive/src/render_core/approval.rs": {
+    "max_fn_lines": 139,
+    "max_inline_test_lines": 58,
+    "max_prod_lines": 1254
+  },
+  "crates/kiana-interactive/src/render_core/frame.rs": {
+    "max_fn_lines": 166,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 609
+  },
+  "crates/kiana-interactive/src/render_core/i18n.rs": {
+    "max_fn_lines": 63,
+    "max_inline_test_lines": 20,
+    "max_prod_lines": 883
+  },
+  "crates/kiana-interactive/src/render_core/modal.rs": {
+    "max_fn_lines": 133,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 935
+  },
+  "crates/kiana-interactive/src/render_core/transcript.rs": {
+    "max_fn_lines": 68,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 609
+  },
+  "crates/kiana-interactive/src/session_share.rs": {
+    "max_fn_lines": 123,
+    "max_inline_test_lines": 374,
+    "max_prod_lines": 935
+  },
+  "crates/kiana-interactive/src/tui_renderer.rs": {
+    "max_fn_lines": 66,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1767
+  },
+  "crates/kiana-interactive/src/workbench/core/commands.rs": {
+    "max_fn_lines": 131,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 559
+  },
+  "crates/kiana-interactive/src/workbench/core/layout.rs": {
+    "max_fn_lines": 96,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 823
+  },
+  "crates/kiana-interactive/src/workbench/core/store.rs": {
+    "max_fn_lines": 78,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 710
+  },
+  "crates/kiana-interactive/src/workbench/operations/governance.rs": {
+    "max_fn_lines": 27,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 770
+  },
+  "crates/kiana-interactive/src/workbench/review/approval.rs": {
+    "max_fn_lines": 88,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 659
+  },
+  "crates/kiana-json/src/js_num.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 40,
+    "max_prod_lines": 625
+  },
+  "crates/kiana-json/src/js_parse.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 138,
+    "max_prod_lines": 1086
+  },
+  "crates/kiana-json/src/js_parse/partial.rs": {
+    "max_fn_lines": 73,
+    "max_inline_test_lines": 21,
+    "max_prod_lines": 1047
+  },
+  "crates/kiana-lsp/src/client.rs": {
+    "max_fn_lines": 116,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 699
+  },
+  "crates/kiana-lsp/src/normalize.rs": {
+    "max_fn_lines": 27,
+    "max_inline_test_lines": 170,
+    "max_prod_lines": 366
+  },
+  "crates/kiana-mcp/src/auth_provider.rs": {
+    "max_fn_lines": 103,
+    "max_inline_test_lines": 290,
+    "max_prod_lines": 1646
+  },
+  "crates/kiana-mcp/src/jsonrpc.rs": {
+    "max_fn_lines": 46,
+    "max_inline_test_lines": 308,
+    "max_prod_lines": 843
+  },
+  "crates/kiana-mcp/src/oauth/callback.rs": {
+    "max_fn_lines": 88,
+    "max_inline_test_lines": 573,
+    "max_prod_lines": 1151
+  },
+  "crates/kiana-mcp/src/oauth/discovery.rs": {
+    "max_fn_lines": 99,
+    "max_inline_test_lines": 254,
+    "max_prod_lines": 1106
+  },
+  "crates/kiana-mcp/src/oauth/flow/orchestration.rs": {
+    "max_fn_lines": 287,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 446
+  },
+  "crates/kiana-mcp/src/oauth/types.rs": {
+    "max_fn_lines": 97,
+    "max_inline_test_lines": 605,
+    "max_prod_lines": 981
+  },
+  "crates/kiana-mcp/src/transports.rs": {
+    "max_fn_lines": 17,
+    "max_inline_test_lines": 273,
+    "max_prod_lines": 442
+  },
+  "crates/kiana-mcp/src/transports/in_memory.rs": {
+    "max_fn_lines": 50,
+    "max_inline_test_lines": 943,
+    "max_prod_lines": 740
+  },
+  "crates/kiana-mcp/src/transports/stdio.rs": {
+    "max_fn_lines": 170,
+    "max_inline_test_lines": 172,
+    "max_prod_lines": 1813
+  },
+  "crates/kiana-memory/src/entry.rs": {
+    "max_fn_lines": 80,
+    "max_inline_test_lines": 83,
+    "max_prod_lines": 660
+  },
+  "crates/kiana-memory/src/recall.rs": {
+    "max_fn_lines": 139,
+    "max_inline_test_lines": 20,
+    "max_prod_lines": 575
+  },
+  "crates/kiana-memory/src/service.rs": {
+    "max_fn_lines": 69,
+    "max_inline_test_lines": 122,
+    "max_prod_lines": 905
+  },
+  "crates/kiana-policy/src/approval.rs": {
+    "max_fn_lines": 71,
+    "max_inline_test_lines": 152,
+    "max_prod_lines": 194
+  },
+  "crates/kiana-policy/src/hooks/command.rs": {
+    "max_fn_lines": 155,
+    "max_inline_test_lines": 49,
+    "max_prod_lines": 482
+  },
+  "crates/kiana-policy/src/hooks/event.rs": {
+    "max_fn_lines": 164,
+    "max_inline_test_lines": 24,
+    "max_prod_lines": 443
+  },
+  "crates/kiana-policy/src/hooks/runner/audit_merge.rs": {
+    "max_fn_lines": 156,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 472
+  },
+  "crates/kiana-policy/src/hooks/runner/execute.rs": {
+    "max_fn_lines": 186,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 259
+  },
+  "crates/kiana-policy/src/request.rs": {
+    "max_fn_lines": 145,
+    "max_inline_test_lines": 1001,
+    "max_prod_lines": 426
+  },
+  "crates/kiana-policy/src/shell.rs": {
+    "max_fn_lines": 291,
+    "max_inline_test_lines": 227,
+    "max_prod_lines": 2095
+  },
+  "crates/kiana-resources/src/bug_report.rs": {
+    "max_fn_lines": 120,
+    "max_inline_test_lines": 33,
+    "max_prod_lines": 2507
+  },
+  "crates/kiana-resources/src/crash_log.rs": {
+    "max_fn_lines": 168,
+    "max_inline_test_lines": 135,
+    "max_prod_lines": 808
+  },
+  "crates/kiana-resources/src/footer_data_provider.rs": {
+    "max_fn_lines": 106,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 955
+  },
+  "crates/kiana-resources/src/loader/instructions.rs": {
+    "max_fn_lines": 162,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 740
+  },
+  "crates/kiana-resources/src/loader/mod.rs": {
+    "max_fn_lines": 417,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2323
+  },
+  "crates/kiana-resources/src/loader/source_info_map.rs": {
+    "max_fn_lines": 79,
+    "max_inline_test_lines": 302,
+    "max_prod_lines": 432
+  },
+  "crates/kiana-resources/src/loader/warnings.rs": {
+    "max_fn_lines": 64,
+    "max_inline_test_lines": 279,
+    "max_prod_lines": 341
+  },
+  "crates/kiana-resources/src/mcp_annotations.rs": {
+    "max_fn_lines": 34,
+    "max_inline_test_lines": 161,
+    "max_prod_lines": 96
+  },
+  "crates/kiana-resources/src/package/discover.rs": {
+    "max_fn_lines": 64,
+    "max_inline_test_lines": 184,
+    "max_prod_lines": 578
+  },
+  "crates/kiana-resources/src/package/exec.rs": {
+    "max_fn_lines": 75,
+    "max_inline_test_lines": 227,
+    "max_prod_lines": 541
+  },
+  "crates/kiana-resources/src/package/git.rs": {
+    "max_fn_lines": 114,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 722
+  },
+  "crates/kiana-resources/src/package/mod.rs": {
+    "max_fn_lines": 118,
+    "max_inline_test_lines": 28,
+    "max_prod_lines": 1329
+  },
+  "crates/kiana-resources/src/package/npm.rs": {
+    "max_fn_lines": 49,
+    "max_inline_test_lines": 320,
+    "max_prod_lines": 573
+  },
+  "crates/kiana-resources/src/package/parse.rs": {
+    "max_fn_lines": 119,
+    "max_inline_test_lines": 271,
+    "max_prod_lines": 857
+  },
+  "crates/kiana-resources/src/package/paths.rs": {
+    "max_fn_lines": 102,
+    "max_inline_test_lines": 308,
+    "max_prod_lines": 1565
+  },
+  "crates/kiana-resources/src/package/patterns.rs": {
+    "max_fn_lines": 110,
+    "max_inline_test_lines": 448,
+    "max_prod_lines": 2037
+  },
+  "crates/kiana-resources/src/package/resolve.rs": {
+    "max_fn_lines": 187,
+    "max_inline_test_lines": 74,
+    "max_prod_lines": 1203
+  },
+  "crates/kiana-resources/src/package/settings_io.rs": {
+    "max_fn_lines": 44,
+    "max_inline_test_lines": 157,
+    "max_prod_lines": 481
+  },
+  "crates/kiana-resources/src/prompts/mod.rs": {
+    "max_fn_lines": 128,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 425
+  },
+  "crates/kiana-resources/src/prompts/substitute.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 181,
+    "max_prod_lines": 237
+  },
+  "crates/kiana-resources/src/skills/discover.rs": {
+    "max_fn_lines": 143,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 440
+  },
+  "crates/kiana-resources/src/skills/ignore_match.rs": {
+    "max_fn_lines": 91,
+    "max_inline_test_lines": 262,
+    "max_prod_lines": 944
+  },
+  "crates/kiana-resources/src/skills/mod.rs": {
+    "max_fn_lines": 150,
+    "max_inline_test_lines": 25,
+    "max_prod_lines": 1125
+  },
+  "crates/kiana-resources/src/skills/prompt.rs": {
+    "max_fn_lines": 124,
+    "max_inline_test_lines": 79,
+    "max_prod_lines": 391
+  },
+  "crates/kiana-resources/src/system_prompt.rs": {
+    "max_fn_lines": 162,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 608
+  },
+  "crates/kiana-sandbox/src/bwrap.rs": {
+    "max_fn_lines": 127,
+    "max_inline_test_lines": 173,
+    "max_prod_lines": 349
+  },
+  "crates/kiana-sandbox/src/execution_policy.rs": {
+    "max_fn_lines": 67,
+    "max_inline_test_lines": 263,
+    "max_prod_lines": 677
+  },
+  "crates/kiana-sandbox/src/lib.rs": {
+    "max_fn_lines": 79,
+    "max_inline_test_lines": 304,
+    "max_prod_lines": 1094
+  },
+  "crates/kiana-server/src/daemon.rs": {
+    "max_fn_lines": 149,
+    "max_inline_test_lines": 221,
+    "max_prod_lines": 1164
+  },
+  "crates/kiana-server/src/dual_client_fixture.rs": {
+    "max_fn_lines": 175,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 235
+  },
+  "crates/kiana-server/src/event_feed.rs": {
+    "max_fn_lines": 66,
+    "max_inline_test_lines": 236,
+    "max_prod_lines": 608
+  },
+  "crates/kiana-server/src/print_mode.rs": {
+    "max_fn_lines": 181,
+    "max_inline_test_lines": 112,
+    "max_prod_lines": 2299
+  },
+  "crates/kiana-server/src/rpc_client.rs": {
+    "max_fn_lines": 153,
+    "max_inline_test_lines": 333,
+    "max_prod_lines": 1770
+  },
+  "crates/kiana-server/src/rpc_types.rs": {
+    "max_fn_lines": 37,
+    "max_inline_test_lines": 212,
+    "max_prod_lines": 1088
+  },
+  "crates/kiana-server/src/v3_control/dispatcher.rs": {
+    "max_fn_lines": 258,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1351
+  },
+  "crates/kiana-server/src/v3_control/live_adapter.rs": {
+    "max_fn_lines": 156,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1574
+  },
+  "crates/kiana-session-core/src/cache_stats.rs": {
+    "max_fn_lines": 132,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 590
+  },
+  "crates/kiana-session-core/src/compaction/branch_summarization.rs": {
+    "max_fn_lines": 122,
+    "max_inline_test_lines": 26,
+    "max_prod_lines": 658
+  },
+  "crates/kiana-session-core/src/compaction/cut_point.rs": {
+    "max_fn_lines": 126,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 381
+  },
+  "crates/kiana-session-core/src/compaction/execution.rs": {
+    "max_fn_lines": 139,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 274
+  },
+  "crates/kiana-session-core/src/compaction/fallback.rs": {
+    "max_fn_lines": 85,
+    "max_inline_test_lines": 181,
+    "max_prod_lines": 374
+  },
+  "crates/kiana-session-core/src/compaction/mod.rs": {
+    "max_fn_lines": 0,
+    "max_inline_test_lines": 319,
+    "max_prod_lines": 56
+  },
+  "crates/kiana-session-core/src/compaction/recovery.rs": {
+    "max_fn_lines": 109,
+    "max_inline_test_lines": 375,
+    "max_prod_lines": 600
+  },
+  "crates/kiana-session-core/src/compaction/structured_summary.rs": {
+    "max_fn_lines": 79,
+    "max_inline_test_lines": 151,
+    "max_prod_lines": 368
+  },
+  "crates/kiana-session-core/src/compaction/utils.rs": {
+    "max_fn_lines": 64,
+    "max_inline_test_lines": 159,
+    "max_prod_lines": 613
+  },
+  "crates/kiana-session-core/src/compaction_support.rs": {
+    "max_fn_lines": 34,
+    "max_inline_test_lines": 158,
+    "max_prod_lines": 189
+  },
+  "crates/kiana-session-core/src/export/ansi_to_html.rs": {
+    "max_fn_lines": 34,
+    "max_inline_test_lines": 235,
+    "max_prod_lines": 265
+  },
+  "crates/kiana-session-core/src/messages.rs": {
+    "max_fn_lines": 92,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1024
+  },
+  "crates/kiana-session-core/src/nested_tool_calls.rs": {
+    "max_fn_lines": 139,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 863
+  },
+  "crates/kiana-session-core/src/recovery.rs": {
+    "max_fn_lines": 82,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 822
+  },
+  "crates/kiana-session-core/src/recovery/planner.rs": {
+    "max_fn_lines": 185,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1490
+  },
+  "crates/kiana-session-core/src/session_maintenance.rs": {
+    "max_fn_lines": 115,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 678
+  },
+  "crates/kiana-session-core/src/stats_cache.rs": {
+    "max_fn_lines": 134,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 283
+  },
+  "crates/kiana-session-core/src/usage_totals.rs": {
+    "max_fn_lines": 129,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 473
+  },
+  "crates/kiana-session-core/src/virtual_models.rs": {
+    "max_fn_lines": 44,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1043
+  },
+  "crates/kiana-session-core/src/work_protocol/commands.rs": {
+    "max_fn_lines": 32,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 832
+  },
+  "crates/kiana-session-core/src/work_protocol/foreground.rs": {
+    "max_fn_lines": 116,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1047
+  },
+  "crates/kiana-session-core/src/work_protocol/partitions.rs": {
+    "max_fn_lines": 20,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 729
+  },
+  "crates/kiana-session/src/acceptance.rs": {
+    "max_fn_lines": 196,
+    "max_inline_test_lines": 26,
+    "max_prod_lines": 2002
+  },
+  "crates/kiana-session/src/agent_definition/frontmatter.rs": {
+    "max_fn_lines": 116,
+    "max_inline_test_lines": 214,
+    "max_prod_lines": 614
+  },
+  "crates/kiana-session/src/agent_definition/mod.rs": {
+    "max_fn_lines": 127,
+    "max_inline_test_lines": 482,
+    "max_prod_lines": 1626
+  },
+  "crates/kiana-session/src/agent_session/agent_events.rs": {
+    "max_fn_lines": 306,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1169
+  },
+  "crates/kiana-session/src/agent_session/approval.rs": {
+    "max_fn_lines": 147,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 720
+  },
+  "crates/kiana-session/src/agent_session/builtin_tools.rs": {
+    "max_fn_lines": 160,
+    "max_inline_test_lines": 195,
+    "max_prod_lines": 652
+  },
+  "crates/kiana-session/src/agent_session/compaction.rs": {
+    "max_fn_lines": 433,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1095
+  },
+  "crates/kiana-session/src/agent_session/core_init.rs": {
+    "max_fn_lines": 518,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1154
+  },
+  "crates/kiana-session/src/agent_session/mod.rs": {
+    "max_fn_lines": 33,
+    "max_inline_test_lines": 57,
+    "max_prod_lines": 866
+  },
+  "crates/kiana-session/src/agent_session/navigation.rs": {
+    "max_fn_lines": 240,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 437
+  },
+  "crates/kiana-session/src/agent_session/nested_host.rs": {
+    "max_fn_lines": 154,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 384
+  },
+  "crates/kiana-session/src/agent_session/plan_approval.rs": {
+    "max_fn_lines": 146,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 523
+  },
+  "crates/kiana-session/src/agent_session/recovery_protocol.rs": {
+    "max_fn_lines": 231,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2241
+  },
+  "crates/kiana-session/src/agent_session/request.rs": {
+    "max_fn_lines": 259,
+    "max_inline_test_lines": 62,
+    "max_prod_lines": 629
+  },
+  "crates/kiana-session/src/agent_session/run.rs": {
+    "max_fn_lines": 437,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1364
+  },
+  "crates/kiana-session/src/agent_session/sandbox_config.rs": {
+    "max_fn_lines": 261,
+    "max_inline_test_lines": 94,
+    "max_prod_lines": 1216
+  },
+  "crates/kiana-session/src/agent_session/session_init.rs": {
+    "max_fn_lines": 479,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 786
+  },
+  "crates/kiana-session/src/agent_session/setup.rs": {
+    "max_fn_lines": 0,
+    "max_inline_test_lines": 635,
+    "max_prod_lines": 9
+  },
+  "crates/kiana-session/src/agent_session/startup_recovery.rs": {
+    "max_fn_lines": 122,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 456
+  },
+  "crates/kiana-session/src/agent_session/subagent.rs": {
+    "max_fn_lines": 306,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 899
+  },
+  "crates/kiana-session/src/agent_session/tool_bridge.rs": {
+    "max_fn_lines": 211,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 692
+  },
+  "crates/kiana-session/src/agent_session/tool_loadout.rs": {
+    "max_fn_lines": 116,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 624
+  },
+  "crates/kiana-session/src/agent_session/tool_policy.rs": {
+    "max_fn_lines": 130,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1402
+  },
+  "crates/kiana-session/src/agent_session/tool_registry.rs": {
+    "max_fn_lines": 266,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 528
+  },
+  "crates/kiana-session/src/agent_session/types.rs": {
+    "max_fn_lines": 51,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 945
+  },
+  "crates/kiana-session/src/agent_session/work_api.rs": {
+    "max_fn_lines": 199,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 629
+  },
+  "crates/kiana-session/src/agent_session/work_lifecycle.rs": {
+    "max_fn_lines": 241,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 817
+  },
+  "crates/kiana-session/src/agent_session/work_stages.rs": {
+    "max_fn_lines": 449,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 785
+  },
+  "crates/kiana-session/src/agent_session_runtime.rs": {
+    "max_fn_lines": 166,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1476
+  },
+  "crates/kiana-session/src/agent_session_services.rs": {
+    "max_fn_lines": 152,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 999
+  },
+  "crates/kiana-session/src/approval_broker.rs": {
+    "max_fn_lines": 118,
+    "max_inline_test_lines": 93,
+    "max_prod_lines": 615
+  },
+  "crates/kiana-session/src/background/durable.rs": {
+    "max_fn_lines": 84,
+    "max_inline_test_lines": 371,
+    "max_prod_lines": 690
+  },
+  "crates/kiana-session/src/background/journal.rs": {
+    "max_fn_lines": 26,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 648
+  },
+  "crates/kiana-session/src/background/mod.rs": {
+    "max_fn_lines": 97,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1353
+  },
+  "crates/kiana-session/src/background/tool.rs": {
+    "max_fn_lines": 93,
+    "max_inline_test_lines": 182,
+    "max_prod_lines": 352
+  },
+  "crates/kiana-session/src/checkpoint/mod.rs": {
+    "max_fn_lines": 160,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1609
+  },
+  "crates/kiana-session/src/continuity.rs": {
+    "max_fn_lines": 56,
+    "max_inline_test_lines": 641,
+    "max_prod_lines": 1026
+  },
+  "crates/kiana-session/src/durable_store.rs": {
+    "max_fn_lines": 51,
+    "max_inline_test_lines": 262,
+    "max_prod_lines": 765
+  },
+  "crates/kiana-session/src/execution.rs": {
+    "max_fn_lines": 60,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1033
+  },
+  "crates/kiana-session/src/integrations/worktree.rs": {
+    "max_fn_lines": 128,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 867
+  },
+  "crates/kiana-session/src/memory_admin.rs": {
+    "max_fn_lines": 67,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 836
+  },
+  "crates/kiana-session/src/memory_config.rs": {
+    "max_fn_lines": 66,
+    "max_inline_test_lines": 333,
+    "max_prod_lines": 457
+  },
+  "crates/kiana-session/src/memory_wiring.rs": {
+    "max_fn_lines": 178,
+    "max_inline_test_lines": 1153,
+    "max_prod_lines": 1912
+  },
+  "crates/kiana-session/src/panel_commands.rs": {
+    "max_fn_lines": 118,
+    "max_inline_test_lines": 27,
+    "max_prod_lines": 1235
+  },
+  "crates/kiana-session/src/sdk.rs": {
+    "max_fn_lines": 676,
+    "max_inline_test_lines": 144,
+    "max_prod_lines": 1378
+  },
+  "crates/kiana-session/src/subagent/canonical_tool.rs": {
+    "max_fn_lines": 51,
+    "max_inline_test_lines": 245,
+    "max_prod_lines": 445
+  },
+  "crates/kiana-session/src/subagent/isolation.rs": {
+    "max_fn_lines": 138,
+    "max_inline_test_lines": 1777,
+    "max_prod_lines": 2618
+  },
+  "crates/kiana-session/src/subagent/nested_scope.rs": {
+    "max_fn_lines": 81,
+    "max_inline_test_lines": 184,
+    "max_prod_lines": 236
+  },
+  "crates/kiana-session/src/subagent/permissions.rs": {
+    "max_fn_lines": 62,
+    "max_inline_test_lines": 248,
+    "max_prod_lines": 307
+  },
+  "crates/kiana-session/src/subagent/result.rs": {
+    "max_fn_lines": 82,
+    "max_inline_test_lines": 220,
+    "max_prod_lines": 668
+  },
+  "crates/kiana-session/src/subagent/runner.rs": {
+    "max_fn_lines": 241,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 604
+  },
+  "crates/kiana-session/src/subagent/runtime.rs": {
+    "max_fn_lines": 199,
+    "max_inline_test_lines": 1178,
+    "max_prod_lines": 1795
+  },
+  "crates/kiana-session/src/subagent/stages.rs": {
+    "max_fn_lines": 64,
+    "max_inline_test_lines": 356,
+    "max_prod_lines": 590
+  },
+  "crates/kiana-session/src/subagent/task_tool.rs": {
+    "max_fn_lines": 137,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 633
+  },
+  "crates/kiana-session/src/subagent/work.rs": {
+    "max_fn_lines": 49,
+    "max_inline_test_lines": 751,
+    "max_prod_lines": 1316
+  },
+  "crates/kiana-session/src/subagent/work_graph.rs": {
+    "max_fn_lines": 87,
+    "max_inline_test_lines": 152,
+    "max_prod_lines": 429
+  },
+  "crates/kiana-session/src/subagent/work_store.rs": {
+    "max_fn_lines": 28,
+    "max_inline_test_lines": 3624,
+    "max_prod_lines": 119
+  },
+  "crates/kiana-session/src/subagent/yield_tool.rs": {
+    "max_fn_lines": 90,
+    "max_inline_test_lines": 522,
+    "max_prod_lines": 735
+  },
+  "crates/kiana-session/src/work_context.rs": {
+    "max_fn_lines": 102,
+    "max_inline_test_lines": 314,
+    "max_prod_lines": 1051
+  },
+  "crates/kiana-session/src/work_d0/ledger.rs": {
+    "max_fn_lines": 101,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 757
+  },
+  "crates/kiana-session/src/work_d0/migration.rs": {
+    "max_fn_lines": 138,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1052
+  },
+  "crates/kiana-session/src/work_ops.rs": {
+    "max_fn_lines": 140,
+    "max_inline_test_lines": 11,
+    "max_prod_lines": 1101
+  },
+  "crates/kiana-telemetry/src/index.rs": {
+    "max_fn_lines": 30,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1239
+  },
+  "crates/kiana-telemetry/src/jsjson.rs": {
+    "max_fn_lines": 112,
+    "max_inline_test_lines": 265,
+    "max_prod_lines": 645
+  },
+  "crates/kiana-telemetry/src/memory.rs": {
+    "max_fn_lines": 13,
+    "max_inline_test_lines": 1975,
+    "max_prod_lines": 315
+  },
+  "crates/kiana-telemetry/src/otel/exporter.rs": {
+    "max_fn_lines": 84,
+    "max_inline_test_lines": 138,
+    "max_prod_lines": 966
+  },
+  "crates/kiana-telemetry/src/store_conformance.rs": {
+    "max_fn_lines": 210,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1292
+  },
+  "crates/kiana-telemetry/src/testing.rs": {
+    "max_fn_lines": 115,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1609
+  },
+  "crates/kiana-telemetry/src/timsort.rs": {
+    "max_fn_lines": 190,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1216
+  },
+  "crates/kiana-tools/src/apply_patch.rs": {
+    "max_fn_lines": 259,
+    "max_inline_test_lines": 69,
+    "max_prod_lines": 1469
+  },
+  "crates/kiana-tools/src/bash.rs": {
+    "max_fn_lines": 336,
+    "max_inline_test_lines": 219,
+    "max_prod_lines": 2215
+  },
+  "crates/kiana-tools/src/definition.rs": {
+    "max_fn_lines": 70,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 739
+  },
+  "crates/kiana-tools/src/edit.rs": {
+    "max_fn_lines": 275,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 799
+  },
+  "crates/kiana-tools/src/edit_diff.rs": {
+    "max_fn_lines": 150,
+    "max_inline_test_lines": 75,
+    "max_prod_lines": 1653
+  },
+  "crates/kiana-tools/src/find.rs": {
+    "max_fn_lines": 259,
+    "max_inline_test_lines": 89,
+    "max_prod_lines": 1388
+  },
+  "crates/kiana-tools/src/grep.rs": {
+    "max_fn_lines": 308,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 883
+  },
+  "crates/kiana-tools/src/ls.rs": {
+    "max_fn_lines": 185,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 579
+  },
+  "crates/kiana-tools/src/lsp.rs": {
+    "max_fn_lines": 116,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 813
+  },
+  "crates/kiana-tools/src/multi_edit.rs": {
+    "max_fn_lines": 188,
+    "max_inline_test_lines": 192,
+    "max_prod_lines": 1259
+  },
+  "crates/kiana-tools/src/output_accumulator.rs": {
+    "max_fn_lines": 70,
+    "max_inline_test_lines": 118,
+    "max_prod_lines": 795
+  },
+  "crates/kiana-tools/src/read.rs": {
+    "max_fn_lines": 95,
+    "max_inline_test_lines": 703,
+    "max_prod_lines": 1985
+  },
+  "crates/kiana-tools/src/remote/connection.rs": {
+    "max_fn_lines": 20,
+    "max_inline_test_lines": 1414,
+    "max_prod_lines": 566
+  },
+  "crates/kiana-tools/src/remote/list_files.rs": {
+    "max_fn_lines": 134,
+    "max_inline_test_lines": 12,
+    "max_prod_lines": 515
+  },
+  "crates/kiana-tools/src/remote/mod.rs": {
+    "max_fn_lines": 67,
+    "max_inline_test_lines": 168,
+    "max_prod_lines": 513
+  },
+  "crates/kiana-tools/src/remote/terminal.rs": {
+    "max_fn_lines": 122,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 418
+  },
+  "crates/kiana-tools/src/remote/watch.rs": {
+    "max_fn_lines": 54,
+    "max_inline_test_lines": 283,
+    "max_prod_lines": 312
+  },
+  "crates/kiana-tools/src/renderers/edit.rs": {
+    "max_fn_lines": 119,
+    "max_inline_test_lines": 20,
+    "max_prod_lines": 608
+  },
+  "crates/kiana-tools/src/streaming_parser.rs": {
+    "max_fn_lines": 219,
+    "max_inline_test_lines": 157,
+    "max_prod_lines": 699
+  },
+  "crates/kiana-tui/src/alt_screen/input.rs": {
+    "max_fn_lines": 183,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 275
+  },
+  "crates/kiana-tui/src/alt_screen/render.rs": {
+    "max_fn_lines": 265,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 539
+  },
+  "crates/kiana-tui/src/alt_screen/search.rs": {
+    "max_fn_lines": 159,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 579
+  },
+  "crates/kiana-tui/src/alt_screen/selection_gesture.rs": {
+    "max_fn_lines": 180,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 583
+  },
+  "crates/kiana-tui/src/alt_screen_search.rs": {
+    "max_fn_lines": 133,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 808
+  },
+  "crates/kiana-tui/src/autocomplete.rs": {
+    "max_fn_lines": 164,
+    "max_inline_test_lines": 936,
+    "max_prod_lines": 3306
+  },
+  "crates/kiana-tui/src/colors.rs": {
+    "max_fn_lines": 76,
+    "max_inline_test_lines": 17,
+    "max_prod_lines": 722
+  },
+  "crates/kiana-tui/src/components/editor/input.rs": {
+    "max_fn_lines": 315,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 413
+  },
+  "crates/kiana-tui/src/components/editor/mod.rs": {
+    "max_fn_lines": 0,
+    "max_inline_test_lines": 494,
+    "max_prod_lines": 40
+  },
+  "crates/kiana-tui/src/components/editor/render.rs": {
+    "max_fn_lines": 121,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 502
+  },
+  "crates/kiana-tui/src/components/editor/wrapping.rs": {
+    "max_fn_lines": 129,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 157
+  },
+  "crates/kiana-tui/src/components/image.rs": {
+    "max_fn_lines": 134,
+    "max_inline_test_lines": 390,
+    "max_prod_lines": 399
+  },
+  "crates/kiana-tui/src/components/input.rs": {
+    "max_fn_lines": 170,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 935
+  },
+  "crates/kiana-tui/src/components/loader.rs": {
+    "max_fn_lines": 28,
+    "max_inline_test_lines": 211,
+    "max_prod_lines": 518
+  },
+  "crates/kiana-tui/src/components/markdown/mod.rs": {
+    "max_fn_lines": 198,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 917
+  },
+  "crates/kiana-tui/src/components/scroll_view.rs": {
+    "max_fn_lines": 44,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 863
+  },
+  "crates/kiana-tui/src/components/select_list.rs": {
+    "max_fn_lines": 87,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 721
+  },
+  "crates/kiana-tui/src/components/settings_list.rs": {
+    "max_fn_lines": 99,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 887
+  },
+  "crates/kiana-tui/src/components/stack.rs": {
+    "max_fn_lines": 36,
+    "max_inline_test_lines": 81,
+    "max_prod_lines": 636
+  },
+  "crates/kiana-tui/src/keybindings.rs": {
+    "max_fn_lines": 201,
+    "max_inline_test_lines": 190,
+    "max_prod_lines": 661
+  },
+  "crates/kiana-tui/src/keys.rs": {
+    "max_fn_lines": 284,
+    "max_inline_test_lines": 505,
+    "max_prod_lines": 2237
+  },
+  "crates/kiana-tui/src/latex.rs": {
+    "max_fn_lines": 286,
+    "max_inline_test_lines": 10,
+    "max_prod_lines": 4227
+  },
+  "crates/kiana-tui/src/layout.rs": {
+    "max_fn_lines": 0,
+    "max_inline_test_lines": 1732,
+    "max_prod_lines": 82
+  },
+  "crates/kiana-tui/src/layout_node.rs": {
+    "max_fn_lines": 59,
+    "max_inline_test_lines": 77,
+    "max_prod_lines": 624
+  },
+  "crates/kiana-tui/src/main_screen.rs": {
+    "max_fn_lines": 408,
+    "max_inline_test_lines": 229,
+    "max_prod_lines": 1853
+  },
+  "crates/kiana-tui/src/markdown/block.rs": {
+    "max_fn_lines": 362,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1200
+  },
+  "crates/kiana-tui/src/markdown/inline.rs": {
+    "max_fn_lines": 180,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1353
+  },
+  "crates/kiana-tui/src/markdown/lexer.rs": {
+    "max_fn_lines": 263,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 1545
+  },
+  "crates/kiana-tui/src/markdown/table.rs": {
+    "max_fn_lines": 259,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 363
+  },
+  "crates/kiana-tui/src/stdin.rs": {
+    "max_fn_lines": 102,
+    "max_inline_test_lines": 41,
+    "max_prod_lines": 837
+  },
+  "crates/kiana-tui/src/terminal.rs": {
+    "max_fn_lines": 64,
+    "max_inline_test_lines": 304,
+    "max_prod_lines": 2072
+  },
+  "crates/kiana-tui/src/terminal_colors.rs": {
+    "max_fn_lines": 44,
+    "max_inline_test_lines": 30,
+    "max_prod_lines": 663
+  },
+  "crates/kiana-tui/src/terminal_image.rs": {
+    "max_fn_lines": 140,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 2545
+  },
+  "crates/kiana-tui/src/text.rs": {
+    "max_fn_lines": 173,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 3630
+  },
+  "crates/kiana-tui/src/text_tables.rs": {
+    "max_fn_lines": 0,
+    "max_inline_test_lines": 0,
+    "max_prod_lines": 6475
+  },
+  "crates/kiana-tui/src/theme/system_theme.rs": {
+    "max_fn_lines": 251,
+    "max_inline_test_lines": 117,
+    "max_prod_lines": 1675
+  },
+  "crates/kiana-tui/src/theme/theme.rs": {
+    "max_fn_lines": 90,
+    "max_inline_test_lines": 2140,
+    "max_prod_lines": 1588
+  },
+  "crates/kiana-tui/src/theme/theme_controller.rs": {
+    "max_fn_lines": 31,
+    "max_inline_test_lines": 88,
+    "max_prod_lines": 972
+  },
+  "crates/kiana-tui/src/theme/theme_schema.rs": {
+    "max_fn_lines": 77,
+    "max_inline_test_lines": 836,
+    "max_prod_lines": 1310
+  },
+  "crates/kiana-tui/src/theme/theme_tokens.rs": {
+    "max_fn_lines": 3,
+    "max_inline_test_lines": 81,
+    "max_prod_lines": 675
+  },
+  "crates/kiana-tui/src/ui_kit/diff.rs": {
+    "max_fn_lines": 99,
+    "max_inline_test_lines": 252,
+    "max_prod_lines": 1614
+  },
+  "crates/kiana-tui/src/word_dict.rs": {
+    "max_fn_lines": 189,
+    "max_inline_test_lines": 53,
+    "max_prod_lines": 1748
+  }
+}

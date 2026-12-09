@@ -19,7 +19,7 @@ use kiana_core::source_info::{
     SourceScope, SyntheticSourceInfoOptions, create_synthetic_source_info,
 };
 use kiana_ext_api::system_prompt::Skill;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_resources::loader::SkillsResult;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session_core::session_manager::SessionEntry;

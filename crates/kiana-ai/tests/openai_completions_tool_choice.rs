@@ -242,9 +242,11 @@ async fn preserves_strict_tools_for_capable_builtin_chat_completions_models() {
 }
 
 #[tokio::test]
-async fn maps_groq_qwen_reasoning_levels_to_default_reasoning_effort() {
+async fn maps_supported_groq_qwen_effort_without_promoting_medium() {
     let model = mock_http::catalog_model("groq", "qwen/qwen3.6-27b");
     let params = capture_simple(&model, Some(ThinkingLevel::Medium)).await;
+    assert_eq!(params["reasoning_effort"], json!("none"));
+    let params = capture_simple(&model, Some(ThinkingLevel::High)).await;
     assert_eq!(params["reasoning_effort"], json!("default"));
 }
 
@@ -256,9 +258,10 @@ async fn keeps_normal_reasoning_effort_for_groq_models_without_compat_mapping() 
 }
 
 #[tokio::test]
-async fn omits_reasoning_effort_for_opencode_grok_build() {
-    // TS: `omits reasoning effort for OpenCode Grok Build`
-    let model = mock_http::catalog_model("opencode", "grok-build-0.1");
+async fn omits_reasoning_effort_when_compat_disables_it() {
+    let mut model = openai_completions_model();
+    model.reasoning = Some(true);
+    model.compat = Some(json!({ "supportsReasoningEffort": false }));
     let params = capture_simple(&model, Some(ThinkingLevel::High)).await;
     assert!(params.get("reasoning_effort").is_none(), "{params}");
 }
@@ -865,30 +868,7 @@ async fn replays_xiaomi_mimo_assistant_tool_calls_with_empty_reasoning_content_w
 }
 
 #[tokio::test]
-async fn normalizes_opencode_go_reasoning_deltas_to_reasoning_content_for_replay() {
-    let model = mock_http::catalog_model("opencode-go", "kimi-k3");
-    let mock = mock_http::MockHttp::single(mock_http::MockResponse::sse(&[json!({
-        "id": "chatcmpl-opencode-go-reasoning",
-        "choices": [{ "index": 0, "delta": { "reasoning": "think" }, "finish_reason": "stop" }],
-    })]));
-    let message = mock_http::run_completions_simple(
-        &model,
-        &mock_http::text_context("Use reasoning."),
-        simple_with(&mock, None),
-    )
-    .await;
-    let AssistantContentBlock::Thinking(thinking) = &message.content[0] else {
-        panic!()
-    };
-    assert_eq!(thinking.thinking, "think");
-    assert_eq!(
-        thinking.thinking_signature.as_deref(),
-        Some("reasoning_content")
-    );
-}
-
-#[tokio::test]
-async fn keeps_non_opencode_go_reasoning_deltas_on_the_original_reasoning_field() {
+async fn keeps_reasoning_deltas_on_the_original_reasoning_field() {
     let mock = mock_http::MockHttp::single(mock_http::MockResponse::sse(&[json!({
         "id": "chatcmpl-reasoning",
         "choices": [{ "index": 0, "delta": { "reasoning": "think" }, "finish_reason": "stop" }],
@@ -902,12 +882,13 @@ async fn keeps_non_opencode_go_reasoning_deltas_on_the_original_reasoning_field(
     let AssistantContentBlock::Thinking(thinking) = &message.content[0] else {
         panic!()
     };
+    assert_eq!(thinking.thinking, "think");
     assert_eq!(thinking.thinking_signature.as_deref(), Some("reasoning"));
 }
 
 #[test]
-fn replays_opencode_go_reasoning_thinking_blocks_as_reasoning_content() {
-    let model = mock_http::catalog_model("opencode-go", "kimi-k3");
+fn replays_thinking_blocks_on_the_original_reasoning_field() {
+    let model = openai_completions_model();
     let assistant = assistant_with_content(
         vec![
             AssistantContentBlock::Thinking(ThinkingContent {
@@ -922,8 +903,8 @@ fn replays_opencode_go_reasoning_thinking_blocks_as_reasoning_content() {
                 ..Default::default()
             }),
         ],
-        "opencode-go",
-        "kimi-k3",
+        &model.provider,
+        &model.id,
     );
     let context = mock_http::context_with(&Context {
         messages: vec![Message::Assistant(assistant)],
@@ -937,20 +918,8 @@ fn replays_opencode_go_reasoning_thinking_blocks_as_reasoning_content() {
         None,
     )
     .expect("convert");
-    assert_eq!(messages[0]["reasoning_content"], json!("think"));
-    assert!(messages[0].get("reasoning").is_none());
-}
-
-#[tokio::test]
-async fn sends_thinking_disabled_or_enabled_for_opencode_kimi_k2_6() {
-    let model = mock_http::catalog_model("opencode", "kimi-k2.6");
-    let params = capture_simple(&model, None).await;
-    assert_eq!(params["thinking"], json!({ "type": "disabled" }));
-    assert!(params.get("reasoning_effort").is_none());
-
-    let params = capture_simple(&model, Some(ThinkingLevel::High)).await;
-    assert_eq!(params["thinking"], json!({ "type": "enabled" }));
-    assert!(params.get("reasoning_effort").is_none());
+    assert_eq!(messages[0]["reasoning"], json!("think"));
+    assert!(messages[0].get("reasoning_content").is_none());
 }
 
 #[tokio::test]
@@ -995,10 +964,8 @@ async fn capture_max_tokens(model: &Model) -> Value {
 }
 
 #[tokio::test]
-async fn sends_max_tokens_for_opencode_deepseek_and_zai_models() {
+async fn sends_max_tokens_for_deepseek_and_zai_models() {
     for (provider, model_id) in [
-        ("opencode-go", "kimi-k3"),
-        ("opencode", "kimi-k2.6"),
         ("deepseek", "deepseek-flash"),
         ("deepseek", "deepseek-v4-pro"),
         ("zai", "glm-5-turbo"),
@@ -1328,10 +1295,14 @@ fn stores_zai_tool_stream_and_effort_metadata() {
 #[tokio::test]
 async fn maps_zai_glm_5_2_thinking_levels_to_reasoning_effort() {
     let model = mock_http::catalog_model("zai", "glm-5.2");
+    for level in [ThinkingLevel::Low, ThinkingLevel::Medium] {
+        let params = capture_simple(&model, Some(level)).await;
+        assert_eq!(params["thinking"], json!({ "type": "disabled" }));
+        assert!(params.get("reasoning_effort").is_none(), "{level:?}");
+    }
     for (reasoning, effort) in [
-        (ThinkingLevel::Low, "high"),
-        (ThinkingLevel::Medium, "high"),
         (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "high"),
         (ThinkingLevel::Max, "max"),
     ] {
         let params = capture_simple(&model, Some(reasoning)).await;

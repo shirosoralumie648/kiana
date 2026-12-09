@@ -26,7 +26,7 @@
 //! （[`McpTransportError::named`]）与逐字消息，`TypeError` 仍是 `TypeError`——coding-agent 的
 //! `needsSignIn` 依赖 `error instanceof McpOAuthAuthorizationRequiredError`。
 //!
-//! 本 crate 之外，`kiana-builtin-extensions` 的 MCP 登录流程直接消费这个信封：
+//! 本 crate 之外，`kiana-extensions::builtins` 的 MCP 登录流程直接消费这个信封：
 //! `McpSignInError::Failure` 原样保留 [`OAuthFailure`]，只有用户取消单独用
 //! `McpSignInCancelledError` 表示。
 //!
@@ -50,7 +50,7 @@
 //!    构造 [`OAuthIssuerMismatchError`]；`oauth::flow` 的 `secure_endpoint`、`register_client`、
 //!    `token_request` 分别构造 [`OAuthInsecureEndpointError`]、[`OAuthRegistrationError`]、
 //!    [`OAuthError`]。参数/解析辅助函数的失败用 [`OAuthFailure::Error`]（`Invalid …`）与
-//!    [`OAuthFailure::TypeError`]（`Invalid URL`、复刻 V8 的 `TypeError` 文案）。
+//!    [`OAuthFailure::TypeError`]（URL 或 OAuth 元数据校验失败）。
 //! 2. **传递**：[`McpFetch`](crate::auth_provider::McpFetch) 的失败是 [`McpTransportError`]，
 //!    经 `From` 落进 [`OAuthFailure::Transport`]（网络失败在里面仍叫 `TypeError`）。
 //! 3. **判定**：调用方用 `as_oauth()` / `as_issuer_mismatch()` / `as_insecure_endpoint()` /
@@ -255,14 +255,12 @@ impl std::error::Error for OAuthInsecureEndpointError {}
 /// `class OAuthRegistrationError extends Error`：动态客户端注册（DCR）失败。
 ///
 /// 本 crate 里由 `oauth::flow` 的 `register_client` 在 DCR 响应非 2xx 时构造：`status` 是响应
-/// 的 HTTP 状态码，`body` 是 `response.text()` 的完整结果。与传输层 [`McpTransportError`] 的
-/// HTTP 错误不同，本类型不截断 `body`（8192 单元上限只由 `transports::streamable_http` 的
-/// `check_response` 在构造传输错误前施加）。
+/// 的 HTTP 状态码，`body` 取自响应体的前 64 KiB。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthRegistrationError {
     /// `error.status`（HTTP 状态码）。
     pub status: u16,
-    /// `error.body`（响应体全文）。
+    /// `error.body`（响应体前缀）。
     pub body: String,
 }
 
@@ -346,8 +344,7 @@ pub enum OAuthFailure {
     /// 构造入口是 [`OAuthFailure::error`]；`oauth::types` 的 `Invalid …` 与 `oauth::callback`
     /// 的监听/超时错误都走这里。
     Error(String),
-    /// 裸 `TypeError(message)`：本 crate 里由 URL 解析失败（`"Invalid URL"`）与复刻 V8 的
-    /// `TypeError` 文案构造（例如 `Cannot read properties of undefined (reading 'includes')`）。
+    /// URL 或 OAuth 元数据校验失败。
     ///
     /// `fetch` 的网络失败**不**走这个变体：`McpFetch` 的失败类型是 [`McpTransportError`]，
     /// 经 `From` 落进 [`OAuthFailure::Transport`]；但它的 `name` 仍是 `TypeError`，

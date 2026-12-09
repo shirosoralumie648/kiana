@@ -1,10 +1,7 @@
-//! `packages/ai/test/context-estimate.test.ts`。
-//!
-//! TS 的第二个断言用 `buildBaseOptions(model, context).maxTokens`，它依赖
-//! `api/simple-options.ts` 的 `clampMaxTokensToContext`（不在本单元的所有权范围内）。
-//! 该函数只做 `min(maxTokens, max(1, contextWindow - tokens - 4096))`，本文件内联同一算式，
-//! 以便对 `estimateContextTokens` 的可观察结果（`tokens`）保持逐值等价。
+//! Regression tests for context estimation, output budgeting, and input prechecks.
 
+use kiana_ai::api::simple_options::clamp_max_tokens_to_context;
+use kiana_ai::request_policy::precheck_input;
 use kiana_ai::types::{
     Api, AssistantContentBlock, AssistantMessage, AssistantRole, Context, Message, Model,
     ProviderId, StopReason, TextContent, TextKind, Usage, UsageCost, UserContent, UserMessage,
@@ -68,29 +65,9 @@ fn model() -> Model {
     }
 }
 
-/// `api/simple-options.ts#clampMaxTokensToContext`（本单元外，内联同一算式）。
-fn clamp_max_tokens_to_context(
-    model: &Model,
-    context: &kiana_ai::types::TranscriptContext,
-    max_tokens: u64,
-) -> u64 {
-    const CONTEXT_SAFETY_TOKENS: u64 = 4096;
-    const MIN_MAX_TOKENS: u64 = 1;
-    let context_window = model.context_window.unwrap_or(0);
-    if context_window == 0 {
-        return MIN_MAX_TOKENS.max(max_tokens);
-    }
-    let available = context_window as i64
-        - estimate_context_tokens(context).tokens as i64
-        - CONTEXT_SAFETY_TOKENS as i64;
-    max_tokens.min(available.max(MIN_MAX_TOKENS as i64) as u64)
-}
-
 fn base_options_max_tokens(model: &Model, context: &kiana_ai::types::TranscriptContext) -> u64 {
     clamp_max_tokens_to_context(model, context, model.max_tokens.unwrap_or(0))
 }
-
-// describe("context token estimation")
 
 #[test]
 fn reserves_3_5_characters_per_token_for_new_text_when_limiting_output() {
@@ -115,6 +92,25 @@ fn reserves_3_5_characters_per_token_for_new_text_when_limiting_output() {
         }
     );
     assert_eq!(base_options_max_tokens(&model(), &normalized), 2_904);
+}
+
+#[test]
+fn long_chinese_input_uses_the_conservative_budget_before_dispatch() {
+    let context = Context {
+        messages: vec![user_message(&"中文文档".repeat(10_000), 100)],
+        ..Default::default()
+    };
+    let normalized = normalize_context(&context);
+    let model = Model {
+        context_window: Some(64_000),
+        ..model()
+    };
+
+    assert_eq!(estimate_context_tokens(&normalized).tokens, 64_000);
+    assert_eq!(base_options_max_tokens(&model, &normalized), 1);
+    let error = precheck_input(&normalized, &model, 1_024).expect_err("context window exceeded");
+    assert_eq!(error.estimated_input_tokens, 64_000);
+    assert_eq!(error.available, -1_024);
 }
 
 #[test]

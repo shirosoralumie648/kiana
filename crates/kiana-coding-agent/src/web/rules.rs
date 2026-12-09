@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use kiana_permissions::{
+use kiana_policy::{
     PermissionDecision, PermissionEngine, PermissionRequest, normalize_domain_host,
 };
 use serde_json::json;
@@ -179,7 +179,7 @@ pub fn evaluate_web_fetch_domain_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
+    use kiana_policy::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
 
     #[test]
     fn web_fetch_permission_content_normalizes_the_host() {

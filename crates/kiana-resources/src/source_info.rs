@@ -6,7 +6,7 @@
 //! TS: `packages/coding-agent/src/core/source-info.ts`。
 //!
 //! # 为什么是再导出
-//! `SourceInfo` 等类型的读者分布在 `kiana-theme`（L6）、`kiana-ext-api`（L7）、
+//! `SourceInfo` 等类型的读者分布在 `kiana-tui::theme`（L6）、`kiana-ext-api`（L7）、
 //! `kiana-extensions`（L9）与 `kiana-resources`（L10）。定义放在本 crate 会让前三个
 //! 反向依赖，DAG 成环；因此实现统一在 `kiana-core`，这里只保持与 TS 同名的模块路径。
 //!

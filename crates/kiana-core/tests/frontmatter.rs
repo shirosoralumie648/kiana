@@ -1,6 +1,6 @@
 //! 移植 `packages/coding-agent/test/frontmatter.test.ts`。
 //!
-//! YAML 子集解析器与 npm `yaml` 2.9.0 的逐例对拍在 `src/frontmatter.rs` 的
+//! YAML 子集解析器与 npm `yaml` 2.9.0 的逐例对拍在 `src/frontmatter/tests.rs` 的
 //! `golden_tests::matches_yaml_package_on_corpus`（需要访问私有解析器）。
 
 use kiana_core::frontmatter::{parse_frontmatter, strip_frontmatter};

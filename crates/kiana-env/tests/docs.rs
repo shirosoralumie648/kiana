@@ -1,31 +1,28 @@
-//! 随 crate 保留的上游文档（spec §2.2.17）：`docs/protocol.md`（151 行）、`docs/semantics.md`（68 行）
-//! 与包根 `README.md`（66 行）、`CHANGELOG.md`（26 行）都是 `packages/env/` 的逐字副本。
-//!
-//! 断言字节数与 FNV-1a 64 指纹，防止编辑或重新生成时悄悄改写文本：线协议与执行语义以这两份文档为权威，
-//! 而 README/CHANGELOG 记录的是随 npm 包发布的版本（ARCHITECTURE.md §8.25 不再发 npm，但文本仍逐字保留）。
+//! 锁定当前线协议、执行语义和随 crate 保留的发布文档。
+//! 有意更新文档时同步字节数、FNV-1a 64 指纹和行数。`CHANGELOG.md` 保留上游快照。
 
-/// 路径、内容、字节数、FNV-1a 64 指纹、行数（行数与 spec §2.2.17 引用的数字一致）。
+/// 路径、内容、字节数、FNV-1a 64 指纹、行数。
 const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
         "docs/protocol.md",
         include_str!("../docs/protocol.md"),
-        10_579,
-        0x45696e94453c9eed,
-        151,
+        17_608,
+        0x86027be00e28cfdf,
+        227,
     ),
     (
         "docs/semantics.md",
         include_str!("../docs/semantics.md"),
-        5_247,
-        0xd9b28e26f9992a0b,
-        68,
+        6_250,
+        0x3487f874c2700508,
+        78,
     ),
     (
         "README.md",
         include_str!("../README.md"),
-        4_556,
-        0x7ec3a3ab657a0031,
-        66,
+        2_426,
+        0x0486f2e866936ee1,
+        26,
     ),
     (
         "CHANGELOG.md",
@@ -47,7 +44,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 #[test]
-fn keeps_the_upstream_documents_verbatim() {
+fn keeps_the_reviewed_document_snapshots() {
     for (name, text, length, hash, _) in FILES {
         assert_eq!(text.len(), length, "{name} changed length");
         assert_eq!(fnv1a(text.as_bytes()), hash, "{name} changed contents");
@@ -79,7 +76,7 @@ fn keeps_the_documented_line_counts() {
 
 #[test]
 fn documents_every_operation_the_daemon_dispatches() {
-    // The op table in docs/protocol.md is the contract kiana-env-client reads; every op it names must appear.
+    // The op table in docs/protocol.md is the contract kiana-tools::remote reads; every op it names must appear.
     let protocol = FILES[0].1;
     for op in [
         "hello",
@@ -107,6 +104,18 @@ fn documents_every_operation_the_daemon_dispatches() {
         "ptyWrite",
         "ptyResize",
         "ptyForeground",
+        "status",
+        "resume",
+        "signal",
+        "execWrite",
+        "lstatBatch",
+        "copy",
+        "ptyReplay",
+        "sessionOpen",
+        "sessionExec",
+        "sessionWrite",
+        "sessionInterrupt",
+        "sessionClose",
     ] {
         assert!(
             protocol.contains(op),

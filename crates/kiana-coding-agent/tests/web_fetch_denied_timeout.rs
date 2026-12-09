@@ -1,6 +1,3 @@
-#[path = "../../kiana-session/tests/common/mod.rs"]
-mod session_harness;
-
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,25 +5,31 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::providers::faux::faux_tool_call;
-use kiana_ai::types::{Message, StopReason};
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_provider,
+    faux_tool_call,
+};
+use kiana_ai::types::{AssistantContentBlock, Message, StopReason, UserContentBlock};
 use kiana_coding_agent::web::http::{RedirectUrlCheck, WebFetchResponse};
 use kiana_coding_agent::web::{
     FetchFailure, FetchOptions, WebFetchPreapproval, WebHttpRequest, WebHttpResponse,
     WebToolRuntime, WebTransport, WebTransportError, evaluate_web_fetch_domain_permission,
     fetch_urls, web_tools_extension_with_runtime,
 };
-use kiana_ext_api::types::InlineExtension;
-use kiana_permissions::{
+use kiana_config::auth::storage::AuthStorage;
+use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
+use kiana_config::settings::SettingsManager;
+use kiana_extensions::ExtensionHost;
+use kiana_policy::{
     PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy, RuleDecision,
     parse_cli_rule,
 };
+use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
 use kiana_session::agent_session::PromptOptions;
+use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
+use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
-use session_harness::{
-    HarnessOptions, create_harness, faux_text_response, faux_tool_response, get_message_text,
-    get_tool_result, run,
-};
+use tokio::task::LocalSet;
 
 #[derive(Default)]
 struct CountingTransport {
@@ -65,62 +68,116 @@ impl WebTransport for CountingTransport {
 
 #[tokio::test]
 async fn web_fetch_denied_timeout_deny_domain_never_calls_transport() {
-    run(async {
-        let transport = Arc::new(CountingTransport::default());
-        let extension = web_tools_extension_with_runtime(WebToolRuntime {
-            transport: transport.clone(),
-            ..WebToolRuntime::default()
-        });
-        let InlineExtension::Named { factory, .. } = extension else {
-            panic!("expected the registered Web tools extension");
-        };
-        let harness = create_harness(HarnessOptions {
-            extension_factories: vec![factory],
-            ..Default::default()
+    LocalSet::new()
+        .run_until(async {
+            let _extension_host = ExtensionHost::new().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let cwd = temp.path().to_string_lossy().into_owned();
+            let settings = SettingsManager::in_memory(Default::default());
+            let transport = Arc::new(CountingTransport::default());
+            let extension = web_tools_extension_with_runtime(WebToolRuntime {
+                transport: transport.clone(),
+                ..WebToolRuntime::default()
+            });
+            #[allow(
+                clippy::arc_with_non_send_sync,
+                reason = "thread-local resource loader"
+            )]
+            let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+                cwd: cwd.clone(),
+                agent_dir: cwd.clone(),
+                settings_manager: Some(settings.clone()),
+                extension_factories: vec![extension],
+                ..Default::default()
+            }));
+            loader.reload(None).await.unwrap();
+
+            let faux = faux_provider();
+            let mut runtime_options = CreateModelRuntimeOptions::with_credentials(Arc::new(
+                AuthStorage::in_memory(Default::default()),
+            ));
+            runtime_options.refresh_on_create = Some(false);
+            let runtime = ModelRuntime::create(runtime_options).await.unwrap();
+            runtime
+                .register_native_provider(faux.provider.clone())
+                .unwrap();
+            let session = create_agent_session(CreateAgentSessionOptions {
+                cwd: Some(cwd.clone()),
+                agent_dir: Some(cwd.clone()),
+                model: faux.get_model(None).cloned(),
+                model_runtime: Some(runtime),
+                resource_loader: Some(loader),
+                session_manager: Some(SessionManager::in_memory(&cwd, None, None).unwrap()),
+                settings_manager: Some(settings),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .session;
+            session.bind_extensions(Default::default()).await;
+            session.set_permission_mode(PermissionMode::BypassPermissions);
+            let deny =
+                parse_cli_rule("WebFetch(domain:blocked.example)", RuleDecision::Deny).unwrap();
+            session.set_permission_rules(vec![deny.clone()]);
+
+            let url = "https://blocked.example/wp16-deny";
+            let cwd = temp.path();
+            let engine = PermissionEngine::new(
+                PermissionPolicy::new(PermissionMode::BypassPermissions, cwd).with_rule(deny),
+            );
+            let reason = "Permission denied by rule for tool 'web_fetch' (network).";
+            assert_eq!(
+                evaluate_web_fetch_domain_permission(
+                    url,
+                    &engine,
+                    cwd,
+                    WebFetchPreapproval::Default
+                ),
+                PermissionDecision::Deny {
+                    reason: reason.into()
+                },
+            );
+
+            faux.set_responses(vec![
+                FauxResponseStep::Message(faux_assistant_message(
+                    AssistantContentBlock::ToolCall(faux_tool_call(
+                        "web_fetch",
+                        [("url".into(), json!(url))].into(),
+                    )),
+                    FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::ToolUse),
+                        ..Default::default()
+                    },
+                )),
+                FauxResponseStep::Message(faux_assistant_message("Done", Default::default())),
+            ]);
+            session
+                .prompt("Fetch the URL".into(), PromptOptions::default())
+                .await
+                .unwrap();
+
+            let result = session
+                .messages()
+                .into_iter()
+                .rev()
+                .find_map(|message| match message {
+                    AgentMessage::Standard(Message::ToolResult(result))
+                        if result.tool_name == "web_fetch" =>
+                    {
+                        Some(result)
+                    }
+                    _ => None,
+                })
+                .expect("web_fetch tool result");
+            assert!(result.is_error, "expected a permission error: {result:?}");
+            let [UserContentBlock::Text(text)] = result.content.as_slice() else {
+                panic!("expected one denial message");
+            };
+            assert_eq!(text.text, reason);
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 0);
+            session.dispose();
         })
         .await;
-        harness
-            .session
-            .set_permission_mode(PermissionMode::BypassPermissions);
-        let deny = parse_cli_rule("WebFetch(domain:blocked.example)", RuleDecision::Deny).unwrap();
-        harness.session.set_permission_rules(vec![deny.clone()]);
-
-        let url = "https://blocked.example/wp16-deny";
-        let cwd = harness.temp_dir.path();
-        let engine = PermissionEngine::new(
-            PermissionPolicy::new(PermissionMode::BypassPermissions, cwd).with_rule(deny),
-        );
-        let reason = "Permission denied by rule for tool 'web_fetch' (network).";
-        assert_eq!(
-            evaluate_web_fetch_domain_permission(url, &engine, cwd, WebFetchPreapproval::Default),
-            PermissionDecision::Deny {
-                reason: reason.into()
-            },
-        );
-
-        harness.set_responses(vec![
-            faux_tool_response(
-                faux_tool_call("web_fetch", [("url".into(), json!(url))].into()),
-                StopReason::ToolUse,
-            ),
-            faux_text_response("Done"),
-        ]);
-        harness
-            .session
-            .prompt("Fetch the URL".into(), PromptOptions::default())
-            .await
-            .unwrap();
-
-        let result = get_tool_result(&harness, "web_fetch");
-        assert!(result.is_error, "expected a permission error: {result:?}");
-        assert_eq!(
-            get_message_text(&AgentMessage::Standard(Message::ToolResult(result))),
-            reason
-        );
-        assert_eq!(transport.calls.load(Ordering::Relaxed), 0);
-        harness.cleanup();
-    })
-    .await;
 }
 
 #[tokio::test]

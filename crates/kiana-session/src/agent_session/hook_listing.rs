@@ -1,7 +1,9 @@
 //! Configured hook entries, including rows excluded from the execution registry.
 
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
-use kiana_hooks::{HookEvent, HookSource, HookTrust, HookTrustStatus, HooksConfig, TrustHasher};
+use kiana_policy::hooks::{
+    HookEvent, HookSource, HookTrust, HookTrustStatus, HooksConfig, TrustHasher,
+};
 use serde_json::{Value, json};
 
 /// The reason a configured hook cannot run.

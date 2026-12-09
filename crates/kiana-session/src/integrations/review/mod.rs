@@ -26,6 +26,7 @@ pub struct ReviewSubagentRequest<'a> {
 #[async_trait(?Send)]
 pub trait ReviewSubagentRunner {
     /// 终止后返回最终答复文本。实现应在取消后结束子代理。
+    #[allow(clippy::double_must_use)]
     async fn run(
         &self,
         request: ReviewSubagentRequest<'_>,

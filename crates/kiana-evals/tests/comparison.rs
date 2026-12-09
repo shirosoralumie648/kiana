@@ -2,7 +2,7 @@
 
 use kiana_evals::plan::DocumentationVariant;
 use kiana_evals::report::{
-    EvalObservation, EvalOutcome, ExpectedEvalRun, JsNumber, PairedMetricSummary,
+    ComparisonFlag, EvalObservation, EvalOutcome, ExpectedEvalRun, JsNumber, PairedMetricSummary,
     format_eval_comparison_report, summarize_eval_observations,
 };
 
@@ -162,6 +162,34 @@ fn computes_paired_lift_and_efficiency_deltas() {
     assert_eq!(comparison.lift, Some(JsNumber(0.5)));
     assert_eq!(comparison.total_tokens, metric(2, 150.0, 150.0, 0.0));
     assert_eq!(comparison.tool_calls, metric(2, 2.5, 2.0, -0.5));
+}
+
+#[test]
+fn model_level_differences_do_not_mark_deterministic_repeats_flaky() {
+    let mut expected = expected_for(&[1, 2]);
+    let observations: Vec<_> = expected
+        .iter()
+        .map(|run| scored(run.variant, run.run_number, 1.0, MetricOverrides::default()))
+        .collect();
+    expected.extend(expected_for(&[1, 2]).into_iter().map(|mut run| {
+        run.model = "fixture/other".into();
+        run
+    }));
+    let mut observations: Vec<_> = observations
+        .into_iter()
+        .flat_map(|run| {
+            let mut other = run.clone();
+            other.model = "fixture/other".into();
+            other.score = Some(JsNumber(0.0));
+            [run, other]
+        })
+        .collect();
+
+    let report = summarize_eval_observations("digest", &expected, &observations);
+    assert!(!report.comparisons[0].flags.contains(&ComparisonFlag::Flaky));
+    observations[0].score = Some(JsNumber(0.0));
+    let report = summarize_eval_observations("digest", &expected, &observations);
+    assert!(report.comparisons[0].flags.contains(&ComparisonFlag::Flaky));
 }
 
 /// TS: `summarizeEvalObservations > fails closed for incomplete and errored pairs while retaining totals`
@@ -328,7 +356,10 @@ fn formats_the_canonical_report_byte_for_byte() {
 fn serializes_report_json_exactly() {
     let report =
         summarize_eval_observations("digest", &expected_for(&[1, 2]), &canonical_observations());
-    assert_eq!(serde_json::to_string_pretty(&report).unwrap(), REPORT_JSON);
+    assert_eq!(
+        kiana_json::stringify_pretty(&serde_json::to_value(&report).unwrap(), 2),
+        REPORT_JSON
+    );
 }
 
 const REPORT_JSON: &str = r#"{

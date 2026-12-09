@@ -15,7 +15,7 @@
 //!    输入更宽——这是子代理权限收窄的核心不变量。
 //!
 //! 注意：本模块只做名字与集合运算，不执行权限规则；真正的决策在
-//! `kiana-permissions` 的 `PermissionEngine` 与 [`super::permissions`] 里。
+//! `kiana-policy` 的 `PermissionEngine` 与 [`super::permissions`] 里。
 
 use std::collections::BTreeSet;
 
@@ -203,7 +203,7 @@ impl std::fmt::Display for CanonicalToolId {
 /// - `read`：原始名精确匹配（内建工具）；
 /// - `builtin:*`：全部内建工具；
 /// - `mcp:github:*`：某个 MCP server；
-/// - `mcp__github__*`：原始名字前缀（与 `kiana-permissions` 的规则写法兼容）；
+/// - `mcp__github__*`：原始名字前缀（与 `kiana-policy` 的规则写法兼容）；
 /// - `plugin:ci:*`：某个插件。
 ///
 /// 裸名字**不**匹配其它命名空间里的同名工具：`read` 不会放行

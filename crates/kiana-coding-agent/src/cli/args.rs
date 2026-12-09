@@ -44,23 +44,31 @@
 
 use std::path::Path;
 
+use crate::ephemeral::SecretString;
 use indexmap::IndexMap;
 use kiana_agent_core::types::ThinkingLevel;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_config::settings::schema::FieldTypeSchema;
 use kiana_config::settings::tools::get_tool_list_error;
 use kiana_config::settings::{PlanMode, SandboxBackendSetting, SandboxModeSetting, TuiMode};
-use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
-use kiana_permissions::path_glob::compile;
-use kiana_permissions::{
+use kiana_ext_api::types::FlagValue;
+use kiana_policy::path_glob::compile;
+use kiana_policy::{
     GlobRoots, PermissionMode, PermissionRule, RuleDecision, RuleSeverity, parse_rule_spec,
 };
 use kiana_tui::text::trim_js;
 use serde_json::{Map, Value, json};
 
-use crate::cli::setup::{Output, Style};
+mod remote;
+pub(crate) use remote::RemoteLocation;
+mod help;
 
-/// `Mode`：`"text" | "json" | "rpc"`。
+pub(crate) use help::pad_end_utf16;
+pub use help::{
+    help_text, help_text_with_style, print_help, print_help_with_output, print_help_with_style,
+};
+
+/// CLI output or protocol mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// `"text"`。
@@ -69,6 +77,8 @@ pub enum Mode {
     Json,
     /// `"rpc"`。
     Rpc,
+    /// Agent Client Protocol over stdio.
+    Acp,
 }
 
 impl Mode {
@@ -78,6 +88,7 @@ impl Mode {
             Mode::Text => "text",
             Mode::Json => "json",
             Mode::Rpc => "rpc",
+            Mode::Acp => "acp",
         }
     }
 
@@ -87,6 +98,7 @@ impl Mode {
             "text" => Some(Mode::Text),
             "json" => Some(Mode::Json),
             "rpc" => Some(Mode::Rpc),
+            "acp" => Some(Mode::Acp),
             _ => None,
         }
     }
@@ -152,6 +164,10 @@ pub struct Diagnostic {
 /// 值但保留首次出现的位置），[`Args::diagnostics`] 按解析顺序累积。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Args {
+    /// SSH endpoint and optional remote workspace directory.
+    pub remote: Option<String>,
+    /// Explicit remote working directory, overriding the endpoint's path.
+    pub remote_cwd: Option<String>,
     /// `--worktree`，空字符串表示自动命名。
     pub worktree: Option<String>,
     /// 工作树参数不符合用法。
@@ -164,8 +180,10 @@ pub struct Args {
     pub fallback_models: Vec<String>,
     /// A fallback flag was given without its required value.
     pub fallback_model_usage_error: bool,
-    /// `--api-key`。
-    pub api_key: Option<String>,
+    /// `--api-key`，清除并隐藏临时凭据。
+    pub api_key: Option<SecretString>,
+    /// Read the API key from standard input instead of argv.
+    pub api_key_stdin: bool,
     /// `--system-prompt`。
     pub system_prompt: Option<String>,
     /// `--append-system-prompt`（可多次）。
@@ -199,6 +217,8 @@ pub struct Args {
     pub name: Option<String>,
     /// `--no-session`。
     pub no_session: bool,
+    /// `--ephemeral`：凭据与会话只保留在进程内存中。
+    pub ephemeral: bool,
     /// `--memory` / `--no-memory`，最后出现的开关优先。
     pub memory: Option<bool>,
     /// `--session`。
@@ -241,7 +261,7 @@ pub struct Args {
     pub plans_dir_override: Option<String>,
     /// 计划选项有用法错误，CLI 以状态码 2 退出。
     pub planning_usage_error: bool,
-    /// `--allow`（可多次）：放行规则，语法见 `kiana_permissions::parse_rule_spec`。
+    /// `--allow`（可多次）：放行规则，语法见 `kiana_policy::parse_rule_spec`。
     pub permission_allow: Vec<String>,
     /// `--deny`（可多次）：拒绝规则。
     pub permission_deny: Vec<String>,
@@ -288,7 +308,7 @@ pub struct Args {
     pub no_context_files: bool,
     /// `--list-models [search]`。
     pub list_models: Option<ListModelsArg>,
-    /// `--offline`（**死字段**：main 不读取它，见 spec §A.2）。
+    /// `--offline`：禁止启动期网络操作。
     pub offline: bool,
     /// `--settings`、`--config-json`、`--config`，按 argv 顺序保存。
     pub config_assignments: Vec<CliConfigInput>,
@@ -308,6 +328,8 @@ pub struct Args {
     pub serve_addr: Option<String>,
     /// `--serve-token <token>`：覆盖自动生成的 bearer token。
     pub serve_token: Option<String>,
+    /// Opt-in control capabilities for the daemon.
+    pub serve_control: bool,
     /// 位置参数（消息）。
     pub messages: Vec<String>,
     /// `@file` 参数（已去掉 `@`）。
@@ -431,8 +453,47 @@ fn option_value<'a>(
     })
 }
 
+fn parse_api_key_flag(args: &[String], index: &mut usize, result: &mut Args) -> bool {
+    let arg = &args[*index];
+    let (option, inline) = arg
+        .split_once('=')
+        .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+    match option {
+        "--api-key" => match option_value(inline, args, index) {
+            Some(value) => result.api_key = Some(value.to_owned().into()),
+            None => push_error(result, "--api-key requires a value"),
+        },
+        "--api-key-stdin" if inline.is_none() => result.api_key_stdin = true,
+        "--api-key-stdin" => push_error(result, "--api-key-stdin does not take a value"),
+        _ => return false,
+    }
+    true
+}
+
+fn validate_api_key_flags(result: &mut Args) {
+    if !result.api_key_stdin {
+        return;
+    }
+    if result.api_key.is_some() {
+        push_error(result, "--api-key-stdin cannot be combined with --api-key");
+    }
+    if matches!(result.mode, Some(Mode::Rpc | Mode::Acp))
+        || result.input_format == Some(InputFormat::StreamJson)
+        || result
+            .config_assignments
+            .iter()
+            .any(CliConfigInput::reads_stdin)
+    {
+        push_error(
+            result,
+            "--api-key-stdin cannot share stdin with RPC, ACP, stream-json or --settings -",
+        );
+    }
+}
+
 fn validate_headless_combinations(result: &mut Args) {
     let rpc = result.mode == Some(Mode::Rpc);
+    let acp = result.mode == Some(Mode::Acp);
     let output = result.effective_output_format();
     let stream_input = result.input_format == Some(InputFormat::StreamJson);
 
@@ -472,6 +533,21 @@ fn validate_headless_combinations(result: &mut Args) {
         (
             stream_input && (!result.messages.is_empty() || !result.file_args.is_empty()),
             "--input-format=stream-json cannot be combined with positional prompt arguments.",
+        ),
+        (
+            acp && (result.output_format.is_some()
+                || result.input_format.is_some()
+                || result.output_last_message.is_some()
+                || result.permission_prompt_tool.is_some()
+                || result.json_schema.is_some()
+                || result.serve
+                || !result.messages.is_empty()
+                || !result.file_args.is_empty()),
+            "--mode acp uses ACP for input, output, permissions, and prompts.",
+        ),
+        (
+            !result.serve && result.serve_control,
+            "--serve-control requires --serve.",
         ),
     ] {
         if invalid {
@@ -595,12 +671,10 @@ fn split_list(value: &str) -> Vec<String> {
 /// - `--mode` / `--use-theme` / `--tui-mode` 是“缺值即 error 且不消费下一项”的
 ///   选项；`--mode` 的下一项即使以 `-` 开头也不会被当作值消费。
 /// - 无头选项支持 `--flag=value`；分离取值时，缺值不会消费后续以 `-` 开头的选项。
-/// - `--name` / `-n` 没有这种保护：只要还有下一项就消费，哪怕它是 `--foo`
-///   （`audit_name_consumes_a_leading_dash_value`）。
+/// - `--name` / `-n` 只要还有下一项就消费，哪怕它是 `--foo`。
 /// - `--print` 只把“不以 `@` 开头且（不以 `-` 开头或以 `---` 开头）”的下一项当
 ///   消息，因此 `-p "---\ntitle: ..."` 这类 YAML frontmatter 不会被当成选项。
-/// - `--list-models` 的可选搜索值必须不以 `-`/`@` 开头，否则退化为
-///   [`ListModelsArg::True`]。
+/// - `--list-models` 的可选搜索值不能以 `-`/`@` 开头，否则取 [`ListModelsArg::True`]。
 /// - `--permission-mode` / `--allow` / `--deny` / `--ask` / `--add-dir` / `--sandbox` /
 ///   `--sandbox-backend` 的取值不能以 `-` 开头（`--flag=value` 形式除外）：缺值或后面
 ///   紧跟另一个选项时记 error 诊断，且不消费该选项，后面的 flag 继续按正常流程解析。
@@ -609,7 +683,6 @@ fn split_list(value: &str) -> Vec<String> {
 pub fn parse_args(args: &[String]) -> Args {
     let mut result = Args::default();
     let mut used_plan_alias = false;
-
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -653,23 +726,16 @@ pub fn parse_args(args: &[String]) -> Args {
             }
         } else if arg == "--version" || arg == "-v" {
             result.version = true;
-        } else if arg == "--mode" {
-            let mode = args.get(i + 1);
-            match mode {
-                None => push_error(&mut result, "--mode requires text, json, or rpc"),
-                Some(mode) if mode.starts_with('-') => {
-                    push_error(&mut result, "--mode requires text, json, or rpc");
-                }
-                Some(mode) => {
-                    i += 1;
-                    match Mode::parse(mode) {
-                        Some(parsed) => result.mode = Some(parsed),
-                        None => push_error(
-                            &mut result,
-                            format!("Invalid mode \"{mode}\". Valid values: text, json, rpc"),
-                        ),
-                    }
-                }
+        } else if arg == "--mode" || arg.starts_with("--mode=") {
+            match option_value(arg.strip_prefix("--mode="), args, &mut i) {
+                None => push_error(&mut result, "--mode requires text, json, rpc, or acp"),
+                Some(mode) => match Mode::parse(mode) {
+                    Some(parsed) => result.mode = Some(parsed),
+                    None => push_error(
+                        &mut result,
+                        format!("Invalid mode \"{mode}\". Valid values: text, json, rpc, acp"),
+                    ),
+                },
             }
         } else if arg == "--continue" || arg == "-c" {
             result.r#continue = true;
@@ -696,9 +762,7 @@ pub fn parse_args(args: &[String]) -> Args {
                     push_error(&mut result, "--fallback-model requires a value");
                 }
             }
-        } else if arg == "--api-key" && i + 1 < args.len() {
-            i += 1;
-            result.api_key = Some(args[i].clone());
+        } else if parse_api_key_flag(args, &mut i, &mut result) {
         } else if arg == "--system-prompt" && i + 1 < args.len() {
             i += 1;
             result.system_prompt = Some(args[i].clone());
@@ -715,8 +779,9 @@ pub fn parse_args(args: &[String]) -> Args {
             } else {
                 push_error(&mut result, "--name requires a value");
             }
-        } else if arg == "--no-session" {
+        } else if matches!(arg, "--no-session" | "--ephemeral") {
             result.no_session = true;
+            result.ephemeral |= arg == "--ephemeral";
         } else if arg == "--memory" {
             result.memory = Some(true);
         } else if arg == "--no-memory" {
@@ -957,6 +1022,8 @@ pub fn parse_args(args: &[String]) -> Args {
             }
         } else if arg == "--serve" {
             result.serve = true;
+        } else if arg == "--serve-control" {
+            result.serve_control = true;
         } else if arg == "--serve-addr" && i + 1 < args.len() {
             i += 1;
             result.serve_addr = Some(args[i].clone());
@@ -973,6 +1040,7 @@ pub fn parse_args(args: &[String]) -> Args {
             result.offline = true;
         } else if let Some(file) = arg.strip_prefix('@') {
             result.file_args.push(file.to_string());
+        } else if remote::parse_flag(arg, args, &mut i, &mut result) {
         } else if arg.starts_with("--") || arg == "-o" || arg.starts_with("-o=") {
             let (flag, inline_value) = arg
                 .split_once('=')
@@ -1176,385 +1244,9 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     }
 
+    validate_api_key_flags(&mut result);
     validate_headless_combinations(&mut result);
     result
-}
-
-// ---------------------------------------------------------------------------
-// help
-// ---------------------------------------------------------------------------
-
-/// 按 UTF-16 码元长度补空格（JS `String.prototype.padEnd`）。
-///
-/// 必须按 UTF-16 而不是 Rust 的 `char` 计数：JS 的 `String.length` 统计 UTF-16 码元，
-/// 一个 emoji 计 2，CJK 字符计 1；否则含非 BMP 字符的帮助/模型表格会和 TS 的列宽不一致。
-/// 长度已达到 `width` 时原样返回（不截断）。`pad_end_utf16` 同时供本文件的帮助文本与
-/// `cli/list_models` 的表格对齐使用。
-pub(crate) fn pad_end_utf16(text: &str, width: usize) -> String {
-    let length = text.encode_utf16().count();
-    if length >= width {
-        return text.to_string();
-    }
-    let mut padded = text.to_string();
-    padded.push_str(&" ".repeat(width - length));
-    padded
-}
-
-/// 帮助文本主体（`${...}` 由调用方替换；`{resource}` 等业务花括号保持原样）。
-const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assistant with read, bash, edit, write tools
-
-{bold_open}Usage:{bold_close}
-  {app} [options] [--] [@files...] [messages...]
-
-{bold_open}Commands:{bold_close}
-  {app} install <source> [-l]     Install extension source and add to settings
-  {app} remove <source> [-l]      Remove extension source from settings
-  {app} uninstall <source> [-l]   Alias for remove
-  {app} update [source|self|kiana]   Update kiana, extensions, or model catalogs
-  {app} list                      List installed extensions from settings
-  {app} packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
-  {app} config [-l]               Deprecated alias for packages
-  {app} doctor                    Run read-only environment diagnostics
-  {app} work                      Inspect, check, or audit durable work
-  {app} worktree                  Manage project worktrees
-  {app} auth <command>            Print credentials or check provider readiness
-  {app} mcp <command>             Manage MCP servers
-  {app} memory <command>          Show, edit, and rebuild persistent memory
-  {app} sessions <command>        List, diagnose, repair, or purge sessions
-  {app} stats                     Show session activity and usage statistics
-  {app} protocol migrate          Migrate or roll back host event logs
-  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol/work/worktree
-
-{bold_open}Options:{bold_close}
-  --provider <name>              Provider to search for --model (requires --model)
-  --model <pattern>              Model pattern or ID (supports "provider/id" and optional ":<thinking>")
-  --fallback-model <provider/model>
-                                 Override fallbackModels for this run (repeatable, in priority order)
-  --api-key <key>                API key (defaults to env vars)
-  --system-prompt <text>         System prompt (default: coding assistant prompt)
-  --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
-  --mode <mode>                  Output mode: text (default), json, or rpc
-  --print, -p                    Non-interactive mode: process prompt and exit
-  --output-format <format>       Set headless output to text (default), json, or stream-json
-  --input-format <format>        Set headless input to text (default) or stream-json
-                                 Stream-json input requires stream-json output
-  --json-schema <schema|file>    Validate structured output with inline JSON, @path, or a file
-                                 Requires json or stream-json output
-  --permission-prompt-tool <tool>
-                                 Handle permission prompts with stdio or mcp__<server>__<tool>
-                                 Stdio requires stream-json input
-  -o, --output-last-message <file>
-                                 Write the last assistant message to a file on success
-  --max-turns <n>                Limit assistant turns (default: unlimited)
-  --max-tokens <n>               Limit cumulative tokens (default: unlimited)
-  --max-cost-usd <usd>           Limit cumulative cost in USD (default: unlimited)
-  --max-wall-clock-ms <ms>       Limit elapsed time in milliseconds (default: unlimited)
-  --no-loop-guard                Disable loop detection (default: enabled)
-  --loop-guard-stop              Stop on first detection (default: warn before stopping)
-                                 Budgets and loop guard use CLI > session > settings.
-  --continue, -c                 Continue previous session
-  --resume, -r                   Select a session to resume
-  --worktree[=<name>]            Start in a managed Git worktree
-  --session <path|id>            Use specific session file or partial UUID
-  --session-id <id>              Use exact project session ID, creating it if missing
-  --fork <path|id>               Fork specific session file or partial UUID into a new session
-  --session-dir <dir>            Directory for session storage and lookup
-  --no-session                   Don't save session (ephemeral)
-  --memory                       Enable memory for this session
-  --no-memory                    Disable memory for this session
-  --settings <file-or-json>      Load settings from a file, inline JSON, or stdin (-)
-  --config <key=value>           Override a setting by dotted path (use := for a literal string)
-  --config-json <json>           Override settings with a JSON object
-  --profile <name>               Select a named settings profile
-  --no-config                    Skip user, project, and local settings
-  --name, -n <name>              Set session display name
-  --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
-                                 Supports globs (anthropic/*, *sonnet*) and fuzzy matching
-  --no-tools, -nt                Disable all tools by default (built-in and extension)
-  --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
-  --tools, -t <tools>            Comma-separated allowlist of tool names or patterns (*) to enable
-                                 Keeps MCP tools unless an entry starts with mcp__
-                                 Only +name/-name entries add to or remove from the defaults
-  --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
-                                 Applies to all tools, MCP tools included
-  --agents <json|@file>          Define subagent profiles via inline JSON or @file
-  --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
-  --plan                         Start the session in plan mode (advisory in headless sessions)
-  --planning <mode>              Plan mode: off, advisory, approval, or strict
-  --plans-dir <dir>               Override the directory for plan files
-  --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
-  --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
-  --ask <rule>                   Require approval for a tool/command/path rule (can be used multiple times)
-  --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
-  --add-dir <dir>                Add a writable workspace root (can be used multiple times)
-  --sandbox <mode>               Sandbox mode: auto, read-only, workspace-write, or danger-full-access
-  --sandbox-backend <backend>    Sandbox backend: auto, bubblewrap, landlock, seatbelt, or none
-  --no-sandbox                   Request no OS sandboxing (danger-full-access, none)
-  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
-  --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
-  --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)
-  --no-mcp                       Disable built-in MCP support: no servers connect and no MCP tools
-  --skill <path>                 Load a skill file or directory (can be used multiple times)
-  --no-skills, -ns               Disable skills discovery and loading
-  --prompt-template <path>       Load a prompt template file or directory (can be used multiple times)
-  --no-prompt-templates, -np     Disable prompt template discovery and loading
-  --theme <path>                 Load a theme file or directory (can be used multiple times)
-  --use-theme <name[/name]>      Set the initial interactive theme for this run
-  --no-themes                    Disable theme discovery and loading
-  --no-context-files, -nc        Disable AGENTS.md and CLAUDE.md discovery and loading
-  --export <file> [output]       Export session file to HTML and exit
-  --list-models [search]         List available models (with optional fuzzy search)
-  --verbose                      Force verbose startup (overrides quietStartup setting)
-  --tui-mode <mode>              TUI mode: fullscreen (default) or regular
-  --serve                        Run the daemon event service (SSE/WebSocket/REST) and exit on SIGINT
-  --serve-addr <host:port>       Daemon listen address (default 127.0.0.1:0)
-  --serve-token <token>          Override the auto-generated daemon bearer token
-  --approve, -a                  Trust project-local files for this run
-  --no-approve, -na              Ignore project-local files for this run
-  --offline                      Disable startup network operations (same as KIANA_OFFLINE=1)
-  --                             End option parsing; treat remaining arguments as messages/files
-  --help, -h                     Show this help
-  --version, -v                  Show version number
-
-Extensions can register additional flags.{extension_flags_text}
-
-{bold_open}Examples:{bold_close}
-  # Print a provider API key for an external client
-  {app} auth print-api-key --provider openai
-
-  # Print an OAuth bearer token for an external client (refreshes if expired)
-  {app} auth print-bearer-token --provider openai-codex
-
-  # Interactive mode
-  {app}
-
-  # Interactive mode with initial prompt
-  {app} "List all .ts files in src/"
-
-  # Include files in initial message
-  {app} @prompt.md @image.png "What color is the sky?"
-
-  # Non-interactive mode (process and exit)
-  {app} -p "List all .ts files in src/"
-
-  # Prompt beginning with a dash
-  {app} -p -- "- Summarize these points"
-
-  # Multiple messages (interactive)
-  {app} "Read package.json" "What dependencies do we have?"
-
-  # Continue previous session
-  {app} --continue "What did we discuss?"
-
-  # Start a named session
-  {app} --name "Refactor auth module"
-
-  # Use different model
-  {app} --provider openai --model gpt-4o-mini "Help me refactor this code"
-
-  # Use model with provider prefix (no --provider needed)
-  {app} --model openai/gpt-4o "Help me refactor this code"
-
-  # Use model with thinking level shorthand
-  {app} --model sonnet:high "Solve this complex problem"
-
-  # Limit model cycling to specific models
-  {app} --models claude-sonnet,claude-haiku,gpt-4o
-
-  # Limit to a specific provider with glob pattern
-  {app} --models "github-copilot/*"
-
-  # Cycle models with fixed thinking levels
-  {app} --models sonnet:high,haiku:low
-
-  # Start with a specific thinking level
-  {app} --thinking high "Solve this complex problem"
-
-  # Read-only mode (no file modifications possible)
-  {app} --tools read,grep,find,ls -p "Review the code in src/"
-
-  # Add codemode to the default tools
-  {app} --tools +codemode
-
-  # Codemode with only the tools of one MCP server
-  {app} --tools read,bash,codemode,'mcp__radius__*'
-
-  # Disable one tool while keeping the rest available
-  {app} --exclude-tools ask_question
-
-  # Export a session file to HTML
-  {app} --export ~/{config_dir}/agent/sessions/--path--/session.jsonl
-  {app} --export session.jsonl output.html
-
-{bold_open}Environment Variables:{bold_close}
-  ANTHROPIC_AUTH_TOKEN             - Anthropic bearer auth token
-  ANTHROPIC_API_KEY                - Anthropic Claude API key
-  ANTHROPIC_OAUTH_TOKEN            - Anthropic OAuth token (alternative to API key)
-  ANT_LING_API_KEY                 - Ant Ling API key
-  OPENAI_API_KEY                   - OpenAI GPT API key
-  AZURE_OPENAI_API_KEY             - Azure OpenAI API key
-  AZURE_OPENAI_BASE_URL            - Azure OpenAI/Cognitive Services base URL (e.g. https://{resource}.openai.azure.com)
-  AZURE_OPENAI_RESOURCE_NAME       - Azure OpenAI resource name (alternative to base URL)
-  AZURE_OPENAI_API_VERSION         - Azure OpenAI API version (default: v1)
-  AZURE_OPENAI_DEPLOYMENT_NAME_MAP - Azure OpenAI model=deployment map (comma-separated)
-  DEEPSEEK_API_KEY                 - DeepSeek API key
-  NVIDIA_API_KEY                   - NVIDIA NIM API key
-  GEMINI_API_KEY                   - Google Gemini API key
-  GROQ_API_KEY                     - Groq API key
-  CEREBRAS_API_KEY                 - Cerebras API key
-  XAI_API_KEY                      - xAI Grok API key
-  FIREWORKS_API_KEY                - Fireworks API key
-  TOGETHER_API_KEY                 - Together AI API key
-  BASETEN_API_KEY                  - Baseten API key
-  OPENROUTER_API_KEY               - OpenRouter API key
-  AI_GATEWAY_API_KEY               - Vercel AI Gateway API key
-  ZAI_API_KEY                      - ZAI Coding Plan API key (Global)
-  ZAI_CODING_CN_API_KEY            - ZAI Coding Plan API key (China)
-  MISTRAL_API_KEY                  - Mistral API key
-  MINIMAX_API_KEY                  - MiniMax API key
-  MOONSHOT_API_KEY                 - Moonshot AI API key
-  OPENCODE_API_KEY                 - OpenCode Zen/OpenCode Go API key
-  KIMI_API_KEY                     - Kimi For Coding API key
-  META_API_KEY                     - Meta Model API key
-  CLOUDFLARE_API_KEY               - Cloudflare API token (Workers AI and AI Gateway)
-  CLOUDFLARE_ACCOUNT_ID            - Cloudflare account id (required for both)
-  CLOUDFLARE_GATEWAY_ID            - Cloudflare AI Gateway slug (required for AI Gateway)
-  QWEN_TOKEN_PLAN_API_KEY          - Qwen Token Plan API key (international region)
-  QWEN_TOKEN_PLAN_CN_API_KEY       - Qwen Token Plan API key (China region)
-  XIAOMI_API_KEY                   - Xiaomi MiMo API key (api.xiaomimimo.com billing)
-  XIAOMI_TOKEN_PLAN_CN_API_KEY     - Xiaomi MiMo Token Plan API key (China region)
-  XIAOMI_TOKEN_PLAN_AMS_API_KEY    - Xiaomi MiMo Token Plan API key (Amsterdam region)
-  XIAOMI_TOKEN_PLAN_SGP_API_KEY    - Xiaomi MiMo Token Plan API key (Singapore region)
-  AWS_PROFILE                      - AWS profile for Amazon Bedrock
-  AWS_ACCESS_KEY_ID                - AWS access key for Amazon Bedrock
-  AWS_SECRET_ACCESS_KEY            - AWS secret key for Amazon Bedrock
-  AWS_BEARER_TOKEN_BEDROCK         - Bedrock API key (bearer token)
-  AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)
-  {env_agent_dir} - Config directory (default: ~/{config_dir}/agent)
-  {env_session_dir} - Session storage directory (overridden by --session-dir)
-  KIANA_API_BASE_URL                  - Base URL for Kiana-hosted services (no default; related network features are unavailable when unset)
-  KIANA_INSTALLER_API_BASE            - Managed update release API (default: KIANA_API_BASE_URL + /api/installer/releases)
-  KIANA_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
-  KIANA_OFFLINE                       - Disable startup network operations when set to 1/true/yes
-  KIANA_IDE                           - Disable IDE auto-connect when set to 0/false/no/off
-  KIANA_IDE_DIR                       - Override the IDE lockfile directory
-  KIANA_SANDBOX                       - Legacy sandbox backend (deprecated: use sandbox.* in settings)
-  KIANA_SANDBOX_POLICY                - Legacy sandbox policy (deprecated: use sandbox.* in settings)
-  KIANA_BWRAP                         - Legacy bubblewrap executable path (deprecated: use sandbox.* in settings)
-  KIANA_PLANNING                      - Disable planning (0) or default to approval (1)
-  KIANA_PLANNING_MODE                 - Plan mode override (CLI flags take precedence)
-  KIANA_PLANS_DIR                     - Plan directory override (CLI flags take precedence)
-  KIANA_TELEMETRY                     - Override install telemetry when set to 1/true/yes or 0/false/no
-  KIANA_SHARE_VIEWER_URL              - Base URL for /share viewer links (default: KIANA_API_BASE_URL + /session/)
-
-{bold_open}Built-in Tool Names:{bold_close}
-  read       - Read file contents
-  bash       - Execute bash commands
-  powershell - Execute PowerShell commands on Windows
-  edit       - Edit files with find/replace
-  write      - Write files (creates/overwrites)
-  grep       - Search file contents (read-only, off by default)
-  find       - Find files by glob pattern (read-only, off by default)
-  ls         - List directory contents (read-only, off by default)
-"##;
-
-/// 构造扩展段文本（`extensionFlags && extensionFlags.length > 0` 时非空）。
-///
-/// 每行：两个空格 + `--<name>`（`FlagType::String` 追加 ` <value>`），按 UTF-16 长度补到
-/// 30 列，再接描述；描述缺省为 `Registered by <extension_path>`。返回串自带前导与末尾
-/// 换行（`\n<title>\n<lines>\n`），插入 `HELP_TEMPLATE` 后正好与前后段落隔开。
-/// `None` 与空切片都返回空串（`tests/args.rs` 断言两者输出完全相同）。
-fn extension_flags_text(extension_flags: Option<&[ExtensionFlag]>, style: Style) -> String {
-    let lines: Vec<String> = extension_flags
-        .into_iter()
-        .flatten()
-        .filter(|flag| flag.name != "plan")
-        .map(|flag| {
-            let value = if flag.r#type == FlagType::String {
-                " <value>"
-            } else {
-                ""
-            };
-            let description = flag
-                .description
-                .clone()
-                .unwrap_or_else(|| format!("Registered by {}", flag.extension_path));
-            format!(
-                "{}{}",
-                pad_end_utf16(&format!("  --{}{}", flag.name, value), 30),
-                description
-            )
-        })
-        .collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    format!(
-        "\n{}\n{}\n",
-        style.bold("Extension CLI Flags:"),
-        lines.join("\n")
-    )
-}
-
-/// `printHelp(extensionFlags?)` 的纯文本版本；返回值包含 `console.log` 追加的最后一个换行。
-///
-/// 空切片与 `None` 输出完全相同（Audit §A.3）。
-pub fn help_text(extension_flags: Option<&[ExtensionFlag]>) -> String {
-    help_text_with_style(extension_flags, Style::detect())
-}
-
-/// 指定样式的 [`help_text`]（测试用 `Style::plain()` 消除 TTY 差异）。
-///
-/// 替换顺序固定：先 `{bold_open}`/`{bold_close}`，再 `{app}`/`{config_dir}`/环境变量名，
-/// 最后插入 `{extension_flags_text}`。扩展描述是最后注入的，所以描述文本里即使出现
-/// `{app}` 之类的字面量也不会被二次替换（与 TS 先做模板替换、再拼接扩展段的顺序一致）。
-/// 模板里的 `{resource}` 等业务花括号没有同名占位符，保持原样。
-pub fn help_text_with_style(extension_flags: Option<&[ExtensionFlag]>, style: Style) -> String {
-    let bold_open = if style.enabled() { "\u{1b}[1m" } else { "" };
-    let bold_close = if style.enabled() { "\u{1b}[22m" } else { "" };
-    let body = HELP_TEMPLATE
-        .replace("{bold_open}", bold_open)
-        .replace("{bold_close}", bold_close)
-        .replace("{app}", kiana_core::config::APP_NAME)
-        .replace("{config_dir}", kiana_core::config::CONFIG_DIR_NAME)
-        .replace(
-            "{env_agent_dir}",
-            &pad_end_utf16(kiana_core::config::ENV_AGENT_DIR, 35),
-        )
-        .replace(
-            "{env_session_dir}",
-            &pad_end_utf16(kiana_core::config::ENV_SESSION_DIR, 35),
-        )
-        .replace(
-            "{extension_flags_text}",
-            &extension_flags_text(extension_flags, style),
-        );
-    // console.log 在模板末尾追加一个换行（模板本身以换行结尾 → 最终是两个换行）。
-    format!("{body}\n")
-}
-
-/// `printHelp(extensionFlags?)`：经进程 [`Output`] 写出帮助（单次 `console.log`）。
-///
-/// 签名与 spec/ca-cli.md §A.3 冻结契约一致（`Option<&[ExtensionFlag]>`）；需要捕获输出
-/// 的调用方用 [`print_help_with_output`]。本函数内部固定使用 [`Output::process`]（真实
-/// stdout；被 `output_guard` 接管时写 stderr），不会使用调用方自己的 `Output` 句柄。
-pub fn print_help(extension_flags: Option<&[ExtensionFlag]>) {
-    print_help_with_output(extension_flags, &Output::process());
-}
-
-/// 指定 [`Output`] 的 [`print_help`]（测试/嵌入调用方使用）。
-pub fn print_help_with_output(extension_flags: Option<&[ExtensionFlag]>, output: &Output) {
-    print_help_with_style(extension_flags, Style::detect(), output);
-}
-
-/// 指定 [`Style`] 与 [`Output`] 的 [`print_help`]：测试可用 `Style::plain()` 消除进程
-/// 环境（TTY / `FORCE_COLOR`）对 golden 比较的影响。
-pub fn print_help_with_style(
-    extension_flags: Option<&[ExtensionFlag]>,
-    style: Style,
-    output: &Output,
-) {
-    output.write_stdout(&help_text_with_style(extension_flags, style));
 }
 
 #[cfg(test)]

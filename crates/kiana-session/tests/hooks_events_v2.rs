@@ -11,8 +11,8 @@ use kiana_ai::providers::faux::{
     faux_tool_call_with,
 };
 use kiana_ai::types::{Message, StopReason, ToolResultMessage, UserContentBlock};
-use kiana_hooks::{HookAuditOutcome, HookEvent};
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_policy::hooks::{HookAuditOutcome, HookEvent};
+use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_session::agent_session::{
     AgentSession, AgentSessionEvent, ExtensionBindings, PromptOptions,
 };

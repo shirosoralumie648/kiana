@@ -1,0 +1,34 @@
+use super::*;
+
+pub(super) fn read_registry(remote: bool) -> Arc<ReadStateRegistry> {
+    Arc::new(if remote {
+        ReadStateRegistry::new_remote()
+    } else {
+        ReadStateRegistry::new()
+    })
+}
+
+pub(super) fn startup_continuity(
+    settings_manager: &SettingsManager,
+    settings: &kiana_config::settings::schema::Settings,
+    continuity_options: Option<ContinuityOptions>,
+    continuity_disabled: bool,
+) -> Option<Arc<ContinuityRuntime>> {
+    let continuity_setting = settings.raw("continuity");
+    let mut continuity_options = match continuity_options {
+        Some(options) => Some(options.with_env_overrides()),
+        None if continuity_disabled => None,
+        None if continuity_setting.is_some() => {
+            ContinuityOptions::from_settings(continuity_setting.as_ref())
+                .map(ContinuityOptions::with_env_overrides)
+        }
+        None => ContinuityOptions::from_env(),
+    };
+    // 在创建连续性运行时前注入 settings 校验后的后台并发上限与输出保留期。
+    if let Some(options) = continuity_options.as_mut() {
+        let background = settings_manager.get_background_settings();
+        options.background_max_concurrency = Some(background.max_concurrency);
+        options.background_retention_ms = Some(background.retention_ms);
+    }
+    continuity_options.map(ContinuityRuntime::new)
+}

@@ -5,7 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "对应 ca-tools-compaction-export 的工具部分：8 个内置工具 + 截断 + bash 执行器。"
+description = "Kiana's built-in tools and local and remote execution environments"
+
+[features]
+default = ["tui"]
+tui = [
+    "dep:kiana-tui",
+    "kiana-ext-api/tui",
+]
 
 [dependencies]
 serde = { workspace = true }
@@ -15,13 +22,25 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 base64 = { workspace = true }
+dirs = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+notify = { workspace = true }
+ryu = { workspace = true }
+sha2 = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
 tempfile = { workspace = true }
 regex = { workspace = true }
 ignore = { workspace = true }
 unicode-normalization = { workspace = true }
 encoding_rs = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+tree-sitter-python = { workspace = true }
 # `fs.access` 用真正的 access(2)（Node/libuv 同一 syscall）；`std` 没有对应封装。
 libc = { workspace = true }
 kiana-ai = { workspace = true }
@@ -32,10 +51,11 @@ kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
 kiana-config = { workspace = true }
 kiana-session-core = { workspace = true }
-kiana-ext-api = { workspace = true }
-kiana-theme = { workspace = true }
-kiana-tui = { workspace = true }
-kiana-ui-kit = { workspace = true }
+kiana-ext-api = { workspace = true, default-features = false }
+kiana-tui = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 filetime = { workspace = true }

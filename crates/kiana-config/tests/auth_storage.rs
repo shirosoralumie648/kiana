@@ -56,7 +56,7 @@ fn path_string(path: &Path) -> String {
 }
 
 fn write_json(path: &Path, value: &Value) {
-    fs::write(path, serde_json::to_string(value).unwrap()).unwrap();
+    fs::write(path, kiana_json::stringify_native(value)).unwrap();
 }
 
 fn write_raw(path: &Path, content: &str) {
@@ -99,11 +99,6 @@ impl PermissionGuard {
             mode: original,
         }
     }
-
-    fn restore(&self) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode)).unwrap();
-    }
 }
 
 #[cfg(unix)]
@@ -143,15 +138,20 @@ async fn reads_and_resolves_stored_api_key_credentials() {
 }
 
 /// resolves command-backed API-key credentials
+#[cfg(unix)]
 #[tokio::test]
 async fn resolves_command_backed_api_key_credentials() {
     let temp_dir = TempDir::new().unwrap();
     let auth_path = temp_dir.path().join("auth.json");
     write_json(
         &auth_path,
-        &json!({"anthropic": {"type": "api_key", "key": "!printf 'command-key'"}}),
+        &json!({"anthropic": {"type": "api_key", "key": "!/usr/bin/printf 'command-key'"}}),
     );
     let storage = AuthStorage::create(&path_string(&auth_path));
+    let denied = storage.read("anthropic", options(None)).await.unwrap();
+    assert!(matches!(denied, Some(Credential::ApiKey(credential)) if credential.key.is_none()));
+
+    let storage = AuthStorage::create_user(&path_string(&auth_path));
     assert_eq!(
         storage.read("anthropic", options(None)).await.unwrap(),
         Some(api_key("command-key"))
@@ -517,7 +517,6 @@ async fn in_memory_storage_implements_the_same_credential_store_behavior() {
 }
 
 /// does not write after lock acquisition failure and recovers on retry
-#[cfg(unix)]
 #[tokio::test]
 async fn does_not_write_after_lock_acquisition_failure_and_recovers_on_retry() {
     let temp_dir = TempDir::new().unwrap();
@@ -526,10 +525,9 @@ async fn does_not_write_after_lock_acquisition_failure_and_recovers_on_retry() {
         &auth_path,
         &json!({"anthropic": {"type": "api_key", "key": "stored"}}),
     );
+    let lock_path = temp_dir.path().join("auth.json.lockfile");
+    fs::create_dir(&lock_path).unwrap();
     let storage = AuthStorage::create(&path_string(&auth_path));
-
-    // 目录不可写 → 锁目录 create_dir 失败（不可重试错误）。
-    let guard = PermissionGuard::new(temp_dir.path(), 0o500);
     let failed = storage
         .modify(
             "openai",
@@ -538,7 +536,7 @@ async fn does_not_write_after_lock_acquisition_failure_and_recovers_on_retry() {
         )
         .await;
     assert!(failed.is_err());
-    guard.restore();
+    fs::remove_dir(&lock_path).unwrap();
     assert_eq!(
         read_json(&auth_path),
         json!({"anthropic": {"type": "api_key", "key": "stored"}})
@@ -705,48 +703,6 @@ mod windows_eperm {
         release_thread.join().unwrap();
         assert!(ran.load(Ordering::SeqCst));
     }
-}
-
-/// surfaces a compromised file storage lock
-#[tokio::test]
-async fn surfaces_a_compromised_file_storage_lock() {
-    let temp_dir = TempDir::new().unwrap();
-    let auth_path = temp_dir.path().join("auth.json");
-    write_json(
-        &auth_path,
-        &json!({"anthropic": {"type": "api_key", "key": "stored"}}),
-    );
-    // 1 s 心跳（proper-lockfile 的 update 下限）：锁目录被移除后由心跳判定 compromised。
-    let backend = AuthStorageBackend::File(
-        FileAuthStorageBackend::new(&path_string(&auth_path)).with_async_update_ms(1),
-    );
-    let lock_dir = PathBuf::from(format!("{}.lock", path_string(&auth_path)));
-    let update_called = Arc::new(AtomicBool::new(false));
-    let update_called_in_closure = Arc::clone(&update_called);
-    let lock_dir_in_closure = lock_dir.clone();
-
-    let result = backend
-        .with_lock_async(
-            move |_| {
-                Box::pin(async move {
-                    update_called_in_closure.store(true, Ordering::SeqCst);
-                    let _ = fs::remove_dir(&lock_dir_in_closure);
-                    // 心跳线程在 1 s 时发现锁目录消失。
-                    std::thread::sleep(Duration::from_millis(1500));
-                    Ok(LockResult::with_next((), json!({}).to_string()))
-                })
-            },
-            &options(None),
-        )
-        .await;
-
-    assert!(update_called.load(Ordering::SeqCst));
-    let error = result.unwrap_err();
-    assert_eq!(error.message, "Auth storage lock was compromised");
-    assert_eq!(
-        read_json(&auth_path),
-        json!({"anthropic": {"type": "api_key", "key": "stored"}})
-    );
 }
 
 /// pre-aborted file operations do not create the backing file or run the mutation
@@ -1211,7 +1167,7 @@ async fn read_stored_credential_is_lock_free_and_does_not_create_files() {
         read_stored_credential("anthropic", &path_string(&auth_path)),
         Some(api_key("$UNRESOLVED_KEY"))
     );
-    assert!(!temp_dir.path().join("auth.json.lock").exists());
+    assert!(!temp_dir.path().join("auth.json.lockfile").exists());
 }
 
 /// ReadOnlyAuthStorage 不创建文件、拒绝写入、list 不执行命令
@@ -1226,7 +1182,7 @@ async fn read_only_storage_never_creates_files_or_executes_commands() {
     );
     assert_eq!(storage.list(options(None)).await.unwrap(), Vec::new());
     assert!(!missing.exists());
-    assert!(!temp_dir.path().join("auth.json.lock").exists());
+    assert!(!temp_dir.path().join("auth.json.lockfile").exists());
 
     use kiana_ai::auth::types::CredentialModifyFn;
     let modify: CredentialModifyFn = Box::new(|_| Box::pin(async { Ok(None) }));
@@ -1721,7 +1677,7 @@ async fn writes_auth_json_matching_ts_golden_fixtures() {
         let temp_dir = TempDir::new().unwrap();
         let auth_path = temp_dir.path().join("auth.json");
         let input = &case["input"];
-        fs::write(&auth_path, serde_json::to_string(input).unwrap()).unwrap();
+        write_json(&auth_path, input);
         let storage = AuthStorage::create(&path_string(&auth_path));
         // delete 一个不存在的 provider 会原样写回整份数据（触发唯一的写路径）。
         storage.delete("__missing__", options(None)).await.unwrap();

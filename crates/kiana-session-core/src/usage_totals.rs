@@ -30,7 +30,7 @@
 //! - `kiana-session`：`getSessionStats`（[`crate::usage_totals::add_usage_to_totals`]）与
 //!   嵌套调用用量合并（[`crate::usage_totals::combine_usage`]，见 `crate::nested_tool_calls`）。
 //! - `kiana-interactive`：footer 的实时累计与 `/session` 的成本表。
-//! - `kiana-compaction` 与 codemode 扩展：多次调用的 usage 合并。
+//! - [`crate::compaction`] 与 codemode 扩展：多次调用的 usage 合并。
 //!
 //! # 数值约定
 //!

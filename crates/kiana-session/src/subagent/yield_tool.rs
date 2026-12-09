@@ -206,7 +206,7 @@ impl YieldAssembler {
     ///   时按 label map 解释）。
     ///
     /// 契约本身声明了 `label`/`labels` 输出字段时，这两个键不当作信封标记，直接
-    /// 按 label map 解释（见 [`contract_declares_label`]）。
+    /// 按 label map 解释（见 `contract_declares_label`）。
     pub fn submit(&mut self, payload: &JsonValue) -> Result<YieldOutcome, YieldError> {
         // 即便 payload 畸形或校验失败，也算“模型尝试过 yield”：runner 的最终
         // `finish()` 不能把它当成“从未提交”而静默回退。

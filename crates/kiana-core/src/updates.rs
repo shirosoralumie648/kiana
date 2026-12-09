@@ -55,9 +55,15 @@ pub fn should_skip_version_check(
 ) -> Option<VersionCheckSkipReason> {
     use VersionCheckSkipReason::*;
 
-    if policy.offline || policy.offline_env.is_some_and(|value| !value.is_empty()) {
+    if policy.offline
+        || policy.offline_env.is_some_and(|value| {
+            crate::config::parse_os_bool("KIANA_OFFLINE", value).unwrap_or(false)
+        })
+    {
         Some(Offline)
-    } else if policy.skip_env.is_some_and(is_truthy_setting) {
+    } else if policy.skip_env.is_some_and(|value| {
+        crate::config::parse_named_bool_str("KIANA_SKIP_VERSION_CHECK", value).unwrap_or(false)
+    }) {
         Some(EnvDisabled)
     } else if policy.is_source_build {
         Some(SourceBuild)
@@ -68,13 +74,6 @@ pub fn should_skip_version_check(
     } else {
         None
     }
-}
-
-fn is_truthy_setting(value: &str) -> bool {
-    let value = kiana_json::js_trim(value);
-    ["1", "true", "yes", "on"]
-        .iter()
-        .any(|truthy| value.eq_ignore_ascii_case(truthy))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -155,7 +154,13 @@ pub async fn check_version<F>(
 where
     F: Future<Output = Result<Option<LatestKianaRelease>, FetchError>>,
 {
-    if should_skip_version_check(policy).is_some() {
+    if let Some(reason) = should_skip_version_check(policy) {
+        if reason == VersionCheckSkipReason::Offline {
+            tracing::debug!(
+                "{}",
+                crate::config::format_offline_blocked_message("automatic version check")
+            );
+        }
         return Ok(None);
     }
     if let Ok(Some(cache)) = VersionCache::load(agent_dir)
@@ -227,7 +232,7 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 pub(crate) fn is_source_build() -> bool {
-    std::env::var("KIANA_SOURCE_BUILD").is_ok_and(|value| is_truthy_setting(&value))
+    crate::config::parse_env_bool("KIANA_SOURCE_BUILD").unwrap_or(false)
         // Cargo puts its fingerprint directory beside the executable in the build profile.
         || std::env::current_exe()
             .ok()

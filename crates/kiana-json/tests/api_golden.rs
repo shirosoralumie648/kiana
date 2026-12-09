@@ -201,9 +201,17 @@ fn parse_streaming_golden() {
             failures.push(format!("{input:?}: fixture records an unexpected throw"));
             continue;
         }
-        let (value, _complete) = parse_streaming(input);
+        let (value, complete) = parse_streaming(input);
         let got = stringify(&value);
         let want = ts["value"].as_str().expect("value");
+        let want = if input == "12." {
+            // KJ-01：截去未完成的小数后缀，仍然以部分值返回。
+            assert_eq!(want, "{}");
+            assert!(!complete);
+            "12"
+        } else {
+            want
+        };
         if got != want && !lone {
             failures.push(format!("{input:?}: got {got}, want {want}"));
         }
@@ -302,6 +310,13 @@ fn partial_allow_masks_golden() {
                 }
                 let got = stringify(&value);
                 let want = case["value"].as_str().expect("value");
+                let want = if input == "[123., 4" && mask == allow::ALL {
+                    // KJ-01：启用 NUM 时恢复当前 token，随后继续读取数组。
+                    assert_eq!(want, "[]");
+                    "[123,4]"
+                } else {
+                    want
+                };
                 if got != want {
                     failures.push(format!("{input:?} [{name}]: got {got}, want {want}"));
                 }

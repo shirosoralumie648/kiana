@@ -6,3 +6,5 @@
 pub mod core;
 pub mod operations;
 pub mod review;
+
+const WORK_GUIDE: &str = "docs/guide/interactive-mode.md#work-工作台";

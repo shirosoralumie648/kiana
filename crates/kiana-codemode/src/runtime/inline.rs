@@ -1,99 +1,19 @@
-//! runtime/inline.ts：在调用线程上跑 VM（没有 worker 线程的运行时），也是
-//! `RemoteCodemodeSandbox` 的远端半边。
+//! Inline 和 remote 服务端使用相同的 QuickJS 启动器。
 //!
-//! TS 源：`packages/codemode/src/runtime/inline.ts`（126 行）。
-//!
-//! 问题：QuickJS 同步运行。脚本计算期间宿主的事件循环不跑，所以 deadline 定时器与 abort 信号
-//! 都不会触发；Workers 上连 `Date.now()` 都在同步执行期间冻结。例子：有 worker 线程时
-//! `while (true) {}` 会被宿主的 200 ms 定时器停住；在调用线程上那个定时器根本没有机会跑。
-//!
-//! 解法：中断预算。QuickJS 在脚本运行期间周期性轮询自己的中断处理器；本 launcher 把整个执行
-//! 期间的轮询次数累计起来，超过预算就中断脚本，执行以 `kind: "timeout"` 失败。deadline 与
-//! abort 信号仍然有效——只要脚本在等工具，那时事件循环是在跑的。
-//!
-//! 轮询速率取决于代码与机器。紧循环实测：Apple M 系列笔记本约 50,000 次/秒 CPU，Cloudflare
-//! Durable Objects 约 10,000 次/秒（2026 年 10 月）。默认 100,000 次允许约 2 到 10 秒的连续
-//! 计算；要明显低于平台自己的 CPU 上限——撞上那个上限是重置 Durable Object，而不是让一个
-//! 脚本失败。
-//!
-//! VM 报告 `done` 或 `crash` 之后结果已定，因此下一次轮询就中断 VM，而不是让它一直跑到宿主
-//! 来停。例子：脚本在输出上限达到后仍在 `for (;;)` 里打印，否则会跑到预算耗尽、被报成超时。
-//!
-//! 栈：VM 跑在调用方的栈上，比 worker 线程的栈小（Node 主线程约 1 MB），所以 QuickJS 的栈
-//! 护栏设为 [`INLINE_MAX_STACK_SIZE`]。Rust 侧这条约 1 MB 的「调用方栈」映射为
-//! `crate::wasm::inline_engine` 的 wasm 栈预算（`INLINE_WASM_STACK_SIZE`）：
-//! 解析器与 `JSON.stringify` 这类 C 递归在 600 / 6000 层处以 `RangeError: Maximum call stack
-//! size exceeded` 的 crash 结束，与 TS 在 Node 主线程上一致（见 `crate::wasm::CodemodeWasmModule`）。
-//!
-//! 重入：VM 回调跑在 QuickJS 内部。VM 的消息经**一个专门的转发任务**（`queueMicrotask` 的
-//! Rust 等价物）在 VM 返回之后交给宿主，因此宿主代码（工具调用、`finish()`、dispose）永远不
-//! 在 VM 回调里运行、也永不重入 VM（spec 附录 A.6 第 6 条）。与 `queueMicrotask` 一样，一轮
-//! 同步执行里产生的消息**成批**在 VM 让出之后才交付：脚本计算期间的输出不会中途到宿主。
-//!
-//! # Rust 映射
-//!
-//! - `queueMicrotask(() => …)` → 一个无界 [`tokio::sync::mpsc`] 通道 + 一个转发任务：VM 的
-//!   `post` 回调只入队（不阻塞、不调用宿主）；每次 VM 让出（`startVm` 返回或 `deliver`
-//!   返回）再入队一个 `Yield` 标记，转发任务处理到标记时把这一轮的消息按序交给 [`VmEvents`]。
-//!   转发任务在交付终态消息之后、或收到 `stop()` 的 `Shutdown` 之后退出——它因此不长期持有
-//!   `events`（见 `ForwardItem::Shutdown`；`events` 与 `Execution`、channel 之间否则成环）。
-//! - `startVm` 的 `shouldInterrupt` 闭包 → `Arc<dyn Fn() -> bool>`；两条取得控制权的路径
-//!   （QuickJS 的 `interruptHandler` 与 `drain()` 每 50 个 job 一次）共用同一个
-//!   [`AtomicU64`] 计数（spec §A.5.2）。
-//! - 「脚本计算期间宿主事件循环不跑」→ [`HostEventLoop`]：VM 执行（`startVm` 的初始段与每次
-//!   `deliver`）期间占住闸门，转发任务交完这一轮消息后放开；`execution.rs` 的 deadline 与
-//!   abort 监听等它放开才 `finish`（spec §A.5.2）。
-//! - `session.dispose()` 是同步的（`vm.rs` 的 `VmSession::dispose` 发 Stop 并 join VM 线程），
-//!   因此 `stop()` 里同步做完、返回一个立刻完成的 future；TS 的 `stop` 也是同步的
-//!   （`async` 只是为了类型）。
-//!
-//! # 已知偏差
-//!
-//! - TS 的 `wasm` 是 `CodemodeWasmModule | Promise<CodemodeWasmModule>`，`await` 失败给出
-//!   `Failed to load QuickJS: …`。Rust 的 [`CodemodeWasmModule`] 已经是编译好的模块，没有
-//!   「被拒的 Promise」这一态：加载失败发生在调用 `load_quickjs_wasm` 的时候，调用方在那里
-//!   拿到 `CodemodeWasmError`（文本相同、前缀由 launcher 的同类消费者 `host.rs` 加）。因此
-//!   [`inline_launcher`] 没有这条错误路径。
-//! - TS 的 `interruptBudget` 是任意 number；`vm.rs` 的冻结 API 是 `Option<u32>`（见
-//!   `StartVmOptions::interrupt_budget` 的文档），这里同样用 `u32`。
-//!
-//! # 一次执行的生命周期
-//!
-//! 1. [`inline_launcher`] 创建时先把 `wasm` 切到 inline 栈档（`with_inline_stack`，只克隆
-//!    已编译的 `Module`）；返回的 launcher 每次被调用时新建 `stopped`/`settled`/`exhausted`/
-//!    `polls` 四个标志、转发队列与两个回调（`should_interrupt`、`post`）。
-//! 2. 在调用 `start_vm` **之前**占住宿主闸门（`HostEventLoop::set_busy`）：VM 从创建到第一次
-//!    让出（或结束）都算「宿主线程被占住」。
-//! 3. `start_vm` 返回后，这一轮产生的消息已经全部入队；再入队一个 `Yield(token)`。
-//! 4. 启动转发任务消费队列：每遇到 `Yield`，把攒下的消息按序交给 [`VmEvents`]，然后
-//!    `set_idle(token)` 放开闸门；交付终态消息后退出。
-//! 5. 宿主之后的每条回复走 `InlineChannel::post`：占闸门 → `session.deliver`（同步跑脚本到
-//!    下一次让出）→ 入队 `Yield`。正常路径下 `post` 返回时脚本已经再次停下或结束；若 `stop()`
-//!    已经置位（或会话已被取走）则直接返回，不跑脚本。
-//! 6. `stop()` 置 `stopped`、`dispose` 会话、入队 `Shutdown`；转发任务丢弃排队项并退出，
-//!    从而释放它持有的 `events`。
-//!
-//! # 终态与错误
-//!
-//! - `start_vm` 失败 → launcher 返回 `Err(StartVmError::message())`（`Execution` 记成
-//!   `kind: "sandbox"`），并先放开闸门；这是本模块唯一的 launcher 级错误。
-//! - 终态是 `done`（`ok` 为 true 或 false）与 `crash`。`post` 只放行第一条终态消息，之后
-//!   的终态消息被丢弃——中断一个已结算 VM 造成的 crash 是噪声。
-//! - 预算耗尽：`should_interrupt` 置 `exhausted` 并返回 `true`，QuickJS 随后以 crash 结束
-//!   （脚本执行中为 `InternalError: interrupted`，drain 路径为 `Error: Execution interrupted`，
-//!   见 `tests/vm.rs` 的 `interrupt_during_script_crashes` / `interrupt_during_drain_crashes`）；
-//!   转发任务看到「`exhausted` + 终态」时不再透传该消息，而是用
-//!   `Execution exceeded its interrupt budget of N`（`kind: "timeout"`）结算。
-//! - `stop()` 之后的排队消息与 VM 消息都不再交付（转发任务在 `Yield` 处按 `stopped` 丢弃）。
+//! VM 在专用线程运行，启动和结果投递异步等待。每轮 VM 消息交付后才放开取消监听。
+//! 脚本 deadline 可在计算期间触发。
+//! QuickJS 的中断处理器和 promise job 批次共用确定性轮询预算；Wasmtime epoch
+//! 只读取宿主停止标志。脚本使用独立的 Inline wasm 栈档。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::runtime::execution::{
-    CodemodeSandboxBase, HostEventLoop, StartError, VmChannel, VmEvents, VmLauncher,
+    CodemodeSandboxBase, CodemodeToolCallLimits, HostEventLoop, StartError, VmChannel, VmEvents,
+    VmLauncher,
 };
 use crate::runtime::protocol::{HostToWorkerMessage, VmStartData, WorkerToHostMessage};
-use crate::runtime::vm::{StartVmOptions, VmSession, start_vm};
+use crate::runtime::vm::{StartVmOptions, VmSession, start_vm_with_ready};
 use crate::types::{
     BoxFuture, CodemodeError, CodemodeErrorKind, CodemodeExecuteOptions, CodemodeResult,
     CodemodeRun, CodemodeRunOptions, CodemodeSandboxBaseOptions, CodemodeTool,
@@ -136,7 +56,7 @@ pub struct InlineCodemodeSandboxOptions {
     pub wasm: CodemodeWasmModule,
     /// 一次执行在失败为 `kind: "timeout"` 之前可以用的中断轮询次数。
     ///
-    /// 这是「脚本不 await 工具地计算」时唯一的限制。默认 [`DEFAULT_INTERRUPT_BUDGET`]。
+    /// 默认 [`DEFAULT_INTERRUPT_BUDGET`]。
     pub interrupt_budget: Option<u32>,
 }
 
@@ -181,25 +101,28 @@ enum ForwardItem {
     Shutdown,
 }
 
-/// `inlineLauncher(wasm, interruptBudget)`：在调用线程上（`vm.rs` 的专用 VM 线程）跑 VM。
+/// `inlineLauncher(wasm, interruptBudget)`：在专用 VM 线程运行脚本。
 ///
 /// `interrupt_budget` 是每次执行的轮询次数上限（不是毫秒）：QuickJS 的 interrupt handler 与
 /// `drain()` 每 50 个 promise job 一次的轮询共用同一个计数，计数超过预算后下一次轮询中断脚本，
 /// 执行以 `kind: "timeout"` 结束。`0` 表示第一次轮询就中断。
 ///
-/// 返回的 launcher 可以多次调用：每次新建一个 VM 与一个转发任务。`wasm` 在创建 launcher 时
-/// 就切到 inline 栈档（只克隆已编译的 `Module`，不重新编译）。
+/// 返回的 launcher 可以多次调用：每次新建一个 VM 与一个转发任务。inline 栈档在首次需要时准备。
 ///
 /// TS: `inline.ts#inlineLauncher`。
 pub fn inline_launcher(wasm: CodemodeWasmModule, interrupt_budget: u32) -> VmLauncher {
-    // TS 的 inline/remote launcher 把 VM 跑在**调用线程**上（Node 主线程约 1 MB 原生栈），
-    // 所以深 C 递归比 worker 后端更早以 crash 结束。wasmtime 的栈预算随 Engine 走，这里切到
-    // inline 档的编译结果（见 `crate::wasm::CodemodeWasmModule`）。
-    let wasm = wasm.with_inline_stack();
     Arc::new(move |data: VmStartData, events: Arc<dyn VmEvents>| {
         let wasm = wasm.clone();
         Box::pin(async move {
+            events.preparing_sandbox();
+            let wasm = wasm
+                .with_inline_stack()
+                .await
+                .map_err(|error| format!("Failed to load QuickJS: {error}"))?;
             let stopped = Arc::new(AtomicBool::new(false));
+            let force_stop = events
+                .force_stop()
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let settled = Arc::new(AtomicBool::new(false));
             let exhausted = Arc::new(AtomicBool::new(false));
             let polls = Arc::new(AtomicU64::new(0));
@@ -236,6 +159,7 @@ pub fn inline_launcher(wasm: CodemodeWasmModule, interrupt_budget: u32) -> VmLau
             // `post`：VM 回调里**只**入队。宿主的处理在转发任务里，VM 回调返回之后才运行。
             let post = {
                 let settled = Arc::clone(&settled);
+                let force_stop = Arc::clone(&force_stop);
                 let sender = sender.clone();
                 Arc::new(move |message: WorkerToHostMessage| {
                     let terminal = is_terminal(&message);
@@ -245,22 +169,37 @@ pub fn inline_launcher(wasm: CodemodeWasmModule, interrupt_budget: u32) -> VmLau
                     }
                     if terminal {
                         settled.store(true, Ordering::SeqCst);
+                        force_stop.store(true, Ordering::SeqCst);
                     }
                     let _ = sender.send(ForwardItem::Message(message));
                 })
             };
 
-            // 初始段：VM 从创建跑到第一次让出（或结束）都在这段时间里同步完成，期间调用线程
-            // 被占住——闸门在启动 VM 之前就占上。
+            // 闸门保持本次执行的事件顺序，Tokio 在等待初始段时仍可调度其他任务。
             let token = host_event_loop.as_ref().map(|gate| gate.set_busy());
-            let session = match start_vm(StartVmOptions {
-                data,
-                wasm,
-                max_stack_size: Some(INLINE_MAX_STACK_SIZE),
-                interrupt_budget: Some(interrupt_budget),
-                post,
-                should_interrupt,
-            })
+            let ready_events = Arc::clone(&events);
+            let stream_calls = data.deterministic.is_none();
+            tokio::spawn(forward_messages(
+                receiver,
+                events,
+                Arc::clone(&stopped),
+                exhausted,
+                host_event_loop.clone(),
+                interrupt_budget,
+                stream_calls,
+            ));
+            let session = match start_vm_with_ready(
+                StartVmOptions {
+                    data,
+                    wasm,
+                    max_stack_size: Some(INLINE_MAX_STACK_SIZE),
+                    interrupt_budget: Some(interrupt_budget),
+                    post,
+                    should_interrupt,
+                    force_stop: Arc::clone(&force_stop),
+                },
+                Some(Arc::new(move || ready_events.script_ready())),
+            )
             .await
             {
                 Ok(session) => session,
@@ -275,142 +214,148 @@ pub fn inline_launcher(wasm: CodemodeWasmModule, interrupt_budget: u32) -> VmLau
             // 初始段结束：这一轮的消息已在队列里，转发任务处理到标记时会先交完它们再放开闸门。
             let _ = sender.send(ForwardItem::Yield(token));
 
-            // 转发任务：`queueMicrotask` 的等价物。VM 线程的消息按轮成批交给宿主；宿主
-            // （工具调用、`finish()`、dispose）因此在 VM 之外运行，永不重入 VM。
-            {
-                let events = Arc::clone(&events);
-                let stopped = Arc::clone(&stopped);
-                let exhausted = Arc::clone(&exhausted);
-                let host_event_loop = host_event_loop.clone();
-                let mut receiver = receiver;
-                tokio::spawn(async move {
-                    let mut batch: Vec<WorkerToHostMessage> = Vec::new();
-                    // 已经交付过终态消息（done/crash 或预算耗尽造成的 failure）：这次执行的
-                    // 结果已定，之后的消息都会被宿主丢弃，转发任务不再需要 `events`，就此退出。
-                    let mut finished = false;
-                    while let Some(item) = receiver.recv().await {
-                        match item {
-                            ForwardItem::Message(message) => batch.push(message),
-                            ForwardItem::Yield(token) => {
-                                for message in batch.drain(..) {
-                                    // TS：`queueMicrotask(() => { if (stopped) return; … })`——
-                                    // 停下之后排队的微任务整条丢弃。
-                                    if stopped.load(Ordering::SeqCst) {
-                                        continue;
-                                    }
-                                    // 中断最终表现为 crash；报告真正的原因。
-                                    if exhausted.load(Ordering::SeqCst) && is_terminal(&message) {
-                                        events.failure(CodemodeError::new(
-                                            CodemodeErrorKind::Timeout,
-                                            format!(
-                                                "Execution exceeded its interrupt budget of {interrupt_budget}"
-                                            ),
-                                        ));
-                                        finished = true;
-                                        continue;
-                                    }
-                                    // `post` 只放行第一条终态消息，因此这里最多遇到一次。
-                                    if is_terminal(&message) {
-                                        finished = true;
-                                    }
-                                    events.message(
-                                        serde_json::to_value(&message)
-                                            .expect("WorkerToHostMessage serializes"),
-                                    );
-                                }
-                                // 这一轮的微任务交付完，宿主的定时器与 abort 事件才可以跑。
-                                if let (Some(gate), Some(token)) = (&host_event_loop, token) {
-                                    gate.set_idle(token);
-                                }
-                                if finished {
-                                    break;
-                                }
-                            }
-                            // `stop()`：执行已经结束（或宿主不再要结果），排队的消息按 `stopped`
-                            // 丢弃，然后退出并释放 `events`（见 `ForwardItem::Shutdown`）。
-                            ForwardItem::Shutdown => break,
-                        }
-                    }
-                });
-            }
-            // 转发任务在交付终态消息之后、或收到 `stop()` 的 `Shutdown` 之后退出。它因此不会
-            // 长期持有 `events`：`Execution` 持有本 channel（含队列发送端），转发任务若一直等
-            // 在 `recv()` 上就与它构成永不释放的环（TS 的排队微任务跑完即可被 GC 回收）。
-
+            let (inbound, deliveries) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(deliver_results(
+                session,
+                deliveries,
+                sender,
+                host_event_loop,
+                Arc::clone(&stopped),
+            ));
             Ok(Arc::new(InlineChannel {
                 stopped,
-                session: Mutex::new(Some(session)),
-                host_event_loop,
-                sender,
+                force_stop,
+                delivery: Mutex::new(Some((inbound, task))),
             }) as Arc<dyn VmChannel>)
         })
     })
 }
 
-/// 宿主对调用线程 VM 的 channel（TS: `{ post(message) { if (!stopped) session.deliver(message) }, stop() }`）。
-struct InlineChannel {
-    /// 与 `post` 回调、转发任务共享的停止标志；置位后不再投递、也不再交付排队消息。
+/// 按 VM 让出边界交付消息，再释放本次执行的宿主闸门。
+async fn forward_messages(
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<ForwardItem>,
+    events: Arc<dyn VmEvents>,
     stopped: Arc<AtomicBool>,
-    /// VM 会话。`stop()` 取走它并 dispose；`post` 只在 `Some` 时投递（`deliver` 需要 `&mut`）。
-    session: Mutex<Option<VmSession>>,
-    /// 宿主事件循环闸门；`events.host_event_loop()` 为 `None` 时（非 inline 的 `VmEvents`）
-    /// 不做任何占位/放开。
+    exhausted: Arc<AtomicBool>,
     host_event_loop: Option<Arc<HostEventLoop>>,
-    /// 转发队列的发送端：`post` 用它把这一轮的让出标记排进队列，`stop` 用它通知转发任务退出
-    /// （转发任务据此释放 `events`，见 `ForwardItem::Shutdown`）。
-    sender: tokio::sync::mpsc::UnboundedSender<ForwardItem>,
+    interrupt_budget: u32,
+    stream_calls: bool,
+) {
+    let live = events.wants_live_events();
+    let mut batch: Vec<WorkerToHostMessage> = Vec::new();
+    // 已经交付过终态消息（done/crash 或预算耗尽造成的 failure）：这次执行的
+    // 结果已定，之后的消息都会被宿主丢弃，转发任务不再需要 `events`，就此退出。
+    let mut finished = false;
+    while let Some(item) = receiver.recv().await {
+        match item {
+            ForwardItem::Message(message)
+                if !stopped.load(Ordering::SeqCst)
+                    && ((live && matches!(message, WorkerToHostMessage::Output { .. }))
+                        || (stream_calls
+                            && matches!(message, WorkerToHostMessage::Call { .. }))) =>
+            {
+                events.message(
+                    serde_json::to_value(message).expect("WorkerToHostMessage serializes"),
+                );
+            }
+            ForwardItem::Message(message) => batch.push(message),
+            ForwardItem::Yield(token) => {
+                for message in batch.drain(..) {
+                    // TS：`queueMicrotask(() => { if (stopped) return; … })`——
+                    // 停下之后排队的微任务整条丢弃。
+                    if stopped.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    // 中断最终表现为 crash；报告真正的原因。
+                    if exhausted.load(Ordering::SeqCst) && is_terminal(&message) {
+                        events.failure(CodemodeError::new(
+                            CodemodeErrorKind::Timeout,
+                            format!(
+                                "JavaScript CPU budget exhausted after {interrupt_budget} interrupt checks."
+                            ),
+                        ));
+                        finished = true;
+                        continue;
+                    }
+                    // `post` 只放行第一条终态消息，因此这里最多遇到一次。
+                    if is_terminal(&message) {
+                        finished = true;
+                    }
+                    events.message(
+                        serde_json::to_value(&message).expect("WorkerToHostMessage serializes"),
+                    );
+                }
+                // 这一轮的微任务交付完，宿主的定时器与 abort 事件才可以跑。
+                if let (Some(gate), Some(token)) = (&host_event_loop, token) {
+                    gate.set_idle(token);
+                }
+                if finished {
+                    break;
+                }
+            }
+            // `stop()`：执行已经结束（或宿主不再要结果），排队的消息按 `stopped`
+            // 丢弃，然后退出并释放 `events`（见 `ForwardItem::Shutdown`）。
+            ForwardItem::Shutdown => break,
+        }
+    }
+}
+
+async fn deliver_results(
+    mut session: VmSession,
+    mut inbound: tokio::sync::mpsc::UnboundedReceiver<HostToWorkerMessage>,
+    outbound: tokio::sync::mpsc::UnboundedSender<ForwardItem>,
+    host_event_loop: Option<Arc<HostEventLoop>>,
+    stopped: Arc<AtomicBool>,
+) {
+    while let Some(message) = inbound.recv().await {
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        let token = host_event_loop.as_ref().map(|gate| gate.set_busy());
+        session.deliver_async(message).await;
+        let _ = outbound.send(ForwardItem::Yield(token));
+    }
+    session.dispose_async().await;
+    let _ = outbound.send(ForwardItem::Shutdown);
+}
+
+type InlineDelivery = (
+    tokio::sync::mpsc::UnboundedSender<HostToWorkerMessage>,
+    tokio::task::JoinHandle<()>,
+);
+
+struct InlineChannel {
+    stopped: Arc<AtomicBool>,
+    force_stop: Arc<AtomicBool>,
+    delivery: Mutex<Option<InlineDelivery>>,
 }
 
 impl VmChannel for InlineChannel {
     fn post(&self, message: HostToWorkerMessage) {
-        if self.stopped.load(Ordering::SeqCst) {
-            return;
-        }
-        // 会话锁把并发 `post` 串行化：`VmSession::deliver` 需要 `&mut self`（`vm.rs`），
-        // 因此同一时刻最多一个 `deliver` 在跑。
-        let mut session = self.session.lock().expect("vm session mutex");
-        // `stop()` 可能已经把 `stopped` 置位并取走会话；再查一次避免对已 dispose 的 VM 投递。
-        if self.stopped.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Some(session) = session.as_mut() {
-            // `deliver` 同步跑脚本到下一次让出：这段时间宿主线程被占住。占住闸门与入队标记都在
-            // 会话锁内完成，保证下一段的忙标记与这一轮的让出标记顺序一致。
-            let token = self.host_event_loop.as_ref().map(|gate| gate.set_busy());
-            session.deliver(message);
-            let _ = self.sender.send(ForwardItem::Yield(token));
+        if let Some((sender, _)) = self
+            .delivery
+            .lock()
+            .expect("inline delivery mutex")
+            .as_ref()
+        {
+            let _ = sender.send(message);
         }
     }
 
     fn stop(&self) -> BoxFuture<'static, ()> {
-        // TS：`if (stopped) return; stopped = true; session.dispose();`——只 dispose 一次。
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return Box::pin(async {});
-        }
-        // 注意：若另一任务正持锁在 `post` 里跑脚本，这里会等它跑到下一次让出才拿到会话；
-        // `dispose` 本身也是同步的（`vm.rs` 会停掉 VM 线程）。返回的 future 已经完成，但调用
-        // 发生在返回之前。
-        if let Some(mut session) = self.session.lock().expect("vm session mutex").take() {
-            session.dispose();
-        }
-        // 通知转发任务退出并释放它持有的 `events`。`Execution` 持有本 channel（含上面的发送端），
-        // 而 `events` 又持有 `Execution`；转发任务若一直等在 `recv()` 上就构成永不释放的环。
-        let _ = self.sender.send(ForwardItem::Shutdown);
-        Box::pin(async {})
+        self.stopped.store(true, Ordering::SeqCst);
+        self.force_stop.store(true, Ordering::SeqCst);
+        let delivery = self.delivery.lock().expect("inline delivery mutex").take();
+        Box::pin(async move {
+            if let Some((sender, task)) = delivery {
+                drop(sender);
+                let _ = task.await;
+            }
+        })
     }
 }
 
-/// 在调用线程上跑每次执行的 QuickJS VM。
-///
-/// 任何有 WebAssembly 与微任务的运行时都能用：不需要 worker 线程、文件或 Node 内建。计算
-/// 而不 await 工具的脚本会阻塞调用线程，直到它 await 工具或用尽中断预算，所以有 worker 线程
-/// 时优先用 `CodemodeSandbox`，需要让脚本离开必须保持响应的线程时用 `RemoteCodemodeSandbox`。
-///
-/// 每次实际启动的执行（`execute()` 或 `start()`）新建一个 VM；sandbox 已关闭或 signal 已预先
-/// 取消时不会启动 VM。`close()` 通过 channel 的 `stop()` 同步 dispose 在途会话（`vm.rs` 会
-/// 停掉 VM 线程），并在结果结算后返回。
-///
-/// TS: `inline.ts#InlineCodemodeSandbox extends CodemodeSandboxBase`。
+/// 在专用线程运行 QuickJS，按执行轮次异步交付消息的沙箱。
 pub struct InlineCodemodeSandbox {
     base: Arc<CodemodeSandboxBase>,
 }
@@ -437,18 +382,35 @@ impl InlineCodemodeSandbox {
         &self.base
     }
 
+    /// 配置后续执行的并发和总调用上限。已启动的执行保留启动时的限额。
+    #[must_use]
+    pub fn with_tool_call_limits(self, limits: CodemodeToolCallLimits) -> Self {
+        self.base.set_tool_call_limits(limits);
+        self
+    }
+
     /// TS: `CodemodeSandboxBase.execute`。
     ///
     /// 每次实际启动的 `execute()`/`start()` 新建一个 VM；sandbox 已关闭或 signal 已预先取消
     /// 时不会启动 VM（前者以 `SandboxClosed` 失败，后者直接以 `aborted` 结算）。脚本自身的
     /// 失败以 `CodemodeResult::Err` 返回。纯计算的脚本会在 VM 线程上跑到结束或预算耗尽；
-    /// 期间宿主事件闸门保持占用，deadline 与 abort 事件被推迟（见模块文档）。
+    /// 期间宿主事件闸门保持占用，abort 事件被推迟（见模块文档）。
     pub fn execute(
         &self,
         code: &str,
         options: CodemodeExecuteOptions,
     ) -> BoxFuture<'static, Result<CodemodeResult, crate::runtime::execution::SandboxClosed>> {
         self.base.execute(code, options)
+    }
+
+    /// Execute with live sandbox, tool and console events.
+    pub fn execute_with_events(
+        &self,
+        code: &str,
+        options: CodemodeExecuteOptions,
+        on_event: crate::runtime::execution::CodemodeEventHandler,
+    ) -> BoxFuture<'static, Result<CodemodeResult, crate::runtime::execution::SandboxClosed>> {
+        self.base.execute_with_events(code, options, on_event)
     }
 
     /// TS: `CodemodeSandboxBase.start`。

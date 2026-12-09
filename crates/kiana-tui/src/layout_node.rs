@@ -211,20 +211,7 @@ pub enum Overscroll {
     Contain,
 }
 
-/// 滚动条可见性策略（TS `ScrollViewScrollbar`）。
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum ScrollbarVisibility {
-    /// 从不显示滚动条，也不为它预留内容列（默认）。
-    #[default]
-    Hidden,
-    /// 内容高于视口时按需显示；滚动活动期间短暂可见，随后由隐藏定时器收起。
-    Auto,
-    /// 始终显示（视口高度大于 0 时），并在 `get_content_width` 中为它预留 1 列。
-    Always,
-}
+pub use kiana_core::ScrollViewScrollbar as ScrollbarVisibility;
 
 /// 滚动视图的**视口控制**面（TS `TuiAltScreen` 直接持有 `ScrollView` 并调用其公开方法）。
 ///

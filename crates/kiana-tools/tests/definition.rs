@@ -9,9 +9,9 @@ use kiana_agent_core::{
     AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode,
 };
 use kiana_ai::types::{ConstrainedSampling, JsonValue};
-use kiana_ext_api::tool_types::{
-    PrepareArgumentsFn, RenderCallFn, RenderShell, ToolDefinition, ToolDefinitionExecute,
-};
+use kiana_ext_api::tool_types::{PrepareArgumentsFn, ToolDefinition, ToolDefinitionExecute};
+#[cfg(feature = "tui")]
+use kiana_ext_api::tool_types::{RenderCallFn, RenderShell};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_tools::definition::{
     ToolContextFactory, create_tool_definition_from_agent_tool, is_missing_tool_context,
@@ -66,6 +66,7 @@ fn probe_definition(
         prompt_guidelines: Some(vec!["guideline".to_string()]),
         parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
         constrained_sampling: Some(ConstrainedSampling::Disabled(false)),
+        #[cfg(feature = "tui")]
         render_shell: Some(RenderShell::SelfRender),
         prepare_arguments: Some(Arc::new(|_args: &mut JsonValue| None) as PrepareArgumentsFn),
         output_schema: Some(json!({"type":"string"})),
@@ -80,14 +81,16 @@ fn probe_definition(
             contexts_missing,
             calls,
         }),
+        #[cfg(feature = "tui")]
         render_call: Some(Arc::new(
             |_args: &JsonValue,
-             _theme: &kiana_theme::theme::Theme,
+             _theme: &kiana_tui::theme::theme::Theme,
              _ctx: &kiana_ext_api::tool_types::ToolRenderContext| {
                 Box::new(kiana_tui::Text::with_padding("", 0, 0))
                     as Box<dyn kiana_tui::tui::Component>
             },
         ) as RenderCallFn),
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }
@@ -188,8 +191,11 @@ async fn create_tool_definition_from_agent_tool_drops_prompt_and_renderers() {
     // 语义要求：渲染器与 prompt 元数据被丢弃。
     assert!(synthesized.prompt_snippet.is_none());
     assert!(synthesized.prompt_guidelines.is_none());
+    #[cfg(feature = "tui")]
     assert!(synthesized.render_call.is_none());
+    #[cfg(feature = "tui")]
     assert!(synthesized.render_result.is_none());
+    #[cfg(feature = "tui")]
     assert!(synthesized.render_shell.is_none());
 
     // 适配器忽略上下文并直接执行 AgentTool。

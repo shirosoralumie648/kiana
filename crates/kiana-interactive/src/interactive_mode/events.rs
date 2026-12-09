@@ -40,20 +40,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessageEvent, JsonValue, StopReason, UserContentBlock,
-};
+use kiana_ai::types::{AssistantMessageEvent, JsonValue, StopReason, UserContentBlock};
 use kiana_core::config::APP_NAME;
 use kiana_ext_api::ui::WorkingIndicatorOptions;
 use kiana_session::agent_session::{AgentSessionEvent, AgentSessionEventListener};
 use kiana_session_core::messages::create_compaction_summary_message;
 use kiana_session_core::session_manager::{CustomMessageEntry, SessionEntry};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::StyleFn;
 use kiana_tui::text::truncate_to_width_default;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use crate::components::assistant_message::AssistantMessageComponent;
 use crate::components::hooks_dialog::clean_text;
@@ -87,9 +85,9 @@ impl Component for HookStatusLine {
 }
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
-        .expect("theme must be initialized before rendering (TS throws here)")
+        .unwrap_or_else(|_| text.to_owned())
 }
 
 // 事件桥接的前提：事件可以跨线程转发到 UI LocalSet。
@@ -205,6 +203,9 @@ fn next_visible_event(
     None
 }
 
+#[path = "cockpit_timeline.rs"]
+pub(super) mod cockpit_timeline;
+
 impl InteractiveMode {
     /// `subscribeToAgent()`：事件经 mpsc 转发到 UI LocalSet。
     ///
@@ -214,10 +215,11 @@ impl InteractiveMode {
     /// channel 里的残留事件随之丢弃，不再触碰已释放的 UI。
     pub(crate) fn subscribe_to_agent(&mut self) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentSessionEvent>();
+        let session = self.session();
+        self.bind_cockpit_context(&session);
         let listener: AgentSessionEventListener = Arc::new(move |event: &AgentSessionEvent| {
             let _ = sender.send(event.clone());
         });
-        let session = self.session();
         let unsubscribe = session.subscribe(listener);
         self.inner.borrow_mut().unsubscribe = Some(unsubscribe);
         self.refresh_todo_panel();
@@ -288,9 +290,7 @@ impl InteractiveMode {
     /// （footer 数据随任意事件变化）与 `program_status` 的终端状态上报——然后按事件
     /// 类型分发。未知事件静默忽略（TS 同样落进无操作的默认分支）。
     ///
-    /// UI 错误不经过 `Result`：分支内部的失败直接以状态行/错误提示呈现（如
-    /// `show_error`），异常路径只有内部不变量被破坏时的 `panic!`：压缩结束上下文缺
-    /// 压缩条目，以及 MessageEnd 时流式消息缺失的 `expect`（见对应分支）。
+    /// 分支内部的失败直接以状态行或错误提示呈现。
     pub(crate) async fn handle_event(&mut self, event: &AgentSessionEvent) {
         if !self.inner.borrow().is_initialized {
             self.init().await;
@@ -301,6 +301,8 @@ impl InteractiveMode {
             footer.borrow_mut().invalidate();
         }
         self.inner.borrow_mut().program_status.handle_event(event);
+        self.observe_cockpit_pulse(event);
+        self.refresh_visible_cockpit_context(event);
 
         match event {
             AgentSessionEvent::AgentStart => {
@@ -356,6 +358,9 @@ impl InteractiveMode {
                     .borrow_mut()
                     .entries_rendered_by_boundary_compaction
                     .shift_remove(entry.id());
+                if !already_rendered {
+                    self.project_cockpit_entry(entry);
+                }
                 if matches!(entry, SessionEntry::Custom(custom) if matches!(custom.custom_type.as_str(), "kiana.plan.state" | "plan-mode"))
                 {
                     self.refresh_todo_panel();
@@ -546,28 +551,7 @@ impl InteractiveMode {
                         .borrow_mut()
                         .update_content_streaming(assistant, true);
                     self.inner.borrow_mut().streaming_message = Some(assistant.clone());
-                    for content in &assistant.content {
-                        let AssistantContentBlock::ToolCall(call) = content else {
-                            continue;
-                        };
-                        let existing = self.inner.borrow().pending_tools.get(&call.id).cloned();
-                        if let Some(component) = existing {
-                            component
-                                .borrow_mut()
-                                .update_args(super::render::json_object_value(&call.arguments));
-                        } else {
-                            let component = self.create_tool_component(
-                                &call.name,
-                                &call.id,
-                                super::render::json_object_value(&call.arguments),
-                            );
-                            self.add_tool_component_to_chat(&component);
-                            self.inner
-                                .borrow_mut()
-                                .pending_tools
-                                .insert(call.id.clone(), component);
-                        }
-                    }
+                    self.preview_live_tools(assistant);
                     self.request_render();
                 }
             }
@@ -580,8 +564,8 @@ impl InteractiveMode {
                 if let (Some(component), Some(assistant)) = (streaming, message.as_assistant())
                     && message.role() == "assistant"
                 {
-                    self.inner.borrow_mut().streaming_message = Some(assistant.clone());
-                    // 中止时生成用户可见的错误文案，并写回流式消息体（组件用它渲染）。
+                    let mut final_message = assistant.clone();
+                    // 中止时为最终渲染补上用户可见的错误文案。
                     let mut error_message: Option<String> = None;
                     if assistant.stop_reason == StopReason::Aborted {
                         let retry_attempt = self.session().retry_attempt();
@@ -594,20 +578,8 @@ impl InteractiveMode {
                             "Operation aborted".to_string()
                         };
                         error_message = Some(message.clone());
-                        if let Some(streaming_message) =
-                            &mut self.inner.borrow_mut().streaming_message
-                        {
-                            streaming_message.error_message = Some(message);
-                        }
+                        final_message.error_message = Some(message);
                     }
-                    // 以 `streaming_message`（含刚写入的 error_message）做最终一次
-                    // 非流式刷新；之后组件内容不再变化。
-                    let final_message = self
-                        .inner
-                        .borrow()
-                        .streaming_message
-                        .clone()
-                        .expect("streaming message is set");
                     component
                         .borrow_mut()
                         .update_content_streaming(&final_message, false);
@@ -616,6 +588,7 @@ impl InteractiveMode {
                         final_message.stop_reason,
                         StopReason::Aborted | StopReason::Error
                     ) {
+                        self.finish_unresolved_cockpit_tools();
                         // 失败收尾：所有还没等到 ToolExecutionEnd 的工具行直接标错并
                         // 清空 `pending_tools`（它们的执行随本次运行一起终止了）。
                         let error_message = error_message
@@ -681,6 +654,10 @@ impl InteractiveMode {
                 if parent_tool_call_id.is_some() {
                     return;
                 }
+                if self.track_cockpit_tool(tool_call_id, tool_name, args, true) {
+                    self.request_render();
+                    return;
+                }
                 // 组件通常已在 MessageUpdate 建好（参数流式到达时）；这里是兜底：参数
                 // 一步到位、没有流式增量的调用在执行开始时才建行。
                 let existing = self.inner.borrow().pending_tools.get(tool_call_id).cloned();
@@ -715,15 +692,28 @@ impl InteractiveMode {
             }
             AgentSessionEvent::ToolExecutionEnd {
                 tool_call_id,
+                tool_name,
                 result,
                 is_error,
                 duration_ms,
-                ..
+                parent_tool_call_id,
             } => {
                 // 工具结果落定。先于取组件检查 `is_error`：安装相关工具失败时提示
                 // “环境已变化”，与该行工具的渲染无关。
                 if *is_error {
                     self.maybe_show_install_change_warning();
+                }
+                if parent_tool_call_id.is_none()
+                    && self.finish_cockpit_live_tool(
+                        tool_call_id,
+                        tool_name,
+                        *is_error,
+                        *duration_ms,
+                        result,
+                    )
+                {
+                    self.request_render();
+                    return;
                 }
                 // 从 `pending_tools` 移除：此后该行不再被批量收尾逻辑触碰（结果已定）。
                 let component = self
@@ -743,6 +733,7 @@ impl InteractiveMode {
                 messages,
                 will_retry,
             } => {
+                self.finish_unresolved_cockpit_tools();
                 // 一轮 agent 运行结束：进度开关、Working 指示器、流式组件与工具行
                 // 全部收尾。这里不移除聊天区里的助手消息——只有流式组件这个
                 // “共享子项”需要从容器摘下（它的内容已随 MessageEnd 定格）。
@@ -818,8 +809,7 @@ impl InteractiveMode {
                 // 压缩期结束，按结果分四种收尾：
                 // * aborted：按“手动 / 自动”选择错误或状态提示（用户视角的取消）；
                 // * 成功（有 result）：清空聊天区，按新上下文重建（`entries[1..]` 跳过
-                //   压缩条目本身，由摘要消息代替渲染）。上下文里缺压缩条目是内部不变量
-                //   被破坏，与 TS 一样直接 panic（不静默降级）；
+                //   压缩条目本身，由摘要消息代替渲染）。若条目尚未出现，保留现有聊天内容并提示。
                 // * 失败（有 error_message）：手动压缩走 `show_error`，自动压缩往聊天区
                 //   插入错误文本。空串按 TS 语义视为“没有错误信息”，不渲染。
                 // * 四种情况之后都排队重放压缩期收下的用户消息（见函数末尾）。
@@ -848,31 +838,29 @@ impl InteractiveMode {
                         self.show_status("Auto-compaction cancelled");
                     }
                 } else if let Some(result) = result {
-                    // 上下文里缺压缩条目是内部不变量被破坏，与 TS 一样直接 panic。
                     let manager = self.session_manager();
                     let entries = manager.build_context_entries();
-                    if entries.first().map(SessionEntry::kind) != Some("compaction") {
-                        panic!("Completed compaction is missing from the session context");
-                    }
-                    {
+                    if let [SessionEntry::Compaction(_), retained @ ..] = entries.as_slice() {
                         let chat = Rc::clone(&self.inner.borrow().chat_container);
                         chat.borrow_mut().clear();
+                        self.render_session_entries(retained, RenderOptions::default());
+                        let summary = create_compaction_summary_message(
+                            &result.summary,
+                            result.tokens_before as f64,
+                            &iso_now(),
+                        );
+                        self.add_message_to_chat(
+                            &summary.to_agent_message(),
+                            AddMessageOptions::default(),
+                        );
+                        if let Some(usage) = &result.usage {
+                            self.add_compaction_cost_notice("compaction", usage);
+                        }
+                        let footer = Rc::clone(&self.inner.borrow().footer);
+                        footer.borrow_mut().invalidate();
+                    } else {
+                        self.show_error("Completed compaction is missing from the session context");
                     }
-                    self.render_session_entries(&entries[1..], RenderOptions::default());
-                    let summary = create_compaction_summary_message(
-                        &result.summary,
-                        result.tokens_before as f64,
-                        &iso_now(),
-                    );
-                    self.add_message_to_chat(
-                        &summary.to_agent_message(),
-                        AddMessageOptions::default(),
-                    );
-                    if let Some(usage) = &result.usage {
-                        self.add_compaction_cost_notice("compaction", usage);
-                    }
-                    let footer = Rc::clone(&self.inner.borrow().footer);
-                    footer.borrow_mut().invalidate();
                 } else if let Some(error_message) = error_message
                     .as_deref()
                     .filter(|message| !message.is_empty())
@@ -1146,14 +1134,16 @@ impl InteractiveMode {
 /// 是动态的（对应 TS 每次调用都读 `this.editor.borderColor`）。
 fn compaction_color_style(mode: &InteractiveMode) -> StyleFn {
     let level = super::thinking_level_literal(mode.session().thinking_level());
-    let theme = kiana_theme::THEME
+    let fallback = kiana_tui::theme::THEME
         .current()
-        .expect("theme must be initialized before rendering (TS throws here)");
-    let fallback = theme.get_thinking_border_color(level);
+        .ok()
+        .map(|theme| theme.get_thinking_border_color(level));
     Arc::new(
         move |text: &str| match super::extension_ui::widgets::editor_border_color_style() {
             Some(color) => color(text),
-            None => fallback(text),
+            None => fallback
+                .as_ref()
+                .map_or_else(|| text.to_owned(), |color| color(text)),
         },
     )
 }
@@ -1308,9 +1298,9 @@ impl InteractiveMode {
 mod tests {
     use super::*;
     use kiana_ai::types::{
-        AssistantMessage, Message, TextContent, UserContent, UserMessage, UserRole,
+        AssistantContentBlock, AssistantMessage, Message, TextContent, UserContent, UserMessage,
+        UserRole,
     };
-
     fn assistant(stop_reason: StopReason) -> AgentMessage {
         AgentMessage::Standard(Message::Assistant(AssistantMessage {
             stop_reason,

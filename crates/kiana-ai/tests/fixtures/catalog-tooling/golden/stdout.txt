@@ -1,7 +1,7 @@
 Fetching models from models.dev API...
 Fetching models from NVIDIA NIM API...
 Fetched 85 model IDs from NVIDIA NIM
-Loaded 814 tool-capable models from models.dev
+Loaded 703 tool-capable models from models.dev
 Fetching classifier models from models.dev API...
 Fetching models from OpenRouter API...
 Fetched 397 tool-capable, 63 image, and 30 classifier models from OpenRouter
@@ -12,8 +12,8 @@ Fetched 32 models from Radius
 Generated JSON model catalog under /home/ctyun/kiana-work/scratch/kiana-ai__catalog-tooling/golden-trimmed
 
 Model Statistics:
-  Total tool-capable models: 1602
-  Reasoning-capable models: 1361
+  Total tool-capable models: 1492
+  Reasoning-capable models: 1251
   amazon-bedrock: 194 chat models, 0 image models, 0 classifier models
   anthropic: 17 chat models, 0 image models, 0 classifier models
   google: 24 chat models, 0 image models, 0 classifier models
@@ -33,8 +33,6 @@ Model Statistics:
   nvidia: 22 chat models, 0 image models, 0 classifier models
   together: 15 chat models, 0 image models, 0 classifier models
   baseten: 14 chat models, 0 image models, 0 classifier models
-  opencode: 80 chat models, 0 image models, 2 classifier models
-  opencode-go: 30 chat models, 0 image models, 0 classifier models
   github-copilot: 27 chat models, 0 image models, 0 classifier models
   minimax: 4 chat models, 0 image models, 0 classifier models
   minimax-cn: 4 chat models, 0 image models, 0 classifier models

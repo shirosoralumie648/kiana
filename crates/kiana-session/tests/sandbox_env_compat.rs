@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_sandbox::{SandboxError, SandboxPolicy, SpawnOptions};
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs,

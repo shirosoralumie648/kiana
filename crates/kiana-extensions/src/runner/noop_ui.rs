@@ -17,7 +17,7 @@
 //!   `getTheme` → `undefined`、`getToolsExpanded` → `false`；
 //! - `setTheme` → `{ success: false, error: "UI not available" }`【逐字】；
 //! - `onTerminalInput` → 空退订函数；其余全部空操作；
-//! - `theme` → 当前全局主题（`kiana_theme::theme::current_theme`，未初始化时回退内置 `dark`，
+//! - `theme` → 当前全局主题（`kiana_tui::theme::theme::current_theme`，未初始化时回退内置 `dark`，
 //!   每次访问都重新读取，与 TS 的 `get theme() { return theme }` 一致）。
 //!   注意：TS 返回的是 theme.ts 的稳定 Proxy（未初始化时**属性访问抛**
 //!   `Theme not initialized. Call initTheme() first.`）；`ExtensionUiContext::theme` 的冻结签名
@@ -56,13 +56,17 @@ use std::sync::{Arc, LazyLock};
 
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
+#[cfg(feature = "tui")]
 use kiana_ext_api::ui::{
-    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory,
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-    HeaderFactory, NotifyKind, TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult,
-    WidgetContent, WorkingIndicatorOptions,
+    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory, FooterFactory,
+    HeaderFactory, ThemeInfo, ThemeOrName, ThemeResult,
 };
-use kiana_theme::theme::Theme;
+use kiana_ext_api::ui::{
+    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, NotifyKind,
+    TerminalInputHandler, WidgetContent, WorkingIndicatorOptions,
+};
+#[cfg(feature = "tui")]
+use kiana_tui::theme::theme::Theme;
 
 /// 无 UI 时 `setTheme` 的逐字错误文案。
 ///
@@ -97,12 +101,13 @@ pub fn is_no_op_ui_context(ui: &Arc<dyn ExtensionUiContext>) -> bool {
 /// 当前全局主题（TS 的 `get theme()` 每次读取全局代理）。
 ///
 /// `ExtensionUiContext::theme` 的签名是 `&Theme`，无法返回临时 `Arc` 的内部引用；这里每次
-/// 访问都重新读取 [`kiana_theme::theme::current_theme`]，并把用到的 `Arc` 追加到进程级历史表
+/// 访问都重新读取 [`kiana_tui::theme::theme::current_theme`]，并把用到的 `Arc` 追加到进程级历史表
 /// （主题切换次数有限；历史表保证旧引用不会悬空），从而与 TS 一样“切主题后立即生效”，
 /// 而不是首次访问的永久快照。
+#[cfg(feature = "tui")]
 fn global_theme() -> &'static Theme {
     static FALLBACK_THEME: LazyLock<Arc<Theme>> = LazyLock::new(|| {
-        kiana_theme::theme::get_theme_by_name("dark")
+        kiana_tui::theme::theme::get_theme_by_name("dark")
             .expect("the builtin dark theme must always be available")
     });
     static HISTORY: LazyLock<std::sync::Mutex<Vec<Arc<Theme>>>> =
@@ -110,7 +115,7 @@ fn global_theme() -> &'static Theme {
     static CURRENT: LazyLock<std::sync::Mutex<Option<Arc<Theme>>>> =
         LazyLock::new(|| std::sync::Mutex::new(None));
 
-    let theme = match kiana_theme::theme::current_theme() {
+    let theme = match kiana_tui::theme::theme::current_theme() {
         Some(theme) => theme,
         // 未初始化时回退内置 dark；缓存同一份 Arc，未设置主题前引用身份稳定。
         None => Arc::clone(&FALLBACK_THEME),
@@ -189,12 +194,15 @@ impl ExtensionUiContext for NoOpUiContext {
     ) {
     }
 
+    #[cfg(feature = "tui")]
     fn set_footer(&self, _factory: Option<FooterFactory>) {}
 
+    #[cfg(feature = "tui")]
     fn set_header(&self, _factory: Option<HeaderFactory>) {}
 
     fn set_title(&self, _title: &str) {}
 
+    #[cfg(feature = "tui")]
     fn custom(
         &self,
         _factory: CustomFactory,
@@ -216,26 +224,33 @@ impl ExtensionUiContext for NoOpUiContext {
         Box::pin(async { None })
     }
 
+    #[cfg(feature = "tui")]
     fn add_autocomplete_provider(&self, _factory: AutocompleteProviderFactory) {}
 
+    #[cfg(feature = "tui")]
     fn set_editor_component(&self, _factory: Option<EditorFactory>) {}
 
+    #[cfg(feature = "tui")]
     fn get_editor_component(&self) -> Option<EditorFactory> {
         None
     }
 
+    #[cfg(feature = "tui")]
     fn theme(&self) -> &Theme {
         global_theme()
     }
 
+    #[cfg(feature = "tui")]
     fn get_all_themes(&self) -> Vec<ThemeInfo> {
         Vec::new()
     }
 
+    #[cfg(feature = "tui")]
     fn get_theme(&self, _name: &str) -> Option<Theme> {
         None
     }
 
+    #[cfg(feature = "tui")]
     fn set_theme(&self, _theme: ThemeOrName) -> ThemeResult {
         ThemeResult {
             success: false,

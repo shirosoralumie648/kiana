@@ -2,6 +2,10 @@
 //! 会话构造、请求准备和会话门面使用这里的状态和辅助函数。
 
 use super::*;
+use kiana_session_core::compaction::pruning::{
+    DEFAULT_TOOL_RESULT_HIGH_WATER_TOKENS, DEFAULT_TOOL_RESULT_LOW_WATER_TOKENS,
+    plan_aggregate_tool_result_budget_hysteresis,
+};
 
 impl Core {
     /// TS 的 `this._resourceLoader.get*()` 读取：每次使用都从 live 加载器重新取快照。
@@ -200,7 +204,8 @@ impl Core {
             .map(|entry| entry.first_kept_entry_id.clone())
     }
 
-    /// 聚合 tool-result 预算：超过 50k token 时从最旧结果开始清除，完整内容落 artifact。
+    /// 聚合 tool-result 预算：超过 120k token 时批量清除最旧结果，目标为 40k，
+    /// 完整内容落 artifact。水位之间保留原投影，以便复用缓存前缀。
     ///
     /// 清除只改 content、不删消息、不拆 tool pair；占位符带 `artifact: <path>`，压缩后
     /// 仍能解析到同一文件。已清除的条目通过分支上的 `context_edit` 识别（原始内容
@@ -225,10 +230,11 @@ impl Core {
             }
         }
         // 热路径只需要“清除哪些条目”，不要复制整段历史（每次 provider 请求前都跑）。
-        let plan = kiana_compaction::pruning::plan_aggregate_tool_result_budget_with_replacements(
+        let plan = plan_aggregate_tool_result_budget_hysteresis(
             &branch,
             &replacements,
-            50_000,
+            DEFAULT_TOOL_RESULT_HIGH_WATER_TOKENS,
+            DEFAULT_TOOL_RESULT_LOW_WATER_TOKENS,
             store.as_deref(),
             &config,
         );

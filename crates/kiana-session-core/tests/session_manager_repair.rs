@@ -225,7 +225,7 @@ fn backup_failure_aborts_migration_and_preserves_the_original() {
         "{error}"
     );
 
-    // 原文件没有被迁移重写，也没有残留备份/临时文件。
+    // 原文件逐字节不变。只允许目录共享协调锁，迁移不能留下会话锁、备份或临时文件。
     assert_eq!(std::fs::read_to_string(&session_file).unwrap(), V2_SESSION);
     let session_name = session_file
         .file_name()
@@ -236,7 +236,7 @@ fn backup_failure_aborts_migration_and_preserves_the_original() {
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != &session_name)
+        .filter(|name| name != &session_name && name != ".session-writer-coordination.lock")
         .collect();
     assert!(names.is_empty(), "unexpected files: {names:?}");
 }

@@ -668,7 +668,6 @@ fn replace_scrollbar_cell(
     let target = slice_by_column(line, start, end.saturating_sub(start), true);
     let after = slice_by_column(line, end, total_width.saturating_sub(end), true);
 
-    // 收集被替换单元开头的连续 ANSI，只用于提取背景色（前景由滚动条样式提供）。
     let mut target_prefix = String::new();
     let mut target_index = 0usize;
     while target_index < target.len() {
@@ -808,6 +807,7 @@ fn paint_scrollbar(box_: &LayoutBox, screen: &mut [String], total_width: usize) 
         } else {
             scroll_view.scrollbar_track_style("\u{2502}")
         };
+        let replacement = crate::selection_metadata::mark_no_select(replacement);
         let index = row as usize;
         screen[index] = replace_scrollbar_cell(
             &screen[index],

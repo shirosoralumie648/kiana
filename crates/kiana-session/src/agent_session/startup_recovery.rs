@@ -94,7 +94,7 @@ impl AgentSession {
     }
 
     /// 记录关联的子会话若在隔离工作区里，返回其 ownership（含当前 pid/state_dir）。
-    fn record_workspace_ownership(
+    pub(super) fn record_workspace_ownership(
         record: &crate::subagent::WorkRecord,
     ) -> Option<crate::subagent::IsolatedWorkspace> {
         let session_file = record.session_file()?;

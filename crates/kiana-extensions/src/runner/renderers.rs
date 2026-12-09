@@ -56,19 +56,22 @@
 //!   时，最终结果是 `None`（`base` 可能已被求值，但该结果不被采用）。
 //! - `next()` 可以重复调用；调用帧存活期间每次都会重新求值 `base` 并更新缓存。
 
+#[cfg(feature = "tui")]
 use std::cell::{Cell, RefCell};
+#[cfg(feature = "tui")]
 use std::rc::Rc;
 
+#[cfg(feature = "tui")]
 use kiana_ext_api::tool_types::NextToolRenderersFn;
-use kiana_ext_api::{
-    EntryRenderer, Extension, MarkdownTransformer, MessageRenderer, ToolRendererResolver,
-    ToolRenderers,
-};
+#[cfg(feature = "tui")]
+use kiana_ext_api::{EntryRenderer, MessageRenderer, ToolRendererResolver, ToolRenderers};
+use kiana_ext_api::{Extension, MarkdownTransformer};
 
 /// 按扩展加载顺序取第一个注册了该 `customType` 的消息渲染器。
 ///
 /// TS: `runner.ts#getMessageRenderer`。`messageRenderers` 是每个扩展的 `Map<string, ...>`，
 /// 后注册的同 type 会覆盖同扩展内的前一个（由 loader 保证）。
+#[cfg(feature = "tui")]
 pub fn get_message_renderer(
     extensions: &[Extension],
     custom_type: &str,
@@ -93,8 +96,10 @@ pub fn get_markdown_transformers(extensions: &[Extension]) -> Vec<MarkdownTransf
 ///
 /// JS 侧把 `next` 存起来稍后调用时，这个 `Rc` 让整条链（解析器快照、工具名、已算出的
 /// base 结果）保持存活（TS 的闭包同样捕获 `resolvers`/`base`）。
+#[cfg(feature = "tui")]
 pub(crate) type NextContinuation = Rc<dyn Fn() -> Option<ToolRenderers>>;
 
+#[cfg(feature = "tui")]
 thread_local! {
     /// 当前正在同步调用的 resolver 对应的续延（按调用栈压栈）。
     ///
@@ -108,6 +113,7 @@ thread_local! {
 ///
 /// loader 在把 `next` 物化成 JS 函数时调用：拿到自有 `Rc` 后，即使 JS 扩展把函数存到
 /// 之后（`setTimeout` 等）再调用也只访问堆上的链快照，不会解引用已返回的 Rust 栈帧。
+#[cfg(feature = "tui")]
 pub(crate) fn continuation_for(next: &NextToolRenderersFn) -> Option<NextContinuation> {
     let address = next as *const NextToolRenderersFn as *const () as usize;
     ACTIVE_CONTINUATIONS.with(|stack| {
@@ -125,22 +131,24 @@ pub(crate) fn continuation_for(next: &NextToolRenderersFn) -> Option<NextContinu
 /// 调用帧结束后（`alive == false`）延迟的 `next()` 不再解引用指针；若 base 在同一次同步
 /// 解析里已经求过值则复用缓存（TS 的闭包此时仍可重新调用 base；`&dyn Fn` 无法克隆，
 /// 缓存是安全的近似）。
+#[cfg(feature = "tui")]
 struct BaseSlot {
     /// 调用方提供的 `base`（生命周期被擦除，仅在 `alive` 为 true 时解引用）。
-    pointer: &'static dyn Fn() -> Option<ToolRenderers>,
+    pointer: *const (),
     /// 解析调用帧是否仍然存活。
     alive: Cell<bool>,
     /// 同步调用期间 base 的返回值（延迟调用复用）。
     cached: RefCell<Option<Option<ToolRenderers>>>,
 }
 
+#[cfg(feature = "tui")]
 impl BaseSlot {
     fn call(&self) -> Option<ToolRenderers> {
         if self.alive.get() {
             // SAFETY: `alive` 只在 `resolve_tool_renderers` 的调用帧结束前为 true；base 引用
             // 来自该帧的 `&dyn Fn`（构造时擦除生命周期）。JS 引擎是单线程的，检查与调用
             // 之间不会跨线程失效。
-            let base = self.pointer;
+            let base = unsafe { *self.pointer.cast::<&dyn Fn() -> Option<ToolRenderers>>() };
             let value = base();
             *self.cached.borrow_mut() = Some(value.clone());
             return value;
@@ -150,6 +158,7 @@ impl BaseSlot {
 }
 
 /// 一次解析的共享链状态（自有：解析器按 `Arc` 克隆，工具名按值）。
+#[cfg(feature = "tui")]
 struct Chain {
     resolvers: Vec<ToolRendererResolver>,
     tool_name: String,
@@ -173,6 +182,7 @@ struct Chain {
 ///   （`tests/tool_renderers.rs` 的 `no_extensions_means_base_is_used_directly`）；
 /// - 返回链的最外层结果：resolver 调用 `next()` 才会继续向后解析，某个 resolver 不调用
 ///   `next()` 且返回 `None` 时整体结果就是 `None`（`base` 不会被求值）。
+#[cfg(feature = "tui")]
 pub fn resolve_tool_renderers(
     extensions: &[Extension],
     tool_name: &str,
@@ -183,32 +193,41 @@ pub fn resolve_tool_renderers(
         .iter()
         .flat_map(|ext| ext.tool_renderers.iter().flatten().cloned())
         .collect();
+    resolve_chain(resolvers, tool_name, base)
+}
+
+#[cfg(feature = "tui")]
+fn resolve_chain(
+    resolvers: Vec<ToolRendererResolver>,
+    tool_name: &str,
+    base: &dyn Fn() -> Option<ToolRenderers>,
+) -> Option<ToolRenderers> {
     let chain = Rc::new(Chain {
         resolvers,
         tool_name: tool_name.to_string(),
         base: BaseSlot {
             // SAFETY: 生命周期被擦除；`BaseSlot::call` 只在 `alive` 为 true（即本调用帧内）
             // 时解引用。`alive` 在本函数返回前置为 false。
-            pointer: unsafe {
-                std::mem::transmute::<
-                    &dyn Fn() -> Option<ToolRenderers>,
-                    &'static dyn Fn() -> Option<ToolRenderers>,
-                >(base)
-            },
+            pointer: std::ptr::from_ref(&base).cast(),
             alive: Cell::new(true),
             cached: RefCell::new(None),
         },
     });
-    let result = resolve_at(&chain, 0);
-    // 调用帧即将结束：之后不允许再解引用 `base`。链本身仍被可能已交给 JS 的 `next`
-    // 续延持有（`Rc<Chain>`），所以延迟调用仍能继续走剩余 resolver。
-    chain.base.alive.set(false);
-    result
+    struct AliveGuard<'a>(&'a Cell<bool>);
+    impl Drop for AliveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let _guard = AliveGuard(&chain.base.alive);
+    resolve_at(&chain, 0)
 }
 
 /// 出栈守卫：resolver panic 时也要把续延从栈上移除。
+#[cfg(feature = "tui")]
 struct ContinuationGuard;
 
+#[cfg(feature = "tui")]
 impl Drop for ContinuationGuard {
     fn drop(&mut self) {
         ACTIVE_CONTINUATIONS.with(|stack| {
@@ -218,6 +237,7 @@ impl Drop for ContinuationGuard {
 }
 
 /// `resolve(index)`：`index < resolvers.len()` 时调用当前 resolver，否则调用 `base()`。
+#[cfg(feature = "tui")]
 fn resolve_at(chain: &Rc<Chain>, index: usize) -> Option<ToolRenderers> {
     match chain.resolvers.get(index) {
         Some(resolver) => {
@@ -243,10 +263,39 @@ fn resolve_at(chain: &Rc<Chain>, index: usize) -> Option<ToolRenderers> {
 ///
 /// TS: `runner.ts#getEntryRenderer`（`entryRenderers` 可能不存在，Rust 里是
 /// `Option<IndexMap<...>>`）。
+#[cfg(feature = "tui")]
 pub fn get_entry_renderer(extensions: &[Extension], custom_type: &str) -> Option<EntryRenderer> {
     extensions.iter().find_map(|ext| {
         ext.entry_renderers
             .as_ref()
             .and_then(|renderers| renderers.get(custom_type).cloned())
     })
+}
+
+#[cfg(feature = "tui")]
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn unwind_invalidates_saved_continuation() {
+        thread_local! {
+            static SAVED: RefCell<Option<NextContinuation>> = const { RefCell::new(None) };
+        }
+        let resolver: ToolRendererResolver = std::sync::Arc::new(|_, next| {
+            SAVED.with(|slot| slot.replace(continuation_for(next)));
+            panic!("unwind before base");
+        });
+        let calls = Cell::new(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolve_chain(vec![resolver], "read", &|| {
+                calls.set(calls.get() + 1);
+                None
+            })
+        }));
+        assert!(result.is_err());
+        let next = SAVED.with(|slot| slot.take()).unwrap();
+        assert!(next().is_none());
+        assert_eq!(calls.get(), 0);
+    }
 }

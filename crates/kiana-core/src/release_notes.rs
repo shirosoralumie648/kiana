@@ -120,8 +120,11 @@ impl ReleaseNotesQuery {
                     section.push_str(date);
                 }
                 if !entry.body.is_empty() {
+                    let version = entry.version.to_string();
+                    let body =
+                        crate::changelog::normalize_changelog_links(&entry.body, version.as_str());
                     section.push_str("\n\n");
-                    section.push_str(&entry.body);
+                    section.push_str(&body);
                 }
                 section
             })
@@ -138,7 +141,8 @@ pub struct ReleaseNotes {
 }
 
 impl ReleaseNotes {
-    /// Use the API note as a fallback when the local changelog has no release entries.
+    /// Merge the cached release API note with local changelog entries (if its version is not
+    /// already present locally) and sort entries newest-first by semantic version precedence.
     pub fn read(
         changelog: &Path,
         current_version: &str,
@@ -148,41 +152,45 @@ impl ReleaseNotes {
         let mut entries = fs::read_to_string(changelog)
             .map(|markdown| parse_release_notes(&markdown))
             .unwrap_or_default();
-        let source = if entries.is_empty() {
-            if let Some(release) = latest_release
-                && let Some(version) = parse_version(&release.version)
-                && let Some(body) = release
-                    .note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                entries.push(ReleaseNoteEntry {
-                    version,
-                    date: None,
-                    body: body.to_owned(),
-                });
-                ReleaseNotesSource::ApiNote
-            } else {
-                ReleaseNotesSource::Unavailable
-            }
-        } else {
-            ReleaseNotesSource::Changelog
-        };
+        let has_local = !entries.is_empty();
+        let mut merged_api_version: Option<Version> = None;
+        if let Some(release) = latest_release
+            && let Some(version) = parse_version(&release.version)
+            && let Some(body) = release
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !entries
+                .iter()
+                .any(|entry| entry.version.cmp_precedence(&version).is_eq())
+        {
+            merged_api_version = Some(version.clone());
+            entries.push(ReleaseNoteEntry {
+                version,
+                date: None,
+                body: body.to_owned(),
+            });
+        }
 
-        let current = parse_version(current_version);
-        entries.sort_by(|left, right| left.version.cmp_precedence(&right.version));
+        entries.sort_by(|left, right| right.version.cmp_precedence(&left.version));
         match selection {
-            ReleaseNotesSelection::Current if source == ReleaseNotesSource::ApiNote => {}
             ReleaseNotesSelection::Current => {
+                let current = parse_version(current_version);
+                let version = current
+                    .as_ref()
+                    .filter(|current| {
+                        entries
+                            .iter()
+                            .any(|entry| entry.version.cmp_precedence(current).is_eq())
+                    })
+                    .or(merged_api_version.as_ref());
                 entries.retain(|entry| {
-                    current
-                        .as_ref()
-                        .is_some_and(|version| entry.version.cmp_precedence(version).is_eq())
+                    version.is_some_and(|version| entry.version.cmp_precedence(version).is_eq())
                 });
             }
             ReleaseNotesSelection::Latest => {
-                entries = entries.pop().into_iter().collect();
+                entries.truncate(1);
             }
             ReleaseNotesSelection::All => {}
             ReleaseNotesSelection::Version(version) => {
@@ -197,6 +205,20 @@ impl ReleaseNotes {
                 });
             }
         }
+        let source = if !has_local {
+            if merged_api_version.is_some() {
+                ReleaseNotesSource::ApiNote
+            } else {
+                ReleaseNotesSource::Unavailable
+            }
+        } else if let Some(api_version) = &merged_api_version
+            && entries.len() == 1
+            && entries[0].version.cmp_precedence(api_version).is_eq()
+        {
+            ReleaseNotesSource::ApiNote
+        } else {
+            ReleaseNotesSource::Changelog
+        };
         Self {
             current_version: current_version.to_owned(),
             entries,

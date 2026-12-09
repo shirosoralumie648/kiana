@@ -131,7 +131,7 @@ fn source_info_serializes_camel_case_and_skips_absent_base_dir() {
     );
     // Key order follows the TS interface declaration order.
     assert_eq!(
-        serde_json::to_string(&info).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&info).expect("serialize")),
         r#"{"path":"builtin:read","source":"builtin","scope":"temporary","origin":"top-level"}"#
     );
 
@@ -140,7 +140,7 @@ fn source_info_serializes_camel_case_and_skips_absent_base_dir() {
         ..info
     };
     assert_eq!(
-        serde_json::to_string(&with_base).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&with_base).expect("serialize")),
         r#"{"path":"builtin:read","source":"builtin","scope":"temporary","origin":"top-level","baseDir":"/x"}"#
     );
 }
@@ -177,7 +177,7 @@ fn path_metadata_serializes_package_root() {
         package_root: Some("/root".into()),
     };
     assert_eq!(
-        serde_json::to_string(&metadata).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&metadata).expect("serialize")),
         r#"{"source":"local","scope":"project","origin":"top-level","baseDir":"/base","packageRoot":"/root"}"#
     );
 }

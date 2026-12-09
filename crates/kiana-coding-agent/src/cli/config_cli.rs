@@ -93,7 +93,10 @@ pub fn handle_settings_config_command(
         _ => return ConfigCommandOutcome::NotHandled,
     };
     let output = &options.output;
-    if rest.iter().any(|arg| arg == "--help") {
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
         output.write_line_stdout(&command.usage());
         return ConfigCommandOutcome::Handled { exit_code: 0 };
     }

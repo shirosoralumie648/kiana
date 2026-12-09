@@ -5,21 +5,25 @@ use kiana_tui::text::strip_terminal_sequences;
 
 #[tokio::test]
 async fn lists_config_without_writes() {
+    let agent_dir = tempfile::tempdir().unwrap();
+    // This test runs alone in its integration binary and sets the override before starting the host.
+    unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.path()) };
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(host.runtime, InteractiveModeOptions {
             terminal: Some(Box::new(common::TestTerminal::new())), ..Default::default()
         });
         mode.init().await;
-        let path = std::path::Path::new(&host.agent_dir).join("mcp.json");
+        let path = agent_dir.path().join("mcp.json");
         std::fs::write(&path, "{}").unwrap();
         mode.test_dispatch_submit("/mcp");
         insta::assert_snapshot!("empty", strip_terminal_sequences(&mode.test_selector_render_text()));
         let config = r#"{"mcpServers":{"alpha":{"command":"alpha-server"},"beta":{"url":"https://example.test"},"gamma":{"type":"custom-protocol","url":"https://example.test"}}}"#;
         std::fs::write(&path, config).unwrap();
         mode.test_dispatch_submit("/mcp");
-        let text = strip_terminal_sequences(&mode.test_selector_render_at(160)).replace(&host.agent_dir, "<agent>");
+        let text = strip_terminal_sequences(&mode.test_selector_render_at(160))
+            .replace(agent_dir.path().to_str().unwrap(), "<agent>");
         for value in ["alpha-server", "https://example.test", "custom-protocol", "tools: unknown"] {
             assert!(text.contains(value), "{text}");
         }

@@ -45,7 +45,7 @@ fn context() -> kiana_ai::types::TranscriptContext {
 fn sse(chunks: &[Value]) -> String {
     chunks
         .iter()
-        .map(|chunk| format!("data: {}\n\n", serde_json::to_string(chunk).unwrap()))
+        .map(|chunk| format!("data: {}\n\n", kiana_json::js_object::stringify(chunk)))
         .collect()
 }
 

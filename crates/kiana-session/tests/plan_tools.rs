@@ -124,7 +124,7 @@ async fn update_plan_persists_kiana_plan_state_entry() {
                 _ => None,
             })
             .collect();
-        assert_eq!(events, [entry.id.clone()]);
+        assert_eq!(events.as_slice(), std::slice::from_ref(&entry.id));
         assert!(state.plan_mode);
         harness.cleanup();
         drop(harness);

@@ -151,7 +151,8 @@ fn reports_idle_working_during_a_run_and_done_once_it_settles() {
         json!({"state": "done", "message": "Fix login"})
     );
 
-    let serialized = serde_json::to_string(&*setup.reports.borrow()).unwrap();
+    let serialized =
+        kiana_json::stringify_native(&serde_json::to_value(&*setup.reports.borrow()).unwrap());
     assert!(!serialized.contains("secret assistant output"));
 }
 

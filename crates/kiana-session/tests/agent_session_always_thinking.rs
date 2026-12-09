@@ -6,8 +6,8 @@ use kiana_agent_core::types::AgentMessage;
 use kiana_ai::event_stream::create_assistant_message_event_stream;
 use kiana_ai::providers::faux::faux_assistant_message;
 use kiana_ai::types::{
-    Message, Model, ModelInputModality, ModelThinkingLevel, ThinkingLevel, UserContent,
-    UserMessage, UserRole,
+    Message, Model, ModelInputModality, ModelThinkingLevel, ThinkingBudgets, ThinkingLevel,
+    UserContent, UserMessage, UserRole,
 };
 use kiana_config::auth::storage::AuthStorage;
 use kiana_config::logging::{LogLevel, init_with_level};
@@ -291,7 +291,7 @@ async fn explicit_budget_wins_over_always_thinking_false() {
     run(async {
         let fixture = fixture(json!({
             "alwaysThinkingEnabled": false,
-            "thinkingBudgets": { "medium": 4096 },
+            "thinkingBudgets": { "medium": 4096, "xhigh": 24_000.75, "max": 0 },
         }))
         .await;
         let log = init_with_level(&fixture.agent_dir, LogLevel::Debug);
@@ -305,6 +305,15 @@ async fn explicit_budget_wins_over_always_thinking_false() {
         .await;
         assert_eq!(created.session.thinking_level(), Medium);
         assert!(created.model_fallback_message.is_none());
+        assert_eq!(
+            created.session.agent().thinking_budgets(),
+            Some(ThinkingBudgets {
+                medium: Some(4_096),
+                xhigh: Some(24_000),
+                max: Some(0),
+                ..ThinkingBudgets::default()
+            })
+        );
         created.session.dispose();
         init_with_level(&fixture.agent_dir, LogLevel::Off);
         let contents = std::fs::read_to_string(log.path).unwrap();

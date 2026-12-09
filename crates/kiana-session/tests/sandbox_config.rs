@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use kiana_config::settings::DiagnosticKind::{self, Error, Warning};
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource as Source, ConfigLayers};
 use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions};
-use kiana_permissions::PermissionMode::{
+use kiana_policy::PermissionMode::{
     self, AcceptEdits, BypassPermissions, Default, ReadOnly, Workspace,
 };
 use kiana_sandbox::{SandboxError, SandboxPolicy, SandboxType, SpawnOptions};
@@ -557,7 +557,7 @@ fn status_reports_unavailable_backend() {
     assert_eq!(result.status.mode, "workspace-write");
     assert_eq!(
         result.status.reason.as_deref(),
-        Some("seatbelt is only available on macOS")
+        Some("seatbelt is only available on macOS. Next action: set sandbox.backend to \"auto\".")
     );
     assert!(matches!(
         result
@@ -759,7 +759,7 @@ async fn refresh_on_add_dir() {
         .await;
         assert_eq!(
             session.execution_policy().policy().writable_roots(),
-            [cwd.clone()]
+            std::slice::from_ref(&cwd)
         );
         session.set_permission_mode(ReadOnly);
         session.add_permission_directory(&extra);

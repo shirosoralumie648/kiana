@@ -25,11 +25,11 @@ use kiana_config::settings::{
     InMemorySettingsStorage, ResolvedRetrySettings, SettingsManager, SettingsManagerCreateOptions,
     SettingsScope, SettingsStorage,
 };
+use kiana_core::CapabilityOverrides;
 use kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS;
+use kiana_core::{ImageProtocol, ScrollViewScrollbar, WheelScrollLines};
 use kiana_json::js_object::{sort_js_keys, stringify};
 use kiana_json::js_parse::parse;
-use kiana_tui::terminal_image::CapabilityOverrides;
-use kiana_tui::{ImageProtocol, ScrollViewScrollbar, WheelScrollLines};
 use serde_json::{Value, json};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -91,7 +91,7 @@ fn write_file(path: &Path, contents: &str) {
 }
 
 fn write_json(path: &Path, value: &Value) {
-    write_file(path, &serde_json::to_string(value).expect("serialize"));
+    write_file(path, &kiana_json::stringify_native(value));
 }
 
 fn read_text(path: &Path) -> String {
@@ -242,7 +242,7 @@ async fn should_preserve_enabled_models_when_changing_thinking_level() {
     current["enabledModels"] = json!(["claude-opus-4-5", "gpt-5.2-codex"]);
     write_file(
         &settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
+        &kiana_json::stringify_native_pretty(&current, 2),
     );
 
     let bytes = fs::read(&settings_path).expect("read external settings");
@@ -282,7 +282,7 @@ async fn should_preserve_custom_settings_when_changing_theme() {
     current["extensions"] = json!(["/path/to/extension.ts"]);
     write_file(
         &settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
+        &kiana_json::stringify_native_pretty(&current, 2),
     );
 
     let bytes = fs::read(&settings_path).expect("read external settings");
@@ -318,7 +318,7 @@ async fn should_let_in_memory_changes_override_file_changes_for_same_key() {
     current["defaultThinkingLevel"] = json!("low");
     write_file(
         &settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
+        &kiana_json::stringify_native_pretty(&current, 2),
     );
 
     let bytes = fs::read(&settings_path).expect("read external settings");
@@ -849,13 +849,12 @@ fn should_reject_invalid_timeout_values() {
 // TS: describe("cacheWarming")
 // ---------------------------------------------------------------------------
 
-// TS: "defaults to streaming and ignores project settings"
 #[test]
-fn defaults_to_streaming_and_ignores_project_settings() {
+fn defaults_to_off_and_ignores_project_settings() {
     let dirs = TestDirs::new();
     assert_eq!(
         dirs.manager().get_cache_warming_mode(),
-        kiana_config::settings::schema::CacheWarmingMode::Streaming
+        kiana_config::settings::schema::CacheWarmingMode::Off
     );
 
     write_json(
@@ -864,7 +863,7 @@ fn defaults_to_streaming_and_ignores_project_settings() {
     );
     assert_eq!(
         dirs.manager().get_cache_warming_mode(),
-        kiana_config::settings::schema::CacheWarmingMode::Streaming
+        kiana_config::settings::schema::CacheWarmingMode::Off
     );
 
     write_json(
@@ -882,7 +881,7 @@ fn defaults_to_streaming_and_ignores_project_settings() {
     );
     assert_eq!(
         dirs.manager().get_cache_warming_mode(),
-        kiana_config::settings::schema::CacheWarmingMode::Streaming
+        kiana_config::settings::schema::CacheWarmingMode::Off
     );
 }
 
@@ -988,33 +987,31 @@ fn should_fall_back_to_platform_defaults() {
 // TS: describe("TUI mode")
 // ---------------------------------------------------------------------------
 
-// TS: "defaults to fullscreen and persists regular mode"
 #[tokio::test]
-async fn defaults_to_fullscreen_and_persists_regular_mode() {
+async fn defaults_to_regular_and_persists_fullscreen_mode() {
     let dirs = TestDirs::new();
     let manager = dirs.manager();
 
-    assert_eq!(manager.get_tui_mode(), TuiMode::Fullscreen);
+    assert_eq!(manager.get_tui_mode(), TuiMode::Regular);
 
-    manager.set_tui_mode(TuiMode::Regular);
+    manager.set_tui_mode(TuiMode::Fullscreen);
     manager.flush().await;
 
-    assert_eq!(manager.get_tui_mode(), TuiMode::Regular);
+    assert_eq!(manager.get_tui_mode(), TuiMode::Fullscreen);
     assert_eq!(
         read_json(&dirs.global_settings_path())["tuiMode"],
-        json!("regular")
+        json!("fullscreen")
     );
 }
 
-// TS: "falls back to fullscreen for unsupported values"
 #[test]
-fn falls_back_to_fullscreen_for_unsupported_values() {
+fn falls_back_to_regular_for_unsupported_tui_modes() {
     let dirs = TestDirs::new();
     write_json(&dirs.global_settings_path(), &json!({ "tuiMode": "other" }));
 
     let manager = dirs.manager();
 
-    assert_eq!(manager.get_tui_mode(), TuiMode::Fullscreen);
+    assert_eq!(manager.get_tui_mode(), TuiMode::Regular);
 }
 
 // TS: "does not recognize the old uiMode setting"
@@ -1023,12 +1020,12 @@ fn does_not_recognize_the_old_ui_mode_setting() {
     let dirs = TestDirs::new();
     write_json(
         &dirs.global_settings_path(),
-        &json!({ "uiMode": "regular" }),
+        &json!({ "uiMode": "fullscreen" }),
     );
 
     let manager = dirs.manager();
 
-    assert_eq!(manager.get_tui_mode(), TuiMode::Fullscreen);
+    assert_eq!(manager.get_tui_mode(), TuiMode::Regular);
 }
 
 // TS: "validates and persists fullscreen settings"

@@ -6,10 +6,10 @@
 //!
 //! # 职责与调用方
 //!
-//! [`CancellableLoader`] 把 [`Loader`] 的渲染与动画接口原样转发，只在键盘输入上增加一个
-//! “取消”动作：命中键位 `tui.select.cancel`（默认 `escape` / `ctrl+c`，可由用户键位覆盖，
+//! [`CancellableLoader`] 通过 [`Loader`] 显示加载消息和取消提示。命中键位
+//! `tui.select.cancel`（默认 `escape` / `ctrl+c`，可由用户键位覆盖，
 //! 见 [`get_keybindings`]）时取消 [`CancellationToken`] 并调用
-//! [`CancellableLoader::on_abort`]。`kiana-ui-kit` 的 `BorderedLoader` 在可取消模式下用它
+//! [`CancellableLoader::on_abort`]。[`crate::ui_kit::BorderedLoader`] 在可取消模式下用它
 //! 作为内部 loader，并通过 [`CancellableLoader::signal`] 把取消信号交给异步任务。
 //!
 //! # 取消语义与约束
@@ -27,11 +27,14 @@
 //! `render` / `invalidate` 全部委托给 [`Loader`]；Loader 的 `render` 总是在最前面插入一个
 //! 空行，所以调用方看到的第 2 行才是 spinner + 消息。
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::components::loader::{Loader, LoaderIndicatorOptions, RequestRenderCallback};
 use crate::components::text_component::StyleFn;
 use crate::keybindings::get_keybindings;
+use crate::keys::format_key_hint;
 use crate::tui::Component;
 
 /// 可取消的加载组件（TS `class CancellableLoader extends Loader`）。
@@ -51,7 +54,7 @@ pub struct CancellableLoader {
 impl CancellableLoader {
     /// `constructor(ui, spinnerColorFn, messageColorFn, message, indicator?)`。
     ///
-    /// 新建的令牌尚未取消，`on_abort` 初始为 `None`；其余参数原样交给内部的 [`Loader`]。
+    /// 新建时令牌尚未取消，`on_abort` 初始为 `None`。提示随当前取消键位更新。
     pub fn new(
         request_render: Option<RequestRenderCallback>,
         spinner_color_fn: StyleFn,
@@ -63,7 +66,16 @@ impl CancellableLoader {
             loader: Loader::new(
                 request_render,
                 spinner_color_fn,
-                message_color_fn,
+                Arc::new(move |message| {
+                    let styled_message = message_color_fn(message);
+                    let keys = get_keybindings().get_keys("tui.select.cancel");
+                    match keys.first() {
+                        Some(key) => {
+                            format!("{styled_message} ({} to cancel)", format_key_hint(key))
+                        }
+                        None => styled_message,
+                    }
+                }),
                 message,
                 indicator,
             ),
@@ -155,7 +167,6 @@ impl CancellableLoader {
 
 impl Component for CancellableLoader {
     fn render(&mut self, width: usize) -> Vec<String> {
-        // 渲染完全由 Loader 决定（首行空行 + spinner/消息），本组件不加额外装饰。
         self.loader.render(width)
     }
 
@@ -189,7 +200,6 @@ impl Component for CancellableLoader {
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
 
     use super::*;
     use crate::text::visible_width;
@@ -225,10 +235,41 @@ mod tests {
     #[test]
     fn renders_through_the_underlying_loader() {
         let mut loader = CancellableLoader::new(None, identity(), identity(), "Working...", None);
-        let lines = loader.render(20);
+        let lines = loader.render(40);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "");
         assert!(lines[1].trim_start().starts_with("⠋ Working..."));
-        assert_eq!(visible_width(&lines[1]), 20);
+        assert!(lines[1].contains("(Esc to cancel)"));
+        assert_eq!(visible_width(&lines[1]), 40);
+
+        loader.set_message("Still working");
+        assert_eq!(loader.loader().message(), "Still working");
+        assert!(loader.render(40)[1].contains("Still working (Esc to cancel)"));
+        assert!(
+            loader
+                .render(12)
+                .iter()
+                .all(|line| visible_width(line) <= 12)
+        );
+    }
+
+    #[test]
+    fn displays_the_configured_cancel_shortcut() {
+        use crate::keybindings::{KeybindingsManager, set_keybindings};
+
+        let previous = get_keybindings().clone();
+        let mut bindings = KeybindingsManager::with_defaults();
+        let mut overrides = bindings.get_user_bindings();
+        overrides.insert("tui.select.cancel".into(), "ctrl+x".into());
+        bindings.set_user_bindings(overrides);
+        set_keybindings(bindings);
+
+        let mut loader = CancellableLoader::new(None, identity(), identity(), "Working...", None);
+        let lines = loader.render(40);
+        loader.handle_input("\x18");
+        set_keybindings(previous);
+
+        assert!(lines[1].contains("(Ctrl+X to cancel)"));
+        assert!(loader.aborted());
     }
 }

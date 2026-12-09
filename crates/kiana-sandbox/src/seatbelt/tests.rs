@@ -14,14 +14,26 @@ fn workspace_policy() -> SandboxPolicy {
 }
 
 fn profile(policy: &SandboxPolicy) -> SeatbeltProfile {
-    build_profile(policy, &SeatbeltProfileOptions::default()).unwrap()
+    super::profile::build_profile_with_scratch(
+        policy,
+        &SeatbeltProfileOptions::default(),
+        Path::new("/"),
+        None,
+    )
+    .unwrap()
+}
+
+fn snapshot_text(text: &str) -> String {
+    let (before, unreadable) = text.split_once("; deny unreadable paths\n").unwrap();
+    let (_, after) = unreadable.split_once("; end unreadable paths\n").unwrap();
+    format!("{before}; deny unreadable paths\n; end unreadable paths\n{after}")
 }
 
 #[test]
 fn profile_workspace_write_golden() {
     let text = profile(&workspace_policy()).text;
     assert_eq!(
-        text,
+        snapshot_text(&text),
         include_str!("../../tests/fixtures/seatbelt/workspace_write.sbpl")
     );
 
@@ -36,7 +48,8 @@ fn profile_workspace_write_golden() {
         "seatbelt_read_only_platform_defaults.sbpl",
         r#"(allow file-read* (subpath "/Applications"))"#,
         MACH_DENY,
-        r#"(literal (param "PROTECTED_ANCESTOR_0"))"#,
+        "(deny file-read*\n",
+        "; deny unreadable paths",
         FCNTL_DENY,
         "(deny file-ioctl",
     ];
@@ -61,15 +74,17 @@ fn profile_is_deterministic() {
 fn profile_read_only_golden() {
     let text = profile(&SandboxPolicy::read_only()).text;
     assert_eq!(
-        text,
+        snapshot_text(&text),
         include_str!("../../tests/fixtures/seatbelt/read_only.sbpl")
     );
     assert!(!text.contains(PHYSICAL_WORKSPACE));
+    assert!(!text.contains("(allow file-write* (subpath \"/private/tmp\"))"));
+    assert!(!text.contains("(allow file-read* file-write* (literal \"/dev/tty\"))"));
     for device in ["/dev/null", "/dev/ptmx", "/dev/ttys"] {
         assert!(text.contains(device));
     }
     assert_eq!(
-        profile(&SandboxPolicy::read_only_with_network()).text,
+        snapshot_text(&profile(&SandboxPolicy::read_only_with_network()).text),
         include_str!("../../tests/fixtures/seatbelt/read_only_network.sbpl")
     );
 }
@@ -95,6 +110,7 @@ fn network_allow_lines_track_policy() {
         assert!(network.contains(include_str!("seatbelt_network_policy.sbpl")));
         assert!(network.contains("(allow system-socket"));
         assert!(network.contains("(allow mach-lookup"));
+        assert!(network.contains(r#"(global-name "com.apple.TrustEvaluationAgent")"#));
         assert!(network.contains("(allow sysctl-read"));
         assert_eq!(off, format!("{}{}", &on[..start], &on[preferences..]));
 
@@ -102,7 +118,17 @@ fn network_allow_lines_track_policy() {
             network: false,
             ..Default::default()
         };
-        assert_eq!(build_profile(&network_policy, &opts).unwrap().text, off);
+        assert_eq!(
+            super::profile::build_profile_with_scratch(
+                &network_policy,
+                &opts,
+                Path::new("/"),
+                None
+            )
+            .unwrap()
+            .text,
+            off
+        );
     }
 }
 
@@ -133,7 +159,7 @@ fn profile_escaping_golden() {
     let policy = SandboxPolicy::workspace_write_with_roots(roots.map(PathBuf::from).to_vec());
     let text = profile(&policy).text;
     assert_eq!(
-        text,
+        snapshot_text(&text),
         include_str!("../../tests/fixtures/seatbelt/escaping.sbpl")
     );
     for escaped in [
@@ -157,25 +183,34 @@ fn rejects_control_chars() {
         "/tmp/a\tb",
         "/tmp/\u{85}/../ws",
     ] {
-        assert_eq!(
-            build_profile(&SandboxPolicy::workspace_write(path), &opts),
-            Err(SeatbeltProfileError::InvalidPath),
+        assert!(
+            matches!(
+                build_profile(&SandboxPolicy::workspace_write(path), &opts),
+                Err(SeatbeltProfileError::InvalidPath { path: rejected }) if rejected == Path::new(path)
+            ),
             "{path:?}"
         );
-        assert_eq!(
-            build_profile(
-                &workspace_policy().with_read_only_subpaths(vec![path.into()]),
-                &opts
+        assert!(
+            matches!(
+                build_profile(
+                    &workspace_policy().with_read_only_subpaths(vec![path.into()]),
+                    &opts
+                ),
+                Err(SeatbeltProfileError::InvalidPath { path: rejected }) if rejected == Path::new(path)
             ),
-            Err(SeatbeltProfileError::InvalidPath),
             "{path:?}"
         );
     }
     for path in ["relative/x", "~/ws"] {
-        assert_eq!(
-            build_profile(&SandboxPolicy::workspace_write(path), &opts),
-            Err(SeatbeltProfileError::NotAbsolute)
-        );
+        let error = build_profile(&SandboxPolicy::workspace_write(path), &opts).unwrap_err();
+        assert!(matches!(
+            &error,
+            SeatbeltProfileError::NotAbsolute { path: rejected } if rejected == Path::new(path)
+        ));
+        let message = error.to_string();
+        assert!(message.contains("Reason: Seatbelt paths must be absolute"));
+        assert!(message.contains(&format!("Context: Relative policy path {path:?}")));
+        assert!(message.contains("Next Action: Run `pwd -P`"));
     }
 }
 
@@ -226,6 +261,21 @@ fn alias_table_maps_tmp() {
 }
 
 #[test]
+fn alias_cycle_reports_the_requested_path() {
+    let root = std::env::current_dir().unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let path = first.join("workspace");
+    let error = normalize_seatbelt_path(&path, &[(first.clone(), second.clone()), (second, first)])
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        SeatbeltProfileError::AliasCycle { path: rejected } if rejected == &path
+    ));
+    assert!(error.to_string().contains("Next Action: Run `pwd -P`"));
+}
+
+#[test]
 fn dedups_identical_subpaths() {
     let opts = SeatbeltProfileOptions {
         scratch: false,
@@ -242,14 +292,14 @@ fn dedups_identical_subpaths() {
             .to_vec(),
     );
     let result = build_profile(&policy, &opts).unwrap();
+    let (write_rules, _) = result.text.split_once("(deny file-read*\n").unwrap();
     for path in [
         "/private/tmp/ws",
         "/private/tmp/ws/sub",
         "/private/tmp/ws/.git",
     ] {
         assert_eq!(
-            result
-                .text
+            write_rules
                 .matches(&format!(r#"(subpath "{path}")"#))
                 .count(),
             1
@@ -258,28 +308,166 @@ fn dedups_identical_subpaths() {
     assert_eq!(result.definitions.len(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn writable_root_rejects_symlink_and_sensitive_rule_covers_both_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let physical = root.join("private's directory");
+    let alias = root.join("link");
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &alias).unwrap();
+    let opts = SeatbeltProfileOptions::default();
+
+    let requested = alias.join("sub");
+    let canonical = physical.join("sub");
+    let invalid = SandboxPolicy::workspace_write(&requested);
+    let error = build_profile(&invalid, &opts).unwrap_err();
+    assert!(matches!(
+        &error,
+        SeatbeltProfileError::WritableRootSymlink { path, symlink, resolved: Some(resolved) }
+            if path == &requested && symlink == &alias && resolved == &canonical
+    ));
+    let wrapped = build_command(&invalid, &opts, "example", &[]).unwrap_err();
+    let SandboxError::Unavailable { reason, .. } = wrapped else {
+        panic!("unexpected wrapper error: {wrapped}");
+    };
+    assert!(reason.contains("Reason: Seatbelt writable roots may not traverse symbolic links"));
+    assert!(reason.contains(&format!(
+        "Context: Writable root {requested:?} traverses {alias:?}"
+    )));
+    assert!(reason.contains(&format!("Canonical path {canonical:?}")));
+    assert!(reason.contains("Next Action: Replace the affected writable root"));
+    assert!(reason.contains(&format!(
+        "`--add-dir '{}/private'\\''s directory/sub'`",
+        root.display(),
+    )));
+
+    let policy = SandboxPolicy::workspace_write(root).with_unreadable_paths(vec![alias.clone()]);
+    let text = build_profile(&policy, &opts).unwrap().text;
+    for path in [&alias, &physical] {
+        let path = normalize_seatbelt_path(path, &opts.aliases).unwrap();
+        let path = path.to_str().unwrap();
+        assert!(text.contains(&format!(
+            "(deny file-read* file-write* (literal \"{path}\")"
+        )));
+        assert!(text.contains(&format!(
+            "(deny network-outbound (remote unix-socket (literal \"{path}\")"
+        )));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_root_reports_an_unresolved_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let symlink = root.join("link");
+    std::os::unix::fs::symlink("link", &symlink).unwrap();
+    let error = build_profile(
+        &SandboxPolicy::workspace_write(symlink.join("sub")),
+        &SeatbeltProfileOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &error,
+        SeatbeltProfileError::WritableRootSymlink { symlink: path, resolved: None, .. }
+            if path == &symlink
+    ));
+    assert!(error.to_string().contains("Run `pwd -P` there"));
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_root_reports_a_non_directory_component() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let file = root.join("file with spaces");
+    std::fs::write(&file, "fixture").unwrap();
+    let requested = file.join("sub");
+    let error = build_profile(
+        &SandboxPolicy::workspace_write(&requested),
+        &SeatbeltProfileOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &error,
+        SeatbeltProfileError::PathUnresolved { path, component: Some(component), source }
+            if path == &requested && component == &file && source.kind() == std::io::ErrorKind::NotADirectory
+    ));
+    assert!(error.to_string().contains(&format!(
+        "Next Action: Run `ls -ld -- '{}'`",
+        file.display(),
+    )));
+    assert!(std::error::Error::source(&error).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_path_resolution_error_identifies_the_failing_path() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let symlink = root.join("link");
+    std::os::unix::fs::symlink("link", &symlink).unwrap();
+    let policy = SandboxPolicy::read_only().with_unreadable_paths(vec!["link".into()]);
+    let error = super::profile::build_profile_with_scratch(
+        &policy,
+        &SeatbeltProfileOptions::default(),
+        &root,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &error,
+        SeatbeltProfileError::UnreadablePathUnresolved { cwd, .. } if cwd == &root
+    ));
+    assert!(error.to_string().contains(&symlink.display().to_string()));
+}
+
+#[test]
+fn shared_tmp_root_is_not_a_private_scratch_exception() {
+    const PRIVATE: &str = "/private/tmp/kiana-private-scratch-test";
+    let policy = SandboxPolicy::workspace_write("/private/tmp");
+    let text = super::profile::build_profile_with_scratch(
+        &policy,
+        &SeatbeltProfileOptions::default(),
+        Path::new("/private/tmp"),
+        Some(Path::new(PRIVATE)),
+    )
+    .unwrap()
+    .text;
+    let (before, denied) = text.split_once("(deny file-read*\n").unwrap();
+    assert!(before.contains(&format!("(allow file-write* (subpath \"{PRIVATE}\"))")));
+    for operation in ["file-read*", "file-write*"] {
+        assert!(text.contains(&format!(
+            "(deny {operation}\n  (require-all\n    (require-any (literal \"/private/tmp\") (subpath \"/private/tmp\"))\n    (require-not (require-any (literal \"{PRIVATE}\") (subpath \"{PRIVATE}\")))"
+        )));
+    }
+    assert!(!denied.contains("(require-not (require-any (literal \"/private/tmp\")"));
+}
+
 #[test]
 fn overlapping_write_rules_preserve_exclusions_and_ancestors() {
     let policy = SandboxPolicy::workspace_write_with_roots(
         [
             WORKSPACE,
             "/tmp/kiana-wp08/ws/nested",
-            "/tmp/kiana-wp08/ws/nested/locked",
+            "/tmp/kiana-wp08/ws/nested/sub/locked",
         ]
         .map(PathBuf::from)
         .to_vec(),
     )
-    .with_read_only_subpaths(vec!["/tmp/kiana-wp08/ws/nested/locked".into()]);
+    .with_read_only_subpaths(vec!["/tmp/kiana-wp08/ws/nested/sub/locked".into()]);
     let SeatbeltProfile { text, definitions } = profile(&policy);
     for filter in [
-        r#"(require-not (literal "/private/tmp/kiana-wp08/ws/nested/locked"))"#,
-        r#"(require-not (subpath "/private/tmp/kiana-wp08/ws/nested/locked"))"#,
+        r#"(require-not (literal "/private/tmp/kiana-wp08/ws/nested/sub/locked"))"#,
+        r#"(require-not (subpath "/private/tmp/kiana-wp08/ws/nested/sub/locked"))"#,
     ] {
-        assert_eq!(text.matches(filter).count(), 4);
+        assert_eq!(text.matches(filter).count(), 3);
     }
     let ancestor = (
         String::from("PROTECTED_ANCESTOR_0"),
-        String::from("/private/tmp/kiana-wp08"),
+        String::from("/private/tmp/kiana-wp08/ws/nested/sub"),
     );
     assert!(definitions.contains(&ancestor));
     let ancestor_deny = text
@@ -387,16 +575,14 @@ fn seatbelt_args_argv_shape_is_exact() {
     let policy = workspace_policy();
     let (program, argv) =
         build_command(&policy, &opts, "bash", &["-lc".into(), "echo hi".into()]).unwrap();
+    let profile = build_profile(&policy, &opts).unwrap();
     assert_eq!(program, SEATBELT_EXECUTABLE);
     assert_eq!(
         argv,
         [
             "-p",
-            include_str!("../../tests/fixtures/seatbelt/workspace_write.sbpl"),
-            "-DWRITABLE_ROOT_0=/private/tmp",
-            "-DWRITABLE_ROOT_1=/private/tmp/kiana-wp08/ws",
-            "-DWRITABLE_ROOT_2=/private/var/tmp",
-            "-DPROTECTED_ANCESTOR_0=/private/tmp/kiana-wp08",
+            &profile.text,
+            "-DWRITABLE_ROOT_0=/private/tmp/kiana-wp08/ws",
             "--",
             "bash",
             "-lc",
@@ -415,7 +601,7 @@ fn seatbelt_args_definition_args_are_single_tokens() {
     let (_, argv) = build_command(&workspace_policy(), &opts, "bash", &[]).unwrap();
     let separator = argv.iter().position(|arg| arg == "--").unwrap();
     let definitions = &argv[2..separator];
-    assert_eq!(definitions.len(), 4);
+    assert_eq!(definitions.len(), 1);
     for definition in definitions {
         let (key, value) = definition
             .strip_prefix("-D")

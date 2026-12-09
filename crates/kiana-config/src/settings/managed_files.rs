@@ -117,13 +117,14 @@ fn open_directory(path: &Path) -> io::Result<Option<File>> {
 }
 
 fn read_file(dir: &Option<File>, path: &Path, name: &std::ffi::OsStr) -> io::Result<String> {
-    check_metadata(&fs::symlink_metadata(path)?, false)?;
     #[cfg(unix)]
-    let mut file = {
+    let _ = path;
+    #[cfg(unix)]
+    let file = {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(name.as_bytes())?;
-        // 基于已验证的目录描述符打开，避免目录替换后读到其他位置。
+        // SAFETY: dir pins the verified directory and name is NUL-terminated.
         let fd = unsafe {
             libc::openat(
                 dir.as_ref().expect("opened Unix directory").as_raw_fd(),
@@ -134,11 +135,11 @@ fn read_file(dir: &Option<File>, path: &Path, name: &std::ffi::OsStr) -> io::Res
         if fd == -1 {
             return Err(io::Error::last_os_error());
         }
-        // openat 成功后，文件对象独占描述符。
+        // SAFETY: successful openat returns a new descriptor owned by this call.
         unsafe { File::from_raw_fd(fd) }
     };
     #[cfg(not(unix))]
-    let mut file = {
+    let file = {
         let _ = (dir, name);
         let mut options = OpenOptions::new();
         options.read(true);
@@ -149,8 +150,50 @@ fn read_file(dir: &Option<File>, path: &Path, name: &std::ffi::OsStr) -> io::Res
         }
         options.open(path)?
     };
-    check_metadata(&file.metadata()?, false)?;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let metadata = file.metadata()?;
+    check_metadata(&metadata, false)?;
+    let oversized = || io::Error::new(io::ErrorKind::InvalidData, "managed file exceeds 4 MiB");
+    if metadata.len() > LIMIT {
+        return Err(oversized());
+    }
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    if file.take(LIMIT + 1).read_to_string(&mut text)? as u64 > LIMIT {
+        return Err(oversized());
+    }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_dropin_is_rejected_before_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        File::create(&path)
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 1)
+            .unwrap();
+        read(dir.path(), |_, result| {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData)
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_from_pinned_directory_after_path_replacement() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("managed.d");
+        fs::create_dir(&path).unwrap();
+        let name = std::ffi::OsStr::new("config.json");
+        fs::write(path.join(name), "original").unwrap();
+        let handle = open_directory(&path).unwrap();
+        fs::rename(&path, base.path().join("original")).unwrap();
+        assert_eq!(
+            read_file(&handle, &path.join(name), name).unwrap(),
+            "original"
+        );
+    }
 }

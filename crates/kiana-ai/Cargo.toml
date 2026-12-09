@@ -10,8 +10,6 @@ description = "对应 packages/ai（含 ai-auth 子单元与全部 api/provider 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-# `model_catalog.rs` 的 `Date.parse` 本地时区（V8 DateCache::ToUTC 走 libc mktime）。
-libc = { workspace = true }
 indexmap = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
@@ -62,6 +60,10 @@ tokio-tungstenite = { workspace = true }
 
 # Codex 请求体的 zstd 压缩（spec/ai-api-anthropic-openai.md §2.14.4）。
 zstd = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Unix stdin readiness and diagnostic codes without stable std equivalents.
+libc = { workspace = true }
 
 # 模型目录的编译期校验（build.rs 按 .manifest.json 校验 sha256、计算 structureHash）。
 [build-dependencies]

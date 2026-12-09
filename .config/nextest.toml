@@ -3,7 +3,7 @@
 # 全量测试在高负载下有两个已知时序用例会偶发失败；失败时先用
 # `cargo nextest run -p <crate> --no-fail-fast` 单独重跑确认，不要直接当回归。
 #
-# 注意：nextest 只构建测试二进制，不构建 bin target。kiana-env-client 的测试需要
+# 注意：nextest 只构建测试二进制，不构建 bin target。kiana-tools::remote 的测试需要
 # 先 `cargo build -p kiana-env` 产出 daemon（自定义 target dir 时再设置
 # KIANA_ENV_DAEMON 指向该二进制）。
 [profile.default]
@@ -18,8 +18,6 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 [profile.ci]
 retries = 2
 fail-fast = false
-# nextest 默认按 CPU 数（16）并发；kiana-durable 的脚本超时用例在满并发下会
-# 挤不进 300ms 的脚本 deadline，降到 8 让全量门禁稳定。
 test-threads = 8
 slow-timeout = { period = "120s", terminate-after = 2 }
 
@@ -37,14 +35,11 @@ test-group = 'oauth-fixed-port'
 filter = 'binary(openai_chatgpt_oauth) | binary(openai_codex_oauth) | binary(anthropic_oauth)'
 test-group = 'oauth-fixed-port'
 
-# 这个用例要在 TS 的 10s deadline 内通过输出桥产出 16 MiB；与其它测试抢 CPU 时
-# 会先撞 deadline（单独跑 36s 通过，满并发 44s 失败）。`proxy` 的 16,000 delta 线性
-# 时间用例同样有 10s 墙钟断言（单跑约 5s，8 并发争抢时易超 10s）。本地与 CI 都给
-# 它们整个线程池，让 nextest 等其它用例腾空后再跑，而不是放宽 deadline 掩盖行为。
+# `proxy` 的 16,000 delta 线性时间用例有 10s 墙钟断言，本地与 CI 都给它整个线程池。
 [[profile.default.overrides]]
-filter = 'test(fails_a_script_whose_output_passes_the_limits_even_if_it_catches_the_error) | test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
+filter = 'test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
 threads-required = 8
 
 [[profile.ci.overrides]]
-filter = 'test(fails_a_script_whose_output_passes_the_limits_even_if_it_catches_the_error) | test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
+filter = 'test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
 threads-required = 8

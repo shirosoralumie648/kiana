@@ -54,16 +54,16 @@ use std::any::Any;
 use std::rc::Rc;
 
 use kiana_config::keybindings::KeybindingsManager;
-use kiana_theme::ThemeColor;
 use kiana_tui::components::editor::{Editor, EditorOptions, EditorTheme, EditorTui};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{
     Component, Container, Focusable, Tui, TuiMouseEvent, TuiMouseEventResult, TuiStopOptions,
 };
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::key_hint;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::key_hint;
 
 use crate::external_editor::{
     ExternalEditorOptions, ExternalEditorResult, edit_in_external_editor,
@@ -89,7 +89,7 @@ pub struct ExtensionEditorOptions {
 }
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -183,7 +183,7 @@ impl ExtensionEditorComponent {
             }
         });
 
-        let editor_theme: EditorTheme = kiana_theme::get_editor_theme();
+        let editor_theme: EditorTheme = kiana_tui::theme::get_editor_theme();
         let editor_options = EditorOptions {
             padding_x: options.padding_x,
             autocomplete_max_visible: options.autocomplete_max_visible,
@@ -262,16 +262,21 @@ impl ExtensionEditorComponent {
 
     fn handle_open_external_editor(&mut self) {
         let content = self.editor.borrow().get_text();
-        // TS 的 `handleOpenExternalEditor` 在第一个 `await` 之前同步执行 `this.tui.stop()`；
-        // 必须在投递异步任务前停掉渲染循环。测试断言 stop 计数在 handle_input 返回前
-        // 已经 +1（`extension_editor_ctrl_g_runs_the_external_editor_between_stop_and_start`）。
-        self.tui.borrow_mut().stop(TuiStopOptions::default());
+        // The real renderer still holds its mutable borrow while dispatching terminal input.
+        // Stop it synchronously when possible, or after dispatch returns before spawning the editor.
+        let stop_after_dispatch = self.tui.borrow().busy();
+        if !stop_after_dispatch {
+            self.tui.borrow_mut().stop(TuiStopOptions::default());
+        }
         let tui = Rc::clone(&self.tui);
         let editor = Rc::clone(&self.editor);
         let command = self.external_editor_command.clone();
 
         let future: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> =
             Box::pin(async move {
+                if stop_after_dispatch {
+                    tui.borrow_mut().stop(TuiStopOptions::default());
+                }
                 let result =
                     edit_in_external_editor(ExternalEditorOptions { command, content }).await;
                 if let Ok(ExternalEditorResult::Complete { content }) = result {

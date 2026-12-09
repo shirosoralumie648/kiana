@@ -20,6 +20,31 @@ pub async fn spawn_collector_with(
     expected: usize,
     reply: impl Fn(&CapturedRequest) -> (u16, Duration) + Send + Sync + 'static,
 ) -> (String, mpsc::Receiver<CapturedRequest>) {
+    spawn_collector_with_headers(expected, move |request| {
+        let (status, delay) = reply(request);
+        (status, delay, "")
+    })
+    .await
+}
+
+pub async fn spawn_collector_with_headers(
+    expected: usize,
+    reply: impl Fn(&CapturedRequest) -> (u16, Duration, &'static str) + Send + Sync + 'static,
+) -> (String, mpsc::Receiver<CapturedRequest>) {
+    spawn_collector_with_response(expected, move |request| {
+        let (status, delay, headers) = reply(request);
+        (status, delay, headers, "{}")
+    })
+    .await
+}
+
+pub async fn spawn_collector_with_response(
+    expected: usize,
+    reply: impl Fn(&CapturedRequest) -> (u16, Duration, &'static str, &'static str)
+    + Send
+    + Sync
+    + 'static,
+) -> (String, mpsc::Receiver<CapturedRequest>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind collector");
@@ -33,11 +58,12 @@ pub async fn spawn_collector_with(
             let reply = reply.clone();
             tokio::spawn(async move {
                 let request = read_request(&mut socket).await;
-                let (status, delay) = reply(&request);
+                let (status, delay, headers, body) = reply(&request);
                 let _ = sender.send(request).await;
                 tokio::time::sleep(delay).await;
                 let response = format!(
-                    "HTTP/1.1 {status} Collector\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    "HTTP/1.1 {status} Collector\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}",
+                    body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.shutdown().await;

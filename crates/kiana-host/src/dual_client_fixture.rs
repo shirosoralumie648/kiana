@@ -1,9 +1,11 @@
+//! Command-line entry point for the local two-client integration fixture.
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use kiana_rpc_print::dual_client_fixture::DualClientFixture;
+use kiana_server::dual_client_fixture::DualClientFixture;
 
 pub(crate) fn run(path: &Path) -> io::Result<()> {
     let workspace = path.with_added_extension("state");

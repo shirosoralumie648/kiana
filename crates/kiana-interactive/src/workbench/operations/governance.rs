@@ -12,6 +12,7 @@ use super::{
     portfolio::PortfolioView,
     request,
 };
+use crate::workbench::WORK_GUIDE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -48,29 +49,19 @@ impl Unconnected {
     }
 }
 
-const D3A: &str = "docs/plans/design/work-design/modules/30-tui-work-interaction.md#d3a-契约-1-其余对象的入口矩阵";
-const DESKTOP: &str =
-    "docs/plans/design/work-design/modules/31-desktop-work-interaction.md#91-跨面差异表x01x19";
-const WP21_WRITES: &str =
-    "docs/plans/plan/v2/WP21-control-plane-protocol.v2.md#68-写面统一命令幂等与-cas";
-const WP21_RECOVERY: &str =
-    "docs/plans/plan/v2/WP21-control-plane-protocol.v2.md#612-空态错误态断线态恢复态";
-const WP15_OPERATIONS: &str =
-    "docs/plans/plan/v2/WP15-commands-tui.v2.md#wp15-ac12-compile-sub-pmhandoff记忆与-portfolios5";
-const WP15_MEMORY: &str =
-    "docs/plans/plan/v2/WP15-commands-tui.v2.md#wp15-ac36-记忆候选与-returnview-四段s2s5";
-const WP15_BUDGET: &str = "docs/plans/plan/v2/WP15-commands-tui.v2.md#wp15-ac11-预算账本与降级s5";
+const WORK_RECOVERY_GUIDE: &str = "docs/guide/troubleshooting.md#模型fleetwork-和工作流";
+const MEMORY_GUIDE: &str = "docs/guide/memory.md#管理记忆";
 
 const fn unconnected(phase: Phase, doc_url: &'static str) -> Unconnected {
     Unconnected { phase, doc_url }
 }
 
-pub const BUDGET_RELEASE: Unconnected = unconnected(Phase::S5, WP15_BUDGET);
-pub const COMPILE_DEFERRED: Unconnected = unconnected(Phase::S5, WP15_OPERATIONS);
-pub const SUBPM_DEFERRED: Unconnected = unconnected(Phase::S5, WP15_OPERATIONS);
-pub const MEMORY_DELETE: Unconnected = unconnected(Phase::S5, WP15_MEMORY);
-pub const MEMORY_SEARCH: Unconnected = unconnected(Phase::S5, WP15_MEMORY);
-pub const PORTFOLIO_DEFERRED: Unconnected = unconnected(Phase::S5, WP15_OPERATIONS);
+pub const BUDGET_RELEASE: Unconnected = unconnected(Phase::S5, WORK_GUIDE);
+pub const COMPILE_DEFERRED: Unconnected = unconnected(Phase::S5, WORK_GUIDE);
+pub const SUBPM_DEFERRED: Unconnected = unconnected(Phase::S5, WORK_GUIDE);
+pub const MEMORY_DELETE: Unconnected = unconnected(Phase::S5, MEMORY_GUIDE);
+pub const MEMORY_SEARCH: Unconnected = unconnected(Phase::S5, MEMORY_GUIDE);
+pub const PORTFOLIO_DEFERRED: Unconnected = unconnected(Phase::S5, WORK_GUIDE);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GovernanceObject {
@@ -240,27 +231,27 @@ use GovernanceObject as Object;
 use Phase::*;
 
 pub const GOVERNANCE_REGISTRY: [GovernanceEntry; 12] = [
-    GovernanceEntry::disabled(Object::Profile, S6, D3A),
-    GovernanceEntry::disabled(Object::Scheduler, S6, D3A),
-    GovernanceEntry::disabled(Object::Workspace, S5, D3A),
-    GovernanceEntry::disabled(Object::Integration, S6, D3A),
-    GovernanceEntry::disabled(Object::RecoveryDeadLetter, S5, WP21_RECOVERY),
-    GovernanceEntry::disabled(Object::EgressTrust, S6, D3A),
+    GovernanceEntry::disabled(Object::Profile, S6, WORK_GUIDE),
+    GovernanceEntry::disabled(Object::Scheduler, S6, WORK_GUIDE),
+    GovernanceEntry::disabled(Object::Workspace, S5, WORK_GUIDE),
+    GovernanceEntry::disabled(Object::Integration, S6, WORK_GUIDE),
+    GovernanceEntry::disabled(Object::RecoveryDeadLetter, S5, WORK_RECOVERY_GUIDE),
+    GovernanceEntry::disabled(Object::EgressTrust, S6, WORK_GUIDE),
     GovernanceEntry {
         object: Object::Audit,
         access: GovernanceAccess::AuditDetail {
-            advanced: unconnected(S6, D3A),
+            advanced: unconnected(S6, WORK_GUIDE),
         },
     },
-    GovernanceEntry::disabled(Object::Model, S6, D3A),
-    GovernanceEntry::disabled(Object::Connector, S6, D3A),
+    GovernanceEntry::disabled(Object::Model, S6, WORK_GUIDE),
+    GovernanceEntry::disabled(Object::Connector, S6, WORK_GUIDE),
     GovernanceEntry {
         object: Object::Grants,
         access: GovernanceAccess::GrantsRevoke {
-            list: unconnected(S3, D3A),
+            list: unconnected(S3, WORK_GUIDE),
         },
     },
-    GovernanceEntry::disabled(Object::WorkScopeHeaderViewerAccess, S6, D3A),
+    GovernanceEntry::disabled(Object::WorkScopeHeaderViewerAccess, S6, WORK_GUIDE),
     GovernanceEntry {
         object: Object::Portfolio,
         access: GovernanceAccess::PortfolioRead,
@@ -367,7 +358,7 @@ use DesktopClassification::*;
 use EntryId::M30;
 use EntryState::Connected;
 
-const DESKTOP_UNCONNECTED: EntryState = EntryState::Unconnected(unconnected(S6, DESKTOP));
+const DESKTOP_UNCONNECTED: EntryState = EntryState::Unconnected(unconnected(S6, WORK_GUIDE));
 
 pub const WORK_ENTRY_MATRIX: [EntryRow; 37] = [
     terminal(
@@ -476,7 +467,7 @@ pub const WORK_ENTRY_MATRIX: [EntryRow; 37] = [
         Connected(&[5]),
     ),
     EntryRow {
-        contract: Some(EntryState::Unconnected(unconnected(S4, WP21_WRITES))),
+        contract: Some(EntryState::Unconnected(unconnected(S4, WORK_GUIDE))),
         ..terminal(
             16,
             "Structured plan and contract review",

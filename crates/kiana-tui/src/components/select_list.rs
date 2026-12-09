@@ -36,6 +36,7 @@
 use std::sync::Arc;
 
 use crate::components::text_component::StyleFn;
+use crate::fuzzy::fuzzy_filter_fields;
 use crate::keybindings::get_keybindings;
 use crate::text::{trim_js, truncate_to_width, visible_width};
 use crate::tui::{
@@ -60,7 +61,7 @@ pub const MIN_DESCRIPTION_WIDTH: f64 = 10.0;
 /// 列表条目（TS `SelectItem`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectItem {
-    /// 过滤键：`set_filter` 按它的**小写前缀**匹配；`label` 为空时也用它做显示文本。
+    /// 条目值，可用于模糊搜索。`label` 为空时也用它做显示文本。
     pub value: String,
     /// 显示文本；空串回退到 `value`（TS `item.label || item.value`）。
     pub label: String,
@@ -120,7 +121,7 @@ pub struct SelectListTheme {
     pub description: StyleFn,
     /// 可见窗口没有覆盖全部条目时，那行 `(选中序号/总数)` 的样式。
     pub scroll_info: StyleFn,
-    /// 空列表提示 `"  No matching commands"` 的样式。
+    /// 空列表提示的样式。
     pub no_match: StyleFn,
 }
 
@@ -226,9 +227,7 @@ pub struct SelectList {
 
 impl SelectList {
     /// `constructor(items, maxVisible, theme, layout = {})`。
-    ///
-    /// `items` 被取走所有权并克隆一份给 `filtered_items`；`max_visible` 原样保存（0 合法）。
-    /// 初始选中下标为 0，三个回调都是 `None`。
+    /// `max_visible` 可以为 0。
     pub fn new(
         items: Vec<SelectItem>,
         max_visible: usize,
@@ -243,11 +242,15 @@ impl SelectList {
             max_visible,
             theme,
             layout,
-            empty_message: "  No matching commands".to_string(),
+            empty_message: "  No matching items".to_string(),
             on_select: None,
             on_cancel: None,
             on_selection_change: None,
         }
+    }
+
+    pub(crate) fn set_max_visible(&mut self, max_visible: usize) {
+        self.max_visible = max_visible;
     }
 
     /// Sets the message rendered when the select list has no visible rows.
@@ -255,20 +258,17 @@ impl SelectList {
         self.empty_message = message.into();
     }
 
-    /// `setFilter(filter)`：按 value 的小写前缀过滤，并重置选择。
+    /// 按条目标签和值进行模糊匹配，按相关性排序，并重置选择。
     ///
-    /// 大小写不敏感（两边都转小写），且每次都从 `items` 全量重算，不在旧结果上二次过滤。
+    /// 大小写不敏感，每次都从完整列表重新匹配。
     /// 无论结果是否为空都把 `selected_index` 置 0；不调用 `on_selection_change`，调用方需要
     /// 自己安排后续渲染。
     pub fn set_filter(&mut self, filter: &str) {
-        let needle = filter.to_lowercase();
-        self.filtered_items = self
-            .items
-            .iter()
-            .filter(|item| item.value.to_lowercase().starts_with(&needle))
-            .cloned()
-            .collect();
+        self.filtered_items = fuzzy_filter_fields(self.items.clone(), filter, |item| {
+            [item.label.clone(), item.value.clone()]
+        });
         self.selected_index = 0;
+        self.mouse_pressed_index = None;
     }
 
     /// `setSelectedIndex(index)`：夹取到 `[0, len-1]`。
@@ -490,9 +490,9 @@ impl Component for SelectList {
     fn render(&mut self, width: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
 
-        // 空列表只有一行提示（文案逐字同 TS），且不做宽度截断——超宽时由上层裁剪。
         if self.filtered_items.is_empty() {
-            lines.push((self.theme.no_match)(&self.empty_message));
+            let message = (self.theme.no_match)(&self.empty_message);
+            lines.push(truncate_to_width(&message, width, "...", false));
             return lines;
         }
 

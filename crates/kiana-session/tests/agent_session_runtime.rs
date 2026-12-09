@@ -21,7 +21,7 @@ use kiana_session::agent_session_runtime::{
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use serde_json::json;
 
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use session_support::{
     RuntimeHost, RuntimeHostOptions, install_engine, message_text, run, runtime_host,
 };
@@ -1343,4 +1343,76 @@ fn _unused(host: &RuntimeHost, options: NewSessionOptionsInput, switch: SwitchSe
     let _ = host;
     let _ = options;
     let _ = switch;
+}
+
+#[tokio::test]
+async fn factory_failure_preserves_the_live_in_memory_session() {
+    run(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        let host = runtime_host(RuntimeHostOptions {
+            cwd: Some(cwd.into()),
+            session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+            ..Default::default()
+        })
+        .await;
+        let session = host.runtime.session();
+        session
+            .prompt("original".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let leaf = session.session_manager().get_leaf_id().unwrap().to_owned();
+        let runtime = kiana_session::agent_session_runtime::AgentSessionRuntime::new(
+            session.clone(),
+            host.runtime.services(),
+            Arc::new(|_| {
+                Box::pin(async { Err(AgentSessionRuntimeError::Other("factory failure".into())) })
+            }),
+            Vec::new(),
+            None,
+        );
+        let other = runtime_host(RuntimeHostOptions {
+            cwd: Some(cwd.into()),
+            ..Default::default()
+        })
+        .await;
+        let target = other.runtime.session();
+        target
+            .prompt("target".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let target_file = target.session_file().unwrap();
+        assert!(matches!(
+            runtime.switch_session(&target_file, None).await,
+            Err(AgentSessionRuntimeError::Other(message)) if message == "factory failure"
+        ));
+        assert!(runtime.new_session(None).await.is_err());
+        assert!(
+            runtime
+                .fork(
+                    &leaf,
+                    Some(ForkSessionOptions {
+                        position: Some(ForkPosition::At),
+                        ..Default::default()
+                    })
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            runtime.session().session_manager().get_leaf_id(),
+            Some(leaf.as_str())
+        );
+        session
+            .prompt("after failure".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        host.runtime
+            .switch_session(&target_file, None)
+            .await
+            .unwrap();
+        other.dispose().await;
+        host.dispose().await;
+    })
+    .await;
 }

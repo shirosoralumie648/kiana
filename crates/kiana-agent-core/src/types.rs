@@ -337,22 +337,9 @@ pub struct AgentToolCallOutcome {
 /// 进度。`Send + Sync` 是回调跨任务传递的要求。
 pub type AgentToolUpdateCallback = std::sync::Arc<dyn Fn(AgentToolResult<JsonValue>) + Send + Sync>;
 
-/// `ToolExecutionMode`。
-///
-/// 一次 assistant 回复里多个工具调用的调度方式。配置级
-/// （[`AgentLoopConfig::tool_execution`]）与工具级（[`AgentTool::execution_mode`]）都参与
-/// 判定：只要配置为 `Sequential`，或批次里**任一**工具声明了 `Sequential`，整批就按顺序
-/// 执行；否则走并行分支。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolExecutionMode {
-    /// 逐个执行：前一个工具（含 `afterToolCall`）结束后才开始下一个。
-    Sequential,
-    /// 并行推进：先顺序预检（逐个发 `tool_execution_start`、执行 `prepareArguments` 与参数
-    /// 校验、等待 `beforeToolCall`），再把已准备好的调用并发执行；每个 `execute` 完成后
-    /// 立即做自己的 `afterToolCall`。
-    Parallel,
-}
+pub use crate::tool_concurrency::{
+    ConcurrencySafety, DEFAULT_MAX_TOOL_CONCURRENCY, ToolExecutionMode,
+};
 
 /// `QueueMode`。
 ///
@@ -401,8 +388,7 @@ pub struct AgentTool {
     #[allow(clippy::type_complexity)]
     pub prepare_arguments:
         Option<std::sync::Arc<dyn Fn(&mut JsonValue) -> Option<JsonValue> + Send + Sync>>,
-    /// 工具级执行模式；`Some(Sequential)` 会把所在批次强制改为顺序执行，`Some(Parallel)`
-    /// 不能覆盖配置级的 `Sequential`（判定见 [`ToolExecutionMode`]）。
+    /// 兼容旧的工具级声明。`Sequential` 强制当前调用独占，`Parallel` 声明可共享执行。
     pub execution_mode: Option<ToolExecutionMode>,
     /// Recovery policy for an effect whose durable intent exists but whose outcome is unknown.
     ///
@@ -448,6 +434,12 @@ pub enum ReplayPolicy {
 /// 一个 `is_error: true` 的工具结果并保留耗时，**不会**让整轮 run 失败；随后
 /// `afterToolCall` 仍会收到这个结果并可以覆盖它。
 pub trait AgentToolExecute: Send + Sync {
+    /// 可选的参数级并发声明，覆盖静态 `Parallel` 声明。未声明的工具默认独占。
+    /// 调度器可按原始参数预分组，并按传给工具的最终参数再次判定。实现应为纯函数。
+    fn concurrency_safety(&self, _params: &JsonValue) -> Option<ConcurrencySafety> {
+        None
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -478,7 +470,7 @@ pub struct AgentToolError {
 /// `convert_to_llm` 转成 `Message`（与 TS 的会话写入路径一致）。
 ///
 /// `tools` 是运行期工具集：`None` 与 `Some(vec![])` 对 agent loop 等价——都表示没有可调用
-/// 工具，模型发起的调用会得到「Tool 工具名 not found」的错误结果。
+/// 工具，模型发起的调用会得到错误结果。存在相似的已注册工具时，错误会附上名称建议。
 #[derive(Clone, Default)]
 pub struct AgentContext {
     /// Transcript visible to the model.
@@ -943,8 +935,10 @@ pub struct AgentLoopConfig {
     pub get_steering_messages: Option<GetMessagesFn>,
     /// 内层循环准备停止时取 follow-up 消息；非空则继续下一轮。
     pub get_follow_up_messages: Option<GetMessagesFn>,
-    /// 工具批次调度方式；`None` 走并行分支（除非批次内有工具声明 `Sequential`）。
+    /// 工具调度模式。`None` 允许按并发安全级别分组执行。
     pub tool_execution: Option<ToolExecutionMode>,
+    /// 共享工具的并发上限，零按 1 处理。
+    pub max_tool_concurrency: usize,
     /// 工具执行前的钩子；`None` 表示不做拦截/改写。
     pub before_tool_call: Option<BeforeToolCallFn>,
     /// 工具执行后的钩子；`None` 表示不合并额外结果。
@@ -953,6 +947,8 @@ pub struct AgentLoopConfig {
     pub loop_guard: Option<crate::loop_guard::LoopGuardHandle>,
     /// turn / token / cost / wall-clock 预算；`None` 表示不启用。
     pub budget: Option<crate::budget::BudgetHandle>,
+    /// 连续成功文件修改触发验证提醒的阈值。`None` 或零关闭提醒。
+    pub post_edit_reminder_threshold: Option<usize>,
 }
 
 /// 缺省配置：所有钩子为 `None`，`model` 为 `Model::default()`。
@@ -966,15 +962,7 @@ impl Default for AgentLoopConfig {
         AgentLoopConfig {
             options: SimpleStreamOptions::default(),
             model: Model::default(),
-            convert_to_llm: std::sync::Arc::new(|messages| {
-                messages
-                    .into_iter()
-                    .filter_map(|m| match m {
-                        AgentMessage::Standard(msg) => Some(msg),
-                        AgentMessage::Custom(_) => None,
-                    })
-                    .collect()
-            }),
+            convert_to_llm: std::sync::Arc::new(project_standard_messages),
             transform_context: None,
             get_api_key: None,
             finish_turn: None,
@@ -983,10 +971,12 @@ impl Default for AgentLoopConfig {
             get_steering_messages: None,
             get_follow_up_messages: None,
             tool_execution: None,
+            max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
             before_tool_call: None,
             after_tool_call: None,
             loop_guard: None,
             budget: None,
+            post_edit_reminder_threshold: Some(2),
         }
     }
 }
@@ -1003,6 +993,16 @@ impl AgentLoopConfig {
         self.budget = Some(budget);
         self
     }
+}
+
+fn project_standard_messages(messages: Vec<AgentMessage>) -> Vec<kiana_ai::types::Message> {
+    messages
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::Standard(message) => Some(message),
+            AgentMessage::Custom(_) => None,
+        })
+        .collect()
 }
 
 /// `transformContext`。

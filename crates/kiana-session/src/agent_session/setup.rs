@@ -6,7 +6,7 @@ use kiana_ai::auth::context::default_provider_auth_context;
 use kiana_ai::auth::resolve::overlay_env_auth_context;
 use kiana_ai::auth::types::AuthContext;
 use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
-use kiana_hooks::HookTrust;
+use kiana_policy::hooks::HookTrust;
 #[cfg(test)]
 use kiana_sandbox::{SandboxDecision, SandboxPolicy, ToolInput};
 
@@ -68,7 +68,7 @@ pub(super) fn workspace_paths(
         .flatten()
         .filter_map(JsonValue::as_str)
         .filter(|path| !path.is_empty())
-        .map(|path| kiana_permissions::resolve_permission_path(cwd, path))
+        .map(|path| kiana_policy::resolve_permission_path(cwd, path))
 }
 
 /// 从设置管理器读取文件加载、合并和权限规则诊断，供 CLI 在构建会话前展示。
@@ -509,9 +509,9 @@ pub(super) fn output_language_from(
 }
 
 /// 校验一次即将分发的请求是否由会话编译器签发（faux 脚本化 provider 除外）。
-///
 /// 主请求、子代理与内部摘要共用这一实现：digest 覆盖 LLM 消息与回放出的工具名，
 /// 匹配即消费；缺失或漂移都写回 typed error，调用方零请求。
+#[allow(clippy::result_large_err)]
 pub(super) fn verify_dispatch_attestation(
     model: &Model,
     context: &TranscriptContext,

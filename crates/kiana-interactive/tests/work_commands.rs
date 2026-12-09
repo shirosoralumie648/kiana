@@ -39,6 +39,7 @@ fn snapshot() -> ForegroundSnapshot {
 #[test]
 fn every_m30_row_registers_a_local_wire_or_unconnected_route() {
     use CommandRoute::{Approval, Detail, Local, Read, Unconnected, Work, WriteMethod};
+    let work_guide = "docs/guide/interactive-mode.md#work-工作台";
     for (input, expected) in [
         ("", Local(LocalAction::Open)),
         ("help", Local(LocalAction::Help)),
@@ -176,9 +177,12 @@ fn every_m30_row_registers_a_local_wire_or_unconnected_route() {
     ] {
         let resolved = route(input);
         assert!(
-            matches!(resolved, Unconnected { phase: actual, doc_url } if actual == phase && doc_url.starts_with("docs/"))
+            matches!(resolved, Unconnected { phase: actual, doc_url } if actual == phase && doc_url == work_guide)
         );
-        assert!(resolved.unconnected_label().unwrap().contains(phase));
+        assert_eq!(
+            resolved.unconnected_label().unwrap(),
+            format!("Unconnected · {phase} · {work_guide}")
+        );
         assert_eq!(
             resolved
                 .read_requests("unused", None, &Map::new())
@@ -189,7 +193,7 @@ fn every_m30_row_registers_a_local_wire_or_unconnected_route() {
     }
     assert!(matches!(
         route("subpm").availability(&[]),
-        Unconnected { phase: "S5", .. }
+        Unconnected { phase: "S5", doc_url } if doc_url == work_guide
     ));
     assert_eq!(
         route("subpm").availability(&["sub_pm.tree".into()]),
@@ -228,11 +232,13 @@ fn shortcuts_use_slash_equivalents_and_candidates_use_focus_cas() {
     assert_eq!(keybinding("app.work.plan.diff"), Some(route("plan diff")));
     assert_eq!(keybinding("app.work.focus.10"), None);
     let mut snapshot = snapshot();
-    let mut board = BoardContent::default();
-    board.sub_pm_trees = serde_json::from_value(
-        json!([{"work_uid":"w_01","children":[{"work_uid":"child","lifecycle":"Open"}]}]),
-    )
-    .unwrap();
+    let board = BoardContent {
+        sub_pm_trees: serde_json::from_value(
+            json!([{"work_uid":"w_01","children":[{"work_uid":"child","lifecycle":"Open"}]}]),
+        )
+        .unwrap(),
+        ..BoardContent::default()
+    };
     snapshot.candidates = serde_json::from_value(
         json!([{"work_uid":"child","reference":"Sub-PM"}, {"work_uid":"root","reference":"Root"}]),
     )

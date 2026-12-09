@@ -4,12 +4,17 @@
 
 mod args;
 mod profile;
+#[cfg(target_os = "macos")]
+mod scratch;
 
+pub(crate) use args::build_command_with_scratch;
 pub use args::{SEATBELT_EXECUTABLE, build_command, probe_seatbelt, probe_seatbelt_at};
 pub use profile::{
     SeatbeltProfile, SeatbeltProfileError, SeatbeltProfileOptions, build_profile,
     normalize_seatbelt_path,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use scratch::{SessionScratch, set_scratch_environment};
 
 #[cfg(test)]
 mod tests;

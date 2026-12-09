@@ -20,8 +20,8 @@ use kiana_session_core::messages::{
     CustomMessage, CustomRole,
 };
 use kiana_session_core::session_manager::{CustomEntry, CustomEntryType};
-use kiana_theme::theme::get_markdown_theme;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme::get_markdown_theme;
 use kiana_tui::tui::{Component, TuiMouseButton, TuiMouseEvent, TuiMouseEventType};
 
 use kiana_interactive::components::assistant_message::AssistantMessageComponent;
@@ -38,7 +38,7 @@ const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 const BG_RESET: &str = "\x1b[49m";
 
 fn init_dark() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
 }
 
 fn text(value: &str) -> AssistantContentBlock {

@@ -167,9 +167,18 @@ pub fn install_old(root: &Path, version: &str) {
     }
 }
 
+pub const UPDATE_KEY_ID: &str = "kiana-test-release";
+// Fixture manifests are signed with the RFC 8032 Ed25519 test 1 key.
+pub const UPDATE_PUBLIC_KEY: &str =
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
 pub fn update_command(workspace: &Workspace, root: &Path, manifest: &str) -> Command {
     let mut command = workspace.command();
     command
+        .env(
+            "KIANA_RELEASE_UPDATE_KEYS",
+            format!("{UPDATE_KEY_ID}={UPDATE_PUBLIC_KEY}"),
+        )
         .args(["update", "--self", "--install-root"])
         .arg(root)
         .args(["--manifest", manifest]);

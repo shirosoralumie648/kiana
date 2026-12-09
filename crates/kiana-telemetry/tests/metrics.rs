@@ -309,7 +309,7 @@ async fn binds_schema_names_kinds_metadata_and_exact_measurement_attributes() {
     );
 
     // `expect(() => JSON.stringify(traffic)).not.toThrow()`。
-    let json = serde_json::to_string(&traffic()).expect("schema serializes");
+    let json = kiana_json::stringify(&serde_json::to_value(traffic()).expect("schema serializes"));
     assert!(json.contains("\"network.bytes\""));
 }
 

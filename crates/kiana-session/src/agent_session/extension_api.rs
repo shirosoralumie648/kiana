@@ -27,6 +27,15 @@ impl AgentSession {
         self.core.hook_audit_records()
     }
 
+    /// Install the host UI before dispatching extension calls for this session.
+    pub fn set_extension_ui(&self, ui: Arc<dyn ExtensionUiContext>, mode: ExtensionMode) {
+        *lock(&self.core.extension_ui_context) = Some(Arc::clone(&ui));
+        *lock(&self.core.extension_mode) = mode;
+        if let Some(runner) = self.core.runner() {
+            runner.set_ui_context(Some(ui), mode);
+        }
+    }
+
     /// `bindExtensions(bindings)`。
     pub async fn bind_extensions(&self, bindings: ExtensionBindings) {
         if let Some(ui) = bindings.ui_context {
@@ -230,10 +239,15 @@ mod tests {
     async fn reload_refreshes_memory_without_a_runner() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap();
+        let paths = ScopePaths::legacy_project_at(dir.path());
         let mut settings = Settings::default();
         settings.extra.insert(
             "memory".into(),
-            serde_json::json!({"enabled": true, "scopes": {"user": false}}),
+            serde_json::json!({
+                "enabled": true,
+                "root": paths.root.to_str().unwrap(),
+                "scopes": {"user": false}
+            }),
         );
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -252,7 +266,6 @@ mod tests {
                 assert!(session.memory_enabled());
                 assert!(session.memory_prompt_index().is_none());
 
-                let paths = ScopePaths::project_at(dir.path());
                 let store = MemoryStore::open(paths, MemoryConfig::default()).unwrap();
                 MemoryService::trusted(store)
                     .apply(

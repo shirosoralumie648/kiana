@@ -4,13 +4,14 @@
 //!
 //! TS 在 Node/Bun 下用动态 `import("node:fs")`/`import("node:os")`/`import("node:path")`
 //! 探测 Google Application Default Credentials 文件；浏览器构建里这三个模块永远是 `null`。
-//! Rust 侧用 `std::path::Path::exists` 探测文件、用 `HOME` 展开默认 ADC 路径（不引额外依赖）。
+//! 默认 ADC 凭据位于 Linux/macOS 的 `~/.config/gcloud` 或 Windows 的 `%APPDATA%\gcloud`。
 //!
 //! 语义要点（逐字照抄 TS）：
 //! - `findEnvKeys` 只报**真实的 API key 环境变量**，不含 AWS profile / IAM / ADC 这类“环境凭据”；
 //! - `github-copilot` 只认 `COPILOT_GITHUB_TOKEN`（**不是** `GH_TOKEN`/`GITHUB_TOKEN`）；
 //! - `anthropic` 的发现顺序是 `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_OAUTH_TOKEN` → `ANTHROPIC_API_KEY`，
 //!   但 `getEnvApiKey` **跳过** `ANTHROPIC_AUTH_TOKEN`（它必须走 `Authorization: Bearer`）；
+//! - Gemini 优先使用 `GEMINI_API_KEY`，其次使用 `GOOGLE_API_KEY`；
 //! - `google-vertex` 在 ADC 文件 + project + location 齐备时返回字面量 `"<authenticated>"`；
 //! - `amazon-bedrock` 在任一 AWS 凭据来源存在时返回 `"<authenticated>"`。
 //!
@@ -36,8 +37,8 @@
 //! # 缓存与并发
 //!
 //! - Vertex ADC 的探测结果缓存在进程级 `VERTEX_ADC_CACHE`（`Mutex<Option<bool>>`）。
-//!   只有“调用方 scoped `env` 里显式给出的 `GOOGLE_APPLICATION_CREDENTIALS`”每次重新检查文件、
-//!   **不写缓存**（不同调用方可能带不同 `env`）；其余路径（进程环境变量或默认路径）只探测一次。
+//!   调用方 scoped `env` 提供凭据路径或配置目录时每次重新检查文件，**不写缓存**；
+//!   其余路径（进程环境变量或默认路径）只探测一次。
 //! - 缓存一旦写入就不会感知后续文件系统/环境变化，直到进程重启或测试调用
 //!   [`reset_vertex_adc_credentials_cache`]。
 //! - 探测路径（`has_vertex_adc_credentials`）在锁中毒时取回内部值继续
@@ -50,8 +51,8 @@
 //! - `"<authenticated>"` 不是可发送的密钥：`compat` 的 `with_env_api_key*` 会显式跳过它，
 //!   由对应适配器自行解析 ambient 凭据（见 `compat.rs` 的 `AMBIENT_AUTH_MARKER`）。任何新
 //!   调用方都必须做同样的过滤，否则会把字面量当 API key 发给服务商。
-//! - `default_adc_path` 只读 `HOME`，不展开 `~`、也不读平台专属的用户目录变量。
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::types::ProviderEnv;
@@ -80,6 +81,14 @@ pub const ANTHROPIC_IDENTITY_TOKEN_FILE_ENV: &str = "ANTHROPIC_IDENTITY_TOKEN_FI
 /// `ANTHROPIC_WORKSPACE_ID`。
 pub const ANTHROPIC_WORKSPACE_ID_ENV: &str = "ANTHROPIC_WORKSPACE_ID";
 
+/// Ordered Gemini key candidates. Keep the original variable first for existing users.
+pub(crate) const GEMINI_API_KEY_ENV_VARS: &[&str] = &["GEMINI_API_KEY", "GOOGLE_API_KEY"];
+
+#[cfg(windows)]
+const ADC_DIRECTORY_ENV: &str = "APPDATA";
+#[cfg(not(windows))]
+const ADC_DIRECTORY_ENV: &str = "HOME";
+
 /// `cachedVertexAdcCredentialsExists`：`None` 表示尚未探测，`Some` 是“默认路径或进程环境里
 /// 的 `GOOGLE_APPLICATION_CREDENTIALS` 文件存在”的缓存结果。
 ///
@@ -101,7 +110,7 @@ pub fn reset_vertex_adc_credentials_cache() {
 /// 文件存在即为真。
 ///
 /// 分两条路径：
-/// 1. 调用方 scoped `env` 里显式给出的路径——**每次**检查、不写缓存，因为不同调用方可能
+/// 1. 调用方 scoped `env` 里显式给出的路径或配置目录——**每次**检查、不写缓存，因为不同调用方可能
 ///    传不同的 `env`；
 /// 2. 否则先看 `get_provider_env_value`（scoped → 进程环境），再回落到
 ///    [`default_adc_path`]，结果写入进程级缓存。
@@ -109,11 +118,18 @@ pub fn reset_vertex_adc_credentials_cache() {
 /// 空字符串路径按“未给出”处理（`filter(|path| !path.is_empty())`），与模块文档的 `||`
 /// 语义一致。缓存锁中毒时取回内部值继续，不会因为别的线程 panic 而永久失败。
 fn has_vertex_adc_credentials(env: Option<&ProviderEnv>) -> bool {
-    if let Some(explicit) = env
-        .and_then(|env| env.get("GOOGLE_APPLICATION_CREDENTIALS"))
-        .filter(|path| !path.is_empty())
-    {
-        return std::path::Path::new(explicit).exists();
+    let candidate = || {
+        get_provider_env_value("GOOGLE_APPLICATION_CREDENTIALS", env)
+            .map(PathBuf::from)
+            .or_else(|| default_adc_path(env))
+            .is_some_and(|path| path.is_file())
+    };
+    if env.is_some_and(|env| {
+        ["GOOGLE_APPLICATION_CREDENTIALS", ADC_DIRECTORY_ENV]
+            .iter()
+            .any(|&name| env.get(name).is_some_and(|value| !value.is_empty()))
+    }) {
+        return candidate();
     }
     let mut cache = match VERTEX_ADC_CACHE.lock() {
         Ok(cache) => cache,
@@ -122,34 +138,29 @@ fn has_vertex_adc_credentials(env: Option<&ProviderEnv>) -> bool {
     if let Some(cached) = *cache {
         return cached;
     }
-    let candidate = match get_provider_env_value("GOOGLE_APPLICATION_CREDENTIALS", env) {
-        Some(path) => Some(std::path::PathBuf::from(path)),
-        None => default_adc_path(),
-    };
-    let exists = candidate.is_some_and(|path| path.exists());
+    let exists = candidate();
     *cache = Some(exists);
     exists
 }
 
-/// `join(homedir(), ".config", "gcloud", "application_default_credentials.json")`。
-///
-/// 只读 `HOME`：未设置或为空串时返回 `None`（没有可探测的默认位置）。不展开 `~`，也不
-/// 读取其它用户目录变量；因此 `HOME` 不可用的环境不会自动发现 ADC，调用方应通过
-/// `GOOGLE_APPLICATION_CREDENTIALS` 显式提供路径。
-fn default_adc_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    Some(
-        std::path::PathBuf::from(home)
-            .join(".config")
-            .join("gcloud")
-            .join("application_default_credentials.json"),
-    )
+pub(crate) fn gcloud_adc_path(config_dir: &Path) -> PathBuf {
+    config_dir
+        .join("gcloud")
+        .join("application_default_credentials.json")
+}
+
+/// Resolves the platform's well-known gcloud file from the provider or process environment.
+pub(crate) fn default_adc_path(env: Option<&ProviderEnv>) -> Option<PathBuf> {
+    let directory = PathBuf::from(get_provider_env_value(ADC_DIRECTORY_ENV, env)?);
+    #[cfg(not(windows))]
+    let directory = directory.join(".config");
+    Some(gcloud_adc_path(&directory))
 }
 
 /// `getApiKeyEnvVars(provider)`：该 provider 认哪些 API key 环境变量（按发现顺序）。
 ///
 /// 返回 `None` 表示 TS 的 `undefined`：provider 未知，或它根本没有 API key 变量
-/// （`amazon-bedrock` 只有 ambient 凭据）。`anthropic` 是唯一的多变量 provider；
+/// （`amazon-bedrock` 只有 ambient 凭据）。`anthropic` 与 `google` 支持多个变量；
 /// `github-copilot` 是变量名（`COPILOT_GITHUB_TOKEN`）与 provider id 不同名的单变量特例；
 /// 其余 provider 恰好一个。`google-vertex` 的 `GOOGLE_CLOUD_API_KEY` 只是候选之一，ADC
 /// 回退在 [`get_env_api_key`] 里单独判断。
@@ -165,6 +176,9 @@ pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
             ANTHROPIC_API_KEY_ENV,
         ]);
     }
+    if provider == "google" {
+        return Some(GEMINI_API_KEY_ENV_VARS.to_vec());
+    }
     let env_var = match provider {
         "ant-ling" => "ANT_LING_API_KEY",
         "qwen-token-plan" => "QWEN_TOKEN_PLAN_API_KEY",
@@ -174,7 +188,6 @@ pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
         "azure" => "AZURE_OPENAI_API_KEY",
         "nvidia" => "NVIDIA_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
-        "google" => "GEMINI_API_KEY",
         "google-vertex" => "GOOGLE_CLOUD_API_KEY",
         "groq" => "GROQ_API_KEY",
         "cerebras" => "CEREBRAS_API_KEY",
@@ -194,8 +207,6 @@ pub fn get_api_key_env_vars(provider: &str) -> Option<Vec<&'static str>> {
         "fireworks" => "FIREWORKS_API_KEY",
         "together" => "TOGETHER_API_KEY",
         "baseten" => "BASETEN_API_KEY",
-        "opencode" => "OPENCODE_API_KEY",
-        "opencode-go" => "OPENCODE_API_KEY",
         "kimi-coding" => "KIMI_API_KEY",
         "meta" => "META_API_KEY",
         "cloudflare-workers-ai" => "CLOUDFLARE_API_KEY",
@@ -328,15 +339,42 @@ mod tests {
     }
 
     #[test]
-    fn the_default_adc_path_lives_under_the_home_directory() {
-        let path = default_adc_path();
-        match std::env::var_os("HOME") {
-            Some(home) if !home.is_empty() => {
-                let path = path.expect("HOME is set");
-                assert!(path.starts_with(std::path::PathBuf::from(home)));
-                assert!(path.ends_with("application_default_credentials.json"));
-            }
-            _ => assert!(path.is_none()),
+    fn gemini_prefers_its_original_variable_and_accepts_the_google_alias() {
+        let mut env = ProviderEnv::from([
+            ("GEMINI_API_KEY".into(), "gemini-test-key".into()),
+            ("GOOGLE_API_KEY".into(), "google-test-key".into()),
+        ]);
+        assert_eq!(
+            find_env_keys("google", Some(&env)).as_deref(),
+            Some(GEMINI_API_KEY_ENV_VARS)
+        );
+        assert_eq!(
+            get_env_api_key("google", Some(&env)).as_deref(),
+            Some("gemini-test-key")
+        );
+        env["GEMINI_API_KEY"].clear();
+        // A scoped empty value falls through to the process environment by design.
+        if get_provider_env_value("GEMINI_API_KEY", None).is_none() {
+            assert_eq!(
+                get_env_api_key("google", Some(&env)).as_deref(),
+                Some("google-test-key")
+            );
         }
+    }
+
+    #[test]
+    fn default_adc_path_uses_the_platform_config_directory() {
+        let mut env = ProviderEnv::new();
+        env.insert(ADC_DIRECTORY_ENV.into(), "test-user-directory".into());
+        let root = PathBuf::from("test-user-directory");
+        #[cfg(not(windows))]
+        let root = root.join(".config");
+        assert_eq!(
+            default_adc_path(Some(&env)),
+            Some(
+                root.join("gcloud")
+                    .join("application_default_credentials.json")
+            )
+        );
     }
 }

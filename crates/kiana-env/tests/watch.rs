@@ -199,7 +199,38 @@ fn a_directory_budget_reports_an_error() {
             "maxDirectories": 1,
         }),
     );
-    assert_error(&failure, "EINVAL", "Watched paths exceed 1 directories");
+    assert_error(
+        &failure,
+        "max_directories",
+        "Watched paths exceed 1 directories",
+    );
+    assert_eq!(failure["maxDirectories"], 1);
+    assert_eq!(failure["path"], dir.join("a"));
+}
+
+#[test]
+fn a_running_watch_identifies_the_directory_that_exceeded_its_budget() {
+    let dir = TempDir::new("watch-rescan-budget");
+    let mut daemon = Daemon::start(&[]);
+    daemon.handshake();
+    daemon.request(
+        1,
+        "watch",
+        json!({
+            "targets": [{ "path": dir.str(), "recursive": true }],
+            "mode": "polling",
+            "pollIntervalMs": 50,
+            "maxDirectories": 1,
+        }),
+    );
+    ready(&mut daemon, 1);
+    dir.write("large/data.txt", b"");
+    let event = daemon.wait_event(1, Duration::from_secs(5));
+    assert_eq!(event.json["kind"], "error");
+    assert_eq!(event.json["code"], "max_directories");
+    assert_eq!(event.json["maxDirectories"], 1);
+    assert_eq!(event.json["path"], dir.join("large"));
+    assert_eq!(daemon.reply(1).json, json!({}));
 }
 
 #[test]

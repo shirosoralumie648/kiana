@@ -43,7 +43,7 @@
 //! 的 5s 定时器；但 Node 在 `kill()` 成功时就把 `proc.killed` 置为 `true`，所以该分支
 //! **永远不会执行**（源码注释的“5 秒后强杀”意图与实际行为不符）。忽略 SIGTERM 的子进程
 //! 会让 TS 的 `execCommand` 永不 resolve。Rust 侧不能复制这个挂死行为：超时/取消后的
-//! SIGTERM 再等 [`SIGKILL_GRACE`]，仍存活就发 SIGKILL（SIGKILL 不可捕获，保证调用最终
+//! SIGTERM 再等 5 秒，仍存活就发 SIGKILL（SIGKILL 不可捕获，保证调用最终
 //! 返回）。`killed` 仍然只表示“触发过 timeout/abort”，不区分实际发出的信号种类。
 //!
 //! ## 与 Node 的边界对齐
@@ -102,7 +102,7 @@ pub struct ExecResult {
     /// - `spawn` 失败：取 `signal.is_cancelled()`（没有子进程，也就没有发过信号）；
     /// - 存活期主循环：`try_wait` 确认子进程仍存活后，timeout 到期或 signal 已取消时置
     ///   `true` 并发送 SIGTERM；若这一轮 `try_wait` 已报告退出，则直接跳出、不置位；
-    ///   等待 [`SIGKILL_GRACE`] 后仍存活则升级为 SIGKILL；
+    ///   等待 5 秒后仍存活则升级为 SIGKILL；
     /// - 退出后的宽限循环：触发时只置 `true`、不再发信号。正常退出路径下进程已被 reap；
     ///   `try_wait` 出错转入宽限循环时进程状态未知，同样不会收到信号。
     ///

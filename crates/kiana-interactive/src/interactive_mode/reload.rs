@@ -27,18 +27,18 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Container};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use super::Expandable;
 use super::InteractiveMode;
 
 /// 本文件专用的 `theme.fg`：主题未初始化时 panic（与父模块同名辅助一致，TS 在这里抛错）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }

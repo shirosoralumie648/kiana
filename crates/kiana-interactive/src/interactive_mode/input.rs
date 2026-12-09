@@ -31,9 +31,7 @@
 //!   `char::is_whitespace`，见 `utf16_unit_is_whitespace` 与文件内测试。
 //! * 剪贴板读取是 `async` 但不跨线程（`?Send`）：读取发生在 UI LocalSet 上，
 //!   与组件操作共享同一执行流。
-//! * 所有用户可见错误（粘贴失败、外置编辑器 I/O 失败）不返回 `Result`，而是
-//!   `show_error` 或 `uncaught_crash`（`lifecycle` 子模块，对齐 TS 的
-//!   unhandled rejection → uncaughtException 路径）。
+//! * 粘贴与外置编辑器故障通过 `show_error` 告知用户，输入草稿仍可继续编辑。
 
 use std::rc::Rc;
 
@@ -97,10 +95,7 @@ impl ClipboardSource for ProcessClipboardSource {
 /// 用途：粘贴的文件路径里若含控制字符（可包括转义序列前缀 ESC），视为可疑输入
 /// 直接报错，而不是插入编辑器。
 fn has_control_characters(value: &str) -> bool {
-    static REGEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\p{Cc}").expect("control character regex is valid")
-    });
-    REGEX.is_match(value)
+    value.chars().any(char::is_control)
 }
 
 /// JS 的 `/\s/.test(oneCodeUnit)`；索引越界（JS 的 `undefined`）返回 `None`。
@@ -599,6 +594,9 @@ impl InteractiveMode {
     /// 阻塞式等待编辑器结束（`edit_in_external_editor`）→
     /// [`Self::finish_open_external_editor`] 恢复 TUI 并处理结果。
     pub(crate) async fn handle_open_external_editor(&mut self) {
+        if self.inner.borrow().is_shutting_down {
+            return;
+        }
         let editor_cmd = self.settings_manager().get_external_editor_command();
         let content = self.inner.borrow().editor.get_expanded_text();
         {
@@ -613,27 +611,21 @@ impl InteractiveMode {
         self.finish_open_external_editor(result);
     }
 
-    /// `handleOpenExternalEditor` 的 `try/finally` + 拒绝传播部分。
-    ///
-    /// 成功且 `Complete` 才回写文本（用户放弃编辑时保留原内容）；随后无论成败都
-    /// 重启 TUI（TS 的 `finally` 语义）。I/O 失败对齐 TS 的 unhandled rejection：
-    /// 不是 `show_error`，而是走 `uncaught_crash` 记崩溃并按崩溃路径退出。
+    /// 编辑完成时回写文本，恢复 TUI 后报告 I/O 失败。
     fn finish_open_external_editor(&mut self, result: std::io::Result<ExternalEditorResult>) {
+        if self.inner.borrow().is_shutting_down {
+            return;
+        }
         if let Ok(ExternalEditorResult::Complete { content }) = &result {
             self.inner.borrow().editor.set_text(content);
         }
-        // TS 的 `finally { this.ui.start(); this.ui.requestRender(true); }`：无论成功、
-        // 失败还是拒绝都恢复 TUI，然后拒绝再传播出去。
         {
             let mut inner = self.inner.borrow_mut();
             inner.ui.start();
             inner.ui.request_render(true);
         }
         if let Err(error) = result {
-            // TS：`void this.handleOpenExternalEditor()` 不等待该 Promise，`mkdtempSync`/
-            // `writeFileSync`/`readFileSync` 的异常成为 unhandled rejection →
-            // `uncaughtException` → `uncaughtCrash`（退出 1、记录崩溃）。
-            self.uncaught_crash(&error, None);
+            self.show_error(&format!("External editor failed: {error}"));
         }
     }
 }

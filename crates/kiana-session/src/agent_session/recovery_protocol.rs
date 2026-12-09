@@ -1277,7 +1277,7 @@ impl<'a> RecoveryEngine<'a> {
         state.retry_gate = gate;
         self.save_state(uid, run_id, &state)
     }
-
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_retry(
         &self,
         uid: &str,

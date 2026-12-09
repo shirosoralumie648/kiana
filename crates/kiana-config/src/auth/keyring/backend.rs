@@ -1,12 +1,15 @@
 //! 系统钥匙串的整表读写契约与子进程执行边界。
 
-use std::io;
-use std::process::{Output, Stdio};
 use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use std::{
+    io,
+    process::{Output, Stdio},
+};
 
 use async_trait::async_trait;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use tokio::{io::AsyncWriteExt, process::Command};
 
 use super::KeyringKey;
 
@@ -38,6 +41,7 @@ impl KeyringError {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(super) fn exit_failure(output: &Output) -> Self {
         // 子进程可能把敏感内容写入 stderr，错误只报告退出状态。
         Self::Unavailable(format!("Command failed ({})", output.status))
@@ -45,6 +49,10 @@ impl KeyringError {
 }
 
 /// 同一个键下读写整份单行 JSON。平台特定编码由后端负责。
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to methods that already return must-use futures"
+)]
 #[async_trait]
 pub trait KeyringBackend: Send + Sync {
     fn name(&self) -> &str;
@@ -71,6 +79,28 @@ pub trait KeyringBackend: Send + Sync {
     }
 }
 
+pub(super) struct UnsupportedKeyring;
+
+#[async_trait]
+impl KeyringBackend for UnsupportedKeyring {
+    fn name(&self) -> &str {
+        "system keyring"
+    }
+
+    async fn get(&self, _: &KeyringKey) -> Result<Option<String>, KeyringError> {
+        Err(KeyringError::Unavailable("unsupported platform".into()))
+    }
+
+    async fn set(&self, _: &KeyringKey, _: &str) -> Result<(), KeyringError> {
+        Err(KeyringError::Unavailable("unsupported platform".into()))
+    }
+
+    async fn delete(&self, _: &KeyringKey) -> Result<(), KeyringError> {
+        Err(KeyringError::Unavailable("unsupported platform".into()))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(super) async fn run_command(
     program: &str,
     args: &[&str],
@@ -116,6 +146,7 @@ pub(super) async fn run_command(
     .map_err(|_| KeyringError::Timeout)?
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(super) fn payload_from_stdout(output: Output) -> Result<String, KeyringError> {
     String::from_utf8(output.stdout)
         .map_err(|_| KeyringError::BackendError("Keyring payload is not UTF-8".into()))

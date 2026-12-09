@@ -3,7 +3,7 @@
 //! 每个 scope 一个目录：
 //!
 //! - user：`~/.kiana/memory`（`dirs::home_dir()` 解析）；
-//! - project：`<cwd>/.kiana/memory`。
+//! - project：仓库之外的 Kiana 元数据目录，同一仓库的工作树共享一个存储。
 //!
 //! 目录布局（`ScopePaths` 的字段）：
 //!
@@ -21,13 +21,14 @@
 //! ```
 //!
 //! 所有默认值都以「有界」为目标：召回最多 5 条、索引最多 200 行、扫描最多 200 个文件、
-//! 每个文件最多读 30 行。自动抽取默认 **关闭**（`auto_extract = false`），显式配置后才
-//! 会运行后台 job。
+//! 每个文件最多读 30 行。可信工作区默认使用 [`MemoryPreset::Balanced`]。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+mod repository;
 
 /// 默认索引行上限（与 Claude Code / qwen-code 的 MEMORY.md 契约一致）。
 pub const DEFAULT_MAX_INDEX_LINES: usize = 200;
@@ -44,7 +45,7 @@ pub const DEFAULT_RECALL_MAX_SELECTED: usize = 5;
 /// 召回注入的近似 token 预算。
 pub const DEFAULT_RECALL_TOKEN_BUDGET: usize = 2_000;
 /// side query 的超时；超时立即回退启发式，不阻断模型调用。
-pub const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 800;
+pub const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 2_500;
 /// 写锁默认等待时间。
 pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 2_000;
 /// 整个 scope 的正文预算（字节）。
@@ -68,7 +69,7 @@ pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub enum MemoryScope {
     /// `~/.kiana/memory`。
     User,
-    /// `<cwd>/.kiana/memory`。
+    /// 项目元数据目录。
     Project,
 }
 
@@ -146,7 +147,7 @@ pub struct ExtractionConfig {
     pub max_bytes_per_day: u64,
     /// 单次最多处理的会话数。
     pub max_sessions_per_run: usize,
-    /// 连续失败上限。
+    /// 每日连续失败上限，分别用于整体扫描和各会话修订。
     pub max_consecutive_failures: u32,
 }
 
@@ -163,16 +164,37 @@ impl Default for ExtractionConfig {
     }
 }
 
+/// 本地记忆预设。云同步授权独立配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPreset {
+    /// Disable reads and writes.
+    Off,
+    /// Recall and quietly persist authorized low-risk writes.
+    #[default]
+    Balanced,
+    /// Recall and require review for model-proposed writes.
+    Strict,
+    /// Recall and accept explicit user writes. Do not extract automatically.
+    Manual,
+}
+
 /// 记忆子系统配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryConfig {
+    /// Local memory policy. Use `for_workspace` when accepting workspace trust from a host.
+    pub preset: MemoryPreset,
+    /// Whether the host has established workspace trust.
+    pub workspace_trusted: bool,
+    /// A host- or profile-imposed restriction on writes.
+    pub read_only: bool,
     /// 索引/扫描/正文限制。
     pub limits: MemoryLimits,
     /// 召回限制。
     pub recall: RecallConfig,
     /// 抽取限制。
     pub extraction: ExtractionConfig,
-    /// **默认 false**：不默认开启自动记忆；需要显式打开。
+    /// Host override for automatic extraction. Workspace trust and preset still apply.
     pub auto_extract: bool,
     /// 写锁等待时间。
     pub lock_timeout: Duration,
@@ -182,14 +204,40 @@ pub struct MemoryConfig {
 
 impl Default for MemoryConfig {
     fn default() -> Self {
+        Self::for_workspace(MemoryPreset::default(), true)
+    }
+}
+
+impl MemoryConfig {
+    /// Resolve the preset with an explicit workspace trust decision from the host.
+    pub fn for_workspace(preset: MemoryPreset, workspace_trusted: bool) -> Self {
         Self {
+            preset,
+            workspace_trusted,
+            read_only: !workspace_trusted,
             limits: MemoryLimits::default(),
             recall: RecallConfig::default(),
             extraction: ExtractionConfig::default(),
-            auto_extract: false,
+            auto_extract: workspace_trusted && preset == MemoryPreset::Balanced,
             lock_timeout: Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
             redact_secrets: true,
         }
+    }
+
+    /// Global opt-out overrides an otherwise enabled preset.
+    pub fn reads_enabled(&self) -> bool {
+        self.preset != MemoryPreset::Off
+            && std::env::var_os("KIANA_DISABLE_MEMORY").as_deref() != Some("1".as_ref())
+    }
+
+    /// Whether local policy permits writes, before consulting the caller's write gate.
+    pub fn writes_enabled(&self) -> bool {
+        self.reads_enabled() && self.workspace_trusted && !self.read_only
+    }
+
+    /// Whether a background extraction job may start under this policy.
+    pub fn auto_extraction_enabled(&self) -> bool {
+        self.auto_extract && self.writes_enabled() && self.preset == MemoryPreset::Balanced
     }
 }
 
@@ -198,7 +246,7 @@ impl Default for MemoryConfig {
 pub struct ScopePaths {
     /// scope 类型。
     pub scope: MemoryScope,
-    /// 根目录（`~/.kiana/memory` 或 `<cwd>/.kiana/memory`）。
+    /// 根目录。
     pub root: PathBuf,
     /// `MEMORY.md`。
     pub index_path: PathBuf,
@@ -220,6 +268,9 @@ pub struct ScopePaths {
     pub audit_lock_path: PathBuf,
     /// `.memory.lock`。
     pub lock_path: PathBuf,
+    repository: Option<repository::Repository>,
+    user_id: Option<String>,
+    device_id: Option<String>,
 }
 
 impl ScopePaths {
@@ -239,6 +290,9 @@ impl ScopePaths {
             audit_lock_path: root.join("state").join("audit.lock"),
             lock_path: root.join(".memory.lock"),
             root,
+            repository: None,
+            user_id: None,
+            device_id: None,
         }
     }
 
@@ -250,12 +304,241 @@ impl ScopePaths {
         )
     }
 
-    /// project scope：`cwd/.kiana/memory`。
+    /// 在工作树外打开项目存储。同一个 Git common directory 的工作树共享项目目录。
     pub fn project_at(cwd: impl AsRef<Path>) -> Self {
+        let repository = repository::Repository::for_workspace(cwd.as_ref());
+        let checkout = repository.main_checkout().unwrap_or(&repository.workspace);
+        let metadata = dirs::home_dir()
+            .map(|home| home.join(".kiana"))
+            .into_iter()
+            .chain(dirs::data_local_dir().map(|data| data.join("kiana")))
+            .chain(checkout.ancestors().skip(1).map(|path| path.join(".kiana")))
+            .map(|path| repository::resolved_path(&path))
+            .find(|path| repository.external_to_checkout(path))
+            .unwrap_or_else(|| checkout.join(".kiana"));
+        Self::project_paths(repository, metadata, None)
+    }
+
+    /// 使用宿主选择的独立元数据根目录。
+    pub fn project_in(
+        metadata_root: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> crate::MemoryResult<Self> {
+        Self::project_with_owner(metadata_root.as_ref(), cwd.as_ref(), None)
+    }
+
+    /// 将项目存储同时绑定到认证账号、当前工作树及其仓库身份。
+    pub fn project_for(
+        metadata_root: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+        user_id: &str,
+    ) -> crate::MemoryResult<Self> {
+        check_owner_id(user_id)?;
+        Self::project_with_owner(metadata_root.as_ref(), cwd.as_ref(), Some(user_id))
+    }
+
+    /// 在独立元数据根目录下打开绑定认证账号的个人记忆。
+    pub fn user_for(metadata_root: impl AsRef<Path>, user_id: &str) -> crate::MemoryResult<Self> {
+        check_owner_id(user_id)?;
+        let mut paths = Self::at_root(
+            MemoryScope::User,
+            repository::resolved_path(metadata_root.as_ref())
+                .join("accounts")
+                .join(crate::content_digest(user_id.as_bytes()))
+                .join("memory"),
+        );
+        paths.user_id = Some(user_id.to_owned());
+        Ok(paths)
+    }
+
+    /// 绑定设备身份的本机记忆，无账号同步路径。
+    pub fn device_for(
+        metadata_root: impl AsRef<Path>,
+        device_id: &str,
+    ) -> crate::MemoryResult<Self> {
+        check_owner_id(device_id)?;
+        let mut paths = Self::at_root(
+            MemoryScope::User,
+            repository::resolved_path(metadata_root.as_ref())
+                .join("devices")
+                .join(crate::content_digest(device_id.as_bytes()))
+                .join("memory"),
+        );
+        paths.device_id = Some(device_id.to_owned());
+        Ok(paths)
+    }
+
+    /// 明确选择旧项目库，供宿主读取并迁移。默认项目路径不读取仓库内的记忆。
+    pub fn legacy_project_at(cwd: impl AsRef<Path>) -> Self {
         Self::at_root(
             MemoryScope::Project,
             cwd.as_ref().join(".kiana").join("memory"),
         )
+    }
+
+    pub fn layer(&self) -> crate::sync_layers::MemoryLayer {
+        use crate::sync_layers::MemoryLayer;
+        if self.device_id.is_some() {
+            return MemoryLayer::DeviceLocal;
+        }
+        match self.scope {
+            MemoryScope::User => MemoryLayer::UserGlobal,
+            MemoryScope::Project => MemoryLayer::ProjectShared,
+        }
+    }
+
+    pub fn user_id(&self) -> Option<&str> {
+        self.user_id.as_deref()
+    }
+
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
+    }
+
+    pub(crate) fn expected_disk_binding(&self) -> Option<String> {
+        let identity = if let Some(device) = self.device_id() {
+            format!("device\0{device}")
+        } else if let Some(repo) = self.reference_fingerprint() {
+            format!("project\0{}\0{repo}", self.user_id().unwrap_or_default())
+        } else {
+            format!("account\0{}", self.user_id()?)
+        };
+        Some(format!(
+            "kiana-memory-scope-v1 {}\n",
+            crate::content_digest(identity.as_bytes())
+        ))
+    }
+
+    /// 当前工作树根目录，代码引用从这里解析。
+    pub fn workspace(&self) -> Option<&Path> {
+        self.repository
+            .as_ref()
+            .map(|repo| repo.workspace.as_path())
+    }
+
+    /// 未绑定可验证 Git 身份的项目只可在本机使用。
+    pub fn repo_fingerprint(&self) -> Option<&str> {
+        self.repository.as_ref()?.fingerprint.as_deref()
+    }
+
+    /// Opaque key for the local reference index, including repositories pending sync binding.
+    pub fn reference_fingerprint(&self) -> Option<String> {
+        let repository = self.repository.as_ref()?;
+        Some(
+            self.repo_fingerprint()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("local:{}", repository.local_key())),
+        )
+    }
+
+    /// Verify a host-provided worktree belongs to this local repository.
+    pub fn is_same_repository(&self, workspace: &Path) -> bool {
+        self.repository
+            .as_ref()
+            .is_some_and(|repo| repo.matches_workspace(workspace))
+    }
+
+    fn project_with_owner(
+        metadata_root: &Path,
+        cwd: &Path,
+        user_id: Option<&str>,
+    ) -> crate::MemoryResult<Self> {
+        if metadata_root
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(crate::MemoryError::InvalidArgument(
+                "project memory metadata root must not contain parent traversal".into(),
+            ));
+        }
+        let paths = Self::project_paths(
+            repository::Repository::for_workspace(cwd),
+            repository::resolved_path(metadata_root),
+            user_id,
+        );
+        paths
+            .verify_storage_location()
+            .map_err(|error| crate::error::io_error(&paths.root, error))?;
+        Ok(paths)
+    }
+
+    fn project_paths(
+        repository: repository::Repository,
+        metadata_root: PathBuf,
+        user_id: Option<&str>,
+    ) -> Self {
+        let key = repository
+            .fingerprint
+            .as_deref()
+            .and_then(|identity| identity.strip_prefix("sha256:"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("local-{}", repository.local_key()));
+        let owner_root = match user_id {
+            Some(id) => metadata_root
+                .join("accounts")
+                .join(crate::content_digest(id.as_bytes())),
+            None => metadata_root,
+        };
+        let mut paths = Self::at_root(
+            MemoryScope::Project,
+            owner_root.join("projects").join(key).join("memory"),
+        );
+        paths.repository = Some(repository);
+        paths.user_id = user_id.map(str::to_owned);
+        paths
+    }
+
+    pub(crate) fn verify_storage_location(&self) -> std::io::Result<()> {
+        if self.repository.is_some() || self.user_id.is_some() || self.device_id.is_some() {
+            for path in [
+                &self.root,
+                &self.topics_dir,
+                &self.state_dir,
+                &self.index_path,
+                &self.summary_path,
+                &self.extraction_state_path,
+                &self.extraction_lock_path,
+                &self.tombstone_path,
+                &self.audit_path,
+                &self.audit_lock_path,
+                &self.lock_path,
+                &self.state_dir.join("scope-binding"),
+            ] {
+                let resolved = repository::resolved_path(path);
+                if self
+                    .repository
+                    .as_ref()
+                    .is_some_and(|repo| !repo.external_to_checkout(&resolved))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "project memory storage must be outside the Git checkout",
+                    ));
+                }
+                if resolved != *path {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "bound memory storage must not be a symlink",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Legacy custom locations can participate in sync only when their payload and state
+    /// both resolve within the selected memory root.
+    pub(crate) fn verify_sync_storage_location(&self) -> std::io::Result<()> {
+        let root = repository::resolved_path(&self.root);
+        if repository::resolved_path(&self.topics_dir) != root.join("topics")
+            || repository::resolved_path(&self.state_dir) != root.join("state")
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "sync storage cannot redirect its payload or state directories",
+            ));
+        }
+        Ok(())
     }
 
     /// 使用当前用户 home 目录的 user scope；无法解析 home 时返回 `None`。
@@ -265,6 +548,7 @@ impl ScopePaths {
 
     /// 创建目录骨架（幂等）。
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        self.verify_storage_location()?;
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(&self.topics_dir)?;
         std::fs::create_dir_all(&self.state_dir)?;
@@ -280,4 +564,13 @@ impl ScopePaths {
     pub fn entry_relative_path(id: &str) -> String {
         format!("topics/{id}.md")
     }
+}
+
+fn check_owner_id(id: &str) -> crate::MemoryResult<()> {
+    if crate::sync_layers::is_portable_device_id(id) {
+        return Ok(());
+    }
+    Err(crate::MemoryError::InvalidArgument(
+        "invalid memory owner identifier".into(),
+    ))
 }

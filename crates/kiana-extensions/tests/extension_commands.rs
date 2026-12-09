@@ -32,9 +32,12 @@ fn base_extension(path: &str) -> Extension {
         },
         handlers: IndexMap::new(),
         tools: IndexMap::new(),
+        #[cfg(feature = "tui")]
         message_renderers: IndexMap::new(),
+        #[cfg(feature = "tui")]
         tool_renderers: None,
         markdown_transformer: None,
+        #[cfg(feature = "tui")]
         entry_renderers: None,
         commands: IndexMap::new(),
         flags: IndexMap::new(),
@@ -54,6 +57,7 @@ fn command(name: &str, description: &str) -> RegisteredCommand {
             base_dir: None,
         },
         description: Some(description.to_string()),
+        #[cfg(feature = "tui")]
         get_argument_completions: None,
         handler,
     }

@@ -15,9 +15,8 @@
 //!   （ARCHITECTURE.md §4.6），因此 `utf16_len` / `slice_prefix` / `slice_suffix` 是
 //!   本模块所有切片与长度计算的基础。
 //! - **`node:path` posix 语义**：`dirname`/`basename`/`join`/`normalize` 在本模块内按 Node
-//!   的实现逐行重写（`path_dirname` 等）。`kiana-durable::env::path` 的唯一实现要到阶段 1 之后
-//!   才可用，而 `kiana-tui` 是 L1 crate，不能反向依赖；`std::path` 的行为与 Node 不同
-//!   （例如 `dirname("a/")`、`join("/a", "/b")`），不能直接替换。
+//!   的实现逐行重写（`path_dirname` 等），以保持 `dirname("a/")` 与
+//!   `join("/a", "/b")` 等调用的行为。
 //! - **`localeCompare`**：见 [`locale_compare`]（ICU4X collation，locale 从 `LC_ALL`/
 //!   `LC_MESSAGES`/`LANG` 解析；`C`/`POSIX` → `en-US`，**空值** → `und`，都未设置 → `en-US`；
 //!   ARCHITECTURE.md §8 第 27 条）。
@@ -65,11 +64,10 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::OnceLock;
 
-use icu_collator::options::{CollatorOptions, Strength};
-use icu_collator::{Collator, CollatorPreferences};
-use icu_locale::Locale;
+pub use kiana_core::locale::{
+    locale_compare, locale_compare_with, process_locale_is_valid, resolve_process_locale,
+};
 
 use crate::fuzzy::fuzzy_filter;
 use crate::text::{is_autocomplete_separator, is_js_whitespace, trim_js};
@@ -910,1254 +908,6 @@ pub(crate) fn path_join(a: &str, b: &str) -> String {
         return ".".to_string();
     }
     path_normalize(&parts.join("/"))
-}
-
-// ============================================================================
-// localeCompare（ARCHITECTURE.md §6.4 / §8 第 27 条）
-// ============================================================================
-//
-// TS 的 `a.localeCompare(b)` 使用 **运行时默认 locale** 的 collation。Node 26（ICU 78.3）的
-// 默认 locale 由 `LC_ALL` → `LC_MESSAGES` → `LANG` 决定（`Intl` 初始化时写进 ICU 默认
-// locale），所以要让排序逐位一致，必须同时复刻 **locale 解析** 与 **collation 选择**。
-//
-// ## locale 解析（对 Node 26.12.1 实测得到的规则）
-//
-// - 三个键里**第一个存在的**胜出，值即使为空串 / 纯空白也算：`LC_ALL=""` + `LANG=ja_JP`
-//   → `und`（不是 `ja-JP`）；三个键都未设置 → ICU 的编译期默认 `en-US`。
-// - 值**不 trim**：`"ja_JP.UTF-8 "` → `ja-JP`；`" ja_JP.UTF-8 "` → `und-JP`（前导空格让语言段
-//   失效，后面的地区仍会被解析）。
-// - POSIX 结构 `language[_territory][.codeset][@modifier]`：`.` 起的 codeset 及其后内容全部
-//   丢弃；`@` 取**最后一段**（`en_US@x@y` → 只有 `y`），段内含 `=` 时是 keyword（不产生
-//   变体），否则按 `_` 拆成变体。
-// - 大小写敏感的关键字：整段恰好是 `C` / `POSIX` 时按 `en-US` 处理并带上 `posix` 标记
-//   （`C@euro` → `en-US-x-lvariant-euro-posix`）；`c`/`posix` 不是关键字。
-// - 3 字母语言代码按 ISO 639-2 → 639-1 折叠（`jpn` → `ja`），但 Node 的 ICU 数据**不**折叠
-//   部分旧代码（`ger`/`fre`/`chi`/`dut`/`cze`/… 不在 [`LANGUAGE_ALIASES`] 里，保持原样）；
-//   2 字母旧代码 `in`/`iw`/`ji`/`jw`/`mo` 折叠。
-// - 地区：2 字母（大写 + 别名）、3 位数字、或 ISO 3166-1 alpha-3（别名表内的才有效），
-//   见 [`REGION_ALIASES`]；其余 3 字母字段被丢弃。
-// - 4 字母字段（语言之后）是脚本，首字母大写；5~8 位字母数字或首位是数字的 4 位字段是
-//   BCP-47 变体；1~4 位（非上述）是 ICU 的 “localvar”，渲染成 `-x-lvariant-*`；其余丢弃。
-//   变体按字典序排序（Node 对 `en_US_efgh_abcd` 与 `en_US_abcd_efgh` 都输出 `abcd-efgh`）。
-//
-// ## collation 选择
-//
-// ICU4X 2.4.0 在**默认选项**下与 Node 的 ICU 78.3 逐位一致（en-US / und / zh-CN / zh-TW /
-// ja-JP / th-TH / de-DE / sr-Latn-RS 等 150 个 locale 的全部样例对比）。三个坑：
-//
-// 1. **不要**显式设 `alternate_handling: NonIgnorable`：ICU4X 的默认（`None`，跟随 locale
-//    数据）才与 Node 一致。Thai 的默认是 shifted，显式 NonIgnorable 会让 `!` < `"`，而 Node
-//    在 `th-TH` 下把两者视为相等（552/1260 标点对顺序不同）。spec §6.4 建议的
-//    `NonIgnorable` 与运行时行为不符，以运行时为准。
-// 2. **不要**用 `LocaleCanonicalizer` 规范化：Node 从环境拿到 `chi-CN` 时，collation 查表
-//    仍是 root 数据（拉丁 < CJK），只有显式 `new Intl.Collator("chi-CN")` 才会先规范化成
-//    `zh-CN`；ICU4X 的 `Collator` 对 `chi-CN` 同样落在 root 数据上，规范化反而会引入差异。
-// 3. `sh`：Node 的 locale 字符串保留 `sh-RS`，但 collation 数据按 `sr-Latn` 取；ICU4X 没有
-//    `sh` 的数据，所以查 collator 前映射成 `sr-Latn`。
-//
-// 无法建立 collator（例如 `english`/`posix` 这类非 BCP-47 语言）时回退 en-US collator
-// （Node 对这些输入拿到的是 root 数据，root 与 en-US 在所有实测样本上一致）。
-
-/// 3 字母语言代码 → Node（ICU）使用的短代码。对 Node 26.12.1 全量探测 17576 个组合得到，
-/// 另含 2 字母旧代码 `in`/`iw`/`ji`/`jw`/`mo`。表外的代码原样保留。
-const LANGUAGE_ALIASES: &[(&str, &str)] = &[
-    ("aam", "aas"),
-    ("aar", "aa"),
-    ("abk", "ab"),
-    ("adp", "dz"),
-    ("afr", "af"),
-    ("aka", "ak"),
-    ("amh", "am"),
-    ("ara", "ar"),
-    ("arg", "an"),
-    ("asm", "as"),
-    ("aue", "ktz"),
-    ("ava", "av"),
-    ("ave", "ae"),
-    ("aym", "ay"),
-    ("ayx", "nun"),
-    ("aze", "az"),
-    ("bak", "ba"),
-    ("bam", "bm"),
-    ("bel", "be"),
-    ("ben", "bn"),
-    ("bgm", "bcg"),
-    ("bis", "bi"),
-    ("bjd", "drl"),
-    ("bod", "bo"),
-    ("bos", "bs"),
-    ("bre", "br"),
-    ("bul", "bg"),
-    ("cat", "ca"),
-    ("ccq", "rki"),
-    ("ces", "cs"),
-    ("cha", "ch"),
-    ("che", "ce"),
-    ("chu", "cu"),
-    ("chv", "cv"),
-    ("cjr", "mom"),
-    ("cka", "cmr"),
-    ("cmk", "xch"),
-    ("cor", "kw"),
-    ("cos", "co"),
-    ("coy", "pij"),
-    ("cqu", "quh"),
-    ("cre", "cr"),
-    ("cym", "cy"),
-    ("dan", "da"),
-    ("deu", "de"),
-    ("div", "dv"),
-    ("drh", "khk"),
-    ("drw", "prs"),
-    ("dzo", "dz"),
-    ("ell", "el"),
-    ("eng", "en"),
-    ("epo", "eo"),
-    ("est", "et"),
-    ("eus", "eu"),
-    ("ewe", "ee"),
-    ("fao", "fo"),
-    ("fas", "fa"),
-    ("fij", "fj"),
-    ("fin", "fi"),
-    ("fra", "fr"),
-    ("fry", "fy"),
-    ("ful", "ff"),
-    ("gav", "dev"),
-    ("gfx", "vaj"),
-    ("ggn", "gvr"),
-    ("gla", "gd"),
-    ("gle", "ga"),
-    ("glg", "gl"),
-    ("glv", "gv"),
-    ("grn", "gn"),
-    ("gti", "nyc"),
-    ("guj", "gu"),
-    ("guv", "duz"),
-    ("hat", "ht"),
-    ("hau", "ha"),
-    ("heb", "he"),
-    ("her", "hz"),
-    ("hin", "hi"),
-    ("hmo", "ho"),
-    ("hrr", "jal"),
-    ("hrv", "hr"),
-    ("hun", "hu"),
-    ("hye", "hy"),
-    ("ibi", "opa"),
-    ("ibo", "ig"),
-    ("ido", "io"),
-    ("iii", "ii"),
-    ("iku", "iu"),
-    ("ile", "ie"),
-    ("ilw", "gal"),
-    ("in", "id"),
-    ("ina", "ia"),
-    ("ind", "id"),
-    ("ipk", "ik"),
-    ("isl", "is"),
-    ("ita", "it"),
-    ("iw", "he"),
-    ("jav", "jv"),
-    ("jaw", "jv"),
-    ("jeg", "oyb"),
-    ("ji", "yi"),
-    ("jpn", "ja"),
-    ("jw", "jv"),
-    ("kal", "kl"),
-    ("kan", "kn"),
-    ("kas", "ks"),
-    ("kat", "ka"),
-    ("kau", "kr"),
-    ("kaz", "kk"),
-    ("kgc", "tdf"),
-    ("kgh", "kml"),
-    ("khm", "km"),
-    ("kik", "ki"),
-    ("kin", "rw"),
-    ("kir", "ky"),
-    ("koj", "kwv"),
-    ("kom", "kv"),
-    ("kon", "kg"),
-    ("kor", "ko"),
-    ("krm", "bmf"),
-    ("ktr", "dtp"),
-    ("kua", "kj"),
-    ("kur", "ku"),
-    ("kvs", "gdj"),
-    ("kwq", "yam"),
-    ("kxe", "tvd"),
-    ("kzj", "dtp"),
-    ("kzt", "dtp"),
-    ("lao", "lo"),
-    ("lat", "la"),
-    ("lav", "lv"),
-    ("lii", "raq"),
-    ("lim", "li"),
-    ("lin", "ln"),
-    ("lit", "lt"),
-    ("lmm", "rmx"),
-    ("ltz", "lb"),
-    ("lub", "lu"),
-    ("lug", "lg"),
-    ("mah", "mh"),
-    ("mal", "ml"),
-    ("mar", "mr"),
-    ("meg", "cir"),
-    ("mkd", "mk"),
-    ("mlg", "mg"),
-    ("mlt", "mt"),
-    ("mo", "ro"),
-    ("mol", "ro"),
-    ("mon", "mn"),
-    ("mri", "mi"),
-    ("msa", "ms"),
-    ("mst", "mry"),
-    ("mwj", "vaj"),
-    ("mya", "my"),
-    ("myt", "mry"),
-    ("nad", "xny"),
-    ("nau", "na"),
-    ("nav", "nv"),
-    ("nbl", "nr"),
-    ("ncp", "kdz"),
-    ("nde", "nd"),
-    ("ndo", "ng"),
-    ("nep", "ne"),
-    ("nld", "nl"),
-    ("nno", "nn"),
-    ("nnx", "ngv"),
-    ("nob", "nb"),
-    ("nor", "no"),
-    ("nts", "pij"),
-    ("nya", "ny"),
-    ("oci", "oc"),
-    ("oji", "oj"),
-    ("ori", "or"),
-    ("orm", "om"),
-    ("oss", "os"),
-    ("oun", "vaj"),
-    ("pan", "pa"),
-    ("pcr", "adx"),
-    ("pli", "pi"),
-    ("pmc", "huw"),
-    ("pmu", "phr"),
-    ("pol", "pl"),
-    ("por", "pt"),
-    ("ppa", "bfy"),
-    ("ppr", "lcq"),
-    ("pry", "prt"),
-    ("pus", "ps"),
-    ("puz", "pub"),
-    ("que", "qu"),
-    ("roh", "rm"),
-    ("ron", "ro"),
-    ("run", "rn"),
-    ("rus", "ru"),
-    ("sag", "sg"),
-    ("san", "sa"),
-    ("sca", "hle"),
-    ("sin", "si"),
-    ("skk", "oyb"),
-    ("slk", "sk"),
-    ("slv", "sl"),
-    ("sme", "se"),
-    ("smo", "sm"),
-    ("sna", "sn"),
-    ("snd", "sd"),
-    ("som", "so"),
-    ("sot", "st"),
-    ("spa", "es"),
-    ("sqi", "sq"),
-    ("srd", "sc"),
-    ("srp", "sr"),
-    ("ssw", "ss"),
-    ("sun", "su"),
-    ("swa", "sw"),
-    ("swe", "sv"),
-    ("tah", "ty"),
-    ("tam", "ta"),
-    ("tat", "tt"),
-    ("tdu", "dtp"),
-    ("tel", "te"),
-    ("tgk", "tg"),
-    ("tgl", "tl"),
-    ("tha", "th"),
-    ("thc", "tpo"),
-    ("thx", "oyb"),
-    ("tie", "ras"),
-    ("tir", "ti"),
-    ("tkk", "twm"),
-    ("tlw", "weo"),
-    ("tmp", "tyj"),
-    ("tne", "kak"),
-    ("tnf", "prs"),
-    ("ton", "to"),
-    ("tsf", "taj"),
-    ("tsn", "tn"),
-    ("tso", "ts"),
-    ("tuk", "tk"),
-    ("tur", "tr"),
-    ("twi", "tw"),
-    ("uig", "ug"),
-    ("ukr", "uk"),
-    ("uok", "ema"),
-    ("urd", "ur"),
-    ("uzb", "uz"),
-    ("ven", "ve"),
-    ("vie", "vi"),
-    ("vol", "vo"),
-    ("wln", "wa"),
-    ("wol", "wo"),
-    ("xba", "cax"),
-    ("xho", "xh"),
-    ("xia", "acn"),
-    ("xkh", "waw"),
-    ("xsj", "suj"),
-    ("ybd", "rki"),
-    ("yid", "yi"),
-    ("yma", "lrr"),
-    ("ymt", "mtm"),
-    ("yor", "yo"),
-    ("yos", "zom"),
-    ("yuu", "yug"),
-    ("zha", "za"),
-    ("zho", "zh"),
-    ("zul", "zu"),
-];
-
-/// 地区代码 → Node（ICU）使用的地区。对 Node 26.12.1 全量探测 2 字母 / 3 字母 / 3 位数字
-/// 组合得到。key 可以是 alpha-2 旧代码（`BU`）、alpha-3（`BUR`）或数字代码。表外的 3 字母
-/// 地区被丢弃，2 字母地区原样（大写）保留。
-const REGION_ALIASES: &[(&str, &str)] = &[
-    ("ABW", "AW"),
-    ("AFG", "AF"),
-    ("AGO", "AO"),
-    ("AIA", "AI"),
-    ("ALA", "AX"),
-    ("ALB", "AL"),
-    ("AND", "AD"),
-    ("ANT", "AN"),
-    ("ARE", "AE"),
-    ("ARG", "AR"),
-    ("ARM", "AM"),
-    ("ASM", "AS"),
-    ("ATA", "AQ"),
-    ("ATF", "TF"),
-    ("ATG", "AG"),
-    ("AUS", "AU"),
-    ("AUT", "AT"),
-    ("AZE", "AZ"),
-    ("BDI", "BI"),
-    ("BEL", "BE"),
-    ("BEN", "BJ"),
-    ("BES", "BQ"),
-    ("BFA", "BF"),
-    ("BGD", "BD"),
-    ("BGR", "BG"),
-    ("BHR", "BH"),
-    ("BHS", "BS"),
-    ("BIH", "BA"),
-    ("BLM", "BL"),
-    ("BLR", "BY"),
-    ("BLZ", "BZ"),
-    ("BMU", "BM"),
-    ("BOL", "BO"),
-    ("BRA", "BR"),
-    ("BRB", "BB"),
-    ("BRN", "BN"),
-    ("BTN", "BT"),
-    ("BU", "MM"),
-    ("BUR", "MM"),
-    ("BVT", "BV"),
-    ("BWA", "BW"),
-    ("CAF", "CF"),
-    ("CAN", "CA"),
-    ("CCK", "CC"),
-    ("CHE", "CH"),
-    ("CHL", "CL"),
-    ("CHN", "CN"),
-    ("CIV", "CI"),
-    ("CMR", "CM"),
-    ("COD", "CD"),
-    ("COG", "CG"),
-    ("COK", "CK"),
-    ("COL", "CO"),
-    ("COM", "KM"),
-    ("CPV", "CV"),
-    ("CRI", "CR"),
-    ("CRQ", "CQ"),
-    ("CUB", "CU"),
-    ("CUW", "CW"),
-    ("CXR", "CX"),
-    ("CYM", "KY"),
-    ("CYP", "CY"),
-    ("CZE", "CZ"),
-    ("DD", "DE"),
-    ("DEU", "DE"),
-    ("DGA", "DG"),
-    ("DJI", "DJ"),
-    ("DMA", "DM"),
-    ("DNK", "DK"),
-    ("DOM", "DO"),
-    ("DZA", "DZ"),
-    ("ECU", "EC"),
-    ("EGY", "EG"),
-    ("ERI", "ER"),
-    ("ESH", "EH"),
-    ("ESP", "ES"),
-    ("EST", "EE"),
-    ("ETH", "ET"),
-    ("FIN", "FI"),
-    ("FJI", "FJ"),
-    ("FLK", "FK"),
-    ("FRA", "FR"),
-    ("FRO", "FO"),
-    ("FSM", "FM"),
-    ("FX", "FR"),
-    ("FXX", "FR"),
-    ("GAB", "GA"),
-    ("GBR", "GB"),
-    ("GEO", "GE"),
-    ("GGY", "GG"),
-    ("GHA", "GH"),
-    ("GIB", "GI"),
-    ("GIN", "GN"),
-    ("GLP", "GP"),
-    ("GMB", "GM"),
-    ("GNB", "GW"),
-    ("GNQ", "GQ"),
-    ("GRC", "GR"),
-    ("GRD", "GD"),
-    ("GRL", "GL"),
-    ("GTM", "GT"),
-    ("GUF", "GF"),
-    ("GUM", "GU"),
-    ("GUY", "GY"),
-    ("HKG", "HK"),
-    ("HMD", "HM"),
-    ("HND", "HN"),
-    ("HRV", "HR"),
-    ("HTI", "HT"),
-    ("HUN", "HU"),
-    ("IDN", "ID"),
-    ("IMN", "IM"),
-    ("IND", "IN"),
-    ("IOT", "IO"),
-    ("IRL", "IE"),
-    ("IRN", "IR"),
-    ("IRQ", "IQ"),
-    ("ISL", "IS"),
-    ("ISR", "IL"),
-    ("ITA", "IT"),
-    ("JAM", "JM"),
-    ("JEY", "JE"),
-    ("JOR", "JO"),
-    ("JPN", "JP"),
-    ("KAZ", "KZ"),
-    ("KEN", "KE"),
-    ("KGZ", "KG"),
-    ("KHM", "KH"),
-    ("KIR", "KI"),
-    ("KNA", "KN"),
-    ("KOR", "KR"),
-    ("KWT", "KW"),
-    ("LAO", "LA"),
-    ("LBN", "LB"),
-    ("LBR", "LR"),
-    ("LBY", "LY"),
-    ("LCA", "LC"),
-    ("LIE", "LI"),
-    ("LKA", "LK"),
-    ("LSO", "LS"),
-    ("LTU", "LT"),
-    ("LUX", "LU"),
-    ("LVA", "LV"),
-    ("MAC", "MO"),
-    ("MAF", "MF"),
-    ("MAR", "MA"),
-    ("MCO", "MC"),
-    ("MDA", "MD"),
-    ("MDG", "MG"),
-    ("MDV", "MV"),
-    ("MEX", "MX"),
-    ("MHL", "MH"),
-    ("MKD", "MK"),
-    ("MLI", "ML"),
-    ("MLT", "MT"),
-    ("MMR", "MM"),
-    ("MNE", "ME"),
-    ("MNG", "MN"),
-    ("MNP", "MP"),
-    ("MOZ", "MZ"),
-    ("MRT", "MR"),
-    ("MSR", "MS"),
-    ("MTQ", "MQ"),
-    ("MUS", "MU"),
-    ("MWI", "MW"),
-    ("MYS", "MY"),
-    ("MYT", "YT"),
-    ("NAM", "NA"),
-    ("NCL", "NC"),
-    ("NER", "NE"),
-    ("NFK", "NF"),
-    ("NGA", "NG"),
-    ("NIC", "NI"),
-    ("NIU", "NU"),
-    ("NLD", "NL"),
-    ("NOR", "NO"),
-    ("NPL", "NP"),
-    ("NRU", "NR"),
-    ("NZL", "NZ"),
-    ("OMN", "OM"),
-    ("PAK", "PK"),
-    ("PAN", "PA"),
-    ("PCN", "PN"),
-    ("PER", "PE"),
-    ("PHL", "PH"),
-    ("PLW", "PW"),
-    ("PNG", "PG"),
-    ("POL", "PL"),
-    ("PRI", "PR"),
-    ("PRK", "KP"),
-    ("PRT", "PT"),
-    ("PRY", "PY"),
-    ("PSE", "PS"),
-    ("PYF", "PF"),
-    ("QAT", "QA"),
-    ("REU", "RE"),
-    ("ROM", "RO"),
-    ("ROU", "RO"),
-    ("RUS", "RU"),
-    ("RWA", "RW"),
-    ("SAU", "SA"),
-    ("SCG", "CS"),
-    ("SDN", "SD"),
-    ("SEN", "SN"),
-    ("SGP", "SG"),
-    ("SGS", "GS"),
-    ("SHN", "SH"),
-    ("SJM", "SJ"),
-    ("SLB", "SB"),
-    ("SLE", "SL"),
-    ("SLV", "SV"),
-    ("SMR", "SM"),
-    ("SOM", "SO"),
-    ("SPM", "PM"),
-    ("SRB", "RS"),
-    ("SSD", "SS"),
-    ("STP", "ST"),
-    ("SUN", "SU"),
-    ("SUR", "SR"),
-    ("SVK", "SK"),
-    ("SVN", "SI"),
-    ("SWE", "SE"),
-    ("SWZ", "SZ"),
-    ("SXM", "SX"),
-    ("SYC", "SC"),
-    ("SYR", "SY"),
-    ("TCA", "TC"),
-    ("TCD", "TD"),
-    ("TGO", "TG"),
-    ("THA", "TH"),
-    ("TJK", "TJ"),
-    ("TKL", "TK"),
-    ("TKM", "TM"),
-    ("TLS", "TL"),
-    ("TMP", "TL"),
-    ("TON", "TO"),
-    ("TP", "TL"),
-    ("TTO", "TT"),
-    ("TUN", "TN"),
-    ("TUR", "TR"),
-    ("TUV", "TV"),
-    ("TWN", "TW"),
-    ("TZA", "TZ"),
-    ("UGA", "UG"),
-    ("UKR", "UA"),
-    ("UMI", "UM"),
-    ("URY", "UY"),
-    ("USA", "US"),
-    ("UZB", "UZ"),
-    ("VAT", "VA"),
-    ("VCT", "VC"),
-    ("VEN", "VE"),
-    ("VGB", "VG"),
-    ("VIR", "VI"),
-    ("VNM", "VN"),
-    ("VUT", "VU"),
-    ("WLF", "WF"),
-    ("WSM", "WS"),
-    ("XEA", "EA"),
-    ("XIC", "IC"),
-    ("XKK", "XK"),
-    ("YD", "YE"),
-    ("YEM", "YE"),
-    ("YMD", "YE"),
-    ("YUG", "YU"),
-    ("ZAF", "ZA"),
-    ("ZAR", "CD"),
-    ("ZMB", "ZM"),
-    ("ZR", "CD"),
-    ("ZWE", "ZW"),
-];
-
-/// locale 变体：[`Variant::Bcp`] 直接渲染成 `-variant`，[`Variant::Local`] 收集进
-/// `-x-lvariant-*`，[`Variant::Posix`] 是 `posix` 标记（渲染规则见 [`render_locale`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Variant {
-    Bcp(String),
-    Local(String),
-    Posix,
-}
-
-/// IANA “grandfathered” 语言标签 → Node 26.12.1（ICU 78.3）的默认 locale 解析结果。
-///
-/// 实测：`LC_ALL=<tag> node -p 'Intl.DateTimeFormat().resolvedOptions().locale'`。
-/// 匹配时大小写不敏感、`_` 与 `-` 等价、忽略 `.codeset`；`@modifier` 保留并追加到
-/// 替换结果（`zh-hakka@euro` → `hak-x-lvariant-euro`）。
-///
-/// 只列出常规解析会给出错误结果的条目：`en-GB-oed`、`sgn-BE-*`、`cel-gaulish` 由通用
-/// 解析规则天然得到 Node 的结果，不需要别名。
-const GRANDFATHERED_LOCALE_ALIASES: &[(&str, &str)] = &[
-    ("art-lojban", "jbo"),
-    ("i-ami", "ami"),
-    ("i-bnn", "bnn"),
-    ("i-default", "en"),
-    ("i-enochian", "und"),
-    ("i-hak", "hak"),
-    ("i-klingon", "tlh"),
-    ("i-lux", "lb"),
-    ("i-mingo", "see"),
-    ("i-navajo", "nv"),
-    ("i-pwn", "pwn"),
-    ("i-tao", "tao"),
-    ("i-tay", "tay"),
-    ("i-tsu", "tsu"),
-    ("no-bok", "no"),
-    ("no-nyn", "no"),
-    ("zh-guoyu", "zh"),
-    ("zh-hakka", "hak"),
-    ("zh-min", "zh"),
-    ("zh-min-nan", "nan"),
-    ("zh-xiang", "hsn"),
-];
-
-/// `main`（已去掉 codeset）对应的 grandfathered 别名。
-fn grandfathered_locale_alias(main: &str) -> Option<&'static str> {
-    let normalized = main.to_ascii_lowercase().replace('_', "-");
-    GRANDFATHERED_LOCALE_ALIASES
-        .iter()
-        .find(|(tag, _)| *tag == normalized)
-        .map(|(_, target)| *target)
-}
-
-/// 名为 `value` 的 locale 值 → BCP-47 标记（Node 26 的 `Intl` 默认 locale）。
-///
-/// 空值 → `und`（ICU 的 root locale）。合法但 ICU4X 不认识的语言标记（`english`/`posix`
-/// 等）原样返回，由 [`collator_for_locale`] 回退到 en-US。
-///
-/// 实现覆盖 POSIX 形式（`lang[_territory][.codeset][@modifier]`）与常见 BCP-47 形式
-/// （`en-US`、`sr-Latn-RS`、`en-US-u-co-phonebk`、`en-US-x-lvariant-euro`）。`posix`
-/// 关键字的渲染细节属于近似，只影响本函数返回的标记字符串。
-///
-/// ICU 拒绝的畸形变体组合（如 `en_US_abcd_abcd`，Node 直接抛 `RangeError`）不在这里
-/// 处理，见 [`locale_is_node_valid`]。
-fn normalize_locale(value: &str) -> String {
-    if value.is_empty() {
-        return "und".to_string();
-    }
-
-    // 阶段 1：拆出 `@modifier`（取最后一个 `@` 之后的整段）；主段的 codeset 从第一个
-    // `.` 起全部丢弃。
-    let at_index = value.find('@');
-    let main_raw = match at_index {
-        Some(index) => &value[..index],
-        None => value,
-    };
-    // codeset（`.` 起）及之后的内容全部丢弃。
-    let main = main_raw.split('.').next().unwrap_or(main_raw);
-    let modifier = value.rsplit_once('@').map(|(_, rest)| rest).unwrap_or("");
-
-    // 阶段 2：`C` / `POSIX` 关键字（大小写敏感，且整段没有分隔符）。
-    if main == "C" || main == "POSIX" {
-        if at_index.is_none() {
-            // 没有 `@` → 普通 `en-US`。
-            return "en-US".to_string();
-        }
-        let mut variants = parse_modifier_variants(modifier);
-        if variants.is_empty() {
-            // `C@` / `C@x=y`（keyword modifier）→ ICU 的 POSIX 标记。
-            return "en-US-u-va-posix".to_string();
-        }
-        variants.push(Variant::Posix);
-        // 单字符 modifier 是“localvar 槽位竞争”的特例：`posix` 排在前面当 BCP 变体
-        // （`C@x` → `en-US-posix-x-lvariant-x`）；更长时按普通 localvar 排序
-        // （`C@euro` → `en-US-x-lvariant-euro-posix`）。
-        let posix_as_bcp = variants
-            .iter()
-            .any(|variant| matches!(variant, Variant::Local(value) if value.len() == 1));
-        return render_locale("en", None, Some("US"), variants, posix_as_bcp);
-    }
-
-    // `c`（小写）单独出现时也是 en-US（ICU 对 `C` 的大小写无关别名）；带 modifier 时按
-    // 普通语言解析（`c@euro` → `und-x-lvariant-euro`）。
-    if main == "c" && at_index.is_none() {
-        return "en-US".to_string();
-    }
-
-    // 阶段 3：IANA grandfathered 标签。ICU 在常规解析前做别名替换（`zh-min-nan` →
-    // `nan`、`i-klingon` → `tlh`），`@modifier` 保留并追加到替换结果。
-    let main = grandfathered_locale_alias(main).unwrap_or(main);
-
-    // 阶段 4：按 `_`/`-` 切字段，依次消耗语言、脚本、地区三个槽位；剩下的全部当变体。
-    let fields: Vec<&str> = main.split(['_', '-']).collect();
-    let mut index = 0;
-
-    // 语言槽位：第一个字段总被消耗；`und` 表示“无有效语言”。单字符字段不是语言，且它
-    // 会让后面的字段直接进变体槽位（`a_b` → `und-x-lvariant-b`，`x-y` → `und`）。
-    let mut language = "und".to_string();
-    if let Some(field) = fields.first()
-        && is_valid_language(field)
-    {
-        language = canonical_language(field);
-    }
-    if !fields.is_empty() {
-        index = 1;
-    }
-    // 首字段是单字符 `x`（BCP-47 private-use singleton）时整段作废（`x-y` → `und`）。
-    let language_is_und = language == "und";
-
-    // 脚本槽位：语言之后恰好 4 个 ASCII 字母。
-    let mut script: Option<String> = None;
-    if let Some(field) = fields.get(index)
-        && is_script(field)
-    {
-        script = Some(title_case(field));
-        index += 1;
-    }
-
-    // 地区槽位：只要字段是 2~3 位字母数字就消耗掉，非法时丢弃（`en_abc` → `en`、
-    // `en_12` → `en`、`12_34` → `und`）。
-    if language_is_und && fields.first() == Some(&"x") {
-        return "und".to_string();
-    }
-
-    let mut region: Option<String> = None;
-    if let Some(field) = fields.get(index)
-        && looks_like_region(field)
-    {
-        region = canonical_region(field);
-        index += 1;
-    }
-
-    // 阶段 5：主段剩余字段与 `@modifier` 各自解析成变体（两者对单字符字段的规则不同），
-    // 合并后统一交给 render_locale。
-    let mut variants = parse_variant_fields(&fields[index..]);
-    let modifier_variants = parse_modifier_variants(modifier);
-    // modifier 是独立的一组：单字符规则也单独套用。
-    variants.extend(modifier_variants);
-    render_locale(
-        &language,
-        script.as_deref(),
-        region.as_deref(),
-        variants,
-        false,
-    )
-}
-
-/// 字段是否落在地区槽位：2~3 位字母数字（含纯数字）。
-fn looks_like_region(field: &str) -> bool {
-    (field.len() == 2 || field.len() == 3) && field.chars().all(|ch| ch.is_ascii_alphanumeric())
-}
-
-/// 主变体段（地区之后的所有字段）。
-///
-/// ICU 的宽松规则：
-/// - 单字符字段是 BCP-47 singleton / 非法变体：`u-co-*` 折叠保留（Node 的 locale 字符串
-///   保留 collation 扩展），`x-lvariant-*` 原样保留，其余整段丢弃。
-/// - 组内出现单字符字段且不是唯一字段 → 整组作废（`en_US_a_b`/`en_US_abcd_1` → `en-US`）；
-///   `en_US_1` 这类唯一字段仍按本地变体保留。
-/// - 其它字段按 [`canonical_variant`] 分类，9 位以上丢弃。
-fn parse_variant_fields(fields: &[&str]) -> Vec<Variant> {
-    if fields.is_empty() {
-        return Vec::new();
-    }
-
-    // singleton / 扩展形式。
-    if let Some(first) = fields.first()
-        && first.len() == 1
-        && fields.len() > 1
-    {
-        let rest = &fields[1..];
-        return match (*first, rest.first().copied()) {
-            ("u", Some("co")) => {
-                let mut extension = String::from("u-co");
-                for part in &rest[1..] {
-                    extension.push('-');
-                    extension.push_str(part);
-                }
-                vec![Variant::Bcp(extension)]
-            }
-            ("x", Some("lvariant")) => {
-                let mut extension = String::new();
-                for part in &rest[1..] {
-                    if part.is_empty() {
-                        continue;
-                    }
-                    if !extension.is_empty() {
-                        extension.push('-');
-                    }
-                    extension.push_str(part);
-                }
-                if extension.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Variant::Local(extension)]
-                }
-            }
-            _ => Vec::new(),
-        };
-    }
-
-    let mut classified: Vec<Option<Variant>> = fields
-        .iter()
-        .map(|field| canonical_variant(field))
-        .collect();
-
-    // 单字符字段（非 singleton 扩展）只有在它是唯一字段、或前面已有 BCP 变体时才合法；
-    // 否则整组作废（`en_US_a_b`、`en_US_12_1`、`en_US_abcd_1` 都是这种）。
-    if fields.len() > 1 {
-        let mut seen_bcp = false;
-        for (index, field) in fields.iter().enumerate() {
-            if field.len() == 1 {
-                if !seen_bcp {
-                    return Vec::new();
-                }
-                classified[index] = Some(Variant::Local(field.to_ascii_lowercase()));
-            }
-            if matches!(classified[index], Some(Variant::Bcp(_))) {
-                seen_bcp = true;
-            }
-        }
-    }
-
-    classified.into_iter().flatten().collect()
-}
-
-/// `@modifier` → 变体（`=` 形式是 keyword，不产生变体；按 `_` 拆段，`.` 之后丢弃）。
-fn parse_modifier_variants(modifier: &str) -> Vec<Variant> {
-    let modifier = modifier.split('.').next().unwrap_or(modifier);
-    if modifier.is_empty() || modifier.contains('=') {
-        return Vec::new();
-    }
-    // 与主变体段不同，modifier 里的单字符字段只要**不在最前面**就保留
-    // （`de_DE@euro_x` → `euro-x`），出现在最前面则整段作废（`en_US@i_abcdefgh` → 空）。
-    let fields: Vec<&str> = modifier
-        .split('_')
-        .filter(|field| !field.is_empty())
-        .collect();
-    match fields.first() {
-        Some(first) if first.len() == 1 && fields.len() > 1 => Vec::new(),
-        _ => fields
-            .iter()
-            .filter_map(|field| canonical_variant(field))
-            .collect(),
-    }
-}
-
-/// 一个变体组里参与 ICU 去重检查的变体（小写，`(值, 是否为 BCP 变体)`）。
-///
-/// 参与检查的是 localvar（1~4 位，单字符除外）与 BCP 变体（5~8 位或首位是数字的
-/// 4 位）。ICU 会整体丢弃“不合法”的变体组：组里出现两个及以上单字符字段，或单字符
-/// 字段不在末尾（实测 `de_DE@euro_x` 保留，`de_DE@euro_x_y`、`de_DE@x_euro_euro`、
-/// `en_US_abcd_x_y` 被丢弃）。被丢弃的组既不参与去重也不报错，因此返回 `None`。
-fn valid_variant_uses(fields: &[&str]) -> Option<Vec<(String, bool)>> {
-    let single_positions: Vec<usize> = fields
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.len() == 1)
-        .map(|(index, _)| index)
-        .collect();
-    if let Some(&last) = single_positions.last()
-        && (single_positions.len() > 1 || last + 1 != fields.len())
-    {
-        return None;
-    }
-    let mut variants = Vec::new();
-    for field in fields {
-        match canonical_variant(field) {
-            Some(Variant::Local(value)) if field.len() >= 2 => variants.push((value, false)),
-            Some(Variant::Bcp(value)) => variants.push((value, true)),
-            _ => {}
-        }
-    }
-    Some(variants)
-}
-
-/// Node/ICU 是否接受该 locale 作为**默认 locale**（`Intl` 初始化不抛 `RangeError`）。
-///
-/// 实测（Node 26.12.1）：ICU 在重复的 **localvar** 变体上抛
-/// `RangeError: Internal error. Icu error.`（`en_US_abcd_abcd`、`en_US_abcd@abcd`、
-/// `de_DE@euro_euro`）。重复的 BCP 变体只有在它**前面**出现过 localvar 时才抛
-/// （`en_US_abcd@1901_1901` 抛；`en_US_1901_1901`、`en_US_1901_1901_abcd` 去重后正常）。
-/// 主变体段与 `@modifier` 的变体按出现顺序合并后检查（跨组重复同样生效，
-/// 如 `en_US_abcd@efgh_abcd`）；被丢弃的变体组不参与。
-///
-/// 这是对 ICU locale 规范化的近似，完整复刻 ICU 对畸形输入的行为不在范围内。
-fn locale_is_node_valid(value: &str) -> bool {
-    if value.is_empty() {
-        return true;
-    }
-
-    let at_index = value.find('@');
-    let main_raw = match at_index {
-        Some(index) => &value[..index],
-        None => value,
-    };
-    let main_raw = main_raw.split('.').next().unwrap_or(main_raw);
-    let modifier = value.rsplit_once('@').map(|(_, rest)| rest).unwrap_or("");
-
-    // `C` / `POSIX` / `c` 关键字由 ICU 特殊处理，总是合法。
-    if main_raw == "C" || main_raw == "POSIX" || (main_raw == "c" && at_index.is_none()) {
-        return true;
-    }
-
-    let main = grandfathered_locale_alias(main_raw).unwrap_or(main_raw);
-    let fields: Vec<&str> = main.split(['_', '-']).collect();
-    if fields.first() == Some(&"x") {
-        // 首字段是 private-use singleton：整段作废为 `und`。
-        return true;
-    }
-
-    // 与 `normalize_locale` 相同的槽位消耗：语言、脚本、地区。
-    let mut index = usize::from(!fields.is_empty());
-    if let Some(field) = fields.get(index)
-        && is_script(field)
-    {
-        index += 1;
-    }
-    if let Some(field) = fields.get(index)
-        && looks_like_region(field)
-    {
-        index += 1;
-    }
-
-    // 只收集参与 ICU 去重检查的变体；被整体丢弃的变体组由 valid_variant_uses 返回 None，
-    // 不参与后面的重复判断。
-    let mut variants: Vec<(String, bool)> = Vec::new();
-    if let Some(mut main_variants) = valid_variant_uses(&fields[index..]) {
-        variants.append(&mut main_variants);
-    }
-
-    let modifier = modifier.split('.').next().unwrap_or(modifier);
-    if !modifier.is_empty() && !modifier.contains('=') {
-        let modifier_fields: Vec<&str> = modifier
-            .split('_')
-            .filter(|field| !field.is_empty())
-            .collect();
-        if let Some(mut modifier_variants) = valid_variant_uses(&modifier_fields) {
-            variants.append(&mut modifier_variants);
-        }
-    }
-
-    // localvar 重复（大小写不敏感）总是非法。
-    let mut local_values: Vec<&str> = variants
-        .iter()
-        .filter(|(_, is_bcp)| !is_bcp)
-        .map(|(value, _)| value.as_str())
-        .collect();
-    local_values.sort_unstable();
-    if local_values.windows(2).any(|pair| pair[0] == pair[1]) {
-        return false;
-    }
-
-    // BCP 变体重复：先找该值最后一次出现的下标；只有当它确实重复、且更靠前的位置上
-    // 出现过 localvar 时才非法（实测规则，见函数文档）。
-    let local_positions: Vec<usize> = variants
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, is_bcp))| !is_bcp)
-        .map(|(index, _)| index)
-        .collect();
-    for (position, (value, is_bcp)) in variants.iter().enumerate() {
-        if !is_bcp {
-            continue;
-        }
-        let last_occurrence = variants
-            .iter()
-            .rposition(|(other, other_is_bcp)| *other_is_bcp && other == value)
-            .unwrap_or(position);
-        if last_occurrence > position
-            && local_positions.iter().any(|&local| local < last_occurrence)
-        {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// 语言段：2~8 个 ASCII 字母（ICU 同时接受 2~3 字母代码与 `english` 这类 4~8 字母
-/// legacy 代码；4 字母字段只有在**语言槽位**才是语言，在语言之后是脚本）。
-fn is_valid_language(field: &str) -> bool {
-    let len = field.len();
-    (2..=8).contains(&len) && field.chars().all(|ch| ch.is_ascii_alphabetic())
-}
-
-/// 语言段规范形（小写 + [`LANGUAGE_ALIASES`]）。
-fn canonical_language(field: &str) -> String {
-    let lower = field.to_ascii_lowercase();
-    LANGUAGE_ALIASES
-        .iter()
-        .find(|(from, _)| *from == lower)
-        .map(|(_, to)| (*to).to_string())
-        .unwrap_or(lower)
-}
-
-/// 脚本段：恰好 4 个 ASCII 字母。
-fn is_script(field: &str) -> bool {
-    field.len() == 4 && field.chars().all(|ch| ch.is_ascii_alphabetic())
-}
-
-/// `Abcd` 形式。
-fn title_case(field: &str) -> String {
-    let lower = field.to_ascii_lowercase();
-    let mut chars = lower.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-        None => String::new(),
-    }
-}
-
-/// 地区段：2 个字母（大写 + 别名）、3 位数字，或 ISO 3166-1 alpha-3（别名表内的才有效）。
-fn canonical_region(field: &str) -> Option<String> {
-    let all_alpha = field.chars().all(|ch| ch.is_ascii_alphabetic());
-    if field.len() == 2 && all_alpha {
-        let upper = field.to_ascii_uppercase();
-        return Some(
-            REGION_ALIASES
-                .iter()
-                .find(|(from, _)| *from == upper)
-                .map(|(_, to)| (*to).to_string())
-                .unwrap_or(upper),
-        );
-    }
-    if field.len() == 3 && field.chars().all(|ch| ch.is_ascii_digit()) {
-        return Some(field.to_string());
-    }
-    if field.len() == 3 && all_alpha {
-        let upper = field.to_ascii_uppercase();
-        return REGION_ALIASES
-            .iter()
-            .find(|(from, _)| *from == upper)
-            .map(|(_, to)| (*to).to_string());
-    }
-    None
-}
-
-/// 变体分类：5~8 位字母数字或首位是数字的 4 位 → [`Variant::Bcp`]；1~4 位其余 →
-/// [`Variant::Local`]（ICU 的 localvar）；`posix` 单独标记；9 位以上 → `None`（丢弃）。
-fn canonical_variant(field: &str) -> Option<Variant> {
-    if field.is_empty() || !field.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let lower = field.to_ascii_lowercase();
-    if lower == "posix" {
-        return Some(Variant::Posix);
-    }
-    let len = field.len();
-    if (5..=8).contains(&len)
-        || (len == 4 && field.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
-    {
-        return Some(Variant::Bcp(lower));
-    }
-    if (1..=4).contains(&len) {
-        return Some(Variant::Local(lower));
-    }
-    None
-}
-
-/// 组装 BCP-47 标记：`lang[-Script][-REGION][-variant...][-x-lvariant-...]`。
-///
-/// `posix` 标记见 [`normalize_locale`] 的说明：`en-US` 的 `posix` 是默认值，直接省略；
-/// 其它语言渲染成 `-u-va-posix`；与 BCP 变体并存时作为普通变体（`en-US-1901-posix`）；
-/// 与本地变体并存时并入 `-x-lvariant-*`（`en-US-x-lvariant-abcd-posix`）。
-fn render_locale(
-    language: &str,
-    script: Option<&str>,
-    region: Option<&str>,
-    variants: Vec<Variant>,
-    posix_as_bcp: bool,
-) -> String {
-    let mut bcp_variants: Vec<String> = Vec::new();
-    let mut local_variants: Vec<String> = Vec::new();
-    let mut has_posix = posix_as_bcp;
-    for variant in variants {
-        match variant {
-            Variant::Bcp(value) => bcp_variants.push(value),
-            Variant::Local(value) => local_variants.push(value),
-            Variant::Posix => has_posix = true,
-        }
-    }
-    // Node 输出的变体按字典序排列（见模块文档的实测规则），所以两类变体分别排序并去重；
-    // `posix_as_bcp` 的 posix 也并入 BCP 变体一起排序。
-    bcp_variants.sort();
-    bcp_variants.dedup();
-    local_variants.sort();
-    local_variants.dedup();
-
-    if posix_as_bcp {
-        bcp_variants.push("posix".to_string());
-        bcp_variants.sort();
-        has_posix = false;
-    }
-
-    let mut posix_suffix = "";
-    if has_posix {
-        if bcp_variants.is_empty() && local_variants.is_empty() {
-            if language == "en" && region == Some("US") {
-                // `en-US` 的默认就是 POSIX，直接省略（`en_US_posix` → `en-US`）。
-            } else {
-                posix_suffix = "-u-va-posix";
-            }
-        } else if !bcp_variants.is_empty() {
-            bcp_variants.push("posix".to_string());
-            bcp_variants.sort();
-        } else {
-            local_variants.push("posix".to_string());
-            local_variants.sort();
-        }
-    }
-
-    let mut tag = String::from(language);
-    if let Some(script) = script {
-        tag.push('-');
-        tag.push_str(script);
-    }
-    if let Some(region) = region {
-        tag.push('-');
-        tag.push_str(region);
-    }
-    for variant in bcp_variants {
-        tag.push('-');
-        tag.push_str(&variant);
-    }
-    if !local_variants.is_empty() {
-        tag.push_str("-x-lvariant-");
-        tag.push_str(&local_variants.join("-"));
-    }
-    tag.push_str(posix_suffix);
-    tag
-}
-
-/// 查 collator 前对 locale 做的最后一层映射（Node 在 collation 查表时的等价类）。
-fn collation_locale(locale: &str) -> &str {
-    // Node 的默认 locale 字符串保留 `sh-*`，但 collation 数据按 `sr-Latn` 取。
-    if locale == "sh" || locale.starts_with("sh-") {
-        "sr-Latn"
-    } else {
-        locale
-    }
-}
-
-/// Node（ICU 78.3）的 collation 数据是**语言优先**回退：带 script 的标签只有在该
-/// language-script 组合有专用数据时才使用 script，否则退回语言级数据
-/// （`ja-Latn` → `ja`、`zh-Latn` → `zh`）。ICU4X 的 collator 数据标记用
-/// `LocaleFallbackPriority::Script`（`ja-Latn` → `und-Latn` → `und`），会把这些标签
-/// 落到 root。对 Node 26.12.1 全量探测（34 种语言 × 33 种 script）后，语言级与
-/// 脚本级排序不同的组合只有：`bs-Cyrl`、`kk-Arab`、`sr-Latn`、`zh-Hant`
-/// （`zh-Hans` 与 `zh` 相同）。其余 script 在查表前丢弃。
-fn collation_keeps_script(language: &str, script: &str) -> bool {
-    matches!(
-        (language, script),
-        ("bs", "Cyrl") | ("kk", "Arab") | ("sr", "Latn") | ("zh", "Hant")
-    )
-}
-
-fn collator_for_locale(locale: &str) -> Option<icu_collator::CollatorBorrowed<'static>> {
-    let mut parsed: Locale = match collation_locale(locale).parse() {
-        Ok(locale) => locale,
-        // ICU4X 不认识的语言标记（`english`/`posix` 等）：Node 用 root 数据，root 与 en-US
-        // 在所有实测样本上一致。
-        Err(_) => "en-US".parse().expect("en-US parses"),
-    };
-    if let Some(script) = parsed.id.script
-        && !collation_keeps_script(parsed.id.language.as_str(), script.as_str())
-    {
-        parsed.id.script = None;
-    }
-    let preferences = CollatorPreferences::from(&parsed);
-    let mut options = CollatorOptions::default();
-    // 第三级比较让大小写与重音参与排序（测试 locale_compare_matches_icu_expectations
-    // 锁定了 `"a" < "A"`、`"a" < "á"`）。
-    options.strength = Some(Strength::Tertiary);
-    // `alternate_handling` 保持 `None`（= 跟随 locale 数据），见文件头注释。
-    Collator::try_new(preferences, options).ok()
-}
-
-/// 进程默认 locale 的原始值：`LC_ALL` → `LC_MESSAGES` → `LANG` 中第一个存在的变量
-/// （值即使为空也胜出）。
-fn process_locale_env_value() -> Option<String> {
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Some(value) = std::env::var_os(key) {
-            return Some(value.to_string_lossy().into_owned());
-        }
-    }
-    None
-}
-
-/// 进程默认 locale（BCP-47 标记），按 `normalize_locale` 的规则解析。
-///
-/// 取 `LC_ALL` → `LC_MESSAGES` → `LANG` 中**第一个存在的**变量（值即使为空也胜出）；
-/// 三个都不存在时用 `en-US`（ICU 的编译期默认）。
-pub fn resolve_process_locale() -> String {
-    match process_locale_env_value() {
-        Some(value) => normalize_locale(&value),
-        None => "en-US".to_string(),
-    }
-}
-
-/// 进程默认 locale 是否被 Node/ICU 接受。
-///
-/// `false` 时 `String.prototype.localeCompare` 抛 `RangeError`，TS 的
-/// `getFileSuggestions` / `getFuzzyFileSuggestions` 因外层 `try/catch` 返回空列表。
-/// 三个环境变量都不存在时视为有效（Node 用编译期默认 locale）；结果用 `OnceLock`
-/// 在进程内缓存，第一次调用之后修改环境变量不会改变返回值。
-pub fn process_locale_is_valid() -> bool {
-    static VALID: OnceLock<bool> = OnceLock::new();
-    *VALID
-        .get_or_init(|| process_locale_env_value().is_none_or(|value| locale_is_node_valid(&value)))
-}
-
-/// 进程默认 locale 的 collator（首次调用时建立）。
-fn process_collator() -> Option<&'static icu_collator::CollatorBorrowed<'static>> {
-    static COLLATOR: OnceLock<Option<icu_collator::CollatorBorrowed<'static>>> = OnceLock::new();
-    COLLATOR
-        .get_or_init(|| collator_for_locale(&resolve_process_locale()))
-        .as_ref()
-}
-
-/// `a.localeCompare(b)`：运行时默认 locale 的 ICU collation。
-///
-/// 无法建立 collator 时回退字节序（ARCHITECTURE.md §8 第 27 条的约定）。
-pub fn locale_compare(a: &str, b: &str) -> Ordering {
-    match process_collator() {
-        Some(collator) => collator.compare(a, b),
-        None => a.cmp(b),
-    }
-}
-
-/// 指定 locale 的 `localeCompare`（与进程环境无关的确定性断言使用）。
-///
-/// `locale` 先按 `normalize_locale` 的规则解析（`en_US.UTF-8` → `en-US`，空串 →
-/// `und`），因此可以直接传 POSIX 形式。无法建立 collator 时与 [`locale_compare`]
-/// 一样回退到字节序。
-pub fn locale_compare_with(locale: &str, a: &str, b: &str) -> Ordering {
-    match collator_for_locale(&normalize_locale(locale)) {
-        Some(collator) => collator.compare(a, b),
-        None => a.cmp(b),
-    }
 }
 
 // ============================================================================
@@ -3308,12 +2058,33 @@ pub fn resolve_fd_path() -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 改写进程环境变量的测试共用一把锁。
-    ///
-    /// 必须是**模块级唯一**的 `static`：若每个测试各声明一个同名 `static`，它们是不同的锁，
-    /// 两个测试仍会并发改写 `HOME`（曾导致 `empty_home_expands_tilde_like_node` 偶发读到
-    /// 另一个测试写入的 `" "`，得到 `" /x"`）。
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const EXPECTED_ENV_CASE: &str = "KIANA_AUTOCOMPLETE_TEST_EXPECTED";
+
+    /// Runs one assertion case with an isolated locale or home directory.
+    fn run_env_case(test: &str, expected: &str, overrides: &[(&str, Option<&str>)]) {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .arg("--exact")
+            .arg(format!("autocomplete::tests::{test}"))
+            .env(EXPECTED_ENV_CASE, expected);
+        for (key, value) in overrides {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+        let child = command.output().expect("start isolated environment test");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{test} {overrides:?}: {stdout}\n{stderr}"
+        );
+    }
 
     /// 黄金值来自 `node -p "require('path').posix.dirname/basename/normalize(...)"`。
     const PATH_CASES: &[(&str, &str, &str, &str)] = &[
@@ -3737,7 +2508,7 @@ mod tests {
     fn normalize_locale_matches_node() {
         let mut failures = Vec::new();
         for &(input, expected) in LOCALE_CASES {
-            let got = normalize_locale(input);
+            let got = kiana_core::locale::normalize_locale(input);
             if got != expected {
                 failures.push(format!("{input:?}: node={expected:?} rust={got:?}"));
             }
@@ -3753,84 +2524,42 @@ mod tests {
     /// 环境变量优先级：第一个**存在**的键胜出（空值也算），都不存在时 `en-US`。
     #[test]
     fn resolve_process_locale_env_priority_matches_node() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
-
-        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => unsafe { std::env::set_var(key, value) },
-                        None => unsafe { std::env::remove_var(key) },
-                    }
-                }
-            }
+        if let Ok(expected) = std::env::var(EXPECTED_ENV_CASE) {
+            assert_eq!(resolve_process_locale(), expected);
+            return;
         }
-        let keys = ["LC_ALL", "LC_MESSAGES", "LANG"];
-        let saved: Vec<(&'static str, Option<std::ffi::OsString>)> = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect();
-        let _restore = Restore(saved);
 
-        let set = |lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&str>| {
-            for (key, value) in [
-                ("LC_ALL", lc_all),
-                ("LC_MESSAGES", lc_messages),
-                ("LANG", lang),
-            ] {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(key, value) },
-                    None => unsafe { std::env::remove_var(key) },
-                }
-            }
-        };
-
-        // 三个都未设置 → en-US（ICU 的编译期默认）。
-        set(None, None, None);
-        assert_eq!(resolve_process_locale(), "en-US");
-
-        // 已设置的空 LC_ALL 会**胜出**（Node：`und`，不落到 LANG）。
-        set(Some(""), None, Some("ja_JP.UTF-8"));
-        assert_eq!(resolve_process_locale(), "und");
-
-        // 纯空白的 LC_ALL 同样胜出。
-        set(Some(" "), None, Some("ja_JP.UTF-8"));
-        assert_eq!(resolve_process_locale(), "und");
-
-        // LC_MESSAGES 优先于 LANG。
-        set(None, Some(""), Some("ja_JP.UTF-8"));
-        assert_eq!(resolve_process_locale(), "und");
-        set(None, Some("de_DE.UTF-8"), Some("ja_JP.UTF-8"));
-        assert_eq!(resolve_process_locale(), "de-DE");
-
-        // LC_ALL 优先于 LC_MESSAGES 与 LANG。
-        set(
-            Some("ja_JP.UTF-8"),
-            Some("de_DE.UTF-8"),
-            Some("fr_FR.UTF-8"),
-        );
-        assert_eq!(resolve_process_locale(), "ja-JP");
-
-        // 值不 trim：前导空格让语言段失效，尾部空格不影响。
-        set(Some(" ja_JP.UTF-8 "), None, None);
-        assert_eq!(resolve_process_locale(), "und-JP");
-        set(Some("ja_JP.UTF-8 "), None, None);
-        assert_eq!(resolve_process_locale(), "ja-JP");
-
-        // `C` / `POSIX` 关键字。
-        set(Some("C"), None, Some("ja_JP.UTF-8"));
-        assert_eq!(resolve_process_locale(), "en-US");
-        set(Some("POSIX"), None, None);
-        assert_eq!(resolve_process_locale(), "en-US");
-        set(Some("c"), None, None);
-        assert_eq!(resolve_process_locale(), "en-US");
-        set(Some("posix"), None, None);
-        assert_eq!(resolve_process_locale(), "posix");
-        set(Some("C@euro"), None, None);
-        assert_eq!(resolve_process_locale(), "en-US-x-lvariant-euro-posix");
-        set(Some("c@euro"), None, None);
-        assert_eq!(resolve_process_locale(), "und-x-lvariant-euro");
+        for (lc_all, lc_messages, lang, expected) in [
+            (None, None, None, "en-US"),
+            (Some(""), None, Some("ja_JP.UTF-8"), "und"),
+            (Some(" "), None, Some("ja_JP.UTF-8"), "und"),
+            (None, Some(""), Some("ja_JP.UTF-8"), "und"),
+            (None, Some("de_DE.UTF-8"), Some("ja_JP.UTF-8"), "de-DE"),
+            (
+                Some("ja_JP.UTF-8"),
+                Some("de_DE.UTF-8"),
+                Some("fr_FR.UTF-8"),
+                "ja-JP",
+            ),
+            (Some(" ja_JP.UTF-8 "), None, None, "und-JP"),
+            (Some("ja_JP.UTF-8 "), None, None, "ja-JP"),
+            (Some("C"), None, Some("ja_JP.UTF-8"), "en-US"),
+            (Some("POSIX"), None, None, "en-US"),
+            (Some("c"), None, None, "en-US"),
+            (Some("posix"), None, None, "posix"),
+            (Some("C@euro"), None, None, "en-US-x-lvariant-euro-posix"),
+            (Some("c@euro"), None, None, "und-x-lvariant-euro"),
+        ] {
+            run_env_case(
+                "resolve_process_locale_env_priority_matches_node",
+                expected,
+                &[
+                    ("LC_ALL", lc_all),
+                    ("LC_MESSAGES", lc_messages),
+                    ("LANG", lang),
+                ],
+            );
+        }
     }
 
     /// Node 的 `Intl.Collator` 在 `th-TH` 下把 `!` 与 `"` 视为相等（shifted 默认）：
@@ -3984,7 +2713,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (input, expected) in cases {
-            let got = normalize_locale(input);
+            let got = kiana_core::locale::normalize_locale(input);
             if got != expected {
                 failures.push(format!("{input:?}: node={expected:?} rust={got:?}"));
             }
@@ -4085,12 +2814,12 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for value in invalid {
-            if locale_is_node_valid(value) {
+            if kiana_core::locale::locale_is_node_valid(value) {
                 failures.push(format!("{value:?}: node throws, rust accepts"));
             }
         }
         for value in valid {
-            if !locale_is_node_valid(value) {
+            if !kiana_core::locale::locale_is_node_valid(value) {
                 failures.push(format!("{value:?}: node accepts, rust rejects"));
             }
         }
@@ -4111,26 +2840,24 @@ mod tests {
     /// passwd 条目。`std::env::home_dir()` 会把空 `HOME` 当“未设置”，必须自己先看 `HOME`。
     #[test]
     fn homedir_matches_node_os_homedir() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
-        let saved = std::env::var_os("HOME");
+        if let Ok(expected) = std::env::var(EXPECTED_ENV_CASE) {
+            if expected == "fallback" {
+                assert!(
+                    !homedir().is_empty(),
+                    "unset HOME falls back to the account home"
+                );
+            } else {
+                assert_eq!(homedir(), expected);
+            }
+            return;
+        }
 
-        unsafe { std::env::set_var("HOME", "") };
-        assert_eq!(homedir(), "", "HOME=\"\" must not fall back to passwd");
-
-        unsafe { std::env::set_var("HOME", "/tmp/fake-home") };
-        assert_eq!(homedir(), "/tmp/fake-home");
-
-        unsafe { std::env::set_var("HOME", " ") };
-        assert_eq!(homedir(), " ");
-
-        // `HOME` 未设置 → passwd 条目（非空；具体值依赖机器）。
-        unsafe { std::env::remove_var("HOME") };
-        let fallback = homedir();
-        assert!(!fallback.is_empty(), "unset HOME falls back to passwd");
-
-        match saved {
-            Some(value) => unsafe { std::env::set_var("HOME", value) },
-            None => unsafe { std::env::remove_var("HOME") },
+        for home in [Some(""), Some("/tmp/fake-home"), Some(" "), None] {
+            run_env_case(
+                "homedir_matches_node_os_homedir",
+                home.unwrap_or("fallback"),
+                &[("HOME", home)],
+            );
         }
     }
 
@@ -4138,24 +2865,28 @@ mod tests {
     /// `~/` → `./`（保留尾斜杠）、`~/x` → `x`、`~` → `""`。
     #[test]
     fn empty_home_expands_tilde_like_node() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
-        let saved = std::env::var_os("HOME");
+        if let Ok(home) = std::env::var(EXPECTED_ENV_CASE) {
+            let provider =
+                CombinedAutocompleteProvider::new(Vec::<CommandEntry>::new(), "/base", None);
+            if home.is_empty() {
+                assert_eq!(provider.expand_home_path("~/"), "./");
+                assert_eq!(provider.expand_home_path("~/x"), "x");
+                assert_eq!(provider.expand_home_path("~/a/b"), "a/b");
+                assert_eq!(provider.expand_home_path("~"), "");
+            } else {
+                assert_eq!(provider.expand_home_path("~/"), "/home/user/");
+                assert_eq!(provider.expand_home_path("~/x"), "/home/user/x");
+                assert_eq!(provider.expand_home_path("~"), "/home/user");
+            }
+            return;
+        }
 
-        unsafe { std::env::set_var("HOME", "") };
-        let provider = CombinedAutocompleteProvider::new(Vec::<CommandEntry>::new(), "/base", None);
-        assert_eq!(provider.expand_home_path("~/"), "./");
-        assert_eq!(provider.expand_home_path("~/x"), "x");
-        assert_eq!(provider.expand_home_path("~/a/b"), "a/b");
-        assert_eq!(provider.expand_home_path("~"), "");
-
-        unsafe { std::env::set_var("HOME", "/home/user") };
-        assert_eq!(provider.expand_home_path("~/"), "/home/user/");
-        assert_eq!(provider.expand_home_path("~/x"), "/home/user/x");
-        assert_eq!(provider.expand_home_path("~"), "/home/user");
-
-        match saved {
-            Some(value) => unsafe { std::env::set_var("HOME", value) },
-            None => unsafe { std::env::remove_var("HOME") },
+        for home in ["", "/home/user"] {
+            run_env_case(
+                "empty_home_expands_tilde_like_node",
+                home,
+                &[("HOME", Some(home))],
+            );
         }
     }
 

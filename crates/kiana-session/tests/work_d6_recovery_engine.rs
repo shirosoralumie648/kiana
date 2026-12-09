@@ -388,7 +388,7 @@ async fn executable(root: &Path, failure: Failure) -> ExecutableCase {
         .unwrap();
     let mut approval = approval(&header, &work, &call);
     approval.resource_scope =
-        resource_scope(&kiana_permissions::PermissionRequest::from_tool_call_with(
+        resource_scope(&kiana_policy::PermissionRequest::from_tool_call_with(
             "bash",
             &json!(call.arguments),
             context.cwd,
@@ -1231,6 +1231,7 @@ async fn f13_f14_background_recovery_distinguishes_queued_and_dispatched_attempt
                     created_at_ms: 1,
                     updated_at_ms: 1,
                     pid: None,
+                    process_start_token: None,
                     work_backed: false,
                     work_id: None,
                     run_id: None,

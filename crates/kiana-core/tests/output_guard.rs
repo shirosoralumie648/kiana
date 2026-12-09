@@ -8,13 +8,18 @@
 //!
 //! TS: `packages/coding-agent/src/core/output-guard.ts`；契约见 spec/ca-session.md §2.11。
 
+#![cfg(unix)]
+
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 use kiana_core::output_guard::{
-    flush_raw_stdout, is_stdout_taken_over, restore_stdout, take_over_stdout,
-    wait_for_raw_stdout_backpressure, write_raw_stdout, write_stdout,
+    flush_raw_stdout, is_stdout_taken_over, raw_stdout_status, restore_stdout, take_over_stdout,
+    try_flush_raw_stdout, try_write_raw_stdout, wait_for_raw_stdout_backpressure,
+    wait_for_raw_stdout_backpressure_with_timeout, write_raw_stdout, write_stdout,
 };
+use tokio_util::sync::CancellationToken;
 
 /// 把 fd 1 / fd 2 重定向到临时文件；`finish`/Drop 恢复。
 struct CapturedFds {
@@ -123,15 +128,26 @@ async fn output_guard_routes_stdout_and_raw_stdout_like_the_ts_contract() {
     assert_eq!(capture.read_stdout(), "helloraw1raw2");
     assert_eq!(capture.read_stderr(), "");
 
-    // Taken over: the normal channel goes to stderr; the raw channel still writes fd 1.
+    // Native writes go to stderr while the raw channel uses the saved descriptor.
     take_over_stdout();
     assert!(is_stdout_taken_over());
     take_over_stdout(); // idempotent
     write_stdout("to-stderr");
+    let mut native_stdout = std::io::stdout();
+    native_stdout.write_all(b"-rust-direct").unwrap();
+    native_stdout.flush().unwrap();
+    let fd_text = b"-fd-direct";
+    // SAFETY: the byte slice is live and fd 1 was redirected by take_over_stdout.
+    assert_eq!(
+        unsafe { libc::write(libc::STDOUT_FILENO, fd_text.as_ptr().cast(), fd_text.len()) },
+        fd_text.len() as isize
+    );
     write_raw_stdout("raw3");
     wait_for_raw_stdout_backpressure().await;
     assert_eq!(capture.read_stdout(), "helloraw1raw2raw3");
-    assert_eq!(capture.read_stderr(), "to-stderr");
+    assert_eq!(capture.read_stderr(), "to-stderr-rust-direct-fd-direct");
+    // SAFETY: this is a valid C format string and requires no variadic arguments.
+    assert!(unsafe { libc::printf(c"-c-stdio".as_ptr()) } > 0);
 
     // Restored: the normal channel returns to stdout; restoring twice is a no-op.
     restore_stdout();
@@ -142,7 +158,7 @@ async fn output_guard_routes_stdout_and_raw_stdout_like_the_ts_contract() {
 
     let (stdout, stderr) = capture.finish();
     assert_eq!(stdout, "helloraw1raw2raw3tail");
-    assert_eq!(stderr, "to-stderr");
+    assert_eq!(stderr, "to-stderr-rust-direct-fd-direct-c-stdio");
 
     // ---- Phase 2: writes from several threads keep per-writer order ---------------------
     let mut capture = CapturedFds::new();
@@ -171,7 +187,15 @@ async fn output_guard_routes_stdout_and_raw_stdout_like_the_ts_contract() {
             last = position;
         }
     }
-    // ---- Phase 3: `wait_for_raw_stdout_backpressure` spins until the tail stops changing ------
+    check_backpressure_and_closed_pipe().await;
+
+    let (stdout, stderr) = capture.finish();
+    assert_eq!(stdout, content);
+    assert_eq!(stderr, "");
+}
+
+async fn check_backpressure_and_closed_pipe() {
+    // ---- Phase 3: wait until no records are pending -------------------------------------
     //
     // fd 1 becomes a pipe we drain ourselves. The writer thread blocks once the pipe is full, so
     // the waiter's barrier sits in the queue while a much larger write (`second`) is appended
@@ -204,6 +228,19 @@ async fn output_guard_routes_stdout_and_raw_stdout_like_the_ts_contract() {
     let first = "A".repeat(1 << 20);
     let second = "B".repeat(8 << 20);
     write_raw_stdout(&first);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let error = wait_for_raw_stdout_backpressure_with_timeout(Duration::from_secs(1), &cancelled)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    let error = wait_for_raw_stdout_backpressure_with_timeout(
+        Duration::from_millis(1),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     let wait_task = tokio::spawn(wait_for_raw_stdout_backpressure());
     // Let the waiter snapshot the tail and queue its barrier, then append `second` behind it.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -234,7 +271,19 @@ async fn output_guard_routes_stdout_and_raw_stdout_like_the_ts_contract() {
         second.len()
     );
 
-    let (stdout, stderr) = capture.finish();
-    assert_eq!(stdout, content);
-    assert_eq!(stderr, "");
+    // ---- Phase 4: a broken protocol pipe produces a sticky error ------------------------
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    drop(read_end);
+    // SAFETY: both descriptors are valid and fd 1 is restored by CapturedFds.
+    assert!(
+        unsafe { libc::dup2(write_end.as_raw_fd(), libc::STDOUT_FILENO) } >= 0,
+        "dup2 closed-reader pipe onto fd 1"
+    );
+    try_write_raw_stdout("protocol frame\n").unwrap();
+    let error = try_flush_raw_stdout().await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        raw_stdout_status().unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
 }

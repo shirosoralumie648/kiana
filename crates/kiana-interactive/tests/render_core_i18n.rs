@@ -23,7 +23,7 @@ fn builtin_packs_are_valid_and_strict_zh_passes_parity() {
     let en = english();
     let zh = chinese();
     assert!(zh.strict);
-    assert!(locale_ci(&[zh.clone()], &en).is_ok());
+    assert!(locale_ci(std::slice::from_ref(&zh), &en).is_ok());
     for key in MUST_TRANSLATE_KEYS {
         assert!(en.strings.contains_key(*key), "en missing {key}");
         assert!(zh.strings.contains_key(*key), "zh missing {key}");

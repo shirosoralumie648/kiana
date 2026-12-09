@@ -321,22 +321,23 @@ async fn context_uses_path_only_lru_and_keeps_current_file_on_null_selection() {
         Ok(true)
     );
 
-    let contexts = fake.contexts.lock().unwrap();
-    assert_eq!(contexts.len(), 2);
-    assert_eq!(
-        contexts[0]["openFiles"],
-        Value::Array(
-            (5..15)
-                .rev()
-                .map(|i| json!({"path": format!("/project/f{i}.rs")}))
-                .collect()
-        ),
-    );
-    assert_eq!(contexts[0]["truncated"], true);
-    assert_eq!(contexts[0]["selection"]["start"]["line"], 2);
-    assert!(contexts[1].get("selection").is_none());
-    assert_eq!(contexts[1]["currentFile"], "/project/f14.rs");
-    drop(contexts);
+    {
+        let contexts = fake.contexts.lock().unwrap();
+        assert_eq!(contexts.len(), 2);
+        assert_eq!(
+            contexts[0]["openFiles"],
+            Value::Array(
+                (5..15)
+                    .rev()
+                    .map(|i| json!({"path": format!("/project/f{i}.rs")}))
+                    .collect()
+            ),
+        );
+        assert_eq!(contexts[0]["truncated"], true);
+        assert_eq!(contexts[0]["selection"]["start"]["line"], 2);
+        assert!(contexts[1].get("selection").is_none());
+        assert_eq!(contexts[1]["currentFile"], "/project/f14.rs");
+    }
     assert!(
         runtime
             .status()

@@ -4,6 +4,14 @@ use serde_json::Value;
 
 use super::diagnostics::SettingsDiagnostic;
 use super::shell::{nonnegative_integer, warning};
+use super::strict::FieldSchema;
+
+pub(super) fn background_schema() -> FieldSchema {
+    FieldSchema::object_open([
+        ("maxConcurrency", FieldSchema::number()),
+        ("retentionMs", FieldSchema::number()),
+    ])
+}
 
 /// 生效的 `background.*` 设置；非法字段已逐个回落为默认值。
 #[derive(Debug, Clone, PartialEq, Eq)]

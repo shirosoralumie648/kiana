@@ -61,11 +61,12 @@ use regex::RegexBuilder;
 
 use crate::components::input::{Input, InputOptions};
 use crate::keybindings::get_keybindings;
+use crate::keys::format_key_hint;
 use crate::text::{
     get_grapheme_segmenter, is_js_whitespace, strip_terminal_sequences, trim_js, truncate_to_width,
     visible_width,
 };
-use crate::tui::{Component, Focusable};
+use crate::tui::{Component, Focusable, TuiMouseEvent, TuiMouseEventResult};
 
 /// 搜索结果的一段（TS `SearchSourceSpan`）。
 ///
@@ -509,6 +510,7 @@ pub type NavigationButtonStyle = Rc<dyn Fn(&str, bool) -> String>;
 /// 未渲染时保持 `-1`。
 pub struct AltScreenSearchComponent {
     input: Input,
+    input_width: usize,
     on_query_change: Box<dyn FnMut(&str)>,
     navigation_button_style: NavigationButtonStyle,
     result_count: usize,
@@ -539,6 +541,7 @@ impl AltScreenSearchComponent {
                     format!("\x1b[2m{text}\x1b[22m")
                 })),
             }),
+            input_width: 0,
             on_query_change,
             navigation_button_style: navigation_button_style
                 .unwrap_or_else(|| Rc::new(|text: &str, _hovered: bool| text.to_string())),
@@ -598,32 +601,11 @@ impl AltScreenSearchComponent {
     }
 }
 
-/// `formatKey(key)`：`key.split("+")` 逐段首字母大写；darwin 上 `alt` → `Option`。
-///
-/// 只接收一个按键串（渲染时取每个动作的第一个绑定）；`None` 显示 `Unbound`。
-/// 每段只把**首字符**大写、其余字符原样保留（`shift+enter` → `Shift+Enter`）。
-fn format_key(key: Option<&str>) -> String {
-    let Some(key) = key else {
-        return "Unbound".to_string();
-    };
-    key.split('+')
-        .map(|part| {
-            if cfg!(target_os = "macos") && part.eq_ignore_ascii_case("alt") {
-                return "Option".to_string();
-            }
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => {
-                    let mut result = String::new();
-                    result.extend(first.to_uppercase());
-                    result.push_str(chars.as_str());
-                    result
-                }
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+fn navigation_button(arrow: &str, keys: &[String]) -> String {
+    match keys.first() {
+        Some(key) => format!("{arrow} {}", format_key_hint(key)),
+        None => arrow.to_string(),
+    }
 }
 
 impl Component for AltScreenSearchComponent {
@@ -637,6 +619,20 @@ impl Component for AltScreenSearchComponent {
         if query != previous {
             (self.on_query_change)(&query);
         }
+    }
+
+    fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {
+        if event.y != 1 || event.x <= 0 || event.x as usize > self.input_width {
+            return None;
+        }
+        let input_event = TuiMouseEvent {
+            x: event.x - 1,
+            y: 0,
+            width: self.input_width,
+            height: 1,
+            ..event.clone()
+        };
+        self.input.handle_mouse(&input_event)
     }
 
     /// 转发给内部输入框；其 `invalidate` 目前是空操作（`Input` 没有可失效的渲染缓存）。
@@ -669,8 +665,6 @@ impl Component for AltScreenSearchComponent {
         let keybindings = get_keybindings();
         let previous_keys = keybindings.get_keys("tui.altScreen.searchPrevious");
         let next_keys = keybindings.get_keys("tui.altScreen.searchNext");
-        let previous_key = format_key(previous_keys.first().map(String::as_str));
-        let next_key = format_key(next_keys.first().map(String::as_str));
 
         // 结果计数：空 query 不显示；有 query 但无命中显示 `No matches`；否则 `序号/总数`。
         let query = self.input.get_value();
@@ -691,6 +685,7 @@ impl Component for AltScreenSearchComponent {
         };
         // 输入框渲染到剩余宽度；不足部分补空格，把结果计数顶到右侧。
         let input_width = inner_width.saturating_sub(visible_width(&result_text));
+        self.input_width = input_width;
         let input_line = truncate_to_width(
             self.input
                 .render(input_width.max(1))
@@ -705,8 +700,8 @@ impl Component for AltScreenSearchComponent {
         let input_padding = " ".repeat(input_width.saturating_sub(visible_width(&input_line)));
         let content = format!("{input_line}{input_padding}{result_text}");
 
-        let mut previous_button = format!("↑ {previous_key}");
-        let mut next_button = format!("↓ {next_key}");
+        let mut previous_button = navigation_button("↑", &previous_keys);
+        let mut next_button = navigation_button("↓", &next_keys);
         let mut separator = " · ".to_string();
         let outer_gap_width = 1usize;
         // 底边可用宽度：inner_width 预留两端各 1 格间距，以及右侧 1 格 rule。

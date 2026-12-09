@@ -9,8 +9,9 @@ use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, StopReason, TextContent, ToolCall,
     ToolResultMessage, UserContentBlock,
 };
+use kiana_config::logging::{self, LogLevel};
 use kiana_ext_api::types::ExtensionApi;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::{PlanStepStatus, PromptOptions, SessionPlanState};
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use serde_json::{Value, json};
@@ -49,38 +50,35 @@ async fn restore(entries: Vec<(&str, Value)>) -> Harness {
 
 #[tokio::test]
 async fn plan_state_folds_legacy_and_new_entries() {
-    // 子进程捕获实际恢复入口产生的告警，避免改动其他测试的全局输出。
-    const CHECK_WARNING: &str = "KIANA_PLAN_STATE_RECOVERY_CHECK_WARNING";
-    if std::env::var_os(CHECK_WARNING).is_none() {
+    // Initialize the global logger in a subprocess to keep other tests isolated.
+    const LOG_DIR: &str = "KIANA_PLAN_STATE_RECOVERY_LOG_DIR";
+    let Some(log_dir) = std::env::var_os(LOG_DIR) else {
+        let log_dir = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "plan_state_folds_legacy_and_new_entries",
                 "--nocapture",
             ])
-            .env(CHECK_WARNING, "1")
+            .env(LOG_DIR, log_dir.path())
             .output()
             .unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
             output.status.success(),
-            "{stderr}\n{}",
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
             String::from_utf8_lossy(&output.stdout)
         );
-        assert_eq!(
-            stderr
-                .matches("warning: kiana.plan.state: unsupported schemaVersion 99")
-                .count(),
-            1
-        );
-        assert_eq!(
-            stderr
-                .matches("warning: kiana.plan.state: invalid plan state data")
-                .count(),
-            1
-        );
+        let log = std::fs::read_to_string(logging::log_path(log_dir.path())).unwrap();
+        for warning in [
+            "WARN  kiana::plan_state: kiana.plan.state: unsupported schemaVersion 99",
+            "WARN  kiana::plan_state: kiana.plan.state: invalid plan state data",
+        ] {
+            assert_eq!(log.matches(warning).count(), 1, "{log}");
+        }
         return;
-    }
+    };
+    assert!(logging::init_with_level(log_dir, LogLevel::Warn).enabled);
 
     run(async {
         let low = state(1, json!([{"step":"X","status":"pending"}]));
@@ -261,7 +259,12 @@ async fn recovered_plan_path_is_protected_from_aggregate_pruning() {
                     tool_name: "read".into(),
                     content: vec![UserContentBlock::Text(TextContent {
                         kind_text: Default::default(),
-                        text: "x".repeat(400_000),
+                        text: "x".repeat(
+                            (kiana_session_core::compaction::pruning::DEFAULT_TOOL_RESULT_HIGH_WATER_TOKENS
+                                as usize
+                                + 10_000)
+                                * 4,
+                        ),
                         text_signature: None,
                     })],
                     details: None,

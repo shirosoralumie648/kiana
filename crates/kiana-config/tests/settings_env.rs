@@ -3,8 +3,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::time::{Duration, Instant};
 
 use indexmap::indexmap;
 use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
@@ -65,8 +63,8 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 90),
-        (Settings::known_keys(), 88),
+        (SettingsInput::known_keys(), 92),
+        (Settings::known_keys(), 90),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
@@ -74,7 +72,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
         assert_eq!(keys[http - 1], "httpIdleTimeoutMs");
         assert_eq!(keys[http + 1], "credentials");
         assert_eq!(
-            &keys[expected_len - 25..],
+            &keys[expected_len - 26..],
             [
                 "env",
                 "profiles",
@@ -83,6 +81,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
                 "hooksRequireApproval",
                 "hookTrust",
                 "sandbox",
+                "memory",
                 "fallbackModels",
                 "fastMode",
                 "fastModePerSessionOptIn",
@@ -516,28 +515,28 @@ fn unresolved_template_is_dropped_with_warning() {
 }
 
 #[cfg(unix)]
-#[test]
-fn command_template_trusted_only() {
+#[tokio::test]
+async fn command_template_trusted_only() {
     let layers = ConfigLayers::new()
         .with_layer(ConfigLayer::new(
             ConfigLayerSource::User,
             json!({"env": {
-                "A": "$!printf hi",
-                "SHADOWED": "$!sleep 31",
-                "RAW_COMMAND": "!printf raw-syntax",
-                "EMPTY_OUTPUT": "$!printf ''",
-                "FAILED": "$!printf stdout-value-must-be-hidden; exit 7",
+                "A": "$!/usr/bin/printf hi",
+                "SHADOWED": "$!/bin/sleep 31",
+                "RAW_COMMAND": "!/usr/bin/printf raw-syntax",
+                "EMPTY_OUTPUT": "$!/usr/bin/printf ''",
+                "FAILED": "$!/usr/bin/false",
             }}),
         ))
         .with_layer(ConfigLayer::new(
             ConfigLayerSource::Project,
-            json!({"env": {"A": "$!printf hi", "UNTRUSTED": "!printf denied-value"}}),
+            json!({"env": {"A": "$!/usr/bin/printf hi", "UNTRUSTED": "!/usr/bin/printf denied-value"}}),
         ))
         .with_layer(ConfigLayer::new(
             ConfigLayerSource::CliFlag,
             json!({"env": {"SHADOWED": "cli"}}),
         ));
-    let env = EffectiveEnv::from_layers(&layers, None, &EnvSnapshot::default());
+    let env = EffectiveEnv::from_layers_async(&layers, None, &EnvSnapshot::default(), None).await;
 
     assert_eq!(
         env.child_env(),
@@ -556,20 +555,22 @@ fn command_template_trusted_only() {
 }
 
 #[cfg(unix)]
-#[test]
-fn command_template_times_out_and_drops_entry() {
+#[tokio::test]
+async fn command_template_cancellation_drops_the_entry() {
     let layers = ConfigLayers::new().with_layer(ConfigLayer::new(
         ConfigLayerSource::User,
-        json!({"env": {"A": "$!sleep 30", "B": "stays"}}),
+        json!({"env": {"A": "$!/bin/sleep 30", "B": "stays"}}),
     ));
-    let start = Instant::now();
-    let env = EffectiveEnv::from_layers(&layers, None, &EnvSnapshot::default());
-    let elapsed = start.elapsed();
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    cancellation.cancel();
+    let env = EffectiveEnv::from_layers_async(
+        &layers,
+        None,
+        &EnvSnapshot::default(),
+        Some(&cancellation),
+    )
+    .await;
 
-    assert!(
-        (Duration::from_secs(9)..=Duration::from_secs(15)).contains(&elapsed),
-        "{elapsed:?}"
-    );
     assert_eq!(
         env.child_env(),
         indexmap! {"B".to_owned() => "stays".to_owned()}

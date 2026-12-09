@@ -73,7 +73,7 @@
 //!
 //! - 错误文本是契约：`CatalogError` 的 `Display` 必须逐字等于 TS 的 `error.message`
 //!   （测试断言子串，`check` 门禁原样打到 stderr）。构造错误时不要加前缀。
-//! - 环境相关行为：无时区的 `js_date_parse` 走进程本地时区（libc `mktime`），
+//! - 环境相关行为：无时区的 `js_date_parse` 走进程本地时区（`chrono::Local`），
 //!   `locale_compare` 固定为 Node 默认 ICU 的 `en-US` 顺序。需要确定性时改用
 //!   [`js_date_parse_with_offset`]。
 //! - `crates/kiana-ai/data/` 下的 JSON 不手改：它们由上游 `generate-models.ts` 生成，
@@ -88,6 +88,8 @@
 //! 3. [`protocol`]、[`hydrate`]、[`check`]：分发协议、离线重放与 CI 门禁。
 //! 4. `generator` 内部按 `build_all_models` -> `generate_catalog` ->
 //!    `generate_models_after_catalog` 读。
+
+mod platform;
 
 use num_bigint::BigUint;
 use serde_json::Value;
@@ -410,7 +412,7 @@ fn floor_div(a: i64, b: i64) -> i64 {
 /// 不完整或失败时回落到 Safari 兼容的传统解析器（月份名、`am`/`pm`、时区名、`±hhmm` 等）。
 /// 两者都失败返回 `None`（JS 的 `NaN`）；成功返回 `TimeClip` 之后的毫秒值。
 ///
-/// 时区缺省时 V8 按**本地时区**解释（`DateCache::ToUTC`）；本移植通过 libc `mktime`
+/// 时区缺省时 V8 按**本地时区**解释（`DateCache::ToUTC`）；本移植通过 `chrono::Local`
 /// 取进程本地偏移。需要确定性的场景（测试语料）用 [`js_date_parse_with_offset`]。
 ///
 /// TS: `model-data.ts:validateModelDataDirectory`（`Number.isNaN(Date.parse(generatedAt))`）。
@@ -468,36 +470,19 @@ const MAX_TIME_BEFORE_UTC_IN_MS: f64 = MAX_TIME_IN_MS + 86_400_000.0 * 30.0;
 
 /// V8 `DateCache::ToUTC`：把本地墙上时间（年月日 + 日内毫秒）换算成 UTC 偏移毫秒。
 ///
-/// V8 在 Linux 上通过 OS 的 `localtime`/`mktime` 规则取偏移（含 DST）；这里用 libc
-/// `mktime`（`tm_isdst = -1` 表示由系统判定）。
+/// 与 provider retry 的本地日期解析共用夏令时处理规则。
 fn system_local_offset_millis(
     year: i32,
     month0: i32,
     month_day: i32,
     time_millis: f64,
 ) -> Option<f64> {
-    let whole_seconds = (time_millis / 1000.0).floor();
-    let millis = time_millis - whole_seconds * 1000.0;
-    let seconds = whole_seconds as i64;
-    // SAFETY: `libc::tm` 是 POD；全零是合法的初值，其余字段随后逐个写入。
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month0;
-    tm.tm_mday = month_day;
-    tm.tm_hour = (seconds / 3600) as i32;
-    tm.tm_min = ((seconds % 3600) / 60) as i32;
-    tm.tm_sec = (seconds % 60) as i32;
-    tm.tm_isdst = -1;
-    // SAFETY: `tm` 指向上面构造好的有效 `libc::tm`，`mktime` 只读写该结构。
-    let local_seconds = unsafe { libc::mktime(&mut tm) };
-    // `mktime` 的 -1 既可能是错误，也可能是 1969-12-31T23:59:59 这一秒（时间戳 -1）。
-    // 后者在 V8 的 ±8.64e15 范围内是合法值，因此不把 -1 当作错误。
     let wall_as_utc_millis =
         days_from_civil(i64::from(year), i64::from(month0) + 1, i64::from(month_day)) as f64
             * 86_400_000.0
             + time_millis;
     // `date -= offset_millis` 需要的是「墙钟时间 - UTC」的正偏移（东为正）。
-    Some(wall_as_utc_millis - (local_seconds as f64 * 1000.0 + millis))
+    crate::utils::provider_retry::system_local_offset_ms(wall_as_utc_millis)
 }
 
 /// `IsWhiteSpace`（`\u0009 \u000b \u000c    ` + Unicode `Zs`）。
@@ -2186,28 +2171,7 @@ pub mod model_data {
         path: &Path,
         dest: Option<&Path>,
     ) -> String {
-        let (code, description) = match error.raw_os_error() {
-            Some(libc::ENOENT) => ("ENOENT", "no such file or directory"),
-            Some(libc::EACCES) => ("EACCES", "permission denied"),
-            Some(libc::EPERM) => ("EPERM", "operation not permitted"),
-            Some(libc::EEXIST) => ("EEXIST", "file already exists"),
-            Some(libc::ENOTDIR) => ("ENOTDIR", "not a directory"),
-            Some(libc::EISDIR) => ("EISDIR", "illegal operation on a directory"),
-            Some(libc::EINVAL) => ("EINVAL", "invalid argument"),
-            Some(libc::ENOSPC) => ("ENOSPC", "no space left on device"),
-            Some(libc::EROFS) => ("EROFS", "read-only file system"),
-            Some(libc::EXDEV) => ("EXDEV", "invalid cross-device link"),
-            Some(libc::ENAMETOOLONG) => ("ENAMETOOLONG", "name too long"),
-            Some(libc::ELOOP) => ("ELOOP", "too many symbolic links encountered"),
-            _ => match error.kind() {
-                std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
-                std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
-                std::io::ErrorKind::AlreadyExists => ("EEXIST", "file already exists"),
-                std::io::ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
-                std::io::ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
-                _ => ("EUNKNOWN", "unknown error"),
-            },
-        };
+        let (code, description) = super::platform::fs_error_details(error);
         // `readFileSync(dir)`：`EISDIR: illegal operation on a directory, read`（无路径）。
         if code == "EISDIR" && syscall == "read" {
             return format!("{code}: {description}, read");
@@ -2233,7 +2197,7 @@ pub mod model_data {
     /// 打开失败是 `open '<path>'`；目录会在 open 成功后 read 失败，libuv 报
     /// `EISDIR: illegal operation on a directory, read`（无路径）。
     pub(crate) fn node_read_error(path: &Path, error: &std::io::Error) -> String {
-        if error.raw_os_error() == Some(libc::EISDIR) {
+        if error.kind() == std::io::ErrorKind::IsADirectory {
             node_fs_error(error, "read", path, None)
         } else {
             node_fs_error(error, "open", path, None)
@@ -4666,8 +4630,7 @@ pub mod generator {
         pub radius_config: Option<Value>,
         /// 各数据源的取回错误（`<source>` -> `error.message`），对应 TS `fetch` 抛出的异常。
         ///
-        /// 值为 `None` 的字段与这里没有条目的组合表示“取回失败且消息未知”，默认消息是
-        /// JS 全局 `fetch` 的网络错误 `TypeError: fetch failed`。
+        /// 值为 `None` 的字段与这里没有条目的组合表示取回失败且消息未知。
         pub fetch_errors: IndexMap<String, String>,
     }
 
@@ -4685,12 +4648,23 @@ pub mod generator {
     pub const SOURCE_RADIUS: &str = "radius";
 
     impl GeneratorInputs {
-        /// 某个数据源失败时的 `error.message`（未记录时为 `TypeError: fetch failed`）。
+        /// 某个数据源失败时的诊断，未记录时根据来源补充端点和排查建议。
         pub fn fetch_error(&self, source: &str) -> String {
-            self.fetch_errors
-                .get(source)
-                .cloned()
-                .unwrap_or_else(|| "TypeError: fetch failed".to_string())
+            self.fetch_errors.get(source).cloned().unwrap_or_else(|| {
+                let endpoint = match source {
+                    SOURCE_MODELS_DEV | SOURCE_MODELS_DEV_CLASSIFIER => "https://models.dev",
+                    SOURCE_OPEN_ROUTER => "https://openrouter.ai",
+                    SOURCE_AI_GATEWAY => "https://ai-gateway.vercel.sh",
+                    SOURCE_NVIDIA_NIM => "https://integrate.api.nvidia.com",
+                    SOURCE_RADIUS => "https://radius.kiana.dev",
+                    _ => "",
+                };
+                crate::http::HttpError::transport(
+                    crate::http::TransportErrorKind::Network,
+                    endpoint,
+                )
+                .message
+            })
         }
     }
 
@@ -5022,8 +4996,6 @@ pub mod generator {
             || is_deep_seek
             || is_zai
             || is_moonshot
-            || provider == "opencode"
-            || base_url.contains("opencode.ai")
             || is_cloudflare_workers_ai
             || is_cloudflare_ai_gateway
             || is_ant_ling;
@@ -5478,9 +5450,7 @@ pub mod generator {
             );
             compat.insert("supportsMidConvoToolChanges".to_string(), Value::Bool(true));
         }
-        if (provider == "opencode" || provider == "github-copilot")
-            && supports_anthropic_mid_convo_system_messages(model_id)
-        {
+        if provider == "github-copilot" && supports_anthropic_mid_convo_system_messages(model_id) {
             compat.insert(
                 "supportsMidConvoSystemMessages".to_string(),
                 Value::Bool(true),
@@ -5496,9 +5466,6 @@ pub mod generator {
             );
         }
         if provider == "xiaomi" || provider.starts_with("xiaomi-token-plan-") {
-            compat.insert("allowEmptySignature".to_string(), Value::Bool(true));
-        }
-        if (provider == "opencode" || provider == "opencode-go") && model_id == "qwen3.8-flash" {
             compat.insert("allowEmptySignature".to_string(), Value::Bool(true));
         }
         compat
@@ -5642,12 +5609,11 @@ pub mod generator {
     ];
     const OPENAI_MID_CONVO_EFFORT_MODEL_IDS: [&str; 4] =
         ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"];
-    const OPENAI_GRAMMAR_TOOL_PROVIDERS: [&str; 6] = [
+    const OPENAI_GRAMMAR_TOOL_PROVIDERS: [&str; 5] = [
         "openai",
         "openai-codex",
         "azure",
         "github-copilot",
-        "opencode",
         "cloudflare-ai-gateway",
     ];
     const OPENAI_GRAMMAR_TOOL_APIS: [&str; 3] = [
@@ -5655,8 +5621,7 @@ pub mod generator {
         "azure-openai-responses",
         "openai-codex-responses",
     ];
-    const OPENAI_RESPONSES_PROXY_PROVIDERS: [&str; 3] =
-        ["opencode", "opencode-go", "github-copilot"];
+    const OPENAI_RESPONSES_PROXY_PROVIDERS: [&str; 1] = ["github-copilot"];
     const OPENAI_RESPONSES_NONE_REASONING_MODELS: [&str; 12] = [
         "gpt-5.1",
         "gpt-5.2",
@@ -5756,8 +5721,7 @@ pub mod generator {
         let provider = str_at(model, "provider").unwrap_or_default();
         let id = str_at(model, "id").unwrap_or_default();
         let is_kimi_k3 = (provider.starts_with("moonshot") && is_kimi_k3_family_id(id))
-            || (provider == "fireworks" && id.contains("kimi-k3"))
-            || ((provider == "opencode" || provider == "opencode-go") && is_kimi_k3_family_id(id));
+            || (provider == "fireworks" && id.contains("kimi-k3"));
         let is_moonshot_kimi_k2 = provider.starts_with("moonshot")
             && (id == "kimi-k2.6" || id == "kimi-k2.7-code" || id == "kimi-k2.7-code-highspeed");
         let is_text_only = is_moonshot_kimi_k2
@@ -6022,14 +5986,6 @@ pub mod generator {
         ("xhigh", None),
         ("max", None),
     ];
-    const OPENCODE_GO_GLM52_THINKING_LEVEL_MAP: [(&str, Option<&str>); 6] = [
-        ("off", None),
-        ("minimal", None),
-        ("low", None),
-        ("medium", None),
-        ("high", Some("high")),
-        ("max", Some("max")),
-    ];
     const ANT_LING_RING_THINKING_LEVEL_MAP: [(&str, Option<&str>); 6] = [
         ("off", None),
         ("minimal", None),
@@ -6178,11 +6134,7 @@ pub mod generator {
                 ])
             } else if provider == "azure" {
                 level_map(&AZURE_DEEPSEEK_V4_THINKING_LEVEL_MAP)
-            } else if (provider == "deepseek"
-                || provider == "opencode"
-                || provider == "opencode-go")
-                && id.contains("deepseek-v4-flash")
-            {
+            } else if provider == "deepseek" && id.contains("deepseek-v4-flash") {
                 level_map(&DEEPSEEK_V4_FLASH_THINKING_LEVEL_MAP)
             } else {
                 level_map(&DEEPSEEK_V4_THINKING_LEVEL_MAP)
@@ -6214,7 +6166,7 @@ pub mod generator {
         if provider == "openrouter" && id == "z-ai/glm-5.2" {
             merge_thinking_level_map(model, &level_map(&[("xhigh", Some("xhigh"))]));
         }
-        // 阶段 4：Fireworks 的 adaptive/effort 回退（其后是 opencode-go、opencode、ant-ling、
+        // 阶段 4：Fireworks 的 adaptive/effort 回退（其后是 ant-ling、
         // github-copilot 等 provider 的逐条覆盖）。
         if provider == "fireworks" {
             let force_adaptive_thinking = current_compat(model)
@@ -6264,26 +6216,6 @@ pub mod generator {
             if id.contains("kimi-k3") {
                 merge_thinking_level_map(model, &level_map(&[("medium", None)]));
             }
-        }
-        if provider == "opencode-go" && id == "glm-5.2" {
-            merge_thinking_level_map(model, &level_map(&OPENCODE_GO_GLM52_THINKING_LEVEL_MAP));
-        }
-        if provider == "opencode-go" && id == "kimi-k2.6" {
-            merge_thinking_level_map(
-                model,
-                &level_map(&[("minimal", None), ("low", None), ("medium", None)]),
-            );
-        }
-        if provider == "opencode" && id == "grok-build-0.1" {
-            merge_thinking_level_map(
-                model,
-                &level_map(&[
-                    ("off", None),
-                    ("minimal", None),
-                    ("low", None),
-                    ("medium", None),
-                ]),
-            );
         }
         if provider == "ant-ling" && model.get("reasoning").and_then(Value::as_bool) == Some(true) {
             merge_thinking_level_map(model, &level_map(&ANT_LING_RING_THINKING_LEVEL_MAP));
@@ -6361,11 +6293,9 @@ pub mod generator {
         max_tokens: Value,
     }
 
-    /// TS 各 provider 的对象字面量字段序。
+    /// Stable field order for generated model catalogs and their tracked snapshots.
     ///
-    /// JSON 对象字段序没有语义，但生成的数据文件是逐字节入库的产物：TS 直接
-    /// `JSON.stringify` 字面量，字段序就是字面量里写下的顺序（`...spread` 先展开，
-    /// 之后由 metadata 应用器补的键追加到末尾）。这里按字面量还原那份顺序。
+    /// Fields added by metadata enrichment follow the provider's declared fields.
     type ModelOrder = &'static [&'static str];
 
     /// `{ id, name, api, provider, baseUrl, reasoning, input, cost, contextWindow, maxTokens }`
@@ -6561,23 +6491,6 @@ pub mod generator {
         "contextWindow",
         "maxTokens",
         "thinkingLevelMap",
-    ];
-
-    /// `{ id, name, api, provider, baseUrl, reasoning, thinkingLevelMap, input, cost, compat, contextWindow, maxTokens }`
-    /// —— OpenCode Zen / Go。
-    const OPENCODE_ORDER: ModelOrder = &[
-        "id",
-        "name",
-        "api",
-        "provider",
-        "baseUrl",
-        "reasoning",
-        "thinkingLevelMap",
-        "input",
-        "cost",
-        "compat",
-        "contextWindow",
-        "maxTokens",
     ];
 
     /// `{ id, name, api, baseUrl, provider, reasoning, thinkingLevelMap, input, cost, contextWindow, maxTokens, compat }`
@@ -7271,14 +7184,6 @@ pub mod generator {
         "sarvamai/sarvam-m",
         "upstage/solar-10.7b-instruct",
     ];
-    const OPENCODE_OPENAI_COMPLETIONS_LONG_CACHE_RETENTION_UNSUPPORTED_MODELS: [&str; 6] = [
-        "opencode:deepseek-v4-flash",
-        "opencode:deepseek-v4-pro",
-        "opencode:kimi-k2.5",
-        "opencode:kimi-k2.6",
-        "opencode:minimax-m2.7",
-        "opencode-go:kimi-k2.6",
-    ];
     const QWEN_TOKEN_PLAN_REASONING_EFFORT_FALLBACK_MODEL_IDS: [&str; 2] = ["glm-5", "glm-5.1"];
     const QWEN_TOKEN_PLAN_EXCLUDED_MODEL_IDS: [&str; 1] = ["qwen3.8-max-preview"];
     const QWEN_TOKEN_PLAN_PROVIDER_IDS: [&str; 3] = [
@@ -7327,7 +7232,7 @@ pub mod generator {
         };
         if data.is_null() {
             return Err(CatalogError::new(
-                "TypeError: Cannot read properties of null (reading 'nvidia')",
+                "The models.dev catalog returned null instead of a provider map. Refresh the catalog snapshot and retry.",
             ));
         }
         // 下面按 TS 的 provider 顺序展开：每个 provider 先按 tool_call/reasoning 等字段过滤，
@@ -7811,125 +7716,6 @@ pub mod generator {
         }
 
         models.extend(process_baseten_models(data.get("baseten")));
-
-        // OpenCode Zen / Go
-        let opencode_variants = [
-            ("opencode", "opencode", "https://opencode.ai/inference"),
-            (
-                "opencode-go",
-                "opencode-go",
-                "https://opencode.ai/inference/go",
-            ),
-        ];
-        for (key, provider, base_path) in opencode_variants {
-            for (model_id, model) in provider_models(data, key) {
-                if !tool_capable(model) || is_deprecated(model) {
-                    continue;
-                }
-                let npm = nested(model, &["provider", "npm"]).and_then(Value::as_str);
-                let mut api: &str;
-                let mut base_url: String;
-                let mut compat: Map<String, Value> = Map::new();
-
-                if npm == Some("@ai-sdk/openai") {
-                    api = "openai-responses";
-                    base_url = format!("{base_path}/v1");
-                    compat.insert(
-                        "sessionAffinityFormat".to_string(),
-                        Value::String("openai-nosession".to_string()),
-                    );
-                } else if npm == Some("@ai-sdk/anthropic") {
-                    api = "anthropic-messages";
-                    base_url = base_path.to_string();
-                } else if npm == Some("@ai-sdk/google") {
-                    api = "google-generative-ai";
-                    base_url = format!("{base_path}/v1");
-                } else if npm == Some("@ai-sdk/alibaba") {
-                    api = "openai-completions";
-                    base_url = format!("{base_path}/v1");
-                    compat.insert(
-                        "cacheControlFormat".to_string(),
-                        Value::String("anthropic".to_string()),
-                    );
-                } else {
-                    api = "openai-completions";
-                    base_url = format!("{base_path}/v1");
-                }
-
-                if provider == "opencode" && model_id == "grok-build-0.1" {
-                    compat.insert("supportsReasoningEffort".to_string(), Value::Bool(false));
-                }
-                if (provider == "opencode" || provider == "opencode-go") && model_id == "kimi-k2.6"
-                {
-                    compat.insert(
-                        "thinkingFormat".to_string(),
-                        Value::String("deepseek".to_string()),
-                    );
-                    compat.insert("supportsReasoningEffort".to_string(), Value::Bool(false));
-                }
-                if provider == "opencode-go"
-                    && (model_id == "qwen3.5-plus" || model_id == "qwen3.6-plus")
-                {
-                    api = "openai-completions";
-                    base_url = format!("{base_path}/v1");
-                    compat.insert(
-                        "thinkingFormat".to_string(),
-                        Value::String("qwen".to_string()),
-                    );
-                }
-                if api == "openai-completions" {
-                    compat.insert(
-                        "maxTokensField".to_string(),
-                        Value::String("max_tokens".to_string()),
-                    );
-                    if OPENCODE_OPENAI_COMPLETIONS_LONG_CACHE_RETENTION_UNSUPPORTED_MODELS
-                        .contains(&format!("{provider}:{model_id}").as_str())
-                    {
-                        compat.insert("supportsLongCacheRetention".to_string(), Value::Bool(false));
-                    }
-                }
-
-                let thinking_level_map: Option<super::ThinkingLevelMap> =
-                    if api == "google-generative-ai" {
-                        get_google_thinking_level_map(&model_id, &reasoning_options(model))
-                    } else if provider == "opencode-go" && model_id == "deepseek-v4.1-flash" {
-                        get_effort_thinking_level_map(&reasoning_options(model))
-                    } else {
-                        None
-                    };
-
-                let mut built = build_chat_model(ChatModelSpec {
-                    id: model_id.clone(),
-                    name: model_name(model, &model_id),
-                    api,
-                    provider,
-                    base_url: &base_url,
-                    reasoning: model.get("reasoning").and_then(Value::as_bool) == Some(true),
-                    input: input_modalities(input_has_image(model)),
-                    cost: get_models_dev_cost(model.get("cost")),
-                    context_window: limit_or(model, "context"),
-                    max_tokens: limit_or(model, "output"),
-                });
-                if let Some(map) = &thinking_level_map {
-                    set_thinking_level_map(&mut built, map);
-                }
-                if !compat.is_empty() {
-                    set_compat(&mut built, compat);
-                }
-                // TS 字面量：`reasoning, ...[thinkingLevelMap], input, cost, ...[compat], contextWindow, maxTokens`。
-                // anthropic-messages 分支的字面量没有 compat（由 metadata 追加），走默认顺序。
-                let order = if api == "anthropic-messages" {
-                    DEFAULT_CHAT_ORDER
-                } else if thinking_level_map.is_some() {
-                    OPENCODE_ORDER
-                } else {
-                    COMPAT_AFTER_COST_ORDER
-                };
-                reorder_model(&mut built, order);
-                models.push(built);
-                state.record(provider, &model_id, model);
-            }
-        }
 
         // GitHub Copilot
         for (model_id, model) in provider_models(data, "github-copilot") {
@@ -8725,40 +8511,6 @@ pub mod generator {
     // classifier 目录（硬编码）
     // ------------------------------------------------------------------
 
-    /// `OPENCODE_CLASSIFIER_MODELS`。
-    pub fn opencode_classifier_models() -> Vec<Value> {
-        let mut models: Vec<Value> = Vec::new();
-        for (id, name, input_cost) in [
-            ("jev-1.13", "Jev 1.13", 0.042),
-            ("jev-1.13-free", "Jev 1.13 Free", 0.0),
-        ] {
-            let mut object = Map::new();
-            object.insert("type".to_string(), Value::String("classifier".to_string()));
-            object.insert("id".to_string(), Value::String(id.to_string()));
-            object.insert("name".to_string(), Value::String(name.to_string()));
-            object.insert(
-                "api".to_string(),
-                Value::String("typesafe-system-one".to_string()),
-            );
-            object.insert(
-                "provider".to_string(),
-                Value::String("opencode".to_string()),
-            );
-            object.insert(
-                "baseUrl".to_string(),
-                Value::String("https://opencode.ai/inference/v1".to_string()),
-            );
-            object.insert("input".to_string(), json!(["text"]));
-            object.insert(
-                "cost".to_string(),
-                cost_object([input_cost, 0.0, 0.0, 0.0], None),
-            );
-            object.insert("contextWindow".to_string(), json!(32_000));
-            models.push(Value::Object(object));
-        }
-        models
-    }
-
     /// `CLOUDFLARE_WORKERS_AI_CLASSIFIER_MODELS`。
     pub fn cloudflare_workers_ai_classifier_models() -> Vec<Value> {
         let entries: [(&str, &str, f64, f64, &str); 5] = [
@@ -8843,7 +8595,7 @@ pub mod generator {
         };
         if data.is_null() {
             return Err(CatalogError::new(
-                "TypeError: Cannot read properties of null (reading 'typesafe/jev-latest')",
+                "The models.dev decision catalog returned null instead of an object containing typesafe/jev-latest. Refresh the catalog snapshot and retry.",
             ));
         }
         let metadata = data.get("typesafe/jev-latest");
@@ -9237,7 +8989,7 @@ pub mod generator {
         };
 
         // 合并顺序固定为 models.dev -> OpenRouter chat -> AI Gateway -> Radius；
-        // 合并后统一剔除被本地覆盖的 xAI/OpenCode 条目。
+        // 合并后统一剔除被本地覆盖的 xAI 条目。
         let mut all_models: Vec<Value> = Vec::new();
         all_models.extend(models_dev_models);
         all_models.extend(open_router_catalog.chat.iter().cloned());
@@ -9247,8 +8999,6 @@ pub mod generator {
             let provider = str_at(model, "provider").unwrap_or_default();
             let id = str_at(model, "id").unwrap_or_default();
             !(provider == "xai" && XAI_BUILTIN_EXCLUDED_MODEL_IDS.contains(&id))
-                && !((provider == "opencode" || provider == "opencode-go")
-                    && id == "gpt-5.3-codex-spark")
         });
 
         // 手工补充只在该 (provider,id) 尚不存在时追加，避免覆盖上游数据。
@@ -9293,7 +9043,7 @@ pub mod generator {
             {
                 continue;
             }
-            let preserves_native = provider == "openrouter" || provider == "opencode";
+            let preserves_native = provider == "openrouter";
             let mut compat = Map::new();
             if preserves_native {
                 compat.insert(
@@ -9494,23 +9244,13 @@ pub mod generator {
                 merge_thinking_level_map(candidate, &level_map(&pairs));
             }
 
-            if (provider == "anthropic" || provider == "opencode" || provider == "opencode-go")
+            if provider == "anthropic"
                 && (id == "claude-opus-4-6"
                     || id == "claude-sonnet-4-6"
                     || id == "claude-opus-4.6"
                     || id == "claude-sonnet-4.6")
             {
                 set_number(candidate, "contextWindow", 1_000_000.0);
-            }
-
-            if (provider == "opencode" || provider == "opencode-go")
-                && (id == "claude-sonnet-4-5" || id == "claude-sonnet-4")
-            {
-                set_number(candidate, "contextWindow", 200_000.0);
-            }
-            if (provider == "opencode" || provider == "opencode-go") && id == "gpt-5.4" {
-                set_number(candidate, "contextWindow", 272_000.0);
-                set_number(candidate, "maxTokens", 128_000.0);
             }
             if provider == "openai" && OPENAI_SHORT_CONTEXT_CAPPED_MODEL_IDS.contains(&id.as_str())
             {
@@ -9719,7 +9459,6 @@ pub mod generator {
         classifier_models.extend(open_router_catalog.classifiers.iter().cloned());
         let (_, ai_gateway_classifiers) = ai_gateway_models(inputs.ai_gateway.as_ref());
         classifier_models.extend(ai_gateway_classifiers);
-        classifier_models.extend(opencode_classifier_models());
         classifier_models.extend(cloudflare_workers_ai_classifier_models());
         classifier_models.extend(openai_classifier_models());
         for model in &classifier_models {
@@ -10272,13 +10011,25 @@ pub mod generator {
 // 锁定 `node_fs_error` 的 Node/libuv 文本格式（含 EISDIR 无路径、rename 的 ` -> ` 形式）。
 #[cfg(test)]
 mod fs_error_format {
+    #[test]
+    fn local_offset_normalizes_midnight_and_rejects_unrepresentable_years() {
+        assert_eq!(
+            super::system_local_offset_millis(2020, 0, 1, 86_400_000.0),
+            super::system_local_offset_millis(2020, 0, 2, 0.0)
+        );
+        assert_eq!(
+            super::system_local_offset_millis(1_000_000, 0, 1, 0.0),
+            None
+        );
+    }
+
     use std::path::Path;
 
     use super::model_data::node_fs_error;
 
     #[test]
     fn formats_open_and_read_errors_like_node() {
-        let error = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert_eq!(
             node_fs_error(
                 &error,
@@ -10289,7 +10040,7 @@ mod fs_error_format {
             "ENOENT: no such file or directory, open '/p/src/models.generated.ts'"
         );
         // `readFileSync(dir)` 的 EISDIR 不带路径。
-        let error = std::io::Error::from_raw_os_error(libc::EISDIR);
+        let error = std::io::Error::from(std::io::ErrorKind::IsADirectory);
         assert_eq!(
             node_fs_error(&error, "read", Path::new("/p/data/a.json"), None),
             "EISDIR: illegal operation on a directory, read"
@@ -10298,7 +10049,7 @@ mod fs_error_format {
 
     #[test]
     fn formats_scandir_mkdtemp_and_rename_errors_like_node() {
-        let error = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert_eq!(
             node_fs_error(&error, "scandir", Path::new("/p/src/providers"), None),
             "ENOENT: no such file or directory, scandir '/p/src/providers'"
@@ -10321,7 +10072,7 @@ mod fs_error_format {
             ),
             "ENOENT: no such file or directory, rename '/p/src/providers/data' -> '/p/src/providers/staging/previous-data'"
         );
-        let error = std::io::Error::from_raw_os_error(libc::EACCES);
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             node_fs_error(&error, "open", Path::new("/p/out/models.json"), None),
             "EACCES: permission denied, open '/p/out/models.json'"

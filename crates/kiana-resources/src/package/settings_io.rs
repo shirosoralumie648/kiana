@@ -36,20 +36,10 @@ use kiana_config::settings::schema::{PackageSource, Settings};
 use serde_json::Value;
 
 use super::exec::js_trim;
-use super::parse::{ParsedSource, get_package_source_string};
+use super::parse::{ParsedSource, get_package_source_string, invalid_settings_value_error};
 use super::paths::{join, relative};
 use super::types::{InstallOptions, SourceScope};
 use super::{DefaultPackageManager, PackageManagerError, err};
-
-/// 非法 settings 值在 TS 里触发的 TypeError 文案（`parseSource(undefined)`）。
-///
-/// 本文件在两个位置复用它：`settings_string_list` 的数组含非字符串元素时，以及
-/// `settings_packages` 的元素无法反序列化成 [`PackageSource`] 时（例如数字/布尔）。
-/// 另外 `super::parse::get_package_source_string` 对缺少 `source` 的对象也返回同一条
-/// 文案——那里对应 TS 的 `parseSource(undefined)`，是这条文案的原始出处。
-pub(crate) fn invalid_settings_value_error() -> PackageManagerError {
-    err("Cannot read properties of undefined (reading 'startsWith')")
-}
 
 /// `settings[key]` 的字符串数组视图（带 TS 的宽松回退）。
 ///
@@ -334,7 +324,7 @@ impl DefaultPackageManager {
         &self,
         source: &str,
     ) -> Result<String, PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         Ok(match parsed {
             ParsedSource::Npm(npm) => format!("npm:{}", npm.name),
             ParsedSource::Git(git) => format!("git:{}/{}", git.host, git.path),
@@ -356,7 +346,7 @@ impl DefaultPackageManager {
         source: &str,
         scope: SourceScope,
     ) -> Result<String, PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         Ok(match parsed {
             ParsedSource::Npm(npm) => format!("npm:{}", npm.name),
             ParsedSource::Git(git) => format!("git:{}/{}", git.host, git.path),
@@ -401,7 +391,7 @@ impl DefaultPackageManager {
         source: &str,
         scope: SourceScope,
     ) -> Result<String, PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         let ParsedSource::Local(local) = parsed else {
             return Ok(source.to_string());
         };
@@ -419,8 +409,7 @@ impl DefaultPackageManager {
     /// - git 源：输入等于 `host/path` 或 `host/path@ref` 即命中；
     /// - local 源不参与提示。
     ///
-    /// 取不出源字符串的条目（对象缺 `source`）被静默跳过，不会让提示失败。返回第一个
-    /// 命中条目的原始源字符串（保留 `npm:` / `git:` 前缀），没有命中返回 `None`。
+    /// 跳过非法源，返回首个匹配的原始源字符串。
     pub(crate) fn find_suggested_configured_source(
         &self,
         source: &str,
@@ -431,7 +420,9 @@ impl DefaultPackageManager {
             let Ok(source_str) = get_package_source_string(pkg) else {
                 continue;
             };
-            let parsed = self.parse_source(source_str);
+            let Ok(parsed) = self.parse_source(source_str) else {
+                continue;
+            };
             match parsed {
                 ParsedSource::Npm(npm) => {
                     if trimmed_source == npm.name || trimmed_source == npm.spec {
@@ -456,8 +447,7 @@ impl DefaultPackageManager {
 
     /// `buildNoMatchingPackageMessage(source, configuredPackages)`。
     ///
-    /// 有提示时文案为 `No matching package found for <source>. Did you mean <suggestion>?`，
-    /// 否则为 `No matching package found for <source>`（标点与大小写是稳定契约，改动需同步测试）。
+    /// 无匹配时构造错误，能匹配简写时附带建议。
     /// `update(source)` 在没有任何 identity 匹配的条目时用它构造错误返回给调用方。
     pub(crate) fn build_no_matching_package_message(
         &self,

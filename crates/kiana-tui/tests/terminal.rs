@@ -137,6 +137,18 @@ fn resolve_from(pairs: &[(&str, &str)]) -> f64 {
 }
 
 #[test]
+fn polling_a_stalled_paste_delivers_one_framed_input_then_accepts_keys() {
+    let _guard = env_lock();
+    let mut harness = Harness::setup();
+    harness.send("\x1b[200~内容\n");
+    assert_eq!(harness.input(), None);
+    harness.poll(Instant::now() + Duration::from_secs(2));
+    assert_eq!(harness.input().as_deref(), Some("\x1b[200~内容\n\x1b[201~"));
+    harness.send("\r");
+    assert_eq!(harness.input().as_deref(), Some("\r"));
+}
+
+#[test]
 fn uses_kiana_tui_esc_timeout_when_configured() {
     assert_eq!(resolve_from(&[("KIANA_TUI_ESC_TIMEOUT", "80")]), 80.0);
     assert_eq!(

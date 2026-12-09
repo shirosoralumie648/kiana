@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use kiana_sandbox::{
@@ -67,6 +68,8 @@ fn protected_git_and_kiana_paths_are_denied_under_every_root() {
     let policy = workspace_policy(vec![root.path().to_path_buf()]);
 
     for relative in [
+        ".GIT/hooks/post-checkout",
+        ".KIANA/settings.json",
         ".git/config",
         ".git/hooks/post-checkout",
         ".kiana/settings.json",
@@ -166,6 +169,60 @@ fn read_only_and_danger_full_access_have_opposite_write_decisions() {
 }
 
 #[test]
+fn disabled_backend_keeps_application_path_guards_and_relative_deny_read() {
+    use std::path::Path;
+
+    let root = tempdir("kiana-policy-file-guards-");
+    let outside = tempdir("kiana-policy-file-guards-outside-");
+    let policy = SandboxPolicy::workspace_write(root.path())
+        .with_unreadable_paths(vec![PathBuf::from("private.txt")]);
+    let manager = SandboxManager::with_type(SandboxType::None, policy, root.path()).unwrap();
+    let execution = manager.execution_policy();
+    for relative in ["private.txt", ".env", "private.key"] {
+        let path = PathBuf::from(relative);
+        let decision = execution.resolve("read", &ToolInput::FileRead { paths: &[path] });
+        assert_eq!(decision.denial().unwrap().code, "UNREADABLE_PATH");
+    }
+    assert_eq!(
+        execution.check_write_path(Path::new("safe.txt")).unwrap(),
+        root.path().canonicalize().unwrap().join("safe.txt"),
+    );
+    assert_eq!(
+        execution
+            .check_write_path(&outside.path().join("outside.txt"))
+            .unwrap_err()
+            .code,
+        "OUTSIDE_WORKSPACE",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn native_windows_no_sandbox_keeps_deny_read_and_workspace_writes() {
+    let root = tempdir("kiana-windows-guards-");
+    let outside = tempdir("kiana-windows-guards-outside-");
+    let policy = SandboxPolicy::danger_full_access()
+        .with_unreadable_paths(vec![PathBuf::from("private.txt")]);
+    let manager = SandboxManager::with_type(SandboxType::None, policy, root.path()).unwrap();
+    let execution = manager.execution_policy();
+    let decision = execution.resolve(
+        "read",
+        &ToolInput::FileRead {
+            paths: &[PathBuf::from("private.txt")],
+        },
+    );
+    assert_eq!(decision.denial().unwrap().code, "UNREADABLE_PATH");
+    assert_eq!(
+        execution
+            .check_write_path(&outside.path().join("outside.txt"))
+            .unwrap_err()
+            .code,
+        "OUTSIDE_WORKSPACE",
+    );
+    assert!(manager.summary().application_path_guards_only);
+}
+
+#[test]
 fn shell_resolution_uses_the_same_policy_without_path_checks() {
     let root = tempdir("kiana-policy-shell-");
     let policy = workspace_policy(vec![root.path().to_path_buf()]);
@@ -196,12 +253,15 @@ fn relay_options() -> SpawnOptions {
 #[tokio::test]
 async fn relay_reports_a_confirmed_exit_code() {
     let manager = SandboxManager::new(SandboxPolicy::danger_full_access(), scratch_base());
+    #[cfg(unix)]
+    let (program, args) = ("/bin/sh", ["-c", "exit 3"].map(str::to_owned).to_vec());
+    #[cfg(windows)]
+    let (program, args) = (
+        "cmd.exe",
+        ["/D", "/C", "exit 3"].map(str::to_owned).to_vec(),
+    );
     let mut relayed = manager
-        .spawn_relayed(
-            "/bin/sh",
-            &["-c".to_string(), "exit 3".to_string()],
-            &relay_options(),
-        )
+        .spawn_relayed(program, &args, &relay_options())
         .expect("spawn relay");
     let status = relayed.child_mut().wait().await.expect("wait relay");
     assert_eq!(status.code(), Some(3));
@@ -212,6 +272,23 @@ async fn relay_reports_a_confirmed_exit_code() {
             signal: None
         }
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_preserves_command_stdin() {
+    use tokio::io::AsyncWriteExt;
+
+    let manager = SandboxManager::new(SandboxPolicy::danger_full_access(), scratch_base());
+    let mut options = relay_options();
+    options.stdin = StdioMode::Pipe;
+    let args = ["-c", "read -r input && test \"$input\" = relay-input"].map(str::to_owned);
+    let mut relay = manager.spawn_relayed("/bin/sh", &args, &options).unwrap();
+    let mut stdin = relay.child_mut().stdin.take().unwrap();
+    stdin.write_all(b"relay-input\n").await.unwrap();
+    drop(stdin);
+    assert!(relay.child_mut().wait().await.unwrap().success());
+    assert_eq!(relay.outcome().exit_code(), Some(0));
 }
 
 #[cfg(unix)]
@@ -232,18 +309,14 @@ async fn relay_killed_after_start_is_unconfirmed_and_the_command_is_not_retried(
         .expect("spawn relay");
     let pid = relayed.pid().expect("relay pid");
 
-    // 等 relay 写下 started 且命令真的执行一次，再 SIGKILL 整个进程组
+    // 等命令真的执行一次，再 SIGKILL 整个进程组
     // （模拟超时/取消的进程树清理）。
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let contents = std::fs::read_to_string(relayed.status_path()).unwrap_or_default();
-        if contents.contains("started") && marker.exists() {
+        if marker.exists() {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "relay never wrote its started marker or the command never ran"
-        );
+        assert!(Instant::now() < deadline, "the relayed command never ran");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // SAFETY: pid 来自刚 spawn 的子进程，且以 detached 启动（进程组组长）。
@@ -283,7 +356,7 @@ async fn relay_forwards_termination_to_the_command_and_confirms_the_exit() {
             "/bin/sh",
             &[
                 "-c".to_string(),
-                format!("printf ran > '{}'; sleep 30", marker.display()),
+                format!("printf ran > '{}'; exec sleep 30", marker.display()),
             ],
             &relay_options(),
         )
@@ -311,7 +384,7 @@ async fn relay_forwards_termination_to_the_command_and_confirms_the_exit() {
         outcome,
         ExecutionStatus::ConfirmedExit {
             code: 143,
-            // 状态文件只有退出码，无法区分「命令自己 exit 143」与「被 SIGTERM 杀掉」。
+            // 状态管道只有退出码，无法区分「命令自己 exit 143」与「被 SIGTERM 杀掉」。
             signal: None
         }
     );
@@ -420,4 +493,18 @@ async fn unavailable_bubblewrap_is_backend_unavailable_or_explicitly_skipped() {
             assert!(status.user_message().contains("was not executed"));
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn two_symlinks_resolve_before_parent_of_new_file() {
+    let root = tempdir("kiana-policy-root-");
+    let outside = tempdir("kiana-policy-outside-");
+    let sub = outside.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::os::unix::fs::symlink(sub, root.path().join("second")).unwrap();
+    std::os::unix::fs::symlink("second", root.path().join("first")).unwrap();
+    let policy = workspace_policy(vec![root.path().into()]);
+    let decision = policy.resolve("write", &write_paths(&[root.path().join("first/../new")]));
+    assert_eq!(decision.denial().unwrap().code, "OUTSIDE_WORKSPACE");
 }

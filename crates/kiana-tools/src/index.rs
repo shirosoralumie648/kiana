@@ -75,10 +75,13 @@ pub use crate::multi_edit::{
     FileEditPlan, FileEditRejection, LineRange, NearestMatch, plan_file_edits,
 };
 
+#[cfg(feature = "tui")]
+pub use crate::bash::BashRenderState;
+
 pub use crate::bash::{
-    BashOperations, BashRenderState, BashSpawnContext, BashSpawnHook, BashToolDetails,
-    BashToolInput, BashToolOptions, BashToolOutput, ShellToolConfig, TimeoutPolicy,
-    create_bash_tool, create_bash_tool_definition, create_local_bash_operations,
+    BashOperations, BashSpawnContext, BashSpawnHook, BashToolDetails, BashToolInput,
+    BashToolOptions, BashToolOutput, ShellToolConfig, TimeoutPolicy, create_bash_tool,
+    create_bash_tool_definition, create_local_bash_operations,
     create_local_bash_operations_with_snapshot, create_local_shell_operations,
     create_local_shell_operations_with_sandbox, create_local_shell_operations_with_snapshot,
     create_shell_tool_definition,
@@ -106,7 +109,8 @@ pub use crate::ls::{
     LsOperations, LsToolDetails, LsToolOptions, create_ls_tool, create_ls_tool_definition,
 };
 pub use crate::lsp::{
-    LspToolOptions, MAX_LSP_FILE_SIZE_BYTES, create_lsp_tool, create_lsp_tool_definition,
+    LspToolOptions, MAX_LSP_FILE_SIZE_BYTES, SharedLspBridge, create_lsp_tool,
+    create_lsp_tool_definition,
 };
 pub use crate::notebook_edit::{
     NotebookEditToolOptions, create_notebook_edit_tool, create_notebook_edit_tool_definition,

@@ -2,10 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::text::{truncate_to_width, visible_width};
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Container};
-use kiana_ui_kit::keybinding_hints::{KeyTextFormatOptions, format_key_text};
+use kiana_tui::ui_kit::keybinding_hints::{KeyTextFormatOptions, format_key_text};
 
 use super::{DefaultEditorProxy, EditorComponentProxy};
 use crate::components::custom_editor::CustomEditor;
@@ -88,7 +88,7 @@ impl Component for ComposerHints {
             submit.first().map(String::as_str),
             follow_up.first().map(String::as_str),
         );
-        match kiana_theme::theme::current_theme() {
+        match kiana_tui::theme::theme::current_theme() {
             Some(theme) => lines
                 .into_iter()
                 .map(|line| theme.fg(ThemeColor::Muted, &line))

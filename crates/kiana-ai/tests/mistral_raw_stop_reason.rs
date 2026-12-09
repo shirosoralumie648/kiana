@@ -42,13 +42,12 @@ async fn run(finish_reason: &str) -> kiana_ai::types::AssistantMessage {
     let server = MockServer::start().await;
     let body = format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        serde_json::to_string(&json!({
+        kiana_json::js_object::stringify(&json!({
             "id": "mistral-response-id",
             "model": "devstral-medium-latest",
             "choices": [{"index": 0, "finish_reason": finish_reason, "delta": {}}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1},
         }))
-        .unwrap()
     );
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))

@@ -108,7 +108,8 @@ fn consecutive_tool_calls_warn_at_three_and_stop_at_five() {
     );
     let third = guard.observe_tool_call("bash", &arguments);
     assert!(matches!(third, LoopGuardOutcome::Warn(detection) if detection.count == 3));
-    assert!(guard.take_reminder().is_some());
+    let reminder = guard.take_reminder().expect("tool repetition reminder");
+    assert!(reminder.contains("Use the result you already have"));
     assert!(guard.take_reminder().is_none());
     guard.observe_tool_call("bash", &arguments);
     let fifth = guard.observe_tool_call("bash", &arguments);
@@ -138,31 +139,78 @@ fn global_repetition_warns_without_consecutive_calls() {
 #[test]
 fn alternating_calls_warn_after_two_cycles() {
     let mut guard = LoopGuard::new(only(LoopDetectorKind::AlternatingToolCalls, 2, 5));
-    let a = args(json!({"command": "a"}));
+    let a = args(json!({"path": "a"}));
     let b = args(json!({"command": "b"}));
     assert_eq!(
-        guard.observe_tool_call("bash", &a),
+        guard.observe_tool_call("read", &a),
         LoopGuardOutcome::Continue
     );
     assert_eq!(
         guard.observe_tool_call("bash", &b),
         LoopGuardOutcome::Continue
     );
-    guard.observe_tool_call("bash", &a);
+    guard.observe_tool_call("read", &a);
     let fourth = guard.observe_tool_call("bash", &b);
     assert!(matches!(fourth, LoopGuardOutcome::Warn(detection) if detection.count >= 2));
+    let reminder = guard.take_reminder().expect("alternating tools reminder");
+    assert!(reminder.contains("`read` and `bash`"));
+    assert!(reminder.contains("Review the results of both calls"));
+}
+
+#[test]
+fn read_file_loop_ignores_advancing_ranges() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::ReadFileLoop, 3, 5));
+    for start in 1..=12 {
+        assert_eq!(
+            guard.observe_tool_call("read", &args(json!({"path": "large.rs", "offset": start}))),
+            LoopGuardOutcome::Continue,
+        );
+    }
+    guard.clear_history();
+    for start in 1..=12 {
+        assert_eq!(
+            guard.observe_tool_call(
+                "read",
+                &args(json!({"path": "large.rs", "offset": start, "limit": 20}))
+            ),
+            LoopGuardOutcome::Continue,
+        );
+    }
+    guard.clear_history();
+    for start in 1..=12 {
+        assert_eq!(
+            guard.observe_tool_call(
+                "read_file",
+                &args(json!({"path": "large.rs", "start_line": start, "end_line": start + 19}))
+            ),
+            LoopGuardOutcome::Continue,
+        );
+    }
+}
+
+#[test]
+fn read_file_loop_counts_equivalent_and_contained_ranges() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::ReadFileLoop, 3, 5));
+    let whole = args(json!({"path": "src/main.rs", "offset": 1, "limit": 20}));
+    let same = args(json!({"file_path": "src/main.rs", "start_line": 1, "end_line": 20}));
+    let contained = args(json!({"path": "src/main.rs", "start_line": 2, "end_line": 19}));
+    assert_eq!(
+        guard.observe_tool_call("read", &whole),
+        LoopGuardOutcome::Continue
+    );
+    assert_eq!(
+        guard.observe_tool_call("read_file", &same),
+        LoopGuardOutcome::Continue
+    );
+    let third = guard.observe_tool_call("read_file", &contained);
+    assert!(matches!(third, LoopGuardOutcome::Warn(detection) if detection.count == 3));
+    guard.observe_tool_call("read_file", &contained);
+    let fifth = guard.observe_tool_call("read_file", &contained);
+    assert!(matches!(fifth, LoopGuardOutcome::Stop(detection) if detection.count == 5));
 }
 
 #[test]
 fn read_file_loop_ignores_different_paths() {
-    let mut guard = LoopGuard::new(only(LoopDetectorKind::ReadFileLoop, 3, 8));
-    let same = args(json!({"path": "src/main.rs", "offset": 0}));
-    guard.observe_tool_call("read", &same);
-    guard.observe_tool_call("read", &args(json!({"path": "src/main.rs", "offset": 100})));
-    let third =
-        guard.observe_tool_call("read", &args(json!({"path": "src/main.rs", "offset": 200})));
-    assert!(matches!(third, LoopGuardOutcome::Warn(detection) if detection.count == 3));
-
     let mut different = LoopGuard::new(only(LoopDetectorKind::ReadFileLoop, 2, 8));
     assert_eq!(
         different.observe_tool_call("read", &args(json!({"path": "a.rs"}))),
@@ -222,6 +270,8 @@ fn invalid_arguments_and_execution_failures_are_separate_detectors() {
         true,
     );
     assert!(matches!(second, LoopGuardOutcome::Warn(_)));
+    let reminder = guard.take_reminder().expect("invalid arguments reminder");
+    assert!(reminder.contains("Check the tool's required fields and parameter types"));
 
     let mut failures = LoopGuard::new(only(LoopDetectorKind::ExecutionFailureRepeat, 2, 3));
     for _ in 0..2 {
@@ -233,10 +283,84 @@ fn invalid_arguments_and_execution_failures_are_separate_detectors() {
             true,
         );
         if matches!(outcome, LoopGuardOutcome::Warn(_)) {
+            let reminder = failures
+                .take_reminder()
+                .expect("execution failure reminder");
+            assert!(reminder.contains("Read the error and address its cause"));
             return;
         }
     }
     panic!("execution failure repetition did not warn");
+}
+
+#[test]
+fn tool_result_detectors_follow_the_first_call_across_tool_batches() {
+    use LoopDetectorKind::{
+        ActionStagnation, ExecutionFailureRepeat, InvalidArgumentRepeat, ShellStagnation,
+    };
+
+    for (kind, tool, output, is_error) in [
+        (ShellStagnation, "bash", "not ready", false),
+        (ActionStagnation, "edit", "no changes", false),
+        (
+            InvalidArgumentRepeat,
+            "search",
+            "missing required property",
+            true,
+        ),
+        (ExecutionFailureRepeat, "edit", "operation failed", true),
+    ] {
+        let target = args(json!({"target": "project"}));
+        let mut guard = LoopGuard::new(only(kind, 2, 3));
+        for index in 0..3 {
+            let companion = args(json!({"path": format!("different-{index}.rs")}));
+            let reply = assistant(vec![
+                tool_call(tool, target.clone()),
+                tool_call("read", companion.clone()),
+            ]);
+            assert_eq!(guard.observe_assistant(&reply), LoopGuardOutcome::Continue);
+            let outcome = guard.observe_tool_result(tool, &target, output, is_error);
+            match index {
+                0 => assert_eq!(outcome, LoopGuardOutcome::Continue),
+                1 => assert!(
+                    matches!(outcome, LoopGuardOutcome::Warn(detection) if detection.kind == kind && detection.count == 2)
+                ),
+                _ => assert!(
+                    matches!(outcome, LoopGuardOutcome::Stop(detection) if detection.kind == kind && detection.count == 3)
+                ),
+            }
+            guard.observe_tool_result("read", &companion, "contents", false);
+        }
+    }
+}
+
+#[test]
+fn tool_result_streak_ends_when_an_entire_batch_omits_the_call() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::ActionStagnation, 2, 3));
+    let target = args(json!({"path": "file.rs"}));
+    for calls in [
+        vec![
+            tool_call("edit", target.clone()),
+            tool_call("read", args(json!({"path": "first.rs"}))),
+        ],
+        vec![tool_call("read", args(json!({"path": "second.rs"})))],
+        vec![
+            tool_call("read", args(json!({"path": "third.rs"}))),
+            tool_call("edit", target.clone()),
+        ],
+    ] {
+        let reply = assistant(calls);
+        assert_eq!(guard.observe_assistant(&reply), LoopGuardOutcome::Continue);
+        for block in reply.content {
+            let AssistantContentBlock::ToolCall(call) = block else {
+                panic!("expected tool call")
+            };
+            assert_eq!(
+                guard.observe_tool_result(&call.name, &call.arguments, "unchanged", false),
+                LoopGuardOutcome::Continue
+            );
+        }
+    }
 }
 
 #[test]
@@ -328,6 +452,60 @@ fn markdown_structure_and_fenced_code_do_not_trigger_chanting() {
 }
 
 #[test]
+fn repeated_short_chinese_passages_do_not_form_full_character_windows() {
+    for (kind, passage_len, repetitions) in [
+        (LoopDetectorKind::ContentChanting, 22, 6),
+        (LoopDetectorKind::LongCycleRepetition, 54, 2),
+    ] {
+        let mut guard = LoopGuard::new(only(kind, repetitions, repetitions));
+        let phrase: String = (0..passage_len)
+            .map(|offset| char::from_u32(0x4e00 + offset).unwrap())
+            .collect();
+        for repetition in 0..repetitions {
+            let unique_context: String = (0..21)
+                .map(|offset| char::from_u32(0x5000 + 21 * repetition + offset).unwrap())
+                .collect();
+            assert_eq!(
+                guard.observe_assistant(&assistant(vec![text_block(&format!(
+                    "{unique_context}{phrase}"
+                ))])),
+                LoopGuardOutcome::Continue,
+                "the repeated phrase alone is below the window size for {kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chanting_counts_full_mixed_width_windows_after_history_trim() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::ContentChanting, 2, 3));
+    let distinctive_prefix: String = (0..8_000)
+        .map(|offset| char::from_u32(0x4e00 + offset).unwrap())
+        .collect();
+    let chunk = format!("abc{}🦀", "迭".repeat(60));
+    assert_eq!(chunk.chars().count(), 64);
+
+    let first = format!("{distinctive_prefix}{chunk}");
+    assert_eq!(
+        guard.observe_assistant(&assistant(vec![text_block(&first)])),
+        LoopGuardOutcome::Continue
+    );
+    let repeated = assistant(vec![text_block(&chunk)]);
+    assert!(matches!(
+        guard.observe_assistant(&repeated),
+        LoopGuardOutcome::Warn(detection)
+            if detection.count == 2 && detection.message.contains("64-char chunk")
+    ));
+    let reminder = guard.take_reminder().expect("content repetition reminder");
+    assert!(reminder.contains("Continue from the last new point"));
+    assert!(matches!(
+        guard.observe_assistant(&repeated),
+        LoopGuardOutcome::Stop(detection)
+            if detection.count == 3 && detection.message.contains("64-char chunk")
+    ));
+}
+
+#[test]
 fn long_cycle_repetition_warns_on_second_verbatim_block() {
     let mut config = LoopGuardConfig::default();
     config.thresholds.insert(
@@ -348,6 +526,26 @@ fn long_cycle_repetition_warns_on_second_verbatim_block() {
         second,
         LoopGuardOutcome::Warn(_) | LoopGuardOutcome::Stop(_)
     ));
+}
+
+#[test]
+fn long_cycle_detects_repeated_chinese_at_an_unaligned_byte_offset() {
+    let mut guard = LoopGuard::new(only(LoopDetectorKind::LongCycleRepetition, 2, 4));
+    let block: String = (0..161)
+        .map(|offset| char::from_u32(0x4e00 + offset).unwrap())
+        .collect();
+    assert!(!block.is_char_boundary(block.len() - 160));
+    let reply = assistant(vec![text_block(&block)]);
+    assert_eq!(guard.observe_assistant(&reply), LoopGuardOutcome::Continue);
+    assert!(matches!(
+        guard.observe_assistant(&reply),
+        LoopGuardOutcome::Warn(detection)
+            if detection.count == 2 && detection.message.contains("161-char block")
+    ));
+    assert_eq!(guard.observe_assistant(&reply), LoopGuardOutcome::Continue);
+    assert!(
+        matches!(guard.observe_assistant(&reply), LoopGuardOutcome::Stop(detection) if detection.count == 4)
+    );
 }
 
 #[test]
@@ -382,6 +580,11 @@ fn zero_turn_tool_limit_does_not_stop_text_only_replies() {
     };
     let mut guard = LoopGuard::new(config);
     let outcome = guard.observe_assistant(&assistant(vec![text_block("hello")]));
+    let one = assistant(vec![tool_call("read", args(json!({"path":"a"})))]);
+    assert!(!matches!(
+        guard.observe_assistant(&one),
+        LoopGuardOutcome::Stop(_)
+    ));
     assert!(matches!(outcome, LoopGuardOutcome::Continue), "{outcome:?}");
 }
 

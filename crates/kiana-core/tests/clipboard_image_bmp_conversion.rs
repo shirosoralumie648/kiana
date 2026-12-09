@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kiana_core::clipboard::{ClipboardCommandRequest, ClipboardCommandRunner, ClipboardTestIo};
 use kiana_core::image_process::read_clipboard_image_with;
-use kiana_tui::native::{ClipboardFuture, ClipboardValue, NativeClipboard};
+use kiana_core::native::{ClipboardFuture, ClipboardValue, NativeClipboard};
 
 /// TS 的 `createTinyBmp1x1Red24bpp`。
 fn create_tiny_bmp_1x1_red_24bpp() -> Vec<u8> {

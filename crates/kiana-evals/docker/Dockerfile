@@ -30,9 +30,7 @@ RUN chmod -R go-rwx \
       /repo/packages/evals/docker \
     && chmod go-rwx \
       /repo/vitest.base.ts \
-      /repo/packages/evals/vitest.evals.config.ts \
-    && mkdir -p /run/kiana-eval-secrets \
-    && chmod 0700 /run/kiana-eval-secrets
+      /repo/packages/evals/vitest.evals.config.ts
 ENTRYPOINT ["node", "--experimental-strip-types", "docker/entrypoint.ts"]
 
 FROM evaluator AS without_docs

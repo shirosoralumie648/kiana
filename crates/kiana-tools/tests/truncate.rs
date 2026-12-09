@@ -29,8 +29,8 @@ fn options_from(value: &Value) -> TruncationOptions {
 fn assert_json_equal(actual: &impl serde::Serialize, expected: &Value, context: &str) {
     let actual = serde_json::to_value(actual).expect("serializes");
     assert_eq!(
-        serde_json::to_string(&actual).expect("serializes"),
-        serde_json::to_string(expected).expect("serializes"),
+        kiana_json::stringify(&actual),
+        kiana_json::stringify(expected),
         "{context}"
     );
 }
@@ -136,7 +136,7 @@ fn truncate_middle_matches_the_ts_reference() {
 #[test]
 fn truncation_result_serializes_with_ts_key_order_and_null_truncated_by() {
     let result = truncate_head("abc", &TruncationOptions::default());
-    let serialized = serde_json::to_string(&result).expect("serializes");
+    let serialized = kiana_json::stringify(&serde_json::to_value(&result).expect("serializes"));
     assert_eq!(
         serialized,
         r#"{"content":"abc","truncated":false,"truncatedBy":null,"totalLines":1,"totalBytes":3,"outputLines":1,"outputBytes":3,"lastLinePartial":false,"firstLineExceedsLimit":false,"maxLines":2000,"maxBytes":51200}"#

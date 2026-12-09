@@ -1,4 +1,4 @@
-//! describe: "parseStreamingJson" —— 三级回退
+//! 流式 JSON 快照的集成测试。
 //!
 //! TS 侧同名测试（`packages/ai/test/json-parse.test.ts` 的 `describe("parseStreamingJson")`）
 //! 的 3 个 `it` 逐字保留；其余用例来自 golden fixture。
@@ -60,7 +60,13 @@ fn parse_streaming_fixture() {
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().expect("cases") {
         let input = case["input"].as_str().expect("input");
-        let (value, _complete) = parse_streaming(input);
+        let (value, complete) = parse_streaming(input);
+        // KJ-01 修复小数截断。原夹具保留用于记录历史行为。
+        if input == "12." {
+            assert_eq!(value, serde_json::json!(12));
+            assert!(!complete);
+            continue;
+        }
         let got = stringify(&value);
         let expected = case["value"].as_str();
         // 非有限数在 Rust 侧落为 null（见模块文档）。
@@ -111,7 +117,7 @@ fn empty_and_whitespace_only_inputs_are_empty_objects() {
 
 #[test]
 fn scalar_results_are_returned_as_is() {
-    // `result ?? {}` 只在两个 partial 回退分支里做，因此 "null" 返回 null。
+    // `result ?? {}` 只在读取部分结果时做，因此 "null" 返回 null。
     assert_eq!(parse_streaming("null").0, Value::Null);
     assert_eq!(parse_streaming("true").0, Value::Bool(true));
     assert_eq!(stringify(&parse_streaming("123").0), "123");
@@ -139,13 +145,13 @@ fn malformed_nested_object_does_not_leak_the_remainder() {
 }
 
 // ---------------------------------------------------------------------------
-// 回归：partial-json 的 `lastIndexOf("e")` 重试同样要记录溢出
+// 回归：数字后缀截断后仍要记录溢出
 // ---------------------------------------------------------------------------
 
 #[test]
 fn numeric_token_that_only_parses_after_stripping_e_is_infinity() {
     // TS: parseStreamingJson("1e400e") -> Infinity（JSON 文本 `null`）。
-    // 走的是 parseNum 的 index==0 分支：整串 JSON.parse 失败 -> 去掉最后一个 `e` 重试成功。
+    // 顶层整串失败后去掉 token 内的指数后缀，再解析已写完的数值。
     // 该重试不经过 note_overflow 时，Rust 会把非有限数误当成 JS 的 null 换成 `{}`。
     for (input, expected) in [
         ("1e400e", "null"),
@@ -177,8 +183,70 @@ fn empty_input_is_not_reported_as_a_complete_parse() {
     assert!(parse_streaming("{}").1);
     assert!(parse_streaming("null").1);
     assert!(parse_streaming(r#"{"a":"\url"}"#).1); // 修复后成功 -> 第 2 步
-    // 走 partial-json 回退（第 3/4 步）的都是 false，即便是合法的部分值。
+    // 部分结果即便符合当前语法，也用 false 标记。
     assert!(!parse_streaming(r#"{"a":1"#).1);
+}
+
+#[test]
+fn repairs_strings_before_delivering_partial_objects_and_arrays() {
+    for (input, expected) in [
+        (
+            "{\"a\":\"ok\",\"line\":\"one\ntwo\",\"tab\":\"a\tb",
+            r#"{"a":"ok","line":"one\ntwo","tab":"a\tb"}"#,
+        ),
+        (
+            r#"{"a":"ok","path":"C:\Users\foo","next":"\usepackage{x}"#,
+            r#"{"a":"ok","path":"C:\\Users\foo","next":"\\usepackage{x}"}"#,
+        ),
+        (
+            "[\"ok\",{\"bad\nkey\":\"literal\\q\"},\"last\n\t",
+            r#"["ok",{"bad\nkey":"literal\\q"},"last\n\t"]"#,
+        ),
+        (
+            "{\"first\":\"\\t\",\"second\":\"x\ny\\u12",
+            r#"{"first":"\t","second":"x\ny"}"#,
+        ),
+        (
+            r#"{"bad":"\u12G","good":"caf\u00e9","last":"\\\u12"#,
+            r#"{"bad":"\\u12G","good":"café","last":"\\"}"#,
+        ),
+    ] {
+        let (value, complete) = parse_streaming(input);
+        assert!(!complete, "{input:?}");
+        assert_eq!(stringify(&value), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn streaming_number_recovery_respects_token_boundaries() {
+    for (input, expected) in [
+        ("123.", "123"),
+        ("1E+", "1"),
+        ("[123.,1E-", "[123,1]"),
+        (r#"{"a":1e,"b":"hello"#, r#"{"a":1,"b":"hello"}"#),
+        (r#"{"a":1E+,"b":"hello"}"#, r#"{"a":1,"b":"hello"}"#),
+        (
+            r#"{"e":0,"a":1e,"b":"hello"}"#,
+            r#"{"e":0,"a":1,"b":"hello"}"#,
+        ),
+        (r#"{"a":1e "b":"hello"}"#, "{}"),
+        ("[12.e,4", "[]"),
+        ("[1e2.,4", "[]"),
+    ] {
+        let (value, complete) = parse_streaming(input);
+        assert!(!complete, "{input:?}");
+        assert_eq!(stringify(&value), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn preserves_proto_keys_in_partial_containers() {
+    let (value, complete) = parse_streaming(r#"{"__proto__":{"x":1},"nested":[{"__proto__":2"#);
+    assert!(!complete);
+    assert_eq!(
+        stringify(&value),
+        r#"{"__proto__":{"x":1},"nested":[{"__proto__":2}]}"#
+    );
 }
 
 #[test]

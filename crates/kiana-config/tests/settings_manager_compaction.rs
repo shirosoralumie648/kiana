@@ -30,7 +30,7 @@ fn defaults() -> ResolvedCompactionSettings {
 
 fn storage_with_global(value: Value) -> Arc<dyn SettingsStorage> {
     let storage = InMemorySettingsStorage::new();
-    let text = serde_json::to_string(&value).expect("serialize");
+    let text = kiana_json::stringify_native(&value);
     storage
         .with_lock(SettingsScope::Global, &mut |_| Ok(Some(text.clone())))
         .expect("seed storage");
@@ -39,8 +39,8 @@ fn storage_with_global(value: Value) -> Arc<dyn SettingsStorage> {
 
 fn storage_with_scopes(global: Value, project: Value) -> Arc<dyn SettingsStorage> {
     let storage = InMemorySettingsStorage::new();
-    let global_text = serde_json::to_string(&global).expect("serialize");
-    let project_text = serde_json::to_string(&project).expect("serialize");
+    let global_text = kiana_json::stringify_native(&global);
+    let project_text = kiana_json::stringify_native(&project);
     storage
         .with_lock(SettingsScope::Global, &mut |_| {
             Ok(Some(global_text.clone()))

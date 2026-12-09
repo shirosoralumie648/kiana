@@ -323,14 +323,15 @@ impl AssistantMessageEventStream {
     /// 已提交的结果对后续每次调用都立即可见；从未提交结果时**永远 pending**
     /// （`Result` 是冻结签名的一部分，`Err` 分支只在等待期间结果通道被关闭时可达）。
     pub async fn result(&self) -> Result<AssistantMessage, StreamEndedWithoutResult> {
+        // 先订阅再读槽位，避免“读槽位为 None → 生产者提交 → 订阅”的竞争窗口；
+        // `resolve_result` 使用 `send_replace` 始终把终态保留在 watch 内。
+        let mut rx = self.shared.result_tx.subscribe();
         {
             let current = lock(&self.shared.result);
             if let Some(message) = current.as_ref() {
                 return Ok(message.clone());
             }
         }
-        // 订阅后再检查一次：结果可能恰好在“读槽位”与“订阅”之间提交。
-        let mut rx = self.shared.result_tx.subscribe();
         loop {
             if let Some(message) = rx.borrow_and_update().clone() {
                 return Ok(message);
@@ -352,7 +353,7 @@ impl AssistantMessageEventStream {
     ///
     /// # 取消是安全的
     ///
-    /// future 在等待期间被 drop（例如 `select!` 输掉、超时取消）时，[`WaiterGuard`] 会把
+    /// future 在等待期间被 drop（例如 `select!` 输掉、超时取消）时，`WaiterGuard` 会把
     /// 自己的等待者条目从 `waiting` 里移除；若 `push` 已经把事件写进槽位但还没被消费，
     /// guard 会把事件放回队首。因此即使 `send` 已经成功、接收端在 poll 之前被 drop，
     /// 事件也不会丢失。需要独立消费循环时仍可用
@@ -453,7 +454,9 @@ impl AssistantMessageEventStream {
         let mut slot = lock(&self.shared.result);
         if slot.is_none() {
             *slot = Some(message.clone());
-            let _ = self.shared.result_tx.send(Some(message));
+            // 用 `send_replace` 而不是 `send`：无活跃订阅者时也必须把终态写入 watch，
+            // 否则在“查缓存为 None → 提交 → subscribe”窗口内订阅到的仍是 None，导致永久等待。
+            let _ = self.shared.result_tx.send_replace(Some(message));
         }
     }
 
@@ -512,4 +515,84 @@ fn now_unix_ms() -> i64 {
 /// TS `createAssistantMessageEventStream()`：扩展与 provider 使用的工厂函数。
 pub fn create_assistant_message_event_stream() -> AssistantMessageEventStream {
     AssistantMessageEventStream::new()
+}
+
+#[cfg(test)]
+mod result_race_tests {
+    use super::*;
+    use crate::types::{AssistantRole, StopReason, Usage};
+    use std::time::Duration;
+    use tokio::sync::Barrier;
+
+    fn sample_message(text: &str) -> AssistantMessage {
+        AssistantMessage {
+            role: AssistantRole::Assistant,
+            content: vec![crate::types::AssistantContentBlock::Text(
+                crate::types::TextContent {
+                    kind_text: crate::types::TextKind::Text,
+                    text: text.to_string(),
+                    text_signature: None,
+                },
+            )],
+            api: "anthropic-messages".to_string(),
+            provider: "test".to_string(),
+            model: "test-model".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            timestamp: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_before_any_subscriber_is_visible_via_watch_and_result() {
+        let stream = AssistantMessageEventStream::new();
+        stream.end(sample_message("early-done"));
+        // 模拟无活跃订阅者时提交结果后，再通过 watch 订阅读取：不得残留 None。
+        let rx = stream.shared.result_tx.subscribe();
+        assert!(
+            rx.borrow().is_some(),
+            "watch must retain final message even with zero receivers"
+        );
+        let resolved = tokio::time::timeout(Duration::from_secs(1), stream.result())
+            .await
+            .expect("result() must not hang")
+            .expect("result() must return final message");
+        assert_eq!(resolved.stop_reason, StopReason::Stop);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_waiters_and_late_subscribers_all_receive_final_result() {
+        for round in 0..32 {
+            let stream = AssistantMessageEventStream::new();
+            let barrier = Arc::new(Barrier::new(5));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let stream = stream.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    tokio::time::timeout(Duration::from_secs(2), stream.result())
+                        .await
+                        .expect("waiter must not hang")
+                        .expect("waiter must receive message")
+                }));
+            }
+            let producer_stream = stream.clone();
+            let producer = tokio::spawn(async move {
+                barrier.wait().await;
+                producer_stream.end(sample_message(&format!("round-{round}")));
+            });
+            producer.await.expect("producer");
+            for handle in handles {
+                let message = handle.await.expect("waiter join");
+                assert_eq!(message.stop_reason, StopReason::Stop);
+            }
+            let late = tokio::time::timeout(Duration::from_secs(1), stream.result())
+                .await
+                .expect("late waiter must not hang")
+                .expect("late waiter must receive message");
+            assert_eq!(late.stop_reason, StopReason::Stop);
+        }
+    }
 }

@@ -16,7 +16,7 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_session::acceptance::AcceptanceStatus;
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::subagent::{

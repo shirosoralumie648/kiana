@@ -57,7 +57,11 @@ impl AgentSession {
             return Err(AgentSessionError::other(refusal));
         }
         let options = options.unwrap_or_default();
-        let operations = match options.operations.clone() {
+        let operations = match self
+            .core
+            .remote_bash_operations()
+            .or_else(|| options.operations.clone())
+        {
             Some(operations) => operations,
             None => {
                 // 与工具表里的 bash 使用同一份沙箱策略：这条路径供交互式 `!cmd` 与 RPC

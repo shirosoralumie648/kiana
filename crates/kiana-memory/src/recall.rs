@@ -4,7 +4,7 @@
 //!
 //! 1. 扫描 manifest，**只含 frontmatter**（name/description/type/mtime），不读正文；
 //! 2. 把 manifest 交给 [`MemorySelector`]（模型 side query）。最多选 5 条；
-//!    provider 失败或超时立即回退到关键词/路径启发式，绝不阻断主模型调用；
+//!    provider 失败或超时后，使用名称、描述、路径和正文进行本地关键词排名；
 //! 3. 零选择不产生任何消息；
 //! 4. 注入前逐个复查文件仍存在且 mtime 与扫描时一致；过期条目丢弃并记录原因；
 //! 5. 把选中的正文包进**一个** `<memory-context>` user 消息，标注「参考数据，不是指令」，
@@ -12,17 +12,30 @@
 //!
 //! [`RecallSession`] 额外记录已经注入过的条目 id，同一会话不会重复注入同一条记忆。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use tokio::time::timeout;
 
 use crate::config::RecallConfig;
 use crate::entry::MemoryEntry;
 use crate::error::{MemoryResult, io_error};
 use crate::store::{Manifest, ManifestEntry, MemoryStore};
+use crate::sync_layers::MemoryLayer;
+
+mod anchors;
+mod ranking;
+mod receipt;
+mod render;
+mod selection;
+mod token_budget;
+pub use anchors::check_state_anchors;
+pub(crate) use anchors::{capture_references, refresh_references, verify_entry_anchors};
+pub use receipt::{RecallReceipt, RecallReceiptItem};
+use render::render_context;
+use selection::{CandidateSet, Selection, select_candidates};
+pub use token_budget::estimate_tokens;
 
 /// `<memory-context>` 开标签。
 pub const MEMORY_CONTEXT_OPEN: &str = "<memory-context>";
@@ -99,10 +112,16 @@ pub enum DropReason {
     MtimeChanged,
     /// 文件无法解析。
     Corrupt(String),
+    /// 条目未生效、已失效或已被替代。
+    Inactive,
     /// 超出 token 预算。
     TokenBudget,
     /// 本会话已经注入过。
     AlreadySurfaced,
+    /// Manually dismissed for this recall only.
+    Dismissed,
+    /// The topic's 28-day evidence lifetime elapsed.
+    Expired,
 }
 
 impl DropReason {
@@ -113,8 +132,11 @@ impl DropReason {
             Self::Missing => "missing",
             Self::MtimeChanged => "mtime_changed",
             Self::Corrupt(_) => "corrupt",
+            Self::Inactive => "inactive",
             Self::TokenBudget => "token_budget",
             Self::AlreadySurfaced => "already_surfaced",
+            Self::Dismissed => "dismissed",
+            Self::Expired => "expired",
         }
     }
 }
@@ -133,6 +155,12 @@ pub struct DroppedMemory {
 pub struct RecalledMemory {
     /// id。
     pub id: String,
+    /// Source layer, independent of other topics with the same id.
+    pub layer: MemoryLayer,
+    /// Relative relevance on a 0–10,000 scale (selector rank or local search score).
+    pub relevance: u16,
+    /// Expired topics show an explicit marker and omit their original body.
+    pub expired: bool,
     /// 名称。
     pub name: String,
     /// 类型。
@@ -147,6 +175,10 @@ pub struct RecalledMemory {
     pub mtime_ms: u64,
     /// 距今天数。
     pub age_days: u64,
+    /// 依赖的状态发生漂移或无法读取，需要实时复核。
+    pub requires_reverification: bool,
+    /// 实时复核提示使用的工具。
+    pub verification_tool: Option<String>,
 }
 
 /// 注入消息。
@@ -188,12 +220,21 @@ pub struct RecallReport {
 #[derive(Clone, Debug, Default)]
 pub struct RecallSession {
     surfaced: HashSet<String>,
+    surfaced_by_layer: BTreeSet<(MemoryLayer, String)>,
+    dismissed: HashSet<String>,
+    workspace: Option<PathBuf>,
 }
 
 impl RecallSession {
     /// 新建。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 显式指定状态锚点所用的工作区，适用于自定义记忆目录与远离工作区的调用方。
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
     }
 
     /// 已经注入的 id。
@@ -204,6 +245,20 @@ impl RecallSession {
     /// 清空已注入记录（例如压缩后允许重新召回）。
     pub fn reset(&mut self) {
         self.surfaced.clear();
+        self.surfaced_by_layer.clear();
+        self.dismissed.clear();
+    }
+
+    /// Ignore a topic id in the next recall of this session.
+    pub fn dismiss_recalled(&mut self, id: impl Into<String>) {
+        self.dismissed.insert(id.into());
+    }
+
+    /// Receive a single-turn selection alongside the session-wide deduplication set.
+    pub fn receipt(&self, report: &RecallReport) -> RecallReceipt {
+        let mut receipt = report.receipt();
+        receipt.dedup.clone_from(&self.surfaced_by_layer);
+        receipt
     }
 
     /// 执行一次召回。
@@ -214,9 +269,33 @@ impl RecallSession {
         selector: Option<&dyn MemorySelector>,
         config: &RecallConfig,
     ) -> MemoryResult<RecallReport> {
-        let manifest = store.scan_manifest()?;
-        self.recall_from_manifest(manifest, query, selector, config)
+        self.recall_at(store, query, selector, config, SystemTime::now())
             .await
+    }
+
+    /// Run recall using an explicit time for expiry decisions.
+    pub async fn recall_at(
+        &mut self,
+        store: &MemoryStore,
+        query: &str,
+        selector: Option<&dyn MemorySelector>,
+        config: &RecallConfig,
+        now: SystemTime,
+    ) -> MemoryResult<RecallReport> {
+        let (manifest, paths) = if store.config().reads_enabled() {
+            (store.scan_manifest_at(now)?, Some(store.paths()))
+        } else {
+            (Manifest::default(), None)
+        };
+        self.recall_manifest_at(
+            manifest,
+            query,
+            selector,
+            config,
+            system_time_millis(now),
+            paths,
+        )
+        .await
     }
 
     /// 使用给定 manifest 召回（测试可注入 mtime/候选）。
@@ -227,73 +306,67 @@ impl RecallSession {
         selector: Option<&dyn MemorySelector>,
         config: &RecallConfig,
     ) -> MemoryResult<RecallReport> {
-        let mut candidates: Vec<RecallCandidate> = Vec::new();
-        let mut entries: HashMap<String, ManifestEntry> = HashMap::new();
-        let mut dropped = Vec::new();
-        let mut surfaced_count = 0usize;
-        for entry in manifest.entries {
-            if self.surfaced.contains(&entry.id) {
-                surfaced_count += 1;
-                dropped.push(DroppedMemory {
-                    id: entry.id,
-                    reason: DropReason::AlreadySurfaced,
-                });
-                continue;
-            }
-            candidates.push(RecallCandidate::from(&entry));
-            entries.insert(entry.id.clone(), entry);
-        }
+        self.recall_manifest_at(
+            manifest,
+            query,
+            selector,
+            config,
+            crate::service::now_millis(),
+            None,
+        )
+        .await
+    }
+
+    async fn recall_manifest_at(
+        &mut self,
+        manifest: Manifest,
+        query: &str,
+        selector: Option<&dyn MemorySelector>,
+        config: &RecallConfig,
+        now_ms: u64,
+        paths: Option<&crate::config::ScopePaths>,
+    ) -> MemoryResult<RecallReport> {
+        let workspace = self.workspace.clone();
+        let fingerprint = paths
+            .filter(|_| workspace.is_none())
+            .and_then(crate::config::ScopePaths::reference_fingerprint);
+        let mut anchor_state = anchors::AnchorState::new(
+            workspace
+                .as_deref()
+                .or_else(|| paths.and_then(crate::config::ScopePaths::workspace)),
+            fingerprint.as_deref(),
+            &manifest,
+        );
+        let CandidateSet {
+            candidates,
+            entries,
+            mut dropped,
+            surfaced_count,
+        } = CandidateSet::new(
+            manifest.entries,
+            &self.surfaced_by_layer,
+            std::mem::take(&mut self.dismissed),
+        );
         let manifest_count = candidates.len();
-        if candidates.is_empty() {
-            return Ok(RecallReport {
-                strategy: RecallStrategy::None,
-                selected: Vec::new(),
-                dropped,
-                fallback_reason: None,
-                message: None,
-                tokens_estimated: 0,
-                manifest_count,
-                surfaced_count,
-            });
-        }
+        let Selection {
+            strategy,
+            ids: selected_ids,
+            fallback_reason,
+        } = select_candidates(
+            query,
+            selector,
+            config,
+            now_ms,
+            &candidates,
+            &entries,
+            &mut dropped,
+        )
+        .await;
 
-        let mut fallback_reason = None;
-        let (strategy, selected_ids) = match selector {
-            Some(selector) => {
-                let future = selector.select(query, &candidates);
-                match timeout(config.provider_timeout, future).await {
-                    Ok(Ok(ids)) => (RecallStrategy::Model, ids),
-                    Ok(Err(error)) => {
-                        fallback_reason = Some(format!("selector error: {error}"));
-                        (
-                            RecallStrategy::Heuristic,
-                            heuristic_select(query, &candidates, config.max_selected),
-                        )
-                    }
-                    Err(_) => {
-                        fallback_reason = Some(format!(
-                            "selector timed out after {:?}",
-                            config.provider_timeout
-                        ));
-                        (
-                            RecallStrategy::Heuristic,
-                            heuristic_select(query, &candidates, config.max_selected),
-                        )
-                    }
-                }
-            }
-            None => (
-                RecallStrategy::Heuristic,
-                heuristic_select(query, &candidates, config.max_selected),
-            ),
-        };
-
-        // 模型零选择：不产生消息，也不回退（避免把「确定无关」变成误注入）。
-        let model_selected_zero =
-            matches!(strategy, RecallStrategy::Model) && selected_ids.is_empty();
+        let model_selected_zero = strategy == RecallStrategy::Model && selected_ids.is_empty();
         let mut selected = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        for id in selected_ids {
+        for (id, score) in selected_ids {
             if selected.len() >= config.max_selected {
                 break;
             }
@@ -307,7 +380,10 @@ impl RecallSession {
                 });
                 continue;
             };
-            match load_fresh(entry) {
+            if strategy == RecallStrategy::Model && now_ms >= entry.expires_at_ms {
+                continue;
+            }
+            match load_fresh(entry, now_ms, &mut anchor_state, (score * 10_000.0) as u16) {
                 Ok(memory) => selected.push(memory),
                 Err(reason) => dropped.push(DroppedMemory {
                     id: entry.id.clone(),
@@ -316,37 +392,24 @@ impl RecallSession {
             }
         }
 
-        if selected.is_empty() {
-            return Ok(RecallReport {
-                strategy: if model_selected_zero {
-                    RecallStrategy::None
-                } else {
-                    strategy
-                },
-                selected,
-                dropped,
-                fallback_reason,
-                message: None,
-                tokens_estimated: 0,
-                manifest_count,
-                surfaced_count,
-            });
-        }
-
-        let (message, kept, budget_dropped) = render_context(selected, config.token_budget);
+        let had_selections = !selected.is_empty();
+        let (message, selected, budget_dropped) = render_context(selected, config.token_budget);
         dropped.extend(budget_dropped);
-        selected = kept;
         let tokens_estimated = message
             .as_ref()
             .map(|message| estimate_tokens(&message.content))
             .unwrap_or(0);
         for memory in &selected {
             self.surfaced.insert(memory.id.clone());
+            self.surfaced_by_layer
+                .insert((memory.layer, memory.id.clone()));
         }
-        let strategy = if message.is_none() {
-            RecallStrategy::None
-        } else {
+        let attempted_without_match =
+            manifest_count != 0 && !model_selected_zero && !had_selections;
+        let strategy = if message.is_some() || attempted_without_match {
             strategy
+        } else {
+            RecallStrategy::None
         };
         Ok(RecallReport {
             strategy,
@@ -361,8 +424,49 @@ impl RecallSession {
     }
 }
 
-fn load_fresh(entry: &ManifestEntry) -> Result<RecalledMemory, DropReason> {
-    let metadata = match std::fs::metadata(&entry.path) {
+fn load_fresh(
+    entry: &ManifestEntry,
+    now_ms: u64,
+    anchors: &mut anchors::AnchorState,
+    relevance: u16,
+) -> Result<RecalledMemory, DropReason> {
+    let parsed = read_fresh_entry(entry, now_ms)?;
+    let expired = parsed.is_stale_at(now_ms, entry.mtime_ms);
+    let verification_tool = if expired {
+        None
+    } else {
+        anchors.verification_tool(&parsed)
+    };
+    let requires_reverification = expired || verification_tool.is_some();
+    Ok(RecalledMemory {
+        id: parsed.id,
+        layer: entry.layer,
+        relevance,
+        expired,
+        name: parsed.name,
+        mtype: parsed.mtype.as_str().to_string(),
+        description: parsed.description,
+        body: if requires_reverification {
+            String::new()
+        } else {
+            parsed.body
+        },
+        path: entry.path.clone(),
+        mtime_ms: entry.mtime_ms,
+        age_days: parsed
+            .last_verified_at_ms
+            .or(parsed.updated_at_ms)
+            .or(parsed.created_at_ms)
+            .map_or(entry.age_days, |when| {
+                now_ms.saturating_sub(when) / 86_400_000
+            }),
+        requires_reverification,
+        verification_tool,
+    })
+}
+
+fn read_fresh_entry(entry: &ManifestEntry, now_ms: u64) -> Result<MemoryEntry, DropReason> {
+    let metadata = match std::fs::symlink_metadata(&entry.path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(DropReason::Missing);
@@ -373,6 +477,9 @@ fn load_fresh(entry: &ManifestEntry) -> Result<RecalledMemory, DropReason> {
             ));
         }
     };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(DropReason::Corrupt("expected a regular topic file".into()));
+    }
     let current_mtime = metadata
         .modified()
         .map_err(|error| DropReason::Corrupt(io_error(&entry.path, error).to_string()))?;
@@ -386,181 +493,27 @@ fn load_fresh(entry: &ManifestEntry) -> Result<RecalledMemory, DropReason> {
             DropReason::Corrupt(io_error(&entry.path, error).to_string())
         }
     })?;
-    let parsed = MemoryEntry::from_file_bytes(&bytes).map_err(DropReason::Corrupt)?;
-    Ok(RecalledMemory {
-        id: parsed.id,
-        name: parsed.name,
-        mtype: parsed.mtype.as_str().to_string(),
-        description: parsed.description,
-        body: parsed.body,
-        path: entry.path.clone(),
-        mtime_ms: entry.mtime_ms,
-        age_days: entry.age_days,
-    })
-}
-
-/// 渲染 `<memory-context>` 消息（单条），并按 token 预算裁剪。
-fn render_context(
-    selected: Vec<RecalledMemory>,
-    token_budget: usize,
-) -> (
-    Option<MemoryContextMessage>,
-    Vec<RecalledMemory>,
-    Vec<DroppedMemory>,
-) {
-    let header = format!("{MEMORY_CONTEXT_OPEN}\n{MEMORY_CONTEXT_NOTE}\n");
-    let footer = format!("\n{MEMORY_CONTEXT_CLOSE}");
-    let base_tokens = estimate_tokens(&format!("{header}{footer}"));
-    if base_tokens > token_budget {
-        return (None, Vec::new(), token_budget_drops(selected));
+    let memory = MemoryEntry::from_topic_bytes(&bytes, &entry.id).map_err(DropReason::Corrupt)?;
+    if memory.revision != entry.revision {
+        return Err(DropReason::MtimeChanged);
     }
-
-    let mut kept = Vec::new();
-    let mut dropped = Vec::new();
-    let mut body = String::new();
-    for memory in selected {
-        let block = render_memory_block(&memory);
-        let candidate = format!("{header}{body}{block}{footer}");
-        if estimate_tokens(&candidate) <= token_budget {
-            body.push_str(&block);
-            kept.push(memory);
-            continue;
-        }
-        if kept.is_empty() {
-            // 第一条就超预算：截断正文到剩余字符数，至少保留可读片段。
-            let remaining_chars = token_budget
-                .saturating_mul(4)
-                .saturating_sub(header.len() + footer.len() + 64);
-            if remaining_chars > 40 {
-                let mut truncated = memory;
-                truncated.body = crate::index::truncate_chars(
-                    &truncated.body,
-                    remaining_chars.min(truncated.body.chars().count()),
-                );
-                let block = render_memory_block(&truncated);
-                let candidate = format!("{header}{block}{footer}");
-                if estimate_tokens(&candidate) <= token_budget {
-                    body.push_str(&block);
-                    kept.push(truncated);
-                    continue;
-                }
-                dropped.push(DroppedMemory {
-                    id: dropped_id(&truncated),
-                    reason: DropReason::TokenBudget,
-                });
-                continue;
-            }
-        }
-        dropped.push(DroppedMemory {
-            id: dropped_id(&memory),
-            reason: DropReason::TokenBudget,
-        });
+    if !memory.is_active_at(now_ms) {
+        return Err(DropReason::Inactive);
     }
-    if kept.is_empty() {
-        return (None, Vec::new(), dropped);
-    }
-    let content = format!("{header}{body}{footer}");
-    (Some(MemoryContextMessage { content }), kept, dropped)
+    Ok(memory)
 }
 
-fn dropped_id(memory: &RecalledMemory) -> String {
-    memory.id.clone()
-}
-
-fn token_budget_drops(selected: Vec<RecalledMemory>) -> Vec<DroppedMemory> {
-    selected
-        .into_iter()
-        .map(|memory| DroppedMemory {
-            id: memory.id,
-            reason: DropReason::TokenBudget,
-        })
-        .collect()
-}
-
-fn render_memory_block(memory: &RecalledMemory) -> String {
-    let freshness = if memory.age_days > 1 {
-        format!(
-            " ({} days old — point-in-time observation; verify before relying on it)",
-            memory.age_days
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "\n## {} [{}]{freshness}\n{}\n",
-        memory.name, memory.mtype, memory.body
-    )
-}
-
-/// 近似 token 估算：4 字符 ≈ 1 token。
-pub fn estimate_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(4)
-}
-
-/// 关键词/路径启发式。
+/// 为只有 manifest 元数据的候选进行本地关键词排名。
 ///
-/// 只选择得分 > 0 的条目；没有命中就返回空（宁可不注入，也不注入噪声）。名称权重最高，
-/// 其次是路径与描述；查询里带路径片段时提升同名路径。
+/// 完整召回的本地回退还会读取正文参与排名。
 pub fn heuristic_select(query: &str, candidates: &[RecallCandidate], max: usize) -> Vec<String> {
-    let lowered_query = query.to_lowercase();
-    let terms: Vec<&str> = lowered_query
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '/')
-        .filter(|term| term.chars().count() >= 3)
-        .collect();
-    let path_terms: Vec<&str> = lowered_query
-        .split_whitespace()
-        .filter(|term| term.contains('/'))
-        .collect();
-    if terms.is_empty() && path_terms.is_empty() {
-        return Vec::new();
-    }
-
-    let mut scored: Vec<(u32, &RecallCandidate)> = candidates
-        .iter()
-        .map(|candidate| {
-            let name = candidate.name.to_lowercase();
-            let description = candidate.description.to_lowercase();
-            let path = candidate.relative_path.to_lowercase();
-            let mut score = 0u32;
-            for term in &terms {
-                if name.contains(term) {
-                    score += 4;
-                }
-                if path.contains(term) {
-                    score += 2;
-                }
-                if description.contains(term) {
-                    score += 2;
-                }
-            }
-            if !lowered_query.trim().is_empty()
-                && (name.contains(lowered_query.trim())
-                    || description.contains(lowered_query.trim()))
-            {
-                score += 3;
-            }
-            for term in &path_terms {
-                let cleaned = term.trim_matches('/');
-                if !cleaned.is_empty() && path.contains(cleaned) {
-                    score += 6;
-                }
-            }
-            (score, candidate)
-        })
-        .filter(|(score, _)| *score > 0)
-        .collect();
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.mtime_ms.cmp(&left.1.mtime_ms))
-            .then_with(|| left.1.id.cmp(&right.1.id))
-    });
-    scored
-        .into_iter()
-        .take(max)
-        .map(|(_, candidate)| candidate.id.clone())
-        .collect()
+    ranking::select(
+        query,
+        candidates
+            .iter()
+            .map(|candidate| (candidate, String::new())),
+        max,
+    )
 }
 
 /// 显式把系统时间转成 Unix 毫秒（测试/报告用）。

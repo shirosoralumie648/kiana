@@ -1,7 +1,7 @@
 //! `errors.rs`：Node 风格的错误（`code` 加诊断消息），错误 JSON 为 `{ code, message, syscall?, path? }`。
 //!
 //! TS 源：packages/env/daemon/src/errors.rs（原 daemon 本身就是 Rust；逐字移植）。
-//! `describe` 表是 libuv `uv_strerror` 的逐字文案；客户端只看 `code`，`message` 仅作诊断。
+//! `describe` 默认使用 libuv `uv_strerror` 的文案；客户端只看 `code`，`message` 仅作诊断。
 //! Errors as Node reports them: a code such as `ENOENT` plus a diagnostic message.
 //!
 //! # 为什么需要这个文件
@@ -15,15 +15,14 @@
 //! - `to_json`：生成 `{ code, message, syscall?, path?, ...extra }`；`main::respond` 用它构造 ERROR 帧。
 //!
 //! # 约束与失败模式
-//! - 客户端只依赖 `code`；`message` 文案不是协议契约（docs/protocol.md），但对拍测试会逐字比较
-//!   参照实现的输出，因此本文件的文案仍需保持移植时的精确性。
+//! - 客户端依赖 `code`；`message` 提供操作上下文和排查建议（docs/protocol.md）。
 //! - `describe` 只覆盖 libuv 的 `uv_strerror` 表；I/O 错误的 `code` 由 `crate::sys::error_name` 给出，
 //!   表外代码的描述退化为 OS 错误文本（截掉 Rust 追加的 `" (os error N)"` 后缀并转小写）。
 //! - `extra` 只合并 JSON 对象；非对象被忽略，同名键会覆盖先写入的字段（测试锁定）。
 //! - JSON 键顺序由 serde_json 的 `preserve_order` 特性决定，不构成线协议契约；对拍测试按解析后的值比较。
 
 use serde_json::{Value, json};
-use std::io;
+use std::{io, path::Path};
 
 /// A failure with a Node-style code; messages are diagnostic only.
 ///
@@ -145,13 +144,47 @@ impl Failure {
     }
 }
 
-/// libuv's `uv_strerror` texts, which Node uses on every system.
+pub(crate) fn check_working_directory(cwd: &str) -> Result<(), Failure> {
+    let problem = match Path::new(cwd).metadata() {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => format!(
+            "Working directory is not a directory: {}",
+            diagnostic_value(cwd)
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            format!(
+                "Working directory does not exist: {}",
+                diagnostic_value(cwd)
+            )
+        }
+        Err(error) => format!(
+            "Could not access working directory {}. {error}",
+            diagnostic_value(cwd)
+        ),
+    };
+    Err(Failure::new(
+        "spawn_error",
+        format!("{problem}. Check that cwd points to an accessible directory on the remote host."),
+    ))
+}
+
+pub(crate) fn diagnostic_value(value: &str) -> String {
+    // Keep protocol errors well below the frame limit, including control-character escapes.
+    const MAX_PREVIEW_BYTES: usize = 1024;
+    if value.len() > MAX_PREVIEW_BYTES {
+        let end = value.floor_char_boundary(MAX_PREVIEW_BYTES);
+        format!("{:?}…", &value[..end])
+    } else {
+        format!("{value:?}")
+    }
+}
+
+/// Error descriptions start with libuv's `uv_strerror` texts.
 ///
 /// `describe` 只由 `Failure::io_between` 调用；返回 `None` 表示代码不在表内，此时 `io_between`
 /// 使用 `io::Error` 的 Display 文本（截掉 `" (os error N)"` 并转小写）作为描述。`ERR_FS_EISDIR`、
-/// `timeout`、`aborted` 等代码由 `Failure::new` 直接构造，不会走到这里。文案是面向用户的稳定契约，
-/// 改动需同步测试：测试 `describes_every_libuv_code_verbatim` 用同一张 `TEXTS` 表逐项比对，包括
-/// `ENOTSUP` 的 “socket” 措辞（原样保留，不做措辞修正）。
+/// `timeout`、`aborted` 等代码由 `Failure::new` 直接构造，不会走到这里。`ENOTSUP`
+/// 的描述适用于返回此错误的任意操作，包括文件系统和 PTY。
 fn describe(code: &str) -> Option<&'static str> {
     Some(match code {
         "EACCES" => "permission denied",
@@ -174,7 +207,7 @@ fn describe(code: &str) -> Option<&'static str> {
         "ENOSYS" => "function not implemented",
         "ENOTDIR" => "not a directory",
         "ENOTEMPTY" => "directory not empty",
-        "ENOTSUP" => "operation not supported on socket",
+        "ENOTSUP" => "operation not supported",
         "EPERM" => "operation not permitted",
         "EROFS" => "read-only file system",
         "ETXTBSY" => "text file is busy",
@@ -187,7 +220,7 @@ fn describe(code: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    // libuv's `uv_strerror` table (spec §2.2.4), verbatim, including ENOTSUP's socket wording.
+    // libuv's wording, with a general description for ENOTSUP.
     const TEXTS: [(&str, &str); 25] = [
         ("EACCES", "permission denied"),
         ("EAGAIN", "resource temporarily unavailable"),
@@ -209,7 +242,7 @@ mod tests {
         ("ENOSYS", "function not implemented"),
         ("ENOTDIR", "not a directory"),
         ("ENOTEMPTY", "directory not empty"),
-        ("ENOTSUP", "operation not supported on socket"),
+        ("ENOTSUP", "operation not supported"),
         ("EPERM", "operation not permitted"),
         ("EROFS", "read-only file system"),
         ("ETXTBSY", "text file is busy"),
@@ -217,7 +250,7 @@ mod tests {
     ];
 
     #[test]
-    fn describes_every_libuv_code_verbatim() {
+    fn describes_supported_libuv_codes() {
         for (code, text) in &TEXTS {
             assert_eq!(describe(code), Some(*text), "{code}");
         }
@@ -225,6 +258,17 @@ mod tests {
         assert_eq!(describe("ERR_FS_EISDIR"), None);
         assert_eq!(describe("ENOANO"), None);
         assert_eq!(describe("unknown"), None);
+    }
+
+    #[test]
+    fn an_unsupported_io_operation_names_its_actual_target() {
+        let error = io::Error::other(crate::sys::Synthetic("ENOTSUP"));
+        let value = Failure::io(&error, "ResizePseudoConsole", "pty").to_json();
+        assert_eq!(value["code"], "ENOTSUP");
+        assert_eq!(
+            value["message"],
+            "ENOTSUP: operation not supported, ResizePseudoConsole 'pty'"
+        );
     }
 
     #[test]

@@ -342,48 +342,39 @@ async fn skips_non_data_url_and_malformed_image_entries() {
 }
 
 #[tokio::test]
-async fn reproduces_the_sdk_type_errors_for_malformed_success_bodies() {
-    // 黄金值来自 TS 参考实现（真实 openai SDK 的 TypeError 文本）。
+async fn reports_fields_and_next_steps_for_malformed_success_bodies() {
     let cases = [
-        (
-            "null",
-            None,
-            "Cannot read properties of null (reading 'id')",
-        ),
+        ("null", None, "Expected a JSON object at the response root"),
         (
             "\"abc\"",
             None,
-            "Cannot read properties of undefined (reading '0')",
+            "Expected a JSON object at the response root",
         ),
-        (
-            "[]",
-            None,
-            "Cannot read properties of undefined (reading '0')",
-        ),
+        ("[]", None, "Expected a JSON object at the response root"),
         (
             "{}",
             None,
-            "Cannot read properties of undefined (reading '0')",
+            "The required 'choices' field is missing or null",
         ),
         (
             "{\"id\":\"x\"}",
             Some("x"),
-            "Cannot read properties of undefined (reading '0')",
+            "The required 'choices' field is missing or null",
         ),
         (
             "{\"choices\":[{}]}",
             None,
-            "Cannot read properties of undefined (reading 'content')",
+            "The required 'choices[0].message' field is missing or null",
         ),
         (
             "{\"choices\":[{\"message\":null}]}",
             None,
-            "Cannot read properties of null (reading 'content')",
+            "The required 'choices[0].message' field is missing or null",
         ),
         (
             "{\"choices\":[{\"message\":{\"images\":5}}]}",
             None,
-            "number 5 is not iterable (cannot read property Symbol(Symbol.iterator))",
+            "Expected an array at 'choices[0].message.images'",
         ),
     ];
     for (body, response_id, expected) in cases {
@@ -396,11 +387,7 @@ async fn reproduces_the_sdk_type_errors_for_malformed_success_bodies() {
         let output = generate_images(&model(), &context(), Some(&options(&client))).await;
 
         assert_eq!(output.stop_reason, ImagesStopReason::Error, "body: {body}");
-        assert_eq!(
-            output.error_message.as_deref(),
-            Some(expected),
-            "body: {body}"
-        );
+        assert_invalid_openrouter_response(output.error_message.as_deref(), expected);
         assert_eq!(output.response_id.as_deref(), response_id, "body: {body}");
     }
 
@@ -418,6 +405,15 @@ async fn reproduces_the_sdk_type_errors_for_malformed_success_bodies() {
         let output = generate_images(&model(), &context(), Some(&options(&client))).await;
         assert_eq!(output.stop_reason, ImagesStopReason::Stop, "body: {body}");
     }
+}
+
+fn assert_invalid_openrouter_response(message: Option<&str>, reason: &str) {
+    let message = message.expect("malformed response diagnostic");
+    assert!(message.starts_with("OpenRouter returned an invalid image response"));
+    assert!(message.contains(reason), "{message}");
+    assert!(message.contains("Check that the selected model supports image generation"));
+    assert!(message.contains("baseUrl"));
+    assert!(message.contains("/chat/completions"));
 }
 
 #[tokio::test]
@@ -462,8 +458,7 @@ async fn rewrites_body_read_timeouts_and_retries_them() {
 
 #[tokio::test]
 async fn parses_success_bodies_like_the_sdk() {
-    // SDK `defaultParseResponse`：204 → null；JSON content-type 才 JSON.parse（空 body /
-    // content-length 0 → undefined）；其他 content-type 返回原始文本。黄金值来自真实 SDK。
+    // The adapter expects a JSON response with the appropriate Content-Type header.
     let cases: &[(MockResponse, ImagesStopReason, Option<&str>, Option<&str>)] = &[
         (
             MockResponse::with_headers(
@@ -472,13 +467,13 @@ async fn parses_success_bodies_like_the_sdk() {
                 &[("content-type", "text/plain")],
             ),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON response with a JSON Content-Type header"),
             None,
         ),
         (
             MockResponse::with_headers(200, "", &[("content-type", "text/plain")]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON response with a JSON Content-Type header"),
             None,
         ),
         (
@@ -488,13 +483,13 @@ async fn parses_success_bodies_like_the_sdk() {
                 &[("content-type", "text/plain"), ("content-length", "0")],
             ),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON response with a JSON Content-Type header"),
             None,
         ),
         (
             MockResponse::with_headers(200, "", &[("content-type", "application/json")]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading 'id')"),
+            Some("The response body is empty. Expected a JSON object"),
             None,
         ),
         (
@@ -507,19 +502,19 @@ async fn parses_success_bodies_like_the_sdk() {
                 ],
             ),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading 'id')"),
+            Some("The response body is empty. Expected a JSON object"),
             None,
         ),
         (
             MockResponse::with_headers(204, "", &[]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of null (reading 'id')"),
+            Some("Expected a JSON object at the response root"),
             None,
         ),
         (
             MockResponse::with_headers(200, "<html>ok</html>", &[("content-type", "text/html")]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON response with a JSON Content-Type header"),
             None,
         ),
         (
@@ -535,25 +530,25 @@ async fn parses_success_bodies_like_the_sdk() {
         (
             MockResponse::with_headers(200, "{\"id\":\"x\",\"choices\":[]}", &[]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON response with a JSON Content-Type header"),
             None,
         ),
         (
             MockResponse::with_headers(200, "null", &[("content-type", "application/json")]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of null (reading 'id')"),
+            Some("Expected a JSON object at the response root"),
             None,
         ),
         (
             MockResponse::with_headers(200, "5", &[("content-type", "application/json")]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON object at the response root"),
             None,
         ),
         (
             MockResponse::with_headers(200, "\"abc\"", &[("content-type", "application/json")]),
             ImagesStopReason::Error,
-            Some("Cannot read properties of undefined (reading '0')"),
+            Some("Expected a JSON object at the response root"),
             None,
         ),
         (
@@ -571,11 +566,17 @@ async fn parses_success_bodies_like_the_sdk() {
         let output = generate_images(&model(), &context(), Some(&request_options)).await;
 
         assert_eq!(output.stop_reason, *stop_reason, "body: {response:?}");
-        assert_eq!(
-            output.error_message.as_deref(),
-            *error_message,
-            "body: {response:?}"
-        );
+        match *error_message {
+            Some(expected) => assert!(
+                output
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains(expected)),
+                "body: {response:?}, error: {:?}",
+                output.error_message
+            ),
+            None => assert_eq!(output.error_message, None, "body: {response:?}"),
+        }
         assert_eq!(
             output.response_id.as_deref(),
             *response_id,
@@ -631,40 +632,22 @@ async fn skips_falsy_first_choices_like_js_truthiness() {
 }
 
 #[tokio::test]
-async fn reports_the_sdk_type_errors_for_truthy_malformed_choices() {
+async fn reports_the_fields_for_malformed_choices() {
     for (choices, expected) in [
-        (
-            json!(["a"]),
-            "Cannot read properties of undefined (reading 'content')",
-        ),
-        (
-            json!([5]),
-            "Cannot read properties of undefined (reading 'content')",
-        ),
-        (
-            json!([true]),
-            "Cannot read properties of undefined (reading 'content')",
-        ),
-        (
-            json!([[]]),
-            "Cannot read properties of undefined (reading 'content')",
-        ),
+        (json!(["a"]), "Expected an object at 'choices[0]'"),
+        (json!([5]), "Expected an object at 'choices[0]'"),
+        (json!([true]), "Expected an object at 'choices[0]'"),
+        (json!([[]]), "Expected an object at 'choices[0]'"),
         (
             json!([{}]),
-            "Cannot read properties of undefined (reading 'content')",
+            "The required 'choices[0].message' field is missing or null",
         ),
-        (
-            json!("ab"),
-            "Cannot read properties of undefined (reading 'content')",
-        ),
+        (json!("ab"), "Expected an array at 'choices', received text"),
         (
             json!([{"message": null}]),
-            "Cannot read properties of null (reading 'content')",
+            "The required 'choices[0].message' field is missing or null",
         ),
-        (
-            json!({"0": 5}),
-            "Cannot read properties of undefined (reading 'content')",
-        ),
+        (json!({"0": 5}), "Expected an object at 'choices[0]'"),
     ] {
         let output = output_for_body(json!({"id": "x", "choices": choices})).await;
         assert_eq!(
@@ -672,27 +655,22 @@ async fn reports_the_sdk_type_errors_for_truthy_malformed_choices() {
             ImagesStopReason::Error,
             "choices: {choices}"
         );
-        assert_eq!(
-            output.error_message.as_deref(),
-            Some(expected),
-            "choices: {choices}"
-        );
+        assert_invalid_openrouter_response(output.error_message.as_deref(), expected);
         assert_eq!(output.response_id.as_deref(), Some("x"));
     }
 }
 
 #[tokio::test]
-async fn applies_js_property_access_to_image_entries() {
-    // null 条目：`image.image_url` 抛 TypeError，且已推入的文本保留。
+async fn reports_invalid_image_entries_and_preserves_partial_output() {
     let output = output_for_body(json!({
         "id": "x",
         "choices": [{"message": {"content": "hi", "images": [null]}}]
     }))
     .await;
     assert_eq!(output.stop_reason, ImagesStopReason::Error);
-    assert_eq!(
+    assert_invalid_openrouter_response(
         output.error_message.as_deref(),
-        Some("Cannot read properties of null (reading 'image_url')")
+        "'choices[0].message.images[0]' is null",
     );
     assert_eq!(output.output.len(), 1);
 
@@ -714,16 +692,15 @@ async fn applies_js_property_access_to_image_entries() {
         assert_eq!(output.output.len(), 1, "image: {image}");
     }
 
-    // 非字符串 url：`imageUrl?.startsWith is not a function`。
     let output = output_for_body(json!({
         "id": "x",
         "choices": [{"message": {"content": "hi", "images": [{"image_url": {"url": 5}}]}}]
     }))
     .await;
     assert_eq!(output.stop_reason, ImagesStopReason::Error);
-    assert_eq!(
+    assert_invalid_openrouter_response(
         output.error_message.as_deref(),
-        Some("imageUrl?.startsWith is not a function")
+        "Expected a URL string at 'choices[0].message.images[0].image_url.url'",
     );
     assert_eq!(output.output.len(), 1);
 }

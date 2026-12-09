@@ -481,11 +481,18 @@ mod tests {
         result
     }
 
+    fn default_session_config() -> MemoryConfig {
+        MemoryConfig {
+            auto_extract: false,
+            ..MemoryConfig::default()
+        }
+    }
+
     #[test]
     fn memory_settings_precedence_and_mapping() {
         let defaults = resolve(input(None));
         assert!(!defaults.enabled);
-        assert_eq!(defaults.config, MemoryConfig::default());
+        assert_eq!(defaults.config, default_session_config());
         assert_eq!(defaults.writes, MemoryWritePolicy::default());
 
         let env = MemoryEnv {
@@ -510,14 +517,13 @@ mod tests {
         });
         assert!(cli.enabled);
         assert!(!cli.config.auto_extract);
-        let empty = json!({});
         let defaults_in_block = resolve(MemorySettingsInput {
             env: MemoryEnv {
                 enabled: Some("0".to_owned()),
                 auto_extract: env.auto_extract,
             },
             home: Some(PathBuf::from("/home/test")),
-            ..input(Some(&empty))
+            ..input(Some(&json!({})))
         });
         assert!(defaults_in_block.enabled);
         assert!(!defaults_in_block.config.auto_extract);
@@ -551,14 +557,8 @@ mod tests {
         });
         assert!(!settings.enabled);
         assert!(settings.config.auto_extract);
-        assert_eq!(
-            settings.options.root.as_deref(),
-            Some(Path::new("/project-memory"))
-        );
-        assert_eq!(
-            settings.options.user_root.as_deref(),
-            Some(Path::new("/user-memory"))
-        );
+        assert_eq!(settings.options.root, Some("/project-memory".into()));
+        assert_eq!(settings.options.user_root, Some("/user-memory".into()));
         assert!(!settings.options.user_scope);
         assert_eq!(settings.config.limits.max_index_lines, 1);
         assert_eq!(settings.config.limits.max_index_bytes, 1_000_000);
@@ -676,8 +676,7 @@ mod tests {
         });
         let result = resolve(input(Some(&invalid)));
         assert!(result.enabled);
-        assert!(!result.options.auto_extract);
-        assert_eq!(result.config, MemoryConfig::default());
+        assert_eq!(result.config, default_session_config());
         assert!(result.writes.require_approval);
         assert!(!result.writes.auto_approve_extraction);
         assert!(!result.writes.auto_approve_tool);

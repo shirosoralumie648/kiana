@@ -2,7 +2,7 @@
 
 use kiana_ai::types::{Api, Model};
 
-const EXPECTED_CURRENT_ADAPTIVE_THINKING_MODELS: [&str; 16] = [
+const EXPECTED_CURRENT_ADAPTIVE_THINKING_MODELS: [&str; 14] = [
     "anthropic/claude-fable-5",
     "anthropic/claude-haiku-5-5",
     "anthropic/claude-opus-4-8",
@@ -14,8 +14,6 @@ const EXPECTED_CURRENT_ADAPTIVE_THINKING_MODELS: [&str; 16] = [
     "fireworks/accounts/fireworks/models/qwen3p8-max",
     "minimax-cn/MiniMax-M3.1-Flash",
     "minimax/MiniMax-M3.1-Flash",
-    "opencode/claude-opus-4-8",
-    "opencode/claude-opus-5",
     "vercel-ai-gateway/anthropic/claude-opus-4.8",
     "vercel-ai-gateway/anthropic/claude-opus-5",
     "vercel-ai-gateway/anthropic/claude-sonnet-5",

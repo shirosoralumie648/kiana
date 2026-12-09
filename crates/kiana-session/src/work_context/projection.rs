@@ -1,0 +1,226 @@
+//! Resolve Work focus and filter the request transcript.
+
+use super::*;
+
+/// 解析一次请求的作用域（唯一判定入口；`scope_projection` 只负责过滤）。
+///
+/// - `Applied`：有焦点，且（有账本时）header 存在、owner 匹配、未 detached；
+/// - `LegacyChat`：从未出现过 Work/焦点，或用户显式 `legacy on`；
+/// - `Degraded`：标记被裁剪/账本不可读/owner 不匹配；只有 `allow_degraded` 才退回
+///   完整投影（`focus_applied=false` + `degraded_reason`），否则 typed error；
+/// - `WorkFocusRequired`：账本里有用户创建的 Work 但当前无焦点。
+pub fn resolve_scope(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    input: &WorkScopeInput<'_>,
+) -> Result<ScopedProjection, ContextScopeError> {
+    let degraded = |reason: String| -> Result<ScopedProjection, ContextScopeError> {
+        if !input.allow_degraded {
+            return Err(ContextScopeError::ContextScopeUnavailable { reason });
+        }
+        let mut unscoped = unscoped_projection(projection);
+        unscoped.work_id = input.active_work;
+        unscoped.status = ScopeStatus::Degraded;
+        unscoped.degraded_reason = Some(reason);
+        unscoped.marker_found = input.focus_history;
+        Ok(unscoped)
+    };
+
+    if input.legacy_enabled {
+        let mut unscoped = unscoped_projection(projection);
+        unscoped.marker_found = input.focus_history;
+        return Ok(unscoped);
+    }
+    if let Some(error) = &input.ledger_error {
+        return degraded(format!("work ledger is unreadable: {error}"));
+    }
+    let header = |work_id: WorkId| {
+        input
+            .headers
+            .iter()
+            .find(|header| header.work_id == work_id)
+            .cloned()
+    };
+    match input.active_work {
+        Some(active) => {
+            if !input.focus_history {
+                return degraded(format!(
+                    "focus marker for work {} is missing from the branch history",
+                    active.0
+                ));
+            }
+            // 先校验账本 header，再投影：checkpoint 归属需要权威 uid。
+            let resolved_header = if input.ledger_present {
+                let Some(header) = header(active) else {
+                    return degraded(format!(
+                        "work {} is not present in this conversation's ledger",
+                        active.0
+                    ));
+                };
+                if header.detached {
+                    return degraded(format!("work {} is detached", active.0));
+                }
+                if header.owner_conversation_id != input.conversation_id {
+                    return degraded(format!(
+                        "work {} is owned by another conversation",
+                        active.0
+                    ));
+                }
+                Some(header)
+            } else {
+                None
+            };
+            let work_uid = resolved_header
+                .map(|header| header.work_uid)
+                .unwrap_or_else(|| {
+                    // Focus-only sessions have no ledger UID. Bind their checkpoints to
+                    // the conversation as well as the numeric focus to avoid cross-session reuse.
+                    format!("focus:{}:{}", input.conversation_id, active.0)
+                });
+            let mut scoped =
+                scope_projection_with_history_for(projection, history, active, Some(&work_uid));
+            if !scoped.marker_found {
+                return degraded(format!(
+                    "focus marker for work {} is missing from the branch history",
+                    active.0
+                ));
+            }
+            scoped.work_uid = Some(work_uid);
+            scoped.status = ScopeStatus::Applied;
+            Ok(scoped)
+        }
+        None => {
+            if engine_unfocused(history) {
+                let uid = unfocused_checkpoint_uid(input.conversation_id);
+                return Ok(scope_projection_for_focus(
+                    projection,
+                    history,
+                    None,
+                    Some(&uid),
+                ));
+            }
+            let has_user_work = input
+                .headers
+                .iter()
+                .any(|header| header.created_by != "delegate" && !header.detached);
+            if input.work_enabled || has_user_work {
+                let mut work_ids: Vec<String> = input
+                    .headers
+                    .iter()
+                    .filter(|header| header.created_by != "delegate")
+                    .map(|header| header.work_id.0.to_string())
+                    .collect();
+                work_ids.sort();
+                work_ids.dedup();
+                return Err(ContextScopeError::WorkFocusRequired { work_ids });
+            }
+            let mut unscoped = unscoped_projection(projection);
+            unscoped.marker_found = input.focus_history;
+            Ok(unscoped)
+        }
+    }
+}
+
+/// 按 `branch` 历史给投影条目归属，过滤掉其它 Work 的片段。
+///
+/// 与 [`scope_projection`] 的区别：即使 focus 标记被压缩裁剪出**投影**，只要它还在
+/// 分支历史里，就能按条目 id 恢复归属，不会退回全量。
+pub fn scope_projection_with_history(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    active: WorkId,
+) -> ScopedProjection {
+    scope_projection_with_history_for(projection, history, active, None)
+}
+
+/// [`scope_projection_with_history`] 的完整形态：带 Work uid 时只应用匹配的 checkpoint。
+pub fn scope_projection_with_history_for(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    active: WorkId,
+    work_uid: Option<&str>,
+) -> ScopedProjection {
+    scope_projection_for_focus(projection, history, Some(active), work_uid)
+}
+
+fn scope_projection_for_focus(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    active: Option<WorkId>,
+    work_uid: Option<&str>,
+) -> ScopedProjection {
+    let mut owners: std::collections::HashMap<String, Option<WorkId>> =
+        std::collections::HashMap::new();
+    let mut current: Option<WorkId> = None;
+    let mut marker_found = false;
+    for entry in history {
+        if let Some(marker) = focus_work_id(entry) {
+            marker_found = true;
+            current = marker;
+            continue;
+        }
+        if active.is_none() || !marker_found || current.is_some() {
+            owners.insert(entry.id().to_string(), current);
+        }
+    }
+    let checkpoint =
+        latest_work_checkpoint(history, active.unwrap_or(UNFOCUSED_CHECKPOINT_ID), work_uid);
+    let covered: std::collections::HashSet<&str> = checkpoint
+        .as_ref()
+        .map(|(_, checkpoint)| {
+            checkpoint
+                .covered_entry_ids
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut messages = Vec::new();
+    let mut included_entry_ids = Vec::new();
+    let mut excluded_entries = 0usize;
+    if let Some((checkpoint_id, checkpoint_value)) = &checkpoint {
+        messages.push(checkpoint_message(checkpoint_value));
+        included_entry_ids.push(checkpoint_id.clone());
+    }
+    for projected in &projection.entries {
+        if focus_work_id(&projected.source_entry).is_some() {
+            marker_found = true;
+            continue;
+        }
+        if projected.messages.is_empty() {
+            continue;
+        }
+        let entry_id = projected.source_entry.id().to_string();
+        if covered.contains(entry_id.as_str()) {
+            excluded_entries = excluded_entries.saturating_add(1);
+            continue;
+        }
+        // checkpoint 已吸收旧压缩摘要，避免与基线重复。
+        if checkpoint.is_some() && matches!(&projected.source_entry, SessionEntry::Compaction(_)) {
+            excluded_entries = excluded_entries.saturating_add(1);
+            continue;
+        }
+        let always_keep = projected
+            .messages
+            .iter()
+            .all(|message| message.role() == "system");
+        let owner = owners.get(&entry_id);
+        if owner.is_some_and(|owner| always_keep || owner.is_none() || *owner == active) {
+            messages.extend(projected.messages.iter().cloned());
+            included_entry_ids.push(entry_id);
+        } else {
+            excluded_entries = excluded_entries.saturating_add(1);
+        }
+    }
+    ScopedProjection {
+        messages,
+        included_entry_ids,
+        excluded_entries,
+        focus_applied: active.is_some(),
+        work_id: active,
+        status: active.map_or(ScopeStatus::Unfocused, |_| ScopeStatus::Applied),
+        work_uid: None,
+        degraded_reason: None,
+        marker_found,
+    }
+}

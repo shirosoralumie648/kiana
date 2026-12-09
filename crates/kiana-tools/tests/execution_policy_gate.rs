@@ -495,9 +495,13 @@ async fn execute_bash_entry_point_uses_the_same_workspace_write_policy() {
     assert!(!outside_file.exists(), "outside write must be blocked");
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn read_tool_sees_the_same_realpath_that_the_gate_checks() {
-    // 符号链接指向工作区内文件：read 记录（按真实路径）应能解锁通过链接路径的 edit。
+async fn read_alias_unlocks_real_path_but_terminal_symlinks_are_not_writable() {
+    use std::os::unix::fs::symlink;
+
+    use kiana_tools::apply_patch::{ApplyPatchToolOptions, create_apply_patch_tool_definition};
+
     let workspace = tempdir("kiana-gate-read-link-");
     let env = Env::new(
         SandboxPolicy::workspace_write(workspace.path()),
@@ -506,27 +510,54 @@ async fn read_tool_sees_the_same_realpath_that_the_gate_checks() {
     let ctx = TestContext::new(workspace.path());
     let real = workspace.path().join("real.txt");
     fs::write(&real, "hello\n").expect("fixture");
+    let link = workspace.path().join("alias.txt");
+    symlink(&real, &link).expect("symlink");
 
     execute(
         &env.read_definition(),
-        json!({ "path": real.to_string_lossy() }),
+        json!({ "path": link.to_string_lossy() }),
         &ctx,
     )
     .await
     .expect("read");
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let link = workspace.path().join("alias.txt");
-        symlink(&real, &link).expect("symlink");
-        execute(
-            &env.edit_definition(),
-            edit_params(&link, "hello", "bye"),
-            &ctx,
-        )
-        .await
-        .expect("edit through an in-workspace symlink");
-        assert_eq!(fs::read_to_string(&real).expect("read"), "bye\n");
+    let patch = create_apply_patch_tool_definition(
+        workspace.path().to_string_lossy(),
+        Some(ApplyPatchToolOptions {
+            execution_policy: Some(Arc::clone(&env.policy)),
+            read_state: Some(Arc::clone(&env.registry)),
+            ..ApplyPatchToolOptions::default()
+        }),
+    );
+    for (tool, params) in [
+        (env.write_definition(), write_params(&link, "bye\n")),
+        (env.edit_definition(), edit_params(&link, "hello", "bye")),
+        (
+            patch,
+            json!({
+                "patch": "*** Begin Patch\n*** Update File: alias.txt\n@@\n-hello\n+bye\n*** End Patch"
+            }),
+        ),
+    ] {
+        let error = execute(&tool, params, &ctx)
+            .await
+            .expect_err("terminal symlinks must be rejected");
+        assert!(
+            error.message.contains("ELOOP"),
+            "{}: {}",
+            tool.name,
+            error.message
+        );
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "hello\n");
     }
+
+    execute(
+        &env.edit_definition(),
+        edit_params(&real, "hello", "bye"),
+        &ctx,
+    )
+    .await
+    .expect("read through the alias is registered on the real path");
+    assert_eq!(fs::read_to_string(&real).expect("read"), "bye\n");
 }

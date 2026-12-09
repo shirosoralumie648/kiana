@@ -13,7 +13,7 @@ use common::{
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::providers::faux::faux_tool_call;
 use kiana_ai::types::{Message, StopReason, ToolResultMessage};
-use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::integrations::ide::{
     IdeConnectionInfo, IdeDiffOutcome, IdeDiffRequest, IdeIntegration, IdeIntegrationError,

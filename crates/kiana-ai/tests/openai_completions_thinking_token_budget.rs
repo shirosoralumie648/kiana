@@ -4,8 +4,8 @@
 mod mock_http;
 
 use kiana_ai::types::{
-    Context, Model, ModelInputModality, SimpleStreamOptions, StreamOptions, ThinkingBudgets,
-    ThinkingLevel, TranscriptContext, UserContent, UserMessage, UserRole,
+    Context, Model, ModelInputModality, ModelThinkingLevel, SimpleStreamOptions, StreamOptions,
+    ThinkingBudgets, ThinkingLevel, TranscriptContext, UserContent, UserMessage, UserRole,
 };
 use serde_json::{Value, json};
 
@@ -70,6 +70,17 @@ async fn capture(
     mock.last_body()
 }
 
+#[test]
+fn request_thinking_budgets_round_trip_partial_settings() {
+    for raw in [
+        json!({"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384}),
+        json!({"xhigh": 24_000, "max": 0}),
+    ] {
+        let budgets: ThinkingBudgets = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(budgets).unwrap(), raw);
+    }
+}
+
 #[tokio::test]
 async fn sends_the_configured_budget_for_the_requested_level() {
     let params = capture(
@@ -122,24 +133,56 @@ async fn omits_the_budget_when_thinking_is_off() {
 }
 
 #[tokio::test]
-async fn clamps_xhigh_and_max_to_the_high_budget() {
-    for level in [ThinkingLevel::Xhigh, ThinkingLevel::Max] {
-        let params = capture(
-            vllm_model(default_compat()),
-            Some(level),
-            Some(ThinkingBudgets {
-                high: Some(8192),
-                ..Default::default()
-            }),
-            None,
-        )
-        .await;
-        assert_eq!(
-            params.get("thinking_token_budget"),
-            Some(&json!(8192)),
-            "{level:?}"
-        );
+async fn sends_each_upper_effort_and_its_own_budget() {
+    let mut model = vllm_model(default_compat());
+    model.max_tokens = Some(96_000);
+    model.thinking_level_map = Some(
+        [
+            (ModelThinkingLevel::Xhigh, Some("xhigh".into())),
+            (ModelThinkingLevel::Max, Some("max".into())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    for (level, effort, budget) in [
+        (ThinkingLevel::High, "high", 16_384),
+        (ThinkingLevel::Xhigh, "xhigh", 32_768),
+        (ThinkingLevel::Max, "max", 65_536),
+    ] {
+        let params = capture(model.clone(), Some(level), None, None).await;
+        assert_eq!(params["reasoning_effort"], json!(effort));
+        assert_eq!(params["thinking_token_budget"], json!(budget));
     }
+}
+
+#[tokio::test]
+async fn respects_a_model_max_budget_and_the_context_ceiling() {
+    let mut model = vllm_model(json!({
+        "supportsReasoningEffort": false,
+        "supportsThinkingTokenBudget": true,
+        "thinkingBudgets": {"max": 42_000}
+    }));
+    model.max_tokens = Some(96_000);
+    let params = capture(model.clone(), Some(ThinkingLevel::Max), None, None).await;
+    assert_eq!(params["thinking_token_budget"], json!(42_000));
+
+    let budgets = ThinkingBudgets {
+        xhigh: Some(18_000),
+        max: Some(31_000),
+        ..Default::default()
+    };
+    for (level, budget) in [(ThinkingLevel::Xhigh, 18_000), (ThinkingLevel::Max, 31_000)] {
+        let params = capture(model.clone(), Some(level), Some(budgets.clone()), None).await;
+        assert_eq!(params["thinking_token_budget"], json!(budget));
+    }
+
+    model.context_window = Some(24_000);
+    let params = capture(model, Some(ThinkingLevel::Max), Some(budgets), None).await;
+    let ceiling = params["max_completion_tokens"]
+        .as_u64()
+        .expect("output ceiling");
+    assert!(ceiling < 24_000);
+    assert_eq!(params["thinking_token_budget"], json!(ceiling - 1024));
 }
 
 #[tokio::test]

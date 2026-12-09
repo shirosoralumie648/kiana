@@ -7,9 +7,9 @@ use chrono::{TimeZone, Utc};
 use kiana_core::source_info::{
     SourceScope, SyntheticSourceInfoOptions, create_synthetic_source_info,
 };
-use kiana_permissions::ActionKind;
-use kiana_permissions::PermissionMode;
-use kiana_permissions::{
+use kiana_policy::ActionKind;
+use kiana_policy::PermissionMode;
+use kiana_policy::{
     PermissionDecision, PermissionEngine, PermissionPolicy, PermissionRequest, PermissionRule,
     RuleDecision,
 };
@@ -437,6 +437,62 @@ arguments:
         .expect("invoke again");
     tool.end_session();
     assert!(tool.active_activations(Utc::now()).is_empty());
+}
+
+#[test]
+fn skill_tool_substitutes_only_placeholders_from_the_original_body() {
+    let mut builder = definition(
+        "builder",
+        "Build things.",
+        SkillMetadata {
+            arguments: vec![SkillArgument::named("name"), SkillArgument::named("team")],
+            ..Default::default()
+        },
+    );
+    builder.content = "[$1][${1}][$name][${name}][$team][${2}][$ARGUMENTS][$10][$unknown]".into();
+    let tool = SkillTool::new(vec![builder]);
+    let args = json!({"name": "$2", "team": "${name} $ARGUMENTS"});
+    let outcome = tool.invoke("builder", args.as_object()).unwrap();
+    assert!(outcome.content.contains(
+        "[$2][$2][$2][$2][${name} $ARGUMENTS][${name} $ARGUMENTS][$2 ${name} $ARGUMENTS][$10][$unknown]"
+    ));
+}
+
+#[test]
+fn skill_tool_preserves_quoted_and_free_text_user_arguments() {
+    let mut named = definition(
+        "named",
+        "Named arguments.",
+        SkillMetadata {
+            arguments: ["release-title", "team", "comment", "optional"]
+                .into_iter()
+                .map(SkillArgument::named)
+                .collect(),
+            ..Default::default()
+        },
+    );
+    named.content = "[$release-title][${team}][${comment}][${optional}]".into();
+    let mut free = definition("free", "Free text.", SkillMetadata::default());
+    free.content = "[${1}][$ARGUMENTS]".into();
+    let tool = SkillTool::new(vec![named, free]);
+    let outcome = tool
+        .invoke_user(
+            "named",
+            r#"--release-title "Milestone A" team='Release Team' "Text with spaces" """#,
+        )
+        .unwrap();
+    assert!(
+        outcome
+            .content
+            .contains("[Milestone A][Release Team][Text with spaces][]")
+    );
+
+    let outcome = tool.invoke_user("free", "'several words'  $1").unwrap();
+    assert!(
+        outcome
+            .content
+            .contains("[several words][&apos;several words&apos;  $1]")
+    );
 }
 
 #[test]

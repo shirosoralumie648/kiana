@@ -45,9 +45,9 @@ use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::{
     RenderCallFn, RenderResultFn, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
-use kiana_theme::theme::{Theme, get_language_from_path, highlight_code};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme::{Theme, get_language_from_path, highlight_code};
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Container};
 
 use crate::render_utils::{normalize_display_text, render_tool_path, replace_tabs, str};
@@ -340,7 +340,7 @@ fn format_write_call(
                     &format!("\n... ({remaining} more lines, {total_lines} total,"),
                 ));
                 text.push(' ');
-                text.push_str(&kiana_ui_kit::keybinding_hints::key_hint(
+                text.push_str(&kiana_tui::ui_kit::keybinding_hints::key_hint(
                     "app.tools.expand",
                     "to expand",
                 ));

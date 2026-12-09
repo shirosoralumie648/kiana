@@ -9,7 +9,7 @@ use kiana_session::agent_session::ExtensionBindings;
 static THEME: Mutex<()> = Mutex::const_new(());
 
 async fn fixture() -> (InteractiveMode, tempfile::TempDir, common::TestEngine) {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let host = common::runtime_host(Default::default()).await;
     let session = host.runtime.session();
     session.with_session_manager_mut(|manager| {

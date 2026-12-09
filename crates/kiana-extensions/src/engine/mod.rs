@@ -47,8 +47,7 @@
 //!
 //! 一次事务（[`JsEngine::with_js`]）：`limits::enter_watchdog` 快照并按需改写 deadline →
 //! `Context::with` 执行闭包 → 守卫析构恢复 deadline。`with_js` 本身不泵微任务；调用方
-//! 显式用 `pump_jobs` / `pump_jobs_with`，而完成事件由 `pump_completions` 批量应用后
-//! 顺带泵一次 job（`engine/promise.rs` 的 `apply_completions`）。
+//! 显式用 `pump_jobs` / `pump_jobs_with`，每个完成事件也会在自己的预算内推进微任务。
 //!
 //! # 共享状态与所有权
 //!
@@ -74,6 +73,7 @@
 //! - 宿主任务跨 `await` 持有裸 `Persistent` 会让引擎销毁时的 `JS_FreeRuntime` 断言失败
 //!   （进程 abort），见 [`HostCall`] 与 `engine/shutdown.rs`。
 
+mod activity;
 pub mod limits;
 pub mod promise;
 pub mod shutdown;
@@ -85,8 +85,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rquickjs::context::EvalOptions;
-use rquickjs::{Context, Ctx, Persistent, Runtime, Value};
-use tokio::sync::mpsc;
+use rquickjs::{Context, Ctx, Function, Persistent, Promise, Runtime, Value};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use limits::InterruptState;
 pub use limits::{
@@ -98,6 +99,15 @@ pub use promise::{
     HostCallback, HostCompletion, HostCompletionSender, HostValue, JsError, JsErrorKind,
     PendingPromise, take_exception,
 };
+
+/// A Rust waiter returns the result to its caller, including any rejection.
+pub(crate) fn mark_promise_observed(promise: &Promise<'_>) {
+    let value = promise.as_value();
+    // SAFETY: the borrowed value is a live Promise and belongs to the supplied context.
+    unsafe {
+        rquickjs::qjs::JS_PromiseMarkAsHandled(value.ctx().as_raw().as_ptr(), value.as_raw())
+    };
+}
 
 /// 引擎级结果类型。
 ///
@@ -141,6 +151,8 @@ pub(crate) struct EngineShared {
     pub(crate) handle_seq: Cell<JsHandleId>,
     /// 通用持久槽：任何单元都可以把 `Persistent` 寄存在这里，`Drop` 时统一清理。
     pub(crate) persistents: RefCell<HashMap<String, Box<dyn Any>>>,
+    /// 已退订但当前派发快照仍会调用的函数。
+    pub(crate) retained_callbacks: RefCell<HashMap<u64, Persistent<Function<'static>>>>,
     /// host kind → handler（`__kiana.promise(kind, payload)` 的分发表）。
     pub(crate) host_kinds: RefCell<HashMap<String, Rc<dyn HostKindHandler>>>,
     /// 宿主完成队列（单线程；接收端在 `JsEngine` 里）。
@@ -149,6 +161,8 @@ pub(crate) struct EngineShared {
     /// 持有 `Runtime` 会形成“Runtime → JS 闭包 → EngineShared → Runtime”的引用环。
     /// 发给宿主任务的副本由 [`EngineShared::anchored_sender`] 现做现用。
     pub(crate) completions: HostCompletionSender,
+    activity: watch::Sender<u64>,
+    pub(crate) shutdown_token: CancellationToken,
     /// runtime 的弱引用：给宿主任务现做带锚的 [`HostCompletionSender`] 用。
     ///
     /// 必须是弱引用（设计文档 §2.8）：`EngineShared` 被 JS 宿主函数闭包持有，
@@ -220,6 +234,7 @@ pub struct HostCall<'js> {
     kind: String,
     payload: Value<'js>,
     completions: HostCompletionSender,
+    shutdown: CancellationToken,
 }
 
 impl<'js> HostCall<'js> {
@@ -253,6 +268,11 @@ impl<'js> HostCall<'js> {
         self.completions.clone()
     }
 
+    /// 当本代退役时取消宿主任务。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     /// 把 payload 按 JSON 语义解析成 Rust 类型。
     ///
     /// 在 `spawn_local` **之前**调用（payload 里的 `Value` 不能跨出 `with_js`）。
@@ -280,7 +300,7 @@ impl<'js> HostCall<'js> {
 pub struct JsEngine {
     // 1. 完成队列接收端先析构：排队的 `HostCompletion::Invoke` 里可能有
     //    `Persistent<Function>`，必须在 runtime 之前释放。
-    completions: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<HostCompletion>>>,
+    completions: RefCell<Option<mpsc::UnboundedReceiver<HostCompletion>>>,
     // 2. 再析构 context（释放 JS 堆对象）
     ctx: Context,
     // 3. 再析构 runtime（`JS_FreeRuntime` 要求 gc_obj_list 为空）
@@ -290,6 +310,10 @@ pub struct JsEngine {
 }
 
 impl JsEngine {
+    pub(crate) fn context_id(&self) -> usize {
+        self.ctx.as_raw().as_ptr() as usize
+    }
+
     /// 默认配置创建引擎，并注入 `__kiana_host` 原语。
     ///
     /// 不安装 prelude（intl 必须先于 prelude 安装，见设计文档 §9.2）；调用 [`install`]
@@ -305,10 +329,8 @@ impl JsEngine {
     ///
     /// 配置里的限制只在这里生效；`watchdog` 例外，它在每次 `with_js` 时读取。
     pub fn with_config(config: EngineConfig) -> EngineResult<Self> {
-        // 1. QuickJS runtime：限制、loader、中断处理器都挂在它上面。
         let rt = Runtime::new()?;
 
-        // 2. 限制与中断处理器必须在任何 JS 执行之前装好（两者都是 runtime 级状态）。
         let interrupt = std::sync::Arc::new(InterruptState::new());
         limits::install_runtime_limits(
             &rt,
@@ -317,9 +339,8 @@ impl JsEngine {
             config.max_stack_size,
         );
 
-        // 3. 完成队列：接收端由引擎持有，发送端进共享状态（不带 runtime 锚，见字段文档）。
         let (tx, rx) = mpsc::unbounded_channel();
-        // 4. 弱引用必须在 `rt` 被移动进 `Self` 之前取（`WeakRuntime` 不阻止 runtime 销毁）。
+        let (activity, _) = watch::channel(0);
         let weak_runtime = rt.weak();
         let shared = Rc::new(EngineShared {
             config,
@@ -329,8 +350,11 @@ impl JsEngine {
             handles: RefCell::new(HashMap::new()),
             handle_seq: Cell::new(0),
             persistents: RefCell::new(HashMap::new()),
+            retained_callbacks: RefCell::new(HashMap::new()),
             host_kinds: RefCell::new(HashMap::new()),
-            completions: HostCompletionSender::from_sender(tx),
+            completions: HostCompletionSender::from_sender(tx, activity.clone()),
+            activity,
+            shutdown_token: CancellationToken::new(),
             weak_runtime,
             errors: RefCell::new(Vec::new()),
             module_sources: RefCell::new(HashMap::new()),
@@ -341,13 +365,11 @@ impl JsEngine {
             shutting_down: Cell::new(false),
         });
 
-        // 5. 拒绝跟踪器挂在 runtime 上；先于 Context 登记，第一条 JS 指令起就能记录。
         promise::install_rejection_tracker(&rt, Rc::clone(&shared));
 
-        // 6. full Context（内建对象齐全，prelude/虚拟模块稍后在它里面求值）。
         let ctx = Context::full(&rt)?;
         let engine = Self {
-            completions: tokio::sync::Mutex::new(Some(rx)),
+            completions: RefCell::new(Some(rx)),
             ctx,
             rt,
             shared,
@@ -384,7 +406,11 @@ impl JsEngine {
     pub fn with_js<R>(&self, f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
         // 守卫覆盖整个 `ctx.with`：闭包 panic 时也会随栈展开析构，恢复旧 deadline。
         let _watchdog = limits::enter_watchdog(self);
-        self.ctx.with(f)
+        let result = self.ctx.with(f);
+        if !self.shared.shutdown_token.is_cancelled() && self.rt.is_job_pending() {
+            self.shared.signal_activity();
+        }
+        result
     }
 
     /// 在 `global` 作用域求值一段脚本（跑 prelude / 测试用小段代码）。
@@ -495,62 +521,6 @@ impl JsEngine {
         self.shared.anchored_sender()
     }
 
-    /// 等待至少一个完成事件，应用**所有**已排队的事件（settle/invoke），然后泵 job。
-    ///
-    /// 主循环的 `select!` 分支：`n = engine.pump_completions() => {}`。
-    /// 返回应用的事件数；通道关闭（引擎销毁）时返回 0。
-    ///
-    /// 先阻塞等第一个事件，再把当时已排队的全部取走：一次唤醒处理整批，主循环按批推进。
-    /// 应用阶段会进入一次 `with_js`；`HostCompletion::Invoke` 的回调抛出的异常进错误
-    /// 队列（`JsErrorKind::Host`），不会被静默丢弃。
-    pub async fn pump_completions(&self) -> usize {
-        let mut batch = Vec::new();
-        {
-            // 锁只保护接收端：把当前队列取空后立即释放，进入 JS 的应用阶段不持锁。
-            let mut guard = self.completions.lock().await;
-            let Some(receiver) = guard.as_mut() else {
-                return 0;
-            };
-            match receiver.recv().await {
-                Some(first) => batch.push(first),
-                None => return 0,
-            }
-            while let Ok(more) = receiver.try_recv() {
-                batch.push(more);
-            }
-        }
-        // 批量应用：内部进入一次 `with_js`，settle/invoke 之后顺带泵一次 job。
-        promise::apply_completions(self, batch)
-    }
-
-    /// 不等待地应用当前已排队的完成事件（测试与 `select!` 前的快速路径）。
-    ///
-    /// 必须在 `with_js` 之外调用（内部会进入一次 `with_js`）。
-    /// `try_lock` 失败（另一个调用正在取事件）时直接返回 0，不等待。
-    pub fn try_drain_completions(&self) -> usize {
-        let mut batch = Vec::new();
-        {
-            let Ok(mut guard) = self.completions.try_lock() else {
-                return 0;
-            };
-            let Some(receiver) = guard.as_mut() else {
-                return 0;
-            };
-            while let Ok(more) = receiver.try_recv() {
-                batch.push(more);
-            }
-        }
-        promise::apply_completions(self, batch)
-    }
-
-    /// 泵空微任务队列，返回执行的 job 数。
-    ///
-    /// `Ctx::execute_pending_job` 会吞掉 job 抛出的错误（§2.4）；未处理拒绝由
-    /// rejection tracker 收进 [`JsEngine::take_errors`]。
-    pub fn pump_jobs(&self) -> usize {
-        self.with_js(|ctx| pump_jobs_with(&ctx))
-    }
-
     /// 手动运行 GC。**必须在 `with_js` 之外**调用。
     pub fn run_gc(&self) {
         self.rt.run_gc();
@@ -636,10 +606,12 @@ impl JsEngine {
     ///
     /// 同一 key 会被覆盖。取回用 [`JsEngine::take_persistent`]。
     pub fn put_persistent<T: 'static>(&self, key: impl Into<String>, value: Persistent<T>) {
-        self.shared
+        let previous = self
+            .shared
             .persistents
             .borrow_mut()
             .insert(key.into(), Box::new(value));
+        drop(previous);
     }
 
     /// 取回寄存的 `Persistent`（类型必须与寄存时一致，否则返回 `None`）。
@@ -658,7 +630,8 @@ impl JsEngine {
 
     /// 删除寄存项；返回是否存在。
     pub fn remove_persistent(&self, key: &str) -> bool {
-        self.shared.persistents.borrow_mut().remove(key).is_some()
+        let removed = self.shared.persistents.borrow_mut().remove(key);
+        removed.is_some()
     }
 
     /// 寄存槽数量。

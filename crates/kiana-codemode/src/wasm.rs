@@ -1,86 +1,5 @@
-//! wasm.ts：`quickjs.wasm` 的定位、读取与编译（每个路径一次）。
-//!
-//! TS 源：`packages/codemode/src/wasm.ts`。TS 的 `CodemodeWasmModule = object` 是不透明的
-//! `WebAssembly.Module`（`WebAssembly.compile(bytes)` 的结果）；Rust 侧等价物是编译好的
-//! `wasmtime::Module`，用 `Arc` 共享（`Module` 不可序列化、克隆昂贵但 `Arc` 克隆廉价，
-//! 与 TS 的 structured clone 共享同一份编译代码语义一致）。
-//!
-//! # 与 TS 的一处实现差异：两档 wasm 栈预算
-//!
-//! TS 的 `WebAssembly.Module` 与具体栈无关；两档 `maxStackSize`（worker 512 KiB、inline
-//! 256 KiB）只是 QuickJS 自己的守卫。Rust 侧的深递归边界还取决于 wasmtime 的
-//! `max_wasm_stack`，而它是 **Engine** 级配置、Module 只能在同一个 Engine 上实例化。为了让
-//! worker 与 inline/remote 分别复现 TS 在 4 MB worker 线程 / 约 1 MB 主线程上的成功与崩溃
-//! 边界，这里持有两个 Engine（[`shared_engine`] 与 `inline_engine`），并在
-//! [`load_quickjs_wasm`] 里各编译一份（并行，见 `compile` 的注释）。对调用方仍然只是一个
-//! 不透明句柄（TS 的 `CodemodeWasmModule`），clone 共享两份编译结果。
-//!
-//! # 与 TS 的对应
-//!
-//! - `loadQuickJSWasm(path?)` → [`load_quickjs_wasm`]：`path` 缺省时用**嵌入的**
-//!   `js/quickjs.wasm`（与 TS 运行时从 `quickjs-wasi` 包读到的文件逐字节相同，
-//!   sha256 `d4c9375f…bbd9`、637405 字节）。TS 用 `createRequire(import.meta.url)
-//!   .resolve("quickjs-wasi/quickjs.wasm")` 找文件；Rust 二进制没有 node_modules，
-//!   因此把同一份文件编进二进制（`include_bytes!`），`Some(path)` 时读该路径。
-//! - 每个路径只读+编译一次并缓存（`Map<string, Promise<Module>>` → 每个 key 一个
-//!   `tokio::sync::OnceCell<Result<..>>`）。TS 缓存的是 **Promise**：并发调用共享同一次
-//!   读取与编译，失败的 Promise 被 `modules.delete(resolved)` 摘掉，下一次调用重试。
-//!   这里缓存每个 key 的初始化结果——槽位在**编译之前**就放进 Map，所以并发调用者拿到的是
-//!   同一个槽位，只会发生一次 `compile()`；失败时把该槽位从 Map 里摘掉（持有旧槽位的调用者
-//!   仍看到同一个错误，与 TS 共享同一个被拒 Promise 一致），下一次调用重新建槽重试。成功路径
-//!   没有“删除”，因此失败的调用**不可能**误删并发调用刚存下的成功模块。
-//! - 编译失败的错误文本：TS 抛 `WebAssembly.compile` 的 `CompileError`（其 `message` 进入
-//!   `Failed to load QuickJS: ${errorMessage(error)}`）；Rust 抛 [`CodemodeWasmError`]，
-//!   `Display` 是该文本，由调用方（inline/host 的 launcher）拼进同一前缀。
-//! - 读取失败的错误文本：TS 的 `readFile` 拒绝值是 Node 的 `Error`，`errorMessage` 取
-//!   `message`，即 `ENOENT: no such file or directory, open '<path>'`。这里按 libuv 的
-//!   errno → (名字, 文案) 表逐字复刻全部常见错误码（`read_error`），不再只覆盖
-//!   ENOENT/EACCES/EISDIR。
-//! - 路径含 NUL 字节时，Node 在**打开之前**就由 `fs` 的 `validatePath` 抛
-//!   `ERR_INVALID_ARG_VALUE`（题名 TypeError），消息是
-//!   `The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received <inspect>`
-//!   （`<inspect>` 是 `util.inspect(path)`：选引号、转义控制字符、超过 128 个 UTF-16 码元时
-//!   截断加 `...`）。libuv 的 `EINVAL` 走不到，因此这里用 `nul_path_error` 复刻那一条。
-//!
-//! # 谁在调用
-//!
-//! - `runtime::host` 的默认 spawner 在没有传入 `options.wasm` 时用 [`load_quickjs_wasm`]
-//!   加载嵌入模块；失败文本随后由 `runtime::host` 的加载路径拼上 `Failed to load QuickJS: `
-//!   前缀。
-//! - `runtime::inline` 用 `with_inline_stack()` 把句柄切到 inline 档（不重新编译）。
-//! - `runtime::vm` 用 `engine()` / `module()` 这两个访问器成对取出 Engine 与 Module 去
-//!   实例化（Module 只能在使用它的 Engine 上实例化）。
-//! - 集成测试（`tests/sandbox.rs`、`tests/vm.rs` 等）直接用 [`load_quickjs_wasm`] 取嵌入模块。
-//!
-//! # 执行流程
-//!
-//! 1. [`load_quickjs_wasm`] 先做 NUL 路径校验：含 NUL 时直接返回 Node 的
-//!    `ERR_INVALID_ARG_VALUE` 文本，不建缓存槽位（因此既不占用也不污染缓存）。
-//! 2. 以 `Option<PathBuf>` 为键取得或创建 `OnceCell` 槽位（`None` 是嵌入模块的独立键）。
-//! 3. 首个调用者在槽位里执行 `compile`：`Some(path)` 用 `std::fs::read` 读取，`None` 用
-//!    `include_bytes!` 的嵌入字节；随后在两个 Engine 上各编译一份（inline 档由
-//!    `std::thread::scope` 子线程与 default 档并行编译）。
-//! 4. 成功后模块留在槽位里供后续调用复用；失败时按 `Arc` 身份摘槽，下一次调用重建槽位重试。
-//!
-//! 编译是**阻塞**操作：读取与 default 档编译在当前线程同步完成，inline 档在 scope 子线程
-//! 并行后 `join`，没有 `spawn_blocking`（见 `compile` 的注释）。`async` 只提供与 TS
-//! `Promise` 相同的调用形态，真正的读取与编译不会因为 `async` 就变成可让出的 I/O。
-//!
-//! # 注意事项
-//!
-//! - 缓存是进程级的：成功槽位没有删除路径，键（含非 UTF-8 路径的原始字节）与编译好的
-//!   `wasmtime::Module` 一直驻留到进程退出；只有失败槽位会被摘掉。本文件没有清理或失效 API。
-//! - 缓存锁是 `std::sync::Mutex`；`slot_for` / `evict` 在锁中毒时经 `expect` 直接 panic
-//!   （锁内只做 HashMap 查/删与克隆，没有会 panic 的代码）。
-//! - 两条路径各自持有独立槽位：`None`（嵌入模块）与任何真实路径互不共享，即使真实路径恰好
-//!   指向同一份字节。
-//!
-//! feature `wasm` 关闭时（骨架期的默认），本模块仍可编译：`CodemodeWasmModule` 是一个
-//! 不透明占位类型，[`load_quickjs_wasm`] 返回**不带** `Failed to load QuickJS: ` 前缀的
-//! `the wasm backend is disabled (enable the "wasm" feature)`；调用方（`runtime::host` 的
-//! 加载路径）拼上该前缀后，成为 `kind: "sandbox"` 的 `message`。这与 TS 在加载失败时的
-//! 可观察行为一致（一次 `kind:"sandbox"` 失败），且满足
-//! 「Rust 侧给出与 TS 等价的明确错误」的要求（ARCHITECTURE.md §8 第 22 条）。
+//! Prepares the embedded QuickJS Wasm or a caller-supplied source file on a background thread.
+//! The default and inline stack profiles use separate engines and native cache entries.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -89,86 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "wasm")]
 pub use wasmtime_impl::CodemodeWasmModule;
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+mod disk_cache;
 
 /// 编译好的 QuickJS 模块（TS: `WebAssembly.Module` 的不透明句柄）。
 #[cfg(feature = "wasm")]
-mod wasmtime_impl {
-    use std::sync::Arc;
-
-    use wasmtime::{Engine, Module};
-
-    /// 一个句柄用哪一档 wasm 栈预算（见 [`super::shared_engine`] 与 `inline_engine`）。
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum StackProfile {
-        /// worker 后端：复现 TS 的 Node worker 线程（默认 4 MB 原生栈）。
-        Default,
-        /// inline/remote 后端：复现 TS 把 VM 跑在调用线程上的情形（Node 主线程约 1 MB）。
-        Inline,
-    }
-
-    /// `CodemodeWasmModule = object`：编译好的模块，可跨线程共享（structured clone 的等价）。
-    ///
-    /// 内部持有两份 `wasmtime::Module`。wasmtime 的 `max_wasm_stack` 是 **Engine** 级设置，
-    /// 而 Module 只能在与它相同的 Engine 上实例化，所以两档栈预算各需要一份编译结果；两份都
-    /// 在 [`super::load_quickjs_wasm`] 里编译好（TS 的 `WebAssembly.compile` 也只发生在那
-    /// 一刻），执行期间不再编译——否则一次带 5 秒 deadline 的 remote 执行会在第一次用到
-    /// inline 档时被十几秒的编译拖成 timeout。
-    ///
-    /// # 不变量
-    ///
-    /// `default` 与 `inline` 由**同一份字节**编译（`super::compile` 只读一次文件），并分别
-    /// 属于 `shared_engine()` 与 `inline_engine()`。`engine()` 与 `module()` 通过 `profile`
-    /// 成对选择，调用方不能只取其中一个去实例化：`wasmtime::Module` 只能在编译它的
-    /// Engine 上使用。
-    #[derive(Clone)]
-    pub struct CodemodeWasmModule {
-        default: Arc<Module>,
-        inline: Arc<Module>,
-        profile: StackProfile,
-    }
-
-    impl CodemodeWasmModule {
-        /// 用两份编译结果建立句柄（[`super::compile`] 用）。
-        pub(super) fn new(default: Arc<Module>, inline: Arc<Module>) -> Self {
-            CodemodeWasmModule {
-                default,
-                inline,
-                profile: StackProfile::Default,
-            }
-        }
-
-        /// 同一个模块的 inline/remote 档（共享两份编译结果，只切换用哪一份）。
-        pub(crate) fn with_inline_stack(&self) -> Self {
-            CodemodeWasmModule {
-                default: Arc::clone(&self.default),
-                inline: Arc::clone(&self.inline),
-                profile: StackProfile::Inline,
-            }
-        }
-
-        /// 这一档用的 Engine（`Store`/`Linker` 必须用它，Module 也只能在它上面实例化）。
-        pub(crate) fn engine(&self) -> &'static Engine {
-            match self.profile {
-                StackProfile::Default => super::shared_engine(),
-                StackProfile::Inline => super::inline_engine(),
-            }
-        }
-
-        /// 这一档的 `wasmtime::Module`。
-        pub(crate) fn module(&self) -> Arc<Module> {
-            match self.profile {
-                StackProfile::Default => Arc::clone(&self.default),
-                StackProfile::Inline => Arc::clone(&self.inline),
-            }
-        }
-    }
-
-    impl std::fmt::Debug for CodemodeWasmModule {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("CodemodeWasmModule")
-        }
-    }
-}
+mod wasmtime_impl;
 
 /// feature `wasm` 关闭时的占位模块类型（不可构造，`load_quickjs_wasm` 永远失败）。
 #[cfg(not(feature = "wasm"))]
@@ -190,12 +35,12 @@ impl CodemodeWasmModule {
     ///
     /// 该类型在 feature 关闭时不可构造（`load_quickjs_wasm` 永远失败），所以这份实现只为让
     /// 无条件的 `runtime::inline` 通过编译；执行在启动 VM 之前就以 `sandbox` 错误结算。
-    pub(crate) fn with_inline_stack(&self) -> Self {
-        self.clone()
+    pub(crate) async fn with_inline_stack(&self) -> LoadResult {
+        Ok(self.clone())
     }
 }
 
-/// 嵌入的 `quickjs.wasm`（与 TS 侧 `quickjs-wasi@3.6.2` 的 `quickjs.wasm` 逐字节相同）。
+/// Embedded `quickjs.wasm` from the pinned `quickjs-wasi@3.6.2` release.
 #[cfg(feature = "wasm")]
 pub const QUICKJS_WASM_BYTES: &[u8] = include_bytes!("../js/quickjs.wasm");
 
@@ -231,22 +76,73 @@ impl fmt::Display for CodemodeWasmError {
 
 impl std::error::Error for CodemodeWasmError {}
 
-/// 按路径缓存“加载+编译”的结果：`Arc<OnceCell<Result<..>>>`。
-///
-/// 对应 TS 的 `Map<string, Promise<CodemodeWasmModule>>`。TS 在读取**之前**就把 Promise 放进
-/// Map，所以并发调用共享同一次读取与编译；这里同样在编译之前把槽位放进 Map。槽位里存
-/// `Result` 而不是只存成功值，是为了让并发调用者共享同一次失败（TS 里它们共享同一个被拒
-/// Promise）；失败后 [`evict`] 摘掉槽位，下一次调用重新建槽（TS 的 `modules.delete`）。
-///
-/// 键是 `Option<PathBuf>`（Linux 上即原始字节），不是 `to_string_lossy()`：两个只在非法字节上
-/// 不同的非 UTF-8 路径必须各自占一个槽位，否则第二个调用会拿到第一个路径编译出的模块。
-/// `None` 是嵌入模块自己的键：TS 里它是 `createRequire().resolve("quickjs-wasi/quickjs.wasm")`
-/// 得到的绝对路径，Rust 二进制没有该路径，因此不复用任何真实路径的槽位。
-///
-/// 用 `tokio::sync::OnceCell` 而不是 `std::sync::OnceLock`：`get_or_init` 是 async 的，与 TS
-/// 的 Promise 形态一一对应；`Arc` 包裹则让 [`evict`] 用指针相等区分“同一个槽位”与“同一 key
-/// 上重建的新槽位”。
-type Slot = Arc<tokio::sync::OnceCell<Result<CodemodeWasmModule, CodemodeWasmError>>>;
+type LoadResult = Result<CodemodeWasmModule, CodemodeWasmError>;
+type Slot = Arc<LoadSlot>;
+
+/// 槽位独立于等待者。取消最早的加载调用时，并发调用者仍共享已经开始的编译。
+struct LoadSlot {
+    started: OnceLock<()>,
+    source_stamp: OnceLock<SourceStamp>,
+    compiling: tokio::sync::watch::Sender<bool>,
+    result: tokio::sync::watch::Sender<Option<LoadResult>>,
+}
+
+impl Default for LoadSlot {
+    fn default() -> Self {
+        Self {
+            started: OnceLock::new(),
+            source_stamp: OnceLock::new(),
+            compiling: tokio::sync::watch::channel(false).0,
+            result: tokio::sync::watch::channel(None).0,
+        }
+    }
+}
+
+/// Detect replacements and in-place edits before reusing a path's in-memory module.
+#[derive(PartialEq, Eq)]
+struct SourceStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    file_id: (u64, u64, i64, i64),
+}
+
+impl SourceStamp {
+    fn from_metadata(metadata: std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(Self {
+            modified: metadata.modified()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            file_id: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+async fn current_slot(path: Option<&Path>) -> Slot {
+    let slot = slot_for(path);
+    let successful = slot.result.borrow().as_ref().is_some_and(Result::is_ok);
+    if let Some(path) = path.filter(|_| successful) {
+        let current = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::fs::metadata(path).await
+        } else {
+            std::fs::metadata(path)
+        };
+        let current = current.and_then(SourceStamp::from_metadata).ok();
+        if current.is_none() || current.as_ref() != slot.source_stamp.get() {
+            evict(Some(path), &slot);
+            return slot_for(Some(path));
+        }
+    }
+    slot
+}
 
 /// 进程级缓存表（对应 TS 的模块缓存 Map，见模块文档）。
 ///
@@ -279,14 +175,12 @@ fn evict(key: Option<&Path>, slot: &Slot) {
     }
 }
 
-/// `loadQuickJSWasm(path?)`：读取并编译 QuickJS 的 wasm，每个路径只做一次。
+/// `loadQuickJSWasm(path?)`：读取并编译 QuickJS 的 wasm，同一路径的未变更模块在进程内复用。
 ///
 /// `path == None` 时用嵌入的 `js/quickjs.wasm`（TS 的默认是已安装 `quickjs-wasi` 包里的文件）；
 /// `Some(path)` 时读该文件。失败的加载不缓存，下次调用重试。
 ///
-/// 是 `async` 只为对齐 TS 的 `Promise` 返回（编译本身在调用线程同步完成，两份 Engine 的编译
-/// 并行进行——见 `compile`；spec §8.2 第 8 条的“不重入 VM”约束同样满足：编译发生在任何 VM
-/// 线程创建之前）。
+/// Tokio 中的文件读取与编译由阻塞线程池运行。其他异步执行器使用后台线程。
 ///
 /// # 错误
 ///
@@ -299,81 +193,220 @@ fn evict(key: Option<&Path>, slot: &Slot) {
 ///
 /// 失败不写入缓存；并发调用者共享同一次失败，失败后槽位被摘掉，下一次调用重试。
 ///
-/// # 阻塞
-///
-/// 读取与 default 档编译在**调用方线程**同步执行，inline 档在 `std::thread::scope` 子线程
-/// 并行后 `join`；没有 `spawn_blocking`。在 tokio 运行时线程上 await 会占住该执行器线程
-/// （debug 构建的一次编译可能十几秒），需要响应性的场景应自行把它放到阻塞线程池。
 pub async fn load_quickjs_wasm(
     path: Option<&Path>,
+) -> Result<CodemodeWasmModule, CodemodeWasmError> {
+    warm_quickjs_wasm(path, None).await
+}
+
+/// Stages reported while warming the default QuickJS engine profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodemodeWasmLoadProgress {
+    /// The engine is checking the memory and native disk caches.
+    CheckingCache,
+    /// A compatible cached module was unavailable and Cranelift is compiling.
+    Compiling,
+    /// The default engine can instantiate QuickJS.
+    Ready,
+}
+
+/// Prepare the default QuickJS engine on a background thread and optionally report progress.
+///
+/// Concurrent callers share the underlying work. The callback runs in the caller's task.
+pub async fn warm_quickjs_wasm(
+    path: Option<&Path>,
+    on_progress: Option<&(dyn Fn(CodemodeWasmLoadProgress) + Send + Sync)>,
 ) -> Result<CodemodeWasmModule, CodemodeWasmError> {
     // Node 的 `fs` 在读文件之前就拒绝含 NUL 的路径（`validatePath` → `ERR_INVALID_ARG_VALUE`），
     // 所以这条错误不经过缓存，也不经过 libuv 的 EINVAL 分支。
     if let Some(message) = path.and_then(nul_path_error) {
         return Err(CodemodeWasmError::new(message));
     }
-    // 与 TS 相同：先取/建槽位，再让首个调用者完成读取与编译，并发调用者共享同一个槽位。
-    let slot = slot_for(path);
-    let outcome = slot
-        .get_or_init(|| async move { compile(path) })
-        .await
-        .clone();
-    if outcome.is_err() {
-        // TS 的 `.catch`：失败的 Promise 从 Map 里删掉，下一次调用重试。共享同一次失败的
-        // 并发调用者都会走到这里，`evict` 的 ptr_eq 保证只摘掉这一个槽位——成功路径从不
-        // 摘槽，所以一次失败的调用不会误删并发调用刚存下的成功模块。
-        evict(path, &slot);
+    let slot = current_slot(path).await;
+    let mut result = slot.result.subscribe();
+    let already_ready = result.borrow().is_some();
+    slot.started
+        .get_or_init(|| begin_load(path.map(Path::to_path_buf), Arc::clone(&slot)));
+    let wait_for_result = async {
+        let outcome = result
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|error| CodemodeWasmError::new(error.to_string()))?;
+        outcome.clone().expect("load result is ready")
+    };
+    let Some(progress) = on_progress else {
+        return wait_for_result.await;
+    };
+    progress(CodemodeWasmLoadProgress::CheckingCache);
+    let outcome = if already_ready {
+        wait_for_result.await
+    } else {
+        wait_with_progress(wait_for_result, slot.compiling.subscribe(), progress).await
+    };
+    if outcome.is_ok() {
+        progress(CodemodeWasmLoadProgress::Ready);
     }
     outcome
 }
 
-/// 同步加载+编译（[`load_quickjs_wasm`] 的实现体，测试与诊断可直接用；**不经过缓存**）。
-///
-/// 与 [`load_quickjs_wasm`] 做同样的 NUL 校验，但每次调用都重新读取并编译两份 Engine 的
-/// 结果：不读写全局缓存表，也不影响正在进行的并发加载。错误类型与 [`load_quickjs_wasm`]
-/// 相同；`None` 时同样使用嵌入字节。因为每次都会付出完整编译开销，不要在执行热路径上
-/// 用它代替缓存入口。
+async fn wait_with_progress(
+    wait_for_result: impl Future<Output = LoadResult>,
+    mut compiling: tokio::sync::watch::Receiver<bool>,
+    progress: &(dyn Fn(CodemodeWasmLoadProgress) + Send + Sync),
+) -> LoadResult {
+    tokio::pin!(wait_for_result);
+    let completed = tokio::select! {
+        () = async { let _ = compiling.wait_for(|compiling| *compiling).await; } => None,
+        outcome = &mut wait_for_result => Some(outcome)
+    };
+    if *compiling.borrow() {
+        progress(CodemodeWasmLoadProgress::Compiling);
+    }
+    match completed {
+        Some(outcome) => outcome,
+        None => wait_for_result.await,
+    }
+}
+
+fn begin_load(path: Option<PathBuf>, slot: Slot) {
+    let attempt = LoadAttempt {
+        path,
+        slot,
+        pending: true,
+    };
+    let load = move || attempt.run();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(load);
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("kiana-quickjs-compile".into())
+            .spawn(load);
+    }
+}
+
+struct LoadAttempt {
+    path: Option<PathBuf>,
+    slot: Slot,
+    pending: bool,
+}
+
+impl LoadAttempt {
+    fn run(mut self) {
+        let result = std::panic::catch_unwind(|| {
+            compile(
+                self.path.as_deref(),
+                true,
+                Some(&self.slot.source_stamp),
+                || {
+                    self.slot.compiling.send_replace(true);
+                },
+            )
+        })
+        .unwrap_or_else(|_| Err(CodemodeWasmError::new("QuickJS compilation panicked")));
+        self.complete(result);
+    }
+
+    fn complete(&mut self, result: LoadResult) {
+        self.pending = false;
+        if result.is_err() {
+            evict(self.path.as_deref(), &self.slot);
+        }
+        self.slot.result.send_replace(Some(result));
+    }
+}
+
+impl Drop for LoadAttempt {
+    fn drop(&mut self) {
+        // 关闭 Tokio 运行时可能会丢弃仍在等待阻塞线程的任务。
+        if self.pending {
+            self.complete(Err(CodemodeWasmError::new(
+                "QuickJS compilation did not start",
+            )));
+        }
+    }
+}
+
+/// Synchronously compile QuickJS from its Wasm source without reading or writing either cache.
 pub fn compile_quickjs_wasm(path: Option<&Path>) -> Result<CodemodeWasmModule, CodemodeWasmError> {
     if let Some(message) = path.and_then(nul_path_error) {
         return Err(CodemodeWasmError::new(message));
     }
-    compile(path)
+    compile(path, false, None, || {})
 }
 
-/// 无缓存的加载 + 编译：读取字节，再在两档 Engine 上各编译一份。
-///
-/// 调用方（[`load_quickjs_wasm`] / [`compile_quickjs_wasm`]）已完成 NUL 校验，这里不再检查。
-/// `Some(path)` 用 `std::fs::read` 同步读取（目录会在读取阶段报 `EISDIR`，见
-/// `describe_read_error`），`None` 直接用嵌入字节。
-///
-/// 两份编译并行：inline 档放进 `std::thread::scope` 的子线程，default 档在当前线程编译，
-/// 然后 `join`。两份都完成后才按 default → inline 的顺序检查结果，任一份失败则返回该错误
-/// （另一份的编译结果被丢弃）；因此失败调用也付出了完整的两份编译成本。
-///
-/// `cfg(test)` 下 `test_hooks::before_compile` 在读取之前记录路径并可注入延迟，用于验证
-/// 并发调用只编译一次；发布构建没有这个钩子。
 #[cfg(feature = "wasm")]
-fn compile(path: Option<&Path>) -> Result<CodemodeWasmModule, CodemodeWasmError> {
+fn compile(
+    path: Option<&Path>,
+    cache: bool,
+    source_stamp: Option<&OnceLock<SourceStamp>>,
+    on_compile: impl FnOnce(),
+) -> LoadResult {
     #[cfg(test)]
     test_hooks::before_compile(path);
-    let bytes: Vec<u8> = match path {
-        Some(path) => {
-            std::fs::read(path).map_err(|error| CodemodeWasmError::new(read_error(&error, path)))?
-        }
-        None => QUICKJS_WASM_BYTES.to_vec(),
+    let bytes: Arc<[u8]> = match path {
+        Some(path) => read_source(path, source_stamp)?.into(),
+        None => Arc::from(QUICKJS_WASM_BYTES),
     };
-    // 两档 Engine 各编译一份。并行编译：debug 构建里一次编译要十几秒，串行会让
-    // `load_quickjs_wasm` 的时间翻倍（TS 只做一次 V8 编译；这是 Rust 侧为两档
-    // `max_wasm_stack` 必须付的代价，但不能在**执行期间**付）。
-    let (default, inline) = std::thread::scope(|scope| {
-        let inline = scope.spawn(|| compile_bytes(inline_engine(), &bytes));
-        let default = compile_bytes(shared_engine(), &bytes);
-        (
-            default,
-            inline.join().expect("the inline compile thread panicked"),
-        )
-    });
-    Ok(CodemodeWasmModule::new(default?, inline?))
+    let default = prepare_profile(
+        wasmtime_impl::StackProfile::Default,
+        &bytes,
+        cache,
+        on_compile,
+    )?;
+    Ok(CodemodeWasmModule::new(bytes, default, cache))
+}
+
+#[cfg(feature = "wasm")]
+fn read_source(
+    path: &Path,
+    source_stamp: Option<&OnceLock<SourceStamp>>,
+) -> Result<Vec<u8>, CodemodeWasmError> {
+    use std::io::Read;
+
+    let to_error = |error| CodemodeWasmError::new(read_error(&error, path));
+    let mut file = std::fs::File::open(path).map_err(to_error)?;
+    let stamp = || file.metadata().and_then(SourceStamp::from_metadata).ok();
+    let before = stamp();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(to_error)?;
+    let after = file.metadata().and_then(SourceStamp::from_metadata).ok();
+    if let Some((slot, after)) = source_stamp.zip(after)
+        && before.as_ref() == Some(&after)
+    {
+        let _ = slot.set(after);
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "wasm")]
+fn prepare_profile(
+    profile: wasmtime_impl::StackProfile,
+    bytes: &[u8],
+    cache_enabled: bool,
+    on_compile: impl FnOnce(),
+) -> Result<Arc<wasmtime::Module>, CodemodeWasmError> {
+    let engine = profile.engine();
+    #[cfg(not(target_os = "linux"))]
+    let _ = cache_enabled;
+    #[cfg(target_os = "linux")]
+    if cache_enabled
+        && let Some(cache) = disk_cache::DiskCache::open(engine, profile.cache_name(), bytes)
+    {
+        if let Some(module) = cache.load(engine) {
+            return Ok(Arc::new(module));
+        }
+        if let Ok(_fill) = cache.lock() {
+            if let Some(module) = cache.load(engine) {
+                return Ok(Arc::new(module));
+            }
+            on_compile();
+            let module = compile_bytes(engine, bytes)?;
+            let _ = cache.publish(&module);
+            return Ok(module);
+        }
+    }
+    on_compile();
+    compile_bytes(engine, bytes)
 }
 
 /// 用指定 Engine 编译一份模块（`WebAssembly.compile(bytes)`）。
@@ -385,7 +418,7 @@ fn compile_bytes(
     engine: &wasmtime::Engine,
     bytes: &[u8],
 ) -> Result<Arc<wasmtime::Module>, CodemodeWasmError> {
-    wasmtime::Module::new(engine, bytes)
+    wasmtime::Module::from_binary(engine, bytes)
         .map(Arc::new)
         .map_err(|error| CodemodeWasmError::new(compile_error(&error)))
 }
@@ -396,7 +429,12 @@ fn compile_bytes(
 /// 与 TS 在加载失败时的可观察行为一致。`_path` 完全不被使用：NUL 校验已由两个公开入口
 /// （[`load_quickjs_wasm`] / [`compile_quickjs_wasm`]）完成。
 #[cfg(not(feature = "wasm"))]
-fn compile(_path: Option<&Path>) -> Result<CodemodeWasmModule, CodemodeWasmError> {
+fn compile(
+    _path: Option<&Path>,
+    _cache: bool,
+    _source_stamp: Option<&OnceLock<SourceStamp>>,
+    _on_compile: impl FnOnce(),
+) -> LoadResult {
     Err(CodemodeWasmError::new(
         "the wasm backend is disabled (enable the \"wasm\" feature)",
     ))
@@ -429,114 +467,11 @@ fn compile_error(error: &wasmtime::Error) -> String {
     collapsed
 }
 
-/// 含 NUL 字节的路径：Node 的 `fs` 在打开之前抛的 `ERR_INVALID_ARG_VALUE` 消息。
-///
-/// TS 的 `loadQuickJSWasm(path)` 把 `path` 直接交给 `readFile`，后者先过 `validatePath`
-/// （`internal/fs/utils`）：字符串含 `\u0000` 就抛
-/// `ERR_INVALID_ARG_VALUE('path', path, 'must be a string, Uint8Array, or URL without null bytes')`。
-/// 该错误的模板（`internal/errors`）是
-/// `` `The ${type} '${name}' ${reason}. Received ${inspected}` ``，其中 `inspected` 是
-/// `util.inspect(value)`，且 **超过 128 个 UTF-16 码元时截断成 128 个再加 `...`**。
-/// `errorMessage(error)` 取 `error.message`，所以 Rust 侧必须给出这一整行——libuv 的
-/// `EINVAL: invalid argument, open '…'` 是 Node 根本不会走到的分支。
-///
-/// `util.inspect` 的字符串规则（`internal/util/inspect` 的 `strEscape`）：
-/// - 引号选择：无 `'` → `'…'`；有 `'` 无 `"` → `"…"`；有 `'` 与 `"` 且无 `` ` `` 且无 `${`
-///   → `` `…` ``；否则用 `'…'` 并转义 `'`；
-/// - 转义：控制字符与 `0x7F..=0x9F` 按 `meta` 表（`\x00`…`\x1F` 里 `\b \t \n \f \r` 用短形式，
-///   其余 `\xNN` 大写十六进制）、`\` → `\\`、被选中的引号 → `\<quote>`；
-/// - 其余字符（含非 ASCII）原样输出。
-///
-/// Rust 的 `String` 装不下孤立代理项，因此含 NUL 的非 UTF-8 路径（Linux 上合法）无法完全
-/// 复刻 Node 的文本：这类路径按 `to_string_lossy` 呈现（记为 `ARCHITECTURE.md` §8 第 31 条
-/// 同一族的被迫偏差）。全部测试路径都是合法 UTF-8。
+/// Reject a path that the operating system cannot open before attempting to load it.
 fn nul_path_error(path: &Path) -> Option<String> {
-    // `OsStr` 的字节在 Unix 上是原始字节；含 NUL 就与 Node 一样报错。
-    let bytes = os_str_bytes(path.as_os_str());
-    if !bytes.contains(&0) {
-        return None;
-    }
-    let text = path.to_string_lossy();
-    Some(format!(
-        "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received {}",
-        node_inspect_string(&text)
-    ))
-}
-
-/// `OsStr` 的原始字节（Unix 直接借，其他平台退化为 `to_string_lossy` 的字节）。
-fn os_str_bytes(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        std::borrow::Cow::Borrowed(value.as_bytes())
-    }
-    #[cfg(not(unix))]
-    {
-        match value.to_str() {
-            Some(text) => std::borrow::Cow::Borrowed(text.as_bytes()),
-            None => std::borrow::Cow::Owned(value.to_string_lossy().into_owned().into_bytes()),
-        }
-    }
-}
-
-/// `ERR_INVALID_ARG_VALUE` 模板里的 `inspected`：`util.inspect(value)`，且长于 128 个
-/// **UTF-16 码元**时截断到 128 再加 `...`（`internal/errors` 的 `E('ERR_INVALID_ARG_VALUE')`）。
-///
-/// 只实现字符串分支：模板里的 `value` 在这里永远是 `path`（字符串）。
-fn node_inspect_string(text: &str) -> String {
-    const MAX: usize = 128;
-    // 先转义再截断？Node 的顺序是：先 `inspect(value)`，再对**结果**做长度检查与截断。
-    // 仓库内的黄金值可以区分两种顺序：tests/fixtures/nul_path_cases.json 的 boundary_63、
-    // boundary_64、long_ascii 三条只有“先转义再截断”才能匹配（转义后的长度是 132/134/406
-    // 个 UTF-16 码元，而原始路径更短）。
-    let inspected = node_str_escape(text);
-    let units: Vec<u16> = inspected.encode_utf16().collect();
-    if units.len() > MAX {
-        let head = String::from_utf16_lossy(&units[..MAX]);
-        return format!("{head}...");
-    }
-    inspected
-}
-
-/// `internal/util/inspect` 的 `strEscape`（无颜色）。
-///
-/// 引号选择的直接后果：被选中的引号字符只在选 `'` 时可能出现在文本里（有 `'` 才可能选
-/// `"` / `` ` ``，而选后两者时文本里必然没有该字符）。因此转义分支只需为 `'`（0x27）与
-/// 反斜杠单独处理，其余进入该分支的字符都是控制字符或 0x7F..=0x9F。
-fn node_str_escape(text: &str) -> String {
-    // 引号选择（见函数文档）。
-    let quote = if text.contains('\'') {
-        if !text.contains('"') {
-            '"'
-        } else if !text.contains('`') && !text.contains("${") {
-            '`'
-        } else {
-            '\''
-        }
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push(quote);
-    for ch in text.chars() {
-        let code = ch as u32;
-        if ch == quote || ch == '\\' || code < 0x20 || (0x7e < code && code < 0xa0) {
-            match code {
-                0x08 => out.push_str("\\b"),
-                0x09 => out.push_str("\\t"),
-                0x0a => out.push_str("\\n"),
-                0x0c => out.push_str("\\f"),
-                0x0d => out.push_str("\\r"),
-                0x27 => out.push_str("\\'"),
-                0x5c => out.push_str("\\\\"),
-                _ => out.push_str(&format!("\\x{code:02X}")),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push(quote);
-    out
+    path.as_os_str().as_encoded_bytes().contains(&0).then(|| {
+        format!("QuickJS Wasm path contains a NUL byte. Provide a path without NUL bytes. Received {path:?}.")
+    })
 }
 
 /// Node 的 `readFile` 错误消息：`CODE: <libuv 文案>, <syscall> '<path>'`。
@@ -641,7 +576,7 @@ fn describe_error_kind(kind: std::io::ErrorKind) -> (&'static str, &'static str,
 /// 实测（quickjs 0.17.0 的 `quickjs.wasm`，Node worker 默认 4 MB 栈）：
 /// - `JSON.stringify` 21000/22000 层成功、23000 层 trap；嵌套数组字面量 2600 层成功、
 ///   2800 层 trap。TS worker 实测同一组阈值。
-/// - wasmtime 要复现同一组阈值：给 `crate::runtime::vm::WASM_STACK_SIZE`（5.65 MB）后
+/// - wasmtime 要复现同一组阈值：给 `crate::runtime::vm::WASM_STACK_SIZE`（6.05 MB）后
 ///   Rust worker 后端的成功/崩溃边界与 TS 逐点对齐（见 `crates/kiana-codemode/tests/vm.rs`）。
 ///
 /// 因此这里给 `crate::runtime::vm::WASM_STACK_SIZE`，并且 **VM 跑在 `runtime::vm` 自己的
@@ -650,11 +585,6 @@ fn describe_error_kind(kind: std::io::ErrorKind) -> (&'static str, &'static str,
 /// `async_stack_size` 保持在 `max_wasm_stack` 之上（8 MiB），宿主函数仍有
 /// `async_stack_size - max_wasm_stack` 的余量。
 ///
-/// # 构造失败时的回退
-///
-/// 如果 `Engine::new` 拒绝了这份 `Config`，这里静默退回 `wasmtime::Engine::default()`：
-/// 加载本身不会报错，但 `max_wasm_stack` 回到 wasmtime 的默认值，深递归的成功/崩溃边界
-/// 不再与 TS 对齐。`OnceLock` 只初始化一次，一旦回退，之后所有调用都复用这个默认 Engine。
 #[cfg(feature = "wasm")]
 pub fn shared_engine() -> &'static wasmtime::Engine {
     static ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
@@ -662,7 +592,7 @@ pub fn shared_engine() -> &'static wasmtime::Engine {
         let mut config = wasmtime::Config::new();
         config.max_wasm_stack(crate::runtime::vm::WASM_STACK_SIZE);
         config.async_stack_size(8 * 1024 * 1024);
-        wasmtime::Engine::new(&config).unwrap_or_else(|_| wasmtime::Engine::default())
+        epoch_engine(config)
     })
 }
 
@@ -673,8 +603,6 @@ pub fn shared_engine() -> &'static wasmtime::Engine {
 /// `max_wasm_stack` 必须 ≤ `async_stack_size`（wasmtime 的校验），8 MiB 的 async 栈对
 /// 1.1 MB 的 wasm 预算绰绰有余。
 ///
-/// 与 [`shared_engine`] 一样，`Engine::new` 失败会静默退回 `Engine::default()`（不再复现
-/// TS 主线程的栈边界），且回退结果被 `OnceLock` 固定下来。
 #[cfg(feature = "wasm")]
 pub(crate) fn inline_engine() -> &'static wasmtime::Engine {
     static ENGINE: OnceLock<wasmtime::Engine> = OnceLock::new();
@@ -682,8 +610,22 @@ pub(crate) fn inline_engine() -> &'static wasmtime::Engine {
         let mut config = wasmtime::Config::new();
         config.max_wasm_stack(crate::runtime::vm::INLINE_WASM_STACK_SIZE);
         config.async_stack_size(8 * 1024 * 1024);
-        wasmtime::Engine::new(&config).unwrap_or_else(|_| wasmtime::Engine::default())
+        epoch_engine(config)
     })
+}
+
+#[cfg(feature = "wasm")]
+fn epoch_engine(mut config: wasmtime::Config) -> wasmtime::Engine {
+    config.epoch_interruption(true);
+    let engine = wasmtime::Engine::new(&config).expect("codemode Wasmtime engine");
+    let clock = engine.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            clock.increment_epoch();
+        }
+    });
+    engine
 }
 
 /// 嵌入模块的字节数（校验用：637405）。
@@ -695,8 +637,7 @@ pub const EMBEDDED_WASM_LEN: usize = 637_405;
 
 /// 嵌入模块的 SHA-256（小写十六进制，校验用）。
 ///
-/// 长度固定 64 个 ASCII 字符；`js/quickjs.wasm` 与 TS 侧的 `quickjs-wasi@3.6.2` 逐字节相同
-/// 时，这个摘要就是两边共用的指纹。
+/// The 64 lowercase hex digits identify the embedded module supplied by `quickjs-wasi@3.6.2`.
 pub const EMBEDDED_WASM_SHA256: &str =
     "d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9";
 
@@ -744,14 +685,9 @@ mod test_hooks {
     }
 }
 
-// 本文件的单元测试锁定四类契约：
-// 1. 嵌入的 quickjs.wasm 与固定指纹（637405 字节 + SHA-256）一致；
-// 2. 读取失败文本与 Node 的 `readFile` 逐字对齐；编译失败文本压成单行并保留 wasmtime 的
-//    根因（引擎措辞与 V8 的 `CompileError` 不同）。NUL 路径的黄金值来自
-//    tests/fixtures/nul_path_cases.json，由 Node 26 实测生成；
-// 3. 缓存语义对齐 Promise 缓存：并发成功只编译一次、并发失败共享同一次尝试、
-//    失败后重试，且迟到的失败不会摘掉并发调用刚存好的成功槽位；
-// 4. 非 UTF-8 路径按原始字节分槽（`to_string_lossy` 相同的两个路径不共享模块）。
+#[cfg(all(test, feature = "wasm"))]
+mod cache_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,13 +709,16 @@ mod tests {
     }
 
     #[cfg(feature = "wasm")]
-    #[test]
-    fn embedded_module_compiles() {
-        let module = compile(None).expect("embedded quickjs.wasm compiles");
-        // 两档栈预算各有一份编译结果；inline 档共享同一份句柄，不重新编译。
-        let inline = module.with_inline_stack();
+    #[tokio::test]
+    async fn embedded_module_compiles() {
+        let module = compile_quickjs_wasm(None).expect("embedded quickjs.wasm compiles");
+        let inline = module.with_inline_stack().await.unwrap();
         assert!(Arc::ptr_eq(&module.module(), &module.module()));
         assert!(!Arc::ptr_eq(&module.module(), &inline.module()));
+        assert!(Arc::ptr_eq(
+            &inline.module(),
+            &module.with_inline_stack().await.unwrap().module()
+        ));
     }
 
     #[cfg(feature = "wasm")]
@@ -885,7 +824,7 @@ mod tests {
             )
         );
 
-        // EACCES（root 会绕过权限位，跳过）。
+        // SAFETY: geteuid takes no arguments. Skip the EACCES case as root.
         if unsafe { libc::geteuid() } != 0 {
             let locked = dir.join("locked");
             std::fs::create_dir_all(&locked).unwrap();
@@ -903,15 +842,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // 含 NUL 的路径：Node 在 open 之前就抛 ERR_INVALID_ARG_VALUE，文案是
-    // `The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received <inspect>`。
-    // 黄金值由 Node 26 的 `fs.promises.readFile` 实测生成（fixture 见 tests/fixtures/nul_path_cases.json）。
     #[cfg(all(feature = "wasm", unix))]
     #[test]
-    fn nul_paths_report_the_node_validation_error() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
+    fn nul_paths_report_a_rust_path_validation_error() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/nul_path_cases.json"))
                 .expect("fixture parses");
@@ -919,14 +852,18 @@ mod tests {
         assert!(cases.len() >= 15);
         for case in cases {
             let name = case["name"].as_str().unwrap();
-            let path = Path::new(OsStr::from_bytes(case["path"].as_str().unwrap().as_bytes()));
-            let expected = case["message"].as_str().unwrap();
+            let path = Path::new(case["path"].as_str().unwrap());
             let error = compile_quickjs_wasm(Some(path)).expect_err(name);
-            assert_eq!(error.message, expected, "case {name}");
-
-            // `load_quickjs_wasm` 同样在读之前拒绝（不占缓存槽位）。
-            let error = poll_once(load_quickjs_wasm(Some(path))).expect_err(name);
-            assert_eq!(error.message, expected, "case {name} (cached path)");
+            assert!(
+                error
+                    .message
+                    .starts_with("QuickJS Wasm path contains a NUL byte."),
+                "case {name}: {error}"
+            );
+            assert!(!error.message.contains('\0'), "case {name}: {error}");
+            assert!(!error.message.contains('\n'), "case {name}: {error}");
+            let cached_error = poll_once(load_quickjs_wasm(Some(path))).expect_err(name);
+            assert_eq!(cached_error.message, error.message, "case {name}");
         }
     }
 
@@ -944,8 +881,6 @@ mod tests {
         }
     }
 
-    // 两个只在非法字节上不同的非 UTF-8 路径必须各占一个缓存槽位：`to_string_lossy` 会把它们
-    // 都渲染成 U+FFFD（TS 的 `Map<string, …>` 在 Node 里永远拿到可区分的字符串）。
     #[cfg(all(feature = "wasm", unix))]
     #[test]
     fn non_utf8_paths_get_distinct_cache_slots() {
@@ -966,135 +901,18 @@ mod tests {
         std::fs::write(&first, b"\0asm\x01\0\0\0").unwrap();
         std::fs::write(&second, b"\0asm\x01\0\0\0").unwrap();
 
-        let module = compile(None).expect("embedded quickjs.wasm compiles");
+        let module = compile_quickjs_wasm(None).expect("embedded quickjs.wasm compiles");
         let first_slot = slot_for(Some(&first));
-        let _ = first_slot.set(Ok(module));
+        first_slot.result.send_replace(Some(Ok(module)));
         let second_slot = slot_for(Some(&second));
         assert!(
             !Arc::ptr_eq(&first_slot, &second_slot),
             "distinct paths must not share a slot"
         );
-        assert!(second_slot.get().is_none());
+        assert!(second_slot.result.borrow().is_none());
 
         evict(Some(&first), &first_slot);
         evict(Some(&second), &second_slot);
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// 等到某路径的第 `want` 次 `compile()` 已经开始（钩子在 sleep 之前记录路径）。
-    #[cfg(feature = "wasm")]
-    async fn wait_until_compiling(path: &Path, want: usize) {
-        for _ in 0..2000 {
-            if test_hooks::count_for(path) >= want {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        panic!("compile did not start: {:?}", path);
-    }
-
-    // 并发调用同一路径只编译一次（TS 缓存的是 Promise，并发调用共享同一次读取+编译）；
-    // 失败时并发调用者共享同一次尝试，失败后槽位被摘掉，下一次调用重新编译。
-    //
-    // 重叠是**确定**制造的：先放一个调用者进去，等它进入 `compile()`（钩子里的 300 ms
-    // 延迟保证窗口很宽），再放其余调用者。用 barrier 会依赖任务调度时机。
-    #[cfg(feature = "wasm")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn cache_is_promise_equivalent_for_success_and_failure() {
-        use std::sync::atomic::Ordering;
-
-        let dir = std::env::temp_dir().join(format!("kiana-codemode-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        test_hooks::DELAY_MS.store(300, Ordering::SeqCst);
-
-        // --- 成功：4 个并发调用者只编译一次 ---
-        let path = dir.join("tiny.wasm");
-        // 合法的最小 module（8 字节头），编译很快；钩子的延迟制造并发重叠。
-        std::fs::write(&path, b"\0asm\x01\0\0\0").unwrap();
-
-        let first = {
-            let path = path.clone();
-            tokio::spawn(async move { load_quickjs_wasm(Some(&path)).await })
-        };
-        wait_until_compiling(&path, 1).await;
-        let mut tasks = vec![first];
-        for _ in 0..3 {
-            let path = path.clone();
-            tasks.push(tokio::spawn(
-                async move { load_quickjs_wasm(Some(&path)).await },
-            ));
-        }
-        for task in tasks {
-            assert!(task.await.expect("task").is_ok());
-        }
-        assert_eq!(
-            test_hooks::count_for(&path),
-            1,
-            "concurrent success shares one compile"
-        );
-
-        // 再调用一次：命中缓存，不再编译。
-        assert!(load_quickjs_wasm(Some(&path)).await.is_ok());
-        assert_eq!(test_hooks::count_for(&path), 1);
-
-        // --- 失败：并发调用者共享同一次尝试，且失败不缓存 ---
-        let missing = dir.join("missing-concurrent.wasm");
-        let first = {
-            let missing = missing.clone();
-            tokio::spawn(async move { load_quickjs_wasm(Some(&missing)).await })
-        };
-        wait_until_compiling(&missing, 1).await;
-        let mut tasks = vec![first];
-        for _ in 0..2 {
-            let missing = missing.clone();
-            tasks.push(tokio::spawn(async move {
-                load_quickjs_wasm(Some(&missing)).await
-            }));
-        }
-        for task in tasks {
-            let error = task.await.expect("task").expect_err("missing file");
-            assert_eq!(
-                error.message,
-                format!(
-                    "ENOENT: no such file or directory, open '{}'",
-                    missing.display()
-                )
-            );
-        }
-        assert_eq!(
-            test_hooks::count_for(&missing),
-            1,
-            "one attempt for three callers"
-        );
-
-        // 失败已从缓存摘除：下一次调用重新尝试（TS 的 `modules.delete`）。
-        assert!(load_quickjs_wasm(Some(&missing)).await.is_err());
-        assert_eq!(test_hooks::count_for(&missing), 2);
-
-        test_hooks::DELAY_MS.store(0, Ordering::SeqCst);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // 一次失败的调用不能删掉别的调用者已经存好的成功槽位（`evict` 的 ptr_eq 保护）。
-    #[cfg(feature = "wasm")]
-    #[test]
-    fn a_failed_cell_never_evicts_a_stored_success() {
-        let key = Path::new("/kiana-test/evict-race/quickjs.wasm");
-        let success = slot_for(Some(key));
-        let module = compile(None).expect("embedded quickjs.wasm compiles");
-        success.set(Ok(module)).expect("first init wins");
-
-        // 另一个（更早的、编译失败的）调用者拿着不同的槽位来摘槽。
-        let stale: Slot = Arc::new(tokio::sync::OnceCell::new());
-        evict(Some(key), &stale);
-        assert!(
-            slot_for(Some(key)).get().is_some(),
-            "a stale failure must not evict the stored success"
-        );
-
-        // 自己的槽位才会被摘掉。
-        evict(Some(key), &success);
-        assert!(slot_for(Some(key)).get().is_none());
-        assert!(success.get().is_some(), "existing holders keep the value");
     }
 }

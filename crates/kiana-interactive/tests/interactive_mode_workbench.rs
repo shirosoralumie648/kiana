@@ -12,13 +12,17 @@ use std::time::Duration;
 
 use kiana_config::settings::TuiMode;
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
+use kiana_session::subagent::{
+    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkId, WorkMode, WorkRecord,
+    WorkRecovery, WorkRequest, WorkResult, WorkStore,
+};
 use serde_json::{Value, json};
 
 static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -111,7 +115,7 @@ async fn slash_work_board_and_hotkeys_open_focus_and_close_workbench_overlay() {
             .create_work("first work objective", vec!["file:Cargo.toml".into()])
             .await
             .unwrap();
-        let _w2 = mode
+        let w2 = mode
             .session()
             .create_work("second work objective", vec![])
             .await
@@ -166,6 +170,19 @@ async fn slash_work_board_and_hotkeys_open_focus_and_close_workbench_overlay() {
             "expected Budget lens drawer:\n{budget_board}"
         );
         mode.test_close_workbench();
+
+        mode.test_dispatch_submit(&format!("/work focus {}", w2.work_id.0));
+        common::wait_until(|| mode.session().active_work() == Some(w2.work_id)).await;
+        assert_eq!(
+            format!("{:?}", mode.session().prompt_mode()),
+            "WorkMasterPm"
+        );
+        mode.test_dispatch_submit("/work clear");
+        common::wait_until(|| mode.session().active_work().is_none()).await;
+        assert_eq!(
+            format!("{:?}", mode.session().prompt_mode()),
+            "AgentPrecision"
+        );
     })
     .await;
 }
@@ -179,7 +196,8 @@ async fn readonly_workbench_blocks_focus_shortcut_mutation() {
             "workbench": { "enabled": true, "readonly": true }
         }))
         .await;
-        mode.session()
+        let header = mode
+            .session()
             .create_work("readonly check", vec![])
             .await
             .unwrap();
@@ -193,6 +211,81 @@ async fn readonly_workbench_blocks_focus_shortcut_mutation() {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(mode.session().active_work(), None);
+        let before = mode.chat_render_text();
+        mode.test_dispatch_submit(&format!("/work focus {}", header.work_id.0));
+        common::wait_until(|| {
+            mode.chat_render_text()
+                .strip_prefix(&before)
+                .is_some_and(|output| output.contains("focus change blocked"))
+        })
+        .await;
+        assert_eq!(mode.session().active_work(), None);
+    })
+    .await;
+}
+
+fn request(work_id: i64, prompt: &str) -> WorkRequest {
+    WorkRequest {
+        protocol: WORK_PROTOCOL_VERSION,
+        work_id: WorkId(work_id),
+        run_id: RunId::new(format!("run-{work_id}")),
+        plan_id: None,
+        profile: "general-purpose".to_string(),
+        prompt: prompt.to_string(),
+        mode: WorkMode::Task,
+        approval: WorkApproval::Headless,
+        recovery: WorkRecovery::Fail,
+        acceptance_policy: WorkAcceptancePolicy::ReportOnly,
+        acceptance_criteria: Vec::new(),
+        workdir: None,
+        isolation: None,
+        depth: 1,
+        max_turns: None,
+        token_budget: None,
+        timeout_seconds: None,
+        max_calls: None,
+        read_only: false,
+        resumable: false,
+        profile_hash: None,
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn strip_replays_latest_finished_run_from_the_ledger() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut mode = fixture_with_settings(json!({
+            "continuity": { "enabled": true },
+            "workbench": { "enabled": true }
+        }))
+        .await;
+        let session = mode.session();
+        let header = session.create_work("receipt", vec![]).await.unwrap();
+        let store = session.durable_work_store().unwrap();
+        let request = request(header.work_id.0, "receipt");
+        store
+            .begin_run(WorkRecord::new(
+                request.clone(),
+                session.session_id(),
+                None,
+                None,
+                1,
+            ))
+            .await
+            .unwrap();
+        store
+            .finish(
+                &session.session_id(),
+                &WorkResult::failure(&request, "failed", 1, 2),
+            )
+            .await
+            .unwrap();
+        session.set_active_work(Some(header.work_id));
+        mode.test_refresh_workbench().await;
+        let strip = mode.test_workbench_inline_lines(160).join("\n");
+        assert!(
+            strip.contains("Failed") && !strip.contains("No receipt"),
+            "{strip}"
+        );
     })
     .await;
 }

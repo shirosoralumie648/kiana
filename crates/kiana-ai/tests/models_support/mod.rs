@@ -235,7 +235,7 @@ impl Provider for TestProvider {
         let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
         calls.push(ProviderCall {
             model: model.clone(),
-            options: options.clone_for_test(),
+            options: options.duplicate(),
         });
         drop(calls);
         (self.stream_fn)(model, options)
@@ -249,45 +249,10 @@ impl Provider for TestProvider {
         let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
         calls.push(ProviderCall {
             model: model.clone(),
-            options: options.base.clone_for_test(),
+            options: options.base.duplicate(),
         });
         drop(calls);
         (self.stream_simple_fn)(model, options)
-    }
-}
-
-/// 测试用的 `StreamOptions::clone`：`StreamOptions` 本身未实现 `Clone`（types.rs 冻结）。
-trait CloneForTest {
-    fn clone_for_test(&self) -> StreamOptions;
-}
-
-impl CloneForTest for StreamOptions {
-    fn clone_for_test(&self) -> StreamOptions {
-        StreamOptions {
-            api_key: self.api_key.clone(),
-            env: self.env.clone(),
-            headers: self.headers.clone(),
-            identity: self.identity.clone(),
-            timeout_ms: self.timeout_ms,
-            max_retries: self.max_retries,
-            max_retry_delay_ms: self.max_retry_delay_ms,
-            temperature: self.temperature,
-            sampling_params: self.sampling_params.clone(),
-            max_tokens: self.max_tokens,
-            transport: self.transport,
-            cache_retention: self.cache_retention,
-            session_id: self.session_id.clone(),
-            websocket_connect_timeout_ms: self.websocket_connect_timeout_ms,
-            metadata: self.metadata.clone(),
-            extra: self.extra.clone(),
-            signal: self.signal.clone(),
-            on_payload: self.on_payload.clone(),
-            on_payload_async: self.on_payload_async.clone(),
-            on_response: self.on_response.clone(),
-            on_provider_stream_event: self.on_provider_stream_event.clone(),
-            fetch: self.fetch.clone(),
-            telemetry: self.telemetry.clone(),
-        }
     }
 }
 

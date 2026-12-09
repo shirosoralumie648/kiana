@@ -10,19 +10,6 @@
 //! 替换结果**不再参与替换**（非递归），且分支优先级为 `${X:-default}` > `${@:N[:L]}` >
 //! `$ARGUMENTS|$@|$N`。
 //!
-//! # 扫描方式
-//!
-//! [`substitute_args`] 反复查找 `$`：先把 `$` 之前的文本原样拷到输出，再让内部函数
-//! `match_dollar` 尝试匹配三种模式。
-//!
-//! - 命中：写入替换文本，并从模式末尾继续扫描。替换文本不会被重新扫描，所以参数值里的
-//!   `$1`、`${@:2}` 保持字面量。
-//! - 未命中：输出一个 `$`，从下一个字符继续。
-//!
-//! 这等价于 JS 的一次全局 `String.prototype.replace`。三个分支的触发前缀（`${`、
-//! `$ARGUMENTS`、`$@`、`$N`）互不重叠，任一位置至多一个分支可命中；按正则 alternation
-//! 的顺序排列是为了与 TS 逐字对照。
-//!
 //! # 占位符语义
 //!
 //! ```text
@@ -60,6 +47,16 @@ fn parse_digits(digits: &str) -> Option<u64> {
 /// 都按"未命中该模式"或"空串"处理，与 JS 正则不匹配时的行为对齐。
 pub fn substitute_args(content: &str, args: &[String]) -> String {
     let all_args = args.join(" ");
+    substitute_placeholders(content, |candidate| {
+        match_dollar(candidate, &all_args, args)
+    })
+}
+
+/// Scan only the original text so replacements containing `$` stay literal.
+pub(crate) fn substitute_placeholders<Replacement: AsRef<str>>(
+    content: &str,
+    mut match_placeholder: impl FnMut(&str) -> Option<(Replacement, usize)>,
+) -> String {
     let mut out = String::with_capacity(content.len());
     let mut rest = content;
 
@@ -67,8 +64,8 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
         out.push_str(&rest[..offset]);
         let candidate = &rest[offset..];
 
-        if let Some((replacement, consumed)) = match_dollar(candidate, &all_args, args) {
-            out.push_str(&replacement);
+        if let Some((replacement, consumed)) = match_placeholder(candidate) {
+            out.push_str(replacement.as_ref());
             rest = &candidate[consumed..];
         } else {
             // 当前位置的 `$` 不构成任何模式：原样输出并继续扫描后续字符。

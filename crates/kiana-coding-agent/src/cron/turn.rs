@@ -1,0 +1,302 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kiana_agent_core::budget::BudgetConfig;
+use kiana_config::models::runtime::ModelRuntime;
+use kiana_config::settings::{Settings, SettingsManager, SettingsManagerCreateOptions};
+use kiana_core::source_info::{PathMetadata, SourceOrigin, SourceScope};
+use kiana_resources::loader::{
+    DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceExtensionPath,
+    ResourceExtensionPaths,
+};
+use kiana_session::agent_session::{AgentSession, PromptOptions};
+use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+use kiana_session_core::session_manager::{FileEntry, SessionManager};
+
+use super::context::{read_context_entries, validate_context_sources};
+use super::runner::{CronTurnHost, CronTurnRequest};
+use super::security_fs::{validate_directory, validate_file};
+
+const TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TURNS: u64 = 8;
+const MAX_CONTEXT_BYTES: usize = 64 * 1024;
+const READ_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
+
+/// Creates a fresh, in-memory session for every unattended turn.
+pub struct CronSessionHost {
+    agent_dir: PathBuf,
+    model_runtime: ModelRuntime,
+    session_defaults: Settings,
+    sandbox_settings: serde_json::Value,
+}
+
+impl CronSessionHost {
+    /// Capture only model selection defaults, model services, and sandbox settings.
+    pub fn new(
+        agent_dir: PathBuf,
+        model_runtime: ModelRuntime,
+        defaults: &Settings,
+        sandbox_settings: serde_json::Value,
+    ) -> Self {
+        Self {
+            agent_dir,
+            model_runtime,
+            session_defaults: Settings {
+                default_provider: defaults.default_provider.clone(),
+                default_model: defaults.default_model.clone(),
+                default_thinking_level: defaults.default_thinking_level,
+                disable_all_hooks: Some(true),
+                ..Settings::default()
+            },
+            sandbox_settings,
+        }
+    }
+
+    async fn create_turn_session(&self, request: &CronTurnRequest) -> Result<CronSession, String> {
+        let workdir = request
+            .workdir
+            .to_str()
+            .filter(|_| request.workdir.is_absolute())
+            .ok_or("Cron turn requires an absolute UTF-8 workdir")?;
+        let agent_dir = self
+            .agent_dir
+            .to_str()
+            .ok_or("Cron agent directory must be UTF-8")?;
+        let settings = self.turn_settings();
+        let session_manager = SessionManager::in_memory(workdir, None, None)
+            .map_err(|error| format!("cannot create Cron session ledger: {error}"))?;
+        #[allow(clippy::arc_with_non_send_sync)]
+        let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+            cwd: workdir.to_owned(),
+            agent_dir: agent_dir.to_owned(),
+            settings_manager: Some(settings.clone()),
+            no_extensions: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            no_themes: true,
+            no_context_files: true,
+            ..Default::default()
+        }));
+        if !request.skills.is_empty() {
+            let skill_paths = read_skill_paths(&self.agent_dir, &request.skills)?;
+            loader
+                .extend_resources(ResourceExtensionPaths {
+                    skill_paths,
+                    ..Default::default()
+                })
+                .map_err(|error| format!("cannot load Cron skills: {error}"))?;
+        }
+        let model = request
+            .model
+            .as_deref()
+            .map(|name| self.resolve_model(name))
+            .transpose()?;
+        let result = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(workdir.to_owned()),
+            agent_dir: Some(agent_dir.to_owned()),
+            settings_manager: Some(settings),
+            session_manager: Some(session_manager),
+            resource_loader: Some(loader),
+            model_runtime: Some(self.model_runtime.clone()),
+            model,
+            no_tools: Some(NoTools::All),
+            tools: Some(READ_TOOLS.iter().map(|name| (*name).to_owned()).collect()),
+            budget_config: Some(
+                BudgetConfig::new()
+                    .with_max_turns(MAX_TURNS)
+                    .with_max_wall_clock(TURN_TIMEOUT),
+            ),
+            memory_enabled_override: Some(false),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| format!("cannot create isolated Cron session: {error}"))?;
+        Ok(CronSession(result.session))
+    }
+
+    fn resolve_model(&self, name: &str) -> Result<kiana_ai::types::Model, String> {
+        self.model_runtime
+            .get_available_snapshot()
+            .into_iter()
+            .find(|model| {
+                model.id == name
+                    || name
+                        .strip_prefix(&model.provider)
+                        .and_then(|suffix| suffix.strip_prefix('/'))
+                        == Some(model.id.as_str())
+            })
+            .ok_or_else(|| format!("unknown Cron model {name:?}"))
+    }
+
+    fn turn_settings(&self) -> SettingsManager {
+        let settings = SettingsManager::in_memory_with_options(
+            self.session_defaults.clone(),
+            SettingsManagerCreateOptions {
+                project_trusted: Some(false),
+            },
+        );
+        settings.set_cli_overrides(serde_json::json!({
+            "permissions": { "mode": "read-only" },
+            "sandbox": self.sandbox_settings,
+            "continuity": false,
+            "cacheWarming": "off",
+            "telemetry": { "enabled": false }
+        }));
+        settings
+    }
+}
+
+struct CronSession(AgentSession);
+
+impl Drop for CronSession {
+    fn drop(&mut self) {
+        self.0.dispose();
+    }
+}
+
+#[async_trait(?Send)]
+impl CronTurnHost for CronSessionHost {
+    async fn execute_cron_turn(&self, request: &CronTurnRequest) -> Result<(), String> {
+        execute_cron_turn(self, request).await
+    }
+}
+
+/// Execute an unattended turn in a new session with a bounded lifetime.
+pub async fn execute_cron_turn(
+    host: &CronSessionHost,
+    request: &CronTurnRequest,
+) -> Result<(), String> {
+    tokio::time::timeout(TURN_TIMEOUT, async {
+        let context = load_context(host.agent_dir.join("sessions"), &request.context_from).await?;
+        // Session boundary events need an engine even with an empty extension set.
+        let _extension_host = crate::app::extension_host::require_host()?;
+        let session = host.create_turn_session(request).await?;
+        for skill in &request.skills {
+            session
+                .0
+                .activate_skill(skill)
+                .map_err(|error| format!("cannot activate Cron skill {skill:?}: {error}"))?;
+        }
+        session
+            .0
+            .prompt(
+                render_prompt(request, &context),
+                PromptOptions {
+                    source: Some(kiana_ext_api::events::InputSource::Extension),
+                    expand_prompt_templates: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| format!("Cron turn failed: {error}"))
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Cron turn exceeded its {}s deadline",
+            TURN_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn load_context(root: PathBuf, sources: &[String]) -> Result<String, String> {
+    validate_context_sources(sources)?;
+    if sources.is_empty() {
+        return Ok(String::new());
+    }
+    let sources = sources.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut rendered = String::new();
+        for source in sources {
+            let entries = read_context_entries(&root, &source)?;
+            if rendered.len() < MAX_CONTEXT_BYTES {
+                render_entries(&entries, &mut rendered);
+            }
+        }
+        Ok(rendered)
+    })
+    .await
+    .map_err(|error| format!("cannot load Cron context: {error}"))?
+}
+
+fn render_entries(entries: &[FileEntry], rendered: &mut String) {
+    for entry in entries.iter().rev().take(50).rev() {
+        let Ok(value) = serde_json::to_value(entry) else {
+            continue;
+        };
+        rendered.push_str(&kiana_json::js_object::stringify(&value));
+        rendered.push('\n');
+        if rendered.len() > MAX_CONTEXT_BYTES {
+            let cut = rendered.floor_char_boundary(MAX_CONTEXT_BYTES);
+            rendered.truncate(cut);
+            rendered.push_str("\n[context truncated]\n");
+            return;
+        }
+    }
+}
+
+fn render_prompt(request: &CronTurnRequest, context: &str) -> String {
+    let mut prompt = request.prompt.clone();
+    for (tag, value) in [
+        ("cron-workdir", request.workdir.to_str().unwrap_or_default()),
+        ("cron-session-context", context),
+        (
+            "managed-script-output",
+            request.script_output.as_deref().unwrap_or_default(),
+        ),
+    ] {
+        if !value.trim().is_empty() {
+            super::runner::append_xml_data(&mut prompt, tag, value);
+        }
+    }
+    prompt
+}
+
+fn read_skill_paths(
+    agent_dir: &Path,
+    names: &[String],
+) -> Result<Vec<ResourceExtensionPath>, String> {
+    let root = agent_dir.join("skills");
+    let metadata = std::fs::symlink_metadata(&root)
+        .and_then(|metadata| validate_directory(&metadata))
+        .map_err(|error| format!("cannot read user Cron skills: {error}"));
+    metadata?;
+    names
+        .iter()
+        .map(|name| {
+            kiana_session_core::session_manager::assert_valid_session_id(name)
+                .map_err(|_| format!("invalid Cron skill name {name:?}"))?;
+            let dir = root.join(name);
+            let nested =
+                std::fs::symlink_metadata(&dir).and_then(|metadata| validate_directory(&metadata));
+            let path = match nested {
+                Ok(()) => dir.join("SKILL.md"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    root.join(format!("{name}.md"))
+                }
+                Err(error) => return Err(format!("cannot read Cron skill {name:?}: {error}")),
+            };
+            std::fs::symlink_metadata(&path)
+                .and_then(|metadata| validate_file(&metadata))
+                .map_err(|error| format!("cannot read Cron skill {name:?}: {error}"))?;
+            Ok(ResourceExtensionPath {
+                path: path
+                    .to_str()
+                    .ok_or("Cron skill path must be UTF-8")?
+                    .to_owned(),
+                metadata: PathMetadata {
+                    source: "user".to_owned(),
+                    scope: SourceScope::User,
+                    origin: SourceOrigin::TopLevel,
+                    base_dir: None,
+                    package_root: None,
+                },
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

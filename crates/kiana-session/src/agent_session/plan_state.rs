@@ -1,7 +1,7 @@
 //! 计划状态 v1 的线格式及会话条目折叠。
 
 use kiana_config::settings::PlanMode;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::SessionEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -144,7 +144,11 @@ pub(super) fn observe_entry(state: &mut SessionPlanState, custom_type: &str, dat
         PLAN_STATE_ENTRY => match decode_v1(data) {
             Ok(next) if next.revision >= state.revision => *state = next,
             Ok(_) => {}
-            Err(reason) => eprintln!("warning: {PLAN_STATE_ENTRY}: {reason}"),
+            Err(reason) => kiana_config::logging::log(
+                kiana_config::logging::LogLevel::Warn,
+                "kiana::plan_state",
+                &format!("{PLAN_STATE_ENTRY}: {reason}"),
+            ),
         },
         LEGACY_PLAN_ENTRY if state.revision == 0 => apply_legacy(state, data),
         _ => {}

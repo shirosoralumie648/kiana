@@ -7,7 +7,7 @@
 //!
 //! - `timeoutMs` 只覆盖拿到响应对象（响应头）之前，定时器在 fetch resolve 后 `clearTimeout`；
 //!   已开始的 SSE body 不会被它截断。未给出 `timeoutMs` 时用 SDK 默认的 600000ms。
-//! - 头等待超时 → `APIConnectionTimeoutError.message = "Request timed out."`。
+//! - 头等待超时保留超时诊断、端点及排查建议。
 //! - fetch 拒绝（`TypeError: fetch failed`）→ `APIConnectionError.message = "Connection error."`。
 //! - 响应没有 body（204/205、`new Response(null)`）→
 //!   `"Attempted to iterate over a response with no body"`。
@@ -281,7 +281,7 @@ async fn responses_keeps_streaming_after_timeout_ms_elapsed() {
 }
 
 #[tokio::test]
-async fn header_timeout_reports_the_sdk_timeout_message() {
+async fn header_timeout_reports_transport_diagnostics() {
     let delayed = Arc::new(DelayedHeadersClient {
         delay: Duration::from_millis(400),
         response: stop_completions_sse(),
@@ -301,7 +301,9 @@ async fn header_timeout_reports_the_sdk_timeout_message() {
     )
     .await;
     assert_eq!(message.stop_reason, StopReason::Error);
-    assert_eq!(message.error_message.as_deref(), Some("Request timed out."));
+    let error = message.error_message.unwrap();
+    assert!(error.contains("timed out"));
+    assert!(error.contains("https://api.openai.com"));
 
     let delayed = Arc::new(DelayedHeadersClient {
         delay: Duration::from_millis(400),
@@ -322,7 +324,9 @@ async fn header_timeout_reports_the_sdk_timeout_message() {
     )
     .await;
     assert_eq!(message.stop_reason, StopReason::Error);
-    assert_eq!(message.error_message.as_deref(), Some("Request timed out."));
+    let error = message.error_message.unwrap();
+    assert!(error.contains("timed out"));
+    assert!(error.contains("https://api.openai.com"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -342,7 +346,9 @@ async fn omitted_timeout_uses_the_sdk_default_of_ten_minutes() {
     )
     .await;
     assert_eq!(message.stop_reason, StopReason::Error);
-    assert_eq!(message.error_message.as_deref(), Some("Request timed out."));
+    let error = message.error_message.unwrap();
+    assert!(error.contains("timed out"));
+    assert!(error.contains("https://api.openai.com"));
 }
 
 #[tokio::test]

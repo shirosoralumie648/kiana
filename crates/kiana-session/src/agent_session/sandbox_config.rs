@@ -10,7 +10,7 @@ use kiana_config::settings::{
     DiagnosticKind, SandboxSettings, SettingsDiagnostic, deduplicate_diagnostics,
     parse_sandbox_value,
 };
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_sandbox::{
     ExecutionPolicy, RelayedChild, SandboxBackend as NativeBackend, SandboxCommand,
     SandboxDegradation, SandboxError, SandboxLaunchConfig, SandboxManager,
@@ -478,12 +478,12 @@ pub fn resolve_sandbox<'a>(
 
 pub(super) fn resolve_on_host(
     layers: &ConfigLayers,
-    permissions: Option<&kiana_permissions::PermissionEngine>,
+    permissions: Option<&kiana_policy::PermissionEngine>,
     cwd: &str,
     additional_roots: &[PathBuf],
     session_override: &SandboxSessionOverride,
 ) -> SandboxResolution {
-    let policy = permissions.map(kiana_permissions::PermissionEngine::policy);
+    let policy = permissions.map(kiana_policy::PermissionEngine::policy);
     let permission = policy
         .as_ref()
         .map_or(PermissionMode::Default, |policy| policy.mode);
@@ -1218,7 +1218,7 @@ fn diagnostic_order(diagnostic: &SettingsDiagnostic) -> (&str, &str, &str) {
 mod tests {
     use super::*;
     use crate::agent_session::setup::execution_context_for;
-    use kiana_permissions::{PermissionEngine, PermissionPolicy};
+    use kiana_policy::{PermissionEngine, PermissionPolicy};
 
     #[test]
     fn default_sessions_match_legacy_resolution() {

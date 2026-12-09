@@ -155,6 +155,8 @@ fn keeps_thinking_only_from_the_target_model_when_models_alternate() {
         make("moonshotai/Kimi-K3", "kimi 2", "c"),
         user("4"),
         make("zai-org/GLM-5.3", "glm 2", "d"),
+        user("5"),
+        make("moonshotai/Kimi-K3", "kimi 3", "e"),
         user("hi"),
     ];
 
@@ -167,19 +169,19 @@ fn keeps_thinking_only_from_the_target_model_when_models_alternate() {
         })
         .collect();
 
+    // ReasoningNormalizer strips thinking at and before the last foreign-model turn,
+    // retaining thinking only in the contiguous tail produced by the target model.
     assert_eq!(
         contents,
         vec![
-            vec![
-                ("thinking".to_string(), "kimi 1".to_string()),
-                ("text".to_string(), "a".to_string()),
-            ],
+            vec![("text".to_string(), "a".to_string())],
             vec![("text".to_string(), "b".to_string())],
-            vec![
-                ("thinking".to_string(), "kimi 2".to_string()),
-                ("text".to_string(), "c".to_string()),
-            ],
+            vec![("text".to_string(), "c".to_string())],
             vec![("text".to_string(), "d".to_string())],
+            vec![
+                ("thinking".to_string(), "kimi 3".to_string()),
+                ("text".to_string(), "e".to_string()),
+            ],
         ]
     );
 }

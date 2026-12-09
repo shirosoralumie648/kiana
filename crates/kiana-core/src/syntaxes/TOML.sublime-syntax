@@ -1,0 +1,70 @@
+%YAML 1.2
+---
+name: TOML
+file_extensions: [toml, Cargo.lock, Pipfile, poetry.lock, uv.lock]
+scope: source.toml
+variables:
+  key: '(?:[A-Za-z0-9_-]+|"[^"\n]*"|''[^''\n]*'')'
+contexts:
+  main:
+    - include: comment
+    - match: '^[ \t]*(\[\[?)([^\]\n]+)(\]\]?)'
+      captures:
+        1: punctuation.section.brackets.begin.toml
+        2: entity.name.section.toml
+        3: punctuation.section.brackets.end.toml
+    - include: assignment
+  comment:
+    - match: '#[^\n]*'
+      scope: comment.line.number-sign.toml
+  assignment:
+    - match: '({{key}}(?:[ \t]*\.[ \t]*{{key}})*)([ \t]*)(=)'
+      captures:
+        1: entity.other.attribute-name.toml
+        3: keyword.operator.assignment.toml
+      push:
+        - match: '(?=$)|(?=[,}])'
+          pop: true
+        - include: value
+  value:
+    - include: comment
+    - include: strings
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.toml
+    - match: '\b\d{4}-\d\d-\d\d(?:[Tt ]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-]\d\d:\d\d)?)?|\b\d\d:\d\d:\d\d(?:\.\d+)?'
+      scope: constant.other.datetime.toml
+    - match: '[+-]?\b(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?|inf|nan)\b'
+      scope: constant.numeric.toml
+    - match: '\['
+      scope: punctuation.section.brackets.begin.toml
+      push:
+        - match: '\]'
+          scope: punctuation.section.brackets.end.toml
+          pop: true
+        - include: value
+    - match: '\{'
+      scope: punctuation.section.braces.begin.toml
+      push:
+        - match: '\}'
+          scope: punctuation.section.braces.end.toml
+          pop: true
+        - include: assignment
+  strings:
+    - match: '"""'
+      scope: string.quoted.triple.toml
+      push:
+        - meta_scope: string.quoted.triple.toml
+        - match: '"""'
+          pop: true
+        - match: '\\.'
+          scope: constant.character.escape.toml
+    - match: "'''"
+      scope: string.quoted.triple.toml
+      push:
+        - meta_scope: string.quoted.triple.toml
+        - match: "'''"
+          pop: true
+    - match: '"(?:\\.|[^"\\\n])*"'
+      scope: string.quoted.double.toml
+    - match: "'[^'\\n]*'"
+      scope: string.quoted.single.toml

@@ -30,6 +30,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::result::sha256_hex;
+use crate::process_identity::{current_process_start_token, process_is_alive};
+
+mod ownership_claim;
+mod snapshot_index;
+pub use ownership_claim::claim_workspace_ownership;
+use snapshot_index::{baseline_snapshot_index, run_git_env};
 
 /// 直接声明的系统调用（不依赖 `libc` crate，避免改动 workspace 依赖与 `Cargo.lock`）。
 #[cfg(unix)]
@@ -62,6 +68,7 @@ mod sys {
 
 #[cfg(unix)]
 fn is_effective_root() -> bool {
+    // SAFETY: geteuid takes no arguments and has no caller preconditions.
     unsafe { sys::geteuid() == 0 }
 }
 
@@ -283,8 +290,10 @@ pub struct WorkspaceOwnership {
     /// 创建该工作区的进程 id；启动 sweep 用它跳过仍被其它进程使用的记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    /// 有改动的子代理工作区会被**保留**（供调用方审阅/合并）；`true` 时启动 sweep
-    /// 也跳过这条记录，不会在下一个进程里被当成遗留资源回收。
+    /// 创建或接管工作区的进程启动指纹。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_token: Option<String>,
+    /// 工作区被保留以供调用方审阅或合并；`true` 时启动 sweep 跳过这条记录。
     #[serde(default)]
     pub retained: bool,
 }
@@ -293,6 +302,11 @@ impl WorkspaceOwnership {
     /// ownership 记录路径。
     pub fn record_path(&self) -> PathBuf {
         ownership_record_path(&self.state_dir, &self.id)
+    }
+
+    pub(crate) fn owner_is_alive(&self) -> bool {
+        self.pid
+            .is_some_and(|pid| process_is_alive(pid, self.process_start_token.as_deref()))
     }
 }
 
@@ -334,6 +348,15 @@ impl IsolatedWorkspace {
             .unwrap_or(&self.ownership.workspace_root)
     }
 
+    pub(super) fn capture_baseline(
+        &self,
+        options: &IsolationOptions,
+    ) -> Result<WorkspaceBaseline, IsolationError> {
+        let root = std::fs::canonicalize(self.repo_root())?;
+        require_repository_root(&root)?;
+        capture_baseline_at_root(root, options)
+    }
+
     /// 清理工作区并删除 ownership 记录。
     ///
     /// 失败时记录保留（供下一次 sweep 重试）；`Shared` 永远是无操作。
@@ -346,7 +369,7 @@ impl IsolatedWorkspace {
         Ok(())
     }
 
-    /// 把工作区标记为“有改动、保留”：重写 ownership 记录，使启动 sweep 不再回收它。
+    /// 把工作区标记为保留：重写 ownership 记录，使启动 sweep 不再回收它。
     ///
     /// 调用方负责决定何时清理；[`IsolatedWorkspace::cleanup`] 仍然可以显式删除。
     pub fn retain(&self) -> Result<(), IsolationError> {
@@ -356,6 +379,7 @@ impl IsolatedWorkspace {
         // retain 若原样写回旧 pid，后续进程会看到一个可能已被复用的死 pid，记录
         // 既不会被 sweep 回收，也可能因该 pid 被别的进程复用而无法 adopt。
         ownership.pid = Some(std::process::id());
+        ownership.process_start_token = current_process_start_token();
         write_ownership_record(&ownership)
     }
 }
@@ -436,9 +460,9 @@ pub fn create_workspace(
         nested_repos: Vec::new(),
         created_at_ms: now_ms(),
         pid: Some(std::process::id()),
+        process_start_token: current_process_start_token(),
         retained: false,
     };
-
     // Shared 不产生任何需要清理的资源；不要为了它创建 `.kiana/subagents`。
     if mode == IsolationMode::Shared {
         return Ok(IsolatedWorkspace { ownership });
@@ -630,6 +654,22 @@ fn create_cow_clone(
 }
 
 #[cfg(target_os = "linux")]
+fn validate_overlay_paths(paths: [&Path; 3]) -> Result<(), IsolationError> {
+    for path in paths {
+        if path
+            .to_str()
+            .is_none_or(|text| text.contains([',', ':', '\0', '\n', '\r', '\\']))
+        {
+            return Err(IsolationError::unsupported(
+                IsolationMode::CowClone,
+                "path cannot be represented in overlay mount options",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn create_overlayfs(
     lower: &Path,
     state_dir: &Path,
@@ -649,6 +689,7 @@ fn create_overlayfs(
     let upper = base.join("upper");
     let work = base.join("work");
     let merged = base.join("merged");
+    validate_overlay_paths([lower, upper.as_path(), work.as_path()])?;
     let options = format!(
         "lowerdir={},upperdir={},workdir={}",
         lower.display(),
@@ -669,6 +710,7 @@ fn create_overlayfs(
     let cleanup_base = || {
         let _ = std::fs::remove_dir_all(&base);
     };
+    // SAFETY: source, target, fstype and data are live NUL-terminated buffers.
     let result = unsafe {
         sys::mount(
             source.as_ptr(),
@@ -755,7 +797,7 @@ fn clone_file(src: &Path, dst: &Path, metadata: &std::fs::Metadata) -> Result<()
     options.write(true).create(true).truncate(true);
     options.mode(metadata.permissions().mode());
     let destination = options.open(dst)?;
-    // FICLONE 定义在 <linux/fs.h>：_IOW(0x94, 9, int)，见上面的 sys 模块。
+    // SAFETY: FICLONE takes an integer source fd, and both files stay open.
     let result = unsafe { sys::ioctl(destination.as_raw_fd(), sys::FICLONE, source.as_raw_fd()) };
     if result != 0 {
         let error = io::Error::last_os_error();
@@ -866,7 +908,18 @@ pub struct WorkspaceDelta {
     pub untracked_patch: Vec<u8>,
     /// nested repo 改动。
     pub nested: Vec<NestedDelta>,
-    /// 改动文件列表（诊断用）。
+    /// 相对工作区仓库根的改动文件，包括 nested repo。
+    pub changed_files: Vec<String>,
+}
+
+/// File changes captured for one isolated run, relative to its starting snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDeltaSummary {
+    /// HEAD of the starting snapshot, if the repository had a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_head: Option<String>,
+    /// Changed paths relative to the repository root, including nested repositories.
     pub changed_files: Vec<String>,
 }
 
@@ -901,7 +954,14 @@ pub fn capture_baseline(
     options: &IsolationOptions,
 ) -> Result<WorkspaceBaseline, IsolationError> {
     let root = std::fs::canonicalize(root.as_ref())?;
-    let git_root = git_toplevel(&root)?;
+    let git_root = std::fs::canonicalize(git_toplevel(&root)?)?;
+    capture_baseline_at_root(git_root, options)
+}
+
+fn capture_baseline_at_root(
+    git_root: PathBuf,
+    options: &IsolationOptions,
+) -> Result<WorkspaceBaseline, IsolationError> {
     let repo = capture_repo_baseline(&git_root, options)?;
     let mut nested = Vec::new();
     for path in find_nested_repos(&git_root, &state_dir_for(&git_root, options)) {
@@ -1032,7 +1092,8 @@ pub fn capture_delta(
             actual: root,
         });
     }
-    let (tracked_patch, untracked_patch, changed_files) =
+    require_repository_root(&root)?;
+    let (tracked_patch, untracked_patch, mut changed_files) =
         capture_repo_delta(&root, &baseline.repo)?;
     let mut nested = Vec::new();
     let baseline_nested: BTreeSet<&str> = baseline
@@ -1050,7 +1111,20 @@ pub fn capture_delta(
                 path,
             });
         }
-        let (tracked_patch, untracked_patch, _) = capture_repo_delta(&path, &nested_baseline.repo)?;
+        if std::fs::canonicalize(&path)? != path {
+            return Err(IsolationError::DeltaUnsupported {
+                change: "redirected nested repository".to_string(),
+                path,
+            });
+        }
+        require_repository_root(&path)?;
+        let (tracked_patch, untracked_patch, nested_files) =
+            capture_repo_delta(&path, &nested_baseline.repo)?;
+        changed_files.extend(
+            nested_files
+                .iter()
+                .map(|file| format!("{}/{file}", nested_baseline.path)),
+        );
         nested.push(NestedDelta {
             path: nested_baseline.path.clone(),
             tracked_patch,
@@ -1071,6 +1145,8 @@ pub fn capture_delta(
             });
         }
     }
+    changed_files.sort_unstable();
+    changed_files.dedup();
     Ok(WorkspaceDelta {
         root,
         tracked_patch,
@@ -1082,130 +1158,6 @@ pub fn capture_delta(
 
 /// 仓库 delta：tracked patch、staged patch、变更文件列表。
 type RepoDelta = (Vec<u8>, Vec<u8>, Vec<String>);
-
-/// 构造 baseline 快照对应的 index（HEAD + staged + unstaged + untracked）。
-///
-/// 返回临时 index 文件路径，调用方把 `GIT_INDEX_FILE` 指向它，让 `git diff` /
-/// `git ls-files` 以「baseline 快照」而不是 HEAD/当前 index 为基准：
-/// - 父工作区在 baseline 时可能已经是脏的（cow-clone 拷贝的就是这份脏状态），
-///   用 HEAD 作基准会把父改动混进子代理的 delta，且无法应用到 baseline 快照；
-/// - baseline-untracked 文件被修改/删除/`git add` 成 tracked 时，diff 会正确
-///   表现为「修改/删除」，而不是「新建」或干脆漏掉。
-fn baseline_snapshot_index(
-    repo: &Path,
-    baseline: &RepoBaseline,
-) -> Result<PathBuf, IsolationError> {
-    let index = std::env::temp_dir().join(format!("kiana-index-{}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let envs = [("GIT_INDEX_FILE", index.as_os_str())];
-        if baseline.head.is_some() {
-            run_git_env(repo, &envs, &["read-tree", "HEAD"])?;
-        } else {
-            run_git_env(repo, &envs, &["read-tree", "--empty"])?;
-        }
-        for patch in [&baseline.staged_patch, &baseline.unstaged_patch] {
-            if patch.is_empty() {
-                continue;
-            }
-            let path = std::env::temp_dir().join(format!(
-                "kiana-baseline-patch-{}.patch",
-                uuid::Uuid::new_v4()
-            ));
-            std::fs::write(&path, patch)?;
-            let applied = run_git_env(
-                repo,
-                &envs,
-                &[
-                    "apply",
-                    "--cached",
-                    "--binary",
-                    "--whitespace=nowarn",
-                    &path_string(&path),
-                ],
-            );
-            let _ = std::fs::remove_file(&path);
-            applied?;
-        }
-        for file in &baseline.untracked {
-            let object = hash_object_stdin(repo, &file.bytes)?;
-            let mode = if file.mode & 0o170000 == 0o120000 {
-                "120000".to_string()
-            } else {
-                format!("{:o}", file.mode & 0o7777)
-            };
-            run_git_env(
-                repo,
-                &envs,
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &format!("{mode},{object},{}", file.path),
-                ],
-            )?;
-        }
-        Ok(())
-    })();
-    result.map(|()| index.clone()).inspect_err(|_| {
-        let _ = std::fs::remove_file(&index);
-    })
-}
-
-fn run_git_env(
-    root: &Path,
-    envs: &[(&str, &std::ffi::OsStr)],
-    args: &[&str],
-) -> Result<Vec<u8>, IsolationError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .envs(envs.iter().map(|(key, value)| (key, value)))
-        .args(args)
-        .output()
-        .map_err(|error| IsolationError::GitUnavailable {
-            message: error.to_string(),
-        })?;
-    if !output.status.success() {
-        return Err(IsolationError::GitCommand {
-            args: args.join(" "),
-            status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(output.stdout)
-}
-
-fn hash_object_stdin(repo: &Path, bytes: &[u8]) -> Result<String, IsolationError> {
-    use std::io::Write as _;
-
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["hash-object", "-w", "--stdin"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| IsolationError::GitUnavailable {
-            message: error.to_string(),
-        })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes)?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| IsolationError::GitUnavailable {
-            message: error.to_string(),
-        })?;
-    if !output.status.success() {
-        return Err(IsolationError::GitCommand {
-            args: "hash-object -w --stdin".to_string(),
-            status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
 
 fn capture_repo_delta(repo: &Path, baseline: &RepoBaseline) -> Result<RepoDelta, IsolationError> {
     let index = baseline_snapshot_index(repo, baseline)?;
@@ -1562,7 +1514,7 @@ pub struct SweepReport {
     pub failed: Vec<(PathBuf, String)>,
     /// 损坏记录被隔离后的路径（`<record>.corrupt[.N]`）。
     pub quarantined: Vec<PathBuf>,
-    /// 记录里的进程仍存活（另一个 kiana 进程正在使用该工作区），本次跳过的记录。
+    /// 活进程或并发所有权操作占用的记录，本次跳过。
     pub skipped_live: Vec<PathBuf>,
     /// 有改动的子代理工作区（已标记 `retained`）：保留给调用方审阅/合并，不自动回收。
     pub skipped_retained: Vec<PathBuf>,
@@ -1589,26 +1541,34 @@ pub fn sweep_ownership_records_with_keep(
 ) -> SweepReport {
     let state_dir = state_dir.as_ref();
     let mut report = SweepReport::default();
-    for (path, record) in scan_ownership_records(state_dir) {
-        report.records += 1;
-        match record {
+    let paths = ownership_record_paths(state_dir);
+    report.records = paths.len();
+    if paths.is_empty() {
+        return report;
+    }
+    let _lock = match ownership_claim::try_lock_ownership(state_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            report.skipped_live = paths;
+            return report;
+        }
+        Err(error) => {
+            report
+                .failed
+                .push((state_dir.join("ownership"), error.to_string()));
+            return report;
+        }
+    };
+    for path in paths {
+        match load_ownership_record(&path, state_dir) {
             Ok(ownership) => {
-                // 有改动的子代理工作区是调用方的产物（可能还没审阅/合并）：保留记录，
-                // 不自动回收（与参照实现“有改动就保留 worktree”一致）。
                 if ownership.retained {
                     report.skipped_retained.push(path);
                     continue;
                 }
-                // 另一个还活着的进程可能正在使用这个工作区（状态目录按仓库共享）：
-                // 替它删除会让运行中的子代理瞬间失去 cwd。记录保留到它退出后的下一次
-                // sweep。
-                //
-                // 同一进程也算“可能仍在使用”：`/new`、`/resume` 会在同一进程里创建
-                // 新会话，它的启动 sweep 看到的是另一个会话里仍在运行的子代理。
-                // 崩溃残留由下一次进程启动（pid 不同）回收。
-                if ownership.pid.is_some_and(|pid| {
-                    keep_pids.contains(&pid) || pid == std::process::id() || process_is_alive(pid)
-                }) {
+                if ownership.pid.is_some_and(|pid| keep_pids.contains(&pid))
+                    || ownership.owner_is_alive()
+                {
                     report.skipped_live.push(path);
                     continue;
                 }
@@ -1620,6 +1580,7 @@ pub fn sweep_ownership_records_with_keep(
                     Err(error) => report.failed.push((path, error.to_string())),
                 }
             }
+            Err(IsolationError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => match quarantine_record(&path) {
                 Ok(quarantined) => report.quarantined.push(quarantined),
                 Err(error) => report.failed.push((path, error.to_string())),
@@ -1640,12 +1601,9 @@ fn quarantine_record(path: &Path) -> Result<PathBuf, IsolationError> {
     Ok(candidate)
 }
 
-/// 扫描状态目录里的 ownership 记录（含路径，供 sweep 隔离损坏记录）。
-fn scan_ownership_records(
-    state_dir: &Path,
-) -> Vec<(PathBuf, Result<WorkspaceOwnership, IsolationError>)> {
+/// 扫描状态目录里的 ownership 记录路径。
+fn ownership_record_paths(state_dir: &Path) -> Vec<PathBuf> {
     let dir = state_dir.join("ownership");
-    let mut records = Vec::new();
     // 状态目录的自身与父级都必须是真实目录：默认布局是 `<cwd>/.kiana/subagents`，
     // 仓库可以提交 `.kiana`（或 `subagents`）符号链接，把扫描和清理引到另一个
     // 项目的状态目录。更高层（用户 home 等）可能合法地是链接，不检查。
@@ -1659,7 +1617,7 @@ fn scan_ownership_records(
                 .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         });
     if !real_state || !real_parent {
-        return records;
+        return Vec::new();
     }
     // 状态目录来自被克隆的仓库：仓库可以提交一个指向任意位置的 `ownership`
     // 符号链接。`read_dir` 会跟随链接，sweep 随后会把状态目录之外的 `.json`
@@ -1667,24 +1625,19 @@ fn scan_ownership_records(
     let real_directory = std::fs::symlink_metadata(&dir)
         .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
     if !real_directory {
-        return records;
+        return Vec::new();
     }
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(_) => return records,
+        Err(_) => return Vec::new(),
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
         .collect();
     paths.sort();
-    for path in paths {
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        records.push((path.clone(), load_ownership_record(&path, state_dir)));
-    }
-    records
+    paths
 }
 
 /// 列出状态目录里的 ownership 记录（供启动 sweep）。
@@ -1693,9 +1646,10 @@ fn scan_ownership_records(
 pub fn list_ownership_records(
     state_dir: impl AsRef<Path>,
 ) -> Vec<Result<WorkspaceOwnership, IsolationError>> {
-    scan_ownership_records(state_dir.as_ref())
+    let state_dir = state_dir.as_ref();
+    ownership_record_paths(state_dir)
         .into_iter()
-        .map(|(_, record)| record)
+        .map(|path| load_ownership_record(&path, state_dir))
         .collect()
 }
 
@@ -1937,27 +1891,6 @@ fn is_owned_branch_name(branch: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
 }
 
-/// 进程是否仍存活（`kill(pid, 0)` 只做存在性与权限检查，不发送信号）。
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    // `pid_t` 是 i32：直接 `as` 会让超出范围的 pid 回绕成负数，而 `kill(-1, 0)`
-    // 探测的是“所有可见进程”，会把死进程的工作区误判成仍在使用的。
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: 传 0 信号不会实际投递；全部参数都是标量。
-    let result = unsafe { libc::kill(pid, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    false
-}
-
 fn cleanup_ownership(ownership: &WorkspaceOwnership) -> Result<(), IsolationError> {
     // Shared 不产生需要清理的资源，也从不写记录；它没有可校验的目标。必须在
     // `validate_ownership_targets` 之前返回（该校验拒绝磁盘上的 Shared 记录）。
@@ -2083,6 +2016,7 @@ fn cleanup_overlay(ownership: &WorkspaceOwnership) -> Result<(), IsolationError>
                     message: "overlay path contains NUL".to_string(),
                 }
             })?;
+        // SAFETY: target is a live NUL-terminated path.
         unsafe {
             sys::umount2(target.as_ptr(), sys::MNT_DETACH);
         }
@@ -2254,29 +2188,6 @@ fn workspace_ownership_candidates(workspace: &Path) -> Vec<(PathBuf, String)> {
     candidates
 }
 
-/// 续跑占用已有隔离工作区时，把 ownership 记录的 pid 刷新为当前进程。
-///
-/// 记录的 pid 是启动 sweep 判断“记录是否仍被活进程使用”的依据：进程重启后
-/// resume 上次的隔离工作区时旧 pid 已经不存在，其它会话启动的 sweep 会把仍在
-/// 使用的工作区当成遗留资源回收。返回是否更新了记录；不是隔离布局或记录已
-/// 不存在时返回 `Ok(false)`。
-pub fn claim_workspace_ownership(workspace: &Path) -> Result<bool, IsolationError> {
-    let Some((state_dir, id)) = workspace_ownership_candidates(workspace)
-        .into_iter()
-        .find(|(state_dir, id)| ownership_record_path(state_dir, id).is_file())
-    else {
-        return Ok(false);
-    };
-    let path = ownership_record_path(&state_dir, &id);
-    let mut ownership = load_ownership_record(&path, &state_dir)?;
-    if ownership.pid == Some(std::process::id()) {
-        return Ok(false);
-    }
-    ownership.pid = Some(std::process::id());
-    write_ownership_record(&ownership)?;
-    Ok(true)
-}
-
 /// 接管一个已经存在的隔离工作区（resume 上次保留的工作区）。
 ///
 /// 只接受路径确实位于记录 `workspace_root` 之内的有效记录（worktree 后端的
@@ -2306,10 +2217,7 @@ pub fn adopt_workspace(workspace: &Path) -> Option<IsolatedWorkspace> {
     let ownership = load_ownership_record(&path, &state_dir).ok()?;
     // 另一个仍存活的进程正在使用这个工作区：接管它的记录会让它的 `Drop` 在删除
     // 工作区时与本运行冲突（或者本运行被它的清理删掉）。
-    if ownership
-        .pid
-        .is_some_and(|pid| pid != std::process::id() && process_is_alive(pid))
-    {
+    if ownership.pid != Some(std::process::id()) && ownership.owner_is_alive() {
         return None;
     }
     let root = std::fs::canonicalize(&ownership.workspace_root)
@@ -2413,6 +2321,17 @@ fn git_toplevel(root: &Path) -> Result<PathBuf, IsolationError> {
         });
     }
     Ok(PathBuf::from(text))
+}
+
+fn require_repository_root(root: &Path) -> Result<(), IsolationError> {
+    let actual = std::fs::canonicalize(git_toplevel(root)?)?;
+    if actual != root {
+        return Err(IsolationError::BaselineMismatch {
+            expected: root.to_path_buf(),
+            actual,
+        });
+    }
+    Ok(())
 }
 
 fn git_head(root: &Path) -> Result<Option<String>, IsolationError> {
@@ -2601,6 +2520,8 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod ownership_lifecycle;
+
     use super::*;
     use std::io::Write;
 
@@ -3196,6 +3117,7 @@ mod tests {
         );
 
         ownership.pid = Some(std::process::id());
+        ownership.process_start_token = current_process_start_token();
         write_ownership_record(&ownership).expect("rewrite");
         assert!(
             adopt_workspace(&ownership.workspace_root).is_some(),
@@ -3492,6 +3414,7 @@ mod tests {
         std::fs::write(nested.join("inner.txt"), b"inner changed\n").expect("write");
         let delta = capture_delta(&repo, &baseline, &IsolationOptions::default()).expect("delta");
         assert_eq!(delta.nested.len(), 1);
+        assert_eq!(delta.changed_files, ["nested/inner.txt"]);
         assert!(
             String::from_utf8_lossy(&delta.nested[0].tracked_patch).contains("inner.txt"),
             "inner.txt was untracked at baseline and modified afterwards"
@@ -3614,6 +3537,7 @@ mod tests {
             nested_repos: Vec::new(),
             created_at_ms: 0,
             pid: None,
+            process_start_token: None,
             retained: false,
         };
         write_ownership_record(&ownership).expect("write");
@@ -3649,6 +3573,7 @@ mod tests {
             nested_repos: Vec::new(),
             created_at_ms: 0,
             pid: None,
+            process_start_token: None,
             retained: false,
         }
     }
@@ -3895,34 +3820,6 @@ mod tests {
         assert!(!ownership.workspace_root.exists());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn sweep_skips_records_owned_by_a_live_process() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let state = temp.path().join("state");
-        let mut ownership = reflink_ownership(&state, "id-live");
-        // 用真实存活的子进程充当“另一个正在运行的 kiana 进程”。
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn live process");
-        ownership.pid = Some(child.id());
-        write_ownership_record(&ownership).expect("write");
-
-        let report = sweep_ownership_records(&state);
-        assert_eq!(report.records, 1, "{report:?}");
-        assert_eq!(report.skipped_live.len(), 1, "{report:?}");
-        assert_eq!(report.cleaned, 0, "{report:?}");
-        assert!(
-            ownership.workspace_root.exists(),
-            "another live process still owns the workspace"
-        );
-        assert!(ownership.record_path().exists());
-
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
     #[test]
     fn sweep_skips_records_owned_by_this_process() {
         // 同一进程里的新会话（/new、/resume）会跑 sweep；另一个会话仍在运行的子代理
@@ -3931,6 +3828,7 @@ mod tests {
         let state = temp.path().join("state");
         let mut ownership = reflink_ownership(&state, "id-self");
         ownership.pid = Some(std::process::id());
+        ownership.process_start_token = current_process_start_token();
         write_ownership_record(&ownership).expect("write");
 
         let report = sweep_ownership_records(&state);
@@ -4243,6 +4141,7 @@ mod tests {
             nested_repos: Vec::new(),
             created_at_ms: 0,
             pid: None,
+            process_start_token: None,
             retained: false,
         };
         write_ownership_record(&ownership).expect("write");
@@ -4358,6 +4257,21 @@ mod tests {
                 assert!(change.contains("deleted"), "{change}");
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod overlay_path_tests {
+    use super::*;
+    #[test]
+    fn rejects_option_delimiters_in_each_mount_path() {
+        for invalid in ["a,b", "a:b", "a\nb", "a\0b", "a\\b"] {
+            for index in 0..3 {
+                let mut paths = [Path::new("ok"); 3];
+                paths[index] = Path::new(invalid);
+                assert!(validate_overlay_paths(paths).is_err());
+            }
         }
     }
 }

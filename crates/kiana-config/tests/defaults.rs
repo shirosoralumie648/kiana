@@ -136,13 +136,13 @@ fn telemetry_env_fully_overrides_settings() {
 
 #[test]
 fn telemetry_accepts_truthy_env_flags_case_insensitively() {
-    for value in ["1", "true", "TRUE", "True", "yes", "YES", "Yes"] {
+    for value in ["1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON"] {
         assert!(
             is_install_telemetry_enabled_with_env(&manager_with_telemetry(false), Some(value)),
             "expected {value:?} to enable telemetry"
         );
     }
-    for value in ["", "0", "false", "FALSE", "no", "2", "on"] {
+    for value in ["", "0", "false", "FALSE", "no", "2", "off", "OFF"] {
         assert!(
             !is_install_telemetry_enabled_with_env(&manager_with_telemetry(true), Some(value)),
             "expected {value:?} to disable telemetry"

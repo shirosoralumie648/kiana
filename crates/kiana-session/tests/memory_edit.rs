@@ -8,6 +8,8 @@ use kiana_memory::{
     MemoryConfig, MemoryEntryDraft, MemoryError, MemoryScope::Project, MemoryService, MemoryStore,
     MemoryType, ScopePaths, WriteBatch, WriteSource, read_audit,
 };
+#[cfg(unix)]
+use kiana_memory::{MemoryEntry, now_millis};
 use kiana_session::memory_admin::{MemoryAdmin, MemoryAdminError};
 use kiana_session::memory_config::MemoryResolution;
 
@@ -104,10 +106,12 @@ mv "$1.tmp" "$1""#,
         .unwrap();
     assert_eq!(edited, original.replace(BODY, "updated body"));
 
+    let update_started_at = now_millis();
     let outcome = fixture
         .admin
         .replace_from_text(Project, ID, &edited)
         .unwrap();
+    let update_finished_at = now_millis();
     assert_eq!(
         format!(
             "Updated memory entry {} (revision {}, {} scope).",
@@ -120,10 +124,15 @@ mv "$1.tmp" "$1""#,
     let entry = fixture.admin.show(Project, ID).unwrap();
     assert_eq!(entry.revision, 2);
     assert_eq!(entry.body, "updated body");
-    assert_eq!(
-        fs::read(fixture.paths.entry_path(ID)).unwrap(),
-        edited.replacen("revision: 1", "revision: 2", 1).as_bytes()
-    );
+    let bytes = fs::read(fixture.paths.entry_path(ID)).unwrap();
+    let persisted = MemoryEntry::from_file_bytes(&bytes).unwrap();
+    let updated_at = persisted.updated_at_ms.unwrap();
+    assert!((update_started_at..=update_finished_at).contains(&updated_at));
+
+    let mut expected = MemoryEntry::from_file_bytes(edited.as_bytes()).unwrap();
+    expected.revision = 2;
+    expected.updated_at_ms = Some(updated_at);
+    assert_eq!(bytes, expected.to_file_bytes());
 }
 
 #[cfg(unix)]

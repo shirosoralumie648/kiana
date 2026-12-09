@@ -138,7 +138,7 @@ async fn replaces_text_and_returns_diff_and_patch() {
     assert!(patch.contains("+Hello, testing!"));
     assert_eq!(read(&file), "Hello, testing!");
     // 键顺序 diff/patch/firstChangedLine。
-    let serialized = serde_json::to_string(&result.details).expect("serialize");
+    let serialized = kiana_json::stringify(&result.details);
     assert!(serialized.starts_with("{\"diff\":"));
     assert!(serialized.contains(",\"patch\":"));
     assert!(serialized.contains(",\"firstChangedLine\":"));
@@ -930,11 +930,11 @@ fn prepare_arguments_folds_legacy_fields_and_stringified_edits() {
     });
     let prepared = prepare(&mut input).expect("new object");
     assert_eq!(
-        serde_json::to_string(&prepared).expect("serialize"),
+        kiana_json::stringify(&prepared),
         r#"{"path":"file.txt","edits":[{"oldText":"a","newText":"b"},{"oldText":"c","newText":"d"}],"extra":1}"#
     );
     assert_eq!(
-        serde_json::to_string(&input).expect("serialize"),
+        kiana_json::stringify(&input),
         r#"{"path":"file.txt","edits":[{"oldText":"a","newText":"b"}],"oldText":"c","newText":"d","extra":1}"#
     );
 }
@@ -948,14 +948,14 @@ fn prepare_arguments_wraps_a_single_edit_object_unchanged() {
     let mut input = json!({ "path": "f", "edits": { "newText": "b", "oldText": "a" } });
     assert!(prepare(&mut input).is_none());
     assert_eq!(
-        serde_json::to_string(&input["edits"]).expect("serialize"),
+        kiana_json::stringify(&input["edits"]),
         "[{\"newText\":\"b\",\"oldText\":\"a\"}]"
     );
 
     let mut input = json!({ "path": "f", "edits": { "oldText": "a", "newText": "b", "x": 1 } });
     assert!(prepare(&mut input).is_none());
     assert_eq!(
-        serde_json::to_string(&input["edits"]).expect("serialize"),
+        kiana_json::stringify(&input["edits"]),
         "[{\"oldText\":\"a\",\"newText\":\"b\",\"x\":1}]"
     );
 
@@ -966,7 +966,7 @@ fn prepare_arguments_wraps_a_single_edit_object_unchanged() {
     });
     assert!(prepare(&mut input).is_none());
     assert_eq!(
-        serde_json::to_string(&input["edits"]).expect("serialize"),
+        kiana_json::stringify(&input["edits"]),
         "[{\"newText\":\"b\",\"oldText\":\"a\",\"x\":1}]"
     );
 }
@@ -1195,6 +1195,7 @@ fn definition_and_contribution_agree() {
         Some(contribution.snippet)
     );
     assert_eq!(definition.prompt_guidelines.as_ref().map(Vec::len), Some(4));
+    #[cfg(feature = "tui")]
     assert_eq!(
         definition.render_shell,
         Some(kiana_ext_api::tool_types::RenderShell::SelfRender)

@@ -27,11 +27,11 @@
 //! 4. 制表符替换成 3 个空格，再用 [`Lexer`] 解析；token 树按“制表符归一化后的变换文本”
 //!    缓存，最后调用 `trim_partial_closing_fences` 修掉流式输出中未闭合的末尾围栏。
 //! 5. 逐个 token 调 `render_token` 生成逻辑行；块级 token 根据下一个 token 的类型决定是否补空行。
-//! 6. 非图片行按内容宽度换行（[`wrap_text_with_ansi`]）；[`is_image_line`] 为真的行原样保留。
+//! 6. 非图片行按内容宽度换行（[`crate::text::wrap_text_with_ansi`]）；[`is_image_line`] 为真的行原样保留。
 //! 7. 非图片行加左右 padding、可选背景色并补足到 `width`，再在上下各补 `padding_y` 个空行。
 //!
 //! # 行内样式前缀（style prefix）
-//! 主题函数是任意 `(text) -> String`；典型实现（`kiana-theme` 的 chalk 包装）在文本前后各加
+//! 主题函数是任意 `(text) -> String`；典型实现（[`crate::theme`] 的 chalk 包装）在文本前后各加
 //! 一段 ANSI，结尾是样式 reset。渲染器在每个带样式的内联片段之后追加 `style_prefix`
 //! （默认文本样式的开头 ANSI），让片段之后的普通文本仍处于外层样式中；`render_inline_tokens`
 //! 返回前会把末尾多余的 `style_prefix` 循环裁掉，防止它泄漏到行尾 padding 或表格边框。
@@ -61,10 +61,9 @@ use crate::latex::{RenderLatexOptions, render_latex};
 use crate::markdown::latex_ext::trim_partial_closing_fences;
 use crate::markdown::{Lexer, Token};
 use crate::sanitizer::{SanitizeOptions, is_safe_markdown_hyperlink, sanitize};
+use crate::selection_metadata::{capturing, mark_decoration_line, mark_no_select, pad_text_line};
 use crate::terminal_image::{get_capabilities, hyperlink, is_image_line};
-use crate::text::{
-    apply_background_to_line, flatten_lines, trim_js, visible_width, wrap_text_with_ansi,
-};
+use crate::text::{apply_background_to_line, flatten_lines, trim_js, wrap_selectable_text};
 use crate::tui::Component;
 
 /// 主题里的样式函数（`(text: string) => string`）。
@@ -235,6 +234,7 @@ pub struct Markdown {
     cached_text: Option<String>,
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
+    cached_with_selection_metadata: bool,
     cached_tokens: Option<Rc<TokenCache>>,
 }
 
@@ -264,6 +264,7 @@ impl Markdown {
             cached_text: None,
             cached_width: None,
             cached_lines: None,
+            cached_with_selection_metadata: false,
             cached_tokens: None,
         };
         markdown.default_style_prefix = markdown.compute_default_style_prefix();
@@ -540,7 +541,11 @@ impl Markdown {
                 };
                 let heading_text = self.render_inline_tokens(tokens, Some(&heading_style_context));
                 let styled_heading = if heading_level >= 3 {
-                    format!("{}{}", heading_style_fn(&heading_prefix), heading_text)
+                    format!(
+                        "{}{}",
+                        mark_no_select(heading_style_fn(&heading_prefix)),
+                        heading_text
+                    )
                 } else {
                     heading_text
                 };
@@ -580,28 +585,7 @@ impl Markdown {
                 }
             }
             Token::Code { text, lang, .. } => {
-                // 围栏行本身不加缩进；正文每行统一加 indent（默认两个空格）。
-                // 有高亮器时其返回行被视为成品行，否则逐行套 `code_block` 样式。
-                let indent = self
-                    .theme
-                    .code_block_indent
-                    .clone()
-                    .unwrap_or_else(|| "  ".to_string());
-                lines.push((self.theme.code_block_border)(&format!(
-                    "```{}",
-                    lang.as_deref().unwrap_or("")
-                )));
-                if let Some(highlight) = &self.theme.highlight_code {
-                    let highlighted = highlight(text, lang.as_deref());
-                    for line in highlighted {
-                        lines.push(format!("{indent}{line}"));
-                    }
-                } else {
-                    for code_line in text.split('\n') {
-                        lines.push(format!("{indent}{}", (self.theme.code_block)(code_line)));
-                    }
-                }
-                lines.push((self.theme.code_block_border)("```"));
+                lines.extend(self.render_code_block(text, lang.as_deref()));
                 if followed_by_block {
                     // 代码块后补空行（下一个 token 是 space 时不补）
                     lines.push(String::new());
@@ -668,10 +652,11 @@ impl Markdown {
                     for quote_line in &rendered_quote_lines {
                         // 整行先套引用样式再换行；每个换行片段都要补回 "│ " 边框。
                         let styled_line = apply_quote_style(quote_line);
-                        for wrapped_line in wrap_text_with_ansi(&styled_line, quote_content_width) {
+                        for wrapped_line in wrap_selectable_text(&styled_line, quote_content_width)
+                        {
                             lines.push(format!(
                                 "{}{}",
-                                (self.theme.quote_border)("│ "),
+                                mark_no_select((self.theme.quote_border)("│ ")),
                                 wrapped_line
                             ));
                         }
@@ -683,7 +668,9 @@ impl Markdown {
             }
             Token::Hr { .. } => {
                 // 分隔线长度取 width 与 80 的较小值。
-                lines.push((self.theme.hr)(&"─".repeat(width.min(80))));
+                lines.push(mark_decoration_line((self.theme.hr)(
+                    &"─".repeat(width.min(80)),
+                )));
                 if followed_by_block {
                     lines.push(String::new());
                 }
@@ -715,13 +702,16 @@ impl Component for Markdown {
     /// 变换后的文本 trim 为空时返回空 `Vec`（不产生 padding 行）。
     fn render(&mut self, width: usize) -> Vec<String> {
         // 缓存命中：上次渲染保存的原始文本与宽度都与本次相同。
+        let with_selection_metadata = capturing();
         if let (Some(lines), Some(text), Some(cached_width)) =
             (&self.cached_lines, &self.cached_text, self.cached_width)
             && text == &self.text
             && cached_width == width
+            && self.cached_with_selection_metadata == with_selection_metadata
         {
             return lines.clone();
         }
+        self.cached_with_selection_metadata = with_selection_metadata;
 
         // 内容可用宽度（扣除左右 padding）
         let content_width = width
@@ -790,15 +780,12 @@ impl Component for Markdown {
                 // 图片协议序列不能按可见文本切分，整行原样保留。
                 wrapped_lines.push(line.clone());
             } else {
-                wrapped_lines.extend(wrap_text_with_ansi(line, content_width));
+                wrapped_lines.extend(wrap_selectable_text(line, content_width));
             }
         }
 
-        // 加边距与背景：两条互斥路径，最终每个非图片行的可见宽度都补到 width；
-        // 图片行由本循环的 is_image_line 分支原样推入，不加边距/背景。
-        // 有背景色时交给 apply_background_to_line（先补空格再整行着色）；
-        // 否则手动补右侧空格。
-        let left_margin = " ".repeat(self.padding_x);
+        // 非图片行补齐边距，再按默认样式着色。
+        let left_margin = mark_no_select(" ".repeat(self.padding_x));
         let bg_fn = self
             .default_text_style
             .as_ref()
@@ -809,7 +796,7 @@ impl Component for Markdown {
                 content_lines.push(line.clone());
                 continue;
             }
-            let line_with_margins = format!("{left_margin}{line}{left_margin}");
+            let line_with_margins = pad_text_line(line, &left_margin, self.padding_x, width);
             if let Some(background) = &bg_fn {
                 content_lines.push(apply_background_to_line(
                     &line_with_margins,
@@ -817,16 +804,12 @@ impl Component for Markdown {
                     &**background,
                 ));
             } else {
-                let visible_len = visible_width(&line_with_margins);
-                content_lines.push(format!(
-                    "{line_with_margins}{}",
-                    " ".repeat(width.saturating_sub(visible_len))
-                ));
+                content_lines.push(line_with_margins);
             }
         }
 
         // 上下 padding（空行）：每行是 width 个空格；有背景色时同样整行着色。
-        let empty_line = " ".repeat(width);
+        let empty_line = mark_decoration_line(" ".repeat(width));
         let mut empty_lines: Vec<String> = Vec::new();
         for _ in 0..self.padding_y {
             empty_lines.push(match &bg_fn {

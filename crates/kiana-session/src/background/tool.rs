@@ -1,7 +1,7 @@
 //! `bash` 工具的 `background=true` 适配层。
 //!
 //! 工具层（`kiana-tools`）不能依赖 `AgentSession`，而 `background` 需要会话级的
-//! [`BackgroundTaskManager`](super::BackgroundTaskManager)。本模块在会话注册内建工具时
+//! [`BackgroundTaskManager`]。本模块在会话注册内建工具时
 //! 包一层 [`AgentToolExecute`]：
 //!
 //! - `background` 不是 `true`：原样调用底层 bash 工具，行为完全不变；
@@ -36,9 +36,7 @@ pub fn wrap_bash_background(
     parent_session_id: String,
 ) -> AgentTool {
     let inner = Arc::clone(&tool.execute);
-    // 只有 continuity 开启时才把 `background` 加进工具声明：基础 bash schema 必须与 TS
-    // 黄金 fixture 逐字节一致（`kiana-tools/tests/tool_definitions_golden.rs`），后台
-    // 能力是会话层的可选扩展。
+    // 只在会话拥有后台任务管理器时声明 `background`，让工具 schema 反映可用能力。
     let parameters = if manager.is_some() {
         with_background_parameter(tool.parameters.clone())
     } else {
@@ -137,7 +135,7 @@ impl AgentToolExecute for BashBackgroundExecute {
             let cwd_override = kiana_extensions::current_cwd_override();
             // 父 turn 结束不取消后台任务：原工具调用的 signal 不能当作任务生命周期；
             // 后台任务只由显式 `cancel_background_task` 取消。
-            let _ = signal;
+            let worker = super::worker::WorkerTools::current();
             let handle = manager
                 .start(spec, move |context| async move {
                     let work =
@@ -148,11 +146,8 @@ impl AgentToolExecute for BashBackgroundExecute {
                     }
                 })
                 .await
-                .map_err(|error| AgentToolError {
-                    message: format!("cannot start background task: {error}"),
-                    name: None,
-                    stack: None,
-                })?;
+                .map_err(super::worker::launch_error)?;
+            super::worker::track(worker, manager, &handle).await;
             let output_path = handle.output_path.to_string_lossy().into_owned();
             Ok(AgentToolResult {
                 content: vec![kiana_ai::types::UserContentBlock::Text(

@@ -245,6 +245,19 @@ impl FileMutationQueue {
         Ok(self.run(key, previous, tail, function).await)
     }
 
+    /// Serialize mutations by a key already canonicalized by its filesystem backend.
+    pub(crate) async fn with_key<F, Fut, T>(&self, key: PathBuf, function: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let (key, previous, tail) = {
+            let _registration = self.registration.lock().await;
+            self.enqueue_key(key)
+        };
+        self.run(key, previous, tail, function).await
+    }
+
     /// [`Self::with`] 的别名（保留给既有的 `edit`/`write` 调用点，语义完全相同）。
     ///
     /// TS: `withFileMutationQueue`。

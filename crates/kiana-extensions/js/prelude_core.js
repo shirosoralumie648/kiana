@@ -22,11 +22,17 @@
   // __kiana promise protocol (design §2.3)
   // ---------------------------------------------------------------------
 
+  let seq = 0;
+  const waiters = new Map();
+  const addWaiter = waiters.set.bind(waiters);
+  const getWaiter = waiters.get.bind(waiters);
+  const deleteWaiter = waiters.delete.bind(waiters);
+  const waiterCount = Object.getOwnPropertyDescriptor(Map.prototype, "size").get.bind(waiters);
   const kiana = {
-    // Monotonic promise id; the Rust side receives it through hostStart.
-    seq: 0,
-    // id -> { resolve, reject }; Rust settles promises through settle().
-    waiters: new Map(),
+    // Rust receives the monotonic id through hostStart.
+    get seq() { return seq; },
+    waiters: Object.freeze({ get size() { return waiterCount(); } }),
+    get ExitSignal() { return globalThis.ExitSignal; },
     // Injected by Rust (`__kiana_host.hostStart`).
     hostStart: host.hostStart,
 
@@ -36,14 +42,14 @@
     // out of `__kiana.promise`, exactly as in the frozen protocol snippet; inside an
     // `async` function the throw still becomes a rejection at the call site.
     promise(kind, payload) {
-      const id = ++this.seq;
-      const promise = new Promise((resolve, reject) => this.waiters.set(id, { resolve, reject }));
+      const id = ++seq;
+      const promise = new Promise((resolve, reject) => addWaiter(id, { resolve, reject }));
       try {
-        this.hostStart(id, kind, payload);
+        host.hostStart(id, kind, payload);
       } catch (error) {
         // Rust deletes its pending entry before throwing. Delete the JS waiter
         // too so a failed hostStart never leaks an id.
-        this.waiters.delete(id);
+        deleteWaiter(id);
         throw error;
       }
       return promise;
@@ -51,9 +57,9 @@
 
     // Called by Rust from the main loop after a host task completed.
     settle(id, ok, value) {
-      const waiter = this.waiters.get(id);
+      const waiter = getWaiter(id);
       if (waiter === undefined) return false;
-      this.waiters.delete(id);
+      deleteWaiter(id);
       if (ok) waiter.resolve(value);
       else waiter.reject(value);
       return true;
@@ -134,13 +140,6 @@
       });
     },
   };
-
-  Object.defineProperty(globalThis, "__kiana", {
-    value: kiana,
-    writable: true,
-    enumerable: false,
-    configurable: true,
-  });
 
   // ---------------------------------------------------------------------
   // Node-style argument errors (timers + AbortSignal validation)
@@ -833,11 +832,27 @@
     }
   }
 
+  Object.defineProperty(globalThis, "__kiana", {
+    value: Object.freeze(kiana),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+
   // Keep the host bridge out of enumeration/debug output (design §9.3).
   Object.defineProperty(globalThis, "__kiana_host", {
     value: host,
-    writable: true,
+    writable: false,
     enumerable: false,
-    configurable: true,
+    configurable: false,
+  });
+  // Native Node and WASM installers add primitives before loading an extension.
+  // The last installer uses this pre-captured builtin to seal their bridge.
+  const freeze = Object.freeze;
+  Object.defineProperty(globalThis, "__kiana_seal_host", {
+    value: () => freeze(host),
+    writable: false,
+    enumerable: false,
+    configurable: false,
   });
 })();

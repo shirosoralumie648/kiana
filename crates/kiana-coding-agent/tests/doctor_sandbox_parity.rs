@@ -1,7 +1,7 @@
 use kiana_coding_agent::doctor::{CheckStatus, evaluate_sandbox};
 use kiana_config::settings::DiagnosticKind;
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs,
     SandboxSessionOverride, resolve_sandbox,

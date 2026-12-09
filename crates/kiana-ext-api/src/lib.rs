@@ -3,12 +3,10 @@
 //!
 //! 本 crate 是扩展公开 API 的**唯一权威定义位置**（`ARCHITECTURE.md` §3.4/§3.5/§4.9）：
 //! `kiana-tools`（L8）、`kiana-extensions`（L9）、`kiana-resources`（L10）、`kiana-session`（L11）、
-//! `kiana-interactive`（L12）、`kiana-rpc-print`、`kiana-coding-agent` 都从这里 import，不得定义第二份。
+//! `kiana-interactive`（L12）、`kiana-server`、`kiana-coding-agent` 都从这里 import，不得定义第二份。
 //!
-//! 本 crate **只做声明**，外加三个纯函数面：
-//! [`tool_types::define_tool`]、8 个 `is_*_tool_result` 守卫与
-//! [`events::is_tool_call_event_type`]。Loader/runner/UI 适配器行为、no-op UI、
-//! 事件派发与错误文案都在 `kiana-extensions`。
+//! 本 crate 声明扩展契约并提供可供宿主接入的通用能力与 UI 边界。
+//! Loader、runner、事件派发与运行时适配由下游实现。
 //!
 //! # 两个 future 别名（`ARCHITECTURE.md` §4.2）
 //!
@@ -18,7 +16,7 @@
 //!   事件 handler 与 command handler 使用；这些实现跑在 `kiana-extensions`/`kiana-interactive`
 //!   的单线程 `LocalSet` 上（rquickjs 的 `Persistent` 是 `!Send`）。
 //!
-//! 注意：`ExtensionUiContext`（以及所有返回 [`Box<dyn Component>`](kiana_tui::Component) 的
+//! 注意：`ExtensionUiContext`（以及所有返回 `Box<dyn Component>` 的
 //! UI 回调）的返回值里有 `!Send` 的 TUI 组件，因此只能使用 [`LocalBoxFuture`]。
 //!
 //! # 命名
@@ -36,9 +34,9 @@
 //!
 //! # 在系统中的位置
 //!
-//! 直接依赖本 crate 的 crate（逐个核对 `crates/*/Cargo.toml`）：`kiana-export`、`kiana-tools`、
-//! `kiana-extensions`、`kiana-builtin-extensions`、`kiana-resources`、`kiana-session`、
-//! `kiana-interactive`、`kiana-rpc-print`、`kiana-coding-agent`。
+//! 直接依赖本 crate 的 crate（逐个核对 `crates/*/Cargo.toml`）：`kiana-tools`、
+//! `kiana-extensions`、`kiana-resources`、`kiana-session`、
+//! `kiana-interactive`、`kiana-server`、`kiana-coding-agent`。
 //!
 //! 本 crate 的上游只到 L6：`kiana-ai`（模型/消息/usage）、`kiana-agent-core`（`AgentTool`、
 //! `ToolExecutionMode`）、`kiana-session-core`（会话条目）、`kiana-config`（settings/registry）、
@@ -92,9 +90,7 @@
 //! # 边界与失败模式
 //!
 //! - 源码中没有 IO、任务/线程创建或全局可变状态，也没有 `unsafe` 与主动 panic 的
-//!   `unwrap()`/`expect()`/`panic!`；公开面是类型、对象安全 trait 与纯函数。错误源只有两处：
-//!   serde 序列化/反序列化（调用方拿到 `serde_json::Error`），以及 [`crate::events::ExtensionEventKind`]
-//!   的字符串解析（`FromStr` 返回 `ParseExtensionEventKindError`）。
+//!   `unwrap()`/`expect()`/`panic!`。能力门控通过 [`ExtensionApiError`] 返回结构化错误。
 //! - 线上 JSON 是冻结契约：字段名由 `camelCase` 重命名与逐字段 `rename` 决定；`f64` 字段必须经
 //!   私有 `js_number` 辅助按 ECMAScript `Number::toString` 写出（`NaN`/`±Inf` → `null`，
 //!   `-0` → `0`），不能改用 serde 默认数字格式（`ARCHITECTURE.md` §4.3）。
@@ -129,6 +125,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 // --- 子模块 ---
+pub mod capabilities;
+mod capability_boundary;
+pub mod error;
 pub mod events;
 pub mod index;
 pub mod system_prompt;
@@ -149,4 +148,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 // crate 根再导出 TS 的 186 个公开名字（`index.rs` 是纯 barrel）。
+pub use capabilities::{
+    ExtensionCapabilities, ExtensionCapability, ExtensionCapabilityManifest, check_capability,
+};
+pub use capability_boundary::CapabilityCheckedExtensionApi;
+pub use error::ExtensionApiError;
 pub use index::*;

@@ -618,8 +618,8 @@ fn protocol_methods_and_events_have_fixtures() {
     check_generated("fixtures/methods/methods.jsonl", &jsonl(&frames));
     assert_eq!(frames.len(), methods.len() * 2);
     let access = unrestricted_access();
-    for ((name, spec), pair) in methods.iter().zip(frames.chunks_exact(2)) {
-        let (request, response) = (&pair[0], &pair[1]);
+    let (pairs, _) = frames.as_chunks::<2>();
+    for ((name, spec), [request, response]) in methods.iter().zip(pairs) {
         assert_eq!(&request["id"], &response["id"]);
         if request.get("v").is_none() {
             assert_eq!(&request["type"], name);
@@ -1414,7 +1414,7 @@ fn deep_link_resolution_is_read_only() {
 
 #[test]
 fn legacy_manifest_agrees_with_rpc_sources_and_goldens() {
-    let rpc_types = include_str!("../../kiana-rpc-print/src/rpc_types.rs");
+    let rpc_types = include_str!("../../kiana-server/src/rpc_types.rs");
     let literals: Vec<_> = rpc_types
         .split("impl RpcCommandType {")
         .nth(1)
@@ -1432,14 +1432,15 @@ fn legacy_manifest_agrees_with_rpc_sources_and_goldens() {
         .collect();
     let surface = &manifest()["legacy_surface"];
     assert_eq!(surface["typed_methods"], json!(literals));
-    let rpc_mode = include_str!("../../kiana-rpc-print/src/rpc_mode.rs");
+    let rpc_mode = include_str!("../../kiana-server/src/rpc_mode/server/commands/mod.rs");
     let mut aliases = Vec::new();
     let work_methods: Vec<_> = rpc_mode
         .lines()
         .map(str::trim)
-        .filter(|line| line.starts_with("\"work.") && line.ends_with("=> {"))
+        .filter(|line| line.starts_with("\"work.") && line.contains("=>"))
         .map(|line| {
-            let mut literals = line.split('"').skip(1).step_by(2);
+            let pattern = line.split("=>").next().unwrap_or(line);
+            let mut literals = pattern.split('"').skip(1).step_by(2);
             let primary = literals.next().unwrap();
             aliases.extend(literals.map(|alias| (alias, primary)));
             primary
@@ -1476,8 +1477,8 @@ fn legacy_manifest_agrees_with_rpc_sources_and_goldens() {
     }
 
     for goldens in [
-        include_str!("../../kiana-rpc-print/tests/fixtures/rpc_client/command_bodies.json"),
-        include_str!("../../kiana-rpc-print/tests/fixtures/rpc_server/records.json"),
+        include_str!("../../kiana-server/tests/fixtures/rpc_client/command_bodies.json"),
+        include_str!("../../kiana-server/tests/fixtures/rpc_server/records.json"),
     ] {
         let parsed: Value = serde_json::from_str(goldens).unwrap();
         for (_, literal) in entries(&parsed) {

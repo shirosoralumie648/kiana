@@ -4,7 +4,7 @@
 //!
 //! - **不要**把工具名、模型 id、参数、prompt、路径放进指标标签——它们基数高或包含敏感
 //!   信息；工具名只允许出现在 span 属性（`gen_ai.tool.name`）里；
-//! - 工具指标用 [`TOOL_KIND_*`] 三分类（builtin/mcp/other）；
+//! - 工具指标用 `TOOL_KIND_*` 三分类（builtin/mcp/other）；
 //! - `cost_source` 用 `canonical`/`user_declared`/`provider_reported`；
 //! - SSE 事件类型只记录有界的事件类别（`start`/`delta`/`end`/`error` 等），不透传原始
 //!   JSON。

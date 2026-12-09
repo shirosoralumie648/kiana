@@ -19,7 +19,7 @@ use kiana_ext_api::ui::{
     ThemeResult, WidgetContent, WorkingIndicatorOptions,
 };
 use kiana_session::agent_session::{AgentSession, ExtensionBindings, SessionPlanState};
-use kiana_theme::theme::Theme;
+use kiana_tui::theme::theme::Theme;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};

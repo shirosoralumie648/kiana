@@ -66,14 +66,15 @@ fn no_third_state() {
 }
 
 #[test]
-fn unconnected_has_phase_and_doc() {
+fn unconnected_has_phase_and_public_guide() {
     for row in &WORK_ENTRY_MATRIX {
         for state in [Some(row.state), row.contract].into_iter().flatten() {
             if let EntryState::Unconnected(unconnected) = state {
                 assert!(matches!(unconnected.phase, Phase::S4 | Phase::S6));
-                let (path, anchor) = unconnected.doc_url.split_once('#').unwrap();
-                assert!(path.contains("WP21-") || path.contains("31-desktop"));
-                assert!(!anchor.is_empty());
+                assert_eq!(
+                    unconnected.doc_url,
+                    "docs/guide/interactive-mode.md#work-工作台"
+                );
                 if let EntryLocation::Terminal { phase, .. } = row.location {
                     assert_eq!(unconnected.phase, phase);
                 }

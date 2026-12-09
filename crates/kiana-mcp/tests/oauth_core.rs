@@ -498,8 +498,7 @@ async fn protected_resource_discovery_uses_the_blob_origin_as_base() {
     assert_eq!(fetch.urls(), vec![url]);
 }
 
-/// `new URL()` 的 WHATWG 修正：特殊 scheme 路径里的 `^` → `%5E`，以及以 `//` 开头的
-/// well-known 路径是**协议相对引用**（换主机 / 主机非法时 `TypeError`）。
+/// 对照 WHATWG URL 归一化数据，并验证发现候选保留 issuer origin。
 ///
 /// 黄金数据由 TS 参照实现（Node 26）生成，见
 /// `tests/fixtures/oauth_url_normalization_golden.json`。带 `"rust"` 标签的用例是**已知的、
@@ -517,6 +516,24 @@ fn url_normalization_matches_the_typescript_golden_vectors() {
         let input = case["input"].as_str().unwrap();
         let expected = &case["result"];
         let outcome = build_authorization_server_discovery_urls(input);
+        if let Ok(issuer) = url::Url::parse(input)
+            && matches!(issuer.scheme(), "http" | "https")
+            && issuer.path().starts_with("//")
+        {
+            let candidates = outcome.unwrap();
+            assert_eq!(candidates.len(), 3, "{input}");
+            for candidate in &candidates {
+                assert_eq!(candidate.url.origin(), issuer.origin(), "{input}");
+                assert!(candidate.url.username().is_empty(), "{input}");
+            }
+            assert!(
+                candidates[2]
+                    .url
+                    .path()
+                    .ends_with("/.well-known/openid-configuration")
+            );
+            continue;
+        }
         match known_divergence(case) {
             Some("typeError") => {
                 assert!(
@@ -1507,7 +1524,11 @@ async fn select_resource_rejects_metadata_without_a_usable_resource() {
         metadata.set("resource", resource.clone());
         let error = select_resource("https://x.example/mcp", Some(&metadata)).unwrap_err();
         assert!(error.is_type_error(), "resource = {resource}");
-        assert_eq!(error.message(), "Invalid URL");
+        assert!(
+            error
+                .message()
+                .contains("resource URL in the protected resource metadata")
+        );
     }
     let metadata = OAuthProtectedResourceMetadata::new();
     assert!(
@@ -1520,75 +1541,40 @@ async fn select_resource_rejects_metadata_without_a_usable_resource() {
     metadata.set("resource", json!("https://x.example/mcp"));
     let error = select_resource("not a url", Some(&metadata)).unwrap_err();
     assert!(error.is_type_error());
-    assert_eq!(error.message(), "Invalid URL");
+    assert!(error.message().contains("MCP server URL"));
 }
 
 // ---------------------------------------------------------------------------
 // `new URL()` 修正对发现请求的影响（期望值由 TS 参照实现 `tsprobe` 实测得出）
 // ---------------------------------------------------------------------------
 
-/// `https://x.example//mcp` 的第三个候选是协议相对引用：TS 请求 `https://mcp/...`，
-/// 服务端在该主机上给出的 issuer 不匹配 → `OAuthIssuerMismatchError`。
 #[tokio::test]
-async fn authorization_server_discovery_follows_a_protocol_relative_candidate() {
-    let fetch = Arc::new(ScriptedFetch::new(vec![
-        (
-            "https://mcp/.well-known/openid-configuration",
-            200,
-            r#"{"issuer":"https://mcp","authorization_endpoint":"https://mcp/auth","token_endpoint":"https://mcp/token","response_types_supported":["code"]}"#,
-        ),
-        (
-            "https://x.example//mcp/.well-known/openid-configuration",
-            200,
-            r#"{"issuer":"https://x.example//mcp","authorization_endpoint":"https://x.example/auth","token_endpoint":"https://x.example/token","response_types_supported":["code"]}"#,
-        ),
-    ]));
-    let error = discover_authorization_server_metadata(
-        "https://x.example//mcp",
+async fn authorization_server_discovery_keeps_double_slash_paths_on_the_issuer_origin() {
+    let issuer = "https://x.example//mcp";
+    let oidc = "https://x.example//mcp/.well-known/openid-configuration";
+    let fetch = Arc::new(ScriptedFetch::new(vec![(
+        oidc,
+        200,
+        r#"{"issuer":"https://x.example//mcp","authorization_endpoint":"https://x.example/auth","token_endpoint":"https://x.example/token","response_types_supported":["code"]}"#,
+    )]));
+    let metadata = discover_authorization_server_metadata(
+        issuer,
         &DiscoverAuthorizationServerOptions {
             fetch: Some(fetch.clone()),
             ..DiscoverAuthorizationServerOptions::default()
         },
     )
     .await
-    .unwrap_err();
-    assert_eq!(error.name(), "OAuthIssuerMismatchError");
-    assert_eq!(
-        error.message(),
-        "OAuth issuer mismatch: expected \"https://x.example//mcp\", received \"https://mcp\""
-    );
+    .unwrap()
+    .unwrap();
+    assert_eq!(metadata.issuer(), Some(issuer));
     assert_eq!(
         fetch.urls(),
         vec![
             "https://x.example/.well-known/oauth-authorization-server//mcp",
             "https://x.example/.well-known/openid-configuration//mcp",
-            "https://mcp/.well-known/openid-configuration",
+            oidc,
         ]
-    );
-
-    // 只把文档放在 `x.example//mcp` 上时，TS 从不请求它（第三个候选已换到 `mcp` 主机），
-    // 全部候选都是 discovery miss → `None`。
-    let fetch = Arc::new(ScriptedFetch::new(vec![(
-        "https://x.example//mcp/.well-known/openid-configuration",
-        200,
-        r#"{"issuer":"https://x.example//mcp","authorization_endpoint":"https://x.example/auth","token_endpoint":"https://x.example/token","response_types_supported":["code"]}"#,
-    )]));
-    assert_eq!(
-        discover_authorization_server_metadata(
-            "https://x.example//mcp",
-            &DiscoverAuthorizationServerOptions {
-                fetch: Some(fetch.clone()),
-                ..DiscoverAuthorizationServerOptions::default()
-            },
-        )
-        .await
-        .unwrap(),
-        None
-    );
-    assert!(
-        !fetch
-            .urls()
-            .contains(&"https://x.example//mcp/.well-known/openid-configuration".to_owned())
     );
 }
 
@@ -1618,9 +1604,8 @@ async fn protected_resource_discovery_keeps_a_double_slash_suffix() {
     );
 }
 
-/// `discoverOAuthServerInfo` 会按资源元数据里广告的 `//` issuer 去发现（换到 `mcp` 主机）。
 #[tokio::test]
-async fn server_info_queries_a_protocol_relative_advertised_issuer() {
+async fn server_info_keeps_an_advertised_issuer_with_double_slashes_on_its_origin() {
     let fetch = Arc::new(ScriptedFetch::new(vec![(
         "https://x.example/.well-known/oauth-protected-resource/mcp",
         200,
@@ -1643,7 +1628,7 @@ async fn server_info_queries_a_protocol_relative_advertised_issuer() {
             "https://x.example/.well-known/oauth-protected-resource/mcp",
             "https://x.example/.well-known/oauth-authorization-server//mcp",
             "https://x.example/.well-known/openid-configuration//mcp",
-            "https://mcp/.well-known/openid-configuration",
+            "https://x.example//mcp/.well-known/openid-configuration",
         ]
     );
 }

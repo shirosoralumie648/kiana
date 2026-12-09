@@ -17,12 +17,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kiana_ai::types::{JsonValue, UserContentBlock};
 use kiana_ext_api::tool_types::{RenderShell, ToolRenderContext, ToolRenderers};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::terminal_image::{
     ImageProtocol, TerminalCapabilities, reset_capabilities_cache, set_capabilities,
 };
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Timer, TuiMouseButton, TuiMouseEvent, TuiMouseEventType};
 
 use kiana_interactive::components::bash_execution::BashExecutionComponent;
@@ -140,7 +140,7 @@ fn bash(request: RequestRenderCallback) -> BashExecutionComponent {
 
 #[test]
 fn bash_complete_renders_like_the_ts_component() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = bash(render_callback());
     component.append_output("/tmp\nsecond line\n");
     component.set_complete(Some(0), false, None, None);
@@ -151,7 +151,7 @@ fn bash_complete_renders_like_the_ts_component() {
 
 #[test]
 fn bash_expanded_renders_all_lines() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = BashExecutionComponent::new("echo hi", Some(render_callback()), false, 1);
     component.append_output("hello\n");
     component.set_complete(Some(0), false, None, None);
@@ -161,7 +161,7 @@ fn bash_expanded_renders_all_lines() {
 
 #[test]
 fn bash_error_and_cancelled_status_lines() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut error = BashExecutionComponent::new("false", Some(render_callback()), false, 1);
     error.append_output("oops\n");
     error.set_complete(Some(1), false, None, None);
@@ -175,7 +175,7 @@ fn bash_error_and_cancelled_status_lines() {
 
 #[test]
 fn bash_historical_result_without_exit_code_still_completes() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = bash(render_callback());
     component.append_output("historical output");
     component.set_complete(None, false, None, None);
@@ -188,7 +188,7 @@ fn bash_historical_result_without_exit_code_still_completes() {
 
 #[test]
 fn bash_hidden_line_count_and_expand_hint() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let lines = (1..=30)
         .map(|index| format!("line-{index}"))
         .collect::<Vec<String>>()
@@ -207,7 +207,7 @@ fn bash_hidden_line_count_and_expand_hint() {
 
 #[test]
 fn bash_truncation_warning() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = BashExecutionComponent::new("seq", Some(render_callback()), false, 1);
     component.append_output("a\nb\n");
     component.set_complete(
@@ -233,7 +233,7 @@ fn bash_truncation_warning() {
 
 #[test]
 fn bash_ignores_an_empty_full_output_path() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     // TS: `if (wasTruncated && this.fullOutputPath)` — 空字符串是 falsy，不显示警告。
     let mut empty_path = BashExecutionComponent::new("seq", Some(render_callback()), false, 1);
     empty_path.append_output("a\nb\n");
@@ -267,7 +267,7 @@ fn bash_ignores_an_empty_full_output_path() {
 
 #[test]
 fn bash_set_timer_drives_the_running_loader_animation() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (request, calls) = request_counter();
     let mut component = BashExecutionComponent::new("sleep 1", Some(request), false, 1);
     let pending: PendingCallback = Rc::new(RefCell::new(None));
@@ -290,7 +290,7 @@ fn bash_set_timer_drives_the_running_loader_animation() {
 
 #[test]
 fn bash_output_pad_zero_has_no_leading_space() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = BashExecutionComponent::new("pwd", Some(render_callback()), false, 0);
     component.append_output("/tmp");
     component.set_complete(Some(0), false, None, None);
@@ -299,7 +299,7 @@ fn bash_output_pad_zero_has_no_leading_space() {
 
 #[test]
 fn bash_collapsed_preview_lines_respect_render_time_width_not_construction_time_width() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let wide_width = 200;
     let narrow_width = 80;
     let mut component = BashExecutionComponent::new("pwd", Some(render_callback()), false, 1);
@@ -319,7 +319,7 @@ fn bash_collapsed_preview_lines_respect_render_time_width_not_construction_time_
 
 #[test]
 fn bash_recomputes_lines_when_width_changes_between_renders() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component =
         BashExecutionComponent::new("echo hello", Some(render_callback()), false, 1);
     let long_line = "abcdefghij".repeat(20);
@@ -338,7 +338,7 @@ fn bash_recomputes_lines_when_width_changes_between_renders() {
 
 #[test]
 fn bash_append_output_continues_the_last_line_and_strips_ansi() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = bash(render_callback());
     component.append_output("\x1b[31mhello");
     component.append_output(" world\r\nnext\rline\r\n");
@@ -351,7 +351,7 @@ fn bash_append_output_continues_the_last_line_and_strips_ansi() {
 
 #[test]
 fn stacks_custom_call_and_result_renderers() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = ToolRenderers {
         render_shell: None,
         render_call: Some(text_renderer("custom call")),
@@ -382,7 +382,7 @@ fn stacks_custom_call_and_result_renderers() {
 
 #[test]
 fn self_rendered_empty_tool_rows_take_no_layout_space() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = ToolRenderers {
         render_shell: Some(RenderShell::SelfRender),
         render_call: Some(Arc::new(|_, _, _| {
@@ -411,7 +411,7 @@ fn self_rendered_empty_tool_rows_take_no_layout_space() {
 
 #[test]
 fn uses_built_in_rendering_for_built_in_overrides_without_custom_renderers() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers =
         kiana_tools::renderers::with_built_in_renderers("edit", Some(empty_renderers()))
             .expect("edit has built-in renderers");
@@ -440,7 +440,7 @@ fn uses_built_in_rendering_for_built_in_overrides_without_custom_renderers() {
 
 #[test]
 fn preserves_legacy_file_path_rendering_compatibility_for_built_in_tools() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = ToolExecutionComponent::new(
         "read",
         "tool-3",
@@ -457,7 +457,7 @@ fn preserves_legacy_file_path_rendering_compatibility_for_built_in_tools() {
 
 #[test]
 fn read_calls_with_null_offset_and_limit_render_as_full_file_reads() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_read_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "read",
@@ -475,7 +475,7 @@ fn read_calls_with_null_offset_and_limit_render_as_full_file_reads() {
 
 #[test]
 fn inherits_missing_built_in_result_renderer_slot_from_the_built_in_tool() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = kiana_tools::renderers::with_built_in_renderers(
         "read",
         Some(ToolRenderers {
@@ -506,7 +506,7 @@ fn inherits_missing_built_in_result_renderer_slot_from_the_built_in_tool() {
 
 #[test]
 fn inherits_missing_built_in_call_renderer_slot_from_the_built_in_tool() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = kiana_tools::renderers::with_built_in_renderers(
         "read",
         Some(ToolRenderers {
@@ -537,7 +537,7 @@ fn inherits_missing_built_in_call_renderer_slot_from_the_built_in_tool() {
 
 #[test]
 fn shares_renderer_state_across_custom_call_and_result_slots() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = ToolRenderers {
         render_shell: None,
         render_call: Some(Arc::new(|_args, _theme, context: &ToolRenderContext| {
@@ -586,7 +586,7 @@ fn shares_renderer_state_across_custom_call_and_result_slots() {
 
 #[test]
 fn exposes_args_in_render_result_context() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = ToolRenderers {
         render_shell: None,
         render_call: Some(text_renderer("call")),
@@ -624,7 +624,7 @@ fn exposes_args_in_render_result_context() {
 
 #[test]
 fn shows_arguments_in_the_fallback_call_header() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let long_value = "x".repeat(200);
     let mut component = ToolExecutionComponent::new(
         "custom_tool",
@@ -654,7 +654,7 @@ fn shows_arguments_in_the_fallback_call_header() {
 
 #[test]
 fn collapses_fallback_results_until_expanded() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = ToolExecutionComponent::new(
         "custom_tool",
         "tool-6",
@@ -687,7 +687,7 @@ fn collapses_fallback_results_until_expanded() {
 
 #[test]
 fn renders_streamed_partial_arguments_once_per_frame_with_the_latest_arguments() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let write = kiana_tools::renderers::write_renderers();
     let render_calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&render_calls);
@@ -756,7 +756,7 @@ fn renders_streamed_partial_arguments_once_per_frame_with_the_latest_arguments()
 
 #[test]
 fn shows_the_recorded_duration_for_restored_results() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_bash_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "bash",
@@ -777,7 +777,7 @@ fn shows_the_recorded_duration_for_restored_results() {
 
 #[test]
 fn expands_a_collapsed_tool_result_when_clicked() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_read_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "read",
@@ -828,7 +828,7 @@ fn expands_a_collapsed_tool_result_when_clicked() {
 
 #[test]
 fn collapses_ordinary_read_results_until_expanded() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_read_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "read",
@@ -857,7 +857,7 @@ fn collapses_ordinary_read_results_until_expanded() {
 
 #[test]
 fn read_range_display_shows_string_ranges() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_read_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "read",
@@ -877,7 +877,7 @@ fn read_range_display_shows_string_ranges() {
 
 #[test]
 fn tool_output_pad_zero_and_one() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let renderers = ToolRenderers {
         render_shell: None,
         render_call: Some(text_renderer("custom_tool")),
@@ -924,7 +924,7 @@ fn tool_output_pad_zero_and_one() {
 
 #[test]
 fn tool_without_definition_uses_content_text_and_click_expand() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = ToolExecutionComponent::new(
         "custom_tool",
         "id",
@@ -972,7 +972,7 @@ fn tool_without_definition_uses_content_text_and_click_expand() {
 
 #[test]
 fn converts_non_png_tool_images_once_the_transcoder_loads() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     set_capabilities(TerminalCapabilities {
         images: Some(ImageProtocol::Kitty),
         true_color: true,
@@ -1022,7 +1022,7 @@ fn converts_non_png_tool_images_once_the_transcoder_loads() {
 
 #[test]
 fn edit_tool_render_contains_the_diff_and_background_switches_without_rebuild() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_edit_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "edit",
@@ -1051,8 +1051,8 @@ fn edit_tool_render_contains_the_diff_and_background_switches_without_rebuild() 
 
 #[test]
 fn codemode_renderers_flow_through_the_component() {
-    kiana_theme::init_theme(Some("dark"), false);
-    let renderers = kiana_builtin_extensions::codemode::renderer::codemode_renderers();
+    kiana_tui::theme::init_theme(Some("dark"), false);
+    let renderers = kiana_extensions::builtins::codemode::renderer::codemode_renderers();
     let mut component = ToolExecutionComponent::new(
         "codemode",
         "call",
@@ -1081,9 +1081,9 @@ fn codemode_renderers_flow_through_the_component() {
 
 #[test]
 fn theme_color_helper_matches_theme_tokens() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     assert!(
-        kiana_theme::THEME
+        kiana_tui::theme::THEME
             .fg(ThemeColor::ToolOutput, "x")
             .expect("theme")
             .contains('x')
@@ -1092,7 +1092,7 @@ fn theme_color_helper_matches_theme_tokens() {
 
 #[test]
 fn self_rendered_edit_result_respects_output_pad() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let render_lines = |component: &mut ToolExecutionComponent| -> Vec<String> {
         component
             .render(60)
@@ -1139,7 +1139,7 @@ fn self_rendered_edit_result_respects_output_pad() {
 
 #[test]
 fn does_not_duplicate_built_in_headers_when_passed_the_active_built_in_definition() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let definition = kiana_tools::create_read_tool_definition("/", None);
     let mut component = ToolExecutionComponent::new(
         "read",
@@ -1161,7 +1161,7 @@ fn does_not_duplicate_built_in_headers_when_passed_the_active_built_in_definitio
 
 #[test]
 fn bash_running_shows_the_loader_message_until_complete() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut component = BashExecutionComponent::new("sleep 1", Some(render_callback()), false, 1);
     component.append_output("partial");
     let running = visible_lines(&mut component, 80).join("\n");
@@ -1173,7 +1173,7 @@ fn bash_running_shows_the_loader_message_until_complete() {
 
 #[test]
 fn update_args_requests_a_render_without_rebuilding() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (request, requests) = request_counter();
     let mut component = ToolExecutionComponent::new(
         "write",
@@ -1193,7 +1193,7 @@ fn update_args_requests_a_render_without_rebuilding() {
 fn invalidate_refreshes_reused_image_components() {
     // TS `Container.invalidate()` 递归失效子组件；`updateDisplay` 在来源未变时会复用 Image，
     // 若 ToolExecutionComponent::invalidate 不清除 Image 的缓存行，它永远不会重绘。
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     set_capabilities(TerminalCapabilities {
         images: Some(ImageProtocol::Kitty),
         true_color: true,
@@ -1263,7 +1263,7 @@ fn renderers_with_call(render_call: kiana_ext_api::tool_types::RenderCallFn) -> 
 #[test]
 fn render_context_invalidate_requests_a_repaint_on_the_ui_thread() {
     // TS: `invalidate: () => { this.invalidate(); this.ui.requestRender(); }`。
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (request, calls) = request_counter();
     let slot: InvalidateSlot = Arc::new(std::sync::Mutex::new(None));
     let slot_in_renderer = Arc::clone(&slot);
@@ -1311,7 +1311,7 @@ fn render_context_invalidate_requests_a_repaint_on_the_ui_thread() {
 
 #[test]
 fn render_context_invalidate_calls_the_thread_safe_channel_from_another_thread() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let slot: InvalidateSlot = Arc::new(std::sync::Mutex::new(None));
     let slot_in_renderer = Arc::clone(&slot);
     let render_call: kiana_ext_api::tool_types::RenderCallFn =
@@ -1350,7 +1350,7 @@ fn render_context_invalidate_calls_the_thread_safe_channel_from_another_thread()
 fn renderers_receive_the_component_they_returned_last_frame() {
     // TS 把 `callRendererComponent` / `resultRendererComponent` 作为 `lastComponent`
     // 传给渲染器（write/edit 用作缓存身份）；失败时重置为 undefined。
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let seen: Arc<std::sync::Mutex<Vec<bool>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_in_renderer = Arc::clone(&seen);
     let render_call: kiana_ext_api::tool_types::RenderCallFn =
@@ -1384,7 +1384,7 @@ fn renderers_receive_the_component_they_returned_last_frame() {
 
 #[test]
 fn failed_renderers_reset_the_cached_last_component() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let seen: Arc<std::sync::Mutex<Vec<bool>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let calls = Arc::new(AtomicUsize::new(0));
     let seen_in_renderer = Arc::clone(&seen);

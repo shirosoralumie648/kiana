@@ -1,0 +1,25 @@
+%YAML 1.2
+---
+name: Dart
+file_extensions: [dart]
+scope: source.dart
+contexts:
+  main:
+    - match: "'''"
+      push:
+        - meta_scope: string.quoted.triple.dart
+        - match: "'''"
+          pop: true
+    - include: scope:source.kiana-c-style
+    - match: '@[\w.]+'
+      scope: meta.annotation.dart
+    - match: '\b(class|enum|extension|mixin|typedef)\s+(\w+)'
+      captures:
+        1: keyword.declaration.dart
+        2: entity.name.type.dart
+    - match: '\b(await|break|case|catch|continue|default|do|else|finally|for|if|in|return|switch|throw|try|while|yield)\b'
+      scope: keyword.control.dart
+    - match: '\b(abstract|as|async|base|const|export|extends|external|factory|final|get|implements|import|interface|is|late|library|new|of|part|sealed|set|static|super|this|var|with)\b'
+      scope: keyword.other.dart
+    - match: '\b(?:bool|double|dynamic|int|num|Object|String|void)\b'
+      scope: support.type.dart

@@ -9,19 +9,19 @@
 //! 文档里用事务分配，避免跨进程从 1 开始重复。这里不实现队列或第二套调度器：
 //! 记录只有 `running` / `terminal` 两态，执行仍由 `AgentSession` 在 LocalSet 上驱动。
 //!
-//! 记录字段与 durable `TaskRecord` 的 identity/attempt/timestamps 词汇对齐，但不使用
-//! `TaskScheduler`（它绑定完整 Harness 且 phase handler 要求 `Send`，见
-//! `docs/adr/work-orchestration.md` Phase 1 调研结论）。
+//! 记录保留稳定的任务身份、执行次数与时间戳字段。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
-use kiana_durable::{
-    BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, SessionChange, Tx, define_doc,
+use kiana_core::storage::jsonl::{JsonlStorageOptions, open_node_jsonl_storage};
+use kiana_core::storage::session::create_session;
+use kiana_core::storage::{
+    BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, JsonObject, JsonValue,
+    SessionChange, Tx, define_doc,
 };
-use kiana_durable::{JsonObject, JsonValue};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
@@ -133,6 +133,9 @@ fn resumed_from_of(value: &JsonValue) -> Result<Option<WorkId>, WorkStoreError> 
         )),
     }
 }
+
+mod control;
+use crate::work_d0::control::WorkControl;
 
 /// 写路径与读路径使用同一 fail-closed 校验：缺失 `records` 的文档是损坏账本，
 /// 不能由 `begin` 静默重建一个空表（那会丢掉旧记录并绕过锚点检查）。
@@ -372,6 +375,11 @@ fn begin_record(
     if let Some(active) = header.active_run() {
         return Ok(WorkBegin::Existing(active.clone()));
     }
+    if let (Some(expected), Some(tip)) = (&record.continuation_of, header.tip_run())
+        && expected != &tip.run_id
+    {
+        return Ok(WorkBegin::AlreadyResumed(tip.clone()));
+    }
     // 旧 v1 的恢复锚点：resumedFrom 指向**另一条** Work 时，同一锚点只能有一个后继。
     // v2 同一 Work 的续跑同样不能绕过既有后继（历史链上的另一个 Work 仍占着锚点）。
     if record.resumed_from == Some(record.work_id) {
@@ -440,6 +448,10 @@ fn begin_record(
     {
         record.retried_from = Some(fact.run_id.clone());
     }
+    if !header.control.can_start_run(record.created_at_ms) {
+        return Err(std::io::Error::other("Work admission is blocked").into());
+    }
+    header.control.reset_run();
     header.runs.insert(record.run_id.0.clone(), record.clone());
     header.active_run_id = Some(record.run_id.clone());
     header.state = WorkLifecycle::Running;
@@ -480,14 +492,19 @@ fn finish_record(
     {
         return Ok(WorkFinish::NotApplied(run.clone()));
     }
+    let mut result = result.clone();
+    if result.session_file.is_none() {
+        result.session_file = run.session_file().map(str::to_owned);
+    }
     run.state = WorkState::Terminal {
-        result: Box::new(result.clone()),
+        result: Box::new(result),
         terminal_seq: run.terminal_seq().saturating_add(1),
     };
     run.updated_at_ms = updated_at_ms;
     let finished = run.clone();
     if header.active_run_id.as_ref() == Some(&target) {
         header.active_run_id = None;
+        header.control.finish_run();
     }
     if matches!(
         header.state,
@@ -840,6 +857,9 @@ pub struct WorkRecord {
     /// 显式恢复时指向原 Work。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_from: Option<WorkId>,
+    /// Exact tip this continuation extends, checked atomically at begin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_of: Option<RunId>,
     /// 提交时的请求快照。
     pub request: WorkRequest,
     /// 生命周期状态。
@@ -894,6 +914,7 @@ impl WorkRecord {
             parent_session_id: parent_session_id.into(),
             parent_turn_id,
             resumed_from: None,
+            continuation_of: None,
             request,
             state: WorkState::Running { session_file: None },
             attempts: 1,
@@ -1059,6 +1080,8 @@ pub struct WorkHeader {
     /// Human resolutions are retained even after another Run starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reconciliation: Vec<ReconciliationFact>,
+    #[serde(default, skip_serializing_if = "WorkControl::is_empty")]
+    pub control: WorkControl,
 
     /// 全局稳定身份（跨会话/fork/import 不变）。
     pub work_uid: String,
@@ -1154,6 +1177,7 @@ impl WorkHeader {
             revision: 1,
             owner_epoch: initial_owner_epoch(),
             reconciliation: Vec::new(),
+            control: WorkControl::default(),
             // v1 没有 uid；用会话 + workId 生成确定性占位符，保证迁移前后读到的
             // uid 一致（迁移时不需要额外写入才能稳定）。
             work_uid: format!("legacy:{}:{}", record.parent_session_id, record.work_id.0),
@@ -1430,7 +1454,7 @@ struct WorkChange {
 impl SessionChange for WorkChange {
     async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
         let mut draft = tx.doc(&work_target()).await?;
-        let value = draft.value_mut();
+        let value = &mut *draft.value_mut();
         match &self.op {
             WorkOp::Allocate => {
                 ensure_works_migrated(value)?;
@@ -1735,6 +1759,7 @@ impl SessionChange for WorkChange {
                 forked.detached = false;
                 forked.forked_from = Some(source_header.work_uid.clone());
                 forked.active_run_id = None;
+                forked.control = WorkControl::default();
                 forked.revision = 1;
                 forked.owner_epoch = initial_owner_epoch();
                 forked.legacy_resumed_from = None;
@@ -1769,7 +1794,7 @@ fn downcast<T: 'static>(value: Box<dyn std::any::Any + Send>) -> Result<T, WorkS
         .map_err(|_| WorkStoreError::new("unexpected work store commit value"))
 }
 
-/// 基于 `kiana-durable` 的 Work 账本。
+/// 基于 `kiana_core::storage` 的 Work 账本。
 ///
 /// 构造本身不触碰文件系统；第一次 `begin` / `allocate_work_id` / `load` 才按父会话
 /// 打开 `<root>/<session-key>/` 下的 JSONL 存储。
@@ -2134,16 +2159,12 @@ impl DurableWorkStore {
         let directory = directory
             .to_str()
             .ok_or_else(|| WorkStoreError::new("Invalid ledger path"))?;
-        let storage = kiana_durable::storage::jsonl::open_node_jsonl_storage(
-            directory,
-            &**kiana_chord::context::BACKGROUND_CONTEXT,
-            kiana_durable::storage::jsonl::JsonlStorageOptions { fsync: false },
-        )
-        .await
-        .map_err(|error| WorkStoreError::new(error.to_string()))?;
-        let session = kiana_durable::session::create_session(Arc::new(storage));
+        let storage = open_node_jsonl_storage(directory, JsonlStorageOptions { fsync: true })
+            .await
+            .map_err(|error| WorkStoreError::new(error.to_string()))?;
+        let session = create_session(Arc::new(storage));
         let snapshot = session
-            .snapshot(&work_target(), &**kiana_chord::context::BACKGROUND_CONTEXT)
+            .snapshot(&work_target())
             .await
             .map_err(|error| WorkStoreError::new(error.to_string()))?;
         snapshot.map_or_else(
@@ -2568,57 +2589,7 @@ mod tests {
         );
     }
 
-    struct NullCost;
-
-    #[async_trait]
-    impl SessionChange for NullCost {
-        async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
-            let mut draft = tx.doc(&work_target()).await?;
-            let works = works_mut(draft.value_mut())?;
-            let work = works.get_mut("1").expect("work");
-            work["runs"]["run-1"]["state"]["result"]["usage"]["cost"] = JsonValue::Null;
-            Ok(Box::new(()))
-        }
-    }
-
-    #[tokio::test]
-    async fn non_finite_cost_cannot_corrupt_the_ledger() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = DurableWorkStore::new(temp.path());
-        store
-            .begin(WorkRecord::new(
-                request(1, "run-1"),
-                "session-cost",
-                None,
-                None,
-                1,
-            ))
-            .await
-            .expect("begin");
-        let mut result = failure(1, "run-1");
-        result.usage.cost = f64::INFINITY;
-        store.finish("session-cost", &result).await.expect("finish");
-
-        let record = store
-            .load("session-cost", WorkId(1))
-            .await
-            .expect("a non-finite cost must not make the ledger undecodable")
-            .expect("record");
-        assert_eq!(record.terminal_result().expect("terminal").usage.cost, 0.0);
-
-        // 旧记录里的 JSON null（serde_json 对非有限 f64 的编码）也要能读回。
-        store
-            .store
-            .commit("session-cost", &NullCost)
-            .await
-            .expect("null cost");
-        let record = store
-            .load("session-cost", WorkId(1))
-            .await
-            .expect("null cost must decode")
-            .expect("record");
-        assert_eq!(record.terminal_result().expect("terminal").usage.cost, 0.0);
-    }
+    mod ledger_cost;
 
     #[test]
     fn invalid_resumed_from_fails_closed() {
@@ -2645,7 +2616,8 @@ mod tests {
     impl SessionChange for CorruptRecord {
         async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
             let mut draft = tx.doc(&work_target()).await?;
-            records_mut(draft.value_mut())?.insert("corrupt".to_owned(), JsonValue::Bool(true));
+            records_mut(&mut draft.value_mut())?
+                .insert("corrupt".to_owned(), JsonValue::Bool(true));
             Ok(Box::new(()))
         }
     }
@@ -3317,6 +3289,7 @@ mod tests {
             arguments: None,
             output: None,
             status: "completed".to_string(),
+            host_builtin: Some(true),
         });
         store.finish("session-u64", &result).await.expect("finish");
 
@@ -3380,6 +3353,7 @@ mod tests {
             revision: 1,
             owner_epoch: 1,
             reconciliation: Vec::new(),
+            control: WorkControl::default(),
             work_uid: new_work_uid(),
             work_id: WorkId(work_id),
             conversation_id: owner.to_string(),
@@ -3630,7 +3604,7 @@ mod tests {
         async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
             let mut draft = tx.doc(&work_target()).await?;
             let encoded = encode_record(&self.0)?;
-            let value = draft.value_mut();
+            let value = &mut *draft.value_mut();
             value.clear();
             value.insert("version".to_owned(), JsonValue::from(1_u32));
             value.insert("nextWorkId".to_owned(), JsonValue::String("6".to_owned()));

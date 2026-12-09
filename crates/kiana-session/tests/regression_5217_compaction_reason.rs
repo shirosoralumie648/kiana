@@ -5,12 +5,12 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
     SessionBeforeCompactResult, SessionEvent,
 };
 use kiana_session::agent_session::PromptOptions;
+use kiana_session_core::compaction::CompactionResult;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedCompactionEvent {

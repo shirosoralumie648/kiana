@@ -5,9 +5,9 @@
 //! - [`WorkRequest`] 只按名字引用 [`crate::agent_definition::AgentDefinition`]，不复制
 //!   profile 字段；真正的执行仍由 `AgentSession::spawn_subagent_with_work` 完成。
 //! - [`WorkResult`] 用穷尽 tagged union [`WorkTerminal`] 表达终态，避免裸字符串状态；
-//!   它不替代 `kiana-durable` 的 `TaskRecord`，只是宿主可见的不可变结果信封。
+//!   它是宿主可见的不可变结果信封。
 //! - [`WorkEventKind`] 是库内 best-effort 事件流，**不是**权威状态；权威状态由
-//!   durable 的 `TaskRecord` 在接线后提供。
+//!   [`super::work_store::DurableWorkStore`] 提供。
 //! - 所有 wire 字节都经 `kiana-json`（`normalize_numbers` + `stringify`），
 //!   不直接使用 `serde_json::to_string`。
 //!
@@ -25,12 +25,16 @@ use kiana_ai::types::JsonValue;
 
 use crate::acceptance::{AcceptanceReport, AcceptanceStatus};
 use crate::agent_definition::AgentDefinition;
-use crate::subagent::isolation::{IsolationBackend, IsolationMode};
+use crate::subagent::isolation::IsolationMode;
 use crate::subagent::result::{SubagentTerminal, SubagentUsage, ToolReceipt};
-use crate::subagent::runner::{SubagentIsolationOutcome, SubagentRunOutcome};
+use crate::subagent::runner::SubagentRunOutcome;
 use crate::subagent::runtime::SubagentRuntimeOptions;
 use crate::subagent::stages::ReviewGateSummary;
 use crate::subagent::work_store::{WorkBegin, WorkFinish, WorkRecord, WorkState};
+
+mod isolation;
+
+pub use isolation::WorkIsolation;
 
 /// Work 协议版本。
 pub const WORK_PROTOCOL_VERSION: u32 = 1;
@@ -396,6 +400,10 @@ pub struct WorkEvidence {
     pub output: Option<JsonValue>,
     /// 执行状态。
     pub status: String,
+    /// 宿主签发的执行来源：`Some(true)` 为宿主内建工具，`Some(false)` 为扩展/非内建工具，
+    /// `None` 为旧账本缺省记录（离线校验 `tests_passed:` 时不得推定为内建 shell）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_builtin: Option<bool>,
 }
 
 impl From<&ToolReceipt> for WorkEvidence {
@@ -409,6 +417,7 @@ impl From<&ToolReceipt> for WorkEvidence {
             arguments: receipt.arguments.clone(),
             output: receipt.output.clone(),
             status: receipt.status.as_str().to_string(),
+            host_builtin: receipt.host_builtin,
         }
     }
 }
@@ -421,35 +430,6 @@ pub struct WorkAcceptance {
     pub policy: WorkAcceptancePolicy,
     /// 确定性验收报告。
     pub report: AcceptanceReport,
-}
-
-/// 隔离工作区结果。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkIsolation {
-    /// 工作目录。
-    pub path: String,
-    /// 实际后端。
-    pub backend: IsolationBackend,
-    /// 是否保留。
-    pub retained: bool,
-    /// 有改动但 ownership 记录写入失败时的错误。
-    ///
-    /// `retained=false` 既可能是“没有改动”，也可能是“有改动但保留记录写失败”；
-    /// 丢掉这个字段会让宿主把后者当成可以安全丢弃的无改动工作区。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retain_error: Option<String>,
-}
-
-impl From<&SubagentIsolationOutcome> for WorkIsolation {
-    fn from(outcome: &SubagentIsolationOutcome) -> Self {
-        Self {
-            path: outcome.path.clone(),
-            backend: outcome.backend,
-            retained: outcome.retained,
-            retain_error: outcome.retain_error.clone(),
-        }
-    }
 }
 
 /// 一次 Work 的不可变结果信封。
@@ -1311,24 +1291,6 @@ fn encode_value<T: Serialize>(value: &T) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// 回归（round-16 finding #5）：宿主必须能区分“无改动”与“有改动但保留记录
-    /// 写失败”。后者说明工作区仍在本进程里受 `Drop` 保护，但下一个进程可能回收它。
-    #[test]
-    fn work_isolation_keeps_the_retain_error() {
-        use crate::subagent::isolation::IsolationBackend;
-
-        let outcome = crate::subagent::SubagentIsolationOutcome {
-            path: "/tmp/workspace".to_string(),
-            backend: IsolationBackend::Reflink,
-            retained: false,
-            retain_error: Some("ownership record write failed".to_string()),
-        };
-        let isolation = WorkIsolation::from(&outcome);
-        assert_eq!(
-            isolation.retain_error.as_deref(),
-            Some("ownership record write failed")
-        );
-    }
     use super::*;
     use crate::subagent::result::{
         ReceiptStatus, SubagentStopReason, SubagentTerminalState, ToolReceipt,
@@ -1382,6 +1344,7 @@ mod tests {
                 arguments: Some(json!({"command": "cargo test"})),
                 output: Some(json!({"content": []})),
                 status: ReceiptStatus::Succeeded,
+                host_builtin: Some(true),
                 seq: 1,
             }],
             output: Some(json!({"answer": 42})),
@@ -1586,12 +1549,21 @@ mod tests {
     }
 
     #[test]
-    fn legacy_work_result_without_review_gate_still_decodes() {
+    fn legacy_work_result_without_review_gate_or_delta_still_decodes() {
         let result = WorkResult::failure(&request(), "boom", 1, 2);
         let mut wire = serde_json::to_value(&result).expect("serialize");
         wire.as_object_mut().expect("object").remove("reviewGate");
+        wire["isolation"] = json!({
+            "path": "/tmp/workspace",
+            "backend": "git-worktree",
+            "retained": true,
+        });
         let decoded: WorkResult = serde_json::from_value(wire).expect("legacy result must decode");
         assert!(decoded.review_gate.is_none());
+        let isolation = decoded.isolation.expect("legacy isolation");
+        assert!(isolation.retained);
+        assert!(isolation.delta.is_none());
+        assert!(isolation.delta_error.is_none());
     }
 
     #[test]

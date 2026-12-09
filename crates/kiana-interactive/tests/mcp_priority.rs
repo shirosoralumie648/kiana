@@ -9,7 +9,7 @@ use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOption
 #[tokio::test]
 async fn registered_mcp_runs_the_extension() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let called = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&called);
         let factory: ExtensionFactory = Arc::new(move |api| {
@@ -59,7 +59,7 @@ async fn registered_mcp_runs_the_extension() {
 #[tokio::test]
 async fn fallback_rejects_arguments() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(
             host.runtime,

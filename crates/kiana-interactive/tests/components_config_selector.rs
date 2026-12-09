@@ -24,7 +24,7 @@ const PKG: &str = "/opt/pkg/kiana-tools";
 
 fn setup() {
     static THEME_ONCE: Once = Once::new();
-    THEME_ONCE.call_once(|| kiana_theme::init_theme(Some("dark"), false));
+    THEME_ONCE.call_once(|| kiana_tui::theme::init_theme(Some("dark"), false));
     set_capabilities(TerminalCapabilities {
         images: None,
         true_color: true,

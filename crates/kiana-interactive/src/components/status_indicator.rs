@@ -53,9 +53,7 @@
 //!
 //! # 注意事项
 //!
-//! - 所有着色都走全局主题（`kiana_theme::THEME`）；主题未初始化时 `fg` 会 panic，行为
-//!   与 TS 在未初始化主题时抛错一致，调用方必须先完成主题初始化（测试都先调
-//!   `kiana_theme::init_theme`）。
+//! - 渲染前调用 `kiana_tui::theme::init_theme`，为 `fg` 初始化全局颜色表。
 //! - trait 方法 `dispose` 与 [`Component::dispose`] 同名；具体类型转发时必须写成
 //!   `StatusIndicator::dispose(&mut self.base)`，否则会递归调用到自身。
 //! - `RetryStatusIndicator` 把倒计时 tick 与渲染解耦（见其字段注释与
@@ -66,11 +64,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use kiana_ext_api::ui::WorkingIndicatorOptions;
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::loader::{Loader, LoaderIndicatorOptions, RequestRenderCallback};
 use kiana_tui::components::text_component::StyleFn;
 use kiana_tui::text::truncate_to_width;
+use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::{Component, Timer};
+use kiana_tui::ui_kit::{CountdownTimer, key_text};
+
+use crate::components::local_timer::LocalTimer;
 
 /// `StatusIndicatorKind = "working" | "retry" | "compaction" | "branchSummary"`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -102,7 +103,7 @@ pub enum CompactionStatusReason {
 }
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -388,9 +389,7 @@ impl WorkingStatusIndicator {
             };
         }
         if motion == WorkingMotion::Animated {
-            loader.set_timer(Box::new(crate::components::easter_egg_3d::LocalTimer::new(
-                Rc::new(Cell::new(true)),
-            )));
+            loader.set_timer(Box::new(LocalTimer::new(Rc::new(Cell::new(true)))));
         }
         let started_at = tokio::time::Instant::now();
         let repaint = tokio::runtime::Handle::try_current().ok().and_then(|_| {
@@ -535,7 +534,7 @@ impl Component for WorkingStatusIndicator {
 pub struct RetryStatusIndicator {
     base: BaseStatusIndicator,
     /// `CountdownTimer`（TS 的 `setInterval` 由定时器抽象承担）。
-    countdown: Option<kiana_ui_kit::CountdownTimer>,
+    countdown: Option<CountdownTimer>,
     /// 当前剩余秒数（宿主/测试查询）。
     seconds: Rc<Cell<f64>>,
     /// 上一次倒计时 tick 写入、尚未应用到 loader 文本的秒数。
@@ -568,7 +567,7 @@ impl RetryStatusIndicator {
         let pending_tick = Rc::new(Cell::new(None::<f64>));
         let tick_seconds = Rc::clone(&seconds);
         let tick_pending = Rc::clone(&pending_tick);
-        let countdown = kiana_ui_kit::CountdownTimer::new(
+        let countdown = CountdownTimer::new(
             delay_ms,
             request_render.clone(),
             Box::new(move |seconds_now: f64| {
@@ -607,7 +606,7 @@ impl RetryStatusIndicator {
             self.attempt,
             self.max_attempts,
             js_seconds(seconds),
-            kiana_ui_kit::key_text("app.interrupt")
+            key_text("app.interrupt")
         )
     }
 
@@ -733,7 +732,7 @@ impl CompactionStatusIndicator {
         reason: CompactionStatusReason,
         color_fn: Option<StyleFn>,
     ) -> Self {
-        let cancel_hint = format!("({} to cancel)", kiana_ui_kit::key_text("app.interrupt"));
+        let cancel_hint = format!("({} to cancel)", key_text("app.interrupt"));
         let label = match reason {
             CompactionStatusReason::Manual => format!("Compacting context... {cancel_hint}"),
             CompactionStatusReason::Threshold => format!("Auto-compacting... {cancel_hint}"),
@@ -830,7 +829,7 @@ impl BranchSummaryStatusIndicator {
                 muted_style(),
                 &format!(
                     "Summarizing branch... ({} to cancel)",
-                    kiana_ui_kit::key_text("app.interrupt")
+                    key_text("app.interrupt")
                 ),
                 None,
             ),
@@ -988,7 +987,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn session_indicator_repaints_during_silent_work_and_stops_when_hidden() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         tokio::task::LocalSet::new()
             .run_until(async {
                 let renders = Rc::new(Cell::new(0));
@@ -1027,7 +1026,7 @@ mod tests {
 
     #[test]
     fn reduced_motion_keeps_the_first_custom_frame_and_respects_empty_frames() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let options = WorkingIndicatorOptions {
             frames: Some(vec!["A".into(), "B".into()]),
             interval_ms: Some(10.0),
@@ -1068,7 +1067,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn reduced_motion_updates_elapsed_time_and_cancels_repaints() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         tokio::task::LocalSet::new()
             .run_until(async {
                 let renders = Rc::new(Cell::new(0));
@@ -1109,7 +1108,7 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn screen_reader_keeps_working_text_stable_without_timed_redraws() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         tokio::task::LocalSet::new()
             .run_until(async {
                 let renders = Rc::new(Cell::new(0));

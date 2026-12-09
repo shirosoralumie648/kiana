@@ -61,7 +61,7 @@
 //!   黑名单里只覆盖 `$ref`/`$defs`/`allOf` 三个键，`boolean schemas are unsupported` 以及
 //!   `definitions`/`oneOf`/`patternProperties` 等其余 13 个黑名单键的报错文本没有任何
 //!   fixture 或测试断言（布尔根用例走的是 `root schema must have type object`）；
-//!   `Cannot read properties of null (reading 'type')` 只在 `tests/constrained_sampling.rs`
+//!   空参数对象的诊断在 `tests/constrained_sampling.rs`
 //!   中断言，不在 fixture 里。完整逐字文本以 `spec/ai-api-anthropic-openai.md`
 //!   §2.7.4/§2.7.10 为准。
 //! - **错误 kind 统一为 [`crate::error::AiErrorKind::Request`]**：这些错误表示「请求参数
@@ -245,8 +245,7 @@ fn js_truthy(value: &Value) -> bool {
 /// `JSON.stringify(value)`（与 JS 键序/数字格式一致）。
 ///
 /// 用在两处外部可见输出：自定义关键字错误文本里的值，以及 grammar 参数文本的键名与增量。
-/// 两者都要与 TS 逐字节相同，所以不能用 `serde_json::to_string`（键序、数字格式、转义
-/// 细节都可能不同）。
+/// `kiana_json` 在诊断和流式输出中统一键序、数字格式和字符串转义。
 fn js_stringify(value: &Value) -> String {
     kiana_json::js_object::stringify(value)
 }
@@ -732,19 +731,15 @@ pub fn close_grammar_tool_input_json(
 /// `spec/ai-api-anthropic-openai.md` §2.7.10；调用方
 /// [`resolve_grammar_constrained_sampling`] 会把 message 包进更长的错误文本。
 ///
-/// # JS 兼容
-/// `parameters` 为 JSON `null` 时，TS 在 `schema.type` 上抛 V8 `TypeError`，其 message 被
-/// 外层 `catch` 原样拼接；这里显式复现。布尔/数字/字符串/数组的 `parameters` 在 JS 里属性
-/// 访问不抛错（取到 `undefined`），因此落到第 1 条错误。Rust 侧 `Tool.parameters` 是必填
-/// 字段，不存在 `undefined` 形态。
+/// A null `parameters` value has a separate diagnostic from other non-object values.
 // `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 fn infer_grammar_input_property(tool: &Tool) -> Result<String, crate::error::AiError> {
     let Some(schema) = tool.parameters.as_object() else {
-        // TS 直接读 `schema.type`：`parameters` 为 `null` 时是 TypeError，其 message 被外层
-        // catch 原样拼进错误文本；布尔/数字/字符串/数组则只是取到 `undefined`。
         if tool.parameters.is_null() {
-            return Err(ai_error("Cannot read properties of null (reading 'type')"));
+            return Err(ai_error(
+                "parameters is null. Set parameters to a JSON schema with type object",
+            ));
         }
         return Err(ai_error(
             "grammar constrained sampling requires an object parameter schema",
@@ -821,12 +816,12 @@ fn grammar_variants_of(
         ConstrainedSampling::Raw(value) => {
             let Some(variants) = value.get("variants") else {
                 return Err(ai_error(
-                    "Cannot read properties of undefined (reading 'openai_lark')",
+                    "variants is missing. Add a variants object with the grammar for your provider",
                 ));
             };
             if variants.is_null() {
                 return Err(ai_error(
-                    "Cannot read properties of null (reading 'openai_lark')",
+                    "variants is null. Set variants to an object with the grammar for your provider",
                 ));
             }
             let object = variants.as_object();

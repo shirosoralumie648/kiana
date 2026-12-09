@@ -1,9 +1,12 @@
+//! Versioned desktop preferences with disk loading and atomic replacement.
+
 use std::{fs, io, path::Path};
 
 use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
 use kiana_json::js_object::stringify;
 use serde::{Deserialize, Serialize};
 
+/// Desktop window coordinates and dimensions saved in the user's preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowBounds {
     pub x: i32,
@@ -12,6 +15,7 @@ pub struct WindowBounds {
     pub height: u32,
 }
 
+/// Desktop presentation modes stored with the window state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutMode {
@@ -20,6 +24,7 @@ pub enum LayoutMode {
     Work,
 }
 
+/// Version-one preferences persisted by the desktop shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopStateV1 {
@@ -31,6 +36,7 @@ pub struct DesktopStateV1 {
     pub layout_mode: LayoutMode,
 }
 
+/// Read, format, or version failures while loading or saving desktop preferences.
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopStateError {
     #[error("Desktop state I/O failed")]
@@ -55,6 +61,7 @@ impl Default for DesktopStateV1 {
 }
 
 impl DesktopStateV1 {
+    /// Loads desktop preferences, returning defaults if the file is absent and rejecting future versions.
     pub fn load(path: &Path) -> Result<Self, DesktopStateError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -74,6 +81,7 @@ impl DesktopStateV1 {
         Ok(state)
     }
 
+    /// Atomically saves version-one preferences after checking that the destination can be read by this version.
     pub fn save(&self, path: &Path) -> Result<(), DesktopStateError> {
         if self.version != 1 {
             return Err(DesktopStateError::UnsupportedVersion);

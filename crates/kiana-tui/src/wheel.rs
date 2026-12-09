@@ -27,16 +27,7 @@
 //! - 在非 macOS 构建里 `terminal_accelerates_wheel()` 恒为 `false`（`cfg!` 在编译期展开），
 //!   因此 `Default` 与 `with_platform_default` 总得到 `accelerate = true`。
 
-/// 每个滚轮事件移动的行数，或 `"auto"` 表示按速度加速（TS `WheelScrollLines`）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum WheelScrollLines {
-    /// 固定行数；非有限值或小于 1 时按 1 处理。
-    ///
-    /// 实际使用 `floor` 后的整数部分，所以 `Fixed(2.9)` 每个事件移动 2 行。
-    Fixed(f64),
-    /// 按事件间隔自动加速；`accelerate` 为假时退化为每个事件 1 行。
-    Auto,
-}
+pub use kiana_core::WheelScrollLines;
 
 /// 同一物理滚轮格内的多个事件间隔小于此时（毫秒）。
 ///

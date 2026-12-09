@@ -5,9 +5,11 @@
 //! 这一组测试保护的是“会 abort 进程”的硬约束：
 //! 任何一个 `Persistent` 活过 `Runtime` 会触发
 //! `JS_FreeRuntime: Assertion 'list_empty(&rt->gc_obj_list)' failed`。
-//! 所以 `Drop` 必须先清空 pending/handles/persistents/errors，再泵 job、`run_gc`，
+//! 所以 `Drop` 必须先清空 pending/handles/persistents/errors，再运行 GC，
 //! 最后按字段顺序析构 `ctx` → `rt`（`engine/shutdown.rs`）。
 
+#[path = "native_lifecycle.rs"]
+mod native_lifecycle;
 mod support;
 
 use kiana_extensions::engine::{HostValue, JsEngine};
@@ -57,11 +59,7 @@ fn engine_drop_is_clean_with_live_handles_and_persistents() {
 
 #[test]
 fn drop_with_unpumped_rejecting_microtasks_is_clean() {
-    // 回归（设计文档 §2.8/§10.5）：Drop 里泵 job 产生的未处理拒绝会被 rejection
-    // tracker 登记成新的 `Persistent`。若只在泵之前清一次 `errors`，这个 Persistent
-    // 会活过 `Runtime`，触发
-    // `JS_FreeRuntime: Assertion 'list_empty(&rt->gc_obj_list)' failed` 并 abort
-    // 整个测试进程（exit 134）。所以这里故意不 pump 就 drop。
+    // QuickJS frees queued jobs during runtime teardown without executing them.
     for source in [
         "Promise.resolve().then(() => { throw new Error('late boom'); });",
         "Promise.resolve().then(() => { Promise.reject('plain'); });",
@@ -74,9 +72,25 @@ fn drop_with_unpumped_rejecting_microtasks_is_clean() {
             .engine
             .eval_script::<()>(source, "<drop-unpumped>")
             .expect("schedule the job");
-        // 没有 harness.pump()：job 在 Drop 的清理泵里才执行。
         drop(harness.engine);
     }
+}
+
+#[test]
+fn drop_discards_pending_guest_jobs_without_executing_them() {
+    let harness = Harness::new();
+    let ran = Rc::new(Cell::new(false));
+    let observer = Rc::clone(&ran);
+    harness
+        .engine
+        .register_global("observe", |ctx| {
+            Function::new(ctx.clone(), move || observer.set(true)).map(Function::into_value)
+        })
+        .expect("install job observer");
+    harness.eval::<()>("queueMicrotask(observe)");
+    assert!(harness.engine.runtime().is_job_pending());
+    drop(harness.engine);
+    assert!(!ran.get());
 }
 
 #[test]

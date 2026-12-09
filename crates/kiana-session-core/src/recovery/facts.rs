@@ -1,3 +1,5 @@
+//! Recovery inputs for a Work, including execution evidence and lease state.
+
 use serde::{Deserialize, Serialize};
 
 use super::checkpoint::sha256_hex;
@@ -7,7 +9,7 @@ use super::{
     TranscriptEntryFact, UnknownReason, WorkContextCheckpointV2, WorkContextCheckpointV3,
     json_string,
 };
-
+/// Event that prompted the recovery planner to inspect a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum RecoveryTrigger {
@@ -22,7 +24,7 @@ impl RecoveryTrigger {
         !matches!(self, Self::UserResume { work_uid: target } if target != work_uid)
     }
 }
-
+/// Stage reached during recovery reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryPhase {
@@ -32,6 +34,7 @@ pub enum RecoveryPhase {
     ContextRebuild,
 }
 
+/// Policy that governs how the planner may restore or continue a Work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryMode {
@@ -42,6 +45,7 @@ pub enum RecoveryMode {
     ReplayUserPrompt,
 }
 
+/// Inputs from the transcript, runtime, receipts, and execution history used to plan recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryFacts {
     pub now_ms: u64,
@@ -56,11 +60,13 @@ pub struct RecoveryFacts {
 }
 
 impl RecoveryFacts {
+    /// Serializes the input facts using the shared JSON formatter.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }
 }
 
+/// Ownership and epochs observed at the recovery lease boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseView {
     pub owned: bool,
@@ -70,6 +76,7 @@ pub struct LeaseView {
     pub current_owner_epoch: u64,
 }
 
+/// Storage or runtime source that supplied a recovery fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceSource {
@@ -104,6 +111,7 @@ fn read_digest<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Stri
 }
 
 impl EvidenceLocator {
+    /// Binds an evidence source to a digest of the supplying record's locator.
     pub fn new(source: EvidenceSource, record_locator: &str) -> Self {
         Self {
             source,
@@ -111,11 +119,13 @@ impl EvidenceLocator {
         }
     }
 
+    /// Returns the digest that identifies the supplying record.
     pub fn record_digest(&self) -> &str {
         &self.record_digest
     }
 }
 
+/// Persisted state of an approval relevant to a recoverable operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
@@ -125,6 +135,7 @@ pub enum ApprovalStatus {
     Expired,
 }
 
+/// Identities and digests that bind an approval to one operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalBinding {
     pub args_digest: String,
@@ -161,6 +172,7 @@ pub struct ApprovalFact {
     pub evidence: EvidenceLocator,
 }
 
+/// Terminal outcome used to reconcile runtime, transcript, and receipt evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalKind {
@@ -172,12 +184,14 @@ pub enum TerminalKind {
     NeedsManualReconciliation,
 }
 
+/// Known terminal outcome for an execution run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTerminalFact {
     pub terminal_seq: u64,
     pub kind: TerminalKind,
 }
 
+/// Persisted run state used to reconcile work after interruption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFact {
     pub work_uid: String,
@@ -211,6 +225,7 @@ impl RunFact {
     }
 }
 
+/// Recorded outcome of a tool call in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolOutcome {
@@ -220,6 +235,7 @@ pub enum ToolOutcome {
     OutcomeUnknown,
 }
 
+/// A tool call and any linked result recorded in session history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptCallFact {
     pub key: ExecutionKey,
@@ -229,6 +245,7 @@ pub struct TranscriptCallFact {
     pub evidence: EvidenceLocator,
 }
 
+/// Run lifecycle state inferred from the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum TranscriptRunState {
@@ -238,6 +255,7 @@ pub enum TranscriptRunState {
     Terminal { terminal: RunTerminalFact },
 }
 
+/// Run and call evidence derived from session history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptRunFact {
     pub run_id: String,
@@ -245,6 +263,7 @@ pub struct TranscriptRunFact {
     pub evidence: EvidenceLocator,
 }
 
+/// A user prompt observed in the Work's recovered transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "entry_id")]
 pub enum UserPromptFact {
@@ -253,11 +272,13 @@ pub enum UserPromptFact {
     ReplayDispatched(String),
 }
 
+/// Session transcript evidence available to the recovery planner.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptFacts {
     pub works: Vec<WorkTranscriptFacts>,
 }
 
+/// Entries from the transcript scoped to a single Work.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkTranscriptFacts {
     pub work_uid: String,
@@ -274,6 +295,7 @@ pub struct WorkTranscriptFacts {
     pub workspace_checkpoint_id: Option<String>,
 }
 
+/// Durable receipt attesting to the recorded terminal outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalReceipt {
     pub work_uid: String,
@@ -286,6 +308,7 @@ pub struct TerminalReceipt {
     pub evidence: EvidenceLocator,
 }
 
+/// Persisted background task lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum BackgroundState {
@@ -294,6 +317,7 @@ pub enum BackgroundState {
     Terminal { terminal_seq: u64, notified: bool },
 }
 
+/// Recovery metadata for a background task associated with a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundTaskFact {
     pub task_id: String,
@@ -304,6 +328,7 @@ pub struct BackgroundTaskFact {
     pub evidence: EvidenceLocator,
 }
 
+/// Background task evidence available for recovery decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum BackgroundFact {
@@ -311,6 +336,7 @@ pub enum BackgroundFact {
     Task(BackgroundTaskFact),
 }
 
+/// Reason a tool or background task result arrived too late to attach to its run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LateResultReason {
@@ -319,6 +345,7 @@ pub enum LateResultReason {
     StaleEpoch,
 }
 
+/// Reference to a late result kept for audit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LateResultArchived {
     pub receipt: TerminalReceipt,
@@ -326,6 +353,7 @@ pub struct LateResultArchived {
     pub archived_at_ms: u64,
 }
 
+/// Kind of mismatch between recovery evidence from independent sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceConflictKind {
@@ -343,12 +371,14 @@ pub enum SourceConflictKind {
     ReceiptVsTranscript,
 }
 
+/// A documented contradiction that prevents treating all sources as current.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceConflict {
     pub kind: SourceConflictKind,
     pub evidence: [EvidenceLocator; 2],
 }
 
+/// Audit record emitted while reconciling recovery evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryAudit {
@@ -362,6 +392,7 @@ pub enum RecoveryAudit {
     ReplayAlreadyDispatched,
 }
 
+/// Observed condition that requires explicit reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReconciliationCause {
@@ -370,6 +401,7 @@ pub enum ReconciliationCause {
     DeadLetter,
 }
 
+/// Reason recovery materializes a tool result for transcript consistency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyntheticResultReason {
@@ -379,6 +411,7 @@ pub enum SyntheticResultReason {
     DispatchedWithoutResult,
 }
 
+/// One operation proposed by the recovery planner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "action")]
 pub enum RecoveryAction {
@@ -457,6 +490,7 @@ pub enum RecoveryAction {
     },
 }
 
+/// Expected approval and execution binding checked before a recovered call proceeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedExecutionGuard {
     pub run: ProposalBinding,
@@ -478,6 +512,7 @@ impl RecoveryAction {
     }
 }
 
+/// Input that may change the outcome when an operation is replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NondeterminismSource {
@@ -488,6 +523,7 @@ pub enum NondeterminismSource {
     FilesystemState,
 }
 
+/// Displayable summary of a proposed recovery action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryProposalSummary {
     pub action: super::RecoveryProposalAction,
@@ -508,6 +544,7 @@ pub struct RecoveryReport {
     pub dead_letters: Vec<DeadLetterSummary>,
 }
 
+/// Displayable summary of a recovery attempt that cannot continue automatically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadLetterSummary {
     pub attempts: u8,
@@ -517,11 +554,13 @@ pub struct DeadLetterSummary {
 }
 
 impl RecoveryReport {
+    /// Serializes the dead-letter summary for reporting.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }
 }
 
+/// Displayable description of the event that prompted recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum RecoveryTriggerSummary {
@@ -542,6 +581,7 @@ impl From<&RecoveryTrigger> for RecoveryTriggerSummary {
     }
 }
 
+/// Ordered recovery actions, unresolved conflicts, and audit evidence for a Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRecoveryPlan {
     pub phases_executed: [RecoveryPhase; 4],
@@ -553,6 +593,7 @@ pub struct WorkRecoveryPlan {
 }
 
 impl WorkRecoveryPlan {
+    /// Serializes the recovery plan using the shared JSON formatter.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }

@@ -95,6 +95,8 @@ use reqwest::{RequestBuilder, Response};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::http_dispatcher::{ActiveProxyInfo, HttpDispatcherError, ResolvedProxy};
+
 /// `AbortSignal.timeout(ms)` 触发时 Node `fetch` 抛出的 `DOMException.message`。
 pub const TIMEOUT_MESSAGE: &str = "The operation was aborted due to timeout";
 
@@ -156,10 +158,13 @@ impl FetchError {
     ///   [`node_error_cause`]）；没有可识别的 errno 时取 `reqwest` 源链**最深处**的错误文本
     ///   （Node 的 cause 是 undici 的 socket/DNS/TLS 错误，即最具体的那一层）；没有源链时
     ///   退化为 `reqwest` 自身的 `Display`，两者都为空则无 cause。
-    pub(crate) fn from_reqwest(error: reqwest::Error) -> Self {
-        let cause = node_error_cause(&error).or_else(|| {
+    fn from_reqwest(error: reqwest::Error, policy: Option<&ResolvedProxy>) -> Self {
+        let proxy = policy
+            .filter(|_| error.is_connect() || error.is_request())
+            .and_then(|policy| policy.active_for_url(error.url()?));
+        let cause = node_error_cause(&error, proxy.as_ref()).or_else(|| {
             deepest_source_message(&error).map(|message| FetchErrorCause {
-                message,
+                message: annotate_proxy_cause(message, proxy.as_ref()),
                 code: None,
             })
         });
@@ -167,6 +172,19 @@ impl FetchError {
             message: FETCH_FAILED_MESSAGE.to_string(),
             cause: cause.map(|cause| vec![cause]),
         }
+    }
+}
+
+impl From<HttpDispatcherError> for FetchError {
+    fn from(error: HttpDispatcherError) -> Self {
+        let message = error.to_string();
+        Self::transport(
+            message.clone(),
+            Some(vec![FetchErrorCause {
+                message,
+                code: Some(error.code().as_str().to_owned()),
+            }]),
+        )
     }
 }
 
@@ -234,7 +252,10 @@ fn node_error_code(error: &std::io::Error) -> Option<&'static str> {
 /// - 其它 errno → 保留 OS 文案，只补 `code`。
 ///
 /// 主机名取 `error.url()` 里的目标（Node 打印的是解析后的 IP；`reqwest` 失败后没有该信息）。
-fn node_error_cause(error: &reqwest::Error) -> Option<FetchErrorCause> {
+fn node_error_cause(
+    error: &reqwest::Error,
+    proxy: Option<&ActiveProxyInfo>,
+) -> Option<FetchErrorCause> {
     let io_error = deepest_io_error(error)?;
     let code = node_error_code(io_error)?;
     let url = error.url()?;
@@ -244,16 +265,26 @@ fn node_error_cause(error: &reqwest::Error) -> Option<FetchErrorCause> {
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(raw_host);
     let port = url.port_or_known_default().unwrap_or(0);
-    let message = match code {
-        "ECONNREFUSED" => format!("connect ECONNREFUSED {host}:{port}"),
-        "ETIMEDOUT" => format!("connect ETIMEDOUT {host}:{port}"),
-        "ENOTFOUND" => format!("getaddrinfo ENOTFOUND {host}"),
+    let base = match (code, proxy.is_some()) {
+        ("ECONNREFUSED", true) => "Connection refused".to_owned(),
+        ("ETIMEDOUT", true) => "Connection timed out".to_owned(),
+        ("ENOTFOUND", true) => "Host lookup failed".to_owned(),
+        ("ECONNREFUSED", false) => format!("connect ECONNREFUSED {host}:{port}"),
+        ("ETIMEDOUT", false) => format!("connect ETIMEDOUT {host}:{port}"),
+        ("ENOTFOUND", false) => format!("getaddrinfo ENOTFOUND {host}"),
         _ => io_error.to_string(),
     };
     Some(FetchErrorCause {
-        message,
+        message: annotate_proxy_cause(base, proxy),
         code: Some(code.to_string()),
     })
+}
+
+fn annotate_proxy_cause(message: String, proxy: Option<&ActiveProxyInfo>) -> String {
+    match proxy {
+        Some(proxy) => format!("{message} {}", proxy.via_proxy_suffix()),
+        None => message,
+    }
 }
 
 /// undici 在 `content-length` 与实际字节数不符时的 cause 文案
@@ -362,6 +393,18 @@ pub async fn fetch_with_retry<F>(
 where
     F: Fn() -> RequestBuilder,
 {
+    fetch_with_retry_with_proxy(build, options, None).await
+}
+
+/// Retry a request and attribute errors using the acquired client's proxy policy.
+pub(crate) async fn fetch_with_retry_with_proxy<F>(
+    build: F,
+    options: FetchRetryOptions,
+    proxy: Option<&ResolvedProxy>,
+) -> Result<Response, FetchError>
+where
+    F: Fn() -> RequestBuilder,
+{
     let max_retries = match options.max_retries {
         Some(value) => value.max(0),
         None => DEFAULT_MAX_RETRIES,
@@ -432,7 +475,7 @@ where
             }
             Err(AttemptError::Transport(error)) => {
                 if attempt >= max_retries {
-                    return Err(FetchError::from_reqwest(error));
+                    return Err(FetchError::from_reqwest(error, proxy));
                 }
                 attempt += 1;
             }

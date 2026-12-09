@@ -42,21 +42,21 @@
 
 use std::time::{Duration, Instant};
 
-use kiana_theme::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::text::{is_js_whitespace, truncate_to_width};
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Container};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }

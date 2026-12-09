@@ -67,11 +67,6 @@
 //!   列表（此前恢复的旧列表仍在内存中，测试
 //!   `keeps_the_saved_list_and_saves_nothing_when_personalization_fails`）。
 //!
-//! # 注意事项
-//! - `catalog_base_url` 为 `None` 时两个包装器都不发请求，只使用内置与已缓存模型。
-//! - [`REMOTE_CATALOG_MODEL_TYPES`] 只是对外的类型列表；实际请求的 `?types=` 由
-//!   `catalog_http` 里的 `CATALOG_MODEL_TYPES` 拼接，改动时必须同步两处。
-//! - `local_generated_at` 是内置目录的生成时间；为 `None` 时任何远端目录都视为“更新”。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -93,6 +88,11 @@ use kiana_ai::types::{
 use kiana_ai::utils::model_operations::is_model_type;
 
 use crate::models::catalog_http::{model_type_key, read_catalog, request_catalog};
+
+pub(super) mod gateway;
+mod preflight;
+pub use gateway::{DiscoveryError, DiscoveryResult, ModelCatalogSource};
+pub use preflight::{PreflightResult, effective_thinking_budget, preflight_model};
 
 /// `REMOTE_CATALOG_REFRESH_INTERVAL_MS`（4 小时）。
 ///

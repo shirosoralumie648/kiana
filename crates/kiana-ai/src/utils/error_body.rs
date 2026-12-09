@@ -44,7 +44,7 @@
 //! # 调用方
 //!
 //! `api::{system_one_shared, openrouter_images, llama_cpp_classify, classifier_shared,
-//! openai_responses_shared, bedrock_converse_stream}`；`kiana-compaction` 与
+//! openai_responses_shared, bedrock_converse_stream}`；`kiana-session-core::compaction` 与
 //! `kiana-resources` 复用 [`safe_json_stringify`]。
 
 use crate::utils::text::owned_slice;

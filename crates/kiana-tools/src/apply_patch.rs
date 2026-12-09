@@ -30,7 +30,7 @@
 //!
 //! # 行匹配
 //!
-//! [`seek_sequence`] 按 `exact → trim_end → trim → Unicode 标点归一化(trim)` 逐级放宽，
+//! `seek_sequence` 按 `exact → trim_end → trim → Unicode 标点归一化(trim)` 逐级放宽，
 //! 与参考实现一致。Unicode 归一化把弯引号、各种破折号、特殊空格折叠成 ASCII，使得
 //! 模型写的普通标点可以应用到排版过的源码上。
 //!
@@ -58,7 +58,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use indexmap::IndexMap;
 use kiana_agent_core::types::BoxFuture;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
@@ -77,10 +76,14 @@ use crate::index::streaming_parser::{
 };
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    LineRange, PriorReadStatus, ReadStateRegistry, ToolOperationError, effective_cwd,
+    LineRange, PriorReadStatus, ReadScope, ReadStateRegistry, effective_cwd,
     file_changed_since_read_error, prior_read_verification_error, read_before_write_error,
-    read_file_bytes, read_not_text_error, sandbox_denied_error, write_file_bytes,
+    read_not_text_error, sandbox_denied_error,
 };
+
+#[path = "apply_patch/operations.rs"]
+mod operations;
+pub use operations::{ApplyPatchMetadata, ApplyPatchOperations, LocalApplyPatchOperations};
 
 /// `apply_patch` 工具名（不在 [`crate::index::ToolName`] 的 8 个内置工具里，按模型路由
 /// 条件暴露）。
@@ -292,87 +295,6 @@ pub fn model_matches_pattern(pattern: &str, model: &str) -> bool {
     pattern_index == pattern.len()
 }
 
-/// 文件元数据（`apply_patch` 只需要存在性/类型）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ApplyPatchMetadata {
-    /// 路径是否存在。
-    pub exists: bool,
-    /// 是否是普通文件（目录返回 false）。
-    pub is_file: bool,
-}
-
-/// `apply_patch` 的文件操作抽象（测试可注入失败）。
-// `async_trait` 展开的 Future 方法自带 `#[must_use]`，clippy 看不到宏内属性。
-#[allow(clippy::double_must_use)]
-#[async_trait]
-pub trait ApplyPatchOperations: Send + Sync {
-    /// 读取原始字节。
-    async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError>;
-    /// 写入原始字节。
-    async fn write_file(
-        &self,
-        absolute_path: &Path,
-        contents: &[u8],
-    ) -> Result<(), ToolOperationError>;
-    /// 删除文件。
-    async fn remove_file(&self, absolute_path: &Path) -> Result<(), ToolOperationError>;
-    /// 递归创建目录。
-    async fn create_dir_all(&self, absolute_path: &Path) -> Result<(), ToolOperationError>;
-    /// 查询元数据；不存在返回 `exists=false`，其它 IO 错误原样返回。
-    async fn metadata(
-        &self,
-        absolute_path: &Path,
-    ) -> Result<ApplyPatchMetadata, ToolOperationError>;
-}
-
-/// 本地文件系统实现。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalApplyPatchOperations;
-
-#[async_trait]
-impl ApplyPatchOperations for LocalApplyPatchOperations {
-    async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError> {
-        read_file_bytes(absolute_path).await
-    }
-
-    async fn write_file(
-        &self,
-        absolute_path: &Path,
-        contents: &[u8],
-    ) -> Result<(), ToolOperationError> {
-        write_file_bytes(absolute_path, contents).await
-    }
-
-    async fn remove_file(&self, absolute_path: &Path) -> Result<(), ToolOperationError> {
-        tokio::fs::remove_file(absolute_path)
-            .await
-            .map_err(|error| ToolOperationError::from_io("unlink", absolute_path, error))
-    }
-
-    async fn create_dir_all(&self, absolute_path: &Path) -> Result<(), ToolOperationError> {
-        tokio::fs::create_dir_all(absolute_path)
-            .await
-            .map_err(|error| ToolOperationError::from_io("mkdir", absolute_path, error))
-    }
-
-    async fn metadata(
-        &self,
-        absolute_path: &Path,
-    ) -> Result<ApplyPatchMetadata, ToolOperationError> {
-        match tokio::fs::metadata(absolute_path).await {
-            Ok(metadata) => Ok(ApplyPatchMetadata {
-                exists: true,
-                is_file: metadata.is_file(),
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ApplyPatchMetadata {
-                exists: false,
-                is_file: false,
-            }),
-            Err(error) => Err(ToolOperationError::from_io("stat", absolute_path, error)),
-        }
-    }
-}
-
 /// `apply_patch` 选项。
 #[derive(Clone, Default)]
 pub struct ApplyPatchToolOptions {
@@ -388,6 +310,8 @@ pub struct ApplyPatchToolOptions {
     pub require_read: Option<bool>,
     /// 接受 freeform 配置；诊断由 `ApplyPatchSettings` 提供。
     pub freeform: Option<bool>,
+    /// Collect language-server feedback after all patch changes have been committed.
+    pub diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
 impl ApplyPatchToolOptions {
@@ -442,6 +366,7 @@ struct ApplyPatchExecute {
     read_state: Arc<ReadStateRegistry>,
     parse_mode: ParseMode,
     require_read: bool,
+    diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
 impl ToolDefinitionExecute for ApplyPatchExecute {
@@ -461,6 +386,7 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
                 return Ok(no_op_result());
             }
             let cwd = effective_cwd(&ctx, &self.cwd);
+            let read_state = self.read_state.for_context(ctx.as_ref());
             let policy = self
                 .execution_policy
                 .clone()
@@ -503,10 +429,11 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
                 Box::pin(async move {
                     if let Some(read_paths) = read_paths {
                         for path in read_paths {
-                            self.require_prior_read(&path).await?;
+                            self.require_prior_read(&read_state, &path).await?;
                         }
                     }
-                    self.apply(&policy, &cwd, &hunks)
+                    throw_if_aborted()?;
+                    self.apply(&policy, &cwd, &hunks, signal, &read_state)
                         .await
                         .map_err(|error| apply_error(error.to_string()))
                 })
@@ -520,7 +447,11 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
 }
 
 impl ApplyPatchExecute {
-    async fn require_prior_read(&self, path: &Path) -> Result<(), AgentToolError> {
+    async fn require_prior_read(
+        &self,
+        read_state: &ReadScope,
+        path: &Path,
+    ) -> Result<(), AgentToolError> {
         let metadata = self
             .operations
             .metadata(path)
@@ -529,7 +460,7 @@ impl ApplyPatchExecute {
         if !metadata.exists || !metadata.is_file {
             return Ok(());
         }
-        match self.read_state.check_prior_read(path) {
+        match read_state.check_prior_read(path) {
             PriorReadStatus::Fresh(_) => Ok(()),
             PriorReadStatus::Missing => Err(read_before_write_error(path)),
             PriorReadStatus::Changed(reason) => Err(file_changed_since_read_error(path, &reason)),
@@ -545,6 +476,8 @@ impl ApplyPatchExecute {
         policy: &ExecutionPolicy,
         cwd: &str,
         hunks: &[Hunk],
+        signal: Option<&CancellationToken>,
+        read_state: &ReadScope,
     ) -> Result<AgentToolResult<JsonValue>, ApplyPatchError> {
         let mut state: IndexMap<PathBuf, PlannedEntry> = IndexMap::new();
 
@@ -609,8 +542,10 @@ impl ApplyPatchExecute {
                             source.change = ChangeKind::MoveFrom;
                             source.display_path = path.clone();
                         }
+                        let mode = state[&absolute].mode.clone();
                         {
                             let destination_entry = state.get_mut(&destination).expect("inserted");
+                            destination_entry.mode = mode;
                             destination_entry.current = Some(new_contents);
                             destination_entry.change = ChangeKind::MoveTo;
                             destination_entry.display_path = move_path.clone();
@@ -676,19 +611,21 @@ impl ApplyPatchExecute {
                     JsonValue::String(old_text.clone()),
                 );
             }
-            let _ = path;
             files.push(JsonValue::Object(detail));
         }
 
         // 写盘：先写/改，再删除（move 先写目标再删源）。任何失败都回滚。
-        let mut touched: IndexMap<PathBuf, Option<String>> = IndexMap::new();
+        if signal.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ApplyPatchError::Apply("Operation aborted".into()));
+        }
+        let mut touched: IndexMap<PathBuf, (Option<String>, Option<std::fs::Permissions>)> =
+            IndexMap::new();
         for (path, entry) in &state {
-            if entry.original == entry.current {
+            if entry.original == entry.current && entry.mode == entry.original_mode {
                 continue;
             }
-            let original = entry.original.clone();
-            if entry.current.is_some() {
-                let contents = entry.current.clone().expect("checked");
+            let original = (entry.original.clone(), entry.original_mode.clone());
+            if let Some(contents) = &entry.current {
                 if let Some(parent) = path.parent()
                     && let Err(error) = self.operations.create_dir_all(parent).await
                 {
@@ -699,8 +636,17 @@ impl ApplyPatchExecute {
                         &unrestored,
                     )));
                 }
-                if let Err(error) = self.operations.write_file(path, contents.as_bytes()).await {
-                    touched.entry(path.clone()).or_insert(original);
+                let mode = (entry.mode != entry.original_mode)
+                    .then(|| entry.mode.clone())
+                    .flatten();
+                if let Err((error, modified)) = self
+                    .operations
+                    .replace_file(path, contents.as_bytes(), mode)
+                    .await
+                {
+                    if modified {
+                        touched.entry(path.clone()).or_insert(original);
+                    }
                     let unrestored = rollback(&*self.operations, &touched).await;
                     return Err(ApplyPatchError::Io(rollback_error_message(
                         error.message,
@@ -711,11 +657,11 @@ impl ApplyPatchExecute {
             }
         }
         for (path, entry) in &state {
-            if entry.original == entry.current {
+            if entry.original == entry.current && entry.mode == entry.original_mode {
                 continue;
             }
             if entry.current.is_none() && entry.original.is_some() {
-                let original = entry.original.clone();
+                let original = (entry.original.clone(), entry.original_mode.clone());
                 if let Err(error) = self.operations.remove_file(path).await {
                     touched.entry(path.clone()).or_insert(original);
                     let unrestored = rollback(&*self.operations, &touched).await;
@@ -735,52 +681,71 @@ impl ApplyPatchExecute {
         // 刚 patch 完再 edit 它们不应被拒；补丁没出现过的行仍然要重新 `read`。
         // Move 目标（MoveTo）的内容来自磁盘上的源文件，模型未必读过，保守地不登记。
         for (path, entry) in &state {
+            if entry.current.is_none() && entry.original.is_some() {
+                read_state.invalidate(path);
+            }
             if let Some(contents) = &entry.current
                 && entry.original != entry.current
             {
                 match entry.change {
                     ChangeKind::Add => {
-                        self.read_state
-                            .record_write(path, contents.as_bytes(), true);
+                        read_state.record_write(path, contents.as_bytes(), true);
                     }
                     ChangeKind::Update => {
                         let ranges = added_ranges.get(path).cloned().unwrap_or_default();
-                        self.read_state
-                            .record_write_ranges(path, contents.as_bytes(), ranges);
+                        read_state.record_write_ranges(path, contents.as_bytes(), ranges);
                     }
                     ChangeKind::Delete | ChangeKind::MoveFrom | ChangeKind::MoveTo => {
-                        self.read_state
-                            .record_write(path, contents.as_bytes(), false);
+                        read_state.record_write(path, contents.as_bytes(), false);
                     }
                 }
             }
         }
 
-        let summary = if summary_lines.is_empty() {
-            "No files were modified.".to_string()
-        } else {
-            format!(
-                "Success. Updated the following files:\n{}",
-                summary_lines.join("\n")
-            )
-        };
-        let mut details = serde_json::Map::new();
-        details.insert("files".to_string(), JsonValue::Array(files));
-        details.insert("patch".to_string(), JsonValue::String(combined_patch));
-        details.insert("summary".to_string(), JsonValue::String(summary.clone()));
+        let mut result = applied_patch_result(files, combined_patch, summary_lines);
+        let saved_paths = state.iter().filter_map(|(path, entry)| {
+            (entry.current.is_some() && touched.contains_key(path)).then_some(path.as_path())
+        });
+        crate::lsp::edit_diagnostics::append_diagnostics(
+            self.diagnostics_on_edit.as_ref(),
+            &mut result,
+            saved_paths,
+            signal,
+        )
+        .await;
+        Ok(result)
+    }
+}
 
-        Ok(AgentToolResult {
-            content: vec![UserContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: summary,
-                text_signature: None,
-            })],
-            details: JsonValue::Object(details),
-            structured_content: None,
-            usage: None,
-            is_error: None,
-            terminate: None,
-        })
+fn applied_patch_result(
+    files: Vec<JsonValue>,
+    combined_patch: String,
+    summary_lines: Vec<String>,
+) -> AgentToolResult<JsonValue> {
+    let summary = if summary_lines.is_empty() {
+        "No files were modified.".to_string()
+    } else {
+        format!(
+            "Success. Updated the following files:\n{}",
+            summary_lines.join("\n")
+        )
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("files".to_string(), JsonValue::Array(files));
+    details.insert("patch".to_string(), JsonValue::String(combined_patch));
+    details.insert("summary".to_string(), JsonValue::String(summary.clone()));
+
+    AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: summary,
+            text_signature: None,
+        })],
+        details: JsonValue::Object(details),
+        structured_content: None,
+        usage: None,
+        is_error: None,
+        terminate: None,
     }
 }
 
@@ -825,6 +790,8 @@ struct PlannedEntry {
     original: Option<String>,
     /// 应用完当前 hunk 之后的计划内容；`None` 表示删除。
     current: Option<String>,
+    original_mode: Option<std::fs::Permissions>,
+    mode: Option<std::fs::Permissions>,
     change: ChangeKind,
     display_path: String,
 }
@@ -859,9 +826,19 @@ async fn ensure_entry(
         return Ok(());
     }
     let original = read_optional_text(operations, path).await?;
+    let mode = if original.is_some() {
+        operations
+            .permissions(path)
+            .await
+            .map_err(|error| ApplyPatchError::Io(error.message))?
+    } else {
+        None
+    };
     state.insert(
         path.to_path_buf(),
         PlannedEntry {
+            mode: mode.clone(),
+            original_mode: mode,
             original,
             current: None,
             change: ChangeKind::Update,
@@ -910,10 +887,10 @@ async fn read_optional_text(
 /// 而磁盘上可能仍有半写入的内容。
 async fn rollback(
     operations: &dyn ApplyPatchOperations,
-    touched: &IndexMap<PathBuf, Option<String>>,
+    touched: &IndexMap<PathBuf, (Option<String>, Option<std::fs::Permissions>)>,
 ) -> Vec<PathBuf> {
     let mut unrestored = Vec::new();
-    for (path, original) in touched.iter().rev() {
+    for (path, (original, mode)) in touched.iter().rev() {
         let restored = match original {
             Some(contents) => {
                 let mut restored = true;
@@ -922,15 +899,11 @@ async fn rollback(
                 {
                     restored = false;
                 }
-                if restored
-                    && operations
-                        .write_file(path, contents.as_bytes())
-                        .await
-                        .is_err()
-                {
-                    restored = false;
-                }
                 restored
+                    && operations
+                        .replace_file(path, contents.as_bytes(), mode.clone())
+                        .await
+                        .is_ok()
             }
             None => operations.remove_file(path).await.is_ok(),
         };
@@ -1001,9 +974,12 @@ fn resolve_patch_path(
     path: &str,
 ) -> Result<PathBuf, AgentToolError> {
     let absolute = resolve_to_cwd(path, cwd);
-    policy
+    let resolved = policy
         .resolve_write_target(APPLY_PATCH_TOOL_NAME, &absolute)
-        .map_err(sandbox_denied_error)
+        .map_err(sandbox_denied_error)?;
+    crate::atomic_write::reject_terminal_link(&absolute)
+        .map_err(|error| apply_error(error.message))?;
+    Ok(resolved)
 }
 
 fn no_op_result() -> AgentToolResult<JsonValue> {
@@ -1354,6 +1330,7 @@ pub fn create_apply_patch_tool_definition(
                 strict: kiana_ai::types::StrictMode::Prefer,
             },
         )),
+        #[cfg(feature = "tui")]
         render_shell: None,
         prepare_arguments: Some(Arc::new(prepare_apply_patch_arguments)),
         output_schema: None,
@@ -1373,8 +1350,11 @@ pub fn create_apply_patch_tool_definition(
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
             parse_mode: options.parse_mode.unwrap_or_default(),
             require_read: options.require_read.unwrap_or_default(),
+            diagnostics_on_edit: options.diagnostics_on_edit,
         }),
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }

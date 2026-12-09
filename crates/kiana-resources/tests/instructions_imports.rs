@@ -310,7 +310,7 @@ async fn imports_reject_outside_roots_urls_directories_and_symlink_escapes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn imports_use_nearest_project_root_agent_and_configured_roots() {
+async fn project_imports_use_nearest_project_root_and_additional_roots_only() {
     let dirs = TestDirs::new();
     let cwd = dirs.project("repo/nested");
     let repo = dirs.project("repo");
@@ -330,7 +330,10 @@ async fn imports_use_nearest_project_root_agent_and_configured_roots() {
     );
     let loader = new_loader(&dirs, |options| {
         options.cwd = path_string(&cwd);
-        options.additional_instruction_dirs = vec!["../../../additional".into()];
+        options.additional_instruction_dirs =
+            ["../../../additional", "../../../agent", "../../../managed"]
+                .map(str::to_owned)
+                .into();
     });
     loader
         .reload(None)
@@ -339,32 +342,236 @@ async fn imports_use_nearest_project_root_agent_and_configured_roots() {
     let result = loader.get_instructions();
     assert_eq!(
         paths(&result),
-        [
-            &managed_root,
-            &root,
-            &project,
-            &agent,
-            &managed,
-            &additional
-        ]
-        .map(|path| raw_path(path))
+        [&managed_root, &root, &project, &additional].map(|path| raw_path(path))
     );
+    assert_eq!(result.diagnostics.len(), 3);
+    for (index, (token, denied)) in [
+        ("../../outer.md", outer),
+        ("../../../agent/agent.md", agent),
+        ("../../../managed/part.md", managed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_warning(
+            &result,
+            index,
+            &raw_path(&root),
+            format!(
+                "Import {token} in {} rejected: outside allowed roots",
+                raw_path(&root)
+            ),
+        );
+        assert!(
+            result
+                .files
+                .iter()
+                .all(|file| file.path != raw_path(&denied))
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn imports_reject_sensitive_paths_and_excludes_at_every_depth() {
+    let dirs = TestDirs::new();
+    let user = write_file(&dirs.agent_dir, "AGENTS.md", "@auth.json @user-note.md");
+    for name in ["auth.json", "mcp-auth.json", "user-note.md"] {
+        write_file(&dirs.agent_dir, name, "fixture only");
+    }
+    let managed = write_file(
+        dirs.temp.path(),
+        "managed/MANAGED.md",
+        "@.env.local @managed-note.md",
+    );
+    for name in [".env.local", "managed-note.md"] {
+        write_file(managed.parent().unwrap(), name, "fixture only");
+    }
+    let root = write_file(
+        &dirs.cwd,
+        "AGENTS.md",
+        "@../agent/auth.json @hub.md @.env @blocked/ignore.md",
+    );
+    let hub = write_file(
+        &dirs.cwd,
+        "hub.md",
+        concat!(
+            "@../agent/mcp-auth.json @keys/example.KEY @keys/example.pem @sessions/record.md ",
+            "@sub/../blocked/ignore.md @available.md",
+        ),
+    );
+    for name in [
+        ".env",
+        "keys/example.KEY",
+        "keys/example.pem",
+        "sessions/record.md",
+        "blocked/ignore.md",
+    ] {
+        write_file(&dirs.cwd, name, "fixture only");
+    }
+    let nested = write_file(
+        &dirs.cwd,
+        "sub/AGENTS.md",
+        "@../blocked/ignore.md @../../agent/user-note.md",
+    );
+    let available = write_file(&dirs.cwd, "available.md", "public text");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            dirs.cwd.join("blocked/ignore.md"),
+            dirs.cwd.join("blocked-alias.md"),
+        )
+        .unwrap();
+        symlink(dirs.cwd.join(".env"), dirs.cwd.join("sensitive-alias.md")).unwrap();
+        symlink(&available, dirs.cwd.join("sessions/public.md")).unwrap();
+        symlink(dirs.cwd.join("sessions"), dirs.cwd.join("notes")).unwrap();
+        std::fs::write(
+            &hub,
+            format!(
+                "{} @blocked-alias.md @sensitive-alias.md @notes/public.md",
+                std::fs::read_to_string(&hub).unwrap()
+            ),
+        )
+        .unwrap();
+    }
+    settings(
+        &dirs,
+        json!({"managedFile":path_string(&managed), "exclude":["blocked/**"]}),
+    );
+    let loader = new_loader(&dirs, |_| {});
+    loader
+        .reload(None)
+        .await
+        .expect("reload scoped instructions");
+    let result = loader.get_instructions();
+    assert_eq!(
+        paths(&result),
+        [
+            managed,
+            dirs.temp.path().join("managed/managed-note.md"),
+            user,
+            dirs.agent_dir.join("user-note.md"),
+            root,
+            hub,
+            available
+        ]
+        .map(|path| raw_path(&path))
+    );
+    for (token, reason) in [
+        (".env.local", "sensitive credential"),
+        ("auth.json", "sensitive credential"),
+        ("../agent/auth.json", "sensitive credential"),
+        ("../agent/mcp-auth.json", "sensitive credential"),
+        (".env", "sensitive credential"),
+        ("keys/example.KEY", "sensitive credential"),
+        ("keys/example.pem", "sensitive credential"),
+        ("sessions/record.md", "sensitive credential"),
+        ("blocked/ignore.md", "excluded instruction path"),
+        ("sub/../blocked/ignore.md", "excluded instruction path"),
+    ] {
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == DiagnosticKind::Warning
+                    && diagnostic
+                        .message
+                        .starts_with(&format!("Import {token} in "))
+                    && diagnostic.message.contains(reason)),
+            "missing warning for {token}: {:?}",
+            result.diagnostics
+        );
+    }
+    #[cfg(unix)]
+    for token in ["blocked-alias.md", "sensitive-alias.md", "notes/public.md"] {
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .starts_with(&format!("Import {token} in "))
+        }));
+    }
+
+    let result = loader.load_nested_instructions(&[nested.parent().unwrap().to_owned()]);
+    assert_eq!(paths(&result), [raw_path(&nested)]);
+    let messages: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].ends_with("excluded instruction path"));
+    assert!(messages[1].ends_with("outside allowed roots"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn user_imports_into_workspace_cannot_pass_private_scope_downstream() {
+    let dirs = TestDirs::new();
+    let user = write_file(&dirs.agent_dir, "AGENTS.md", "@../project/notes.md");
+    let notes = write_file(&dirs.cwd, "notes.md", "@../agent/user-note.md");
+    write_file(&dirs.agent_dir, "user-note.md", "private fixture");
+    let loader = new_loader(&dirs, |_| {});
+    loader
+        .reload(None)
+        .await
+        .expect("reload scoped instructions");
+    let result = loader.get_instructions();
+    assert_eq!(paths(&result), [raw_path(&user), raw_path(&notes)]);
     assert_eq!(result.diagnostics.len(), 1);
+    let path = raw_path(&notes);
     assert_warning(
         &result,
         0,
-        &raw_path(&root),
-        format!(
-            "Import ../../outer.md in {} rejected: outside allowed roots",
-            raw_path(&root)
-        ),
+        &path,
+        format!("Import ../agent/user-note.md in {path} rejected: outside allowed roots"),
     );
-    assert!(
-        result
-            .files
-            .iter()
-            .all(|file| file.path != raw_path(&outer))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn imports_reject_nul_nontext_and_oversized_files_even_without_prompt_budgets() {
+    let dirs = TestDirs::new();
+    let root = write_file(
+        &dirs.cwd,
+        "AGENTS.md",
+        "@nul.md @image.png @oversized.txt @README",
     );
+    std::fs::write(dirs.cwd.join("nul.md"), b"dummy\0content").expect("write binary fixture");
+    write_file(
+        &dirs.cwd,
+        "image.png",
+        "ordinary fixture with a nontext extension",
+    );
+    let oversized =
+        std::fs::File::create(dirs.cwd.join("oversized.txt")).expect("create oversized fixture");
+    oversized
+        .set_len(4 * 1024 * 1024 + 1)
+        .expect("enlarge fixture");
+    drop(oversized);
+    let readme = write_file(&dirs.cwd, "README", "extensionless text");
+    settings(&dirs, json!({"maxFileBytes":0, "maxBytes":0}));
+    let loader = new_loader(&dirs, |_| {});
+    loader.reload(None).await.expect("reload bounded files");
+
+    let result = loader.get_instructions();
+    let root = raw_path(&root);
+    assert_eq!(paths(&result), [&root, &raw_path(&readme)]);
+    assert_eq!(result.diagnostics.len(), 3);
+    let source_dir = Path::new(&root).parent().expect("instruction directory");
+    for (index, (name, reason)) in [
+        ("nul.md", "contains NUL bytes"),
+        ("image.png", "unsupported text file extension"),
+        ("oversized.txt", "exceeds the 4194304-byte read limit"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = path_string(&source_dir.join(name));
+        assert_warning(
+            &result,
+            index,
+            &path,
+            format!("Instruction file {path} rejected: {reason}"),
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -467,7 +674,8 @@ async fn imports_respect_budget_escape_and_global_dedup() {
         } else {
             assert_eq!(view[2].path, path_string(&cwd.join("details&.md")));
             assert_eq!(view[2].content.as_bytes(), closer.as_bytes());
-            assert_eq!(prompt.matches(closer).count(), 4);
+            assert_eq!(prompt.matches(closer).count(), 3);
+            assert!(prompt.contains("&lt;/project_instructions>"));
         }
     }
 }

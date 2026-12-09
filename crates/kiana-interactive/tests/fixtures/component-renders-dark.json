@@ -41,8 +41,16 @@
   "themeSelector": [
     "────────────────────────────────────────────────────────────────────────────────",
     "  system",
-    "→ dark        (current)",
+    "  catppuccin",
+    "  daltonized-dark",
+    "→ dark             (current)",
+    "  github-dark",
+    "  high-contrast",
+    "  islands-dark",
+    "  islands-light",
     "  light",
+    "  nord",
+    "  (4/11)",
     "────────────────────────────────────────────────────────────────────────────────"
   ],
   "showImages": [

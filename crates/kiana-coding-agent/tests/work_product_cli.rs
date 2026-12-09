@@ -67,6 +67,7 @@ async fn record(
             arguments: Some(arguments),
             output: Some(output),
             status: "succeeded".to_owned(),
+            host_builtin: Some(true),
         });
     }
     store.finish(SESSION, &result).await.unwrap();
@@ -404,7 +405,7 @@ fn seed_git_fixture(workspace: &Workspace) {
         ),
         (
             "94f3610c08588440112ed977376f26a8fba169b0",
-            concat!("789c4bcac94f52b060c82fca4ccfcc4bcc010028ab054d",),
+            "789c4bcac94f52b060c82fca4ccfcc4bcc010028ab054d",
         ),
         (
             "a4f2e54aee6375a10d1698279b9283b383d1dfbe",
@@ -562,4 +563,110 @@ fn worktree_lifecycle_carries_dirty_and_inherits_only_parent_trust() {
     let empty = workspace.run(&["worktree", "list", "--json"]);
     code(&empty, 0);
     assert_eq!(json_output(&empty)["worktrees"], json!([]));
+}
+
+#[tokio::test]
+async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() {
+    let workspace = Workspace::new();
+    let directory = workspace.root().join("continuity/work");
+    let store = DurableWorkStore::new(&directory);
+    let mut ids = Vec::new();
+    for host_builtin in [Some(true), Some(false), None] {
+        let work_id = store.allocate_work_id(SESSION).await.unwrap();
+        let request = WorkRequest {
+            protocol: WORK_PROTOCOL_VERSION,
+            work_id,
+            run_id: RunId::new(format!("run-prov-{}", work_id.0)),
+            plan_id: None,
+            profile: "general-purpose".to_owned(),
+            prompt: "Run cargo test".to_owned(),
+            mode: WorkMode::Task,
+            approval: WorkApproval::Headless,
+            recovery: WorkRecovery::Fail,
+            acceptance_policy: WorkAcceptancePolicy::ReportOnly,
+            acceptance_criteria: vec!["tests_passed:cargo test".to_owned()],
+            workdir: Some(workspace.cwd.display().to_string()),
+            isolation: None,
+            depth: 1,
+            max_turns: None,
+            token_budget: None,
+            timeout_seconds: None,
+            max_calls: None,
+            read_only: false,
+            resumable: false,
+            profile_hash: None,
+        };
+        store
+            .begin(WorkRecord::new(request.clone(), SESSION, None, None, 100))
+            .await
+            .unwrap();
+        let mut result = WorkResult::failure(&request, "fixture", 100, 200);
+        result.terminal = WorkTerminal::Success { output: None };
+        let arguments = json!({"command": "cargo test"});
+        let output = json!("test result: ok. 1 passed; 0 failed; 0 ignored");
+        use kiana_session::acceptance::{AcceptanceContext, ExecutionRecord, evaluate_acceptance};
+        let mut execution = ExecutionRecord::record(
+            "bash",
+            arguments.clone(),
+            output.as_str().unwrap(),
+            kiana_session::subagent::result::ReceiptStatus::Succeeded,
+            1,
+        );
+        execution.receipt.host_builtin = host_builtin;
+        let live = evaluate_acceptance(
+            &request.acceptance_criteria,
+            &AcceptanceContext::new(&workspace.cwd, &[execution]),
+        );
+        result.evidence.push(WorkEvidence {
+            seq: 1,
+            tool: "bash".to_owned(),
+            tool_call_id: Some("call-1".to_owned()),
+            args_sha256: sha256_json(&arguments),
+            output_sha256: sha256_json(&output),
+            arguments: Some(arguments),
+            output: Some(output),
+            status: "succeeded".to_owned(),
+            host_builtin,
+        });
+        store.finish(SESSION, &result).await.unwrap();
+        ids.push((work_id.0, host_builtin, live.all_hold()));
+    }
+    drop(store);
+
+    let reader = DurableWorkStore::new(&directory);
+    for (id, host_builtin, live_passed) in ids {
+        let expected_exit = if host_builtin == Some(true) { 0 } else { 2 };
+        let ops_report = kiana_session::work_ops::check_work(
+            &reader,
+            SESSION,
+            &id.to_string(),
+            Some(&workspace.cwd),
+        )
+        .await;
+        assert_eq!(
+            ops_report.exit_code as i32,
+            expected_exit,
+            "work_ops check mismatch for host_builtin={host_builtin:?}: {}",
+            ops_report.to_json()
+        );
+
+        let cli = invoke(
+            &workspace,
+            &[
+                "work",
+                "check",
+                &id.to_string(),
+                "--session",
+                SESSION,
+                "--ci",
+            ],
+        );
+        code(&cli, expected_exit);
+        let parsed = json_output(&cli);
+        assert_eq!(parsed["exitCode"], expected_exit);
+        assert_eq!(parsed["ok"], live_passed);
+        if expected_exit == 2 {
+            assert_eq!(parsed["status"], "unverifiable");
+        }
+    }
 }

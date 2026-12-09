@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
-use kiana_permissions::{PermissionRequest, resolve_permission_path};
+use kiana_policy::{PermissionRequest, resolve_permission_path};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};

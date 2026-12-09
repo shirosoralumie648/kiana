@@ -348,7 +348,7 @@ fn lock_ledger(directory: &Path) -> Result<Option<File>, CliError> {
             Err(error) => return Err(storage(error)),
         };
         loop {
-            // 文件描述符在读取账本期间保持有效。
+            // SAFETY: file keeps the descriptor open for this nonblocking lock attempt.
             let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
             if result == 0 {
                 return Ok(Some(file));
@@ -580,11 +580,22 @@ fn check(header: &WorkHeader, options: &Options<'_>) -> (Value, i32) {
                     .ok()
                     .filter(|path| path.is_dir())
             });
+        let has_unproven_shell = result.evidence.iter().any(|evidence| {
+            kiana_session::acceptance::is_shell_tool(&evidence.tool)
+                && evidence.host_builtin != Some(true)
+        });
         let executions = if verified {
             result
                 .evidence
                 .iter()
                 .filter_map(|evidence| {
+                    // 与实时验收一致：只采信宿主签发 `host_builtin == Some(true)` 的内建 shell 回执；
+                    // 扩展遮蔽 (`Some(false)`) 或旧记录缺失来源 (`None`) 返回 unverifiable。
+                    if evidence.host_builtin != Some(true)
+                        || !kiana_session::acceptance::is_shell_tool(&evidence.tool)
+                    {
+                        return None;
+                    }
                     let status = serde_json::from_value::<ReceiptStatus>(json!(evidence.status))
                         .unwrap_or(ReceiptStatus::Failed);
                     let output_text = evidence
@@ -671,14 +682,20 @@ fn check(header: &WorkHeader, options: &Options<'_>) -> (Value, i32) {
                         };
                         ("failed", code, leaf.detail.clone())
                     } else {
-                        let code = if leaf.detail.starts_with("path is outside")
+                        let (code, detail) = if leaf.detail.starts_with("path is outside")
                             || leaf.detail.starts_with("refusing to follow symlink")
                         {
-                            "path_outside_workdir"
+                            ("path_outside_workdir", leaf.detail.clone())
+                        } else if criterion.starts_with("tests_passed:") && has_unproven_shell {
+                            (
+                                "criterion_unverifiable",
+                                "Recorded shell receipt lacks host built-in execution provenance"
+                                    .to_owned(),
+                            )
                         } else {
-                            "criterion_unverifiable"
+                            ("criterion_unverifiable", leaf.detail.clone())
                         };
-                        ("unchecked", code, leaf.detail.clone())
+                        ("unchecked", code, detail)
                     }
                 }
             };

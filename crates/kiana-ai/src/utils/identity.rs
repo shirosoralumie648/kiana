@@ -12,7 +12,7 @@
 //!
 //! 多数适配器在请求头里声明“是谁在调用”：一个 `User-Agent`，
 //! 以及可选的服务商专用归属头（OpenRouter 的 `HTTP-Referer`/`X-OpenRouter-*`、NVIDIA 的
-//! `X-BILLING-INVOKE-ORIGIN`、OpenCode 的 `x-opencode-client` / `x-opencode-session`）。
+//! `X-BILLING-INVOKE-ORIGIN`）。
 //! 这些头由三层身份合并而来：
 //!
 //! 1. 创建 [`crate::models::Models`] 时的默认 identity（`CreateModelsOptions.identity`）；
@@ -28,10 +28,9 @@
 //! - UA：[`format_user_agent`] 生成 `kiana/<version> (<platform>; <runtime>; <arch>)`；
 //!   `short` 模式只输出 `kiana`，`{ custom }` 原样输出，运行时不可用时输出
 //!   `kiana/<version> (browser)`。
-//! - attribution：[`get_attribution_headers`] 按 OpenRouter → NVIDIA → OpenCode 的顺序判定
+//! - attribution：[`get_attribution_headers`] 按 OpenRouter → NVIDIA 的顺序判定
 //!   目标，命中第一个即返回；identity 没有 attribution（`None` 或 `Some(None)`）时返回空表。
-//! - 会话头：[`get_open_code_session_headers`] 只在目标属于 OpenCode 且会话 id 非空时返回
-//!   `x-opencode-session`。
+//! - 会话头：[`get_open_code_session_headers`] 保留对外签名以兼容调用方，现恒返回 `None`。
 //! - 包装器：[`with_client_identity`] 不复制 `Models`，只是把所有方法委托给原对象，并在
 //!   请求类方法上把默认 identity 合并进 `options`。
 //!
@@ -48,7 +47,7 @@
 //!   探测没有超时：若 `bun`/`node` 可执行文件挂起，首次调用会一直等待。
 //! - **目标判定混用两种规则**：OpenRouter 用**子串**匹配 `openrouter.ai`（对齐 TS 的
 //!   `baseUrl.includes(...)`，因此 `not-a-url-openrouter.ai` 这类非法 URL 也会命中）；
-//!   NVIDIA/OpenCode 用 `url::Url` 解析后的 **hostname 精确相等**（解析失败为 false）。
+//!   NVIDIA 用 `url::Url` 解析后的 **hostname 精确相等**（解析失败为 false）。
 //!   两者不能互相替换，修改前先看 `spec/ai-core.md` §2.2.22。
 //! - **头名大小写与顺序是契约**：`get_identity_headers` 先写 `User-Agent`，再写 attribution；
 //!   测试 `identity_headers_put_user_agent_first` 锁定该顺序。header 名沿用各渠道要求的
@@ -96,7 +95,7 @@ pub static KIANA_ATTRIBUTION: LazyLock<ClientAttribution> =
 
 /// 请求目标的 provider 与端点。
 ///
-/// 只用于选择 attribution 渠道与是否添加 OpenCode 会话头，不参与请求 URL 的构造。两个字段
+/// 只用于选择 attribution 渠道，不参与请求 URL 的构造。两个字段
 /// 都按原值参与判定：`provider` 名优先于 URL（例如 provider 为 `openrouter` 时即使 base URL
 /// 指向别处也算 OpenRouter）；反之 URL 也能让自定义 provider 命中渠道。
 ///
@@ -105,7 +104,7 @@ pub static KIANA_ATTRIBUTION: LazyLock<ClientAttribution> =
 pub struct ClientIdentityTarget {
     /// provider id。
     pub provider: String,
-    /// 请求的 base URL；OpenRouter 做子串匹配，NVIDIA/OpenCode 做 hostname 精确匹配。
+    /// 请求的 base URL；OpenRouter 做子串匹配，NVIDIA 做 hostname 精确匹配。
     pub base_url: String,
 }
 
@@ -120,7 +119,6 @@ impl ClientIdentityTarget {
 }
 
 const NVIDIA_NIM_HOST: &str = "integrate.api.nvidia.com";
-const OPENCODE_HOST: &str = "opencode.ai";
 
 /// 逐字段合并身份；后者优先，`undefined` 字段跳过（`null` attribution **会**覆盖）。
 ///
@@ -337,14 +335,6 @@ fn is_nvidia_nim(target: &ClientIdentityTarget) -> bool {
     target.provider == "nvidia" || matches_host(&target.base_url, NVIDIA_NIM_HOST)
 }
 
-// OpenCode 有两个 provider 别名（`opencode` 与 `opencode-go`），URL 侧同样要求 hostname
-// 精确相等；`opencode.ai.evil.example` 不会命中。
-fn is_open_code(target: &ClientIdentityTarget) -> bool {
-    target.provider == "opencode"
-        || target.provider == "opencode-go"
-        || matches_host(&target.base_url, OPENCODE_HOST)
-}
-
 /// `name.charAt(0).toUpperCase() + name.slice(1)`：只大写第一个 UTF-16 码元。
 ///
 /// `charAt(0)` 取的是**码元**：若名字以非 BMP 字符（代理对）开头，`toUpperCase()` 保持该
@@ -365,19 +355,18 @@ fn capitalize_first(name: &str) -> String {
 
 /// `getAttributionHeaders(target, identity?)`。
 ///
-/// 优先级：openrouter > nvidia > opencode。空 attribution 返回空 map。
+/// 优先级：openrouter > nvidia。空 attribution 返回空 map。
 ///
 /// # 返回值
 ///
 /// 头名使用各渠道要求的原始大小写（OpenRouter 为 `HTTP-Referer`、`X-OpenRouter-Title`、
-/// `X-OpenRouter-Categories`；NVIDIA 为 `X-BILLING-INVOKE-ORIGIN`；OpenCode 为
-/// `x-opencode-client`），值都是 `Some`。没有 attribution 或目标不属于任何渠道时返回**空
-/// 表**而不是 `None`，调用方可以直接遍历合并。
+/// `X-OpenRouter-Categories`；NVIDIA 为 `X-BILLING-INVOKE-ORIGIN`），值都是 `Some`。没有
+/// attribution 或目标不属于任何渠道时返回**空表**而不是 `None`，调用方可以直接遍历合并。
 ///
 /// # 渠道判定
 ///
-/// 三个分支互斥且按 OpenRouter → NVIDIA → OpenCode 顺序短路：命中第一个即返回，同时满足
-/// 多个条件时不会叠加头。`X-OpenRouter-Categories` 只在 `categories` 非空时添加，
+/// 两个分支互斥且按 OpenRouter → NVIDIA 顺序短路：命中第一个即返回，同时满足多个条件时不
+/// 会叠加头。`X-OpenRouter-Categories` 只在 `categories` 非空时添加，
 /// `X-BILLING-INVOKE-ORIGIN` 的值只大写首字符（实现见私有的 `capitalize_first`）。
 ///
 /// TS: `src/utils/identity.ts#getAttributionHeaders`
@@ -410,34 +399,17 @@ pub fn get_attribution_headers(
         );
         return headers;
     }
-    if is_open_code(target) {
-        let mut headers = ProviderHeaders::new();
-        headers.insert("x-opencode-client".into(), Some(attribution.name.clone()));
-        return headers;
-    }
     ProviderHeaders::new()
 }
 
-/// OpenCode 的会话路由头（仅当 `sessionId` 非空且目标是 OpenCode）。
+/// 兼容保留的会话路由头入口；内置 OpenCode 预设已移除，现恒返回 `None`。
 ///
-/// `session_id` 为 `None` 或空串时返回 `None`；目标不是 OpenCode 时同样返回 `None`。返回值
-/// 只有 `x-opencode-session` 一个键，值原样使用会话 id，不做编码或截断。
-///
-/// 这个头在 `models::apply_auth` 的头合并里位于最低优先级：provider auth、模型静态头与
-/// 显式请求头都可以按大小写不敏感的方式覆盖它。
-///
-/// TS: `src/utils/identity.ts#getOpenCodeSessionHeaders`
+/// 保留公开函数签名以兼容外部调用方（`kiana-config` 等）。
 pub fn get_open_code_session_headers(
-    target: &ClientIdentityTarget,
-    session_id: Option<&str>,
+    _target: &ClientIdentityTarget,
+    _session_id: Option<&str>,
 ) -> Option<ProviderHeaders> {
-    let session_id = session_id.filter(|session_id| !session_id.is_empty())?;
-    if !is_open_code(target) {
-        return None;
-    }
-    let mut headers = ProviderHeaders::new();
-    headers.insert("x-opencode-session".into(), Some(session_id.to_owned()));
-    Some(headers)
+    None
 }
 
 /// 身份默认头：`User-Agent` 在前，随后是 attribution。
@@ -931,15 +903,8 @@ mod tests {
                 .as_deref(),
             Some("Kiana")
         );
-        let opencode = ClientIdentityTarget::new("custom", "https://opencode.ai/zen/v1");
-        assert_eq!(
-            get_attribution_headers(&opencode, Some(&identity))
-                .get("x-opencode-client")
-                .cloned()
-                .flatten()
-                .as_deref(),
-            Some("kiana")
-        );
+        let custom = ClientIdentityTarget::new("custom", "https://example.test/v1");
+        assert!(get_attribution_headers(&custom, Some(&identity)).is_empty());
         assert!(get_attribution_headers(&openrouter, None).is_empty());
     }
 
@@ -961,18 +926,10 @@ mod tests {
     }
 
     #[test]
-    fn session_headers_only_for_opencode_targets() {
-        let opencode = ClientIdentityTarget::new("opencode", "https://opencode.ai/zen/v1");
-        assert_eq!(
-            get_open_code_session_headers(&opencode, Some("session-1"))
-                .unwrap()
-                .get("x-opencode-session")
-                .cloned()
-                .flatten()
-                .as_deref(),
-            Some("session-1")
-        );
-        assert!(get_open_code_session_headers(&opencode, None).is_none());
+    fn session_headers_return_none_without_builtin_opencode_preset() {
+        let custom = ClientIdentityTarget::new("custom", "https://example.test/v1");
+        assert!(get_open_code_session_headers(&custom, Some("session-1")).is_none());
+        assert!(get_open_code_session_headers(&custom, None).is_none());
         let other = ClientIdentityTarget::new("other", "https://example.test");
         assert!(get_open_code_session_headers(&other, Some("s")).is_none());
     }

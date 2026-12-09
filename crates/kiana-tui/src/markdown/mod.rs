@@ -53,11 +53,13 @@
 
 // --- 子模块 ---
 pub mod block;
+mod code;
 pub mod inline;
 pub mod latex_ext;
 pub mod lexer;
 pub mod list;
 pub mod table;
+mod table_narrow;
 
 pub use lexer::Lexer;
 
@@ -376,7 +378,7 @@ pub struct ListItem {
 ///
 /// 值由分隔行每列的形状决定：以 `:` 结尾且开头不是 `:` → 右对齐；两端都是 `:` → 居中；
 /// 只以 `:` 开头 → 左对齐；没有 `:` → `None`。判定顺序是 right → center → left（见
-/// `block` 的 table tokenizer）。当前表格渲染器不读取该字段。
+/// `block` 的 table tokenizer）。渲染时未显式指定的单元格默认左对齐。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
     /// 左对齐（分隔行形如 `:---`）。
@@ -401,7 +403,7 @@ pub struct TableCell {
     /// 表头单元格为 `true`，数据行为 `false`；渲染器用 `TableToken::header` 区分，
     /// 不读取本字段。
     pub header: bool,
-    /// 该列的对齐方式；渲染器不读取。
+    /// 该列继承自分隔行的对齐方式。
     pub align: TableAlign,
 }
 

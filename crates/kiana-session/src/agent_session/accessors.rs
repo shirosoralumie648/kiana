@@ -4,11 +4,20 @@
 use super::*;
 use kiana_agent_core::AgentToolResult;
 use kiana_config::cache::warmer::CacheWarmingStatus;
-use kiana_headless_protocol::result::PermissionDenial;
+use kiana_protocol::result::PermissionDenial;
 use kiana_resources::loader::instructions::InstructionsResult;
 use session_thread::{unregister_core, unregister_loader};
 
 impl AgentSession {
+    pub(super) fn loader(&self) -> Arc<dyn ResourceLoader> {
+        lookup_loader(self.resource_loader_id).expect("resource loader is registered")
+    }
+
+    /// 采集资源加载器里扩展命令/prompt/技能所需的数据（转调 [`Core`]）。
+    pub(super) fn refresh_command_sources(&self) {
+        self.core.refresh_command_sources_from_loader();
+    }
+
     // -- 公开访问器 ---------------------------------------------------------
 
     /// 清除上一次宿主调用的输出、失败计数及权限拒绝记录。
@@ -93,7 +102,7 @@ impl AgentSession {
     ///
     /// `modes/rpc/rpc-mode.ts` 与 `modes/print-mode.ts` 额外订阅 `session.agent`，在每个
     /// agent 事件后 `await waitForRawStdoutBackpressure()`（stdout 背压）；没有这个访问器
-    /// 时 `kiana-rpc-print` 无法复刻该订阅。
+    /// 时 `kiana-server` 无法复刻该订阅。
     pub fn agent(&self) -> Agent {
         self.core.agent.clone()
     }
@@ -191,6 +200,19 @@ impl AgentSession {
             .map(|collector| collector.coverage())
     }
 
+    pub(crate) fn close_remote_tools(&self) {
+        if let Some(remote) = &self.core.remote_tools {
+            remote.close();
+        }
+    }
+
+    pub(crate) async fn dispose_and_reap(&self) {
+        self.dispose();
+        if let Some(remote) = &self.core.remote_tools {
+            remote.shutdown().await;
+        }
+    }
+
     pub fn dispose(&self) {
         // 技能激活只在会话内有效；销毁时全部撤销（`allowed-tools` 不会泄漏到后续会话）。
         self.core.end_skill_session();
@@ -202,6 +224,7 @@ impl AgentSession {
             token.cancel();
         }
         self.core.agent.abort();
+        self.close_remote_tools();
         // 第 11 周后半：正常销毁时标记 clean shutdown（保留 claim、不消耗 attempt）。
         if let Some(continuity) = &self.core.continuity {
             continuity.shutdown();
@@ -286,6 +309,11 @@ impl AgentSession {
     /// `get systemPrompt()`。
     pub fn system_prompt(&self) -> String {
         self.core.system_prompt_inner()
+    }
+
+    /// Effective model output language, using `auto` when the launcher and settings omit it.
+    pub fn output_language(&self) -> String {
+        self.core.output_language()
     }
 
     /// `get retryAttempt()`。
@@ -427,15 +455,14 @@ impl AgentSession {
             .get_tool_definition(name)
             .ok_or_else(|| AgentSessionError::Other(format!("Tool not found: {name}")))?;
         let call_id = uuid::Uuid::new_v4().to_string();
-        definition
-            .execute
-            .execute(
-                &call_id,
-                args,
-                signal.as_ref(),
-                None,
-                kiana_tools::definition::missing_tool_context(),
-            )
+        let execution = definition.execute.execute(
+            &call_id,
+            args,
+            signal.as_ref(),
+            None,
+            kiana_tools::definition::missing_tool_context(),
+        );
+        kiana_tools::read::with_read_scope(self.session_id(), execution)
             .await
             .map_err(|error| AgentSessionError::Other(error.message))
     }

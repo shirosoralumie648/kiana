@@ -151,7 +151,9 @@ fn definition_matches_the_ts_metadata() {
     );
     assert_eq!(definition.prompt_guidelines, None);
     assert_eq!(definition.parameters["required"], json!(["command"]));
+    #[cfg(feature = "tui")]
     assert!(definition.render_call.is_some());
+    #[cfg(feature = "tui")]
     assert!(definition.render_result.is_some());
 
     let exposed = powershell_definition(&temp, PowerShellToolOptions::default());

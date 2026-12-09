@@ -61,7 +61,7 @@ fn current_latest_all_and_specific() {
     assert_eq!(versions(&selected(&["latest"])), ["0.3.0"]);
     assert_eq!(
         versions(&selected(&["all"])),
-        ["0.1.0", "0.2.0", "0.3.0-rc.1", "0.3.0"]
+        ["0.3.0", "0.3.0-rc.1", "0.2.0", "0.1.0"]
     );
     assert_eq!(versions(&selected(&["v0.3.0-rc.1"])), ["0.3.0-rc.1"]);
     let missing = selected(&["1.0.0"]);
@@ -74,15 +74,83 @@ fn current_latest_all_and_specific() {
 fn ranges_use_semver_precedence() {
     assert_eq!(
         versions(&selected(&["--since", "0.2.0"])),
-        ["0.3.0-rc.1", "0.3.0"]
+        ["0.3.0", "0.3.0-rc.1"]
     );
     assert_eq!(
         versions(&selected(&["0.1.0..0.3.0-rc.1"])),
-        ["0.2.0", "0.3.0-rc.1"]
+        ["0.3.0-rc.1", "0.2.0"]
     );
     assert!(ReleaseNotesQuery::parse(&["0.3.0..0.1.0"]).is_err());
     assert!(ReleaseNotesQuery::parse(&["--since"]).is_err());
     assert!(ReleaseNotesQuery::parse(&["0.3"]).is_err());
+}
+
+#[test]
+fn includes_the_newer_api_note_alongside_local_releases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("CHANGELOG.md");
+    fs::write(
+        &path,
+        "## 0.9.0\nInstalled release.\n## [0.10.0-rc.2]\nSecond candidate.\n## 0.10.0-rc.10\nTenth candidate.\n",
+    )
+    .unwrap();
+    let release = LatestKianaRelease {
+        version: "v0.10.0".to_owned(),
+        note: Some("Read the [guide](README.md).".to_owned()),
+        ..LatestKianaRelease::default()
+    };
+
+    for argument in ["latest", "0.10.0"] {
+        let query = ReleaseNotesQuery::parse(&[argument]).unwrap();
+        let notes = ReleaseNotes::read(&path, "0.9.0", &query.selection, Some(&release));
+        assert_eq!(versions(&notes), ["0.10.0"]);
+        assert_eq!(notes.source, ReleaseNotesSource::ApiNote);
+        assert_eq!(
+            query.render(&notes),
+            "## 0.10.0\n\nRead the [guide](https://github.com/shirosoralumie648/kiana/blob/v0.10.0/packages/coding-agent/README.md)."
+        );
+    }
+
+    let all = ReleaseNotes::read(&path, "0.9.0", &ReleaseNotesSelection::All, Some(&release));
+    assert_eq!(
+        versions(&all),
+        ["0.10.0", "0.10.0-rc.10", "0.10.0-rc.2", "0.9.0"]
+    );
+
+    let current = ReleaseNotes::read(
+        &path,
+        "0.9.0",
+        &ReleaseNotesSelection::Current,
+        Some(&release),
+    );
+    assert_eq!(versions(&current), ["0.9.0"]);
+    assert_eq!(current.entries[0].body, "Installed release.");
+
+    let missing_current = ReleaseNotes::read(
+        &path,
+        "0.9.1",
+        &ReleaseNotesSelection::Current,
+        Some(&release),
+    );
+    assert_eq!(versions(&missing_current), ["0.10.0"]);
+    assert_eq!(missing_current.source, ReleaseNotesSource::ApiNote);
+}
+
+#[test]
+fn keeps_the_local_note_when_the_api_has_the_same_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("CHANGELOG.md");
+    fs::write(&path, "## 0.10.0\nLocal release note.\n").unwrap();
+    let release = LatestKianaRelease {
+        version: "v0.10.0".to_owned(),
+        note: Some("Cached API note.".to_owned()),
+        ..LatestKianaRelease::default()
+    };
+
+    let notes = ReleaseNotes::read(&path, "0.9.0", &ReleaseNotesSelection::All, Some(&release));
+    assert_eq!(versions(&notes), ["0.10.0"]);
+    assert_eq!(notes.source, ReleaseNotesSource::Changelog);
+    assert_eq!(notes.entries[0].body, "Local release note.");
 }
 
 #[test]

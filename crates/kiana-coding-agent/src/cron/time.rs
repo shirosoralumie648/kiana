@@ -1,11 +1,10 @@
 //! cron 的时间基元：epoch 秒、UTC 民用日期换算、ISO 8601 与固定偏移时区。
 //!
-//! 为什么不用 `chrono`：`kiana-coding-agent` 的依赖清单里没有 chrono（只有 `kiana-core`
-//! 内部使用）。本模块只需要 UTC 与固定偏移，Hinnant 的 civil/day 算法足够，且没有
-//! 时区数据库依赖。
+//! UTC 与固定偏移使用 Hinnant 的民用日期算法。非 Unix 的本地时区查询复用
+//! `kiana-ai` 已有的 `chrono::Local` 日期解析。
 //!
 //! 已知限制：不支持 IANA 时区名（如 `Asia/Shanghai`）。这需要 tzdata；当前只接受
-//! `UTC`/`Z`/`+HH:MM`/`-HH:MM`/`Local`（固定偏移，取自 `localtime` 的此刻偏移）。
+//! `UTC`/`Z`/`+HH:MM`/`-HH:MM`/`Local`（固定偏移，取自系统本地时区当前偏移）。
 //! 无效时区在 job 校验阶段报错，不会静默按 UTC 运行。
 
 use serde::{Deserialize, Serialize};
@@ -152,12 +151,13 @@ impl FixedOffset {
 fn local_offset() -> Option<FixedOffset> {
     #[cfg(unix)]
     {
-        // SAFETY: `localtime_r` 写入调用方提供的 `tm`，不持有全局状态。
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs() as libc::time_t;
+        // SAFETY: an all-zero libc::tm is valid output storage.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: now is readable and tm is writable until localtime_r returns.
         let pointer = unsafe { libc::localtime_r(&now, &mut tm) };
         if pointer.is_null() {
             return None;
@@ -166,7 +166,12 @@ fn local_offset() -> Option<FixedOffset> {
     }
     #[cfg(not(unix))]
     {
-        None
+        // Interpret the same wall time once in UTC and once via chrono::Local.
+        // A UTC timestamp without its Z keeps all the clock fields untouched.
+        let now = now_secs();
+        let wall_time = format_iso8601(now);
+        let local = kiana_ai::model_catalog::js_date_parse(wall_time.strip_suffix('Z')?)?;
+        FixedOffset::from_minutes(((now as f64 - local / 1_000.0) / 60.0) as i32)
     }
 }
 

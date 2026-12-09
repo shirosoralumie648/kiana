@@ -206,7 +206,7 @@ pub fn append_assistant_message_diagnostic(
 }
 
 // 时钟早于 UNIX_EPOCH 时返回 0 而不是 panic：时间戳仅用于诊断展示，缺失精度可以接受。
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

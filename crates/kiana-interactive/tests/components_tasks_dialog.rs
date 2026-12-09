@@ -27,8 +27,8 @@ use kiana_interactive::render_core::i18n::{Translator, builtin_pack};
 use kiana_session::background::{
     BackgroundTaskRecord, BackgroundTaskStatus, BackgroundTaskTerminal, TaskUsage,
 };
-use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::text::visible_width;
+use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::{Component, Focusable};
 
 const NOW: u64 = 1_700_000_000_000;
@@ -41,7 +41,7 @@ const NOW: u64 = 1_700_000_000_000;
 fn setup() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -117,6 +117,7 @@ fn base_record(
         created_at_ms,
         updated_at_ms: created_at_ms + 12_000,
         pid: Some(12345),
+        process_start_token: None,
         work_backed: false,
         work_id: None,
         run_id: None,

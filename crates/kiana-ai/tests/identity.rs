@@ -351,7 +351,7 @@ fn attributes_open_router_requests() {
 }
 
 #[test]
-fn attributes_nvidia_nim_requests_with_a_capitalized_name_and_opencode_requests_with_the_name() {
+fn attributes_nvidia_nim_requests_with_a_capitalized_name_and_skips_unattributed_targets() {
     let kiana_identity = ClientIdentity {
         attribution: Some(Some(KIANA_ATTRIBUTION.clone())),
         ..Default::default()
@@ -380,25 +380,12 @@ fn attributes_nvidia_nim_requests_with_a_capitalized_name_and_opencode_requests_
         ),
         Some("Acme")
     );
-    assert_eq!(
-        header(
-            &get_attribution_headers(
-                &target("opencode", "https://opencode.ai/zen/v1"),
-                Some(&kiana_identity)
-            ),
-            "x-opencode-client"
-        ),
-        Some("kiana")
-    );
-    assert_eq!(
-        header(
-            &get_attribution_headers(
-                &target("custom", "https://opencode.ai/zen/v1"),
-                Some(&acme_identity)
-            ),
-            "x-opencode-client"
-        ),
-        Some("acme")
+    assert!(
+        get_attribution_headers(
+            &target("custom", "https://example.test/v1"),
+            Some(&acme_identity)
+        )
+        .is_empty()
     );
 }
 
@@ -664,13 +651,13 @@ async fn merges_request_identity_over_the_models_and_wrapper_identities() {
 }
 
 #[tokio::test]
-async fn sends_the_opencode_session_header_to_custom_providers_pointing_at_opencode() {
-    let model = completions_model("custom-opencode", "https://opencode.ai/zen/v1", None);
+async fn custom_providers_keep_configured_session_headers() {
+    let model = completions_model("custom-gateway", "https://gateway.example.test/v1", None);
     let captured = Arc::new(Mutex::new(None));
     let models = create_models(CreateModelsOptions::default());
     models.set_provider(
         create_provider(CreateProviderOptions {
-            id: "custom-opencode".into(),
+            id: "custom-gateway".into(),
             auth: test_auth(),
             models: vec![chat(model.clone())],
             api: Some(ProviderApiImpl::Single(Arc::new(CapturingStreams {
@@ -710,9 +697,9 @@ async fn sends_the_opencode_session_header_to_custom_providers_pointing_at_openc
         }
     };
     let headers = send(None).await;
-    assert_eq!(header(&headers, "x-opencode-session"), Some("session-1"));
+    assert_eq!(header(&headers, "x-custom-session"), None);
     let mut configured = ProviderHeaders::new();
-    configured.insert("X-OpenCode-Session".into(), Some("configured".into()));
+    configured.insert("X-Custom-Session".into(), Some("configured".into()));
     let headers = send(Some(configured)).await;
-    assert_eq!(header(&headers, "x-opencode-session"), Some("configured"));
+    assert_eq!(header(&headers, "x-custom-session"), Some("configured"));
 }

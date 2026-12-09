@@ -34,13 +34,8 @@ fn generates_unique_fallback_message_ids_for_multiple_text_blocks_in_one_assista
         messages: vec![mock_http::user("hello"), Message::Assistant(assistant)],
         tools: None,
     });
-    let input = convert_responses_messages(
-        &model,
-        &context,
-        &["openai", "openai-codex", "opencode"],
-        None,
-    )
-    .expect("convert");
+    let input = convert_responses_messages(&model, &context, &["openai", "openai-codex"], None)
+        .expect("convert");
     let message_ids: Vec<&str> = input
         .iter()
         .filter(|item| item["type"] == serde_json::json!("message"))

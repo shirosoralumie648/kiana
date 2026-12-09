@@ -58,13 +58,8 @@ fn hashes_foreign_copilot_tool_item_ids_into_a_bounded_codex_safe_shape() {
         ],
         tools: None,
     });
-    let input = convert_responses_messages(
-        &model,
-        &context,
-        &["openai", "openai-codex", "opencode"],
-        None,
-    )
-    .expect("convert");
+    let input = convert_responses_messages(&model, &context, &["openai", "openai-codex"], None)
+        .expect("convert");
     let function_call = input
         .iter()
         .find(|item| item["type"] == serde_json::json!("function_call"))

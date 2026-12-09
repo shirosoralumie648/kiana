@@ -23,35 +23,6 @@ fn model(provider: &str, id: &str) -> Model {
     get_model(provider, id).unwrap_or_else(|| panic!("model {provider}/{id} not found"))
 }
 
-fn clone_options(options: &StreamOptions) -> StreamOptions {
-    StreamOptions {
-        api_key: options.api_key.clone(),
-        env: options.env.clone(),
-        headers: options.headers.clone(),
-        identity: options.identity.clone(),
-        timeout_ms: options.timeout_ms,
-        max_retries: options.max_retries,
-        max_retry_delay_ms: options.max_retry_delay_ms,
-        temperature: options.temperature,
-        sampling_params: options.sampling_params.clone(),
-        max_tokens: options.max_tokens,
-        transport: options.transport,
-        cache_retention: options.cache_retention,
-        session_id: options.session_id.clone(),
-        websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
-        metadata: options.metadata.clone(),
-        extra: options.extra.clone(),
-        signal: options.signal.clone(),
-        on_payload: options.on_payload.clone(),
-
-        on_payload_async: options.on_payload_async.clone(),
-        on_response: options.on_response.clone(),
-        on_provider_stream_event: options.on_provider_stream_event.clone(),
-        fetch: options.fetch.clone(),
-        telemetry: options.telemetry.clone(),
-    }
-}
-
 fn opts(api_key: Option<String>, extras: &[(&str, serde_json::Value)]) -> StreamOptions {
     let mut options = StreamOptions {
         api_key,
@@ -96,7 +67,7 @@ async fn test_total_tokens_with_cache(llm: &Model, options: &StreamOptions) -> (
         tools: None,
     };
 
-    let response1 = complete(llm, &context1, clone_options(options)).await;
+    let response1 = complete(llm, &context1, options.duplicate()).await;
     assert_eq!(response1.stop_reason, StopReason::Stop);
 
     let context2 = Context {
@@ -109,7 +80,7 @@ async fn test_total_tokens_with_cache(llm: &Model, options: &StreamOptions) -> (
         tools: None,
     };
 
-    let response2 = complete(llm, &context2, clone_options(options)).await;
+    let response2 = complete(llm, &context2, options.duplicate()).await;
     assert_eq!(response2.stop_reason, StopReason::Stop);
 
     (response1.usage, response2.usage)

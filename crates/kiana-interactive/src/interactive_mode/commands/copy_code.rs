@@ -185,7 +185,7 @@ impl InteractiveMode {
             let mut list = SelectList::new(
                 items,
                 6,
-                kiana_theme::get_select_list_theme(),
+                kiana_tui::theme::get_select_list_theme(),
                 SelectListLayoutOptions::default(),
             );
             set_copy_selection(&mut list, blocks, move |text| {

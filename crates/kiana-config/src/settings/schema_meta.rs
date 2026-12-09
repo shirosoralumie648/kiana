@@ -15,6 +15,9 @@ use super::strict::{
     cron_schema, permission_rule_schema, permissions_schema, strict_permissions_schema,
 };
 
+#[path = "schema_meta/policy.rs"]
+mod policy;
+
 /// 顶层字段约束的来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaFieldKind {
@@ -118,9 +121,7 @@ impl SchemaFieldMeta {
     }
 }
 
-use SchemaFieldKind::{
-    Continuity, Cron, Hooks, Permissions, PolicyFlag, PolicyServers, SettingsVersion, Typed,
-};
+use SchemaFieldKind::{Continuity, Cron, Hooks, Permissions, SettingsVersion, Typed};
 
 /// 返回发布 schema 和严格校验使用的完整顶层字段表。
 pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
@@ -165,6 +166,10 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("terminal", "终端图片、颜色、链接和渲染设置。"),
             SchemaFieldMeta::typed("images", "控制发给模型的图片及其尺寸。"),
             SchemaFieldMeta::typed("ui", "交互界面的语言和粘贴折叠设置。"),
+            SchemaFieldMeta::typed(
+                "output_language",
+                "模型回答语言，可设为 auto 以跟随用户输入。",
+            ),
             SchemaFieldMeta::typed("notifications", "控制终端通知和可选的 OSC 9 通道。"),
             SchemaFieldMeta::typed("workbench", "启用工作台并控制只读模式。"),
             SchemaFieldMeta::typed("diff", "差异视图的高亮、上下文和行号设置。"),
@@ -214,57 +219,9 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::raw("hooks", Hooks, "按会话事件触发的 hooks。"),
             SchemaFieldMeta::raw("continuity", Continuity, "会话连续性及其状态保存设置。"),
             SchemaFieldMeta::raw("cron", Cron, "定时任务的开关、目录和执行间隔。"),
-            SchemaFieldMeta::specialized(
-                "allowManagedPermissionRulesOnly",
-                PolicyFlag,
-                "允许与询问规则仅采用管理员层，拒绝规则仍跨层合并。",
-            ),
-            SchemaFieldMeta::specialized(
-                "allow_managed_permission_rules_only",
-                PolicyFlag,
-                "allowManagedPermissionRulesOnly 的兼容拼写。",
-            ),
-            SchemaFieldMeta::specialized(
-                "allowManagedHooksOnly",
-                PolicyFlag,
-                "仅采用管理员提供的 hooks。",
-            ),
-            SchemaFieldMeta::specialized(
-                "allow_managed_hooks_only",
-                PolicyFlag,
-                "allowManagedHooksOnly 的兼容拼写。",
-            ),
-            SchemaFieldMeta::specialized(
-                "disableBypassPermissionsMode",
-                PolicyFlag,
-                "禁用绕过权限检查的模式。",
-            ),
-            SchemaFieldMeta::specialized(
-                "disable_bypass_permissions_mode",
-                PolicyFlag,
-                "disableBypassPermissionsMode 的兼容拼写。",
-            ),
-            SchemaFieldMeta::specialized(
-                "allowedMcpServers",
-                PolicyServers,
-                "管理员允许的 MCP 服务器匹配列表。",
-            ),
-            SchemaFieldMeta::specialized(
-                "allowed_mcp_servers",
-                PolicyServers,
-                "allowedMcpServers 的兼容拼写。",
-            ),
-            SchemaFieldMeta::specialized(
-                "deniedMcpServers",
-                PolicyServers,
-                "管理员禁止的 MCP 服务器匹配列表。",
-            ),
-            SchemaFieldMeta::specialized(
-                "denied_mcp_servers",
-                PolicyServers,
-                "deniedMcpServers 的兼容拼写。",
-            ),
+            SchemaFieldMeta::typed("memory", "持久记忆的开关、路径、限额与写入策略。"),
         ];
+        fields.extend(policy::POLICY_FIELDS);
         for field in &mut fields {
             if field.kind == Typed
                 && let FieldKind::Enum(values) = field.input_schema().kind

@@ -82,11 +82,8 @@ impl Harness {
 
     /// `writeRawModelsJson` / `writeFileSync(modelsJsonPath, ...)`。
     pub fn write_raw(&self, value: Value) {
-        std::fs::write(
-            &self.models_json_path,
-            serde_json::to_string(&value).expect("serialize models.json"),
-        )
-        .expect("write models.json");
+        std::fs::write(&self.models_json_path, kiana_json::stringify(&value))
+            .expect("write models.json");
     }
 
     /// `modelsJsonPath`（字符串）。

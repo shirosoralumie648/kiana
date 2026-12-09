@@ -2,13 +2,15 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiana_config::settings::ShellSnapshotSettings;
+use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::shell_quote;
 use kiana_ext_api::BoxFuture;
+
+use crate::bash::security::{ChildCleanupGuard, RunningChild, bash_home, scrub_process_env};
 
 const FILE_PREFIX: &str = "snapshot-bash-";
 const FILE_SUFFIX: &str = ".sh";
@@ -94,6 +96,13 @@ impl ShellSnapshot {
         login: bool,
         request: SnapshotCommandRequest,
     ) -> SnapshotPrepareOutcome {
+        if bash_home(&request.env).is_some_and(|home| !home.is_absolute()) {
+            return SnapshotPrepareOutcome {
+                path: None,
+                fallback_login: false,
+                diagnostics: vec!["shell snapshot disabled because HOME is not absolute".into()],
+            };
+        }
         let mut state = self.state.lock().await;
         let mut diagnostics = Vec::new();
         match &*state {
@@ -161,9 +170,7 @@ impl ShellSnapshot {
         request.path.clone_from(&file.path);
         let path = request.path.to_str().ok_or(SnapshotFailure::Failed)?;
         let bashrc = bashrc_path(&request).await;
-        request.env.retain(|(key, _)| {
-            !crate::bash::is_sensitive_subprocess_env_name(&key.to_string_lossy())
-        });
+        scrub_process_env(&mut request.env, true, false);
         request.script = generation_script(path, bashrc.as_deref());
         request.args.push(request.script.clone());
 
@@ -283,11 +290,11 @@ impl Drop for SnapshotFile {
 }
 
 async fn bashrc_path(request: &SnapshotCommandRequest) -> Option<String> {
-    let (_, home) = request.env.iter().find(|(key, _)| key == "HOME")?;
-    if home.is_empty() {
+    let home = bash_home(&request.env)?;
+    if !home.is_absolute() {
         return None;
     }
-    let bashrc = std::path::absolute(Path::new(&request.cwd).join(home).join(".bashrc")).ok()?;
+    let bashrc = home.join(".bashrc");
     if tokio::fs::metadata(&bashrc)
         .await
         .is_ok_and(|metadata| metadata.is_file())
@@ -355,18 +362,27 @@ pub fn default_command_runner(
     request: SnapshotCommandRequest,
 ) -> BoxFuture<'static, Result<(), String>> {
     Box::pin(async move {
-        let status = tokio::process::Command::new(&request.shell)
-            .args(&request.args)
-            .current_dir(&request.cwd)
-            .env_clear()
-            .envs(request.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status()
+        let child = spawn_process(
+            &request.shell,
+            &request.args,
+            &SpawnOptions {
+                cwd: Some(request.cwd.into()),
+                stdin: StdioMode::Ignore,
+                stdout: StdioMode::Ignore,
+                stderr: StdioMode::Ignore,
+                detached: !cfg!(windows),
+                windows_hide: true,
+                env: Some(request.env),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let mut cleanup = ChildCleanupGuard::new(RunningChild::Direct(child));
+        let status = cleanup
+            .child_mut()
+            .wait()
             .await
             .map_err(|error| error.to_string())?;
+        cleanup.disarm();
         if !status.success() {
             return Err(format!("snapshot command exited with {status}"));
         }

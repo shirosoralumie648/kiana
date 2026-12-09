@@ -32,6 +32,7 @@ impl AgentSession {
             revision: 1,
             owner_epoch: 1,
             reconciliation: Vec::new(),
+            control: Default::default(),
             work_uid: crate::subagent::work_store::new_work_uid(),
             work_id,
             conversation_id: session_id.clone(),
@@ -51,7 +52,7 @@ impl AgentSession {
             detached: false,
             runs: std::collections::BTreeMap::new(),
         };
-        let legacy_was_on = crate::work_context::legacy_mode_from_entries(&self.core.branch());
+        let (_, legacy_was_on) = self.core.work_focus_state();
         let header = store
             .create_work(header)
             .await
@@ -90,19 +91,6 @@ impl AgentSession {
             .await?;
         self.core.invalidate_work_scope();
         Ok(header)
-    }
-
-    /// 本会话创建/拥有的 Work header 列表。
-    pub async fn work_headers(
-        &self,
-    ) -> Result<Vec<crate::subagent::work_store::WorkHeader>, String> {
-        let Some(store) = self.durable_work_store() else {
-            return Err("Work ledger is not enabled for this session.".to_string());
-        };
-        store
-            .list_work_headers(&self.session_id())
-            .await
-            .map_err(|error| error.to_string())
     }
 
     /// 某个 Work 的全部 Run（按创建时间升序）。

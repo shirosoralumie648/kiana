@@ -11,7 +11,7 @@ use kiana_config::settings::{
     FileSettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
 };
 use kiana_json::js_object::stringify_pretty;
-use kiana_permissions::{
+use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionRule, RuleDecision, parse_rule_spec,
 };
 use serde_json::{Value, json};

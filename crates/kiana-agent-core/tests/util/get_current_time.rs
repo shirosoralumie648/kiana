@@ -1476,7 +1476,7 @@ mod tests {
         // TypeBox 的 `JSON.stringify(Type.Object({ timezone: Type.Optional(...) }))`：
         // 可选属性不产生 `required`。
         assert_eq!(
-            serde_json::to_string(&tool.parameters).expect("serialize"),
+            kiana_json::stringify(&tool.parameters),
             r#"{"type":"object","properties":{"timezone":{"type":"string","description":"Optional timezone (e.g., 'America/New_York', 'Europe/London')"}}}"#
         );
         assert_eq!(

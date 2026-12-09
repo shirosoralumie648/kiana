@@ -222,62 +222,6 @@ const PROVIDER_MODEL_PAIRS: &[ProviderModelPair] = &[
         upstream_api_key_env: None,
     },
     ProviderModelPair {
-        provider: "opencode",
-        model: "big-pickle",
-        label: "zen-big-pickle",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode",
-        model: "claude-sonnet-4-5",
-        label: "zen-claude-sonnet-4-5",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode",
-        model: "gemini-3-flash",
-        label: "zen-gemini-3-flash",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode",
-        model: "glm-4.7-free",
-        label: "zen-glm-4.7-free",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode",
-        model: "gpt-5.2-codex",
-        label: "zen-gpt-5.2-codex",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode",
-        model: "minimax-m2.1-free",
-        label: "zen-minimax-m2.1-free",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode-go",
-        model: "kimi-k2.5",
-        label: "go-kimi-k2.5",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
-        provider: "opencode-go",
-        model: "minimax-m2.5",
-        label: "go-minimax-m2.5",
-        api_override: None,
-        upstream_api_key_env: None,
-    },
-    ProviderModelPair {
         provider: "xiaomi",
         model: "mimo-v2.6-pro",
         label: "xiaomi-mimo-v2.6-pro",
@@ -411,9 +355,7 @@ fn dump_failure_payload(
         "payload": payload,
         "messages": messages,
     });
-    if let Ok(text) = serde_json::to_string_pretty(&body) {
-        let _ = std::fs::write(&filename, text);
-    }
+    let _ = std::fs::write(&filename, kiana_json::js_object::stringify_pretty(&body, 2));
     eprintln!("Wrote failure payload to {filename}");
 }
 

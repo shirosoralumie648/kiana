@@ -1,19 +1,18 @@
-//! 共享 JS 语义 JSON 层。
+//! 共享 JSON 层，提供 JS 兼容、原生整数及规范序列化入口。
 //!
-//! 三个 crate 边界上的约定都收在这里，避免每个 crate 各写一份、各自偏离：
+//! crate 边界上的约定都收在这里，避免每个 crate 各写一份、各自偏离：
+//! - [`canonical`](mod@canonical)：原生整数输出和确定性的 UTF-8、UTF-16 字典序输出。
 //! - [`js_num`](mod@js_num)：ECMAScript 数字格式化（`1e+21`、`1e-7`、`-0`、`NaN`/`Infinity`）。
 //! - [`js_string`](mod@js_string)：`String(v)` / truthiness / `typeof` / `String.prototype.trim` / JSON 字符串转义。
 //! - [`js_object`](mod@js_object)：JS 对象键序（整数键优先）与 `JSON.stringify` 等价输出。
 //! - [`js_parse`](mod@js_parse)：`JSON.parse` 与带修复/流式解析的分层入口。
 //!
-//! 使用纪律（见 `ARCHITECTURE.md` §4.3）：
-//! 1. 任何会写到磁盘、发到网络或进入模型上下文的 JSON 都走 [`js_object::stringify`]，
-//!    不直接用 `serde_json::to_string`，因为后者既不对数字做 JS 格式化，也不重排整数键。
-//! 2. `serde_json` 在本工作区开启 `preserve_order`（`IndexMap` 后端），与 TS 对象字面量
-//!    的插入序一一对应；`sort_js_keys` 只用于模拟 JS 引擎自身的键序规则。
-//! 3. 数字在 Rust 里的内存表示可以是整数类型，但一旦跨到 JSON 文本就必须经过
-//!    [`js_num::format_js_number`]；而从 `i64`/`u64` 结构体字段构造出的 `Value` 在写出前
-//!    要先过 [`normalize_numbers`]（`|v| > 2^53` 的整数舍入为 JS 的 f64 值）。
+//! 既有 JS 兼容格式继续使用 [`parse`] 和 [`stringify()`]，分别执行 JS 键序和数字语义。
+//! 原生协议可以用 [`parse_native`]、[`parse_streaming_native`] 和 [`stringify_native_pretty`]
+//! 保留完整的 `i64`/`u64`。配置可用 [`parse_config_json_diagnostic`] 获取支持脱敏的诊断，
+//! 模型生成的完整内容可用 [`parse_llm_json`] 宽容解析。
+//! 需要与对象插入顺序无关的输出时，可按契约选用 [`stringify_canonical_lexical`]
+//! 或 [`stringify_canonical_utf16`]。
 //!
 //! # 在系统中的位置
 //!
@@ -26,7 +25,7 @@
 //!
 //! 本 crate 只处理 `serde_json::Value`（工作区统一的 JSON 值类型，不在本 crate 定义）：
 //! 全部函数都是纯函数——不持有全局状态、不做 IO、不启动线程、没有 `unsafe`。
-//! 本文件本身不含逻辑，只声明四个模块并用 `pub use` 把常用入口汇总到 crate 根
+//! 本文件声明模块并用 `pub use` 把常用入口汇总到 crate 根
 //! （`kiana_json::stringify` 与 `kiana_json::js_object::stringify` 是同一个函数）。
 //!
 //! # 设计原因：为什么不直接包一层 serde_json
@@ -42,9 +41,8 @@
 //!
 //! 1. 拿到文本（会话文件的一行、模型响应片段、工具参数）后：严格场景调用 [`parse`]，
 //!    可能不完整的流式场景调用 [`parse_streaming`]，得到 `serde_json::Value`。
-//! 2. 如果该值由 Rust 结构体的 `i64`/`u64` 字段直接构造，写出前先过 [`normalize_numbers`]
-//!    （见上文使用纪律第 3 条）。
-//! 3. 需要文本时用 [`js_object::stringify`] / [`js_object::stringify_pretty`] 写出；
+//! 2. 需要文本时按契约选用相应的序列化入口。
+//! 3. JS 兼容输出用 [`js_object::stringify`] / [`js_object::stringify_pretty`]；
 //!    需要深比较（数字按 f64 值比较、对象按键名匹配、忽略插入序）时用 [`deep_equal`]。
 //!    不要用 `Value` 的 `==` 代替它：`serde_json::Number` 的相等按内部变体
 //!    （`PosInt`/`NegInt`/`Float`）比较，因此 `serde_json::from_str("1")` 与
@@ -68,8 +66,8 @@
 //!   `String()`/`typeof`/truthiness 时，个别值因此与 TS 不同（见
 //!   [`js_string`](mod@js_string) 与 [`js_parse`](mod@js_parse)）。
 //! - 深层嵌套：本 crate 的解析、键序重排、写出、深比较都用显式栈，不受 `serde_json`
-//!   `recursion_limit` 的限制；唯一残留的深度上限来自 `serde_json::Value` 自身的递归
-//!   `Drop`（外部类型的行为，见 [`js_object`](mod@js_object)）。
+//!   `recursion_limit` 的限制。解析深度上限为 512，`serde_json::Value` 自身的递归
+//!   `Drop` 也受可用线程栈约束（见 [`js_object`](mod@js_object)）。
 //!
 //! # 阅读顺序
 //!
@@ -83,12 +81,29 @@
 //! `parse_v8.rs`、`parse_streaming.rs` 等）是对应行为的验收基准。根部 `pub use` 只重导出
 //! 常用项；`js_parse::repair`、`js_parse::partial` 等仍通过模块路径公开，未在根部重导出。
 
+pub mod canonical;
 pub mod js_num;
 pub mod js_object;
 pub mod js_parse;
 pub mod js_string;
 
-pub use js_num::{format_js_number, is_js_integer, parse_js_number, to_radix_string};
-pub use js_object::{deep_equal, sort_js_keys, stringify, stringify_pretty};
-pub use js_parse::{ParseError, normalize_numbers, parse, parse_streaming, parse_with_repair};
+pub use canonical::{
+    stringify_canonical_lexical, stringify_canonical_utf16, stringify_native,
+    stringify_native_pretty,
+};
+pub use js_num::{
+    RadixOutOfRangeError, format_js_number, is_js_integer, parse_js_number, to_radix_string,
+    try_to_radix_string,
+};
+pub use js_object::{
+    deep_equal, is_array_index, sort_js_keys, stringify, stringify_pretty,
+    stringify_pretty_with_indent,
+};
+pub use js_parse::{
+    JsonDiagnostic, JsonDiagnosticKind, JsonPrefixState, ParseError, classify_json_prefix,
+    normalize_numbers, parse, parse_config_json, parse_config_json_diagnostic, parse_diagnostic,
+    parse_llm_json, parse_native, parse_native_with_repair, parse_streaming,
+    parse_streaming_native, parse_with_repair, parse_with_terminal_repair, repair_cow,
+    strip_utf8_bom, try_repair,
+};
 pub use js_string::{JsType, is_truthy, js_quote, js_strict_equal, js_string, js_trim, js_typeof};

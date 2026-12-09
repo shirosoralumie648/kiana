@@ -7,8 +7,9 @@ use crate::terminal_colors::Terminal;
 pub const TRUNCATION_MARKER: &str = "… [truncated]";
 const RESET_SGR: &str = "\x1b[0m";
 const CLOSE_LINK: &str = "\x1b]8;;\x1b\\";
-const RESTORE_SCREEN: &str = "\x1b[?1049l\x1b[?25h\x1b[?2004l";
-const RESTORE_MOUSE: &str =
+pub(crate) const RESTORE_SCREEN: &str =
+    "\x1b[?2026l\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[?2004l\x1b[?1004l\x1b[?2031l\x1b[0m\x1b]8;;\x1b\\";
+pub(crate) const RESTORE_MOUSE: &str =
     "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +156,7 @@ pub fn is_bidi_control(ch: char) -> bool {
 }
 
 // Return an unterminated sequence at the first byte that cannot belong to CSI.
-fn csi(input: &str) -> (&str, Option<u8>, &str) {
+pub(crate) fn csi(input: &str) -> (&str, Option<u8>, &str) {
     let len = input
         .bytes()
         .take_while(|b| (0x20..=0x3f).contains(b))
@@ -167,7 +168,7 @@ fn csi(input: &str) -> (&str, Option<u8>, &str) {
     }
 }
 
-fn control_string(input: &str, allow_bell: bool) -> (Option<&str>, &str) {
+pub(crate) fn control_string(input: &str, allow_bell: bool) -> (Option<&str>, &str) {
     for (index, ch) in input.char_indices() {
         let terminator_len = match ch {
             '\x07' if allow_bell => 1,

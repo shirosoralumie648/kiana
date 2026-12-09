@@ -17,8 +17,12 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
-kiana-session = { workspace = true }
+kiana-session = { workspace = true, features = ["tui"] }
 kiana-coding-agent = { workspace = true }
+kiana-core = { workspace = true }
+kiana-ext-api = { workspace = true, features = ["tui"] }
+kiana-policy = { workspace = true }
+kiana-resources = { workspace = true, features = ["tui"] }
 # 原生 task suite 的模型命令与测试命令统一走 `kiana-sandbox`。
 kiana-sandbox = { workspace = true }
 # `cli.ts` 的 `JSON.parse(await readFile(...))` 与 `docker.ts` 的 `JSON.parse(readFileSync(...))`：
@@ -36,9 +40,14 @@ ryu = { workspace = true }
 # `report.rs` 的 `difference`（`Number(x.toPrecision(15))`）需要精确十进制展开；
 # num-bigint 已由根 `[workspace.dependencies]` 固定（kiana-json 的 js_num 使用同一版本）。
 num-bigint = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.5", features = ["fs"] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+kiana-tools = { workspace = true, features = ["tui"] }
+tokio = { workspace = true, features = ["test-util"] }
 reqwest = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }

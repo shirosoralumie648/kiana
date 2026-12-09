@@ -928,6 +928,7 @@ fn contribution_and_schema_match_ts() {
         Some(contribution.snippet)
     );
     assert_eq!(definition.constrained_sampling, None);
+    #[cfg(feature = "tui")]
     assert!(definition.render_call.is_some());
     assert_eq!(
         grep_definition("/", Some(Arc::new(LocalGrepOperations))).name,

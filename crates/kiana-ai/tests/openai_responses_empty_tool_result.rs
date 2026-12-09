@@ -55,13 +55,8 @@ fn uses_no_tool_output_placeholder_for_whitespace_only_tool_results() {
             Message::Assistant(assistant),
             Message::ToolResult(empty_tool_result("tool-1", 2, text)),
         ]);
-        let input = convert_responses_messages(
-            &model,
-            &context,
-            &["openai", "openai-codex", "opencode"],
-            None,
-        )
-        .expect("convert");
+        let input = convert_responses_messages(&model, &context, &["openai", "openai-codex"], None)
+            .expect("convert");
         let output = input
             .iter()
             .find(|item| item["type"] == json!("function_call_output"))

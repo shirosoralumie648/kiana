@@ -414,7 +414,7 @@ impl SettingsList {
     ///
     /// 子菜单打开时不会走到这里（`Component::render` 先转发给子菜单）。条目行、
     /// 滚动计数与提示行都按显示列宽计算并交给 `truncate_to_width` 截断；说明按
-    /// `width - 4` 换行。`No settings available` 状态行与 TS 一样不截断。
+    /// `width - 4` 换行。空状态也限制在可用宽度内。
     fn render_main_list(&mut self, width: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
 
@@ -447,25 +447,18 @@ impl SettingsList {
             )
         };
 
-        // 条目本身为空：只渲染空状态（TS 在未启用搜索时连提示行都不加）。
-        if items_empty {
-            lines.push((self.theme.hint)(&self.labels.empty));
-            if search_enabled {
-                self.add_hint_line(&mut lines, width, search_enabled);
-            }
-            return lines;
-        }
-
-        // 过滤后为空：显示无匹配提示，并保留底部快捷键提示。
         let display_len = display_items.len();
         if display_len == 0 {
-            lines.push(truncate_to_width(
-                &(self.theme.hint)(&self.labels.no_matches),
-                width,
-                "...",
-                false,
-            ));
-            self.add_hint_line(&mut lines, width, search_enabled);
+            let label = if items_empty {
+                &self.labels.empty
+            } else {
+                &self.labels.no_matches
+            };
+            let message = (self.theme.hint)(label);
+            lines.push(truncate_to_width(&message, width, "...", false));
+            if search_enabled || !items_empty {
+                self.add_hint_line(&mut lines, width, search_enabled);
+            }
             return lines;
         }
 

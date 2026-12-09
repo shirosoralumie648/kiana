@@ -3,53 +3,10 @@
 //! TS 源：`packages/coding-agent/src/core/model-config.ts`（219 行）。
 //! 规范：`spec/ca-config-models.md` §2.18、§4.3（models.json JSONC）、§8.3 第 3 条。
 //!
-//! ## 与 TS 的映射
-//!
-//! - TypeBox 的 `Compile(ModelsConfigSchema)` 在 Rust 侧换成一个**小型 schema 校验器**：
-//!   schema 仍是 `serde_json::Value` 形状（子 schema 直接复用 `kiana-ai` 里逐字嵌入的
-//!   `providers/model-schema.ts` / `providers/compat-schema.ts` 快照），校验器只实现本项目
-//!   用到的关键字（`type`/`properties`/`required`/`patternProperties`/`items`/`maxItems`/
-//!   `minItems`/`enum`/`const`/`anyOf`/`minLength`/`maxLength`/`minimum`/`maximum`/
-//!   `exclusiveMinimum`/`exclusiveMaximum`）。错误文案、关键字求值顺序与
-//!   `Settings.maxErrors = 8` 的上限逐字对齐 TypeBox 1.3（`must be object`、
-//!   `must have required properties …`、`must be > 0` …，先 `required` 再
-//!   `patternProperties`、`properties`，`type` 失败后仍求值 `const`/`enum`/`anyOf`）。
-//! - `structuredClone(provider)` + `deepFreeze` → 解析成不可变的 [`ModelsJsonProvider`] 并存入
-//!   `Arc`；未知字段被忽略（TS 的克隆会保留它们，但没有任何读取点）。
-//! - `readFile(path, "utf-8")` 的 IO 错误文案按 Node 的 `<CODE>: <description>, <syscall> '<path>'`
-//!   形状生成；`ENOENT` 返回空配置（无错误）。
-//! - `JSON.parse` 用 [`kiana_json::js_parse::parse`]，错误消息逐字等于 V8 的 `SyntaxError.message`。
-//! - `stripJsonComments` / `stripBom` 复用 foundation 的唯一实现
-//!   （[`kiana_core::json::strip_json_comments`] / [`kiana_core::text::strip_bom`]）。
-//!
-//! ## 在 crate 中的位置
-//!
-//! 本文件是 `models.json` 的唯一读入口：[`ModelConfig::load`] 完成「读取 → JSONC 解析 →
-//! schema 校验 → 反序列化」。它**不**做环境变量展开、apiKey 解析，也不补模型默认值：
-//! 这些分别属于 `resolve_config_value` 与 `composer`（`model_from_json` / `apply_models_json`）。
-//! `ModelRuntime` 在 `create` 与 `refresh` 时调用 `load`，把结果整体替换进内部的
-//! `Mutex<ModelConfig>`；provider 条目以 `Arc` 共享，加载完成后只读。
-//!
-//! ## 一次加载的执行流程
-//!
-//! 1. `None` 或空串视为未提供路径（TS 的 `!modelsJsonPath`），直接返回空配置；
-//! 2. `kiana_core::paths::normalize_path` 归一化路径（默认选项会展开 `~`、把 `file://`
-//!    形式的 URL 转成路径）；之后错误文案里的 `File:` 用的是归一化后的路径；
-//! 3. `tokio::fs::read`：`ErrorKind::NotFound` → 空配置（无错误），其余 IO 错误 →
-//!    `Failed to load models.json: <Node 文案>\n\nFile: <path>`；
-//! 4. 字节按 UTF-8 有损解码（非法序列变 U+FFFD），再去 BOM、去 `//` 行注释与尾逗号；
-//! 5. `kiana_json::js_parse::parse`（`JSON.parse` 语义）→ 失败时
-//!    `Failed to parse models.json: <V8 message>...`；
-//! 6. [`validate_models_config`] 用本文件内嵌的 schema 校验，最多记录 8 条错误；
-//! 7. 校验通过后 `serde_json::from_value::<ModelsConfig>`，provider 按 JSON 中出现的顺序
-//!    存入 `IndexMap`，每个 provider 包一层 `Arc`。
-//!
-//! ## 失败语义
-//!
-//! `models.json` 是可选配置：未提供路径或文件不存在都返回空配置且不报错。除此之外的任何
-//! 失败（IO、JSON 语法、schema、反序列化）都会得到 `providers` 为空、`error` 为 `Some`
-//! 的配置：没有「坏条目跳过、其余保留」的降级路径（TS 侧同样整份拒绝）。调用方拿到的
-//! 模型集合要么完整、要么为空，错误由 `ModelRuntime::get_error` 汇总展示。
+//! [`ModelConfig::load`] 保留 TypeBox 严格的单文件兼容行为，包括错误顺序与 8 条上限。
+//! Node IO 与 V8 语法文案也由现有 fixture 锁定。运行时在创建与刷新时使用
+//! [`ModelConfig::load_overlays`] 合并相邻的 `models.d`、跳过坏条目并保留诊断。
+//! 环境变量和认证解析属于 `resolve_config_value`，模型默认值由 `composer` 应用。
 //!
 //! ## 修改时的注意事项
 //!
@@ -60,6 +17,7 @@
 //! - 新增关键字或错误文案时必须同时对照 TypeBox 的求值顺序（见 `validate_into` 的文档与
 //!   `crates/kiana-config/tests/model_config.rs`）。
 
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
@@ -72,6 +30,18 @@ use kiana_ai::types::JsonValue;
 use kiana_ai::types::{ModelCost, ModelCostTier, ModelInputLimits, ModelInputModality};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+mod overlays;
+mod serde_fields;
+
+pub use overlays::read_models_json;
+use serde_fields::{
+    deserialize_input_limits, deserialize_prompt_cache,
+    deserialize_sampling_params_by_thinking_level, deserialize_thinking_level_map,
+};
+
+pub use overlays::ModelConfigDiagnostic;
+use overlays::{ModelSources, has_user_authority};
 
 /// 复用 foundation 的 `stripJsonComments` 实现（去 `//` 行注释与尾逗号，不支持块注释）。
 ///
@@ -160,97 +130,6 @@ pub(crate) fn input_limits_from_value(value: &Value) -> ModelInputLimits {
                 max_per_request: images.get("maxPerRequest").and_then(js_integer_to_u64),
             }),
     }
-}
-
-/// `inputLimits` 的 serde 适配：字段出现就返回 `Some`（内部各字段再各自宽松处理）。
-///
-/// 在 `load` 的路径上 schema 已保证取值为对象，因此实际不会走「非对象 → 默认值」分支；
-/// 保留该分支是为了让反序列化本身不产生额外错误（与 TS 的「schema 是唯一门槛」一致）。
-fn deserialize_input_limits<'de, D>(deserializer: D) -> Result<Option<ModelInputLimits>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    Ok(Some(input_limits_from_value(&value)))
-}
-
-/// `thinkingLevelMap` 的 serde 适配：只保留 `string` 与 `null` 值，非对象 → `None`。
-///
-/// 未知键（非七个 level 的键）不会被这里过滤，它们在 schema 里不受约束、也不会被 composer
-/// 读取；真正的丢弃发生在 `to_thinking_level_map`。
-fn deserialize_thinking_level_map<'de, D>(
-    deserializer: D,
-) -> Result<Option<JsonThinkingLevelMap>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
-    let mut map = JsonThinkingLevelMap::new();
-    for (key, value) in object {
-        match value {
-            Value::String(text) => {
-                map.insert(key.clone(), Some(text.clone()));
-            }
-            Value::Null => {
-                map.insert(key.clone(), None);
-            }
-            _ => {}
-        }
-    }
-    Ok(Some(map))
-}
-
-/// `promptCache` 的 serde 适配：只保留数字值，非对象 → `None`。
-///
-/// 未知键保留在 map 中（schema 不约束），composer 转换时丢弃；值不是数字的条目在这里
-/// 直接消失，与 TS「未知键从不读取」的行为一致。
-fn deserialize_prompt_cache<'de, D>(deserializer: D) -> Result<Option<JsonPromptCache>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
-    let mut map = JsonPromptCache::new();
-    for (key, value) in object {
-        if let Some(number) = value.as_f64() {
-            map.insert(key.clone(), number);
-        }
-    }
-    Ok(Some(map))
-}
-
-/// `samplingParamsByThinkingLevel` 的 serde 适配：值不是对象的条目丢弃，非对象 → `None`。
-///
-/// 外层键不做枚举校验（schema 也没有把七个 level 设为 required），未知 level 会保留到
-/// composer 的 `to_sampling_params_by_thinking_level` 再丢弃。
-fn deserialize_sampling_params_by_thinking_level<'de, D>(
-    deserializer: D,
-) -> Result<Option<JsonSamplingParamsByThinkingLevel>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    let Some(object) = value.as_object() else {
-        return Ok(None);
-    };
-    let mut map = JsonSamplingParamsByThinkingLevel::new();
-    for (key, value) in object {
-        if let Some(params) = value.as_object() {
-            map.insert(
-                key.clone(),
-                params
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect(),
-            );
-        }
-    }
-    Ok(Some(map))
 }
 
 /// `ModelOverrideSchema.cost`（`Type.Partial(ModelCostSchema)`）。
@@ -404,6 +283,9 @@ pub struct ModelsJsonModelOverride {
     /// 上下文窗口。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<f64>,
+    /// Override the endpoint for this model only.
+    #[serde(skip)]
+    pub base_url: Option<String>,
     /// 最大输出 token。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<f64>,
@@ -423,6 +305,10 @@ pub struct ModelsJsonModelOverride {
     /// 兼容性开关。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<JsonValue>,
+    /// Headers from explicit overlay patches take precedence over a model definition.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub prefer_patch_headers: bool,
 }
 
 /// `oauth: Type.Literal("radius")`。
@@ -461,6 +347,15 @@ pub struct ModelsJsonProvider {
     /// `API for the provider's models …`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
+    /// Gateway credential source. Legacy `apiKey` remains supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ModelsJsonAuth>,
+    /// Whether the provider permits fetching its model list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discover_models: Option<bool>,
+    /// Optional request time limit in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// `OAuth login flow. Requires baseUrl.`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<ModelsJsonOauth>,
@@ -479,6 +374,37 @@ pub struct ModelsJsonProvider {
     /// 模型覆盖。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_overrides: Option<IndexMap<String, ModelsJsonModelOverride>>,
+}
+
+/// Credential source for a provider configured through the model overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelsJsonAuth {
+    Env { var: String },
+    Keychain,
+    Oauth,
+    None,
+}
+
+impl ModelsJsonProvider {
+    pub(super) fn has_overlay_properties(&self) -> bool {
+        self.models
+            .as_ref()
+            .is_some_and(|models| !models.is_empty())
+            || self
+                .model_overrides
+                .as_ref()
+                .is_some_and(|overrides| !overrides.is_empty())
+            || self.base_url.is_some()
+            || self.headers.is_some()
+            || self.compat.is_some()
+            || self.api_key.is_some()
+            || self.oauth.is_some()
+            || self.auth_header.is_some()
+            || self.auth.is_some()
+            || self.discover_models.is_some()
+            || self.timeout_ms.is_some()
+    }
 }
 
 /// models.json 的根对象（`ModelsConfigSchema`）。
@@ -731,6 +657,8 @@ fn provider_config_schema() -> Value {
             ("headers", record_schema(string_schema(None))),
             ("compat", provider_compat_schema().clone()),
             ("authHeader", boolean_schema()),
+            ("discoverModels", boolean_schema()),
+            ("timeoutMs", number_schema(Some(1.0))),
             ("models", array_schema(build_model_definition_schema())),
             (
                 "modelOverrides",
@@ -1127,20 +1055,15 @@ const PARSE_ERROR_PREFIX: &str = "Failed to parse models.json: ";
 /// `ModelConfig.load` 的 schema 错误前缀（逐字）。
 const SCHEMA_ERROR_PREFIX: &str = "Invalid models.json schema:\n";
 
-/// One immutable load of models.json.
-///
-/// TS: `model-config.ts#ModelConfig`。
-///
-/// 一次加载的不可变快照。`error == None` 时 provider 表可信（可以合法为空，例如文件不存在
-/// 或 `providers: {}`）；`error == Some` 时 provider 表必为空，**不能**当作部分配置使用
-/// （见 [`ModelConfig::load`]）。没有 setter 或按需重载接口；运行时把它放在
-/// `Mutex` 里，`load` 返回后整体替换（即使 `error` 为 `Some`，旧配置也会被替换）。
-/// `Clone` 便宜：provider 条目是
-/// `Arc<ModelsJsonProvider>`，克隆只复制 `IndexMap` 与 `Arc` 指针，不复制 provider 内容。
+/// A snapshot of the model configuration and its load diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct ModelConfig {
     providers: IndexMap<String, Arc<ModelsJsonProvider>>,
     error: Option<String>,
+    user_configuration: bool,
+    diagnostics: Vec<ModelConfigDiagnostic>,
+    composition_diagnostics: IndexMap<String, Vec<ModelConfigDiagnostic>>,
+    sources: ModelSources,
 }
 
 impl ModelConfig {
@@ -1149,70 +1072,32 @@ impl ModelConfig {
         Self::default()
     }
 
-    /// `ModelConfig.load(modelsJsonPath)`。
-    ///
-    /// `None`（或空串，对应 TS 的 `!modelsJsonPath`）→ 空配置。`ENOENT` → 空配置（无错误）；
-    /// 其他 IO 错误、JSON 解析错误与 schema 错误分别使用逐字前缀，并以
-    /// `\n\nFile: {path}` 结尾。
-    ///
-    /// # 路径
-    /// 路径经 `kiana_core::paths::normalize_path` 归一化（默认选项：不 trim、展开 `~`、
-    /// 把 `file://` URL 转成路径）。错误文案里的 `path` 是这个归一化后的值，不是原始入参。
-    ///
-    /// # 解析与校验
-    /// 文件内容按 UTF-8 有损解码（非法字节 → U+FFFD），再去 BOM、去 `//` 行注释与尾逗号
-    /// （`/* */` 块注释**不**支持，会变成 JSON 语法错误），然后用与 `JSON.parse` 一致的
-    /// 解析器解析。schema 错误按 `  - <path>: <message>` 逐条拼接，最多 8 条（顺序即
-    /// [`validate_models_config`] 的遍历顺序）。
-    ///
-    /// # 失败语义
-    /// 除「未提供路径」与「文件不存在」外，任何错误都返回空 provider 表 + `Some(error)`；
-    /// 调用方不应假设还能拿到部分配置。IO 错误文案见 `node_read_error_message`。
+    /// Load and validate a models file. Only the default user path can authorize helpers here.
     pub async fn load(models_json_path: Option<&str>) -> Self {
+        Self::load_with_authority(models_json_path, false).await
+    }
+
+    async fn load_with_authority(models_json_path: Option<&str>, user_path: bool) -> Self {
         let Some(models_json_path) = models_json_path.filter(|path| !path.is_empty()) else {
             return Self::empty();
         };
-        // 与 TS 的 normalizePath 对齐；后续错误文案里的 path 也是这个归一化值。
         let path = kiana_core::paths::normalize_path(
             models_json_path,
             &kiana_core::paths::PathInputOptions::default(),
         );
 
-        // models.json 是可选配置：文件不存在不算错误（TS 的 ENOENT 分支）。
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self::empty();
-            }
+        let user_configuration = has_user_authority(Path::new(&path), user_path);
+        let parsed = match read_models_json(Path::new(&path)).await {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return Self::empty(),
             Err(error) => {
                 return Self {
-                    providers: IndexMap::new(),
-                    error: Some(format!(
-                        "{LOAD_ERROR_PREFIX}{}\n\nFile: {path}",
-                        node_read_error_message(&error, &path)
-                    )),
-                };
-            }
-        };
-        // Node `readFile(path, "utf-8")`：非法字节替换为 U+FFFD。
-        let content = String::from_utf8_lossy(&bytes).into_owned();
-
-        // JSONC 处理：先去 BOM，再删 `//` 行注释与尾逗号（不支持块注释）。
-        let json = strip_json_comments(&kiana_core::text::strip_bom(&content));
-        let parsed = match kiana_json::js_parse::parse(&json) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return Self {
-                    providers: IndexMap::new(),
-                    error: Some(format!(
-                        "{PARSE_ERROR_PREFIX}{}\n\nFile: {path}",
-                        error.message
-                    )),
+                    error: Some(error),
+                    ..Self::default()
                 };
             }
         };
 
-        // 唯一接受门槛：TypeBox 子集校验；返回顺序就是错误文案的顺序。
         let validation_errors = validate_models_config(&parsed);
         if !validation_errors.is_empty() {
             let messages = validation_errors
@@ -1221,23 +1106,19 @@ impl ModelConfig {
                 .collect::<Vec<_>>()
                 .join("\n");
             return Self {
-                providers: IndexMap::new(),
                 error: Some(format!("{SCHEMA_ERROR_PREFIX}{messages}\n\nFile: {path}")),
+                ..Self::default()
             };
         }
 
-        // 校验通过后反序列化。正常路径上形状已由 schema 保证；这里是防御分支：若校验器的
-        // 关键字子集与 serde 类型判断出现分歧（或将来新增了 schema 不约束的字段类型），
-        // 错误会以同一条 schema 错误文案报出，而不是 panic。
-        // 注意 `inputLimits` 的整数由自定义反序列化饱和到 u64，不会在这里失败。
         let config: ModelsConfig = match serde_json::from_value(parsed) {
             Ok(config) => config,
             Err(error) => {
                 return Self {
-                    providers: IndexMap::new(),
                     error: Some(format!(
                         "{SCHEMA_ERROR_PREFIX}  - root: {error}\n\nFile: {path}"
                     )),
+                    ..Self::default()
                 };
             }
         };
@@ -1250,7 +1131,50 @@ impl ModelConfig {
             .collect();
         Self {
             providers,
-            error: None,
+            user_configuration,
+            ..Self::default()
+        }
+    }
+
+    /// Load a primary model file and its neighboring `models.d/*.json` overlays.
+    pub async fn load_overlays(models_json_path: Option<&str>) -> Self {
+        Self::load_overlays_with_authority(models_json_path, false).await
+    }
+
+    /// Skipped entries and unreadable files encountered while loading overlays.
+    pub fn diagnostics(&self) -> &[ModelConfigDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub(super) fn all_diagnostics(&self) -> impl Iterator<Item = &ModelConfigDiagnostic> {
+        self.diagnostics
+            .iter()
+            .chain(self.composition_diagnostics.values().flatten())
+    }
+
+    pub(super) fn set_composition_diagnostics(
+        &mut self,
+        provider: &str,
+        diagnostics: Vec<ModelConfigDiagnostic>,
+    ) {
+        if diagnostics.is_empty() {
+            self.composition_diagnostics.shift_remove(provider);
+        } else {
+            self.composition_diagnostics
+                .insert(provider.to_owned(), diagnostics);
+        }
+    }
+
+    pub(super) fn command_execution_policy(
+        &self,
+    ) -> crate::resolve_config_value::CommandExecutionPolicy {
+        use crate::resolve_config_value::CommandExecutionPolicy;
+        use crate::settings::layers::ConfigLayerSource;
+
+        if self.user_configuration {
+            CommandExecutionPolicy::for_source(ConfigLayerSource::User)
+        } else {
+            CommandExecutionPolicy::default()
         }
     }
 

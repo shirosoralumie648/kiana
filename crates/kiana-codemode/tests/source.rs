@@ -28,6 +28,64 @@ fn returns_plain_code_unchanged() {
     assert_eq!(parsed.options, options(None, None));
 }
 
+#[test]
+fn strips_outer_js_ts_and_plain_markdown_fences() {
+    for language in ["js", "ts", ""] {
+        let input = format!("\n  ```{language}\t\r\nreturn `a \\`\\`\\` b`;\r\n  ``` \r\n\n");
+        let parsed = parse_codemode_source(&input).unwrap();
+        assert_eq!(parsed.code, "\n\nreturn `a \\`\\`\\` b`;\r\n\n\n");
+        assert_eq!(parsed.options, options(None, None));
+    }
+}
+
+#[test]
+fn parses_options_inside_a_fence_and_keeps_input_line_numbers() {
+    let parsed =
+        parse_codemode_source("```js\n// @options: {\"timeout_ms\": 42}\nreturn 1;\n```").unwrap();
+    assert_eq!(parsed.code, "\n\nreturn 1;\n");
+    assert_eq!(parsed.options, options(None, Some(42.0)));
+    let error = parse_codemode_source("\n```\nreturn 1;\n// @options: {}\n```").unwrap_err();
+    assert!(error.message.ends_with("found one on line 4"));
+}
+
+#[test]
+fn only_strips_complete_outer_fences() {
+    for input in [
+        "```js\nreturn 1;",
+        "```js\nreturn 1;\n```\nmore text",
+        "```python\nreturn 1;\n```",
+        "text('```js\\n');",
+    ] {
+        assert_eq!(parse_codemode_source(input).unwrap().code, input);
+    }
+    let error = parse_codemode_source("```js\n  \n```").unwrap_err();
+    assert!(error.message.contains("non-empty"));
+}
+
+#[cfg(feature = "wasm")]
+#[tokio::test]
+async fn executes_fenced_source_without_a_separate_parse_step() {
+    let sandbox = kiana_codemode::CodemodeSandbox::new(Default::default()).unwrap();
+    let result = sandbox
+        .execute("```js\nreturn 'fenced';\n```", Default::default())
+        .await
+        .unwrap();
+    let kiana_codemode::CodemodeResult::Ok(result) = result else {
+        panic!("fenced script should execute: {result:?}");
+    };
+    assert_eq!(result.value, Some(serde_json::json!("fenced")));
+
+    let run = sandbox
+        .start("```ts\nreturn 'deterministic';\n```", Default::default())
+        .unwrap();
+    let result = run.result.await;
+    let kiana_codemode::CodemodeResult::Ok(result) = result else {
+        panic!("fenced script should run deterministically: {result:?}");
+    };
+    assert_eq!(result.value, Some(serde_json::json!("deterministic")));
+    sandbox.close().await;
+}
+
 // it("parses the options line and keeps line numbers")
 #[test]
 fn parses_the_options_line_and_keeps_line_numbers() {
@@ -274,4 +332,41 @@ mod identifier_golden {
             );
         }
     }
+}
+
+#[test]
+fn static_intent_reports_direct_keys_and_dynamic_access() {
+    use kiana_codemode::inspect_codemode_source;
+
+    let intent = inspect_codemode_source(
+        r#"// @options: {"timeout_ms": 100}
+        // tools.comment()
+        /* tools.block() */
+        const string = "tools.string()";
+        if (tools?.read) /tools\.regex/.test(string);
+        await t\u006fols["read-file"]();
+        await tools?.['\u641c索']();
+        await tools["emoji\ud83d\ude03"]();
+        const result = `tools.template ${await tools.inside()}`;
+        const alias = tools;
+        await tools[key]();
+        store("result", result);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(intent.options, options(None, Some(100.0)));
+    assert_eq!(
+        intent.referenced_tools,
+        ["read", "read-file", "搜索", "emoji😃", "inside"]
+    );
+    assert!(intent.uses_dynamic_tools_access);
+    assert!(intent.writes_store);
+
+    let literal = inspect_codemode_source("return tools\u{feff}?.read;").unwrap();
+    assert_eq!(literal.referenced_tools, ["read"]);
+    assert!(!literal.uses_dynamic_tools_access);
+
+    let dynamic = inspect_codemode_source(r#"eval('tools.read()'); globalThis["tools"]"#).unwrap();
+    assert!(dynamic.referenced_tools.is_empty());
+    assert!(dynamic.uses_dynamic_tools_access);
 }

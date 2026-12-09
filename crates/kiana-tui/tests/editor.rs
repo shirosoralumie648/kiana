@@ -23,6 +23,7 @@ use kiana_tui::components::editor::{
     Editor, EditorOptions, EditorTheme, EditorTui, TextSegment, word_wrap_line,
 };
 use kiana_tui::components::select_list::SelectListTheme;
+use kiana_tui::stdin::{StdinBuffer, StdinBufferOptions, StdinEvent};
 use kiana_tui::terminal_colors::Terminal;
 use kiana_tui::tui::FAKE_CURSOR_START;
 use kiana_tui::{
@@ -3414,6 +3415,60 @@ fn sticky_preserves_target_column_when_moving_down_through_a_shorter_line() {
 }
 
 #[test]
+fn vertical_movement_restores_the_display_column_after_a_wide_grapheme() {
+    let mut h = Harness::new();
+    h.editor.set_text("abcd\n你界\nabcdef");
+    h.input("\x01");
+    for _ in 0..3 {
+        h.input("\x1b[C");
+    }
+
+    h.input("\x1b[A");
+    assert_eq!(h.cursor(), (1, 1));
+    h.input("\x1b[A");
+    assert_eq!(h.cursor(), (0, 3));
+    h.input("\x1b[B");
+    assert_eq!(h.cursor(), (1, 1));
+    h.input("\x1b[B");
+    assert_eq!(h.cursor(), (2, 3));
+}
+
+#[test]
+fn vertical_movement_measures_each_wrapped_cjk_segment_from_its_start() {
+    let mut h = Harness::with_size(5, 24);
+    h.editor.set_text("甲乙丙丁戊己\nabc");
+    h.render(5);
+    h.input("\x01");
+    h.input("\x1b[C");
+    h.input("\x1b[C");
+
+    h.input("\x1b[A");
+    assert_eq!(h.cursor(), (0, 5));
+    h.input("\x1b[A");
+    assert_eq!(h.cursor(), (0, 3));
+    h.input("\x1b[B");
+    assert_eq!(h.cursor(), (0, 5));
+    h.input("\x1b[B");
+    assert_eq!(h.cursor(), (1, 2));
+}
+
+#[test]
+fn fragmented_kitty_associated_text_reaches_the_editor_as_one_input() {
+    let mut h = Harness::new();
+    let mut buffer = StdinBuffer::new(StdinBufferOptions::default());
+    assert!(buffer.process_str("\x1b[0;;20320:").is_empty());
+    let events = buffer.process_str("22909:128512u");
+    let [StdinEvent::Data(data)] = events.as_slice() else {
+        panic!("expected one associated text event, got {events:?}");
+    };
+    h.input(data);
+    h.input("\x1b[32;2;12288u");
+    h.input("safe\u{85}text");
+    assert_eq!(h.text(), "你好😀　");
+    assert_eq!(h.cursor(), (0, 5));
+}
+
+#[test]
 fn sticky_resets_on_horizontal_movement_left_arrow() {
     let mut h = Harness::new();
     h.editor.set_text("1234567890\n\n1234567890");
@@ -3999,10 +4054,8 @@ fn paste_renumbers_the_registry_in_ascending_id_order_when_markers_are_out_of_or
     assert_eq!(*submitted.borrow(), format!("{paste_c}{paste_b}"));
 }
 
-/// TS 的 marker 重编号回调直接拼接未参与匹配的可选组：`suffixGroup` 是 `undefined`
-/// 时模板字符串会写出字面 "undefined"（`[paste #1undefined]`）。这是当前稳定契约，改动需同步测试。
 #[test]
-fn paste_renumbering_appends_undefined_for_marker_without_suffix() {
+fn paste_renumbering_keeps_a_marker_without_a_suffix_valid() {
     let mut h = Harness::new();
     let block = big_paste("line");
     h.input(&format!("\x1b[200~{block}\x1b[201~"));
@@ -4014,8 +4067,8 @@ fn paste_renumbering_appends_undefined_for_marker_without_suffix() {
     assert_eq!(h.cursor(), (0, utf16_len("[paste #1 +12 lines]")));
 
     h.input("\x7f");
-    assert_eq!(h.text(), "[paste #1undefined]");
-    assert_eq!(h.editor.get_expanded_text(), "[paste #1undefined]");
+    assert_eq!(h.text(), "[paste #1]");
+    assert_eq!(h.editor.get_expanded_text(), "[paste #1]");
 }
 
 #[test]
@@ -5204,4 +5257,29 @@ fn unicode_ctrl_right_uses_node_chinese_segments() {
     h.input("\x01");
     h.input("\x1b[1;5C");
     assert_eq!(h.cursor(), (0, 1));
+}
+
+#[test]
+fn short_editor_leaves_transcript_space_at_narrow_widths() {
+    for rows in 1..=17 {
+        for columns in [18, 35, 60] {
+            let mut h = Harness::with_size(columns, rows);
+            h.editor.set_text(
+                "完成一项任务
+Long lines with CJK 内容
+三
+四
+五
+六
+七",
+            );
+            h.editor.set_focused(true);
+            let rendered = h.editor.render(columns);
+            assert!(rendered.iter().all(|line| visible_width(line) <= columns));
+            assert!(rendered.len() <= rows);
+            if rows >= 5 {
+                assert!(rendered.len() <= rows - 2);
+            }
+        }
+    }
 }

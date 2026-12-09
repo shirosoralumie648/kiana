@@ -23,6 +23,8 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::TestTerminal;
 use kiana_tui::text::strip_terminal_sequences;
@@ -569,16 +571,18 @@ fn handle_input_redirection_skips_non_capturing_when_focused_overlay_invisible()
 
     let (_, fallback) = h.show_probed("FALLBACK", OverlayOptions::default());
     let (_, non_capturing_overlay) = h.show_probed("NC", non_capturing());
-    let visible = Rc::new(Cell::new(true));
-    let flag = Rc::clone(&visible);
+    let visible = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&visible);
     let options = OverlayOptions {
-        visible: Some(Box::new(move |_width, _height| flag.get())),
+        visible: Some(Box::new(move |_width, _height| {
+            flag.load(Ordering::Relaxed)
+        })),
         ..OverlayOptions::default()
     };
     let (_, primary) = h.show_probed("PRIMARY", options);
     assert!(primary.focused());
 
-    visible.set(false);
+    visible.store(false, Ordering::Relaxed);
     h.send_input("x");
     h.flush();
     assert!(primary.inputs().is_empty());
@@ -1017,20 +1021,22 @@ fn temporarily_invisible_focused_overlay_falls_back_without_losing_eligibility()
     h.focus(editor);
     h.start();
 
-    let visible = Rc::new(Cell::new(true));
-    let flag = Rc::clone(&visible);
+    let visible = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&visible);
     let options = OverlayOptions {
-        visible: Some(Box::new(move |_width, _height| flag.get())),
+        visible: Some(Box::new(move |_width, _height| {
+            flag.load(Ordering::Relaxed)
+        })),
         ..OverlayOptions::default()
     };
     let (_, overlay) = h.show_probed("OVERLAY", options);
     h.focus(editor);
-    visible.set(false);
+    visible.store(false, Ordering::Relaxed);
     h.send_input("x");
     h.flush();
     assert_eq!(h.probe(editor).inputs(), vec!["x".to_string()]);
     assert!(overlay.inputs().is_empty());
-    visible.set(true);
+    visible.store(true, Ordering::Relaxed);
     h.send_input("y");
     h.flush();
     assert_eq!(h.probe(editor).inputs(), vec!["x".to_string()]);
@@ -1045,18 +1051,20 @@ fn temporarily_invisible_focused_overlay_with_null_pre_focus_restores() {
     h.add_empty();
     h.start();
 
-    let visible = Rc::new(Cell::new(true));
-    let flag = Rc::clone(&visible);
+    let visible = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&visible);
     let options = OverlayOptions {
-        visible: Some(Box::new(move |_width, _height| flag.get())),
+        visible: Some(Box::new(move |_width, _height| {
+            flag.load(Ordering::Relaxed)
+        })),
         ..OverlayOptions::default()
     };
     let (_, overlay) = h.show_probed("OVERLAY", options);
-    visible.set(false);
+    visible.store(false, Ordering::Relaxed);
     h.send_input("x");
     h.flush();
     assert!(overlay.inputs().is_empty());
-    visible.set(true);
+    visible.store(true, Ordering::Relaxed);
     h.send_input("y");
     h.flush();
     assert_eq!(overlay.inputs(), vec!["y".to_string()]);
@@ -1485,4 +1493,22 @@ fn unfocus_does_not_change_visual_order_until_another_overlay_is_focused() {
     h.flush();
     assert_eq!(h.top_left_char(), Some('B'));
     h.stop();
+}
+
+#[test]
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "ExtensionTui::update requires an Arc and runs on the UI thread"
+)]
+fn extension_tui_applies_nested_updates_after_render_access() {
+    use kiana_tui::tui::ExtensionTui;
+    let handle = Arc::new(ExtensionTui::new(kiana_tui::TuiMainScreen::new(Box::new(
+        TestTerminal::new(),
+    ))));
+    let nested = Arc::clone(&handle);
+    handle.update(move |tui| {
+        nested.update(|tui| tui.add_child(Box::new(kiana_tui::tui::Container::default())));
+        assert_eq!(tui.children_len(), 0);
+    });
+    assert_eq!(handle.try_update(|tui| tui.children_len()), Some(1));
 }

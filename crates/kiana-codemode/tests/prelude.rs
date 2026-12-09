@@ -1,8 +1,6 @@
 //! `runtime/prelude-source.ts` 的移植测试：逐字节锁定 `PRELUDE_SOURCE`。
 //!
-//! 对应 spec §2.2.7 与 ARCHITECTURE.md §8 第 22 条：解析后的 prelude 是 17233 个 UTF-16
-//! 码元、全 ASCII、FNV-1a `8c6c9242`、SHA-256 `57c8dc8c…5281`。确定性指纹包含该哈希，
-//! 所以任何字节偏移都会让 `prelude [0-9a-f]{8}` 相关断言失败。
+//! Prelude 的 FNV-1a 哈希纳入确定性指纹。这里锁定当前文本的格式、长度和摘要。
 
 use kiana_codemode::prelude::{
     MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_STORE_TOTAL_CHARS, MAX_STORE_VALUE_CHARS, PRELUDE_HASH,
@@ -18,18 +16,12 @@ fn limits_match_typescript() {
 }
 
 #[test]
-fn prelude_length_and_hashes_match_the_reference() {
+fn prelude_length_and_hashes_match_the_embedded_version() {
     use sha2::{Digest, Sha256};
-    assert_eq!(js_length(PRELUDE_SOURCE), 17_233);
     assert_eq!(js_length(PRELUDE_SOURCE), PRELUDE_SOURCE_LEN);
-    assert_eq!(fnv1a(PRELUDE_SOURCE), "8c6c9242");
     assert_eq!(fnv1a(PRELUDE_SOURCE), PRELUDE_HASH);
     let digest = Sha256::digest(PRELUDE_SOURCE.as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(
-        hex,
-        "57c8dc8c0e812117d82167fa751bc368f249d5aaee56d321066fc5280c785281"
-    );
     assert_eq!(hex, PRELUDE_SOURCE_SHA256);
 }
 
@@ -50,14 +42,10 @@ fn prelude_is_ascii_with_tab_indentation_and_lf() {
 // spec §2.2.7 的首尾逐字边界。
 #[test]
 fn prelude_boundaries_are_verbatim() {
-    let head = "(function (bridge, toolsJson, globalsJson, storeJson) {\n\t\"use strict\";\n\n\t// Freeze every object reachable";
+    let head = "(function (bridge, toolsJson, globalsJson, storeJson, optionsJson) {\n\t\"use strict\";\n\n\t// Freeze every object reachable";
     assert!(PRELUDE_SOURCE.starts_with(head), "head mismatch");
-    let tail = "\t\t\treturn true;\n\t\t},\n\t};\n})";
+    let tail = "\t\t\treturn true;\n\t\t},\n\t};\n})\n";
     assert!(PRELUDE_SOURCE.ends_with(tail), "tail mismatch");
-    assert_eq!(
-        &PRELUDE_SOURCE[PRELUDE_SOURCE.len() - 10..],
-        "\t},\n\t};\n})"
-    );
 }
 
 // 12 处模板插值（5 个不同表达式）已替换成字面量；替换后不再有 `${`。
@@ -67,8 +55,8 @@ fn template_interpolations_are_already_substituted() {
     let value_sites = PRELUDE_SOURCE.matches("262144").count();
     assert_eq!(value_sites, 2, "MAX_STORE_VALUE_CHARS appears twice");
     assert_eq!(PRELUDE_SOURCE.matches("1048576").count(), 2);
-    assert_eq!(PRELUDE_SOURCE.matches("16777216").count(), 2);
-    assert_eq!(PRELUDE_SOURCE.matches("100000").count(), 2);
+    assert_eq!(PRELUDE_SOURCE.matches("16777216").count(), 1);
+    assert_eq!(PRELUDE_SOURCE.matches("100000").count(), 1);
     // `JSON.stringify(IMAGE_HELPER_EXPECTS)` 的四处插值 → 同一段（转义后的）文本出现 4 次。
     let needle = "image expects a non-empty image URL string";
     assert_eq!(PRELUDE_SOURCE.matches(needle).count(), 4);
@@ -95,6 +83,12 @@ fn prelude_exposes_the_script_api() {
             "prelude must contain {needle:?}"
         );
     }
+}
+
+#[test]
+fn tool_lookup_hints_only_mention_available_discovery_helpers() {
+    assert!(PRELUDE_SOURCE.contains("Use ALL_TOOLS"));
+    assert!(!PRELUDE_SOURCE.contains("searchTools"));
 }
 
 // FNV-1a 逐 UTF-16 码元（Node 参照实现生成的值）。

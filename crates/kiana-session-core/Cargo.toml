@@ -8,6 +8,8 @@ publish = false
 description = "coding-agent 会话数据层：messages、session-manager、投影、统计、虚拟模型。"
 
 [dependencies]
+base64 = { workspace = true }
+tempfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 indexmap = { workspace = true }
@@ -21,5 +23,6 @@ kiana-json = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
-tempfile = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
 tokio-util = { workspace = true }

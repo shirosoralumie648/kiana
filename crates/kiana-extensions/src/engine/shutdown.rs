@@ -4,91 +4,78 @@
 //!
 //! **硬约束**：任何一个 [`rquickjs::Persistent`] 活过 `Runtime` 会触发
 //! `JS_FreeRuntime: Assertion 'list_empty(&rt->gc_obj_list)' failed` 并 **abort 进程**。
-//! 所以 `Drop` 必须显式按以下顺序执行：
-//!
-//! 1. 清掉引擎持有的全部 `Persistent`（pending / handles / 通用槽 / 错误队列 /
-//!    host kind handler / 完成队列）；
-//! 2. 在 `with_js` 内泵空 job 队列（断开 JS 侧的引用链），**再清一遍**这些容器：
-//!    job 里的未处理拒绝 / `__kiana.recordError` 会在这里生成新的 `Persistent`；
-//!    `shutting_down` 标志同时让 rejection tracker 在关闭期间不再登记；
-//! 3. `run_gc()` —— 必须在 `ctx.with` 之外（§2.2 第 3 条）；
-//! 4. 字段按**声明顺序**析构：`ctx` 在 `rt` 之前（Rust 的字段析构顺序与声明顺序一致，
-//!    不是设计文档 §2.8 注释里说的“逆序”）。
-//!
+//! `Drop` 先取消本代工作，再清掉所有宿主持有的 `Persistent`，然后执行 GC。
+//! 字段按声明顺序析构，`ctx` 在 `rt` 之前。QuickJS 在 `JS_FreeRuntime` 内释放
+//! 排队的 job 参数。因此关闭期间不必执行扩展的剩余微任务。
 //! 代际重载（§2.8）：整代销毁再建，新代的 `EngineConfig::generation` +1；
 //! 旧代的 `kiana`/`ctx` 句柄由 `api.js` 的 `invalidate()` 置 `Failed` 并抛【逐字】stale 文案
 //! （§4.6），引擎侧的 [`JsEngine::invalidate`] 只按 TS 语义记录 stale 文案（幂等、
 //! 不打断在飞行中的宿主工作），以及模块名里的 `<gen>`
 //! （[`JsEngine::scoped_module_name`]）。
 //!
-//! # 实现注记
-//!
-//! - `Drop` 里清理完成队列用的是 `try_lock`：拿不到锁也不影响正确性——`completions` 是
-//!   [`JsEngine`] 的**第一个**字段，即使这里没清，字段析构也会在 `ctx`/`rt` 之前丢弃
-//!   接收端与排队事件（字段顺序见 `engine/mod.rs`）。
-//! - 第 0 步把 `deadline_ms` 置 0 只是清掉显式 deadline；随后 `with_js` 仍会安装默认
-//!   看门狗（`limits::enter_watchdog` 在 previous 为 0 且 `EngineConfig::watchdog` 非 0
-//!   时安装，默认 100 ms），所以第 2 步的清理泵本身受单次事务预算约束，不是无限时间。
-//! - 第 1、2 步清空的 `timers` 不含 `Persistent`（JS 回调留在 JS 的 `Map` 里），清它只为
-//!   避免跨代残留；`host_kinds` 清的是 `'static` handler 闭包（它们自身不持有 JS 值，
-//!   但可以捕获其它 Rust 状态）。
-
-use std::sync::atomic::Ordering;
-
 use super::{EngineResult, JsEngine};
 
 impl Drop for JsEngine {
     fn drop(&mut self) {
-        // 0. 关闭期间不再接受中断（否则清理用的 job 泵会被立刻打断），并把 rejection
-        //    tracker 静音：下面清空 `errors` 之后再泵 job 时，新的未处理拒绝不得再塞进
-        //    一个 `Persistent`（它会在 `rt` 之后才析构 → `JS_FreeRuntime` abort）。
-        self.shared.shutting_down.set(true);
-        self.shared
-            .interrupt
-            .interrupted
-            .store(false, Ordering::Relaxed);
-        self.shared
-            .interrupt
-            .deadline_ms
-            .store(0, Ordering::Relaxed);
-
-        // 1. 清掉所有 Persistent。顺序无关紧要，但不能漏：
-        //
-        //    完成队列里排队的 `HostCompletion::Invoke` 持有 `Persistent<Function>`，
-        //    这里先丢弃接收端（含队列），否则它们会活过 runtime（字段是第一个，见
-        //    `engine/mod.rs` 的声明顺序说明）。`try_lock` 失败时由字段析构兜底。
-        if let Ok(mut guard) = self.completions.try_lock() {
-            *guard = None;
-        }
-        self.shared.pending.borrow_mut().clear();
-        self.shared.handles.borrow_mut().clear();
-        self.shared.persistents.borrow_mut().clear();
-        self.shared.errors.borrow_mut().clear();
-        self.shared.host_kinds.borrow_mut().clear();
-        self.shared.timers.borrow_mut().clear();
-
-        // 2. 泵空 job 队列，断开 JS 侧的引用链（此时 ctx 仍有效）。
-        //
-        //    job（例如 `Promise.resolve().then(() => { throw ... })`）会产生新的未处理
-        //    拒绝；`__kiana.recordError` 也可能被调用。即使 tracker 已静音，宿主原语仍可能
-        //    往这些容器里放 Persistent，所以第 3 步之前要再清一遍。
-        self.with_js(|ctx| while ctx.execute_pending_job() {});
-        self.shared.pending.borrow_mut().clear();
-        self.shared.handles.borrow_mut().clear();
-        self.shared.persistents.borrow_mut().clear();
-        self.shared.errors.borrow_mut().clear();
-        self.shared.host_kinds.borrow_mut().clear();
-        self.shared.timers.borrow_mut().clear();
-
-        // 3. GC 必须在 ctx.with 之外。
+        self.begin_shutdown();
+        self.clear_runtime_handles();
         self.rt.run_gc();
-
-        // 4. 剩下的交给字段析构：completions → ctx → rt → shared
-        //    （`JsEngine` 的字段声明顺序见 `engine/mod.rs`）。
     }
 }
 
 impl JsEngine {
+    pub(crate) fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shared.shutdown_token.clone()
+    }
+
+    /// 退役已被替换的代际，即使进行中的调用仍持有引擎也立即停掉后台工作。
+    pub(crate) fn begin_shutdown(&self) {
+        self.shared.shutdown_token.cancel();
+        self.shared.shutting_down.set(true);
+        self.shared.timers.borrow_mut().clear();
+        self.completions.borrow_mut().take();
+        self.shared.signal_activity();
+    }
+
+    fn clear_runtime_handles(&self) {
+        self.shared.pending.borrow_mut().clear();
+        self.shared.handles.borrow_mut().clear();
+        self.shared.persistents.borrow_mut().clear();
+        self.shared.retained_callbacks.borrow_mut().clear();
+        self.shared.errors.borrow_mut().clear();
+        self.shared.host_kinds.borrow_mut().clear();
+        self.shared.timers.borrow_mut().clear();
+    }
+
+    pub(crate) fn retain_callback(
+        &self,
+        id: u64,
+        callback: rquickjs::Persistent<rquickjs::Function<'static>>,
+    ) {
+        let previous = self
+            .shared
+            .retained_callbacks
+            .borrow_mut()
+            .insert(id, callback);
+        drop(previous);
+    }
+
+    pub(crate) fn retained_callback(
+        &self,
+        id: u64,
+    ) -> Option<rquickjs::Persistent<rquickjs::Function<'static>>> {
+        self.shared.retained_callbacks.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn remove_retained_callback(&self, id: u64) {
+        let removed = self.shared.retained_callbacks.borrow_mut().remove(&id);
+        drop(removed);
+    }
+
+    pub(crate) fn clear_retained_callbacks(&self) {
+        drop(self.shared.retained_callbacks.take());
+    }
+
     /// 引擎配置的只读引用（[`JsEngine::reload`] 以它派生下一代的配置）。
     pub fn config(&self) -> &super::EngineConfig {
         &self.shared.config
@@ -117,14 +104,14 @@ impl JsEngine {
 
     /// 引擎直接持有的 `Persistent` 数量（泄漏测试用；不含宿主 handler 内部持有的）。
     ///
-    /// 实现上是四个容器的**条目数**之和：`pending`（条目里没有 JS 值，只作计数）、
-    /// `handles`、`persistents`、`errors`（一条错误最多带两个 `Persistent`）。它不含
+    /// 统计 `pending`（条目里没有 JS 值，只作计数）、句柄、持久槽、保留回调和错误。它不含
     /// 完成队列里排队的 `HostCompletion::Invoke`，也不含 `host_kinds` handler 闭包内部
     /// 的持有；需要精确断言时以 `Drop` 不 abort 为准（`tests/engine_shutdown.rs`）。
     pub fn live_persistent_count(&self) -> usize {
         self.shared.pending.borrow().len()
             + self.shared.handles.borrow().len()
             + self.shared.persistents.borrow().len()
+            + self.shared.retained_callbacks.borrow().len()
             + self.shared.errors.borrow().len()
     }
 
@@ -170,7 +157,7 @@ impl JsEngine {
     ///
     /// 失败语义：旧引擎在调用任何可能失败的步骤**之前**就已 drop；`JsEngine::with_config`
     /// 或 [`super::install`] 失败时新引擎也随之丢弃，不会回滚旧代。调用方应把 `Err`
-    /// 当作致命错误（`ExtensionHost::reload` 的文档有同样的约定）。
+    /// 当作致命错误。生产装配器使用可回滚的 `ExtensionHost::reload`。
     pub fn reload(engine: JsEngine) -> EngineResult<JsEngine> {
         let config = engine.config().next_generation();
         let installed = engine.is_installed();

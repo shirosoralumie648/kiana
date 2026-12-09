@@ -111,7 +111,7 @@ fn model_json_matches_the_typescript_reference_byte_for_byte() {
             "{label}"
         );
         // `serde_json::to_value` 的键序是 `preserve_order` 的插入序，与 TS 的对象字面量同序。
-        let serde_text = serde_json::to_string(model).expect("model is serializable");
+        let serde_text = kiana_json::canonical::stringify_native(model);
         assert_eq!(&serde_text, expected, "{label} serde_json roundtrip");
     }
 }

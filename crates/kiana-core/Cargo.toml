@@ -8,6 +8,7 @@ publish = false
 description = "coding-agent 基础层：config 路径/常量、utils/*、启动期基础设施。"
 
 [dependencies]
+async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
@@ -18,13 +19,19 @@ regex = { workspace = true }
 glob = { workspace = true }
 globset = { workspace = true }
 ignore = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 semver = { workspace = true }
+syntect = { workspace = true }
 dirs = { workspace = true }
 chrono = { workspace = true }
 mime = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
-kiana-tui = { workspace = true }
+# `localeCompare`（autocomplete 的目录/条目排序）；locale 从 LC_ALL/LC_MESSAGES/LANG 解析，
+# 空/C/POSIX → en-US（ARCHITECTURE.md §6.4、§8 第 27 条）。
+icu_collator = { workspace = true }
+icu_locale = { workspace = true }
 
 # `http_dispatcher.rs`（ClientBuilder：read_timeout/Proxy/happy_eyeballs_timeout）与
 # `management_http.rs`（redirect: manual + AbortSignal 预算）。G1.1：骨架缺依赖，已由架构者补齐。
@@ -65,8 +72,25 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 tokio-rustls = { workspace = true }
 
+# Native clipboard backends and platform input support.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+objc2-app-kit = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
 [features]
 # ARCHITECTURE.md §8 第 16 条：阶段 2 起 `images` 进 default。
-default = ["images"]
+default = ["images", "native"]
 # 图片处理（`image_process.rs`）：Photon 等价物 + 编解码 + EXIF 方向。
 images = ["dep:photon-rs", "dep:image", "dep:kamadak-exif"]
+
+x11 = ["dep:x11rb"]
+darwin = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+win32 = ["dep:windows-sys"]
+native = ["x11", "darwin", "win32"]

@@ -21,9 +21,9 @@
 //! [`ExtensionApi`] 与 [`ExtensionContextApi`] 等上下文，并填充 [`ExtensionRuntime`] 里的闭包；
 //! `kiana-session` 构造 [`ExtensionActions`] 与 [`ExtensionContextActions`]，把动作接到真实
 //! 会话与模型运行时上。下游（使用方，逐个核对 `crates/*/Cargo.toml` 的直接依赖）：
-//! `kiana-export`、`kiana-tools`、`kiana-extensions`、`kiana-builtin-extensions`（引入
+//! `kiana-tools`、`kiana-extensions`（内建扩展使用
 //! [`InlineExtension`] / [`ExtensionFactory`] / [`ExtensionContextApi`]）、`kiana-resources`、
-//! `kiana-session`、`kiana-interactive`、`kiana-rpc-print`、`kiana-coding-agent`，都从本 crate
+//! `kiana-session`、`kiana-interactive`、`kiana-server`、`kiana-coding-agent`，都从本 crate
 //! 引入这些名字（crate 根经 `index.rs` 的 `pub use` 再导出；未再导出的项走 `types::` 路径），
 //! 不得复制第二份定义（`ARCHITECTURE.md` §3.4/§3.5/§4.9）。
 //!
@@ -84,7 +84,6 @@ use kiana_ai::types::{
     Api, JsonValue, Model, ModelCost, ModelInputLimits, ModelInputModality, ModelPromptCache,
     SamplingParams, ThinkingLevelMap, UserContent,
 };
-use kiana_compaction::CompactionResult;
 use kiana_config::models::registry::ModelRegistry;
 use kiana_config::models::resolver::ScopedModel;
 use kiana_config::settings::Settings;
@@ -92,12 +91,11 @@ use kiana_core::event_bus::{EventBus, Unsubscribe};
 use kiana_core::mcp_servers::{McpServerConfig, McpServerRegistry, RegisteredMcpServer};
 use kiana_core::slash_commands::SlashCommandInfo;
 use kiana_core::source_info::SourceInfo;
-use kiana_session_core::messages::CustomMessage;
-use kiana_session_core::session_manager::{CustomEntry, ReadonlySessionManager, SessionManager};
+use kiana_session_core::compaction::CompactionResult;
+use kiana_session_core::session_manager::{ReadonlySessionManager, SessionManager};
 use kiana_session_core::virtual_models::{ModelRouteRequest, RouteFuture, VirtualModelDefinition};
-use kiana_theme::theme::Theme;
+#[cfg(feature = "tui")]
 use kiana_tui::autocomplete::AutocompleteItem;
-use kiana_tui::tui::Component;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -105,11 +103,16 @@ use crate::events::{ExtensionEventKind, ExtensionHandler};
 use crate::js_number;
 use crate::system_prompt::BuildSystemPromptOptions;
 use crate::tool_result::{ExecOptions, ExecResult};
-use crate::tool_types::{
-    ToolAnnotations, ToolDefinition, ToolExposure, ToolNamespace, ToolRendererResolver,
-};
+#[cfg(feature = "tui")]
+use crate::tool_types::ToolRendererResolver;
+use crate::tool_types::{ToolAnnotations, ToolDefinition, ToolExposure, ToolNamespace};
 use crate::ui::ExtensionUiContext;
 use crate::{BoxFuture, LocalBoxFuture};
+
+mod rendering;
+#[cfg(feature = "tui")]
+pub use rendering::{EntryRenderOptions, EntryRenderer, MessageRenderOptions, MessageRenderer};
+pub use rendering::{MarkdownMessageType, MarkdownTransformContext, MarkdownTransformer};
 
 // ============================================================================
 // ExtensionContext 相关
@@ -365,93 +368,6 @@ pub trait ReplacedSessionContextApi: ExtensionCommandContextApi {
 }
 
 // ============================================================================
-// 渲染
-// ============================================================================
-
-/// 消息渲染选项。TS: `types.ts#MessageRenderOptions`。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageRenderOptions {
-    /// 消息视图是否展开。
-    pub expanded: bool,
-    /// `outputPad` 设置的水平内缩。
-    pub output_pad: usize,
-}
-
-/// markdown 变换时的消息类型（Rust-only helper）。
-///
-/// TS: `types.ts#MarkdownTransformContext.messageType`
-/// （`"user" | "assistant" | "assistant-thinking"`）。`assistant-thinking` 是多词字面量，
-/// 逐变体 rename（`rename_all = "lowercase"` 会得到 `assistantthinking`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum MarkdownMessageType {
-    /// `"user"`。
-    #[default]
-    #[serde(rename = "user")]
-    User,
-    /// `"assistant"`。
-    #[serde(rename = "assistant")]
-    Assistant,
-    /// `"assistant-thinking"`。
-    #[serde(rename = "assistant-thinking")]
-    AssistantThinking,
-}
-
-/// markdown 变换上下文。TS: `types.ts#MarkdownTransformContext`。
-///
-/// `timestamp` 是 ISO-8601 字符串（`toISOString()` 形态：3 位小数 + `Z`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarkdownTransformContext {
-    /// 消息类型。
-    pub message_type: MarkdownMessageType,
-    /// 是否正在流式。
-    pub is_streaming: bool,
-    /// 可用宽度。
-    pub available_width: usize,
-    /// 持久会话条目 id（实时消息没有）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    /// 持久会话条目的 ISO 时间戳（实时消息没有）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<String>,
-}
-
-/// markdown 变换器。TS: `types.ts#MarkdownTransformer`。
-///
-/// 多个变换器按扩展加载顺序串联：前一个的输出是后一个的输入（`kiana-interactive` 的
-/// `apply_markdown_transformers`）；某个变换器 panic 会被静默跳过，链继续。
-pub type MarkdownTransformer = Arc<dyn Fn(&str, &MarkdownTransformContext) -> String + Send + Sync>;
-
-/// 条目渲染选项。TS: `types.ts#EntryRenderOptions`。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EntryRenderOptions {
-    /// 条目视图是否展开。
-    pub expanded: bool,
-}
-
-/// 自定义消息渲染器。TS: `types.ts#MessageRenderer<T>`。
-///
-/// `T` 擦除为 `kiana-session-core` 的 [`CustomMessage`]（`details` 是任意 JSON）。
-///
-/// 返回 `None` 表示不自定义渲染：`kiana-interactive` 的 `CustomMessageComponent` 会退回内置
-/// 消息框；渲染器 panic 也被捕获并走同一条回退路径。
-pub type MessageRenderer = Arc<
-    dyn Fn(&CustomMessage, &MessageRenderOptions, &Theme) -> Option<Box<dyn Component>>
-        + Send
-        + Sync,
->;
-
-/// 自定义条目渲染器。TS: `types.ts#EntryRenderer<T>`。
-///
-/// 返回 `None` 表示该条目不渲染（`CustomEntryComponent` 视为无内容，调用方跳过）；panic 会
-/// 显示为 `[customType] renderer failed: ...` 错误框（`customType` 处为条目类型名）。
-pub type EntryRenderer = Arc<
-    dyn Fn(&CustomEntry, &EntryRenderOptions, &Theme) -> Option<Box<dyn Component>> + Send + Sync,
->;
-
-// ============================================================================
 // 命令注册
 // ============================================================================
 
@@ -459,6 +375,7 @@ pub type EntryRenderer = Arc<
 ///
 /// TS: `getArgumentCompletions?: (prefix) => AutocompleteItem[] | null | Promise<...>`。
 /// 返回 `None` 对应 TS 的 `null`。
+#[cfg(feature = "tui")]
 pub type ArgumentCompletionsFn =
     Arc<dyn Fn(String) -> LocalBoxFuture<'static, Option<Vec<AutocompleteItem>>> + Send + Sync>;
 
@@ -483,6 +400,7 @@ pub struct RegisteredCommand {
     /// 描述。
     pub description: Option<String>,
     /// 参数补全。
+    #[cfg(feature = "tui")]
     pub get_argument_completions: Option<ArgumentCompletionsFn>,
     /// 处理器。
     pub handler: CommandHandler,
@@ -508,6 +426,7 @@ pub struct ResolvedCommand {
     /// 描述。
     pub description: Option<String>,
     /// 参数补全。
+    #[cfg(feature = "tui")]
     pub get_argument_completions: Option<ArgumentCompletionsFn>,
     /// 处理器。
     pub handler: CommandHandler,
@@ -534,6 +453,7 @@ pub struct RegisterCommandOptions {
     /// 描述。
     pub description: Option<String>,
     /// 参数补全。
+    #[cfg(feature = "tui")]
     pub get_argument_completions: Option<ArgumentCompletionsFn>,
     /// 处理器。
     pub handler: CommandHandler,
@@ -666,15 +586,18 @@ pub trait ExtensionApi {
     // --- 消息渲染 -----------------------------------------------------------
 
     /// 为 `CustomMessageEntry` 注册自定义渲染器。TS: `registerMessageRenderer<T>(customType, renderer)`。
+    #[cfg(feature = "tui")]
     fn register_message_renderer(&self, custom_type: &str, renderer: MessageRenderer);
 
     /// 注册 markdown 变换器（单值，后写覆盖）。TS: `registerMarkdownTransformer(transformer)`。
     fn register_markdown_transformer(&self, transformer: MarkdownTransformer);
 
     /// 为 `CustomEntry` 注册自定义渲染器。TS: `registerEntryRenderer<T>(customType, renderer)`。
+    #[cfg(feature = "tui")]
     fn register_entry_renderer(&self, custom_type: &str, renderer: EntryRenderer);
 
     /// 选择工具调用的绘制方式。TS: `registerToolRenderer(resolver)`。
+    #[cfg(feature = "tui")]
     fn register_tool_renderer(&self, resolver: ToolRendererResolver);
 
     // --- 动作 ---------------------------------------------------------------
@@ -1786,12 +1709,15 @@ pub struct Extension {
     /// 工具。
     pub tools: IndexMap<String, RegisteredTool>,
     /// 自定义消息渲染器。
+    #[cfg(feature = "tui")]
     pub message_renderers: IndexMap<String, MessageRenderer>,
     /// 工具渲染器 resolver（按注册顺序）。
+    #[cfg(feature = "tui")]
     pub tool_renderers: Option<Vec<ToolRendererResolver>>,
     /// markdown 变换器（单值）。
     pub markdown_transformer: Option<MarkdownTransformer>,
     /// 自定义条目渲染器。
+    #[cfg(feature = "tui")]
     pub entry_renderers: Option<IndexMap<String, EntryRenderer>>,
     /// 命令。
     pub commands: IndexMap<String, RegisteredCommand>,

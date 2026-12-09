@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use super::{SeatbeltProfile, SeatbeltProfileOptions, build_profile};
+use super::profile::{
+    SeatbeltProfile, SeatbeltProfileError, SeatbeltProfileOptions, build_profile_with_scratch,
+    working_directory,
+};
 use crate::{SandboxError, SandboxPolicy};
 
 /// 生产探测与命令包装使用的固定系统路径。
@@ -38,15 +41,25 @@ pub fn build_command(
     program: &str,
     args: &[String],
 ) -> Result<(String, Vec<String>), SandboxError> {
+    let cwd = working_directory().map_err(|error| profile_error(policy, error))?;
+    build_command_with_scratch(policy, opts, program, args, &cwd, None)
+}
+
+pub(crate) fn build_command_with_scratch(
+    policy: &SandboxPolicy,
+    opts: &SeatbeltProfileOptions,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    scratch: Option<&Path>,
+) -> Result<(String, Vec<String>), SandboxError> {
     if program.is_empty() {
         return Err(SandboxError::EmptyCommand);
     }
 
     let SeatbeltProfile { text, definitions } =
-        build_profile(policy, opts).map_err(|error| SandboxError::Unavailable {
-            policy: policy.label(),
-            reason: format!("failed to build Seatbelt profile: {error}"),
-        })?;
+        build_profile_with_scratch(policy, opts, cwd, scratch)
+            .map_err(|error| profile_error(policy, error))?;
 
     let mut argv = Vec::with_capacity(4 + definitions.len() + args.len());
     argv.extend(["-p".to_owned(), text]);
@@ -58,4 +71,11 @@ pub fn build_command(
     argv.extend(["--".to_owned(), program.to_owned()]);
     argv.extend(args.iter().cloned());
     Ok((SEATBELT_EXECUTABLE.to_owned(), argv))
+}
+
+fn profile_error(policy: &SandboxPolicy, error: SeatbeltProfileError) -> SandboxError {
+    SandboxError::Unavailable {
+        policy: policy.label(),
+        reason: format!("failed to build Seatbelt profile\n{error}"),
+    }
 }

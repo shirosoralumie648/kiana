@@ -162,6 +162,7 @@
           return;
         }
         if (typeof content === "function") {
+          if (!uiNative.hasTui) return;
           if (placement === undefined) native.setWidgetFactory(key, content);
           else native.setWidgetFactory(key, content, placement);
           return;
@@ -178,11 +179,11 @@
       },
 
       setFooter(factory) {
-        native.setFooter(factory);
+        native.setFooter?.(factory);
       },
 
       setHeader(factory) {
-        native.setHeader(factory);
+        native.setHeader?.(factory);
       },
 
       setTitle(title) {
@@ -190,6 +191,7 @@
       },
 
       custom(factory, options) {
+        if (!uiNative.hasTui) return Promise.resolve(undefined);
         const args = { factoryRef: storeRef(factory) };
         if (options !== null && options !== undefined) {
           overlayArgs(options, args);
@@ -219,31 +221,31 @@
       },
 
       addAutocompleteProvider(factory) {
-        native.addAutocompleteProvider(factory);
+        native.addAutocompleteProvider?.(factory);
       },
 
       setEditorComponent(factory) {
-        native.setEditorComponent(factory);
+        native.setEditorComponent?.(factory);
       },
 
       getEditorComponent() {
-        return native.getEditorComponent();
+        return native.getEditorComponent?.();
       },
 
       get theme() {
-        return native.theme();
+        return native.theme?.();
       },
 
       getAllThemes() {
-        return native.getAllThemes();
+        return native.getAllThemes?.() ?? [];
       },
 
       getTheme(name) {
-        return native.getTheme(name);
+        return native.getTheme?.(name);
       },
 
       setTheme(themeOrName) {
-        return native.setTheme(themeOrName);
+        return native.setTheme?.(themeOrName) ?? { success: false, error: "UI not available" };
       },
 
       getToolsExpanded() {

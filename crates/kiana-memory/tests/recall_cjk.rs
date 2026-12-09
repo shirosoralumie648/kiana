@@ -1,0 +1,222 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kiana_memory::{
+    MemoryConfig, MemoryEntryDraft, MemoryScope, MemorySelector, MemoryService, MemoryStore,
+    MemoryType, RecallCandidate, RecallConfig, RecallSession, RecallStrategy, ScopePaths,
+    WriteBatch, WriteSource, estimate_tokens,
+};
+
+fn service(dir: &tempfile::TempDir) -> MemoryService {
+    let paths = ScopePaths::at_root(MemoryScope::Project, dir.path().join("memory"));
+    MemoryService::trusted(MemoryStore::open(paths, MemoryConfig::default()).unwrap())
+}
+
+fn add(service: &MemoryService, name: &str, description: &str, body: &str) -> String {
+    let report = service
+        .apply(
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                name,
+                description,
+                MemoryType::User,
+                body,
+            )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    report.applied.into_iter().next().unwrap().id
+}
+
+#[tokio::test]
+async fn chinese_query_recalls_all_relevant_titles_and_bodies_before_shared_character_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let title = add(&service, "扭矩校准记录", "操作手册", "采用标准测量流程。");
+    let body = add(&service, "设备备忘", "班组交接", "扭矩校准在周五完成。");
+    add(&service, "扭力监控", "远程告警", "设备状态正常。");
+    let config = RecallConfig {
+        max_selected: 2,
+        ..RecallConfig::default()
+    };
+
+    let report = RecallSession::new()
+        .recall(service.store(), "扭矩校准", None, &config)
+        .await
+        .unwrap();
+
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    let ids: Vec<_> = report.selected.iter().map(|memory| &memory.id).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&&title));
+    assert!(ids.contains(&&body));
+    let message = report.message.unwrap().content;
+    assert!(message.contains("扭矩校准在周五完成。"));
+    assert!(!message.contains("扭力监控"));
+}
+
+struct UnavailableSelector;
+
+#[async_trait]
+impl MemorySelector for UnavailableSelector {
+    async fn select(
+        &self,
+        _query: &str,
+        _candidates: &[RecallCandidate],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        Err("provider unavailable".into())
+    }
+}
+
+#[tokio::test]
+async fn mixed_query_recalls_description_and_body_after_provider_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let description = add(&service, "问题笔记", "修复 CI 工件缓存", "记录了复盘结论。");
+    let body = add(
+        &service,
+        "Build log",
+        "Verification diary",
+        "CI 工件缓存已修复。",
+    );
+    add(&service, "发布计划", "上线时间", "明早部署。");
+
+    let manifest = service.store().scan_manifest().unwrap();
+    let report = RecallSession::new()
+        .recall_from_manifest(
+            manifest,
+            "ci 工件缓存",
+            Some(&UnavailableSelector),
+            &RecallConfig::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.strategy, RecallStrategy::Heuristic);
+    assert!(
+        report
+            .fallback_reason
+            .unwrap()
+            .contains("provider unavailable")
+    );
+    let ids: Vec<_> = report.selected.iter().map(|memory| &memory.id).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&&description));
+    assert!(ids.contains(&&body));
+}
+
+#[tokio::test]
+async fn single_ideographs_japanese_korean_and_unicode_words_can_match_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let id = add(
+        &service,
+        "Field notes",
+        "Language samples",
+        "猫。設定変更。설정점검。ÁRBOL.",
+    );
+
+    for query in ["猫", "定変更", "정점", "árbol"] {
+        let report = RecallSession::new()
+            .recall(service.store(), query, None, &RecallConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(report.selected.len(), 1, "{query}");
+        assert_eq!(report.selected[0].id, id, "{query}");
+    }
+}
+
+#[test]
+fn recall_token_estimation_buckets_cjk_words_numbers_and_code() {
+    assert_eq!(estimate_tokens(""), 0);
+    assert_eq!(estimate_tokens(&"数据".repeat(100)), 350);
+    assert_eq!(estimate_tokens("設定値"), 6);
+    assert_eq!(estimate_tokens("설정값"), 6);
+    assert_eq!(estimate_tokens("𠀀"), 2);
+    assert_eq!(estimate_tokens("记忆CI"), 5);
+    assert_eq!(estimate_tokens("one two three"), 4);
+    assert_eq!(estimate_tokens("1234567"), 3);
+    assert_eq!(estimate_tokens("Vec2<T>"), 4);
+}
+
+#[tokio::test]
+async fn oversized_cjk_memory_is_truncated_to_a_readable_prefix_within_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let body = "运行数据库迁移脚本，完成后核对记录。".repeat(120);
+    let id = add(&service, "数据库迁移", "数据库操作手册", &body);
+    let config = RecallConfig {
+        token_budget: 140,
+        ..RecallConfig::default()
+    };
+    let report = RecallSession::new()
+        .recall(service.store(), "数据库迁移", None, &config)
+        .await
+        .unwrap();
+    let message = report.message.unwrap();
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, id);
+    let prefix = report.selected[0].body.strip_suffix('…').unwrap();
+    assert!(prefix.len() < body.len());
+    assert!(prefix.starts_with("运行数据库迁移脚本"));
+    assert!(body.starts_with(prefix));
+    assert!(message.content.contains(prefix));
+    assert_eq!(report.tokens_estimated, estimate_tokens(&message.content));
+    assert!((config.token_budget - 2..=config.token_budget).contains(&report.tokens_estimated));
+}
+
+#[tokio::test]
+async fn chinese_query_filters_conversational_words_and_keeps_negation() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    add(&service, "工单留言", "用户请求", "请帮我处理工单。");
+    let id = add(&service, "发布规范", "部署规约", "勿连接真实环境。");
+
+    let report = RecallSession::new()
+        .recall(
+            service.store(),
+            "请帮我：勿",
+            None,
+            &RecallConfig::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.selected.len(), 1);
+    assert_eq!(report.selected[0].id, id);
+}
+
+struct DelayedSelector(String);
+
+#[async_trait]
+impl MemorySelector for DelayedSelector {
+    async fn select(
+        &self,
+        _query: &str,
+        _candidates: &[RecallCandidate],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        Ok(vec![self.0.clone()])
+    }
+}
+
+#[tokio::test]
+async fn default_provider_timeout_allows_results_after_the_previous_800_ms_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(&dir);
+    let id = add(&service, "CI", "Pipeline", "Build status");
+    let config = RecallConfig::default();
+    assert_eq!(config.provider_timeout, Duration::from_millis(2_500));
+
+    let report = RecallSession::new()
+        .recall(
+            service.store(),
+            "CI",
+            Some(&DelayedSelector(id.clone())),
+            &config,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.strategy, RecallStrategy::Model);
+    assert!(report.fallback_reason.is_none());
+    assert_eq!(report.selected[0].id, id);
+}

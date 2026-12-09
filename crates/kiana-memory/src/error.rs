@@ -17,18 +17,23 @@
 //! - **治理**（[`MemoryError::PermissionDenied`]、[`MemoryError::StagedApprovalNotFound`]）：
 //!   写被权限层或审批状态拒绝；记忆内容不会被修改。
 //! - **后台任务**（[`MemoryError::ExtractionDisabled`]、[`MemoryError::LeaseBusy`]、
-//!   [`MemoryError::RetryExhausted`]）：抽取是可选的（默认关闭），这些错误/跳过状态不应
+//!   [`MemoryError::RetryExhausted`]）：抽取是可选的，这些错误/跳过状态不应
 //!   阻断前台对话。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+use crate::presentation::{byte_size, extraction_lease_message};
+use crate::service::now_millis;
 
 /// 记忆子系统的统一错误类型。
 #[derive(Debug, Error)]
 pub enum MemoryError {
     /// 文件系统错误（附带出错路径）。
-    #[error("memory i/o error at {path}: {source}")]
+    #[error(
+        "Memory could not access {path}: {source}. Check the path and its permissions, then retry."
+    )]
     Io {
         /// 出错路径。
         path: PathBuf,
@@ -39,7 +44,9 @@ pub enum MemoryError {
 
     /// 条目字段级校验失败；`entry` 是条目标识（name 或 id），`field` 用点号表示层级
     /// （如 `body.why`）。
-    #[error("memory entry `{entry}` has invalid field `{field}`: {message}")]
+    #[error(
+        "Memory entry `{entry}` has invalid field `{field}`: {message}. Correct the field and retry."
+    )]
     InvalidField {
         /// 条目标识。
         entry: String,
@@ -50,7 +57,10 @@ pub enum MemoryError {
     },
 
     /// feedback/project 条目缺少必需字段（`body.why` / `body.how_to_apply`）。
-    #[error("memory entry `{entry}` is missing required field `{field}`")]
+    #[error(
+        "Memory entry `{entry}` is missing required field `{field}`. {}",
+        missing_field_hint(field)
+    )]
     MissingField {
         /// 条目标识。
         entry: String,
@@ -59,15 +69,21 @@ pub enum MemoryError {
     },
 
     /// 同名/同 id 条目已存在。
-    #[error("memory entry `{0}` already exists")]
+    #[error(
+        "Memory entry `{0}` already exists. Edit the existing entry or choose a different name."
+    )]
     EntryExists(String),
 
     /// 条目不存在。
-    #[error("memory entry `{0}` not found")]
+    #[error(
+        "Memory entry `{0}` was not found. Run `kiana memory list` to check the entry ID and scope."
+    )]
     EntryNotFound(String),
 
     /// `old_text` 命中多个条目，调用方必须提供更精确的文本。
-    #[error("old_text `{old_text}` matches {matches} entries; make it unique")]
+    #[error(
+        "The text to replace matches {matches} memory entries. Specify an entry ID or include more surrounding text."
+    )]
     AmbiguousMatch {
         /// 调用方提供的文本。
         old_text: String,
@@ -76,7 +92,9 @@ pub enum MemoryError {
     },
 
     /// `old_text` 在目标条目中不存在。
-    #[error("old_text `{old_text}` not found in entry `{entry}`")]
+    #[error(
+        "The text to replace was not found in memory entry `{entry}`. Open the entry with `kiana memory show {entry}` and copy the current text."
+    )]
     NoMatch {
         /// 条目 id。
         entry: String,
@@ -85,7 +103,9 @@ pub enum MemoryError {
     },
 
     /// patch 的旧片段在条目中出现多次。
-    #[error("patch span occurs {occurrences} times in entry `{entry}`")]
+    #[error(
+        "The text to replace occurs {occurrences} times in memory entry `{entry}`. Include surrounding text to identify one occurrence."
+    )]
     RepeatedPatch {
         /// 条目 id。
         entry: String,
@@ -95,7 +115,7 @@ pub enum MemoryError {
 
     /// 索引文件无法往返解析；`backup` 是写前快照（若备份也失败则为 `None`）。
     #[error(
-        "memory index at {path} cannot be parsed as kiana-memory v1: {message} (backup: {backup:?})"
+        "The memory index at {path} is unreadable: {message}.{} Run `kiana memory rebuild` to regenerate it.", backup_note(backup.as_deref())
     )]
     CorruptIndex {
         /// 索引路径。
@@ -108,7 +128,7 @@ pub enum MemoryError {
 
     /// 主题文件无法往返解析；写前快照在 `backup`。
     #[error(
-        "memory file at {path} cannot be parsed as a kiana-memory entry: {message} (backup: {backup:?})"
+        "The memory file at {path} is unreadable: {message}.{} Open the file to fix its entry format, then retry.", backup_note(backup.as_deref())
     )]
     CorruptEntry {
         /// 主题文件路径。
@@ -120,7 +140,9 @@ pub enum MemoryError {
     },
 
     /// 期望的 revision 与磁盘上的 revision 不一致（乐观并发控制）。
-    #[error("memory revision conflict: expected {expected}, actual {actual}")]
+    #[error(
+        "Memory changed since it was read (revision {expected} to {actual}). Reload the entry or list, then retry your change."
+    )]
     RevisionConflict {
         /// 调用方读取到的 revision。
         expected: u64,
@@ -129,7 +151,9 @@ pub enum MemoryError {
     },
 
     /// 获取跨进程写锁超时；本次没有写入任何字节。
-    #[error("memory lock timed out after {waited_ms} ms at {path}")]
+    #[error(
+        "memory lock timed out after {waited_ms} ms at {path}. Another process may be writing. Retry when it finishes."
+    )]
     LockTimeout {
         /// 锁文件路径。
         path: PathBuf,
@@ -138,13 +162,13 @@ pub enum MemoryError {
     },
 
     /// 批次会让记忆总量超过字节预算。
-    #[error("memory byte budget exceeded: {used}/{limit} bytes, operation would add {extra}")]
+    #[error("The write would use {}, over the {} memory limit by {}. Run `kiana memory list` to find entries to prune or raise `memory.limits.maxTotalBytes`.", byte_size(*used), byte_size(*limit), byte_size(*extra))]
     BudgetExceeded {
-        /// 当前已用字节。
+        /// 拟提交的记忆总字节数。
         used: u64,
         /// 预算上限。
         limit: u64,
-        /// 本次新增字节。
+        /// 拟提交的总字节数超出预算的部分。
         extra: u64,
     },
 
@@ -156,18 +180,24 @@ pub enum MemoryError {
     },
 
     /// 审批阶段 pin 的条目字节已经变化（TOCTOU）；拒绝按新内容应用，且不写盘。
-    #[error("pinned memory entry `{entry}` changed since the write was staged")]
+    #[error(
+        "Memory entry `{entry}` changed while the write was awaiting approval. Review the latest version and submit the change again."
+    )]
     PinnedEntryChanged {
         /// 条目 id。
         entry: String,
     },
 
     /// 审批凭据不存在（已应用或从未创建）。
-    #[error("staged memory write `{0}` not found")]
+    #[error(
+        "Memory approval `{0}` is no longer available. Submit the change again if it is still needed."
+    )]
     StagedApprovalNotFound(String),
 
     /// 磁盘上的格式版本高于本实现支持的版本。
-    #[error("unsupported memory format version {version} at {path}")]
+    #[error(
+        "Memory at {path} uses unsupported format version {version}. Open it with a Kiana version that supports this format."
+    )]
     UnsupportedFormat {
         /// 文件路径。
         path: PathBuf,
@@ -175,12 +205,14 @@ pub enum MemoryError {
         version: u32,
     },
 
-    /// 自动记忆抽取被配置关闭（默认关闭）。
-    #[error("memory extraction is disabled by configuration")]
+    /// 自动记忆抽取未获当前配置许可。
+    #[error(
+        "Automatic memory extraction is off. Set `memory.autoExtract` to `true` in settings or set `KIANA_MEMORY_AUTO_EXTRACT=1` to enable it."
+    )]
     ExtractionDisabled,
 
     /// 另一个进程持有抽取 lease。
-    #[error("memory extraction lease is held by `{owner}` until {expires_at_ms}")]
+    #[error("{}", extraction_lease_message(*expires_at_ms, now_millis()))]
     LeaseBusy {
         /// 持有者 id。
         owner: String,
@@ -190,7 +222,7 @@ pub enum MemoryError {
 
     /// 当天的抽取预算用尽。
     #[error(
-        "memory extraction daily budget exhausted: {runs}/{max_runs} runs, {bytes}/{max_bytes} bytes"
+        "Memory extraction reached its daily limit ({runs} of {max_runs} runs, {} of {}). Retry after midnight UTC or increase the extraction limit.", byte_size(*bytes), byte_size(*max_bytes)
     )]
     DailyBudgetExhausted {
         /// 当天已运行次数。
@@ -204,7 +236,9 @@ pub enum MemoryError {
     },
 
     /// 连续失败次数超过上限；在日期翻转前不再重试。
-    #[error("memory extraction retry limit exceeded after {attempts} attempts: {last_error}")]
+    #[error(
+        "Memory extraction stopped after {attempts} failed attempts. Last failure: {last_error}. Fix the reported issue and retry after midnight UTC."
+    )]
     RetryExhausted {
         /// 连续失败次数。
         attempts: u32,
@@ -213,24 +247,45 @@ pub enum MemoryError {
     },
 
     /// 会话来源（扫描/读取 persisted session）失败。
-    #[error("memory session source error: {0}")]
+    #[error(
+        "Memory could not read the session source: {0}. Check that the session files are accessible, then retry."
+    )]
     Source(String),
 
     /// 抽取/召回 provider 失败。
-    #[error("memory provider error: {0}")]
+    #[error(
+        "The model provider could not process the memory request: {0}. Check the provider connection or settings, then retry."
+    )]
     Provider(String),
 
     /// 参数非法（例如空 id、路径穿越）。
-    #[error("invalid memory argument: {0}")]
+    #[error("Invalid memory argument: {0}. Correct the argument and retry.")]
     InvalidArgument(String),
 
     /// JSON 状态文件错误。
-    #[error("memory json error: {0}")]
+    #[error(
+        "Memory could not read or write JSON: {0}. Check the reported location and correct any invalid JSON before retrying."
+    )]
     Json(#[from] serde_json::Error),
 
     /// 配置的模式编译失败（实现内部的静态模式，正常不会发生）。
-    #[error("memory pattern error: {0}")]
+    #[error("Memory could not load a text pattern: {0}. Check the memory configuration and retry.")]
     Pattern(String),
+}
+
+fn backup_note(backup: Option<&Path>) -> String {
+    backup.map_or_else(String::new, |path| {
+        format!(" A backup was saved at {}.", path.display())
+    })
+}
+
+fn missing_field_hint(field: &str) -> &'static str {
+    match field {
+        "body.why" | "body.how_to_apply" => {
+            "Start with the rule or fact, then add `原因：<理由>` and `如何应用：<适用场景>` on separate lines. `Why:` and `How to apply:` also work."
+        }
+        _ => "Fill in the required field and retry.",
+    }
 }
 
 /// 记忆子系统的结果别名。

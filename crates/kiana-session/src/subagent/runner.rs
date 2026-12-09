@@ -19,18 +19,22 @@
 
 use std::sync::Arc;
 
-use kiana_agent_core::agent::{Agent, AgentInitialState, AgentListener, AgentOptions};
+use kiana_agent_core::agent::{Agent, AgentInitialState, AgentOptions};
 use kiana_agent_core::types::{
-    AgentEvent, AgentMessage, AgentTool, AgentToolError, AgentToolExecute, AgentToolResult,
+    AgentMessage, AgentTool, AgentToolError, AgentToolExecute, AgentToolResult,
     AgentToolUpdateCallback, BoxFuture,
 };
+use kiana_ai::models::thinking::clamp_thinking_level;
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, JsonValue, Model, StopReason, Usage,
+    AssistantContentBlock, AssistantMessage, JsonValue, Model, ModelThinkingLevel, StopReason,
+    ThinkingLevel, Usage,
 };
-use kiana_hooks::HookEvent;
+use kiana_policy::hooks::HookEvent;
 use tokio_util::sync::CancellationToken;
 
-use super::isolation::workspace_has_changes;
+use crate::agent_definition::AgentEffort;
+
+use super::isolation::WorkspaceDeltaSummary;
 use super::result::{
     ReceiptStatus, SubagentStopReason, SubagentTerminal, SubagentTerminalState, SubagentUsage,
     ToolReceipt,
@@ -39,6 +43,10 @@ use super::runtime::{SubagentError, SubagentRuntime};
 use super::stages::ReviewGateSummary;
 use super::yield_tool::{YieldAssembler, create_yield_tool_with_state};
 
+mod events;
+mod isolation_outcome;
+mod request;
+
 const MAX_STOP_HOOK_RERUNS: usize = 3;
 
 /// 一次子代理运行的输入。
@@ -46,6 +54,8 @@ const MAX_STOP_HOOK_RERUNS: usize = 3;
 pub struct SubagentRunOptions {
     /// 实际使用的模型（`AgentSession` 负责解析 `inherit` / `model:`）。
     pub model: Model,
+    /// 覆盖角色及父会话的思考档位，实际档位按子模型能力钳制。
+    pub thinking_level: Option<ThinkingLevel>,
     /// 覆盖流函数；`None` 时使用 kiana 的 `streamSimple` 规范实例。
     pub stream_fn: Option<kiana_agent_core::types::StreamFn>,
     /// 用户消息（任务描述）。
@@ -87,21 +97,25 @@ pub struct SubagentRunOutcome {
 
 /// 隔离子代理工作区的收尾结果。
 ///
-/// 有改动的工作区会被保留（`retained = true` 且 ownership 记录标记 `retained`），
-/// 调用方可以审阅、合并或 `resume_subagent`；无改动的已在终态后清理。
+/// 有改动或无法捕获 delta 的工作区会被保留（ownership 记录标记 `retained`），
+/// 调用方可以审阅、合并或 `resume_subagent`；确认无改动的工作区在终态后清理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentIsolationOutcome {
     /// 子代理工作目录（`IsolatedWorkspace::root`）。
     pub path: String,
     /// 实际后端（`git-worktree` / `reflink` / `overlayfs`）。
     pub backend: crate::subagent::isolation::IsolationBackend,
-    /// 是否有改动并因此保留。
+    /// 是否已标记为保留。
     pub retained: bool,
-    /// 有改动但 ownership 记录写入失败时的错误。
+    /// 需要保留但 ownership 记录写入失败时的错误。
     ///
     /// 此时本进程仍靠 `Drop` 守卫保住工作区，但记录没有标记 `retained`，下一个进程
     /// 的 sweep 可能回收它；宿主必须能区分“无改动”与“保留失败”。
     pub retain_error: Option<String>,
+    /// File changes captured against the workspace snapshot taken before this run.
+    pub delta: Option<WorkspaceDeltaSummary>,
+    /// Reason the runner could not capture an isolated workspace delta.
+    pub delta_error: Option<String>,
 }
 
 /// 把运行时工具替换成经过 `dispatch_tool` 的执行器。
@@ -206,6 +220,33 @@ fn encode_json(value: &JsonValue) -> String {
     kiana_json::stringify(&kiana_json::normalize_numbers(value.clone()))
 }
 
+fn resolve_thinking_level(
+    runtime: &SubagentRuntime,
+    options: &SubagentRunOptions,
+) -> Option<ModelThinkingLevel> {
+    let requested = options
+        .thinking_level
+        .map(|level| match level {
+            ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
+            ThinkingLevel::Low => ModelThinkingLevel::Low,
+            ThinkingLevel::Medium => ModelThinkingLevel::Medium,
+            ThinkingLevel::High => ModelThinkingLevel::High,
+            ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
+            ThinkingLevel::Max => ModelThinkingLevel::Max,
+        })
+        .or_else(|| match runtime.definition().effort {
+            Some(AgentEffort::Low) => Some(ModelThinkingLevel::Low),
+            Some(AgentEffort::Medium) => Some(ModelThinkingLevel::Medium),
+            Some(AgentEffort::High) => Some(ModelThinkingLevel::High),
+            Some(AgentEffort::XHigh) => Some(ModelThinkingLevel::Xhigh),
+            Some(AgentEffort::Max) => Some(ModelThinkingLevel::Max),
+            // 数值 effort 表示 token 预算，没有对应的固定档位。
+            Some(AgentEffort::Tokens(_)) | None => None,
+        })
+        .or(runtime.parent().thinking_level);
+    requested.map(|level| clamp_thinking_level(&options.model, level))
+}
+
 /// 驱动一个子代理直到终态。
 ///
 /// 运行前会写入 definition 的 `initialPrompt`（transcript 为空时）；运行期间 transcript
@@ -216,7 +257,9 @@ pub async fn run_subagent(
 ) -> Result<SubagentRunOutcome, SubagentError> {
     // 子会话初始 prompt 落盘失败必须中止：继续跑会让 Work 在缺 transcript 的
     // 情况下报成功，后续 resume/审计不可用（主会话路径同样把落盘错误当致命）。
+    let _cleanup = runtime.worker_tools.cleanup_guard();
     runtime.seed_initial_prompt()?;
+    let isolation_baseline = isolation_outcome::capture_run_baseline(&runtime).await;
 
     let yield_contract = runtime.yield_contract().cloned();
     // agent loop 按第一个同名工具解析调用；契约存在时同名的池工具（父会话/扩展注册的
@@ -236,13 +279,21 @@ pub async fn run_subagent(
     let state = AgentInitialState {
         system_prompt: Some(runtime.system_prompt()),
         model: Some(options.model.clone()),
-        thinking_level: None,
+        thinking_level: resolve_thinking_level(&runtime, &options),
         tools: Some(tools),
         messages: Some(repaired_initial_messages(runtime.messages())),
     };
+    let stream = options
+        .stream_fn
+        .clone()
+        .map_or_else(kiana_agent_core::stream_fn::require_default_stream_fn, Ok)
+        .map_err(|error| SubagentError::Agent {
+            message: error.to_string(),
+        })?;
     let agent = Agent::new(AgentOptions {
         initial_state: Some(state),
-        stream_fn: options.stream_fn.clone(),
+        stream_fn: Some(request::resilient_stream(stream)),
+        budget: runtime.parent().shared_budget.clone(),
         // 子 Agent 是独立实例：父会话的凭据解析器（轮换/过期 token）必须一并继承。
         get_api_key: runtime.parent().get_api_key.clone(),
         session_id: Some(
@@ -257,41 +308,7 @@ pub async fn run_subagent(
         message: error.to_string(),
     })?;
 
-    let weak = agent.downgrade();
-    runtime.notify_agent_ready(weak.clone());
-    let listener_runtime = Arc::clone(&runtime);
-    let listener: AgentListener = Arc::new(move |event, _signal| {
-        let runtime = Arc::clone(&listener_runtime);
-        let agent = weak.clone();
-        Box::pin(async move {
-            match event {
-                AgentEvent::TurnStart => {
-                    // 宿主可能在事件到达前已经 timeout()/fail()（例如外部取消）；
-                    // 终态已定时继续跑只会产生归属不明的消息。
-                    if runtime.record_turn() || runtime.terminal().is_some() {
-                        agent.abort();
-                    }
-                }
-                AgentEvent::MessageEnd { message } => {
-                    // 落盘失败不能静默：in-memory transcript 仍有消息，但磁盘上的
-                    // 子会话会缺条目；标记失败并中止，交给宿主重试/诊断。
-                    if let Err(error) = runtime.append_message_if_new(message) {
-                        runtime.fail(format!("failed to persist subagent transcript: {error}"));
-                        agent.abort();
-                    }
-                }
-                AgentEvent::TurnEnd { message, .. } => {
-                    if let Some(assistant) = message.as_assistant()
-                        && runtime.record_usage(&assistant.usage)
-                    {
-                        agent.abort();
-                    }
-                }
-                _ => {}
-            }
-        })
-    });
-    let subscription = agent.subscribe(listener);
+    let subscription = events::subscribe(&agent, &runtime);
 
     let cancel = options.cancel.unwrap_or_default();
     let mut prompt = options.prompt;
@@ -329,6 +346,12 @@ pub async fn run_subagent(
         } else if runtime.terminal().is_none() {
             let last_assistant = messages.iter().rev().find_map(AgentMessage::as_assistant);
             let stop_reason = last_assistant.map(|message| message.stop_reason);
+            if matches!(stop_reason, None | Some(StopReason::ToolUse)) {
+                events::finish_tool_turn(&runtime);
+                if runtime.terminal().is_some() {
+                    break (messages, output);
+                }
+            }
             match stop_reason {
                 Some(StopReason::Error) => {
                     let error = last_assistant
@@ -398,6 +421,7 @@ pub async fn run_subagent(
         break (messages, output);
     };
     subscription.unsubscribe();
+    runtime.worker_tools.close().await;
 
     let terminal = runtime
         .terminal()
@@ -420,24 +444,7 @@ pub async fn run_subagent(
             &runtime.execution_records(),
         ),
     );
-    // 隔离收尾：有改动就保留（ownership 记录标记 `retained`），无改动由 `Drop` 清理。
-    let isolation = runtime.isolated_workspace().map(|workspace| {
-        let changed = workspace_has_changes(workspace);
-        let retain_error = if changed {
-            runtime
-                .retain_isolation()
-                .err()
-                .map(|error| error.to_string())
-        } else {
-            None
-        };
-        SubagentIsolationOutcome {
-            path: workspace.root().to_string_lossy().into_owned(),
-            backend: workspace.backend(),
-            retained: changed && retain_error.is_none(),
-            retain_error,
-        }
-    });
+    let isolation = isolation_outcome::finish(&runtime, isolation_baseline).await;
     Ok(SubagentRunOutcome {
         terminal,
         messages,
@@ -483,10 +490,10 @@ pub fn repaired_initial_messages(messages: Vec<AgentMessage>) -> Vec<AgentMessag
     }
     let mut results_by_id: HashMap<String, ToolResultMessage> = HashMap::new();
     for message in &messages {
-        if let AgentMessage::Standard(Message::ToolResult(result)) = message {
-            if call_ids.contains(&result.tool_call_id) {
-                results_by_id.insert(result.tool_call_id.clone(), result.clone());
-            }
+        if let AgentMessage::Standard(Message::ToolResult(result)) = message
+            && call_ids.contains(&result.tool_call_id)
+        {
+            results_by_id.insert(result.tool_call_id.clone(), result.clone());
         }
     }
 

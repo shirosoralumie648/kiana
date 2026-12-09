@@ -1,8 +1,6 @@
-//! `kiana-durable` 之上的后台任务 journal / notifier 适配。
+//! `kiana_core::storage` 之上的后台任务 journal / notifier 适配。
 //!
-//! ADR `docs/adr/durable.md` 规定 `kiana-durable` 是后台任务、cron 与跨进程恢复的唯一
-//! 事务存储底座。本模块不实现队列，也不维护第二套状态机：它把
-//! [`BackgroundTaskRecord`] 投影到 durable 的**会话文档**上，用 durable 的
+//! 本模块把 [`BackgroundTaskRecord`] 投影到 durable 的**会话文档**上，用 durable 的
 //! `Session`/`Storage`（默认 JSONL 后端）提供原子读改写，因此：
 //!
 //! - `save` / `finish` / `record_attempt` / `mark_notified` 都在一个 durable 事务里完成；
@@ -19,7 +17,7 @@
 //! 没有新增队列，也没有第二份账本。
 //!
 //! 参考：
-//! - `docs/adr/durable.md`（唯一调度/事务底座）；
+//! - `docs/adr/durable.md`（事务存储设计）；
 //! - `docs/history/porting/handoffs/phase-11b.md` §2.2（journal/notifier 注入契约）。
 
 use std::collections::HashMap;
@@ -27,10 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
-use kiana_durable::{
-    BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, SessionChange, Tx, define_doc,
+use kiana_core::storage::{
+    BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, JsonObject, JsonValue,
+    SessionChange, Tx, define_doc,
 };
-use kiana_durable::{JsonObject, JsonValue};
 use serde_json::{Map, Value};
 
 use crate::durable_store::{DurableSessionSlot, DurableSessionStore};
@@ -147,7 +145,7 @@ fn decode_record(value: &Value) -> Result<BackgroundTaskRecord, BackgroundTaskEr
 impl SessionChange for JournalChange {
     async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
         let mut draft = tx.doc(&journal_target()).await?;
-        let value = draft.value_mut();
+        let value = &mut *draft.value_mut();
         match &self.op {
             JournalOp::Save(record) => {
                 let encoded = serde_json::to_value(record)
@@ -692,7 +690,7 @@ fn now_millis() -> u64 {
 mod tests {
     use super::*;
     use crate::background::journal::{BackgroundTaskStatus, BackgroundTaskTerminal, TaskUsage};
-    use crate::durable_store::{OWNER_FILE, OWNER_LOCK_FILE, read_owner_pid};
+    use crate::durable_store::{OWNER_FILE, read_owner_record, try_lock_directory};
 
     fn record(task_id: &str, session_id: &str) -> BackgroundTaskRecord {
         BackgroundTaskRecord {
@@ -713,6 +711,7 @@ mod tests {
             created_at_ms: now_millis(),
             updated_at_ms: now_millis(),
             pid: Some(std::process::id()),
+            process_start_token: None,
             work_backed: false,
             work_id: None,
             run_id: None,
@@ -1012,27 +1011,15 @@ mod tests {
         assert!(journal.take_notifications().is_empty());
     }
 
-    #[cfg(unix)]
-    #[cfg(unix)]
     #[tokio::test]
-    async fn all_sessions_skips_a_store_held_by_a_flock_holder() {
-        use std::os::unix::io::AsRawFd as _;
-
+    async fn all_sessions_skips_a_store_held_by_another_lock_holder() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("root");
         let directory = root.join("foreign-session");
         std::fs::create_dir_all(&directory).expect("directory");
-        // 模拟另一个存活进程：真正持有目录锁。`owner.json` 的 pid 不是权威。
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join(OWNER_LOCK_FILE))
-            .expect("lock file");
-        // SAFETY: 传标量；`lock` 在测试期间保持打开。
-        let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-        assert!(locked, "the test must hold the directory lock");
-
+        let lock = try_lock_directory(&directory)
+            .expect("lock open")
+            .expect("lock");
         let journal = DurableTaskJournal::new(&root);
         let sessions = journal.all_sessions().await.expect("sessions");
         assert!(
@@ -1054,7 +1041,7 @@ mod tests {
         let sessions = journal.all_sessions().await.expect("sessions");
         assert_eq!(sessions.len(), 1);
         assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
             Some(std::process::id())
         );
     }

@@ -13,6 +13,8 @@ use kiana_ai::auth::types::{ApiKeyCredential, Credential, CredentialStore};
 use kiana_config::auth::keyring::{
     AutoAuthStorage, ConfiguredCredentialStore, KeyringBackend, KeyringKey,
 };
+#[cfg(unix)]
+use kiana_config::auth::lock::{LockOptions, try_lock_sync};
 use kiana_config::settings::{CredentialsStoreMode, Settings, SettingsManager};
 use kiana_json::js_object::{stringify, stringify_pretty};
 use serde_json::{Value, json};
@@ -458,8 +460,6 @@ async fn crash_child_mid_auto_migration() {
 #[cfg(unix)]
 #[tokio::test]
 async fn crash_mid_auto_migration_recovers_on_next_read() {
-    use std::time::{Duration, SystemTime};
-
     let expected = stringify(&old_credentials());
     for _ in 0..2 {
         let fixture = Fixture::new();
@@ -476,14 +476,12 @@ async fn crash_mid_auto_migration_recovers_on_next_read() {
         assert_key(&store, "anthropic", "second").await;
         assert_eq!(store.warnings(), [MERGED_WARNING]);
 
-        let lock_dir = fixture.path.with_extension("json.lock");
-        // Age the abandoned lock to exercise the ordinary D4 stale-lock takeover.
-        fs::File::open(lock_dir)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(60))
-            .unwrap();
+        let lockfile = fixture.path.with_extension("json.lockfile");
+        assert!(lockfile.is_file());
+        assert!(try_lock_sync(&fixture.path, &LockOptions::sync_default()).is_ok());
         put(&store, "openai", "original").await;
         assert!(!fixture.path.exists());
+        assert!(lockfile.is_file());
         assert_eq!(fixture.payload().await.unwrap(), expected);
         put(&store, "openai", "original").await;
         assert_eq!(fixture.payload().await.unwrap(), expected);
@@ -506,4 +504,42 @@ async fn crash_before_keyring_write_keeps_plaintext_usable() {
     assert_key(&store, "anthropic", "second").await;
     assert!(store.warnings().is_empty());
     assert!(!fixture.dir.path().join("auth.json.keyring").exists());
+}
+
+#[tokio::test]
+async fn locked_delete_requires_retry_after_restart() {
+    let fixture = Fixture::new();
+    put(&fixture.auto(), "provider", "stored").await;
+    fixture
+        .backend
+        .locked
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        fixture
+            .auto()
+            .delete("provider", Default::default())
+            .await
+            .unwrap_err()
+            .error_code
+            .as_deref(),
+        Some("keyring_locked")
+    );
+    fixture
+        .backend
+        .locked
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let restarted = fixture.auto();
+    assert_key(&restarted, "provider", "stored").await;
+    restarted
+        .delete("provider", Default::default())
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .auto()
+            .read("provider", Default::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

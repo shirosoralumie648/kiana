@@ -203,7 +203,12 @@ async fn active_plan_reads_are_protected_from_the_aggregate_budget() {
                 content: vec![kiana_ai::types::UserContentBlock::Text(
                     kiana_ai::types::TextContent {
                         kind_text: kiana_ai::types::TextKind::Text,
-                        text: "x".repeat(400_000),
+                        text: "x".repeat(
+                            (kiana_session_core::compaction::pruning::DEFAULT_TOOL_RESULT_HIGH_WATER_TOKENS
+                                as usize
+                                + 10_000)
+                                * 4,
+                        ),
                         text_signature: None,
                     },
                 )],
@@ -222,7 +227,7 @@ async fn active_plan_reads_are_protected_from_the_aggregate_budget() {
             .await
             .expect("prompt");
         let cleared = harness.session_entries().iter().any(|entry| {
-            serde_json::to_string(entry)
+            common::json_text(entry)
                 .map(|json| json.contains("Old tool result content cleared"))
                 .unwrap_or(false)
         });

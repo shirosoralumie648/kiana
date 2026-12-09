@@ -5,7 +5,7 @@ use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOption
 #[tokio::test]
 async fn uses_session_snapshots_without_submitting() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(
             host.runtime,

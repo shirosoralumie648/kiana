@@ -241,17 +241,29 @@
     "error": null
   },
   {
-    "name": "eof-flush",
+    "name": "eof-discards-unfinished-line",
     "maxEventBytes": null,
     "chunks": [
       "ZGF0YTogeQ=="
     ],
+    "events": [],
+    "ids": [],
+    "retries": [],
+    "error": null
+  },
+  {
+    "name": "eof-preserves-last-complete-event-and-id",
+    "maxEventBytes": null,
+    "chunks": [
+      "aWQ6IGNvbXBsZXRlCmRhdGE6IGZpcnN0CgppZDogaW5jb21wbGV0ZQpkYXRhOiBzZWNvbmQK"
+    ],
     "events": [
       {
-        "data": "y"
+        "data": "first",
+        "id": "complete"
       }
     ],
-    "ids": [],
+    "ids": ["complete"],
     "retries": [],
     "error": null
   },
@@ -324,11 +336,7 @@
     "chunks": [
       "ZGF0YTogYQ1kYXRhOiBiDQ0="
     ],
-    "events": [
-      {
-        "data": "a\rdata: b\r"
-      }
-    ],
+    "events": [],
     "ids": [],
     "retries": [],
     "error": null
@@ -425,11 +433,7 @@
     "chunks": [
       "ZGF0YTogYQpkYXRhOiBi"
     ],
-    "events": [
-      {
-        "data": "a\nb"
-      }
-    ],
+    "events": [],
     "ids": [],
     "retries": [],
     "error": null

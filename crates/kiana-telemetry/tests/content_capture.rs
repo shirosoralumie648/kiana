@@ -53,7 +53,7 @@ fn on_truncates() {
 #[test]
 fn legacy_env_still_enables() {
     let exporter = OtlpExporter::from_settings_with_env(&TelemetrySettings::default(), |key| {
-        (key == CAPTURE_MESSAGE_CONTENT_ENV).then(|| " TrUe ".into())
+        (key == CAPTURE_MESSAGE_CONTENT_ENV).then(|| "1".into())
     })
     .unwrap();
     assert!(exporter.content_capture().is_enabled());
@@ -62,11 +62,13 @@ fn legacy_env_still_enables() {
         content_capture: true,
         ..TelemetrySettings::default()
     };
-    let exporter = OtlpExporter::from_settings_with_env(&settings, |key| {
-        (key == CAPTURE_MESSAGE_CONTENT_ENV).then(|| "false".into())
-    })
-    .unwrap();
-    assert!(!exporter.content_capture().is_enabled());
+    for value in ["0", "false", "NO", " off ", "", "maybe"] {
+        let exporter = OtlpExporter::from_settings_with_env(&settings, |key| {
+            (key == CAPTURE_MESSAGE_CONTENT_ENV).then(|| value.into())
+        })
+        .unwrap();
+        assert!(!exporter.content_capture().is_enabled(), "{value:?}");
+    }
 }
 
 #[test]

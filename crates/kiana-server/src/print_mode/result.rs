@@ -1,0 +1,330 @@
+//! Builds print-mode result records and classifies terminal outcomes.
+
+use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
+use kiana_ai::types::StopReason;
+use kiana_protocol::ProtocolErrorCode;
+use kiana_protocol::result::{
+    BudgetKind, CiExitCode, PermissionDenial, ProtocolStopReason, ResultBudget,
+    ResultErrorCategory, ResultObject, ResultSubtype, ResultUsage,
+};
+use kiana_session::agent_session::{STRUCTURED_OUTPUT_MAX_ATTEMPTS, SessionStats};
+use tokio_util::sync::CancellationToken;
+
+use super::{PrintSession, lock};
+
+#[derive(Default)]
+pub(super) struct ResultContext {
+    pub(super) query_id: Option<String>,
+    pub(super) duration_ms: Option<u64>,
+    pub(super) extended_fields: bool,
+}
+
+pub(super) fn panel_result(
+    session_id: String,
+    output: String,
+    query_id: Option<String>,
+) -> ResultObject {
+    ResultObject {
+        subtype: ResultSubtype::Success,
+        result: output,
+        session_id,
+        num_turns: 0,
+        total_cost_usd: 0.0,
+        usage: ResultUsage::default(),
+        stop_reason: None,
+        permission_denials: Vec::new(),
+        structured_output: None,
+        budget: None,
+        error_code: None,
+        error_category: None,
+        exit_code: None,
+        duration_ms: None,
+        query_id,
+    }
+}
+
+pub(super) fn extract_structured_output(
+    text: &str,
+    schema: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let trimmed = kiana_json::js_trim(text);
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(kiana_json::js_trim)
+        .unwrap_or(trimmed);
+    let value = kiana_json::parse_native(candidate).ok()?;
+    if !(value.is_object() || value.is_array()) {
+        return None;
+    }
+    kiana_ai::utils::validation::check_json_schema(schema, &value).then_some(value)
+}
+
+pub(super) struct InvocationBaseline(pub(super) SessionStats);
+
+impl InvocationBaseline {
+    pub(super) fn result(
+        self,
+        session: &dyn PrintSession,
+        terminal: InvocationTerminal,
+        subtype: ResultSubtype,
+        context: ResultContext,
+    ) -> ResultObject {
+        let after = session.session_stats();
+        let before = self.0;
+        let cost = finite_or_zero(after.cost - before.cost);
+        let count = |after, before| finite_or_zero(after - before) as u64;
+        let usage = ResultUsage {
+            input: count(after.tokens.input, before.tokens.input),
+            output: count(after.tokens.output, before.tokens.output),
+            cache_read: count(after.tokens.cache_read, before.tokens.cache_read),
+            cache_write: count(after.tokens.cache_write, before.tokens.cache_write),
+            total_tokens: count(after.tokens.total, before.tokens.total),
+            cost,
+        };
+        let mut permission_denials = Vec::new();
+        for denial in session.permission_denials() {
+            if !permission_denials.contains(&denial) {
+                permission_denials.push(denial);
+            }
+        }
+        let stop_reason = terminal.stop_reason.map(encode_stop_reason);
+        let (error_code, error_category, exit_code) = if context.extended_fields {
+            classify_terminal(subtype, stop_reason, &permission_denials)
+        } else {
+            (None, None, None)
+        };
+        ResultObject {
+            subtype,
+            result: session.last_assistant_text().unwrap_or_default(),
+            session_id: session.session_id(),
+            num_turns: after
+                .assistant_messages
+                .saturating_sub(before.assistant_messages),
+            total_cost_usd: cost,
+            usage,
+            stop_reason,
+            permission_denials,
+            structured_output: if subtype == ResultSubtype::Success {
+                terminal.structured_output
+            } else {
+                None
+            },
+            budget: terminal.budget,
+            error_code,
+            error_category,
+            exit_code,
+            duration_ms: context.duration_ms,
+            query_id: context.query_id,
+        }
+    }
+}
+
+fn classify_terminal(
+    subtype: ResultSubtype,
+    stop_reason: Option<ProtocolStopReason>,
+    permission_denials: &[PermissionDenial],
+) -> (
+    Option<ProtocolErrorCode>,
+    Option<ResultErrorCategory>,
+    Option<CiExitCode>,
+) {
+    if subtype == ResultSubtype::Success {
+        return (None, None, Some(CiExitCode::Success));
+    }
+    if stop_reason == Some(ProtocolStopReason::Aborted) {
+        return (
+            Some(ProtocolErrorCode::Cancelled),
+            Some(ResultErrorCategory::Interrupted),
+            Some(CiExitCode::Interrupted),
+        );
+    }
+    if matches!(
+        subtype,
+        ResultSubtype::ErrorBudget | ResultSubtype::ErrorMaxStructuredOutputRetries
+    ) {
+        return (
+            None,
+            Some(ResultErrorCategory::BudgetOrTimeoutExceeded),
+            Some(CiExitCode::BudgetOrTimeoutExceeded),
+        );
+    }
+    if !permission_denials.is_empty() {
+        return (
+            Some(ProtocolErrorCode::PermissionDenied),
+            Some(ResultErrorCategory::PermissionDenied),
+            Some(CiExitCode::PermissionDenied),
+        );
+    }
+    (
+        None,
+        Some(ResultErrorCategory::ExecutionError),
+        CiExitCode::from_terminal(subtype, stop_reason),
+    )
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+pub(super) struct InvocationTerminal {
+    stop_reason: Option<StopReason>,
+    budget: Option<ResultBudget>,
+    structured_output: Option<serde_json::Value>,
+    max_retries: bool,
+    interrupted: bool,
+}
+
+impl InvocationTerminal {
+    pub(super) fn read(
+        session: &dyn PrintSession,
+        interrupt: Option<&CancellationToken>,
+        reminders: u32,
+        prompt_error: bool,
+        per_turn_schema: Option<&serde_json::Value>,
+    ) -> Self {
+        let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled)
+            || session.permission_interrupted();
+        let mut stop_reason = session.last_stop_reason();
+        let mut budget = None;
+        if interrupted {
+            stop_reason = Some(StopReason::Aborted);
+        } else {
+            let snapshot = session.budget_snapshot();
+            if let Some(reason) = snapshot
+                .as_ref()
+                .and_then(|budget| budget.stop_reason)
+                .or_else(|| stop_reason.and_then(decode_budget_stop_reason))
+            {
+                stop_reason = Some(reason.stop_reason());
+                budget = Some(result_budget(session, reason, snapshot.as_ref()));
+            }
+        }
+        let structured_output = session.structured_output().or_else(|| {
+            per_turn_schema.and_then(|schema| {
+                let text = session.last_assistant_text()?;
+                extract_structured_output(&text, schema)
+            })
+        });
+        let max_retries = session.structured_output_max_retries_exceeded()
+            || (reminders == STRUCTURED_OUTPUT_MAX_ATTEMPTS
+                && !prompt_error
+                && structured_output.is_none()
+                && budget.is_none()
+                && !matches!(stop_reason, Some(StopReason::Error | StopReason::Aborted)));
+        Self {
+            stop_reason,
+            budget,
+            structured_output,
+            max_retries,
+            interrupted,
+        }
+    }
+
+    pub(super) fn stops_reminders(&self) -> bool {
+        self.budget.is_some()
+            || self.max_retries
+            || self.structured_output.is_some()
+            || matches!(
+                self.stop_reason,
+                Some(StopReason::Error | StopReason::Aborted)
+            )
+    }
+
+    pub(super) fn subtype(&self, prompt_error: bool) -> ResultSubtype {
+        if self.interrupted {
+            ResultSubtype::ErrorDuringExecution
+        } else if self.budget.is_some() {
+            ResultSubtype::ErrorBudget
+        } else if self.max_retries {
+            ResultSubtype::ErrorMaxStructuredOutputRetries
+        } else if prompt_error
+            || matches!(
+                self.stop_reason,
+                Some(
+                    StopReason::Error
+                        | StopReason::Aborted
+                        | StopReason::Length
+                        | StopReason::Pending
+                )
+            )
+        {
+            ResultSubtype::ErrorDuringExecution
+        } else {
+            ResultSubtype::Success
+        }
+    }
+}
+
+fn encode_stop_reason(reason: StopReason) -> ProtocolStopReason {
+    match reason {
+        StopReason::Pending => ProtocolStopReason::Pending,
+        StopReason::Stop => ProtocolStopReason::Stop,
+        StopReason::Length => ProtocolStopReason::Length,
+        StopReason::ToolUse => ProtocolStopReason::ToolUse,
+        StopReason::Error => ProtocolStopReason::Error,
+        StopReason::Aborted => ProtocolStopReason::Aborted,
+        StopReason::Deferred => ProtocolStopReason::Deferred,
+        StopReason::TurnCapped => ProtocolStopReason::TurnCapped,
+        StopReason::TokenCapped => ProtocolStopReason::TokenCapped,
+        StopReason::CostCapped => ProtocolStopReason::CostCapped,
+        StopReason::TimeCapped => ProtocolStopReason::TimeCapped,
+    }
+}
+
+fn decode_budget_stop_reason(reason: StopReason) -> Option<BudgetStopReason> {
+    match reason {
+        StopReason::TurnCapped => Some(BudgetStopReason::TurnCapped),
+        StopReason::TokenCapped => Some(BudgetStopReason::TokenCapped),
+        StopReason::CostCapped => Some(BudgetStopReason::CostCapped),
+        StopReason::TimeCapped => Some(BudgetStopReason::TimeCapped),
+        _ => None,
+    }
+}
+
+fn result_budget(
+    session: &dyn PrintSession,
+    reason: BudgetStopReason,
+    snapshot: Option<&BudgetSnapshot>,
+) -> ResultBudget {
+    let config = session
+        .agent()
+        .and_then(|agent| agent.budget())
+        .map(|budget| lock(&budget).config().clone());
+    let (kind, limit, used) = match reason {
+        BudgetStopReason::TurnCapped => (
+            BudgetKind::Turn,
+            config
+                .and_then(|config| config.max_turns)
+                .map_or(0.0, |value| value as f64),
+            snapshot.map_or(0.0, |snapshot| snapshot.turns as f64),
+        ),
+        BudgetStopReason::TokenCapped => (
+            BudgetKind::Token,
+            config
+                .and_then(|config| config.max_tokens)
+                .map_or(0.0, |value| value as f64),
+            snapshot.map_or(0.0, |snapshot| snapshot.tokens as f64),
+        ),
+        BudgetStopReason::CostCapped => (
+            BudgetKind::Cost,
+            config
+                .and_then(|config| config.max_cost_usd)
+                .unwrap_or_default(),
+            snapshot.map_or(0.0, |snapshot| snapshot.cost_usd),
+        ),
+        BudgetStopReason::TimeCapped => (
+            BudgetKind::WallClock,
+            config
+                .and_then(|config| config.max_wall_clock_ms)
+                .map_or(0.0, |value| value as f64),
+            snapshot.map_or(0.0, |snapshot| snapshot.elapsed_ms as f64),
+        ),
+    };
+    ResultBudget {
+        kind,
+        limit: finite_or_zero(limit),
+        used: finite_or_zero(used),
+    }
+}

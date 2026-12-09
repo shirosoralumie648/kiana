@@ -104,10 +104,10 @@ use oxc_resolver::{
 
 use super::transpile::module_path;
 
-/// The 22 virtual module keys, verbatim from `core/extensions/virtual-modules.ts` (§3.3).
+/// The 22 specifiers resolved by the virtual module loader.
 ///
-/// Order matches the TS object literal so reports can diff it directly. Identical keys map to the
-/// same module instance (single `Context` + one `Module::declare` per key).
+/// Stable ordering makes diagnostics comparable. Repeated imports of a key share one module
+/// instance in a given context.
 ///
 /// Matching is whole-string: subpaths that are not listed (for example
 /// `@earendil-works/kiana-ai/providers`) are not virtual and fall through to `node_modules`.

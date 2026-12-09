@@ -30,11 +30,7 @@
 //! - 读写：`loader::load_extension_module`（`loader/mod.rs`）在缓存未命中时 [`put_cached`]、
 //!   命中时 [`get_cached`]；只有 `load_extensions_cached` 会创建 token，`load_extensions` /
 //!   `discover_and_load_extensions` 传 `None`，因此完全不碰缓存。
-//! - 清空：[`clear_extension_cache`] 由 `crate::Generation::with_config`（新引擎装配前）与
-//!   `kiana-resources` 的 `reload()` 调用；cwd 变化由 [`use_extension_cache_cwd`] 内部清空。
-//! - 缓存值持有 JS 回调的持久槽：`loader/mod.rs` 的 `CachedJsFactory::drop` 会在条目释放时
-//!   移除它。因此清空必须发生在**旧引擎仍是当前引擎**时（`Generation::with_config` 在
-//!   `loader::install` 之前调用本模块的 `clear`），否则 Drop 会去新引擎的持久槽里释放旧 id。
+//! - 装配器在新代通过校验后、发布之前清空缓存。失败的候选代不会让原有 token 失效。
 //! - 每个线程只有一份状态：同一线程交替使用两个 cwd 调 [`use_extension_cache_cwd`] 会反复
 //!   清空缓存（每次 cwd 变化 generation +1），不会同时保留两个 cwd 的条目。
 

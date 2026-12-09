@@ -11,12 +11,12 @@ use kiana_ai::providers::faux::{
     faux_tool_call,
 };
 use kiana_ai::types::StopReason;
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
     SessionBeforeCompactResult, SessionEvent,
 };
 use kiana_session::agent_session::PromptOptions;
+use kiana_session_core::compaction::CompactionResult;
 use kiana_session_core::session_manager::SessionEntry;
 use tokio::sync::Notify;
 
@@ -67,7 +67,8 @@ async fn persists_the_aborted_response_before_running_the_requested_manual_compa
         let harness = create_harness(HarnessOptions {
             models: Some(vec![FauxModelDefinition {
                 id: "faux-1".to_string(),
-                context_window: Some(1000),
+                // Keep the first response below the auto-compaction threshold.
+                context_window: Some(2200),
                 max_tokens: Some(1000),
                 ..Default::default()
             }]),

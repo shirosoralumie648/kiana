@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kiana_coding_agent::cli::args::{Args, DiagnosticKind, parse_args};
 use kiana_config::settings::PlanMode;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 

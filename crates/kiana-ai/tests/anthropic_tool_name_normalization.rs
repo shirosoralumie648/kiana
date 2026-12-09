@@ -297,7 +297,18 @@ async fn canonical_names_for_anthropic_planning_tools() {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, PLANNING_NAMES);
+        // SortTools sorts registered names in ASCII order before Anthropic OAuth casing:
+        // AskUserQuestion, TodoWrite, enterplanmode -> EnterPlanMode, exitplanmode -> ExitPlanMode, update_plan.
+        assert_eq!(
+            names,
+            [
+                "AskUserQuestion",
+                "TodoWrite",
+                "EnterPlanMode",
+                "ExitPlanMode",
+                "update_plan",
+            ]
+        );
         assert_eq!(result.stop_reason, kiana_ai::types::StopReason::ToolUse);
         assert!(matches!(
             result.content.as_slice(),
@@ -330,5 +341,7 @@ async fn canonical_names_pass_through_openai_completions() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, registered);
+    let mut expected = registered.clone();
+    expected.sort();
+    assert_eq!(names, expected);
 }

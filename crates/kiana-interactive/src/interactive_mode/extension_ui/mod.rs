@@ -6,9 +6,8 @@
 //! 只保存一个 `tokio::sync::mpsc::UnboundedSender<UiMessage>` 与同步 getter 的快照；真正的
 //! 对话框 / 组件创建在 UI LocalSet 的 drain 任务里执行。
 //!
-//! 请求体里唯一的非 `Send` 负载是 `CustomOptions` 的静态 `OverlayOptions`
-//!（`visible: Box<dyn Fn(usize, usize) -> bool>`）；它被 `SendOverlayOptions` 包装后随
-//! mpsc 传递，并且只在 UI 线程上执行（TS 的 UI 是单线程的，扩展处理器本身也在该线程）。
+//! 对话框请求通过同一条消息携带 oneshot 响应端，UI 线程收到后按 token 登记。
+//! Overlay 的可见性回调为 `Send + Sync`，可随请求跨线程传递。
 //! 对话框状态（组件句柄、oneshot 响应端、overlay 句柄）是 UI 线程的线程局部数据，因为
 //! `SharedComponent` / `OverlayHandle` 是 `!Send`。
 //!
@@ -83,11 +82,14 @@
 //! → `process_request` → `begin_extension_selector` / `mount_custom_component`
 //! → `finish_dialog_token` / `close_dialog_runtime` → `run_ui_loop` 与快照发布。
 
+#[path = "../cockpit_approval.rs"]
+mod cockpit_approval;
+#[path = "../cockpit_bottom.rs"]
+pub(in crate::interactive_mode) mod cockpit_bottom;
 pub mod widgets;
 
 use std::any::Any;
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -101,20 +103,20 @@ use kiana_ext_api::ui::{
     PlanApprovalChoice, PlanApprovalRequest, TerminalInputHandler, ThemeInfo, ThemeOrName,
     ThemeResult, WidgetContent, WorkingIndicatorOptions,
 };
-use kiana_theme::theme::Theme;
-use kiana_theme::theme_tokens::ThemeColor;
+use kiana_tui::theme::theme::Theme;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, OverlayHandle, OverlayOptions, Tui, TuiMode};
-use kiana_ui_kit::keybinding_hints::key_text;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::keybinding_hints::key_text;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
+use crate::cockpit::bottom_pane::heading;
 use crate::components::extension_editor::{ExtensionEditorComponent, ExtensionEditorOptions};
 use crate::components::extension_input::{ExtensionInputComponent, ExtensionInputOptions};
 use crate::components::extension_selector::{ExtensionSelectorComponent, ExtensionSelectorOptions};
+use crate::components::local_timer::LocalTimer;
 use crate::components::status_indicator::StatusIndicatorKind;
 use crate::program_status_reporter::BlockedStatus;
-use crate::render_core::approval::{
-    ApprovalCard, ApprovalDecision, ApprovalRequest, ApprovalScope,
-};
+use crate::render_core::approval::{ApprovalCard, ApprovalRequest, ApprovalScope};
 use crate::render_core::i18n::Translator;
 use crate::render_core::modal::{
     AskUserAnswer, AskUserDialog, AskUserOption, AskUserQuestion, InputEvent, ModalArbiter,
@@ -123,16 +125,16 @@ use crate::render_core::modal::{
 use crate::render_core::plan_approval::PlanApprovalDialog;
 use crate::tui_renderer::SharedComponentProxy;
 
+use self::cockpit_approval::ApprovalQueueComponent;
 use self::widgets::{current_theme_arc, shared_from_boxed, tui_arc};
 use super::{ActiveEditor, ExtensionDialog, InteractiveMode, SharedComponent};
-use crate::tui_renderer::InteractiveTuiReference;
 
 /// 用全局主题给 `text` 着色（渲染期辅助）。
 ///
 /// 主题未初始化时 `THEME.fg` 返回 `Err`（`ThemeError`），这里直接 `expect`——与 TS 在同一
 /// 位置抛异常对应。调用方（`show_extension_error` 的渲染闭包等）必须保证启动流程已初始化主题。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -154,13 +156,13 @@ fn fg(color: ThemeColor, text: &str) -> String {
 /// * 代价是 `HISTORY` 随主题实例数量增长，不回收；这是返回借用而非 `Arc` 的必要成本。
 fn global_theme() -> &'static Theme {
     static FALLBACK_THEME: LazyLock<Arc<Theme>> = LazyLock::new(|| {
-        kiana_theme::theme::get_theme_by_name("dark")
+        kiana_tui::theme::theme::get_theme_by_name("dark")
             .expect("the builtin dark theme must always be available")
     });
     static HISTORY: LazyLock<Mutex<Vec<Arc<Theme>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
     static CURRENT: LazyLock<Mutex<Option<Arc<Theme>>>> = LazyLock::new(|| Mutex::new(None));
 
-    let theme = match kiana_theme::theme::current_theme() {
+    let theme = match kiana_tui::theme::theme::current_theme() {
         Some(theme) => theme,
         None => Arc::clone(&FALLBACK_THEME),
     };
@@ -192,6 +194,7 @@ fn global_theme() -> &'static Theme {
 enum UiMessage {
     /// 桥接层提交的请求（`Send`：非 `Send` 的 overlay 选项用受控包装传递）。
     Request(UiRequest),
+    Dialog(u64, Responder, UiRequest),
     /// UI 线程 / 组件回调产生的事件。
     Event(UiEvent),
 }
@@ -295,69 +298,6 @@ struct DialogRuntime {
     saved_editor_text: Option<String>,
 }
 
-/// `OverlayOptions` 含 `Box<dyn Fn(usize, usize) -> bool>`（不是 `Send`）。TS 的 UI 是单线程的：
-/// 该闭包由调用方创建、在 UI 线程渲染时执行；这里用受控包装跨 mpsc 传递。
-struct SendOverlayOptions(OverlayOptions);
-// SAFETY: 值只在 UI 线程上使用（创建线程 = 扩展线程；本移植中与 UI 线程相同）。
-unsafe impl Send for SendOverlayOptions {}
-
-/// `OverlayOptionsOrFn` 的可跨通道版本：`Static` 换成包装后的 `SendOverlayOptions`，
-/// `Dynamic` 本身要求 `Send + Sync`，可以原样传递。
-///
-/// 转换在 `SendCustomOptions` 里逐字段完成；`mount_custom_component` 在挂载时把 `Dynamic`
-/// 求值**一次**（与 TS 在 `showExtensionCustom` 里调用函数一致）。
-enum SendOverlayOptionsOrFn {
-    Static(SendOverlayOptions),
-    Dynamic(Arc<dyn Fn() -> OverlayOptions + Send + Sync>),
-}
-
-/// `CustomOptions::on_handle` 的存储形态。
-///
-/// 回调在 overlay 创建后、仍在 UI 线程上同步调用；参数是 `SharedOverlayHandle`，与对话框
-/// 栈里保存的句柄指向同一个底层 overlay，因此扩展后续的 `hide()`/`setHidden()` 会影响
-/// 栈内状态。
-type OverlayHandleCallback = Arc<dyn Fn(Box<dyn OverlayHandle>) + Send + Sync>;
-
-/// `CustomOptions` 的可跨线程中转形态。
-///
-/// `CustomOptions` 本身不实现 `Send`（静态 `OverlayOptions` 含渲染闭包），而 trait 里的
-/// `custom()` future 可能在线程间移动。这里只做字段搬运：`from_options` / `into_options`
-/// 一一对应，不校验、不补默认值；`None`/`Some` 语义原样保留。
-struct SendCustomOptions {
-    overlay: Option<bool>,
-    overlay_options: Option<SendOverlayOptionsOrFn>,
-    on_handle: Option<OverlayHandleCallback>,
-}
-
-impl SendCustomOptions {
-    /// 把不可跨线程的 `CustomOptions` 搬进可跨线程形态。只做字段搬运；`Static` 分支的
-    /// `Send` 承诺由 `SendOverlayOptions` 的 `unsafe impl` 承担（见其类型文档）。
-    fn from_options(options: CustomOptions) -> Self {
-        SendCustomOptions {
-            overlay: options.overlay,
-            overlay_options: options.overlay_options.map(|options| match options {
-                OverlayOptionsOrFn::Static(options) => {
-                    SendOverlayOptionsOrFn::Static(SendOverlayOptions(options))
-                }
-                OverlayOptionsOrFn::Dynamic(function) => SendOverlayOptionsOrFn::Dynamic(function),
-            }),
-            on_handle: options.on_handle,
-        }
-    }
-
-    /// 还原成 UI 线程使用的 `CustomOptions`，与 `from_options` 逐字段对应。
-    fn into_options(self) -> CustomOptions {
-        CustomOptions {
-            overlay: self.overlay,
-            overlay_options: self.overlay_options.map(|options| match options {
-                SendOverlayOptionsOrFn::Static(options) => OverlayOptionsOrFn::Static(options.0),
-                SendOverlayOptionsOrFn::Dynamic(function) => OverlayOptionsOrFn::Dynamic(function),
-            }),
-            on_handle: self.on_handle,
-        }
-    }
-}
-
 /// UI 线程上所有“按 token 索引”的簿记。
 ///
 /// * `responders`：等待中的 oneshot 发送端（发送端放在这里，future 才能拿到结果）。
@@ -410,30 +350,14 @@ pub(crate) fn set_approval_queue_translator(translator: &Translator) {
     UI_STATE.with(|state| {
         let queue = state.borrow().approval_queue.clone();
         if let Some(queue) = queue {
-            let mut queue = queue.borrow_mut();
-            queue.arbiter.set_translator(translator.clone());
-            queue.arbiter.set_approval_translator(translator);
+            queue.borrow_mut().set_translator(translator);
         }
     });
 }
 
-/// 把审批决定映射成扩展 API 的选择。
-fn permission_choice(decision: ApprovalDecision) -> PermissionCardChoice {
-    match decision {
-        ApprovalDecision::AllowOnce => PermissionCardChoice::AllowOnce,
-        ApprovalDecision::AllowAlways(scope) => PermissionCardChoice::AllowAlways(match scope {
-            ApprovalScope::Session => PermissionScopeKind::Session,
-            ApprovalScope::Local => PermissionScopeKind::Local,
-            ApprovalScope::Project => PermissionScopeKind::Project,
-        }),
-        ApprovalDecision::Reject { reason } => PermissionCardChoice::Reject { reason },
-    }
-}
-
 /// 原始终端输入 → `ModalKey`。
 ///
-/// 与 `ApprovalCardComponent::handle_input` 保持同一套按键（`j`/`k`、方向键、Enter、
-/// Escape、单字符数字直选）；额外的 Ctrl+Enter 序列由 [`is_ctrl_enter`] 单独识别。
+/// Supports legacy navigation keys for the plan approval card.
 fn modal_key_from_input(data: &str) -> Option<ModalKey> {
     match data {
         "\x1b[A" | "k" => Some(ModalKey::Up),
@@ -447,116 +371,6 @@ fn modal_key_from_input(data: &str) -> Option<ModalKey> {
                 _ => None,
             }
         }
-    }
-}
-
-/// 危险动作的显式确认键（Ctrl+Enter）。
-///
-/// `ApprovalCard` 有意让危险动作上的 Enter 返回 `Ignored`；接线层必须提供另一条绑定，
-/// 否则危险动作只能被拒绝。这里接受常见终端的三种 Ctrl+Enter 编码。
-fn is_ctrl_enter(data: &str) -> bool {
-    matches!(
-        data,
-        "\x1b[27;5;13~" | "\x1b[13;5u" | "\x1b[13;5~" | "\x1b[13;5"
-    )
-}
-
-/// 审批卡队列的 TUI 组件。
-///
-/// 所有 `permission_card` 请求共享一个对话框：卡片进入 [`ModalArbiter`]，同一时刻只有
-/// 一张可见（`Approval i/N`），决定按 FIFO 顺序 resolve 到各自的 oneshot。队列清空时
-/// 通过 `on_drained` 关闭这个合成对话框（关闭动作仍需延后一拍，见
-/// `finish_dialog_token` 的注释）。
-struct ApprovalQueueComponent {
-    arbiter: ModalArbiter,
-    /// 与 arbiter 队列顺序一致的请求 token（FIFO）。
-    tokens: VecDeque<u64>,
-    /// 产生决定：`(请求 token, 选择)`。
-    on_decision: Rc<dyn Fn(u64, PermissionCardChoice)>,
-    /// 队列清空：关闭承载队列的合成对话框。
-    on_drained: Rc<dyn Fn()>,
-}
-
-impl ApprovalQueueComponent {
-    fn new(
-        translator: Translator,
-        on_decision: Rc<dyn Fn(u64, PermissionCardChoice)>,
-        on_drained: Rc<dyn Fn()>,
-    ) -> Self {
-        let mut arbiter = ModalArbiter::new();
-        arbiter.set_translator(translator);
-        Self {
-            arbiter,
-            tokens: VecDeque::new(),
-            on_decision,
-            on_drained,
-        }
-    }
-
-    fn enqueue(&mut self, token: u64, card: ApprovalCard) {
-        self.tokens.push_back(token);
-        self.arbiter.enqueue_approval(card);
-        debug_assert_eq!(
-            self.tokens.len(),
-            self.arbiter.approval_count(),
-            "token queue must mirror the arbiter queue"
-        );
-    }
-
-    /// 完成队首卡片。调用方保证 `token` 是当前活动卡片对应的 token。
-    fn resolve(&mut self, token: u64, decision: ApprovalDecision) {
-        let resolved = self.tokens.pop_front();
-        debug_assert_eq!(resolved, Some(token), "approval decisions are FIFO");
-        (self.on_decision)(token, permission_choice(decision));
-        if self.tokens.is_empty() {
-            (self.on_drained)();
-        }
-    }
-
-    fn handle_key(&mut self, key: ModalKey) {
-        let Some(token) = self.tokens.front().copied() else {
-            return;
-        };
-        if let Routed::Modal(Some(ModalResolution::Approval(decision))) =
-            self.arbiter.route_input(InputEvent::Key(key))
-        {
-            self.resolve(token, decision);
-        }
-    }
-
-    /// Ctrl+Enter：显式确认（危险动作也能批准）。
-    fn confirm_explicitly(&mut self) {
-        let Some(token) = self.tokens.front().copied() else {
-            return;
-        };
-        let decision = self
-            .arbiter
-            .active_approval_mut()
-            .and_then(|card| card.confirm_dangerous());
-        let Some(decision) = decision else {
-            return;
-        };
-        if let Some(ModalResolution::Approval(decision)) = self.arbiter.resolve_active(decision) {
-            self.resolve(token, decision);
-        }
-    }
-}
-
-impl Component for ApprovalQueueComponent {
-    fn render(&mut self, width: usize) -> Vec<String> {
-        self.arbiter.render_for(width, super::screen_reader())
-    }
-
-    fn handle_input(&mut self, data: &str) {
-        if is_ctrl_enter(data) {
-            self.confirm_explicitly();
-        } else if let Some(key) = modal_key_from_input(data) {
-            self.handle_key(key);
-        }
-    }
-
-    fn handles_input(&self) -> bool {
-        true
     }
 }
 
@@ -652,7 +466,11 @@ fn prompt_answers(answers: Vec<AskUserAnswer>) -> Option<Vec<AskUserPromptAnswer
 
 impl Component for AskUserQueueComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
-        self.arbiter.render_for(width, super::screen_reader())
+        let mut lines = self.arbiter.render_for(width, super::screen_reader());
+        if let Some(title) = lines.first_mut() {
+            *title = heading(title, width, ThemeColor::DecisionAccent);
+        }
+        lines
     }
 
     fn handle_input(&mut self, data: &str) {
@@ -841,7 +659,7 @@ enum UiRequest {
     CustomStart {
         token: u64,
         factory: CustomFactory,
-        options: Option<SendCustomOptions>,
+        options: Option<CustomOptions>,
     },
     /// per-tool 审批卡；由 UI 线程转成 `ApprovalCard` 并进入 `ModalArbiter` 队列。
     PermissionCard {
@@ -965,14 +783,7 @@ impl InteractiveUiContext {
 
 /// 在 UI 线程登记一个等待中的响应端。
 ///
-/// 必须在发送请求**之前**调用：请求一旦进入队列，drain 循环随时可能取走它并（在用户
-/// 操作后）立刻按 token 找 responder。条目由 `finish_dialog_token` /
-/// `handle_custom_done` / `respond_request_default` 用 `shift_remove` 取走；
-/// `reset_extension_ui` 有意保留它。
-///
-/// 注意这是**线程局部**的：只有与 UI 线程同线程的调用才能被 UI 侧看到。trait 对象本身
-/// 是 `Send + Sync`，但 `select` / `confirm` / `input` / `editor` / `custom` 的 responder
-/// 登记依赖调用方与扩展处理器运行在 UI 线程这一前提（见模块文档的线程模型）。
+/// 收到请求后，在打开对话框之前登记；完成时按 token 取走。
 fn store_responder(token: u64, responder: Responder) {
     UI_STATE.with(|state| {
         state.borrow_mut().responders.insert(token, responder);
@@ -986,10 +797,11 @@ fn store_responder(token: u64, responder: Responder) {
 async fn await_select(
     sender: tokio::sync::mpsc::UnboundedSender<UiMessage>,
     request: UiRequest,
-    _token: u64,
+    token: u64,
+    tx: tokio::sync::oneshot::Sender<Option<String>>,
     receiver: tokio::sync::oneshot::Receiver<Option<String>>,
 ) -> Option<String> {
-    let _ = sender.send(UiMessage::Request(request));
+    let _ = sender.send(UiMessage::Dialog(token, Responder::Select(tx), request));
     receiver.await.unwrap_or(None)
 }
 
@@ -1136,7 +948,6 @@ impl ExtensionUiContext for InteractiveUiContext {
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            store_responder(token, Responder::Select(tx));
             await_select(
                 sender,
                 UiRequest::Select {
@@ -1150,6 +961,7 @@ impl ExtensionUiContext for InteractiveUiContext {
                     },
                 },
                 token,
+                tx,
                 rx,
             )
             .await
@@ -1171,17 +983,20 @@ impl ExtensionUiContext for InteractiveUiContext {
             // 从不挂载，映射为 false）；检查之后才取消的由 abort watcher 收尾。
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            store_responder(token, Responder::Confirm(tx));
-            let _ = sender.send(UiMessage::Request(UiRequest::Select {
+            let _ = sender.send(UiMessage::Dialog(
                 token,
-                title: title.clone(),
-                options: vec!["Yes".to_string(), "No".to_string()],
-                opts,
-                blocked: BlockedStatus {
-                    kind: kiana_tui::terminal_colors::ProgramStatusKind::Permission,
-                    message: title.lines().next().unwrap_or_default().to_string(),
+                Responder::Confirm(tx),
+                UiRequest::Select {
+                    token,
+                    title: title.clone(),
+                    options: vec!["Yes".to_string(), "No".to_string()],
+                    opts,
+                    blocked: BlockedStatus {
+                        kind: kiana_tui::terminal_colors::ProgramStatusKind::Permission,
+                        message: title.lines().next().unwrap_or_default().to_string(),
+                    },
                 },
-            }));
+            ));
             rx.await.unwrap_or(false)
         })
     }
@@ -1206,13 +1021,16 @@ impl ExtensionUiContext for InteractiveUiContext {
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            store_responder(token, Responder::Text(tx));
-            let _ = sender.send(UiMessage::Request(UiRequest::Input {
+            let _ = sender.send(UiMessage::Dialog(
                 token,
-                title,
-                placeholder,
-                opts,
-            }));
+                Responder::Text(tx),
+                UiRequest::Input {
+                    token,
+                    title,
+                    placeholder,
+                    opts,
+                },
+            ));
             rx.await.unwrap_or(None)
         })
     }
@@ -1227,11 +1045,11 @@ impl ExtensionUiContext for InteractiveUiContext {
             // `agent_session::run_on_session_thread` 进入 UI 线程）。
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            store_responder(token, Responder::PermissionCard(tx));
-            let _ = sender.send(UiMessage::Request(UiRequest::PermissionCard {
+            let _ = sender.send(UiMessage::Dialog(
                 token,
-                request,
-            }));
+                Responder::PermissionCard(tx),
+                UiRequest::PermissionCard { token, request },
+            ));
             rx.await.unwrap_or(None)
         })
     }
@@ -1313,12 +1131,15 @@ impl ExtensionUiContext for InteractiveUiContext {
         Box::pin(async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            store_responder(token, Responder::Custom(tx));
-            let _ = sender.send(UiMessage::Request(UiRequest::CustomStart {
+            let _ = sender.send(UiMessage::Dialog(
                 token,
-                factory,
-                options: options.map(SendCustomOptions::from_options),
-            }));
+                Responder::Custom(tx),
+                UiRequest::CustomStart {
+                    token,
+                    factory,
+                    options,
+                },
+            ));
             rx.await.unwrap_or_else(|_| Box::new(()))
         })
     }
@@ -1349,12 +1170,15 @@ impl ExtensionUiContext for InteractiveUiContext {
             // 结果只可能来自组件提交、取消或 responder 被 drop。
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            store_responder(token, Responder::Text(tx));
-            let _ = sender.send(UiMessage::Request(UiRequest::Editor {
+            let _ = sender.send(UiMessage::Dialog(
                 token,
-                title,
-                prefill,
-            }));
+                Responder::Text(tx),
+                UiRequest::Editor {
+                    token,
+                    title,
+                    prefill,
+                },
+            ));
             rx.await.unwrap_or(None)
         })
     }
@@ -1383,7 +1207,7 @@ impl ExtensionUiContext for InteractiveUiContext {
 
     fn get_all_themes(&self) -> Vec<ThemeInfo> {
         // path 是展示/诊断用的字符串；非 UTF-8 路径会被替换成 U+FFFD（`to_string_lossy`）。
-        kiana_theme::theme::get_available_themes_with_paths()
+        kiana_tui::theme::theme::get_available_themes_with_paths()
             .into_iter()
             .map(|info| ThemeInfo {
                 name: info.name,
@@ -1393,7 +1217,7 @@ impl ExtensionUiContext for InteractiveUiContext {
     }
 
     fn get_theme(&self, name: &str) -> Option<Theme> {
-        let theme = kiana_theme::theme::get_theme_by_name(name)?;
+        let theme = kiana_tui::theme::theme::get_theme_by_name(name)?;
         // trait 要求返回 owned `Theme`。普通主题每次加载都是新 `Arc`，`try_unwrap` 直接
         // 成功；**已注册主题**由 `get_theme_by_name` 返回共享 `Arc`，只能按 `source_path`
         // 重新加载一份。没有源路径的注册主题因此返回 `None`（尽管按名字确实存在）。
@@ -1401,7 +1225,7 @@ impl ExtensionUiContext for InteractiveUiContext {
             Ok(theme) => Some(theme),
             Err(theme) => {
                 let path = theme.source_path()?.to_path_buf();
-                let reloaded = kiana_theme::theme::load_theme_from_path(&path, None).ok()?;
+                let reloaded = kiana_tui::theme::theme::load_theme_from_path(&path, None).ok()?;
                 Arc::try_unwrap(reloaded).ok()
             }
         }
@@ -1416,7 +1240,7 @@ impl ExtensionUiContext for InteractiveUiContext {
         // 非 UI 线程（没有线程局部控制器）：应用全局主题并把 settings 写入排给 UI 线程。
         match theme {
             ThemeOrName::Name(name) => {
-                let result = kiana_theme::theme::set_theme(&name, true);
+                let result = kiana_tui::theme::theme::set_theme(&name, true);
                 if result.success {
                     self.send(UiRequest::SetThemeSetting(name));
                 }
@@ -1428,7 +1252,7 @@ impl ExtensionUiContext for InteractiveUiContext {
             ThemeOrName::Theme(theme) => {
                 // 实例路径只替换全局主题，不写 settings（`ThemeOrName::Theme` 的契约），
                 // 因此这里不排 `SetThemeSetting` 请求。
-                kiana_theme::theme::set_theme_instance(Arc::new(theme));
+                kiana_tui::theme::theme::set_theme_instance(Arc::new(theme));
                 ThemeResult {
                     success: true,
                     error: None,
@@ -1503,6 +1327,10 @@ impl InteractiveMode {
     /// 调用方包括选择器 `done()`、reload 流程，以及导出/认证命令结束后（它们此前替换过
     /// 编辑器槽）。
     pub(crate) fn restore_editor_into_slot(&mut self) {
+        if self.cockpit_bottom_is_blocking() {
+            self.show_top_extension_dialog();
+            return;
+        }
         let container = Rc::clone(&self.inner.borrow().editor_container);
         container.borrow_mut().clear();
         let (proxy, address): (Box<dyn Component>, usize) = {
@@ -1563,29 +1391,16 @@ impl InteractiveMode {
         self.show_top_extension_dialog();
     }
 
-    /// 按组件身份移除对话框（TS `removeExtensionDialog`）。
-    ///
-    /// 用 `Rc::ptr_eq` 而不是 token 比较：调用方（`close_dialog_runtime`）只持有组件
-    /// 句柄。`Vec::remove` 之后 `index == len` 当且仅当被移除的是原来的栈顶；只有这种
-    /// 情况才需要重画，移除下层对话框不影响当前显示的栈顶。
+    /// Remove a dialog by component identity and remount the slot if it was visible.
     pub(crate) fn remove_extension_dialog(&mut self, component: &SharedComponent) {
-        let index = {
-            let mut inner = self.inner.borrow_mut();
-            let index = inner
-                .extension_dialogs
-                .iter()
-                .position(|dialog| Rc::ptr_eq(&dialog.component, component));
-            if let Some(index) = index {
-                inner.extension_dialogs.remove(index);
-                Some(index)
-            } else {
-                None
-            }
-        };
-        // 移除后 index 等于新长度 ⇒ 被移除的是栈顶（最后一个元素）。
-        if let Some(index) = index
-            && index == self.inner.borrow().extension_dialogs.len()
-        {
+        let was_visible = self
+            .active_bottom_dialog()
+            .is_some_and(|(active, _)| Rc::ptr_eq(&active, component));
+        self.inner
+            .borrow_mut()
+            .extension_dialogs
+            .retain(|dialog| !Rc::ptr_eq(&dialog.component, component));
+        if was_visible {
             self.show_top_extension_dialog();
         }
     }
@@ -1597,12 +1412,7 @@ impl InteractiveMode {
     /// `ProgramStatusReporter` 的 `"extension-dialog"` 槽；`None` 会删除该槽（没有对话框
     /// 时不会留下过期的阻塞状态），并请求一次渲染。
     pub(crate) fn show_top_extension_dialog(&mut self) {
-        let top = self
-            .inner
-            .borrow()
-            .extension_dialogs
-            .last()
-            .map(|dialog| (Rc::clone(&dialog.component), dialog.blocked.clone()));
+        let top = self.active_bottom_dialog();
         let container = Rc::clone(&self.inner.borrow().editor_container);
         container.borrow_mut().clear();
         let focus_address = match &top {
@@ -1707,11 +1517,9 @@ impl InteractiveMode {
             .and_then(|opts| opts.timeout)
             .is_some_and(|timeout| timeout > 0.0)
         {
-            selector.borrow_mut().set_timer(Box::new(
-                crate::components::easter_egg_3d::LocalTimer::new(Rc::new(std::cell::Cell::new(
-                    true,
-                ))),
-            ));
+            selector
+                .borrow_mut()
+                .set_timer(Box::new(LocalTimer::new(Rc::new(Cell::new(true)))));
         }
         let dispose_handle = Rc::clone(&selector);
         let dispose: Option<Box<dyn FnMut()>> = Some(Box::new(move || {
@@ -1780,11 +1588,9 @@ impl InteractiveMode {
             .and_then(|opts| opts.timeout)
             .is_some_and(|timeout| timeout > 0.0)
         {
-            input.borrow_mut().set_timer(Box::new(
-                crate::components::easter_egg_3d::LocalTimer::new(Rc::new(std::cell::Cell::new(
-                    true,
-                ))),
-            ));
+            input
+                .borrow_mut()
+                .set_timer(Box::new(LocalTimer::new(Rc::new(Cell::new(true)))));
         }
         let dispose_handle = Rc::clone(&input);
         let dispose: Option<Box<dyn FnMut()>> = Some(Box::new(move || {
@@ -1820,8 +1626,7 @@ impl InteractiveMode {
     /// 对话框，标题会显示 `Approval i/N`。每张卡的决定按 FIFO resolve 到自己的 token；
     /// 队列清空后关闭这个合成对话框。取消（Escape/关闭）按 fail-closed 映射为 Reject。
     ///
-    /// 危险动作：`ApprovalCard` 对 Enter 返回 `Ignored`，必须用 Ctrl+Enter
-    /// （`confirm_dangerous`）才能批准，否则只能选择 Reject。
+    /// Dangerous approvals require an explicit action key or Ctrl+Enter.
     fn begin_permission_card(&mut self, token: u64, request: PermissionCardRequest) {
         let approval_request =
             ApprovalRequest::new(request.tool_name.clone(), request.args.clone())
@@ -2018,15 +1823,13 @@ impl InteractiveMode {
             kind: kiana_tui::terminal_colors::ProgramStatusKind::Permission,
             message: "Plan approval".to_string(),
         });
-        if self.inner.borrow().extension_dialogs.is_empty() {
-            self.push_extension_dialog(component, blocked);
-        } else {
-            // Let existing modals finish before displaying the approval queue.
-            self.inner
-                .borrow_mut()
-                .extension_dialogs
-                .insert(0, ExtensionDialog { component, blocked });
-        }
+        // Keep an already visible tool approval ahead of plan review within the approval tier.
+        self.dispose_active_selector();
+        self.inner
+            .borrow_mut()
+            .extension_dialogs
+            .insert(0, ExtensionDialog { component, blocked });
+        self.show_top_extension_dialog();
     }
 
     fn finish_plan_approval(&mut self, cancel_token: Option<u64>) {
@@ -2076,9 +1879,8 @@ impl InteractiveMode {
         let editor_tui =
             kiana_tui::components::editor::EditorTui::from_terminal(renderer.borrow().terminal());
         let keybindings = Rc::new((*self.inner.borrow().keybindings).clone());
-        let tui_rc: Rc<RefCell<dyn Tui>> = Rc::new(RefCell::new(
-            self::widgets::TuiArcAdapter::new(InteractiveTuiReference::new(Rc::clone(&renderer))),
-        ));
+        let tui_rc: Rc<RefCell<dyn Tui>> =
+            Rc::new(RefCell::new(self::widgets::TuiArcAdapter::new(self)));
         let component = ExtensionEditorComponent::new(
             tui_rc,
             editor_tui,
@@ -2360,9 +2162,9 @@ impl InteractiveMode {
             // 控制器正被 `waitForTerminalColors` 等异步路径 `take()` 成 `None`：退回直接应用。
             return self.apply_theme_without_controller(theme);
         };
-        let renderer = Rc::clone(&self.inner.borrow().renderer);
+        let ui = self.inner.borrow().ui.clone();
         let result = {
-            let mut host = super::RendererThemeHost { renderer };
+            let mut host = super::RendererThemeHost::new(ui);
             match theme {
                 ThemeOrName::Name(name) => {
                     let result = controller.set_theme_name(&mut host, &name, false);
@@ -2395,7 +2197,7 @@ impl InteractiveMode {
     fn apply_theme_without_controller(&mut self, theme: ThemeOrName) -> ThemeResult {
         match theme {
             ThemeOrName::Name(name) => {
-                let result = kiana_theme::theme::set_theme(&name, true);
+                let result = kiana_tui::theme::theme::set_theme(&name, true);
                 if result.success {
                     let settings_manager = self.settings_manager();
                     if settings_manager.get_theme().as_deref() != Some(name.as_str()) {
@@ -2408,7 +2210,7 @@ impl InteractiveMode {
                 }
             }
             ThemeOrName::Theme(theme) => {
-                kiana_theme::theme::set_theme_instance(Arc::new(theme));
+                kiana_tui::theme::theme::set_theme_instance(Arc::new(theme));
                 ThemeResult {
                     success: true,
                     error: None,
@@ -2448,7 +2250,7 @@ impl InteractiveMode {
             Some(factory) => {
                 let (handle, address) = {
                     let tui = tui_arc(self);
-                    let theme = kiana_theme::get_editor_theme();
+                    let theme = kiana_tui::theme::get_editor_theme();
                     let keybindings = Arc::clone(&self.inner.borrow().keybindings);
                     let mut editor = factory(tui, &theme, keybindings);
                     // TS 的鸭子判定（`"actionHandlers" in newEditor`）：新编辑器是
@@ -2652,9 +2454,12 @@ impl InteractiveMode {
             // 对应 future 保持挂起（与 select/confirm/input 一致）。
             state.borrow_mut().approval_queue = None;
         });
-        let was_non_empty = !self.inner.borrow().extension_dialogs.is_empty();
-        self.inner.borrow_mut().extension_dialogs.clear();
-        if was_non_empty {
+        let had_ui = self.cockpit_bottom_is_blocking();
+        let mut inner = self.inner.borrow_mut();
+        inner.extension_dialogs.clear();
+        inner.render_core_host.bottom_slots.clear();
+        drop(inner);
+        if had_ui {
             self.show_top_extension_dialog();
         }
     }
@@ -2912,7 +2717,15 @@ async fn run_ui_loop(
     sender: tokio::sync::mpsc::UnboundedSender<UiMessage>,
 ) {
     while let Some(message) = receiver.recv().await {
+        let message = match message {
+            UiMessage::Dialog(token, responder, request) => {
+                store_responder(token, responder);
+                UiMessage::Request(request)
+            }
+            other => other,
+        };
         match message {
+            UiMessage::Dialog(..) => unreachable!(),
             UiMessage::Request(request) => {
                 let Some(inner) = weak.upgrade() else {
                     respond_request_default(request);
@@ -3178,7 +2991,7 @@ fn process_request(
                     token,
                     CustomRuntime {
                         closed: false,
-                        options: options.map(SendCustomOptions::into_options),
+                        options,
                         saved_editor_text,
                     },
                 );
@@ -3283,16 +3096,9 @@ impl InteractiveMode {
             .join("\n")
     }
 
-    /// 向栈顶对话框发送原始输入。
+    /// Send raw input to the active bottom slot dialog.
     pub fn test_send_to_top_dialog(&mut self, data: &str) {
-        let component = {
-            let inner = self.inner.borrow();
-            inner
-                .extension_dialogs
-                .last()
-                .map(|dialog| Rc::clone(&dialog.component))
-        };
-        if let Some(component) = component {
+        if let Some((component, _)) = self.active_bottom_dialog() {
             component.borrow_mut().handle_input(data);
         }
     }

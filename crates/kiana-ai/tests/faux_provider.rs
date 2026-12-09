@@ -536,9 +536,9 @@ async fn estimates_prompt_and_output_tokens_from_serialized_context() {
     )
     .await;
 
-    let tool_json =
-        serde_json::to_string(&serde_json::to_value(&tool).expect("tool serializes to JSON"))
-            .expect("tool JSON text");
+    let tool_json = kiana_json::js_object::stringify(
+        &serde_json::to_value(&tool).expect("tool serializes to JSON"),
+    );
     let prompt_text = [
         "system:sys".to_string(),
         "user:hello\n[image:image/png:4]".to_string(),

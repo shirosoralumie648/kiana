@@ -15,7 +15,7 @@ use kiana_core::clipboard::{
     ClipboardCommandRequest, ClipboardCommandRunner, ClipboardTestIo, copy_to_clipboard_with,
     open_browser_with, read_clipboard_file_paths_with, read_clipboard_text_with,
 };
-use kiana_tui::native::{ClipboardError, ClipboardFuture, ClipboardValue, NativeClipboard};
+use kiana_core::native::{ClipboardError, ClipboardFuture, ClipboardValue, NativeClipboard};
 
 // ---------------------------------------------------------------------------
 // 环境与命令 mock

@@ -27,7 +27,7 @@
 //! - 文件类工具（`read`/`find`/`ls`/`grep`）保留头部，用 [`truncate_head`]；
 //! - bash 执行器与流式输出累积器保留尾部（错误与最终结果在末尾），用 [`truncate_tail`]；
 //! - `grep` 的每条匹配行用 [`truncate_line`]；MCP 等展示型输出用 [`truncate_middle`]
-//!   （该函数在本 crate 内没有调用点，调用方在 `kiana-builtin-extensions`）；
+//!   （该函数在本 crate 内没有调用点，调用方在 `kiana-extensions::builtins`）；
 //! - [`format_size`] 用于 `(50.0KB limit)` 之类的截断说明文案。
 //!
 //! 本模块没有 IO、锁或全局状态：所有函数都是纯计算，输入借用，返回拥有所有权的结构。

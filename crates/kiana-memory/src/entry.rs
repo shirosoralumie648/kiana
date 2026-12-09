@@ -11,6 +11,8 @@
 //! revision: 3
 //! derived_from: ["incident-42"]
 //! source_key: "session-abc:4"
+//! volatility: volatile
+//! state_anchors: {"file_sha256s":{"src/main.rs":"<sha256>"},"verify_tool":"read"}
 //! ---
 //! Use short responses when debugging
 //!
@@ -21,16 +23,32 @@
 //! 约束：
 //!
 //! - `name` / `description` / `body` 必填；description 单行，写进索引时还会被截断。
-//! - `feedback` / `project` 的正文必须有非空的 `Why:` 与 `How to apply:` 行（也接受
-//!   `**Why:**` / `**How to apply:**` 这种 Markdown 强调写法），并且 Why 之前要有一条
-//!   rule/fact 行。缺失时返回字段级错误（`body.why` / `body.how_to_apply`），调用方
-//!   可以在写盘前定位到具体字段。
+//! - `feedback` / `project` 的正文以规则或事实开头，还需非空的 `Why:` / `原因：`
+//!   和 `How to apply:` / `如何应用：` 行。两种语言均接受全角或半角冒号和 Markdown
+//!   强调。缺失时返回字段级错误（`body.why` / `body.how_to_apply`）。
 //! - `derived_from` 记录本条记忆由哪些条目整合而来；`forget` 用它做级联删除。
 //! - `source_key` 是抽取幂等键（session + 消息区间）；重复抽取不会产生重复条目。
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MemoryError, MemoryResult};
+
+mod frontmatter;
+mod metadata;
+mod references;
+mod slug;
+pub(crate) use frontmatter::{parse_fields, split_frontmatter};
+use frontmatter::{parse_string_array, required_field};
+pub(crate) use metadata::{EntryMetadataChange, expiration_at};
+pub use metadata::{
+    MEMORY_TTL_MS, MemoryStateAnchors, MemoryStatus, MemoryVolatility, MemoryWriteMetadata,
+};
+pub(crate) use references::{MAX_REFERENCES, REFERENCE_VERSION, is_reference_path, is_symbol};
+pub use references::{
+    MemoryReference, MemoryReferenceLocator, ReferenceIndex, ReferenceLocation, ReferenceRequest,
+    ReferenceTarget,
+};
+pub use slug::slugify;
 
 /// 记忆类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -211,6 +229,28 @@ pub struct MemoryEntry {
     pub derived_from: Vec<String>,
     /// 抽取幂等键。
     pub source_key: Option<String>,
+    /// 记录创建时间（Unix 毫秒）。
+    pub created_at_ms: Option<u64>,
+    /// 记录最后更新时间（Unix 毫秒）。
+    pub updated_at_ms: Option<u64>,
+    /// 事实有效期起点（含，Unix 毫秒）。
+    pub valid_from_ms: Option<u64>,
+    /// 事实有效期终点（不含，Unix 毫秒）。
+    pub valid_until_ms: Option<u64>,
+    /// 取代本条记忆的条目 id。
+    pub superseded_by: Option<String>,
+    /// 事实的易变性。v1 条目默认为静态。
+    pub volatility: MemoryVolatility,
+    /// 可供召回时重新检查的状态锚点。
+    pub state_anchors: Option<MemoryStateAnchors>,
+    /// Last explicit verification, in Unix milliseconds. Reading and editing do not refresh it.
+    pub last_verified_at_ms: Option<u64>,
+    /// Stable start of the grace period for an entry that has never been verified.
+    pub ttl_started_at_ms: Option<u64>,
+    /// Repository identity for the precise code references below.
+    pub repo_fingerprint: Option<String>,
+    /// Versioned, workspace-relative citations for code facts.
+    pub references: Vec<MemoryReference>,
 }
 
 impl MemoryEntry {
@@ -225,6 +265,17 @@ impl MemoryEntry {
             revision,
             derived_from: draft.derived_from,
             source_key: draft.source_key,
+            created_at_ms: None,
+            updated_at_ms: None,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            superseded_by: None,
+            volatility: MemoryVolatility::Static,
+            state_anchors: None,
+            last_verified_at_ms: None,
+            ttl_started_at_ms: None,
+            repo_fingerprint: None,
+            references: Vec::new(),
         }
     }
 
@@ -242,7 +293,8 @@ impl MemoryEntry {
 
     /// 字段校验。
     pub fn validate(&self) -> MemoryResult<()> {
-        self.to_draft().validate()
+        self.to_draft().validate()?;
+        self.validate_metadata()
     }
 
     /// 规范化文件字节。字段顺序即磁盘契约。
@@ -277,89 +329,85 @@ impl MemoryEntry {
             out.push_str(&json_string(source_key));
             out.push('\n');
         }
+        self.write_metadata(&mut out);
         out.push_str("---\n");
         out.push_str(&self.body);
         out.into_bytes()
     }
 
-    /// 严格解析完整主题文件；失败返回可供错误展示的消息。
+    /// Parse a complete topic. A file identity is required when no filename is available.
     pub fn from_file_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let text = std::str::from_utf8(bytes).map_err(|error| format!("not UTF-8: {error}"))?;
-        let (header, body) = split_frontmatter(text)?;
-        let fields = parse_fields(&header)?;
-        let id = required_field(&fields, "id")?;
-        if !is_valid_id(&id) {
-            return Err(format!("invalid id `{id}`"));
-        }
-        let name = required_field(&fields, "name")?;
-        let description = required_field(&fields, "description")?;
-        let type_value = required_field(&fields, "type")?;
-        let mtype =
-            MemoryType::parse(&type_value).ok_or_else(|| format!("unknown type `{type_value}`"))?;
-        let revision = required_field(&fields, "revision")?
-            .parse::<u64>()
-            .map_err(|_| "revision is not an unsigned integer".to_string())?;
-        let derived_from = match fields.get("derived_from") {
-            Some(value) => parse_string_array(value)?,
-            None => Vec::new(),
-        };
-        for derived in &derived_from {
-            if !is_valid_id(derived) {
-                return Err(format!("invalid derived_from id `{derived}`"));
-            }
-        }
-        let source_key = fields.get("source_key").cloned();
+        Self::parse_and_validate(bytes, None)
+    }
 
-        let entry = Self {
-            id,
-            name,
-            description,
-            mtype,
-            body,
-            revision,
-            derived_from,
-            source_key,
-        };
+    /// Parse an edited topic, restoring a missing identity from its trusted filename stem.
+    pub fn from_topic_bytes(bytes: &[u8], id: &str) -> Result<Self, String> {
+        let entry = Self::parse_and_validate(bytes, Some(id))?;
+        if entry.id != id {
+            return Err(format!(
+                "file name `{id}` does not match frontmatter id `{}`",
+                entry.id
+            ));
+        }
+        Ok(entry)
+    }
+
+    fn parse_and_validate(bytes: &[u8], fallback_id: Option<&str>) -> Result<Self, String> {
+        let entry = Self::parse_file(bytes, fallback_id)?;
+        if !is_valid_id(&entry.id) {
+            return Err(format!("invalid id `{}`", entry.id));
+        }
+        entry.validate().map_err(|error| error.to_string())?;
 
         // 语义往返：解析 → 规范化 → 再解析，结构必须一致。这样既接受外部格式化，
         // 又拒绝会被规范化悄悄丢字段的输入。
         let canonical = entry.to_file_bytes();
-        let reparsed = Self::from_file_bytes_unchecked(&canonical)?;
+        let reparsed = Self::parse_file(&canonical, None)?;
         if reparsed != entry {
             return Err("frontmatter does not round-trip".into());
         }
-        entry.validate().map_err(|error| error.to_string())?;
         Ok(entry)
     }
 
-    fn from_file_bytes_unchecked(bytes: &[u8]) -> Result<Self, String> {
+    fn parse_file(bytes: &[u8], fallback_id: Option<&str>) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|error| format!("not UTF-8: {error}"))?;
         let (header, body) = split_frontmatter(text)?;
         let fields = parse_fields(&header)?;
-        let id = required_field(&fields, "id")?;
+        let id = fields
+            .get("id")
+            .map(String::as_str)
+            .or(fallback_id)
+            .ok_or("missing frontmatter field `id`")?
+            .to_owned();
         let name = required_field(&fields, "name")?;
-        let description = required_field(&fields, "description")?;
+        let description = fields
+            .get("description")
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| name.clone());
         let type_value = required_field(&fields, "type")?;
         let mtype =
             MemoryType::parse(&type_value).ok_or_else(|| format!("unknown type `{type_value}`"))?;
-        let revision = required_field(&fields, "revision")?
+        let revision = fields
+            .get("revision")
+            .map_or("1", String::as_str)
             .parse::<u64>()
             .map_err(|_| "revision is not an unsigned integer".to_string())?;
         let derived_from = match fields.get("derived_from") {
             Some(value) => parse_string_array(value)?,
             None => Vec::new(),
         };
-        let source_key = fields.get("source_key").cloned();
-        Ok(Self {
-            id,
+        let draft = MemoryEntryDraft {
             name,
             description,
             mtype,
             body,
-            revision,
             derived_from,
-            source_key,
-        })
+            source_key: fields.get("source_key").cloned(),
+        };
+        let mut entry = Self::from_draft(draft, id, revision);
+        entry.read_metadata(&fields)?;
+        Ok(entry)
     }
 }
 
@@ -380,6 +428,8 @@ pub struct MemoryHeader {
     pub derived_from: Vec<String>,
     /// 抽取幂等键。
     pub source_key: Option<String>,
+    pub(crate) ttl_started_at_ms: Option<u64>,
+    pub(crate) last_verified_at_ms: Option<u64>,
 }
 
 impl MemoryHeader {
@@ -398,14 +448,18 @@ impl MemoryHeader {
             return Err(format!("invalid id `{id}`"));
         }
         let name = fields.get("name").cloned().unwrap_or_else(|| id.clone());
-        let description = fields.get("description").cloned().unwrap_or_default();
+        let description = fields
+            .get("description")
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| name.clone());
         let mtype = fields
             .get("type")
             .and_then(|value| MemoryType::parse(value));
         let revision = fields
             .get("revision")
             .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_default();
+            .unwrap_or(1);
         let derived_from = match fields.get("derived_from") {
             Some(value) => parse_string_array(value).unwrap_or_default(),
             None => Vec::new(),
@@ -419,33 +473,9 @@ impl MemoryHeader {
             revision,
             derived_from,
             source_key,
+            ttl_started_at_ms: metadata::timestamp(&fields, "ttl_started_at_ms")?,
+            last_verified_at_ms: metadata::timestamp(&fields, "last_verified_at_ms")?,
         })
-    }
-}
-
-/// 生成稳定 slug。输出只含 `[a-z0-9-]`，最多 48 字符；空名字退回 `memory`。
-pub fn slugify(name: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in name.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
-        }
-        if out.len() >= 48 {
-            break;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "memory".to_string()
-    } else {
-        out
     }
 }
 
@@ -467,7 +497,10 @@ pub fn is_valid_id(id: &str) -> bool {
 /// 内容摘要（sha256 hex）。用于 tombstone 的正文指纹，不保存正文。
 pub fn content_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
+    digest_hex(&Sha256::digest(bytes))
+}
+
+pub(crate) fn digest_hex(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
@@ -476,63 +509,53 @@ pub fn content_digest(bytes: &[u8]) -> String {
     out
 }
 
-/// 查找正文中 Why/How 行：返回 `(value, line_index)`。
-fn find_labeled_line<'a>(body: &'a str, labels: &[&str]) -> Option<(&'a str, usize)> {
-    for (index, raw_line) in body.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // 允许 `- Why: ...` / `* Why: ...` / `**Why:** ...`。
-        let mut stripped = line;
-        for prefix in ["- ", "* ", "+ "] {
-            if let Some(rest) = stripped.strip_prefix(prefix) {
-                stripped = rest.trim_start();
-                break;
-            }
-        }
-        let mut normalized = stripped;
-        if let Some(rest) = normalized.strip_prefix("**") {
-            normalized = rest;
-        }
-        let lowered = normalized.to_ascii_lowercase();
-        for label in labels {
-            let Some(rest) = lowered.strip_prefix(label) else {
-                continue;
-            };
-            // label 后必须紧跟冒号（允许 `Why:**` 这种强调写法）。
-            if !rest.trim_start().starts_with(':') {
-                continue;
-            }
-            // 从原始行里截取冒号后的文本（保留大小写）。
-            let Some(value) = original_after_colon(stripped) else {
-                continue;
-            };
-            let value = value.strip_prefix("**").unwrap_or(value).trim();
-            let value = value.strip_suffix("**").unwrap_or(value).trim();
-            if !value.is_empty() {
-                return Some((value, index));
-            }
-        }
-    }
-    None
+const WHY_LABELS: &[&str] = &["why", "原因", "为什么"];
+const HOW_LABELS: &[&str] = &[
+    "how to apply",
+    "how_to_apply",
+    "how-to-apply",
+    "如何应用",
+    "适用场景",
+];
+
+/// 解析普通、列表或强调格式的标签，兼容 `**原因：**` 和 `**原因**：`。
+fn split_body_label(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let line = ["- ", "* ", "+ "]
+        .into_iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .unwrap_or(line)
+        .trim_start();
+    let (label, value) = line.split_once([':', '：'])?;
+    let label = label.trim();
+    let label = label.strip_prefix("**").unwrap_or(label).trim();
+    let label = label.strip_suffix("**").unwrap_or(label).trim();
+    let value = value.trim();
+    let value = value.strip_prefix("**").unwrap_or(value).trim();
+    let value = value.strip_suffix("**").unwrap_or(value).trim();
+    Some((label, value))
 }
 
-fn original_after_colon(line: &str) -> Option<&str> {
-    let index = line.find(':')?;
-    Some(line[index + 1..].trim())
+fn label_matches(label: &str, labels: &[&str]) -> bool {
+    labels
+        .iter()
+        .any(|candidate| label.eq_ignore_ascii_case(candidate))
 }
 
 fn validate_reasoned_body(entry: &str, body: &str) -> MemoryResult<()> {
-    let why = find_labeled_line(body, &["why"]);
-    let Some((_why_value, why_index)) = why else {
+    let find_label = |labels| {
+        body.lines().position(|line| {
+            split_body_label(line)
+                .is_some_and(|(label, value)| !value.is_empty() && label_matches(label, labels))
+        })
+    };
+    let Some(why_index) = find_label(WHY_LABELS) else {
         return Err(MemoryError::MissingField {
             entry: entry.to_string(),
             field: "body.why",
         });
     };
-    let how = find_labeled_line(body, &["how to apply", "how_to_apply", "how-to-apply"]);
-    let Some(_) = how else {
+    if find_label(HOW_LABELS).is_none() {
         return Err(MemoryError::MissingField {
             entry: entry.to_string(),
             field: "body.how_to_apply",
@@ -545,18 +568,14 @@ fn validate_reasoned_body(entry: &str, body: &str) -> MemoryResult<()> {
         .enumerate()
         .find(|(_, line)| !line.trim().is_empty());
     if let Some((index, line)) = first {
-        let lowered = line.trim().to_ascii_lowercase();
-        let is_label = lowered.starts_with("why")
-            || lowered.starts_with("**why")
-            || lowered.starts_with("how to apply")
-            || lowered.starts_with("**how to apply")
-            || lowered.starts_with("how_to_apply")
-            || lowered.starts_with("how-to-apply");
+        let is_label = split_body_label(line).is_some_and(|(label, _)| {
+            label_matches(label, WHY_LABELS) || label_matches(label, HOW_LABELS)
+        });
         if is_label || index >= why_index {
             return Err(MemoryError::InvalidField {
                 entry: entry.to_string(),
                 field: "body",
-                message: "body must lead with the rule/fact before `Why:`".into(),
+                message: "start with the rule or fact before `Why:` or `原因：`".into(),
             });
         }
     }
@@ -564,103 +583,30 @@ fn validate_reasoned_body(entry: &str, body: &str) -> MemoryResult<()> {
     Ok(())
 }
 
-/// 拆分 frontmatter 与正文。
-fn split_frontmatter(text: &str) -> Result<(String, String), String> {
-    let mut lines = text.split_inclusive('\n');
-    let Some(first) = lines.next() else {
-        return Err("empty file".into());
-    };
-    if first.trim_end_matches(['\r', '\n']) != "---" {
-        return Err("missing opening `---`".into());
-    }
-    let mut header = String::new();
-    let mut consumed = first.len();
-    let mut closed = false;
-    for line in lines {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.trim_end() == "---" {
-            consumed += line.len();
-            closed = true;
-            break;
-        }
-        header.push_str(line);
-        consumed += line.len();
-    }
-    if !closed {
-        return Err("missing closing `---`".into());
-    }
-    let body = text[consumed..].to_string();
-    Ok((header, body))
-}
-
-/// 解析 `key: value` 行；重复/未知字段报错。
-fn parse_fields(header: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut map = std::collections::BTreeMap::new();
-    for (index, raw_line) in header.lines().enumerate() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            return Err(format!(
-                "blank line inside frontmatter (line {})",
-                index + 1
-            ));
-        }
-        let Some(colon) = line.find(':') else {
-            return Err(format!("expected `key: value` on line {}", index + 1));
-        };
-        let key = line[..colon].trim();
-        let value = line[colon + 1..].trim();
-        if key.is_empty() {
-            return Err(format!("empty key on line {}", index + 1));
-        }
-        if !matches!(
-            key,
-            "id" | "name" | "description" | "type" | "revision" | "derived_from" | "source_key"
-        ) {
-            return Err(format!("unknown frontmatter field `{key}`"));
-        }
-        if map.contains_key(key) {
-            return Err(format!("duplicate frontmatter field `{key}`"));
-        }
-        let parsed = if value.starts_with('"') {
-            serde_json::from_str::<String>(value)
-                .map_err(|error| format!("invalid quoted value for `{key}`: {error}"))?
-        } else {
-            value.to_string()
-        };
-        map.insert(key.to_string(), parsed);
-    }
-    Ok(map)
-}
-
-fn required_field(
-    fields: &std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Result<String, String> {
-    fields
-        .get(key)
-        .cloned()
-        .ok_or_else(|| format!("missing frontmatter field `{key}`"))
-}
-
-fn parse_string_array(value: &str) -> Result<Vec<String>, String> {
-    let trimmed = value.trim();
-    if trimmed.starts_with('[') {
-        serde_json::from_str::<Vec<String>>(trimmed)
-            .map_err(|error| format!("invalid derived_from array: {error}"))
-    } else if trimmed.is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![trimmed.to_string()])
-    }
-}
-
 fn json_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+    kiana_json::js_string::js_quote(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_string_has_stable_escaping_and_round_trips() {
+        for (input, expected) in [
+            ("plain text", r#""plain text""#),
+            ("a\"b\\c\n", r#""a\"b\\c\n""#),
+            (
+                "\0\u{0008}\t\u{000c}\r\u{001f}",
+                r#""\u0000\b\t\f\r\u001f""#,
+            ),
+            ("记忆 🦀", r#""记忆 🦀""#),
+        ] {
+            let encoded = json_string(input);
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_str::<String>(&encoded).unwrap(), input);
+        }
+    }
 
     #[test]
     fn slug_is_stable_and_bounded() {
@@ -709,16 +655,15 @@ mod tests {
 
     #[test]
     fn file_bytes_round_trip() {
-        let entry = MemoryEntry {
-            id: "foo".into(),
-            name: "Foo: bar".into(),
-            description: "desc \"quoted\"".into(),
-            mtype: MemoryType::Feedback,
-            body: "rule\nWhy: x\nHow to apply: y".into(),
-            revision: 2,
-            derived_from: vec!["base".into()],
-            source_key: Some("session-1:0".into()),
-        };
+        let mut draft = MemoryEntryDraft::new(
+            "Foo: bar",
+            "desc \"quoted\"",
+            MemoryType::Feedback,
+            "rule\nWhy: x\nHow to apply: y",
+        );
+        draft.derived_from.push("base".into());
+        draft.source_key = Some("session-1:0".into());
+        let entry = MemoryEntry::from_draft(draft, "foo".into(), 2);
         let bytes = entry.to_file_bytes();
         let parsed = MemoryEntry::from_file_bytes(&bytes).unwrap();
         assert_eq!(parsed, entry);

@@ -15,12 +15,12 @@
 //! `loadSkillsFromDirInternal` / `loadSkillFromFile` 分段对照。
 //!
 //! # 调用关系
-//! - `crate::skills::load_skills_from_dir`：普通单目录入口（`include_root_files = true`，
-//!   不传已有 ignore 状态）。
+//! - `crate::skills::load_skills_from_dir`：普通单目录入口，每次从根目录
+//!   建立独立的扫描状态。
 //! - `crate::skills::load_skills`：对默认目录和显式目录路径调用；显式 `.md` 文件则直接
 //!   调用 [`load_skill_from_file`]。
-//! 本文件不做同名去重：同一批结果里可以出现同名 `Skill`（来自不同子目录），冲突检测由
-//! `crate::skills::load_skills` 完成。
+//!   本文件不做同名去重：同一批结果里可以出现同名 `Skill`（来自不同子目录），冲突检测由
+//!   `crate::skills::load_skills` 完成。
 //!
 //! # 一次目录扫描的顺序
 //! 1. 目录不存在直接返回空结果；否则先读取本层 ignore 规则，再列目录。
@@ -35,9 +35,10 @@
 //! # 注意事项
 //! - 所有 IO 失败都降级为“跳过”或 warning，函数本身没有 `Result`：目录不可读、条目的
 //!   `file_type()` 失败、ignore 文件读失败都不会中止扫描。
-//! - 符号链接通过 `fs::metadata` 跟随目标；断链被静默跳过（`continue`）。
-//! - 参与 ignore 匹配的路径统一先转成相对 root 的 POSIX 路径。
+//! - 符号链接跟随规范路径，断链跳过；循环目标和超深目录会记录警告。
+//! - 参与 ignore 匹配的路径统一先转成相对扫描根的 POSIX 路径。
 
+use crate::directory_scan::DirectoryScan;
 use crate::skills::ignore_match::NpmIgnore;
 use kiana_core::diagnostics::ResourceDiagnostic;
 use kiana_core::frontmatter::parse_frontmatter;
@@ -52,9 +53,8 @@ use crate::skills::{
 /// 累积的 ignore 规则（每个递归层级追加）。
 ///
 /// 一次扫描（一个 root）共用一个实例：进入某目录时，把该层 `IGNORE_FILES` 里的规则按
-/// “相对 root 加前缀”后追加进来，因此子目录规则只作用于它的子树。`root` 是扫描起点
-/// （`load_skills_from_dir_internal` 的 `root_dir`），递归过程中保持不变。
-pub(crate) struct IgnoreState {
+/// “相对 root 加前缀”后追加进来，因此子目录规则只作用于它的子树。
+struct IgnoreState {
     root: String,
     matcher: NpmIgnore,
 }
@@ -185,158 +185,84 @@ fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
     })
 }
 
-/// `loadSkillsFromDirInternal(dir, source, includeRootFiles, ignoreMatcher?, rootDir?)`。
-///
-/// 递归扫描 `dir` 并合并结果。参数含义：
-/// - `source`：原样传给 [`load_skill_from_file`]，用于构造技能的 `source_info`；
-/// - `include_root_files`：是否把本层散装 `.md` 当作技能；只有最外层为 `true`，递归调用
-///   一律传 `false`（子目录只认 `SKILL.md`）；
-/// - `ignore_matcher` / `root_dir`：递归内部使用。根调用传 `None`，函数用
-///   `root_dir.unwrap_or(dir)` 建状态；递归调用传同一个状态，使 ignore 规则跨层级累积。
-///
-/// 没有错误通道：目录不存在或不可读都返回空结果。返回值保持发现顺序，且**不**按名字去重。
-pub(crate) fn load_skills_from_dir_internal(
+/// 扫描单个根目录，保留发现顺序。只有根目录允许散装 Markdown 技能。
+pub(crate) fn load_skills_from_dir_internal(dir: &str, source: &str) -> LoadSkillsResult {
+    let mut state = IgnoreState::new(dir);
+    let mut scan = DirectoryScan::default();
+    let mut skills = Vec::new();
+    scan_skill_directory(dir, source, 0, &mut state, &mut scan, &mut skills);
+    LoadSkillsResult {
+        skills,
+        diagnostics: scan.diagnostics,
+    }
+}
+
+fn scan_skill_directory(
     dir: &str,
     source: &str,
-    include_root_files: bool,
-    ignore_matcher: Option<&mut IgnoreState>,
-    root_dir: Option<&str>,
-) -> LoadSkillsResult {
-    let mut skills: Vec<Skill> = Vec::new();
-    let mut diagnostics: Vec<ResourceDiagnostic> = Vec::new();
-
-    if !std::path::Path::new(dir).exists() {
-        return LoadSkillsResult {
-            skills,
-            diagnostics,
-        };
+    depth: usize,
+    state: &mut IgnoreState,
+    scan: &mut DirectoryScan<'_>,
+    skills: &mut Vec<Skill>,
+) {
+    if !scan.enter(std::path::Path::new(dir), depth) {
+        return;
     }
-
-    let root = root_dir.unwrap_or(dir).to_string();
-    let mut owned_state;
-    let state: &mut IgnoreState = match ignore_matcher {
-        Some(state) => state,
-        None => {
-            owned_state = IgnoreState::new(&root);
-            &mut owned_state
-        }
-    };
-    // 先读规则再列目录：本层 `SKILL.md` 也要受本层 ignore 规则约束。
     state.add_rules(dir);
 
     let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return LoadSkillsResult {
-            skills,
-            diagnostics,
-        };
+        return;
     };
-    // Node 的 `readdirSync` 由 libuv `uv_fs_scandir` 按文件名（strcmp）排序后返回。
-    // 这里用 `String` 的排序：它按 UTF-8 字节比较；文件名是合法 UTF-8 时与 strcmp 的
-    // 逐字节顺序一致（文件名含非法 UTF-8 时，`to_string_lossy` 的替换字符可能使顺序
-    // 偏离 Node）。
-    let mut entries: Vec<(String, std::fs::FileType)> = Vec::new();
-    for entry in read_dir.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        match entry.file_type() {
-            Ok(file_type) => entries.push((name, file_type)),
-            Err(_) => continue,
-        }
-    }
+    let mut entries: Vec<_> = read_dir
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.file_type().ok()?,
+            ))
+        })
+        .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // 第一遍：目录里的 SKILL.md 是技能根；加载后立即返回，不再递归。
-    //
-    // 一个目录最多只有一个名为 `SKILL.md` 的条目，所以“命中即返回”等价于“本目录有
-    // SKILL.md 时，子目录里的技能全部不参与本次扫描”。
-    for (name, file_type) in &entries {
-        if name != "SKILL.md" {
-            continue;
-        }
+    // 命中 SKILL.md 时，目录代表一个技能，子目录不再参与本次扫描。
+    if let Some((name, file_type)) = entries.iter_mut().find(|(name, _)| name == "SKILL.md") {
         let full_path = join_path(dir, name);
-
-        // 符号链接不能只信 `file_type`：用 `fs::metadata` 跟随目标重新判定；断链或
-        // 目标不可访问时静默跳过。
-        let mut is_file = file_type.is_file();
-        if file_type.is_symlink() {
-            match std::fs::metadata(&full_path) {
-                Ok(metadata) => is_file = metadata.is_file(),
-                Err(_) => continue,
+        if let Some(kind) = scan.entry_kind(std::path::Path::new(&full_path), *file_type) {
+            let rel_path = to_posix_path(&relative_path(&state.root, &full_path));
+            if kind.is_file() && !state.ignores(&rel_path, false) {
+                append_skill(&full_path, source, skills, scan);
+                return;
             }
+            *file_type = kind;
+        } else {
+            name.clear();
         }
+    }
 
-        let rel_path = to_posix_path(&relative_path(&root, &full_path));
-        if !is_file || state.ignores(&rel_path, false) {
+    for (name, file_type) in entries {
+        if name.is_empty() || name.starts_with('.') || name == "node_modules" {
             continue;
         }
-
-        let (skill, skill_diagnostics) = load_skill_from_file(&full_path, source);
-        if let Some(skill) = skill {
-            skills.push(skill);
-        }
-        diagnostics.extend(skill_diagnostics);
-        return LoadSkillsResult {
-            skills,
-            diagnostics,
+        let full_path = join_path(dir, &name);
+        let Some(kind) = scan.entry_kind(std::path::Path::new(&full_path), file_type) else {
+            continue;
         };
+        let rel_path = to_posix_path(&relative_path(&state.root, &full_path));
+        if state.ignores(&rel_path, kind.is_dir()) {
+            continue;
+        }
+        if kind.is_dir() {
+            scan_skill_directory(&full_path, source, depth + 1, state, scan, skills);
+        } else if depth == 0 && kind.is_file() && name.ends_with(".md") {
+            append_skill(&full_path, source, skills, scan);
+        }
     }
+}
 
-    // 第二遍：递归子目录；根目录的散装 .md 仅在 includeRootFiles 时加载。
-    //
-    // 点开头的隐藏条目与 `node_modules` 整棵跳过：这是硬编码规则，不受 ignore 文件影响，
-    // 也不会被告警或诊断。
-    for (name, file_type) in &entries {
-        if name.starts_with('.') {
-            continue;
-        }
-        if name == "node_modules" {
-            continue;
-        }
-
-        let full_path = join_path(dir, name);
-
-        // 与第一遍相同：符号链接先跟随目标，再决定按目录递归还是按文件加载。
-        let mut is_directory = file_type.is_dir();
-        let mut is_file = file_type.is_file();
-        if file_type.is_symlink() {
-            match std::fs::metadata(&full_path) {
-                Ok(metadata) => {
-                    is_directory = metadata.is_dir();
-                    is_file = metadata.is_file();
-                }
-                Err(_) => continue,
-            }
-        }
-
-        let rel_path = to_posix_path(&relative_path(&root, &full_path));
-        if state.ignores(&rel_path, is_directory) {
-            continue;
-        }
-
-        if is_directory {
-            let sub =
-                load_skills_from_dir_internal(&full_path, source, false, Some(state), Some(&root));
-            skills.extend(sub.skills);
-            diagnostics.extend(sub.diagnostics);
-            continue;
-        }
-
-        // 递归层拿到的 `include_root_files` 恒为 `false`，所以子目录里的普通 `.md`
-        // 不会被当作技能；只有本次扫描的最外层（或其根调用）允许散装 Markdown。
-        if !is_file || !include_root_files || !name.ends_with(".md") {
-            continue;
-        }
-
-        let (skill, skill_diagnostics) = load_skill_from_file(&full_path, source);
-        if let Some(skill) = skill {
-            skills.push(skill);
-        }
-        diagnostics.extend(skill_diagnostics);
-    }
-
-    LoadSkillsResult {
-        skills,
-        diagnostics,
-    }
+fn append_skill(path: &str, source: &str, skills: &mut Vec<Skill>, scan: &mut DirectoryScan<'_>) {
+    let (skill, diagnostics) = load_skill_from_file(path, source);
+    skills.extend(skill);
+    scan.diagnostics.extend(diagnostics);
 }
 
 /// 单个文件的加载结果。TS: `loadSkillFromFile` 的返回形状。

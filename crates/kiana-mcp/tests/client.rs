@@ -17,7 +17,7 @@ use kiana_mcp::auth_provider::McpTransportError;
 // 走 crate 根（`index.ts` 的 67 个名字之一）：确认 `pub use` 面可用。
 use kiana_mcp::client::ProgressCallback;
 use kiana_mcp::jsonrpc::McpError;
-use kiana_mcp::protocol_types::LATEST_PROTOCOL_VERSION;
+use kiana_mcp::protocol_types::{LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 use kiana_mcp::transports::{
     McpTransport, McpTransportCloseListener, McpTransportErrorListener,
     McpTransportMessageListener, McpTransportSendOptions, Subscription, TransportEvents,
@@ -250,6 +250,20 @@ async fn initializes_the_connection_before_exposing_server_information() {
             }),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         ]
+    );
+    client.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn initializes_with_the_default_client_identity() {
+    let (transport, server) = create_server().await;
+    let client = McpClient::new(McpClientOptions::default());
+    client.connect(transport).await.expect("connect");
+
+    let messages = server.wait_messages(2).await;
+    assert_eq!(
+        messages[0]["params"]["clientInfo"],
+        json!({"name": "kiana-mcp", "version": env!("CARGO_PKG_VERSION")})
     );
     client.close().await.expect("close");
 }
@@ -524,6 +538,24 @@ async fn cancels_aborted_and_timed_out_requests() {
     client.close().await.expect("close");
 }
 
+#[tokio::test(start_paused = true)]
+async fn oversized_request_timeouts_allow_delayed_responses() {
+    let (transport, server) = create_server().await;
+    server.set_handler("ping", |_request| async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(json!({}))
+    });
+    let client = McpClient::new(McpClientOptions::default().with_request_timeout_ms(f64::MAX));
+    client.connect(transport).await.expect("connect");
+
+    client.ping(&McpRequestOptions::new()).await.expect("ping");
+    client
+        .ping(&McpRequestOptions::new().with_timeout_ms(1e10))
+        .await
+        .expect("ping with a request-level timeout");
+    client.close().await.expect("close");
+}
+
 #[tokio::test]
 async fn reports_transport_errors_without_failing_pending_requests() {
     let (transport, server) = create_server().await;
@@ -600,10 +632,10 @@ async fn accepts_servers_that_answer_with_an_older_protocol_version() {
         .connect(unsupported_transport)
         .await
         .expect_err("unsupported version");
-    assert!(
-        error.to_string().contains("unsupported protocol version"),
-        "message: {error}"
-    );
+    let message = error.to_string();
+    assert!(message.contains("unsupported protocol version \"1999-01-01\""));
+    assert!(message.contains(&SUPPORTED_PROTOCOL_VERSIONS.join(", ")));
+    assert!(message.contains("Configure the server to use a supported version"));
     assert_eq!(
         rejected.connection_state(),
         kiana_mcp::client::ConnectionState::Closed
@@ -837,7 +869,11 @@ async fn timed_out_requests_consume_request_ids() {
         .call_tool("slow", None, &McpRequestOptions::new().with_timeout_ms(1.0))
         .await
         .expect_err("timed out");
-    assert_eq!(error.to_string(), "MCP request timed out after 1ms");
+    assert_eq!(
+        error.to_string(),
+        "MCP request timed out after 1ms while waiting for \"tools/call\" (tool \"slow\"). Check that the MCP server is responding or increase the request timeout."
+    );
+    assert_eq!(error.as_mcp().and_then(McpError::timeout_ms), Some(1));
     client.ping(&McpRequestOptions::new()).await.expect("ping");
     let ids: Vec<Value> = server
         .messages()

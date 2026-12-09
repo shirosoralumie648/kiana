@@ -1,97 +1,24 @@
-//! `resolve` / `resolvePackageSources` / dedupe / `toResolvedPaths`。
+//! 汇总 settings、自动发现、包内资源和内置扩展。调用方先加项目源，再加用户源。
+//! 四个资源映射按路径字符串保留首次写入，即使该条目被过滤为禁用。最终列表按优先级
+//! 稳定排序，再按规范路径去重；路径的原始写法用于匹配过滤规则。
 //!
-//! TS: `package-manager.ts` 的 `resolve`（主流程部分在 `mod.rs`）、`resolveLocalEntries` /
-//! `addAutoDiscoveredResources` / `collectFilesFromPaths` / `resolvePackageSources` /
-//! `findAutoloadDeltaBase` / `resolveLocalExtensionSource` / `collectPackageResources` /
-//! `collectDefaultResources` / `applyPackageFilter` / `applyPackageDeltaFilter` /
-//! `collectManifestFiles` / `addManifestEntries` / `collectFilesFromManifestEntries` /
-//! `getTargetMap` / `addResource` / `createAccumulator` / `toResolvedPaths`。
+//! npm 和 Git 缺失时可按策略安装。安装失败会记为 PackageInstallFailure 并继续处理
+//! 后续包；配置、信任检查或 onMissing 要求的错误会返回给调用方。离线时跳过安装
+//! 与临时 Git 刷新。
 //!
-//! ## 不变量（`spec/ca-resources.md` §0.4）
-//!
-//! - `addResource` 首次写入胜出（先 `contains_key` 再 `insert`，**不是**无条件 `insert`）。
-//! - `toResolvedPaths` 按 `resourcePrecedenceRank` **稳定升序**排序，再按
-//!   `canonicalizePath` 去重保留首个。
-//! - `resolve()` 先加项目源、再加用户源。
-//!
-//! ## 为什么需要这个模块
-//!
-//! `package` 模块的其余文件负责“怎么找到/装好一个包”（`parse` / `npm` / `git` /
-//! `paths`），本文件负责“把各来源的资源汇总成最终列表”：settings 顶层条目、自动发现、
-//! 包内资源、内置扩展都往同一个累积器里写，最后由 `to_resolved_paths` 统一排序、去重、
-//! 定型。把累积逻辑集中在这里，是为了让“谁先写谁生效”的优先级规则只有一个实现点。
-//!
-//! ## 在系统中的位置
-//!
-//! - 调用方：同模块的 `mod.rs`。`resolve_inner` 依次调用 `create_accumulator` →
-//!   `resolve_package_sources`（包）→ `resolve_local_entries`（settings 顶层条目）→
-//!   `add_auto_discovered_resources`（自动发现）→ 内置扩展 → `to_resolved_paths`；
-//!   `resolve_extension_sources_inner` 复用 `resolve_package_sources` 与
-//!   `to_resolved_paths`。
-//! - 被调用方：`discover`（目录发现）、`patterns`（模式过滤、优先级、glob）、`paths`
-//!   （路径词法运算）、`parse`（源解析与 identity）、`npm` / `git`（安装与刷新）。
-//! - settings 原始 JSON 的宽松回退不在本文件，统一由 `settings_io` 处理。
-//!
-//! ## 一次解析的执行流程
-//!
-//! 1. 调用方按“项目 → 用户”的顺序准备条目/包列表，保证首次写入胜出时项目优先。
-//! 2. 每个包：算出真正要解析的源（`autoload:false` 的项目条目会退回到同 identity 的
-//!    用户包，即 delta 基座），按 local / npm / git 分支安装并收集资源；安装失败只记录到
-//!    返回值，不中断后续包。
-//! 3. 顶层 settings 条目与自动发现继续往同一个累积器写；每条都带 `enabled`。被规则排除
-//!    的路径也会写入（`enabled = false`），从而占据该路径的首次写入并出现在最终列表中。
-//! 4. `to_resolved_paths` 对每种类型：按插入顺序取出 → 按优先级稳定排序 → 按
-//!    `canonicalize_path` 去重保留首个。`install_failures` 由调用方在之后填入。
-//!
-//! ## 数据结构
-//!
-//! - 累积器是四个 `IndexMap<路径字符串, AddedResource>`。用 `IndexMap` 而不是 `HashMap`
-//!   是为了保留插入顺序：`map_to_resolved` 的稳定排序在同 rank 时依赖它（TS 的
-//!   `Array.prototype.sort` 同样是稳定排序）。
-//! - 路径字符串一律是已解析的绝对路径（`builtin:<name>` 合成路径是唯一例外），作为 map
-//!   的键做精确字符串比较；符号链接/大小写差异只在最终的 `canonicalize_path` 阶段处理。
-//!
-//! ## 失败模式
-//!
-//! - 本地路径不存在、`metadata` 失败：静默跳过。
-//! - 本地目录既没有能解析出 kiana 对象的 package.json、也没有任何约定资源目录时，
-//!   `resolve_local_extension_source` 会把目录本身当作扩展写入（约定目录哪怕为空也算
-//!   存在，`collect_package_resources` 只看目录是否存在，不看是否有文件）；npm/git 包
-//!   目录里没有可识别资源时不写入任何条目（`collect_package_resources` 的返回值在两条
-//!   路径上的用途不同）。
-//! - 包安装失败：折叠成 `PackageInstallFailure` 返回给调用方作为启动警告，绝不 `Err`。
-//! - `onMissing` 返回 `Error`：这是 `install_missing_source` 内部唯一会以 `Err` 形式
-//!   冒出的错误（安装失败都折叠成 `Failed` 警告），文案为 `Missing source: <源>`。
-//! - 源字符串非法、identity 解析失败、project 作用域的 trust 检查、settings 形状错误：
-//!   这些路径返回 `Err`，由调用方（`mod.rs`）整体上抛，不会降级成启动警告。
-//! - 离线（`KIANA_OFFLINE`）时安装与临时 git 刷新都跳过，已安装包的资源照常收集。
-//!
-//! ## 注意事项
-//!
-//! - `ResourceType::ALL` 的顺序同时是目录遍历顺序与 `add_auto_discovered_resources`
-//!   里 overrides 数组的下标顺序；改顺序会改变结果。
-//! - `collect_package_resources` / `collect_default_resources` / `collect_manifest_files`
-//!   每次调用都会重新读取并解析 `package.json`（同步 IO），没有缓存；同一个包内会出现
-//!   多次读取。
-//! - manifest 字段的**空数组**语义在两条路径上不同：`collect_default_resources` 视为
-//!   “已声明且没有条目”，不再看约定目录；`collect_manifest_files` 的
-//!   `entries && entries.length > 0` 则回退到约定目录。
-//!
-//! ## 推荐阅读顺序
-//!
-//! 1. `ResourceType`、`ResourceAccumulator`、`add_resource`：先理解“路径 → 首次写入”的
-//!    累积模型。
-//! 2. `resolve_package_sources`：包来源如何选中作用域、安装并收集资源。
-//! 3. `collect_package_resources` / `collect_manifest_files`：包内资源的三个收集分支与
-//!    manifest 过滤规则。
-//! 4. `resolve_local_entries` / `add_auto_discovered_resources`：顶层 settings 与自动发现。
-//! 5. `map_to_resolved` / `to_resolved_paths`：排序与去重的收尾。
+//! autoload: false 的项目条目可以在同 identity 的用户包资源上叠加过滤。
+//! manifest 字段的空数组在 collect_default_resources 中表示没有条目，在
+//! collect_manifest_files 中则继续检查约定目录。
+
+use std::path::Path;
 
 use indexmap::IndexMap;
 
 use kiana_config::settings::schema::{PackageSource, PackageSourceObject};
 use kiana_core::kiana_manifest::KianaManifest;
 use kiana_core::source_info::{PathMetadata, SourceOrigin};
+
+use crate::directory_scan::DirectoryScan;
 
 use super::discover::{
     SkillDiscoveryMode, collect_ancestor_agents_skill_dirs, collect_auto_extension_entries,
@@ -102,9 +29,9 @@ use super::exec::get_home_dir;
 use super::parse::{ConfiguredEntry, LocalSource, ParsedSource, get_package_source_string};
 use super::paths::{dirname, join, path_exists, path_resolve, resolve_join};
 use super::patterns::{
-    apply_autoload_disabled_patterns, apply_patterns, expand_package_glob, get_override_patterns,
-    has_glob_pattern, is_enabled_by_overrides, is_override_pattern, resource_precedence_rank,
-    split_patterns,
+    apply_autoload_disabled_patterns, apply_patterns, expand_confined_package_glob,
+    get_override_patterns, has_glob_pattern, is_enabled_by_overrides, is_override_pattern,
+    resource_precedence_rank, split_patterns,
 };
 use super::settings_io::settings_string_list;
 use super::types::{
@@ -285,6 +212,30 @@ pub(crate) fn create_accumulator() -> ResourceAccumulator {
     ResourceAccumulator::default()
 }
 
+fn read_package_manifest(package_root: &str) -> Option<KianaManifest> {
+    let canonical_root = Path::new(package_root).canonicalize().ok()?;
+    let mut scan = DirectoryScan::new(Some(&canonical_root));
+    let manifest = scan
+        .canonical_path(&canonical_root.join("package.json"))
+        .and_then(|path| kiana_core::kiana_manifest::read_kiana_manifest(&path));
+    scan.report_package_diagnostics();
+    manifest
+}
+
+fn collect_convention_resources(
+    package_root: &str,
+    resource_type: ResourceType,
+) -> Option<Vec<String>> {
+    let canonical_root = Path::new(package_root).canonicalize().ok()?;
+    let dir = join(&[package_root, resource_type.as_str()]);
+    std::fs::symlink_metadata(&dir).ok()?;
+    Some(collect_resource_files(
+        &dir,
+        resource_type,
+        Some(&canonical_root),
+    ))
+}
+
 /// `manifest[field]`（借用版）。
 ///
 /// `None` 表示 `kiana` 对象没有该字段或字段值无效；`Some(vec![])` 表示显式声明为空列表。
@@ -366,7 +317,7 @@ impl DefaultPackageManager {
                 Some((source, scope)) => (source, scope),
                 None => (source_str.clone(), entry.scope),
             };
-            let parsed = self.parse_source(&resolved_source);
+            let parsed = self.parse_source(&resolved_source)?;
             let mut metadata = PathMetadata {
                 source: source_str.clone(),
                 scope: entry.scope,
@@ -389,6 +340,18 @@ impl DefaultPackageManager {
                 }
                 ParsedSource::Npm(npm) => {
                     let mut installed_path = self.get_npm_install_path(npm, resolved_scope)?;
+                    if self.verify_integrity
+                        && installed_path
+                            == self.get_managed_npm_install_path(npm, resolved_scope)?
+                        && let Some(failure) = self.package_integrity_failure(
+                            &installed_path,
+                            &resolved_source,
+                            resolved_scope,
+                        )
+                    {
+                        install_failures.push(failure);
+                        continue;
+                    }
                     // 路径存在不代表版本正确：已装版本不满足配置的 semver 范围时也要重装。
                     let needs_install = !path_exists(&installed_path)
                         || !self.installed_npm_matches_configured_version(npm, &installed_path);
@@ -420,6 +383,14 @@ impl DefaultPackageManager {
                 }
                 ParsedSource::Git(git) => {
                     let installed_path = self.get_git_install_path(git, resolved_scope)?;
+                    if let Some(failure) = self.package_integrity_failure(
+                        &installed_path,
+                        &resolved_source,
+                        resolved_scope,
+                    ) {
+                        install_failures.push(failure);
+                        continue;
+                    }
                     if !path_exists(&installed_path) {
                         match self
                             .install_missing_source(
@@ -441,10 +412,17 @@ impl DefaultPackageManager {
                         && !git.pinned
                         && !super::is_offline_mode_enabled()
                     {
-                        // 临时作用域的缓存跨次运行复用；非固定 ref 且在线时先刷新。刷新失败
-                        // 静默保留旧缓存（refresh_temporary_git_source 内部吞掉错误）。
+                        // 刷新失败时会继续使用缓存。重新校验，避免加载刷新中途改变的文件。
                         self.refresh_temporary_git_source(git, &resolved_source)
                             .await?;
+                        if let Some(failure) = self.package_integrity_failure(
+                            &installed_path,
+                            &resolved_source,
+                            resolved_scope,
+                        ) {
+                            install_failures.push(failure);
+                            continue;
+                        }
                     }
                     metadata.base_dir = Some(installed_path.clone());
                     metadata.package_root = Some(installed_path.clone());
@@ -453,6 +431,21 @@ impl DefaultPackageManager {
             }
         }
         Ok(install_failures)
+    }
+
+    fn package_integrity_failure(
+        &self,
+        installed_path: &str,
+        source: &str,
+        scope: SourceScope,
+    ) -> Option<PackageInstallFailure> {
+        self.verify_recorded_package(installed_path)
+            .err()
+            .map(|error| PackageInstallFailure {
+                source: source.to_owned(),
+                scope,
+                message: error.message().to_owned(),
+            })
     }
 
     /// `installMissing()`。
@@ -653,11 +646,7 @@ impl DefaultPackageManager {
             return true;
         }
 
-        let manifest =
-            kiana_core::kiana_manifest::read_kiana_manifest(std::path::Path::new(&join(&[
-                package_root,
-                "package.json",
-            ])));
+        let manifest = read_package_manifest(package_root);
         if let Some(manifest) = manifest {
             for resource_type in ResourceType::ALL {
                 let entries = manifest_field(&manifest, resource_type).cloned();
@@ -675,9 +664,7 @@ impl DefaultPackageManager {
 
         let mut has_any_dir = false;
         for resource_type in ResourceType::ALL {
-            let dir = join(&[package_root, resource_type.as_str()]);
-            if path_exists(&dir) {
-                let files = collect_resource_files(&dir, resource_type);
+            if let Some(files) = collect_convention_resources(package_root, resource_type) {
                 let target = accumulator.target_map(resource_type);
                 for file in files {
                     add_resource(target, &file, metadata, true);
@@ -700,11 +687,7 @@ impl DefaultPackageManager {
         target: &mut IndexMap<String, AddedResource>,
         metadata: &PathMetadata,
     ) {
-        let manifest =
-            kiana_core::kiana_manifest::read_kiana_manifest(std::path::Path::new(&join(&[
-                package_root,
-                "package.json",
-            ])));
+        let manifest = read_package_manifest(package_root);
         let entries = manifest
             .as_ref()
             .and_then(|manifest| manifest_field(manifest, resource_type))
@@ -719,9 +702,7 @@ impl DefaultPackageManager {
             );
             return;
         }
-        let dir = join(&[package_root, resource_type.as_str()]);
-        if path_exists(&dir) {
-            let files = collect_resource_files(&dir, resource_type);
+        if let Some(files) = collect_convention_resources(package_root, resource_type) {
             for file in files {
                 add_resource(target, &file, metadata, true);
             }
@@ -801,11 +782,7 @@ impl DefaultPackageManager {
         package_root: &str,
         resource_type: ResourceType,
     ) -> (Vec<String>, indexmap::IndexSet<String>) {
-        let manifest =
-            kiana_core::kiana_manifest::read_kiana_manifest(std::path::Path::new(&join(&[
-                package_root,
-                "package.json",
-            ])));
+        let manifest = read_package_manifest(package_root);
         let entries = manifest
             .as_ref()
             .and_then(|manifest| manifest_field(manifest, resource_type))
@@ -829,11 +806,8 @@ impl DefaultPackageManager {
             return (all_files, enabled_by_manifest);
         }
 
-        let convention_dir = join(&[package_root, resource_type.as_str()]);
-        if !path_exists(&convention_dir) {
-            return (Vec::new(), indexmap::IndexSet::new());
-        }
-        let all_files = collect_resource_files(&convention_dir, resource_type);
+        let all_files =
+            collect_convention_resources(package_root, resource_type).unwrap_or_default();
         let enabled_by_manifest = all_files.iter().cloned().collect();
         (all_files, enabled_by_manifest)
     }
@@ -870,31 +844,26 @@ impl DefaultPackageManager {
 
     /// `collectFilesFromManifestEntries(entries, root, type)`。
     ///
-    /// 只把非覆盖模式的条目当作路径（`!` / `+` / `-` 开头的是过滤指令）。非 glob 条目
-    /// 直接 `resolve_join(root, entry)`：纯词法拼接，不检查存在性；glob 条目交给
-    /// `expand_package_glob`，展开失败（`Err`）被静默忽略。最后统一交给
-    /// `collect_files_from_paths` 过滤不存在的路径。
-    ///
-    /// 返回顺序是条目顺序、每个 glob 的匹配按 JS 字符串序；不同条目指向同一文件时不去重。
+    /// 展开非覆盖条目，保持条目及 glob 匹配顺序。只有规范路径在包根内的候选项和
+    /// 目录后代可进入结果。
     fn collect_files_from_manifest_entries(
         &self,
         entries: &[String],
         root: &str,
         resource_type: ResourceType,
     ) -> Vec<String> {
-        let source_entries: Vec<&String> = entries
-            .iter()
-            .filter(|entry| !is_override_pattern(entry))
-            .collect();
-        let mut resolved: Vec<String> = Vec::new();
-        for entry in source_entries {
+        let Ok(canonical_root) = Path::new(root).canonicalize() else {
+            return Vec::new();
+        };
+        let mut resolved = Vec::new();
+        for entry in entries.iter().filter(|entry| !is_override_pattern(entry)) {
             if !has_glob_pattern(entry) {
                 resolved.push(resolve_join(&[root, entry]));
-            } else if let Ok(matches) = expand_package_glob(entry, root) {
-                resolved.extend(matches);
+            } else {
+                resolved.extend(expand_confined_package_glob(entry, root, &canonical_root));
             }
         }
-        self.collect_files_from_paths(&resolved, resource_type)
+        self.collect_files_from_paths(&resolved, resource_type, Some(&canonical_root))
     }
 
     /// `resolveLocalEntries(entries, type, target, metadata, baseDir)`。
@@ -925,7 +894,7 @@ impl DefaultPackageManager {
             .iter()
             .map(|entry| self.resolve_path_from_base(entry, base_dir))
             .collect();
-        let all_files = self.collect_files_from_paths(&resolved_plain, resource_type);
+        let all_files = self.collect_files_from_paths(&resolved_plain, resource_type, None);
         let enabled_paths = apply_patterns(&all_files, &patterns, base_dir);
         let target = accumulator.target_map(resource_type);
         for file in &all_files {
@@ -1143,25 +1112,32 @@ impl DefaultPackageManager {
     ///
     /// 不存在或 `metadata` 失败的路径静默跳过；返回顺序沿用输入顺序与目录内遍历顺序，
     /// 不去重，也不保证路径已规范化（调用方随后可能用 `add_resource` 的字符串键比较）。
-    pub(crate) fn collect_files_from_paths(
+    fn collect_files_from_paths(
         &self,
         paths: &[String],
         resource_type: ResourceType,
+        canonical_boundary: Option<&Path>,
     ) -> Vec<String> {
         let mut files = Vec::new();
+        let mut scan = DirectoryScan::new(canonical_boundary);
         for path in paths {
-            if !path_exists(path) {
+            let Some(real_path) = scan.canonical_path(Path::new(path)) else {
                 continue;
-            }
-            let Ok(stats) = std::fs::metadata(path) else {
+            };
+            let Ok(stats) = std::fs::metadata(real_path) else {
                 continue;
             };
             if stats.is_file() {
                 files.push(path.clone());
             } else if stats.is_dir() {
-                files.extend(collect_resource_files(path, resource_type));
+                files.extend(collect_resource_files(
+                    path,
+                    resource_type,
+                    canonical_boundary,
+                ));
             }
         }
+        scan.report_package_diagnostics();
         files
     }
 

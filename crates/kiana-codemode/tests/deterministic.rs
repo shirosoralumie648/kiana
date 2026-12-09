@@ -1004,7 +1004,13 @@ async fn rejects_rejection_properties_that_are_not_an_object_and_tools_sharing_a
             CodemodeRunOptions {
                 started_at: STARTED_AT,
                 seed: 1.0,
-                tools: Some(vec![declared("a-b"), declared("a_b")]),
+                tools: Some(vec![
+                    CodemodeDeclaredTool {
+                        js_name: Some("a_b".into()),
+                        ..declared("a")
+                    },
+                    declared("a_b"),
+                ]),
                 on_call: Some(Arc::new(|_call| {})),
                 ..Default::default()
             },
@@ -1041,6 +1047,34 @@ async fn uses_the_script_names_the_run_passes() {
         assert_eq!(
             value_of(&result),
             json!(["function", ["renamed", "my-tool"], ["renamed"]]),
+            "{backend:?}"
+        );
+        sandbox.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deterministic_runs_keep_exact_names_when_normalized_aliases_collide() {
+    for backend in BACKENDS {
+        let sandbox = create(backend, CodemodeSandboxBaseOptions::default()).await;
+        let recorded = start(
+            sandbox.base(),
+            r#"return [typeof tools["查找"], typeof tools["读取"], "__" in tools, ALL_TOOLS.map((tool) => tool.rawName)]"#,
+            StartOptions {
+                tools: Some(vec![
+                    CodemodeDeclaredTool {
+                        js_name: Some("__".into()),
+                        ..declared("查找")
+                    },
+                    declared("读取"),
+                ]),
+                ..Default::default()
+            },
+        );
+        let result = recorded.result().await;
+        assert_eq!(
+            value_of(&result),
+            json!(["function", "function", false, ["查找", "读取"]]),
             "{backend:?}"
         );
         sandbox.close().await;

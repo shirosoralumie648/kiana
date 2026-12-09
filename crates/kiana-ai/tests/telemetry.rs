@@ -32,6 +32,10 @@ use kiana_telemetry::{AttributeValue, SpanLink, TelemetryError};
 
 use models_support::{chat, wait_for};
 
+fn render_json(value: &impl serde::Serialize) -> String {
+    kiana_json::js_object::stringify(&serde_json::to_value(value).unwrap())
+}
+
 fn telemetry_model() -> Model {
     Model {
         id: "model".into(),
@@ -466,7 +470,7 @@ async fn observes_stream_without_changing_delivered_events_or_results() {
         events[3].1.get("tool"),
         Some(&AttributeValue::String("lookup".into()))
     );
-    let rendered = serde_json::to_string(&span).unwrap();
+    let rendered = render_json(&span);
     assert!(!rendered.contains("text-secret"));
     assert!(!rendered.contains("thinking-secret"));
     assert!(!rendered.contains("argument-secret"));
@@ -574,16 +578,8 @@ async fn reports_error_status_without_error_attributes_or_events() {
     );
     let span = &telemetry.get_spans()[1];
     assert_eq!(attribute_string(span, "stop").as_deref(), Some("error"));
-    assert!(
-        !serde_json::to_string(&span.attributes)
-            .unwrap()
-            .contains("error-secret")
-    );
-    assert!(
-        !serde_json::to_string(&span.events)
-            .unwrap()
-            .contains("error-secret")
-    );
+    assert!(!render_json(&span.attributes).contains("error-secret"));
+    assert!(!render_json(&span.events).contains("error-secret"));
 }
 
 #[tokio::test]
@@ -592,7 +588,7 @@ async fn reports_aborted_status_without_error_attributes_or_events() {
     assert_eq!(status, SpanStatus::Ok);
     let span = &telemetry.get_spans()[1];
     assert_eq!(attribute_string(span, "stop").as_deref(), Some("aborted"));
-    let rendered = serde_json::to_string(span).unwrap();
+    let rendered = render_json(span);
     assert!(!rendered.contains("error-secret"));
 }
 
@@ -648,14 +644,10 @@ async fn bounds_poll_error_messages_including_missing_messages() {
                 })
             }
         );
-        let rendered = serde_json::to_string(span).unwrap();
+        let rendered = render_json(span);
         assert!(!rendered.contains("discarded-tail"));
-        assert!(
-            !serde_json::to_string(&span.attributes)
-                .unwrap()
-                .contains("xxx")
-        );
-        assert!(!serde_json::to_string(&span.events).unwrap().contains("xxx"));
+        assert!(!render_json(&span.attributes).contains("xxx"));
+        assert!(!render_json(&span.events).contains("xxx"));
     }
 }
 
@@ -699,11 +691,7 @@ async fn includes_setup_failures_and_omits_native_reasoning_objects() {
             })
         }
     );
-    assert!(
-        !serde_json::to_string(&span.attributes)
-            .unwrap()
-            .contains("Unknown provider")
-    );
+    assert!(!render_json(&span.attributes).contains("Unknown provider"));
 }
 
 #[tokio::test]

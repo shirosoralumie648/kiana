@@ -44,6 +44,11 @@ use kiana_session_core::messages::convert_to_llm;
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
 
+/// Serializes test input without rounding integer fields or changing the value's key order.
+pub fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    serde_json::to_value(value).map(|value| kiana_json::stringify_native(&value))
+}
+
 /// 在 current_thread runtime + `LocalSet` 上运行测试体（扩展派发要求同线程）。
 pub async fn run<F: std::future::Future>(future: F) -> F::Output {
     let local = tokio::task::LocalSet::new();
@@ -467,9 +472,13 @@ pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
 /// `createHarness`。
 pub async fn create_harness(options: HarnessOptions) -> Harness {
     let engine = Rc::new(JsEngine::new().expect("js engine"));
-    engine::install(&engine).expect("engine prelude");
-    context::install(&engine).expect("context.js");
-    dispatch::install(Rc::clone(&engine)).expect("dispatch.js");
+    {
+        // Prelude evaluation shares CPU with the parallel test suite.
+        let _deadline = engine.deadline_guard(std::time::Duration::from_secs(2));
+        engine::install(&engine).expect("engine prelude");
+        context::install(&engine).expect("context.js");
+        dispatch::install(Rc::clone(&engine)).expect("dispatch.js");
+    }
     let temp_dir = options
         .temp_dir
         .unwrap_or_else(|| tempfile::tempdir().expect("temp dir"));
@@ -712,7 +721,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         // 夹具工具替代内建工具时，正常测试需要显式 Allow 才能执行；这不改变
         // 生产策略（override 仍是非内建），只是把测试夹具配置成“用户已允许”。
         session.add_permission_rules(fixture_tool_names.iter().map(|name| {
-            kiana_permissions::PermissionRule::tool(name, kiana_permissions::RuleDecision::Allow)
+            kiana_policy::PermissionRule::tool(name, kiana_policy::RuleDecision::Allow)
         }));
     }
 
@@ -1057,7 +1066,7 @@ use kiana_ext_api::ui::{
     HeaderFactory, NotifyKind, TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult,
     WidgetContent, WorkingIndicatorOptions,
 };
-use kiana_theme::theme::Theme;
+use kiana_tui::theme::theme::Theme;
 
 /// 可编排的 UI 上下文：`select`/`input` 按队列返回，其余方法空操作。
 ///
@@ -1079,8 +1088,9 @@ impl ScriptedUi {
             inputs: Mutex::new(inputs.into()),
             select_titles: Mutex::new(Vec::new()),
             select_options: Mutex::new(Vec::new()),
-            theme: kiana_theme::theme::get_theme_by_name("system")
-                .unwrap_or_else(|| kiana_theme::theme::get_theme_by_name("dark").expect("theme")),
+            theme: kiana_tui::theme::theme::get_theme_by_name("system").unwrap_or_else(|| {
+                kiana_tui::theme::theme::get_theme_by_name("dark").expect("theme")
+            }),
         })
     }
 

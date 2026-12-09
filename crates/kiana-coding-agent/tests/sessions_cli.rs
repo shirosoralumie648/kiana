@@ -11,6 +11,35 @@ use ops_support::{Workspace, code, json_output, session};
 const DATE: &str = "2026-01-01T00:00:00.000Z";
 
 #[test]
+fn sessions_list_uses_the_configured_directory_and_environment_override() {
+    let w = Workspace::new();
+    let configured = w.root().join("configured");
+    let env_dir = w.root().join("environment");
+    session(&configured.join("config.jsonl"), "configured", DATE, 1);
+    session(&env_dir.join("env.jsonl"), "environment", DATE, 1);
+    fs::write(
+        w.agent.join("settings.json"),
+        kiana_json::stringify(&serde_json::json!({"sessionDir": configured})),
+    )
+    .unwrap();
+    let args = ["sessions", "list", "--all", "--json"];
+    let from_config = json_output(&w.run(&args));
+    assert_eq!(
+        from_config[0]["path"],
+        configured.join("config.jsonl").to_str().unwrap()
+    );
+    let from_env = json_output(&ops_support::run(
+        w.command()
+            .env("KIANA_CODING_AGENT_SESSION_DIR", &env_dir)
+            .args(args),
+    ));
+    assert_eq!(
+        from_env[0]["path"],
+        env_dir.join("env.jsonl").to_str().unwrap()
+    );
+}
+
+#[test]
 fn sessions_list_json_is_stable() {
     let workspace = Workspace::new();
     let path = workspace.project_sessions().join("session.jsonl");

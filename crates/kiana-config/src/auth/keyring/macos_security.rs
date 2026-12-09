@@ -6,8 +6,11 @@ use async_trait::async_trait;
 
 use super::KeyringKey;
 use super::backend::{KeyringBackend, KeyringError, payload_from_stdout, run_command};
+use super::chunked::{self, EntryStore, encode_hex};
 
 const STDIN_LINE_LIMIT: usize = 4096 - 64;
+const ENTRY_LIMIT: usize = 1600;
+const SECURITY: &str = "/usr/bin/security";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MacOsSecurity;
@@ -33,44 +36,32 @@ fn delete_args(key: &KeyringKey) -> [&str; 5] {
     ]
 }
 
-fn add_invocation<'a>(key: &'a KeyringKey, hex: &'a str) -> (Vec<&'a str>, Option<String>) {
+fn add_input(key: &KeyringKey, hex: &str) -> Result<String, KeyringError> {
     let account = key.account();
     let service = key.service();
+    if [account, service].into_iter().any(|value| {
+        value.is_empty()
+            || value.chars().any(|ch| {
+                ch.is_whitespace() || ch.is_control() || matches!(ch, '(' | ')' | '"' | '\'' | '\\')
+            })
+    }) {
+        return Err(KeyringError::BackendError(
+            "Invalid keychain item name".into(),
+        ));
+    }
     let command =
         format!("add-generic-password -U -a \"{account}\" -s \"{service}\" -X \"{hex}\"\n");
-    if command.len() <= STDIN_LINE_LIMIT {
-        (vec!["-i"], Some(command))
-    } else {
-        // 交互模式会截断长行，D2 的超长回退只向 argv 传十六进制。
-        (
-            vec![
-                "add-generic-password",
-                "-U",
-                "-a",
-                account,
-                "-s",
-                service,
-                "-X",
-                hex,
-            ],
-            None,
-        )
+    if command.len() > STDIN_LINE_LIMIT {
+        return Err(KeyringError::BackendError(
+            "keychain input exceeds interactive line limit".into(),
+        ));
     }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"0123456789abcdef";
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        result.push(DIGITS[usize::from(byte >> 4)] as char);
-        result.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    result
+    Ok(command)
 }
 
 fn decode_stdout(payload: &str) -> Result<String, KeyringError> {
     let payload = payload.trim();
-    if payload.starts_with('{') {
+    if payload.starts_with('{') || chunked::is_encoded_entry(payload) {
         return Ok(payload.to_owned());
     }
 
@@ -124,7 +115,24 @@ impl KeyringBackend for MacOsSecurity {
     }
 
     async fn get(&self, key: &KeyringKey) -> Result<Option<String>, KeyringError> {
-        let output = run_command(self.name(), &find_args(key), None).await?;
+        chunked::read_payload(self, key).await
+    }
+
+    async fn set(&self, key: &KeyringKey, payload: &str) -> Result<(), KeyringError> {
+        chunked::write_payload(self, key, payload).await
+    }
+
+    async fn delete(&self, key: &KeyringKey) -> Result<(), KeyringError> {
+        chunked::delete_payload(self, key).await
+    }
+}
+
+#[async_trait]
+impl EntryStore for MacOsSecurity {
+    const ENTRY_LIMIT: usize = ENTRY_LIMIT;
+
+    async fn read_entry(&self, key: &KeyringKey) -> Result<Option<String>, KeyringError> {
+        let output = run_command(SECURITY, &find_args(key), None).await?;
         if output.status.success() {
             Ok(Some(decode_stdout(&payload_from_stdout(output)?)?))
         } else if missing(&output) {
@@ -134,19 +142,22 @@ impl KeyringBackend for MacOsSecurity {
         }
     }
 
-    async fn set(&self, key: &KeyringKey, payload: &str) -> Result<(), KeyringError> {
-        let hex = encode_hex(payload.as_bytes());
-        let (args, input) = add_invocation(key, &hex);
-        let output = run_command(self.name(), &args, input.as_deref()).await?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(failure(&output))
+    async fn write_entry(&self, key: &KeyringKey, value: &str) -> Result<(), KeyringError> {
+        let hex = encode_hex(value.as_bytes());
+        let input = add_input(key, &hex)?;
+        let output = run_command(SECURITY, &["-i"], Some(&input)).await?;
+        if !output.status.success() {
+            return Err(failure(&output));
         }
+        // An interactive command must be confirmed before publishing the manifest.
+        if self.read_entry(key).await?.as_deref() != Some(value) {
+            return Err(KeyringError::VerifyFailed);
+        }
+        Ok(())
     }
 
-    async fn delete(&self, key: &KeyringKey) -> Result<(), KeyringError> {
-        let output = run_command(self.name(), &delete_args(key), None).await?;
+    async fn delete_entry(&self, key: &KeyringKey) -> Result<(), KeyringError> {
+        let output = run_command(SECURITY, &delete_args(key), None).await?;
         if output.status.success() || missing(&output) {
             Ok(())
         } else {
@@ -184,34 +195,24 @@ mod tests {
             ]
         );
 
-        let (args, input) = add_invocation(&key, "7b7d");
-        assert_eq!(args, ["-i"]);
-        let input = input.unwrap();
+        let input = add_input(&key, "7b7d").unwrap();
         assert_eq!(
             input,
             "add-generic-password -U -a \"tester\" -s \"Kiana-credentials-abcd1234\" -X \"7b7d\"\n"
         );
 
         let hex = "ab".repeat((STDIN_LINE_LIMIT - input.len() + 4) / 2);
-        let (args, command) = add_invocation(&key, &hex);
-        assert_eq!(args, ["-i"]);
-        assert_eq!(command.unwrap().len(), STDIN_LINE_LIMIT);
-        let hex = hex + "ab";
-        let (args, input) = add_invocation(&key, &hex);
-        assert_eq!(
-            args,
-            [
-                "add-generic-password",
-                "-U",
-                "-a",
-                "tester",
-                "-s",
-                key.service(),
-                "-X",
-                &hex
-            ]
-        );
-        assert!(input.is_none());
+        assert_eq!(add_input(&key, &hex).unwrap().len(), STDIN_LINE_LIMIT);
+        assert!(add_input(&key, &(hex + "ab")).is_err());
+
+        let account = "a".repeat(255);
+        let chunk_key = KeyringKey::new("Kiana-credentials-abcd1234-v1-0-4095", account);
+        let chunk = "ab".repeat(ENTRY_LIMIT);
+        assert!(add_input(&chunk_key, &chunk).is_ok());
+        for invalid in ["name with space", "name\"quoted", "first\nlast", "name\\"] {
+            assert!(add_input(&KeyringKey::new(key.service(), invalid), "7b7d").is_err());
+            assert!(add_input(&KeyringKey::new(invalid, key.account()), "7b7d").is_err());
+        }
     }
 
     #[test]
@@ -222,6 +223,9 @@ mod tests {
             decode_stdout("7B2278223A22e5af86227d\n").unwrap(),
             r#"{"x":"密"}"#
         );
+        let chunk = "kiana-chunk-v1: abc  .";
+        assert_eq!(decode_stdout(&format!("{chunk}\n")).unwrap(), chunk);
+        assert_eq!(decode_stdout(&encode_hex(chunk.as_bytes())).unwrap(), chunk);
         for invalid in ["", "7b7", "xx", "ff"] {
             assert!(decode_stdout(invalid).is_err());
         }

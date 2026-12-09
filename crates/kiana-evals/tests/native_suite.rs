@@ -236,7 +236,7 @@ async fn running_record_is_not_treated_as_complete() {
     fake_results.recompute_summary();
     std::fs::write(
         &results_path,
-        serde_json::to_string_pretty(&fake_results).unwrap(),
+        kiana_evals::native::results_json(&fake_results).unwrap(),
     )
     .unwrap();
 

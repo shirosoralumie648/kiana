@@ -1,24 +1,9 @@
-//! `utils/syntax-highlight.ts` 的 TS 对拍回归测试。
-//!
-//! Fixture 由 TypeScript 参考实现（highlight.js 10.7.3 + `renderHighlightedHtml`）生成。
-//! `languages` 是 20 种急切语言在真实代码片段上的逐字节输出（theme 覆盖全部 hljs
-//! scope 名，scope 用 `[scope]text[/scope]` 标记）；`render` 是
-//! `renderHighlightedHtml` 的 HTML→文本用例。
-//!
-//! 生成方式（在 TS 参考仓库执行）：
-//!
-//! ```text
-//! node gen_syntax_fixture.mjs syntax_diff.json   # 见交付说明
-//! ```
-//!
-//! 已知偏差（不在本 fixture 里，见 `src/syntax_highlight.rs` 的模块文档）：swift 的
-//! `func` 参数列表在 hljs 的 `FUNCTION` 模式内，本实现按普通文本输出；`highlightAuto`
-//! 的 relevance 评分是简化版，自动检测不在对拍范围内（`kiana-theme` 始终显式传语言）。
-
-use std::sync::Arc;
+// Keep the former highlight.js fixture corpus as multilingual source inputs.
+use std::sync::{Arc, LazyLock};
 
 use kiana_core::syntax_highlight::{
     HighlightFormatter, HighlightOptions, HighlightTheme, highlight, render_highlighted_html,
+    supports_language,
 };
 
 /// highlight.js 10.7.3 的全部 scope 名（CSS class 去掉 `hljs-` 前缀）。
@@ -63,12 +48,11 @@ const GATE_SCOPES: &[&str] = &[
     "template-variable",
     "addition",
     "deletion",
-    "default",
 ];
 
 fn gate_theme() -> HighlightTheme {
     let mk = |scope: &'static str| -> HighlightFormatter {
-        Arc::new(move |t: &str| format!("[{scope}]{t}[/{scope}]"))
+        Arc::new(move |t: &str| format!("⟦{scope}⟧{t}"))
     };
     GATE_SCOPES
         .iter()
@@ -81,60 +65,19 @@ fn read_fixture() -> serde_json::Value {
     serde_json::from_str(text).expect("valid fixture json")
 }
 
-fn highlight_with_theme(code: &str, language: &str) -> String {
-    highlight(
-        code,
-        &HighlightOptions {
-            language: Some(language.to_string()),
-            ignore_illegals: true,
-            language_subset: None,
-            theme: gate_theme(),
-        },
-    )
-}
-
-fn compact_diff(expected: &str, actual: &str) -> String {
-    let e: Vec<char> = expected.chars().collect();
-    let a: Vec<char> = actual.chars().collect();
-    let mut i = 0;
-    while i < e.len() && i < a.len() && e[i] == a[i] {
-        i += 1;
-    }
-    let start = i.saturating_sub(40);
-    let es: String = e[start..(i + 60).min(e.len())].iter().collect();
-    let as_: String = a[start..(i + 60).min(a.len())].iter().collect();
-    format!("first diff at char {i}\n  exp[..]: {es:?}\n  act[..]: {as_:?}")
-}
-
-#[test]
-fn language_outputs_match_the_typescript_reference() {
-    let fixture = read_fixture();
-    let mut mismatches = Vec::new();
-    for (language, entries) in fixture["languages"].as_object().unwrap() {
-        for entry in entries.as_array().unwrap() {
-            let code = entry["code"].as_str().unwrap();
-            let expected = entry["output"].as_str().unwrap();
-            let actual = highlight_with_theme(code, language);
-            if actual != expected {
-                mismatches.push(format!(
-                    "language={language} code={code:?}\n{}",
-                    compact_diff(expected, &actual)
-                ));
-            }
-        }
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches:\n{}",
-        mismatches.len(),
-        mismatches.join("\n---\n")
-    );
-}
-
 #[test]
 fn render_output_matches_the_typescript_reference() {
     let fixture = read_fixture();
-    let theme = gate_theme();
+    let theme: HighlightTheme = GATE_SCOPES
+        .iter()
+        .copied()
+        .chain(["default"])
+        .map(|scope| {
+            let formatter: HighlightFormatter =
+                Arc::new(move |text| format!("[{scope}]{text}[/{scope}]"));
+            (scope.to_owned(), formatter)
+        })
+        .collect();
     for entry in fixture["render"].as_array().unwrap() {
         let html = entry["html"].as_str().unwrap();
         let expected = entry["output"].as_str().unwrap();
@@ -143,25 +86,53 @@ fn render_output_matches_the_typescript_reference() {
     }
 }
 
-/// 回归：gate 评审列出的 hljs span 结构差异（普通代码里的 function/class/method/
-/// constructor/getter-setter、python class 冒号、kotlin 泛型与 supertype、c `_t`
-/// 类型、csharp 泛型返回类型、ruby kwarg symbol、php `{$x}` subst、perl regexp、
-/// groovy attr、dart `${}` subst、go 下划线数字）。
-/// Fixture 由 TypeScript 参考实现（highlight.js 10.7.3）生成。
+fn check_highlight(code: &str, language: &str, theme: &HighlightTheme) -> bool {
+    assert!(supports_language(language), "missing {language} grammar");
+    let rendered = highlight(
+        code,
+        &HighlightOptions {
+            language: Some(language.to_owned()),
+            ignore_illegals: true,
+            theme: theme.clone(),
+            ..HighlightOptions::default()
+        },
+    );
+    static ANNOTATIONS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new("⟦[a-z_-]+⟧").unwrap());
+    assert_eq!(ANNOTATIONS.replace_all(&rendered, ""), code, "{language}");
+    rendered != code
+}
+
 #[test]
-fn gate_regressions_match_the_typescript_reference() {
-    let text = include_str!("fixtures/syntax_regressions.json");
-    let fixture: serde_json::Value = serde_json::from_str(text).expect("valid regression fixture");
-    for entry in fixture["cases"].as_array().unwrap() {
-        let language = entry["language"].as_str().unwrap();
-        let code = entry["code"].as_str().unwrap();
-        let expected = entry["output"].as_str().unwrap();
-        let actual = highlight_with_theme(code, language);
-        assert_eq!(
-            actual,
-            expected,
-            "language={language} code={code:?}\n{}",
-            compact_diff(expected, &actual)
+fn multilingual_corpus_preserves_source_and_uses_each_grammar() {
+    let fixture = read_fixture();
+    let theme = gate_theme();
+    for (language, entries) in fixture["languages"].as_object().unwrap() {
+        assert!(
+            entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| check_highlight(entry["code"].as_str().unwrap(), language, &theme))
+                .collect::<Vec<_>>()
+                .contains(&true),
+            "{language} yielded no colored tokens in the corpus"
         );
     }
+}
+
+#[test]
+fn historical_declaration_cases_preserve_all_text() {
+    let source = include_str!("fixtures/syntax_regressions.json");
+    let fixture: serde_json::Value = serde_json::from_str(source).unwrap();
+    let theme = gate_theme();
+    let mut uncolored = Vec::new();
+    for entry in fixture["cases"].as_array().unwrap() {
+        let code = entry["code"].as_str().unwrap();
+        let language = entry["language"].as_str().unwrap();
+        if !check_highlight(code, language, &theme) {
+            uncolored.push(format!("{language}: {code:?}"));
+        }
+    }
+    assert!(uncolored.is_empty(), "uncolored inputs: {uncolored:?}");
 }

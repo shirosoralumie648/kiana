@@ -110,6 +110,41 @@ fn duplicate_settle_is_ignored() {
 }
 
 #[test]
+fn completion_continuations_have_handler_budgets() {
+    let harness = Harness::new();
+    install_echo(&harness.engine);
+    harness.eval::<()>(
+        r#"
+        globalThis.finished = [];
+        for (const value of [1, 2]) {
+            __kiana.promise("echo", value).then(() => {
+                const until = Date.now() + 175;
+                while (Date.now() < until) {}
+                finished.push(value);
+            });
+        }
+        "#,
+    );
+    assert_eq!(harness.engine.try_drain_completions(), 2);
+    assert_eq!(harness.eval::<String>("JSON.stringify(finished)"), "[1,2]");
+    assert!(!harness.engine.has_deadline());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn waiting_for_completions_does_not_reserve_the_receiver() {
+    let harness = Harness::new();
+    let mut pump = std::pin::pin!(harness.engine.pump_completions());
+    assert!(futures::poll!(&mut pump).is_pending());
+
+    install_echo(&harness.engine);
+    harness.eval::<()>(
+        "globalThis.result = 0; __kiana.promise('echo', 7).then(value => { result = value; });",
+    );
+    assert_eq!(harness.engine.try_drain_completions(), 1);
+    assert_eq!(harness.eval::<i32>("result"), 7);
+}
+
+#[test]
 fn completions_apply_in_queue_order() {
     let harness = Harness::new();
     harness

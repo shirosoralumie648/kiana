@@ -1021,7 +1021,7 @@
     }
    },
    "expected": {
-    "error": "Cannot read properties of undefined (reading 'openai_lark')"
+    "error": "variants is missing. Add a variants object with the grammar for your provider"
    }
   },
   "nullVariants": {
@@ -1046,7 +1046,7 @@
     }
    },
    "expected": {
-    "error": "Cannot read properties of null (reading 'openai_lark')"
+    "error": "variants is null. Set variants to an object with the grammar for your provider"
    }
   }
  },

@@ -145,7 +145,7 @@ pub fn collect_extension_package_warnings(
         if manifest.is_null() {
             return Err(ManifestParseError {
                 path: package_json_path,
-                message: "Cannot read properties of null (reading 'dependencies')".to_string(),
+                message: include_str!("../compat/null_manifest_dependencies.txt").into(),
             });
         }
         // `typeof dependencies === "object" && dependencies !== null && !Array.isArray(...)`：
@@ -340,56 +340,15 @@ fn split_colon_two(value: &str) -> (&str, Option<&str>) {
 }
 
 #[cfg(test)]
+mod test_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::package::PackageInstallFailure;
-    use kiana_core::source_info::{
-        SourceOrigin, SourceScope, SyntheticSourceInfoOptions, create_synthetic_source_info,
-    };
-    use kiana_ext_api::types::{Extension, ExtensionFlag, RegisteredCommand};
+    use kiana_core::source_info::{SourceOrigin, SourceScope};
 
-    fn extension(path: &str, replaceable: bool, commands: &[&str], flags: &[&str]) -> Extension {
-        let source_info = create_synthetic_source_info(
-            path,
-            SyntheticSourceInfoOptions {
-                source: "test".to_string(),
-                ..Default::default()
-            },
-        );
-        let mut command_map = IndexMap::new();
-        for name in commands {
-            command_map.insert(
-                (*name).to_string(),
-                RegisteredCommand {
-                    name: (*name).to_string(),
-                    source_info: source_info.clone(),
-                    description: Some(format!("{name} description")),
-                    get_argument_completions: None,
-                    handler: std::sync::Arc::new(|_, _| Box::pin(async {})),
-                },
-            );
-        }
-        let mut flag_map = IndexMap::new();
-        for name in flags {
-            flag_map.insert((*name).to_string(), ExtensionFlag::default());
-        }
-        Extension {
-            path: path.to_string(),
-            resolved_path: path.to_string(),
-            hidden: None,
-            replaceable: Some(replaceable),
-            source_info,
-            handlers: IndexMap::new(),
-            tools: IndexMap::new(),
-            message_renderers: IndexMap::new(),
-            tool_renderers: None,
-            markdown_transformer: None,
-            entry_renderers: None,
-            commands: command_map,
-            flags: flag_map,
-            shortcuts: IndexMap::new(),
-        }
-    }
+    use super::test_fixture::extension;
 
     #[test]
     fn host_provided_packages_are_the_ten_verbatim_names() {

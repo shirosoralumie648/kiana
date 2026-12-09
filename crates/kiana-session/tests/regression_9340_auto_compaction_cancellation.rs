@@ -193,7 +193,8 @@ async fn run_failure_with_message(message: &str) {
                 assert!(
                     error_message
                         .as_deref()
-                        .is_some_and(|text| text.contains(message)),
+                        .is_some_and(|text| text.starts_with("Auto-compaction failed:")
+                            && text.contains("The request to the summary model failed.")),
                     "unexpected error: {error_message:?}"
                 );
             }

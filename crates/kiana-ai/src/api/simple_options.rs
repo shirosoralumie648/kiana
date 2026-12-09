@@ -27,10 +27,8 @@
 //!   `thinking_budgets` 也不在 [`StreamOptions`] 中，适配器必须自己读取原始选项。
 //! - 上下文窗口缺省或为 0 时不做钳制，结果至少为 1；窗口有效时钳制只压上界，调用方
 //!   显式传入的 0 会保留为 0（见 [`clamp_max_tokens_to_context`] 的边界说明）。
-//! - 预算函数用 `expect` 编码「默认预算覆盖 minimal/low/medium/high 四档」这一不变量；
-//!   只有 [`DEFAULT_THINKING_BUDGETS`] 被改成缺档位时才会 panic。
 
-use crate::models::clamp_thinking_level;
+use crate::models::{ModelThinkingBudgets, clamp_thinking_level};
 use crate::types::{
     Model, ModelThinkingLevel, SamplingParams, SimpleStreamOptions, StreamOptions, ThinkingBudgets,
     ThinkingLevel, TranscriptContext,
@@ -79,25 +77,13 @@ pub fn clamp_max_tokens_to_context(
     max_tokens.min(floored)
 }
 
-/// `ThinkingLevel`（不含 off）→ `ModelThinkingLevel`。
-fn to_model_thinking_level(level: ThinkingLevel) -> ModelThinkingLevel {
-    match level {
-        ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
-        ThinkingLevel::Low => ModelThinkingLevel::Low,
-        ThinkingLevel::Medium => ModelThinkingLevel::Medium,
-        ThinkingLevel::High => ModelThinkingLevel::High,
-        ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
-        ThinkingLevel::Max => ModelThinkingLevel::Max,
-    }
-}
-
 /// `resolveSamplingParams(model, thinkingLevel, requestParams?)`。
 ///
 /// 覆盖顺序：模型默认 < 思考级别 < 请求；三者都未设置时返回 `None`（调用方不得写字段）。
 ///
 /// # 合并细节
-/// 先对 `thinking_level` 调用 [`crate::models::clamp_thinking_level`]：模型不支持的档位按
-/// 「先向更高、再向更低」的规则就近映射。`Off` 是否有专属参数表取决于模型的
+/// 先对 `thinking_level` 调用 [`crate::models::clamp_thinking_level`]，选择当前或更低档位。
+/// `Off` 是否有专属参数表取决于模型的
 /// `sampling_params_by_thinking_level`；没有该键时只得到模型默认值。
 /// 合并是键级的，后来的来源覆盖同名键的值，但键的位置保持第一次出现的位置——这与 JS
 /// 对象展开（`{...a, ...b}`）的可观察结果一致。
@@ -171,7 +157,7 @@ pub fn build_base_options(
     let base = options.map(|options| &options.base);
     let thinking_level = options
         .and_then(|options| options.reasoning)
-        .map(to_model_thinking_level)
+        .map(ModelThinkingLevel::from)
         .unwrap_or(ModelThinkingLevel::Off);
     let sampling_params = resolve_sampling_params(
         model,
@@ -179,10 +165,7 @@ pub fn build_base_options(
         options.and_then(|options| options.base.sampling_params.as_ref()),
     );
     // TS: `clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens)`。
-    // 两者都缺省时 TS 把 `undefined` 传进去，钳制结果与 `Math.min` 都是 `NaN`
-    // （`JSON.stringify(NaN)` 是 `null`）。冻结的 [`StreamOptions::max_tokens`] 是
-    // `Option<u64>`，无法表示 `NaN`：`None` 是唯一会序列化成 `null` 的表示，也保留
-    // “调用方没有给出数值上限”的语义（不能用 0 —— 那是一个有效的上限值）。
+    // 两者都缺省时 TS 的结果是 NaN，序列化为 null。Rust 用 None 保留未指定上限的语义。
     let max_tokens = options
         .and_then(|options| options.base.max_tokens)
         .or(model.max_tokens)
@@ -215,6 +198,7 @@ pub fn build_base_options(
         on_response: base.and_then(|base| base.on_response.clone()),
         on_provider_stream_event: base.and_then(|base| base.on_provider_stream_event.clone()),
         fetch: base.and_then(|base| base.fetch.clone()),
+        upstream_gateway: base.and_then(|base| base.upstream_gateway.clone()),
         telemetry: base.and_then(|base| base.telemetry.clone()),
     }
 }
@@ -229,67 +213,61 @@ pub fn build_base_options(
 /// TS: `src/api/simple-options.ts#MIN_ANSWER_TOKENS`
 pub const MIN_ANSWER_TOKENS: u64 = 1024;
 
-/// `DEFAULT_THINKING_BUDGETS`。
-///
-/// 每个思考档位的默认预算（token），只有 minimal/low/medium/high 四档。`xhigh`/`max`
-/// 经 [`clamp_reasoning`] 归一到 `high`，因此没有独立默认值；调用方传入的自定义
-/// [`ThinkingBudgets`] 按档位覆盖这里的值，未覆盖的档位回落到本常量。
-///
-/// TS: `src/api/simple-options.ts#DEFAULT_THINKING_BUDGETS`
-pub const DEFAULT_THINKING_BUDGETS: ThinkingBudgets = ThinkingBudgets {
-    minimal: Some(1024),
-    low: Some(2048),
-    medium: Some(8192),
-    high: Some(16384),
+/// Default token budgets for all six reasoning levels.
+pub const DEFAULT_THINKING_BUDGETS: ModelThinkingBudgets = ModelThinkingBudgets {
+    minimal: Some(1_024),
+    low: Some(2_048),
+    medium: Some(8_192),
+    high: Some(16_384),
+    xhigh: Some(32_768),
+    max: Some(65_536),
 };
 
-/// `clampReasoning(effort)`：`xhigh` / `max` 归一到 `high`。
-///
-/// 这是 TS 参考实现的既定归一规则：[`DEFAULT_THINKING_BUDGETS`] 只定义四档，`xhigh` 与
-/// `max` 复用 `high` 的预算。除这两档外原样返回，`None` 仍是 `None`（不会凭空产生档位）。
-///
-/// TS: `src/api/simple-options.ts#clampReasoning`
+/// Preserves effort for callers of the legacy model-independent helper.
+/// Use [`clamp_thinking_level`] to resolve capabilities for a particular model.
 pub fn clamp_reasoning(effort: Option<ThinkingLevel>) -> Option<ThinkingLevel> {
-    match effort {
-        Some(ThinkingLevel::Xhigh) | Some(ThinkingLevel::Max) => Some(ThinkingLevel::High),
-        other => other,
-    }
+    effort
 }
 
-/// `thinkingBudgetForLevel(reasoningLevel, customBudgets?)`。
-///
-/// `customBudgets` 里未设置的档位回落到 [`DEFAULT_THINKING_BUDGETS`]（TS 的
-/// `{...DEFAULT_THINKING_BUDGETS, ...customBudgets}`）。
-///
-/// # 不变量与 panic
-/// 返回 `custom[档位] ?? default[档位]`。两处 `expect` 把「默认表必须覆盖全部档位」和
-/// 「输入一定是已定义的 `ThinkingLevel`」显式化：`ThinkingLevel` 没有 `Off` 变体，所以
-/// 不存在「无预算」分支；`DEFAULT_THINKING_BUDGETS` 四档都是 `Some`，正常运行不会 panic，
-/// 只有把该常量改成缺档位才会触发。
-///
-/// TS: `src/api/simple-options.ts#thinkingBudgetForLevel`
+/// Returns the request override or default budget for the selected level.
 pub fn thinking_budget_for_level(
     reasoning_level: ThinkingLevel,
     custom_budgets: Option<&ThinkingBudgets>,
 ) -> u64 {
-    let level = clamp_reasoning(Some(reasoning_level))
-        .expect("clamp_reasoning keeps a defined thinking level defined");
-    let custom = custom_budgets.cloned().unwrap_or_default();
-    let pick = |custom: Option<u64>, default: Option<u64>| {
-        custom
-            .or(default)
-            .expect("default thinking budgets define every level")
-    };
+    request_thinking_budget(reasoning_level, custom_budgets)
+        .unwrap_or_else(|| default_thinking_budget(reasoning_level))
+}
+
+/// Returns the tier's request override, model override, or default, in that order.
+pub fn thinking_budget_for_model_level(
+    model: &Model,
+    reasoning_level: ThinkingLevel,
+    custom_budgets: Option<&ThinkingBudgets>,
+) -> u64 {
+    request_thinking_budget(reasoning_level, custom_budgets)
+        .or_else(|| model.thinking_budgets()?.for_level(reasoning_level))
+        .unwrap_or_else(|| default_thinking_budget(reasoning_level))
+}
+
+fn request_thinking_budget(
+    level: ThinkingLevel,
+    custom_budgets: Option<&ThinkingBudgets>,
+) -> Option<u64> {
+    let budgets = custom_budgets?;
     match level {
-        ThinkingLevel::Minimal => pick(custom.minimal, DEFAULT_THINKING_BUDGETS.minimal),
-        ThinkingLevel::Low => pick(custom.low, DEFAULT_THINKING_BUDGETS.low),
-        ThinkingLevel::Medium => pick(custom.medium, DEFAULT_THINKING_BUDGETS.medium),
-        ThinkingLevel::High => pick(custom.high, DEFAULT_THINKING_BUDGETS.high),
-        // `clamp_reasoning` 已把 xhigh / max 归一为 high。
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => {
-            pick(custom.high, DEFAULT_THINKING_BUDGETS.high)
-        }
+        ThinkingLevel::Minimal => budgets.minimal,
+        ThinkingLevel::Low => budgets.low,
+        ThinkingLevel::Medium => budgets.medium,
+        ThinkingLevel::High => budgets.high,
+        ThinkingLevel::Xhigh => budgets.xhigh,
+        ThinkingLevel::Max => budgets.max,
     }
+}
+
+fn default_thinking_budget(level: ThinkingLevel) -> u64 {
+    DEFAULT_THINKING_BUDGETS
+        .for_level(level)
+        .expect("default thinking budgets define every level")
 }
 
 /// `clampThinkingBudgetToAnswerRoom(thinkingBudget, ceiling)`。
@@ -325,8 +303,7 @@ pub struct AdjustMaxTokensForThinking {
 /// `base_max_tokens == None` 表示调用方未设上限：使用模型上限，不再额外加预算。
 ///
 /// # 计算步骤
-/// 1. `thinking_budget = thinking_budget_for_level(level, custom)`（`xhigh`/`max` 在内部
-///    归一为 `high`）；
+/// 1. `thinking_budget = thinking_budget_for_level(level, custom)`；
 /// 2. `base_max_tokens` 为 `None` 时 `max_tokens = model_max_tokens`；否则
 ///    `max_tokens = min(base + budget, model_max_tokens)`（饱和加法，避免 `u64` 溢出）；
 /// 3. 若 `max_tokens <= thinking_budget`（预算会吃掉全部输出），把预算夹到
@@ -349,7 +326,19 @@ pub fn adjust_max_tokens_for_thinking(
     reasoning_level: ThinkingLevel,
     custom_budgets: Option<&ThinkingBudgets>,
 ) -> AdjustMaxTokensForThinking {
-    let mut thinking_budget = thinking_budget_for_level(reasoning_level, custom_budgets);
+    adjust_max_tokens_for_thinking_budget(
+        base_max_tokens,
+        model_max_tokens,
+        thinking_budget_for_level(reasoning_level, custom_budgets),
+    )
+}
+
+/// Fits a previously resolved thinking budget within a shared output ceiling.
+pub fn adjust_max_tokens_for_thinking_budget(
+    base_max_tokens: Option<u64>,
+    model_max_tokens: u64,
+    mut thinking_budget: u64,
+) -> AdjustMaxTokensForThinking {
     let max_tokens = match base_max_tokens {
         None => model_max_tokens,
         Some(base) => base.saturating_add(thinking_budget).min(model_max_tokens),
@@ -464,42 +453,41 @@ mod tests {
     }
 
     #[test]
-    fn clamp_reasoning_maps_xhigh_and_max_to_high() {
-        assert_eq!(
-            clamp_reasoning(Some(ThinkingLevel::Xhigh)),
-            Some(ThinkingLevel::High)
-        );
-        assert_eq!(
-            clamp_reasoning(Some(ThinkingLevel::Max)),
-            Some(ThinkingLevel::High)
-        );
-        assert_eq!(
-            clamp_reasoning(Some(ThinkingLevel::Low)),
-            Some(ThinkingLevel::Low)
-        );
-        assert_eq!(clamp_reasoning(None), None);
-    }
-
-    #[test]
-    fn thinking_budget_uses_defaults_and_overrides() {
-        assert_eq!(
-            thinking_budget_for_level(ThinkingLevel::Minimal, None),
-            1024
-        );
-        assert_eq!(thinking_budget_for_level(ThinkingLevel::High, None), 16384);
-        assert_eq!(thinking_budget_for_level(ThinkingLevel::Max, None), 16384);
-        let custom = ThinkingBudgets {
-            low: Some(7),
+    fn thinking_budgets_use_request_then_model_then_independent_defaults() {
+        let mut model = model(None, None);
+        model.compat = Some(serde_json::json!({
+            "thinkingBudgets": { "high": 17_000, "xhigh": 41_000, "max": 80_000 }
+        }));
+        let request = ThinkingBudgets {
+            high: Some(20_000),
             ..ThinkingBudgets::default()
         };
-        assert_eq!(
-            thinking_budget_for_level(ThinkingLevel::Low, Some(&custom)),
-            7
-        );
-        assert_eq!(
-            thinking_budget_for_level(ThinkingLevel::Minimal, Some(&custom)),
-            1024
-        );
+        for (level, budget) in [
+            (ThinkingLevel::Minimal, 1_024),
+            (ThinkingLevel::Low, 2_048),
+            (ThinkingLevel::Medium, 8_192),
+            (ThinkingLevel::High, 20_000),
+            (ThinkingLevel::Xhigh, 41_000),
+            (ThinkingLevel::Max, 80_000),
+        ] {
+            assert_eq!(
+                thinking_budget_for_model_level(&model, level, Some(&request)),
+                budget
+            );
+        }
+
+        let request = ThinkingBudgets {
+            xhigh: Some(24_000),
+            max: Some(0),
+            ..ThinkingBudgets::default()
+        };
+        for (level, budget) in [(ThinkingLevel::Xhigh, 24_000), (ThinkingLevel::Max, 0)] {
+            assert_eq!(thinking_budget_for_level(level, Some(&request)), budget);
+            assert_eq!(
+                thinking_budget_for_model_level(&model, level, Some(&request)),
+                budget
+            );
+        }
     }
 
     #[test]
@@ -533,7 +521,7 @@ mod tests {
 
 #[cfg(test)]
 mod fixtures {
-    //! 与 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）逐字段对照的黄金测试。
+    //! Shared option fixtures, including Kiana's independent thinking budgets.
 
     use super::*;
     use crate::types::{
@@ -774,7 +762,7 @@ mod fixtures {
     }
 
     #[test]
-    fn thinking_budgets_match_typescript_reference() {
+    fn thinking_budgets_match_fixtures() {
         let fixture = fixture();
         for case in fixture["budgets"].as_array().unwrap() {
             let level = text_level(&case["level"]);

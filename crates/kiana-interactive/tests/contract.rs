@@ -4,14 +4,17 @@ use kiana_session_core::work_protocol::commands::WorkCommand;
 use review::contract::{CONTRACT_COMMANDS, ContractView};
 
 #[test]
-fn unconnected_entries_have_phase_and_doc() {
+fn unconnected_entries_have_phase_and_help() {
     assert_eq!(
         CONTRACT_COMMANDS.each_ref().map(|entry| entry.name),
         ["clarify", "approve", "change"]
     );
     for command in CONTRACT_COMMANDS {
         assert_eq!(command.phase, "S4");
-        assert_eq!(command.doc_url, "WP21 §6.8");
+        assert_eq!(
+            command.doc_url,
+            "docs/guide/interactive-mode.md#work-工作台"
+        );
         assert!(
             ContractView
                 .describe(command.name)

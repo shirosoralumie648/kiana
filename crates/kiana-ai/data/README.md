@@ -16,9 +16,9 @@ which writes `packages/ai/src/providers/data/`. That directory is `.gitignore`d 
 TypeScript repo, so the files are **vendored here** instead of being regenerated during
 the Rust build (decision §8 第 5 条 in `ARCHITECTURE.md`).
 
-Contents (43 files, 1.1 MiB):
+Contents (41 files, 1.0 MiB):
 
-- `<provider>.json` — 42 provider catalogs, one per builtin provider.
+- `<provider>.json` — 40 provider catalogs, one per builtin provider.
 - `.manifest.json` — `schemaVersion: 6`, `generatedAt`, `structureHash`, and a
   sha256 per data file. Every hash was verified against the copied bytes when the
   directory was vendored.
@@ -46,7 +46,7 @@ must stay byte-identical to what the TypeScript generator emits (see
 
 ## Provider order
 
-`spec/ai-core.md` §2.3.1 fixes the 42-provider order used for `builtinProviders()` and
+`spec/ai-core.md` §2.3.1 fixes the 40-provider order used for `builtinProviders()` and
 the CLI `list` output. `.manifest.json`'s `files` key order is **not** that order: the
 generator writes it with `sortedRecord()` (code-unit order), so e.g. `google-vertex.json`
 sorts before `google.json` and `minimax-cn.json` before `minimax.json`. `build.rs` /

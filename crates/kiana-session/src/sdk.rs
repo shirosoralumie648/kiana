@@ -44,7 +44,7 @@
 //!
 //! - 扩展运行时是 `!Send` 的：所有从 `Send` 上下文回调扩展的钩子（on_payload /
 //!   on_response / on_provider_stream_event / transform_context / transform_headers /
-//!   cache warming decide）都必须经 `run_on_session_thread*` 派发。没有派发表或
+//!   cache warming decide）都经绑定的会话线程桥派发。没有派发表或
 //!   handler 出错时：on_payload 返回 `None`，事件类钩子静默丢弃，transform 类回退到
 //!   原始输入（各闭包处有对应注释）。
 //! - CacheWarmer 需要回调 `AgentSession`，而 `AgentSession` 又持有 warmer，直接持有
@@ -73,8 +73,8 @@ use kiana_agent_core::types::{AgentMessage, StreamFn};
 use kiana_ai::api::fast_mode::model_supports_fast_mode;
 use kiana_ai::models::thinking::clamp_thinking_level;
 use kiana_ai::types::{
-    Message, Model, ModelThinkingLevel, ProviderHeaders, SimpleStreamOptions, TextContent,
-    TextKind, ThinkingBudgets, Transport, UserContent, UserContentBlock,
+    Message, Model, ModelThinkingLevel, SimpleStreamOptions, TextContent, TextKind,
+    ThinkingBudgets, Transport, UserContent, UserContentBlock,
 };
 use kiana_config::auth_guidance::format_no_models_available_message;
 use kiana_config::cache::warmer::{
@@ -95,10 +95,6 @@ use kiana_config::settings::{
 };
 use kiana_core::mcp_servers::create_tool_name_matcher;
 use kiana_core::timings::{TimingLabel, time};
-use kiana_ext_api::events::{
-    AfterProviderResponseEvent, AfterProviderResponseEventType, ExtensionEvent,
-    ProviderStreamEvent, ProviderStreamEventType,
-};
 use kiana_extensions::LoadExtensionsResult;
 use kiana_extensions::runner::ExtensionRunner;
 use kiana_resources::loader::{
@@ -115,6 +111,9 @@ use crate::agent_session::{
     session_auth_context, set_fast_mode_request_option,
 };
 use crate::continuity::{CheckpointRetentionSettings, ContinuityOptions};
+
+mod extension_bridge;
+use extension_bridge::SdkExtensionBridge;
 
 // ============================================================================
 // Re-exports（镜像 sdk.ts 的再导出面）
@@ -197,6 +196,8 @@ pub struct CreateAgentSessionOptions {
     pub continuity: Option<ContinuityOptions>,
     /// Host-supplied fallback when continuity settings are absent.
     pub continuity_default: Option<ContinuityOptions>,
+    /// Transport-backed workspace for the built-in tools.
+    pub remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     /// 项目本地发现的工作目录。默认 `sessionManager?.getCwd() ?? process.cwd()`。
     pub cwd: Option<String>,
     /// 全局配置目录。默认 `getAgentDir()`。
@@ -341,6 +342,7 @@ pub(crate) async fn create_agent_session_with_env(
     let CreateAgentSessionOptions {
         continuity,
         continuity_default,
+        remote_tools,
         cwd: cwd_option,
         agent_dir: agent_dir_option,
         model_runtime: model_runtime_option,
@@ -651,129 +653,45 @@ pub(crate) async fn create_agent_session_with_env(
     // 构造时才装入 extension_runner_ref），所有钩子闭包都必须经引用槽延迟读取；
     // warmer 的会话槽同理（见 CacheWarmerSessionSlot）。
     let extension_runner_ref: Arc<Mutex<Option<Arc<ExtensionRunner>>>> = Arc::new(Mutex::new(None));
+    let extensions = SdkExtensionBridge::new(Arc::clone(&extension_runner_ref));
     let warmer_session_slot = Arc::new(Mutex::new(CacheWarmerSessionSlot::default()));
     let cache_warmer = {
         let shared_session: SharedCacheWarmerSession = warmer_session_slot.clone();
         let get_mode_settings = settings_manager.clone();
-        let decide_runner_ref = Arc::clone(&extension_runner_ref);
+        let cache_extensions = extensions.clone();
         CacheWarmer::new(CacheWarmerOptions {
             models: Arc::new(model_runtime.clone()) as Arc<dyn CacheWarmerModels>,
             session: shared_session,
             get_mode: Arc::new(move || get_mode_settings.get_cache_warming_mode()),
             decide: Some(Arc::new(move |event| {
-                let default_action = event.action;
-                let runner = lock(&decide_runner_ref).clone();
+                let extensions = cache_extensions.clone();
                 Box::pin(async move {
-                    let Some(runner) = runner else {
+                    let default_action = event.action;
+                    let Some(runner) = extensions.runner() else {
                         return default_action;
                     };
-                    crate::agent_session::run_on_session_thread(async move {
-                        runner.emit_cache_warming_decision(event).await
-                    })
-                    .await
-                    .and_then(Result::ok)
-                    .unwrap_or(default_action)
+                    extensions
+                        .thread
+                        .dispatch(None, move || async move {
+                            runner.emit_cache_warming_decision(event).await
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(default_action)
                 })
             })),
             timer: None,
         })
     };
 
-    // G28-G31：Agent 钩子（runner 在 AgentSession 构造后才注入）。四个闭包的共同
-    // 形状：先查 runner 是否存在、是否有对应 handler（无 handler 时短路，避免一次
-    // 会话线程派发），再经 run_on_session_thread* 转发到 !Send 的扩展运行时。
+    // G28-G31：Agent 钩子，runner 在 AgentSession 构造后才注入。
     let agent_ref: Arc<OnceLock<Agent>> = Arc::new(OnceLock::new());
-
-    let payload_runner_ref = Arc::clone(&extension_runner_ref);
-    let on_payload: kiana_ai::types::OnPayloadAsyncFn = Arc::new(move |payload, _model| {
-        let runner = lock(&payload_runner_ref).clone();
-        Box::pin(async move {
-            let runner = runner?;
-            if !runner.has_handlers("before_provider_request") {
-                return None;
-            }
-            // 异步桥：把 !Send 的 JS handler 投到会话线程的常驻 LocalSet，再由本 future
-            // await 一个 Send 的 oneshot。不能在 provider 线程上同步忙轮询——那会阻塞
-            // runtime driver，handler 里的 setTimeout/IO 永远不会推进。
-            crate::agent_session::run_on_session_thread(async move {
-                runner.emit_before_provider_request(payload).await
-            })
-            .await
-            .and_then(Result::ok)
-        })
-    });
-    // 扩展 provider 的 `options.onPayload` 契约是同步的；保留同步版本，供
-    // `add_provider_callbacks` 注入。Kiana 自己的适配器优先走 `on_payload_async`。
-    let payload_runner_sync = Arc::clone(&extension_runner_ref);
-    let on_payload_sync: kiana_ai::types::OnPayloadFn = Arc::new(move |payload, _model| {
-        let runner = lock(&payload_runner_sync).clone()?;
-        if !runner.has_handlers("before_provider_request") {
-            return None;
-        }
-        crate::agent_session::run_on_session_thread_blocking(async move {
-            runner.emit_before_provider_request(payload).await
-        })
-        .and_then(Result::ok)
-    });
-    let response_runner_ref = Arc::clone(&extension_runner_ref);
-    let on_response: kiana_ai::types::OnResponseFn = Arc::new(move |response, _model: &Model| {
-        let Some(runner) = lock(&response_runner_ref).clone() else {
-            return;
-        };
-        if !runner.has_handlers("after_provider_response") {
-            return;
-        }
-        let event = ExtensionEvent::AfterProviderResponse(AfterProviderResponseEvent {
-            event_type: AfterProviderResponseEventType::AfterProviderResponse,
-            status: response.status,
-            headers: response.headers,
-        });
-        // TS 的 `handleProviderResponse` 是 async，provider 会 `await` 它。冻结的
-        // `OnResponseFn` 是同步签名，不能在这里 await；改为投到会话线程的常驻 LocalSet
-        // 上 fire-and-forget，避免同步忙轮询阻塞 runtime driver（handler 里的 timer 会
-        // 永远不推进）。handler 错误仍无法像 TS 的 rejected promise 那样传播给 provider。
-        crate::agent_session::spawn_on_session_thread(async move {
-            let _ = runner.emit(event).await;
-        });
-    });
-    let stream_event_runner_ref = Arc::clone(&extension_runner_ref);
-    let on_provider_stream_event: kiana_ai::types::OnProviderStreamEventFn =
-        Arc::new(move |data, model: &Model| {
-            let Some(runner) = lock(&stream_event_runner_ref).clone() else {
-                return;
-            };
-            if !runner.has_handlers("provider_stream_event") {
-                return;
-            }
-            let event = ExtensionEvent::ProviderStreamEvent(ProviderStreamEvent {
-                event_type: ProviderStreamEventType::ProviderStreamEvent,
-                provider: model.provider.clone(),
-                api: model.api.clone(),
-                model: model.id.clone(),
-                data,
-            });
-            // 同 `on_response`：同步签名不能 await，投到常驻 LocalSet 后台执行。
-            crate::agent_session::spawn_on_session_thread(async move {
-                let _ = runner.emit(event).await;
-            });
-        });
-    let transform_runner_ref = Arc::clone(&extension_runner_ref);
-    let transform_context: kiana_agent_core::types::TransformContextFn =
-        Arc::new(move |messages, _signal| {
-            let runner = lock(&transform_runner_ref).clone();
-            let fallback = messages.clone();
-            Box::pin(async move {
-                let Some(runner) = runner else {
-                    return messages;
-                };
-                crate::agent_session::run_on_session_thread(async move {
-                    runner.emit_context(messages).await
-                })
-                .await
-                .and_then(Result::ok)
-                .unwrap_or(fallback)
-            })
-        });
+    let on_payload = extensions.on_payload();
+    let on_payload_sync = extensions.on_payload_sync();
+    let on_response = extensions.on_response();
+    let on_provider_stream_event = extensions.on_provider_stream_event();
+    let transform_context = extensions.transform_context();
 
     // H32：Agent 构造（initialState.tools 恒为空；systemPrompt 恒为 ""）。
     // H32 的 stream_fn：Agent 的每次请求都会走到这里。两条支路——
@@ -783,7 +701,7 @@ pub(crate) async fn create_agent_session_with_env(
     //    判定语义见 cache_context_is_current；
     // 2. 无论是否预热，最终都交给 model_runtime.stream_simple（TS 的 streamSimple）。
     let session_id = session_manager.get_session_id().to_string();
-    let stream_runner_ref = Arc::clone(&extension_runner_ref);
+    let stream_extensions = extensions;
     let stream_settings = settings_manager.clone();
     let stream_model_runtime = model_runtime.clone();
     let stream_cache_warmer = cache_warmer.clone();
@@ -794,14 +712,14 @@ pub(crate) async fn create_agent_session_with_env(
             .as_ref()
             .and_then(|options| options.base.session_id.as_deref());
         let session_matches = request_session_id == Some(stream_session_id.as_str());
-        let runner_ref = Arc::clone(&stream_runner_ref);
+        let extensions = stream_extensions.clone();
         let settings_manager = stream_settings.clone();
         let model_runtime = stream_model_runtime.clone();
         let cache_warmer = stream_cache_warmer.clone();
         let agent_ref = Arc::clone(&stream_agent_ref);
         Box::pin(async move {
             let request_options =
-                build_request_options(&settings_manager, &runner_ref, &model, options)?;
+                build_request_options(&settings_manager, &extensions, &model, options)?;
             if session_matches {
                 let agent = agent_ref
                     .get()
@@ -916,8 +834,12 @@ pub(crate) async fn create_agent_session_with_env(
         telemetry: None,
     }
     .with_continuity_default(continuity_default);
-    let session =
-        AgentSession::new_with_env(session_config, Some(effective_env), warn_prebuilt_runtime)?;
+    let session = AgentSession::new_with_env(
+        session_config,
+        Some(effective_env),
+        warn_prebuilt_runtime,
+        remote_tools,
+    )?;
     if !cli_agent_definitions.is_empty() {
         session.set_cli_agent_definitions(cli_agent_definitions);
     }
@@ -1183,7 +1105,7 @@ fn transport(setting: TransportSetting) -> Transport {
     }
 }
 
-/// 设置的 thinking budgets → `ThinkingBudgets`（毫秒/令牌数与 TS 一样是数字）。
+/// 设置的思考预算 → `ThinkingBudgets`（令牌数截断为整数）。
 fn thinking_budgets(
     budgets: Option<kiana_config::settings::schema::ThinkingBudgetsSettings>,
 ) -> Option<ThinkingBudgets> {
@@ -1192,6 +1114,8 @@ fn thinking_budgets(
         low: budgets.low.map(js_millis),
         medium: budgets.medium.map(js_millis),
         high: budgets.high.map(js_millis),
+        xhigh: budgets.xhigh.map(js_millis),
+        max: budgets.max.map(js_millis),
     })
 }
 
@@ -1291,7 +1215,7 @@ fn cache_context_is_current(
 /// TS: `sdk.ts#buildRequestOptions`。`getClientIdentity` **每次请求**读取（telemetry 立即生效）。
 fn build_request_options(
     settings_manager: &SettingsManager,
-    extension_runner_ref: &Arc<Mutex<Option<Arc<ExtensionRunner>>>>,
+    extensions: &SdkExtensionBridge,
     model: &Model,
     options: Option<SimpleStreamOptions>,
 ) -> Result<kiana_ai::models::ModelsSimpleStreamOptions, kiana_ai::AiError> {
@@ -1347,30 +1271,10 @@ fn build_request_options(
         );
     }
     base.base.identity = Some(get_client_identity(settings_manager));
-    let runner_ref = Arc::clone(extension_runner_ref);
-    let transform_headers: kiana_ai::models::TransformHeadersFn =
-        Arc::new(move |headers: ProviderHeaders| {
-            let runner = lock(&runner_ref).clone();
-            Box::pin(async move {
-                let Some(runner) = runner else {
-                    return headers;
-                };
-                if !runner.has_handlers("before_provider_headers") {
-                    return headers;
-                }
-                let fallback = headers.clone();
-                crate::agent_session::run_on_session_thread(async move {
-                    runner.emit_before_provider_headers(headers).await
-                })
-                .await
-                .and_then(Result::ok)
-                .unwrap_or(fallback)
-            })
-        });
     Ok(kiana_ai::models::ModelsSimpleStreamOptions {
         base,
         transforms: kiana_ai::models::ModelsRequestTransforms {
-            transform_headers: Some(transform_headers),
+            transform_headers: Some(extensions.transform_headers()),
         },
         signal_reason: None,
     })
@@ -1384,8 +1288,8 @@ mod tests {
         SettingsManager::in_memory(serde_json::from_value(value).expect("settings"))
     }
 
-    fn no_runner() -> Arc<Mutex<Option<Arc<ExtensionRunner>>>> {
-        Arc::new(Mutex::new(None))
+    fn no_runner() -> SdkExtensionBridge {
+        SdkExtensionBridge::new(Arc::new(Mutex::new(None)))
     }
 
     fn user_message(text: &str) -> AgentMessage {

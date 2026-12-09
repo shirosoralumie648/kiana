@@ -66,11 +66,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use kiana_core::sleep::sleep_for;
+
 use crate::keys::set_kitty_protocol_active;
 use crate::native::{ModifierKey, is_native_modifier_pressed};
 use crate::program_status::{PROGRAM_STATUS_QUERY, format_program_status, is_program_status_reply};
 use crate::stdin::{StdinBuffer, StdinBufferOptions, StdinEvent};
 use crate::terminal_colors::{ProgramStatus, ProgramStatusState};
+
+mod paste_burst;
+mod session_mode;
+#[cfg(windows)]
+mod win32_console;
 
 /// stdin `data` 事件的处理器类型。
 ///
@@ -224,6 +231,7 @@ pub fn refresh_terminal_dimensions() {
             if pid <= 0 {
                 return Ok(());
             }
+            // SAFETY: pid is this process's positive PID and SIGWINCH is a valid signal.
             if unsafe { libc::kill(pid, libc::SIGWINCH) } == 0 {
                 Ok(())
             } else {
@@ -333,49 +341,10 @@ pub fn node_set_timeout_ms(ms: f64) -> u64 {
 // 输出
 // ---------------------------------------------------------------------------
 
-/// OSC 9 桌面通知序列：`ESC ] 9 ; <text> BEL`。
-///
-/// iTerm2、kitty、WezTerm 与 Windows Terminal 解析该序列并弹系统通知；不支持的终端
-/// 按未知 OSC 丢弃，不会把文本打到屏幕上。OSC 9 没有独立的标题字段，所以正文写成
-/// `"{title}: {body}"`（标题是固定程序名，不随会话变化）。
-///
-/// 两个参数中的控制字符（`ESC`、`BEL`、换行等）会先被去掉：正文里的 `BEL` 会提前
-/// 终止 OSC 序列，把剩余文本当成普通输出打印到屏幕上。调用方负责保证 `body` 简短且
-/// 不含会话内容——这里不做截断，以免悄悄吞掉调用方的语义。
-pub fn format_terminal_notification(title: &str, body: &str) -> String {
-    format!(
-        "\x1b]9;{}: {}\x07",
-        crate::sanitizer::sanitize_single_line(title),
-        crate::sanitizer::sanitize_single_line(body)
-    )
-}
+pub use crate::terminal_osc::format_terminal_notification;
 
-/// stdout 写入钩子：接管时写 stderr，未接管时写真实 stdout。
-///
-/// 接管是运行时替换输出目标：接管期间**所有**经此钩子的写入（包括 `ProcessTerminal` 的
-/// TUI 字节）都进 stderr。Rust 的 `println!` 无法被替换，但 `ProcessTerminal::new()` 的
-/// 输出可以经过这里（`kiana-core` 的 output-guard 在接管时安装、恢复时移除）；
-/// `with_output()` 的实例（测试/嵌入）不经过钩子。
-pub type StdoutWriteHook = fn(&[u8]);
-
-static STDOUT_WRITE_HOOK: Mutex<Option<StdoutWriteHook>> = Mutex::new(None);
-
-/// 安装/移除 [`ProcessTerminal::new`] 的 stdout 写入钩子（`None` 表示直接写 fd 1）。
-///
-/// 钩子存放在进程级静态变量（`Mutex`）里，最后一次调用生效；`kiana-core` 的 output-guard
-/// 在接管 stdout 时安装、恢复时移除。钩子收到原始字节并负责同步写出；钩子存在时
-/// `StdoutWriter` 的 `flush` 是空操作。互斥锁中毒时取回内部值继续，不会因此 panic。
-pub fn set_stdout_write_hook(hook: Option<StdoutWriteHook>) {
-    *STDOUT_WRITE_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
-}
-
-fn stdout_write_hook() -> Option<StdoutWriteHook> {
-    *STDOUT_WRITE_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+use kiana_core::output_guard::stdout_write_hook;
+pub use kiana_core::output_guard::{StdoutWriteHook, set_stdout_write_hook};
 
 /// 真实 stdout。`Write::write` 失败被调用方忽略（TS 的 `process.stdout.write` 也不检查）。
 struct StdoutWriter;
@@ -486,111 +455,6 @@ impl Utf8Decoder {
 }
 
 // ---------------------------------------------------------------------------
-// executor 无关的定时器
-// ---------------------------------------------------------------------------
-
-/// `await new Promise(r => setTimeout(r, ms))` 的等价物，**不要求任何特定 executor**。
-///
-/// `tokio::time::sleep` 需要 Tokio 的 time driver（没有 runtime 时 poll 会 panic）；TS 的
-/// `setTimeout` 计时器与 executor 无关，而 `Terminal::drain_input` / `NativeClipboard::get_text`
-/// 都是公开的 `Future`，因此这里用后台线程 + waker 实现：到期时线程唤醒当前任务。
-pub(crate) struct TimerSleep {
-    deadline: Instant,
-    receiver: Option<std::sync::mpsc::Receiver<()>>,
-    state: Option<Arc<TimerWakeState>>,
-    /// 线程创建失败时的最后手段：直接阻塞当前线程。
-    blocked: bool,
-}
-
-#[derive(Default)]
-struct TimerWakeState {
-    waker: Mutex<Option<std::task::Waker>>,
-}
-
-impl TimerSleep {
-    pub(crate) fn new(duration: Duration) -> Self {
-        TimerSleep {
-            // `Instant + Duration` 溢出只可能来自 `u64::MAX` 毫秒级的输入；饱和到一个
-            // 实际不可达的远期时刻即可（TS 的 `Date.now() + maxMs` 同样不会溢出）。
-            deadline: Instant::now()
-                .checked_add(duration)
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365 * 100)),
-            receiver: None,
-            state: None,
-            blocked: false,
-        }
-    }
-}
-
-impl std::future::Future for TimerSleep {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let this = self.get_mut();
-        if this.blocked || Instant::now() >= this.deadline {
-            return std::task::Poll::Ready(());
-        }
-        if let Some(receiver) = this.receiver.as_ref()
-            && receiver.try_recv().is_ok()
-        {
-            return std::task::Poll::Ready(());
-        }
-        if this.receiver.is_none() {
-            // 首次 poll 才创建线程与通道（构造只记录 deadline）；线程睡到 deadline 后
-            // 唤醒当前 waker 并自行结束（future 提前丢弃时 send 失败被忽略）。
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let state = Arc::new(TimerWakeState::default());
-            let thread_state = Arc::clone(&state);
-            let deadline = this.deadline;
-            let spawned = std::thread::Builder::new()
-                .name("kiana-tui-timer".to_string())
-                .spawn(move || {
-                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                    let waker = thread_state
-                        .waker
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take();
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                    // 接收端可能已随 future 一起丢弃；发送失败无所谓。
-                    let _ = sender.send(());
-                });
-            if spawned.is_err() {
-                // 极端资源耗尽：退化为阻塞等待，语义（到期后继续）不变。
-                this.blocked = true;
-                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                return std::task::Poll::Ready(());
-            }
-            this.receiver = Some(receiver);
-            this.state = Some(state);
-        }
-        if let Some(state) = this.state.as_ref() {
-            *state
-                .waker
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(context.waker().clone());
-        }
-        // 线程可能在存 waker 之前就已到期并发送：再检查一次避免丢唤醒。
-        if this
-            .receiver
-            .as_ref()
-            .is_some_and(|receiver| receiver.try_recv().is_ok())
-        {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    }
-}
-
-/// 创建一个 [`TimerSleep`]（`setTimeout(ms)` 之后等待）。
-pub(crate) fn sleep_for(duration: Duration) -> TimerSleep {
-    TimerSleep::new(duration)
-}
-
-// ---------------------------------------------------------------------------
 // ProcessTerminal
 // ---------------------------------------------------------------------------
 
@@ -665,6 +529,8 @@ impl StdinPause {
     }
 }
 
+type StdinChunk = (Instant, Vec<u8>);
+
 /// Real terminal using process.stdin/stdout.
 ///
 /// 真实的终端实现：独占进程的 stdin/stdout 与 tty 模式，实现
@@ -696,8 +562,7 @@ impl StdinPause {
 ///   结束时退出。
 /// - 所有输出错误被忽略（`write_raw` 丢弃 `io::Result`），因此方法不返回 `Result`。
 pub struct ProcessTerminal {
-    /// `start()` 之前的 `isRaw`；`stop()` 用它恢复。
-    was_raw: bool,
+    session_mode: Option<std::rc::Rc<session_mode::SessionMode>>,
     /// 宿主通过 `start` / `set_input_handler` 安装的输入回调。
     input_handler: Option<InputHandler>,
     /// 宿主通过 `start` 安装的尺寸变化回调，由 `poll_resize` 触发。
@@ -718,6 +583,7 @@ pub struct ProcessTerminal {
     keyboard_protocol_buffer_flush_deadline: Option<Instant>,
     /// `start()` 期间由 `setup_stdin_buffer` 创建；`stop()` 时销毁。
     stdin_buffer: Option<StdinBuffer>,
+    paste_burst: paste_burst::PasteBurst,
     /// 1s 进度保活的到期时间（TS `progressInterval`）。
     progress_keepalive_deadline: Option<Instant>,
     /// Latest program status, kept across `stop()` so `start()` can report it again.
@@ -738,7 +604,8 @@ pub struct ProcessTerminal {
     ///
     /// 每块数据带上到达时刻：`drainInput` 的 `onData` 监听器用 `Date.now()` 记录最近一次输入，
     /// 时间戳随通道一起送达，等价于事件回调在数据到达时立即更新 `lastDataTime`。
-    stdin_rx: Option<std::sync::mpsc::Receiver<(Instant, Vec<u8>)>>,
+    stdin_rx: Option<std::rc::Rc<std::sync::mpsc::Receiver<StdinChunk>>>,
+    draining: std::rc::Rc<std::cell::Cell<usize>>,
     /// 读取线程是否已创建；进程生命周期内只创建一次（`start` 复用同一线程与通道）。
     stdin_thread_started: bool,
     /// `stop()` 至下一次 `start()` 期间为真；`poll_input` 期间直接返回 `false`。
@@ -750,14 +617,8 @@ pub struct ProcessTerminal {
     stdin_eof: Arc<AtomicBool>,
     /// 与读取线程共享的暂停标志（`process.stdin.pause()`/`resume()`）。
     stdin_pause: Arc<StdinPause>,
-    /// Node 的 `process.stdin.isRaw`：**只**反映本进程是否调用过 `setRawMode(true)`，
-    /// 与继承来的 termios/控制台模式无关（Node 的 `TTY.isRaw` 由 `setRawMode` 赋值）。
-    stdin_raw_mode: bool,
     /// 跨块解码器；`start()` 时重置，对应 Node 每次 `setEncoding("utf8")` 安装新解码器。
     utf8_decoder: Utf8Decoder,
-    /// `process.stdin.setRawMode` 之前保存的 termios（第一次进入 raw mode 时）。
-    #[cfg(unix)]
-    saved_termios: Option<libc::termios>,
     /// `poll_resize` 用：最近一次观察到的终端尺寸（列为 `None` 表示该维度不可用）。
     last_size: Option<(Option<usize>, Option<usize>)>,
 }
@@ -790,7 +651,7 @@ impl ProcessTerminal {
 
     fn with_writer(output: Box<dyn Write + Send>, owns_stdout: bool) -> Self {
         ProcessTerminal {
-            was_raw: false,
+            session_mode: None,
             input_handler: None,
             resize_handler: None,
             kitty_protocol_active: false,
@@ -800,6 +661,7 @@ impl ProcessTerminal {
             keyboard_protocol_negotiation_buffer: String::new(),
             keyboard_protocol_buffer_flush_deadline: None,
             stdin_buffer: None,
+            paste_burst: Default::default(),
             progress_keepalive_deadline: None,
             program_status: None,
             program_status_supported: false,
@@ -808,14 +670,12 @@ impl ProcessTerminal {
             output,
             owns_stdout,
             stdin_rx: None,
+            draining: Default::default(),
             stdin_thread_started: false,
             stdin_paused: false,
             stdin_eof: Arc::new(AtomicBool::new(false)),
             stdin_pause: Arc::new(StdinPause::new()),
-            stdin_raw_mode: false,
             utf8_decoder: Utf8Decoder::default(),
-            #[cfg(unix)]
-            saved_termios: None,
             last_size: None,
         }
     }
@@ -840,28 +700,38 @@ impl ProcessTerminal {
     ///
     /// 返回是否收到了事件。缓冲区只在 `start()`（内部 `setup_stdin_buffer`）之后存在：
     /// `stop()` 之后或从未 `start()` 时返回 `false`（测试可先调用
-    /// `query_and_enable_kitty_protocol` 建立缓冲区）。事件在返回前同步分发给当前输入处理器。
+    /// `query_and_enable_kitty_protocol` 建立缓冲区）。普通事件同步分发；可能属于未分帧粘贴
+    /// 的换行等待 `poll` 结算。
     pub fn feed_input(&mut self, data: &[u8]) -> bool {
         let Some(buffer) = self.stdin_buffer.as_mut() else {
             return false;
         };
-        let events = buffer.process(data);
-        let had_events = !events.is_empty();
-        for event in events {
-            self.dispatch_stdin_event(event);
-        }
-        had_events
+        let now = Instant::now();
+        let events = buffer.process_at(now, data);
+        self.dispatch_input_batch(now, events)
     }
 
     /// 注入已解码的 stdin 字符串（等价于 `setEncoding("utf8")` 后的 `data` 事件）。
     ///
     /// 与 [`ProcessTerminal::feed_input`] 相同：绕过 UTF-8 解码器，直接交给 `StdinBuffer`；
-    /// 返回是否产生了事件，事件同步分发。
+    /// 返回本次是否分发了事件。
     pub fn feed_input_str(&mut self, data: &str) -> bool {
+        self.feed_input_str_at(Instant::now(), data)
+    }
+
+    fn feed_input_str_at(&mut self, now: Instant, data: &str) -> bool {
         let Some(buffer) = self.stdin_buffer.as_mut() else {
             return false;
         };
-        let events = buffer.process_str(data);
+        let events = buffer.process_str_at(now, data);
+        self.dispatch_input_batch(now, events)
+    }
+
+    fn dispatch_input_batch(&mut self, now: Instant, events: Vec<StdinEvent>) -> bool {
+        if self.draining.get() > 0 {
+            return false;
+        }
+        let events = self.paste_burst.feed(now, events);
         let had_events = !events.is_empty();
         for event in events {
             self.dispatch_stdin_event(event);
@@ -875,22 +745,21 @@ impl ProcessTerminal {
     /// 通道里等下一次 `start()`。
     ///
     /// 一次调用会取空通道当前的所有块；每块先经过内部的 `Utf8Decoder`（跨块多字节序列
-    /// 保持挂起），再交给 [`ProcessTerminal::feed_input_str`]。读取线程附带的到达时刻在这里
-    /// 被丢弃——只有 `drain_input` 用到达时刻计算空闲窗口。`with_output()` 的实例没有读取
-    /// 线程，因此总是返回 `false`（除非测试像 `src/terminal.rs` 的 `drain_and_decoder_tests` /
-    /// `stdin_stream_tests` 那样手动安装 `stdin_rx`）。
+    /// 保持挂起），再用读取线程的实际到达时刻判定未分帧粘贴，不受宿主轮询节奏影响。
+    /// `with_output()` 的实例没有读取线程，因此总是返回 `false`（除非测试手动安装
+    /// `stdin_rx`）。
     pub fn poll_input(&mut self) -> bool {
-        if self.stdin_paused {
+        if self.stdin_paused || self.draining.get() > 0 {
             return false;
         }
         let mut any = false;
-        while let Some((_, chunk)) = self
+        while let Some((arrived, chunk)) = self
             .stdin_rx
             .as_ref()
             .and_then(|receiver| receiver.try_recv().ok())
         {
             let text = self.utf8_decoder.decode(&chunk);
-            if !text.is_empty() && self.feed_input_str(&text) {
+            if !text.is_empty() && self.feed_input_str_at(arrived, &text) {
                 any = true;
             }
         }
@@ -899,17 +768,14 @@ impl ProcessTerminal {
 
     /// 推进所有定时器（TS 事件循环里到期的 `setTimeout` / `setInterval` 回调）。
     ///
-    /// 三处定时器依次处理：`StdinBuffer` 的序列/ESC 超时 → 键盘协商缓冲的 150ms 回放 →
-    /// 1s 进度保活重发。到期时间都是绝对值，`now` 由宿主提供；同一时刻重复调用不会重复
-    /// 触发（触发后要么清除、要么重新排期）。协商缓冲回放可能同步调用输入处理器。
+    /// 依次结算序列/ESC 超时、未分帧粘贴、键盘协商缓冲和进度保活。
+    /// 到期时间是绝对值，同一时刻重复调用不会重复触发。结算可能同步调用输入处理器。
     pub fn poll(&mut self, now: Instant) {
         let events = match self.stdin_buffer.as_mut() {
             Some(buffer) => buffer.poll_timeout(now),
             None => Vec::new(),
         };
-        for event in events {
-            self.dispatch_stdin_event(event);
-        }
+        self.dispatch_input_batch(now, events);
 
         if let Some(deadline) = self.keyboard_protocol_buffer_flush_deadline
             && now >= deadline
@@ -964,7 +830,7 @@ impl ProcessTerminal {
     /// 不会提前结束新一轮等待（见 `tests/terminal.rs` 的 restart 用例）。
     pub fn query_and_enable_kitty_protocol(&mut self) {
         self.setup_stdin_buffer();
-        self.keyboard_protocol_pushed = true;
+        self.set_keyboard_protocol_pushed(true);
         self.pending_keyboard_protocol_device_attributes += 1;
         self.clear_keyboard_protocol_negotiation_buffer();
         let program_status_override = process_env("KIANA_PROGRAM_STATUS");
@@ -986,6 +852,7 @@ impl ProcessTerminal {
     ///
     /// 整个实例替换而非复用：旧缓冲区里未完成的序列随之丢弃。
     fn setup_stdin_buffer(&mut self) {
+        self.paste_burst = Default::default();
         self.stdin_buffer = Some(StdinBuffer::new(StdinBufferOptions {
             timeout: None,
             // TS 把 `resolveEscapeTimeoutMs()` 原样交给 `setTimeout`，由 Node 做截断/钳制。
@@ -994,6 +861,9 @@ impl ProcessTerminal {
     }
 
     fn dispatch_stdin_event(&mut self, event: StdinEvent) {
+        if self.draining.get() > 0 {
+            return;
+        }
         match event {
             StdinEvent::Data(sequence) => self.handle_sequence(&sequence),
             StdinEvent::Paste(content) => {
@@ -1179,6 +1049,9 @@ impl ProcessTerminal {
         }
         self.write_raw("\x1b[>4;2m");
         self.modify_other_keys_active = true;
+        if let Some(mode) = &self.session_mode {
+            mode.modify_other_keys.set(true);
+        }
     }
 
     fn disable_modify_other_keys(&mut self) {
@@ -1187,18 +1060,26 @@ impl ProcessTerminal {
         if !self.modify_other_keys_active {
             return;
         }
-        self.write_raw("\x1b[>4;0m");
+        if !self.panic_restored() {
+            self.write_raw("\x1b[>4;0m");
+        }
         self.modify_other_keys_active = false;
+        if let Some(mode) = &self.session_mode {
+            mode.modify_other_keys.set(false);
+        }
     }
 
-    /// On Windows, add ENABLE_VIRTUAL_TERMINAL_INPUT (0x0200) to the stdin console handle so the
-    /// terminal sends VT sequences for modified keys (e.g. `\x1b[Z` for Shift+Tab).
-    fn enable_windows_vt_input(&mut self) {
-        if !cfg!(target_os = "windows") {
-            return;
+    fn set_keyboard_protocol_pushed(&mut self, pushed: bool) {
+        self.keyboard_protocol_pushed = pushed;
+        if let Some(mode) = &self.session_mode {
+            mode.kitty_pushed.set(pushed);
         }
-        // Native helper not available — Shift+Tab won't be distinguishable from Tab.
-        let _ = crate::native::enable_virtual_terminal_input();
+    }
+
+    fn panic_restored(&self) -> bool {
+        self.session_mode
+            .as_ref()
+            .is_some_and(|mode| mode.panic_restored.get())
     }
 
     /// 启动真实 stdin 读取线程（`process.stdin.resume()` 的等价物）。
@@ -1219,7 +1100,7 @@ impl ProcessTerminal {
     /// 线程随进程结束（stdin 关闭时自然退出）；进程退出时不 join。通道容量无限，读取线程
     /// 不会因宿主暂时不轮询而阻塞；若接收端被丢弃，`send` 失败使线程退出。
     fn spawn_stdin_reader(&mut self, fd: i32) {
-        let (sender, receiver) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+        let (sender, receiver) = std::sync::mpsc::channel::<StdinChunk>();
         let pause = Arc::clone(&self.stdin_pause);
         let eof = Arc::clone(&self.stdin_eof);
         std::thread::Builder::new()
@@ -1247,10 +1128,8 @@ impl ProcessTerminal {
                             break;
                         }
                         Ok(read) => {
-                            if sender
-                                .send((Instant::now(), buffer[..read].to_vec()))
-                                .is_err()
-                            {
+                            let chunk = (Instant::now(), buffer[..read].to_vec());
+                            if sender.send(chunk).is_err() {
                                 break;
                             }
                         }
@@ -1266,7 +1145,7 @@ impl ProcessTerminal {
                 }
             })
             .ok();
-        self.stdin_rx = Some(receiver);
+        self.stdin_rx = Some(std::rc::Rc::new(receiver));
     }
 
     /// stdin 是否已到达 EOF（读取线程观察到 `read() == 0` 或不可恢复错误）。
@@ -1274,69 +1153,6 @@ impl ProcessTerminal {
     /// 标志只由读取线程置位，进程内不再清除（`start()` 不重置它）；读取使用 `SeqCst`。
     pub fn stdin_eof(&self) -> bool {
         self.stdin_eof.load(Ordering::SeqCst)
-    }
-
-    /// `process.stdin.setRawMode(mode)` 的等价物（仅 TTY/控制台；其它情况静默跳过）。
-    fn set_raw_mode(&mut self, raw: bool) {
-        #[cfg(unix)]
-        {
-            // 只在 fd 0 是 tty 时改 termios；管道/重定向会在这里直接返回，`stdin_raw_mode`
-            // 保持旧值，不反映本次 setRawMode 请求。tty 上即使 tcgetattr/tcsetattr 失败，
-            // 该标志仍按请求值更新（与 Node 的 `isRaw` 只反映 setRawMode 参数一致）。
-            if !stdin_is_tty() {
-                return;
-            }
-            // SAFETY: termios 结构由 libc 初始化；fd 0 是进程 stdin。
-            unsafe {
-                if raw {
-                    if self.saved_termios.is_none() {
-                        let mut current: libc::termios = std::mem::zeroed();
-                        if libc::tcgetattr(0, &mut current) == 0 {
-                            self.saved_termios = Some(current);
-                            let mut raw_mode = current;
-                            libc::cfmakeraw(&mut raw_mode);
-                            libc::tcsetattr(0, libc::TCSANOW, &raw_mode);
-                        }
-                    }
-                } else if let Some(saved) = self.saved_termios.take() {
-                    libc::tcsetattr(0, libc::TCSANOW, &saved);
-                }
-            }
-            self.stdin_raw_mode = raw;
-        }
-        #[cfg(windows)]
-        {
-            // Node 的 `setRawMode(true)` 走 libuv 的 `UV_TTY_MODE_RAW_VT`：
-            // `SetConsoleMode(ENABLE_WINDOW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT)`（VT 设置失败时
-            // 回退到 `ENABLE_WINDOW_INPUT`）；`setRawMode(false)` 写回 libuv 的 NORMAL 模式
-            // `ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT`。
-            // line/echo/processed 关闭后按键逐字符到达，Ctrl+C 作为 0x03 数据下发。
-            if raw {
-                if !set_stdin_console_mode(ENABLE_WINDOW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT) {
-                    let _ = set_stdin_console_mode(ENABLE_WINDOW_INPUT);
-                }
-            } else {
-                let _ = set_stdin_console_mode(
-                    ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT,
-                );
-            }
-            self.stdin_raw_mode = raw;
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = raw;
-            self.stdin_raw_mode = raw;
-        }
-    }
-
-    /// `process.stdin.isRaw || false`。
-    ///
-    /// Node 的 `TTY.isRaw` 只由 `setRawMode()` 赋值，**不**读取继承来的 termios/控制台模式：
-    /// 进程在一个已经是 raw 的 tty 上启动时，`isRaw` 仍然是 `false`（此时 `stop()` 会调用
-    /// `setRawMode(false)`，libuv 恢复的是它初始化时保存的 termios，即仍是 raw）。
-    /// 因此这里必须跟随本进程的 `set_raw_mode` 调用，而不是探测当前终端状态。
-    fn stdin_is_raw(&self) -> bool {
-        self.stdin_raw_mode
     }
 
     fn terminal_size(&self) -> (Option<usize>, Option<usize>) {
@@ -1362,8 +1178,25 @@ impl ProcessTerminal {
     /// `setProgress()`/`setTitle()`/光标与模式序列都直接调用 `process.stdout.write`，从不写日志。
     /// 这里用独立的内部方法保持同一可观察行为。
     fn write_raw(&mut self, data: &str) {
-        let _ = self.output.write_all(data.as_bytes());
-        let _ = self.output.flush();
+        let _ = self.write_raw_result(data);
+    }
+
+    fn write_raw_result(&mut self, data: &str) -> std::io::Result<()> {
+        // The alternate screen also writes before start and after stop. Scope VT output to
+        // those writes so the inherited output mode is still in effect between sessions.
+        #[cfg(windows)]
+        let _vt_output = self.temporary_vt_output();
+        self.output.write_all(data.as_bytes())?;
+        self.output.flush()
+    }
+
+    #[cfg(windows)]
+    fn temporary_vt_output(&self) -> Option<win32_console::SavedMode> {
+        if self.owns_stdout && (self.session_mode.is_none() || self.panic_restored()) {
+            win32_console::SavedMode::enable_vt_output()
+        } else {
+            None
+        }
     }
 
     /// 把缓存的最新状态写给终端；仅在 `program_status_supported` 为真时写。该标志可来自
@@ -1385,9 +1218,12 @@ impl ProcessTerminal {
 
 impl Drop for ProcessTerminal {
     fn drop(&mut self) {
-        if std::thread::panicking() && self.input_handler.is_some() {
-            crate::terminal_colors::Terminal::stop(self);
-            let _ = crate::sanitizer::restore_terminal(&mut self.output);
+        if self.resize_handler.is_some() {
+            crate::terminal_colors::Terminal::restore_on_exit(
+                self,
+                crate::sanitizer::RESTORE_MOUSE,
+                crate::sanitizer::RESTORE_SCREEN,
+            );
         }
     }
 }
@@ -1407,15 +1243,14 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 
     fn start(&mut self, on_input: Box<dyn FnMut(&str)>, on_resize: Box<dyn FnMut()>) {
         // 启动顺序与 TS 的 start() 对应：安装处理器 → 保存/进入 raw mode → 重置 UTF-8
-        // 解码器 → resume stdin → 开启括号粘贴 → 记录初始尺寸 → 刷新尺寸 → Windows VT
-        // 输入 → 键盘协议协商。Windows 的 VT 输入必须排在 setRawMode(true) 之后
-        // （后者会重置控制台模式标志，见下方原注释）。
+        // 解码器 → resume stdin → 开启括号粘贴 → 记录初始尺寸 → 刷新尺寸 → 键盘协议协商。
         self.input_handler = Some(on_input);
         self.resize_handler = Some(on_resize);
 
         // Save previous state and enable raw mode.
-        self.was_raw = self.stdin_is_raw();
-        self.set_raw_mode(true);
+        if self.session_mode.is_none() {
+            self.session_mode = Some(session_mode::SessionMode::enter(self.owns_stdout));
+        }
         // `process.stdin.setEncoding("utf8")`：Node 每次调用都安装一个**新的** StringDecoder，
         // 旧解码器里挂起的半截多字节序列被丢弃（pause()/resume() 之间不保留）。
         self.utf8_decoder = Utf8Decoder::default();
@@ -1433,9 +1268,6 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
         // Refresh terminal dimensions - they may be stale after suspend/resume (SIGWINCH is lost
         // while the process is stopped). Unix only, best-effort.
         refresh_terminal_dimensions();
-
-        // Must run AFTER setRawMode(true) since that resets console mode flags.
-        self.enable_windows_vt_input();
 
         // Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no
         // Kitty response.
@@ -1471,8 +1303,10 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 
         // Disable Kitty keyboard protocol if not already done by drainInput().
         if should_disable_kitty_protocol {
-            self.write_raw("\x1b[<u");
-            self.keyboard_protocol_pushed = false;
+            if !self.panic_restored() {
+                self.write_raw("\x1b[<u");
+            }
+            self.set_keyboard_protocol_pushed(false);
             self.kitty_protocol_active = false;
             set_kitty_protocol_active(false);
         }
@@ -1482,6 +1316,7 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
         if let Some(mut buffer) = self.stdin_buffer.take() {
             buffer.destroy();
         }
+        self.paste_burst = Default::default();
 
         // Remove event handlers.
         self.input_handler = None;
@@ -1496,7 +1331,7 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
         // 会继续拼完；重置发生在下一次 `start()` 的 `setEncoding("utf8")`（见 `start`）。
 
         // Restore raw mode state.
-        self.set_raw_mode(self.was_raw);
+        self.session_mode = None;
     }
 
     fn restore_on_exit(&mut self, before: &str, after: &str) {
@@ -1508,14 +1343,17 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
             sequence.push_str(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
         }
         sequence.push_str("\x1b[?2004l");
-        if self.keyboard_protocol_pushed || self.kitty_protocol_active {
+        let panic_restored = self.panic_restored();
+        if !panic_restored && (self.keyboard_protocol_pushed || self.kitty_protocol_active) {
             sequence.push_str("\x1b[<u");
         }
-        if self.modify_other_keys_active {
+        if !panic_restored && self.modify_other_keys_active {
             sequence.push_str("\x1b[>4;0m");
         }
         sequence.push_str(after);
         if self.owns_stdout {
+            #[cfg(windows)]
+            let _vt_output = self.temporary_vt_output();
             // `process.stdout.write()` may be asynchronous (e.g. Windows TTYs) and would not
             // flush during exit; write the fd synchronously.
             write_stdout_sync(sequence.as_bytes());
@@ -1523,15 +1361,23 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
             let _ = self.output.write_all(sequence.as_bytes());
             let _ = self.output.flush();
         }
-        self.set_raw_mode(self.was_raw);
+        self.stdin_paused = true;
+        self.stdin_pause.pause();
+        self.session_mode = None;
+        self.keyboard_protocol_pushed = false;
+        self.kitty_protocol_active = false;
+        self.modify_other_keys_active = false;
+        set_kitty_protocol_active(false);
+        self.input_handler = None;
+        self.resize_handler = None;
     }
 
     fn drain_input(
         &mut self,
         max_ms: u64,
         idle_ms: u64,
-    ) -> Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
-        // 先同步关闭会生成新序列的输入模式：之后迟到的按键释放不会被解释成 Kitty 序列。
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
+        self.paste_burst = Default::default();
         let should_disable_kitty_protocol =
             self.keyboard_protocol_pushed || self.kitty_protocol_active;
         self.clear_keyboard_protocol_negotiation_buffer();
@@ -1539,42 +1385,23 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
             // Disable Kitty keyboard protocol first so any late key releases do not generate new
             // Kitty escape sequences.
             self.write_raw("\x1b[<u");
-            self.keyboard_protocol_pushed = false;
+            self.set_keyboard_protocol_pushed(false);
             self.kitty_protocol_active = false;
             set_kitty_protocol_active(false);
         }
         self.disable_modify_other_keys();
 
-        // 暂时摘走处理器与读取通道交给 future 持有。`Restore` 在 async 块体内构造，只有
-        // future 第一次被 poll 时它才存在；因此只有 future 至少被 poll 过一次后，它的 Drop
-        // 才会把处理器与通道装回字段。future 创建后、首次 poll 前就被调用方丢弃时，
-        // `Restore` 从未存在，`input_handler` 与 `stdin_rx` 会保持 `None`（当前实现未覆盖
-        // 这一缺口；要做到无条件保证，需在 async 块外构造守卫）。
-        let previous_handler = self.input_handler.take();
-        let receiver = self.stdin_rx.take();
-        let handler_slot = &mut self.input_handler;
-        let receiver_slot = &mut self.stdin_rx;
-
+        struct DrainGuard(std::rc::Rc<std::cell::Cell<usize>>);
+        impl Drop for DrainGuard {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        self.draining.set(self.draining.get() + 1);
+        let guard = DrainGuard(self.draining.clone());
+        let receiver = self.stdin_rx.clone();
         Box::pin(async move {
-            struct Restore<'a> {
-                receiver: Option<std::sync::mpsc::Receiver<(Instant, Vec<u8>)>>,
-                previous_handler: Option<InputHandler>,
-                handler_slot: &'a mut Option<InputHandler>,
-                receiver_slot: &'a mut Option<std::sync::mpsc::Receiver<(Instant, Vec<u8>)>>,
-            }
-            impl Drop for Restore<'_> {
-                fn drop(&mut self) {
-                    *self.handler_slot = self.previous_handler.take();
-                    *self.receiver_slot = self.receiver.take();
-                }
-            }
-            let restore = Restore {
-                receiver,
-                previous_handler,
-                handler_slot,
-                receiver_slot,
-            };
-
+            let _guard = guard;
             // TS：`onData` 监听器在数据到达时把 `lastDataTime` 更新为 `Date.now()`；这里直接把
             // 到达时刻与数据一起收下，因而与事件回调的时间语义一致。
             let mut last_data_time = Instant::now();
@@ -1584,7 +1411,7 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
             loop {
                 // 只查看到达时刻、不解析内容：drain 期间收到的字节不会分发给输入处理器，
                 // 它们只用于把空闲窗口往后推。
-                if let Some(receiver) = restore.receiver.as_ref() {
+                if let Some(receiver) = receiver.as_ref() {
                     while let Ok((arrived, _)) = receiver.try_recv() {
                         last_data_time = last_data_time.max(arrived);
                     }
@@ -1697,9 +1524,15 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
         }
     }
 
+    fn write_clipboard_sequence(&mut self, sequence: &str) -> std::io::Result<()> {
+        self.write_raw_result(sequence)
+    }
+
     fn notify(&mut self, title: &str, body: &str) {
-        // OSC 9 - desktop notification (iTerm2/kitty/WezTerm/Windows Terminal).
-        self.write_raw(&format_terminal_notification(title, body));
+        let notification = format_terminal_notification(title, body);
+        if !notification.is_empty() {
+            self.write_raw(&notification);
+        }
     }
 
     fn set_program_status(&mut self, status: &ProgramStatus) {
@@ -1724,12 +1557,6 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 const STDIN_FD: i32 = 0;
 /// 读取线程检查暂停标志的轮询粒度（`poll(2)`/`WaitForSingleObject` 的超时）。
 const STDIN_POLL_MS: u64 = 50;
-
-#[cfg(unix)]
-fn stdin_is_tty() -> bool {
-    // SAFETY: isatty 只读取 fd 类型。
-    unsafe { libc::isatty(0) == 1 }
-}
 
 /// 等待 `fd` 可读（最多 `timeout`）。返回 `false` 表示超时或 `poll` 被中断。
 ///
@@ -1796,71 +1623,6 @@ fn read_stdin_fd(_fd: i32, buffer: &mut [u8]) -> std::io::Result<usize> {
     use std::io::Read as _;
     std::io::stdin().lock().read(buffer)
 }
-
-/// Win32 控制台输入模式（`SetConsoleMode`），与 libuv 的 `uv_tty_set_mode` 使用同一组标志。
-#[cfg(windows)]
-mod win32_console {
-    pub const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
-    pub const ENABLE_LINE_INPUT: u32 = 0x0002;
-    pub const ENABLE_ECHO_INPUT: u32 = 0x0004;
-    pub const ENABLE_WINDOW_INPUT: u32 = 0x0008;
-    pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
-
-    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
-    /// `INVALID_HANDLE_VALUE`。
-    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
-
-    /// `WAIT_OBJECT_0`（`WaitForSingleObject` 的“已通知”返回值）。
-    pub const WAIT_OBJECT_0: u32 = 0;
-
-    unsafe extern "system" {
-        fn GetStdHandle(handle: u32) -> *mut std::ffi::c_void;
-        fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
-        fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
-        pub fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
-    }
-
-    /// 标准输入句柄；无效时返回 `None`。
-    pub fn stdin_console_handle() -> Option<*mut std::ffi::c_void> {
-        // SAFETY: 只查询本进程的标准输入句柄。
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                None
-            } else {
-                Some(handle)
-            }
-        }
-    }
-
-    /// 当前 stdin 控制台模式；stdin 不是控制台（管道/重定向）时返回 `None`。
-    pub fn stdin_console_mode() -> Option<u32> {
-        // SAFETY: 只查询本进程的标准输入句柄。
-        unsafe {
-            let handle = stdin_console_handle()?;
-            let mut mode = 0u32;
-            if GetConsoleMode(handle, &mut mode) == 0 {
-                return None;
-            }
-            Some(mode)
-        }
-    }
-
-    /// `SetConsoleMode(stdin, mode)`；失败返回 `false`（TS 的 `setRawMode` 失败时只 emit error）。
-    pub fn set_stdin_console_mode(mode: u32) -> bool {
-        // SAFETY: 只设置本进程的标准输入控制台模式。
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            !handle.is_null() && SetConsoleMode(handle, mode) != 0
-        }
-    }
-}
-
-#[cfg(windows)]
-use win32_console::{
-    ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    ENABLE_WINDOW_INPUT, set_stdin_console_mode,
-};
 
 #[cfg(unix)]
 fn stdout_size() -> (Option<usize>, Option<usize>) {
@@ -1992,10 +1754,10 @@ fn local_time_parts() -> (i64, i64, i64, i64, i64, i64) {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0) as libc::time_t;
-    // SAFETY: localtime_r 写入由 libc 初始化的 tm 结构；返回值判空。
     // 优先本地时区；duration_since(UNIX_EPOCH) 失败时秒数按 0 处理，随后仍调用
     // localtime_r(0)（得到本地时区的 epoch，而非 UTC 计算结果）；只有 localtime_r 返回
     // 空指针时才回退到 utc_time_parts，保证仍返回一个六元组而不是 panic。
+    // SAFETY: zeroed tm is valid output storage, and seconds is readable for the call.
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         if !libc::localtime_r(&seconds, &mut tm).is_null() {
@@ -2099,24 +1861,6 @@ mod tests {
         // 与 `Number(x) || fallback` 一致：0/NaN/负数分别按 0 处理或不采用。
         assert_eq!(kiana_json::parse_js_number("123"), 123.0);
     }
-
-    #[test]
-    fn terminal_notification_uses_osc9_with_title_and_body() {
-        assert_eq!(
-            format_terminal_notification("kiana", "turn complete"),
-            "\x1b]9;kiana: turn complete\x07"
-        );
-    }
-
-    #[test]
-    fn terminal_notification_strips_control_characters() {
-        // 正文里的 `BEL` 会提前终止 OSC 序列，`ESC` 能注入新的控制序列，换行则破坏
-        // 单行通知的假设：三者都必须被去掉，其余字符原样保留。
-        assert_eq!(
-            format_terminal_notification("ki\x1bana", "a\x07b\nc\rd"),
-            "\x1b]9;kiana: abcd\x07"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2161,12 +1905,28 @@ mod drain_and_decoder_tests {
         assert_eq!(terminal.utf8_decoder.decode(&[0xAC]), "€");
     }
 
+    #[test]
+    fn cancelling_an_unpolled_drain_releases_the_input_channel() {
+        let mut terminal = ProcessTerminal::with_output(Box::new(std::io::sink()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        terminal.stdin_rx = Some(std::rc::Rc::new(receiver));
+        let drain = terminal.drain_input(100, 10);
+        assert!(!terminal.poll_input());
+        drop(drain);
+        sender.send((Instant::now(), b"x".to_vec())).unwrap();
+        assert_eq!(
+            terminal.stdin_rx.as_ref().unwrap().try_recv().unwrap().1,
+            b"x"
+        );
+        assert_eq!(terminal.draining.get(), 0);
+    }
+
     /// `drainInput` 用数据**到达时刻**计算空闲窗口（TS 的 `onData` 更新 `lastDataTime`）。
     #[test]
     fn drain_input_uses_data_arrival_times() {
         let mut terminal = ProcessTerminal::with_output(Box::new(std::io::sink()));
         let (sender, receiver) = std::sync::mpsc::channel();
-        terminal.stdin_rx = Some(receiver);
+        terminal.stdin_rx = Some(std::rc::Rc::new(receiver));
         let sender_thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             let _ = sender.send((Instant::now(), b"x".to_vec()));
@@ -2223,7 +1983,7 @@ mod stdin_stream_tests {
         let mut terminal = ProcessTerminal::with_output(Box::new(std::io::sink()));
         terminal.setup_stdin_buffer();
         let (sender, receiver) = std::sync::mpsc::channel();
-        terminal.stdin_rx = Some(receiver);
+        terminal.stdin_rx = Some(std::rc::Rc::new(receiver));
 
         sender
             .send((Instant::now(), vec![0xE2, 0x82]))

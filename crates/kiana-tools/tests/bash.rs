@@ -1070,16 +1070,18 @@ async fn child_bash_spawn_context_scrubs_sensitive_host_environment() {
 #[tokio::test]
 async fn bash_uses_ctx_cwd_when_provided() {
     let temp = TempDir::new().expect("temp");
-    let definition = real_bash_definition(std::path::Path::new("/"));
+    let override_cwd = temp.path().join("context");
+    std::fs::create_dir(&override_cwd).expect("context directory");
+    let definition = real_bash_definition(temp.path());
     let result = execute(
         &definition,
         json!({ "command": "pwd" }),
-        &TestContext::new(temp.path()),
+        &TestContext::new(&override_cwd),
     )
     .await
     .expect("execute");
-    let canonical = temp.path().canonicalize().expect("canonical");
-    assert!(text_output(&result).contains(&canonical.to_string_lossy().to_string()));
+    let canonical = override_cwd.canonicalize().expect("canonical");
+    assert_eq!(text_output(&result).trim(), canonical.to_string_lossy());
 }
 
 #[tokio::test]

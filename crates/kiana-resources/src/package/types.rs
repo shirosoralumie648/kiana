@@ -338,7 +338,7 @@ mod tests {
             install_failures: None,
             ..ResolvedPaths::default()
         };
-        let json = serde_json::to_string(&value).expect("serialize");
+        let json = kiana_json::stringify(&serde_json::to_value(&value).expect("serialize"));
         assert_eq!(
             json,
             r#"{"extensions":[{"path":"builtin:mcp","enabled":true,"metadata":{"source":"builtin","scope":"user","origin":"top-level"}}],"skills":[],"prompts":[],"themes":[]}"#
@@ -354,7 +354,7 @@ mod tests {
             message: Some("Installing npm:foo...".into()),
         };
         assert_eq!(
-            serde_json::to_string(&event).expect("serialize"),
+            kiana_json::stringify(&serde_json::to_value(&event).expect("serialize")),
             r#"{"type":"start","action":"install","source":"npm:foo","message":"Installing npm:foo..."}"#
         );
     }
@@ -368,7 +368,7 @@ mod tests {
             installed_path: Some("/tmp/x".into()),
         };
         assert_eq!(
-            serde_json::to_string(&package).expect("serialize"),
+            kiana_json::stringify(&serde_json::to_value(&package).expect("serialize")),
             r#"{"source":"git:github.com/u/r","scope":"project","filtered":true,"installedPath":"/tmp/x"}"#
         );
     }

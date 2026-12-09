@@ -7,10 +7,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kiana_config::keybindings::KeybindingsManager;
 use kiana_session::agent_session::AgentSession;
 use kiana_session::approval_broker::{ApprovalStatus, fold_approvals};
 use kiana_session::subagent::WorkId;
@@ -26,22 +25,22 @@ use kiana_session_core::session_manager::SessionEntry;
 use kiana_session_core::work_protocol::SCHEMA_VERSION;
 use kiana_session_core::work_protocol::foreground::{
     AcceptanceView, AttentionSummary, BudgetSummary, FocusCandidate, FocusResolution, FocusSlot,
-    ForegroundSnapshot, GateOutcome, InboxCounts, RunState, RunTerminal, TerminalOutcome, Verdict,
-    WorkForegroundView, WorkLifecycle,
+    ForegroundSnapshot, GateOutcome, InboxCounts, ReceiptStatus, RunState, RunTerminal,
+    TerminalOutcome, Verdict, WorkForegroundView, WorkLifecycle,
 };
 use kiana_session_core::work_protocol::partitions::{InboxItem, InboxKind};
 use kiana_session_core::work_protocol::sanitize::message_key;
-use kiana_tui::keys::matches_key;
 use kiana_tui::sanitizer::sanitize_single_line;
-use kiana_tui::terminal_colors::Terminal;
-use kiana_tui::text::truncate_to_width;
 use kiana_tui::tui::{Component, OverlayAnchor, OverlayHandle, OverlayOptions, SizeValue};
 
 use crate::workbench::core::inbox::{InboxPriority, InboxRow, InboxView};
-use crate::workbench::core::layout::{ScreenAction, WorkbenchBoard, WorkbenchTab};
+use crate::workbench::core::layout::{WorkbenchBoard, WorkbenchTab};
 use crate::workbench::core::store::{SharedWorkbenchStore, WorkbenchStore};
 
-use super::{InteractiveMode, InteractiveModeInner, SharedComponent};
+mod overlay;
+
+use self::overlay::WorkbenchOverlay;
+use super::{InteractiveMode, SharedComponent};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WorkbenchLens {
@@ -109,6 +108,8 @@ pub(crate) struct WorkbenchUiState {
     pub(crate) store: SharedWorkbenchStore,
     pub(crate) board: Rc<RefCell<WorkbenchBoard>>,
     pub(crate) inline_strip: Option<Rc<RefCell<InlineWorkStrip>>>,
+    pub(crate) cockpit_timeline: super::events::cockpit_timeline::CockpitTimeline,
+    pub(crate) fleet: Option<((String, String), kiana_session::fleet::Fleet)>,
     overlay_handle: Option<Box<dyn OverlayHandle>>,
     overlay_open: Rc<Cell<bool>>,
     candidates: Vec<WorkCandidateRef>,
@@ -116,7 +117,6 @@ pub(crate) struct WorkbenchUiState {
     active_lens: WorkbenchLens,
     refresh_scheduled: bool,
 }
-
 impl Default for WorkbenchUiState {
     fn default() -> Self {
         let store = WorkbenchStore::default().shared();
@@ -125,6 +125,8 @@ impl Default for WorkbenchUiState {
             store,
             board,
             inline_strip: None,
+            cockpit_timeline: Default::default(),
+            fleet: None,
             overlay_handle: None,
             overlay_open: Rc::new(Cell::new(false)),
             candidates: Vec::new(),
@@ -134,8 +136,11 @@ impl Default for WorkbenchUiState {
         }
     }
 }
-
 impl WorkbenchUiState {
+    fn accepts_refresh(&self, seq: u64, projected_session: &str, current_session: &str) -> bool {
+        self.next_seq == seq.saturating_add(1) && projected_session == current_session
+    }
+
     pub(crate) fn is_overlay_open(&self) -> bool {
         self.overlay_open.get() && self.overlay_handle.is_some()
     }
@@ -170,131 +175,6 @@ impl Component for InlineWorkStrip {
 
     fn handles_input(&self) -> bool {
         false
-    }
-}
-
-struct WorkbenchOverlay {
-    weak: Weak<RefCell<InteractiveModeInner>>,
-    board: Rc<RefCell<WorkbenchBoard>>,
-    terminal: Rc<RefCell<Box<dyn Terminal>>>,
-    keybindings: std::sync::Arc<KeybindingsManager>,
-}
-
-impl Component for WorkbenchOverlay {
-    fn render(&mut self, width: usize) -> Vec<String> {
-        if width == 0 {
-            return Vec::new();
-        }
-        let rows = self.terminal.borrow().rows().max(8);
-        let board_rows = rows.saturating_sub(1).max(6);
-        let mut lines = self.board.borrow().render_board(width, board_rows);
-        let hint = "Esc/q close · Tab pane · Up/Down scroll · F4 Inbox · F5-F10 lenses · Alt+1-9 focus · r refresh";
-        lines.push(truncate_to_width(hint, width, "…", false));
-        lines
-    }
-
-    fn handles_input(&self) -> bool {
-        true
-    }
-
-    fn handle_input(&mut self, data: &str) {
-        let action = self.board.borrow_mut().state.handle_key(data);
-        match action {
-            ScreenAction::LeaveAltScreen => {
-                self.dispatch(|mode| mode.close_workbench());
-                return;
-            }
-            ScreenAction::EnterAltScreen | ScreenAction::Redraw => {
-                self.dispatch(|mode| mode.request_render());
-                return;
-            }
-            ScreenAction::Unhandled => {}
-        }
-
-        if data == "q" || data == "Q" {
-            self.dispatch(|mode| mode.close_workbench());
-            return;
-        }
-        if data == "j" {
-            self.board.borrow_mut().state.handle_key("\x1b[B");
-            self.dispatch(|mode| mode.request_render());
-            return;
-        }
-        if data == "k" {
-            self.board.borrow_mut().state.handle_key("\x1b[A");
-            self.dispatch(|mode| mode.request_render());
-            return;
-        }
-        if data == "r" || data == "R" {
-            self.dispatch_async(|mut mode| async move {
-                mode.refresh_workbench_now().await;
-            });
-            return;
-        }
-
-        // Check configured `app.work.*` bindings (including F4–F10 and Alt+1..9).
-        for binding in kiana_config::keybindings::work_keybinding_slash_equivalents() {
-            if self.keybindings.matches(data, binding.id) {
-                let id = binding.id;
-                self.dispatch(move |mode| mode.handle_work_action(id));
-                return;
-            }
-        }
-        // Built-in default fallbacks when keys are remapped or forwarded directly.
-        let fallback_lens = if matches_key(data, "f5") {
-            Some(WorkbenchLens::Approvals)
-        } else if matches_key(data, "f6") {
-            Some(WorkbenchLens::Receipts)
-        } else if matches_key(data, "f7") {
-            Some(WorkbenchLens::Evidence)
-        } else if matches_key(data, "f8") {
-            Some(WorkbenchLens::Budget)
-        } else if matches_key(data, "f9") {
-            Some(WorkbenchLens::Decisions)
-        } else if matches_key(data, "f10") {
-            Some(WorkbenchLens::Memory)
-        } else {
-            None
-        };
-        if let Some(lens) = fallback_lens {
-            self.dispatch_async(move |mut mode| async move {
-                mode.open_workbench(lens).await;
-            });
-            return;
-        }
-        for idx in 1..=9usize {
-            let key = format!("alt+{idx}");
-            if matches_key(data, &key) {
-                self.dispatch_async(move |mut mode| async move {
-                    mode.focus_work_candidate(idx - 1).await;
-                });
-                return;
-            }
-        }
-    }
-}
-
-impl WorkbenchOverlay {
-    fn dispatch(&self, f: impl FnOnce(&mut InteractiveMode) + 'static) {
-        let weak = self.weak.clone();
-        tokio::task::spawn_local(async move {
-            if let Some(inner) = weak.upgrade() {
-                let mut mode = InteractiveMode { inner };
-                f(&mut mode);
-            }
-        });
-    }
-
-    fn dispatch_async<Fut>(&self, f: impl FnOnce(InteractiveMode) -> Fut + 'static)
-    where
-        Fut: std::future::Future<Output = ()> + 'static,
-    {
-        let weak = self.weak.clone();
-        tokio::task::spawn_local(async move {
-            if let Some(inner) = weak.upgrade() {
-                f(InteractiveMode { inner }).await;
-            }
-        });
     }
 }
 
@@ -459,7 +339,7 @@ impl InteractiveMode {
             .get(index)
             .cloned();
         let Some(candidate) = candidate else {
-            self.show_warning(&format!("No Work candidate at Alt+{}", index + 1));
+            self.show_warning(&format!("No Work candidate in slot {}", index + 1));
             return;
         };
         let Some(work_id) = candidate.work_id else {
@@ -469,7 +349,10 @@ impl InteractiveMode {
             ));
             return;
         };
-        self.session().set_active_work(Some(work_id));
+        if let Err(error) = self.session().work_engine().focus(work_id).await {
+            self.show_warning(&error.to_string());
+            return;
+        }
         self.refresh_workbench_now().await;
         self.show_status(&format!("Focused Work {}", candidate.label));
     }
@@ -487,6 +370,7 @@ impl InteractiveMode {
         };
 
         let projected = project_live_session(&session, watermark_seq, lens).await;
+        let session_id = self.session().session_id();
         let chinese = self
             .inner
             .borrow()
@@ -496,15 +380,32 @@ impl InteractiveMode {
             .starts_with("zh");
 
         let has_works = !projected.snapshot.work_views.is_empty();
-        let show_inline = settings.enabled && has_works;
+        let show_inline = settings.enabled && (has_works || projected.snapshot.incomplete);
 
         let remount = {
             let mut inner = self.inner.borrow_mut();
+            let focus_keys = (1..=9)
+                .map(|index| {
+                    let keys = inner
+                        .keybindings
+                        .get_keys(&format!("app.work.focus.{index}"));
+                    super::format_key_text(
+                        &keys.join("/"),
+                        super::KeyTextFormatOptions { capitalize: true },
+                    )
+                })
+                .collect();
             let state = &mut inner.workbench_ui;
+            if !state.accepts_refresh(watermark_seq, &projected.snapshot.session_id, &session_id) {
+                return;
+            }
             {
                 let mut store = state.store.borrow_mut();
+                if store.install_snapshot(projected.snapshot).is_err() {
+                    return;
+                }
                 store.set_read_only(settings.readonly);
-                if store.install_snapshot(projected.snapshot).is_ok() {
+                {
                     store.set_inbox(projected.inbox);
                     for (uid, entries) in projected.timelines {
                         store.set_timeline(uid, entries);
@@ -514,6 +415,7 @@ impl InteractiveMode {
             {
                 let mut board = state.board.borrow_mut();
                 board.content.drawer = projected.drawer;
+                board.content.focus_keys = Some(focus_keys);
                 board.content.filtered_empty = false;
             }
             state.candidates = projected.candidates;
@@ -667,17 +569,15 @@ async fn project_live_session(
     };
 
     let ledger = DurableWorkLedgerV3::new(store.root(), &session_id);
-    let mut v3_works = ledger
-        .snapshot()
-        .await
+    let snapshot = ledger.snapshot().await;
+    let headers = store.list_work_headers(&session_id).await;
+    let incomplete = snapshot.is_err() || headers.is_err();
+    let mut v3_works = snapshot
         .ok()
         .flatten()
         .map(|snap| snap.works)
         .unwrap_or_default();
-    let legacy_works = store
-        .list_work_headers(&session_id)
-        .await
-        .unwrap_or_default();
+    let legacy_works = headers.unwrap_or_default();
     let active_work_id = session.active_work();
 
     let mut work_views = Vec::new();
@@ -756,7 +656,7 @@ async fn project_live_session(
                 ..Default::default()
             },
             work_views,
-            incomplete: false,
+            incomplete,
         },
         inbox,
         candidates: candidate_refs,
@@ -807,7 +707,24 @@ fn project_work_view(
                 .filter(|_| state == RunState::Terminal)
                 .map(Into::into),
         },
-        last_receipt_status: None,
+        last_receipt_status: legacy.and_then(|header| {
+            header
+                .runs
+                .values()
+                .filter_map(|run| Some((run.run_seq, run.terminal_result()?)))
+                .max_by_key(|(seq, _)| *seq)
+                .map(|(_, result)| {
+                    match result.terminal {
+                        WorkTerminal::Success { .. } => ReceiptStatus::Completed,
+                        WorkTerminal::Failed { .. } | WorkTerminal::TimedOut { .. } => {
+                            ReceiptStatus::Failed
+                        }
+                        WorkTerminal::Cancelled { .. } => ReceiptStatus::Cancelled,
+                        _ => ReceiptStatus::Interrupted,
+                    }
+                    .into()
+                })
+        }),
         acceptance,
         budget_summary: BudgetSummary {
             used_micro_usd,
@@ -1028,7 +945,7 @@ fn build_lens_drawer(
                                 "{run_id}#{} · {} · {}",
                                 item.seq,
                                 item.tool,
-                                &item.output_sha256[..item.output_sha256.len().min(12)]
+                                digest_prefix(&item.output_sha256)
                             )));
                         }
                     }
@@ -1128,3 +1045,10 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
+
+fn digest_prefix(value: &str) -> String {
+    value.chars().take(12).collect()
+}
+
+#[cfg(test)]
+mod refresh_tests;

@@ -131,18 +131,15 @@ impl Workspace {
     }
 
     fn write_global_settings(&self, value: &Value) {
-        std::fs::write(
-            self.settings_path(),
-            serde_json::to_string_pretty(value).expect("json"),
-        )
-        .expect("write settings");
+        std::fs::write(self.settings_path(), kiana_json::stringify_pretty(value, 2))
+            .expect("write settings");
     }
 
     fn write_project_settings(&self, value: &Value) {
         std::fs::create_dir_all(self.project_dir.join(".kiana")).expect("create .kiana");
         std::fs::write(
             self.project_settings_path(),
-            serde_json::to_string_pretty(value).expect("json"),
+            kiana_json::stringify_pretty(value, 2),
         )
         .expect("write project settings");
     }

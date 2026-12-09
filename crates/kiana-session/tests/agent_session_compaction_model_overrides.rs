@@ -17,13 +17,13 @@ use kiana_ai::types::{
     AssistantContentBlock, Message, StopReason, TextContent, TextKind, Usage, UsageCost,
     UserContent, UserContentBlock, UserMessage, UserRole,
 };
-use kiana_compaction::compaction::CompactionSettings;
 use kiana_config::settings::compaction::CompactionModelRef;
 use kiana_ext_api::events::{
     CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
     SessionBeforeCompactResult, SessionEvent,
 };
 use kiana_session::agent_session::{AgentSessionEvent, ModelMutationOptions, PromptOptions};
+use kiana_session_core::compaction::CompactionSettings;
 use serde_json::json;
 
 fn now_ms() -> i64 {
@@ -130,17 +130,19 @@ async fn run_compaction_path(path: &str) {
                         Ok(Some(ExtensionEventResult::SessionBeforeCompact(
                             SessionBeforeCompactResult {
                                 cancel: None,
-                                compaction: Some(kiana_compaction::compaction::CompactionResult {
-                                    summary: "compacted history".to_string(),
-                                    first_kept_entry_id: before
-                                        .preparation
-                                        .first_kept_entry_id
-                                        .clone(),
-                                    tokens_before: before.preparation.tokens_before,
-                                    estimated_tokens_after: None,
-                                    usage: None,
-                                    details: None,
-                                }),
+                                compaction: Some(
+                                    kiana_session_core::compaction::CompactionResult {
+                                        summary: "compacted history".to_string(),
+                                        first_kept_entry_id: before
+                                            .preparation
+                                            .first_kept_entry_id
+                                            .clone(),
+                                        tokens_before: before.preparation.tokens_before,
+                                        estimated_tokens_after: None,
+                                        usage: None,
+                                        details: None,
+                                    },
+                                ),
                             },
                         )))
                     })
@@ -305,7 +307,7 @@ async fn uses_the_newly_selected_model_without_changing_ordinary_settings() {
                                 SessionBeforeCompactResult {
                                     cancel: None,
                                     compaction: Some(
-                                        kiana_compaction::compaction::CompactionResult {
+                                        kiana_session_core::compaction::CompactionResult {
                                             summary: "big model summary".to_string(),
                                             first_kept_entry_id: before
                                                 .preparation

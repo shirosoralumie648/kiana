@@ -104,8 +104,17 @@ fn terminal_title_and_notification_contain_only_their_own_control_sequences() {
     let mut terminal = ProcessTerminal::with_output(Box::new(Output(output.clone())));
     terminal.set_title("title\x1b]2;forged\x07\u{202e}");
     terminal.notify("kiana\u{200e}", "message\x1b]777;forged\x1b\\\r");
-    assert_eq!(
-        &*output.lock().unwrap(),
-        b"\x1b]0;title\x07\x1b]9;kiana: message\x07"
-    );
+    let bytes = output.lock().unwrap();
+    let data = std::str::from_utf8(&bytes).unwrap();
+    let notification = data.strip_prefix("\x1b]0;title\x07").unwrap();
+    assert!(!notification.contains("forged"));
+    assert!(!notification.contains(['\u{200e}', '\u{202e}', '\r']));
+    if !notification.is_empty() {
+        assert!(notification.contains("kiana") && notification.contains("message"));
+        assert!(
+            ["]9;", "]99;", "]777;"]
+                .iter()
+                .any(|prefix| notification.contains(prefix))
+        );
+    }
 }

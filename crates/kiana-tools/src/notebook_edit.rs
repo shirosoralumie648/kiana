@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kiana_agent_core::types::{
@@ -21,10 +21,11 @@ use crate::definition::wrap_tool_definition;
 use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    PriorReadStatus, ReadRecord, ReadStateRegistry, ToolOperationError, effective_cwd,
+    PriorReadStatus, ReadRecord, ReadScope, ReadStateRegistry, ToolOperationError, effective_cwd,
     file_changed_since_read_error, fingerprint_bytes, prior_read_verification_error,
     read_before_write_error, read_not_text_error, sandbox_denied_error,
 };
+#[cfg(feature = "tui")]
 use crate::renderers::notebook_edit_renderers;
 
 const NAME: &str = "notebook_edit";
@@ -118,10 +119,7 @@ fn check_cancelled(signal: &CancellationToken) -> Result<(), AgentToolError> {
     Ok(())
 }
 
-fn require_prior_read(
-    state: &ReadStateRegistry,
-    path: &Path,
-) -> Result<ReadRecord, AgentToolError> {
+fn require_prior_read(state: &ReadScope, path: &Path) -> Result<ReadRecord, AgentToolError> {
     match state.check_prior_read(path) {
         // Notebook Read renders cells and records a fingerprint without JSON line ranges.
         PriorReadStatus::Fresh(record) => Ok(record),
@@ -242,115 +240,171 @@ fn apply_edit(
     }
 }
 
-impl NotebookEditExecute {
-    fn edit(
-        &self,
-        absolute_path: &Path,
-        input: NotebookEditInput,
-        policy: &ExecutionPolicy,
-        signal: &CancellationToken,
-    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        check_cancelled(signal)?;
-        let path = policy
-            .check_write_path(absolute_path)
-            .map_err(sandbox_denied_error)?;
-        let before = require_prior_read(&self.read_state, &path)?;
-        let original = fs::read(&path).map_err(|cause| io_error("read", &path, cause))?;
-        if fingerprint_bytes(&original) != before.content_hash {
-            return Err(file_changed_since_read_error(&path, "content hash changed"));
-        }
+struct StagedNotebookEdit {
+    path: PathBuf,
+    before: ReadRecord,
+    mode: EditMode,
+    cell_id: String,
+    cell_index: usize,
+    updated: String,
+    staged: tempfile::NamedTempFile,
+}
 
-        let source = std::str::from_utf8(&original)
-            .map_err(|cause| invalid_notebook(format!("Invalid notebook JSON: {cause}")))?;
-        let mut nb = kiana_json::parse(source.strip_prefix('\u{feff}').unwrap_or(source))
-            .map_err(|cause| invalid_notebook(format!("Invalid notebook JSON: {cause}")))?;
-        let mode = input.edit_mode;
-        let (cell_id, cell_index) = apply_edit(&mut nb, input)?;
-        let mut updated = kiana_json::stringify_pretty(&nb, 1);
-        updated.push('\n');
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
 
-        check_cancelled(signal)?;
-        let parent = path
-            .parent()
-            .expect("a regular file has a parent directory");
-        policy
-            .check_write_path(parent)
-            .map_err(sandbox_denied_error)?;
-        let permissions = writable_permissions(&path)?;
-        writable_permissions(parent)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .map_err(|cause| io_error("open", &path, cause))?;
-
-        let mut staged = tempfile::Builder::new()
-            .prefix(".kiana-notebook-")
-            .suffix(".staging")
-            .tempfile_in(parent)
-            .map_err(|cause| io_error("create", parent, cause))?;
-        staged
-            .write_all(updated.as_bytes())
-            .and_then(|()| staged.as_file().set_permissions(permissions))
-            .and_then(|()| staged.as_file().sync_all())
-            .map_err(|cause| io_error("write", &path, cause))?;
-
-        if policy
-            .check_write_path(absolute_path)
-            .map_err(sandbox_denied_error)?
-            != path
-        {
-            return Err(file_changed_since_read_error(
-                &path,
-                "the write target changed",
-            ));
-        }
-        let current = require_prior_read(&self.read_state, &path)?;
-        if (
-            current.dev,
-            current.ino,
-            current.mtime,
-            current.content_hash,
-        ) != (before.dev, before.ino, before.mtime, before.content_hash)
-        {
-            return Err(file_changed_since_read_error(
-                &path,
-                "the file changed during the edit",
-            ));
-        }
-        check_cancelled(signal)?;
-        if std::env::var_os("KIANA_NOTEBOOK_CRASH_BEFORE_RENAME").is_some_and(|value| value == "1")
-        {
-            // abort skips Drop. Unlink the fully written staging file before injecting the crash.
-            staged
-                .close()
-                .map_err(|cause| io_error("unlink", parent, cause))?;
-            std::process::abort();
-        }
-        staged
-            .persist(&path)
-            .map_err(|cause| io_error("rename", &path, cause.error))?;
-        // Preserve the same scope as Notebook Read, which exposes cells rather than JSON lines.
-        self.read_state
-            .record_write(&path, updated.as_bytes(), false);
-
-        let action = match mode {
-            EditMode::Replace => "Replaced",
-            EditMode::Insert => "Inserted",
-            EditMode::Delete => "Deleted",
-        };
-        Ok(AgentToolResult {
-            content: vec![UserContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: format!("{action} cell {cell_id:?} in notebook {}.", path.display()),
-                text_signature: None,
-            })],
-            details: json!({"cell_id": cell_id, "cell_index": cell_index, "edit_mode": mode}),
-            structured_content: None,
-            usage: None,
-            is_error: None,
-            terminate: None,
-        })
+    if let Ok(dir) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)
+    {
+        let _ = dir.sync_all();
     }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) {}
+
+fn prepare_edit(
+    absolute_path: &Path,
+    input: NotebookEditInput,
+    policy: &ExecutionPolicy,
+    signal: &CancellationToken,
+    read_state: &ReadScope,
+) -> Result<StagedNotebookEdit, AgentToolError> {
+    check_cancelled(signal)?;
+    crate::atomic_write::reject_terminal_link(absolute_path).map_err(operation_error)?;
+    let path = policy
+        .check_write_path(absolute_path)
+        .map_err(sandbox_denied_error)?;
+    let before = require_prior_read(read_state, &path)?;
+    let original = fs::read(&path).map_err(|cause| io_error("read", &path, cause))?;
+    if fingerprint_bytes(&original) != before.content_hash {
+        return Err(file_changed_since_read_error(&path, "content hash changed"));
+    }
+
+    let source = std::str::from_utf8(&original)
+        .map_err(|cause| invalid_notebook(format!("Invalid notebook JSON: {cause}")))?;
+    let mut nb = kiana_json::parse(source.strip_prefix('\u{feff}').unwrap_or(source))
+        .map_err(|cause| invalid_notebook(format!("Invalid notebook JSON: {cause}")))?;
+    let mode = input.edit_mode;
+    let (cell_id, cell_index) = apply_edit(&mut nb, input)?;
+    let mut updated = kiana_json::stringify_pretty(&nb, 1);
+    updated.push('\n');
+
+    check_cancelled(signal)?;
+    let parent = path
+        .parent()
+        .expect("a regular file has a parent directory");
+    policy
+        .check_write_path(parent)
+        .map_err(sandbox_denied_error)?;
+    let permissions = writable_permissions(&path)?;
+    writable_permissions(parent)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|cause| io_error("open", &path, cause))?;
+
+    let mut staged = tempfile::Builder::new()
+        .prefix(".kiana-notebook-")
+        .suffix(".staging")
+        .tempfile_in(parent)
+        .map_err(|cause| io_error("create", parent, cause))?;
+    staged
+        .write_all(updated.as_bytes())
+        .and_then(|()| staged.as_file().set_permissions(permissions))
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|cause| io_error("write", &path, cause))?;
+
+    Ok(StagedNotebookEdit {
+        path,
+        before,
+        mode,
+        cell_id,
+        cell_index,
+        updated,
+        staged,
+    })
+}
+
+fn commit_edit(
+    absolute_path: &Path,
+    staged: StagedNotebookEdit,
+    policy: &ExecutionPolicy,
+    signal: &CancellationToken,
+    read_state: &ReadScope,
+) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+    let StagedNotebookEdit {
+        path,
+        before,
+        mode,
+        cell_id,
+        cell_index,
+        updated,
+        staged,
+    } = staged;
+    let parent = path
+        .parent()
+        .expect("a regular file has a parent directory");
+    crate::atomic_write::reject_terminal_link(absolute_path).map_err(operation_error)?;
+    if policy
+        .check_write_path(absolute_path)
+        .map_err(sandbox_denied_error)?
+        != path
+    {
+        return Err(file_changed_since_read_error(
+            &path,
+            "the write target changed",
+        ));
+    }
+    let current = require_prior_read(read_state, &path)?;
+    if (
+        current.dev,
+        current.ino,
+        current.mtime,
+        current.content_hash,
+    ) != (before.dev, before.ino, before.mtime, before.content_hash)
+    {
+        return Err(file_changed_since_read_error(
+            &path,
+            "the file changed during the edit",
+        ));
+    }
+    check_cancelled(signal)?;
+    // Test-only crash injection for `tests/notebook_edit_atomic.rs`; excluded from release builds.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("KIANA_NOTEBOOK_CRASH_BEFORE_RENAME").is_some_and(|value| value == "1") {
+        staged
+            .close()
+            .map_err(|cause| io_error("unlink", parent, cause))?;
+        std::process::abort();
+    }
+    staged
+        .persist(&path)
+        .map_err(|cause| io_error("rename", &path, cause.error))?;
+    sync_parent_dir(parent);
+    // Preserve the same scope as Notebook Read, which exposes cells rather than JSON lines.
+    read_state.record_write(&path, updated.as_bytes(), false);
+
+    let action = match mode {
+        EditMode::Replace => "Replaced",
+        EditMode::Insert => "Inserted",
+        EditMode::Delete => "Deleted",
+    };
+    Ok(AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: format!("{action} cell {cell_id:?} in notebook {}.", path.display()),
+            text_signature: None,
+        })],
+        details: json!({"cell_id": cell_id, "cell_index": cell_index, "edit_mode": mode}),
+        structured_content: None,
+        usage: None,
+        is_error: None,
+        terminate: None,
+    })
 }
 
 impl ToolDefinitionExecute for NotebookEditExecute {
@@ -380,6 +434,7 @@ impl ToolDefinitionExecute for NotebookEditExecute {
                     "Cell type is required when using edit_mode=insert.",
                 ));
             }
+            let read_state = self.read_state.for_context(ctx.as_ref());
             let cwd = effective_cwd(&ctx, &self.cwd);
             let path = resolve_to_cwd(&input.notebook_path, &cwd);
             let policy = self
@@ -390,7 +445,22 @@ impl ToolDefinitionExecute for NotebookEditExecute {
                 biased;
                 () = signal.cancelled() => Err(error("AbortError", "Operation aborted")),
                 result = try_with_file_mutation_queue(path.clone(), || async {
-                    self.edit(&path, input, &policy, &signal)
+                    let prepare_path = path.clone();
+                    let prepare_policy = Arc::clone(&policy);
+                    let prepare_signal = signal.clone();
+                    let prepare_read_state = Arc::clone(&read_state);
+                    let staged = tokio::task::spawn_blocking(move || {
+                        prepare_edit(
+                            &prepare_path,
+                            input,
+                            &prepare_policy,
+                            &prepare_signal,
+                            &prepare_read_state,
+                        )
+                    })
+                    .await
+                    .map_err(|cause| error("NotebookIoError", cause.to_string()))??;
+                    commit_edit(&path, staged, &policy, &signal, &read_state)
                 }) => result.map_err(operation_error)?,
             }
         })
@@ -403,6 +473,7 @@ pub fn create_notebook_edit_tool_definition(
     options: Option<NotebookEditToolOptions>,
 ) -> ToolDefinition {
     let options = options.unwrap_or_default();
+    #[cfg(feature = "tui")]
     let renderers = notebook_edit_renderers();
     ToolDefinition {
         name: NAME.to_owned(),
@@ -423,6 +494,7 @@ pub fn create_notebook_edit_tool_definition(
             "additionalProperties": false
         }),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: None,
@@ -438,7 +510,9 @@ pub fn create_notebook_edit_tool_definition(
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
             execution_policy: options.execution_policy,
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }
@@ -449,4 +523,42 @@ pub fn create_notebook_edit_tool(
     options: Option<NotebookEditToolOptions>,
 ) -> AgentTool {
     wrap_tool_definition(create_notebook_edit_tool_definition(cwd, options), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_terminal_symlinks_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.ipynb");
+        let link = dir.path().join("link.ipynb");
+        let original = r#"{"cells":[{"cell_type":"code","id":"c1","metadata":{},"outputs":[],"execution_count":null,"source":"x = 1"}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+        fs::write(&target, original).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let registry = ReadStateRegistry::new();
+        registry.record_full_read(&target).unwrap();
+        let policy = ExecutionPolicy::new(
+            kiana_sandbox::SandboxPolicy::workspace_write(dir.path()),
+            dir.path(),
+        );
+        let input = NotebookEditInput {
+            notebook_path: "link.ipynb".to_owned(),
+            cell_id: Some("c1".to_owned()),
+            new_source: "x = 2".to_owned(),
+            cell_type: None,
+            edit_mode: EditMode::Replace,
+        };
+        let err = match prepare_edit(&link, input, &policy, &CancellationToken::new(), &registry) {
+            Ok(_) => panic!("terminal symlink must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.name.as_deref(), Some("ELOOP"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
 }

@@ -37,7 +37,7 @@ impl Workspace {
         let agent_dir = dir.path().join("agent");
         fs::create_dir(&cwd).unwrap();
         fs::create_dir(&agent_dir).unwrap();
-        let project = ScopePaths::project_at(&cwd);
+        let project = ScopePaths::at_root(MemoryScope::Project, dir.path().join("project-memory"));
         let user = ScopePaths::at_root(MemoryScope::User, dir.path().join("user-memory"));
         let workspace = Self {
             dir,
@@ -54,6 +54,7 @@ impl Workspace {
         let mut settings = json!({
             "memory": {
                 "enabled": true,
+                "root": self.project.root,
                 "userRoot": self.user.root,
                 "lockTimeoutMs": 100,
             },
@@ -174,14 +175,17 @@ async fn memory_cli_list_json_snapshot_and_readonly() {
     let mut empty = Workspace::new();
     // Also exercise an agent directory that overlaps the project config path.
     empty.agent_dir = empty.cwd.join(".kiana");
+    let default_project = ScopePaths::project_at(&empty.cwd);
     let empty_list: Value = serde_json::from_str(
         &empty
             .success(&["list", "--scope", "project", "--json"])
             .await,
     )
     .unwrap();
+    assert_eq!(empty_list["scopes"][0]["root"], json!(default_project.root));
     assert_eq!(empty_list["scopes"][0]["exists"], false);
     assert!(!empty.agent_dir.exists());
+    assert!(!default_project.root.exists());
 
     let workspace = Workspace::new();
     let empty_list: Value =
@@ -195,6 +199,7 @@ async fn memory_cli_list_json_snapshot_and_readonly() {
     workspace.failure(&["show", "missing", "--json"]).await;
     workspace.failure(&["audit", "--json"]).await;
     assert!(!workspace.cwd.join(".kiana").exists());
+    assert!(!workspace.project.root.exists());
     assert!(!workspace.user.root.exists());
 
     seed_both(&workspace);
@@ -281,7 +286,7 @@ async fn memory_cli_status_and_help() {
         workspace.normalized_paths(&status),
         concat!(
             r#"{"enabled":true,"autoExtract":false,"scopes":["#,
-            r#"{"scope":"project","root":"[TMP]/workspace/.kiana/memory","exists":false,"revision":null,"entries":0,"summaryBytes":0},"#,
+            r#"{"scope":"project","root":"[TMP]/project-memory","exists":false,"revision":null,"entries":0,"summaryBytes":0},"#,
             r#"{"scope":"user","root":"[TMP]/user-memory","exists":false,"revision":null,"entries":0,"summaryBytes":0}],"#,
             r#""writes":{"requireApproval":true,"rememberApproval":true,"autoApproveSources":["extraction"]},"#,
             r#""diagnostics":[],"lastExtraction":null}"#,
@@ -499,7 +504,13 @@ async fn memory_rebuild_reports_lock_timeout() {
         (100..DEFAULT_LOCK_TIMEOUT_MS).contains(&elapsed),
         "{stderr}"
     );
-    assert_eq!(path.trim_end(), lock.path().to_string_lossy());
+    assert_eq!(
+        path.trim_end(),
+        format!(
+            "{}. Another process may be writing. Retry when it finishes.",
+            lock.path().display()
+        )
+    );
     assert_eq!(fs::read(index).unwrap(), CORRUPT);
     assert!(!workspace.backup().exists());
     drop(lock);

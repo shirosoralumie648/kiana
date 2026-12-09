@@ -87,15 +87,15 @@ async fn rejects_function_call_arguments_done_without_a_string_arguments_field()
 
     assert_eq!(
         run_done_arguments(None).await.unwrap_err(),
-        "Cannot read properties of undefined (reading 'startsWith')"
+        "The Responses tool-call completion event is missing arguments. Retry or check the gateway's event format."
     );
     assert_eq!(
         run_done_arguments(Some(Value::Null)).await.unwrap_err(),
-        "Cannot read properties of null (reading 'startsWith')"
+        "The Responses tool-call completion event contains null for arguments. Retry or check the gateway's event format."
     );
     assert_eq!(
         run_done_arguments(Some(json!(42))).await.unwrap_err(),
-        "text.startsWith is not a function"
+        "The Responses tool-call completion event contains a non-string arguments field. Retry or check the gateway's event format."
     );
 }
 
@@ -125,7 +125,9 @@ async fn reports_the_type_error_when_a_stream_omits_arguments_on_the_done_event(
     assert_eq!(message.stop_reason, StopReason::Error);
     assert_eq!(
         message.error_message.as_deref(),
-        Some("Cannot read properties of undefined (reading 'startsWith')")
+        Some(
+            "The Responses tool-call completion event is missing arguments. Retry or check the gateway's event format."
+        )
     );
 }
 

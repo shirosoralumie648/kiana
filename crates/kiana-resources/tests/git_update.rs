@@ -186,7 +186,7 @@ async fn should_skip_reset_clean_and_install_when_already_up_to_date() {
         .collect();
     assert!(
         command_lines.contains(
-            &"git fetch --prune --no-tags origin +refs/heads/main:refs/remotes/origin/main"
+            &"git fetch --prune --no-tags -- origin +refs/heads/main:refs/remotes/origin/main"
                 .to_string()
         ),
         "commands: {command_lines:?}"
@@ -195,12 +195,12 @@ async fn should_skip_reset_clean_and_install_when_already_up_to_date() {
     assert!(
         !command_lines
             .iter()
-            .any(|line| line == "git reset --hard @{upstream}")
+            .any(|line| line.starts_with("git reset --hard @{upstream}"))
     );
     assert!(
         !command_lines
             .iter()
-            .any(|line| line == "git reset --hard origin/HEAD")
+            .any(|line| line.starts_with("git reset --hard origin/HEAD"))
     );
     assert!(!command_lines.contains(&"git clean -fdx".to_string()));
     assert!(

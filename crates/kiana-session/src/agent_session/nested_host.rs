@@ -72,19 +72,8 @@ pub(super) struct CommandSources {
 }
 
 /// 嵌套工具调用的宿主（实现 `NestedToolCallHost`）。
-///
-/// TS 的 `getTools` 是活回调（`() => this._getCallableTools()`），因此这里每次读取都
-/// 重新解析；`NestedToolCallHost::get_tools` 返回借用切片，所以刷新后的快照必须是稳定
-/// 地址（见 [`SessionNestedHost::get_tools`]）。
 pub(super) struct SessionNestedHost {
     pub(super) core: Weak<Core>,
-    pub(super) tools: Mutex<NestedToolCache>,
-}
-
-/// `get_tools` 的稳定快照缓存。
-pub(super) struct NestedToolCache {
-    pub(super) signature: Vec<(String, Option<kiana_agent_core::types::ToolExecutionMode>)>,
-    pub(super) tools: &'static [AgentTool],
 }
 
 /// 把嵌套工具执行事件发给扩展与公开监听者（TS `NestedToolCallRunner.emit` 的宿主实现）。
@@ -208,24 +197,11 @@ fn nested_no_assistant_outcome(tool_call: AgentToolCall) -> AgentToolCallOutcome
 }
 
 impl NestedToolCallHost for SessionNestedHost {
-    fn get_tools(&self) -> &[AgentTool] {
-        // 与 TS 的活回调一致：按调用时的 callable 工具集决定独占执行（`run_tool_call`
-        // 本身已经重新解析工具）。返回类型是借用切片，因此快照只在签名变化时替换；
-        // 旧快照泄漏是有界的（每次工具集/执行模式变化一次）。
-        let Some(core) = self.core.upgrade() else {
-            return &[];
-        };
-        let current = core.get_callable_tools();
-        let signature: Vec<(String, Option<kiana_agent_core::types::ToolExecutionMode>)> = current
-            .iter()
-            .map(|tool| (tool.name.clone(), tool.execution_mode))
-            .collect();
-        let mut cache = lock(&self.tools);
-        if cache.signature != signature {
-            cache.tools = Box::leak(current.into_boxed_slice());
-            cache.signature = signature;
-        }
-        cache.tools
+    fn get_tools(&self) -> Vec<AgentTool> {
+        self.core
+            .upgrade()
+            .map(|core| core.get_callable_tools())
+            .unwrap_or_default()
     }
 
     fn is_sequential(&self) -> bool {
@@ -321,8 +297,8 @@ impl NestedToolCallHost for SessionNestedHost {
                         })
                         .await
                         {
-                            Some(result) => result,
-                            None => Some(kiana_agent_core::types::BeforeToolCallResult {
+                            Ok(result) => result,
+                            Err(_) => Some(kiana_agent_core::types::BeforeToolCallResult {
                                 block: Some(true),
                                 reason: Some(
                                     "permission context unavailable: session runtime dispatch failed or is not running"
@@ -348,34 +324,23 @@ impl NestedToolCallHost for SessionNestedHost {
                             }
                         })
                         .await
-                        .flatten()
+                        .unwrap_or_default()
                     })
                 }));
 
-            // `on_update` 是带 `'a` 生命周期的局部 future 工厂，而 `ToolUpdateSink` 要求
-            // `'static + Send + Sync`。sink 由本次 `run_tool_call` 独占，只在其 poll 期间被
-            // 调用（调用栈仍在 `on_update` 的借用期内），因此用裸指针跨过类型系统的 `'a`
-            // 是安全的；本地 future 用同线程 LocalSet 桥同步驱动。
-            struct UpdatePtr<F>(usize, std::marker::PhantomData<fn() -> F>);
-            impl<F> Copy for UpdatePtr<F> {}
-            impl<F> Clone for UpdatePtr<F> {
-                fn clone(&self) -> Self {
-                    *self
-                }
-            }
-            let on_update_ptr =
-                UpdatePtr::<F>(&on_update as *const F as usize, std::marker::PhantomData);
+            let (updates, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let on_update_sink: kiana_agent_core::agent_loop::ToolUpdateSink =
                 Arc::new(move |partial| {
-                    let address = on_update_ptr.0;
+                    let (ack, delivered) = tokio::sync::oneshot::channel();
+                    let sent = updates.send((partial, ack)).is_ok();
                     Box::pin(async move {
-                        // SAFETY: 见上；run_tool_call 在 `on_update` 仍存活时调用 sink。
-                        let on_update = unsafe { &*(address as *const F) };
-                        let _ = run_local_blocking(on_update(partial));
+                        if sent {
+                            let _ = delivered.await;
+                        }
                     })
                 });
 
-            run_tool_call(
+            let execution = run_tool_call(
                 tool_call,
                 RunToolCallOptions {
                     tools,
@@ -386,8 +351,20 @@ impl NestedToolCallHost for SessionNestedHost {
                     signal,
                     on_update: Some(on_update_sink),
                 },
-            )
-            .await
+            );
+            tokio::pin!(execution);
+            loop {
+                tokio::select! {
+                    result = &mut execution => return result,
+                    update = receiver.recv() => match update {
+                        Some((partial, ack)) => {
+                            on_update(partial).await;
+                            let _ = ack.send(());
+                        }
+                        None => return execution.await,
+                    },
+                }
+            }
         })
     }
 
@@ -396,7 +373,7 @@ impl NestedToolCallHost for SessionNestedHost {
         Box::pin(async move {
             // 扩展派发需要同线程 LocalSet（`runner.emit` 是 !Send），但 trait 的 future
             // 带 `Send` 约束：用同步桥把 !Send 部分留在当前线程。
-            dispatch_local(async move {
+            let _ = dispatch_local(async move {
                 if let Some(core) = core.upgrade() {
                     emit_nested_tool_event(&core, event).await;
                 }

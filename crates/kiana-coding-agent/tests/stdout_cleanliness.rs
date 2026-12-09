@@ -110,11 +110,13 @@ fn create_project() -> PathBuf {
     // 项目设置（与 TS 夹具一致）：包源 + npmCommand，只有项目被信任时才加载/生效。
     fs::write(
         root.join("project/.kiana/settings.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "packages": ["npm:fake-package"],
-            "npmCommand": ["/bin/sh", fake_npm.to_string_lossy()],
-        }))
-        .expect("json"),
+        kiana_json::stringify_pretty(
+            &serde_json::json!({
+                "packages": ["npm:fake-package"],
+                "npmCommand": ["/bin/sh", fake_npm.to_string_lossy()],
+            }),
+            2,
+        ),
     )
     .expect("project settings");
     root

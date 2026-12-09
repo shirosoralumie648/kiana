@@ -14,7 +14,7 @@
 //!
 //! # 调用方
 //! - `kiana-session::agent_session`：比较 steering 队列里的用户消息、给会话树节点取文本；
-//! - `kiana-compaction` 与 `kiana-resources`：摘要与 bug report 的上下文拼接；
+//! - `kiana-session-core::compaction` 与 `kiana-resources`：摘要与 bug report 的上下文拼接；
 //! - `kiana-agent-core`、`crate::utils::transcript`、`crate::utils::estimate`：system
 //!   prompt 渲染与 token 估算；
 //! - `crate::api::{anthropic_messages, openai_responses_shared, openai_codex_responses}`：

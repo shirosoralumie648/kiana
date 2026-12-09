@@ -53,6 +53,9 @@
 //! - 搜索语义（`.gitignore`、隐藏文件、`--glob`）必须继续由 ripgrep 决定；不要用
 //!   `ignore`/`globset` 重写这部分逻辑。
 
+mod search;
+
+use search::{GrepMatches, run_remote_search};
 use std::collections::HashMap;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::Arc;
@@ -60,18 +63,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
-use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::tools_manager::ensure_tool_without_status;
 pub use kiana_ext_api::tool_types::{GrepToolDetails, GrepToolInput};
-use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolRenderers};
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
 use crate::find::{PathFilter, path_passes_filter};
 use crate::path_utils::resolve_to_cwd;
 use crate::read::ToolOperationError;
+#[cfg(feature = "tui")]
 use crate::renderers::grep::grep_renderers;
 use crate::truncate::{
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, TruncationOptions, format_size, truncate_head,
@@ -145,6 +147,11 @@ pub fn grep_parameters_schema() -> JsonValue {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait GrepOperations: Send + Sync {
+    /// Workspace backend when the operation resolves paths on a remote daemon.
+    fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
+        None
+    }
+
     /// 路径是否是目录（不存在时错误）。
     async fn is_directory(&self, absolute_path: &Path) -> Result<bool, ToolOperationError>;
     /// 读取文件内容（UTF-8 文本）。
@@ -476,16 +483,28 @@ impl GrepExecute {
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         // 阶段 1：解析 rg。`ensure_tool_without_status` 在工具缺失时会尝试下载，因此这里
         // 可能耗时；最终不可用只返回 None，统一映射成同一条错误。
-        let Some(rg_path) = ensure_tool_without_status("rg").await else {
-            return Err(tool_error(
-                "ripgrep (rg) is not available and could not be downloaded",
-            ));
+        let operations: Arc<dyn GrepOperations> = self
+            .operations
+            .clone()
+            .unwrap_or_else(|| Arc::new(LocalGrepOperations));
+        let remote = operations.remote();
+        let rg_path = if remote.is_none() {
+            Some(ensure_tool_without_status("rg").await.ok_or_else(|| {
+                tool_error("ripgrep (rg) is not available and could not be downloaded")
+            })?)
+        } else {
+            None
         };
-
-        // 阶段 2：解析搜索根与操作实现。顺序是「先确保 rg、再检查路径」，两者同时失败
-        // 时报的是 rg 不可用；`is_directory` 的任何错误都被归为 `Path not found`。
-        let cwd = crate::read::effective_cwd(ctx, &self.cwd);
-        let search_path = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
+        let path = input.path.as_deref().unwrap_or(".");
+        let search_path = if let Some(remote) = remote {
+            remote
+                .resolve_path(path)
+                .await
+                .map_err(|error| tool_error(error.message))?
+        } else {
+            let cwd = crate::read::effective_cwd(ctx, &self.cwd);
+            resolve_to_cwd(path, &cwd)
+        };
         if self
             .path_filter
             .as_ref()
@@ -494,10 +513,6 @@ impl GrepExecute {
             return Err(tool_error("Permission denied: search path is blocked."));
         }
         let search_path_text = search_path.to_string_lossy().into_owned();
-        let operations: Arc<dyn GrepOperations> = self
-            .operations
-            .clone()
-            .unwrap_or_else(|| Arc::new(LocalGrepOperations));
         let is_directory = match operations.is_directory(&search_path).await {
             Ok(is_directory) => is_directory,
             Err(_) => {
@@ -541,123 +556,34 @@ impl GrepExecute {
         args.push(input.pattern.clone());
         args.push(search_path_text.clone());
 
-        // 阶段 4：spawn。stdin 丢弃、stdout/stderr 走管道；stderr 由独立任务读空，
-        // 避免子进程因 stderr 管道写满而阻塞。该任务的读取错误被忽略，只保留文本。
-        let spawn_options = SpawnOptions {
-            stdin: StdioMode::Ignore,
-            stdout: StdioMode::Pipe,
-            stderr: StdioMode::Pipe,
-            ..SpawnOptions::default()
-        };
-        let mut child = spawn_process(&rg_path, &args, &spawn_options).map_err(|error| {
-            tool_error(format!(
-                "Failed to run ripgrep: {}",
-                node_error_message(&error)
-            ))
-        })?;
-
-        let stderr_task = child.stderr.take().map(|mut stderr| {
-            tokio::spawn(async move {
-                let mut text = Vec::new();
-                let _ = stderr.read_to_end(&mut text).await;
-                String::from_utf8_lossy(&text).into_owned()
-            })
-        });
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| tool_error("Failed to run ripgrep: stdout is unavailable"))?;
-        let mut lines = crate::find::LossyLines::new(tokio::io::BufReader::new(stdout));
-
-        let mut match_count: f64 = 0.0;
-        let mut match_limit_reached = false;
-        let mut killed_due_to_limit = false;
-        let mut aborted = false;
-        let mut matches: Vec<RgMatch> = Vec::new();
-        // TS 只在 spawn 之后才注册 abort 监听器（grep.ts:194），而 `addEventListener` 在
-        // 已经 aborted 的 signal 上不会触发：`await ensureTool("rg")` 或
-        // `await ops.isDirectory()` 期间发生的取消被忽略，rg 会跑完并返回匹配结果。
-        // 因此在 spawn 时已经取消的 token 必须永远不进入下面的 abort 分支。
-        let observe_abort = signal.is_some_and(|signal| !signal.is_cancelled());
-        let abort = async move {
-            match signal {
-                Some(signal) if observe_abort => signal.cancelled().await,
-                _ => std::future::pending::<()>().await,
+        let search = match remote {
+            Some(remote) => {
+                run_remote_search(
+                    remote,
+                    args,
+                    signal,
+                    effective_limit,
+                    self.path_filter.clone(),
+                    result_root.to_owned(),
+                )
+                .await?
+            }
+            None => {
+                self.run_local_search(
+                    rg_path.as_deref().expect("local rg path was resolved"),
+                    &args,
+                    signal,
+                    result_root,
+                    effective_limit,
+                )
+                .await?
             }
         };
-        let mut abort = std::pin::pin!(abort);
-
-        // 阶段 5：事件循环。空行（JS trim 后为空）跳过；只有 match 事件计数。abort 分支
-        // 的 `if !aborted` guard 保证 abort 只处理一次；之后循环继续读 stdout，直到
-        // EOF、读错误或达到 limit（后者会再次 kill 并 break）。
-        loop {
-            tokio::select! {
-                _ = abort.as_mut(), if !aborted => {
-                    aborted = true;
-                    let _ = child.start_kill();
-                }
-                line = lines.next_line() => {
-                    match line {
-                        Ok(Some(line)) => {
-                            if kiana_json::js_string::js_trim(&line).is_empty() {
-                                continue;
-                            }
-                            // TS 先 `matchCount++`，再检查 path/lineNumber：`rg` 对非 UTF-8
-                            // 文件名只给 `path.bytes`。无过滤器时这类匹配仍占用 limit。
-                            if let RgEvent::Match(entry) = parse_event(&line) {
-                                if let Some(filter) = &self.path_filter
-                                    && !entry.as_ref().is_some_and(|entry| {
-                                        path_passes_filter(filter, result_root, Path::new(&entry.file_path))
-                                    })
-                                {
-                                    continue;
-                                }
-                                match_count += 1.0;
-                                if let Some(entry) = entry {
-                                    matches.push(entry);
-                                }
-                                if match_count >= effective_limit {
-                                    match_limit_reached = true;
-                                    killed_due_to_limit = true;
-                                    let _ = child.start_kill();
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
-            }
-        }
-
-        // 阶段 6：回收子进程并取回 stderr。即使已经 abort/kill 也要等 `wait` 返回，
-        // 之后才等待 stderr 任务的最终文本。
-        let status = child.wait().await;
-        let stderr = match stderr_task {
-            Some(task) => task.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        let exit_code = match &status {
-            Ok(status) => status.code(),
-            Err(_) => None,
-        };
-
-        // 阶段 7：判定结果。abort 优先于退出码；被 limit 杀掉时直接跳过退出码检查
-        // （此时 `status.code()` 可能为 `None`）；其余只接受 0（有匹配）与 1（无匹配）。
-        if aborted {
-            return Err(tool_error("Operation aborted"));
-        }
-        if !killed_due_to_limit && exit_code != Some(0) && exit_code != Some(1) {
-            let stderr = kiana_json::js_string::js_trim(&stderr);
-            // rg 的 stderr 可能包含过滤后的文件名。
-            let error_message = if self.path_filter.is_none() && !stderr.is_empty() {
-                stderr.to_string()
-            } else {
-                format!("ripgrep exited with code {}", js_exit_code(exit_code))
-            };
-            return Err(tool_error(error_message));
-        }
+        let GrepMatches {
+            matches,
+            count: match_count,
+            limited: match_limit_reached,
+        } = search;
         // 阶段 9：格式化。context 为 0 且事件自带 `lines.text` 时走快路径（不读文件）；
         // 否则读文件展开匹配行与上下文行，逐行截到 500 字符。
         let mut output_lines: Vec<String> = Vec::new();
@@ -826,10 +752,6 @@ fn text_block(text: impl Into<String>) -> UserContentBlock {
     })
 }
 
-// ===========================================================================
-// 定义与工厂
-// ===========================================================================
-
 /// `createGrepToolDefinition(cwd, options?)`。
 ///
 /// 固定字段：`name`/`label` 为 `"grep"`，`description` 是 [`GREP_TOOL_DESCRIPTION`]，
@@ -842,17 +764,18 @@ pub fn create_grep_tool_definition(
 ) -> ToolDefinition {
     let options = options.unwrap_or_default();
     let contribution = grep_tool_system_prompt_contribution();
-    let renderers: ToolRenderers = grep_renderers();
+    #[cfg(feature = "tui")]
+    let renderers = grep_renderers();
     ToolDefinition {
         name: "grep".to_string(),
         label: "grep".to_string(),
         description: GREP_TOOL_DESCRIPTION.to_string(),
         prompt_snippet: Some(contribution.snippet.to_string()),
-        // TS 的 `createGrepToolDefinition` 不设置 `promptGuidelines`（contribution 常量里是
-        // 空数组，但定义对象上该属性是 `undefined`）。
+        // TS 在定义里省略了空的 `promptGuidelines`。
         prompt_guidelines: None,
         parameters: grep_parameters_schema(),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: None,
@@ -862,13 +785,15 @@ pub fn create_grep_tool_definition(
         annotations: None,
         default_active: None,
         prepare_loadout: None,
-        execution_mode: None,
+        execution_mode: Some(kiana_agent_core::ToolExecutionMode::Parallel),
         execute: Arc::new(GrepExecute {
             cwd: cwd.into(),
             operations: options.operations,
             path_filter: options.path_filter,
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }

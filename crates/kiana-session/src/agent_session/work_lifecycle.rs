@@ -1,6 +1,8 @@
 //! 准备 Work 记录、处理后台结果并驱动 Work 生命周期。
 //! 子代理会话入口和分阶段执行使用这里的运行逻辑和辅助函数。
 
+mod background;
+
 use super::*;
 
 impl AgentSession {
@@ -167,95 +169,22 @@ impl AgentSession {
         })
     }
 
-    /// 把 Work 账本的权威终态映射成后台 attempt 的 `TaskOutcome`。
-    ///
-    /// 后台 task 记录不是权威状态：它只承载本次 attempt 的输出与通知。映射必须
-    /// 覆盖 `WorkTerminal` 的全部变体，`Suspended`/`Skipped` 没有对应的 task 状态，
-    /// 按失败上报并保留原因。
-    pub(super) fn background_task_outcome(
-        result: &crate::subagent::WorkResult,
-    ) -> crate::background::TaskOutcome {
-        use crate::background::{BackgroundTaskStatus, TaskOutcome, TaskUsage};
-        use crate::subagent::WorkTerminal;
-
-        let (status, reason, exit_code) = match &result.terminal {
-            WorkTerminal::Success { .. } => (BackgroundTaskStatus::Completed, None, Some(0)),
-            // 崩溃恢复落定的 Work 与 `recovery=fail` 共用 `Failed` 变体，靠
-            // `stopReason=interrupted` 区分。后台 attempt 应报 Interrupted，而不是
-            // 普通 Failed——两者在面板与通知里的恢复语义不同。
-            WorkTerminal::Failed {
-                stop_reason: Some(reason),
-                ..
-            } if reason == "interrupted" => (
-                BackgroundTaskStatus::Interrupted,
-                Some("process_lost".to_string()),
-                None,
-            ),
-            WorkTerminal::Failed { error, .. } => {
-                (BackgroundTaskStatus::Failed, Some(error.clone()), None)
+    fn work_deadline(
+        &self,
+        request: &crate::subagent::WorkRequest,
+        work_options: &crate::subagent::WorkOptions,
+    ) -> Option<std::time::Instant> {
+        let now = std::time::Instant::now();
+        work_options.timeout_seconds.and_then(|seconds| {
+            let deadline = now.checked_add(std::time::Duration::from_secs(seconds));
+            if deadline.is_none() {
+                self.record_continuity_diagnostic(format!(
+                    "work {} timeout {}s exceeds the clock range; running without a deadline",
+                    request.work_id.0, seconds
+                ));
             }
-            WorkTerminal::Cancelled { reason } => (
-                BackgroundTaskStatus::Cancelled,
-                Some(reason.clone().unwrap_or_else(|| "cancelled".to_string())),
-                None,
-            ),
-            WorkTerminal::TimedOut { reason } => {
-                (BackgroundTaskStatus::TimedOut, reason.clone(), None)
-            }
-            WorkTerminal::Suspended { reason } => {
-                (BackgroundTaskStatus::Failed, Some(reason.clone()), None)
-            }
-            WorkTerminal::Skipped { reason } => {
-                (BackgroundTaskStatus::Failed, Some(reason.clone()), None)
-            }
-        };
-        let output = match &result.terminal {
-            WorkTerminal::Success {
-                output: Some(value),
-            } => format!(
-                "{}\n",
-                kiana_json::stringify(&kiana_json::normalize_numbers(value.clone()))
-            ),
-            _ => String::new(),
-        };
-        TaskOutcome {
-            status,
-            reason,
-            exit_code,
-            output,
-            usage: TaskUsage {
-                input_tokens: result.usage.input_tokens,
-                output_tokens: result.usage.output_tokens,
-                total_tokens: result.usage.total_tokens,
-            },
-            acceptance: result
-                .acceptance
-                .as_ref()
-                .map(|acceptance| acceptance.report.clone()),
-        }
-    }
-
-    /// 后台 attempt 已随进程丢失、但 Work 仍可能被显式恢复时写入的 task 终态。
-    pub(super) fn background_attempt_never_started() -> crate::background::TaskOutcome {
-        crate::background::TaskOutcome {
-            status: crate::background::BackgroundTaskStatus::Interrupted,
-            reason: Some("never_started".to_string()),
-            exit_code: None,
-            output: String::new(),
-            usage: crate::background::TaskUsage::default(),
-            acceptance: None,
-        }
-    }
-
-    pub(super) fn background_attempt_interrupted() -> crate::background::TaskOutcome {
-        crate::background::TaskOutcome {
-            status: crate::background::BackgroundTaskStatus::Interrupted,
-            reason: Some("process_lost".to_string()),
-            exit_code: None,
-            output: String::new(),
-            usage: crate::background::TaskUsage::default(),
-            acceptance: None,
-        }
+            deadline
+        })
     }
 
     pub(super) fn work_resume_binding(
@@ -301,7 +230,7 @@ impl AgentSession {
         launch: WorkLaunch,
     ) -> Result<crate::subagent::WorkRunOutcome, crate::subagent::SubagentError> {
         use crate::subagent::work::{SystemWorkClock, WorkClock, WorkEventKind, emit_work_event};
-        use crate::subagent::work_store::{WorkBegin, WorkLiveGuard};
+        use crate::subagent::work_store::WorkBegin;
 
         let parent_session_id = record.parent_session_id.clone();
         let started_at_ms = record.created_at_ms;
@@ -311,14 +240,16 @@ impl AgentSession {
             .unwrap_or_else(|| std::sync::Arc::new(SystemWorkClock));
         let mut seq = 0u64;
 
-        // 先登记活 Work，再写 Running 记录：否则并发的 `recover_work` 可能在 begin
-        // 与登记之间看到“pid 属于本进程、登记表却没有”的记录，把它误判为崩溃遗留。
-        let _work_live = work_options
-            .store
-            .as_ref()
-            .map(|_| WorkLiveGuard::register(&parent_session_id, request.work_id, &request.run_id));
+        let child_cancel = cancel.clone().unwrap_or_default().child_token();
+        let (_work_live, _runtime_control) = work_control::register_live_run(
+            &work_options,
+            &parent_session_id,
+            &request,
+            child_cancel.clone(),
+        );
         record.recovery_binding = Some(self.work_resume_binding(launch.definition()));
         let resumed_from = record.resumed_from;
+        let background = record.background_task_id.is_some();
         if let Some(store) = &work_options.store {
             match store
                 .begin(record)
@@ -359,27 +290,11 @@ impl AgentSession {
             },
         );
 
-        // 超时只取消子代理的 `CancellationToken`，不 drop future；这样 run 仍能写出
-        // 终态与 transcript，WorkResult 可以把 Cancelled 映射为 TimedOut。
-        //
-        // 计时从进入生命周期开始：`prepare`（worktree / reflink / transcript 打开）
-        // 是不可取消的同步调用，无法被打断，但它的耗时会从剩余预算里扣除，不能让
-        // `timeoutSeconds` 被准备阶段绕过。
+        // Timeout cancels the worker token and leaves the lifecycle to record its terminal state.
         let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let child_cancel = cancel.clone().unwrap_or_default().child_token();
         // `timeoutSeconds` 是宿主给的值，可能是任意大的数；`Instant + Duration`
         // 溢出会 panic。溢出时按“没有截止时间”处理并留下诊断，Work 仍会启动。
-        let now = std::time::Instant::now();
-        let deadline = work_options.timeout_seconds.and_then(|seconds| {
-            let deadline = now.checked_add(std::time::Duration::from_secs(seconds));
-            if deadline.is_none() {
-                self.record_continuity_diagnostic(format!(
-                    "work {} timeout {}s exceeds the clock range; running without a deadline",
-                    request.work_id.0, seconds
-                ));
-            }
-            deadline
-        });
+        let deadline = self.work_deadline(&request, &work_options);
 
         // 声明式流水线没有单个运行时：每个 stage 自己准备、运行。所有 stage 结束后
         // 统一走 `finish_work_outcome`，终态、事件与 store 错误语义与单运行时一致。
@@ -414,6 +329,9 @@ impl AgentSession {
             if let Some(timer) = timer {
                 timer.abort();
             }
+            if background && let Ok(outcome) = &run {
+                self.record_background_worker_link(&outcome.link);
+            }
             return Self::finish_work_outcome(
                 &work_options,
                 &request,
@@ -430,6 +348,7 @@ impl AgentSession {
             .await;
         }
 
+        let resume_file = launch.resume_file();
         let model = match self.resolve_subagent_model(launch.definition()) {
             Ok(model) => model,
             Err(error) => {
@@ -443,7 +362,7 @@ impl AgentSession {
                     Err(error),
                     &timed_out,
                     cancel.as_ref(),
-                    None,
+                    resume_file,
                     resumed_from,
                 )
                 .await;
@@ -462,7 +381,7 @@ impl AgentSession {
                     Err(error),
                     &timed_out,
                     cancel.as_ref(),
-                    None,
+                    resume_file,
                     resumed_from,
                 )
                 .await;
@@ -478,6 +397,9 @@ impl AgentSession {
                 token.cancel();
             })
         });
+        if background {
+            self.record_background_worker_link(&runtime.transcript_link());
+        }
         let session_file = runtime.session_file();
         if let (Some(store), Some(file)) = (&work_options.store, session_file.clone())
             && let Err(error) = store
@@ -506,11 +428,12 @@ impl AgentSession {
             .await;
         }
 
-        if let Some(sink) = work_options.event_sink.clone() {
-            runtime.set_on_agent_ready(std::sync::Arc::new(move |agent| {
-                sink.attach_worker_agent(agent);
-            }));
-        }
+        work_control::attach_worker(
+            &runtime,
+            &parent_session_id,
+            &request,
+            work_options.event_sink.clone(),
+        );
         let run = self
             .run_prepared_subagent(runtime, model, prompt, Some(child_cancel))
             .await;
@@ -555,6 +478,7 @@ pub(super) enum WorkLaunch {
         definition: crate::agent_definition::AgentDefinition,
         runtime_options: crate::subagent::SubagentRuntimeOptions,
         session_path: std::path::PathBuf,
+        expected_workspace: Option<std::path::PathBuf>,
     },
     /// 声明式 stage 流水线（Phase 2）。
     Stages {
@@ -572,6 +496,13 @@ impl WorkLaunch {
         }
     }
 
+    fn resume_file(&self) -> Option<String> {
+        match self {
+            Self::Resume { session_path, .. } => session_path.to_str().map(str::to_owned),
+            _ => None,
+        }
+    }
+
     fn prepare(
         self,
         session: &AgentSession,
@@ -585,7 +516,13 @@ impl WorkLaunch {
                 definition,
                 runtime_options,
                 session_path,
-            } => session.resume_subagent(definition, runtime_options, session_path),
+                expected_workspace,
+            } => session.resume_subagent_at_workspace(
+                definition,
+                runtime_options,
+                &session_path,
+                expected_workspace.as_deref(),
+            ),
             // staged 启动在生命周期里直接进入 `run_staged_work`，不会走到这里。
             WorkLaunch::Stages { .. } => Err(crate::subagent::SubagentError::Agent {
                 message: "staged work cannot prepare a single runtime".to_string(),
@@ -689,10 +626,14 @@ pub(super) fn git_workspace_revision(workdir: &Path) -> Option<String> {
 
 /// 把已复核的持久化证据转成验收执行记录。
 ///
-/// 只使用原始参数与原始输出都在、且 digest 已复核的条目；缺失的条目不会被“估算”。
+/// 只采信宿主显式签发 `host_builtin == Some(true)` 的内建 shell 回执，且原始参数与
+/// 原始输出完整；缺失来源或扩展遮蔽的条目绝不会伪造成可信 `ExecutionRecord`。
 pub(super) fn evidence_as_execution(
     evidence: &crate::subagent::WorkEvidence,
 ) -> Option<crate::acceptance::ExecutionRecord> {
+    if evidence.host_builtin != Some(true) || !crate::acceptance::is_shell_tool(&evidence.tool) {
+        return None;
+    }
     let arguments = evidence.arguments.clone()?;
     let output = evidence.output.as_ref()?;
     let output_text = match output {
@@ -814,4 +755,31 @@ pub(super) fn apply_work_timeout(
     } else {
         terminal
     }
+}
+
+#[test]
+fn evidence_as_execution_requires_host_builtin_shell_provenance() {
+    let make = |tool: &str, host_builtin: Option<bool>| {
+        let arguments = serde_json::json!({ "command": "cargo test" });
+        let output = serde_json::json!("test result: ok. 1 passed; 0 failed");
+        crate::subagent::WorkEvidence {
+            seq: 1,
+            tool: tool.to_string(),
+            tool_call_id: Some("call-1".to_string()),
+            args_sha256: crate::subagent::result::sha256_json(&arguments),
+            output_sha256: crate::subagent::result::sha256_json(&output),
+            arguments: Some(arguments),
+            output: Some(output),
+            status: "succeeded".to_string(),
+            host_builtin,
+        }
+    };
+
+    assert!(evidence_as_execution(&make("bash", None)).is_none());
+    assert!(evidence_as_execution(&make("bash", Some(false))).is_none());
+    assert!(evidence_as_execution(&make("read", Some(true))).is_none());
+    let record = evidence_as_execution(&make("bash", Some(true)))
+        .expect("host built-in bash evidence must produce an execution record");
+    assert!(record.verify());
+    assert_eq!(record.tool, "bash");
 }

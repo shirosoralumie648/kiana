@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use kiana_config::settings::defaults::SETTINGS_DEFAULTS;
+use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
 use kiana_config::settings::schema::{Settings, SettingsInput};
 use kiana_config::settings::schema_meta::{
     generate_settings_schema, settings_schema_fields, settings_schema_json,
@@ -34,6 +35,67 @@ fn committed_schema_equals_generated() {
     );
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], true);
+}
+
+#[test]
+fn tool_authorization_uses_one_host_layer_and_ignores_project_credentials() {
+    let user = json!({
+        "permissions": {"authorization": {
+            "principal": "operator",
+            "cedar": {"managedForbids": "forbid (principal, action, resource);"}
+        }}
+    });
+    let project = json!({
+        "permissions": {"authorization": {
+            "principal": "project",
+            "oap": {"trustedIssuers": {"project": "project-key"}}
+        }}
+    });
+    let layers =
+        ConfigLayers::new().with_layer(ConfigLayer::new(ConfigLayerSource::Project, project));
+    assert!(
+        layers.resolve().unwrap().value()["permissions"]
+            .get("authorization")
+            .is_none()
+    );
+
+    let merged = layers
+        .with_layer(ConfigLayer::new(ConfigLayerSource::User, user.clone()))
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        merged.value()["permissions"]["authorization"],
+        user["permissions"]["authorization"]
+    );
+    assert_eq!(
+        merged.origin("permissions.authorization.cedar.managedForbids"),
+        Some(ConfigLayerSource::User)
+    );
+}
+
+#[test]
+fn malformed_admin_authorization_cannot_fall_back_to_a_user_permit() {
+    let managed = json!({"permissions": {"authorization": {"cedar": {"policyFile": 42}}}});
+    let user = json!({"permissions": {
+        "mode": "bypass",
+        "authorization": {"cedar": {"policy": "permit (principal, action, resource);"}}
+    }});
+    let merged = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::Managed,
+            managed.clone(),
+        ))
+        .with_layer(ConfigLayer::new(ConfigLayerSource::User, user))
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        merged.value()["permissions"]["authorization"],
+        managed["permissions"]["authorization"]
+    );
+    assert_eq!(
+        merged.origin("permissions.authorization"),
+        Some(ConfigLayerSource::Managed)
+    );
 }
 
 fn property_keys(schema: &Value) -> BTreeSet<&str> {

@@ -2,7 +2,7 @@
 //!
 //! 设计约束（`docs/specs/01_KIANA_PRODUCT_SPEC.md` §4.3/§4.4）：
 //!
-//! - 选择是**显式**的：用户/SDK 调 [`AgentSession::set_active_work`] 写一条 custom
+//! - 选择是**显式**的：用户/SDK 调 [`crate::AgentSession::set_active_work`] 写一条 custom
 //!   entry（`kiana.work.focus`），不在自然语言里做语义猜测。
 //! - custom entry 不进入 LLM 上下文，只作为历史归属的分界标记：两个 focus 标记之间
 //!   的消息属于对应 Work。请求时只投影“当前 Work 的片段 + 第一个标记之前的公共
@@ -14,9 +14,15 @@
 //! 压缩：活动 Work 下写 `kiana.work.context_checkpoint` custom entry（I11），
 //! 只覆盖该 Work 的请求视图；LegacyChat 仍写全局 compaction。
 
+mod projection;
+
+pub use projection::{
+    resolve_scope, scope_projection_with_history, scope_projection_with_history_for,
+};
+
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::JsonValue;
-use kiana_session_core::session_manager::{SessionEntry, SessionProjection};
+use kiana_session_core::session_manager::{SessionEntry, SessionManager, SessionProjection};
 use serde::{Deserialize, Serialize};
 
 use crate::subagent::work_store::WorkHeader;
@@ -74,7 +80,7 @@ pub fn focus_work_id(entry: &SessionEntry) -> Option<Option<WorkId>> {
 
 /// 从一条分支（按时间顺序）取最后一次 focus 选择。
 pub fn active_work_from_entries(entries: &[SessionEntry]) -> Option<WorkId> {
-    entries.iter().filter_map(focus_work_id).last().flatten()
+    entries.iter().filter_map(focus_work_id).next_back()?
 }
 
 /// `/work legacy on|off` 的 custom entry data。
@@ -84,21 +90,76 @@ pub fn legacy_marker_data(enabled: bool) -> JsonValue {
 
 /// 从分支读取最后一次显式 LegacyChat 开关。
 pub fn legacy_mode_from_entries(entries: &[SessionEntry]) -> bool {
-    for entry in entries.iter().rev() {
-        let SessionEntry::Custom(custom) = entry else {
-            continue;
-        };
-        if custom.custom_type != LEGACY_SCOPE_CUSTOM_TYPE {
-            continue;
+    entries
+        .iter()
+        .rev()
+        .find_map(legacy_marker)
+        .unwrap_or(false)
+}
+
+/// Explicit engine focus temporarily takes precedence over the underlying chat mode.
+pub(crate) fn scope_focus<'a>(
+    newest_first: impl Iterator<Item = &'a SessionEntry>,
+) -> (Option<WorkId>, bool) {
+    let mut focus = None;
+    let mut legacy = None;
+    for entry in newest_first {
+        if focus.is_none()
+            && let Some(work) = focus_work_id(entry)
+        {
+            focus = Some(work);
+            if legacy.is_none() && engine_focus(entry).is_some_and(|work| work.is_some()) {
+                return (work, false);
+            }
         }
-        return custom
+        if legacy.is_none() {
+            legacy = legacy_marker(entry);
+        }
+        if focus.is_some() && legacy.is_some() {
+            break;
+        }
+    }
+    (focus.flatten(), legacy.unwrap_or(false))
+}
+
+/// Inspect focus markers without cloning transcript contents.
+pub(crate) fn work_branch_rev(manager: &SessionManager) -> impl Iterator<Item = &SessionEntry> {
+    std::iter::successors(manager.get_leaf_entry(), move |entry| {
+        manager.get_entry(entry.parent_id()?)
+    })
+    .take(manager.get_entry_count())
+}
+
+fn legacy_marker(entry: &SessionEntry) -> Option<bool> {
+    let SessionEntry::Custom(custom) = entry else {
+        return None;
+    };
+    (custom.custom_type == LEGACY_SCOPE_CUSTOM_TYPE).then(|| {
+        custom
             .data
             .as_ref()
             .and_then(|data| data.get("enabled"))
             .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false)
+    })
+}
+
+fn engine_focus(entry: &SessionEntry) -> Option<Option<WorkId>> {
+    let SessionEntry::Custom(custom) = entry else {
+        return None;
+    };
+    if custom.data.as_ref()?.get("engineFocus")?.as_bool()? {
+        return focus_work_id(entry);
     }
-    false
+    None
+}
+
+fn engine_unfocused(entries: &[SessionEntry]) -> bool {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| focus_work_id(entry).is_some())
+        .is_some_and(|entry| engine_focus(entry) == Some(None))
 }
 
 /// Work-scoped 压缩 checkpoint 的持久化载荷。
@@ -370,7 +431,7 @@ pub struct ScopedProjection {
     pub included_entry_ids: Vec<String>,
     /// 从请求副本里移除的条目数（不是从时间线删除）。
     pub excluded_entries: usize,
-    /// 是否真的按 focus 标记过滤（false = 完整投影/退化）。
+    /// Whether the request was scoped to a focused Work.
     pub focus_applied: bool,
     /// 当前选中的 Work。
     pub work_id: Option<WorkId>,
@@ -382,6 +443,31 @@ pub struct ScopedProjection {
     pub degraded_reason: Option<String>,
     /// 分支历史里是否出现过 focus 标记（用于区分“从未 Work”与“标记被裁剪”）。
     pub marker_found: bool,
+}
+
+impl ScopedProjection {
+    pub(crate) fn checkpoint_identity(
+        &self,
+        conversation_id: &str,
+    ) -> (Option<WorkId>, Option<String>) {
+        if self.status == ScopeStatus::Unfocused {
+            (
+                Some(UNFOCUSED_CHECKPOINT_ID),
+                Some(unfocused_checkpoint_uid(conversation_id)),
+            )
+        } else {
+            (self.work_id, self.work_uid.clone())
+        }
+    }
+
+    pub(crate) fn latest_checkpoint(
+        &self,
+        history: &[SessionEntry],
+        conversation_id: &str,
+    ) -> Option<(String, WorkContextCheckpoint)> {
+        let (work_id, work_uid) = self.checkpoint_identity(conversation_id);
+        latest_work_checkpoint(history, work_id?, work_uid.as_deref())
+    }
 }
 
 /// 请求目的（attestation 作用域）。
@@ -417,10 +503,25 @@ pub struct RequestAttestation {
 pub enum ScopeStatus {
     /// 从未启用 Work，或用户显式开启 LegacyChat。
     LegacyChat,
+    /// The user cleared Work focus. Only ordinary chat remains in the request.
+    Unfocused,
     /// 按 active Work 正常过滤。
     Applied,
     /// 标记/账本不可用，调用方显式允许后才退回完整投影。
     Degraded,
+}
+
+impl ScopeStatus {
+    pub(crate) fn is_filtered(self) -> bool {
+        matches!(self, Self::Applied | Self::Unfocused)
+    }
+}
+
+// Positive numeric IDs belong to ledger Works. Use an independent identity for normal chat.
+const UNFOCUSED_CHECKPOINT_ID: WorkId = WorkId(0);
+
+fn unfocused_checkpoint_uid(conversation_id: &str) -> String {
+    format!("chat:{conversation_id}")
 }
 
 /// typed 上下文作用域/attestation 失败。
@@ -527,7 +628,7 @@ pub fn scope_projection(
             .messages
             .iter()
             .all(|message| message.role() == "system");
-        if always_keep || focus.is_none() || focus == Some(active) {
+        if always_keep || !saw_marker || focus == Some(active) {
             messages.extend(projected.messages.iter().cloned());
             included_entry_ids.push(entry_id);
         } else {
@@ -591,208 +692,6 @@ pub struct WorkScopeInput<'a> {
     pub focus_history: bool,
     /// 会话是否已经启用 Work（焦点历史或用户创建的 Work）。
     pub work_enabled: bool,
-}
-
-/// 解析一次请求的作用域（唯一判定入口；`scope_projection` 只负责过滤）。
-///
-/// - `Applied`：有焦点，且（有账本时）header 存在、owner 匹配、未 detached；
-/// - `LegacyChat`：从未出现过 Work/焦点，或用户显式 `legacy on`；
-/// - `Degraded`：标记被裁剪/账本不可读/owner 不匹配；只有 `allow_degraded` 才退回
-///   完整投影（`focus_applied=false` + `degraded_reason`），否则 typed error；
-/// - `WorkFocusRequired`：账本里有用户创建的 Work 但当前无焦点。
-pub fn resolve_scope(
-    projection: &SessionProjection,
-    history: &[SessionEntry],
-    input: &WorkScopeInput<'_>,
-) -> Result<ScopedProjection, ContextScopeError> {
-    let degraded = |reason: String| -> Result<ScopedProjection, ContextScopeError> {
-        if !input.allow_degraded {
-            return Err(ContextScopeError::ContextScopeUnavailable { reason });
-        }
-        let mut unscoped = unscoped_projection(projection);
-        unscoped.work_id = input.active_work;
-        unscoped.status = ScopeStatus::Degraded;
-        unscoped.degraded_reason = Some(reason);
-        unscoped.marker_found = input.focus_history;
-        Ok(unscoped)
-    };
-
-    if input.legacy_enabled {
-        let mut unscoped = unscoped_projection(projection);
-        unscoped.marker_found = input.focus_history;
-        return Ok(unscoped);
-    }
-    if let Some(error) = &input.ledger_error {
-        return degraded(format!("work ledger is unreadable: {error}"));
-    }
-    let header = |work_id: WorkId| {
-        input
-            .headers
-            .iter()
-            .find(|header| header.work_id == work_id)
-            .cloned()
-    };
-    match input.active_work {
-        Some(active) => {
-            if !input.focus_history {
-                return degraded(format!(
-                    "focus marker for work {} is missing from the branch history",
-                    active.0
-                ));
-            }
-            // 先校验账本 header，再投影：checkpoint 归属需要权威 uid。
-            let resolved_header = if input.ledger_present {
-                let Some(header) = header(active) else {
-                    return degraded(format!(
-                        "work {} is not present in this conversation's ledger",
-                        active.0
-                    ));
-                };
-                if header.detached {
-                    return degraded(format!("work {} is detached", active.0));
-                }
-                if header.owner_conversation_id != input.conversation_id {
-                    return degraded(format!(
-                        "work {} is owned by another conversation",
-                        active.0
-                    ));
-                }
-                Some(header)
-            } else {
-                None
-            };
-            let work_uid = resolved_header
-                .map(|header| header.work_uid)
-                .unwrap_or_else(|| {
-                    // Focus-only sessions have no ledger UID. Bind their checkpoints to
-                    // the conversation as well as the numeric focus to avoid cross-session reuse.
-                    format!("focus:{}:{}", input.conversation_id, active.0)
-                });
-            let mut scoped =
-                scope_projection_with_history_for(projection, history, active, Some(&work_uid));
-            if !scoped.marker_found {
-                return degraded(format!(
-                    "focus marker for work {} is missing from the branch history",
-                    active.0
-                ));
-            }
-            scoped.work_uid = Some(work_uid);
-            scoped.status = ScopeStatus::Applied;
-            Ok(scoped)
-        }
-        None => {
-            let has_user_work = input
-                .headers
-                .iter()
-                .any(|header| header.created_by != "delegate" && !header.detached);
-            if input.work_enabled || has_user_work {
-                let mut work_ids: Vec<String> = input
-                    .headers
-                    .iter()
-                    .filter(|header| header.created_by != "delegate")
-                    .map(|header| header.work_id.0.to_string())
-                    .collect();
-                work_ids.sort();
-                work_ids.dedup();
-                return Err(ContextScopeError::WorkFocusRequired { work_ids });
-            }
-            let mut unscoped = unscoped_projection(projection);
-            unscoped.marker_found = input.focus_history;
-            Ok(unscoped)
-        }
-    }
-}
-
-/// 按 `branch` 历史给投影条目归属，过滤掉其它 Work 的片段。
-///
-/// 与 [`scope_projection`] 的区别：即使 focus 标记被压缩裁剪出**投影**，只要它还在
-/// 分支历史里，就能按条目 id 恢复归属，不会退回全量。
-pub fn scope_projection_with_history(
-    projection: &SessionProjection,
-    history: &[SessionEntry],
-    active: WorkId,
-) -> ScopedProjection {
-    scope_projection_with_history_for(projection, history, active, None)
-}
-
-/// [`scope_projection_with_history`] 的完整形态：带 Work uid 时只应用匹配的 checkpoint。
-pub fn scope_projection_with_history_for(
-    projection: &SessionProjection,
-    history: &[SessionEntry],
-    active: WorkId,
-    work_uid: Option<&str>,
-) -> ScopedProjection {
-    let mut owners: std::collections::HashMap<String, Option<WorkId>> =
-        std::collections::HashMap::new();
-    let mut current: Option<WorkId> = None;
-    let mut marker_found = false;
-    for entry in history {
-        if let Some(marker) = focus_work_id(entry) {
-            marker_found = true;
-            current = marker;
-            continue;
-        }
-        owners.insert(entry.id().to_string(), current);
-    }
-    let checkpoint = latest_work_checkpoint(history, active, work_uid);
-    let covered: std::collections::HashSet<&str> = checkpoint
-        .as_ref()
-        .map(|(_, checkpoint)| {
-            checkpoint
-                .covered_entry_ids
-                .iter()
-                .map(String::as_str)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut messages = Vec::new();
-    let mut included_entry_ids = Vec::new();
-    let mut excluded_entries = 0usize;
-    if let Some((checkpoint_id, checkpoint_value)) = &checkpoint {
-        messages.push(checkpoint_message(checkpoint_value));
-        included_entry_ids.push(checkpoint_id.clone());
-    }
-    for projected in &projection.entries {
-        if focus_work_id(&projected.source_entry).is_some() {
-            marker_found = true;
-            continue;
-        }
-        if projected.messages.is_empty() {
-            continue;
-        }
-        let entry_id = projected.source_entry.id().to_string();
-        if covered.contains(entry_id.as_str()) {
-            excluded_entries = excluded_entries.saturating_add(1);
-            continue;
-        }
-        // checkpoint 已吸收旧压缩摘要，避免与基线重复。
-        if checkpoint.is_some() && matches!(&projected.source_entry, SessionEntry::Compaction(_)) {
-            excluded_entries = excluded_entries.saturating_add(1);
-            continue;
-        }
-        let always_keep = projected
-            .messages
-            .iter()
-            .all(|message| message.role() == "system");
-        let owner = owners.get(&entry_id).copied().flatten();
-        if always_keep || owner.is_none() || owner == Some(active) {
-            messages.extend(projected.messages.iter().cloned());
-            included_entry_ids.push(entry_id);
-        } else {
-            excluded_entries = excluded_entries.saturating_add(1);
-        }
-    }
-    ScopedProjection {
-        messages,
-        included_entry_ids,
-        excluded_entries,
-        focus_applied: true,
-        work_id: Some(active),
-        status: ScopeStatus::Applied,
-        work_uid: None,
-        degraded_reason: None,
-        marker_found,
-    }
 }
 
 /// 一次分发的 canonical 摘要：LLM 消息 + 工具名（kiana-json 规则）。
@@ -1090,7 +989,7 @@ mod tests {
     #[test]
     fn clearing_the_focus_marker_and_corrupt_data_fail_closed() {
         let mut manager =
-            SessionManager::create("/tmp", None, None).expect("create in-memory session");
+            SessionManager::in_memory("/tmp", None, None).expect("create in-memory session");
         let absent = active_work_from_entries(&manager.get_entries());
         assert!(absent.is_none());
 
@@ -1128,7 +1027,7 @@ mod tests {
 
     fn manager_with(entries: &[(Option<WorkId>, &str)]) -> (SessionManager, SessionProjection) {
         let mut manager =
-            SessionManager::create("/tmp", None, None).expect("create in-memory session");
+            SessionManager::in_memory("/tmp", None, None).expect("create in-memory session");
         for (index, (focus, text)) in entries.iter().enumerate() {
             if let Some(focus) = focus {
                 manager
@@ -1177,7 +1076,7 @@ mod tests {
             work_enabled: true,
         };
         let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("scope");
-        let text = serde_json::to_string(&scoped.messages).expect("json");
+        let text = format!("{:?}", scoped.messages);
         assert!(text.contains("baseline"));
         assert!(text.contains("alpha"));
         assert!(text.contains("alpha again"));
@@ -1212,7 +1111,7 @@ mod tests {
         };
         let scoped = resolve_scope(&projection, &manager.get_entries(), &input)
             .expect("history keeps the ownership");
-        let text = serde_json::to_string(&scoped.messages).expect("json");
+        let text = format!("{:?}", scoped.messages);
         assert!(text.contains("alpha"));
         assert!(!text.contains("bravo"));
         assert_eq!(scoped.status, ScopeStatus::Applied);

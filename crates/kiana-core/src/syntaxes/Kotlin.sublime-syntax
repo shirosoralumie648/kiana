@@ -1,0 +1,24 @@
+%YAML 1.2
+---
+name: Kotlin
+file_extensions: [kt, kts]
+scope: source.kotlin
+contexts:
+  main:
+    - include: scope:source.kiana-c-style
+    - match: '@[\w.]+'
+      scope: meta.annotation.kotlin
+    - match: '\b(fun)\s+(?:<[^>\n]+>\s+)?(\w+)'
+      captures:
+        1: keyword.declaration.kotlin
+        2: entity.name.function.kotlin
+    - match: '\b(class|interface|object|typealias)\s+(\w+)'
+      captures:
+        1: keyword.declaration.kotlin
+        2: entity.name.type.kotlin
+    - match: '\b(as|break|catch|continue|else|for|if|in|is|return|throw|try|when|while)\b'
+      scope: keyword.control.kotlin
+    - match: '\b(by|companion|constructor|data|enum|fun|import|inline|internal|open|override|package|private|protected|public|sealed|super|suspend|this|val|var)\b'
+      scope: keyword.other.kotlin
+    - match: '\b(?:Any|Boolean|Byte|Char|Double|Float|Int|Long|Nothing|Short|String|Unit)\b'
+      scope: support.type.kotlin

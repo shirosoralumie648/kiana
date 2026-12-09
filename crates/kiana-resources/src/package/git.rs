@@ -1,89 +1,15 @@
-//! `installGit` / `ensureGitRef` / marker / prune / remote head。
+//! Managed Git checkouts, remote update checks, and recovery after incomplete updates.
 //!
-//! TS: `package-manager.ts` 的 `installGit` / `updateGit` / `hasMissingGitDependencies` /
-//! `repairMissingGitDependencies` / `getGitUpdateMarkerPath` /
-//! `cleanAndInstallGitDependencies` / `ensureGitRef` / `refreshTemporaryGitSource` /
-//! `removeGit` / `pruneEmptyGitParents` / `getRemoteGitHead` / `getLocalGitUpdateTarget` /
-//! `getGitUpstreamRef` / `runGitRemoteCommand` / `gitHasAvailableUpdate`。
-//!
-//! git 命令形态逐字（§2.10.19）：`git clone <repo> <targetDir>`、`git fetch origin <ref>`、
-//! `git reset --hard <ref>^{commit}`、`git clean -fdx`、`git ls-remote origin <ref|HEAD>`。
-//!
-//! # 这个文件负责什么
-//!
-//! 它实现 git 包源的安装、更新、删除，以及支撑更新的 marker 恢复机制。输入是已经解析好
-//! 的 `GitSource`（`repo`、`host`、`path`、`r#ref`、`pinned`）和作用域 `SourceScope`；
-//! 输出只有 `Result<(), PackageManagerError>` 或少量探测结果（远端 HEAD、是否有更新）。
-//! URL / ref 的解析与安全校验属于 `kiana_core::git`，本文件不重复做。
-//!
-//! 安装目录布局由 `paths` 子模块决定：user 作用域是 `<agent_dir>/git/<host>/<path>`，
-//! project 作用域是 `<cwd>/.kiana/git/<host>/<path>`，temporary 作用域在 agent 临时目录
-//! 下按 `host/path/ref` 生成 hash 目录。本文件只调用 `get_git_install_path` /
-//! `get_git_install_root`，不自行拼装安装根。
-//!
-//! # 调用关系
-//!
-//! - `resolve` 子模块在包缺失时调用 `install_git`；temporary 作用域的缓存已存在、在线且
-//!   不是固定 ref 时，调用 `refresh_temporary_git_source` 原地刷新。
-//! - `mod.rs` 的 `PackageManager::install` / `remove` 分别调用 `install_git` / `remove_git`，
-//!   `update_configured_sources` 调用 `update_git`，`check_package_update` 调用
-//!   `git_has_available_update`。
-//! - checkout 里的 JavaScript 依赖要执行 npm 命令，所以本文件调用 `npm` 子模块的
-//!   `get_git_dependency_install_args` / `run_npm_command`。
-//!
-//! # 安装与更新流程
-//!
-//! `install_git`：
-//! 1. 计算目标目录；目录已存在时不再 clone，而是走“对齐现有 checkout”分支：固定 `ref`
-//!    执行 `fetch origin <ref>`，否则先解析 upstream / `origin/HEAD`。
-//! 2. 目录不存在时准备 git 安装根：非 temporary 作用域先写 `.gitignore`，创建目标目录的
-//!    父目录，并删除可能残留的更新 marker。
-//! 3. 依次执行 `git clone`、可选的 `git checkout <ref>`、以及 `package.json` 存在时的 npm
-//!    依赖安装。任一步失败都会尽力删除目标目录并清理空父目录，再把原错误向上抛出。
-//!
-//! `update_git`：目标不存在时退化为安装；有固定 ref 时执行 `fetch origin <ref>` 后交给
-//! `ensure_git_ref`；没有 ref 时由 `get_local_git_update_target` 解析出 upstream 或
-//! `origin/HEAD` 作为目标。
-//!
-//! # marker 状态机（`ensure_git_ref`）
-//!
-//! marker 是目标目录父目录下名为 `.<basename>.kiana-update-incomplete` 的空文件。
-//! 1. 先 fetch，再比较本地 `HEAD` 与目标 `<ref>^{commit}`。
-//! 2. 相等且 marker 存在：上一次更新在 reset 之后、依赖安装完成之前中断，需要执行完整的
-//!    `git clean -fdx` 与依赖安装；相等且没有 marker：只补装缺失依赖。
-//! 3. 不相等：先写 marker，再 `reset --hard`，最后执行清理与依赖安装；全部成功后才删除
-//!    marker。因此在 reset 之后失败会留下 marker，供下一次调用重做恢复步骤。
-//!
-//! `remove_git` 与全新安装都会删除 marker；marker 放在父目录而不是目标目录内部，因此
-//! 删除目标目录不会连带删掉它。
-//!
-//! # 关键约束与失败模式
-//!
-//! - 所有 git 操作都是外部进程，错误文本沿用 `exec` 子模块的
-//!   `"{command} {args} failed ..."` 形式；`PackageManagerError` 不携带错误码，调用方只能
-//!   依靠文本和上下文区分失败原因。
-//! - 探测命令（`rev-parse` / `ls-remote`）统一使用 10 秒超时（`NETWORK_TIMEOUT_MS`）；
-//!   clone / fetch / checkout / reset / clean 走 `run_command`，没有超时机制。
-//! - 离线检查不在本文件：`install_git` / `update_git` 自身不读 `KIANA_OFFLINE`；只有
-//!   `git_has_available_update` 与 `refresh_temporary_git_source` 在入口检查并直接返回。
-//!   离线时是否跳过安装由 `resolve` / `update` 的调用方决定。
-//! - `git_has_available_update` 把任何底层错误折叠成 `false`（“没有更新”），调用方无法
-//!   区分网络失败与“确实没有新提交”。
-//! - `prune_empty_git_parents` 用字符串 `starts_with` 判断是否仍在安装根内，且只删除空
-//!   目录；它不解析符号链接。
-//!
-//! # 阅读顺序
-//!
-//! 先看 `install_git` / `update_git` 掌握正常路径，再看 `ensure_git_ref` 与
-//! `clean_and_install_git_dependencies` 理解 marker 恢复，最后看
-//! `get_local_git_update_target` / `get_remote_git_head` 了解 upstream 与远端探测。
+//! Installs clone and reconcile the requested revision before installing dependencies.
+//! Updates preserve pinned references and recover interrupted dependency work with a marker.
+//! Git commands share the noninteractive configuration and deadlines in [`super::exec`].
 
 use std::sync::LazyLock;
 
 use kiana_core::git::GitSource;
 use regex::Regex;
 
-use super::exec::{CaptureOptions, NETWORK_TIMEOUT_MS, js_trim, run_command, run_command_capture};
+use super::exec::{js_trim, run_command, run_command_capture};
 use super::paths::{dirname, join, path_exists, sep};
 use super::types::SourceScope;
 use super::{DefaultPackageManager, PackageManagerError, err};
@@ -136,7 +62,27 @@ fn args_of(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
 
+pub(crate) fn validate_git_ref(reference: Option<&str>) -> Result<(), PackageManagerError> {
+    if let Some(reference) = reference
+        && (reference.is_empty()
+            || reference.starts_with('-')
+            || reference.contains(':')
+            || reference.chars().any(char::is_control))
+    {
+        return Err(err(format!("Invalid git ref: {reference:?}")));
+    }
+    Ok(())
+}
+
 impl DefaultPackageManager {
+    async fn run_git_command(
+        &self,
+        args: &[String],
+        cwd: Option<&str>,
+    ) -> Result<(), PackageManagerError> {
+        run_command("git", args, cwd, self.package_mutation_timeout()).await
+    }
+
     /// `installGit(source, scope)`。
     ///
     /// 目标目录已存在时不会 clone，而是原地对齐：有固定 `ref` 时 fetch 该 ref 并以
@@ -149,22 +95,10 @@ impl DefaultPackageManager {
         source: &GitSource,
         scope: SourceScope,
     ) -> Result<(), PackageManagerError> {
+        validate_git_ref(source.r#ref.as_deref())?;
         let target_dir = self.get_git_install_path(source, scope)?;
-        // 已安装：只做引用对齐，不重新 clone；固定 ref 的语义是“checkout 到该 ref”。
         if path_exists(&target_dir) {
-            if let Some(r#ref) = &source.r#ref {
-                return self
-                    .ensure_git_ref(
-                        &target_dir,
-                        &args_of(&["fetch", "origin", r#ref]),
-                        "FETCH_HEAD",
-                    )
-                    .await;
-            }
-            let target = self.get_local_git_update_target(&target_dir).await?;
-            return self
-                .ensure_git_ref(&target_dir, &target.fetch_args, &target.r#ref)
-                .await;
+            return self.update_existing_git(source, &target_dir).await;
         }
         let git_root = self.get_git_install_root(scope)?;
         // temporary 作用域没有安装根（返回 None），也就不写 .gitignore、不做父目录清理。
@@ -182,16 +116,19 @@ impl DefaultPackageManager {
 
         // clone → checkout（可选）→ npm 依赖安装视为一个整体：任一步失败都删除目标目录。
         let result: Result<(), PackageManagerError> = async {
-            run_command("git", &args_of(&["clone", &source.repo, &target_dir]), None).await?;
+            self.run_git_command(&args_of(&["clone", "--", &source.repo, &target_dir]), None)
+                .await?;
             if let Some(r#ref) = &source.r#ref {
-                run_command("git", &args_of(&["checkout", r#ref]), Some(&target_dir)).await?;
+                // A revision precedes `--` in checkout; arguments after it are file paths.
+                self.run_git_command(&args_of(&["checkout", r#ref, "--"]), Some(&target_dir))
+                    .await?;
             }
             let package_json_path = join(&[&target_dir, "package.json"]);
             if path_exists(&package_json_path) {
                 let args = self.get_git_dependency_install_args()?;
                 self.run_npm_command(&args, Some(&target_dir)).await?;
             }
-            Ok(())
+            self.record_package_integrity(&target_dir, true)
         }
         .await;
 
@@ -214,22 +151,33 @@ impl DefaultPackageManager {
         source: &GitSource,
         scope: SourceScope,
     ) -> Result<(), PackageManagerError> {
+        validate_git_ref(source.r#ref.as_deref())?;
         let target_dir = self.get_git_install_path(source, scope)?;
         if !path_exists(&target_dir) {
             return self.install_git(source, scope).await;
         }
+        self.update_existing_git(source, &target_dir).await
+    }
+
+    async fn update_existing_git(
+        &self,
+        source: &GitSource,
+        target_dir: &str,
+    ) -> Result<(), PackageManagerError> {
+        self.verify_recorded_package(target_dir)?;
         if let Some(r#ref) = &source.r#ref {
-            return self
-                .ensure_git_ref(
-                    &target_dir,
-                    &args_of(&["fetch", "origin", r#ref]),
-                    "FETCH_HEAD",
-                )
-                .await;
+            self.ensure_git_ref(
+                target_dir,
+                &args_of(&["fetch", "--", "origin", r#ref]),
+                "FETCH_HEAD",
+            )
+            .await?;
+        } else {
+            let target = self.get_local_git_update_target(target_dir).await?;
+            self.ensure_git_ref(target_dir, &target.fetch_args, &target.r#ref)
+                .await?;
         }
-        let target = self.get_local_git_update_target(&target_dir).await?;
-        self.ensure_git_ref(&target_dir, &target.fetch_args, &target.r#ref)
-            .await
+        self.record_package_integrity(target_dir, true)
     }
 
     /// `hasMissingGitDependencies(targetDir)`。
@@ -318,7 +266,9 @@ impl DefaultPackageManager {
         marker_path: &str,
     ) -> Result<(), PackageManagerError> {
         // 清理未跟踪文件；如果失败，先修复被删掉的依赖再抛出原错误。
-        if let Err(error) = run_command("git", &args_of(&["clean", "-fdx"]), Some(target_dir)).await
+        if let Err(error) = self
+            .run_git_command(&args_of(&["clean", "-fdx"]), Some(target_dir))
+            .await
         {
             let _ = self.repair_missing_git_dependencies(target_dir).await;
             return Err(error);
@@ -351,28 +301,22 @@ impl DefaultPackageManager {
         fetch_args: &[String],
         r#ref: &str,
     ) -> Result<(), PackageManagerError> {
-        run_command("git", fetch_args, Some(target_dir)).await?;
+        self.run_git_command(fetch_args, Some(target_dir)).await?;
 
         // 1) fetch 之后分别取本地 HEAD 与目标 commit；两个 capture 都用 10 秒超时。
         let local_head = run_command_capture(
             "git",
             &args_of(&["rev-parse", "HEAD"]),
-            &CaptureOptions {
-                cwd: Some(target_dir.to_string()),
-                timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                env: Vec::new(),
-            },
+            Some(target_dir),
+            self.package_query_timeout(),
         )
         .await?;
         let commit_ref = format!("{}^{{commit}}", r#ref);
         let target_head = run_command_capture(
             "git",
             &args_of(&["rev-parse", &commit_ref]),
-            &CaptureOptions {
-                cwd: Some(target_dir.to_string()),
-                timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                env: Vec::new(),
-            },
+            Some(target_dir),
+            self.package_query_timeout(),
         )
         .await?;
         let marker_path = self.get_git_update_marker_path(target_dir);
@@ -389,9 +333,8 @@ impl DefaultPackageManager {
         // 3) 需要移动 HEAD：先写 marker 再 reset，保证中途失败留下的 checkout 能被识别。
         std::fs::write(&marker_path, "")
             .map_err(|error| err(super::paths::format_fs_error(&error, "open", &marker_path)))?;
-        run_command(
-            "git",
-            &args_of(&["reset", "--hard", &commit_ref]),
+        self.run_git_command(
+            &args_of(&["reset", "--hard", &commit_ref, "--"]),
             Some(target_dir),
         )
         .await?;
@@ -439,7 +382,7 @@ impl DefaultPackageManager {
         remove_path_force(&self.get_git_update_marker_path(&target_dir));
         let install_root = self.get_git_install_root(scope)?;
         self.prune_empty_git_parents(&target_dir, install_root.as_deref());
-        Ok(())
+        self.remove_package_integrity(&target_dir)
     }
 
     /// `pruneEmptyGitParents(targetDir, installRoot?)`。
@@ -492,7 +435,7 @@ impl DefaultPackageManager {
             let remote_head = self
                 .run_git_remote_command(
                     installed_path,
-                    &args_of(&["ls-remote", "origin", &upstream_ref]),
+                    &args_of(&["ls-remote", "--", "origin", &upstream_ref]),
                 )
                 .await?;
             if let Some(captures) = REMOTE_REF_RE.captures(&remote_head)
@@ -503,7 +446,10 @@ impl DefaultPackageManager {
         }
 
         let remote_head = self
-            .run_git_remote_command(installed_path, &args_of(&["ls-remote", "origin", "HEAD"]))
+            .run_git_remote_command(
+                installed_path,
+                &args_of(&["ls-remote", "--", "origin", "HEAD"]),
+            )
             .await?;
         match REMOTE_HEAD_RE.captures(&remote_head) {
             Some(captures) => match captures.get(1) {
@@ -535,11 +481,8 @@ impl DefaultPackageManager {
             let upstream = run_command_capture(
                 "git",
                 &args_of(&["rev-parse", "--abbrev-ref", "@{upstream}"]),
-                &CaptureOptions {
-                    cwd: Some(installed_path.to_string()),
-                    timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                    env: Vec::new(),
-                },
+                Some(installed_path),
+                self.package_query_timeout(),
             )
             .await?;
             let trimmed_upstream = js_trim(&upstream);
@@ -552,14 +495,12 @@ impl DefaultPackageManager {
             if branch.is_empty() {
                 return Err(err("Missing upstream branch name"));
             }
+            validate_git_ref(Some(branch))?;
             let head = run_command_capture(
                 "git",
                 &args_of(&["rev-parse", "@{upstream}"]),
-                &CaptureOptions {
-                    cwd: Some(installed_path.to_string()),
-                    timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                    env: Vec::new(),
-                },
+                Some(installed_path),
+                self.package_query_timeout(),
             )
             .await?;
             Ok(GitUpdateTarget {
@@ -569,6 +510,7 @@ impl DefaultPackageManager {
                     "fetch",
                     "--prune",
                     "--no-tags",
+                    "--",
                     "origin",
                     &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
                 ]),
@@ -580,30 +522,24 @@ impl DefaultPackageManager {
         match attempt {
             Ok(target) => Ok(target),
             Err(_) => {
-                let _ = run_command(
-                    "git",
-                    &args_of(&["remote", "set-head", "origin", "-a"]),
-                    Some(installed_path),
-                )
-                .await;
+                let _ = self
+                    .run_git_command(
+                        &args_of(&["remote", "set-head", "origin", "-a"]),
+                        Some(installed_path),
+                    )
+                    .await;
                 let head = run_command_capture(
                     "git",
                     &args_of(&["rev-parse", "origin/HEAD"]),
-                    &CaptureOptions {
-                        cwd: Some(installed_path.to_string()),
-                        timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                        env: Vec::new(),
-                    },
+                    Some(installed_path),
+                    self.package_query_timeout(),
                 )
                 .await?;
                 let origin_head_ref = run_command_capture(
                     "git",
                     &args_of(&["symbolic-ref", "refs/remotes/origin/HEAD"]),
-                    &CaptureOptions {
-                        cwd: Some(installed_path.to_string()),
-                        timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                        env: Vec::new(),
-                    },
+                    Some(installed_path),
+                    self.package_query_timeout(),
                 )
                 .await
                 .unwrap_or_default();
@@ -614,6 +550,7 @@ impl DefaultPackageManager {
                     .unwrap_or(trimmed_origin_head)
                     .to_string();
                 if !branch.is_empty() {
+                    validate_git_ref(Some(&branch))?;
                     return Ok(GitUpdateTarget {
                         r#ref: "origin/HEAD".to_string(),
                         head,
@@ -621,6 +558,7 @@ impl DefaultPackageManager {
                             "fetch",
                             "--prune",
                             "--no-tags",
+                            "--",
                             "origin",
                             &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
                         ]),
@@ -633,6 +571,7 @@ impl DefaultPackageManager {
                         "fetch",
                         "--prune",
                         "--no-tags",
+                        "--",
                         "origin",
                         "+HEAD:refs/remotes/origin/HEAD",
                     ]),
@@ -650,17 +589,14 @@ impl DefaultPackageManager {
         let upstream = run_command_capture(
             "git",
             &args_of(&["rev-parse", "--abbrev-ref", "@{upstream}"]),
-            &CaptureOptions {
-                cwd: Some(installed_path.to_string()),
-                timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                env: Vec::new(),
-            },
+            Some(installed_path),
+            self.package_query_timeout(),
         )
         .await
         .ok()?;
         let trimmed = js_trim(&upstream);
         let branch = trimmed.strip_prefix("origin/")?;
-        if branch.is_empty() {
+        if validate_git_ref(Some(branch)).is_err() {
             None
         } else {
             Some(format!("refs/heads/{branch}"))
@@ -676,11 +612,8 @@ impl DefaultPackageManager {
         run_command_capture(
             "git",
             args,
-            &CaptureOptions {
-                cwd: Some(installed_path.to_string()),
-                timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                env: vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())],
-            },
+            Some(installed_path),
+            self.package_query_timeout(),
         )
         .await
     }
@@ -702,15 +635,13 @@ impl DefaultPackageManager {
         if super::is_offline_mode_enabled() {
             return Ok(false);
         }
+        self.verify_recorded_package(installed_path)?;
         let result: Result<bool, PackageManagerError> = async {
             let local_head = run_command_capture(
                 "git",
                 &args_of(&["rev-parse", "HEAD"]),
-                &CaptureOptions {
-                    cwd: Some(installed_path.to_string()),
-                    timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                    env: Vec::new(),
-                },
+                Some(installed_path),
+                self.package_query_timeout(),
             )
             .await?;
             let remote_head = self.get_remote_git_head(installed_path).await?;

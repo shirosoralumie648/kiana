@@ -2,7 +2,7 @@
 //! 会话生命周期、工具策略和压缩流程在各自的边界调用这些方法。
 
 use kiana_config::settings::{FingerprintExpectation, SettingsScope, SettingsValueError};
-use kiana_hooks::trust::is_valid_hash;
+use kiana_policy::hooks::trust::is_valid_hash;
 
 #[path = "hook_listing.rs"]
 mod hook_listing;
@@ -167,7 +167,7 @@ impl Core {
     pub(super) async fn run_hook_event(
         &self,
         input: &HookInput,
-    ) -> Result<Option<HookOutcome>, kiana_hooks::HookError> {
+    ) -> Result<Option<HookOutcome>, kiana_policy::hooks::HookError> {
         self.hook_runtime.run_event(input).await
     }
 
@@ -258,7 +258,7 @@ impl Core {
             args.set(updated);
         }
         PreToolUseHookEffect::Continue {
-            allow: outcome.decision == kiana_hooks::HookDecision::Allow,
+            allow: outcome.decision == kiana_policy::hooks::HookDecision::Allow,
             additional_context,
         }
     }

@@ -79,11 +79,26 @@ pub(crate) fn run_read_only(args: &[String], cwd: &str, agent_dir: &Path, output
     if !matches!(command.as_str(), "list" | "doctor" | "repair") {
         return usage_error(&format!("unknown sessions command: {command}"), output);
     }
-    let options = match parse(command, args) {
+    let mut options = match parse(command, args) {
         Ok(options) => options,
         Err(error) => return usage_error(&error, output),
     };
-    let default_dir = get_default_session_dir_path(cwd, &agent_dir.to_string_lossy());
+    let settings = SettingsManager::create_with_policy_and_options(
+        cwd,
+        &agent_dir.to_string_lossy(),
+        kiana_config::settings::load_policy::SettingsLoadPolicy {
+            read_only: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let default_dir = match crate::app::resolve_session_dir(None, &settings) {
+        Some(custom) => {
+            options.all = false;
+            custom
+        }
+        None => get_default_session_dir_path(cwd, &agent_dir.to_string_lossy()),
+    };
     let paths = match targets(
         &options,
         &agent_dir.join("sessions"),
@@ -489,7 +504,7 @@ pub(crate) fn purge(
             }
             cancel.is_cancelled()
         };
-        let summary = apply_session_retention_with_cancel(&root, &plan, &settings, &progress)?;
+        let summary = apply_session_retention_with_cancel(&root, &plan, &settings, progress)?;
         if summary.removed > 0 {
             progress();
         }

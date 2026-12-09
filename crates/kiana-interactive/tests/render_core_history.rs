@@ -73,10 +73,7 @@ fn retirement_budget_bounds_each_batch_but_makes_progress() {
     // 至少一块，最多预算附近；不能一次把所有块都退休。
     assert!(!batch.rows.is_empty());
     let mut total = 0usize;
-    loop {
-        let Some(batch) = ledger.peek_retirement(80, 1) else {
-            break;
-        };
+    while let Some(batch) = ledger.peek_retirement(80, 1) {
         total += batch.rows.iter().filter(|row| !row.is_empty()).count();
         assert!(ledger.acknowledge_batch(batch.id));
         assert!(total <= 15);

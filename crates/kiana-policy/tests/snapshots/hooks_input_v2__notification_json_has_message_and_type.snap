@@ -1,0 +1,5 @@
+---
+source: crates/kiana-policy/tests/hooks_input_v2.rs
+expression: output
+---
+{"session_id":"sess-1","cwd":"/project","hook_event_name":"Notification","message":"需要批准 bash 调用","title":"权限请求","notification_type":"permission_prompt"}

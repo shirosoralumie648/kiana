@@ -55,3 +55,77 @@ fn env_policy_extra_allow_excludes_sensitive_names() {
         ])
     );
 }
+
+#[test]
+fn env_policy_keeps_platform_startup_and_enterprise_network_settings() {
+    let allowed = [
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "CARGO_HTTP_CAINFO",
+        "XDG_CONFIG_HOME",
+        "TERM",
+    ];
+    let sensitive = [
+        "HTTPS_PROXY_PASSWORD",
+        "SSL_PRIVATE_KEY",
+        "CARGO_REGISTRY_TOKEN",
+        "aws_secret_access_key",
+        "WINDOWS_CREDENTIALS",
+        "KIANA_MCP_CUSTOM",
+        "PASSWORD",
+    ];
+    let mut parent = pairs(&allowed.map(|name| (name, "configured")));
+    parent.extend(pairs(&sensitive.map(|name| (name, "secret"))));
+    let policy = StdioEnvPolicy {
+        extra_allow: sensitive.map(str::to_owned).to_vec(),
+    };
+    assert_eq!(
+        sanitized_env(parent, [], &policy),
+        pairs(&allowed.map(|name| (name, "configured")))
+    );
+}
+
+#[test]
+fn env_policy_uses_platform_case_rules_for_names_and_overrides() {
+    let parent = pairs(&[
+        ("SystemRoot", "parent"),
+        ("paTH", "parent"),
+        ("lc_ALL", "C"),
+    ]);
+    let explicit = BTreeMap::from_iter(pairs(&[("PATH", "explicit")]));
+    let expected = if cfg!(windows) {
+        pairs(&[
+            ("SystemRoot", "parent"),
+            ("lc_ALL", "C"),
+            ("PATH", "explicit"),
+        ])
+    } else {
+        pairs(&[("PATH", "explicit")])
+    };
+    assert_eq!(
+        sanitized_env(parent, &explicit, &StdioEnvPolicy::default()),
+        expected
+    );
+}

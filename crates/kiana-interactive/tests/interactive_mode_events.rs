@@ -29,7 +29,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -527,6 +527,42 @@ async fn compaction_end_aborted_reports_manual_and_auto_messages() {
             .await;
         let rendered = chat_text(&fixture.mode);
         assert!(rendered.contains("Auto-compaction cancelled"), "{rendered}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_end_without_a_context_entry_preserves_chat_and_reports_error() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        fixture.mode.test_show_warning("existing conversation");
+        let result = serde_json::from_value(json!({
+            "summary": "unexpected summary",
+            "firstKeptEntryId": "missing",
+            "tokensBefore": 100,
+        }))
+        .expect("valid compaction result");
+
+        fixture
+            .mode
+            .test_handle_event(&AgentSessionEvent::CompactionEnd {
+                reason: kiana_ext_api::events::CompactionReason::Manual,
+                result: Some(result),
+                aborted: false,
+                will_retry: false,
+                error_message: None,
+            })
+            .await;
+
+        let rendered = chat_text(&fixture.mode);
+        assert!(rendered.contains("existing conversation"), "{rendered}");
+        assert!(!rendered.contains("unexpected summary"), "{rendered}");
+        assert!(
+            rendered.contains("Completed compaction is missing from the session context"),
+            "{rendered}"
+        );
     })
     .await;
 }
@@ -1280,6 +1316,79 @@ async fn compaction_replay_retains_unsent_messages_when_preflight_fails() {
         );
         assert_eq!(session.pending_message_count(), 0);
         assert!(fixture.mode.test_compaction_queue_texts().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cockpit_collapses_exploration_and_keeps_writes_visible_in_order() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        fixture.mode.test_apply_ui_locale("en");
+        for (tool, path) in [("read", "first.rs"), ("grep", "second.rs"), ("write", "edit.rs"), ("lsp", "third.rs")] {
+            fixture.mode.test_handle_event(&AgentSessionEvent::ToolExecutionStart {
+                tool_call_id: tool.into(),
+                tool_name: tool.into(),
+                args: json!({"path": path, "filePath": path}),
+                parent_tool_call_id: None,
+            }).await;
+            fixture.mode.test_handle_event(&AgentSessionEvent::ToolExecutionEnd {
+                tool_call_id: tool.into(),
+                tool_name: tool.into(),
+                result: json!({"content": [{"type": "text", "text": format!("details for {path}")}]}),
+                is_error: false,
+                duration_ms: Some(10.0),
+                parent_tool_call_id: None,
+            }).await;
+        }
+        let collapsed = chat_text(&fixture.mode);
+        assert!(collapsed.contains("read 1 · search 1"), "{collapsed}");
+        assert!(collapsed.find("read 1").unwrap() < collapsed.find("edit.rs").unwrap(), "{collapsed}");
+        assert!(collapsed.find("edit.rs").unwrap() < collapsed.find("LSP 1").unwrap(), "{collapsed}");
+        assert!(!collapsed.contains("details for first.rs"), "{collapsed}");
+
+        fixture.mode.test_toggle_tool_output_expansion();
+        let expanded = chat_text(&fixture.mode);
+        assert!(expanded.contains("details for first.rs"), "{expanded}");
+        assert!(expanded.contains("details for third.rs"), "{expanded}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn structured_cockpit_decision_projects_evidence_and_marks_it_stale_after_edit() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        fixture.mode.test_apply_ui_locale("en");
+        let entry = serde_json::from_value(json!({
+            "type": "custom", "customType": "cockpit.decision", "id": "decision-entry",
+            "data": {
+                "decision_id": "decision-1", "summary": "Use a focused adapter",
+                "rejected_alternatives": ["Replace the public interface"],
+                "evidence_refs": [{"path": "src/app.rs", "start_line": 40, "stale": false}],
+                "pivot": {"attempt": 2, "previous_failed_because": "The adapter could not be configured"},
+                "steerable": true
+            }
+        })).expect("decision entry");
+        fixture.mode.test_handle_event(&AgentSessionEvent::EntryAppended { entry }).await;
+        let before = chat_text(&fixture.mode);
+        for text in ["Use a focused adapter", "Replace the public interface", "src/app.rs:40", "Attempt 2", "[s]"] {
+            assert!(before.contains(text), "{before}");
+        }
+        assert!(!before.contains("[STALE]"));
+        fixture.mode.test_handle_event(&AgentSessionEvent::ToolExecutionStart {
+            tool_call_id: "edit-1".into(), tool_name: "edit".into(),
+            args: json!({"path": "./src/app.rs"}), parent_tool_call_id: None,
+        }).await;
+        fixture.mode.test_handle_event(&AgentSessionEvent::ToolExecutionEnd {
+            tool_call_id: "edit-1".into(), tool_name: "edit".into(),
+            result: json!({"content": []}), is_error: false, duration_ms: None, parent_tool_call_id: None,
+        }).await;
+        assert!(chat_text(&fixture.mode).contains("[STALE]"));
     })
     .await;
 }

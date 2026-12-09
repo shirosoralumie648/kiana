@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(json, expected);
         // Fresh refresh uses `{ ...catalog, checkedAt }`; catalog itself is
         // `{ models, lastModified, etag }`, so checkedAt is the final slot.
-        let text = serde_json::to_string(&entry).unwrap();
+        let text = kiana_json::js_object::stringify(&json);
         assert!(
             text.ends_with(r#","etag":"\"abc\"","checkedAt":2}"#),
             "{text}"

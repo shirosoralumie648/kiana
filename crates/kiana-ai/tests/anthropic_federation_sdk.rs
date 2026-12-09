@@ -425,7 +425,7 @@ async fn accepts_a_string_expires_in_like_number() {
 }
 
 #[tokio::test]
-async fn reports_the_sdk_reachability_error_with_the_token_url() {
+async fn reports_the_token_endpoint_origin_with_reachability_guidance() {
     let _guard = FEDERATION_TEST_LOCK.lock().await;
     let fetch = MockHttpClient::with_handler(|request| {
         if request.url.ends_with("/v1/oauth/token") {
@@ -438,11 +438,8 @@ async fn reports_the_sdk_reachability_error_with_the_token_url() {
     let result = run_stream(&model(47017), &env, fetch.clone()).await;
     let _ = std::fs::remove_file(&identity);
     assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
-    // TS: `Failed to reach token endpoint ${url}: ${err}`（`${err}` 是 "TypeError: ..."）。
-    assert_eq!(
-        result.error_message.as_deref(),
-        Some(
-            "Failed to reach token endpoint http://127.0.0.1:47017/v1/oauth/token: TypeError: fetch failed"
-        )
-    );
+    let error = result.error_message.unwrap();
+    assert!(error.contains("Anthropic token exchange failed"));
+    assert!(error.contains("http://127.0.0.1:47017"));
+    assert!(error.contains("server, firewall, and proxy settings"));
 }

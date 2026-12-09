@@ -610,7 +610,7 @@ fn js_truthy(value: &Value) -> bool {
 ///
 /// 支持 ECMA-262 的 Date Time String Format（含仅日期的 UTC 形式、无时区的本地时间、
 /// 空格分隔符与 `±HH:mm` / `±HHmm` 偏移）。V8 的其它 legacy 格式（如 `2026/01/01`、
-/// `Jan 1, 2026`）不在支持范围内（与 `kiana-compaction` 的实现保持一致的已知偏差）。
+/// `Jan 1, 2026`）不在支持范围内（与 `kiana-session-core::compaction` 的实现保持一致的已知偏差）。
 fn parse_js_date_ms(value: &str) -> Option<i64> {
     parse_iso_date_ms(value)
 }

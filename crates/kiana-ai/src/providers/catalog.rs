@@ -1,16 +1,16 @@
-//! `providers/<id>.models.ts`（42 个分片）+ `providers/data/<id>.json` + `models.generated.ts` 的编译期产物。
+//! `providers/<id>.models.ts`（40 个分片）+ `providers/data/<id>.json` + `models.generated.ts` 的编译期产物。
 //!
 //! TS 侧每个分片只有 14 行模板：从 `./data/<provider>.json` 摊平出 chat/image/classifier 三张表。
-//! Rust 侧不手写 42 份重复代码，而是由 `build.rs` 读取同一批 JSON，生成
+//! Rust 侧不手写 40 份重复代码，而是由 `build.rs` 读取同一批 JSON，生成
 //! `MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS` 三张 `IndexMap`，键顺序固定为
-//! `spec/ai-core.md` §2.3.1 列出的 42 个 provider 顺序。
+//! `spec/ai-core.md` §2.3.1 列出的 40 个 provider 顺序。
 //!
 //! ## 数据来源（决策：`ARCHITECTURE.md` §8 第 5、21 条）
 //!
 //! TS 的 `packages/ai/src/providers/data/` 是 git-ignored 的 hydrate 产物
 //! （`npm run hydrate-model-data` = `node scripts/generate-models.ts --strict --data-only`）。
-//! 该目录已于 2026-10-26 生成并 **vendored** 到 `crates/kiana-ai/data/`（42 个 provider JSON +
-//! `.manifest.json`，1.1 MiB，sha256 逐个对过 manifest；见该目录的 `README.md`）。
+//! 该目录已于 2026-10-26 生成并 **vendored** 到 `crates/kiana-ai/data/`（40 个 provider JSON +
+//! `.manifest.json`，1.0 MiB，sha256 逐个对过 manifest；见该目录的 `README.md`）。
 //!
 //! `build.rs` 的目录选择顺序：
 //!
@@ -175,7 +175,7 @@ pub static MODELS: LazyLock<&'static ModelTable> = LazyLock::new(|| &CATALOG.mod
 /// `IMAGE_MODELS`。
 ///
 /// image 模型表；未知 provider 的查询由 `get_image_models` 返回空 `Vec`，表本身仍包含
-/// 全部 42 个 provider 键（即使某个 provider 没有 image 模型）。
+/// 全部 40 个 provider 键（即使某个 provider 没有 image 模型）。
 ///
 /// TS: `models.generated.ts#IMAGE_MODELS`
 pub static IMAGE_MODELS: LazyLock<&'static ModelTable> = LazyLock::new(|| &CATALOG.image_models);
@@ -277,7 +277,7 @@ pub fn get_all_models(provider: &str) -> Vec<&'static Value> {
     all
 }
 
-// 测试锁定三类不变量：provider 顺序与 spec/ai-core.md §2.3.1 完全一致且三张表各有 42 个
+// 测试锁定三类不变量：provider 顺序与 spec/ai-core.md §2.3.1 完全一致且三张表各有 40 个
 // provider 键；未知 provider 的所有查询返回空；vendored manifest 的 generatedAt 能解析成
 // 预期毫秒值。`known_models_are_present` 额外确认几种模型类型确实来自对应分片。
 #[cfg(test)]
@@ -312,8 +312,6 @@ mod tests {
             "nvidia",
             "openai",
             "openai-codex",
-            "opencode",
-            "opencode-go",
             "openrouter",
             "qwen-token-plan",
             "qwen-token-plan-cn",
@@ -331,9 +329,9 @@ mod tests {
             "zai-coding-cn",
         ];
         assert_eq!(provider_ids(), expected);
-        assert_eq!(MODELS.len(), 42);
-        assert_eq!(IMAGE_MODELS.len(), 42);
-        assert_eq!(CLASSIFIER_MODELS.len(), 42);
+        assert_eq!(MODELS.len(), 40);
+        assert_eq!(IMAGE_MODELS.len(), 40);
+        assert_eq!(CLASSIFIER_MODELS.len(), 40);
     }
 
     #[test]

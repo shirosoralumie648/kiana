@@ -237,7 +237,7 @@ async fn advance(timer: &ManualTimer, delta: i64) {
 // 假模型运行时
 // ---------------------------------------------------------------------------
 
-type ResultFn = Arc<dyn Fn(&Model) -> AssistantMessage + Send + Sync>;
+type ResultFn = Arc<dyn Fn(&Model) -> Option<AssistantMessage> + Send + Sync>;
 
 struct RecordedCall {
     model: Model,
@@ -265,7 +265,10 @@ impl CacheWarmerModels for FakeModels {
                 options,
             });
         let stream = AssistantMessageEventStream::new();
-        let message = (self.result)(model);
+        let Some(message) = (self.result)(model) else {
+            stream.end_without_result();
+            return stream;
+        };
         match &self.gate {
             Some(gate) => {
                 let stream = stream.clone();
@@ -309,7 +312,7 @@ impl Default for HarnessOptions {
         Self {
             mode: CacheWarmingMode::Idle,
             branch: branch_with_prompt(100_000),
-            result: Arc::new(|model| response(model, StopReason::Length)),
+            result: Arc::new(|model| Some(response(model, StopReason::Length))),
             decide: None,
             gate: None,
             timer: None,
@@ -587,7 +590,7 @@ async fn replays_profitable_requests_and_preserves_options_across_repeated_refre
         assert_eq!(events[0].continuation_probability, 1.0);
         assert_eq!(events[0].action, CacheWarmingAction::Warm);
         assert!((events[0].miss_cost - 0.575).abs() < 1e-12);
-        assert!((events[0].warm_cost - 0.050025).abs() < 1e-12);
+        assert!((events[0].warm_cost - 0.0628).abs() < 1e-12);
     }
 
     {
@@ -908,7 +911,7 @@ async fn aborts_replaced_requests_and_does_not_record_failed_refreshes() {
     assert_eq!(calls(&pending).len(), 1);
 
     let failed = harness(HarnessOptions {
-        result: Arc::new(|model| response(model, StopReason::Error)),
+        result: Arc::new(|model| Some(response(model, StopReason::Error))),
         ..HarnessOptions::default()
     });
     failed.warmer.start(
@@ -923,7 +926,77 @@ async fn aborts_replaced_requests_and_does_not_record_failed_refreshes() {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(session.appended().is_empty());
     }
-    failed.warmer.cancel();
+    assert_eq!(
+        failed.warmer.status().reason.as_deref(),
+        Some("cache refresh failed")
+    );
+    advance(&failed.timer, 270_000).await;
+    assert_eq!(calls(&failed).len(), 1);
+}
+
+#[tokio::test]
+async fn ends_replays_after_a_missing_result_miss_or_cache_rewrite() {
+    let scenarios: [(ResultFn, &str); 3] = [
+        (Arc::new(|_| None), "cache refresh failed"),
+        (
+            Arc::new(|model| {
+                let mut message = response(model, StopReason::Length);
+                message.usage.cache_read = 0;
+                Some(message)
+            }),
+            "cache refresh missed",
+        ),
+        (
+            Arc::new(|model| {
+                let mut message = response(model, StopReason::Length);
+                message.usage.cache_write = 1;
+                Some(message)
+            }),
+            "cache refresh missed",
+        ),
+    ];
+    for (result, reason) in scenarios {
+        let h = harness(HarnessOptions {
+            result,
+            ..HarnessOptions::default()
+        });
+        h.warmer.start(
+            request(golden_model("adaptive"), empty_options()),
+            current(),
+        );
+        advance(&h.timer, 270_000).await;
+        assert_eq!(h.warmer.status().reason.as_deref(), Some(reason));
+        advance(&h.timer, 540_000).await;
+        assert_eq!(calls(&h).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cumulative_billed_cost_limits_replays_even_with_an_extension_override() {
+    let h = harness(HarnessOptions {
+        decide: Some(Arc::new(|_| Box::pin(async { CacheWarmingAction::Warm }))),
+        result: Arc::new(|model| {
+            let mut message = response(model, StopReason::Length);
+            message.usage.cost.total = 0.27;
+            message.usage.cost.total_from_provider = Some(true);
+            Some(message)
+        }),
+        ..HarnessOptions::default()
+    });
+    h.warmer.start(
+        request(golden_model("adaptive"), empty_options()),
+        current(),
+    );
+
+    advance(&h.timer, 270_000).await;
+    assert_eq!(h.warmer.status().state, CacheWarmingState::Scheduled);
+    advance(&h.timer, 270_000).await;
+    assert_eq!(
+        h.warmer.status().reason.as_deref(),
+        Some("cache warming budget exhausted")
+    );
+    advance(&h.timer, 540_000).await;
+    assert_eq!(calls(&h).len(), 2);
 }
 
 async fn wait_for_calls(h: &Harness, count: usize) {

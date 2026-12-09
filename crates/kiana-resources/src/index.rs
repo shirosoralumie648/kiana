@@ -1,6 +1,6 @@
 //! kiana-resources 的再导出面（crate 的公开 barrel）。
 //!
-//! 与 `kiana-config` / `kiana-theme` 的约定一致：模块本身以 `pub use crate::<module>;` 保留，
+//! 与 `kiana-config` / `kiana-tui::theme` 的约定一致：模块本身以 `pub use crate::<module>;` 保留，
 //! 无歧义的叶子符号再扁平导出。**不要**把 `package`、`loader`、`prompts` 等模块整体 glob
 //! 进来——它们都有 `Error` / `Result` / `*Result` 类同名项（`README` 里 §5 规则 4）。
 //!
@@ -19,6 +19,7 @@
 //! `index::*` 会把冲突传播到 crate 根，所有调用方都会编译失败。各模块自身的行为测试在
 //! `crates/kiana-resources/tests/` 下。
 
+pub use crate::agents;
 pub use crate::bug_report;
 pub use crate::crash_log;
 pub use crate::diagnostics;
@@ -49,5 +50,8 @@ pub use crate::loader::{
     AgentsFilesResult, DefaultResourceLoader, DefaultResourceLoaderOptions, PromptsResult,
     ResolveProjectTrust, ResolveProjectTrustFuture, ResourceExtensionPath, ResourceExtensionPaths,
     ResourceLoader, ResourceLoaderError, ResourceLoaderReloadOptions, SkillsResult,
-    SystemPromptSource, ThemesResult,
+    SystemPromptSource,
 };
+
+#[cfg(feature = "tui")]
+pub use crate::loader::ThemesResult;

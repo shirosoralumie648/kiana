@@ -1,7 +1,12 @@
 use std::{fs, path::Path};
 
 use kiana_desktop_core::*;
-use kiana_session_core::work_protocol::errors::{ErrorCode, MessageArg, ProtocolError, UiState};
+use kiana_session_core::work_protocol::{
+    envelope::EventEnvelope,
+    errors::{ErrorCode, MessageArg, ProtocolError, UiState},
+    foreground::ReplayEffect,
+    hello::OFFLINE_AFTER_MS,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -45,8 +50,8 @@ fn replay_every_fixture() {
             }
             "line_too_long" => {
                 assert_eq!(errors, [ErrorCode::LineTooLong]);
-                assert_eq!(engine.last_seq(), Some(5));
-                assert_eq!(engine.status(), SyncStatus::ResyncRequired);
+                assert_eq!(statuses[1..], [SyncStatus::ResyncRequired; 2]);
+                assert_eq!(engine.last_seq(), Some(0));
             }
             "truncated" => {
                 assert_eq!(errors, [ErrorCode::InvalidParams]);
@@ -99,6 +104,60 @@ fn projection_preserves_snapshot_on_gap_and_tracks_unknown_events() {
     let mut refreshed = snapshot;
     refreshed.watermark_seq = 12;
     engine.install_snapshot(refreshed).unwrap();
+    assert_eq!(engine.status(), SyncStatus::Current);
+}
+
+#[test]
+fn resync_gate_preserves_the_replay_until_a_new_snapshot() {
+    let mut normal =
+        include_str!("../../../protocol/fixtures/replay/normal.jsonl").split_inclusive('\n');
+    let initial = normal.next().unwrap().as_bytes();
+    let delta = normal.next().unwrap().as_bytes();
+    let future_event = include_str!("../../../protocol/fixtures/replay/unknown.jsonl")
+        .split_inclusive('\n')
+        .nth(1)
+        .unwrap();
+    let mut liveness = include_str!("../../../protocol/fixtures/replay/heartbeat.jsonl")
+        .split_inclusive('\n')
+        .skip(1);
+    let connected = liveness.next().unwrap();
+    let heartbeat = liveness.next().unwrap();
+    let refreshed = include_str!("../../../protocol/fixtures/replay/gap.jsonl")
+        .split_inclusive('\n')
+        .nth(3)
+        .unwrap();
+
+    let mut engine = ForegroundStateEngine::default();
+    assert_eq!(engine.receive_line(initial, 0), Ok(ReplayEffect::Applied));
+    let snapshot = engine.snapshot().unwrap().clone();
+    let unknown_fields = engine.replay().unknown_field_count;
+    assert_eq!(engine.receive_line(b"{", 1), Err(ErrorCode::InvalidParams));
+    assert_eq!(engine.receive_line(delta, 2), Ok(ReplayEffect::Ignored));
+    assert_eq!(
+        engine.receive_line(future_event.as_bytes(), 3),
+        Ok(ReplayEffect::Ignored)
+    );
+    let event: EventEnvelope = serde_json::from_slice(delta).unwrap();
+    assert_eq!(engine.receive(event, 4), Ok(ReplayEffect::Ignored));
+    assert_eq!(engine.snapshot(), Some(&snapshot));
+    assert_eq!(engine.replay().unknown_field_count, unknown_fields);
+    assert_eq!(engine.replay().unknown_event_count, 0);
+    assert_eq!(engine.replay().lane_seq(""), None);
+    assert_eq!(engine.status(), SyncStatus::ResyncRequired);
+
+    let event = serde_json::from_str(connected).unwrap();
+    assert_eq!(engine.receive(event, 10), Ok(ReplayEffect::Heartbeat));
+    assert_eq!(
+        engine.receive_line(heartbeat.as_bytes(), 20),
+        Ok(ReplayEffect::Heartbeat)
+    );
+    assert!(engine.check_liveness(OFFLINE_AFTER_MS + 19));
+    assert_eq!(engine.status(), SyncStatus::ResyncRequired);
+    assert_eq!(
+        engine.receive_line(refreshed.as_bytes(), OFFLINE_AFTER_MS + 19),
+        Ok(ReplayEffect::Applied)
+    );
+    assert_eq!(engine.last_seq(), Some(5));
     assert_eq!(engine.status(), SyncStatus::Current);
 }
 
@@ -163,19 +222,16 @@ fn operation_whitelist_and_ui_error_mapping() {
         "foreground.snapshot"
     );
     assert_eq!(mapped.message_args, [MessageArg::Text("[redacted]".into())]);
-    // HostLinkError::Protocol 必须保留完整 ProtocolError（含 retry_after_ms 与 message_args）。
-    let link_mapped = HostLinkError::from(error).ui_error("trace");
-    assert_eq!(link_mapped.retry_after_ms, Some(300));
-    assert_eq!(
-        link_mapped.message_args,
-        [MessageArg::Text("[redacted]".into())]
-    );
     // 词边界保护：普通连字符标识符不被误杀，secret=/api-key= 必须脱敏。
     assert_eq!(
         redact("task-runner disk-usage secret=TOPSECRET api-key=KEY", &[]),
         "task-runner disk-usage [redacted] [redacted]"
     );
-    let wire = serde_json::to_value(HostLinkError::Closed.ui_error("trace")).unwrap();
+    let wire = serde_json::to_value(protocol_ui_error(
+        &ProtocolError::new(ErrorCode::SeqGap),
+        "trace",
+    ))
+    .unwrap();
     assert_eq!(wire.as_object().unwrap().len(), 8);
     assert_eq!(wire["state"], "offline");
 }
@@ -254,12 +310,19 @@ fn deep_links_allow_only_the_projection_route_and_query() {
     }
     for bad in [
         "https://w/w/r/r",
+        "kiana://run/w/r/r",
+        "kiana://w//r/r",
+        "kiana://w/w/r/",
+        "kiana://w/w/r/r?token=value",
         "kiana://w@evil/w/r/r",
         "kiana://w/../r/r",
         "kiana://w/w/r/r/extra",
         "kiana://w/w/r/r?command=run",
         "kiana://w/w/r/r?n=a&n=b",
         "kiana://w/w/r/r?as_of=9007199254740992",
+        "kiana://w/w/r/r?as_of=-1",
+        "kiana://w/w/r/r?as_of=1e3",
+        "kiana://w/w/r/r?n=a&&v=b",
         "kiana://w/w/r/r#fragment",
         "kiana://w/w/r/r?n=%61",
     ] {
@@ -286,10 +349,15 @@ fn update() -> (UpdatePolicy, UpdateManifest, Vec<u8>) {
         sha256: hex::encode(Sha256::digest(&artifact)),
         signature: "fixture-signature".into(),
         kill_switch: false,
+        target_triple: "x86_64-unknown-linux-gnu".into(),
+        component: "kiana-host".into(),
+        key_id: "fixture-key".into(),
     };
     (
         UpdatePolicy {
             https_hosts: vec!["releases.example.test".into()],
+            target_triple: manifest.target_triple.clone(),
+            component: manifest.component.clone(),
             ..Default::default()
         },
         manifest,
@@ -298,10 +366,25 @@ fn update() -> (UpdatePolicy, UpdateManifest, Vec<u8>) {
 }
 
 #[test]
+fn oversized_frame_reports_its_limit_without_inviting_resync() {
+    let error = ProtocolError::with_data(ErrorCode::LineTooLong, json!({"retry_after_ms": 300}));
+    let mapped = protocol_ui_error(&error, "trace");
+    assert_eq!(mapped.state, UiState::Error);
+    assert_eq!(mapped.reason, "E_LINE_TOO_LONG");
+    assert_eq!(mapped.message_key, "error_code.e_line_too_long");
+    assert!(matches!(
+        mapped.message_args.as_slice(),
+        [MessageArg::Text(cause)] if cause.contains("8 MiB limit")
+    ));
+    assert_eq!(mapped.retry_after_ms, None);
+    assert_eq!(mapped.suggested_action, None);
+}
+
+#[test]
 fn updates_verify_policy_digest_and_signature_before_staging() {
     let (mut policy, mut manifest, artifact) = update();
     let verifier = Verifier(manifest.signing_bytes());
-    for current in ["2.0.0", "2.0.0+installed", "2.1.0", "10.0.0"] {
+    for current in ["2.1.0", "10.0.0"] {
         assert!(matches!(
             policy.stage(current, manifest.clone(), artifact.clone(), &verifier),
             Err(UpdateError::Downgrade)
@@ -313,10 +396,12 @@ fn updates_verify_policy_digest_and_signature_before_staging() {
             Err(UpdateError::InvalidVersion)
         ));
     }
-    assert!(
+    assert_eq!(
         policy
             .stage("2.0.0-rc.1", manifest.clone(), artifact.clone(), &verifier)
-            .is_ok()
+            .unwrap()
+            .status(),
+        UpdateStageStatus::ReadyToInstall
     );
     assert!(matches!(
         policy.stage("1.0.0", manifest.clone(), b"tampered".to_vec(), &verifier),
@@ -335,7 +420,7 @@ fn updates_verify_policy_digest_and_signature_before_staging() {
     }
     manifest.signature = "bad-signature".into();
     assert!(matches!(
-        policy.stage("1.0.0", manifest.clone(), artifact.clone(), &verifier),
+        policy.stage("2.0.0", manifest.clone(), artifact.clone(), &verifier),
         Err(UpdateError::Signature)
     ));
     manifest.signature = "fixture-signature".into();
@@ -408,6 +493,7 @@ fn verified_update_replaces_and_rolls_back() {
         );
     }
     fs::write(&backup, b"original binary").unwrap();
+    fs::write(&target, b"interrupted installation").unwrap();
     assert!(matches!(
         stage().install(&target, |_| true),
         Err(UpdateError::PendingBackup)

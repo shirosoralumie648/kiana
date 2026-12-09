@@ -22,7 +22,7 @@
 //!
 //! # 原生剪贴板
 //!
-//! 原生剪贴板走 `kiana_tui::native::get_native_clipboard()`（`ARCHITECTURE.md` §8 第 17 条）：
+//! 原生剪贴板走 `crate::native::get_native_clipboard()`（`ARCHITECTURE.md` §8 第 17 条）：
 //! 三态 [`ClipboardValue`] 的 `Unavailable`（TS `undefined`）/ `Empty`（`null`）/
 //! `Value` 必须保留，`Unavailable` 与 `Empty` 的区分决定失败文案与回退路径。
 //!
@@ -78,10 +78,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::native::{ClipboardError, ClipboardValue, SharedNativeClipboard, get_native_clipboard};
 use base64::Engine as _;
-use kiana_tui::native::{
-    ClipboardError, ClipboardValue, SharedNativeClipboard, get_native_clipboard,
-};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdout, Command};
 
@@ -474,7 +472,7 @@ fn is_remote_session(env: Option<&EnvMap>) -> bool {
     env_truthy(env, "SSH_CONNECTION")
         || env_truthy(env, "SSH_CLIENT")
         || env_truthy(env, "MOSH_CONNECTION")
-        || env_equals(env, "KIANA_CLIPBOARD_OSC52", "1")
+        || crate::config::parse_env_bool_in(env, "KIANA_CLIPBOARD_OSC52").unwrap_or(false)
 }
 
 /// `Buffer.from(text).toString("base64")` 后的长度检查；超限返回 `None`。

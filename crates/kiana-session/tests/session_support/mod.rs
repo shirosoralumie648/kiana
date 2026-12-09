@@ -51,9 +51,14 @@ impl TestEngine {
 
 pub fn install_engine() -> TestEngine {
     let engine = std::rc::Rc::new(kiana_extensions::engine::JsEngine::new().expect("js engine"));
-    kiana_extensions::engine::install(&engine).expect("engine prelude");
-    kiana_extensions::runner::context::install(&engine).expect("context.js");
-    kiana_extensions::runner::dispatch::install(std::rc::Rc::clone(&engine)).expect("dispatch.js");
+    {
+        // Prelude evaluation shares CPU with the parallel test suite.
+        let _deadline = engine.deadline_guard(std::time::Duration::from_secs(2));
+        kiana_extensions::engine::install(&engine).expect("engine prelude");
+        kiana_extensions::runner::context::install(&engine).expect("context.js");
+        kiana_extensions::runner::dispatch::install(std::rc::Rc::clone(&engine))
+            .expect("dispatch.js");
+    }
     TestEngine { _engine: engine }
 }
 

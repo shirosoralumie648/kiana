@@ -1,87 +1,52 @@
-//! 跨进程互斥文件锁。
-//!
-//! 语义与 `flock(2)` 一致：锁绑定在 **open file description** 上，因此同一进程里对同一
-//! 路径再次 `open` + `flock` 也会冲突；每次 `Drop` 关闭 fd 时内核自动释放锁，进程崩溃
-//! 不会留下死锁。锁文件本身不会被删除：删除会引入 inode 替换竞态，后续进程可能锁住
-//! 一个已被替换的旧 inode。
-//!
-//! 本模块只提供最小原语，不负责重试、超时或进程内共享；需要“同一进程多个持有者共享一把
-//! 锁”的调用方（例如 `kiana-session-core` 的会话 writer lease）应在自己的注册表里用
-//! `Arc` 维护引用计数。
-//!
-//! 非 Unix 平台退化为 `create_new` 独占文件。该实现没有内核自动回收：持有者崩溃后会留下
-//! `.exclusive` 文件，需要上层按 pid/时间戳清理；Kiana 的会话写入路径以 Unix 为主，
-//! 非 Unix 仅保证语义可编译、可测试。
-//!
-//! TS 源：`reference_project/oh-my-pi/packages/coding-agent/src/session/session-storage.ts`
-//! 的 session lease（`flock` + 不删除锁文件）。
+//! 跨进程独占文件锁。关闭文件句柄时由内核释放，进程异常退出同样适用。
+//! 保留锁文件，避免并发进程在路径被替换后锁住不同的文件。
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// 已持有的独占文件锁；`Drop` 时关闭 fd 并释放锁。
+/// 已持有的独占文件锁，随文件句柄关闭而释放。
 #[derive(Debug)]
 pub struct FileLock {
     path: PathBuf,
-    /// 持有 fd 以维持 `flock`；字段本身不需要读取。
-    #[cfg(unix)]
     _file: File,
-    #[cfg(not(unix))]
-    exclusive_path: PathBuf,
 }
 
 impl FileLock {
-    /// 尝试获取独占锁，不等待。
-    ///
-    /// 返回 `Ok(None)` 表示锁被其他持有者占用（`EWOULDBLOCK`/`EAGAIN`）；
-    /// `Err` 表示打开锁文件或 `flock` 本身失败。
+    /// 尝试获取独占锁。不等待其他持有者，遇到竞争时返回 `Ok(None)`。
     pub fn try_acquire_exclusive(path: impl AsRef<Path>) -> io::Result<Option<Self>> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)?;
-            loop {
-                // SAFETY: `fd` 来自仍然存活的 `file`；`flock` 只操作该 fd。
-                let result =
-                    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if result == 0 {
-                    return Ok(Some(Self { path, _file: file }));
-                }
-                let error = io::Error::last_os_error();
-                match error.raw_os_error() {
-                    Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
-                        return Ok(None);
-                    }
-                    Some(code) if code == libc::EINTR => continue,
-                    _ => return Err(error),
-                }
+        let path = path.as_ref();
+        let file = open_lock_file(path)?;
+        Ok(try_lock(&file)?.then(|| Self {
+            path: path.to_path_buf(),
+            _file: file,
+        }))
+    }
+
+    /// 等待独占锁，竞争超过 `timeout` 时返回 `io::ErrorKind::TimedOut`。
+    /// 即使超时为零也会尝试获取一次。
+    pub fn acquire_with_timeout(path: impl AsRef<Path>, timeout: Duration) -> io::Result<Self> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+        let started = Instant::now();
+        let path = path.as_ref();
+        let file = open_lock_file(path)?;
+
+        loop {
+            if try_lock(&file)? {
+                return Ok(Self {
+                    path: path.to_path_buf(),
+                    _file: file,
+                });
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let exclusive_path = path.with_extension("exclusive");
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&exclusive_path)
-            {
-                Ok(_) => Ok(Some(Self {
-                    path,
-                    exclusive_path,
-                })),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-                Err(error) => Err(error),
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out acquiring file lock {}", path.display()),
+                ));
             }
+            std::thread::sleep(remaining.min(RETRY_INTERVAL));
         }
     }
 
@@ -91,10 +56,26 @@ impl FileLock {
     }
 }
 
-#[cfg(not(unix))]
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.exclusive_path);
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn try_lock(file: &File) -> io::Result<bool> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
     }
 }
 
@@ -123,5 +104,22 @@ mod tests {
             let _lock = FileLock::try_acquire_exclusive(&path).unwrap().unwrap();
         }
         assert!(path.exists());
+    }
+
+    #[test]
+    fn bounded_acquire_times_out_and_retries_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.lock");
+        let first = FileLock::acquire_with_timeout(&path, Duration::ZERO).unwrap();
+        let timeout = Duration::from_millis(20);
+        let started = Instant::now();
+        let error = FileLock::acquire_with_timeout(&path, timeout).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= timeout);
+
+        let releaser = std::thread::spawn(move || drop(first));
+        let next = FileLock::acquire_with_timeout(&path, Duration::from_secs(2)).unwrap();
+        releaser.join().unwrap();
+        assert_eq!(next.path(), path);
     }
 }

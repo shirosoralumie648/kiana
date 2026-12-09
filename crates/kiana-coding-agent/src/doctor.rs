@@ -1,4 +1,4 @@
-//! `kiana doctor`：只读的环境自检。
+//! `kiana doctor`：环境自检、脱敏预览与显式 ZIP 导出。
 //!
 //! TS 源：无。TS 参照实现没有总诊断命令（见 `docs/guide/troubleshooting.md`）；本模块是
 //! Kiana Native 新增的用户支持入口。
@@ -17,6 +17,7 @@
 //! - 会话目录与日志目录的可写性用 `access(2)` 判断，不创建探针文件；
 //! - 磁盘余量用 `statvfs(2)` 读取；
 //! - 沙箱检查复用会话的解析器与后端探测，只用于报告实际执行策略。
+//! - 指定 `--bundle <path>` 时才写出脱敏归档，`--bundle-preview` 只显示清单与统计。
 //!
 //! # 隐私
 //!
@@ -24,7 +25,7 @@
 //! 解析失败也只报告“不是合法 JSON”，不携带原始输入片段。`crashes.json` 只报告条数，
 //! 不读取或打印记录内容。`settings.json` / `models.json` 的加载错误原文可能引用文件
 //! 片段（V8 的 excerpt、serde 的字符串值），报告只保留错误类别、字段路径与位置
-//! （见 [`sanitize_error_text`]）。
+//! （见 `sanitize_error_text`）。
 //!
 //! `doctor --env` 只快照进程环境，并从注册表读取常量默认值。它掩码敏感值，转义控制字符。
 //!
@@ -45,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kiana_config::logging;
-use kiana_config::models::config_file::ModelConfig;
+use kiana_config::models::config_file::{ModelConfig, read_models_json};
 use kiana_config::settings::SettingsScope;
 use kiana_config::settings::audit::{self, AuditStatus};
 use kiana_config::settings::env::EnvSnapshot;
@@ -59,9 +60,9 @@ use kiana_config::settings::{
     ConfigLayerView, DiagnosticKind, SettingsError, SettingsManager, SettingsManagerCreateOptions,
 };
 use kiana_config::trust::manager::ProjectTrustStore;
-use kiana_core::config::{ENV_SESSION_DIR, expand_tilde_path, get_agent_dir};
+use kiana_core::config::{ENV_SESSION_DIR, expand_tilde_path};
 use kiana_core::text::strip_bom;
-use kiana_permissions::{PermissionEngine, PermissionFlags, PermissionMode};
+use kiana_policy::{PermissionEngine, PermissionFlags, PermissionMode};
 use kiana_resources::crash_log::crash_log_path;
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs, SandboxResolveSource,
@@ -69,7 +70,15 @@ use kiana_session::agent_session::sandbox_config::{
 };
 use serde_json::{Value, json};
 
-use crate::cli::{CliResult, Output};
+mod bundle;
+mod command;
+mod error_codes;
+mod health;
+mod logs;
+
+pub use command::{
+    is_doctor_command, render_headless_doctor, run_doctor_command, run_doctor_for_headless,
+};
 
 pub use kiana_core::doctor::{
     Check, CheckStatus, Summary, exit_code, summarize, summary_has_failure,
@@ -644,14 +653,32 @@ pub fn evaluate_models(path: &Path, state: &ModelsState) -> Check {
 }
 
 async fn probe_models(path: &Path) -> ModelsState {
-    if !path.exists() {
-        return ModelsState::Missing;
+    let document = match read_models_json(path).await {
+        Ok(None) => return ModelsState::Missing,
+        Ok(Some(document)) => document,
+        Err(error) => return ModelsState::Invalid(sanitize_error_text(&error)),
+    };
+    let diagnostics = ModelConfig::validate_overlay_document(&document);
+    if !diagnostics.is_empty() {
+        let message = diagnostics
+            .iter()
+            .take(3)
+            .map(|diagnostic| {
+                if diagnostic.location == "file" {
+                    diagnostic.message.clone()
+                } else {
+                    format!("{}: {}", diagnostic.location, diagnostic.message)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return ModelsState::Invalid(sanitize_error_text(&message));
     }
-    let config = ModelConfig::load(Some(&path.to_string_lossy())).await;
-    match config.get_error() {
-        Some(error) => ModelsState::Invalid(sanitize_error_text(error)),
-        None => ModelsState::Loaded(config.get_provider_ids().len()),
-    }
+    let providers = document
+        .get("providers")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    ModelsState::Loaded(providers)
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1193,7 @@ fn writability(_path: &Path) -> Writability {
 }
 
 #[cfg(unix)]
+#[allow(clippy::unnecessary_cast, reason = "varies by Unix ABI")]
 fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let target = if path.exists() {
@@ -1203,7 +1231,19 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
     collect_checks_with_offline(agent_dir, cwd, false).await
 }
 
-async fn collect_checks_with_offline(agent_dir: &Path, cwd: &Path, offline: bool) -> Vec<Check> {
+pub(crate) async fn collect_checks_with_offline(
+    agent_dir: &Path,
+    cwd: &Path,
+    offline: bool,
+) -> Vec<Check> {
+    collect_checks_and_config(agent_dir, cwd, offline).await.0
+}
+
+async fn collect_checks_and_config(
+    agent_dir: &Path,
+    cwd: &Path,
+    offline: bool,
+) -> (Vec<Check>, ConfigLayers) {
     let mut checks = Vec::new();
     checks.push(version_check());
     checks.push(evaluate_terminal(&TerminalInfo::detect()));
@@ -1265,7 +1305,7 @@ async fn collect_checks_with_offline(agent_dir: &Path, cwd: &Path, offline: bool
     ));
     checks.push(classify_telemetry(&snapshot));
     checks.push(probe_work_protocol_fixture());
-    checks
+    (checks, config_layers)
 }
 
 fn probe_work_protocol_fixture() -> Check {
@@ -1518,13 +1558,12 @@ async fn probe_updates_with_offline(
         })
         .unwrap_or(true);
     let policy = VersionCheckPolicy {
-        offline,
+        offline: offline || kiana_core::config::offline_override_enabled(),
         offline_env: offline_env.as_deref(),
         skip_env: skip.as_deref(),
         is_source_build: source_build,
         api_base_url: is_version_check_configured().then_some("configured"),
         check_enabled,
-        ..VersionCheckPolicy::default()
     };
     if let Some(reason) = should_skip_version_check(&policy) {
         use kiana_core::updates::VersionCheckSkipReason::*;
@@ -1743,116 +1782,6 @@ fn escape_control_characters(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 命令入口
-// ---------------------------------------------------------------------------
-
-const DOCTOR_USAGE: &str = "Usage: kiana doctor [--help] [--env] [--json] [--strict]";
-
-/// 帮助文本。
-const DOCTOR_HELP: &str = "\
-kiana doctor - read-only environment diagnostics
-
-Usage:
-  kiana doctor [--help]
-  kiana doctor --env
-  kiana doctor --json [--strict]
-  kiana doctor --strict
-
-Checks version/platform, terminal capabilities, settings/models/auth files, the
-session directory, free disk space, the sandbox backend, recent crash records,
-the rolling log setup, and the configuration audit log. Secrets are never printed.
-
---env lists registered environment variables, their origins, and masked values.
---json prints the check results as a single JSON object.
---offline skips network checks.
---strict exits with 1 on any warning or failure.
-
-Exit code: 0 for --env or when every check is OK or WARN, 1 when any check FAILs.";
-
-/// 在应用解析全局参数之前识别 doctor 命令。
-pub fn is_doctor_command(args: &[String]) -> bool {
-    args.first().map(String::as_str) == Some("doctor")
-}
-
-/// 执行 `kiana doctor`。调用方必须先用 [`is_doctor_command`] 判断。
-pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i32> {
-    match render_headless_doctor(args.get(1..).unwrap_or_default()).await {
-        Ok((report, code)) => {
-            output.write_stdout(&report);
-            Ok(code)
-        }
-        Err(error) => {
-            output.write_line_stderr(&error);
-            Ok(1)
-        }
-    }
-}
-
-/// Render doctor with arguments after the command name. Success contains the exact stdout bytes
-/// and exit code (including failed health checks). Usage errors are returned for stderr.
-pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), String> {
-    let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
-    let show_environment = rest.iter().any(|arg| arg == "--env");
-    if (!help || show_environment)
-        && let Some(unknown) = rest.iter().find(|arg| {
-            !matches!(
-                arg.as_str(),
-                "" | "--env" | "--json" | "--offline" | "--strict" | "--help" | "-h"
-            )
-        })
-    {
-        return Err(format!(
-            "Error: unknown doctor argument: {unknown}\n{DOCTOR_USAGE}"
-        ));
-    }
-    if help {
-        return Ok((format!("{DOCTOR_HELP}\n"), 0));
-    }
-    if show_environment {
-        return Ok((render_environment(&diagnostic_env_snapshot()), 0));
-    }
-
-    let agent_dir = get_agent_dir();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let offline = rest.iter().any(|arg| arg == "--offline");
-    let checks = collect_checks_with_offline(&agent_dir, &cwd, offline).await;
-    let layers = collect_config_layers(&cwd);
-    let config_checks = collect_config_checks(&agent_dir);
-    let strict_failure = rest.iter().any(|arg| arg == "--strict")
-        && checks
-            .iter()
-            .chain(&config_checks)
-            .any(|check| check.status != CheckStatus::Ok);
-    let report = if rest.iter().any(|arg| arg == "--json") {
-        render_json_report_with_config(&checks, &layers, &config_checks)
-    } else {
-        let mut report = render_report(&checks, &layers);
-        for check in config_checks {
-            report.push_str(&format!(
-                "\n{}{}: {}",
-                check.status.prefix(),
-                check.name,
-                check.detail
-            ));
-            if let Some(hint) = check.hint {
-                report.push_str(&format!("\n       hint: {hint}"));
-            }
-        }
-        report
-    };
-    Ok((
-        format!("{report}\n"),
-        if strict_failure {
-            1
-        } else {
-            exit_code(&checks)
-        },
-    ))
-}
-
-pub use render_headless_doctor as run_doctor_for_headless;
-
-// ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
 
@@ -1959,28 +1888,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn models_states_report_provider_counts() {
-        let path = Path::new("/tmp/models.json");
-        assert_eq!(
-            evaluate_models(path, &ModelsState::Missing).status,
-            CheckStatus::Ok
+    #[tokio::test]
+    async fn models_states_report_provider_counts() {
+        let p = Path::new("/tmp/models.json");
+        assert!(evaluate_models(p, &ModelsState::Missing).status == CheckStatus::Ok);
+        assert!(evaluate_models(p, &ModelsState::Loaded(0)).status == CheckStatus::Ok);
+        let ok = evaluate_models(p, &ModelsState::Loaded(2));
+        assert!(ok.status == CheckStatus::Ok && ok.detail.contains('2'));
+        let bad = evaluate_models(p, &ModelsState::Invalid("err\nFile: /tmp/m.json".into()));
+        assert!(
+            bad.status == CheckStatus::Fail && !bad.detail.contains('\n') && bad.hint.is_some()
         );
-        assert_eq!(
-            evaluate_models(path, &ModelsState::Loaded(0)).status,
-            CheckStatus::Ok
-        );
-        let configured = evaluate_models(path, &ModelsState::Loaded(2));
-        assert_eq!(configured.status, CheckStatus::Ok);
-        assert!(configured.detail.contains('2'));
-
-        let invalid = evaluate_models(
-            path,
-            &ModelsState::Invalid("parse error\nFile: /tmp/models.json".to_string()),
-        );
-        assert_eq!(invalid.status, CheckStatus::Fail);
-        assert!(!invalid.detail.contains('\n'));
-        assert!(invalid.hint.is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models.json");
+        assert_eq!(probe_models(&file).await, ModelsState::Missing);
+        let map = "// jsonc\n{\"providers\":{\"openai\":{\"models\":{\"gpt-4o\":{\"mode\":\"override\",\"contextWindow\":64000},}},\"c\":{\"baseUrl\":\"https://a.test/v1\",\"api\":\"openai-completions\",\"models\":{\"m\":{\"mode\":\"define\"}}}}}";
+        std::fs::write(&file, map).unwrap();
+        assert_eq!(probe_models(&file).await, ModelsState::Loaded(2));
+        let arr = "{\"providers\":{\"l\":{\"baseUrl\":\"https://a.test/v1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"m\"}]}}}";
+        std::fs::write(&file, arr).unwrap();
+        assert_eq!(probe_models(&file).await, ModelsState::Loaded(1));
+        std::fs::write(&file, "{\"providers\":{\"bad\":{\"models\":\"x\"}}}").unwrap();
+        assert!(matches!(probe_models(&file).await, ModelsState::Invalid(_)));
     }
 
     #[test]

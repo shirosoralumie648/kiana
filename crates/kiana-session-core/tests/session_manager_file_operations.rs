@@ -609,6 +609,23 @@ mod session_manager_session_file_creation {
         assert!(!std::path::Path::new(session.get_session_file().unwrap()).exists());
     }
 
+    #[test]
+    fn failed_first_publication_preserves_the_previous_leaf() {
+        let (_temp, dir) = temp_path("kiana-session-persist-");
+        let mut session = SessionManager::create(&dir, Some(&dir), None).unwrap();
+        let leaf = session.append_model_change("test", "model").unwrap();
+        let path = session.get_session_file().unwrap().to_string();
+        std::fs::create_dir(&path).unwrap();
+        assert!(session.append_message(user_message("lost", 0)).is_err());
+        assert_eq!(session.get_leaf_id(), Some(leaf.as_str()));
+        std::fs::remove_dir(&path).unwrap();
+        session.append_message(user_message("retry", 1)).unwrap();
+        assert_eq!(
+            read_session_file_roles(&path),
+            ["session", "model_change", "user"]
+        );
+    }
+
     // TS #10000：首个 prompt 必须在首轮没有 assistant 消息时也能存活。
     /// TS: "creates the file when the first user message is appended"
     #[test]

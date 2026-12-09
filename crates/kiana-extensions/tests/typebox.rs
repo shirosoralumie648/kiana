@@ -38,7 +38,7 @@ fn prepare(harness: &VirtualHarness) {
 }
 
 fn assert_json_text(actual: String, expected: &Value, label: &str) {
-    let expected = serde_json::to_string(expected).expect("serialize expected");
+    let expected = kiana_json::stringify(expected);
     assert_eq!(actual, expected, "{label}");
 }
 
@@ -72,14 +72,10 @@ fn compile_check_matches_the_typescript_reference() {
     for (input, result) in inputs.iter().zip(results) {
         let source = format!(
             "JSON.stringify(globalThis.__compiled.Check({}))",
-            serde_json::to_string(input).unwrap()
+            kiana_json::stringify(input)
         );
         let actual: String = harness.eval(&source);
-        assert_eq!(
-            actual,
-            serde_json::to_string(result).unwrap(),
-            "Check({input})"
-        );
+        assert_eq!(actual, kiana_json::stringify(result), "Check({input})");
     }
 }
 
@@ -93,7 +89,7 @@ fn compile_errors_match_the_typescript_reference_verbatim() {
     for (input, expected_errors) in inputs.iter().zip(errors) {
         let source = format!(
             "JSON.stringify(globalThis.__compiled.Errors({}))",
-            serde_json::to_string(input).unwrap()
+            kiana_json::stringify(input)
         );
         assert_json_text(harness.eval(&source), expected_errors, "Errors()");
     }
@@ -107,7 +103,7 @@ fn value_convert_and_check_match_the_typescript_reference() {
     let convert_inputs = expected["convertInputs"].as_array().expect("convertInputs");
     let convert = expected["convert"].as_array().expect("convert");
     for (input, expected_value) in convert_inputs.iter().zip(convert) {
-        let literal = serde_json::to_string(&serde_json::to_string(input).unwrap()).unwrap();
+        let literal = kiana_json::stringify(&Value::String(kiana_json::stringify(input)));
         let source = format!(
             "JSON.stringify(globalThis.__tb_value.Value.Convert(globalThis.__schema, JSON.parse({literal})))"
         );
@@ -122,11 +118,11 @@ fn value_convert_and_check_match_the_typescript_reference() {
     for (input, expected_result) in check_inputs.iter().zip(check_results) {
         let source = format!(
             "JSON.stringify(globalThis.__tb_value.Value.Check(globalThis.__schema, {}))",
-            serde_json::to_string(input).unwrap()
+            kiana_json::stringify(input)
         );
         assert_eq!(
             harness.eval::<String>(&source),
-            serde_json::to_string(expected_result).unwrap()
+            kiana_json::stringify(expected_result)
         );
     }
 }

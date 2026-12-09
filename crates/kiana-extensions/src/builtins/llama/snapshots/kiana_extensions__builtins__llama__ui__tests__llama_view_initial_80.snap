@@ -1,0 +1,10 @@
+---
+source: crates/kiana-extensions/src/builtins/llama/ui.rs
+expression: "render_text(&view, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+ llama.cpp models                                                               
+                                                                                
+ Loading…                                                                       
+                                                                                
+────────────────────────────────────────────────────────────────────────────────

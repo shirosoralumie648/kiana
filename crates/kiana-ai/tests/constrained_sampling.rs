@@ -420,7 +420,7 @@ fn null_grammar_parameters_report_the_javascript_type_error() {
     let error = resolve_grammar_constrained_sampling(&tool, true).expect_err("null parameters");
     assert_eq!(
         error.message,
-        "Tool \"sample_tool\" cannot use grammar constrained sampling: Cannot read properties of null (reading 'type')."
+        "Tool \"sample_tool\" cannot use grammar constrained sampling: parameters is null. Set parameters to a JSON schema with type object."
     );
 
     // 布尔 schema 在 JS 里只是取到 `undefined`（属性访问不抛错）→ 友好消息。
@@ -439,19 +439,19 @@ fn null_grammar_parameters_report_the_javascript_type_error() {
 /// 未包装的 V8 TypeError（不是友好的 "no supported grammar variant" 消息）。
 ///
 /// node 探针（`resolveGrammarConstrainedSampling(tool, true)`）：
-/// - `{"type":"grammar"}` → TypeError: Cannot read properties of undefined (reading 'openai_lark')
-/// - `{"type":"grammar","variants":null}` → TypeError: Cannot read properties of null (reading 'openai_lark')
+/// - `{"type":"grammar"}` → TypeError: variants is missing. Add a variants object with the grammar for your provider
+/// - `{"type":"grammar","variants":null}` → TypeError: variants is null. Set variants to an object with the grammar for your provider
 /// - `supportsOpenAIGrammarTools: false` → `undefined`（不读 variants，不抛错）。
 #[test]
 fn missing_or_null_grammar_variants_reproduce_the_typescript_type_error() {
     for (sampling, message) in [
         (
             json!({ "type": "grammar" }),
-            "Cannot read properties of undefined (reading 'openai_lark')",
+            "variants is missing. Add a variants object with the grammar for your provider",
         ),
         (
             json!({ "type": "grammar", "variants": null }),
-            "Cannot read properties of null (reading 'openai_lark')",
+            "variants is null. Set variants to an object with the grammar for your provider",
         ),
     ] {
         let tool = tool_with_sampling(sampling.clone());

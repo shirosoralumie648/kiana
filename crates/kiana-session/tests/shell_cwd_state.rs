@@ -13,7 +13,7 @@ use kiana_ai::providers::faux::faux_tool_call;
 use kiana_ai::types::{Message, StopReason, UserContentBlock};
 use kiana_core::shell::shell_quote;
 use kiana_extensions::with_cwd_override;
-use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::PromptOptions;
 use serde_json::json;
 

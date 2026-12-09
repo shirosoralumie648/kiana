@@ -7,7 +7,8 @@ Filter:
 /agents  List available subagent definitions, sources, and trust status
 /autocompact  Show or toggle automatic context compaction
 /bug  Report a bug to the Kiana developers
-/changelog  Show changelog entries
+/changelog  Show full local CHANGELOG.md entries
+/charter  Inspect or select a role charter
 /clone  Duplicate the current session at the current position
 /commit  Prepare a Git commit
 /compact  Manually compact the session context
@@ -17,8 +18,10 @@ Filter:
 /cost  Show session token usage and cost breakdown
 /diff  Show all workspace changes since the session baseline
 /doctor  Run read-only environment diagnostics
+/dream  Consolidate persistent memory
 /export  Export session (HTML default, or specify path: .html/.jsonl)
 /fast  Toggle or inspect fast mode
+/fleet  Inspect the fleet or dispatch an agent
 /fork  Create a new fork from a previous user message
 /help  Show help and available slash commands
 /hooks  Inspect configured hooks and policy status
@@ -61,5 +64,6 @@ Filter:
 /undo  Rewind the most recent user turn
 /usage  Show session token bucket and cache hit summary
 /work  Create, inspect, run, verify, close or switch Work
+/workflow  Inspect, start, resume, or cancel workflow runs
 /worktree  Create, list, or remove managed Git worktrees
 Tab switch · ↑↓ scroll · Esc close

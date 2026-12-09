@@ -202,7 +202,7 @@ impl Terminal for TestTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
 

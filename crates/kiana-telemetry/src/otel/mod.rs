@@ -34,7 +34,7 @@ pub use settings::{
 pub use types::{
     AggregationTemporality, AnyValue, ArrayValue, Event, ExportLogsServiceRequest,
     ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge, Histogram, HistogramDataPoint,
-    InstrumentationScope, KeyValue, KvlistValue, LogRecord, Metric, NumberDataPoint, Resource,
-    ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans,
+    InstrumentationScope, KeyValue, KvlistValue, Link, LogRecord, Metric, NumberDataPoint,
+    Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans,
     SeverityNumber, Span, SpanKind, Status, StatusCode, Sum,
 };

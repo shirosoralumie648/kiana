@@ -1,6 +1,6 @@
 //! source.ts：codemode 源格式（可选的一行 `// @options:` 指令 + JavaScript）。
 //!
-//! TS 源：`packages/codemode/src/source.ts`（100 行）。逐字移植，包括错误消息。
+//! TS 源：`packages/codemode/src/source.ts`（100 行）。Rust 入口也接受一层 Markdown 代码围栏。
 //!
 //! ```js
 //! // @options: {"max_output_tokens": 2000, "timeout_ms": 30000}
@@ -29,12 +29,13 @@
 //! - `kiana-durable` 的 codemode 执行路径先调用 [`parse_codemode_source`] 拆出脚本与
 //!   `max_output_tokens`/`timeout_ms`，并把 [`CODEMODE_SOURCE_GRAMMAR`] 作为语法约束交给
 //!   provider；
-//! - `kiana-builtin-extensions` 的 codemode 工具把用户传入的 `code` 交给同一个解析器；
+//! - `kiana-extensions::builtins` 的 codemode 工具把用户传入的 `code` 交给同一个解析器；
 //! - 本 crate 的 `index` 再导出解析器与两个公开常量；`portable` 不导出 source 面
 //!   （见 `portable` 模块文档的差异清单）。
 //!
-//! # 解析顺序（与 TS 逐条对应）
+//! # 解析顺序
 //!
+//! 完整的 Markdown 围栏先被剥离，围栏内的 `// @options:` 必须是正文首行。
 //! 1. 用 JS 空白集合判断整体是否为空；空输入直接报错，不返回空脚本。
 //! 2. **先**扫描第 2 行起的每一行：`trimStart()` 后以 `// @options:` 开头即报错。这一步先于
 //!    首行解析，所以“首行是 options 行、后面还有一行 options”报的是后面那一行的行号。
@@ -45,6 +46,13 @@
 //! 6. 解析 options：空指令 → JSON 解析 → 必须是对象 → 未知键优先 → 两个字段按固定顺序检查。
 
 use serde_json::Value;
+
+mod intent;
+mod text;
+
+pub use intent::{CodemodeSourceIntent, inspect_codemode_source};
+pub(crate) use text::strip_markdown_code_fence;
+use text::{js_trim, js_trim_start, markdown_fence};
 
 /// `CODEMODE_OPTIONS_PREFIX`。
 ///
@@ -107,11 +115,10 @@ pub struct CodemodeSourceOptions {
 ///
 /// # 不变量
 ///
-/// 没有 options 行时 `code` 与输入逐字节相同；有 options 行时 `code` 以 `\n` 开头（原
-/// options 行变成空行），因此两边的行号一致。
+/// `code` 将 options 行和外层 Markdown 围栏行替换为空行，保留正文的原始行号。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParsedCodemodeSource {
-    /// options 行被替换为空行后的脚本（行号不变）。
+    /// options 行和外层围栏行剥离后的脚本（行号不变）。
     pub code: String,
     /// 解析出的选项（无 options 行时为默认值）。
     pub options: CodemodeSourceOptions,
@@ -160,43 +167,6 @@ fn is_safe_integer(value: f64) -> bool {
         && value.fract() == 0.0
         && value.abs() <= 9_007_199_254_740_991.0
         && value >= 0.0
-}
-
-/// JS 的 `WhiteSpace` + `LineTerminator` 集合（ECMA-262 `String.prototype.trim` 用的那套）。
-///
-/// 0009-000D、0020、00A0、1680、2000-200A、2028、2029、202F、205F、3000、FEFF。
-/// 注意它与 Rust 的 `char::is_whitespace` 不同：后者**不含** FEFF、但**含** 0085（U+0085
-/// NEL），而 JS 两者相反。
-fn is_js_whitespace(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0009}'
-            | '\u{000A}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-/// JS 的 `String.prototype.trimStart`（JS 空白集合）。
-fn js_trim_start(text: &str) -> &str {
-    text.trim_start_matches(is_js_whitespace)
-}
-
-/// JS 的 `String.prototype.trim`（JS 空白集合）。
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_whitespace)
 }
 
 /// `error instanceof Error ? error.message : String(error)`——只用于 `JSON.parse` 的错误。
@@ -283,6 +253,18 @@ fn format_js_integer(value: f64) -> String {
 ///
 /// TS: `source.ts#parseCodemodeSource`。
 pub fn parse_codemode_source(input: &str) -> Result<ParsedCodemodeSource, CodemodeSourceError> {
+    if let Some(fence) = markdown_fence(input) {
+        let mut parsed = parse_source(fence.body, fence.preceding_lines())?;
+        parsed.code = fence.replace_with(&parsed.code);
+        return Ok(parsed);
+    }
+    parse_source(input, 0)
+}
+
+fn parse_source(
+    input: &str,
+    preceding_lines: usize,
+) -> Result<ParsedCodemodeSource, CodemodeSourceError> {
     // 用 JS 空白集合判空：BOM/NBSP/U+2028 在 JS 里都算空白，而 Rust 的
     // `char::is_whitespace` 不含 FEFF、却含 U+0085。
     if js_trim(input).is_empty() {
@@ -290,26 +272,22 @@ pub fn parse_codemode_source(input: &str) -> Result<ParsedCodemodeSource, Codemo
             "Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {\"max_output_tokens\": 1000}`.",
         ));
     }
-    let lines: Vec<&str> = input.split('\n').collect();
+    let mut lines = input.split('\n');
+    let first_line = lines.next().unwrap_or_default();
     // 先查所有非首行的 options 行，再解析首行：否则第 2 行起的 options 行会被静默忽略，
     // 其中的 timeout 永远不生效（#10631）。报错行号是 1 基的。
-    if let Some(index) = lines
-        .iter()
-        .enumerate()
-        .find(|(index, line)| {
-            *index > 0 && js_trim_start(line).starts_with(CODEMODE_OPTIONS_PREFIX)
-        })
-        .map(|(index, _)| index)
+    if let Some(index) =
+        lines.position(|line| js_trim_start(line).starts_with(CODEMODE_OPTIONS_PREFIX))
     {
         return Err(CodemodeSourceError::new(format!(
             "The {CODEMODE_OPTIONS_PREFIX} line must be the first line of the input; found one on line {}",
-            index + 1
+            preceding_lines + index + 2
         )));
     }
     let newline = input.find('\n');
     // 前缀判断只看首行；只去掉行尾一个 CR（CRLF 的首行）。没有 options 行时返回原输入，
     // 不重新拼接，因此 BOM/CRLF 逐字节保留。
-    let first_line = lines[0].strip_suffix('\r').unwrap_or(lines[0]);
+    let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
     let trimmed = js_trim_start(first_line);
     let Some(rest) = trimmed.strip_prefix(CODEMODE_OPTIONS_PREFIX) else {
         return Ok(ParsedCodemodeSource {
@@ -336,6 +314,13 @@ pub fn parse_codemode_source(input: &str) -> Result<ParsedCodemodeSource, Codemo
         // 冒号之后是 JSON 文本；`js_trim` 与 TS 的 `.trim()` 同为 JS 空白集合。
         options: parse_options(js_trim(rest))?,
     })
+}
+
+/// An execution can receive the original source, including its optional first-line budget.
+pub(crate) fn source_header_options(code: &str) -> Option<CodemodeSourceOptions> {
+    let first_line = code.split('\n').next()?;
+    let header = js_trim_start(first_line).strip_prefix(CODEMODE_OPTIONS_PREFIX)?;
+    parse_options(js_trim(header)).ok()
 }
 
 #[cfg(test)]

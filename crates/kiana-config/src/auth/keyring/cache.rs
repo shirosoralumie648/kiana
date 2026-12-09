@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 use super::KeyringError;
 use crate::auth::storage::{StorageDocument, lock_state};
+use crate::logging::write_cli_stderr_line;
 
 const TTL: Duration = Duration::from_secs(30);
 
@@ -88,7 +89,7 @@ impl Cache {
         state.read_in_flight = None;
         drop(state);
         if serving_stale {
-            eprintln!("Warning: keyring read failed; serving stale cache");
+            write_cli_stderr_line("Warning: keyring read failed; serving stale cache");
         }
         result
     }

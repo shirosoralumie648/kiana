@@ -10,6 +10,16 @@ use sha2::{Digest as _, Sha256};
 
 use crate::subagent::work::RunId;
 
+/// 审批卡片或控制面可提交的四类终态决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    ApproveOnce,
+    Deny,
+    Expire,
+    Cancel,
+}
+
 /// Work 全局唯一稳定身份（跨会话/重启不变）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -76,6 +86,21 @@ impl WorkRevision {
     pub const ZERO: Self = Self(0);
 
     /// 下一修订号（溢出保护）。
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+/// 计划图单调修订号。
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct PlanRevision(pub u64);
+
+impl PlanRevision {
+    pub const ZERO: Self = Self(0);
+
     pub fn next(self) -> Option<Self> {
         self.0.checked_add(1).map(Self)
     }

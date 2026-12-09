@@ -1,9 +1,12 @@
 //! 协调会话运行后的重试、压缩、队列检查与 settle 边界。
 //! 会话运行循环使用这些方法判断是否继续。
 
-use super::*;
-use fallback_models::{FallbackChain, FallbackSwitch, MAX_OVERLOADED_ATTEMPTS, count_overloads};
+use kiana_ai::fallback_models::{
+    FallbackChain, FallbackSwitch, MAX_OVERLOADED_ATTEMPTS, count_overloads,
+};
 use kiana_config::models::resolver::find_exact_model_reference_match;
+
+use super::*;
 
 #[derive(Default)]
 pub(super) struct FallbackTurn {

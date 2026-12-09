@@ -267,9 +267,8 @@
    "expected": {
     "temperature": null,
     "samplingParams": {
-     "temperature": 0.8,
-     "top_p": 0.95,
-     "top_k": 64
+     "temperature": 1,
+     "top_p": 0.95
     },
     "maxTokens": 16384,
     "apiKey": null,
@@ -1360,13 +1359,13 @@
    "name": "xhigh",
    "level": "xhigh",
    "custom": null,
-   "expected": 16384
+   "expected": 32768
   },
   {
    "name": "max",
    "level": "max",
    "custom": null,
-   "expected": 16384
+   "expected": 65536
   },
   {
    "name": "custom",
@@ -1408,11 +1407,11 @@
   },
   {
    "input": "xhigh",
-   "expected": "high"
+   "expected": "xhigh"
   },
   {
    "input": "max",
-   "expected": "high"
+   "expected": "max"
   }
  ],
  "adjusts": [
@@ -1493,7 +1492,9 @@
    "minimal": 1024,
    "low": 2048,
    "medium": 8192,
-   "high": 16384
+   "high": 16384,
+   "xhigh": 32768,
+   "max": 65536
   }
  }
 }

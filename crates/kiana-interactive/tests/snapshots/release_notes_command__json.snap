@@ -2,5 +2,5 @@
 source: crates/kiana-interactive/tests/release_notes_command.rs
 expression: "format!(\"{local}\\n{fallback}\")"
 ---
-{"currentVersion":"1.2.10","entries":[{"version":"1.2.9","date":null,"body":"Earlier release."},{"version":"1.2.10","date":"2026-11-20","body":"Current release."}],"source":"changelog"}
+{"currentVersion":"1.2.10","entries":[{"version":"1.2.10","date":"2026-11-20","body":"Current release."},{"version":"1.2.9","date":null,"body":"Earlier release."}],"source":"changelog"}
 {"currentVersion":"1.2.10","entries":[{"version":"1.2.11","date":null,"body":"API release note."}],"source":"api_note"}

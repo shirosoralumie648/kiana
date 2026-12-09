@@ -3,6 +3,80 @@
 
 use super::*;
 
+/// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
+pub(super) fn message_key(message: &AgentMessage) -> String {
+    serde_json::to_value(message)
+        .map(|value| kiana_json::js_object::stringify(&value))
+        .unwrap_or_default()
+}
+
+/// 文本消息内容块。
+pub(super) fn text_content(text: impl Into<String>) -> UserContentBlock {
+    UserContentBlock::Text(TextContent {
+        kind_text: TextKind::Text,
+        text: text.into(),
+        text_signature: None,
+    })
+}
+
+/// `contentText(message.content, "")`，按消息角色分派。
+pub(super) fn agent_message_text(message: &AgentMessage) -> String {
+    match message {
+        AgentMessage::Standard(Message::User(user)) => content_text_user_content(&user.content, ""),
+        AgentMessage::Standard(Message::Assistant(assistant)) => {
+            content_text_assistant(&assistant.content, "")
+        }
+        AgentMessage::Standard(Message::ToolResult(result)) => {
+            content_text_user(&result.content, "")
+        }
+        AgentMessage::Standard(Message::System(system)) => content_text_system(&system.content, ""),
+        AgentMessage::Custom(object) => {
+            // TS 的 `contentText(event.message.content, "")`：字符串原样返回；数组取 text 块。
+            match object.get("content") {
+                Some(serde_json::Value::String(text)) => text.clone(),
+                Some(serde_json::Value::Array(blocks)) => blocks
+                    .iter()
+                    .filter(|&block| {
+                        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                    })
+                    .map(|block| {
+                        block
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(""),
+                _ => String::new(),
+            }
+        }
+    }
+}
+
+/// 从消息里取 assistant 视图。
+pub(super) fn as_assistant(message: &AgentMessage) -> Option<&AssistantMessage> {
+    match message {
+        AgentMessage::Standard(Message::Assistant(assistant)) => Some(assistant),
+        _ => None,
+    }
+}
+
+/// 从 JSON 值构造 `ToolCallEvent`（内建/自定义变体由 serde 分派）。
+pub(super) fn tool_call_event_from_json(value: serde_json::Value) -> Option<ToolCallEvent> {
+    serde_json::from_value(value).ok()
+}
+
+/// 从 JSON 值构造 `ToolResultEvent`。
+pub(super) fn tool_result_event_from_json(value: serde_json::Value) -> Option<ToolResultEvent> {
+    serde_json::from_value(value).ok()
+}
+
+/// `CustomMessage`（typed 视图）→ `AgentMessage`。
+pub(super) fn custom_message_agent_message(message: &CustomMessage) -> AgentMessage {
+    message.to_agent_message()
+}
+
 /// `NormalizedBuildSystemPromptOptions` → `BuildSystemPromptOptions`。
 pub(super) fn normalized_to_build_options(
     options: &NormalizedBuildSystemPromptOptions,

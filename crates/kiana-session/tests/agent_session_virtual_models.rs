@@ -19,7 +19,6 @@ use kiana_ai::providers::faux::{
     faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{Model, ModelThinkingLevel, StopReason, UserContent, UserContentBlock};
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     BeforeAgentStartEventResult, BoundaryResult, CompactionReason, CustomMessageEntryDraft,
     CustomMessageEntryDraftType, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
@@ -29,6 +28,7 @@ use kiana_ext_api::types::{
     CustomMessagePayload, ExtensionApi, ExtensionContextApi, ExtensionVirtualModel,
 };
 use kiana_session::agent_session::{AgentSessionEvent, ModelMutationOptions, PromptOptions};
+use kiana_session_core::compaction::CompactionResult;
 use kiana_session_core::session_manager::SessionEntry;
 use kiana_session_core::virtual_models::{
     ModelRoute, ModelRouteReason, ModelRouteRequest, RouteFuture, RouteModelRef,

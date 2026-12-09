@@ -9,8 +9,8 @@ use std::rc::Rc;
 use kiana_config::settings::ConfigLayerView;
 use kiana_core::doctor::{Check, summarize};
 use kiana_tui::components::spacer::Spacer;
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use super::super::InteractiveMode;
 
@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn report_renders_every_check_and_summary() {
         let checks = vec![
-            Check::ok("version", "kiana 0.1.0"),
+            Check::ok("version", concat!("kiana ", env!("CARGO_PKG_VERSION"))),
             Check::ok("terminal", "TERM=xterm-256color"),
             Check::ok("settings.global", "valid"),
             Check::ok("settings.project", "valid"),
@@ -140,7 +140,7 @@ mod tests {
         let report = render_doctor_report(&checks, &ConfigLayerView::empty());
         assert!(report.starts_with("诊断报告（只读）"), "{report}");
         for line in [
-            "\n[OK]   version: kiana 0.1.0",
+            concat!("\n[OK]   version: kiana ", env!("CARGO_PKG_VERSION")),
             "\n[OK]   terminal: TERM=xterm-256color",
             "\n[OK]   settings.global: valid",
             "\n[OK]   settings.project: valid",

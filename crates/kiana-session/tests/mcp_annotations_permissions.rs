@@ -235,7 +235,7 @@ async fn permission_deny_instead_of_prompting_blocks_destructive_hint_despite_ap
             .expect("prompt");
 
         assert!(harness.session.hook_audit_records().iter().any(|record| {
-            record.event == kiana_hooks::HookEvent::PreToolUse
+            record.event == kiana_policy::hooks::HookEvent::PreToolUse
         }));
         assert!(harness.events_of_type("permission_requested").is_empty());
         assert!(harness.events_of_type("permission_decided").is_empty());

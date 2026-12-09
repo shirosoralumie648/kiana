@@ -51,7 +51,7 @@ mod tests {
             Some(Some(kiana_ai::types::kiana_attribution()))
         );
         assert_eq!(
-            serde_json::to_string(&identity).unwrap(),
+            kiana_json::stringify(&serde_json::to_value(&identity).unwrap()),
             r#"{"attribution":{"name":"kiana","url":"https://kiana.dev","categories":["cli-agent"]}}"#
         );
     }

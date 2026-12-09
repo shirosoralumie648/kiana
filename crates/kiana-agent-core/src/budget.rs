@@ -3,26 +3,12 @@
 //! 预算控制器只做决策，不改写请求：agent loop 在每次请求前调用
 //! [`BudgetController::begin_turn`]，根据返回的 [`BudgetDecision`]：
 //!
-//! - 50% / 80%：把 [`BudgetWarning`] 的提醒追加到请求末尾（下一次 `prepare_request`）；
-//! - 100%：对 turn / wall-clock 直接停；对 token / cost 进入「final turn」——移除工具列表、
-//!   要求模型输出最终文本，并把最终 assistant 消息的 `stop_reason` 设为对应的 cap；
-//! - 任何 `completed` / `failed`（`Stop` / `Error` / `Aborted`）都不会被预算覆盖。
+//! - Threshold warnings are appended to the current request as ephemeral reminders.
+//! - Turn and wall-clock caps stop the run. Token and cost caps allow one final
+//!   request with tools disabled, then record the typed cap in the assistant reply.
 //!
-//! # 未知价格
-//!
-//! 模型费用表全为零时无法判断是「免费」还是「没配价」。若配置了 cost 预算，控制器返回
-//! [`BudgetStatus::CostUnknown`] 并在快照里置 `cost_unknown = true`，**不会**把费用当成 0
-//! 继续按 0 预算放行。没有配置 cost 预算时，未知价格只是记录，不影响运行。
-//!
-//! # stop reason
-//!
-//! 预算 cap 用 [`BudgetStopReason`] 表达精确原因（`TurnCapped` / `TokenCapped` /
-//! `CostCapped` / `TimeCapped`），并写入 [`StopReason`] 的同名变体
-//! （[`StopReason::TurnCapped`] 等）；`raw_stop_reason` 同时保留 camelCase 文本
-//! （`turnCapped` 等），供只读原始字符串的消费方使用。把 cap 表达在 `StopReason`
-//! 里，会话、UI 与 RPC 才能直接区分“输出被模型截断”（`Length`）与“被本地预算停下”
-//! （cap 变体）。`completed` / `failed` 判定（`Stop` / `Error` / `Aborted`）优先，
-//! 预算不会覆盖。
+//! Zero prices leave cost unknown unless the provider reports a nonzero bill.
+//! The snapshot exposes this uncertainty when a cost budget is configured.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -33,6 +19,10 @@ use serde::{Deserialize, Serialize};
 use kiana_ai::types::{Model, StopReason, Usage};
 
 use crate::types::BoxFuture;
+
+mod warning;
+
+pub use warning::BudgetWarning;
 
 /// 预算种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -188,36 +178,6 @@ impl BudgetConfig {
     }
 }
 
-/// 一次预算提醒。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BudgetWarning {
-    /// 预算种类。
-    pub kind: BudgetKind,
-    /// 触发比例（0.5 / 0.8）。
-    pub ratio: f64,
-    /// 已用量。
-    pub used: f64,
-    /// 上限。
-    pub limit: f64,
-    /// 注入请求的提醒文本。
-    pub message: String,
-}
-
-impl BudgetWarning {
-    /// 构造提醒文本（agent loop 作为 system 消息追加）。
-    pub fn reminder(&self) -> String {
-        format!(
-            "<budget-warning kind=\"{}\" ratio=\"{:.0}%\">{}\n\
-             Keep the current goal in mind and converge: avoid unnecessary tool calls and \
-             long detours.</budget-warning>",
-            self.kind.as_str(),
-            self.ratio * 100.0,
-            self.message
-        )
-    }
-}
-
 /// [`BudgetController::begin_turn`] 的决策。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,7 +188,7 @@ pub struct BudgetDecision {
     /// 进入 final turn 的 cap（token / cost）：移除工具列表并强制最终文本。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_final: Option<BudgetStopReason>,
-    /// 本轮新越过的提醒比例。
+    /// 本轮新越过提醒阈值的预算，每种预算最多提醒一次。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<BudgetWarning>,
     /// 价格未知（只在配置了 cost 预算时才有意义）。
@@ -386,6 +346,19 @@ impl BudgetController {
         (self.clock)().saturating_duration_since(self.started_at)
     }
 
+    /// 剩余墙钟时间。没有配置上限时返回 `None`。
+    pub fn remaining_wall_clock(&self) -> Option<Duration> {
+        self.config
+            .max_wall_clock_ms
+            .map(|limit| Duration::from_millis(limit).saturating_sub(self.elapsed()))
+    }
+
+    /// 切换模型时刷新价格可用性，保留已记录的账单与预算状态。
+    pub fn on_model_changed(&mut self, model: &Model) {
+        self.cost_known = model_cost_known(model);
+        self.cost_unknown = !self.cost_known && self.config.max_cost_usd.is_some();
+    }
+
     /// 记录一次 assistant 用量。
     pub fn record_usage(&mut self, usage: &Usage) {
         let tokens = if usage.total_tokens > 0 {
@@ -428,8 +401,9 @@ impl BudgetController {
             decision.stop = Some(BudgetStopReason::TurnCapped);
             return decision;
         }
-        if let Some(limit_ms) = self.config.max_wall_clock_ms
-            && self.elapsed().as_millis() as u64 >= limit_ms
+        if self
+            .remaining_wall_clock()
+            .is_some_and(|duration| duration.is_zero())
         {
             self.stop_reason = Some(BudgetStopReason::TimeCapped);
             decision.stop = Some(BudgetStopReason::TimeCapped);
@@ -441,10 +415,9 @@ impl BudgetController {
             .config
             .max_tokens
             .is_some_and(|limit| self.tokens >= limit);
-        let cost_capped = self
-            .config
-            .max_cost_usd
-            .is_some_and(|limit| self.cost_known && self.cost_usd >= limit);
+        let cost_capped = self.config.max_cost_usd.is_some_and(|limit| {
+            self.cost_usd >= limit && (self.cost_known || self.cost_usd > 0.0)
+        });
         if let Some(reason) = self.forced_final {
             decision.force_final = Some(reason);
         } else if token_capped {
@@ -453,8 +426,6 @@ impl BudgetController {
         } else if cost_capped {
             self.forced_final = Some(BudgetStopReason::CostCapped);
             decision.force_final = Some(BudgetStopReason::CostCapped);
-        } else if self.cost_unknown && self.config.max_cost_usd.is_some() {
-            decision.cost_unknown = true;
         }
 
         // 50% / 80% 提醒：turn、token、cost、wall-clock 各自只发一次。
@@ -550,7 +521,7 @@ impl BudgetController {
         ratios: &[f64],
         decision: &mut BudgetDecision,
     ) {
-        if limit <= 0.0 || !used.is_finite() {
+        if limit <= 0.0 || !limit.is_finite() || !used.is_finite() {
             return;
         }
         let ratio = used / limit;
@@ -558,49 +529,18 @@ impl BudgetController {
         if ratio >= 1.0 {
             return;
         }
-        for (index, warn_ratio) in ratios.iter().enumerate() {
-            if ratio < *warn_ratio {
-                continue;
+        let mut crossed_threshold = false;
+        for (index, &threshold) in ratios.iter().enumerate() {
+            if ratio < threshold {
+                break;
             }
-            // 用比例的下标作为稳定键：同一档只提醒一次。
-            let key = (kind, index as u64);
-            if !self.warned.insert(key) {
-                continue;
-            }
+            crossed_threshold |= self.warned.insert((kind, index as u64));
+        }
+        if crossed_threshold {
             self.warnings_emitted += 1;
-            let message = match kind {
-                BudgetKind::Turn => format!(
-                    "turn budget {:.0}% used ({}/{} turns)",
-                    ratio * 100.0,
-                    used as u64,
-                    limit as u64
-                ),
-                BudgetKind::Token => format!(
-                    "token budget {:.0}% used ({}/{} tokens)",
-                    ratio * 100.0,
-                    used as u64,
-                    limit as u64
-                ),
-                BudgetKind::Cost => format!(
-                    "cost budget {:.0}% used (${:.4}/${:.4})",
-                    ratio * 100.0,
-                    used,
-                    limit
-                ),
-                BudgetKind::WallClock => format!(
-                    "wall-clock budget {:.0}% used ({} ms/{} ms)",
-                    ratio * 100.0,
-                    used as u64,
-                    limit as u64
-                ),
-            };
-            decision.warnings.push(BudgetWarning {
-                kind,
-                ratio: *warn_ratio,
-                used,
-                limit,
-                message,
-            });
+            decision
+                .warnings
+                .push(BudgetWarning::new(kind, ratio, used, limit));
         }
     }
 }
@@ -608,8 +548,7 @@ impl BudgetController {
 /// final turn 的指令文本。
 pub fn final_turn_instruction(reason: BudgetStopReason) -> String {
     format!(
-        "<budget-exhausted kind=\"{}\">The {} budget is exhausted. Tools are no longer \
-         available. Respond with your final answer now: summarize what was completed, what \
+        "<budget-exhausted kind=\"{}\">The {} budget is exhausted. Tool calls are disabled. Respond with your final answer now: summarize what was completed, what \
          remains, and the concrete next step. Do not request any more tool calls.</budget-exhausted>",
         reason.as_str(),
         reason.kind().as_str()

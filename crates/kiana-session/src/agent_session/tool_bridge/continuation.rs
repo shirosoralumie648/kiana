@@ -1,0 +1,48 @@
+use super::*;
+
+impl AgentSession {
+    pub(super) async fn continue_task(
+        &self,
+        events: &Arc<TaskEvents>,
+        session_id: String,
+        handle: &TaskHandle,
+        target: TaskTarget,
+        prompt: String,
+        cancel: CancellationToken,
+    ) -> Result<TaskOutcome, AgentToolError> {
+        self.check_task_launch()?;
+        if target.work.is_none() {
+            return Err(tool_error("task_resume_requires_work_store"));
+        }
+        let continuation = cancel.child_token();
+        let outcome = self
+            .resume_work_for_run(
+                handle.work_id,
+                Some(&handle.run_id),
+                prompt,
+                Some(continuation.clone()),
+                WorkOptions::default().with_event_sink(events.sink(session_id, continuation)),
+            )
+            .await
+            .map_err(|error| tool_error(format!("task_resume_rejected: {error}")))?;
+        let details = serde_json::json!({
+            "workId": outcome.request.work_id,
+            "runId": outcome.request.run_id,
+            "generation": target.generation.saturating_add(1),
+            "attempt": target.generation.saturating_add(1),
+            "status": outcome.result.terminal.status(),
+            "terminal": outcome.result.terminal,
+            "isolation": outcome.result.isolation,
+            "storeError": outcome.store_error,
+        });
+        Ok(TaskOutcome {
+            content: format!("task resumed as {}", outcome.request.run_id.0),
+            details,
+            is_error: outcome.store_error.is_some()
+                || !matches!(
+                    outcome.result.terminal,
+                    crate::subagent::WorkTerminal::Success { .. }
+                ),
+        })
+    }
+}

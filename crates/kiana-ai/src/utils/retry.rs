@@ -12,7 +12,7 @@
 //! `regex` crate。
 //!
 //! # 被谁调用
-//! - `kiana-compaction` 的 `complete_summarization` 与 `kiana-resources` 的 bug report
+//! - `kiana-session-core::compaction` 的 `complete_summarization` 与 `kiana-resources` 的 bug report
 //!   摘要路径用 [`retry_assistant_call`] 包住一次模型调用；
 //! - `kiana-session` 的 `agent_session` 在自动重试路径上复用
 //!   [`is_retryable_assistant_error`] 与 [`retry_delay_ms_js`]（它有自己的状态机与事件，

@@ -17,7 +17,7 @@ fn no_existing_id_overwritten() {
     assert_eq!(actual_ids, legacy.keys().collect::<Vec<_>>());
     assert_eq!(
         legacy.keys().filter(|id| id.starts_with("tui.")).count(),
-        47
+        49
     );
     // HEAD also includes the F3 session preview added after the WP15 inventory.
     assert_eq!(

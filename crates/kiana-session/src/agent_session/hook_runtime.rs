@@ -3,7 +3,7 @@
 use super::*;
 use kiana_ai::types::{SimpleStreamOptions, StreamOptions};
 use kiana_config::models::resolver::find_exact_model_reference_match;
-use kiana_hooks::{
+use kiana_policy::hooks::{
     HookHandlerConfig, HookMatcherGroup, HookRunRecord, PromptHookError, PromptHookExecutor,
     PromptHookFuture, PromptHookRequest, PromptHookResponse, PromptHookStatus,
     escape_additional_context,
@@ -235,7 +235,7 @@ impl HookRuntime {
     pub(super) async fn run_event(
         self: &Arc<Self>,
         input: &HookInput,
-    ) -> Result<Option<HookOutcome>, kiana_hooks::HookError> {
+    ) -> Result<Option<HookOutcome>, kiana_policy::hooks::HookError> {
         // 只在短同步锁里读取快照。异步锁串行化同一回合的读取、执行和写回。
         let turn_guard = self.hook_turn_lock.lock().await;
         let Some(configured) = lock(&self.hook_runner).clone() else {
@@ -479,7 +479,7 @@ impl ConfiguredHookRunner {
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .find(|path| path.is_absolute());
-        let roots = kiana_permissions::path_glob::GlobRoots {
+        let roots = kiana_policy::path_glob::GlobRoots {
             workspace_root: Some(&self.runner.config().project_root),
             home: home.as_deref(),
         };

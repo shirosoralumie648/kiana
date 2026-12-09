@@ -18,14 +18,14 @@
 //!
 //! # 数据流
 //!
-//! [`collect_session_diff`] 依次做四件事：
+//! [`collect_session_diff_with_runner`] 依次做四件事：
 //!
 //! 1. `git rev-parse --show-toplevel` 确认工作区是 git 仓库并取得仓库根（untracked
 //!    文件需要相对根拼接绝对路径）；
 //! 2. 解析基线（显式 ref / `HEAD` / 空树）；
 //! 3. 用 `git diff --patch-with-raw -z -M` 一次拿到 raw 元数据与 patch 正文；
 //! 4. 解析 raw 记录（状态与路径，NUL 分隔），再把 patch 段逐文件转换成
-//!    `kiana_ui_kit::diff::render_diff` 期望的 `+12 content` / `-12 content` /
+//!    `kiana_tui::ui_kit::diff::render_diff` 期望的 `+12 content` / `-12 content` /
 //!    ` 12 content` 行格式。
 //!
 //! 解析与统计（[`parse_git_diff`]、[`summarize_session_diff`]）都是不依赖终端的纯
@@ -40,8 +40,8 @@
 //! - 找不到 `git` 可执行文件：[`DiffError::GitUnavailable`]；其他 git 失败：
 //!   [`DiffError::GitFailed`]（带 stderr 首行）。
 //! - 显式基线无法解析：[`DiffError::UnknownBaseline`]。
-//! - 单个文件的 patch 超过 [`MAX_PATCH_LINES`] 行会截断并标注；untracked 文件超过
-//!   [`MAX_UNTRACKED_BYTES`] 字节不读取内容；非 UTF-8 内容按二进制处理，不展示正文。
+//! - 单个文件的 patch 超过 `MAX_PATCH_LINES` 行会截断并标注；untracked 文件超过
+//!   `MAX_UNTRACKED_BYTES` 字节不读取内容；非 UTF-8 内容按二进制处理，不展示正文。
 //!
 //! # 只读保证
 //!
@@ -54,11 +54,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use kiana_theme::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
-use kiana_ui_kit::diff::{ConfigurableDiffOptions, render_diff, render_diff_with_options};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::theme::ThemeColor;
+use kiana_tui::ui_kit::diff::{ConfigurableDiffOptions, render_diff, render_diff_with_options};
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use super::super::InteractiveMode;
 
@@ -343,14 +343,7 @@ impl InteractiveMode {
                 Box::new(|| fg(ThemeColor::Muted, "No uncommitted changes."))
             }
             Ok(diff) => {
-                let settings = self.settings_manager().get_diff_settings();
-                let options = ConfigurableDiffOptions {
-                    syntax_highlight: settings.syntax_highlight,
-                    word_level: settings.word_level,
-                    context_lines: usize::try_from(settings.context_lines).unwrap_or(usize::MAX),
-                    show_line_numbers: settings.show_line_numbers,
-                    ..Default::default()
-                };
+                let options = self.session_diff_options();
                 Box::new(move || render_session_diff(&diff, &options))
             }
             Err(error) => {
@@ -373,9 +366,9 @@ impl InteractiveMode {
 
 /// 带主题的完整 `/diff` 文本：标题 + 文件清单 + 逐文件 patch。
 ///
-/// patch 交给 `kiana_ui_kit::diff::render_diff` 着色（与工具编辑结果使用同一实现），
+/// patch 交给 `kiana_tui::ui_kit::diff::render_diff` 着色（与工具编辑结果使用同一实现），
 /// 这里不重复实现任何 diff 语法高亮。
-fn render_session_diff(diff: &SessionDiff, options: &ConfigurableDiffOptions) -> String {
+pub(super) fn render_session_diff(diff: &SessionDiff, options: &ConfigurableDiffOptions) -> String {
     let mut output = String::new();
     output.push_str(&bold(&fg(ThemeColor::Accent, "Session Changes")));
     output.push('\n');
@@ -429,14 +422,14 @@ fn file_heading(file: &DiffFile) -> String {
 
 /// 按主题给文本着色；主题未初始化时 panic（与 `misc.rs` 的同名辅助一致）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 /// 按主题加粗；主题未初始化时 panic。
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -925,7 +918,7 @@ fn run_git_stdout(
 
 /// 在独立线程执行有界的同步 Git 调用。只读 Git 实现仍可复用单元测试的同步解析器，
 /// 但交互路径绝不会在 `LocalSet` 线程上等待子进程或文件 IO。
-async fn collect_session_diff_async(
+pub(in crate::interactive_mode) async fn collect_session_diff_async(
     cwd: &Path,
     path_filter: Option<&str>,
     cancel: &tokio_util::sync::CancellationToken,

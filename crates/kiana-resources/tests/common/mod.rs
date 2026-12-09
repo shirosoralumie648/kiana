@@ -30,6 +30,8 @@ pub struct Invocation {
     pub cwd: String,
     /// argv（不含程序名）。
     pub args: Vec<String>,
+    pub git_config: Vec<String>,
+    pub git_terminal_prompt: Option<String>,
 }
 
 impl Invocation {
@@ -179,18 +181,29 @@ impl TestEnv {
                     program: program.to_string(),
                     cwd: String::new(),
                     args: Vec::new(),
+                    git_config: Vec::new(),
+                    git_terminal_prompt: None,
                 });
             } else if let Some(cwd) = line.strip_prefix("CWD ") {
                 if let Some(current) = current.as_mut() {
                     current.cwd = cwd.to_string();
+                }
+            } else if let Some(value) = line.strip_prefix("GIT_TERMINAL_PROMPT ") {
+                if let Some(current) = current.as_mut() {
+                    current.git_terminal_prompt = Some(value.to_string());
                 }
             } else if let Some(argument) = line.strip_prefix("ARG ") {
                 if let Some(current) = current.as_mut() {
                     current.args.push(argument.to_string());
                 }
             } else if line == "END"
-                && let Some(current) = current.take()
+                && let Some(mut current) = current.take()
             {
+                while current.program == "git" && current.args.len() >= 2 && current.args[0] == "-c"
+                {
+                    current.git_config.push(current.args.remove(1));
+                    current.args.remove(0);
+                }
                 invocations.push(current);
             }
         }

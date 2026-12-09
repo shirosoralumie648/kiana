@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kiana_config::settings::MermaidRenderingMode;
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformContext};
-use kiana_theme::theme_tokens::ThemeColor;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 
 use kiana_interactive::components::mermaid::{
     DiagramKind, GlobalMermaidTheme, MermaidTheme, MermaidTransformerOptions, diagram_kind,
@@ -350,17 +350,17 @@ fn verbatim_flowchart_renders_match_ts_output() {
 
 #[test]
 fn global_theme_provider_uses_kiana_theme_tokens() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let theme = GlobalMermaidTheme;
     assert_eq!(
         theme.fg(ThemeColor::Accent, "x"),
-        kiana_theme::THEME
+        kiana_tui::theme::THEME
             .fg(ThemeColor::Accent, "x")
             .expect("theme")
     );
     assert_eq!(
         theme.bold("x"),
-        kiana_theme::THEME.bold("x").expect("theme")
+        kiana_tui::theme::THEME.bold("x").expect("theme")
     );
 }
 

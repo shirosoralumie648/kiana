@@ -1,76 +1,23 @@
-//! utils/{changelog,version-check,windows-self-update,wsl,deprecation,kiana-user-agent}.ts。
-//!
-//! 本文件合并 6 个 TS 工具模块（§5 的合并映射，不新建 `version_check.rs`/`wsl.rs` 等）：
-//!
-//! | 小节 | TS 源 |
-//! |---|---|
-//! | changelog | `utils/changelog.ts`（196 行） |
-//! | version-check | `utils/version-check.ts`（109 行） |
-//! | kiana-user-agent | `utils/kiana-user-agent.ts`（6 行） |
-//! | wsl | `utils/wsl.ts`（15 行） |
-//! | deprecation | `utils/deprecation.ts`（14 行） |
-//! | windows-self-update | `utils/windows-self-update.ts`（84 行） |
-//!
-//! 各小节的公开项、语义与已知差异见各自文档。
-//!
-//! # 为什么合并成一个文件
-//! 这 6 个 TS 模块都只有几行到一百多行（最长 196 行），且彼此不共享数据结构；
-//! `ARCHITECTURE.md` §5 的合并映射把它们归入同一个文件，因此这里不新建
-//! `version_check.rs`/`wsl.rs` 等模块。文件内用 `// ===` 分隔条划分小节，阅读时先定位
-//! 小节，不要把整份文件当成一个统一的功能。
-//!
-//! # 各小节的职责边界
-//! - changelog：文件读取（[`parse_changelog`]）加纯函数（解析、链接改写、版本比较），
-//!   自身不发起网络请求。
-//! - version-check：本文件中唯一发起网络请求的小节，经
-//!   [`crate::management_http::fetch_with_retry`] 访问由 `KIANA_API_BASE_URL` 派生的端点。
-//! - kiana-user-agent：转发给 `kiana_ai::utils::identity::format_user_agent`，不自带格式逻辑。
-//! - wsl：平台探测，只读环境变量与 `/proc/version`。
-//! - deprecation：进程级去重后调用 `tracing::warn!`。
-//! - windows-self-update：只做本地区目录清理；隔离原生依赖的入口在 Rust 侧是 no-op。
-//!
-//! # 一次典型调用
-//! 1. `parse_changelog(crate::config::get_changelog_path())` 得到按文件顺序排列的
-//!    [`ChangelogEntry`]；
-//! 2. 展示“新增了什么”时先用 [`get_new_entries`] 过滤出严格新于上次版本的条目；
-//! 3. 展示前逐条调用 [`normalize_changelog_links`]，把包内相对链接改写成锁定 tag 的
-//!    GitHub 源码链接。
-//!
-//! 启动版本检查经 [`check_for_new_kiana_version`] 应用跳过规则和本地缓存，并在需要时请求 API。
-//! 传输失败返回 `None`，供启动时的 fire-and-forget 任务使用。
-//!
-//! # 注意事项
-//! - `LATEST_VERSION_URL_OVERRIDE` 是**进程级**的 `static Mutex<Option<String>>`：保存测试
-//!   覆盖的端点 URL，测试必须串行访问（`tests/version_check.rs` 用一把全局锁），业务代码
-//!   不应把它当作可并行的数据源。
-//! - `EMITTED_DEPRECATION_WARNINGS` 是**进程级**的
-//!   `static LazyLock<Mutex<HashSet<String>>>`：保存已告警消息的全文，测试同样必须串行访问
-//!   （`tests/deprecation.rs` 用一把全局锁），否则用例之间会互相抑制。
-//! - 本文件里的互斥锁都用 `unwrap_or_else(|poisoned| poisoned.into_inner())` 取回数据：
-//!   持锁线程 panic 后后续调用继续工作，而不是级联 panic。这一策略本身不保证被保护数据的
-//!   业务一致性。
-//! - 多个函数逐字复刻 JS 语义（`kiana_json::js_trim`、`kiana_json::parse_js_number`、
-//!   `kiana_json::js_parse::parse`）；换成 Rust 标准库的 `trim`/`parse`/`serde_json` 会改变
-//!   空白集合、数字接受度与错误文案，进而破坏与 TS 的对齐。
-//! - 改本文件会影响 `kiana-interactive`（`/changelog` 与启动提示）、`kiana-coding-agent`
-//!   （自更新与隔离区清理）以及 `kiana-core` 内部的 `clipboard`/`image_process`（WSL 探测）：
-//!   这些调用方只依赖公开函数签名，但依赖返回文本/`Option` 的语义。
+//! Changelog parsing, release link normalization, and shared update helpers.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
+use semver::{Prerelease, Version};
 use serde::{Deserialize, Serialize};
 
-use crate::management_http::{FetchError, FetchRetryOptions, fetch_with_retry};
-use crate::updates::{self, VersionCheckPolicy};
+mod version_check;
 
-// ===========================================================================
-// changelog
-// ===========================================================================
+pub use version_check::{
+    LatestKianaRelease, VersionCheckOptions, check_for_new_kiana_version, compare_package_versions,
+    format_version_check_error, get_kiana_user_agent, get_latest_kiana_release,
+    get_latest_kiana_version, is_newer_package_version, is_version_check_configured,
+    set_latest_version_url_for_tests,
+};
 
 /// Repository hosting this Kiana build.
 const GITHUB_REPO: &str = "shirosoralumie648/kiana";
@@ -107,11 +54,10 @@ static INLINE_MARKDOWN_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&pattern).expect("inline markdown link regex is valid")
 });
 
-/// `##\s+\[?(\d+)\.(\d+)\.(\d+)\]?`（`\d` 在 JS 里是 ASCII 数字，这里用 `[0-9]` 防止
-/// Rust regex 的 Unicode `\d` 误配阿拉伯-印度数字）。
+/// Numeric version prefix in a changelog heading, with optional brackets and `v`.
 static CHANGELOG_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     let pattern = format!(
-        r"##[{ws}]+\[?([0-9]+)\.([0-9]+)\.([0-9]+)\]?",
+        r"^##[{ws}]+\[?v?([0-9]+)\.([0-9]+)\.([0-9]+)\]?",
         ws = JS_WHITESPACE_CHARS
     );
     Regex::new(&pattern).expect("changelog version regex is valid")
@@ -135,7 +81,7 @@ pub struct ChangelogEntry {
 pub enum ChangelogVersion<'a> {
     /// 版本字符串（如 `"0.79.0"`）；缺 `v` 前缀时补上。
     Str(&'a str),
-    /// 版本条目；用 `major.minor.patch`。
+    /// Version entry, including the prerelease or build suffix from its heading if present.
     Entry(&'a ChangelogEntry),
 }
 
@@ -157,7 +103,41 @@ impl<'a> From<&'a String> for ChangelogVersion<'a> {
     }
 }
 
+fn entry_heading_version(entry: &ChangelogEntry) -> Option<Version> {
+    let heading = entry.content.lines().next()?;
+    let rest = kiana_json::js_trim(heading.strip_prefix("## ")?);
+    let token = if let Some(bracketed) = rest.strip_prefix('[') {
+        bracketed.split_once(']')?.0
+    } else {
+        rest.split_whitespace().next()?
+    };
+    let version = parse_semver(token)?;
+    (entry_version_components(entry) == semver_components(&version)).then_some(version)
+}
+
+fn parse_semver(version: &str) -> Option<Version> {
+    let version = kiana_json::js_trim(version);
+    Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
+}
+
+fn entry_version_components(entry: &ChangelogEntry) -> [i128; 3] {
+    [entry.major, entry.minor, entry.patch].map(i128::from)
+}
+
+fn semver_components(version: &Version) -> [i128; 3] {
+    [version.major, version.minor, version.patch].map(i128::from)
+}
+
+fn entry_prerelease(entry: &ChangelogEntry) -> Prerelease {
+    entry_heading_version(entry)
+        .map(|version| version.pre)
+        .unwrap_or_default()
+}
+
 fn entry_version(entry: &ChangelogEntry) -> String {
+    if let Some(version) = entry_heading_version(entry) {
+        return version.to_string();
+    }
     format!("{}.{}.{}", entry.major, entry.minor, entry.patch)
 }
 
@@ -399,7 +379,7 @@ fn encode_uri(value: &str) -> String {
 /// `parseChangelog(changelogPath)`：扫描 `##` 标题行收集条目。
 ///
 /// - 文件不存在 → 空数组；
-/// - 标题行必须匹配 `##\s+\[?(\d+)\.(\d+)\.(\d+)\]?`，否则重置当前条目；
+/// - 识别 `## ` 开头的版本标题，支持可选的方括号、`v` 前缀和预发布标签；
 /// - `content` 是**包含标题行**的 `join("\n").trim()`（`spec/ca-cli.md` 附录 A.5）；
 /// - 读取失败 → `tracing::error!("Warning: Could not parse changelog: …")` 后返回空数组。
 ///
@@ -517,12 +497,8 @@ fn make_entry(version: (i64, i64, i64), lines: &[&str]) -> ChangelogEntry {
     }
 }
 
-/// `compareVersions(v1, v2)`：依次比较 major/minor/patch，返回差值（TS 返回的是**差值**，
-/// 不是规范化的 -1/0/1）。
-///
-/// 只比较数字三元组，没有 semver 的 prerelease/build 语义；需要 semver 规则时用
-/// [`compare_package_versions`]。差值用 `saturating_sub` 计算：正常版本号下是精确差值，
-/// 极端 `i64` 输入会在边界饱和（此时仍能给出正确的大小关系）。
+/// `compareVersions(v1, v2)`：依次比较 major/minor/patch（数值比较，如 `0.10.0 > 0.9.0`），
+/// 三元组相等时再按 SemVer 比较标题中的预发布标签（无预发布标签的正式版大于预发布版）。
 pub fn compare_versions(v1: &ChangelogEntry, v2: &ChangelogEntry) -> i64 {
     if v1.major != v2.major {
         return v1.major.saturating_sub(v2.major);
@@ -530,18 +506,34 @@ pub fn compare_versions(v1: &ChangelogEntry, v2: &ChangelogEntry) -> i64 {
     if v1.minor != v2.minor {
         return v1.minor.saturating_sub(v2.minor);
     }
-    v1.patch.saturating_sub(v2.patch)
+    if v1.patch != v2.patch {
+        return v1.patch.saturating_sub(v2.patch);
+    }
+    match entry_prerelease(v1).cmp(&entry_prerelease(v2)) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
 }
 
 /// `getNewEntries(entries, lastVersion)`：返回严格新于 `lastVersion` 的条目。
 ///
-/// `lastVersion.split(".").map(Number)` 的语义按 JS 复刻：非数字/空段 → 0（`|| 0`），
-/// 允许小数与 `Infinity`；比较用 f64（TS 的 number）。
-///
-/// 输出保持输入顺序、逐条 clone，不排序也不去重；`lastVersion` 多于 3 段时多余段被忽略
-/// （`get_new_entries` 测试覆盖）。空字符串等价于 `0.0.0`。
+/// 当 `last_version` 是合法 SemVer 时按完整语义化版本比较（支持 `0.10.0 > 0.9.0` 与预发布标签，
+/// 如从 `0.10.0-rc.1` 升级到 `0.10.0`）；否则兼容宽松点分数字回退。保留输入顺序。
 pub fn get_new_entries(entries: &[ChangelogEntry], last_version: &str) -> Vec<ChangelogEntry> {
-    // 每段先按 JS `Number()` 解析，再用 `|| 0` 把 NaN 与 ±0 归零；负数是真值，会保留。
+    if let Some(last_semver) = parse_semver(last_version) {
+        let last_components = semver_components(&last_semver);
+        return entries
+            .iter()
+            .filter(|entry| {
+                entry_version_components(entry)
+                    .cmp(&last_components)
+                    .then_with(|| entry_prerelease(entry).cmp(&last_semver.pre))
+                    .is_gt()
+            })
+            .cloned()
+            .collect();
+    }
     let parts: Vec<f64> = last_version
         .split('.')
         .map(|part| {
@@ -582,459 +574,6 @@ fn compare_entry_with_last(entry: &ChangelogEntry, last: [f64; 3]) -> f64 {
 /// 重新导出 [`crate::config::get_changelog_path`]，让下游可以沿用
 /// `kiana_core::changelog::get_changelog_path` 这一 TS 对应的导入路径。
 pub use crate::config::get_changelog_path;
-
-// ===========================================================================
-// version-check
-// ===========================================================================
-
-/// `DEFAULT_VERSION_CHECK_TIMEOUT_MS`。
-///
-/// 10 秒是**总预算**（一次调用内的所有重试共享），同时约束请求与响应体读取；
-/// [`VersionCheckOptions::timeout_ms`] 为 `None` 时使用它。
-const DEFAULT_VERSION_CHECK_TIMEOUT_MS: u64 = 10_000;
-
-/// 测试用的 URL 覆盖（`setLatestVersionUrlForTests`；TS 用 `vi.stubGlobal("fetch")`）。
-///
-/// 进程级状态：`Some` 时优先于 `KIANA_API_BASE_URL` 派生的 URL。测试必须串行修改
-/// （`tests/version_check.rs` 用全局锁），否则会互相看到对方的覆盖值。中毒的锁用
-/// `into_inner` 取回，避免一个测试 panic 后其余测试全部失败。
-static LATEST_VERSION_URL_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
-
-/// 仅供测试：覆盖版本检查端点（`None` 恢复由 `KIANA_API_BASE_URL` 派生）。
-///
-/// TS 的测试替换全局 `fetch`；Rust 侧没有全局 fetch，改为覆盖 URL 以指向 wiremock。
-#[doc(hidden)]
-pub fn set_latest_version_url_for_tests(url: Option<String>) {
-    let mut guard = LATEST_VERSION_URL_OVERRIDE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = url;
-}
-
-/// 版本检查端点：测试覆盖优先，否则是 `KIANA_API_BASE_URL/api/latest-version`。
-///
-/// 每次调用都重新读取覆盖与环境变量，不做缓存，因此测试可以在同一进程内切换端点。
-/// 返回 `None` 表示两者都未配置：调用方把它当作“没有可用信息”，而不是错误。
-fn latest_version_url() -> Option<String> {
-    LATEST_VERSION_URL_OVERRIDE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-        .filter(|url| !url.trim().is_empty())
-        .or_else(|| {
-            let base = crate::config::get_api_base_url().filter(|base| !base.is_empty())?;
-            Some(format!("{base}/api/latest-version"))
-        })
-}
-
-/// 是否配置了版本检查端点（测试覆盖或 `KIANA_API_BASE_URL`）。
-pub fn is_version_check_configured() -> bool {
-    latest_version_url().is_some()
-}
-
-/// `getLatestKianaRelease` 的返回值（TS: `version-check.ts#LatestKianaRelease`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LatestKianaRelease {
-    /// 最新版本（trim 后）。
-    pub version: String,
-    /// 新包名（可选；非空字符串才出现）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_name: Option<String>,
-    /// 升级说明（可选；非空字符串才出现）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-/// `getLatestKianaRelease` 的选项（TS: `{ timeoutMs?, retry? }`）。
-///
-/// 两者都是可选字段：`timeout_ms = None` 用 10 秒总预算，`Some(0)` 表示**不设本函数的
-/// 总预算**；请求仍走共享 client，它自带的 10s 连接超时与 `read_timeout`（默认 300s）
-/// 不受 `Some(0)` 影响。`retry = Some(true)` 才开启 2 次额外尝试（自动检查用默认值，
-/// 即不重试）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VersionCheckOptions {
-    /// 总预算（毫秒）；缺省 10_000。
-    /// `Some(0)` 表示不设预算（与 `fetch_with_retry` 的 `timeout_ms = 0` 语义一致）。
-    pub timeout_ms: Option<u64>,
-    /// `true` 时 `maxRetries = 2`，否则 `0`。
-    pub retry: Option<bool>,
-}
-
-/// `formatVersionCheckError(error)`：把 `error.cause` 里的 errno 细节拼到根消息后面。
-///
-/// - cause 链上有 `code` 字符串 → `{root} ({code1}, {code2})`（去重、保持顺序）；
-/// - 否则第一个有非空 message 的 cause → `{root} (cause: {message})`；
-/// - 否则 `{root}`。
-///
-/// 非 `Transport` 变体（`Timeout`/`Aborted`）没有 cause，直接返回其 `Display`
-/// （测试断言 `The operation was aborted due to timeout` 等文案）。
-///
-/// `reqwest` 错误链的 `code` 由 [`FetchError::from_reqwest`](crate::management_http::FetchError)
-/// 从最深的 `std::io::Error` 反推（`ECONNREFUSED`/`ENOTFOUND`/`ETIMEDOUT` 等），因此连接被拒
-/// 会格式化出 `fetch failed (ECONNREFUSED)`（稳定错误文案，改动需同步测试）。
-pub fn format_version_check_error(error: &FetchError) -> String {
-    let root_message = error.to_string();
-    let causes: &[crate::management_http::FetchErrorCause] = match error {
-        FetchError::Transport {
-            cause: Some(cause), ..
-        } => cause,
-        _ => &[],
-    };
-
-    let mut codes: Vec<&str> = Vec::new();
-    for cause in causes {
-        if let Some(code) = &cause.code
-            && !codes.contains(&code.as_str())
-        {
-            codes.push(code);
-        }
-    }
-    if !codes.is_empty() {
-        return format!("{root_message} ({})", codes.join(", "));
-    }
-
-    if let Some(message) = causes
-        .iter()
-        .map(|cause| cause.message.as_str())
-        .find(|message| !message.is_empty())
-    {
-        return format!("{root_message} (cause: {message})");
-    }
-
-    root_message
-}
-
-/// node-semver 的 `MAX_LENGTH`（`SemVer` 构造函数在正则匹配前检查 `version.length`）。
-const MAX_PACKAGE_VERSION_LENGTH: usize = 256;
-
-/// node-semver 的 `Number.MAX_SAFE_INTEGER`（数字段与 prerelease 数值化的阈值）。
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-
-/// `comparePackageVersions(left, right)`：两边都是合法 semver 时返回 -1/0/1，否则 `None`。
-///
-/// 用 `semver` crate 复刻 node-semver 的 `valid()`：先 `trim()`，长度不超过
-/// `MAX_PACKAGE_VERSION_LENGTH`（`valid()` 对超长输入返回 `null`），再接受**单个小写前导
-/// `v`**（`valid("v1.2.3") === "1.2.3"`，`"=1.2.3"` 与 `"V1.2.3"` 无效）。
-///
-/// 比较规则同样复刻 node-semver 的 `compare`：数字段精确比较；prerelease 的数字标识符按
-/// JS `Number`（f64）比较，因此大于 2^53 的标识符会丢精度（`9007199254740993` 与
-/// `9007199254740992` 相等），与 `semver` crate 的精确比较不同；build metadata 忽略。
-///
-/// 与 [`compare_versions`] 的分工：那个只比较 CHANGELOG 条目的数字三元组、返回差值；
-/// 这个做完整 semver 校验，任一侧非法就返回 `None`，合法时返回 -1/0/1。
-pub fn compare_package_versions(left_version: &str, right_version: &str) -> Option<i32> {
-    let left = parse_valid_package_version(left_version)?;
-    let right = parse_valid_package_version(right_version)?;
-    Some(node_semver_compare(&left, &right))
-}
-
-fn parse_valid_package_version(version: &str) -> Option<semver::Version> {
-    let trimmed = kiana_json::js_trim(version);
-    // `version.length > MAX_LENGTH`（JS 的 UTF-16 长度）在正则匹配前抛出 → `valid()` 为 null。
-    if trimmed.encode_utf16().count() > MAX_PACKAGE_VERSION_LENGTH {
-        return None;
-    }
-    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let parsed = semver::Version::parse(trimmed).ok()?;
-    // node-semver 拒绝大于 `Number.MAX_SAFE_INTEGER` 的数字段（`+m[1] > MAX_SAFE_INTEGER`
-    // 时抛错）；`semver` crate 用 u64，能表示到 u64::MAX，需要显式收窄。
-    if parsed.major > MAX_SAFE_INTEGER
-        || parsed.minor > MAX_SAFE_INTEGER
-        || parsed.patch > MAX_SAFE_INTEGER
-    {
-        return None;
-    }
-    Some(parsed)
-}
-
-/// node-semver `SemVer#compare`：`compareMain || comparePre`（忽略 build）。
-fn node_semver_compare(left: &semver::Version, right: &semver::Version) -> i32 {
-    let main = left
-        .major
-        .cmp(&right.major)
-        .then_with(|| left.minor.cmp(&right.minor))
-        .then_with(|| left.patch.cmp(&right.patch));
-    let ordering = match main {
-        std::cmp::Ordering::Equal => compare_prerelease(left.pre.as_str(), right.pre.as_str()),
-        main => main,
-    };
-    match ordering {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
-}
-
-/// node-semver `SemVer#comparePre`：无 prerelease 的版本更大；逐段比较，
-/// 短的一方更小（`a === b` 时继续）。
-fn compare_prerelease(left: &str, right: &str) -> std::cmp::Ordering {
-    if left.is_empty() && right.is_empty() {
-        return std::cmp::Ordering::Equal;
-    }
-    if left.is_empty() {
-        return std::cmp::Ordering::Greater;
-    }
-    if right.is_empty() {
-        return std::cmp::Ordering::Less;
-    }
-    let mut left_identifiers = left.split('.');
-    let mut right_identifiers = right.split('.');
-    loop {
-        match (left_identifiers.next(), right_identifiers.next()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(left), Some(right)) => {
-                if left == right {
-                    continue;
-                }
-                return compare_identifiers(left, right);
-            }
-        }
-    }
-}
-
-/// node-semver `compareIdentifiers`：数字标识符数值比较（`+a` → f64，丢失 2^53 以上精度），
-/// 数字标识符小于字母数字标识符，其余按字符串（ASCII）比较。
-fn compare_identifiers(left: &str, right: &str) -> std::cmp::Ordering {
-    let left_numeric = is_numeric_identifier(left);
-    let right_numeric = is_numeric_identifier(right);
-    if left_numeric && right_numeric {
-        // `+a === +b ? 0 : +a < +b ? -1 : 1`；f64 溢出与 JS 一样是 Infinity。
-        let left_number = left.parse::<f64>().unwrap_or(f64::NAN);
-        let right_number = right.parse::<f64>().unwrap_or(f64::NAN);
-        if left_number == right_number {
-            std::cmp::Ordering::Equal
-        } else if left_number < right_number {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
-        }
-    } else if left_numeric {
-        std::cmp::Ordering::Less
-    } else if right_numeric {
-        std::cmp::Ordering::Greater
-    } else {
-        left.cmp(right)
-    }
-}
-
-/// `/^[0-9]+$/`。
-fn is_numeric_identifier(identifier: &str) -> bool {
-    !identifier.is_empty() && identifier.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// `isNewerPackageVersion(candidate, current)`：可比较时用 semver，否则退回 trim 后字符串不等。
-///
-/// 退避分支的后果：任一侧不是合法 semver 时，只要两边 trim 后文本不同就返回 `true`
-/// （例如 `current = "dev"`），这不是大小比较而是“文本有差异”；调用方需要严格判断时
-/// 应先用 [`compare_package_versions`] 检查合法性。
-pub fn is_newer_package_version(candidate_version: &str, current_version: &str) -> bool {
-    match compare_package_versions(candidate_version, current_version) {
-        Some(comparison) => comparison > 0,
-        None => kiana_json::js_trim(candidate_version) != kiana_json::js_trim(current_version),
-    }
-}
-
-/// `getLatestKianaRelease(currentVersion, options)`。
-///
-/// 返回 `Ok(None)` 表示“没有可用信息”（离线、`!response.ok`、JSON 缺字段）；
-/// 传输失败（`fetch failed`）、响应体读取失败（`terminated`）与 JSON 解析失败
-/// （`JSON.parse` 的 V8 `SyntaxError` 文案，经 [`kiana_json::js_parse::parse`]）返回 `Err`
-/// （TS 抛错）。
-///
-/// **与规划稿公开面的差异**：规划稿把返回类型写成 `Option<LatestKianaRelease>`；为保留 TS 的
-/// 抛错语义（`spec/ca-cli.md` 的自更新流程要求 `catch` 后调用
-/// [`format_version_check_error`]），这里返回 `Result<Option<…>, FetchError>`。
-///
-/// `current_version` 只用于构造 `User-Agent`，不参与“是否有新版本”的判断；调用方
-/// （如 `kiana-coding-agent` 的自更新）自行用 [`is_newer_package_version`] 比较。
-pub async fn get_latest_kiana_release(
-    current_version: &str,
-    options: &VersionCheckOptions,
-) -> Result<Option<LatestKianaRelease>, FetchError> {
-    // `if (process.env.KIANA_OFFLINE) return undefined;` —— **任意非空值**（含 "0"）都禁用。
-    if env_is_truthy("KIANA_OFFLINE") {
-        return Ok(None);
-    }
-
-    // 未配置端点不是错误：返回 `Ok(None)`，调用方用 [`is_version_check_configured`]
-    // 区分“没配置”与“配置了但查不到”。
-    let Some(url) = latest_version_url() else {
-        return Ok(None);
-    };
-    fetch_latest_kiana_release(&url, current_version, options).await
-}
-
-async fn fetch_latest_kiana_release(
-    url: &str,
-    current_version: &str,
-    options: &VersionCheckOptions,
-) -> Result<Option<LatestKianaRelease>, FetchError> {
-    let user_agent = get_kiana_user_agent(current_version);
-    let client = crate::http_dispatcher::shared_http_client();
-    // 请求构造器：`fetch_with_retry` 每次尝试前都会调用它。`reqwest` 的 `RequestBuilder`
-    // 是一次性的，所以闭包内重新 `get` 并重新附 header，不能复用同一个 builder。
-    let request = {
-        let client = Arc::clone(&client);
-        move || {
-            client
-                .get(url)
-                .header("User-Agent", user_agent.clone())
-                .header("accept", "application/json")
-        }
-    };
-    // 总预算：`Some(0)` 表示不设总预算（与 `fetch_with_retry` 对 `timeout_ms = 0` 的解释一致），
-    // 此时不计算 deadline，body 读取也不加 `timeout_at`；共享 client 自身的超时配置不受影响
-    // （连接超时 10s、默认 `read_timeout` 300s）。
-    let timeout_ms = options
-        .timeout_ms
-        .unwrap_or(DEFAULT_VERSION_CHECK_TIMEOUT_MS);
-    let deadline = if timeout_ms > 0 {
-        tokio::time::Instant::now().checked_add(Duration::from_millis(timeout_ms))
-    } else {
-        None
-    };
-    // 只有显式 `retry: Some(true)` 才给 2 次额外尝试；自动检查（默认选项）不重试。
-    let response = fetch_with_retry(
-        request,
-        FetchRetryOptions {
-            max_retries: Some(if options.retry.unwrap_or(false) { 2 } else { 0 }),
-            timeout_ms: Some(timeout_ms),
-            ..FetchRetryOptions::default()
-        },
-    )
-    .await?;
-
-    // HTTP 非 2xx 按“没有可用信息”处理（TS 的 `!response.ok`），不当作异常；测试用 404 锁定。
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-
-    // TS 的 `AbortSignal.timeout` 覆盖 body 读取；`fetch_with_retry` 把同一 deadline 附到了
-    // 请求上（`RequestBuilder::timeout`），这里再用 `timeout_at` 双保险。body 读取失败时：
-    // - 总预算到期 → TS 的 AbortError（`The operation was aborted due to timeout`）；
-    // - 传输截断 → `TypeError("terminated", { cause })`（`response.json()`）。
-    let body = match deadline {
-        Some(deadline) => match tokio::time::timeout_at(deadline, response.text()).await {
-            Ok(Ok(body)) => body,
-            Ok(Err(error)) if error.is_timeout() => return Err(FetchError::Timeout),
-            Ok(Err(error)) => return Err(crate::management_http::terminated_error(&error)),
-            Err(_) => return Err(FetchError::Timeout),
-        },
-        None => response.text().await.map_err(|error| {
-            if error.is_timeout() {
-                FetchError::Timeout
-            } else {
-                crate::management_http::terminated_error(&error)
-            }
-        })?,
-    };
-
-    // `JSON.parse` 的 V8 语义（错误文案与接受度，见 `ARCHITECTURE.md` §4.3）。
-    let data: serde_json::Value = kiana_json::js_parse::parse(&body)
-        .map_err(|error| FetchError::transport(error.message, None))?;
-    // `data.version` 在 `null` 上抛 TypeError（其它原始值只得到 undefined）。
-    if data.is_null() {
-        return Err(FetchError::transport(
-            "Cannot read properties of null (reading 'version')",
-            None,
-        ));
-    }
-
-    // 只接受字符串类型的 `version`；缺失、数字、`null` 字段与 trim 后为空都返回 `Ok(None)`
-    // （测试覆盖 `{version: 42}`、空串、纯空白等）。
-    let Some(version) = data.get("version").and_then(|value| value.as_str()) else {
-        return Ok(None);
-    };
-    let version = kiana_json::js_trim(version);
-    if version.is_empty() {
-        return Ok(None);
-    }
-
-    // `packageName`/`note` 只在字符串且 trim 后非空时保留，否则为 `None`。
-    Ok(Some(LatestKianaRelease {
-        version: version.to_string(),
-        package_name: trimmed_nonempty_string(data.get("packageName")),
-        note: trimmed_nonempty_string(data.get("note")),
-    }))
-}
-
-fn trimmed_nonempty_string(value: Option<&serde_json::Value>) -> Option<String> {
-    let text = value?.as_str()?;
-    let trimmed = kiana_json::js_trim(text);
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// `getLatestKianaVersion(currentVersion, options)`：只取版本字符串。
-pub async fn get_latest_kiana_version(
-    current_version: &str,
-    options: &VersionCheckOptions,
-) -> Result<Option<String>, FetchError> {
-    Ok(get_latest_kiana_release(current_version, options)
-        .await?
-        .map(|release| release.version))
-}
-
-/// Check for a newer release at startup, using the version cache when fresh.
-pub async fn check_for_new_kiana_version(current_version: &str) -> Option<LatestKianaRelease> {
-    let agent_dir = crate::config::get_agent_dir();
-    let offline = std::env::var_os("KIANA_OFFLINE");
-    let skip = std::env::var("KIANA_SKIP_VERSION_CHECK").ok();
-    let url = latest_version_url();
-    let policy = VersionCheckPolicy {
-        offline_env: offline.as_deref(),
-        skip_env: skip.as_deref(),
-        is_source_build: updates::is_source_build(),
-        api_base_url: url.as_deref(),
-        check_enabled: updates::settings_check_enabled(&agent_dir),
-        ..VersionCheckPolicy::default()
-    };
-    updates::check_version(&agent_dir, updates::now_ms(), &policy, || async {
-        let Some(url) = url.as_deref() else {
-            return Ok(None);
-        };
-        fetch_latest_kiana_release(url, current_version, &VersionCheckOptions::default()).await
-    })
-    .await
-    .ok()
-    .flatten()
-    .filter(|release| is_newer_package_version(&release.version, current_version))
-}
-
-/// JS 真值判定：环境变量存在且**非空**即真（`process.env.X` 是字符串，空串为假）。
-fn env_is_truthy(name: &str) -> bool {
-    std::env::var_os(name)
-        .map(|value| !value.is_empty())
-        .unwrap_or(false)
-}
-
-// ===========================================================================
-// kiana-user-agent
-// ===========================================================================
-
-/// `getKianaUserAgent(version)`：kiana 自己的 `User-Agent`（与 kiana-ai 发给 provider 的 detailed 形式一致）。
-///
-/// 逐字委托给 `kiana_ai::utils::identity::format_user_agent`：
-/// `kiana/<version> (<platform>; <bun|node>/<runtime version>; <arch>)`；宿主运行时探测不到时
-/// 是 `kiana/<version> (browser)`（Rust 进程没有 `process.versions`，见 kiana-ai 的实现说明）。
-///
-/// `version` 原样嵌入，不做校验也不补 `v` 前缀；调用方应传应用自身版本号
-/// （`kiana_core::config::VERSION`，`kiana-coding-agent`、`kiana-config` 等调用方共用）。
-pub fn get_kiana_user_agent(version: &str) -> String {
-    kiana_ai::utils::identity::format_user_agent(Some(&kiana_ai::ClientIdentity {
-        user_agent: Some(kiana_ai::UserAgentMode::Detailed(
-            kiana_ai::UserAgentModeDetailed::Detailed,
-        )),
-        attribution: None,
-        version: Some(version.to_string()),
-    }))
-}
 
 // ===========================================================================
 // wsl

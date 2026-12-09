@@ -796,6 +796,20 @@ async fn worktree_create_list_remove_and_ownership_bytes() {
         fs::remove_dir_all(directory.join(slug)).unwrap();
         assert!(text(command("/worktree list").await, 0).contains("missing"));
         assert_eq!(text(command("/worktree remove feature-x").await, 1), "worktree has uncommitted changes; use --force");
+        let ownership = serde_json::from_str(&bytes).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let entrant = barrier.clone();
+        let session = std::thread::spawn(move || {
+            let _lease = kiana_session::integrations::worktree::lease(&ownership, false).unwrap();
+            entrant.wait();
+            entrant.wait();
+        });
+        barrier.wait();
+        let blocked = command("/worktree remove feature-x --force").await;
+        barrier.wait();
+        session.join().unwrap();
+        assert!(text(blocked, 1).contains("live session"));
+        assert!(filename.exists());
         assert!(text(command("/worktree remove feature-x --force").await, 0).contains("branch kept"));
         assert!(!filename.exists());
         assert!(!path.exists());

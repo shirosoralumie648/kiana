@@ -39,6 +39,74 @@ fn visible_index_of(line: &str, text: &str) -> usize {
 }
 
 #[test]
+fn filters_values_and_labels_with_the_same_ranking_as_settings() {
+    use kiana_tui::components::settings_list::SettingsListOptions;
+    use kiana_tui::{SettingItem, SettingsList, SettingsListTheme};
+
+    let labels = ["Switch model", "More details", "Mode", "Theme"];
+    let mut select = SelectList::new(
+        labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| SelectItem::with_label(format!("item-{index}"), *label))
+            .collect(),
+        8,
+        test_theme(),
+        SelectListLayoutOptions::default(),
+    );
+    let mut settings = SettingsList::new(
+        labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| SettingItem::new(format!("item-{index}"), *label, "on"))
+            .collect(),
+        8,
+        SettingsListTheme::plain(),
+        Box::new(|_, _| {}),
+        Box::new(|| {}),
+        SettingsListOptions {
+            enable_search: Some(true),
+        },
+    );
+
+    select.set_filter("MOD");
+    for key in ["M", "O", "D"] {
+        settings.handle_input(key);
+    }
+    let ranked: Vec<&str> = select
+        .filtered_items()
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect();
+    assert_eq!(ranked, ["Mode", "More details", "Switch model"]);
+    let settings_rows = settings.render(70);
+    for (row, label) in settings_rows[2..2 + ranked.len()].iter().zip(&ranked) {
+        assert!(row.contains(*label), "{row:?} should contain {label:?}");
+    }
+
+    select.set_filter("item-1 details");
+    assert_eq!(select.get_selected_item().unwrap().label, "More details");
+    select.set_filter("");
+    assert_eq!(select.get_selected_item().unwrap().label, labels[0]);
+}
+
+#[test]
+fn renders_a_neutral_empty_state_and_fits_custom_text_to_the_width() {
+    let mut list = SelectList::new(
+        Vec::new(),
+        5,
+        test_theme(),
+        SelectListLayoutOptions::default(),
+    );
+    assert_eq!(list.render(50)[0], "  No matching items");
+    list.set_empty_message("没有匹配的模型");
+    assert_eq!(list.render(50)[0], "没有匹配的模型");
+    for width in 0..10 {
+        assert!(visible_width(&list.render(width)[0]) <= width);
+    }
+}
+
+#[test]
 fn normalizes_multiline_descriptions_to_single_line() {
     let items = vec![item("test", "test", Some("Line one\nLine two\nLine three"))];
 

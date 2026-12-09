@@ -1,13 +1,10 @@
 //! Linux Landlock 后端。
 //!
 //! Landlock 是内核的 unprivileged LSM：进程在 `restrict_self` 之后只能访问 ruleset
-//! 明确允许的路径。本实现处理**写类**文件系统访问（创建/删除/重命名/截断/写文件），
-//! 不处理读与执行，因此文件系统语义是「全盘可读，只有白名单可写」——与 Codex 的
-//! legacy Landlock 回退一致。
+//! 明确允许的路径。写入只向工作区放行，读取规则逐级绕开敏感路径及 procfs。
 //!
 //! 网络方面，ABI 4+ 可以处理 `BIND_TCP` / `CONNECT_TCP`；策略禁止网络时不添加任何
-//! 网络规则，等于拒绝这两个操作。UDP、ICMP、Unix socket 不在 Landlock 的覆盖范围内，
-//! 因此 Landlock 后端不是完整的网络沙箱；需要完整隔离时应使用 bubblewrap。
+//! 网络规则，等于拒绝这两个操作。seccomp 补充限制 UDP 等协议及文件系统 Unix socket。
 //!
 //! ruleset 在父进程构造好（包含所有 path rules），子进程只需在 `pre_exec` 里
 //! `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self(fd)`，不涉及分配，满足
@@ -15,12 +12,18 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::SandboxError;
-use crate::policy::SandboxPolicy;
+use crate::execution_policy::resolve_real_path;
+use crate::landlock_read;
+use crate::policy::{SandboxPolicy, unreadable};
+
+mod scratch;
+
+pub(crate) use scratch::{SessionScratch, launch_home, set_scratch_environment};
 
 /// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`。
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
@@ -47,6 +50,13 @@ const ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
 // linux/landlock.h 的网络访问位（ABI 4）。
 const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
 const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+const PROC_RUNTIME_FILES: [&str; 4] = [
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/version",
+];
 
 #[repr(C)]
 struct RulesetAttr {
@@ -90,35 +100,22 @@ impl LandlockRuleset {
     ///
     /// ruleset 始终允许写 `/dev/null` 等标准设备（否则 `> /dev/null` 会被拒绝），
     /// 再逐个允许策略的可写根目录。
-    pub(crate) fn new(policy: &SandboxPolicy) -> Result<Option<Self>, SandboxError> {
-        Self::new_with_extra_writable_roots(policy, &[])
-    }
-
-    /// 同 [`Self::new`]，额外允许写 `extra` 中的路径。
-    ///
-    /// 只给 sandbox relay 使用：relay 在 Landlock 下承担监督进程职责，需要写自己的
-    /// 私有状态目录；该目录权限 0700、只包含状态文件，把它列入可写根不会扩大用户命令
-    /// 能触及的宿主范围。
-    pub(crate) fn new_with_extra_writable_roots(
+    pub(crate) fn new(
         policy: &SandboxPolicy,
-        extra: &[PathBuf],
+        cwd: &Path,
+        scratch: Option<&Path>,
+        launch_home: Option<&Path>,
     ) -> Result<Option<Self>, SandboxError> {
         if !policy.requires_sandbox() {
             return Ok(None);
         }
-        let Some(abi) = abi_version() else {
+        let Some(abi) = abi_version().filter(|&abi| abi_can_enforce(policy, abi)) else {
             return Ok(None);
         };
-        // ABI 3 之前没有 TRUNCATE 访问位：`truncate(2)` 完全不受 Landlock 约束，
-        // 「白名单可写」的承诺不成立。宁可让上层 fail-closed，也不启用残缺的隔离。
-        // 策略禁止网络时还必须能真正拦住网络；ABI 4 之前 Landlock 没有网络访问位。
-        if !abi_can_enforce(policy, abi) {
-            return Ok(None);
-        }
         let restrict_network = !policy.network_access();
         let write_access = write_access_mask(abi);
         let attr = RulesetAttr {
-            handled_access_fs: write_access,
+            handled_access_fs: write_access | landlock_read::ACCESS,
             handled_access_net: if restrict_network {
                 ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
             } else {
@@ -149,7 +146,87 @@ impl LandlockRuleset {
             libc::fcntl(fd as RawFd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         let ruleset = Self { fd: fd as RawFd };
+        ruleset.add_filesystem_rules(policy, cwd, abi, scratch, launch_home)?;
+        Ok(Some(ruleset))
+    }
 
+    fn add_filesystem_rules(
+        &self,
+        policy: &SandboxPolicy,
+        cwd: &Path,
+        abi: u32,
+        scratch: Option<&Path>,
+        launch_home: Option<&Path>,
+    ) -> Result<(), SandboxError> {
+        let mut denied = policy
+            .unreadable_path_variants(cwd)
+            .map_err(SandboxError::Landlock)?;
+        if let Some(home) = launch_home {
+            let paths = unreadable::home_credential_paths(home).collect();
+            denied.extend(unreadable::path_variants(paths, cwd).map_err(SandboxError::Landlock)?);
+        }
+        if let Some(path) = scratch
+            && denied
+                .iter()
+                .any(|deny| path.starts_with(deny) || deny.starts_with(path))
+        {
+            return Err(SandboxError::Unavailable {
+                policy: policy.label(),
+                reason: format!(
+                    "Landlock temporary directory {} overlaps an unreadable path",
+                    path.display()
+                ),
+            });
+        }
+        self.allow_proc_runtime_files(&denied)
+            .map_err(SandboxError::Landlock)?;
+        // Keep PID directories and descriptor aliases blocked. /proc/self/exe's
+        // readlink has no Landlock read bit, and opening it checks the resolved executable.
+        denied.push("/proc".into());
+        let scratch_base = scratch::scratch_base();
+        denied.push(resolve_real_path(&scratch_base).map_err(SandboxError::Landlock)?);
+        if crate::bwrap::ensure_supported_wsl(policy)? == crate::bwrap::WslVersion::Wsl2 {
+            denied.extend(crate::bwrap::WSL_PROTECTED_PATHS.map(Into::into));
+        }
+        let writable_roots = checked_writable_roots(policy, cwd, &denied)?;
+        let credentials = if scratch.is_some() {
+            landlock_read::credential_file_paths(cwd, &writable_roots, launch_home, &denied)
+                .map_err(SandboxError::Landlock)?
+        } else {
+            Vec::new()
+        };
+        landlock_read::allow_read_siblings(&denied, &credentials, |file, access| {
+            self.add_fd_rule(file.as_raw_fd(), access)
+        })
+        .map_err(SandboxError::Landlock)?;
+
+        self.allow_standard_devices(&denied, abi)
+            .map_err(SandboxError::Landlock)?;
+        let access = writable_root_access(abi);
+        for root in writable_roots {
+            // Landlock's REFER check also prevents a reparented inode from gaining
+            // rights, so ordinary workspace renames can retain their write grant.
+            self.add_path_rule(&root, access)
+                .map_err(SandboxError::Landlock)?;
+        }
+        if let Some(path) = scratch {
+            self.add_path_rule(path, landlock_read::ACCESS | access)
+                .map_err(SandboxError::Landlock)?;
+        }
+
+        Ok(())
+    }
+
+    fn allow_proc_runtime_files(&self, denied: &[PathBuf]) -> io::Result<()> {
+        for path in PROC_RUNTIME_FILES.map(Path::new) {
+            if !denied.iter().any(|denied| path.starts_with(denied)) && path.exists() {
+                self.add_path_rule(path, landlock_read::READ_FILE)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn allow_standard_devices(&self, denied: &[PathBuf], abi: u32) -> io::Result<()> {
         // ABI 5 起 `IOCTL_DEV` 可被处理：只在标准设备上显式放行，其它设备节点
         // （例如可写根里 mknod 出来的、或宿主块设备）的 ioctl 一律拒绝。
         let mut file_access = ACCESS_FS_WRITE_FILE | if abi >= 3 { ACCESS_FS_TRUNCATE } else { 0 };
@@ -164,29 +241,14 @@ impl LandlockRuleset {
             "/dev/urandom",
             "/dev/tty",
         ] {
-            let path = Path::new(path);
-            if !path.exists() {
+            let path = resolve_real_path(Path::new(path))?;
+            if denied.iter().any(|denied| path.starts_with(denied)) || !path.exists() {
                 continue;
             }
-            ruleset
-                .add_path_rule(path, file_access)
-                .map_err(SandboxError::Landlock)?;
+            self.add_path_rule(&path, file_access)?;
         }
 
-        // `write_access` 是 ruleset 处理的集合（含 MAKE_CHAR/MAKE_BLOCK/IOCTL_DEV）；
-        // 可写根只授予 `writable_root_access`，即不含创建设备节点与设备 ioctl 的位。
-        // 处理但不授予 = 拒绝：可写根内 `mknod` 与任意设备 ioctl 都会 EACCES。
-        let writable_root_access = writable_root_access(abi);
-        for root in policy.writable_roots().iter().chain(extra.iter()) {
-            if !root.exists() {
-                continue;
-            }
-            ruleset
-                .add_path_rule(root, writable_root_access)
-                .map_err(SandboxError::Landlock)?;
-        }
-
-        Ok(Some(ruleset))
+        Ok(())
     }
 
     /// 子进程 `pre_exec` 使用的原始 fd。
@@ -203,6 +265,13 @@ impl LandlockRuleset {
         if path_fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        let result = self.add_fd_rule(path_fd, access);
+        // SAFETY: path_fd was opened above and is owned by this function.
+        unsafe { libc::close(path_fd) };
+        result
+    }
+
+    fn add_fd_rule(&self, path_fd: RawFd, access: u64) -> io::Result<()> {
         let attr = PathBeneathAttr {
             allowed_access: access,
             parent_fd: path_fd,
@@ -217,13 +286,46 @@ impl LandlockRuleset {
                 0u32,
             )
         };
-        let error = io::Error::last_os_error();
-        // SAFETY: path_fd 由本函数打开，尚未转移所有权。
-        unsafe {
-            libc::close(path_fd);
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
         }
-        if result < 0 { Err(error) } else { Ok(()) }
     }
+}
+
+fn checked_writable_roots(
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    denied: &[PathBuf],
+) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut roots = Vec::new();
+    for root in policy.writable_roots() {
+        let path = resolve_real_path(&cwd.join(root)).map_err(SandboxError::Landlock)?;
+        // An allowed ancestor could rename a denied inode into a readable subtree.
+        if denied
+            .iter()
+            .any(|deny| path.starts_with(deny) || deny.starts_with(&path))
+        {
+            return Err(SandboxError::Unavailable {
+                policy: policy.label(),
+                reason: format!(
+                    "Landlock cannot use writable root {} because it overlaps an unreadable path. \
+                     Use a project subdirectory as the writable root or install bubblewrap \
+                     (`sudo apt install bubblewrap` on Debian/Ubuntu).",
+                    path.display()
+                ),
+            });
+        }
+        if path.try_exists().map_err(SandboxError::Landlock)? {
+            roots.push(path);
+        }
+    }
+    Ok(roots)
+}
+
+pub(crate) fn available(policy: &SandboxPolicy) -> bool {
+    abi_version().is_some_and(|abi| abi_can_enforce(policy, abi))
 }
 
 /// 当前内核支持的 Landlock ABI；不支持时返回 `None`。

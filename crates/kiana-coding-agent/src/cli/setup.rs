@@ -41,8 +41,6 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, configure_http_dispatcher};
-
 /// CLI 库层的退出请求：对应 TS 里直接调用 `process.exit(code)` 的路径。
 ///
 /// 库函数返回 `Err(CliExit { code })`，由二进制入口在打印完消息后调用
@@ -725,44 +723,14 @@ pub fn install_fatal_startup_panic_hook() {
 // setupCli
 // ---------------------------------------------------------------------------
 
-/// `setupCli()`：进程标题、环境标记、警告抑制、HTTP dispatcher。
+/// Sets the process title and installs the startup panic hook.
 ///
-/// TS 的四步顺序（标题 → 环境变量 → 警告抑制 → dispatcher）保持不变；Rust 额外安装启动期
-/// 致命错误的 panic 钩子。实际执行顺序：
-/// 1. `process.title = APP_NAME`（Linux 上尽力写 `/proc/self/comm`；其它平台 no-op）；
-/// 2. 安装 panic 钩子（[`install_fatal_startup_panic_hook`]）——TS 没有对应物，提前到这里是
-///    因为随后的迁移与启动 UI 都可能以 [`FatalStartupError`] 中止；
-/// 3. `KIANA_CODING_AGENT=true`、`AI_AGENT=kiana`；
-/// 4. `process.emitWarning = noop`（Rust 没有全局 warning 钩子，这里是 no-op）；
-/// 5. `configureHttpDispatcher()`（无参默认 idle timeout）。
-///
-/// 调用契约：必须在创建任何线程/tokio 运行时之前调用一次（下面的 `set_var` 依赖单线程，
-/// 见函数内的 SAFETY 注释）；`src/main.rs` 在构建运行时之前调用。`configure_http_dispatcher`
-/// 的返回值被丢弃：这里传的是合法常量；即使失败，后续 `shared_http_client()` 仍会在槽位为空
-/// 时按默认配置惰性构造 client。
+/// The CLI entry point sets its environment markers during single-threaded startup.
 pub fn setup_cli() {
     set_process_title(kiana_core::config::APP_NAME);
 
     // 必须在迁移与启动 UI 运行之前安装（它们会以 `FatalStartupError` 中止启动）。
     install_fatal_startup_panic_hook();
-
-    // SAFETY: setup_cli 由二进制入口 `src/main.rs` 在创建 tokio 运行时与任何线程之前调用；
-    // `src/bin/kiana-rpc.rs` 不调用 setup_cli（见 `setup_cli` 的文档），它在自己的入口
-    // 同样在创建任何线程之前设置这两个变量。因此这里修改进程环境不存在数据竞争。
-    // Rust 2024 把 `set_var` 标记为 unsafe 正是因为多线程环境下的竞争。
-    unsafe {
-        std::env::set_var("KIANA_CODING_AGENT", "true");
-        std::env::set_var("AI_AGENT", "kiana");
-    }
-
-    // TS: `process.emitWarning = (() => {}) as typeof process.emitWarning;`
-    // Rust 没有进程级 warning 钩子（tracing 由 subscriber 控制），这里保持 no-op。
-
-    // 在 provider SDK 发请求前配置 HTTP dispatcher；全局/项目配置稍后由
-    // SettingsManager 应用（app 会在设置加载后再次调用）。
-    // 返回值忽略：常量合法；失败时槽位保持不变，首次 `shared_http_client()` 会惰性构造
-    // 默认 client。
-    let _ = configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
 }
 
 /// `process.title = title` 的 Linux 近似：写 `/proc/self/comm`（15 字节上限，失败静默）。

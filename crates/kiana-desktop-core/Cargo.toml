@@ -5,17 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "WP22/WP23 桌面端核心库（Send，不含 tauri）：HostLink、sidecar 监管、协议快照/增量回放、desktop.json 持久化、深链校验与 R8/R9 更新校验。"
+description = "桌面端核心库（Send，不含 tauri）：HTTP sidecar 监管、协议快照/增量回放、desktop.json 持久化、深链校验与 R8/R9 更新校验。"
 
 [dependencies]
+ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
 kiana-config = { workspace = true }
+kiana-core = { workspace = true }
 kiana-json = { workspace = true }
+kiana-protocol = { workspace = true }
 kiana-session-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -26,6 +30,3 @@ libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }

@@ -1,36 +1,32 @@
 //! 表格渲染：`Markdown#renderTable`、`getLongestWordWidth`、`wrapCellText`。
 //!
 //! 列宽算法逐行对照 TS：自然宽度 / 最小词宽（上限 30）/ 权重分配 / 轮转补齐；
-//! 太窄时回退为原始 markdown。边框字符与空格数是稳定的输出契约，改动需同步测试。
+//! 太窄时改为逐条记录的键值布局。
 //!
-//! # 调用关系
-//! `crate::components::markdown::Markdown::render_token` 遇到 [`crate::markdown::Token::Table`]
-//! 时调用 `render_table(token, width, next_token_type, style_context)`。`width` 是已扣掉
-//! 左右 padding 的内容宽度；`next_token_type` 只用于决定表格后是否补一个空行。
-//!
-//! # 执行流程
-//! 1. 列数取自表头；没有表头直接返回空，不渲染。
-//! 2. 测量：把每个单元格的行内 token 渲染出来，得到“自然宽度”（整格一行的宽度）与
-//!    “最小词宽”（最长不可断词，上限 30）。
-//! 3. 分配：总宽放不下时以最小词宽为底、按比例分配；若连最小词宽都放不下，则每列先
-//!    保底 1 列宽、再按 `(最小词宽 - 1)` 的权重分摊剩余宽度；最后把除不尽的列逐列 +1。
-//! 4. 输出：上边框、表头（逐行换行、加粗、补空格）、分隔线、数据行（行间复用分隔线）、
-//!    下边框。
-//!
-//! # 重要约束
-//! - 渲染时用 `token.header.len()` 作为列数并据此索引 `column_widths`。`block` 的表格
-//!   tokenizer 保证每个数据行恰好有同样多的单元格（不足补空、超出截断）；手工构造
-//!   `TableToken` 时必须维持该不变量，否则这里可能越界 panic。
-//! - 列对齐信息（`TableToken::align` / `TableCell::align`）当前**不参与渲染**，所有单元格
-//!   都左对齐——本文件没有任何地方读取这两个字段。
-//! - 宽度过窄（每列连 1 列宽都分不到）时整体回退为原始 markdown 文本并按 `width` 换行，
-//!   不会渲染半张表。
-//! - 边框字符（`┌ ─ ┬ ┐ │ ├ ┼ ┤ └ ┴ ┘`）和空格数是可观察输出的一部分，测试按精确字符串
-//!   断言，改动前先看 `tests/markdown.rs` 的表格用例。
+//! 列数取自表头，单元格按自然宽度、最小词宽和可用空间分配。
+use unicode_width::UnicodeWidthChar;
 
 use crate::components::markdown::{InlineStyleContext, Markdown};
-use crate::markdown::TableToken;
+use crate::markdown::{TableAlign, TableToken};
+use crate::selection_metadata::{mark_decoration_line, mark_no_select};
 use crate::text::{is_js_whitespace, visible_width, wrap_text_with_ansi};
+
+fn table_row(cells: &[String]) -> String {
+    let start = mark_no_select("│ ".into());
+    let separator = mark_no_select(" │ ".into());
+    let end = mark_no_select(" │".into());
+    format!("{start}{}{end}", cells.join(&separator))
+}
+
+fn pad_cell(text: &str, width: usize, align: TableAlign) -> String {
+    let padding = width.saturating_sub(visible_width(text));
+    let left = match align {
+        TableAlign::None | TableAlign::Left => 0,
+        TableAlign::Center => padding / 2,
+        TableAlign::Right => padding,
+    };
+    format!("{}{text}{}", " ".repeat(left), " ".repeat(padding - left))
+}
 
 impl Markdown {
     /// `getLongestWordWidth(text, maxWidth?)`：按 JS 空白切词，取可见宽度最大值。
@@ -117,26 +113,24 @@ impl Markdown {
 
         // 边框占用："│ " + (n-1) * " │ " + " │" = 3n + 1
         let border_overhead = 3 * num_cols + 1;
-        let available_for_cells = available_width as i64 - border_overhead as i64;
-        if available_for_cells < num_cols as i64 {
-            // 太窄，回退为原始 markdown
-            let mut fallback_lines = if token.raw.is_empty() {
-                Vec::new()
-            } else {
-                wrap_text_with_ansi(&token.raw, available_width)
-            };
+        let available_for_cells = available_width.saturating_sub(border_overhead);
+        let cell_floor = if token.raw.chars().any(|ch| ch.width() == Some(2)) {
+            2usize
+        } else {
+            1
+        };
+        let minimum = num_cols * cell_floor;
+        if available_for_cells < minimum {
+            let mut fallback = self.render_stacked_table(token, available_width, style_context);
             if next_token_type.is_some_and(|kind| kind != "space") {
-                // 与正常路径一致：后随非 space 块时补空行。
-                fallback_lines.push(String::new());
+                fallback.push(String::new());
             }
-            return fallback_lines;
+            return fallback;
         }
-        let available_for_cells = available_for_cells as usize;
         let max_unbroken_word_width = 30usize;
 
         // 自然列宽（无约束时每列需要多宽）与最小词宽
-        // 测量阶段先渲染行内 token（含主题样式），再用可见宽度统计；min_word_widths
-        // 至少为 1，保证后面压缩时每列还能放下一个字符。
+        // Reserve room for wide glyphs before column compression.
         let mut natural_widths = vec![0usize; num_cols];
         let mut min_word_widths = vec![0usize; num_cols];
         for (index, cell) in token.header.iter().enumerate() {
@@ -160,22 +154,20 @@ impl Markdown {
         let mut min_column_widths = min_word_widths.clone();
         let mut min_cells_width: usize = min_column_widths.iter().sum();
 
-        // 连最小词宽之和都放不下：每列先保底 1 列宽，再按 `(最小词宽 - 1)` 的权重分摊
-        // 剩余宽度；权重为 0 的列（最小词宽为 1）在比例分摊阶段不增长，但整数除法的
-        // 余数仍会按列顺序逐列 +1，因此这些列也可能多拿 1 列宽。
+        // Give every column space for a glyph before distributing width by word length.
         if min_cells_width > available_for_cells {
-            min_column_widths = vec![1; num_cols];
-            let remaining = available_for_cells - num_cols;
+            min_column_widths = vec![cell_floor; num_cols];
+            let remaining = available_for_cells - minimum;
 
             if remaining > 0 {
                 let total_weight: usize = min_word_widths
                     .iter()
-                    .map(|width| width.saturating_sub(1))
+                    .map(|width| width.saturating_sub(cell_floor))
                     .sum();
                 let growth: Vec<usize> = min_word_widths
                     .iter()
                     .map(|width| {
-                        let weight = width.saturating_sub(1);
+                        let weight = width.saturating_sub(cell_floor);
                         if total_weight > 0 {
                             ((weight as u128 * remaining as u128) / total_weight as u128) as usize
                         } else {
@@ -261,21 +253,20 @@ impl Markdown {
             .iter()
             .map(|width| "─".repeat(*width))
             .collect();
-        lines.push(format!("┌─{}─┐", top_border_cells.join("─┬─")));
+        lines.push(mark_decoration_line(format!(
+            "┌─{}─┐",
+            top_border_cells.join("─┬─")
+        )));
+
+        let style_prefix = style_context
+            .map(|context| context.style_prefix.as_str())
+            .unwrap_or("");
 
         // 表头（带换行）
         let mut header_cell_lines: Vec<Vec<String>> = Vec::new();
         for (index, cell) in token.header.iter().enumerate() {
             let text = self.render_inline_tokens(&cell.tokens, style_context);
-            header_cell_lines.push(
-                self.wrap_cell_text(
-                    &text,
-                    column_widths[index],
-                    style_context
-                        .map(|context| context.style_prefix.as_str())
-                        .unwrap_or(""),
-                ),
-            );
+            header_cell_lines.push(self.wrap_cell_text(&text, column_widths[index], style_prefix));
         }
         // 表头行高 = 该行所有单元格换行后的最大行数，短单元格在下方补空串。
         let header_line_count = header_cell_lines
@@ -289,13 +280,14 @@ impl Markdown {
             for (column_index, cell_lines) in header_cell_lines.iter().enumerate() {
                 let text = cell_lines.get(line_index).map(String::as_str).unwrap_or("");
                 // 按可见宽度补空格到列宽，然后整体加粗；加粗在补白之后，不影响宽度计算。
-                let padded = format!(
-                    "{text}{}",
-                    " ".repeat(column_widths[column_index].saturating_sub(visible_width(text)))
+                let padded = pad_cell(
+                    text,
+                    column_widths[column_index],
+                    token.header[column_index].align,
                 );
                 row_parts.push((self.theme.bold)(&padded));
             }
-            lines.push(format!("│ {} │", row_parts.join(" │ ")));
+            lines.push(table_row(&row_parts));
         }
 
         // 分隔线
@@ -303,7 +295,7 @@ impl Markdown {
             .iter()
             .map(|width| "─".repeat(*width))
             .collect();
-        let separator_line = format!("├─{}─┤", separator_cells.join("─┼─"));
+        let separator_line = mark_decoration_line(format!("├─{}─┤", separator_cells.join("─┼─")));
         lines.push(separator_line.clone());
 
         // 数据行（带换行）
@@ -312,15 +304,7 @@ impl Markdown {
             let mut row_cell_lines: Vec<Vec<String>> = Vec::new();
             for (index, cell) in row.iter().enumerate() {
                 let text = self.render_inline_tokens(&cell.tokens, style_context);
-                row_cell_lines.push(
-                    self.wrap_cell_text(
-                        &text,
-                        column_widths[index],
-                        style_context
-                            .map(|context| context.style_prefix.as_str())
-                            .unwrap_or(""),
-                    ),
-                );
+                row_cell_lines.push(self.wrap_cell_text(&text, column_widths[index], style_prefix));
             }
             let row_line_count = row_cell_lines
                 .iter()
@@ -332,12 +316,13 @@ impl Markdown {
                 let mut row_parts: Vec<String> = Vec::new();
                 for (column_index, cell_lines) in row_cell_lines.iter().enumerate() {
                     let text = cell_lines.get(line_index).map(String::as_str).unwrap_or("");
-                    row_parts.push(format!(
-                        "{text}{}",
-                        " ".repeat(column_widths[column_index].saturating_sub(visible_width(text)))
+                    row_parts.push(pad_cell(
+                        text,
+                        column_widths[column_index],
+                        row[column_index].align,
                     ));
                 }
-                lines.push(format!("│ {} │", row_parts.join(" │ ")));
+                lines.push(table_row(&row_parts));
             }
 
             if row_index + 1 < token.rows.len() {
@@ -351,7 +336,10 @@ impl Markdown {
             .iter()
             .map(|width| "─".repeat(*width))
             .collect();
-        lines.push(format!("└─{}─┘", bottom_border_cells.join("─┴─")));
+        lines.push(mark_decoration_line(format!(
+            "└─{}─┘",
+            bottom_border_cells.join("─┴─")
+        )));
 
         if next_token_type.is_some_and(|kind| kind != "space") {
             // 表格后补空行

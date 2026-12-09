@@ -43,9 +43,8 @@
 //! - `Core`：全部 `Send + Sync` 的会话状态；每个字段的说明见结构体定义。
 //! - `SessionSnapshot`：交给 `ExtensionRunner` 的实时只读会话视图；按 id 缓存泄漏的
 //!   条目，避免每次读取都克隆整份会话。
-//! - 线程本地注册表：`CORE_REGISTRY`（句柄 → `Weak<Core>`）、`RESOURCE_LOADERS`
-//!   （`ResourceLoader` 没有 `Send + Sync` 约束，因此只能留在会话线程）与
-//!   `BRIDGE_LOCAL`（把 `!Send` 的扩展派发桥回会话线程的常驻 `LocalSet`）。
+//! - `CORE_REGISTRY` 和 `RESOURCE_LOADERS` 留在会话线程，钩子通过绑定到该线程的
+//!   `SessionThreadBridge` 运行 `!Send` 的扩展逻辑。
 //!
 //! # 注意事项
 //!
@@ -113,22 +112,6 @@ use kiana_ai::utils::text::{
 use kiana_ai::utils::transcript::{
     get_current_system_message, get_current_tools, get_tool_state_changes, normalize_context,
 };
-use kiana_compaction::compaction::{
-    CompactionPreparation, CompactionResult, CompactionSettings, calculate_context_tokens,
-    estimate_context_tokens, estimate_projected_context_tokens, estimate_tokens,
-    prepare_compaction_scoped, should_compact,
-};
-use kiana_compaction::fallback::{FallbackConfig, build_fallback_result};
-use kiana_compaction::gate::{AttemptOutcome, CompactionGate};
-use kiana_compaction::pipeline::{
-    CompactModelOptions, HistorySnapshot as CompactionHistorySnapshot,
-    compact_with_structured_template, prepare_with_pruning,
-};
-use kiana_compaction::pruning::{PruneConfig, PruneOutcome};
-use kiana_compaction::recovery::{
-    PlanRecovery, RecoveryBudget, RecoveryInput, build_recovery_attachment, collect_called_skills,
-    collect_context_deltas,
-};
 use kiana_config::cache::warmer::CacheWarmer;
 use kiana_config::models::registry::ModelRegistry;
 use kiana_config::models::runtime::{ModelRuntime, ModelRuntimeAuthOverrides, ResolveModelOptions};
@@ -175,11 +158,11 @@ use kiana_extensions::{
     ExtensionErrorListener, ExtensionUiContext, ShutdownHandler, ToolDefinition, ToolExposure,
     ToolInfo, ToolLoadout,
 };
-use kiana_hooks::{
+use kiana_policy::hooks::{
     HookAuditRecord, HookAuditSink, HookEvent, HookInput, HookOutcome, HookRegistry, HookRunner,
     HookRunnerConfig, HookSource, HookTurnState, HooksConfig, HttpHookPolicy,
 };
-use kiana_permissions::{
+use kiana_policy::{
     ApprovalDecision, ApprovalScope, PERMISSION_PATHS_ARG, PermissionDecision, PermissionEngine,
     PermissionFlags, PermissionMode, PermissionPolicy, PermissionRequest, PermissionRule,
 };
@@ -194,10 +177,26 @@ use kiana_resources::skills::{
     load_skill_definition_from_file, skill_index_budget_chars,
 };
 use kiana_resources::system_prompt::{
-    build_system_prompt, build_system_prompt_sections, diff_system_prompt_sections,
-    normalize_build_system_prompt_options,
+    diff_system_prompt_sections, normalize_build_system_prompt_options,
+    order_layered_prompt_sections,
 };
 use kiana_sandbox::{ExecutionPolicy, SandboxManager};
+use kiana_session_core::compaction::fallback::{FallbackConfig, build_fallback_result};
+use kiana_session_core::compaction::gate::{AttemptOutcome, CompactionGate};
+use kiana_session_core::compaction::pipeline::{
+    CompactModelOptions, HistorySnapshot as CompactionHistorySnapshot,
+    compact_with_structured_template, prepare_with_pruning,
+};
+use kiana_session_core::compaction::pruning::{PruneConfig, PruneOutcome};
+use kiana_session_core::compaction::recovery::{
+    PlanRecovery, PlanRecoveryStep, RecoveryBudget, RecoveryInput, build_recovery_attachment,
+    collect_called_skills, collect_context_deltas,
+};
+use kiana_session_core::compaction::{
+    CompactionPreparation, CompactionResult, CompactionSettings, calculate_context_tokens,
+    estimate_context_tokens, estimate_projected_context_tokens, estimate_tokens,
+    prepare_compaction_scoped, should_compact,
+};
 use kiana_session_core::compaction_support::{
     CommitTransaction, HistorySnapshot, append_compaction_transactional,
     append_work_checkpoint_transactional,
@@ -238,11 +237,12 @@ use kiana_config::defaults::THINKING_LEVEL_OPTIONS;
 mod helpers;
 pub use helpers::{ExecuteBashOptions, stream_simple_stream_fn};
 use helpers::{
-    ReplacementMessage, abort_scope_from_token, apply_session_request_policy,
-    create_owned_tool_matcher, image_resize_options_from_model, js_thrown_value_is_error,
-    models_equal, normalize_message_content, normalized_to_build_options, queue_mode_from_settings,
+    ReplacementMessage, abort_scope_from_token, agent_message_text, apply_session_request_policy,
+    as_assistant, create_owned_tool_matcher, custom_message_agent_message,
+    image_resize_options_from_model, js_thrown_value_is_error, message_key, models_equal,
+    normalize_message_content, normalized_to_build_options, queue_mode_from_settings,
     session_event_from_agent_event, session_event_from_agent_event_with_message, spawn_local_event,
-    thinking_level_text,
+    text_content, thinking_level_text, tool_call_event_from_json, tool_result_event_from_json,
 };
 
 mod provider_config;
@@ -259,15 +259,16 @@ use sandbox_config::{
 };
 
 mod session_thread;
-use session_thread::{
-    dispatch_local, dispatch_local_abortable, lookup_loader, register_core, run_local_blocking,
-    spawn_local_dispatch,
+pub(crate) use session_thread::{
+    SessionThreadBridge, lookup_core, session_local_driver_is_live, session_local_set,
 };
-pub(crate) use session_thread::{lookup_core, session_local_driver_is_live, session_local_set};
+use session_thread::{
+    dispatch_local, dispatch_local_abortable, lookup_loader, register_core, spawn_local_dispatch,
+};
 pub use session_thread::{
     run_on_session_thread, run_on_session_thread_blocking, spawn_on_session_thread,
 };
-
+mod connection_tools;
 pub mod structured_output;
 mod tool_registry;
 pub use structured_output::{
@@ -345,80 +346,6 @@ fn checkpoint_event_entry(
     }
 }
 
-/// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
-fn message_key(message: &AgentMessage) -> String {
-    serde_json::to_value(message)
-        .map(|value| kiana_json::js_object::stringify(&value))
-        .unwrap_or_default()
-}
-
-/// 文本消息内容块。
-fn text_content(text: impl Into<String>) -> UserContentBlock {
-    UserContentBlock::Text(TextContent {
-        kind_text: TextKind::Text,
-        text: text.into(),
-        text_signature: None,
-    })
-}
-
-/// `contentText(message.content, "")`，按消息角色分派。
-fn agent_message_text(message: &AgentMessage) -> String {
-    match message {
-        AgentMessage::Standard(Message::User(user)) => content_text_user_content(&user.content, ""),
-        AgentMessage::Standard(Message::Assistant(assistant)) => {
-            content_text_assistant(&assistant.content, "")
-        }
-        AgentMessage::Standard(Message::ToolResult(result)) => {
-            content_text_user(&result.content, "")
-        }
-        AgentMessage::Standard(Message::System(system)) => content_text_system(&system.content, ""),
-        AgentMessage::Custom(object) => {
-            // TS 的 `contentText(event.message.content, "")`：字符串原样返回；数组取 text 块。
-            match object.get("content") {
-                Some(serde_json::Value::String(text)) => text.clone(),
-                Some(serde_json::Value::Array(blocks)) => blocks
-                    .iter()
-                    .filter(|&block| {
-                        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
-                    })
-                    .map(|block| {
-                        block
-                            .get("text")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(""),
-                _ => String::new(),
-            }
-        }
-    }
-}
-
-/// 从消息里取 assistant 视图。
-fn as_assistant(message: &AgentMessage) -> Option<&AssistantMessage> {
-    match message {
-        AgentMessage::Standard(Message::Assistant(assistant)) => Some(assistant),
-        _ => None,
-    }
-}
-
-/// 从 JSON 值构造 `ToolCallEvent`（内建/自定义变体由 serde 分派）。
-fn tool_call_event_from_json(value: serde_json::Value) -> Option<ToolCallEvent> {
-    serde_json::from_value(value).ok()
-}
-
-/// 从 JSON 值构造 `ToolResultEvent`。
-fn tool_result_event_from_json(value: serde_json::Value) -> Option<ToolResultEvent> {
-    serde_json::from_value(value).ok()
-}
-
-/// `CustomMessage`（typed 视图）→ `AgentMessage`。
-fn custom_message_agent_message(message: &CustomMessage) -> AgentMessage {
-    message.to_agent_message()
-}
-
 // ============================================================================
 // Session snapshot（供 ExtensionRunner 的 ReadonlySessionManager）
 // ============================================================================
@@ -428,8 +355,8 @@ pub(crate) use snapshot::SessionSnapshot;
 
 mod nested_host;
 use nested_host::{
-    CommandSources, DeferredSettledAction, DeliverMode, NestedToolCache, SessionNestedHost,
-    ToolDefinitionEntry, ToolNameMatcher,
+    CommandSources, DeferredSettledAction, DeliverMode, SessionNestedHost, ToolDefinitionEntry,
+    ToolNameMatcher,
 };
 
 /// run 内的一次 `message_end` 替换。
@@ -480,11 +407,12 @@ pub(crate) struct Core {
     snapshot: Arc<SessionSnapshot>,
     /// 内置 Bash 工具重建时复用同一个会话级快照提供者。
     shell_snapshot: OnceLock<Option<Arc<ShellSnapshot>>>,
+    lsp_bridge: Mutex<Option<kiana_tools::lsp::SharedLspBridge>>,
     settings_manager: SettingsManager,
     model_runtime: ModelRuntime,
     cache_warmer: Option<CacheWarmer>,
-
     cwd: String,
+    remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     pub(super) shell_cwd: Arc<ShellCwdState>,
     scoped_models: Mutex<Vec<ScopedModel>>,
     initial_active_tool_names: Option<Vec<String>>,
@@ -503,6 +431,7 @@ pub(crate) struct Core {
     session_start_event: SessionStartEvent,
     extension_runner_ref: Option<Arc<Mutex<Option<Arc<ExtensionRunner>>>>>,
     custom_tools: Vec<ToolDefinition>,
+    connection_tools: Mutex<Vec<ToolDefinition>>,
 
     extension_runner: Mutex<Option<Arc<ExtensionRunner>>>,
     extension_ui_context: Mutex<Option<Arc<dyn ExtensionUiContext>>>,
@@ -512,8 +441,8 @@ pub(crate) struct Core {
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
     memory: Option<Arc<SessionMemory>>,
     memory_resolution: MemoryResolution,
-    /// 模型回答语言（system prompt `output_language` section）；`None` 不追加规则。
-    output_language: Option<String>,
+    /// Launcher override for the model's output language. Settings are read live otherwise.
+    output_language_override: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
     continuity: Option<Arc<ContinuityRuntime>>,
     pending_checkpoints: Mutex<Vec<checkpoint_mapping::PendingCheckpoint>>,
@@ -843,7 +772,6 @@ use approval::{
     blocked_tool_result, build_permission_card_request, permission_card_choice_to_decision,
     with_apply_patch_permission_paths,
 };
-
 mod bash_api;
 mod boundary;
 mod builtin_tools;
@@ -859,14 +787,16 @@ pub mod fast_mode;
 mod hook_runtime;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
 mod hooks;
+mod lsp;
+mod mcp_sampling;
+#[path = "../memory_dream.rs"]
+pub mod memory_dream;
 mod navigation;
 mod nested_instructions;
 mod permissions_api;
 mod plan_artifacts;
 mod plan_state;
 mod plan_tools;
-#[cfg(test)]
-use plan_artifacts::provider_status_from_message;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
     stop_reason_label, transcript_for_context,
@@ -891,6 +821,7 @@ mod tool_bridge;
 mod tool_loadout;
 mod tool_policy;
 mod work_api;
+mod work_control;
 mod work_lifecycle;
 use work_lifecycle::{
     apply_work_timeout, attach_work_store_error, filter_snapshots_to_entries,

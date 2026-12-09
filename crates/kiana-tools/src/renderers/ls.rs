@@ -26,9 +26,9 @@ use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::{
     RenderCallFn, RenderResultFn, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
-use kiana_theme::theme::Theme;
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme::Theme;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
 
 use super::details;
@@ -108,7 +108,7 @@ fn format_ls_result(
                 &format!("\n... ({remaining} more lines,"),
             ));
             text.push(' ');
-            text.push_str(&kiana_ui_kit::keybinding_hints::key_hint(
+            text.push_str(&kiana_tui::ui_kit::keybinding_hints::key_hint(
                 "app.tools.expand",
                 "to expand",
             ));

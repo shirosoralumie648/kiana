@@ -96,7 +96,7 @@ use crate::api::openai_responses_shared::{
     process_responses_stream,
 };
 use crate::api::simple_options::build_base_options;
-use crate::api::text_verbosity::{TextVerbosity, resolve_text_verbosity, warn_once};
+use crate::api::text_verbosity::{TextVerbosity, append_warning_once, resolve_text_verbosity};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpError, HttpRequest, SharedHttpClient};
@@ -137,7 +137,7 @@ const BASE_DELAY_MS: f64 = 1000.0;
 const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
 const REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
-const CODEX_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "openai-codex", "opencode"];
+const CODEX_TOOL_CALL_PROVIDERS: [&str; 2] = ["openai", "openai-codex"];
 const WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE: u16 = 1009;
 const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE: &str = "websocket_connection_limit_reached";
 const PREVIOUS_RESPONSE_NOT_FOUND_CODE: &str = "previous_response_not_found";
@@ -298,7 +298,8 @@ fn zero_usage() -> Usage {
 // 重试辅助
 // ---------------------------------------------------------------------------
 
-// 重试判定与 TS 逐条对应（spec §2.14.3）：
+// 重试判定：
+// - 400 / 401 / 403 / 404 / 422 为终态，即便错误正文含瞬态关键字；
 // - 429 且正文命中“终态用量限制”正则时判为不可重试（TS 的终态分类）；
 // - 其余 429 / 500 / 502 / 503 / 504，或正文命中限流/网关连接正则，视为可重试；
 // - 服务端给的 retry-after 优先于指数退避（ms → 秒 → HTTP 日期）；
@@ -319,6 +320,9 @@ fn is_terminal_rate_limit_error(error_text: &str) -> bool {
 
 /// 结合状态码与响应正文判断是否可重试（不考虑剩余尝试次数）。
 fn is_retryable_error(status: u16, error_text: &str) -> bool {
+    if is_terminal_request_status(status) {
+        return false;
+    }
     if status == 429 && is_terminal_rate_limit_error(error_text) {
         return false;
     }
@@ -334,6 +338,10 @@ fn is_retryable_error(status: u16, error_text: &str) -> bool {
             .expect("valid regex")
         })
         .is_match(error_text)
+}
+
+fn is_terminal_request_status(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 422)
 }
 
 /// 读取服务端建议的重试延迟：`retry-after-ms` 优先，其次 `retry-after`（秒数或 HTTP
@@ -711,13 +719,16 @@ async fn run_stream_inner(
     let ws_cache_session_id = cache_session_id
         .as_deref()
         .filter(|session_id| !session_id.is_empty());
-    let mut body = build_request_body(
+    let (mut body, verbosity_warning) = build_request_body(
         model,
         normalized_context,
         options,
         codex_session_id.as_deref(),
         &grammar_tool_input_properties,
     )?;
+    if let Some(warning) = verbosity_warning {
+        append_warning_once(output, options.base.session_id.as_deref(), warning);
+    }
     if let Some(next) = options.base.apply_on_payload(body.clone(), model).await {
         body = next;
     }
@@ -893,10 +904,7 @@ async fn run_stream_inner(
         }
     }
 
-    // SSE 分支。
-    //
-    // 压缩失败时发送未压缩 JSON 且不设置 `content-encoding`；重试策略复刻 TS 的两层
-    // try/catch（见下方各处注释）。`max_retries` 默认 0，即默认不重试。
+    // SSE 分支。压缩失败时发送未压缩 JSON；重试只处理暂时性故障，默认重试次数为 0。
     let mut sse_headers = sse_headers;
     let compressed_body = compress_request_body_zstd(&body_json);
     if compressed_body.is_some() {
@@ -904,8 +912,8 @@ async fn run_stream_inner(
     }
     let sse_body = compressed_body.unwrap_or_else(|| body_json.clone().into_bytes());
     let max_retries = options.base.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+    let fetch = fetch_client(options.base.fetch.as_ref())?;
     let mut response: Option<crate::http::HttpResponse> = None;
-    let mut last_error: Option<AiError> = None;
     for attempt in 0..=max_retries {
         if options
             .base
@@ -915,7 +923,6 @@ async fn run_stream_inner(
         {
             return Err(AiError::aborted("Request was aborted"));
         }
-        let fetch = fetch_client(options.base.fetch.as_ref())?;
         let request = HttpRequest {
             method: "POST".into(),
             url: resolve_codex_url(Some(&model.base_url)),
@@ -925,6 +932,9 @@ async fn run_stream_inner(
         };
         let header_timeout = http_timeout_ms.filter(|timeout| *timeout > 0);
         let signal = options.base.signal.clone();
+        let request_url = request.url.clone();
+        let timeout_error =
+            || HttpError::transport(crate::http::TransportErrorKind::Timeout, &request_url);
         let send = fetch.execute(request, signal.as_ref());
         let sent = match (header_timeout, &signal) {
             (Some(timeout_ms), Some(token)) => {
@@ -938,9 +948,7 @@ async fn run_stream_inner(
                         send,
                     ) => match result {
                         Ok(result) => result,
-                        Err(_) => Err(HttpError::new(
-                            crate::http::reqwest_client::TIMEOUT_MESSAGE,
-                        )),
+                        Err(_) => Err(timeout_error()),
                     },
                 }
             }
@@ -948,7 +956,7 @@ async fn run_stream_inner(
                 match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send).await
                 {
                     Ok(result) => result,
-                    Err(_) => Err(HttpError::new(crate::http::reqwest_client::TIMEOUT_MESSAGE)),
+                    Err(_) => Err(timeout_error()),
                 }
             }
             (None, _) => send.await,
@@ -956,8 +964,11 @@ async fn run_stream_inner(
         let sent = match sent {
             Ok(response) => response,
             Err(error) => {
+                let can_retry = attempt < max_retries
+                    && error.kind().is_none_or(|kind| kind.is_retryable())
+                    && !error.status.is_some_and(is_terminal_request_status);
                 if header_timeout.is_some()
-                    && error.message == crate::http::reqwest_client::TIMEOUT_MESSAGE
+                    && error.is_timeout()
                     && !options
                         .base
                         .signal
@@ -969,25 +980,24 @@ async fn run_stream_inner(
                     let error = AiError::new(
                         AiErrorKind::Transport,
                         format!(
-                            "Codex SSE response headers timed out after {}ms",
-                            header_timeout.unwrap_or_default()
+                            "Codex SSE response headers timed out after {}ms. {}",
+                            header_timeout.unwrap_or_default(),
+                            error.message,
                         ),
                     );
-                    if attempt < max_retries {
+                    if can_retry {
                         let delay = BASE_DELAY_MS * 2f64.powi(attempt as i32);
                         sleep(delay, options.base.signal.as_ref()).await?;
-                        last_error = Some(error);
                         continue;
                     }
                     return Err(error);
                 }
-                if error.message == crate::http::reqwest_client::ABORTED_MESSAGE {
+                if error.is_aborted() {
                     return Err(AiError::aborted("Request was aborted"));
                 }
-                if attempt < max_retries && !error.message.contains("usage limit") {
+                if can_retry && !error.message.contains("usage limit") {
                     let delay = BASE_DELAY_MS * 2f64.powi(attempt as i32);
                     sleep(delay, options.base.signal.as_ref()).await?;
-                    last_error = Some(AiError::new(AiErrorKind::Transport, error.message));
                     continue;
                 }
                 return Err(AiError::new(AiErrorKind::Transport, error.message));
@@ -1020,15 +1030,13 @@ async fn run_stream_inner(
         let error_text = match collect_body(sent.body).await {
             Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
             Err(error) => {
-                // TS：`await response.text()` 的 rejection 同样进入外层 catch（可重试）。
                 let error = AiError::new(AiErrorKind::Transport, error.message);
-                if attempt < max_retries && !error.message.contains("usage limit") {
+                if attempt < max_retries && is_retryable_error(status, "") {
                     sleep(
                         BASE_DELAY_MS * 2f64.powi(attempt as i32),
                         options.base.signal.as_ref(),
                     )
                     .await?;
-                    last_error = Some(error);
                     continue;
                 }
                 return Err(error);
@@ -1055,31 +1063,14 @@ async fn run_stream_inner(
             .friendly_message
             .filter(|message| !message.is_empty())
             .unwrap_or(info.message);
-        let error = AiError::new(AiErrorKind::Other, message);
-        // TS 在「内层 try」里抛出这个错误，外层 catch 会对**所有**非 usage-limit 错误重试
-        // （`attempt < maxRetries` 时按指数退避），包括 `isRetryableError()` 为 false 的
-        // 400/401/403/404/422。`RetryDelayExceededError` 在上面直接返回，与该 catch 的
-        // `instanceof` 排除一致。
-        if attempt < max_retries && !error.message.contains("usage limit") {
-            sleep(
-                BASE_DELAY_MS * 2f64.powi(attempt as i32),
-                options.base.signal.as_ref(),
-            )
-            .await?;
-            last_error = Some(error);
-            continue;
-        }
-        return Err(error);
+        return Err(AiError::new(AiErrorKind::Other, message));
     }
 
     // 防御性兜底：当前控制流不会走到这里——非 2xx 的每条路径在最后一轮都会直接
     // `return Err`（`continue` 仅在 `attempt < max_retries` 时执行），只有 2xx 的 `break`
-    // 能带着 `Some(response)` 离开循环。保留该分支只为防止未来改动引入“循环耗尽却无错误”
-    // 的静默路径；若真的到达这里，`last_error` 是唯一可用的失败原因。
+    // 能带着 `Some(response)` 离开循环。
     let Some(response) = response else {
-        return Err(
-            last_error.unwrap_or_else(|| AiError::new(AiErrorKind::Other, "Failed after retries"))
-        );
+        return Err(AiError::new(AiErrorKind::Other, "Failed after retries"));
     };
     if !start_emitted.load(std::sync::atomic::Ordering::SeqCst) {
         start_emitted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1134,15 +1125,12 @@ fn uuid_v7() -> Result<String, AiError> {
         .map_err(|error| AiError::new(AiErrorKind::Other, error.to_string()))
 }
 
-/// 取注入的 `fetch` 实现；没有注入时新建默认 reqwest 客户端（TS `globalThis.fetch` 的
-/// 等价物）。注入点保持不变，便于测试替换整个 HTTP 栈。
+/// 取注入的 `fetch` 实现或进程级默认客户端。
 #[allow(clippy::result_large_err)]
 fn fetch_client(fetch: Option<&SharedHttpClient>) -> Result<SharedHttpClient, AiError> {
     match fetch {
         Some(fetch) => Ok(fetch.clone()),
-        None => crate::http::reqwest_client::ReqwestHttpClient::new()
-            .map(|client| client.shared())
-            .map_err(AiError::from),
+        None => Ok(crate::http::reqwest_client::try_default_reqwest_client()?),
     }
 }
 
@@ -1191,7 +1179,7 @@ fn build_request_body(
     options: &OpenAICodexResponsesOptions,
     cache_session_id: Option<&str>,
     grammar_tool_input_properties: &IndexMap<String, String>,
-) -> Result<Value, AiError> {
+) -> Result<(Value, Option<String>), AiError> {
     let supports_strict_mode = compat_bool(model, "supportsStrictMode").unwrap_or(true);
     let supports_openai_grammar_tools =
         compat_bool(model, "supportsOpenAIGrammarTools").unwrap_or(false);
@@ -1253,9 +1241,6 @@ fn build_request_body(
             .or_else(|| options.base.extra.get("textVerbosity")),
         Some(TextVerbosity::Low),
     );
-    if let Some(warning) = verbosity.warning {
-        warn_once(options.base.session_id.as_deref(), &warning);
-    }
     if let Some(verbosity) = verbosity.value {
         body.insert("text".into(), json!({ "verbosity": verbosity.as_str() }));
     }
@@ -1351,7 +1336,7 @@ fn build_request_body(
             .unwrap_or_else(|| "none".to_string());
         body.insert("reasoning".into(), json!({ "effort": effort }));
     }
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), verbosity.warning))
 }
 
 // 把模型 `base_url` 归一化成 SSE 端点（TS `resolveCodexUrl`）：空白（JS `trim` 意义下）
@@ -1400,8 +1385,8 @@ fn resolve_codex_websocket_url(base_url: &str) -> String {
 
 /// 从 Codex 的 JWT access token 里取 `chatgpt_account_id`。
 ///
-/// 只接受恰好 3 段（header.payload.signature）；payload 用**标准 base64**（不是
-/// base64url，`-`/`_` 会失败）并宽容缺失 padding。任何失败（段数、解码、JSON、claim 缺失
+/// 只接受恰好 3 段（header.payload.signature）；payload 支持标准 base64 和 JWT 的
+/// base64url，并宽容缺失 padding。任何失败（段数、解码、JSON、claim 缺失
 /// 或空串）都折叠成同一条 `AiErrorKind::Auth` 文本
 /// `"Failed to extract accountId from token"`——TS 外层 catch 的逐字行为。
 #[allow(clippy::result_large_err)]
@@ -1425,12 +1410,10 @@ fn extract_account_id(token: &str) -> Result<String, AiError> {
         .ok_or_else(|| AiError::new(AiErrorKind::Auth, "Failed to extract accountId from token"))
 }
 
-/// Node 的 `atob`：标准 base64，缺 padding 宽容，非法字符报错。
-///
-/// 先剥掉尾部所有 `=` 再补到 4 的倍数；余数为 1 是非法长度，直接失败。不做 base64url 的
-/// `-`/`_` 替换（spec §2.14.14：JWT 段含这些字符时会失败）。
+/// 接受旧凭据的标准 base64 及 JWT 的 base64url 字母表。
 fn decode_base64_atob(text: &str) -> Option<Vec<u8>> {
-    let mut padded = text.trim_end_matches('=').to_string();
+    let unpadded = text.trim_end_matches('=');
+    let mut padded = unpadded.to_string();
     let remainder = padded.len() % 4;
     if remainder == 1 {
         return None;
@@ -1440,6 +1423,7 @@ fn decode_base64_atob(text: &str) -> Option<Vec<u8>> {
     }
     base64::engine::general_purpose::STANDARD
         .decode(padded.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(unpadded))
         .ok()
 }
 
@@ -1952,12 +1936,7 @@ fn apply_service_tier_pricing(usage: &mut Usage, service_tier: Option<&str>, mod
 // SSE 解析
 // ---------------------------------------------------------------------------
 
-/// Codex SSE 的增量分帧器（TS `parseSSE`）。
-///
-/// 规则：按空行（`\n\n`）切帧；每帧只取 `data:` 开头的行，去掉前缀后按 JS `trim` 处理，
-/// 多行用 `\n` 连接；空 data 与 `[DONE]` 跳过；JSON 解析失败抛 `CodexProtocolError`。
-/// EOF 时若 buffer 仍有非空白内容，补一个 `\n\n` 让最后一帧能被切出——否则末尾没有空行的
-/// 终态事件会丢失（测试 `processes_a_terminal_sse_event_without_a_trailing_blank_line`）。
+/// Codex SSE reader. Blank lines delimit events, and EOF flushes the last frame.
 struct CodexSseReader {
     body: crate::http::ByteStream,
     decoder: Utf8StreamDecoder,
@@ -1982,24 +1961,22 @@ impl CodexSseReader {
         }
     }
 
-    fn is_aborted(&self) -> bool {
-        self.signal
-            .as_ref()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-    }
-
     #[allow(clippy::result_large_err)]
     async fn next_event(&mut self) -> Result<Option<Value>, AiError> {
         loop {
             if self.finished {
                 return Ok(None);
             }
-            if self.is_aborted() {
+            if self
+                .signal
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
                 return Err(AiError::aborted("Request was aborted"));
             }
-            if let Some(index) = self.buffer.find("\n\n") {
+            if let Some((index, length)) = crate::utils::sse::find_delimiter(&self.buffer) {
                 let chunk: String = self.buffer[..index].to_string();
-                self.buffer = self.buffer[index + 2..].to_string();
+                self.buffer.drain(..index + length);
                 if let Some(event) = self.parse_chunk(&chunk)? {
                     return Ok(Some(event));
                 }
@@ -2025,7 +2002,11 @@ impl CodexSseReader {
                     self.buffer.push_str(&text);
                 }
                 Some(Err(error)) => {
-                    if self.is_aborted() {
+                    if self
+                        .signal
+                        .as_ref()
+                        .is_some_and(|token| token.is_cancelled())
+                    {
                         return Err(AiError::aborted("Request was aborted"));
                     }
                     return Err(AiError::new(AiErrorKind::Transport, error.message));
@@ -2033,8 +2014,7 @@ impl CodexSseReader {
                 None => {
                     let tail = self.decoder.decode(&[], false);
                     self.buffer.push_str(&tail);
-                    // EOF：先冲刷解码器可能残留的不完整序列，再给非空残帧补分隔符，
-                    // 下一轮循环就能把它当作完整帧解析。
+                    // EOF 也处理未以空行结尾的最后一帧。
                     if !is_js_trim_empty(&self.buffer) {
                         self.buffer.push_str("\n\n");
                     }
@@ -2048,10 +2028,10 @@ impl CodexSseReader {
     /// `[DONE]`），调用方应继续读下一帧。
     #[allow(clippy::result_large_err)]
     fn parse_chunk(&self, chunk: &str) -> Result<Option<Value>, AiError> {
-        let data_lines: Vec<String> = chunk
-            .split('\n')
-            .filter(|line| line.starts_with("data:"))
-            .map(|line| kiana_json::js_string::js_trim(&line[5..]).to_string())
+        let data_lines: Vec<&str> = chunk
+            .split(['\n', '\r'])
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(kiana_json::js_string::js_trim)
             .collect();
         if data_lines.is_empty() {
             return Ok(None);
@@ -2984,7 +2964,7 @@ impl WsEventReader {
         // CodexProtocolError（V8 的消息逐字）。
         if parsed.is_null() {
             return Err(codex_protocol_error(
-                "Invalid Codex WebSocket JSON: Cannot read properties of null (reading 'type')"
+                "The Codex WebSocket returned null instead of an event object. Retry the request or switch to SSE."
                     .to_string(),
                 Value::String(text.to_string()),
             ));
@@ -3481,8 +3461,9 @@ mod tests {
         assert!(is_retryable_error(429, "ordinary rate limit"));
         assert!(!is_retryable_error(429, "insufficient_quota"));
         assert!(is_retryable_error(503, "anything"));
-        assert!(is_retryable_error(400, "upstream connect error"));
-        assert!(!is_retryable_error(400, "bad request"));
+        for status in [400, 401, 403, 404, 422] {
+            assert!(!is_retryable_error(status, "upstream connect error"));
+        }
         assert!(is_terminal_rate_limit_error("Monthly usage limit reached"));
     }
 

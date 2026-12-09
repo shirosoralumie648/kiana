@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "crates/kiana-json",
-    "crates/kiana-permissions",
+    "crates/kiana-policy",
     "crates/kiana-sandbox",
     "crates/kiana-telemetry",
     "crates/kiana-ai",
@@ -10,31 +10,22 @@ members = [
     "crates/kiana-tui",
     "crates/kiana-codemode",
     "crates/kiana-agent-core",
-    "crates/kiana-chord",
-    "crates/kiana-durable",
-    "crates/kiana-env-client",
     "crates/kiana-env",
     "crates/kiana-core",
     "crates/kiana-session-core",
     "crates/kiana-config",
-    "crates/kiana-theme",
-    "crates/kiana-compaction",
-    "crates/kiana-export",
     "crates/kiana-ext-api",
     "crates/kiana-tools",
     "crates/kiana-resources",
     "crates/kiana-session",
     "crates/kiana-extensions",
-    "crates/kiana-ui-kit",
-    "crates/kiana-builtin-extensions",
     "crates/kiana-interactive",
-    "crates/kiana-rpc-print",
+    "crates/kiana-server",
     "crates/kiana-coding-agent",
     "crates/kiana-evals",
-    "crates/kiana-hooks",
     "crates/kiana-memory",
     "crates/kiana-lsp",
-    "crates/kiana-headless-protocol",
+    "crates/kiana-protocol",
     "crates/kiana-sdk",
     "crates/kiana-host",
     "crates/kiana-desktop-core",
@@ -42,12 +33,12 @@ members = [
 exclude = ["desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-repository = "https://github.com/earendil-works/kiana"
+repository = "https://github.com/shirosoralumie648/kiana"
 
 # ---------------------------------------------------------------------------
 # Exact pins. Every entry below was checked with `cargo info <name>@<version>`
@@ -60,7 +51,7 @@ repository = "https://github.com/earendil-works/kiana"
 [workspace.dependencies]
 # workspace crates ----------------------------------------------------------
 kiana-json = { path = "crates/kiana-json" }
-kiana-permissions = { path = "crates/kiana-permissions" }
+kiana-policy = { path = "crates/kiana-policy" }
 kiana-sandbox = { path = "crates/kiana-sandbox" }
 kiana-telemetry = { path = "crates/kiana-telemetry" }
 kiana-ai = { path = "crates/kiana-ai" }
@@ -68,32 +59,23 @@ kiana-mcp = { path = "crates/kiana-mcp" }
 kiana-tui = { path = "crates/kiana-tui" }
 kiana-codemode = { path = "crates/kiana-codemode" }
 kiana-agent-core = { path = "crates/kiana-agent-core" }
-kiana-chord = { path = "crates/kiana-chord" }
-kiana-durable = { path = "crates/kiana-durable" }
-kiana-env-client = { path = "crates/kiana-env-client" }
 kiana-core = { path = "crates/kiana-core" }
 kiana-session-core = { path = "crates/kiana-session-core" }
 kiana-config = { path = "crates/kiana-config" }
-kiana-theme = { path = "crates/kiana-theme" }
-kiana-compaction = { path = "crates/kiana-compaction" }
-kiana-export = { path = "crates/kiana-export" }
-kiana-ext-api = { path = "crates/kiana-ext-api" }
-kiana-tools = { path = "crates/kiana-tools" }
-kiana-resources = { path = "crates/kiana-resources" }
-kiana-session = { path = "crates/kiana-session" }
-kiana-extensions = { path = "crates/kiana-extensions" }
-kiana-ui-kit = { path = "crates/kiana-ui-kit" }
-kiana-builtin-extensions = { path = "crates/kiana-builtin-extensions" }
+kiana-ext-api = { path = "crates/kiana-ext-api", default-features = false }
+kiana-tools = { path = "crates/kiana-tools", default-features = false }
+kiana-resources = { path = "crates/kiana-resources", default-features = false }
+kiana-session = { path = "crates/kiana-session", default-features = false }
+kiana-extensions = { path = "crates/kiana-extensions", default-features = false, features = ["runtime", "locale-data", "webassembly"] }
 kiana-interactive = { path = "crates/kiana-interactive" }
-kiana-rpc-print = { path = "crates/kiana-rpc-print" }
+kiana-server = { path = "crates/kiana-server", default-features = false }
 kiana-coding-agent = { path = "crates/kiana-coding-agent" }
 kiana-host = { path = "crates/kiana-host" }
 kiana-desktop-core = { path = "crates/kiana-desktop-core" }
 kiana-evals = { path = "crates/kiana-evals" }
-kiana-hooks = { path = "crates/kiana-hooks" }
 kiana-memory = { path = "crates/kiana-memory" }
 kiana-lsp = { path = "crates/kiana-lsp" }
-kiana-headless-protocol = { path = "crates/kiana-headless-protocol" }
+kiana-protocol = { path = "crates/kiana-protocol" }
 kiana-sdk = { path = "crates/kiana-sdk" }
 
 # serialization / JS semantics ----------------------------------------------
@@ -118,6 +100,7 @@ mime = "=0.3.17"
 # crypto / ids / random -----------------------------------------------------
 sha2 = "=0.11.1"
 hmac = "=0.13.0"
+ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
 uuid = { version = "=1.29.0", features = ["v4", "v7"] }
 getrandom = "=0.4.3"
 rand = "=0.9.2"
@@ -133,7 +116,17 @@ regress = "=0.10.4"
 glob = "=0.3.3"
 globset = "=0.4.20"
 ignore = "=0.4.33"
-semver = "=1.0.27"
+semver = "=1.0.28"
+schemars = { version = "=1.2.3", features = ["derive", "preserve_order"] }
+syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
+cedar-policy = "=4.15.0"
+agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
+agent-client-protocol-schema = { version = "=1.22.0", features = ["default", "schemars"] }
+seccompiler = "=0.5.0"
+tree-sitter = "=0.26.13"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-python = "=0.25.0"
 
 # async / runtime -----------------------------------------------------------
 tokio = { version = "=1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
@@ -155,16 +148,16 @@ tempfile = "=3.27.0"
 # proper-lockfile 的目录 mtime 心跳（`fs.utimes`；Windows 上 std 无法直接改目录时间戳）。
 filetime = "=0.2.29"
 dirs = "=6.0.0"
-chrono = "=0.4.42"
+chrono = "=0.4.45"
 chrono-tz = "=0.10.4"
 nix = { version = "=0.30.1", features = ["signal", "process"] }
-# kiana-tui native clipboard/modifier layer (ARCHITECTURE.md §8.17)
+# kiana-core native clipboard/modifier layer and kiana-tui clipboard tests (ARCHITECTURE.md §8.17)
 x11rb = "=0.14.0"
 objc2 = "=0.6.5"
 objc2-foundation = "=0.3.2"
 objc2-app-kit = "=0.3.2"
 socket2 = "=0.6.0"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # http / websocket ----------------------------------------------------------
 # `gzip`/`deflate`/`brotli` 的**内建解压**保留 feature（其它 crate 可能用），`kiana-ai` 自己的客户端
@@ -188,9 +181,7 @@ rusqlite = "=0.41.0"
 
 # images --------------------------------------------------------------------
 image = "=0.25.10"
-# photon-rs 0.3.3 解码用的 image 版本（`PhotonImage::new_from_byteslice` 内部
-# `image::load_from_memory(...).unwrap()`）。`kiana-durable` 直接依赖同一版本做可失败解码，
-# 失败时返回 `None`（等价 TS 的 `catch`），且不会向 stderr 打印 panic。
+# photon-rs 0.3.3 解码用的 image 版本。
 image024 = { package = "image", version = "=0.24.9", default-features = false }
 # image 0.24（photon-rs）的 JPEG 解码器。TS 的 photon wasm 用 0.3.1 的**平台无关**路径构建
 # （wasm32 没有 x86 SSE2 的 IDCT/YCbCr 快速路径）；0.3.2 或原生 SIMD 路径会改变解码像素。
@@ -241,10 +232,8 @@ strip = true
 [profile.dev.package.wasmtime]
 opt-level = 3
 
-# 集成测试会链接 ~500 个测试二进制（kiana-ai 213 个 test target + kiana-durable 94 个 + 40 个
-# examples，且 kiana-durable/kiana-codemode 链入 wasmtime）。默认 dev debuginfo 下每个二进制
-# ~0.5 GB，完整 `cargo test --workspace` 需要 >100 GB 磁盘（2026-10-30 的 M1 验证中曾把
-# 磁盘占满）。测试不需要 DWARF；保留 debug assertions，只丢弃调试信息。
+# 工作区测试会链接大量测试二进制，默认 dev debuginfo 会显著增加磁盘用量。
+# 测试保留 debug assertions，丢弃调试信息。
 [profile.test]
 debug = 0
 strip = "debuginfo"

@@ -36,7 +36,7 @@ fn reads_the_four_declared_resource_fields_in_ts_order() {
         }
     );
     assert_eq!(
-        serde_json::to_string(&manifest).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&manifest).expect("serialize")),
         r#"{"extensions":["e"],"skills":["s"],"prompts":["p"],"themes":["t"]}"#
     );
 }
@@ -54,7 +54,7 @@ fn an_empty_array_is_declared_but_invalid_entries_are_omitted() {
         }
     );
     assert_eq!(
-        serde_json::to_string(&manifest).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&manifest).expect("serialize")),
         r#"{"extensions":[]}"#
     );
 }

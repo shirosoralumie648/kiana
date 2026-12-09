@@ -1,50 +1,4 @@
-//! `interactive-mode.ts` 的 `/settings`（§2.50.9）。
-//!
-//! `showSettingsSelector`：构造 `SettingsConfig` / `SettingsCallbacks` 并挂载
-//! [`SettingsSelectorComponent`]。
-//!
-//! # 为什么需要这个文件
-//!
-//! `/settings` 面板的组件（`components/settings_selector.rs`）不持有任何存储：它只展示一份
-//! 只读的 [`SettingsConfig`] 快照，用户每次改动都通过 [`SettingsCallbacks`] 里的回调交回
-//! 本文件。于是“设置项 → 真正的副作用”的映射全部集中在这里：写 settings 管理器的全局
-//! 配置、改会话运行时状态、刷新已渲染的组件、切换 TUI 模式等。
-//!
-//! # 一次打开的流程
-//!
-//! 1. 读当前状态组装 [`SettingsConfig`]：会话（自动压缩、当前模型、steering / follow-up
-//!    队列模式）、settings 管理器（各类偏好）、主题控制器（当前主题设置与终端明暗）；
-//! 2. 取 `Weak`（`InteractiveMode::downgrade`）后调用 `show_selector`；
-//! 3. 闭包里为每个设置项创建捕获 `Weak` 的回调并装入 [`SettingsCallbacks`]，再构造
-//!    [`SettingsSelectorComponent`]；
-//! 4. 焦点指向选择器内部的设置列表（`SelectorFocus::Address`），与 TS 的
-//!    `focus: selector.getSettingsList()` 一致：列表才是滚动/键位处理的主体，
-//!    面板自身只负责上下边框与鼠标坐标偏移。
-//!
-//! # 回调约定
-//!
-//! * 回调由选择器在它自己的 `handle_input` / `handle_mouse` 调用栈里同步触发（见
-//!   `components/settings_selector.rs` 的模块文档）。因此回调不能假设“当前没有借用”；
-//!   捕获的都是 `Weak`，模式已释放时升级失败即静默返回，不会写入已销毁的状态。
-//! * 大多数回调经 `mode!` 宏同步执行：写 settings / 会话状态、遍历已挂载组件、显示状态行。
-//! * 会替换渲染器或直接操作 `InteractiveTuiReference` 的回调走 `run_mode_callback`：主题
-//!   应用与预览、硬件光标、clear-on-shrink、TUI 模式切换、全屏复制与滚轮行数。它检测到
-//!   渲染器已被借用时把动作延后一个本地任务，避免在输入分发/渲染期间重入。
-//! * 少数只写设置的简单回调（如 collapse changelog、telemetry、quiet startup）直接
-//!   `weak.upgrade()` 后调用 setter，不经过 `mode!` 宏，也不刷新当前 UI：这些值由各自的
-//!   读取方在下次使用时重新读取（例如 changelog 渲染、启动横幅、`kiana-config::defaults`
-//!   的 telemetry 兜底）。
-//! * 失败不试图“修复”状态：例如切换 TUI 模式被拒（存在活动 overlay）时，回调把选择器
-//!   显示的值改回当前真实模式并提示用户，设置本身不写入。
-//!
-//! # 注意事项
-//!
-//! * [`SettingsConfig`] 只在打开面板时组装一次；面板打开期间的其它改动不会反映到列表上，
-//!   `warnings` 与 `model_thinking_levels` 由组件内部另存可变副本供子菜单显示。
-//! * 多数设置写入走“写全局配置 + 保存”；`set_show_images` / `set_image_width_cells` 等
-//!   返回 `Result`；可恢复的设置错误会显示给用户，并重建面板以恢复实际值。
-//! * `output_pad` 从 settings 的 `i64` 收窄成 `u8`，转换失败按 0；
-//!   `http_idle_timeout_ms` 读取失败时退回 `DEFAULT_HTTP_IDLE_TIMEOUT_MS`。
+//! Connect cockpit settings to live session state and the settings manager.
 
 use std::cell::RefCell;
 use std::fmt::Display;
@@ -55,20 +9,19 @@ use kiana_config::settings::{
     CacheWarmingMode, FullscreenScrollbar, SteeringMode, WarningSettings,
     effective_default_thinking_level,
 };
-use kiana_theme::SYSTEM_THEME_NAME;
+use kiana_tui::theme::SYSTEM_THEME_NAME;
 use kiana_tui::tui::Component;
 
+use crate::cockpit::settings::{
+    ModelThinkingLevelChangeCallback, ModelThinkingRemoveCallback, SettingsCallbacks,
+    SettingsConfig, SettingsPane, TextCallback, setting_value_label, ui_locale_display_name,
+};
 use crate::components::assistant_message::AssistantMessageComponent;
 use crate::components::bash_execution::BashExecutionComponent;
 use crate::components::branch_summary_message::BranchSummaryMessageComponent;
 use crate::components::compaction_summary_message::CompactionSummaryMessageComponent;
 use crate::components::custom_entry::CustomEntryComponent;
 use crate::components::custom_message::CustomMessageComponent;
-use crate::components::settings_selector::{
-    ModelThinkingLevelChangeCallback, ModelThinkingRemoveCallback, SettingsCallbacks,
-    SettingsConfig, SettingsSelectorComponent, TextCallback, setting_value_label,
-    ui_locale_display_name,
-};
 use crate::components::skill_invocation_message::SkillInvocationMessageComponent;
 use crate::components::tool_execution::ToolExecutionComponent;
 use crate::components::user_message::UserMessageComponent;
@@ -179,7 +132,7 @@ fn report_settings_write_error(
     tokio::task::spawn_local(async move {
         tokio::task::yield_now().await;
         if let Some(inner) = weak.upgrade() {
-            InteractiveMode { inner }.show_settings_selector_at(Some(setting_id));
+            InteractiveMode { inner }.show_cockpit_settings_at(Some(setting_id));
         }
     });
 }
@@ -308,55 +261,12 @@ fn set_output_pad(any: &mut dyn std::any::Any, padding: usize) {
 }
 
 impl InteractiveMode {
-    /// `showSettingsSelector()`。
-    ///
-    /// 组装一份配置快照，挂载 `/settings` 面板，并把每个设置项的回调绑定到
-    /// [`InteractiveMode`] 的相应方法上。
-    ///
-    /// # 输入与默认值
-    ///
-    /// - `default_model`：`provider/modelId` 仅在两者都存在且非空时拼接，否则用字面量
-    ///   `"not set"`（组件按字符串与 `available_default_models` 比较，见
-    ///   `components/settings_selector.rs` 的注意事项）。
-    /// - `http_idle_timeout_ms`：settings 读取失败（值非法）时退回
-    ///   [`kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS`]，面板仍可打开。
-    /// - `current_theme`：优先主题控制器的 `get_theme_selection()`（可能是 `light/dark`
-    ///   形式的自动设置，不一定是单个主题名），没有控制器时用 `SYSTEM_THEME_NAME`；
-    ///   `terminal_theme` 有控制器时经 `get_terminal_theme()` 读取（它读的是全局推导值），
-    ///   没有控制器时直接调用 `kiana_theme::get_terminal_theme()`。
-    /// - `thinking_level`：从当前 settings 和模型能力解析全局默认档位；
-    ///   `available_thinking_levels` 固定取 `THINKING_LEVEL_OPTIONS`（全部 7 项）以对齐
-    ///   TS 的 `config.availableThinkingLevels`；组件目前不读取该字段（见
-    ///   `components/settings_selector.rs` 字段说明），真正决定子菜单可选项的是每个模型
-    ///   自身的 `get_supported_thinking_levels`。
-    ///   `output_pad` 从 `i64` 收窄为 `u8`，失败按 0。
-    /// - `tui_mode` 取自渲染器当前模式（`ui.mode()`），而不是设置文件：用户可能刚切换过。
-    ///
-    /// # 回调集合
-    ///
-    /// 每个回调都只捕获 `Weak`（个别包装成 `Rc<dyn Fn>`），并在模式仍存活时：
-    ///
-    /// - 写 settings 管理器（多数即写全局配置并保存）；
-    /// - 按需同步运行时状态：会话的自动压缩/steering/follow-up/传输/缓存预热/思考等级、
-    ///   footer 与编辑器边框色、聊天容器内已挂载组件的显示参数、`InteractiveTuiReference`
-    ///   的硬件光标/clear-on-shrink/复制选中/滚轮行数；
-    /// - 部分回调附带状态行提示（HTTP idle timeout、Cache warming、TUI mode）。
-    ///
-    /// 主题相关回调走 `apply_theme_setting` / `preview_theme`；TUI 模式
-    /// 切换失败时不写设置，而是把选择器上的值改回真实模式并提示
-    /// `Close active overlays before changing TUI mode`。
-    ///
-    /// # 副作用与生命周期
-    ///
-    /// - `on_cancel` 只关闭选择器（`done.finish()`）并请求重绘，不写任何设置。
-    /// - `on_tui_mode_change` 通过弱引用在失败分支里回改列表显示值。
-    /// - 选择器创建后焦点由 `SelectorFocus::Address` 指向内部设置列表；地址在挂载前用
-    ///   `component_address` 取得。
-    pub(crate) fn show_settings_selector(&mut self) {
-        self.show_settings_selector_at(None);
+    /// Open the settings page from the command palette or composer.
+    pub(crate) fn show_cockpit_settings(&mut self) {
+        self.show_cockpit_settings_at(None);
     }
 
-    fn show_settings_selector_at(&mut self, selected_item: Option<&str>) {
+    fn show_cockpit_settings_at(&mut self, selected_item: Option<&str>) {
         let session = self.session();
         let settings_manager = self.settings_manager();
         let default_provider = settings_manager.get_default_provider();
@@ -383,7 +293,7 @@ impl InteractiveMode {
             .theme_controller
             .as_ref()
             .map(|controller| controller.get_terminal_theme())
-            .unwrap_or_else(kiana_theme::get_terminal_theme);
+            .unwrap_or_else(kiana_tui::theme::get_terminal_theme);
         let ui_mode = self.inner.borrow().ui.mode();
         let hide_thinking_block = self.inner.borrow().hide_thinking_block;
         let current_model = session.model();
@@ -414,12 +324,11 @@ impl InteractiveMode {
             external_editor_command: settings_manager.get_external_editor_command(),
             cache_warming_mode: settings_manager.get_cache_warming_mode(),
             thinking_level,
-            available_thinking_levels: kiana_config::defaults::THINKING_LEVEL_OPTIONS.to_vec(),
             model_thinking_levels: settings_manager.get_all_model_thinking_levels(),
             current_theme,
             ui_locale: settings_manager.get_ui_locale(),
             terminal_theme,
-            available_themes: kiana_theme::get_available_themes(),
+            available_themes: kiana_tui::theme::get_available_themes(),
             hide_thinking_block,
             mermaid_rendering_mode: settings_manager.get_mermaid_rendering_mode(),
             show_cache_miss_notices: settings_manager.get_show_cache_miss_notices(),
@@ -451,9 +360,7 @@ impl InteractiveMode {
 
         let weak = self.downgrade();
         self.show_selector(move |mode, done| {
-            let selector_slot = Rc::new(RefCell::new(
-                Weak::<RefCell<SettingsSelectorComponent>>::new(),
-            ));
+            let selector_slot = Rc::new(RefCell::new(Weak::<RefCell<SettingsPane>>::new()));
 
             // 每个回调都通过弱引用取回当前模式；不在回调里建新任务（TS 全部同步）。
             //
@@ -740,7 +647,7 @@ impl InteractiveMode {
                         .zip(token.as_ref())
                         .is_some_and(|(active, token)| Rc::ptr_eq(active, token));
                     if still_active {
-                        mode.show_settings_selector_at(Some("ui-locale"));
+                        mode.show_cockpit_settings_at(Some("ui-locale"));
                     }
                     mode.show_status(&message);
                 });
@@ -999,7 +906,7 @@ impl InteractiveMode {
                         mode.show_status(&translator.t("settings.tui.overlay", &[]));
                         return;
                     }
-                    mode.settings_manager().set_tui_mode(mode_value);
+                    mode.persist_cockpit_screen_config(tui_mode);
                     // 与 `applyRuntimeSettings` 一致：清掉上一模式残留的状态行/指示器；
                     // 有活动状态指示器时跳过，避免拆掉正在渲染的指示器。
                     if mode.inner.borrow().active_status_indicator.is_none() {
@@ -1121,8 +1028,7 @@ impl InteractiveMode {
                 on_cancel,
             };
             let translator = mode.inner.borrow().render_core_host.translator();
-            let mut selector =
-                SettingsSelectorComponent::with_translator(config, callbacks, translator);
+            let mut selector = SettingsPane::new(config, callbacks, translator);
             if let Some(id) = selected_item {
                 selector.get_settings_list().select_item(id);
             }
@@ -1152,16 +1058,16 @@ impl InteractiveMode {
     /// 主题应用会触发重绘。控制器缺失时（例如未初始化）静默返回，设置本身已由调用方写入。
     ///
     /// 返回的 future 被立即丢弃：它只用于等待终端颜色查询完成，而“发起查询”这一步在同步
-    /// 部分已经执行（`kiana-theme` 的 `apply_from_settings` 文档明确丢弃 future 不会丢结果，
+    /// 部分已经执行（`kiana-tui::theme` 的 `apply_from_settings` 文档明确丢弃 future 不会丢结果，
     /// 未就绪的查询仍留在控制器队列里）。
     pub(super) fn apply_theme_setting(&mut self, theme_setting: &str) {
         let controller = self.inner.borrow_mut().theme_controller.take();
         let Some(mut controller) = controller else {
             return;
         };
-        let renderer = Rc::clone(&self.inner.borrow().renderer);
+        let ui = self.inner.borrow().ui.clone();
         {
-            let mut host = super::super::RendererThemeHost { renderer };
+            let mut host = super::super::RendererThemeHost::new(ui);
             let future = controller.set_theme_setting(&mut host, theme_setting);
             drop(future);
         }
@@ -1174,26 +1080,23 @@ impl InteractiveMode {
     /// 不写设置：它只切换全局主题并请求重绘，控制器的 `current_theme_setting` /
     /// `active_theme_name` 都不更新（`theme_controller.rs` 的 `preview` 文档）。组件在
     /// 光标移动时调用它，取消子菜单时用原始设置再调一次以恢复画面（见
-    /// `components/settings_selector.rs` 的 ThemeSubmenu 说明）。
+    /// cockpit 的 ThemeSubmenu）。
     fn preview_theme(&mut self, theme_name: &str) {
         let controller = self.inner.borrow_mut().theme_controller.take();
         let Some(mut controller) = controller else {
             return;
         };
-        let renderer = Rc::clone(&self.inner.borrow().renderer);
+        let ui = self.inner.borrow().ui.clone();
         {
-            let mut host = super::super::RendererThemeHost { renderer };
+            let mut host = super::super::RendererThemeHost::new(ui);
             controller.preview(&mut host, theme_name);
         }
         self.inner.borrow_mut().theme_controller = Some(controller);
     }
 
-    /// `showSettingsSelector()` 的测试接缝。
-    ///
-    /// 生产上是 `pub(crate)` 的 `show_settings_selector`；测试需要从集成测试（独立 crate）
-    /// 直接打开面板，因此暴露为 `pub` + `#[doc(hidden)]`，只做转发。
+    /// Open the settings page from integration tests.
     #[doc(hidden)]
-    pub fn test_show_settings_selector(&mut self) {
-        self.show_settings_selector();
+    pub fn test_show_cockpit_settings(&mut self) {
+        self.show_cockpit_settings();
     }
 }

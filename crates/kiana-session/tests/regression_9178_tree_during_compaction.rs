@@ -5,12 +5,12 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     ExtensionEvent, ExtensionEventKind, ExtensionEventResult, SessionBeforeCompactResult,
     SessionEvent,
 };
 use kiana_session::agent_session::NavigateTreeOptions;
+use kiana_session_core::compaction::CompactionResult;
 use kiana_session_core::session_manager::SessionEntry;
 use tokio::sync::Notify;
 

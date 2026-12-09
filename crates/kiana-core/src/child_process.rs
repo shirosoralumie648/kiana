@@ -75,7 +75,7 @@
 //! ## 主要调用方
 //!
 //! - 异步 `spawn_process`：`kiana-tools` 的 bash/find/grep、`kiana-resources` 的
-//!   `package/exec` 与 `footer_data_provider`、`kiana-rpc-print` 的客户端，以及
+//!   `package/exec` 与 `footer_data_provider`、`kiana-server` 的客户端，以及
 //!   `kiana-extensions` 的 JS 宿主（`loader/js_host.rs`）。
 //! - 同步 `spawn_process_sync` / `spawn_process_sync_bytes`：本 crate 的 `shell.rs`、
 //!   `paths.rs`、`config.rs`；`kiana-resources` 的 `bug_report` / `footer_data_provider` /

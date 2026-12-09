@@ -177,6 +177,25 @@ pub struct Event {
     pub attributes: Vec<KeyValue>,
 }
 
+/// `Span.Link`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Link {
+    /// 被链接的 trace id（32 hex）。
+    pub trace_id: String,
+    /// 被链接的 span id（16 hex）。
+    pub span_id: String,
+    /// 被链接的 tracestate。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_state: Option<String>,
+    /// 链接属性。
+    #[serde(default)]
+    pub attributes: Vec<KeyValue>,
+    /// W3C trace flags 和远程上下文标志。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u32>,
+}
+
 /// `Span`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,9 +224,15 @@ pub struct Span {
     /// 事件。
     #[serde(default)]
     pub events: Vec<Event>,
+    /// 链接。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     /// 状态。
     #[serde(default)]
     pub status: Status,
+    /// W3C trace flags 和父级远程上下文标志。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u32>,
 }
 
 /// `ScopeSpans`。
@@ -423,6 +448,12 @@ pub struct HistogramDataPoint {
     /// 每桶计数（uint64 字符串）。
     #[serde(default)]
     pub bucket_counts: Vec<String>,
+    /// 最小观测值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    /// 最大观测值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
 }
 
 /// `Gauge`。
@@ -604,7 +635,9 @@ mod tests {
             end_time_unix_nano: "2".into(),
             attributes: Vec::new(),
             events: Vec::new(),
+            links: Vec::new(),
             status: Status::default(),
+            flags: None,
         };
         let value = serde_json::to_value(&span).unwrap();
         assert!(!value.as_object().unwrap().contains_key("traceState"));

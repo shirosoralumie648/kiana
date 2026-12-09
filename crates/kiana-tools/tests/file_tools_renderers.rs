@@ -6,6 +6,8 @@
 //! 组件复用差异：TS 用 `lastComponent` 原地 `setText`，Rust 渲染器每帧返回新组件；
 //! 这里通过 `lastComponent` 传入上一帧组件来覆盖 write 的高亮缓存与 edit 的状态回放。
 
+#![cfg(feature = "tui")]
+
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once, PoisonError};
@@ -17,12 +19,12 @@ use kiana_core::ansi::strip_ansi;
 use kiana_ext_api::tool_types::{
     RenderState, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
-use kiana_theme::theme::Theme;
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tools::renderers::edit::{EditPreview, EditRenderState, edit_renderers};
 use kiana_tools::renderers::ls::ls_renderers;
 use kiana_tools::renderers::read::read_renderers;
 use kiana_tools::renderers::write::{WriteCallRenderComponent, write_renderers};
+use kiana_tui::theme::theme::Theme;
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::Component;
 use serde_json::json;
 use tempfile::TempDir;
@@ -30,14 +32,14 @@ use tempfile::TempDir;
 const WIDTH: usize = 300;
 
 fn theme() -> Arc<Theme> {
-    kiana_theme::theme::get_theme_by_name("dark").expect("bundled dark theme")
+    kiana_tui::theme::theme::get_theme_by_name("dark").expect("bundled dark theme")
 }
 
 /// 初始化全局主题与键位表（`keyHint("app.tools.expand")` 需要）。
 fn setup() -> Arc<Theme> {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        kiana_theme::theme::set_theme_instance(theme());
+        kiana_tui::theme::theme::set_theme_instance(theme());
         let manager = kiana_tui::keybindings::KeybindingsManager::new(
             kiana_config::keybindings::keybindings().clone(),
             Default::default(),
@@ -49,7 +51,7 @@ fn setup() -> Arc<Theme> {
 
 /// `keyText("app.tools.expand")`（当前平台）。
 fn expand_key() -> String {
-    kiana_ui_kit::keybinding_hints::key_text("app.tools.expand")
+    kiana_tui::ui_kit::keybinding_hints::key_text("app.tools.expand")
 }
 
 fn expand_hint() -> String {
@@ -811,8 +813,32 @@ fn edit_args(path: &Path) -> JsonValue {
 /// TS 的 `getEditHeaderBg(..., theme)` 用**传入**的 theme；Rust 曾误用进程级全局主题。
 #[test]
 fn edit_call_header_background_comes_from_the_theme_argument() {
+    const COLOR_FIXTURE: &str = "KIANA_TEST_EDIT_HEADER_COLOR_FIXTURE";
+    if std::env::var_os(COLOR_FIXTURE).is_none() {
+        // Set terminal capabilities only in the child so this test also runs
+        // under NO_COLOR or TERM=dumb without affecting concurrent tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "edit_call_header_background_comes_from_the_theme_argument",
+            ])
+            .env(COLOR_FIXTURE, "1")
+            .env_remove("NO_COLOR")
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let installed = setup();
-    let light = kiana_theme::theme::get_theme_by_name("light").expect("bundled light theme");
+    let light = kiana_tui::theme::theme::get_theme_by_name("light").expect("bundled light theme");
     let dark_pending = bg_prefix(&installed, ThemeBg::ToolPendingBg);
     let light_pending = bg_prefix(&light, ThemeBg::ToolPendingBg);
     assert_ne!(

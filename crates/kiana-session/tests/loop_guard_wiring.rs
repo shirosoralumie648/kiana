@@ -134,8 +134,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         .await
         .expect("create session");
 
-        // `Agent::execute_run` 会把 `LoopDetected` 合成为一条 assistant 失败消息（run
-        // 可能同步返回 Ok），因此错误断言读 transcript，而不是只看 `prompt` 的返回值。
+        // A hard stop completes the turn and annotates the original assistant response.
         created
             .session
             .prompt("repeat".to_string(), PromptOptions::default())
@@ -149,25 +148,19 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
             .expect("loop guard should hard-stop at the fifth identical call");
         assert_eq!(stopped.kind, LoopDetectorKind::ConsecutiveToolCalls);
         assert_eq!(stopped.count, 5);
-        let error_message =
-            created
-                .session
-                .messages()
-                .into_iter()
-                .find_map(|message| match message {
-                    kiana_agent_core::types::AgentMessage::Standard(
-                        kiana_ai::types::Message::Assistant(assistant),
-                    ) if assistant.stop_reason == kiana_ai::types::StopReason::Error => {
-                        assistant.error_message
-                    }
-                    _ => None,
-                });
-        assert!(
-            error_message
-                .as_deref()
-                .is_some_and(|message| message.to_lowercase().contains("loop detected")),
-            "the hard stop should surface as an assistant error: {error_message:?}"
-        );
+        let messages = created.session.messages();
+        let assistant = messages
+            .iter()
+            .rev()
+            .find_map(|message| message.as_assistant())
+            .expect("hard-stop assistant response");
+        assert_eq!(assistant.stop_reason, kiana_ai::types::StopReason::ToolUse);
+        assert_eq!(assistant.raw_stop_reason.as_deref(), Some("loopDetected"));
+        let stop_message = assistant
+            .error_message
+            .as_deref()
+            .expect("loop stop message");
+        let skipped_message = format!("Tool call was not executed. {stop_message}");
         let requests = admin.requests("loop").expect("request records");
         assert!(
             requests
@@ -200,9 +193,7 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
                     let id = message["toolCallId"].as_str().expect("tool result id");
                     assert!(pending.remove(id), "unexpected tool result: {id}");
                     if message["isError"] == true
-                        && message["content"][0]["text"]
-                            .as_str()
-                            .is_some_and(|text| text.contains("loop detected"))
+                        && message["content"][0]["text"] == skipped_message
                     {
                         skipped += 1;
                     }

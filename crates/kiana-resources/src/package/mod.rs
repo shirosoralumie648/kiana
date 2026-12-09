@@ -1,75 +1,15 @@
-//! `core/package-manager.ts`（2791 行）：`DefaultPackageManager` / `PackageManager` trait / 公开类型。
+//! Package management for configured and explicit npm, Git and local resource sources.
 //!
-//! TS: `packages/coding-agent/src/core/package-manager.ts`。
-//!
-//! 模块划分与 `ARCHITECTURE.md` §5 一致：
-//! - `types`：公开类型与 `PathMetadata` 再导出；
-//! - `parse`：`parseSource` / npm spec / identity / dedupe；
-//! - `discover`：目录发现与 ignore 规则；
-//! - `patterns`：模式过滤（`MiniMatch`）与 glob 展开；
-//! - `resolve`：资源累积器与 `resolve` 主流程的辅助函数；
-//! - `paths`：安装根、临时目录、`resolveManagedPath` 与 `node:path` 词法工具；
-//! - `npm` / `git`：安装、卸载、更新与命令构造；
-//! - `settings_io`：settings 里的源增删与规范化；
-//! - `exec` / `concurrency`：子进程与并发。
-//!
-//! 公开 API 见 [`PackageManager`]；`DefaultPackageManager` 另外公开
-//! [`DefaultPackageManager::check_for_available_updates`]（放在具体类型上，接口保持最小）。
-//!
-//! # 这个文件负责什么
-//! 它是包管理子系统的公开门面与编排层：定义 [`PackageManager`] 接口、[`DefaultPackageManager`]
-//! 实现、公开错误 [`PackageManagerError`] 与构造选项 [`PackageManagerOptions`]，并按固定
-//! 顺序串起 `resolve` / `install` / `remove` / `update` 等流程。源码字符串解析、目录发现、
-//! 模式过滤、路径布局、npm/git 子进程分别在同目录的 `parse`、`discover`、`patterns`、
-//! `paths`、`npm`、`git` 等子模块中；本文件只负责编排、作用域判定、错误汇总与进度事件。
-//!
-//! # 被谁调用
-//! - `crate::loader` 的 `DefaultResourceLoader` 在 reload 时调用 `resolve(None)` 取四类
-//!   资源路径，并把结果里的 `install_failures` 转成启动警告；CLI 的 `-e` 额外扩展源走
-//!   `resolve_extension_sources(..., temporary: true)`。
-//! - `kiana-coding-agent` 的 package 子命令调用 `install_and_persist` /
-//!   `remove_and_persist` / `list_configured_packages` / `update`；`kiana-interactive` 的
-//!   交互式模式（`interactive_mode.rs`）调用 `check_for_available_updates`。这些调用方
-//!   只使用 trait 或 `DefaultPackageManager` 的公开方法。
-//!
-//! # `resolve` 的执行顺序（顺序决定优先级）
-//! `resolve_inner` 固定按以下阶段向同一个累积器写入：
-//! 1. 读取 settings 快照；按 project 在前、user 在后收集 packages，再按 identity 去重；
-//! 2. 解析包源（缺失时尝试安装，成功或已存在则收集包内资源）；单个包的安装失败被记录
-//!    为 `PackageInstallFailure`，不会中止整个解析（`spec/ca-resources.md` §0.4 第 7 条）；
-//! 3. 处理 settings 顶层的 extensions/skills/prompts/themes 字符串列表，每类仍是
-//!    project 先、user 后；
-//! 4. 自动发现 agent 目录、项目 `.kiana` 与 `.agents/skills` 下的资源；
-//! 5. 最后追加上内置扩展（`builtin:<name>`），其启用状态由 settings 的覆盖模式决定。
-//! 累积器对同一路径“首次写入胜出”，因此这个阶段顺序就是资源优先级；最终列表顺序另由
-//! `resourcePrecedenceRank` 的稳定升序排序与 `canonicalizePath` 去重决定（见
-//! `resolve` 子模块与 `spec/ca-resources.md` §0.4 第 1、2 条）。
-//!
-//! # 作用域、信任与错误
-//! 公开类型 `InstallScope` 只有 `user` / `project`；`resolve_extension_sources` 通过
-//! `ResolveExtensionSourcesOptions::temporary` 在内部使用 `temporary` 作用域。任何
-//! `project` 作用域的包存储访问都要先通过 trust 检查，未受信时返回
-//! `Project is not trusted; refusing to access project package storage`。
-//! [`PackageManager::get_installed_path`] 与 [`PackageManager::list_configured_packages`]
-//! 受冻结签名限制，会把这类错误折叠成 `None` / 跳过条目；需要区分错误时使用
-//! [`DefaultPackageManager::try_get_installed_path`]。
-//!
-//! # 离线与进度
-//! `KIANA_OFFLINE=1|true|yes`（大小写不敏感）时，解析不会安装缺失包，也不会刷新临时
-//! git 源；`check_for_available_updates` 直接返回空列表，`update` 的末端更新阶段
-//! （`update_configured_sources`）不做任何网络或安装动作。进度事件只由 `with_progress`
-//! 在安装、卸载、npm 批量更新、git 更新与临时 git 刷新时发出；`resolve` 安装缺失包时
-//! 不发进度。
-//!
-//! # 推荐阅读顺序
-//! 先看 [`types`] 的公开结果类型与 [`parse`] 的源解析，再看 [`paths`] 的作用域目录布局和
-//! [`resolve`] 的累积器/收集逻辑，最后回到本文件的 `resolve_inner` 与
-//! `update_configured_sources` 理解编排；`npm` / `git` 只在需要核对子进程参数时阅读。
+//! [`PackageManager`] defines the public interface. [`DefaultPackageManager`] resolves settings,
+//! checks project trust and dispatches installs, updates and removals to the appropriate backend.
+//! Automatic discovery follows configured project and user packages. Built-ins are appended last;
+//! [`resolve`] ranks the resource entries and deduplicates canonical paths.
 
 pub mod concurrency;
 pub mod discover;
 pub mod exec;
 pub mod git;
+mod integrity;
 pub mod npm;
 pub mod parse;
 pub mod paths;
@@ -81,6 +21,7 @@ pub mod types;
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kiana_config::settings::SettingsManager;
@@ -111,13 +52,15 @@ pub(crate) const UPDATE_CHECK_CONCURRENCY: usize = 4;
 /// （fetch/checkout，路径不存在时改为安装）。任务按候选顺序启动，但完成顺序不保证。
 pub(crate) const GIT_UPDATE_CONCURRENCY: usize = 4;
 
-/// 读取进程环境变量 `KIANA_OFFLINE`（TS: `isOfflineModeEnabled()`）。
+/// 检查嵌入式离线开关或进程环境变量 `KIANA_OFFLINE`（TS: `isOfflineModeEnabled()`）。
 ///
 /// 规则：未设置、空串或非 Unicode 值 → `false`；`"1"` 精确匹配，或 `"true"` / `"yes"`
 /// 大小写不敏感匹配 → `true`；其它值（包括 `"0"`、`"false"`、`"2"`）→ `false`。不做
-/// trim，因此 `"TRUE "` 也是 `false`。每次调用都重新读环境变量，没有缓存；环境变量是
-/// 进程级状态，测试里修改它会影响并发运行的其它测试（本文件测试已用 `unsafe` 说明）。
+/// trim，因此 `"TRUE "` 也是 `false`。每次调用都重新读环境变量。
 pub fn is_offline_mode_enabled() -> bool {
+    if kiana_core::config::offline_override_enabled() {
+        return true;
+    }
     let value = std::env::var("KIANA_OFFLINE").unwrap_or_default();
     if value.is_empty() {
         return false;
@@ -371,6 +314,9 @@ pub struct DefaultPackageManager {
     builtin_extensions: Vec<String>,
     global_npm_root: Arc<Mutex<paths::NpmRootCache>>,
     progress_callback: Arc<Mutex<Option<ProgressCallback>>>,
+    allow_lifecycle_scripts: bool,
+    command_timeout: Option<Duration>,
+    verify_integrity: bool,
 }
 
 impl fmt::Debug for DefaultPackageManager {
@@ -410,7 +356,28 @@ impl DefaultPackageManager {
             builtin_extensions: options.builtin_extensions,
             global_npm_root: Arc::new(Mutex::new(paths::NpmRootCache::default())),
             progress_callback: Arc::new(Mutex::new(None)),
+            allow_lifecycle_scripts: false,
+            command_timeout: None,
+            verify_integrity: false,
         }
+    }
+
+    /// Permit package lifecycle scripts for explicitly trusted installations.
+    pub fn with_lifecycle_scripts(mut self, allow_lifecycle_scripts: bool) -> Self {
+        self.allow_lifecycle_scripts = allow_lifecycle_scripts;
+        self
+    }
+
+    /// Override the time limit for each package subprocess.
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = Some(timeout);
+        self
+    }
+
+    /// Record managed package integrity after installs and updates and verify recorded packages before use.
+    pub fn with_integrity_verification(mut self, enabled: bool) -> Self {
+        self.verify_integrity = enabled;
+        self
     }
 
     /// 项目目录（已解析的绝对路径）。
@@ -438,15 +405,17 @@ impl DefaultPackageManager {
         source: &str,
         scope: InstallScope,
     ) -> Result<Option<String>, PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         let scope = scope.as_source_scope();
         match parsed {
             parse::ParsedSource::Npm(npm) => {
                 let path = self.get_npm_install_path(&npm, scope)?;
+                self.verify_recorded_package(&path)?;
                 Ok(paths::path_exists(&path).then_some(path))
             }
             parse::ParsedSource::Git(git) => {
                 let path = self.get_git_install_path(&git, scope)?;
+                self.verify_recorded_package(&path)?;
                 Ok(paths::path_exists(&path).then_some(path))
             }
             parse::ParsedSource::Local(local) => {
@@ -763,7 +732,7 @@ impl DefaultPackageManager {
         entry: &parse::ConfiguredEntry,
     ) -> Result<Option<PackageUpdate>, PackageManagerError> {
         let source = parse::get_package_source_string(&entry.pkg)?.to_string();
-        let parsed = self.parse_source(&source);
+        let parsed = self.parse_source(&source)?;
         if let parse::ParsedSource::Local(_) = parsed {
             return Ok(None);
         }
@@ -1011,7 +980,7 @@ impl DefaultPackageManager {
         let mut git_candidates: Vec<GitUpdateTarget> = Vec::new();
         for entry in sources {
             // 固定的 npm 版本不动；固定的 git ref 是配置的 checkout 目标，需要参与 reconcile。
-            match self.parse_source(&entry.source) {
+            match self.parse_source(&entry.source)? {
                 parse::ParsedSource::Npm(npm) => {
                     if !npm.pinned {
                         npm_candidates.push(NpmUpdateTarget {
@@ -1127,7 +1096,7 @@ impl PackageManager for DefaultPackageManager {
         source: &str,
         options: InstallOptions,
     ) -> Result<(), PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         let scope = if options.local {
             SourceScope::Project
         } else {
@@ -1170,7 +1139,7 @@ impl PackageManager for DefaultPackageManager {
         source: &str,
         options: InstallOptions,
     ) -> Result<(), PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         let scope = if options.local {
             SourceScope::Project
         } else {
@@ -1328,30 +1297,4 @@ impl PackageManager for DefaultPackageManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offline_flag_parsing_matches_ts() {
-        // 该测试会改动进程环境；`KIANA_OFFLINE` 是测试期唯一安全共享的变量。
-        unsafe {
-            std::env::remove_var("KIANA_OFFLINE");
-        }
-        assert!(!is_offline_mode_enabled());
-        for value in ["1", "true", "TRUE", "yes", "Yes"] {
-            unsafe {
-                std::env::set_var("KIANA_OFFLINE", value);
-            }
-            assert!(is_offline_mode_enabled(), "value {value}");
-        }
-        for value in ["0", "false", "no", "2", ""] {
-            unsafe {
-                std::env::set_var("KIANA_OFFLINE", value);
-            }
-            assert!(!is_offline_mode_enabled(), "value {value}");
-        }
-        unsafe {
-            std::env::remove_var("KIANA_OFFLINE");
-        }
-    }
-}
+mod tests;

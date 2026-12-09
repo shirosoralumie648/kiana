@@ -21,14 +21,24 @@
 //! `isolation != Shared` 且工作区创建失败时，`prepare` 返回
 //! [`SubagentError::Isolation`]，绝不静默回退到共享目录。
 
+mod prompt;
+mod resume_workspace;
+mod tool_scope;
+
+use resume_workspace::resume_workspace;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::{AgentToolResult, AgentToolUpdateCallback, BoxFuture};
-use kiana_ai::types::{JsonValue, Model, TextContent, TextKind, Usage, UserContentBlock};
-use kiana_hooks::{HookError, HookEvent, HookInput, HookOutcome, ParsedStdout, parse_stdout};
-use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRequest};
+use kiana_ai::types::{
+    JsonValue, Model, ModelThinkingLevel, TextContent, TextKind, Usage, UserContentBlock,
+};
+use kiana_policy::hooks::{
+    HookError, HookEvent, HookInput, HookOutcome, ParsedStdout, parse_stdout,
+};
+use kiana_policy::{PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest};
 use tokio_util::sync::CancellationToken;
 
 use crate::acceptance::{ExecutionRecord, is_shell_tool};
@@ -42,7 +52,7 @@ use crate::continuity::{receipt_status, tool_result_text};
 use super::canonical_tool::{CanonicalToolId, ToolPermissionSet};
 use super::isolation::{
     IsolatedWorkspace, IsolationError, IsolationMode, IsolationOptions, adopt_workspace,
-    claim_workspace_ownership, create_workspace, workspace_has_ownership_record,
+    create_workspace, workspace_has_ownership_record,
 };
 use super::permissions::{
     SubagentApprovalMode, SubagentPermissionContext, SubagentPermissionDecision,
@@ -75,10 +85,13 @@ pub struct SubagentParentContext {
     pub allowed_tools: ToolPermissionSet,
     /// 父会话权限策略；`None` 表示父会话没有启用权限层。
     pub permission_policy: Option<PermissionPolicy>,
+    pub(crate) parent_permission_engine: Option<Arc<PermissionEngine>>,
     /// 父会话有效权限模式。
     pub permission_mode: PermissionMode,
     /// 父会话模型（用于统计/后续模型选择）。
     pub model: Option<Model>,
+    /// 父会话当前的思考档位；独立构造的父上下文默认没有档位。
+    pub thinking_level: Option<ModelThinkingLevel>,
     /// 父会话的 provider API key 解析器。
     ///
     /// 子代理 Agent 是独立实例，必须继承同一解析器；否则默认 `streamSimple`
@@ -98,6 +111,9 @@ pub struct SubagentParentContext {
     pub mcp_annotations:
         std::collections::BTreeMap<String, kiana_ext_api::tool_types::ToolAnnotations>,
     pub(crate) run_hook: Option<RunHook>,
+    pub(crate) shared_budget: Option<kiana_agent_core::budget::BudgetHandle>,
+    pub(crate) output_language: Option<String>,
+    skills: Vec<kiana_resources::skills::SkillDefinition>,
     pub(crate) hook_transcript_path: Option<String>,
     pub(crate) notify_hook_warning: Option<Arc<dyn Fn(HookEvent, String) + Send + Sync>>,
 }
@@ -118,6 +134,7 @@ impl std::fmt::Debug for SubagentParentContext {
             .field("permission_policy", &self.permission_policy)
             .field("permission_mode", &self.permission_mode)
             .field("model", &self.model)
+            .field("thinking_level", &self.thinking_level)
             .field("get_api_key", &self.get_api_key.is_some())
             .field("provider_capabilities", &self.provider_capabilities)
             .field("custom_tools", &self.custom_tools)
@@ -141,8 +158,10 @@ impl SubagentParentContext {
             tools,
             allowed_tools: ToolPermissionSet::all(),
             permission_policy: None,
+            parent_permission_engine: None,
             permission_mode: PermissionMode::Default,
             model: None,
+            thinking_level: None,
             get_api_key: None,
             provider_capabilities: ProviderCapabilities::default(),
             custom_tools: Vec::new(),
@@ -150,6 +169,9 @@ impl SubagentParentContext {
             project_context: None,
             mcp_annotations: std::collections::BTreeMap::new(),
             run_hook: None,
+            shared_budget: None,
+            output_language: None,
+            skills: Vec::new(),
             hook_transcript_path: None,
             notify_hook_warning: None,
         }
@@ -371,6 +393,8 @@ pub enum SubagentError {
     },
 }
 
+type AgentReadyCallback = Arc<dyn Fn(kiana_agent_core::agent::WeakAgent) + Send + Sync>;
+
 /// 子代理运行时。
 pub struct SubagentRuntime {
     definition: AgentDefinition,
@@ -389,7 +413,7 @@ pub struct SubagentRuntime {
     turns: AtomicU64,
     options: SubagentRuntimeOptions,
     isolation: Option<IsolatedWorkspace>,
-    /// 终态决定保留隔离工作区（有改动）时置位：Drop 不再清理，ownership 记录也已
+    /// 终态决定保留隔离工作区时置位：Drop 不再清理，ownership 记录也已
     /// 标记 `retained`，启动 sweep 不会回收。
     retain_isolation: std::sync::atomic::AtomicBool,
     /// `resume` 接管了已有的隔离工作区：它不属于本次运行，Drop 不得清理。
@@ -401,7 +425,8 @@ pub struct SubagentRuntime {
     /// fail-closed，不能再用旧的子代理权限快照执行工具。
     scope_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 子代理 `Agent` 创建后的回调（用于将弱句柄挂回 `WorkEventSink` 以支持 `task_send`）。
-    on_agent_ready: Mutex<Option<Arc<dyn Fn(kiana_agent_core::agent::WeakAgent) + Send + Sync>>>,
+    on_agent_ready: Mutex<Option<AgentReadyCallback>>,
+    pub(super) worker_tools: crate::background::worker::WorkerTools,
 }
 
 /// 低层运行时 API 同样拒绝声明式 stages：prepare+run/resume+run 没有 Work 身份，
@@ -473,15 +498,25 @@ impl SubagentRuntime {
     /// 打开已有子会话（按链接恢复）。工具与权限按当前父上下文重建。
     pub fn resume(
         definition: AgentDefinition,
-        mut parent: SubagentParentContext,
+        parent: SubagentParentContext,
         options: SubagentRuntimeOptions,
         session_path: impl AsRef<Path>,
     ) -> Result<Self, SubagentError> {
+        Self::resume_at_workspace(definition, parent, options, session_path.as_ref(), None)
+    }
+
+    pub(crate) fn resume_at_workspace(
+        definition: AgentDefinition,
+        mut parent: SubagentParentContext,
+        options: SubagentRuntimeOptions,
+        session_path: &Path,
+        expected_workspace: Option<&Path>,
+    ) -> Result<Self, SubagentError> {
         reject_staged_definition(&definition)?;
-        let path = session_path.as_ref().to_string_lossy().to_string();
+        let path = session_path.to_string_lossy().to_string();
         // 先不带 override 打开：`SessionManager::open` 在给了 override 时会跳过会话头，
         // 直接采用 override。传父 cwd 会让下面永远读不到上次记录的隔离工作区。
-        let mut transcript = SubagentTranscript::resume(&path, None)?;
+        let transcript = SubagentTranscript::resume(&path, None)?;
         let link = transcript.link();
         if link.agent != definition.name {
             return Err(SubagentError::ResumeMismatch {
@@ -499,72 +534,19 @@ impl SubagentRuntime {
                 ),
             });
         }
-        // 恢复时复用子会话记录的工作目录（可能是上次创建的隔离工作区），不再新建
-        // 一份隔离资源；隔离工作区的生命周期由 ownership 记录与显式 cleanup 管理。
-        //
-        // 工作区可能已经清理（无改动的隔离运行会在终态后删除）：把 parent.cwd 设成
-        // 不存在的目录会让后续工具全部失败，并且权限检查与执行目录分叉。记录里的
-        // 路径不存在时沿用父上下文 cwd。
-        let recorded_cwd = transcript
-            .manager()
-            .get_header_json()
-            .get("cwd")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let mut resume_cwd_accepted = false;
-        let mut isolation = None;
-        if !recorded_cwd.is_empty() && Path::new(&recorded_cwd).is_dir() {
-            let recorded = PathBuf::from(&recorded_cwd);
-            // 子会话记录的是上次的隔离工作区（与父 cwd 不同）：权限根必须跟着它走，
-            // 否则相对写入会按父 checkout 的根解析，隔离保证被反转。
-            //
-            // 会话头可以被编辑：只有带有效 ownership 记录的工作区才允许成为新的
-            // cwd/唯一权限根；否则一个指向 `/home/.../.ssh` 的 cwd 会让恢复出来的
-            // 子代理在父工作区之外写入。
-            if recorded != parent.cwd {
-                if let Some(workspace) = adopt_workspace(&recorded) {
-                    // 认领记录（刷新 pid）失败必须让恢复失败：否则旧 pid 会被其它
-                    // 进程的启动 sweep 当成死进程，删掉仍在使用的隔离工作区。
-                    claim_workspace_ownership(&recorded)?;
-                    parent.cwd = recorded;
-                    isolation = Some(workspace);
-                    resume_cwd_accepted = true;
-                } else if workspace_has_ownership_record(&recorded) {
-                    // 路径挂着 ownership 记录却无法接管（另一个存活进程持有，或记录
-                    // 损坏）：绝不能退回“父 cwd 内共享子目录”的宽松路径，否则两个
-                    // 运行实例会同时编辑同一个 worktree，且一方的清理会删掉另一方。
-                    return Err(SubagentError::ResumeMismatch {
-                        message: format!(
-                            "session `{path}` records isolated workspace `{}`, but its ownership record cannot be adopted (owned by another live process or invalid)",
-                            recorded.display()
-                        ),
-                    });
-                } else if Self::resume_cwd_in_scope_path(&recorded, &parent) {
-                    // 共享会话恢复：记录目录仍在父 cwd 或既有权限根内，恢复 cwd 是
-                    // 安全的；权限根保持父策略（不映射成这个子目录）。
-                    parent.cwd = recorded;
-                    resume_cwd_accepted = true;
-                }
-                // 其它情况沿用父 cwd，并让下面的 transcript 重新以父 cwd 打开。
-            } else {
-                resume_cwd_accepted = true;
-            }
-            if !resume_cwd_accepted {
-                let cwd = parent.cwd.to_string_lossy().to_string();
-                transcript = SubagentTranscript::resume(&path, Some(cwd.as_str()))?;
-            }
-        } else {
-            // 会话头没有记录 cwd，或隔离工作区已经被清理（无改动的运行会在终态后
-            // 删除）：重新以父 cwd 打开，保证 transcript 与后续工具执行目录一致。
-            let cwd = parent.cwd.to_string_lossy().to_string();
-            transcript = SubagentTranscript::resume(&path, Some(cwd.as_str()))?;
-        }
+        let mode = options.isolation.unwrap_or(definition.isolation);
+        let (transcript, isolation, adopted_isolation) = resume_workspace(
+            transcript,
+            &mut parent,
+            &options,
+            mode,
+            &path,
+            expected_workspace,
+        )?;
         // 已接管的隔离工作区在恢复时必须挂回句柄：没有句柄时 runner 无法判定
         // “有改动”并 retain，恢复运行产生的编辑会在进程退出后被启动 sweep 当成
         // 遗留资源删除。
-        let adopted_isolation = isolation.is_some();
-        let map_workspace_roots = adopted_isolation;
+        let map_workspace_roots = isolation.is_some();
         let options = SubagentRuntimeOptions {
             isolation: Some(IsolationMode::Shared),
             ..options
@@ -630,7 +612,11 @@ impl SubagentRuntime {
             denied,
             options.approval,
         )
-        .with_mcp_annotations(parent.mcp_annotations.clone());
+        .with_mcp_annotations(parent.mcp_annotations.clone())
+        .with_tool_authorization(
+            parent.parent_permission_engine.as_deref(),
+            transcript.child_session_id(),
+        );
         let tool_hooks = parent.run_hook.clone().map(|run| {
             let agent_id = transcript.child_session_id();
             let agent_id = if agent_id.is_empty() || agent_id == parent.parent_session_id {
@@ -651,6 +637,10 @@ impl SubagentRuntime {
         let prompt_cache_sharing =
             options.fork && options.share_prompt_cache && parent.provider_capabilities.prompt_cache;
         let budget = TokenBudget::new(options.token_budget);
+        let worker_tools = crate::background::worker::WorkerTools::new(format!(
+            "subagent:{}",
+            transcript.child_session_id()
+        ));
         Ok(Self {
             definition,
             parent,
@@ -672,14 +662,12 @@ impl SubagentRuntime {
             prompt_cache_sharing,
             scope_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             on_agent_ready: Mutex::new(None),
+            worker_tools,
         })
     }
 
     /// 注册子代理 `Agent` 创建后的弱句柄回调（供宿主 `task_send` 使用）。
-    pub(crate) fn set_on_agent_ready(
-        &self,
-        callback: Arc<dyn Fn(kiana_agent_core::agent::WeakAgent) + Send + Sync>,
-    ) {
+    pub(crate) fn set_on_agent_ready(&self, callback: AgentReadyCallback) {
         *self
             .on_agent_ready
             .lock()
@@ -708,54 +696,6 @@ impl SubagentRuntime {
         &self.parent
     }
 
-    pub(super) async fn start_hook_context(&self, cancel: &CancellationToken) -> Option<String> {
-        let hooks = self.tool_hooks.as_ref()?;
-        let mut input = hooks.input.clone();
-        input.hook_event_name = HookEvent::SubagentStart;
-        let mut outcome = hooks.run_lifecycle(input, cancel).await?;
-
-        if outcome.runs.iter().any(|run| run.exit_code == Some(2)) {
-            // 共享执行器也聚合 exit 2 的 JSON 上下文。启动事件只注入成功的输出。
-            outcome.additional_context = outcome
-                .runs
-                .iter()
-                .filter(|run| {
-                    !run.asynchronous
-                        && (run.exit_code == Some(0) || matches!(run.http_status, Some(200..=299)))
-                })
-                .filter_map(|run| match parse_stdout(&run.stdout) {
-                    ParsedStdout::Plain(text) if run.exit_code == Some(0) => Some(text),
-                    ParsedStdout::Json(json) => json
-                        .hook_specific_output
-                        .filter(|output| {
-                            output
-                                .hook_event_name
-                                .as_deref()
-                                .is_none_or(|name| name == HookEvent::SubagentStart.as_str())
-                        })
-                        .and_then(|output| output.additional_context),
-                    _ => None,
-                })
-                .collect();
-        }
-        outcome.additional_context_xml()
-    }
-
-    pub(super) async fn stop_hook_feedback(
-        &self,
-        active: bool,
-        last_assistant_message: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Option<String> {
-        let hooks = self.tool_hooks.as_ref()?;
-        let mut input = hooks.input.clone().with_stop_hook_active(active);
-        input.hook_event_name = HookEvent::SubagentStop;
-        input.agent_transcript_path = self.session_file();
-        input.last_assistant_message = last_assistant_message.map(str::to_owned);
-        let outcome = hooks.run_lifecycle(input, cancel).await?;
-        outcome.blocking_error().map(str::to_owned)
-    }
-
     /// 有效工具表。
     pub fn tool_pool(&self) -> &ToolPool {
         &self.tool_pool
@@ -779,26 +719,6 @@ impl SubagentRuntime {
     /// 是否 headless。
     pub fn is_headless(&self) -> bool {
         self.options.approval.is_headless()
-    }
-
-    /// 依次拼接定义提示词、预加载技能和允许继承的项目指令。
-    pub fn system_prompt(&self) -> String {
-        let mut prompt = self.definition.prompt.clone();
-        if !self.definition.skills.is_empty() {
-            prompt.push_str("\n\nPreloaded skills:\n");
-            for skill in &self.definition.skills {
-                prompt.push_str("- ");
-                prompt.push_str(skill);
-                prompt.push('\n');
-            }
-        }
-        if !self.omit_claude_md()
-            && let Some(context) = &self.parent.project_context
-        {
-            prompt.push_str("\n\n");
-            prompt.push_str(context);
-        }
-        prompt
     }
 
     /// 是否应省略父会话的项目指令。
@@ -1121,8 +1041,12 @@ impl SubagentRuntime {
         self.isolation.as_ref()
     }
 
+    pub(super) fn isolation_options(&self) -> &IsolationOptions {
+        &self.options.isolation_options
+    }
+
     /// 保留隔离工作区：Drop 不再清理，ownership 记录标记为 `retained`（启动 sweep
-    /// 也不会回收）。有改动的终态由生产入口调用。
+    /// 也不会回收）。由生产入口在终态收尾时调用。
     ///
     /// 记录写入失败时仍然不清理（返回错误由调用方决定如何报告）；工作区不会因为
     /// 磁盘错误被静默删除。
@@ -1210,32 +1134,15 @@ impl SubagentRuntime {
                 tool: call.name.clone(),
                 source,
             })?;
-        let dispatcher = std::sync::Arc::new(
-            crate::subagent::NestedToolScope::new(
-                self.tool_pool.all(),
-                self.permissions.snapshot(),
-                self.parent.cwd.clone(),
-                self.parent.custom_tools.iter().cloned().collect(),
-                self.parent.shell_command_prefix.clone(),
-                std::sync::Arc::clone(&self.scope_active),
-            )
-            .with_hooks(
-                self.tool_hooks.clone(),
-                SubagentToolApproval::from(&self.options),
-            ),
-        );
         let execution = tool.execute.execute(
             &call.id,
             serde_json::json!(call.arguments),
             Some(cancel),
             None,
         );
-        let cwd = self.parent.cwd.clone();
-        let result = kiana_extensions::with_nested_tool_scope(
-            kiana_extensions::NestedToolScopeValue { dispatcher },
-            kiana_extensions::with_cwd_override(cwd, execution),
-        )
-        .await;
+        let result = self
+            .execute_in_worker_scope(SubagentToolApproval::from(&self.options), execution)
+            .await;
         self.scope_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
         result.map_err(|error| SubagentError::Agent {
@@ -1330,6 +1237,7 @@ impl SubagentRuntime {
             builtin,
         );
         let approval = SubagentToolApproval::from(&self.options);
+        let policy_approval = hook_ask.is_none();
         let approval_reason = match self.permissions.evaluate(&request) {
             SubagentPermissionDecision::Allow { .. } => {
                 hook_ask.map(|reason| (reason.clone(), reason))
@@ -1342,13 +1250,13 @@ impl SubagentRuntime {
             }
         };
         let approved_execution = match approval_reason {
-            Some(reason) => Some(
+            Some((prompt, reason)) => Some(
                 call.request_approval(
                     &approval,
                     &self.permissions,
                     &request,
                     args,
-                    reason,
+                    (prompt, reason, policy_approval),
                     |error| {
                         self.fail(error);
                     },
@@ -1368,11 +1276,12 @@ impl SubagentRuntime {
         self.receipts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .observe(&SubagentStreamChunk::ToolCallStarted {
-                tool_call_id: tool_call_id.to_string(),
-                tool: tool_name.to_string(),
-                arguments: args.clone(),
-            });
+            .observe_tool_started_with_origin(
+                tool_call_id.to_string(),
+                tool_name.to_string(),
+                args,
+                builtin,
+            );
 
         let execute = tool.execute.clone();
         // 工具上下文由父会话的 ExtensionRunner 创建（cwd 固定为父目录）；子代理必须让
@@ -1385,25 +1294,8 @@ impl SubagentRuntime {
         // `ctx.executeTool` / `ctx.tools[i].execute` 发起的嵌套调用会捕获并恢复它，
         // 从而使用子代理自己的工具池、tools/disallowedTools 与权限上下文，而不是
         // 父会话的注册表。
-        let dispatcher: std::sync::Arc<dyn kiana_extensions::NestedToolDispatcher> =
-            std::sync::Arc::new(
-                crate::subagent::NestedToolScope::new(
-                    self.tool_pool.all(),
-                    self.permissions.snapshot(),
-                    self.parent.cwd.clone(),
-                    self.parent.custom_tools.iter().cloned().collect(),
-                    self.parent.shell_command_prefix.clone(),
-                    std::sync::Arc::clone(&self.scope_active),
-                )
-                .with_hooks(self.tool_hooks.clone(), approval),
-            );
-        let nested_scope = kiana_extensions::NestedToolScopeValue { dispatcher };
         let execution = execute.execute(tool_call_id, args.clone(), signal, on_update);
-        let cwd = self.parent.cwd.clone();
-        let result = kiana_extensions::with_nested_tool_scope(nested_scope, async move {
-            kiana_extensions::with_cwd_override(cwd, execution).await
-        })
-        .await;
+        let result = self.execute_in_worker_scope(approval, execution).await;
         if let Some(approved) = approved_execution
             && let Err(error) = approved.record_result(
                 call,
@@ -1625,7 +1517,7 @@ impl SubagentToolCall<'_> {
         permissions: &SubagentPermissionContext,
         request: &PermissionRequest,
         args: &JsonValue,
-        (prompt, reason): (String, String),
+        (prompt, reason, policy_approval): (String, String, bool),
         on_failure: impl Fn(String),
     ) -> Result<ApprovedToolExecution, SubagentError> {
         let broker = approval.broker.as_ref().ok_or_else(|| {
@@ -1658,7 +1550,11 @@ impl SubagentToolCall<'_> {
             permission_mode: mode.to_owned(),
         };
         let tool_name = self.name;
-        let (id, digest) = match broker.request(input, self.signal.cloned()).await {
+        let can_grant = policy_approval && permissions.can_grant_exact_read(request);
+        let (id, digest) = match broker
+            .request_with_grant(input, self.signal.cloned(), can_grant)
+            .await
+        {
             ApprovalOutcome::Approved {
                 approval_id,
                 args_digest: digest,
@@ -1772,6 +1668,7 @@ impl ApprovedToolExecution {
 /// [`SubagentRuntime::cleanup_isolation`] 即可，不受这里影响。
 impl Drop for SubagentRuntime {
     fn drop(&mut self) {
+        self.worker_tools.close_on_drop();
         self.scope_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if self
@@ -1913,7 +1810,7 @@ mod tests {
         let parent = parent(vec![tool("apply_patch")]);
         let target = parent.cwd.join("blocked.txt");
         let policy = PermissionPolicy::new(PermissionMode::AcceptEdits, &parent.cwd).with_rule(
-            kiana_permissions::PermissionRule::path(target, kiana_permissions::RuleDecision::Deny)
+            kiana_policy::PermissionRule::path(target, kiana_policy::RuleDecision::Deny)
                 .with_reason("patch target is denied"),
         );
         let runtime = SubagentRuntime::prepare(
@@ -1970,9 +1867,9 @@ mod tests {
         let denied_parent = parent(vec![tool("bash")])
             .with_permission_policy(
                 PermissionPolicy::new(PermissionMode::BypassPermissions, "/tmp").with_rule(
-                    kiana_permissions::PermissionRule::exact_command(
+                    kiana_policy::PermissionRule::exact_command(
                         prefixed,
-                        kiana_permissions::RuleDecision::Deny,
+                        kiana_policy::RuleDecision::Deny,
                     ),
                 ),
             )
@@ -2430,11 +2327,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&record_path).expect("record"))
                 .expect("record json");
         record["pid"] = serde_json::json!(1);
-        std::fs::write(
-            &record_path,
-            serde_json::to_string(&record).expect("encode"),
-        )
-        .expect("rewrite record");
+        record["processStartToken"] = JsonValue::Null;
+        std::fs::write(&record_path, kiana_json::stringify_native(&record))
+            .expect("rewrite record");
 
         let parent = SubagentParentContext::new(
             "parent-session",

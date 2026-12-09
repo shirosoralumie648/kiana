@@ -415,6 +415,18 @@ async fn stream_input_interrupt_end_eof() {
     }
 }
 
+fn assert_redacted_parse_error(output: &Output, line: &str, column: usize) {
+    let diagnostic = stderr(output).trim_end();
+    assert_eq!(
+        diagnostic,
+        format!(
+            "Error parsing streaming input at line 1, column {column}: Unexpected token. Input preview (byte length {}): [redacted] [redacted]",
+            line.len()
+        )
+    );
+    assert!(!diagnostic.contains(line));
+}
+
 #[tokio::test]
 async fn stream_input_idle_eof_and_invalid_lines() {
     let project = Project::new();
@@ -423,18 +435,20 @@ async fn stream_input_idle_eof_and_invalid_lines() {
     assert!(results(&empty).is_empty());
 
     for (line, diagnostic) in [
-        ("not json", "Error parsing streaming input line: not json:"),
+        ("not json", None),
         (
             r#"{"type":"user","message":{"role":"assistant","content":"forbidden"}}"#,
-            "Error: Expected message role 'user', got 'assistant'",
+            Some(r#"Error: Invalid field 'message.role': expected "user""#),
         ),
         (
             r#"{"type":"control_request","requestId":"missing"}"#,
-            "Error: Missing request on control_request",
+            Some("Error: Missing request on control_request (expected an object)"),
         ),
         (
             r#"{"type":"user","message":{"role":"user","content":[{"type":"image","data":"x","mimeType":"image/png"}]}}"#,
-            "Error: stream-json input only supports text content.",
+            Some(
+                r#"Error: Unsupported content block type at 'message.content[0].type': expected "text""#,
+            ),
         ),
     ] {
         let mut stream = Stream::start(&project, &[]);
@@ -442,14 +456,10 @@ async fn stream_input_idle_eof_and_invalid_lines() {
         let output = stream.finish().await;
         assert_exit(&output, 1);
         assert!(results(&output).is_empty());
-        if line == "not json" {
-            assert!(
-                stderr(&output).trim_end().starts_with(diagnostic),
-                "{}",
-                stderr(&output)
-            );
-        } else {
+        if let Some(diagnostic) = diagnostic {
             assert_eq!(stderr(&output).trim_end(), diagnostic);
+        } else {
+            assert_redacted_parse_error(&output, line, 2);
         }
     }
 }
@@ -484,11 +494,12 @@ async fn stream_input_keeps_result_written_before_bad_line() {
     stream.send(user("first")).await;
     let result = stream.receive("result").await;
     assert_eq!(result["result"], "first reply");
-    stream.send_raw("plain text\n").await;
+    let invalid = "plain text";
+    stream.send_raw(&format!("{invalid}\n")).await;
     let output = stream.finish().await;
     assert_exit(&output, 1);
     assert!(results(&output).is_empty());
-    assert!(stderr(&output).starts_with("Error parsing streaming input line: plain text:"));
+    assert_redacted_parse_error(&output, invalid, 1);
     assert_eq!(requests(&server).await.len(), 1);
 }
 

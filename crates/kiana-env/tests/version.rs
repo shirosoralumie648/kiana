@@ -6,8 +6,7 @@
 //!
 //! 本测试是验收门槛，**不允许静默跳过**：能读到 `packages/env/package.json` 时对比该文件的
 //! `version`；读不到时对比移植时记录的值 `RECORDED_NPM_VERSION`（= 参照实现的 `kiana-env --version`）。
-//! 两种情况下都比对构建出的二进制本身（`--version` 输出与 `hello` 帧），因此一个上报 `0.1.0`
-//! （crate 版本）的构建必然失败。
+//! 两种情况下都比对构建出的二进制本身（`--version` 输出与 `hello` 帧），以检测版本来源错误。
 
 mod common;
 

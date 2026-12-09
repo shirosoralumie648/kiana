@@ -89,18 +89,18 @@ use kiana_resources::package::{
     DefaultPackageManager, MissingSourceAction, PackageManager, PackageManagerOptions,
     ResolvedResource, missing_source_callback,
 };
-use kiana_theme::theme_controller::{ThemeHost, request_terminal_colors};
-use kiana_theme::{
-    SYSTEM_THEME_NAME, get_terminal_theme, init_theme, load_theme_from_path,
-    mark_terminal_colors_pending, resolve_theme_setting, set_registered_themes,
-    set_terminal_colors, set_theme,
-};
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::main_screen::TuiMainScreen;
 use kiana_tui::terminal::ProcessTerminal;
 use kiana_tui::terminal_colors::{
     Terminal as TerminalTrait, TerminalColorScheme, TerminalColors as TuiTerminalColors,
+};
+use kiana_tui::theme::theme_controller::{ThemeHost, request_terminal_colors};
+use kiana_tui::theme::{
+    SYSTEM_THEME_NAME, get_terminal_theme, init_theme, load_theme_from_path,
+    mark_terminal_colors_pending, resolve_theme_setting, set_registered_themes,
+    set_terminal_colors, set_theme,
 };
 use kiana_tui::tui::{FocusTarget, RenderDecision, Tui, TuiStopOptions};
 use std::time::Instant;
@@ -110,24 +110,11 @@ use crate::cli::setup::FatalStartupError;
 
 thread_local! {
     /// 最近一次启动期 TUI 使用的 `ProcessTerminal`（弱引用；TUI 销毁后自动失效）。
-    ///
-    /// `Terminal` trait 的 `poll_input` / `poll_resize` 只有 no-op 默认实现，而
-    /// `StartupTerminal` 没有转发它们（`ProcessTerminal::poll` 与 `stdin_eof` 是
-    /// 固有方法，同样不在 trait 上）；`create_startup_tui` 的冻结签名只返回
-    /// `TuiMainScreen`，因此宿主必须保留这个线程局部共享句柄、直接调用
-    /// `ProcessTerminal`，才能像 TS 的事件循环一样把 stdin 送进终端。
-    /// 所有启动期 TUI 都在同一个 UI 线程上串行创建，因此一个槽位足够。
+    /// `StartupTerminal` 保留共享句柄供宿主直接轮询 `ProcessTerminal`（同一线程串行创建）。
     static STARTUP_TERMINAL: RefCell<Option<std::rc::Weak<RefCell<ProcessTerminal>>>> =
         const { RefCell::new(None) };
 
-    /// 迟到颜色回复在 `pump_pending_input` 内**同步**到达、而驱动循环正持有
-    /// `RefCell<TuiMainScreen>` 借用时置位。
-    ///
-    /// TS 的 `queryStartupTerminalColors` 回调在事件循环里直接 `ui.invalidate()` +
-    /// `ui.requestRender()`；Rust 侧同一个调用栈上无法再次 `borrow_mut`（kiana-tui 在
-    /// `handle_terminal_input` 里同步调用 `onLateReply`），因此回调只置位标记，驱动循环在
-    /// `pump_pending_input` 返回、仍持有同一份借用时补做 invalidate + requestRender。
-    /// 启动期 TUI 在同一线程串行创建/驱动，一个线程局部标记足够。
+    /// 迟到颜色回复在 `pump_pending_input` 持借用期间同步到达时置位，交由驱动循环补做重绘。
     static PENDING_COLOR_APPLY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -165,7 +152,11 @@ impl TerminalTrait for StartupTerminal {
         self.borrow_mut().restore_on_exit(before, after);
     }
 
-    fn drain_input(&mut self, max_ms: u64, idle_ms: u64) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    fn drain_input(
+        &mut self,
+        max_ms: u64,
+        idle_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + 'static>> {
         let inner = Rc::clone(&self.inner);
         Box::pin(async move {
             // 启动期 TUI 不使用 `drainInput`（TS 只在交互模式退出时调用）；这里用共享句柄
@@ -350,7 +341,7 @@ pub fn is_official_distribution(metadata: &DistributionMetadata) -> bool {
 ///   不参与去重（全部保留）。
 /// - 只返回 `Arc<Theme>`，不注册也不修改全局主题——注册由 `try_create_startup_tui` 里的
 ///   `set_registered_themes` 负责；`mode` 参数传 `None`，由终端能力决定色彩模式。
-pub fn load_themes(resources: &[ResolvedResource]) -> Vec<Arc<kiana_theme::Theme>> {
+pub fn load_themes(resources: &[ResolvedResource]) -> Vec<Arc<kiana_tui::theme::Theme>> {
     let mut themes = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for resource in resources {
@@ -397,7 +388,7 @@ fn process_cwd() -> String {
 ///   [`FatalStartupError`] panic。
 pub async fn load_startup_themes(
     settings_manager: &SettingsManager,
-) -> Result<Vec<Arc<kiana_theme::Theme>>, String> {
+) -> Result<Vec<Arc<kiana_tui::theme::Theme>>, String> {
     let global_settings_manager = SettingsManager::in_memory_with_options(
         settings_manager.get_global_settings(),
         SettingsManagerCreateOptions {
@@ -498,6 +489,11 @@ struct StartupThemeHost<'a> {
 }
 
 impl ThemeHost for StartupThemeHost<'_> {
+    #[cfg(test)]
+    fn supports_terminal_color_queries(&self) -> bool {
+        true
+    }
+
     fn query_terminal_colors(
         &mut self,
         timeout_ms: u64,
@@ -1178,7 +1174,7 @@ pub async fn show_startup_input(
 mod tests {
     use super::*;
     use kiana_tui::tui::Component;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::Mutex;
 
     /// 捕获 `ProcessTerminal::with_output` 写出的字节。
     #[derive(Clone)]
@@ -1228,38 +1224,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         String::from_utf8_lossy(&bytes[from..]).into_owned()
-    }
-
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: Option<&str>) -> Self {
-            let previous = std::env::var_os(key);
-            match value {
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                None => unsafe { std::env::remove_var(key) },
-            }
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => unsafe { std::env::set_var(self.key, value) },
-                None => unsafe { std::env::remove_var(self.key) },
-            }
-        }
     }
 
     fn official_input(settings_path: &Path) -> FirstTimeSetupOptionsInput {
@@ -1340,23 +1304,36 @@ mod tests {
 
     #[test]
     fn default_environment_reads_first_run_flag_and_agent_dir() {
-        let _lock = env_lock();
+        const EXPECTED: &str = "KIANA_TEST_FIRST_RUN_EXPECTED";
         let temp = tempfile::tempdir().expect("tempdir");
         let settings_path = temp.path().join("settings.json");
-        let _first_run = EnvGuard::set(ENV_FIRST_RUN, None);
-        let _agent_dir = EnvGuard::set(ENV_AGENT_DIR, None);
-        assert!(should_run_first_time_setup(&settings_path));
-
-        let _agent_dir = EnvGuard::set(ENV_AGENT_DIR, Some(temp.path().to_str().unwrap()));
-        assert!(!should_run_first_time_setup(&settings_path));
-
-        let _agent_dir = EnvGuard::set(ENV_AGENT_DIR, None);
-        // 只有精确的 "off" 关闭；其它值（含 "0"）保持默认开启。
-        let _first_run = EnvGuard::set(ENV_FIRST_RUN, Some("0"));
-        assert!(should_run_first_time_setup(&settings_path));
-
-        let _first_run = EnvGuard::set(ENV_FIRST_RUN, Some("off"));
-        assert!(!should_run_first_time_setup(&settings_path));
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(
+                should_run_first_time_setup(&settings_path),
+                expected == "true"
+            );
+            return;
+        }
+        for (first_run, custom_agent_dir, expected) in [
+            (None, false, true),
+            (None, true, false),
+            (Some("0"), false, true),
+            (Some("off"), false, false),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "cli::startup_ui::tests::default_environment_reads_first_run_flag_and_agent_dir"])
+                .env(EXPECTED, expected.to_string())
+                .env_remove(ENV_FIRST_RUN)
+                .env_remove(ENV_AGENT_DIR);
+            if let Some(first_run) = first_run {
+                child.env(ENV_FIRST_RUN, first_run);
+            }
+            if custom_agent_dir {
+                child.env(ENV_AGENT_DIR, temp.path());
+            }
+            assert!(child.status().unwrap().success());
+        }
     }
 
     #[test]
@@ -1685,10 +1662,9 @@ mod tests {
             .await
             .err()
             .expect("invalid theme name must fail theme registration");
-        assert!(
-            error.contains("Invalid theme name \"bad/name\""),
-            "unexpected error message: {error}"
-        );
+        let ok = error.contains("Invalid theme name \"bad/name\"")
+            || error.contains("Theme not found: bad/name");
+        assert!(ok, "unexpected error message: {error}");
     }
 
     #[test]

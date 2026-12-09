@@ -764,6 +764,100 @@ fn handles_paste_with_unicode() {
     assert!(harness.data.is_empty());
 }
 
+#[test]
+fn recovers_incomplete_paste_after_two_idle_seconds() {
+    let mut harness = Harness::with_defaults();
+    harness.process("\x1b[200~第一行\n");
+    harness.tick(1500);
+    harness.process("第二行\x1b[20");
+    harness.tick(1999);
+    assert!(harness.paste.is_empty());
+
+    harness.tick(1);
+    assert_eq!(harness.paste, ["第一行\n第二行"]);
+    assert_eq!(harness.buffer.pending_timeout_deadline(), None);
+    harness.process("\r");
+    harness.process("\x1b[201~x");
+    assert_eq!(harness.data, ["\r", "x"]);
+    harness.tick(2000);
+    assert_eq!(harness.paste.len(), 1);
+}
+
+#[test]
+fn recovers_paste_before_processing_the_first_key_after_deadline() {
+    let mut buffer = StdinBuffer::default();
+    let now = Instant::now();
+    assert!(buffer.process_str_at(now, "\x1b[200~pasted").is_empty());
+    assert_eq!(
+        buffer.process_str_at(now + Duration::from_secs(2), "\r"),
+        [
+            StdinEvent::Paste("pasted".into()),
+            StdinEvent::Data("\r".into())
+        ]
+    );
+}
+
+#[test]
+fn handles_delimiters_split_across_multiple_input_chunks() {
+    let mut harness = Harness::with_defaults();
+    harness.process("a\x1b[20");
+    harness.process("0~内容\x1b[");
+    harness.process("201");
+    harness.process("~b\x1b[200~second\x1b[201~c");
+    assert_eq!(harness.paste, ["内容", "second"]);
+    assert_eq!(harness.data, ["a", "b", "c"]);
+}
+
+#[test]
+fn paste_limit_truncates_without_splitting_a_utf8_character_or_forwarding_excess() {
+    let mut harness = Harness::with_defaults();
+    let accepted = "a".repeat(1024 * 1024 - 2);
+    harness.process("\x1b[200~");
+    harness.process(&accepted);
+    harness.process("中discarded\n\x1b[201");
+    assert!(harness.paste.is_empty());
+    harness.process("~\r");
+    assert_eq!(harness.paste, [accepted]);
+    assert_eq!(harness.data, ["\r"]);
+}
+
+#[test]
+fn over_limit_input_remains_paste_until_the_stream_stalls() {
+    let mut harness = Harness::with_defaults();
+    let max_payload = "a".repeat(1024 * 1024);
+    harness.process("\x1b[200~");
+    harness.process(&max_payload);
+    harness.process("overflow");
+    let deadline = harness.buffer.pending_timeout_deadline();
+    harness.tick(1000);
+    harness.process("more overflow\n");
+    assert!(harness.buffer.pending_timeout_deadline() > deadline);
+    harness.tick(1000);
+    assert!(harness.paste.is_empty());
+    assert!(harness.data.is_empty());
+    harness.tick(1000);
+    assert_eq!(harness.paste, [max_payload]);
+    harness.process("x");
+    assert_eq!(harness.data, ["x"]);
+}
+
+#[test]
+fn double_ctrl_c_escapes_paste_without_dispatching_an_interrupt() {
+    let mut harness = Harness::with_defaults();
+    harness.process("\x1b[200~pasted");
+    harness.process("\x1b[99;5:1u");
+    harness.process("\x1b[99;5:2u");
+    harness.process("\x1b[99;5:3u");
+    assert!(harness.paste.is_empty());
+    harness.process("\x1b[99;5:1u");
+    assert_eq!(harness.paste, ["pasted"]);
+    harness.process("\x1b[200~more");
+    harness.process("\x03\x03");
+    assert_eq!(harness.paste, ["pasted", "more"]);
+    harness.process("\x03");
+    assert_eq!(harness.data, ["\x03"]);
+}
+
 // ---------------------------------------------------------------------------
 // Destroy
 // ---------------------------------------------------------------------------

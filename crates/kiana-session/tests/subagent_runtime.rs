@@ -18,7 +18,7 @@ use kiana_agent_core::types::{
     AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, BoxFuture,
 };
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
-use kiana_permissions::PermissionPolicy;
+use kiana_policy::PermissionPolicy;
 use kiana_session::agent_definition::{
     AgentDefinitionLoader, AgentDefinitionRoot, AgentDefinitionSource, builtin_agent_definitions,
 };
@@ -79,7 +79,7 @@ fn read_only_parent() -> SubagentParentContext {
             "read",
         )]))
         .with_permission_policy(PermissionPolicy::new(
-            kiana_permissions::PermissionMode::Default,
+            kiana_policy::PermissionMode::Default,
             "/tmp/kiana-week11",
         ))
 }
@@ -156,7 +156,7 @@ async fn headless_subagent_turns_ask_into_deny() {
         ToolPool::new(vec![tool("bash")]),
     )
     .with_permission_policy(PermissionPolicy::new(
-        kiana_permissions::PermissionMode::Default,
+        kiana_policy::PermissionMode::Default,
         "/tmp/kiana-week11",
     ));
     let definition = builtin_agent_definitions()
@@ -403,7 +403,7 @@ async fn agent_session_exposes_subagent_parent_context() {
         assert!(
             !context
                 .permission_mode
-                .eq(&kiana_permissions::PermissionMode::BypassPermissions)
+                .eq(&kiana_policy::PermissionMode::BypassPermissions)
         );
         let runtime = harness
             .session

@@ -13,7 +13,7 @@
 //!
 //! # 调用方
 //!
-//! `providers::google::google_provider`、`providers::opencode` / `opencode_go` 使用
+//! `providers::google::google_provider` 使用
 //! [`google_generative_ai_api`]；`compat` 的旧全局入口也按注册表分派到这里。
 //!
 //! # 一次 `stream` 的执行顺序
@@ -57,19 +57,18 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::api::google_shared::{
-    GoogleBudgetFlavor, GoogleFailure, GoogleParamsOptions, GoogleStreamState,
-    GoogleThinkingOption, build_params, create_gemini_client, finish_google_block,
-    get_google_budget, handle_google_chunk, read_google_events, request_stream,
-    resolve_google_thinking_level, to_google_thinking_level, uses_google_thinking_level,
+    GoogleFailure, GoogleParamsOptions, GoogleStreamState, GoogleThinkingOption, build_params,
+    build_simple_google_thinking, create_gemini_client, finish_google_block, handle_google_chunk,
+    read_google_events, request_stream,
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
-use crate::models::{ProviderStreams, clamp_thinking_level};
+use crate::models::ProviderStreams;
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, AssistantRole, ErrorReason, Model, ModelThinkingLevel,
-    SimpleStreamOptions, StopReason, StreamOptions, ThinkingLevel, TranscriptContext, Usage,
+    AssistantMessage, AssistantMessageEvent, AssistantRole, ErrorReason, Model,
+    SimpleStreamOptions, StopReason, StreamOptions, TranscriptContext, Usage,
 };
 use crate::utils::transcript::collapse_system_messages;
 
@@ -89,6 +88,29 @@ pub struct GoogleOptions {
     pub thinking: Option<GoogleThinkingOption>,
 }
 
+fn missing_api_key_message(model: &Model) -> String {
+    if model.provider == "google" {
+        "Missing Google Gemini API key. Set GEMINI_API_KEY or GOOGLE_API_KEY in your environment and retry.".into()
+    } else {
+        format!("No API key for provider: {}", model.provider)
+    }
+}
+
+fn request_api_key<'a>(
+    model: &Model,
+    options: &'a StreamOptions,
+) -> Result<Option<&'a str>, String> {
+    if options.upstream_gateway.is_some() {
+        return Ok(None);
+    }
+    options
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .map(Some)
+        .ok_or_else(|| missing_api_key_message(model))
+}
+
 /// `stream(model, context, options)`。
 ///
 /// 同步返回事件流：请求、SSE 解析与事件推送都在后台任务里执行。
@@ -97,8 +119,7 @@ pub struct GoogleOptions {
 ///
 /// - `model`、`context`：函数先克隆两者，调用方可在返回后继续复用；
 /// - `options`：通用 [`StreamOptions`] 加上 Gemini 专属的 `tool_choice`/`thinking`。
-///   `options.base.fetch` 必须为 `None`（否则 error 事件），`options.base.api_key`
-///   必须非空（否则 error 事件）。
+///   直连模式需要 API key，且不支持自定义 fetch。网关模式使用各端点的凭据。
 ///
 /// # 输出与副作用
 ///
@@ -173,25 +194,17 @@ async fn run_stream(
 ) -> Result<(), GoogleFailure> {
     // 阶段 1：预检。Rust 的 `fetch` 没有 `globalThis.fetch` 可供身份比较，任何 Some 都
     // 按自定义实现拒绝；TS 只在 fetch 不是全局实现时抛错。
-    if options.base.fetch.is_some() {
+    if options.base.upstream_gateway.is_none() && options.base.fetch.is_some() {
         return Err(GoogleFailure::new(
             "Custom fetch is not supported by the Google Generative AI adapter",
         ));
     }
-    // Gemini 必须显式提供 key（Vertex 版没有这一步）；空串按缺省处理。
-    let api_key = options
-        .base
-        .api_key
-        .clone()
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| {
-            GoogleFailure::new(format!("No API key for provider: {}", model.provider))
-        })?;
+    let api_key = request_api_key(model, &options.base).map_err(GoogleFailure::new)?;
     // 客户端只是构造参数（模式、key、baseUrl、头），不建立连接；URL 在 request_stream
     // 里按 model / 请求级 httpOptions 重新计算。
     let client = create_gemini_client(
         model,
-        Some(&api_key),
+        api_key,
         options.base.headers.as_ref(),
         options.base.identity.as_ref(),
     );
@@ -209,11 +222,9 @@ async fn run_stream(
             .as_ref()
             .is_some_and(|signal| signal.is_cancelled()),
     };
-    let mut params = build_params(model, &normalized_context, &params_options)
+    let params = build_params(model, &normalized_context, &params_options)
         .map_err(|error| GoogleFailure::new(error.message))?;
-    if let Some(next) = options.base.apply_on_payload(params.clone(), model).await {
-        params = next;
-    }
+    let params = super::body_extensions::google_payload(params, model, &options.base).await;
 
     // 阶段 3：发请求并拿到响应体流。重试只覆盖“等到响应头”这一段（见 request_stream）；
     // 读 body 阶段的错误由 read_google_events 处理，不会重试。start 事件在拿到流之后
@@ -295,121 +306,21 @@ fn done_reason(stop_reason: StopReason) -> crate::types::DoneReason {
     }
 }
 
-// ModelThinkingLevel → ThinkingLevel。`Off` 映射成 `Minimal` 只是让函数保持全量：
-// 调用点已先对 `clamped == Off` 提前返回，不会用这个分支表达“关闭思考”。
-fn model_to_thinking_level(level: ModelThinkingLevel) -> ThinkingLevel {
-    match level {
-        ModelThinkingLevel::Off => ThinkingLevel::Minimal,
-        ModelThinkingLevel::Minimal => ThinkingLevel::Minimal,
-        ModelThinkingLevel::Low => ThinkingLevel::Low,
-        ModelThinkingLevel::Medium => ThinkingLevel::Medium,
-        ModelThinkingLevel::High => ThinkingLevel::High,
-        ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
-        ModelThinkingLevel::Max => ThinkingLevel::Max,
-    }
-}
-
-/// `streamSimple(model, context, options)`。
-///
-/// 缺少 API key 时与 TS 一样**同步**失败。
-///
-/// # 与 `stream` 的关系
-///
-/// 先把 [`SimpleStreamOptions`] 展开成 [`GoogleOptions`]（`build_base_options` 负责
-/// 采样参数与上下文上限钳制，并写入这里已校验的 API key），再按下面的顺序决定 thinking：
-///
-/// 1. 没有 `reasoning` → `thinking.enabled = false`；
-/// 2. `clamp_thinking_level` 得到 `ModelThinkingLevel::Off`（模型的可用等级里没有更高档，
-///    通常是 `reasoning != Some(true)`）→ 同样禁用；
-/// 3. 否则解析等级：`uses_google_thinking_level` 为真时发离散 `level`，否则按
-///    `get_google_budget` 发 token 预算（`GoogleBudgetFlavor::GenerativeAi`，比 Vertex
-///    多一个 `2.5-flash-lite` 分支）。
-///
-/// 即使 `reasoning` 缺省，也会显式传 `thinking: Some { enabled: false }`——对支持思考
-/// 的模型这会生成“关闭思考”的配置，而不是完全不发 `thinkingConfig`。
-///
-/// `options.tool_choice` 的类型只有 `Auto`/`None` 两个变体（Rust 的 `ToolChoice`），
-/// 因此这条路径无法表达 `"any"`；需要 `"any"` 时直接调用 [`stream`] 并自己构造
-/// [`GoogleOptions`]。
-///
-/// # 错误
-///
-/// - 缺少非空 API key：返回 [`AiErrorKind::Auth`]，消息
-///   `No API key for provider: <provider>`（TS 在这里同步 throw）；
-/// - [`resolve_google_thinking_level`] 失败（如 `xhigh`/`max` 没有模型级映射）：
-///   返回 [`AiErrorKind::Request`]。
-///
-/// 其余失败都发生在返回的流上，以 error 事件出现。
+/// 将简单选项转换为 Google 的生成配置，再启动流式请求。
 pub fn stream_simple(
     model: &Model,
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
-    let api_key = options
-        .base
-        .api_key
-        .clone()
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| {
-            AiError::new(
-                AiErrorKind::Auth,
-                format!("No API key for provider: {}", model.provider),
-            )
-        })?;
-    let base = build_base_options(model, context, Some(&options), Some(&api_key));
+    let api_key = request_api_key(model, &options.base)
+        .map_err(|message| AiError::new(AiErrorKind::Auth, message))?;
+    let base = build_base_options(model, context, Some(&options), api_key);
     let tool_choice = options.tool_choice.map(|choice| match choice {
         crate::types::ToolChoice::Auto => "auto".to_string(),
         crate::types::ToolChoice::None => "none".to_string(),
     });
 
-    let Some(reasoning) = options.reasoning else {
-        return Ok(stream(
-            model,
-            context,
-            GoogleOptions {
-                base,
-                tool_choice,
-                thinking: Some(GoogleThinkingOption {
-                    enabled: false,
-                    ..Default::default()
-                }),
-            },
-        ));
-    };
-    let clamped = clamp_thinking_level(model, model_to_thinking_level_to_model(reasoning));
-    if clamped == ModelThinkingLevel::Off {
-        return Ok(stream(
-            model,
-            context,
-            GoogleOptions {
-                base,
-                tool_choice,
-                thinking: Some(GoogleThinkingOption {
-                    enabled: false,
-                    ..Default::default()
-                }),
-            },
-        ));
-    }
-    let resolved = resolve_google_thinking_level(model, model_to_thinking_level(clamped))?;
-    let thinking = if uses_google_thinking_level(model) {
-        GoogleThinkingOption {
-            enabled: true,
-            budget_tokens: None,
-            level: Some(to_google_thinking_level(resolved)),
-        }
-    } else {
-        GoogleThinkingOption {
-            enabled: true,
-            budget_tokens: Some(get_google_budget(
-                model,
-                resolved,
-                options.thinking_budgets.as_ref(),
-                GoogleBudgetFlavor::GenerativeAi,
-            )),
-            level: None,
-        }
-    };
+    let thinking = build_simple_google_thinking(model, context, &options)?;
     Ok(stream(
         model,
         context,
@@ -419,18 +330,6 @@ pub fn stream_simple(
             thinking: Some(thinking),
         },
     ))
-}
-
-// ThinkingLevel → ModelThinkingLevel：一对一映射，`ModelThinkingLevel::Off` 没有对应输入。
-fn model_to_thinking_level_to_model(level: ThinkingLevel) -> ModelThinkingLevel {
-    match level {
-        ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
-        ThinkingLevel::Low => ModelThinkingLevel::Low,
-        ThinkingLevel::Medium => ModelThinkingLevel::Medium,
-        ThinkingLevel::High => ModelThinkingLevel::High,
-        ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
-        ThinkingLevel::Max => ModelThinkingLevel::Max,
-    }
 }
 
 fn now_unix_ms() -> i64 {

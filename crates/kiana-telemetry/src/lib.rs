@@ -72,7 +72,7 @@
 //!   不会被创建）；这与 TS 中回调 promise 永不完成、`finally` 不执行的可观察结果一致——注意
 //!   TS 丢弃 promise 本身不会取消 async 函数。未结算 span 不进 `find_traces`/`get_trace`，只有
 //!   `get_spans()` 能看到。
-//! - 内存实现的进程级身份注册表只增不减（TS 的 WeakMap 会被 GC），长驻进程需要知悉。
+//! - 内存实现的进程级身份注册表最多保留 4096 条 carrier，超出时按 FIFO 淘汰最早登记的条目。
 //! - 上面“安全与可移植性”的持久化禁令是核心约束：除 carrier 作为可选的关联诊断数据外，
 //!   context/span/backend 原生 trace 对象都不得落盘。
 //! - 公开签名在仓库根 `ARCHITECTURE.md` §4.9 中列为冻结契约：不要直接改签名；这些类型同时被
@@ -87,6 +87,7 @@
 //! 私有模块 `jsjson`/`jsval`/`timsort` 只在核对 JS 语义细节时阅读。
 
 pub mod capture;
+mod env;
 pub mod index;
 mod jsjson;
 pub mod json;
@@ -96,6 +97,7 @@ pub mod metrics;
 pub mod names;
 pub mod noop;
 pub mod otel;
+pub mod privacy_pipelines;
 pub mod render;
 pub mod store_conformance;
 pub mod testing;
@@ -140,6 +142,7 @@ pub use capture::{CAPTURE_MESSAGE_CONTENT_ENV, ContentCapture};
 pub use names as metric_names;
 pub use otel::{ExportOutcome, OtlpConfig, OtlpError, OtlpExporter, OtlpProtocol, log_record};
 pub use w3c::{
-    SpanId, TRACE_FLAG_SAMPLED, TRACEPARENT, TRACEPARENT_ENV, TRACESTATE, TRACESTATE_ENV,
-    TraceContext, TraceContextError, TraceId, TraceParent, validate_tracestate,
+    AlwaysOff, AlwaysOn, ParentBased, Sampler, SpanId, TRACE_FLAG_SAMPLED, TRACEPARENT,
+    TRACEPARENT_ENV, TRACESTATE, TRACESTATE_ENV, TraceContext, TraceContextError, TraceId,
+    TraceIdRatioBased, TraceParent, validate_tracestate,
 };

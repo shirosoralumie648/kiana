@@ -432,11 +432,18 @@ async fn crash_and_cancel_injected_failure_preserves_file_and_cleans_temp() {
     assert!(errors[0].message().contains(BEFORE_RENAME_FAILURE));
     assert!(storage.atomic_calls.load(Ordering::Relaxed) > 0);
     assert_eq!(fs::read(files.user_settings()).unwrap(), original);
-    let directory: Vec<_> = fs::read_dir(&files.agent)
+    let mut directory: Vec<_> = fs::read_dir(&files.agent)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(directory, [files.user_settings().to_path_buf()]);
+    directory.sort();
+    assert_eq!(
+        directory,
+        [
+            files.user_settings().to_path_buf(),
+            files.agent.join("settings.json.lockfile")
+        ]
+    );
     let reloaded = SettingsManager::from_storage(storage);
     assert_eq!(reloaded.get_theme().as_deref(), Some("dark"));
     assert!(reloaded.drain_errors().is_empty());

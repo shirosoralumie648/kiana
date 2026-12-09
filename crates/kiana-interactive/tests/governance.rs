@@ -42,7 +42,7 @@ fn every_d3a_object_registered() {
 }
 
 #[test]
-fn unconnected_has_phase_and_doc() {
+fn unconnected_has_phase_and_public_guide() {
     for (object, phase) in [
         (Object::Profile, Phase::S6),
         (Object::Scheduler, Phase::S6),
@@ -63,10 +63,20 @@ fn unconnected_has_phase_and_doc() {
             access => panic!("unexpected registration {access:?}"),
         };
         assert_eq!(disabled.phase, phase);
-        let (file, anchor) = disabled.doc_url.split_once('#').unwrap();
-        assert!(file.starts_with("docs/plans/") && file.ends_with(".md"));
-        assert!(!anchor.is_empty());
-        assert!(disabled.render(Locale::ZhCn).starts_with("未接入 · "));
+        let guide = if object == Object::RecoveryDeadLetter {
+            "docs/guide/troubleshooting.md#模型fleetwork-和工作流"
+        } else {
+            "docs/guide/interactive-mode.md#work-工作台"
+        };
+        assert_eq!(disabled.doc_url, guide);
+        assert_eq!(
+            disabled.render(Locale::ZhCn),
+            format!("未接入 · {} · {guide}", phase.as_str())
+        );
+        assert_eq!(
+            disabled.render(Locale::En),
+            format!("Unconnected · {} · {guide}", phase.as_str())
+        );
     }
 }
 

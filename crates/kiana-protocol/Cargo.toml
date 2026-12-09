@@ -1,0 +1,24 @@
+[package]
+name = "kiana-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Headless CLI/SDK 轻量协议层：result、control、stream-json 输入、权限回调与增量 JSONL 读取器。"
+
+[dependencies]
+indexmap = { workspace = true }
+kiana-json = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "=1.54.1", features = ["io-util"] }
+# UUID wire values need serde, without the workspace's native random generators.
+uuid = { version = "=1.29.0", features = ["serde"] }
+
+[dev-dependencies]
+insta = { workspace = true }
+tempfile = { workspace = true }
+tokio = { version = "=1.54.1", features = ["macros", "rt"] }

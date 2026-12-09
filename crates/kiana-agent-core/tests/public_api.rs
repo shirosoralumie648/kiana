@@ -51,6 +51,10 @@ use kiana_agent_core::types::{
 #[allow(unused_imports)]
 use kiana_agent_core::stream_fn::{get_default_stream_fn as _, set_default_stream_fn as _};
 
+fn serialize_json(value: &impl serde::Serialize) -> String {
+    String::from_utf8(serde_json::to_vec(value).expect("serialize")).expect("valid utf-8")
+}
+
 // ---------------------------------------------------------------------------
 // identity
 // ---------------------------------------------------------------------------
@@ -67,7 +71,7 @@ fn default_agent_identity_matches_ts() {
             attribution: Some(Some(kiana_ai::types::kiana_attribution())),
         }
     );
-    let json = serde_json::to_string(&identity).unwrap();
+    let json = serialize_json(&identity);
     assert_eq!(
         json,
         r#"{"attribution":{"name":"kiana","url":"https://kiana.dev","categories":["cli-agent"]}}"#
@@ -87,7 +91,7 @@ fn stream_fn_singleton_and_verbatim_missing_default_message() {
             .err()
             .expect("unset default must fail")
             .to_string(),
-        "No default stream function configured. Pass streamFn explicitly or call setDefaultStreamFn()."
+        "No default stream function configured. Set AgentOptions::stream_fn or call set_default_stream_fn()."
     );
 
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -121,7 +125,7 @@ fn agent_message_custom_role_round_trips_with_key_order() {
     assert!(custom.as_standard().is_none());
     // IndexMap 保持插入序：`role` 仍在第一位。
     assert_eq!(
-        serde_json::to_string(&custom).unwrap(),
+        serialize_json(&custom),
         r#"{"role":"notification","text":"Info","timestamp":7}"#
     );
 
@@ -134,7 +138,7 @@ fn agent_message_custom_role_round_trips_with_key_order() {
     assert_eq!(user.role(), "user");
     assert_eq!(user.timestamp(), Some(5));
     assert_eq!(
-        serde_json::to_string(&user).unwrap(),
+        serialize_json(&user),
         r#"{"role":"user","content":"hi","timestamp":5}"#
     );
 }
@@ -161,13 +165,12 @@ fn agent_event_json_shapes_match_ts() {
         args: serde_json::json!({"cmd": "ls"}),
     };
     assert_eq!(
-        serde_json::to_string(&start).unwrap(),
+        serialize_json(&start),
         r#"{"type":"tool_execution_start","toolCallId":"tc1","toolName":"bash","args":{"cmd":"ls"}}"#
     );
     assert_eq!(start.kind(), "tool_execution_start");
     // 反序列化同样接受 TS 的 camelCase 字段名（事件跨进程/落盘往返）。
-    let round_tripped: AgentEvent =
-        serde_json::from_str(&serde_json::to_string(&start).unwrap()).unwrap();
+    let round_tripped: AgentEvent = serde_json::from_str(&serialize_json(&start)).unwrap();
     assert_eq!(round_tripped, start);
 
     let update = AgentEvent::ToolExecutionUpdate {
@@ -177,7 +180,7 @@ fn agent_event_json_shapes_match_ts() {
         partial_result: serde_json::json!({"content": []}),
     };
     assert_eq!(
-        serde_json::to_string(&update).unwrap(),
+        serialize_json(&update),
         r#"{"type":"tool_execution_update","toolCallId":"tc1","toolName":"bash","args":{},"partialResult":{"content":[]}}"#
     );
 
@@ -189,7 +192,7 @@ fn agent_event_json_shapes_match_ts() {
         duration_ms: None,
     };
     assert_eq!(
-        serde_json::to_string(&end_without_duration).unwrap(),
+        serialize_json(&end_without_duration),
         r#"{"type":"tool_execution_end","toolCallId":"tc1","toolName":"bash","result":{"ok":true},"isError":false}"#
     );
 
@@ -202,12 +205,12 @@ fn agent_event_json_shapes_match_ts() {
         duration_ms: Some(12.0),
     };
     assert_eq!(
-        serde_json::to_string(&end_with_duration).unwrap(),
+        serialize_json(&end_with_duration),
         r#"{"type":"tool_execution_end","toolCallId":"tc1","toolName":"bash","result":null,"isError":true,"durationMs":12}"#
     );
     assert_eq!(end_with_duration.kind(), "tool_execution_end");
     let round_tripped_duration: AgentEvent =
-        serde_json::from_str(&serde_json::to_string(&end_with_duration).unwrap()).unwrap();
+        serde_json::from_str(&serialize_json(&end_with_duration)).unwrap();
     assert_eq!(round_tripped_duration, end_with_duration);
 
     let agent_end = AgentEvent::AgentEnd {
@@ -216,7 +219,7 @@ fn agent_event_json_shapes_match_ts() {
         ],
     };
     assert_eq!(
-        serde_json::to_string(&agent_end).unwrap(),
+        serialize_json(&agent_end),
         r#"{"type":"agent_end","messages":[{"role":"user","content":"hi","timestamp":5}]}"#
     );
 
@@ -294,7 +297,7 @@ fn agent_tool_result_json_shape() {
         terminate: None,
     };
     assert_eq!(
-        serde_json::to_string(&result).unwrap(),
+        serialize_json(&result),
         r#"{"content":[{"type":"text","text":"done"}],"details":{"path":"a"},"isError":true}"#
     );
 
@@ -307,7 +310,7 @@ fn agent_tool_result_json_shape() {
         terminate: Some(true),
     };
     assert_eq!(
-        serde_json::to_string(&full).unwrap(),
+        serialize_json(&full),
         r#"{"content":[],"details":{},"structuredContent":{"ok":true},"terminate":true}"#
     );
 }
@@ -321,7 +324,7 @@ fn agent_tool_result_null_details_is_omitted_on_output() {
     assert_eq!(result.details, serde_json::Value::Null);
     assert_eq!(result.structured_content, Some(serde_json::Value::Null));
     assert_eq!(
-        serde_json::to_string(&result).unwrap(),
+        serialize_json(&result),
         r#"{"content":[],"structuredContent":null}"#
     );
 }
@@ -347,24 +350,21 @@ fn agent_tool_call_outcome_json_shape() {
         duration_ms: Some(12.0),
     };
     assert_eq!(
-        serde_json::to_string(&outcome).unwrap(),
+        serialize_json(&outcome),
         r#"{"toolCall":{"type":"toolCall","id":"tc1","name":"bash","arguments":{}},"result":{"content":[],"details":{}},"isError":false,"durationMs":12}"#
     );
 }
 
 #[test]
 fn hook_result_json_shapes() {
-    assert_eq!(
-        serde_json::to_string(&BeforeToolCallResult::default()).unwrap(),
-        "{}"
-    );
+    assert_eq!(serialize_json(&BeforeToolCallResult::default()), "{}");
     let blocked = BeforeToolCallResult {
         block: Some(true),
         reason: Some("bash is disabled".into()),
         terminate: None,
     };
     assert_eq!(
-        serde_json::to_string(&blocked).unwrap(),
+        serialize_json(&blocked),
         r#"{"block":true,"reason":"bash is disabled"}"#
     );
 
@@ -377,7 +377,7 @@ fn hook_result_json_shapes() {
         terminate: Some(true),
     };
     assert_eq!(
-        serde_json::to_string(&after).unwrap(),
+        serialize_json(&after),
         r#"{"content":[{"type":"text","text":"override"}],"details":{"audited":true},"terminate":true}"#
     );
 }
@@ -389,44 +389,29 @@ fn hook_result_json_shapes() {
 #[test]
 fn string_literal_unions_serialize_verbatim() {
     assert_eq!(
-        serde_json::to_string(&ToolExecutionMode::Sequential).unwrap(),
+        serialize_json(&ToolExecutionMode::Sequential),
         "\"sequential\""
     );
+    assert_eq!(serialize_json(&ToolExecutionMode::Parallel), "\"parallel\"");
+    assert_eq!(serialize_json(&QueueMode::All), "\"all\"");
+    assert_eq!(serialize_json(&QueueMode::OneAtATime), "\"one-at-a-time\"");
+    assert_eq!(serialize_json(&ThinkingLevel::Off), "\"off\"");
+    assert_eq!(serialize_json(&ThinkingLevel::Xhigh), "\"xhigh\"");
+    assert_eq!(serialize_json(&ThinkingLevel::Max), "\"max\"");
     assert_eq!(
-        serde_json::to_string(&ToolExecutionMode::Parallel).unwrap(),
-        "\"parallel\""
-    );
-    assert_eq!(serde_json::to_string(&QueueMode::All).unwrap(), "\"all\"");
-    assert_eq!(
-        serde_json::to_string(&QueueMode::OneAtATime).unwrap(),
-        "\"one-at-a-time\""
-    );
-    assert_eq!(
-        serde_json::to_string(&ThinkingLevel::Off).unwrap(),
-        "\"off\""
-    );
-    assert_eq!(
-        serde_json::to_string(&ThinkingLevel::Xhigh).unwrap(),
-        "\"xhigh\""
-    );
-    assert_eq!(
-        serde_json::to_string(&ThinkingLevel::Max).unwrap(),
-        "\"max\""
-    );
-    assert_eq!(
-        serde_json::to_string(&kiana_agent_core::types::ReplayPolicy::Never).unwrap(),
+        serialize_json(&kiana_agent_core::types::ReplayPolicy::Never),
         "\"never\""
     );
     assert_eq!(
-        serde_json::to_string(&kiana_agent_core::types::ReplayPolicy::Safe).unwrap(),
+        serialize_json(&kiana_agent_core::types::ReplayPolicy::Safe),
         "\"safe\""
     );
     assert_eq!(
-        serde_json::to_string(&kiana_agent_core::types::AgentTurnDecision::Continue).unwrap(),
+        serialize_json(&kiana_agent_core::types::AgentTurnDecision::Continue),
         r#"{"action":"continue"}"#
     );
     assert_eq!(
-        serde_json::to_string(&kiana_agent_core::types::AgentTurnDecision::End).unwrap(),
+        serialize_json(&kiana_agent_core::types::AgentTurnDecision::End),
         r#"{"action":"end"}"#
     );
 }
@@ -590,7 +575,7 @@ fn agent_tool_result_omits_absent_details_like_json_stringify() {
         is_error: None,
         terminate: None,
     };
-    assert_eq!(serde_json::to_string(&result).unwrap(), r#"{"content":[]}"#);
+    assert_eq!(serialize_json(&result), r#"{"content":[]}"#);
 
     // 非缺省的 details 照常写出（`createErrorToolResult` 用 `details: {}`）。
     let error_result = AgentToolResult::<serde_json::Value> {
@@ -602,7 +587,7 @@ fn agent_tool_result_omits_absent_details_like_json_stringify() {
         terminate: None,
     };
     assert_eq!(
-        serde_json::to_string(&error_result).unwrap(),
+        serialize_json(&error_result),
         r#"{"content":[],"details":{}}"#
     );
 
@@ -619,10 +604,7 @@ fn agent_tool_result_omits_absent_details_like_json_stringify() {
         is_error: None,
         terminate: None,
     };
-    assert_eq!(
-        serde_json::to_string(&optional).unwrap(),
-        r#"{"content":[]}"#
-    );
+    assert_eq!(serialize_json(&optional), r#"{"content":[]}"#);
 }
 
 // ---------------------------------------------------------------------------
@@ -662,7 +644,7 @@ fn custom_message_serializes_with_json_stringify_semantics() {
             .unwrap();
     assert!(matches!(custom, AgentMessage::Custom(_)));
     assert_eq!(
-        serde_json::to_string(&custom).unwrap(),
+        serialize_json(&custom),
         r#"{"role":"notification","a":1,"b":0,"big":9007199254740992}"#
     );
 
@@ -672,7 +654,7 @@ fn custom_message_serializes_with_json_stringify_semantics() {
     let keys: AgentMessage =
         serde_json::from_str(r#"{"role":"notification","2":"two","1":"one","x":"x"}"#).unwrap();
     assert_eq!(
-        serde_json::to_string(&keys).unwrap(),
+        serialize_json(&keys),
         r#"{"1":"one","2":"two","role":"notification","x":"x"}"#
     );
 
@@ -682,7 +664,7 @@ fn custom_message_serializes_with_json_stringify_semantics() {
     let numbers: AgentMessage =
         serde_json::from_str(r#"{"role":"n","a":1e21,"b":1e-7,"c":0.000001}"#).unwrap();
     assert_eq!(
-        serde_json::to_string(&numbers).unwrap(),
+        serialize_json(&numbers),
         r#"{"role":"n","a":1e+21,"b":1e-7,"c":0.000001}"#
     );
 
@@ -703,7 +685,7 @@ fn event_and_tool_result_json_payloads_serialize_like_json_stringify() {
         partial_result: serde_json::json!({"big": 9007199254740993u64}),
     };
     assert_eq!(
-        serde_json::to_string(&update).unwrap(),
+        serialize_json(&update),
         r#"{"type":"tool_execution_update","toolCallId":"tc1","toolName":"calc","args":{"n":1,"negZero":0},"partialResult":{"big":9007199254740992}}"#
     );
 
@@ -716,7 +698,7 @@ fn event_and_tool_result_json_payloads_serialize_like_json_stringify() {
         terminate: None,
     };
     assert_eq!(
-        serde_json::to_string(&result).unwrap(),
+        serialize_json(&result),
         r#"{"content":[],"details":{"ratio":1,"negZero":0},"structuredContent":{"n":1}}"#
     );
 
@@ -729,7 +711,7 @@ fn event_and_tool_result_json_payloads_serialize_like_json_stringify() {
         duration_ms: None,
     };
     assert_eq!(
-        serde_json::to_string(&end).unwrap(),
+        serialize_json(&end),
         r#"{"type":"tool_execution_end","toolCallId":"tc1","toolName":"calc","result":{"content":[],"details":null,"n":1},"isError":false}"#
     );
 }
@@ -759,7 +741,7 @@ fn agent_message_standard_serializes_like_json_stringify() {
         let message: AgentMessage = serde_json::from_str(line)
             .unwrap_or_else(|err| panic!("golden #{i} must deserialize: {err}"));
         assert_eq!(
-            serde_json::to_string(&message).unwrap(),
+            serialize_json(&message),
             line,
             "golden #{i} must re-serialize byte-identically"
         );
@@ -783,7 +765,7 @@ fn agent_message_standard_deserializes_js_decimals_like_json_parse() {
     assert_eq!(assistant.usage.cost.input.to_bits(), 0x3f2f_f2e4_8e8a_71df);
     assert_eq!(assistant.usage.cost.output.to_bits(), 0x3f9a_1533_6deb_95e5);
     // 重新写出仍是完整精度（JS 的 `Number.prototype.toString` 最短往返表示）。
-    assert_eq!(serde_json::to_string(&message).unwrap(), line);
+    assert_eq!(serialize_json(&message), line);
 }
 
 fn zero_usage() -> kiana_ai::types::Usage {
@@ -818,7 +800,7 @@ fn agent_tool_result_usage_serializes_with_js_numbers() {
         terminate: None,
     };
     assert_eq!(
-        serde_json::to_string(&result).unwrap(),
+        serialize_json(&result),
         r#"{"content":[],"details":{},"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}"#
     );
 
@@ -834,9 +816,7 @@ fn agent_tool_result_usage_serializes_with_js_numbers() {
         terminate: None,
     };
     assert!(
-        serde_json::to_string(&tiny)
-            .unwrap()
-            .contains(r#""cost":{"input":0.000005,"#),
+        serialize_json(&tiny).contains(r#""cost":{"input":0.000005,"#),
         "cost must use JS number formatting"
     );
 }
@@ -851,7 +831,7 @@ fn agent_event_turn_end_tool_results_use_js_numbers() {
         message: serde_json::from_str(r#"{"role":"user","content":"hi","timestamp":1}"#).unwrap(),
         tool_results: vec![tool_result],
     };
-    let json = serde_json::to_string(&event).unwrap();
+    let json = serialize_json(&event);
     assert!(
         json.contains(
             r#""usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}"#
@@ -871,7 +851,7 @@ fn agent_event_message_update_partial_uses_js_numbers() {
             }),
         },
     };
-    let json = serde_json::to_string(&event).unwrap();
+    let json = serialize_json(&event);
     assert!(
         json.contains(r#""cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}"#),
         "message_update partial usage must use JS number formatting, got {json}"

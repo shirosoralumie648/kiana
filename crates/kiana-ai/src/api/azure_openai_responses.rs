@@ -58,7 +58,7 @@
 //! - 返回的流是一次性的：后台任务只写一次 `done`/`error` 并 `end`；`push` 的返回值被
 //!   忽略（`let _ =`），`done` 之后的推送不会再产生事件；
 //! - `output.api` 固定为字面量 `"azure-openai-responses"`，不是 `model.api`；
-//! - 请求体与 TS 逐字节对齐（fixture `tests/fixtures/api-openai/azure_request.json`）：
+//! - 请求体快照见 `tests/fixtures/api-openai/azure_request.json`：
 //!   `store: false` 与字段集合/顺序由该 fixture 锁定；`supportsStrictMode` 与
 //!   `max_output_tokens` 下限在该 fixture 中被显式 `true` 和较大的 `maxTokens`（1234）
 //!   绕过，并非由它锁定。
@@ -103,12 +103,12 @@ use crate::utils::transcript::{get_declared_tools, resolve_transcript, resolve_t
 /// 传给 `convert_responses_messages` 的允许集合：只有目标模型 provider 在这个集合里时，
 /// 历史工具调用 id 才按 Responses 的 `call_id|item_id` 两段式解析；否则整串按普通 id
 /// 净化。新增 provider 时需确认是否应加入，否则历史工具调用回放格式会退化。
-pub const AZURE_TOOL_CALL_PROVIDERS: [&str; 4] = ["openai", "openai-codex", "opencode", "azure"];
+pub const AZURE_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "openai-codex", "azure"];
 /// `OPENAI_RESPONSES_MIN_OUTPUT_TOKENS`。
 ///
 /// `max_output_tokens` 的下限：调用方给了非零 `max_tokens` 时取
 /// `max(max_tokens, 16)`，与 TS 的 `Math.max(options.maxTokens, 16)` 一致。
-const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u64 = 16;
+pub const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u64 = 16;
 
 /// `AzureOpenAIResponsesOptions`（TS：`AzureEndpointOptions` 的扩展）。
 ///
@@ -644,13 +644,13 @@ async fn run_azure_inner(
         timeout_ms: options.base.timeout_ms,
     };
     let client = azure_http_client(&options.base);
-    // 重试、超时与取消都在这一层；返回的 last_failure 是最后一次失败的快照。
     let (response, last_failure) = request_with_retry(
         client,
         request,
         options.base.signal.clone(),
         options.base.max_retries,
         options.base.max_retry_delay_ms,
+        true,
     )
     .await;
     let response = response.map_err(|error| AzureRunError {
@@ -918,7 +918,7 @@ pub fn azure_openai_responses_api() -> Arc<dyn ProviderStreams> {
 
 #[cfg(test)]
 mod golden {
-    //! 与 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）逐字节对照的请求黄金测试。
+    //! Azure 请求 JSON 的快照测试。
     //!
     //! fixture 同时锁定 URL（含 `api-version` 合并）、请求体字段顺序与关键 header；断言用
     //! `js_stringify` 比较整个参数对象。

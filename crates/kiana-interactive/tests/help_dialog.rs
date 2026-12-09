@@ -12,12 +12,12 @@ fn snapshot_text(text: &str) -> String {
 #[tokio::test]
 async fn tabs_filter_and_close() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(
             host.runtime,
             InteractiveModeOptions {
-                terminal: Some(Box::new(common::TestTerminal::with_size(80, 64))),
+                terminal: Some(Box::new(common::TestTerminal::with_size(80, 70))),
                 ..Default::default()
             },
         );
@@ -30,6 +30,12 @@ async fn tabs_filter_and_close() {
         let commands = mode.test_selector_render_text();
         assert!(commands.contains("/autocompact"));
         assert!(commands.contains("/usage"));
+        for command in ["/fleet", "/workflow", "/charter"] {
+            assert!(
+                commands.contains(command),
+                "{command} is missing from /help"
+            );
+        }
         insta::assert_snapshot!("commands", snapshot_text(&commands));
         mode.test_ui_handle_input("query-with-no-matches");
         assert!(
@@ -47,7 +53,7 @@ async fn tabs_filter_and_close() {
 #[tokio::test]
 async fn narrow_commands_scroll_without_shortening_names() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(
             host.runtime,

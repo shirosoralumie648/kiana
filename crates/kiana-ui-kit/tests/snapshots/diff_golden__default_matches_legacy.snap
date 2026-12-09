@@ -1,6 +1,0 @@
----
-source: crates/kiana-ui-kit/tests/diff_golden.rs
-expression: output
----
-<ESC>[38;2;234;127;129m-1 foo <ESC>[7mbar<ESC>[27m<ESC>[39m
-<ESC>[38;2;104;183;141m+1 foo <ESC>[7mbaz<ESC>[27m<ESC>[39m

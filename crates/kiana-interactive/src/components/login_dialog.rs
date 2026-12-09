@@ -6,7 +6,7 @@
 //! ## 与 TS 的表示差异
 //!
 //! * TS 的 `TUI` 只用到 `requestRender()`；Rust 侧收窄为
-//!   [`RequestRenderCallback`]（`Rc<dyn Fn()>`，与 `kiana-ui-kit::AuthUrlComponent` 同一约定）。
+//!   [`RequestRenderCallback`]（`Rc<dyn Fn()>`，与 `kiana-tui::ui_kit::AuthUrlComponent` 同一约定）。
 //! * TS 的 `AbortController` → [`CancellationToken`]（ARCHITECTURE §4.2）；`signal` 返回
 //!   票据的克隆。
 //! * TS 的 `Promise<string>`（`showManualInput` / `showPrompt`）→
@@ -51,17 +51,17 @@ use std::rc::Rc;
 use futures::channel::oneshot;
 use kiana_ai::auth::oauth_compat::OAuthDeviceCodeInfo;
 use kiana_ai::auth::types::AuthInfoLink;
-use kiana_theme::ThemeColor;
 use kiana_tui::components::input::Input;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::components::truncated_text::TruncatedText;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Container, Focusable, TuiMouseEvent, TuiMouseEventResult};
-use kiana_ui_kit::auth_url::AuthUrlComponent;
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::key_hint;
+use kiana_tui::ui_kit::auth_url::AuthUrlComponent;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::key_hint;
 use tokio_util::sync::CancellationToken;
 
 /// 剪贴板复制（TS `copyToClipboard`）：`Err` 的 `String` 是 `error.message`。
@@ -109,14 +109,14 @@ pub type LoginPromptResult = Result<String, LoginCancelledError>;
 
 /// 按全局主题着色（TS `theme.fg(token, str)`）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 /// TS `theme.bold(text)`。
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }

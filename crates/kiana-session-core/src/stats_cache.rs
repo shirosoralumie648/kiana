@@ -21,7 +21,6 @@ pub use crate::stats::report_to_json;
 
 const SCHEMA_VERSION: u32 = 1;
 const EXCLUSIVE_MAX_AGE: Duration = Duration::from_secs(600);
-
 /// The path is normally `<agentDir>/stats-cache.json`.
 #[derive(Debug, Clone)]
 pub struct StatsCache {
@@ -29,10 +28,11 @@ pub struct StatsCache {
 }
 
 impl StatsCache {
+    /// Creates a statistics cache handle for the supplied file path.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
-
+    /// Computes session statistics, reusing compatible cached file summaries.
     pub fn scan(
         &self,
         sessions_dir: impl AsRef<Path>,
@@ -40,7 +40,7 @@ impl StatsCache {
     ) -> Result<StatsReport, StatsError> {
         self.scan_with_cancel(sessions_dir, filter, || false)
     }
-
+    /// Computes cached session statistics while checking for cancellation.
     pub fn scan_with_cancel(
         &self,
         sessions_dir: impl AsRef<Path>,

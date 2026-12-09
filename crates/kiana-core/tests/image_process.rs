@@ -66,12 +66,12 @@ fn write_i32_le(buffer: &mut [u8], offset: usize, value: i32) {
 }
 
 fn expect_png_magic(base64_data: &str) {
-    let buffer = kiana_tui::terminal_image::base64_decode(base64_data);
+    let buffer = kiana_core::base64_decode(base64_data);
     assert_eq!(&buffer[0..4], &[0x89, 0x50, 0x4e, 0x47]);
 }
 
 fn decode(base64_data: &str) -> Vec<u8> {
-    kiana_tui::terminal_image::base64_decode(base64_data)
+    kiana_core::base64_decode(base64_data)
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +175,7 @@ fn reports_the_conversion_failure_message_for_unsupported_formats() {
 
 #[test]
 fn reports_the_resize_failure_message_when_the_byte_limit_is_unreachable() {
-    let tiny_png = kiana_tui::terminal_image::base64_decode(
+    let tiny_png = kiana_core::base64_decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
     );
     let result = process_image(
@@ -200,7 +200,7 @@ fn reports_the_resize_failure_message_when_the_byte_limit_is_unreachable() {
 
 #[test]
 fn normalizes_jpg_and_parameterized_mime_types() {
-    let tiny_png = kiana_tui::terminal_image::base64_decode(
+    let tiny_png = kiana_core::base64_decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
     );
     // `image/png; charset=binary` 的 base 是 image/png → 不转换、不缩放。
@@ -259,7 +259,7 @@ fn puts_the_conversion_hint_before_the_dimension_note() {
 
 #[test]
 fn returns_the_original_bytes_when_auto_resize_is_disabled() {
-    let tiny_png = kiana_tui::terminal_image::base64_decode(
+    let tiny_png = kiana_core::base64_decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
     );
     let result = process_image(

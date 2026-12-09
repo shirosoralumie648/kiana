@@ -60,6 +60,52 @@ fn load_from(subdir: &str) -> kiana_resources::skills::LoadSkillsResult {
     })
 }
 
+#[cfg(unix)]
+#[test]
+fn should_skip_symlink_loops_and_over_depth_skills_with_warnings() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    symlink(".", root.join("loop")).expect("directory loop");
+    symlink("b", root.join("a")).expect("first cyclic link");
+    symlink("a", root.join("b")).expect("second cyclic link");
+    fs::create_dir(root.join("kept")).expect("skill directory");
+    fs::write(
+        root.join("kept/SKILL.md"),
+        "---\nname: kept\ndescription: A valid skill\n---\n",
+    )
+    .expect("skill");
+    let deep = (0..33).fold(root.to_path_buf(), |path, _| path.join("nested"));
+    fs::create_dir_all(&deep).expect("nested directories");
+    fs::write(
+        deep.join("SKILL.md"),
+        "---\nname: hidden\ndescription: Too deep\n---\n",
+    )
+    .expect("deep skill");
+
+    let result = load_skills_from_dir(LoadSkillsFromDirOptions {
+        dir: path_string(root),
+        source: "test".into(),
+    });
+    assert_eq!(result.skills.len(), 1);
+    assert_eq!(result.skills[0].name, "kept");
+    for name in ["loop", "a", "b"] {
+        let path = root.join(name);
+        assert!(result.diagnostics.iter().any(|diag| {
+            diag.kind == DiagnosticKind::Warning
+                && diag.path.as_deref() == path.to_str()
+                && diag.message.contains("cycle")
+        }));
+    }
+    assert!(result.diagnostics.iter().any(|diag| {
+        diag.kind == DiagnosticKind::Warning
+            && diag.path.as_deref() == deep.to_str()
+            && diag.message.contains("Maximum scan depth")
+    }));
+}
+
 // ---------------------------------------------------------------------------
 // loadSkillsFromDir
 // ---------------------------------------------------------------------------

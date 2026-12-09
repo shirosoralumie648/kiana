@@ -1,90 +1,8 @@
-//! runtime/worker.ts：worker 线程入口。
+//! Worker VM 启动、消息转发与退出通知。
 //!
-//! TS 源：`packages/codemode/src/runtime/worker.ts`（39 行）。
-//!
-//! 一个 worker 在一个全新的 QuickJS VM（独立的 wasm 实例）里跑一个脚本，把工具调用与输出转给
-//! 宿主，并报告结果。脚本结算、超时或被取消后由宿主终止 worker；worker 存在的意义是让自旋
-//! 脚本永远不阻塞宿主线程。
-//!
-//! TS 的模块顶层就是入口（`if (parentPort) main(workerData).catch(…)`）：导入即启动。Rust 没有
-//! 可执行模块顶层的等价物，因此入口是显式的 [`run_worker`]；[`spawn_worker_thread`] 在一个
-//! `std::thread` 上跑它：`startVm` 的 rejection 变成 `crash`（对应 TS 顶层 `.catch`），
-//! 而 panic 由入口的 `catch_unwind` 变成 `error` 事件后照常 `exit`。
-//!
-//! # 顺序（固定契约，逐条）
-//!
-//! 1. `interrupt = new Int32Array(data.interrupt)`：中断标志与宿主共享（[`interrupted`]）；
-//! 2. `session = await startVm({data, wasm: data.wasm, post, shouldInterrupt})`——VM 活到宿主
-//!    terminate，因此**永不 dispose**；
-//! 3. **之后**才安装宿主消息监听（`parentPort.on("message", …)`）：启动期间到达的 result 会在
-//!    端口上排队（[`tokio::sync::mpsc`] 的缓冲区），等监听器装上后再交付；
-//! 4. `startVm` 失败（VM 建不起来）→ `crash` 消息，文本是 `${error.name}: ${error.message}`
-//!    （非 `Error` 时是 `String(error)`，对应 [`StartVmError`] 的 `Display`）。
-//!
-//! # 后端接线
-//!
-//! `startVm` 属于 `runtime/vm.rs`（另一个单元）。worker 线程按以下顺序取实现：
-//!
-//! 1. 显式参数（[`spawn_worker_thread_with`] 注入，测试用）；
-//! 2. 进程级注册表（[`set_start_vm`]）；
-//! 3. feature `wasm` 打开时，内置适配器直接调用 `runtime::vm::start_vm`：把 [`WorkerStart`]
-//!    映射成 `StartVmOptions`（`WorkerWasm` downcast 回 `CodemodeWasmModule`，`post` /
-//!    `should_interrupt` 原样传递），并用 `Mutex` 把 vm 单元 `&mut self` 的会话包成这里的
-//!    `&self` 接缝。
-//!
-//! 都没有时 post 一条明确的 `crash`（内部接线错误）。默认构建（`default = ["wasm"]`）里
-//! `default_start_vm` 恒返回 `Some`，所以正常宿主路径走不到；关掉 `wasm` 时宿主会更早地在
-//! `load_quickjs_wasm` 失败。只有绕过宿主的 `load_wasm`、直接调用 [`run_worker`] 或
-//! [`spawn_worker_thread`] / [`spawn_worker_thread_with`] 且未注入、未注册后端时才可能看到它。
-//!
-//! # 执行模型：worker 线程与 VM 线程
-//!
-//! 本文件只负责 worker 这一层。默认后端（`runtime/vm.rs` 的 `start_vm`）还会为每个 VM 再起
-//! 一条专用线程，[`VmSession::deliver`] 通过通道把命令交给它并同步等待；因此一次默认后端的
-//! worker 执行至少涉及两条线程：
-//!
-//! - **worker 线程**（[`spawn_worker_thread`] 创建）：建一个 current-thread Tokio 运行时，
-//!   在 [`run_worker`] 里按到达顺序把宿主消息交给会话。默认后端下它不执行 JavaScript。
-//! - **VM 线程**（`runtime/vm.rs` 内部）：真正跑 wasm/QuickJS；`WorkerStart::post` 回调也在
-//!   这里同步触发。
-//!
-//! 由此有两个约束：
-//!
-//! - [`VmSession::deliver`] 是同步的，脚本可以运行任意久才交还控制权，所以 worker 线程一次
-//!   只处理一条宿主消息，后续消息在 [`tokio::sync::mpsc`] 的无界队列里排队；
-//! - [`spawn_worker_thread_with`] 返回时 VM 可能还没建好，但消息队列已经存在，宿主可以立刻
-//!   `post`，启动期间到达的结果不会丢。
-//!
-//! # 生命周期与失败出口
-//!
-//! 1. 三个后端来源都没有 → 一条 `crash`，[`run_worker`] 返回；
-//! 2. `start_vm` 返回 `Err(StartVmError)` → 一条 `crash`（文本为 `name: message`），
-//!    [`run_worker`] 返回；
-//! 3. 正常路径：`inbound` 的所有发送端被丢弃（[`WorkerHandle::terminate`] 取走唯一的生产者）
-//!    → `recv()` 得到 `None` → [`run_worker`] 返回，`dispose()` 从不显式调用；
-//! 4. 消息循环内 panic（注入的 `start_vm` 或 `deliver`）→ 线程入口的 `catch_unwind` 先上报
-//!    `WorkerObserver::error`，随后照常上报 `exit`，这样 `runtime/host.rs` 的记账
-//!    （release、`exited`）不会丢；
-//! 5. 线程入口最后**总是**上报 `exit`：`terminate()` 被调用过是 `1`，否则 `0`。它只表示这条
-//!    `std::thread` 结束：会话 Drop 只向 VM 线程发 `Stop`、不 join，VM 线程可能尚未处理它；
-//!    但 [`VmSession::deliver`] 是同步的，`run_worker` 只有在 `deliver` 返回之后才会走到
-//!    `recv()` 的 `None` 出口，所以上报 `exit` 时脚本已经停下（不再执行 JavaScript）。
-//!
-//! # 协议边界
-//!
-//! 宿主 → worker：[`WorkerHandle::post`] 把 [`HostToWorkerMessage`] 序列化成
-//! [`serde_json::Value`]（模拟 Node `postMessage` 的结构化克隆），[`run_worker`] 先用
-//! [`is_host_message`] 只按 `type` 过滤，再完整反序列化成 [`HostToWorkerMessage`]。守卫放行但
-//! 字段不合协议的值会让反序列化失败：这时发一条 `crash` 并继续循环（TS 不做第二步解析；真实
-//! 宿主不会发出这种值）。
-//!
-//! worker → 宿主：不经过 [`WorkerHandle`]；`WorkerStart::post` 回调直接调用
-//! `WorkerObserver::message`，由 `runtime/host.rs` 的观察者过滤 Node `--watch` 通知后交给执行层。
-//!
-//! # 改动影响
-//!
-//! `runtime/host.rs` 依赖 `exit` 事件做 release 与 `exited` 结算；`tests/worker_lifetime.rs`
-//! 钉住了 panic → error + exit、`terminate`/`unref` 顺序以及默认后端的端到端结果。
+//! Worker 线程按顺序等待每条 VM 命令；JavaScript 在专用 VM 线程执行。宿主终止时关闭
+//! 消息队列并设置强停标志。内置 VM 的关闭完成后，worker 才报告退出和释放准入配额。
+//! 注入的 VM 后端继续通过同一消息协议和退出回调与宿主通信。
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -140,24 +58,12 @@ impl std::fmt::Display for StartVmError {
 
 impl std::error::Error for StartVmError {}
 
-/// VM 会话（TS: `vm.ts#VmSession`）。
-///
-/// `deliver(message)` 交一条工具结果给 VM 并跑到它再次等待；`dispose()` 释放 wasm 实例。
-/// worker 这里**永不** dispose（VM 活到宿主 terminate）。
-///
-/// # 调用约束
-///
-/// - 两个方法都是同步调用：`deliver` 要等 VM 跑完当前这一轮（脚本可能继续执行任意久，直到
-///   它再次等待或结束）才返回，所以 [`run_worker`] 的消息循环天然是串行的；
-/// - `Send + Sync` 只表示可以跨线程共享，不表示可以并发进入同一个 VM。默认后端用 `Mutex`
-///   包住 `runtime/vm.rs` 的会话（它需要 `&mut self`）来适配这里的 `&self` 接缝，锁的范围
-///   覆盖整个 `deliver`；
-/// - `dispose` 之后不得再使用会话；默认后端的 `dispose` 只执行一次。
+/// Worker 上的 VM 会话。投递按顺序进行，等待当前轮次让出后才继续。
 pub trait VmSession: Send + Sync {
-    /// TS: `session.deliver(message)`。
-    fn deliver(&self, message: HostToWorkerMessage);
-    /// TS: `session.dispose()`。
-    fn dispose(&self);
+    /// 交付一条工具结果并等待本轮执行结束。
+    fn deliver(&self, message: HostToWorkerMessage) -> BoxFuture<'_, ()>;
+    /// 等待 VM 资源释放。
+    fn dispose(&self) -> BoxFuture<'_, ()>;
 }
 
 /// `startVm(options)`（TS: `vm.ts#startVm`），由 vm 单元实现并注册。
@@ -192,6 +98,8 @@ pub struct WorkerStart {
     pub post: WorkerPost,
     /// 中断轮询（TS: `() => Atomics.load(interrupt, 0) !== 0`）。
     pub should_interrupt: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// 宿主终止时置位，供 Wasmtime epoch 中断使用。
+    pub force_stop: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for WorkerStart {
@@ -269,12 +177,20 @@ pub fn is_host_message(message: &Value) -> bool {
 /// - `start_vm`：显式注入的后端（测试用）；`None` 时依次回退到进程级注册表与内置适配器。
 ///
 /// 函数没有返回值：启动失败与协议解析失败都变成一条 `crash`，循环内的 panic 由线程入口的
-/// `catch_unwind` 接住。正常返回只发生在 `inbound` 关闭之后；返回时会话随 `Arc` 释放，默认
-/// 后端的会话 Drop 只通知 VM 线程 Stop、不 join（`runtime/vm.rs` 的 `Handle::drop`）。
+/// `catch_unwind` 接住。正常路径在 `inbound` 关闭后等待会话释放。
 pub async fn run_worker(
+    start: WorkerStart,
+    inbound: mpsc::UnboundedReceiver<Value>,
+    start_vm: Option<StartVm>,
+) {
+    run_worker_with_ready(start, inbound, start_vm, None).await;
+}
+
+async fn run_worker_with_ready(
     start: WorkerStart,
     mut inbound: mpsc::UnboundedReceiver<Value>,
     start_vm: Option<StartVm>,
+    on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     // 先克隆 post：`start` 之后按值交给 start_vm，但启动失败时还要用它发 `crash`。
     let post = Arc::clone(&start.post);
@@ -282,18 +198,26 @@ pub async fn run_worker(
         post(WorkerToHostMessage::Crash { message });
     };
     // 后端只在入口解析一次：显式注入 > 进程级注册表 > feature 内置适配器。
-    let Some(start_vm) = start_vm
-        .or_else(registered_start_vm)
-        .or_else(default_start_vm)
-    else {
-        // 连 VM 都不存在，只能把接线错误当 `crash` 发出去；线程入口随后仍会发 `exit`。
-        crash(
-            "Error: the QuickJS VM backend is not registered (call kiana_codemode::runtime::worker::set_start_vm)"
-                .to_string(),
-        );
-        return;
+    let start_vm = match start_vm.or_else(registered_start_vm) {
+        Some(start_vm) => {
+            if let Some(on_ready) = on_ready {
+                on_ready();
+            }
+            start_vm
+        }
+        None => match default_start_vm(on_ready) {
+            Some(start_vm) => start_vm,
+            None => {
+                crash(
+                    "Error: the QuickJS VM backend is not registered (call kiana_codemode::runtime::worker::set_start_vm)"
+                        .to_string(),
+                );
+                return;
+            }
+        },
     };
     // 1–2. 起 VM（`interrupt` 由 `WorkerStart::should_interrupt` 闭包持有）。
+    let force_stop = Arc::clone(&start.force_stop);
     let session = match start_vm(start).await {
         Ok(session) => session,
         Err(error) => {
@@ -301,24 +225,24 @@ pub async fn run_worker(
             return;
         }
     };
-    // 3. VM 存在之后才安装监听；`session` 永不 dispose。
+    // VM 启动完成后按入队顺序投递。
     while let Some(message) = inbound.recv().await {
+        if force_stop.load(Ordering::SeqCst) {
+            break;
+        }
         if !is_host_message(&message) {
             // 与 TS 的 `isHostToWorkerMessage` 一致：只认 `type: "result"`，其余端口消息
             // 静默丢弃（守卫不校验其它字段，坏字段留给下一步的反序列化报错）。
             continue;
         }
         match serde_json::from_value::<HostToWorkerMessage>(message) {
-            // `deliver` 同步跑到 VM 再次等待才返回，因此这里天然一次只投递一条。
-            Ok(message) => session.deliver(message),
+            Ok(message) => session.deliver(message).await,
             // 解析失败说明宿主发来了不符合冻结协议的 JSON：上报 `crash` 后循环继续接收
             // （执行层收到 crash 后已结算，后续消息通常不会再被处理）。
             Err(error) => crash(format!("Error: {error}")),
         }
     }
-    // 发送端已全部丢弃（`terminate()` 取走了唯一的生产者）：默认后端的会话在这里随 `Arc`
-    // 释放，其 Drop 只发 Stop、不 join，所以不会等 VM 线程处理完 Stop。循环能走到这里，
-    // 说明 worker 线程当前不在 `deliver` 里，脚本此刻不会继续执行。
+    session.dispose().await;
 }
 
 /// 未注入、未注册时的默认后端：feature `wasm` 打开时直接接 `runtime/vm.rs` 的 `start_vm`。
@@ -334,8 +258,9 @@ pub async fn run_worker(
 /// `the_thread_spawner_wires_the_default_worker_backend` 在 feature 打开时用真 VM 跑
 /// `return 1` 并断言结果就是 `1`。
 #[cfg(feature = "wasm")]
-fn default_start_vm() -> Option<StartVm> {
-    let start_vm: StartVm = Arc::new(|start: WorkerStart| {
+fn default_start_vm(on_ready: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<StartVm> {
+    let start_vm: StartVm = Arc::new(move |start: WorkerStart| {
+        let on_ready = on_ready.clone();
         Box::pin(async move {
             // 注意：这里只搬运 vm 错误的 `message()`。`runtime/vm.rs` 的 `StartVmError` 带名字
             // （`maxStackSize` 超限是 `RangeError`），重建成本文件的 `StartVmError` 后名字固定为
@@ -343,42 +268,40 @@ fn default_start_vm() -> Option<StartVm> {
             // `max_stack_size: None`，不会触发那条校验；只有直接构造 `WorkerStart` 调
             // `run_worker` 时才可能看到这个差异。
             let wasm = start.wasm_module()?;
-            let session = crate::runtime::vm::start_vm(crate::runtime::vm::StartVmOptions {
-                data: start.data,
-                wasm,
-                max_stack_size: start.max_stack_size,
-                interrupt_budget: start.interrupt_budget,
-                post: start.post,
-                should_interrupt: start.should_interrupt,
-            })
+            let session = crate::runtime::vm::start_vm_with_ready(
+                crate::runtime::vm::StartVmOptions {
+                    data: start.data,
+                    wasm,
+                    max_stack_size: start.max_stack_size,
+                    interrupt_budget: start.interrupt_budget,
+                    post: start.post,
+                    should_interrupt: start.should_interrupt,
+                    force_stop: start.force_stop,
+                },
+                on_ready,
+            )
             .await
             .map_err(|error| StartVmError::new(error.message()))?;
-            Ok(Arc::new(Mutex::new(session)) as Arc<dyn VmSession>)
+            Ok(Arc::new(tokio::sync::Mutex::new(session)) as Arc<dyn VmSession>)
         })
     });
     Some(start_vm)
 }
 
-/// `runtime/vm.rs` 的 `VmSession` 用 `&mut self`（内部要可变借用 wasm store），而这里的接缝是
-/// `&self`（会话随 `Arc` 共享、永不 dispose）；用 `Mutex` 桥接。
-///
-/// 锁的持有范围覆盖整个 `deliver`（脚本可以在里面跑任意久），所以同一个会话上的并发投递会被
-/// 串行化。`expect("vm session mutex")` 在锁中毒时 panic；默认后端里这把锁只被 [`run_worker`]
-/// 的消息循环使用，此前的持锁 panic 已经终止了那个循环。
 #[cfg(feature = "wasm")]
-impl VmSession for Mutex<crate::runtime::vm::VmSession> {
-    fn deliver(&self, message: HostToWorkerMessage) {
-        self.lock().expect("vm session mutex").deliver(message);
+impl VmSession for tokio::sync::Mutex<crate::runtime::vm::VmSession> {
+    fn deliver(&self, message: HostToWorkerMessage) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.lock().await.deliver_async(message).await })
     }
 
-    fn dispose(&self) {
-        self.lock().expect("vm session mutex").dispose();
+    fn dispose(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.lock().await.dispose_async().await })
     }
 }
 
 /// feature `wasm` 关闭时没有可用的后端；worker 仍能启动并报出明确的 `crash`。
 #[cfg(not(feature = "wasm"))]
-fn default_start_vm() -> Option<StartVm> {
+fn default_start_vm(_on_ready: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<StartVm> {
     None
 }
 
@@ -399,6 +322,7 @@ struct ThreadWorker {
     inbound: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     /// `terminate()` 是否被调用过：`post` 用它拒写，线程出口用它决定 `exit` 的退出码（1）。
     terminated: AtomicBool,
+    force_stop: Arc<AtomicBool>,
     /// `unref()` 是否被调用过。本文件的其它逻辑不读它；真正的「不等待线程」来自
     /// `spawn_worker_thread_with` 丢弃 `JoinHandle`（`std::thread` 的 detach）。
     unreferenced: AtomicBool,
@@ -433,9 +357,9 @@ impl WorkerHandle for ThreadWorker {
         // 标志（`WorkerChannel::stop` 的第 1 步）。重复调用是幂等的：`take()` 第二次得到
         // `None`，只是再写一次标志。
         //
-        // 如果 worker 线程正卡在 `session.deliver` 里，取走发送端不会打断它：`deliver` 是同步
-        // 的，要等它返回，循环才会走到下一次 `recv()`；VM 不轮询中断标志时线程会一直活着。
+        // Wasmtime epoch 轮询强停标志，可以中断在 Wasm 内执行的命令。
         self.terminated.store(true, Ordering::SeqCst);
+        self.force_stop.store(true, Ordering::SeqCst);
         let _ = self.inbound.lock().expect("inbound mutex").take();
     }
 
@@ -475,8 +399,7 @@ pub fn spawn_worker_thread(
 /// 线程名固定为 `kiana-codemode-worker`，线程内建一个 current-thread Tokio 运行时再
 /// `block_on(run_worker)`。整个入口包在 `catch_unwind` 里：panic 先按 `kind: "sandbox"`、
 /// `name: "Error"`（panic 载荷没有名字）上报 `WorkerObserver::error`，随后照常上报 `exit`——
-/// `terminate()` 被调用过时退出码是 `1`，否则 `0`。`exit` 只代表这条 `std::thread` 结束了：
-/// 会话 Drop 只向 VM 线程发 `Stop`、不 join，VM 线程可能尚未处理完它，但脚本此时已经停下。
+/// `terminate()` 被调用过时退出码是 `1`，否则 `0`。正常关闭时，先释放内置 VM，再发出 `exit`。
 pub fn spawn_worker_thread_with(
     start_vm: Option<StartVm>,
     data: VmStartData,
@@ -490,6 +413,7 @@ pub fn spawn_worker_thread_with(
     let worker = Arc::new(ThreadWorker {
         inbound: Mutex::new(Some(sender)),
         terminated: AtomicBool::new(false),
+        force_stop: Arc::new(AtomicBool::new(false)),
         unreferenced: AtomicBool::new(false),
     });
 
@@ -510,6 +434,7 @@ pub fn spawn_worker_thread_with(
         interrupt_budget: None,
         post,
         should_interrupt,
+        force_stop: Arc::clone(&worker.force_stop),
     };
     let thread_observer = Arc::clone(&observer);
     let worker_for_thread = Arc::clone(&worker);
@@ -527,7 +452,15 @@ pub fn spawn_worker_thread_with(
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(run_worker(start, receiver, start_vm)),
+                    Ok(runtime) => {
+                        let ready_observer = Arc::clone(&thread_observer);
+                        runtime.block_on(run_worker_with_ready(
+                            start,
+                            receiver,
+                            start_vm,
+                            Some(Arc::new(move || ready_observer.script_ready())),
+                        ));
+                    }
                     Err(error) => thread_observer.error(CodemodeError::new(
                         CodemodeErrorKind::Sandbox,
                         format!("Failed to start worker: {error}"),

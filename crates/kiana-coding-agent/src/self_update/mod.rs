@@ -1,5 +1,6 @@
 pub mod action;
 pub mod install;
+mod manifest_signature;
 
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -18,6 +19,7 @@ use crate::install_context::{active_release, process_install_root};
 
 use self::action::normalize_version;
 use self::install::{BINARY, STAGING_DIR};
+use self::manifest_signature::{SIGNATURE_LENGTH, TrustedUpdateKeys};
 
 const DEFAULT_MANIFEST: &str =
     "https://github.com/shirosoralumie648/kiana/releases/latest/download/manifest.json";
@@ -45,6 +47,7 @@ impl SelfUpdateOptions {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
+    key_id: Option<String>,
     schema_version: u32,
     version: String,
     artifacts: std::collections::BTreeMap<String, String>,
@@ -65,8 +68,12 @@ impl Source {
             Ok(Self::File(path))
         } else if value.contains("://") {
             let url = Url::parse(value).map_err(|error| error.to_string())?;
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err("manifest URL must use file, http, or https".into());
+            if url.scheme() != "https"
+                && !(cfg!(test)
+                    && url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+            {
+                return Err("manifest URL must use file or HTTPS".into());
             }
             Ok(Self::Http(url))
         } else {
@@ -110,7 +117,16 @@ impl Source {
                 if crate::ops_status::offline_from_env() {
                     return Err("network self-update is unavailable offline".into());
                 }
-                let mut response = kiana_core::http_dispatcher::shared_http_client()
+                let mut response = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.url().scheme() != "https" || attempt.previous().len() >= 10 {
+                            attempt.error("refused insecure or excessive update redirect")
+                        } else {
+                            attempt.follow()
+                        }
+                    }))
+                    .build()
+                    .map_err(|error| error.to_string())?
                     .get(url.clone())
                     .timeout(Duration::from_secs(90))
                     .send()
@@ -259,9 +275,16 @@ async fn perform(
         .or(configured_manifest.filter(|manifest| !manifest.is_empty()))
         .unwrap_or(DEFAULT_MANIFEST);
     let source = Source::parse(manifest_location)?;
-    let manifest = source.read(1 << 20).await?;
-    let manifest: Manifest = serde_json::from_slice(&manifest)
+    let keys = TrustedUpdateKeys::configured()?;
+    let manifest_bytes = source.read(1 << 20).await?;
+    let signature = source
+        .sibling("manifest.json.sig")?
+        .read(SIGNATURE_LENGTH)
+        .await
+        .map_err(|error| format!("manifest.json.sig: {error}"))?;
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("invalid release manifest: {error}"))?;
+    keys.verify(manifest.key_id.as_deref(), &manifest_bytes, &signature)?;
     if manifest.schema_version != 1 {
         return Err("release manifest schemaVersion must be 1".into());
     }
@@ -427,4 +450,16 @@ fn install_verified(root: &Path, version: &str, name: &str, bytes: &[u8]) -> io:
     })();
     let _ = fs::remove_dir_all(staging);
     result
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::Source;
+
+    #[test]
+    fn requires_https_for_remote_release_sources() {
+        assert!(Source::parse("http://downloads.example/release").is_err());
+        assert!(Source::parse("http://localhost.example/release").is_err());
+        assert!(Source::parse("https://downloads.example/release").is_ok());
+    }
 }

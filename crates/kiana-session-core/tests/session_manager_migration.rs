@@ -149,8 +149,14 @@ fn rewrite_preserves_unknown_fields_and_key_order_like_typescript() {
     );
 
     // forkFrom 逐字复制源条目（header 除外，顺序不变）。
-    let forked =
-        SessionManager::fork_from(path.to_str().unwrap(), "/tmp/fixture", None, None).unwrap();
+    let forks_dir = temp.path().join("forks");
+    let forked = SessionManager::fork_from(
+        path.to_str().unwrap(),
+        "/tmp/fixture",
+        Some(forks_dir.to_str().unwrap()),
+        None,
+    )
+    .unwrap();
     let fork_content = std::fs::read_to_string(forked.get_session_file().unwrap()).unwrap();
     let fork_entries: String = fork_content
         .split('\n')

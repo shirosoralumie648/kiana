@@ -1,8 +1,7 @@
 //! TS: `test/session-context-edit.test.ts`（18 例中的 9 例）。
 //!
-//! 其余 9 例依赖 `core/compaction` 的 `prepareCompaction` /
-//! `estimateProjectedContextTokens`；本 crate 不能反向依赖尚未实现的 `kiana-compaction`
-//! （会造成依赖环），已在交付报告里列为 remaining gap。
+//! 原移植交付将依赖 `prepareCompaction` 和 `estimateProjectedContextTokens` 的其余 9 例
+//! 单独记录。本文件包含直接通过会话管理器执行的 9 例。
 
 mod common;
 

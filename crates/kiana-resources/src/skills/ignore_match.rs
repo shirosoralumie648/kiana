@@ -27,8 +27,8 @@
 //! # 被谁调用
 //! - `crate::skills::discover`：递归扫描技能目录时累积 `.gitignore` / `.ignore` / `.fdignore`；
 //! - `crate::package::discover`：用 `IgnoreMatcher` 包装本模块，做包资源的目录剪枝。
-//! 两者都会先把模式改写成相对 root 的形式，再调用 [`NpmIgnore::ignores`]；目录路径必须
-//! 带尾随 `/`，这是目录规则能否命中的前提。
+//!   两者都会先把模式改写成相对 root 的形式，再调用 [`NpmIgnore::ignores`]；目录路径必须
+//!   带尾随 `/`，这是目录规则能否命中的前提。
 //!
 //! # 执行流程
 //! 1. [`NpmIgnore::add`] 逐行调用 `check_pattern`，过滤空行、注释行和非法尾随反斜杠；
@@ -686,7 +686,7 @@ fn rewrite_intermediate_wildcards(source: &str) -> String {
 /// 才能判断它前面的上下文：
 /// - 前面是 `\/`：这是目录内的 `*`，展开成 `\/[^/]+`（至少一个路径分量）；
 /// - 否则是普通尾随星号，展开成 `[^/]*`。
-/// 两种都追加 npm 的结尾断言 `(?=$|\/$)`，随后由 `to_regex_source` 翻译。
+///   两种都追加 npm 的结尾断言 `(?=$|\/$)`，随后由 `to_regex_source` 翻译。
 fn finish_trailing_wildcard(source: &str) -> String {
     let Some(prefix) = source.strip_suffix(TRAILING_WILDCARD) else {
         return source.to_string();

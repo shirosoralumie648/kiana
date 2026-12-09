@@ -335,7 +335,7 @@ mod tests {
         };
         // JS `JSON.stringify` 写 `5` / `600`，不是 `5.0` / `600.0`。
         assert_eq!(
-            serde_json::to_string(&device).unwrap(),
+            kiana_json::js_object::stringify(&serde_json::to_value(&device).unwrap()),
             r#"{"userCode":"ABCD","verificationUri":"https://example.com/device","openBrowserOnConfirm":false,"intervalSeconds":5,"expiresInSeconds":600}"#
         );
     }
@@ -355,7 +355,7 @@ mod tests {
                 },
             ],
         };
-        let json = serde_json::to_string(&select).unwrap();
+        let json = kiana_json::js_object::stringify(&serde_json::to_value(&select).unwrap());
         assert_eq!(
             json,
             r#"{"message":"Choose","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]}"#

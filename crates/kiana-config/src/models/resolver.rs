@@ -87,6 +87,7 @@ use kiana_ai::models::models_are_equal;
 use kiana_ai::types::{AnyModel, Model, ModelThinkingLevel};
 use kiana_json::js_trim;
 
+use crate::logging::{write_cli_stderr_line, write_cli_stdout_line};
 use crate::models::runtime::ModelRuntime;
 use crate::settings::{Settings, effective_default_thinking_level};
 
@@ -133,8 +134,6 @@ pub static DEFAULT_MODEL_PER_PROVIDER: LazyLock<IndexMap<&'static str, &'static 
             ("fireworks", "accounts/fireworks/models/kimi-k3"),
             ("together", "moonshotai/Kimi-K3"),
             ("baseten", "zai-org/GLM-5.2"),
-            ("opencode", "kimi-k2.6"),
-            ("opencode-go", "kimi-k3"),
             ("kimi-coding", "kimi-for-coding"),
             ("meta", "muse-spark-1.3"),
             ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6"),
@@ -4143,7 +4142,7 @@ fn find_initial_model_impl(
         })
         .or_else(|| available.first());
     let explicit_thinking = settings
-        .and_then(|_| model)
+        .and(model)
         .and_then(|model| per_model(&model.provider, &model.id));
     finish(model, explicit_thinking, &defaults)
 }
@@ -4181,12 +4180,9 @@ pub async fn restore_model_from_session(
 
     if let Some(restored_model) = restored_model.as_ref().filter(|_| has_configured_auth) {
         if should_print_messages {
-            println!(
-                "{}",
-                chalk_dim(&format!(
-                    "Restored model: {saved_provider}/{saved_model_id}"
-                ))
-            );
+            write_cli_stdout_line(&chalk_dim(&format!(
+                "Restored model: {saved_provider}/{saved_model_id}"
+            )));
         }
         return RestoreModelResult {
             model: Some(restored_model.clone()),
@@ -4201,24 +4197,18 @@ pub async fn restore_model_from_session(
         "no auth configured"
     };
     if should_print_messages {
-        eprintln!(
-            "{}",
-            chalk_yellow(&format!(
-                "Warning: Could not restore model {saved_provider}/{saved_model_id} ({reason})."
-            ))
-        );
+        write_cli_stderr_line(&chalk_yellow(&format!(
+            "Warning: Could not restore model {saved_provider}/{saved_model_id} ({reason})."
+        )));
     }
 
     // 已有模型时用它回退。
     if let Some(current_model) = current_model {
         if should_print_messages {
-            println!(
-                "{}",
-                chalk_dim(&format!(
-                    "Falling back to: {}/{}",
-                    current_model.provider, current_model.id
-                ))
-            );
+            write_cli_stdout_line(&chalk_dim(&format!(
+                "Falling back to: {}/{}",
+                current_model.provider, current_model.id
+            )));
         }
         return RestoreModelResult {
             model: Some(current_model.clone()),
@@ -4245,13 +4235,10 @@ pub async fn restore_model_from_session(
         }
         let fallback_model = fallback_model.unwrap_or(&available_models[0]);
         if should_print_messages {
-            println!(
-                "{}",
-                chalk_dim(&format!(
-                    "Falling back to: {}/{}",
-                    fallback_model.provider, fallback_model.id
-                ))
-            );
+            write_cli_stdout_line(&chalk_dim(&format!(
+                "Falling back to: {}/{}",
+                fallback_model.provider, fallback_model.id
+            )));
         }
         return RestoreModelResult {
             model: Some(fallback_model.clone()),

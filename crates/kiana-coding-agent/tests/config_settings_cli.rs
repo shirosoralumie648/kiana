@@ -436,6 +436,7 @@ fn concurrent_sets_preserve_both_keys() {
 #[cfg(unix)]
 #[test]
 fn sigkill_during_set_never_corrupts_file() {
+    use std::fs::TryLockError;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::process::ExitStatusExt;
     use std::time::{Duration, Instant};
@@ -457,12 +458,21 @@ fn sigkill_during_set_never_corrupts_file() {
     for (attempt, delay) in delays.into_iter().enumerate() {
         let workspace = Workspace::new();
         let path = workspace.local();
-        let lock = path.with_extension("json.lock");
+        let lock = path.with_extension("json.lockfile");
         fs::write(&path, &old).unwrap();
         let mut child = workspace.command(&args).spawn().unwrap();
-        // 加载 Local 层不取写锁。观察到锁目录后再计时，以覆盖实际写入流程。
+        // Loading Local settings does not lock. Start the delay once the writer holds its file lock.
+        let write_locked = || match fs::File::open(&lock) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => false,
+                Err(TryLockError::WouldBlock) => true,
+                Err(error) => panic!("check settings lock: {error}"),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("open settings lock: {error}"),
+        };
         let start = Instant::now();
-        while !lock.is_dir() {
+        while !write_locked() {
             if child.try_wait().unwrap().is_some() {
                 let output = child.wait_with_output().unwrap();
                 panic!("第 {attempt} 轮在观察到写锁前退出：{output:?}");
@@ -490,10 +500,8 @@ fn sigkill_during_set_never_corrupts_file() {
         );
 
         if attempt == 19 {
-            if lock.exists() {
-                // 模拟陈旧锁已到期，以便验证后续写入通过原有的锁恢复流程继续。
-                filetime::set_file_mtime(&lock, filetime::FileTime::from_unix_time(1, 0)).unwrap();
-            }
+            // The kernel releases the lock when the child dies. Reuse the same stable lock file.
+            assert!(lock.is_file());
             workspace.run(&args, 0);
             assert_eq!(fs::read(&path).unwrap(), new.as_bytes());
         }

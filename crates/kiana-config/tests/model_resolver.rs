@@ -967,7 +967,7 @@ fn default_model_per_provider_is_verbatim_and_ordered() {
     assert_eq!(actual, expected);
     // `default_models_ordered()` 是同一份数据的稳定视图。
     assert_eq!(default_models_ordered(), expected);
-    assert_eq!(actual.len(), 41);
+    assert_eq!(actual.len(), 39);
     assert_eq!(DEFAULT_MODEL_PER_PROVIDER.get("openai"), Some(&"gpt-5.5"));
     assert_eq!(
         DEFAULT_MODEL_PER_PROVIDER.get("qwen-token-plan-individual"),

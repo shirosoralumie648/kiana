@@ -17,7 +17,7 @@
 //! [`create_write_tool_definition`] / [`create_write_tool`] 由 `crate::index` 的
 //! `create_*` 集合按 `ToolName::Write` 调用，并沿 `kiana-coding-agent` 的导出面暴露给下游；
 //! `kiana-extensions` 的 `@earendil-works/kiana-coding-agent` 虚拟模块也直接导出这两个构造函数。调用行的内容预览由
-//! [`crate::renderers::write`] 负责，本文件只处理执行。
+//! `crate::renderers::write` 负责，本文件只处理执行。
 //!
 //! # 执行流程
 //!
@@ -55,9 +55,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{ConstrainedSampling, JsonValue, TextContent, TextKind, UserContentBlock};
-use kiana_ext_api::tool_types::{
-    ToolDefinition, ToolDefinitionExecute, ToolRenderers, WriteToolInput,
-};
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, WriteToolInput};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_sandbox::ExecutionPolicy;
 use tokio_util::sync::CancellationToken;
@@ -67,10 +65,11 @@ use crate::diff_presenter::{DiffPresentRequest, DiffPresenter, confirm_diff};
 use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    PriorReadStatus, ReadStateRegistry, ToolOperationError, effective_cwd,
+    PriorReadStatus, ReadScope, ReadStateRegistry, ToolOperationError, effective_cwd,
     file_changed_since_read_error, fingerprint_bytes, prior_read_verification_error,
     read_before_write_error, read_not_text_error, sandbox_denied_error, write_file_bytes,
 };
+#[cfg(feature = "tui")]
 use crate::renderers::write::write_renderers;
 
 /// `writeToolSystemPromptContribution` 的 Rust 形状。
@@ -105,6 +104,11 @@ pub const WRITE_TOOL_DESCRIPTION: &str = "Write content to a file. Creates the f
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait WriteOperations: Send + Sync {
+    /// Workspace backend when the operation resolves paths on a remote daemon.
+    fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
+        None
+    }
+
     /// 把内容写入文件。
     async fn write_file(
         &self,
@@ -117,7 +121,7 @@ pub trait WriteOperations: Send + Sync {
 
 /// 默认操作：本地文件系统（`fs.writeFile(path, content, "utf-8")` / `fs.mkdir(recursive)`）。
 ///
-/// `write_file` 走 `read::write_file_bytes`：`File::create` 会创建或**截断**目标文件，
+/// `write_file` 走 `read::write_file_bytes`，原子替换目标文件，
 /// `write_all` 之后显式 `flush` 等待阻塞池里的写完成；`mkdir` 用
 /// `tokio::fs::create_dir_all`，目录已存在不算错误。
 #[derive(Debug, Default, Clone, Copy)]
@@ -153,6 +157,8 @@ pub struct WriteToolOptions {
     pub read_state: Option<Arc<ReadStateRegistry>>,
     /// 可选的写盘前差异确认。
     pub diff_presenter: Option<Arc<dyn DiffPresenter>>,
+    /// Collect language-server feedback after a successful local write.
+    pub diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
 // `Option<Arc<dyn WriteOperations>>` 无法派生 `Debug`（trait object 没有 Debug 约束），
@@ -247,6 +253,7 @@ struct WriteExecute {
     execution_policy: Option<Arc<ExecutionPolicy>>,
     read_state: Arc<ReadStateRegistry>,
     diff_presenter: Option<Arc<dyn DiffPresenter>>,
+    diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
 /// 写入门禁：返回归一化后的真实路径与现有普通文件的已验证内容指纹。
@@ -255,7 +262,7 @@ struct WriteExecute {
 /// 完成后重新检查（而不是都基于同一份旧读记录）。
 fn check_write_allowed(
     policy: &ExecutionPolicy,
-    read_state: &ReadStateRegistry,
+    read_state: &ReadScope,
     absolute_path: &Path,
 ) -> Result<(PathBuf, Option<u64>), AgentToolError> {
     let real_path = policy
@@ -293,6 +300,105 @@ fn check_write_allowed(
     Ok((real_path, prior_hash))
 }
 
+async fn check_remote_write_allowed(
+    remote: &crate::remote::tool_operations::RemoteToolOperations,
+    read_state: &ReadScope,
+    path: &Path,
+    policy: &ExecutionPolicy,
+) -> Result<(PathBuf, Option<u64>), AgentToolError> {
+    let target = remote.write_target(path).await.map_err(operation_error)?;
+    remote
+        .check_mutation_policy(policy, &target)
+        .map_err(operation_error)?;
+    if !remote.file_exists(&target).await.map_err(operation_error)? {
+        return Ok((target, None));
+    }
+    let bytes = crate::read::ReadOperations::read_file(remote, &target)
+        .await
+        .map_err(operation_error)?;
+    match read_state.check_remote_read(&target, &bytes) {
+        PriorReadStatus::Fresh(record) if record.covers_all_lines() => {
+            Ok((target, Some(record.content_hash)))
+        }
+        PriorReadStatus::Fresh(record) => Err(crate::read::read_before_write_partial_error(
+            &target,
+            record.line_count,
+        )),
+        PriorReadStatus::Missing => Err(read_before_write_error(&target)),
+        PriorReadStatus::Changed(reason) => Err(file_changed_since_read_error(&target, &reason)),
+        PriorReadStatus::Unverifiable(reason) => {
+            Err(prior_read_verification_error(&target, &reason))
+        }
+        PriorReadStatus::NotText => Err(read_not_text_error(&target)),
+    }
+}
+
+fn check_abort(signal: Option<&CancellationToken>) -> Result<(), AgentToolError> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        Err(aborted_error())
+    } else {
+        Ok(())
+    }
+}
+
+impl WriteExecute {
+    #[allow(clippy::too_many_arguments)]
+    async fn present_diff(
+        &self,
+        policy: &ExecutionPolicy,
+        read_state: &ReadScope,
+        absolute_path: &Path,
+        real_path: &Path,
+        prior_hash: Option<u64>,
+        content: String,
+        signal: Option<&CancellationToken>,
+    ) -> Result<(String, Option<&'static str>), AgentToolError> {
+        let result = if let Some(presenter) = &self.diff_presenter {
+            let file_changed = || {
+                file_changed_since_read_error(
+                    real_path,
+                    "file changed while preparing or waiting for IDE diff confirmation",
+                )
+            };
+            let old_content = if let Some(expected_hash) = prior_hash {
+                let bytes = tokio::fs::read(real_path).await.map_err(|error| {
+                    operation_error(ToolOperationError::from_io("read", real_path, error))
+                })?;
+                if fingerprint_bytes(&bytes) != expected_hash {
+                    return Err(file_changed());
+                }
+                crate::edit_diff::decode_utf8(&bytes)
+            } else {
+                String::new()
+            };
+            check_abort(signal)?;
+            let result = confirm_diff(
+                presenter.as_ref(),
+                DiffPresentRequest {
+                    path: real_path.to_owned(),
+                    old_content,
+                    new_content: content,
+                    read_only: false,
+                },
+                signal,
+            )
+            .await?;
+            check_abort(signal)?;
+            // 等待用户期间可能出现新的文件或旧内容可能被外部改写。
+            let (current_path, current_hash) =
+                check_write_allowed(policy, read_state, absolute_path)?;
+            if current_path != real_path || current_hash != prior_hash {
+                return Err(file_changed());
+            }
+            result
+        } else {
+            (content, None)
+        };
+
+        Ok(result)
+    }
+}
+
 impl ToolDefinitionExecute for WriteExecute {
     fn execute<'a>(
         &'a self,
@@ -312,107 +418,112 @@ impl ToolDefinitionExecute for WriteExecute {
             let path = input.path;
             let content = input.content;
             // 阶段 2：确定 cwd 与目标绝对路径。resolve_to_cwd 是纯词法解析，不要求文件存在。
+            let read_state = self.read_state.for_context(ctx.as_ref());
             let cwd = effective_cwd(&ctx, &self.cwd);
-            let absolute_path = resolve_to_cwd(&path, &cwd);
+            let remote = self.operations.remote();
+            let absolute_path = if let Some(remote) = remote {
+                remote.resolve_path(&path).await.map_err(operation_error)?
+            } else {
+                resolve_to_cwd(&path, &cwd)
+            };
             let policy = self
                 .execution_policy
                 .clone()
                 .unwrap_or_else(|| Arc::new(ExecutionPolicy::from_env(&cwd)));
 
             // 阶段 3：按绝对路径串行化。key 计算失败时闭包不会执行（realpath 错误直接返回）。
-            try_with_file_mutation_queue(absolute_path.clone(), || async {
+            let mutate = || async {
                 // 不在 abort 监听里 reject：见模块文档。
-                let throw_if_aborted = || -> Result<(), AgentToolError> {
-                    match signal {
-                        Some(token) if token.is_cancelled() => Err(aborted_error()),
-                        _ => Ok(()),
-                    }
-                };
-
                 // 每个文件操作前后都检查取消；已经完成的 mkdir/write 不会回滚（TS 同样如此）。
-                throw_if_aborted()?;
-                // 写入门禁：策略（realpath/可写根/.git/.kiana/大小写）与读记录都在锁内检查，
-                // 结论与同一策略下的 shell 一致。
-                let (real_path, prior_hash) =
-                    check_write_allowed(&policy, &self.read_state, &absolute_path)?;
-                // 目录也用真实路径推导：符号链接已在门禁里展开，避免 mkdir 与写落在不同位置。
+                check_abort(signal)?;
+                let (real_path, prior_hash) = if let Some(remote) = remote {
+                    check_remote_write_allowed(remote, &read_state, &absolute_path, &policy).await?
+                } else {
+                    let result = check_write_allowed(&policy, &read_state, &absolute_path)?;
+                    crate::atomic_write::reject_terminal_link(&absolute_path)
+                        .map_err(operation_error)?;
+                    result
+                };
                 let dir = dirname(&real_path);
-                throw_if_aborted()?;
+                check_abort(signal)?;
 
-                let (content, fallback) = if let Some(presenter) = &self.diff_presenter {
-                    let file_changed = || {
-                        file_changed_since_read_error(
-                            &real_path,
-                            "file changed while preparing or waiting for IDE diff confirmation",
-                        )
-                    };
-                    let old_content = if let Some(expected_hash) = prior_hash {
-                        let bytes = tokio::fs::read(&real_path).await.map_err(|error| {
-                            operation_error(ToolOperationError::from_io("read", &real_path, error))
-                        })?;
-                        if fingerprint_bytes(&bytes) != expected_hash {
-                            return Err(file_changed());
-                        }
-                        crate::edit_diff::decode_utf8(&bytes)
-                    } else {
-                        String::new()
-                    };
-                    throw_if_aborted()?;
-                    let result = confirm_diff(
-                        presenter.as_ref(),
-                        DiffPresentRequest {
-                            path: real_path.clone(),
-                            old_content,
-                            new_content: content,
-                            read_only: false,
-                        },
+                let (content, fallback) = self
+                    .present_diff(
+                        &policy,
+                        &read_state,
+                        &absolute_path,
+                        &real_path,
+                        prior_hash,
+                        content,
                         signal,
                     )
                     .await?;
-                    throw_if_aborted()?;
-                    // 等待用户期间可能出现新的文件或旧内容可能被外部改写。
-                    let (current_path, current_hash) =
-                        check_write_allowed(&policy, &self.read_state, &absolute_path)?;
-                    if current_path != real_path || current_hash != prior_hash {
-                        return Err(file_changed());
-                    }
-                    result
-                } else {
-                    (content, None)
-                };
 
                 self.operations.mkdir(&dir).await.map_err(operation_error)?;
-                throw_if_aborted()?;
+                check_abort(signal)?;
 
+                if let Some(remote) = remote {
+                    let current =
+                        check_remote_write_allowed(remote, &read_state, &absolute_path, &policy)
+                            .await?;
+                    if current != (real_path.clone(), prior_hash) {
+                        return Err(file_changed_since_read_error(
+                            &real_path,
+                            "file changed before writing",
+                        ));
+                    }
+                } else {
+                    crate::atomic_write::reject_terminal_link(&absolute_path)
+                        .map_err(operation_error)?;
+                }
                 self.operations
                     .write_file(&real_path, &content)
                     .await
                     .map_err(operation_error)?;
                 // 写成功后旧读快照立即失效；用写出的字节建立新基线（见 read 模块文档）。
-                self.read_state
-                    .record_write(&real_path, content.as_bytes(), true);
-                throw_if_aborted()?;
+                read_state.record_write(&real_path, content.as_bytes(), true);
+                check_abort(signal)?;
 
-                // 成功文案使用原始参数 path（不是 absolute_path），这是当前稳定文案，改动需同步测试。
-                Ok(AgentToolResult {
-                    content: vec![UserContentBlock::Text(TextContent {
-                        kind_text: TextKind::Text,
-                        text: format!("Successfully wrote to {path}"),
-                        text_signature: None,
-                    })],
-                    details: fallback.map_or(
-                        JsonValue::Null,
-                        |reason| serde_json::json!({ "diffFallback": reason }),
-                    ),
-                    structured_content: None,
-                    usage: None,
-                    is_error: None,
-                    terminate: None,
-                })
-            })
-            .await
-            .map_err(operation_error)?
+                let mut result = written_result(&path, fallback);
+                crate::lsp::edit_diagnostics::append_diagnostics(
+                    self.diagnostics_on_edit.as_ref(),
+                    &mut result,
+                    [real_path.as_path()],
+                    signal,
+                )
+                .await;
+                Ok(result)
+            };
+            if let Some(remote) = remote {
+                let key = remote
+                    .write_target(&absolute_path)
+                    .await
+                    .map_err(operation_error)?;
+                remote.mutations.with_key(key, mutate).await
+            } else {
+                try_with_file_mutation_queue(absolute_path.clone(), mutate)
+                    .await
+                    .map_err(operation_error)?
+            }
         })
+    }
+}
+
+fn written_result(path: &str, fallback: Option<&'static str>) -> AgentToolResult<JsonValue> {
+    AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: format!("Successfully wrote to {path}"),
+            text_signature: None,
+        })],
+        details: fallback.map_or(
+            JsonValue::Null,
+            |reason| serde_json::json!({ "diffFallback": reason }),
+        ),
+        structured_content: None,
+        usage: None,
+        is_error: None,
+        terminate: None,
     }
 }
 
@@ -425,7 +536,7 @@ impl ToolDefinitionExecute for WriteExecute {
 /// - `prompt_snippet`/`prompt_guidelines` 来自 [`write_tool_system_prompt_contribution`]；
 /// - `parameters` 是 [`write_parameters_schema`]，`constrained_sampling` 为
 ///   `json_schema` + `strict: "prefer"`，`output_schema` 为 `None`（没有 structuredContent）；
-/// - 渲染器来自 [`crate::renderers::write::write_renderers`]；
+/// - 渲染器来自 `crate::renderers::write::write_renderers`；
 /// - `execute` 使用 `options.operations`，缺省为 [`LocalWriteOperations`]。
 pub fn create_write_tool_definition(
     cwd: impl Into<String>,
@@ -433,7 +544,8 @@ pub fn create_write_tool_definition(
 ) -> ToolDefinition {
     let options = options.unwrap_or_default();
     let contribution = write_tool_system_prompt_contribution();
-    let renderers: ToolRenderers = write_renderers();
+    #[cfg(feature = "tui")]
+    let renderers = write_renderers();
     ToolDefinition {
         name: "write".to_string(),
         label: "write".to_string(),
@@ -448,6 +560,7 @@ pub fn create_write_tool_definition(
         ),
         parameters: write_parameters_schema(),
         constrained_sampling: Some(json_schema_prefer()),
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: None,
@@ -466,8 +579,11 @@ pub fn create_write_tool_definition(
             execution_policy: options.execution_policy,
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
             diff_presenter: options.diff_presenter,
+            diagnostics_on_edit: options.diagnostics_on_edit,
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }

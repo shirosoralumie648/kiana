@@ -21,6 +21,7 @@ use kiana_codemode::runtime::protocol::{HostToWorkerMessage, VmStartData};
 use kiana_codemode::types::BoxFuture;
 use kiana_codemode::{
     CodemodeExecuteOptions, CodemodeRunOptions, CodemodeSandboxBaseOptions, CodemodeSandboxOptions,
+    CodemodeWorkerHooks,
 };
 use serde_json::{Value, json};
 
@@ -65,8 +66,15 @@ struct FakeSpawner {
     /// 每次 spawn 的 observer（按顺序），用于需要同时驱动多个 worker 的测试。
     observers: Mutex<Vec<Arc<dyn WorkerObserver>>>,
     load_error: Mutex<Option<String>>,
+    load_gate: Mutex<Option<LoadGate>>,
     interrupt: Mutex<Option<Arc<AtomicI32>>>,
     start: Mutex<Option<VmStartData>>,
+}
+
+struct LoadGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+    finished: tokio::sync::oneshot::Sender<()>,
 }
 
 impl FakeSpawner {
@@ -77,6 +85,7 @@ impl FakeSpawner {
             observer: Mutex::new(None),
             observers: Mutex::new(Vec::new()),
             load_error: Mutex::new(None),
+            load_gate: Mutex::new(None),
             interrupt: Mutex::new(None),
             start: Mutex::new(None),
         })
@@ -124,7 +133,13 @@ impl FakeSpawner {
 impl WorkerSpawner for FakeSpawner {
     fn load_wasm(&self) -> BoxFuture<'static, Result<WorkerWasm, String>> {
         let error = self.load_error.lock().unwrap().clone();
+        let gate = self.load_gate.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.resume.await;
+                let _ = gate.finished.send(());
+            }
             match error {
                 Some(message) => Err(message),
                 None => Ok(Arc::new(()) as WorkerWasm),
@@ -233,21 +248,18 @@ async fn does_not_start_a_worker_when_admission_is_denied() {
     let spawner = FakeSpawner::new();
     let started = Arc::new(AtomicUsize::new(0));
     let started_sink = Arc::clone(&started);
-    // TS：`acquireWorker` 抛错 → 拒绝准入。冻结签名无法返回 Result，因此用 panic 表达 throw。
-    let acquire: kiana_codemode::types::CodemodeAcquireWorker =
-        Arc::new(|| -> kiana_codemode::types::CodemodeWorkerRelease {
-            panic!("worker capacity exhausted");
-        });
-    let sandbox = sandbox_with(
-        &spawner,
-        CodemodeSandboxOptions {
-            acquire_worker: Some(acquire),
+    let sandbox = CodemodeSandbox::with_spawner_and_worker_hooks(
+        quiet_options(),
+        Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        CodemodeWorkerHooks {
+            acquire_worker: Some(Arc::new(|| Err("worker capacity exhausted".to_owned()))),
             on_worker_started: Some(Arc::new(move |_exited| {
                 started_sink.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             })),
-            ..quiet_options()
         },
-    );
+    )
+    .expect("valid options");
     let result = sandbox
         .execute("while (true) {}", CodemodeExecuteOptions::default())
         .await
@@ -311,6 +323,48 @@ async fn does_not_acquire_admission_when_wasm_loading_fails() {
     );
     assert_eq!(admission.acquires.load(Ordering::SeqCst), 0);
     sandbox.close().await;
+}
+
+#[tokio::test]
+async fn cancellation_during_wasm_loading_skips_worker_admission() {
+    let spawner = FakeSpawner::new();
+    let (entered, loading) = tokio::sync::oneshot::channel();
+    let (resume, wait_for_resume) = tokio::sync::oneshot::channel();
+    let (finished, loaded) = tokio::sync::oneshot::channel();
+    *spawner.load_gate.lock().unwrap() = Some(LoadGate {
+        entered,
+        resume: wait_for_resume,
+        finished,
+    });
+    let admission = Arc::new(Admission::default());
+    let sandbox = sandbox_with(
+        &spawner,
+        CodemodeSandboxOptions {
+            acquire_worker: Some(acquire_hook(&admission)),
+            ..quiet_options()
+        },
+    );
+    let signal = tokio_util::sync::CancellationToken::new();
+    let pending = sandbox.execute(
+        "return 1",
+        CodemodeExecuteOptions {
+            signal: Some(signal.clone()),
+            ..Default::default()
+        },
+    );
+    loading.await.unwrap();
+    signal.cancel();
+    let kiana_codemode::CodemodeResult::Err(result) = pending.await.unwrap() else {
+        panic!("expected cancellation");
+    };
+    assert_eq!(
+        result.error.kind,
+        kiana_codemode::CodemodeErrorKind::Aborted
+    );
+    resume.send(()).unwrap();
+    loaded.await.unwrap();
+    assert_eq!(admission.acquires.load(Ordering::SeqCst), 0);
+    assert_eq!(spawner.counters.spawns.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -381,6 +435,8 @@ async fn settles_without_waiting_for_worker_exit() {
         // TS: `expect(toolSignal?.aborted).toBe(true)`——工具的 `context.signal` 必须真的被取消。
         let tool_cancelled = Arc::new(AtomicBool::new(false));
         let tool_cancelled_sink = Arc::clone(&tool_cancelled);
+        let tool_started = Arc::new(tokio::sync::Notify::new());
+        let tool_started_sink = Arc::clone(&tool_started);
         let sandbox: Arc<CodemodeSandbox> = Arc::new(sandbox_with(
             &spawner,
             CodemodeSandboxOptions {
@@ -391,7 +447,9 @@ async fn settles_without_waiting_for_worker_exit() {
                         Arc::new(
                             move |_args: Value, context: kiana_codemode::CodemodeToolContext| {
                                 let tool_cancelled_sink = Arc::clone(&tool_cancelled_sink);
+                                let tool_started_sink = Arc::clone(&tool_started_sink);
                                 Box::pin(async move {
+                                    tool_started_sink.notify_one();
                                     context.signal.cancelled().await;
                                     tool_cancelled_sink.store(true, Ordering::SeqCst);
                                     Err("cancelled".to_string())
@@ -445,6 +503,9 @@ async fn settles_without_waiting_for_worker_exit() {
         let observer = spawner.observer();
         observer.message(json!({"type":"output","item":{"type":"text","text":"partial"}}));
         observer.message(json!({"type":"call","id":1,"target":"tool","name":"hang","args":"null"}));
+        tokio::time::timeout(Duration::from_secs(5), tool_started.notified())
+            .await
+            .expect("the tool started before cancellation");
 
         match how {
             "abort" => token.cancel(),
@@ -606,17 +667,20 @@ async fn reports_the_actual_exit_of_execute_and_start_workers() {
 }
 
 #[tokio::test]
-async fn requests_termination_when_on_worker_started_throws() {
+async fn requests_termination_when_on_worker_started_returns_an_error() {
     let spawner = FakeSpawner::new();
     let did_exit = Arc::new(AtomicBool::new(false));
     let exit_sink = Arc::clone(&did_exit);
     let exited_seen = Arc::new(AtomicUsize::new(0));
     let exited_ops = Arc::clone(&exited_seen);
     let admission = Arc::new(Admission::default());
-    let sandbox = sandbox_with(
-        &spawner,
+    let sandbox = CodemodeSandbox::with_spawner_and_worker_hooks(
         CodemodeSandboxOptions {
             acquire_worker: Some(acquire_hook(&admission)),
+            ..quiet_options()
+        },
+        Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        CodemodeWorkerHooks {
             on_worker_started: Some(Arc::new(move |exited| {
                 exited_ops.fetch_add(1, Ordering::SeqCst);
                 let exit_sink = Arc::clone(&exit_sink);
@@ -624,12 +688,12 @@ async fn requests_termination_when_on_worker_started_throws() {
                     exited.await;
                     exit_sink.store(true, Ordering::SeqCst);
                 });
-                // TS 的 `throw new Error("lifetime hook failed")`。
-                panic!("lifetime hook failed");
+                Err("lifetime hook failed".to_owned())
             })),
-            ..quiet_options()
+            ..Default::default()
         },
-    );
+    )
+    .expect("valid options");
     let result = sandbox
         .execute("while (true) {}", CodemodeExecuteOptions::default())
         .await
@@ -707,10 +771,6 @@ async fn ignores_node_watch_notifications_from_the_worker() {
 
 #[tokio::test]
 async fn reports_a_missing_worker_file_as_a_sandbox_error() {
-    // TS `sandbox.test.ts` 的 `reports a missing worker file as a sandbox error` 只断言
-    // `{ ok: false, error: { kind: "sandbox" } }`；报文在 node 26 上是
-    // `Cannot find module '<绝对路径>'`（异步 `error` 事件），`name` 是 `"Error"`。
-    //
     // 用**不编译 wasm** 的 spawner，否则默认 feature 会先撞上 `Failed to load QuickJS:`。
     let file_sandbox = CodemodeSandbox::with_spawner(
         CodemodeSandboxOptions {
@@ -729,11 +789,8 @@ async fn reports_a_missing_worker_file_as_a_sandbox_error() {
     };
     assert_eq!(error.error.kind, kiana_codemode::CodemodeErrorKind::Sandbox);
     let expected_missing = format!(
-        "Cannot find module '{}'",
-        std::env::current_dir()
-            .unwrap()
-            .join("does-not-exist.js")
-            .display()
+        "Worker entry file not found at {:?}.",
+        std::env::current_dir().unwrap().join("does-not-exist.js")
     );
     assert_eq!(error.error.message, expected_missing);
     // node 26 的 `error` 事件带普通 `Error`（`name === "Error"`），`host.ts` 因此把它放进结果；
@@ -741,7 +798,7 @@ async fn reports_a_missing_worker_file_as_a_sandbox_error() {
     assert_eq!(error.error.name.as_deref(), Some("Error"));
     file_sandbox.close().await;
 
-    // 同步的 `ERR_WORKER_PATH`：node 26 拒绝一切既非绝对、也不以 `./`/`../` 开头的字符串。
+    // Invalid worker paths receive guidance in terms of the Rust field.
     for specifier in [
         "https://invalid.example/worker.js",
         "",
@@ -772,20 +829,11 @@ async fn reports_a_missing_worker_file_as_a_sandbox_error() {
             kiana_codemode::CodemodeErrorKind::Sandbox,
             "{specifier:?}"
         );
-        // 两个补充子句各自按前缀判定（node 26 的 `internal/errors` 模板）。
-        let mut wrap = String::new();
-        if specifier.starts_with("file://") {
-            wrap.push_str(" Wrap file:// URLs with `new URL`.");
-        }
-        if specifier.starts_with("data:text/javascript") {
-            wrap.push_str(" Wrap data: URLs with `new URL`.");
-        }
-        let wrap = wrap.as_str();
         assert_eq!(
             error.error.message,
             format!(
-                "Failed to start worker: The worker script or module filename must be an absolute \
-                 path or a relative path starting with './' or '../'.{wrap} Received \"{specifier}\""
+                "Failed to start worker: CodemodeSandboxOptions::worker_url must be an absolute \
+                 path starting with '/' or a relative path starting with './' or '../'. Received {specifier:?}."
             ),
             "{specifier:?}"
         );

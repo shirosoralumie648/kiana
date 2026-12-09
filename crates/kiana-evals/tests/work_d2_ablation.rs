@@ -134,12 +134,12 @@ async fn work_d2_four_arms_run_through_real_session_path_with_complete_pairing()
                 if arm.uses_adaptive_routing() {
                     assert!(matches!(
                         trial.routing_topology,
-                        kiana_session::work_d1::Topology::PmWorkers { .. }
+                        kiana_evals::work_d1::Topology::PmWorkers { .. }
                     ));
                 } else {
                     assert_eq!(
                         trial.routing_topology,
-                        kiana_session::work_d1::Topology::SingleAgent
+                        kiana_evals::work_d1::Topology::SingleAgent
                     );
                 }
                 assert!(trial.observation.independent_accepted);

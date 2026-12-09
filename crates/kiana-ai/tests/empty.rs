@@ -21,35 +21,6 @@ fn model(provider: &str, id: &str) -> Model {
     get_model(provider, id).unwrap_or_else(|| panic!("model {provider}/{id} not found"))
 }
 
-fn clone_options(options: &StreamOptions) -> StreamOptions {
-    StreamOptions {
-        api_key: options.api_key.clone(),
-        env: options.env.clone(),
-        headers: options.headers.clone(),
-        identity: options.identity.clone(),
-        timeout_ms: options.timeout_ms,
-        max_retries: options.max_retries,
-        max_retry_delay_ms: options.max_retry_delay_ms,
-        temperature: options.temperature,
-        sampling_params: options.sampling_params.clone(),
-        max_tokens: options.max_tokens,
-        transport: options.transport,
-        cache_retention: options.cache_retention,
-        session_id: options.session_id.clone(),
-        websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
-        metadata: options.metadata.clone(),
-        extra: options.extra.clone(),
-        signal: options.signal.clone(),
-        on_payload: options.on_payload.clone(),
-
-        on_payload_async: options.on_payload_async.clone(),
-        on_response: options.on_response.clone(),
-        on_provider_stream_event: options.on_provider_stream_event.clone(),
-        fetch: options.fetch.clone(),
-        telemetry: options.telemetry.clone(),
-    }
-}
-
 fn opts(extras: &[(&str, serde_json::Value)]) -> StreamOptions {
     let mut options = StreamOptions::default();
     for (key, value) in extras {
@@ -87,7 +58,7 @@ async fn test_empty_message(llm: &Model, options: &StreamOptions) {
         })],
         tools: None,
     };
-    let response = complete(llm, &context, clone_options(options)).await;
+    let response = complete(llm, &context, options.duplicate()).await;
     assert_graceful(&response);
 }
 
@@ -98,7 +69,7 @@ async fn test_empty_string_message(llm: &Model, options: &StreamOptions) {
         messages: vec![user_text("")],
         tools: None,
     };
-    let response = complete(llm, &context, clone_options(options)).await;
+    let response = complete(llm, &context, options.duplicate()).await;
     assert_graceful(&response);
 }
 
@@ -109,7 +80,7 @@ async fn test_whitespace_only_message(llm: &Model, options: &StreamOptions) {
         messages: vec![user_text("   \n\t  ")],
         tools: None,
     };
-    let response = complete(llm, &context, clone_options(options)).await;
+    let response = complete(llm, &context, options.duplicate()).await;
     assert_graceful(&response);
 }
 
@@ -143,7 +114,7 @@ async fn test_empty_assistant_message(llm: &Model, options: &StreamOptions) {
         ],
         tools: None,
     };
-    let response = complete(llm, &context, clone_options(options)).await;
+    let response = complete(llm, &context, options.duplicate()).await;
     assert_eq!(response.role, AssistantRole::Assistant);
     if response.stop_reason == StopReason::Error {
         assert!(response.error_message.is_some());

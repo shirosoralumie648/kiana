@@ -12,8 +12,8 @@ fn model() -> kiana_ai::types::Model {
     model.id = "test-model".into();
     model.name = "Test Model".into();
     model.api = "openai-completions".into();
-    model.provider = "opencode-go".into();
-    model.base_url = "https://opencode.ai/zen/go/v1".into();
+    model.provider = "custom-proxy".into();
+    model.base_url = "https://proxy.example.test/v1".into();
     model.reasoning = Some(false);
     model.context_window = Some(1000);
     model.max_tokens = Some(100);

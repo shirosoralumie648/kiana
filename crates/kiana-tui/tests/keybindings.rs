@@ -3,7 +3,9 @@
 //! 全局单例（`setKeybindings`）是 `thread_local`，因此涉及全局的用例不在此文件；
 //! 这里只测 `KeybindingsManager` 实例：全局单例是 `thread_local`，跨用例隔离困难，实例测试已覆盖管理器的全部行为。
 
-use kiana_tui::keybindings::{KeybindingsConfig, KeybindingsManager, tui_keybindings_static};
+use kiana_tui::keybindings::{
+    KeybindingWarning, KeybindingsConfig, KeybindingsManager, tui_keybindings_static,
+};
 
 fn config(entries: &[(&str, &[&str])]) -> KeybindingsConfig {
     let mut config = KeybindingsConfig::new();
@@ -12,6 +14,51 @@ fn config(entries: &[(&str, &[&str])]) -> KeybindingsConfig {
         config.insert((*id).to_string(), keys.into());
     }
     config
+}
+
+#[test]
+fn suggests_action_names_and_keeps_explicit_unbinds() {
+    let keybindings = KeybindingsManager::new(
+        tui_keybindings_static().clone(),
+        config(&[("tui.altscreen.serch", &["ctrl+x"]), ("tui.select.up", &[])]),
+    );
+    assert!(keybindings.get_conflicts().is_empty());
+    assert!(keybindings.get_keys("tui.select.up").is_empty());
+    assert_eq!(
+        keybindings.warnings(),
+        &[KeybindingWarning::UnknownAction {
+            id: "tui.altscreen.serch".into(),
+            suggestion: Some("tui.altScreen.search".into()),
+        }]
+    );
+}
+
+#[test]
+fn warns_about_invalid_keys_and_keeps_usable_bindings() {
+    let mut keybindings = KeybindingsManager::new(
+        tui_keybindings_static().clone(),
+        config(&[
+            ("tui.select.up", &["ctrl+esacpe", "Ctrl+K"]),
+            ("tui.select.confirm", &["ctrl+ctrl+enter"]),
+        ]),
+    );
+    assert_eq!(keybindings.get_keys("tui.select.up"), ["Ctrl+K"]);
+    assert_eq!(keybindings.get_keys("tui.select.confirm"), ["enter"]);
+    assert_eq!(
+        keybindings.warnings(),
+        &[
+            KeybindingWarning::InvalidKey {
+                id: "tui.select.up".into(),
+                key: "ctrl+esacpe".into(),
+            },
+            KeybindingWarning::InvalidKey {
+                id: "tui.select.confirm".into(),
+                key: "ctrl+ctrl+enter".into(),
+            },
+        ]
+    );
+    keybindings.set_user_bindings(KeybindingsConfig::new());
+    assert!(keybindings.warnings().is_empty());
 }
 
 /// `binds Ctrl+J as a default newline alias`
@@ -64,30 +111,38 @@ fn leaves_dedicated_prompt_history_navigation_unbound_by_default() {
 #[test]
 fn binds_unmodified_terminal_viewport_shortcuts_to_alternate_screen_navigation() {
     let keybindings = KeybindingsManager::with_defaults();
-    assert_eq!(keybindings.get_keys("tui.altScreen.pageUp"), vec!["pageUp"]);
+    assert_eq!(
+        keybindings.get_keys("tui.altScreen.pageUp"),
+        vec!["pageUp", "alt+u"]
+    );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.pageDown"),
-        vec!["pageDown"]
+        vec!["pageDown", "alt+i"]
     );
-    assert!(keybindings.get_keys("tui.altScreen.halfPageUp").is_empty());
-    assert!(
-        keybindings
-            .get_keys("tui.altScreen.halfPageDown")
-            .is_empty()
+    assert_eq!(
+        keybindings.get_keys("tui.altScreen.halfPageUp"),
+        vec!["alt+h"]
     );
-    assert!(keybindings.get_keys("tui.altScreen.lineUp").is_empty());
-    assert!(keybindings.get_keys("tui.altScreen.lineDown").is_empty());
+    assert_eq!(
+        keybindings.get_keys("tui.altScreen.halfPageDown"),
+        vec!["alt+l"]
+    );
+    assert_eq!(keybindings.get_keys("tui.altScreen.lineUp"), vec!["alt+j"]);
+    assert_eq!(
+        keybindings.get_keys("tui.altScreen.lineDown"),
+        vec!["alt+g"]
+    );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.previousPrompt"),
-        vec!["ctrl+shift+up".to_string(), "ctrl+up".to_string()]
+        vec!["alt+m", "ctrl+shift+up", "ctrl+up"]
     );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.nextPrompt"),
-        vec!["ctrl+shift+down".to_string(), "ctrl+down".to_string()]
+        vec!["alt+n", "ctrl+shift+down", "ctrl+down"]
     );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.search"),
-        vec!["ctrl+shift+f"]
+        vec!["alt+/", "ctrl+shift+f"]
     );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.searchNext"),
@@ -95,16 +150,19 @@ fn binds_unmodified_terminal_viewport_shortcuts_to_alternate_screen_navigation()
     );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.searchPrevious"),
-        vec!["shift+enter".to_string(), "ctrl+shift+g".to_string()]
+        vec!["alt+r", "shift+enter", "ctrl+shift+g"]
     );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.searchClose"),
         vec!["escape"]
     );
-    assert_eq!(keybindings.get_keys("tui.altScreen.top"), vec!["ctrl+home"]);
+    assert_eq!(
+        keybindings.get_keys("tui.altScreen.top"),
+        vec!["alt+,", "ctrl+home"]
+    );
     assert_eq!(
         keybindings.get_keys("tui.altScreen.bottom"),
-        vec!["ctrl+end"]
+        vec!["alt+.", "ctrl+end"]
     );
 }
 

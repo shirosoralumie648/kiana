@@ -1,5 +1,7 @@
 //! Work v3 的单一写入口。状态、修订和 journal 同批提交，消费方只能读取已提交事件。
 
+mod reducer;
+
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -7,20 +9,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
-use kiana_chord::context::BACKGROUND_CONTEXT;
-use kiana_durable::session::{SessionImpl, create_session};
-use kiana_durable::storage::MemoryStorage;
-use kiana_durable::{
-    BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, JsonObject, Session,
-    SessionChange, Tx, define_doc,
+use kiana_core::storage::session::{SessionImpl, create_session};
+use kiana_core::storage::{
+    BoxError, DocDefinition, DocTarget, DocToken, DocumentSemantics, JsonObject, MemoryStorage,
+    Session, SessionChange, Tx, define_doc,
 };
+use kiana_session_core::work_protocol::partitions::MemoryCandidate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::durable_store::DurableSessionStore;
 use crate::subagent::work::RunId;
+use reducer::{authorize, reduce};
 
-pub use super::types::{CommitError, CommitReceipt};
+pub use super::control::{WorkControl, WorkControlChange};
+use super::types::{CommitError, CommitReceipt};
 use super::types::{
     ConversationId, Digest, JournalSeq, WorkRevision, WorkUid, canonical_json_string,
 };
@@ -133,6 +136,8 @@ pub struct WorkLedgerV3 {
     pub active_run: Option<RunId>,
     pub run_terminal: Option<RunTerminalProjection>,
     pub journal_cursor: JournalSeq,
+    #[serde(default, skip_serializing_if = "WorkControl::is_empty")]
+    pub control: WorkControl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +172,14 @@ pub enum LedgerChange {
         request: LedgerRequest,
         lifecycle: WorkLifecycleV3,
     },
+    ProposeMemoryCandidate {
+        request: LedgerRequest,
+        candidate: MemoryCandidate,
+    },
+    ApplyControl {
+        request: LedgerRequest,
+        change: Box<WorkControlChange>,
+    },
     RecordAuditEvent {
         request: LedgerRequest,
         event: String,
@@ -180,6 +193,8 @@ impl LedgerChange {
             | Self::BeginTopLevelRun { request, .. }
             | Self::FinishTopLevelRun { request, .. }
             | Self::UpdateLifecycle { request, .. }
+            | Self::ProposeMemoryCandidate { request, .. }
+            | Self::ApplyControl { request, .. }
             | Self::RecordAuditEvent { request, .. } => request,
         }
     }
@@ -429,129 +444,7 @@ impl LedgerSnapshot {
 }
 
 // durable 和 kiana-json 以 JS 数值语义写入，水位超过精确整数范围时拒绝推进。
-const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
-
-fn authorize(
-    request: &LedgerRequest,
-    owner: &ConversationId,
-    detached: bool,
-) -> Result<(), CommitError> {
-    if detached {
-        return Err(CommitError::DetachedWork {
-            work: request.work_uid.clone(),
-        });
-    }
-    if &request.caller != owner {
-        return Err(CommitError::OwnerMismatch {
-            work: request.work_uid.clone(),
-            caller: request.caller.clone(),
-            owner: owner.clone(),
-        });
-    }
-    Ok(())
-}
-
-fn reduce(
-    current: Option<&WorkLedgerV3>,
-    expected: WorkRevision,
-    change: &LedgerChange,
-    seq: JournalSeq,
-) -> Result<WorkLedgerV3, CommitError> {
-    change.preflight()?;
-    let request = change.request();
-    if let Some(state) = current {
-        authorize(request, &state.owner, state.detached)?;
-    }
-    let actual = current.map_or(WorkRevision::ZERO, |state| state.revision);
-    if request.expected != expected {
-        return Err(CommitError::InvalidChange(
-            "request and commit revisions differ".into(),
-        ));
-    }
-    if actual != expected {
-        return Err(CommitError::RevisionConflict { expected, actual });
-    }
-    let revision = actual
-        .next()
-        .filter(|revision| revision.0 <= MAX_SAFE_JSON_INTEGER)
-        .ok_or_else(|| CommitError::InvalidTransition("work revision exhausted".into()))?;
-    if let LedgerChange::CreateWork { owner, .. } = change {
-        if current.is_some() {
-            return Err(CommitError::InvalidTransition("work already exists".into()));
-        }
-        return Ok(WorkLedgerV3 {
-            work_uid: request.work_uid.clone(),
-            owner: owner.clone(),
-            detached: false,
-            revision,
-            lifecycle: WorkLifecycleV3::Open,
-            active_run: None,
-            run_terminal: None,
-            journal_cursor: seq,
-        });
-    }
-
-    let mut state = current
-        .cloned()
-        .ok_or_else(|| CommitError::InvalidTransition("work does not exist".into()))?;
-    match change {
-        LedgerChange::BeginTopLevelRun { run_id, .. } => {
-            if let Some(active_run) = &state.active_run {
-                return Err(CommitError::ActiveRunConflict {
-                    work: state.work_uid,
-                    active_run: active_run.0.clone(),
-                });
-            }
-            if run_id.0.trim().is_empty() {
-                return Err(CommitError::InvalidChange(
-                    "run ID must be non-empty".into(),
-                ));
-            }
-            if !matches!(
-                state.lifecycle,
-                WorkLifecycleV3::Open | WorkLifecycleV3::Submitted | WorkLifecycleV3::Rejected
-            ) {
-                return Err(CommitError::InvalidTransition(
-                    "work cannot begin a new run".into(),
-                ));
-            }
-            state.active_run = Some(run_id.clone());
-            state.lifecycle = WorkLifecycleV3::Running;
-        }
-        LedgerChange::FinishTopLevelRun { terminal, .. } => {
-            if state.active_run.as_ref() != Some(&terminal.run_id) {
-                return Err(CommitError::InvalidTransition(
-                    "run is not the active run".into(),
-                ));
-            }
-            state.active_run = None;
-            state.run_terminal = Some(terminal.clone());
-            state.lifecycle = WorkLifecycleV3::Submitted;
-        }
-        LedgerChange::UpdateLifecycle { lifecycle, .. } => {
-            if !state.lifecycle.permits_update_to(*lifecycle)
-                || state.active_run.is_some() != lifecycle.requires_active_run()
-            {
-                return Err(CommitError::InvalidTransition(format!(
-                    "cannot change work lifecycle from {:?} to {lifecycle:?}",
-                    state.lifecycle
-                )));
-            }
-            state.lifecycle = *lifecycle;
-        }
-        LedgerChange::RecordAuditEvent { event, .. } => {
-            if event.trim().is_empty() {
-                return Err(CommitError::InvalidChange(
-                    "audit event must be non-empty".into(),
-                ));
-            }
-        }
-        LedgerChange::CreateWork { .. } => unreachable!(),
-    }
-    state.revision = revision;
-    state.journal_cursor = seq;
-    Ok(state)
-}
+pub(super) const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 
 enum Backend {
     Durable(DurableSessionStore),
@@ -627,10 +520,7 @@ impl DurableWorkLedgerV3 {
                 .snapshot(&self.slot, target)
                 .await
                 .map_err(storage_error),
-            Backend::InProcess(session) => session
-                .snapshot(target, &**BACKGROUND_CONTEXT)
-                .await
-                .map_err(storage_error),
+            Backend::InProcess(session) => session.snapshot(target).await.map_err(storage_error),
         }
     }
 
@@ -640,20 +530,10 @@ impl DurableWorkLedgerV3 {
     ) -> Result<T, BoxError> {
         let result = match &*self.backend {
             Backend::Durable(store) => {
-                let capture = CaptureRejection {
-                    change,
-                    rejection: Mutex::new(None),
-                };
-                store.commit(&self.slot, &capture).await.map_err(|error| {
-                    capture
-                        .rejection
-                        .into_inner()
-                        .expect("rejection lock")
-                        .unwrap_or_else(|| Box::new(storage_error(error)))
-                })?
+                commit_capturing_rejection(store, &self.slot, change).await?
             }
             Backend::InProcess(session) => {
-                Session::commit(session, change, &**BACKGROUND_CONTEXT, Default::default()).await?
+                Session::commit(session, change, Default::default()).await?
             }
         };
         result.downcast::<T>().map(|value| *value).map_err(|_| {
@@ -704,7 +584,25 @@ impl SessionChange for CaptureRejection<'_> {
     }
 }
 
-fn commit_rejection(error: BoxError) -> CommitError {
+pub(crate) async fn commit_capturing_rejection(
+    store: &DurableSessionStore,
+    slot: &str,
+    change: &dyn SessionChange,
+) -> Result<Box<dyn Any + Send>, BoxError> {
+    let capture = CaptureRejection {
+        change,
+        rejection: Mutex::new(None),
+    };
+    store.commit(slot, &capture).await.map_err(|error| {
+        capture
+            .rejection
+            .into_inner()
+            .expect("rejection lock")
+            .unwrap_or_else(|| Box::new(storage_error(error)))
+    })
+}
+
+pub(crate) fn commit_rejection(error: BoxError) -> CommitError {
     match error.downcast::<CommitError>() {
         Ok(error) => *error,
         Err(error) => storage_error(error),
@@ -730,7 +628,7 @@ impl SessionChange for CommitLedger {
         let receipt = snapshot.apply(self.expected, &self.change)?;
         if initializing {
             let mut legacy = tx.doc(&legacy_target()).await?;
-            if !legacy_absent(legacy.value()) {
+            if !legacy_absent(&legacy.value()) {
                 return Err(Box::new(CommitError::InvalidTransition(
                     "legacy work ledger requires explicit adoption".into(),
                 )));

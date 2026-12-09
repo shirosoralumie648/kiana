@@ -30,7 +30,7 @@
 //! # 调用方
 //!
 //! `auth::oauth::callback_server`、`auth::oauth::openai_chatgpt` 与
-//! `kiana-builtin-extensions::mcp::oauth`。HTTP 状态码由调用方决定（如 400/404），本模块
+//! `kiana-extensions::builtins::mcp::oauth`。HTTP 状态码由调用方决定（如 400/404），本模块
 //! 只产出响应体。
 
 /// `LOGO_SVG`。

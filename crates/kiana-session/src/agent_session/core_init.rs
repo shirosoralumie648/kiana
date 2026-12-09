@@ -1,6 +1,9 @@
 //! 实现 Core 的构造、会话访问与工作上下文管理。
 //! 会话内部通过这些方法读取状态、维护上下文证明并派发会话事件。
 
+mod startup_context;
+use startup_context::{read_registry, startup_continuity};
+
 use super::*;
 use crate::agent_session_runtime::TelemetryExportLoop;
 use crate::logging_bridge::SessionLogBridge;
@@ -81,6 +84,7 @@ impl Core {
         resource_loader_id: usize,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
+        remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     ) -> Result<Self, ConfigLayersError> {
         let AgentSessionConfig {
             agent,
@@ -120,25 +124,14 @@ impl Core {
             memory_options.as_ref(),
             memory_writes.as_ref(),
         );
-        let output_language = output_language_from(output_language, &effective_config);
+        let output_language_override = output_language.filter(|value| !value.trim().is_empty());
         let settings = settings_manager.get_settings();
-        let continuity_setting = settings.raw("continuity");
-        let mut continuity_options = match continuity_options {
-            Some(options) => Some(options.with_env_overrides()),
-            None if continuity_disabled => None,
-            None if continuity_setting.is_some() => {
-                ContinuityOptions::from_settings(continuity_setting.as_ref())
-                    .map(ContinuityOptions::with_env_overrides)
-            }
-            None => ContinuityOptions::from_env(),
-        };
-        // 在创建连续性运行时前注入 settings 校验后的后台并发上限与输出保留期。
-        if let Some(options) = continuity_options.as_mut() {
-            let background = settings_manager.get_background_settings();
-            options.background_max_concurrency = Some(background.max_concurrency);
-            options.background_retention_ms = Some(background.retention_ms);
-        }
-        let continuity = continuity_options.map(ContinuityRuntime::new);
+        let continuity = startup_continuity(
+            &settings_manager,
+            &settings,
+            continuity_options,
+            continuity_disabled,
+        );
         // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
         // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
         // tool result；Busy 路径必须零写入。`acquire_existing_writer_lease` 只对已存在
@@ -264,10 +257,13 @@ impl Core {
             ))
         });
         let permission_settings = effective_config.value().get("permissions");
+        let permission_cwd = remote_tools
+            .as_ref()
+            .map_or(cwd.as_str(), |remote| remote.cwd());
         let permissions_disabled =
-            PermissionEngine::configuration_disables(cwd.as_str(), permission_settings);
+            PermissionEngine::configuration_disables(permission_cwd, permission_settings);
         let mut permissions = PermissionEngine::from_settings_and_flags(
-            cwd.as_str(),
+            permission_cwd,
             permission_settings,
             &PermissionFlags::default(),
         )
@@ -278,7 +274,7 @@ impl Core {
         if permissions.is_none() && !permissions_disabled {
             permissions = Some(Arc::new(PermissionEngine::new(PermissionPolicy::new(
                 PermissionMode::Workspace,
-                cwd.as_str(),
+                permission_cwd,
             ))));
         }
 
@@ -393,7 +389,14 @@ impl Core {
         } else {
             let exporter = (telemetry_enabled
                 && (settings.telemetry.is_some() || otlp_environment_configured()))
-            .then(|| OtlpExporter::from_settings(&otlp_settings).ok())
+            .then(|| {
+                OtlpExporter::from_settings_with_client_builder(
+                    &otlp_settings,
+                    |key| std::env::var(key).ok(),
+                    kiana_core::http_dispatcher::with_shared_tls,
+                )
+                .ok()
+            })
             .flatten()
             .filter(|exporter| {
                 OtlpSignal::ALL
@@ -413,7 +416,6 @@ impl Core {
         };
         let log_sink = (telemetry_enabled && telemetry_settings::log_bridge_enabled(&settings))
             .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
-
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         Ok(Core {
             agent,
@@ -421,6 +423,7 @@ impl Core {
             session_override: Mutex::new(None),
             snapshot,
             shell_snapshot: OnceLock::new(),
+            lsp_bridge: Mutex::new(None),
             fast_mode: Mutex::new(fast_mode::FastModeRuntime::new(
                 settings_manager.get_fast_mode(),
                 settings_manager.get_fast_mode_per_session_opt_in(),
@@ -451,6 +454,7 @@ impl Core {
             }),
             extension_runner_ref,
             custom_tools,
+            connection_tools: Mutex::new(Vec::new()),
             extension_runner: Mutex::new(None),
             extension_ui_context: Mutex::new(None),
             permissions: Mutex::new(permissions),
@@ -463,7 +467,7 @@ impl Core {
             workspace_edit_lock: Mutex::new(()),
             memory,
             memory_resolution,
-            output_language,
+            output_language_override,
             continuity,
             pending_checkpoints: Mutex::new(Vec::new()),
             side_session: Mutex::new(None),
@@ -483,7 +487,8 @@ impl Core {
             )),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
-            read_state: Arc::new(ReadStateRegistry::new()),
+            read_state: read_registry(remote_tools.is_some()),
+            remote_tools,
             execution_policy: Mutex::new(execution_policy),
             sandbox: Mutex::new(sandbox),
             sandbox_resolution: Mutex::new(sandbox_resolution),
@@ -753,9 +758,8 @@ impl Core {
     ) -> Result<crate::work_context::ScopedProjection, crate::work_context::ContextScopeError> {
         let snapshot = lock(&self.work_scope).clone();
         let branch = self.branch();
-        let active = crate::work_context::active_work_from_entries(&branch);
+        let (active, legacy_enabled) = crate::work_context::scope_focus(branch.iter().rev());
         let focus_history = crate::work_context::has_focus_history(&branch);
-        let legacy_enabled = crate::work_context::legacy_mode_from_entries(&branch);
         let work_enabled = focus_history
             || snapshot
                 .headers
@@ -808,13 +812,7 @@ impl Core {
         Vec<String>,
         std::collections::HashSet<String>,
     ) {
-        let checkpoint = scoped.work_id.and_then(|work_id| {
-            crate::work_context::latest_work_checkpoint(
-                history,
-                work_id,
-                scoped.work_uid.as_deref(),
-            )
-        });
+        let checkpoint = scoped.latest_checkpoint(history, &self.session_id());
         let (previous_summary, prior_covered, checkpoint_id) = match checkpoint {
             Some((entry_id, checkpoint)) => (
                 Some(checkpoint.summary.clone()),
@@ -864,7 +862,11 @@ impl Core {
     ///
     /// 标记是 custom entry：不进入 LLM 上下文，只用于把历史片段归属到 Work。
     pub(super) fn active_work_id(&self) -> Option<crate::subagent::WorkId> {
-        crate::work_context::active_work_from_entries(&self.branch())
+        self.with_session(|manager| {
+            crate::work_context::work_branch_rev(manager)
+                .find_map(crate::work_context::focus_work_id)
+                .flatten()
+        })
     }
 
     /// 把 active Work 的状态/验收/证据摘要注入本次请求副本（W-02）。
@@ -1005,31 +1007,30 @@ impl Core {
 
     /// 子代理 / reviewer 的分发 wrapper：按子上下文逐次签发 `SubagentTurn`，
     /// 再用同一校验逻辑消费。
-    ///
     /// 内层复用会话构造时的原始流函数（SDK 路径经 ModelRuntime 鉴权，内建
     /// `streamSimple` 自带 request policy），不复用父会话的 attestation 包装，
     /// 避免父会话的 pending 槽与 settings 头影响子请求。自定义流函数没有应用
     /// request policy，这里按 `builtin_stream_function` 补齐，与父请求同一套门。
     pub(super) fn attested_subagent_stream_fn(&self) -> StreamFn {
-        let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
+        let core = lock(&self.self_ref).clone();
         let attestations = Arc::clone(&self.pending_attestations);
         let last_scope_error = Arc::clone(&self.last_context_error);
         let inner = lock(&self.subagent_original_stream_function).clone();
         let apply_policy = !self.subagent_stream_is_builtin.load(Ordering::SeqCst);
         Arc::new(move |model, context, options| {
+            let core = core.clone();
             let attestations = Arc::clone(&attestations);
             let last_scope_error = Arc::clone(&last_scope_error);
             let inner = Arc::clone(&inner);
             Box::pin(async move {
-                if model.provider != kiana_ai::providers::faux::DEFAULT_PROVIDER {
-                    if let Some(core) = lookup_core(core_id) {
-                        let digest =
-                            crate::work_context::wire_digest(&context.as_context().messages);
-                        core.push_attestation_from_digest(
-                            crate::work_context::RequestPurpose::SubagentTurn,
-                            digest,
-                        );
-                    }
+                if model.provider != kiana_ai::providers::faux::DEFAULT_PROVIDER
+                    && let Some(core) = core.upgrade()
+                {
+                    let digest = crate::work_context::wire_digest(&context.as_context().messages);
+                    core.push_attestation_from_digest(
+                        crate::work_context::RequestPurpose::SubagentTurn,
+                        digest,
+                    );
                 }
                 verify_dispatch_attestation(&model, &context, &attestations, &last_scope_error)?;
                 let mut options = options;

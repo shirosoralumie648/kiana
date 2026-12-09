@@ -22,7 +22,7 @@ use kiana_ext_api::events::{
     ToolResultEventResult,
 };
 use kiana_ext_api::types::{CustomMessagePayload, RegisterCommandOptions};
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_session::agent_session::{ModelMutationOptions, PromptOptions, ScopedModel};
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::json;

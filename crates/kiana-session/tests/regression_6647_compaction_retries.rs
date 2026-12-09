@@ -222,7 +222,9 @@ async fn does_not_retry_a_non_retryable_error() {
 
         let error = harness.session.compact(None).await.unwrap_err();
         assert!(
-            error.to_string().contains("insufficient_quota"),
+            error
+                .to_string()
+                .contains("The model could not finish the summary."),
             "unexpected error: {error}"
         );
         assert_eq!(get_call_count.load(Ordering::SeqCst), 1);
@@ -252,7 +254,12 @@ async fn does_not_retry_when_retry_is_disabled() {
         let get_call_count = use_scripted_stream_fn(&harness, vec![error_message("terminated")]);
 
         let error = harness.session.compact(None).await.unwrap_err();
-        assert!(error.to_string().contains("terminated"));
+        assert!(
+            error
+                .to_string()
+                .contains("The model could not finish the summary."),
+            "unexpected error: {error}"
+        );
         assert_eq!(get_call_count.load(Ordering::SeqCst), 1);
         assert!(
             harness
@@ -279,7 +286,12 @@ async fn stops_retrying_after_max_retries_and_reports_failure() {
         );
 
         let error = harness.session.compact(None).await.unwrap_err();
-        assert!(error.to_string().contains("terminated"));
+        assert!(
+            error
+                .to_string()
+                .contains("The model could not finish the summary."),
+            "unexpected error: {error}"
+        );
         assert_eq!(get_call_count.load(Ordering::SeqCst), 3);
         assert_eq!(
             harness

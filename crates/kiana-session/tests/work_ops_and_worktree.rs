@@ -72,6 +72,7 @@ fn receipt() -> WorkEvidence {
         arguments: Some(args),
         output: Some(output),
         status: "succeeded".into(),
+        host_builtin: Some(true),
     }
 }
 
@@ -499,7 +500,11 @@ async fn worktree_carry_trust_and_sweep() {
             assert!(clean.workspace_root.exists());
             sweep.dry_run = false;
             let protected = manager
-                .sweep_orphan_worktrees(Ok(&[clean.workspace_root.clone()]), sweep, &cancel)
+                .sweep_orphan_worktrees(
+                    Ok(std::slice::from_ref(&clean.workspace_root)),
+                    sweep,
+                    &cancel,
+                )
                 .await
                 .unwrap();
             assert_eq!(protected.removed[0].path, prunable.workspace_root);

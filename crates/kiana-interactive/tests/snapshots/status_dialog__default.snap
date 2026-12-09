@@ -3,7 +3,7 @@ source: crates/kiana-interactive/tests/status_dialog.rs
 expression: stable
 ---
 Status
-Version: 0.1.0
+Version: 1.0.0
 Model: faux-1
 Provider: faux
 Session ID: <session>

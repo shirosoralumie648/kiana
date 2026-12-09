@@ -1,3 +1,5 @@
+//! Negotiates v3 schema, client capabilities, and per-connection limits.
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -5,23 +7,32 @@ use super::errors::{ErrorCode, ProtocolError};
 use super::framing::MAX_LINE_BYTES;
 use super::{SCHEMA_VERSION, TRANSPORT_VERSION, manifest, safe_seq, serialize_seq};
 
+/// Default cap on requests in flight for a negotiated connection.
 pub const MAX_IN_FLIGHT: usize = 64;
+/// Default server heartbeat interval in milliseconds.
 pub const HEARTBEAT_MS: u64 = 15_000;
+/// Heartbeat silence after which clients consider the server offline, in milliseconds.
 pub const OFFLINE_AFTER_MS: u64 = 3 * HEARTBEAT_MS;
+/// Default maximum number of events in a foreground delta.
 pub const MAX_DELTA_EVENTS: usize = 500;
+/// Default maximum encoded foreground delta size in bytes.
 pub const MAX_DELTA_BYTES: usize = 1024 * 1024;
+/// Default maximum number of Works in a foreground snapshot.
 pub const SNAPSHOT_MAX_WORKS: usize = 200;
+/// Default maximum attachment size in bytes.
 pub const ATTACHMENT_BYTES: usize = MAX_LINE_BYTES;
+/// Default maximum encoded diff size in bytes.
 pub const DIFF_BYTES: usize = MAX_DELTA_BYTES;
+/// Default reconnect delay schedule in milliseconds.
 pub const RECONNECT_BACKOFF_MS: [u64; 3] = [250, 500, 1000];
 
-wire_enum!(Capability {
+wire_enum!("Permissions negotiated for a control client.", Capability {
     Read => "read",
     Control => "control",
     Administer => "administer",
 });
 
-wire_enum!(ClientPurpose {
+wire_enum!("Intended use of a control-plane connection.", ClientPurpose {
     Tui => "tui",
     Desktop => "desktop",
     Headless => "headless",
@@ -30,18 +41,21 @@ wire_enum!(ClientPurpose {
     Test => "test",
 });
 
+/// Minimum and maximum schema versions accepted by a protocol peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionRange {
     pub min: u32,
     pub max: u32,
 }
 
+/// Client identity and capabilities supplied at initial negotiation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub purpose: ClientPurpose,
     pub locale: Option<String>,
 }
 
+/// Negotiation request carrying schema choices, authentication, and client limits.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloRequest {
     pub protocol: VersionRange,
@@ -53,6 +67,7 @@ pub struct HelloRequest {
     pub limits: Option<RequestedLimits>,
 }
 
+/// Minimum, default, and maximum approval lifetime in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TtlBounds {
     pub min: u64,
@@ -60,18 +75,21 @@ pub struct TtlBounds {
     pub max: u64,
 }
 
+/// Allowed and default approval lifetimes in milliseconds.
 pub const APPROVAL_TTL_MS: TtlBounds = TtlBounds {
     min: 60_000,
     default: 600_000,
     max: 3_600_000,
 };
 
+/// Bounds on the event history available for subscription replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventRetention {
     pub max_events: usize,
     pub max_age_ms: u64,
 }
 
+/// Maximum preview sizes advertised to clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewLimits {
     pub text: usize,
@@ -79,6 +97,7 @@ pub struct PreviewLimits {
     pub diff: usize,
 }
 
+/// Negotiated per-connection request, replay, preview, and payload bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_line_bytes: usize,
@@ -119,6 +138,7 @@ impl Default for Limits {
     }
 }
 
+/// Client preferences for lower per-connection limits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestedLimits {
     pub max_line_bytes: Option<usize>,
@@ -128,6 +148,7 @@ pub struct RequestedLimits {
 }
 
 impl Limits {
+    /// Applies client limit preferences within the server's allowed bounds.
     pub fn negotiate(self, request: RequestedLimits) -> Self {
         let ttl = request.approval_ttl_ms.unwrap_or(self.approval_ttl_ms);
         let min = self
@@ -165,6 +186,7 @@ impl Limits {
     }
 }
 
+/// Identity of the server presented during negotiation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerIdentity {
     pub name: String,
@@ -172,6 +194,7 @@ pub struct ServerIdentity {
     pub build: String,
 }
 
+/// Authenticated client identity and expiry associated with a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientIdentity {
     pub client_id: String,
@@ -182,6 +205,7 @@ pub struct ClientIdentity {
     pub expires_at_ms: Option<u64>,
 }
 
+/// Agreed schema, feature, identity, and limit values returned to the client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloResponse {
     pub protocol: u32,
@@ -206,13 +230,17 @@ pub struct HelloResponse {
     pub legacy_projection: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_epoch: Option<StorageEpoch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_trusted: Option<bool>,
 }
 
+/// Epoch of a server storage component advertised during negotiation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageEpoch {
     pub epoch: u64,
 }
 
+/// Connection limits returned to clients using the earlier schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyLimits {
     pub max_line_bytes: usize,
@@ -221,6 +249,7 @@ pub struct LegacyLimits {
     pub approval_ttl_ms: u64,
 }
 
+/// Negotiation result encoded for an earlier protocol schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyHelloResponse {
     pub protocol: u32,
@@ -230,6 +259,7 @@ pub struct LegacyHelloResponse {
     pub legacy_projection: bool,
 }
 
+/// Negotiation result in the response form appropriate for the agreed schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum NegotiatedHello {
@@ -237,6 +267,7 @@ pub enum NegotiatedHello {
     Current(Box<HelloResponse>),
 }
 
+/// Tracks protocol negotiation and initialization for a connection.
 #[derive(Debug, Default)]
 pub struct Handshake {
     initialized: bool,
@@ -316,6 +347,7 @@ impl Handshake {
         Ok(NegotiatedHello::Current(Box::new(server)))
     }
 
+    /// Rejects requests before negotiation has completed.
     pub fn require_initialized(&self) -> Result<(), ErrorCode> {
         if self.initialized {
             Ok(())
@@ -332,6 +364,7 @@ fn version_error(supported: u32) -> ProtocolError {
     )
 }
 
+/// Negotiated capabilities and connection state used to authorize a protocol method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodAccess<'a> {
     pub ledger_schema: u32,
@@ -342,6 +375,7 @@ pub struct MethodAccess<'a> {
 }
 
 impl MethodAccess<'_> {
+    /// Checks whether this connection may call the given method.
     pub fn authorize(self, method: &str) -> Result<(), ProtocolError> {
         let spec = manifest()["methods"]
             .get(method)
@@ -380,8 +414,9 @@ impl MethodAccess<'_> {
     }
 }
 
-wire_enum!(ConnectorState { Deferred => "deferred", Disabled => "disabled" });
+wire_enum!("Availability state of a server connector.", ConnectorState { Deferred => "deferred", Disabled => "disabled" });
 
+/// Authentication state and active connection capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub schema_version: u32,
@@ -391,16 +426,19 @@ pub struct AuthStatus {
     pub external_oauth: Option<ConnectorState>,
 }
 
+/// Request to revoke a previously authorized client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthRevoke {
     pub client_id: String,
 }
 
+/// Expiry information for a renewed client credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthRenewed {
     pub expires_at_ms: u64,
 }
 
+/// Request to set one or more configuration values with a version guard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigSet {
     pub scope: String,
@@ -409,12 +447,14 @@ pub struct ConfigSet {
     pub expected_version: Option<u64>,
 }
 
+/// Request to read the available configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigGet {
     pub scope: Option<String>,
     pub key: Option<String>,
 }
 
+/// Configuration projection returned to a client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigResponse {
     pub schema_version: u32,
@@ -423,6 +463,7 @@ pub struct ConfigResponse {
     pub values: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Event describing a configuration update and its version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigChanged {
     pub scope: String,
@@ -430,27 +471,32 @@ pub struct ConfigChanged {
     pub version: u64,
 }
 
+/// Acknowledgment of the version that was applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionApplied {
     pub version: u64,
 }
 
+/// Event notifying a client that access has been revoked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRevoked {
     pub client_id: String,
 }
 
+/// Request to shut down the serving control connection or host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shutdown {
     pub reason: String,
 }
 
+/// Resume cursor and options for an event subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscribeParams {
     pub session_id: String,
     pub since: Option<u64>,
 }
 
+/// Client acknowledgment of an observed sequence watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAck {
     #[serde(deserialize_with = "safe_seq", serialize_with = "serialize_seq")]

@@ -8,6 +8,8 @@
 //! * `spawn_named_subagent` 能从内建定义加载并完成一次 run。
 
 mod common;
+#[path = "subagent_runner/worker_background.rs"]
+mod worker_background;
 
 use std::sync::Arc;
 
@@ -27,9 +29,10 @@ use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::stream_simple_stream_fn;
 use kiana_session::subagent::{
-    IsolationMode, IsolationOptions, SubagentError, SubagentParentContext, SubagentRunOptions,
-    SubagentRunOutcome, SubagentRuntime, SubagentRuntimeOptions, SubagentStopReason,
-    SubagentTerminal, SubagentTerminalState, ToolPool, YieldContract, run_subagent,
+    IsolationMode, IsolationOptions, MemoryWorkStore, SubagentError, SubagentParentContext,
+    SubagentRunOptions, SubagentRunOutcome, SubagentRuntime, SubagentRuntimeOptions,
+    SubagentStopReason, SubagentTerminal, SubagentTerminalState, ToolPool, WorkOptions,
+    YieldContract, encode_work_result, run_subagent,
 };
 use serde_json::json;
 
@@ -132,6 +135,7 @@ fn echo_tool_named(name: &str) -> AgentTool {
 fn run_options(model: Model, prompt: &str) -> SubagentRunOptions {
     SubagentRunOptions {
         model,
+        thinking_level: None,
         stream_fn: Some(stream_simple_stream_fn()),
         prompt: prompt.to_string(),
         cancel: None,
@@ -175,7 +179,7 @@ async fn runner_drives_the_model_loop_and_collects_terminal_usage_receipts() {
             .iter()
             .any(|message| message
                 .as_standard()
-                .is_some_and(|message| serde_json::to_string(message)
+                .is_some_and(|message| common::json_text(message)
                     .unwrap_or_default()
                     .contains("echo:"))),
         "tool output missing from transcript"
@@ -566,6 +570,154 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+fn commit_fixture(cwd: &std::path::Path, message: &str) {
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+#[tokio::test]
+async fn isolated_work_records_committed_and_untracked_file_changes() {
+    common::run(async {
+        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let cwd = harness.temp_dir.path();
+        git(cwd, &["init", "-q"]);
+        std::fs::write(cwd.join("seed.txt"), "seed\n").expect("seed");
+        git(cwd, &["add", "seed.txt"]);
+        commit_fixture(cwd, "initial snapshot");
+        std::fs::write(cwd.join("parent-only.txt"), "parent\n").expect("parent change");
+
+        let state = tempfile::tempdir().expect("isolation state");
+        let id = "isolated-work-delta";
+        let checkout = state.path().join("worktrees").join(id);
+        let commit_checkout = checkout.clone();
+        let FauxResponseStep::Message(done) = text_message("done") else {
+            unreachable!();
+        };
+        harness.set_responses(vec![FauxResponseStep::message_factory(move |_| {
+            let checkout = commit_checkout.clone();
+            let done = done.clone();
+            async move {
+                std::fs::write(checkout.join("seed.txt"), "worker\n").expect("tracked edit");
+                std::fs::write(checkout.join("worker.txt"), "new\n").expect("untracked edit");
+                git(&checkout, &["add", "seed.txt"]);
+                commit_fixture(&checkout, "worker change");
+                done
+            }
+        })]);
+
+        let store = Arc::new(MemoryWorkStore::new());
+        let run = harness
+            .session
+            .spawn_subagent_with_work(
+                general_purpose(),
+                SubagentRuntimeOptions {
+                    isolation: Some(IsolationMode::Worktree),
+                    isolation_options: IsolationOptions {
+                        id: Some(id.into()),
+                        state_dir: Some(state.path().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "Edit the isolated checkout",
+                None,
+                WorkOptions::default().with_store(store.clone()),
+            )
+            .await
+            .expect("isolated Work");
+
+        assert_completed(&run.outcome).await;
+        let isolation = run.outcome.isolation.as_ref().expect("isolation outcome");
+        assert!(isolation.retained, "{isolation:?}");
+        assert!(isolation.delta_error.is_none(), "{isolation:?}");
+        let delta = isolation.delta.as_ref().expect("captured delta");
+        assert_eq!(delta.changed_files, ["seed.txt", "worker.txt"]);
+        assert!(delta.base_head.is_some());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("seed.txt")).unwrap(),
+            "seed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("seed.txt")).unwrap(),
+            "worker\n"
+        );
+        assert!(!cwd.join("worker.txt").exists());
+
+        let records = store.records().await;
+        let stored = &records[0].1;
+        assert_eq!(
+            stored.isolation.as_ref().unwrap().delta.as_ref(),
+            Some(delta)
+        );
+        let wire = kiana_json::parse_native(&encode_work_result(stored)).expect("Work envelope");
+        assert_eq!(
+            wire["isolation"]["delta"]["changedFiles"],
+            json!(["seed.txt", "worker.txt"])
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn isolated_run_preserves_the_checkout_when_delta_capture_fails() {
+    let (faux, model) = registration();
+    let temp = tempfile::tempdir().expect("fixture");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).expect("repo");
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("seed.txt"), "seed\n").expect("seed");
+    git(&repo, &["add", "seed.txt"]);
+    commit_fixture(&repo, "initial snapshot");
+
+    let runtime = SubagentRuntime::prepare(
+        general_purpose(),
+        SubagentParentContext::new("parent", &repo, ToolPool::new(Vec::new())),
+        SubagentRuntimeOptions {
+            isolation: Some(IsolationMode::Worktree),
+            ..Default::default()
+        },
+    )
+    .expect("isolated runtime");
+    let nested = runtime.isolated_workspace().unwrap().root().join("nested");
+    let create_nested = nested.clone();
+    let FauxResponseStep::Message(done) = text_message("done") else {
+        unreachable!();
+    };
+    faux.set_responses(vec![FauxResponseStep::message_factory(move |_| {
+        let nested = create_nested.clone();
+        let done = done.clone();
+        async move {
+            std::fs::create_dir(&nested).expect("nested directory");
+            git(&nested, &["init", "-q"]);
+            done
+        }
+    })]);
+
+    let outcome = run_subagent(Arc::new(runtime), run_options(model, "answer"))
+        .await
+        .expect("run subagent");
+    assert_completed(&outcome).await;
+    let isolation = outcome.isolation.expect("isolation outcome");
+    assert!(isolation.retained, "{isolation:?}");
+    assert!(isolation.delta.is_none(), "{isolation:?}");
+    let error = isolation.delta_error.expect("delta capture error");
+    assert!(error.contains("new nested repository"), "{error}");
+    assert!(nested.join(".git").is_dir());
+}
+
 #[tokio::test]
 async fn spawn_subagent_cleans_an_unchanged_isolated_workspace() {
     common::run(async {
@@ -612,6 +764,9 @@ async fn spawn_subagent_cleans_an_unchanged_isolated_workspace() {
             !isolation.retained,
             "a clean worktree must not be retained: {isolation:?}"
         );
+        assert!(isolation.delta_error.is_none(), "{isolation:?}");
+        let delta = isolation.delta.as_ref().expect("captured delta");
+        assert!(delta.changed_files.is_empty(), "{delta:?}");
 
         // 无改动的隔离工作区在终态后被清理（Drop）。
         let worktrees = cwd.join(".kiana").join("subagents").join("worktrees");
@@ -841,4 +996,74 @@ async fn an_exhausted_yield_without_required_fields_still_fails() {
         outcome.terminal
     );
     assert!(outcome.output.is_none());
+}
+
+#[tokio::test]
+async fn task_reports_and_recreates_clean_isolation_on_continuation() {
+    common::run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = common::create_harness(common::HarnessOptions {
+            continuity: Some(kiana_session::continuity::ContinuityOptions {
+                execution: false,
+                checkpoints: false,
+                ..kiana_session::continuity::ContinuityOptions::new(state.path())
+            }),
+            ..Default::default()
+        })
+        .await;
+        let cwd = harness.temp_dir.path();
+        git(cwd, &["init", "-q"]);
+        std::fs::write(cwd.join("seed.txt"), "seed").unwrap();
+        git(cwd, &["add", "seed.txt"]);
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+        let mut definition = general_purpose();
+        definition.name = "isolated-fixture".into();
+        definition.isolation = IsolationMode::Worktree;
+        harness.session.set_cli_agent_definitions(vec![definition]);
+        harness.set_responses(vec![text_message("first checkout")]);
+        let result = harness.session.execute_tool_for_host("task", json!({
+            "description": "check task isolation", "prompt": "Read the fixture",
+            "subagent_type": "isolated-fixture", "acceptance_criteria": ["file:seed.txt exists"],
+            "resumable": true
+        }), None).await.unwrap();
+        assert_eq!(result.details["status"], "success", "{:?}", result.details);
+        let initial = &result.details["isolation"];
+        assert_eq!(initial["backend"], "git-worktree");
+        assert_eq!(initial["retained"], false);
+        let initial_path = initial["path"].as_str().unwrap();
+        assert_ne!(std::path::Path::new(initial_path), cwd);
+        assert!(!std::path::Path::new(initial_path).exists());
+
+        harness.set_responses(vec![text_message("second checkout")]);
+        let continued = harness.session.execute_tool_for_host("task_resume", json!({
+            "work_id": result.details["workId"], "run_id": result.details["runId"], "generation": 1,
+            "prompt": "Read it again"
+        }), None).await.unwrap();
+        assert_eq!(
+            continued.details["status"], "success",
+            "{:?}",
+            continued.details
+        );
+        assert_eq!(continued.details["isolation"]["backend"], "git-worktree");
+        assert_eq!(continued.details["isolation"]["retained"], false);
+        let continued_path = continued.details["isolation"]["path"].as_str().unwrap();
+        assert_ne!(continued_path, initial_path);
+        assert!(!std::path::Path::new(continued_path).exists());
+        assert_eq!(continued.details["generation"], 2);
+        harness.cleanup();
+    })
+    .await;
 }

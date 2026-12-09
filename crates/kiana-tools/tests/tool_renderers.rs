@@ -8,6 +8,8 @@
 //! TS 通过 `ToolExecutionComponent` 驱动；Rust 直接调用 [`ToolRenderers`] 的
 //! `render_call` / `render_result`（组件契约相同）。
 
+#![cfg(feature = "tui")]
+
 mod search_shell_test_support;
 
 use std::path::PathBuf;
@@ -18,7 +20,6 @@ use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::{
     RenderCallFn, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
-use kiana_theme::theme::Theme;
 use kiana_tools::bash::BashToolOptions;
 use kiana_tools::index::ToolName;
 use kiana_tools::renderers::{
@@ -26,6 +27,7 @@ use kiana_tools::renderers::{
     with_built_in_renderers,
 };
 use kiana_tui::text::strip_terminal_sequences;
+use kiana_tui::theme::theme::Theme;
 use kiana_tui::tui::Component;
 use serde_json::json;
 use tempfile::TempDir;
@@ -33,8 +35,8 @@ use tempfile::TempDir;
 use search_shell_test_support::text_block;
 
 fn theme() -> Arc<Theme> {
-    let theme = kiana_theme::get_theme_by_name("dark").expect("builtin dark theme");
-    kiana_theme::set_theme_instance(Arc::clone(&theme));
+    let theme = kiana_tui::theme::get_theme_by_name("dark").expect("builtin dark theme");
+    kiana_tui::theme::set_theme_instance(Arc::clone(&theme));
     theme
 }
 

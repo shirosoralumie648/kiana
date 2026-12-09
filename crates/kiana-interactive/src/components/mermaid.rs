@@ -89,8 +89,8 @@ use std::sync::Arc;
 
 use kiana_config::settings::MermaidRenderingMode;
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformContext, MarkdownTransformer};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::markdown::{Lexer, Token};
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -118,7 +118,7 @@ pub trait MermaidTheme: Send + Sync {
 
 /// 生产主题：每次调用读全局主题代理（主题切换后旧 transformer 立刻换色）。
 ///
-/// `fg`/`bold` 直接转发到 `kiana_theme::THEME`；主题未初始化时 `.expect` 会 panic（对应
+/// `fg`/`bold` 直接转发到 `kiana_tui::theme::THEME`；主题未初始化时 `.expect` 会 panic（对应
 /// TS 在未初始化主题上取色抛错）。渲染链上这个 panic 会被
 /// `components/markdown_transform.rs` 的静默 `catch_unwind` 捕获，结果是这次变换的输出
 /// 被丢弃、markdown 保持进入变换器前的样子，而不是进程崩溃。
@@ -126,13 +126,13 @@ pub struct GlobalMermaidTheme;
 
 impl MermaidTheme for GlobalMermaidTheme {
     fn fg(&self, color: ThemeColor, text: &str) -> String {
-        kiana_theme::THEME
+        kiana_tui::theme::THEME
             .fg(color, text)
             .expect("theme must be initialized before rendering (TS throws here)")
     }
 
     fn bold(&self, text: &str) -> String {
-        kiana_theme::THEME
+        kiana_tui::theme::THEME
             .bold(text)
             .expect("theme must be initialized before rendering (TS throws here)")
     }

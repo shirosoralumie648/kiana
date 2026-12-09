@@ -53,15 +53,17 @@ pub const TELEMETRY_DROPPED: &str = "kiana.telemetry.dropped";
 pub enum DropReason {
     QueueFull,
     Cancelled,
+    ExportFailed,
 }
 
 impl DropReason {
-    pub(crate) const ALL: [Self; 2] = [Self::QueueFull, Self::Cancelled];
+    pub(crate) const ALL: [Self; 3] = [Self::QueueFull, Self::Cancelled, Self::ExportFailed];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::QueueFull => "queue_full",
             Self::Cancelled => "cancelled",
+            Self::ExportFailed => "export_failed",
         }
     }
 }

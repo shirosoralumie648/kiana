@@ -29,6 +29,7 @@
 //! [`ManagedPolicy`] 只从管理员可控的层（[`ConfigLayerSource::is_policy_source`]：
 //! System / Managed / Enterprise）读取，支持：
 //!
+//! - Managed / Enterprise 声明的安全设置覆盖普通层，Enterprise 优先于 Managed；
 //! - `allow_managed_permission_rules_only`：`allow`/`ask` 规则只采信管理员层；
 //!   `deny` 规则仍然从所有层合并（拒绝只会收窄权限，不能被人为丢弃）；
 //! - `allow_managed_hooks_only`：`hooks` 只采信管理员层；
@@ -56,14 +57,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::settings::diagnostics::{
     HOOK_TRUST_IN_PROJECT_LAYER_IGNORED, PLANNING_DIRECTORY_OUTSIDE_WORKSPACE,
-    PLANNING_INVALID_VALUE, PLANNING_MANAGED_LOCKED, PLANNING_UNKNOWN_KEY,
+    PLANNING_INVALID_VALUE, PLANNING_UNKNOWN_KEY,
 };
 use crate::settings::env::EnvSnapshot;
 use crate::settings::env_registry::{EnvAliasResolver, EnvClass, env_registry};
@@ -71,11 +72,9 @@ use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::managed_files;
 use crate::settings::managed_mdm::{self, MdmPolicyReader, PlatformMdmPolicyReader};
 use crate::settings::migrate_scope_value;
-use crate::settings::planning::{PlanMode, resolve_plans_directory};
+use crate::settings::planning::resolve_plans_directory;
 use crate::settings::profiles::ProfileError;
-use crate::settings::schema::{
-    CredentialsSettings, FieldTypeSchema, HttpSettings, Settings, normalized_hook_trust,
-};
+use crate::settings::schema::{CredentialsSettings, HttpSettings, Settings, normalized_hook_trust};
 use crate::settings::strict::{
     APPLY_PATCH_FREEFORM_UNSUPPORTED, FieldSchema, SettingsRecord, Severity, StrictDiagnostic,
     StrictDiagnosticKind, TextPosition, TextRange, is_hook_trust_path, is_settings_record_path,
@@ -86,6 +85,8 @@ use crate::settings::strict::{
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
 use crate::settings::versioning::{CURRENT_SETTINGS_VERSION, settings_version};
 use crate::settings::{SettingsManager, SettingsScope};
+
+mod policy_enforcement;
 
 /// 可注入的主机与用户配置路径。项目文件从调用方提供的 cwd 解析。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +196,10 @@ impl ConfigLayerSource {
         matches!(self, Self::System | Self::Managed | Self::Enterprise)
     }
 
+    fn enforces_security_settings(self) -> bool {
+        matches!(self, Self::Managed | Self::Enterprise)
+    }
+
     /// 是否默认启用严格 schema 诊断。
     ///
     /// 旧用户/项目 settings 是宽松格式：管理员文件写错不能静默失效，而用户文件里的
@@ -263,7 +268,7 @@ pub enum ArrayMergeMode {
 ///
 /// 表驱动的理由：每类 key 的语义不同。权限规则、deny/allow 列表、hooks 事件、
 /// 扩展/技能包列表是“集合”，跨层应当累加；而 `npmCommand` 这类命令行顺序敏感，
-/// `modelThinkingLevels` 这类对象由对象合并处理，都不应 concat。默认 [`Replace`]，
+/// `modelThinkingLevels` 这类对象由对象合并处理，都不应 concat。默认 [`ArrayMergeMode::Replace`]，
 /// 只有本函数明确列出的路径才 concat，新增设置项时需要逐项评审。
 pub fn array_merge_mode(path: &str) -> ArrayMergeMode {
     match path {
@@ -703,7 +708,13 @@ impl ConfigLayer {
             restrictions.insert("disableAllHooks".to_owned(), Value::Bool(true));
         }
         if let Some(fields) = self.value.get("permissions").and_then(Value::as_object) {
-            let permissions = project(fields, "permissions");
+            let mut permissions = project(fields, "permissions");
+            if let Some(rules) = fields
+                .get("rules")
+                .and_then(|rules| policy_enforcement::rejected_rule_restrictions(self, rules))
+            {
+                permissions.insert("rules".to_owned(), rules);
+            }
             if !permissions.is_empty() {
                 restrictions.insert("permissions".to_string(), Value::Object(permissions));
             }
@@ -799,14 +810,7 @@ impl SettingsManager {
 
 fn resolved_layer_schema() -> &'static FieldSchema {
     static SCHEMA: OnceLock<FieldSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        let mut schema = strict_settings_schema();
-        // The response language is a raw setting and must also work in policy files.
-        schema
-            .fields
-            .insert("output_language".to_string(), FieldSchema::string());
-        schema
-    })
+    SCHEMA.get_or_init(strict_settings_schema)
 }
 
 fn severity_for_source(source: ConfigLayerSource, kind: StrictDiagnosticKind) -> Severity {
@@ -947,80 +951,13 @@ impl PolicyLoad {
             dropins: Vec::new(),
             diagnostics: Vec::new(),
         };
-        let probe = |source_kind, deadline, diagnostics: &mut Vec<StrictDiagnostic>| {
-            let path = managed_mdm::MdmSourceKind::path(&source_kind);
-            let result = managed_mdm::read_payload(reader, &source_kind, deadline);
-            match result {
-                Ok(Some(text)) => {
-                    let payload = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                    let parsed = ConfigLayer::parse_file_text(
-                        source,
-                        &path,
-                        &text,
-                        mode,
-                        FileLoadPurpose::for_policy(for_manager, None),
-                    );
-                    match parsed.map(ConfigLayer::into_supplemental_policy) {
-                        Ok(layer)
-                            if !payload.trim().is_empty()
-                                && !layer.is_rejected()
-                                && !layer.is_empty_for_policy() =>
-                        {
-                            Some(layer)
-                        }
-                        Ok(layer) if !layer.diagnostics.is_empty() => {
-                            diagnostics.extend(layer.diagnostics.into_iter().map(
-                                |mut diagnostic| {
-                                    diagnostic.severity = Severity::Warning;
-                                    diagnostic
-                                },
-                            ));
-                            None
-                        }
-                        Ok(_) => {
-                            diagnostics.push(policy_warning(
-                                &path,
-                                "invalid_mdm_payload",
-                                "MDM policy is empty or invalid".into(),
-                            ));
-                            None
-                        }
-                        Err(LayerLoadError::Parse(mut diagnostic)) => {
-                            diagnostic.severity = Severity::Warning;
-                            diagnostics.push(*diagnostic);
-                            None
-                        }
-                        Err(error) => {
-                            diagnostics.push(policy_warning(
-                                &path,
-                                "invalid_mdm_payload",
-                                error.to_string(),
-                            ));
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(error) => {
-                    let code = if error.kind() == std::io::ErrorKind::TimedOut {
-                        "probe_timeout"
-                    } else {
-                        "probe_failed"
-                    };
-                    diagnostics.push(policy_warning(&path, code, error.to_string()));
-                    None
-                }
-            }
-        };
         let deadline = std::time::Instant::now()
             + reader.timeout().min(std::time::Duration::from_millis(
                 managed_mdm::MDM_PROBE_TIMEOUT_MS,
             ));
         if source == ConfigLayerSource::Managed
-            && let Some(layer) = reader
-                .primary_sources()
-                .into_iter()
-                .find_map(|kind| probe(kind, deadline, &mut load.diagnostics))
+            && let Some(layer) =
+                policy_enforcement::probe_primary_mdm(&mut load, reader, deadline, for_manager)
         {
             if let Some(aggregate) = aggregate {
                 hash_validation_layer(aggregate, source, &layer.value);
@@ -1066,7 +1003,8 @@ impl PolicyLoad {
                 .is_ok_and(|layer| layer.as_ref().is_none_or(ConfigLayer::is_empty_for_policy))
             && load.dropins.iter().all(ConfigLayer::is_empty_for_policy)
             && let Some(kind) = reader.fallback_source()
-            && let Some(layer) = probe(kind, deadline, &mut load.diagnostics)
+            && let Some(layer) =
+                policy_enforcement::probe_mdm(&mut load, reader, kind, deadline, for_manager)
         {
             let had_base_file = matches!(&load.base, Ok(Some(_)));
             if let Some(aggregate) = aggregate
@@ -1125,6 +1063,7 @@ enum MergeMode {
     Layered,
     SettingsV0,
     CliOverlay,
+    ForcedPolicy,
 }
 
 /// 多层配置集合。
@@ -1411,26 +1350,42 @@ impl ConfigLayers {
             .map(|(_, diagnostic)| diagnostic.clone())
             .collect();
         let mut planning_validation_keys = HashSet::new();
-        let mut managed_plan_mode = None;
         let mut restrictions = Vec::with_capacity(ordered.len());
         let mut applied = Vec::with_capacity(ordered.len());
-        for layer in ordered {
+        let mdm_failed = policy_enforcement::has_mdm_failure(&self.policy_diagnostics);
+        for &layer in &ordered {
+            let mut rejected_version = false;
             if layer.source.is_policy_source()
                 && !layer.supplemental_policy
                 && let Ok(found) = settings_version(&layer.value)
                 && found > CURRENT_SETTINGS_VERSION
             {
-                return Err(ConfigLayersError::PolicyVersionTooNew {
-                    path: layer
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("<memory>")),
+                let path = layer
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("<memory>"));
+                let error = ConfigLayersError::PolicyVersionTooNew {
+                    path: path.clone(),
                     found,
                     supported: CURRENT_SETTINGS_VERSION,
-                });
+                };
+                if !mdm_failed {
+                    return Err(error);
+                }
+                rejected_version = true;
+                diagnostics.push(diagnostic_for_source(
+                    layer.source,
+                    StrictDiagnostic::new(
+                        path,
+                        "settingsVersion".into(),
+                        StrictDiagnosticKind::InvalidValue,
+                        error.to_string(),
+                    ),
+                ));
             }
             for diagnostic in &layer.diagnostics {
-                if !layer.supplemental_policy
+                if !mdm_failed
+                    && !layer.supplemental_policy
                     && diagnostic.code == PLANNING_UNKNOWN_KEY
                     && diagnostic.severity == Severity::Error
                 {
@@ -1449,7 +1404,7 @@ impl ConfigLayers {
                 }
             }
             diagnostics.extend(invalid_permission_deny(layer));
-            let errors = layer.field_error_count();
+            let errors = layer.field_error_count() + usize::from(rejected_version);
             applied.push(errors == 0);
             if errors != 0 {
                 diagnostics.push(diagnostic_for_source(
@@ -1470,32 +1425,6 @@ impl ConfigLayers {
                 restrictions.push(Cow::Owned(layer.rejected_restrictions()));
                 continue;
             }
-            if let Some(mode) = layer
-                .value
-                .get("planning")
-                .and_then(|planning| planning.get("planMode"))
-            {
-                if layer.source == ConfigLayerSource::Managed {
-                    managed_plan_mode = mode
-                        .as_str()
-                        .filter(|mode| PlanMode::allowed_values().contains(mode));
-                } else if layer.source > ConfigLayerSource::Managed && managed_plan_mode.is_some() {
-                    let mut diagnostic = StrictDiagnostic::new(
-                        layer
-                            .path
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from("<memory>")),
-                        "planning.planMode".to_owned(),
-                        StrictDiagnosticKind::InvalidValue,
-                        format!(
-                            "planning.planMode from the {} layer is ignored because the managed layer locks it",
-                            layer.source
-                        ),
-                    );
-                    diagnostic.code = PLANNING_MANAGED_LOCKED;
-                    diagnostics.push(diagnostic);
-                }
-            }
             restrictions.push(Cow::Borrowed(layer));
             merge.merge_layer(
                 &mut value,
@@ -1505,6 +1434,12 @@ impl ConfigLayers {
                 layer.default_tools_start_from_empty,
             );
         }
+        policy_enforcement::apply_forced_settings(
+            &mut value,
+            &mut merge,
+            &restrictions,
+            &mut diagnostics,
+        );
         let MergeState {
             mut origins,
             default_tools_start_from_empty,
@@ -1533,17 +1468,16 @@ impl ConfigLayers {
         for layer in &rejected {
             policy.retain_rejected_mcp_limits(&layer.value);
         }
+        if mdm_failed {
+            policy_enforcement::close_mdm_policy(&mut policy);
+        }
         policy.apply(&mut value, &mut origins, &policy_layers, &rejected);
         let policy_conflicts = policy.conflicts();
         resolve_disable_all_hooks(&mut value, &mut origins, &policy_layers);
-        if let Some(mode) = managed_plan_mode {
-            if !value["planning"].is_object() {
-                value["planning"] = Value::Object(Map::new());
-                clear_descendant_origins(&mut origins, "planning");
-            }
-            value["planning"]["planMode"] = Value::String(mode.to_owned());
-            origins.insert("planning.planMode".to_owned(), ConfigLayerSource::Managed);
+        if mdm_failed {
+            policy_enforcement::apply_mdm_failure(&mut value, &mut origins);
         }
+        policy_enforcement::resolve_tool_authorization(&mut value, &mut origins, &ordered);
         normalize_legacy_plan_mode(&mut value, &origins, &policy_layers, &mut diagnostics);
         let plans_directory =
             self.resolve_plans_directory(&value, &origins, &policy_layers, &mut diagnostics);
@@ -1556,6 +1490,7 @@ impl ConfigLayers {
             fingerprints: ConfigFingerprints {
                 layers: Arc::clone(&self.layers),
                 applied,
+                mdm_failed,
                 computed: OnceLock::new(),
             },
             diagnostics,
@@ -1678,11 +1613,7 @@ fn normalize_legacy_plan_mode(
         .as_str()
         .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("plan"))
     {
-        *mode = Value::String(
-            kiana_permissions::PermissionMode::ReadOnly
-                .as_str()
-                .to_owned(),
-        );
+        *mode = Value::String(kiana_policy::PermissionMode::ReadOnly.as_str().to_owned());
         let key = "permissions.mode";
         diagnostics.push(StrictDiagnostic::new(
             diagnostic_file_for_origin(origins.get(key), layers, "permissions", "mode"),
@@ -1721,6 +1652,7 @@ pub struct LayerFingerprint {
 struct ConfigFingerprints {
     layers: Arc<Vec<ConfigLayer>>,
     applied: Vec<bool>,
+    mdm_failed: bool,
     computed: OnceLock<(Vec<LayerFingerprint>, String)>,
 }
 
@@ -1739,14 +1671,15 @@ impl ConfigFingerprints {
                     applied,
                 })
                 .collect();
-            (per_layer, aggregate_fingerprint(&ordered))
+            (per_layer, aggregate_fingerprint(&ordered, self.mdm_failed))
         })
     }
 }
 
 impl PartialEq for ConfigFingerprints {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.layers, &other.layers) || self.get() == other.get()
+        (self.mdm_failed == other.mdm_failed && Arc::ptr_eq(&self.layers, &other.layers))
+            || self.get() == other.get()
     }
 }
 
@@ -2064,6 +1997,14 @@ fn merge_settings_record_into(
 }
 
 fn concat_layer_arrays(path: &str, mode: MergeMode) -> bool {
+    if matches!(mode, MergeMode::ForcedPolicy) {
+        return matches!(
+            path,
+            "sandbox.filesystem.readOnlySubpaths"
+                | "permissions.disabledMcpjsonServers"
+                | "permissions.deny"
+        );
+    }
     array_merge_mode(path) == ArrayMergeMode::ConcatDedup
         && (matches!(mode, MergeMode::Layered | MergeMode::CliOverlay)
             || is_planning_path(path)
@@ -2248,7 +2189,7 @@ fn hash_label(hasher: &mut Sha256, label: &str, default_tools_start_from_empty: 
     }
 }
 
-fn aggregate_fingerprint(layers: &[&ConfigLayer]) -> String {
+fn aggregate_fingerprint(layers: &[&ConfigLayer], mdm_failed: bool) -> String {
     let mut hasher = Sha256::new();
     for layer in layers {
         hasher.update(layer.source.as_str().as_bytes());
@@ -2258,6 +2199,9 @@ fn aggregate_fingerprint(layers: &[&ConfigLayer]) -> String {
         if let Some(label) = &layer.label {
             hash_label(&mut hasher, label, layer.default_tools_start_from_empty);
         }
+    }
+    if mdm_failed {
+        hasher.update(b"mdm-fail-closed\0");
     }
     finish_fingerprint(hasher)
 }
@@ -2461,6 +2405,14 @@ impl ManagedPolicy {
             let next = Self::from_value(&layer.value);
             policy.allow_managed_permission_rules_only |= next.allow_managed_permission_rules_only;
             policy.allow_managed_hooks_only |= next.allow_managed_hooks_only;
+            if layer.source.enforces_security_settings() {
+                policy.allow_managed_permission_rules_only |=
+                    ["permissions.allow", "permissions.rules"]
+                        .into_iter()
+                        .any(|path| nested_value(&layer.value, path).is_some_and(Value::is_array));
+                policy.allow_managed_hooks_only |=
+                    layer.value.get("hooks").is_some_and(Value::is_object);
+            }
             policy.disable_bypass_permissions_mode |= next.disable_bypass_permissions_mode;
             policy.deny_all_mcp_servers |= next.deny_all_mcp_servers;
             if next.allowed_mcp_servers.is_some() {
@@ -2731,40 +2683,7 @@ impl ManagedPolicy {
             object.insert("denied_mcp_servers".to_string(), denied_value);
         }
 
-        // allowlist 只采信管理员层；deny 用上面合并后的**全层**集合过滤，保证
-        // 有效 allowlist 与 `mcp_server_decision` 的 deny-first 结果一致。
-        if self.allowed_mcp_servers.is_some() {
-            let managed_allowed =
-                merge_policy_mcp_list(layers, &["allowedMcpServers", "allowed_mcp_servers"]);
-            // 冲突拒绝：allow 与 deny 同时命中的条目从有效 allowlist 中移除。
-            let mut filtered =
-                filter_conflicting_allowed(&managed_allowed, &self.denied_mcp_servers);
-            if !self.rejected_mcp_allowlists.is_empty()
-                && let Some(items) = filtered.as_array_mut()
-            {
-                // The flat JSON list can represent identical rules across restrictions.
-                // The policy decision also handles intersections between different matchers.
-                items.retain(|item| {
-                    !self.deny_all_mcp_servers
-                        && McpServerRule::from_value(item).is_some_and(|rule| {
-                            self.allowed_mcp_servers
-                                .as_ref()
-                                .is_some_and(|allowed| allowed.contains(&rule))
-                                && self
-                                    .rejected_mcp_allowlists
-                                    .iter()
-                                    .all(|allowed| allowed.contains(&rule))
-                        })
-                });
-            }
-            object.insert("allowed_mcp_servers".to_string(), filtered.clone());
-            object.remove("allowedMcpServers");
-            clear_descendant_origins(origins, "allowed_mcp_servers");
-            clear_descendant_origins(origins, "allowedMcpServers");
-            if let Some(source) = canonical_source {
-                record_tree_origins(origins, "allowed_mcp_servers", &filtered, source);
-            }
-        }
+        self.apply_mcp_allowlist(object, origins, layers, rejected, canonical_source);
 
         // policy 布尔标志也不能被 project 层写回 false：生效值里的规范键强制为 true，
         // 存在 snake_case 别名时同步，避免两种拼写互相矛盾。
@@ -2796,6 +2715,56 @@ impl ManagedPolicy {
         }
     }
 
+    fn apply_mcp_allowlist(
+        &self,
+        object: &mut Map<String, Value>,
+        origins: &mut BTreeMap<String, ConfigLayerSource>,
+        layers: &[&ConfigLayer],
+        rejected: &[&ConfigLayer],
+        canonical_source: Option<ConfigLayerSource>,
+    ) {
+        // allowlist 只采信管理员层；deny 用上面合并后的**全层**集合过滤，保证
+        // 有效 allowlist 与 `mcp_server_decision` 的 deny-first 结果一致。
+        if self.allowed_mcp_servers.is_some() {
+            let managed_allowed = policy_mcp_allowlist(layers, rejected);
+            // 冲突拒绝：allow 与 deny 同时命中的条目从有效 allowlist 中移除。
+            let mut filtered =
+                filter_conflicting_allowed(&managed_allowed, &self.denied_mcp_servers);
+            if !self.rejected_mcp_allowlists.is_empty()
+                && let Some(items) = filtered.as_array_mut()
+            {
+                // The flat JSON list can represent identical rules across restrictions.
+                // The policy decision also handles intersections between different matchers.
+                items.retain(|item| {
+                    !self.deny_all_mcp_servers
+                        && McpServerRule::from_value(item).is_some_and(|rule| {
+                            self.allowed_mcp_servers
+                                .as_ref()
+                                .is_some_and(|allowed| allowed.contains(&rule))
+                                && self
+                                    .rejected_mcp_allowlists
+                                    .iter()
+                                    .all(|allowed| allowed.contains(&rule))
+                        })
+                });
+            }
+            object.insert("allowed_mcp_servers".to_string(), filtered.clone());
+            object.remove("allowedMcpServers");
+            clear_descendant_origins(origins, "allowed_mcp_servers");
+            clear_descendant_origins(origins, "allowedMcpServers");
+            if let Some(permissions) = object.get_mut("permissions").and_then(Value::as_object_mut)
+            {
+                for alias in ["allowedMcpServers", "allowed_mcp_servers"] {
+                    permissions.shift_remove(alias);
+                    clear_descendant_origins(origins, &child_key_path("permissions", alias));
+                }
+            }
+            if let Some(source) = canonical_source {
+                record_tree_origins(origins, "allowed_mcp_servers", &filtered, source);
+            }
+        }
+    }
+
     fn restrict_permission_rules(
         &self,
         object: &mut Map<String, Value>,
@@ -2811,7 +2780,21 @@ impl ManagedPolicy {
                 .and_then(Value::as_array)
                 .is_some_and(|rules| !rules.is_empty())
         });
-        if deny.is_none() && !self.allow_managed_permission_rules_only && !rejected_ask {
+        let policy_requires_permission_checks = layers.iter().rev().find(|layer| {
+            layer.source.is_policy_source()
+                && [PERMISSION_DENY_PATH, PERMISSION_ASK_PATH]
+                    .iter()
+                    .any(|path| {
+                        nested_value(&layer.value, path)
+                            .and_then(Value::as_array)
+                            .is_some_and(|rules| !rules.is_empty())
+                    })
+        });
+        if deny.is_none()
+            && !self.allow_managed_permission_rules_only
+            && !rejected_ask
+            && policy_requires_permission_checks.is_none()
+        {
             if let Some(permissions) = object.get_mut("permissions").and_then(Value::as_object_mut)
                 && permissions.remove("deny").is_some()
             {
@@ -2861,8 +2844,7 @@ impl ManagedPolicy {
             }
         }
 
-        // The permission engine's legacy off mode skips all rules. Keep the engine active
-        // if a rejected policy contributed deny/ask rules.
+        // The permission engine's legacy off mode skips all rules, including policy denials.
         if permissions
             .get("mode")
             .and_then(Value::as_str)
@@ -2873,27 +2855,21 @@ impl ManagedPolicy {
                     "off" | "disabled" | "none" | "false" | "0"
                 )
             })
-            && let Some(source) = rejected.iter().rev().find_map(|layer| {
-                [PERMISSION_DENY_PATH, PERMISSION_ASK_PATH]
-                    .iter()
-                    .any(|path| {
-                        nested_value(&layer.value, path)
-                            .and_then(Value::as_array)
-                            .is_some_and(|rules| !rules.is_empty())
-                    })
-                    .then_some(layer.source)
-            })
+            && let Some(layer) = policy_requires_permission_checks
         {
             permissions.insert("mode".to_string(), Value::String("default".to_string()));
-            origins.insert("permissions.mode".to_string(), source);
+            origins.insert("permissions.mode".to_string(), layer.source);
         }
 
         if !self.allow_managed_permission_rules_only {
             return;
         }
 
+        let force_allow = policy_enforcement::forced_permission_array(layers, "permissions.allow");
         let (allow, allow_origins) =
-            merge_permission_array(managed(), "permissions.allow", |_, _| true);
+            merge_permission_array(managed(), "permissions.allow", |layer, _| {
+                force_allow.is_none_or(|winner| std::ptr::eq(layer, winner))
+            });
         clear_descendant_origins(origins, "permissions.allow");
         if let Some(allow) = allow {
             permissions.insert("allow".to_string(), allow);
@@ -2902,20 +2878,22 @@ impl ManagedPolicy {
             permissions.remove("allow");
         }
 
-        // rules：先收集管理员层的全部规则，再收集其它层的 deny 规则。
+        // 管理员列表约束授权范围，其他层的 deny 规则仍会加入。
         let other_layers = layers
             .iter()
             .copied()
             .filter(|layer| !layer.source.is_policy_source());
+        let force_rules = policy_enforcement::forced_permission_array(layers, "permissions.rules");
         let (rules, rule_origins) = merge_permission_array(
             managed().chain(other_layers),
             "permissions.rules",
             |layer, rule| {
-                layer.source.is_policy_source()
-                    || rule
-                        .get("decision")
-                        .and_then(Value::as_str)
-                        .is_some_and(|decision| decision.trim().eq_ignore_ascii_case("deny"))
+                let decision = rule.get("decision").and_then(Value::as_str).map(str::trim);
+                decision.is_some_and(|decision| decision.eq_ignore_ascii_case("deny"))
+                    || layer.source.is_policy_source()
+                        && (force_rules.is_none_or(|winner| std::ptr::eq(layer, winner))
+                            || decision
+                                .is_some_and(|decision| decision.eq_ignore_ascii_case("ask")))
             },
         );
         permissions.insert(
@@ -3043,23 +3021,22 @@ fn nested_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 /// 合并管理员层的 MCP allowlist；接受 camelCase 与 snake_case 两种键。
-fn merge_policy_mcp_list(layers: &[&ConfigLayer], keys: &[&str]) -> Value {
+fn policy_mcp_allowlist(layers: &[&ConfigLayer], rejected: &[&ConfigLayer]) -> Value {
+    let lists = || {
+        layers.iter().rev().copied().filter_map(|layer| {
+            layer.source.is_policy_source().then_some(())?;
+            let list = policy_field(
+                layer.value.as_object()?,
+                &["allowedMcpServers", "allowed_mcp_servers"],
+            )?;
+            Some((layer, list))
+        })
+    };
+    let selected = lists()
+        .find(|(layer, _)| !rejected.iter().any(|item| std::ptr::eq(*layer, *item)))
+        .or_else(|| lists().next());
     let mut items = Vec::new();
-    for layer in layers
-        .iter()
-        .copied()
-        .filter(|layer| layer.source.is_policy_source())
-    {
-        // 与 `ManagedPolicy::from_value` 一致：顶层键优先，其次接受放在
-        // `permissions` 对象里的兼容写法。
-        let Some(list) = layer
-            .value
-            .as_object()
-            .and_then(|object| policy_field(object, keys))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
+    if let Some((_, Value::Array(list))) = selected {
         for item in list {
             push_unique(&mut items, clone_without_null_keys(item));
         }

@@ -14,8 +14,7 @@
 //! `NO_PROXY=127.0.0.1:<origin port>` 与 `NO_PROXY=::1`（IPv6 字面量）时请求必须**直连
 //! origin**、不经过代理。
 //!
-//! 代理 URL 校验、SOCKS5 路由与 undici fetch 默认请求头是审计后新增的回归测试（TS 没有直接
-//! 用例，但行为来自 undici `EnvHttpProxyAgent`/`ProxyAgent` 与 `undici.fetch`）。
+//! Proxy diagnostics, SOCKS5 routing, and native default headers have end-to-end coverage.
 //!
 //! 环境变量与进程级共享 client 都是全局状态：本文件所有测试共用一把锁串行执行。
 
@@ -26,9 +25,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiana_core::http_dispatcher::{
-    DEFAULT_HTTP_IDLE_TIMEOUT_MS, HTTP_IDLE_TIMEOUT_CHOICES, apply_http_proxy_settings,
-    configure_http_dispatcher, format_http_idle_timeout_ms, parse_http_idle_timeout_ms,
-    shared_http_client,
+    DEFAULT_HTTP_IDLE_TIMEOUT_MS, HTTP_IDLE_TIMEOUT_CHOICES, HttpDispatcherErrorCode,
+    apply_http_proxy_settings, configure_http_dispatcher, format_http_idle_timeout_ms,
+    parse_http_idle_timeout_ms, shared_http_client,
 };
 use serde_json::json;
 
@@ -56,6 +55,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn clear(keys: &[&'static str]) -> Self {
+        apply_http_proxy_settings(None);
         let saved = keys
             .iter()
             .map(|key| (*key, std::env::var_os(key)))
@@ -160,14 +160,8 @@ fn applies_the_proxy_to_http_and_https() {
 
     apply_http_proxy_settings(Some("http://127.0.0.1:7890"));
 
-    assert_eq!(
-        std::env::var("HTTP_PROXY").as_deref(),
-        Ok("http://127.0.0.1:7890")
-    );
-    assert_eq!(
-        std::env::var("HTTPS_PROXY").as_deref(),
-        Ok("http://127.0.0.1:7890")
-    );
+    assert!(std::env::var_os("HTTP_PROXY").is_none());
+    assert!(std::env::var_os("HTTPS_PROXY").is_none());
 }
 
 #[test]
@@ -215,10 +209,7 @@ fn treats_an_empty_existing_environment_variable_as_present() {
     apply_http_proxy_settings(Some("http://settings:7890"));
 
     assert_eq!(std::env::var("HTTP_PROXY").as_deref(), Ok(""));
-    assert_eq!(
-        std::env::var("HTTPS_PROXY").as_deref(),
-        Ok("http://settings:7890")
-    );
+    assert!(std::env::var_os("HTTPS_PROXY").is_none());
 }
 
 #[test]
@@ -254,6 +245,7 @@ fn returns_the_same_shared_client_instance() {
     let _guard = lock();
     let _env = EnvGuard::clear(&PROXY_KEYS);
 
+    configure_http_dispatcher(30_000).expect("configure");
     let first = shared_http_client();
     let second = shared_http_client();
     assert!(Arc::ptr_eq(&first, &second));
@@ -379,39 +371,79 @@ async fn no_proxy_host_and_port_bypasses_the_proxy() {
 }
 
 #[test]
-fn rejects_invalid_proxy_urls_with_the_undici_messages() {
+fn reports_proxy_validation_errors_with_source_and_format() {
     let _guard = lock();
     let _env = EnvGuard::clear(&PROXY_KEYS);
 
-    // `new URL(uri)` 失败 → `TypeError: Invalid URL`（undici 不给缺协议的值补 http://）。
-    for value in [
-        "127.0.0.1:7890",
-        "http://",
-        "://bad",
-        "http://example.com:99999",
+    for (value, reason, code) in [
+        (
+            "127.0.0.1:7890",
+            "missing scheme",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "localhost:3128",
+            "missing scheme",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "http:proxy.example:8080",
+            "missing scheme",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "http:/proxy.example",
+            "missing scheme",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "http://",
+            "missing host",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "http:///proxy.example",
+            "missing host",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "https://example.com:99999",
+            "invalid port",
+            HttpDispatcherErrorCode::InvalidProxyUrl,
+        ),
+        (
+            "socks4://127.0.0.1:1080",
+            "unsupported protocol",
+            HttpDispatcherErrorCode::InvalidProxyProtocol,
+        ),
     ] {
         // SAFETY: 测试持锁串行。
-        unsafe { std::env::set_var("HTTP_PROXY", value) };
+        unsafe { std::env::set_var("https_proxy", value) };
         let error = configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS).expect_err(value);
-        assert_eq!(error.to_string(), "Invalid URL", "value: {value}");
+        assert_eq!(error.code(), code, "{value}");
+        assert!(
+            error.message().starts_with("Invalid https_proxy "),
+            "{error}"
+        );
+        assert!(error.message().contains(reason), "{error}");
+        assert!(
+            error.message().contains("e.g. http://127.0.0.1:7890"),
+            "{error}"
+        );
     }
 
-    // 语法合法但协议不是 http/https/socks5 → undici `parseURL` 的 InvalidArgumentError。
     for value in [
-        "localhost:3128",
-        "proxy:8080",
-        "ftp://example.com:21",
-        "socks4://127.0.0.1:1080",
-        "socks5h://127.0.0.1:1080",
+        "ftp://secret-user:secret-password@proxy.example:21",
+        "http://secret-user:secret/pass@proxy.example",
     ] {
         // SAFETY: 测试持锁串行。
-        unsafe { std::env::set_var("HTTP_PROXY", value) };
+        unsafe { std::env::set_var("https_proxy", value) };
         let error = configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS).expect_err(value);
-        assert_eq!(
-            error.to_string(),
-            "Invalid URL protocol: the URL must start with `http:` or `https:`.",
-            "value: {value}"
+        assert!(
+            error.message().contains("[REDACTED]@proxy.example"),
+            "{error}"
         );
+        assert!(!error.message().contains("secret"), "{error}");
     }
 }
 
@@ -547,8 +579,7 @@ fn spawn_socks5_proxy(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>, A
     (address.to_string(), targets, connections)
 }
 
-/// undici 的 `socks5:`/`socks:` 走 `Socks5ProxyAgent`：连接代理、把**目标主机名**以
-/// ATYP=DOMAIN 交给代理解析，再在隧道里发 origin-form 请求。`reqwest` 侧用 `socks5h:` 复刻。
+/// The SOCKS5 proxy resolves the destination hostname supplied in the handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn routes_requests_through_a_socks5_proxy() {
@@ -556,8 +587,8 @@ async fn routes_requests_through_a_socks5_proxy() {
     let _env = EnvGuard::clear(&PROXY_KEYS);
     let (proxy_address, targets, connections) = spawn_socks5_proxy("socks-proxied");
 
-    // undici 对 `socks5:` 与 `socks:` 都走 `Socks5ProxyAgent`。
-    for scheme in ["socks5", "socks"] {
+    let schemes = ["socks5", "socks5h", "socks"];
+    for scheme in schemes {
         // SAFETY: 测试持锁串行。
         unsafe { std::env::set_var("HTTP_PROXY", format!("{scheme}://{proxy_address}")) };
 
@@ -575,14 +606,13 @@ async fn routes_requests_through_a_socks5_proxy() {
         assert_eq!(body, "socks-proxied", "scheme: {scheme}");
     }
 
-    assert_eq!(connections.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        targets.lock().expect("targets").as_slice(),
-        [
-            "domain:some.example.host:1234".to_string(),
-            "domain:some.example.host:1234".to_string()
-        ],
-        "undici sends the target hostname to the SOCKS5 proxy (ATYP=DOMAIN)"
+    assert_eq!(connections.load(Ordering::SeqCst), schemes.len());
+    let targets = targets.lock().expect("targets");
+    assert_eq!(targets.len(), schemes.len());
+    assert!(
+        targets
+            .iter()
+            .all(|target| target == "domain:some.example.host:1234")
     );
 }
 
@@ -647,10 +677,9 @@ async fn no_proxy_ipv6_literals_bypass_the_proxy() {
     assert_eq!(origin_connections.load(Ordering::SeqCst), 2);
 }
 
-/// 共享 client 复刻 undici fetch 的默认请求头。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
-async fn shared_client_sends_undici_fetch_default_headers() {
+async fn shared_client_sends_native_default_headers() {
     let _guard = lock();
     let _env = EnvGuard::clear(&PROXY_KEYS);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
@@ -688,11 +717,17 @@ async fn shared_client_sends_undici_fetch_default_headers() {
         .take_while(|line| !line.is_empty())
         .map(|line| line.to_ascii_lowercase())
         .collect();
+    let user_agent = format!(
+        "user-agent: kiana/{} ({}; rust; {})",
+        kiana_core::config::VERSION,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .to_ascii_lowercase();
     for expected in [
-        "user-agent: undici",
+        user_agent.as_str(),
         "accept: */*",
         "accept-language: *",
-        "sec-fetch-mode: cors",
         "accept-encoding: gzip, deflate",
     ] {
         assert!(
@@ -700,4 +735,9 @@ async fn shared_client_sends_undici_fetch_default_headers() {
             "missing {expected:?} in {headers:?}"
         );
     }
+    assert!(
+        headers
+            .iter()
+            .all(|header| !header.starts_with("sec-fetch-mode:"))
+    );
 }

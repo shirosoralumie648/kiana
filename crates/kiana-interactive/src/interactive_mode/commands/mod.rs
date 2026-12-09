@@ -50,6 +50,8 @@
 pub mod auth;
 mod autocompact;
 pub mod bash_compact;
+#[path = "../cockpit_palette.rs"]
+mod cockpit_palette;
 mod copy_code;
 pub mod diff;
 pub mod doctor;
@@ -292,8 +294,7 @@ impl InteractiveMode {
 
         // 先构造新选择器（`create` 可能读取当前会话/设置），再卸载旧选择器；新的
         // dispose 回调在构造后立刻放进共享槽，供 `done()`/`dispose_active_selector()` 复用。
-        let mut creation = create(self, done);
-        creation.component = panels::with_permission_mode_shortcuts(creation.component);
+        let creation = create(self, done);
         *dispose_slot.borrow_mut() = creation.dispose;
 
         self.dispose_active_selector();
@@ -959,13 +960,8 @@ impl InteractiveMode {
 
         // 阶段 1：内置命令表。保留 TS 的 `onSubmit` 相对分派顺序（§3.2）；
         // 每个分支处理完立即 `return`，不会落入后面的 bash/消息分支。
-        if text == "/settings" {
-            self.show_settings_selector();
-            self.clear_editor();
-            return;
-        }
-        if text == "/config" {
-            self.show_settings_selector();
+        if matches!(text, "/settings" | "/config") {
+            self.show_cockpit_settings();
             self.clear_editor();
             return;
         }
@@ -1086,6 +1082,10 @@ impl InteractiveMode {
             self.clear_editor();
             return;
         }
+        if self.try_cockpit_document_command(text) {
+            self.clear_editor();
+            return;
+        }
         if let Some(command) = text.strip_prefix('/') {
             let (name, args) = command
                 .split_once(is_js_whitespace)
@@ -1146,22 +1146,6 @@ impl InteractiveMode {
                 _ => {}
             }
         }
-        // `/diff` 是 Kiana 原生新增命令（位于内建表 `session` 之后）。
-        // 参数是可选路径过滤；按 UTF-16 code unit 切片，与其余命令的参数语义一致。
-        if text == "/diff" || text.starts_with("/diff ") {
-            let path_filter = if text.starts_with("/diff ") {
-                let argument = js_trim(&slice_chars(text, 5)).to_string();
-                (!argument.is_empty()).then_some(argument)
-            } else {
-                None
-            };
-            let mut mode = self.clone();
-            tokio::task::spawn_local(async move {
-                mode.handle_diff_command(path_filter).await;
-            });
-            self.clear_editor();
-            return;
-        }
         if text
             .split_whitespace()
             .next()
@@ -1206,13 +1190,7 @@ impl InteractiveMode {
             });
             return;
         }
-        if text == "/memory" || text.starts_with("/memory ") {
-            let argument = js_trim(&slice_chars(text, 8)).to_string();
-            let mut mode = self.clone();
-            tokio::task::spawn_local(async move {
-                mode.handle_memory_command(argument).await;
-            });
-            self.clear_editor();
+        if self.dispatch_memory_maintenance(text) {
             return;
         }
         if let Some(args) = text.strip_prefix("/fast")
@@ -1335,16 +1313,6 @@ impl InteractiveMode {
         }
         if text == "/debug" {
             self.handle_debug_command();
-            self.clear_editor();
-            return;
-        }
-        if text == "/arminsayshi" {
-            self.handle_armin_says_hi();
-            self.clear_editor();
-            return;
-        }
-        if text == "/dementedelves" {
-            self.handle_demented_delves();
             self.clear_editor();
             return;
         }

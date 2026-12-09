@@ -15,11 +15,11 @@ use std::rc::{Rc, Weak};
 
 use kiana_session::AgentSession;
 
-use crate::components::panel_opening::PanelOpening;
-use crate::components::tasks_dialog::{
+use crate::cockpit::tasks::{
     TasksDialog, TasksDialogCallbacks, TasksDialogOptions, TasksDialogSnapshot, TasksNotice,
     load_tasks_snapshot, read_output_tail,
 };
+use crate::components::panel_opening::PanelOpening;
 
 use super::super::InteractiveMode;
 use super::{SelectorCreation, SelectorFocus};
@@ -29,7 +29,7 @@ type DialogSlot = Rc<RefCell<Weak<RefCell<TasksDialog>>>>;
 
 impl InteractiveMode {
     /// 打开 `/tasks` 面板：先异步取快照，再挂载选择器。
-    pub(crate) fn show_tasks_selector(&mut self) {
+    pub(crate) fn show_cockpit_tasks(&mut self) {
         let session = self.session();
         let session_id = session.session_id();
         let weak = self.downgrade();
@@ -42,14 +42,14 @@ impl InteractiveMode {
             if let Some(inner) = weak.upgrade() {
                 let mut mode = InteractiveMode { inner };
                 if session.session_id() == session_id && mode.session().session_id() == session_id {
-                    mode.mount_tasks_selector(session, snapshot);
+                    mode.mount_tasks_panel(session, snapshot);
                 }
             }
         });
     }
 
     /// 用已取好的快照挂载对话框。
-    fn mount_tasks_selector(&mut self, session: AgentSession, snapshot: TasksDialogSnapshot) {
+    fn mount_tasks_panel(&mut self, session: AgentSession, snapshot: TasksDialogSnapshot) {
         let weak = self.downgrade();
         self.show_selector(move |mode, done| {
             let slot: DialogSlot = Rc::new(RefCell::new(Weak::new()));

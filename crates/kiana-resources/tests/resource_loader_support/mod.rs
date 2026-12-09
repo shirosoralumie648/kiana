@@ -145,6 +145,7 @@ pub fn command_factory(
                 &name,
                 kiana_ext_api::types::RegisterCommandOptions {
                     description: Some(description),
+                    #[cfg(feature = "tui")]
                     get_argument_completions: None,
                     handler: std::sync::Arc::new(|_, _| Box::pin(async {})),
                 },

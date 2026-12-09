@@ -2,7 +2,7 @@
 //!
 //! 来源：
 //! - `packages/coding-agent/test/mcp-extension.test.ts`：只取 `validateMcpServerConfig` /
-//!   `getMcpToolExposure` 的断言（其余断言属于 `kiana-extensions` / `kiana-builtin-extensions`），
+//!   `getMcpToolExposure` 的断言（其余断言属于 `kiana-extensions` / `kiana-extensions::builtins`），
 //!   测试名沿用 TS 的 `it` 标题。
 //! - `tests/fixtures/mcp_validation.json`：由 TS 参考实现直接生成的对拍向量（101 条校验用例 +
 //!   exposure 用例），错误串与成功时的配置对象逐字比较。
@@ -444,6 +444,12 @@ fn exposes_use_the_ts_literals() {
     assert_eq!(McpExposure::parse("Codemode"), None);
 }
 
+/// Exercise the config's `Serialize` implementation and preserve the exact JSON bytes it emits.
+fn serialize_config(config: &McpServerConfig) -> String {
+    let bytes = serde_json::to_vec(config).expect("serialize MCP config");
+    String::from_utf8(bytes).expect("JSON is UTF-8")
+}
+
 #[test]
 fn configs_serialize_in_the_ts_input_order_and_keep_the_type_string() {
     // `JSON.stringify(validateMcpServerConfig("s", <input>))` from the TS reference: the
@@ -460,7 +466,7 @@ fn configs_serialize_in_the_ts_input_order_and_keep_the_type_string() {
         "cwd": "/tmp"
     }));
     assert_eq!(
-        serde_json::to_string(&config).expect("serialize"),
+        serialize_config(&config),
         concat!(
             r#"{"command":"x","exposure":"direct","description":"d","#,
             r#""toolExposure":{"a":"deferred"},"enabled":false,"type":"stdio","#,
@@ -474,14 +480,14 @@ fn configs_serialize_in_the_ts_input_order_and_keep_the_type_string() {
     )
     .expect("valid http");
     assert_eq!(
-        serde_json::to_string(&streamable).expect("serialize"),
+        serialize_config(&streamable),
         r#"{"type":"streamable-http","url":"https://example.com/mcp"}"#
     );
 
     let plain = validate_mcp_server_config("s", &json!({"url": "https://example.com/mcp"}))
         .expect("valid http");
     assert_eq!(
-        serde_json::to_string(&plain).expect("serialize"),
+        serialize_config(&plain),
         r#"{"url":"https://example.com/mcp"}"#
     );
 }
@@ -508,7 +514,7 @@ fn timeout_serializes_with_js_number_formatting() {
         let config = validate_mcp_server_config("s", &json!({"command": "x", "timeout": value}))
             .expect("valid stdio");
         assert_eq!(
-            serde_json::to_string(&config).expect("serialize"),
+            serialize_config(&config),
             format!(r#"{{"command":"x","timeout":{expected}}}"#),
             "timeout {value:?}"
         );
@@ -525,10 +531,7 @@ fn timeout_serializes_with_js_number_formatting() {
 
     // A config without a timeout has no key at all (TS `undefined`).
     let config = validate_mcp_server_config("s", &json!({"command": "x"})).expect("valid stdio");
-    assert_eq!(
-        serde_json::to_string(&config).expect("serialize"),
-        r#"{"command":"x"}"#
-    );
+    assert_eq!(serialize_config(&config), r#"{"command":"x"}"#);
 
     // The HTTP variant carries the same base fields.
     let config = validate_mcp_server_config(
@@ -537,7 +540,7 @@ fn timeout_serializes_with_js_number_formatting() {
     )
     .expect("valid http");
     assert_eq!(
-        serde_json::to_string(&config).expect("serialize"),
+        serialize_config(&config),
         r#"{"url":"https://example.com/mcp","timeout":100000000000000000000}"#
     );
 }
@@ -608,11 +611,7 @@ fn serialize_preserves_the_ts_input_key_order_and_unknown_keys() {
         ),
     ] {
         let config = validate_mcp_server_config("s", &input).expect("valid config");
-        assert_eq!(
-            serde_json::to_string(&config).expect("serialize"),
-            expected,
-            "input {input}"
-        );
+        assert_eq!(serialize_config(&config), expected, "input {input}");
         // Consumers that materialize a Value first (the mcp.json writer) see the same order.
         let value = serde_json::to_value(&config).expect("to_value");
         assert_eq!(
@@ -653,7 +652,7 @@ fn programmatic_configs_serialize_in_declaration_order_with_extras_last() {
         ..Default::default()
     };
     assert_eq!(
-        serde_json::to_string(&McpServerConfig::Stdio(config)).expect("serialize"),
+        serialize_config(&McpServerConfig::Stdio(config)),
         r#"{"description":"d","timeout":60,"command":"x","z":1}"#
     );
 }

@@ -28,17 +28,17 @@
 //! 3. 会话状态机：[`McpClient`] 维护连接状态、请求 id 与 pending 表、超时、取消、分页和
 //!    通知分发。
 //! 4. 传输与鉴权：[`transports`] 定义 `McpTransport` 接口并给出 stdio / in-memory /
-//!    streamable-http 实现；[`auth_provider`] 把 HTTP 访问抽象成 `McpFetch`；[`oauth`] 实现
-//!    discovery、PKCE、DCR 与令牌刷新。
+//!    streamable-http（含遗留 HTTP+SSE 回退）实现；[`auth_provider`] 把 HTTP 访问抽象成
+//!    `McpFetch`；[`oauth`] 实现 discovery、PKCE、DCR、令牌刷新和吊销。
 //!
 //! 没有它，agent 无法连接 `mcp.json` 里配置的 MCP 服务器，也就拿不到服务器提供的
-//! tools/resources（实际调用点是 `kiana-builtin-extensions/src/mcp/{runtime,tools,resources}.rs`）。
+//! tools/resources（实际调用点是 `kiana-extensions/src/builtins/mcp/{runtime,tools,resources}.rs`）。
 //! 本 crate **只承担客户端角色**（spec §1.2 明确列出“不支持：服务端实现”）；[`testing`] 里的
 //! `InMemoryTransport` 只是测试用的对端夹具，不是可部署的服务器。
 //!
 //! # 在系统中的位置
 //!
-//! - 上游（调用方）：`kiana-builtin-extensions` 的 `src/mcp/` 下六个文件
+//! - 上游（调用方）：`kiana-extensions::builtins` 的 `src/mcp/` 下六个文件
 //!   （`runtime.rs`、`tools.rs`、`resources.rs`、`oauth.rs`、`cli.rs`、`index.rs`）及其集成测试。
 //! - 下游（依赖）：`Cargo.toml` 里唯一的 workspace 内 crate 依赖是 `kiana-json`，用于复刻
 //!   JS 的 JSON 语义（例如输出边界的 `JSON.stringify` 与键序，理由见 [`transports`] 的模块
@@ -52,9 +52,8 @@
 //! - [`McpClient`]：一次 MCP 会话的句柄，内部由 `Arc` 共享，克隆只是复制句柄、指向同一份
 //!   会话状态。正常路径是 `Idle → Connecting → Connected`；`Idle`/`Connecting`/`Connected`
 //!   任一状态都可通过 `close()`、握手失败（`connect` 内部随后调用 `close()`）或传输触发的
-//!   `on_close` 进入终态 `Closed`。`Closed` 没有出边，因此**不能重连**，上层若需重连只能新建
-//!   客户端（`runtime.rs` 的 `connect_once` 就是这么做的）。完整转换列表见
-//!   [`client::ConnectionState`] 的文档。
+//!   `on_close` 进入终态 `Closed`。启用 HTTP 会话恢复时，404 会触发新握手，幂等请求可以
+//!   自动重试。完整状态转换见 [`client::ConnectionState`]。
 //! - [`McpClientOptions`]：握手用的 `clientInfo`（`name`/`version`/`title`）、默认超时、协议
 //!   版本与 `roots`。[`McpRequestOptions`]：单个请求的取消令牌、取消原因（`signal_reason`）、
 //!   超时与进度回调；它的 `Clone` 是浅拷贝，令牌与回调都与原值共享同一个底层对象。
@@ -73,7 +72,7 @@
 //!
 //! # 一次典型调用
 //!
-//! 下面的顺序取自 `kiana-builtin-extensions/src/mcp/runtime.rs` 的连接流程：
+//! 下面的顺序取自 `kiana-extensions/src/builtins/mcp/runtime.rs` 的连接流程：
 //!
 //! 1. 按配置构造传输并包成 `Arc<dyn McpTransport>`（`StdioTransport::new` 或
 //!    `StreamableHttpTransport::new`）。
@@ -117,6 +116,9 @@ pub mod protocol_types;
 pub mod testing;
 pub mod transports;
 
+/// Upper bound for configured MCP timers, approximately 24.8 days.
+pub(crate) const MAX_TIMER_DELAY_MS: u64 = 2_147_483_647;
+
 /// crate 根的再导出面 == `index.ts`（见 [`index`]）。
 ///
 /// 这里用 glob，是因为 [`index`] 模块本身已按 `src/index.ts` 的分组逐名 `pub use`：根上出现的
@@ -143,11 +145,13 @@ pub mod protocol {
     /// `packages/mcp/src/protocol/content.ts`。
     pub mod content {
         pub use crate::protocol_types::{
-            AudioContent, AudioKind, BlobResourceContents, CallToolResult, ContentAnnotations,
-            ContentBlock, EmbeddedResourceContent, EmbeddedResourceKind, ImageContent, ImageKind,
-            LlmContent, ResourceContents, ResourceLinkContent, ResourceLinkKind, TextContent,
-            TextKind, TextResourceContents, block_to_llm_content, to_llm_content,
-            try_block_to_llm_content, try_to_llm_content, try_to_llm_content_from_value,
+            AnnotatedLlmContent, AudioContent, AudioKind, BlobResourceContents, CallToolResult,
+            ContentAnnotations, ContentBlock, EmbeddedResourceContent, EmbeddedResourceKind,
+            ImageContent, ImageKind, LlmContent, ResourceContents, ResourceLinkContent,
+            ResourceLinkKind, TextContent, TextKind, TextResourceContents, ToLlmContentOptions,
+            block_to_llm_content, block_to_llm_content_with_options, to_annotated_llm_content,
+            to_llm_content, to_llm_content_with_options, try_block_to_llm_content,
+            try_to_llm_content, try_to_llm_content_from_value,
         };
     }
 

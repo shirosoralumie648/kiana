@@ -13,7 +13,7 @@ use common::{
 };
 use kiana_ai::providers::faux::{FauxResponseStep, faux_tool_call};
 use kiana_ai::types::StopReason;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::integrations::commands::{
     IntegrationCommandOutcome, execute_integration_command,

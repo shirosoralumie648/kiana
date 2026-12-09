@@ -35,6 +35,10 @@ fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/memory_edges.json")).expect("memory_edges.json")
 }
 
+fn fixture_json(value: &impl serde::Serialize) -> String {
+    kiana_json::stringify(&serde_json::to_value(value).expect("fixture value serializes"))
+}
+
 /// 把随机 scope（UUID v4）归一化成 `<uuid>`，与 fixture 的写法一致。
 fn normalize(text: &str, scope: &str) -> String {
     text.replace(scope, "<uuid>")
@@ -169,10 +173,7 @@ async fn local_ids_use_javascript_number_semantics() {
             .inject(parent.as_ref())
             .expect("extracted parent is injectable");
         assert_eq!(
-            normalize(
-                &serde_json::to_string(&carrier).expect("carrier json"),
-                &scope
-            ),
+            normalize(&fixture_json(&carrier), &scope),
             text(expected, "injectParent"),
             "inject(extracted parent) for `{label}`"
         );
@@ -244,10 +245,7 @@ async fn empty_string_carrier_identifiers_are_recognized() {
     let carrier = telemetry
         .inject(parent.as_ref())
         .expect("extracted parent is injectable");
-    assert_eq!(
-        serde_json::to_string(&carrier).expect("carrier json"),
-        text(expected, "injectParent")
-    );
+    assert_eq!(fixture_json(&carrier), text(expected, "injectParent"));
 }
 
 /// 模块级身份注册表：跨 recorder 的 inject / link / exemplar 都命中。
@@ -266,20 +264,14 @@ async fn identity_registry_is_module_level() {
         .expect("a-span");
     let carrier_a = a.inject(span_a.as_ref()).expect("inject A's span");
     assert_eq!(
-        normalize(
-            &serde_json::to_string(&carrier_a).expect("carrier json"),
-            &scope_a
-        ),
+        normalize(&fixture_json(&carrier_a), &scope_a),
         normalize(text(expected, "injectFromA"), &scope_a)
     );
     // B 的 inject 命中 A 的 span（进程级注册表）。
     let injected_from_b = b.inject(span_a.as_ref()).expect("B injects A's span");
     assert_eq!(injected_from_b, carrier_a);
     assert_eq!(
-        normalize(
-            &serde_json::to_string(&injected_from_b).expect("carrier json"),
-            &scope_a
-        ),
+        normalize(&fixture_json(&injected_from_b), &scope_a),
         normalize(text(expected, "injectFromB"), &scope_a)
     );
 
@@ -356,10 +348,7 @@ async fn identity_registry_is_module_level() {
     let injected_extracted = b.inject(extracted.as_ref()).expect("inject extracted");
     assert_eq!(injected_extracted, carrier_a);
     assert_eq!(
-        normalize(
-            &serde_json::to_string(&injected_extracted).expect("carrier json"),
-            &scope_a
-        ),
+        normalize(&fixture_json(&injected_extracted), &scope_a),
         normalize(text(expected, "injectExtractedFromB"), &scope_a)
     );
 
@@ -480,20 +469,14 @@ async fn settled_parents_yield_inert_spans() {
         .iter()
         .map(|span| (span.name.clone(), span.settled))
         .collect();
-    assert_eq!(
-        serde_json::to_string(&span_names).expect("span names json"),
-        text(expected, "spanNames")
-    );
+    assert_eq!(fixture_json(&span_names), text(expected, "spanNames"));
     assert_eq!(spans.len(), 2, "inert spans are never recorded");
     let linker = spans
         .iter()
         .find(|span| span.name == "linker")
         .expect("linker span");
     assert!(linker.links.is_empty(), "links to inert spans are dropped");
-    assert_eq!(
-        serde_json::to_string(&linker.links).expect("links json"),
-        text(expected, "linkerLinks")
-    );
+    assert_eq!(fixture_json(&linker.links), text(expected, "linkerLinks"));
 }
 
 /// 自链接被记录；自父与环在 `renderTrace` 里静默丢弃（不递归、不崩溃）。

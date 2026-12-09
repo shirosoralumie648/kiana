@@ -23,7 +23,11 @@ use support::{Harness, run_local};
 fn node_harness() -> Harness {
     let harness = Harness::new();
     js_host::install_intl(&harness.engine).expect("install intl");
-    js_host::install(&harness.engine).expect("install node globals");
+    js_host::install_with_config(
+        &harness.engine,
+        js_host::JsHostConfig::trusted_compatibility(),
+    )
+    .expect("install node globals");
     harness
         .engine
         .eval_script::<()>(include_str!("../js/cjs.js"), "<cjs>")
@@ -52,7 +56,7 @@ fn node_harness() -> Harness {
 
 /// JavaScript 字符串字面量（路径可能含反斜杠/引号）。
 fn js_string(value: &str) -> String {
-    serde_json::to_string(value).expect("json string")
+    kiana_json::js_string::js_quote(value)
 }
 
 fn eval_json(harness: &Harness, script: &str) -> serde_json::Value {
@@ -1023,7 +1027,11 @@ fn regression_sandbox_runtime_default_write_paths() {
     };
     let harness = Harness::with_config(config);
     js_host::install_intl(&harness.engine).expect("install intl");
-    js_host::install(&harness.engine).expect("install node globals");
+    js_host::install_with_config(
+        &harness.engine,
+        js_host::JsHostConfig::trusted_compatibility(),
+    )
+    .expect("install node globals");
 
     // 与 `loader::install` 相同的接线：Node shim 源 → loader 的注册表。
     let loader = ExtensionLoader::new(LoaderConfig::default());

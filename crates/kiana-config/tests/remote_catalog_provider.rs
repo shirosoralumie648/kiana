@@ -909,10 +909,10 @@ async fn keeps_partial_catalog_entries_in_the_overlay_and_store() {
         .find(|model| model.model().id == "partial")
         .unwrap();
     assert_eq!(
-        serde_json::to_string(partial).unwrap(),
+        kiana_json::js_object::stringify(&serde_json::to_value(partial).unwrap()),
         r#"{"id":"partial","type":"chat","provider":"test-provider"}"#
     );
-    let serialized = serde_json::to_string(&stored).unwrap();
+    let serialized = kiana_json::js_object::stringify(&serde_json::to_value(&stored).unwrap());
     assert!(
         serialized.starts_with(
             r#"{"models":[{"id":"partial","type":"chat","provider":"test-provider"},"#

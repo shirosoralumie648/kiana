@@ -17,7 +17,7 @@
 //! 每个用例在独立的临时目录里运行（CLI 的 `auth.json` 是相对于 cwd 的）。
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -55,10 +55,16 @@ fn wait_with_timeout(mut child: Child) -> std::process::Output {
 
 fn run(name: &str, args: &[&str], stdin: Option<&str>) -> RunResult {
     let dir = temp_dir(name);
+    let result = run_in_dir(&dir, args, stdin);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn run_in_dir(dir: &Path, args: &[&str], stdin: Option<&str>) -> RunResult {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kiana-ai"));
     command
         .args(args)
-        .current_dir(&dir)
+        .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin.is_some() {
@@ -79,7 +85,6 @@ fn run(name: &str, args: &[&str], stdin: Option<&str>) -> RunResult {
     }
     let output = wait_with_timeout(child);
     let auth_json = std::fs::read_to_string(dir.join("auth.json")).ok();
-    let _ = std::fs::remove_dir_all(&dir);
     RunResult {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -119,10 +124,7 @@ fn prints_usage_for_no_arguments_and_help_flags() {
         let result = run("help", &args, None);
         assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
         let lines: Vec<&str> = result.stdout.lines().collect();
-        assert_eq!(
-            lines[0],
-            "Usage: npx @earendil-works/kiana-ai <command> [provider]"
-        );
+        assert_eq!(lines[0], "Usage: kiana-ai <command> [provider]");
         assert!(result.stdout.contains("Commands:"));
         assert!(
             result
@@ -134,6 +136,7 @@ fn prints_usage_for_no_arguments_and_help_flags() {
                 .stdout
                 .contains("  list              List available providers")
         );
+        assert!(result.stdout.contains("Example: kiana-ai login anthropic"));
         assert!(result.stdout.contains("Providers:"));
         let expected = expected_usage_provider_lines();
         assert_eq!(expected.len(), 9);
@@ -207,8 +210,115 @@ fn empty_command_prints_usage_like_no_argument() {
     assert!(
         result
             .stdout
-            .starts_with("Usage: npx @earendil-works/kiana-ai <command> [provider]")
+            .starts_with("Usage: kiana-ai <command> [provider]")
     );
+}
+
+#[test]
+fn login_reports_invalid_auth_json_without_revealing_credentials_or_starting_oauth() {
+    let dir = temp_dir("invalid-auth");
+    let invalid_json = "{\n  \"openai\": {\"key\": \"sk-secret-not-for-output\",}\n}";
+    std::fs::write(dir.join("auth.json"), invalid_json).expect("write auth.json");
+
+    let result = run_in_dir(&dir, &["login", "anthropic"], None);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(result.code, Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(
+        result
+            .stderr
+            .contains("Invalid JSON in auth.json at line 2, column 48.")
+    );
+    assert!(result.stderr.contains("Remove the trailing comma."));
+    assert!(result.stderr.contains("`kiana-ai login`"));
+    assert!(!result.stderr.contains("sk-secret-not-for-output"));
+    assert_eq!(result.auth_json.as_deref(), Some(invalid_json));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn login_does_not_echo_manual_oauth_code_and_restores_terminal() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    fn read_until(terminal: &mut std::fs::File, transcript: &mut String, expected: &str) {
+        let mut descriptor = libc::pollfd {
+            fd: terminal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while !transcript.contains(expected) {
+            // SAFETY: poll only updates this descriptor and does not close the terminal.
+            assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5_000) }, 1);
+            let mut buffer = [0; 4096];
+            let count = terminal.read(&mut buffer).expect("read terminal");
+            assert_ne!(count, 0, "terminal ended before {expected:?}");
+            transcript.push_str(&String::from_utf8_lossy(&buffer[..count]));
+        }
+    }
+
+    fn terminal_echoes(terminal: &std::fs::File) -> bool {
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr writes initialized terminal attributes on success.
+        assert_eq!(
+            unsafe { libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()) },
+            0
+        );
+        unsafe { mode.assume_init() }.c_lflag & libc::ECHO != 0
+    }
+
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: openpty writes the descriptors and all optional arguments are null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    // SAFETY: openpty succeeded and handed ownership of each distinct descriptor to this test.
+    let (mut master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    assert!(terminal_echoes(&slave));
+
+    let dir = temp_dir("hidden-input");
+    let child = Command::new(env!("CARGO_BIN_EXE_kiana-ai"))
+        .args(["login", "anthropic"])
+        .current_dir(&dir)
+        .stdin(Stdio::from(slave.try_clone().expect("clone stdin")))
+        .stdout(Stdio::from(slave.try_clone().expect("clone stdout")))
+        .stderr(Stdio::from(slave.try_clone().expect("clone stderr")))
+        .spawn()
+        .expect("spawn kiana-ai");
+
+    let mut transcript = String::new();
+    read_until(&mut master, &mut transcript, "Enter number (1-2): ");
+    master.write_all(b"2\n").expect("choose manual login");
+    read_until(
+        &mut master,
+        &mut transcript,
+        "Paste the code Anthropic shows",
+    );
+    assert!(!terminal_echoes(&slave));
+    let secret = "fake-credential-not-for-output#wrong-oauth-state";
+    writeln!(master, "{secret}").expect("send test credential");
+    read_until(&mut master, &mut transcript, "OAuth state mismatch");
+    let status = wait_with_timeout(child).status;
+    assert_eq!(status.code(), Some(1));
+    assert!(!transcript.contains("fake-credential-not-for-output"));
+    assert!(terminal_echoes(&slave));
+    std::fs::remove_dir_all(&dir).expect("remove temp directory");
 }
 
 /// 回归（minor）：`kiana-ai login` 无参数且 stdin 已 EOF。

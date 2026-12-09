@@ -204,8 +204,12 @@ async fn fails_a_script_that_computes_past_its_interrupt_budget_as_a_timeout() {
             .expect("sandbox is open");
         let error = expect_failure(&result);
         assert_eq!(error.error.kind, CodemodeErrorKind::Timeout, "{code}");
-        assert_eq!(
-            error.error.message, "Execution exceeded its interrupt budget of 1000",
+        assert!(
+            error.error.message.contains("1000 interrupt checks"),
+            "{code}"
+        );
+        assert!(
+            error.error.message.contains("before the first host call"),
             "{code}"
         );
     }
@@ -239,6 +243,8 @@ async fn counts_the_budget_across_waits_on_tools() {
         "the budget is shared across tool waits, got {:?}",
         error.calls
     );
+    assert!(error.error.message.contains("Most recent: tool \"tick\""));
+    assert!(error.error.message.contains("host call steps answered"));
 }
 
 // ---------------------------------------------------------------------------
@@ -357,9 +363,12 @@ async fn caps_the_interrupt_budget_and_memory_at_the_remote_limits() {
         .expect("sandbox is open");
     let error = expect_failure(&crashed);
     assert_eq!(error.error.kind, CodemodeErrorKind::Timeout);
-    assert_eq!(
-        error.error.message,
-        "Execution exceeded its interrupt budget of 1000"
+    assert!(error.error.message.contains("1000 interrupt checks"));
+    assert!(
+        error
+            .error
+            .message
+            .contains("0 of 0 host call steps answered")
     );
 
     let memory = sandbox
@@ -370,11 +379,13 @@ async fn caps_the_interrupt_budget_and_memory_at_the_remote_limits() {
         .await
         .expect("sandbox is open");
     assert!(matches!(memory, CodemodeResult::Err(_)));
+    let error = expect_failure(&memory);
     assert!(
-        serde_json::to_string(&memory)
-            .expect("the result serializes")
-            .contains("out of memory"),
-        "the failure must surface the VM's out-of-memory error: {memory:?}"
+        error
+            .error
+            .message
+            .contains("Sandbox memory limit exceeded (8 MiB)"),
+        "{memory:?}"
     );
 }
 

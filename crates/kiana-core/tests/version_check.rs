@@ -16,6 +16,7 @@ use kiana_core::changelog::{
     format_version_check_error, get_latest_kiana_release, get_latest_kiana_version,
     is_newer_package_version, set_latest_version_url_for_tests,
 };
+use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, configure_http_dispatcher};
 use kiana_core::management_http::{FetchError, FetchErrorCause};
 use kiana_core::updates::{
     VersionCheckPolicy, VersionCheckSkipReason, check_version, should_skip_version_check,
@@ -550,7 +551,7 @@ async fn allows_direct_api_calls_when_automatic_version_checks_are_disabled() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn kiana_offline_uses_javascript_truthiness() {
+async fn kiana_offline_uses_the_shared_boolean_values() {
     let _guard = lock();
     let _env = EnvGuard::clear(&ENV_KEYS);
     let _url = UrlGuard::none();
@@ -558,31 +559,39 @@ async fn kiana_offline_uses_javascript_truthiness() {
     mount_json(&server, json!({ "version": "1.2.4" })).await;
     set_latest_version_url_for_tests(Some(endpoint(&server)));
 
-    // 任意非空值（含 "0"）都禁用版本检查。
-    // SAFETY: 测试串行化。
-    unsafe { std::env::set_var("KIANA_OFFLINE", "0") };
-    assert_eq!(
-        get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
-            .await
-            .expect("offline is not an error"),
-        None
-    );
+    for value in ["1", " TrUe ", "YES", "on"] {
+        // SAFETY: The environment is serialized by TEST_LOCK.
+        unsafe { std::env::set_var("KIANA_OFFLINE", value) };
+        assert_eq!(
+            get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
+                .await
+                .expect("offline is not an error"),
+            None,
+            "KIANA_OFFLINE={value}"
+        );
+    }
     assert_eq!(server.received_requests().await.expect("requests").len(), 0);
 
-    // 空值视为未设置（TS 里 `""` 是假值）。
-    // SAFETY: 测试串行化。
-    unsafe { std::env::set_var("KIANA_OFFLINE", "") };
+    let online_values = ["0", " FaLsE ", "NO", "off", ""];
+    for value in online_values {
+        // SAFETY: The environment is serialized by TEST_LOCK.
+        unsafe { std::env::set_var("KIANA_OFFLINE", value) };
+        assert_eq!(
+            get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
+                .await
+                .expect("request succeeds"),
+            Some(LatestKianaRelease {
+                version: "1.2.4".to_string(),
+                package_name: None,
+                note: None,
+            }),
+            "KIANA_OFFLINE={value}"
+        );
+    }
     assert_eq!(
-        get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
-            .await
-            .expect("request succeeds"),
-        Some(LatestKianaRelease {
-            version: "1.2.4".to_string(),
-            package_name: None,
-            note: None,
-        })
+        server.received_requests().await.expect("requests").len(),
+        online_values.len()
     );
-    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
 }
 
 #[tokio::test]
@@ -781,7 +790,7 @@ async fn maps_transport_errnos_like_node() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn propagates_the_json_null_type_error() {
+async fn reports_a_null_response_with_the_expected_json_shape() {
     let _guard = lock();
     let _env = EnvGuard::clear(&ENV_KEYS);
     let _url = UrlGuard::none();
@@ -791,17 +800,24 @@ async fn propagates_the_json_null_type_error() {
 
     let error = get_latest_kiana_release("1.2.3", &VersionCheckOptions::default())
         .await
-        .expect_err("null payload throws like TS");
+        .expect_err("null payload does not contain a version");
     assert_eq!(
         error.to_string(),
-        "Cannot read properties of null (reading 'version')"
+        "Version check endpoint returned invalid JSON (expected an object with a 'version' string)"
     );
 }
 
 #[tokio::test]
 async fn offline_skips() {
     let dir = tempfile::tempdir().unwrap();
-    for (offline, offline_env) in [(true, None), (false, Some("0")), (false, Some("1"))] {
+    for (offline, offline_env) in [
+        (true, None),
+        (true, Some("0")),
+        (false, Some("1")),
+        (false, Some(" TrUe ")),
+        (false, Some("YES")),
+        (false, Some("on")),
+    ] {
         let policy = VersionCheckPolicy {
             offline,
             offline_env: offline_env.map(std::ffi::OsStr::new),
@@ -822,6 +838,52 @@ async fn offline_skips() {
         );
     }
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn reports_a_failed_connection_via_the_proxy() {
+    let _guard = lock();
+    let _env = EnvGuard::clear(&ENV_KEYS);
+    let _url = UrlGuard::none();
+    let closed = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = closed.local_addr().expect("address");
+    drop(closed);
+
+    // SAFETY: The environment is serialized by TEST_LOCK.
+    unsafe {
+        std::env::set_var(
+            "HTTP_PROXY",
+            format!("http://secret-user:secret-password@{address}"),
+        )
+    };
+    configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS).expect("configure proxy");
+    set_latest_version_url_for_tests(Some(
+        "http://release-target.invalid/api/latest-version".to_owned(),
+    ));
+
+    let result = get_latest_kiana_release("1.2.3", &VersionCheckOptions::default()).await;
+    // SAFETY: The environment is serialized by TEST_LOCK.
+    unsafe { std::env::remove_var("HTTP_PROXY") };
+    configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS).expect("restore direct routing");
+
+    let error = result.expect_err("proxy connection is refused");
+    let message = format_version_check_error(&error);
+    assert_eq!(
+        message,
+        format!("fetch failed (ECONNREFUSED) via proxy {address} (check HTTP_PROXY/HTTPS_PROXY)")
+    );
+    let FetchError::Transport {
+        cause: Some(causes),
+        ..
+    } = error
+    else {
+        panic!("expected proxy connection error");
+    };
+    assert_eq!(
+        causes[0].message,
+        format!("Connection refused via proxy {address} (check HTTP_PROXY/HTTPS_PROXY)")
+    );
 }
 
 #[tokio::test]
@@ -940,8 +1002,14 @@ async fn zero_does_not_skip() {
     set_latest_version_url_for_tests(Some("invalid URL".to_owned()));
     // SAFETY: the environment is serialized by TEST_LOCK.
     unsafe { std::env::set_var("KIANA_SKIP_VERSION_CHECK", "0") };
-    assert_eq!(check_for_new_kiana_version("1.2.3").await, Some(release));
+    assert_eq!(
+        check_for_new_kiana_version("1.2.3").await,
+        Some(release.clone())
+    );
     // SAFETY: the environment is serialized by TEST_LOCK.
     unsafe { std::env::set_var("KIANA_OFFLINE", "0") };
+    assert_eq!(check_for_new_kiana_version("1.2.3").await, Some(release));
+    // SAFETY: the environment is serialized by TEST_LOCK.
+    unsafe { std::env::set_var("KIANA_OFFLINE", "1") };
     assert_eq!(check_for_new_kiana_version("1.2.3").await, None);
 }

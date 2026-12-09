@@ -27,7 +27,7 @@ use kiana_tui::terminal_image::{
     delete_kitty_image, encode_kitty, reset_capabilities_cache, set_capabilities,
     set_cell_dimensions,
 };
-use kiana_tui::text::slice_by_column;
+use kiana_tui::text::{slice_by_column, strip_terminal_sequences, visible_width};
 use kiana_tui::tui::{
     CURSOR_MARKER, Component, MouseFocusTarget, OverlayOptions, RenderDecision, SizeValue, Tui,
     TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType, TuiStopOptions,
@@ -87,6 +87,7 @@ struct VtScreen {
     lines: Vec<VtLine>,
     cursor_row: usize,
     cursor_col: usize,
+    cursor_visible: bool,
     /// xterm 的延迟换行：写满最后一列后光标停在 `columns`，下一个可打印字符才换行。
     pending_wrap: bool,
     italic: bool,
@@ -100,6 +101,7 @@ impl VtScreen {
             lines: vec![VtLine::default(); rows],
             cursor_row: 0,
             cursor_col: 0,
+            cursor_visible: true,
             pending_wrap: false,
             italic: false,
         }
@@ -358,7 +360,8 @@ impl VtScreen {
             .collect();
         let first = numbers.first().copied().unwrap_or(0);
         match final_byte {
-            // 私有模式（`?2026h` / `?25l` / `?2004h` …）：对屏幕内容无影响。
+            'h' | 'l' if private && first == 25 => self.cursor_visible = final_byte == 'h',
+            // 其他私有模式对屏幕内容无影响。
             'h' | 'l' if private => {}
             'm' => self.apply_sgr(body),
             'A' => self.move_up(first.max(1)),
@@ -507,7 +510,7 @@ impl Terminal for VtTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
 
@@ -603,7 +606,7 @@ impl Terminal for BoundedWriteTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
 
@@ -757,7 +760,7 @@ fn renders_keyboard_input_without_waiting_for_a_throttled_frame() {
     tui.stop(TuiStopOptions::default());
 }
 
-/// `InputComponent` 的共享句柄包装（只用于上面的调度测试）。
+/// `InputComponent` 的共享句柄包装。
 struct SharedInputComponent(Rc<RefCell<InputComponent>>);
 
 impl Component for SharedInputComponent {
@@ -768,6 +771,67 @@ impl Component for SharedInputComponent {
     fn handle_input(&mut self, data: &str) {
         self.0.borrow_mut().handle_input(data);
     }
+}
+
+#[test]
+fn clips_overwide_main_screen_lines_and_keeps_handling_input() {
+    let log_directory = std::env::temp_dir().join(format!(
+        "kiana-tui-layout-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (mut tui, screen) = make_tui_with(
+        5,
+        6,
+        None,
+        Some(log_directory.to_string_lossy().into_owned()),
+    );
+    tui.add_child(Box::new(TestComponent::new(&[
+        "\x1b]8;;https://example.test\x1b\\\x1b[3mab界界secret",
+    ])));
+    let input = Rc::new(RefCell::new(InputComponent::new(&["ready"])));
+    tui.add_child(Box::new(SharedInputComponent(Rc::clone(&input))));
+    tui.set_focus(Some(kiana_tui::tui::FocusTarget::Component { index: 1 }));
+    tui.start();
+    tui.render_now(false);
+
+    let snapshot = tui.capture_render_state();
+    let clipped = &snapshot.previous_lines[0];
+    assert_eq!(strip_terminal_sequences(clipped), "ab界");
+    assert_eq!(visible_width(clipped), 4);
+    assert!(clipped.ends_with("\x1b]8;;\x1b\\\x1b[0m"));
+    assert!(screen.writes().contains(clipped));
+    assert_eq!(screen.viewport()[1], "ready");
+
+    screen.send_input("typed remainder");
+    tui.base_mut().pump_pending_input();
+    assert!(tui.flush_pending_render());
+    assert_eq!(input.borrow().lines, ["typed remainder"]);
+    assert_eq!(screen.viewport()[1], "typed");
+    assert_eq!(tui.full_redraws(), 1);
+
+    screen.resize(4, 6);
+    tui.render_now(false);
+    assert_eq!(screen.viewport()[1], "type");
+    assert_eq!(tui.full_redraws(), 2);
+    tui.stop(TuiStopOptions::default());
+
+    let log = std::fs::read_to_string(log_directory.join("kiana-tui-diagnostics.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    let diagnostic = kiana_json::parse_native(&log).unwrap();
+    assert_eq!(diagnostic["event"], "tui.main_screen.line_clipped");
+    assert_eq!(diagnostic["level"], "warn");
+    assert_eq!(diagnostic["terminal_width"], 5);
+    assert_eq!(diagnostic["first_line_number"], 1);
+    assert_eq!(diagnostic["widest_line_width"], 12);
+    assert_eq!(diagnostic["truncated_lines"], 1);
+    assert!(diagnostic["timestamp_ms"].is_u64());
+    assert!(!log.contains("secret"));
+    assert!(!log.contains("example.test"));
+    std::fs::remove_dir_all(log_directory).unwrap();
 }
 
 #[test]
@@ -976,119 +1040,57 @@ fn overlay_at(row: f64, col: f64, width: f64) -> OverlayOptions {
 }
 
 // ============================================================================
-// 测试：未配置日志目录时的 crash 转储
+// 测试：主屏宽度
 // ============================================================================
 
 #[test]
-fn writes_the_crash_dump_to_the_os_temp_directory() {
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let crash_dir = std::env::temp_dir().join(format!(
-        "kiana-tui-crash-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&crash_dir).unwrap();
-    let crash_log_path = crash_dir.join("kiana-tui-crash.log");
-    let crash_dir_text = crash_dir.to_string_lossy().into_owned();
-    let _guard = EnvGuard::set(&[
-        ("TMPDIR", Some(crash_dir_text.as_str())),
-        ("TEMP", Some(crash_dir_text.as_str())),
-        ("TMP", Some(crash_dir_text.as_str())),
-    ]);
-
-    let (mut tui, screen) = make_tui(40, 10);
-    let component = SharedComponent {
-        lines: Rc::new(RefCell::new(lines_of(&["ok"]))),
-    };
-    let handle = Rc::clone(&component.lines);
-    tui.add_child(Box::new(component));
-    tui.start();
-    screen.wait_for_render(&mut tui);
-
-    // 超宽行在差分渲染路径上被发现。
-    *handle.borrow_mut() = lines_of(&["ok", &"x".repeat(60)]);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tui.render_now(false);
+fn clips_wide_text_in_full_and_differential_frames() {
+    let (mut tui, screen) = make_tui(4, 5);
+    let lines = Rc::new(RefCell::new(lines_of(&["\x1b[3m界abc", "next"])));
+    tui.add_child(Box::new(SharedComponent {
+        lines: Rc::clone(&lines),
     }));
-    let payload = result.expect_err("render should panic on an over-wide line");
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-        .expect("panic payload should be a string");
-    assert!(
-        message.contains(&crash_log_path.to_string_lossy().into_owned()),
-        "error message should reference {}: {message}",
-        crash_log_path.display()
-    );
-    let crash_log = std::fs::read_to_string(&crash_log_path).unwrap();
-    assert!(
-        crash_log.contains("Terminal width: 40"),
-        "unexpected crash log: {crash_log}"
-    );
-    // TS 把 `[...lines, ""]` 用 "\n" join：文件以**一个**换行结束（不是空行）。
-    assert!(
-        crash_log.ends_with('\n'),
-        "crash log must end with a newline"
-    );
-    assert!(
-        !crash_log.ends_with("\n\n"),
-        "crash log must not end with a blank line: {:?}",
-        &crash_log[crash_log.len().saturating_sub(8)..]
-    );
-    let _ = std::fs::remove_dir_all(&crash_dir);
+
+    tui.render_now(false);
+    assert!(screen.writes().contains("界ab\x1b[0m"));
+    assert!(!screen.writes().contains("界abc"));
+    assert_eq!(screen.viewport()[1], "next");
+    assert!(!screen.cell_italic(1, 0));
+
+    screen.clear_writes();
+    lines.borrow_mut()[0] = "AB界CD".to_string();
+    tui.render_now(false);
+    let writes = screen.writes();
+    assert!(writes.contains("AB界\x1b[0m"));
+    assert!(!writes.contains("AB界CD"));
+    assert!(!writes.contains("\x1b[2J"));
+    assert_eq!(screen.viewport()[1], "next");
+
+    screen.clear_writes();
+    lines.borrow_mut()[0] = "AB界EF".to_string();
+    tui.render_now(false);
+    assert!(screen.writes().is_empty());
 }
 
-/// `logDirectory` 走 `path.join`（折叠 `.` 与重复分隔符），错误消息里的路径也是规范化后的。
 #[test]
-fn crash_log_path_joins_log_directory_like_node() {
-    let _lock = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let base = std::env::temp_dir().join(format!(
-        "kiana-tui-crash-join-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&base).unwrap();
-    // Node：path.join("<base>/./logs//", "kiana-tui-crash.log") = "<base>/logs/kiana-tui-crash.log"。
-    let log_directory = format!("{}/./logs//", base.display());
-    let expected = format!("{}/logs/kiana-tui-crash.log", base.display());
+fn clips_after_resize_and_keeps_the_hardware_cursor_inside_the_terminal() {
+    let (mut tui, screen) = make_tui_with(8, 5, Some(true), None);
+    let line = format!("AB界CD{CURSOR_MARKER}");
+    tui.add_child(Box::new(TestComponent::new(&[&line])));
+    tui.render_now(false);
 
-    let (mut tui, screen) = make_tui_with(40, 10, None, Some(log_directory.clone()));
-    let component = SharedComponent {
-        lines: Rc::new(RefCell::new(lines_of(&["ok"]))),
-    };
-    let handle = Rc::clone(&component.lines);
-    tui.add_child(Box::new(component));
-    tui.start();
-    screen.wait_for_render(&mut tui);
-    *handle.borrow_mut() = lines_of(&["ok", &"x".repeat(60)]);
+    screen.resize(8, 0);
+    screen.clear_writes();
+    tui.render_now(false);
+    assert!(screen.writes().is_empty());
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tui.render_now(false);
-    }));
-    let payload = result.expect_err("render should panic on an over-wide line");
-    let message = payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-        .expect("panic payload should be a string");
-    assert!(
-        message.contains(&format!("Debug log written to: {expected}")),
-        "error message should reference the normalized path {expected}: {message}"
-    );
-    let crash_log = std::fs::read_to_string(&expected).unwrap();
-    assert!(crash_log.ends_with('\n') && !crash_log.ends_with("\n\n"));
-    let _ = std::fs::remove_dir_all(&base);
+    screen.resize(3, 5);
+    tui.render_now(false);
+    let writes = screen.writes();
+    assert!(writes.contains("\x1b[2J"));
+    assert!(writes.contains("AB\x1b[0m"));
+    assert!(!writes.contains('界'));
+    assert!(writes.ends_with("\x1b[3G"));
 }
 
 // ============================================================================
@@ -1953,7 +1955,7 @@ fn clears_stale_content_when_max_lines_rendered_was_inflated_by_a_transient_comp
 
 #[test]
 fn draws_the_focused_fake_cursor_in_reverse_video_and_omits_it_when_hardware_cursor_shown() {
-    let (mut tui, screen) = make_tui(20, 5);
+    let (mut tui, screen) = make_tui_with(20, 5, Some(false), None);
     let mut input = Input::new(InputOptions::default());
     input.set_value("abc");
     tui.add_child(Box::new(input));
@@ -1971,6 +1973,25 @@ fn draws_the_focused_fake_cursor_in_reverse_video_and_omits_it_when_hardware_cur
     screen.wait_for_render(&mut tui);
     assert!(!screen.writes().contains("\x1b[7m"));
     assert!(!screen.writes().contains("\x1b_kiana:"));
+    tui.stop(TuiStopOptions::default());
+}
+
+#[test]
+fn shows_and_positions_the_hardware_cursor_for_cjk_input_by_default() {
+    let (mut tui, screen) = make_tui(20, 5);
+    let mut input = Input::new(InputOptions::default());
+    input.set_value("中文");
+    input.handle_input("\x1b[F");
+    tui.add_child(Box::new(input));
+    tui.set_focus(Some(kiana_tui::tui::FocusTarget::Component { index: 0 }));
+    tui.start();
+    screen.wait_for_render(&mut tui);
+
+    assert!(tui.get_show_hardware_cursor());
+    let writes = screen.writes();
+    assert!(writes.contains("\x1b[7G"), "{writes:?}");
+    assert!(screen.0.borrow().screen.cursor_visible);
+    assert!(!writes.contains("\x1b[7m"));
     tui.stop(TuiStopOptions::default());
 }
 
@@ -2337,14 +2358,15 @@ fn main_screen_mouse_distinguishes_zero_sized_children_by_type() {
     assert_eq!(ZST_SECOND_HITS.load(Ordering::SeqCst), 1);
 }
 
-/// TS 的 `fs.mkdirSync` / `fs.appendFileSync` 不捕获错误：`KIANA_TUI_DEBUG_REDRAW=1` 且日志目录
-/// 不可写时，`doRender()` 会抛出并中止本帧（不写任何终端输出）。旧实现用 `let _ =` 吞掉错误。
 #[test]
-fn redraw_log_filesystem_errors_abort_the_frame() {
+fn debug_filesystem_errors_do_not_abort_rendering() {
     let _lock = ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _guard = EnvGuard::set(&[("KIANA_TUI_DEBUG_REDRAW", Some("1"))]);
+    let _guard = EnvGuard::set(&[
+        ("KIANA_TUI_DEBUG_REDRAW", Some("1")),
+        ("KIANA_TUI_DEBUG", Some("1")),
+    ]);
 
     let base = std::env::temp_dir().join(format!(
         "kiana-tui-log-error-{}-{}",
@@ -2355,31 +2377,30 @@ fn redraw_log_filesystem_errors_abort_the_frame() {
             .unwrap_or(0)
     ));
     std::fs::create_dir_all(&base).unwrap();
-    // 日志目录位置是一个**普通文件**：`create_dir_all` 失败（TS `mkdirSync` 抛 EEXIST）。
+    // 日志目录位置是一个普通文件，因此三个日志路径的 `create_dir_all` 都会失败。
     let log_dir = base.join("not-a-directory");
     std::fs::write(&log_dir, "x").unwrap();
 
-    let terminal = VtTerminal::new(40, 10);
+    let terminal = VtTerminal::new(6, 10);
     let screen = Screen(terminal.handle());
     let mut tui = TuiMainScreen::with_options(
         Box::new(terminal),
         None,
         Some(log_dir.to_string_lossy().into_owned()),
     );
-    tui.add_child(Box::new(TestComponent::new(&["test"])));
-
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tui.render_now(false);
+    let lines = Rc::new(RefCell::new(lines_of(&["first! remainder"])));
+    tui.add_child(Box::new(SharedComponent {
+        lines: Rc::clone(&lines),
     }));
-    assert!(
-        result.is_err(),
-        "an unwritable redraw log directory must abort the render like TS"
-    );
-    assert!(
-        screen.writes().is_empty(),
-        "the frame must abort before any terminal write: {:?}",
-        screen.writes()
-    );
+
+    tui.render_now(false);
+    assert_eq!(screen.viewport()[0], "first!");
+    screen.clear_writes();
+
+    lines.borrow_mut()[0] = "second".to_string();
+    tui.render_now(false);
+    assert_eq!(screen.viewport()[0], "second");
+    assert!(screen.writes().ends_with("\x1b[?2026l"));
 
     let _ = std::fs::remove_dir_all(&base);
 }

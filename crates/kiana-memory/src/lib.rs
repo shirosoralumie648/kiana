@@ -17,8 +17,8 @@
 //! # 核心概念
 //!
 //! - **条目**（[`MemoryEntry`]）：四种类型 `user|feedback|project|reference`；
-//!   feedback/project 正文必须有 rule/fact + `Why:` + `How to apply:`，缺失返回字段级
-//!   错误且不写盘。
+//!   feedback/project 正文须有规则或事实，以及 `Why:` / `原因：` 和 `How to apply:` /
+//!   `如何应用：` 标签。缺失返回字段级错误且不写盘。
 //! - **写入**（[`WriteBatch`]）：`add/replace/remove/patch` 批量、全有或全无；写入走
 //!   temp+rename + 跨进程 `flock`，带 revision 乐观冲突与字节预算使用率。
 //! - **召回**（[`RecallSession`]）：manifest 只含 frontmatter；side query 最多 5 条；
@@ -30,10 +30,10 @@
 //!   审批 pin 完整条目字节（TOCTOU-safe）；forget 写 tombstone、scrub 正文、级联
 //!   `derived_from`。
 //!
-//! # 默认关闭
+//! # 默认策略
 //!
-//! [`MemoryConfig::default`] 的 `auto_extract` 是 **false**。显式开启后才会运行后台抽取；
-//! 前台写入始终需要显式 gate（[`TrustedGate`] 只用于测试/已审批入口）。
+//! 可信工作区用 [`MemoryPreset::Balanced`]。宿主用 [`MemoryConfig::for_workspace`]
+//! 传入信任和预设，另为实际写入提供权限 gate。
 //!
 //! # 参考设计
 //!
@@ -49,19 +49,27 @@ pub mod error;
 pub mod extract;
 pub mod index;
 pub mod lock;
+pub mod maintenance;
+mod presentation;
+mod prompt;
 pub mod recall;
 pub mod redact;
 pub mod service;
 pub mod store;
+pub mod sync_engine;
+pub mod sync_layers;
 
 pub use config::{
     DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_ENTRY_CHARS, DEFAULT_MAX_INDEX_LINES,
     DEFAULT_MAX_TOTAL_BYTES, DEFAULT_RECALL_MAX_SELECTED, DEFAULT_SCAN_MAX_FILES,
-    DEFAULT_SCAN_MAX_LINES, ExtractionConfig, MemoryConfig, MemoryLimits, MemoryScope,
-    RecallConfig, ScopePaths,
+    DEFAULT_SCAN_MAX_LINES, ExtractionConfig, MemoryConfig, MemoryLimits, MemoryPreset,
+    MemoryScope, RecallConfig, ScopePaths,
 };
 pub use entry::{
-    MemoryEntry, MemoryEntryDraft, MemoryHeader, MemoryType, content_digest, is_valid_id, slugify,
+    MEMORY_TTL_MS, MemoryEntry, MemoryEntryDraft, MemoryHeader, MemoryReference,
+    MemoryReferenceLocator, MemoryStateAnchors, MemoryStatus, MemoryType, MemoryVolatility,
+    MemoryWriteMetadata, ReferenceIndex, ReferenceLocation, ReferenceRequest, ReferenceTarget,
+    content_digest, is_valid_id, slugify,
 };
 pub use error::{MemoryError, MemoryResult};
 pub use extract::{
@@ -77,19 +85,30 @@ pub use index::{
     IndexRender, ParsedIndex, parse_index, render_entry_line, render_index, truncate_chars,
 };
 pub use lock::FileLock;
+pub use maintenance::{
+    DoctorExtraction, DoctorIndex, DreamConflict, DreamMerge, DreamReport, MemoryDoctorReport,
+    MemoryImportIssue, MemoryImportReport, PortableMemoryBundle,
+};
 pub use recall::{
     DropReason, DroppedMemory, MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_NOTE, MEMORY_CONTEXT_OPEN,
-    MemoryContextMessage, MemorySelector, RecallCandidate, RecallReport, RecallSession,
-    RecallStrategy, RecalledMemory, estimate_tokens, heuristic_select,
+    MemoryContextMessage, MemorySelector, RecallCandidate, RecallReceipt, RecallReceiptItem,
+    RecallReport, RecallSession, RecallStrategy, RecalledMemory, check_state_anchors,
+    estimate_tokens, heuristic_select,
 };
-pub use redact::{RedactionReport, redact, redact_secrets};
+pub use redact::{RedactionReport, RedactionSummary, redact, redact_secrets};
 pub use service::{
     AUDIT_FORMAT_VERSION, AuditRecord, DenyAllGate, MemoryService, MemorySession, MemorySnapshot,
-    MemoryWriteGate, RebuildReport, SnapshotChange, StagedWrite, TrustedGate, WriteIntent,
-    WriteRequest, WriteSource, now_millis, open_project_service, read_audit,
+    MemoryWriteGate, PendingApproval, RebuildReport, RememberOptions, RememberOutcome,
+    SnapshotChange, StagedWrite, TrustedGate, WriteIntent, WriteReceiptCapsule, WriteReceiptItem,
+    WriteRequest, WriteSource, now_millis, open_project_service,
+    open_project_service_for_workspace, read_audit,
 };
 pub use store::{
     AppliedOperation, ForgetReport, ForgottenEntry, INDEX_FILE_NAME, Manifest, ManifestEntry,
     MemoryStore, SUMMARY_FILE_NAME, ScanError, StoreRebuildOutcome, StoreSnapshot, TombstoneRecord,
     WriteBatch, WriteOpKind, WriteOperation, WriteReport, read_tombstones,
+};
+pub use sync_layers::{
+    ENV_CAPABILITY_CARD_TTL, ENV_CAPABILITY_CARD_VERSION, EnvCapabilityCard, EnvCapabilityInput,
+    EphemeralMemory, EphemeralMemoryHit, MemoryLayer, RepoCapability, RepoCapabilityInput,
 };

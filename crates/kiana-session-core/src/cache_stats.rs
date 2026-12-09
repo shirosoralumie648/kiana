@@ -45,16 +45,16 @@
 //! - `ModelPriceSource` 的返回值单位是“美元 / 百万 token”，`detect_miss` 使用前会除以
 //!   `1_000_000`。
 //!
-//! # 阅读顺序
-//!
-//! `CACHE_TTL_MS` 与两个数据结构 → `detect_miss`（单轮判定）→ `scan`（跨轮状态）→ 三个
-//! 公开入口 `compute_cache_waste` / `collect_cache_misses` / `detect_cache_miss`。
+//! [compute_perfect_cache_attribution] 按 prompt 长度重算理想缓存下的 token 与费用拆分。
 
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{AssistantMessage, JsonValue, Message, StopReason, Usage};
 use serde::{Deserialize, Serialize};
 
 use crate::session_manager::{SessionEntry, js_to_string};
+
+mod perfect;
+pub use perfect::{PerfectCacheAttribution, compute_perfect_cache_attribution};
 
 /// Prompt cache TTL：超过该空闲间隔的 miss 值得提示（Anthropic 默认 5 分钟）。
 ///

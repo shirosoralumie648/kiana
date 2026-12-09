@@ -47,5 +47,10 @@
   "thinkingHigh": "\u001b[38;2;151;118;229m",
   "thinkingXhigh": "\u001b[38;2;222;84;193m",
   "thinkingMax": "\u001b[38;2;254;84;98m",
-  "bashMode": "\u001b[38;2;94;178;134m"
+  "bashMode": "\u001b[38;2;94;178;134m",
+  "decisionAccent": "\u001b[38;2;167;152;215m",
+  "execCellMuted": "\u001b[38;2;157;165;169m",
+  "verifyPassed": "\u001b[38;2;104;183;141m",
+  "verifyPending": "\u001b[38;2;205;154;34m",
+  "staleBadge": "\u001b[38;2;205;154;34m"
 }

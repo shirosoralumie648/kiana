@@ -7,9 +7,9 @@
 //! # 关于 `compaction/**` 的刻意重复
 //!
 //! `core/bug-report.ts` 从 `core/compaction/**` 引入 `estimateTokens` / `serializeConversation` /
-//! `completeSummarization` / `getSummarizationFailure`，但 `kiana-compaction` **不是** `kiana-resources`
+//! `completeSummarization` / `getSummarizationFailure`，但 `kiana-session-core::compaction` **不是** `kiana-resources`
 //! 的允许依赖（`ca-resources.md` §2.2，且 `kiana-ext-api` 的传递边不能用）。因此本文件用私有本地
-//! 辅助函数复刻 `kiana-compaction` 的这些公开语义（`select_messages` / `estimate_tokens_local` /
+//! 辅助函数复刻 `kiana-session-core::compaction` 的这些公开语义（`select_messages` / `estimate_tokens_local` /
 //! `serialize_conversation` / `complete_summarization` / `summarization_failure`），并在
 //! [`generate_bug_report_summary`] 中通过 `kiana_agent_core` 的 `StreamFn` + `kiana_ai` 驱动模型。
 //! 这是本单元**唯一**的刻意重复；`bug-report.test.ts` 不覆盖 LLM 路径。
@@ -1652,7 +1652,7 @@ fn js_length_number(value: Option<&Value>) -> f64 {
     }
 }
 
-/// JS `String(value)` / `Array.prototype.join(",")`（`kiana-compaction` 的同一辅助）。
+/// JS `String(value)` / `Array.prototype.join(",")`（`kiana-session-core::compaction` 的同一辅助）。
 fn js_value_to_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -1783,13 +1783,13 @@ fn system_message_chars(system: &kiana_ai::types::SystemMessage) -> f64 {
     chars
 }
 
-/// 本地 `estimateTokens`：与 `kiana-compaction` 的公开语义一致（含 `NaN` 传播）。
+/// 本地 `estimateTokens`：与 `kiana-session-core::compaction` 的公开语义一致（含 `NaN` 传播）。
 ///
 /// TS: `compaction/compaction.ts#estimateTokens`。
 ///
 /// 返回 `f64` 而不是整数，是为了保留 JS 的 `NaN`：`select_messages` 的预算比较在
 /// `NaN` 下为 false，从而继续向更旧的消息选。TS 在畸形自定义消息上读 `.length` 会抛
-/// `TypeError`，这里用 `NaN` 近似（不复制崩溃）；与 `kiana-compaction` 的
+/// `TypeError`，这里用 `NaN` 近似（不复制崩溃）；与 `kiana-session-core::compaction` 的
 /// `estimate_tokens_f64` 逐分支一致。
 fn estimate_tokens_local(message: &AgentMessage) -> f64 {
     // 角色分派：system / user / assistant / custom|toolResult / bashExecution /
@@ -1903,7 +1903,7 @@ fn estimate_tokens_local(message: &AgentMessage) -> f64 {
 /// 摘要中工具结果的最大字符数。TS: `compaction/utils.ts#TOOL_RESULT_MAX_CHARS`。
 const TOOL_RESULT_MAX_CHARS: usize = 2000;
 
-/// `truncateForSummary`（UTF-16 码元截断，保留代理对完整性 —— 与 `kiana-compaction` 相同的
+/// `truncateForSummary`（UTF-16 码元截断，保留代理对完整性 —— 与 `kiana-session-core::compaction` 相同的
 /// 文档化偏差）。
 ///
 /// 超出时才截断，并追加 `\n\n[... N more characters truncated]`。`N` 取「原长度 - 上限」
@@ -1979,7 +1979,7 @@ fn render_tool_arguments(arguments: &JsonObject) -> String {
 
 /// 把 LLM 消息序列化为摘要用的文本。
 ///
-/// TS: `compaction/utils.ts#serializeConversation`（与 `kiana-compaction` 的公开函数一致）。
+/// TS: `compaction/utils.ts#serializeConversation`（与 `kiana-session-core::compaction` 的公开函数一致）。
 ///
 /// 输入应先用 `convert_to_llm` 把 `AgentMessage` 转成 `Message`。每条消息产出 0..n 段，
 /// 段间用空行（`"\n\n"`）连接：
@@ -2252,7 +2252,7 @@ fn clone_simple_stream_options(options: &SimpleStreamOptions) -> SimpleStreamOpt
 
 /// `completeSummarization` 的本地复刻（见模块头部的刻意重复说明）。
 ///
-/// - 关闭 prompt cache（`CacheRetention::None`），与 `kiana-compaction` 的一次性摘要一致；
+/// - 关闭 prompt cache（`CacheRetention::None`），与 `kiana-session-core::compaction` 的一次性摘要一致；
 /// - 补齐 `session_id`：缺失时现生成 `uuidv7`，失败映射成 `BugReportSummaryError`；
 /// - `stream_fn` 的失败无法用 `AssistantMessage` 表达，因此写进旁路 `hard_error` 并返回
 ///   一条 `Aborted` 哨兵消息；中止是终态，重试循环不会再试；

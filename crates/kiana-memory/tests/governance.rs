@@ -54,6 +54,101 @@ fn snapshot_is_frozen_mid_session_and_refreshes_after_compaction() {
 }
 
 #[test]
+fn write_previews_and_reports_redaction_without_echoing_values() {
+    let fixture = fixture();
+    let batch = WriteBatch::new().add(user(
+        "credential note",
+        "api_key=sk-ant-abcdefghijklmnopqrstuvwxyz012345",
+        "password=hunter2 and password=other-secret",
+    ));
+    let preview = fixture.service.preview_redaction(&batch);
+    assert_eq!(preview.replacements, 3);
+    assert_eq!(preview.kinds, ["anthropic_key", "secret_assignment"]);
+    let notice = preview.notice().unwrap();
+    assert!(notice.contains("3 potential secrets"));
+    assert!(notice.contains("kiana memory audit --json"));
+    assert!(!notice.contains("hunter2"));
+    assert!(!notice.contains("other-secret"));
+    assert!(fixture.service.store().list_entries().unwrap().is_empty());
+
+    let report = fixture.service.apply(batch, WriteSource::Tool).unwrap();
+    assert_eq!(report.redaction_summary, preview);
+    assert_eq!(report.redactions, preview.replacements);
+    let id = &report.applied[0].id;
+    let entry = fixture.service.store().read_entry(id).unwrap();
+    assert_eq!(entry.description, "api_key=[REDACTED_API_KEY]");
+    assert_eq!(entry.body, "password=[REDACTED] and password=[REDACTED]");
+    let records = read_audit(&fixture.service.store().paths().audit_path).unwrap();
+    assert_eq!(records[0].redactions, 3);
+
+    let patch = WriteBatch::new().patch(id, "and", "followed by");
+    assert!(fixture.service.preview_redaction(&patch).notice().is_none());
+    let report = fixture.service.apply(patch, WriteSource::Tool).unwrap();
+    assert!(report.redaction_summary.notice().is_none());
+}
+
+#[test]
+fn assembled_patch_is_redacted_and_reports_the_change() {
+    let fixture = fixture();
+    let created = fixture
+        .service
+        .apply(
+            WriteBatch::new().add(user("patch", "patch entry", "password=[REDACTED]")),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    let id = &created.applied[0].id;
+    let patch = WriteBatch::new().patch(id, "[REDACTED]", "hunter2");
+    assert!(fixture.service.preview_redaction(&patch).notice().is_none());
+    let report = fixture.service.apply(patch, WriteSource::Tool).unwrap();
+    assert_eq!(report.redaction_summary.replacements, 1);
+    assert_eq!(report.redaction_summary.kinds, ["secret_assignment"]);
+    assert!(
+        report
+            .redaction_summary
+            .notice()
+            .unwrap()
+            .contains("1 potential secret.")
+    );
+    let entry = fixture.service.store().read_entry(id).unwrap();
+    assert_eq!(entry.body, "password=[REDACTED]");
+}
+
+#[test]
+fn approval_and_tombstone_writes_report_their_redactions() {
+    let fixture = fixture();
+    let created = fixture
+        .service
+        .apply(
+            WriteBatch::new().add(user("approval", "example", "original body")),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    let id = &created.applied[0].id;
+    let staged = fixture
+        .service
+        .stage_replace(
+            id,
+            "",
+            user("approval", "example", "token=reviewed-secret"),
+            1,
+            WriteSource::Tool,
+        )
+        .unwrap();
+    let approved = fixture.service.approve(&staged, 2).unwrap();
+    assert_eq!(approved.redaction_summary.replacements, 1);
+    assert_eq!(approved.redaction_summary.kinds, ["secret_assignment"]);
+    let forgotten = fixture
+        .service
+        .forget(id, "retiring password=old-password", 3, WriteSource::User)
+        .unwrap();
+    assert_eq!(forgotten.redaction_summary.replacements, 1);
+    assert!(forgotten.redaction_summary.notice().is_some());
+    let records = read_tombstones(&fixture.service.store().paths().tombstone_path).unwrap();
+    assert_eq!(records[0].reason, "retiring password=[REDACTED]");
+}
+
+#[test]
 fn approval_pins_full_entry_bytes_and_rejects_toctou_changes() {
     let fixture = fixture();
     fixture
@@ -245,7 +340,7 @@ fn forget_writes_body_scrubbed_tombstones_and_cascades_derived_entries() {
         .unwrap();
     assert_eq!(source_tombstone.cascaded, vec![slugify(derived)]);
     assert!(!source_tombstone.body_digest.is_empty());
-    let serialized = serde_json::to_string(&tombstones).unwrap();
+    let serialized = kiana_json::stringify(&serde_json::to_value(&tombstones).unwrap());
     assert!(!serialized.contains("source body with private detail"));
 
     let audit = read_audit(&fixture.service.store().paths().audit_path).unwrap();

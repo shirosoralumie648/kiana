@@ -699,6 +699,7 @@ mod user_agent_and_date_parsing {
     }
 
     /// 无时区的墙上时间按进程本地偏移换算；符号必须与 V8 一致（东八区 → 减 8 小时）。
+    #[cfg(unix)]
     #[test]
     fn interprets_zoneless_wall_time_in_local_timezone() {
         let parsed =

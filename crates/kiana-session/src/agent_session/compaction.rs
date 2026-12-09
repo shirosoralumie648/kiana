@@ -313,20 +313,13 @@ impl Core {
         let applied_scope = self
             .resolve_scope_sync(&current_projection)
             .ok()
-            .filter(|scope| scope.status == crate::work_context::ScopeStatus::Applied);
+            .filter(|scope| scope.status.is_filtered());
         if boundary_timestamp.is_none()
             && let Some(scope) = &applied_scope
         {
             // P2-A：Applied 作用域的压缩边界是 checkpoint（custom entry），不是 Compaction。
             boundary_timestamp = scope
-                .work_id
-                .and_then(|work_id| {
-                    crate::work_context::latest_work_checkpoint(
-                        &early_branch,
-                        work_id,
-                        scope.work_uid.as_deref(),
-                    )
-                })
+                .latest_checkpoint(&early_branch, &self.session_id())
                 .map(|(_, checkpoint)| checkpoint.created_at_ms as i64);
         }
         let assistant_is_from_before_compaction =
@@ -511,11 +504,7 @@ impl Core {
             // 解析失败说明会话已不应继续压缩（fail-closed，不写全局条目）。
             self.refresh_work_scope().await;
             let applied_scope = match self.resolve_scope_sync(&self.projection()) {
-                Ok(scope)
-                    if scope.status == crate::work_context::ScopeStatus::Applied =>
-                {
-                    Some(scope)
-                }
+                Ok(scope) if scope.status.is_filtered() => Some(scope),
                 Ok(_) => None,
                 Err(error) => return Err(AgentSessionError::ContextScope(error)),
             };
@@ -715,10 +704,10 @@ impl Core {
                     // 快照必须在 context_edit 之后重新捕获，才能通过提交时的并发校验。
                     let after_edits = HistorySnapshot::capture(manager);
                     if let Some(scope) = applied_scope.as_ref() {
+                        let (work_id, work_uid) = scope.checkpoint_identity(manager.get_session_id());
                         let checkpoint = crate::work_context::WorkContextCheckpoint {
-                            work_uid: scope.work_uid.clone(),
-                            work_id: scope
-                                .work_id
+                            work_uid,
+                            work_id: work_id
                                 .map(|work_id| work_id.0.to_string())
                                 .unwrap_or_default(),
                             summary: compaction.summary.clone(),

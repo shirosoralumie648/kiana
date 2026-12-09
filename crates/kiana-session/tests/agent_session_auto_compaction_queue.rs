@@ -39,7 +39,7 @@ async fn auto_compaction_clears_controller_and_resolves_idle_waiters() {
                             else {
                                 return Ok(None);
                             };
-                            let mut compaction = kiana_compaction::compaction::CompactionResult {
+                            let mut compaction = kiana_session_core::compaction::CompactionResult {
                                 summary: "auto summary".to_string(),
                                 first_kept_entry_id: before.preparation.first_kept_entry_id.clone(),
                                 tokens_before: before.preparation.tokens_before,

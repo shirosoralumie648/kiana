@@ -2,7 +2,7 @@
 //!
 //! 归属理由（`ARCHITECTURE.md` §3.5）：`SourceInfo` / `SourceScope` / `SourceOrigin` /
 //! `PathMetadata` / `BUILTIN_PATH_PREFIX` 与 `create*SourceInfo` / `getSyntheticPathSource` /
-//! `isSyntheticPath` 的读者分布在 `kiana-theme`（L6）、`kiana-ext-api`（L7）、`kiana-extensions`（L9）
+//! `isSyntheticPath` 的读者分布在 `kiana-tui::theme`（L6）、`kiana-ext-api`（L7）、`kiana-extensions`（L9）
 //! 与 `kiana-resources`（L10）。若定义在 `kiana-resources`，上述 crate 都会反向依赖它，DAG 立刻成环；
 //! 这些符号本身不依赖 `package-manager`，因此放在最底层可用的 `kiana-core`。
 //!

@@ -278,7 +278,7 @@
     },
     "enableInstallTelemetry": {
       "type": "boolean",
-      "default": true,
+      "default": false,
       "description": "允许发送安装遥测。"
     },
     "enableAnalytics": {
@@ -493,6 +493,9 @@
         "locale": {
           "type": "string"
         },
+        "outputLanguage": {
+          "type": "string"
+        },
         "paste": {
           "type": "object",
           "additionalProperties": true,
@@ -525,6 +528,10 @@
         }
       },
       "description": "交互界面的语言和粘贴折叠设置。"
+    },
+    "output_language": {
+      "type": "string",
+      "description": "模型回答语言，可设为 auto 以跟随用户输入。"
     },
     "notifications": {
       "type": "object",
@@ -727,10 +734,16 @@
         "low": {
           "type": "number"
         },
+        "max": {
+          "type": "number"
+        },
         "medium": {
           "type": "number"
         },
         "minimal": {
+          "type": "number"
+        },
+        "xhigh": {
           "type": "number"
         }
       },
@@ -851,7 +864,7 @@
         "streaming",
         "idle"
       ],
-      "default": "streaming",
+      "default": "off",
       "description": "模型缓存的预热方式。"
     },
     "websocketConnectTimeoutMs": {
@@ -875,7 +888,7 @@
         "regular",
         "fullscreen"
       ],
-      "default": "fullscreen",
+      "default": "regular",
       "description": "交互界面使用普通或全屏模式。"
     },
     "fullscreenExitOutput": {
@@ -1343,6 +1356,123 @@
         }
       ],
       "description": "定时任务的开关、目录和执行间隔。"
+    },
+    "memory": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "autoExtract": {
+              "type": "boolean"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "extraction": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "maxBytesPerDay": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "maxRunsPerDay": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "minSessionAgeMs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "maxIndexBytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "maxIndexLines": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "maxTotalBytes": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "lockTimeoutMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "recall": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "maxSelected": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "tokenBudget": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "redactSecrets": {
+              "type": "boolean"
+            },
+            "root": {
+              "type": "string"
+            },
+            "scopes": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "project": {
+                  "type": "boolean"
+                },
+                "user": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "userRoot": {
+              "type": "string"
+            },
+            "writes": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "autoApproveSources": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "extraction",
+                      "tool"
+                    ]
+                  }
+                },
+                "rememberApproval": {
+                  "type": "boolean"
+                },
+                "requireApproval": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "description": "持久记忆的开关、路径、限额与写入策略。"
     },
     "allowManagedPermissionRulesOnly": {
       "anyOf": [

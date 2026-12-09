@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiana_core::http_dispatcher::{
-    TlsEnvInput, TlsOptions, TlsSettingsInput, configure_http_dispatcher_with_tls,
-    http_idle_read_timeout, resolve_tls_options, shared_http_client,
+    HttpDispatcherError, HttpDispatcherErrorCode, TlsEnvInput, TlsErrorCode, TlsOptions,
+    TlsSettingsInput, apply_http_proxy_settings_override, configure_http_dispatcher,
+    configure_http_dispatcher_with_tls, http_idle_read_timeout, redirect_manual_http_client,
+    resolve_tls_options, shared_http_client, try_shared_http_client,
 };
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
@@ -278,20 +280,16 @@ loopback_test!(
     }
 );
 
-loopback_test!(
-    bad_env_ca_warns_and_continues,
-    [("NODE_EXTRA_CA_CERTS", fixture("missing.pem"))],
-    {
-        let tls = resolve_tls_options(&ca_settings(), &TlsEnvInput::from_env()).unwrap();
-        assert_eq!(tls.extra_roots.len(), 1);
-        assert_eq!(tls.warnings.len(), 1);
-        assert!(tls.warnings[0].contains("NODE_EXTRA_CA_CERTS"));
-        assert!(tls.warnings[0].contains("tls_ca_read_failed"));
-        let server = Server::start(false, false).await;
-        assert_response(&configure(&tls), &server.url()).await;
-        server.assert_one_connection(true).await;
-    }
-);
+#[test]
+fn bad_env_ca_is_fatal() {
+    let env = TlsEnvInput {
+        extra_ca_certs: Some(fixture("missing.pem")),
+        ..TlsEnvInput::default()
+    };
+    let error = resolve_tls_options(&ca_settings(), &env).unwrap_err();
+    assert_eq!(error.code, TlsErrorCode::CaReadFailed);
+    assert!(error.message.contains("NODE_EXTRA_CA_CERTS"));
+}
 
 #[test]
 fn bad_settings_ca_is_fatal() {
@@ -569,15 +567,40 @@ fn encrypted_key_is_rejected_with_clear_error() {
         client_key: Some(encrypted),
         ..TlsEnvInput::default()
     };
-    let tls = resolve_tls_options(&ca_settings(), &env).unwrap();
-    assert!(tls.client_identity.is_none());
-    assert_eq!(tls.warnings.len(), 1);
-    assert!(tls.warnings[0].contains("CLAUDE_CODE_CLIENT_KEY"));
-    assert!(tls.warnings[0].contains("passphrase-encrypted client keys are not supported"));
+    let error = resolve_tls_options(&ca_settings(), &env).unwrap_err();
+    assert_eq!(error.code, TlsErrorCode::ClientKeyEncrypted);
+    assert!(error.message.contains("CLAUDE_CODE_CLIENT_KEY"));
+    assert!(
+        error
+            .message
+            .contains("passphrase-encrypted client keys are not supported")
+    );
 }
 
 #[test]
-fn incomplete_or_unreadable_env_identity_warns_and_is_ignored() {
+fn detects_encrypted_pem_headers_without_matching_key_file_comments() {
+    let key = tempfile::NamedTempFile::new().unwrap();
+    let settings = TlsSettingsInput {
+        client_key: Some(key.path().into()),
+        ..mtls_settings()
+    };
+    let mut pem = b"# ENCRYPTED is a comment, not a PEM header\n".to_vec();
+    pem.extend(fs::read(fixture(KEY)).unwrap());
+    fs::write(key.path(), pem).unwrap();
+    let tls = resolve_tls_options(&settings, &TlsEnvInput::default()).unwrap();
+    assert!(tls.client_identity.is_some());
+
+    fs::write(
+        key.path(),
+        b"-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4, ENCRYPTED\r\n\r\nAA==\r\n-----END RSA PRIVATE KEY-----\r\n",
+    )
+    .unwrap();
+    let error = resolve_tls_options(&settings, &TlsEnvInput::default()).unwrap_err();
+    assert_eq!(error.code, TlsErrorCode::ClientKeyEncrypted);
+}
+
+#[test]
+fn incomplete_or_unreadable_env_identity_is_fatal() {
     for (env, code) in [
         (
             TlsEnvInput {
@@ -595,10 +618,8 @@ fn incomplete_or_unreadable_env_identity_warns_and_is_ignored() {
             "tls_client_key_read_failed",
         ),
     ] {
-        let tls = resolve_tls_options(&ca_settings(), &env).unwrap();
-        assert!(tls.client_identity.is_none());
-        assert_eq!(tls.warnings.len(), 1);
-        assert!(tls.warnings[0].contains(code));
+        let error = resolve_tls_options(&ca_settings(), &env).unwrap_err();
+        assert_eq!(error.code.as_str(), code);
     }
 }
 
@@ -608,10 +629,12 @@ fn tls_options_coexist_with_proxy_and_timeouts() {
     run_loopback(async {
         if in_child(name) {
             let tls = resolve_tls_options(&mtls_settings(), &TlsEnvInput::default()).unwrap();
-            let client = configure(&tls);
+            configure(&tls);
+            configure_http_dispatcher(IDLE_MS + 1).unwrap();
+            let client = redirect_manual_http_client().unwrap();
             assert_eq!(
                 http_idle_read_timeout(),
-                Some(Duration::from_millis(IDLE_MS as u64))
+                Some(Duration::from_millis(IDLE_MS as u64 + 1))
             );
             assert_response(&client, &std::env::var("KIANA_HTTP_TLS_TEST_URL").unwrap()).await;
             return;
@@ -649,6 +672,86 @@ fn tls_options_coexist_with_proxy_and_timeouts() {
         server.assert_one_connection(true).await;
     });
 }
+
+loopback_test!(timeout_reconfigure_retains_shared_tls, {
+    let tls = resolve_tls_options(&mtls_settings(), &TlsEnvInput::default()).unwrap();
+    let original = configure(&tls);
+    configure_http_dispatcher(IDLE_MS + 1).unwrap();
+    let client = try_shared_http_client().unwrap();
+    assert!(!Arc::ptr_eq(&original, &client));
+    let server = Server::start(false, true).await;
+    assert_response(&client, &server.url()).await;
+    server.assert_one_connection(true).await;
+});
+
+loopback_test!(
+    invalid_tls_environment_is_reported_by_startup_and_client_access,
+    [("NODE_EXTRA_CA_CERTS", fixture("missing.pem"))],
+    {
+        let error = try_shared_http_client().unwrap_err();
+        assert_eq!(
+            error.code(),
+            HttpDispatcherErrorCode::Tls(TlsErrorCode::CaReadFailed)
+        );
+        assert_eq!(redirect_manual_http_client().unwrap_err(), error);
+        assert_eq!(configure_http_dispatcher(IDLE_MS).unwrap_err(), error);
+    }
+);
+
+fn reject_invalid_proxy_configuration() -> HttpDispatcherError {
+    configure_http_dispatcher(IDLE_MS).unwrap();
+    apply_http_proxy_settings_override("http://");
+    let error = configure_http_dispatcher(IDLE_MS).unwrap_err();
+    assert_eq!(error.code(), HttpDispatcherErrorCode::InvalidProxyUrl);
+    assert_eq!(try_shared_http_client().unwrap_err(), error);
+    assert_eq!(redirect_manual_http_client().unwrap_err(), error);
+    error
+}
+
+async fn assert_legacy_client_rejects(authority: &str, error: &HttpDispatcherError) {
+    for scheme in ["http", "https"] {
+        let request_error = shared_http_client()
+            .get(format!("{scheme}://{authority}"))
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await
+            .unwrap_err();
+        let mut source = std::error::Error::source(&request_error);
+        while let Some(current) = source {
+            if current.downcast_ref::<HttpDispatcherError>() == Some(error) {
+                break;
+            }
+            source = current.source();
+        }
+        assert!(source.is_some(), "{request_error:?}");
+    }
+}
+
+loopback_test!(
+    invalid_proxy_reports_legacy_request_errors_and_can_recover,
+    {
+        let error = reject_invalid_proxy_configuration();
+        assert_legacy_client_rejects("127.0.0.1:1", &error).await;
+        apply_http_proxy_settings_override("");
+        configure_http_dispatcher(IDLE_MS).unwrap();
+        assert!(try_shared_http_client().is_ok());
+        assert!(redirect_manual_http_client().is_ok());
+    }
+);
+
+loopback_test!(
+    invalid_proxy_configuration_blocks_connection_to_numeric_origins,
+    {
+        let error = reject_invalid_proxy_configuration();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert_legacy_client_rejects(&origin.local_addr().unwrap().to_string(), &error).await;
+        assert!(
+            timeout(Duration::from_millis(30), origin.accept())
+                .await
+                .is_err()
+        );
+    }
+);
 
 loopback_test!(same_tls_config_reuses_shared_client, {
     let first = configure(&resolve_tls_options(&ca_settings(), &TlsEnvInput::default()).unwrap());

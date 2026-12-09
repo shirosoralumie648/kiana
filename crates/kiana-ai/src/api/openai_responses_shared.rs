@@ -50,7 +50,7 @@
 //!
 //! - **字节级对齐**：所有 JSON 都用 `kiana_json` 的 JS 语义输出（数字格式、键序）；文本
 //!   字段写入前经 `sanitize_surrogates`。`tests/fixtures/api-openai/conversions.json`
-//!   的黄金测试逐字节对照 TS 参考实现，改动字段名、顺序或默认值都会让它失败。
+//!   固定序列化后的字段名、顺序和默认值，便于发现请求转换的变化。
 //! - **`output_index` 可以是缺失值**：流处理把它作为槽位键（`Option<i64>`），与 TS 的
 //!   `Map<number, ...>` 在事件缺字段时的行为一致，不要跳过或补默认值。
 //! - **超时只覆盖响应头之前**：`HttpRequest.timeout_ms` 被执行层取出后不再下传，详见
@@ -109,9 +109,12 @@ use crate::utils::provider_retry::{ProviderError, ProviderRetryOptions, retry_pr
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
+
+mod routing;
 use crate::utils::transcript::{
     TranscriptToolSupport, resolve_transcript, resolve_transcript_tools,
 };
+pub(crate) use routing::{openai_client_api_key, openai_stream_route};
 
 // =============================================================================
 // JS 语义小工具
@@ -184,9 +187,6 @@ pub type ProviderEventStream = Pin<Box<dyn Stream<Item = Result<Value, AiError>>
 /// 错误消息（OpenAI SDK `Stream.fromSSEResponse`）。
 pub(crate) const MALFORMED_SSE_JSON: &str =
     "Error reading response: malformed server-sent event JSON.";
-
-/// SDK 请求超时的文案（`APIConnectionTimeoutError` 的默认 `message`）。
-pub(crate) const REQUEST_TIMED_OUT_MESSAGE: &str = "Request timed out.";
 
 /// SDK 的默认请求超时（`OpenAI.DEFAULT_TIMEOUT = 600000`，10 分钟）。
 ///
@@ -630,47 +630,43 @@ pub(crate) async fn collect_body(mut body: ByteStream) -> Result<Vec<u8>, HttpEr
 ///
 /// 成功时返回的 [`HttpResponse`] 里 body 尚未读取，交给调用方决定是解析 SSE 还是丢弃。
 /// 失败路径：
-/// - 请求期错误被包装成 [`ProviderError`]/[`ProviderErrorValue`]（`fetch failed` 改写为
-///   `"Connection error."`，其余保持原文），由重试层决定是否重试；
+/// - 请求期错误保留底层诊断和重试决定；非结构化的自定义客户端错误仍兼容旧文案；
 /// - 非 2xx 会把 body 读完（UTF-8 解码，非法字节替换为 U+FFFD）后交给 `status_failure`。
 ///
-/// `request.timeout_ms` 在这里被 `take()` 掉并只约束「拿到响应对象」之前；body 读取
-/// 不受它限制（原因见函数内注释）。
-pub(crate) async fn execute_request(
+/// Direct requests apply the SDK's header timeout. The gateway times each endpoint separately.
+async fn execute_request(
     client: &dyn HttpClient,
     mut request: HttpRequest,
     signal: Option<&tokio_util::sync::CancellationToken>,
+    use_sdk_timeout: bool,
 ) -> Result<HttpResponse, RequestFailure> {
-    // TS 的 `timeoutMs` 是 OpenAI SDK 的 request timeout：`fetchWithTimeout` 用
-    // `setTimeout(abort, ms)` 计时，并在 `finally` 里立刻 `clearTimeout`——它只覆盖「拿到响应
-    // 对象（响应头）之前」；之后 body 只受 undici 的 idle bodyTimeout 约束。未给出
-    // `timeoutMs` 时 SDK 用默认的 600000ms（`OpenAI.DEFAULT_TIMEOUT`）。冻结的
-    // `HttpRequest.timeout_ms` 会被 `ReqwestHttpClient` 当成整条请求（含 body）的 deadline，
-    // 因此这里把它取出来自己用，绝不向下传（否则超过 timeoutMs 的健康 SSE 会被截断）。
-    let timeout_ms = request
-        .timeout_ms
-        .take()
-        .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
-    let request_result = {
+    let request_result = if use_sdk_timeout {
+        // The direct SDK clears its timeout when headers arrive, so the client gets no body deadline.
+        let timeout_ms = request
+            .timeout_ms
+            .take()
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
+        let url = request.url.clone();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         match tokio::time::timeout_at(deadline, client.execute(request, signal)).await {
             Ok(result) => result,
-            Err(_) => Err(HttpError::new(REQUEST_TIMED_OUT_MESSAGE)),
+            Err(_) => Err(HttpError::transport(
+                crate::http::TransportErrorKind::Timeout,
+                &url,
+            )),
         }
+    } else {
+        client.execute(request, signal).await
     };
     let response = match request_result {
         Ok(response) => response,
         Err(error) => {
-            // SDK 捕获 fetch 的 rejection 并改抛 `APIConnectionError`（默认文案
-            // "Connection error."，status/headers 都是 undefined）；Node fetch 的传输层失败
-            // 一律是 `TypeError: fetch failed`。其它文案（非法 URL、非法头名等请求装配错误）
-            // 保持原样：TS 里它们在 fetch 之前由 SDK 抛出，不会被改写。调用方取消由
-            // `retryProviderRequest` 统一改写为 "Request aborted"（见 `provider_retry`），
-            // 与 TS 的顺序一致。
-            let (message, status) = if error.message == FETCH_FAILED_MESSAGE {
-                (CONNECTION_ERROR_MESSAGE.to_string(), None)
+            let header = error.retry_override();
+            let status = error.status;
+            let message = if error.kind().is_none() && error.message == FETCH_FAILED_MESSAGE {
+                CONNECTION_ERROR_MESSAGE.to_string()
             } else {
-                (error.message, error.status)
+                error.message
             };
             let fields = ProviderErrorFields {
                 message: message.clone(),
@@ -681,7 +677,7 @@ pub(crate) async fn execute_request(
                 provider_error: ProviderError {
                     message,
                     status,
-                    header: None,
+                    header,
                 },
                 value: ProviderErrorValue::Error(fields),
             });
@@ -720,6 +716,7 @@ pub(crate) async fn request_with_retry(
     signal: Option<tokio_util::sync::CancellationToken>,
     max_retries: Option<u32>,
     max_retry_delay_ms: Option<u64>,
+    use_sdk_timeout: bool,
 ) -> (Result<HttpResponse, AiError>, Option<RequestFailure>) {
     let last_failure: Arc<Mutex<Option<RequestFailure>>> = Arc::new(Mutex::new(None));
     let retry_options = ProviderRetryOptions {
@@ -735,7 +732,7 @@ pub(crate) async fn request_with_retry(
             let signal = signal.clone();
             let last_failure = last_failure.clone();
             async move {
-                match execute_request(&*client, request, signal.as_ref()).await {
+                match execute_request(&*client, request, signal.as_ref(), use_sdk_timeout).await {
                     Ok(response) => Ok(response),
                     Err(failure) => {
                         *last_failure.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2257,16 +2254,16 @@ fn finalize_response(
     Ok(())
 }
 
-/// `replace(event.arguments)` 中 `text.startsWith(...)` 对非字符串值抛出的 V8 TypeError 文案。
-///
-/// 三种文案对应 `arguments` 缺失（`undefined`）、`null`、以及其他非字符串值；它们会
-/// 直接成为用户可见错误，必须逐字保留。
+/// Describe why the arguments in a tool-call completion event cannot be parsed.
 fn non_string_arguments_type_error(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::Null) => "Cannot read properties of null (reading 'startsWith')".to_string(),
-        None => "Cannot read properties of undefined (reading 'startsWith')".to_string(),
-        Some(_) => "text.startsWith is not a function".to_string(),
-    }
+    let reason = match value {
+        Some(Value::Null) => "contains null for arguments",
+        None => "is missing arguments",
+        Some(_) => "contains a non-string arguments field",
+    };
+    format!(
+        "The Responses tool-call completion event {reason}. Retry or check the gateway's event format."
+    )
 }
 
 /// `processResponsesStream(openaiStream, output, stream, model, options?)`。
@@ -2924,23 +2921,12 @@ pub(crate) fn header_list(table: HeaderTable) -> Vec<(String, String)> {
 
 /// 默认 `HttpClient`（`options.fetch` 缺省时）。
 ///
-/// 注入点：`StreamOptions.fetch` 给了就直接用（适配器与测试的自定义传输）。
-/// 否则进程内只构造一次 reqwest 客户端并缓存到 `OnceLock`，复用连接池；
-/// `ReqwestHttpClient::new()` 失败（极少数 TLS 后端初始化失败）时退回 `Default`
-/// （等价于 `reqwest::Client::new()`）；该签名没有 `Result`，没有别的失败通道。
+/// 传入 `fetch` 时原样使用，否则使用进程级连接池。
 pub(crate) fn default_http_client(options: &crate::types::StreamOptions) -> SharedHttpClient {
     if let Some(fetch) = &options.fetch {
         return fetch.clone();
     }
-    static DEFAULT: std::sync::OnceLock<SharedHttpClient> = std::sync::OnceLock::new();
-    DEFAULT
-        .get_or_init(
-            || match crate::http::reqwest_client::ReqwestHttpClient::new() {
-                Ok(client) => client.shared(),
-                Err(_) => Arc::new(crate::http::reqwest_client::ReqwestHttpClient::default()),
-            },
-        )
-        .clone()
+    crate::http::reqwest_client::default_reqwest_client()
 }
 
 /// SDK 的 `buildURL(path, query, defaultBaseURL)`（`OpenAIClient.buildURL`）。
@@ -3026,7 +3012,7 @@ pub(crate) fn provider_response(
 
 #[cfg(test)]
 mod golden {
-    //! 与 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）逐字节对照的转换黄金测试。
+    //! Responses 通用请求转换的 JSON 快照测试。
     //!
     //! fixture 是 `tests/fixtures/api-openai/conversions.json`（TS 侧的输入/输出快照）；
     //! 断言用 `js_stringify` 比较整个数组，因此字段顺序、默认值与数字格式都受锁定。

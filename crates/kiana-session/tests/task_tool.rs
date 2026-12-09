@@ -397,7 +397,7 @@ async fn background_delegation_returns_work_identity_and_runs_to_terminal() {
         // 父/子共享同一个 faux 队列；工厂按上下文里的标记决定返回谁的内容，
         // 避免后台子代理与父代理抢下一条脚本响应。
         let dispatch = FauxResponseStep::message_factory(|input| async move {
-            let text = serde_json::to_string(&input.context).unwrap_or_default();
+            let text = common::json_text(&input.context).unwrap_or_default();
             if text.contains("child task marker") {
                 faux_assistant_message("child finished", Default::default())
             } else {

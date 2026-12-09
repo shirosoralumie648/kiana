@@ -9,11 +9,11 @@
 //! - `reference_project/cline/sdk/packages/core/src/cron/{runner,store}`：claim token、
 //!   终态只结算一次。
 //!
-//! # 事务原语来自 kiana-durable
+//! # 事务存储
 //!
 //! 跨进程 `flock(LOCK_EX)`、临时文件 + rename、`version` 乐观并发与锁内读改写由
-//! [`kiana_durable::harness::record_store::JsonRecordStore`] 提供（ADR
-//! `docs/adr/durable.md`）。本文件只定义 cron 的 job/execution 记录形状与调度字段，
+//! [`kiana_core::storage::record_store::JsonRecordStore`] 提供。
+//! 本文件只定义 cron 的 job/execution 记录形状与调度字段，
 //! 不再维护第二套锁或事务账本。`MemoryCronStore` 是测试/嵌入参考实现。
 //!
 //! # 进程死亡证明
@@ -24,13 +24,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use kiana_durable::harness::record_store::{JsonRecordStore, JsonRecordStoreError};
+use kiana_core::storage::record_store::{JsonRecordStore, JsonRecordStoreError};
 
 use super::schedule::{CompiledSchedule, ScheduleError, ScheduleSpec};
 use super::time::now_secs;
@@ -94,13 +94,13 @@ pub enum CronStoreError {
         /// 原因。
         message: String,
     },
-    /// `kiana-durable` 的事务存储错误。
+    /// JSON 记录存储错误。
     #[error("durable cron store error: {0}")]
     Durable(#[from] JsonRecordStoreError),
 }
 
 impl CronStoreError {
-    fn io(path: &Path, source: std::io::Error) -> Self {
+    pub(super) fn io(path: &Path, source: std::io::Error) -> Self {
         Self::Io {
             path: path.to_path_buf(),
             source,
@@ -249,20 +249,11 @@ impl CronJob {
         Ok(())
     }
 
-    /// 校验 id、prompt、调度、脚本与 workdir。
+    /// 校验 job 字段、受管脚本和会话引用。
     pub fn validate(&self, managed_script_dir: Option<&Path>) -> Result<(), CronError> {
-        if self.id.trim().is_empty() {
-            return Err(CronError::InvalidJob("id is empty".to_string()));
-        }
-        if self.id.contains('/') || self.id.contains('\\') || self.id.contains("..") {
-            return Err(CronError::InvalidJob(format!(
-                "id {:?} contains a path separator",
-                self.id
-            )));
-        }
-        if self.prompt.trim().is_empty() {
-            return Err(CronError::InvalidJob("prompt is empty".to_string()));
-        }
+        self.validate_identity()?;
+        super::context::validate_context_sources(&self.context_from)
+            .map_err(CronError::InvalidJob)?;
         self.compile()?;
         if let Some(script) = &self.script {
             let Some(directory) = managed_script_dir else {
@@ -281,38 +272,25 @@ impl CronJob {
         }
         Ok(())
     }
+
+    fn validate_identity(&self) -> Result<(), CronError> {
+        if self.id.trim().is_empty() {
+            return Err(CronError::InvalidJob("id is empty".to_string()));
+        }
+        if self.id.contains('/') || self.id.contains('\\') || self.id.contains("..") {
+            return Err(CronError::InvalidJob(format!(
+                "id {:?} contains a path separator",
+                self.id
+            )));
+        }
+        if self.prompt.trim().is_empty() {
+            return Err(CronError::InvalidJob("prompt is empty".to_string()));
+        }
+        Ok(())
+    }
 }
 
-/// 解析受管脚本路径：拒绝绝对路径、`..`、以及 canonicalize 后逃逸的符号链接。
-pub fn resolve_script_path(managed_dir: &Path, script: &str) -> Result<PathBuf, CronError> {
-    let script = script.trim();
-    if script.is_empty() {
-        return Err(CronError::ScriptEscape(script.to_string()));
-    }
-    let candidate = Path::new(script);
-    if candidate.is_absolute()
-        || candidate.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(CronError::ScriptEscape(script.to_string()));
-    }
-    let base = fs::canonicalize(managed_dir).unwrap_or_else(|_| managed_dir.to_path_buf());
-    let joined = base.join(candidate);
-    if let Ok(canonical) = fs::canonicalize(&joined) {
-        if !canonical.starts_with(&base) {
-            return Err(CronError::ScriptEscape(script.to_string()));
-        }
-        return Ok(canonical);
-    }
-    if !joined.starts_with(&base) {
-        return Err(CronError::ScriptEscape(script.to_string()));
-    }
-    Ok(joined)
-}
+pub use super::security_fs::resolve_script_path;
 
 /// execution 状态账本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,9 +517,7 @@ impl CronStore for MemoryCronStore {
 
 /// 文件实现：`<root>/jobs/<id>.json`、`<root>/executions/<id>.json`、`<root>/.lock`。
 ///
-/// 事务原语来自 `kiana_durable::harness::record_store::JsonRecordStore`（ADR
-/// `docs/adr/durable.md`：kiana-durable 是 cron 的唯一事务存储底座）。本类型只做
-/// `CronJob`/`CronExecution` 与通用 JSON 记录之间的字段映射，不再自带锁/临时文件逻辑。
+/// 本类型将 `CronJob`/`CronExecution` 映射为 [`JsonRecordStore`] 的 JSON 记录。
 pub struct FileCronStore {
     root: PathBuf,
     records: JsonRecordStore,
@@ -636,152 +612,4 @@ impl CronStore for FileCronStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "kiana-cron-store-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
-
-    fn job(id: &str) -> CronJob {
-        CronJob::new(id, "do work", ScheduleSpec::duration("1h"))
-    }
-
-    #[test]
-    fn memory_store_cas_advances_version_and_rejects_stale_writes() {
-        let store = MemoryCronStore::new();
-        let mut job = job("a");
-        store.save_job(&job).expect("save");
-        assert_eq!(store.get_job("a").expect("get").expect("some").version, 0);
-
-        job.next_run_at = Some(100);
-        assert!(store.compare_and_swap_job(0, &job).expect("cas"));
-        let stored = store.get_job("a").expect("get").expect("some");
-        assert_eq!(stored.version, 1);
-        assert_eq!(stored.next_run_at, Some(100));
-
-        job.next_run_at = Some(200);
-        assert!(!store.compare_and_swap_job(0, &job).expect("stale"));
-        assert_eq!(
-            store.get_job("a").expect("get").expect("some").next_run_at,
-            Some(100)
-        );
-    }
-
-    #[test]
-    fn file_store_persists_across_instances_and_cas() {
-        let dir = temp_dir("persist");
-        let store = FileCronStore::new(&dir).expect("store");
-        let job = job("daily");
-        store.save_job(&job).expect("save");
-        assert_eq!(store.list_jobs().expect("list").len(), 1);
-
-        drop(store);
-        let reopened = FileCronStore::new(&dir).expect("reopen");
-        let mut stored = reopened.get_job("daily").expect("get").expect("some");
-        assert_eq!(stored.prompt, "do work");
-        stored.next_run_at = Some(42);
-        assert!(reopened.compare_and_swap_job(0, &stored).expect("cas"));
-        assert!(!reopened.compare_and_swap_job(0, &stored).expect("stale"));
-        let stored = reopened.get_job("daily").expect("get").expect("some");
-        assert_eq!(stored.version, 1);
-        assert_eq!(stored.next_run_at, Some(42));
-    }
-
-    #[test]
-    fn file_store_rejects_path_like_ids() {
-        let dir = temp_dir("safe-id");
-        let store = FileCronStore::new(&dir).expect("store");
-        let mut job = job("safe");
-        job.id = "../escape".to_string();
-        assert!(store.save_job(&job).is_err());
-        assert!(store.get_job("../escape").is_err());
-        let mut execution =
-            CronExecution::claimed("../run", &job, 1, ProcessFingerprint::current(), 1);
-        assert!(store.save_execution(&execution).is_err());
-        execution.id = "run".to_string();
-        assert!(store.save_execution(&execution).is_ok());
-        assert!(store.get_execution("../run").is_err());
-        assert!(store.claim_delivery("../run", "t", 1).is_err());
-    }
-
-    #[test]
-    fn file_store_delivery_is_claimed_at_most_once() {
-        let dir = temp_dir("delivery");
-        let store = FileCronStore::new(&dir).expect("store");
-        let job = job("a");
-        store.save_job(&job).expect("save");
-        let execution =
-            CronExecution::claimed("run-1", &job, 10, ProcessFingerprint::current(), 100);
-        store.save_execution(&execution).expect("save exec");
-        let first = store
-            .claim_delivery("run-1", "token", 101)
-            .expect("claim")
-            .expect("first");
-        assert_eq!(first.claim_token, "token");
-        assert!(
-            store
-                .claim_delivery("run-1", "other", 102)
-                .expect("second")
-                .is_none()
-        );
-        assert!(
-            store
-                .claim_delivery("missing", "x", 103)
-                .expect("missing")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn process_fingerprint_detects_pid_reuse_via_start_time() {
-        let current = ProcessFingerprint::current();
-        assert!(current.is_alive());
-        if current.start_time.is_some() {
-            let reused = ProcessFingerprint {
-                pid: current.pid,
-                start_time: current.start_time.map(|value| value + 1),
-            };
-            assert!(!reused.is_alive(), "different start time must be dead");
-        }
-        assert!(!ProcessFingerprint::for_pid(999_999_999).is_alive());
-    }
-
-    #[test]
-    fn script_paths_cannot_escape_managed_directory() {
-        let dir = temp_dir("scripts");
-        fs::create_dir_all(dir.join("nested")).expect("nested");
-        fs::write(dir.join("run.sh"), "#!/bin/sh\n").expect("write");
-        let resolved = resolve_script_path(&dir, "run.sh").expect("valid");
-        assert!(resolved.starts_with(fs::canonicalize(&dir).expect("canonical")));
-        assert_eq!(
-            resolve_script_path(&dir, "nested/missing.sh").expect("lexical"),
-            dir.join("nested/missing.sh")
-        );
-        assert!(resolve_script_path(&dir, "../escape.sh").is_err());
-        assert!(resolve_script_path(&dir, "/etc/passwd").is_err());
-    }
-
-    #[test]
-    fn job_validation_rejects_bad_ids_and_relative_workdirs() {
-        let mut job = job("a/b");
-        assert!(job.validate(None).is_err());
-        job.id = "a".to_string();
-        job.prompt = "  ".to_string();
-        assert!(job.validate(None).is_err());
-        job.prompt = "work".to_string();
-        job.workdir = Some("relative".to_string());
-        assert!(job.validate(None).is_err());
-        job.workdir = Some("/abs".to_string());
-        assert!(job.validate(None).is_ok());
-    }
-}
+mod tests;

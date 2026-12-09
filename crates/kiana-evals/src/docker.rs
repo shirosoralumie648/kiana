@@ -13,10 +13,10 @@
 //! - 文件系统错误按 Node 的 `SystemError` 文本报错（`{CODE}: {strerror}, {syscall} '<path>'`）；
 //! - 所有错误文本是当前稳定契约（改动需同步测试；见各函数文档）。
 //!
-//! 构建镜像时使用 TypeScript monorepo 根（`KIANA_EVAL_TYPESCRIPT_REPOSITORY`；未设置时取
+//! 旧文档 A/B 构建镜像时使用 TypeScript monorepo 根（`KIANA_EVAL_TYPESCRIPT_REPOSITORY`；未设置时取
 //! `package_root()/../../kiana`）作为 build context。构建上下文不是 [`repository_root`]
 //! （本移植里它是 Rust 工作区根），而是 TS 仓库根。Cargo 工作区没有 Dockerfile 所需的 npm
-//! lockfile 与 eval runtime，不能作为 context。启动 Docker 前会验证必需输入，并给出可操作错误。
+//! lockfile 与 eval runtime。Rust 工作区评测由 [`run_rust_cli`] 运行。
 //!
 //! # 在流水线中的位置
 //! `cli::run_with` 的主要调用顺序如下，任何一步返回错误都会让整个评测提前终止：
@@ -26,8 +26,8 @@
 //!    `runs_per_variant` 组装成 [`DockerContext`]；
 //! 4. 对每个变体调用 [`discover_cases`]，由 `cli` 读取并解析 `discovered-tests.json`；
 //! 5. 对任务计划里的每个 arm 调用 [`run_task`]，报告文件由 `report` 模块读取。
-//! 此外 `cli` 还复用本模块的 `js_resolve`/`js_relative`/`path_text` 处理路径，并用
-//! `create_dir_all_mode` 创建 `.eval/<runId>` 目录。
+//!
+//! `cli` 还复用 `js_resolve`、`js_relative`、`path_text` 和 `create_dir_all_mode`。
 //!
 //! 本模块写入的产物路径（`artifact_directory` 是 `.eval/<runId>` 的绝对路径）：
 //! `discovery/<variant>/discovered-tests.json` 与 `tasks/<64 位十六进制任务身份>/vitest.json`。
@@ -68,6 +68,10 @@ use sha2::{Digest as _, Sha256};
 use kiana_ai::auth::oauth::js_trim;
 
 use crate::plan::{DOCUMENTATION_VARIANTS, DocumentationVariant, EvalTask};
+
+mod credential;
+mod rust_runner;
+pub use rust_runner::run_rust_cli;
 
 /// `packageRoot`：TS `resolve(dirname(fileURLToPath(import.meta.url)), "..")`。
 ///
@@ -643,8 +647,7 @@ fn eval_auth_path(coding_agent_dir: Option<&str>, home: Option<&OsStr>) -> Optio
 /// 4. 顶层不是对象，或没有 `provider` 这个键 →
 ///    `Eval authentication file has no credential for provider <id>.`
 ///
-/// 只要求 provider 键存在，不校验凭据值本身。返回的路径随后被放进
-/// [`DockerContext::auth_path`]，以只读 bind mount 挂到容器内。
+/// 校验只要求 provider 键存在。执行时从该路径提取单一 API key，凭据文件留在宿主侧。
 pub fn require_eval_auth_file(provider: &str) -> Result<PathBuf, DockerError> {
     let coding_agent_dir = std::env::var_os("KIANA_CODING_AGENT_DIR")
         .map(|value| value.to_string_lossy().into_owned());
@@ -674,24 +677,8 @@ pub(crate) fn require_eval_auth_file_with(
             "Eval authentication file does not exist: {display_path}"
         )));
     }
-    // TS 把 `readFileSync` 与 `JSON.parse` 放在同一个 `try` 里：任何读取失败同样是
-    // `Eval authentication file is invalid`。解析必须用 V8 语义（孤立代理项转义、数值溢出），
-    // 因此走 `kiana_json::parse` 而不是 `serde_json`。
-    let bytes = std::fs::read(&path).map_err(|error| DockerError::InvalidAuthFile {
-        path: display_path.clone(),
-        source: AuthFileCause::Io(error),
-    })?;
-    let text = String::from_utf8_lossy(&bytes);
-    let credentials: serde_json::Value =
-        kiana_json::parse(&text).map_err(|source| DockerError::InvalidAuthFile {
-            path: display_path.clone(),
-            source: AuthFileCause::Json(source),
-        })?;
-    let has_provider = match &credentials {
-        serde_json::Value::Object(map) => map.contains_key(provider),
-        _ => false,
-    };
-    if !has_provider {
+    let credentials = credential::read_auth(&path)?;
+    if credentials.get(provider).is_none() {
         return Err(DockerError::message(format!(
             "Eval authentication file has no credential for provider {provider}."
         )));
@@ -703,11 +690,7 @@ pub(crate) fn require_eval_auth_file_with(
 ///
 /// TS: `docker.ts#dockerArgs`（内部函数）
 ///
-/// 参数顺序是冻结契约（本文件的 `docker_args_match_the_spec_vector` 测试逐项比对，
-/// spec §2.5.3 也固定了该顺序）：`run --rm --read-only`、两个 tmpfs、产物 bind mount、
-/// 一组 `--env`、凭据只读 bind mount，最后是镜像名与 entrypoint 参数。`--mount` 必须用
-/// `source=`/`target=` 长拼写，不能用 `src=`/`dst=`。`--read-only` 使容器根文件系统只读，
-/// 可写位置只有两个 tmpfs 与 bind mount 进来的 `/artifacts`。
+/// 保留产物、环境变量及运行参数顺序，另挂载本地受信的、无凭据的 bootstrap。
 ///
 /// 副作用：先执行 `mkdirSync(outputDirectory, {recursive: true, mode: 0o700})`；失败时以
 /// Node 的 `SystemError` 文本返回（如 `EACCES`、`ENOTDIR`），并且不会启动 docker。该目录被
@@ -719,13 +702,13 @@ fn docker_args(
     output_directory: &Path,
     entrypoint_args: &[String],
 ) -> Result<Vec<String>, DockerError> {
-    // TS: `mkdirSync(outputDirectory, { recursive: true, mode: 0o700 })`（同步语义）。
     create_dir_all_mode_sync(output_directory, 0o700)?;
     let output_text = path_text(output_directory);
     let mut args: Vec<String> = vec![
         "run".to_string(),
         "--rm".to_string(),
         "--read-only".to_string(),
+        "--security-opt=no-new-privileges".to_string(),
         "--tmpfs".to_string(),
         "/tmp:rw,exec,mode=1777".to_string(),
         "--tmpfs".to_string(),
@@ -733,12 +716,17 @@ fn docker_args(
         "--mount".to_string(),
         format!("type=bind,source={output_text},target=/artifacts"),
     ];
+    if entrypoint_args
+        .first()
+        .is_none_or(|arg| arg != "--discover")
+    {
+        args.push("--interactive".to_string());
+    }
     push_environment(&mut args, "KIANA_EVAL_ARTIFACT_DIR", "/artifacts");
-    // TS 把 number 直接插进模板字符串；用 JS 的数字格式化保持文本一致（测试里 2.0 → "2"）。
     push_environment(
         &mut args,
         "KIANA_EVAL_RUNS_PER_VARIANT",
-        &crate::report::js_number::format_js_number(context.runs_per_variant),
+        &crate::report::js_number::format_json_number(context.runs_per_variant),
     );
     push_environment(&mut args, "KIANA_EVAL_SANDBOX_UID", "65532");
     push_environment(&mut args, "KIANA_EVAL_SANDBOX_GID", "65532");
@@ -746,18 +734,12 @@ fn docker_args(
     push_environment(&mut args, "KIANA_MODEL", &context.model);
     #[cfg(unix)]
     {
-        // Node 只在 `process.getuid`/`getgid` 存在时才传这两个 env；unix 上它们恒存在。
-        // 容器内 entrypoint 用它们把 /artifacts 的属主改回宿主用户。
         // SAFETY: `getuid`/`getgid` 没有前置条件，也不会失败（POSIX 保证）。
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         push_environment(&mut args, "KIANA_EVAL_ARTIFACT_UID", &uid.to_string());
         push_environment(&mut args, "KIANA_EVAL_ARTIFACT_GID", &gid.to_string());
     }
-    args.push("--mount".to_string());
-    args.push(format!(
-        "type=bind,source={},target=/run/kiana-eval-secrets/auth.json,readonly",
-        path_text(&context.auth_path)
-    ));
+    credential::add_legacy_bootstrap_mounts(&mut args);
     args.push(context.images.get(variant).name.clone());
     args.extend(entrypoint_args.iter().cloned());
     Ok(args)
@@ -868,7 +850,7 @@ pub struct DockerContext {
     pub images: BuiltImages,
     /// 本次运行的 `.eval/<runId>` 产物目录（绝对路径）。
     pub artifact_directory: PathBuf,
-    /// `auth.json` 的绝对路径。
+    /// 仅在宿主侧读取的 `auth.json` 路径。
     pub auth_path: PathBuf,
     /// provider id。
     pub provider: String,
@@ -945,7 +927,7 @@ pub fn discover_cases(
 /// TS: `docker.ts#taskDirectoryName`（内部函数）
 fn task_directory_name(task: &EvalTask) -> String {
     // 元组序列化成 JSON 数组，顺序与 TS 的字面量数组一致。
-    let identity = serde_json::to_string(&(
+    let identity = crate::stringify(&(
         task.eval_set.as_str(),
         task.case_id.as_str(),
         task.variant.as_str(),
@@ -998,7 +980,8 @@ pub fn run_task(context: &DockerContext, task: &EvalTask) -> Result<Option<PathB
         exact_test_name(&test_name),
     ];
     let args = docker_args(context, task.variant, &output_directory, &entrypoint_args)?;
-    execute("docker", &args, false)?;
+    let key = credential::selected_api_key(&context.auth_path, &context.provider)?;
+    credential::execute_with_key(&args, key, false)?;
     let report_path = output_directory.join("vitest.json");
     // `existsSync`：任何文件系统条目都算存在（含目录）。
     Ok(report_path.exists().then_some(report_path))
@@ -1261,6 +1244,7 @@ mod tests {
             "run".into(),
             "--rm".into(),
             "--read-only".into(),
+            "--security-opt=no-new-privileges".into(),
             "--tmpfs".into(),
             "/tmp:rw,exec,mode=1777".into(),
             "--tmpfs".into(),
@@ -1289,8 +1273,7 @@ mod tests {
             expected.push("--env".into());
             expected.push(format!("KIANA_EVAL_ARTIFACT_GID={gid}"));
         }
-        expected.push("--mount".into());
-        expected.push("type=bind,source=/tmp/host-auth/auth.json,target=/run/kiana-eval-secrets/auth.json,readonly".into());
+        credential::add_legacy_bootstrap_mounts(&mut expected);
         expected.push("kiana-evals-abc-without-docs:local".into());
         expected.push("--discover".into());
         expected.push("--project".into());
@@ -1490,26 +1473,25 @@ mod tests {
     }
 
     #[test]
-    fn require_eval_auth_file_reads_kiana_coding_agent_dir_from_the_environment() {
-        use std::sync::Mutex;
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    fn auth_file_respects_the_agent_directory_environment() {
+        const EXPECTED: &str = "KIANA_TEST_EVAL_AUTH_PATH";
+        if let Some(path) = std::env::var_os(EXPECTED) {
+            let path = PathBuf::from(path);
+            assert_eq!(require_eval_auth_file("fixture").unwrap(), path);
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let path = write_auth(directory.path(), r#"{"fixture": 1}"#);
-        let previous = std::env::var_os("KIANA_CODING_AGENT_DIR");
-        // SAFETY: 测试用互斥量串行化该进程内唯一的环境变量写入；写入后立即恢复。
-        unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", directory.path()) };
-        let resolved = require_eval_auth_file("fixture");
-        match previous {
-            // SAFETY: 同上，仍在互斥量保护内。
-            Some(value) => unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", value) },
-            // SAFETY: 同上。
-            None => unsafe { std::env::remove_var("KIANA_CODING_AGENT_DIR") },
-        }
-        assert_eq!(resolved.unwrap(), path);
+        let test = "docker::tests::auth_file_respects_the_agent_directory_environment";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(EXPECTED, path)
+            .env("KIANA_CODING_AGENT_DIR", directory.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
-    /// Node 的 `SystemError.message`：`{CODE}: {strerror}, {syscall} '<path>'`。
     #[cfg(unix)]
     #[test]
     fn node_system_error_formats_like_a_node_system_error() {
@@ -1518,7 +1500,6 @@ mod tests {
             node_system_error("open", Some(Path::new("/tmp/x")), &error),
             "ENOENT: no such file or directory, open '/tmp/x'"
         );
-        // 写错误（libuv 的 write 没有 path）。
         assert_eq!(
             node_system_error("write", None, &error),
             "ENOENT: no such file or directory, write"

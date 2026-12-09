@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use kiana_memory::extract::LeaseRecord;
+use kiana_memory::extract::{DAY_MS, LeaseRecord, SessionProgress};
 use kiana_memory::{
     ClaimOutcome, ConsolidationOperation, ConsolidationPlan, ExtractionDraft, ExtractionHooks,
     ExtractionJob, ExtractionStateStore, ExtractionStatus, FileExtractionStore, MemoryConfig,
     MemoryEntryDraft, MemoryError, MemoryScope, MemoryService, MemoryStore, MemoryType, NoHooks,
     Phase1Extractor, Phase2Consolidator, RawMemory, ScopePaths, SessionCandidate, SessionSource,
-    SessionTranscript, StateCommit, TranscriptMessage,
+    SessionTranscript, SkipReason, StateCommit, TranscriptMessage,
 };
 
 struct StaticSource {
@@ -122,6 +122,46 @@ impl Phase1Extractor for FailingExtractor {
         Err(MemoryError::Provider(
             "model unavailable for sk-ant-abcdefghijklmnopqrstuvwxyz".into(),
         ))
+    }
+}
+
+struct SessionSpecificExtractor;
+
+#[async_trait]
+impl Phase1Extractor for SessionSpecificExtractor {
+    async fn extract(
+        &self,
+        transcript: &SessionTranscript,
+    ) -> kiana_memory::MemoryResult<ExtractionDraft> {
+        let id = &transcript.session_id;
+        Ok(ExtractionDraft {
+            memories: vec![RawMemory {
+                name: id.clone(),
+                description: "A test memory".into(),
+                mtype: if id == "bad" {
+                    MemoryType::Project
+                } else {
+                    MemoryType::User
+                },
+                body: "A note without project-memory markers".into(),
+                derived_from: Vec::new(),
+                source_key: Some(format!("{id}:0-1")),
+            }],
+            synopsis: id.clone(),
+        })
+    }
+}
+
+struct DraftConsolidator;
+
+#[async_trait]
+impl Phase2Consolidator for DraftConsolidator {
+    async fn consolidate(
+        &self,
+        _existing: &[kiana_memory::ManifestEntry],
+        draft: &ExtractionDraft,
+    ) -> kiana_memory::MemoryResult<ConsolidationPlan> {
+        Ok(plan_from_draft(draft))
     }
 }
 
@@ -256,10 +296,14 @@ async fn two_phase_extraction_redacts_everything_and_advances_watermark() {
     assert_eq!(outcome.sessions_processed, 1);
     assert_eq!(outcome.entries_written, 1);
     assert_eq!(outcome.watermark_ms, 500_000);
+    assert!(outcome.errors.iter().any(|message| {
+        message.contains("Automatically redacted") && message.contains("kiana memory audit")
+    }));
 
     let state = state_store(&fixture).load().unwrap();
     assert_eq!(state.watermark_ms, 500_000);
     assert!(state.lease.is_none());
+    assert!(state.last_error.is_none());
     assert_eq!(state.daily.runs, 1);
     assert!(state.daily.bytes > 0);
 
@@ -275,9 +319,9 @@ async fn two_phase_extraction_redacts_everything_and_advances_watermark() {
 }
 
 #[tokio::test]
-async fn auto_extract_is_disabled_by_default() {
+async fn auto_extract_can_be_disabled() {
     let fixture = fixture(false);
-    assert!(!MemoryConfig::default().auto_extract);
+    assert!(MemoryConfig::default().auto_extraction_enabled());
     let source = StaticSource {
         sessions: vec![session("s1", 500_000, false)],
     };
@@ -298,6 +342,7 @@ async fn auto_extract_is_disabled_by_default() {
     );
     let outcome = job.run_at(1_000_000).await.unwrap();
     assert_eq!(outcome.status, ExtractionStatus::SkippedDisabled);
+    assert!(outcome.errors[0].contains("memory.autoExtract"));
     assert!(fixture.service.store().list_entries().unwrap().is_empty());
 }
 
@@ -416,6 +461,11 @@ async fn crashed_consolidation_is_retried_after_stale_lease_without_duplicates()
 
     // 过期后允许接管，attempt 递增。
     let store = state_store(&fixture);
+    let busy = job.run_at(1_000_001).await.unwrap();
+    assert_eq!(busy.status, ExtractionStatus::SkippedLeaseBusy);
+    assert!(busy.errors[0].contains("expires in about 1 second"));
+    assert!(busy.errors[0].contains("Retry after the lock expires"));
+    assert!(!busy.errors[0].contains(&job.owner));
     match store
         .claim_at(1_000_000 + 10_000, "recover", 1_000)
         .unwrap()
@@ -476,13 +526,174 @@ async fn provider_failure_releases_lease_and_keeps_watermark() {
     assert_eq!(outcome.watermark_ms, 0);
     let state = state_store(&fixture).load().unwrap();
     assert!(state.lease.is_none());
-    assert_eq!(state.consecutive_failures, 1);
+    assert_eq!(state.consecutive_failures, 0);
+    assert_eq!(
+        state.session_progress["s1"],
+        SessionProgress::Failed {
+            modified_ms: 500_000,
+            day: 0,
+            attempts: 1,
+            previous_success_ms: None,
+        }
+    );
     assert!(state.last_error.is_some());
     let text = walk_text(&fixture.paths.root);
     assert!(
         !text.contains("sk-ant-abcdefghijklmnopqrstuvwxyz"),
         "provider error leaked a secret into state/audit: {text}"
     );
+}
+
+#[tokio::test]
+async fn failed_session_does_not_block_later_sessions_and_has_its_own_retry_limit() {
+    let mut fixture = fixture(true);
+    fixture.config.extraction.max_consecutive_failures = 2;
+    let source = StaticSource {
+        sessions: vec![session("bad", 100, false), session("good", 200, false)],
+    };
+    let new_job = || {
+        ExtractionJob::new(
+            &fixture.service,
+            Arc::new(state_store(&fixture)),
+            &source,
+            &SessionSpecificExtractor,
+            &DraftConsolidator,
+            &fixture.config,
+        )
+    };
+
+    let first = new_job().run_at(1_000).await.unwrap();
+    assert_eq!(first.status, ExtractionStatus::Extracted);
+    assert_eq!(first.sessions_processed, 1);
+    assert_eq!(first.entries_written, 1);
+    assert_eq!(first.watermark_ms, 200);
+    assert_eq!(first.errors.len(), 1);
+    assert!(first.errors[0].contains("apply bad:"));
+
+    let second = new_job().run_at(2_000).await.unwrap();
+    assert_eq!(second.status, ExtractionStatus::Failed);
+    assert_eq!(second.sessions_processed, 0);
+    assert!(second.errors[0].contains("apply bad:"));
+    assert_eq!(
+        fixture.service.store().read_summary().unwrap().as_deref(),
+        Some("good")
+    );
+    let state = state_store(&fixture).load().unwrap();
+    assert_eq!(state.daily.runs, 1);
+    assert_eq!(state.consecutive_failures, 0);
+
+    let third = new_job().run_at(3_000).await.unwrap();
+    assert_eq!(third.status, ExtractionStatus::NoSessions);
+    assert!(third.skipped.iter().any(|skipped| {
+        skipped.session_id == "bad" && skipped.reason == SkipReason::RetryExhausted
+    }));
+    assert_eq!(
+        new_job().run_at(DAY_MS + 1).await.unwrap().status,
+        ExtractionStatus::Failed
+    );
+    assert!(matches!(
+        state_store(&fixture).load().unwrap().session_progress["bad"],
+        SessionProgress::Failed {
+            day: 1,
+            attempts: 1,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn previously_active_session_remains_eligible_behind_the_reported_watermark() {
+    let fixture = fixture(true);
+    let source = StaticSource {
+        sessions: vec![session("active", 100, false), session("later", 200, false)],
+    };
+    let extractor = FixedExtractor {
+        draft: ExtractionDraft::default(),
+    };
+    let consolidator = FixedConsolidator {
+        plan: ConsolidationPlan::default(),
+    };
+    let new_job = || {
+        ExtractionJob::new(
+            &fixture.service,
+            Arc::new(state_store(&fixture)),
+            &source,
+            &extractor,
+            &consolidator,
+            &fixture.config,
+        )
+    };
+    let mut active_job = new_job();
+    active_job.current_session_id = Some("active".into());
+    let first = active_job.run_at(1_000).await.unwrap();
+    assert_eq!(first.sessions_processed, 1);
+    assert_eq!(first.watermark_ms, 200);
+
+    let retry = new_job().run_at(2_000).await.unwrap();
+    assert_eq!(retry.sessions_processed, 1);
+    assert_eq!(retry.watermark_ms, 200);
+    assert_eq!(
+        state_store(&fixture).load().unwrap().session_progress["active"],
+        SessionProgress::Processed { modified_ms: 100 }
+    );
+    assert_eq!(
+        new_job().run_at(3_000).await.unwrap().status,
+        ExtractionStatus::NoSessions
+    );
+}
+
+#[tokio::test]
+async fn v1_state_migrates_without_replaying_legacy_sessions_or_advancing_the_cutoff() {
+    let fixture = fixture(true);
+    let store = state_store(&fixture);
+    fs::create_dir_all(store.state_path().parent().unwrap()).unwrap();
+    fs::write(
+        store.state_path(),
+        r#"{
+        "version": 1, "revision": 8, "watermark_ms": 200, "watermark_session": "b",
+        "daily": {"day": 0, "runs": 1, "bytes": 12}, "lease": null,
+        "consecutive_failures": 3, "last_error": "previous session error", "processed_sessions": 1
+    }"#,
+    )
+    .unwrap();
+    let source = StaticSource {
+        sessions: vec![
+            session("b", 200, false),
+            session("c", 200, false),
+            session("d", 300, false),
+        ],
+    };
+    let extractor = FixedExtractor {
+        draft: ExtractionDraft::default(),
+    };
+    let consolidator = FixedConsolidator {
+        plan: ConsolidationPlan::default(),
+    };
+    let mut job = ExtractionJob::new(
+        &fixture.service,
+        Arc::new(store.clone()),
+        &source,
+        &extractor,
+        &consolidator,
+        &fixture.config,
+    );
+    job.current_session_id = Some("c".into());
+    let first = job.run_at(1_000).await.unwrap();
+    assert_eq!(first.sessions_processed, 1);
+    assert_eq!(first.watermark_ms, 300);
+    assert!(first.skipped.iter().any(|skipped| {
+        skipped.session_id == "b" && skipped.reason == SkipReason::BeforeWatermark
+    }));
+
+    job.current_session_id = None;
+    let second = job.run_at(2_000).await.unwrap();
+    assert_eq!(second.sessions_processed, 1);
+    let state = store.load().unwrap();
+    assert_eq!(state.version, kiana_memory::EXTRACTION_STATE_FORMAT_VERSION);
+    assert_eq!(state.watermark_ms, 300);
+    assert_eq!(state.daily.runs, 3);
+    assert!(!state.session_progress.contains_key("b"));
+    assert!(state.session_progress.contains_key("c"));
 }
 
 #[tokio::test]
@@ -578,6 +789,8 @@ async fn persistent_scan_failures_enter_retry_backoff() {
     );
     let outcome = job.run_at(1_000_000).await.unwrap();
     assert_eq!(outcome.status, ExtractionStatus::SkippedRetry);
+    assert!(outcome.errors[0].contains("3 failed attempts"));
+    assert!(outcome.errors[0].contains("after midnight UTC"));
 }
 
 /// claim 成功但随后 load 失败时，lease 必须被释放，而不是泄漏到 TTL。

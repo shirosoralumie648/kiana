@@ -1057,7 +1057,7 @@ async fn should_recognize_github_urls_without_git_prefix() {
         .expect("install");
     let clone = env.first_call("git").expect("git clone");
     assert_eq!(clone.args[0], "clone");
-    assert_eq!(clone.args[1], source);
+    assert_eq!(clone.args[2], source);
     assert!(
         events
             .lock()
@@ -1107,6 +1107,7 @@ async fn should_use_npm_command_argv_for_npm_installs() {
             "--prefix".to_string(),
             npm_root,
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
 }
@@ -1178,6 +1179,7 @@ async fn should_pass_the_real_path_as_prefix_when_the_agent_dir_is_a_symlink() {
             "--prefix".to_string(),
             real_npm_root.clone(),
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(
@@ -1220,6 +1222,7 @@ async fn should_use_bun_cwd_for_npm_package_installs() {
             "--cwd".to_string(),
             npm_root,
             "--omit=peer".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
 }
@@ -1245,6 +1248,7 @@ async fn should_install_git_package_dependencies_without_auto_installing_peers()
             "install".to_string(),
             "--omit=dev".to_string(),
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(call.cwd, target_dir.to_string_lossy());
@@ -1308,13 +1312,15 @@ async fn should_reconcile_an_existing_git_checkout_to_a_pinned_ref_during_instal
     let command_lines: Vec<Vec<String>> = git_calls.iter().map(|call| call.args.clone()).collect();
     assert!(command_lines.contains(&vec![
         "fetch".to_string(),
+        "--".to_string(),
         "origin".to_string(),
         "v2".to_string()
     ]));
     assert!(command_lines.contains(&vec![
         "reset".to_string(),
         "--hard".to_string(),
-        "FETCH_HEAD^{commit}".to_string()
+        "FETCH_HEAD^{commit}".to_string(),
+        "--".to_string()
     ]));
     assert!(command_lines.contains(&vec!["clean".to_string(), "-fdx".to_string()]));
     let npm_call = env.last_call("npm").expect("npm invocation");
@@ -1324,6 +1330,7 @@ async fn should_reconcile_an_existing_git_checkout_to_a_pinned_ref_during_instal
             "install".to_string(),
             "--omit=dev".to_string(),
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(npm_call.cwd, target_dir.to_string_lossy());
@@ -1352,13 +1359,15 @@ async fn should_reconcile_an_existing_git_checkout_to_its_update_target_when_ins
         "fetch".to_string(),
         "--prune".to_string(),
         "--no-tags".to_string(),
+        "--".to_string(),
         "origin".to_string(),
         "+refs/heads/main:refs/remotes/origin/main".to_string()
     ]));
     assert!(command_lines.contains(&vec![
         "reset".to_string(),
         "--hard".to_string(),
-        "@{upstream}^{commit}".to_string()
+        "@{upstream}^{commit}".to_string(),
+        "--".to_string()
     ]));
     assert!(command_lines.contains(&vec!["clean".to_string(), "-fdx".to_string()]));
 }
@@ -1387,7 +1396,7 @@ async fn should_detect_pnpm_through_a_corepack_wrapper_without_a_separator() {
             "--prod".to_string(),
             "--config.auto-install-peers=false".to_string(),
             "--config.strict-peer-dependencies=false".to_string(),
-            "--config.strict-dep-builds=false".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(call.cwd, target_dir.to_string_lossy());
@@ -1413,6 +1422,7 @@ async fn should_disable_peer_installation_for_git_package_dependencies_with_bun(
             "install".to_string(),
             "--omit=dev".to_string(),
             "--omit=peer".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
 }
@@ -1446,6 +1456,7 @@ async fn should_update_git_package_dependencies_without_auto_installing_peers() 
             "install".to_string(),
             "--omit=dev".to_string(),
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(npm_call.cwd, target_dir.to_string_lossy());
@@ -1478,6 +1489,7 @@ async fn should_repair_missing_git_package_dependencies_when_the_checkout_is_alr
             "install".to_string(),
             "--omit=dev".to_string(),
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(npm_call.cwd, target_dir.to_string_lossy());
@@ -1517,6 +1529,7 @@ async fn should_repair_deleted_git_package_dependencies_when_cleaning_fails() {
             "install".to_string(),
             "--omit=dev".to_string(),
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
 }
@@ -1557,7 +1570,7 @@ async fn should_disable_peer_installation_through_wrapped_pnpm_when_updating_git
             "--prod".to_string(),
             "--config.auto-install-peers=false".to_string(),
             "--config.strict-peer-dependencies=false".to_string(),
-            "--config.strict-dep-builds=false".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(call.cwd, target_dir.to_string_lossy());
@@ -1680,7 +1693,7 @@ async fn should_install_user_npm_packages_into_the_kiana_managed_npm_root() {
             npm_root,
             "--config.auto-install-peers=false".to_string(),
             "--config.strict-peer-dependencies=false".to_string(),
-            "--config.strict-dep-builds=false".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
 }
@@ -3087,7 +3100,7 @@ async fn should_skip_a_package_source_that_fails_to_install_and_report_it() {
             source: "npm:broken-package".to_string(),
             scope: kiana_core::source_info::SourceScope::Project,
             message: format!(
-                "npm install broken-package --prefix {install_root} --legacy-peer-deps failed with code 1"
+                "npm install broken-package --prefix {install_root} --legacy-peer-deps --ignore-scripts failed with code 1"
             ),
         }]
     );
@@ -3179,6 +3192,7 @@ async fn should_update_npm_range_packages_using_the_configured_spec() {
             "--prefix".to_string(),
             npm_root,
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
 }
@@ -3287,6 +3301,7 @@ async fn should_migrate_legacy_user_npm_installs_into_the_managed_npm_root_durin
             "--prefix".to_string(),
             npm_root,
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(
@@ -3384,6 +3399,7 @@ async fn should_batch_npm_updates_per_scope_and_run_git_updates_while_skipping_p
             "--prefix".to_string(),
             user_root,
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     assert_eq!(
@@ -3395,6 +3411,7 @@ async fn should_batch_npm_updates_per_scope_and_run_git_updates_while_skipping_p
             "--prefix".to_string(),
             project_root,
             "--legacy-peer-deps".to_string(),
+            "--ignore-scripts".to_string(),
         ]
     );
     let clones: Vec<_> = env
@@ -3833,9 +3850,9 @@ async fn should_parse_https_github_urls_correctly() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "https://github.com/user/repo").await;
     assert_eq!(clone.args[0], "clone");
-    assert_eq!(clone.args[1], "https://github.com/user/repo");
+    assert_eq!(clone.args[2], "https://github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
     // 未固定 ref：不会执行 checkout。
     assert!(
         env.calls("git")
@@ -3848,16 +3865,16 @@ async fn should_parse_https_github_urls_correctly() {
 async fn should_parse_https_urls_with_git_prefix() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "git:https://github.com/user/repo").await;
-    assert_eq!(clone.args[1], "https://github.com/user/repo");
+    assert_eq!(clone.args[2], "https://github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
 async fn should_parse_https_urls_with_ref() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "https://github.com/user/repo@v1.2.3").await;
-    assert_eq!(clone.args[1], "https://github.com/user/repo");
+    assert_eq!(clone.args[2], "https://github.com/user/repo");
     let checkout = env
         .calls("git")
         .into_iter()
@@ -3865,7 +3882,11 @@ async fn should_parse_https_urls_with_ref() {
         .expect("git checkout");
     assert_eq!(
         checkout.args,
-        vec!["checkout".to_string(), "v1.2.3".to_string()]
+        vec![
+            "checkout".to_string(),
+            "v1.2.3".to_string(),
+            "--".to_string()
+        ]
     );
 }
 
@@ -3873,9 +3894,9 @@ async fn should_parse_https_urls_with_ref() {
 async fn should_parse_host_path_shorthand_only_with_git_prefix() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "git:github.com/user/repo").await;
-    assert_eq!(clone.args[1], "https://github.com/user/repo");
+    assert_eq!(clone.args[2], "https://github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
@@ -3899,36 +3920,36 @@ async fn should_treat_host_path_shorthand_as_local_without_git_prefix() {
 async fn should_parse_https_urls_with_git_suffix() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "https://github.com/user/repo.git").await;
-    assert_eq!(clone.args[1], "https://github.com/user/repo.git");
+    assert_eq!(clone.args[2], "https://github.com/user/repo.git");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
 async fn should_parse_gitlab_https_urls() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "https://gitlab.com/user/repo").await;
-    assert_eq!(clone.args[1], "https://gitlab.com/user/repo");
+    assert_eq!(clone.args[2], "https://gitlab.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/gitlab.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
 async fn should_parse_bitbucket_https_urls() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "https://bitbucket.org/user/repo").await;
-    assert_eq!(clone.args[1], "https://bitbucket.org/user/repo");
+    assert_eq!(clone.args[2], "https://bitbucket.org/user/repo");
     let target = Path::new(&env.agent_dir).join("git/bitbucket.org/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
 async fn should_parse_codeberg_https_urls() {
     let env = TestEnv::new();
     let clone = install_and_clone(&env, "https://codeberg.org/user/repo").await;
-    assert_eq!(clone.args[1], "https://codeberg.org/user/repo");
+    assert_eq!(clone.args[2], "https://codeberg.org/user/repo");
     let target = Path::new(&env.agent_dir).join("git/codeberg.org/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 /// 变体 URL 列表（同一仓库的不同写法）。
@@ -3952,7 +3973,7 @@ async fn clone_targets_for(env: &TestEnv, packages: Vec<String>) -> Vec<String> 
     env.calls("git")
         .into_iter()
         .filter(|call| call.args.first().map(String::as_str) == Some("clone"))
-        .map(|call| call.args[2].clone())
+        .map(|call| call.args[3].clone())
         .collect()
 }
 
@@ -4018,8 +4039,16 @@ async fn should_handle_https_urls_with_refs_in_resolve() {
         .filter(|call| call.args.first().map(String::as_str) == Some("checkout"))
         .map(|call| call.args)
         .collect();
-    assert!(checkouts.contains(&vec!["checkout".to_string(), "main".to_string()]));
-    assert!(checkouts.contains(&vec!["checkout".to_string(), "feature/branch".to_string()]));
+    assert!(checkouts.contains(&vec![
+        "checkout".to_string(),
+        "main".to_string(),
+        "--".to_string()
+    ]));
+    assert!(checkouts.contains(&vec![
+        "checkout".to_string(),
+        "feature/branch".to_string(),
+        "--".to_string()
+    ]));
 }
 
 // ===========================================================================
@@ -4153,7 +4182,7 @@ async fn should_prefer_the_package_manager_after_a_separator_over_the_outer_exec
             "--prod",
             "--config.auto-install-peers=false",
             "--config.strict-peer-dependencies=false",
-            "--config.strict-dep-builds=false",
+            "--ignore-scripts",
         ]
         .into_iter()
         .map(str::to_string)

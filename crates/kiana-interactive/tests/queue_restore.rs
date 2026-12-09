@@ -4,7 +4,7 @@ use kiana_ai::types::{ImageContent, ImageKind};
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 
 fn mode(runtime: kiana_session::agent_session_runtime::AgentSessionRuntime) -> InteractiveMode {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     InteractiveMode::new(
         runtime,
         InteractiveModeOptions {

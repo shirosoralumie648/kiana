@@ -310,7 +310,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -658,7 +658,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the authorization server URL used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -666,7 +666,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the authorization server URL used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -768,7 +768,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the authorization server URL used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -1118,7 +1118,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the MCP server URL used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     }
   ],

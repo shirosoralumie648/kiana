@@ -21,12 +21,12 @@ use kiana_ai::types::{
     TextKind, ToolReference, TranscriptContext, Usage, UsageCost, UserContent, UserContentBlock,
     UserMessage, UserRole,
 };
-use kiana_compaction::compaction::{CompactionResult, CompactionSettings, estimate_tokens};
 use kiana_ext_api::events::{
     CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
     SessionBeforeCompactResult, SessionEvent,
 };
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+use kiana_session_core::compaction::{CompactionResult, CompactionSettings, estimate_tokens};
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::json;
 
@@ -686,7 +686,7 @@ async fn uses_the_standalone_compaction_request_context() {
             .unwrap()
             .clone()
             .expect("stream options");
-        let text = serde_json::to_string(&context.0.messages).unwrap();
+        let text = common::json_text(&context.0.messages).unwrap();
         assert!(!text.contains(&harness.session.system_prompt()));
         // 第 6 周起默认摘要使用结构化模板：对话正文仍在 <conversation> 块内，
         // 后面跟随固定的 Objective/.../Files 指令。
@@ -771,6 +771,11 @@ async fn auto_compacts_with_a_custom_stream_fn_when_registry_auth_is_absent() {
 /// TS: "notifies extensions when auto-compaction fails"
 #[tokio::test]
 async fn notifies_extensions_when_auto_compaction_fails() {
+    const EXPECTED_ERROR: &str = concat!(
+        "Auto-compaction failed: Your conversation history is unchanged. ",
+        "The request to the summary model failed. Try again or use /model to switch models."
+    );
+
     run(async {
         let failed_events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let events_sink = Arc::clone(&failed_events);
@@ -832,10 +837,7 @@ async fn notifies_extensions_when_auto_compaction_fails() {
                 assert_eq!(reason, CompactionReason::Threshold);
                 assert!(!aborted);
                 assert!(!will_retry);
-                assert_eq!(
-                    error_message.as_deref(),
-                    Some("Auto-compaction failed: summary generator blew up")
-                );
+                assert_eq!(error_message.as_deref(), Some(EXPECTED_ERROR));
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -847,10 +849,7 @@ async fn notifies_extensions_when_auto_compaction_fails() {
         assert_eq!(failed["aborted"], false);
         assert_eq!(failed["willRetry"], false);
         assert_eq!(failed["fromExtension"], false);
-        assert_eq!(
-            failed["errorMessage"],
-            "Auto-compaction failed: summary generator blew up"
-        );
+        assert_eq!(failed["errorMessage"], EXPECTED_ERROR);
         harness.cleanup();
     })
     .await;
@@ -983,7 +982,8 @@ async fn compacts_after_oversized_tool_result(model_override: bool) {
         let harness = create_harness(HarnessOptions {
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "faux-1".to_string(),
-                context_window: Some(2600),
+                // Fit the retained tool result alongside the layered prompt after compaction.
+                context_window: Some(3300),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),
@@ -1050,7 +1050,7 @@ async fn compacts_after_oversized_tool_result(model_override: bool) {
                 async move {
                     order.lock().unwrap().push("provider");
                     *resumed.lock().unwrap() =
-                        serde_json::to_string(&input.context.0.messages).unwrap();
+                        common::json_text(&input.context.0.messages).unwrap();
                     faux_assistant_message("finished after compaction", Default::default())
                 }
             }),
@@ -1202,7 +1202,7 @@ async fn includes_steering_queued_during_compaction_in_the_resumed_assistant_req
                 let resumed = Arc::clone(&resumed_clone);
                 async move {
                     *resumed.lock().unwrap() =
-                        serde_json::to_string(&input.context.0.messages).unwrap();
+                        common::json_text(&input.context.0.messages).unwrap();
                     faux_assistant_message("finished after compaction", Default::default())
                 }
             }),

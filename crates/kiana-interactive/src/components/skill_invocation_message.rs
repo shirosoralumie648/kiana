@@ -56,25 +56,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_session::agent_session::ParsedSkillBlock;
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::components::box_component::BoxComponent;
 use kiana_tui::components::markdown::{DefaultTextStyle, Markdown, MarkdownTheme, StyleFn};
 use kiana_tui::components::mouse_region::MouseRegion;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::{
     Component, Container, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType,
 };
 
 /// 主题前景色；主题未初始化时 panic（与 TS 行为一致）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 /// 主题背景色；主题未初始化时 panic（与 TS 行为一致）。
 fn bg(color: ThemeBg, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -179,7 +179,7 @@ impl SkillInvocationMessageComponent {
                     ThemeColor::Dim,
                     &format!(
                         " ({} to expand)",
-                        kiana_ui_kit::key_text("app.tools.expand")
+                        kiana_tui::ui_kit::key_text("app.tools.expand")
                     ),
                 ),
             );

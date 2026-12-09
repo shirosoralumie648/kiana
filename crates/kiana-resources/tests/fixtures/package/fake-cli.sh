@@ -16,6 +16,9 @@ program="$(basename "$0")"
 
 if [ -n "${KIANA_FAKE_LOG:-}" ]; then
 	block="CMD $program"$'\n'"CWD $PWD"$'\n'
+	if [ "$program" = "git" ]; then
+		block+="GIT_TERMINAL_PROMPT ${GIT_TERMINAL_PROMPT:-}"$'\n'
+	fi
 	for argument in "$@"; do
 		block+="ARG $argument"$'\n'
 	done
@@ -108,6 +111,9 @@ corepack)
 	exit 0
 	;;
 git)
+	while [ "${1:-}" = "-c" ] && [ "$#" -ge 2 ]; do
+		shift 2
+	done
 	if matches_fail "$@"; then
 		fail "simulated git failure"
 	fi
@@ -115,6 +121,7 @@ git)
 	shift || true
 	case "$command" in
 	clone)
+		[ "${1:-}" != "--" ] || shift
 		target="${2:-}"
 		if [ -n "${KIANA_FAKE_GIT_CLONE_FAIL:-}" ]; then
 			fail "simulated git clone failure"

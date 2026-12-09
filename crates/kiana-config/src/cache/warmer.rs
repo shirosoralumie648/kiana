@@ -31,8 +31,7 @@
 //!
 //! provider 的 prompt cache 有 TTL：缓存条目过期后，下一次真实请求要为整段 prompt 重新
 //! 付「写缓存」或「未缓存输入」的价格。`CacheWarmer` 在 TTL 快到期时，用同一份请求、
-//! 把输出上限压到 1 个 token 重放一次，让 provider 侧的缓存条目续期；代价是一次
-//! cache read 加 1 个 output token，收益是后续真实请求继续按 cache read 计价。
+//! 请求最少输出，让 provider 侧的缓存条目续期。成本估算包含缓存读取和 512 个输出 token。
 //! 只有「估计能省下的钱 - 这次刷新的钱」达到 $0.05
 //! （[`CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS`]）才真的发请求，否则停在 `stop`；
 //! 扩展可以通过 [`CacheWarmingDecideFn`] 覆盖这个结论。
@@ -46,9 +45,8 @@
 //! 3. `refresh_run` 先做两组校验（run 仍是当前、mode 允许、`is_current()` 仍为真；
 //!    以及定时器没有迟到超过 `refresh_deadline_at`），再 `evaluate` 算经济性，把决策
 //!    事件交给扩展回调，只有结论是 warm 才真正重放。
-//! 4. 重放成功（`stop_reason` 既不是 `error` 也不是 `aborted`）→
-//!    [`CacheWarmerSession::append_usage`]（kind 为 `"cache_warm"`）→ `on_warmed` →
-//!    再排下一次，形成循环，直到 run 被替换、被取消，或撞上安全窗口。
+//! 4. 只有累计费用和下次预估仍在预算内才发起刷新。流失败、缓存未命中或重写缓存时停止。
+//!    缓存命中时记录 `cache_warm` 用量，再检查是否可以排下一次。
 //!
 //! ## 状态与不变量
 //!
@@ -75,9 +73,7 @@
 //!
 //! ## 边界与失败模式
 //!
-//! - 预热是 best-effort，整个公开 API 没有 `Result`：流返回 `Err`、`stop_reason` 为
-//!   `error`/`aborted`、`append_usage` 失败，都只影响「这次是否记账」，不会中断循环，
-//!   也不会把错误交给调用方。
+//! - 流失败、缓存未命中或花费达到上限时停止后台预热，主请求继续运行。
 //! - 两个安全窗口都从 `ActiveRun.started_at` 起算，不是从最近一次预热起算：
 //!   streaming 阶段 1 小时（[`MAX_WARMING_AGE_MS`]），idle 阶段 30 分钟
 //!   （[`MAX_IDLE_WARMING_AGE_MS`]）。
@@ -105,8 +101,8 @@ use kiana_ai::event_stream::AssistantMessageEventStream;
 use kiana_ai::model_catalog::js_to_fixed;
 use kiana_ai::models::{ModelsSimpleStreamOptions, calculate_cost};
 use kiana_ai::types::{
-    CacheRetention, Context, Model, PromptCacheTier, SimpleStreamOptions, StopReason,
-    StreamOptions, Usage,
+    AssistantMessage, CacheRetention, Context, Model, PromptCacheTier, SimpleStreamOptions,
+    StopReason, StreamOptions, Usage,
 };
 use kiana_ai::utils::provider_env::get_provider_env_value;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager, UsageEntry};
@@ -135,6 +131,8 @@ pub const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS: f64 = 0.05;
 /// `evaluate` 在 idle 阶段用它替代 streaming 阶段的 1.0：agent 空闲时并不保证还会有
 /// 下一次请求，因此把收益按概率打折。
 pub const IDLE_CONTINUATION_PROBABILITY: f64 = 0.15;
+const REPLAY_OUTPUT_PRIOR_TOKENS: u64 = 512;
+const FINAL_MESSAGE_GRACE: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------------------
 // 纯函数
@@ -275,6 +273,39 @@ fn price(model: &Model, tokens: PriceTokens) -> f64 {
         ..Usage::default()
     };
     calculate_cost(model, &mut usage).total
+}
+
+fn fits_budget(spent_cost: f64, decision: &CacheWarmingDecision) -> bool {
+    let projected = spent_cost + decision.warm_cost;
+    decision.miss_cost.is_finite() && projected.is_finite() && projected <= decision.miss_cost
+}
+
+fn refresh_cost(model: &Model, usage: &Usage, estimated_cost: f64) -> f64 {
+    let mut priced_usage = usage.clone();
+    let reported_cost = usage.cost.total;
+    let catalog_cost = calculate_cost(model, &mut priced_usage).total;
+    let measured_cost = reported_cost.max(catalog_cost);
+    if measured_cost.is_finite() && measured_cost > 0.0 {
+        measured_cost
+    } else {
+        estimated_cost
+    }
+}
+
+async fn wait_for_refresh(
+    stream: &AssistantMessageEventStream,
+    controller: &CancellationToken,
+) -> Option<AssistantMessage> {
+    tokio::select! {
+        biased;
+        () = controller.cancelled() => None,
+        result = stream.result() => result.ok(),
+        () = async { while stream.recv().await.is_some() {} } => {
+            // A producer can close the event queue just before publishing its final message.
+            // A stream explicitly ended without a result never resolves result().
+            tokio::time::timeout(FINAL_MESSAGE_GRACE, stream.result()).await.ok()?.ok()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +730,7 @@ pub struct CacheWarmerOptions {
 struct ActiveRun {
     id: u64,
     model: Model,
-    context: Context,
+    context: Arc<Context>,
     options: ModelsSimpleStreamOptions,
     is_current: Arc<dyn Fn() -> bool + Send + Sync>,
     ttl_ms: f64,
@@ -710,6 +741,7 @@ struct ActiveRun {
     phase: CacheWarmingPhase,
     next_warm_at: i64,
     extension_override: bool,
+    spent_cost: f64,
     timer: Option<Box<dyn CacheWarmerTimerHandle>>,
 }
 
@@ -913,12 +945,12 @@ impl CacheWarmer {
         core.clear_run();
         // 1. mode：关闭时不排期。
         if core.mode() == CacheWarmingMode::Off {
-            core.stop("cache warming disabled", None, None);
+            core.stop(None, "cache warming disabled", None, None);
             return;
         }
         // 2. 可重放性：重放要把 max_tokens 改成 1，某些 reasoning 配置下这会改变缓存键。
         if !is_replayable(&request.model, Some(&request.options.base)) {
-            core.stop("request cannot be replayed safely", None, None);
+            core.stop(None, "request cannot be replayed safely", None, None);
             return;
         }
         // 3. TTL：拿不到缓存寿命就无法计算刷新点。区分「请求自己关了缓存」与
@@ -932,12 +964,12 @@ impl CacheWarmer {
             } else {
                 "cache lifetime unavailable"
             };
-            core.stop(reason, None, None);
+            core.stop(None, reason, None, None);
             return;
         };
         // 4. 延迟：TTL 太短（<= 10 秒）时没有安全的刷新点。
         let Some(delay_ms) = get_cache_warming_delay_ms(ttl_ms) else {
-            core.stop("cache lifetime unavailable", None, None);
+            core.stop(None, "cache lifetime unavailable", None, None);
             return;
         };
         // 建立新的 ActiveRun：id 自增，时间参数在此固化，phase 从 streaming 开始；
@@ -950,7 +982,7 @@ impl CacheWarmer {
             inner.run = Some(ActiveRun {
                 id: run_id,
                 model: request.model,
-                context: request.context,
+                context: Arc::new(request.context),
                 options: request.options,
                 is_current,
                 ttl_ms,
@@ -961,6 +993,7 @@ impl CacheWarmer {
                 phase: CacheWarmingPhase::Streaming,
                 next_warm_at: 0,
                 extension_override: false,
+                spent_cost: 0.0,
                 timer: None,
             });
             run_id
@@ -995,7 +1028,7 @@ impl CacheWarmer {
             return;
         };
         if core.mode() == CacheWarmingMode::Streaming {
-            core.stop("agent run settled", None, None);
+            core.stop(Some(run_id), "agent run settled", None, None);
             return;
         }
         {
@@ -1008,7 +1041,12 @@ impl CacheWarmer {
         // 用 idle 窗口复查：下一次预热已排到窗口之外，或当前时间已超窗，都不再继续。
         let deadline = started_at + MAX_IDLE_WARMING_AGE_MS;
         if next_warm_at > deadline || core.timer.now() >= deadline {
-            core.stop("30-minute idle safety limit reached", None, None);
+            core.stop(
+                Some(run_id),
+                "30-minute idle safety limit reached",
+                None,
+                None,
+            );
         }
     }
 
@@ -1020,11 +1058,14 @@ impl CacheWarmer {
     /// TS: `core/cache-warmer.ts#CacheWarmer.onModeChanged`
     pub fn on_mode_changed(&self) {
         let core = &self.core;
-        let phase = lock(&core.inner).run.as_ref().map(|run| run.phase);
-        if let Some(phase) = phase
+        let snapshot = lock(&core.inner)
+            .run
+            .as_ref()
+            .map(|run| (run.id, run.phase));
+        if let Some((run_id, phase)) = snapshot
             && let Some(reason) = core.mode_stop_reason(phase)
         {
-            core.stop(reason, None, None);
+            core.stop(Some(run_id), reason, None, None);
         }
     }
 
@@ -1036,7 +1077,7 @@ impl CacheWarmer {
     ///
     /// TS: `core/cache-warmer.ts#CacheWarmer.cancel`
     pub fn cancel(&self) {
-        self.core.stop("inactive", None, None);
+        self.core.stop(None, "inactive", None, None);
     }
 
     /// 直接触发当前 run 的刷新并等待完成（TS 测试用 `(warmer as any).refresh(run)`）。
@@ -1078,13 +1119,12 @@ impl Core {
         }
     }
 
-    /// 丢弃当前 run：先 `take()` 掉引用，再清定时器、取消 `CancellationToken`。
-    ///
-    /// 顺序是有意的（与 TS 的「先清引用再 abort」一致）：任何并发续体在拿到锁后都会看到
-    /// `run == None` 或不同的 id，从而不会再去碰已被取消的请求。`controller.cancel()`
-    /// 只是让在飞行中的重放尽快结束，不保证它立刻返回。
     fn clear_run(&self) {
         let run = lock(&self.inner).run.take();
+        Self::cancel_run(run);
+    }
+
+    fn cancel_run(run: Option<ActiveRun>) {
         if let Some(run) = run {
             if let Some(timer) = run.timer {
                 timer.clear();
@@ -1093,26 +1133,29 @@ impl Core {
         }
     }
 
-    /// 停止保温：清掉 run，并把 `inactive` 快照更新为这次停止的原因与决策。
-    ///
-    /// `decision` / `extension_override` 由 `refresh_run` 在「算出决策后停止」的路径传入；
-    /// 其它路径（cancel、mode 变化等）传 `None`，此时格式化层会退化成
-    /// `Inactive (reason)`。这里不碰 mode、不动 `on_warmed`。
+    /// 停止指定 run。旧定时器和流的返回结果不能停止已经替换它们的新 run。
     fn stop(
         &self,
+        run_id: Option<u64>,
         reason: &str,
         decision: Option<CacheWarmingDecision>,
         extension_override: Option<bool>,
     ) {
-        self.clear_run();
-        let mut inner = lock(&self.inner);
-        inner.inactive = CacheWarmingStatus {
-            state: CacheWarmingState::Inactive,
-            reason: Some(reason.to_string()),
-            next_warm_at: None,
-            decision,
-            extension_override,
+        let run = {
+            let mut inner = lock(&self.inner);
+            if run_id.is_some_and(|id| inner.run.as_ref().is_none_or(|run| run.id != id)) {
+                return;
+            }
+            inner.inactive = CacheWarmingStatus {
+                state: CacheWarmingState::Inactive,
+                reason: Some(reason.to_string()),
+                next_warm_at: None,
+                decision,
+                extension_override,
+            };
+            inner.run.take()
         };
+        Self::cancel_run(run);
     }
 
     /// 排下一次预热（或判定必须停止）。
@@ -1167,7 +1210,7 @@ impl Core {
             }
         }
         if let Some(reason) = stop_reason {
-            self.stop(reason, None, None);
+            self.stop(Some(run_id), reason, None, None);
             return;
         }
         let Some(delay_ms) = delay_ms else {
@@ -1184,25 +1227,7 @@ impl Core {
         }
     }
 
-    /// 计算一次「warm 还是 stop」的经济性决策。
-    ///
-    /// 三个价格都按同一个 prompt 规模算——
-    ///
-    /// - `cache_hit_cost`：prompt 全部从缓存读（`cache_read`）；
-    /// - `cache_miss_cost`：缓存丢失后重付的钱。模型有 `cache_write` 单价时按写缓存算，
-    ///   否则按普通输入算（分支判据是 `model.cost.cache_write > 0`）；
-    /// - `warm_cost`：这次刷新本身的钱 = prompt 的 cache read + 1 个 output token。
-    ///
-    /// `miss_cost = max(0, cache_miss_cost - cache_hit_cost)`，即只算「相比命中多付的差额」。
-    /// `continuation_probability`：streaming 阶段为 1.0（run 还在进行，真实请求会继续），
-    /// idle 阶段为 [`IDLE_CONTINUATION_PROBABILITY`]。
-    /// `economics_available` 要求 prompt 规模与价格均已知（`prompt_tokens > 0` 且至少一个
-    /// 价格非零）；为假时，未被扩展覆盖且当前不在刷新中的调用方会报
-    /// `cache economics unavailable` 并停止。两个例外：`refreshing`（`run.timer` 已被
-    /// `refresh_run` 置 `None`）时 `status()` 跳过该 inactive 状态；扩展把 action 覆盖成
-    /// `Warm` 时 `refresh_run` 即使 `economics_available == false` 也会继续重放。
-    ///
-    /// 只读：会锁一次会话并调用 `get_branch()`，但不修改任何状态；`status()` 也会调用它。
+    /// 用一轮缓存未命中的额外费用作为上限。输出先验给服务端最低输出和推理用量留有余量。
     fn evaluate(&self, model: &Model, phase: CacheWarmingPhase) -> CacheWarmingDecision {
         // prompt 规模：分支上最后一条 assistant 消息的 usage 总量。
         // 走 `last_prompt_tokens()`（SessionManager 实现为 O(1) 叶子回溯），避免每次
@@ -1237,12 +1262,12 @@ impl Core {
                 }
             },
         );
-        // 刷新成本：读一遍 prompt 缓存 + 1 个输出 token（重放时 max_tokens = 1）。
+        // 预算以保守输出先验估价，重放仍请求最少输出。
         let warm_cost = price(
             model,
             PriceTokens {
                 cache_read: prompt_tokens,
-                output: 1,
+                output: REPLAY_OUTPUT_PRIOR_TOKENS,
                 ..PriceTokens::default()
             },
         );
@@ -1300,7 +1325,7 @@ impl Core {
             Some("conversation context changed")
         });
         if let Some(reason) = reason {
-            self.stop(reason, None, None);
+            self.stop(Some(run_id), reason, None, None);
             return false;
         }
         true
@@ -1328,64 +1353,22 @@ impl Core {
         if self.timer.now() <= deadline {
             return false;
         }
-        self.stop("cache refresh deadline missed", None, None);
+        self.stop(Some(run_id), "cache refresh deadline missed", None, None);
         true
     }
 
-    /// `refresh(run)` 的 async 本体：一次完整的「校验 → 决策 → 重放 → 记账 → 续排」。
-    ///
-    /// 阶段（对应 spec §2.28.7 的私有 `refresh`）：
-    ///
-    /// 1. **标记刷新中**：把 `run.timer` 置 `None`（id 仍匹配时）。这是 `status()` 判定
-    ///    `refreshing` 的依据。
-    /// 2. **前置校验**：`validate_run` + `refresh_deadline_missed`，任一失败直接返回。
-    /// 3. **决策**：`evaluate` 算出 kiana 的结论，把只含 warm/miss/probability/action 的
-    ///    事件交给 `decide`；扩展返回的 action 覆盖本地结论。await 期间不持锁。
-    /// 4. **决策后复检**：扩展可能耗时很久，所以再跑一次两项校验；随后
-    ///    `extension_override = action != decision.action`。
-    /// 5. **stop 分支**：按「扩展否决 / 预期节省不足 / 经济性不可用」三选一给 reason，
-    ///    并把 decision 与 override 一起写进 `inactive` 状态（供 `/session` 展示）。
-    /// 6. **warm 分支**：重新快照 model/context/options/controller（run 可能已被替换，
-    ///    取不到就返回），然后覆盖三个请求字段：`max_tokens = 1`、`max_retries = 0`、
-    ///    `signal = 该 run 的 CancellationToken`。原请求的 signal 不受影响。
-    /// 7. **等待结果**：`stream.result().await`；`Err` 表示流没有提交最终消息，静默忽略。
-    ///    拿到消息后再 `validate_run`，且只有 `stop_reason` 不是 `error`/`aborted` 才算一次
-    ///    成功预热。
-    /// 8. **记账**：以 `"cache_warm"` 为 kind 写一条 usage（model 名优先用
-    ///    `response_model`，回退到 `message.model`；扩展覆盖时带 note `extension override`）。
-    ///    `append_usage` 返回 `None` 表示写失败：不调用 `on_warmed`，但继续往下走。
-    /// 9. **续排**：run 仍未被替换时才 `schedule` 下一次，否则到此为止。
-    ///
-    /// 整个函数不返回错误：预热失败只影响这一轮，绝不能影响主 agent run。
     async fn refresh_run(self: &Arc<Self>, run_id: u64) {
-        // 阶段 1：进入「刷新中」；timer 置空后 status() 会报 refreshing。
-        {
+        let (model, phase) = {
             let mut inner = lock(&self.inner);
-            if let Some(run) = inner.run.as_mut()
-                && run.id == run_id
-            {
-                run.timer = None;
-            }
-        }
-        // 阶段 2：run 是否还是当前、mode 是否仍允许、context 是否没变；定时器是否已迟到。
-        if !self.validate_run(run_id) {
-            return;
-        }
-        if self.refresh_deadline_missed(run_id) {
-            return;
-        }
-        // 阶段 3：取当前 run 的模型与阶段（锁内只 clone），算本地决策，再把精简事件
-        // 交给扩展回调；`.await` 期间没有任何锁被持有。
-        let Some((model, phase)) = ({
-            let inner = lock(&self.inner);
-            inner
-                .run
-                .as_ref()
-                .filter(|run| run.id == run_id)
-                .map(|run| (run.model.clone(), run.phase))
-        }) else {
-            return;
+            let Some(run) = inner.run.as_mut().filter(|run| run.id == run_id) else {
+                return;
+            };
+            run.timer = None;
+            (run.model.clone(), run.phase)
         };
+        if !self.validate_run(run_id) || self.refresh_deadline_missed(run_id) {
+            return;
+        }
         let decision = self.evaluate(&model, phase);
         let action = (self.decide)(CacheWarmingDecisionEvent {
             warm_cost: decision.warm_cost,
@@ -1394,105 +1377,103 @@ impl Core {
             action: decision.action,
         })
         .await;
-        // 阶段 4：扩展可能 await 很久；用同一组校验确认期间没有失效，再比较 action。
         if !self.validate_run(run_id) || self.refresh_deadline_missed(run_id) {
             return;
         }
         let extension_override = action != decision.action;
-        // 阶段 5：stop 的三选一原因——扩展否决优先，其次区分「不划算」与「算不出来」。
+        let stop = |reason| {
+            self.stop(
+                Some(run_id),
+                reason,
+                Some(decision.clone()),
+                Some(extension_override),
+            )
+        };
         if action == CacheWarmingAction::Stop {
-            let reason = if extension_override {
+            stop(if extension_override {
                 "stopped by extension"
             } else if decision.economics_available {
                 "expected savings below threshold"
             } else {
                 "cache economics unavailable"
-            };
-            self.stop(reason, Some(decision), Some(extension_override));
+            });
             return;
         }
-        // 记下本次覆盖标记；status() 会把它作为 extension_override 透出。
-        {
+        let (spent_cost, context, mut options, controller) = {
             let mut inner = lock(&self.inner);
-            if let Some(run) = inner.run.as_mut()
-                && run.id == run_id
-            {
-                run.extension_override = extension_override;
-            }
+            let Some(run) = inner.run.as_mut().filter(|run| run.id == run_id) else {
+                return;
+            };
+            run.extension_override = extension_override;
+            (
+                run.spent_cost,
+                Arc::clone(&run.context),
+                run.options.duplicate(),
+                run.controller.clone(),
+            )
+        };
+        if !decision.economics_available || !fits_budget(spent_cost, &decision) {
+            stop("cache warming budget exhausted");
+            return;
         }
-        // 阶段 6：重新快照请求参数；run 已在 await 期间被替换就放弃。
-        let Some((model, context, options, controller)) = ({
-            let inner = lock(&self.inner);
-            inner
-                .run
-                .as_ref()
-                .filter(|run| run.id == run_id)
-                .map(|run| {
-                    (
-                        run.model.clone(),
-                        run.context.clone(),
-                        run.options.duplicate(),
-                        run.controller.clone(),
-                    )
-                })
-        }) else {
+        options.base.base.max_tokens = Some(1);
+        options.base.base.max_retries = Some(0);
+        options.base.base.signal = Some(controller.clone());
+        let stream = self.models.stream_simple(&model, &context, options);
+        let Some(message) = wait_for_refresh(&stream, &controller).await else {
+            stop("cache refresh failed");
             return;
         };
-        // 重放只需续命：最多 1 个输出 token、不重试、用该 run 自己的取消令牌。
-        let mut stream_options = options;
-        stream_options.base.base.max_tokens = Some(1);
-        stream_options.base.base.max_retries = Some(0);
-        stream_options.base.base.signal = Some(controller.clone());
-        let stream = self.models.stream_simple(&model, &context, stream_options);
-        // 阶段 7：等结果。`Err` 表示流结束了但从未提交最终消息。
-        match stream.result().await {
-            Err(_) => {}
-            Ok(message) => {
-                if !self.validate_run(run_id) {
-                    return;
-                }
-                // 失败或被取消的重放不算一次成功预热：不记账。
-                if message.stop_reason != StopReason::Error
-                    && message.stop_reason != StopReason::Aborted
-                {
-                    let model_name = message
-                        .response_model
-                        .clone()
-                        .unwrap_or_else(|| message.model.clone());
-                    let note = extension_override.then_some("extension override");
-                    // 阶段 8：锁会话写 usage；锁块结束后再调用 on_warmed，回调可能反过来
-                    // 访问会话或事件总线。
-                    let entry = {
-                        let mut session = self
-                            .session
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        session.append_usage(
-                            "cache_warm",
-                            &message.provider,
-                            &model_name,
-                            &message.usage,
-                            note,
-                        )
-                    };
-                    // appendUsage 抛异常时 TS 的 catch 会吞掉它：不调用 onWarmed，
-                    // 但继续走下面的 schedule。
-                    if let Some(entry) = entry {
-                        let callback = lock(&self.inner).on_warmed.clone();
-                        if let Some(callback) = callback {
-                            callback(entry);
-                        }
-                    }
-                }
-            }
+        if matches!(
+            message.stop_reason,
+            StopReason::Error | StopReason::Aborted | StopReason::Pending
+        ) {
+            stop("cache refresh failed");
+            return;
         }
-        // 阶段 9：run 仍是当前才续排；被替换或取消时循环到此结束。
-        let still_current = {
-            let inner = lock(&self.inner);
-            inner.run.as_ref().is_some_and(|run| run.id == run_id)
+        if message.usage.cache_read == 0 || message.usage.cache_write > 0 {
+            stop("cache refresh missed");
+            return;
+        }
+        if !self.validate_run(run_id) {
+            return;
+        }
+
+        let spent_cost = {
+            let mut inner = lock(&self.inner);
+            let Some(run) = inner.run.as_mut().filter(|run| run.id == run_id) else {
+                return;
+            };
+            run.spent_cost += refresh_cost(&model, &message.usage, decision.warm_cost);
+            run.spent_cost
         };
-        if still_current {
+        self.record_warming(&message, extension_override);
+        if fits_budget(spent_cost, &decision) {
             self.schedule(run_id);
+        } else {
+            stop("cache warming budget exhausted");
+        }
+    }
+
+    fn record_warming(&self, message: &AssistantMessage, extension_override: bool) {
+        let model_name = message.response_model.as_deref().unwrap_or(&message.model);
+        let note = extension_override.then_some("extension override");
+        let entry = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .append_usage(
+                "cache_warm",
+                &message.provider,
+                model_name,
+                &message.usage,
+                note,
+            );
+        if let Some(entry) = entry {
+            let callback = lock(&self.inner).on_warmed.clone();
+            if let Some(callback) = callback {
+                callback(entry);
+            }
         }
     }
 

@@ -4,23 +4,23 @@ expression: text
 ---
 Context Usage
 Model: faux/faux-1
-Total: 1162 tokens
+Total: 1184 tokens
 Context window: 128000 tokens (0.9%)
-Messages: 1149 tokens
+Messages: 1171 tokens
 System prompt: 8 tokens
-Turn context: 31 tokens
-Tools: 28 tokens
+Turn context: 37 tokens
+Tools: 34 tokens
 Request messages: 4
 
 Instruction Files (2)
   AGENTS.md  15 bytes  ~5 tokens  project
-  docs/rules.md  10 bytes  ~3 tokens  import (from AGENTS.md)
+  docs/rules.md  10 bytes  ~4 tokens  import (from AGENTS.md)
 
 Segments
-  [tool] tool:wait  28 tokens
+  [tool] tool:wait  34 tokens
   [prompt] system  8 tokens
-  [turnContext] custom  31 tokens
-  [segment] user  1143 tokens
+  [turnContext] custom  37 tokens
+  [segment] user  1165 tokens
   [segment] user  6 tokens
 
 Instruction diagnostics (2)

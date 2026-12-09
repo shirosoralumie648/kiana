@@ -8,6 +8,8 @@ publish = false
 description = "跨会话持久记忆的存储、召回、抽取与整合。"
 
 [dependencies]
+kiana-json = { workspace = true }
+kiana-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

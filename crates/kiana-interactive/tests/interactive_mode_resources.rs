@@ -48,7 +48,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -59,7 +59,7 @@ struct Resources {
     skill_diagnostics: Vec<ResourceDiagnostic>,
     prompts: Vec<PromptTemplate>,
     prompt_diagnostics: Vec<ResourceDiagnostic>,
-    themes: Vec<Arc<kiana_theme::theme::Theme>>,
+    themes: Vec<Arc<kiana_tui::theme::theme::Theme>>,
     theme_diagnostics: Vec<ResourceDiagnostic>,
     agents_files: Vec<ContextFile>,
     user_instructions: Option<&'static str>,

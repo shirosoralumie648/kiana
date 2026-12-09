@@ -67,20 +67,54 @@ impl SpawnOptions {
     }
 }
 
-// winbase.h 的进程创建标志。
-#[cfg(windows)]
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-#[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[derive(Default)]
+pub(crate) struct SpawnAttachments {
+    pub(crate) landlock_fd: Option<i32>,
+    #[cfg(unix)]
+    pub(crate) status_fd: Option<i32>,
+    #[cfg(target_os = "linux")]
+    pub(crate) seccomp: Option<seccompiler::BpfProgram>,
+    #[cfg(target_os = "linux")]
+    pub(crate) bwrap_filter_fd: Option<i32>,
+    #[cfg(target_os = "linux")]
+    pub(crate) managed_network: Option<crate::bwrap::proxy_transport::ChildNetwork>,
+}
 
 pub(crate) fn spawn_command(
     program: &str,
     args: &[String],
     options: &SpawnOptions,
-    landlock_fd: Option<i32>,
 ) -> Result<tokio::process::Child, SandboxError> {
+    spawn_with_attachments(program, args, options, SpawnAttachments::default())
+}
+
+pub(crate) fn spawn_with_attachments(
+    program: &str,
+    args: &[String],
+    options: &SpawnOptions,
+    attachments: SpawnAttachments,
+) -> Result<tokio::process::Child, SandboxError> {
+    let mut command = configured_command(program, args, options)?;
+    #[cfg(unix)]
+    {
+        let detached = options.detached;
+        // SAFETY: The child hook uses stack data and async-signal-safe calls only.
+        unsafe {
+            command.pre_exec(move || prepare_unix_child(detached, &attachments));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = attachments.landlock_fd;
+    #[cfg(windows)]
+    command.creation_flags(windows_creation_flags(options));
+    command.spawn().map_err(SandboxError::Spawn)
+}
+
+pub(crate) fn configured_command(
+    program: &str,
+    args: &[String],
+    options: &SpawnOptions,
+) -> Result<tokio::process::Command, SandboxError> {
     if program.is_empty() {
         return Err(SandboxError::EmptyCommand);
     }
@@ -98,66 +132,86 @@ pub(crate) fn spawn_command(
         .stderr(to_stdio(options.stderr));
     if let Some(env) = &options.env {
         command.env_clear();
-        command.envs(env.iter().map(|(key, value)| (key, value)));
+        command.envs(
+            env.iter()
+                .filter(|(key, _)| !crate::hardening::is_injection_env(key))
+                .map(|(key, value)| (key, value)),
+        );
+    } else {
+        for (key, _) in std::env::vars_os() {
+            if crate::hardening::is_injection_env(&key) {
+                command.env_remove(key);
+            }
+        }
     }
-    // W3C trace context 必须在 env_clear 之后写入，保证替换环境时也不丢失。
     if let Some(traceparent) = &options.traceparent {
         command.env("TRACEPARENT", traceparent);
     }
     if let Some(tracestate) = &options.tracestate {
         command.env("TRACESTATE", tracestate);
     }
+    Ok(command)
+}
 
-    #[cfg(unix)]
-    {
-        let detached = options.detached;
-        if detached || landlock_fd.is_some() {
-            // SAFETY: pre_exec 在 fork 之后、exec 之前运行。闭包只捕获 Copy 值，
-            // 且只调用 async-signal-safe 的 setsid/prctl/syscall。
-            unsafe {
-                command.pre_exec(move || {
-                    if detached && libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // Landlock 只在 Linux 存在；其它 Unix（macOS）即使拿到 fd 也
-                    // 没有这些符号，必须按目标平台裁剪，否则整个 crate 在 macOS
-                    // 上编译失败。
-                    #[cfg(target_os = "linux")]
-                    if let Some(fd) = landlock_fd {
-                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = landlock_fd;
-                    Ok(())
-                });
+#[cfg(unix)]
+fn prepare_unix_child(detached: bool, attachments: &SpawnAttachments) -> std::io::Result<()> {
+    // SAFETY: A new session only affects the freshly forked child.
+    if detached && unsafe { libc::setsid() } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    crate::hardening::disable_core_dumps()?;
+    #[cfg(target_os = "linux")]
+    prepare_linux_child(attachments)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = attachments.landlock_fd;
+
+    if let Some(fd) = attachments.status_fd {
+        crate::relay::inherit_writer(fd)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_child(attachments: &SpawnAttachments) -> std::io::Result<()> {
+    if let Some(network) = &attachments.managed_network {
+        network.enter()?;
+    }
+    if let Some(fd) = attachments.landlock_fd {
+        // SAFETY: Both calls only restrict this child; the ruleset fd is still open.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0
+            {
+                return Err(std::io::Error::last_os_error());
             }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = landlock_fd;
+    if let Some(filter) = &attachments.seccomp {
+        crate::seccomp::apply_in_child(filter)?;
     }
-
-    #[cfg(windows)]
-    {
-        let mut flags = 0u32;
-        if options.windows_hide {
-            flags |= CREATE_NO_WINDOW;
-        }
-        if options.detached {
-            flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-        }
-        if flags != 0 {
-            command.creation_flags(flags);
+    if let Some(fd) = attachments.bwrap_filter_fd {
+        // SAFETY: The caller owns fd throughout spawn and only the child changes its flags.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
         }
     }
+    Ok(())
+}
 
-    command.spawn().map_err(SandboxError::Spawn)
+#[cfg(windows)]
+pub(crate) fn windows_creation_flags(options: &SpawnOptions) -> u32 {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    };
+    let mut flags = 0;
+    if options.windows_hide {
+        flags |= CREATE_NO_WINDOW;
+    }
+    if options.detached {
+        flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    }
+    flags
 }
 
 fn to_stdio(mode: StdioMode) -> Stdio {

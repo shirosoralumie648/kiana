@@ -34,7 +34,7 @@
   "quietStartup": false,
   "defaultProjectTrust": "ask",
   "collapseChangelog": false,
-  "enableInstallTelemetry": true,
+  "enableInstallTelemetry": false,
   "enableAnalytics": false,
   "enableSkillCommands": true,
   "terminal": {
@@ -66,8 +66,8 @@
     "mode": "on",
     "inlineBudget": 3000
   },
-  "cacheWarming": "streaming",
-  "tuiMode": "fullscreen",
+  "cacheWarming": "off",
+  "tuiMode": "regular",
   "fullscreenExitOutput": "transcript",
   "fullscreenScrollbar": "auto",
   "fullscreenCopyOnSelect": true,

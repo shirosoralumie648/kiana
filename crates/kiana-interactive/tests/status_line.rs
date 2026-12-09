@@ -21,7 +21,7 @@ fn footer(mode: &InteractiveMode, cwd: &str) -> String {
 #[tokio::test]
 async fn items_render_in_order() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(json!({"statusLine":{"type":"items","items":["context-used","model","git-branch","ops"],"includeOps":true},"updates":{"check":false},"telemetry":{"enabled":false}})),
             ..Default::default()
@@ -36,7 +36,7 @@ async fn items_render_in_order() {
 #[tokio::test]
 async fn terminal_title_template() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(json!({"terminalTitle":{"template":"{app} · {model} · {cwd}"}})),
             ..Default::default()
@@ -64,7 +64,7 @@ async fn terminal_title_template() {
 #[tokio::test]
 async fn default_footer_and_legacy_title() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let terminal = common::TestTerminal::new();
         let output = terminal.output_handle();
@@ -88,7 +88,7 @@ async fn command_fixture(
     trusted: bool,
     include_ops: bool,
 ) -> (InteractiveMode, String, tempfile::TempDir) {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let host = common::runtime_host(common::RuntimeHostOptions {
         agent_settings: Some(json!({"statusLine":{
             "type":"command","command":"exec sh status.sh","timeoutMs":400,"refreshIntervalMs":100,

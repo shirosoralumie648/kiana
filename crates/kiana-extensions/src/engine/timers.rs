@@ -227,10 +227,13 @@ pub(crate) fn install_host_timers(engine: &JsEngine) -> EngineResult<()> {
         let start = Function::new(
             ctx.clone(),
             move |id: u64, delay_ms: f64, repeat: bool| -> EngineResult<()> {
-                start_shared
-                    .timers
-                    .borrow_mut()
-                    .schedule(id, delay_ms, repeat);
+                if !start_shared.shutdown_token.is_cancelled() {
+                    start_shared
+                        .timers
+                        .borrow_mut()
+                        .schedule(id, delay_ms, repeat);
+                    start_shared.signal_activity();
+                }
                 Ok(())
             },
         )?;
@@ -238,6 +241,7 @@ pub(crate) fn install_host_timers(engine: &JsEngine) -> EngineResult<()> {
 
         let cancel = Function::new(ctx.clone(), move |id: u64| -> EngineResult<()> {
             shared.timers.borrow_mut().cancel(id);
+            shared.signal_activity();
             Ok(())
         })?;
         host.set("timerCancel", cancel)?;
@@ -303,7 +307,7 @@ impl JsEngine {
                         // `__kiana.timerFire` 里的 try/catch 兜不住中断（QuickJS 的
                         // `interrupted` 是 uncatchable），异常由 Rust 收下并映射成扩展错误。
                         let value = ctx.catch();
-                        self.shared.errors.borrow_mut().push(PendingJsError {
+                        self.shared.record_error(PendingJsError {
                             kind: JsErrorKind::Timer,
                             promise: None,
                             reason: Persistent::save(&ctx, value),
@@ -319,6 +323,9 @@ impl JsEngine {
             // 在 JS 事务里借用 `timers` 的 `RefCell`。
             self.shared.timers.borrow_mut().finish(id, fired_due, keep);
             fired += 1;
+        }
+        if fired > 0 {
+            self.shared.signal_activity();
         }
         fired
     }

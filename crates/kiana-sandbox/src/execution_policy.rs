@@ -52,7 +52,7 @@ pub enum ToolInput<'a> {
         /// 写入目标。
         paths: &'a [PathBuf],
     },
-    /// `read`：读取不受 workspace-write 限制（与 bwrap/Landlock 的读语义一致）。
+    /// `read`：可读取工作区外文件，敏感路径仍由策略拒绝。
     FileRead {
         /// 读取目标。
         paths: &'a [PathBuf],
@@ -265,18 +265,13 @@ impl ExecutionPolicy {
 
     /// 从环境变量构造（纯解析，不探测后端）。
     ///
-    /// - `KIANA_SANDBOX=none`：整条链明确关闭，返回 `DangerFullAccess`；
-    /// - `KIANA_SANDBOX_POLICY` 未设置/空：保持历史行为（不启用沙箱）；
+    /// - `KIANA_SANDBOX=none`：只关闭 OS 沙箱，文件工具仍使用解析的路径策略；
+    /// - `KIANA_SANDBOX_POLICY` 未设置/空：使用 `workspace-write`；
     /// - `read-only` / `workspace-write` / `danger-full-access`：对应策略；
     /// - 无法识别的值：拒绝所有执行（不能把拼写错误变成 fail-open）。
     pub fn from_env(cwd: impl Into<PathBuf>) -> Self {
         let cwd = cwd.into();
-        if sandbox_explicitly_disabled() {
-            return Self::new(SandboxPolicy::danger_full_access(), cwd);
-        }
-        let Some(raw) = std::env::var_os("KIANA_SANDBOX_POLICY") else {
-            return Self::new(SandboxPolicy::danger_full_access(), cwd);
-        };
+        let raw = std::env::var_os("KIANA_SANDBOX_POLICY").unwrap_or_default();
         let Ok(name) = raw.into_string() else {
             return Self {
                 policy: SandboxPolicy::danger_full_access(),
@@ -288,12 +283,11 @@ impl ExecutionPolicy {
                 ),
             };
         };
-        if name.trim().is_empty() {
-            return Self::new(SandboxPolicy::danger_full_access(), cwd);
-        }
         match name.trim().to_ascii_lowercase().as_str() {
             "read-only" | "readonly" => Self::new(SandboxPolicy::read_only(), cwd),
-            "workspace-write" | "workspace" => Self::new(SandboxPolicy::workspace_write(&cwd), cwd),
+            "" | "workspace-write" | "workspace" => {
+                Self::new(SandboxPolicy::workspace_write(&cwd), cwd)
+            }
             "danger-full-access" | "danger" | "none" | "off" | "disabled" => {
                 Self::new(SandboxPolicy::danger_full_access(), cwd)
             }
@@ -308,6 +302,10 @@ impl ExecutionPolicy {
         }
     }
 
+    pub(crate) fn invalid_reason(&self) -> Option<&str> {
+        self.invalid_reason.as_deref()
+    }
+
     /// 当前策略。
     pub fn policy(&self) -> &SandboxPolicy {
         &self.policy
@@ -320,13 +318,7 @@ impl ExecutionPolicy {
 
     /// 追加可写根（`--add-dir` / 多根 workspace）。非 `WorkspaceWrite` 策略保持不变。
     pub fn with_additional_writable_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        if let SandboxPolicy::WorkspaceWrite { writable_roots, .. } = &mut self.policy {
-            for root in roots {
-                if !writable_roots.contains(&root) {
-                    writable_roots.push(root);
-                }
-            }
-        }
+        self.policy.add_writable_roots(roots);
         self
     }
 
@@ -373,9 +365,13 @@ impl ExecutionPolicy {
             ));
         }
         match input {
-            ToolInput::Shell { .. } | ToolInput::McpProcess { .. } | ToolInput::FileRead { .. } => {
+            ToolInput::Shell { .. } | ToolInput::McpProcess { .. } => {
                 SandboxDecision::Allow(self.policy.clone())
             }
+            ToolInput::FileRead { paths } => self
+                .policy
+                .for_file_tools(&self.cwd, cfg!(windows))
+                .resolve_read(&self.cwd, paths),
             ToolInput::FileWrite { paths } => {
                 if paths.is_empty() {
                     return SandboxDecision::Deny(SandboxDenial::new(
@@ -422,66 +418,73 @@ impl ExecutionPolicy {
                 format!("invalid sandbox configuration: {reason}"),
             ));
         }
-        let real = resolve_real_path(path).map_err(|error| {
+        let real = resolve_real_path(&self.cwd.join(path)).map_err(|error| {
             SandboxDenial::new(
                 "PATH_UNRESOLVED",
                 format!("cannot resolve {}: {error}", path.display()),
             )
         })?;
-        match &self.policy {
-            SandboxPolicy::DangerFullAccess => Ok(real),
-            SandboxPolicy::ReadOnly { .. } => Err(SandboxDenial::new(
-                "READ_ONLY",
-                format!(
-                    "{} is not writable: the sandbox policy is read-only",
-                    real.display()
-                ),
-            )),
+        let policy = self.policy.for_file_tools(&self.cwd, cfg!(windows));
+        match policy.base_policy() {
+            SandboxPolicy::DangerFullAccess => {}
+            SandboxPolicy::ReadOnly { .. } => {
+                return Err(SandboxDenial::new(
+                    "READ_ONLY",
+                    format!(
+                        "{} is not writable: the sandbox policy is read-only",
+                        real.display()
+                    ),
+                ));
+            }
             SandboxPolicy::WorkspaceWrite {
                 writable_roots,
                 read_only_subpaths,
                 ..
-            } => {
-                let case_insensitive = case_insensitive_filesystem();
-                let mut matched_root: Option<PathBuf> = None;
-                for root in writable_roots {
-                    let root = canonical_or_lexical(root);
-                    if path_is_within(&root, &real, case_insensitive) {
-                        matched_root = Some(root);
-                        break;
-                    }
-                }
-                let Some(root) = matched_root else {
-                    return Err(SandboxDenial::new(
-                        "OUTSIDE_WORKSPACE",
-                        format!(
-                            "{} is outside the writable roots ({})",
-                            real.display(),
-                            writable_roots
-                                .iter()
-                                .map(|root| root.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    ));
-                };
-                for protected in protected_subpaths_for(&root, read_only_subpaths) {
-                    if path_is_within(&protected, &real, case_insensitive) {
-                        return Err(SandboxDenial::new(
-                            "PROTECTED_PATH",
-                            format!(
-                                "{} is inside the protected path {} (.git/.kiana cannot be \
-                                 modified by tools)",
-                                real.display(),
-                                protected.display()
-                            ),
-                        ));
-                    }
-                }
-                Ok(real)
-            }
+            } => check_workspace_write(&real, writable_roots, read_only_subpaths)?,
+            SandboxPolicy::Configured(_) => unreachable!("base policy cannot contain settings"),
+        }
+        policy.check_read_paths(&self.cwd, &[path.to_path_buf()])?;
+        Ok(real)
+    }
+}
+
+fn check_workspace_write(
+    real: &Path,
+    writable_roots: &[PathBuf],
+    read_only_subpaths: &[PathBuf],
+) -> Result<(), SandboxDenial> {
+    let case_insensitive = case_insensitive_filesystem();
+    let Some(root) = writable_roots
+        .iter()
+        .map(|root| canonical_or_lexical(root))
+        .find(|root| path_is_within(root, real, case_insensitive))
+    else {
+        return Err(SandboxDenial::new(
+            "OUTSIDE_WORKSPACE",
+            format!(
+                "{} is outside the writable roots ({})",
+                real.display(),
+                writable_roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    };
+    for protected in protected_subpaths_for(&root, read_only_subpaths) {
+        if path_is_within(&protected, real, true) {
+            return Err(SandboxDenial::new(
+                "PROTECTED_PATH",
+                format!(
+                    "{} is inside the protected path {} (.git/.kiana cannot be modified by tools)",
+                    real.display(),
+                    protected.display()
+                ),
+            ));
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,18 +493,6 @@ enum ToolKind {
     Mcp,
     FileWrite,
     FileRead,
-}
-
-/// `KIANA_SANDBOX` 是否被显式设成「关闭沙箱」。
-fn sandbox_explicitly_disabled() -> bool {
-    std::env::var("KIANA_SANDBOX")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "none" | "off" | "disabled" | "false"
-            )
-        })
-        .unwrap_or(false)
 }
 
 /// 当前平台的文件系统比较是否默认忽略大小写。
@@ -567,7 +558,7 @@ fn resolve_real_path_inner(path: &Path, depth: usize) -> io::Result<PathBuf> {
 
     let components: Vec<Component<'_>> = path.components().collect();
     let mut resolved = PathBuf::new();
-    let mut missing = false;
+
     for (index, component) in components.iter().enumerate() {
         match component {
             Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
@@ -578,11 +569,6 @@ fn resolve_real_path_inner(path: &Path, depth: usize) -> io::Result<PathBuf> {
             }
             Component::Normal(name) => {
                 let candidate = resolved.join(name);
-                // 一旦有祖先不存在，后续组件不可能再是符号链接；按词法拼接即可。
-                if missing {
-                    resolved = candidate;
-                    continue;
-                }
                 match std::fs::symlink_metadata(&candidate) {
                     Ok(metadata) if metadata.file_type().is_symlink() => {
                         let target = std::fs::read_link(&candidate)?;
@@ -592,21 +578,12 @@ fn resolve_real_path_inner(path: &Path, depth: usize) -> io::Result<PathBuf> {
                             resolved.join(target)
                         };
                         for remaining in &components[index + 1..] {
-                            match remaining {
-                                Component::Prefix(prefix) => next.push(prefix.as_os_str()),
-                                Component::RootDir => next.push(Component::RootDir.as_os_str()),
-                                Component::CurDir => {}
-                                Component::ParentDir => {
-                                    next.pop();
-                                }
-                                Component::Normal(name) => next.push(name),
-                            }
+                            next.push(remaining.as_os_str());
                         }
-                        return resolve_real_path_inner(&normalize_lexical(&next), depth + 1);
+                        return resolve_real_path_inner(&next, depth + 1);
                     }
-                    Ok(_) => resolved = candidate,
+                    Ok(_) => resolved = std::fs::canonicalize(candidate)?,
                     Err(error) if is_missing(&error) => {
-                        missing = true;
                         resolved = candidate;
                     }
                     Err(error) => return Err(error),

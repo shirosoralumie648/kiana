@@ -43,6 +43,7 @@ pub struct TestContext {
     pub session_manager: Option<SessionManager>,
     /// `ctx.thinkingLevel`。
     pub thinking_level: Option<ThinkingLevel>,
+    project_trusted: bool,
 }
 
 impl TestContext {
@@ -52,11 +53,19 @@ impl TestContext {
     /// 测试不必再手动 `Arc::new(...) as Arc<dyn ...>`。
     #[allow(clippy::new_ret_no_self)]
     pub fn new(cwd: impl Into<PathBuf>) -> Arc<dyn ExtensionToolContextApi> {
+        Self::with_trust(cwd, false)
+    }
+
+    pub fn with_trust(
+        cwd: impl Into<PathBuf>,
+        project_trusted: bool,
+    ) -> Arc<dyn ExtensionToolContextApi> {
         Arc::new(Self {
             cwd: cwd.into(),
             model: None,
             session_manager: None,
             thinking_level: None,
+            project_trusted,
         })
     }
 
@@ -67,6 +76,7 @@ impl TestContext {
             model: Some(model),
             session_manager: None,
             thinking_level: None,
+            project_trusted: false,
         })
     }
 
@@ -82,6 +92,7 @@ impl TestContext {
             model,
             session_manager: Some(session_manager),
             thinking_level,
+            project_trusted: false,
         })
     }
 }
@@ -131,7 +142,7 @@ impl ExtensionContextApi for TestContext {
     }
 
     fn is_project_trusted(&self) -> bool {
-        false
+        self.project_trusted
     }
 
     fn signal(&self) -> Option<CancellationToken> {

@@ -886,7 +886,7 @@ impl OpenAICodexOAuth {
 
         interaction.notify(&AuthEvent::AuthUrl {
             url: flow.url.clone(),
-            instructions: Some("A browser window should open. Complete login to finish.".into()),
+            instructions: Some("Complete login in your browser using the URL above.".into()),
         });
 
         let result = async {

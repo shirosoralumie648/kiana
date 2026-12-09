@@ -189,5 +189,5 @@ fn still_drops_signed_empty_blocks_from_a_different_model() {
     let parts = turn["parts"].as_array().cloned().unwrap_or_default();
     assert_eq!(parts.len(), 1);
     assert!(parts[0].get("functionCall").is_some());
-    assert!(!serde_json::to_string(&turn).unwrap().contains(VALID_SIG));
+    assert!(!kiana_json::js_object::stringify(&turn).contains(VALID_SIG));
 }

@@ -17,7 +17,7 @@ use kiana_ext_api::events::{
     CustomMessageEntryDraft, CustomMessageEntryDraftType, ExtensionEvent, ExtensionEventKind,
     ExtensionEventResult, SessionBoundaryDraft, SessionEvent,
 };
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::{ContextEditReplacement, SessionEntry};
 use serde_json::json;
 
@@ -67,7 +67,7 @@ fn turn_end_result(entries: Vec<SessionBoundaryDraft>, r#continue: bool) -> Hand
 }
 
 fn request_json(input: &kiana_ai::providers::faux::FauxResponseInput) -> String {
-    serde_json::to_string(&input.context.as_context().messages).unwrap_or_default()
+    common::json_text(&input.context.as_context().messages).unwrap_or_default()
 }
 
 /// TS: "commits a retain-none turn_end compaction and explicitly continues once"
@@ -302,7 +302,7 @@ async fn refreshes_canonical_context_before_publishing_boundary_entry_notificati
             if let kiana_session::AgentSessionEvent::EntryAppended { .. } = event {
                 let messages = session.messages();
                 sink.lock().unwrap().push(
-                    serde_json::to_string(
+                    common::json_text(
                         &messages
                             .iter()
                             .map(|message| message.role().to_string())
@@ -458,12 +458,10 @@ async fn persists_custom_context_queued_by_agent_end_before_pre_settlement_conti
                                 let ExtensionEvent::AgentBeforeSettle(settle) = event else {
                                     return Ok(None);
                                 };
-                                let pending =
-                                    serde_json::to_string(&settle.context.pending_messages)
-                                        .unwrap_or_default();
-                                let context =
-                                    serde_json::to_string(&settle.context.context_messages)
-                                        .unwrap_or_default();
+                                let pending = common::json_text(&settle.context.pending_messages)
+                                    .unwrap_or_default();
+                                let context = common::json_text(&settle.context.context_messages)
+                                    .unwrap_or_default();
                                 saw_pending.store(
                                     pending.contains("queued after agent end"),
                                     Ordering::SeqCst,

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use kiana_config::settings::DiagnosticKind;
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource as Source, ConfigLayers};
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_sandbox::{SandboxPolicy, SandboxType};
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs,
@@ -179,9 +179,15 @@ fn protect_defaults_can_be_disabled() {
     );
     let command = result.manager.wrap_command("/bin/true", &[]).unwrap();
     let profile = &command.args[1];
-    assert!(profile.contains("/secrets"));
-    assert!(!profile.contains("/.git"));
-    assert!(!profile.contains("/.kiana"));
+    // Inspect workspace write exclusions. The separate credential deny rules still apply.
+    let excludes = |suffix: &str| {
+        profile.lines().any(|line| {
+            line.trim_start().starts_with("(require-not (subpath ") && line.ends_with(suffix)
+        })
+    };
+    assert!(excludes("/secrets\"))"));
+    assert!(!excludes("/.git\"))"));
+    assert!(!excludes("/.kiana\"))"));
     assert!(result.diagnostics.is_empty());
 }
 
@@ -191,7 +197,8 @@ fn network_any_false_wins() {
     for (lower, higher, expected, source) in [
         (true, false, false, Source::Local),
         (false, true, false, Source::Managed),
-        (true, true, true, Source::Local),
+        // Without a deny declaration, the enforced managed setting owns the value.
+        (true, true, true, Source::Managed),
     ] {
         let config = layers(&[
             (Source::Managed, json!({"network":{"enabled":lower}})),

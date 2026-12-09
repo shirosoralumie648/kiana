@@ -7,6 +7,7 @@
 #[path = "support/api_anthropic_codex.rs"]
 mod harness;
 
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,9 @@ use kiana_ai::types::{
     UserRole,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -237,8 +240,9 @@ async fn processes_a_terminal_sse_event_without_a_trailing_blank_line() {
 
 #[tokio::test]
 async fn completes_after_response_completed_even_when_the_sse_body_stays_open() {
-    let body = build_sse_payload("completed", true, Some(false)).into_bytes();
-    let fetch = MockStreamingClient::streaming(vec![body], true);
+    let body = build_sse_payload("completed", true, Some(false)).replace('\n', "\r\n");
+    let chunks = body.as_bytes().chunks(3).map(<[u8]>::to_vec).collect();
+    let fetch = MockStreamingClient::streaming(chunks, true);
     let mut options = sse_options_dyn(fetch);
     options.base.transport = Some(Transport::Sse);
     let result = tokio::time::timeout(
@@ -299,10 +303,9 @@ async fn aborts_sse_fetch_after_the_configured_http_timeout_when_headers_do_not_
     ))
     .await;
     assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
-    assert_eq!(
-        result.error_message.as_deref(),
-        Some("Codex SSE response headers timed out after 10ms")
-    );
+    let error = result.error_message.unwrap();
+    assert!(error.contains("Codex SSE response headers timed out after 10ms"));
+    assert!(error.contains("https://chatgpt.com"));
 }
 
 #[tokio::test]
@@ -1060,12 +1063,15 @@ async fn reports_json_null_websocket_frames_as_protocol_errors() {
     assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
     assert_eq!(
         result.error_message.as_deref(),
-        Some("Invalid Codex WebSocket JSON: Cannot read properties of null (reading 'type')")
+        Some(
+            "The Codex WebSocket returned null instead of an event object. Retry the request or switch to SSE."
+        )
     );
     reset_openai_codex_websocket_debug_stats(Some(session));
     close_openai_codex_websocket_sessions(Some(session));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn releases_the_websocket_cache_entry_when_sending_the_request_fails() {
     let session = "ws-send-failure-release";
@@ -1675,6 +1681,7 @@ async fn uses_retry_after_http_date_for_sse_retries() {
     ]);
     let mut options = sse_options(fetch);
     options.base.max_retries = Some(1);
+    let latest_delay_ms = retry_at.timestamp() * 1000 - chrono::Utc::now().timestamp_millis();
     let start = tokio::time::Instant::now();
     let result = harness::run_to_result(stream(
         &model("https://chatgpt.com/backend-api"),
@@ -1683,10 +1690,11 @@ async fn uses_retry_after_http_date_for_sse_retries() {
     ))
     .await;
     assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Stop);
-    let elapsed = start.elapsed().as_secs_f64();
+    let earliest_delay_ms = retry_at.timestamp() * 1000 - chrono::Utc::now().timestamp_millis();
+    let elapsed_ms = i64::try_from(start.elapsed().as_millis()).unwrap();
     assert!(
-        (44.0..=45.0).contains(&elapsed),
-        "expected ~45s retry delay, got {elapsed}"
+        (earliest_delay_ms..=latest_delay_ms + 1).contains(&elapsed_ms),
+        "expected retry delay within {earliest_delay_ms}..={latest_delay_ms}ms, got {elapsed_ms}ms"
     );
 }
 
@@ -1752,29 +1760,57 @@ async fn uses_exponential_backoff_across_repeated_sse_retries_without_retry_head
 }
 
 #[tokio::test(start_paused = true)]
-async fn retries_non_retryable_sse_status_errors_with_exponential_backoff() {
-    // TS 的内层 throw 会被外层 catch 捕获：400 这类 `isRetryableError()` 为 false 的
-    // 状态码在 `attempt < maxRetries` 时同样按 1s、2s… 重试，最后抛出同一条消息。
-    let bad_request = || {
-        MockResponse::json(
-            400,
-            "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad request\"}}",
-        )
-    };
-    let fetch = MockHttpClient::sequential(vec![bad_request(), bad_request(), bad_request()]);
+async fn returns_terminal_sse_status_errors_without_retrying() {
+    for status in [400, 401, 403, 404, 422] {
+        let fetch = MockHttpClient::fixed(MockResponse::json(
+            status,
+            "{\"error\":{\"message\":\"upstream connect error\"}}",
+        ));
+        let mut options = sse_options(fetch.clone());
+        options.base.max_retries = Some(2);
+        let start = tokio::time::Instant::now();
+        let result = harness::run_to_result(stream(
+            &model("https://chatgpt.com/backend-api"),
+            &context(),
+            options,
+        ))
+        .await;
+        assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("upstream connect error")
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(fetch.requests().len(), 1, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn reads_the_account_id_from_unpadded_base64url_jwt() {
+    let account = "x~?xx~xx?";
+    let payload = kiana_json::stringify(
+        &json!({ "https://api.openai.com/auth": { "chatgpt_account_id": account } }),
+    );
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+    assert!(encoded.contains('-') && encoded.contains('_'));
+    let fetch = MockHttpClient::fixed(MockResponse::sse(build_sse_payload(
+        "completed",
+        false,
+        None,
+    )));
     let mut options = sse_options(fetch.clone());
-    options.base.max_retries = Some(2);
-    let start = tokio::time::Instant::now();
+    options.base.api_key = Some(format!("aaa.{encoded}.bbb"));
     let result = harness::run_to_result(stream(
         &model("https://chatgpt.com/backend-api"),
         &context(),
         options,
     ))
     .await;
-    assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
-    assert_eq!(result.error_message.as_deref(), Some("bad request"));
-    assert_eq!(start.elapsed(), Duration::from_millis(1000 + 2000));
-    assert_eq!(fetch.requests().len(), 3);
+    assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Stop);
+    assert_eq!(
+        header(&fetch.requests()[0], "chatgpt-account-id"),
+        Some(account)
+    );
 }
 
 #[tokio::test(start_paused = true)]

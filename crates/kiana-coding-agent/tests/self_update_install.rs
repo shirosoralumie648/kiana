@@ -20,6 +20,11 @@ mod checksum {
         let binary = w.root().join("current/bin/kiana");
         let archive = platform_archive();
         fs::copy(fixture("dist/manifest.json"), &manifest).unwrap();
+        fs::copy(
+            fixture("dist/manifest.json.sig"),
+            assets.join("manifest.json.sig"),
+        )
+        .unwrap();
         if case != "missing" {
             let sums = fs::read_to_string(fixture("dist/SHA256SUMS")).unwrap();
             let sums = if case == "no-platform" {

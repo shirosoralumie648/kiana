@@ -8,7 +8,7 @@ use kiana_ai::types::{Tool, ToolCall};
 use kiana_ai::utils::validation::{
     check_json_schema, collect_json_schema_errors, format_validation_path, validate_tool_arguments,
 };
-use kiana_headless_protocol::result::PermissionDenial;
+use kiana_protocol::result::PermissionDenial;
 use serde_json::json;
 
 pub const STRUCTURED_OUTPUT_TOOL_NAME: &str = "StructuredOutput";

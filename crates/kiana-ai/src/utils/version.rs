@@ -6,7 +6,7 @@
 //! 它不是产品版本：`kiana --version` 使用 `kiana_core::config::VERSION`。
 //!
 //! 决策（`ARCHITECTURE.md` §8 第 24 条 / GAPS G5.1）：本常量**不做构建期注入**，也不读
-//! `CARGO_PKG_VERSION`（workspace 版本是 `0.1.0`）。发布前由 CI 校验本常量等于
+//! `CARGO_PKG_VERSION`。发布前由 CI 校验本常量等于
 //! `packages/ai/package.json` 的 `version`；AI 包版本变化时同步改这一行。
 //!
 //! # 修改影响

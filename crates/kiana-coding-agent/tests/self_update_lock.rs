@@ -37,8 +37,8 @@ mod processes {
         Workspace, code, finish, fixture, install_old, json_output, launch, platform_archive, run,
         update_command,
     };
-    use wiremock::matchers::path;
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
 
     #[test]
     fn second_process_is_in_progress() {
@@ -67,81 +67,75 @@ mod processes {
         assert_eq!(json_output(&output)["status"], "up_to_date");
     }
 
-    async fn assets(delay: Duration) -> MockServer {
-        let server = MockServer::start().await;
-        for name in [
-            "manifest.json".to_owned(),
-            "SHA256SUMS".to_owned(),
-            platform_archive(),
-        ] {
-            let response = ResponseTemplate::new(200)
-                .set_body_bytes(fs::read(fixture("dist").join(&name)).unwrap());
-            let response = if name == platform_archive() {
-                response.set_delay(delay)
-            } else {
-                response
-            };
-            Mock::given(path(format!("/{name}")))
-                .respond_with(response)
-                .expect(1)
-                .mount(&server)
-                .await;
+    fn assets(dir: &Path) -> String {
+        for name in ["manifest.json", "manifest.json.sig", "SHA256SUMS"] {
+            fs::copy(fixture("dist").join(name), dir.join(name)).unwrap();
         }
-        server
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.join(platform_archive()))
+                .status()
+                .unwrap()
+                .success()
+        );
+        dir.join("manifest.json").to_str().unwrap().to_owned()
     }
 
-    async fn await_archive(server: &MockServer) {
-        let archive = format!("/{}", platform_archive());
-        tokio::time::timeout(Duration::from_secs(5), async {
+    async fn await_archive(dir: &Path) -> fs::File {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if server
-                    .received_requests()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|request| request.url.path() == archive)
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(dir.join(platform_archive()))
                 {
-                    return;
+                    Ok(writer) => return writer,
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("open archive pipe: {e}"),
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("updater requested the archive");
+        .expect("updater opened the archive")
     }
 
     #[tokio::test]
     async fn concurrent_updates_download_once() {
         let w = Workspace::new();
-        let server = assets(Duration::from_secs(2)).await;
-        let manifest = format!("{}/manifest.json", server.uri());
+        let dist = tempfile::tempdir().unwrap();
+        let manifest = assets(dist.path());
         let mut cmd = update_command(&w, w.root(), &manifest);
         cmd.env_remove("KIANA_OFFLINE").args(["--yes", "--json"]);
         let (first, stdout, stderr) = launch(&mut cmd);
-        await_archive(&server).await;
+        let mut writer = await_archive(dist.path()).await;
         let second = tokio::task::spawn_blocking(move || run(&mut cmd))
             .await
             .unwrap();
         code(&second, 0);
         assert_eq!(json_output(&second)["status"], "in_progress");
+        writer
+            .write_all(&fs::read(fixture("dist").join(platform_archive())).unwrap())
+            .unwrap();
+        drop(writer);
         let output = tokio::task::spawn_blocking(move || finish(first, stdout, stderr))
             .await
             .unwrap();
         code(&output, 0);
         assert_eq!(json_output(&output)["status"], "updated");
         assert_eq!(fs::read_dir(w.root().join("releases")).unwrap().count(), 1);
-        server.verify().await;
     }
 
     #[tokio::test]
     async fn sigkill_releases_flock() {
         let w = Workspace::new();
-        let server = assets(Duration::from_secs(60)).await;
-        let manifest = format!("{}/manifest.json", server.uri());
+        let dist = tempfile::tempdir().unwrap();
+        let manifest = assets(dist.path());
         let mut cmd = update_command(&w, w.root(), &manifest);
         cmd.env_remove("KIANA_OFFLINE").args(["--yes", "--json"]);
         let (mut child, _, _) = launch(&mut cmd);
-        await_archive(&server).await;
+        let _writer = await_archive(dist.path()).await;
         assert!(
             FileLock::try_acquire_exclusive(w.root().join("install.lock"))
                 .unwrap()
@@ -155,6 +149,5 @@ mod processes {
                 .is_some()
         );
         assert!(!Path::new(w.root()).join("install.exclusive").exists());
-        server.verify().await;
     }
 }

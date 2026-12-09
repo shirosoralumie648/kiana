@@ -466,20 +466,13 @@
    {
     "X-BILLING-INVOKE-ORIGIN": "Kiana"
    },
-   {
-    "x-opencode-client": "kiana"
-   },
-   {
-    "x-opencode-client": "kiana"
-   }
+   {}
   ],
   "getIdentityHeaders": {
    "User-Agent": "kiana/1 (linux; node/v26.12.1; x64)"
   },
   "getOpenCodeSessionHeaders": [
-   {
-    "x-opencode-session": "sid"
-   },
+   null,
    null
   ]
  },

@@ -1,5 +1,5 @@
 //! 对拍测试：`tests/fixtures/protocol.json` 由参照实现（`/home/ctyun/code/kiana_rev/kiana/packages/env/daemon`
-//! 的 `kiana-env`）生成——同一串请求的逐条回复，字段名与消息文本逐字记录。
+//! 的 `kiana-env`）生成，逐条记录同一串请求的回复。执行诊断的文案单独由 `tests/exec.rs` 验证。
 //!
 //! 夹具由 `/home/ctyun/kiana-work/scratch/kiana-env-daemon/gen-fixture.mjs` 生成（`node gen-fixture.mjs
 //! <参照二进制> crates/kiana-env/tests/fixtures/protocol.json`），对机器相关字段做了归一化：`<root>` 临时目录、
@@ -157,11 +157,20 @@ fn replays_the_reference_daemon_session() {
             reply.json
         );
         if expected_kind == common::ERROR {
-            let actual = normalize(&reply.json, &root);
-            assert_eq!(
-                actual, expected["error"],
-                "request {id} ({op}) error differs"
-            );
+            let mut actual = normalize(&reply.json, &root);
+            let mut wanted = expected["error"].clone();
+            if op == "exec"
+                && matches!(
+                    wanted["code"].as_str(),
+                    Some("spawn_error" | "shell_unavailable")
+                )
+            {
+                // Execution diagnostics differ from the reference. Keep checking the error code and shape.
+                assert!(actual["message"].is_string());
+                actual.as_object_mut().unwrap().remove("message");
+                wanted.as_object_mut().unwrap().remove("message");
+            }
+            assert_eq!(actual, wanted, "request {id} ({op}) error differs");
         } else {
             let mut actual = normalize(&reply.json, &root);
             let is_info = actual
@@ -201,8 +210,11 @@ fn replays_the_reference_daemon_session() {
                 // `NPM_VERSION` literal in build.rs; tests/version.rs pins it to package.json).
                 assert!(actual["version"].is_string());
                 assert_eq!(actual["protocol"], wanted["protocol"]);
-                for key in ["os", "arch", "separator", "driveCwds", "features"] {
+                for key in ["os", "arch", "separator", "driveCwds"] {
                     assert_eq!(actual[key], wanted[key], "hello.{key}");
+                }
+                for feature in wanted["features"].as_array().unwrap() {
+                    assert!(actual["features"].as_array().unwrap().contains(feature));
                 }
                 assert!(actual["home"].is_string(), "hello.home");
                 assert!(actual["cwd"].is_string(), "hello.cwd");
@@ -218,6 +230,18 @@ fn replays_the_reference_daemon_session() {
                 && map.contains_key("name")
             {
                 wanted = trim_info(&wanted);
+            }
+            if op == "listFiles" && wanted["truncated"] == true {
+                // The reference fixture predates the additive budget diagnostic.
+                let reason = if json.get("maxEntries").is_some() {
+                    "max_entries"
+                } else if json.get("maxBytes").is_some() {
+                    "max_bytes"
+                } else {
+                    assert!(json.get("timeoutMs").is_some());
+                    "timeout"
+                };
+                wanted["truncatedReason"] = json!(reason);
             }
             assert_eq!(actual, wanted, "request {id} ({op}) result differs");
             if let Some(text) = expected.get("payload").and_then(Value::as_str) {

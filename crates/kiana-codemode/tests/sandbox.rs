@@ -10,13 +10,13 @@
 
 #![cfg(feature = "wasm")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use kiana_codemode::runtime::execution::{
-    CodemodeSandboxBase, StartError, VmChannel, VmEvents, VmLauncher,
+    CodemodeSandboxBase, CodemodeToolCallLimits, StartError, VmChannel, VmEvents, VmLauncher,
 };
 use kiana_codemode::runtime::host::{
     CodemodeSandbox, WorkerHandle, WorkerObserver, WorkerSpawner, WorkerWasm,
@@ -26,9 +26,9 @@ use kiana_codemode::runtime::inline::{
 };
 use kiana_codemode::runtime::protocol::{HostToWorkerMessage, VmStartData};
 use kiana_codemode::runtime::remote::{
-    CodemodeRemote, CodemodeRemoteExchange, CodemodeRemoteMessage, CodemodeRemoteReply,
-    CodemodeRemoteRequest, CodemodeServeOptions, RemoteCodemodeSandbox,
-    RemoteCodemodeSandboxOptions, serve_codemode_remote,
+    CodemodeRemote, CodemodeRemoteExchange, CodemodeRemoteLifecycle, CodemodeRemoteMessage,
+    CodemodeRemoteReply, CodemodeRemoteRequest, CodemodeServeOptions, RemoteCodemodeSandbox,
+    RemoteCodemodeSandboxOptions, serve_codemode_remote, serve_codemode_remote_with_lifecycle,
 };
 use kiana_codemode::types::{
     BoxFuture, CodemodeCallStatus, CodemodeErrorKind, CodemodeExecuteOptions, CodemodeOutputItem,
@@ -120,22 +120,45 @@ impl CodemodeRemote for ServeRemote {
         request: CodemodeRemoteRequest,
         exchange: CodemodeRemoteExchange,
     ) -> BoxFuture<'static, Result<(), String>> {
+        self.serve(request, exchange, None)
+    }
+
+    fn execute_with_lifecycle(
+        &self,
+        request: CodemodeRemoteRequest,
+        exchange: CodemodeRemoteExchange,
+        lifecycle: CodemodeRemoteLifecycle,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        self.serve(request, exchange, Some(lifecycle))
+    }
+}
+
+impl ServeRemote {
+    fn serve(
+        &self,
+        request: CodemodeRemoteRequest,
+        exchange: CodemodeRemoteExchange,
+        lifecycle: Option<CodemodeRemoteLifecycle>,
+    ) -> BoxFuture<'static, Result<(), String>> {
         let wasm = self.wasm.clone();
         Box::pin(async move {
             let wrapped: CodemodeRemoteExchange = Arc::new(move |messages| {
                 let exchange = Arc::clone(&exchange);
                 Box::pin(async move { clone_reply((exchange)(clone_messages(messages)).await) })
             });
-            serve_codemode_remote(
-                clone_request(request),
-                wrapped,
-                CodemodeServeOptions {
-                    wasm,
-                    max_interrupt_budget: Some(INTERRUPT_BUDGET),
-                    max_memory_limit_bytes: None,
-                },
-            )
-            .await;
+            let options = CodemodeServeOptions {
+                wasm,
+                max_interrupt_budget: Some(INTERRUPT_BUDGET),
+                max_memory_limit_bytes: None,
+            };
+            let request = clone_request(request);
+            match lifecycle {
+                Some(lifecycle) => {
+                    serve_codemode_remote_with_lifecycle(request, wrapped, options, lifecycle)
+                        .await;
+                }
+                None => serve_codemode_remote(request, wrapped, options).await,
+            }
             Ok(())
         })
     }
@@ -309,7 +332,7 @@ async fn embedded_sources_parse_as_javascript() {
     // TS: `new vm.Script(PRELUDE_SOURCE)`。Rust 侧让 VM 自己编译同一份源码：`new Function`
     // 只编译不执行，语法错误会抛出——与 `vm.Script` 的解析语义一致。
     let source = kiana_codemode::runtime::prelude_source::PRELUDE_SOURCE;
-    let literal = serde_json::to_string(source).expect("the prelude serializes");
+    let literal = kiana_json::js_quote(source);
     let sandbox = create_sandbox(Backend::Inline, vec![]).await;
     let result = run(
         &sandbox,
@@ -641,7 +664,8 @@ async fn formats_stacks_like_v8_without_prelude_frames() {
             }
             other => panic!("{backend:?}: expected a text item, got {other:?}"),
         }
-        let printed = serde_json::to_string(&error.output).expect("output serializes");
+        let output = serde_json::to_value(&error.output).expect("output serializes");
+        let printed = kiana_json::stringify_native(&output);
         assert!(!printed.contains("codemode-prelude.js"), "{backend:?}");
         sandbox.close().await;
     }
@@ -761,15 +785,17 @@ async fn runs_concurrent_calls_and_lists_tool_names() {
     }
 }
 
-/// `exposes tools under normalized identifiers and lists them in ALL_TOOLS`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exposes_tools_under_normalized_identifiers_and_lists_them_in_all_tools() {
+async fn exposes_exact_names_and_unambiguous_aliases_for_all_registered_tools() {
     for backend in BACKENDS {
         let sandbox = create_sandbox(
             backend,
             vec![
                 described("my-tool", "Dashes", "dash"),
-                described("my_tool", "Shadowed", "underscore"),
+                described("my_tool", "Underscore", "underscore"),
+                described("搜索文档", "Search", "search"),
+                described("读取文件", "Read", "read"),
+                described("some-tool", "Alias", "alias"),
                 described("mcp__docs__search", "", "mcp"),
             ],
         )
@@ -778,9 +804,13 @@ async fn exposes_tools_under_normalized_identifiers_and_lists_them_in_all_tools(
             &sandbox,
             r#"
 				try { ALL_TOOLS.push({}); } catch {}
+				let ambiguity;
+				try { await tools.____(); } catch (error) { ambiguity = error.message; }
 				return {
 					all: ALL_TOOLS,
-					calls: [await tools.my_tool(), await tools["my-tool"](), await tools.mcp__docs__search()],
+					ambiguity,
+					calls: [await tools.my_tool(), await tools["my-tool"](), await tools["搜索文档"](),
+						await tools["读取文件"](), await tools.some_tool(), await tools.mcp__docs__search()],
 				};
 			"#,
         )
@@ -788,15 +818,27 @@ async fn exposes_tools_under_normalized_identifiers_and_lists_them_in_all_tools(
         let value = value_of(&result);
         assert_eq!(
             value["calls"],
-            json!(["dash", "dash", "mcp"]),
+            json!(["underscore", "dash", "search", "read", "alias", "mcp"]),
             "{backend:?}"
         );
-        let all = value["all"].as_array().expect("an array");
-        assert_eq!(all.len(), 2, "{backend:?}: {all:?}");
-        assert_eq!(all[0]["name"], json!("my_tool"), "{backend:?}");
-        assert_eq!(all[0]["description"], json!("Dashes"), "{backend:?}");
-        assert_eq!(all[1]["name"], json!("mcp__docs__search"), "{backend:?}");
-        assert_eq!(all[1]["description"], json!(""), "{backend:?}");
+        assert_eq!(
+            value["all"],
+            json!([
+                {"name": "my-tool", "rawName": "my-tool", "description": "Dashes"},
+                {"name": "my_tool", "rawName": "my_tool", "description": "Underscore"},
+                {"name": "搜索文档", "rawName": "搜索文档", "description": "Search"},
+                {"name": "读取文件", "rawName": "读取文件", "description": "Read"},
+                {"name": "some_tool", "rawName": "some-tool", "description": "Alias"},
+                {"name": "mcp__docs__search", "rawName": "mcp__docs__search", "description": ""},
+            ]),
+            "{backend:?}"
+        );
+        let ambiguity = value["ambiguity"]
+            .as_str()
+            .expect("explicit ambiguity error");
+        assert!(ambiguity.contains("matches multiple tools"), "{ambiguity}");
+        assert!(ambiguity.contains(r#"tools["搜索文档"]"#), "{ambiguity}");
+        assert!(ambiguity.contains(r#"tools["读取文件"]"#), "{ambiguity}");
         sandbox.close().await;
     }
 }
@@ -816,6 +858,46 @@ async fn passes_undefined_arguments_and_results_through() {
         )
         .await;
         assert_eq!(value_of(&result), json!([null, null]), "{backend:?}");
+        sandbox.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn top_level_call_limits_apply_to_no_argument_tools_on_all_backends() {
+    let limits = CodemodeToolCallLimits {
+        max_concurrent_calls: 1,
+        max_total_calls: 1,
+    };
+    for backend in BACKENDS {
+        let list_items = CodemodeTool {
+            input_schema: Some(json!({"type": "object", "additionalProperties": false})),
+            ..tool("list_items", |_args, _| {
+                Box::pin(async { Ok(json!([1, 2])) })
+            })
+        };
+        let sandbox = match create_sandbox(backend, vec![list_items]).await {
+            Sandbox::Worker(sandbox) => Sandbox::Worker(sandbox.with_tool_call_limits(limits)),
+            Sandbox::Inline(sandbox) => Sandbox::Inline(sandbox.with_tool_call_limits(limits)),
+            Sandbox::Remote(sandbox) => Sandbox::Remote(sandbox.with_tool_call_limits(limits)),
+        };
+        let result = run(&sandbox, "return await tools.list_items()").await;
+        let CodemodeResult::Ok(result) = result else {
+            panic!("{backend:?}: {result:?}");
+        };
+        assert_eq!(result.value, Some(json!([1, 2])), "{backend:?}");
+
+        let result = run(
+            &sandbox,
+            "await tools.list_items(); return await tools.list_items()",
+        )
+        .await;
+        let failure = err_of(&result);
+        assert_eq!(failure.error.name.as_deref(), Some("ToolCallLimitExceeded"));
+        assert!(
+            failure.error.message.contains("total tool calls"),
+            "{failure:?}"
+        );
+        assert_eq!(call_names(&result), ["list_items"], "{backend:?}");
         sandbox.close().await;
     }
 }
@@ -875,27 +957,47 @@ async fn rejects_calls_to_unknown_tools() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aborts_unawaited_calls_when_the_script_returns() {
     for backend in BACKENDS {
-        let aborted = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let aborted = Arc::new(tokio::sync::Notify::new());
         let slow = {
+            let started = Arc::clone(&started);
             let aborted = Arc::clone(&aborted);
             tool("slow", move |_args, context| {
+                let started = Arc::clone(&started);
                 let aborted = Arc::clone(&aborted);
                 Box::pin(async move {
+                    started.notify_one();
                     context.signal.cancelled().await;
-                    aborted.store(true, Ordering::SeqCst);
+                    aborted.notify_one();
                     Err("aborted".to_string())
                 })
             })
         };
-        let sandbox = create_sandbox(backend, vec![slow]).await;
-        let result = run(&sandbox, "tools.slow(); return 'early'").await;
+        let wait_started = tool("wait_started", move |_, _| {
+            let started = Arc::clone(&started);
+            Box::pin(async move {
+                started.notified().await;
+                Ok(Value::Null)
+            })
+        });
+        let sandbox = create_sandbox(backend, vec![slow, wait_started]).await;
+        let result = run(
+            &sandbox,
+            "tools.slow(); await tools.wait_started(); return 'early'",
+        )
+        .await;
         assert_eq!(value_of(&result), json!("early"), "{backend:?}");
         assert_eq!(
             call_statuses(&result),
-            vec![("slow".to_string(), CodemodeCallStatus::Cancelled)],
+            vec![
+                ("slow".to_string(), CodemodeCallStatus::Cancelled),
+                ("wait_started".to_string(), CodemodeCallStatus::Ok),
+            ],
             "{backend:?}"
         );
-        assert!(aborted.load(Ordering::SeqCst), "{backend:?}");
+        tokio::time::timeout(Duration::from_secs(5), aborted.notified())
+            .await
+            .expect("the running tool observed cancellation");
         sandbox.close().await;
     }
 }
@@ -905,12 +1007,19 @@ async fn aborts_unawaited_calls_when_the_script_returns() {
 async fn names_close_matches_when_a_script_reads_a_tool_that_does_not_exist() {
     for backend in BACKENDS {
         let sandbox = create_sandbox(backend, vec![echo(), described("web-search", "", "")]).await;
+        let echo_hint = attempt(&sandbox, "tools.Echo").await;
         assert_eq!(
-            attempt(&sandbox, "tools.Echo").await,
+            echo_hint,
             json!(
-                "tools.Echo does not exist. Did you mean tools.echo? ALL_TOOLS lists every tool; searchTools(query) finds tools by topic. Check for a member with \"Echo\" in tools."
+                "tools.Echo does not exist. Did you mean tools.echo? Use ALL_TOOLS to see the available tool names. Check for a member with \"Echo\" in tools."
             ),
             "{backend:?}"
+        );
+        assert!(
+            !echo_hint
+                .as_str()
+                .expect("a message")
+                .contains("searchTools")
         );
         let websearch = attempt(&sandbox, "tools.websearch").await;
         assert!(
@@ -1297,7 +1406,7 @@ async fn rejects_invalid_and_reserved_global_names() {
                 "{backend:?}: {error}"
             ),
         }
-        for name in ["not-valid", "tools", "console"] {
+        for name in ["not-valid", "tools", "console", "sleep", "sleep.custom"] {
             let base = CodemodeSandboxBaseOptions {
                 globals: Some(vec![tool(name, |_args, _context| {
                     Box::pin(async { Ok(Value::Null) })
@@ -1429,14 +1538,8 @@ async fn terminates_a_microtask_spinning_loop_on_timeout() {
     }
 }
 
-/// spec §A.5.2（Rust 回归）：inline 的 VM 跑在调用线程上，脚本纯计算期间宿主事件循环不跑，
-/// 所以 `timeoutMs` 与 abort 信号都不起作用——纯计算只能被中断预算停下。
-///
-/// TS 的 `sandbox.test.ts` 在三个后端上只断言 `kind: "timeout"`（worker 靠 deadline，inline
-/// 靠预算，两者都是 timeout），因此矩阵看不出这条语义。Rust 的 VM 在专用线程上，如果不显式
-/// 占住宿主事件循环，deadline 与 abort 会在计算中途触发（评审发现的偏差）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inline_ignores_the_deadline_and_abort_signal_while_the_script_computes() {
+async fn inline_enforces_the_script_deadline_during_computation() {
     const COMPUTE: &str =
         "const t = performance.now(); while (performance.now() - t < 1500) {} return 'done'";
     let wasm = wasm().await;
@@ -1447,7 +1550,6 @@ async fn inline_ignores_the_deadline_and_abort_signal_while_the_script_computes(
     })
     .expect("valid inline options");
 
-    // deadline 在计算期间到点：不起作用，脚本返回自己的结果。
     let result = sandbox
         .execute(
             COMPUTE,
@@ -1458,7 +1560,13 @@ async fn inline_ignores_the_deadline_and_abort_signal_while_the_script_computes(
         )
         .await
         .expect("sandbox is open");
-    assert_eq!(value_of(&result), json!("done"));
+    assert_eq!(err_of(&result).error.kind, CodemodeErrorKind::Timeout);
+    assert!(
+        err_of(&result)
+            .error
+            .message
+            .contains("Execution timed out after 200 ms")
+    );
 
     // abort 在计算期间到达：同样不起作用。
     let token = CancellationToken::new();
@@ -1482,12 +1590,8 @@ async fn inline_ignores_the_deadline_and_abort_signal_while_the_script_computes(
     sandbox.close().await;
 }
 
-/// spec §A.5.2（Rust 回归）：deadline 在计算期间到点时不能取代中断预算的报告。
-///
-/// TS 里 `setTimeout` 回调要等 VM 让出宿主才运行，那时预算耗尽的 crash 已经把执行结算成
-/// `Execution exceeded its interrupt budget of N`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inline_reports_the_interrupt_budget_when_the_deadline_passed_during_compute() {
+async fn inline_reports_the_interrupt_budget_when_it_is_exhausted() {
     let wasm = wasm().await;
     let sandbox = InlineCodemodeSandbox::new(InlineCodemodeSandboxOptions {
         base: CodemodeSandboxBaseOptions::default(),
@@ -1500,7 +1604,7 @@ async fn inline_reports_the_interrupt_budget_when_the_deadline_passed_during_com
         .execute(
             "while (true) {}",
             CodemodeExecuteOptions {
-                timeout_ms: Some(200.0),
+                timeout_ms: Some(f64::INFINITY),
                 ..Default::default()
             },
         )
@@ -1508,12 +1612,137 @@ async fn inline_reports_the_interrupt_budget_when_the_deadline_passed_during_com
         .expect("sandbox is open");
     let error = err_of(&result);
     assert_eq!(error.error.kind, CodemodeErrorKind::Timeout);
-    assert_eq!(
-        error.error.message,
-        format!("Execution exceeded its interrupt budget of {INTERRUPT_BUDGET}")
+    assert!(
+        error
+            .error
+            .message
+            .contains(&format!("{INTERRUPT_BUDGET} interrupt checks"))
     );
+    assert!(error.error.message.contains("before the first host call"));
     assert!(started.elapsed() < Duration::from_secs(10));
     sandbox.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_names_pending_tools_and_counts_the_completed_step() {
+    for backend in BACKENDS {
+        let sandbox = new_sandbox(
+            backend,
+            create_options(
+                vec![
+                    echo(),
+                    tool("blocked", |_, _| Box::pin(std::future::pending())),
+                ],
+                1_000.0,
+            ),
+        )
+        .await;
+        let result = run(&sandbox, "await tools.echo(1); await tools.blocked();").await;
+        let error = err_of(&result);
+        assert_eq!(error.error.kind, CodemodeErrorKind::Timeout, "{backend:?}");
+        let message = &error.error.message;
+        assert!(
+            message.contains("tool \"blocked\" (call #2)"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("1 of 2 host call steps answered"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("reduce each batch"),
+            "{backend:?}: {message}"
+        );
+        sandbox.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_output_that_exhausts_memory_names_the_call_and_heap_limit() {
+    for backend in BACKENDS {
+        let waiting_started = Arc::new(tokio::sync::Notify::new());
+        let wait_for_both_calls = Arc::clone(&waiting_started);
+        let sandbox = new_sandbox(
+            backend,
+            CodemodeSandboxBaseOptions {
+                tools: Some(vec![
+                    tool("large", move |_, _| {
+                        let wait_for_both_calls = Arc::clone(&wait_for_both_calls);
+                        Box::pin(async move {
+                            wait_for_both_calls.notified().await;
+                            Ok(Value::String("x".repeat(3 << 20)))
+                        })
+                    }),
+                    tool("waiting", move |_, _| {
+                        waiting_started.notify_one();
+                        Box::pin(std::future::pending())
+                    }),
+                ]),
+                memory_limit_bytes: Some((2 << 20) as f64),
+                ..Default::default()
+            },
+        )
+        .await;
+        let result = run(
+            &sandbox,
+            "return await Promise.all([tools.large(), tools.waiting()]);",
+        )
+        .await;
+        let error = err_of(&result);
+        let message = &error.error.message;
+        assert!(
+            message.contains("Sandbox memory limit exceeded (2 MiB)"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("While processing the result from tool \"large\" (call #1)"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("tool \"waiting\" (call #2)"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("1 of 2 host call steps answered"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("smaller batches"),
+            "{backend:?}: {message}"
+        );
+        sandbox.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn microtask_failures_keep_the_exception_and_recent_call() {
+    for backend in BACKENDS {
+        let sandbox = create_sandbox(backend, vec![echo()]).await;
+        let result = run(
+            &sandbox,
+            "await tools.echo(1); queueMicrotask(() => { throw new TypeError('bad step'); });",
+        )
+        .await;
+        let error = err_of(&result);
+        let message = &error.error.message;
+        assert!(
+            message.contains("JavaScript microtask failed: TypeError: bad step"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("tool \"echo\" (call #1)"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("1 of 1 host call steps answered"),
+            "{backend:?}: {message}"
+        );
+        assert!(
+            message.contains("reduce each batch"),
+            "{backend:?}: {message}"
+        );
+        sandbox.close().await;
+    }
 }
 
 /// 最近一次执行拿到的 `events` 弱引用（见 [`track_events`]）。
@@ -1813,79 +2042,170 @@ async fn aborts_via_signal_and_cancels_in_flight_calls() {
     }
 }
 
-/// `fails a script whose output passes the limits, even if it catches the error`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fails_a_script_whose_output_passes_the_limits_even_if_it_catches_the_error() {
+async fn output_overflow_keeps_the_head_tail_result_and_store() {
     for backend in BACKENDS {
-        // TS 的 `createSandbox()` 用默认的 10 s deadline：脚本在一个 deadline 内就会撞上输出
-        // 上限（100 000 项 / 16 MiB 文本）。Rust 侧曾因输出桥（每条消息 12 次 wasm 调用）在
-        // debug 构建里慢 10 倍以上而放宽成 120 s；`[profile.dev.package.wasmtime]` 打开优化后
-        // 恢复 TS 的 deadline，不能再用放宽期限掩盖行为差异（hosts 设 10 s 时 TS 报的是输出
-        // 上限的 script RangeError，不是 timeout）。
-        let sandbox = new_sandbox(backend, create_options(vec![], 10_000.0)).await;
+        let sandbox = create_sandbox(backend, vec![]).await;
         for print in [
             "text(s)",
             "console.log(s)",
-            "image(\"data:image/png;base64,\" + p)",
+            r#"image("data:image/png;base64," + p)"#,
         ] {
             let result = run(
                 &sandbox,
                 &format!(
                     r#"
-					const s = "x".repeat(1 << 20);
-					const p = "iVBORw0KGgoA" + "A".repeat(1 << 20);
-					for (;;) {{ try {{ {print}; }} catch {{}} }}
-				"#
+                    store("before", 1);
+                    text("head");
+                    const s = "x".repeat(1 << 20);
+                    const p = "iVBORw0KGgoA" + "A".repeat(1 << 20);
+                    for (let i = 0; i < 18; i++) {{ {print}; }}
+                    text("tail");
+                    store("after", 2);
+                    return 3;
+                    "#
                 ),
             )
             .await;
-            let error = err_of(&result);
-            assert_eq!(error.error.kind, CodemodeErrorKind::Script, "{backend:?}");
-            assert_eq!(
-                error.error.name.as_deref(),
-                Some("RangeError"),
-                "{backend:?}"
-            );
-            assert!(
-                error.error.message.contains("script output exceeded"),
-                "{backend:?}: {}",
-                error.error.message
-            );
-            let chars: usize = error
+            let ok = ok_of(&result);
+            assert_eq!(ok.output.first(), Some(&CodemodeOutputItem::text("head")));
+            assert_eq!(ok.output.last(), Some(&CodemodeOutputItem::text("tail")));
+            assert!(ok.output.iter().any(|item| {
+                matches!(item, CodemodeOutputItem::Text { text, .. } if text.contains("output truncated"))
+            }));
+            let chars: usize = ok
                 .output
                 .iter()
                 .map(|item| match item {
-                    CodemodeOutputItem::Text { text, .. } => text.len(),
-                    CodemodeOutputItem::Image { data, .. } => data.len(),
+                    CodemodeOutputItem::Text { text, .. } => text.encode_utf16().count(),
+                    CodemodeOutputItem::Image { data, .. } => {
+                        assert_eq!(data.len(), (1 << 20) + 12, "image remains intact");
+                        data.len()
+                    }
                 })
                 .sum();
             assert!(
                 chars <= kiana_codemode::MAX_OUTPUT_CHARS,
                 "{backend:?}: {chars}"
             );
-            assert!(
-                chars > kiana_codemode::MAX_OUTPUT_CHARS - (2 << 20),
-                "{backend:?}: {chars}"
-            );
+            assert_eq!(ok.value, Some(json!(3)));
+            assert_eq!(ok.store_writes.set.get("before"), Some(&json!(1)));
+            assert_eq!(ok.store_writes.set.get("after"), Some(&json!(2)));
         }
-
-        let empty = run(&sandbox, "for (;;) text(\"\");").await;
-        let error = err_of(&empty);
-        assert_eq!(
-            error.error.name.as_deref(),
-            Some("RangeError"),
-            "{backend:?}: kind={:?} message={:?} output={}",
-            error.error.kind,
-            error.error.message,
-            error.output.len()
-        );
-        assert_eq!(
-            error.output.len(),
-            kiana_codemode::MAX_OUTPUT_ITEMS,
-            "{backend:?}"
-        );
         sandbox.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_item_overflow_keeps_recent_output() {
+    let sandbox = create_sandbox(Backend::Worker, vec![]).await;
+    let result = run(
+        &sandbox,
+        r#"text("head"); for (let i = 0; i < 100001; i++) text(""); text("tail");"#,
+    )
+    .await;
+    let items = &ok_of(&result).output;
+    assert_eq!(items.len(), kiana_codemode::MAX_OUTPUT_ITEMS);
+    assert_eq!(items.first(), Some(&CodemodeOutputItem::text("head")));
+    assert_eq!(items.last(), Some(&CodemodeOutputItem::text("tail")));
+    assert!(items.iter().any(|item| {
+        matches!(item, CodemodeOutputItem::Text { text, .. } if text.contains("output truncated"))
+    }));
+    sandbox.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_output_budget_preserves_unicode_on_both_sides_of_an_oversized_item() {
+    let sandbox = create_sandbox(Backend::Worker, vec![]).await;
+    let result = run(
+        &sandbox,
+        r#"// @options: {"max_output_tokens": 2}
+text("a😀😀xxxxxxxx😀😀z");"#,
+    )
+    .await;
+    let items = &ok_of(&result).output;
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0], CodemodeOutputItem::text("a😀"));
+    assert!(
+        matches!(&items[1], CodemodeOutputItem::Text { text, .. } if text.contains("output truncated"))
+    );
+    assert_eq!(items[2], CodemodeOutputItem::text("😀😀z"));
+    sandbox.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sleep_resumes_and_rejects_delays_past_the_script_budget() {
+    for backend in BACKENDS {
+        let sandbox = create_sandbox(backend, vec![]).await;
+        let result = run(
+            &sandbox,
+            "const start = Date.now(); await sleep(30); return Date.now() - start;",
+        )
+        .await;
+        assert!(
+            ok_of(&result)
+                .value
+                .as_ref()
+                .and_then(Value::as_i64)
+                .unwrap()
+                >= 20
+        );
+        assert!(ok_of(&result).calls.is_empty());
+
+        let result = run(&sandbox, "await sleep(999999);").await;
+        assert!(
+            err_of(&result)
+                .error
+                .message
+                .contains("between 0 and 30000")
+        );
+
+        let result = run(&sandbox, "await sleep(20000);").await;
+        assert!(
+            err_of(&result)
+                .error
+                .message
+                .contains("remaining script time")
+        );
+
+        let result = run(&sandbox, "await sleep(-1);").await;
+        assert!(err_of(&result).error.message.contains("non-negative delay"));
+        sandbox.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_sleep_is_cancelled_and_does_not_commit_store() {
+    let notified = Arc::new(tokio::sync::Notify::new());
+    let ready = {
+        let notified = Arc::clone(&notified);
+        tool("ready", move |_, _| {
+            let notified = Arc::clone(&notified);
+            Box::pin(async move {
+                notified.notify_one();
+                Ok(Value::Null)
+            })
+        })
+    };
+    let sandbox = create_sandbox(Backend::Worker, vec![ready]).await;
+    let signal = CancellationToken::new();
+    let execution = sandbox.base().execute(
+        r#"store("unfinished", 1); await Promise.all([sleep(5000), tools.ready()]);"#,
+        CodemodeExecuteOptions {
+            signal: Some(signal.clone()),
+            ..Default::default()
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), notified.notified())
+        .await
+        .expect("script reached the parallel sleep");
+    signal.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), execution)
+        .await
+        .expect("sleep released promptly on abort")
+        .expect("sandbox is open");
+    assert_eq!(err_of(&result).error.kind, CodemodeErrorKind::Aborted);
+    sandbox.close().await;
 }
 
 /// `rejects execute after close`。
@@ -1968,7 +2288,15 @@ async fn turns_deep_recursion_into_a_catchable_range_error() {
 /// 2400 层才变成可 catch 的 script `RangeError`），worker 的边界也比 TS 早约 7%。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deep_c_recursion_uses_the_ts_stack_boundary_per_backend() {
-    let nested = |depth: usize| format!("return {}1{}", "[".repeat(depth), "]".repeat(depth));
+    // Return a scalar so this exercises guest parser recursion independently of
+    // the host JSON bridge's nesting limit.
+    let nested = |depth: usize| {
+        format!(
+            "return ({}1{}).length",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
     let stringify = |depth: usize| {
         format!("let v=1;for(let i=0;i<{depth};i++)v=[v];return JSON.stringify(v).length")
     };
@@ -1978,8 +2306,9 @@ async fn deep_c_recursion_uses_the_ts_stack_boundary_per_backend() {
         let on_calling_thread = matches!(backend, Backend::Inline | Backend::Remote);
 
         // TS 在这两处都成功（worker 与 inline 的差别还看不出来）。
-        assert!(
-            value_of(&run(&sandbox, &nested(400)).await).is_array(),
+        assert_eq!(
+            value_of(&run(&sandbox, &nested(400)).await),
+            json!(1),
             "{backend:?}"
         );
         assert_eq!(
@@ -1998,7 +2327,7 @@ async fn deep_c_recursion_uses_the_ts_stack_boundary_per_backend() {
                 "{backend:?}"
             );
         } else {
-            assert!(value_of(&result).is_array(), "{backend:?}");
+            assert_eq!(value_of(&result), json!(1), "{backend:?}");
         }
 
         // 6000 层 `JSON.stringify`：同一处分界（TS inline/remote 失败，worker 成功）。
@@ -2344,7 +2673,7 @@ async fn reports_a_missing_worker_file_as_a_sandbox_error() {
     let error = err_of(&result);
     assert_eq!(error.error.kind, CodemodeErrorKind::Sandbox);
     assert!(
-        error.error.message.contains("Cannot find module"),
+        error.error.message.contains("Worker entry file not found"),
         "{}",
         error.error.message
     );
@@ -2458,5 +2787,77 @@ async fn reports_a_broken_bridge_as_a_sandbox_error() {
             "{message}: {}",
             error.error.message
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_events_and_completes_two_windows_of_parallel_calls() {
+    use kiana_codemode::CodemodeEvent;
+
+    for backend in BACKENDS {
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        let tool_permits = Arc::clone(&permits);
+        let sandbox = create_sandbox(
+            backend,
+            vec![CodemodeTool::new(
+                "gated",
+                Arc::new(move |value, _| {
+                    let permits = Arc::clone(&tool_permits);
+                    Box::pin(async move {
+                        permits.acquire().await.unwrap().forget();
+                        Ok(value)
+                    })
+                }),
+            )],
+        )
+        .await;
+
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let result = sandbox.base().execute_with_events(
+            r#"console.log("batch started");
+            const results = await Promise.allSettled(
+                Array.from({ length: 64 }, (_, index) => tools.gated(index))
+            );
+            return results.filter(result => result.status === "fulfilled").length;"#,
+            CodemodeExecuteOptions::default(),
+            Arc::new(move |event| send.send(event).unwrap()),
+        );
+        tokio::time::timeout(Duration::from_secs(60), async {
+            assert_eq!(events.recv().await, Some(CodemodeEvent::PreparingSandbox));
+            assert_eq!(events.recv().await, Some(CodemodeEvent::Running));
+            assert_eq!(
+                events.recv().await,
+                Some(CodemodeEvent::ConsoleOutput {
+                    text: "batch started".to_string()
+                }),
+            );
+            let mut started = std::collections::HashSet::new();
+            for _ in 0..32 {
+                let Some(CodemodeEvent::ToolCallStart { id, name }) = events.recv().await else {
+                    panic!("expected a tool start on {backend:?}");
+                };
+                assert_eq!(name, "gated");
+                assert!(started.insert(id));
+            }
+            assert!(events.try_recv().is_err(), "{backend:?}");
+            permits.add_permits(64);
+            for _ in 0..96 {
+                match events.recv().await {
+                    Some(CodemodeEvent::ToolCallStart { id, .. }) => assert!(started.insert(id)),
+                    Some(CodemodeEvent::ToolCallFinish { id, call }) => {
+                        assert!(started.remove(&id));
+                        assert_eq!(call.status, CodemodeCallStatus::Ok);
+                    }
+                    event => panic!("unexpected event {event:?} on {backend:?}"),
+                }
+            }
+            assert!(started.is_empty());
+            let result = result.await.unwrap();
+            assert_eq!(value_of(&result), json!(64), "{backend:?}");
+            assert_eq!(call_names(&result).len(), 64, "{backend:?}");
+        })
+        .await
+        .expect("the queued batch must complete");
+        sandbox.close().await;
     }
 }

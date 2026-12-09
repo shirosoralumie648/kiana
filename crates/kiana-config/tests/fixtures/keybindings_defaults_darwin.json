@@ -32,8 +32,7 @@
   "tui.editor.cursorWordLeft": {
     "defaultKeys": [
       "alt+left",
-      "ctrl+left",
-      "alt+b"
+      "ctrl+left"
     ],
     "description": "Move cursor word left"
   },
@@ -126,6 +125,10 @@
     "defaultKeys": "ctrl+-",
     "description": "Undo"
   },
+  "tui.editor.expandPaste": {
+    "defaultKeys": "alt+e",
+    "description": "Expand folded paste"
+  },
   "tui.input.newLine": {
     "defaultKeys": [
       "shift+enter",
@@ -173,27 +176,33 @@
     "description": "Cancel selection"
   },
   "tui.altScreen.pageUp": {
-    "defaultKeys": "pageUp",
+    "defaultKeys": [
+      "pageUp",
+      "alt+u"
+    ],
     "description": "Scroll viewport up one page"
   },
   "tui.altScreen.pageDown": {
-    "defaultKeys": "pageDown",
+    "defaultKeys": [
+      "pageDown",
+      "alt+i"
+    ],
     "description": "Scroll viewport down one page"
   },
   "tui.altScreen.halfPageUp": {
-    "defaultKeys": [],
+    "defaultKeys": "alt+h",
     "description": "Scroll viewport up half a page"
   },
   "tui.altScreen.halfPageDown": {
-    "defaultKeys": [],
+    "defaultKeys": "alt+l",
     "description": "Scroll viewport down half a page"
   },
   "tui.altScreen.lineUp": {
-    "defaultKeys": [],
+    "defaultKeys": "alt+j",
     "description": "Scroll viewport up one line"
   },
   "tui.altScreen.lineDown": {
-    "defaultKeys": [],
+    "defaultKeys": "alt+g",
     "description": "Scroll viewport down one line"
   },
   "tui.altScreen.previousPrompt": {
@@ -223,6 +232,7 @@
   },
   "tui.altScreen.searchPrevious": {
     "defaultKeys": [
+      "alt+r",
       "shift+enter",
       "ctrl+shift+g"
     ],
@@ -233,12 +243,22 @@
     "description": "Close transcript search"
   },
   "tui.altScreen.top": {
-    "defaultKeys": "ctrl+home",
+    "defaultKeys": [
+      "alt+,",
+      "ctrl+home"
+    ],
     "description": "Scroll viewport to top"
   },
   "tui.altScreen.bottom": {
-    "defaultKeys": "ctrl+end",
+    "defaultKeys": [
+      "alt+.",
+      "ctrl+end"
+    ],
     "description": "Scroll viewport to bottom"
+  },
+  "tui.altScreen.toggleMouse": {
+    "defaultKeys": "ctrl+\\",
+    "description": "Switch between app mouse capture and native terminal selection (terminals may also support Shift/Option-drag)"
   },
   "app.interrupt": {
     "defaultKeys": "escape",

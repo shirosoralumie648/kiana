@@ -1,4 +1,4 @@
-//! describe: "partial-json 0.1.7" —— parseStreamingJson 的第 3/4 级回退
+//! 基于 partial-json 0.1.7 黄金值的部分解析测试。
 //!
 //! fixture 记录 `partial-json@0.1.7 parse(input)`（`Allow.ALL`）的 value / error.class /
 //! error.message 与结果对象的自有键。
@@ -38,6 +38,23 @@ fn partial_json_fixture() {
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().expect("cases") {
         let input = case["input"].as_str().expect("input");
+        // KJ-01 修复小数截断和 "__proto__" 丢键。原夹具保留历史行为。
+        let corrected = match input {
+            "12." => Some("12"),
+            r#"{"__proto__":1,"a":2}"# | r#"{"__proto__":{"x":1},"a":2}"# => Some(input),
+            _ => None,
+        };
+        if let Some(expected) = corrected {
+            let value = parse_partial(input).unwrap();
+            let expected_value = kiana_json::js_parse::parse(expected).unwrap();
+            assert_eq!(stringify(&value), expected, "{input:?}");
+            assert_eq!(
+                js_key_order(&value),
+                js_key_order(&expected_value),
+                "{input:?}"
+            );
+            continue;
+        }
         match parse_partial(input) {
             Ok(value) => {
                 if !case["error"].is_null() {
@@ -106,20 +123,14 @@ fn empty_input_message_uses_untrimmed_text() {
 }
 
 #[test]
-fn proto_key_is_dropped_like_a_javascript_prototype_set() {
-    // partial-json 用 `obj[key] = value`：`__proto__` 改的是原型，不是自有键，因此被丢弃。
-    // 这与 `JSON.parse` 相反（后者保留 `__proto__` 为普通自有键）。
-    let value = parse_partial(r#"{"__proto__":{"x":1},"a":2}"#).unwrap();
-    assert_eq!(stringify(&value), r#"{"a":2}"#);
-    assert_eq!(
-        stringify(&kiana_json::js_parse::parse(r#"{"__proto__":{"x":1},"a":2}"#).unwrap()),
-        r#"{"__proto__":{"x":1},"a":2}"#
-    );
+fn proto_key_is_preserved_in_partial_objects() {
+    let value = parse_partial(r#"{"__proto__":{"x":1},"a":2"#).unwrap();
+    assert_eq!(stringify(&value), r#"{"__proto__":{"x":1},"a":2}"#);
+    assert_eq!(js_key_order(&value), ["__proto__", "a"]);
 }
 
 #[test]
-fn streaming_second_fallback_uses_repaired_text() {
-    // `{"a":"\url{x}"}` 严格解析失败、修复后成功 -> 第 2 级（parseJsonWithRepair）就返回。
+fn streaming_complete_flag_covers_terminal_string_repair() {
     let (value, from_strict) = kiana_json::js_parse::parse_streaming(r#"{"a":"\url{x}"}"#);
     assert!(from_strict);
     assert_eq!(stringify(&value), r#"{"a":"\\url{x}"}"#);
@@ -135,15 +146,13 @@ fn streaming_second_fallback_uses_repaired_text() {
 }
 
 #[test]
-fn second_string_fallback_error_escapes_as_a_v8_syntax_error() {
-    // `parseStr` 的第二次 `JSON.parse` 不在 try 里，因此它抛出的 V8 SyntaxError
-    // 原样逃逸：`SyntaxError.constructor.name === "SyntaxError"`，消息**不带**
-    // ` at position N` 后缀。`"a<TAB>b` 未闭合且含裸控制字符，两次补引号都救不回来。
+fn incomplete_string_preserves_the_current_tokens_syntax_error() {
+    // 部分解析入口沿用严格字符串校验，并报告当前 token 内的控制字符。
     let err = parse_partial("\"a\tb").unwrap_err();
     assert_eq!(err.kind, PartialErrorKind::Syntax);
     assert_eq!(
         err.message,
-        "Unterminated string in JSON at position 1 (line 1 column 2)"
+        "Bad control character in string literal in JSON at position 2 (line 1 column 3)"
     );
     // 补引号成功的例子（同样未闭合但没有控制字符）不会走到这里。
     assert_eq!(stringify(&parse_partial("\"abc").unwrap()), "\"abc\"");
@@ -167,11 +176,25 @@ fn top_level_number_errors_use_the_v8_message() {
 }
 
 #[test]
-fn prototype_key_drop_only_applies_to_own_property_writes() {
+fn unicode_code_units_are_not_truncated_in_literal_prefixes() {
     // 回归：`remaining_is_prefix_of` 曾把 UTF-16 code unit 截断成 Latin-1，
     // 使 `Ů` 之类被当作 `null` 的前缀而误判成 null。
     let err = parse_partial("\u{16e}").unwrap_err();
     assert_eq!(err.kind, PartialErrorKind::Malformed);
+}
+
+#[test]
+fn partial_number_suffix_recovery_obeys_the_num_mask() {
+    use kiana_json::js_parse::partial::{ALLOW_ALL, allow};
+
+    assert_eq!(
+        stringify(&parse("[123.,1E+,4", ALLOW_ALL).unwrap()),
+        "[123,1,4]"
+    );
+    assert_eq!(
+        stringify(&parse("[123.,1E+,4", ALLOW_ALL & !allow::NUM).unwrap()),
+        "[]"
+    );
 }
 
 // ---------------------------------------------------------------------------

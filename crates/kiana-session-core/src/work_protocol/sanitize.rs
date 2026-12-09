@@ -1,3 +1,5 @@
+//! Sanitizes control-plane display text and projects data that may be shown to clients.
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -122,6 +124,7 @@ fn skip_control_string(chars: &mut impl Iterator<Item = char>, allow_bell: bool)
     }
 }
 
+/// Recursively removes sensitive values and unsafe display content from a JSON value.
 pub fn sanitize_display(value: &mut Value, secrets: &[&str]) {
     match value {
         Value::String(text) => *text = sanitize_text(text, secrets),
@@ -163,6 +166,7 @@ fn sensitive_field(name: &str) -> bool {
         || name.ends_with("_secret")
 }
 
+/// Identifies keys treated as client-side color metadata.
 pub fn is_color_field(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.split('_')
@@ -171,6 +175,7 @@ pub fn is_color_field(name: &str) -> bool {
         || name.ends_with("colour")
 }
 
+/// Reports whether a JSON value contains any color metadata keys.
 pub fn has_no_color_fields(value: &Value) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -188,13 +193,14 @@ pub fn has_no_color_fields(value: &Value) -> bool {
     true
 }
 
+/// Resolves a wire enum value to a manifest-backed localization key.
 pub fn message_key(enum_name: &str, value: &str) -> &'static str {
     manifest()["message_keys"][enum_name][value]
         .as_str()
         .unwrap_or("state.unsupported")
 }
 
-wire_enum!(LinkResolution {
+wire_enum!("Outcome of resolving a desktop deep link.", LinkResolution {
     Valid => "Valid",
     Superseded => "Superseded",
     Expired => "Expired",
@@ -202,6 +208,7 @@ wire_enum!(LinkResolution {
     NotFound => "NotFound",
 });
 
+/// Parsed desktop navigation target and optional projection version information.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeepLink {
     pub work_uid: String,

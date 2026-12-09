@@ -1,7 +1,7 @@
 //! 对应 ca-cli：启动编排、参数解析、CLI 子命令、迁移、SDK 导出面；二进制 `kiana` 与 `kiana-rpc`。
 //!
 //! TS 源：packages/coding-agent/src/{cli.ts,rpc-entry.ts,main.ts,migrations.ts,index.ts,package-manager-cli.ts}
-//! 以及 `cli/**`、`experimental/source-resolver.ts`、`bun/**`。
+//! 以及 `cli/**`、`bun/**`。
 //!
 //! 两个二进制：
 //! - `kiana`（`src/main.rs`）：等价 `cli.ts` → `setup_cli()` + `main(argv)`；
@@ -25,7 +25,7 @@
 //! # 在系统中的位置
 //!
 //! 上游（本 crate 依赖）：`Cargo.toml` 列出的 workspace crate；其中 `kiana-session`
-//! 提供会话、`kiana-interactive`/`kiana-rpc-print` 提供两种前端、`kiana-extensions`
+//! 提供会话、`kiana-interactive`/`kiana-server` 提供两种前端、`kiana-extensions`
 //! 提供扩展运行时。
 //! 下游（使用本 crate）：本 crate 的两个二进制——`src/main.rs`（`kiana`）与
 //! `src/bin/kiana-rpc.rs`（`kiana-rpc`）；`kiana-evals` 则只通过 [`sdk_exports`] 构造
@@ -42,7 +42,7 @@
 //! - `ide`：`~/.kiana/ide/<port>.lock` 发现、MCP Streamable HTTP、contextUpdate 与
 //!   openDiff 往返；
 //! - `cron`：无人值守 cron 的调度表达式、持久化账本与 tick 调度器；
-//! - `bun`、`source_resolver`：documentation-only，只记录 TS 侧行为，没有运行期作用。
+//! - `bun`：documentation-only，只记录 TS 侧行为，没有运行期作用。
 //!
 //! # 核心类型与入口
 //!
@@ -61,10 +61,8 @@
 //!   `Output::process().flush().await`，排空 `output_guard` 的协议输出队列，否则尚未
 //!   flush 的字节会随进程退出丢失。同组的 [`Style`] 是 chalk v6 的 16 色样式，颜色
 //!   级别每进程只检测一次。
-//! - [`setup_cli`]：进程级一次性初始化（进程标题、`KIANA_CODING_AGENT`/`AI_AGENT`、
-//!   HTTP dispatcher、启动期 panic 钩子）。它用 `unsafe` 写环境变量，必须在创建任何
-//!   线程之前调用；`kiana-rpc` 不调用它（否则进程标题会被改成 `kiana`），而是按相同
-//!   顺序显式执行需要的部分。
+//! - [`setup_cli`]：设置进程标题并安装启动期 panic 钩子。两个二进制在创建线程前各自设置
+//!   `KIANA_CODING_AGENT` 和 `AI_AGENT`，RPC 入口保留自己的进程标题。
 //! - [`sdk_exports`]：除一个本地类型别名 `ContextEditableContent` 外全部是 `pub use`；本文件
 //!   再用 glob 把它整体提升到 crate 根，使
 //!   `kiana_coding_agent::AgentSession` 之类的路径与 TS `index.ts` 的导出面一致。
@@ -73,16 +71,15 @@
 //!
 //! # 一次典型调用（`kiana` 二进制）
 //!
-//! 1. `src/main.rs` 安装主题 JSON 校验器；
-//! 2. 调用 [`setup_cli`] 完成进程级初始化；
+//! 1. `src/main.rs` 直接处理普通 `--version` 和 `--help`；
+//! 2. 其他启动调用 [`setup_cli`] 完成进程级初始化；
 //! 3. 创建 `current_thread` tokio 运行时与 `LocalSet`——`AgentSession` 与扩展运行时是
 //!    `!Send`（后者基于线程本地的 `rquickjs` 引擎），TUI 类型基于 `Rc`；
-//! 4. 在 `LocalSet` 内**先**创建 `kiana_extensions::ExtensionHost`，让它存活到程序结束，
-//!    再 `await` [`main`]；
-//! 5. `Output::process().flush().await` 之后 `std::process::exit(code)`。
+//! 4. 在 `LocalSet` 内运行 [`main`]，加载启动设置后配置 HTTP，按需装配扩展引擎；
+//! 5. `Output::process().flush().await` 之后返回退出码。
 //!
 //! `kiana-rpc` 的差异：进程标题为 `kiana-rpc`、在用户参数前插入 `--mode rpc`，并直接
-//! 安装 panic 钩子、配置 HTTP dispatcher（因为它没有走 `setup_cli`）。
+//! 安装 panic 钩子（因为它没有走 `setup_cli`）。
 //!
 //! # 边界与失败模式
 //!
@@ -102,9 +99,12 @@
 pub mod app;
 pub mod bun;
 pub mod cli;
+pub mod connect_cli;
 pub mod credential_store_factory;
 pub mod cron;
+pub mod device_auth_cli;
 pub mod doctor;
+pub mod ephemeral;
 pub mod git_tools;
 pub mod ide;
 pub mod install_context;
@@ -117,14 +117,15 @@ pub mod protocol_cli;
 pub mod sdk_exports;
 pub mod self_update;
 pub mod sessions_cli;
-pub mod source_resolver;
 pub mod stats_cli;
+pub mod sync_cli;
 pub mod web;
 mod work_cli;
 mod worktree_cli;
 
 // `index.ts#main` / `MainOptions`。
-pub use app::{MainOptions, main};
+pub use app::{MainOptions, configure_offline_process, main};
+pub use kiana_extensions::{HostExtensionRuntime, ensure_extension_runtime};
 // `cli/setup.ts` 的进程级入口与共享基础设施。
 pub use cli::setup::{CliExit, Output, Style, setup_cli};
 // `index.ts` 的全量 SDK 再导出面。

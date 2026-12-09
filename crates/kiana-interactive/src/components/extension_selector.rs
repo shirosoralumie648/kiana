@@ -44,31 +44,31 @@
 //!   （测试 `extension_selector_clamps_and_never_wraps` 锁定）。
 //! * 倒计时与 `extension_input` 同一套规则：`timeout > 0.0` 且有 `tui` 句柄才创建，
 //!   构造时立即 tick 一次（标题马上带 `(Ns)`）；`dispose` 幂等，之后 `set_timer`
-//!   也不再恢复倒计时（见 `kiana-ui-kit` 的 `CountdownTimer` 文档）。
+//!   也不再恢复倒计时（见 `kiana-tui::ui_kit` 的 `CountdownTimer` 文档）。
 //! * 标题额外套了 `bold`；倒计时改写时同样保持粗体。
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use kiana_theme::ThemeColor;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Container};
-use kiana_ui_kit::countdown_timer::CountdownTimer;
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::{key_hint, raw_key_hint};
+use kiana_tui::ui_kit::countdown_timer::CountdownTimer;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::{key_hint, raw_key_hint};
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -240,7 +240,7 @@ impl ExtensionSelectorComponent {
     /// 安装宿主定时器（倒计时用）。
     ///
     /// 没有启用倒计时的实例是 no-op；`dispose` 之后再注入也不会恢复（见
-    /// `kiana-ui-kit` 的 `CountdownTimer::set_timer`）。
+    /// `kiana-tui::ui_kit` 的 `CountdownTimer::set_timer`）。
     pub fn set_timer(&mut self, timer: Box<dyn kiana_tui::tui::Timer>) {
         if let Some(countdown) = self.countdown.as_mut() {
             countdown.set_timer(timer);

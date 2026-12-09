@@ -19,13 +19,7 @@ use super::inbox::InboxView;
 use super::layout::BoardContent;
 use super::source::request;
 use super::store::{Workbench, project_error};
-
-const WP21_READ: &str =
-    "docs/plans/plan/v2/WP21-control-plane-protocol.v2.md#67-读面分区分页与只读下钻";
-const WP21_WRITE: &str =
-    "docs/plans/plan/v2/WP21-control-plane-protocol.v2.md#68-写面统一命令幂等与-cas";
-const WP15_COMMANDS: &str =
-    "docs/plans/plan/v2/WP15-commands-tui.v2.md#命令映射tui-词汇--wp21-封闭枚举wp15-唯一真源";
+use crate::workbench::WORK_GUIDE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAction {
@@ -59,6 +53,7 @@ pub struct RoutedCommand<'a> {
     pub args: Vec<&'a str>,
 }
 
+#[allow(clippy::result_large_err, reason = "Keep the UiError API")]
 pub fn parse(input: &str) -> Result<Option<RoutedCommand<'_>>, UiError> {
     let mut words = input.split_whitespace();
     if words.next() != Some("/work") {
@@ -80,10 +75,7 @@ pub fn keybinding(id: &str) -> Option<CommandRoute> {
                 index.parse::<usize>().ok()?.checked_sub(1)?,
             )));
         }
-        return parse(entry.slash_equivalent)
-            .ok()
-            .flatten()
-            .map(|route| route.route);
+        return parse(entry.slash_equivalent).ok()?.map(|route| route.route);
     }
     let mut action = id.strip_prefix("app.work.")?.split('.');
     let name = action.next().filter(|name| !name.is_empty())?;
@@ -117,6 +109,7 @@ pub fn candidate_focus_request(
     )
 }
 
+#[allow(clippy::result_large_err, reason = "Match the parser's error")]
 fn resolve(name: &str, args: &mut Vec<&str>) -> Result<CommandRoute, UiError> {
     use CommandRoute::{Approval, Detail, Local, Read, Work, WriteMethod};
     use LocalAction::{Board, CurrentRun, Focus, Help, Link, List, Open};
@@ -156,18 +149,18 @@ fn resolve(name: &str, args: &mut Vec<&str>) -> Result<CommandRoute, UiError> {
         ("receipts", "detail") => Detail(DetailKind::Receipt),
         ("approvals", "detail") => Detail(DetailKind::Approval),
         ("facts", "correct") => Work(FactCorrect),
-        ("facts", "invalidate") => blocked("S4", WP21_WRITE),
+        ("facts", "invalidate") => blocked("S4"),
         ("budget", "top-up" | "--top-up" | "top-up-temporary") => Work(BudgetTopupTemporary),
         ("budget", "top-up-permanent") => Work(BudgetTopupPermanent),
         ("budget", "accept-partial" | "--accept-partial") => Work(BudgetAcceptPartial),
         ("budget", "wait" | "--wait") => Work(BudgetWait),
-        ("budget", "release" | "--release") => blocked("S5", WP21_WRITE),
+        ("budget", "release" | "--release") => blocked("S5"),
         ("memory", "approve") => Work(MemoryCandidatePromote),
         ("memory", "suppress") => Work(MemoryCandidateDiscard),
-        ("memory", "delete" | "--search") => blocked("S5", WP21_WRITE),
-        ("handoff", "generate") => blocked("S5", WP21_WRITE),
+        ("memory", "delete" | "--search") => blocked("S5"),
+        ("handoff", "generate") => blocked("S5"),
         ("grants", "revoke") => WriteMethod("approval.revoke_grant"),
-        ("runs", "history" | "--all") => blocked("S4", WP21_READ),
+        ("runs", "history" | "--all") => blocked("S4"),
         _ => {
             consume_action = false;
             match name {
@@ -225,14 +218,12 @@ fn resolve(name: &str, args: &mut Vec<&str>) -> Result<CommandRoute, UiError> {
                         ApprovalDecision::Deny
                     })
                 }
-                "create" => blocked("S1", WP21_WRITE),
-                "grants" => blocked("S3", WP21_READ),
-                "fork" | "contract" => blocked("S4", WP21_WRITE),
-                "pin" | "unpin" | "workspace" | "recovery" | "portfolio" => {
-                    blocked("S5", WP15_COMMANDS)
-                }
+                "create" => blocked("S1"),
+                "grants" => blocked("S3"),
+                "fork" | "contract" => blocked("S4"),
+                "pin" | "unpin" | "workspace" | "recovery" | "portfolio" => blocked("S5"),
                 "run-now" | "abandon" | "schedule" | "profile" | "connector" | "model"
-                | "integration" => blocked("S6", WP15_COMMANDS),
+                | "integration" => blocked("S6"),
                 _ => {
                     return Err(usage(
                         "unknown_work_command",
@@ -412,8 +403,11 @@ impl RoutedCommand<'_> {
     }
 }
 
-fn blocked(phase: &'static str, doc_url: &'static str) -> CommandRoute {
-    CommandRoute::Unconnected { phase, doc_url }
+fn blocked(phase: &'static str) -> CommandRoute {
+    CommandRoute::Unconnected {
+        phase,
+        doc_url: WORK_GUIDE,
+    }
 }
 
 fn usage(reason: &str, redirect: &str, label_key: &str) -> UiError {
@@ -432,7 +426,7 @@ impl CommandRoute {
             Self::Read(["sub_pm.tree"])
                 if !features.iter().any(|feature| feature == "sub_pm.tree") =>
             {
-                blocked("S5", WP21_READ)
+                blocked("S5")
             }
             _ => self,
         }

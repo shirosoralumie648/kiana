@@ -3,10 +3,17 @@ source: crates/kiana-interactive/tests/theme_dialog.rs
 expression: snapshot_text(&preview)
 ---
 ────────────────────────────────────────────────────────────────────────────────
-  dark        (builtin)
-→ light       (builtin)
-  system      (builtin)
-  custom      (custom)
+  dark             (builtin)
+→ light            (builtin)
+  system           (builtin)
+  islands-dark     (builtin)
+  islands-light    (builtin)
+  catppuccin       (builtin)
+  tokyonight       (builtin)
+  github-dark      (builtin)
+  nord             (builtin)
+  daltonized-dark  (builtin)
+  (2/12)
 
 Preview
 @@ -1 +1 @@

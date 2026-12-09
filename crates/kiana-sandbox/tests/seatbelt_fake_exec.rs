@@ -16,6 +16,7 @@ use kiana_sandbox::{
     SandboxPlatform, SandboxPolicy, SandboxProbe, SpawnOptions,
 };
 use tempfile::{TempDir, tempdir};
+#[cfg(target_os = "linux")]
 use tokio::io::AsyncReadExt;
 
 fn policy() -> SandboxPolicy {
@@ -71,9 +72,7 @@ fn argv_shape_is_exact() {
         vec![
             "-p",
             &profile.text,
-            "-DWRITABLE_ROOT_0=/private/tmp",
-            "-DWRITABLE_ROOT_1=/private/var/tmp",
-            "-DWRITABLE_ROOT_2=/workspace",
+            "-DWRITABLE_ROOT_0=/workspace",
             "-DPROTECTED_ANCESTOR_0=/workspace/private",
             "--",
             "bash",
@@ -98,7 +97,7 @@ fn definition_args_are_single_tokens() {
     .unwrap();
     let separator = argv.iter().position(|arg| arg == "--").unwrap();
     let definitions = &argv[2..separator];
-    assert_eq!(definitions.len(), 4);
+    assert_eq!(definitions.len(), 2);
     for definition in definitions {
         let (key, value) = definition
             .strip_prefix("-D")
@@ -193,6 +192,7 @@ fn options(scratch: &TempDir) -> SpawnOptions {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fake_seatbelt_receives_wrapped_argv_on_linux() {
     let (scratch, manager) = fixture();
@@ -223,15 +223,14 @@ async fn fake_seatbelt_receives_wrapped_argv_on_linux() {
     let recorded = fs::read(scratch.path().join("argv.bin")).unwrap();
     let recorded = recorded.strip_suffix(b"\0").unwrap();
     let recorded: Vec<&str> = std::str::from_utf8(recorded).unwrap().split('\0').collect();
-    let profile = build_profile(&policy(), &SeatbeltProfileOptions::default()).unwrap();
+    assert_eq!(recorded[0], "-p");
+    assert!(recorded[1].contains("(allow file-read*)\n"));
+    assert!(recorded[1].contains("(deny file-read*\n"));
+    assert!(recorded[1].contains("; deny unreadable paths\n"));
     assert_eq!(
-        recorded,
+        recorded[2..],
         [
-            "-p",
-            &profile.text,
-            "-DWRITABLE_ROOT_0=/private/tmp",
-            "-DWRITABLE_ROOT_1=/private/var/tmp",
-            "-DWRITABLE_ROOT_2=/workspace",
+            "-DWRITABLE_ROOT_0=/workspace",
             "-DPROTECTED_ANCESTOR_0=/workspace/private",
             "--",
             "echo",
@@ -309,10 +308,7 @@ async fn assert_killed_relay_is_unconfirmed(sleep_seconds: &str, explicit_signal
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let ready = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            if fs::read_to_string(relay.status_path())
-                .is_ok_and(|status| status.starts_with("started "))
-                && scratch.path().join("ran").is_file()
-            {
+            if scratch.path().join("ran").is_file() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -25,9 +25,9 @@ kiana-ai = { workspace = true }
 kiana-core = { workspace = true }
 kiana-session-core = { workspace = true }
 kiana-agent-core = { workspace = true }
-kiana-tui = { workspace = true }
 kiana-json = { workspace = true }
-kiana-permissions = { workspace = true }
+kiana-protocol = { workspace = true }
+kiana-policy = { workspace = true }
 kiana-sandbox = { workspace = true }
 # CredentialStore / ModelsStore / Models 的 async trait 实现（auth、models、trust 单元）。
 async-trait = { workspace = true }
@@ -50,6 +50,9 @@ futures = { workspace = true }
 sha2 = { workspace = true }
 
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
 
 [dev-dependencies]
 wiremock = { workspace = true }

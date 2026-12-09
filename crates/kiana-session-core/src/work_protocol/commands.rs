@@ -1,19 +1,34 @@
+//! Request and result DTOs for Work mutations and interactive session turns.
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::WireState;
 use super::errors::{ErrorCode, ProtocolError};
 use super::foreground::FocusSlot;
 
+mod approval;
+
+pub use approval::{
+    ApprovalBatchItem, ApprovalBatchOutcome, ApprovalBinding, ApprovalCas, ApprovalDecide,
+    ApprovalDecideBatch, ApprovalDecided, ApprovalDecision, ApprovalGate, ApprovalPayload,
+    ApprovalRequest, ApprovalRevokeGrant, ApprovalState, GrantPreview, GrantRevoked,
+    RecoveryAction, RecoveryProposal, Reversibility, RiskLevel, SecretUse, StandingGrant,
+};
+
+/// Lifetime of an active focus lease in milliseconds.
 pub const FOCUS_TTL_MS: u64 = 600_000;
+/// Client renewal interval for a focus lease in milliseconds.
 pub const FOCUS_RENEW_MS: u64 = 60_000;
+/// Lifetime of an attention claim in milliseconds.
 pub const ATTENTION_TTL_MS: u64 = 60_000;
+/// Client heartbeat interval for attention claims in milliseconds.
 pub const ATTENTION_HEARTBEAT_MS: u64 = 20_000;
+/// Retention window for replaying prior mutation results in milliseconds.
 pub const IDEMPOTENCY_RETENTION_MS: u64 = 86_400_000;
 
-wire_enum!(WorkCommand {
+wire_enum!("Mutation commands accepted by the Work control plane.", WorkCommand {
     PlanApprove => "plan.approve",
     PlanReject => "plan.reject",
     PlanChangeGoal => "plan.change_goal",
@@ -47,7 +62,21 @@ wire_enum!(WorkCommand {
     ReviewReassign => "review.reassign",
 });
 
-wire_enum!(WriteState {
+impl WorkCommand {
+    /// Reports whether the command operates on a live Work acceptance record.
+    pub const fn is_live_acceptance(self) -> bool {
+        matches!(
+            self,
+            Self::AcceptanceSubmit
+                | Self::AcceptanceProve
+                | Self::AcceptanceReplan
+                | Self::AcceptanceCloseOrReconcile
+                | Self::AcceptanceAcceptUnverified
+        )
+    }
+}
+
+wire_enum!("Known progress of a submitted mutation from the client's perspective.", WriteState {
     Held => "held",
     Committed => "committed",
     Failed => "failed",
@@ -55,6 +84,7 @@ wire_enum!(WriteState {
 });
 
 impl WriteState {
+    /// Marks an in-flight write unknown after loss of the connection.
     pub fn after_disconnect(self) -> Self {
         match self {
             Self::Held => Self::Unknown,
@@ -63,6 +93,7 @@ impl WriteState {
     }
 }
 
+/// Evidence binding between a Work submission, criteria, artifacts, and its verifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptanceKey {
     pub work_uid: String,
@@ -83,6 +114,7 @@ pub struct AcceptanceKey {
     pub hash_scheme: String,
 }
 
+/// Work mutation with expected revisions, evidence bindings, and an idempotency key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkCommandRequest {
     pub work_uid: String,
@@ -99,6 +131,7 @@ pub struct WorkCommandRequest {
 }
 
 impl WorkCommandRequest {
+    /// Checks required bindings and confirmation fields before the server dispatches the mutation.
     pub fn validate(&self) -> Result<(), ErrorCode> {
         if self.idempotency_key.is_empty()
             || self.work_uid.is_empty()
@@ -132,6 +165,7 @@ impl WorkCommandRequest {
         Ok(())
     }
 
+    /// Rejects a command against a stale repair generation and returns the current generation.
     pub fn check_repair_generation(&self, current_generation: u64) -> Result<(), ProtocolError> {
         if self.expected_repair_generation == Some(current_generation) {
             Ok(())
@@ -144,6 +178,7 @@ impl WorkCommandRequest {
     }
 }
 
+/// Identifier and initial state returned when a Work mutation is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandAccepted {
     pub command_id: String,
@@ -152,12 +187,14 @@ pub struct CommandAccepted {
     pub trace_id: String,
 }
 
+/// Attachment carried by a prompt request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptAttachment {
     pub attachment_ref: String,
     pub media_type: String,
 }
 
+/// User prompt and attachments for a specific session and expected focus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPrompt {
     pub session_id: Option<String>,
@@ -167,6 +204,7 @@ pub struct SessionPrompt {
     pub idempotency_key: String,
 }
 
+/// Turn identifier returned for an accepted prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptAccepted {
     pub turn_id: String,
@@ -175,243 +213,14 @@ pub struct PromptAccepted {
     pub trace_id: String,
 }
 
+/// Request to interrupt the specified active session turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInterrupt {
     pub session_id: String,
     pub idempotency_key: String,
 }
 
-wire_enum!(ApprovalState {
-    Pending => "Pending",
-    ApprovedPendingExecution => "ApprovedPendingExecution",
-    Executing => "Executing",
-    Executed => "Executed",
-    Failed => "Failed",
-    Denied => "Denied",
-    Expired => "Expired",
-    Invalidated => "Invalidated",
-    OutcomeUnknown => "OutcomeUnknown",
-});
-
-wire_enum!(ApprovalDecision {
-    AllowOnce => "allow_once",
-    AllowAlways => "allow_always",
-    Deny => "deny",
-});
-
-wire_enum!(RiskLevel { Low => "low", Medium => "medium", High => "high", Critical => "critical" });
-wire_enum!(Reversibility {
-    ReadOnly => "ReadOnly",
-    Reversible => "Reversible",
-    Irreversible => "Irreversible",
-    Unknown => "Unknown",
-});
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalBinding {
-    pub approval_id: String,
-    pub work_uid: String,
-    pub run_id: String,
-    pub tool_call_id: String,
-    pub attempt: u32,
-    pub owner_epoch: u64,
-    pub tool_fingerprint: String,
-    pub args_digest: String,
-    pub resource_scope_digest: String,
-    pub policy_hash: String,
-    pub policy_seq: u64,
-    #[serde(deserialize_with = "super::required_option")]
-    pub grant_id: Option<String>,
-    pub principal_id: String,
-    pub agent_chain: Vec<String>,
-    pub binding_version: u32,
-    pub request_digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretUse {
-    pub purpose: String,
-    pub scope: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalPayload {
-    pub size: u64,
-    pub truncated: bool,
-    pub full_ref: Option<String>,
-    pub pages: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrantPreview {
-    pub resource_scope: Vec<String>,
-    pub expires_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StandingGrant {
-    pub grant_id: String,
-    pub principal_id: String,
-    pub scope: GrantPreview,
-}
-
-wire_enum!(RecoveryAction {
-    Resume => "Resume",
-    RetryStep => "RetryStep",
-    MarkExecuted => "MarkExecuted",
-    MarkNotExecutedAndRetry => "MarkNotExecutedAndRetry",
-    Abandon => "Abandon",
-    RestoreWorkspace => "RestoreWorkspace",
-    ReviewLateResult => "ReviewLateResult",
-    Defer => "Defer",
-    Escalate => "Escalate",
-});
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryProposal {
-    pub action: RecoveryAction,
-    pub reversibility: Reversibility,
-    pub scope: Vec<String>,
-    pub confirmations: u32,
-    pub message_key: String,
-    pub message_args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalRequest {
-    pub binding: ApprovalBinding,
-    pub status: WireState<ApprovalState>,
-    pub decision_seq: u64,
-    pub deadline_at_ms: u64,
-    pub risk: WireState<RiskLevel>,
-    pub message_key: String,
-    pub message_args: Vec<String>,
-    pub reversibility: WireState<Reversibility>,
-    pub affected_resources: Vec<String>,
-    pub payload: ApprovalPayload,
-    pub secret_uses: Vec<SecretUse>,
-    pub grant_preview: Option<GrantPreview>,
-    pub actions: Vec<ApprovalDecision>,
-    pub legacy_user_rule: Option<String>,
-    pub recovery: Vec<RecoveryProposal>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalDecide {
-    pub approval_id: String,
-    pub decision_seq: u64,
-    pub decision: ApprovalDecision,
-    pub scope: Option<GrantPreview>,
-    pub reason: Option<String>,
-    pub idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalDecided {
-    pub approval_id: String,
-    pub decision: ApprovalDecision,
-    pub decision_seq: u64,
-    pub decided_by: String,
-    pub decided_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalCas {
-    pub approval_id: String,
-    pub status: ApprovalState,
-    pub decision_seq: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalBatchItem {
-    pub approval_id: String,
-    pub decision_seq: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalDecideBatch {
-    pub items: Vec<ApprovalBatchItem>,
-    pub reason: String,
-    pub idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalBatchOutcome {
-    pub approval_id: String,
-    pub result: Option<ApprovalCas>,
-    pub error: Option<ProtocolError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalRevokeGrant {
-    pub grant_id: String,
-    pub idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrantRevoked {
-    pub effective_at_ms: u64,
-}
-
-#[derive(Debug)]
-pub struct ApprovalGate {
-    current: ApprovalCas,
-    deadline_at_ms: u64,
-    decision: Option<ApprovalDecision>,
-}
-
-impl ApprovalGate {
-    pub fn new(approval_id: String, deadline_at_ms: u64) -> Self {
-        Self {
-            current: ApprovalCas {
-                approval_id,
-                status: ApprovalState::Pending,
-                decision_seq: 0,
-            },
-            deadline_at_ms,
-            decision: None,
-        }
-    }
-
-    pub fn expire(&mut self, now_ms: u64) {
-        if self.current.status == ApprovalState::Pending && now_ms >= self.deadline_at_ms {
-            self.current.status = ApprovalState::Expired;
-        }
-    }
-
-    pub fn decide(
-        &mut self,
-        request: &ApprovalDecide,
-        now_ms: u64,
-    ) -> Result<ApprovalCas, ProtocolError> {
-        if request.approval_id != self.current.approval_id {
-            return Err(ProtocolError::new(ErrorCode::NotFound));
-        }
-        self.expire(now_ms);
-        if request.decision_seq.checked_add(1) == Some(self.current.decision_seq)
-            && self.decision == Some(request.decision)
-        {
-            return Ok(self.current.clone());
-        }
-        if self.current.status != ApprovalState::Pending
-            || request.decision_seq != self.current.decision_seq
-        {
-            return Err(ProtocolError::with_data(
-                ErrorCode::Conflict,
-                json!({"current": {"status": self.current.status, "decision_seq": self.current.decision_seq}}),
-            ));
-        }
-        self.current.decision_seq += 1;
-        self.current.status = match request.decision {
-            ApprovalDecision::Deny => ApprovalState::Denied,
-            _ => ApprovalState::ApprovedPendingExecution,
-        };
-        self.decision = Some(request.decision);
-        Ok(self.current.clone())
-    }
-}
-
+/// Request to assign the active focus slot to a client and Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusUse {
     pub work_uid: String,
@@ -419,24 +228,28 @@ pub struct FocusUse {
     pub idempotency_key: Option<String>,
 }
 
+/// Request to extend the currently held focus lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusRenew {
     pub expected_focus_epoch: u64,
     pub idempotency_key: Option<String>,
 }
 
+/// Request to release a focus lease at the expected epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusRelease {
     pub expected_focus_epoch: u64,
     pub idempotency_key: Option<String>,
 }
 
+/// Acknowledgment that a focus lease has been released.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusReleased {
     pub released: bool,
     pub focus_epoch: u64,
 }
 
+/// Manages the active focus owner, revision, and expiry time.
 #[derive(Debug, Default)]
 pub struct FocusLease {
     epoch: u64,
@@ -444,6 +257,7 @@ pub struct FocusLease {
 }
 
 impl FocusLease {
+    /// Acquires a new focus lease or updates its holder under the supplied conditions.
     pub fn apply(
         &mut self,
         client_id: &str,
@@ -477,6 +291,7 @@ impl FocusLease {
         Ok(slot)
     }
 
+    /// Extends a valid lease held by the requesting client.
     pub fn renew(
         &mut self,
         client_id: &str,
@@ -489,6 +304,7 @@ impl FocusLease {
         Ok(slot.clone())
     }
 
+    /// Releases the lease only when the client and epoch still match.
     pub fn release(
         &mut self,
         client_id: &str,
@@ -503,6 +319,7 @@ impl FocusLease {
         })
     }
 
+    /// Validates a focus lease against the supplied owner, Work, epoch, and time.
     pub fn check(
         &mut self,
         client_id: &str,
@@ -543,6 +360,7 @@ impl FocusLease {
     }
 }
 
+/// Request to acquire or renew attention ownership for a pending question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionClaim {
     pub request_id: String,
@@ -550,13 +368,14 @@ pub struct AttentionClaim {
     pub idempotency_key: Option<String>,
 }
 
+/// Granted attention claim epoch and expiry time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionClaimed {
     pub claim_epoch: u64,
     pub expires_at_ms: u64,
 }
 
-wire_enum!(AttentionOutcome {
+wire_enum!("Allowed outcomes for a pending attention request.", AttentionOutcome {
     Answer => "answer",
     Later => "later",
     Delegate => "delegate",
@@ -564,6 +383,7 @@ wire_enum!(AttentionOutcome {
     Decline => "decline",
 });
 
+/// Outcome and optional answer sent by the current attention claimant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionResponse {
     pub request_id: String,
@@ -573,6 +393,7 @@ pub struct AttentionResponse {
     pub idempotency_key: Option<String>,
 }
 
+/// Request to resolve unanswered attention after the deadline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionTimeout {
     pub request_id: String,
@@ -580,6 +401,7 @@ pub struct AttentionTimeout {
     pub idempotency_key: Option<String>,
 }
 
+/// Manages exclusive ownership and completion of an attention request.
 #[derive(Debug)]
 pub struct AttentionLease {
     request_id: String,
@@ -589,6 +411,7 @@ pub struct AttentionLease {
 }
 
 impl AttentionLease {
+    /// Creates an unresolved attention request with no current claimant.
     pub fn new(request_id: String) -> Self {
         Self {
             request_id,
@@ -598,6 +421,7 @@ impl AttentionLease {
         }
     }
 
+    /// Acquires available attention or renews the client's valid claim.
     pub fn claim(
         &mut self,
         client_id: &str,
@@ -627,6 +451,7 @@ impl AttentionLease {
         })
     }
 
+    /// Validates claim ownership and resolves the request.
     pub fn respond(
         &mut self,
         client_id: &str,
@@ -642,6 +467,7 @@ impl AttentionLease {
         Ok(())
     }
 
+    /// Applies the configured silence outcome once the deadline and any active claim expire.
     pub fn timeout(
         &mut self,
         request: &AttentionTimeout,
@@ -687,6 +513,7 @@ impl AttentionLease {
     }
 }
 
+/// Requires the requested acceptance key to match the current evidence binding.
 pub fn check_acceptance_key(
     expected: &AcceptanceKey,
     current: &AcceptanceKey,
@@ -700,6 +527,7 @@ pub fn check_acceptance_key(
     Ok(())
 }
 
+/// Records that an inbox item was opened by a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxRead {
     pub ids: Vec<String>,
@@ -707,6 +535,7 @@ pub struct InboxRead {
     pub idempotency_key: Option<String>,
 }
 
+/// Acknowledges an inbox item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxAck {
     pub ids: Vec<String>,
@@ -714,8 +543,13 @@ pub struct InboxAck {
     pub idempotency_key: Option<String>,
 }
 
-wire_enum!(NotificationFact { Seen => "seen", Dismissed => "dismissed", Acted => "acted" });
+wire_enum!("Client actions recorded against a notification.", NotificationFact {
+    Seen => "seen",
+    Dismissed => "dismissed",
+    Acted => "acted",
+});
 
+/// Records a client action against a specific notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyAck {
     pub id: String,
@@ -723,6 +557,7 @@ pub struct NotifyAck {
     pub idempotency_key: Option<String>,
 }
 
+/// Read acknowledgment for a receipt and client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadReceipt {
     pub receipt_id: String,
@@ -730,6 +565,7 @@ pub struct ReadReceipt {
     pub read_at_ms: u64,
 }
 
+/// Stores client acknowledgment state for inbox entries, notifications, and receipts.
 #[derive(Debug, Default)]
 pub struct Acknowledgements {
     inbox_read: HashSet<String>,
@@ -739,32 +575,39 @@ pub struct Acknowledgements {
 }
 
 impl Acknowledgements {
+    /// Marks the specified inbox entry as read.
     pub fn read_inbox(&mut self, request: InboxRead) {
         self.inbox_read.extend(request.ids);
     }
 
+    /// Acknowledges the specified inbox entry.
     pub fn ack_inbox(&mut self, request: InboxAck) {
         self.inbox_ack.extend(request.ids);
     }
 
+    /// Records a notification fact and reports whether it was newly added.
     pub fn ack_notification(&mut self, request: NotifyAck) -> bool {
         self.notifications.insert((request.id, request.fact))
     }
 
+    /// Stores a client read acknowledgment for a receipt.
     pub fn read_receipt(&mut self, receipt: ReadReceipt) {
         self.receipts
             .entry((receipt.receipt_id, receipt.client_id))
             .or_insert(receipt.read_at_ms);
     }
 
+    /// Returns the read and acknowledgment flags for an inbox item.
     pub fn inbox_status(&self, id: &str) -> (bool, bool) {
         (self.inbox_read.contains(id), self.inbox_ack.contains(id))
     }
 
+    /// Checks whether the given notification has the specified acknowledgment fact.
     pub fn notification_has(&self, id: &str, fact: NotificationFact) -> bool {
         self.notifications.contains(&(id.into(), fact))
     }
 
+    /// Returns the recorded receipt read time for the given client, in milliseconds.
     pub fn receipt_read_at(&self, receipt_id: &str, client_id: &str) -> Option<u64> {
         self.receipts
             .get(&(receipt_id.into(), client_id.into()))
@@ -772,31 +615,37 @@ impl Acknowledgements {
     }
 }
 
+/// Acknowledgment that the requested action was accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Accepted {
     pub accepted: bool,
 }
 
+/// Acknowledgment of a turn interruption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interrupted {
     pub interrupt_seq: u64,
 }
 
+/// Read-state response for an inbox operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxReadResult {
     pub unread_count: u32,
 }
 
+/// Acknowledgment that an attention response was accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionAnswered {
     pub outcome: AttentionOutcome,
 }
 
+/// Acknowledgment that the unattended request reached its silence outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionTimedOut {
     pub default_action: AttentionOutcome,
 }
 
+/// Question or decision request sent to an attention client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionAsk {
     pub request_id: String,
@@ -805,6 +654,7 @@ pub struct AttentionAsk {
     pub deadline_at_ms: u64,
 }
 
+/// Interaction requested by an extension through the control-plane UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionUiRequest {
     pub method: String,
@@ -812,6 +662,7 @@ pub struct ExtensionUiRequest {
     pub message_args: Vec<super::errors::MessageArg>,
 }
 
+/// Client response correlated with an extension UI request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionUiResponse {
     pub cancelled: bool,

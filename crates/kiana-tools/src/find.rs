@@ -53,6 +53,8 @@
 //! - `FIND_TOOL_DESCRIPTION`、schema 与通知文案都是逐字契约，改动会破坏与 TS 的
 //!   输出对齐（集成测试与黄金文件会失败）。
 
+mod search_root;
+
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,7 +70,7 @@ use kiana_core::tools_manager::ensure_tool_without_status;
 /// 在模块里重新导出，使本模块的公开面与 TS `find.ts` 的导出保持一致；`crate::index`
 /// 也会再导出它们。
 pub use kiana_ext_api::tool_types::{FindToolDetails, FindToolInput};
-use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolRenderers};
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
@@ -76,6 +78,7 @@ use tokio_util::sync::CancellationToken;
 use crate::definition::wrap_tool_definition;
 use crate::path_utils::{path_exists, resolve_to_cwd};
 use crate::read::ToolOperationError;
+#[cfg(feature = "tui")]
 use crate::renderers::find::find_renderers;
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size, truncate_head};
 
@@ -676,6 +679,11 @@ pub struct FindGlobOptions {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait FindOperations: Send + Sync {
+    /// Workspace backend when the operation resolves paths on a remote daemon.
+    fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
+        None
+    }
+
     /// 路径是否存在。
     async fn exists(&self, absolute_path: &Path) -> Result<bool, ToolOperationError>;
     /// 按 glob 查找文件；返回相对或绝对路径。
@@ -1013,7 +1021,20 @@ impl FindExecute {
         // 阶段 1：确定搜索根。effective_cwd 处理 ctx.cwd() 为空与占位上下文；
         // 未提供 path 时按 "."（即 cwd）解析。
         let cwd = crate::read::effective_cwd(ctx, &self.cwd);
-        let search_path = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
+        let path = input.path.as_deref().unwrap_or(".");
+        let search_path = if let Some(remote) = self
+            .options
+            .operations
+            .as_ref()
+            .and_then(|ops| ops.remote())
+        {
+            remote
+                .resolve_path(path)
+                .await
+                .map_err(|error| tool_error(error.message))?
+        } else {
+            resolve_to_cwd(path, &cwd)
+        };
         if self
             .options
             .path_filter
@@ -1057,34 +1078,10 @@ impl FindExecute {
 
         // fd 在 git 仓库外默认忽略 .gitignore，因此仓库外补 `--no-require-git`；
         // 仓库内用 fd 的层级 gitignore 语义（#5960：父级规则在嵌套仓库边界停止）。
-        let inside_git_repo = {
-            let probe = async {
-                let mut inside_git_repo = false;
-                let mut current = search_path.clone();
-                // 从搜索根沿父链逐级检查 `.git`，直到 `parent()` 为 None 或不再变化
-                // （文件系统根）。Git 目录应包含 HEAD，工作树则使用 .git 文件。
-                loop {
-                    let marker = current.join(".git");
-                    if let Ok(metadata) = tokio::fs::metadata(&marker).await
-                        && (metadata.is_file() || path_exists(marker.join("HEAD")).await)
-                    {
-                        inside_git_repo = true;
-                        break;
-                    }
-                    let Some(parent) = current.parent() else {
-                        break;
-                    };
-                    if parent == current.as_path() {
-                        break;
-                    }
-                    current = parent.to_path_buf();
-                }
-                inside_git_repo
-            };
-            let Some(inside_git_repo) = abortable(probe, signal).await else {
-                return Err(tool_error("Operation aborted"));
-            };
-            inside_git_repo
+        let Some(inside_git_repo) =
+            abortable(search_root::inside_git_repo(&search_path), signal).await
+        else {
+            return Err(tool_error("Operation aborted"));
         };
         if !inside_git_repo {
             args.push("--no-require-git".to_string());
@@ -1326,10 +1323,6 @@ impl FindExecute {
     }
 }
 
-// ===========================================================================
-// 定义与工厂
-// ===========================================================================
-
 /// `createFindToolDefinition(cwd, options?)`。
 ///
 /// 装配完整工具定义：`name` / `label` 都是 `"find"`，`description` 用
@@ -1345,17 +1338,18 @@ pub fn create_find_tool_definition(
 ) -> ToolDefinition {
     let options = options.unwrap_or_default();
     let contribution = find_tool_system_prompt_contribution();
-    let renderers: ToolRenderers = find_renderers();
+    #[cfg(feature = "tui")]
+    let renderers = find_renderers();
     ToolDefinition {
         name: "find".to_string(),
         label: "find".to_string(),
         description: FIND_TOOL_DESCRIPTION.to_string(),
         prompt_snippet: Some(contribution.snippet.to_string()),
-        // TS 的 `createFindToolDefinition` 不设置 `promptGuidelines`（contribution 常量里是
-        // 空数组，但定义对象上该属性是 `undefined`）。
+        // TS 在定义里省略了空的 `promptGuidelines`。
         prompt_guidelines: None,
         parameters: find_parameters_schema(),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: None,
@@ -1365,12 +1359,14 @@ pub fn create_find_tool_definition(
         annotations: None,
         default_active: None,
         prepare_loadout: None,
-        execution_mode: None,
+        execution_mode: Some(kiana_agent_core::ToolExecutionMode::Parallel),
         execute: Arc::new(FindExecute {
             cwd: cwd.into(),
             options,
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }

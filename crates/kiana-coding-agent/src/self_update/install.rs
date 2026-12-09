@@ -10,6 +10,11 @@ const RPC_BINARY: &str = if cfg!(windows) {
 } else {
     "kiana-rpc"
 };
+const HOST_BINARY: &str = if cfg!(windows) {
+    "kiana-host.exe"
+} else {
+    "kiana-host"
+};
 pub(super) const STAGING_DIR: &str = ".self-update-staging";
 
 pub fn is_stale_exclusive(modified: SystemTime, now: SystemTime, threshold: Duration) -> bool {
@@ -189,9 +194,15 @@ pub(super) fn stage_release(
         fs::copy(source.join(RPC_BINARY), bin.join(RPC_BINARY))?;
         make_executable(&bin.join(RPC_BINARY))?;
     }
-    if source.join("CHANGELOG.md").is_file() {
-        // get_package_dir uses the executable's directory for standalone binaries.
-        fs::copy(source.join("CHANGELOG.md"), bin.join("CHANGELOG.md"))?;
+    if source.join(HOST_BINARY).is_file() {
+        fs::copy(source.join(HOST_BINARY), bin.join(HOST_BINARY))?;
+        make_executable(&bin.join(HOST_BINARY))?;
+    }
+    for metadata in ["CHANGELOG.md", "LICENSE", "NOTICE"] {
+        if source.join(metadata).is_file() {
+            // get_package_dir uses the executable's directory for standalone binaries.
+            fs::copy(source.join(metadata), bin.join(metadata))?;
+        }
     }
     Ok(())
 }

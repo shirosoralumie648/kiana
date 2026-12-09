@@ -147,9 +147,11 @@ pub use auth::oauth_compat;
 pub mod bedrock_provider;
 /// `bun-oauth.ts`：静态 OAuth 流登记的显式初始化点。
 pub mod bun_oauth;
+pub mod cache_engineering;
 pub mod cli;
 pub mod compat;
 pub mod env_api_keys;
+pub mod fallback_models;
 pub mod image_models;
 pub mod index;
 /// `legacy-api-aliases.ts`：16 个 `@deprecated` 的旧全局流函数别名（实现由 compat-entrypoints 单元负责）。
@@ -168,6 +170,9 @@ pub mod utils;
 pub use error::{AiError, AiErrorKind, ModelsError, ModelsErrorCode};
 pub use event_stream::{
     AssistantMessageEventStream, StreamPushError, create_assistant_message_event_stream,
+};
+pub use models::{
+    ModelThinkingBudgets, ThinkingClampInfo, ThinkingClampReason, clamp_thinking_level_with_info,
 };
 pub use types::*;
 pub use utils::streaming_json::{

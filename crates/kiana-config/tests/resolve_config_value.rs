@@ -4,56 +4,40 @@
 //! 其中 `test.each(["!exit 1", "!nonexistent-command-12345", "!printf ''"])` 参数化 3 例，
 //! 运行时共 10 例）。每个测试上方的 `TS:` 注释保留原测试标题逐字。
 //!
-//! 测试通过 [`serial`] 串行化：TS 侧 vitest 在同一文件内顺序执行，而 Rust 默认并发；
+//! 测试通过 [`TEST_LOCK`] 串行化：TS 侧 vitest 在同一文件内顺序执行，而 Rust 默认并发；
 //! 缓存与 `process.env` 都是进程级状态，并发会让计数/环境断言互相干扰。
 
+#[cfg(unix)]
 use std::fs;
-use std::sync::{Mutex, MutexGuard};
 
 use indexmap::IndexMap;
 use kiana_config::resolve_config_value::{
-    ConfigEnv, ConfigValueError, clear_config_value_cache, get_config_value_env_var_name,
-    get_config_value_env_var_names, get_missing_config_value_env_var_names,
-    is_command_config_value, is_config_value_configured, resolve_config_value,
-    resolve_config_value_or_throw, resolve_config_value_uncached,
-    resolve_config_value_uncached_with_shell, resolve_headers, resolve_headers_or_throw,
-    windows_default_shell_invocation,
+    CommandExecutionPolicy, ConfigEnv, ConfigValueError, clear_config_value_cache,
+    get_config_value_env_var_name, get_config_value_env_var_names,
+    get_missing_config_value_env_var_names, is_command_config_value, is_config_value_configured,
+    resolve_config_value, resolve_config_value_async, resolve_config_value_or_error_async,
+    resolve_config_value_or_throw, resolve_headers, resolve_headers_or_throw,
 };
-use kiana_core::shell::{CommandTransport, Platform, ShellConfig};
+use kiana_config::settings::layers::ConfigLayerSource;
+use tokio::sync::{Mutex, MutexGuard};
+#[cfg(unix)]
+use tokio_util::sync::CancellationToken;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+static TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// 串行化本文件的全部测试（进程级缓存 + 进程环境变量）。
+/// 同步测试和异步测试共用同一把锁（进程级缓存和环境变量）。
 fn serial() -> MutexGuard<'static, ()> {
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    TEST_LOCK.blocking_lock()
 }
 
 fn set_env(name: &str, value: &str) {
-    // SAFETY: 本文件所有测试都持有 `serial()` 的互斥锁，没有其它线程并发读写环境变量。
+    // SAFETY: 本文件的测试共用 `TEST_LOCK`，没有其它测试线程并发读写环境变量。
     unsafe { std::env::set_var(name, value) };
 }
 
 fn remove_env(name: &str) {
     // SAFETY: 同上。
     unsafe { std::env::remove_var(name) };
-}
-
-/// 生成 TS 测试里的计数命令（每次执行把计数文件 +1，并输出 value）。
-fn counter_command(counter: &std::path::Path, exit_code: u8) -> String {
-    let escaped = counter
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace('"', "\\\"");
-    format!(
-        "!sh -c 'count=$(cat \"{escaped}\"); echo $((count + 1)) > \"{escaped}\"; {}'",
-        if exit_code == 0 {
-            "echo value".to_string()
-        } else {
-            format!("exit {exit_code}")
-        }
-    )
 }
 
 /// TS: "resolves literals, environment templates, and escapes"。
@@ -108,100 +92,130 @@ fn uses_credential_scoped_environment_before_process_env() {
     clear_config_value_cache();
 }
 
-/// TS: "executes shell commands and trims their output"。
-#[test]
-fn executes_shell_commands_and_trims_their_output() {
-    let _serial = serial();
-    clear_config_value_cache();
-
-    assert_eq!(
-        resolve_config_value("!echo '  spaced-key  '", None).as_deref(),
-        Some("spaced-key")
-    );
-    assert_eq!(
-        resolve_config_value("!printf 'line1\\nline2'", None).as_deref(),
-        Some("line1\nline2")
-    );
-    assert_eq!(
-        resolve_config_value("!echo 'hello world' | tr ' ' '-'", None).as_deref(),
-        Some("hello-world")
-    );
-
-    clear_config_value_cache();
+#[cfg(unix)]
+fn user_policy() -> CommandExecutionPolicy {
+    CommandExecutionPolicy::for_source(ConfigLayerSource::User)
 }
 
-/// TS: "returns undefined when command resolution fails: !exit 1"。
-#[test]
-fn returns_undefined_when_command_resolution_fails_exit_1() {
-    let _serial = serial();
-    clear_config_value_cache();
-    assert_eq!(resolve_config_value("!exit 1", None), None);
-    clear_config_value_cache();
+#[cfg(unix)]
+#[tokio::test]
+async fn trusted_helpers_get_literal_arguments_and_trimmed_output() {
+    let _serial = TEST_LOCK.lock().await;
+    let config = "!/usr/bin/printf '%s' '  one | two $NAME  '";
+    for source in [
+        ConfigLayerSource::User,
+        ConfigLayerSource::Managed,
+        ConfigLayerSource::Enterprise,
+    ] {
+        assert_eq!(
+            resolve_config_value_async(
+                config,
+                None,
+                CommandExecutionPolicy::for_source(source),
+                None
+            )
+            .await
+            .as_deref(),
+            Some("one | two $NAME"),
+        );
+    }
+    for config in [
+        "!printf relative",
+        "!/usr/bin/printf ''",
+        "!/usr/bin/false",
+        "!/nonexistent/config-helper",
+    ] {
+        assert_eq!(
+            resolve_config_value_async(config, None, user_policy(), None).await,
+            None
+        );
+    }
 }
 
-/// TS: "returns undefined when command resolution fails: !nonexistent-command-12345"。
-#[test]
-fn returns_undefined_when_command_resolution_fails_nonexistent_command() {
-    let _serial = serial();
-    clear_config_value_cache();
-    assert_eq!(
-        resolve_config_value("!nonexistent-command-12345", None),
-        None
-    );
-    clear_config_value_cache();
+#[tokio::test]
+async fn helper_permission_defaults_to_deny() {
+    let _serial = TEST_LOCK.lock().await;
+    let config = "!/usr/bin/printf harmless";
+    assert!(resolve_config_value(config, None).is_none());
+    assert!(resolve_config_value_or_throw(config, "test", None).is_err());
+    for source in ConfigLayerSource::ALL {
+        if matches!(
+            source,
+            ConfigLayerSource::User | ConfigLayerSource::Managed | ConfigLayerSource::Enterprise
+        ) {
+            continue;
+        }
+        let policy = CommandExecutionPolicy::for_source(source);
+        let error = resolve_config_value_or_error_async(config, "test", None, policy, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("requires a trusted source"),
+            "{source:?}"
+        );
+    }
 }
 
-/// TS: "returns undefined when command resolution fails: !printf ''"。
-#[test]
-fn returns_undefined_when_command_resolution_fails_empty_output() {
-    let _serial = serial();
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn helper_cache_expires_clears_and_does_not_retain_failures() {
+    let _serial = TEST_LOCK.lock().await;
     clear_config_value_cache();
-    assert_eq!(resolve_config_value("!printf ''", None), None);
+    // Real process I/O must progress while Tokio is using its real clock.
+    tokio::time::resume();
+    let directory = tempfile::tempdir().expect("temp dir");
+    let file = directory.path().join("value");
+    let command = format!("!/bin/cat '{}'", file.display());
+    let read = || resolve_config_value_async(&command, None, user_policy(), None);
+    assert_eq!(read().await, None);
+    fs::write(&file, "first").unwrap();
+    assert_eq!(read().await.as_deref(), Some("first"));
+    fs::write(&file, "second").unwrap();
+    assert_eq!(read().await.as_deref(), Some("first"));
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert_eq!(read().await.as_deref(), Some("second"));
+    fs::write(&file, "third").unwrap();
     clear_config_value_cache();
+    assert_eq!(read().await.as_deref(), Some("third"));
 }
 
-/// TS: "caches successful and failed commands until explicitly cleared"。
-#[test]
-fn caches_successful_and_failed_commands_until_explicitly_cleared() {
-    let _serial = serial();
-    clear_config_value_cache();
-    let temp_dir = tempfile::tempdir().expect("temp dir");
-    let counter = temp_dir.path().join("counter");
-    fs::write(&counter, "0").expect("write counter");
+#[cfg(unix)]
+#[tokio::test]
+async fn helper_cancellation_and_timeout_leave_the_local_set_responsive() {
+    use std::time::{Duration, Instant};
 
-    let success = counter_command(&counter, 0);
-    assert_eq!(
-        resolve_config_value(&success, None).as_deref(),
-        Some("value")
-    );
-    assert_eq!(
-        resolve_config_value(&success, None).as_deref(),
-        Some("value")
-    );
-    assert_eq!(
-        fs::read_to_string(&counter).expect("read counter").trim(),
-        "1"
-    );
+    let _serial = TEST_LOCK.lock().await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cancellation = CancellationToken::new();
+            let started = Instant::now();
+            let cancel_request = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancellation.cancel();
+            };
+            let resolve = resolve_config_value_or_error_async(
+                "!/bin/sleep 5",
+                "test",
+                None,
+                user_policy(),
+                Some(&cancellation),
+            );
+            let (result, ()) = tokio::join!(resolve, cancel_request);
+            assert!(result.unwrap_err().to_string().contains("helper cancelled"));
+            assert!(started.elapsed() < Duration::from_secs(2));
 
-    clear_config_value_cache();
-    assert_eq!(
-        resolve_config_value(&success, None).as_deref(),
-        Some("value")
-    );
-    assert_eq!(
-        fs::read_to_string(&counter).expect("read counter").trim(),
-        "2"
-    );
-
-    let failure = counter_command(&counter, 1);
-    assert_eq!(resolve_config_value(&failure, None), None);
-    assert_eq!(resolve_config_value(&failure, None), None);
-    assert_eq!(
-        fs::read_to_string(&counter).expect("read counter").trim(),
-        "3"
-    );
-
-    clear_config_value_cache();
+            let policy = user_policy().with_timeout(Duration::from_millis(20));
+            let error =
+                resolve_config_value_or_error_async("!/bin/sleep 5", "test", None, policy, None)
+                    .await
+                    .unwrap_err();
+            assert!(error.to_string().contains("helper timed out"));
+        })
+        .await;
 }
 
 /// TS: "does not cache environment values"。
@@ -224,68 +238,6 @@ fn does_not_cache_environment_values() {
     remove_env("TEST_CONFIG_DYNAMIC");
     clear_config_value_cache();
 }
-
-/// TS: "uncached resolution executes a command on every call"。
-#[test]
-fn uncached_resolution_executes_a_command_on_every_call() {
-    let _serial = serial();
-    clear_config_value_cache();
-    let temp_dir = tempfile::tempdir().expect("temp dir");
-    let counter = temp_dir.path().join("uncached-counter");
-    fs::write(&counter, "0").expect("write counter");
-
-    let command = counter_command(&counter, 0);
-    assert_eq!(
-        resolve_config_value_uncached(&command, None).as_deref(),
-        Some("value")
-    );
-    assert_eq!(
-        resolve_config_value_uncached(&command, None).as_deref(),
-        Some("value")
-    );
-    assert_eq!(
-        fs::read_to_string(&counter).expect("read counter").trim(),
-        "2"
-    );
-
-    clear_config_value_cache();
-}
-
-/// TS: "uses stdin when the configured Windows shell requires it"。
-#[test]
-fn uses_stdin_when_the_configured_windows_shell_requires_it() {
-    if cfg!(windows) {
-        // TS 测试在真实 win32 上直接 return。
-        return;
-    }
-    let _serial = serial();
-    clear_config_value_cache();
-
-    let shell = if std::path::Path::new("/bin/bash").exists() {
-        "/bin/bash"
-    } else {
-        "bash"
-    };
-    let shell_config = ShellConfig {
-        shell: shell.to_string(),
-        args: vec!["-s".to_string()],
-        command_transport: Some(CommandTransport::Stdin),
-    };
-    let expansion = "${name}";
-    let command = format!("!name='World'; echo \"Hello, {expansion}!\"");
-
-    assert_eq!(
-        resolve_config_value_uncached_with_shell(&command, None, Platform::Win32, Ok(shell_config))
-            .as_deref(),
-        Some("Hello, World!")
-    );
-
-    clear_config_value_cache();
-}
-
-// ---------------------------------------------------------------------------
-// 以下为补充的规范测试（§2.11.3/§2.11.4 要求逐字一致）。
-// ---------------------------------------------------------------------------
 
 #[test]
 fn reports_environment_variable_names_in_order() {
@@ -364,11 +316,8 @@ fn gives_verbatim_resolution_errors() {
     remove_env("KIANA_TEST_MISSING_B");
 
     let error = resolve_config_value_or_throw("!exit 1", "API key for provider \"x\"", None)
-        .expect_err("command must fail");
-    assert_eq!(
-        error.to_string(),
-        "Failed to resolve API key for provider \"x\" from shell command: <command> (exit code 1)"
-    );
+        .expect_err("ambient command is denied");
+    assert!(error.to_string().contains("requires a trusted source"));
 
     let error =
         resolve_config_value_or_throw("$KIANA_TEST_MISSING_A", "API key for provider \"x\"", None)
@@ -500,7 +449,11 @@ fn matches_ts_golden_vectors_for_template_parsing() {
 
     for case in fixture["cases"].as_array().expect("cases") {
         let config = case["c"].as_str().expect("c");
-        let expected_value = case["value"].as_str();
+        let expected_value = if is_command_config_value(config) {
+            None
+        } else {
+            case["value"].as_str()
+        };
         assert_eq!(
             resolve_config_value(config, Some(&env)).as_deref(),
             expected_value,
@@ -593,193 +546,54 @@ fn golden_env() -> ConfigEnv {
     ])
 }
 
-/// `String.prototype.trim()` 的空白集合（§8.3 第 9 条）：U+0085 不是 JS 空白，
-/// 而 NBSP/FEFF/Zs/行分隔符是。期望值由 TS 参考实现生成（真实字符而非 `\u` 转义）。
-#[test]
-fn trims_stdout_with_javascript_whitespace_semantics() {
-    let _serial = serial();
-    clear_config_value_cache();
-    let ch = |code: u32| char::from_u32(code).expect("valid char");
+#[cfg(unix)]
+#[tokio::test]
+async fn trims_stdout_with_javascript_whitespace_semantics() {
+    let _serial = TEST_LOCK.lock().await;
     let cases = [
-        (
-            format!("!printf '  {} x {} '", ch(0x00a0), ch(0xfeff)),
-            Some("x".to_string()),
-        ),
-        (
-            format!("!printf '{}x{}'", ch(0x0085), ch(0x0085)),
-            Some(format!("{}x{}", ch(0x0085), ch(0x0085))),
-        ),
-        (
-            format!("!printf '{}a{}'", ch(0x2028), ch(0x2029)),
-            Some("a".to_string()),
-        ),
-        (
-            format!("!printf 'a{}b'", ch(0x2028)),
-            Some(format!("a{}b", ch(0x2028))),
-        ),
-        (
-            format!("!printf '{}{}x'", ch(0x000b), ch(0x000c)),
-            Some("x".to_string()),
-        ),
-        (
-            format!("!printf '{}x{}'", ch(0x3000), ch(0x3000)),
-            Some("x".to_string()),
-        ),
+        ("\u{00a0} x \u{feff}", "x"),
+        ("\u{0085}x\u{0085}", "\u{0085}x\u{0085}"),
+        ("\u{2028}a\u{2029}", "a"),
+        ("a\u{2028}b", "a\u{2028}b"),
+        ("\u{3000}x\u{3000}", "x"),
     ];
-    for (command, expected) in cases {
+    for (input, expected) in cases {
+        let command = format!("!/usr/bin/printf '%s' '{input}'");
         assert_eq!(
-            resolve_config_value_uncached(&command, None),
-            expected,
-            "command {command:?}"
+            resolve_config_value_async(&command, None, user_policy(), None)
+                .await
+                .as_deref(),
+            Some(expected)
         );
     }
-    clear_config_value_cache();
-}
-
-// ---------------------------------------------------------------------------
-// 回归测试：Node 子进程默认值与 Windows 默认 shell 的参数构造。
-// ---------------------------------------------------------------------------
-
-/// Node `spawnSync`/`execSync` 的默认 `maxBuffer` 是 1 MiB：stdout 超过即 ENOBUFS，
-/// TS 的 catch/错误分支 → `undefined`。边界由 node 26.12.1 实测：
-/// 1 048 576 字节成功，1 048 577 字节失败。
-#[cfg(unix)]
-#[test]
-fn returns_undefined_when_output_exceeds_the_node_max_buffer() {
-    let _serial = serial();
-    clear_config_value_cache();
-
-    let at_limit = resolve_config_value_uncached("!head -c 1048576 /dev/zero | tr '\\0' a", None);
-    assert_eq!(
-        at_limit.as_deref().map(str::len),
-        Some(1_048_576),
-        "stdout exactly at maxBuffer must resolve"
-    );
-
-    let over_limit = resolve_config_value_uncached("!head -c 1048577 /dev/zero | tr '\\0' a", None);
-    assert_eq!(
-        over_limit, None,
-        "stdout above maxBuffer must resolve to undefined (ENOBUFS)"
-    );
-
-    // 无界输出必须在 maxBuffer 处终止（而不是等满 10 s 超时并耗尽内存）。
-    let started = std::time::Instant::now();
-    assert_eq!(resolve_config_value_uncached("!yes", None), None);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "unbounded output must be killed at maxBuffer, took {:?}",
-        started.elapsed()
-    );
-
-    clear_config_value_cache();
-}
-
-/// `maxBuffer` 同样作用于 configured shell 的 stdin 命令通道（`bash -s`）。
-#[cfg(unix)]
-#[test]
-fn applies_max_buffer_to_the_stdin_command_transport() {
-    let _serial = serial();
-    clear_config_value_cache();
-
-    let shell = if std::path::Path::new("/bin/bash").exists() {
-        "/bin/bash"
-    } else {
-        "bash"
-    };
-    let shell_config = ShellConfig {
-        shell: shell.to_string(),
-        args: vec!["-s".to_string()],
-        command_transport: Some(CommandTransport::Stdin),
-    };
-    assert_eq!(
-        resolve_config_value_uncached_with_shell(
-            "!head -c 1048577 /dev/zero | tr '\\0' a",
-            None,
-            Platform::Win32,
-            Ok(shell_config),
-        ),
-        None
-    );
-
-    clear_config_value_cache();
-}
-
-/// Node `normalizeSpawnArguments()` 的 win32 shell 分支：
-/// `comspec || "cmd.exe"`；`/^(?:.*\\)?cmd(?:\.exe)?$/i` 匹配时用
-/// `['/d','/s','/c', '"command"']` + `windowsVerbatimArguments`，否则 `['-c', command]`。
-#[test]
-fn builds_windows_default_shell_invocations_like_node() {
-    // 缺省 ComSpec → cmd.exe + 引号包裹 + verbatim。
-    let (shell, args, verbatim) = windows_default_shell_invocation(None, "echo hi");
-    assert_eq!(shell, "cmd.exe");
-    assert_eq!(args, ["/d", "/s", "/c", "\"echo hi\""]);
-    assert!(verbatim);
-
-    // 绝对路径与大小写不敏感的 cmd.exe。
-    let comspec = "C:\\Windows\\System32\\CMD.EXE";
-    let (shell, args, verbatim) = windows_default_shell_invocation(Some(comspec), "echo hi");
-    assert_eq!(shell, comspec);
-    assert_eq!(args, ["/d", "/s", "/c", "\"echo hi\""]);
-    assert!(verbatim);
-
-    // 无扩展名的 `cmd` 也匹配。
-    for name in ["cmd", "C:\\tools\\cmd", "c:\\foo\\Cmd.exe"] {
-        let (_, args, verbatim) = windows_default_shell_invocation(Some(name), "x");
-        assert!(verbatim, "{name} must be treated as cmd.exe");
-        assert_eq!(args[3], "\"x\"");
-    }
-
-    // 非 cmd.exe 的 ComSpec（PowerShell）→ ['-c', command]。
-    let comspec = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
-    let (shell, args, verbatim) = windows_default_shell_invocation(Some(comspec), "echo hi");
-    assert_eq!(shell, comspec);
-    assert_eq!(args, ["-c", "echo hi"]);
-    assert!(!verbatim);
-
-    // Node 的正则只认反斜杠：正斜杠路径不匹配 cmd.exe。
-    let (_, args, verbatim) =
-        windows_default_shell_invocation(Some("C:/Windows/System32/cmd.exe"), "x");
-    assert!(!verbatim);
-    assert_eq!(args, ["-c", "x"]);
 }
 
 #[cfg(unix)]
-#[test]
-fn config_value_error_does_not_echo_shell_command() {
-    let _serial = serial();
-    let error = resolve_config_value_or_throw(
-        r#"!: curl -H "Authorization: Bearer xyz" https://bad; printf '%s\n' 'Authorization: Bearer xyz' 'second line' >&2; exit 17"#,
-        "header",
-        None,
-    )
-    .expect_err("command must fail");
-    let message = error.to_string();
-    assert!(message.contains("<command> (exit code 17): [REDACTED:"));
-    for fragment in ["curl -H", "Authorization", "xyz", "second line"] {
-        assert!(!message.contains(fragment), "{message}");
-        assert!(!format!("{error:?}").contains(fragment));
-    }
+#[tokio::test]
+async fn helper_output_is_bounded_and_errors_do_not_include_process_output() {
+    let _serial = TEST_LOCK.lock().await;
+    let limit = 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("output");
+    let command = format!("!/bin/cat '{}'", file.display());
+    let read = || resolve_config_value_or_error_async(&command, "test", None, user_policy(), None);
+    fs::write(&file, vec![b'x'; limit]).unwrap();
+    assert_eq!(read().await.unwrap().len(), limit);
+    fs::write(&file, vec![b'x'; limit + 1]).unwrap();
+    let error = read().await.unwrap_err().to_string();
+    assert!(error.contains("exceeded its limit"));
+    assert!(!error.contains("xxxxx"));
+    assert!(!error.contains(&*file.to_string_lossy()));
 }
 
 #[cfg(unix)]
-#[test]
-fn resolve_config_value_env_allowlist() {
-    let _serial = serial();
-    set_env("KIANA_TEST_LEAK", "1");
-    let path = std::env::var("PATH").unwrap();
-    let home = std::env::var("HOME").unwrap();
-    let command =
-        r#"!printf '%s|%s|%s|%s' "${KIANA_TEST_LEAK-unset}" "$PATH" "$HOME" "${CUSTOM-unset}""#;
-    let inherited = resolve_config_value(command, None);
-    let explicit = IndexMap::from([
-        ("PATH".into(), "/custom/bin".into()),
-        ("CUSTOM".into(), "v".into()),
-    ]);
-    let overridden = resolve_config_value(command, Some(&explicit));
-    let override_path = resolve_config_value_uncached(r#"!printf '%s' "$PATH""#, Some(&explicit));
-    remove_env("KIANA_TEST_LEAK");
-
-    assert_eq!(inherited, Some(format!("unset|{path}|{home}|unset")));
-    assert_eq!(overridden, Some(format!("unset|/custom/bin|{home}|v")));
-    assert_eq!(override_path.as_deref(), Some("/custom/bin"));
+#[tokio::test]
+async fn helper_environment_excludes_template_environment() {
+    let _serial = TEST_LOCK.lock().await;
+    let env = ConfigEnv::from([("TEST_CONFIG_TOKEN".to_owned(), "sensitive-value".to_owned())]);
+    let result = resolve_config_value_async("!/usr/bin/env", Some(&env), user_policy(), None)
+        .await
+        .unwrap();
+    assert!(!result.contains("TEST_CONFIG_TOKEN"));
+    assert!(!result.contains("sensitive-value"));
 }

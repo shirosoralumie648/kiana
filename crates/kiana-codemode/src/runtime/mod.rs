@@ -29,6 +29,7 @@
 //! `pub mod` 会把对应实现移出编译）。
 
 // --- 子模块 ---
+mod diagnostics;
 pub mod execution;
 pub mod host;
 pub mod inline;

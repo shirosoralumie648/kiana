@@ -4,12 +4,8 @@
 //! 只有一把锁能进入临界区；另一个在 `lock_timeout` 后返回 [`MemoryError::LockTimeout`]，
 //! 不写任何字节。
 //!
-//! Linux/macOS 用 `flock(2)`（`LOCK_EX | LOCK_NB` + 轮询）。锁绑定在**独立的锁文件**上，
-//! 这样被保护的文件本身仍可被 `rename` 原子替换。Windows 没有 `flock`，退化为
-//! `create_new` 的独占文件；语义相同（超时/释放），但崩溃后留下的独占文件需要清理。
-//!
-//! 注意：`flock` 不提供公平性；轮询间隔 5ms，超时是硬上限。锁文件不删除（删除会引入
-//! inode 替换竞态）。
+//! The kernel releases the lock when its file handle closes. Keep the lock file
+//! in place so concurrent writers always lock the same inode.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -22,10 +18,7 @@ use crate::error::{MemoryError, MemoryResult, io_error};
 #[derive(Debug)]
 pub struct FileLock {
     path: PathBuf,
-    #[cfg(unix)]
-    file: File,
-    #[cfg(not(unix))]
-    exclusive_path: PathBuf,
+    _file: File,
 }
 
 impl FileLock {
@@ -54,7 +47,6 @@ impl FileLock {
         }
     }
 
-    #[cfg(unix)]
     fn try_acquire(path: &Path) -> MemoryResult<Option<Self>> {
         let file = OpenOptions::new()
             .read(true)
@@ -63,62 +55,24 @@ impl FileLock {
             .truncate(false)
             .open(path)
             .map_err(|error| io_error(path, error))?;
-        use std::os::fd::AsRawFd;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` 来自仍然存活的 `file`；`flock` 只操作该 fd，不保留指针。
-        let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            return Ok(Some(Self {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
                 path: path.to_path_buf(),
-                file,
-            }));
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
-            Some(code) if code == libc::EINTR => Ok(None),
-            _ => Err(io_error(path, error)),
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn try_acquire(path: &Path) -> MemoryResult<Option<Self>> {
-        let exclusive_path = path.with_extension("exclusive");
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&exclusive_path)
-        {
-            Ok(_) => Ok(Some(Self {
-                path: path.to_path_buf(),
-                exclusive_path,
+                _file: file,
             })),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-            Err(error) => Err(io_error(path, error)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == io::ErrorKind::Interrupted =>
+            {
+                Ok(None)
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(io_error(path, error)),
         }
     }
 
     /// 锁文件路径。
     pub fn path(&self) -> &Path {
         &self.path
-    }
-}
-
-#[cfg(unix)]
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `file` 仍然存活；解锁失败不影响正确性（fd 关闭时内核也会释放）。
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.exclusive_path);
     }
 }
 

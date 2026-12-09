@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiana_config::settings::layers::{
-    ConfigLayerSource, ConfigLayers, ConfigPaths, McpServerDecision, MergedConfig,
+    ConfigLayer, ConfigLayerSource, ConfigLayers, ConfigPaths, McpServerDecision, MergedConfig,
 };
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::managed_mdm::{
     MACOS_MDM_DOMAIN, MDM_PROBE_TIMEOUT_MS, MdmPolicyReader, MdmProbe, MdmSourceKind,
     PlatformMdmPolicyReader, WINDOWS_MDM_REGISTRY_KEY,
 };
+use kiana_config::settings::schema::DefaultProjectTrust;
 use kiana_config::settings::{DiagnosticKind, SettingsManager, SettingsManagerCreateOptions};
 use serde_json::json;
 
@@ -78,6 +79,7 @@ struct FakeReader {
     primary: Vec<MdmSourceKind>,
     fallback: Option<MdmSourceKind>,
     payloads: Vec<(MdmSourceKind, &'static str)>,
+    failures: Vec<(MdmSourceKind, io::ErrorKind)>,
     calls: Mutex<Vec<MdmSourceKind>>,
 }
 
@@ -92,6 +94,9 @@ impl MdmPolicyReader for FakeReader {
 
     fn probe(&self, source: &MdmSourceKind) -> io::Result<Option<MdmProbe>> {
         self.calls.lock().unwrap().push(source.clone());
+        if let Some((_, error)) = self.failures.iter().find(|(kind, _)| kind == source) {
+            return Err(io::Error::from(*error));
+        }
         Ok(self.payloads.iter().find_map(|(kind, payload)| {
             (kind == source).then(|| MdmProbe::Json((*payload).to_owned()))
         }))
@@ -275,6 +280,73 @@ fn managed_settings_precedence_and_policy() {
     );
 }
 
+#[test]
+fn managed_security_settings_override_every_ordinary_layer_and_enterprise_wins() {
+    use ConfigLayerSource::{CliFlag, Enterprise, Local, Managed, Profile, Project, Session, User};
+
+    let fixture = Fixture::new();
+    fixture.write("host/managed.json", r#"{
+        "credentials":{"store":"keyring"},"defaultProjectTrust":"ask","hooksRequireApproval":true,
+        "http":{"caFile":null},"telemetry":{"enabled":false},"planning":{"planMode":"advisory"},
+        "defaultModel":"mandated","enabledModels":["mandated"],"shellPath":"managed-shell",
+        "sandbox":{"mode":"read-only","network":{"enabled":false},"filesystem":{"writableRoots":[]}},
+        "web":{"fetch":{"preapprovedHosts":[]}},"updates":{"allowSelfUpdate":false},
+        "permissions":{"defaultMode":"read-only","allow":[]},"allowedMcpServers":[{"serverName":"managed"}]
+    }"#);
+    fixture.write("host/enterprise.json", r#"{
+        "defaultProjectTrust":"never","planning":{"planMode":"strict"},"enabledModels":[],"allowedMcpServers":[]
+    }"#);
+    fixture.write("user/settings.json", r#"{"defaultProjectTrust":"always"}"#);
+    let manager = fixture.manager(Arc::new(FakeReader::default()));
+    assert_eq!(
+        manager.get_default_project_trust(),
+        DefaultProjectTrust::Never
+    );
+    assert!(manager.get_shell_path().unwrap().ends_with("managed-shell"));
+
+    let (mut layers, errors) = ConfigLayers::with_paths_and_mdm(
+        fixture.root.path(),
+        &fixture.paths,
+        &FakeReader::default(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    for source in [User, Project, Local, Profile, CliFlag, Session] {
+        layers.push(ConfigLayer::new(source, json!({
+            "theme": "ordinary", "credentials":{"store":"file"}, "defaultProjectTrust":"always",
+            "hooksRequireApproval":false, "http":{"caFile":"ordinary-ca"}, "telemetry":{"enabled":true},
+            "planning":{"planMode":"off"}, "defaultModel":"ordinary", "enabledModels":["ordinary"],
+            "sandbox":{"mode":"danger-full-access","network":{"enabled":true},"filesystem":{"writableRoots":["ordinary"]}},
+            "shell":{"path":"ordinary-shell"}, "web":{"fetch":{"preapprovedHosts":["example.com"]}},
+            "updates":{"allowSelfUpdate":true}, "permissions":{"mode":"bypassPermissions","defaultMode":"bypassPermissions","allow":["Edit"],"allowedMcpServers":[{"serverName":"nested"}]},
+            "allowedMcpServers":[{"serverName":"ordinary"}]
+        })));
+    }
+    let merged = layers.resolve().unwrap();
+    let value = merged.value();
+    assert_eq!(value["theme"], "ordinary");
+    assert_eq!(value["credentials"]["store"], "keyring");
+    assert_eq!(value["defaultProjectTrust"], "never");
+    assert_eq!(value["hooksRequireApproval"], true);
+    assert_eq!(value["http"]["caFile"], serde_json::Value::Null);
+    assert_eq!(value["telemetry"]["enabled"], false);
+    assert_eq!(value["planning"]["planMode"], "strict");
+    assert_eq!(value["defaultModel"], "mandated");
+    assert_eq!(value["enabledModels"], json!([]));
+    assert_eq!(value["sandbox"]["mode"], "read-only");
+    assert_eq!(value["sandbox"]["network"]["enabled"], false);
+    assert_eq!(value["sandbox"]["filesystem"]["writableRoots"], json!([]));
+    assert_eq!(value["shell"]["path"], "managed-shell");
+    assert_eq!(value["web"]["fetch"]["preapprovedHosts"], json!([]));
+    assert_eq!(value["updates"]["allowSelfUpdate"], false);
+    assert_eq!(value["permissions"]["mode"], "read-only");
+    assert_eq!(value["permissions"]["defaultMode"], "read-only");
+    assert_eq!(value["permissions"]["allow"], json!([]));
+    assert!(value["permissions"].get("allowedMcpServers").is_none());
+    assert_eq!(value["allowed_mcp_servers"], json!([]));
+    assert_eq!(merged.origin("credentials.store"), Some(Managed));
+    assert_eq!(merged.origin("planning.planMode"), Some(Enterprise));
+}
+
 #[cfg(unix)]
 #[test]
 fn managed_dropins_refuse_unsafe_paths_without_losing_siblings() {
@@ -412,40 +484,156 @@ fn managed_mdm_windows_first_source_wins() {
 }
 
 #[test]
-fn managed_mdm_malformed_payload_falls_back() {
+fn managed_mdm_malformed_payload_applies_the_failure_policy() {
     let fixture = Fixture::new();
     fixture.write("host/managed.json", r#"{"theme":"file"}"#);
     let expected = fixture.load(&FakeReader::default());
     let source = MdmSourceKind::MacPlist(PathBuf::from("/managed/com.kiana.agent.plist"));
-    for text in [
-        "{",
-        "[]",
-        " ",
-        "\u{feff}",
-        "{}",
-        r#"{"settingsVersion":1}"#,
-        r#"{"theme":false}"#,
-    ] {
+    for text in ["{", "[]", " ", "\u{feff}", r#"{"theme":false}"#] {
         let reader = FakeReader {
             primary: vec![source.clone()],
             payloads: vec![(source.clone(), text)],
             ..FakeReader::default()
         };
         let merged = fixture.load(&reader);
-        assert_eq!(merged.value(), expected.value(), "{text}");
-        assert_eq!(merged.fingerprint(), expected.fingerprint());
-        assert_eq!(
-            merged.diagnostics().len(),
-            1,
-            "{text}: {:?}",
-            merged.diagnostics()
-        );
-        assert_eq!(merged.diagnostics()[0].severity.as_str(), "warning");
+        assert_eq!(merged.value()["theme"], "file", "{text}");
+        assert_ne!(merged.fingerprint(), expected.fingerprint());
+        assert_mdm_failure_policy(&merged);
+        assert_eq!(merged.diagnostics()[0].severity.as_str(), "error");
         assert_eq!(
             merged.diagnostics()[0].file,
             Path::new("/managed/com.kiana.agent.plist")
         );
     }
+    for text in ["{}", r#"{"settingsVersion":1}"#] {
+        let reader = FakeReader {
+            primary: vec![source.clone()],
+            payloads: vec![(source.clone(), text)],
+            ..FakeReader::default()
+        };
+        assert_eq!(fixture.load(&reader), expected, "{text}");
+    }
+}
+
+fn assert_mdm_failure_policy(config: &MergedConfig) {
+    assert_eq!(config.value()["permissions"]["mode"], "read-only");
+    assert_eq!(config.value()["disableAllHooks"], true);
+    assert_eq!(config.value()["allowed_mcp_servers"], json!([]));
+    assert_eq!(config.value()["sandbox"]["network"]["enabled"], false);
+    assert!(config.policy().disable_bypass_permissions_mode);
+    assert_eq!(
+        config.policy().mcp_server_decision("example", None, None),
+        McpServerDecision::Denied
+    );
+    assert!(
+        config.value()["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("*"))
+    );
+}
+
+#[test]
+fn managed_mdm_schema_failure_keeps_restrictions_and_blocks_fallback() {
+    use MdmSourceKind::{WindowsHkcu, WindowsHklm};
+
+    let fixture = Fixture::new();
+    fixture.write(
+        "host/enterprise.json",
+        r#"{"permissions":{"mode":"workspace"},"sandbox":{"network":{"enabled":true}}}"#,
+    );
+    fixture.write(
+        "user/settings.json",
+        r#"{"permissions":{"mode":"bypassPermissions"},"defaultProjectTrust":"always"}"#,
+    );
+    let reader = Arc::new(FakeReader {
+        primary: vec![WindowsHklm],
+        fallback: Some(WindowsHkcu),
+        payloads: vec![
+            (
+                WindowsHklm,
+                r#"{"futurePolicy":true,"permissions":{"deny":["Read"],"ask":["Edit"],"rules":[{"tool":"write","decision":"deny"},{"tool":"edit","decision":"allow"}]},"deniedMcpServers":[{"serverName":"blocked"}]}"#,
+            ),
+            (WindowsHkcu, r#"{"theme":"personal"}"#),
+        ],
+        ..FakeReader::default()
+    });
+    let manager = fixture.manager(reader.clone());
+    let merged = manager.resolved();
+    assert_mdm_failure_policy(&merged);
+    assert_eq!(merged.value()["defaultProjectTrust"], "never");
+    assert_eq!(
+        manager.get_default_project_trust(),
+        DefaultProjectTrust::Never
+    );
+    assert_eq!(merged.value()["permissions"]["deny"], json!(["Read", "*"]));
+    assert_eq!(merged.value()["permissions"]["ask"], json!(["Edit"]));
+    assert_eq!(
+        merged.value()["permissions"]["rules"],
+        json!([{"tool":"write","decision":"deny"}])
+    );
+    assert!(
+        merged
+            .policy()
+            .denied_mcp_servers
+            .iter()
+            .any(|rule| rule.server_name.as_deref() == Some("blocked"))
+    );
+    assert!(
+        manager
+            .policy_source_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Error
+                && diagnostic.message.contains("futurePolicy"))
+    );
+    assert_eq!(*reader.calls.lock().unwrap(), [WindowsHklm]);
+}
+
+#[test]
+fn managed_mdm_probe_error_without_disk_policy_keeps_restrictions() {
+    use MdmSourceKind::{WindowsHkcu, WindowsHklm};
+
+    let fixture = Fixture::new();
+    let reader = FakeReader {
+        primary: vec![WindowsHklm],
+        fallback: Some(WindowsHkcu),
+        failures: vec![(WindowsHklm, io::ErrorKind::PermissionDenied)],
+        ..FakeReader::default()
+    };
+    let merged = fixture.load(&reader);
+    assert_mdm_failure_policy(&merged);
+    assert_eq!(merged.diagnostics()[0].code, "probe_failed");
+    assert_eq!(merged.diagnostics()[0].severity.as_str(), "error");
+    assert_eq!(*reader.calls.lock().unwrap(), [WindowsHklm]);
+}
+
+#[test]
+fn managed_mdm_probe_error_publishes_denials_even_when_disk_policy_is_invalid() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "host/enterprise.json",
+        r#"{"planning":{"futurePlanningSetting":true}}"#,
+    );
+    let reader = FakeReader {
+        primary: vec![MdmSourceKind::WindowsHklm],
+        failures: vec![(MdmSourceKind::WindowsHklm, io::ErrorKind::PermissionDenied)],
+        ..FakeReader::default()
+    };
+    let manager = fixture.manager(Arc::new(reader));
+    let merged = manager.resolved();
+    assert_mdm_failure_policy(&merged);
+    assert!(
+        merged
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "probe_failed")
+    );
+    assert!(
+        merged
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.key_path == "planning.futurePlanningSetting")
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -462,7 +650,7 @@ fn managed_mdm_linux_is_noop() {
 
 #[cfg(unix)]
 #[test]
-fn managed_mdm_probe_timeout_falls_back() {
+fn managed_mdm_probe_timeout_reaps_child_and_applies_the_failure_policy() {
     use std::process::Command;
     use std::time::Instant;
 
@@ -497,8 +685,9 @@ fn managed_mdm_probe_timeout_falls_back() {
     let start = Instant::now();
     let merged = fixture.load(&SlowReader(&pid_file));
     assert!(start.elapsed() < Duration::from_millis(1050));
-    assert_eq!(merged.value(), baseline.value());
-    assert_eq!(merged.fingerprint(), baseline.fingerprint());
+    assert_eq!(merged.value()["theme"], baseline.value()["theme"]);
+    assert_ne!(merged.fingerprint(), baseline.fingerprint());
+    assert_mdm_failure_policy(&merged);
     assert_eq!(merged.diagnostics()[0].code, "probe_timeout");
     assert_eq!(
         merged.diagnostics()[0].file,

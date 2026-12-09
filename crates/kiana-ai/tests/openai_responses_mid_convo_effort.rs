@@ -225,7 +225,7 @@ async fn adds_items_only_before_replies_recorded_by_this_model() {
     .await
     .1;
     let other_provider = AssistantMessage {
-        provider: "opencode".into(),
+        provider: "openai-codex".into(),
         provider_thinking_level: Some("high".into()),
         ..unstamped.clone()
     };

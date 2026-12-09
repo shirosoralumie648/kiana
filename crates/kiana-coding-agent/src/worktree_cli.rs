@@ -17,7 +17,7 @@ use kiana_session::integrations::{
     },
     worktree::{
         CreateWorktreeOptions, ManagedWorktrees, SweepEntry, SweepOptions, SweepReason,
-        WorktreeStatus, validate_worktree_name,
+        WorktreeStatus, lease, validate_worktree_name,
     },
 };
 use kiana_session::subagent::isolation::WorkspaceOwnership;
@@ -139,41 +139,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn lease(entry: &WorkspaceOwnership, exclusive: bool) -> Result<File, String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    options.write(exclusive);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let path = entry.record_path();
-    let file = options.open(&path).map_err(|error| error.to_string())?;
-    if !file
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
-        return Err("Invalid worktree ownership file".to_owned());
-    }
-    let result = if exclusive {
-        file.try_lock()
-    } else {
-        file.try_lock_shared()
-    };
-    result.map_err(|error| {
-        let error = io::Error::from(error);
-        if error.kind() == io::ErrorKind::WouldBlock {
-            "worktree is used by a live session".to_owned()
-        } else {
-            format!("Could not lock worktree ownership: {error}")
-        }
-    })?;
-    Ok(file)
-}
-
 fn update_sidecar(entry: &WorkspaceOwnership, last_used_at_ms: u64) -> Result<(), String> {
     let checkout = repository(&entry.workspace_root)?;
     if checkout.checkout_root != entry.workspace_root
@@ -265,8 +230,6 @@ async fn create_or_select(
     if let Err(error) = initialize {
         let rollback = CancellationToken::new();
         let cleanup = async {
-            let guard = lease(&entry, true)?;
-            drop(guard);
             trees.remove(&entry.id, true, &rollback).await?;
             if let (Some(branch), Some(head)) = (&entry.branch, &entry.head) {
                 git_bytes(
@@ -482,8 +445,6 @@ async fn execute(args: &[String]) -> Result<(Value, bool), (i32, String)> {
                 .into_iter()
                 .find(|entry| Some(&entry.ownership.id) == name.as_ref())
                 .ok_or_else(|| (4, "Worktree not found".to_owned()))?;
-            let guard = lease(&entry.ownership, true).map_err(runtime)?;
-            drop(guard);
             trees
                 .remove(&entry.ownership.id, force, &cancel)
                 .await
@@ -499,7 +460,7 @@ async fn execute(args: &[String]) -> Result<(Value, bool), (i32, String)> {
             let active: Vec<PathBuf> = trees
                 .list(&cancel)
                 .await
-                .unwrap_or_default()
+                .map_err(runtime)?
                 .into_iter()
                 .filter_map(|entry| match lease(&entry.ownership, true) {
                     Ok(guard) => {

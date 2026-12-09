@@ -1,7 +1,7 @@
 //! 「按周并行移植」跨模块端到端验收。
 //!
 //! 这个文件放在 `kiana-session` 而不是 `kiana-coding-agent`，原因是验收项需要同时
-//! 访问 `kiana-sandbox`（真实 bwrap / 统一执行策略）、`kiana-hooks`、`kiana-memory`
+//! 访问 `kiana-sandbox`（真实 bwrap / 统一执行策略）、`kiana-policy::hooks`、`kiana-memory`
 //! 与 `AgentSession` 的测试夹具（`tests/common`）。`kiana-coding-agent` 只是这些 crate
 //! 的下游消费者，没有这些直接依赖，也没有会话夹具；把测试放进 coding-agent 需要新增
 //! 三个 dev-dependency 并复制整套 JsEngine/faux-provider 夹具，属于为测试扩大依赖面。
@@ -35,19 +35,16 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{Message, StopReason};
-use kiana_compaction::pruning::{
-    PruneConfig, enforce_aggregate_tool_result_budget, prune_tool_outputs, tool_pairing_violations,
-};
 use kiana_config::settings::permissions::{local_settings_path, read_permissions_file};
 use kiana_config::settings::schema::Settings;
 use kiana_core::artifact_store::ArtifactStore;
-use kiana_hooks::HookAuditOutcome;
 use kiana_memory::{
     MemoryConfig, MemoryEntryDraft, MemoryScope, MemorySelector, MemoryService, MemoryStore,
     MemoryType, RecallCandidate, RecallConfig, RecallSession, ScopePaths, WriteBatch, WriteSource,
     read_tombstones,
 };
-use kiana_permissions::{
+use kiana_policy::hooks::HookAuditOutcome;
+use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRequest, PermissionRule,
     RuleDecision,
 };
@@ -58,6 +55,9 @@ use kiana_sandbox::{
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::{ExecuteBashOptions, ExtensionBindings, PromptOptions};
 use kiana_session::subagent::{SubagentApprovalMode, SubagentError, SubagentRuntimeOptions};
+use kiana_session_core::compaction::pruning::{
+    PruneConfig, enforce_aggregate_tool_result_budget, prune_tool_outputs, tool_pairing_violations,
+};
 use kiana_session_core::session_manager::{SessionEntry, SessionMessageEntry, SessionMessageType};
 use kiana_tools::read::ReadStateRegistry;
 use kiana_tools::write::{WriteToolOptions, create_write_tool};
@@ -683,7 +683,7 @@ async fn pre_tool_use_exit_two_blocks_the_tool_before_execution() {
         let audit = harness.session.hook_audit_records();
         assert!(
             audit.iter().any(|record| {
-                record.event == kiana_hooks::HookEvent::PreToolUse
+                record.event == kiana_policy::hooks::HookEvent::PreToolUse
                     && record.outcome == HookAuditOutcome::Blocked
             }),
             "blocked hook must be audited: {audit:?}"

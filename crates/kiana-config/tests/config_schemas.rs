@@ -12,7 +12,7 @@
 //!
 //! 不在此文件的 TS 用例：4 个生成产物的逐字节比较、`describes legacy settings migrations
 //! accurately`（都依赖 `generate-schemas.ts` 产物，阶段 8，`ARCHITECTURE.md` §8.25）；
-//! models.json / keybindings.json / theme 的用例分别在 models-config、keybindings、kiana-theme 单元。
+//! models.json / keybindings.json / theme 的用例分别在 models-config、keybindings、kiana-tui::theme 单元。
 
 use std::path::Path;
 
@@ -61,6 +61,65 @@ fn validates_representative_settings_json_documents() {
         "the representative settings.json document must validate"
     );
     assert!(!accepts(json!({ "cacheWarming": "always" })));
+}
+
+#[test]
+fn output_language_and_legacy_ui_spelling_round_trip() {
+    let raw = json!({
+        "output_language": "ja",
+        "ui": {"outputLanguage": "zh-CN", "output_language": "en"},
+    });
+    let input: SettingsInput = serde_json::from_value(raw.clone()).unwrap();
+    let settings: Settings = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(input.output_language.as_deref(), Some("ja"));
+    assert_eq!(settings.output_language.as_deref(), Some("ja"));
+    let ui = settings.ui.as_ref().unwrap();
+    assert_eq!(ui.output_language.as_deref(), Some("zh-CN"));
+    assert_eq!(ui.extra["output_language"], "en");
+    assert_eq!(serde_json::to_value(settings).unwrap(), raw);
+    assert!(accepts(raw));
+    assert!(!accepts(json!({"output_language": true})));
+    assert!(!accepts(json!({"ui": {"outputLanguage": true}})));
+}
+
+#[test]
+#[allow(deprecated)]
+fn memory_schema_and_typed_merge_preserve_legacy_values() {
+    use kiana_config::settings::deep_merge_settings;
+
+    let user_json = json!({
+        "memory": {
+            "enabled": true,
+            "autoExtract": true,
+            "limits": {"maxIndexLines": 400, "maxTotalBytes": 2_000_000},
+            "writes": {"autoApproveSources": ["extraction"]},
+            "futureKey": true,
+        },
+    });
+    let project_json = json!({"memory": {"limits": {"maxIndexLines": 200}}});
+    let user: Settings = serde_json::from_value(user_json.clone()).unwrap();
+    let project: Settings = serde_json::from_value(project_json).unwrap();
+    let merged = deep_merge_settings(&user, &project);
+    let memory = merged.memory.as_ref().unwrap();
+    assert_eq!(memory.enabled, Some(true));
+    assert_eq!(memory.auto_extract, Some(true));
+    let limits = memory.limits.as_ref().unwrap();
+    assert_eq!(limits.max_index_lines, Some(200));
+    assert_eq!(limits.max_total_bytes, Some(2_000_000));
+    assert_eq!(memory.extra["futureKey"], true);
+    assert_eq!(serde_json::to_value(user).unwrap(), user_json);
+    assert!(accepts(user_json));
+
+    let legacy_json = json!({"memory": false});
+    let legacy: Settings = serde_json::from_value(legacy_json.clone()).unwrap();
+    let merged = deep_merge_settings(&merged, &legacy);
+    assert_eq!(merged.raw("memory"), Some(json!(false)));
+    assert_eq!(serde_json::to_value(merged).unwrap(), legacy_json);
+    assert!(accepts(legacy_json));
+    assert!(!accepts(json!({"memory": {"enabled": "yes"}})));
+    assert!(!accepts(
+        json!({"memory": {"limits": {"maxIndexLines": 0}}})
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +287,7 @@ fn settings_defaults_match_the_typescript_source() {
     assert_eq!(defaults.quiet_startup, QuietStartup::Boolean(false));
     assert_eq!(defaults.default_project_trust, DefaultProjectTrust::Ask);
     assert!(!defaults.collapse_changelog);
-    assert!(defaults.enable_install_telemetry);
+    assert!(!defaults.enable_install_telemetry);
     assert!(!defaults.enable_analytics);
     assert!(defaults.enable_skill_commands);
     assert_eq!(defaults.double_escape_action, DoubleEscapeAction::Tree);
@@ -236,8 +295,8 @@ fn settings_defaults_match_the_typescript_source() {
     assert_eq!(defaults.editor_padding_x, 0.0);
     assert_eq!(defaults.output_pad, 1.0);
     assert_eq!(defaults.autocomplete_max_visible, 5.0);
-    assert_eq!(defaults.cache_warming, schema::CacheWarmingMode::Streaming);
-    assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);
+    assert_eq!(defaults.cache_warming, schema::CacheWarmingMode::Off);
+    assert_eq!(defaults.tui_mode, TuiMode::Regular);
     assert_eq!(
         defaults.fullscreen_exit_output,
         FullscreenExitOutput::Transcript
@@ -445,6 +504,8 @@ fn rejects_malformed_known_settings_fields() {
         json!({ "skills": 5 }),
         json!({ "skills": [1] }),
         json!({ "thinkingBudgets": { "low": "low" } }),
+        json!({ "thinkingBudgets": { "xhigh": "32768" } }),
+        json!({ "thinkingBudgets": { "max": false } }),
         json!({ "retry": { "provider": { "timeoutMs": "5" } } }),
         json!({ "compaction": { "modelOverrides": { "provider/model": 5 } } }),
     ] {
@@ -474,9 +535,20 @@ fn rejects_malformed_known_settings_fields() {
         json!({ "skills": { "enableSkillCommands": true, "customDirectories": ["./skills"] } }),
         json!({ "packages": ["npm:kiana-extension", { "source": "git:repo", "autoload": false }] }),
         json!({ "thinkingBudgets": { "minimal": 1, "low": 2, "medium": 3, "high": 4 } }),
+        json!({ "thinkingBudgets": { "xhigh": 32768, "max": 65536 } }),
     ] {
         assert!(accepts(valid.clone()), "should accept {valid}");
     }
+}
+
+#[test]
+fn published_thinking_budget_schema_has_optional_numeric_upper_tiers() {
+    let schema = schema::schema_meta::generate_settings_schema();
+    let budgets = &schema["properties"]["thinkingBudgets"];
+    for level in ["xhigh", "max"] {
+        assert_eq!(budgets["properties"][level], json!({"type": "number"}));
+    }
+    assert!(budgets.get("required").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -762,6 +834,7 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "terminal",
         "images",
         "ui",
+        "output_language",
         "notifications",
         "enabledModels",
         "defaultTools",
@@ -798,6 +871,7 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "hooksRequireApproval",
         "hookTrust",
         "sandbox",
+        "memory",
         "fallbackModels",
         "fastMode",
         "fastModePerSessionOptIn",
@@ -818,7 +892,6 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "accessibility",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 90);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -827,7 +900,6 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 88);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({

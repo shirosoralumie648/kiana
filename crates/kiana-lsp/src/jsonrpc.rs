@@ -6,8 +6,10 @@ use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum accepted JSON-RPC body size in bytes.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
+/// Failure to read, validate, or encode a JSON-RPC stdio frame.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
     #[error(transparent)]
@@ -22,6 +24,7 @@ pub enum FrameError {
     Json(#[from] serde_json::Error),
 }
 
+/// Serializes a JSON-RPC message and prefixes its byte length in a Content-Length header.
 pub fn encode(message: &Value) -> Result<Vec<u8>, FrameError> {
     let body = kiana_json::stringify(message);
     check_length(body.len())?;

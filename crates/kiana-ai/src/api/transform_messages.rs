@@ -58,6 +58,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::cache_engineering::{normalize_reasoning_for_model_switch, same_reasoning_model};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, ImageContent, Message, Model, ModelInputModality,
     TextContent, TextKind, ToolCall, ToolResultMessage, ToolResultRole, UserContent,
@@ -336,8 +337,8 @@ pub fn transform_messages(messages: &[Message], model: &Model) -> Vec<Message> {
 ///
 /// # 返回与结构变化
 ///
-/// - 跨模型的 thinking 块整块丢弃，文本块的 `textSignature` 被清空；
-/// - 跨模型的 tool call 先清 `thoughtSignature`（仅非空值），再按需替换 id；
+/// - 最近一次切换模型前的推理块与失效签名会被清理；
+/// - 跨模型的 tool call 按需替换 id；
 /// - 之后出现的 toolResult 在归一化结果非空时同步替换 `tool_call_id`；空串映射会被忽略
 ///   （与 TS 的 `if (normalizedId && ...)` 一致），此时调用与原结果 id 可能不再配对；
 /// - 追加合成的 `isError` toolResult（文本固定 `"No result provided"`，时间戳为当前时间）；
@@ -367,7 +368,7 @@ pub fn transform_messages_with(
     // First pass: transform messages (unsupported image downgrade, thinking blocks, tool call ID
     // normalization).
     // 第一遍逐条复制，只改 assistant 内容与 toolResult 的 id，不增删消息、不重排。
-    let transformed: Vec<Message> = image_aware_messages
+    let mut transformed: Vec<Message> = image_aware_messages
         .iter()
         .map(|message| match message {
             Message::System(_) | Message::User(_) => message.clone(),
@@ -388,22 +389,13 @@ pub fn transform_messages_with(
             },
             Message::Assistant(assistant) => {
                 // 只有 provider、api、model id 三者都相同才算同一个模型；缺一不可。
-                let is_same_model = assistant.provider == model.provider
-                    && assistant.api == model.api
-                    && assistant.model == model.id;
+                let is_same_model = same_reasoning_model(assistant, model);
 
                 let mut transformed_content: Vec<AssistantContentBlock> =
                     Vec::with_capacity(assistant.content.len());
                 for block in &assistant.content {
                     match block {
                         AssistantContentBlock::Thinking(thinking) => {
-                            // Thinking from another model is dropped: signatures and encrypted
-                            // reasoning are only valid for the model that produced them.
-                            // 跨模型时连明文 thinking 一起丢：新模型会把这段文本当成自己的
-                            // 可见输出，而不是内部推理。
-                            if !is_same_model {
-                                continue;
-                            }
                             // Keep redacted and signed blocks even if the thinking text is empty
                             // (OpenAI encrypted reasoning); they are needed for replay.
                             // TS 用真值判断（`block.redacted || block.thinkingSignature`），空串
@@ -424,33 +416,9 @@ pub fn transform_messages_with(
                             }
                             transformed_content.push(block.clone());
                         }
-                        AssistantContentBlock::Text(text) => {
-                            // 同模型保留原块（含 textSignature）；跨模型只留文本本身，
-                            // 签名对新模型没有意义。
-                            if is_same_model {
-                                transformed_content.push(block.clone());
-                            } else {
-                                transformed_content.push(AssistantContentBlock::Text(
-                                    TextContent {
-                                        kind_text: TextKind::Text,
-                                        text: text.text.clone(),
-                                        text_signature: None,
-                                    },
-                                ));
-                            }
-                        }
+                        AssistantContentBlock::Text(_) => transformed_content.push(block.clone()),
                         AssistantContentBlock::ToolCall(tool_call) => {
                             let mut normalized_tool_call: ToolCall = tool_call.clone();
-                            // TS: `if (!isSameModel && toolCall.thoughtSignature)` —— 真值判断，
-                            // 空串签名保留在输出里。
-                            if !is_same_model
-                                && normalized_tool_call
-                                    .thought_signature
-                                    .as_deref()
-                                    .is_some_and(|signature| !signature.is_empty())
-                            {
-                                normalized_tool_call.thought_signature = None;
-                            }
                             // 只有跨模型且 id 真的变化时才登记映射；未变化的 id 不需要
                             // 让 toolResult 跟着改。
                             if !is_same_model && let Some(normalize) = normalize_tool_call_id {
@@ -474,6 +442,7 @@ pub fn transform_messages_with(
             }
         })
         .collect();
+    normalize_reasoning_for_model_switch(&mut transformed, model);
 
     // Second pass: insert synthetic empty tool results for orphaned tool calls.
     //

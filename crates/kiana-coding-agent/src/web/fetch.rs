@@ -500,7 +500,7 @@ fn collapse_whitespace(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use kiana_permissions::{
+    use kiana_policy::{
         PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest, RuleDecision,
         parse_rule_spec,
     };

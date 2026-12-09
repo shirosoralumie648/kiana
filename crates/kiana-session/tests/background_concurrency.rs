@@ -274,6 +274,7 @@ async fn a_queued_record_from_a_dead_process_is_terminalized_once() {
         created_at_ms: 1,
         updated_at_ms: 1,
         pid: Some(u32::MAX - 1),
+        process_start_token: None,
         work_backed: false,
         work_id: None,
         run_id: None,

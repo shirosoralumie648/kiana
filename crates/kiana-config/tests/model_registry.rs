@@ -715,14 +715,14 @@ async fn compat_schema_accepts_long_cache_retention_flag() {
 async fn model_level_base_url_overrides_provider_level_base_url() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "opencode-go": {
-            "baseUrl": "https://opencode.ai/zen/go/v1",
+        "providers": { "custom-gateway": {
+            "baseUrl": "https://gateway.example.test/v1",
             "apiKey": "TEST_KEY",
             "models": [
                 {
                     "id": "minimax-m2.5",
                     "api": "anthropic-messages",
-                    "baseUrl": "https://opencode.ai/zen/go",
+                    "baseUrl": "https://gateway.example.test",
                     "reasoning": true,
                     "input": ["text"],
                     "cost": { "input": 0.3, "output": 1.2, "cacheRead": 0.03, "cacheWrite": 0 },
@@ -743,11 +743,13 @@ async fn model_level_base_url_overrides_provider_level_base_url() {
     }));
 
     let (_runtime, registry) = harness.registry().await;
-    let m25 = registry.find("opencode-go", "minimax-m2.5").expect("m25");
-    let glm5 = registry.find("opencode-go", "glm-5").expect("glm5");
+    let m25 = registry
+        .find("custom-gateway", "minimax-m2.5")
+        .expect("m25");
+    let glm5 = registry.find("custom-gateway", "glm-5").expect("glm5");
 
-    assert_eq!(m25.base_url, "https://opencode.ai/zen/go");
-    assert_eq!(glm5.base_url, "https://opencode.ai/zen/go/v1");
+    assert_eq!(m25.base_url, "https://gateway.example.test");
+    assert_eq!(glm5.base_url, "https://gateway.example.test/v1");
 }
 
 #[tokio::test]
@@ -2038,84 +2040,127 @@ async fn headers_only_override_keeps_custom_provider_models_after_refresh() {
 // API key resolution
 // ===========================================================================
 
+#[cfg(unix)]
+async fn user_registry(
+    harness: &Harness,
+) -> (
+    Arc<ModelRuntime>,
+    kiana_config::models::registry::ModelRegistry,
+) {
+    use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption};
+
+    let runtime = Arc::new(
+        ModelRuntime::create(CreateModelRuntimeOptions {
+            credentials: Some(harness.auth_storage.clone()),
+            models_path: ModelsPathOption::UserPath(harness.models_path_string()),
+            models_store: Some(harness.models_store.clone()),
+            allow_model_network: false,
+            ..Default::default()
+        })
+        .await
+        .expect("test runtime"),
+    );
+    let registry = kiana_config::models::registry::ModelRegistry::new(Arc::clone(&runtime));
+    (runtime, registry)
+}
+
+#[cfg(unix)]
+fn counting_helper(harness: &Harness, counter: &std::path::Path, finish: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = harness.dir().join("credential-helper");
+    let script = format!(
+        "#!/bin/sh\nread -r count < \"$1\"\ncount=$((count + 1))\nprintf '%s\\n' \"$count\" > \"$1\"\n{finish}\n"
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    format!("!'{}' '{}'", path.display(), counter.display())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_with_bang_prefix_executes_command_and_uses_stdout() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!echo test-api-key-from-command") }
+        "providers": { "custom-provider": provider_with_api_key("!/usr/bin/printf test-api-key-from-command") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
         Some("test-api-key-from-command".to_string())
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_with_bang_prefix_trims_whitespace_from_command_output() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!echo '  spaced-key  '") }
+        "providers": { "custom-provider": provider_with_api_key("!/usr/bin/printf '  spaced-key  '") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
         Some("spaced-key".to_string())
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_with_bang_prefix_handles_multiline_output() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!printf 'line1\\nline2'") }
+        "providers": { "custom-provider": provider_with_api_key("!/usr/bin/printf 'line1\\nline2'") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
         Some("line1\nline2".to_string())
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_with_bang_prefix_returns_none_on_command_failure() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!exit 1") }
+        "providers": { "custom-provider": provider_with_api_key("!/usr/bin/false") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
         None
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_with_bang_prefix_returns_none_on_nonexistent_command() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!nonexistent-command-12345") }
+        "providers": { "custom-provider": provider_with_api_key("!/nonexistent-command-12345") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
         None
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_with_bang_prefix_returns_none_on_empty_output() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!printf ''") }
+        "providers": { "custom-provider": provider_with_api_key("!/usr/bin/printf ''") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
         None
@@ -2240,34 +2285,33 @@ async fn api_key_as_literal_value_is_used_directly_when_not_an_env_var() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn api_key_command_can_use_shell_features_like_pipes() {
+async fn api_key_helper_passes_shell_metacharacters_literally() {
     let harness = Harness::new();
     harness.write_raw(json!({
-        "providers": { "custom-provider": provider_with_api_key("!echo 'hello world' | tr ' ' '-'") }
+        "providers": { "custom-provider": provider_with_api_key("!/usr/bin/printf '%s' 'hello | world'") }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     assert_eq!(
         registry.get_api_key_for_provider("custom-provider").await,
-        Some("hello-world".to_string())
+        Some("hello | world".to_string())
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_command_is_executed_on_every_provider_lookup() {
     let harness = Harness::new();
     let counter = harness.dir().join("counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!(
-        "!sh -c 'count=$(cat \"{counter_path}\"); echo $((count + 1)) > \"{counter_path}\"; echo \"key-value\"'"
-    );
+    let command = counting_helper(&harness, &counter, r#"echo key-value"#);
     harness.write_raw(json!({
         "providers": { "custom-provider": provider_with_api_key(&command) }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     for _ in 0..3 {
         registry.get_api_key_for_provider("custom-provider").await;
     }
@@ -2280,23 +2324,21 @@ async fn api_key_command_is_executed_on_every_provider_lookup() {
     assert_eq!(count, 3);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_key_commands_are_re_executed_across_registry_instances() {
     let harness = Harness::new();
     let counter = harness.dir().join("counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!(
-        "!sh -c 'count=$(cat \"{counter_path}\"); echo $((count + 1)) > \"{counter_path}\"; echo \"key-value\"'"
-    );
+    let command = counting_helper(&harness, &counter, r#"echo key-value"#);
     harness.write_raw(json!({
         "providers": { "custom-provider": provider_with_api_key(&command) }
     }));
 
-    let (_runtime1, registry1) = harness.registry().await;
+    let (_runtime1, registry1) = user_registry(&harness).await;
     registry1.get_api_key_for_provider("custom-provider").await;
 
-    let (_runtime2, registry2) = harness.registry().await;
+    let (_runtime2, registry2) = user_registry(&harness).await;
     registry2.get_api_key_for_provider("custom-provider").await;
 
     let count: u32 = std::fs::read_to_string(&counter)
@@ -2307,17 +2349,18 @@ async fn api_key_commands_are_re_executed_across_registry_instances() {
     assert_eq!(count, 2);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn different_api_key_commands_resolve_independently() {
     let harness = Harness::new();
     harness.write_raw(json!({
         "providers": {
-            "provider-a": provider_with_api_key("!echo key-a"),
-            "provider-b": provider_with_api_key("!echo key-b")
+            "provider-a": provider_with_api_key("!/usr/bin/printf key-a"),
+            "provider-b": provider_with_api_key("!/usr/bin/printf key-b")
         }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let key_a = registry.get_api_key_for_provider("provider-a").await;
     let key_b = registry.get_api_key_for_provider("provider-b").await;
 
@@ -2325,20 +2368,18 @@ async fn different_api_key_commands_resolve_independently() {
     assert_eq!(key_b, Some("key-b".to_string()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_api_key_commands_are_retried() {
     let harness = Harness::new();
     let counter = harness.dir().join("counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!(
-        "!sh -c 'count=$(cat \"{counter_path}\"); echo $((count + 1)) > \"{counter_path}\"; exit 1'"
-    );
+    let command = counting_helper(&harness, &counter, r#"exit 1"#);
     harness.write_raw(json!({
         "providers": { "custom-provider": provider_with_api_key(&command) }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let key1 = registry.get_api_key_for_provider("custom-provider").await;
     let key2 = registry.get_api_key_for_provider("custom-provider").await;
 
@@ -2457,18 +2498,18 @@ async fn missing_explicit_env_api_key_keeps_provider_unavailable() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn provider_auth_status_reports_command_api_key_values_without_executing_them() {
     let harness = Harness::new();
     let counter = harness.dir().join("status-counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!("!sh -c 'echo 1 > \"{counter_path}\"; echo key-value'");
+    let command = counting_helper(&harness, &counter, r#"echo key-value"#);
     harness.write_raw(json!({
         "providers": { "custom-provider": provider_with_api_key(&command) }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
 
     assert_eq!(
         registry.get_provider_auth_status("custom-provider"),
@@ -2507,20 +2548,18 @@ async fn environment_variables_are_not_cached() {
     assert_eq!(result.1, Some("second-value".to_string()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn get_available_does_not_execute_command_backed_api_key_resolution() {
     let harness = Harness::new();
     let counter = harness.dir().join("counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!(
-        "!sh -c 'count=$(cat \"{counter_path}\"); echo $((count + 1)) > \"{counter_path}\"; echo \"key-value\"'"
-    );
+    let command = counting_helper(&harness, &counter, r#"echo key-value"#);
     harness.write_raw(json!({
         "providers": { "custom-provider": provider_with_api_key(&command) }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let available = registry.get_available();
 
     assert!(
@@ -2563,18 +2602,18 @@ async fn get_available_filters_github_copilot_oauth_models_to_account_picker_ava
     assert_eq!(ids, vec![copilot_model.id]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn get_api_key_and_headers_resolves_auth_header_on_every_request() {
     let harness = Harness::new();
     let token_file = harness.dir().join("token");
     std::fs::write(&token_file, "token-1").expect("token");
-    let token_path = token_file.display();
-    let command = format!("!sh -c 'cat \"{token_path}\"'");
+    let command = format!("!/bin/cat '{}'", token_file.display());
     let mut config = provider_with_api_key(&command);
     config["authHeader"] = json!(true);
     harness.write_raw(json!({ "providers": { "custom-provider": config } }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let model = registry
         .find("custom-provider", "test-model")
         .expect("model");
@@ -2604,20 +2643,18 @@ async fn get_api_key_and_headers_resolves_auth_header_on_every_request() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn get_api_key_and_headers_resolves_configured_auth_exactly_once() {
     let harness = Harness::new();
     let counter = harness.dir().join("auth-counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!(
-        "!sh -c 'count=$(cat \"{counter_path}\"); count=$((count + 1)); echo \"$count\" > \"{counter_path}\"; echo \"token-$count\"'"
-    );
+    let command = counting_helper(&harness, &counter, r#"echo "token-$count""#);
     let mut config = provider_with_api_key(&command);
     config["authHeader"] = json!(true);
     harness.write_raw(json!({ "providers": { "custom-provider": config } }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let model = registry
         .find("custom-provider", "test-model")
         .expect("model");
@@ -2676,6 +2713,7 @@ async fn get_api_key_and_headers_omits_an_empty_auth_base_url() {
     assert_eq!(resolved.base_url, None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stored_credentials_bypass_lower_priority_configured_auth_commands() {
     let harness = Harness::with_auth(json!({
@@ -2683,13 +2721,12 @@ async fn stored_credentials_bypass_lower_priority_configured_auth_commands() {
     }));
     let counter = harness.dir().join("fallback-counter");
     std::fs::write(&counter, "0").expect("counter");
-    let counter_path = counter.display();
-    let command = format!("!sh -c 'echo 1 > \"{counter_path}\"; echo fallback-key'");
+    let command = counting_helper(&harness, &counter, r#"echo fallback-key"#);
     harness.write_raw(json!({
         "providers": { "custom-provider": provider_with_api_key(&command) }
     }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let model = registry
         .find("custom-provider", "test-model")
         .expect("model");
@@ -2731,14 +2768,15 @@ async fn get_api_key_and_headers_preserves_the_legacy_missing_key_auth_header_er
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn get_api_key_and_headers_returns_an_error_for_failed_auth_header_resolution() {
     let harness = Harness::new();
-    let mut config = provider_with_api_key("!exit 1");
+    let mut config = provider_with_api_key("!/usr/bin/false");
     config["authHeader"] = json!(true);
     harness.write_raw(json!({ "providers": { "custom-provider": config } }));
 
-    let (_runtime, registry) = harness.registry().await;
+    let (_runtime, registry) = user_registry(&harness).await;
     let model = registry
         .find("custom-provider", "test-model")
         .expect("model");

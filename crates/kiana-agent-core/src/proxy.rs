@@ -1,107 +1,18 @@
-//! proxy.ts（`packages/agent/src/proxy.ts`）。
+//! Streams model responses through a backend over `POST /api/stream`.
 //!
-//! 把 LLM 调用转给一个后端 proxy：`POST ${proxyUrl}/api/stream`，SSE 风格的逐行
-//! `data: ` 帧。规范见 `spec/agent-codemode.md` §2.1.6（含 `processProxyEvent` 的 13 条
-//! 事件映射与 `ToolCallArgumentsStream` 的线性时间要求）。
+//! [`stream_proxy`] starts a request and immediately returns an assistant event
+//! stream. The backend sends SSE `data: ` lines. The client decodes UTF-8
+//! incrementally, parses each JSON payload, and applies it to the assistant
+//! message. Transport and protocol failures produce a terminal error event.
 //!
-//! ## 传输（决策：`ARCHITECTURE.md` §8 第 18 条 / GAPS G1.2 (a)）
+//! The request serializer preserves the established JSON key order and numeric
+//! representation. The decoder accepts the established coercions for event
+//! payloads, including numeric strings for content indices. Unexpected event
+//! types are logged and skipped.
 //!
-//! TS 用全局 `fetch`（**不**经过 `options.fetch` 的 provider 注入点）。Rust 侧保留同样的形状：
-//! 本模块直接依赖 `reqwest`，而不是复用 `kiana_ai::http::HttpClient`。这样
-//! `stream_proxy(model, context, options)` 的签名与 TS 一一对应，调用方（`kiana-core`/`kiana-session`）
-//! 不需要额外装配 HTTP 客户端。
-//!
-//! ## 执行流程
-//!
-//! 1. [`stream_proxy`] 创建 [`AssistantMessageEventStream`]，把实际工作交给后台任务
-//!    （`spawn_stream_task`：当前有 tokio runtime 就 `spawn` 上去，否则新开专用线程并在其中
-//!    建立 current-thread runtime）。函数立即返回流；网络与协议错误都走流事件，不以 `Err`
-//!    返回。
-//! 2. `run_stream_proxy` 按模型信息构造初始 `AssistantMessage`（`stopReason = "pending"`、
-//!    usage 全 0、`timestamp = Date.now()`），再调用 `request_and_consume`。
-//! 3. `request_and_consume` 用 `serde_json` + `kiana_json` 写出与 `JSON.stringify` 一致的
-//!    `{model, context, options}`，`POST` 到 `${proxy_url}/api/stream`。等待响应头与读取
-//!    2xx 响应体都在 `tokio::select!` 中先检查取消令牌（`biased`）：取消时分别以
-//!    `This operation was aborted` 与 `Request aborted by user` 结束。
-//! 4. 非 2xx：先拼 `Proxy error: {status} {statusText}`，再尝试把错误 body 解析成
-//!    `{error}`，真值则改用 `Proxy error: {error}`；读错误 body 期间取消会保留状态行文案
-//!    并立即返回。204/205 走“响应体为 null”的 TypeError 文案（304 不是 success，先被
-//!    非 2xx 分支拦截）。
-//! 5. 2xx：按 chunk 读取响应体，经 `Utf8StreamDecoder` 增量解码后按 `\n` 切行；只处理
-//!    `data: ` 开头的行，逐行 `JSON.parse` + `normalize_proxy_event_value` +
-//!    [`process_proxy_event`]，把得到的事件 `push` 给消费者。EOF 时刷写解码器，并处理
-//!    最后一段没有换行结尾的数据。
-//! 6. 所有 `Err`（URL、连接、非 2xx、解析、类型不匹配、取消）由 `run_stream_proxy` 折叠成
-//!    一条 `error` 事件，`reason` 取决于取消令牌；但仅当流尚未被更早的 `done`/`error`
-//!    关闭时消费者才收得到：`AssistantMessageEventStream::push` 在 `done` 置真后直接返回
-//!    `Ok(())` 并丢弃事件（kiana-ai/src/event_stream.rs 的 `push` 快路径）。因此 SSE 先发
-//!    `done`、之后才出现畸形或失败时，`run_stream_proxy` 仍会构造并 `push` 一条 `error`，
-//!    但它被静默忽略，结果保留终态值（见“有意的差异”）。“干净 EOF 但没有终态事件”则由
-//!    `request_and_consume` 自行合成一条 `error` 事件。最后 `end_without_result()` 关闭流。
-//!
-//! ## 用户可见的稳定错误文本（改动需同步测试）
-//!
-//! - `Proxy error: ${status} ${statusText}` / `Proxy error: ${data.error}`
-//! - `Request aborted by user`
-//! - `Connection closed by proxy server before the response completed`
-//! - `Received text_delta for non-text content`（以及 `text_end`/`thinking_delta`/
-//!   `thinking_end`/`toolcall_delta` 的同构文案）
-//! - `Unhandled proxy event type: ${type}`（`console.warn` → `tracing::warn!`，文本不带前缀）
-//!
-//! ## 与 TS 的对应关系
-//!
-//! - `TextDecoder` 的流式解码 → `Utf8StreamDecoder`（`decode(value, {stream:true})` 与
-//!   EOF 时的 `decode()` 刷写；跨 chunk 的多字节序列被挂起，残缺序列在刷写时变成 U+FFFD；
-//!   默认 `ignoreBOM = false`：流开头的 U+FEFF 被丢弃）。
-//! - `JSON.parse` / `line.slice(6).trim()` → `kiana_json` 的 [`kiana_json::js_parse::parse`]、
-//!   [`kiana_json::js_string::js_trim`]（解析错误文本与 V8 的 `SyntaxError.message` 保持一致，便于对拍）；模板字符串里的
-//!   `${value}`（`String(v)`）走 [`kiana_json::js_string::js_string`]。
-//! - `JSON.stringify({model, context, options})` → `serde_json::to_value` +
-//!   [`kiana_json::js_object::stringify`]（键序/数字格式与 `JSON.stringify` 一致）。
-//! - `fetch` 的失败文本：连接/发送失败 `fetch failed`，取消 `This operation was aborted`，
-//!   响应体中途断开 `terminated`（本机 Node 26 实测；见各常量注释）。
-//!
-//! ## `response.statusText`
-//!
-//! Node 的 `fetch` 对 HTTP/1.x 返回状态行里的 reason phrase 原文（自定义文案、空串或标准
-//! 短语），对 HTTP/2 返回空串（本机 Node 26 实测：fetch 的 ALPN 同时提供 `http/1.1`/`h2`，
-//! h2 响应的 `statusText` 是空串）。Rust 侧从 hyper 写进响应扩展的
-//! [`hyper::ext::ReasonPhrase`] 取回 HTTP/1.x 原文（hyper 只在短语与标准短语不同时才保存
-//! 它），缺省时退回 `StatusCode::canonical_reason()`；HTTP/2+ 与 Node 一样是空串。非 UTF-8
-//! 的短语字节按 `String::from_utf8_lossy` 解码成 U+FFFD，与 Node 一致（实测）。
-//!
-//! ## 有意的差异
-//!
-//! - JS 数组允许“空洞”（`partial.content[i] = ...` 跳过下标时），空洞是 `undefined` 并参与
-//!   类型检查；`Vec` 没有 `undefined`：跳过下标处用空文本块占位，但下标记在
-//!   [`ProxyEventState::holes`] 里，`*_delta`/`*_end` 落到空洞上仍按 TS 抛错。最终消息里
-//!   空洞序列化成空文本块而不是 `null`（只有畸形服务端会制造空洞）。
-//! - 下标超过 `MAX_PADDED_CONTENT_INDEX` 的块存进 [`ProxyEventState::far_content`] 字典
-//!   （V8 稀疏数组的 dictionary mode），不物化到 `partial.content`：TS 的下标赋值是 O(1)，
-//!   而 `Vec` 填充会被一帧 `contentIndex: 100000000` 放大成几十 GB 的分配。这类块的
-//!   delta/end 事件照常推送，但事件与最终消息的 `partial.content` 里看不到它。
-//! - HTTP(S)_PROXY 等环境变量被忽略（`Client::builder().no_proxy()`）：Node 的 `fetch` 默认
-//!   不读这些变量（undici 的代理要显式装配），而 reqwest 的 `system-proxy` feature 默认会读。
-//! - JS 的 `undefined` 与 `null` 可区分，且 `JSON.stringify` 保留 `null`、丢弃 `undefined`；
-//!   Rust 的 `Option` 把两者合并成 `None`（键被丢弃）。因此服务端显式发送的
-//!   `"namespace": null` 会保留客户端值（TS 写入 `null`），`"providerThinkingLevel": null`
-//!   清空该字段（TS 写入 `null`），`"errorMessage": null` / `"contentSignature": null` 丢掉
-//!   键（TS 写入 `null`）。
-//! - 已知 `type` 但字段形态超出 JS 可转换范围的事件（`reason` 缺失或不在枚举里、
-//!   `errorMessage`/`contentSignature` 不是字符串、`contentIndex` 不是规范整数、
-//!   `toolCall.arguments` 不是对象等）：TS 的无校验转换把任意值带进状态机；Rust 的 serde
-//!   反序列化失败，整个流以 serde 文案的 error 事件结束。可表示的宽容形态（缺失 `usage`、
-//!   数字字符串 `contentIndex`、非字符串/缺失 `delta`、`toolCall` 缺失
-//!   `type`/`id`/`name`/`arguments`）由 `normalize_proxy_event_value` 按 TS 语义补齐。
-//! - `stream.result()` 的 JS 共享对象语义：TS 用**同一个** `partial` 对象 resolve 结果，终态事件
-//!   之后继续处理流（畸形行、abort 与终态竞争）会改写已经 resolve 的结果；Rust 的终态事件
-//!   携带 `AssistantMessage` 的所有权副本，`AssistantMessageEventStream::push` 在终态之后不再
-//!   接收事件，因此结果保留终态时刻的值（只在非规范流或 abort 竞争时可见）。
-//! - `toolcall_delta` 的复杂度：TS 的 `append()` 返回共享快照对象、事件里的 `partial` 是共享
-//!   引用，每个 delta 基本 O(1)；Rust 的 `AssistantMessageEvent { partial: Box<AssistantMessage> }`
-//!   与 kiana-ai 的 `append() -> JsonObject` 在冻结签名下每次都要深拷贝累积参数，回归 #9265 的
-//!   520 KB / ~15k delta 用例约 4.2 s（断言上限 10 s）。多出来的克隆在 kiana-ai 的快照/事件
-//!   所有权模型里，本单元内无法消除。
+//! To bound memory use, distant content indices are tracked separately from
+//! the visible message. Deltas still reach event consumers. Once a terminal
+//! event is published, later frames cannot alter the completed result.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -115,16 +26,12 @@ use kiana_ai::types::{
 };
 use kiana_ai::utils::streaming_json::ToolCallArgumentsStream;
 
-/// `fetch` 因调用方取消（`AbortSignal`）而在拿到响应头之前失败时，Node 抛出的
-/// `DOMException` 文本（本机 Node 26 实测）。
-const FETCH_ABORTED_MESSAGE: &str = "This operation was aborted";
-/// Node `fetch` 在连接/发送阶段失败时的 `TypeError` 文本（本机 Node 26 实测；细节在 `cause` 里）。
-const FETCH_FAILED_MESSAGE: &str = "fetch failed";
-/// Node `fetch` 的 body reader 在传输中途断开时的 `TypeError` 文本（本机 Node 26 实测）。
-const BODY_TERMINATED_MESSAGE: &str = "terminated";
-/// 循环出口发现 `signal.aborted` 时抛出的文本（TS 逐字；由 `reader.cancel` 的正常收尾路径产生）。
+/// The caller cancelled before the proxy sent response headers.
+const FETCH_ABORTED_MESSAGE: &str = "Proxy request cancelled before receiving response headers";
+const FETCH_FAILED_MESSAGE: &str = "Could not send the request to the proxy. Check the configured proxy URL and whether the server is reachable.";
+const BODY_TERMINATED_MESSAGE: &str = "Connection to the proxy was interrupted while reading the response stream. Check the proxy and try again.";
+/// The caller cancelled while the response stream was open.
 const REQUEST_ABORTED_BY_USER: &str = "Request aborted by user";
-/// 没有 `done`/`error` 终态事件就 EOF 时合成的错误文本（TS 逐字）。
 const CONNECTION_CLOSED_MESSAGE: &str =
     "Connection closed by proxy server before the response completed";
 
@@ -432,7 +339,7 @@ pub struct ProxyRequestBody {
     pub options: ProxyRequestOptions,
 }
 
-/// `streamProxy(model, context, options)`。
+/// Opens an assistant event stream from the configured proxy.
 ///
 /// 返回的流由异步任务推送；调用方按 TS 的 `for await` 语义消费。错误一律走流上的
 /// `error` 事件（`partial.stopReason` 为 `"error"`/`"aborted"`），**不从函数本身返回 `Err`**
@@ -512,8 +419,8 @@ async fn run_stream_proxy(
     stream.end_without_result();
 }
 
-/// 发起 `POST ${proxyUrl}/api/stream` 并消费响应行流。`Err` 的字符串就是 TS 的
-/// `error.message`（最终写进 `partial.errorMessage`）。
+/// Sends `POST /api/stream` and consumes response lines. Errors become
+/// terminal assistant messages.
 ///
 /// 执行分四段：
 ///
@@ -545,8 +452,10 @@ async fn request_and_consume(
     let body_text = kiana_json::js_object::stringify(&body_value);
 
     let url_text = format!("{}/api/stream", options.proxy_url);
-    let url = reqwest::Url::parse(&url_text)
-        .map_err(|_| format!("Failed to parse URL from {url_text}"))?;
+    let url = reqwest::Url::parse(&url_text).map_err(|_| {
+        "Invalid proxy URL. Set `ProxyStreamOptions::proxy_url` to the server's base URL."
+            .to_owned()
+    })?;
 
     let request = http_client()
         .ok_or_else(|| FETCH_FAILED_MESSAGE.to_string())?
@@ -578,12 +487,7 @@ async fn request_and_consume(
             status.as_u16(),
             response_status_text(&response)
         );
-        // `await response.json()`：解析失败（含空 body、取消）时保留状态行文案。
-        //
-        // TS 的 `response.json()` 被 signal 取消时以 `AbortError` 拒绝，内层 `catch {}` 吞掉后
-        // 仍然 `throw new Error(errorMessage)`；外层 catch 再按 `signal.aborted` 给出
-        // `reason = "aborted"` 和同一条状态行文案。因此取消时返回的是**状态行文案**（而不是
-        // `This operation was aborted`），并且必须立刻返回——否则会卡在错误 body 上等 EOF。
+        // Keep the status message if the error body is unreadable or the caller cancels.
         let body = match &options.signal {
             Some(signal) => tokio::select! {
                 biased;
@@ -605,12 +509,14 @@ async fn request_and_consume(
         return Err(error_message);
     }
 
-    // `fetch` 对 null body 状态（204/205）返回 `body === null`，`response.body!.getReader()`
-    // 于是抛 TypeError；这里保留同一条文案。304 虽然也在下面的匹配里，但它不是 2xx，
-    // 会先被上面的非 2xx 分支拦截（测试 `reports_the_null_body_type_error_for_no_content_responses`
-    // 锁定 304 的文案是状态行）。
-    if matches!(status.as_u16(), 204 | 205 | 304) {
-        return Err("Cannot read properties of null (reading 'getReader')".to_string());
+    if matches!(
+        status,
+        reqwest::StatusCode::NO_CONTENT | reqwest::StatusCode::RESET_CONTENT
+    ) {
+        return Err(format!(
+            "Proxy returned HTTP {} with no response body. Check that the /api/stream endpoint returns an event stream.",
+            status.as_u16()
+        ));
     }
 
     let mut response = response;
@@ -710,12 +616,13 @@ fn process_line(
     if data.is_empty() {
         return Ok(false);
     }
-    // `JSON.parse(data)`：失败时是 V8 的 `SyntaxError.message`（kiana_json 逐字复刻）。
-    let mut value = kiana_json::js_parse::parse(data).map_err(|error| error.to_string())?;
+    let mut value = kiana_json::js_parse::parse(data).map_err(|_| {
+        "Proxy stream event contains invalid JSON. Check the event payload returned by /api/stream."
+            .to_owned()
+    })?;
 
-    // `JSON.parse("null")` 之后 `proxyEvent.type` 在 JS 里先抛 TypeError（进入 switch 之前）。
     if value.is_null() {
-        return Err("Cannot read properties of null (reading 'type')".to_string());
+        return Err("Proxy stream event contains JSON null. Check that /api/stream sends an event object with a type.".to_owned());
     }
     let Some(kind) = value.get("type") else {
         warn_unhandled_proxy_event(None);
@@ -936,7 +843,7 @@ pub struct ProxyEventState {
     pub tool_arguments: HashMap<usize, ToolCallArgumentsStream>,
     /// `partial.content` 中仍是空洞的下标；空洞对 delta/end 表现为 `undefined`。
     pub holes: HashSet<usize>,
-    /// 下标超过 `MAX_PADDED_CONTENT_INDEX` 的块（V8 稀疏数组的 dictionary mode）。
+    /// Content blocks with indices above `MAX_PADDED_CONTENT_INDEX`.
     pub far_content: HashMap<usize, AssistantContentBlock>,
 }
 
@@ -1283,7 +1190,7 @@ fn signal_aborted(signal: &Option<tokio_util::sync::CancellationToken>) -> bool 
 /// 共享 HTTP 客户端：对应 TS 全局 `fetch` 的连接池。
 ///
 /// `Client::builder().build()` 只在 TLS 后端初始化失败这类极少数情况报错；此时按 Node `fetch`
-/// 的发送失败文案（`fetch failed`）处理。
+/// 发送失败处理。
 ///
 /// `.no_proxy()`：Node `fetch` 默认不读 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（代理要显式
 /// 装配），而 reqwest 的 `system-proxy` feature 默认会读；这里关掉以保持同一条网络路径。
@@ -1292,7 +1199,7 @@ fn signal_aborted(signal: &Option<tokio_util::sync::CancellationToken>) -> bool 
 /// 的 runtime 上派发 dispatch task，跨 runtime 复用会以 `DispatchGone`（"runtime dropped the
 /// dispatch task"）失败。生产进程只有一个长期存活的 runtime，行为不变；测试二进制里每个
 /// `#[tokio::test]` 都有自己的 current-thread runtime，按 runtime 身份缓存可避免后续用例撞上
-/// 已销毁 runtime 的空闲连接（proxy 套件偶发的 "fetch failed"）。
+/// 已销毁 runtime 的空闲连接。
 fn http_client() -> Option<reqwest::Client> {
     static CLIENT: OnceLock<Mutex<Option<(tokio::runtime::Id, reqwest::Client)>>> = OnceLock::new();
     let handle = tokio::runtime::Handle::try_current().ok()?;

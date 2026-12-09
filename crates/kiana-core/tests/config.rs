@@ -1247,11 +1247,15 @@ fn detect_install_change_accepts_truthy_non_string_versions() {
 
     // JS 的 `installed.version !== VERSION` 是严格不等：非字符串永远算“变更”，即使
     // `String(value)` 恰好等于 VERSION。
-    fs::write(&path, r#"{"version":["0.1.0"]}"#).unwrap();
+    fs::write(
+        &path,
+        serde_json::json!({ "version": [VERSION] }).to_string(),
+    )
+    .unwrap();
     assert_eq!(
         detect_install_change(Some(&path)),
         Some(InstallChange::Updated {
-            version: "0.1.0".to_string()
+            version: VERSION.to_string()
         }),
         "an array version must still count as a change"
     );

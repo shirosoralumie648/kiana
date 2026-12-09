@@ -1,31 +1,10 @@
 //! 提供模型选择、上下文容量检查和 prepareRequest 请求投影。
 //! 会话运行在向模型发送请求前使用这些方法准备上下文。
 
-use super::*;
-use fallback_models::{FallbackChain, SignatureBlocks, is_overload_error, strip_signature_blocks};
+use kiana_ai::fallback_models::{FallbackChain, is_overload_error};
 
-impl SignatureBlocks for AgentMessage {
-    fn strip_signature_blocks(&mut self) -> usize {
-        if let AgentMessage::Standard(message) = self {
-            return message.strip_signature_blocks();
-        }
-        // Legacy transcripts may preserve provider-native assistant blocks as raw messages.
-        if let AgentMessage::Custom(message) = self
-            && message.get("role").and_then(JsonValue::as_str) == Some("assistant")
-            && let Some(blocks) = message.get_mut("content").and_then(JsonValue::as_array_mut)
-        {
-            let original = blocks.len();
-            blocks.retain(|block| {
-                !matches!(
-                    block.get("type").and_then(JsonValue::as_str),
-                    Some("thinking" | "redacted_thinking" | "connector_text")
-                )
-            });
-            return original - blocks.len();
-        }
-        0
-    }
-}
+use super::fallback_models::strip_signature_blocks;
+use super::*;
 
 impl Core {
     // -- 模型辅助 -----------------------------------------------------------
@@ -138,7 +117,7 @@ impl Core {
         let branch = self.branch();
         // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
         let tokens = match self.resolve_scope_sync(projection) {
-            Ok(scope) if scope.status == crate::work_context::ScopeStatus::Applied => {
+            Ok(scope) if scope.status.is_filtered() => {
                 estimate_context_tokens(&scope.messages).tokens
             }
             _ => estimate_projected_context_tokens(projection, &branch).tokens,
@@ -455,7 +434,7 @@ impl Core {
                 let dropped = strip_signature_blocks(&mut context.messages);
                 if report_strip {
                     self.emit(AgentSessionEvent::HookNotification {
-                        message: format!("dropped thinking blocks={dropped}"),
+                        message: format!("Removed {dropped} model-specific blocks for fallback."),
                         level: "info".to_owned(),
                         hook_event: "fallback_models".to_owned(),
                     });

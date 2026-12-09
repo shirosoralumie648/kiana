@@ -112,9 +112,18 @@ use crate::models::config_file::{
     ModelConfig, ModelsJsonModel, ModelsJsonModelOverride, ModelsJsonOauth, ModelsJsonProvider,
 };
 use crate::resolve_config_value::{
-    ConfigEnv, clear_config_value_cache, get_config_value_env_var_names, is_command_config_value,
-    is_config_value_configured, resolve_config_value_or_throw, resolve_headers_or_throw,
+    CommandExecutionPolicy, ConfigEnv, clear_config_value_cache, get_config_value_env_var_names,
+    is_command_config_value, is_config_value_configured, resolve_config_value_or_error_async,
+    resolve_headers_or_error_async, resolve_headers_or_throw,
 };
+
+mod api_key_auth;
+mod overlays;
+
+use api_key_auth::compose_api_key_auth;
+
+use overlays::upsert_model_definition;
+pub(super) use overlays::validate_overlay_definitions;
 
 /// `Arc<dyn Fn(..) -> future>` 的 boxed future（不引入 `futures` 依赖）。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -532,11 +541,7 @@ pub struct AuthStatus {
     pub label: Option<String>,
 }
 
-/// `clearApiKeyCache`：与 `resolve-config-value` 的命令缓存共享。
-///
-/// 进程级缓存的键是含 `!` 的完整命令字符串，成功与失败结果都会被缓存；测试在命令相关
-/// 用例前后调用它隔离缓存。注意 `resolve` 路径上的 `resolve_config_value_or_throw` 走的是
-/// **不缓存**版本，命令会现场执行；这里清的是 `resolve_config_value` 路径的缓存。
+/// Clear the shared credential-helper cache.
 pub fn clear_api_key_cache() {
     clear_config_value_cache();
 }
@@ -582,7 +587,7 @@ fn merge_compat(
         return Some(override_.clone());
     };
     let base_object = base.and_then(serde_json::Value::as_object);
-    // 第一层：普通键浅覆盖；下面四个键再各做一层嵌套合并。嵌套合并只在「base 或 override
+    // 第一层：普通键浅覆盖；下面的键再各做一层嵌套合并。嵌套合并只在「base 或 override
     // 该键是对象」时进行，非对象的一侧按空对象参与（该侧的标量不会覆盖对象里的键）。
     let mut merged = spread_objects(base_object, override_object);
     for key in [
@@ -590,6 +595,7 @@ fn merge_compat(
         "vercelGatewayRouting",
         "chatTemplateKwargs",
         "chatTemplateArgs",
+        "thinkingBudgets",
     ] {
         let base_value = base_object.and_then(|object| object.get(key));
         let override_value = override_object.get(key);
@@ -695,17 +701,31 @@ fn merge_sampling_params_by_thinking_level(
 fn merge_thinking_level_map(
     base: Option<&ThinkingLevelMap>,
     override_: Option<&JsonThinkingLevelMap>,
+    compat: Option<&serde_json::Value>,
 ) -> Option<ThinkingLevelMap> {
-    let override_ = override_?;
-    // 未知键直接丢弃；值本身是 `Option<String>`，`None`（JSON null）会覆盖 base 的同名
-    // level，用来表达「该等级不支持」。
-    let mut merged = base.cloned().unwrap_or_default();
-    for (key, value) in override_ {
-        if let Some(level) = parse_thinking_level(key) {
-            merged.insert(level, value.clone());
+    let mut merged = base.cloned();
+    if let Some(supported) = compat
+        .and_then(|compat| compat.get("thinkingSupportedLevels"))
+        .and_then(serde_json::Value::as_array)
+        && let Some(merged) = &mut merged
+    {
+        for level in supported
+            .iter()
+            .filter_map(|level| parse_thinking_level(level.as_str()?))
+        {
+            if merged.get(&level).is_some_and(Option::is_none) {
+                merged.shift_remove(&level);
+            }
         }
     }
-    Some(merged)
+    for (key, value) in override_.into_iter().flatten() {
+        if let Some(level) = parse_thinking_level(key) {
+            merged
+                .get_or_insert_with(ThinkingLevelMap::new)
+                .insert(level, value.clone());
+        }
+    }
+    merged.or_else(|| override_.map(|_| ThinkingLevelMap::new()))
 }
 
 /// TS 的 `{...model.promptCache, ...override.promptCache}`。
@@ -874,9 +894,7 @@ fn rebuild_any_model_with_keys(
 /// Apply a chat override to the original raw object as `{...model, ...changes}`.
 fn apply_model_override(model: &Model, override_: &ModelsJsonModelOverride) -> Model {
     // 逐字段「override 有则用，否则沿用 model」；`cost` 的五个子字段、`samplingParams`
-    // 的键也是同样的语义。末尾的 `..model.clone()` 保证 `id`/`provider`/`api`/`base_url`/
-    // `headers`/`type`/`output` 等本结构体未列出的字段原样保留——models.json 的 override
-    // 不能改这些身份字段。
+    // 的键也是同样的语义。末尾的 `..model.clone()` 保留未覆盖的字段。
     //
     // `contextWindow`/`maxTokens` 走 `number_to_u64`：TS 允许 JSON number，Rust 的 Model
     // 字段是整数；override 为 0 时写入 0，而不是回退到 base。
@@ -895,10 +913,15 @@ fn apply_model_override(model: &Model, override_: &ModelsJsonModelOverride) -> M
     };
     Model {
         name: override_.name.clone().unwrap_or_else(|| model.name.clone()),
+        base_url: override_
+            .base_url
+            .clone()
+            .unwrap_or_else(|| model.base_url.clone()),
         reasoning: override_.reasoning.or(model.reasoning),
         thinking_level_map: merge_thinking_level_map(
             model.thinking_level_map.as_ref(),
             override_.thinking_level_map.as_ref(),
+            override_.compat.as_ref(),
         ),
         input: override_
             .input
@@ -1231,8 +1254,23 @@ fn apply_models_json(
     base_models: &[AnyModel],
     config: Option<&ModelsJsonProvider>,
 ) -> Result<Vec<AnyModel>, AiError> {
+    apply_discovered_models_json(provider_id, base_models, &[], config)
+}
+
+#[allow(clippy::result_large_err)]
+fn apply_discovered_models_json(
+    provider_id: &str,
+    base_models: &[AnyModel],
+    discovered: &[AnyModel],
+    config: Option<&ModelsJsonProvider>,
+) -> Result<Vec<AnyModel>, AiError> {
+    let base_models = if discovered.is_empty() {
+        base_models.to_vec()
+    } else {
+        super::remote_catalog::merge_models(base_models, discovered)
+    };
     let Some(config) = config else {
-        return Ok(base_models.to_vec());
+        return Ok(base_models);
     };
     // 阶段 1：provider 级结构校验（单个模型定义字段的校验在阶段 3 的 `model_from_json`
     // 里）。错误消息是当前稳定契约，改动需同步测试。
@@ -1242,24 +1280,9 @@ fn apply_models_json(
             format!("Provider {provider_id}: \"baseUrl\" is required when \"oauth\" is set."),
         ));
     }
-    let has_overrides = config
-        .model_overrides
-        .as_ref()
-        .is_some_and(|overrides| !overrides.is_empty());
     // 「空配置」判定逐字复刻 TS：这些键一个都没有（且 modelOverrides 为空）才报错。
     // `name`/`api` 不在判定里，因此只写它们仍会被视为无效 provider 配置。
-    if config
-        .models
-        .as_ref()
-        .is_none_or(|models| models.is_empty())
-        && config.base_url.is_none()
-        && config.headers.is_none()
-        && config.compat.is_none()
-        && !has_overrides
-        && config.api_key.is_none()
-        && config.oauth.is_none()
-        && config.auth_header.is_none()
-    {
+    if !config.has_overlay_properties() {
         return Err(AiError::new(
             AiErrorKind::Other,
             format!(
@@ -1271,10 +1294,16 @@ fn apply_models_json(
     // 阶段 2：把 provider 级覆盖应用到每个 base 模型。radius OAuth 是唯一例外——它保留
     // 模型原有的 baseUrl，不让 models.json 的 baseUrl 覆盖它。
     let radius_oauth = config.oauth == Some(ModelsJsonOauth::Radius);
+    let discovered_keys: std::collections::HashSet<_> = discovered
+        .iter()
+        .map(|item| (item.model_type(), item.model().id.as_str()))
+        .collect();
     let mut models: Vec<AnyModel> = base_models
         .iter()
         .map(|model| {
-            let base_url = if radius_oauth {
+            let model_is_discovered =
+                discovered_keys.contains(&(model.model_type(), model.model().id.as_str()));
+            let base_url = if radius_oauth || model_is_discovered {
                 model.model().base_url.clone()
             } else {
                 config
@@ -1305,18 +1334,7 @@ fn apply_models_json(
     // `find_model_defaults` 读取的是**当前**列表，因此前面 upsert 的模型可以成为后面模型的
     // api/baseUrl 默认来源。
     for definition in config.models.iter().flatten() {
-        let existing_index = models.iter().position(|model| match model {
-            AnyModel::Chat(chat) => chat.id == definition.id,
-            AnyModel::Remote { model, .. } => model.id == definition.id,
-            _ => false,
-        });
-        let defaults_api = definition.api.as_deref().or(config.api.as_deref());
-        let defaults = find_model_defaults(&models, &definition.id, defaults_api);
-        let model = model_from_json(provider_id, definition, config, defaults)?;
-        match existing_index {
-            Some(index) => models[index] = AnyModel::Chat(model),
-            None => models.push(AnyModel::Chat(model)),
-        }
+        upsert_model_definition(&mut models, provider_id, config, definition)?;
     }
     Ok(models)
 }
@@ -1506,23 +1524,36 @@ fn with_configured_auth(
 // 配置来源辅助
 // ---------------------------------------------------------------------------
 
-/// `configuredApiKey(config, extension)`（扩展优先）。
-///
-/// 注意判断的是 `Option` 而不是内容：扩展给出空串 `""` 也会遮住 models.json 的 key
-/// （与 TS 的 `??` 一致，空串不是 nullish）。
+/// Extension API-key configuration takes precedence.
 fn configured_api_key(
     config: Option<&ModelsJsonProvider>,
     extension: Option<&ProviderConfigInput>,
 ) -> Option<String> {
     extension
         .and_then(|extension| extension.api_key.clone())
-        .or_else(|| config.and_then(|config| config.api_key.clone()))
+        .or_else(|| {
+            let config = config?;
+            match &config.auth {
+                Some(crate::models::config_file::ModelsJsonAuth::Env { var }) => {
+                    Some(format!("${var}"))
+                }
+                None => config.api_key.clone(),
+                _ => None,
+            }
+        })
 }
 
-/// `configuredHeaders(config, extension)`（扩展键覆盖 config 同名键）。
-///
-/// 两者都没有头时返回 `None`；只要有一侧给出（哪怕是显式空表）就返回 `Some`——显式空表
-/// 保留「已给出」的信息，后续 `resolve_headers_or_throw` 会把空表归一成 `None`。
+fn no_gateway_auth(
+    config: Option<&ModelsJsonProvider>,
+    extension: Option<&ProviderConfigInput>,
+) -> bool {
+    extension.is_none()
+        && config.is_some_and(|config| {
+            config.auth == Some(crate::models::config_file::ModelsJsonAuth::None)
+        })
+}
+
+/// Merge provider headers in declaration order, with extension values winning.
 fn configured_headers(
     config: Option<&ModelsJsonProvider>,
     extension: Option<&ProviderConfigInput>,
@@ -1541,11 +1572,7 @@ fn configured_headers(
     Some(merged)
 }
 
-/// `configContextEnv(values, ctx, explicit?)`。
-///
-/// 收集配置值里引用的环境变量：先复制 `explicit`（显式给出的值即使为空串也算已提供，不再
-/// 查询 `ctx`），再按 `values`/变量出现顺序去重，只对尚未提供的名字调用 `ctx.env(name)`。
-/// 返回 `None` 表示最终没有任何变量；顺序保持首次出现顺序。
+/// Resolve the names used by templates, preserving explicit environment overrides.
 async fn config_context_env(
     values: &[String],
     ctx: &dyn AuthContext,
@@ -1587,266 +1614,21 @@ fn configured_auth_header(
 // composeApiKeyAuth / composeOAuthAuth
 // ---------------------------------------------------------------------------
 
-/// 组合 api-key auth（TS 的 `composeApiKeyAuth`）。
-///
-/// 结果把「base provider 自带的 `ApiKeyAuth`（`inherited`）」与「models.json/扩展配置的
-/// `apiKey` + `headers` + `authHeader`」包在一起。`inherited` 可为 `None`；此时仍有默认的
-/// “Enter API key” 登录方式（`has_login` 恒为 true），除非 provider 是纯 OAuth（见下方
-/// 构造处的短路）。
-///
-/// `check`/`resolve` 都先看已存储凭证，再看配置的 apiKey，最后退回继承 auth；有已存储
-/// 凭证时继承 auth 优先处理（它可能知道额外的来源）。
-fn compose_api_key_auth(
-    provider_id: &str,
-    base: Option<&Arc<dyn Provider>>,
-    config: Option<&ModelsJsonProvider>,
-    extension: Option<&ProviderConfigInput>,
-) -> Option<Arc<dyn ApiKeyAuth>> {
-    struct ComposedApiKeyAuth {
-        name: String,
-        inherited: Option<Arc<dyn ApiKeyAuth>>,
-        raw_key: Option<String>,
-        raw_headers: Option<JsonHeaders>,
-        auth_header: bool,
-        provider_id: String,
-    }
-
-    fn configured_check() -> AuthCheck {
-        AuthCheck {
-            source: Some("configured API key".to_string()),
-            r#type: AuthType::ApiKey,
-        }
-    }
-
-    fn inherited_check(resolved: Option<AuthResult>) -> Option<AuthCheck> {
-        resolved.map(|result| AuthCheck {
-            source: result.source,
-            r#type: AuthType::ApiKey,
-        })
-    }
-
-    #[async_trait]
-    impl ApiKeyAuth for ComposedApiKeyAuth {
-        fn name(&self) -> &str {
-            &self.name
-        }
-
-        fn has_login(&self) -> bool {
-            // 组合 auth 总是有 login：继承的或默认的 "Enter API key" 提示。
-            true
-        }
-
-        async fn login(
-            &self,
-            interaction: &dyn AuthInteraction,
-        ) -> Result<ApiKeyCredential, AuthError> {
-            match &self.inherited {
-                Some(inherited) if inherited.has_login() => inherited.login(interaction).await,
-                _ => {
-                    let key = interaction
-                        .prompt(AuthPromptRequest::new(AuthPrompt::Secret {
-                            message: "Enter API key".to_string(),
-                            placeholder: None,
-                        }))
-                        .await?;
-                    Ok(ApiKeyCredential {
-                        key: Some(key),
-                        env: None,
-                        extra: IndexMap::new(),
-                    })
-                }
-            }
-        }
-
-        fn has_check(&self) -> bool {
-            true
-        }
-
-        async fn check(&self, input: ApiKeyAuthInput<'_>) -> Result<Option<AuthCheck>, AuthError> {
-            // 档 1：有已存储凭证。继承 auth 若实现了 check 就完全委托；否则非空 key 直接算
-            // 「已配置」，空 key 则退回继承 auth 的 resolve 看有没有别的来源。
-            if let Some(credential) = input.credential {
-                if let Some(inherited) = &self.inherited
-                    && inherited.has_check()
-                {
-                    return inherited.check(input).await;
-                }
-                if credential.key.as_deref().is_some_and(|key| !key.is_empty()) {
-                    return Ok(Some(AuthCheck {
-                        source: Some("stored credential".to_string()),
-                        r#type: AuthType::ApiKey,
-                    }));
-                }
-                let resolved = match &self.inherited {
-                    Some(inherited) => inherited.resolve(input).await?,
-                    None => None,
-                };
-                return Ok(inherited_check(resolved));
-            }
-            // 档 2：配置的 apiKey。命令不执行、直接算已配置（失败要到 resolve 才会暴露）；
-            // 模板则要求它引用的每个环境变量都能从 `input.ctx` 解析出来。
-            if let Some(raw_key) = &self.raw_key {
-                if is_command_config_value(raw_key) {
-                    return Ok(Some(configured_check()));
-                }
-                for name in get_config_value_env_var_names(raw_key) {
-                    if input.ctx.env(&name).await.is_none() {
-                        return Ok(None);
-                    }
-                }
-                return Ok(Some(configured_check()));
-            }
-            // 档 3：没有凭证也没有配置 key，退回继承 auth。
-            if let Some(inherited) = &self.inherited
-                && inherited.has_check()
-            {
-                return inherited.check(input).await;
-            }
-            let resolved = match &self.inherited {
-                Some(inherited) => inherited.resolve(input).await?,
-                None => None,
-            };
-            Ok(inherited_check(resolved))
-        }
-
-        async fn resolve(
-            &self,
-            input: ApiKeyAuthInput<'_>,
-        ) -> Result<Option<AuthResult>, AuthError> {
-            // 取来源的顺序与 check 相同；区别是这里要真正解析出值：
-            // - 已存储凭证：继承 auth 优先，否则用凭证里的 key；
-            // - 配置的 apiKey：先用 `input.ctx` 收集环境变量，再用 `resolve_config_value_or_throw`
-            //   解析（命令在这里执行，失败转成 `AuthError`），然后交给继承 auth 处理；
-            // - 都没有：继承 auth。
-            let mut result: Option<AuthResult> = if let Some(credential) = input.credential {
-                match &self.inherited {
-                    Some(inherited) => inherited.resolve(input).await?,
-                    None => credential
-                        .key
-                        .as_deref()
-                        .filter(|key| !key.is_empty())
-                        .map(|key| AuthResult {
-                            auth: ModelAuth {
-                                api_key: Some(key.to_string()),
-                                ..ModelAuth::default()
-                            },
-                            env: credential.env.clone(),
-                            source: Some("stored credential".to_string()),
-                        }),
-                }
-            } else if let Some(raw_key) = &self.raw_key {
-                let env = config_context_env(std::slice::from_ref(raw_key), input.ctx, None).await;
-                let key = resolve_config_value_or_throw(
-                    raw_key,
-                    &format!("API key for provider \"{}\"", self.provider_id),
-                    env.as_ref(),
-                )
-                .map_err(|error| AuthError::new(error.to_string()))?;
-                match &self.inherited {
-                    Some(inherited) => {
-                        let credential = ApiKeyCredential {
-                            key: Some(key),
-                            env: None,
-                            extra: IndexMap::new(),
-                        };
-                        inherited
-                            .resolve(ApiKeyAuthInput {
-                                ctx: input.ctx,
-                                credential: Some(&credential),
-                                signal: input.signal,
-                            })
-                            .await?
-                    }
-                    None => Some(AuthResult {
-                        auth: ModelAuth {
-                            api_key: Some(key),
-                            ..ModelAuth::default()
-                        },
-                        env: None,
-                        source: Some("configured API key".to_string()),
-                    }),
-                }
-            } else {
-                match &self.inherited {
-                    Some(inherited) => inherited.resolve(input).await?,
-                    None => None,
-                }
-            };
-            let Some(found) = result.take() else {
-                return Ok(None);
-            };
-            // 统一收尾：合并「凭证里的 env」与「解析结果里的 env」，再用它解析配置头，最后
-            // 把头和 authHeader 叠加到返回的 `ModelAuth` 上。头解析失败（缺变量/命令失败）
-            // 同样转成 `AuthError`，因此一次 resolve 要么给出完整认证，要么整体失败。
-            let mut explicit_env = input
-                .credential
-                .and_then(|credential| credential.env.clone())
-                .unwrap_or_default();
-            if let Some(result_env) = &found.env {
-                for (name, value) in result_env {
-                    explicit_env.insert(name.clone(), value.clone());
-                }
-            }
-            let header_values: Vec<String> = self
-                .raw_headers
-                .as_ref()
-                .map(|headers| headers.values().cloned().collect())
-                .unwrap_or_default();
-            let header_env =
-                config_context_env(&header_values, input.ctx, Some(&explicit_env)).await;
-            let headers = resolve_headers_or_throw(
-                self.raw_headers.as_ref(),
-                &format!("provider \"{}\"", self.provider_id),
-                header_env.as_ref(),
-            )
-            .map_err(|error| AuthError::new(error.to_string()))?;
-            let auth = with_configured_auth(found.auth, headers, self.auth_header)
-                .map_err(|error| AuthError::new(error.message))?;
-            Ok(Some(AuthResult { auth, ..found }))
-        }
-    }
-
-    // `oauth_present` 同时看扩展 OAuth 与 base 自带 OAuth：只有「既无继承 apiKey、又无配置
-    // apiKey、却有 OAuth」时才不伪造 apiKey 登录方式。其余情况一律返回组合 auth。
-    let inherited = base.and_then(|base| base.auth().api_key.clone());
-    let raw_key = configured_api_key(config, extension);
-    let oauth_present = extension
-        .and_then(|extension| extension.oauth.as_ref())
-        .is_some()
-        || base.is_some_and(|base| base.auth().oauth.is_some());
-    // OAuth-only providers get no fabricated API-key login method.
-    if inherited.is_none() && raw_key.is_none() && oauth_present {
-        return None;
-    }
-    let raw_headers = configured_headers(config, extension);
-    let auth_header = configured_auth_header(config, extension);
-    Some(Arc::new(ComposedApiKeyAuth {
-        name: inherited
-            .as_ref()
-            .map(|inherited| inherited.name().to_string())
-            .unwrap_or_else(|| "API key".to_string()),
-        inherited,
-        raw_key,
-        raw_headers,
-        auth_header,
-        provider_id: provider_id.to_string(),
-    }))
-}
-
-/// 组合 OAuth auth（TS 的 `composeOAuthAuth`）。
-///
-/// OAuth 来源只有一个：扩展 OAuth 优先（经 `adapt_oauth` 适配），否则用 base 自带的
-/// OAuth；都没有时返回 `None`。本函数只在 `to_auth` 时解析配置头（`configured_headers`
-/// 的值可能来自环境变量/命令），登录与刷新阶段不做头解析。
+/// Resolve configured headers when the OAuth credential is converted to request auth.
 fn compose_oauth_auth(
     provider_id: &str,
     base: Option<&Arc<dyn Provider>>,
     config: Option<&ModelsJsonProvider>,
     extension: Option<&ProviderConfigInput>,
+    command_policy: CommandExecutionPolicy,
 ) -> Option<Arc<dyn OAuthAuth>> {
+    if no_gateway_auth(config, extension) {
+        return None;
+    }
     struct ComposedOAuthAuth {
         inner: Arc<dyn OAuthAuth>,
         raw_headers: Option<JsonHeaders>,
+        command_policy: CommandExecutionPolicy,
         auth_header: bool,
         provider_id: String,
     }
@@ -1900,11 +1682,14 @@ fn compose_oauth_auth(
                         })
                         .collect()
                 });
-            let headers = resolve_headers_or_throw(
+            let headers = resolve_headers_or_error_async(
                 self.raw_headers.as_ref(),
                 &format!("provider \"{}\"", self.provider_id),
                 env.as_ref(),
+                self.command_policy,
+                None,
             )
+            .await
             .map_err(|error| AuthError::new(error.to_string()))?;
             with_configured_auth(auth, headers, self.auth_header)
                 .map_err(|error| AuthError::new(error.message))
@@ -1918,6 +1703,7 @@ fn compose_oauth_auth(
     Some(Arc::new(ComposedOAuthAuth {
         inner: oauth,
         raw_headers: configured_headers(config, extension),
+        command_policy,
         auth_header: configured_auth_header(config, extension),
         provider_id: provider_id.to_string(),
     }))
@@ -1935,7 +1721,7 @@ fn compose_oauth_auth(
 /// 的位置（测试 `configured_model_headers_merge_overrides_and_extension_headers` 锁定了
 /// 输出键顺序）。`modelOverrides` 与 models.json 的模型定义都只对 chat 模型生效；扩展定义
 /// 必须同时匹配 `model_type` 与 id，避免不同类型同 id 的模型共享头。
-fn raw_model_headers(
+pub(super) fn raw_model_headers(
     model: &AnyModel,
     config: Option<&ModelsJsonProvider>,
     extension: Option<&ProviderConfigInput>,
@@ -1946,7 +1732,7 @@ fn raw_model_headers(
     let chat_definition = if is_chat {
         config
             .and_then(|config| config.models.as_ref())
-            .and_then(|models| models.iter().find(|entry| entry.id == *model_id))
+            .and_then(|models| models.iter().rfind(|entry| entry.id == *model_id))
     } else {
         None
     };
@@ -1958,19 +1744,18 @@ fn raw_model_headers(
                 .find(|entry| entry.model_type() == model_type && entry.base().id == *model_id)
         });
     let mut headers = JsonHeaders::new();
-    if is_chat
-        && let Some(overrides) = config.and_then(|config| config.model_overrides.as_ref())
-        && let Some(override_) = overrides.get(model_id)
-        && let Some(override_headers) = &override_.headers
-    {
-        for (name, value) in override_headers {
-            headers.insert(name.clone(), value.clone());
-        }
-    }
-    if let Some(definition) = chat_definition
-        && let Some(definition_headers) = &definition.headers
-    {
-        for (name, value) in definition_headers {
+    let patch = is_chat
+        .then(|| config?.model_overrides.as_ref()?.get(model_id))
+        .flatten();
+    let patch_headers = patch.and_then(|patch| patch.headers.as_ref());
+    let definition_headers = chat_definition.and_then(|definition| definition.headers.as_ref());
+    let ordered = if patch.is_some_and(|patch| patch.prefer_patch_headers) {
+        [definition_headers, patch_headers]
+    } else {
+        [patch_headers, definition_headers]
+    };
+    for source in ordered.into_iter().flatten() {
+        for (name, value) in source {
             headers.insert(name.clone(), value.clone());
         }
     }
@@ -2182,6 +1967,7 @@ pub struct ComposedProvider {
     headers: Option<ProviderHeaders>,
     auth: ProviderAuth,
     base: Option<Arc<dyn Provider>>,
+    discovered: Arc<[AnyModel]>,
     config: Option<Arc<ModelsJsonProvider>>,
     extension: Option<Arc<ProviderConfigInput>>,
     extension_oauth_credential: Arc<Mutex<Option<OAuthCredential>>>,
@@ -2238,7 +2024,12 @@ impl ComposedProvider {
         let extension = self.current_extension();
         let mut models = apply_extension(
             &self.provider_id,
-            &apply_models_json(&self.provider_id, &self.base_models(), config)?,
+            &apply_discovered_models_json(
+                &self.provider_id,
+                &self.base_models(),
+                &self.discovered,
+                config,
+            )?,
             extension.as_ref(),
         )?;
 
@@ -2309,6 +2100,9 @@ impl ComposedProvider {
                             }
                             if override_.cost.is_some() {
                                 changed.push("cost");
+                            }
+                            if override_.base_url.is_some() {
+                                changed.push("baseUrl");
                             }
                             rebuild_any_model_with_keys(
                                 updated,
@@ -2551,6 +2345,7 @@ impl Provider for ComposedProvider {
         let validation_error_slot = Arc::clone(&validation_error);
         let provider_id = self.provider_id.clone();
         let base = self.base.clone();
+        let discovered = Arc::clone(&self.discovered);
         let config = self.config.clone();
         let extension = self.extension.clone();
         let update: PublicationUpdateFn = Box::new(move || {
@@ -2560,9 +2355,10 @@ impl Provider for ComposedProvider {
                     // modifyModels 与 modelOverrides 是纯变换，不会产生结构错误。
                     let mut with_models = (**extension).clone();
                     with_models.models = Some(refreshed.clone());
-                    let applied = match apply_models_json(
+                    let applied = match apply_discovered_models_json(
                         &provider_id,
                         &get_all_provider_models(base.as_ref()),
+                        &discovered,
                         config.as_deref(),
                     ) {
                         Ok(models) => apply_extension(&provider_id, &models, Some(&with_models)),
@@ -2810,10 +2606,28 @@ pub fn compose_model_provider(
     model_config: &ModelConfig,
     extension: Option<&ProviderConfigInput>,
 ) -> Result<Arc<dyn Provider>, AiError> {
+    compose_model_provider_with_discovered(
+        provider_id,
+        base,
+        model_config,
+        extension,
+        Arc::from([]),
+    )
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn compose_model_provider_with_discovered(
+    provider_id: &str,
+    base: Option<Arc<dyn Provider>>,
+    model_config: &ModelConfig,
+    extension: Option<&ProviderConfigInput>,
+    discovered: Arc<[AnyModel]>,
+) -> Result<Arc<dyn Provider>, AiError> {
     // 短路：没有覆盖层时原样返回同一个 `Arc`（调用方可用 `Arc::ptr_eq` 判断未包装）。
     // 这时不做任何校验，也不检查 base 的认证配置。
     let config = model_config.get_provider(provider_id);
-    if config.is_none()
+    if discovered.is_empty()
+        && config.is_none()
         && extension.is_none()
         && let Some(base) = &base
     {
@@ -2827,6 +2641,7 @@ pub fn compose_model_provider(
         headers: base.as_ref().and_then(|base| base.headers().cloned()),
         auth: ProviderAuth::default(),
         base: base.clone(),
+        discovered,
         config: config.clone(),
         extension: extension.map(|extension| Arc::new(extension.clone())),
         extension_oauth_credential: Arc::new(Mutex::new(None)),
@@ -2837,17 +2652,25 @@ pub fn compose_model_provider(
     // Validate eagerly so registration/reload reports structural errors immediately.
     // 结果丢弃：这里只想要错误。成功后每次 get_models 仍会重新合成。
     let _all_models = provider.try_compute_all_models()?;
+    // An extension overlay can change the destination of a credential from models.json.
+    let command_policy = if extension.is_none() {
+        model_config.command_execution_policy()
+    } else {
+        CommandExecutionPolicy::default()
+    };
     let api_key = compose_api_key_auth(
         provider_id,
         provider.base.as_ref(),
         config.as_deref(),
         extension,
+        command_policy,
     );
     let oauth = compose_oauth_auth(
         provider_id,
         provider.base.as_ref(),
         config.as_deref(),
         extension,
+        command_policy,
     );
     // 两种认证都组合不出来时不创建 provider；纯 OAuth provider 的 apiKey 为 None 是正常的。
     if api_key.is_none() && oauth.is_none() {
@@ -2893,17 +2716,11 @@ pub fn compose_model_provider(
         });
 
     let composed = ComposedProvider {
-        provider_id: provider_id.to_string(),
         name,
         base_url,
-        headers: provider.headers,
         auth: ProviderAuth { api_key, oauth },
-        base: provider.base,
-        config: provider.config,
-        extension: provider.extension,
-        extension_oauth_credential: provider.extension_oauth_credential,
-        refreshed_extension_models: provider.refreshed_extension_models,
         has_refresh,
+        ..provider
     };
     Ok(Arc::new(composed))
 }

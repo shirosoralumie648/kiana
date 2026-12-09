@@ -400,10 +400,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
         };
         if file_type.is_dir() {
             collect_files(root, &path, out);
-        } else if file_type.is_file() {
-            if let Ok(relative) = path.strip_prefix(root) {
-                out.push(relative.to_string_lossy().replace('\\', "/"));
-            }
+        } else if file_type.is_file()
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            out.push(relative.to_string_lossy().replace('\\', "/"));
         }
     }
 }

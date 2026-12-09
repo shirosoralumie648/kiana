@@ -50,9 +50,9 @@ use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::{
     RenderCallFn, RenderResultFn, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
-use kiana_theme::theme::{Theme, get_language_from_path, highlight_code};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme::{Theme, get_language_from_path, highlight_code};
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
 
 use super::details;
@@ -295,7 +295,7 @@ fn format_compact_read_call(
         ThemeColor::Dim,
         &format!(
             " ({} to expand)",
-            kiana_ui_kit::keybinding_hints::key_text("app.tools.expand")
+            kiana_tui::ui_kit::keybinding_hints::key_text("app.tools.expand")
         ),
     );
     if classification.kind == CompactReadKind::Skill {
@@ -389,7 +389,7 @@ fn format_read_result(
             &format!("\n... ({remaining} more lines,"),
         ));
         text.push(' ');
-        text.push_str(&kiana_ui_kit::keybinding_hints::key_hint(
+        text.push_str(&kiana_tui::ui_kit::keybinding_hints::key_hint(
             "app.tools.expand",
             "to expand",
         ));

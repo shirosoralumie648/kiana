@@ -97,10 +97,7 @@ fn agent_dir_with(models_json: &Value) -> TempDir {
     let directory = tempfile::tempdir().expect("temp agent dir");
     std::fs::write(
         directory.path().join("models.json"),
-        format!(
-            "{}\n",
-            serde_json::to_string(models_json).expect("serialize models.json")
-        ),
+        format!("{}\n", kiana_json::stringify(models_json)),
     )
     .expect("write models.json");
     directory

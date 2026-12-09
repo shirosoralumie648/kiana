@@ -1,7 +1,4 @@
-//! 第 12 周：`output_language` 进入 system prompt。
-//!
-//! 覆盖 DoD：`output_language=zh` 时系统提示包含中文回答规则；`en` 不追加规则；
-//! settings 的 `output_language` 与 `ui.outputLanguage` 都能生效。
+//! Output language overrides and settings are reflected in the dynamic system prompt.
 
 mod common;
 
@@ -27,7 +24,7 @@ async fn chinese_output_language_is_in_the_system_prompt() {
 }
 
 #[tokio::test]
-async fn english_output_language_adds_no_rule() {
+async fn english_output_language_is_locked() {
     run(async {
         let harness = create_harness(HarnessOptions {
             output_language: Some("en".to_string()),
@@ -35,8 +32,11 @@ async fn english_output_language_adds_no_rule() {
         })
         .await;
         let prompt = harness.session.system_prompt();
-        assert!(!prompt.contains("Always respond in"), "prompt: {prompt}");
-        assert!(!prompt.contains("<output_language>"), "prompt: {prompt}");
+        assert!(
+            prompt.contains("Always respond in English"),
+            "prompt: {prompt}"
+        );
+        assert!(prompt.contains("<output_language>"), "prompt: {prompt}");
         harness.cleanup();
     })
     .await;

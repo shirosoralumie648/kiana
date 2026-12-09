@@ -5,6 +5,8 @@
 //! checkpoint 为基线；LegacyChat 仍写全局 compaction。
 
 mod common;
+#[path = "common/large_stack.rs"]
+mod large_stack;
 
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +21,7 @@ fn summary_factory(requests: Arc<Mutex<Vec<String>>>) -> FauxResponseStep {
     FauxResponseStep::message_factory(move |input| {
         let requests = Arc::clone(&requests);
         async move {
-            let text = serde_json::to_string(&input.context).unwrap_or_default();
+            let text = common::json_text(&input.context).unwrap_or_default();
             requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -45,9 +47,9 @@ fn request_containing<'a>(requests: &'a [String], needle: &str) -> &'a String {
         .unwrap_or_else(|| panic!("no request containing {needle}; {requests:?}"))
 }
 
-#[tokio::test]
-async fn work_checkpoint_isolates_compaction_between_works() {
-    run(async {
+#[test]
+fn work_checkpoint_isolates_compaction_between_works() {
+    large_stack::run(|| async {
         let harness = create_harness(HarnessOptions {
             provider: Some("mock-provider".to_string()),
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
@@ -143,7 +145,8 @@ async fn work_checkpoint_isolates_compaction_between_works() {
             .find(|checkpoint| checkpoint.work_id == "1")
             .expect("checkpoint for Work 1");
         assert_eq!(
-            checkpoint.summary, "summary: scoped-alpha",
+            checkpoint.summary,
+            "TASK AS OF THIS BLOCK\n\nsummary: scoped-alpha\n\n## Files\n- None\n",
             "checkpoint summary must be generated from the scoped view"
         );
         assert!(
@@ -206,8 +209,7 @@ async fn work_checkpoint_isolates_compaction_between_works() {
         }
 
         harness.cleanup();
-    })
-    .await;
+    });
 }
 
 #[tokio::test]

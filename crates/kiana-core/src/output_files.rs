@@ -37,7 +37,7 @@
 //!
 //! - `kiana-tools/src/output_accumulator.rs`：用 [`create_output_file_stream`] 落盘完整命令
 //!   输出（`.log`），随后把 tokio `File` 转回 `std::fs::File` 做同步 `BufWriter` 写入；
-//! - `kiana-builtin-extensions` 的 MCP `save_to_temp_file` 与 codemode 执行器：用
+//! - `kiana-extensions::builtins` 的 MCP `save_to_temp_file` 与 codemode 执行器：用
 //!   [`write_output_file`] 保存工具结果全文/二进制。
 //!
 //! ## 约束与失败模式
@@ -46,7 +46,7 @@
 //!   就返回错误，本模块不重试、不覆盖（16 位 hex 碰撞概率极低，但确实是失败路径）。
 //! - 只创建文件，不创建目录：临时目录不存在或不可写时错误原样返回。
 //! - 返回的 `io::Error` 不携带尝试过的路径；需要 Node `error.message` 形状的调用方要自行
-//!   补路径（见 `kiana-builtin-extensions/src/mcp/tools.rs` 的 `save_to_temp_file`）。
+//!   补路径（见 `kiana-extensions/src/builtins/mcp/tools.rs` 的 `save_to_temp_file`）。
 //! - 本模块不清理文件：临时文件的生命周期由调用方或会话负责。
 
 use std::ffi::OsString;

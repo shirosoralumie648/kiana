@@ -9,6 +9,7 @@
 mod common;
 
 use std::cell::RefCell;
+use std::io::IsTerminal;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
@@ -28,7 +29,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -369,7 +370,7 @@ async fn set_theme_persists_valid_names_and_ignores_invalid_ones() {
         assert_eq!(fixture.mode.borrow().settings_manager().get_theme(), before);
 
         // 恢复 dark，避免影响同进程的其它用例。
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
     })
     .await;
 }
@@ -381,7 +382,6 @@ async fn set_theme_persists_valid_names_and_ignores_invalid_ones() {
 use kiana_ext_api::ui::EditorFactory;
 use kiana_tui::components::editor::EditorTheme;
 use kiana_tui::editor_component::EditorComponent;
-use kiana_tui::tui::Tui;
 
 /// 最小扩展编辑器：记录历史调用，渲染一个固定标签。
 struct TestEditor {
@@ -431,7 +431,7 @@ fn editor_factory(
     history: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> EditorFactory {
     Arc::new(
-        move |_tui: Arc<dyn Tui>,
+        move |_tui: Arc<kiana_tui::tui::ExtensionTui>,
               _theme: &EditorTheme,
               _keybindings: Arc<kiana_config::keybindings::KeybindingsManager>| {
             Box::new(TestEditor::new(label, Arc::clone(&history))) as Box<dyn EditorComponent>
@@ -868,8 +868,7 @@ async fn set_custom_editor_component_keeps_existing_handlers() {
     .await;
 }
 
-/// `setTheme` 走 InteractiveThemeController：设置 `system` 打开终端明暗跟随，固定主题关闭它，
-/// 成功时同步写 settings（TS 的 setThemeName + settingsManager.setTheme）。
+/// 固定主题关闭终端明暗通知，`system` 在支持颜色查询的终端启用通知；成功时同步写 settings。
 #[tokio::test(flavor = "current_thread")]
 async fn set_theme_goes_through_the_theme_controller() {
     let _theme = theme();
@@ -897,9 +896,13 @@ async fn set_theme_goes_through_the_theme_controller() {
 
         let result = ui.set_theme(kiana_ext_api::ui::ThemeOrName::Name("system".to_string()));
         assert!(result.success, "{result:?}");
-        assert!(
+        let supports_terminal_color_queries = std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && !std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+        assert_eq!(
             fixture.mode.borrow().test_scheme_notifications_enabled(),
-            "the system theme enables terminal appearance auto-sync"
+            supports_terminal_color_queries,
+            "terminal appearance notifications require a capable terminal"
         );
         assert_eq!(
             fixture
@@ -912,7 +915,7 @@ async fn set_theme_goes_through_the_theme_controller() {
         );
 
         // 恢复 dark，避免影响同进程其它用例。
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
     })
     .await;
 }
@@ -1804,6 +1807,27 @@ async fn stacks_wrapper_factories_and_merges_their_trigger_characters() {
         // `[...new Set(...)]`：保持首次出现顺序。
         assert_eq!(triggers, Some(vec!['@', '#', '!']));
         assert_eq!(&*order.lock().unwrap(), &[1, 2]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dialog_from_another_thread_receives_its_answer() {
+    let _theme = theme();
+    common::run_local(async {
+        let fixture = fixture().await;
+        let ui = context(&fixture.mode);
+        let answer = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(ui.confirm("Worker?", "confirm", None))
+        });
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 1).await;
+        fixture.mode.borrow_mut().test_send_to_top_dialog("\r");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), answer)
+                .await
+                .unwrap()
+                .unwrap()
+        );
     })
     .await;
 }

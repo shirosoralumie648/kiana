@@ -25,7 +25,7 @@ fn strip_ansi(text: &str) -> String {
 #[tokio::test(flavor = "current_thread")]
 async fn cost_command_uses_usage_summary() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let session = host.runtime.session();
         session.with_session_manager_mut(|manager| {

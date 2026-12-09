@@ -6,6 +6,8 @@
 //! 权限上下文。子代理执行工具期间安装本作用域；扩展 runner 在派生点捕获并在
 //! 子任务里重新安装；父会话的嵌套执行路径优先使用本 dispatcher。
 
+mod execute;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,7 +19,7 @@ use kiana_agent_core::types::{
 };
 use kiana_ai::types::JsonValue;
 use kiana_extensions::NestedToolDispatcher;
-use kiana_permissions::PermissionRequest;
+use kiana_policy::PermissionRequest;
 use tokio_util::sync::CancellationToken;
 
 use super::canonical_tool::CanonicalToolId;
@@ -35,6 +37,7 @@ pub struct NestedToolScope {
     approval: SubagentToolApproval,
     /// 发起本次 Run 是否仍然存活；Run 结束后所有捕获了本作用域的延迟调用 fail-closed。
     run_active: Arc<AtomicBool>,
+    worker_tools: Option<crate::background::worker::WorkerTools>,
 }
 
 impl NestedToolScope {
@@ -59,6 +62,7 @@ impl NestedToolScope {
             hooks: None,
             approval: SubagentToolApproval::default(),
             run_active,
+            worker_tools: None,
         }
     }
 
@@ -69,6 +73,14 @@ impl NestedToolScope {
     ) -> Self {
         self.hooks = hooks;
         self.approval = approval;
+        self
+    }
+
+    pub(super) fn with_worker_tools(
+        mut self,
+        tools: crate::background::worker::WorkerTools,
+    ) -> Self {
+        self.worker_tools = Some(tools);
         self
     }
 
@@ -150,90 +162,6 @@ impl NestedToolDispatcher for NestedToolScope {
     }
 }
 
-impl NestedToolScope {
-    async fn execute_tool(
-        &self,
-        call: &SubagentToolCall<'_>,
-        args: &JsonValue,
-        hook_ask: Option<String>,
-        on_update: Option<AgentToolUpdateCallback>,
-    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        let tool_name = call.name;
-        let canonical = CanonicalToolId::parse(tool_name);
-        if !self.permissions.allows_tool(&canonical, tool_name) {
-            return Err(Self::tool_unavailable(
-                tool_name,
-                "the subagent's tools/disallowedTools do not allow it",
-            ));
-        }
-        let Some(tool) = self.tools.get(tool_name) else {
-            return Err(Self::tool_unavailable(
-                tool_name,
-                "not present in the subagent tool pool",
-            ));
-        };
-        let builtin = !self.custom_tool_names.contains(tool_name);
-        let permission_args = crate::agent_session::Core::tool_permission_args(
-            tool_name,
-            builtin,
-            args.clone(),
-            self.shell_prefix.as_deref(),
-        );
-        let request =
-            PermissionRequest::from_tool_call_with(tool_name, &permission_args, &self.cwd, builtin);
-        match self.permissions.evaluate(&request) {
-            SubagentPermissionDecision::Allow { .. } => {}
-            SubagentPermissionDecision::Deny { reason } => {
-                return Err(Self::permission_denied(tool_name, reason));
-            }
-            SubagentPermissionDecision::NeedsApproval { prompt, reason } if hook_ask.is_none() => {
-                return Err(Self::permission_denied(
-                    tool_name,
-                    format!("approval required ({reason}): {prompt}"),
-                ));
-            }
-            SubagentPermissionDecision::NeedsApproval { .. } => {}
-        }
-        let approved = match hook_ask {
-            Some(reason) => Some(
-                call.request_approval(
-                    &self.approval,
-                    &self.permissions,
-                    &request,
-                    args,
-                    (reason.clone(), reason),
-                    |_| {},
-                )
-                .await
-                .map_err(|error| Self::hook_error(tool_name, error))?,
-            ),
-            None => None,
-        };
-        self.ensure_active(tool_name)?;
-        if let Some(approved) = &approved {
-            approved
-                .record_dispatch(call)
-                .map_err(|error| Self::permission_denied(tool_name, error))?;
-        }
-
-        let execution = tool
-            .execute
-            .execute(call.id, args.clone(), call.signal, on_update);
-        let result = kiana_extensions::with_cwd_override(self.cwd.clone(), execution).await;
-        if let Some(approved) = approved
-            && let Err(error) = approved.record_result(
-                call,
-                result
-                    .as_ref()
-                    .is_ok_and(|result| result.is_error != Some(true)),
-            )
-        {
-            eprintln!("kiana: {error}");
-        }
-        result
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -243,7 +171,7 @@ mod tests {
         AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, BoxFuture,
     };
     use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
-    use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
+    use kiana_policy::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
 
     use super::*;
     use crate::subagent::canonical_tool::{CanonicalToolId, ToolPattern, ToolPermissionSet};

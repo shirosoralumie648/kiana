@@ -11,7 +11,7 @@ use kiana_ai::providers::faux::{
     faux_tool_call_with,
 };
 use kiana_ai::types::{Message, StopReason, UserContent, UserContentBlock};
-use kiana_hooks::HookAuditOutcome;
+use kiana_policy::hooks::HookAuditOutcome;
 use kiana_session::agent_session::{AgentSession, AgentSessionEvent, PromptOptions};
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
@@ -240,60 +240,28 @@ async fn async_rewake_exit_zero_or_one_does_not_wake() {
 }
 
 #[tokio::test]
-async fn async_rewake_dedupes_and_caps() {
+async fn session_start_exit_two_is_a_diagnostic_without_a_wakeup() {
     run(async {
-        let mut commands: Vec<_> = (0..101)
-            .map(|index| format!("printf 'lint-{index:03}' >&2; exit 2"))
-            .collect();
-        commands.push(commands[100].clone());
-        let hooks: Vec<_> = commands.iter().map(|text| command(text)).collect();
         let (fixture, session) = session(json!({
-            "SessionStart": [{"hooks": hooks}],
+            "SessionStart": [{"hooks": [command("printf 'startup diagnostic' >&2; exit 2")]}],
         }))
         .await;
-        let warnings = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&warnings);
-        let _unsubscribe = session.subscribe(Arc::new(move |event| {
-            if let AgentSessionEvent::HookNotification { message, .. } = event {
-                lock(&captured).push(message.clone());
-            }
-        }));
         session.run_session_start_hook("startup").await;
         eventually(|| {
-            session
-                .hook_audit_records()
-                .iter()
-                .filter(|record| record.outcome == HookAuditOutcome::Blocked)
-                .count()
-                == 102
-                && !lock(&warnings).is_empty()
+            session.hook_audit_records().iter().any(|record| {
+                record.exit_code == Some(2) && record.outcome == HookAuditOutcome::Warning
+            })
         })
         .await;
-        let records = session.hook_audit_records();
-        let oldest = records
-            .iter()
-            .find(|record| record.outcome == HookAuditOutcome::Blocked)
-            .unwrap();
-        let oldest = oldest.summary.split('\'').nth(1).unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
-        fixture.set_responses(vec![capture_reminders(Arc::clone(&captured))]);
+        fixture.set_responses(vec![capture_reminders(Arc::clone(&captured)), response()]);
         session
             .prompt("hello".to_owned(), PromptOptions::default())
             .await
             .unwrap();
-        let reminders = lock(&captured);
-        assert_eq!(reminders.len(), 100);
-        assert!(!reminders.iter().any(|message| message.contains(oldest)));
-        assert_eq!(
-            reminders
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            100
-        );
-        assert_eq!(lock(&warnings).len(), 1);
-        assert!(lock(&warnings)[0].contains("Dropped the oldest"));
+        assert!(lock(&captured).is_empty());
         assert_eq!(fixture.faux.state().call_count(), 1);
+        assert_eq!(fixture.faux.get_pending_response_count(), 1);
         session.dispose();
     })
     .await;

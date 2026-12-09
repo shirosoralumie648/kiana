@@ -5,9 +5,9 @@
 //! `runner::noop_ui::no_op_ui_context()` **指针相等**（`ExtensionRunner::has_ui` 的
 //! `Arc::ptr_eq` 判定依赖它）。
 
-use kiana_ext_api::ui::{
-    ExtensionUiContext, NotifyKind, ThemeOrName, WidgetContent, WorkingIndicatorOptions,
-};
+#[cfg(feature = "tui")]
+use kiana_ext_api::ui::ThemeOrName;
+use kiana_ext_api::ui::{ExtensionUiContext, NotifyKind, WidgetContent, WorkingIndicatorOptions};
 use kiana_extensions::runner::noop_ui::{UI_NOT_AVAILABLE, is_no_op_ui_context, no_op_ui_context};
 use kiana_extensions::ui::print_json::{
     UI_NOT_AVAILABLE as PRINT_UI_NOT_AVAILABLE, print_json_ui_context,
@@ -32,13 +32,19 @@ async fn print_json_defaults_match_the_ts_noop_context() {
     assert_eq!(ui.input("t", Some("p"), None).await, None);
     assert_eq!(ui.editor("t", Some("prefill")).await, None);
     assert_eq!(ui.get_editor_text(), "");
+    #[cfg(feature = "tui")]
     assert!(ui.get_editor_component().is_none());
+    #[cfg(feature = "tui")]
     assert!(ui.get_all_themes().is_empty());
+    #[cfg(feature = "tui")]
     assert!(ui.get_theme("dark").is_none());
     assert!(!ui.get_tools_expanded());
 
+    #[cfg(feature = "tui")]
     let result = ui.set_theme(ThemeOrName::Name("light".to_owned()));
+    #[cfg(feature = "tui")]
     assert!(!result.success);
+    #[cfg(feature = "tui")]
     assert_eq!(result.error.as_deref(), Some(UI_NOT_AVAILABLE));
 
     // 其余成员是空操作（不 panic、无副作用）。
@@ -57,7 +63,9 @@ async fn print_json_defaults_match_the_ts_noop_context() {
         Some(WidgetContent::Lines(vec!["line".to_owned()])),
         None,
     );
+    #[cfg(feature = "tui")]
     ui.set_footer(None);
+    #[cfg(feature = "tui")]
     ui.set_header(None);
     ui.set_title("title");
     ui.paste_to_editor("pasted");
@@ -69,10 +77,13 @@ async fn print_json_defaults_match_the_ts_noop_context() {
     unsubscribe();
 
     // `custom` 的 TS 语义是 `undefined as never`：Rust 擦除成 `()`。
+    #[cfg(feature = "tui")]
     let factory: kiana_ext_api::ui::CustomFactory =
         std::sync::Arc::new(|_tui, _theme, _keybindings, _done| {
             unreachable!("the no-op context must not invoke custom factories")
         });
+    #[cfg(feature = "tui")]
     let value = ui.custom(factory, None).await;
+    #[cfg(feature = "tui")]
     assert!(value.is::<()>());
 }

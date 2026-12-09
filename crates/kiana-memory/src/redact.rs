@@ -13,7 +13,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 /// 单条脱敏规则。
 struct Rule {
@@ -74,12 +74,12 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "secret_assignment",
-            r#"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|client[_-]?secret|secret|password|passwd)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)"#,
+            r#"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|client[_-]?secret|secret|password|passwd)\b(\s*[:=]\s*)(?P<value>"[^"]*"|'[^']*'|[^\s,;]+)"#,
             "$1$2[REDACTED]",
         ),
         rule(
             "aws_secret_assignment",
-            r"(?i)\baws_secret_access_key\b(\s*[:=]\s*)\S+",
+            r"(?i)\baws_secret_access_key\b(\s*[:=]\s*)(?P<value>\S+)",
             "aws_secret_access_key$1[REDACTED]",
         ),
     ]
@@ -103,6 +103,69 @@ impl RedactionReport {
     }
 }
 
+/// 安全的写入脱敏摘要，只包含实际替换数及规则名称。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedactionSummary {
+    /// 实际替换次数。
+    pub replacements: usize,
+    /// 命中的规则名称，按出现顺序去重。
+    pub kinds: Vec<&'static str>,
+}
+
+impl RedactionSummary {
+    /// 用户可见提示。无替换时返回 `None`。
+    pub fn notice(&self) -> Option<String> {
+        match self.replacements {
+            0 => None,
+            1 => Some(
+                "Automatically redacted 1 potential secret. Run `kiana memory audit --json` to review the operation."
+                    .into(),
+            ),
+            count => Some(format!(
+                "Automatically redacted {count} potential secrets. Run `kiana memory audit --json` to review the operation."
+            )),
+        }
+    }
+
+    pub(crate) fn record(&mut self, report: RedactionReport) -> String {
+        self.merge(RedactionSummary {
+            replacements: report.replacements,
+            kinds: report.kinds,
+        });
+        report.text
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.replacements += other.replacements;
+        for kind in other.kinds {
+            if !self.kinds.contains(&kind) {
+                self.kinds.push(kind);
+            }
+        }
+    }
+}
+
+fn is_placeholder(value: &str) -> bool {
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(value);
+    matches!(
+        value,
+        "[REDACTED]"
+            | "[REDACTED_API_KEY]"
+            | "[REDACTED_AWS_KEY]"
+            | "[REDACTED_PRIVATE_KEY]"
+            | "[REDACTED_TOKEN]"
+            | "<placeholder>"
+    )
+}
+
 /// 对文本执行全部脱敏规则。
 pub fn redact_secrets(input: &str) -> RedactionReport {
     if input.is_empty() {
@@ -116,16 +179,22 @@ pub fn redact_secrets(input: &str) -> RedactionReport {
     let mut replacements = 0usize;
     let mut kinds = Vec::new();
     for rule in RULES.iter() {
-        let matches = rule.pattern.find_iter(&text).count();
-        if matches == 0 {
-            continue;
-        }
-        text = rule
-            .pattern
-            .replace_all(&text, rule.replacement)
-            .into_owned();
-        replacements += matches;
-        if !kinds.contains(&rule.name) {
+        let mut changed = 0;
+        let updated = rule.pattern.replace_all(&text, |captures: &Captures<'_>| {
+            if captures
+                .name("value")
+                .is_some_and(|value| is_placeholder(value.as_str()))
+            {
+                return captures[0].to_string();
+            }
+            changed += 1;
+            let mut replacement = String::new();
+            captures.expand(rule.replacement, &mut replacement);
+            replacement
+        });
+        if changed > 0 {
+            text = updated.into_owned();
+            replacements += changed;
             kinds.push(rule.name);
         }
     }
@@ -166,5 +235,21 @@ mod tests {
             report.text,
             "The token budget is 2000; password rotation is quarterly."
         );
+    }
+
+    #[test]
+    fn placeholders_are_unchanged_and_provider_keys_are_counted_once() {
+        let report = redact_secrets(
+            "api_key='sk-ant-abcdefghijklmnopqrstuvwxyz012345' password=<placeholder>",
+        );
+        assert_eq!(report.replacements, 1);
+        assert_eq!(report.kinds, ["anthropic_key"]);
+        assert_eq!(
+            report.text,
+            "api_key='[REDACTED_API_KEY]' password=<placeholder>"
+        );
+        let again = redact_secrets(&report.text);
+        assert_eq!(again.replacements, 0);
+        assert_eq!(again.text, report.text);
     }
 }

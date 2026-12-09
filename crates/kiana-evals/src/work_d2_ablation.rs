@@ -62,7 +62,7 @@ impl AblationArm {
 }
 
 /// 与会话策略共用类型，供评测驱动直接调用 WP-D2 编译器策略。
-pub use kiana_session::work_d2::ContextStrategy;
+pub use crate::work_d2::ContextStrategy;
 
 /// 与会话物理端点标识共用字符串编码，支持 DeepSeek、Qwen、Claude、Gpt 和自定义端点。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -361,7 +361,7 @@ pub struct RateCounts {
 }
 
 impl RateCounts {
-    fn rate(self) -> Option<f64> {
+    pub(crate) fn rate(self) -> Option<f64> {
         (self.denominator > 0).then(|| self.numerator as f64 / self.denominator as f64)
     }
 }
@@ -840,7 +840,7 @@ fn canonical_digest(value: &impl Serialize) -> Result<String, serde_json::Error>
     Ok(hex::encode(Sha256::digest(json.as_bytes())))
 }
 
-fn relative_gain(baseline: Option<f64>, candidate: Option<f64>) -> Option<f64> {
+pub(crate) fn relative_gain(baseline: Option<f64>, candidate: Option<f64>) -> Option<f64> {
     let baseline = baseline.filter(|baseline| baseline.is_finite() && *baseline > 0.0)?;
     let candidate = candidate.filter(|candidate| candidate.is_finite())?;
     let gain = (baseline - candidate) / baseline;
@@ -1080,10 +1080,10 @@ pub fn evaluate_promotion(
 }
 
 // 十进制字符串保留所有宽整数，避免规范 JSON 的 JavaScript 数字语义更改种子和计数。
-mod decimal {
+pub(super) mod decimal {
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub(super) fn serialize<T: std::fmt::Display, S: Serializer>(
+    pub(crate) fn serialize<T: std::fmt::Display, S: Serializer>(
         value: &T,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -1221,16 +1221,16 @@ pub struct RealSessionTrial {
     pub provider_calls: u64,
     pub answer: String,
     pub compiled_strategy: ContextStrategy,
-    pub routing_topology: kiana_session::work_d1::Topology,
+    pub routing_topology: crate::work_d1::Topology,
 }
 
 struct AblationProviderCodec;
 
-impl kiana_session::work_d2::compiler::ProviderCodec for AblationProviderCodec {
+impl crate::work_d2::compiler::ProviderCodec for AblationProviderCodec {
     fn render(
         &self,
-        envelope: &kiana_session::work_d2::compiler::ProviderEnvelope<'_>,
-    ) -> Result<String, kiana_session::work_d2::compiler::CompileError> {
+        envelope: &crate::work_d2::compiler::ProviderEnvelope<'_>,
+    ) -> Result<String, crate::work_d2::compiler::CompileError> {
         Ok(envelope.canonical_json())
     }
 
@@ -1241,8 +1241,8 @@ impl kiana_session::work_d2::compiler::ProviderCodec for AblationProviderCodec {
 
 fn to_d2_thinking(
     thinking: EffectiveThinking,
-) -> Result<kiana_session::work_d2::EffectiveThinking, String> {
-    use kiana_session::work_d2::EffectiveThinking as D2Thinking;
+) -> Result<crate::work_d2::EffectiveThinking, String> {
+    use crate::work_d2::EffectiveThinking as D2Thinking;
     match thinking {
         EffectiveThinking::Off => Ok(D2Thinking::Off),
         EffectiveThinking::Minimal => Ok(D2Thinking::Minimal),
@@ -1277,18 +1277,16 @@ pub async fn run_ablation_trial_on_real_session(
     let d2_thinking = to_d2_thinking(suite.endpoint.thinking)?;
     let work_uid = kiana_session::work_d0::WorkUid::new(format!("ablation-{}", task.task_id))
         .map_err(|error| error.to_string())?;
-    let authority = kiana_session::work_d2::AuthorityDigest::from_bytes(
-        suite.limits.permission_profile.as_bytes(),
-    );
+    let authority =
+        crate::work_d2::AuthorityDigest::from_bytes(suite.limits.permission_profile.as_bytes());
     let workspace_digest =
-        kiana_session::work_d1::WorkspaceDigest::from_bytes(key.initial_snapshot_digest.as_bytes());
-    let endpoint_id =
-        kiana_session::work_d2::PhysicalEndpointId::new(&suite.endpoint.endpoint_id.0)
-            .map_err(|error| error.to_string())?;
+        crate::work_d1::WorkspaceDigest::from_bytes(key.initial_snapshot_digest.as_bytes());
+    let endpoint_id = crate::work_d2::PhysicalEndpointId::new(&suite.endpoint.endpoint_id.0)
+        .map_err(|error| error.to_string())?;
     let goal = kiana_session::work_d0::intent::GoalContract::default();
-    let epoch = kiana_session::work_d2::compiler::EpochState::new(
-        kiana_session::work_d2::ContextEpoch(1),
-        kiana_session::work_d2::compiler::PrefixInput {
+    let epoch = crate::work_d2::compiler::EpochState::new(
+        crate::work_d2::ContextEpoch(1),
+        crate::work_d2::compiler::PrefixInput {
             work: &work_uid,
             authority: &authority,
             system_prefix: "kiana-work-d2-ablation",
@@ -1298,27 +1296,26 @@ pub async fn run_ablation_trial_on_real_session(
         },
     )
     .map_err(|error| error.to_string())?;
-    let mut concord = kiana_session::work_d2::concord::ConcordState::new(
+    let mut concord = crate::work_d2::concord::ConcordState::new(
         work_uid.clone(),
-        kiana_session::work_d2::EvidenceRevision(1),
+        crate::work_d2::EvidenceRevision(1),
         1,
         std::iter::empty(),
     )
     .map_err(|error| error.to_string())?;
-    let files = BTreeMap::new();
-    let evidence = kiana_session::work_d2::concord::apply_reconcile_atomically(
+    let evidence = crate::work_d2::concord::apply_reconcile_atomically(
         &mut concord,
-        &kiana_session::work_d2::concord::ArchivedSources::new(),
-        kiana_session::work_d2::concord::TrustedFileSnapshot {
+        &crate::work_d2::concord::ArchivedSources::new(),
+        crate::work_d2::concord::TrustedFileSnapshot {
             work: &work_uid,
             workspace: &workspace_digest,
             authority: &authority,
-            files: &files,
+            files: &BTreeMap::new(),
         },
     )
     .map_err(|error| error.to_string())?;
     let requested_strategy = arm.strategy();
-    let profile = kiana_session::work_d2::ModelTierProfile {
+    let profile = crate::work_d2::ModelTierProfile {
         endpoint: endpoint_id.clone(),
         thinking: d2_thinking,
         admitted: BTreeSet::from([
@@ -1327,34 +1324,34 @@ pub async fn run_ablation_trial_on_real_session(
             ContextStrategy::C3Sch,
         ]),
         context_window: suite.limits.max_tokens.max(4_096),
-        completion: kiana_session::work_d2::CompletionCap::Independent(1_024),
+        completion: crate::work_d2::CompletionCap::Independent(1_024),
         max_thinking_reserve: 128,
         min_visible_output: 64,
     };
-    let history_entry = kiana_session::work_d2::compiler::Scoped {
+    let history_entry = crate::work_d2::compiler::Scoped {
         work: work_uid.clone(),
         dependencies: Vec::new(),
-        value: kiana_session::work_d2::compiler::HistoryItem::Turn(
-            kiana_session::work_d2::compiler::Turn::User(fixture.prompt.to_owned()),
-        ),
+        value: crate::work_d2::compiler::HistoryItem::Turn(crate::work_d2::compiler::Turn::User(
+            fixture.prompt.to_owned(),
+        )),
     };
     let strategy_entries = [history_entry];
     let strategy_history = match requested_strategy {
         ContextStrategy::C1Masking => None,
-        ContextStrategy::C2ReFold => Some(kiana_session::work_d2::compiler::StrategyHistory {
+        ContextStrategy::C2ReFold => Some(crate::work_d2::compiler::StrategyHistory {
             strategy: ContextStrategy::C2ReFold,
             entries: &strategy_entries,
             fold_boundary: Some(1),
         }),
-        ContextStrategy::C3Sch => Some(kiana_session::work_d2::compiler::StrategyHistory {
+        ContextStrategy::C3Sch => Some(crate::work_d2::compiler::StrategyHistory {
             strategy: ContextStrategy::C3Sch,
             entries: &strategy_entries,
             fold_boundary: None,
         }),
     };
     let required_evidence = BTreeSet::new();
-    let compiled = kiana_session::work_d2::compiler::compile(
-        &kiana_session::work_d2::compiler::CompileInput {
+    let compiled = crate::work_d2::compiler::compile(
+        &crate::work_d2::compiler::CompileInput {
             prefix: &epoch,
             evidence: &evidence,
             endpoint: &endpoint_id,
@@ -1382,8 +1379,8 @@ pub async fn run_ablation_trial_on_real_session(
         ));
     }
     let routing_decision = if arm.uses_adaptive_routing() {
-        let calibration = kiana_session::work_d1::routing::Calibration {
-            id: kiana_session::work_d1::CalibrationId::new("ablation-o1-cal")
+        let calibration = crate::work_d1::routing::Calibration {
+            id: crate::work_d1::CalibrationId::new("ablation-o1-cal")
                 .map_err(|error| error.to_string())?,
             max_coupling_bps: 3_000,
             min_net_gain_ms: 100,
@@ -1394,8 +1391,8 @@ pub async fn run_ablation_trial_on_real_session(
             shared_acceptance_ms: 50,
             verified: true,
         };
-        let summary = kiana_session::work_d1::routing::GraphRoutingSummary {
-            plan_revision: kiana_session::work_d1::PlanRevision(1),
+        let summary = crate::work_d1::routing::GraphRoutingSummary {
+            plan_revision: crate::work_d1::PlanRevision(1),
             ready_steps: if task.delegatable_subset { 2 } else { 1 },
             compatible_width: if task.delegatable_subset { 2 } else { 1 },
             coupling_bps: 1_000,
@@ -1403,7 +1400,7 @@ pub async fn run_ablation_trial_on_real_session(
             parallel_critical_path_ms: Some(500),
             has_unknown_path_scope: false,
         };
-        let quote = kiana_session::work_d1::routing::BudgetQuote {
+        let quote = crate::work_d1::routing::BudgetQuote {
             remaining_tokens: suite.limits.max_tokens,
             remaining_cost_micros: (suite.limits.max_cost_usd * 1_000_000.0) as u64,
             remaining_wall_clock_ms: suite.limits.max_wall_clock_ms,
@@ -1413,11 +1410,11 @@ pub async fn run_ablation_trial_on_real_session(
             estimated_overhead_ms: 100,
             permissions_allow_delegation: suite.limits.max_concurrency >= 2,
         };
-        kiana_session::work_d1::routing::choose_topology(&summary, &quote, Some(&calibration))
+        crate::work_d1::routing::choose_topology(&summary, &quote, Some(&calibration))
     } else {
-        kiana_session::work_d1::routing::RoutingDecision {
-            topology: kiana_session::work_d1::Topology::SingleAgent,
-            reason: kiana_session::work_d1::routing::DegradationReason::DefaultSerial,
+        crate::work_d1::routing::RoutingDecision {
+            topology: crate::work_d1::Topology::SingleAgent,
+            reason: crate::work_d1::routing::DegradationReason::DefaultSerial,
             net_gain_ms: None,
             pm_budget_tokens: 0,
             worker_budget_tokens: 0,
@@ -1502,7 +1499,8 @@ pub async fn run_ablation_trial_on_real_session(
             .await
             .map_err(|error| error.to_string())?;
         let settings = SettingsManager::in_memory(Default::default());
-        let loader = DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+        #[expect(clippy::arc_with_non_send_sync, reason = "single-threaded")]
+        let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
             cwd: cwd.clone(),
             agent_dir: agent_dir.clone(),
             settings_manager: Some(settings.clone()),
@@ -1512,7 +1510,7 @@ pub async fn run_ablation_trial_on_real_session(
             no_themes: true,
             no_context_files: true,
             ..Default::default()
-        });
+        }));
         create_agent_session(CreateAgentSessionOptions {
             session_manager: Some(
                 SessionManager::in_memory(&cwd, None, None).map_err(|error| error.to_string())?,
@@ -1523,7 +1521,7 @@ pub async fn run_ablation_trial_on_real_session(
             model: faux.get_model(None).cloned(),
             thinking_level: Some(suite.endpoint.thinking),
             settings_manager: Some(settings),
-            resource_loader: Some(Arc::new(loader)),
+            resource_loader: Some(loader),
             no_tools: Some(NoTools::All),
             memory_enabled_override: Some(false),
             budget_config: Some(kiana_agent_core::budget::BudgetConfig {
@@ -1593,8 +1591,8 @@ pub async fn run_ablation_trial_on_real_session(
     let wall_clock_ms = u64::try_from(started.elapsed().as_millis())
         .map_err(|_| "Trial wall-clock time overflowed")?;
     let peak_concurrency = match routing_decision.topology {
-        kiana_session::work_d1::Topology::SingleAgent => 1,
-        kiana_session::work_d1::Topology::PmWorkers { slots, .. } => u32::from(slots.get())
+        crate::work_d1::Topology::SingleAgent => 1,
+        crate::work_d1::Topology::PmWorkers { slots, .. } => u32::from(slots.get())
             .min(suite.limits.max_concurrency)
             .max(1),
     };

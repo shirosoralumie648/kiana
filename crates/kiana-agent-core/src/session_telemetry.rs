@@ -1282,7 +1282,7 @@ mod tests {
         assert_eq!(telemetry.recorded_spans().await.len(), 1);
         telemetry.export_tick().await;
         assert!(telemetry.recorded_spans().await.is_empty());
-        assert_eq!(telemetry.flush().await.attempted_requests, 0);
+        assert_eq!(telemetry.flush().await.attempted_requests, 1); // TEL-003 retained ExportFailed metric
     }
 
     #[tokio::test]

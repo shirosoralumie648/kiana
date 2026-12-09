@@ -9,7 +9,7 @@
 //! - 结果落定时把 `details.diff` 写回预览；**只有预览真正变化**才重建盒子
 //!   （`edit-tool-no-full-redraw` 的验收点）。`argsComplete` 从未为真的回放场景由
 //!   `renderResult` 从已存结果恢复预览。
-//! - 结果 diff 走 [`kiana_ui_kit::diff::render_diff`] 并带 `filePath`；预览 diff 不带。
+//! - 结果 diff 走 [`kiana_tui::ui_kit::diff::render_diff`] 并带 `filePath`；预览 diff 不带。
 //!
 //! # 状态机（每个 tool call 一份 `RenderState`）
 //! 状态存在 `RenderState["editRender"]` 下，序列化为 [`EditRenderState`]，字段含义：
@@ -61,11 +61,11 @@ use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::{
     RenderCallFn, RenderResultFn, RenderState, ToolRenderContext, ToolRenderers,
 };
-use kiana_theme::theme::Theme;
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::components::box_component::BoxComponent;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::{StyleFn, Text};
+use kiana_tui::theme::theme::Theme;
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::{Component, Container};
 
 use crate::edit_diff::{Edit, EditDiffError, EditDiffResult, compute_edits_diff};
@@ -243,7 +243,7 @@ fn preview_args_key(input: Option<&(String, Vec<Edit>)>) -> Option<String> {
         "path": path,
         "edits": edits,
     });
-    serde_json::to_string(&value).ok()
+    Some(kiana_json::js_object::stringify(&value))
 }
 
 /// `formatEditCall(args, theme, cwd)`：调用行 `edit {path}`。
@@ -322,10 +322,10 @@ fn format_edit_result(
         && !result_diff.is_empty()
         && Some(&result_diff) != preview_diff.as_ref()
     {
-        let options = kiana_ui_kit::diff::RenderDiffOptions {
+        let options = kiana_tui::ui_kit::diff::RenderDiffOptions {
             file_path: raw_path.clone(),
         };
-        return Some(kiana_ui_kit::diff::render_diff(
+        return Some(kiana_tui::ui_kit::diff::render_diff(
             &result_diff,
             Some(&options),
         ));
@@ -388,7 +388,7 @@ fn build_edit_call_component(
     };
     let body = match preview {
         EditPreview::Error(error) => theme.fg(ThemeColor::Error, &error.error),
-        EditPreview::Result(result) => kiana_ui_kit::diff::render_diff(&result.diff, None),
+        EditPreview::Result(result) => kiana_tui::ui_kit::diff::render_diff(&result.diff, None),
     };
     component.add_child(Box::new(Spacer::new()));
     component.add_child(Box::new(Text::with_padding(body, 0, 0)));
@@ -603,5 +603,26 @@ pub fn edit_renderers() -> ToolRenderers {
         render_shell: Some(kiana_ext_api::tool_types::RenderShell::SelfRender),
         render_call: Some(render_call),
         render_result: Some(render_result),
+    }
+}
+
+#[cfg(test)]
+mod preview_key_tests {
+    use super::*;
+
+    #[test]
+    fn preview_key_serializes_the_model_edit_shape() {
+        let input = (
+            "example".into(),
+            vec![Edit {
+                old_text: "α".into(),
+                new_text: "\n".into(),
+            }],
+        );
+        assert_eq!(
+            preview_args_key(Some(&input)).unwrap(),
+            r#"{"path":"example","edits":[{"oldText":"α","newText":"\n"}]}"#
+        );
+        assert_eq!(preview_args_key(None), None);
     }
 }

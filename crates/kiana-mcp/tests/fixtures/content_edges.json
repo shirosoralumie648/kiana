@@ -407,7 +407,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot use 'in' operator to search for 'text' in undefined"
+   "message": "The MCP server returned an invalid embedded resource. The resource content block needs a resource object. Ask the server maintainer to return a resource with a URI and text or blob data."
   },
   {
    "input": {
@@ -419,7 +419,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot use 'in' operator to search for 'text' in null"
+   "message": "The MCP server returned an invalid embedded resource. The resource content block needs a resource object. Ask the server maintainer to return a resource with a URI and text or blob data."
   },
   {
    "input": {
@@ -431,7 +431,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot use 'in' operator to search for 'text' in str"
+   "message": "The MCP server returned an invalid embedded resource. The resource content block needs a resource object. Ask the server maintainer to return a resource with a URI and text or blob data."
   },
   {
    "input": {
@@ -443,7 +443,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot use 'in' operator to search for 'text' in 5"
+   "message": "The MCP server returned an invalid embedded resource. The resource content block needs a resource object. Ask the server maintainer to return a resource with a URI and text or blob data."
   },
   {
    "input": {
@@ -455,7 +455,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot use 'in' operator to search for 'text' in true"
+   "message": "The MCP server returned an invalid embedded resource. The resource content block needs a resource object. Ask the server maintainer to return a resource with a URI and text or blob data."
   },
   {
    "input": {
@@ -471,7 +471,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "resource.mimeType?.startsWith is not a function"
+   "message": "The MCP server returned an invalid MIME type. The embedded resource mimeType field must be a string. Ask the server maintainer to return a valid media type or omit the field."
   },
   {
    "input": {
@@ -487,7 +487,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "resource.mimeType?.startsWith is not a function"
+   "message": "The MCP server returned an invalid MIME type. The embedded resource mimeType field must be a string. Ask the server maintainer to return a valid media type or omit the field."
   },
   {
    "input": {
@@ -503,7 +503,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "resource.mimeType?.startsWith is not a function"
+   "message": "The MCP server returned an invalid MIME type. The embedded resource mimeType field must be a string. Ask the server maintainer to return a valid media type or omit the field."
   },
   {
    "input": {
@@ -519,7 +519,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "resource.mimeType?.startsWith is not a function"
+   "message": "The MCP server returned an invalid MIME type. The embedded resource mimeType field must be a string. Ask the server maintainer to return a valid media type or omit the field."
   },
   {
    "input": {
@@ -534,7 +534,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "resource.mimeType?.startsWith is not a function"
+   "message": "The MCP server returned an invalid MIME type. The embedded resource mimeType field must be a string. Ask the server maintainer to return a valid media type or omit the field."
   },
   {
    "input": {
@@ -544,7 +544,7 @@
     }
    },
    "name": "TypeError",
-   "message": "(result.content ?? []).map is not a function"
+   "message": "The MCP server returned an invalid tool result. The content field must be an array of content blocks. Ask the server maintainer to return the blocks in an array."
   },
   {
    "input": {
@@ -554,7 +554,7 @@
     }
    },
    "name": "TypeError",
-   "message": "(result.content ?? []).map is not a function"
+   "message": "The MCP server returned an invalid tool result. The content field must be an array of content blocks. Ask the server maintainer to return the blocks in an array."
   },
   {
    "input": {
@@ -564,14 +564,14 @@
     }
    },
    "name": "TypeError",
-   "message": "(result.content ?? []).map is not a function"
+   "message": "The MCP server returned an invalid tool result. The content field must be an array of content blocks. Ask the server maintainer to return the blocks in an array."
   },
   {
    "input": {
     "content": true
    },
    "name": "TypeError",
-   "message": "(result.content ?? []).map is not a function"
+   "message": "The MCP server returned an invalid tool result. The content field must be an array of content blocks. Ask the server maintainer to return the blocks in an array."
   },
   {
    "input": {
@@ -580,12 +580,12 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot read properties of null (reading 'type')"
+   "message": "The MCP server returned a null content block. Kiana could not convert this tool result. Ask the server maintainer to return a content object with a type field."
   },
   {
    "input": null,
    "name": "TypeError",
-   "message": "Cannot read properties of null (reading 'content')"
+   "message": "The MCP server returned a null tool result. Kiana expected an object containing the tool output. Ask the server maintainer to return an object with content or structuredContent."
   },
   {
    "input": {
@@ -597,7 +597,7 @@
     ]
    },
    "name": "TypeError",
-   "message": "Cannot use 'in' operator to search for 'text' in undefined"
+   "message": "The MCP server returned an invalid embedded resource. The resource content block needs a resource object. Ask the server maintainer to return a resource with a URI and text or blob data."
   }
  ]
 }

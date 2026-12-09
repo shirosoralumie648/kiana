@@ -1,35 +1,7 @@
-//! `interactive-mode.ts` 的 `/model` 与 `/scoped-models`（§2.50.11）。
+//! `/model` 与 `/scoped-models` 命令入口。
 //!
-//! `handleModelCommand` / `findExactModelMatch` / `showModelSelector` / `showModelsSelector`。
-//!
-//! # 为什么需要这个文件
-//!
-//! `/model` 与 `/scoped-models` 是用户切换/圈定模型的两条入口：前者接受一个可选的搜索词
-//! （精确命中就直接切换，否则打开模型选择器），后者打开一个可多选、可持久化到 settings 的
-//! 模型圈选界面。两处共享同一批底层能力——`ModelRuntime` 的可用模型快照、目录刷新
-//! （`crate::model_catalog_refresh`，带 15 秒超时）与模型引用精确匹配
-//! （`kiana-config` 的 `find_exact_model_reference_match`）——本文件把它们接到交互模式的
-//! 选择器基础设施（`commands::mod` 的 `show_selector`）上。
-//!
-//! # 两条命令的执行流程
-//!
-//! - `/model`：`handle_model_command` → 无参数或有参数但未精确命中时打开
-//!   [`ModelSelectorComponent`]；精确命中时直接 `set_model`（`persist: false`，不写入
-//!   settings 的默认模型）并刷新 footer/边框。
-//! - `/scoped-models`：`show_models_selector` 构造共享状态（可用模型列表、启用 id 集合、
-//!   当前启用集合）交给 [`ScopedModelsSelectorComponent`]，选择器的变更回调即时写回会话的
-//!   scoped models，持久化回调写入 settings 的 `enabledModels`；同时后台跑一次目录刷新，
-//!   完成后把新快照推进选择器与会话。
-//!
-//! # 注意事项
-//!
-//! - 本文件大量使用 `Rc<RefCell<…>>` 共享状态 + `tokio::task::spawn_local`。所有回调只捕获
-//!   `Weak`（经 `InteractiveMode::downgrade`），模式释放后升级失败即静默跳过；这是
-//!   `commands/mod.rs` 模块文档所述「延后一拍」纪律在命令层的延续。
-//! - 刷新续体必须在动手前检查 `disposed` 标志：选择器可能早已关闭（tests/
-//!   `interactive_mode_model_auth.rs` 锁定该行为），迟到的刷新不得再改会话状态或请求重绘。
-//! - `/model` 的精确命中不得触发目录刷新（同测试文件锁定：缓存命中时状态行保持为空）；
-//!   只有缓存未命中且没有 scoped models 时才允许后台刷新。
+//! `/model` 接受可选搜索词（精确命中直接切换，否则打开集成 `ModelManager` 的统一模型管理面板）；
+//! `/scoped-models` 打开可多选、可持久化到 settings 的模型圈选界面。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -44,6 +16,7 @@ use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::effective_default_thinking_level;
 use tokio_util::sync::CancellationToken;
 
+use crate::cockpit::bottom_pane::CockpitModelSelector;
 use crate::components::model_selector::{
     DefaultModelReference, ModelSelectorComponent, ModelSelectorSettings, ScopedModelItem,
     thinking_level_key,
@@ -212,6 +185,9 @@ impl InteractiveMode {
             _ => None,
         };
         let request_render = self.request_render_callback();
+        let manager_render = Rc::clone(&request_render);
+        let manager_runtime = model_runtime.clone();
+        let locale = self.cockpit_locale();
         let translator = self.inner.borrow().render_core_host.translator();
         let current_level = session.thinking_level();
         let current_model_for_thinking = current_model.clone();
@@ -270,7 +246,14 @@ impl InteractiveMode {
                     terminal_rows: Box::new(move || terminal.borrow().rows()),
                 },
             );
-            let handle = Rc::new(RefCell::new(selector));
+            let unified = CockpitModelSelector::new(
+                selector,
+                locale,
+                manager_runtime,
+                current_level,
+                manager_render,
+            );
+            let handle = Rc::new(RefCell::new(unified));
             let dispose_handle = Rc::clone(&handle);
             SelectorCreation {
                 component: Rc::clone(&handle) as kiana_tui::layout_node::SharedComponent,
@@ -705,7 +688,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn interactive_default_paths_honor_always_thinking_setting() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         common::run_local(async {
             let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
             let mut mode = InteractiveMode::new(
@@ -760,7 +743,7 @@ mod tests {
             settings
                 .set_model_thinking_level(&current.provider, &current.id, High)
                 .unwrap();
-            mode.show_settings_selector();
+            mode.show_cockpit_settings();
             common::yield_tasks(10).await;
             for character in "default thinking level per model".chars() {
                 mode.test_ui_handle_input(&character.to_string());

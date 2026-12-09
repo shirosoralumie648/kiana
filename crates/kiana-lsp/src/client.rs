@@ -1,288 +1,335 @@
-//! A single initialized LSP connection. Run its futures on a Tokio LocalSet.
+//! A single initialized LSP connection over stdio.
 
-use std::cell::{Cell, RefCell};
+mod diagnostics;
+mod documents;
+mod environment;
+mod process;
+mod progress;
+mod refactor;
+mod request;
+mod stderr;
+
 use std::collections::HashMap;
-use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
-use std::rc::Rc;
+use std::process::ExitStatus;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use diagnostics::DiagnosticStore;
+pub use diagnostics::{
+    Diagnostic, DiagnosticCode, DiagnosticCodeDescription, DiagnosticRelatedInformation,
+    DiagnosticReport, DiagnosticSeverity,
+};
+use documents::DocumentStore;
+pub use documents::{DEFAULT_OPEN_DOCUMENT_LIMIT, FileChangeKind};
+use process::Process;
+pub(crate) use progress::ProgressTracker;
+use progress::Registrations;
+pub use progress::{ProgressToken, WorkDoneProgress};
+pub use refactor::PrepareRenameResult;
+
 use crate::jsonrpc::{self, FrameError};
-use crate::{LspError, LspOperation, LspResponse, LspServerConfig};
+use crate::normalize::{Position, Range};
+use crate::{LspError, LspServerConfig, ProcessDiagnostics};
+
+/// Full or incremental UTF-16 document change matching LSP `TextDocumentContentChangeEvent`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct TextDocumentChange {
+    #[serde(default)]
+    pub range: Option<Range>,
+    pub text: String,
+}
+
+pub(in crate::client) fn apply_text_changes(buffer: &mut String, changes: &[TextDocumentChange]) {
+    for change in changes {
+        match change.range {
+            None => {
+                buffer.clear();
+                buffer.push_str(&change.text);
+            }
+            Some(range) => {
+                let start = utf16_offset(buffer, range.start);
+                let end = utf16_offset(buffer, range.end).max(start);
+                buffer.replace_range(start..end, &change.text);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::client) struct EndPosition {
+    pub(in crate::client) line: usize,
+    pub(in crate::client) character: usize,
+}
+
+impl EndPosition {
+    pub(in crate::client) fn of(text: &str) -> Self {
+        let mut end = Self::default();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' | '\n' => {
+                    if ch == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    end.line += 1;
+                    end.character = 0;
+                }
+                _ => end.character += ch.len_utf16(),
+            }
+        }
+        end
+    }
+}
+
+fn utf16_offset(text: &str, position: Position) -> usize {
+    let mut line = 0u32;
+    let mut utf16_col = 0u32;
+    let mut chars = text.char_indices().peekable();
+    while let Some((byte_idx, ch)) = chars.next() {
+        if line == position.line {
+            if utf16_col >= position.character || ch == '\r' || ch == '\n' {
+                return byte_idx;
+            }
+            utf16_col += ch.len_utf16() as u32;
+        } else if ch == '\r' {
+            if chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                chars.next();
+            }
+            line += 1;
+            utf16_col = 0;
+        } else if ch == '\n' {
+            line += 1;
+            utf16_col = 0;
+        }
+    }
+    text.len()
+}
 
 type RpcResult = Result<Value, LspError>;
 
+/// An unsolicited JSON-RPC notification received from the language server.
 #[derive(Debug, Clone)]
 pub struct LspNotification {
     pub method: String,
     pub params: Value,
 }
 
+/// Shareable stdio client for a single language-server process and its document state.
+#[derive(Clone)]
 pub struct LspClient {
+    inner: Arc<ClientInner>,
+}
+
+struct ClientInner {
     config: LspServerConfig,
     root: PathBuf,
+    project_root: PathBuf,
     server_capabilities: Value,
-    process: Rc<Process>,
-    connection: Rc<Connection>,
-    writer: mpsc::UnboundedSender<Vec<u8>>,
-    opened: RefCell<HashMap<Url, i32>>,
-    shutdown_lock: Mutex<()>,
+    connection: Arc<Connection>,
+    documents: DocumentStore,
+    shutdown_lock: AsyncMutex<()>,
 }
 
 impl LspClient {
-    /// Starts the configured command and completes the LSP handshake on the current LocalSet.
+    /// Starts the configured command and completes the LSP handshake.
     pub async fn start(config: LspServerConfig, workspace_root: &Path) -> Result<Self, LspError> {
-        let root = std::path::absolute(workspace_root)
-            .map_err(|error| LspError::io("resolve workspace root", error))?;
-        let root_uri = file_uri(&root)?;
-        let workspace_folders = json!([{
-            "uri": root_uri.as_str(),
-            "name": root.file_name().map_or_else(|| root.display().to_string(), |name| {
-                name.to_string_lossy().into_owned()
-            }),
-        }]);
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
-            .envs(&config.env)
-            .current_dir(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound && root.is_dir() {
-                    return LspError::ServerNotFound {
-                        command: config.command.clone(),
-                    };
-                }
-                LspError::io("spawn server", error)
-            })?;
-        let stdin = child.stdin.take().expect("piped server stdin");
-        let stdout = child.stdout.take().expect("piped server stdout");
-        let process = Rc::new(Process {
-            child: RefCell::new(child),
-            result: RefCell::new(None),
-            finished: CancellationToken::new(),
-        });
-        let connection = Rc::new(Connection {
-            command: config.command.clone(),
-            workspace_folders,
-            next_id: Cell::new(1),
-            pending: RefCell::new(HashMap::new()),
-            error: RefCell::new(None),
-            closed: CancellationToken::new(),
-            expecting_exit: Cell::new(false),
-            notifications: broadcast::channel(64).0,
-        });
-        let (writer, frames) = mpsc::unbounded_channel();
-        tokio::task::spawn_local(read_frames(stdout, Rc::clone(&connection), writer.clone()));
-        tokio::task::spawn_local(write_frames(stdin, Rc::clone(&connection), frames));
-        tokio::task::spawn_local(watch_process(Rc::clone(&process), Rc::clone(&connection)));
-
-        let mut client = Self {
+        Self::start_with_cancellation(
             config,
-            root,
-            server_capabilities: Value::Null,
-            process,
-            connection,
-            writer,
-            opened: RefCell::new(HashMap::new()),
-            shutdown_lock: Mutex::new(()),
-        };
-        let result = client
+            workspace_root,
+            workspace_root,
+            &CancellationToken::new(),
+            Arc::default(),
+        )
+        .await
+    }
+
+    async fn initialize(
+        &mut self,
+        root_uri: &Url,
+        cancellation: &CancellationToken,
+    ) -> Result<(), LspError> {
+        let mut params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri.as_str(),
+            "workspaceFolders": self.inner.connection.workspace_folders,
+            "capabilities": {
+                "textDocument": {
+                    "definition": { "linkSupport": true },
+                    "implementation": { "linkSupport": true },
+                    "typeDefinition": { "linkSupport": true },
+                    "rename": { "prepareSupport": true },
+                    "codeAction": {
+                        "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
+                            "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                            "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"
+                        ] } },
+                        "dataSupport": true,
+                        "resolveSupport": { "properties": ["edit"] },
+                        "isPreferredSupport": true,
+                        "disabledSupport": true,
+                    },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "publishDiagnostics": {
+                        "versionSupport": true, "relatedInformation": true,
+                        "codeDescriptionSupport": true, "tagSupport": { "valueSet": [1, 2] },
+                    },
+                    "diagnostic": {},
+                    "synchronization": { "didSave": true },
+                },
+                "workspace": {
+                    "workspaceFolders": true, "configuration": true,
+                    "workspaceEdit": { "documentChanges": true, "failureHandling": "textOnlyTransactional" },
+                    "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true },
+                    "fileOperations": { "dynamicRegistration": true, "didCreate": true, "didDelete": true },
+                },
+                "window": { "workDoneProgress": true },
+                "general": { "positionEncodings": ["utf-16"] },
+            },
+        });
+        if let Some(options) = &self.inner.config.initialization_options {
+            params["initializationOptions"] = options.clone();
+        }
+        let response = self
             .request_inner(
                 "initialize",
-                json!({
-                    "processId": std::process::id(),
-                    "rootUri": root_uri.as_str(),
-                    "workspaceFolders": client.connection.workspace_folders,
-                    "capabilities": {
-                        "textDocument": {
-                            "definition": { "linkSupport": true },
-                            "implementation": { "linkSupport": true },
-                            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-                            "hover": { "contentFormat": ["markdown", "plaintext"] },
-                        },
-                        "workspace": { "workspaceFolders": true }
-                    },
-                }),
-                &CancellationToken::new(),
-                client.config.startup_timeout,
+                params,
+                cancellation,
+                self.inner.config.startup_timeout,
             )
-            .await
-            .and_then(|result| {
-                let capabilities = result.get("capabilities").filter(|value| value.is_object());
-                match capabilities {
-                    Some(capabilities) => {
-                        client.server_capabilities = capabilities.clone();
-                        client.notify("initialized", json!({}))
-                    }
-                    None => Err(LspError::InvalidResponse {
-                        method: "initialize",
-                        message: "missing server capabilities".to_owned(),
-                    }),
-                }
-            });
-        if let Err(error) = result {
-            client.connection.close(error.clone());
-            let _ = client.wait_for_exit().await;
-            return Err(error);
+            .await?;
+        if cancellation.is_cancelled() {
+            return Err(LspError::Cancelled);
         }
-        Ok(client)
+        let capabilities = response
+            .get("capabilities")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| LspError::InvalidResponse {
+                method: "initialize",
+                message: "missing server capabilities".to_owned(),
+            })?;
+        if !capabilities["positionEncoding"].is_null()
+            && capabilities["positionEncoding"] != "utf-16"
+        {
+            return Err(LspError::InvalidResponse {
+                method: "initialize",
+                message: "the server selected a position encoding other than UTF-16".to_owned(),
+            });
+        }
+        Arc::get_mut(&mut self.inner)
+            .expect("client is never shared before initialization")
+            .server_capabilities = capabilities.clone();
+        self.notify("initialized", json!({}))?;
+        if let Some(settings) = &self.inner.config.settings {
+            self.notify(
+                "workspace/didChangeConfiguration",
+                json!({"settings": settings}),
+            )?;
+        }
+        Ok(())
     }
 
+    /// Returns the capabilities advertised by the server during initialization.
     pub fn server_capabilities(&self) -> &Value {
-        &self.server_capabilities
+        &self.inner.server_capabilities
     }
 
+    /// Returns a snapshot of tracked server work-progress items.
+    pub fn work_done_progress(&self) -> Vec<WorkDoneProgress> {
+        self.inner.connection.progress.snapshot()
+    }
+
+    pub(crate) fn dynamic_registrations(&self, method: &str) -> Vec<Value> {
+        self.inner.connection.registrations.options(method)
+    }
+
+    pub(crate) fn touch(&self) {
+        *crate::lock_unpoisoned(&self.inner.connection.last_activity) = Instant::now();
+    }
+
+    pub(crate) fn is_idle(&self, idle_for: Duration) -> bool {
+        Arc::strong_count(&self.inner) == 1
+            && !self.has_any_unsaved_documents()
+            && crate::lock_unpoisoned(&self.inner.connection.state)
+                .pending
+                .is_empty()
+            && crate::lock_unpoisoned(&self.inner.connection.last_activity).elapsed() >= idle_for
+    }
+
+    pub(crate) fn refresh_configuration(&self) -> Result<(), LspError> {
+        self.notify(
+            "workspace/didChangeConfiguration",
+            json!({"settings": self.inner.config.settings}),
+        )
+    }
+
+    /// Subscribes to subsequent server notifications on the client's broadcast channel.
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<LspNotification> {
-        self.connection.notifications.subscribe()
+        self.inner.connection.notifications.subscribe()
     }
 
+    /// Returns the server process ID while its child handle is live.
     pub fn pid(&self) -> Option<u32> {
-        self.process.child.borrow().id()
+        self.inner.connection.process.pid()
     }
 
     /// Checks the OS child handle and reaps an exited child.
     pub fn try_wait(&self) -> Result<Option<ExitStatus>, LspError> {
-        let status = self
+        self.inner
+            .connection
             .process
-            .child
-            .borrow_mut()
             .try_wait()
-            .map_err(|error| LspError::io("check server process", error))?;
-        if let Some(status) = status {
-            self.connection
-                .close(self.connection.process_exited(Some(status)));
-        }
-        Ok(status)
+            .map_err(|error| LspError::io("check server process", error))
     }
 
+    /// Waits for the server process to exit and returns the recorded status.
     pub async fn wait_for_exit(&self) -> Result<ExitStatus, LspError> {
-        self.process.finished.cancelled().await;
-        self.process
-            .result
-            .borrow()
-            .clone()
-            .expect("monitor records the result before notifying")
+        self.inner.connection.process.outcome().await
     }
 
+    /// Returns the latest bounded server stderr and any observed process exit status.
+    pub fn process_diagnostics(&self) -> ProcessDiagnostics {
+        self.inner.connection.process.diagnostics()
+    }
+
+    pub(crate) fn last_request_timeout(&self) -> Option<LspError> {
+        crate::lock_unpoisoned(&self.inner.connection.last_request_timeout).clone()
+    }
+
+    /// Resolves a document path against the client root and converts it to a file URI.
     pub fn document_uri(&self, path: &Path) -> Result<Url, LspError> {
-        file_uri(&self.root.join(path))
-    }
-
-    pub fn document_version(&self, uri: &Url) -> Option<i32> {
-        self.opened.borrow().get(uri).copied()
-    }
-
-    /// Sends didOpen with version 1 once per URI in this connection.
-    pub async fn open_document(
-        &self,
-        path: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<Url, LspError> {
-        if cancellation.is_cancelled() {
-            return Err(LspError::Cancelled);
-        }
-        let path = self.root.join(path);
-        let uri = file_uri(&path)?;
-        if self.opened.borrow().contains_key(&uri) {
-            return Ok(uri);
-        }
-        let text = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(LspError::Cancelled),
-            () = self.connection.closed.cancelled() => return Err(self.connection.closed_error()),
-            result = tokio::fs::read_to_string(&path) => {
-                result.map_err(|error| LspError::io("read document", error))?
-            }
-        };
-        // Only one caller can enqueue didOpen even when concurrent callers read the same file.
-        let mut opened = self.opened.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(entry) = opened.entry(uri.clone()) {
-            let version = 1;
-            self.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri.as_str(),
-                        "languageId": self.config.language_id(&path),
-                        "version": version,
-                        "text": text,
-                    },
-                }),
-            )?;
-            entry.insert(version);
-        }
-        Ok(uri)
-    }
-
-    /// Sends a raw request for an already-open document or a workspace-level operation.
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-        cancellation: &CancellationToken,
-    ) -> RpcResult {
-        self.request_inner(method, params, cancellation, self.config.request_timeout)
-            .await
-    }
-
-    /// Opens the file before sending the request. Params are passed through to the server.
-    pub async fn request_for_file(
-        &self,
-        path: &Path,
-        method: &str,
-        params: Value,
-        cancellation: &CancellationToken,
-    ) -> RpcResult {
-        self.open_document(path, cancellation).await?;
-        self.request(method, params, cancellation).await
-    }
-
-    pub async fn request_operation(
-        &self,
-        path: &Path,
-        operation: LspOperation,
-        params: Value,
-        cancellation: &CancellationToken,
-    ) -> Result<LspResponse, LspError> {
-        let uri = self.open_document(path, cancellation).await?;
-        let response = self
-            .request(operation.method(), params, cancellation)
-            .await?;
-        operation.normalize(response, uri.as_str())
+        file_uri(&self.inner.root.join(path))
     }
 
     /// Sends shutdown and exit within the same deadline, then forcibly reaps if needed.
     pub async fn shutdown(&self) -> Result<(), LspError> {
-        let _guard = self.shutdown_lock.lock().await;
-        if self.disconnect_error()?.is_some() {
+        let _guard = self.inner.shutdown_lock.lock().await;
+        if self.try_wait()?.is_some() || self.disconnect_error().is_some() {
             self.wait_for_exit().await?;
             return Ok(());
         }
-        let _stop_on_drop = StopOnDrop(&self.connection);
+        let _stop_on_drop = StopOnDrop(&self.inner.connection);
 
-        let timeout = self.config.shutdown_timeout;
+        let timeout = self.inner.config.shutdown_timeout;
         let graceful = async {
             let result = self
                 .request_inner("shutdown", Value::Null, &CancellationToken::new(), timeout)
                 .await;
             if !matches!(result, Err(LspError::Timeout { .. })) {
-                self.connection.expecting_exit.set(true);
-                self.notify("exit", Value::Null)?;
+                self.inner.connection.send_exit()?;
                 let status = self.wait_for_exit().await?;
                 if !status.success() {
-                    return Err(self.connection.process_exited(Some(status)));
+                    return Err(self.inner.connection.process_exited());
                 }
             }
             result.map(|_| ())
@@ -291,71 +338,34 @@ impl LspClient {
             .await
             .unwrap_or_else(|_| Err(LspError::timeout("shutdown", timeout)));
         if let Err(error) = result {
-            self.connection.close(error.clone());
+            self.inner.connection.stop.cancel();
             self.wait_for_exit().await?;
-            return Err(error);
+            return Err(if matches!(error, LspError::Timeout { .. }) {
+                self.request_timed_out("shutdown", timeout)
+            } else {
+                error
+            });
         }
         Ok(())
     }
 
-    pub(crate) fn disconnect_error(&self) -> Result<Option<LspError>, LspError> {
-        self.try_wait()?;
-        Ok(self.connection.error.borrow().clone())
+    pub(crate) fn disconnect_error(&self) -> Option<LspError> {
+        crate::lock_unpoisoned(&self.inner.connection.state)
+            .error
+            .clone()
     }
 
-    async fn request_inner(
-        &self,
-        method: &str,
-        params: Value,
-        cancellation: &CancellationToken,
-        timeout: Duration,
-    ) -> RpcResult {
-        if cancellation.is_cancelled() {
-            return Err(LspError::Cancelled);
-        }
-        let id = self.connection.next_id.get();
-        // The serializer writes JSON numbers with JS precision. Never reuse or round a request ID.
-        if id > (1 << 53) - 1 {
-            return Err(LspError::Protocol("request IDs exhausted".to_owned()));
-        }
-        self.connection.next_id.set(id + 1);
-
-        let mut message = rpc_message(method, params);
-        message["id"] = json!(id);
-        let (sender, receiver) = oneshot::channel();
-        self.send(&message)?;
-        self.connection.pending.borrow_mut().insert(id, sender);
-        let _pending = Pending { client: self, id };
-
-        tokio::select! {
-            biased;
-            result = receiver => result.unwrap_or_else(|_| Err(self.connection.closed_error())),
-            () = cancellation.cancelled() => Err(LspError::Cancelled),
-            () = tokio::time::sleep(timeout) => Err(LspError::timeout(method, timeout)),
-        }
-    }
-
-    fn notify(&self, method: &str, params: Value) -> Result<(), LspError> {
-        self.send(&rpc_message(method, params))
-    }
-
-    fn send(&self, message: &Value) -> Result<(), LspError> {
-        if let Some(error) = self.connection.error.borrow().as_ref() {
-            return Err(error.clone());
-        }
-        let frame =
-            jsonrpc::encode(message).map_err(|error| LspError::Protocol(error.to_string()))?;
-        self.writer
-            .send(frame)
-            .map_err(|_| self.connection.closed_error())
+    pub(crate) fn disconnect_failure(&self) -> Option<(LspError, Instant)> {
+        let state = crate::lock_unpoisoned(&self.inner.connection.state);
+        Some((state.error.clone()?, state.closed_at?))
     }
 }
 
-impl Drop for LspClient {
+impl Drop for ClientInner {
     fn drop(&mut self) {
-        self.connection.close(self.connection.process_exited(None));
-        // Trigger termination even if the LocalSet is dropped before its monitor runs again.
-        let _ = self.process.child.borrow_mut().start_kill();
+        self.connection.stop.cancel();
+        // Trigger termination even if the runtime drops the monitor before it can reap.
+        let _ = self.connection.process.start_kill();
     }
 }
 
@@ -373,74 +383,124 @@ fn rpc_message(method: &str, params: Value) -> Value {
     message
 }
 
-struct Pending<'a> {
-    client: &'a LspClient,
-    id: u64,
-}
-
 struct StopOnDrop<'a>(&'a Connection);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.close(self.0.process_exited(None));
+        self.0.stop.cancel();
     }
 }
 
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        let removed = self.client.connection.pending.borrow_mut().remove(&self.id);
-        if removed.is_some() {
-            // The single writer queues the cancel behind the request even when its pipe is busy.
-            let _ = self
-                .client
-                .notify("$/cancelRequest", json!({ "id": self.id }));
-        }
-    }
+enum Outbound {
+    Frame(Vec<u8>),
+    Exit(Vec<u8>),
 }
+
+type Waiter = oneshot::Sender<RpcResult>;
 
 struct Connection {
     command: String,
+    process: Process,
     workspace_folders: Value,
-    next_id: Cell<u64>,
-    pending: RefCell<HashMap<u64, oneshot::Sender<RpcResult>>>,
-    error: RefCell<Option<LspError>>,
+    settings: Option<Value>,
+    next_id: AtomicU64,
+    writer: mpsc::UnboundedSender<Outbound>,
+    state: Mutex<ConnectionState>,
     closed: CancellationToken,
-    expecting_exit: Cell<bool>,
+    stop: CancellationToken,
+    broken_pipe: CancellationToken,
+    last_request_timeout: Mutex<Option<LspError>>,
     notifications: broadcast::Sender<LspNotification>,
+    diagnostics: DiagnosticStore,
+    progress: Arc<ProgressTracker>,
+    registrations: Registrations,
+    last_activity: Mutex<Instant>,
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    pending: HashMap<u64, Waiter>,
+    error: Option<LspError>,
+    closed_at: Option<Instant>,
+    expecting_exit: bool,
 }
 
 impl Connection {
+    fn enqueue(&self, message: &Value, request: Option<(u64, Waiter)>) -> Result<(), LspError> {
+        let frame =
+            jsonrpc::encode(message).map_err(|error| LspError::Protocol(error.to_string()))?;
+        let mut state = crate::lock_unpoisoned(&self.state);
+        self.check_writable(&state)?;
+        *crate::lock_unpoisoned(&self.last_activity) = Instant::now();
+        // Register the waiter and enqueue under the same lock observed by the reader and closer.
+        if let Some((id, sender)) = request {
+            state.pending.insert(id, sender);
+        }
+        self.writer.send(Outbound::Frame(frame)).map_err(|_| {
+            let error = self.process_exited();
+            self.close_locked(&mut state, error.clone());
+            error
+        })
+    }
+
+    fn send_exit(&self) -> Result<(), LspError> {
+        let frame = jsonrpc::encode(&rpc_message("exit", Value::Null))
+            .map_err(|error| LspError::Protocol(error.to_string()))?;
+        let mut state = crate::lock_unpoisoned(&self.state);
+        self.check_writable(&state)?;
+        state.expecting_exit = true;
+        self.writer
+            .send(Outbound::Exit(frame))
+            .map_err(|_| self.process_exited())
+    }
+
+    fn check_writable(&self, state: &ConnectionState) -> Result<(), LspError> {
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        if state.expecting_exit {
+            return Err(self.process_exited());
+        }
+        Ok(())
+    }
+
     fn close(&self, error: LspError) {
-        let mut current = self.error.borrow_mut();
-        if current.is_some() {
+        self.close_locked(&mut crate::lock_unpoisoned(&self.state), error);
+    }
+
+    fn close_locked(&self, state: &mut ConnectionState, error: LspError) {
+        if state.error.is_some() {
             return;
         }
-        *current = Some(error.clone());
-        for (_, waiter) in self.pending.take() {
+        state.error = Some(error.clone());
+        state.closed_at = Some(Instant::now());
+        for (_, waiter) in state.pending.drain() {
             let _ = waiter.send(Err(error.clone()));
         }
         self.closed.cancel();
     }
 
-    fn process_exited(&self, status: Option<ExitStatus>) -> LspError {
+    fn process_exited(&self) -> LspError {
+        let diagnostics = self.process.diagnostics();
         LspError::ProcessExited {
             command: self.command.clone(),
-            status,
+            status: diagnostics.exit_status,
+            stderr_tail: diagnostics.stderr_tail,
         }
     }
 
     fn closed_error(&self) -> LspError {
-        self.error
-            .borrow()
+        crate::lock_unpoisoned(&self.state)
+            .error
             .clone()
-            .unwrap_or_else(|| self.process_exited(None))
+            .unwrap_or_else(|| self.process_exited())
     }
 
     fn pipe_closed(&self) {
-        // After exit the process can close its pipes before it finishes. Let shutdown's
-        // deadline govern how long it gets to exit on its own.
-        if !self.expecting_exit.get() {
-            self.close(self.process_exited(None));
+        // Let the watcher collect the actual exit status and stderr before publishing an error.
+        // Graceful shutdown keeps its own deadline when the child closes pipes after `exit`.
+        if !crate::lock_unpoisoned(&self.state).expecting_exit {
+            self.broken_pipe.cancel();
         }
     }
 
@@ -454,6 +514,13 @@ impl Connection {
             return match id {
                 Some(id) => Some(self.server_request(id, method, params)),
                 None => {
+                    if method == "textDocument/publishDiagnostics" {
+                        self.diagnostics.publish(params);
+                    }
+                    if method == "$/progress" {
+                        self.progress.update(params);
+                        *crate::lock_unpoisoned(&self.last_activity) = Instant::now();
+                    }
                     let _ = self.notifications.send(LspNotification {
                         method: method.to_owned(),
                         params: params.clone(),
@@ -462,20 +529,41 @@ impl Connection {
                 }
             };
         }
-        if let Some(id) = id.and_then(Value::as_u64)
-            && let Some(waiter) = self.pending.borrow_mut().remove(&id)
-        {
-            let _ = waiter.send(response(message));
+        if let Some(id) = id.and_then(Value::as_u64) {
+            let waiter = crate::lock_unpoisoned(&self.state).pending.remove(&id);
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(response(message));
+            }
         }
         None
     }
 
     fn server_request(&self, id: &Value, method: &str, params: &Value) -> Value {
         let result = match method {
-            "workspace/configuration" => params["items"]
-                .as_array()
-                .map_or(Value::Null, |items| json!(vec![Value::Null; items.len()])),
+            "workspace/configuration" => params["items"].as_array().map_or(Value::Null, |items| {
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|item| self.configuration_section(item))
+                        .collect(),
+                )
+            }),
             "workspace/workspaceFolders" => self.workspace_folders.clone(),
+            "window/workDoneProgress/create" => {
+                if !self.progress.create(&params["token"]) {
+                    return json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32602, "message": "Invalid or duplicate progress token"}});
+                }
+                Value::Null
+            }
+            "client/registerCapability" => {
+                self.registrations.register(params);
+                Value::Null
+            }
+            "client/unregisterCapability" => {
+                self.registrations.unregister(params);
+                Value::Null
+            }
             _ => {
                 return json!({
                     "jsonrpc": "2.0",
@@ -485,6 +573,22 @@ impl Connection {
             }
         };
         json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+    fn configuration_section(&self, item: &Value) -> Value {
+        let Some(settings) = &self.settings else {
+            return Value::Null;
+        };
+        let Some(section) = item["section"]
+            .as_str()
+            .filter(|section| !section.is_empty())
+        else {
+            return settings.clone();
+        };
+        section
+            .split('.')
+            .try_fold(settings, |value, key| value.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -509,11 +613,7 @@ fn response(mut message: Value) -> RpcResult {
         .ok_or_else(|| LspError::Protocol("JSON-RPC response has no result or error".to_owned()))
 }
 
-async fn read_frames(
-    stdout: ChildStdout,
-    connection: Rc<Connection>,
-    writer: mpsc::UnboundedSender<Vec<u8>>,
-) {
+async fn read_frames(stdout: ChildStdout, connection: Arc<Connection>) {
     let mut reader = BufReader::new(stdout);
     loop {
         let message = tokio::select! {
@@ -532,74 +632,44 @@ async fn read_frames(
             },
         };
 
-        if let Some(reply) = connection.route(message) {
-            match jsonrpc::encode(&reply) {
-                Ok(frame) => {
-                    if writer.send(frame).is_err() {
-                        connection.pipe_closed();
-                        return;
-                    }
-                }
-                Err(error) => {
-                    connection.close(LspError::Protocol(error.to_string()));
-                    return;
-                }
+        if let Some(reply) = connection.route(message)
+            && let Err(error) = connection.enqueue(&reply, None)
+        {
+            if matches!(error, LspError::Protocol(_)) {
+                connection.close(error);
             }
+            return;
         }
     }
 }
 
 async fn write_frames(
-    mut stdin: ChildStdin,
-    connection: Rc<Connection>,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    stdin: ChildStdin,
+    connection: Arc<Connection>,
+    mut frames: mpsc::UnboundedReceiver<Outbound>,
 ) {
     let write = async {
+        // Release the pipe when writing ends so the child can observe EOF before exiting.
+        let mut stdin = stdin;
         while let Some(frame) = frames.recv().await {
-            stdin.write_all(&frame).await?;
+            match frame {
+                Outbound::Frame(bytes) => stdin.write_all(&bytes).await?,
+                Outbound::Exit(bytes) => {
+                    stdin.write_all(&bytes).await?;
+                    stdin.shutdown().await?;
+                    break;
+                }
+            }
         }
         Ok::<(), std::io::Error>(())
     };
     tokio::select! {
         biased;
         () = connection.closed.cancelled() => {}
-        _ = write => connection.pipe_closed(),
+        _ = write => {
+            connection.pipe_closed();
+            // Keep the receiver alive until the watcher has published the terminal error.
+            connection.closed.cancelled().await;
+        }
     }
-}
-
-struct Process {
-    child: RefCell<Child>,
-    result: RefCell<Option<Result<ExitStatus, LspError>>>,
-    finished: CancellationToken,
-}
-
-impl Process {
-    async fn wait(&self) -> std::io::Result<ExitStatus> {
-        // Child::wait is cancel-safe. Borrow only during poll so try_wait remains available.
-        poll_fn(|cx| {
-            let mut child = self.child.borrow_mut();
-            std::pin::pin!(child.wait()).poll(cx)
-        })
-        .await
-    }
-
-    async fn kill_and_wait(&self) -> std::io::Result<ExitStatus> {
-        self.child.borrow_mut().start_kill()?;
-        self.wait().await
-    }
-}
-
-async fn watch_process(process: Rc<Process>, connection: Rc<Connection>) {
-    let result = tokio::select! {
-        biased;
-        result = process.wait() => result,
-        () = connection.closed.cancelled() => process.kill_and_wait().await,
-    }
-    .map_err(|error| LspError::io("reap server process", error));
-    match &result {
-        Ok(status) => connection.close(connection.process_exited(Some(*status))),
-        Err(error) => connection.close(error.clone()),
-    }
-    *process.result.borrow_mut() = Some(result);
-    process.finished.cancel();
 }

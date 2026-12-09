@@ -1,15 +1,18 @@
 //! WP21 control-plane wire contracts and transport-independent reconciliation.
 
 macro_rules! wire_enum {
-    ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+    ($doc:literal, $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        #[doc = $doc]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
         pub enum $name {
             $(#[serde(rename = $wire)] $variant),+
         }
 
         impl $name {
+            /// All supported values in declaration order.
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
+            /// Returns the stable string carried by the wire protocol.
             pub const fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $wire),+
@@ -32,11 +35,16 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+/// Current framing version of the v3 control protocol.
 pub const TRANSPORT_VERSION: u32 = 1;
+/// Current version of the v3 request, response, and event schema.
 pub const SCHEMA_VERSION: u32 = 3;
+/// Largest sequence value that can be carried as an exact JavaScript integer.
 pub const MAX_SAFE_SEQ: u64 = 9_007_199_254_740_991;
+/// Bundled manifest containing v3 wire strings and localization metadata.
 pub const MANIFEST_JSON: &str = include_str!("../../../../protocol/manifest.json");
 
+/// Returns the parsed protocol manifest, initialized on first access.
 pub fn manifest() -> &'static serde_json::Value {
     static MANIFEST: OnceLock<serde_json::Value> = OnceLock::new();
     MANIFEST.get_or_init(|| serde_json::from_str(MANIFEST_JSON).expect("valid protocol manifest"))
@@ -51,10 +59,12 @@ pub enum WireState<T> {
 }
 
 impl<T> WireState<T> {
+    /// Reports whether the decoded wire state is unknown to this client.
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::UnsupportedState(_))
     }
 
+    /// Returns the localization key for an unrecognized wire state, if present.
     pub fn unsupported_label_key(&self) -> Option<&'static str> {
         self.is_unsupported().then_some("state.unsupported")
     }

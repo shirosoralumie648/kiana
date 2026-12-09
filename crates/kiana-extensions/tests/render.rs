@@ -7,10 +7,12 @@
 //! - `text_samples.json`：6 个样本在 `render(20)` / `truncateToWidth(18, "…")` /
 //!   `visibleWidth` 上的逐字结果（设计文档 §10.3 列出的同一组值）；
 //! - `ansi_layout.json`：`Text`/`Box`/`Container` 组合与 `Editor` 子类的 ANSI 字节；
-//! - `theme_dark.json`：dark 主题全部 49 个 foreground token 的 `getFgAnsi` 字节。
-//!   由 Node 直接跑 TS 参考生成（`getThemeByName("dark").getFgAnsi(token)`，token 表来自
-//!   `theme-tokens.ts` 的 `slot === "foreground"` 项），不是从 Rust `kiana-theme` 反推的，
-//!   因此该测试能发现 kiana-theme 与 TS 的偏差。
+//! - `theme_dark.json`：dark 主题全部 54 个 foreground token 的 `getFgAnsi` 字节。
+//!   原有 49 项来自 Node 运行 TS 参考实现的 `getThemeByName("dark").getFgAnsi(token)`。
+//!   新增的 5 个驾驶舱 token 使用内置 dark 主题的 fallback 颜色字节。
+
+#[path = "support/truecolor.rs"]
+mod truecolor;
 
 use std::rc::Rc;
 
@@ -71,7 +73,7 @@ fn text_samples_match_the_ts_reference() {
     assert_eq!(samples.len(), 6);
     for sample in samples {
         let input = sample["input"].as_str().expect("input");
-        let source = serde_json::to_string(input).expect("quote input");
+        let source = kiana_json::js_string::js_quote(input);
         let actual: Value = fixture.eval_json(&format!(
             r#"(() => {{
                 const text = {source};
@@ -165,13 +167,16 @@ fn editor_subclass_super_render_and_border_color() {
 
 #[test]
 fn theme_tokens_match_the_dark_fixture_and_the_rust_theme() {
+    if !truecolor::run_in_truecolor("theme_tokens_match_the_dark_fixture_and_the_rust_theme") {
+        return;
+    }
     let _guard = theme_guard();
     let fixture = Fixture::new();
     let expected = fixture_json("theme_dark.json");
     let expected = expected.as_object().expect("object");
-    let theme = kiana_theme::theme::get_theme_by_name("dark").expect("dark theme");
-    assert_eq!(expected.len(), 49);
-    for color in kiana_theme::ThemeColor::ALL {
+    let theme = kiana_tui::theme::theme::get_theme_by_name("dark").expect("dark theme");
+    assert_eq!(expected.len(), kiana_tui::theme::ThemeColor::ALL.len());
+    for color in kiana_tui::theme::ThemeColor::ALL {
         let token = color.as_str();
         let want = expected
             .get(token)
@@ -520,6 +525,9 @@ fn scroll_view_defaults_and_update_layout_request_render() {
 /// `BorderedLoader` / `DynamicBorder` 的组合面（`bordered-loader.ts`、`dynamic-border.ts`）。
 #[test]
 fn bordered_loader_and_dynamic_border_compose() {
+    if !truecolor::run_in_truecolor("bordered_loader_and_dynamic_border_compose") {
+        return;
+    }
     let fixture = Fixture::new();
     let result = fixture.eval_json(
         r#"(() => {
@@ -668,13 +676,16 @@ fn component_callbacks_run_with_the_component_as_this() {
 /// 缓存的主题引用跟随全局主题切换（TS 的模块 `Proxy`，`theme.ts:648-663`）。
 #[test]
 fn cached_theme_references_follow_theme_switches() {
+    if !truecolor::run_in_truecolor("cached_theme_references_follow_theme_switches") {
+        return;
+    }
     let _guard = theme_guard();
     let fixture = Fixture::new();
-    let original = kiana_theme::theme::current_theme()
+    let original = kiana_tui::theme::theme::current_theme()
         .unwrap_or_else(kiana_extensions::ui::current_global_theme);
-    let dark = kiana_theme::theme::get_theme_by_name("dark").expect("dark");
-    let light = kiana_theme::theme::get_theme_by_name("light").expect("light");
-    kiana_theme::theme::set_theme_instance(std::sync::Arc::clone(&original));
+    let dark = kiana_tui::theme::theme::get_theme_by_name("dark").expect("dark");
+    let light = kiana_tui::theme::theme::get_theme_by_name("light").expect("light");
+    kiana_tui::theme::theme::set_theme_instance(std::sync::Arc::clone(&original));
 
     let before: String = fixture.eval(
         r#"(() => {
@@ -684,21 +695,21 @@ fn cached_theme_references_follow_theme_switches() {
     );
     assert_eq!(
         before,
-        original.get_fg_ansi(kiana_theme::ThemeColor::Accent),
+        original.get_fg_ansi(kiana_tui::theme::ThemeColor::Accent),
         "the live instance must reflect the current theme"
     );
 
-    kiana_theme::theme::set_theme_instance(std::sync::Arc::clone(&light));
+    kiana_tui::theme::theme::set_theme_instance(std::sync::Arc::clone(&light));
     let after: String = fixture.eval("globalThis.__cachedTheme.getFgAnsi('accent')");
     let styled: String = fixture.eval("globalThis.__cachedTheme.fg('accent', 'x')");
     let restore = std::sync::Arc::clone(&dark);
-    kiana_theme::theme::set_theme_instance(restore);
+    kiana_tui::theme::theme::set_theme_instance(restore);
     assert_eq!(
         after,
-        light.get_fg_ansi(kiana_theme::ThemeColor::Accent),
+        light.get_fg_ansi(kiana_tui::theme::ThemeColor::Accent),
         "a cached reference must follow setTheme"
     );
-    assert_eq!(styled, light.fg(kiana_theme::ThemeColor::Accent, "x"));
+    assert_eq!(styled, light.fg(kiana_tui::theme::ThemeColor::Accent, "x"));
     assert_ne!(before, after, "dark and light accents must differ");
 }
 
@@ -821,24 +832,30 @@ fn box_clear_does_not_dispose_children() {
 /// `Proxy` 语义），`setTheme` 之后立即生效。
 #[test]
 fn dynamic_border_default_color_follows_theme_switches() {
+    if !truecolor::run_in_truecolor("dynamic_border_default_color_follows_theme_switches") {
+        return;
+    }
     let _guard = theme_guard();
     let fixture = Fixture::new();
-    let original = kiana_theme::theme::current_theme()
+    let original = kiana_tui::theme::theme::current_theme()
         .unwrap_or_else(kiana_extensions::ui::current_global_theme);
-    let dark = kiana_theme::theme::get_theme_by_name("dark").expect("dark");
-    let light = kiana_theme::theme::get_theme_by_name("light").expect("light");
+    let dark = kiana_tui::theme::theme::get_theme_by_name("dark").expect("dark");
+    let light = kiana_tui::theme::theme::get_theme_by_name("light").expect("light");
 
-    kiana_theme::theme::set_theme_instance(std::sync::Arc::clone(&dark));
+    kiana_tui::theme::theme::set_theme_instance(std::sync::Arc::clone(&dark));
     let before: String = fixture.eval("new __kiana_tui.DynamicBorder().render(5)[0]");
-    kiana_theme::theme::set_theme_instance(std::sync::Arc::clone(&light));
+    kiana_tui::theme::theme::set_theme_instance(std::sync::Arc::clone(&light));
     let after: String = fixture.eval("new __kiana_tui.DynamicBorder().render(5)[0]");
-    kiana_theme::theme::set_theme_instance(std::sync::Arc::clone(&original));
+    kiana_tui::theme::theme::set_theme_instance(std::sync::Arc::clone(&original));
 
     let border = "─".repeat(5);
-    assert_eq!(before, dark.fg(kiana_theme::ThemeColor::Border, &border));
+    assert_eq!(
+        before,
+        dark.fg(kiana_tui::theme::ThemeColor::Border, &border)
+    );
     assert_eq!(
         after,
-        light.fg(kiana_theme::ThemeColor::Border, &border),
+        light.fg(kiana_tui::theme::ThemeColor::Border, &border),
         "the default color must read the live theme at render time"
     );
     assert_ne!(before, after, "dark and light borders must differ");
@@ -1022,4 +1039,14 @@ fn select_list_preserves_item_identity_and_extra_fields() {
     assert_eq!(result["selectSecondExtra"], 42.0);
     assert_eq!(result["selectSecondKeys"], "value,label,extra");
     assert_eq!(result["changeSame"], true);
+}
+
+#[test]
+fn renderer_callback_does_not_keep_the_engine_alive() {
+    let fixture = Fixture::new();
+    let weak = Rc::downgrade(&fixture.engine);
+    fixture.eval::<()>(r#"globalThis.editor = new __kiana_tui.Editor({requestRender() {}}, {borderColor: t=>t}, {}); void 0"#);
+    kiana_extensions::ui::adapter::JsEngineSlot::detach(&fixture.engine);
+    drop(fixture);
+    assert!(weak.upgrade().is_none());
 }

@@ -112,7 +112,7 @@ mod tests {
             winner_source: Some("local".into()),
             loser_source: None,
         };
-        let json = serde_json::to_string(&collision).expect("serialize");
+        let json = kiana_json::stringify(&serde_json::to_value(&collision).expect("serialize"));
         assert_eq!(
             json,
             r#"{"resourceType":"skill","name":"review","winnerPath":"/a/review","loserPath":"/b/review","winnerSource":"local"}"#
@@ -128,7 +128,7 @@ mod tests {
             collision: None,
         };
         assert_eq!(
-            serde_json::to_string(&diagnostic).expect("serialize"),
+            kiana_json::stringify(&serde_json::to_value(&diagnostic).expect("serialize")),
             r#"{"type":"warning","message":"boom"}"#
         );
 
@@ -146,7 +146,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            serde_json::to_string(&with_collision).expect("serialize"),
+            kiana_json::stringify(&serde_json::to_value(&with_collision).expect("serialize")),
             r#"{"type":"collision","message":"dup","path":"/x","collision":{"resourceType":"theme","name":"dark","winnerPath":"/w","loserPath":"/l","loserSource":"npm:foo"}}"#
         );
     }

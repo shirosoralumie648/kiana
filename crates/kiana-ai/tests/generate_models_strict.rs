@@ -577,7 +577,7 @@ mod generator_options_and_templates {
             let id = tail.strip_suffix(".models.ts\";").expect("shard path");
             provider_ids.push(id.to_string());
         }
-        assert_eq!(provider_ids.len(), 42, "42 provider imports");
+        assert_eq!(provider_ids.len(), 40, "40 provider imports");
         assert_eq!(generate_models_generated_ts(&provider_ids), golden);
     }
 }
@@ -1196,7 +1196,8 @@ fn nvidia_fetch_failures_follow_strict_mode() {
         &mut GeneratorState::default(),
     )
     .expect_err("strict must fail");
-    assert_eq!(error.message, "TypeError: fetch failed");
+    assert!(error.message.contains("Network error"));
+    assert!(error.message.contains("https://integrate.api.nvidia.com"));
     let mut state = GeneratorState::default();
     generate_models(
         &inputs,
@@ -1210,7 +1211,8 @@ fn nvidia_fetch_failures_follow_strict_mode() {
     assert!(
         state
             .stderr_lines
-            .contains(&"Failed to fetch NVIDIA NIM models: TypeError: fetch failed".to_string())
+            .iter()
+            .any(|line| line.starts_with("Failed to fetch NVIDIA NIM models: Network error"))
     );
 
     // `models: null` 在 JS 里是 falsy：不发起 NVIDIA 请求。
@@ -1367,6 +1369,7 @@ fn ai_gateway_and_radius_failures_follow_strict_mode() {
 }
 
 /// 快照之后的任何错误都会回滚 `*.models.ts` 与聚合器；已打印的 stdout 行保留。
+#[cfg(unix)]
 #[test]
 fn restores_the_previous_generated_catalog_after_a_late_write_error() {
     // root 会绕过 0444；那种环境下无法制造写失败。

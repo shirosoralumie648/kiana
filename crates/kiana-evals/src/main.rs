@@ -1,8 +1,8 @@
-//! packages/evals/src/cli.ts 的等价入口。
+//! `kiana-evals` 的进程入口。
 //!
 //! 只做三件事：建 tokio 运行时、调用 [`kiana_evals::cli::run`]、把错误的 `Display` 文本打到
 //! stderr 并以 1 退出（Node 打印堆栈；spec §3.5 记录 Rust 侧只打印 message）。
-//! 正常路径的退出码由 `cli::run` 决定（`report.blockedPairs` 非空 → 1）。
+//! 正常路径由 `cli::run` 按子命令返回退出码。
 //!
 //! # 为什么是薄入口
 //!
@@ -26,16 +26,12 @@
 //! 4. `run` 返回 `Ok(code)` 时 `code` 就是进程退出码；返回 `Err` 时打印其 `Display` 并
 //!    折算成 1。两条路径最后都走 `std::process::exit`。
 //!
-//! 流水线是串行的：`cli::run` 内的 await 顺序执行，`src/` 中没有 `tokio::spawn`；`cli::run`
-//! 路径上的异步只有 `tokio::fs` 的文件 I/O。业务步骤的先后由 await 顺序决定，与 worker
-//! 线程数无关。
-//!
 //! # 退出码
 //!
 //! | 退出码 | 触发条件 |
 //! |---|---|
-//! | 0 | `cli::run` 返回 `Ok(0)`：报告已写出，且不存在 blocked pair |
-//! | 1 | `cli::run` 返回 `Ok(1)`：报告中存在 blocked pair |
+//! | 0 | `cli::run` 返回 `Ok(0)`，子命令成功 |
+//! | 1 | `cli::run` 返回 `Ok(1)`，评测未通过或旧版报告存在 blocked pair |
 //! | 1 | `cli::run` 返回 `Err`：参数、文件 I/O、docker 启动/用例发现或报告读取等基础设施错误 |
 //! | 1 | tokio 运行时构造失败 |
 //!

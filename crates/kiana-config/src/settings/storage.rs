@@ -7,13 +7,7 @@
 //! 文件后端只用 `with_lock` 读取。写回时用 `with_lock_atomic`，回调返回
 //! `Some(next)` 后才会原子替换文件。
 //!
-//! `FileSettingsStorage` 的加锁语义（`ca-config-models.md` §2.9.3）：
-//!
-//! 1. 只读调用仅在文件已存在时加锁；
-//! 2. 原子写入先创建父目录并加锁，再读取当前文件并执行回调；
-//! 3. 锁是 `proper-lockfile` 的目录锁（`<path>.lock`，`realpath: false`，10×20 ms 重试，
-//!    只重试 ELOCKED）——复用 [`crate::auth::lock`] 的实现；
-//! 4. 写入 UTF-8、无 BOM、不追加结尾换行（由调用方给出的字符串决定）。
+//! 读取直接打开原子替换产生的快照。写入在稳定的内核锁文件保护下执行读改写。
 //!
 //! # 调用方
 //!
@@ -30,7 +24,7 @@
 //! # 注意
 //!
 //! - 文件 I/O 在调用线程同步执行。getter 直接访问内存快照。
-//! - 存储层将 JSON 解析和校验交给回调。文件后端通过目录锁互斥，内存后端使用
+//! - 存储层将 JSON 解析和校验交给回调。文件后端通过内核文件锁互斥，内存后端使用
 //!   `Mutex`。
 
 use std::fs;
@@ -234,14 +228,15 @@ pub(super) fn with_lock_file_read(
     path: &Path,
     f: &mut SettingsLockCallback<'_>,
 ) -> Result<(), SettingsStorageError> {
-    let file_exists = guard_settings_path(path, true)
+    let exists = guard_settings_path(path, true)
         .map_err(|error| node_fs_error_with_path(&error, "stat", path))?
         .is_some();
-    // 读取不存在的文件时不创建目录，也不获取目录锁。
-    let _guard = file_exists
-        .then(|| acquire_lock_sync_with_retry(path))
-        .transpose()?;
-    let current = file_exists.then(|| read_utf8_lossy(path)).transpose()?;
+    let current = if exists {
+        read_optional_settings_bytes(path)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        None
+    };
     if f(current.as_deref())?.is_some() {
         return Err(io::Error::other("with_lock is read-only for settings files").into());
     }
@@ -445,22 +440,22 @@ pub(super) fn backup_settings_before_shell_migration(path: &Path) -> io::Result<
     }
 }
 
-/// `readFileSync(path, "utf-8")`：Node 用 UTF-8 解码，非法字节替换为 U+FFFD。
-///
-/// `open` 失败时错误带路径，`read` 失败时不带路径。打开前先拒绝非常规文件。
-fn read_utf8_lossy(path: &Path) -> Result<String, SettingsStorageError> {
-    let bytes = read_settings_bytes(path)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-pub(super) fn read_settings_bytes(path: &Path) -> Result<Vec<u8>, SettingsStorageError> {
-    let mut file = open_settings_file(path)
-        .and_then(|file| file.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
-        .map_err(|error| node_fs_error_with_path(&error, "open", path))?;
+fn read_optional_settings_bytes(path: &Path) -> Result<Option<Vec<u8>>, SettingsStorageError> {
+    let Some(mut file) =
+        open_settings_file(path).map_err(|error| node_fs_error_with_path(&error, "open", path))?
+    else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| node_fs_error_without_path(&error, "read"))?;
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+pub(super) fn read_settings_bytes(path: &Path) -> Result<Vec<u8>, SettingsStorageError> {
+    read_optional_settings_bytes(path)?.ok_or_else(|| {
+        node_fs_error_with_path(&io::Error::from(io::ErrorKind::NotFound), "open", path)
+    })
 }
 
 /// 只打开常规设置文件，路径不存在时返回 `None`。
@@ -709,7 +704,7 @@ mod tests {
     #[test]
     fn reading_a_directory_matches_the_node_message() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let error = read_utf8_lossy(directory.path()).expect_err("reading a directory fails");
+        let error = read_settings_bytes(directory.path()).expect_err("reading a directory fails");
         assert_eq!(
             error.to_string(),
             format!(

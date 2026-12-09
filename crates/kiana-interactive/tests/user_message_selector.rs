@@ -13,7 +13,7 @@ use kiana_tui::tui::Component;
 static THEME_INIT: Once = Once::new();
 
 fn setup() {
-    THEME_INIT.call_once(|| kiana_theme::init_theme(Some("dark"), false));
+    THEME_INIT.call_once(|| kiana_tui::theme::init_theme(Some("dark"), false));
     kiana_tui::set_keybindings(kiana_tui::keybindings::KeybindingsManager::new(
         kiana_config::keybindings::keybindings().clone(),
         kiana_config::keybindings::KeybindingsConfig::new(),

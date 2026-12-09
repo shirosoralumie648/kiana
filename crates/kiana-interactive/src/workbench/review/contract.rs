@@ -1,3 +1,5 @@
+use crate::workbench::WORK_GUIDE;
+
 pub struct UnconnectedContractCommand {
     pub name: &'static str,
     pub phase: &'static str,
@@ -8,17 +10,17 @@ pub const CONTRACT_COMMANDS: [UnconnectedContractCommand; 3] = [
     UnconnectedContractCommand {
         name: "clarify",
         phase: "S4",
-        doc_url: "WP21 §6.8",
+        doc_url: WORK_GUIDE,
     },
     UnconnectedContractCommand {
         name: "approve",
         phase: "S4",
-        doc_url: "WP21 §6.8",
+        doc_url: WORK_GUIDE,
     },
     UnconnectedContractCommand {
         name: "change",
         phase: "S4",
-        doc_url: "WP21 §6.8",
+        doc_url: WORK_GUIDE,
     },
 ];
 

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::PlanMode;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::AgentSession;
 use kiana_session::agent_session::{PromptOptions, SessionPlanState};
 use kiana_session::panel_commands::{
@@ -12,6 +12,7 @@ use kiana_session::panel_commands::{
 use kiana_tui::tui::TuiStopOptions;
 
 use super::super::InteractiveMode;
+use crate::external_editor::spawn_editor;
 
 impl InteractiveMode {
     pub(super) fn cycle_permission_mode(&mut self) {
@@ -160,7 +161,7 @@ impl InteractiveMode {
 
     async fn edit_plan_file(&mut self, session: &AgentSession) {
         let session_id = session.session_id();
-        if self.session().session_id() != session_id {
+        if self.inner.borrow().is_shutting_down || self.session().session_id() != session_id {
             return;
         }
         let plan = session.plan_state();
@@ -188,28 +189,21 @@ impl InteractiveMode {
             }
         };
         let command = session.settings_manager().get_external_editor_command();
-        let mut parts = command.split(' ');
-        let mut editor = tokio::process::Command::new(parts.next().unwrap_or_default());
-        editor.args(parts).arg(&resolved);
 
         // The prompt editor uses a temporary file. Here the editor must receive the plan path.
         self.inner.borrow_mut().ui.stop(TuiStopOptions::default());
-        let status = editor.status().await;
+        let result = spawn_editor(&command, &resolved).await;
+        if self.inner.borrow().is_shutting_down {
+            return;
+        }
         {
             let mut inner = self.inner.borrow_mut();
             inner.ui.start();
             inner.ui.request_render(true);
         }
-        match status {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                self.show_warning(&format!("External editor exited with {status}"));
-                return;
-            }
-            Err(error) => {
-                self.show_warning(&format!("Failed to open plan in editor: {error}"));
-                return;
-            }
+        if let Err(error) = result {
+            self.show_warning(&format!("Failed to open plan in editor: {error}"));
+            return;
         }
         let content = match std::fs::read_to_string(&resolved) {
             Ok(content) => content,

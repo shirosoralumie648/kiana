@@ -1,65 +1,8 @@
-//! `parseSource` / `parseNpmSpec` / npm semver / identity / dedupe。
+//! Source classification, package identity, and npm versions.
 //!
-//! TS: `package-manager.ts` 的 `parseSource` / `parseNpmSpec` / `getPackageIdentity` /
-//! `dedupePackages` / `isExactNpmVersion` / `getNpmVersionRange`。
-//!
-//! git URL 解析委托给 `kiana_core::git::parse_git_url`（`utils/git.ts` 的唯一实现），本模块
-//! 不重复实现。
-//!
-//! # 为什么需要这个模块
-//!
-//! 包源是用户在 settings 里手写的字符串，同一个包可以写成多种形式
-//! （`https://github.com/u/r`、`git:git@github.com:u/r`、带 `.git` 或 `@ref` 的变体）。
-//! 安装、更新、settings 增删和 resolve 主流程必须对“这是不是同一个包”得出相同答案，
-//! 否则会重复安装、重复注册扩展，或在删除时找不到已有条目。因此源字符串的类型判定、
-//! npm spec 拆分与 identity 归一化集中在本模块，其他模块只消费结果。
-//!
-//! # 主要流程
-//!
-//! 1. `parse_source` 按固定顺序判定类型：`npm:` 前缀 → local → git → local 兜底。
-//! 2. npm 源在构造时一并算出 `name` / `version` / `range` / `pinned`，调用点不再重复解析。
-//! 3. `NpmRange` 把 node-semver 的区间语法翻译成 `semver` crate 的 `VersionReq`，
-//!    `satisfies` 直接委托给 `VersionReq::matches`。
-//! 4. `get_package_identity` 把三种源归一化为 `npm:<name>` / `git:<host>/<path>` /
-//!    `local:<绝对路径>`，`dedupe_packages` 按这个 key 合并条目。
-//!
-//! # 被谁调用
-//!
-//! - `package/mod.rs`：`install` / `remove` / `update` / `try_get_installed_path` /
-//!   `check_package_update` / `update_configured_sources` 用 `parse_source` 判定源类型；
-//!   `installed_npm_matches_configured_version` 用 `NpmRange::satisfies` 与 `valid_version`；
-//!   `resolve_inner` 与 `check_for_available_updates` 收集 project/user 条目后调用
-//!   `dedupe_packages`。
-//! - `package/resolve.rs`：解析包源、查找 `autoload:false` 的增量基底时调用 `parse_source` /
-//!   `get_package_identity` / `get_package_source_string`。
-//! - `package/npm.rs`：`get_latest_npm_version` 在配置了合法区间时用 `max_satisfying`，
-//!   否则用 `highest_version`。
-//!
-//! 本模块本身是 `pub`，但其中函数与类型都是 `pub(crate)`，外部 crate 无法使用这些实现
-//! 细节。
-//!
-//! # 约束与失败模式
-//!
-//! - 判定顺序是 npm → local → git → local 兜底。`is_local_path` 把没有已知 scheme 前缀
-//!   （`npm:`/`git:`/`github:`/`http(s):`/`ssh:`/`builtin:`）的串直接定为 local，因此
-//!   `./x`、`../x`、绝对路径、裸 `github.com/u/r` 和裸 `git@host:path` 都不会进入 git 分支。
-//!   `parse_git_url` 在没有 `git:` 前缀时只接受带 `http(s)://`/`ssh://`/`git://` 的 URL
-//!   （见 `kiana_core::git` 的模块文档），所以两个判定不会对同一串给出相反结果；
-//!   最后的兜底让 `parse_source` 成为不抛错的纯函数。
-//! - local 源只保存原始字符串，不 trim、不转绝对路径；同一字符串在不同 scope 下
-//!   identity 不同，因为 base dir 不同（user 用 `agent_dir`，project 用 `<cwd>/.kiana`，
-//!   temporary 用 `cwd`，见 `kiana-resources/src/package/paths.rs`）。
-//! - 纯解析函数（`parse_source`、`parse_npm_spec`、`NpmRange::parse`、`max_satisfying`）
-//!   不做 IO。会返回错误的入口只有 `get_package_source_string`（对象形式缺少 `source`）、
-//!   `highest_version`（非法版本号）、`get_package_identity` 与 `dedupe_packages`
-//!   （local + project 作用域在项目未受信时由 `get_base_dir_for_scope` 报错；
-//!   dedupe 还会透传缺 `source` 的错误）。
-//! - npm semver 行为以 `tests/fixtures/package/semver_golden.json` 为准：测试逐条断言
-//!   validRange 是否合法、satisfies 与 valid 的结果。改动翻译逻辑必须保证该 fixture 仍通过。
-//! - `dedupe_packages` 依赖输入顺序：调用方按 project 在前、user 在后传入
-//!   （`resolve_inner` / `check_for_available_updates`）。
-
-use std::sync::LazyLock;
+//! `npm:` selects a registry package. Explicitly local paths keep their original spelling;
+//! other inputs go through the shared Git URL parser before falling back to local paths.
+//! npm ranges follow the supported node-semver subset, with golden fixtures for compatibility.
 
 use kiana_config::settings::schema::PackageSource;
 use regex::Regex;
@@ -140,38 +83,72 @@ pub(crate) struct ConfiguredEntry {
 pub(crate) fn get_package_source_string(pkg: &PackageSource) -> Result<&str, PackageManagerError> {
     match pkg {
         PackageSource::Text(source) => Ok(source),
-        PackageSource::Object(object) => object.source.as_deref().ok_or_else(|| {
-            super::err("Cannot read properties of undefined (reading 'startsWith')")
-        }),
+        PackageSource::Object(object) => object
+            .source
+            .as_deref()
+            .ok_or_else(invalid_settings_value_error),
     }
 }
 
-/// `parseNpmSpec(spec)`：`@scope/pkg@1.2.3` → `{ name: "@scope/pkg", version: "1.2.3" }`。
-///
-/// 名字段 `@?[^@]+(?:/[^@]+)?` 允许一个前导 `@`（scope）和一个 `/子名`；版本段从名字
-/// 之后的 `@` 开始。版本段用显式字符类复刻 JS `.` 不匹配 `\r`/`\n`/U+2028/U+2029 的行为。
-/// 匹配失败（例如含多个 `@` 的畸形串）时返回整个 spec 作为包名、版本为 `None`，不报错。
-static NPM_SPEC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(@?[^@]+(?:/[^@]+)?)(?:@([^\r\n\u{2028}\u{2029}]+))?$")
-        .expect("valid npm spec regex")
-});
+/// Keep the legacy diagnostic for settings entries that cannot supply a package source.
+pub(super) fn invalid_settings_value_error() -> PackageManagerError {
+    err(include_str!("../compat/invalid_package_source.txt").trim_end())
+}
 
-/// 把 npm spec 拆成包名与版本（`parseNpmSpec`）。
-///
-/// 返回 `(name, version)`；没有 `@version` 时版本为 `None`。调用方（`parse_source`）
-/// 已先去掉 `npm:` 前缀并对剩余文本做 JS `trim()`。这是纯字符串操作，不会失败。
-pub(crate) fn parse_npm_spec(spec: &str) -> (String, Option<String>) {
-    match NPM_SPEC_RE.captures(spec) {
-        Some(captures) => {
-            let name = captures
-                .get(1)
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| spec.to_string());
-            let version = captures.get(2).map(|m| m.as_str().to_string());
-            (name, version)
-        }
-        None => (spec.to_string(), None),
+/// Parse a registry npm package name, with an optional scope and version selector.
+pub(crate) fn parse_npm_spec(spec: &str) -> Result<(String, Option<String>), PackageManagerError> {
+    let scope_marker = usize::from(spec.starts_with('@'));
+    let separator = spec[scope_marker..]
+        .find('@')
+        .map(|index| index + scope_marker);
+    let (name, version) = match separator {
+        Some(index) => (&spec[..index], Some(&spec[index + 1..])),
+        None => (spec, None),
+    };
+    validate_npm_package_name(name)?;
+    if version.is_some_and(str::is_empty) {
+        return Err(err("Empty npm version selector"));
     }
+    Ok((name.to_string(), version.map(str::to_string)))
+}
+
+pub(crate) fn validate_npm_package_name(name: &str) -> Result<(), PackageManagerError> {
+    fn valid_component(component: &str) -> bool {
+        !component.is_empty()
+            && component != "."
+            && !component.starts_with('-')
+            && !component.contains("..")
+            && component.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'_' | b'.')
+            })
+            && (!cfg!(windows) || !is_windows_reserved_name(component))
+    }
+
+    let valid = if let Some(scoped) = name.strip_prefix('@') {
+        scoped.split_once('/').is_some_and(|(scope, package)| {
+            !scope.starts_with(['.', '_']) && valid_component(scope) && valid_component(package)
+        })
+    } else {
+        !name.starts_with(['.', '_'])
+            && !matches!(name, "node_modules" | "favicon.ico")
+            && valid_component(name)
+    };
+    if !valid || name.len() > 214 {
+        return Err(err(format!("Invalid npm package name: {name:?}")));
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    name.ends_with('.')
+        || matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].into_iter().any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(|suffix| matches!(suffix.as_bytes(), [b'1'..=b'9']))
+        })
 }
 
 /// `parseSource(source)`。
@@ -182,21 +159,24 @@ pub(crate) fn parse_npm_spec(spec: &str) -> (String, Option<String>) {
 /// 3. `kiana_core::git::parse_git_url`：处理带 `git:` 前缀或受支持 scheme 的 URL。
 /// 4. 兜底仍是 local，保留原始字符串（未 trim、未绝对化）。
 ///
-/// 任何输入都有返回值，不会失败；local 判定与兜底的区别只影响是否调用 git 解析器。
-pub(crate) fn parse_source(source: &str) -> ParsedSource {
+/// 非法 npm 包名、Git 引用和控制字符会被拒绝。
+pub(crate) fn parse_source(source: &str) -> Result<ParsedSource, PackageManagerError> {
     if let Some(rest) = source.strip_prefix("npm:") {
+        if rest.chars().any(char::is_control) {
+            return Err(err("Invalid control character in npm source"));
+        }
         // JS 的 String#trim 比 Rust 的 trim 多认识 U+FEFF 等字符，必须走 js_trim。
         let spec = js_trim(rest).to_string();
-        let (name, version) = parse_npm_spec(&spec);
+        let (name, version) = parse_npm_spec(&spec)?;
         let range = get_npm_version_range(version.as_deref());
         let pinned = is_exact_npm_version(version.as_deref());
-        return ParsedSource::Npm(NpmSource {
+        return Ok(ParsedSource::Npm(NpmSource {
             spec,
             name,
             version,
             range,
             pinned,
-        });
+        }));
     }
 
     // 没有已知 scheme 前缀的串直接当 local：覆盖相对/绝对路径、裸 `github.com/u/r`，
@@ -204,21 +184,25 @@ pub(crate) fn parse_source(source: &str) -> ParsedSource {
     // `parse_source_types_from_docs_examples` / `never_parses_dot_relative_paths_as_git`
     // 锁定这些边界；提前返回也避免把纯路径送进 git 解析器。
     if kiana_core::paths::is_local_path(source) {
-        return ParsedSource::Local(LocalSource {
+        return Ok(ParsedSource::Local(LocalSource {
             path: source.to_string(),
-        });
+        }));
     }
 
     if let Some(git) = kiana_core::git::parse_git_url(source) {
-        return ParsedSource::Git(git);
+        if source.chars().any(char::is_control) {
+            return Err(err("Invalid control character in Git source"));
+        }
+        super::git::validate_git_ref(git.r#ref.as_deref())?;
+        return Ok(ParsedSource::Git(git));
     }
 
     // 带 scheme 但 git 解析器不认识的串（或没有 scheme 的串）不是错误：原串按路径返回，
     // 后续由 resolve 阶段按文件系统处理。`kiana_core::git` 的模块文档也把“返回 None 时
     // 当作本地路径”列为调用约定。
-    ParsedSource::Local(LocalSource {
+    Ok(ParsedSource::Local(LocalSource {
         path: source.to_string(),
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -770,7 +754,7 @@ pub(crate) fn highest_version(versions: &[String]) -> Result<Option<String>, Pac
 
 impl DefaultPackageManager {
     /// `parseSource(source)`（实例方法，与 TS 的私有方法对应）。
-    pub(crate) fn parse_source(&self, source: &str) -> ParsedSource {
+    pub(crate) fn parse_source(&self, source: &str) -> Result<ParsedSource, PackageManagerError> {
         parse_source(source)
     }
 
@@ -784,13 +768,13 @@ impl DefaultPackageManager {
     ///   project 作用域会先做 trust 检查，未受信时把错误原样返回；`None` 走 `resolve_path`，
     ///   以 `cwd` 为基准。
     ///
-    /// 只有 local + `Some(scope)` 这一条路径可能失败；npm/git 分支不会返回错误。
+    /// 非法源和未受信的项目路径会返回错误。
     pub(crate) fn get_package_identity(
         &self,
         source: &str,
         scope: Option<SourceScope>,
     ) -> Result<String, PackageManagerError> {
-        let parsed = self.parse_source(source);
+        let parsed = self.parse_source(source)?;
         match parsed {
             ParsedSource::Npm(npm) => Ok(format!("npm:{}", npm.name)),
             ParsedSource::Git(git) => Ok(format!("git:{}/{}", git.host, git.path)),
@@ -871,80 +855,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_npm_spec_matches_the_regex() {
+    fn parses_scoped_npm_specs_and_dist_tags() {
+        let (name, version) = parse_npm_spec("@scope/pkg@1.2.3").unwrap();
         assert_eq!(
-            parse_npm_spec("@scope/pkg@1.2.3"),
-            ("@scope/pkg".to_string(), Some("1.2.3".to_string()))
+            (name.as_str(), version.as_deref()),
+            ("@scope/pkg", Some("1.2.3"))
         );
-        assert_eq!(
-            parse_npm_spec("pkg@latest"),
-            ("pkg".to_string(), Some("latest".to_string()))
-        );
-        assert_eq!(parse_npm_spec("pkg"), ("pkg".to_string(), None));
-        assert_eq!(
-            parse_npm_spec("@a@b"),
-            ("@a".to_string(), Some("b".to_string()))
-        );
-        assert_eq!(parse_npm_spec(""), ("".to_string(), None));
+        let (name, version) = parse_npm_spec("pkg@latest").unwrap();
+        assert_eq!((name.as_str(), version.as_deref()), ("pkg", Some("latest")));
     }
 
     #[test]
     fn parse_source_types_from_docs_examples() {
-        let npm = parse_source("npm:@scope/pkg@1.2.3");
+        let npm = parse_source("npm:@scope/pkg@1.2.3").unwrap();
         assert!(matches!(npm, ParsedSource::Npm(ref source) if source.pinned));
 
-        let npm_range = parse_source("npm:@scope/pkg@^1.2.3");
+        let npm_range = parse_source("npm:@scope/pkg@^1.2.3").unwrap();
         assert!(matches!(npm_range, ParsedSource::Npm(ref source) if !source.pinned));
 
-        let npm_plain = parse_source("npm:pkg");
+        let npm_plain = parse_source("npm:pkg").unwrap();
         assert!(matches!(npm_plain, ParsedSource::Npm(ref source) if !source.pinned));
 
         assert!(matches!(
-            parse_source("git:github.com/user/repo@v1"),
+            parse_source("git:github.com/user/repo@v1").unwrap(),
             ParsedSource::Git(_)
         ));
         assert!(matches!(
-            parse_source("https://github.com/user/repo@v1"),
+            parse_source("https://github.com/user/repo@v1").unwrap(),
             ParsedSource::Git(_)
         ));
         assert!(matches!(
-            parse_source("git:git@github.com:user/repo@v1"),
+            parse_source("git:git@github.com:user/repo@v1").unwrap(),
             ParsedSource::Git(_)
         ));
         assert!(matches!(
-            parse_source("ssh://git@github.com/user/repo@v1"),
+            parse_source("ssh://git@github.com/user/repo@v1").unwrap(),
             ParsedSource::Git(_)
         ));
 
         assert!(matches!(
-            parse_source("/absolute/path/to/package"),
+            parse_source("/absolute/path/to/package").unwrap(),
             ParsedSource::Local(_)
         ));
         assert!(matches!(
-            parse_source("./relative/path/to/package"),
+            parse_source("./relative/path/to/package").unwrap(),
             ParsedSource::Local(_)
         ));
         assert!(matches!(
-            parse_source("../relative/path/to/package"),
+            parse_source("../relative/path/to/package").unwrap(),
             ParsedSource::Local(_)
         ));
         assert!(matches!(
-            parse_source("github.com/user/repo"),
+            parse_source("github.com/user/repo").unwrap(),
             ParsedSource::Local(_)
         ));
         assert!(matches!(
-            parse_source("git@github.com:user/repo"),
+            parse_source("git@github.com:user/repo").unwrap(),
             ParsedSource::Local(_)
         ));
     }
 
     #[test]
     fn never_parses_dot_relative_paths_as_git() {
-        match parse_source("./packages/agent-timers") {
+        match parse_source("./packages/agent-timers").unwrap() {
             ParsedSource::Local(local) => assert_eq!(local.path, "./packages/agent-timers"),
             other => panic!("unexpected {other:?}"),
         }
-        match parse_source("../packages/agent-timers") {
+        match parse_source("../packages/agent-timers").unwrap() {
             ParsedSource::Local(local) => assert_eq!(local.path, "../packages/agent-timers"),
             other => panic!("unexpected {other:?}"),
         }

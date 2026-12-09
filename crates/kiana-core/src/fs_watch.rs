@@ -26,7 +26,7 @@
 //!
 //! ## 调用方
 //!
-//! - `kiana-theme` 的主题热重载：监听自定义主题目录，按事件里的条目名过滤出当前主题文件；
+//! - `kiana-tui::theme` 的主题热重载：监听自定义主题目录，按事件里的条目名过滤出当前主题文件；
 //! - `kiana-resources` 的 footer git 数据：监听 `HEAD` 所在目录、reftable 目录与
 //!   `tables.list`，用 [`FS_WATCH_RETRY_DELAY_MS`] 做失败重试间隔；
 //! - `kiana-extensions` 的 JS 宿主：把 `fs.watch` 暴露给扩展。

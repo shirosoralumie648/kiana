@@ -48,21 +48,6 @@
 //! `url` 的百分号编码与 Node 的 `pathToFileURL` 逐字节一致（`file_url`，见 golden fixture），
 //! 且始终是去掉 `?v=` 的真实 file URL（jiti 的静态 `import.meta.url` 也是这个值）。
 //!
-//! # `.js`/`.mjs` 里的自由 CJS 名字
-//!
-//! jiti 先原生 import `.mjs` / type:module `.js`；只有**求值期**抛 `ReferenceError`（例如顶层
-//! `require(...)`）才回退到 Babel 的 CJS 转换。函数体里的 `require`、`typeof require` 这类特征
-//! 检测不会触发回退，jiti 的 `require`/`__filename`/`__dirname` 保持 undefined（review
-//! finding 4）。本移植用 `eager_cjs_reference` 近似这个条件；普通 `.js` 永远经 jiti 转换，
-//! 因此包装器参数总是可用。注入的前导代码与 TS 分支同一套。
-//!
-//! 已知近似：jiti 的回退是**动态**的（try/catch 守卫、立即调用的 IIFE、以及
-//! `if (typeof require !== "undefined") require(...)` 这类守卫里的调用会先抛错再回到转换
-//! 分支），静态分析看不到控制流，这些情况按「求值期引用」注入。另有 `arguments`：jiti 的
-//! CJS 求值器把它作为包装器实参对象提供（`typeof arguments === "object"`、`length === 7`），
-//! ESM 顶层没有 `arguments` 绑定且严格模式禁止 `var arguments`，无法在保持 ESM 输出的前提下
-//! 复刻（记录在单元报告里）。
-//!
 //! # `data:` URL
 //!
 //! Node 用两条独立的规则（`internal/modules/esm/get_format.js` 的
@@ -192,6 +177,14 @@
 //! [`ExtensionLoader::declare_all`] / [`ExtensionLoader::install_cjs_bridge`] 重做。漏掉这一步
 //! 会静默复用旧的「已声明」标记，第一次 CJS/TS 求值才报
 //! `__kiana_cjs_acquire is not a function`。
+
+#[path = "module_preparation.rs"]
+mod preparation;
+use preparation::{ModuleReadPolicy, PreparedGraph, prepare_graph};
+#[path = "scoped_resolver.rs"]
+mod scoped_resolver;
+pub use scoped_resolver::ScopedResolver;
+use scoped_resolver::version_query;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -474,6 +467,11 @@ pub struct ExtensionLoader {
 /// 绑定任何 Context。
 struct LoaderState {
     config: LoaderConfig,
+    api_capabilities: super::ApiCapabilityPolicy,
+    granted_module_reads: Option<kiana_ext_api::ExtensionCapabilities>,
+    module_access: Rc<RefCell<ModuleReadPolicy>>,
+    preloaded: HashMap<String, PreparedModule>,
+    watchdog: Option<std::sync::Arc<crate::engine::limits::InterruptState>>,
     /// 注册的模块源，按注册顺序（`declare_all` 的顺序因此确定）。
     sources: IndexMap<String, String>,
     /// `declare_all` 已声明过的名字（重复声明会在 QuickJS 里造出重复模块定义）。
@@ -507,6 +505,11 @@ impl ExtensionLoader {
         Self {
             inner: Rc::new(RefCell::new(LoaderState {
                 config,
+                api_capabilities: super::ApiCapabilityPolicy::default(),
+                granted_module_reads: None,
+                module_access: Rc::default(),
+                preloaded: HashMap::new(),
+                watchdog: None,
                 sources: IndexMap::new(),
                 declared: HashSet::new(),
                 cjs_bridge: false,
@@ -515,6 +518,14 @@ impl ExtensionLoader {
                 bound: 0,
             })),
         }
+    }
+
+    pub(crate) fn set_api_capabilities(&self, policy: super::ApiCapabilityPolicy) {
+        self.inner.borrow_mut().api_capabilities = policy;
+    }
+
+    pub(super) fn api_capabilities(&self) -> super::ApiCapabilityPolicy {
+        self.inner.borrow().api_capabilities.clone()
     }
 
     /// 把 per-Context 状态绑定到 `ctx`；换 Context 时复位（`declared` 与 `cjs_bridge`）。
@@ -564,7 +575,11 @@ impl ExtensionLoader {
 
     /// 用当前开关装饰一个 `Resolver`（§3.4 的严格去缓存）。开关关闭时行为与内层完全一致。
     pub fn resolver<R>(&self, inner: R) -> ScopedResolver<R> {
-        ScopedResolver::new(inner, self.strict_nocache())
+        let state = self.inner.borrow();
+        let mut resolver = ScopedResolver::new(inner, state.config.strict_nocache);
+        resolver.module_access = Rc::clone(&state.module_access);
+        resolver.watchdog = state.watchdog.clone();
+        resolver
     }
 
     /// 注册一个模块源（虚拟模块键、node:* shim）。返回被替换的旧源。
@@ -813,15 +828,79 @@ impl ExtensionLoader {
         // 写 `import.meta`。桥只在**求值**时被包装器/注入代码调用；放在 declare 之前是为了让
         // 随后由 declare 递归加载（编译）出来的 CJS 依赖在求值时也能拿到全局函数。
         self.bind_context(ctx)?;
-        let prepared = self
-            .prepare_with(name, attributes)
-            .map_err(|error| match error {
-                PrepareError::Loading(error) => error,
-                // Node 的 data: URL 错误是带 code 的 JS 异常，不是 rquickjs 的 loading 错误。
-                PrepareError::DataUrl(error) => error.throw(ctx),
-                // 裸消息（jiti 的 `Cannot find module …` / `ParseError: …`）直接作为异常文案。
-                PrepareError::Message(message) => Exception::throw_message(ctx, &message),
-            })?;
+        let (prepared, watchdog) = {
+            let mut state = self.inner.borrow_mut();
+            (state.preloaded.remove(name), state.watchdog.clone())
+        };
+        let prepared = match prepared {
+            Some(module) => module,
+            None => {
+                let prepared = {
+                    let _pause = watchdog.as_ref().map(|watchdog| watchdog.pause());
+                    self.prepare_with(name, attributes)
+                };
+                prepared.map_err(|error| match error {
+                    PrepareError::Loading(error) => error,
+                    PrepareError::DataUrl(error) => error.throw(ctx),
+                    PrepareError::Message(message) => Exception::throw_message(ctx, &message),
+                })?
+            }
+        };
+        self.declare_prepared(ctx, prepared)
+    }
+
+    pub(crate) fn restrict_module_reads(&self, granted: kiana_ext_api::ExtensionCapabilities) {
+        let mut state = self.inner.borrow_mut();
+        state.module_access.borrow_mut().restrict(granted.clone());
+        state.granted_module_reads = Some(granted);
+    }
+
+    pub(super) async fn prepare_extension_graph(
+        &self,
+        name: String,
+    ) -> std::result::Result<PreparedModule, String> {
+        let (config, granted, access) = {
+            let state = self.inner.borrow();
+            (
+                state.config,
+                state.granted_module_reads.clone(),
+                Rc::clone(&state.module_access),
+            )
+        };
+        let prepare = move || prepare_graph(config, name, granted);
+        let PreparedGraph {
+            entry,
+            dependencies,
+        } = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(prepare)
+                .await
+                .map_err(|error| error.to_string())??
+        } else {
+            prepare()?
+        };
+        access.borrow_mut().allow_entry(entry.name())?;
+        self.inner.borrow_mut().preloaded = dependencies;
+        Ok(entry)
+    }
+
+    pub(super) fn clear_preloaded(&self) {
+        self.inner.borrow_mut().preloaded.clear();
+    }
+
+    pub(super) fn prepare_entry(&self, name: &str) -> std::result::Result<PreparedModule, String> {
+        self.prepare_with(name, None).map_err(|error| match error {
+            PrepareError::Loading(error) => error.to_string(),
+            PrepareError::DataUrl(error) => error.message(),
+            PrepareError::Message(message) => message,
+        })
+    }
+
+    pub(super) fn declare_prepared<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        prepared: PreparedModule,
+    ) -> Result<Module<'js, Declared>> {
+        self.bind_context(ctx)?;
         if prepared.needs_cjs_bridge() {
             // §3.5：CJS 包装器与注入的 `require` 绑定都依赖 js/cjs.js 的全局函数；
             // 缺了要给出明确错误而不是 `undefined is not a function`。
@@ -964,6 +1043,7 @@ impl ExtensionLoader {
     where
         R: Resolver + 'static,
     {
+        self.inner.borrow_mut().watchdog = Some(engine.watchdog_handle());
         engine.set_loader(self.resolver(resolver), self.clone());
     }
 }
@@ -980,115 +1060,6 @@ impl Loader for ExtensionLoader {
     ) -> Result<Module<'js, Declared>> {
         self.load_module_with(ctx, name, attributes.as_ref())
     }
-}
-
-/// 带 §3.4 严格去缓存的 `Resolver` 装饰器。
-///
-/// 默认（关闭）时透明转发。开启时：若导入者模块名带 `?v=<generation>-<seq>`（入口名），
-/// 且内层解析出的是**绝对文件路径**（不是虚拟键、`node:`、`data:`，也不带 query），则把同一个
-/// query 加到解析结果上。效果：入口的整棵文件依赖图按代重新执行，而 QuickJS 的模块表仍按
-/// 解析结果去重（同一张图内共享单实例）。
-///
-/// 只在解析阶段改名才能同时满足「整图重跑」和「图内单实例」：在 `Loader::load` 里改名会让
-/// QuickJS 找不到已声明的模块（查表用的是解析结果），每个 importer 各造一份重复定义。
-///
-/// # 环回入口（review finding 2）
-///
-/// 默认模式下来自某个版本化入口（`<path>?v=<gen>-<seq>`）的解析结果会记住「干净路径 → 带
-/// query 的名字」。当依赖图里某个模块又导入回入口本身（`a → b → a`）时，返回入口已声明的
-/// 版本化名字，QuickJS 因此复用同一个模块实例（jiti 在一个 jiti 实例内同样只执行一次）。
-/// 没有这层映射时，`a?v=1-1` 与 `./a.ts` 是两个模块表条目，入口体会执行两次。
-///
-/// 支持任意 `Resolver` 装饰；入口的 `Module::declare` 名字必须带 `?v=`（门面用
-/// `JsEngine::scoped_module_name`），解析入口的静态导入时 `base` 就是该名字。
-#[derive(Debug, Clone)]
-pub struct ScopedResolver<R> {
-    /// 被装饰的解析器；每次解析先交给它，错误原样上抛。
-    inner: R,
-    /// `KIANA_EXT_STRICT_NOCACHE=1`（见 [`STRICT_NOCACHE_ENV`]）时为真。
-    strict: bool,
-    /// 干净绝对路径 → 当前代已声明的版本化模块名。
-    entries: HashMap<String, String>,
-}
-
-impl<R> ScopedResolver<R> {
-    /// 包装 `inner`；`strict` 对应 `KIANA_EXT_STRICT_NOCACHE=1`。
-    pub fn new(inner: R, strict: bool) -> Self {
-        Self {
-            inner,
-            strict,
-            entries: HashMap::new(),
-        }
-    }
-
-    /// 已记住的入口映射（诊断/测试用）：干净路径 → 版本化名字。
-    pub fn entry_aliases(&self) -> &HashMap<String, String> {
-        &self.entries
-    }
-
-    /// 内层 resolver 的只读引用。
-    pub fn inner(&self) -> &R {
-        &self.inner
-    }
-
-    /// 内层 resolver 的可变引用。
-    pub fn inner_mut(&mut self) -> &mut R {
-        &mut self.inner
-    }
-
-    /// 取回内层 resolver。
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
-
-    /// 严格开关。
-    pub fn is_strict(&self) -> bool {
-        self.strict
-    }
-}
-
-impl<R: Resolver> Resolver for ScopedResolver<R> {
-    fn resolve<'js>(
-        &mut self,
-        ctx: &Ctx<'js>,
-        base: &str,
-        name: &str,
-        attributes: Option<ImportAttributes<'js>>,
-    ) -> Result<String> {
-        // 先让内层解析器完成全部工作（相对路径、node_modules、虚拟键都在那里处理）；本层只在
-        // 结果上做两种纯字符串改写。
-        let resolved = self.inner.resolve(ctx, base, name, attributes)?;
-        if let Some(query) = version_query(base) {
-            // 入口（或严格模式下的任意文件模块）以版本化名字出现在 `base`：记住它的干净路径。
-            let clean = transpile::module_path(base);
-            if Path::new(clean).is_absolute() {
-                self.entries.insert(clean.to_string(), base.to_string());
-            }
-            // 严格模式：只给**绝对文件路径**追加 query。虚拟键、`node:`、`data:` 与已经带
-            // query 的结果保持原样（它们不是按代重新求值的文件模块）。
-            if self.strict
-                && version_query(&resolved).is_none()
-                && Path::new(&resolved).is_absolute()
-            {
-                return Ok(format!("{resolved}?{query}"));
-            }
-        }
-        // 依赖图环回入口：用入口已声明的版本化名字，复用同一个模块实例。
-        if version_query(&resolved).is_none()
-            && let Some(entry) = self.entries.get(&resolved)
-        {
-            return Ok(entry.clone());
-        }
-        Ok(resolved)
-    }
-}
-
-/// `name` 里的 `?v=<generation>-<seq>` query（返回值形如 `"v=3-7"`）。
-///
-/// 只认 loader 自己的缓存键：普通文件名里的 `?`（unix 合法字符）不参与。
-fn version_query(name: &str) -> Option<&str> {
-    let (_, query) = name.split_once('?')?;
-    query.starts_with("v=").then_some(query)
 }
 
 /// 这个模块是否需要 `js/cjs.js` 的全局桥。

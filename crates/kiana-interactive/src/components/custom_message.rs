@@ -54,21 +54,21 @@ use std::sync::Arc;
 use crate::components::markdown_transform::catch_unwind_silent;
 use kiana_ext_api::types::{MessageRenderOptions, MessageRenderer};
 use kiana_session_core::messages::CustomMessage;
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::components::box_component::BoxComponent;
 use kiana_tui::components::markdown::{DefaultTextStyle, Markdown, MarkdownTheme, StyleFn};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::{Component, Container};
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bg(color: ThemeBg, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -149,7 +149,7 @@ impl CustomMessageComponent {
                 expanded: self.expanded,
                 output_pad: self.output_pad,
             };
-            if let Ok(theme) = kiana_theme::THEME.current() {
+            if let Ok(theme) = kiana_tui::theme::THEME.current() {
                 let message = self.message.clone();
                 let rendered =
                     catch_unwind_silent(AssertUnwindSafe(|| renderer(&message, &options, &theme)));

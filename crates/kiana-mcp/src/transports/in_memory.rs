@@ -55,7 +55,7 @@
 //! socket，`send` 只是把消息交给同一进程里的对端。配对入口
 //! [`create_in_memory_transport_pair`] 与类型本身由 [`crate::testing`] 再导出
 //! （`testing/index.ts` 就是纯再导出，见该模块文档）。仓库里使用它的地方：
-//! `crates/kiana-builtin-extensions/tests/mcp_connections.rs` 用一对 in-memory 传输搭假 MCP
+//! `crates/kiana-extensions/tests/mcp_connections.rs` 用一对 in-memory 传输搭假 MCP
 //! 服务器，`crates/kiana-mcp/tests/api_surface.rs` 断言公开面形状；`McpClient` 只按
 //! `Arc<dyn McpTransport>` 持有传输，不认识这个具体类型。
 //!

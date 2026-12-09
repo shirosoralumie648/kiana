@@ -11,8 +11,8 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use kiana_tui::keys::{
-    Key, decode_kitty_printable, decode_printable_key, matches_key, parse_key,
-    set_kitty_protocol_active,
+    Key, decode_kitty_printable, decode_printable_key, is_key_release, is_key_repeat, matches_key,
+    parse_key, set_kitty_protocol_active,
 };
 
 fn global_guard() -> MutexGuard<'static, ()> {
@@ -20,6 +20,45 @@ fn global_guard() -> MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+}
+
+#[test]
+fn kitty_associated_text_is_distinct_from_the_key_and_event_fields() {
+    let _guard = global_guard();
+    let repeat = "\x1b[97;1:2;20320:22909:128512u";
+    assert!(matches_key(repeat, "a"));
+    assert_eq!(parse_key(repeat).as_deref(), Some("a"));
+    assert_eq!(decode_kitty_printable(repeat).as_deref(), Some("你好😀"));
+    assert!(is_key_repeat(repeat));
+    assert!(!is_key_release(repeat));
+    assert!(is_key_release("\x1b[97;1:3;20320u"));
+    assert!(!is_key_release("\x1b[97;1;20320:3u"));
+    assert_eq!(
+        decode_kitty_printable("\x1b[0;;20320u").as_deref(),
+        Some("你")
+    );
+    assert_eq!(decode_kitty_printable("\x1b[97;1;20320:133u"), None);
+    assert_eq!(decode_kitty_printable("\x1b[97;1;20320:1114112u"), None);
+    assert_eq!(decode_kitty_printable("\x1b[97;1;20320;22909u"), None);
+}
+
+#[test]
+fn zero_and_overflowing_modifiers_do_not_match_or_decode() {
+    let _guard = global_guard();
+    for (input, key) in [
+        ("\x1b[97;0u", "a"),
+        ("\x1b[97;0;20320u", "a"),
+        ("\x1b[27;0;97~", "a"),
+        ("\x1b[1;0A", "up"),
+        ("\x1b[2;0~", "insert"),
+        ("\x1b[1;0H", "home"),
+        ("\x1b[97;2147483648u", "a"),
+        ("\x1b[27;4294967296;97~", "a"),
+    ] {
+        assert_eq!(parse_key(input), None, "{input:?}");
+        assert_eq!(decode_printable_key(input), None, "{input:?}");
+        assert!(!matches_key(input, key), "{input:?}");
+    }
 }
 
 /// 设置 kitty 状态并在 drop 时复位为 `false`：进程级全局状态必须逐用例清理，

@@ -39,11 +39,11 @@ use std::rc::{Rc, Weak};
 use kiana_config::settings::layers::ConfigLayerSource;
 use kiana_config::settings::permissions as permissions_settings;
 use kiana_config::settings::{SettingsManager, SettingsScope, SettingsValueError};
-use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::AgentSession;
 use serde_json::{Map, Value};
 
-use crate::components::permissions_dialog::{
+use crate::cockpit::permissions::{
     ModePersistenceScope, PanelNotice, PermissionRuleScope, PermissionRuleScopeChoice,
     PermissionSettingsLayer, PermissionSnapshot, PermissionSnapshotInput, PermissionsCallbacks,
     PermissionsDialog, PermissionsDialogOptions, WorkspaceWrite, collect_settings_layers,
@@ -51,14 +51,14 @@ use crate::components::permissions_dialog::{
 };
 
 use super::super::{InteractiveMode, InteractiveModeInner};
-use super::{SelectorCreation, SelectorFocus};
+use super::{SelectorCreation, SelectorFocus, misc::mode_cycle_hotkeys};
 
 /// 对话框的共享槽位：回调在组件构造前创建，通过它在写操作后回填快照。
 type DialogSlot = Rc<RefCell<Option<Rc<RefCell<PermissionsDialog>>>>>;
 
 impl InteractiveMode {
     /// 打开 `/permissions` 面板。
-    pub(crate) fn show_permissions_selector(&mut self) {
+    pub(crate) fn show_cockpit_permissions(&mut self) {
         let session = self.session();
         let settings = self.settings_manager();
         let cwd = PathBuf::from(session.session_manager().get_cwd());
@@ -182,14 +182,14 @@ impl InteractiveMode {
                 on_close: Box::new(move || done.finish()),
             };
 
-            let dialog = Rc::new(RefCell::new(PermissionsDialog::new(
-                PermissionsDialogOptions {
-                    snapshot,
-                    cwd,
-                    project_trusted,
-                    callbacks,
-                },
-            )));
+            let panel = PermissionsDialog::new(PermissionsDialogOptions {
+                snapshot,
+                cwd,
+                project_trusted,
+                callbacks,
+            })
+            .with_mode_shortcuts(mode_cycle_hotkeys());
+            let dialog = Rc::new(RefCell::new(panel));
             *slot.borrow_mut() = Some(Rc::clone(&dialog));
             SelectorCreation {
                 component: kiana_tui::layout_node::shared(Rc::clone(&dialog)),
@@ -372,7 +372,7 @@ fn delete_rule_from_scopes(
     session: &AgentSession,
     settings: &SettingsManager,
     cwd: &Path,
-    entry: &crate::components::permissions_dialog::PermissionRuleEntry,
+    entry: &crate::cockpit::permissions::PermissionRuleEntry,
 ) -> Result<(), String> {
     if !entry.removable {
         return Err(
@@ -596,14 +596,8 @@ async fn persist_workspace_edit(
     edit: &WorkspaceEdit,
 ) -> Result<(), String> {
     let update = |permissions: &mut Value| {
-        let changed = edit_workspace_permissions(permissions, edit)?;
-        session.validate_workspace_directory_edit(
-            edit.source,
-            &edit.root,
-            permissions,
-            edit.add,
-        )?;
-        Ok::<_, String>(changed)
+        edit_workspace_permissions(permissions, edit)?;
+        session.validate_workspace_directory_edit(edit.source, &edit.root, permissions, edit.add)
     };
     let permissions = match edit.source {
         ConfigLayerSource::Local => {
@@ -650,7 +644,7 @@ fn edit_workspace_permissions(permissions: &mut Value, edit: &WorkspaceEdit) -> 
     let matches_root = |text: &str| {
         !text.is_empty()
             && workspace_path_matches(
-                &kiana_permissions::resolve_permission_path(&edit.cwd, text),
+                &kiana_policy::resolve_permission_path(&edit.cwd, text),
                 &edit.root,
             )
     };

@@ -1,8 +1,11 @@
+//! Binds proposed recovery actions to facts for approval and later execution.
+
 use serde::{Deserialize, Serialize};
 
 use super::checkpoint::sha256_hex;
 use super::{EvidenceLocator, RecoveryMode, ResumeDrift, json_string};
 
+/// Operation that can be proposed for explicit recovery approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryProposalAction {
@@ -17,6 +20,7 @@ pub enum RecoveryProposalAction {
     Escalate,
 }
 
+/// Lifecycle state of a pending or resolved recovery proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalState {
@@ -28,6 +32,7 @@ pub enum ProposalState {
     Expired,
 }
 
+/// Current Work and evidence identity that a proposal decision must match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalBinding {
     pub work_uid: String,
@@ -38,6 +43,7 @@ pub struct ProposalBinding {
     pub plan_hash: String,
 }
 
+/// Reason a recovered operation needs an explicit decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "reason")]
 pub enum ProposalReason {
@@ -51,6 +57,7 @@ pub enum ProposalReason {
     DeadLetter,
 }
 
+/// Time-bounded proposed action tied to the evidence available when it was created.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryProposal {
     pub proposal_id: String,
@@ -99,6 +106,7 @@ impl RecoveryProposal {
         }
     }
 
+    /// Updates proposal state against current bindings and expiration time.
     pub fn refresh(&mut self, current: &ProposalBinding, now_ms: u64) -> ProposalState {
         if self.state == ProposalState::Pending {
             if self.binding != *current {
@@ -136,11 +144,13 @@ impl RecoveryProposal {
         (before != self.state).then_some(self.state)
     }
 
+    /// Serializes this recovery proposal for storage or reporting.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }
 }
 
+/// Decision recorded about a proposed recovery operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalDecision {
@@ -149,6 +159,7 @@ pub enum ProposalDecision {
     Escalate,
 }
 
+/// Identity of the principal that made a recovery decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decider {
@@ -158,6 +169,7 @@ pub enum Decider {
     System,
 }
 
+/// Decision and binding recorded for a recovery proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryDecision {
     pub proposal_id: String,
@@ -166,6 +178,7 @@ pub struct RecoveryDecision {
     pub decided_by: Decider,
 }
 
+/// Explicit resolution selected when automatic recovery encounters conflicting evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReconciliationResolution {

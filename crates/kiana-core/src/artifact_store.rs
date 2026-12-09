@@ -24,7 +24,7 @@
 //! # 与其它模块的关系
 //!
 //! - [`crate::output_budget`] 在工具输出超阈值时调用 [`ArtifactStore::save`]；
-//! - kiana-compaction 的 pruning/recovery 用 handle 生成
+//! - kiana-session-core::compaction 的 pruning/recovery 用 handle 生成
 //!   `[Old tool result content cleared; artifact: <path>]` 并做预算裁剪；
 //! - kiana-tools 的 read/grep 等工具可直接读取 `read_range` 回读完整内容。
 //!
@@ -35,10 +35,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use regex::Regex;
 use thiserror::Error;
+
+mod gc;
+mod storage_paths;
+
+pub use gc::{ArtifactGcPolicy, ArtifactGcReport};
+use storage_paths::{
+    STORE_MARKER, base_lock, canonical_base, ensure_within, open_artifact, path_metadata,
+    session_directory,
+};
 
 /// artifact 句柄的 URI 前缀。
 pub const ARTIFACT_SCHEME: &str = "artifact://";
@@ -93,28 +102,28 @@ impl ArtifactHandle {
 
 /// 会话级 artifact 存储。
 ///
-/// 内部只用 `&self`，可被 `Arc` 共享；id 分配用原子计数器，首次使用时扫描目录
-/// 恢复序号，避免 resume 覆盖旧文件。
+/// 内部只用 `&self`，可被 `Arc` 共享。编号在文件锁下分配并记录在会话目录中；
+/// 旧目录首次分配时扫描现有文件恢复序号。
 #[derive(Debug)]
 pub struct ArtifactStore {
+    base_dir: PathBuf,
     root: PathBuf,
     session_id: String,
     next_id: AtomicU64,
-    /// 是否已扫描过目录（0 = 未扫描，1 = 已扫描）。
-    scanned: AtomicU64,
-    lock: std::sync::Mutex<()>,
+    permissions_set: AtomicBool,
 }
 
 impl ArtifactStore {
     /// 创建会话存储。目录在第一次写入时创建。
     pub fn new(base_dir: impl Into<PathBuf>, session_id: &str) -> Result<Self, ArtifactError> {
         validate_component(session_id, "session id")?;
+        let base_dir = base_dir.into();
         Ok(Self {
-            root: base_dir.into().join(session_id),
+            root: base_dir.join(session_id),
+            base_dir,
             session_id: session_id.to_string(),
             next_id: AtomicU64::new(1),
-            scanned: AtomicU64::new(0),
-            lock: std::sync::Mutex::new(()),
+            permissions_set: AtomicBool::new(false),
         })
     }
 
@@ -128,43 +137,68 @@ impl ArtifactStore {
         &self.root
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn ensure_dir(&self) -> Result<(), ArtifactError> {
-        if self.scanned.load(Ordering::SeqCst) == 0 {
-            let _guard = self.lock();
-            if self.scanned.load(Ordering::SeqCst) == 0 {
-                fs::create_dir_all(&self.root).map_err(io_error)?;
-                set_dir_mode(&self.root)?;
-                let mut max_id = 0u64;
-                for entry in fs::read_dir(&self.root).map_err(io_error)? {
-                    let entry = entry.map_err(io_error)?;
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str() else {
-                        continue;
-                    };
-                    if let Some(id) = name
-                        .split('.')
-                        .next()
-                        .and_then(|part| part.parse::<u64>().ok())
-                        && id > max_id
-                    {
-                        max_id = id;
-                    }
-                }
-                self.next_id.store(max_id + 1, Ordering::SeqCst);
-                self.scanned.store(1, Ordering::SeqCst);
+    fn ensure_dir(&self, base: &Path) -> Result<PathBuf, ArtifactError> {
+        let candidate = base.join(&self.session_id);
+        let root = match session_directory(base, &candidate)? {
+            Some(root) => root,
+            None => {
+                create_private_dir(&candidate)?;
+                let root = ensure_within(base, &candidate)?;
+                let marker = ensure_within(&root, &root.join(STORE_MARKER))?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(marker)
+                    .map_err(io_error)?;
+                root
             }
+        };
+        if !self.permissions_set.load(Ordering::SeqCst) {
+            set_dir_mode(&root)?;
+            self.permissions_set.store(true, Ordering::SeqCst);
         }
-        Ok(())
+        Ok(root)
     }
 
-    fn allocate_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::SeqCst)
+    fn existing_root(&self) -> Result<Option<PathBuf>, ArtifactError> {
+        let Some(base) = canonical_base(&self.base_dir)? else {
+            return Ok(None);
+        };
+        session_directory(&base, &base.join(&self.session_id))
+    }
+
+    // Called with the base lock held. Reserving before publication allows gaps if a write fails.
+    fn reserve_id(&self, root: &Path, requested: Option<u64>) -> Result<u64, ArtifactError> {
+        let marker = ensure_within(root, &root.join(STORE_MARKER))?;
+        let mut bytes = Vec::new();
+        if path_metadata(&marker)?.is_some() {
+            open_artifact(&marker)?
+                .take(21)
+                .read_to_end(&mut bytes)
+                .map_err(io_error)?;
+        }
+        let recorded = if bytes.len() == 20 {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+        } else {
+            None
+        };
+        let next = match recorded {
+            Some(next) => next,
+            None => scan_next_id(root)?,
+        }
+        .max(self.next_id.load(Ordering::SeqCst));
+        let id = requested.unwrap_or(next);
+        if requested.is_none() && id == u64::MAX {
+            return Err(ArtifactError::Io("artifact id space exhausted".to_string()));
+        }
+        let next = next.max(id.saturating_add(1));
+        if recorded != Some(next) {
+            write_private_file_atomically(&marker, format!("{next:020}").as_bytes())?;
+        }
+        self.next_id.store(next, Ordering::SeqCst);
+        Ok(id)
     }
 
     /// 保存内容并返回 handle。
@@ -172,19 +206,17 @@ impl ArtifactStore {
     /// 内容先经过 [`redact_secrets`]；文件名由 `<id>.<sanitized tool>.<ext>` 组成。
     /// 写入使用 `create_new`，绝不覆盖已有文件。
     pub fn save(&self, tool_name: &str, content: &str) -> Result<ArtifactHandle, ArtifactError> {
-        self.ensure_dir()?;
-        let _guard = self.lock();
         let (safe_content, redacted) = redact_secrets(content);
+        let (base, _guard) = base_lock(&self.base_dir, true)?.expect("created artifact base");
+        let root = self.ensure_dir(&base)?;
         let tool = sanitize_tool_name(tool_name);
-        let id = self.allocate_id();
+        let id = self.reserve_id(&root, None)?;
         let file_name = format!("{id:08}.{tool}.{ARTIFACT_EXTENSION}");
-        let path = self.root.join(&file_name);
-        // 防御性检查：即使 sanitize 出错也不允许逃出 root。
-        ensure_within(&self.root, &path)?;
+        let path = ensure_within(&root, &root.join(&file_name))?;
         write_private_file(&path, safe_content.as_bytes())?;
         Ok(ArtifactHandle {
             id: id.to_string(),
-            path,
+            path: self.root.join(file_name),
             bytes: safe_content.len() as u64,
             redacted,
         })
@@ -200,31 +232,19 @@ impl ArtifactStore {
         content: &str,
     ) -> Result<ArtifactHandle, ArtifactError> {
         validate_component(id, "artifact id")?;
-        self.ensure_dir()?;
-        let _guard = self.lock();
         let (safe_content, redacted) = redact_secrets(content);
+        let (base, _guard) = base_lock(&self.base_dir, true)?.expect("created artifact base");
+        let root = self.ensure_dir(&base)?;
         let tool = sanitize_tool_name(tool_name);
         let file_name = format!("{id}.{tool}.{ARTIFACT_EXTENSION}");
-        let path = self.root.join(&file_name);
-        ensure_within(&self.root, &path)?;
-        write_private_file(&path, safe_content.as_bytes())?;
+        let path = ensure_within(&root, &root.join(&file_name))?;
         if let Ok(numeric) = id.parse::<u64>() {
-            let mut current = self.next_id.load(Ordering::SeqCst);
-            while numeric >= current {
-                match self.next_id.compare_exchange(
-                    current,
-                    numeric + 1,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => current = observed,
-                }
-            }
+            self.reserve_id(&root, Some(numeric))?;
         }
+        write_private_file(&path, safe_content.as_bytes())?;
         Ok(ArtifactHandle {
             id: id.to_string(),
-            path,
+            path: self.root.join(file_name),
             bytes: safe_content.len() as u64,
             redacted,
         })
@@ -232,37 +252,41 @@ impl ArtifactStore {
 
     /// 解析 id 对应的磁盘路径；拒绝路径穿越与不存在的文件。
     pub fn path_for_id(&self, id: &str) -> Result<PathBuf, ArtifactError> {
+        let path = self.checked_path_for_id(id)?;
+        Ok(self
+            .root
+            .join(path.file_name().expect("artifact has a file name")))
+    }
+
+    fn checked_path_for_id(&self, id: &str) -> Result<PathBuf, ArtifactError> {
         validate_component(id, "artifact id")?;
-        let path = self.root.join(format!("{id}.{ARTIFACT_EXTENSION}"));
+        let Some(root) = self.existing_root()? else {
+            return Err(ArtifactError::NotFound(id.to_string()));
+        };
+        let path = ensure_within(&root, &root.join(format!("{id}.{ARTIFACT_EXTENSION}")))?;
         // 文件名可能带 tool 段；先按精确名查找，再扫描前缀。
-        if path.is_file() {
-            ensure_within(&self.root, &path)?;
+        if path_metadata(&path)?.is_some_and(|metadata| metadata.is_file()) {
             return Ok(path);
         }
-        if self.root.is_dir() {
-            let numeric = id.parse::<u64>().ok();
-            for entry in fs::read_dir(&self.root).map_err(io_error)? {
-                let entry = entry.map_err(io_error)?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                let matches = match name.split_once('.') {
-                    Some((prefix, rest)) => {
-                        rest.ends_with(&format!(".{ARTIFACT_EXTENSION}"))
-                            && match (numeric, prefix.parse::<u64>().ok()) {
-                                (Some(expected), Some(actual)) => expected == actual,
-                                _ => prefix == id,
-                            }
-                    }
-                    None => false,
-                };
-                if matches {
-                    let candidate = entry.path();
-                    ensure_within(&self.root, &candidate)?;
-                    if candidate.is_file() {
-                        return Ok(candidate);
-                    }
+        let numeric = id.parse::<u64>().ok();
+        for entry in fs::read_dir(&root).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            let Some((prefix, rest)) = name.to_str().and_then(|name| name.split_once('.')) else {
+                continue;
+            };
+            let matches = match (numeric, prefix.parse::<u64>().ok()) {
+                (Some(expected), Some(actual)) => expected == actual,
+                _ => prefix == id,
+            };
+            if matches
+                && rest
+                    .strip_suffix(ARTIFACT_EXTENSION)
+                    .is_some_and(|rest| rest.ends_with('.'))
+            {
+                let candidate = ensure_within(&root, &entry.path())?;
+                if path_metadata(&candidate)?.is_some_and(|metadata| metadata.is_file()) {
+                    return Ok(candidate);
                 }
             }
         }
@@ -272,11 +296,13 @@ impl ArtifactStore {
     /// 解析 `artifact://<id>` 或裸 id。
     pub fn resolve(&self, handle: &str) -> Result<ArtifactHandle, ArtifactError> {
         let id = handle.strip_prefix(ARTIFACT_SCHEME).unwrap_or(handle);
-        let path = self.path_for_id(id)?;
-        let bytes = fs::metadata(&path).map_err(io_error)?.len();
+        let path = self.checked_path_for_id(id)?;
+        let bytes = open_artifact(&path)?.metadata().map_err(io_error)?.len();
         Ok(ArtifactHandle {
             id: id.to_string(),
-            path,
+            path: self
+                .root
+                .join(path.file_name().expect("artifact has a file name")),
             bytes,
             redacted: false,
         })
@@ -284,8 +310,12 @@ impl ArtifactStore {
 
     /// 读取完整内容（严格 UTF-8）。
     pub fn read(&self, id: &str) -> Result<String, ArtifactError> {
-        let path = self.path_for_id(id)?;
-        fs::read_to_string(&path).map_err(io_error)
+        let path = self.checked_path_for_id(id)?;
+        let mut content = String::new();
+        open_artifact(&path)?
+            .read_to_string(&mut content)
+            .map_err(io_error)?;
+        Ok(content)
     }
 
     /// 按字节区间读取；`offset + length` 超出末尾时截断到末尾。
@@ -298,8 +328,8 @@ impl ArtifactStore {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, ArtifactError> {
-        let path = self.path_for_id(id)?;
-        let mut file = fs::File::open(&path).map_err(io_error)?;
+        let path = self.checked_path_for_id(id)?;
+        let mut file = open_artifact(&path)?;
         let size = file.metadata().map_err(io_error)?.len();
         let start = offset.min(size);
         let end = offset.saturating_add(length).min(size);
@@ -321,16 +351,18 @@ impl ArtifactStore {
 
     /// 列出所有 artifact 文件名（排序后）。
     pub fn list(&self) -> Result<Vec<String>, ArtifactError> {
-        if !self.root.is_dir() {
+        let Some(root) = self.existing_root()? else {
             return Ok(Vec::new());
-        }
+        };
         let mut names = Vec::new();
-        for entry in fs::read_dir(&self.root).map_err(io_error)? {
+        for entry in fs::read_dir(root).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
-            if !entry.path().is_file() {
+            if !entry.file_type().map_err(io_error)?.is_file() {
                 continue;
             }
-            if let Some(name) = entry.file_name().to_str() {
+            if let Some(name) = entry.file_name().to_str()
+                && name != STORE_MARKER
+            {
                 names.push(name.to_string());
             }
         }
@@ -340,7 +372,11 @@ impl ArtifactStore {
 
     /// 删除一个 artifact（清理失败返回 IO 错误）。
     pub fn remove(&self, id: &str) -> Result<(), ArtifactError> {
-        let path = self.path_for_id(id)?;
+        validate_component(id, "artifact id")?;
+        let Some((_base, _guard)) = base_lock(&self.base_dir, false)? else {
+            return Err(ArtifactError::NotFound(id.to_string()));
+        };
+        let path = self.checked_path_for_id(id)?;
         fs::remove_file(path).map_err(io_error)
     }
 }
@@ -361,7 +397,11 @@ fn validate_component(value: &str, label: &str) -> Result<(), ArtifactError> {
         || value.contains('/')
         || value.contains('\\')
         || value.contains('\0')
-        || Path::new(value).is_absolute()
+        || (cfg!(windows) && (value.contains(':') || value.ends_with(['.', ' '])))
+        || !matches!(
+            Path::new(value).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
     {
         return Err(ArtifactError::PathTraversal(format!(
             "{label} contains path traversal: {value:?}"
@@ -391,44 +431,27 @@ fn sanitize_tool_name(tool_name: &str) -> String {
     }
 }
 
-/// 确认 `candidate` 位于 `root` 之内（词法检查，不要求文件存在）。
-fn ensure_within(root: &Path, candidate: &Path) -> Result<(), ArtifactError> {
-    let normalized_root = normalize_lexically(root);
-    let normalized_candidate = normalize_lexically(candidate);
-    if normalized_candidate.starts_with(&normalized_root) {
-        Ok(())
-    } else {
-        Err(ArtifactError::PathTraversal(format!(
-            "{} escapes {}",
-            candidate.display(),
-            root.display()
-        )))
+fn create_private_dir(path: &Path) -> Result<(), ArtifactError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-}
-
-/// 词法归一化：折叠 `.` 与 `..`，不访问文件系统。
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut parts: Vec<std::ffi::OsString> = Vec::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                parts.pop();
-            }
-            other => parts.push(other.as_os_str().to_owned()),
-        }
-    }
-    let mut result = PathBuf::new();
-    for part in parts {
-        result.push(part);
-    }
-    result
+    builder.recursive(false).create(path).map_err(io_error)
 }
 
 #[cfg(unix)]
 fn set_dir_mode(path: &Path) -> Result<(), ArtifactError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io_error)
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(io_error)?;
+    directory
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(io_error)
 }
 
 #[cfg(not(unix))]
@@ -436,46 +459,64 @@ fn set_dir_mode(_path: &Path) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// 写入私有文件：临时文件 + 校验 + 原子 rename。
+fn scan_next_id(root: &Path) -> Result<u64, ArtifactError> {
+    let mut max_id = 0u64;
+    for entry in fs::read_dir(root).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        if let Some(id) = name
+            .to_str()
+            .and_then(|name| name.split('.').next())
+            .and_then(|prefix| prefix.parse::<u64>().ok())
+        {
+            max_id = max_id.max(id);
+        }
+    }
+    Ok(max_id.saturating_add(1))
+}
+
+/// 写入私有 artifact 文件，保留已经发布的同名文件。
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ArtifactError> {
+    if path_metadata(path)?.is_some() {
+        return Err(io_error(io::ErrorKind::AlreadyExists.into()));
+    }
+    write_private_file_atomically(path, bytes)
+}
+
+fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ArtifactError> {
     let parent = path
         .parent()
         .ok_or_else(|| ArtifactError::Io("artifact path has no parent".to_string()))?;
-    let temp_name = format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    );
+    let temp_name = format!(".tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4());
     let temp_path = parent.join(temp_name);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path).map_err(io_error)?;
     let result = (|| -> Result<(), ArtifactError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp_path).map_err(io_error)?;
         file.write_all(bytes).map_err(io_error)?;
         file.flush().map_err(io_error)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)).map_err(io_error)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(io_error)?;
         }
-        let written = fs::metadata(&temp_path).map_err(io_error)?.len();
+        let written = file.metadata().map_err(io_error)?.len();
         if written != bytes.len() as u64 {
             return Err(ArtifactError::Io(format!(
                 "artifact write incomplete: wrote {written} of {} bytes",
                 bytes.len()
             )));
         }
-        fs::rename(&temp_path, path).map_err(io_error)?;
         Ok(())
     })();
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp_path, path).map_err(io_error));
     if result.is_err() {
         let _ = fs::remove_file(&temp_path);
     }
@@ -542,6 +583,10 @@ pub fn redact_secrets(content: &str) -> (String, bool) {
     }
     (result, changed)
 }
+
+#[cfg(test)]
+#[path = "artifact_store/tests.rs"]
+mod retention_tests;
 
 #[cfg(test)]
 mod tests {

@@ -6,28 +6,31 @@
 //! 再写盘；写盘失败时内存已经变了。第 6 周要求“摘要失败时历史逐字节不变”，
 //! 同时提交边界也不能留下半替换历史。本模块提供：
 //!
-//! - [`HistorySnapshot`]：提交前的字节级历史快照（每条一行 JSON）；
-//! - [`append_compaction_transactional`]：先校验历史未被并发修改，再追加压缩条目；
+//! - [`HistorySnapshot`](crate::compaction_support::HistorySnapshot)：提交前的字节级历史快照（每条一行 JSON）；
+//! - [`append_compaction_transactional`](crate::compaction_support::append_compaction_transactional)：先校验历史未被并发修改，再追加压缩条目；
 //!   追加失败时回滚内存状态并返回原始错误。
 //!
 //! # 边界
 //!
-//! 磁盘上已经写出的半行无法安全回滚（进程崩溃/IO 错误）。本模块承诺的是**内存状态
-//! 与提交前一致**；落盘失败后调用方应停止继续写入该会话并报告错误。正常路径下
-//! `append_entry` 的整行一次 `write_all`，只有底层 IO 部分失败才可能留下残行。
+//! 单条追加落盘失败时恢复内存。多步回滚在已写条目仍独占文件末尾时原子替换文件；
+//! 已被其他写入引用的历史和底层 I/O 产生的残行不能安全撤回。
 //!
 //! TS 没有对应实现：TS 的 `_persist` 在 throw 后同样残留内存状态；本模块是 Rust 侧
 //! 为 all-or-nothing 要求新增的提交边界。
 
 use kiana_ai::types::JsonValue;
 
-use crate::session_manager::{LeafPointer, SessionEntry, SessionManager, SessionManagerError};
+use crate::session_manager::{
+    AppendTransactionMarker, LeafPointer, SessionEntry, SessionManager, SessionManagerError,
+};
 
 /// 提交前的历史快照。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistorySnapshot {
     entries: Vec<SessionEntry>,
     bytes: Vec<u8>,
+    session_id: String,
+    leaf: LeafPointer,
 }
 
 impl HistorySnapshot {
@@ -35,7 +38,12 @@ impl HistorySnapshot {
     pub fn capture(manager: &SessionManager) -> Self {
         let entries = manager.get_entries();
         let bytes = serialize_entries(&entries);
-        Self { entries, bytes }
+        Self {
+            entries,
+            bytes,
+            session_id: manager.get_session_id().to_owned(),
+            leaf: manager.active_leaf().clone(),
+        }
     }
 
     /// 快照字节（每条一行 JSON，顺序与 `get_entries` 一致）。
@@ -48,9 +56,11 @@ impl HistorySnapshot {
         &self.entries
     }
 
-    /// 当前历史是否与快照逐字节一致。
+    /// 当前会话、分支位置和历史字节是否与快照一致。
     pub fn matches(&self, manager: &SessionManager) -> bool {
-        serialize_entries(&manager.get_entries()) == self.bytes
+        self.session_id == manager.get_session_id()
+            && &self.leaf == manager.active_leaf()
+            && serialize_entries(&manager.get_entries()) == self.bytes
     }
 }
 
@@ -92,7 +102,7 @@ pub enum CompactionCommitError {
 ///
 /// 成功路径不需要 `commit()`：事务只是回滚能力的持有者，drop 即结束。
 pub struct CommitTransaction {
-    marker: (usize, LeafPointer),
+    marker: AppendTransactionMarker,
     appended_ids: Vec<String>,
 }
 
@@ -110,12 +120,9 @@ impl CommitTransaction {
         self.appended_ids.push(id.to_string());
     }
 
-    /// 回滚本事务内的所有 append（按逆序移除 id，再截断条目）。
+    /// 尝试回滚文件末尾属于本事务的连续追加。
     pub fn rollback(self, manager: &mut SessionManager) {
-        for id in self.appended_ids.iter().rev() {
-            manager.remove_appended_entry(id);
-        }
-        manager.rollback_append_transaction(self.marker, None);
+        let _ = manager.rollback_append_transaction(self.marker, &self.appended_ids);
     }
 }
 
@@ -134,29 +141,19 @@ pub fn append_compaction_transactional(
     from_hook: Option<bool>,
     usage: Option<kiana_ai::types::Usage>,
 ) -> Result<String, CompactionCommitError> {
-    if !snapshot.matches(manager) {
-        return Err(CompactionCommitError::ConcurrentModification);
-    }
-    let marker = manager.append_transaction_marker();
-    match manager.append_compaction(
-        summary,
-        first_kept_entry_id,
-        tokens_before,
-        details,
-        from_hook,
-        usage,
-    ) {
-        Ok(id) => Ok(id),
-        Err(error) => {
-            let appended_id = if manager.entry_count() > marker.0 {
-                manager.appended_entry_id(marker.0)
-            } else {
-                None
-            };
-            manager.rollback_append_transaction(marker, appended_id.as_deref());
-            Err(CompactionCommitError::Manager(error))
+    manager.with_refreshed_writer(|manager| {
+        if !snapshot.matches(manager) {
+            return Err(CompactionCommitError::ConcurrentModification);
         }
-    }
+        Ok(manager.append_compaction_to_history(
+            summary,
+            first_kept_entry_id,
+            tokens_before,
+            details,
+            from_hook,
+            usage,
+        )?)
+    })
 }
 
 /// 在历史未被修改的前提下追加 Work-scoped checkpoint custom entry。
@@ -169,29 +166,17 @@ pub fn append_work_checkpoint_transactional(
     custom_type: &str,
     data: JsonValue,
 ) -> Result<String, CompactionCommitError> {
-    if !snapshot.matches(manager) {
-        return Err(CompactionCommitError::ConcurrentModification);
-    }
-    let marker = manager.append_transaction_marker();
-    match manager.append_custom_entry(custom_type, Some(data)) {
-        Ok(id) => Ok(id),
-        Err(error) => {
-            let appended_id = if manager.entry_count() > marker.0 {
-                manager.appended_entry_id(marker.0)
-            } else {
-                None
-            };
-            manager.rollback_append_transaction(marker, appended_id.as_deref());
-            Err(CompactionCommitError::Manager(error))
+    manager.with_refreshed_writer(|manager| {
+        if !snapshot.matches(manager) {
+            return Err(CompactionCommitError::ConcurrentModification);
         }
-    }
+        Ok(manager.append_custom_to_history(custom_type, Some(data))?)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_manager::SessionManager;
-
     fn manager() -> SessionManager {
         SessionManager::in_memory("/tmp/work", None, None).expect("in-memory manager")
     }
@@ -289,7 +274,7 @@ mod tests {
     fn rollback_helper_restores_entries_and_leaf() {
         let mut manager = manager();
         let marker = manager.append_transaction_marker();
-        let marker_len = marker.0;
+        let marker_len = manager.get_entries().len();
         let id = manager
             .append_message(kiana_agent_core::types::AgentMessage::Standard(
                 kiana_ai::types::Message::User(kiana_ai::types::UserMessage {
@@ -300,9 +285,11 @@ mod tests {
             ))
             .unwrap();
         assert!(manager.get_entry(&id).is_some());
-        manager.rollback_append_transaction(marker, Some(&id));
+        manager
+            .rollback_append_transaction(marker, std::slice::from_ref(&id))
+            .unwrap();
         assert!(manager.get_entry(&id).is_none());
-        assert_eq!(manager.entry_count(), marker_len);
+        assert_eq!(manager.get_entries().len(), marker_len);
     }
 
     #[test]

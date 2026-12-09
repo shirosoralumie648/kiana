@@ -27,11 +27,8 @@
 //! 覆盖组后还有字符的情况。
 //!
 //! # 调用关系
-//! 生产代码里的调用方是 `components::session_selector` 的 `filter_sessions`：它先按
-//! [`NameFilter`] 预筛会话，再调用 [`filter_and_sort_session_refs`]，最后用裸指针把返回
-//! 的引用映射回原索引。`SortMode::Threaded` + 空查询的树形展示由调用方用
-//! `build_session_tree` 完成，不经过本模块。集成测试 `tests/session_selector_search.rs`
-//! 则直接调用公开封装 [`filter_and_sort_sessions`]。
+//! 会话浏览器用 [`filter_and_sort_sessions`] 按名称和查询筛选会话，再将结果映射到列表。
+//! `SortMode::Threaded` 在空查询时由浏览器按会话的父子关系排序。
 //!
 //! 公开面里 [`SortMode`]、[`NameFilter`]、[`ParsedSearchQuery`]、[`MatchResult`] 与
 //! [`parse_search_query`]、[`match_session`]、[`has_session_name`]
@@ -55,9 +52,7 @@
 //! cwd 两个短字段）。一个 token 只在**单个字段**内匹配，跨字段拼接不算命中。
 //!
 //! # 修改影响
-//! 返回的是 `&SessionInfo` 引用，调用方依赖它们指向输入切片中的元素来反查索引
-//! （`session_selector` 用 `*const SessionInfo` 建映射）；改成返回克隆会让指针反查
-//! 全部落到兜底索引 0。
+//! 返回的 `&SessionInfo` 引用借用输入切片，避免复制可能较大的会话搜索文本。
 
 use kiana_session_core::SessionInfo;
 use kiana_tui::fuzzy::fuzzy_match;
@@ -920,8 +915,8 @@ fn translate_js_regex(pattern: &str) -> Result<String, String> {
 pub enum SortMode {
     /// 无搜索时按父子关系展示为树；带搜索时等同 [`SortMode::Relevance`]。
     ///
-    /// 树本身不在这里构建：调用方（`session_selector::filter_sessions`）在空查询时走
-    /// `build_session_tree`；本模块只把带非空查询的 `Threaded` 当作 `Relevance` 排序。
+    /// 树本身不在这里构建：调用方（会话浏览器）在空查询时走
+    /// 会话分支排序；本模块只把带非空查询的 `Threaded` 当作 `Relevance` 排序。
     Threaded,
     /// 只过滤、保持输入顺序。
     Recent,
@@ -1069,7 +1064,7 @@ impl MatchContext {
 ///
 /// `None`、`Some("")`、以及只含 JS 空白的名字都返回 `false`。判定使用本文件导入的
 /// `is_js_whitespace`（JS `trim()` 的字符集），而不是 Rust 的 `char::is_whitespace`。
-/// [`NameFilter::Named`] 与调用方 `session_selector` 的预筛都以此为准。
+/// [`NameFilter::Named`] 与会话浏览器的预筛都以此为准。
 pub fn has_session_name(session: &SessionInfo) -> bool {
     session
         .name

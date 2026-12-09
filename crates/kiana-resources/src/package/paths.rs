@@ -1,63 +1,45 @@
-//! 安装根目录 / `get_temporary_dir` / `resolve_managed_path` / gitignore，
-//! 以及 `core/package-manager.ts` 用到的 `node:path` 词法工具。
+//! Node-compatible path operations and scoped package directories.
 //!
-//! TS 从 `node:path` 取 `basename` / `dirname` / `join` / `relative` / `resolve` / `sep`。
-//! 本模块按 `kiana-durable::env::path::posix` 的同一套算法移植（`ARCHITECTURE.md` §8 第 23 条
-//! 指定的唯一实现位置在 `kiana-durable`；`kiana-resources` 不能反向依赖它，因此这里保留一份等价
-//! 实现，行为以 Node 的 `lib/path.js` 为准）。
-//!
-//! 与 Node 一致：所有判定只看 `'/'`/`'.'` 两个 ASCII 字符，切片落在分隔符或字符串两端，
-//! 因此 UTF-8 字节实现与 UTF-16 等价。（Windows 上 `'\\'` 也算分隔符，见 `is_path_separator`；
-//! 是否按 Windows 语义处理由 `cfg!(windows)` 在编译期决定。）
-//!
-//! # 为什么需要这个文件
-//!
-//! TS 侧所有安装路径都由 `node:path` 的字符串语义决定（`resolve` / `join` / `relative` 等），
-//! 而 `std::path` 不会按词法折叠 `..`、也会把尾随分隔符吃掉；直接改用 `PathBuf` 会改变安装
-//! 目录布局、相对路径输出与去重结果。因此这里按 Node `lib/path.js` 的算法实现一份字符串版
-//! 工具。`ARCHITECTURE.md` §8 第 23 条把这类实现的唯一位置定在 `kiana-durable`，但依赖方向
-//! 禁止 `kiana-resources` 反向依赖它，所以保留这份等价实现；两处没有自动同步机制，修改其中
-//! 一侧时需要人工对照另一侧。
-//!
-//! # 文件结构（三组职责）
-//!
-//! 1. **`node:path` 词法工具**：`normalize_string` / `path_resolve` / `normalize` / `join` /
-//!    `relative` / `dirname` / `basename` / `to_posix_path` / `js_string_cmp`。除
-//!    `path_resolve` 与 `relative` 会读取进程当前目录外，其余是纯字符串运算，不访问文件系统。
-//! 2. **目录与错误辅助**：`read_dir_sorted`（顺序稳定的 readdir）、`path_exists`、
-//!    `create_dir_all_with_mode`、`format_fs_error`、`get_extension_temp_folder`。
-//! 3. **安装路径布局与安全边界**：`impl DefaultPackageManager` 中“作用域 → 安装根 → 托管
-//!    路径”的方法，以及 `resolve_managed_path` 的越界拒绝与 `ensure_npm_project` /
-//!    `ensure_git_ignore` 的目录初始化。
-//!
-//! # 调用关系
-//!
-//! 同目录的 `discover` 用 `read_dir_sorted` 固定遍历顺序、用 `relative` + `to_posix_path`
-//! 生成 POSIX 相对路径；`patterns` 用 `js_string_cmp` 复刻 JS 的字符串排序、用 `basename` /
-//! `dirname` 做模式匹配；`npm` 用 `basename` / `dirname` / `join` 拼装子进程参数与安装
-//! 路径，`git` 用 `join` / `dirname` 拼装 marker 路径（marker 文件名另经 `basename` 取
-//! 目标目录名），并用 `format_fs_error` 生成用户可见错误；`resolve`、`settings_io` 与 `mod.rs`
-//! 通过本文件的安装路径方法与 trust 断言决定实际读写位置。
-//!
-//! # 重要约束与失败模式
-//!
-//! - 路径统一用 `String` 表示，分隔符由 `sep` 给出。所有切片端点都落在分隔符或字符串末尾，
-//!   因此多字节 UTF-8 字符不会被截断。
-//! - `resolve_managed_path` 是安装路径的越界防线：词法归一化后要求结果等于根或以
-//!   `根 + 分隔符` 开头。它不解析符号链接，根内指向根外的链接不会被发现。
-//! - 本文件里以安装根为基准的 `project` 作用域方法（`get_base_dir_for_scope`、
-//!   `get_npm_install_root`、`get_git_install_root`、`get_managed_npm_install_path` 等）
-//!   都先经过 `assert_project_trusted_for_scope`；`temporary` 分支不会触发 trust 检查。
-//! - `format_fs_error` 的文本会作为 `PackageInstallFailure.message` 展示给用户，改文案等于
-//!   改变外部可见输出。
-//! - 词法函数本身不返回错误；会失败的是文件系统相关函数（返回 `None` 或
-//!   [`PackageManagerError`]），错误文本与 TS 的 `error.message` 对齐。
+//! The platform-specific path helpers preserve drive, UNC and separator behavior. Package
+//! operations use the scoped install roots and reject managed paths that leave their root.
 
 use std::sync::Mutex;
 
 use super::parse::NpmSource;
 use super::types::SourceScope;
 use super::{PackageManagerError, err};
+
+/// Check existing path components without requiring the package to be installed yet.
+fn check_managed_path_ancestors(root: &str, path: &str) -> Result<(), PackageManagerError> {
+    let root = std::path::Path::new(root);
+    let Some(canonical_root) = canonicalize_managed_ancestor(root)? else {
+        return Ok(());
+    };
+    for ancestor in std::path::Path::new(path)
+        .ancestors()
+        .take_while(|path| *path != root)
+    {
+        if let Some(canonical) = canonicalize_managed_ancestor(ancestor)?
+            && (canonical == canonical_root || !canonical.starts_with(&canonical_root))
+        {
+            return Err(err(format!(
+                "Refusing to use path outside package install root: {}",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_managed_ancestor(
+    path: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, PackageManagerError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize().map(Some).map_err(super::exec::io_error),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(super::exec::io_error(error)),
+    }
+}
 
 /// `path.sep`（平台分隔符；测试与实现都按 Node 的 posix/win32 语义分别处理）。
 ///
@@ -1315,39 +1297,25 @@ impl super::DefaultPackageManager {
         Ok(Some(join(&[&self.agent_dir, "git"])))
     }
 
-    /// `getManagedNpmInstallPath(source, scope)`。
-    ///
-    /// 布局为 `<npm 根>/node_modules/<包名>`。`scope` 决定 npm 根：`temporary` 用
-    /// `get_temporary_dir("npm")`，`project` 先过 trust 检查再用 `<cwd>/.kiana/npm`，其余
-    /// 用 `<agent_dir>/npm`。只做词法拼接，不创建目录，也不检查包是否真的安装。
+    /// Return the managed package's install path within the npm root for its scope.
     pub(crate) fn get_managed_npm_install_path(
         &self,
         source: &NpmSource,
         scope: SourceScope,
     ) -> Result<String, PackageManagerError> {
-        if scope == SourceScope::Temporary {
-            return Ok(join(&[
-                &self.get_temporary_dir("npm", None, None)?,
-                "node_modules",
-                &source.name,
-            ]));
-        }
-        if scope == SourceScope::Project {
-            self.assert_project_trusted_for_scope(scope)?;
-            return Ok(join(&[
-                &self.cwd,
-                kiana_core::config::CONFIG_DIR_NAME,
-                "npm",
-                "node_modules",
-                &source.name,
-            ]));
-        }
-        Ok(join(&[
-            &self.agent_dir,
-            "npm",
-            "node_modules",
-            &source.name,
-        ]))
+        self.get_managed_npm_path_by_name(&source.name, scope)
+    }
+
+    pub(crate) fn get_managed_npm_path_by_name(
+        &self,
+        name: &str,
+        scope: SourceScope,
+    ) -> Result<String, PackageManagerError> {
+        super::parse::validate_npm_package_name(name)?;
+        let root = self.get_npm_install_root(scope, scope == SourceScope::Temporary)?;
+        let path = self.resolve_managed_path(&root, &["node_modules", name])?;
+        check_managed_path_ancestors(&root, &path)?;
+        Ok(path)
     }
 
     /// `getNpmInstallPath(source, scope)`：user 作用域下 managed 路径不存在时回退到遗留全局安装。
@@ -1434,21 +1402,7 @@ impl super::DefaultPackageManager {
         self.resolve_managed_path(&root, &[hash, suffix.unwrap_or("")])
     }
 
-    /// `resolveManagedPath(root, ...parts)`：拒绝逃出安装根的路径。
-    ///
-    /// # 检查流程
-    ///
-    /// 1. `root` 先经 [`path_resolve`] 归一化；所有 `parts` 拼在根后面再整体归一化一次。
-    /// 2. 结果必须等于根，或以 `根 + 分隔符` 开头；否则返回
-    ///    `Refusing to use path outside package install root: <resolved>`。
-    ///
-    /// # 边界
-    ///
-    /// - `parts` 为空时返回归一化后的根。
-    /// - 这是**词法**检查：`path_resolve` 不访问文件系统、不解析符号链接；根内的符号链接
-    ///   指向根外不会被发现，需要真实路径约束时调用方要另行 canonicalize。
-    /// - 前缀比较带分隔符，避免 `/root-other` 被误判为 `/root` 的子路径。
-    /// - 检查只看归一化后的字符串，不要求路径存在，也不创建目录。
+    /// Lexically normalize the path and reject any result outside the install root.
     pub(crate) fn resolve_managed_path(
         &self,
         root: &str,
@@ -1721,7 +1675,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let manager = test_manager(dir.path());
         let source = super::super::parse::parse_source("npm:left-pad");
-        let super::super::parse::ParsedSource::Npm(npm) = source else {
+        let Ok(super::super::parse::ParsedSource::Npm(npm)) = source else {
             panic!("npm source");
         };
         let install_path = manager

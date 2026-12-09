@@ -20,8 +20,8 @@
 //!   面板里（`m` 键）。[`ApprovalModeIndicator::hint`] 提供 `m to change` 供独立展示
 //!   （如权限面板标题）使用，页脚段（[`ApprovalModeIndicator::segment`]）不含提示，
 //!   以保证 `mode = None` 时页脚输出逐字节不变；
-//! - 渲染不新增页脚行：Kiana 的 footer 是冻结契约（golden 测试逐字节锁定），[`segment`]
-//!   只返回 `" • <mode>"` 供 footer 追加在第二行右侧。
+//! - Kiana 的 footer 由 golden 测试逐字节锁定。渲染时，[`ApprovalModeIndicator::segment`]
+//!   只返回 `" • <mode>"` 供 footer 追加在第二行右侧，保持页脚行数不变。
 //!
 //! # 颜色映射
 //!
@@ -46,8 +46,8 @@
 //! TS 源：`packages/cli/src/ui/components/AutoAcceptIndicator.tsx`（qwen-code）与
 //! `packages/cli/src/ui/components/ApprovalModeIndicator.tsx`（gemini-cli）。
 
-use kiana_permissions::PermissionMode;
-use kiana_theme::{THEME, ThemeColor};
+use kiana_policy::PermissionMode;
+use kiana_tui::theme::{THEME, ThemeColor};
 
 /// 一个模式的展示属性（文本、颜色、是否加粗）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

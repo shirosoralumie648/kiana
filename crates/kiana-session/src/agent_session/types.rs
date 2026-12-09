@@ -719,7 +719,7 @@ impl SessionPlanState {
             steps: self
                 .steps
                 .iter()
-                .map(|step| kiana_compaction::recovery::PlanRecoveryStep {
+                .map(|step| PlanRecoveryStep {
                     step: step.step.clone(),
                     status: step.status.as_str().to_string(),
                 })
@@ -783,7 +783,7 @@ pub struct AgentSessionConfig {
     /// 显式记忆写入审批策略。
     pub memory_writes: Option<MemoryWritePolicy>,
     /// 模型回答语言（`zh` / `en` / …），独立于 UI locale。缺省时依次查找 settings
-    /// 的 `output_language`、`ui.outputLanguage`、`ui.output_language` 和环境默认值。
+    /// 的 `output_language`、`ui.outputLanguage`、`ui.output_language` 和环境默认值，最后使用 `auto`。
     pub output_language: Option<String>,
     /// 第 11 周后半的连续性接线（执行所有权 / checkpoint / ledger / 验收 / 后台任务）。
     /// `None` 时回退到 `KIANA_CONTINUITY` 环境变量（默认关闭）。

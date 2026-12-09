@@ -10,8 +10,11 @@ Commands:
   kiana update [source|self|kiana]   Update kiana, extensions, or model catalogs
   kiana list                      List installed extensions from settings
   kiana packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
+  kiana config <subcommand>       Inspect or edit settings (get|set|unset|explain|validate|schema|backups|rollback)
   kiana config [-l]               Deprecated alias for packages
-  kiana doctor                    Run read-only environment diagnostics
+  kiana doctor                    Run environment diagnostics (--env, --json, --strict, --bundle)
+  kiana connect [options]         Validate or open an outbound Worker Mesh relay connection
+  kiana sync <command>            Inspect config and memory sync boundaries (status|plan|check-isolation)
   kiana work                      Inspect, check, or audit durable work
   kiana worktree                  Manage project worktrees
   kiana auth <command>            Print credentials or check provider readiness
@@ -20,7 +23,7 @@ Commands:
   kiana sessions <command>        List, diagnose, repair, or purge sessions
   kiana stats                     Show session activity and usage statistics
   kiana protocol migrate          Migrate or roll back host event logs
-  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol/work/worktree
+  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/connect/sync/auth/mcp/memory/sessions/stats/protocol/work/worktree
 
 Options:
   --provider <name>              Provider to search for --model (requires --model)
@@ -28,9 +31,10 @@ Options:
   --fallback-model <provider/model>
                                  Override fallbackModels for this run (repeatable, in priority order)
   --api-key <key>                API key (defaults to env vars)
+  --api-key-stdin                Read the API key from stdin
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
-  --mode <mode>                  Output mode: text (default), json, or rpc
+  --mode <mode>                  Mode: text (default), json, rpc, or acp (Agent Client Protocol)
   --print, -p                    Non-interactive mode: process prompt and exit
   --output-format <format>       Set headless output to text (default), json, or stream-json
   --input-format <format>        Set headless input to text (default) or stream-json
@@ -52,11 +56,14 @@ Options:
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
   --worktree[=<name>]            Start in a managed Git worktree
+  --remote <ssh-location>        Run workspace tools via ssh://user@host[:port][/path] or user@host:/path
+  --remote-cwd <dir>             Override the working directory on the remote host
   --session <path|id>            Use specific session file or partial UUID
   --session-id <id>              Use exact project session ID, creating it if missing
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
+  --ephemeral                    Keep credentials and session state in memory only (no disk persistence)
   --memory                       Enable memory for this session
   --no-memory                    Disable memory for this session
   --settings <file-or-json>      Load settings from a file, inline JSON, or stdin (-)
@@ -102,10 +109,11 @@ Options:
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
-  --tui-mode <mode>              TUI mode: fullscreen (default) or regular
+  --tui-mode <mode>              TUI mode: regular (default) or fullscreen
   --serve                        Run the daemon event service (SSE/WebSocket/REST) and exit on SIGINT
   --serve-addr <host:port>       Daemon listen address (default 127.0.0.1:0)
   --serve-token <token>          Override the auto-generated daemon bearer token
+  --serve-control                Enable paired desktop host control
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run
   --offline                      Disable startup network operations (same as KIANA_OFFLINE=1)
@@ -213,7 +221,6 @@ Environment Variables:
   MISTRAL_API_KEY                  - Mistral API key
   MINIMAX_API_KEY                  - MiniMax API key
   MOONSHOT_API_KEY                 - Moonshot AI API key
-  OPENCODE_API_KEY                 - OpenCode Zen/OpenCode Go API key
   KIMI_API_KEY                     - Kimi For Coding API key
   META_API_KEY                     - Meta Model API key
   CLOUDFLARE_API_KEY               - Cloudflare API token (Workers AI and AI Gateway)
@@ -244,7 +251,7 @@ Environment Variables:
   KIANA_PLANNING                      - Disable planning (0) or default to approval (1)
   KIANA_PLANNING_MODE                 - Plan mode override (CLI flags take precedence)
   KIANA_PLANS_DIR                     - Plan directory override (CLI flags take precedence)
-  KIANA_TELEMETRY                     - Override install telemetry when set to 1/true/yes or 0/false/no
+  KIANA_TELEMETRY                     - Override install telemetry (1/true/yes/on enables, other values disable)
   KIANA_SHARE_VIEWER_URL              - Base URL for /share viewer links (default: KIANA_API_BASE_URL + /session/)
 
 Built-in Tool Names:

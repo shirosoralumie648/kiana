@@ -265,22 +265,19 @@ impl IdeRuntime {
         self.active.try_read().ok()?.clone()
     }
 
-    pub(super) fn try_install(
-        &self,
-        connection: Option<IdeConnection>,
-    ) -> Result<(), Option<IdeConnection>> {
+    pub(super) fn try_install(&self, connection: &mut Option<IdeConnection>) -> bool {
         let Ok(mut lifecycle) = self.lifecycle.try_lock() else {
-            return Err(connection);
+            return false;
         };
         let Ok(mut active) = self.active.try_write() else {
-            return Err(connection);
+            return false;
         };
         *lifecycle = None;
-        let previous = std::mem::replace(&mut *active, connection);
+        let previous = std::mem::replace(&mut *active, connection.take());
         let current = active.clone();
         drop(active);
         Self::close_replaced(previous, current.as_ref());
-        Ok(())
+        true
     }
 
     pub(super) async fn install(&self, connection: Option<IdeConnection>) {

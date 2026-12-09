@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use kiana_theme::theme_tokens::ThemeColor;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -50,7 +50,7 @@ impl PanelOpening {
         });
         let color = |token, width| {
             let line = "─".repeat(width);
-            kiana_theme::THEME.fg(token, &line).unwrap_or(line)
+            kiana_tui::theme::THEME.fg(token, &line).unwrap_or(line)
         };
         let mut rule = String::new();
         if accent_width > 0 {
@@ -78,7 +78,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn opening_settles_after_two_repaints_and_preserves_width() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         tokio::task::LocalSet::new()
             .run_until(async {
                 let paints = Rc::new(Cell::new(0));

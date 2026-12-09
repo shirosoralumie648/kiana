@@ -8,8 +8,8 @@
 //!
 //! [`ExtensionUiContext`] 是 `Send + Sync`（`ARCHITECTURE.md` §5.2 冻结）。它的异步方法返回
 //! 非 `Send` 的 [`LocalBoxFuture`]：实现跑在 TUI 单线程上，返回值里可能含
-//! `!Send` 的 [`Component`]。传入的每个回调都带 `+ Send + Sync`，
-//! 因为实现（`kiana-interactive`/`kiana-rpc-print`）存储在 `Send + Sync` 的 trait 对象里。
+//! `!Send` 的 `Component`。传入的每个回调都带 `+ Send + Sync`，
+//! 因为实现（`kiana-interactive`/`kiana-server`）存储在 `Send + Sync` 的 trait 对象里。
 //!
 //! # 这个文件负责什么
 //!
@@ -18,7 +18,7 @@
 //! [`ReadonlyFooterDataProvider`] 两个 trait。这里没有 UI 行为实现、I/O 或运行时状态；
 //! 仅有 `WidgetPlacement::as_str` 与四个固定调试输出的手写 `Debug` 实现。真正行为在
 //! `kiana-extensions`（no-op UI、`UiPromptContext` 包装与 JS 桥）、`kiana-interactive`（TUI）、
-//! `kiana-rpc-print`（RPC）与 `kiana-tools`（无 UI 占位实现）中。
+//! `kiana-server`（RPC）与 `kiana-tools`（无 UI 占位实现）中。
 //!
 //! # 文件结构
 //!
@@ -48,30 +48,39 @@
 //!   `None`/`false` 表达失败。
 //! - 异步方法返回 `LocalBoxFuture`（非 `Send`），必须在单线程 `LocalSet` 上 poll；
 //!   不要把它交给 `tokio::spawn`（编译期即要求 `Send`）。
-//! - [`ExtensionUiContext::theme`] 返回借用 `&Theme` 而不是 `Arc<Theme>`：实现必须保证该
+//! - `ExtensionUiContext::theme` 返回借用 `&Theme` 而不是 `Arc<Theme>`：实现必须保证该
 //!   引用在借用期内有效。三个生产实现都把用到的 `Arc` 存入进程级历史表。
 //! - [`ReadonlyFooterDataProvider::get_extension_statuses`] 返回当前扩展状态的独立快照，
 //!   JS 的只读状态表在每次读取时取得新快照。
-//! - 这些类型被 `kiana-tools`/`kiana-extensions`/`kiana-interactive`/`kiana-rpc-print`/
+//! - 这些类型被 `kiana-tools`/`kiana-extensions`/`kiana-interactive`/`kiana-server`/
 //!   `kiana-session` 等直接依赖，而本 crate 是扩展公开 API 的唯一权威定义位置（crate 根
 //!   文档）；改动签名会同时波及 Rust 实现与 JS 桥。
 
+#[cfg(feature = "tui")]
 use std::any::Any;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+#[cfg(feature = "tui")]
 use kiana_config::keybindings::KeybindingsManager;
 use kiana_core::event_bus::Unsubscribe;
-use kiana_theme::theme::Theme;
+#[cfg(feature = "tui")]
 use kiana_tui::autocomplete::AutocompleteProvider;
+#[cfg(feature = "tui")]
 use kiana_tui::components::editor::EditorTheme;
+#[cfg(feature = "tui")]
 use kiana_tui::editor_component::EditorComponent;
-use kiana_tui::tui::{Component, OverlayHandle, OverlayOptions, Tui};
+#[cfg(feature = "tui")]
+use kiana_tui::theme::theme::Theme;
+#[cfg(feature = "tui")]
+use kiana_tui::tui::{Component, OverlayHandle, OverlayOptions};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::LocalBoxFuture;
 pub use kiana_config::settings::PlanApprovalChoice;
+
+mod permission_card;
 
 /// 扩展 UI 对话框的选项。
 ///
@@ -145,7 +154,7 @@ pub const ASK_USER_DECLINED: &str = "User declined to answer questions";
 
 /// per-tool 审批卡的作用域（第 12 周）。
 ///
-/// 与 `kiana-permissions::ApprovalScope` 一一对应，但本 crate 不依赖权限层：会话层
+/// 与 `kiana-policy::ApprovalScope` 一一对应，但本 crate 不依赖权限层：会话层
 /// 负责把选择映射回 `ApprovalDecision` 并写回规则。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionScopeKind {
@@ -202,7 +211,7 @@ impl PermissionCardRequest {
         if target.is_none() && !self.args.is_null() {
             // 未知/自定义工具：展示脱敏后的参数摘要（截断，避免把整个文件内容塞进标题）。
             let summary = redacted_display_args(&self.args);
-            let summary = serde_json::to_string(&summary).unwrap_or_default();
+            let summary = kiana_json::js_object::stringify(&summary);
             if !summary.is_empty() && summary != "null" {
                 title.push_str("\nArguments: ");
                 title.push_str(&truncate_display(&summary, 300));
@@ -382,6 +391,7 @@ pub struct WorkingIndicatorOptions {
 /// 工厂接收当前（内建）provider 并返回包装后的 provider。`build_autocomplete_provider`
 /// 每次构建 provider 时按注册顺序调用每个 wrapper；工厂以 `Arc<dyn Fn>` 保存
 /// （`autocomplete_provider_wrappers`），可从共享引用重复调用。
+#[cfg(feature = "tui")]
 pub type AutocompleteProviderFactory =
     Arc<dyn Fn(Box<dyn AutocompleteProvider>) -> Box<dyn AutocompleteProvider> + Send + Sync>;
 
@@ -389,8 +399,13 @@ pub type AutocompleteProviderFactory =
 ///
 /// TS: `types.ts#EditorFactory`
 /// （`(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent`）。
+#[cfg(feature = "tui")]
 pub type EditorFactory = Arc<
-    dyn Fn(Arc<dyn Tui>, &EditorTheme, Arc<KeybindingsManager>) -> Box<dyn EditorComponent>
+    dyn Fn(
+            Arc<kiana_tui::tui::ExtensionTui>,
+            &EditorTheme,
+            Arc<KeybindingsManager>,
+        ) -> Box<dyn EditorComponent>
         + Send
         + Sync,
 >;
@@ -410,6 +425,7 @@ pub enum NotifyKind {
 /// 一个可用主题的名字与路径。
 ///
 /// TS: `types.ts#ExtensionUIContext.getAllThemes` 的 `{ name: string; path: string | undefined }`。
+#[cfg(feature = "tui")]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThemeInfo {
     /// 主题名。
@@ -422,6 +438,7 @@ pub struct ThemeInfo {
 ///
 /// TS: `{ success: boolean; error?: string }`。无 UI 时的默认结果：
 /// `{ success: false, error: "UI not available" }`（逐字；no-op 行为本身在 `kiana-extensions`）。
+#[cfg(feature = "tui")]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThemeResult {
     /// 是否成功切换。
@@ -433,6 +450,7 @@ pub struct ThemeResult {
 /// [`ExtensionUiContext::set_theme`] 的输入：主题名或主题实例。
 ///
 /// TS: `string | Theme`。
+#[cfg(feature = "tui")]
 #[allow(clippy::large_enum_variant)]
 pub enum ThemeOrName {
     /// 按名字切换。
@@ -443,6 +461,7 @@ pub enum ThemeOrName {
 
 // 手写 Debug：输出形态被 tests/ui_contract.rs 的 theme_info_and_theme_or_name_debug 固定
 // （`Name("dark")`、以 `Theme(` 开头），改动会直接破坏该断言。
+#[cfg(feature = "tui")]
 impl std::fmt::Debug for ThemeOrName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -456,7 +475,9 @@ impl std::fmt::Debug for ThemeOrName {
 ///
 /// TS: `types.ts#ExtensionUIContext.setWidget` 第 2 个重载的
 /// `(tui: TUI, theme: Theme) => Component & { dispose?(): void }`。
-pub type WidgetFactory = Arc<dyn Fn(Arc<dyn Tui>, &Theme) -> Box<dyn Component> + Send + Sync>;
+#[cfg(feature = "tui")]
+pub type WidgetFactory =
+    Arc<dyn Fn(Arc<kiana_tui::tui::ExtensionTui>, &Theme) -> Box<dyn Component> + Send + Sync>;
 
 /// widget 的内容。
 ///
@@ -465,6 +486,7 @@ pub enum WidgetContent {
     /// 以文本行渲染。
     Lines(Vec<String>),
     /// 以组件工厂渲染。
+    #[cfg(feature = "tui")]
     Component(WidgetFactory),
 }
 
@@ -473,6 +495,7 @@ impl std::fmt::Debug for WidgetContent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WidgetContent::Lines(lines) => formatter.debug_tuple("Lines").field(lines).finish(),
+            #[cfg(feature = "tui")]
             WidgetContent::Component(_) => formatter.debug_tuple("Component").finish(),
         }
     }
@@ -482,8 +505,13 @@ impl std::fmt::Debug for WidgetContent {
 ///
 /// TS: `types.ts#ExtensionUIContext.setFooter` 的
 /// `(tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose?(): void }`。
+#[cfg(feature = "tui")]
 pub type FooterFactory = Arc<
-    dyn Fn(Arc<dyn Tui>, &Theme, Arc<dyn ReadonlyFooterDataProvider>) -> Box<dyn Component>
+    dyn Fn(
+            Arc<kiana_tui::tui::ExtensionTui>,
+            &Theme,
+            Arc<dyn ReadonlyFooterDataProvider>,
+        ) -> Box<dyn Component>
         + Send
         + Sync,
 >;
@@ -492,16 +520,19 @@ pub type FooterFactory = Arc<
 ///
 /// TS: `types.ts#ExtensionUIContext.setHeader` 的
 /// `(tui: TUI, theme: Theme) => Component & { dispose?(): void }`。
-pub type HeaderFactory = Arc<dyn Fn(Arc<dyn Tui>, &Theme) -> Box<dyn Component> + Send + Sync>;
+#[cfg(feature = "tui")]
+pub type HeaderFactory =
+    Arc<dyn Fn(Arc<kiana_tui::tui::ExtensionTui>, &Theme) -> Box<dyn Component> + Send + Sync>;
 
-/// [`ExtensionUiContext::custom`] 的 `done(result)` 回调。
+/// `ExtensionUiContext::custom` 的 `done(result)` 回调。
 ///
 /// TS 的 `done: (result: T) => void`。`T` 被擦除为 `Box<dyn Any + Send>`，调用方
 /// `downcast`（`ARCHITECTURE.md` §5.2 记录的偏离：trait 方法不能有泛型参数）。
 ///
-/// 调用 `done` 是完成 [`ExtensionUiContext::custom`] 的正常途径；交互式实现按请求 token
+/// 调用 `done` 是完成 `ExtensionUiContext::custom` 的正常途径；交互式实现按请求 token
 /// 取走 responder，重复调用 `done` 不会二次解析。宿主销毁（UI 模式已无法升级）时会以
 /// 默认值（擦除后的 `()`）解析剩余 responder（`resolve_responder_default`）。
+#[cfg(feature = "tui")]
 pub type CustomDoneFn = Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>;
 
 /// 自定义组件工厂。
@@ -511,10 +542,11 @@ pub type CustomDoneFn = Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>;
 /// 返回的 future 是非 `Send` 的 `LocalBoxFuture`（组件是 `!Send`）。
 ///
 /// 正常交互流程由工厂调用 `done` 结束；`done` 承载的值类型由工厂与调用方约定
-/// （见 [`CustomDoneFn`]）。
+/// （见 `CustomDoneFn`）。
+#[cfg(feature = "tui")]
 pub type CustomFactory = Arc<
     dyn Fn(
-            Arc<dyn Tui>,
+            Arc<kiana_tui::tui::ExtensionTui>,
             &Theme,
             Arc<KeybindingsManager>,
             CustomDoneFn,
@@ -523,13 +555,14 @@ pub type CustomFactory = Arc<
         + Sync,
 >;
 
-/// [`ExtensionUiContext::custom`] 的选项。
+/// `ExtensionUiContext::custom` 的选项。
 ///
 /// TS 的内联对象 `{ overlay?: boolean; overlayOptions?: OverlayOptions | (() => OverlayOptions);
 /// onHandle?: (handle: OverlayHandle) => void }`。
 ///
 /// `overlay` 缺省为 `false`（组件占据编辑器槽）；为 `true` 时通过 `Tui::show_overlay` 显示，
 /// 并在创建后调用 `on_handle`（`kiana-interactive` 的 `mount_custom_component`）。
+#[cfg(feature = "tui")]
 pub struct CustomOptions {
     /// 以 overlay 形式显示。
     pub overlay: Option<bool>,
@@ -541,6 +574,7 @@ pub struct CustomOptions {
 
 // 手写 Debug：`on_handle` 是 trait 对象，只能打印是否存在；`overlay` 打印实际布尔值，
 // `overlay_options` 使用占位 Debug 输出。
+#[cfg(feature = "tui")]
 impl std::fmt::Debug for CustomOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -553,6 +587,7 @@ impl std::fmt::Debug for CustomOptions {
 }
 
 /// overlay 选项的静态值或动态函数（TS `OverlayOptions | (() => OverlayOptions)`）。
+#[cfg(feature = "tui")]
 pub enum OverlayOptionsOrFn {
     /// 静态值。
     Static(OverlayOptions),
@@ -561,6 +596,7 @@ pub enum OverlayOptionsOrFn {
 }
 
 // 手写 Debug：Dynamic 是闭包，没有 Debug；只打印占位符，避免展开静态选项。
+#[cfg(feature = "tui")]
 impl std::fmt::Debug for OverlayOptionsOrFn {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -588,7 +624,7 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 /// no-op 单例），工具上下文则以 `&dyn ExtensionUiContext` 暴露（`kiana-tools` 的占位实现），
 /// 因此 trait 不能有未加 `where Self: Sized` 的泛型方法（本 trait 也没有保留任何泛型方法）。
 /// TS 的泛型 `custom<T>` 只能把结果
-/// 擦除成 `Box<dyn Any + Send>`（见 [`CustomDoneFn`]），由调用方 `downcast`；`setWidget`
+/// 擦除成 `Box<dyn Any + Send>`（见 `CustomDoneFn`），由调用方 `downcast`；`setWidget`
 /// 的两个重载折叠成一个 `Option<WidgetContent>` 参数。
 ///
 /// # 实现约束
@@ -598,24 +634,35 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 /// - 回调参数都带 `+ Send + Sync`，但返回值里的 `Box<dyn Component>` 是 `!Send`；
 ///   本仓库的交互式实现只在 TUI 线程调用这些工厂。
 pub trait ExtensionUiContext: Send + Sync {
+    /// 给装饰器提供实际处理问答与审批的内层上下文。委托链须终止于实际处理对话框的实现。
+    fn dialog_delegate(&self) -> Option<&dyn ExtensionUiContext> {
+        None
+    }
+
     /// Ask for plan approval. Cancellation, timeout, and dialog closure resolve to
     /// [`PlanApprovalChoice::KeepPlanning`].
     fn plan_approval(
         &self,
-        _request: PlanApprovalRequest,
-        _opts: Option<ExtensionUIDialogOptions>,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
     ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
-        Box::pin(async { Err(PLAN_APPROVAL_REQUIRES_UI.into()) })
+        match self.dialog_delegate() {
+            Some(delegate) => delegate.plan_approval(request, opts),
+            None => Box::pin(async { Err(PLAN_APPROVAL_REQUIRES_UI.into()) }),
+        }
     }
 
     /// 等待用户依次回答所有问题。取消或超时返回 [`ASK_USER_DECLINED`]。
     /// 默认实现立即返回 [`ASK_USER_REQUIRES_UI`]。
     fn ask_user(
         &self,
-        _request: AskUserRequest,
-        _opts: Option<ExtensionUIDialogOptions>,
+        request: AskUserRequest,
+        opts: Option<ExtensionUIDialogOptions>,
     ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
-        Box::pin(async { Err(ASK_USER_REQUIRES_UI.into()) })
+        match self.dialog_delegate() {
+            Some(delegate) => delegate.ask_user(request, opts),
+            None => Box::pin(async { Err(ASK_USER_REQUIRES_UI.into()) }),
+        }
     }
 
     /// 显示选择器并返回用户选择。
@@ -638,81 +685,26 @@ pub trait ExtensionUiContext: Send + Sync {
         &self,
         request: PermissionCardRequest,
     ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
-        Box::pin(async move {
-            // 标题必须包含工具名与实际命令/路径（`card_title`），否则用户是在盲批。
-            let title = request.card_title();
-            // 默认卡策略为 MCP destructive/open-world 和 `.git`/`.kiana` 安全确认传入
-            // 空作用域列表。memory 工具自建卡片，可显式提供 Session 作用域。
-            let mut options = vec!["Allow once".to_string()];
-            if !request.always_scopes.is_empty() {
-                options.push("Always allow".to_string());
+        match self.dialog_delegate() {
+            Some(delegate) => delegate.permission_card(request),
+            None => permission_card::show(self, request, None),
+        }
+    }
+
+    /// 带取消信号和整个审批流程超时的审批卡。取消或超时均返回拒绝。
+    /// 有信号或超时选项时，默认实现通过选择和输入对话框显示卡片。自定义卡片可覆盖此方法。
+    fn permission_card_with_options(
+        &self,
+        request: PermissionCardRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        match (self.dialog_delegate(), opts) {
+            (Some(delegate), opts) => delegate.permission_card_with_options(request, opts),
+            (None, Some(opts)) if opts.signal.is_some() || opts.timeout.is_some() => {
+                permission_card::show(self, request, Some(opts))
             }
-            options.push("Reject".to_string());
-            let Some(choice) = self.select(&title, &options, None).await else {
-                return Some(PermissionCardChoice::Reject {
-                    reason: Some("Approval was cancelled.".to_string()),
-                });
-            };
-            Some(match choice.as_str() {
-                "Allow once" => PermissionCardChoice::AllowOnce,
-                "Always allow" => {
-                    // 与第 1 周的结构化审批一致：先选作用域，再写回规则。只展示调用方
-                    // 允许的作用域（MCP destructive/空向量时可能只有 Session）。
-                    let mut scopes = Vec::new();
-                    let mut labels = Vec::new();
-                    if request
-                        .always_scopes
-                        .contains(&PermissionScopeKind::Session)
-                    {
-                        scopes.push(PermissionScopeKind::Session);
-                        labels.push("This session".to_string());
-                    }
-                    if request
-                        .always_scopes
-                        .contains(&PermissionScopeKind::Project)
-                    {
-                        scopes.push(PermissionScopeKind::Project);
-                        labels.push("This project".to_string());
-                    }
-                    if request.always_scopes.contains(&PermissionScopeKind::Local) {
-                        scopes.push(PermissionScopeKind::Local);
-                        labels.push("This machine (local)".to_string());
-                    }
-                    if scopes.is_empty() {
-                        return Some(PermissionCardChoice::Reject {
-                            reason: Some("No persistent approval scope is available.".to_string()),
-                        });
-                    }
-                    let Some(label) = self
-                        .select("Remember this permission?", &labels, None)
-                        .await
-                    else {
-                        return Some(PermissionCardChoice::Reject {
-                            reason: Some("Approval was cancelled.".to_string()),
-                        });
-                    };
-                    match labels.iter().position(|candidate| candidate == &label) {
-                        Some(index) => PermissionCardChoice::AllowAlways(scopes[index]),
-                        None => PermissionCardChoice::Reject {
-                            reason: Some("Unknown permission scope.".to_string()),
-                        },
-                    }
-                }
-                "Reject" => {
-                    let reason = self
-                        .input("Reason for rejecting (optional)", None, None)
-                        .await
-                        .and_then(|reason| {
-                            let reason = reason.trim().to_string();
-                            (!reason.is_empty()).then_some(reason)
-                        });
-                    PermissionCardChoice::Reject { reason }
-                }
-                _ => PermissionCardChoice::Reject {
-                    reason: Some("Unknown permission choice.".to_string()),
-                },
-            })
-        })
+            (None, _) => self.permission_card(request),
+        }
     }
 
     /// 显示确认对话框。TS: `confirm(title, message, opts?) => Promise<boolean>`；无 UI 时 `false`。
@@ -771,9 +763,11 @@ pub trait ExtensionUiContext: Send + Sync {
     );
 
     /// 设置自定义 footer；`None` 恢复内建 footer。TS: `setFooter(factory)`。
+    #[cfg(feature = "tui")]
     fn set_footer(&self, factory: Option<FooterFactory>);
 
     /// 设置自定义 header；`None` 恢复内建 header。TS: `setHeader(factory)`。
+    #[cfg(feature = "tui")]
     fn set_header(&self, factory: Option<HeaderFactory>);
 
     /// 设置终端窗口/标签标题。TS: `setTitle(title)`。
@@ -784,6 +778,7 @@ pub trait ExtensionUiContext: Send + Sync {
     /// TS: `custom<T>(factory, options?) => Promise<T>`。`T` 被擦除为
     /// `Box<dyn Any + Send>`（调用方 `downcast`；`T` 必须是 `Any + Send + 'static`）。
     /// 无 UI 时立即以擦除后的 `()` 完成，工厂不会被调用（no-op 与 RPC 实现）。
+    #[cfg(feature = "tui")]
     fn custom(
         &self,
         factory: CustomFactory,
@@ -806,31 +801,38 @@ pub trait ExtensionUiContext: Send + Sync {
     fn editor(&self, title: &str, prefill: Option<&str>) -> LocalBoxFuture<'_, Option<String>>;
 
     /// 在内建 provider 之上叠加额外的自动补全行为。TS: `addAutocompleteProvider(factory)`。
+    #[cfg(feature = "tui")]
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory);
 
     /// 设置自定义编辑器组件工厂；`None` 恢复默认编辑器。TS: `setEditorComponent(factory)`。
+    #[cfg(feature = "tui")]
     fn set_editor_component(&self, factory: Option<EditorFactory>);
 
     /// 当前自定义编辑器工厂；使用默认编辑器时为 `None`。TS: `getEditorComponent()`。
+    #[cfg(feature = "tui")]
     fn get_editor_component(&self) -> Option<EditorFactory>;
 
     /// 当前用于样式化的主题。TS 的只读属性 `theme`。
     ///
     /// 返回借用而不是 `Arc`：实现必须保证引用在 `&self` 借用期内有效。三个生产实现
-    /// （`kiana-extensions` 的 no-op、`kiana-interactive`、`kiana-rpc-print`）都把用到的
+    /// （`kiana-extensions` 的 no-op、`kiana-interactive`、`kiana-server`）都把用到的
     /// `Arc<Theme>` 保存在进程级历史表里，因此主题切换后旧引用也不会悬空。
+    #[cfg(feature = "tui")]
     fn theme(&self) -> &Theme;
 
     /// 所有可用主题的名字与路径。TS: `getAllThemes()`；无 UI 时空数组。
+    #[cfg(feature = "tui")]
     fn get_all_themes(&self) -> Vec<ThemeInfo>;
 
     /// 按名字加载主题（不切换）。TS: `getTheme(name)`；不存在时 `None`。
+    #[cfg(feature = "tui")]
     fn get_theme(&self, name: &str) -> Option<Theme>;
 
     /// 按名字或实例切换主题。
     ///
     /// TS: `setTheme(theme: string | Theme) => { success: boolean; error?: string }`；
     /// 无 UI 时 `{ success: false, error: "UI not available" }`。
+    #[cfg(feature = "tui")]
     fn set_theme(&self, theme: ThemeOrName) -> ThemeResult;
 
     /// 工具输出当前是否展开。TS: `getToolsExpanded()`；无 UI 时 `false`。

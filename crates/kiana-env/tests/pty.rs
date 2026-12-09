@@ -1,5 +1,4 @@
-//! `pty`（docs/protocol.md）：非 unix 一律 `ENOTSUP`；unix 上覆盖 `started` 事件、原始字节、exitCode、
-//! 终端结束后 `EBADF`、缺失 cwd 的文案、前台进程组与输入顺序。
+//! `pty`（docs/protocol.md）：覆盖启动事件、原始字节、退出码、输入与窗口调整。
 //!
 //! 对应 packages/env/test/terminal.test.ts（7 个用例，逐条移植）；另有一条不经过行规程缓冲的
 //! 全速输入顺序回归（`delivers_input_in_arrival_order_at_full_speed`），理由见 `keeps_input_in_order`。
@@ -62,20 +61,59 @@ fn rejects_writes_to_a_terminal_that_does_not_exist() {
     );
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 #[test]
-fn terminals_are_not_supported_on_this_system_yet() {
+fn conpty_jobs_are_independent_and_report_full_exit_codes() {
+    use std::time::Duration;
+
     let dir = TempDir::new("pty-windows");
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
-    assert_error(
-        &daemon.call_error(
-            1,
+    let cmd = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+    let timeout = Duration::from_secs(10);
+    for id in [1, 2] {
+        daemon.request(
+            id,
             "pty",
-            json!({ "cwd": dir.str(), "cols": 80, "rows": 24, "argv": ["cmd"] }),
-        ),
-        "ENOTSUP",
-        "Terminals are not supported on this system yet",
+            json!({
+                "cwd": dir.str(),
+                "cols": 80,
+                "rows": 24,
+                "argv": [cmd, "/d", "/v:on", "/c", "set /p WORD= & echo Kiana-!WORD! & exit /b 259"]
+            }),
+        );
+        let started = daemon.wait_any(id, timeout);
+        if id == 1 && started.kind == common::ERROR && started.json["code"] == "ENOTSUP" {
+            let message = started.json["message"].as_str().expect("PTY diagnostic");
+            assert!(
+                message.contains("Windows ConPTY is unavailable"),
+                "{message}"
+            );
+            assert!(message.contains("remote host supports"), "{message}");
+            assert!(!message.contains("socket"), "{message}");
+            return;
+        }
+        assert_eq!(started.kind, common::EVENT, "{:?}", started.json);
+        assert_eq!(started.json["kind"], "started");
+    }
+    daemon.cancel(1, false);
+    let cancelled = daemon.reply(1);
+    assert_eq!(cancelled.kind, common::ERROR);
+    assert_eq!(cancelled.json["code"], "aborted");
+
+    daemon.call(
+        3,
+        "ptyResize",
+        json!({ "target": 2, "cols": 100, "rows": 30 }),
+    );
+    daemon.call_payload(4, "ptyWrite", json!({ "target": 2 }), b"ConPTY\r");
+    let (events, reply) = daemon.reply_with_events(2);
+    assert_eq!(reply.kind, common::RESULT, "{:?}", reply.json);
+    assert_eq!(reply.json["exitCode"], 259);
+    let output: Vec<u8> = events.into_iter().flat_map(|event| event.payload).collect();
+    assert!(
+        String::from_utf8_lossy(&output).contains("Kiana-ConPTY"),
+        "{output:?}",
     );
 }
 
@@ -308,6 +346,41 @@ mod unix {
     }
 
     #[test]
+    fn delivers_one_large_raw_paste_after_the_terminal_starts_reading() {
+        let dir = TempDir::new("pty-large-paste");
+        let mut daemon = Daemon::start(&[]);
+        daemon.handshake();
+        daemon.request(
+            1,
+            "pty",
+            json!({
+                "cwd": dir.str(),
+                "argv": ["sh", "-c", "stty raw -echo; printf ready; sleep 1; head -c 524288 > pasted"],
+                "cols": 80,
+                "rows": 24,
+            }),
+        );
+        assert_eq!(
+            daemon.wait_event(1, Duration::from_secs(5)).json["kind"],
+            "started"
+        );
+        assert_eq!(
+            daemon.wait_event(1, Duration::from_secs(5)).payload,
+            b"ready"
+        );
+        let pasted: Vec<_> = (0u8..=255).cycle().take(524_288).collect();
+        daemon.call_payload(
+            2,
+            "ptyWrite",
+            json!({ "target": 1, "waitMs": 1000 }),
+            &pasted,
+        );
+        let terminal = run(&mut daemon, 1);
+        assert_eq!(terminal.reply.json["exitCode"], 0);
+        assert_eq!(std::fs::read(dir.join("pasted")).unwrap(), pasted);
+    }
+
+    #[test]
     fn reports_the_job_in_the_foreground_not_the_shell_at_its_prompt() {
         let dir = TempDir::new("pty-foreground");
         let mut daemon = Daemon::start(&[]);
@@ -401,12 +474,40 @@ mod unix {
     }
 
     #[test]
+    fn cancellation_allows_the_terminal_process_to_finish_its_term_trap() {
+        let dir = TempDir::new("pty-graceful");
+        let mut daemon = Daemon::start(&[]);
+        daemon.handshake();
+        daemon.request(
+            1,
+            "pty",
+            json!({
+                "cwd": dir.str(),
+                "argv": ["sh", "-c", "trap 'printf cleaned > cleanup; exit 0' TERM; printf ready; while :; do sleep 0.05; done"],
+                "cols": 80,
+                "rows": 24,
+                "graceMs": 1000,
+            }),
+        );
+        assert_eq!(
+            daemon.wait_event(1, Duration::from_secs(5)).json["kind"],
+            "started"
+        );
+        assert_eq!(
+            daemon.wait_event(1, Duration::from_secs(5)).payload,
+            b"ready"
+        );
+        daemon.cancel(1, false);
+        assert_eq!(daemon.reply(1).json["code"], "aborted");
+        assert_eq!(std::fs::read(dir.join("cleanup")).unwrap(), b"cleaned");
+    }
+
+    #[test]
     fn fails_to_open_in_a_missing_directory() {
         let dir = TempDir::new("pty-missing");
         let missing = dir.join("missing");
         let mut daemon = Daemon::start(&[]);
         daemon.handshake();
-        // Unlike `exec`, the message has no second line.
         assert_error(
             &daemon.call_error(
                 1,
@@ -414,8 +515,28 @@ mod unix {
                 json!({ "cwd": missing, "argv": ["sh"], "cols": 80, "rows": 24 }),
             ),
             "spawn_error",
-            &format!("Working directory does not exist: {missing}"),
+            &format!(
+                "Working directory does not exist: {missing:?}. Check that cwd points to an accessible directory on the remote host."
+            ),
         );
+    }
+
+    #[test]
+    fn names_the_program_and_directory_when_terminal_spawn_fails() {
+        let dir = TempDir::new("pty-spawn-failure");
+        let mut daemon = Daemon::start(&[]);
+        daemon.handshake();
+        let program = dir.join("missing-pty-program");
+        let failure = daemon.call_error(
+            1,
+            "pty",
+            json!({ "cwd": dir.str(), "argv": [program], "cols": 80, "rows": 24 }),
+        );
+        assert_eq!(failure["code"], "spawn_error");
+        let message = failure["message"].as_str().expect("PTY spawn diagnostic");
+        assert!(message.contains(&format!("{program:?}")), "{message}");
+        assert!(message.contains(&format!("{:?}", dir.str())), "{message}");
+        assert!(message.contains("executable path or PATH"), "{message}");
     }
 
     #[test]

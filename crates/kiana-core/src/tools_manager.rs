@@ -10,8 +10,8 @@
 //! - `getReleaseTarget` 只映射 `arm64 → aarch64`、`x64 → x86_64`；其它架构（`arm`/`ia32`）
 //!   返回 `None`，**不回退 x86_64**（earendil-works/kiana#11209）。
 //! - `getLatestVersion` 用 `redirect: "manual"` 读 3xx 的 `Location`：`reqwest` 的重定向策略
-//!   只能在 `Client` 级配置，因此使用 `http_dispatcher` 提供的同代理配置、`Policy::none()`
-//!   ／`Policy::none()` 专用 client；下载走进程级共享 client（跟随重定向）。
+//!   只能在 `Client` 级配置，因此使用 `http_dispatcher` 提供的同代理/TLS 配置、
+//!   `Policy::none()` 专用 client；下载走进程级共享 client（跟随重定向）。
 //! - 解压**调用外部命令**（tar/unzip/tar.exe/PowerShell `Expand-Archive`），命令与参数固定；
 //!   **不引入** tar/zip crate（`spec/ca-tools-compaction-export.md` §2.28.9）。
 //! - `ensureTool` 的 info/warning 文案、离线/Android/unsupported 分支与错误 cause 链逐字。
@@ -24,9 +24,7 @@
 //!   解压/安装失败的 warning 里。
 //! - `Math.random().toString(36).slice(2, 10)` 的临时目录后缀用 uuid v4 字节映射成 8 位
 //!   base36（只要求唯一，名字不会出现在成功路径的输出里）。
-//! - 下载请求本身不设置 `User-Agent`（`fetchWithRetry(url, undefined, …)`），因此带的是
-//!   undici fetch 的默认 `user-agent: undici`（`shared_http_client` 的默认头）；`spec/ca-cli.md`
-//!   §4.6 的表格写成“同上（kiana UA）”，以 TS 源码为准。
+//! - Release lookups and downloads send the native Kiana user agent.
 //! - 响应体读取受与 `fetch_with_retry` 相同的总预算约束：请求上附了剩余预算
 //!   （`RequestBuilder::timeout`），本模块另外用 `timeout_at` 包住整个下载（双保险），
 //!   等价 TS 的共享 `AbortSignal.timeout`；调用方取消（`CancellationToken`）在 body 阶段
@@ -106,8 +104,10 @@ use tokio::io::AsyncWriteExt;
 
 use crate::changelog::get_kiana_user_agent;
 use crate::config::VERSION;
-use crate::http_dispatcher::shared_http_client;
-use crate::management_http::{FetchError, FetchRetryOptions, fetch_with_retry};
+use crate::http_dispatcher::{
+    ResolvedProxy, redirect_manual_http_client_with_proxy, try_shared_http_client_with_proxy,
+};
+use crate::management_http::{FetchError, FetchRetryOptions, fetch_with_retry_with_proxy};
 
 /// `NETWORK_TIMEOUT_MS`（版本查询）。
 ///
@@ -225,21 +225,6 @@ fn get_release_target(platform: &str, architecture: &str) -> Option<String> {
         "win32" => Some(format!("{arch}-pc-windows-msvc.zip")),
         _ => None,
     }
-}
-
-/// `isOfflineModeEnabled()`：`KIANA_OFFLINE` 为 `1`/`true`/`yes`（大小写不敏感，空值 false）。
-///
-/// 不做 trim：`" true "` 不算离线（与 TS 的 `value.toLowerCase()` 比较一致）。用 `var_os`
-/// 读取并对非 UTF-8 值做有损转换，因此非 UTF-8 值不会等于这三个字面量。
-fn is_offline_mode_enabled() -> bool {
-    let Some(value) = std::env::var_os("KIANA_OFFLINE") else {
-        return false;
-    };
-    let value = value.to_string_lossy();
-    if value.is_empty() {
-        return false;
-    }
-    value == "1" || value.to_lowercase() == "true" || value.to_lowercase() == "yes"
 }
 
 /// `commandExists(cmd)` 的注入类型（`spawnSync(cmd, ["--version"])`：能启动即存在）。
@@ -408,12 +393,8 @@ pub fn get_tool_path_with(tool: &str, env: &ToolsManagerEnv) -> Option<String> {
 
 /// `getLatestVersion(repo)`：从 GitHub release 页面的 302 `Location` 解析 tag。
 ///
-/// 请求 `https://github.com/{repo}/releases/latest`，带 `get_kiana_user_agent(VERSION)` 生成的
-/// 详细 UA（以 `kiana/<VERSION>` 开头，完整形如
-/// `kiana/<version> (<platform>; <runtime>; <arch>)`；探测不到宿主运行时则为
-/// `kiana/<version> (browser)`，见 `changelog::get_kiana_user_agent` 与
-/// `tests/kiana_user_agent.rs` 的断言），使用不跟随重定向的专用 client
-/// （[`crate::http_dispatcher`] 的 `redirect_manual_http_client`）。
+/// 请求 `https://github.com/{repo}/releases/latest`，发送原生 Kiana User-Agent，并通过
+/// 禁用自动重定向的客户端读取 `Location`。
 /// 总预算是 `NETWORK_TIMEOUT_MS`（10 秒，重试共享）；`fetch_with_retry` 默认额外重试 2 次，
 /// 传输错误与 408/425/429/500/502/503/504 可重试。超时 → `FetchError::Timeout`，其它传输失败
 /// → `FetchError::Transport`（message 为 `fetch failed`，细节在 cause 链）。
@@ -433,22 +414,22 @@ pub async fn get_latest_version(repo: &str) -> Result<String, FetchError> {
 /// 且后续只使用 pathname，因此测试基地址不会改变解析结果。
 #[doc(hidden)]
 pub async fn get_latest_version_with_base(repo: &str, base: &str) -> Result<String, FetchError> {
+    if crate::config::is_offline_mode_enabled() {
+        return Err(FetchError::transport(
+            crate::config::format_offline_blocked_message("tool release lookup"),
+            None,
+        ));
+    }
     let url = format!("{}/{repo}/releases/latest", base.trim_end_matches('/'));
     let user_agent = get_kiana_user_agent(VERSION);
-    let client = crate::http_dispatcher::redirect_manual_http_client();
-    // `fetch_with_retry` 每次尝试都会重新调用 build：reqwest 的 `RequestBuilder` 是一次性的，
-    // 所以闭包每次产生新 builder（client 用 Arc 克隆，UA 在闭包里 clone）。
-    let request = {
-        let client = client.clone();
-        let url = url.clone();
-        move || client.get(&url).header("User-Agent", user_agent.clone())
-    };
-    let response = fetch_with_retry(
-        request,
+    let (client, proxy) = redirect_manual_http_client_with_proxy()?;
+    let response = fetch_with_retry_with_proxy(
+        || client.get(&url).header("User-Agent", user_agent.as_str()),
         FetchRetryOptions {
             timeout_ms: Some(NETWORK_TIMEOUT_MS),
             ..FetchRetryOptions::default()
         },
+        Some(&proxy),
     )
     .await?;
 
@@ -503,7 +484,10 @@ pub async fn get_latest_version_with_base(repo: &str, base: &str) -> Result<Stri
     // `decodeURIComponent(tag)`：非法百分号序列抛 `URIError: URI malformed`。
     let decoded =
         decode_uri_component(tag).map_err(|_| FetchError::transport("URI malformed", None))?;
-    Ok(decoded.strip_prefix('v').unwrap_or(&decoded).to_string())
+    let version = decoded.strip_prefix('v').unwrap_or(&decoded);
+    semver::Version::parse(version)
+        .map_err(|_| FetchError::transport("Invalid release version", None))?;
+    Ok(version.to_owned())
 }
 
 /// ECMAScript `decodeURIComponent`：解码 `%XX` 序列（含多字节 UTF-8），
@@ -618,37 +602,35 @@ fn body_termination_cause(error: &reqwest::Error) -> Option<String> {
 
 /// `downloadFile(url, dest)`：流式写文件；`timeoutMs` 覆盖整个下载（含 body）。
 ///
-/// 走进程级共享 client（跟随重定向），请求不带自定义头，因此带的是 undici 默认头
-/// （见模块文档的已知差异）。两层超时都映射为 `FetchError::Timeout`，其 `Display` 是
+/// 走进程级共享 client（跟随重定向），请求使用原生 Kiana User-Agent。两层超时都映射为
+/// `FetchError::Timeout`，其 `Display` 是
 /// `The operation was aborted due to timeout`，与 TS 的 `AbortError` 文案一致。
 ///
 /// 目标文件在确认响应成功后才创建（已存在则截断）；body 中途失败或 future 被丢弃时会留下
 /// 部分文件——`download_tool` 的清理只覆盖解压阶段，不覆盖下载失败。
 async fn download_file(url: &str, dest: &Path) -> Result<(), DownloadError> {
-    let client = shared_http_client();
-    // 与版本查询相同：build 每次尝试都会被重新调用，闭包按值捕获 client/url 的克隆。
-    let request = {
-        let client = client.clone();
-        let url = url.to_string();
-        move || client.get(&url)
-    };
+    let (client, proxy) =
+        try_shared_http_client_with_proxy().map_err(|error| DownloadError::Fetch(error.into()))?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(DOWNLOAD_TIMEOUT_MS);
-    match tokio::time::timeout_at(deadline, download_file_inner(request, url, dest)).await {
+    match tokio::time::timeout_at(deadline, download_file_inner(&client, &proxy, url, dest)).await {
         Ok(result) => result,
         Err(_) => Err(DownloadError::Fetch(FetchError::Timeout)),
     }
 }
 
-async fn download_file_inner<F>(request: F, url: &str, dest: &Path) -> Result<(), DownloadError>
-where
-    F: Fn() -> reqwest::RequestBuilder,
-{
-    let mut response = fetch_with_retry(
-        request,
+async fn download_file_inner(
+    client: &reqwest::Client,
+    proxy: &ResolvedProxy,
+    url: &str,
+    dest: &Path,
+) -> Result<(), DownloadError> {
+    let mut response = fetch_with_retry_with_proxy(
+        || client.get(url),
         FetchRetryOptions {
             timeout_ms: Some(DOWNLOAD_TIMEOUT_MS),
             ..FetchRetryOptions::default()
         },
+        Some(proxy),
     )
     .await
     .map_err(DownloadError::Fetch)?;
@@ -666,16 +648,26 @@ where
         return Err(DownloadError::Message("No response body".to_string()));
     }
 
+    use sha2::{Digest, Sha256};
+    let checksum = response
+        .headers()
+        .get("x-checksum-sha256")
+        .map(|header| header.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| DownloadError::Message("Invalid SHA-256 checksum".into()))?;
+    let mut hasher = Sha256::new();
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|error| DownloadError::Message(error.to_string()))?;
     // 逐块转发，避免把整个归档读进内存；写入失败与读取失败都直接结束本次下载。
     loop {
         match response.chunk().await {
-            Ok(Some(chunk)) => file
-                .write_all(&chunk)
-                .await
-                .map_err(|error| DownloadError::Message(error.to_string()))?,
+            Ok(Some(chunk)) => {
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|error| DownloadError::Message(error.to_string()))?;
+            }
             Ok(None) => break,
             // TS 的 `AbortSignal.timeout` 覆盖 body；`reqwest` 的请求级总超时会在同一
             // deadline 中止 body 读取（`is_timeout()`），对应 `AbortError`
@@ -688,10 +680,66 @@ where
             Err(error) => return Err(DownloadError::Terminated(body_termination_cause(&error))),
         }
     }
+    let checksum = match checksum {
+        Some(value) => Some(value),
+        None => release_checksum(client, proxy, url).await?,
+    };
+    if let Some(expected) = checksum
+        && !expected.eq_ignore_ascii_case(&hex::encode(hasher.finalize()))
+    {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(DownloadError::Message("SHA-256 checksum mismatch".into()));
+    }
     // flush 等待所有已排队的写完成，把错误在返回成功前暴露出来。
     file.flush()
         .await
         .map_err(|error| DownloadError::Message(error.to_string()))
+}
+
+/// Official release archives may publish a sibling SHA-256 file.
+async fn release_checksum(
+    client: &reqwest::Client,
+    proxy: &ResolvedProxy,
+    url: &str,
+) -> Result<Option<String>, DownloadError> {
+    for suffix in [".sha256", ".sha256sum"] {
+        let mut response = fetch_with_retry_with_proxy(
+            || client.get(format!("{url}{suffix}")),
+            FetchRetryOptions {
+                max_retries: Some(0),
+                timeout_ms: Some(DOWNLOAD_TIMEOUT_MS),
+                ..FetchRetryOptions::default()
+            },
+            Some(proxy),
+        )
+        .await
+        .map_err(DownloadError::Fetch)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        response
+            .error_for_status_ref()
+            .map_err(|error| DownloadError::Message(error.to_string()))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| DownloadError::Message(e.to_string()))?
+        {
+            if bytes.len() + chunk.len() > 4096 {
+                return Err(DownloadError::Message("Oversized checksum file".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let digest = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.split_whitespace().next())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| DownloadError::Message("Invalid SHA-256 checksum file".into()))?;
+        return Ok(Some(digest.to_owned()));
+    }
+    Ok(None)
 }
 
 /// `formatSpawnFailure(result)`：`stderr.trim()` → `stdout.trim()` →
@@ -1006,17 +1054,17 @@ async fn download_tool(tool: &str, env: &ToolsManagerEnv) -> Result<String, Down
         version,
         asset_name
     );
-    let archive_path = tools_dir.join(&asset_name);
+    let extract_dir = tools_dir.join(extract_temp_dir_name(config.binary_name));
+    std::fs::create_dir(&extract_dir).map_err(|error| DownloadError::Message(error.to_string()))?;
+    let archive_path = extract_dir.join(&asset_name);
     let binary_extension = if platform == "win32" { ".exe" } else { "" };
     let binary_file_name = format!("{}{binary_extension}", config.binary_name);
     let binary_path = tools_dir.join(&binary_file_name);
 
-    // 归档直接落在 bin 目录（TS 相同）：同一工具并发下载会写同一个 archive_path。
-    download_file(&download_url, &archive_path).await?;
-
-    let extract_dir = tools_dir.join(extract_temp_dir_name(config.binary_name));
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|error| DownloadError::Message(error.to_string()))?;
+    if let Err(error) = download_file(&download_url, &archive_path).await {
+        let _ = std::fs::remove_dir_all(&extract_dir);
+        return Err(error);
+    }
 
     // 解压/查找/安装放在闭包里，返回后无论成功失败都统一清理归档与临时目录。
     let result = (|| -> Result<(), DownloadError> {
@@ -1155,12 +1203,14 @@ async fn ensure_tool_inner<F: FnMut(ToolStatus)>(
     // 未注册的工具：上面的查找已经失败，这里用 `?` 结束且不触发回调。
     let config = tool_config(tool)?;
 
-    if is_offline_mode_enabled() {
+    if crate::config::is_offline_mode_enabled() {
+        let action = format!("automatic download of {}", config.name);
         on_status(ToolStatus {
             kind: ToolStatusKind::Warning,
             message: format!(
-                "{} not found. Offline mode enabled, skipping download.",
-                config.name
+                "{} not found. {}",
+                config.name,
+                crate::config::format_offline_blocked_message(&action)
             ),
         });
         return None;
@@ -1226,6 +1276,27 @@ async fn ensure_tool_inner<F: FnMut(ToolStatus)>(
 // `crates/kiana-core/tests/tools_manager.rs`（wiremock + 注入 env）。
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn mismatched_published_checksum_removes_download() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/archive"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("archive"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/archive.sha256"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("0".repeat(64)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("archive");
+        let result = super::download_file(&format!("{}/archive", server.uri()), &dest).await;
+        assert!(
+            matches!(result, Err(super::DownloadError::Message(message)) if message.contains("checksum mismatch"))
+        );
+        assert!(!dest.exists());
+    }
+
     use super::*;
 
     #[cfg(unix)]

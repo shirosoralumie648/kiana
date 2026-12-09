@@ -1,6 +1,7 @@
 //! AgentSession 的模块内测试。
 //! 直接调用会话内部辅助函数，验证配置、上下文与执行策略等行为。
 
+use super::plan_artifacts::provider_status_from_message;
 use super::*;
 
 #[test]
@@ -59,6 +60,26 @@ fn output_language_prefers_settings_over_env_default() {
     let blank = with_user(serde_json::json!({"output_language": " "}));
     assert_eq!(blank.origins()["output_language"], ConfigLayerSource::User);
     assert_eq!(output_language_from(None, &blank).as_deref(), Some("fr"));
+
+    let session = layers
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::User,
+            serde_json::json!({"output_language": "zh"}),
+        ))
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::Session,
+            serde_json::json!({"output_language": "en"}),
+        ))
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        session.origins()["output_language"],
+        ConfigLayerSource::Session
+    );
+    assert_eq!(
+        output_language_from(Some(" ".to_owned()), &session).as_deref(),
+        Some("en")
+    );
 }
 
 #[tokio::test]
@@ -190,7 +211,6 @@ fn precheck_counts_only_undeclared_tool_deltas() {
             timestamp: 0,
         }))],
         tools: Some(vec![precheck_tool("read")]),
-        ..Default::default()
     };
     let transcript = transcript_for_context(&context);
     // 已在 system 消息里声明的工具只计一次，不能再插入一整份 toolsAdded。
@@ -642,6 +662,7 @@ fn sweep_keep_set_keeps_the_current_workspace_owner_pid() {
         created_at_ms: 1,
         // 一个不可能存活的 pid：模拟“resume 刷新了 ownership pid 后进程崩溃”。
         pid: Some(u32::MAX),
+        process_start_token: None,
         retained: false,
     };
     let text = kiana_json::stringify(&kiana_json::normalize_numbers(
@@ -987,4 +1008,98 @@ fn request_policy_rejects_vision_for_a_text_model() {
         .expect_err("vision must be rejected");
     assert_eq!(error.kind, kiana_ai::AiErrorKind::Unsupported, "{error:?}");
     assert_eq!(options.base.max_tokens, None, "policy failed before budget");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn asynchronous_hook_reminders_are_deduplicated_bounded_and_session_local() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut commands: Vec<_> = (0..101)
+                .map(|index| {
+                    serde_json::json!({
+                        "type": "command",
+                        "command": format!("printf 'lint-{index:03}' >&2; exit 2"),
+                        "asyncRewake": true,
+                    })
+                })
+                .collect();
+            commands.push(commands[100].clone());
+            let groups: Vec<_> = commands.chunks(26).enumerate().map(|(index, hooks)| {
+            serde_json::json!({"matcher": format!("batch-{index}"), "hooks": hooks})
+        }).collect();
+            let layers = ConfigLayers::new().with_layer(ConfigLayer::new(
+                ConfigLayerSource::User,
+                serde_json::json!({"hooks": {"PreToolUse": groups}}),
+            ));
+            let effective = layers.resolve().unwrap();
+            let settings = SettingsManager::in_memory(Default::default());
+            let audit = Arc::new(super::setup::SessionHookAudit::new());
+            let workspace = tempfile::tempdir().unwrap();
+            let cwd = workspace.path().to_str().unwrap();
+            let (runner, diagnostics) =
+                build_hook_runner(&layers, &effective, &settings, cwd, audit.clone());
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let overflow = Arc::new(tokio::sync::Notify::new());
+            let overflow_notice = overflow.clone();
+            let listener: AgentSessionEventListener = Arc::new(move |event| {
+                if matches!(event, AgentSessionEvent::HookNotification { message, .. }
+                if message.contains("Dropped the oldest"))
+                {
+                    overflow_notice.notify_one();
+                }
+            });
+            let runtime = Arc::new(HookRuntime::new(
+                runner,
+                Arc::new(Mutex::new(vec![(0, listener)])),
+            ));
+            let mut expected = 0;
+            for (index, hooks) in commands.chunks(26).enumerate() {
+                let input = HookInput::new(HookEvent::PreToolUse, "previous", cwd)
+                    .with_tool_call(format!("batch-{index}"), serde_json::json!({}))
+                    .with_tool_use_id(format!("call-{index}"));
+                let outcome = runtime
+                    .run_event(&input)
+                    .await
+                    .unwrap()
+                    .expect("configured hooks");
+                assert_eq!(outcome.runs.len(), hooks.len(), "batch {index}");
+                expected += hooks.len();
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while audit
+                        .records()
+                        .iter()
+                        .filter(|record| record.exit_code == Some(2))
+                        .count()
+                        < expected
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("hook completions");
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(3), overflow.notified())
+                .await
+                .expect("queue limit warning");
+            let fresh = HookRuntime::new(None, Arc::default());
+            assert!(fresh.take_rewakes(200).is_empty());
+            let reminders = runtime.take_rewakes(200);
+            assert_eq!(reminders.len(), 100);
+            let texts: std::collections::HashSet<_> = reminders
+                .into_iter()
+                .filter_map(|(_, reminder)| reminder.content.as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(texts.len(), 100);
+            assert!(texts.iter().any(|text| text.contains("lint-100")));
+            assert_eq!(
+                (0..26)
+                    .filter(|index| !texts
+                        .iter()
+                        .any(|text| text.contains(&format!("lint-{index:03}"))))
+                    .count(),
+                1
+            );
+        })
+        .await;
 }

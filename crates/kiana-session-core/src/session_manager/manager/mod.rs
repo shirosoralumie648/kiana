@@ -1,0 +1,220 @@
+//! Owns the session tree, branch pointer, and persistent append state.
+
+use indexmap::IndexMap;
+use kiana_ai::types::JsonValue;
+
+use crate::session_writer_lease::SessionWriterLease;
+
+use super::stored_entry::StoredFileEntry;
+use super::{SessionEntry, SessionHeader, SessionProjection, SessionTreeNode};
+use persistence::SessionFileIdentity;
+
+mod append;
+mod branch;
+mod construction;
+mod index;
+mod listing;
+mod persistence;
+mod query;
+mod tree;
+
+// ---------------------------------------------------------------------------
+// SessionManager
+// ---------------------------------------------------------------------------
+
+/// TS `leafId: string | null` 的运行时状态。
+///
+/// `_buildIndex` 直接执行 `leafId = entry.id`：畸形条目（非对象行、缺 `id` 的对象）
+/// 会把 leaf 变成 `undefined`，与初始的 `null` 在追加/遍历时行为不同
+/// （`parentId: undefined` 会被 `JSON.stringify` 省略，而 `null` 写成 `"parentId":null`）。
+///
+/// TS: `session-manager.ts#SessionManager.leafId`
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum LeafPointer {
+    /// 初始状态 / `resetLeaf()` / `branch(null)`：`parentId` 写为 `null`。
+    #[default]
+    Null,
+    /// 最后一条非 header 条目的 `id` 是 `undefined`（缺省属性 / 非对象行）。
+    Undefined,
+    /// 最后一条非 header 条目的 `id` 是其它非字符串原始值（数字/布尔/对象/数组）。
+    ///
+    /// TS 的 `leafId` 原样保存该值（`getLeafId()` 返回它，导出时 `JSON.stringify`
+    /// 按原类型写出）；typed 视图无法表达，除原始 JSON 视图（[`SessionManager::get_leaf_id_json`]）
+    /// 外其余逻辑按 `undefined` 处理。
+    Other(JsonValue),
+    /// 具体条目 id。
+    Id(String),
+}
+
+pub(crate) struct AppendTransactionMarker {
+    len: usize,
+    leaf: LeafPointer,
+    leaf_selected: bool,
+}
+
+/// 会话管理器。
+///
+/// 职责：持有会话文件的全部条目（`file_entries`）与派生索引（`by_id`、标签表、leaf
+/// 指针），提供追加、投影、树遍历与分支操作。除显式调用 `set_session_file` 重新加载外，
+/// 读取都基于内存副本；写操作只有两种——`persist_last_entry` 追加一条，或
+/// `rewrite_file` 全量覆盖（迁移 / 分支切分）。
+///
+/// 并发：持久化写路径必须先持有 [`SessionWriterLease`]（见 `ensure_writer_lease`）。
+/// lease 是进程内共享、跨进程独占的；进程内同一 lease 的写入由 `SessionWriterLease::lock`
+/// 串行化。读取路径不取 lease。
+///
+/// 不变量（正常加载的持久化会话）：
+/// - `file_entries` 的顺序与文件行序一致，header 是首个 `type:"session"` 的条目；
+/// - `by_id` 只含 id 为字符串的条目，同 id 后者覆盖前者；非字符串 id 由
+///   `other_index_keys` / `undefined_index_key` 单独计数（供 `get_entry_count`）；
+/// - `leaf_id` 指向最后一条非 header 条目的 id（`build_index` 时重建），每次追加后前进到
+///   新条目；
+/// - `persist == false` 时 `session_file` 为 `None`，所有写盘函数都是 no-op。
+///
+/// 并发：本类型没有内部锁，`append_*` / `branch*` 需要 `&mut self`；跨线程共享由持有它的
+/// 上层加锁（例如会话运行时用 `Mutex<SessionManager>`），只读者可用
+/// [`ReadonlySessionManager`] 的 `&self` 视图。
+///
+/// TS: `session-manager.ts#SessionManager`
+#[derive(Debug)]
+pub struct SessionManager {
+    session_id: String,
+    session_file: Option<String>,
+    session_dir: String,
+    cwd: String,
+    persist: bool,
+    flushed: bool,
+    file_entries: Vec<StoredFileEntry>,
+    by_id: IndexMap<String, SessionEntry>,
+    /// TS 的 `byId` 里 id 不是字符串的条目（Map 以原始值为键）。字符串查询取不到，
+    /// 但 `getEntryCount()` 要计入这些不同键的数量。
+    other_index_keys: Vec<JsonValue>,
+    /// `byId` 是否含有以 `undefined` 为键的条目（非对象行 / 缺 `id` 的对象）。
+    undefined_index_key: bool,
+    labels_by_id: IndexMap<String, String>,
+    /// TS `labelTimestampsById: Map<string, unknown>`：`None` 表示值为 `undefined`
+    /// （键存在但来源条目没有 `timestamp`），其余保留原始 JSON 值。
+    label_timestamps_by_id: IndexMap<String, Option<JsonValue>>,
+    leaf_id: LeafPointer,
+    /// A local branch/reset stays selected when another handle appends first.
+    leaf_selected: bool,
+    /// 当前持有的 writer lease；切换会话文件/新建会话时清空。
+    writer_lease: Option<SessionWriterLease>,
+    /// 加载/上次写入时观察到的文件身份；`None` 表示尚未观察。
+    file_identity: Option<SessionFileIdentity>,
+}
+
+impl Clone for SessionManager {
+    /// 复制内存视图及其对应的磁盘身份，不复制 lease。
+    ///
+    /// 克隆体第一次写入时必须重新 `ensure_writer_lease` 并观察磁盘，避免两个克隆共享
+    /// 同一份过期快照后互相覆盖。
+    fn clone(&self) -> Self {
+        Self {
+            session_id: self.session_id.clone(),
+            session_file: self.session_file.clone(),
+            session_dir: self.session_dir.clone(),
+            cwd: self.cwd.clone(),
+            persist: self.persist,
+            flushed: self.flushed,
+            file_entries: self.file_entries.clone(),
+            by_id: self.by_id.clone(),
+            other_index_keys: self.other_index_keys.clone(),
+            undefined_index_key: self.undefined_index_key,
+            labels_by_id: self.labels_by_id.clone(),
+            label_timestamps_by_id: self.label_timestamps_by_id.clone(),
+            leaf_id: self.leaf_id.clone(),
+            leaf_selected: self.leaf_selected,
+            writer_lease: None,
+            file_identity: self.file_identity.clone(),
+        }
+    }
+}
+
+/// 只读会话管理器视图（扩展上下文与压缩单元使用）。
+///
+/// 所有方法只借用 `&self`：返回引用时生命周期绑定到实现者，返回 `Vec`/投影时是克隆
+/// 快照。实现者必须 `Send + Sync`（扩展 runner 会跨线程/跨任务持有它）。仓库内的实现
+/// 包括 [`SessionManager`] 与扩展侧的包装/测试 fake；本 trait 是二者之间的最小读接口。
+///
+/// TS: `session-manager.ts#ReadonlySessionManager`
+pub trait ReadonlySessionManager: Send + Sync {
+    /// `getCwd()`。
+    fn get_cwd(&self) -> &str;
+    /// `getSessionDir()`。
+    fn get_session_dir(&self) -> &str;
+    /// `getSessionId()`。
+    fn get_session_id(&self) -> &str;
+    /// `getSessionFile()`。
+    fn get_session_file(&self) -> Option<&str>;
+    /// `getLeafId()`。
+    fn get_leaf_id(&self) -> Option<&str>;
+    /// `getLeafEntry()`。
+    fn get_leaf_entry(&self) -> Option<&SessionEntry>;
+    /// `getEntry(id)`。
+    fn get_entry(&self, id: &str) -> Option<&SessionEntry>;
+    /// `getLabel(id)`。
+    fn get_label(&self, id: &str) -> Option<&str>;
+    /// `getBranch(fromId?)`。
+    fn get_branch(&self, from_id: Option<&str>) -> Vec<SessionEntry>;
+    /// `buildContextEntries()`。
+    fn build_context_entries(&self) -> Vec<SessionEntry>;
+    /// `buildSessionProjection()`。
+    fn build_session_projection(&self) -> SessionProjection;
+    /// `getHeader()`。
+    fn get_header(&self) -> Option<&SessionHeader>;
+    /// `getEntries()`。
+    fn get_entries(&self) -> Vec<SessionEntry>;
+    /// `getTree()`。
+    fn get_tree(&self) -> Vec<SessionTreeNode>;
+    /// `getSessionName()`。
+    fn get_session_name(&self) -> Option<String>;
+}
+
+impl ReadonlySessionManager for SessionManager {
+    fn get_cwd(&self) -> &str {
+        SessionManager::get_cwd(self)
+    }
+    fn get_session_dir(&self) -> &str {
+        SessionManager::get_session_dir(self)
+    }
+    fn get_session_id(&self) -> &str {
+        SessionManager::get_session_id(self)
+    }
+    fn get_session_file(&self) -> Option<&str> {
+        SessionManager::get_session_file(self)
+    }
+    fn get_leaf_id(&self) -> Option<&str> {
+        SessionManager::get_leaf_id(self)
+    }
+    fn get_leaf_entry(&self) -> Option<&SessionEntry> {
+        SessionManager::get_leaf_entry(self)
+    }
+    fn get_entry(&self, id: &str) -> Option<&SessionEntry> {
+        SessionManager::get_entry(self, id)
+    }
+    fn get_label(&self, id: &str) -> Option<&str> {
+        SessionManager::get_label(self, id)
+    }
+    fn get_branch(&self, from_id: Option<&str>) -> Vec<SessionEntry> {
+        SessionManager::get_branch(self, from_id)
+    }
+    fn build_context_entries(&self) -> Vec<SessionEntry> {
+        SessionManager::build_context_entries(self)
+    }
+    fn build_session_projection(&self) -> SessionProjection {
+        SessionManager::build_session_projection(self)
+    }
+    fn get_header(&self) -> Option<&SessionHeader> {
+        SessionManager::get_header(self)
+    }
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        SessionManager::get_entries(self)
+    }
+    fn get_tree(&self) -> Vec<SessionTreeNode> {
+        SessionManager::get_tree(self)
+    }
+    fn get_session_name(&self) -> Option<String> {
+        SessionManager::get_session_name(self)
+    }
+}

@@ -8,6 +8,7 @@ publish = false
 description = "对应 ca-cli：启动编排、参数解析、CLI 子命令、迁移、SDK 导出面；二进制 kiana 与 kiana-rpc。"
 
 [dependencies]
+getrandom.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
@@ -17,32 +18,29 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
 filetime = { workspace = true }
 libc = { workspace = true }
 url = { workspace = true }
 encoding_rs = { workspace = true }
 kiana-json = { workspace = true }
-kiana-headless-protocol = { workspace = true }
+kiana-protocol = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
 kiana-config = { workspace = true }
-kiana-theme = { workspace = true }
 kiana-tui = { workspace = true }
 kiana-session-core = { workspace = true }
-kiana-ext-api = { workspace = true }
-kiana-extensions = { workspace = true }
-kiana-tools = { workspace = true }
-kiana-resources = { workspace = true }
-kiana-session = { workspace = true }
-kiana-durable = { workspace = true }
-kiana-permissions = { workspace = true }
+kiana-ext-api = { workspace = true, features = ["tui"] }
+kiana-extensions = { workspace = true, features = ["tui"] }
+kiana-tools = { workspace = true, features = ["tui"] }
+kiana-resources = { workspace = true, features = ["tui"] }
+kiana-session = { workspace = true, features = ["tui"] }
+kiana-policy = { workspace = true }
 kiana-sandbox = { workspace = true }
-kiana-compaction = { workspace = true }
-kiana-export = { workspace = true }
-kiana-builtin-extensions = { workspace = true }
 kiana-interactive = { workspace = true }
-kiana-rpc-print = { workspace = true }
+kiana-server = { workspace = true, features = ["tui"] }
 reqwest = { workspace = true }
 
 [[bin]]
@@ -54,6 +52,7 @@ name = "kiana-rpc"
 path = "src/bin/kiana-rpc.rs"
 
 [dev-dependencies]
+kiana-sdk = { workspace = true }
 kiana-memory = { workspace = true }
 tempfile = { workspace = true }
 insta = { workspace = true }

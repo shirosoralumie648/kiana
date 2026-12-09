@@ -30,8 +30,8 @@
 //!   重载；Rust 拆成 [`Agent::prompt_text`]/[`Agent::prompt_text_with_images`]/
 //!   [`Agent::prompt`]/[`Agent::prompt_messages`]（`prompt` 对应单条消息，`prompt_messages`
 //!   对应数组，两者都不复制、不加时间戳，与 TS 的 `normalizePromptInput` 一致）。
-//! - `continue()` 是 Rust 关键字，方法名为 [`Agent::continue_`]。
-//! - TS 的 `prompt()`/`continue()` 是 JS promise：调用即同步进入 `runWithLifecycle`（置
+//! - `continue_()` 是 Rust 关键字，方法名为 [`Agent::continue_`]。
+//! - TS 的 `prompt()`/`continue_()` 是 JS promise：调用即同步进入 `runWithLifecycle`（置
 //!   `activeRun`/`isStreaming`）并开始运行；调用方不 `await`、丢弃 promise 甚至只看一眼
 //!   都不影响 run 跑完。Rust 的对应方法**不是** `async fn`：它们同步完成前置检查、登记
 //!   `activeRun`，并在调用线程上把 run 执行到 TS 的第一个 `await`（`agent_start` 派发完成、
@@ -42,11 +42,11 @@
 //!   唯一残留差异：不在 tokio 运行时上下文里调用时无法 spawn，run 会退化为在返回的 future
 //!   首次被 poll 时执行（Rust async 的惰性），这是“没有运行时就无法运行”的退化路径。
 //! - JS 是单线程 + 微任务模型：`prompt()` 返回后，调用方的**同步代码**先于任何微任务执行，
-//!   因此紧随其后的 `steer()`/`followUp()` 一定会被 run 的初始 steering 轮询取到。Rust 的
+//!   因此紧随其后的 `steer()`/`follow_up()` 一定会被 run 的初始 steering 轮询取到。Rust 的
 //!   run 在第一个挂起点之后由多线程运行时调度，调用方的同步代码与 run 的继续之间没有
 //!   happens-before 关系：紧跟在 `prompt()` 之后的同步 `steer()` 可能晚于初始 steering
 //!   轮询，从而在下一轮 turn 边界才被取走（消息不会丢失，仍留在队列里；若本次只有一轮且
-//!   不轮询 steering，则留到下一次 `prompt()`/`continue()`）。这是调度模型差异，无法在不
+//!   不轮询 steering，则留到下一次 `prompt()`/`continue_()`）。这是调度模型差异，无法在不
 //!   引入额外同步屏障（会破坏 fire-and-forget 语义）的前提下消除。
 //!
 //! # 一次 run 的执行流程
@@ -119,11 +119,11 @@ use std::task::{Context, Poll, Waker};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, AssistantRole, ClientIdentity, ImageContent, Message,
-    Model, ModelThinkingLevel, OnPayloadAsyncFn, OnPayloadFn, OnProviderStreamEventFn,
-    OnResponseFn, SimpleStreamOptions, StopReason, StreamOptions, SystemContent, SystemMessage,
-    SystemRole, TextContent, TextKind, ThinkingBudgets, ThinkingLevel as AiThinkingLevel, Tool,
-    Transport, Usage, UserContent, UserContentBlock, UserMessage, UserRole,
+    ClientIdentity, ImageContent, Message, Model, ModelThinkingLevel, OnPayloadAsyncFn,
+    OnPayloadFn, OnProviderStreamEventFn, OnResponseFn, SimpleStreamOptions, StreamOptions,
+    SystemContent, SystemMessage, SystemRole, TextContent, TextKind, ThinkingBudgets,
+    ThinkingLevel as AiThinkingLevel, Tool, Transport, UserContent, UserContentBlock, UserMessage,
+    UserRole,
 };
 use kiana_ai::utils::text::get_system_message_text;
 use kiana_ai::utils::transcript::{
@@ -135,10 +135,13 @@ use crate::agent_loop::{AgentEventSink, AgentLoopError, run_agent_loop, run_agen
 use crate::stream_fn::{DefaultStreamFnError, require_default_stream_fn};
 use crate::types::{
     AfterToolCallFn, AgentContext, AgentEvent, AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage,
-    AgentState, AgentTool, BeforeToolCallFn, BoxFuture, FinishTurnFn, GetApiKeyFn, GetMessagesFn,
-    JsonValue, PrepareNextTurnContext, PrepareNextTurnFn, PrepareRequestFn, StreamFn,
-    StreamFnGuard, ThinkingLevel, ToolExecutionMode, TransformContextFn,
+    AgentState, AgentTool, BeforeToolCallFn, BoxFuture, DEFAULT_MAX_TOOL_CONCURRENCY, FinishTurnFn,
+    GetApiKeyFn, GetMessagesFn, JsonValue, PrepareNextTurnContext, PrepareNextTurnFn,
+    PrepareRequestFn, StreamFn, StreamFnGuard, ThinkingLevel, ToolExecutionMode,
+    TransformContextFn,
 };
+
+mod run;
 
 // TS: `export type { QueueMode } from "./types.ts";`
 pub use crate::types::QueueMode;
@@ -146,11 +149,6 @@ pub use crate::types::QueueMode;
 // ---------------------------------------------------------------------------
 // 默认值
 // ---------------------------------------------------------------------------
-
-/// `EMPTY_USAGE`：失败合成消息的用量。
-fn empty_usage() -> Usage {
-    Usage::default()
-}
 
 /// `DEFAULT_MODEL`：`initialState.model` 缺省时的状态模型。
 ///
@@ -431,15 +429,13 @@ fn assistant_error_message(message: &AgentMessage) -> Option<&str> {
 // AgentInitialState / AgentOptions
 // ---------------------------------------------------------------------------
 
-/// `AgentInitialState = Partial<Omit<AgentState, "pendingToolCalls" | "isStreaming" |
-/// "streamingMessage" | "errorMessage">>`。
-///
-/// `systemPrompt` 与 `tools` 会变成首条 system 消息，除非 `messages` 已经以 system 开头。
+/// Optional initial values for a new agent. The system prompt and tools seed
+/// the first system message if the supplied transcript does not begin with one.
 #[derive(Debug, Clone, Default)]
 pub struct AgentInitialState {
-    /// `systemPrompt`：转成首条 system 消息的 `content`。
+    /// Content for the initial system message.
     pub system_prompt: Option<String>,
-    /// 初始模型；缺省为 `default_model()`（TS 的 `DEFAULT_MODEL`）。
+    /// 初始模型；缺省为 `default_model()`。
     pub model: Option<Model>,
     /// 初始思考等级；缺省 `"off"`。
     pub thinking_level: Option<ThinkingLevel>,
@@ -449,17 +445,17 @@ pub struct AgentInitialState {
     pub messages: Option<Vec<AgentMessage>>,
 }
 
-/// `convertToLlm`：`AgentMessage[] → Message[]`（TS 允许返回 Promise，Rust 冻结契约为同步）。
+/// Projects agent messages into the standard messages sent to the model.
 pub type ConvertToLlmFn = Arc<dyn Fn(Vec<AgentMessage>) -> Vec<Message> + Send + Sync>;
 
-/// `AgentOptions.prepareNextTurn`（旧形态：只收 signal）。
+/// Prepares the next turn using the current cancellation token.
 pub type AgentPrepareNextTurnFn = Arc<
     dyn Fn(Option<CancellationToken>) -> BoxFuture<'static, Option<AgentLoopTurnUpdate>>
         + Send
         + Sync,
 >;
 
-/// `AgentOptions.prepareNextTurnWithContext`：收 context + signal，返回下一轮替换状态。
+/// Prepares the next turn using the completed turn's context and cancellation token.
 pub type AgentPrepareNextTurnWithContextFn = Arc<
     dyn Fn(
             PrepareNextTurnContext,
@@ -469,20 +465,12 @@ pub type AgentPrepareNextTurnWithContextFn = Arc<
         + Sync,
 >;
 
-/// `Agent.subscribe` 的 listener。
-///
-/// TS: `(event: AgentEvent, signal: AbortSignal) => Promise<void> | void`。Rust 的 listener
-/// 总是异步（同步 listener 用 `Box::pin(async {})` 包一层），第二个参数是本次 run 的
-/// [`CancellationToken`]（借用，避免每次事件克隆句柄）。
+/// An asynchronous event subscriber with access to the current cancellation token.
 pub type AgentListener =
     Arc<dyn for<'a> Fn(AgentEvent, &'a CancellationToken) -> BoxFuture<'a, ()> + Send + Sync>;
 
-/// `AgentOptions`：构造 [`Agent`] 的选项。
-///
-/// TS 的 `options` 与 `streamFn` 在类型上必填、运行期容错（旧编译产物可能省略）。Rust 用
-/// `Option` 表达同样的容错：`stream_fn` 为 `None` 时在构造期急切调用
-/// [`require_default_stream_fn`]（与 TS 的 `runtimeOptions.streamFn ?? getDefaultStreamFn()`
-/// 相同：未配置默认值时 `new` 立即失败）。
+/// Configuration for [`Agent::new`]. The constructor resolves the process-wide
+/// fallback if [`Self::stream_fn`] is absent.
 #[derive(Clone, Default)]
 pub struct AgentOptions {
     /// 初始状态；缺省等价于空 transcript、`DEFAULT_MODEL`、`"off"`、无工具。
@@ -490,47 +478,47 @@ pub struct AgentOptions {
     /// `system_prompt` 与 `tools` 只有在 `messages` 不以 system 消息开头时才会被折叠成
     /// 首条 system 消息（见 `create_mutable_agent_state`）。
     pub initial_state: Option<AgentInitialState>,
-    /// `convertToLlm`；缺省 `default_convert_to_llm`（本文件的私有函数，按 role 过滤）。
+    /// Projects the transcript for the model. Defaults to the standard message roles.
     pub convert_to_llm: Option<ConvertToLlmFn>,
-    /// `transformContext`。
+    /// Transforms the transcript before conversion to model messages.
     pub transform_context: Option<TransformContextFn>,
-    /// `streamFn`；缺省用进程级默认流函数（急切求值）。
+    /// Opens a provider stream. Defaults to the process-wide stream function.
     pub stream_fn: Option<StreamFn>,
-    /// `getApiKey(provider)`。
+    /// Resolves an API key for the selected provider.
     pub get_api_key: Option<GetApiKeyFn>,
-    /// `onPayload`。
+    /// Inspects or transforms the provider request payload.
     pub on_payload: Option<OnPayloadFn>,
-    /// 异步版 `onPayload`（扩展桥）。
+    /// Asynchronous provider payload hook.
     pub on_payload_async: Option<OnPayloadAsyncFn>,
-    /// `onResponse`。
+    /// Observes the provider response.
     pub on_response: Option<OnResponseFn>,
-    /// `onProviderStreamEvent`。
+    /// Observes the provider's stream events.
     pub on_provider_stream_event: Option<OnProviderStreamEventFn>,
-    /// `beforeToolCall`。
+    /// Runs before a validated tool call and can block it.
     pub before_tool_call: Option<BeforeToolCallFn>,
-    /// `afterToolCall`。
+    /// Runs after tool execution and can revise its result.
     pub after_tool_call: Option<AfterToolCallFn>,
-    /// `finishTurn`。
+    /// Chooses whether to continue after the assistant and tool results settle.
     pub finish_turn: Option<FinishTurnFn>,
-    /// `prepareRequest`。
+    /// Updates the request context or model before each provider request.
     pub prepare_request: Option<PrepareRequestFn>,
-    /// `prepareNextTurn`（旧形态）。
+    /// Updates the next turn using the cancellation token.
     pub prepare_next_turn: Option<AgentPrepareNextTurnFn>,
-    /// `prepareNextTurnWithContext`（优先于旧形态）。
+    /// Updates the next turn with context. Takes precedence over [`Self::prepare_next_turn`].
     pub prepare_next_turn_with_context: Option<AgentPrepareNextTurnWithContextFn>,
-    /// `steeringMode`；缺省 `"one-at-a-time"`。
+    /// How many steering messages to deliver at a time. Defaults to one.
     pub steering_mode: Option<QueueMode>,
-    /// `followUpMode`；缺省 `"one-at-a-time"`。
+    /// How many follow-up messages to deliver at a time. Defaults to one.
     pub follow_up_mode: Option<QueueMode>,
-    /// `sessionId`：转发给 provider（缓存感知后端）。
+    /// Session identifier forwarded to the provider for cache reuse.
     pub session_id: Option<String>,
-    /// `thinkingBudgets`：转发给流函数。
+    /// Reasoning budgets forwarded to the stream function.
     pub thinking_budgets: Option<ThinkingBudgets>,
     /// `transport`；缺省 `"auto"`。
     pub transport: Option<Transport>,
-    /// `maxRetryDelayMs`。
+    /// Maximum provider retry delay in milliseconds.
     pub max_retry_delay_ms: Option<u64>,
-    /// `toolExecution`；缺省 `"parallel"`。
+    /// Tool execution mode. Defaults to parallel.
     pub tool_execution: Option<ToolExecutionMode>,
     /// `identity`：请求身份，逐字段覆盖 `DEFAULT_AGENT_IDENTITY`。
     pub identity: Option<ClientIdentity>,
@@ -555,16 +543,16 @@ pub enum AgentError {
     ResetWhileProcessing,
     /// `prompt()` 运行中。
     #[error(
-        "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."
+        "Agent is already processing a prompt. Use steer() or follow_up() to queue messages, or wait for completion."
     )]
     PromptWhileProcessing,
-    /// `continue()` 运行中。
+    /// `continue_()` 运行中。
     #[error("Agent is already processing. Wait for completion before continuing.")]
     ContinueWhileProcessing,
-    /// `continue()` 没有可继续的对话。
+    /// `continue_()` 没有可继续的对话。
     #[error("No messages to continue from")]
     NoMessagesToContinue,
-    /// `continue()` 尾巴是 assistant 且两个队列都空。
+    /// `continue_()` 尾巴是 assistant 且两个队列都空。
     #[error("Cannot continue from message role: assistant")]
     CannotContinueFromAssistant,
     /// `processEvents` 在 run 之外被调用（防御性；loop 不会触发）。
@@ -573,7 +561,7 @@ pub enum AgentError {
     /// `runWithLifecycle` 的防御性冲突检查。
     #[error("Agent is already processing.")]
     AlreadyProcessing,
-    /// 构造时未配置默认流函数（`getDefaultStreamFn()` 的逐字错误）。
+    /// Construction requires a stream function or a process-wide fallback.
     #[error("{0}")]
     DefaultStreamFn(#[from] DefaultStreamFnError),
     /// 低层循环的前置校验错误（`runAgentLoopContinue` 的同步抛出）。
@@ -702,6 +690,8 @@ struct ActiveRun {
     id: u64,
     /// `abortController.signal`。
     signal: CancellationToken,
+    emitted_agent_end: bool,
+    assistant_ended_this_turn: bool,
     /// `promise`：`finishRun` 里 resolve（多等待者共享）。
     done: tokio::sync::watch::Sender<bool>,
 }
@@ -741,6 +731,8 @@ struct AgentConfig {
     transport: Transport,
     max_retry_delay_ms: Option<u64>,
     tool_execution: ToolExecutionMode,
+    max_tool_concurrency: usize,
+    post_edit_reminder_threshold: Option<usize>,
     identity: Option<ClientIdentity>,
     loop_guard: Option<crate::loop_guard::LoopGuardHandle>,
     budget: Option<crate::budget::BudgetHandle>,
@@ -788,16 +780,9 @@ impl Clone for Agent {
 }
 
 impl Agent {
-    /// `new Agent(options)`。
-    ///
-    /// `streamFn` 的求值是**急切**的（TS 构造函数里 `runtimeOptions.streamFn ??
-    /// getDefaultStreamFn()`）：未显式传入且未配置默认流函数时立即返回
-    /// [`DefaultStreamFnError`]（逐字消息见 [`crate::stream_fn`]）。
-    ///
-    /// 构造只做同步工作：生成初始状态、按选项创建队列与配置、初始化锁和计数器；不启动
-    /// 任务、不发事件。未给出的选项落到以下缺省：`convertToLlm` = `default_convert_to_llm`，
-    /// `steeringMode`/`followUpMode` = `"one-at-a-time"`，`transport` = `"auto"`，
-    /// `toolExecution` = `"parallel"`，`model` = `DEFAULT_MODEL`，`thinkingLevel` = `"off"`。
+    /// Builds the initial state and configuration synchronously. Returns
+    /// [`AgentError::DefaultStreamFn`] if neither the options nor the host
+    /// provide a stream function.
     pub fn new(options: AgentOptions) -> Result<Self, AgentError> {
         let stream_function = match options.stream_fn.clone() {
             Some(stream_function) => stream_function,
@@ -844,6 +829,8 @@ impl Agent {
                     tool_execution: options
                         .tool_execution
                         .unwrap_or(ToolExecutionMode::Parallel),
+                    max_tool_concurrency: DEFAULT_MAX_TOOL_CONCURRENCY,
+                    post_edit_reminder_threshold: Some(2),
                     identity: options.identity,
                     loop_guard: options.loop_guard,
                     budget: options.budget,
@@ -1221,6 +1208,17 @@ impl Agent {
         lock(&self.inner.config).loop_guard = loop_guard;
     }
 
+    /// Sets the shared tool concurrency for subsequent runs. Zero is treated as one.
+    pub fn set_max_tool_concurrency(&self, limit: usize) {
+        lock(&self.inner.config).max_tool_concurrency = limit;
+    }
+
+    /// Sets how many successive successful edits trigger a reminder in subsequent runs.
+    /// A threshold of `None` or `Some(0)` disables the reminder.
+    pub fn set_post_edit_reminder_threshold(&self, threshold: Option<usize>) {
+        lock(&self.inner.config).post_edit_reminder_threshold = threshold;
+    }
+
     /// 当前使用的预算句柄（`None` 表示未启用）。
     pub fn budget(&self) -> Option<crate::budget::BudgetHandle> {
         lock(&self.inner.config).budget.clone()
@@ -1278,7 +1276,7 @@ impl Agent {
         lock(&self.inner.steering_queue).enqueue(message, None);
     }
 
-    /// `followUp(message)`：只在 agent 本应停止后运行。
+    /// Queues a message for after the active run would otherwise stop.
     pub fn follow_up(&self, message: AgentMessage) {
         lock(&self.inner.follow_up_queue).enqueue(message, None);
     }
@@ -1357,23 +1355,23 @@ impl Agent {
         messages
     }
 
-    /// `clearSteeringQueue()`。
+    /// Clears queued steering messages.
     pub fn clear_steering_queue(&self) {
         lock(&self.inner.steering_queue).clear();
     }
 
-    /// `clearFollowUpQueue()`。
+    /// Clears queued follow-up messages.
     pub fn clear_follow_up_queue(&self) {
         lock(&self.inner.follow_up_queue).clear();
     }
 
-    /// `clearAllQueues()`。
+    /// Clears both input queues.
     pub fn clear_all_queues(&self) {
         self.clear_steering_queue();
         self.clear_follow_up_queue();
     }
 
-    /// `hasQueuedMessages()`。
+    /// Returns whether either input queue contains messages.
     ///
     /// 按 `||` 短路、至多两次独立加锁读取：steering 队列非空时只看它，根本不会读取
     /// follow-up。两次读取不是原子快照，并发 `steer` / `follow_up` / `drain` 时，返回值
@@ -1383,7 +1381,7 @@ impl Agent {
             || lock(&self.inner.follow_up_queue).has_items()
     }
 
-    /// `peekQueuedMessages()`：steering 非空时返回它的 `peek()`，否则返回 follow-up 的；不消费。
+    /// Previews the next queued input. The steering queue takes precedence.
     ///
     /// 返回的是消息克隆；steering 非空时不会继续查看 follow-up。返回条数由各队列的
     /// `mode` 决定（`"one-at-a-time"` 只有队首一条）。
@@ -1420,7 +1418,7 @@ impl Agent {
         }
     }
 
-    /// `waitForIdle()`：当前 run 与所有 awaited listener 都结束后 resolve。
+    /// Waits for the current run and its subscribers to settle.
     ///
     /// 没有 run 时立即完成；等待者在 `finishRun()`（`agent_end` 的 listener 结算之后）被唤醒。
     ///
@@ -1540,7 +1538,7 @@ impl Agent {
         )
     }
 
-    /// `continue()`：从当前 transcript 继续；最后一条必须是 user / tool-result。
+    /// `continue_()`：从当前 transcript 继续；最后一条必须是 user / tool-result。
     ///
     /// 回退阶梯（§8.3）：尾部不是 assistant → 直接用既有 context；尾部是 assistant →
     /// steering 队列（`skipInitialSteeringPoll: true`）→ follow-up 队列 → 抛错。
@@ -1670,7 +1668,7 @@ impl Agent {
     /// 事件 sink：`(event) => this.processEvents(event)`。
     ///
     /// 首个事件的派发完成后让出一次（[`YieldOnce`]）：TS 的 `await emit(...)` 即使对已完成的
-    /// promise 也总是把后续代码排进微任务，因此 `prompt()`/`continue()` 的同步前缀只到
+    /// promise 也总是把后续代码排进微任务，因此 `prompt()`/`continue_()` 的同步前缀只到
     /// `agent_start` 的派发为止。Rust 侧由 [`Agent::begin_run`] 在调用线程上同步轮询到同一个
     /// 挂起点（见 [`Agent::begin_run`]）。若首个事件的派发本身就挂起（某个 listener 尚未完成），
     /// 轮询已停在 listener 上，无需再让出。
@@ -1718,11 +1716,8 @@ impl Agent {
         let reasoning = to_ai_thinking_level(state.thinking_level);
         let model = state.model.clone().unwrap_or_else(default_model);
         drop(state);
-        // 之后不再持有 state 锁：队列闭包与 prepareNextTurn 闭包都在被调用时才各自加锁。
-
-        // TS: `{...config, apiKey, identity, signal}` 的“config 侧”字段。流选项分两层：
-        // SimpleStreamOptions 承载 reasoning/thinkingBudgets，嵌套的 base 承载身份、会话、
-        // 传输、重试上限与三类 provider 回调。
+        // 队列与 prepareNextTurn 闭包在被调用时才取锁。
+        // 流选项的 base 承载身份、会话、传输、重试上限与 provider 回调。
         let mut options = SimpleStreamOptions {
             reasoning,
             thinking_budgets: config.thinking_budgets.clone(),
@@ -1805,6 +1800,8 @@ impl Agent {
             get_steering_messages: Some(get_steering_messages),
             get_follow_up_messages: Some(get_follow_up_messages),
             tool_execution: Some(config.tool_execution),
+            max_tool_concurrency: config.max_tool_concurrency,
+            post_edit_reminder_threshold: config.post_edit_reminder_threshold,
             before_tool_call: config.before_tool_call,
             after_tool_call: config.after_tool_call,
             loop_guard: config.loop_guard.clone(),
@@ -1818,7 +1815,7 @@ impl Agent {
     /// `streamingMessage`/`errorMessage`，然后执行 executor。
     ///
     /// TS 的 async 函数在调用后立即同步运行到第一个 `await`（`runAgentLoop` 里的
-    /// `await emit({type:"agent_start"})`），因此 `prompt()`/`continue()` 返回 promise 时
+    /// `await emit({type:"agent_start"})`），因此 `prompt()`/`continue_()` 返回 promise 时
     /// `activeRun` 已经存在、`isStreaming` 已经为 true、`agent_start` 的 listener 已经运行到
     /// 各自的第一个 `await`。这里在**调用时**（而不是 future 首次 poll 时）同步完成同样的
     /// 登记，并用一次无 waker 的轮询把 run 执行到同一个挂起点：事件 sink 在首个事件派发后
@@ -1916,6 +1913,8 @@ impl Agent {
             *active_run = Some(ActiveRun {
                 id: run_id,
                 signal: signal.clone(),
+                emitted_agent_end: false,
+                assistant_ended_this_turn: false,
                 done,
             });
             (run_id, signal)
@@ -1928,92 +1927,6 @@ impl Agent {
             state.error_message = None;
         }
         Ok((run_id, signal))
-    }
-
-    /// `runWithLifecycle(executor)` 的异步后半段（在独立任务中执行）。
-    ///
-    /// `try { await executor(signal) } catch (e) { await handleRunFailure(e, signal.aborted) }
-    /// finally { finishRun() }` 的等价物：executor 失败时合成 assistant 失败消息并发出完整
-    /// 生命周期事件；无论成功、失败还是 panic，`finishRun()` 都会执行（run future 被 Drop 时
-    /// 由 [`RunGuard`] 兜底），因此即使调用方丢弃了返回的 future、或运行时在任务首次被 poll
-    /// 前就关闭，Agent 也不会卡在 processing 状态。
-    async fn execute_run(
-        &self,
-        signal: CancellationToken,
-        executor: RunExecutor,
-        mut guard: RunGuard,
-    ) -> Result<(), AgentError> {
-        // executor 的 Err 是低层循环的错误文本，也可能是 event sink 记录的 processEvents
-        // 错误（循环成功时由 finish_executor 从槽里取出，见其文档）；这里把它合成为失败
-        // 消息。收尾事件派发本身也可能返回 Err，但无论哪种结果，下面都会先完成 finish_run。
-        let result = match executor(signal.clone()).await {
-            Ok(()) => Ok(()),
-            Err(message) => {
-                let aborted = signal.is_cancelled();
-                self.handle_run_failure(message, aborted).await
-            }
-        };
-        // 手动清理后解除 guard，避免 Drop 时重复执行 finish_run。
-        self.finish_run(guard.run_id);
-        guard.armed = false;
-        result
-    }
-
-    /// `handleRunFailure(error, aborted)`：合成 assistant 失败消息并发出完整生命周期事件。
-    ///
-    /// 事件序列固定为 `message_start` → `message_end` → `turn_end` → `agent_end`，不带
-    /// `agent_start` / `turn_start`：失败可能发生在 `agent_start` 之前——`run_agent_loop_continue`
-    /// 的前置校验失败时，executor 在发出任何事件前就返回（见 `agent_loop.rs` 的
-    /// `validate_continue`），此时 run 内没有任何前序事件；其余路径循环已发过 `agent_start`。
-    /// 这里只补 TS `handleRunFailure` 的收尾事件。
-    ///
-    /// 失败消息的字段：空的文本内容块、模型信息取自当前 `state.model`、零用量、
-    /// `stopReason` 按 `aborted` 取 `"aborted"` 或 `"error"`、错误文本放在 `errorMessage`、
-    /// `timestamp` 取当前时间；`agent_end` 只带这一条消息，而不是完整 transcript。
-    ///
-    /// 这些事件同样经过 `process_events`，因此失败消息会被追加进 `state.messages`，
-    /// 并在 `turn_end` 时把 `errorMessage` 写进 `state.error_message`。
-    async fn handle_run_failure(&self, error: String, aborted: bool) -> Result<(), AgentError> {
-        let model = self.model();
-        let failure_message = AgentMessage::Standard(Message::Assistant(AssistantMessage {
-            role: AssistantRole::Assistant,
-            content: vec![AssistantContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: String::new(),
-                text_signature: None,
-            })],
-            api: model.api.clone(),
-            provider: model.provider.clone(),
-            model: model.id.clone(),
-            usage: empty_usage(),
-            stop_reason: if aborted {
-                StopReason::Aborted
-            } else {
-                StopReason::Error
-            },
-            error_message: Some(error),
-            timestamp: now_ms(),
-            ..Default::default()
-        }));
-
-        self.process_events(AgentEvent::MessageStart {
-            message: failure_message.clone(),
-        })
-        .await?;
-        self.process_events(AgentEvent::MessageEnd {
-            message: failure_message.clone(),
-        })
-        .await?;
-        self.process_events(AgentEvent::TurnEnd {
-            message: failure_message.clone(),
-            tool_results: Vec::new(),
-        })
-        .await?;
-        self.process_events(AgentEvent::AgentEnd {
-            messages: vec![failure_message],
-        })
-        .await?;
-        Ok(())
     }
 
     /// `finishRun()`：清 runtime 状态、唤醒 `waitForIdle`、清 `activeRun`。
@@ -2047,10 +1960,27 @@ impl Agent {
     /// 两个阶段刻意分开：状态更新在 `state` 锁内完成并立即释放，listener 在锁外逐个
     /// `await`，因此慢 listener 不会阻塞 `Agent::state` / `steer` 等调用。
     ///
-    /// 状态更新发生在检查 `active_run` **之前**：若在 run 之外被调用，状态已被本次事件
-    /// 修改，然后才返回 `ListenerOutsideActiveRun`。run 内部调用时 `active_run` 必然存在，
-    /// 该错误只是防御。
     async fn process_events(&self, event: AgentEvent) -> Result<(), AgentError> {
+        let (signal, assistant_ended_this_turn) = {
+            let mut active_run = lock(&self.inner.active_run);
+            let run = active_run
+                .as_mut()
+                .ok_or(AgentError::ListenerOutsideActiveRun)?;
+            match &event {
+                AgentEvent::AgentEnd { .. } => {
+                    if run.emitted_agent_end {
+                        return Ok(());
+                    }
+                    run.emitted_agent_end = true;
+                }
+                AgentEvent::TurnStart => run.assistant_ended_this_turn = false,
+                AgentEvent::MessageEnd { message } if message.as_assistant().is_some() => {
+                    run.assistant_ended_this_turn = true;
+                }
+                _ => {}
+            }
+            (run.signal.clone(), run.assistant_ended_this_turn)
+        };
         {
             let mut state = lock(&self.inner.state);
             match &event {
@@ -2074,6 +2004,9 @@ impl Agent {
                     state.pending_tool_calls.remove(tool_call_id);
                 }
                 AgentEvent::TurnEnd { message, .. } => {
+                    if assistant_ended_this_turn {
+                        run::sync_terminal_metadata(&mut state.messages, message);
+                    }
                     if let Some(error_message) = assistant_error_message(message) {
                         state.error_message = Some(error_message.to_string());
                     }
@@ -2085,12 +2018,6 @@ impl Agent {
             }
         }
 
-        let signal = lock(&self.inner.active_run)
-            .as_ref()
-            .map(|run| run.signal.clone());
-        let Some(signal) = signal else {
-            return Err(AgentError::ListenerOutsideActiveRun);
-        };
         // TS: `for (const listener of this.listeners) await listener(event, signal)`。
         // JS 的 Set 迭代是**活**的：派发中途新 `add` 的 listener 会收到当前事件；在轮到自己
         // 之前被 `delete` 的会被跳过；`delete` 后重新 `add` 会拿到新序号并再次被访问。

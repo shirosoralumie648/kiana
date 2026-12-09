@@ -1,7 +1,7 @@
 //! core/tools/edit.ts。
 //!
 //! `edit` 工具：在 mutation 队列里完成「可写性预检 → 读 → BOM/行尾处理 →
-//! [`apply_edits_to_normalized_content`] → 写回 → 生成 diff/patch」。
+//! [`crate::edit_diff::apply_edits_to_normalized_content`] → 写回 → 生成 diff/patch」。
 //!
 //! - `prepareArguments` 兼容三类模型输出（`edits` 是 JSON 字符串、单个 edit 对象、
 //!   legacy 顶层 `oldText`/`newText`），键顺序的覆盖语义与 JS 对象字面量一致。
@@ -11,13 +11,7 @@
 //! - 访问失败文案：`Could not edit file: {path}. Error code: {code}.`；
 //!   没有 `code` 的 Error 用 `Error: {message}`（TS 的 `String(error)`）。
 //!
-//! # 调用方
-//!
-//! `crate::index` 的 `create_tool_definition` / `create_tool` / `create_coding_tool_definitions`
-//! 等工厂通过 [`create_edit_tool_definition`] / [`create_edit_tool`] 组装 `edit`；
-//! `kiana-coding-agent` 的 SDK 导出层再导出这两个函数（`kiana-session::sdk` 只再导出
-//! [`create_edit_tool`]）。
-//! `tests/edit.rs` 用自定义 [`EditOperations`] 驱动同一条执行路径。
+//! SDK 使用 [`create_edit_tool`]；集成测试用自定义 [`EditOperations`] 驱动执行。
 //!
 //! # 执行流程
 //!
@@ -27,7 +21,7 @@
 //! 2. 用 `ctx.cwd()` 解析绝对路径；占位上下文或空 cwd 时回落到工具构造时的 `cwd`；
 //! 3. 进入 [`try_with_file_mutation_queue`]：同一真实路径的编辑串行，排队期间可被取消；
 //! 4. 队列内依次：中止检查 → `access` 预检 → `read_file` → WHATWG UTF-8 解码 →
-//!    `split_bom` → 检测行尾 → 归一为 LF → [`apply_edits_to_normalized_content`] →
+//!    `split_bom` → 检测行尾 → 归一为 LF → [`crate::edit_diff::apply_edits_to_normalized_content`] →
 //!    恢复 BOM/行尾 → `write_file`；
 //! 5. 用**归一化后**的 base/new 内容生成 diff 与 unified patch，放进 `details`。
 //!
@@ -45,6 +39,8 @@
 //!   会被统一（单独出现的 `\r` 也先被 `normalize_to_lf` 变成 `\n`）。
 //! - diff/patch 基于 LF 归一化、去掉 BOM 的文本，不反映原始文件的行尾/BOM 字节。
 
+mod result;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,10 +48,10 @@ use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{ConstrainedSampling, JsonValue, TextContent, TextKind, UserContentBlock};
 use kiana_core::text::split_bom;
+#[cfg(feature = "tui")]
+use kiana_ext_api::tool_types::RenderShell;
 pub use kiana_ext_api::tool_types::{EditToolDetails, EditToolInput};
-use kiana_ext_api::tool_types::{
-    RenderShell, ReplaceEdit, ToolDefinition, ToolDefinitionExecute, ToolRenderers,
-};
+use kiana_ext_api::tool_types::{ReplaceEdit, ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_sandbox::ExecutionPolicy;
 use tokio_util::sync::CancellationToken;
@@ -69,12 +65,14 @@ use crate::index::multi_edit::{
 };
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    PriorReadStatus, R_OK, ReadRecord, ReadStateRegistry, ToolOperationError, W_OK, access_path,
-    effective_cwd, fingerprint_bytes, prior_read_verification_error, read_before_write_error,
-    read_file_bytes, read_not_text_error, read_range_not_seen_error, sandbox_denied_error,
-    write_file_bytes,
+    PriorReadStatus, R_OK, ReadRecord, ReadScope, ReadStateRegistry, ToolOperationError, W_OK,
+    access_path, effective_cwd, fingerprint_bytes, prior_read_verification_error,
+    read_before_write_error, read_file_bytes, read_not_text_error, read_range_not_seen_error,
+    sandbox_denied_error, write_file_bytes,
 };
+#[cfg(feature = "tui")]
 pub use crate::renderers::edit::EditRenderState;
+#[cfg(feature = "tui")]
 use crate::renderers::edit::edit_renderers;
 
 /// `editToolSystemPromptContribution` 的 Rust 形状。
@@ -126,6 +124,11 @@ pub const INVALID_EDIT_INPUT_MESSAGE: &str =
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait EditOperations: Send + Sync {
+    /// Workspace backend when the operation resolves paths on a remote daemon.
+    fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
+        None
+    }
+
     /// 读取文件内容。
     async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError>;
     /// 写入文件内容。
@@ -178,6 +181,8 @@ pub struct EditToolOptions {
     pub read_state: Option<Arc<ReadStateRegistry>>,
     /// 可选的写盘前差异确认。
     pub diff_presenter: Option<Arc<dyn DiffPresenter>>,
+    /// Collect language-server feedback after a successful local edit.
+    pub diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
 impl std::fmt::Debug for EditToolOptions {
@@ -382,6 +387,7 @@ struct EditExecute {
     /// 读记录表；与 read 工具共享。
     read_state: Arc<ReadStateRegistry>,
     diff_presenter: Option<Arc<dyn DiffPresenter>>,
+    diagnostics_on_edit: Option<crate::lsp::SharedLspBridge>,
 }
 
 /// 统一执行策略 + realpath 归一。返回后续读写使用的真实路径。
@@ -399,7 +405,7 @@ fn resolve_edit_target(
 
 /// 读后写门禁。只有「已存在的普通文件」需要读记录；目录/不存在路径交给后续操作报错。
 fn check_edit_gate(
-    read_state: &ReadStateRegistry,
+    read_state: &ReadScope,
     real_path: &Path,
     display_path: &str,
 ) -> Result<Option<ReadRecord>, AgentToolError> {
@@ -409,7 +415,19 @@ fn check_edit_gate(
     if !existing_regular_file {
         return Ok(None);
     }
-    match read_state.check_prior_read(real_path) {
+    verify_edit_baseline(
+        read_state.check_prior_read(real_path),
+        real_path,
+        display_path,
+    )
+}
+
+fn verify_edit_baseline(
+    prior: PriorReadStatus,
+    real_path: &Path,
+    display_path: &str,
+) -> Result<Option<ReadRecord>, AgentToolError> {
+    match prior {
         PriorReadStatus::Fresh(record) => Ok(Some(record)),
         PriorReadStatus::Missing => Err(read_before_write_error(real_path)),
         PriorReadStatus::Changed(reason) => Err(multi_edit_error(MultiEditError::FileChanged {
@@ -471,8 +489,14 @@ impl ToolDefinitionExecute for EditExecute {
         Box::pin(async move {
             // 校验在队列之外完成：非法参数不会占用队列，也不会产生任何文件系统副作用。
             let (path, edits) = validate_edit_input(&params)?;
+            let read_state = self.read_state.for_context(ctx.as_ref());
             let cwd = effective_cwd(&ctx, &self.cwd);
-            let absolute_path = resolve_to_cwd(&path, &cwd);
+            let remote = self.operations.remote();
+            let absolute_path = if let Some(remote) = remote {
+                remote.resolve_path(&path).await.map_err(operation_error)?
+            } else {
+                resolve_to_cwd(&path, &cwd)
+            };
             let policy = self
                 .execution_policy
                 .clone()
@@ -480,7 +504,7 @@ impl ToolDefinitionExecute for EditExecute {
 
             // key 用解析后的绝对路径计算；队列内部再做 realpath 归一，因此不同拼写指向
             // 同一文件时共享一条队列。
-            try_with_file_mutation_queue(absolute_path.clone(), || async {
+            let mutate = || async {
                 // 中止是「检查点」语义：与 TS 一样只在每个 await 之后检查，工具不会主动
                 // 打断已经发出的读写。
                 let throw_if_aborted = || -> Result<(), AgentToolError> {
@@ -492,9 +516,21 @@ impl ToolDefinitionExecute for EditExecute {
 
                 throw_if_aborted()?;
 
-                // 写入门禁的第一层：统一执行策略（realpath/可写根/.git/.kiana/大小写）。
-                // 与同一策略下的 bash/PowerShell 结论一致；在锁内执行，避免并行写绕过。
-                let real_path = resolve_edit_target(&policy, &absolute_path)?;
+                let real_path = if let Some(remote) = remote {
+                    let target = remote
+                        .write_target(&absolute_path)
+                        .await
+                        .map_err(operation_error)?;
+                    remote
+                        .check_mutation_policy(&policy, &target)
+                        .map_err(operation_error)?;
+                    target
+                } else {
+                    let target = resolve_edit_target(&policy, &absolute_path)?;
+                    crate::atomic_write::reject_terminal_link(&absolute_path)
+                        .map_err(operation_error)?;
+                    target
+                };
 
                 if let Err(error) = self.operations.access(&real_path).await {
                     // 取消与访问错误同时发生时，取消优先（上面刚检查过）。
@@ -507,8 +543,11 @@ impl ToolDefinitionExecute for EditExecute {
                 }
                 throw_if_aborted()?;
 
-                // 第二层：read-before-write。已存在的普通文件必须有当前读记录。
-                let record = check_edit_gate(&self.read_state, &real_path, &path)?;
+                let record = if remote.is_some() {
+                    None
+                } else {
+                    check_edit_gate(&read_state, &real_path, &path)?
+                };
                 throw_if_aborted()?;
 
                 // 读取错误不包装文案，原样透传。
@@ -517,6 +556,15 @@ impl ToolDefinitionExecute for EditExecute {
                     .read_file(&real_path)
                     .await
                     .map_err(operation_error)?;
+                let record = if remote.is_some() {
+                    verify_edit_baseline(
+                        read_state.check_remote_read(&real_path, &buffer),
+                        &real_path,
+                        &path,
+                    )?
+                } else {
+                    record
+                };
                 // 读记录检查与本次实际读取之间可能被外部改写：用内容哈希复检一次。
                 if let Some(record) = &record
                     && fingerprint_bytes(&buffer) != record.content_hash
@@ -546,7 +594,6 @@ impl ToolDefinitionExecute for EditExecute {
                         });
                     }
                 };
-                // 第三层：截断读只能改看到过的行。
                 if let Some(record) = &record {
                     check_edit_coverage(record, &plan, &real_path)?;
                 }
@@ -573,7 +620,7 @@ impl ToolDefinitionExecute for EditExecute {
                     throw_if_aborted()?;
                     // 等待用户期间，外部程序可能已改写文件或替换路径。
                     let current_path = resolve_edit_target(&policy, &absolute_path)?;
-                    let current = check_edit_gate(&self.read_state, &current_path, &path)?;
+                    let current = check_edit_gate(&read_state, &current_path, &path)?;
                     if real_path != current_path
                         || record.as_ref().map(|record| record.content_hash)
                             != current.as_ref().map(|record| record.content_hash)
@@ -588,7 +635,28 @@ impl ToolDefinitionExecute for EditExecute {
                 } else {
                     (final_content, None)
                 };
-                // 写入错误原样透传；写到一半失败时文件可能已被部分覆盖（没有回滚）。
+                if let Some(remote) = remote {
+                    let target = remote
+                        .write_target(&absolute_path)
+                        .await
+                        .map_err(operation_error)?;
+                    let current = self
+                        .operations
+                        .read_file(&target)
+                        .await
+                        .map_err(operation_error)?;
+                    if target != real_path
+                        || fingerprint_bytes(&buffer) != fingerprint_bytes(&current)
+                    {
+                        return Err(multi_edit_error(MultiEditError::FileChanged {
+                            path: path.clone(),
+                            reason: "file changed before writing the edit".to_owned(),
+                        }));
+                    }
+                } else {
+                    crate::atomic_write::reject_terminal_link(&absolute_path)
+                        .map_err(operation_error)?;
+                }
                 self.operations
                     .write_file(&real_path, &final_content)
                     .await
@@ -596,150 +664,46 @@ impl ToolDefinitionExecute for EditExecute {
                 // 写成功后旧读快照立即失效，用写出的字节建立新基线；完整读过的文件
                 // 记录覆盖全文件（并行 edit 的第二个调用仍可继续），截断读只清空范围。
                 let was_full_read = record.as_ref().is_some_and(ReadRecord::covers_all_lines);
-                self.read_state
-                    .record_write(&real_path, final_content.as_bytes(), was_full_read);
+                read_state.record_write(&real_path, final_content.as_bytes(), was_full_read);
                 // 注意：写入已经完成。这里被取消会返回 Operation aborted，但文件保留新内容。
                 throw_if_aborted()?;
 
-                // diff/patch 使用 LF 归一化、去 BOM 的文本，不是写盘的最终字节。
-                // `details` 在旧的 diff/patch/firstChangedLine 之后追加策略与逐 edit
-                // 产物；额外字段对旧渲染器是前向兼容的（它只按名读取已知字段）。
-                let mut details = serde_json::Map::new();
-                let (diff, patch, first_changed_line) = if self.diff_presenter.is_some() {
-                    let final_text = normalize_to_lf(&split_bom(&final_content).text);
-                    if final_text == plan.new_content {
-                        (plan.diff, plan.patch, plan.first_changed_line)
-                    } else {
-                        let diff = crate::edit_diff::generate_diff_string(
-                            &normalized_content,
-                            &final_text,
-                        );
-                        let patch = crate::edit_diff::generate_unified_patch(
-                            &path,
-                            &normalized_content,
-                            &final_text,
-                        );
-                        (diff.diff, patch, diff.first_changed_line)
-                    }
-                } else {
-                    (plan.diff, plan.patch, plan.first_changed_line)
-                };
-                details.insert("diff".to_string(), JsonValue::String(diff));
-                details.insert("patch".to_string(), JsonValue::String(patch));
-                if let Some(first_changed_line) = first_changed_line {
-                    details.insert(
-                        "firstChangedLine".to_string(),
-                        JsonValue::Number(serde_json::Number::from(first_changed_line)),
-                    );
-                }
-                details.insert(
-                    "strategy".to_string(),
-                    JsonValue::String(plan.strategy.as_str().to_string()),
+                let mut result = result::format_edit_result(
+                    &path,
+                    edits.len(),
+                    plan,
+                    &normalized_content,
+                    &final_content,
+                    self.diff_presenter.is_some(),
+                    fallback,
                 );
-                details.insert(
-                    "strategyVariant".to_string(),
-                    JsonValue::String(plan.strategy.variant_name().to_string()),
-                );
-                details.insert(
-                    "editStrategies".to_string(),
-                    JsonValue::Array(
-                        plan.edits
-                            .iter()
-                            .map(|edit| {
-                                serde_json::json!({
-                                    "editIndex": edit.edit_index,
-                                    "strategy": edit.strategy,
-                                    "lineRange": edit.line_range,
-                                })
-                            })
-                            .collect(),
-                    ),
-                );
-                details.insert(
-                    "strategyEvents".to_string(),
-                    serde_json::to_value(
-                        plan.edits
-                            .iter()
-                            .map(|edit| {
-                                EditStrategyEvent::new(
-                                    edit.edit_index,
-                                    edit.strategy,
-                                    edit.line_range,
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap_or_else(|_| JsonValue::Array(Vec::new())),
-                );
-                details.insert(
-                    "hunks".to_string(),
-                    JsonValue::Array(
-                        plan.edits
-                            .iter()
-                            .map(|edit| {
-                                serde_json::json!({
-                                    "editIndex": edit.edit_index,
-                                    "lineRange": edit.line_range,
-                                    "hunk": edit.hunk,
-                                })
-                            })
-                            .collect(),
-                    ),
-                );
-                details.insert(
-                    "edits".to_string(),
-                    JsonValue::Array(
-                        plan.edits
-                            .iter()
-                            .map(|edit| {
-                                serde_json::json!({
-                                    "editIndex": edit.edit_index,
-                                    "status": "applied",
-                                    "strategy": edit.strategy,
-                                    "lineRange": edit.line_range,
-                                    "hunk": edit.hunk,
-                                    "snippet": edit.snippet,
-                                })
-                            })
-                            .collect(),
-                    ),
-                );
-                details.insert(
-                    "changedLineCount".to_string(),
-                    JsonValue::Number(serde_json::Number::from(plan.edits.len() as u64)),
-                );
-
-                if let Some(reason) = fallback {
-                    details.insert(
-                        "diffFallback".to_string(),
-                        JsonValue::String(reason.to_string()),
-                    );
-                }
-
-                Ok(AgentToolResult {
-                    content: vec![UserContentBlock::Text(TextContent {
-                        kind_text: TextKind::Text,
-                        // 计数用 edits.len()；1 也写作 "block(s)"（当前稳定文案，改动需同步测试）。
-                        text: format!("Successfully replaced {} block(s) in {path}.", edits.len()),
-                        text_signature: None,
-                    })],
-                    details: JsonValue::Object(details),
-                    structured_content: None,
-                    usage: None,
-                    is_error: None,
-                    terminate: None,
-                })
-            })
-            .await
-            .map_err(operation_error)?
+                crate::lsp::edit_diagnostics::append_diagnostics(
+                    self.diagnostics_on_edit.as_ref(),
+                    &mut result,
+                    [real_path.as_path()],
+                    signal,
+                )
+                .await;
+                Ok(result)
+            };
+            if let Some(remote) = remote {
+                let key = remote
+                    .write_target(&absolute_path)
+                    .await
+                    .map_err(operation_error)?;
+                remote.mutations.with_key(key, mutate).await
+            } else {
+                try_with_file_mutation_queue(absolute_path.clone(), mutate)
+                    .await
+                    .map_err(operation_error)?
+            }
         })
     }
 }
 
 /// 创建 `edit` 的 [`ToolDefinition`]。
 ///
-/// TS: `createEditToolDefinition(cwd, options?)`。额外设置
-/// `renderShell: "self"` 与 `prepareArguments`。
+/// TS: `createEditToolDefinition(cwd, options?)`。
 ///
 /// `cwd` 只在没有真实上下文（或上下文 cwd 为空）时作为路径解析基准；`options.operations`
 /// 缺省为 [`LocalEditOperations`]。`RenderShell::SelfRender` 表示调用/结果由
@@ -750,7 +714,8 @@ pub fn create_edit_tool_definition(
 ) -> ToolDefinition {
     let options = options.unwrap_or_default();
     let contribution = edit_tool_system_prompt_contribution();
-    let renderers: ToolRenderers = edit_renderers();
+    #[cfg(feature = "tui")]
+    let renderers = edit_renderers();
     ToolDefinition {
         name: "edit".to_string(),
         label: "edit".to_string(),
@@ -765,6 +730,7 @@ pub fn create_edit_tool_definition(
         ),
         parameters: edit_parameters_schema(),
         constrained_sampling: Some(json_schema_prefer()),
+        #[cfg(feature = "tui")]
         render_shell: Some(RenderShell::SelfRender),
         prepare_arguments: Some(Arc::new(prepare_edit_arguments)),
         output_schema: None,
@@ -783,8 +749,11 @@ pub fn create_edit_tool_definition(
             execution_policy: options.execution_policy,
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
             diff_presenter: options.diff_presenter,
+            diagnostics_on_edit: options.diagnostics_on_edit,
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }

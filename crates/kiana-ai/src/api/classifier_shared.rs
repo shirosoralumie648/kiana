@@ -63,7 +63,11 @@
 //! - `post_json` 返回的 `ParsedBody` 在 OpenAI SDK 风格下可能是 `Undefined`/`Text`；
 //!   分类器路径用 `ParsedBody::into_json` 断言只可能是 JSON。
 
-use std::sync::{Arc, LazyLock, Mutex};
+mod transport;
+
+use self::transport::{classify_send_failure, diagnosed_transport_failure};
+
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -318,7 +322,7 @@ pub(crate) fn url_with_base(
 /// `kiana/<version> (<platform>; <runtime>; <arch>)` 形式；运行时探测失败（wasm 目标或
 /// 找不到 node/bun）时退化为 `kiana/<version> (browser)`。attribution 相关头只在 identity
 /// 显式提供 attribution 时出现；target 由 provider 名与 `base_url` 共同决定是否需要
-/// OpenRouter/NVIDIA/OpenCode 的专用头。
+/// OpenRouter/NVIDIA 的专用头。
 pub(crate) fn identity_headers(
     model: &Model,
     identity: Option<&ClientIdentity>,
@@ -389,22 +393,11 @@ fn request_headers(
     merge_header_sources(&sources)
 }
 
-/// 默认 `fetch`：`http/reqwest_client.rs` 的 [`HttpClient`] 实现（TS 的 `globalThis.fetch`）。
-///
-/// `LazyLock` 保证进程内只构造一次：成功时所有请求共享同一个 `Arc`（同一个 reqwest 连接池）；
-/// 构造失败时错误字符串同样被缓存，之后每次调用都返回同一个错误，不会反复重试初始化。
-static DEFAULT_HTTP_CLIENT: LazyLock<Result<Arc<dyn HttpClient>, String>> = LazyLock::new(|| {
-    crate::http::reqwest_client::ReqwestHttpClient::new()
-        .map(|client| client.shared())
-        .map_err(|error| error.message)
-});
-
 /// 取共享的默认客户端；初始化失败时把缓存的消息包成普通 [`ClassifierHttpError`]。
 fn default_http_client() -> Result<Arc<dyn HttpClient>, ClassifierHttpError> {
-    match &*DEFAULT_HTTP_CLIENT {
-        Ok(client) => Ok(Arc::clone(client)),
-        Err(message) => Err(ClassifierHttpError::new(message.clone())),
-    }
+    let client = crate::http::reqwest_client::try_default_reqwest_client()
+        .map_err(|error| ClassifierHttpError::new(error.message))?;
+    Ok(client)
 }
 
 fn signal_is_cancelled(signal: &Option<CancellationToken>) -> bool {
@@ -810,6 +803,12 @@ pub(crate) async fn post_json(
                         let body = match read_body_text(response.body).await {
                             Ok(body) => body,
                             Err(error) => {
+                                if let Some((diagnosis, provider_error)) =
+                                    diagnosed_transport_failure(&error)
+                                {
+                                    stash(&last_error, &diagnosis);
+                                    return Err(provider_error);
+                                }
                                 let failure =
                                     if is_timeout_failure(&error, effective_timeout_ms, &signal) {
                                         BodyReadFailure::Timeout
@@ -893,47 +892,11 @@ pub(crate) async fn post_json(
                             }
                         }
                     }
-                    // 传输层失败（连接/超时/取消）：Label 风格保留 fetch 原文案，只有超时
-                    // 改写；OpenAi 风格统一成 APIConnectionError 的两种文案，两者都可重试。
                     Err(error) => {
-                        let timed_out = is_timeout_failure(&error, effective_timeout_ms, &signal);
-                        let (error, retryable) = match style {
-                            // `AbortSignal.timeout` 的文案在调用方 signal 未中止时改写成
-                            // `Request timed out after <ms>ms`（可重试；status/headers 为空）。
-                            PostErrorStyle::Label(_) => {
-                                if timed_out {
-                                    (
-                                        timeout_error(
-                                            style,
-                                            effective_timeout_ms.expect("checked"),
-                                        ),
-                                        true,
-                                    )
-                                } else {
-                                    (ClassifierHttpError::new(error.message), false)
-                                }
-                            }
-                            // OpenAI SDK：连接失败/超时都是 `APIConnectionError`
-                            // （`APIError` 的 `status`/`headers` 属性存在但为 undefined，可重试）。
-                            PostErrorStyle::OpenAi => {
-                                let message = if timed_out {
-                                    "Request timed out."
-                                } else {
-                                    "Connection error."
-                                };
-                                (ClassifierHttpError::new(message), true)
-                            }
-                        };
+                        let (error, provider_error) =
+                            classify_send_failure(error, style, effective_timeout_ms, &signal);
                         stash(&last_error, &error);
-                        if retryable {
-                            Err(ProviderError {
-                                message: error.message.clone(),
-                                status: None,
-                                header: None,
-                            })
-                        } else {
-                            Err(provider_error_not_retryable(&error))
-                        }
+                        Err(provider_error)
                     }
                 }
             }

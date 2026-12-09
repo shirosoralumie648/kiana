@@ -2,13 +2,17 @@ mod common;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use common::TestTerminal;
 use kiana_tui::components::editor::{
     Editor, EditorImageAttachment, EditorOptions, EditorTheme, EditorTui, PasteCollapseConfig,
     PasteStore,
 };
+use kiana_tui::terminal::ProcessTerminal;
 use kiana_tui::terminal_colors::Terminal;
+use kiana_tui::text::visible_width;
+use kiana_tui::tui::Focusable;
 
 fn editor() -> Editor {
     let terminal: Rc<RefCell<Box<dyn Terminal>>> =
@@ -22,6 +26,98 @@ fn editor() -> Editor {
 
 fn paste(editor: &mut Editor, content: &str) {
     editor.handle_input_data(&format!("\x1b[200~{content}\x1b[201~"));
+}
+
+#[test]
+fn folded_paste_shows_first_line_expands_and_undoes() {
+    let mut editor = editor();
+    editor.set_focused(true);
+    let text = format!(
+        "数据库连接失败 {}\n{}",
+        "a".repeat(40),
+        "details\n".repeat(11)
+    );
+    paste(&mut editor, &text);
+    let marker = editor.get_text();
+    let wide = editor.render_editor(52);
+    assert!(wide.iter().any(|line| line.contains("数据库连接失败")));
+    assert!(wide.iter().any(|line| line.contains("expand")));
+    assert!(wide.iter().all(|line| visible_width(line) <= 52));
+    let narrow = editor.render_editor(18);
+    assert!(narrow.iter().all(|line| visible_width(line) <= 18));
+    assert!(!narrow.iter().any(|line| line.contains("expand")));
+
+    editor.handle_input_data("\x1be");
+    assert_eq!(editor.get_text(), text);
+    assert_eq!(editor.get_cursor(), (0, 0));
+    editor.handle_input_data("\x1f");
+    assert_eq!(editor.get_text(), marker);
+    assert_eq!(editor.get_expanded_text(), text);
+}
+
+#[test]
+fn every_delete_route_renumbers_and_restores_markers_on_undo() {
+    let first = "one\n".repeat(11);
+    let second = "two\n".repeat(11);
+    for (placement, delete) in [
+        ("\x05", "\x7f"),
+        ("\x01", "\x1b[3~"),
+        ("\x05", "\x17"),
+        ("\x01", "\x1bd"),
+        ("\x05", "\x15"),
+        ("\x01", "\x0b"),
+    ] {
+        let mut editor = editor();
+        paste(&mut editor, &first);
+        editor.handle_input_data("\n");
+        paste(&mut editor, &second);
+        editor.render_editor(80);
+        editor.handle_input_data("\x1b[A");
+        editor.handle_input_data(placement);
+        editor.handle_input_data(delete);
+        assert_eq!(editor.get_text(), "\n[paste #1 +12 lines]", "{delete:?}");
+        assert_eq!(editor.get_expanded_text(), format!("\n{second}"));
+        editor.handle_input_data("\x1f");
+        assert_eq!(editor.get_expanded_text(), format!("{first}\n{second}"));
+    }
+}
+
+#[test]
+fn yanking_removed_marker_keeps_its_payload_after_renumbering() {
+    let mut editor = editor();
+    let first = "from first\n".repeat(11);
+    let second = "from second\n".repeat(11);
+    paste(&mut editor, &first);
+    editor.handle_input_data("\n");
+    paste(&mut editor, &second);
+    editor.render_editor(80);
+    editor.handle_input_data("\x1b[A");
+    editor.handle_input_data("\x01");
+    editor.handle_input_data("\x0b");
+    editor.handle_input_data("\x19");
+    assert_eq!(editor.get_expanded_text(), format!("{first}\n{second}"));
+}
+
+#[test]
+fn legacy_terminal_multiline_reads_do_not_submit_editor_input() {
+    let editor = Rc::new(RefCell::new(editor()));
+    let submitted = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&submitted);
+    editor.borrow_mut().on_submit = Some(Box::new(move |text| {
+        observed.borrow_mut().push(text.to_owned());
+    }));
+    let mut terminal = ProcessTerminal::with_output(Box::new(std::io::sink()));
+    let input_editor = Rc::clone(&editor);
+    terminal.set_input_handler(Box::new(move |input| {
+        input_editor.borrow_mut().handle_input_data(input);
+    }));
+    terminal.query_and_enable_kitty_protocol();
+    terminal.feed_input_str("one\r\n\t中文\rtwo\r");
+    assert!(submitted.borrow().is_empty());
+    terminal.poll(Instant::now() + Duration::from_millis(120));
+    assert_eq!(editor.borrow().get_text(), "one\n    中文\ntwo\n");
+    terminal.feed_input_str("\r");
+    assert_eq!(submitted.borrow().as_slice(), &["one\n    中文\ntwo"]);
 }
 
 #[test]
@@ -133,12 +229,18 @@ fn attachment_markers_support_deletion_undo_and_submission() {
     };
     assert_eq!(editor.insert_image_attachment(image.clone()), 1);
     assert_eq!(editor.get_text(), "[Image #1]");
-    assert_eq!(editor.get_image_attachments(), [image.clone()]);
+    assert_eq!(
+        editor.get_image_attachments().as_slice(),
+        std::slice::from_ref(&image)
+    );
     editor.handle_input_data("\x7f");
     assert!(editor.get_image_attachments().is_empty());
     assert!(editor.get_text().starts_with("[Image #1"));
     editor.handle_input_data("\x1b[45;5u");
-    assert_eq!(editor.get_image_attachments(), [image.clone()]);
+    assert_eq!(
+        editor.get_image_attachments().as_slice(),
+        std::slice::from_ref(&image)
+    );
     let submitted = Rc::new(RefCell::new(None));
     let observed = Rc::clone(&submitted);
     editor.set_on_submit_with_images(Some(Box::new(move |text, images| {

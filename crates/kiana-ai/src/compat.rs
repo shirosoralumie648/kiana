@@ -42,8 +42,8 @@
 //! ## 调用方与全局状态
 //!
 //! 迁移期仍有若干下游直接使用本模块。以下为已知调用点（不是完整清单，例如）：
-//! `kiana-session` 调 `stream_simple` 与 `reset_api_providers`；`kiana-compaction` /
-//! `kiana-resources` 调 `complete_simple`；`kiana-builtin-extensions` 的本地 llama
+//! `kiana-session` 调 `stream_simple` 与 `reset_api_providers`；`kiana-session-core::compaction` /
+//! `kiana-resources` 调 `complete_simple`；`kiana-extensions::builtins` 的本地 llama
 //! provider 转发 `stream`/`stream_simple`；`kiana-config` 的 composer 用 `get_api_provider`
 //! 与 `extension_oauth_types`；`kiana-ext-api` 在公开的 `ProviderConfig.stream_simple`
 //! 暴露 `ApiStreamSimpleFunction` 并引用 `extension_oauth_types`；`kiana-extensions` 的

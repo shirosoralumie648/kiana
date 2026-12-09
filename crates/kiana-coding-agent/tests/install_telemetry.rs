@@ -7,13 +7,21 @@ use ops_support::{Workspace, code, run};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-async fn start(workspace: &Workspace, base: Option<String>, offline: Option<&str>) {
+async fn start(
+    workspace: &Workspace,
+    base: Option<String>,
+    telemetry: Option<&str>,
+    offline: Option<&str>,
+) {
     let mut command = workspace.command();
     command.args(["--mode", "rpc", "--no-session"]);
     command.env("KIANA_PACKAGE_DIR", &workspace.cwd);
     command.env_remove("KIANA_OFFLINE");
     if let Some(base) = base {
         command.env("KIANA_API_BASE_URL", base);
+    }
+    if let Some(telemetry) = telemetry {
+        command.env("KIANA_TELEMETRY", telemetry);
     }
     if let Some(offline) = offline {
         command.env("KIANA_OFFLINE", offline);
@@ -37,10 +45,10 @@ async fn service(status: u16, calls: u64) -> MockServer {
 }
 
 #[tokio::test]
-async fn triggers_without_changelog() {
+async fn env_opt_in_triggers_without_changelog_or_settings() {
     let workspace = Workspace::new();
     let mock = service(200, 1).await;
-    start(&workspace, Some(mock.uri()), None).await;
+    start(&workspace, Some(mock.uri()), Some("1"), None).await;
     assert_eq!(
         fs::read_to_string(workspace.agent.join(STAMP)).unwrap(),
         kiana_core::config::VERSION
@@ -52,29 +60,104 @@ async fn triggers_without_changelog() {
 #[tokio::test]
 async fn second_start_is_silent() {
     let workspace = Workspace::new();
+    fs::write(
+        workspace.agent.join("settings.json"),
+        r#"{"enableInstallTelemetry":true}"#,
+    )
+    .unwrap();
     let mock = service(200, 1).await;
-    start(&workspace, Some(mock.uri()), None).await;
-    start(&workspace, Some(mock.uri()), None).await;
+    start(&workspace, Some(mock.uri()), None, None).await;
+    start(&workspace, Some(mock.uri()), None, None).await;
     mock.verify().await;
 }
 
 #[tokio::test]
-async fn disabled_env_and_flag() {
+async fn default_config_is_silent() {
+    let workspace = Workspace::new();
     let mock = service(200, 0).await;
-    for (base, offline, settings) in [
-        (
-            Some(mock.uri()),
-            None,
-            r#"{"enableInstallTelemetry":false}"#,
-        ),
-        (Some(mock.uri()), Some("0"), "{}"),
-        (None, None, "{}"),
-    ] {
+    start(&workspace, Some(mock.uri()), None, None).await;
+    assert!(!workspace.agent.join(STAMP).exists());
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn env_opt_out_overrides_enabled_settings() {
+    let workspace = Workspace::new();
+    fs::write(
+        workspace.agent.join("settings.json"),
+        r#"{"enableInstallTelemetry":true}"#,
+    )
+    .unwrap();
+    let mock = service(200, 0).await;
+    start(&workspace, Some(mock.uri()), Some("0"), None).await;
+    assert!(!workspace.agent.join(STAMP).exists());
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn offline_or_missing_endpoint_prevents_reporting() {
+    let mock = service(200, 0).await;
+    for (base, offline) in [(Some(mock.uri()), Some("0")), (None, None)] {
         let workspace = Workspace::new();
-        fs::write(workspace.agent.join("settings.json"), settings).unwrap();
-        start(&workspace, base, offline).await;
+        start(&workspace, base, Some("1"), offline).await;
         assert!(!workspace.agent.join(STAMP).exists());
     }
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn embedded_offline_skips_report_without_mutating_environment() {
+    const CHILD: &str = "KIANA_TEST_EMBEDDED_OFFLINE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let code = tokio::task::LocalSet::new()
+            .run_until(async {
+                let code = kiana_coding_agent::main(
+                    ["--offline", "--mode", "rpc", "--no-session"]
+                        .map(String::from)
+                        .into(),
+                    None,
+                )
+                .await;
+                kiana_coding_agent::Output::process().flush().await;
+                code
+            })
+            .await;
+        assert_eq!(code, 0);
+        assert!(std::env::var_os("KIANA_OFFLINE").is_none());
+        assert!(std::env::var_os("KIANA_SKIP_VERSION_CHECK").is_none());
+        assert!(!kiana_core::config::offline_override_enabled());
+        return;
+    }
+
+    // Set up an isolated embedding process without modifying the test runner's environment.
+    let workspace = Workspace::new();
+    let mock = service(200, 0).await;
+    let template = workspace.command();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .env_clear()
+        .envs(
+            template
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .env_remove("KIANA_OFFLINE")
+        .env_remove("KIANA_SKIP_VERSION_CHECK")
+        .env("KIANA_PACKAGE_DIR", &workspace.cwd)
+        .env("KIANA_API_BASE_URL", mock.uri())
+        .env("KIANA_TELEMETRY", "1")
+        .env(CHILD, "1")
+        .current_dir(&workspace.cwd)
+        .stdin(std::process::Stdio::null())
+        .args([
+            "--exact",
+            "embedded_offline_skips_report_without_mutating_environment",
+        ]);
+    let result = tokio::task::spawn_blocking(move || run(&mut command))
+        .await
+        .unwrap();
+    code(&result, 0);
+    assert!(!workspace.agent.join(STAMP).exists());
     mock.verify().await;
 }
 
@@ -82,7 +165,7 @@ async fn disabled_env_and_flag() {
 async fn failure_is_silent() {
     let workspace = Workspace::new();
     let mock = service(500, 1).await;
-    start(&workspace, Some(mock.uri()), None).await;
+    start(&workspace, Some(mock.uri()), Some("1"), None).await;
     assert!(!workspace.agent.join(STAMP).exists());
     mock.verify().await;
 }

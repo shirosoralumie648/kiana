@@ -5,7 +5,6 @@ mod search_shell_test_support;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use kiana_agent_core::AgentToolResult;
 use kiana_config::settings::ShellSnapshotSettings;
 use kiana_core::shell::{CommandTransport, ShellConfig, get_shell_config};
@@ -46,10 +45,13 @@ impl LoginFixture {
             Some(BashToolOptions {
                 operations: Some(operations),
                 expose_session_environment: false,
-                settings_env: IndexMap::from([(
-                    "HOME".to_string(),
-                    self.home.to_str().expect("utf-8 HOME").to_string(),
-                )]),
+                spawn_hook: Some(Arc::new({
+                    let home = self.home.to_str().expect("utf-8 HOME").to_string();
+                    move |mut context| {
+                        context.env.insert("HOME".into(), home.clone());
+                        context
+                    }
+                })),
                 login,
                 ..BashToolOptions::default()
             }),
@@ -60,7 +62,7 @@ impl LoginFixture {
         execute(
             definition,
             json!({ "command": command }),
-            &TestContext::new(&self.cwd),
+            &TestContext::with_trust(&self.cwd, true),
         )
         .await
         .expect("shell returns a tool result")

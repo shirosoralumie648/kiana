@@ -2,7 +2,7 @@
 //!
 //! TS 断言 npm 包的 `bin`/`main`/`exports` 布局；Rust 版是纯二进制，不发布 npm 包，因此
 //! 改为断言：
-//! - 两个二进制 `kiana`/`kiana-rpc` 都存在且 `--version` 输出 workspace 版本（`0.1.0`）、退出码 0；
+//! - 两个二进制 `kiana`/`kiana-rpc` 都存在且 `--version` 输出 workspace 版本、退出码 0；
 //! - `get_package_dir()` 优先使用 `KIANA_PACKAGE_DIR`，README/docs/CHANGELOG 都位于其下；
 //! - 未设置 `KIANA_PACKAGE_DIR` 时回退到可执行文件所在目录（`target/debug/kiana` 上方没有
 //!   `package.json`，因此与 §G5.2 记录的发布要求一致）。

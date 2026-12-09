@@ -25,9 +25,6 @@
 //!   “重试/继续只记录必要的执行尝试，显式取消阻止恢复”；
 //! - `reference_project/hermes-agent/tools/checkpoint_maintenance.py` 的
 //!   持久化计数与保守清理。
-//!
-//! 接线说明：`kiana-durable` 的 inbox/scheduler 可以在 wire 阶段实现
-//! [`ExecutionStore`]，把同一份 claim/event 放进它的任务事务里；本模块不另造队列。
 
 use std::collections::HashMap;
 use std::fs;
@@ -994,6 +991,7 @@ impl FileLock {
             .write(true)
             .truncate(false)
             .open(path)?;
+        // SAFETY: file keeps the descriptor open for flock.
         let result = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
         if result != 0 {
             return Err(ExecutionStoreError::Io(std::io::Error::last_os_error()));
@@ -1006,6 +1004,7 @@ impl FileLock {
 impl Drop for FileLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
+        // SAFETY: self.file still owns the open descriptor while drop releases its lock.
         unsafe {
             let _ = flock(self.file.as_raw_fd(), LOCK_UN);
         }

@@ -64,8 +64,7 @@ use crate::cli::setup::{FatalStartupError, Output, Style, node_fs_error_message}
 
 /// `MIGRATION_GUIDE_URL`。
 ///
-/// 弃用警告末尾 `Migration guide: …` 一行使用该常量。URL 文本被
-/// `deprecation_warnings_print_the_exact_plain_lines` 逐字锁定，改动会让输出与 TS 不一致。
+/// 弃用警告末尾 `Migration guide: …` 一行使用该常量。CLI 输出测试覆盖该链接。
 pub const MIGRATION_GUIDE_URL: &str = "https://github.com/earendil-works/kiana/blob/main/packages/coding-agent/CHANGELOG.md#extensions-migration";
 /// `EXTENSIONS_DOC_URL`。
 ///

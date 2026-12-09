@@ -1,0 +1,318 @@
+//! AF-S2 workflow graph, checkpoint, and live-control lifecycle for governed Work.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use futures::stream::{FuturesUnordered, StreamExt};
+use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
+use serde_json::Value;
+
+use crate::fleet::{AgentId, AgentStatus, scope};
+use crate::workflow::{
+    AgentInvocation, CommandInvocation, CommandOutput, WorkflowDefinition, WorkflowHost,
+    WorkflowRun,
+};
+
+use super::dispatch::ActiveFleetAgents;
+use super::project::{blocked, invalid};
+use super::ultra_work::Exploration;
+use super::{PlanRevision, WorkActor, WorkPackage, WorkProject, WorkProjectError, WorkStrategy};
+
+pub struct WorkWorkflowRequest {
+    pub definition: WorkflowDefinition,
+    pub run_id: String,
+    pub inputs: Value,
+    pub checkpoints: WorkflowCheckpointStore,
+    /// One approved package template per worker role. Node inputs can narrow the template.
+    pub packages: Vec<WorkPackage>,
+}
+
+#[doc(hidden)]
+pub struct WorkWorkflowHost {
+    work: WorkProject,
+    revision: PlanRevision,
+    packages: BTreeMap<String, WorkPackage>,
+}
+
+impl WorkProject {
+    pub fn start_workflow(
+        &self,
+        actor: WorkActor,
+        request: WorkWorkflowRequest,
+    ) -> Result<WorkflowRun, WorkProjectError> {
+        let (host, write_scope) = self.prepare_workflow_host(actor, request.packages)?;
+        Ok(WorkflowRun::new(
+            request.definition,
+            request.run_id,
+            request.inputs,
+            write_scope,
+            request.checkpoints,
+            Rc::new(host),
+        )?)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_workflow_host(
+        &self,
+        actor: WorkActor,
+        approved_packages: Vec<WorkPackage>,
+    ) -> Result<(WorkWorkflowHost, Vec<String>), WorkProjectError> {
+        let revision = self.dispatch_revision()?;
+        let mut packages = BTreeMap::new();
+        for package in approved_packages {
+            self.prepare_request(actor, revision, &package)?;
+            if packages
+                .insert(package.charter.base_template.clone(), package)
+                .is_some()
+            {
+                return Err(invalid(
+                    "workflow requires unique charter templates by role",
+                ));
+            }
+        }
+        let host = WorkWorkflowHost {
+            work: self.clone(),
+            revision,
+            packages,
+        };
+        Ok((host, self.0.authority.rules.write_scope.clone()))
+    }
+}
+
+impl WorkWorkflowHost {
+    #[doc(hidden)]
+    pub fn check_revision(&self) -> Result<(), WorkProjectError> {
+        if self.work.dispatch_revision()? != self.revision {
+            return Err(blocked("workflow's Work plan revision is stale"));
+        }
+        Ok(())
+    }
+
+    fn prepare(&self, invocation: &AgentInvocation) -> Result<WorkPackage, WorkProjectError> {
+        self.check_revision()?;
+        let mut package = self
+            .packages
+            .get(&invocation.role)
+            .cloned()
+            .ok_or_else(|| {
+                blocked(format!(
+                    "workflow has no signed charter for {}",
+                    invocation.role
+                ))
+            })?;
+        let overrides = &mut package.charter.overrides;
+        if invocation
+            .model
+            .as_ref()
+            .is_some_and(|model| overrides.model.as_ref() != Some(model))
+            || invocation
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| overrides.thinking.as_ref() != Some(thinking))
+            || !scope::within(
+                &invocation.write_scope,
+                overrides.write_scope.as_deref().unwrap_or_default(),
+            )
+        {
+            return Err(blocked("workflow node exceeds its signed charter"));
+        }
+        if invocation.isolation.is_some() {
+            if package.isolation == Some(crate::subagent::IsolationMode::Worktree)
+                && invocation.isolation != Some(crate::subagent::IsolationMode::Worktree)
+            {
+                return Err(blocked(
+                    "workflow node cannot weaken its charter's isolation",
+                ));
+            }
+            package.isolation = invocation.isolation;
+        }
+        overrides.write_scope = Some(invocation.write_scope.clone());
+        package.task.push_str(&format!(
+            "\n\n{}\n\nWorkflow inputs:\n{}\n\nOutput schema:\n{}",
+            invocation.prompt,
+            kiana_json::stringify_native(&invocation.inputs),
+            kiana_json::stringify_native(&invocation.output_schema),
+        ));
+        Ok(package)
+    }
+
+    async fn finish(&self, id: AgentId) -> Result<Value, String> {
+        let (agent, read) = self
+            .work
+            .collect(WorkActor::MasterPm, id)
+            .await
+            .map_err(error_text)?;
+        self.check_revision().map_err(error_text)?;
+        if agent.status != AgentStatus::Completed {
+            return Err(read.receipt.map_or_else(
+                || format!("fleet agent {id} ended with {:?}", agent.status),
+                |receipt| receipt.conclusion,
+            ));
+        }
+        Ok(read.output.unwrap_or(Value::Null))
+    }
+
+    async fn finish_member(&self, id: AgentId, member: AgentInvocation) -> Result<Value, String> {
+        let mut first = Some(id);
+        let mut remaining = member.retries;
+        loop {
+            let attempt = async {
+                let value = match first.take() {
+                    Some(id) => self.finish(id).await?,
+                    None => self.agent(member.clone()).await?,
+                };
+                output_schema(&member, value)
+            };
+            let result = match member.timeout_ms {
+                Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(format!("fleet node exceeded its {ms} ms timeout"))),
+                None => attempt.await,
+            };
+            if result.is_ok() || remaining == 0 {
+                return result;
+            }
+            if self
+                .work
+                .fleet()
+                .inspect(id)
+                .is_ok_and(|agent| !agent.status.is_terminal())
+            {
+                self.work
+                    .fleet()
+                    .cancel(id, crate::fleet::CancelPolicy::Retain)
+                    .await
+                    .map_err(error_text)?;
+            }
+            remaining -= 1;
+        }
+    }
+
+    async fn compare_hypotheses(
+        &self,
+        members: Vec<AgentInvocation>,
+        packages: Vec<WorkPackage>,
+        first_pass: bool,
+    ) -> Result<Vec<Value>, String> {
+        if first_pass || members.iter().any(|member| member.retries != 0) {
+            return Err("Ultra-Work compares all declared first-round candidates; use aggregate all without automatic retries".into());
+        }
+        let reviewer = self
+            .packages
+            .get("reviewer")
+            .cloned()
+            .ok_or("Ultra-Work requires a signed reviewer package")?;
+        let alternatives = members
+            .iter()
+            .zip(packages)
+            .map(|(member, package)| {
+                Ok(Exploration {
+                    hypothesis: hypothesis_field(&member.inputs, "hypothesis")?,
+                    falsification: hypothesis_field(&member.inputs, "falsification")?,
+                    package,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let timeouts: Vec<_> = members.iter().map(|member| member.timeout_ms).collect();
+        let results = self
+            .work
+            .compare_explorations(alternatives, reviewer, &timeouts)
+            .await
+            .map_err(error_text)?;
+        results
+            .explorations
+            .into_iter()
+            .zip(members)
+            .map(|(candidate, member)| {
+                if candidate.agent.status != AgentStatus::Completed {
+                    return Err(format!(
+                        "exploration {} ended with {:?}",
+                        candidate.agent.agent_id, candidate.agent.status
+                    ));
+                }
+                output_schema(&member, candidate.output.unwrap_or_default())
+            })
+            .collect()
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl WorkflowHost for WorkWorkflowHost {
+    async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String> {
+        let package = self.prepare(&invocation).map_err(error_text)?;
+        let id = self
+            .work
+            .dispatch(WorkActor::MasterPm, package)
+            .await
+            .map_err(error_text)?;
+        let _active = ActiveFleetAgents::new(self.work.fleet(), vec![id]);
+        self.finish(id).await
+    }
+
+    async fn command(&self, _invocation: CommandInvocation) -> Result<CommandOutput, String> {
+        self.check_revision().map_err(error_text)?;
+        Err("no Work command executor was authorized".into())
+    }
+
+    async fn fleet(
+        &self,
+        members: Vec<AgentInvocation>,
+        first_pass: bool,
+    ) -> Result<Vec<Value>, String> {
+        let packages = members
+            .iter()
+            .map(|member| self.prepare(member))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error_text)?;
+        if self.work.strategy() == WorkStrategy::UltraWork {
+            return self.compare_hypotheses(members, packages, first_pass).await;
+        }
+        let ids = self
+            .work
+            .dispatch_batch(WorkActor::MasterPm, packages)
+            .await
+            .map_err(error_text)?;
+        let _active = ActiveFleetAgents::new(self.work.fleet(), ids.clone());
+        let running = ids
+            .into_iter()
+            .zip(members)
+            .map(|(id, member)| self.finish_member(id, member));
+        if !first_pass {
+            return futures::future::join_all(running)
+                .await
+                .into_iter()
+                .collect();
+        }
+        let mut pending = running.collect::<FuturesUnordered<_>>();
+        let mut last_error = "fleet has no members".to_owned();
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(value) => return Ok(vec![value]),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    }
+}
+
+fn hypothesis_field(inputs: &Value, name: &str) -> Result<String, String> {
+    inputs
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Ultra-Work requires a string {name} in every candidate's inputs"))
+}
+
+fn output_schema(member: &AgentInvocation, value: Value) -> Result<Value, String> {
+    if member.output_schema.is_null()
+        || kiana_ai::utils::validation::check_json_schema(&member.output_schema, &value)
+    {
+        Ok(value)
+    } else {
+        Err("output does not match the declared workflow schema".into())
+    }
+}
+
+fn error_text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}

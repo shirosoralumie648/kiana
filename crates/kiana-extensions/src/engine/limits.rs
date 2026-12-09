@@ -178,6 +178,15 @@ impl InterruptState {
         self.origin.elapsed().as_millis() as u64
     }
 
+    /// 排除同步宿主 I/O 耗时，仍保留外部中断和进入宿主前已消耗的 JS 预算。
+    pub(crate) fn pause(&self) -> WatchdogPause<'_> {
+        WatchdogPause {
+            state: self,
+            started_ms: self.now_ms(),
+            deadline_ms: self.deadline_ms.swap(0, Ordering::Relaxed),
+        }
+    }
+
     /// 是否已触发中断（标志置位或截止时间已过）。
     ///
     /// 两个条件相互独立且都是 sticky：外部标志要 `clear_interrupt` 才清除；截止时刻
@@ -189,6 +198,23 @@ impl InterruptState {
         }
         let deadline = self.deadline_ms.load(Ordering::Relaxed);
         deadline != 0 && self.now_ms() > deadline
+    }
+}
+
+pub(crate) struct WatchdogPause<'a> {
+    state: &'a InterruptState,
+    started_ms: u64,
+    deadline_ms: u64,
+}
+
+impl Drop for WatchdogPause<'_> {
+    fn drop(&mut self) {
+        let mut deadline = self.deadline_ms;
+        if deadline != 0 && self.started_ms <= deadline {
+            let paused_ms = self.state.now_ms().saturating_sub(self.started_ms);
+            deadline = deadline.saturating_add(paused_ms);
+        }
+        self.state.deadline_ms.store(deadline, Ordering::Relaxed);
     }
 }
 
@@ -264,9 +290,12 @@ pub(crate) fn enter_watchdog(engine: &super::JsEngine) -> WatchdogScope<'_> {
     let expired = previous != 0 && state.now_ms() > previous;
     let installed = (previous == 0 || expired) && !engine.shared.config.watchdog.is_zero();
     if installed {
-        // 毫秒粒度：亚毫秒部分被截断；`as u64` 对超过 u64 毫秒的极端 Duration 会按模
-        // 截断（正常配置远小于该范围）。
-        let watchdog_ms = engine.shared.config.watchdog.as_millis() as u64;
+        let watchdog_ms = engine
+            .shared
+            .config
+            .watchdog
+            .as_millis()
+            .clamp(1, u64::MAX as u128) as u64;
         // saturating_add：极端大的 watchdog 不会回绕成“过去”的时刻。
         let deadline = state.now_ms().saturating_add(watchdog_ms);
         state.deadline_ms.store(deadline, Ordering::Relaxed);
@@ -316,6 +345,10 @@ impl Drop for DeadlineGuard<'_> {
 }
 
 impl super::JsEngine {
+    pub(crate) fn watchdog_handle(&self) -> Arc<InterruptState> {
+        Arc::clone(&self.shared.interrupt)
+    }
+
     /// 设置显式 deadline（覆盖默认看门狗），相对当前时刻。
     ///
     /// 与 [`super::JsEngine::with_deadline`] / [`super::JsEngine::deadline_guard`] 不同，

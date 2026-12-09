@@ -8,8 +8,8 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxToolCallOptions, faux_assistant_message, faux_tool_call_with,
 };
 use kiana_ai::types::{Message, StopReason, ToolResultMessage};
-use kiana_hooks::HookEvent;
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_policy::hooks::HookEvent;
+use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
@@ -186,7 +186,10 @@ async fn ask_approved_call_emits_pre_tool_use() {
 async fn extension_tool_emits_pre_tool_use() {
     run(async {
         let fixture = sdk_fixture(Some(settings(hook_settings("direct_target", "bypass")))).await;
-        kiana_extensions::loader::install(fixture.engine.rc()).expect("loader install");
+        let mut grants = kiana_extensions::loader::js_host::JsHostConfig::default();
+        grants.capabilities.session_mutate = true;
+        kiana_extensions::loader::install_with_host_config(fixture.engine.rc(), &grants)
+            .expect("loader install");
         let path = Path::new(&fixture.cwd).join("direct.ts");
         std::fs::write(&path, r#"
             export default function(kiana) {
@@ -206,6 +209,7 @@ async fn extension_tool_emits_pre_tool_use() {
                 });
             }
         "#).expect("extension source");
+        #[allow(clippy::arc_with_non_send_sync, reason = "The loader API requires Arc and the JS runtime stays on the LocalSet")]
         let loader: Arc<dyn ResourceLoader> = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
             cwd: fixture.cwd.clone(),
             agent_dir: fixture.agent_dir.clone(),

@@ -16,7 +16,7 @@ fn mode_with_terminal(
     host: common::RuntimeHost,
     terminal: common::TestTerminal,
 ) -> (InteractiveMode, tempfile::TempDir, common::TestEngine) {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mode = InteractiveMode::new(
         host.runtime,
         InteractiveModeOptions {

@@ -1,8 +1,7 @@
-//! 对应 packages/evals（私有）：docker 化评测运行器与报告。
+//! Rust 原生评测、离线基准与历史文档 A/B 评测。
 //!
-//! TS 源：packages/evals/src/{cli,docker,harness,plan,report}.ts
-//!
-//! 模块一一对应 TS 文件；入口是 `main.rs`（薄壳，逻辑在 [`cli`]）。
+//! 入口在 [`cli`]。`native` 运行 Rust 任务套件，`docker` 评测 Rust `kiana` 二进制，
+//! `ci-redteam` 和 `momento-bench` 运行离线基准。以下文档 A/B 流程由 `legacy-docs-ab` 启动。
 //!
 //! # 这个 crate 解决什么问题
 //!
@@ -75,8 +74,6 @@
 //!   整个运行。
 //! - 全流程串行：两个变体的发现、每个任务的容器运行都是顺序执行；[`docker`] 用同步
 //!   `Command` 等待子进程且没有超时/取消接口，在 async 函数里调用会阻塞当前 tokio 线程。
-//! - [`harness`] 直接改进程级环境变量（`HOME` / `USERPROFILE` /
-//!   `KIANA_CODING_AGENT_DIR`）并在结束时恢复；调用方必须保证期间没有并发的环境读者。
 //!
 //! # 阅读顺序
 //!
@@ -84,11 +81,47 @@
 //! 容器、Node 错误文本）→ [`report`]（观测归一与比较报告）。[`harness`] 不在主流程上，
 //! 可最后单独阅读；`tests/` 演示如何用假 docker 与临时目录驱动整条链路。
 
+pub mod ci_redteam;
 pub mod cli;
 pub mod docker;
 pub mod harness;
+pub mod metrics;
+pub mod momento_bench;
 pub mod native;
 pub mod plan;
+pub mod pm_v2_ablation;
 pub mod report;
+pub mod work_d1;
+pub mod work_d2;
 pub mod work_d2_ablation;
+pub mod work_d3;
 pub mod work_d3_acceptance_bench;
+pub mod work_d4;
+pub mod work_pm_v2;
+
+fn stringify<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    Ok(kiana_json::js_object::stringify(&serde_json::to_value(
+        value,
+    )?))
+}
+
+fn stringify_pretty<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    let value = serde_json::to_value(value)?;
+    Ok(kiana_json::js_object::stringify_pretty(&value, 2))
+}
+
+#[cfg(test)]
+mod serialization_tests {
+    #[test]
+    fn persisted_numbers_and_numeric_keys_follow_javascript() {
+        let value = serde_json::json!({"10": 0.000005, "2": 1.0});
+        assert_eq!(
+            super::stringify(&value).unwrap(),
+            r#"{"2":1,"10":0.000005}"#
+        );
+        assert_eq!(
+            super::stringify_pretty(&value).unwrap(),
+            "{\n  \"2\": 1,\n  \"10\": 0.000005\n}"
+        );
+    }
+}

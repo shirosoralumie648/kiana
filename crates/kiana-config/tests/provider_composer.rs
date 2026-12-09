@@ -307,7 +307,7 @@ fn no_auth() -> ProviderAuth {
 async fn load_config(value: Value) -> (TempDir, ModelConfig) {
     let directory = TempDir::new().expect("tempdir");
     let path = directory.path().join("models.json");
-    std::fs::write(&path, serde_json::to_string(&value).unwrap()).expect("write");
+    std::fs::write(&path, kiana_json::stringify(&value)).expect("write");
     let config = ModelConfig::load(Some(&path.to_string_lossy())).await;
     assert_eq!(config.get_error(), None);
     (directory, config)
@@ -868,7 +868,7 @@ async fn multiple_missing_environment_variables_use_the_plural_message() {
 }
 
 #[tokio::test]
-async fn command_api_key_failure_and_cache() {
+async fn command_api_key_requires_a_trusted_models_file() {
     clear_api_key_cache();
     let (_dir, config) = load_config(json!({
         "providers": {"demo": {"baseUrl": "http://x", "apiKey": "!exit 1"}}
@@ -885,9 +885,8 @@ async fn command_api_key_failure_and_cache() {
             signal: &signal,
         })
         .await
-        .unwrap()
-        .expect("commands are reported as configured");
-    assert_eq!(check.source.as_deref(), Some("configured API key"));
+        .unwrap();
+    assert!(check.is_none());
     let error = auth
         .resolve(ApiKeyAuthInput {
             ctx: &ctx,
@@ -896,10 +895,7 @@ async fn command_api_key_failure_and_cache() {
         })
         .await
         .expect_err("command fails");
-    assert_eq!(
-        error.message,
-        "Failed to resolve API key for provider \"demo\" from shell command: <command> (exit code 1)"
-    );
+    assert!(error.message.contains("requires a trusted source"));
     clear_api_key_cache();
 }
 

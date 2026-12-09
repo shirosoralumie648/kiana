@@ -1,6 +1,8 @@
 //! WP09-AC11 与 AC13 的会话入口和文件系统验收。
 
 mod common;
+#[path = "common/large_stack.rs"]
+mod large_stack;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +23,7 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::{AssistantContentBlock, StopReason, UserContentBlock};
 use kiana_ext_api::tool_types::{ToolAnnotations, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
-use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use serde_json::{Value, json};
@@ -342,29 +344,35 @@ async fn assert_denied(harness: &Harness, tool: &str, args: Value, reason: &str)
     ));
 }
 
-#[tokio::test]
-async fn plan_mode_blocks_write_tools_end_to_end() {
-    run(async {
+#[test]
+fn plan_mode_blocks_write_tools_end_to_end() {
+    large_stack::run(|| async {
         for patch_model in [false, true] {
             let mut settings = settings_from_json(json!({
                 "permissions": {"mode": "default"},
                 "planning": {"planMode": "approval", "readOnlyShell": {"enabled": false}},
             }));
             if patch_model {
-                settings.extra.insert("tools".into(), json!({"applyPatch": {"models": ["*"]}}));
+                settings
+                    .extra
+                    .insert("tools".into(), json!({"applyPatch": {"models": ["*"]}}));
             }
             let mut mcp_tool = simple_tool_definition(MCP_WRITE, "Write a file", None);
             mcp_tool.parameters = json!({
                 "type": "object", "required": ["path"],
                 "properties": {"path": {"type": "string"}}
             });
-            mcp_tool.annotations = Some(ToolAnnotations { read_only_hint: Some(false), ..Default::default() });
+            mcp_tool.annotations = Some(ToolAnnotations {
+                read_only_hint: Some(false),
+                ..Default::default()
+            });
             mcp_tool.execute = Arc::new(McpWrite);
             let harness = create_harness(HarnessOptions {
                 settings: Some(settings),
                 custom_tools: vec![mcp_tool],
                 ..Default::default()
-            }).await;
+            })
+            .await;
             let workdir = harness.session.session_cwd();
             let root = Path::new(&workdir);
             fs::write(root.join("original.txt"), b"workspace needle\n").unwrap();
@@ -372,16 +380,29 @@ async fn plan_mode_blocks_write_tools_end_to_end() {
             let outside_file = outside.path().join("outside.txt");
             fs::write(&outside_file, b"outside").unwrap();
             let editor = if patch_model { "apply_patch" } else { "edit" };
-            let active = [ENTER, "read", "ls", "grep", "write", editor, "bash", MCP_WRITE];
-            harness.session.set_active_tools_by_name(active.map(str::to_owned).to_vec());
-            harness.session.add_permission_rules([PermissionRule::tool("*", RuleDecision::Allow)]);
+            let active = [
+                ENTER, "read", "ls", "grep", "write", editor, "bash", MCP_WRITE,
+            ];
+            harness
+                .session
+                .set_active_tools_by_name(active.map(str::to_owned).to_vec());
+            harness
+                .session
+                .add_permission_rules([PermissionRule::tool("*", RuleDecision::Allow)]);
 
             if !patch_model {
-                harness.session.set_permission_mode(PermissionMode::ReadOnly);
+                harness
+                    .session
+                    .set_permission_mode(PermissionMode::ReadOnly);
                 assert!(!harness.session.plan_state().plan_mode);
                 let before = snapshot(root);
-                assert_denied(&harness, "write", json!({"path": "ordinary.txt", "content": "x"}),
-                    "Permission mode 'read-only' does not allow write actions (tool 'write').").await;
+                assert_denied(
+                    &harness,
+                    "write",
+                    json!({"path": "ordinary.txt", "content": "x"}),
+                    "Permission mode 'read-only' does not allow write actions (tool 'write').",
+                )
+                .await;
                 assert_eq!(snapshot(root), before);
                 harness.session.set_permission_mode(PermissionMode::Default);
             }
@@ -394,7 +415,11 @@ async fn plan_mode_blocks_write_tools_end_to_end() {
                 json!({"path": "original.txt", "edits": [{"oldText": "workspace needle", "newText": "changed"}]})
             };
             for (tool, action, args) in [
-                ("write", "write", json!({"path": "new.txt", "content": "changed"})),
+                (
+                    "write",
+                    "write",
+                    json!({"path": "new.txt", "content": "changed"}),
+                ),
                 (editor, "write", editing),
                 (MCP_WRITE, "mcp", json!({"path": root.join("mcp.txt")})),
             ] {
@@ -404,37 +429,67 @@ async fn plan_mode_blocks_write_tools_end_to_end() {
                 assert_eq!(snapshot(root), before, "{tool}");
             }
 
-            assert_denied(&harness, "bash", json!({"command": "ls"}),
-                "bash command is not read-only: enabled_false").await;
+            assert_denied(
+                &harness,
+                "bash",
+                json!({"command": "ls"}),
+                "bash command is not read-only: enabled_false",
+            )
+            .await;
             assert_denied(&harness, "read", json!({"path": outside_file}),
                 "read-only mode only allows reads inside the workspace; the target is outside or cannot be proven inside.").await;
             for (tool, args, expected) in [
                 ("read", json!({"path": "original.txt"}), "workspace needle"),
                 ("ls", json!({"path": "."}), "original.txt"),
-                ("grep", json!({"path": ".", "pattern": "needle"}), "workspace needle"),
+                (
+                    "grep",
+                    json!({"path": ".", "pattern": "needle"}),
+                    "workspace needle",
+                ),
             ] {
                 let (is_error, text) = call(&harness, tool, args).await;
                 assert!(!is_error && text.contains(expected), "{tool}: {text}");
             }
             assert_eq!(snapshot(root), before);
 
-            harness.settings_manager.set_cli_overrides(json!({"planning": {"readOnlyShell": {"enabled": true}}}));
-            harness.session.set_permission_mode(PermissionMode::ReadOnly);
-            assert_denied(&harness, "bash", json!({"command": "touch touched.txt"}),
-                "bash command is not read-only: not_allowlisted").await;
+            harness
+                .settings_manager
+                .set_cli_overrides(json!({"planning": {"readOnlyShell": {"enabled": true}}}));
+            harness
+                .session
+                .set_permission_mode(PermissionMode::ReadOnly);
+            assert_denied(
+                &harness,
+                "bash",
+                json!({"command": "touch touched.txt"}),
+                "bash command is not read-only: not_allowlisted",
+            )
+            .await;
             let (is_error, text) = call(&harness, "bash", json!({"command": "ls"})).await;
             assert!(!is_error && text.contains("original.txt"), "{text}");
             assert_eq!(snapshot(root), before);
             harness.settings_manager.set_cli_overrides(json!({
                 "planning": {"readOnlyShell": {"enabled": true, "allow": ["pwd"], "deny": ["pwd"]}}
             }));
-            harness.session.set_permission_mode(PermissionMode::ReadOnly);
-            assert_denied(&harness, "bash", json!({"command": "ls"}),
-                "bash command is not read-only: not_allowlisted").await;
-            assert_denied(&harness, "bash", json!({"command": "pwd"}),
-                "bash command is not read-only: denied").await;
+            harness
+                .session
+                .set_permission_mode(PermissionMode::ReadOnly);
+            assert_denied(
+                &harness,
+                "bash",
+                json!({"command": "ls"}),
+                "bash command is not read-only: not_allowlisted",
+            )
+            .await;
+            assert_denied(
+                &harness,
+                "bash",
+                json!({"command": "pwd"}),
+                "bash command is not read-only: denied",
+            )
+            .await;
             assert_eq!(snapshot(root), before);
             harness.cleanup();
         }
-    }).await;
+    });
 }

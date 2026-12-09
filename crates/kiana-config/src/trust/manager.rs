@@ -4,12 +4,11 @@
 //!
 //! `trust.json` 只保存 `true | false | null`；键按 **JS 默认字符串排序**（UTF-16 码元比较，
 //! 不是 Rust 的字节/字符序）写出，格式为 `JSON.stringify(sorted, null, 2) + "\n"`（**有**末尾
-//! 换行，与 settings/auth 不同）。锁：对 trust 目录加锁，但锁文件是 `<trust.json>.lock`
-//! （`lockfilePath: ${path}.lock`）。
+//! 换行，与 settings/auth 不同）。写入使用独立的内核文件锁。
 //!
 //! # 这个文件解决什么问题
 //!
-//! 运行时（`kiana-coding-agent` 的启动信任解析、`kiana-builtin-extensions` 的 MCP 命令）需要
+//! 运行时（`kiana-coding-agent` 的启动信任解析、`kiana-extensions::builtins` 的 MCP 命令）需要
 //! 知道某个项目目录“是否被用户信任”，以决定能否加载项目本地的配置与扩展。本文件把用户的
 //! 决定持久化到 agent 目录下的 `trust.json`，并提供三种查询：沿目录树向上继承的最近决定、
 //! 决定所在目录、以及 UI 用的候选选项。真正的判定顺序在
@@ -31,16 +30,8 @@
 //!
 //! # 读写流程与并发
 //!
-//! `get_entry` 与 `set_many` 共用 1–3 的 gate/建目录/文件锁流程：
-//! 1. 取进程内 `gate`（相同 trust 路径的实例共享；`std::sync::Mutex` 中毒后
-//!    取回内部值继续）；
-//! 2. `create_dir_all(dirname(trust_path))` —— 因此**只读的 `get` 也会创建 agent 目录**；
-//! 3. 以 `<trust.json>.lock` 为锁目录加同步文件锁（[`crate::auth::lock`]）：最多 10 次、
-//!    每次间隔 20 ms，只重试 ELOCKED；超过窗口后错误文案是
-//!    `Lock file is already being held`；
-//! 4. `get_entry` 随后只读取文件；`set_many` 才继续读文件 → 修改内存表 → 整份重写。
-//!
-//! 跨进程互斥由目录锁保证，竞争超过重试窗口时返回错误。
+//! 读取打开原子快照，不创建目录或锁文件。写入持有进程内 gate 与跨进程内核锁，
+//! 读出当前快照、应用更新后原子替换。
 //!
 //! # 失败模式
 //!
@@ -69,7 +60,7 @@ use kiana_core::text::strip_bom;
 use serde_json::{Map, Value};
 
 use crate::atomic_file::{
-    AtomicWriteMode, WritePhase, acquire_lock_sync_with_retry_at, replace_atomic,
+    AtomicWriteMode, WritePhase, acquire_lock_sync_with_retry, replace_atomic,
 };
 
 /// `ProjectTrustDecision = boolean | null`。
@@ -496,11 +487,7 @@ fn node_io_write(path: &Path, error: &std::io::Error) -> String {
     crate::auth::storage::node_io_error("write", path, error)
 }
 
-/// `acquireTrustLockSync(path)`：对目录加锁、锁文件为 `${path}.lock`、10×20 ms 仅重试 ELOCKED。
-///
-/// 锁目标目录是 `dirname(path)`，锁目录固定为 `${path}.lock`（proper-lockfile 的
-/// `lockfilePath`）。目录锁要求父目录已存在，所以先 `create_dir_all`。`guard` 在 `f` 返回后
-/// drop 释放，`f` 返回 `Err` 时同样释放；进程内 `gate` 在文件锁之后才释放。
+/// 在内核互斥锁内完成信任文件的读改写。
 fn with_trust_file_lock<T>(
     path: &str,
     f: impl FnOnce() -> Result<T, TrustError>,
@@ -508,12 +495,9 @@ fn with_trust_file_lock<T>(
     let trust_dir = dirname(path);
     fs::create_dir_all(&trust_dir)
         .map_err(|error| TrustError::new(node_io_mkdir(&trust_dir, &error)))?;
-    let lockfile_path = format!("{path}.lock");
-    let guard = acquire_lock_sync_with_retry_at(Path::new(&trust_dir), Path::new(&lockfile_path))
+    let _guard = acquire_lock_sync_with_retry(Path::new(path))
         .map_err(|error| TrustError::new(error.to_string()))?;
-    let result = f();
-    drop(guard);
-    result
+    f()
 }
 
 /// 检查 `cwd` 是否有触发项目信任判定的资源。
@@ -598,7 +582,7 @@ impl ProjectTrustStore {
     /// `get(cwd)`：最近的有效决定，没有则 `None`（TS 的 `null`）。
     ///
     /// 从 `cwd` 起逐级向上直到根，`null` 项被跳过。`None` 只表示“没有任何决定”，不表示
-    /// 不信任（不信任是 `Some(false)`）。读文件、解析或加锁失败都以 [`TrustError`] 返回。
+    /// 不信任（不信任是 `Some(false)`）。读文件或解析失败都以 [`TrustError`] 返回。
     pub fn get(&self, cwd: &str) -> Result<ProjectTrustDecision, TrustError> {
         Ok(self.get_entry(cwd)?.map(|entry| entry.decision))
     }
@@ -608,11 +592,8 @@ impl ProjectTrustStore {
     /// 返回的 `path` 是决定实际所在的目录，可能不等于 `cwd`（继承自父目录时是祖先路径），
     /// UI 用它显示 “inherited from ...”。
     pub fn get_entry(&self, cwd: &str) -> Result<Option<ProjectTrustStoreEntry>, TrustError> {
-        let _guard = lock_state(&self.gate);
-        with_trust_file_lock(&self.trust_path, || {
-            let data = read_trust_file(&self.trust_path)?;
-            Ok(find_nearest_trust_entry(&data, cwd))
-        })
+        let data = read_trust_file(&self.trust_path)?;
+        Ok(find_nearest_trust_entry(&data, cwd))
     }
 
     /// `set(cwd, decision)`。

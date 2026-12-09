@@ -5,79 +5,61 @@
 //!
 //! ## 环境变量与全局单例
 //!
-//! TS 的 `withEnv()` 先清空 `ENV_KEYS` 再注入，退出时还原。Rust 侧用同样的做法
-//! （[`kiana_tui::terminal_image::clear_capability_env`]），并由 [`EnvGuard`] 持有进程级互斥锁，
-//! 保证同一进程内的环境变量修改互不干扰。`cargo test` 默认多线程，因此**所有**读写环境的
-//! 用例都必须先取 [`env_lock`]。
+//! 读环境的用例在子进程执行。子进程先清除继承的终端变量，再应用该用例的覆盖。
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::{env, panic::Location, process::Command};
 
 use kiana_tui::terminal_image::{
-    CapabilityOverrides, CellDimensions, ImageDimensions, ImageProtocol, ImageRenderOptions,
-    KittyImageMetadata, TerminalCapabilities, calculate_image_cell_size,
+    CAPABILITY_ENV_KEYS, CapabilityOverrides, CellDimensions, ImageDimensions, ImageProtocol,
+    ImageRenderOptions, KittyImageMetadata, TerminalCapabilities, calculate_image_cell_size,
     calculate_image_cell_size_default, calculate_image_rows, calculate_image_rows_default,
-    clear_capability_env, crop_kitty_image_line, delete_all_kitty_images,
-    delete_all_kitty_placements, delete_kitty_image, encode_iterm2, encode_kitty, get_capabilities,
-    get_cell_dimensions, get_gif_dimensions, get_image_dimensions, get_jpeg_dimensions,
-    get_kitty_image_metadata, get_kitty_image_placement, get_kitty_image_placement_rows,
-    get_max_kitty_image_rows, get_png_dimensions, get_webp_dimensions, hyperlink, image_fallback,
-    is_image_line, register_kitty_image_metadata, render_image, reset_capabilities_cache,
-    restore_capability_env, set_capabilities, set_capability_env, set_capability_overrides,
-    set_cell_dimensions,
+    crop_kitty_image_line, delete_all_kitty_images, delete_all_kitty_placements,
+    delete_kitty_image, encode_iterm2, encode_kitty, get_capabilities, get_cell_dimensions,
+    get_gif_dimensions, get_image_dimensions, get_jpeg_dimensions, get_kitty_image_metadata,
+    get_kitty_image_placement, get_kitty_image_placement_rows, get_max_kitty_image_rows,
+    get_png_dimensions, get_webp_dimensions, hyperlink, image_fallback, is_image_line,
+    register_kitty_image_metadata, render_image, reset_capabilities_cache, set_capabilities,
+    set_capability_overrides, set_cell_dimensions,
 };
 
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-/// 设置/删除任意环境变量（含不在 `CAPABILITY_ENV_KEYS` 里的，如 `HOME`）。
-///
-/// # Safety
-///
-/// 与 `kiana_tui::terminal_image::set_capability_env` 相同：调用方必须持有 [`env_lock`]。
-fn set_os_env(key: &str, value: Option<std::ffi::OsString>) {
-    unsafe {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-}
-
-/// 清空能力相关环境变量，并在 drop 时还原。
-struct EnvGuard {
-    _guard: MutexGuard<'static, ()>,
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn new(overrides: &[(&str, Option<&str>)]) -> Self {
-        let guard = env_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let saved = clear_capability_env();
+#[track_caller]
+fn with_terminal_environment(overrides: &[(&str, Option<&str>)]) -> bool {
+    run_with_terminal_environment(|command| {
         for (key, value) in overrides {
-            set_capability_env(key, *value);
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
         }
-        Self {
-            _guard: guard,
-            saved,
-        }
-    }
-
-    fn without_env() -> Self {
-        Self::new(&[])
-    }
+    })
 }
 
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        restore_capability_env(std::mem::take(&mut self.saved));
-        set_capability_overrides(CapabilityOverrides::default());
-        reset_capabilities_cache();
-        set_cell_dimensions(CellDimensions::default());
+#[track_caller]
+fn run_with_terminal_environment<T>(prepare: impl FnOnce(&mut Command) -> T) -> bool {
+    const CASE: &str = "KIANA_TERMINAL_IMAGE_TEST_CASE";
+    let case = Location::caller().line().to_string();
+    // Tests with multiple fixtures exercise one call site per child.
+    if let Ok(child_case) = env::var(CASE) {
+        return child_case == case;
     }
+
+    let test_thread = std::thread::current();
+    let test_name = test_thread.name().expect("named libtest thread");
+    let mut command = Command::new(env::current_exe().expect("test binary"));
+    command.args(["--exact", test_name]).env(CASE, case);
+    for key in CAPABILITY_ENV_KEYS {
+        command.env_remove(key);
+    }
+    let _fixture = prepare(&mut command);
+    let output = command.output().expect("run terminal environment fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
 }
 
 // ===========================================================================
@@ -248,7 +230,9 @@ mod detect_capabilities {
 
     #[test]
     fn defaults_to_hyperlinks_false_for_unknown_terminals() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || panic!("tmux probe must not run"));
         assert!(!caps.hyperlinks);
         assert_eq!(caps.images, None);
@@ -256,12 +240,11 @@ mod detect_capabilities {
 
     #[test]
     fn applies_environment_overrides() {
-        {
-            let _guard = EnvGuard::new(&[
-                ("KIANA_HYPERLINKS", Some("1")),
-                ("KIANA_IMAGE_PROTOCOL", Some("kitty")),
-                ("KIANA_TRUE_COLOR", Some("1")),
-            ]);
+        if with_terminal_environment(&[
+            ("KIANA_HYPERLINKS", Some("1")),
+            ("KIANA_IMAGE_PROTOCOL", Some("kitty")),
+            ("KIANA_TRUE_COLOR", Some("1")),
+        ]) {
             let caps = detect_capabilities(&mut || false);
             assert_eq!(
                 caps,
@@ -272,13 +255,12 @@ mod detect_capabilities {
                 }
             );
         }
-        {
-            let _guard = EnvGuard::new(&[
-                ("TERM_PROGRAM", Some("iterm.app")),
-                ("KIANA_HYPERLINKS", Some("0")),
-                ("KIANA_IMAGE_PROTOCOL", Some("none")),
-                ("KIANA_TRUE_COLOR", Some("0")),
-            ]);
+        if with_terminal_environment(&[
+            ("TERM_PROGRAM", Some("iterm.app")),
+            ("KIANA_HYPERLINKS", Some("0")),
+            ("KIANA_IMAGE_PROTOCOL", Some("none")),
+            ("KIANA_TRUE_COLOR", Some("0")),
+        ]) {
             let caps = detect_capabilities(&mut || false);
             assert_eq!(
                 caps,
@@ -293,12 +275,14 @@ mod detect_capabilities {
 
     #[test]
     fn preserves_auto_detection_for_auto_environment_overrides() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TERM_PROGRAM", Some("ghostty")),
             ("KIANA_HYPERLINKS", Some("auto")),
             ("KIANA_IMAGE_PROTOCOL", Some("auto")),
             ("KIANA_TRUE_COLOR", Some("auto")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert_eq!(
             caps,
@@ -312,11 +296,13 @@ mod detect_capabilities {
 
     #[test]
     fn applies_and_clears_programmatic_overrides() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("KIANA_HYPERLINKS", Some("1")),
             ("KIANA_IMAGE_PROTOCOL", Some("kitty")),
             ("KIANA_TRUE_COLOR", Some("1")),
-        ]);
+        ]) {
+            return;
+        }
         set_capability_overrides(CapabilityOverrides {
             images: Some(None),
             true_color: Some(false),
@@ -343,11 +329,13 @@ mod detect_capabilities {
 
     #[test]
     fn bypasses_the_tmux_probe_when_hyperlinks_are_overridden() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TMUX", Some("/tmp/tmux-1000/default,1234,0")),
             ("KIANA_HYPERLINKS", Some("1")),
             ("KIANA_IMAGE_PROTOCOL", Some("kitty")),
-        ]);
+        ]) {
+            return;
+        }
         let mut probed = false;
         let caps = detect_capabilities(&mut || {
             probed = true;
@@ -360,10 +348,12 @@ mod detect_capabilities {
 
     #[test]
     fn enables_hyperlinks_under_tmux_when_the_client_forwards_them() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TMUX", Some("/tmp/tmux-1000/default,1234,0")),
             ("TERM_PROGRAM", Some("ghostty")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || true);
         assert!(caps.hyperlinks);
         assert_eq!(caps.images, None);
@@ -371,10 +361,12 @@ mod detect_capabilities {
 
     #[test]
     fn disables_hyperlinks_under_tmux_when_the_client_does_not_forward_them() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TMUX", Some("/tmp/tmux-1000/default,1234,0")),
             ("TERM_PROGRAM", Some("ghostty")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert!(!caps.hyperlinks);
         assert_eq!(caps.images, None);
@@ -382,10 +374,12 @@ mod detect_capabilities {
 
     #[test]
     fn checks_tmux_capability_when_term_starts_with_tmux() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TERM", Some("tmux-256color")),
             ("TERM_PROGRAM", Some("iterm.app")),
-        ]);
+        ]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || true).hyperlinks);
         let caps2 = detect_capabilities(&mut || false);
         assert!(!caps2.hyperlinks);
@@ -394,7 +388,9 @@ mod detect_capabilities {
 
     #[test]
     fn forces_hyperlinks_false_when_term_starts_with_screen() {
-        let _guard = EnvGuard::new(&[("TERM", Some("screen-256color"))]);
+        if !with_terminal_environment(&[("TERM", Some("screen-256color"))]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || true);
         assert!(!caps.hyperlinks);
         assert_eq!(caps.images, None);
@@ -403,23 +399,21 @@ mod detect_capabilities {
     // #10573
     #[test]
     fn enables_hyperlinks_and_kitty_images_for_herdr() {
-        {
-            let _guard = EnvGuard::new(&[
-                ("TERM_PROGRAM", Some("herdr")),
-                ("TERM", Some("xterm-256color")),
-                ("COLORTERM", Some("truecolor")),
-                ("KITTY_WINDOW_ID", Some("1")),
-            ]);
+        if with_terminal_environment(&[
+            ("TERM_PROGRAM", Some("herdr")),
+            ("TERM", Some("xterm-256color")),
+            ("COLORTERM", Some("truecolor")),
+            ("KITTY_WINDOW_ID", Some("1")),
+        ]) {
             let caps = detect_capabilities(&mut || false);
             assert!(caps.hyperlinks);
             assert_eq!(caps.images, Some(ImageProtocol::Kitty));
             assert!(caps.true_color);
         }
-        {
-            let _guard = EnvGuard::new(&[
-                ("TERM_PROGRAM", Some("herdr")),
-                ("KIANA_HYPERLINKS", Some("0")),
-            ]);
+        if with_terminal_environment(&[
+            ("TERM_PROGRAM", Some("herdr")),
+            ("KIANA_HYPERLINKS", Some("0")),
+        ]) {
             assert!(!detect_capabilities(&mut || true).hyperlinks);
         }
     }
@@ -427,38 +421,40 @@ mod detect_capabilities {
     // #11131
     #[test]
     fn enables_hyperlinks_without_images_for_rex() {
-        {
-            let _guard = EnvGuard::new(&[
-                ("TERM_PROGRAM", Some("rex")),
-                ("TERM", Some("xterm-256color")),
-                ("KITTY_WINDOW_ID", Some("1")),
-            ]);
+        if with_terminal_environment(&[
+            ("TERM_PROGRAM", Some("rex")),
+            ("TERM", Some("xterm-256color")),
+            ("KITTY_WINDOW_ID", Some("1")),
+        ]) {
             let caps = detect_capabilities(&mut || false);
             assert!(caps.hyperlinks);
             assert_eq!(caps.images, Some(ImageProtocol::Kitty));
             assert!(caps.true_color);
         }
-        {
-            let _guard = EnvGuard::new(&[
-                ("TERM_PROGRAM", Some("rex")),
-                ("KIANA_HYPERLINKS", Some("0")),
-            ]);
+        if with_terminal_environment(&[
+            ("TERM_PROGRAM", Some("rex")),
+            ("KIANA_HYPERLINKS", Some("0")),
+        ]) {
             assert!(!detect_capabilities(&mut || true).hyperlinks);
         }
     }
 
     #[test]
     fn enables_hyperlinks_for_ghostty() {
-        let _guard = EnvGuard::new(&[("TERM_PROGRAM", Some("ghostty"))]);
+        if !with_terminal_environment(&[("TERM_PROGRAM", Some("ghostty"))]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || false).hyperlinks);
     }
 
     #[test]
     fn does_not_disable_ghostty_images_solely_because_cmux_is_present() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TERM_PROGRAM", Some("ghostty")),
             ("CMUX_WORKSPACE_ID", Some("workspace")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert_eq!(caps.images, Some(ImageProtocol::Kitty));
         assert!(caps.hyperlinks);
@@ -466,19 +462,25 @@ mod detect_capabilities {
 
     #[test]
     fn enables_hyperlinks_for_kitty() {
-        let _guard = EnvGuard::new(&[("KITTY_WINDOW_ID", Some("1"))]);
+        if !with_terminal_environment(&[("KITTY_WINDOW_ID", Some("1"))]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || false).hyperlinks);
     }
 
     #[test]
     fn enables_hyperlinks_for_wezterm() {
-        let _guard = EnvGuard::new(&[("WEZTERM_PANE", Some("0"))]);
+        if !with_terminal_environment(&[("WEZTERM_PANE", Some("0"))]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || false).hyperlinks);
     }
 
     #[test]
     fn enables_images_and_hyperlinks_for_warp_via_term_program() {
-        let _guard = EnvGuard::new(&[("TERM_PROGRAM", Some("WarpTerminal"))]);
+        if !with_terminal_environment(&[("TERM_PROGRAM", Some("WarpTerminal"))]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert_eq!(caps.images, Some(ImageProtocol::Kitty));
         assert!(caps.true_color);
@@ -487,7 +489,9 @@ mod detect_capabilities {
 
     #[test]
     fn enables_images_and_hyperlinks_for_warp_via_warp_session_id() {
-        let _guard = EnvGuard::new(&[("WARP_SESSION_ID", Some("some-session-id"))]);
+        if !with_terminal_environment(&[("WARP_SESSION_ID", Some("some-session-id"))]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert_eq!(caps.images, Some(ImageProtocol::Kitty));
         assert!(caps.true_color);
@@ -496,10 +500,12 @@ mod detect_capabilities {
 
     #[test]
     fn enables_images_and_hyperlinks_for_warp_via_warp_terminal_session_uuid() {
-        let _guard = EnvGuard::new(&[(
+        if !with_terminal_environment(&[(
             "WARP_TERMINAL_SESSION_UUID",
             Some("d0e1a2e5-7ca7-44cd-9037-ac7222011161"),
-        )]);
+        )]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert_eq!(caps.images, Some(ImageProtocol::Kitty));
         assert!(caps.true_color);
@@ -508,11 +514,13 @@ mod detect_capabilities {
 
     #[test]
     fn disables_images_for_warp_inside_tmux() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TERM_PROGRAM", Some("WarpTerminal")),
             ("TMUX", Some("/tmp/tmux-1000/default,1234,0")),
             ("TERM", Some("tmux-256color")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || true);
         assert_eq!(caps.images, None);
         assert!(caps.hyperlinks);
@@ -520,19 +528,25 @@ mod detect_capabilities {
 
     #[test]
     fn enables_hyperlinks_for_iterm2() {
-        let _guard = EnvGuard::new(&[("TERM_PROGRAM", Some("iterm.app"))]);
+        if !with_terminal_environment(&[("TERM_PROGRAM", Some("iterm.app"))]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || false).hyperlinks);
     }
 
     #[test]
     fn enables_hyperlinks_for_vscode() {
-        let _guard = EnvGuard::new(&[("TERM_PROGRAM", Some("vscode"))]);
+        if !with_terminal_environment(&[("TERM_PROGRAM", Some("vscode"))]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || false).hyperlinks);
     }
 
     #[test]
     fn enables_alacritty_capabilities_for_zed() {
-        let _guard = EnvGuard::new(&[("TERM_PROGRAM", Some("zed"))]);
+        if !with_terminal_environment(&[("TERM_PROGRAM", Some("zed"))]) {
+            return;
+        }
         assert_eq!(
             detect_capabilities(&mut || false),
             TerminalCapabilities {
@@ -545,10 +559,12 @@ mod detect_capabilities {
 
     #[test]
     fn enables_truecolor_and_hyperlinks_for_windows_terminal_outside_multiplexers() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("WT_SESSION", Some("session")),
             ("TERM", Some("xterm-256color")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert!(caps.true_color);
         assert!(caps.hyperlinks);
@@ -557,10 +573,12 @@ mod detect_capabilities {
 
     #[test]
     fn enables_truecolor_without_hyperlinks_for_jetbrains_terminal() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("TERMINAL_EMULATOR", Some("JetBrains-JediTerm")),
             ("TERM", Some("xterm-256color")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert!(caps.true_color);
         assert!(!caps.hyperlinks);
@@ -569,11 +587,13 @@ mod detect_capabilities {
 
     #[test]
     fn does_not_inherit_windows_terminal_truecolor_through_tmux() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("WT_SESSION", Some("session")),
             ("TMUX", Some("/tmp/tmux-1000/default,1234,0")),
             ("TERM", Some("tmux-256color")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert!(!caps.true_color);
         assert!(!caps.hyperlinks);
@@ -582,11 +602,13 @@ mod detect_capabilities {
 
     #[test]
     fn trusts_explicit_truecolor_hints_through_tmux() {
-        let _guard = EnvGuard::new(&[
+        if !with_terminal_environment(&[
             ("COLORTERM", Some("truecolor")),
             ("TMUX", Some("/tmp/tmux-1000/default,1234,0")),
             ("TERM", Some("tmux-256color")),
-        ]);
+        ]) {
+            return;
+        }
         let caps = detect_capabilities(&mut || false);
         assert!(caps.true_color);
         assert!(!caps.hyperlinks);
@@ -595,25 +617,31 @@ mod detect_capabilities {
 
     #[test]
     fn detects_truecolor_from_direct_color_term_values() {
-        let _guard = EnvGuard::new(&[("TERM", Some("xterm-direct"))]);
+        if !with_terminal_environment(&[("TERM", Some("xterm-direct"))]) {
+            return;
+        }
         assert!(detect_capabilities(&mut || false).true_color);
     }
 
     #[test]
     fn get_capabilities_caches_and_resets() {
-        let _guard = EnvGuard::new(&[("TERM_PROGRAM", Some("ghostty"))]);
+        if !with_terminal_environment(&[("TERM_PROGRAM", Some("ghostty"))]) {
+            return;
+        }
         let first = get_capabilities();
         assert_eq!(first.images, Some(ImageProtocol::Kitty));
-        // 改环境但不清缓存：仍是旧值。
-        set_capability_env("TERM_PROGRAM", Some("vscode"));
-        assert_eq!(get_capabilities(), first);
+        let cached = TerminalCapabilities::default();
+        set_capabilities(cached);
+        assert_eq!(get_capabilities(), cached);
         reset_capabilities_cache();
-        assert_eq!(get_capabilities().images, None);
+        assert_eq!(get_capabilities(), first);
     }
 
     #[test]
     fn get_capabilities_honors_hyperlinks_override_without_probing() {
-        let _guard = EnvGuard::new(&[("TMUX", Some("/tmp/tmux-1000/default,1234,0"))]);
+        if !with_terminal_environment(&[("TMUX", Some("/tmp/tmux-1000/default,1234,0"))]) {
+            return;
+        }
         set_capability_overrides(CapabilityOverrides {
             images: None,
             true_color: None,
@@ -695,7 +723,9 @@ mod kitty_image_cursor_movement {
 
     #[test]
     fn preserves_render_images_default_terminal_side_cursor_movement() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 10.0,
@@ -719,7 +749,9 @@ mod kitty_image_cursor_movement {
 
     #[test]
     fn can_opt_render_image_into_no_terminal_side_cursor_movement() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 10.0,
@@ -744,7 +776,9 @@ mod kitty_image_cursor_movement {
 
     #[test]
     fn registers_metadata_and_crops_a_partially_visible_placement() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 10.0,
@@ -779,7 +813,9 @@ mod kitty_image_cursor_movement {
 
     #[test]
     fn creates_placement_only_commands_for_uploaded_and_cropped_images() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         register_kitty_image_metadata(KittyImageMetadata {
             image_id: 42,
             columns: 3,
@@ -820,7 +856,9 @@ mod kitty_image_cursor_movement {
     /// `getKittyImagePlacement` / `cropKittyImageLine` 的边界输入）。
     #[test]
     fn kitty_control_parsing_edge_cases_match_ts() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         register_kitty_image_metadata(KittyImageMetadata {
             image_id: 5,
             columns: 2,
@@ -882,7 +920,9 @@ mod kitty_image_cursor_movement {
 
     #[test]
     fn honors_max_height_cells_by_reducing_rendered_width() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 10.0,
@@ -937,7 +977,9 @@ mod image_cell_sizing {
 
     #[test]
     fn reserves_at_least_one_kitty_row_for_thin_images() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 9.0,
@@ -962,7 +1004,9 @@ mod image_cell_sizing {
     #[test]
     fn keeps_kitty_placement_reserved_lines_and_cropping_metadata_consistent_across_width_changes()
     {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 9.0,
@@ -1025,7 +1069,9 @@ mod image_cell_sizing {
 
     #[test]
     fn keeps_the_ceiling_placement_when_rounding_down_would_increase_distortion() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 15.0,
@@ -1049,7 +1095,9 @@ mod image_cell_sizing {
 
     #[test]
     fn keeps_height_limited_kitty_columns_reservations_and_crop_metadata_consistent() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 14.0,
@@ -1103,7 +1151,9 @@ mod image_cell_sizing {
 
     #[test]
     fn chooses_thin_kitty_widths_by_proportions_while_keeping_at_least_one_column() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         kitty_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 1.0,
@@ -1131,7 +1181,9 @@ mod image_cell_sizing {
 
     #[test]
     fn keeps_iterm2s_ceiling_width_when_height_limited() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         iterm2_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 14.0,
@@ -1160,7 +1212,9 @@ mod image_cell_sizing {
 
     #[test]
     fn keeps_iterm2s_ceiling_based_reserved_lines_and_cursor_offset() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         iterm2_caps();
         set_cell_dimensions(CellDimensions {
             width_px: 9.0,
@@ -1231,7 +1285,9 @@ mod image_fallback {
 
     #[test]
     fn shortens_home_prefixed_absolute_paths_without_hyperlinks() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         with_hyperlinks(false);
         let abs = format!("{}/.kiana/agent/shot.png", home());
         let result = image_fallback(
@@ -1250,7 +1306,9 @@ mod image_fallback {
 
     #[test]
     fn wraps_shortened_absolute_paths_in_osc_8_file_links_when_hyperlinks_are_enabled() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         with_hyperlinks(true);
         let abs = format!("{}/.kiana/agent/shot.png", home());
         let result = image_fallback(
@@ -1293,27 +1351,10 @@ mod image_fallback {
     /// home 非空，否则任意绝对路径都会被缩成 `~...`。
     #[test]
     fn empty_home_does_not_shorten_paths() {
-        // `HOME` 不在 `CAPABILITY_ENV_KEYS` 里，`EnvGuard` 不会替我们还原——自行保存/恢复。
-        struct HomeGuard {
-            _guard: MutexGuard<'static, ()>,
-            saved: Option<std::ffi::OsString>,
+        if !with_terminal_environment(&[("HOME", Some(""))]) {
+            return;
         }
-        impl Drop for HomeGuard {
-            fn drop(&mut self) {
-                match self.saved.take() {
-                    Some(value) => set_os_env("HOME", Some(value)),
-                    None => set_os_env("HOME", None),
-                }
-            }
-        }
-        let guard = HomeGuard {
-            _guard: env_lock()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-            saved: std::env::var_os("HOME"),
-        };
         with_hyperlinks(false);
-        set_os_env("HOME", Some(std::ffi::OsString::from("")));
         let result = image_fallback(
             "image/png",
             Some(ImageDimensions {
@@ -1323,12 +1364,13 @@ mod image_fallback {
             Some("/tmp/shot.png"),
         );
         assert_eq!(result, "[Image: /tmp/shot.png [image/png] 2x3]");
-        drop(guard);
     }
 
     #[test]
     fn leaves_bare_basenames_unchanged_and_does_not_hyperlink_them() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         with_hyperlinks(true);
         let result = image_fallback(
             "image/png",
@@ -1347,7 +1389,9 @@ mod image_fallback {
 
     #[test]
     fn omits_filename_segment_when_not_provided() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         with_hyperlinks(false);
         assert_eq!(
             image_fallback(
@@ -1591,7 +1635,9 @@ mod golden {
     /// 放置/裁剪用例按文件顺序重放：注册表是有状态的，顺序必须与生成时一致。
     #[test]
     fn kitty_placement_and_crop_match_ts() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         let fixture = load("placement.json");
         // 注册表是有状态的：每个用例重放它生成时的**完整**注册序列（同一 id 会被重复注册，
         // 每次都会换一个 transmission generation）。generation 的绝对值依赖本线程此前是否
@@ -1755,7 +1801,9 @@ mod golden {
     #[test]
     fn hyperlink_and_is_image_line_match_ts() {
         let fixture = load("misc.json");
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         for case in fixture["hyperlink"].as_array().expect("array") {
             assert_eq!(
                 hyperlink(
@@ -1781,7 +1829,9 @@ mod golden {
     #[test]
     fn image_fallback_home_independent_cases_match_ts() {
         let fixture = load("misc.json");
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         for case in fixture["fallback"].as_array().expect("array") {
             let file = case["file"].as_str();
             if file.is_some_and(|f| f.contains("/home/tester")) {
@@ -1807,7 +1857,9 @@ mod golden {
 
     #[test]
     fn max_kitty_image_rows_is_monotonic() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         register_kitty_image_metadata(KittyImageMetadata {
             image_id: 1,
             columns: 1,
@@ -2325,16 +2377,14 @@ mod module_surface {
     /// 生产调用方（theme.ts 的 `createTheme`/`createSystemTheme`）用的零参数形态。
     #[test]
     fn terminal_color_mode_default_derives_from_cached_capabilities() {
-        {
-            let _guard = EnvGuard::new(&[("KIANA_TRUE_COLOR", Some("1"))]);
+        if with_terminal_environment(&[("KIANA_TRUE_COLOR", Some("1"))]) {
             reset_capabilities_cache();
             assert_eq!(
                 get_terminal_color_mode_default(),
                 TerminalColorMode::Truecolor
             );
         }
-        {
-            let _guard = EnvGuard::new(&[("KIANA_TRUE_COLOR", Some("0"))]);
+        if with_terminal_environment(&[("KIANA_TRUE_COLOR", Some("0"))]) {
             reset_capabilities_cache();
             assert_eq!(
                 get_terminal_color_mode_default(),
@@ -2447,7 +2497,9 @@ mod module_surface {
 
     #[test]
     fn cell_dimensions_default_to_9x18() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         assert_eq!(get_cell_dimensions(), CellDimensions::default());
         assert_eq!(CellDimensions::default().width_px, 9.0);
         assert_eq!(CellDimensions::default().height_px, 18.0);
@@ -2467,7 +2519,9 @@ mod module_surface {
     /// 没有 tmux（或 tmux 不在 PATH）时必须安全回退 `false`，绝不 panic。
     #[test]
     fn tmux_probe_never_panics() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         let _ = probe_tmux_hyperlinks();
     }
 
@@ -2480,40 +2534,27 @@ mod module_surface {
     #[test]
     fn tmux_probe_honours_the_deadline_with_a_lingering_grandchild() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let _guard = EnvGuard::without_env();
-        let dir = std::env::temp_dir().join(format!(
-            "kiana-tui-tmux-probe-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create stub dir");
-        let script = dir.join("tmux");
-        std::fs::write(&script, "#!/bin/sh\n(sleep 5) &\nsleep 5\n").expect("write tmux stub");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod stub");
+        if !run_with_terminal_environment(|command| {
+            let dir = tempfile::tempdir().expect("tmux stub directory");
+            let script = dir.path().join("tmux");
+            std::fs::write(&script, "#!/bin/sh\n(sleep 5) &\nsleep 5\n").expect("write tmux stub");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
 
-        let saved_path = std::env::var_os("PATH");
-        let mut path = dir.clone().into_os_string();
-        if let Some(saved) = &saved_path {
-            path.push(":");
-            path.push(saved);
+            let mut path = dir.path().as_os_str().to_os_string();
+            if let Some(inherited) = env::var_os("PATH") {
+                path.push(":");
+                path.push(inherited);
+            }
+            command.env("PATH", path);
+            dir
+        }) {
+            return;
         }
-        // Safety: 本测试持有进程级 env_lock（[`EnvGuard`]），不会与其它环境用例并发。
-        unsafe { std::env::set_var("PATH", &path) };
         let started = std::time::Instant::now();
         let result = probe_tmux_hyperlinks();
         let elapsed = started.elapsed();
-        // Safety: 同上，仍持有 env_lock。
-        unsafe {
-            match &saved_path {
-                Some(saved) => std::env::set_var("PATH", saved),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
 
         assert!(!result);
         assert!(
@@ -2587,7 +2628,9 @@ mod module_surface {
 
     #[test]
     fn set_capability_overrides_is_idempotent() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         set_capabilities(TerminalCapabilities {
             images: Some(ImageProtocol::Kitty),
             true_color: true,
@@ -2600,7 +2643,9 @@ mod module_surface {
 
     #[test]
     fn empty_filename_is_treated_as_absent() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         set_capabilities(TerminalCapabilities {
             images: None,
             true_color: false,
@@ -2623,7 +2668,9 @@ mod module_surface {
     /// `true`、Kitty 的 `imageId: 0` 会注册但不会写进序列（JS 真值判定）。
     #[test]
     fn render_image_defaults_match_ts() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         set_capabilities(TerminalCapabilities {
             images: Some(ImageProtocol::Iterm2),
             true_color: true,
@@ -2696,7 +2743,9 @@ mod module_surface {
 
     #[test]
     fn render_image_returns_none_without_image_support() {
-        let _guard = EnvGuard::without_env();
+        if !with_terminal_environment(&[]) {
+            return;
+        }
         set_capabilities(TerminalCapabilities {
             images: None,
             true_color: true,

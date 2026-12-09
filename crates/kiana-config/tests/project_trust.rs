@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use kiana_config::auth::lock::{LockGuard, acquire_lock_sync_with_retry};
 use kiana_config::settings::schema::DefaultProjectTrust;
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_config::trust::project_trust::{
@@ -376,14 +377,17 @@ fn save_project_trust_prompt_result_only_writes_non_empty_updates() {
 
 /// 在选择回调内占用锁，让第 4 步能读到信任存储，第 7 步写入时才失败。
 struct LockOnSelectUi {
-    lock_path: String,
+    target: String,
+    held: Mutex<Option<LockGuard>>,
     selected: Option<String>,
 }
 
 #[async_trait(?Send)]
 impl ProjectTrustUi for LockOnSelectUi {
     async fn select(&self, _title: &str, _options: Vec<String>) -> Option<String> {
-        fs::create_dir_all(&self.lock_path).expect("create lock dir");
+        let target = Path::new(&self.target);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        *self.held.lock().unwrap() = Some(acquire_lock_sync_with_retry(target).unwrap());
         self.selected.clone()
     }
 }
@@ -393,9 +397,9 @@ async fn ui_selection_propagates_trust_store_write_failure() {
     let temp_dir = TempDir::new().unwrap();
     let cwd = project_with_resources(&temp_dir);
     let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
-    let lock_path = format!("{}.lock", store.trust_path());
     let ui = Arc::new(LockOnSelectUi {
-        lock_path: lock_path.clone(),
+        target: store.trust_path().to_owned(),
+        held: Mutex::new(None),
         selected: Some("Trust".to_string()),
     });
     let mut options = base_options(cwd.clone(), store.clone());
@@ -413,7 +417,6 @@ async fn ui_selection_propagates_trust_store_write_failure() {
         error.message
     );
 
-    fs::remove_dir_all(&lock_path).unwrap();
     assert_eq!(store.get(&cwd).unwrap(), None);
 }
 

@@ -23,7 +23,7 @@ use crate::request_policy::capabilities::CapabilitySet;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeclarativeProvider {
-    /// provider id（字符集见 [`validate_provider_id`]）。
+    /// provider id（字符集见 [`is_valid_identifier`]）。
     pub provider_id: String,
     /// 展示名。
     #[serde(default, skip_serializing_if = "Option::is_none")]

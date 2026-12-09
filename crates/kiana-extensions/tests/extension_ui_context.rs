@@ -19,20 +19,21 @@ use std::sync::{Arc, Mutex};
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::ui::{
-    AutocompleteProviderFactory, CustomDoneFn, CustomFactory, CustomOptions, EditorFactory,
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-    HeaderFactory, NotifyKind, OverlayOptionsOrFn, ReadonlyFooterDataProvider,
-    TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult, WidgetContent,
-    WorkingIndicatorOptions,
+    AskUserPromptAnswer, AskUserRequest, AutocompleteProviderFactory, CustomDoneFn, CustomFactory,
+    CustomOptions, EditorFactory, ExtensionUIDialogOptions, ExtensionUiContext,
+    ExtensionWidgetOptions, FooterFactory, HeaderFactory, NotifyKind, OverlayOptionsOrFn,
+    PermissionCardChoice, PermissionCardRequest, PlanApprovalChoice, PlanApprovalRequest,
+    ReadonlyFooterDataProvider, TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult,
+    WidgetContent, WorkingIndicatorOptions,
 };
-use kiana_theme::theme::Theme;
 use kiana_tui::TuiMainScreen;
 use kiana_tui::autocomplete::{
     ApplyCompletionResult, AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions,
     GetSuggestionsOptions,
 };
 use kiana_tui::terminal_colors::{ProgramStatus, Terminal};
-use kiana_tui::tui::{FocusTarget, OverlayBounds, OverlayHandle, OverlayUnfocusOptions, Tui};
+use kiana_tui::theme::theme::Theme;
+use kiana_tui::tui::{FocusTarget, OverlayBounds, OverlayHandle, OverlayUnfocusOptions};
 mod support;
 use kiana_config::keybindings::KeybindingsManager;
 use kiana_extensions::engine::{self, EngineConfig, JsEngine};
@@ -73,7 +74,7 @@ impl Terminal for FakeTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
     fn write(&mut self, data: &str) {
@@ -107,24 +108,26 @@ impl Terminal for FakeTerminal {
     fn set_program_status(&mut self, _status: &ProgramStatus) {}
 }
 
-/// `Arc<dyn Tui>` 的 `Send + Sync` 包装（`Tui` 是 `!Send`；测试单线程访问）。
+/// `Arc<kiana_tui::tui::ExtensionTui>` 的 `Send + Sync` 包装（`Tui` 是 `!Send`；测试单线程访问）。
 #[derive(Clone)]
-struct TuiHandle(Arc<dyn Tui>);
+struct TuiHandle(Arc<kiana_tui::tui::ExtensionTui>);
 
 // SAFETY: 仅在创建 TUI 的测试线程读取；没有跨线程共享。
 unsafe impl Send for TuiHandle {}
 unsafe impl Sync for TuiHandle {}
 
 #[allow(clippy::arc_with_non_send_sync)]
-fn fake_tui_with_rows(rows: usize) -> Arc<dyn Tui> {
-    Arc::new(TuiMainScreen::new(Box::new(FakeTerminal {
-        rows,
-        ..FakeTerminal::default()
-    })))
+fn fake_tui_with_rows(rows: usize) -> Arc<kiana_tui::tui::ExtensionTui> {
+    Arc::new(kiana_tui::tui::ExtensionTui::new(TuiMainScreen::new(
+        Box::new(FakeTerminal {
+            rows,
+            ..FakeTerminal::default()
+        }),
+    )))
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
-fn fake_tui() -> Arc<dyn Tui> {
+fn fake_tui() -> Arc<kiana_tui::tui::ExtensionTui> {
     fake_tui_with_rows(24)
 }
 
@@ -369,6 +372,41 @@ impl FakeUi {
 }
 
 impl ExtensionUiContext for FakeUi {
+    fn plan_approval(
+        &self,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
+        assert!(request.strict);
+        assert!(opts.is_some());
+        self.log("plan_approval");
+        Box::pin(async move { Ok(request.default_choice) })
+    }
+
+    fn ask_user(
+        &self,
+        _request: AskUserRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
+        assert!(opts.is_some());
+        self.log("ask_user");
+        Box::pin(async {
+            Ok(vec![AskUserPromptAnswer {
+                selected_indices: vec![1],
+                other: None,
+            }])
+        })
+    }
+
+    fn permission_card(
+        &self,
+        request: PermissionCardRequest,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        assert_eq!(request.tool_name, "test-tool");
+        self.log("permission_card");
+        Box::pin(async { Some(PermissionCardChoice::AllowOnce) })
+    }
+
     fn select(
         &self,
         title: &str,
@@ -1037,7 +1075,7 @@ fn theme_members_use_the_same_native_instance() {
 
     let theme = fixture.ui.theme_arc();
     let mut checked = 0;
-    for color in kiana_theme::ThemeColor::ALL {
+    for color in kiana_tui::theme::ThemeColor::ALL {
         let token = color.as_str();
         let expected = theme.get_fg_ansi(color);
         let actual: String = fixture.eval(&format!("globalThis.__ui.theme.getFgAnsi({token:?})"));
@@ -1046,7 +1084,7 @@ fn theme_members_use_the_same_native_instance() {
         assert_eq!(styled, theme.fg(color, "x"), "token {token}");
         checked += 1;
     }
-    assert_eq!(checked, 49);
+    assert_eq!(checked, 54);
 
     let themes: Vec<String> = fixture.eval(
         "globalThis.__ui.getAllThemes().map((theme) => theme.name + ':' + String(theme.path))",
@@ -1189,7 +1227,7 @@ async fn footer_and_header_factories_receive_the_native_arguments() {
             lines,
             vec![format!(
                 "footer:30:main:3:{}",
-                theme.fg(kiana_theme::ThemeColor::Accent, "A")
+                theme.fg(kiana_tui::theme::ThemeColor::Accent, "A")
             )]
         );
 
@@ -1241,7 +1279,7 @@ async fn editor_factory_builds_a_js_editor_component() {
             .expect("editor factory");
         let theme = fixture.ui.theme_arc();
         let _ = theme;
-        let editor_theme = kiana_theme::get_editor_theme();
+        let editor_theme = kiana_tui::theme::get_editor_theme();
         let keybindings = Arc::new(KeybindingsManager::new(Default::default(), None));
         let mut component = factory(fake_tui(), &editor_theme, keybindings);
         let args: serde_json::Value = fixture.eval_json("globalThis.__factoryArgs");
@@ -1731,7 +1769,7 @@ async fn keybindings_get_definition_returns_the_raw_entry() {
             .unwrap()
             .clone()
             .expect("editor factory");
-        let editor_theme = kiana_theme::get_editor_theme();
+        let editor_theme = kiana_tui::theme::get_editor_theme();
         let keybindings = Arc::new(KeybindingsManager::new(Default::default(), None));
         let _ = factory(fake_tui(), &editor_theme, keybindings);
         let definitions: serde_json::Value = fixture.eval_json("globalThis.__definitions");
@@ -1845,7 +1883,7 @@ async fn tui_proxy_terminal_children_and_focus() {
 
         let tui = fixture.ui.last_tui.lock().unwrap().clone().expect("tui");
         // 最后一次 `setFocus(root.children[0])`（root 重新挂载为 index 1）聚焦 index 1。
-        assert_eq!(tui.0.focus(), Some(FocusTarget::Component { index: 1 }));
+        assert_eq!(tui.0.read(|tui| tui.focus()).flatten(), Some(FocusTarget::Component { index: 1 }));
     })
     .await;
 }
@@ -2123,4 +2161,57 @@ fn get_editor_component_reflects_host_reset() {
         .take();
     let after: String = fixture.eval("String(__ui.getEditorComponent())");
     assert_eq!(after, "undefined", "the host cleared the factory");
+}
+
+#[tokio::test]
+async fn prompt_wrapper_forwards_structured_dialogs_to_the_real_ui() {
+    use kiana_ext_api::events::ExtensionEvent;
+    use kiana_extensions::runner::ui_prompt::{UiPromptContext, UiPromptHost};
+
+    struct PromptHost;
+
+    impl UiPromptHost for PromptHost {
+        fn emit_ui_prompt(&self, _event: ExtensionEvent) {}
+    }
+
+    let ui = Arc::new(FakeUi::new());
+    let wrapped = UiPromptContext::new(ui.clone(), Arc::new(PromptHost));
+    let choice = wrapped
+        .plan_approval(
+            PlanApprovalRequest {
+                strict: true,
+                default_choice: PlanApprovalChoice::KeepPlanning,
+            },
+            Some(ExtensionUIDialogOptions::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(choice, PlanApprovalChoice::KeepPlanning);
+
+    let answers = wrapped
+        .ask_user(
+            AskUserRequest {
+                questions: Vec::new(),
+            },
+            Some(ExtensionUIDialogOptions::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answers[0].selected_indices, [1]);
+
+    let permission = wrapped
+        .permission_card(PermissionCardRequest {
+            tool_name: "test-tool".into(),
+            args: serde_json::Value::Null,
+            cwd: ".".into(),
+            decision_reason: "test".into(),
+            always_scopes: Vec::new(),
+            dangerous: false,
+        })
+        .await;
+    assert_eq!(permission, Some(PermissionCardChoice::AllowOnce));
+    assert_eq!(
+        ui.entries(),
+        ["plan_approval", "ask_user", "permission_card"]
+    );
 }

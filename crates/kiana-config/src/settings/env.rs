@@ -5,9 +5,11 @@ use std::fmt;
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
+use tokio_util::sync::CancellationToken;
 
 use crate::resolve_config_value::{
-    ConfigEnv, get_config_value_env_var_names, is_command_config_value, resolve_config_value,
+    CommandExecutionPolicy, ConfigEnv, get_config_value_env_var_names, is_command_config_value,
+    resolve_config_value, resolve_config_value_async,
 };
 
 use super::env_registry::{EnvAliasResolver, EnvClass};
@@ -147,18 +149,67 @@ impl EnvSnapshot {
 #[derive(Clone, Default)]
 pub struct EffectiveEnv {
     variables: ConfigEnv,
+    child_overrides: IndexMap<String, Option<String>>,
     origins: IndexMap<String, ConfigLayerSource>,
     diagnostics: Vec<StrictDiagnostic>,
     trusted: HashSet<String>,
 }
 
+struct EnvCandidate<'a> {
+    layer: &'a ConfigLayer,
+    config: String,
+    trusted: bool,
+    command_policy: CommandExecutionPolicy,
+}
+
 impl EffectiveEnv {
-    /// Read raw records in layer order and resolve the highest eligible setting per name.
+    /// Resolve literals and templates when the caller does not await helpers.
     pub fn from_layers(
         layers: &ConfigLayers,
         profile_defined_in: Option<ConfigLayerSource>,
         snapshot: &EnvSnapshot,
     ) -> Self {
+        let (mut effective, candidates) = Self::candidates(layers, profile_defined_in);
+        for (name, candidate) in candidates {
+            if is_command_config_value(&candidate.config) {
+                effective.warn(
+                    candidate.layer,
+                    &name,
+                    "command templates require asynchronous resolution",
+                );
+                continue;
+            }
+            let value = resolve_config_value(&candidate.config, Some(&snapshot.0));
+            effective.apply_candidate(name, candidate, value);
+        }
+        effective
+    }
+
+    /// Resolve the selected environment asynchronously, including trusted helpers.
+    pub async fn from_layers_async(
+        layers: &ConfigLayers,
+        profile_defined_in: Option<ConfigLayerSource>,
+        snapshot: &EnvSnapshot,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        let (mut effective, candidates) = Self::candidates(layers, profile_defined_in);
+        for (name, candidate) in candidates {
+            let value = resolve_config_value_async(
+                &candidate.config,
+                Some(&snapshot.0),
+                candidate.command_policy,
+                cancellation,
+            )
+            .await;
+            effective.apply_candidate(name, candidate, value);
+        }
+        effective
+    }
+
+    fn candidates(
+        layers: &ConfigLayers,
+        profile_defined_in: Option<ConfigLayerSource>,
+    ) -> (Self, IndexMap<String, EnvCandidate<'_>>) {
         let mut effective = Self::default();
         let mut candidates = IndexMap::new();
         let mut aliases = EnvAliasResolver::default();
@@ -216,7 +267,24 @@ impl EffectiveEnv {
                 } else {
                     value
                 };
-                let command = is_command_config_value(config);
+                let source = if layer.source == ConfigLayerSource::Profile {
+                    profile_defined_in
+                        .filter(|source| {
+                            CommandExecutionPolicy::for_source(*source).allows_commands()
+                        })
+                        .map(|source| {
+                            layer
+                                .profile_env_defined_in
+                                .get(&name)
+                                .copied()
+                                .unwrap_or(source)
+                        })
+                } else {
+                    Some(layer.source)
+                };
+                let command_policy = source
+                    .map(CommandExecutionPolicy::for_source)
+                    .unwrap_or_default();
                 let reason = if RESERVED_NAMES
                     .iter()
                     .any(|reserved| reserved.eq_ignore_ascii_case(&name))
@@ -224,7 +292,7 @@ impl EffectiveEnv {
                     Some("the name is reserved for session metadata")
                 } else if !trusted && untrusted_denied(&name) {
                     Some("this name is restricted to trusted settings sources")
-                } else if !trusted && command {
+                } else if is_command_config_value(config) && !command_policy.allows_commands() {
                     Some("command templates require a trusted settings source")
                 } else if !trusted
                     && get_config_value_env_var_names(config)
@@ -240,34 +308,51 @@ impl EffectiveEnv {
                 if let Some(reason) = reason {
                     effective.warn(layer, &name, reason);
                 } else {
-                    candidates.insert(name, (layer, config.to_owned(), trusted, command));
+                    candidates.insert(
+                        name,
+                        EnvCandidate {
+                            layer,
+                            config: config.to_owned(),
+                            trusted,
+                            command_policy,
+                        },
+                    );
                 }
             }
         }
 
-        for (name, (layer, config, trusted, command)) in candidates {
-            let Some(value) = resolve_config_value(&config, Some(&snapshot.0)) else {
-                let reason = if command {
-                    "the command failed, returned no output, or exceeded its timeout"
-                } else {
-                    "a template environment variable is missing"
-                };
-                effective.warn(layer, &name, reason);
-                continue;
+        (effective, candidates)
+    }
+
+    fn apply_candidate(
+        &mut self,
+        name: String,
+        candidate: EnvCandidate<'_>,
+        value: Option<String>,
+    ) {
+        let Some(value) = value else {
+            let reason = if is_command_config_value(&candidate.config) {
+                "the command failed, returned no output, or exceeded its timeout"
+            } else {
+                "a template environment variable is missing"
             };
-            if value.contains('\0') {
-                effective.warn(layer, &name, "the resolved value contains a NUL character");
-                continue;
-            }
-            effective
-                .origins
-                .insert(child_key_path("env", &name), layer.source);
-            if trusted {
-                effective.trusted.insert(name.clone());
-            }
-            effective.variables.insert(name, value);
+            self.warn(candidate.layer, &name, reason);
+            return;
+        };
+        if value.contains('\0') {
+            self.warn(
+                candidate.layer,
+                &name,
+                "the resolved value contains a NUL character",
+            );
+            return;
         }
-        effective
+        self.origins
+            .insert(child_key_path("env", &name), candidate.layer.source);
+        if candidate.trusted {
+            self.trusted.insert(name.clone());
+        }
+        self.variables.insert(name, value);
     }
 
     /// Origins indexed by settings key path, such as `env.PATH`.
@@ -292,6 +377,16 @@ impl EffectiveEnv {
     /// Overrides supplied to child processes.
     pub fn child_env(&self) -> ConfigEnv {
         self.variables.clone()
+    }
+
+    /// Apply per-session additions and removals after assembling the shell environment.
+    pub fn with_child_overrides(mut self, overrides: IndexMap<String, Option<String>>) -> Self {
+        self.child_overrides = overrides;
+        self
+    }
+
+    pub fn child_overrides(&self) -> &IndexMap<String, Option<String>> {
+        &self.child_overrides
     }
 
     /// Display variable names, origins and byte lengths in name order.

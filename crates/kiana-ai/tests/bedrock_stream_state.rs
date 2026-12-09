@@ -52,7 +52,7 @@ fn write_call(size: usize) -> WriteCall {
     let args =
         json!({"path": "/src/file.ts", "content": content.chars().take(size).collect::<String>()});
     WriteCall {
-        text: serde_json::to_string(&args).unwrap(),
+        text: kiana_json::js_object::stringify(&args),
         args,
     }
 }

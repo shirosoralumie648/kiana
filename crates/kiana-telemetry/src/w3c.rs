@@ -24,12 +24,16 @@
 //! map）。本模块把 W3C 键写进去/读出来；同一 carrier 里可以同时存在后端私有键（内存实现
 //! 的 `kiana-memory-*`），互不干扰。
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
 use uuid::Uuid;
 
 use crate::index::TelemetryCarrier;
+
+mod sampler;
+pub use sampler::{AlwaysOff, AlwaysOn, ParentBased, Sampler, TraceIdRatioBased};
 
 /// `traceparent` 的键名（小写，W3C 规定）。
 pub const TRACEPARENT: &str = "traceparent";
@@ -172,11 +176,17 @@ pub struct TraceParent {
 impl TraceParent {
     /// 用随机 id 创建根上下文。
     pub fn new_root() -> Self {
+        Self::new_root_with_sampler(&AlwaysOn)
+    }
+
+    /// 创建根上下文并通过指定的采样器设置 sampled 位。
+    pub fn new_root_with_sampler(sampler: &dyn Sampler) -> Self {
+        let trace_id = TraceId::random();
         TraceParent {
             version: 0,
-            trace_id: TraceId::random(),
+            trace_id,
             span_id: SpanId::random(),
-            flags: TRACE_FLAG_SAMPLED,
+            flags: u8::from(sampler.should_sample(trace_id, None)) * TRACE_FLAG_SAMPLED,
         }
     }
 
@@ -185,24 +195,35 @@ impl TraceParent {
         self.flags & TRACE_FLAG_SAMPLED != 0
     }
 
-    /// 同一 trace 下的子 span（新 span id，其余标志保持）。
+    /// 在同一 trace 下创建子 span，默认继承父级的采样决策。
     pub fn child(&self) -> Self {
+        self.child_with_sampler(&ParentBased::new(AlwaysOn))
+    }
+
+    /// 在同一 trace 下创建子 span，并通过指定采样器设置 sampled 位。
+    pub fn child_with_sampler(&self, sampler: &dyn Sampler) -> Self {
+        let inherited = if self.version == 0 { self.flags } else { 0 };
+        let sampled =
+            u8::from(sampler.should_sample(self.trace_id, Some(self))) * TRACE_FLAG_SAMPLED;
         TraceParent {
-            version: self.version,
+            version: 0,
             trace_id: self.trace_id,
             span_id: SpanId::random(),
-            flags: self.flags,
+            flags: (inherited & !TRACE_FLAG_SAMPLED) | sampled,
         }
     }
 
-    /// 55 字符的标准文本（version 恒为 00）。
+    /// 写出版本 00。转发高版本上下文时只保留已知的 sampled 位。
     pub fn to_header(self) -> String {
+        let flags = if self.version == 0 {
+            self.flags
+        } else {
+            self.flags & TRACE_FLAG_SAMPLED
+        };
         format!(
-            "{:02x}-{}-{}-{:02x}",
-            self.version,
+            "00-{}-{}-{flags:02x}",
             self.trace_id.to_hex(),
             self.span_id.to_hex(),
-            self.flags
         )
     }
 }
@@ -217,12 +238,11 @@ impl FromStr for TraceParent {
     type Err = TraceContextError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let text = text.trim();
+        let text = text.trim_matches([' ', '\t']);
         let mut parts = text.split('-');
         let version = parts
             .next()
-            .filter(|part| part.len() == 2)
-            .and_then(|part| u8::from_str_radix(part, 16).ok())
+            .and_then(parse_hex_byte)
             .ok_or(TraceContextError::Malformed)?;
         if version == 0xff {
             return Err(TraceContextError::Malformed);
@@ -237,16 +257,10 @@ impl FromStr for TraceParent {
             .ok_or(TraceContextError::Malformed)?;
         let flags = parts
             .next()
-            .filter(|part| part.len() == 2)
-            .and_then(|part| u8::from_str_radix(part, 16).ok())
+            .and_then(parse_hex_byte)
             .ok_or(TraceContextError::Malformed)?;
-        let rest = parts.collect::<Vec<_>>();
-        if version == 0 {
-            if !rest.is_empty() {
-                return Err(TraceContextError::Malformed);
-            }
-        } else if rest.is_empty() {
-            // 高版本允许额外字段，但至少要有一个；没有也接受（宽松）。
+        if version == 0 && parts.next().is_some() {
+            return Err(TraceContextError::Malformed);
         }
         Ok(TraceParent {
             version,
@@ -255,6 +269,13 @@ impl FromStr for TraceParent {
             flags,
         })
     }
+}
+
+fn parse_hex_byte(part: &str) -> Option<u8> {
+    if part.len() != 2 || !part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u8::from_str_radix(part, 16).ok()
 }
 
 /// trace context 解析错误。
@@ -284,16 +305,26 @@ pub struct TraceContext {
 impl TraceContext {
     /// 用随机 id 创建根上下文。
     pub fn new_root() -> Self {
+        Self::new_root_with_sampler(&AlwaysOn)
+    }
+
+    /// 创建根上下文，并使用指定采样器。
+    pub fn new_root_with_sampler(sampler: &dyn Sampler) -> Self {
         TraceContext {
-            traceparent: TraceParent::new_root(),
+            traceparent: TraceParent::new_root_with_sampler(sampler),
             tracestate: None,
         }
     }
 
     /// 同 trace、新 span id 的子上下文；tracestate 原样继承。
     pub fn child(&self) -> Self {
+        self.child_with_sampler(&ParentBased::new(AlwaysOn))
+    }
+
+    /// 创建子上下文，保留 tracestate 并通过指定的采样器设置 sampled 位。
+    pub fn child_with_sampler(&self, sampler: &dyn Sampler) -> Self {
         TraceContext {
-            traceparent: self.traceparent.child(),
+            traceparent: self.traceparent.child_with_sampler(sampler),
             tracestate: self.tracestate.clone(),
         }
     }
@@ -371,36 +402,40 @@ pub fn validate_tracestate(value: &str) -> Option<()> {
     if value.is_empty() || value.len() > 512 {
         return None;
     }
-    let entries: Vec<&str> = value.split(',').collect();
-    if entries.len() > 32 {
-        return None;
-    }
-    for entry in entries {
-        let entry = entry.trim();
+    let mut seen = HashSet::new();
+    for (index, entry) in value.split(',').enumerate() {
+        if index >= 32 {
+            return None;
+        }
+        let entry = entry.trim_matches([' ', '\t']);
+        if entry.is_empty() {
+            continue;
+        }
         let (key, value) = entry.split_once('=')?;
-        if key.is_empty() || value.is_empty() {
-            return None;
-        }
-        let mut key_chars = key.chars();
-        let first = key_chars.next()?;
-        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-            return None;
-        }
-        if !key_chars.all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || "_-*/".contains(character)
-        }) {
-            return None;
-        }
-        if !value
-            .chars()
-            .all(|character| character.is_ascii_graphic() && character != ',' && character != '=')
+        if !valid_tracestate_key(key)
+            || !seen.insert(key)
+            || !(1..=256).contains(&value.len())
+            || !value.bytes().all(|b| matches!(b, b' '..=b'~') && b != b'=')
         {
             return None;
         }
     }
-    Some(())
+    (!seen.is_empty()).then_some(())
+}
+
+fn valid_tracestate_key(key: &str) -> bool {
+    fn component(text: &str, max_len: usize, allow_leading_digit: bool) -> bool {
+        let mut bytes = text.bytes();
+        text.len() <= max_len
+            && bytes.next().is_some_and(|first| {
+                first.is_ascii_lowercase() || (allow_leading_digit && first.is_ascii_digit())
+            })
+            && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'*' | b'/'))
+    }
+    match key.split_once('@') {
+        Some((tenant, vendor)) => component(tenant, 241, true) && component(vendor, 14, false),
+        None => component(key, 256, false),
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +465,10 @@ mod tests {
             "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
             "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "+1-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+1",
             "",
         ] {
             assert!(value.parse::<TraceParent>().is_err(), "{value}");
@@ -505,12 +544,34 @@ mod tests {
     #[test]
     fn tracestate_validation_is_conservative() {
         assert!(validate_tracestate("vendor=value,other=1").is_some());
+        assert!(validate_tracestate("tenant@vendor=value with spaces, 1team@other=ok").is_some());
+        assert!(validate_tracestate("tenant@vendor= leading space, \t, vendor=ok").is_some());
+        for malformed in [
+            "1vendor=value",
+            "tenant@1vendor=value",
+            "ten@a@b=value",
+            "a=x\ty",
+            "a=x,a=y",
+        ] {
+            assert!(validate_tracestate(malformed).is_none(), "{malformed}");
+        }
         assert!(validate_tracestate("").is_none());
         assert!(validate_tracestate("Vendor=value").is_none());
         assert!(validate_tracestate("vendor=").is_none());
         assert!(validate_tracestate("vendor=has,comma").is_none());
         assert!(validate_tracestate(&"a=1,".repeat(33)).is_none());
         assert!(validate_tracestate(&format!("vendor={}", "x".repeat(600))).is_none());
+    }
+
+    #[test]
+    fn creating_a_child_uses_the_supported_version() {
+        let incoming: TraceParent = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff-ext"
+            .parse()
+            .unwrap();
+        assert_eq!(incoming.to_header(), PARENT);
+        let child = incoming.child();
+        assert_eq!(child.version, 0);
+        assert_eq!(child.flags, TRACE_FLAG_SAMPLED);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde_json::json;
 #[tokio::test]
 async fn toggle_roundtrip() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let baseline = json!({"settingsVersion": 1, "compaction":{"reserveTokens": 4200}});
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(baseline.clone()),
@@ -58,7 +58,7 @@ async fn toggle_roundtrip() {
 #[tokio::test]
 async fn corrupt_disk_preserves_runtime_and_file() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let path = std::path::Path::new(&host.agent_dir).join("settings.json");
         let mut mode = InteractiveMode::new(host.runtime, InteractiveModeOptions::default());
@@ -75,7 +75,7 @@ async fn corrupt_disk_preserves_runtime_and_file() {
 async fn read_only_settings_are_preserved() {
     use std::os::unix::fs::PermissionsExt;
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(json!({"settingsVersion":1})),
             ..Default::default()

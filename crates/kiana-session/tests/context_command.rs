@@ -92,7 +92,7 @@ async fn context_summary_lists_usage_and_instruction_files() {
         assert!(text.contains("\nTotal: "));
         assert!(text.contains("\nInstruction Files (2)\n"));
         assert!(text.contains("AGENTS.md  15 bytes  ~5 tokens  project"));
-        assert!(text.contains("docs/rules.md  10 bytes  ~3 tokens  import (from AGENTS.md)"));
+        assert!(text.contains("docs/rules.md  10 bytes  ~4 tokens  import (from AGENTS.md)"));
         assert!(!text.contains("Instruction diagnostics"));
         assert!(!text.contains("\nSegments\n"));
         assert_eq!(harness.faux.state().call_count(), before);

@@ -25,7 +25,7 @@ impl ClipboardSource for Clipboard {
 }
 
 async fn fixture(settings: serde_json::Value) -> (InteractiveMode, String, tempfile::TempDir) {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let host = common::runtime_host(common::RuntimeHostOptions {
         agent_settings: Some(settings),
         ..Default::default()

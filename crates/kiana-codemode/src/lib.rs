@@ -9,7 +9,7 @@
 //!
 //! # 这个 crate 解决什么问题
 //!
-//! `kiana-builtin-extensions` 的 codemode 工具把用途写成三条：批量独立调用
+//! `kiana-extensions::builtins` 的 codemode 工具把用途写成三条：批量独立调用
 //! （`Promise.allSettled`）、串联工具、过滤大输出——这些都不该拆成很多次单独的工具调用。
 //! codemode 改为让模型提交一小段 JavaScript：调用方把工具集渲染成声明交给模型，脚本里可以
 //! 多次调用、`Promise.all`、循环并 `return` 一个值，只有脚本的输出进入模型上下文。
@@ -24,10 +24,10 @@
 //!
 //! 下游（调用本 crate 的地方）：
 //!
-//! - `kiana-builtin-extensions` 的 codemode 扩展工具：工具定义（含给模型的声明）在模型调用前
+//! - `kiana-extensions::builtins` 的 codemode 扩展工具：工具定义（含给模型的声明）在模型调用前
 //!   创建，用 [`declarations`] 的渲染函数把工具 schema 变成模型可见的声明；模型返回脚本后，
 //!   才把 code 交给 [`parse_codemode_source`]，再选择一个 sandbox 执行
-//!   （`crates/kiana-builtin-extensions/src/codemode/{tool,execute}.rs`）。
+//!   （`crates/kiana-extensions/src/builtins/codemode/{tool,execute}.rs`）。
 //! - `kiana-durable` 的 codemode 执行路径：通过 [`CodemodeSandboxBase`] 的 `start()` 做确定性
 //!   重放，把每次工具结果先写入 journal 再投递给 VM
 //!   （`crates/kiana-durable/src/codemode/codemode.rs`）。
@@ -57,7 +57,7 @@
 //!
 //! # 一次典型的脚本执行
 //!
-//! 1. 调用方（`kiana-builtin-extensions` 的 codemode 工具定义）把工具集渲染成声明交给模型；
+//! 1. 调用方（`kiana-extensions::builtins` 的 codemode 工具定义）把工具集渲染成声明交给模型；
 //! 2. 模型返回脚本；
 //! 3. 调用方用 [`parse_codemode_source`] 解析脚本，拆出正文与 `timeout_ms`/`max_output_tokens`；
 //! 4. 调用方构造某个 sandbox（三个后端之一）；`execute()` 使用调用时工具表的快照（[`CodemodeTool`]
@@ -171,3 +171,7 @@ pub mod wasm;
 
 // 公开面 = 主入口（`index.ts`）的逐字清单；`index.rs` 是唯一权威，见其模块文档的契约表。
 pub use index::*;
+
+#[cfg(test)]
+#[path = "../tests/support/json.rs"]
+mod test_json;

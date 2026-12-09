@@ -10,7 +10,7 @@
 //!
 //! 它是 `model.api == "openai-responses"` 的实现：把内部的 [`TranscriptContext`] 翻译成
 //! `POST {base_url}/responses` 的请求体，再把服务端的 SSE 事件流还原成 [`AssistantMessage`]
-//! 与流事件。Provider 层（`providers/openai.rs`、`github_copilot.rs`、`opencode*.rs`、
+//! 与流事件。Provider 层（`providers/openai.rs`、`github_copilot.rs`、
 //! `cloudflare_ai_gateway.rs` 等）通过 [`openai_responses_api`] 把它注册进 `Models`，
 //! 之后由 `ProviderStreams` 契约被 agent / 会话层调用。
 //!
@@ -50,10 +50,10 @@
 //!   换档不改写历史请求前缀（见 `tests/openai_responses_mid_convo_effort.rs`）。
 //! - **session 亲和**：Responses 版本没有 `x-session-affinity`。`openrouter` 格式只发
 //!   `x-session-id`；`openai` 格式发 `session_id` + `x-client-request-id`；其它取值
-//!   （如模型目录给 opencode 用的 `openai-nosession`）只发 `x-client-request-id`。
+//!   （如 `openai-nosession`）只发 `x-client-request-id`。
 //!   `cacheRetention == none` 时连这些头一起不发。
 //! - **请求体键序**：workspace 的 `serde_json` 启用了 `preserve_order`，`build_params`
-//!   的插入顺序就是 JSON 键序；黄金测试用 `js_stringify` 与 TS 输出逐字节比较。
+//!   的插入顺序决定 JSON 键序；快照测试固定实际发送的请求体。
 //!
 //! # 注意事项
 //!
@@ -81,14 +81,14 @@ use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
 use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
 use crate::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, HeaderTable,
-    OpenAIResponsesStreamOptions, RequestFailure, build_url, convert_responses_messages,
-    convert_responses_tools, default_http_client, ensure_response_body, format_thrown_error,
-    get_responses_tool_support, header_list, js_string, merge_plain_headers,
-    merge_provider_headers, now_ms, process_responses_stream, provider_event_stream,
+    OpenAIResponsesStreamOptions, RequestFailure, convert_responses_messages,
+    convert_responses_tools, ensure_response_body, format_thrown_error, get_responses_tool_support,
+    header_list, js_string, merge_plain_headers, merge_provider_headers, now_ms,
+    openai_client_api_key, openai_stream_route, process_responses_stream, provider_event_stream,
     provider_response, request_with_retry, set_header, truthy,
 };
 use crate::api::simple_options::{build_base_options, resolve_sampling_params};
-use crate::api::text_verbosity::{resolve_text_verbosity, warn_once};
+use crate::api::text_verbosity::{append_warning_once, resolve_text_verbosity};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::HttpRequest;
@@ -109,12 +109,12 @@ use crate::utils::transcript::{get_declared_tools, resolve_transcript, resolve_t
 /// 普通归一化。边界：item 段为空或全为下划线时（如 `call_1|`、`call_1|_`），归一化结果是
 /// 空串，补 `fc_` 后再去尾部下划线只剩 `fc`，并不满足 `fc_` 形状（`normalize_id_part`
 /// 的文档也承认这一点）。Azure Responses 适配器另有一份含 `azure` 的名单，两者不要混用。
-pub const OPENAI_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "openai-codex", "opencode"];
+pub const OPENAI_TOOL_CALL_PROVIDERS: [&str; 2] = ["openai", "openai-codex"];
 /// `OPENAI_RESPONSES_MIN_OUTPUT_TOKENS`。
 ///
 /// OpenAI 拒绝小于 16 的 `max_output_tokens`；`build_params` 用 `max(16)` 把它抬到下限，
 /// 而不是丢弃这个字段——所以请求 1 也会发送 16。
-const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u64 = 16;
+pub const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u64 = 16;
 /// `CHATGPT_USAGE_URL`。
 ///
 /// 命中 ChatGPT 订阅用量上限时追加到 `error_message` 的链接。
@@ -228,7 +228,7 @@ pub struct OpenAIResponsesCompat {
     pub supports_mid_convo_system_messages: bool,
     /// `"openrouter"` 或 `"openai"`。
     ///
-    /// 运行时还接受 `"openai-nosession"`（模型目录给 opencode 等代理用）：除前两种取值外，
+    /// 运行时还接受 `"openai-nosession"`：除前两种取值外，
     /// 会话头只发 `x-client-request-id`，不发 `session_id` / `x-session-id`。缺省由
     /// `detect_session_affinity_format` 推断：provider 是 `openrouter` 或 base_url 含
     /// `openrouter.ai` 时用 `openrouter`，否则 `openai`。
@@ -320,53 +320,14 @@ pub fn get_compat(model: &Model) -> OpenAIResponsesCompat {
 ///
 /// 命中后请求体会省略若干字段（见 `build_params`），错误信息也可能追加 ChatGPT 用量提示。
 /// 副作用：如果调用方给官方端点传了一个不以 `sk-` 开头的自有凭据，也会被当成登录态。
-fn is_chatgpt_sign_in(model: &Model, api_key: Option<&str>) -> bool {
-    model.provider == "openai"
+pub fn is_chatgpt_sign_in(model: &Model, options: &StreamOptions) -> bool {
+    options.upstream_gateway.is_none()
+        && model.provider == "openai"
         && model.base_url == "https://api.openai.com/v1"
-        && api_key.is_some_and(|api_key| !api_key.starts_with("sk-"))
-}
-
-/// `hasHeader(headers, name)`：header 名大小写不敏感，且值必须非空（按 `js_trim` 判空白）。
-///
-/// 用于判断调用方是否已经通过 `authorization` / `cf-aig-authorization` 头自带鉴权；
-/// `None`（显式删除）与空值都不算提供。
-fn has_header(headers: Option<&crate::types::ProviderHeaders>, name: &str) -> bool {
-    let Some(headers) = headers else {
-        return false;
-    };
-    let expected = name.to_ascii_lowercase();
-    headers.iter().any(|(key, value)| {
-        key.to_ascii_lowercase() == expected
-            && value
-                .as_deref()
-                .is_some_and(|value| !kiana_json::js_string::js_trim(value).is_empty())
-    })
-}
-
-/// `getClientApiKey(provider, apiKey, headers)`。
-///
-/// 解析顺序：非空 `apiKey` 原样返回；否则若调用方自带 `authorization` 或
-/// `cf-aig-authorization` 头，返回占位串 `"unused"`（TS 的 OpenAI 客户端构造要求 apiKey
-/// 非空；若给的是 `authorization`，`build_headers` 后面合并的同名头会覆盖 `Bearer unused`）；
-/// 两者都没有时返回 [`AiErrorKind::Auth`] 错误，消息逐字为
-/// `No API key for provider: <provider>`。
-///
-/// 注意：`openai-completions` / `openai-responses` **不**接受 `x-api-key`（与 Anthropic 不同）。
-fn get_client_api_key(
-    provider: &str,
-    api_key: Option<&str>,
-    headers: Option<&crate::types::ProviderHeaders>,
-) -> Result<String, AiError> {
-    if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
-        return Ok(api_key.to_string());
-    }
-    if has_header(headers, "authorization") || has_header(headers, "cf-aig-authorization") {
-        return Ok("unused".to_string());
-    }
-    Err(AiError::new(
-        AiErrorKind::Auth,
-        format!("No API key for provider: {provider}"),
-    ))
+        && options
+            .api_key
+            .as_deref()
+            .is_some_and(|api_key| !api_key.starts_with("sk-"))
 }
 
 /// `resolveCacheRetention(cacheRetention, env)`。
@@ -441,7 +402,7 @@ fn get_configuration_update_effort(
 ) -> Option<String> {
     if !compat.supports_mid_convo_effort
         || options.reasoning_effort.is_none()
-        || is_chatgpt_sign_in(model, options.base.api_key.as_deref())
+        || is_chatgpt_sign_in(model, &options.base)
     {
         return None;
     }
@@ -516,7 +477,7 @@ fn build_params(
     compat: &OpenAIResponsesCompat,
     grammar_tool_input_properties: &IndexMap<String, String>,
     configuration_update_effort: Option<&str>,
-) -> Result<Value, AiError> {
+) -> Result<(Value, Option<String>), AiError> {
     // 把工具相关的 compat 开关一次性放进 convert_options：tool_support 决定顶层是否发
     // tools，tool_options 决定 strict / grammar 的用法；消息转换与工具转换共用这一份配置。
     let convert_options = ConvertResponsesMessagesOptions {
@@ -551,7 +512,7 @@ fn build_params(
     let cache_retention =
         resolve_cache_retention(options.base.cache_retention, options.base.env.as_ref());
     // Sign in with ChatGPT 拒绝这些请求字段。
-    let omit_unsupported_fields = is_chatgpt_sign_in(model, options.base.api_key.as_deref());
+    let omit_unsupported_fields = is_chatgpt_sign_in(model, &options.base);
 
     let mut params: Map<String, Value> = Map::new();
     params.insert("model".into(), Value::String(model.id.clone()));
@@ -696,9 +657,6 @@ fn build_params(
         }
     }
     let verbosity = resolve_text_verbosity(model, options.base.extra.get("textVerbosity"), None);
-    if let Some(warning) = verbosity.warning {
-        warn_once(options.base.session_id.as_deref(), &warning);
-    }
     if let Some(verbosity) = verbosity.value {
         let text = params
             .entry("text")
@@ -708,7 +666,7 @@ fn build_params(
         }
         text["verbosity"] = Value::String(verbosity.as_str().into());
     }
-    Ok(Value::Object(params))
+    Ok((Value::Object(params), verbosity.warning))
 }
 
 // ---------------------------------------------------------------------------
@@ -851,11 +809,7 @@ async fn run_responses_inner(
     compat: &OpenAIResponsesCompat,
     configuration_update_effort: Option<&str>,
 ) -> Result<(), ResponsesRunError> {
-    let api_key = get_client_api_key(
-        &model.provider,
-        options.base.api_key.as_deref(),
-        options.base.headers.as_ref(),
-    )?;
+    let api_key = openai_client_api_key(&model.provider, &options.base)?;
     let cache_retention =
         resolve_cache_retention(options.base.cache_retention, options.base.env.as_ref());
     // cache 关闭时连 session 亲和头一起省略：session id 在这里只用于缓存路由。
@@ -880,7 +834,7 @@ async fn run_responses_inner(
         compat,
         cache_session_id.as_deref(),
     );
-    let mut params = build_params(
+    let (mut params, verbosity_warning) = build_params(
         model,
         context,
         options,
@@ -888,29 +842,31 @@ async fn run_responses_inner(
         &grammar_tool_input_properties,
         configuration_update_effort,
     )?;
+    if let Some(warning) = verbosity_warning {
+        append_warning_once(output, options.base.session_id.as_deref(), warning);
+    }
     // `on_payload` 可返回替换后的整个 payload，`None` 表示不修改（TS 的
     // `onPayload?.(params, model) ?? params`）；先克隆是因为回调拿走所有权、原值仍需保留。
     if let Some(next_params) = options.base.apply_on_payload(params.clone(), model).await {
         params = next_params;
     }
-    // URL 由 `build_url` 做 WHATWG 归一化（等价 SDK 的 `new URL(baseURL + path)`）；
-    // 非法 base_url 会在这里返回 "Invalid URL"。
+    let (url, client) = openai_stream_route(&model.base_url, "/responses", &options.base)?;
     let request = HttpRequest {
         method: "POST".to_string(),
-        url: build_url(&model.base_url, "/responses", &[])?,
+        url,
         headers,
         body: Some(crate::http::json_body(&params)),
         timeout_ms: options.base.timeout_ms,
     };
-    let client = default_http_client(&options.base);
     // 除最终响应外还返回最后一次失败信息：HTTP 非 2xx 时 SDK 错误对象带 status 与解析后的
     // body，catch 需要用它格式化（见 `ResponsesRunError.last_failure`）。
     let (response, last_failure) = request_with_retry(
         client,
         request,
         options.base.signal.clone(),
-        options.base.max_retries,
+        super::upstream_gateway::provider_retry_limit(&options.base),
         options.base.max_retry_delay_ms,
+        options.base.upstream_gateway.is_none(),
     )
     .await;
     let response = response.map_err(|error| ResponsesRunError {
@@ -1149,11 +1105,7 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
-    get_client_api_key(
-        &model.provider,
-        options.base.api_key.as_deref(),
-        options.base.headers.as_ref(),
-    )?;
+    openai_client_api_key(&model.provider, &options.base)?;
     let mut base = build_base_options(
         model,
         context,
@@ -1258,7 +1210,7 @@ pub fn openai_responses_api() -> Arc<dyn ProviderStreams> {
 
 #[cfg(test)]
 mod golden {
-    //! 与 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）逐字节对照的请求体黄金测试。
+    //! Responses 请求体的 JSON 快照测试。
     //!
     //! fixture 的 `responses` 段提供 model / context / params 三份数据；测试固定一组选项
     //! （maxTokens、temperature、sessionId、samplingParams、cacheRetention 以及
@@ -1302,7 +1254,7 @@ mod golden {
         let compat = get_compat(&model);
         let configuration_update_effort =
             get_configuration_update_effort(&model, &options, &compat);
-        let actual = build_params(
+        let (actual, _) = build_params(
             &model,
             &context,
             &options,

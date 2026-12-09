@@ -237,6 +237,46 @@ async fn help_matches_golden() {
     assert!(output.stderr.is_empty(), "{stderr}");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn startup_applies_custom_ca_and_mtls_settings() {
+    let workspace = create_workspace();
+    let root = workspace.path();
+    fs::write(
+        root.join("agent/settings.json"),
+        r#"{"http":{"caFile":"missing-ca.pem"}}"#,
+    )
+    .expect("settings");
+    assert_config_error(root, &["--list-models"], "tls_ca_read_failed").await;
+
+    fs::write(
+        root.join("agent/settings.json"),
+        r#"{"http":{"clientCert":"missing-cert.pem"}}"#,
+    )
+    .expect("settings");
+    assert_config_error(
+        root,
+        &["--list-models"],
+        "http.clientCert and http.clientKey must be provided together",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn untrusted_project_ca_is_excluded_from_startup() {
+    let workspace = create_workspace();
+    let root = workspace.path();
+    fs::create_dir(root.join("project/.kiana")).expect("project configuration directory");
+    fs::write(
+        root.join("project/.kiana/settings.json"),
+        r#"{"http":{"caFile":"missing-project-ca.pem"}}"#,
+    )
+    .expect("project settings");
+
+    let denied = run_cli(root, &["--help", "--no-approve"]).await;
+    assert_eq!(denied.status.code(), Some(0), "{:?}", denied.stderr);
+    assert_config_error(root, &["--help", "--approve"], "tls_ca_read_failed").await;
+}
+
 fn write_json(path: &Path, value: &Value) {
     fs::write(path, stringify(value)).expect("write JSON fixture");
 }

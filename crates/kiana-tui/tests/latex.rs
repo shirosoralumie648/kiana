@@ -63,10 +63,7 @@ fn define_cases_render_as_expected() {
 fn define_case_titles_are_preserved() {
     let cases = cases();
     for case in &cases {
-        let title = format!(
-            "renders {}",
-            serde_json::to_string(&case.source).expect("json")
-        );
+        let title = format!("renders {}", kiana_json::js_quote(&case.source));
         assert!(title.starts_with("renders \""));
     }
 }

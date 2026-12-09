@@ -185,11 +185,7 @@ async fn preserves_reasoning_details_in_the_thinking_signature() {
     assert_eq!(thinking.thinking, "");
     assert_eq!(
         thinking.thinking_signature.as_deref(),
-        Some(
-            serde_json::to_string(&vec![reasoning_detail()])
-                .unwrap()
-                .as_str()
-        )
+        Some(kiana_json::js_object::stringify(&json!([reasoning_detail()])).as_str())
     );
     let tool_call = message
         .content
@@ -226,7 +222,7 @@ async fn falls_back_to_encrypted_tool_call_signatures_for_older_stored_assistant
     message
         .content
         .retain(|block| !matches!(block, AssistantContentBlock::Thinking(_)));
-    let tool_signature = serde_json::to_string(&reasoning_detail()).unwrap();
+    let tool_signature = kiana_json::js_object::stringify(&reasoning_detail());
     for block in &mut message.content {
         if let AssistantContentBlock::ToolCall(tool_call) = block {
             tool_call.thought_signature = Some(tool_signature.clone());
@@ -280,7 +276,7 @@ async fn preserves_signed_text_and_summary_reasoning_details_in_their_original_s
     assert_eq!(thinking.thinking, "I should call the read tool.");
     assert_eq!(
         thinking.thinking_signature.as_deref(),
-        Some(serde_json::to_string(&expected).unwrap().as_str())
+        Some(kiana_json::js_object::stringify(&json!(expected)).as_str())
     );
 
     let _ = run(&mock, vec![Message::Assistant(message)]).await;
@@ -363,7 +359,7 @@ async fn merges_consecutive_text_and_summary_reasoning_details_deltas_before_rep
         .unwrap();
     assert_eq!(
         thinking.thinking_signature.as_deref(),
-        Some(serde_json::to_string(&expected).unwrap().as_str())
+        Some(kiana_json::js_object::stringify(&json!(expected)).as_str())
     );
 
     let _ = run(&mock, vec![Message::Assistant(message)]).await;

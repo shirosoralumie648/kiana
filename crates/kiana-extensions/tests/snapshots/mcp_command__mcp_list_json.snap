@@ -1,0 +1,47 @@
+---
+source: crates/kiana-extensions/tests/mcp_command.rs
+expression: "first.replace(dir.path().to_str().unwrap(),\n\"<test-dir>\").replace(&fixture(), \"<fixture-dir>/stdio-server.mjs\")"
+---
+{
+  "servers": [
+    {
+      "name": "blocked",
+      "scope": "global",
+      "source": "<test-dir>/mcp.json",
+      "enabled": true,
+      "exposure": "codemode",
+      "transport": "node --token=***",
+      "state": "blocked",
+      "policy": "denied",
+      "blockedBy": "blocked",
+      "tools": []
+    },
+    {
+      "name": "global",
+      "scope": "global",
+      "source": "<test-dir>/mcp.json",
+      "enabled": true,
+      "exposure": "codemode",
+      "transport": "node <fixture-dir>/stdio-server.mjs",
+      "state": "connected",
+      "policy": "unspecified",
+      "tools": [
+        "echo"
+      ]
+    },
+    {
+      "name": "pending",
+      "scope": "project",
+      "source": "<test-dir>/.kiana/mcp.json",
+      "enabled": true,
+      "exposure": "codemode",
+      "transport": "node <fixture-dir>/stdio-server.mjs",
+      "state": "pending approval",
+      "approval": "pending",
+      "policy": "unspecified",
+      "tools": []
+    }
+  ],
+  "errors": [],
+  "diagnostics": []
+}

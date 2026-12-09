@@ -5,7 +5,7 @@ use kiana_tui::tui::Component;
 
 #[test]
 fn todo_panel_three_steps() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let mut panel = TodoPanel::new(
         [
             ("A", PlanStepStatus::Completed),

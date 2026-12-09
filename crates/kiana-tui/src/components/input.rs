@@ -14,7 +14,7 @@
 //! `Input` 只维护随输入变化的状态：文本 `value`、光标 `cursor`（UTF-16 码元偏移）和上一次
 //! 动作 `last_action`（驱动 kill 累积与 yank-pop 链）。渲染本身不依赖历史：在 prompt /
 //! placeholder / 焦点配置不变时，相同的 `value`/`cursor`/`width` 得到同一行输出；渲染期间
-//! 唯一被写入的 `Input` 字段是 `rendered_start_column`，供鼠标定位把点击列换算回文本列。
+//! 会先结算超时的粘贴，并记录 `rendered_start_column` 供点击定位使用。
 //!
 //! 组件不持有终端或 TUI 句柄，也不请求重绘：提交与取消通过 `on_submit` / `on_escape`
 //! 回调交给宿主，是否重绘由 TUI 的输入分发逻辑决定。宿主包括 `SettingsList` 的搜索框、
@@ -24,7 +24,7 @@
 //!
 //! [`Component::handle_input`] 是一条"首个匹配即返回"的分支链，顺序固定：
 //!
-//! 1. 括号粘贴（`\x1b[200~` … `\x1b[201~`）跨多次调用缓冲，完整后才插入；
+//! 1. 括号粘贴跨调用缓冲，在结束标记、超时或连续两次 Ctrl+C 时插入；
 //! 2. `tui.select.cancel`（默认 Escape / Ctrl+C）→ 调用 `on_escape`；
 //! 3. `tui.editor.undo` → 弹出一份撤销快照；
 //! 4. `tui.input.submit` 或裸 `\n` → 调用 `on_submit`；
@@ -58,12 +58,7 @@
 //! `tests/input.rs` 的 CJK/全角用例断言输出不超过 `width`）。值为空且配置了 placeholder
 //! 时，占位文本的首个字素被伪光标包住，其余文本经 `placeholder_style` 着色。
 //!
-//! 鼠标定位与渲染宽度用的不是同一个 prompt 宽度：点击换算固定按 2 列减去 prompt（TS 的
-//! 既有假设，见 `handle_mouse` 的注释），而渲染用 `visible_width(prompt)`。自定义 prompt
-//! 不是 2 列时，点击位置会整体偏移——这是保留的 TS 行为，不是渲染错误。
-//!
-//! 括号粘贴若一直收不到结束标记，`paste_buffer` 会持续增长且不插入任何内容——TS 同样没有
-//! 长度上限；这里只记录该失败模式，不做截断。
+//! 鼠标定位和渲染都按提示符的可见列数计算，水平滚动时再叠加窗口的起始列。
 //!
 //! # 阅读顺序
 //!
@@ -71,10 +66,12 @@
 //! `delete_*` / `yank*` 私有方法 → `render` → `handle_mouse` → 文件末尾的 UTF-16 辅助函数。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::components::text_component::StyleFn;
 use crate::keybindings::get_keybindings;
 use crate::keys::decode_kitty_printable;
+use crate::stdin::{BracketedPaste, PasteChunk};
 use crate::text::{
     KillRing, PushOptions, UndoStack, get_grapheme_segmenter, is_whitespace_char, slice_by_column,
     truncate_to_width, visible_width,
@@ -157,8 +154,7 @@ pub struct Input {
     focused: bool,
 
     // 括号粘贴缓冲。
-    paste_buffer: String,
-    is_in_paste: bool,
+    bracketed_paste: BracketedPaste,
 
     // Emacs 风格 kill/yank。
     kill_ring: KillRing,
@@ -200,8 +196,7 @@ impl Input {
             on_submit: None,
             on_escape: None,
             focused: false,
-            paste_buffer: String::new(),
-            is_in_paste: false,
+            bracketed_paste: BracketedPaste::default(),
             kill_ring: KillRing::new(),
             last_action: None,
             undo_stack: UndoStack::new(),
@@ -522,6 +517,169 @@ impl Input {
         );
         self.cursor += utf16_len(&clean_text);
     }
+
+    fn handle_input_at(&mut self, now: Instant, mut data: &str) {
+        self.poll_paste_timeout(now);
+        loop {
+            let (chunk, rest) = self.bracketed_paste.next_chunk(now, data);
+            match chunk {
+                PasteChunk::Data(text) => self.handle_key(text),
+                PasteChunk::Paste(content) => self.handle_paste(&content),
+                PasteChunk::Pending => {}
+            }
+            if rest.is_empty() {
+                break;
+            }
+            data = rest;
+        }
+    }
+
+    fn poll_paste_timeout(&mut self, now: Instant) {
+        if let Some(content) = self.bracketed_paste.poll_timeout(now)
+            && !content.is_empty()
+        {
+            self.handle_paste(&content);
+        }
+    }
+
+    fn handle_key(&mut self, data: &str) {
+        let kb = get_keybindings();
+
+        // 下面每个分支处理完都 `return`：首个匹配的键位说了算。顺序见模块文档
+        // "键盘分发的顺序"，改动顺序会改变可见行为。
+
+        // Escape/Cancel
+        if kb.matches(data, "tui.select.cancel") {
+            if let Some(on_escape) = &mut self.on_escape {
+                on_escape();
+            }
+            return;
+        }
+
+        // Undo
+        if kb.matches(data, "tui.editor.undo") {
+            self.undo();
+            return;
+        }
+
+        // Submit
+        if kb.matches(data, "tui.input.submit") || data == "\n" {
+            // 先克隆值：复刻 TS 的按值传参语义，回调拿到的是提交瞬间的独立快照，
+            // 之后输入框再怎么变化都不影响这次调用看到的字符串。
+            // 提交本身不修改输入框，也不产生撤销快照——是否清空由宿主在回调里决定。
+            let value = self.value.clone();
+            if let Some(on_submit) = &mut self.on_submit {
+                on_submit(&value);
+            }
+            return;
+        }
+
+        // Deletion
+        if kb.matches(data, "tui.editor.deleteCharBackward") {
+            self.handle_backspace();
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.deleteCharForward") {
+            self.handle_forward_delete();
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.deleteWordBackward") {
+            self.delete_word_backwards();
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.deleteWordForward") {
+            self.delete_word_forward();
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.deleteToLineStart") {
+            self.delete_to_line_start();
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.deleteToLineEnd") {
+            self.delete_to_line_end();
+            return;
+        }
+
+        // Kill ring actions
+        if kb.matches(data, "tui.editor.yank") {
+            self.yank();
+            return;
+        }
+        if kb.matches(data, "tui.editor.yankPop") {
+            self.yank_pop();
+            return;
+        }
+
+        // Cursor movement
+        if kb.matches(data, "tui.editor.cursorLeft") {
+            self.last_action = None;
+            if self.cursor > 0 {
+                let before_cursor = utf16_slice(&self.value, 0, self.cursor);
+                let last_length = get_grapheme_segmenter()
+                    .segment(&before_cursor)
+                    .last()
+                    .map_or(1, |grapheme| utf16_len(grapheme.segment));
+                self.cursor -= last_length;
+            }
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.cursorRight") {
+            self.last_action = None;
+            if self.cursor < utf16_len(&self.value) {
+                let after_cursor = utf16_slice(&self.value, self.cursor, usize::MAX);
+                let first_length = get_grapheme_segmenter()
+                    .segment(&after_cursor)
+                    .next()
+                    .map_or(1, |grapheme| utf16_len(grapheme.segment));
+                self.cursor += first_length;
+            }
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.cursorLineStart") {
+            self.last_action = None;
+            self.cursor = 0;
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.cursorLineEnd") {
+            self.last_action = None;
+            self.cursor = utf16_len(&self.value);
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.cursorWordLeft") {
+            self.move_word_backwards();
+            return;
+        }
+
+        if kb.matches(data, "tui.editor.cursorWordRight") {
+            self.move_word_forwards();
+            return;
+        }
+
+        // Kitty CSI-u 可打印字符（例如 `\x1b[97u` 表示 'a'）。
+        if let Some(kitty_printable) = decode_kitty_printable(data) {
+            self.insert_character(&kitty_printable);
+            return;
+        }
+
+        // 普通字符输入：接受可打印字符（含 Unicode），拒绝控制字符
+        // （C0: 0x00-0x1F、DEL: 0x7F、C1: 0x80-0x9F）。
+        let has_control_chars = data.chars().any(|ch| {
+            let code = ch as u32;
+            code < 32 || code == 0x7f || (0x80..=0x9f).contains(&code)
+        });
+        if !has_control_chars {
+            self.insert_character(data);
+        }
+    }
 }
 
 impl Focusable for Input {
@@ -537,174 +695,7 @@ impl Focusable for Input {
 
 impl Component for Input {
     fn handle_input(&mut self, data: &str) {
-        // 括号粘贴开始：\x1b[200~；结束：\x1b[201~
-        let mut data = data.to_string();
-        if data.contains("\x1b[200~") {
-            self.is_in_paste = true;
-            self.paste_buffer.clear();
-            data = data.replacen("\x1b[200~", "", 1);
-        }
-
-        if self.is_in_paste {
-            // 粘贴内容可能分多次 handle_input 到达：进入粘贴态后先全部追加到缓冲，直到看见
-            // 结束标记才一次性插入（因此整个粘贴只占一个撤销单元）。缓冲没有上限；结束标记
-            // 永远不到时不会插入任何内容，`is_in_paste` 也不会自行复位。
-            self.paste_buffer.push_str(&data);
-
-            if let Some(end_index) = self.paste_buffer.find("\x1b[201~") {
-                // 完整的粘贴内容。
-                let paste_content = self.paste_buffer[..end_index].to_string();
-                self.handle_paste(&paste_content);
-
-                // 重置粘贴状态。
-                self.is_in_paste = false;
-
-                // 处理粘贴结束后剩余输入（6 = `\x1b[201~` 的长度）。
-                let remaining = self.paste_buffer[end_index + 6..].to_string();
-                self.paste_buffer.clear();
-                if !remaining.is_empty() {
-                    self.handle_input(&remaining);
-                }
-            }
-            return;
-        }
-
-        let kb = get_keybindings();
-
-        // 下面每个分支处理完都 `return`：首个匹配的键位说了算。顺序见模块文档
-        // "键盘分发的顺序"，改动顺序会改变可见行为。
-
-        // Escape/Cancel
-        if kb.matches(&data, "tui.select.cancel") {
-            if let Some(on_escape) = &mut self.on_escape {
-                on_escape();
-            }
-            return;
-        }
-
-        // Undo
-        if kb.matches(&data, "tui.editor.undo") {
-            self.undo();
-            return;
-        }
-
-        // Submit
-        if kb.matches(&data, "tui.input.submit") || data == "\n" {
-            // 先克隆值：复刻 TS 的按值传参语义，回调拿到的是提交瞬间的独立快照，
-            // 之后输入框再怎么变化都不影响这次调用看到的字符串。
-            // 提交本身不修改输入框，也不产生撤销快照——是否清空由宿主在回调里决定。
-            let value = self.value.clone();
-            if let Some(on_submit) = &mut self.on_submit {
-                on_submit(&value);
-            }
-            return;
-        }
-
-        // Deletion
-        if kb.matches(&data, "tui.editor.deleteCharBackward") {
-            self.handle_backspace();
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.deleteCharForward") {
-            self.handle_forward_delete();
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.deleteWordBackward") {
-            self.delete_word_backwards();
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.deleteWordForward") {
-            self.delete_word_forward();
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.deleteToLineStart") {
-            self.delete_to_line_start();
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.deleteToLineEnd") {
-            self.delete_to_line_end();
-            return;
-        }
-
-        // Kill ring actions
-        if kb.matches(&data, "tui.editor.yank") {
-            self.yank();
-            return;
-        }
-        if kb.matches(&data, "tui.editor.yankPop") {
-            self.yank_pop();
-            return;
-        }
-
-        // Cursor movement
-        if kb.matches(&data, "tui.editor.cursorLeft") {
-            self.last_action = None;
-            if self.cursor > 0 {
-                let before_cursor = utf16_slice(&self.value, 0, self.cursor);
-                let last_length = get_grapheme_segmenter()
-                    .segment(&before_cursor)
-                    .last()
-                    .map_or(1, |grapheme| utf16_len(grapheme.segment));
-                self.cursor -= last_length;
-            }
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.cursorRight") {
-            self.last_action = None;
-            if self.cursor < utf16_len(&self.value) {
-                let after_cursor = utf16_slice(&self.value, self.cursor, usize::MAX);
-                let first_length = get_grapheme_segmenter()
-                    .segment(&after_cursor)
-                    .next()
-                    .map_or(1, |grapheme| utf16_len(grapheme.segment));
-                self.cursor += first_length;
-            }
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.cursorLineStart") {
-            self.last_action = None;
-            self.cursor = 0;
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.cursorLineEnd") {
-            self.last_action = None;
-            self.cursor = utf16_len(&self.value);
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.cursorWordLeft") {
-            self.move_word_backwards();
-            return;
-        }
-
-        if kb.matches(&data, "tui.editor.cursorWordRight") {
-            self.move_word_forwards();
-            return;
-        }
-
-        // Kitty CSI-u 可打印字符（例如 `\x1b[97u` 表示 'a'）。
-        if let Some(kitty_printable) = decode_kitty_printable(&data) {
-            self.insert_character(&kitty_printable);
-            return;
-        }
-
-        // 普通字符输入：接受可打印字符（含 Unicode），拒绝控制字符
-        // （C0: 0x00-0x1F、DEL: 0x7F、C1: 0x80-0x9F）。
-        let has_control_chars = data.chars().any(|ch| {
-            let code = ch as u32;
-            code < 32 || code == 0x7f || (0x80..=0x9f).contains(&code)
-        });
-        if !has_control_chars {
-            self.insert_character(&data);
-        }
+        self.handle_input_at(Instant::now(), data);
     }
 
     fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {
@@ -715,10 +706,9 @@ impl Component for Input {
         {
             return None;
         }
-        // 注意：`- 2` 是 TS 里假设 prompt 占 2 列的既有行为（自定义 prompt 下同样如此）。
-        // 事件坐标已经是相对本组件的局部坐标（见 `TuiMouseEvent`），这里只需再叠加渲染时
-        // 记下的滚动偏移，就得到目标在文本显示列空间中的位置。
-        let visible_column = (event.x - 2).max(0);
+        // Convert the component-relative column to a text column, including horizontal scrolling.
+        let prompt_width = visible_width(&self.prompt) as isize;
+        let visible_column = event.x.saturating_sub(prompt_width).max(0);
         let target_column = self.rendered_start_column as isize + visible_column;
         let mut current_column: isize = 0;
         // 默认落在行尾：点在文本右侧的空白区域时不会把光标移到更左的位置。
@@ -751,6 +741,7 @@ impl Component for Input {
     }
 
     fn render(&mut self, width: usize) -> Vec<String> {
+        self.poll_paste_timeout(Instant::now());
         // 计算可见窗口。
         let available_width = width as isize - visible_width(&self.prompt) as isize;
 

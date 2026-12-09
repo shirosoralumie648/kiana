@@ -170,7 +170,7 @@ impl ContextReport {
 
 /// 用 stand-in prompt 重建下一次请求并统计 token。
 ///
-/// 缺省投影是 [`crate::agent::custom_message_projection`]（agent 的
+/// 缺省投影是 `crate::agent::custom_message_projection`（agent 的
 /// `default_convert_to_llm`）。会话层有自己的 `convert_to_llm`（把
 /// `bashExecution` / `custom` / `branchSummary` / `compactionSummary` 映射成 user 文本），
 /// 应改用 [`build_context_report_with`] 传入同一个函数，否则报告会低估真实请求。

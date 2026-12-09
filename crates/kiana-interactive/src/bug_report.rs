@@ -47,7 +47,7 @@ use kiana_session_core::session_manager::SessionManagerError;
 use kiana_tui::components::editor::EditorTui;
 use kiana_tui::layout_node::SharedComponent;
 use kiana_tui::tui::{Container, Tui};
-use kiana_ui_kit::bordered_loader::BorderedLoader;
+use kiana_tui::ui_kit::bordered_loader::BorderedLoader;
 use serde_json::Value;
 
 use crate::components::extension_editor::{ExtensionEditorComponent, ExtensionEditorOptions};
@@ -768,7 +768,7 @@ fn show_loader(context: &BugReportContext, message: &str) -> Rc<RefCell<Bordered
 
 /// `process.env.KIANA_OFFLINE`（任意非空值都为真）。
 fn kiana_offline() -> bool {
-    std::env::var_os("KIANA_OFFLINE").is_some_and(|value| !value.is_empty())
+    kiana_core::config::is_offline_mode_nonempty()
 }
 
 #[cfg(test)]

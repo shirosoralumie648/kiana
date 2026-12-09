@@ -193,7 +193,8 @@ impl ForegroundSource for LocalForegroundSource {
                 }) else {
                     return Err(ProtocolError::new(ErrorCode::NotFound));
                 };
-                let Some(Ok(SourceUpdate::Frame(value))) = frames.drain(..=index).last() else {
+                let Some(Ok(SourceUpdate::Frame(value))) = frames.drain(..=index).next_back()
+                else {
                     unreachable!("matched snapshot frame");
                 };
                 let Frame::Event(event) = Frame::decode(value).map_err(ProtocolError::new)? else {

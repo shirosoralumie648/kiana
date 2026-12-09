@@ -76,6 +76,10 @@ impl Host {
         self.send(&json!({"v": 1, "id": "stop", "method": "shutdown", "params": {}}));
     }
 
+    pub fn raw_input(&mut self, bytes: &[u8]) {
+        self.child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+    }
+
     pub fn eof(&mut self) {
         self.child.stdin.take();
     }

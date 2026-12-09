@@ -272,76 +272,60 @@ fn exposes_jev_only_through_classifier_catalog_accessors() {
 }
 
 #[tokio::test]
-async fn routes_vercel_and_opencode_jev_to_their_typesafe_compatible_endpoint() {
-    let cases = [
-        (
-            "vercel-ai-gateway",
-            "typesafe-ai/jev",
-            "https://ai-gateway.vercel.sh/typesafe/v1/systemone",
-        ),
-        (
-            "opencode",
-            "jev-1.13",
-            "https://opencode.ai/inference/v1/systemone",
-        ),
-        (
-            "opencode",
-            "jev-1.13-free",
-            "https://opencode.ai/inference/v1/systemone",
-        ),
-    ];
+async fn routes_vercel_jev_to_its_typesafe_compatible_endpoint() {
+    let (provider, id, url) = (
+        "vercel-ai-gateway",
+        "typesafe-ai/jev",
+        "https://ai-gateway.vercel.sh/typesafe/v1/systemone",
+    );
+    let models = builtin_models(None);
+    let jev = models
+        .get_model_of_type(ModelType::Classifier, provider, id)
+        .unwrap_or_else(|| panic!("missing {provider} Jev model"));
+    assert_eq!(jev.api, "typesafe-system-one");
+    assert_eq!(jev.context_window, Some(32_000));
+    assert!(models.get_model(provider, id).is_none());
 
-    for (provider, id, url) in cases {
-        let models = builtin_models(None);
-        let jev = models
-            .get_model_of_type(ModelType::Classifier, provider, id)
-            .unwrap_or_else(|| panic!("missing {provider} Jev model"));
-        assert_eq!(jev.api, "typesafe-system-one");
-        assert_eq!(jev.context_window, Some(32_000));
-        assert!(models.get_model(provider, id).is_none());
-
-        let fetch = harness::MockHttpClient::fixed(harness::MockResponse::json(
-            200,
-            json!({
-                "model": "ignored",
-                "answers": { "approved": { "type": "noul", "noul": 0.8 } },
-            })
-            .to_string(),
-        ));
-        let result = models
-            .classify(
-                &jev,
-                &classifier_context(),
-                ModelsClassifierOptions {
-                    base: StreamOptions {
-                        api_key: Some("secret".into()),
-                        fetch: Some(fetch.clone()),
-                        ..Default::default()
-                    },
+    let fetch = harness::MockHttpClient::fixed(harness::MockResponse::json(
+        200,
+        json!({
+            "model": "ignored",
+            "answers": { "approved": { "type": "noul", "noul": 0.8 } },
+        })
+        .to_string(),
+    ));
+    let result = models
+        .classify(
+            &jev,
+            &classifier_context(),
+            ModelsClassifierOptions {
+                base: StreamOptions {
+                    api_key: Some("secret".into()),
+                    fetch: Some(fetch.clone()),
                     ..Default::default()
                 },
-            )
-            .await;
+                ..Default::default()
+            },
+        )
+        .await;
 
-        let requests = fetch.requests();
-        assert_eq!(requests.len(), 1, "{provider}/{id}");
-        assert_eq!(requests[0].url, url, "{provider}/{id}");
-        let body =
-            harness::decode_body(requests[0].body.as_deref().expect("body")).expect("json body");
-        assert_eq!(body["model"], json!(id));
-        assert_eq!(body["state"], json!({ "text": "yes" }));
-        assert_eq!(
-            holder(&requests[0].headers, "authorization"),
-            Some("Bearer secret"),
-            "{provider}/{id}"
-        );
-        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
-        assert_eq!(
-            result.answers.get("approved"),
-            Some(&ClassifierAnswer::Bool { probability: 0.8 }),
-            "{provider}/{id}"
-        );
-    }
+    let requests = fetch.requests();
+    assert_eq!(requests.len(), 1, "{provider}/{id}");
+    assert_eq!(requests[0].url, url, "{provider}/{id}");
+    let body = harness::decode_body(requests[0].body.as_deref().expect("body")).expect("json body");
+    assert_eq!(body["model"], json!(id));
+    assert_eq!(body["state"], json!({ "text": "yes" }));
+    assert_eq!(
+        holder(&requests[0].headers, "authorization"),
+        Some("Bearer secret"),
+        "{provider}/{id}"
+    );
+    assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+    assert_eq!(
+        result.answers.get("approved"),
+        Some(&ClassifierAnswer::Bool { probability: 0.8 }),
+        "{provider}/{id}"
+    );
 }
 
 #[tokio::test]

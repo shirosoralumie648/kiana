@@ -4,10 +4,10 @@
 //! headless 文本集中到 `kiana-session`：
 //!
 //! - TUI 侧（`crates/kiana-interactive`）只消费 [`PANEL_COMMANDS`] 做补全与分派；
-//! - print 文本模式（`crates/kiana-rpc-print`）在 `session.prompt` 之前调用
+//! - print 文本模式（`crates/kiana-server`）在 `session.prompt` 之前调用
 //!   [`execute_headless`]，输出稳定文本而不触发模型请求。
 //!
-//! 注册表**不包含** `/mcp`：它由内建扩展注册（`kiana-builtin-extensions/src/mcp`），
+//! 注册表**不包含** `/mcp`：它由内建扩展注册（`kiana-extensions/src/builtins/mcp`），
 //! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。28 个内置命令同样不在表内
 //! （`kiana-core::slash_commands::BUILTIN_SLASH_COMMANDS` 是稳定契约，其中 `diff` 为
 //! Kiana 原生新增项）。
@@ -56,7 +56,11 @@
 //! - 所有来自任务记录的自由文本先经 [`sanitize_status_text`] 去 ANSI/控制字符并折叠成
 //!   单行，避免终端注入。
 
-use kiana_permissions::{PermissionRule, RuleDecision};
+mod work_format;
+
+use work_format::{format_work_approvals, format_work_verification};
+
+use kiana_policy::{PermissionRule, RuleDecision};
 use serde::Deserialize;
 use serde::de::value::{Error as DeserializeError, StrDeserializer};
 
@@ -112,8 +116,26 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         name: "work",
         description: "Create, inspect, run, verify, close or switch Work",
         argument_hint: Some(
-            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/verify/close/fork <id> | rework <id> [reason] | approvals [--all] | approve/deny <approvalId>",
+            "list | create <objective> [--accept <criterion>] | focus [id] | use <id> | status [id] | runs <id> | submit/verify/close/fork <id> | rework <id> [reason] | approvals [--all] | approve/deny <approvalId>",
         ),
+        tui: false,
+    },
+    PanelCommandInfo {
+        name: "fleet",
+        description: "Inspect the fleet or dispatch an agent",
+        argument_hint: Some("status [id] | list | dispatch <role> <task>"),
+        tui: false,
+    },
+    PanelCommandInfo {
+        name: "workflow",
+        description: "Inspect, start, resume, or cancel workflow runs",
+        argument_hint: Some("list | status <id> | start <definition> | resume <id> | cancel <id>"),
+        tui: false,
+    },
+    PanelCommandInfo {
+        name: "charter",
+        description: "Inspect or select a role charter",
+        argument_hint: Some("show | list | set <role-or-id>"),
         tui: false,
     },
     PanelCommandInfo {
@@ -146,7 +168,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 pub const SANDBOX_COMMAND_USAGE: &str = "Usage: /sandbox [status | mode <auto|read-only|workspace-write|danger-full-access> | backend <auto|bubblewrap|landlock|seatbelt|none> | reset]";
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | focus [id] | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
 
 const WORK_ACCEPTANCE_GUIDANCE: &str =
     "Only AcceptanceGate decides acceptance. Use /work rework <id> [reason] to request changes.";
@@ -217,6 +239,9 @@ pub async fn execute_headless(
     }
     if !is_panel_command(name) {
         return None;
+    }
+    if matches!(name, "fleet" | "workflow" | "charter") {
+        return Some(Err(format!("/{name} is available in interactive mode.")));
     }
     if name == "sandbox" {
         return Some(execute_sandbox(session, args));
@@ -444,8 +469,9 @@ enum WorkDispatch {
     Write,
 }
 
-fn work_dispatch(subcommand: &str) -> Option<WorkDispatch> {
+fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
     match subcommand {
+        "focus" if has_args => Some(WorkDispatch::Write),
         "list" | "status" | "runs" | "focus" | "approvals" => Some(WorkDispatch::Read),
         "receipts" | "evidence" | "facts" | "budget" | "compile" | "subpm" | "handoff"
         | "inbox" | "return" | "decisions" => Some(WorkDispatch::ReadUnavailable),
@@ -462,7 +488,8 @@ fn work_dispatch(subcommand: &str) -> Option<WorkDispatch> {
 
 /// Classifies a Work command from its argument string (the part after `/work`).
 pub fn work_headless_policy(args: &str) -> Option<HeadlessPolicy> {
-    match work_dispatch(args.split_whitespace().next().unwrap_or("status"))? {
+    let mut parts = args.split_whitespace();
+    match work_dispatch(parts.next().unwrap_or("status"), parts.next().is_some())? {
         WorkDispatch::Read | WorkDispatch::ReadUnavailable => Some(HeadlessPolicy::Text),
         WorkDispatch::Write => Some(HeadlessPolicy::Unsupported),
     }
@@ -475,7 +502,7 @@ pub enum HeadlessWorkError {
         subcommand: String,
         guidance: &'static str,
     },
-    #[error("The /work {subcommand} read view is not connected in this session.")]
+    #[error("This session cannot display /work {subcommand}. Try /work status.")]
     ReadUnavailable { subcommand: String },
     #[error("{0}")]
     Command(String),
@@ -495,8 +522,9 @@ pub async fn execute_work_headless(
     session: &AgentSession,
     args: &str,
 ) -> Result<String, HeadlessWorkError> {
-    let subcommand = args.split_whitespace().next().unwrap_or("status");
-    match work_dispatch(subcommand) {
+    let mut parts = args.split_whitespace();
+    let subcommand = parts.next().unwrap_or("status");
+    match work_dispatch(subcommand, parts.next().is_some()) {
         Some(WorkDispatch::Read) => {
             let parts: Vec<_> = args.split_whitespace().collect();
             execute_work_read(session, &parts)
@@ -521,21 +549,18 @@ pub async fn execute_work_headless(
 }
 
 async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<String, String> {
+    let engine = session.work_engine();
     match parts {
         [] | ["status"] => format_work_status(session).await,
         ["list"] => format_work_list(session).await,
         ["status", raw] => {
             let work_id = parse_work_id(raw)?;
-            let headers = session.work_headers().await?;
-            let header = headers
-                .into_iter()
-                .find(|header| header.work_id == work_id)
-                .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
+            let header = engine.status(work_id).await?;
             Ok(format_work_header_status(session, &header))
         }
         ["runs", raw] => {
             let work_id = parse_work_id(raw)?;
-            let runs = session.work_runs(work_id).await?;
+            let runs = engine.runs(work_id).await?;
             if runs.is_empty() {
                 return Ok(format!("Work {} has no runs.", work_id.0));
             }
@@ -551,7 +576,7 @@ async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<Str
             }
             Ok(lines.join("\n"))
         }
-        ["focus"] => Ok(match session.active_work() {
+        ["focus"] => Ok(match engine.active_work() {
             Some(id) => format!("Active work: {}", id.0),
             None => "Active work: (none)".to_string(),
         }),
@@ -563,11 +588,10 @@ async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<Str
 
 /// Interactive and legacy Work dispatch. The strict headless path only calls the read handler.
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
-    use crate::subagent::WorkStore as _;
-
+    let engine = session.work_engine();
     let parts: Vec<&str> = args.split_whitespace().collect();
     if matches!(
-        work_dispatch(parts.first().copied().unwrap_or("status")),
+        work_dispatch(parts.first().copied().unwrap_or("status"), parts.len() > 1),
         Some(WorkDispatch::Read)
     ) {
         return execute_work_read(session, &parts).await;
@@ -575,7 +599,7 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
     match parts.as_slice() {
         ["create", rest @ ..] => {
             let (objective, criteria) = parse_work_create(rest)?;
-            let header = session.create_work(objective, criteria).await?;
+            let header = engine.create(objective, criteria).await?;
             Ok(format!(
                 "Created work {} ({})\n  uid: {}\n  state: {}",
                 header.work_id.0,
@@ -584,38 +608,19 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
                 header.state.as_str()
             ))
         }
-        ["use", raw] => {
+        ["use" | "focus", raw] => {
             let work_id = parse_work_id(raw)?;
-            let Some(store) = session.durable_work_store() else {
-                return Err("Work ledger is not enabled for this session.".to_string());
-            };
-            let record = store
-                .load(&session.session_id(), work_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let exists = if record.is_some() {
-                true
-            } else {
-                store
-                    .load_work(&session.session_id(), work_id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .is_some()
-            };
-            if !exists {
-                return Err(format!("Work {} was not found in this session.", work_id.0));
-            }
-            session.set_active_work(Some(work_id));
+            engine.focus(work_id).await?;
             Ok(format!("Active work: {}", work_id.0))
         }
         ["submit", raw] => {
             let work_id = parse_work_id(raw)?;
-            let header = session.submit_work(work_id).await?;
+            let header = engine.submit(work_id).await?;
             Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
         }
         ["verify", raw] => {
             let work_id = parse_work_id(raw)?;
-            let decision = session.verify_work(work_id).await?;
+            let decision = engine.verify(work_id).await?;
             Ok(format_work_verification(&decision))
         }
         [command @ ("accept" | "reject"), ..] => Err(format!(
@@ -624,22 +629,22 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
         ["rework", raw, reason @ ..] => {
             let work_id = parse_work_id(raw)?;
             let reason = (!reason.is_empty()).then(|| reason.join(" "));
-            session.request_work_rework(work_id, reason).await?;
+            engine.rework(work_id, reason).await?;
             Ok(format!("Work {}: rework requested", work_id.0))
         }
         ["close", raw] => {
             let work_id = parse_work_id(raw)?;
-            let header = session.close_work(work_id, false).await?;
+            let header = engine.close(work_id, false).await?;
             Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
         }
         ["archive", raw] => {
             let work_id = parse_work_id(raw)?;
-            let header = session.close_work(work_id, true).await?;
+            let header = engine.close(work_id, true).await?;
             Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
         }
         ["fork", raw] => {
             let work_id = parse_work_id(raw)?;
-            let header = session.fork_work(work_id).await?;
+            let header = engine.fork(work_id).await?;
             Ok(format!(
                 "Forked work {} -> {} ({})\n  uid: {}",
                 work_id.0,
@@ -666,7 +671,7 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
             ))
         }
         ["clear"] => {
-            session.set_active_work(None);
+            engine.unfocus().map_err(|error| error.to_string())?;
             Ok("Active work: (none)".to_string())
         }
         ["legacy", "on"] => {
@@ -686,82 +691,6 @@ fn parse_deny_reason(rest: &[&str]) -> Option<String> {
     let text = words.join(" ");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
-}
-
-/// Stable verification output for `/work verify`.
-fn format_work_verification(decision: &crate::subagent::WorkAcceptanceDecision) -> String {
-    let mut lines = vec![format!(
-        "Work {}: {}",
-        decision.work_id.0,
-        decision.verdict.as_str()
-    )];
-    if let Some(run_id) = &decision.run_id {
-        lines.push(format!("  run: {run_id}"));
-    }
-    lines.push(format!(
-        "  criteria: {} (sha256 {})",
-        decision.criteria.len(),
-        decision.criteria_hash
-    ));
-    lines.push(format!(
-        "  workspace: {}",
-        decision
-            .workspace_revision
-            .as_deref()
-            .unwrap_or("(unknown)")
-    ));
-    lines.push(format!(
-        "  evidence: {} verified, {} mismatch, {} unverifiable",
-        decision.evidence_verified, decision.evidence_mismatches, decision.evidence_unverifiable
-    ));
-    for reason in &decision.reasons {
-        lines.push(format!("  reason: {}", sanitize_status_text(reason)));
-    }
-    lines.join("\n")
-}
-
-async fn format_work_approvals(
-    session: &AgentSession,
-    include_decided: bool,
-) -> Result<String, String> {
-    let views = session.pending_approvals(include_decided).await;
-    if views.is_empty() {
-        return Ok(if include_decided {
-            "No approvals.".to_string()
-        } else {
-            "No pending approvals.".to_string()
-        });
-    }
-    let mut lines = vec![format!(
-        "{} ({}):",
-        if include_decided {
-            "Approvals"
-        } else {
-            "Pending approvals"
-        },
-        views.len()
-    )];
-    for view in &views {
-        lines.push(format!(
-            "  {}  {}  tool={}  work={}  run={}  expiresAtMs={}",
-            view.record.approval_id,
-            view.status.as_str(),
-            view.record.tool,
-            view.record.work_id,
-            view.record.run_id,
-            view.record.expires_at_ms
-        ));
-        lines.push(format!("    {}", sanitize_status_text(&view.record.prompt)));
-        if let Some(decision) = &view.decision {
-            lines.push(format!(
-                "    decided by {} at {}ms ({})",
-                decision.decided_by,
-                decision.decided_at_ms,
-                decision.decision.as_str()
-            ));
-        }
-    }
-    Ok(lines.join("\n"))
 }
 
 fn parse_work_id(raw: &str) -> Result<crate::subagent::WorkId, String> {
@@ -951,18 +880,19 @@ pub fn execute_restore(session: &AgentSession, args: &str) -> Result<String, Str
 }
 
 async fn format_work_status(session: &AgentSession) -> Result<String, String> {
-    let Some(work_id) = session.active_work() else {
+    use crate::work_engine::WorkEngineError;
+
+    let engine = session.work_engine();
+    let Some(work_id) = engine.active_work() else {
         return Ok("Active work: (none)".to_string());
     };
-    let Some(store) = session.durable_work_store() else {
-        return Ok(format!(
+    match engine.status(work_id).await {
+        Ok(header) => Ok(format_work_header_status(session, &header)),
+        Err(WorkEngineError::LedgerDisabled) => Ok(format!(
             "Active work: {} (work ledger is not enabled; state unavailable)",
             work_id.0
-        ));
-    };
-    match store.load_work(&session.session_id(), work_id).await {
-        Ok(Some(header)) => Ok(format_work_header_status(session, &header)),
-        Ok(None) => Ok(format!(
+        )),
+        Err(WorkEngineError::WorkNotFound(_)) => Ok(format!(
             "Active work: {} (record not found in this session)",
             work_id.0
         )),
@@ -1006,14 +936,20 @@ fn format_work_header_status(
 }
 
 async fn format_work_list(session: &AgentSession) -> Result<String, String> {
-    if session.durable_work_store().is_none() {
-        return Ok("Work ledger is not enabled for this session.".to_string());
-    }
-    let headers = session.work_headers().await?;
+    use crate::work_engine::WorkEngineError;
+
+    let engine = session.work_engine();
+    let headers = match engine.list().await {
+        Ok(headers) => headers,
+        Err(WorkEngineError::LedgerDisabled) => {
+            return Ok(WorkEngineError::LedgerDisabled.to_string());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     if headers.is_empty() {
         return Ok("No works.".to_string());
     }
-    let active = session.active_work();
+    let active = engine.active_work();
     let mut lines = vec![format!("Works ({}):", headers.len())];
     for header in &headers {
         let marker = if active == Some(header.work_id) {

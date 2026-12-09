@@ -136,7 +136,7 @@
 	],
 	"invalidUrl": {
 		"name": "TypeError",
-		"message": "Invalid URL"
+		"message": "The OAuth URL is invalid. Check the MCP server URL used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
 	},
 	"poison": [
 		"disk full",

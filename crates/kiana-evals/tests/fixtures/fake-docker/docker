@@ -47,8 +47,13 @@ case "${1:-}" in
         shift
         source_directory=""
         discovered=0
+        interactive=0
         while [ "$#" -gt 0 ]; do
             case "$1" in
+                --interactive)
+                    interactive=1
+                    shift
+                    ;;
                 --discover)
                     discovered=1
                     shift
@@ -67,6 +72,12 @@ case "${1:-}" in
                     ;;
             esac
         done
+        if [ "$interactive" -eq 1 ]; then
+            cat > "${FAKE_DOCKER_STDIN_LOG:-/dev/null}"
+        fi
+        if [ -n "${FAKE_DOCKER_STDOUT:-}" ]; then
+            printf '%s\n' "$FAKE_DOCKER_STDOUT"
+        fi
         if [ -n "$source_directory" ]; then
             if [ "$discovered" -eq 1 ] && [ -n "${FAKE_DOCKER_DISCOVERY_JSON:-}" ]; then
                 printf '%s' "$FAKE_DOCKER_DISCOVERY_JSON" > "$source_directory/discovered-tests.json"

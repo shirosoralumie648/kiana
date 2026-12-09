@@ -469,7 +469,7 @@ pub fn is_host_to_worker_message(value: &serde_json::Value) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::{runtime::protocol::*, test_json::serialize_json};
 
     #[test]
     fn guards_check_only_the_type_tag() {
@@ -504,7 +504,7 @@ mod tests {
             args: None,
         };
         assert_eq!(
-            serde_json::to_string(&message).unwrap(),
+            serialize_json(&message).unwrap(),
             r#"{"type":"call","id":3,"target":"tool","name":"read"}"#
         );
         let parsed: WorkerToHostMessage = serde_json::from_str(
@@ -530,7 +530,7 @@ mod tests {
             writes: "[]".into(),
             during: Some(CodemodeDuring { seq: 2, issued: 5 }),
         }));
-        let text = serde_json::to_string(&ok).unwrap();
+        let text = serialize_json(&ok).unwrap();
         assert_eq!(
             text,
             r#"{"type":"done","ok":true,"value":"1","writes":"[]","during":{"seq":2,"issued":5}}"#
@@ -545,7 +545,7 @@ mod tests {
             error: r#"{"message":"boom"}"#.into(),
             during: None,
         }));
-        let text = serde_json::to_string(&err).unwrap();
+        let text = serialize_json(&err).unwrap();
         assert_eq!(
             text,
             r#"{"type":"done","ok":false,"error":"{\"message\":\"boom\"}"}"#
@@ -563,25 +563,25 @@ mod tests {
             item: CodemodeOutputItem::console("hi"),
         };
         assert_eq!(
-            serde_json::to_string(&output).unwrap(),
+            serialize_json(&output).unwrap(),
             r#"{"type":"output","item":{"type":"text","text":"hi","console":true}}"#
         );
         assert_eq!(
-            serde_json::to_string(&WorkerToHostMessage::Crash {
+            serialize_json(&WorkerToHostMessage::Crash {
                 message: "boom".into()
             })
             .unwrap(),
             r#"{"type":"crash","message":"boom"}"#
         );
         assert_eq!(
-            serde_json::to_string(&WorkerToHostMessage::Started {
+            serialize_json(&WorkerToHostMessage::Started {
                 fingerprint: "fp".into()
             })
             .unwrap(),
             r#"{"type":"started","fingerprint":"fp"}"#
         );
         assert_eq!(
-            serde_json::to_string(&WorkerToHostMessage::Idle { seq: 0, issued: 1 }).unwrap(),
+            serialize_json(&WorkerToHostMessage::Idle { seq: 0, issued: 1 }).unwrap(),
             r#"{"type":"idle","seq":0,"issued":1}"#
         );
     }
@@ -598,7 +598,7 @@ mod tests {
         });
         // `now` 是 JS 数字：`JSON.stringify({now:1000})` 写 `1000`，不是 serde 的 `1000.0`。
         assert_eq!(
-            serde_json::to_string(&message).unwrap(),
+            serialize_json(&message).unwrap(),
             r#"{"type":"result","id":1,"ok":true,"payload":"2","seq":1,"now":1000}"#
         );
         let failed = HostToWorkerMessage::Result(HostResult {
@@ -610,7 +610,7 @@ mod tests {
             properties: Some(r#"{"a":1}"#.into()),
         });
         assert_eq!(
-            serde_json::to_string(&failed).unwrap(),
+            serialize_json(&failed).unwrap(),
             r#"{"type":"result","id":2,"ok":false,"payload":"nope","properties":"{\"a\":1}"}"#
         );
         assert_eq!(failed.id(), 2);
@@ -639,12 +639,12 @@ mod tests {
             }),
         };
         assert_eq!(
-            serde_json::to_string(&data).unwrap(),
+            serialize_json(&data).unwrap(),
             // 数字按 JS 的 `Number::toString`：`5` 与 `7`，不是 `5.0`/`7.0`。
             r#"{"code":"return 1","tools":[{"name":"my-tool","jsName":"my_tool","description":""}],"globals":[{"name":"models.list","spread":false}],"store":{"k":"1"},"deterministic":{"startedAt":5,"seed":7}}"#
         );
         assert_eq!(
-            serde_json::from_str::<VmStartData>(&serde_json::to_string(&data).unwrap()).unwrap(),
+            serde_json::from_str::<VmStartData>(&serialize_json(&data).unwrap()).unwrap(),
             data
         );
     }

@@ -263,7 +263,7 @@ async fn sends_plain_disabled_thinking_without_effort_when_off_is_supported() {
 }
 
 #[tokio::test]
-async fn keeps_adaptive_thinking_when_off_is_unsupported() {
+async fn leaves_effort_to_the_provider_when_off_is_unsupported() {
     let captured = capture(
         &managed_model("anthropic"),
         vec![user("one", 1)],
@@ -271,18 +271,10 @@ async fn keeps_adaptive_thinking_when_off_is_unsupported() {
         Some(false),
     )
     .await;
-    assert_eq!(
-        captured.payload["thinking"]["type"],
-        Value::String("adaptive".into())
-    );
-    assert_eq!(
-        effort_messages(&captured.payload),
-        vec![json!({ "role": "system", "content": [], "output_config": { "effort": "high" } })]
-    );
-    assert_eq!(
-        captured.message.provider_thinking_level.as_deref(),
-        Some("high")
-    );
+    assert!(captured.payload.get("thinking").is_none());
+    assert!(captured.payload.get("output_config").is_none());
+    assert!(effort_messages(&captured.payload).is_empty());
+    assert!(captured.message.provider_thinking_level.is_none());
 }
 
 #[tokio::test]

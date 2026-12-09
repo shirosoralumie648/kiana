@@ -1,6 +1,8 @@
 //! 实现 Core 的审批记录和权限持久化，提供审批对话与权限检查所用的辅助项。
 //! 审批 Broker 和工具调用钩子通过这些方法处理请求、决策与执行记录。
 
+mod standing;
+
 use super::*;
 
 /// 权限层阻止工具调用时的统一返回。
@@ -334,16 +336,19 @@ impl Core {
         use crate::subagent::work_store::WorkLifecycle;
         if record.work_uid.is_none()
             && let Some(store) = self.approval_store()
-            && let Ok(Some(header)) = store
+            && let Some(header) = store
                 .load_work(&self.session_id(), crate::subagent::WorkId(record.work_id))
                 .await
+                .map_err(|error| AgentSessionError::other(error.to_string()))?
         {
             record.work_uid = Some(header.work_uid);
         }
         // 先置 Work 子状态再写请求：决定方只会在看到请求后行动，此时 CAS 已生效。
         let mut state_set = false;
         if let Some(store) = self.approval_store()
-            && store
+            && record.work_uid.is_some()
+        {
+            store
                 .set_work_state(
                     &self.session_id(),
                     crate::subagent::WorkId(record.work_id),
@@ -351,8 +356,7 @@ impl Core {
                     WorkLifecycle::AwaitingApproval,
                 )
                 .await
-                .is_ok()
-        {
+                .map_err(|error| AgentSessionError::other(error.to_string()))?;
             state_set = true;
             self.invalidate_work_scope();
         }
@@ -368,14 +372,19 @@ impl Core {
         });
         if let Err(error) = appended {
             if state_set && let Some(store) = self.approval_store() {
-                let _ = store
+                store
                     .set_work_state(
                         &self.session_id(),
                         crate::subagent::WorkId(record.work_id),
                         &[WorkLifecycle::AwaitingApproval],
                         WorkLifecycle::Running,
                     )
-                    .await;
+                    .await
+                    .map_err(|rollback| {
+                        AgentSessionError::other(format!(
+                            "{error}; approval rollback failed: {rollback}"
+                        ))
+                    })?;
                 self.invalidate_work_scope();
             }
             return Err(error);
@@ -406,10 +415,7 @@ impl Core {
         decided_by: &str,
         reason: Option<String>,
     ) -> Result<crate::approval_broker::ApprovalView, AgentSessionError> {
-        use crate::approval_broker::{
-            APPROVAL_DECISION_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalDecisionRecord,
-            ApprovalStatus, ApprovalView,
-        };
+        use crate::approval_broker::ApprovalDecisionKind;
         use crate::subagent::WorkStore as _;
         use crate::subagent::work_store::WorkLifecycle;
         let now = crate::approval_broker::now_ms();
@@ -422,30 +428,44 @@ impl Core {
                 "unknown approval {approval_id}"
             )));
         };
-        if let Some(existing) = view.decision.clone() {
-            self.approval_broker_handle()
-                .resolve_local(approval_id, existing.decision);
-            return Ok(ApprovalView {
-                status: match existing.decision {
-                    ApprovalDecisionKind::Approved => ApprovalStatus::ApprovedPendingExecution,
-                    ApprovalDecisionKind::Denied => ApprovalStatus::Denied,
-                    ApprovalDecisionKind::Expired => ApprovalStatus::Expired,
-                },
-                ..view
-            });
+        let existing = view.decision.as_ref();
+        let decision = existing.map(|record| record.decision).unwrap_or_else(|| {
+            if now >= view.record.expires_at_ms {
+                ApprovalDecisionKind::Expired
+            } else {
+                requested
+            }
+        });
+        if existing.is_none() {
+            self.record_approval_decision(approval_id, decision, decided_by, now, reason.clone())?;
         }
-        let decision = if now >= view.record.expires_at_ms {
-            ApprovalDecisionKind::Expired
+        let owner = self.session_id();
+        let store = self.approval_store();
+        let header = if let (Some(store), Some(uid)) = (&store, &view.record.work_uid) {
+            let header = store
+                .load_work(&owner, crate::subagent::WorkId(view.record.work_id))
+                .await
+                .map_err(|error| AgentSessionError::other(error.to_string()))?
+                .filter(|header| {
+                    &header.work_uid == uid && header.runs.contains_key(&view.record.run_id)
+                })
+                .ok_or_else(|| AgentSessionError::other("approval Work or Run is unavailable"))?;
+            Some(header)
         } else {
-            requested
+            None
         };
-        if decision == ApprovalDecisionKind::Approved
-            && let Some(store) = self.approval_store()
+        if decision.is_approved()
+            && let (Some(store), Some(header)) = (&store, &header)
+            && header
+                .active_run_id
+                .as_ref()
+                .is_some_and(|run| run.0 == view.record.run_id)
+            && header.state == WorkLifecycle::AwaitingApproval
         {
             store
                 .set_work_state(
-                    &self.session_id(),
-                    crate::subagent::WorkId(view.record.work_id),
+                    &owner,
+                    header.work_id,
                     &[WorkLifecycle::AwaitingApproval],
                     WorkLifecycle::Running,
                 )
@@ -453,24 +473,15 @@ impl Core {
                 .map_err(|error| AgentSessionError::other(error.to_string()))?;
             self.invalidate_work_scope();
         }
-        let decision_record = ApprovalDecisionRecord {
-            approval_id: approval_id.to_string(),
-            decision,
-            decided_by: decided_by.to_string(),
-            decided_at_ms: now,
-            reason: reason.clone(),
-        };
-        let data = crate::approval_broker::decision_data(&decision_record);
-        self.with_session_mut(|manager| {
-            manager
-                .append_custom_entry(APPROVAL_DECISION_CUSTOM_TYPE, Some(data))
-                .map(|_| ())
-                .map_err(|error| AgentSessionError::other(error.to_string()))
-        })?;
         if matches!(
             decision,
             ApprovalDecisionKind::Denied | ApprovalDecisionKind::Expired
-        ) && let Some(store) = self.approval_store()
+        ) && let (Some(store), Some(run)) = (
+            &store,
+            header
+                .as_ref()
+                .and_then(|h| h.runs.get(&view.record.run_id)),
+        ) && !run.is_terminal()
         {
             let stop_reason = if decision == ApprovalDecisionKind::Expired {
                 "approval_expired"
@@ -492,13 +503,17 @@ impl Core {
                 usage: crate::subagent::WorkUsage::default(),
                 acceptance: None,
                 evidence: Vec::new(),
-                session_file: None,
-                isolation: None,
+                session_file: run.session_file().map(str::to_owned),
+                isolation: AgentSession::record_workspace_ownership(run)
+                    .map(crate::subagent::WorkIsolation::from_workspace),
                 review_gate: None,
                 started_at_ms: view.record.created_at_ms,
                 finished_at_ms: now,
             };
-            let _ = store.finish(&self.session_id(), &result).await;
+            store
+                .finish(&self.session_id(), &result)
+                .await
+                .map_err(|error| AgentSessionError::other(error.to_string()))?;
         }
         self.approval_broker_handle()
             .resolve_local(approval_id, decision);

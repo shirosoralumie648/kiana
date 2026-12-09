@@ -41,7 +41,7 @@ use std::rc::Rc;
 
 use kiana_tui::components::select_list::{SelectItem, SelectList, SelectListLayoutOptions};
 use kiana_tui::tui::{Component, Container, TuiMouseEvent, TuiMouseEventResult};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
 
 /// `SHOW_IMAGES_SELECT_LIST_LAYOUT`。
 ///
@@ -129,8 +129,12 @@ impl ShowImagesSelectorComponent {
         let mut container = Container::new();
         container.add_child(Box::new(DynamicBorder::default()));
 
-        let mut select_list =
-            SelectList::new(items, 5, kiana_theme::get_select_list_theme(), layout());
+        let mut select_list = SelectList::new(
+            items,
+            5,
+            kiana_tui::theme::get_select_list_theme(),
+            layout(),
+        );
         select_list.set_selected_index(if current_value { 0 } else { 1 });
         select_list.on_select = Some(Box::new(move |item: &SelectItem| {
             on_select(item.value == "yes")

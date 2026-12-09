@@ -299,11 +299,11 @@ pub(crate) fn create_skill_source_info(
 
 /// 从目录加载技能。TS: `skills.ts#loadSkillsFromDir`。
 ///
-/// 等价于 `load_skills_from_dir_internal(dir, source, true, None, None)`：只扫描这一个目录
+/// 等价于 `load_skills_from_dir_internal(dir, source)`：只扫描这一个目录
 /// （会递归子目录），不做同名冲突检查——那一步在 [`load_skills`] 里完成。
 /// 目录不存在时返回空结果而不是错误。
 pub fn load_skills_from_dir(options: LoadSkillsFromDirOptions) -> LoadSkillsResult {
-    load_skills_from_dir_internal(&options.dir, &options.source, true, None, None)
+    load_skills_from_dir_internal(&options.dir, &options.source)
 }
 
 /// 从所有配置位置加载技能。TS: `skills.ts#loadSkills`。
@@ -361,7 +361,7 @@ pub fn load_skills(options: LoadSkillsOptions) -> LoadSkillsResult {
     // 默认目录顺序固定为 user → project；`add_skills` 按调用顺序写入 skill_map，
     // 因此同名时 user 技能先占位，project 技能只留下 collision 诊断。
     if options.include_defaults {
-        let user = load_skills_from_dir_internal(&user_skills_dir, "user", true, None, None);
+        let user = load_skills_from_dir_internal(&user_skills_dir, "user");
         add_skills(
             user,
             &mut skill_map,
@@ -369,8 +369,7 @@ pub fn load_skills(options: LoadSkillsOptions) -> LoadSkillsResult {
             &mut all_diagnostics,
             &mut collision_diagnostics,
         );
-        let project =
-            load_skills_from_dir_internal(&project_skills_dir, "project", true, None, None);
+        let project = load_skills_from_dir_internal(&project_skills_dir, "project");
         add_skills(
             project,
             &mut skill_map,
@@ -425,8 +424,7 @@ pub fn load_skills(options: LoadSkillsOptions) -> LoadSkillsResult {
             Ok(metadata) => {
                 let source = get_source(&resolved_path);
                 if metadata.is_dir() {
-                    let result =
-                        load_skills_from_dir_internal(&resolved_path, source, true, None, None);
+                    let result = load_skills_from_dir_internal(&resolved_path, source);
                     add_skills(
                         result,
                         &mut skill_map,

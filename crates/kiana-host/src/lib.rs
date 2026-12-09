@@ -1,32 +1,49 @@
 #![deny(clippy::print_stdout)]
 
-//! The stdio control-plane host.
+//! The stdio control-plane and local HTTP host.
+//!
+//! The desktop starts the local HTTP host as a sidecar. IDE and command-line
+//! clients can also use the host's stdio control and ACP modes. The process
+//! selects a transport from its command-line arguments, builds services for the
+//! selected workspace, and supervises the session until shutdown.
+//!
+//! Read `run` for command dispatch and the `lifecycle` module for startup and
+//! shutdown. Startup failures go to diagnostics on stderr, while protocol
+//! records are written through the selected transport.
 
 mod cli;
 #[cfg(unix)]
 mod dual_client_fixture;
-#[cfg(unix)]
+mod http;
+mod ide;
 mod lifecycle;
 pub mod logging;
+mod runtime;
 mod schema;
+mod sessions;
+mod sys;
+mod wp21;
 
+use std::fmt;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 
+/// Parses the process arguments and runs the requested host mode; invalid arguments return exit code 2.
 pub fn run() -> ExitCode {
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("{error}\n{}", cli::USAGE);
+            write_cli_stderr(format_args!("{error}\n{}", cli::usage()));
             return ExitCode::from(2);
         }
     };
     match command {
         cli::Command::Help => {
-            eprintln!("{}", cli::USAGE);
+            write_cli_stderr(format_args!("{}", cli::usage()));
             ExitCode::SUCCESS
         }
         cli::Command::Version => {
-            eprintln!("kiana-host {}", env!("CARGO_PKG_VERSION"));
+            write_cli_stderr(format_args!("kiana-host {}", env!("CARGO_PKG_VERSION")));
             ExitCode::SUCCESS
         }
         cli::Command::PrintSchema => report_io(schema::print()),
@@ -46,23 +63,21 @@ pub fn run() -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn serve(options: cli::Options) -> ExitCode {
     ExitCode::from(lifecycle::run(options))
 }
 
-#[cfg(not(unix))]
-fn serve(_: cli::Options) -> ExitCode {
-    eprintln!("kiana-host requires Unix stdio and writer leases");
-    ExitCode::FAILURE
-}
-
-fn report_io(result: std::io::Result<()>) -> ExitCode {
+fn report_io(result: io::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            write_cli_stderr(format_args!("{error}"));
             ExitCode::FAILURE
         }
     }
+}
+
+fn write_cli_stderr(args: fmt::Arguments<'_>) {
+    writeln!(io::stderr().lock(), "{args}")
+        .unwrap_or_else(|error| panic!("failed printing to stderr: {error}"));
 }

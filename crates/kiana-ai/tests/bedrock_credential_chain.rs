@@ -357,13 +357,22 @@ async fn assumes_a_role_with_a_web_identity_token_from_the_profile() {
     );
 }
 
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn reads_credentials_from_a_profile_credential_process() {
     let _env = EnvGuard::new();
     let credentials = TempFile::new("credentials", "");
+    let output = TempFile::new(
+        "process-output.json",
+        r#"{"Version":1,"AccessKeyId":"AKIAPROCESS","SecretAccessKey":"process-secret","SessionToken":"process-token"}"#,
+    );
+    #[cfg(unix)]
+    let command = format!("cat '{}'", output.path().replace('\'', "'\\''"));
+    #[cfg(windows)]
+    let command = format!("type \"{}\"", output.path());
     let config = TempFile::new(
         "config",
-        "[profile proc]\ncredential_process = printf '%s' '{\"Version\":1,\"AccessKeyId\":\"AKIAPROCESS\",\"SecretAccessKey\":\"process-secret\",\"SessionToken\":\"process-token\"}'\nregion = us-west-2\n",
+        &format!("[profile proc]\ncredential_process = {command}\nregion = us-west-2\n"),
     );
     unsafe {
         std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", credentials.path());

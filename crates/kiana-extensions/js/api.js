@@ -48,10 +48,10 @@
         return host.getFlag(name);
       },
 
-      // --- 渲染器 -----------------------------------------------------------
+      // Headless hosts omit the native visual renderer callbacks.
       registerMessageRenderer(customType, renderer) {
         host.checkActive();
-        host.registerMessageRenderer(String(customType), renderer);
+        host.registerMessageRenderer?.(String(customType), renderer);
       },
       registerMarkdownTransformer(transformer) {
         host.checkActive();
@@ -59,11 +59,11 @@
       },
       registerEntryRenderer(customType, renderer) {
         host.checkActive();
-        host.registerEntryRenderer(String(customType), renderer);
+        host.registerEntryRenderer?.(String(customType), renderer);
       },
       registerToolRenderer(resolver) {
         host.checkActive();
-        host.registerToolRenderer(resolver);
+        host.registerToolRenderer?.(resolver);
       },
 
       // --- 动作 -------------------------------------------------------------
@@ -210,5 +210,10 @@
     return api;
   }
 
-  globalThis.__kiana_api = { makeApi };
+  Object.defineProperty(globalThis, "__kiana_api", {
+    value: Object.freeze({ makeApi }),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
 })();

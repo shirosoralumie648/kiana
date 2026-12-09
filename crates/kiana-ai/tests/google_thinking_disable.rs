@@ -46,7 +46,7 @@ fn disabled_thinking_uses_budget_zero_when_off_is_supported() {
 }
 
 #[test]
-fn disabled_thinking_uses_the_lowest_level_when_off_is_unsupported() {
+fn disabled_thinking_omits_the_override_when_off_is_unsupported() {
     let map: ThinkingLevelMap = [
         (ModelThinkingLevel::Off, None),
         (ModelThinkingLevel::Minimal, None),
@@ -57,7 +57,7 @@ fn disabled_thinking_uses_the_lowest_level_when_off_is_unsupported() {
     assert_eq!(
         get_disabled_google_thinking_config(&model("gemini-3-flash-preview", Some(map)))
             .expect("config"),
-        json!({"thinkingLevel": "LOW"})
+        serde_json::Value::Null
     );
 }
 
@@ -150,27 +150,15 @@ async fn disables_thinking_for_vertex_gemini_25_e2e() {
 }
 
 #[test]
-fn disabled_thinking_resolves_the_fallback_through_the_model_mapping() {
-    // map 只保留 high，且 high 映射到非同名值：TS 走 resolveGoogleThinkingLevel(model, "high")
-    // → "minimal" → "MINIMAL"（不是未映射的 "HIGH"）。
-    let map: ThinkingLevelMap = [
-        (ModelThinkingLevel::Off, None),
-        (ModelThinkingLevel::Minimal, None),
-        (ModelThinkingLevel::Low, None),
-        (ModelThinkingLevel::Medium, None),
-        (ModelThinkingLevel::High, Some("minimal".to_string())),
-    ]
-    .into_iter()
-    .collect();
+fn disabled_thinking_omits_the_override_for_gemini_25_pro() {
     assert_eq!(
-        get_disabled_google_thinking_config(&model("gemini-3-flash-preview", Some(map)))
-            .expect("config"),
-        json!({"thinkingLevel": "MINIMAL"})
+        get_disabled_google_thinking_config(&model("gemini-2.5-pro", None)).expect("config"),
+        serde_json::Value::Null
     );
 }
 
 #[test]
-fn disabled_thinking_rejects_an_unsupported_fallback_mapping() {
+fn disabled_thinking_does_not_apply_an_unrelated_effort_mapping() {
     let map: ThinkingLevelMap = [
         (ModelThinkingLevel::Off, None),
         (ModelThinkingLevel::Minimal, None),
@@ -180,10 +168,9 @@ fn disabled_thinking_rejects_an_unsupported_fallback_mapping() {
     ]
     .into_iter()
     .collect();
-    let error = get_disabled_google_thinking_config(&model("gemini-3-flash-preview", Some(map)))
-        .expect_err("unsupported mapping");
     assert_eq!(
-        error.message,
-        "Unsupported Google thinking level mapping for google/gemini-3-flash-preview: high -> ultra"
+        get_disabled_google_thinking_config(&model("gemini-3-flash-preview", Some(map)))
+            .expect("config"),
+        serde_json::Value::Null
     );
 }

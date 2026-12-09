@@ -1,7 +1,5 @@
 //! 子代理权限上下文：在父会话策略之上做「只能收窄」的投影。
 //!
-//! 三个层次依次生效：
-//!
 //! 1. **工具集合**：父代理允许的工具 ∩ 子代理定义请求的工具。父代理的 `Deny` /
 //!    allowlist 已经在父工具表里体现，因此这里是最终 schema 与 dispatch 的共同依据。
 //! 2. **显式 denylist**：`disallowedTools` 在 schema 与 dispatch 两处都检查；即使
@@ -14,11 +12,14 @@
 //! 把 `Ask` 交给调用方（[`SubagentPermissionDecision::NeedsApproval`]），由上层决定
 //! 是否弹审批卡；本模块绝不把 `Ask` 当允许。
 
+mod authorization;
+mod standing_grant;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kiana_ext_api::tool_types::ToolAnnotations;
-use kiana_permissions::{
+use kiana_policy::{
     ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
     PermissionRequest, RuleDecision,
 };
@@ -153,26 +154,6 @@ impl SubagentPermissionContext {
         self.mode
     }
 
-    /// 复制一份执行边界快照。
-    ///
-    /// `PermissionEngine` 不实现 `Clone`；用同一份 `PermissionPolicy` 重建即可。快照
-    /// 用于子代理发起的嵌套工具调用：调用可能在父会话的 spawn 中恢复，不能借用
-    /// 子代理运行时的生命周期。
-    pub fn snapshot(&self) -> Self {
-        Self {
-            engine: self
-                .engine
-                .as_ref()
-                .map(|engine| PermissionEngine::new(engine.policy().clone())),
-            tools: self.tools.clone(),
-            denied: self.denied.clone(),
-            mode: self.mode,
-            approval: self.approval,
-            workspace_root: self.workspace_root.clone(),
-            mcp_annotations: self.mcp_annotations.clone(),
-        }
-    }
-
     /// 有效工具集合。
     pub fn tools(&self) -> &ToolPermissionSet {
         &self.tools
@@ -213,7 +194,7 @@ impl SubagentPermissionContext {
         }
         // ADR-005 Stage 1：凭据路径地板不依赖权限引擎；只有显式 bypass 才跳过。
         if !self.mode.is_bypass()
-            && let Some(reason) = kiana_permissions::request_floor_denial(
+            && let Some(reason) = kiana_policy::request_floor_denial(
                 request,
                 std::slice::from_ref(&self.workspace_root),
                 false,
@@ -397,9 +378,9 @@ mod tests {
     #[test]
     fn deny_list_is_checked_before_engine_rules() {
         let mut policy = PermissionPolicy::new(PermissionMode::Default, "/tmp/workspace");
-        policy.rules.push(kiana_permissions::PermissionRule::tool(
+        policy.rules.push(kiana_policy::PermissionRule::tool(
             "bash",
-            kiana_permissions::RuleDecision::Allow,
+            kiana_policy::RuleDecision::Allow,
         ));
         let context = SubagentPermissionContext::new(
             Some(&policy),
@@ -489,9 +470,9 @@ mod tests {
     #[test]
     fn mcp_annotations_still_force_confirmation_inside_a_subagent() {
         let mut policy = PermissionPolicy::new(PermissionMode::Default, "/tmp/workspace");
-        policy.rules.push(kiana_permissions::PermissionRule::tool(
+        policy.rules.push(kiana_policy::PermissionRule::tool(
             "mcp__github__delete",
-            kiana_permissions::RuleDecision::Allow,
+            kiana_policy::RuleDecision::Allow,
         ));
         let context = |annotations| {
             SubagentPermissionContext::new(

@@ -42,33 +42,33 @@ use kiana_json::js_trim;
 use kiana_session::agent_session::NavigateTreeOptions;
 use kiana_session::agent_session_runtime::ForkSessionOptions;
 use kiana_session_core::cache_stats::{CacheWasteTotals, ModelPriceInfo, ModelPriceSource};
-use kiana_session_core::session_manager::{SessionListProgress, SessionManager};
+use kiana_session_core::session_manager::SessionManager;
 use kiana_session_core::usage_totals::{UsageCostBreakdownEntry, get_usage_cost_breakdown};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
+use crate::cockpit::history::sessions::{
+    SessionSelectorComponent, SessionSelectorOptions, SessionsLoader,
+};
+use crate::cockpit::history::tree::{Action as TreeAction, ConversationTree};
 use crate::components::compaction_summary_message::js_to_locale_string;
 use crate::components::footer::format_tokens;
-use crate::components::session_selector::{
-    RenameSessionFn, SessionLoaderFuture, SessionSelectorComponent, SessionSelectorOptions,
-};
 use crate::components::status_indicator::BranchSummaryStatusIndicator;
-use crate::components::tree_selector::TreeSelectorComponent;
 use crate::components::user_message_selector::{UserMessageItem, UserMessageSelectorComponent};
 
 use super::super::InteractiveMode;
 use super::{SelectorCreation, SelectorFocus, shared_component};
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -464,104 +464,75 @@ impl InteractiveMode {
         }
     }
 
-    /// `showTreeSelector(initialSelectedId?)`。
-    ///
-    /// `/tree` 与双击 Escape 的 `Tree` 动作：展示会话树（`get_tree` 的快照），选中某个
-    /// 条目后经 `navigate_tree_from_selector` 切换到该分支。会话为空时只显示状态行。
-    /// 构造组件前先在闭包外读好：树快照、真实叶子 id（高亮用）、终端行数（决定可视
-    /// 高度）、settings 的过滤模式与 `branchSummarySkipPrompt`。
-    ///
-    /// 三个用户操作都会接回本模式：
-    /// - 选中 → 延后执行树导航（含摘要询问，见 `navigate_tree_from_selector`）；
-    /// - 编辑标签 → 直接向 `SessionManager` 追加一条 `label_change` 条目并重绘
-    ///   （标签是会话条目上的持久化元数据，不走选择器状态）；
-    /// - 复制（`on_copy`）→ 延后写剪贴板；条目文本为空（含空串）时报错——见下。
+    /// Open the cockpit conversation tree from /tree, the palette or the tree shortcut.
     pub(crate) fn show_tree_selector(&mut self, initial_selected_id: Option<String>) {
         let tree = self.session_manager().get_tree();
-        let real_leaf_id = self.session_manager().get_leaf_id().map(str::to_string);
-        let initial_filter_mode = self.settings_manager().get_tree_filter_mode();
         if tree.is_empty() {
             self.show_status("No entries in session");
             return;
         }
-        let terminal_rows = {
-            let terminal = self.inner.borrow().ui.terminal();
-            terminal.borrow().rows()
-        };
+        let leaf = self.session_manager().get_leaf_id().map(str::to_string);
+        let filter = self.settings_manager().get_tree_filter_mode();
         let skip_prompt = self.settings_manager().get_branch_summary_skip_prompt();
+        let rows = self.history_view_rows();
+        let locale = self.cockpit_locale();
         self.show_selector(move |mode, done| {
             let weak = mode.downgrade();
-            let select_done = done.clone();
-            let on_select: crate::components::tree_selector::StringCallback =
-                Box::new(move |entry_id: &str| {
-                    let Some(inner) = weak.upgrade() else {
-                        return;
-                    };
+            let view = ConversationTree::new(
+                &tree,
+                leaf.as_deref(),
+                initial_selected_id.as_deref(),
+                filter,
+                rows,
+                locale,
+                move |action| {
+                    let Some(inner) = weak.upgrade() else { return };
                     let mut mode = InteractiveMode { inner };
-                    let entry_id = entry_id.to_string();
-                    let done = select_done.clone();
+                    let done = done.clone();
                     tokio::task::spawn_local(async move {
-                        mode.navigate_tree_from_selector(entry_id, done, skip_prompt)
-                            .await;
+                        match action {
+                            TreeAction::Select(id) => {
+                                mode.navigate_tree_from_selector(id, done, skip_prompt)
+                                    .await
+                            }
+                            TreeAction::Label(id, label) => {
+                                let result = mode.session().with_session_manager_mut(|manager| {
+                                    manager.append_label_change(&id, label.as_deref())
+                                });
+                                if let Err(error) = result {
+                                    mode.show_error(&error.to_string());
+                                }
+                                mode.request_render();
+                            }
+                            TreeAction::Copy(text) => mode.copy_tree_entry(text).await,
+                            TreeAction::Close => done.finish(),
+                        }
                     });
-                });
-            let weak_cancel = mode.downgrade();
-            let on_cancel: crate::components::tree_selector::VoidCallback = Box::new(move || {
-                done.finish();
-                if let Some(inner) = weak_cancel.upgrade() {
-                    InteractiveMode { inner }.request_render();
-                }
-            });
-            let weak_label = mode.downgrade();
-            let on_label_change: crate::components::tree_selector::LabelEditCallback =
-                Box::new(move |entry_id: &str, label: Option<&str>| {
-                    let Some(inner) = weak_label.upgrade() else {
-                        return;
-                    };
-                    let mut mode = InteractiveMode { inner };
-                    let session = mode.session();
-                    let entry_id = entry_id.to_string();
-                    let label = label.map(str::to_string);
-                    session.with_session_manager_mut(|manager| {
-                        let _ = manager.append_label_change(&entry_id, label.as_deref());
-                    });
-                    mode.request_render();
-                });
-            let mut selector = TreeSelectorComponent::new(
-                tree.clone(),
-                real_leaf_id.clone(),
-                terminal_rows,
-                on_select,
-                on_cancel,
-                Some(on_label_change),
-                initial_selected_id.clone(),
-                Some(tree_filter_mode(initial_filter_mode)),
+                },
             );
-            let weak_copy = mode.downgrade();
-            selector.on_copy = Some(Box::new(move |text: Option<&str>| {
-                let Some(inner) = weak_copy.upgrade() else {
-                    return;
-                };
-                let mut mode = InteractiveMode { inner };
-                let text = text.map(str::to_string);
-                tokio::task::spawn_local(async move {
-                    // TS: `if (!text)` —— 空字符串同样走错误分支（`Some("")` 也要报错）。
-                    let Some(text) = text.filter(|text| !text.is_empty()) else {
-                        mode.show_error("Selected entry has no text to copy");
-                        return;
-                    };
-                    match kiana_core::clipboard::copy_to_clipboard(&text).await {
-                        Ok(()) => mode.show_status("Copied selected message to clipboard"),
-                        Err(error) => mode.show_error(&error.to_string()),
-                    }
-                });
-            }));
             SelectorCreation {
-                component: shared_component(selector),
+                component: shared_component(view),
                 focus: SelectorFocus::Component,
                 dispose: None,
             }
         });
+    }
+
+    async fn copy_tree_entry(&mut self, text: Option<String>) {
+        let Some(text) = text else {
+            self.show_error("Selected entry has no text to copy");
+            return;
+        };
+        match kiana_core::clipboard::copy_to_clipboard(&text).await {
+            Ok(()) => self.show_status("Copied selected message to clipboard"),
+            Err(error) => self.show_error(&error.to_string()),
+        }
+    }
+
+    fn history_view_rows(&self) -> usize {
+        let terminal = self.inner.borrow().ui.terminal();
+        let terminal = terminal.borrow();
+        terminal.rows()
     }
 
     /// `showTreeSelector` 的选中处理器（摘要询问 → 终止流式 → `navigateTree`）。
@@ -724,147 +695,80 @@ impl InteractiveMode {
             .set_on_escape(original_on_escape);
     }
 
-    /// `showSessionSelector()`。
-    ///
-    /// `/resume`：列出磁盘上的会话文件供切换。本函数只装配依赖，选择器组件负责真正的
-    /// 列表加载与展示：
-    ///
-    /// - `request_render`：选择器在 `Arc` 回调线程上无法直接碰 `RefCell` 的 UI，改用
-    ///   unbounded channel 把重绘请求转发回本地任务（`spawn_local` 的消费循环）。
-    /// - `current_loader` / `all_loader`：两个目录列表器。「当前目录」即 cwd 下默认或
-    ///   自定义的会话目录；「全部会话」在自定义目录模式下只列该目录
-    ///   （`list_all_in`），默认目录模式下列所有 cwd（`list_all`）——与 TS 的
-    ///   `listAllSessions` 分派一致。
-    /// - `rename_session_for_selector`：为选中的会话文件追加一条 session-info 重命名
-    ///   记录。名字经 JS `trim`，空名字直接忽略（不报错）；打开文件失败也静默忽略
-    ///   （重命名是尽力而为的边路操作，不应打断选择器）。
-    ///
-    /// 选中 → 延后 `handle_resume_session`；取消 → 关闭选择器；exit → 延后
-    /// `shutdown(false)` 正常退出进程。
+    /// Open the cockpit session browser from /resume, the palette or its shortcut.
     pub(crate) fn show_session_selector(&mut self) {
         let session = self.session();
-        let cwd = self.session_manager().get_cwd().to_string();
-        let session_dir = self.session_manager().get_session_dir().to_string();
-        let uses_default_session_dir =
+        let manager = self.session_manager();
+        let cwd = manager.get_cwd().to_owned();
+        let dir = manager.get_session_dir().to_owned();
+        let current_file = manager.get_session_file().map(str::to_owned);
+        let default_dir =
             session.with_session_manager_mut(|manager| manager.uses_default_session_dir());
-        let current_session_file = self
-            .session_manager()
-            .get_session_file()
-            .map(str::to_string);
-        let keybindings = (*self.inner.borrow().keybindings).clone();
-        let (render_sender, mut render_receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
-        {
-            let weak = self.downgrade();
-            tokio::task::spawn_local(async move {
-                while render_receiver.recv().await.is_some() {
-                    if let Some(inner) = weak.upgrade() {
-                        InteractiveMode { inner }.request_render();
-                    }
-                }
-            });
-        }
-        let request_render: crate::components::session_selector::RequestRenderFn =
-            std::sync::Arc::new(move || {
-                let _ = render_sender.send(());
-            });
-
-        let current_loader: crate::components::session_selector::SessionsLoader = {
-            // 「当前目录」列表器：cwd 固定，目录在构造时已捕获；每次调用重新装配闭包
-            // 以便选择器可以反复触发加载。
+        let local_dir = dir.clone();
+        let current_loader: SessionsLoader = std::sync::Arc::new(move |progress, signal| {
             let cwd = cwd.clone();
-            let session_dir = session_dir.clone();
-            std::sync::Arc::new(
-                move |on_progress: Option<SessionListProgress>,
-                      signal: Option<kiana_ai::utils::abort::AbortScope>| {
-                    let cwd = cwd.clone();
-                    let session_dir = session_dir.clone();
-                    let future: SessionLoaderFuture = Box::pin(async move {
-                        SessionManager::list(&cwd, Some(&session_dir), on_progress, signal.as_ref())
-                            .await
-                    });
-                    future
-                },
-            )
-        };
-        let all_loader: crate::components::session_selector::SessionsLoader = {
-            // 「全部会话」列表器：默认目录模式下列所有 cwd 的会话，自定义目录模式下
-            // 只列该目录（`uses_default_session_dir` 在构造时判定一次）。
-            let session_dir = session_dir.clone();
-            std::sync::Arc::new(
-                move |on_progress: Option<SessionListProgress>,
-                      signal: Option<kiana_ai::utils::abort::AbortScope>| {
-                    let session_dir = session_dir.clone();
-                    let future: SessionLoaderFuture = Box::pin(async move {
-                        if uses_default_session_dir {
-                            SessionManager::list_all(on_progress, signal.as_ref()).await
-                        } else {
-                            SessionManager::list_all_in(&session_dir, on_progress, signal.as_ref())
-                                .await
-                        }
-                    });
-                    future
-                },
-            )
-        };
-
-        let rename_session_for_selector: RenameSessionFn =
-            Box::new(|session_file_path: &str, next_name: &str| {
-                let next = js_trim(next_name);
-                if next.is_empty() {
-                    return;
+            let dir = local_dir.clone();
+            Box::pin(async move {
+                SessionManager::list(&cwd, Some(&dir), progress, signal.as_ref()).await
+            })
+        });
+        let all_loader: SessionsLoader = std::sync::Arc::new(move |progress, signal| {
+            let dir = dir.clone();
+            Box::pin(async move {
+                if default_dir {
+                    SessionManager::list_all(progress, signal.as_ref()).await
+                } else {
+                    SessionManager::list_all_in(&dir, progress, signal.as_ref()).await
                 }
-                if let Ok(mut manager) = SessionManager::open(session_file_path, None, None) {
-                    let _ = manager.append_session_info(next);
-                }
-            });
+            })
+        });
+        let (render_sender, mut render_receiver) = tokio::sync::mpsc::channel::<()>(1);
+        let weak = self.downgrade();
+        tokio::task::spawn_local(async move {
+            while render_receiver.recv().await.is_some() {
+                let Some(inner) = weak.upgrade() else { return };
+                InteractiveMode { inner }.request_render();
+            }
+        });
+        let rows = self.history_view_rows();
+        let locale = self.cockpit_locale();
+        let keybindings = (*self.inner.borrow().keybindings).clone();
         self.show_selector(move |mode, done| {
             let weak = mode.downgrade();
             let select_done = done.clone();
-            let on_select: crate::components::session_selector::StringCallback =
-                Box::new(move |session_path: &str| {
-                    select_done.finish();
-                    let Some(inner) = weak.upgrade() else {
-                        return;
-                    };
-                    let mut mode = InteractiveMode { inner };
-                    let session_path = session_path.to_string();
-                    tokio::task::spawn_local(async move {
-                        mode.handle_resume_session(session_path, None).await;
-                    });
-                });
-            let weak_cancel = mode.downgrade();
-            let on_cancel: crate::components::session_selector::VoidCallback =
-                Box::new(move || {
-                    done.finish();
-                    if let Some(inner) = weak_cancel.upgrade() {
-                        InteractiveMode { inner }.request_render();
-                    }
-                });
-            let weak_exit = mode.downgrade();
-            let on_exit: crate::components::session_selector::VoidCallback = Box::new(move || {
-                if let Some(inner) = weak_exit.upgrade() {
-                    let mut mode = InteractiveMode { inner };
-                    tokio::task::spawn_local(async move {
-                        mode.shutdown(false).await;
-                    });
+            let rename = Box::new(|path: &str, name: &str| {
+                if let Ok(mut manager) = SessionManager::open(path, None, None) {
+                    let _ = manager.append_session_info(name);
                 }
             });
-            let selector = SessionSelectorComponent::new(
-                current_loader.clone(),
-                all_loader.clone(),
-                on_select,
-                on_cancel,
-                on_exit,
-                request_render.clone(),
+            let view = SessionSelectorComponent::new(
+                current_loader,
+                all_loader,
+                Box::new(move |path| {
+                    select_done.finish();
+                    let Some(inner) = weak.upgrade() else { return };
+                    let path = path.to_owned();
+                    tokio::task::spawn_local(async move {
+                        InteractiveMode { inner }
+                            .handle_resume_session(path, None)
+                            .await;
+                    });
+                }),
+                Box::new(move || done.finish()),
+                Box::new(|| {}),
+                std::sync::Arc::new(move || {
+                    let _ = render_sender.try_send(());
+                }),
                 SessionSelectorOptions {
-                    rename_session: Some(rename_session_for_selector),
+                    rename_session: Some(rename),
                     show_rename_hint: Some(true),
-                    keybindings: Some(keybindings.clone()),
+                    keybindings: Some(keybindings),
                 },
-                current_session_file.clone(),
-            );
+                current_file,
+            )
+            .for_cockpit(locale, rows);
             SelectorCreation {
-                component: shared_component(selector),
+                component: shared_component(view),
                 focus: SelectorFocus::Component,
                 dispose: None,
             }
@@ -946,23 +850,6 @@ fn number_to_u64(value: f64) -> u64 {
         value as u64
     } else {
         0
-    }
-}
-
-/// settings 的 `TreeFilterMode` → 选择器的 `FilterMode`。
-///
-/// 两个枚举成员一一对应（类型上分开是为了让 settings 层不依赖选择器组件）；新增
-/// settings 变体时必须同步在这里补映射，否则编译失败提醒。
-fn tree_filter_mode(
-    mode: kiana_config::settings::TreeFilterMode,
-) -> crate::components::tree_selector::FilterMode {
-    use kiana_config::settings::TreeFilterMode;
-    match mode {
-        TreeFilterMode::Default => crate::components::tree_selector::FilterMode::Default,
-        TreeFilterMode::NoTools => crate::components::tree_selector::FilterMode::NoTools,
-        TreeFilterMode::UserOnly => crate::components::tree_selector::FilterMode::UserOnly,
-        TreeFilterMode::LabeledOnly => crate::components::tree_selector::FilterMode::LabeledOnly,
-        TreeFilterMode::All => crate::components::tree_selector::FilterMode::All,
     }
 }
 

@@ -124,7 +124,7 @@ fn settings_compat() {
 }
 
 #[test]
-fn managed_tool_and_web_objects_merge_with_user_overrides() {
+fn managed_web_limits_are_enforced_while_ordinary_tool_fields_merge() {
     let resolved = load_layers(&[
         (ConfigLayerSource::Managed, json!({
             "tools": {
@@ -179,5 +179,9 @@ fn managed_tool_and_web_objects_merge_with_user_overrides() {
     );
     let search = web.search.unwrap();
     assert_eq!(search.brave_api_key.as_deref(), Some("test-brave"));
-    assert_eq!(search.max_uses, Some(5));
+    assert_eq!(search.max_uses, Some(3));
+    assert_eq!(
+        resolved.origin("web.search.maxUses"),
+        Some(ConfigLayerSource::Managed)
+    );
 }

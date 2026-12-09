@@ -7,6 +7,7 @@
 
 #![allow(unused_imports)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -26,11 +27,12 @@ use kiana_ext_api::types::{
     RegisterShortcutOptions, SendMessageOptions, SendUserMessageOptions,
 };
 use kiana_ext_api::ui::ReadonlyFooterDataProvider;
+#[cfg(feature = "tui")]
+use kiana_ext_api::{EntryRenderer, MessageRenderer, ToolRendererResolver};
 use kiana_ext_api::{
-    EntryRenderer, ExecOptions, ExecResult, ExtensionApi, ExtensionCommandContextApi,
-    ExtensionToolContextApi, ExtensionUiContext, ExtensionVirtualModel, MarkdownTransformer,
-    MessageRenderer, ReplacedSessionContextApi, ToolDefinition, ToolInfo, ToolLoadout,
-    ToolRendererResolver,
+    ExecOptions, ExecResult, ExtensionApi, ExtensionCommandContextApi, ExtensionToolContextApi,
+    ExtensionUiContext, ExtensionVirtualModel, MarkdownTransformer, ReplacedSessionContextApi,
+    ToolDefinition, ToolInfo, ToolLoadout,
 };
 
 // TS 在事件段内再导出 `cache-warmer.ts` 的两个名字：`kiana_ext_api::events::*` 与 crate 根
@@ -49,16 +51,15 @@ mod root_surface {
         AfterProviderResponseEvent, AgentActivityOutcome, AgentBeforeSettleEvent,
         AgentBeforeSettleEventResult, AgentEndEvent, AgentSettledEvent, AgentStartEvent,
         AgentToolResult, AgentToolUpdateCallback, AppKeybinding, AppendEntryHandler,
-        AutocompleteProviderFactory, BashToolCallEvent, BashToolResultEvent,
-        BeforeAgentStartCustomEvent, BeforeAgentStartEvent, BeforeAgentStartEventResult,
-        BeforeAgentStartUserEvent, BeforeProviderHeadersEvent, BeforeProviderRequestEvent,
-        BeforeProviderRequestEventResult, BoundaryContextPreview, BoundaryResult, BoundaryState,
-        BuildSystemPromptOptions, CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult,
-        CompactOptions, CompactionEntryDraft, ContextEditEntryDraft, ContextEvent,
-        ContextEventResult, ContextUsage, ContextWithSystemEvent, CustomEntryDraft,
-        CustomMessageEntryDraft, CustomToolCallEvent, CustomToolResultEvent, EditToolCallEvent,
-        EditToolResultEvent, EditorFactory, EntryRenderOptions, EntryRenderer, ExecOptions,
-        ExecResult, ExecuteToolOptions, Extension, ExtensionActions, ExtensionApi,
+        BashToolCallEvent, BashToolResultEvent, BeforeAgentStartCustomEvent, BeforeAgentStartEvent,
+        BeforeAgentStartEventResult, BeforeAgentStartUserEvent, BeforeProviderHeadersEvent,
+        BeforeProviderRequestEvent, BeforeProviderRequestEventResult, BoundaryContextPreview,
+        BoundaryResult, BoundaryState, BuildSystemPromptOptions, CacheWarmingDecisionEvent,
+        CacheWarmingDecisionEventResult, CompactOptions, CompactionEntryDraft,
+        ContextEditEntryDraft, ContextEvent, ContextEventResult, ContextUsage,
+        ContextWithSystemEvent, CustomEntryDraft, CustomMessageEntryDraft, CustomToolCallEvent,
+        CustomToolResultEvent, EditToolCallEvent, EditToolResultEvent, ExecOptions, ExecResult,
+        ExecuteToolOptions, Extension, ExtensionActions, ExtensionApi,
         ExtensionCommandContextActions, ExtensionCommandContextApi, ExtensionContextActions,
         ExtensionContextApi, ExtensionError, ExtensionEvent, ExtensionFactory, ExtensionFlag,
         ExtensionHandler, ExtensionMode, ExtensionRuntime, ExtensionRuntimeState,
@@ -69,14 +70,13 @@ mod root_surface {
         InlineExtension, InputEvent, InputEventResult, InputSource, KeybindingsManager,
         LoadExtensionsResult, LsToolCallEvent, LsToolResultEvent, MarkdownTransformContext,
         MarkdownTransformer, McpServersChangeEvent, MessageEndEvent, MessageEndEventResult,
-        MessageRenderOptions, MessageRenderer, MessageStartEvent, MessageUpdateEvent,
-        ModelSelectEvent, ModelSelectSource, NormalizedBuildSystemPromptOptions,
-        PowerShellToolCallEvent, PowerShellToolResultEvent, ProjectTrustContext, ProjectTrustEvent,
-        ProjectTrustEventDecision, ProjectTrustEventResult, ProjectTrustHandler,
-        ProviderChatModelConfig, ProviderClassifierModelConfig, ProviderConfig,
-        ProviderImageModelConfig, ProviderModelConfig, ProviderStreamEvent, ReadToolCallEvent,
-        ReadToolResultEvent, RefreshToolsHandler, RegisteredCommand, RegisteredTool,
-        ReplacedSessionContextApi, ResolvedCommand, ResourcesDiscoverEvent,
+        MessageStartEvent, MessageUpdateEvent, ModelSelectEvent, ModelSelectSource,
+        NormalizedBuildSystemPromptOptions, PowerShellToolCallEvent, PowerShellToolResultEvent,
+        ProjectTrustContext, ProjectTrustEvent, ProjectTrustEventDecision, ProjectTrustEventResult,
+        ProjectTrustHandler, ProviderChatModelConfig, ProviderClassifierModelConfig,
+        ProviderConfig, ProviderImageModelConfig, ProviderModelConfig, ProviderStreamEvent,
+        ReadToolCallEvent, ReadToolResultEvent, RefreshToolsHandler, RegisteredCommand,
+        RegisteredTool, ReplacedSessionContextApi, ResolvedCommand, ResourcesDiscoverEvent,
         ResourcesDiscoverResult, SendMessageHandler, SendUserMessageHandler,
         SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionBeforeForkEvent,
         SessionBeforeForkResult, SessionBeforeSwitchEvent, SessionBeforeSwitchResult,
@@ -87,8 +87,7 @@ mod root_surface {
         ThinkingLevelSelectEvent, ToolAnnotations, ToolCallEvent, ToolCallEventResult,
         ToolDefinition, ToolExecutionEndEvent, ToolExecutionMode, ToolExecutionStartEvent,
         ToolExecutionUpdateEvent, ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges,
-        ToolNamespace, ToolRenderContext, ToolRenderResultOptions, ToolRendererResolver,
-        ToolRenderers, ToolResultEvent, ToolResultEventResult, TreePreparation, TurnEndEvent,
+        ToolNamespace, ToolResultEvent, ToolResultEventResult, TreePreparation, TurnEndEvent,
         TurnEndEventResult, TurnStartEvent, UIPromptEndEvent, UIPromptKind, UIPromptStartEvent,
         UserBashEvent, UserBashEventResult, WidgetPlacement, WorkingIndicatorOptions,
         WriteToolCallEvent, WriteToolResultEvent, define_tool, is_bash_tool_result,
@@ -96,17 +95,27 @@ mod root_surface {
         is_power_shell_tool_result, is_read_tool_result, is_tool_call_event_type,
         is_write_tool_result,
     };
+    #[cfg(feature = "tui")]
+    use kiana_ext_api::{
+        AutocompleteProviderFactory, EditorFactory, EntryRenderOptions, EntryRenderer,
+        MessageRenderOptions, MessageRenderer, ToolRenderContext, ToolRenderResultOptions,
+        ToolRendererResolver, ToolRenderers,
+    };
 }
 
 /// 模块路径可达性：`kiana_ext_api::ui::*`。
 mod ui_surface {
     #![allow(unused_imports)]
+    #[cfg(feature = "tui")]
     use kiana_ext_api::ui::{
         AutocompleteProviderFactory, CustomDoneFn, CustomFactory, CustomOptions, EditorFactory,
-        ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-        HeaderFactory, NotifyKind, OverlayOptionsOrFn, ReadonlyFooterDataProvider,
-        TerminalInputHandler, TerminalInputResult, ThemeInfo, ThemeOrName, ThemeResult,
-        WidgetContent, WidgetFactory, WidgetPlacement, WorkingIndicatorOptions,
+        FooterFactory, HeaderFactory, OverlayOptionsOrFn, ThemeInfo, ThemeOrName, ThemeResult,
+        WidgetFactory,
+    };
+    use kiana_ext_api::ui::{
+        ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, NotifyKind,
+        ReadonlyFooterDataProvider, TerminalInputHandler, TerminalInputResult, WidgetContent,
+        WidgetPlacement, WorkingIndicatorOptions,
     };
 }
 
@@ -116,13 +125,17 @@ mod tool_types_surface {
     use kiana_ext_api::tool_types::{
         BashToolDetails, BashToolInput, BashToolName, EditToolDetails, EditToolInput, EditToolName,
         FindToolDetails, FindToolInput, FindToolName, GrepToolDetails, GrepToolInput, GrepToolName,
-        LsToolDetails, LsToolInput, LsToolName, NextToolRenderersFn, PowerShellToolDetails,
-        PowerShellToolInput, PowerShellToolName, PrepareArgumentsFn, PrepareLoadoutFn,
-        ReachesToolsFn, ReachesToolsResult, ReadToolDetails, ReadToolInput, ReadToolName,
-        RenderCallFn, RenderResultFn, RenderShell, RenderState, ReplaceEdit, ToolAnnotations,
-        ToolDefinition, ToolDefinitionExecute, ToolExposure, ToolLoadout, ToolLoadoutChanges,
-        ToolNamespace, ToolRenderContext, ToolRenderResultOptions, ToolRendererResolver,
-        ToolRenderers, TruncatedBy, TruncationResult, WriteToolInput, WriteToolName, define_tool,
+        LsToolDetails, LsToolInput, LsToolName, PowerShellToolDetails, PowerShellToolInput,
+        PowerShellToolName, PrepareArgumentsFn, PrepareLoadoutFn, ReachesToolsFn,
+        ReachesToolsResult, ReadToolDetails, ReadToolInput, ReadToolName, ReplaceEdit,
+        ToolAnnotations, ToolDefinition, ToolDefinitionExecute, ToolExposure, ToolLoadout,
+        ToolLoadoutChanges, ToolNamespace, TruncatedBy, TruncationResult, WriteToolInput,
+        WriteToolName, define_tool,
+    };
+    #[cfg(feature = "tui")]
+    use kiana_ext_api::tool_types::{
+        NextToolRenderersFn, RenderCallFn, RenderResultFn, RenderShell, RenderState,
+        ToolRenderContext, ToolRenderResultOptions, ToolRendererResolver, ToolRenderers,
     };
 }
 
@@ -146,27 +159,30 @@ mod system_prompt_surface {
 mod types_surface {
     #![allow(unused_imports)]
     use kiana_ext_api::types::{
-        AppendEntryHandler, ArgumentCompletionsFn, CommandHandler, CompactOptions, ContextUsage,
-        CustomMessagePayload, DeliverAs, EntryRenderOptions, EntryRenderer, ExecuteToolOptions,
-        Extension, ExtensionActions, ExtensionApi, ExtensionCommandContextActions,
-        ExtensionCommandContextApi, ExtensionContextActions, ExtensionContextApi, ExtensionError,
-        ExtensionFactory, ExtensionFlag, ExtensionMode, ExtensionRuntime, ExtensionRuntimeState,
-        ExtensionShortcut, ExtensionToolContextApi, ExtensionVirtualModel, FlagType, FlagValue,
-        ForkOptions, GetActiveToolsHandler, GetAllToolsHandler, GetCommandsHandler,
-        GetSessionNameHandler, GetSettingsHandler, GetThinkingLevelHandler, InlineExtension,
-        LoadError, LoadExtensionsResult, LoadWarning, MarkdownTransformContext,
-        MarkdownTransformer, MessageRenderOptions, MessageRenderer, NavigateTreeOptions,
-        NewSessionOptions, NewSessionResult, OAuthLoginFn, OAuthRefreshTokenFn,
-        PendingNativeProviderRegistration, PendingProviderRegistration,
-        PendingVirtualModelRegistration, ProviderChatModelConfig, ProviderClassifierModelConfig,
-        ProviderConfig, ProviderImageModelConfig, ProviderModelConfig, ProviderOAuthConfig,
-        ProviderRegistration, RefreshModelsFn, RefreshToolsHandler, RegisterCommandOptions,
-        RegisterFlagOptions, RegisterShortcutOptions, RegisteredCommand, RegisteredTool,
-        ReplacedSessionContextApi, ResolvedCommand, SendMessageHandler, SendMessageOptions,
-        SendUserMessageDeliverAs, SendUserMessageHandler, SendUserMessageOptions,
-        SetActiveToolsHandler, SetLabelHandler, SetModelHandler, SetSessionNameHandler,
-        SetThinkingLevelHandler, SetupFn, ShortcutHandler, SwitchSessionOptions, ToolInfo,
-        VirtualModelRouteFn, WithSessionFn,
+        AppendEntryHandler, CommandHandler, CompactOptions, ContextUsage, CustomMessagePayload,
+        DeliverAs, ExecuteToolOptions, Extension, ExtensionActions, ExtensionApi,
+        ExtensionCommandContextActions, ExtensionCommandContextApi, ExtensionContextActions,
+        ExtensionContextApi, ExtensionError, ExtensionFactory, ExtensionFlag, ExtensionMode,
+        ExtensionRuntime, ExtensionRuntimeState, ExtensionShortcut, ExtensionToolContextApi,
+        ExtensionVirtualModel, FlagType, FlagValue, ForkOptions, GetActiveToolsHandler,
+        GetAllToolsHandler, GetCommandsHandler, GetSessionNameHandler, GetSettingsHandler,
+        GetThinkingLevelHandler, InlineExtension, LoadError, LoadExtensionsResult, LoadWarning,
+        MarkdownTransformContext, MarkdownTransformer, NavigateTreeOptions, NewSessionOptions,
+        NewSessionResult, OAuthLoginFn, OAuthRefreshTokenFn, PendingNativeProviderRegistration,
+        PendingProviderRegistration, PendingVirtualModelRegistration, ProviderChatModelConfig,
+        ProviderClassifierModelConfig, ProviderConfig, ProviderImageModelConfig,
+        ProviderModelConfig, ProviderOAuthConfig, ProviderRegistration, RefreshModelsFn,
+        RefreshToolsHandler, RegisterCommandOptions, RegisterFlagOptions, RegisterShortcutOptions,
+        RegisteredCommand, RegisteredTool, ReplacedSessionContextApi, ResolvedCommand,
+        SendMessageHandler, SendMessageOptions, SendUserMessageDeliverAs, SendUserMessageHandler,
+        SendUserMessageOptions, SetActiveToolsHandler, SetLabelHandler, SetModelHandler,
+        SetSessionNameHandler, SetThinkingLevelHandler, SetupFn, ShortcutHandler,
+        SwitchSessionOptions, ToolInfo, VirtualModelRouteFn, WithSessionFn,
+    };
+    #[cfg(feature = "tui")]
+    use kiana_ext_api::types::{
+        ArgumentCompletionsFn, EntryRenderOptions, EntryRenderer, MessageRenderOptions,
+        MessageRenderer,
     };
 }
 
@@ -244,10 +260,15 @@ fn assert_object_safe(
 }
 
 /// `ExtensionApi` 的最简实现：钉住 `on` + 31 个方法 + `events`（33 个成员）。
-struct MockExtensionApi;
+#[derive(Default)]
+struct MockExtensionApi {
+    last_event: Cell<Option<ExtensionEventKind>>,
+    exec_timeout: Cell<Option<f64>>,
+}
 
 impl ExtensionApi for MockExtensionApi {
-    fn on(&self, _kind: ExtensionEventKind, _handler: ExtensionHandler) -> Unsubscribe {
+    fn on(&self, kind: ExtensionEventKind, _handler: ExtensionHandler) -> Unsubscribe {
+        self.last_event.set(Some(kind));
         Box::new(|| {})
     }
     fn register_tool(&self, _tool: ToolDefinition) {}
@@ -257,9 +278,12 @@ impl ExtensionApi for MockExtensionApi {
     fn get_flag(&self, _name: &str) -> Option<FlagValue> {
         None
     }
+    #[cfg(feature = "tui")]
     fn register_message_renderer(&self, _custom_type: &str, _renderer: MessageRenderer) {}
     fn register_markdown_transformer(&self, _transformer: MarkdownTransformer) {}
+    #[cfg(feature = "tui")]
     fn register_entry_renderer(&self, _custom_type: &str, _renderer: EntryRenderer) {}
+    #[cfg(feature = "tui")]
     fn register_tool_renderer(&self, _resolver: ToolRendererResolver) {}
     fn send_message(&self, _options: SendMessageOptions) {}
     fn send_user_message(&self, _content: UserContent, _options: Option<SendUserMessageOptions>) {}
@@ -273,8 +297,10 @@ impl ExtensionApi for MockExtensionApi {
         &'a self,
         _command: &'a str,
         _args: &'a [String],
-        _options: Option<ExecOptions>,
+        options: Option<ExecOptions>,
     ) -> LocalBoxFuture<'a, ExecResult> {
+        self.exec_timeout
+            .set(options.and_then(|options| options.timeout));
         Box::pin(async {
             ExecResult {
                 stdout: String::new(),
@@ -320,7 +346,7 @@ impl ExtensionApi for MockExtensionApi {
 
 #[test]
 fn extension_api_object_safe_with_all_members() {
-    let api: Arc<dyn ExtensionApi> = Arc::new(MockExtensionApi);
+    let api: Arc<dyn ExtensionApi> = Arc::new(MockExtensionApi::default());
     assert!(api.get_active_tools().is_empty());
     assert!(api.events().as_ref() as *const dyn EventBus as *const () as usize != 0);
 }
@@ -328,7 +354,99 @@ fn extension_api_object_safe_with_all_members() {
 #[test]
 fn traitlets_are_object_safe() {
     fn take_api(_: &dyn ExtensionApi) {}
-    take_api(&MockExtensionApi);
+    take_api(&MockExtensionApi::default());
+}
+
+#[tokio::test]
+async fn checked_api_gates_before_invoking_the_host() {
+    use kiana_ext_api::{CapabilityCheckedExtensionApi, ExtensionApiError, ExtensionCapabilities};
+
+    let host = MockExtensionApi::default();
+    let empty = ExtensionCapabilities::default();
+    let checked = CapabilityCheckedExtensionApi::new(&host, &empty);
+    assert!(matches!(
+        checked.exec("test-command", &[], None).await,
+        Err(ExtensionApiError::CapabilityDenied {
+            capability: "shell_exec"
+        })
+    ));
+    assert_eq!(host.exec_timeout.get(), None);
+
+    let registration = checked.on(ExtensionEventKind::BeforeProviderHeaders, |_| {
+        Box::pin(async { Ok(None) })
+    });
+    assert!(matches!(
+        registration,
+        Err(ExtensionApiError::CapabilityDenied {
+            capability: "provider_intercept"
+        })
+    ));
+    assert_eq!(host.last_event.get(), None);
+    assert!(matches!(
+        checked.on(ExtensionEventKind::ProjectTrust, |_| Box::pin(async {
+            Ok(None)
+        })),
+        Err(ExtensionApiError::InvalidSchema { .. })
+    ));
+    assert!(matches!(
+        checked.read_environment(),
+        Err(ExtensionApiError::CapabilityDenied {
+            capability: "env_read"
+        })
+    ));
+
+    let config = kiana_core::mcp_servers::validate_mcp_server_config(
+        "example",
+        &serde_json::json!({"command": "test-command"}),
+    )
+    .unwrap();
+    let mcp_only = ExtensionCapabilities {
+        mcp_register: true,
+        ..ExtensionCapabilities::default()
+    };
+    assert!(matches!(
+        CapabilityCheckedExtensionApi::new(&host, &mcp_only).register_mcp_server("example", config),
+        Err(ExtensionApiError::CapabilityDenied {
+            capability: "shell_exec"
+        })
+    ));
+
+    let grant = ExtensionCapabilities {
+        shell_exec: true,
+        provider_intercept: true,
+        env_read: true,
+        timeout_ms: 25,
+        ..ExtensionCapabilities::default()
+    };
+    let checked = CapabilityCheckedExtensionApi::new(&host, &grant);
+    assert!(matches!(
+        checked.read_environment(),
+        Err(ExtensionApiError::NotInitialized)
+    ));
+    let options = ExecOptions {
+        timeout: Some(25.5),
+        ..ExecOptions::default()
+    };
+    assert!(matches!(
+        checked.exec("test-command", &[], Some(options)).await,
+        Err(ExtensionApiError::CapabilityDenied {
+            capability: "timeout_ms"
+        })
+    ));
+    assert_eq!(host.exec_timeout.get(), None);
+    checked.exec("test-command", &[], None).await.unwrap();
+    assert_eq!(host.exec_timeout.get(), Some(25.0));
+
+    let unsubscribe = checked
+        .on(ExtensionEventKind::BeforeProviderHeaders, |_| {
+            Box::pin(async { Ok(None) })
+        })
+        .unwrap();
+    assert_eq!(
+        host.last_event.get(),
+        Some(ExtensionEventKind::BeforeProviderHeaders)
+    );
+    unsubscribe();
 }
 
 #[test]
@@ -373,9 +491,12 @@ fn extension_handlers_store_standard_and_project_trust() {
         },
         handlers,
         tools: IndexMap::new(),
+        #[cfg(feature = "tui")]
         message_renderers: IndexMap::new(),
+        #[cfg(feature = "tui")]
         tool_renderers: None,
         markdown_transformer: None,
+        #[cfg(feature = "tui")]
         entry_renderers: None,
         commands: IndexMap::new(),
         flags: IndexMap::new(),

@@ -8,9 +8,7 @@
 //! - [`thinking`]：`getSupportedThinkingLevels` / `clampThinkingLevel`；
 //! - 本文件：`Models` / `MutableModels` / `ModelsImpl` / `createModels` 与刷新协调算法。
 //!
-//! TS 的 `AbortSignal` 在本 crate 统一为 [`AbortScope`]；
-//! `Promise` 拒绝为 `Result<_, AiError>` / `Result<_, AuthError>`（auth 路径保留
-//! `error.name`/`code`，见 `auth/resolve.rs` 的约定）。
+//! TS 的 `AbortSignal` 对应 [`AbortScope`]，`Promise` 拒绝对应 `AiError` 或 `AuthError`。
 //!
 //! # 这个文件负责什么
 //!
@@ -78,7 +76,6 @@
 //! `begin_provider_refresh`、`publish_provider_models`、`run_provider_refresh_phase`、
 //! `resolve_refresh_credential` 五个私有函数的协作。
 
-// --- 子模块 ---
 pub mod cost;
 pub mod generated;
 pub mod provider;
@@ -95,7 +92,10 @@ pub use provider::{
     create_provider, has_api, models_are_equal,
 };
 pub use store::{InMemoryModelsStore, ModelsStore, ModelsStoreEntry, ModelsStoreOperationOptions};
-pub use thinking::{EXTENDED_THINKING_LEVELS, clamp_thinking_level, get_supported_thinking_levels};
+pub use thinking::{
+    EXTENDED_THINKING_LEVELS, ModelThinkingBudgets, ThinkingClampInfo, ThinkingClampReason,
+    clamp_thinking_level, clamp_thinking_level_with_info, get_supported_thinking_levels,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -1630,43 +1630,42 @@ fn normalize_request_abort_error(
     error
 }
 
-/// `applyAuth(model, options)`：解析 auth 并组装请求头/env/identity。
-///
-/// 返回 `(request_model, request_options)`：`request_model` 可能被 provider auth 解析出的
-/// `baseUrl` 替换（空串视为未提供），`request_options` 是原样透传的 [`StreamOptions`] 加上
-/// 解析出的 api key、合并后的头、env、identity 与 `extra["reasoning"]`。
-///
-/// 失败路径：未知 provider、未配置凭证（code `auth`）、鉴权解析错误都会转成 [`AiError`]；
-/// 中止错误会先用 `normalize_request_abort_error` 还原 `signal.reason` 的文案。
+/// Resolves direct provider auth and merges request headers, environment and identity.
+/// Supported streams with a gateway resolve credentials at dispatch time.
 #[allow(clippy::result_large_err)]
 async fn apply_auth(
     state: &ModelsState,
     model: &Model,
     options: ModelsStreamOptions,
+    allow_gateway: bool,
 ) -> Result<(Model, StreamOptions), AiError> {
     // 先确认 provider 存在：未知 provider 不应该走到凭证解析（错误消息也不同）。
     require_provider(state, model).map_err(ai_error_from_models_error)?;
-    let signal_reason = options.signal_reason.clone();
-    // `StreamOptions.signal` 是裸 CancellationToken：包一层 AbortScope 是为了交给
-    // resolve_auth 的统一 race/throw_if_aborted 流程；由于 `AbortScope::from(token)` 新建的
-    // reason 槽恒为 `None`（token 取消不会把调用方的 reason 带进来），中止文案由
-    // `signal_reason` 或 `normalize_request_abort_error` 的缺省回退决定。
-    // 克隆出来的 scope 与原 token 共享取消状态。
-    let signal = options.base.signal.clone().map(AbortScope::from);
-    // 请求级 apiKey/env 作为覆盖传给解析器；signal 决定中止语义。
-    let resolution = resolve_auth_for_model(
-        state,
-        model,
-        AuthResolutionOverrides {
-            api_key: options.base.api_key.clone(),
-            env: options.base.env.clone(),
-            signal: signal.clone(),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(|error| normalize_request_abort_error(error, signal_reason.as_ref()))
-    .map_err(ai_error_from_auth_error)?;
+    let resolution = if allow_gateway
+        && options.base.upstream_gateway.is_some()
+        && matches!(
+            model.api.as_str(),
+            "openai-completions"
+                | "openai-responses"
+                | "anthropic-messages"
+                | "google-generative-ai"
+        ) {
+        Some(AuthResult::default())
+    } else {
+        resolve_auth_for_model(
+            state,
+            model,
+            AuthResolutionOverrides {
+                api_key: options.base.api_key.clone(),
+                env: options.base.env.clone(),
+                signal: options.base.signal.clone().map(AbortScope::from),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| normalize_request_abort_error(error, options.signal_reason.as_ref()))
+        .map_err(ai_error_from_auth_error)?
+    };
     let Some(resolution) = resolution else {
         return Err(ai_error_from_models_error(models_error(
             TsModelsErrorCode::Auth,
@@ -1676,9 +1675,7 @@ async fn apply_auth(
     };
     let auth = resolution.auth;
 
-    // 显式请求选项逐字段优先；Models 专属的 transform 最后执行。
     let api_key = options.base.api_key.clone().or(auth.api_key);
-    // TS: `auth.baseUrl ? {...model, baseUrl} : model` —— 空串是 falsy，沿用模型自身的 baseUrl。
     let request_model = match auth.base_url {
         Some(base_url) if !base_url.is_empty() => Model {
             base_url,
@@ -1687,8 +1684,7 @@ async fn apply_auth(
         _ => model.clone(),
     };
     let session_id = options.base.session_id.clone();
-    // 头合并优先级（后者覆盖前者，大小写不敏感）：OpenCode session 头 < provider auth 头 <
-    // 显式请求头 < transformHeaders。前三步的 `None`/空 map 语义由 merge_headers 保证。
+    // 按优先级合并 OpenCode session 头、provider auth 头、显式请求头与 transformHeaders。
     let mut headers = merge_headers(
         merge_headers(
             crate::utils::identity::get_open_code_session_headers(
@@ -1705,8 +1701,7 @@ async fn apply_auth(
     if let Some(transform) = &options.transforms.transform_headers {
         headers = Some(transform(headers.unwrap_or_default()).await);
     }
-    // env 合并：请求级 env 覆盖解析出的 env（同 key 取请求值）；两边都空时保持 None，
-    // 与「显式传入空 env」区分（两者在 TS 里分别是 `undefined` 与 `{}`）。
+    // 请求级 env 覆盖解析出的 env。两边均缺省时保留 None。
     let env = if resolution.env.is_some() || options.base.env.is_some() {
         let mut merged = resolution.env.unwrap_or_default();
         if let Some(request_env) = options.base.env.clone() {
@@ -2316,7 +2311,7 @@ impl Models for ModelsImpl {
             let provider = require_chat_provider(&state, &model_for_setup)
                 .map_err(ai_error_from_models_error)?;
             let (request_model, request_options) =
-                apply_auth(&state, &model_for_setup, options).await?;
+                apply_auth(&state, &model_for_setup, options, true).await?;
             Ok::<_, AiError>(provider.stream(&request_model, &transcript, request_options))
         });
         lazy_stream(model, setup, Some(observer))
@@ -2367,6 +2362,7 @@ impl Models for ModelsImpl {
                     reasoning: None,
                     signal_reason: options.signal_reason.clone(),
                 },
+                true,
             )
             .await?;
             Ok::<_, AiError>(provider.stream_simple(
@@ -2432,6 +2428,7 @@ impl Models for ModelsImpl {
                     reasoning: None,
                     signal_reason: options.signal_reason.clone(),
                 },
+                false,
             )
             .await?;
             match provider.fetch_deferred(
@@ -2494,6 +2491,7 @@ impl Models for ModelsImpl {
                 reasoning: None,
                 signal_reason: options.signal_reason.clone(),
             },
+            false,
         )
         .await?;
         provider
@@ -2539,6 +2537,7 @@ impl Models for ModelsImpl {
                     reasoning: None,
                     signal_reason: options.signal_reason.clone(),
                 },
+                false,
             )
             .await?;
             Ok(provider
@@ -2596,6 +2595,7 @@ impl Models for ModelsImpl {
                     reasoning: None,
                     signal_reason: options.signal_reason.clone(),
                 },
+                false,
             )
             .await?;
             Ok(provider

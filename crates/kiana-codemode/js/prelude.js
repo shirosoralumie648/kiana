@@ -1,4 +1,4 @@
-(function (bridge, toolsJson, globalsJson, storeJson) {
+(function (bridge, toolsJson, globalsJson, storeJson, optionsJson) {
 	"use strict";
 
 	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
@@ -92,28 +92,46 @@
 	})();
 	const stringify = JSON.stringify;
 	const parse = JSON.parse;
+	const [deterministic, outputTokens] = parse(optionsJson ?? "[]");
 	const promiseThen = Promise.prototype.then;
+	const asyncFunctionPrototype = Object.getPrototypeOf(async function () {});
 	const ErrorCtor = Error;
 	const TypeErrorCtor = TypeError;
 	const RangeErrorCtor = RangeError;
+	class UnawaitedPromiseError extends TypeErrorCtor {}
+	const unawaitedPromiseMessage = "Cannot serialize an unawaited Promise. Await it before passing it to a tool, storing it, or returning or printing it.";
 	const pending = new Map();
 	let nextId = 1;
 	let finished = false;
 	// Thrown by exit() to unwind the script after it already reported success.
 	const EXIT = Object.freeze({});
 
-	function done(ok, payload, writes) {
+	function done(ok, payload, writes, kind = "done") {
 		if (finished) return;
 		finished = true;
-		bridge("done", ok, payload, writes);
+		flushOutput();
+		bridge(kind, ok, payload, writes);
 	}
 
 	function serialize(value) {
-		return value === undefined ? undefined : stringify(value);
+		if (value === undefined) return undefined;
+		const collections = new WeakMap();
+		return stringify(value, (_key, entry) => {
+			if (entry instanceof Promise) {
+				throw new UnawaitedPromiseError(unawaitedPromiseMessage);
+			}
+			const isSet = entry instanceof Set;
+			if (!isSet && !(entry instanceof Map)) return entry;
+			if (!collections.has(entry)) {
+				// Keep Map key types and iteration order by writing an array of [key, value] pairs.
+				// Reuse the arrays so JSON.stringify detects cycles through collections too.
+				collections.set(entry, isSet ? [...Set.prototype.values.call(entry)] : [...Map.prototype.entries.call(entry)]);
+			}
+			return collections.get(entry);
+		});
 	}
 
-	// QuickJS stacks list frames only. Prefix "Name: message" like V8 so the
-	// text reads the same as a Node error, and drop this prelude's frames.
+	// QuickJS stacks list frames only. Prefix "Name: message" and drop prelude frames.
 	function errorText(error) {
 		const head = error.message ? error.name + ": " + error.message : String(error.name);
 		const frames =
@@ -127,9 +145,10 @@
 		if (typeof value === "string") return value;
 		if (value instanceof ErrorCtor) return errorText(value);
 		try {
-			const json = stringify(value);
+			const json = serialize(value);
 			return json === undefined ? String(value) : json;
-		} catch {
+		} catch (error) {
+			if (error instanceof UnawaitedPromiseError) return error.message;
 			return String(value);
 		}
 	}
@@ -163,34 +182,55 @@
 			});
 	}
 
-	const tools = Object.create(null);
-	const allTools = [];
-	for (const { name, jsName, description } of parse(toolsJson)) {
-		const fn = caller("call", name);
-		// The first tool wins when two names normalize to the same identifier.
-		if (!(jsName in tools)) {
-			tools[jsName] = fn;
-			allTools.push(Object.freeze({ name: jsName, description }));
+	const waitForHost = caller("global", "sleep");
+	async function sleep(ms) {
+		if (deterministic) throw new ErrorCtor("sleep() is unavailable in deterministic runs.");
+		if (!Number.isFinite(ms) || ms < 0) {
+			throw new RangeErrorCtor("sleep() requires a finite, non-negative delay in milliseconds.");
 		}
-		if (!(name in tools)) tools[name] = fn;
+		await waitForHost(ms);
 	}
+
+	const tools = Object.create(null);
+	const registeredTools = parse(toolsJson);
+	const rawNames = new Set(registeredTools.map((tool) => tool.name));
+	const aliases = new Map();
+	for (const { name, jsName } of registeredTools) {
+		if (!aliases.has(jsName)) aliases.set(jsName, []);
+		aliases.get(jsName).push(name);
+	}
+	// Exact names are always callable. A legacy alias is available only when unambiguous.
+	const allTools = registeredTools.map(({ name, jsName, description }) => {
+		const fn = caller("call", name);
+		const useAlias = aliases.get(jsName).length === 1 && !rawNames.has(jsName);
+		if (useAlias) tools[jsName] = fn;
+		tools[name] = fn;
+		return Object.freeze({ name: useAlias ? jsName : name, rawName: name, description });
+	});
 	Object.freeze(tools);
 	Object.freeze(allTools);
 
 	// Reading a member that does not exist throws an error that names the close matches, instead of
 	// a later "not a function". `in` checks still work.
-	const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-	function guard(target, label, names, hint) {
+	const comparable = (name) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+	const memberPath = (label, name) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
+		? label + "." + name : label + "[" + stringify(name) + "]";
+	function guard(target, label, names, hint, aliases) {
 		return new Proxy(target, {
 			get(object, property, receiver) {
-				if (typeof property !== "string" || property in object || property in Object.prototype || property === "then" || property === "toJSON") {
+				if (typeof property !== "string" || property in object) {
 					return Reflect.get(object, property, receiver);
 				}
+				const matchingAlias = aliases?.get(property);
+				if (matchingAlias?.length > 1) {
+					throw new TypeErrorCtor(memberPath(label, property) + " matches multiple tools. Use an exact name from ALL_TOOLS, such as " + matchingAlias.slice(0, 5).map((name) => memberPath(label, name)).join(", ") + ".");
+				}
+				if (property in Object.prototype || property === "then" || property === "toJSON") return undefined;
 				const wanted = comparable(property);
 				const exact = names.filter((name) => comparable(name) === wanted);
 				const close = exact.length > 0 ? exact : names.filter((name) => wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))));
-				let message = label + "." + property + " does not exist.";
-				if (close.length > 0) message += " Did you mean " + close.slice(0, 5).map((name) => label + "." + name).join(", ") + "?";
+				let message = memberPath(label, property) + " does not exist.";
+				if (close.length > 0) message += " Did you mean " + close.slice(0, 5).map((name) => memberPath(label, name)).join(", ") + "?";
 				else if (names.length <= 20) message += " Available: " + names.join(", ") + ".";
 				if (hint) message += " " + hint;
 				message += ' Check for a member with "' + property + '" in ' + label + ".";
@@ -202,7 +242,8 @@
 		tools,
 		"tools",
 		allTools.map((tool) => tool.name),
-		"ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.",
+		"Use ALL_TOOLS to see the available tool names.",
+		aliases,
 	);
 
 	const namespaces = new Map();
@@ -247,7 +288,7 @@
 		}
 		let json;
 		try {
-			json = stringify(value);
+			json = serialize(value);
 		} catch (error) {
 			throw new TypeError("store(" + stringify(key) + ") value is not JSON-serializable: " + format(error));
 		}
@@ -287,24 +328,94 @@
 	Object.defineProperty(globalThis, "store", { value: store, enumerable: true });
 	Object.defineProperty(globalThis, "load", { value: load, enumerable: true });
 
-	let outputChars = 0;
-	let outputItems = 0;
+	const outputMarker = "[Script output truncated: middle omitted to fit the output budget.]";
+	const MAX_OUTPUT_CHARS = 16777216;
+	const MAX_OUTPUT_ITEMS = 100000;
+	const configuredChars = outputTokens == null ? MAX_OUTPUT_CHARS : Math.min(MAX_OUTPUT_CHARS, outputTokens * 4);
+	const truncatedChars = Math.min(configuredChars, MAX_OUTPUT_CHARS - outputMarker.length);
+	const headCharLimit = Math.floor(truncatedChars / 2);
+	const headItemLimit = Math.floor((MAX_OUTPUT_ITEMS - 1) / 2);
+	const outputTail = new Map();
+	let nextOutputId = 0;
+	let headChars = 0;
+	let headItems = 0;
+	let tailChars = 0;
+	let tailStarted = false;
+	let outputTruncated = false;
 
-	// Past the output limits the script fails: done() reports the error, so catching it does not
-	// resume output, and the host ends the script.
+	function sendHead(kind, data, mimeType) {
+		headChars += data.length;
+		headItems++;
+		bridge("output", kind, data, mimeType);
+	}
+
+	// Don't cut a UTF-16 surrogate pair, or an intact character would become U+FFFD at the bridge.
+	function splitSurrogate(data, index) {
+		const before = data.charCodeAt(index - 1);
+		const after = data.charCodeAt(index);
+		return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+	}
+
+	function fillOutputHead() {
+		for (const [id, item] of outputTail) {
+			if (headItems >= headItemLimit) break;
+			let take = Math.min(headCharLimit - headChars, item.data.length);
+			if (take < item.data.length && item.kind === "image") break;
+			if (splitSurrogate(item.data, take)) take--;
+			if (take === 0 && item.data.length !== 0) break;
+			sendHead(item.kind, item.data.slice(0, take), item.mimeType);
+			tailChars -= take;
+			if (take === item.data.length) {
+				outputTail.delete(id);
+			} else {
+				item.data = item.data.slice(take);
+				break;
+			}
+		}
+	}
+
+	function trimOutputTail() {
+		const charLimit = truncatedChars - headChars;
+		const itemLimit = MAX_OUTPUT_ITEMS - 1 - headItems;
+		while (tailChars > charLimit || outputTail.size > itemLimit) {
+			const [id, item] = outputTail.entries().next().value;
+			let omit = tailChars - charLimit;
+			if (outputTail.size <= itemLimit && item.kind !== "image" && omit < item.data.length) {
+				if (splitSurrogate(item.data, omit)) omit++;
+				item.data = item.data.slice(omit);
+				tailChars -= omit;
+			} else {
+				outputTail.delete(id);
+				tailChars -= item.data.length;
+			}
+		}
+	}
+
 	function output(kind, data, mimeType) {
 		if (finished) return;
-		outputChars += data.length;
-		outputItems++;
-		if (outputChars > 16777216 || outputItems > 100000) {
-			const error = new RangeErrorCtor(
-				"script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. " +
-					"Print a summary instead, or write large data to a file with a tool.",
-			);
-			done(false, describeError(error));
-			throw error;
+		if (!tailStarted && headChars + data.length <= headCharLimit && headItems < headItemLimit) {
+			sendHead(kind, data, mimeType);
+			return;
 		}
-		bridge("output", kind, data, mimeType);
+
+		// Stream the head, then keep a bounded tail. Only after overflow is it necessary to
+		// discard output. Images stay whole, since a clipped base64 item is unusable.
+		tailStarted = true;
+		tailChars += data.length;
+		outputTail.set(nextOutputId++, { kind, data, mimeType });
+		if (!outputTruncated && (headChars + tailChars > configuredChars || headItems + outputTail.size > MAX_OUTPUT_ITEMS)) {
+			outputTruncated = true;
+			fillOutputHead();
+		}
+		if (outputTruncated) trimOutputTail();
+	}
+
+	function flushOutput() {
+		if (outputTruncated) bridge("output", "text", outputMarker);
+		for (const { kind, data, mimeType } of outputTail.values()) {
+			bridge("output", kind, data, mimeType);
+		}
+		outputTail.clear();
 	}
 
 	// Primitives become their string form, everything else JSON.
@@ -312,7 +423,7 @@
 		if (value === undefined || value === null || typeof value !== "object" && typeof value !== "function") {
 			return String(value);
 		}
-		const json = stringify(value);
+		const json = serialize(value);
 		return json === undefined ? String(value) : json;
 	}
 
@@ -386,10 +497,10 @@
 		try {
 			writesJson = serializeWrites();
 		} catch (error) {
-			done(false, describeError(error));
+			done(false, describeError(error), undefined, "exit");
 			throw EXIT;
 		}
-		done(true, undefined, writesJson);
+		done(true, undefined, writesJson, "exit");
 		throw EXIT;
 	}
 
@@ -407,8 +518,28 @@
 	Object.defineProperty(globalThis, "text", { value: text, enumerable: true });
 	Object.defineProperty(globalThis, "image", { value: image, enumerable: true });
 	Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
+	Object.defineProperty(globalThis, "sleep", { value: sleep, enumerable: true });
+
+	// Check the raw return before async resolution, which still adopts other thenable values.
+	async function runSync(fn) {
+		const value = fn(toolsProxy, console);
+		if (value instanceof Promise) throw new UnawaitedPromiseError(unawaitedPromiseMessage);
+		return value;
+	}
 
 	return {
+		describeRejection(reason) {
+			// Keep warning generation bounded and avoid user-defined getters or coercion.
+			if (typeof reason === "string") return reason.slice(0, 1024);
+			if (ErrorCtor.isError(reason)) {
+				const message = Object.getOwnPropertyDescriptor(reason, "message")?.value;
+				return typeof message === "string" ? message.slice(0, 1024) : "an Error";
+			}
+			if (reason === null || reason === undefined || typeof reason === "boolean" || typeof reason === "number") {
+				return String(reason);
+			}
+			return "a value of type " + typeof reason;
+		},
 		settle(id, ok, payload, propertiesJson) {
 			const entry = pending.get(id);
 			if (!entry) return;
@@ -435,9 +566,10 @@
 			entry.resolve(value);
 		},
 		run(fn) {
+			const synchronous = Object.getPrototypeOf(fn) !== asyncFunctionPrototype;
 			let promise;
 			try {
-				promise = fn(toolsProxy, console);
+				promise = synchronous ? runSync(fn) : fn(toolsProxy, console);
 			} catch (error) {
 				done(false, describeError(error));
 				return;
@@ -466,7 +598,7 @@
 				stringify({
 					name: "Error",
 					message:
-						"The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.",
+						"The script is waiting on a promise that can never settle. Await tool calls or sleep() explicitly and check that any promise you create always resolves or rejects.",
 				}),
 			);
 			return true;

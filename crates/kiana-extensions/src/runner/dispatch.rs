@@ -200,12 +200,7 @@ thread_local! {
     /// JS，宿主桥回调时据此反查；条目由 `TableGuard` 在派发结束时移除（含提前返回与
     /// future 被丢弃）。
     static TABLES: RefCell<HashMap<u64, Rc<DispatchTable>>> = RefCell::new(HashMap::new());
-    /// `await_promise` 的嵌套深度。
-    ///
-    /// 嵌套派发（handler 里再 `emit`）与外层在同一个单线程事件循环上：只有**最外层**可以
-    /// 阻塞等待宿主完成队列（完成队列的接收端由一把 tokio `Mutex` 保护，两个 await 同时
-    /// 等待会让内层永远拿不到锁）。内层改为让出执行权，由外层推进 JS job/宿主完成。
-    static AWAIT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
 }
 
 // 派发表 token 的单调序号。`TABLES` 是线程本地的，跨线程不共享表，因此只需保证单线程
@@ -216,7 +211,7 @@ static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 ///
 /// 从末尾向前查找并顺带剔除已析构的 `Weak` 登记；`None` 表示本线程没有存活引擎
 /// （从未安装或已销毁），派发会得到 [`DispatchError::EngineNotInstalled`]。
-fn current_engine() -> Option<Rc<JsEngine>> {
+pub(super) fn current_engine() -> Option<Rc<JsEngine>> {
     CURRENT_ENGINES.with(|cell| {
         let mut engines = cell.borrow_mut();
         while let Some(weak) = engines.last() {
@@ -230,7 +225,7 @@ fn current_engine() -> Option<Rc<JsEngine>> {
 }
 
 /// 把 `engine` 登记为当前引擎（重复登记移到末尾），并剔除已销毁的登记。
-fn register_current_engine(engine: &Rc<JsEngine>) {
+pub(crate) fn register_current_engine(engine: &Rc<JsEngine>) {
     CURRENT_ENGINES.with(|cell| {
         let mut engines = cell.borrow_mut();
         engines.retain(|candidate| {
@@ -427,23 +422,23 @@ impl Drop for TableGuard {
 // 安装
 // ============================================================================
 
-/// 安装 `js/dispatch.js`、host kind 与 `__kiana_dispatch_host` 原语（幂等）。
-///
-/// 由 crate-facade 按 `design-extension-runtime.md` §9.2 的第 7 步（`api.js`/`context.js`/
-/// `dispatch.js`）调用；同一引擎重复调用是 no-op（只把它恢复为当前引擎），新引擎会登记为
-/// 当前引擎（`Weak`：登记不延长引擎生命周期）。
-///
-/// 调用时机：`Generation::with_config` 在 `engine::install`（`__kiana` Promise 协议）与
-/// `runner::context::install` 之后调用本函数；`dispatch.js` 只在派发时才使用
-/// `__kiana.promise`，安装本身不依赖 prelude 已求值。
-///
-/// 失败模式：host kind 与全局原语在脚本求值**之前**注册。若 `eval_script` 或
-/// `register_global` 失败，函数返回错误但引擎上已留下部分安装状态；此时重复调用会因
-/// `has_host_kind` 命中而直接返回 `Ok(())`，`__kiana_dispatch` 仍然缺失。调用方应把
-/// 这次失败视为整代引擎不可用（crate-facade 的 `Generation::with_config` 会返回错误并
-/// 丢弃这个引擎）。
+/// Install the dispatch bridge and make this engine current on the calling thread.
 pub fn install(engine: Rc<JsEngine>) -> EngineResult<()> {
+    prepare_install(&engine)?;
     register_current_engine(&engine);
+    Ok(())
+}
+
+pub(crate) fn unregister_engine(engine: &Rc<JsEngine>) {
+    let _ = CURRENT_ENGINES.try_with(|cell| {
+        cell.borrow_mut().retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|candidate| !Rc::ptr_eq(&candidate, engine))
+        });
+    });
+}
+
+pub(crate) fn prepare_install(engine: &JsEngine) -> EngineResult<()> {
     if engine.has_host_kind(HOST_CALL_KIND) {
         return Ok(());
     }
@@ -909,9 +904,7 @@ fn extension_event_result_json(result: ExtensionEventResult) -> JsonValue {
 
 /// JSON → JS 值（经 `JSON.parse`，对象/数组/数字按 JSON 语义物化）。
 fn json_value<'js>(ctx: &Ctx<'js>, value: &JsonValue) -> EngineResult<Value<'js>> {
-    let text = serde_json::to_string(value)
-        .map_err(|error| rquickjs::Exception::throw_message(ctx, &error.to_string()))?;
-    ctx.json_parse(text)
+    ctx.json_parse(kiana_json::js_object::stringify(value))
 }
 
 /// JS 值 → JSON（经 `JSON.stringify`）。`undefined` 返回 `null`。
@@ -949,7 +942,10 @@ fn call_emitter(
                 .call((rquickjs::function::This(dispatch.clone()), argument))
                 .map_err(|_| take_js_error(&ctx))?;
             match returned.as_promise() {
-                Some(promise) => Ok(Persistent::save(&ctx, promise.clone())),
+                Some(promise) => {
+                    crate::engine::mark_promise_observed(promise);
+                    Ok(Persistent::save(&ctx, promise.clone()))
+                }
                 None => Err(DispatchError::InvalidResult(format!(
                     "dispatch emitter {method} did not return a promise"
                 ))),
@@ -958,33 +954,13 @@ fn call_emitter(
     )
 }
 
-/// 驱动一个 JS Promise 到 settle（与 loader 的 `await_js_promise` 同一循环）。
-///
-/// # 推进顺序
-///
-/// 每一轮先在 `with_js` 里检查 Promise 状态（Resolved 取 JSON、Rejected 取挂起异常）；
-/// Pending 时依次尝试：泵微任务（`pump_jobs`）→ 无等待地应用宿主完成
-/// （`try_drain_completions`）→ 触发到期定时器。仍无进展时：
-///
-/// - 嵌套派发（`AWAIT_DEPTH > 1`）只 `yield_now`，由最外层推进同一事件循环；
-/// - 最外层按最近的定时器 `select!`（完成队列 vs 睡眠）；没有定时器就阻塞等待完成
-///   队列，完成队列已关闭（引擎销毁）时退化为让出，避免空转。
-///
-/// # 失败模式
-///
-/// Promise 被拒绝时用 `take_exception` 物化，`name`/`stack` 来自扩展抛出的原始值，
-/// 返回 [`DispatchError::Js`]。`AWAIT_DEPTH` 由 `Drop` 守卫归零，提前返回也会恢复。
+/// Drive the Promise until ready. All waiters share activity notifications and
+/// only borrow the completion receiver while draining ready events.
 async fn await_promise(
     engine: &JsEngine,
     promise: Persistent<Promise<'static>>,
 ) -> Result<JsonValue, DispatchError> {
-    // 记录嵌套深度：最外层负责真正阻塞等待，内层只让出执行权。
-    let depth = AWAIT_DEPTH.with(|cell| {
-        let depth = cell.get() + 1;
-        cell.set(depth);
-        depth
-    });
-    let _depth_guard = AwaitDepthGuard;
+    let mut activity = engine.subscribe_activity();
     loop {
         // 每轮都在一个新的 JS 事务里读状态；`Value` 不出闭包。
         let state = engine.with_js(|ctx| -> Result<PromiseView, DispatchError> {
@@ -1025,26 +1001,8 @@ async fn await_promise(
             engine.fire_due_timers();
             continue;
         }
-        if depth > 1 {
-            // 嵌套派发：外层负责阻塞等待与 JS job；这里只让出执行权后重新检查。
-            tokio::task::yield_now().await;
-            continue;
-        }
-        // 最外层：没有可立即推进的工作，阻塞等待宿主完成或下一个定时器。
-        match engine.next_timer_deadline() {
-            Some(deadline) => {
-                tokio::select! {
-                    _ = engine.pump_completions() => {}
-                    _ = tokio::time::sleep_until(deadline) => {}
-                }
-            }
-            None => {
-                // 没有待触发的定时器：等宿主任务完成；若完成队列已关闭则让出执行权，
-                // 避免空转（引擎销毁后 emitter 不可能再 settle）。
-                if engine.pump_completions().await == 0 {
-                    tokio::task::yield_now().await;
-                }
-            }
+        if !crate::generation_driver::wait_for_work(engine, &mut activity).await {
+            return Err(DispatchError::EngineNotInstalled);
         }
     }
 }
@@ -1052,15 +1010,6 @@ async fn await_promise(
 enum PromiseView {
     Value(JsonValue),
     Pending,
-}
-
-/// [`AWAIT_DEPTH`] 的归零守卫。
-struct AwaitDepthGuard;
-
-impl Drop for AwaitDepthGuard {
-    fn drop(&mut self) {
-        AWAIT_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-    }
 }
 
 /// 一次派发的结果 + 留在派发表里的 `user_bash` operations。

@@ -32,6 +32,8 @@
 //! - 本模块没有逻辑：行为问题应到各节指向的模块排查，这里只负责可见性。
 //! - 所有再导出目标都必须是 `pub`；子模块里的私有项不能出现在导出面里。
 
+pub use crate::accessibility::{AccessibilityCapabilities, ColorPolicy};
+
 // ---------------------------------------------------------------------------
 // autocomplete.ts
 // ---------------------------------------------------------------------------
@@ -97,7 +99,7 @@ pub use crate::fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_match};
 // ---------------------------------------------------------------------------
 pub use crate::keybindings::{
     KEYBINDING_IDS, Keybinding, KeybindingConflict, KeybindingDefinition, KeybindingDefinitions,
-    KeybindingsConfig, KeybindingsManager, get_keybindings, set_keybindings,
+    KeybindingWarning, KeybindingsConfig, KeybindingsManager, get_keybindings, set_keybindings,
     tui_keybindings_static,
 };
 // 命名差异（TS → Rust）：

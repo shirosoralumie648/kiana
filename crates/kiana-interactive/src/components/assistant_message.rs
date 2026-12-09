@@ -40,13 +40,13 @@ use std::rc::Rc;
 
 use kiana_ai::types::{AssistantContentBlock, AssistantMessage, StopReason};
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformer};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::markdown::{
     DefaultTextStyle, Markdown, MarkdownOptions, MarkdownTheme, StyleFn,
 };
 use kiana_tui::components::mouse_region::MouseRegion;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{
     Component, Container, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType,
 };
@@ -62,13 +62,13 @@ const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 
 /// 生产路径的主题着色（`theme` 全局代理；未初始化时 TS 会抛异常）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn italic(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .italic(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -102,7 +102,7 @@ impl Default for AssistantMessageComponent {
         AssistantMessageComponent::new(
             None,
             false,
-            kiana_theme::get_markdown_theme(),
+            kiana_tui::theme::get_markdown_theme(),
             "Thinking...",
             1,
             Vec::new(),

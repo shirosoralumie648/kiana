@@ -12,10 +12,8 @@
 //!   描述的是模块加载策略（原生 ESM、CJS、虚拟模块、TS 去类型），已折进
 //!   [`loader`]（`loader/mod.rs` 的策略选择、缓存与事务）与 `loader::resolver`
 //!   （Node/jiti 解析顺序）。这是策略落点，不是遗漏。
-//! - `packages/coding-agent/src/extensions/**` 是四个**内置扩展**，归
-//!   `kiana-builtin-extensions`（阶段 6）；本 crate 的 TS 源是
-//!   `packages/coding-agent/src/core/extensions/*.ts`。任务简报里的目录提示不准确，
-//!   `ARCHITECTURE.md` §5 的映射才是权威。
+//! - `packages/coding-agent/src/extensions/**` 中的四个内置扩展位于 [`builtins`]。
+//!   运行时对应的 TS 源位于 `packages/coding-agent/src/core/extensions/*.ts`。
 //!
 //! # Feature 门控（`ARCHITECTURE.md` §8 第 4、27 条）
 //!
@@ -34,7 +32,7 @@
 //! 所有虚拟模块与 shim 的源码在第一个扩展被求值之前声明（TDZ）：装配只做声明与全局安装，
 //! 扩展的求值发生在调用方随后调用的 `loader::load_extensions*`。
 //!
-//! 运行期模块（loader/runner/ui/virtual_modules/engine/project_trust/wrapper）全部
+//! 运行期模块（builtins/loader/runner/ui/virtual_modules/engine/project_trust/wrapper）全部
 //! `#[cfg(feature = "runtime")]`；
 //! [`index`] 无条件编译，因此 `--no-default-features` 下公开面仍然完整。
 //!
@@ -49,7 +47,7 @@
 //! # 在系统中的位置
 //!
 //! 上游（本 crate 依赖）：`kiana-ext-api`（公开类型契约）、`kiana-core`（主题、语法高亮、
-//! slash command 与 source info）、`kiana-theme`、`kiana-tui`、`kiana-tools`。
+//! slash command 与 source info）、`kiana-tui`、`kiana-tools`。
 //!
 //! 下游（调用方）：
 //!
@@ -98,9 +96,7 @@
 //!   的加载错误。
 //! - **线程约束**：[`engine::JsEngine`] 与 [`Generation`] 都是 `!Send`，只能在创建线程上
 //!   使用；[`runner`] 的线程本地扩展表在别的线程上访问会 panic。
-//! - **重载失败**：`ExtensionHost::reload` 先销毁旧代再装配新代，低层错误发生时没有旧代
-//!   可以回滚；调用方应把 `Err` 当作致命错误（[`ExtensionHost::generation`] 的 panic
-//!   文案即为此状态）。
+//! - **重载失败**：新代完成装配和校验后才发布。装配失败时，旧代继续服务。
 //!
 //! # 阅读顺序
 //!
@@ -111,9 +107,17 @@
 pub mod index;
 
 #[cfg(feature = "runtime")]
+pub mod builtins;
+#[cfg(feature = "runtime")]
 pub mod engine;
 #[cfg(feature = "runtime")]
+mod generation_driver;
+#[cfg(feature = "runtime")]
+pub mod host_runtime;
+#[cfg(feature = "runtime")]
 pub mod loader;
+#[cfg(feature = "runtime")]
+pub use host_runtime::{HostExtensionRuntime, ensure_extension_runtime};
 #[cfg(feature = "runtime")]
 pub mod project_trust;
 #[cfg(feature = "runtime")]
@@ -122,6 +126,8 @@ pub mod runner;
 pub mod ui;
 #[cfg(feature = "runtime")]
 pub mod virtual_modules;
+#[cfg(feature = "webassembly")]
+pub mod wasm_host;
 #[cfg(feature = "runtime")]
 pub mod wrapper;
 
@@ -144,12 +150,20 @@ mod assembly {
     //! `key_hint`）、`highlightCode` 的文本实现（`highlight_code_text` /
     //! `highlight_theme_for`），以及整代销毁路径（`GenerationInner::drop` → `teardown`）。
 
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
+    #[cfg(feature = "tui")]
+    use std::cell::RefCell;
     use std::rc::Rc;
+    #[cfg(feature = "tui")]
     use std::sync::Arc;
 
+    #[cfg(feature = "tui")]
+    use kiana_tui::theme::{Theme, ThemeColor};
+    use rquickjs::Object;
+    #[cfg(feature = "tui")]
     use rquickjs::function::Opt;
-    use rquickjs::{Array, Ctx, Function, Object, Value};
+    #[cfg(feature = "tui")]
+    use rquickjs::{Array, Ctx, Function, Value};
 
     use crate::engine::{EngineConfig, EngineResult, JsEngine};
     use crate::{engine, loader, runner, ui, virtual_modules};
@@ -164,7 +178,8 @@ mod assembly {
     /// 用实时主题（`Symbol.for("@earendil-works/kiana-coding-agent:theme")`）构造；`keyHint` 的
     /// 键位查询由 Rust 侧 `kiana_tui::keybindings::get_keybindings()` 提供（见 [`key_hint`]）。
     /// `highlightCode` 走宿主函数 [`highlight_code_lines`]（TS 的 `cli-highlight` 分词在
-    /// Rust 侧的逐字移植是 `kiana-theme` 的 `highlight_code`）。
+    /// Rust 侧的逐字移植是 `kiana_tui::theme::highlight_code`）。
+    #[cfg(feature = "tui")]
     const KIANA_TUI_COMPAT_JS: &str = r#"
         (function (highlightCode) {
             const theme = () =>
@@ -206,10 +221,11 @@ mod assembly {
         })
     "#;
 
+    #[cfg(feature = "tui")]
     thread_local! {
         /// `getCliHighlightTheme` 的缓存：按 `Theme` 实例身份（TS 相同）。
         static CLI_HIGHLIGHT_THEME: RefCell<
-            Option<(Arc<kiana_theme::Theme>, kiana_core::syntax_highlight::HighlightTheme)>,
+            Option<(Arc<Theme>, kiana_core::syntax_highlight::HighlightTheme)>,
         > = const { RefCell::new(None) };
     }
 
@@ -220,6 +236,7 @@ mod assembly {
     /// [`ui::current_global_theme`]——与 `getMarkdownTheme` 其余成员读的是同一个实例，
     /// 因此全局主题尚未 `initTheme` 时也一致（回退内置 `dark`）。语言缺失 / 无效时**逐行**
     /// 套 `mdCodeBlock`（TS 的 `validLang` 分支）。
+    #[cfg(feature = "tui")]
     fn highlight_code_lines<'js>(
         ctx: Ctx<'js>,
         code: String,
@@ -234,6 +251,7 @@ mod assembly {
     }
 
     /// `highlightCode` 的文本实现（数组构造只做 JS 物化）。
+    #[cfg(feature = "tui")]
     fn highlight_code_text(code: &str, lang: Option<&str>) -> Vec<String> {
         let theme = ui::current_global_theme();
         let valid_lang = lang
@@ -245,10 +263,10 @@ mod assembly {
             // 末尾空行。
             return code
                 .split('\n')
-                .map(|line| theme.fg(kiana_theme::ThemeColor::MdCodeBlock, line))
+                .map(|line| theme.fg(ThemeColor::MdCodeBlock, line))
                 .collect();
         };
-        // 显式语言 + `ignore_illegals: true`：与 `kiana-theme` 的 `highlight_code` 采用
+        // 显式语言 + `ignore_illegals: true`：与 `kiana_tui::theme::highlight_code` 采用
         // 同一调用形式（`kiana-core::syntax_highlight` 的文件文档列出的两个调用方），
         // 不走 `highlight_auto` 自动检测。
         let options = kiana_core::syntax_highlight::HighlightOptions {
@@ -264,9 +282,8 @@ mod assembly {
     }
 
     /// `buildCliHighlightTheme(t)`：highlight.js scope → 主题 token / 文本样式。
-    fn build_highlight_theme(
-        theme: &Arc<kiana_theme::Theme>,
-    ) -> kiana_core::syntax_highlight::HighlightTheme {
+    #[cfg(feature = "tui")]
+    fn build_highlight_theme(theme: &Arc<Theme>) -> kiana_core::syntax_highlight::HighlightTheme {
         // 键是 highlight.js 的 scope 名（不含 `hljs-` 前缀）；kiana-core 的查找规则是
         // 精确匹配 → `前缀.` → `前缀-` 回退，整条 span 栈都未命中时使用 `default` 键。
         // 本表不插 `default`，因此未覆盖的 scope 原样输出。
@@ -276,12 +293,7 @@ mod assembly {
         // `Theme` 的文本样式方法（bold/italic/underline），后者不改变前景色。两者都把
         // `Arc<Theme>` 克隆进 formatter，因此生成的 `HighlightTheme` 与主题实例同寿命；
         // 主题实例被替换后必须重建（由 `highlight_theme_for` 的指针缓存负责）。
-        fn color(
-            map: &mut HighlightTheme,
-            theme: &Arc<kiana_theme::Theme>,
-            scope: &str,
-            token: kiana_theme::ThemeColor,
-        ) {
+        fn color(map: &mut HighlightTheme, theme: &Arc<Theme>, scope: &str, token: ThemeColor) {
             let theme = Arc::clone(theme);
             let formatter: HighlightFormatter = Arc::new(move |text: &str| theme.fg(token, text));
             map.insert(scope.to_owned(), formatter);
@@ -289,9 +301,9 @@ mod assembly {
 
         fn style(
             map: &mut HighlightTheme,
-            theme: &Arc<kiana_theme::Theme>,
+            theme: &Arc<Theme>,
             scope: &str,
-            apply: fn(&kiana_theme::Theme, &str) -> String,
+            apply: fn(&Theme, &str) -> String,
         ) {
             let theme = Arc::clone(theme);
             let formatter: HighlightFormatter = Arc::new(move |text: &str| apply(&theme, text));
@@ -299,141 +311,45 @@ mod assembly {
         }
 
         let mut map = HighlightTheme::new();
-        color(
-            &mut map,
-            theme,
-            "keyword",
-            kiana_theme::ThemeColor::SyntaxKeyword,
-        );
-        color(
-            &mut map,
-            theme,
-            "built_in",
-            kiana_theme::ThemeColor::SyntaxType,
-        );
-        color(
-            &mut map,
-            theme,
-            "literal",
-            kiana_theme::ThemeColor::SyntaxNumber,
-        );
-        color(
-            &mut map,
-            theme,
-            "number",
-            kiana_theme::ThemeColor::SyntaxNumber,
-        );
-        color(
-            &mut map,
-            theme,
-            "regexp",
-            kiana_theme::ThemeColor::SyntaxString,
-        );
-        color(
-            &mut map,
-            theme,
-            "string",
-            kiana_theme::ThemeColor::SyntaxString,
-        );
-        color(&mut map, theme, "subst", kiana_theme::ThemeColor::Text);
-        color(
-            &mut map,
-            theme,
-            "comment",
-            kiana_theme::ThemeColor::SyntaxComment,
-        );
-        color(
-            &mut map,
-            theme,
-            "doctag",
-            kiana_theme::ThemeColor::SyntaxComment,
-        );
-        color(&mut map, theme, "meta", kiana_theme::ThemeColor::Muted);
-        color(
-            &mut map,
-            theme,
-            "function",
-            kiana_theme::ThemeColor::SyntaxFunction,
-        );
-        color(
-            &mut map,
-            theme,
-            "title",
-            kiana_theme::ThemeColor::SyntaxFunction,
-        );
-        color(
-            &mut map,
-            theme,
-            "class",
-            kiana_theme::ThemeColor::SyntaxType,
-        );
-        color(&mut map, theme, "type", kiana_theme::ThemeColor::SyntaxType);
-        color(
-            &mut map,
-            theme,
-            "tag",
-            kiana_theme::ThemeColor::SyntaxPunctuation,
-        );
-        color(
-            &mut map,
-            theme,
-            "name",
-            kiana_theme::ThemeColor::SyntaxKeyword,
-        );
-        color(
-            &mut map,
-            theme,
-            "attr",
-            kiana_theme::ThemeColor::SyntaxVariable,
-        );
-        color(
-            &mut map,
-            theme,
-            "variable",
-            kiana_theme::ThemeColor::SyntaxVariable,
-        );
-        color(
-            &mut map,
-            theme,
-            "params",
-            kiana_theme::ThemeColor::SyntaxVariable,
-        );
-        color(
-            &mut map,
-            theme,
-            "operator",
-            kiana_theme::ThemeColor::SyntaxOperator,
-        );
+        color(&mut map, theme, "keyword", ThemeColor::SyntaxKeyword);
+        color(&mut map, theme, "built_in", ThemeColor::SyntaxType);
+        color(&mut map, theme, "literal", ThemeColor::SyntaxNumber);
+        color(&mut map, theme, "number", ThemeColor::SyntaxNumber);
+        color(&mut map, theme, "regexp", ThemeColor::SyntaxString);
+        color(&mut map, theme, "string", ThemeColor::SyntaxString);
+        color(&mut map, theme, "subst", ThemeColor::Text);
+        color(&mut map, theme, "comment", ThemeColor::SyntaxComment);
+        color(&mut map, theme, "doctag", ThemeColor::SyntaxComment);
+        color(&mut map, theme, "meta", ThemeColor::Muted);
+        color(&mut map, theme, "function", ThemeColor::SyntaxFunction);
+        color(&mut map, theme, "title", ThemeColor::SyntaxFunction);
+        color(&mut map, theme, "class", ThemeColor::SyntaxType);
+        color(&mut map, theme, "type", ThemeColor::SyntaxType);
+        color(&mut map, theme, "tag", ThemeColor::SyntaxPunctuation);
+        color(&mut map, theme, "name", ThemeColor::SyntaxKeyword);
+        color(&mut map, theme, "attr", ThemeColor::SyntaxVariable);
+        color(&mut map, theme, "variable", ThemeColor::SyntaxVariable);
+        color(&mut map, theme, "params", ThemeColor::SyntaxVariable);
+        color(&mut map, theme, "operator", ThemeColor::SyntaxOperator);
         color(
             &mut map,
             theme,
             "punctuation",
-            kiana_theme::ThemeColor::SyntaxPunctuation,
+            ThemeColor::SyntaxPunctuation,
         );
-        style(&mut map, theme, "emphasis", kiana_theme::Theme::italic);
-        style(&mut map, theme, "strong", kiana_theme::Theme::bold);
-        style(&mut map, theme, "link", kiana_theme::Theme::underline);
-        color(
-            &mut map,
-            theme,
-            "addition",
-            kiana_theme::ThemeColor::ToolDiffAdded,
-        );
-        color(
-            &mut map,
-            theme,
-            "deletion",
-            kiana_theme::ThemeColor::ToolDiffRemoved,
-        );
+        style(&mut map, theme, "emphasis", Theme::italic);
+        style(&mut map, theme, "strong", Theme::bold);
+        style(&mut map, theme, "link", Theme::underline);
+        color(&mut map, theme, "addition", ThemeColor::ToolDiffAdded);
+        color(&mut map, theme, "deletion", ThemeColor::ToolDiffRemoved);
         map
     }
 
     /// `getCliHighlightTheme(t)`：按 `Theme` 实例身份缓存。
-    fn highlight_theme_for(
-        theme: &Arc<kiana_theme::Theme>,
-    ) -> kiana_core::syntax_highlight::HighlightTheme {
+    #[cfg(feature = "tui")]
+    fn highlight_theme_for(theme: &Arc<Theme>) -> kiana_core::syntax_highlight::HighlightTheme {
         // 缓存键是 `Arc` 指针身份：`initTheme` 会重设全局主题（已注册主题按
-        // `kiana_theme::theme::load_theme` 复用同一个 `Arc`），`setThemeInstance` 直接
+        // `kiana_tui::theme::theme::load_theme` 复用同一个 `Arc`），`setThemeInstance` 直接
         // 换入调用方实例；指针变了才重建 formatter，同一实例重复调用只克隆 `HashMap`。
         CLI_HIGHLIGHT_THEME.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -454,6 +370,7 @@ mod assembly {
     /// `kiana_tui::keybindings::get_keybindings()`；同一动作有多个和弦时先以 `/` 连接、
     /// 再由 [`format_key_text`] 拆开重排。未知 id 的 `get_keys` 返回空表，此时输出只有
     /// 描述前的空格（不是错误）。
+    #[cfg(feature = "tui")]
     fn key_hint(keybinding: String, description: String) -> String {
         // `keybinding-hints.ts#keyText` + `#keyHint`。
         let keys = kiana_tui::keybindings::get_keybindings().get_keys(&keybinding);
@@ -477,6 +394,7 @@ mod assembly {
     /// 层级重新拼接。macOS 上 `alt` 显示为 `option`（大小写不敏感）；`capitalize` 为真时
     /// 只把每个按键名的首字符大写（`ctrl` → `Ctrl`）。`keyHint` 传 `false`，沿用 TS 的
     /// 小写键位提示。空片段（如空串或末尾多一个分隔符）原样保留为空串。
+    #[cfg(feature = "tui")]
     fn format_key_text(key: &str, capitalize: bool) -> String {
         key.split('/')
             .map(|chord| {
@@ -531,34 +449,17 @@ mod assembly {
         }
     }
 
-    /// 拆除一个引擎的线程本地登记（幂等；只对仍是“当前”的登记生效）。
-    ///
-    /// 对应设计文档 §2.8：引擎的 `Drop` 负责 `Persistent` 的逆序清理。loader 与 dispatch
-    /// 的引擎登记是 `Weak`（`loader::install` / `runner::install_dispatch`），不延长引擎
-    /// 生命周期：最后一条强引用释放时引擎（连同 JS 堆）随即销毁，登记由下一次查询惰性
-    /// 剔除。UI 槽（ui-adapter）持有 `Rc`，必须显式注销（否则引擎活到线程退出）。
-    /// 装配失败与正常析构走同一条路径。
     fn teardown(engine: &Rc<JsEngine>) {
+        engine.begin_shutdown();
+        crate::generation_driver::unregister(engine);
+        loader::uninstall(engine);
+        runner::dispatch::unregister_engine(engine);
         ui::detach(engine);
     }
 
-    /// 把 `@earendil-works/kiana-tui` 的虚拟 namespace 接到 ui-adapter 发布的运行期面
-    /// （设计文档 §5.1/§5.4、§9.2 第 10 步）。
-    ///
-    /// `virtual_modules` 的种子对象把该 namespace 的原生成员做成动态转发：每次使用都读
-    /// `globalThis.__kiana_native["kiana-tui"]`（`bridge.js#lookup`）。ui-adapter 的
-    /// `ui::install` 把完整运行期面放在 `globalThis.__kiana_tui`（JS 组合类 + 原生类 + 文本
-    /// 工具），本步把它登记为原生桥。没有这一步，任何 `Key`/`CustomEditor`/`Text` 的使用
-    /// 都会抛 `kiana: native bridge member "kiana-tui.<name>" is not installed`。
-    ///
-    /// 与 `VIRTUAL_MODULES["@earendil-works/kiana-tui"] = bundledKianaTui` 的映射对应：模块
-    /// namespace 直接就是包的真实导出面，宿主只需提供这份运行期面。
+    /// Publish the TUI namespace used by existing extension imports.
+    #[cfg(feature = "tui")]
     fn publish_kiana_tui_bridge(engine: &JsEngine) -> EngineResult<()> {
-        // builder 在本次 `with_js` 里同步执行，返回的对象被写进
-        // `__kiana_native["kiana-tui"]`；之后扩展每次取用该 namespace 的成员都走这个桥。
-        // 注意 `set_native_namespace` 是**整组替换** `__kiana_native["kiana-tui"]`，
-        // 而不是逐成员合并；这里把读到的 `__kiana_tui` 原对象补齐后返回，所以先前由
-        // ui-adapter 发布的成员不会丢。若换成只返回新增成员的对象，其余成员会被抹掉。
         virtual_modules::set_native_namespace(engine, "kiana-tui", |ctx| {
             let tui: Object<'_> = ctx.globals().get("__kiana_tui")?;
             // 三个 coding-agent helper 只在 ui-adapter 尚未提供时补上（幂等）。
@@ -576,6 +477,15 @@ mod assembly {
                 tui.set("keyHint", Function::new(ctx.clone(), key_hint)?)?;
             }
             Ok(tui)
+        })
+    }
+
+    #[cfg(not(feature = "tui"))]
+    fn publish_kiana_tui_bridge(engine: &JsEngine) -> EngineResult<()> {
+        virtual_modules::set_native_namespace(engine, "kiana-tui", |ctx| {
+            let values = Object::new(ctx.clone())?;
+            values.set("Key", ui::key_value(ctx)?)?;
+            Ok(values)
         })
     }
 
@@ -610,85 +520,61 @@ mod assembly {
             Self::with_config(EngineConfig::default())
         }
 
-        /// 按 §9.2 的严格顺序装配一代。
-        ///
-        /// 1. [`JsEngine::with_config`]：§9.2 第 1–2 步（Runtime/Context、内存与栈上限、
-        ///    中断看门狗、未处理拒绝跟踪器，并注入 `__kiana_host` 的 Promise/定时器原语）；
-        /// 2. `loader::js_host::install_intl`：§9.2 第 3 步，**必须最早**——任何模块的顶层
-        ///    `Intl`/`toLocale*` 引用都要在这之后；
-        /// 3. [`engine::install`]：§9.2 第 4 步，`js/prelude_core.js`（`__kiana` 协议、定时器、
-        ///    AbortSignal）；
-        /// 4. `loader::js_host::install`：§9.2 第 5 步，Node 全局与 `node:*` shim；
-        /// 5. [`loader::install`]：§9.2 第 5–6 步的 loader 侧（模块 loader + 虚拟模块源登记）
-        ///    与第 7 步的 `js/api.js`。虚拟模块求值需要 loader 已就位，因此本步在下一步之前；
-        ///    `js/api.js` 的顶层不 import 任何虚拟模块（只定义 `makeApi`），提前求值没有
-        ///    可观察差异（见交付报告 deviations）；
-        /// 6. [`virtual_modules::install`]：§9.2 第 5–6 步，22 个键 + typebox（求值一次，
-        ///    身份共享）；
-        /// 7. [`runner::context::install`]：§9.2 第 7 步，`js/context.js` 与 `kiana_ctx`
-        ///    宿主原语；
-        /// 8. [`runner::install_dispatch`]：§9.2 第 7 步，`js/dispatch.js` 与
-        ///    `__kiana_dispatch_host`；
-        /// 9. [`ui::install`]：§9.2 第 7 步之后的 UI 层，`js/ui/{tui,ui}.js` +
-        ///    原生组件/主题/桥；
-        /// 10. `virtual_modules::set_native_namespace("kiana-tui", __kiana_tui)`：把上一步发布的
-        ///     运行期面接到 `@earendil-works/kiana-tui` 虚拟 namespace 的原生桥上
-        ///     （TS 的 `VIRTUAL_MODULES` 直接指向打包的 kiana-tui 模块）。
-        ///
-        /// 第 5 步的 [`loader::install`] 还会把本引擎登记为线程的“当前引擎”（UI 工厂闭包
-        /// 与线程本地的 loader 查询靠它）。同一线程上已有另一个存活宿主时，新引擎成为
-        /// 当前引擎，但不会清空它登记的扩展/订阅——那些条目属于仍在运行的上一代
-        /// （见 [`loader::install`] 的文档与 `tests/public_surface.rs` 的多宿主用例）。
-        ///
-        /// 任何一步失败都返回引擎错误；已经建好的引擎随返回值丢弃，按 §2.8 的析构顺序清理，
-        /// 不留半装的线程本地状态。
+        /// Assemble and publish a generation with the default JS capability policy.
         pub fn with_config(config: EngineConfig) -> EngineResult<Self> {
-            // `/reload` 的第 2 步（`resource-loader.ts:544`）：新代不能复用旧代的工厂。
-            // 缓存值持有旧引擎持久槽里的回调 id，而 id 序号是线程全局的——新引擎上取回
-            // 只会得到 `Extension callback is no longer registered`。必须在
-            // `loader::install` 把新引擎登记为当前引擎**之前**清空：缓存项的 `Drop` 依赖
-            // 当前引擎来释放持久槽，早清才指向旧引擎（TS 的 GC 等价物）。
-            loader::factory_cache::clear_extension_cache();
+            Self::with_js_host_config(config, loader::js_host::JsHostConfig::default())
+        }
 
-            // 1. 引擎本身：Runtime/Context + limits + `__kiana_host`，尚未装任何模块。
+        /// Assemble and publish with capabilities explicitly granted by the host.
+        pub fn with_js_host_config(
+            config: EngineConfig,
+            js_host: loader::js_host::JsHostConfig,
+        ) -> EngineResult<Self> {
+            Self::build_and_publish(config, js_host, |_| Ok(()))
+        }
+
+        fn build_and_publish(
+            config: EngineConfig,
+            js_host: loader::js_host::JsHostConfig,
+            validate: impl FnOnce(&Self) -> EngineResult<()>,
+        ) -> EngineResult<Self> {
             let engine = Rc::new(JsEngine::with_config(config)?);
 
-            let installed = (|| -> EngineResult<()> {
-                // 2. Intl 必须最先安装。
-                loader::js_host::install_intl(&engine)?;
-                // 3. prelude_core（`__kiana` 协议；依赖已注入的 `__kiana_host`）。
-                engine::install(&engine)?;
-                // 4. Node 全局与 `node:*` shim。
-                loader::js_host::install(&engine)?;
-                // 5. 模块 loader + `js/api.js`（虚拟模块的前置条件）。
-                loader::install(Rc::clone(&engine))?;
-                // 6. 22 个虚拟模块 + typebox。
-                virtual_modules::install(&engine)?;
-                // 7. `ctx` 与 `js/context.js`。
-                runner::context::install(&engine)?;
-                // 8. 13 个 emitter 与 `js/dispatch.js`。
-                runner::install_dispatch(Rc::clone(&engine))?;
-                // 9. UI 适配层（原生 TUI 组件 + `ctx.ui` 桥）。`install_attached` 同时把引擎
-                //    登记到 `ui::adapter::JsEngineSlot`：UI 工厂闭包是 `Send + Sync`、不能捕获
-                //    `Rc<JsEngine>`，只能在被调用时按线程查当前引擎（设计 §5.6）。
-                ui::install_attached(&engine)?;
-                // 10. kiana-tui 虚拟 namespace 的原生桥。
-                publish_kiana_tui_bridge(&engine)?;
-                Ok(())
-            })();
-            if let Err(error) = installed {
-                // 半装的代不能把引擎留在任何线程本地槽里（它们持有 `Rc`，会让引擎活过
-                // 返回值）；`teardown` 只清仍指向本引擎的登记。
-                teardown(&engine);
-                return Err(error);
-            }
+            // §9.2 installs into the candidate only. The old TLS registrations and
+            // factory cache remain live until all candidate setup succeeds.
+            loader::js_host::install_intl(&engine)?;
+            engine::install(&engine)?;
+            loader::js_host::install_with_config(&engine, js_host.clone())?;
+            let module_loader = loader::prepare_install(&engine, &js_host)?;
+            virtual_modules::install(&engine)?;
+            runner::context::install(&engine)?;
+            runner::dispatch::prepare_install(&engine)?;
+            ui::prepare_install(&engine)?;
+            publish_kiana_tui_bridge(&engine)?;
 
-            Ok(Self {
+            let candidate = Self {
                 inner: Rc::new(GenerationInner {
                     engine,
                     detached: Cell::new(false),
                 }),
-            })
+            };
+            if !candidate.is_ready() {
+                return Err(rquickjs::Error::new_loading_message(
+                    "extension generation",
+                    "candidate is missing one or more runtime bridges",
+                ));
+            }
+            validate(&candidate)?;
+
+            let engine = candidate.engine();
+            loader::factory_cache::clear_extension_cache();
+            loader::publish_install(engine, module_loader);
+            runner::dispatch::register_current_engine(engine);
+            ui::attach(engine);
+            #[cfg(feature = "tui")]
+            ui::install_loader_bridges();
+            crate::generation_driver::start(engine);
+            Ok(candidate)
         }
 
         /// 引擎本体（按设计文档 §2.0 的单线程模型，只允许在创建线程上使用）。
@@ -709,16 +595,11 @@ mod assembly {
             Rc::clone(&self.inner.engine)
         }
 
-        /// 自检：§9.2 的每一层都已安装（装配器与测试用）。
+        /// 检查 §9.2 中本构建所需的运行时全局标记和宿主桥。
         ///
-        /// 只读全局标记，不触发任何 JS 求值之外的副作用。它证明的是“装配完成”，**不**证明
-        /// 任何扩展已加载。内部走两次
-        /// [`engine::JsEngine::with_js`]，因此不能在另一个 `with_js` 事务内调用
-        /// （嵌套会因 `Context` 的 `RefCell` 已借出而 panic，见 [`engine`] 的模块文档）。
+        /// 本方法会进入 JS 事务。请在现有事务结束后调用。
         pub fn is_ready(&self) -> bool {
             let engine = &self.inner.engine;
-            // 检查顺序与装配顺序一致：每个全局由对应 install 步骤写入（`__kiana_api` 来自
-            // loader、`__kiana_virtual` 来自 virtual_modules、`__kiana_ui_native` 来自 ui）。
             let globals_ready = engine.with_js(|ctx| -> bool {
                 let has = |name: &str| {
                     matches!(ctx.globals().get::<_, Option<Object>>(name), Ok(Some(_)))
@@ -729,9 +610,8 @@ mod assembly {
                     && has("__kiana_ctx")
                     && has("__kiana_dispatch")
                     && has("__kiana_ui_native")
-                    && has("__kiana_tui_native")
+                    && (!cfg!(feature = "tui") || has("__kiana_tui_native"))
             });
-            // 原生桥：`__kiana_native["kiana-tui"]` 已发布（第 10 步）。
             let bridge_ready = engine.with_js(|ctx| -> bool {
                 let Ok(bridge) = ctx
                     .globals()
@@ -745,9 +625,13 @@ mod assembly {
                 let Ok(Some(tui)) = bridge.get::<_, Option<Object>>("kiana-tui") else {
                     return false;
                 };
-                // 不只看对象存在：至少一个原生成员必须真的可调用。
-                matches!(tui.get::<_, Option<Function>>("Text"), Ok(Some(_)))
-                    && matches!(tui.get::<_, Option<Function>>("matchesKey"), Ok(Some(_)))
+                #[cfg(feature = "tui")]
+                if !matches!(tui.get::<_, Option<Function>>("Text"), Ok(Some(_)))
+                    || !matches!(tui.get::<_, Option<Function>>("matchesKey"), Ok(Some(_)))
+                {
+                    return false;
+                }
+                matches!(tui.get::<_, Option<Object>>("Key"), Ok(Some(_)))
             });
             // 最后两项用 host kind 表证明 runner 的 context 与 ui 的异步桥都注册在本引擎上
             // （`register_host_kind` 写的是 `EngineShared` 里的表，按引擎隔离）。
@@ -771,9 +655,8 @@ mod assembly {
     #[derive(Debug)]
     pub struct ExtensionHost {
         config: EngineConfig,
-        /// 只在 [`ExtensionHost::reload`] 装配新代的瞬间是 `None`（`&mut self` 期间外界
-        /// 无法观察；装配失败后保持 `None`，见该方法的错误约定）。
-        generation: Option<Generation>,
+        js_host: loader::js_host::JsHostConfig,
+        generation: Generation,
     }
 
     impl ExtensionHost {
@@ -785,20 +668,25 @@ mod assembly {
         /// 指定配置装配（内存/栈/看门狗/代际号）；配置会被保存，供随后的
         /// [`ExtensionHost::reload`] 以此为基生成下一代。
         pub fn with_config(config: EngineConfig) -> EngineResult<Self> {
-            let generation = Generation::with_config(config.clone())?;
+            Self::with_js_host_config(config, loader::js_host::JsHostConfig::default())
+        }
+
+        /// Preserve the host's explicit capability grants across generation reloads.
+        pub fn with_js_host_config(
+            config: EngineConfig,
+            js_host: loader::js_host::JsHostConfig,
+        ) -> EngineResult<Self> {
+            let generation = Generation::with_js_host_config(config.clone(), js_host.clone())?;
             Ok(Self {
                 config,
-                generation: Some(generation),
+                js_host,
+                generation,
             })
         }
 
         /// 当前代。
-        ///
-        /// 只在 [`ExtensionHost::reload`] 失败后缺失（此时调用方已按约定放弃该宿主）。
         pub fn generation(&self) -> &Generation {
-            self.generation
-                .as_ref()
-                .expect("ExtensionHost has no generation: the last reload failed")
+            &self.generation
         }
 
         /// 当前代的引擎。
@@ -811,34 +699,26 @@ mod assembly {
             &self.config
         }
 
-        /// 销毁旧代、按同一配置建立新代（`EngineConfig::generation` +1）。
-        ///
-        /// 供需要整代替换的调用方使用（当前仓库的 `/reload` 走 `kiana-session` 的
-        /// `AgentSession::reload` → `kiana-resources` 的 `DefaultResourceLoader::reload`，
-        /// 不经过本方法）：旧代的 `kiana`/`ctx` 句柄必须失效（`invalidate` 由上层在
-        /// 调用本方法前触发；`api.js` 对旧 `kiana` 的调用会抛 stale 文案，§4.6）。整代替换的
-        /// 顺序与 TS 的 `ResourceLoader.reload()` 一致：先销毁旧代（引擎与线程本地登记），
-        /// 再装配新代。这样新代的 `loader::install` 看到线程上已无存活引擎，会清空上一代
-        /// 残留的扩展登记（同线程上另一个仍存活的宿主则不受影响）；工厂缓存由
-        /// [`Generation::with_config`] 在安装新引擎之前清空（TS `resource-loader.ts:544`
-        /// 的 `clearExtensionCache()`）。析构顺序由 [`JsEngine`] 的 `Drop` 保证（§2.8）。
-        ///
-        /// 低层装配失败时（内存/引擎错误），旧代已经销毁且没有可回滚的状态；调用方应把
-        /// `Err` 当作致命错误，不要再使用该宿主（TS 的 reload 失败是扩展级错误列表，
-        /// 不涉及重建 JS 引擎，因此没有对应恢复语义）。
+        /// Build a replacement before releasing the current generation.
         pub fn reload(&mut self) -> EngineResult<()> {
+            self.reload_with_validator(|_| Ok(()))
+        }
+
+        fn reload_with_validator(
+            &mut self,
+            validate: impl FnOnce(&Generation) -> EngineResult<()>,
+        ) -> EngineResult<()> {
             let config = self.config.next_generation();
-            // 先拆旧代：`GenerationInner` 的析构撤销 UI 槽登记，loader/dispatch 的 `Weak`
-            // 登记随最后一条强引用释放而失效；引擎的 `Drop` 完成 `Persistent` 的逆序清理
-            // （§2.8）。上层应在此之前对旧 ctx 调用 `invalidate`，让 stale 文案先生效
-            // （本方法只负责资源）。
-            drop(self.generation.take());
-            let generation = Generation::with_config(config.clone())?;
-            self.generation = Some(generation);
+            let generation =
+                Generation::build_and_publish(config.clone(), self.js_host.clone(), validate)?;
+            let old = std::mem::replace(&mut self.generation, generation);
             self.config = config;
+            teardown(old.engine());
             Ok(())
         }
     }
+    #[cfg(test)]
+    mod tests;
 }
 
 /// 装配器只从这里对外暴露：[`Generation`] 与 [`ExtensionHost`] 的 `install` 细节留在私有

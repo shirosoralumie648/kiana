@@ -11,9 +11,9 @@
 //! # 被谁调用
 //!
 //! `providers::typesafe`（TypeSafe 官方）、`providers::openrouter`、
-//! `providers::opencode`、`providers::vercel_ai_gateway` 把 [`typesafe_system_one_api`]
+//! `providers::vercel_ai_gateway` 把 [`typesafe_system_one_api`]
 //! 注册到 `classifiers` 的 `"typesafe-system-one"` 槽位，由 `CreatedProvider` 对
-//! `Provider::classify` 的实现按 `model.api` 查表分派；`kiana-builtin-extensions` 的
+//! `Provider::classify` 的实现按 `model.api` 查表分派；`kiana-extensions::builtins` 的
 //! llama.cpp provider 对 decision 模型直接持有同一个实现：它自己实现 `Provider::classify`
 //! 并按 `model.api` 选择，绕过的是 `CreatedProvider` 的 `classifiers` 查表，而不是这个
 //! trait 方法本身。

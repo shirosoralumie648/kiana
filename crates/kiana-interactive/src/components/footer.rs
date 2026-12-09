@@ -48,64 +48,30 @@ use kiana_ai::model_catalog::js_to_fixed;
 use kiana_ai::types::{Message, ModelThinkingLevel};
 use kiana_ext_api::types::ContextUsage;
 use kiana_ext_api::ui::ReadonlyFooterDataProvider;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::{AgentSession, RoutedModel};
 use kiana_session_core::session_manager::{ReadonlySessionManager, SessionEntry};
 use kiana_session_core::usage_totals::{UsageTotals, add_usage_to_totals, create_usage_totals};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::text::{truncate_to_width, visible_width};
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
 
 use crate::components::approval_mode_indicator::permission_mode_visual;
 use crate::render_core::i18n::Translator;
 
+mod status_row;
+
+use status_row::{available_left_width, status_row, status_width};
+
 /// 原生路径分隔符（`path.sep`）。
 const SEP: char = std::path::MAIN_SEPARATOR;
 const STATUS_SEPARATOR: &str = " · ";
-const STATUS_GUTTER: usize = 2;
-const STATUS_GAP: usize = 3;
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
-}
-
-fn status_width(width: usize) -> usize {
-    width.saturating_sub(STATUS_GUTTER * 2)
-}
-
-fn available_left_width(width: usize, right: &str) -> usize {
-    width.saturating_sub(if right.is_empty() {
-        0
-    } else {
-        visible_width(right) + STATUS_GAP
-    })
-}
-
-fn status_row(left: &str, right: &str, width: usize) -> String {
-    let content = status_width(width);
-    if content == 0 {
-        return truncate_to_width(
-            if right.is_empty() { left } else { right },
-            width,
-            "…",
-            false,
-        );
-    }
-    let left = truncate_to_width(left, available_left_width(content, right), "…", false);
-    let right = truncate_to_width(right, content, "…", false);
-    let gap = if right.is_empty() {
-        0
-    } else {
-        content.saturating_sub(visible_width(&left) + visible_width(&right))
-    };
-    format!(
-        "{}{left}{}{right}",
-        " ".repeat(STATUS_GUTTER),
-        " ".repeat(gap)
-    )
 }
 
 fn append_if_fits(line: &mut String, segment: &str, width: usize) {
@@ -853,7 +819,7 @@ impl Component for FooterComponent {
             // Keep numeric usage and counters readable before spending cells on the meter.
             const METER_CELLS: usize = 6;
             if width >= 80
-                && visible_width(&context) + METER_CELLS + 1 <= context_budget
+                && visible_width(&context) + METER_CELLS < context_budget
                 && let Some(percent) = context_usage.as_ref().and_then(|usage| usage.percent)
                 && percent.is_finite()
             {
@@ -1047,6 +1013,20 @@ fn render_legacy_rows(
     vec![pwd_line, format!("{dim_stats_left}{dim_remainder}")]
 }
 
+fn bold(text: &str) -> String {
+    kiana_tui::theme::THEME
+        .bold(text)
+        .expect("theme must be initialized before rendering (TS throws here)")
+}
+
+/// 扩展状态排序的比较器（供测试复现 `localeCompare`）。
+///
+/// 生产渲染路径在 `render` 内直接调用 `locale_compare`；本函数只是把同一比较规则以公开
+/// 函数形式提供，便于 crate 外复现「状态行顺序」。collator 不可用时会退化为字节序。
+pub fn compare_status_keys(a: &str, b: &str) -> Ordering {
+    locale_compare(a, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,7 +1034,7 @@ mod tests {
 
     #[test]
     fn narrow_status_rows_keep_permission_and_fit_the_terminal() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let model = "long-provider-model-v2026";
         let permission = fg(ThemeColor::Error, "跳过权限确认");
         for width in 0..64 {
@@ -1084,7 +1064,7 @@ mod tests {
 
     #[test]
     fn narrow_workspace_row_keeps_current_directory_and_branch() {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let width = 42;
         let context = "上下文 20%";
         let path = workspace_status(
@@ -1100,18 +1080,4 @@ mod tests {
         );
         assert!(line.ends_with(context), "{line:?}");
     }
-}
-
-fn bold(text: &str) -> String {
-    kiana_theme::THEME
-        .bold(text)
-        .expect("theme must be initialized before rendering (TS throws here)")
-}
-
-/// 扩展状态排序的比较器（供测试复现 `localeCompare`）。
-///
-/// 生产渲染路径在 `render` 内直接调用 `locale_compare`；本函数只是把同一比较规则以公开
-/// 函数形式提供，便于 crate 外复现「状态行顺序」。collator 不可用时会退化为字节序。
-pub fn compare_status_keys(a: &str, b: &str) -> Ordering {
-    locale_compare(a, b)
 }

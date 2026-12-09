@@ -1,11 +1,11 @@
-//! providers 目录：42 个 builtin provider 工厂（顺序见 `spec/ai-core.md` §2.3.1）+ 目录级辅助模块。
+//! providers 目录：40 个 builtin provider 工厂（顺序见 `spec/ai-core.md` §2.3.1）+ 目录级辅助模块。
 //!
-//! `providers/<id>.models.ts`（42 个分片）与 `models.generated.ts` 不在源码里逐个展开：
+//! `providers/<id>.models.ts`（40 个分片）与 `models.generated.ts` 不在源码里逐个展开：
 //! 它们的唯一内容是从 `providers/data/<id>.json` 摊平出的静态表。本 crate 用 `build.rs`
 //! （阶段 1 加入）在编译期读取同一批 JSON，生成 [`catalog`] 里的有序表；键顺序沿用
 //! `spec/ai-core.md` §2.3.1 的 provider 顺序（`IndexMap`）。理由见 `ARCHITECTURE.md` §3.2。
 //!
-//! # 为什么保留 42 个独立文件
+//! # 为什么保留 40 个独立文件
 //!
 //! 多数 provider 文件是「固定参数 + `createProvider(...)`」的薄工厂；radius、azure、
 //! cloudflare-* 及带自定义鉴权/模型过滤的文件包含额外逻辑。Rust 保留同样的文件粒度，
@@ -42,7 +42,6 @@ pub mod faux;
 pub mod images;
 pub mod mock;
 pub mod model_schema;
-pub mod opencode_headers;
 pub mod openrouter_api;
 pub mod radius_config;
 
@@ -71,8 +70,6 @@ pub mod moonshotai_cn;
 pub mod nvidia;
 pub mod openai;
 pub mod openai_codex;
-pub mod opencode;
-pub mod opencode_go;
 pub mod openrouter;
 pub mod qwen_token_plan;
 pub mod qwen_token_plan_cn;

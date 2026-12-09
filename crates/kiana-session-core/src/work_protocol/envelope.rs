@@ -1,9 +1,12 @@
+//! Typed envelopes for v3 requests, results, errors, and sequenced events.
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::errors::{ErrorCode, ProtocolError};
 use super::{SCHEMA_VERSION, TRANSPORT_VERSION, safe_seq, serialize_seq};
 
+/// Recognized common keys in a v3 event envelope.
 pub const EVENT_FIELDS: [&str; 15] = [
     "schema_version",
     "kind",
@@ -21,10 +24,12 @@ pub const EVENT_FIELDS: [&str; 15] = [
     "payload",
     "trace_id",
 ];
+/// Number of recognized v3 event envelope fields.
 pub const ENVELOPE_EVENT_FIELDS: usize = EVENT_FIELDS.len();
 
-wire_enum!(EventKind { Event => "event" });
+wire_enum!("Wire discriminator used for event envelopes.", EventKind { Event => "event" });
 
+/// A v3 method invocation with its request ID and JSON parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub v: u32,
@@ -33,6 +38,7 @@ pub struct Request {
     pub params: Map<String, Value>,
 }
 
+/// A successful response correlated with its request ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResultResponse {
     pub v: u32,
@@ -40,6 +46,7 @@ pub struct ResultResponse {
     pub result: Value,
 }
 
+/// A structured protocol failure correlated with its request ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub v: u32,
@@ -47,6 +54,7 @@ pub struct ErrorResponse {
     pub error: ProtocolError,
 }
 
+/// Success or failure returned for one v3 command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
@@ -54,6 +62,7 @@ pub enum Response {
     Error(ErrorResponse),
 }
 
+/// Sequenced v3 event carrying its type, scope, and payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub v: u32,
@@ -78,10 +87,12 @@ pub struct EventEnvelope {
 }
 
 impl EventEnvelope {
+    /// Decodes the event's payload as the requested domain type.
     pub fn decode_payload<T: serde::de::DeserializeOwned>(&self) -> Result<T, ErrorCode> {
         decode(self.payload.clone())
     }
 
+    /// Checks envelope fields and sequence constraints required by the v3 protocol.
     pub fn validate(&self) -> Result<(), ErrorCode> {
         if self.v != TRANSPORT_VERSION || self.schema_version < SCHEMA_VERSION {
             return Err(ErrorCode::UnsupportedSchema);
@@ -124,6 +135,7 @@ impl EventEnvelope {
     }
 }
 
+/// One request, response, or event carried by the control protocol.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
     Request(Request),
@@ -132,6 +144,7 @@ pub enum Frame {
 }
 
 impl Frame {
+    /// Encodes the typed frame to JSON using the protocol's validation rules.
     pub fn encode(&self) -> Result<String, ErrorCode> {
         use super::framing::encode_frame;
 
@@ -145,6 +158,7 @@ impl Frame {
         }
     }
 
+    /// Decodes a JSON object as a typed v3 wire frame.
     pub fn decode(value: Value) -> Result<Self, ErrorCode> {
         if value["v"].as_u64() != Some(u64::from(TRANSPORT_VERSION)) {
             return Err(if value.get("v").is_none() {
@@ -201,6 +215,7 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, 
 }
 
 impl Request {
+    /// Decodes the request parameters as the caller's requested type.
     pub fn decode_params<T: serde::de::DeserializeOwned>(&self) -> Result<T, ErrorCode> {
         if self.params.keys().any(|key| {
             matches!(

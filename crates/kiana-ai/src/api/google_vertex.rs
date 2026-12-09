@@ -56,19 +56,18 @@ use serde_json::Value;
 
 use crate::api::google_generative_ai::parse_google_thinking;
 use crate::api::google_shared::{
-    GoogleBudgetFlavor, GoogleClientConfig, GoogleFailure, GoogleParamsOptions, GoogleStreamState,
-    GoogleThinkingOption, build_params, build_vertex_http_options, finish_google_block,
-    get_google_budget, handle_google_chunk, read_google_events, request_stream,
-    resolve_google_thinking_level, to_google_thinking_level, uses_google_thinking_level,
+    GoogleClientConfig, GoogleFailure, GoogleParamsOptions, GoogleStreamState,
+    GoogleThinkingOption, build_params, build_simple_google_thinking, build_vertex_http_options,
+    finish_google_block, handle_google_chunk, read_google_events, request_stream,
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
 use crate::error::AiError;
 use crate::event_stream::AssistantMessageEventStream;
-use crate::models::{ProviderStreams, clamp_thinking_level};
+use crate::models::ProviderStreams;
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, AssistantRole, ErrorReason, Model, ModelThinkingLevel,
-    SimpleStreamOptions, StopReason, StreamOptions, ThinkingLevel, TranscriptContext, Usage,
+    AssistantMessage, AssistantMessageEvent, AssistantRole, ErrorReason, Model,
+    SimpleStreamOptions, StopReason, StreamOptions, TranscriptContext, Usage,
 };
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::transcript::collapse_system_messages;
@@ -214,11 +213,9 @@ async fn run_stream(
             .as_ref()
             .is_some_and(|signal| signal.is_cancelled()),
     };
-    let mut params = build_params(model, &normalized_context, &params_options)
+    let params = build_params(model, &normalized_context, &params_options)
         .map_err(|error| GoogleFailure::new(error.message))?;
-    if let Some(next) = options.base.apply_on_payload(params.clone(), model).await {
-        params = next;
-    }
+    let params = super::body_extensions::google_payload(params, model, &options.base).await;
 
     // 阶段 3：发请求；重试语义与 Gemini 版一致（只覆盖等响应头，读 body 不重试）。
     let body = request_stream(&client, &params, &options.base).await?;
@@ -295,31 +292,7 @@ fn done_reason(stop_reason: StopReason) -> crate::types::DoneReason {
     }
 }
 
-/// `streamSimple(model, context, options)`。
-///
-/// 与 Gemini 版不同：**不**检查 API key，且 `buildBaseOptions(..., undefined)`。
-///
-/// # 行为
-///
-/// - `buildBaseOptions(..., None)` 表示不使用额外 API key，`base.api_key` 只保留调用方
-///   原有的值；缺 key 时继续走 ADC，由 `resolve_project`/`resolve_location` 或服务端
-///   决定成败；
-/// - 构造的 [`GoogleVertexOptions`] 把 `project`/`location` 置为 `None`
-///   （`SimpleStreamOptions` 没有这两个字段），ADC 目标只能来自 `base.env` 或进程环境
-///   变量；
-/// - 预算表用 [`GoogleBudgetFlavor::Vertex`]（没有 `2.5-flash-lite` 分支）；
-/// - 其余（`reasoning` 缺省或 `clamp_thinking_level` 得到 `Off` → 禁用思考、离散
-///   `level` 与 token 预算二选一）与 Gemini 版一致。
-///
-/// `options.tool_choice` 只有 `Auto`/`None` 两个变体（Rust 的 `ToolChoice`），这条路径
-/// 无法表达 `"any"`；需要 `"any"` 时直接调用 [`stream`] 并自己构造
-/// [`GoogleVertexOptions`]。
-///
-/// # 错误
-///
-/// 唯一的同步错误来自 [`resolve_google_thinking_level`]（如 `xhigh`/`max` 没有模型级
-/// 映射），返回 `crate::error::AiErrorKind::Request`；缺 key/项目/位置都不会在这里同步
-/// 失败。
+/// 将简单选项转换为 Vertex 的生成配置，再启动流式请求。缺少 API key 时走 ADC。
 pub fn stream_simple(
     model: &Model,
     context: &TranscriptContext,
@@ -331,58 +304,7 @@ pub fn stream_simple(
         crate::types::ToolChoice::None => "none".to_string(),
     });
 
-    let Some(reasoning) = options.reasoning else {
-        return Ok(stream(
-            model,
-            context,
-            GoogleVertexOptions {
-                base,
-                tool_choice,
-                thinking: Some(GoogleThinkingOption {
-                    enabled: false,
-                    ..Default::default()
-                }),
-                project: None,
-                location: None,
-            },
-        ));
-    };
-    let clamped = clamp_thinking_level(model, thinking_to_model_level(reasoning));
-    if clamped == ModelThinkingLevel::Off {
-        return Ok(stream(
-            model,
-            context,
-            GoogleVertexOptions {
-                base,
-                tool_choice,
-                thinking: Some(GoogleThinkingOption {
-                    enabled: false,
-                    ..Default::default()
-                }),
-                project: None,
-                location: None,
-            },
-        ));
-    }
-    let resolved = resolve_google_thinking_level(model, model_level_to_thinking(clamped))?;
-    let thinking = if uses_google_thinking_level(model) {
-        GoogleThinkingOption {
-            enabled: true,
-            budget_tokens: None,
-            level: Some(to_google_thinking_level(resolved)),
-        }
-    } else {
-        GoogleThinkingOption {
-            enabled: true,
-            budget_tokens: Some(get_google_budget(
-                model,
-                resolved,
-                options.thinking_budgets.as_ref(),
-                GoogleBudgetFlavor::Vertex,
-            )),
-            level: None,
-        }
-    };
+    let thinking = build_simple_google_thinking(model, context, &options)?;
     Ok(stream(
         model,
         context,
@@ -394,32 +316,6 @@ pub fn stream_simple(
             location: None,
         },
     ))
-}
-
-// ThinkingLevel → ModelThinkingLevel：一对一映射，`ModelThinkingLevel::Off` 没有对应输入。
-fn thinking_to_model_level(level: ThinkingLevel) -> ModelThinkingLevel {
-    match level {
-        ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
-        ThinkingLevel::Low => ModelThinkingLevel::Low,
-        ThinkingLevel::Medium => ModelThinkingLevel::Medium,
-        ThinkingLevel::High => ModelThinkingLevel::High,
-        ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
-        ThinkingLevel::Max => ModelThinkingLevel::Max,
-    }
-}
-
-// ModelThinkingLevel → ThinkingLevel。`Off` 映射成 `Minimal` 只是让函数保持全量：
-// 调用点已先对 `clamped == Off` 提前返回，不会用这个分支表达“关闭思考”。
-fn model_level_to_thinking(level: ModelThinkingLevel) -> ThinkingLevel {
-    match level {
-        ModelThinkingLevel::Off => ThinkingLevel::Minimal,
-        ModelThinkingLevel::Minimal => ThinkingLevel::Minimal,
-        ModelThinkingLevel::Low => ThinkingLevel::Low,
-        ModelThinkingLevel::Medium => ThinkingLevel::Medium,
-        ModelThinkingLevel::High => ThinkingLevel::High,
-        ModelThinkingLevel::Xhigh => ThinkingLevel::Xhigh,
-        ModelThinkingLevel::Max => ThinkingLevel::Max,
-    }
 }
 
 // ---------------------------------------------------------------------------

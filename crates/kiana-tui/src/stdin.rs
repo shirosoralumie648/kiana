@@ -51,8 +51,7 @@
 //! [`StdinBuffer`] 的字段分四组：
 //!
 //! - `buffer`：尚未凑成完整事件的候选文本（可能只是半截转义序列）；
-//! - `paste_mode` / `paste_buffer`：是否处在 `ESC[200~ … ESC[201~` 之间，以及已累积的
-//!   粘贴内容；
+//! - `paste`：括号粘贴的缓冲、结束标记片段与空闲截止时间；
 //! - `pending_kitty_printable_codepoint`：上一条事件若是“未修改的可打印 Kitty CSI-u”，
 //!   记下其码点，用于吞掉终端随后补发的同一原始字符；
 //! - `deadline` / `timeout_ms` / `escape_timeout_ms`：挂起的超时与两个等待窗口。
@@ -61,8 +60,8 @@
 //!
 //! 1. 清掉上一次挂起的超时。
 //! 2. 空输入且缓冲区为空时，立即发出一个 `Data("")` 事件（测试 `handles_empty_input` 锁定）。
-//! 3. 追加数据。若当前在粘贴模式，整块并入 `paste_buffer`，只有看到 `ESC[201~` 才发出
-//!    [`StdinEvent::Paste`]；结束标记之后的内容会被递归地重新处理。
+//! 3. 括号粘贴在结束标记、空闲超时或连续两次 Ctrl+C 时发出 [`StdinEvent::Paste`]。
+//!    粘贴缓冲最多保留 1 MiB，结束标记之后的内容照常分派。
 //! 4. 非粘贴模式下先找 `ESC[200~`：标记之前的内容照常切分并发出，标记之后进入粘贴模式
 //!    （同一块内就结束也可以）。
 //! 5. 其余情况用 `extract_complete_sequences` 切出所有完整事件，剩余半截留在 `buffer`。
@@ -90,8 +89,6 @@
 //!   丢弃回复前缀并把这个 `ESC` 留给外层循环重新解析（测试
 //!   `recovers_from_an_unterminated_reply_when_a_new_escape_sequence_arrives` 锁定）。
 //! - 匹配回复头却永远等不到终止符时，`buffer` 会一直保留并随输入增长（超时被刻意跳过）。
-//! - `process_inner` 在“粘贴结束标记之后还有内容”时递归自身；单次输入中的粘贴块数就是
-//!   递归深度。
 //! - 字节入口 `process` 对每次调用的数据独立解码：长度 >= 2 的块按 UTF-8 lossy 解码，
 //!   单字节 `> 127` 的块走 `ESC + (byte - 128)` 的高字节转换。多字节字符被拆到两次调用
 //!   之间时通常得到 U+FFFD 与 `ESC` + 字节的混合（两侧都是单字节 `> 127` 时则都是
@@ -102,6 +99,9 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use std::sync::OnceLock;
+
+mod bracketed_paste;
+pub(crate) use bracketed_paste::{BracketedPaste, MAX_PASTE_BYTES, PasteChunk, PasteWakeup};
 
 /// `ESC`。
 ///
@@ -125,7 +125,7 @@ pub const DEFAULT_ESCAPE_TIMEOUT_MS: u64 = 10;
 pub const BRACKETED_PASTE_START: &str = "\x1b[200~";
 /// `BRACKETED_PASTE_END`。
 ///
-/// 粘贴结束标记；只有它完整到达才会产生 [`StdinEvent::Paste`]。
+/// 粘贴结束标记。
 pub const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
 /// Color and program-status OSC replies, XTVersion, and Kitty graphics replies. Until their header
@@ -172,7 +172,7 @@ pub enum StdinEvent {
     Data(String),
     /// `paste` 事件：括号粘贴里的内容（不含 `\x1b[200~` / `\x1b[201~`）。
     ///
-    /// 只有结束标记完整到达才会产生；内容里可以包含换行与任意 Unicode。
+    /// 也会在粘贴超时或手动结束时交付已接收的内容，允许换行与任意 Unicode。
     Paste(String),
 }
 
@@ -532,8 +532,7 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
 /// 复用，半截序列的拼接依赖实例里的 `buffer`。这些入口本身不回调外部代码，一次调用产生的
 /// 事件全部通过返回的 `Vec` 交付。
 pub struct StdinBuffer {
-    /// 尚未凑成完整事件的候选文本；粘贴模式下会被移入 `paste_buffer`（`process_inner`
-    /// 返回时这里为空）。
+    /// 尚未凑成完整事件的候选文本。
     buffer: String,
     /// `timeout`（`setTimeout` 的等价物）：到期时间。
     deadline: Option<Instant>,
@@ -541,10 +540,8 @@ pub struct StdinBuffer {
     timeout_ms: u64,
     /// 孤立 ESC 的等待窗口（毫秒）。
     escape_timeout_ms: u64,
-    /// 是否处在括号粘贴中；为真时新数据先并入 `paste_buffer`。
-    paste_mode: bool,
-    /// 已收到的粘贴内容（不含起止标记）。
-    paste_buffer: String,
+    /// 括号粘贴缓冲及其超时。
+    paste: BracketedPaste,
     /// 上一条 Kitty 可打印 CSI-u 的码点，用于吞掉终端补发的同一字符。
     pending_kitty_printable_codepoint: Option<u32>,
 }
@@ -567,8 +564,7 @@ impl StdinBuffer {
             deadline: None,
             timeout_ms: options.timeout.unwrap_or(DEFAULT_SEQUENCE_TIMEOUT_MS),
             escape_timeout_ms: options.escape_timeout.unwrap_or(DEFAULT_ESCAPE_TIMEOUT_MS),
-            paste_mode: false,
-            paste_buffer: String::new(),
+            paste: BracketedPaste::from_terminal_start(),
             pending_kitty_printable_codepoint: None,
         }
     }
@@ -590,7 +586,7 @@ impl StdinBuffer {
 
     /// [`StdinBuffer::process`] 的显式时钟版本（测试用；便于注入时钟，无需真实计时器）。
     ///
-    /// `now` 只影响超时排期，不影响事件内容。
+    /// 已到期的粘贴会先结算，新数据随后按普通输入处理。
     pub fn process_at(&mut self, now: Instant, data: &[u8]) -> Vec<StdinEvent> {
         if data.len() == 1 && data[0] > 127 {
             let byte = data[0] - 128;
@@ -615,93 +611,54 @@ impl StdinBuffer {
         events
     }
 
-    /// `process` 的共同实现：累积数据、处理粘贴模式、切分事件，并在需要时排超时。
-    ///
-    /// `events` 是累加器；递归调用共享同一个 `Vec`，因此事件顺序始终等于输入顺序。
-    /// 递归只发生在“粘贴结束标记之后还有内容”时（见下方两处粘贴分支）。
+    /// Split paste frames before parsing normal terminal input.
     fn process_inner(&mut self, now: Instant, data: &str, events: &mut Vec<StdinEvent>) {
-        // Clear any pending timeout.
-        // 新数据让旧超时失效；常规路径会在本次调用末尾按新内容重新排期，粘贴模式分支、
-        // 粘贴起点分支与命中终端回复头的分支则直接返回、不排期（见下）。
         self.deadline = None;
-
-        if data.is_empty() && self.buffer.is_empty() {
-            // 空 data 在空缓冲上也会发出一个空 data 事件（测试
-            // `handles_empty_input` 锁定该行为）。
-            self.emit_data_sequence("", events);
-            return;
+        if let Some(content) = self.paste.poll_timeout(now)
+            && !content.is_empty()
+        {
+            events.push(StdinEvent::Paste(content));
         }
 
-        self.buffer.push_str(data);
+        let combined;
+        let mut remaining = if self.buffer.is_empty() {
+            data
+        } else {
+            self.buffer.push_str(data);
+            combined = std::mem::take(&mut self.buffer);
+            &combined
+        };
 
-        if self.paste_mode {
-            // 粘贴模式不解析内容：整块并入 paste_buffer，只有结束标记到齐才产出 Paste。
-            self.paste_buffer.push_str(&self.buffer);
-            self.buffer.clear();
-
-            if let Some(end_index) = self.paste_buffer.find(BRACKETED_PASTE_END) {
-                // 结束标记前的内容是 Paste 载荷；标记之后的剩余内容递归重新处理，可能包含
-                // 下一段粘贴或普通按键，因此不能丢。
-                let pasted_content = self.paste_buffer[..end_index].to_string();
-                let remaining =
-                    self.paste_buffer[end_index + BRACKETED_PASTE_END.len()..].to_string();
-
-                self.paste_mode = false;
-                self.paste_buffer.clear();
-                self.pending_kitty_printable_codepoint = None;
-
-                events.push(StdinEvent::Paste(pasted_content));
-
-                if !remaining.is_empty() {
-                    self.process_inner(now, &remaining, events);
+        loop {
+            let (chunk, rest) = self.paste.next_chunk(now, remaining);
+            match chunk {
+                PasteChunk::Data(text) => {
+                    if text.is_empty() {
+                        self.emit_data_sequence("", events);
+                    } else {
+                        let (sequences, remainder) = extract_complete_sequences(text);
+                        for sequence in sequences {
+                            self.emit_data_sequence(&sequence, events);
+                        }
+                        if rest.is_empty() {
+                            self.buffer = remainder;
+                        } else {
+                            self.pending_kitty_printable_codepoint = None;
+                        }
+                    }
+                }
+                PasteChunk::Paste(content) => {
+                    self.pending_kitty_printable_codepoint = None;
+                    events.push(StdinEvent::Paste(content));
+                }
+                PasteChunk::Pending => {
+                    self.pending_kitty_printable_codepoint = None;
                 }
             }
-            return;
-        }
-
-        if let Some(start_index) = self.buffer.find(BRACKETED_PASTE_START) {
-            // 起始标记之前的内容仍按普通输入切分并立即发出。
-            if start_index > 0 {
-                let before_paste = self.buffer[..start_index].to_string();
-                // 注意：第二个返回值（未完成的半截序列）在这里被丢弃，因此紧邻粘贴起点的
-                // 半截转义序列不会保留到粘贴结束之后。
-                let (sequences, _) = extract_complete_sequences(&before_paste);
-                for sequence in sequences {
-                    self.emit_data_sequence(&sequence, events);
-                }
+            if rest.is_empty() {
+                break;
             }
-
-            self.pending_kitty_printable_codepoint = None;
-            let rest = self.buffer[start_index + BRACKETED_PASTE_START.len()..].to_string();
-            self.buffer.clear();
-            self.paste_mode = true;
-            self.paste_buffer = rest;
-
-            if let Some(end_index) = self.paste_buffer.find(BRACKETED_PASTE_END) {
-                // 起始与结束标记落在同一块里：立即产出 Paste，并递归处理其后的内容。
-                let pasted_content = self.paste_buffer[..end_index].to_string();
-                let remaining =
-                    self.paste_buffer[end_index + BRACKETED_PASTE_END.len()..].to_string();
-
-                self.paste_mode = false;
-                self.paste_buffer.clear();
-                self.pending_kitty_printable_codepoint = None;
-
-                events.push(StdinEvent::Paste(pasted_content));
-
-                if !remaining.is_empty() {
-                    self.process_inner(now, &remaining, events);
-                }
-            }
-            return;
-        }
-
-        // 常规路径：切出所有能确定边界的完整事件，只有未完成的尾部回写 buffer。
-        let (sequences, remainder) = extract_complete_sequences(&self.buffer);
-        self.buffer = remainder;
-
-        for sequence in sequences {
-            self.emit_data_sequence(&sequence, events);
+            remaining = rest;
         }
 
         if !self.buffer.is_empty() {
@@ -750,8 +707,8 @@ impl StdinBuffer {
     /// `flush(): string[]`：立即取出缓冲区内容（不重新解析）。
     ///
     /// 总会清掉挂起超时。非空缓冲返回恰好一个元素（整个剩余缓冲）并清掉 Kitty 去重记录；
-    /// 空缓冲返回空 `Vec`，且不改动 `pending_kitty_printable_codepoint`。两条路径都**不**
-    /// 退出粘贴模式、也不清 `paste_buffer`。
+    /// 空缓冲返回空 `Vec`，且不改动 `pending_kitty_printable_codepoint`。粘贴缓冲和超时
+    /// 独立管理。
     pub fn flush(&mut self) -> Vec<String> {
         self.deadline = None;
 
@@ -770,8 +727,7 @@ impl StdinBuffer {
     pub fn clear(&mut self) {
         self.deadline = None;
         self.buffer.clear();
-        self.paste_mode = false;
-        self.paste_buffer.clear();
+        self.paste.clear();
         self.pending_kitty_printable_codepoint = None;
     }
 
@@ -793,10 +749,10 @@ impl StdinBuffer {
     ///
     /// 没有挂起超时时返回 `None`。纯读取：调用它不会推进或清除任何状态。
     pub fn pending_timeout_deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.paste.deadline().or(self.deadline)
     }
 
-    /// 超时回调的等价物：`now >= deadline` 时执行 TS `setTimeout` 里的刷新逻辑。
+    /// 到达粘贴空闲截止时间时交付已收到的内容。其余序列沿用短超时的刷新逻辑。
     ///
     /// TS 的回调先 `flush()`，再对每条被刷出的序列：长度 > 2 且是控制字符串时，先发出前
     /// 两个字符（让 `ESC ]` 变成 Alt+]），再把余下部分交给 `process_inner` 重新解析；其余
@@ -809,6 +765,12 @@ impl StdinBuffer {
     /// （余下部分仍然不完整时）。
     pub fn poll_timeout(&mut self, now: Instant) -> Vec<StdinEvent> {
         let mut events = Vec::new();
+        if let Some(content) = self.paste.poll_timeout(now) {
+            if !content.is_empty() {
+                events.push(StdinEvent::Paste(content));
+            }
+            return events;
+        }
         let Some(deadline) = self.deadline else {
             return events;
         };

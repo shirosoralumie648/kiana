@@ -1,0 +1,13 @@
+---
+source: crates/kiana-tui/tests/diff_golden.rs
+expression: output
+---
+@@ -1,9 +1,9 @@
+...
+ 3 c
+ 4 d
+-5 previous
++5 current
+ 6 e
+ 7 f
+...

@@ -42,11 +42,11 @@
 //! - 上游（`Cargo.toml` 中的依赖）：`kiana-ai`（模型/provider 类型与内置目录）、
 //!   `kiana-core`（路径、配置目录、JSON/文本基础、HTTP dispatcher）、
 //!   `kiana-session-core`（`virtual_models` 的实现）、`kiana-agent-core`
-//!   （`ThinkingLevel`）、`kiana-tui`（键位管理的底层实现）、`kiana-json`
+//!   （`ThinkingLevel`）、`kiana-json`
 //!   （JS 的序列化与解析语义）。
-//! - 下游（`Cargo.toml` 中直接依赖本 crate 的 crate）：`kiana-theme`、`kiana-ext-api`、
-//!   `kiana-tools`、`kiana-extensions`、`kiana-builtin-extensions`、`kiana-resources`、
-//!   `kiana-session`、`kiana-interactive`、`kiana-rpc-print`、`kiana-coding-agent`。
+//! - 下游（`Cargo.toml` 中直接依赖本 crate 的 crate）：`kiana-ext-api`、
+//!   `kiana-tools`、`kiana-extensions`、`kiana-resources`、
+//!   `kiana-session`、`kiana-interactive`、`kiana-server`、`kiana-coding-agent`。
 //!
 //! 公开面按模块保留命名空间（为什么不能全部摊平见 `index`）：调用方通常写
 //! `kiana_config::settings::SettingsManager`、`kiana_config::models::runtime::ModelRuntime`
@@ -60,8 +60,8 @@
 //!   异步串行写队列；`schema` 定义 `Settings` 与宽松解析，`storage` 负责文件锁与读写，
 //!   `migrations` 负责旧格式迁移，`diagnostics` 汇总加载问题，`tools` 与 `compaction`
 //!   是派生设置。
-//! - `models`：`runtime::ModelRuntime` 是组合层（内置 provider + models.json + 扩展注册
-//!   + 虚拟模型），并实现 `kiana_ai::models::Models`；`resolver` 负责 `provider/model`
+//! - `models`：`runtime::ModelRuntime` 是组合层（内置 provider + models.json + 扩展注册 +
+//!   虚拟模型），并实现 `kiana_ai::models::Models`；`resolver` 负责 `provider/model`
 //!   引用、scope 与模糊匹配；`composer` 实现 provider 的四层合成；`config_file` 解析
 //!   JSONC 格式的 models.json；`remote_catalog` 与 `catalog_http` 负责远端目录刷新；
 //!   `registry::ModelRegistry` 是暴露给扩展的同步门面；`virtual_models` 只再导出
@@ -72,7 +72,7 @@
 //!   `lock` 是可与 Node 版互操作的目录锁。
 //! - `trust`：`manager::ProjectTrustStore` 读写 `trust.json`；`project_trust` 定义
 //!   “是否信任当前项目”的判定顺序，以及 UI/扩展钩子的接入点。
-//! - `keybindings`：默认键位表、旧键名迁移与 `KeybindingsManager`（在 `kiana-tui`
+//! - `keybindings`：默认键位表、旧键名迁移与 `KeybindingsManager`（在 `kiana-core`
 //!   的实现之上叠加 `keybindings.json`）。
 //! - `cache`：缓存预热器。注意 `cache` 模块没有再导出 `warmer` 的条目，路径必须写成
 //!   `kiana_config::cache::warmer::CacheWarmer`。
@@ -115,9 +115,8 @@
 //!   `ModelRuntime::get_error` 暴露。
 //! - **外部可改文件按宽松读、原样写**：`auth.json` 中本实现无法表达的条目读取时投影为
 //!   `None`，写回时仍保留其原始 JSON；`models-store.json` 同样保留未知字段与键序。
-//! - **配置值解析失败等价于 `undefined`**：`resolve_config_value` 在 `!command` 非零退出、
-//!   超时、spawn 失败或 stdout 超过 Node 默认 `maxBuffer`（1 MiB）时返回 `None`；需要区分
-//!   错误时用 `resolve_config_value_or_throw` / `resolve_config_value_or_error`。
+//! - **凭据助手需要显式来源**：`resolve_config_value_async` 仅执行用户、托管或企业来源授权的
+//!   绝对路径助手，限制输出和运行时间。同步入口只展开字面值和环境变量。
 //! - **测试位置**：有行为逻辑的子模块均有对应测试（如 `settings_manager.rs`、
 //!   `trust_manager.rs`、`auth_storage.rs`），`index` 等纯索引/再导出模块没有也不会
 //!   单独编写测试。`settings_manager.rs` 有直接比较文件原始文本的用例（2 空格缩进、
@@ -139,6 +138,8 @@ pub mod auth;
 pub mod auth_guidance;
 pub mod cache;
 pub mod client_identity;
+pub mod cloud_sync;
+pub mod config_sync_engine;
 pub mod defaults;
 pub mod index;
 pub mod keybindings;

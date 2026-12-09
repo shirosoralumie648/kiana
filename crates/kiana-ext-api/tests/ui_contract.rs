@@ -5,9 +5,14 @@
 //! 其父 trait 的全部 25 个上下文方法（依赖会话管理器/模型注册表等运行时对象），因此这里改用
 //! trait 方法指针证明对象安全与两个 `LocalBoxFuture` 方法的签名。
 
+#![cfg(feature = "tui")]
+
 use std::any::Any;
+use std::collections::VecDeque;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use indexmap::IndexMap;
 use kiana_config::keybindings::KeybindingsManager;
@@ -15,15 +20,16 @@ use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::types::ReplacedSessionContextApi;
 use kiana_ext_api::ui::{
-    AutocompleteProviderFactory, CustomDoneFn, CustomFactory, CustomOptions, EditorFactory,
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-    HeaderFactory, NotifyKind, PermissionCardChoice, PermissionCardRequest, PermissionScopeKind,
+    AskUserPromptAnswer, AskUserRequest, AutocompleteProviderFactory, CustomDoneFn, CustomFactory,
+    CustomOptions, EditorFactory, ExtensionUIDialogOptions, ExtensionUiContext,
+    ExtensionWidgetOptions, FooterFactory, HeaderFactory, NotifyKind, PermissionCardChoice,
+    PermissionCardRequest, PermissionScopeKind, PlanApprovalChoice, PlanApprovalRequest,
     ReadonlyFooterDataProvider, TerminalInputHandler, TerminalInputResult, ThemeInfo, ThemeOrName,
     ThemeResult, WidgetContent, WidgetPlacement, WorkingIndicatorOptions,
 };
-use kiana_theme::theme::{Theme, get_theme_by_name};
-use kiana_tui::tui::Tui;
+use kiana_tui::theme::theme::{Theme, get_theme_by_name};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
 // ExtensionUiContext 的完整 mock
@@ -31,6 +37,7 @@ use serde_json::json;
 
 /// `(key, 内容种类, placement)`：setWigdget 的记录项。
 type RecordedWidget = (String, Option<&'static str>, Option<WidgetPlacement>);
+type RecordedSelect = (String, Vec<String>, Option<ExtensionUIDialogOptions>);
 
 struct MockUi {
     theme: Arc<Theme>,
@@ -43,10 +50,11 @@ struct MockUi {
     terminal_handler: Mutex<Option<TerminalInputHandler>>,
     autocomplete_count: AtomicUsize,
     editor_component: Mutex<Option<EditorFactory>>,
-    /// 每次 `select` 收到的 `(title, options)`（审批卡契约测试用）。
-    select_requests: Mutex<Vec<(String, Vec<String>)>>,
-    /// 指定 `select` 的固定回答；`None` 时返回默认的拼接串。
-    select_answer: Mutex<Option<String>>,
+    select_requests: Mutex<Vec<RecordedSelect>>,
+    select_answers: Mutex<VecDeque<String>>,
+    input_options: Mutex<Vec<Option<ExtensionUIDialogOptions>>>,
+    wait_for_answer: AtomicBool,
+    prompt_backend: Option<Arc<dyn ExtensionUiContext>>,
 }
 
 impl MockUi {
@@ -63,13 +71,16 @@ impl MockUi {
             autocomplete_count: AtomicUsize::new(0),
             editor_component: Mutex::new(None),
             select_requests: Mutex::new(Vec::new()),
-            select_answer: Mutex::new(None),
+            select_answers: Mutex::new(VecDeque::new()),
+            input_options: Mutex::new(Vec::new()),
+            wait_for_answer: AtomicBool::new(false),
+            prompt_backend: None,
         }
     }
 }
 
 fn panic_custom_factory(
-    _tui: Arc<dyn Tui>,
+    _tui: Arc<kiana_tui::tui::ExtensionTui>,
     _theme: &Theme,
     _keybindings: Arc<KeybindingsManager>,
     _done: CustomDoneFn,
@@ -77,180 +88,258 @@ fn panic_custom_factory(
     panic!("测试不调用自定义组件工厂")
 }
 
+macro_rules! mock_ui_methods {
+    () => {
+        fn select(
+            &self,
+            title: &str,
+            options: &[String],
+            opts: Option<ExtensionUIDialogOptions>,
+        ) -> LocalBoxFuture<'_, Option<String>> {
+            self.select_requests
+                .lock()
+                .unwrap()
+                .push((title.to_string(), options.to_vec(), opts));
+            if let Some(answer) = self.select_answers.lock().unwrap().pop_front() {
+                return Box::pin(async move { Some(answer) });
+            }
+            if self.wait_for_answer.load(Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
+            let answer = format!(
+                "{title}|{}|{}",
+                options.len(),
+                options.first().cloned().unwrap_or_default()
+            );
+            Box::pin(async move { Some(answer) })
+        }
+
+        fn confirm(
+            &self,
+            _title: &str,
+            _message: &str,
+            _opts: Option<ExtensionUIDialogOptions>,
+        ) -> LocalBoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+
+        fn input(
+            &self,
+            title: &str,
+            placeholder: Option<&str>,
+            opts: Option<ExtensionUIDialogOptions>,
+        ) -> LocalBoxFuture<'_, Option<String>> {
+            self.input_options.lock().unwrap().push(opts);
+            if self.wait_for_answer.load(Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
+            let answer = format!("{title}|{}", placeholder.unwrap_or("<none>"));
+            Box::pin(async move { Some(answer) })
+        }
+
+        fn notify(&self, message: &str, kind: Option<NotifyKind>) {
+            self.notifications
+                .lock()
+                .unwrap()
+                .push((message.to_string(), kind));
+        }
+
+        fn on_terminal_input(&self, handler: TerminalInputHandler) -> Unsubscribe {
+            *self.terminal_handler.lock().unwrap() = Some(handler);
+            Box::new(|| {})
+        }
+
+        fn set_status(&self, key: &str, text: Option<&str>) {
+            let mut statuses = self.statuses.lock().unwrap();
+            match text {
+                Some(text) => {
+                    statuses.insert(key.to_string(), text.to_string());
+                }
+                None => {
+                    statuses.shift_remove(key);
+                }
+            }
+        }
+
+        fn set_working_message(&self, _message: Option<&str>) {}
+
+        fn set_working_visible(&self, _visible: bool) {}
+
+        fn set_working_indicator(&self, _options: Option<WorkingIndicatorOptions>) {}
+
+        fn set_hidden_thinking_label(&self, _label: Option<&str>) {}
+
+        fn set_widget(
+            &self,
+            key: &str,
+            content: Option<WidgetContent>,
+            options: Option<ExtensionWidgetOptions>,
+        ) {
+            let kind = match &content {
+                None => None,
+                Some(WidgetContent::Lines(_)) => Some("lines"),
+                Some(WidgetContent::Component(_)) => Some("component"),
+            };
+            let placement = options.and_then(|options| options.placement);
+            self.widgets
+                .lock()
+                .unwrap()
+                .push((key.to_string(), kind, placement));
+        }
+
+        fn set_footer(&self, _factory: Option<FooterFactory>) {}
+
+        fn set_header(&self, _factory: Option<HeaderFactory>) {}
+
+        fn set_title(&self, title: &str) {
+            *self.title.lock().unwrap() = Some(title.to_string());
+        }
+
+        fn custom(
+            &self,
+            _factory: CustomFactory,
+            _options: Option<CustomOptions>,
+        ) -> LocalBoxFuture<'_, Box<dyn Any + Send>> {
+            Box::pin(async { Box::new(7u32) as Box<dyn Any + Send> })
+        }
+
+        fn paste_to_editor(&self, text: &str) {
+            self.editor_text.lock().unwrap().push_str(text);
+        }
+
+        fn set_editor_text(&self, text: &str) {
+            *self.editor_text.lock().unwrap() = text.to_string();
+        }
+
+        fn get_editor_text(&self) -> String {
+            self.editor_text.lock().unwrap().clone()
+        }
+
+        fn editor(&self, title: &str, prefill: Option<&str>) -> LocalBoxFuture<'_, Option<String>> {
+            let answer = format!("{title}|{}", prefill.unwrap_or(""));
+            Box::pin(async move { Some(answer) })
+        }
+
+        fn add_autocomplete_provider(&self, _factory: AutocompleteProviderFactory) {
+            self.autocomplete_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn set_editor_component(&self, factory: Option<EditorFactory>) {
+            *self.editor_component.lock().unwrap() = factory;
+        }
+
+        fn get_editor_component(&self) -> Option<EditorFactory> {
+            self.editor_component.lock().unwrap().clone()
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+
+        fn get_all_themes(&self) -> Vec<ThemeInfo> {
+            vec![ThemeInfo {
+                name: "system".to_string(),
+                path: None,
+            }]
+        }
+
+        fn get_theme(&self, name: &str) -> Option<Theme> {
+            get_theme_by_name(name).and_then(|theme| Arc::try_unwrap(theme).ok())
+        }
+
+        fn set_theme(&self, theme: ThemeOrName) -> ThemeResult {
+            match theme {
+                ThemeOrName::Name(name) if name == "system" => ThemeResult {
+                    success: true,
+                    error: None,
+                },
+                ThemeOrName::Name(name) => ThemeResult {
+                    success: false,
+                    error: Some(format!("Theme not found: {name}")),
+                },
+                ThemeOrName::Theme(_) => ThemeResult {
+                    success: true,
+                    error: None,
+                },
+            }
+        }
+
+        fn get_tools_expanded(&self) -> bool {
+            self.tools_expanded.load(Ordering::SeqCst)
+        }
+
+        fn set_tools_expanded(&self, expanded: bool) {
+            self.tools_expanded.store(expanded, Ordering::SeqCst);
+        }
+    };
+}
+
 impl ExtensionUiContext for MockUi {
-    fn select(
+    mock_ui_methods!();
+
+    fn dialog_delegate(&self) -> Option<&dyn ExtensionUiContext> {
+        self.prompt_backend.as_deref()
+    }
+}
+
+struct PromptBackend(MockUi);
+
+impl Deref for PromptBackend {
+    type Target = MockUi;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ExtensionUiContext for PromptBackend {
+    mock_ui_methods!();
+
+    fn plan_approval(
         &self,
-        title: &str,
-        options: &[String],
-        _opts: Option<ExtensionUIDialogOptions>,
-    ) -> LocalBoxFuture<'_, Option<String>> {
-        self.select_requests
-            .lock()
-            .unwrap()
-            .push((title.to_string(), options.to_vec()));
-        if let Some(answer) = self.select_answer.lock().unwrap().clone() {
-            return Box::pin(async move { Some(answer) });
-        }
-        let answer = format!(
-            "{title}|{}|{}",
-            options.len(),
-            options.first().cloned().unwrap_or_default()
-        );
-        Box::pin(async move { Some(answer) })
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
+        assert!(request.strict);
+        assert_eq!(opts.unwrap().timeout, Some(1000.0));
+        Box::pin(async move { Ok(request.default_choice) })
     }
 
-    fn confirm(
+    fn ask_user(
         &self,
-        _title: &str,
-        _message: &str,
-        _opts: Option<ExtensionUIDialogOptions>,
-    ) -> LocalBoxFuture<'_, bool> {
-        Box::pin(async { true })
+        request: AskUserRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
+        assert_eq!(request.questions[0].question, "Proceed?");
+        assert_eq!(opts.unwrap().timeout, Some(1000.0));
+        Box::pin(async move {
+            Ok(vec![AskUserPromptAnswer {
+                selected_indices: vec![0],
+                other: None,
+            }])
+        })
     }
 
-    fn input(
+    fn permission_card(
         &self,
-        title: &str,
-        placeholder: Option<&str>,
-        _opts: Option<ExtensionUIDialogOptions>,
-    ) -> LocalBoxFuture<'_, Option<String>> {
-        let answer = format!("{title}|{}", placeholder.unwrap_or("<none>"));
-        Box::pin(async move { Some(answer) })
+        request: PermissionCardRequest,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        assert!(request.dangerous);
+        assert_eq!(request.tool_name, "write");
+        Box::pin(async {
+            Some(PermissionCardChoice::AllowAlways(
+                PermissionScopeKind::Session,
+            ))
+        })
     }
 
-    fn notify(&self, message: &str, kind: Option<NotifyKind>) {
-        self.notifications
-            .lock()
-            .unwrap()
-            .push((message.to_string(), kind));
-    }
-
-    fn on_terminal_input(&self, handler: TerminalInputHandler) -> Unsubscribe {
-        *self.terminal_handler.lock().unwrap() = Some(handler);
-        Box::new(|| {})
-    }
-
-    fn set_status(&self, key: &str, text: Option<&str>) {
-        let mut statuses = self.statuses.lock().unwrap();
-        match text {
-            Some(text) => {
-                statuses.insert(key.to_string(), text.to_string());
-            }
-            None => {
-                statuses.shift_remove(key);
-            }
-        }
-    }
-
-    fn set_working_message(&self, _message: Option<&str>) {}
-
-    fn set_working_visible(&self, _visible: bool) {}
-
-    fn set_working_indicator(&self, _options: Option<WorkingIndicatorOptions>) {}
-
-    fn set_hidden_thinking_label(&self, _label: Option<&str>) {}
-
-    fn set_widget(
+    fn permission_card_with_options(
         &self,
-        key: &str,
-        content: Option<WidgetContent>,
-        options: Option<ExtensionWidgetOptions>,
-    ) {
-        let kind = match &content {
-            None => None,
-            Some(WidgetContent::Lines(_)) => Some("lines"),
-            Some(WidgetContent::Component(_)) => Some("component"),
-        };
-        let placement = options.and_then(|options| options.placement);
-        self.widgets
-            .lock()
-            .unwrap()
-            .push((key.to_string(), kind, placement));
-    }
-
-    fn set_footer(&self, _factory: Option<FooterFactory>) {}
-
-    fn set_header(&self, _factory: Option<HeaderFactory>) {}
-
-    fn set_title(&self, title: &str) {
-        *self.title.lock().unwrap() = Some(title.to_string());
-    }
-
-    fn custom(
-        &self,
-        _factory: CustomFactory,
-        _options: Option<CustomOptions>,
-    ) -> LocalBoxFuture<'_, Box<dyn Any + Send>> {
-        Box::pin(async { Box::new(7u32) as Box<dyn Any + Send> })
-    }
-
-    fn paste_to_editor(&self, text: &str) {
-        self.editor_text.lock().unwrap().push_str(text);
-    }
-
-    fn set_editor_text(&self, text: &str) {
-        *self.editor_text.lock().unwrap() = text.to_string();
-    }
-
-    fn get_editor_text(&self) -> String {
-        self.editor_text.lock().unwrap().clone()
-    }
-
-    fn editor(&self, title: &str, prefill: Option<&str>) -> LocalBoxFuture<'_, Option<String>> {
-        let answer = format!("{title}|{}", prefill.unwrap_or(""));
-        Box::pin(async move { Some(answer) })
-    }
-
-    fn add_autocomplete_provider(&self, _factory: AutocompleteProviderFactory) {
-        self.autocomplete_count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn set_editor_component(&self, factory: Option<EditorFactory>) {
-        *self.editor_component.lock().unwrap() = factory;
-    }
-
-    fn get_editor_component(&self) -> Option<EditorFactory> {
-        self.editor_component.lock().unwrap().clone()
-    }
-
-    fn theme(&self) -> &Theme {
-        &self.theme
-    }
-
-    fn get_all_themes(&self) -> Vec<ThemeInfo> {
-        vec![ThemeInfo {
-            name: "system".to_string(),
-            path: None,
-        }]
-    }
-
-    fn get_theme(&self, name: &str) -> Option<Theme> {
-        get_theme_by_name(name).and_then(|theme| Arc::try_unwrap(theme).ok())
-    }
-
-    fn set_theme(&self, theme: ThemeOrName) -> ThemeResult {
-        match theme {
-            ThemeOrName::Name(name) if name == "system" => ThemeResult {
-                success: true,
-                error: None,
-            },
-            ThemeOrName::Name(name) => ThemeResult {
-                success: false,
-                error: Some(format!("Theme not found: {name}")),
-            },
-            ThemeOrName::Theme(_) => ThemeResult {
-                success: true,
-                error: None,
-            },
-        }
-    }
-
-    fn get_tools_expanded(&self) -> bool {
-        self.tools_expanded.load(Ordering::SeqCst)
-    }
-
-    fn set_tools_expanded(&self, expanded: bool) {
-        self.tools_expanded.store(expanded, Ordering::SeqCst);
+        request: PermissionCardRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        assert_eq!(opts.unwrap().timeout, Some(1000.0));
+        self.permission_card(request)
     }
 }
 
@@ -374,7 +463,10 @@ async fn extension_ui_context_is_object_safe_with_all_members() {
 #[tokio::test]
 async fn default_permission_card_shows_tool_and_target_before_approval() {
     let mock = MockUi::new();
-    *mock.select_answer.lock().unwrap() = Some("Reject".to_string());
+    mock.select_answers
+        .lock()
+        .unwrap()
+        .push_back("Reject".into());
 
     let choice = mock
         .permission_card(PermissionCardRequest {
@@ -390,7 +482,7 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
 
     {
         let requests = mock.select_requests.lock().unwrap();
-        let (title, options) = requests.first().expect("permission card must select");
+        let (title, options, _) = requests.first().expect("permission card must select");
         assert!(
             title.contains("bash") && title.contains("rm -rf /tmp/important"),
             "title must show the tool and command: {title}"
@@ -399,7 +491,7 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
             title.contains("default mode asks"),
             "title must keep the decision reason: {title}"
         );
-        assert!(options.iter().any(|option| option == "Allow once"));
+        assert_eq!(options.first().unwrap(), "Allow once");
         assert!(options.iter().any(|option| option == "Reject"));
     }
 
@@ -417,7 +509,7 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
         .await;
     assert!(matches!(choice, Some(PermissionCardChoice::Reject { .. })));
     let requests = mock.select_requests.lock().unwrap();
-    let (title, options) = requests.first().expect("permission card must select");
+    let (title, options, _) = requests.first().expect("permission card must select");
     assert!(
         title.contains("/workspace/src/lib.rs"),
         "title must show the path: {title}"
@@ -426,6 +518,152 @@ async fn default_permission_card_shows_tool_and_target_before_approval() {
         !options.iter().any(|option| option == "Always allow"),
         "safety checks must not offer Always allow: {options:?}"
     );
+}
+
+fn dangerous_write_request() -> PermissionCardRequest {
+    PermissionCardRequest {
+        tool_name: "write".into(),
+        args: json!({"path": "/workspace/report.md"}),
+        cwd: "/workspace".into(),
+        decision_reason: "Write requires confirmation".into(),
+        always_scopes: vec![PermissionScopeKind::Session],
+        dangerous: true,
+    }
+}
+
+#[tokio::test]
+async fn dangerous_permission_card_focuses_reject_before_any_allow_choice() {
+    let ui = MockUi::new();
+    ui.select_answers.lock().unwrap().push_back("Reject".into());
+    let result = ui.permission_card(dangerous_write_request()).await;
+    assert!(matches!(result, Some(PermissionCardChoice::Reject { .. })));
+    let requests = ui.select_requests.lock().unwrap();
+    assert_eq!(requests[0].1, ["Reject", "Allow once", "Always allow"]);
+}
+
+#[tokio::test]
+async fn permission_card_cancelled_before_display_rejects_without_opening_dialog() {
+    let ui = MockUi::new();
+    let signal = CancellationToken::new();
+    signal.cancel();
+    let result = ui
+        .permission_card_with_options(
+            dangerous_write_request(),
+            Some(ExtensionUIDialogOptions {
+                signal: Some(signal),
+                timeout: None,
+            }),
+        )
+        .await;
+    assert!(matches!(result, Some(PermissionCardChoice::Reject { .. })));
+    assert!(ui.select_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn permission_card_cancels_at_each_dialog_stage() {
+    for initial_answer in [None, Some("Always allow"), Some("Reject")] {
+        let ui = MockUi::new();
+        ui.select_answers
+            .lock()
+            .unwrap()
+            .extend(initial_answer.map(str::to_owned));
+        ui.wait_for_answer.store(true, Ordering::SeqCst);
+        let signal = CancellationToken::new();
+        let mut result = ui.permission_card_with_options(
+            dangerous_write_request(),
+            Some(ExtensionUIDialogOptions {
+                signal: Some(signal.clone()),
+                timeout: Some(5000.0),
+            }),
+        );
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(result.as_mut().poll(cx).is_pending())).await
+        );
+        let select_requests = ui.select_requests.lock().unwrap();
+        let input_options = ui.input_options.lock().unwrap();
+        let options = match initial_answer {
+            Some("Always allow") => &select_requests[1].2,
+            Some("Reject") => &input_options[0],
+            _ => &select_requests[0].2,
+        }
+        .as_ref()
+        .unwrap();
+        assert_eq!(options.timeout, Some(5000.0));
+        let dialog_signal = options.signal.clone().unwrap();
+        assert!(!dialog_signal.is_cancelled());
+        drop(input_options);
+        drop(select_requests);
+        signal.cancel();
+        assert!(matches!(
+            result.await,
+            Some(PermissionCardChoice::Reject { .. })
+        ));
+        assert!(dialog_signal.is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn permission_card_timeout_rejects_and_signals_the_dialog_to_close() {
+    let ui = MockUi::new();
+    ui.wait_for_answer.store(true, Ordering::SeqCst);
+    let signal = CancellationToken::new();
+    let result = ui
+        .permission_card_with_options(
+            dangerous_write_request(),
+            Some(ExtensionUIDialogOptions {
+                signal: Some(signal.clone()),
+                timeout: Some(10.0),
+            }),
+        )
+        .await;
+    assert!(matches!(result, Some(PermissionCardChoice::Reject { .. })));
+    let select_requests = ui.select_requests.lock().unwrap();
+    let options = select_requests[0].2.as_ref().unwrap();
+    assert!(options.signal.as_ref().unwrap().is_cancelled());
+    assert!(!signal.is_cancelled());
+}
+
+#[tokio::test]
+async fn prompt_decorator_forwards_approval_and_question_dialogs() {
+    let ui = MockUi {
+        prompt_backend: Some(Arc::new(PromptBackend(MockUi::new()))),
+        ..MockUi::new()
+    };
+    let wrapped: &dyn ExtensionUiContext = &ui;
+    let opts = Some(ExtensionUIDialogOptions {
+        timeout: Some(1000.0),
+        ..Default::default()
+    });
+    let plan = PlanApprovalRequest {
+        strict: true,
+        default_choice: PlanApprovalChoice::KeepPlanning,
+    };
+    assert_eq!(
+        wrapped.plan_approval(plan, opts.clone()).await.unwrap(),
+        plan.default_choice
+    );
+    let question = serde_json::from_value(json!({
+        "questions": [{"question": "Proceed?", "header": "Action", "options": [{"label": "Yes"}]}]
+    }))
+    .unwrap();
+    assert_eq!(
+        wrapped.ask_user(question, opts.clone()).await.unwrap()[0].selected_indices,
+        [0]
+    );
+    let choice = Some(PermissionCardChoice::AllowAlways(
+        PermissionScopeKind::Session,
+    ));
+    assert_eq!(
+        wrapped.permission_card(dangerous_write_request()).await,
+        choice
+    );
+    assert_eq!(
+        wrapped
+            .permission_card_with_options(dangerous_write_request(), opts)
+            .await,
+        choice
+    );
+    assert!(ui.select_requests.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -560,4 +798,21 @@ fn replaced_session_context_api_is_object_safe_with_two_async_methods() {
     // LocalBoxFuture 不是 Send（实现跑在 TUI 单线程上）；这里只检查类型可命名。
     fn accepts_local(_: LocalBoxFuture<'static, ()>) {}
     accepts_local(Box::pin(async {}));
+}
+
+#[test]
+fn permission_summary_uses_js_key_order_and_number_spelling() {
+    let request = PermissionCardRequest {
+        tool_name: "custom".into(),
+        args: json!({"10": 1.0, "2": 2.0}),
+        cwd: String::new(),
+        decision_reason: String::new(),
+        always_scopes: vec![],
+        dangerous: false,
+    };
+    assert!(
+        request
+            .card_title()
+            .contains(r#"Arguments: {"2":2,"10":1}"#)
+    );
 }

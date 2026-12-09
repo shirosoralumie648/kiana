@@ -1,25 +1,36 @@
 //! 移植 `test/read-line-range-display.test.ts` 的 `formatReadLineRange` 用例与
 //! `test/tool-execution-component.test.ts` 的 fallback 头部 / duration 用例。
 
+#[cfg(feature = "tui")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "tui")]
 use std::time::Duration;
 
+#[cfg(feature = "tui")]
 use kiana_agent_core::AgentToolResult;
-use kiana_ai::types::{
-    ImageContent, ImageKind, JsonValue, TextContent, TextKind, UserContentBlock,
-};
+use kiana_ai::types::JsonValue;
+#[cfg(feature = "tui")]
+use kiana_ai::types::{ImageContent, ImageKind, TextContent, TextKind, UserContentBlock};
+#[cfg(feature = "tui")]
 use kiana_core::ansi::strip_ansi;
+#[cfg(feature = "tui")]
 use kiana_ext_api::tool_types::ToolRenderContext;
-use kiana_theme::theme::Theme;
+#[cfg(feature = "tui")]
 use kiana_tools::render_utils::{
-    RenderToolPathOptions, format_read_line_range, format_tool_call_with_args,
-    format_tool_duration, get_text_output, invalid_arg_text, link_path, normalize_display_text,
-    render_tool_path, replace_tabs, shorten_path, start_tool_timer, str, tool_timer_text,
+    RenderToolPathOptions, format_tool_call_with_args, get_text_output, invalid_arg_text,
+    link_path, render_tool_path, start_tool_timer, tool_timer_text,
 };
+use kiana_tools::render_utils::{
+    format_read_line_range, format_tool_duration, normalize_display_text, replace_tabs,
+    shorten_path, str,
+};
+#[cfg(feature = "tui")]
+use kiana_tui::theme::theme::Theme;
 use serde_json::json;
 
+#[cfg(feature = "tui")]
 fn theme() -> Arc<Theme> {
-    kiana_theme::theme::get_theme_by_name("dark").expect("bundled dark theme")
+    kiana_tui::theme::theme::get_theme_by_name("dark").expect("bundled dark theme")
 }
 
 #[test]
@@ -83,9 +94,11 @@ fn str_distinguishes_type_errors_from_nullish_values() {
 fn text_helpers_normalize_tabs_and_carriage_returns() {
     assert_eq!(replace_tabs("a\tb"), "a   b");
     assert_eq!(normalize_display_text("a\r\nb\r"), "a\nb");
+    #[cfg(feature = "tui")]
     assert_eq!(strip_ansi(&invalid_arg_text(&theme())), "[invalid arg]");
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn get_text_output_strips_ansi_and_carriage_returns() {
     let result = AgentToolResult {
@@ -104,6 +117,7 @@ fn get_text_output_strips_ansi_and_carriage_returns() {
     assert_eq!(get_text_output(None, false), "");
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn get_text_output_appends_image_fallbacks_without_image_support() {
     let result = AgentToolResult {
@@ -144,6 +158,7 @@ fn get_text_output_appends_image_fallbacks_without_image_support() {
     }
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn fallback_call_header_matches_the_ts_expectations() {
     let theme = theme();
@@ -231,8 +246,10 @@ fn fallback_call_header_matches_the_ts_expectations() {
     );
 }
 
+#[cfg(feature = "tui")]
 const RENDER_UTILS_GOLDEN: &str = include_str!("fixtures/primitives/render_utils.golden.json");
 
+#[cfg(feature = "tui")]
 #[test]
 fn fallback_headers_match_the_ts_golden_samples() {
     let theme = theme();
@@ -269,6 +286,7 @@ fn fallback_headers_match_the_ts_golden_samples() {
     }
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn link_path_encodes_urls_like_node_path_to_file_url() {
     // 黄金值来自 Node 26 `pathToFileURL(p).href`（见 TS 探针输出）。
@@ -296,7 +314,7 @@ fn link_path_encodes_urls_like_node_path_to_file_url() {
 
 #[test]
 fn shorten_path_replaces_the_home_prefix() {
-    let home = kiana_tui::terminal_image::home_dir().expect("home");
+    let home = kiana_core::home_dir().expect("home");
     let home = home.to_string_lossy().into_owned();
     let inside = format!("{home}/projects/file.txt");
     assert_eq!(shorten_path(Some(&json!(inside))), "~/projects/file.txt");
@@ -305,6 +323,7 @@ fn shorten_path_replaces_the_home_prefix() {
     assert_eq!(shorten_path(None), "");
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn render_tool_path_handles_null_empty_and_values() {
     let theme = theme();
@@ -329,6 +348,7 @@ fn render_tool_path_handles_null_empty_and_values() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn link_path_is_plain_text_without_hyperlink_capability() {
     // 测试环境通常没有 hyperlink 能力；有的话 URL 也会出现在 OSC 8 载荷里。
@@ -340,6 +360,7 @@ fn link_path_is_plain_text_without_hyperlink_capability() {
     }
 }
 
+#[cfg(feature = "tui")]
 fn render_context(state: JsonValue, started: bool, is_error: bool) -> ToolRenderContext {
     ToolRenderContext {
         args: JsonValue::Null,
@@ -359,6 +380,7 @@ fn render_context(state: JsonValue, started: bool, is_error: bool) -> ToolRender
     }
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn tool_timer_starts_on_execution_and_reports_elapsed_then_took() {
     let mut context = render_context(JsonValue::Null, true, false);
@@ -379,6 +401,7 @@ fn tool_timer_starts_on_execution_and_reports_elapsed_then_took() {
     assert_eq!(tool_timer_text(&idle, false), None);
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn tool_timer_invalidates_the_row_every_second_while_partial() {
     // TS: `state.startedAt !== undefined && isPartial && !state.interval` ->
@@ -417,6 +440,7 @@ fn tool_timer_invalidates_the_row_every_second_while_partial() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn tool_timer_clears_the_interval_on_error() {
     let (sender, receiver) = std::sync::mpsc::channel::<()>();
@@ -441,6 +465,7 @@ fn tool_timer_clears_the_interval_on_error() {
     assert!(receiver.try_recv().is_err());
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn recorded_duration_wins_over_the_renderer_clock() {
     let mut context = render_context(json!({"startedAt": 0.0}), false, false);

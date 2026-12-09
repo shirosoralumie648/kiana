@@ -7,47 +7,44 @@
 //!
 //! | TS（`components/index.ts`） | Rust |
 //! |---|---|
-//! | `ArminComponent` | [`ArminComponent`] |
 //! | `AssistantMessageComponent` | [`AssistantMessageComponent`] |
 //! | `BashExecutionComponent` | [`BashExecutionComponent`] |
-//! | `BorderedLoader` | [`BorderedLoader`]（`kiana-ui-kit`） |
+//! | `BorderedLoader` | [`BorderedLoader`]（`kiana-tui::ui_kit`） |
 //! | `BranchSummaryMessageComponent` | [`BranchSummaryMessageComponent`] |
 //! | `CompactionSummaryMessageComponent` | [`CompactionSummaryMessageComponent`] |
 //! | `CustomEditor` / `CustomEditorOptions` | [`CustomEditor`] / [`CustomEditorOptions`] |
 //! | `CustomMessageComponent` | [`CustomMessageComponent`] |
-//! | `RenderDiffOptions` / `renderDiff` | [`RenderDiffOptions`] / [`render_diff`]（`kiana-ui-kit`） |
-//! | `DynamicBorder` | [`DynamicBorder`]（`kiana-ui-kit`） |
+//! | `RenderDiffOptions` / `renderDiff` | [`RenderDiffOptions`] / [`render_diff`]（`kiana-tui::ui_kit`） |
+//! | `DynamicBorder` | [`DynamicBorder`]（`kiana-tui::ui_kit`） |
 //! | `ExtensionEditorComponent` | [`ExtensionEditorComponent`] |
 //! | `ExtensionInputComponent` | [`ExtensionInputComponent`] |
 //! | `ExtensionSelectorComponent` | [`ExtensionSelectorComponent`] |
 //! | `FirstTimeSetupComponent` / `FirstTimeSetupOptions` / `FirstTimeSetupResult` | 同名 |
 //! | `FooterComponent` | [`FooterComponent`] |
-//! | `keyHint` / `keyText` / `rawKeyHint` | [`key_hint`] / [`key_text`] / [`raw_key_hint`]（`kiana-ui-kit`） |
+//! | `keyHint` / `keyText` / `rawKeyHint` | [`key_hint`] / [`key_text`] / [`raw_key_hint`]（`kiana-tui::ui_kit`） |
 //! | `LoginDialogComponent` | [`LoginDialogComponent`] |
 //! | `ModelSelectorComponent` | [`ModelSelectorComponent`] |
 //! | `OAuthSelectorComponent` | [`OAuthSelectorComponent`] |
 //! | `ModelsCallbacks` / `ModelsConfig` / `ScopedModelsSelectorComponent` | 同名 |
 //! | `SessionSelectorComponent` | [`SessionSelectorComponent`] |
-//! | `SettingsCallbacks` / `SettingsConfig` / `SettingsSelectorComponent` | 同名 |
 //! | `ShowImagesSelectorComponent` | [`ShowImagesSelectorComponent`] |
 //! | `SkillInvocationMessageComponent` | [`SkillInvocationMessageComponent`] |
 //! | `ThemeSelectorComponent` | [`ThemeSelectorComponent`] |
 //! | `ThinkingSelectorComponent` | [`ThinkingSelectorComponent`] |
 //! | `ToolExecutionComponent` / `ToolExecutionOptions` | 同名 |
-//! | `TreeSelectorComponent` | [`TreeSelectorComponent`] |
 //! | `TrustSelectorComponent` | [`TrustSelectorComponent`] |
 //! | `UserMessageComponent` | [`UserMessageComponent`] |
 //! | `UserMessageSelectorComponent` | [`UserMessageSelectorComponent`] |
-//! | `VisualTruncateResult` / `truncateToVisualLines` | [`VisualTruncateResult`] / [`truncate_to_visual_lines`]（`kiana-ui-kit`） |
+//! | `VisualTruncateResult` / `truncateToVisualLines` | [`VisualTruncateResult`] / [`truncate_to_visual_lines`]（`kiana-tui::ui_kit`） |
 //!
 //! TS 里**不在** barrel 中、但被 `interactive-mode.ts` 按路径直接 import 的公开件也在这里
 //! 一并再导出（§2.1 明确要求它们“必须实现且可被同 crate 访问”；Rust 集成测试在 crate 外，
 //! 因此以 `pub` 暴露，属**增量公开面**，不改变 TS barrel 的语义）：
 //! `CustomEntryComponent`、`EarendilAnnouncementComponent`、`createMermaidMarkdownTransformer`、
+//! `CustomEntryComponent`、`createMermaidMarkdownTransformer`、
 //! `kianaLogoLines`/`kianaWordmark`/`supportsKianaLogo`、`CountdownTimer`、`createLoginMenuSelector`、
 //! `SelectSubmenu`/`SteppedSubmenu`、`session-selector-search` 的查询函数、`createMarkdownTransform`、
 //! `ThemedText`、`StatusIndicator` 层级/`IdleStatus`、`VisualLinePreview`、
-//! `playKianaLogo3d`/`playArmin3d`/`playEasterEgg3d`、`isArminPixel`/`ARMIN_WIDTH`/`ARMIN_HEIGHT`、
 //! `formatAuthSelectorProviderType`/`Status`、`formatTokens`/`formatCwdForFooter`、
 //! `parseSearchQuery`/`matchSession`/`filterAndSortSessions`/`hasSessionName`。
 //!
@@ -62,27 +59,25 @@
 //!
 //! 上表的 TS↔Rust 对应关系也要随再导出一起维护，避免文档与代码漂移。
 
-// --- kiana-ui-kit 的 9 个共用渲染小件（TS 文件在本目录，实现在 kiana-ui-kit） ---
-pub use kiana_ui_kit::bordered_loader::BorderedLoader;
-pub use kiana_ui_kit::countdown_timer::CountdownTimer;
-pub use kiana_ui_kit::diff::{RenderDiffOptions, render_diff};
-pub use kiana_ui_kit::dynamic_border::DynamicBorder;
-pub use kiana_ui_kit::keybinding_hints::{key_hint, key_text, raw_key_hint};
-pub use kiana_ui_kit::kiana_logo::{kiana_logo_lines, kiana_wordmark, supports_kiana_logo};
-pub use kiana_ui_kit::themed_text::ThemedText;
-pub use kiana_ui_kit::visual_truncate::{
+// --- kiana-tui::ui_kit 的 9 个共用渲染小件（TS 文件在本目录，实现在 kiana-tui::ui_kit） ---
+pub use kiana_tui::ui_kit::bordered_loader::BorderedLoader;
+pub use kiana_tui::ui_kit::countdown_timer::CountdownTimer;
+pub use kiana_tui::ui_kit::diff::{RenderDiffOptions, render_diff};
+pub use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+pub use kiana_tui::ui_kit::keybinding_hints::{key_hint, key_text, raw_key_hint};
+pub use kiana_tui::ui_kit::kiana_logo::{kiana_logo_lines, kiana_wordmark, supports_kiana_logo};
+pub use kiana_tui::ui_kit::themed_text::ThemedText;
+pub use kiana_tui::ui_kit::visual_truncate::{
     VisualLinePreview, VisualTruncateResult, truncate_to_visual_lines,
 };
 
 // --- 消息组件 ---
-pub use crate::components::armin::ArminComponent;
 pub use crate::components::assistant_message::AssistantMessageComponent;
 pub use crate::components::bash_execution::BashExecutionComponent;
 pub use crate::components::branch_summary_message::BranchSummaryMessageComponent;
 pub use crate::components::compaction_summary_message::CompactionSummaryMessageComponent;
 pub use crate::components::custom_entry::CustomEntryComponent;
 pub use crate::components::custom_message::CustomMessageComponent;
-pub use crate::components::earendil_announcement::EarendilAnnouncementComponent;
 pub use crate::components::skill_invocation_message::SkillInvocationMessageComponent;
 pub use crate::components::user_message::UserMessageComponent;
 
@@ -105,15 +100,11 @@ pub use crate::components::scoped_models_selector::{
     ModelsCallbacks, ModelsConfig, ScopedModelsSelectorComponent,
 };
 pub use crate::components::session_selector::SessionSelectorComponent;
-pub use crate::components::settings_selector::{
-    SettingsCallbacks, SettingsConfig, SettingsSelectorComponent,
-};
 pub use crate::components::settings_submenu::{SelectSubmenu, SteppedSubmenu};
 pub use crate::components::show_images_selector::ShowImagesSelectorComponent;
 pub use crate::components::theme_selector::ThemeSelectorComponent;
 pub use crate::components::thinking_selector::ThinkingSelectorComponent;
 pub use crate::components::tool_execution::{ToolExecutionComponent, ToolExecutionOptions};
-pub use crate::components::tree_selector::TreeSelectorComponent;
 pub use crate::components::trust_selector::TrustSelectorComponent;
 pub use crate::components::user_message_selector::UserMessageSelectorComponent;
 
@@ -124,12 +115,6 @@ pub use crate::components::mermaid::create_mermaid_markdown_transformer;
 pub use crate::components::status_indicator::{
     BaseStatusIndicator, BranchSummaryStatusIndicator, CompactionStatusIndicator, IdleStatus,
     RetryStatusIndicator, StatusIndicator, WorkingStatusIndicator,
-};
-
-// --- 3D 彩蛋（`easter-egg-3d.ts` + `easter-egg-3d.lazy.ts`）---
-pub use crate::components::armin::{ARMIN_HEIGHT, ARMIN_WIDTH, is_armin_pixel};
-pub use crate::components::easter_egg_3d::{
-    EasterEgg3d, EasterEgg3dAnimation, play_armin_3d, play_easter_egg_3d, play_kiana_logo_3d,
 };
 
 // --- 会话搜索（`session-selector-search.ts`）---

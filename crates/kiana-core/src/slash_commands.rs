@@ -1,5 +1,4 @@
-//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（51 项，顺序即 UI 顺序）与
-//! `SlashCommandInfo` / `SlashCommandSource` / `BuiltinSlashCommand`。
+//! Kiana 斜杠命令注册表。内置命令、会话面板与交互命令共享同一份分派元数据。
 //!
 //! `SlashCommandInfo.sourceInfo` 是 [`crate::source_info::SourceInfo`]，`quit` 的描述含
 //! `APP_NAME`（[`crate::config`]）。`kiana-ext-api`（L7）的 `extensions/types.ts` 与
@@ -7,10 +6,9 @@
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 //!
-//! ## 逐字性
+//! ## 展示字段与分派
 //!
-//! 表里 51 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
-//! 其中 24 项来自 TS 表，`config`、`doctor`、`diff`、`plan`、`memory`、`fast`、`rewind`、`undo`、`stats`、`release-notes` 和下文的六个集成命令是 Kiana 原生命令。
+//! `BUILTIN_SLASH_COMMANDS` 的 50 项固定了 UI 顺序和 `name` / `description` / `argumentHint`。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -25,10 +23,10 @@
 //! - 本表**只有**内置命令。扩展注册的命令（`/llama`、`/mcp` 等）不在这里：
 //!   `kiana-interactive` 的基座自动补全以本表为起点，并用本表的 `name` 集合在
 //!   `get_built_in_command_conflict_diagnostics` 中检测扩展命令与内置命令重名。
-//! - [`SlashCommandInfo`] 是扩展 API `getCommands()` 的返回元素；`kiana-rpc-print` 把它
+//! - [`SlashCommandInfo`] 是扩展 API `getCommands()` 的返回元素；`kiana-server` 把它
 //!   再导出为 `RpcSlashCommand`，camelCase 字段名是跨进程契约。`description` 为 `None`
 //!   时整个键被省略（`skip_serializing_if`）。
-//! - 改 51 项表中任何 `name` / `description` / `argument_hint` 都会让
+//! - 改表中任何 `name` / `description` / `argument_hint` 都会让
 //!   `crates/kiana-core/tests/slash_commands.rs` 与 fixture 的逐项对比失败。
 
 use std::sync::LazyLock;
@@ -161,17 +159,19 @@ const fn builtin(
 }
 
 const fn panel(name: &'static str) -> CommandRegistration {
+    panel_with_policy(name, Text)
+}
+
+const fn panel_with_policy(name: &'static str, policy: HeadlessPolicy) -> CommandRegistration {
     CommandRegistration {
-        metadata: CommandMetadata::new(name, &[], Text, true),
+        metadata: CommandMetadata::new(name, &[], policy, true),
         presentation: None,
     }
 }
 
-// WP15 originally budgeted 25 + 13 = 38 builtins. Stage A/B/C-2 added
-// config, doctor, diff, plan, memory, fast, rewind, undo, stats, release-notes,
-// and six WP20 commands including review before this pass brought the total to 51.
-// The builtin order is also the UI order. Panel descriptions live with their
-// existing handlers in kiana-session. Extensions register /mcp independently.
+// The registry has 62 entries: 50 built-ins with presentation, 11 panels, and
+// the interactive /queue command. Panel descriptions live in kiana-session.
+// Extensions such as /mcp register independently.
 const COMMANDS: &[CommandRegistration] = &[
     builtin("settings", "Open settings menu", None, Prompt),
     builtin(
@@ -262,7 +262,7 @@ const COMMANDS: &[CommandRegistration] = &[
     builtin(
         "release-notes",
         "Show release notes",
-        Some("[version|all] [--json]"),
+        Some("[latest|all|<version>|--since <ver>|<from>..<to>] [--json]"),
         Prompt,
     ),
     builtin(
@@ -298,7 +298,12 @@ const COMMANDS: &[CommandRegistration] = &[
         Some("[--scope ...] [--effort ...] [--fix] [--gate]"),
         Prompt,
     ),
-    builtin("changelog", "Show changelog entries", None, Prompt),
+    builtin(
+        "changelog",
+        "Show full local CHANGELOG.md entries",
+        None,
+        Prompt,
+    ),
     builtin("hotkeys", "Show all keyboard shortcuts", None, Prompt),
     builtin(
         "plan",
@@ -344,6 +349,7 @@ const COMMANDS: &[CommandRegistration] = &[
         Some("[status|list|show|edit|rebuild|audit]"),
         Prompt,
     ),
+    builtin("dream", "Consolidate persistent memory", None, Unsupported),
     builtin(
         "fast",
         "Toggle or inspect fast mode",
@@ -416,6 +422,9 @@ const COMMANDS: &[CommandRegistration] = &[
     panel("sandbox"),
     panel("tasks"),
     panel("work"),
+    panel_with_policy("fleet", Unsupported),
+    panel_with_policy("workflow", Unsupported),
+    panel_with_policy("charter", Unsupported),
     panel("restore"),
     panel("todos"),
     panel("agents"),
@@ -538,7 +547,7 @@ mod tests {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 49);
+        assert_eq!(names.len(), 50);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -583,6 +592,7 @@ mod tests {
                 "new",
                 "compact",
                 "memory",
+                "dream",
                 "fast",
                 "resume",
                 "reload",
@@ -621,7 +631,10 @@ mod tests {
                         "[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]"
                     )
                 ),
-                ("release-notes", Some("[version|all] [--json]")),
+                (
+                    "release-notes",
+                    Some("[latest|all|<version>|--since <ver>|<from>..<to>] [--json]"),
+                ),
                 (
                     "ide",
                     Some("status [--json] | connect | disconnect | reconnect")

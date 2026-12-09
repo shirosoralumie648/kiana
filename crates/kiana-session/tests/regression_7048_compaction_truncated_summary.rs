@@ -86,7 +86,9 @@ async fn does_not_persist_a_length_limited_summary() {
         ))]);
         let error = harness.session.compact(None).await.unwrap_err();
         assert!(
-            error.to_string().contains("generation hit the token cap"),
+            error
+                .to_string()
+                .contains("The summary was too long for the model to finish."),
             "unexpected error: {error}"
         );
         let compactions = harness

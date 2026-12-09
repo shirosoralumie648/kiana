@@ -20,7 +20,6 @@ use kiana_coding_agent::{
     // cli/args.ts
     Args,
     // modes/interactive/components/index.ts
-    ArminComponent,
     AssistantMessageComponent,
     BorderedLoader,
     CONFIG_DIR_NAME,

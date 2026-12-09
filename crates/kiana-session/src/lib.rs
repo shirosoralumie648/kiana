@@ -12,9 +12,9 @@
 //!
 //! # 在系统中的位置
 //!
-//! 分层位于 L11（`docs/ARCHITECTURE_OVERVIEW.md` §2）：上游是 kiana-builtin-extensions /
+//! 分层位于 L11（`docs/ARCHITECTURE_OVERVIEW.md` §2）：上游是 kiana-extensions::builtins /
 //! kiana-resources（L10）及更底层的零件 crate；下游消费者是 kiana-interactive 与
-//! kiana-rpc-print（两种前端，L12）和 kiana-coding-agent（CLI 启动编排，L13）。
+//! kiana-server（两种前端，L12）和 kiana-coding-agent（CLI 启动编排，L13）。
 //! 注意与 kiana-session-core 的分工：本 crate 是业务门面，落盘格式由
 //! kiana-session-core 负责（`docs/ARCHITECTURE_OVERVIEW.md` §4.3）。
 //!
@@ -63,30 +63,38 @@ pub mod agent_session_services;
 pub mod approval_broker;
 pub mod background;
 pub mod checkpoint;
+pub mod cockpit_projection;
 pub mod command_registry;
 pub mod context_command;
 pub mod context_shadow;
 pub mod continuity;
 pub(crate) mod durable_store;
 pub mod execution;
+#[cfg(feature = "tui")]
+pub mod export_adapter;
+pub mod fleet;
 pub mod index;
 pub mod integrations;
 pub mod logging_bridge;
 pub mod memory_admin;
 pub mod memory_config;
+pub use agent_session::memory_dream;
 pub mod memory_wiring;
 pub mod panel_commands;
 mod permission_audit;
+mod process_identity;
 pub mod readonly_commands;
+pub mod receipt;
+pub mod role_charter;
 pub mod sdk;
 pub mod subagent;
+pub mod verification;
 pub mod work_context;
 pub mod work_d0;
-pub mod work_d1;
-pub mod work_d2;
-pub mod work_d3;
-pub mod work_d4;
+pub mod work_engine;
 pub mod work_ops;
+pub mod work_pm_v2;
+pub mod workflow;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;

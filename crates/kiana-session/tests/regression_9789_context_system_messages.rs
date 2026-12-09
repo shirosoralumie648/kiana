@@ -35,7 +35,7 @@ fn compact_via_hook(kiana: Arc<dyn kiana_ext_api::types::ExtensionApi>) {
                 Ok(Some(ExtensionEventResult::SessionBeforeCompact(
                     SessionBeforeCompactResult {
                         cancel: None,
-                        compaction: Some(kiana_compaction::compaction::CompactionResult {
+                        compaction: Some(kiana_session_core::compaction::CompactionResult {
                             summary: "extension summary".to_string(),
                             first_kept_entry_id: before.preparation.first_kept_entry_id.clone(),
                             tokens_before: before.preparation.tokens_before,

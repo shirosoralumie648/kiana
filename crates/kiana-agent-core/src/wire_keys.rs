@@ -6,7 +6,7 @@
 //! TS 运行时顺序。
 //!
 //! 调用方：
-//! - `kiana-rpc-print::json_event`（print/json/rpc 的 stdout 记录：`to_wire_value` /
+//! - `kiana-server::json_event`（print/json/rpc 的 stdout 记录：`to_wire_value` /
 //!   `serialize_wire_line` / `serialize_event_line`）；
 //! - `kiana-session-core::session_manager`（新追加会话条目的 `JSON.stringify(entry)`；
 //!   从文件加载的条目带原始对象，走逐字回放，不经过本模块）。
@@ -154,7 +154,7 @@ const MODEL_FROM_JSON_ORDER: &[&str] = &[
 ///
 /// 返回：[`serde_json::Error`] 只来自底层序列化失败。本函数不做键序调整；
 /// 调用方必须把返回值交给 [`reorder_wire_keys`]（wire 层见
-/// `kiana-rpc-print::json_event::to_wire_value`）；若将来某条路径真的产生包装对象，
+/// `kiana-server::json_event::to_wire_value`）；若将来某条路径真的产生包装对象，
 /// 未经 reorder 会原样漏进输出。
 pub fn to_wire_value<T: serde::Serialize>(value: &T) -> Result<Value, serde_json::Error> {
     use serde::ser::{Error, Serialize as _};
@@ -347,7 +347,7 @@ pub fn to_wire_value<T: serde::Serialize>(value: &T) -> Result<Value, serde_json
 /// 的 tool 变更搬移（标记参数的传递见 `reorder_wire_keys_inner`）。
 ///
 /// 无返回值、无错误：不认识的形状原样保留。需要“序列化 + 重排”一步到位时用
-/// `kiana-rpc-print::json_event::to_wire_value`。
+/// `kiana-server::json_event::to_wire_value`。
 pub fn reorder_wire_keys(value: &mut Value) {
     reorder_wire_keys_inner(value, false);
 }
@@ -541,12 +541,12 @@ fn reorder_tool_result_object(map: &mut Map<String, Value>) {
 /// `cacheWrite1h`、`reasoning`（都在 `cost` 之后）；其余 API 直接返回。多数内置 provider
 /// 的 TS usage 字面量与 Rust 结构体声明序一致，早退不影响结果；但 `kiana-messages` 的
 /// usage 是从服务端 JSON 解析的（`kiana-ai/src/api/kiana_messages.rs`），键序由服务端
-/// 给出，属于已知无法还原的情况（见 `kiana-rpc-print` 的 `json_event` 模块文档）。
+/// 给出，属于已知无法还原的情况（见 `kiana-server` 的 `json_event` 模块文档）。
 /// 只有 `input`/`output`/`cacheRead`/`cacheWrite`/`totalTokens`/`cost` 六个基础键
 /// 齐备时才重排，稀疏或扩展构造的 usage 保持原样。
 ///
 /// 由 `reorder_assistant_object` 在消息内部调用；`message_update` 的顶层 `usage` 不在消息
-/// 对象里，由 `kiana-rpc-print::json_event` 的 `message_usage` 单独调用本函数。
+/// 对象里，由 `kiana-server::json_event` 的 `message_usage` 单独调用本函数。
 pub fn reorder_usage_object(map: &mut Map<String, Value>, api: &str) {
     if api != "anthropic-messages" && api != "bedrock-converse-stream" {
         return;
@@ -752,7 +752,7 @@ fn reorder_object(map: &mut Map<String, Value>) {
         Some("system") => {
             // 守卫 = TS withToolChanges 产物的最小签名：有 tool 变更，且 content 与
             // timestamp 都在；否则保持原序。缺 timestamp 的情形由测试锁定
-            // （`kiana-rpc-print/tests/json_event_parity.rs`）；缺 content（timestamp
+            // （`kiana-server/tests/json_event_parity.rs`）；缺 content（timestamp
             // 存在）的分支目前没有测试覆盖。
             let has_tool_changes =
                 map.contains_key("toolsAdded") || map.contains_key("toolsRemoved");

@@ -1,31 +1,4 @@
-//! `frame.rs`：长度前缀帧，`u32 length | u8 type | u32 id | u32 jsonLength | json | payload`（docs/protocol.md）。
-//!
-//! TS 源：packages/env/daemon/src/frame.rs（原 daemon 本身就是 Rust；逐字移植，签名不变）。
-//! 线协议的权威文本见 `crates/kiana-env/docs/protocol.md`。
-//! Length-prefixed frames: `u32 length | u8 type | u32 id | u32 jsonLength | json | payload` (docs/protocol.md).
-//!
-//! # 为什么需要这个文件
-//! 守护进程与客户端之间的 stdin/stdout 是连续的字节流，没有消息边界。所有通信都切成“长度前缀 +
-//! 小 JSON 头 + 原始 payload”的帧：JSON 放控制字段与小型结果，文件内容和命令输出直接作为原始字节
-//! 传输，既不膨胀（无需 base64），也不会被 JSON 转义规则改变内容。
-//!
-//! # 帧布局
-//! ```text
-//! u32 length | u8 type | u32 id | u32 jsonLength | json (jsonLength 字节) | payload
-//! ```
-//! 所有整数都是大端序（网络字节序）。`length` 是它自身之后所有字节的数量，即
-//! `9 + jsonLength + payload.len()`；`type` 的取值与方向见本文件的常量和 docs/protocol.md。
-//!
-//! # 读端的结束与容错
-//! - 长度前缀尚未读满就遇到 EOF（0..=3 字节）：视为干净结束，返回 `None`；
-//!   长度前缀完整但 body 不足则是 `UnexpectedEof` 错误，连接断开。
-//! - JSON 解析失败不终结连接：帧以 `Value::Null` 交给上层，由请求分发处回复 `EINVAL` “invalid JSON”；
-//!   `jsonLength == 0` 是合法的空对象 `{}`。
-//!
-//! # 写端约束
-//! - 帧体（`length` 所计数的部分，不含 4 字节前缀）超过 `MAX_FRAME` 时返回错误，绝不截断发送；
-//! - 每帧写完都 `flush`：写线程外层是 1 MiB 的 `BufWriter`（见 main.rs），不 flush 会让小帧滞留在缓冲区；
-//! - `MAX_PAYLOAD` 是提供给调用方（`pread`、`listFiles`）的预留量，本文件不单独校验它。
+//! Length-prefixed frames and byte accounting (docs/protocol.md).
 
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -45,13 +18,8 @@ pub const CANCEL: u8 = 5;
 pub const PING: u8 = 6;
 
 /// Largest frame either side accepts.
-///
-/// 即 `length` 字段允许的最大值（16 MiB），也是收发两端共同的硬上限。
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
-/// Largest payload a response carries, leaving room for its JSON.
-///
-/// 等于 `MAX_FRAME - 64 KiB`：给 9 字节帧头与结果 JSON 共预留 64 KiB，
-/// 使“上限大小的 payload + 适量 JSON”仍能装进一帧。
+/// Largest payload a response carries, leaving room for its JSON and headers.
 pub const MAX_PAYLOAD: usize = MAX_FRAME - 64 * 1024;
 
 /// 一帧的完整内容：类型、请求 id、JSON 头与原始 payload。
@@ -91,25 +59,16 @@ impl Frame {
     }
 }
 
-/// 本文件主动构造的帧格式错误使用 `InvalidData`：`length`/`jsonLength` 越界、JSON 无法序列化、
-/// 帧过大。`read_exact` 的 `UnexpectedEof` 与底层 `Read`/`Write` 的其它 I/O 错误不经过这里，原样传播。
-///
-/// 读端错误会沿 `read_frame` 的 `?` 传播到 `serve_frames`，最终结束连接；
-/// 写端错误由 `Output::run` 视为发送失败，关闭输出并停止写线程。
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Read one frame; `None` at a clean end of input.
-///
-/// 只有在长度前缀还没读满（0..=3 字节后 EOF）时才返回 `Ok(None)`，守护进程把它当作客户端正常断开。
-/// `Err` 有三种来源：本文件构造的帧格式错误（`length` 不在 `9..=MAX_FRAME`、`jsonLength` 超出本帧，
-/// 返回 `InvalidData`）、body 提前结束（`read_exact` 的 `UnexpectedEof`），以及底层 `Read` 自身的
-/// I/O 错误（原样传播）。
-///
-/// JSON 内容不合法不算帧错误：它变成 `Value::Null` 交给上层，以便仍能按 `id` 回复错误帧。
-/// body 按 `length` 一次性分配，而 `length` 已先被限制在 16 MiB，因此每个坏帧最多造成一次
-/// 16 MiB 分配（读取结束后即释放）。
+fn encode_json(json: &Value) -> io::Result<Vec<u8>> {
+    Ok(kiana_json::js_object::stringify(json).into_bytes())
+}
+
+/// Read one frame. EOF before a complete length prefix returns `None`.
+/// Invalid JSON leaves the frame intact and is reported as a null value.
 pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Frame>> {
     let mut length = [0u8; 4];
     match input.read_exact(&mut length) {
@@ -126,7 +85,7 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Frame>> {
     let kind = body[0];
     let id = u32::from_be_bytes([body[1], body[2], body[3], body[4]]);
     let json_length = u32::from_be_bytes([body[5], body[6], body[7], body[8]]) as usize;
-    if 9 + json_length > length {
+    if json_length > length - 9 {
         return Err(invalid("JSON length out of range"));
     }
     // Unparseable JSON leaves the framing intact: the frame arrives with `Value::Null` and gets an error reply.
@@ -144,26 +103,67 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Frame>> {
     }))
 }
 
-/// 写出一帧并 flush：4 字节长度前缀 + type/id/jsonLength 头 + JSON + payload。
-///
-/// 错误：JSON 序列化失败（正常 `Value` 不会发生）或帧体长度（`9 + JSON + payload`）超过 `MAX_FRAME`
-/// 时返回 `InvalidData`，底层写入错误原样返回。写入中途失败时已发出的字节无法回滚，连接应视为不可用
-/// （`Output::run` 收到错误后会关闭输出并停止写线程）。
-pub fn write_frame(output: &mut impl Write, frame: &Frame) -> io::Result<()> {
-    let json = serde_json::to_vec(&frame.json).map_err(|_| invalid("unserializable JSON"))?;
-    let length = 9 + json.len() + frame.payload.len();
-    if length > MAX_FRAME {
-        return Err(invalid("frame too large"));
+/// Validated independently of the output stream, so format errors never cause a partial write.
+pub struct EncodedFrame {
+    pub kind: u8,
+    pub id: u32,
+    json: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl EncodedFrame {
+    pub fn encode(frame: &mut Frame) -> io::Result<Self> {
+        if frame.payload.len() > MAX_FRAME - 9 {
+            return Err(invalid("frame too large"));
+        }
+        let encoded = Self {
+            kind: frame.kind,
+            id: frame.id,
+            json: encode_json(&frame.json)?,
+            payload: std::mem::take(&mut frame.payload),
+        };
+        encoded.validate()?;
+        Ok(encoded)
     }
-    let mut header = Vec::with_capacity(13);
-    header.extend_from_slice(&(length as u32).to_be_bytes());
-    header.push(frame.kind);
-    header.extend_from_slice(&frame.id.to_be_bytes());
-    header.extend_from_slice(&(json.len() as u32).to_be_bytes());
-    output.write_all(&header)?;
-    output.write_all(&json)?;
-    output.write_all(&frame.payload)?;
-    output.flush()
+
+    pub fn wire_len(&self) -> usize {
+        13usize
+            .saturating_add(self.json.len())
+            .saturating_add(self.payload.len())
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    pub fn replace_json(&mut self, json: &Value) -> io::Result<()> {
+        let json = encode_json(json)?;
+        if self.wire_len() - self.json.len() + json.len() > 4 + MAX_FRAME {
+            return Err(invalid("frame too large"));
+        }
+        self.json = json;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if self.wire_len() > 4 + MAX_FRAME {
+            return Err(invalid("frame too large"));
+        }
+        Ok(())
+    }
+
+    /// I/O errors are fatal once any bytes may have reached the stream.
+    pub fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        let mut header = [0; 13];
+        header[..4].copy_from_slice(&((self.wire_len() - 4) as u32).to_be_bytes());
+        header[4] = self.kind;
+        header[5..9].copy_from_slice(&self.id.to_be_bytes());
+        header[9..].copy_from_slice(&(self.json.len() as u32).to_be_bytes());
+        output.write_all(&header)?;
+        output.write_all(&self.json)?;
+        output.write_all(&self.payload)?;
+        output.flush()
+    }
 }
 
 #[cfg(test)]
@@ -171,12 +171,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn write_frame(output: &mut impl Write, mut frame: Frame) -> io::Result<()> {
+        EncodedFrame::encode(&mut frame)?.write(output)
+    }
+
     #[test]
     fn round_trips_json_and_payload() {
         let mut buffer = Vec::new();
         write_frame(
             &mut buffer,
-            &Frame::with_payload(RESULT, 7, json!({ "a": 1 }), vec![0, 255, 10]),
+            Frame::with_payload(RESULT, 7, json!({ "a": 1 }), vec![0, 255, 10]),
         )
         .unwrap();
         let frame = read_frame(&mut buffer.as_slice()).unwrap().unwrap();
@@ -207,7 +211,6 @@ mod tests {
 
     #[test]
     fn out_of_range_lengths_are_errors() {
-        // Below the 9-byte header, and above MAX_FRAME.
         for length in [0u32, 8, MAX_FRAME as u32 + 1] {
             let error = match read_frame(&mut &length.to_be_bytes()[..]) {
                 Err(error) => error,
@@ -220,7 +223,6 @@ mod tests {
 
     #[test]
     fn a_short_body_is_an_error_not_an_end() {
-        // The length header promises more bytes than arrive: EOF after the header is an error.
         let mut bytes = 20u32.to_be_bytes().to_vec();
         bytes.extend_from_slice(&[RESULT, 0, 0, 0, 1, 0, 0, 0, 0]);
         let error = match read_frame(&mut &bytes[..]) {
@@ -232,7 +234,6 @@ mod tests {
 
     #[test]
     fn a_json_length_past_the_frame_is_an_error() {
-        // A 9-byte body whose JSON length says 5 bytes, leaving no room for them.
         let error = match read_frame(&mut &raw(REQUEST, 1, 5, &[1, 0, 0, 0, 1, 5, 0, 0, 0])[..]) {
             Err(error) => error,
             Ok(_) => panic!("a JSON length past the frame must be refused"),
@@ -242,7 +243,6 @@ mod tests {
 
     #[test]
     fn unparseable_json_becomes_null_and_zero_length_is_an_empty_object() {
-        // Framing stays intact; the handler turns Null into EINVAL "invalid JSON".
         let mut bytes = raw(REQUEST, 1, 2, b"{x{x");
         bytes[0..4].copy_from_slice(&11u32.to_be_bytes());
         let frame = read_frame(&mut &bytes[..]).unwrap().unwrap();
@@ -259,16 +259,15 @@ mod tests {
     fn a_frame_too_large_to_write_is_refused_but_the_limit_is_inclusive() {
         let error = write_frame(
             &mut Vec::new(),
-            &Frame::with_payload(RESULT, 1, json!({}), vec![0u8; MAX_FRAME]),
+            Frame::with_payload(RESULT, 1, json!({}), vec![0u8; MAX_FRAME]),
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "frame too large");
-        // A payload that fills the frame exactly is written.
         let payload = vec![0u8; MAX_FRAME - 9 - 2];
         let mut bytes = Vec::new();
         write_frame(
             &mut bytes,
-            &Frame::with_payload(RESULT, 1, json!({}), payload.clone()),
+            Frame::with_payload(RESULT, 1, json!({}), payload.clone()),
         )
         .unwrap();
         assert_eq!(bytes.len(), 4 + MAX_FRAME);
@@ -290,7 +289,7 @@ mod tests {
             }
         }
         let mut sink = Flushing(Vec::new(), false);
-        write_frame(&mut sink, &Frame::new(PING, 0x01020304, json!({}))).unwrap();
+        write_frame(&mut sink, Frame::new(PING, 0x01020304, json!({}))).unwrap();
         assert!(sink.1, "write_frame flushes");
         let bytes = sink.0;
         assert_eq!(

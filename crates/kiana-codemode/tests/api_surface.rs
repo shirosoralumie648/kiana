@@ -17,7 +17,9 @@ fn assert_type<T: ?Sized>() {
 fn main_entry_exports_the_frozen_surface() {
     // --- 值：declarations ---
     assert_eq!(kiana_codemode::DEFAULT_INPUT_SCHEMA_MAX_CHARS, 16_000);
+    assert!(kiana_codemode::BUILTIN_GLOBALS_DECLARATIONS.contains("declare const ALL_TOOLS:"));
     let _ = kiana_codemode::render_declarations;
+    let _ = kiana_codemode::render_declarations_with_builtins;
     let _ = kiana_codemode::render_tool_output_type;
     let _ = kiana_codemode::render_tool_sample;
     let _ = kiana_codemode::render_tool_signature;
@@ -133,18 +135,15 @@ fn portable_entry_exports_the_frozen_surface() {
     assert_type::<portable::CodemodeWasmModule>();
 }
 
-/// spec §2.2.5：`loadQuickJSWasm(path?)` 的加载失败沿用 Node 的逐字文本；当前稳定契约，
-/// 改动需同步本测试。
 #[tokio::test]
-async fn load_quickjs_wasm_reports_the_node_error_text() {
-    // 含 NUL 的路径：Node 的 `fs` 在读文件之前就拒绝（`ERR_INVALID_ARG_VALUE`）。
+async fn load_quickjs_wasm_explains_invalid_rust_paths() {
     let error = kiana_codemode::load_quickjs_wasm(Some(std::path::Path::new("bad\0path")))
         .await
         .expect_err("a path with a NUL byte must fail");
     assert!(
-        error.to_string().starts_with(
-            "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received "
-        ),
+        error
+            .to_string()
+            .starts_with("QuickJS Wasm path contains a NUL byte."),
         "{error}"
     );
 }

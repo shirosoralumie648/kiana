@@ -5,20 +5,21 @@
 //! length-delimited 编码既能保持依赖面小，也能逐字节测试。
 //!
 //! 字段号来自 opentelemetry-proto v1（见各函数注释）。这里只编码 Kiana 实际产生的字段，
-//! 未用的字段（links / exemplars / flags / schema_url）不写——protobuf 允许缺省字段。
+//! 未用的字段（例如 exemplars / schema_url）不写，protobuf 允许缺省字段。
 //!
 //! gRPC 传输的请求体是 5 字节前缀（压缩标志 0 + 大端 u32 长度）+ 消息字节，见
 //! [`grpc_frame`]。
 
 use super::types::{
     AnyValue, Event, ExportLogsServiceRequest, ExportMetricsServiceRequest,
-    ExportTraceServiceRequest, HistogramDataPoint, KeyValue, LogRecord, Metric, NumberDataPoint,
-    Resource, ResourceMetrics, ResourceSpans, ScopeSpans, Span, Status,
+    ExportTraceServiceRequest, HistogramDataPoint, KeyValue, Link, LogRecord, Metric,
+    NumberDataPoint, Resource, ResourceMetrics, ResourceSpans, ScopeSpans, Span, Status,
 };
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_FIXED64: u8 = 1;
 const WIRE_LENGTH_DELIMITED: u8 = 2;
+const WIRE_FIXED32: u8 = 5;
 
 fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -64,20 +65,29 @@ fn write_double_field(out: &mut Vec<u8>, field: u32, value: f64) {
     write_fixed64_field(out, field, value.to_bits());
 }
 
-fn write_packed_doubles(out: &mut Vec<u8>, field: u32, values: &[f64]) {
-    let mut payload = Vec::with_capacity(values.len() * 8);
-    for value in values {
-        payload.extend_from_slice(&value.to_bits().to_le_bytes());
-    }
-    write_bytes_field(out, field, &payload);
+fn write_fixed32_field(out: &mut Vec<u8>, field: u32, value: u32) {
+    write_tag(out, field, WIRE_FIXED32);
+    out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_packed_varints(out: &mut Vec<u8>, field: u32, values: &[u64]) {
-    let mut payload = Vec::new();
-    for value in values {
-        write_varint(&mut payload, *value);
+fn write_packed_fixed64s(
+    out: &mut Vec<u8>,
+    field: u32,
+    values: impl ExactSizeIterator<Item = u64>,
+) {
+    let len = values.len();
+    if len == 0 {
+        return;
     }
-    write_bytes_field(out, field, &payload);
+    write_tag(out, field, WIRE_LENGTH_DELIMITED);
+    write_varint(out, len as u64 * 8);
+    for value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn write_packed_doubles(out: &mut Vec<u8>, field: u32, values: &[f64]) {
+    write_packed_fixed64s(out, field, values.iter().copied().map(f64::to_bits));
 }
 
 fn parse_hex(text: &str) -> Vec<u8> {
@@ -171,6 +181,22 @@ fn encode_status(status: &Status) -> Vec<u8> {
     out
 }
 
+fn encode_link(link: &Link) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_bytes_field(&mut out, 1, &parse_hex(&link.trace_id));
+    write_bytes_field(&mut out, 2, &parse_hex(&link.span_id));
+    if let Some(trace_state) = &link.trace_state {
+        write_string_field(&mut out, 3, trace_state);
+    }
+    for attribute in &link.attributes {
+        write_message_field(&mut out, 4, &encode_key_value(attribute));
+    }
+    if let Some(flags) = link.flags {
+        write_fixed32_field(&mut out, 6, flags);
+    }
+    out
+}
+
 fn encode_span(span: &Span) -> Vec<u8> {
     let mut out = Vec::new();
     write_bytes_field(&mut out, 1, &parse_hex(&span.trace_id));
@@ -191,7 +217,13 @@ fn encode_span(span: &Span) -> Vec<u8> {
     for event in &span.events {
         write_message_field(&mut out, 11, &encode_event(event));
     }
+    for link in &span.links {
+        write_message_field(&mut out, 13, &encode_link(link));
+    }
     write_message_field(&mut out, 15, &encode_status(&span.status));
+    if let Some(flags) = span.flags {
+        write_fixed32_field(&mut out, 16, flags);
+    }
     out
 }
 
@@ -289,23 +321,24 @@ fn encode_histogram_point(point: &HistogramDataPoint) -> Vec<u8> {
     let mut out = Vec::new();
     write_fixed64_field(&mut out, 2, parse_u64(&point.start_time_unix_nano));
     write_fixed64_field(&mut out, 3, parse_u64(&point.time_unix_nano));
-    write_varint_field(&mut out, 4, parse_u64(&point.count));
+    write_fixed64_field(&mut out, 4, parse_u64(&point.count));
     if let Some(sum) = point.sum {
         write_double_field(&mut out, 5, sum);
     }
-    if !point.explicit_bounds.is_empty() {
-        write_packed_doubles(&mut out, 6, &point.explicit_bounds);
-    }
-    let counts: Vec<u64> = point
-        .bucket_counts
-        .iter()
-        .map(|count| parse_u64(count))
-        .collect();
-    if !counts.is_empty() {
-        write_packed_varints(&mut out, 7, &counts);
-    }
+    write_packed_fixed64s(
+        &mut out,
+        6,
+        point.bucket_counts.iter().map(|count| parse_u64(count)),
+    );
+    write_packed_doubles(&mut out, 7, &point.explicit_bounds);
     for attribute in &point.attributes {
         write_message_field(&mut out, 9, &encode_key_value(attribute));
+    }
+    if let Some(min) = point.min {
+        write_double_field(&mut out, 11, min);
+    }
+    if let Some(max) = point.max {
+        write_double_field(&mut out, 12, max);
     }
     out
 }
@@ -443,7 +476,9 @@ mod tests {
                 value: AnyValue::StringValue("chat".into()),
             }],
             events: Vec::new(),
+            links: Vec::new(),
             status: Status::default(),
+            flags: None,
         };
         let request = ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {

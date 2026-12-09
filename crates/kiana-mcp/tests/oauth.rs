@@ -30,8 +30,8 @@ use kiana_mcp::oauth::discovery::{
 use kiana_mcp::oauth::errors::OAuthFailure;
 use kiana_mcp::oauth::flow::{
     CredentialKind, OAuthClientProvider, OAuthFlowOptions, OAuthFlowResult, RegisterClientOptions,
-    StartAuthorizationOptions, adapt_oauth_provider, authorize_mcp, register_client,
-    start_authorization,
+    RevokeServerTokensOptions, StartAuthorizationOptions, adapt_oauth_provider, authorize_mcp,
+    register_client, revoke_server_tokens, start_authorization,
 };
 use kiana_mcp::oauth::provider::{
     McpOAuthProvider, McpOAuthProviderOptions, McpOAuthStateStore, MemoryOAuthStateStore,
@@ -256,6 +256,31 @@ impl TestOAuthProvider {
     fn authorization_url(&self) -> Option<Url> {
         lock(&self.authorization_url).clone()
     }
+}
+
+#[tokio::test]
+async fn server_revocation_setup_failure_still_invalidates_local_tokens() {
+    let provider = TestOAuthProvider::new("http://127.0.0.1:4111/callback");
+    provider.set_client(json!({"client_id": "client"}));
+    provider.set_token_set(OAuthTokens::from_fields(Map::from_iter([
+        ("access_token".to_owned(), json!("access")),
+        ("refresh_token".to_owned(), json!("refresh")),
+    ])));
+
+    let report = revoke_server_tokens(
+        &provider,
+        &RevokeServerTokensOptions {
+            server_url: "invalid server URL".to_owned(),
+            ..RevokeServerTokensOptions::default()
+        },
+    )
+    .await
+    .expect("remote configuration failure must not block local logout");
+    assert!(report.revocation_endpoint.is_none());
+    assert!(!report.refresh_token_revoked);
+    assert!(!report.access_token_revoked);
+    assert_eq!(report.errors.len(), 1);
+    assert!(provider.token_set().is_none());
 }
 
 #[async_trait]
@@ -1021,7 +1046,9 @@ async fn rejects_non_http_authorization_endpoints_which_the_platform_url_handler
         .await
         .expect_err("non-HTTP endpoint");
         assert!(
-            error.message().contains("Invalid authorization endpoint"),
+            error.message().contains("unsupported URL scheme")
+                && error.message().contains("authorization_endpoint")
+                && error.message().contains("HTTPS URL"),
             "unexpected message: {}",
             error.message()
         );
@@ -1329,8 +1356,7 @@ async fn stops_when_its_signal_aborts_without_falling_back_to_a_redirect() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn renders_plain_text_by_default() {
-    // `it("renders plain text by default")`
+async fn renders_a_private_html_success_page_by_default() {
     let callback = OAuthCallbackServer::listen(OAuthCallbackServerOptions::default())
         .await
         .expect("callback server");
@@ -1345,19 +1371,23 @@ async fn renders_plain_text_by_default() {
         .send()
         .await
         .expect("callback request");
-    assert_eq!(
-        response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok()),
-        Some("text/plain; charset=utf-8")
-    );
-    assert_eq!(
-        response.text().await.expect("body"),
-        "Authorization complete. You may close this window."
-    );
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_private_callback_headers(&response);
+    let body = response.text().await.expect("body");
+    assert!(body.contains("<h1>Authorization complete</h1>"));
+    assert!(body.contains("return to Kiana"));
+    assert!(!body.contains("code=abc"));
+    assert!(!body.contains("state=s1"));
     assert_eq!(pending.await.expect("callback").code, "abc");
     callback.close().await.expect("close");
+}
+
+fn assert_private_callback_headers(response: &reqwest::Response) {
+    let headers = response.headers();
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["pragma"], "no-cache");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
 }
 
 // #10302
@@ -1386,6 +1416,7 @@ async fn rejects_a_response_on_another_path_than_the_expected_one() {
         .await
         .expect("callback request");
     assert_eq!(wrong.status().as_u16(), 400);
+    assert_private_callback_headers(&wrong);
     let error = mixed_up.await.expect_err("another path");
     assert!(
         error.message().contains("arrived on another redirect URI"),
@@ -1442,19 +1473,15 @@ async fn renders_pages_through_render_page() {
         .send()
         .await
         .expect("callback request");
-    assert_eq!(
-        failure
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok()),
-        Some("text/html; charset=utf-8")
-    );
+    assert_eq!(failure.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_private_callback_headers(&failure);
     let error = denied.await.expect_err("denied");
     assert_eq!(error.message(), "Denied");
     assert_eq!(
         lock(&pages).last().cloned(),
         Some(OAuthCallbackPage::Failure {
-            message: "Authorization failed. You may close this window.".to_owned(),
+            message: "The OAuth provider returned an error while processing your sign-in."
+                .to_owned(),
             details: Some("Denied".to_owned()),
         })
     );
@@ -1467,6 +1494,8 @@ async fn renders_pages_through_render_page() {
         .send()
         .await
         .expect("callback request");
+    assert_eq!(success.status(), reqwest::StatusCode::OK);
+    assert_private_callback_headers(&success);
     assert_eq!(success.text().await.expect("body"), "<p>ok</p>");
     assert_eq!(pending.await.expect("callback").code, "abc");
     callback.close().await.expect("close");

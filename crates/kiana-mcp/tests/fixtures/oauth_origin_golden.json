@@ -85,7 +85,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -93,7 +93,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -101,7 +101,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -109,7 +109,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -117,7 +117,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -125,7 +125,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -133,7 +133,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -141,7 +141,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -149,7 +149,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -157,7 +157,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -165,7 +165,7 @@
       "result": {
         "ok": false,
         "name": "TypeError",
-        "message": "Invalid URL"
+        "message": "The OAuth URL is invalid. Check the server origin used to discover OAuth metadata used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
       }
     },
     {
@@ -490,43 +490,43 @@
       "value": "1.0\nX: y",
       "ok": false,
       "name": "TypeError",
-      "message": "Headers.append: \"1.0\nX: y\" is an invalid header value."
+      "message": "The \"mcp-protocol-version\" HTTP header contains a line break or a NUL character. The header append operation failed. Enter the value on one line without control characters."
     },
     {
       "value": "1.0\rX: y",
       "ok": false,
       "name": "TypeError",
-      "message": "Headers.append: \"1.0\rX: y\" is an invalid header value."
+      "message": "The \"mcp-protocol-version\" HTTP header contains a line break or a NUL character. The header append operation failed. Enter the value on one line without control characters."
     },
     {
       "value": "a\u0000b",
       "ok": false,
       "name": "TypeError",
-      "message": "Headers.append: \"a\u0000b\" is an invalid header value."
+      "message": "The \"mcp-protocol-version\" HTTP header contains a line break or a NUL character. The header append operation failed. Enter the value on one line without control characters."
     },
     {
       "value": "你好",
       "ok": false,
       "name": "TypeError",
-      "message": "Cannot convert argument to a ByteString because the character at index 0 has a value of 20320 which is greater than 255."
+      "message": "Unsupported character at index 0 in the HTTP header value. HTTP headers here use single-byte characters. Use ASCII or encode the text as required by the server."
     },
     {
       "value": "€",
       "ok": false,
       "name": "TypeError",
-      "message": "Cannot convert argument to a ByteString because the character at index 0 has a value of 8364 which is greater than 255."
+      "message": "Unsupported character at index 0 in the HTTP header value. HTTP headers here use single-byte characters. Use ASCII or encode the text as required by the server."
     },
     {
       "value": "xĀ",
       "ok": false,
       "name": "TypeError",
-      "message": "Cannot convert argument to a ByteString because the character at index 1 has a value of 256 which is greater than 255."
+      "message": "Unsupported character at index 1 in the HTTP header value. HTTP headers here use single-byte characters. Use ASCII or encode the text as required by the server."
     },
     {
       "value": "Ā",
       "ok": false,
       "name": "TypeError",
-      "message": "Cannot convert argument to a ByteString because the character at index 0 has a value of 256 which is greater than 255."
+      "message": "Unsupported character at index 0 in the HTTP header value. HTTP headers here use single-byte characters. Use ASCII or encode the text as required by the server."
     },
     {
       "value": "ok/value",

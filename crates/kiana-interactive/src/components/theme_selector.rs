@@ -29,10 +29,10 @@ use std::any::Any;
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use kiana_theme::get_available_themes;
 use kiana_tui::components::select_list::{SelectItem, SelectList, SelectListLayoutOptions};
+use kiana_tui::theme::get_available_themes;
 use kiana_tui::tui::{Component, Container, TuiMouseEvent, TuiMouseEventResult};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
 
 /// `THEME_SELECT_LIST_LAYOUT`。
 fn layout() -> SelectListLayoutOptions {
@@ -134,8 +134,12 @@ impl ThemeSelectorComponent {
         let mut container = Container::new();
         container.add_child(Box::new(DynamicBorder::default()));
 
-        let mut select_list =
-            SelectList::new(items, 10, kiana_theme::get_select_list_theme(), layout());
+        let mut select_list = SelectList::new(
+            items,
+            10,
+            kiana_tui::theme::get_select_list_theme(),
+            layout(),
+        );
         if let Some(current_index) = current_index {
             select_list.set_selected_index(current_index as isize);
         }
@@ -208,17 +212,17 @@ struct ThemePreview;
 
 impl Component for ThemePreview {
     fn render(&mut self, width: usize) -> Vec<String> {
-        use kiana_theme::{THEME, ThemeColor};
         use kiana_tui::components::markdown::Markdown;
         use kiana_tui::text::truncate_to_width;
+        use kiana_tui::theme::{THEME, ThemeColor};
         let mut lines = vec![String::new(), "Preview".to_owned()];
-        let diff = kiana_ui_kit::diff::render_diff("@@ -1 +1 @@\n-old line\n+new line", None);
+        let diff = kiana_tui::ui_kit::diff::render_diff("@@ -1 +1 @@\n-old line\n+new line", None);
         lines.extend(diff.lines().map(str::to_owned));
         let mut markdown = Markdown::new(
             "**Markdown** · `inline code`",
             0,
             0,
-            kiana_theme::get_markdown_theme(),
+            kiana_tui::theme::get_markdown_theme(),
         );
         lines.extend(markdown.render(width));
         lines.push(

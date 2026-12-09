@@ -127,8 +127,8 @@ fn prepare_arguments_matches_the_reference_and_preserves_key_order() {
             continue;
         }
         assert_eq!(
-            serde_json::to_string(&effective).expect("serialize"),
-            serde_json::to_string(expected).expect("serialize"),
+            kiana_json::stringify(&effective),
+            kiana_json::stringify(expected),
             "prepare output mismatch for {name}"
         );
     }

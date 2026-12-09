@@ -142,7 +142,7 @@ async fn a_sequential_workflow_runs_each_stage_and_persists_the_review() {
         assert_eq!(output["review_findings"], findings);
 
         // 最后一个 stage 的提示词带上了它消费的 artifact。
-        let messages = serde_json::to_string(&work.outcome.messages).expect("messages");
+        let messages = common::json_text(&work.outcome.messages).expect("messages");
         assert!(
             messages.contains("Workflow stage 3/3: verify"),
             "last stage prompt must be the verify stage"
@@ -1401,9 +1401,9 @@ async fn the_default_reviewer_cannot_modify_the_workspace() {
             !sentinel.exists(),
             "the default reviewer must not be able to modify the workspace"
         );
-        let messages = serde_json::to_string(&work.outcome.messages).expect("messages");
+        let messages = common::json_text(&work.outcome.messages).expect("messages");
         assert!(
-            messages.contains("Tool write not found"),
+            messages.contains("Tool 'write' not found."),
             "the write call must not resolve to a tool: {messages}"
         );
 

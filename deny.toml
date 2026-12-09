@@ -1,0 +1,28 @@
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+# Vulnerability advisories fail the check by default. Any exception requires review.
+ignore = []
+
+[licenses]
+# Only the SPDX licenses below may satisfy dependency license expressions.
+# This allowlist excludes GPL, AGPL, and SSPL. A dual-licensed crate may use an allowed option.
+include-dev = true
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+# Report duplicate versions while the current lockfile still contains them.
+multiple-versions = "warn"

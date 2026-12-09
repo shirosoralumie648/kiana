@@ -14,12 +14,12 @@ use kiana_ai::types::{
     AssistantContentBlock, StopReason, TextContent, TextKind, ToolResultMessage, ToolResultRole,
     Usage, UsageCost, UserContentBlock,
 };
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     ExtensionEvent, ExtensionEventKind, ExtensionEventResult, SessionBeforeCompactResult,
     SessionEvent,
 };
 use kiana_session::agent_session::PromptOptions;
+use kiana_session_core::compaction::CompactionResult;
 
 fn usage(input: u64, output: u64) -> Usage {
     Usage {

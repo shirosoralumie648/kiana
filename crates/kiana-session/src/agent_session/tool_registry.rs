@@ -1,9 +1,54 @@
 //! 实现 Core 的工具注册、暴露状态、提示词转换与相关更新。
 //! 会话与扩展宿主用这些方法读取工具列表和准备下一轮运行。
 
+use kiana_resources::system_prompt::OutputLanguage;
+
 use super::*;
 
 impl Core {
+    pub(super) fn output_language(&self) -> String {
+        output_language_from(
+            self.output_language_override.clone(),
+            &self.settings_manager.resolved(),
+        )
+        .unwrap_or_else(|| "auto".into())
+    }
+
+    pub(super) fn update_output_language_section(&self, sections: &mut IndexMap<String, String>) {
+        sections.insert(
+            "output_language".into(),
+            OutputLanguage::from(self.output_language().as_str()).system_rule(),
+        );
+    }
+
+    pub(super) fn update_dynamic_prompt_sections(&self, sections: &mut IndexMap<String, String>) {
+        self.update_output_language_section(sections);
+        if self
+            .settings_manager
+            .get_git_settings()
+            .status_context
+            .enabled
+            && let Some(snapshot) = lock(&self.git_status_snapshot).clone()
+            && !snapshot.trim().is_empty()
+        {
+            sections.shift_insert(0, "git_status".to_string(), snapshot);
+        } else {
+            sections.shift_remove("git_status");
+        }
+    }
+
+    pub(super) fn prompt_hidden_tools(&self) -> Vec<String> {
+        let mut hidden = lock(&self.hidden_declarations).clone();
+        hidden.extend(lock(&self.host_only_tool_names).iter().cloned());
+        hidden.extend(
+            lock(&self.tool_definitions)
+                .iter()
+                .filter(|(_, entry)| entry.definition.exposure == Some(ToolExposure::Hidden))
+                .map(|(name, _)| name.clone()),
+        );
+        hidden.into_iter().collect()
+    }
+
     /// `getAllTools()`。
     pub(super) fn get_all_tools(&self) -> Vec<ToolInfo> {
         self.flush_pending_tool_refresh();
@@ -35,9 +80,11 @@ impl Core {
             .clone()
             .or_else(|| lock(&self.base_system_prompt_options).clone());
         match options {
-            Some(options) => {
-                build_system_prompt(&normalized_to_build_options(&options)).unwrap_or_default()
-            }
+            Some(options) => self.forced_system_prompt(&options).unwrap_or_else(|| {
+                self.compile_main_system_prompt(&options)
+                    .map(|prompt| prompt.content)
+                    .unwrap_or_default()
+            }),
             None => String::new(),
         }
     }
@@ -76,20 +123,7 @@ impl Core {
             .into_iter()
             .filter(|tool| self.should_register_tool(&tool.definition.name))
             .collect();
-        for definition in &self.custom_tools {
-            if self.should_register_tool(&definition.name) {
-                all_custom_tools.push(RegisteredTool {
-                    definition: definition.clone(),
-                    source_info: create_synthetic_source_info(
-                        &format!("<sdk:{}>", definition.name),
-                        kiana_core::source_info::SyntheticSourceInfoOptions {
-                            source: "sdk".to_string(),
-                            ..Default::default()
-                        },
-                    ),
-                });
-            }
-        }
+        self.append_sdk_tools(&mut all_custom_tools);
         // 第 5 周：注册会话级 `skill` 工具。`SkillTool::invoke` 内部登记激活，
         // `permission_refusal_inner` 读取同一份台账应用 `allowed-tools`。
         // 扩展/SDK 已注册同名工具时不覆盖（扩展优先）。
@@ -322,7 +356,7 @@ impl Core {
         self.set_active_tools(&next_active_tool_names);
     }
 
-    fn should_register_tool(&self, name: &str) -> bool {
+    pub(super) fn should_register_tool(&self, name: &str) -> bool {
         !self.is_reserved_tool(name) && (self.is_allowed_tool(name) || self.is_host_only_tool(name))
     }
 
@@ -443,53 +477,6 @@ impl Core {
                 other => other,
             })
             .collect()
-    }
-
-    /// `transformContext` 投影二（在隐藏声明投影之后安装）：run 选项带 `force_system_prompt`
-    /// 时，把强制提示作为首条 system 消息（沿用现有 system 的 `tools_added`/时间戳），
-    /// 其余 system 消息全部丢弃。
-    pub(super) async fn transform_forced_prompt(
-        &self,
-        messages: Vec<AgentMessage>,
-        signal: Option<CancellationToken>,
-        previous: Option<kiana_agent_core::types::TransformContextFn>,
-    ) -> Vec<AgentMessage> {
-        let transformed = match &previous {
-            Some(previous) => previous(messages, signal).await,
-            None => messages,
-        };
-        let forced = lock(&self.run_system_prompt_options)
-            .as_ref()
-            .and_then(|options| options.force_system_prompt.clone());
-        let Some(forced) = forced else {
-            let llm = (self.agent.convert_to_llm())(transformed.clone());
-            self.mint_main_attestation(&llm);
-            return transformed;
-        };
-        let llm: Vec<Message> = convert_to_llm(&transformed);
-        let current = get_current_system_message(&llm);
-        let head = SystemMessage {
-            role: SystemRole::System,
-            content: SystemContent::Text(forced),
-            sections: None,
-            tools_added: current
-                .as_ref()
-                .and_then(|current| current.tools_added.clone()),
-            tools_removed: None,
-            timestamp: current
-                .as_ref()
-                .map(|current| current.timestamp)
-                .unwrap_or_else(now_ms),
-        };
-        let mut result = vec![AgentMessage::Standard(Message::System(head))];
-        result.extend(
-            transformed
-                .into_iter()
-                .filter(|message| message.role() != "system"),
-        );
-        let llm = (self.agent.convert_to_llm())(result.clone());
-        self.mint_main_attestation(&llm);
-        result
     }
 
     pub(super) fn set_session_name_inner(&self, name: &str) {

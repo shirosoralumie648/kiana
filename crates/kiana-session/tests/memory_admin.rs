@@ -462,7 +462,7 @@ fn standalone_status_converts_extraction_outcome() {
 async fn session_memory_admin_reads_live_audit_and_extraction() {
     run(async {
         let temp = tempfile::tempdir().unwrap();
-        let project = ScopePaths::project_at(temp.path());
+        let project = ScopePaths::at_root(Project, temp.path().join("project-memory"));
         let user = ScopePaths::user_at(temp.path().join("home"));
         let session_dir = temp.path().join("empty-sessions");
         fs::create_dir(&session_dir).unwrap();

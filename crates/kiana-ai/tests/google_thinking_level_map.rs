@@ -192,7 +192,7 @@ async fn exhaustively_resolves_supported_logical_levels_and_mapping_values() {
 }
 
 #[tokio::test]
-async fn uses_the_lowest_supported_level_when_reasoning_is_omitted() {
+async fn omits_the_thinking_override_when_reasoning_is_off_and_cannot_be_disabled() {
     let map = thinking_map(&[
         (ModelThinkingLevel::Off, None),
         (ModelThinkingLevel::Minimal, None),
@@ -204,15 +204,9 @@ async fn uses_the_lowest_supported_level_when_reasoning_is_omitted() {
     ]);
     let payload =
         capture_google_payload(&google_model("gemini-3.8-flash", map.clone()), None, None).await;
-    assert_eq!(
-        payload["config"]["thinkingConfig"],
-        json!({"thinkingLevel": "LOW"})
-    );
+    assert!(payload["config"].get("thinkingConfig").is_none());
     let payload = capture_vertex_payload(&vertex_model("gemini-3.8-flash", map), None, None).await;
-    assert_eq!(
-        payload["config"]["thinkingConfig"],
-        json!({"thinkingLevel": "LOW"})
-    );
+    assert!(payload["config"].get("thinkingConfig").is_none());
 }
 
 #[tokio::test]
@@ -347,37 +341,74 @@ async fn honors_uppercase_provider_values() {
 }
 
 #[tokio::test]
-async fn uses_mapped_levels_for_token_budgets() {
-    let payload = capture_google_payload(
-        &google_model(
-            "gemini-2.5-flash",
-            thinking_map(&[(ModelThinkingLevel::Xhigh, Some("high"))]),
-        ),
-        Some(ThinkingLevel::Xhigh),
-        Some(ThinkingBudgets {
-            high: Some(1234),
-            ..Default::default()
-        }),
-    )
-    .await;
+async fn sends_native_xhigh_through_gemini_and_vertex() {
+    let map = thinking_map(&[(ModelThinkingLevel::Xhigh, Some("xhigh"))]);
+    let google = google_model("gemini-4-neon", map.clone());
+    let vertex = vertex_model("gemini-4-neon", map);
+    let effort = Some(ThinkingLevel::Xhigh);
+    for payload in [
+        capture_google_payload(&google, effort, None).await,
+        capture_vertex_payload(&vertex, effort, None).await,
+    ] {
+        assert_eq!(
+            payload["config"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "XHIGH"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn keeps_upper_budgets_distinct_for_google_compatible_budget_models() {
+    let map = thinking_map(&[
+        (ModelThinkingLevel::Xhigh, Some("high")),
+        (ModelThinkingLevel::Max, Some("high")),
+    ]);
+    let mut google = google_model("budget-model", map.clone());
+    google.max_tokens = Some(96_000);
+    let mut vertex = vertex_model("budget-model", map);
+    vertex.max_tokens = google.max_tokens;
+    for (level, budget) in [
+        (ThinkingLevel::High, 16_384),
+        (ThinkingLevel::Xhigh, 32_768),
+        (ThinkingLevel::Max, 65_536),
+    ] {
+        for payload in [
+            capture_google_payload(&google, Some(level), None).await,
+            capture_vertex_payload(&vertex, Some(level), None).await,
+        ] {
+            assert_eq!(
+                payload["config"]["thinkingConfig"],
+                json!({"includeThoughts": true, "thinkingBudget": budget})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn caps_custom_gemini_budgets_to_provider_and_context_limits() {
+    let mut model = google_model("gemini-2.5-flash", thinking_map(&[]));
+    model.max_tokens = Some(96_000);
+    model.compat = Some(json!({"thinkingBudgets": {"xhigh": 23_000}}));
+    let payload = capture_google_payload(&model, Some(ThinkingLevel::Xhigh), None).await;
     assert_eq!(
-        payload["config"]["thinkingConfig"],
-        json!({"includeThoughts": true, "thinkingBudget": 1234})
+        payload["config"]["thinkingConfig"]["thinkingBudget"],
+        23_000
     );
-    let payload = capture_vertex_payload(
-        &vertex_model(
-            "gemini-2.5-flash",
-            thinking_map(&[(ModelThinkingLevel::Max, Some("high"))]),
-        ),
-        Some(ThinkingLevel::Max),
-        Some(ThinkingBudgets {
-            high: Some(4321),
-            ..Default::default()
-        }),
-    )
-    .await;
+
+    let payload = capture_google_payload(&model, Some(ThinkingLevel::Max), None).await;
     assert_eq!(
-        payload["config"]["thinkingConfig"],
-        json!({"includeThoughts": true, "thinkingBudget": 4321})
+        payload["config"]["thinkingConfig"]["thinkingBudget"],
+        24_576
+    );
+
+    model.context_window = Some(12_000);
+    let payload = capture_google_payload(&model, Some(ThinkingLevel::Max), None).await;
+    let ceiling = payload["config"]["maxOutputTokens"]
+        .as_u64()
+        .expect("output ceiling");
+    assert!(ceiling < 12_000);
+    assert_eq!(
+        payload["config"]["thinkingConfig"]["thinkingBudget"],
+        ceiling - 1024
     );
 }

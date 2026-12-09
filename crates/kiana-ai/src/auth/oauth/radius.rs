@@ -181,11 +181,9 @@ async fn load_radius_oauth_discovery(
         )));
     }
     let discovery = response.json()?;
-    // TS：`discovery.authorizationEndpoint`，null 会抛 TypeError（在 try/catch 之外冒泡）。
     if discovery.is_null() {
-        return Err(AuthError::with_name(
-            "TypeError",
-            "Cannot read properties of null (reading 'authorizationEndpoint')",
+        return Err(AuthError::new(
+            "The Radius OAuth config returned null instead of an object with authorizationEndpoint. Check the gateway's /v1/oauth endpoint and retry.",
         ));
     }
     // 字段缺失或非字符串统一报 Invalid config；TS 的判断是 `typeof !== "string"`，
@@ -294,11 +292,9 @@ async fn request_oauth_token(
         );
     }
     let data = response.json().map_err(RadiusRequestError::other)?;
-    // TS：`data.access_token`，`JSON.parse` 得到 null 时抛 TypeError（无字段校验）。
     if data.is_null() {
-        return Err(RadiusRequestError::other(AuthError::with_name(
-            "TypeError",
-            "Cannot read properties of null (reading 'access_token')",
+        return Err(RadiusRequestError::other(AuthError::new(
+            "The Radius OAuth token endpoint returned null instead of an object with access_token. Run `kiana-ai login radius` to sign in again.",
         )));
     }
     let access = crate::auth::oauth::object_field(&data, "access_token")
@@ -464,11 +460,9 @@ async fn request_device_authorization(
         .auth);
     }
     let data = response.json()?;
-    // TS：`data.device_code`，`JSON.parse` 得到 null 时抛 TypeError。
     if data.is_null() {
-        return Err(AuthError::with_name(
-            "TypeError",
-            "Cannot read properties of null (reading 'device_code')",
+        return Err(AuthError::new(
+            "The Radius OAuth device endpoint returned null instead of an object with device_code. Run `kiana-ai login radius` and try browser login.",
         ));
     }
     // 统一用对象属性访问：非对象 body（数组/字符串）在 TS 里同样取不到这些字段。

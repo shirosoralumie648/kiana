@@ -34,7 +34,8 @@ impl CredentialStore for EphemeralAuthStorage {
     ) -> Result<Option<Credential>, AuthError> {
         let signal = options.signal.as_ref();
         let data = with_read_signal(self.data.lock(), signal).await?.clone();
-        data.read_credential_with_commands(provider, signal, !self.read_only)
+        data.read_credential_with_commands(provider, signal, !self.read_only, Default::default())
+            .await
     }
 
     async fn list(&self, options: AuthOperationOptions) -> Result<Vec<CredentialInfo>, AuthError> {

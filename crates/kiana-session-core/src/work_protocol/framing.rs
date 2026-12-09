@@ -1,9 +1,12 @@
+//! Encodes and parses bounded, newline-delimited v3 protocol frames.
+
 use kiana_json::js_object::stringify;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{TRANSPORT_VERSION, errors::ErrorCode};
 
+/// Maximum number of bytes accepted in a single input record.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Incremental JSONL parser. After an overlong line, discard through LF.
@@ -15,6 +18,7 @@ pub struct FramingParser {
 }
 
 impl FramingParser {
+    /// Consumes input bytes and returns completed records or validation errors.
     pub fn push(&mut self, input: &[u8]) -> Vec<Result<Value, ErrorCode>> {
         let mut frames = Vec::new();
         for segment in input.split_inclusive(|&byte| byte == b'\n') {
@@ -45,6 +49,7 @@ impl FramingParser {
         frames
     }
 
+    /// Signals end of input and rejects an unfinished record.
     pub fn finish(&mut self) -> Result<(), ErrorCode> {
         self.discarding = false;
         if self.line.is_empty() {
@@ -65,6 +70,7 @@ fn parse_line(line: &[u8]) -> Result<Value, ErrorCode> {
     }
 }
 
+/// Serializes one frame subject to the protocol's line-length limit.
 pub fn encode_frame(frame: &impl Serialize) -> Result<String, ErrorCode> {
     let value = serde_json::to_value(frame).map_err(|_| ErrorCode::InvalidParams)?;
     if value.get("v").is_some_and(|v| v != TRANSPORT_VERSION) {

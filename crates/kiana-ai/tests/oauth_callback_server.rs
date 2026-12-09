@@ -101,6 +101,55 @@ async fn start<T: Clone + Send + 'static>(
 
 // --- OAuth callback server ---
 
+#[test]
+fn cancellation_during_startup_releases_the_waiter() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = ready.send(());
+            let _ = held.recv();
+        });
+        started.await.unwrap();
+        let signal = AbortScope::new();
+        let mut opts = options(echo_complete::<String>());
+        // Tokio resolves a literal IP inline. A hostname exercises its blocking resolver.
+        opts.host = "localhost".into();
+        opts.signal = Some(signal.clone());
+        let mut startup = std::pin::pin!(start(opts));
+        assert!(futures::poll!(&mut startup).is_pending());
+        signal.abort();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), startup).await;
+        drop(release);
+        blocker.await.unwrap();
+        assert_eq!(result.unwrap().err().unwrap().message, "Login cancelled");
+    });
+}
+
+#[tokio::test]
+async fn idle_callback_connection_is_closed_at_read_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = start(options(echo_complete::<String>())).await.unwrap();
+    let url = url::Url::parse(server.redirect_uri()).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", url.port().unwrap()))
+        .await
+        .unwrap();
+    stream.write_all(b"GET ").await.unwrap();
+    let mut buf = [0];
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(15), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn ignores_stray_requests_and_resolves_with_the_completed_code() {
     let server = start(options(echo_complete::<String>())).await.unwrap();

@@ -1,8 +1,7 @@
 //! 无人值守 cron：job、调度表达式、持久化账本与 tick 调度器。
 //!
-//! 与 `kiana-durable` 的关系：按 ADR `docs/adr/durable.md`，cron 的事务存储落在
-//! `kiana-durable` 的 [`kiana_durable::harness::record_store::JsonRecordStore`] 上——
-//! 跨进程 `flock`、临时文件 + rename、`version` 乐观并发与锁内读改写都由 durable 提供。
+//! cron 使用 [`kiana_core::storage::record_store::JsonRecordStore`] 提供的跨进程文件锁、
+//! 原子写入、`version` 乐观并发与锁内读改写。
 //! 本模块只保留 cron 特有的调度算法（`pending_slot` / `next_run_at` / execution 账本 /
 //! delivery claim 的**字段与推进规则**），不再自带第二套锁与 JSON 账本。
 //! 接线层把 [`scheduler::CronScheduler`] 的 [`scheduler::DispatchRequest`] 转成
@@ -65,17 +64,20 @@
 //! - `duration/every` 的 catch-up 半周期分别取间隔的一半；
 //! - `cron` 的 catch-up 半周期取相邻两次计划时间的一半。
 
+mod context;
 pub mod runner;
 pub mod schedule;
 pub mod scheduler;
+mod security_fs;
 pub mod store;
 pub mod time;
+mod turn;
 
 pub use runner::{
     ChannelTurnRunner, CronTurnEnvelope, CronTurnHost, CronTurnRequest, CronTurnRunner,
     DEFAULT_MAX_SCRIPT_OUTPUT_BYTES, DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TICK_INTERVAL_SECS,
-    SessionJobDispatcher, build_cron_scheduler, cron_turn_channel, execute_cron_turn,
-    run_cron_loop, run_cron_worker, run_cron_worker_with,
+    SessionJobDispatcher, build_cron_scheduler, cron_turn_channel, run_cron_loop, run_cron_worker,
+    run_cron_worker_with,
 };
 
 pub use schedule::{
@@ -91,3 +93,5 @@ pub use store::{
     FileCronStore, MemoryCronStore, ProcessFingerprint, resolve_script_path,
 };
 pub use time::{FixedOffset, TimeError, format_iso8601, now_secs, parse_iso8601};
+
+pub use turn::{CronSessionHost, execute_cron_turn};

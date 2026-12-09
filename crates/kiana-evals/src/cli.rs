@@ -1,4 +1,4 @@
-//! evals/src/cli.ts。
+//! 评测命令入口与旧版文档 A/B 评测。
 //!
 //! 文档增益评测的入口：解析 CLI/env、构建两个 Docker 镜像、发现用例、规划任务、逐个跑
 //! 容器、读取 Vitest JSON、汇总报告、写 `.eval/<runId>/` 下的产物。
@@ -51,6 +51,8 @@
 //! - 任务失败（用例不通过、没有 `vitest.json`）只产生 `errored` 观测，不会让本模块返回
 //!   `Err`；只有参数、文件 I/O、docker 启动或发现失败等基础设施问题才以 [`CliError`] 中止。
 
+use std::fmt;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use kiana_ai::auth::oauth::js_trim;
@@ -61,6 +63,13 @@ use sha2::{Digest as _, Sha256};
 use crate::docker::{self, BuiltImages};
 use crate::plan::{self, DOCUMENTATION_VARIANTS, DiscoveredEvalCase, EvalTask};
 use crate::report::{self, EvalObservation, EvalRunIdentity};
+
+mod commands;
+
+pub(crate) fn write_stdout_line(args: fmt::Arguments<'_>) {
+    writeln!(io::stdout().lock(), "{args}")
+        .unwrap_or_else(|error| panic!("failed printing to stdout: {error}"));
+}
 
 /// 环境变量查询函数（`NodeJS.ProcessEnv` 的只读视图）。
 ///
@@ -486,7 +495,7 @@ fn discovery_identities(cases: &[DiscoveredEvalCase]) -> Result<Vec<String>, Cli
     let mut identities = Vec::with_capacity(cases.len());
     for eval_case in cases {
         let file = normalize_discovered_file(&eval_case.file)?;
-        identities.push(serde_json::to_string(&[
+        identities.push(crate::stringify(&[
             eval_case.full_name.as_str(),
             file.as_str(),
         ])?);
@@ -623,30 +632,13 @@ struct ProtocolArtifact<'a> {
     protocol_digest: String,
 }
 
-/// evals CLI 入口：执行原模块的顶层逻辑。
-///
-/// 返回进程退出码：`report.blockedPairs` 非空时为 1，否则 0（`process.exitCode` 语义）。
-///
-/// 参数来自 `std::env::args_os().skip(1)`、环境来自进程环境，二者都经 `to_string_lossy`
-/// 转成字符串（非 UTF-8 字节被替换成 U+FFFD，而不是报错）。副作用：构建镜像、运行容器、
-/// 在 `<package_root>/.eval/<runId>/` 下写产物，并按顺序把进度行、报告文本与
-/// `Artifacts: <dir>` 打印到 stdout；`Err` 由 `main.rs` 打印到 stderr 并以 1 退出。
+/// Dispatch the evaluation subcommand and return its process exit code.
 pub async fn run() -> Result<i32, CliError> {
-    // TS 侧 `process.argv.slice(2)` 跳过 node 与脚本路径；Rust 二进制只有 argv[0]
-    // （可执行文件本身），所以等价区间是 argv[1..]。
-    let args: Vec<String> = std::env::args_os()
+    let args = std::env::args_os()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    // 原生 task suite：`kiana-evals run --suite ...`。其余参数保持旧 docs A/B 行为。
-    if args.first().map(String::as_str) == Some("run") {
-        return crate::native::run_cli(&args[1..])
-            .await
-            .map_err(|error| CliError::message(error.to_string()));
-    }
-    let environment =
-        |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    run_with(args, &docker::package_root(), &environment).await
+    commands::dispatch(args).await
 }
 
 /// [`run`] 的可注入版本：参数、包根与环境由调用方提供（测试用）。
@@ -792,7 +784,7 @@ pub async fn run_with(
     };
     // 先对 compact 文本取摘要，再把 digest 追加到 pretty 产物里；digest 的输入不包含
     // digest 自身，因此可以独立复算。
-    let protocol_text = serde_json::to_string(&protocol)?;
+    let protocol_text = crate::stringify(&protocol)?;
     let protocol_digest = hex::encode(Sha256::digest(protocol_text.as_bytes()));
     let protocol_artifact = ProtocolArtifact {
         protocol: &protocol,
@@ -800,12 +792,12 @@ pub async fn run_with(
     };
     write_file_node(
         &artifact_directory.join("protocol.json"),
-        &format!("{}\n", serde_json::to_string_pretty(&protocol_artifact)?),
+        &format!("{}\n", crate::stringify_pretty(&protocol_artifact)?),
     )
     .await?;
     write_file_node(
         &artifact_directory.join("expected-runs.json"),
-        &format!("{}\n", serde_json::to_string_pretty(&tasks)?),
+        &format!("{}\n", crate::stringify_pretty(&tasks)?),
     )
     .await?;
 
@@ -814,16 +806,7 @@ pub async fn run_with(
     // report 层解析。
     let mut observations: Vec<EvalObservation> = Vec::new();
     for (index, task) in tasks.iter().enumerate() {
-        println!(
-            "\n[{}/{}] {} > {} | {} | {} | run {}",
-            index + 1,
-            tasks.len(),
-            task.eval_set,
-            task.case_id,
-            task.variant.as_str(),
-            task.model,
-            task.run_number
-        );
+        write_task_progress(index + 1, tasks.len(), task);
         let report_path = docker::run_task(&context, task)?;
         let observation = match report_path {
             Some(path) => report::read_task_observation(task, &path, &artifact_directory).await?,
@@ -832,7 +815,7 @@ pub async fn run_with(
         observations.push(observation);
         let lines: Vec<String> = observations
             .iter()
-            .map(serde_json::to_string)
+            .map(crate::stringify)
             .collect::<Result<_, _>>()?;
         // TS 每次都**全量重写** observations.jsonl（不是追加）。
         // 于是文件内容始终与内存里的 `observations` 一一对应；中途失败时已完成的观测也已落盘。
@@ -851,7 +834,7 @@ pub async fn run_with(
     let report_text = report::format_eval_comparison_report(&report);
     write_file_node(
         &artifact_directory.join("report.json"),
-        &format!("{}\n", serde_json::to_string_pretty(&report)?),
+        &format!("{}\n", crate::stringify_pretty(&report)?),
     )
     .await?;
     write_file_node(
@@ -860,14 +843,28 @@ pub async fn run_with(
     )
     .await?;
 
-    println!("\n{report_text}");
-    println!("\nArtifacts: {}", docker::path_text(&artifact_directory));
+    write_stdout_line(format_args!("\n{report_text}"));
+    write_stdout_line(format_args!(
+        "\nArtifacts: {}",
+        docker::path_text(&artifact_directory)
+    ));
     // 退出码只看是否存在 blocked pair；lift/flags 等比较结果不影响退出码。
     Ok(if report.blocked_pairs.is_empty() {
         0
     } else {
         1
     })
+}
+
+fn write_task_progress(index: usize, total: usize, task: &EvalTask) {
+    write_stdout_line(format_args!(
+        "\n[{index}/{total}] {} > {} | {} | {} | run {}",
+        task.eval_set,
+        task.case_id,
+        task.variant.as_str(),
+        task.model,
+        task.run_number
+    ));
 }
 
 #[cfg(test)]

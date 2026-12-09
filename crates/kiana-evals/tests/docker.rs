@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use kiana_evals::cli::run_with;
 use kiana_evals::docker::{
     BuiltImage, BuiltImages, DockerContext, build_images, create_docker_context, discover_cases,
-    package_root, run_task, typescript_repository_root,
+    package_root, run_rust_cli, run_task, typescript_repository_root,
 };
 use kiana_evals::plan::{DocumentationVariant, EvalTask};
 use serde_json::Value;
@@ -118,6 +118,9 @@ impl Drop for FakeDocker {
                 "FAKE_DOCKER_RUN_STATUS",
                 "FAKE_DOCKER_INSPECT_MODE",
                 "FAKE_DOCKER_IMAGE_ID",
+                "FAKE_DOCKER_STDIN_LOG",
+                "FAKE_DOCKER_STDOUT",
+                "KIANA_EVAL_TEST_DOCKER_KEY",
                 "KIANA_EVAL_TYPESCRIPT_REPOSITORY",
             ] {
                 std::env::remove_var(name);
@@ -168,10 +171,16 @@ fn test_images() -> BuiltImages {
 }
 
 fn test_context(artifact_directory: &Path) -> DockerContext {
+    let auth_path = artifact_directory.join("host-auth.json");
+    std::fs::write(
+        &auth_path,
+        r#"{"fixture":{"type":"api_key","key":"fixture-key","env":{"other":"private"}},"second":{"type":"api_key","key":"second-key"}}"#,
+    )
+    .unwrap();
     create_docker_context(
         test_images(),
         artifact_directory.to_path_buf(),
-        PathBuf::from("/tmp/kiana-eval-test-auth.json"),
+        auth_path,
         "fixture",
         "model",
         1.0,
@@ -195,7 +204,7 @@ fn sample_task() -> EvalTask {
 #[test]
 fn binary_reports_errors_on_stderr_with_exit_code_one() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_kiana-evals"))
-        .arg("--bogus")
+        .args(["legacy-docs-ab", "--bogus"])
         .output()
         .expect("spawn kiana-evals");
     assert_eq!(output.status.code(), Some(1));
@@ -380,6 +389,8 @@ fn run_task_returns_the_report_only_when_it_exists() {
     let artifact = tempfile::tempdir().unwrap();
     let context = test_context(artifact.path());
     let task = sample_task();
+    let stdin_log = artifact.path().join("docker-input");
+    fake.set("FAKE_DOCKER_STDIN_LOG", stdin_log.to_str().unwrap());
 
     assert_eq!(run_task(&context, &task).unwrap(), None);
 
@@ -401,6 +412,13 @@ fn run_task_returns_the_report_only_when_it_exists() {
 
     let invocations = fake.invocations();
     let args = invocations.last().unwrap();
+    assert!(args.iter().any(|argument| argument == "--interactive"));
+    for argument in args {
+        assert!(!argument.contains("auth.json"));
+        assert!(!argument.contains("fixture-key"));
+        assert!(!argument.contains("second-key"));
+    }
+    assert_eq!(std::fs::read_to_string(stdin_log).unwrap(), "fixture-key");
     assert_eq!(
         &args[args.len() - 5..],
         &strings(&[
@@ -411,6 +429,52 @@ fn run_task_returns_the_report_only_when_it_exists() {
             "^Demo case one$",
         ])[..]
     );
+}
+
+#[test]
+fn rust_docker_uses_a_selected_linux_binary_and_scores_the_live_smoke() {
+    let _guard = lock_environment();
+    let fake = FakeDocker::install();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("selected-kiana"), b"\x7fELFplaceholder").unwrap();
+    let args = strings(&["--binary", "selected-kiana"]);
+    assert_eq!(run_rust_cli(&args, dir.path()).unwrap(), 0);
+    let invocations = fake.invocations();
+    assert!(invocations[0][2].starts_with("kiana-evals-rust:"));
+    assert!(!Path::new(&invocations[0][3]).exists());
+    assert!(invocations[1].contains(&"--network=none".to_string()));
+    assert!(!invocations[1].contains(&"--interactive".to_string()));
+
+    let stdin_log = dir.path().join("docker-input");
+    fake.set("FAKE_DOCKER_STDIN_LOG", stdin_log.to_str().unwrap());
+    fake.set("FAKE_DOCKER_STDOUT", "Kiana");
+    fake.set("KIANA_EVAL_TEST_DOCKER_KEY", "synthetic-openai-key");
+    let mut args = args;
+    args.extend(strings(&[
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-4o",
+        "--thinking",
+        "off",
+        "--api-key-env",
+        "KIANA_EVAL_TEST_DOCKER_KEY",
+    ]));
+    assert_eq!(run_rust_cli(&args, dir.path()).unwrap(), 0);
+    let invocations = fake.invocations();
+    assert_eq!(invocations[0][2], invocations[2][2]);
+    assert!(invocations[3].contains(&"KIANA_EVAL_THINKING=off".to_string()));
+    assert!(
+        !invocations[3]
+            .iter()
+            .any(|argument| argument.contains("synthetic-openai-key"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(stdin_log).unwrap(),
+        "synthetic-openai-key"
+    );
+    fake.set("FAKE_DOCKER_STDOUT", "Wrong");
+    assert_eq!(run_rust_cli(&args, dir.path()).unwrap(), 1);
 }
 
 fn assert_key_order(text: &str, keys: &[&str]) {
@@ -468,7 +532,7 @@ async fn cli_run_writes_every_artifact_and_exits_one_for_blocked_pairs() {
     let agent = tempfile::tempdir().unwrap();
     std::fs::write(
         agent.path().join("auth.json"),
-        r#"{"fixture": {"type": "api_key"}}"#,
+        r#"{"fixture": {"type": "api_key", "key": "fixture-key"}}"#,
     )
     .unwrap();
 
@@ -559,14 +623,14 @@ async fn cli_run_writes_every_artifact_and_exits_one_for_blocked_pairs() {
         .as_str()
         .unwrap()
         .to_string();
-    let compact = serde_json::to_string(&protocol).unwrap();
+    let compact = kiana_json::js_object::stringify(&protocol);
     assert_eq!(
         recorded_digest,
         hex::encode(Sha256::digest(compact.as_bytes()))
     );
 
     // expected-runs.json = pretty(tasks) + "\n"。
-    let tasks_pretty = serde_json::to_string_pretty(&protocol["tasks"]).unwrap();
+    let tasks_pretty = kiana_json::js_object::stringify_pretty(&protocol["tasks"], 2);
     assert_eq!(
         std::fs::read_to_string(artifact_directory.join("expected-runs.json")).unwrap(),
         format!("{tasks_pretty}\n")

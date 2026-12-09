@@ -46,6 +46,7 @@ impl Frame {
 enum Message {
     Handshake(String),
     Frame(Frame),
+    InvalidFrame(std::io::Error),
     Ended,
 }
 
@@ -170,6 +171,7 @@ impl Daemon {
         match self.messages.recv_timeout(timeout) {
             Ok(Message::Frame(frame)) => Some(frame),
             Ok(Message::Handshake(line)) => panic!("unexpected second handshake {line:?}"),
+            Ok(Message::InvalidFrame(error)) => panic!("invalid frame on daemon stdout: {error}"),
             Ok(Message::Ended) => None,
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => None,
@@ -340,8 +342,12 @@ fn read_stdout(mut reader: impl BufRead, sender: Sender<Message>) {
                     return;
                 }
             }
-            Ok(None) | Err(_) => {
+            Ok(None) => {
                 let _ = sender.send(Message::Ended);
+                return;
+            }
+            Err(error) => {
+                let _ = sender.send(Message::InvalidFrame(error));
                 return;
             }
         }
@@ -350,11 +356,10 @@ fn read_stdout(mut reader: impl BufRead, sender: Sender<Message>) {
 
 fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Frame>> {
     let mut length = [0u8; 4];
-    match reader.read_exact(&mut length) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
+    if reader.read(&mut length[..1])? == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut length[1..])?;
     let length = u32::from_be_bytes(length) as usize;
     if !(9..=16 * 1024 * 1024).contains(&length) {
         return Err(std::io::Error::new(

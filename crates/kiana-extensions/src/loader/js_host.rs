@@ -70,13 +70,20 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Function, Object, Value};
 
-use crate::engine::{EngineResult, HostCall, JsEngine};
+use crate::engine::{EngineResult, HostCall, HostValue, JsEngine};
+
+pub(crate) mod network;
+mod policy;
+
+pub use policy::JsHostConfig;
+use policy::{Access, HostPolicy, principal};
 
 /// 全局（console/process/Buffer/Web Streams/fetch/…）源文件。
 const PRELUDE_NODE: &str = include_str!("../../js/prelude_node.js");
@@ -129,10 +136,16 @@ pub fn install_intl(engine: &JsEngine) -> EngineResult<()> {
 /// 失败：任何一步的错误原样返回。调用方（装配器）应丢弃引擎，不要在同一引擎上重试——
 /// `__kiana_node_shims` 由 prelude 在文件末尾创建，重试会被幂等判断挡掉，留下半装状态。
 pub fn install(engine: &JsEngine) -> EngineResult<()> {
+    install_with_config(engine, JsHostConfig::default())
+}
+
+/// Install native primitives with capabilities approved by the embedding host.
+pub fn install_with_config(engine: &JsEngine, config: JsHostConfig) -> EngineResult<()> {
     if is_installed(engine, "__kiana_node_shims") {
         return Ok(());
     }
 
+    let policy = Rc::new(HostPolicy::new(config));
     let net_state = Rc::new(RefCell::new(net::NetState::default()));
     let fetch_state = Rc::new(RefCell::new(fetch::FetchState::default()));
     let child_state = Rc::new(RefCell::new(child::ChildState::default()));
@@ -140,42 +153,49 @@ pub fn install(engine: &JsEngine) -> EngineResult<()> {
 
     install_sync_primitives(
         engine,
+        Rc::clone(&policy),
         Rc::clone(&net_state),
         Rc::clone(&fetch_state),
         Rc::clone(&child_state),
         Rc::clone(&fs_state),
     )?;
-    engine.register_host_kind("fs", fs::handle_fs_kind);
     {
-        let state = Rc::clone(&fs_state);
-        engine.register_host_kind("watch", move |call: HostCall<'_>| -> EngineResult<()> {
-            fs::handle_watch_kind(call, &state)
+        let policy = Rc::clone(&policy);
+        engine.register_host_kind("fs", move |call: HostCall<'_>| {
+            let access = policy.fs_access(&principal(call.ctx()));
+            fs::handle_fs_kind(call, access)
         });
     }
-    engine.register_host_kind(
-        "child.spawn",
-        move |call: HostCall<'_>| -> EngineResult<()> {
-            child::handle_spawn_kind(call, &child_state)
-        },
-    );
     {
-        let state = Rc::clone(&net_state);
-        engine.register_host_kind(
-            "net.listen",
-            move |call: HostCall<'_>| -> EngineResult<()> { net::handle_listen_kind(call, &state) },
-        );
+        let policy = Rc::clone(&policy);
+        engine.register_host_kind("watch", move |call: HostCall<'_>| {
+            let access = policy.fs_access(&principal(call.ctx()));
+            fs::handle_watch_kind(call, &fs_state, access)
+        });
+    }
+    {
+        let policy = Rc::clone(&policy);
+        engine.register_host_kind("child.spawn", move |call: HostCall<'_>| {
+            let access = policy.fs_access(&principal(call.ctx()));
+            child::handle_spawn_kind(call, &child_state, access)
+        });
     }
     {
         let state = Rc::clone(&net_state);
-        engine.register_host_kind(
-            "net.connect",
-            move |call: HostCall<'_>| -> EngineResult<()> {
-                net::handle_connect_kind(call, &state)
-            },
-        );
+        let config = Arc::clone(&policy.config);
+        engine.register_host_kind("net.listen", move |call: HostCall<'_>| {
+            net::handle_listen_kind(call, &state, Arc::clone(&config))
+        });
     }
-    engine.register_host_kind("fetch", move |call: HostCall<'_>| -> EngineResult<()> {
-        fetch::handle_fetch_kind(call, &fetch_state)
+    {
+        let config = Arc::clone(&policy.config);
+        engine.register_host_kind("net.connect", move |call: HostCall<'_>| {
+            net::handle_connect_kind(call, &net_state, Arc::clone(&config))
+        });
+    }
+    let config = Arc::clone(&policy.config);
+    engine.register_host_kind("fetch", move |call: HostCall<'_>| {
+        fetch::handle_fetch_kind(call, &fetch_state, &config)
     });
 
     eval_source(engine, PRELUDE_NODE, "<prelude_node>")?;
@@ -218,7 +238,7 @@ pub fn install(engine: &JsEngine) -> EngineResult<()> {
     // 可选的 `WebAssembly`（wasmtime）；默认构建不安装这个全局（设计文档 §7.4）。
     #[cfg(feature = "webassembly")]
     crate::loader::wasm::install(engine)?;
-    Ok(())
+    eval_source(engine, "__kiana_seal_host()", "<seal-host-bridge>")
 }
 
 /// 求值一段全局脚本，失败时返回带文件名与 JS 异常文本的 loader 错误。
@@ -314,11 +334,13 @@ fn node_arch() -> &'static str {
 /// `spawnSync` 不抛错，启动失败放在返回 JSON 的 `error` 字段（见该函数）。
 fn install_sync_primitives(
     engine: &JsEngine,
+    policy: Rc<HostPolicy>,
     net_state: Rc<RefCell<net::NetState>>,
     fetch_state: Rc<RefCell<fetch::FetchState>>,
     child_state: Rc<RefCell<child::ChildState>>,
     fs_state: Rc<RefCell<fs::FsWatchState>>,
 ) -> EngineResult<()> {
+    let watchdog = engine.watchdog_handle();
     engine.with_js(|ctx| {
         let host: Object<'_> = ctx.globals().get("__kiana_host")?;
 
@@ -348,30 +370,42 @@ fn install_sync_primitives(
                 other => other.to_owned(),
             }
         });
-        set_fn!("cwd", || -> String {
-            std::env::current_dir()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "/".to_owned())
+        let cwd_policy = Rc::clone(&policy);
+        set_fn!("cwd", move |ctx: Ctx<'_>| -> String {
+            cwd_policy
+                .fs_access(&principal(&ctx))
+                .cwd
+                .to_string_lossy()
+                .into_owned()
         });
-        set_fn!("chdir", |ctx: Ctx<'_>,
-                          path: String|
-         -> Result<(), rquickjs::Error> {
-            std::env::set_current_dir(&path).map_err(|error| {
-                error::throw_node_error(&ctx, error::io_error("chdir", &path, &error))
+        let chdir_policy = Rc::clone(&policy);
+        let chdir_watchdog = watchdog.clone();
+        set_fn!("chdir", move |ctx: Ctx<'_>,
+                               path: String|
+              -> Result<(), rquickjs::Error> {
+            let owner = principal(&ctx);
+            let result = {
+                let _pause = chdir_watchdog.pause();
+                chdir_policy.chdir(owner, &path)
+            };
+            result.map_err(|failure| {
+                error::throw_node_error(&ctx, error::io_error("chdir", &path, &failure))
             })
         });
-        // 每次调用都重新读取当前进程环境并整体序列化成 JSON；JS 侧解析成 `process.env`，
-        // 因此是“调用时刻的快照”，之后的环境变化不会自动同步到 JS 对象。
-        set_fn!("env", || -> String {
-            let mut map = serde_json::Map::new();
-            // `vars()` panics on non-Unicode values; Node exposes a best-effort
-            // string copy instead (lossy on Unix).
-            for (key, value) in std::env::vars_os() {
-                let key = key.to_string_lossy().into_owned();
-                let value = value.to_string_lossy().into_owned();
-                map.insert(key, serde_json::Value::String(value));
-            }
-            serde_json::Value::Object(map).to_string()
+        let env_policy = Rc::clone(&policy);
+        set_fn!("env", move || -> String {
+            let map = std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    let key = key.into_string().ok()?;
+                    env_policy.config.allows_env_key(&key).then(|| {
+                        (
+                            key,
+                            serde_json::Value::String(value.to_string_lossy().into_owned()),
+                        )
+                    })
+                })
+                .collect();
+            kiana_json::stringify_native(&serde_json::Value::Object(map))
         });
         set_fn!("execPath", || -> String {
             std::env::current_exe()
@@ -459,24 +493,32 @@ fn install_sync_primitives(
         });
 
         // ---- zlib -----------------------------------------------------------
-        set_fn!("zlib", |ctx: Ctx<'_>,
-                         operation: String,
-                         data: String|
-         -> Result<String, rquickjs::Error> {
+        let max_decompress_bytes = policy.config.max_decompress_bytes;
+        set_fn!("zlib", move |ctx: Ctx<'_>,
+                              operation: String,
+                              data: String|
+              -> Result<String, rquickjs::Error> {
             let input = b64_decode(&data);
-            let output = sys::zlib_op(&operation, &input).map_err(|error| {
-                rquickjs::Exception::throw_message(&ctx, &format!("{operation} failed: {error}"))
-            })?;
+            let output =
+                sys::zlib_op(&operation, &input, max_decompress_bytes).map_err(|error| {
+                    rquickjs::Exception::throw_message(
+                        &ctx,
+                        &format!("{operation} failed: {error}"),
+                    )
+                })?;
             Ok(b64_encode(&output))
         });
 
         // ---- 进程信号 -------------------------------------------------------
-        set_fn!("kill", |ctx: Ctx<'_>,
-                         pid: f64,
-                         signal: Opt<String>|
-         -> Result<bool, rquickjs::Error> {
+        let kill_state = Rc::clone(&child_state);
+        set_fn!("kill", move |ctx: Ctx<'_>,
+                              pid: f64,
+                              signal: Opt<String>|
+              -> Result<bool, rquickjs::Error> {
             let signal = signal.0.unwrap_or_else(|| "SIGTERM".to_owned());
-            match child::send_signal(pid as i32, &signal) {
+            match child::checked_pid(pid).and_then(|pid| {
+                child::signal_owned_pid(&kill_state, &principal(&ctx), pid, &signal)
+            }) {
                 Ok(()) => Ok(true),
                 Err((errno, code)) => Err(error::throw_node_error(
                     &ctx,
@@ -495,11 +537,16 @@ fn install_sync_primitives(
         // ---- 模块解析 / 读取（loader 与 cjs.js 的跨单元契约）----------------
         // `cjs.js` 的同步 require 桥：失败时 `code` 必须是 `MODULE_NOT_FOUND`，消息与
         // Require stack 由 `paths::resolve_specifier` 生成，`cjs.js` 只按 code 分类再抛。
-        set_fn!("resolve", |ctx: Ctx<'_>,
-                            from: String,
-                            spec: String|
-         -> Result<String, rquickjs::Error> {
-            match paths::resolve_specifier(&from, &spec) {
+        let resolve_watchdog = watchdog.clone();
+        set_fn!("resolve", move |ctx: Ctx<'_>,
+                                 from: String,
+                                 spec: String|
+              -> Result<String, rquickjs::Error> {
+            let result = {
+                let _pause = resolve_watchdog.pause();
+                paths::resolve_specifier(&from, &spec)
+            };
+            match result {
                 Ok(path) => Ok(path),
                 Err(message) => Err(error::throw_node_error(
                     &ctx,
@@ -509,15 +556,30 @@ fn install_sync_primitives(
         });
         // `Option<String>` 的 `None` 在 JS 侧是 `undefined`（rquickjs 对 Option 的转换），
         // `cjs.js` 据此判定“这是 ESM 或宿主拒绝按 CJS 读取”，随后抛 `ERR_REQUIRE_ESM`。
-        set_fn!("read", |ctx: Ctx<'_>,
-                         path: String|
-         -> Result<Option<String>, rquickjs::Error> {
-            match fs::read_module_source(&path) {
-                Ok(Some(source)) => Ok(Some(source)),
-                Ok(None) => Ok(None),
-                Err(error_value) => Err(error::throw_node_error(&ctx, error_value)),
+        let module_policy = Rc::clone(&policy);
+        let read_watchdog = watchdog.clone();
+        set_fn!(
+            "read",
+            move |ctx: Ctx<'_>, path: String| -> Result<Option<String>, rquickjs::Error> {
+                let path = path
+                    .split_once("?v=")
+                    .map_or(path.as_str(), |(base, _)| base)
+                    .to_owned();
+                let access = module_policy.fs_access(&principal(&ctx));
+                let result = {
+                    let _pause = read_watchdog.pause();
+                    let path = if path.starts_with("node:") {
+                        Ok(path)
+                    } else {
+                        access
+                            .checked_path_text(&path, Access::Read, true)
+                            .map_err(|failure| error::io_error("read", &path, &failure))
+                    };
+                    path.and_then(|path| fs::read_module_source(&path, &access))
+                };
+                result.map_err(|error| error::throw_node_error(&ctx, error))
             }
-        });
+        );
         set_fn!("urlParse", |ctx: Ctx<'_>,
                              input: String,
                              base: Opt<String>|
@@ -531,125 +593,48 @@ fn install_sync_primitives(
                 paths::file_url_to_path(&url).map_err(|value| error::throw_node_error(&ctx, value))
             }
         );
-        set_fn!("pathToFileURL", |path: String| -> String {
-            paths::path_to_file_url(&path)
-        });
-        set_fn!("pathToFileURLObject", |path: String| -> String {
-            paths::path_to_file_url(&path)
-        });
+        let url_policy = Rc::clone(&policy);
+        let path_to_url =
+            Function::new(ctx.clone(), move |ctx: Ctx<'_>, path: String| -> String {
+                let access = url_policy.fs_access(&principal(&ctx));
+                paths::path_to_file_url(&path, &access.cwd)
+            })?;
+        host.set("pathToFileURL", path_to_url.clone())?;
+        host.set("pathToFileURLObject", path_to_url)?;
 
         // ---- fs（同步；`js/node/fs.js` 的薄包装）-----------------------------
-        set_fn!("fsSync", |ctx: Ctx<'_>,
-                           operation: String,
-                           args: String|
-         -> Result<String, rquickjs::Error> {
-            match fs::fs_sync(&operation, &args) {
-                Ok(value) => Ok(value.to_string()),
-                Err(error_value) => Err(error::throw_node_error(&ctx, error_value)),
-            }
+        let fs_policy = Rc::clone(&policy);
+        let fs_watchdog = watchdog.clone();
+        set_fn!("fsSync", move |ctx: Ctx<'_>,
+                                operation: String,
+                                args: String|
+              -> Result<String, rquickjs::Error> {
+            let access = fs_policy.fs_access(&principal(&ctx));
+            let result = {
+                let _pause = fs_watchdog.pause();
+                fs::fs_sync(&operation, &args, &access)
+                    .map(|value| kiana_json::stringify_native(&value))
+            };
+            result.map_err(|error| error::throw_node_error(&ctx, error))
         });
 
         // ---- child_process（同步）-------------------------------------------
-        set_fn!("spawnSync", |ctx: Ctx<'_>,
-                              args: String|
-         -> Result<String, rquickjs::Error> {
-            match child::spawn_sync(&args) {
-                Ok(value) => Ok(value.to_string()),
-                Err(error_value) => Err(error::throw_node_error(&ctx, error_value)),
+        let spawn_policy = Rc::clone(&policy);
+        let spawn_watchdog = watchdog.clone();
+        set_fn!(
+            "spawnSync",
+            move |ctx: Ctx<'_>, args: String| -> Result<String, rquickjs::Error> {
+                let access = spawn_policy.fs_access(&principal(&ctx));
+                let result = {
+                    let _pause = spawn_watchdog.pause();
+                    child::spawn_sync(&args, &access)
+                        .map(|value| kiana_json::stringify_native(&value))
+                };
+                result.map_err(|error| error::throw_node_error(&ctx, error))
             }
-        });
+        );
 
-        // ---- net（同一线程的写端注册表）--------------------------------------
-        {
-            let state = Rc::clone(&net_state);
-            host.set(
-                "netWrite",
-                Function::new(ctx.clone(), move |socket_id: f64, data: String| -> bool {
-                    net::write_socket(&state, socket_id as u64, b64_decode(&data))
-                })?,
-            )?;
-        }
-        {
-            let state = Rc::clone(&net_state);
-            host.set(
-                "netEnd",
-                Function::new(ctx.clone(), move |socket_id: f64| {
-                    net::end_socket(&state, socket_id as u64);
-                })?,
-            )?;
-        }
-        {
-            let state = Rc::clone(&net_state);
-            host.set(
-                "netDestroy",
-                Function::new(ctx.clone(), move |socket_id: f64| {
-                    net::destroy_socket(&state, socket_id as u64);
-                })?,
-            )?;
-        }
-        {
-            let state = Rc::clone(&net_state);
-            host.set(
-                "netClose",
-                Function::new(ctx.clone(), move |handle: f64| {
-                    net::close_server(&state, handle as u64);
-                })?,
-            )?;
-        }
-
-        // ---- fetch ----------------------------------------------------------
-        {
-            let state = Rc::clone(&fetch_state);
-            host.set(
-                "fetchAbort",
-                Function::new(ctx.clone(), move |id: f64| {
-                    fetch::abort(&state, id as u64);
-                })?,
-            )?;
-        }
-
-        // ---- fs.watch 的 close ----------------------------------------------
-        {
-            let state = Rc::clone(&fs_state);
-            host.set(
-                "watchClose",
-                Function::new(ctx.clone(), move |handle: f64| {
-                    fs::close_watch(&state, handle as u64);
-                })?,
-            )?;
-        }
-
-        // ---- child.kill 的注册表 --------------------------------------------
-        {
-            let state = Rc::clone(&child_state);
-            host.set(
-                "spawnKill",
-                Function::new(
-                    ctx.clone(),
-                    move |handle: f64, signal: Opt<String>| -> bool {
-                        child::kill_child(&state, handle as u64, signal.0.as_deref())
-                    },
-                )?,
-            )?;
-        }
-        {
-            let state = Rc::clone(&child_state);
-            host.set(
-                "childWrite",
-                Function::new(ctx.clone(), move |handle: f64, data: String| -> bool {
-                    child::write_child(&state, handle as u64, b64_decode(&data))
-                })?,
-            )?;
-        }
-        {
-            let state = Rc::clone(&child_state);
-            host.set(
-                "childEnd",
-                Function::new(ctx.clone(), move |handle: f64| -> bool {
-                    child::end_child_stdin(&state, handle as u64)
-                })?,
-            )?;
-        }
+        install_stream_primitives(&ctx, &host, net_state, fetch_state, child_state, fs_state)?;
 
         // ---- Intl 之外的小工具 ----------------------------------------------
         set_fn!("decodeUtf8", |data: String| -> String {
@@ -661,6 +646,112 @@ fn install_sync_primitives(
 
         Ok(())
     })
+}
+
+fn install_stream_primitives<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    net_state: Rc<RefCell<net::NetState>>,
+    fetch_state: Rc<RefCell<fetch::FetchState>>,
+    child_state: Rc<RefCell<child::ChildState>>,
+    fs_state: Rc<RefCell<fs::FsWatchState>>,
+) -> rquickjs::Result<()> {
+    // ---- net（同一线程的写端注册表）--------------------------------------
+    {
+        let state = Rc::clone(&net_state);
+        host.set(
+            "netWrite",
+            Function::new(ctx.clone(), move |socket_id: f64, data: String| -> bool {
+                net::write_socket(&state, socket_id as u64, b64_decode(&data))
+            })?,
+        )?;
+    }
+    {
+        let state = Rc::clone(&net_state);
+        host.set(
+            "netEnd",
+            Function::new(ctx.clone(), move |socket_id: f64| {
+                net::end_socket(&state, socket_id as u64);
+            })?,
+        )?;
+    }
+    {
+        let state = Rc::clone(&net_state);
+        host.set(
+            "netDestroy",
+            Function::new(ctx.clone(), move |socket_id: f64| {
+                net::destroy_socket(&state, socket_id as u64);
+            })?,
+        )?;
+    }
+    {
+        let state = Rc::clone(&net_state);
+        host.set(
+            "netClose",
+            Function::new(ctx.clone(), move |handle: f64| {
+                net::close_server(&state, handle as u64);
+            })?,
+        )?;
+    }
+
+    // ---- fetch ----------------------------------------------------------
+    {
+        let state = Rc::clone(&fetch_state);
+        host.set(
+            "fetchAbort",
+            Function::new(ctx.clone(), move |id: f64| {
+                fetch::abort(&state, id as u64);
+            })?,
+        )?;
+    }
+
+    // ---- fs.watch 的 close ----------------------------------------------
+    {
+        let state = Rc::clone(&fs_state);
+        host.set(
+            "watchClose",
+            Function::new(ctx.clone(), move |handle: f64| {
+                fs::close_watch(&state, handle as u64);
+            })?,
+        )?;
+    }
+
+    // ---- child.kill 的注册表 --------------------------------------------
+    {
+        let state = Rc::clone(&child_state);
+        host.set(
+            "spawnKill",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, handle: f64, signal: Opt<String>| -> bool {
+                    child::kill_child(&state, &principal(&ctx), handle as u64, signal.0.as_deref())
+                },
+            )?,
+        )?;
+    }
+    {
+        let state = Rc::clone(&child_state);
+        host.set(
+            "childWrite",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, handle: f64, data: String| -> bool {
+                    child::write_child(&state, &principal(&ctx), handle as u64, b64_decode(&data))
+                },
+            )?,
+        )?;
+    }
+    {
+        let state = Rc::clone(&child_state);
+        host.set(
+            "childEnd",
+            Function::new(ctx.clone(), move |ctx: Ctx<'_>, handle: f64| -> bool {
+                child::end_child_stdin(&state, &principal(&ctx), handle as u64)
+            })?,
+        )?;
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +778,13 @@ pub(crate) fn b64_decode(text: &str) -> Vec<u8> {
 /// payload 不是对象时抛 JS `TypeError`（固定文案 `host payload must be an object`）；
 /// 字段缺失或不是函数时由 rquickjs 的 `Function` 转换错误决定文案。必须在 `spawn_local`
 /// 之前调用——返回的 `Function<'js>` 不能跨出当前 `with_js` 事务。
+fn reject_io(call: &HostCall<'_>, operation: &str, path: &str, failure: &std::io::Error) {
+    call.completion_sender().reject(
+        call.id(),
+        HostValue::Json(error::io_error(operation, path, failure)),
+    );
+}
+
 fn payload_function<'js>(call: &HostCall<'js>, name: &str) -> EngineResult<Function<'js>> {
     let payload = call.payload().as_object().ok_or_else(|| {
         rquickjs::Exception::throw_type(call.ctx(), "host payload must be an object")
@@ -698,485 +796,13 @@ fn payload_function<'js>(call: &HostCall<'js>, name: &str) -> EngineResult<Funct
 // sys：home/tmp/CPU/输出/zlib
 // ---------------------------------------------------------------------------
 
-mod sys {
-    // 平台查询与小工具。全部同步、可能阻塞（读 `/proc`、读文件系统），在 JS 调用栈里直接执行。
-    // 约定：只读查询失败一律降级为默认值（`0`/`"unknown"`/空串/"localhost"），不抛错；写
-    // stdout/stderr 的错误被忽略。本模块唯一的 unsafe 是 `os_release` 里的 `uname` 块，
-    // 安全前提见该函数内注释。
-
-    use std::io::Write as _;
-    use std::time::Instant;
-
-    use base64::Engine as _;
-
-    /// `os.homedir()`：Unix 读 `HOME`，Windows 读 `USERPROFILE` 再退 `HOMEDRIVE`+`HOMEPATH`，
-    /// 都取不到时返回当前目录，再失败返回 `/`。空字符串视为未设置。
-    pub fn home_dir() -> String {
-        #[cfg(unix)]
-        {
-            if let Ok(home) = std::env::var("HOME")
-                && !home.is_empty()
-            {
-                return home;
-            }
-        }
-        #[cfg(windows)]
-        {
-            if let Ok(home) = std::env::var("USERPROFILE")
-                && !home.is_empty()
-            {
-                return home;
-            }
-            if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
-                return format!("{drive}{path}");
-            }
-        }
-        std::env::current_dir()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "/".to_owned())
-    }
-
-    /// `os.hostname()`：Unix 优先读 `/proc/sys/kernel/hostname`，再退环境变量
-    /// `HOSTNAME`/`COMPUTERNAME`，最后返回 `"localhost"`。
-    pub fn hostname() -> String {
-        #[cfg(unix)]
-        {
-            if let Ok(mut host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-                let trimmed = host.trim_end().to_owned();
-                if !trimmed.is_empty() {
-                    return trimmed;
-                }
-                host.clear();
-            }
-        }
-        std::env::var("HOSTNAME")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .unwrap_or_else(|_| "localhost".to_owned())
-    }
-
-    /// `os.release()`：Unix 优先读 `/proc/sys/kernel/osrelease`，读不到时用 `uname(2)`；
-    /// 非 Unix 平台返回空串。
-    pub fn os_release() -> String {
-        #[cfg(unix)]
-        {
-            if let Ok(mut release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-                let trimmed = release.trim_end().to_owned();
-                if !trimmed.is_empty() {
-                    return trimmed;
-                }
-                release.clear();
-            }
-            // SAFETY: `utsname` 是纯 POD 的 C 结构体，全零是合法初值；成功返回时 `uname`
-            // 会填写它的全部字段。
-            let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-            // SAFETY: `uname` fills the caller-provided struct.
-            if unsafe { libc::uname(&mut uts) } == 0 {
-                // SAFETY: `uts.release` 是 `uname` 填好的 NUL 结尾 C 字符串，`uts` 在本作用域
-                // 仍然存活，`CStr` 不越过它。
-                let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
-                return release.to_string_lossy().into_owned();
-            }
-        }
-        String::new()
-    }
-
-    /// `os.freemem()`：Linux 用 `/proc/meminfo` 的 `MemAvailable`，其它平台 0。
-    pub fn free_memory() -> f64 {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-                for line in meminfo.lines() {
-                    if let Some(rest) = line.strip_prefix("MemAvailable:")
-                        && let Some(value) = rest.split_whitespace().next()
-                        && let Ok(kib) = value.parse::<f64>()
-                    {
-                        return kib * 1024.0;
-                    }
-                }
-            }
-        }
-        0.0
-    }
-
-    /// `os.cpus()[i].model`：Linux 读 `/proc/cpuinfo`，其它平台 `"unknown"`。
-    pub fn cpu_model() -> String {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
-                for line in cpuinfo.lines() {
-                    if let Some((key, value)) = line.split_once(':')
-                        && key.trim() == "model name"
-                    {
-                        return value.trim().to_owned();
-                    }
-                }
-            }
-        }
-        "unknown".to_owned()
-    }
-
-    /// `os.cpus().length`：`available_parallelism` 失败时按 1 个 CPU 返回。
-    pub fn cpu_count() -> f64 {
-        std::thread::available_parallelism()
-            .map(|count| count.get() as f64)
-            .unwrap_or(1.0)
-    }
-
-    /// `os.totalmem()`：Linux 读 `/proc/meminfo` 的 `MemTotal`（kB 换算成字节），其它平台 0。
-    pub fn total_memory() -> f64 {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-                for line in meminfo.lines() {
-                    if let Some(rest) = line.strip_prefix("MemTotal:")
-                        && let Some(value) = rest.split_whitespace().next()
-                        && let Ok(kib) = value.parse::<f64>()
-                    {
-                        return kib * 1024.0;
-                    }
-                }
-            }
-        }
-        0.0
-    }
-
-    /// `__kiana_host.write(fd, text)`：fd 1 -> stdout，fd 2 -> stderr。
-    ///
-    /// 其它 fd（3 及以上）同样写 stdout。每次写后立即 flush；写入与 flush 的错误都被忽略，
-    /// 调用方无法知道写失败。
-    pub fn write_fd(fd: i32, text: &str) {
-        let result = match fd {
-            2 => std::io::stderr().write_all(text.as_bytes()),
-            _ => std::io::stdout().write_all(text.as_bytes()),
-        };
-        let _ = result.and_then(|()| match fd {
-            2 => std::io::stderr().flush(),
-            _ => std::io::stdout().flush(),
-        });
-    }
-
-    /// `console.*`：TUI 模式下全部走 stderr（设计 §7.4 第 8 条）。
-    ///
-    /// `level` 参数当前没有参与输出（函数末尾 `let _ = level`）；写 stderr 的错误同样被忽略。
-    pub fn write_log(level: &str, text: &str) {
-        let mut stderr = std::io::stderr();
-        let _ = writeln!(stderr, "{text}");
-        let _ = stderr.flush();
-        let _ = level;
-    }
-
-    /// 单调时钟毫秒（`performance.now()`）。
-    ///
-    /// 基准是进程内**首次调用**时创建的 `Instant`（`OnceLock`），所以返回值从接近 0 开始；
-    /// 它不是 Unix 时间，也不能跨进程比较。
-    pub fn monotonic_ms() -> f64 {
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let start = START.get_or_init(Instant::now);
-        start.elapsed().as_secs_f64() * 1000.0
-    }
-
-    /// `node:zlib` 的同步后端：`gunzip`/`gzip`/`inflate`/`deflate`/`inflate-raw`/
-    /// `deflate-raw`/`base64`。
-    ///
-    /// 压缩错误以 `String` 返回（调用点把它转成 JS 异常，文案是 flate2 的英文描述）。
-    /// `base64` 是解码操作：输入字节先按 UTF-8 解释（非 UTF-8 会变成空串，于是得到空 `Vec`），
-    /// 合法 UTF-8 但不是合法 base64 时返回解码错误字符串。
-    pub fn zlib_op(operation: &str, input: &[u8]) -> Result<Vec<u8>, String> {
-        use std::io::Read as _;
-        match operation {
-            "gunzip" => {
-                let mut out = Vec::new();
-                flate2::read::GzDecoder::new(input)
-                    .read_to_end(&mut out)
-                    .map_err(|error| error.to_string())?;
-                Ok(out)
-            }
-            "gzip" => {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder
-                    .write_all(input)
-                    .map_err(|error| error.to_string())?;
-                encoder.finish().map_err(|error| error.to_string())
-            }
-            "inflate" => {
-                let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(input)
-                    .read_to_end(&mut out)
-                    .map_err(|error| error.to_string())?;
-                Ok(out)
-            }
-            "deflate" => {
-                let mut encoder =
-                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder
-                    .write_all(input)
-                    .map_err(|error| error.to_string())?;
-                encoder.finish().map_err(|error| error.to_string())
-            }
-            "inflate-raw" => {
-                let mut out = Vec::new();
-                flate2::read::DeflateDecoder::new(input)
-                    .read_to_end(&mut out)
-                    .map_err(|error| error.to_string())?;
-                Ok(out)
-            }
-            "deflate-raw" => {
-                let mut encoder =
-                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder
-                    .write_all(input)
-                    .map_err(|error| error.to_string())?;
-                encoder.finish().map_err(|error| error.to_string())
-            }
-            "base64" => Ok(base64::engine::general_purpose::STANDARD
-                .decode(std::str::from_utf8(input).unwrap_or_default())
-                .map_err(|error| error.to_string())?),
-            other => Err(format!("unknown zlib operation: {other}")),
-        }
-    }
-}
+mod sys;
 
 // ---------------------------------------------------------------------------
 // error：Node 形状的异常
 // ---------------------------------------------------------------------------
 
-pub(crate) mod error {
-    // Node 形状错误的单一来源。同一个 JSON 对象走两条路：
-    //
-    // - 同步原语：`throw_node_error` 用 `make_error_object` 直接物化成 Error 实例并 `ctx.throw`；
-    // - 异步 kind：`HostValue::Json(node_error(...))` 投给 promise，JS 侧
-    //   `__kiana_node_internal.promise` 看到 `__kianaError` 标记后调用 `nodeError` 物化。
-    //
-    // 两条路径必须字段一致（`code`/`errno`/`syscall`/`path`/`dest` 等），否则同步与异步 API
-    // 抛出的错误形状会分叉；`js/prelude_node.js` 的 `nodeError` 是异步侧的字段清单。
-    use rquickjs::{Ctx, Function, Object, Value};
-
-    /// 构造 Node 错误对象（`Error`/`TypeError`/`RangeError`…）并抛出。
-    ///
-    /// 物化失败时返回 `make_error_object` 的错误（此时没有挂起 JS 异常，调用方看到的是
-    /// rquickjs 层的失败）；成功时用 `ctx.throw` 挂起异常并返回错误信号。
-    pub fn throw_node_error(ctx: &Ctx<'_>, json: serde_json::Value) -> rquickjs::Error {
-        match make_error_object(ctx, &json) {
-            Ok(value) => ctx.throw(value),
-            Err(error) => error,
-        }
-    }
-
-    /// Node 错误值的 JSON 形状。
-    ///
-    /// `__kianaError: true` 是给 JS 侧识别“这是一条宿主错误”的标记；`name` 决定同步路径用哪个
-    /// 构造器（`TypeError`/`RangeError`…），其余可选字段原样成为错误对象的同名属性。
-    /// 未提供的字段不会出现在 JSON 里，JS 侧也就不会设置对应属性（`undefined` 与“没有该属性”
-    /// 在 Node 的检查里通常等价）。
-    pub fn node_error(
-        name: &str,
-        message: String,
-        code: Option<&str>,
-        errno: Option<i32>,
-        syscall: Option<&str>,
-        path: Option<&str>,
-    ) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        map.insert("__kianaError".into(), serde_json::Value::Bool(true));
-        map.insert("name".into(), serde_json::Value::String(name.to_owned()));
-        map.insert("message".into(), serde_json::Value::String(message));
-        if let Some(code) = code {
-            map.insert("code".into(), serde_json::Value::String(code.to_owned()));
-        }
-        if let Some(errno) = errno {
-            map.insert("errno".into(), serde_json::Value::Number(errno.into()));
-        }
-        if let Some(syscall) = syscall {
-            map.insert(
-                "syscall".into(),
-                serde_json::Value::String(syscall.to_owned()),
-            );
-        }
-        if let Some(path) = path {
-            map.insert("path".into(), serde_json::Value::String(path.to_owned()));
-        }
-        serde_json::Value::Object(map)
-    }
-
-    /// 把 [`node_error`] 的形状物化成 JS Error（带 code/errno/syscall/path）。
-    ///
-    /// 细节与边界：
-    /// - `name` 是 `TypeError`/`RangeError`/`SyntaxError`/`ReferenceError`/`URIError`/`EvalError`
-    ///   时用对应构造器；`AbortError` 与其它未知名字用 `Error` 构造器再补 `name`；
-    /// - `code` 为 `ABORT_ERR` 时强制 `name = "AbortError"`；
-    /// - `message`/`name`/`__kianaError` 不写进属性循环（前两个已由构造器/上面的分支处理）；
-    /// - `path`/`dest`/`src`/`host`/`address`/`port` 与其它未知键：字符串或 i64 才复制，
-    ///   其它 JSON 类型被忽略；未知键的属性写入失败也被忽略（`let _`），已知键则向上传播。
-    pub fn make_error_object<'js>(
-        ctx: &Ctx<'js>,
-        json: &serde_json::Value,
-    ) -> rquickjs::Result<Value<'js>> {
-        let name = json
-            .get("name")
-            .and_then(|value| value.as_str())
-            .unwrap_or("Error");
-        let message = json
-            .get("message")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let ctor: Function<'js> = match name {
-            "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "URIError"
-            | "EvalError" => ctx
-                .globals()
-                .get::<_, Option<Function<'js>>>(name)?
-                .unwrap_or(ctx.globals().get("Error")?),
-            "AbortError" => ctx.globals().get("Error")?,
-            _ => ctx.globals().get("Error")?,
-        };
-        let object: Object<'js> = ctor.call((message.to_owned(),))?;
-        if name != "Error"
-            && name != "TypeError"
-            && name != "RangeError"
-            && name != "SyntaxError"
-            && name != "ReferenceError"
-            && name != "URIError"
-            && name != "EvalError"
-        {
-            object.set("name", name)?;
-        }
-        if let Some(map) = json.as_object() {
-            for (key, value) in map {
-                match key.as_str() {
-                    "__kianaError" | "message" | "name" => {}
-                    "code" => {
-                        if let Some(text) = value.as_str() {
-                            object.set("code", text)?;
-                            if text == "ABORT_ERR" {
-                                object.set("name", "AbortError")?;
-                            }
-                        }
-                    }
-                    "errno" => {
-                        if let Some(number) = value.as_i64() {
-                            object.set("errno", number)?;
-                        }
-                    }
-                    "syscall" | "path" | "dest" | "src" | "host" | "address" | "port" => {
-                        if let Some(text) = value.as_str() {
-                            object.set(key.as_str(), text)?;
-                        } else if let Some(number) = value.as_i64() {
-                            object.set(key.as_str(), number)?;
-                        }
-                    }
-                    _ => {
-                        if let Some(text) = value.as_str() {
-                            let _ = object.set(key.as_str(), text);
-                        } else if let Some(number) = value.as_i64() {
-                            let _ = object.set(key.as_str(), number);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(object.into_value())
-    }
-
-    /// `std::io::Error` → Node 错误 JSON（`ENOENT: no such file or directory, open '/x'`）。
-    ///
-    /// 消息固定为 `{code}: {description}, {syscall} '{path}'`；`name` 恒为 `"Error"`。
-    /// `syscall` 由调用方按 Node 的选择传入（open/read/write/scandir/unlink/…），它同时进入
-    /// 消息与 `syscall` 属性。
-    pub fn io_error(syscall: &str, path: &str, error: &std::io::Error) -> serde_json::Value {
-        let (errno, code, description) = errno_info(error);
-        let message = format!("{code}: {description}, {syscall} '{path}'");
-        node_error(
-            "Error",
-            message,
-            Some(code),
-            Some(errno),
-            Some(syscall),
-            Some(path),
-        )
-    }
-
-    /// `std::io::Error` → `(errno, code, description)`，errno 采用 Node/libuv 的**负值**约定。
-    ///
-    /// - Unix：`raw_os_error()` 命中 `ERRNO_TABLE` 时返回 `-raw` 与该平台的 libc 常量；
-    /// - 否则（所有非 Unix 平台，以及表中没有的 errno）：按 `ErrorKind` 映射到硬编码表，
-    ///   未知 kind 返回 `(-1, "UNKNOWN", "unknown error")`。
-    ///
-    /// 非 Unix 分支的数值是 POSIX 的常见值，不是从操作系统读到的。
-    pub fn errno_info(error: &std::io::Error) -> (i32, &'static str, &'static str) {
-        #[cfg(unix)]
-        {
-            if let Some(raw) = error.raw_os_error()
-                && let Some(entry) = ERRNO_TABLE.iter().find(|entry| entry.0 == raw)
-            {
-                // Node/libuv 在 Unix 上把 errno 取负后暴露（`{ errno: -2, code: 'ENOENT' }`）。
-                return (-raw, entry.1, entry.2);
-            }
-        }
-        match error.kind() {
-            std::io::ErrorKind::NotFound => (-2, "ENOENT", "no such file or directory"),
-            std::io::ErrorKind::PermissionDenied => (-13, "EACCES", "permission denied"),
-            std::io::ErrorKind::AlreadyExists => (-17, "EEXIST", "file already exists"),
-            std::io::ErrorKind::InvalidInput => (-22, "EINVAL", "invalid argument"),
-            std::io::ErrorKind::BrokenPipe => (-32, "EPIPE", "broken pipe"),
-            std::io::ErrorKind::TimedOut => (-110, "ETIMEDOUT", "connection timed out"),
-            std::io::ErrorKind::ConnectionRefused => (-111, "ECONNREFUSED", "connection refused"),
-            std::io::ErrorKind::ConnectionReset => (-104, "ECONNRESET", "connection reset by peer"),
-            std::io::ErrorKind::AddrInUse => (-98, "EADDRINUSE", "address already in use"),
-            std::io::ErrorKind::AddrNotAvailable => (-99, "EADDRNOTAVAIL", "address not available"),
-            std::io::ErrorKind::NotADirectory => (-20, "ENOTDIR", "not a directory"),
-            std::io::ErrorKind::IsADirectory => (-21, "EISDIR", "illegal operation on a directory"),
-            std::io::ErrorKind::DirectoryNotEmpty => (-39, "ENOTEMPTY", "directory not empty"),
-            _ => (-1, "UNKNOWN", "unknown error"),
-        }
-    }
-
-    /// Unix errno → Node 的 `(code, description)` 对照表（按线性查找，表很小）。
-    ///
-    /// 只覆盖常见错误；`libc::E*` 保证数值与目标平台一致。描述文本是 Node 风格的英文短语，
-    /// 测试断言的只是 `code`/`errno`/`syscall`/`path` 组合，不断言这里的英文。
-    #[cfg(unix)]
-    const ERRNO_TABLE: &[(i32, &str, &str)] = &[
-        (libc::E2BIG, "E2BIG", "argument list too long"),
-        (libc::EACCES, "EACCES", "permission denied"),
-        (libc::EADDRINUSE, "EADDRINUSE", "address already in use"),
-        (
-            libc::EADDRNOTAVAIL,
-            "EADDRNOTAVAIL",
-            "address not available",
-        ),
-        (libc::EBADF, "EBADF", "bad file descriptor"),
-        (libc::EBUSY, "EBUSY", "resource busy or locked"),
-        (
-            libc::ECONNABORTED,
-            "ECONNABORTED",
-            "software caused connection abort",
-        ),
-        (libc::ECONNREFUSED, "ECONNREFUSED", "connection refused"),
-        (libc::ECONNRESET, "ECONNRESET", "connection reset by peer"),
-        (libc::EEXIST, "EEXIST", "file already exists"),
-        (libc::EISDIR, "EISDIR", "illegal operation on a directory"),
-        (libc::ELOOP, "ELOOP", "too many symbolic links encountered"),
-        (libc::EMFILE, "EMFILE", "too many open files"),
-        (libc::ENAMETOOLONG, "ENAMETOOLONG", "name too long"),
-        (libc::ENOENT, "ENOENT", "no such file or directory"),
-        (libc::ENOMEM, "ENOMEM", "not enough memory"),
-        (libc::ENOSPC, "ENOSPC", "no space left on device"),
-        (libc::ENOTDIR, "ENOTDIR", "not a directory"),
-        (libc::ENOTEMPTY, "ENOTEMPTY", "directory not empty"),
-        (libc::EPERM, "EPERM", "operation not permitted"),
-        (libc::EPIPE, "EPIPE", "broken pipe"),
-        (libc::EROFS, "EROFS", "read-only file system"),
-        (libc::ESPIPE, "ESPIPE", "invalid seek"),
-        (libc::ESRCH, "ESRCH", "no such process"),
-        (libc::ETIMEDOUT, "ETIMEDOUT", "connection timed out"),
-        (libc::EINVAL, "EINVAL", "invalid argument"),
-        (libc::ENOSYS, "ENOSYS", "function not implemented"),
-        (libc::ENOTSUP, "ENOTSUP", "operation not supported"),
-        (libc::EAGAIN, "EAGAIN", "resource temporarily unavailable"),
-        (libc::EINTR, "EINTR", "interrupted system call"),
-        (libc::EIO, "EIO", "i/o error"),
-    ];
-}
+pub(crate) mod error;
 
 // ---------------------------------------------------------------------------
 // node:* ESM 包装源
@@ -2131,15 +1757,8 @@ mod paths {
     /// 先转成绝对路径（相对路径拼当前目录，不要求存在），做词法 `.`/`..` 归一化，再用
     /// `url` crate 转成 file URL。`Url::from_file_path` 失败时走手写兜底：`file://` 加上对
     /// 整串路径的 `NON_ALPHANUMERIC` 百分号编码——这条兜底会把 `/` 等字符也编码。
-    pub fn path_to_file_url(path: &str) -> String {
-        let path = Path::new(path);
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        };
+    pub fn path_to_file_url(path: &str, cwd: &Path) -> String {
+        let absolute = cwd.join(path);
         // Node 先解析成绝对路径（不要求存在），再 percent-encode。
         let normalized = normalize_absolute(&absolute);
         match url::Url::from_file_path(&normalized) {
@@ -2198,39 +1817,35 @@ mod fs {
     //
     // 1. `fs_sync`：一个大的 `match operation`。参数来自 JS 侧的位置数组（JSON），返回 JSON；
     //    错误是 Node 错误 JSON（`error` 模块）。Node 的 syscall 选择与文案差异都在这里。
-    // 2. `handle_fs_kind`：把 `fs_sync` 包成 `spawn_local` 任务，让 JS 拿到 Promise。
-    //    任务里没有 `.await`，所以同步 IO 会一直占用 LocalSet 线程直到调用返回。
-    // 3. `handle_watch_kind`：notify 监听 + 5ms 轮询把事件转给 JS 回调；`close_watch` 置位
-    //    停止标志。
-    //
-    // 本模块不做路径沙箱或权限检查：路径字符串直接交给 `std::fs`，相对路径按进程当前工作
-    // 目录解释。二进制内容一律 base64。
+    // 2. `handle_fs_kind` 把阻塞磁盘操作交给 Tokio 的阻塞线程池。
+    // 3. `handle_watch_kind` 通过通道转发 notify 事件，关闭时取消该 watcher 的令牌。
 
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use rquickjs::Function;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     use crate::engine::{EngineResult, HostCall, HostValue};
 
     use super::error;
     use super::{b64_decode, b64_encode};
 
-    /// `fs.watch` 的句柄表（close 用）。
+    /// `fs.watch` 的句柄表。
     #[derive(Default)]
     pub struct FsWatchState {
-        closed: RefCell<HashMap<u64, Arc<AtomicBool>>>,
+        watchers: RefCell<HashMap<u64, CancellationToken>>,
         next: AtomicU64,
     }
 
     impl FsWatchState {
-        fn allocate(&self, flag: Arc<AtomicBool>) -> u64 {
+        fn allocate(&self, token: CancellationToken) -> u64 {
             let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-            self.closed.borrow_mut().insert(id, flag);
+            self.watchers.borrow_mut().insert(id, token);
             id
         }
     }
@@ -2261,14 +1876,24 @@ mod fs {
     pub fn fs_sync(
         operation: &str,
         args_json: &str,
+        access: &super::policy::FsAccess,
     ) -> Result<serde_json::Value, serde_json::Value> {
-        let args: serde_json::Value =
-            serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+        let args = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+        fs_op(operation, args, access)
+    }
+
+    fn fs_op(
+        operation: &str,
+        mut args: serde_json::Value,
+        access: &super::policy::FsAccess,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        access.prepare_fs_args(operation, &mut args)?;
         match operation {
             "readFile" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
                 // Node reports a directory as `EISDIR ... read` (not `open`).
-                if let Ok(metadata) = std::fs::metadata(&path)
+                if let Ok(metadata) =
+                    access.with_existing(Path::new(&path), |entry| std::fs::metadata(entry))
                     && metadata.is_dir()
                 {
                     // Node: `EISDIR: illegal operation on a directory, read`
@@ -2282,8 +1907,8 @@ mod fs {
                         None,
                     ));
                 }
-                let bytes =
-                    std::fs::read(&path).map_err(|error| error::io_error("open", &path, &error))?;
+                let bytes = read_file(&path, access)
+                    .map_err(|error| error::io_error("open", &path, &error))?;
                 Ok(serde_json::json!({ "b64": b64_encode(&bytes) }))
             }
             // `writeFile` 与 `appendFile` 共用这条分支：区别只由第 3 个参数 flag 决定
@@ -2347,8 +1972,8 @@ mod fs {
                 }
                 #[cfg(not(unix))]
                 let _ = mode;
-                let mut file = options
-                    .open(&path)
+                let mut file = access
+                    .open_file(&path, &mut options)
                     .map_err(|error| error::io_error("open", &path, &error))?;
                 use std::io::Write as _;
                 file.write_all(&data)
@@ -2357,36 +1982,43 @@ mod fs {
             }
             "exists" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
-                Ok(serde_json::Value::Bool(Path::new(&path).exists()))
+                Ok(serde_json::Value::Bool(
+                    access
+                        .with_existing(Path::new(&path), |entry| entry.try_exists())
+                        .unwrap_or(false),
+                ))
             }
             "readdir" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
                 let with_types = arg_bool(&args, 1).unwrap_or(false);
-                let entries = std::fs::read_dir(&path)
+                let out = access
+                    .with_existing(Path::new(&path), |entry| {
+                        let mut out = Vec::new();
+                        for entry in std::fs::read_dir(entry)? {
+                            let entry = entry?;
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if with_types {
+                                let kind = entry
+                                    .file_type()
+                                    .map(|kind| dirent_type(&kind))
+                                    .unwrap_or("other");
+                                out.push(serde_json::json!({ "name": name, "type": kind }));
+                            } else {
+                                out.push(serde_json::Value::String(name));
+                            }
+                        }
+                        Ok(out)
+                    })
                     .map_err(|error| error::io_error("scandir", &path, &error))?;
-                let mut out = Vec::new();
-                for entry in entries {
-                    let entry = entry.map_err(|error| error::io_error("scandir", &path, &error))?;
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if with_types {
-                        let kind = entry
-                            .file_type()
-                            .map(|kind| dirent_type(&kind))
-                            .unwrap_or("other");
-                        out.push(serde_json::json!({ "name": name, "type": kind }));
-                    } else {
-                        out.push(serde_json::Value::String(name));
-                    }
-                }
                 Ok(serde_json::Value::Array(out))
             }
             "stat" | "lstat" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
                 let follow = operation == "stat";
                 let metadata = if follow {
-                    std::fs::metadata(&path)
+                    access.with_existing(Path::new(&path), |entry| std::fs::metadata(entry))
                 } else {
-                    std::fs::symlink_metadata(&path)
+                    access.with_parent(Path::new(&path), |entry| std::fs::symlink_metadata(entry))
                 }
                 .map_err(|error| error::io_error(operation, &path, &error))?;
                 Ok(stat_json(&metadata))
@@ -2399,22 +2031,25 @@ mod fs {
             }
             "mkdtemp" => {
                 let prefix = arg_str(&args, 0).unwrap_or_default();
-                Ok(serde_json::Value::String(mkdtemp(&prefix)?))
+                Ok(serde_json::Value::String(mkdtemp(&prefix, access)?))
             }
             "unlink" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
-                std::fs::remove_file(&path)
+                access
+                    .with_parent(Path::new(&path), |entry| std::fs::remove_file(entry))
                     .map_err(|error| error::io_error("unlink", &path, &error))?;
                 Ok(serde_json::Value::Null)
             }
             "rmdir" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
                 let recursive = arg_bool(&args, 1).unwrap_or(false);
-                let result = if recursive {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_dir(&path)
-                };
+                let result = access.with_parent(Path::new(&path), |entry| {
+                    if recursive {
+                        std::fs::remove_dir_all(entry)
+                    } else {
+                        std::fs::remove_dir(entry)
+                    }
+                });
                 result.map_err(|error| error::io_error("rmdir", &path, &error))?;
                 Ok(serde_json::Value::Null)
             }
@@ -2443,11 +2078,13 @@ mod fs {
                         Some(path.as_str()),
                     ));
                 }
-                let result = if metadata.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
+                let result = access.with_parent(Path::new(&path), |entry| {
+                    if metadata.is_dir() {
+                        std::fs::remove_dir_all(entry)
+                    } else {
+                        std::fs::remove_file(entry)
+                    }
+                });
                 result.map_err(|error| error::io_error("rm", &path, &error))?;
                 Ok(serde_json::Value::Null)
             }
@@ -2462,17 +2099,8 @@ mod fs {
                 } else {
                     None
                 };
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(recursive);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt as _;
-                    builder.mode(mode);
-                }
-                #[cfg(not(unix))]
-                let _ = mode;
-                builder
-                    .create(&path)
+                access
+                    .make_directory(Path::new(&path), recursive, mode)
                     .map_err(|error| error::io_error("mkdir", &path, &error))?;
                 Ok(first_created
                     .map(serde_json::Value::String)
@@ -2481,13 +2109,19 @@ mod fs {
             "rename" => {
                 let from = arg_str(&args, 0).unwrap_or_default();
                 let to = arg_str(&args, 1).unwrap_or_default();
-                std::fs::rename(&from, &to)
+                access
+                    .with_parent(Path::new(&from), |source| {
+                        access.with_parent(Path::new(&to), |destination| {
+                            std::fs::rename(source, destination)
+                        })
+                    })
                     .map_err(|error| error::io_error("rename", &from, &error))?;
                 Ok(serde_json::Value::Null)
             }
             "realpath" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
-                let resolved = std::fs::canonicalize(&path)
+                let resolved = access
+                    .with_existing(Path::new(&path), |entry| entry.canonicalize())
                     .map_err(|error| error::io_error("realpath", &path, &error))?;
                 Ok(serde_json::Value::String(
                     resolved.to_string_lossy().into_owned(),
@@ -2499,7 +2133,10 @@ mod fs {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                    access
+                        .with_existing(Path::new(&path), |entry| {
+                            std::fs::set_permissions(entry, std::fs::Permissions::from_mode(mode))
+                        })
                         .map_err(|error| error::io_error("chmod", &path, &error))?;
                 }
                 #[cfg(not(unix))]
@@ -2521,47 +2158,13 @@ mod fs {
                 let from = arg_str(&args, 0).unwrap_or_default();
                 let to = arg_str(&args, 1).unwrap_or_default();
                 let exclusive = arg_num(&args, 2).unwrap_or(0.0) as i32 & 1 != 0;
-                if exclusive {
-                    use std::io::Write as _;
-                    let mut source = std::fs::File::open(&from)
-                        .map_err(|error| error::io_error("open", &from, &error))?;
-                    let mut target = match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&to)
-                    {
-                        Ok(target) => target,
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let mut value = error::node_error(
-                                "Error",
-                                format!("EEXIST: file already exists, copyfile '{from}' -> '{to}'"),
-                                Some("EEXIST"),
-                                Some(-17),
-                                Some("copyfile"),
-                                Some(from.as_str()),
-                            );
-                            if let Some(map) = value.as_object_mut() {
-                                map.insert(
-                                    "dest".to_owned(),
-                                    serde_json::Value::String(to.clone()),
-                                );
-                            }
-                            return Err(value);
-                        }
-                        Err(error) => return Err(error::io_error("open", &to, &error)),
-                    };
-                    std::io::copy(&mut source, &mut target)
-                        .map_err(|error| error::io_error("copyfile", &to, &error))?;
-                    let _ = target.flush();
-                } else {
-                    std::fs::copy(&from, &to)
-                        .map_err(|error| error::io_error("copyfile", &from, &error))?;
-                }
+                copy_file(&from, &to, exclusive, access)?;
                 Ok(serde_json::Value::Null)
             }
             "readlink" => {
                 let path = arg_str(&args, 0).unwrap_or_default();
-                let target = std::fs::read_link(&path)
+                let target = access
+                    .with_parent(Path::new(&path), |entry| std::fs::read_link(entry))
                     .map_err(|error| error::io_error("readlink", &path, &error))?;
                 Ok(serde_json::Value::String(
                     target.to_string_lossy().into_owned(),
@@ -2572,12 +2175,19 @@ mod fs {
                 let path = arg_str(&args, 1).unwrap_or_default();
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(&target, &path)
+                    access
+                        .with_parent(Path::new(&path), |entry| {
+                            std::os::unix::fs::symlink(&target, entry)
+                        })
                         .map_err(|error| error::io_error("symlink", &path, &error))?;
                 }
                 #[cfg(windows)]
                 {
-                    let is_dir = Path::new(&target).is_dir();
+                    let is_dir = Path::new(&path)
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .join(&target)
+                        .is_dir();
                     let result = if is_dir {
                         std::os::windows::fs::symlink_dir(&target, &path)
                     } else {
@@ -2763,7 +2373,10 @@ mod fs {
     ///
     /// 每次都先 `create_dir` 再尝试设成 0700（Unix；设置失败被忽略）。重试只针对 `EEXIST`；
     /// 10 次都撞名字时返回合成的 `EACCES ... mkdtemp` 错误。
-    fn mkdtemp(prefix: &str) -> Result<String, serde_json::Value> {
+    fn mkdtemp(
+        prefix: &str,
+        access: &super::policy::FsAccess,
+    ) -> Result<String, serde_json::Value> {
         const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         for _ in 0..10 {
             let mut random = [0u8; 6];
@@ -2772,19 +2385,18 @@ mod fs {
                 .iter()
                 .map(|byte| CHARS[*byte as usize % CHARS.len()] as char)
                 .collect();
-            let candidate = format!("{prefix}{suffix}");
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        let _ = std::fs::set_permissions(
-                            &candidate,
-                            std::fs::Permissions::from_mode(0o700),
-                        );
-                    }
-                    return Ok(candidate);
-                }
+            let requested = format!("{prefix}{suffix}");
+            let candidate = access
+                .checked_path(&requested, super::Access::Write, false)
+                .map_err(|failure| error::io_error("mkdtemp", prefix, &failure))?;
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match access.with_parent(&candidate, |entry| builder.create(entry)) {
+                Ok(()) => return Ok(candidate.to_string_lossy().into_owned()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error::io_error("mkdtemp", prefix, &error)),
             }
@@ -2799,24 +2411,82 @@ mod fs {
         ))
     }
 
+    fn copy_file(
+        from: &str,
+        to: &str,
+        exclusive: bool,
+        access: &super::policy::FsAccess,
+    ) -> Result<(), serde_json::Value> {
+        if exclusive || !access.config.trusted_compatibility {
+            let mut source = access
+                .open_file(from, std::fs::OpenOptions::new().read(true))
+                .map_err(|error| error::io_error("open", from, &error))?;
+            let mut options = std::fs::OpenOptions::new();
+            options
+                .write(true)
+                .create_new(exclusive)
+                .create(!exclusive)
+                .truncate(!exclusive);
+            let mut target = match access.open_file(to, &mut options) {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut value = error::node_error(
+                        "Error",
+                        format!("EEXIST: file already exists, copyfile '{from}' -> '{to}'"),
+                        Some("EEXIST"),
+                        Some(-17),
+                        Some("copyfile"),
+                        Some(from),
+                    );
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert("dest".to_owned(), serde_json::Value::String(to.to_owned()));
+                    }
+                    return Err(value);
+                }
+                Err(error) => return Err(error::io_error("open", to, &error)),
+            };
+            std::io::copy(&mut source, &mut target)
+                .map_err(|error| error::io_error("copyfile", to, &error))?;
+            if !exclusive {
+                target
+                    .set_permissions(
+                        source
+                            .metadata()
+                            .map_err(|error| error::io_error("copyfile", from, &error))?
+                            .permissions(),
+                    )
+                    .map_err(|error| error::io_error("copyfile", to, &error))?;
+            }
+        } else {
+            std::fs::copy(from, to).map_err(|error| error::io_error("copyfile", from, &error))?;
+        }
+        Ok(())
+    }
+
+    fn read_file(path: &str, access: &super::policy::FsAccess) -> std::io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut source = access.open_file(path, std::fs::OpenOptions::new().read(true))?;
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// `__kiana_host.read(path)`：CJS 源码；ESM（`.mjs` 或 `type: module` 的 `.js`）返回 `None`。
     ///
     /// - `node:<name>` 一律返回 `None`：内建模块从 `__kiana_node_shims` 取，不按文件读；
-    /// - 模块名可能带 `?v=<gen>-<seq>` 缓存键（`loader_impl` 的入口命名），读取前截掉；
     /// - 读取失败返回 Node 错误（syscall `open`），由调用点抛出；
     /// - 内容用 `from_utf8_lossy`：非 UTF-8 字节变成 U+FFFD，再交给 JS 求值；
     /// - `None` 让 `cjs.js` 按 ESM 处理（直接 `require` 时抛 `ERR_REQUIRE_ESM`）。
-    pub fn read_module_source(path: &str) -> Result<Option<String>, serde_json::Value> {
+    pub fn read_module_source(
+        path: &str,
+        access: &super::policy::FsAccess,
+    ) -> Result<Option<String>, serde_json::Value> {
         if path.starts_with("node:") {
             return Ok(None);
         }
-        let cleaned = match path.split_once("?v=") {
-            Some((base, _)) => base,
-            None => path,
-        };
         let bytes =
-            std::fs::read(cleaned).map_err(|error| error::io_error("open", cleaned, &error))?;
-        if is_esm_path(cleaned) {
+            read_file(path, access).map_err(|error| error::io_error("open", path, &error))?;
+        if is_esm_path(path) {
             return Ok(None);
         }
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
@@ -2864,12 +2534,8 @@ mod fs {
 
     // ---- fs.promises 的宿主 kind -----------------------------------------
 
-    /// `__kiana.promise("fs", { op, ... })`：结果 resolve，错误 reject 成 Node 错误 JSON。
-    ///
-    /// 处理器只解析 payload，然后把同步调用放进 `spawn_local` 并立即返回；promise 的
-    /// resolve/reject 由任务通过 `completion_sender()` 投递。任务里没有 `.await`，所以一次
-    /// 大文件读写会占住 LocalSet 线程直到完成，期间其它本地任务无法推进。
-    pub fn handle_fs_kind(call: HostCall<'_>) -> EngineResult<()> {
+    /// `__kiana.promise("fs", { op, ... })` 在线程池执行磁盘操作。
+    pub fn handle_fs_kind(call: HostCall<'_>, access: super::policy::FsAccess) -> EngineResult<()> {
         let payload: serde_json::Value = call.payload_json()?;
         let operation = payload
             .get("op")
@@ -2881,74 +2547,105 @@ mod fs {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         let sender = call.completion_sender();
+        let shutdown = call.shutdown_token();
         let id = call.id();
         tokio::task::spawn_local(async move {
-            let args_text = args.to_string();
-            match fs_sync(&operation, &args_text) {
-                Ok(value) => {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let mut worker = tokio::task::spawn_blocking(move || fs_op(&operation, args, &access));
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    worker.abort();
+                    return;
+                }
+                result = &mut worker => result,
+            };
+            match result {
+                Ok(Ok(value)) => {
                     sender.resolve(id, HostValue::Json(value));
                 }
-                Err(error_value) => {
-                    sender.reject(id, HostValue::Json(error_value));
+                Ok(Err(error)) => {
+                    sender.reject(id, HostValue::Json(error));
+                }
+                Err(error) => {
+                    sender.reject_message(id, error.to_string());
                 }
             }
         });
         Ok(())
     }
 
-    /// `__kiana.promise("watch", { path, onEvent })`。
-    ///
-    /// 成功时立即 resolve `{ handle }`，之后事件由 `onEvent` 推送：`{type:"change",
-    /// eventType, filename}`（`eventType` 是 `"change"`/`"rename"`）。notify 的监听回调把
-    /// 事件写进 `std::sync::mpsc` 通道，由 `spawn_local` 任务里的轮询循环读取
-    /// （每 5ms `try_recv` 一次），因此投递延迟受这个周期影响。
-    ///
-    /// 失败路径：`start_watcher` 在创建失败时会**同步**调用错误回调（往 `tx` 里写一条
-    /// error 事件），但此时接收端 `rx` 尚未移入任务、随函数返回被丢弃，所以 JS 只能看到
-    /// promise 的 reject，看不到事件。reject 的错误固定是 `ENOENT ... watch`，不区分真实原因。
+    /// `__kiana.promise("watch", { path, onEvent })` 注册监听并通过通道转发后续事件。
     pub fn handle_watch_kind(
         call: HostCall<'_>,
         state: &Rc<RefCell<FsWatchState>>,
+        access: super::policy::FsAccess,
     ) -> EngineResult<()> {
         let path = call
             .payload()
             .as_object()
             .and_then(|payload| payload.get::<_, Option<String>>("path").ok().flatten())
             .unwrap_or_default();
+        let path = match access.checked_path_text(&path, super::Access::Read, true) {
+            Ok(path) => path,
+            Err(failure) => {
+                super::reject_io(&call, "watch", &path, &failure);
+                return Ok(());
+            }
+        };
         let on_event: Function<'_> = super::payload_function(&call, "onEvent")?;
         let callback = call.completion_sender().capture(on_event);
         let sender = call.completion_sender();
         let id = call.id();
-        let closed = Arc::new(AtomicBool::new(false));
-        let handle = state.borrow_mut().allocate(Arc::clone(&closed));
-
-        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-        let event_tx = tx.clone();
-        let error_tx = tx.clone();
-        let watcher = start_watcher(
-            &path,
-            move |event_type, filename| {
-                let _ = event_tx.send(serde_json::json!({
-                    "type": "change",
-                    "eventType": event_type.as_str(),
-                    "filename": filename,
-                }));
-            },
-            move || {
-                let _ = error_tx.send(serde_json::json!({
-                    "type": "error",
-                    "message": "ENOENT: no such file or directory, watch",
-                    "code": "ENOENT",
-                }));
-            },
-        );
+        let token = call.shutdown_token().child_token();
+        let (event_tx, mut rx) = mpsc::unbounded_channel();
+        let error_tx = event_tx.clone();
+        let original = Path::new(&path);
+        let watcher = access.with_existing(original, |entry| {
+            let registered_name = (entry != original && !entry.is_dir())
+                .then(|| {
+                    entry
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .flatten();
+            let original_name = original
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            Ok(start_watcher(
+                entry,
+                move |event_type, filename| {
+                    let filename = if registered_name.is_some() && filename == registered_name {
+                        original_name.clone()
+                    } else {
+                        filename
+                    };
+                    let _ = event_tx.send(serde_json::json!({
+                        "type": "change",
+                        "eventType": event_type.as_str(),
+                        "filename": filename,
+                    }));
+                },
+                move || {
+                    let _ = error_tx.send(serde_json::json!({
+                        "type": "error",
+                        "message": "ENOENT: no such file or directory, watch",
+                        "code": "ENOENT",
+                    }));
+                },
+            ))
+        });
+        let watcher = match watcher {
+            Ok(watcher) => watcher,
+            Err(failure) => {
+                super::reject_io(&call, "watch", &path, &failure);
+                return Ok(());
+            }
+        };
 
         let Some(watcher) = watcher else {
-            let _ = tx.send(serde_json::json!({
-                "type": "error",
-                "message": "ENOENT: no such file or directory, watch",
-                "code": "ENOENT",
-            }));
             sender.reject(
                 id,
                 HostValue::Json(error::node_error(
@@ -2963,44 +2660,36 @@ mod fs {
             return Ok(());
         };
 
+        let handle = state.borrow().allocate(token.clone());
         sender.resolve(id, HostValue::Json(serde_json::json!({ "handle": handle })));
         let state = Rc::clone(state);
-        // 轮询循环必须持有 `watcher`：它一旦被丢弃，notify 的底层监听就停止。`try_recv`
-        // 一次排空所有已到达事件；没有事件时睡 5ms，避免忙转。
         tokio::task::spawn_local(async move {
             let _watcher = watcher;
             loop {
-                if closed.load(Ordering::SeqCst) {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    event = rx.recv() => {
+                        let Some(event) = event else { break };
+                        if !callback.invoke(vec![HostValue::Json(event)]) {
+                            break;
+                        }
+                    }
                 }
-                let mut drained = false;
-                while let Ok(event) = rx.try_recv() {
-                    drained = true;
-                    callback.invoke(vec![HostValue::Json(event)]);
-                }
-                if drained {
-                    continue;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            state.borrow_mut().closed.borrow_mut().remove(&handle);
+            state.borrow().watchers.borrow_mut().remove(&handle);
         });
         Ok(())
     }
 
-    /// `fs.watch` 的 close：置位停止标志，返回该 handle 是否存在。
-    ///
-    /// 登记项在这里就被移除（轮询任务结束时还会再移除一次，幂等），所以重复 close 返回
-    /// `false`。任务可能正处在 5ms 的 sleep 中，最多再等一个周期才观察到标志。
+    /// 停止监听并移除句柄。
     pub fn close_watch(state: &Rc<RefCell<FsWatchState>>, handle: u64) -> bool {
-        let state_ref = state.borrow();
-        let mut watchers = state_ref.closed.borrow_mut();
-        match watchers.remove(&handle) {
-            Some(flag) => {
-                flag.store(true, Ordering::SeqCst);
-                true
-            }
-            None => false,
+        let token = state.borrow().watchers.borrow_mut().remove(&handle);
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
         }
     }
 
@@ -3009,7 +2698,7 @@ mod fs {
     /// 该函数在创建/注册失败时会**先同步调用 `on_error`** 再返回 `None`，调用方需要知道
     /// 这个时序（见 `handle_watch_kind` 的失败路径）。
     fn start_watcher<L, E>(
-        path: &str,
+        path: &Path,
         listener: L,
         on_error: E,
     ) -> Option<notify::RecommendedWatcher>
@@ -3066,36 +2755,106 @@ mod child {
     /// `kill_child`/`write_child`/`end_child_stdin` 返回 `false`。
     #[derive(Default)]
     pub struct ChildState {
-        senders: RefCell<HashMap<u64, mpsc::UnboundedSender<ChildCommand>>>,
+        senders: RefCell<HashMap<u64, ChildRegistration>>,
         next: AtomicU64,
     }
 
+    struct ChildRegistration {
+        pid: u32,
+        principal: String,
+        sender: mpsc::UnboundedSender<ChildCommand>,
+    }
+
     impl ChildState {
-        fn allocate(&self, sender: mpsc::UnboundedSender<ChildCommand>) -> u64 {
+        fn allocate(
+            &self,
+            pid: u32,
+            principal: String,
+            sender: mpsc::UnboundedSender<ChildCommand>,
+        ) -> u64 {
             let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-            self.senders.borrow_mut().insert(id, sender);
+            self.senders.borrow_mut().insert(
+                id,
+                ChildRegistration {
+                    pid,
+                    principal,
+                    sender,
+                },
+            );
             id
         }
 
         fn remove(&self, id: u64) {
             self.senders.borrow_mut().remove(&id);
         }
+    }
 
-        fn write_stdin(&self, id: u64, bytes: Vec<u8>) -> bool {
-            let sender = self.senders.borrow().get(&id).cloned();
-            match sender {
-                Some(sender) => sender.send(ChildCommand::Write(bytes)).is_ok(),
-                None => false,
-            }
+    struct ManagedChild {
+        child: tokio::process::Child,
+        group_pid: Option<u32>,
+    }
+
+    impl ManagedChild {
+        fn disarm(&mut self) {
+            self.group_pid = None;
         }
 
-        fn end_stdin(&self, id: u64) -> bool {
-            let sender = self.senders.borrow().get(&id).cloned();
-            match sender {
-                Some(sender) => sender.send(ChildCommand::EndStdin).is_ok(),
-                None => false,
+        fn terminate(&mut self) {
+            if let Some(pid) = self.group_pid.take() {
+                #[cfg(unix)]
+                if let Ok(pid) = checked_pid(f64::from(pid)) {
+                    // SAFETY: the checked child PID identifies its dedicated group when negated.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+                #[cfg(not(unix))]
+                let _ = pid;
+                let _ = self.child.start_kill();
             }
         }
+    }
+
+    impl Drop for ManagedChild {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    fn spawn_managed(
+        program: &str,
+        args: &[String],
+        options: &SpawnOptions,
+    ) -> std::io::Result<ManagedChild> {
+        #[cfg(unix)]
+        let child = if options.detached {
+            // The core helper uses setsid here, which also creates a new process group.
+            kiana_core::child_process::spawn_process(program, args, options)?
+        } else {
+            use std::process::Stdio;
+            let stdio = |mode| match mode {
+                StdioMode::Ignore => Stdio::null(),
+                StdioMode::Pipe => Stdio::piped(),
+                StdioMode::Inherit => Stdio::inherit(),
+            };
+            let mut command = tokio::process::Command::new(program);
+            command
+                .args(args)
+                .process_group(0)
+                .kill_on_drop(true)
+                .stdin(stdio(options.stdin))
+                .stdout(stdio(options.stdout))
+                .stderr(stdio(options.stderr));
+            if let Some(cwd) = &options.cwd {
+                command.current_dir(cwd);
+            }
+            if let Some(env) = &options.env {
+                command.env_clear().envs(env.iter().cloned());
+            }
+            command.spawn()?
+        };
+        #[cfg(not(unix))]
+        let child = kiana_core::child_process::spawn_process(program, args, options)?;
+        let group_pid = child.id();
+        Ok(ManagedChild { child, group_pid })
     }
 
     /// 解析 `stdio` 选项：数组逐项取，字符串一般化到三项，其它情况默认全 `pipe`。
@@ -3191,6 +2950,7 @@ mod child {
     pub fn handle_spawn_kind(
         call: HostCall<'_>,
         state: &Rc<RefCell<ChildState>>,
+        access: super::policy::FsAccess,
     ) -> EngineResult<()> {
         let payload: serde_json::Value = call.payload_json()?;
         let command = payload
@@ -3212,10 +2972,27 @@ mod child {
             .get("options")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        let cwd = match checked_spawn_cwd(&access, &options) {
+            Ok(cwd) => cwd,
+            Err(failure) => {
+                super::reject_io(&call, "spawn", &command, &failure);
+                return Ok(());
+            }
+        };
+        let principal = super::principal(call.ctx());
+        if principal.is_empty() && !access.config.trusted_compatibility {
+            let failure = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "missing extension module identity",
+            );
+            super::reject_io(&call, "spawn", &command, &failure);
+            return Ok(());
+        }
         let on_event: Function<'_> = super::payload_function(&call, "onEvent")?;
         let callback = call.completion_sender().capture(on_event);
         let sender = call.completion_sender();
         let id = call.id();
+        let shutdown = call.shutdown_token();
 
         let shell = match options.get("shell") {
             Some(serde_json::Value::String(text)) => Some(text.clone()),
@@ -3236,10 +3013,7 @@ mod child {
 
         let stdio = stdio_modes(options.get("stdio").unwrap_or(&serde_json::Value::Null));
         let spawn_options = SpawnOptions {
-            cwd: options
-                .get("cwd")
-                .and_then(|value| value.as_str())
-                .map(PathBuf::from),
+            cwd: Some(cwd),
             stdin: stdio[0],
             stdout: stdio[1],
             stderr: stdio[2],
@@ -3251,14 +3025,14 @@ mod child {
                 .get("windowsHide")
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false),
-            env: options.get("env").and_then(env_from),
+            env: Some(options.get("env").and_then(env_from).unwrap_or_default()),
         };
 
-        match kiana_core::child_process::spawn_process(&program, &args, &spawn_options) {
-            Ok(mut child) => {
-                let pid = child.id().unwrap_or(0);
+        match spawn_managed(&program, &args, &spawn_options) {
+            Ok(mut task) => {
+                let pid = task.group_pid.unwrap_or(0);
                 let (command_tx, mut command_rx) = mpsc::unbounded_channel();
-                let handle = state.borrow_mut().allocate(command_tx);
+                let handle = state.borrow().allocate(pid, principal, command_tx);
                 sender.resolve(
                     id,
                     HostValue::Json(serde_json::json!({ "handle": handle, "pid": pid })),
@@ -3266,39 +3040,43 @@ mod child {
 
                 let state = Rc::clone(state);
                 tokio::task::spawn_local(async move {
-                    let mut stdout = child.stdout.take();
-                    let mut stderr = child.stderr.take();
-                    let mut stdin = child.stdin.take();
+                    let mut stdout = task.child.stdout.take();
+                    let mut stderr = task.child.stderr.take();
+                    let mut stdin = task.child.stdin.take();
                     let mut out_buf = vec![0u8; 65536];
                     let mut err_buf = vec![0u8; 65536];
-                    // 子进程可能先退出、管道里仍有未读数据，所以必须等两个输出流都读到 EOF
-                    // 才发 close；`exited && !out_open && !err_open` 是唯一的退出条件。
+                    // Reap the group leader only after both streams close so its PID
+                    // cannot be recycled while group cleanup is still possible.
                     let mut out_open = stdout.is_some();
                     let mut err_open = stderr.is_some();
-                    let mut exited = false;
-                    let mut exit_status: Option<std::process::ExitStatus> = None;
-
-                    loop {
-                        if exited && !out_open && !err_open {
-                            break;
-                        }
+                    let status = loop {
                         tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break None,
                             command = command_rx.recv() => {
                                 match command {
                                     Some(ChildCommand::Signal(signal)) => {
-                                        send_signal(pid as i32, &signal).ok();
+                                        #[cfg(unix)]
+                                        send_signal(pid as i32, &signal);
+                                        #[cfg(not(unix))]
+                                        {
+                                            let _ = signal;
+                                            let _ = task.child.start_kill();
+                                        }
                                     }
                                     Some(ChildCommand::Write(bytes)) => {
                                         use tokio::io::AsyncWriteExt as _;
                                         if let Some(stream) = stdin.as_mut() {
-                                            let _ = stream.write_all(&bytes).await;
-                                            let _ = stream.flush().await;
+                                            let _ = shutdown.run_until_cancelled(async {
+                                                stream.write_all(&bytes).await?;
+                                                stream.flush().await
+                                            }).await;
                                         }
                                     }
                                     Some(ChildCommand::EndStdin) => {
                                         use tokio::io::AsyncWriteExt as _;
                                         if let Some(mut stream) = stdin.take() {
-                                            let _ = stream.shutdown().await;
+                                            let _ = shutdown.run_until_cancelled(stream.shutdown()).await;
                                         }
                                     }
                                     None => {}
@@ -3356,30 +3134,31 @@ mod child {
                                     }
                                 }
                             }
-                            status = child.wait(), if !exited => {
-                                match status {
-                                    Ok(status) => {
-                                        exited = true;
-                                        exit_status = Some(status);
-                                        if !out_open && !err_open {
-                                            break;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        exited = true;
-                                        callback.invoke(vec![HostValue::Json(serde_json::json!({
-                                            "type": "error",
-                                            "message": error.to_string(),
-                                            "code": "EUNKNOWN",
-                                        }))]);
-                                        if !out_open && !err_open {
-                                            break;
-                                        }
-                                    }
-                                }
+                            status = task.child.wait(), if !out_open && !err_open => {
+                                break Some(status);
                             }
                         }
-                    }
+                    };
+
+                    state.borrow().remove(handle);
+                    let Some(status) = status else {
+                        task.terminate();
+                        let _ = task.child.wait().await;
+                        return;
+                    };
+                    task.disarm();
+                    drop(task);
+                    let exit_status = match status {
+                        Ok(status) => Some(status),
+                        Err(error) => {
+                            callback.invoke(vec![HostValue::Json(serde_json::json!({
+                                "type": "error",
+                                "message": error.to_string(),
+                                "code": "EUNKNOWN",
+                            }))]);
+                            None
+                        }
+                    };
 
                     // `code` 在信号终止时是 null；`signal` 只在 Unix 有值（见 status_signal）。
                     let (code, signal) = match exit_status {
@@ -3396,7 +3175,6 @@ mod child {
                         "code": code,
                         "signal": signal,
                     }))]);
-                    state.borrow_mut().remove(handle);
                 });
             }
             Err(failure) => {
@@ -3433,26 +3211,58 @@ mod child {
 
     /// 信号编号 → 名字。表是硬编码的常用信号，不来自 libc 常量；表外编号返回
     /// `"SIGUNKNOWN"`（这个字符串会原样出现在 `close` 事件的 `signal` 里）。
+    #[cfg(unix)]
     fn signal_name(signal: i32) -> &'static str {
         match signal {
-            1 => "SIGHUP",
-            2 => "SIGINT",
-            3 => "SIGQUIT",
-            6 => "SIGABRT",
-            9 => "SIGKILL",
-            13 => "SIGPIPE",
-            14 => "SIGALRM",
-            15 => "SIGTERM",
-            18 => "SIGCONT",
-            19 => "SIGSTOP",
-            10 => "SIGUSR1",
-            12 => "SIGUSR2",
+            libc::SIGHUP => "SIGHUP",
+            libc::SIGINT => "SIGINT",
+            libc::SIGQUIT => "SIGQUIT",
+            libc::SIGABRT => "SIGABRT",
+            libc::SIGKILL => "SIGKILL",
+            libc::SIGPIPE => "SIGPIPE",
+            libc::SIGALRM => "SIGALRM",
+            libc::SIGTERM => "SIGTERM",
+            libc::SIGCONT => "SIGCONT",
+            libc::SIGSTOP => "SIGSTOP",
+            libc::SIGUSR1 => "SIGUSR1",
+            libc::SIGUSR2 => "SIGUSR2",
             _ => "SIGUNKNOWN",
         }
     }
 
     /// 信号名/数字字符串 → 编号。纯数字（含负数）原样解析；表外名字返回 `None`，调用方
     /// 把它变成 `EINVAL`。与 `signal_name` 一样是硬编码表，不使用 libc 常量。
+    #[cfg(unix)]
+    fn signal_number(signal: &str) -> Option<i32> {
+        let name = signal.trim();
+        let name = if let Ok(number) = name.parse::<i32>() {
+            return Some(number);
+        } else {
+            name
+        };
+        Some(match name {
+            "SIGHUP" => libc::SIGHUP,
+            "SIGINT" => libc::SIGINT,
+            "SIGQUIT" => libc::SIGQUIT,
+            "SIGILL" => libc::SIGILL,
+            "SIGTRAP" => libc::SIGTRAP,
+            "SIGABRT" => libc::SIGABRT,
+            "SIGBUS" => libc::SIGBUS,
+            "SIGFPE" => libc::SIGFPE,
+            "SIGKILL" => libc::SIGKILL,
+            "SIGUSR1" => libc::SIGUSR1,
+            "SIGSEGV" => libc::SIGSEGV,
+            "SIGUSR2" => libc::SIGUSR2,
+            "SIGPIPE" => libc::SIGPIPE,
+            "SIGALRM" => libc::SIGALRM,
+            "SIGTERM" => libc::SIGTERM,
+            "SIGCONT" => libc::SIGCONT,
+            "SIGSTOP" => libc::SIGSTOP,
+            _ => return None,
+        })
+    }
+
+    #[cfg(windows)]
     fn signal_number(signal: &str) -> Option<i32> {
         let name = signal.trim();
         let name = if let Ok(number) = name.parse::<i32>() {
@@ -3482,83 +3292,107 @@ mod child {
         })
     }
 
-    /// `libc::kill` / `TerminateProcess`，错误按 Node 的 `(errno, code)` 返回。
-    ///
-    /// 未知信号名在系统调用之前就返回 `EINVAL`。Unix 直接 `kill(2)`；Windows 用
-    /// `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess`，**任何**信号名都等同于终止
-    /// 进程，`pid <= 0` 返回 `ESRCH`。错误码经 `error::errno_info` 转换（Unix 是负值）。
-    pub fn send_signal(pid: i32, signal: &str) -> Result<(), (i32, &'static str)> {
-        let Some(number) = signal_number(signal) else {
-            return Err((-22, "EINVAL"));
-        };
-        #[cfg(unix)]
-        {
-            // SAFETY: `kill(2)` 只读取两个整数参数，不解引用指针，也不访问进程内内存。
-            let result = unsafe { libc::kill(pid, number) };
-            if result == 0 {
-                Ok(())
-            } else {
-                let error = std::io::Error::last_os_error();
-                let (errno, code, _) = error::errno_info(&error);
-                Err((errno, code))
-            }
-        }
-        #[cfg(windows)]
-        {
-            let _ = number;
-            if pid <= 0 {
-                return Err((-3, "ESRCH"));
-            }
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::Threading::{
-                OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-            };
-            // SAFETY: process handles returned by OpenProcess are closed below.
-            unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
-                if handle.is_null() {
-                    let error = std::io::Error::last_os_error();
-                    let (errno, code, _) = error::errno_info(&error);
-                    return Err((errno, code));
-                }
-                let result = TerminateProcess(handle, 1);
-                CloseHandle(handle);
-                if result == 0 {
-                    let error = std::io::Error::last_os_error();
-                    let (errno, code, _) = error::errno_info(&error);
-                    return Err((errno, code));
-                }
-            }
-            Ok(())
-        }
-    }
-
-    /// `child.kill([signal])`：把信号命令投给子进程任务，返回是否投递成功。
-    ///
-    /// 只是“命令入队成功”，不代表进程真的收到了信号；handle 未知（已退出并清理）或通道
-    /// 关闭时返回 `false`。默认 `SIGTERM`。
-    pub fn kill_child(state: &Rc<RefCell<ChildState>>, handle: u64, signal: Option<&str>) -> bool {
-        let sender = state.borrow().senders.borrow().get(&handle).cloned();
-        if let Some(sender) = sender {
-            sender
-                .send(ChildCommand::Signal(signal.unwrap_or("SIGTERM").to_owned()))
-                .is_ok()
+    pub(super) fn checked_pid(pid: f64) -> Result<i32, (i32, &'static str)> {
+        if pid.fract() == 0.0 && (2.0..=f64::from(i32::MAX)).contains(&pid) {
+            Ok(pid as i32)
         } else {
-            false
+            Err((-22, "EINVAL"))
         }
     }
 
-    /// `stdin.write(...)`：把字节投给子进程任务，返回命令是否入队。
-    ///
-    /// 同样只表示入队成功；子进程没开 stdin 管道时任务内会静默丢弃（`stdin` 为 `None`）。
-    pub fn write_child(state: &Rc<RefCell<ChildState>>, handle: u64, bytes: Vec<u8>) -> bool {
-        state.borrow().write_stdin(handle, bytes)
+    #[test]
+    fn only_positive_individual_process_ids_are_accepted() {
+        for invalid in [f64::NAN, f64::INFINITY, -2.0, -1.0, 0.0, 1.0, 2.5, 1e20] {
+            assert!(checked_pid(invalid).is_err());
+        }
+        assert_eq!(checked_pid(2.0), Ok(2));
     }
 
-    /// `stdin.end()`：投递关闭命令，返回命令是否入队；重复调用只会让第一次生效
-    /// （任务里 `stdin.take()` 之后为 `None`）。
-    pub fn end_child_stdin(state: &Rc<RefCell<ChildState>>, handle: u64) -> bool {
-        state.borrow().end_stdin(handle)
+    #[cfg(unix)]
+    fn send_signal(pid: i32, signal: &str) {
+        if let (Ok(pid), Some(number)) = (checked_pid(f64::from(pid)), signal_number(signal)) {
+            // SAFETY: the PID and signal were checked and the caller holds the unreaped child.
+            unsafe { libc::kill(pid, number) };
+        }
+    }
+
+    pub(super) fn signal_owned_pid(
+        state: &Rc<RefCell<ChildState>>,
+        principal: &str,
+        pid: i32,
+        signal: &str,
+    ) -> Result<(), (i32, &'static str)> {
+        if signal_number(signal).is_none() {
+            return Err((-22, "EINVAL"));
+        }
+        let state = state.borrow();
+        let registrations = state.senders.borrow();
+        let child = registrations
+            .values()
+            .find(|child| child.pid == pid as u32 && child.principal == principal)
+            .ok_or((-3, "ESRCH"))?;
+        child
+            .sender
+            .send(ChildCommand::Signal(signal.to_owned()))
+            .map_err(|_| (-3, "ESRCH"))
+    }
+
+    fn send_child_command(
+        state: &Rc<RefCell<ChildState>>,
+        principal: &str,
+        handle: u64,
+        command: ChildCommand,
+    ) -> bool {
+        state
+            .borrow()
+            .senders
+            .borrow()
+            .get(&handle)
+            .filter(|child| child.principal == principal)
+            .is_some_and(|child| child.sender.send(command).is_ok())
+    }
+
+    /// A child handle is valid only for the extension that started the child.
+    pub fn kill_child(
+        state: &Rc<RefCell<ChildState>>,
+        principal: &str,
+        handle: u64,
+        signal: Option<&str>,
+    ) -> bool {
+        let signal = signal.unwrap_or("SIGTERM");
+        signal_number(signal).is_some()
+            && send_child_command(
+                state,
+                principal,
+                handle,
+                ChildCommand::Signal(signal.to_owned()),
+            )
+    }
+
+    pub fn write_child(
+        state: &Rc<RefCell<ChildState>>,
+        principal: &str,
+        handle: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
+        send_child_command(state, principal, handle, ChildCommand::Write(bytes))
+    }
+
+    pub fn end_child_stdin(state: &Rc<RefCell<ChildState>>, principal: &str, handle: u64) -> bool {
+        send_child_command(state, principal, handle, ChildCommand::EndStdin)
+    }
+
+    fn checked_spawn_cwd(
+        access: &super::policy::FsAccess,
+        options: &serde_json::Value,
+    ) -> std::io::Result<PathBuf> {
+        use kiana_ext_api::{ExtensionCapability, check_capability};
+        check_capability(&access.config.capabilities, ExtensionCapability::ShellExec)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+        match options.get("cwd").and_then(|value| value.as_str()) {
+            Some(cwd) => access.checked_path(cwd, super::Access::Read, true),
+            None => Ok(access.cwd.clone()),
+        }
     }
 
     /// `__kiana_host.spawnSync(argsJson)`：`spawn_process_sync` 的 JSON 包装。
@@ -3566,7 +3400,10 @@ mod child {
     /// 即使启动失败也返回 `Ok`：错误放在 JSON 的 `error` 字段（Node 的 `spawnSync` 语义，
     /// 不抛异常）。`stdout`/`stderr` 是原始字节的 base64（Node 在没指定 `encoding` 时给
     /// Buffer）；`signal` 字段目前恒为 `null`。`argsJson` 解析失败按 `Null` 处理。
-    pub fn spawn_sync(args_json: &str) -> Result<serde_json::Value, serde_json::Value> {
+    pub fn spawn_sync(
+        args_json: &str,
+        access: &super::policy::FsAccess,
+    ) -> Result<serde_json::Value, serde_json::Value> {
         let payload: serde_json::Value =
             serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
         let command = payload
@@ -3588,6 +3425,8 @@ mod child {
             .get("options")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        let cwd = checked_spawn_cwd(access, &options)
+            .map_err(|failure| error::io_error("spawnSync", &command, &failure))?;
         let shell = match options.get("shell") {
             Some(serde_json::Value::String(text)) => Some(text.clone()),
             Some(serde_json::Value::Bool(true)) => Some(String::new()),
@@ -3606,10 +3445,7 @@ mod child {
         };
         let stdio = stdio_modes(options.get("stdio").unwrap_or(&serde_json::Value::Null));
         let sync_options = SpawnSyncOptions {
-            cwd: options
-                .get("cwd")
-                .and_then(|value| value.as_str())
-                .map(PathBuf::from),
+            cwd: Some(cwd),
             stdin: stdio[0],
             stdout: stdio[1],
             stderr: stdio[2],
@@ -3624,7 +3460,7 @@ mod child {
                 .map(|value| value as u64),
             // Node inherits the *live* `process.env` when `env` is omitted; the JS
             // shim snapshots it into the payload, so we always receive an object.
-            env: options.get("env").and_then(env_from),
+            env: Some(options.get("env").and_then(env_from).unwrap_or_default()),
         };
         let result =
             kiana_core::child_process::spawn_process_sync_bytes(&program, &args, &sync_options);
@@ -3753,16 +3589,6 @@ mod net {
         value
     }
 
-    /// 把 host/port 拼成 `tokio::net` 可解析的地址；裸 IPv6 字面量补方括号
-    /// （`::1` → `[::1]:port`），已经带括号的保持原样。
-    fn bind_address(host: &str, port: u16) -> String {
-        if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        }
-    }
-
     /// `__kiana.promise("net.listen", { port, host, onEvent })`。
     ///
     /// host 缺省 `0.0.0.0`，port 缺省 0（系统分配）。bind 成功后 resolve
@@ -3775,6 +3601,7 @@ mod net {
     pub fn handle_listen_kind(
         call: HostCall<'_>,
         state: &Rc<RefCell<NetState>>,
+        policy: std::sync::Arc<super::policy::JsHostConfig>,
     ) -> EngineResult<()> {
         let payload: serde_json::Value = call.payload_json()?;
         let port = payload
@@ -3787,11 +3614,18 @@ mod net {
             .filter(|host| !host.is_empty())
             .unwrap_or("0.0.0.0")
             .to_owned();
+        if let Err(failure) =
+            super::network::check_host(&policy.capabilities, policy.trusted_compatibility, &host)
+        {
+            super::reject_io(&call, "listen", &host, &failure);
+            return Ok(());
+        }
         let on_event: Function<'_> = payload_function(&call, "onEvent")?;
         let callback = Rc::new(call.completion_sender().capture(on_event));
         let sender = call.completion_sender();
         let id = call.id();
-        let token = CancellationToken::new();
+        let shutdown = call.shutdown_token();
+        let token = shutdown.child_token();
         let handle = state.borrow().new_server_id();
         state
             .borrow()
@@ -3801,10 +3635,23 @@ mod net {
         let state = Rc::clone(state);
 
         tokio::task::spawn_local(async move {
-            let address = bind_address(&host, port);
-            let listener = match tokio::net::TcpListener::bind(address.as_str()).await {
-                Ok(listener) => listener,
-                Err(failure) => {
+            let bound = token
+                .run_until_cancelled(async {
+                    let addresses = super::network::addresses(
+                        &policy.capabilities,
+                        policy.trusted_compatibility,
+                        &host,
+                        port,
+                    )
+                    .await?;
+                    let listener = tokio::net::TcpListener::bind(addresses.as_slice()).await?;
+                    let local = listener.local_addr()?;
+                    std::io::Result::Ok((listener, local))
+                })
+                .await;
+            let (listener, local) = match bound {
+                Some(Ok(bound)) => bound,
+                Some(Err(failure)) => {
                     let (errno, code, description) = error::errno_info(&failure);
                     sender.reject(
                         id,
@@ -3820,22 +3667,8 @@ mod net {
                     state.borrow().servers.borrow_mut().remove(&handle);
                     return;
                 }
-            };
-            let local = match listener.local_addr() {
-                Ok(local) => local,
-                Err(failure) => {
-                    let (errno, code, description) = error::errno_info(&failure);
-                    sender.reject(
-                        id,
-                        HostValue::Json(node_net_error(
-                            code,
-                            description,
-                            errno,
-                            "listen",
-                            &host,
-                            f64::from(port),
-                        )),
-                    );
+                None => {
+                    state.borrow().servers.borrow_mut().remove(&handle);
                     return;
                 }
             };
@@ -3851,6 +3684,7 @@ mod net {
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = token.cancelled() => break,
                     accepted = listener.accept() => {
                         match accepted {
@@ -3859,7 +3693,7 @@ mod net {
                                 let local = stream.local_addr().ok();
                                 let (writer_tx, writer_rx) = mpsc::unbounded_channel();
                                 state.borrow().writers.borrow_mut().insert(socket_id, writer_tx);
-                                let socket_token = CancellationToken::new();
+                                let socket_token = shutdown.child_token();
                                 state.borrow().sockets.borrow_mut().insert(socket_id, socket_token.clone());
                                 callback.invoke(vec![HostValue::Json(serde_json::json!({
                                     "type": "connection",
@@ -3897,6 +3731,7 @@ mod net {
                     }
                 }
             }
+            state.borrow().servers.borrow_mut().remove(&handle);
         });
         Ok(())
     }
@@ -3912,6 +3747,7 @@ mod net {
     pub fn handle_connect_kind(
         call: HostCall<'_>,
         state: &Rc<RefCell<NetState>>,
+        policy: std::sync::Arc<super::policy::JsHostConfig>,
     ) -> EngineResult<()> {
         let payload: serde_json::Value = call.payload_json()?;
         let port = payload
@@ -3924,13 +3760,19 @@ mod net {
             .filter(|host| !host.is_empty())
             .unwrap_or("localhost")
             .to_owned();
+        if let Err(failure) =
+            super::network::check_host(&policy.capabilities, policy.trusted_compatibility, &host)
+        {
+            super::reject_io(&call, "connect", &host, &failure);
+            return Ok(());
+        }
         let on_event: Function<'_> = payload_function(&call, "onEvent")?;
         let callback = Rc::new(call.completion_sender().capture(on_event));
         let sender = call.completion_sender();
         let id = call.id();
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let socket_id = state.borrow().new_socket_id();
-        let token = CancellationToken::new();
+        let token = call.shutdown_token().child_token();
         state
             .borrow()
             .writers
@@ -3944,9 +3786,20 @@ mod net {
         let state = Rc::clone(state);
 
         tokio::task::spawn_local(async move {
-            let address = bind_address(&host, port);
-            match tokio::net::TcpStream::connect(address.as_str()).await {
-                Ok(stream) => {
+            let connection = token
+                .run_until_cancelled(async {
+                    let addresses = super::network::addresses(
+                        &policy.capabilities,
+                        policy.trusted_compatibility,
+                        &host,
+                        port,
+                    )
+                    .await?;
+                    tokio::net::TcpStream::connect(addresses.as_slice()).await
+                })
+                .await;
+            match connection {
+                Some(Ok(stream)) => {
                     let local = stream.local_addr().ok();
                     let peer = stream.peer_addr().ok();
                     sender.resolve(
@@ -3968,9 +3821,10 @@ mod net {
                     }))]);
                     drive_socket(socket_id, stream, callback, state, token, Some(writer_rx)).await;
                 }
-                Err(failure) => {
+                result => {
                     state.borrow().writers.borrow_mut().remove(&socket_id);
                     state.borrow().sockets.borrow_mut().remove(&socket_id);
+                    let Some(Err(failure)) = result else { return };
                     let (errno, code, description) = error::errno_info(&failure);
                     // Only reject: the JS shim emits a single 'error' then
                     // 'close' from the rejection (Node emits each once).
@@ -4013,6 +3867,7 @@ mod net {
         let reader_open = true;
         loop {
             tokio::select! {
+                biased;
                 _ = token.cancelled() => break,
                 command = async {
                     match writer_rx.as_mut() {
@@ -4022,14 +3877,21 @@ mod net {
                 } => {
                     match command {
                         Some(SocketCommand::Write(bytes)) => {
-                            if writer.write_all(&bytes).await.is_err() {
-                                had_error = true;
-                                break;
+                            let write = token.run_until_cancelled(async {
+                                writer.write_all(&bytes).await?;
+                                writer.flush().await
+                            }).await;
+                            match write {
+                                Some(Ok(())) => {}
+                                Some(Err(_)) => {
+                                    had_error = true;
+                                    break;
+                                }
+                                None => break,
                             }
-                            let _ = writer.flush().await;
                         }
                         Some(SocketCommand::Shutdown) => {
-                            let _ = writer.shutdown().await;
+                            let _ = token.run_until_cancelled(writer.shutdown()).await;
                         }
                         None => {
                             writer_rx = None;
@@ -4043,7 +3905,7 @@ mod net {
                                 "type": "end",
                                 "socketId": socket_id,
                             }))]);
-                            let _ = writer.shutdown().await;
+                            let _ = token.run_until_cancelled(writer.shutdown()).await;
                             break;
                         }
                         Ok(count) => {
@@ -4145,6 +4007,7 @@ mod fetch {
     #[derive(Default)]
     pub struct FetchState {
         tokens: RefCell<HashMap<u64, CancellationToken>>,
+        client: Option<reqwest::Client>,
     }
 
     /// `__kiana.promise("fetch", { id, url, method, headers, body, onEvent })`。
@@ -4165,6 +4028,7 @@ mod fetch {
     pub fn handle_fetch_kind(
         call: HostCall<'_>,
         state: &std::rc::Rc<RefCell<FetchState>>,
+        policy: &super::policy::JsHostConfig,
     ) -> EngineResult<()> {
         let payload: serde_json::Value = call.payload_json()?;
         let id = payload
@@ -4176,6 +4040,73 @@ mod fetch {
             .and_then(|value| value.as_str())
             .unwrap_or("")
             .to_owned();
+        let checked_url = match url::Url::parse(&url) {
+            Ok(url) => url,
+            Err(_) => {
+                call.completion_sender().reject(
+                    call.id(),
+                    HostValue::Json(error::node_error(
+                        "TypeError",
+                        format!("Failed to parse URL from {url}"),
+                        Some("ERR_INVALID_URL"),
+                        None,
+                        None,
+                        None,
+                    )),
+                );
+                return Ok(());
+            }
+        };
+        if let Err(failure) = super::network::check_url(
+            &policy.capabilities,
+            policy.trusted_compatibility,
+            &checked_url,
+        ) {
+            call.completion_sender().reject(
+                call.id(),
+                HostValue::Json(error::node_error(
+                    "TypeError",
+                    failure.to_string(),
+                    Some("EACCES"),
+                    Some(-13),
+                    Some("fetch"),
+                    None,
+                )),
+            );
+            return Ok(());
+        }
+        let client = {
+            let mut state = state.borrow_mut();
+            if let Some(client) = state.client.as_ref() {
+                client.clone()
+            } else {
+                let built = super::network::client_builder(
+                    std::sync::Arc::new(policy.capabilities.clone()),
+                    policy.trusted_compatibility,
+                )
+                .build();
+                match built {
+                    Ok(client) => {
+                        state.client = Some(client.clone());
+                        client
+                    }
+                    Err(failure) => {
+                        call.completion_sender().reject(
+                            call.id(),
+                            HostValue::Json(error::node_error(
+                                "TypeError",
+                                format!("fetch client initialization failed: {failure}"),
+                                None,
+                                None,
+                                Some("fetch"),
+                                None,
+                            )),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        };
         let method = payload
             .get("method")
             .and_then(|value| value.as_str())
@@ -4205,12 +4136,24 @@ mod fetch {
         let callback = call.completion_sender().capture(on_event);
         let sender = call.completion_sender();
         let promise_id = call.id();
-        let token = CancellationToken::new();
-        state.borrow().tokens.borrow_mut().insert(id, token.clone());
+        let token = call.shutdown_token().child_token();
+        {
+            use std::collections::hash_map::Entry;
+            let state = state.borrow();
+            let mut tokens = state.tokens.borrow_mut();
+            match tokens.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(token.clone());
+                }
+                Entry::Occupied(_) => {
+                    sender.reject_message(promise_id, "fetch stream id is already active");
+                    return Ok(());
+                }
+            }
+        }
         let state = std::rc::Rc::clone(state);
 
         tokio::task::spawn_local(async move {
-            let client = kiana_core::http_dispatcher::shared_http_client();
             let method = match reqwest::Method::from_bytes(method.as_bytes()) {
                 Ok(method) => method,
                 Err(_) => {
@@ -4229,12 +4172,13 @@ mod fetch {
                     return;
                 }
             };
-            let mut builder = client.request(method, &url);
+            let mut builder = client.request(method, checked_url);
             for (name, value) in &headers {
                 if let (Ok(name), Ok(value)) = (
                     reqwest::header::HeaderName::from_bytes(name.as_bytes()),
                     reqwest::header::HeaderValue::from_str(value),
-                ) {
+                ) && name != reqwest::header::HOST
+                {
                     builder = builder.header(name, value);
                 }
             }
@@ -4263,6 +4207,7 @@ mod fetch {
             };
 
             let response = tokio::select! {
+                biased;
                 _ = token.cancelled() => {
                     sender.reject(
                         promise_id,
@@ -4339,6 +4284,7 @@ mod fetch {
             let mut stream = response.bytes_stream();
             loop {
                 tokio::select! {
+                    biased;
                     _ = token.cancelled() => {
                         callback.invoke(vec![HostValue::Json(serde_json::json!({
                             "type": "error",

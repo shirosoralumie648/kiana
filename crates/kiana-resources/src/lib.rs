@@ -6,7 +6,7 @@
 //!
 //! `source_info` / `diagnostics` / `timings` / `manifest` 是 `kiana-core` 定义的再导出（§3.5）。
 //!
-//! 依赖方向：本 crate 依赖 `kiana-config`/`kiana-theme`/`kiana-ext-api`/`kiana-extensions`，**不**依赖
+//! 依赖方向：本 crate 依赖 `kiana-config`/`kiana-tui::theme`/`kiana-ext-api`/`kiana-extensions`，**不**依赖
 //! `kiana-session`/`kiana-coding-agent`；`kiana-session` 与 `kiana-coding-agent` 反过来依赖本 crate，因此是 DAG。
 //!
 //! 公开面汇总在 [`index`]，由下面的 `pub use index::*;` 抬到 crate 根。
@@ -22,7 +22,7 @@
 //!
 //! # 在系统中的位置
 //!
-//! 上游：`kiana-config`（settings）、`kiana-theme`（主题加载）、`kiana-ext-api` /
+//! 上游：`kiana-config`（settings）、`kiana-tui::theme`（主题加载）、`kiana-ext-api` /
 //! `kiana-extensions`（扩展类型与加载）、`kiana-core`（路径、诊断、来源信息、计时等基础
 //! 实现）。下游：`kiana-session` 构造资源加载器并在创建会话时 reload；`kiana-coding-agent`
 //! 的 package 子命令与 `kiana-interactive` 的交互模式/`/bug` 流程也直接使用本 crate 的
@@ -64,9 +64,11 @@
 //! 安装）；需要理解具体文件格式时按 [`skills`] → [`prompts`] → [`system_prompt`] →
 //! [`loader::context_files`] 的顺序阅读。`diagnostics` / `source_info` / `timings` /
 //! [`manifest`] 只是再导出面，没有逻辑；bug 报告与崩溃日志属于独立辅助链路，可按需阅读。
+pub mod agents;
 pub mod bug_report;
 pub mod crash_log;
 pub mod diagnostics;
+mod directory_scan;
 pub mod footer_data_provider;
 pub mod index;
 pub mod loader;

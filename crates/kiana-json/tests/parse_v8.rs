@@ -2,7 +2,7 @@
 //!
 //! describe: "JSON.parse (V8 compatible)"
 
-use kiana_json::js_object::{stringify, stringify_pretty};
+use kiana_json::js_object::stringify;
 use kiana_json::js_parse::parse;
 use serde_json::Value;
 
@@ -222,13 +222,10 @@ fn unterminated_and_control_character_messages() {
 fn integer_literals_keep_integer_representation() {
     let value = parse(r#"{"a":1,"b":-3,"c":0}"#).unwrap();
     let a = value["a"].as_number().expect("number");
-    // `as_u64`/`as_i64` 可用，且 serde 默认写出不是 `1.0`。
+    // 直接检查整数表示，再校验 JS 写出的文本。
     assert_eq!(a.as_u64(), Some(1));
     assert_eq!(a.as_i64(), Some(1));
-    assert_eq!(
-        serde_json::to_string(&value).unwrap(),
-        r#"{"a":1,"b":-3,"c":0}"#
-    );
+    assert_eq!(stringify(&value), r#"{"a":1,"b":-3,"c":0}"#);
     assert_eq!(value, serde_json::json!({"a":1,"b":-3,"c":0}));
 
     // 下游的强类型结构体（Frame 的 i64、Usage 的 u64）必须能反序列化。
@@ -307,10 +304,13 @@ fn integral_spellings_are_stored_as_integers() {
             "input {input:?} must stay floating point"
         );
     }
-    // 经过 partial-json 回退的整数值也保留整数表示（`[1e2,3]` -> `[100,3]`）。
-    let (value, from_strict) = kiana_json::js_parse::parse_streaming("[1e2,3]");
-    assert!(from_strict);
-    assert_eq!(serde_json::to_string(&value).unwrap(), "[100,3]");
+    // 完整解析和部分回退都保留整数表示。
+    for (input, complete) in [("[1e2,3]", true), ("[1e2,3", false)] {
+        let (value, from_strict) = kiana_json::js_parse::parse_streaming(input);
+        assert_eq!(from_strict, complete);
+        assert_eq!(value, serde_json::json!([100, 3]));
+        assert_eq!(stringify(&value), "[100,3]");
+    }
 
     // 下游的强类型结构体（kiana-chord 的 Frame id）必须接受这些拼写。
     #[derive(serde::Deserialize, Debug, PartialEq)]
@@ -386,39 +386,14 @@ fn parsed_objects_enumerate_in_javascript_key_order() {
 
 #[test]
 fn deep_nesting_does_not_overflow_the_stack() {
-    // V8 实测 5,000,000 层；旧的递归实现在 release 下 ~16k 层、debug 下 ~4k 层就 abort。
-    //
-    // 本测试验证的是 **crate 自己的遍历**不再是递归的（`parse`/`stringify`/
-    // `sort_js_keys`/`deep_equal`/partial 解析器都是显式栈）。`serde_json::Value` 的 `Drop`
-    // 仍是递归的（外部类型，见 js_object 模块文档），所以这里在 64 MB 栈的线程里跑，
-    // 让断言只反映本 crate 的行为。
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            const DEPTH: usize = 200_000;
-            let text = format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
-            let value = parse(&text).expect("deep arrays parse");
-            assert_eq!(stringify(&value).len(), DEPTH * 2);
-            // pretty 的缩进量随深度平方增长，深输入只验证「不 abort」。
-            // 深输入的 pretty 输出随深度平方增长（每级缩进），只验证不 abort、形状正确。
-            let n = 200usize;
-            let shallow = parse(&format!("{}{}", "[".repeat(n), "]".repeat(n))).unwrap();
-            let pretty = stringify_pretty(&shallow, 2);
-            assert!(pretty.starts_with("[\n  [\n"));
-            assert!(pretty.ends_with("]\n]"));
-            assert_eq!(pretty.matches('[').count(), n);
-            let sorted = kiana_json::js_object::sort_js_keys(&value);
-            assert!(kiana_json::js_object::deep_equal(&value, &sorted));
-            let (streamed, _) = kiana_json::js_parse::parse_streaming(&text);
-            assert!(streamed.is_array());
-            drop(sorted);
-
-            // 超长对象链（键序重排同样是迭代的）。
-            let text = format!("{}1{}", "{\"a\":".repeat(50_000), "}".repeat(50_000));
-            let value = parse(&text).expect("deep objects parse");
-            assert!(stringify(&value).starts_with("{\"a\":"));
-        })
-        .expect("thread spawns")
-        .join()
-        .expect("deep nesting handled without aborting");
+    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+        for depth in [512, 513, 200_000] {
+            let text = format!("{}0{}", open.repeat(depth), close.repeat(depth));
+            assert_eq!(parse(&text).is_ok(), depth <= 512);
+            assert_eq!(
+                kiana_json::js_parse::partial::parse_partial(&text).is_ok(),
+                depth <= 512
+            );
+        }
+    }
 }

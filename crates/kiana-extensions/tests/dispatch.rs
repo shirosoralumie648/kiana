@@ -188,9 +188,12 @@ fn extension(path: &str, handlers: Vec<(&str, ExtensionHandler)>) -> Extension {
         source_info: source_info(path),
         handlers: map,
         tools: IndexMap::new(),
+        #[cfg(feature = "tui")]
         message_renderers: IndexMap::new(),
+        #[cfg(feature = "tui")]
         tool_renderers: None,
         markdown_transformer: None,
+        #[cfg(feature = "tui")]
         entry_renderers: None,
         commands: IndexMap::new(),
         flags: IndexMap::new(),

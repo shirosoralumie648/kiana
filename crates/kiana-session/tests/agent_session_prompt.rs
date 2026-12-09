@@ -530,7 +530,7 @@ async fn includes_a_custom_message_sent_without_trigger_turn_in_the_first_reques
             let sink = Arc::clone(&sink);
             let messages = input.context.as_context().messages.clone();
             async move {
-                *sink.lock().unwrap() = serde_json::to_string(&messages)
+                *sink.lock().unwrap() = common::json_text(&messages)
                     .unwrap_or_default()
                     .contains("context from handler");
                 faux_assistant_message("done", Default::default())

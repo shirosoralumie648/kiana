@@ -12,9 +12,11 @@
 
 #![cfg(feature = "wasm")]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use kiana_codemode::prelude::PRELUDE_HASH;
 use kiana_codemode::runtime::protocol::{
     HostResult, HostToWorkerMessage, VmDeterministic, VmGlobalInfo, VmStartData, VmToolInfo,
     WorkerDoneOutcome, WorkerToHostMessage,
@@ -23,6 +25,7 @@ use kiana_codemode::runtime::vm::{
     DETERMINISTIC_VERSION, JOBS_PER_POLL, MAX_STACK_SIZE, QUICKJS_VERSION, QUICKJS_WASI_VERSION,
     StartVmError, StartVmOptions, VmSession, start_vm,
 };
+use kiana_codemode::types::CodemodeOutputItem;
 use kiana_codemode::wasm::load_quickjs_wasm;
 
 /// spec §7.8 的 `STARTED_AT`：`Date.UTC(2026, 0, 15, 10, 0, 0)`。
@@ -52,6 +55,18 @@ type Sink = Arc<Mutex<Vec<WorkerToHostMessage>>>;
 struct Harness {
     session: VmSession,
     messages: Sink,
+}
+
+#[tokio::test]
+async fn deterministic_sleep_rejects_without_issuing_a_host_call() {
+    let mut harness = start(Options::new("await sleep(1);")).await;
+    assert!(
+        harness
+            .error()
+            .contains("unavailable in deterministic runs")
+    );
+    assert!(harness.calls().is_empty());
+    harness.session.dispose();
 }
 
 impl Harness {
@@ -192,6 +207,7 @@ struct Options {
     max_stack_size: Option<usize>,
     interrupt_budget: Option<u32>,
     should_interrupt: Arc<dyn Fn() -> bool + Send + Sync>,
+    force_stop: Arc<AtomicBool>,
 }
 
 impl Options {
@@ -220,6 +236,7 @@ impl Options {
             max_stack_size: None,
             interrupt_budget: None,
             should_interrupt: Arc::new(|| false),
+            force_stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -298,6 +315,7 @@ async fn start(options: Options) -> Harness {
             sink.lock().expect("messages").push(message);
         }),
         should_interrupt: options.should_interrupt,
+        force_stop: options.force_stop,
     })
     .await;
     match session {
@@ -329,6 +347,7 @@ async fn start_result(options: Options) -> Result<Harness, StartVmError> {
             sink.lock().expect("messages").push(message);
         }),
         should_interrupt: options.should_interrupt,
+        force_stop: options.force_stop,
     })
     .await;
     session.map(|session| Harness { session, messages })
@@ -371,7 +390,7 @@ async fn clock_and_random_are_deterministic() {
     assert_eq!(
         harness.fingerprint(),
         format!(
-            "quickjs-wasi {QUICKJS_WASI_VERSION}, quickjs {QUICKJS_VERSION}, prelude 8c6c9242, deterministic {DETERMINISTIC_VERSION}, stack {MAX_STACK_SIZE}, heap none, budget none"
+            "quickjs-wasi {QUICKJS_WASI_VERSION}, quickjs {QUICKJS_VERSION}, prelude {PRELUDE_HASH}, deterministic {DETERMINISTIC_VERSION}, stack {MAX_STACK_SIZE}, heap none, budget none"
         )
     );
     // `started` → `done` → 收尾 `idle`（seq 0）。
@@ -607,7 +626,7 @@ async fn fingerprint_captures_heap_and_budget() {
     assert_eq!(
         fingerprint,
         format!(
-            "quickjs-wasi {QUICKJS_WASI_VERSION}, quickjs {QUICKJS_VERSION}, prelude 8c6c9242, deterministic {DETERMINISTIC_VERSION}, stack {MAX_STACK_SIZE}, heap 67108864, budget 50000"
+            "quickjs-wasi {QUICKJS_WASI_VERSION}, quickjs {QUICKJS_VERSION}, prelude {PRELUDE_HASH}, deterministic {DETERMINISTIC_VERSION}, stack {MAX_STACK_SIZE}, heap 67108864, budget 50000"
         )
     );
 
@@ -883,6 +902,113 @@ async fn syntax_error_skips_the_run() {
     );
 }
 
+#[tokio::test]
+async fn collections_keep_entries_in_text_and_return_values() {
+    let mut harness = start(Options::new(
+        r#"
+            const value = new Map([[1, new Set(["x", "x", "y"])], ["1", [true]]]);
+            text(value);
+            return { value, empty: new Set() };
+        "#,
+    ))
+    .await;
+    assert_eq!(
+        harness.outputs(),
+        [CodemodeOutputItem::text(r#"[[1,["x","y"]],["1",[true]]]"#)]
+    );
+    assert_eq!(
+        harness.json_value(),
+        serde_json::json!({ "value": [[1, ["x", "y"]], ["1", [true]]], "empty": [] })
+    );
+    harness.session.dispose();
+}
+
+#[tokio::test]
+async fn unawaited_promise_values_suggest_awaiting_them() {
+    for code in [
+        "return Promise.resolve(42);",
+        "return new Promise(() => {});",
+        "const later = tools.echo(42); return later;",
+        "await Promise.resolve(); return { nested: Promise.resolve(42) };",
+        "text(new Set([Promise.resolve(42)]));",
+    ] {
+        let mut harness = start(Options::new(code)).await;
+        let error = harness.error();
+        assert!(error.contains("unawaited Promise"), "{code}: {error}");
+        assert!(error.contains("Await it"), "{code}: {error}");
+        harness.session.dispose();
+    }
+}
+
+#[tokio::test]
+async fn awaited_tool_results_and_thenables_remain_usable() {
+    let mut awaited = start(Options::new("return await tools.echo(42);")).await;
+    awaited.deliver_ok(1, "42", Some(1), None);
+    assert_eq!(awaited.json_value(), serde_json::json!(42));
+    assert!(awaited.outputs().is_empty());
+    awaited.session.dispose();
+
+    let mut thenable = start(Options::new("return { then(resolve) { resolve(42); } }; ")).await;
+    assert_eq!(thenable.json_value(), serde_json::json!(42));
+    thenable.session.dispose();
+
+    let mut adopted = start(Options::new("await 0; return Promise.resolve(42);")).await;
+    assert_eq!(adopted.json_value(), serde_json::json!(42));
+    adopted.session.dispose();
+}
+
+#[tokio::test]
+async fn detached_rejections_warn_before_done_but_handled_rejections_do_not() {
+    let mut harness = start(Options::new(
+        r#"
+            const handled = Promise.reject(new Error("caught"));
+            Promise.resolve().then(() => handled.catch(() => {}));
+            Promise.resolve().then(() => { throw new Error("detached failure"); });
+            return 42;
+        "#,
+    ))
+    .await;
+    assert_eq!(harness.types(), ["started", "output", "done", "idle"]);
+    assert_eq!(harness.json_value(), serde_json::json!(42));
+    assert_eq!(
+        harness.outputs(),
+        [CodemodeOutputItem::console(
+            "Warning: Unhandled Promise rejection: detached failure. Await the promise or attach a rejection handler."
+        )]
+    );
+    harness.session.dispose();
+}
+
+#[tokio::test]
+async fn exit_skips_queued_calls_and_preserves_earlier_rejection_warnings() {
+    let polls = Arc::new(AtomicU32::new(0));
+    let observed_polls = Arc::clone(&polls);
+    let mut harness = start(
+        Options::new(
+            r#"
+            Promise.reject(new Error("failed before exit"));
+            queueMicrotask(() => { text("after exit"); tools.echo(42); });
+            try { exit(); } catch {}
+            while (true) {}
+        "#,
+        )
+        .interrupt(Arc::new(move || {
+            observed_polls.fetch_add(1, Ordering::Relaxed) >= 1_000
+        })),
+    )
+    .await;
+    assert!(polls.load(Ordering::Relaxed) < 1_000);
+    assert!(matches!(harness.done(), WorkerDoneOutcome::Ok(_)));
+    assert!(harness.calls().is_empty());
+    assert_eq!(
+        harness.outputs(),
+        [CodemodeOutputItem::console(
+            "Warning: Unhandled Promise rejection: failed before exit. Await the promise or attach a rejection handler."
+        )]
+    );
+    harness.session.dispose();
+}
+
 /// 等待永远不可能 settle 的 promise：`stalled()` 以 `Error` 结束脚本。
 ///
 /// TS: `sandbox.test.ts` 的 stall 断言 + `prelude.js` 的 `stalled()`。
@@ -900,15 +1026,13 @@ async fn stalled_promise_ends_the_script() {
     assert_eq!(
         parsed["message"],
         serde_json::json!(
-            "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here."
+            "The script is waiting on a promise that can never settle. Await tool calls or sleep() explicitly and check that any promise you create always resolves or rejects."
         )
     );
     assert_eq!((during.seq, during.issued), (0, 0));
 }
 
-/// 队列里的 promise job 失败（微任务里抛出）：`crash` 文案是 `Error: Promise job failed`。
-///
-/// TS: `vm.ts` 的 `drain`——`if (exports.qjs_execute_pending_job() < 0) throw new Error("Promise job failed")`。
+/// Preserve the original exception from a failed microtask.
 #[tokio::test]
 async fn failing_promise_job_crashes() {
     let mut harness = start(Options::new(
@@ -917,7 +1041,10 @@ async fn failing_promise_job_crashes() {
     .await;
     let crashes = harness.crashes();
     harness.session.dispose();
-    assert_eq!(crashes, vec!["Error: Promise job failed".to_string()]);
+    assert_eq!(
+        crashes,
+        vec!["Error: JavaScript microtask failed: Error: z".to_string()]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1093,40 @@ async fn interrupt_during_drain_crashes() {
     );
 }
 
+#[tokio::test]
+async fn async_delivery_allows_the_host_to_force_stop_the_vm() {
+    load_quickjs_wasm(None).await.expect("embedded wasm");
+    let test_deadline = Instant::now() + Duration::from_secs(5);
+    let options = Options::new("await tools.wait(); while (true) {}")
+        .interrupt(Arc::new(move || Instant::now() >= test_deadline));
+    let force_stop = Arc::clone(&options.force_stop);
+    let mut harness = start(options).await;
+    let id = harness.calls()[0].0;
+    let force_stop_after_delivery_starts = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        force_stop.store(true, Ordering::Relaxed);
+    };
+    let deliver = harness
+        .session
+        .deliver_async(HostToWorkerMessage::Result(HostResult {
+            id,
+            ok: true,
+            payload: Some("null".to_owned()),
+            seq: Some(1),
+            now: Some(STARTED_AT),
+            properties: None,
+        }));
+    tokio::join!(deliver, force_stop_after_delivery_starts);
+    harness.session.dispose_async().await;
+
+    let crashes = harness.crashes();
+    assert_eq!(crashes.len(), 1, "{crashes:?}");
+    assert!(
+        crashes[0].contains("codemode execution interrupted"),
+        "{crashes:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // §7.8 第 8 条的表亲：out of memory 仍是可 catch 的 InternalError
 // ---------------------------------------------------------------------------
@@ -991,6 +1152,42 @@ async fn out_of_memory_stays_catchable() {
         value,
         serde_json::json!([true, "InternalError", "out of memory"])
     );
+}
+
+#[tokio::test]
+async fn allocating_tool_result_strings_reports_a_crash() {
+    let oversized = format!("\"{}\"", "x".repeat(3 * 1024 * 1024));
+    for use_properties in [false, true] {
+        let mut harness = start(
+            Options::new("try { await tools.wait(); } catch {} text('resumed');")
+                .heap(2.0 * 1024.0 * 1024.0),
+        )
+        .await;
+        let id = harness.calls()[0].0;
+        let (payload, properties) = if use_properties {
+            (Some("tool failed".to_owned()), Some(oversized.clone()))
+        } else {
+            (Some(oversized.clone()), None)
+        };
+        harness
+            .session
+            .deliver_async(HostToWorkerMessage::Result(HostResult {
+                id,
+                ok: !use_properties,
+                payload,
+                seq: Some(1),
+                now: Some(STARTED_AT),
+                properties,
+            }))
+            .await;
+        harness.session.dispose_async().await;
+        assert_eq!(harness.types(), ["started", "call", "idle", "crash"]);
+        let crashes = harness.crashes();
+        assert!(
+            crashes[0].contains("Sandbox memory limit exceeded (2 MiB)"),
+            "{crashes:?}",
+        );
+    }
 }
 
 /// 深递归仍是可 catch 的 `RangeError`，不是宿主栈溢出（spec 附录 A.6 第 1 条）。
@@ -1470,16 +1667,18 @@ async fn nan_started_at_survives_a_finite_delivered_now() {
     );
 }
 
-/// finding 6（minor）：`startVm` 的 try 块失败后 `deliver` 必须 crash 成 TS 的 `TypeError`。
-///
-/// TS: prelude 因堆上限失败 → 第一次 `crash`（1024 字节是 `InternalError: out of memory`，
-/// 200000 字节是 `<null>: <null>`）；随后 `deliver` 读 `settle.ptr`：
-/// `TypeError: Cannot read properties of undefined (reading 'ptr')`。
+/// A failed initialization reports a sandbox error if the host subsequently delivers a result.
 #[tokio::test]
-async fn deliver_after_a_failed_startup_crashes_with_the_ts_type_error() {
+async fn deliver_after_a_failed_startup_explains_the_initialization_failure() {
     for (heap, startup_crash) in [
-        (1024.0, "InternalError: out of memory"),
-        (200_000.0, "<null>: <null>"),
+        (
+            1024.0,
+            "InternalError: Sandbox memory limit exceeded (1024 bytes).",
+        ),
+        (
+            200_000.0,
+            "InternalError: Sandbox memory limit exceeded (200000 bytes).",
+        ),
     ] {
         let mut harness = start(Options::new("return 1").heap(heap)).await;
         assert_eq!(
@@ -1494,7 +1693,7 @@ async fn deliver_after_a_failed_startup_crashes_with_the_ts_type_error() {
             crashes,
             vec![
                 startup_crash.to_string(),
-                "TypeError: Cannot read properties of undefined (reading 'ptr')".to_string(),
+                "TypeError: The JavaScript sandbox did not finish initializing before receiving a host result.".to_string(),
             ],
             "heap {heap}: 启动失败后的 deliver"
         );

@@ -8,7 +8,9 @@ use kiana_ai::providers::faux::{FauxAssistantMessageOptions, FauxResponseStep, f
 use kiana_ai::types::StopReason;
 use kiana_ext_api::system_prompt::Skill;
 use kiana_resources::loader::SkillsResult;
+use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::PromptOptions;
+use kiana_session::subagent::SubagentTerminal;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -65,6 +67,63 @@ fn tool_result_text(harness: &Harness, name: &str) -> String {
     get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
         kiana_ai::types::Message::ToolResult(get_tool_result(harness, name)),
     ))
+}
+
+#[tokio::test]
+async fn subagent_profile_preloads_the_selected_skill_body_in_the_model_request() {
+    run(async {
+        let selected_body = "Compare the baseline first.\nThen summarize verified differences.";
+        let (mut skills, _selected_dir) = skill_fixture(
+            "audit-selected",
+            "name: audit-selected\ndescription: Selected frontmatter marker",
+            selected_body,
+        );
+        let (unrelated, _unrelated_dir) = skill_fixture(
+            "audit-unrelated",
+            "name: audit-unrelated\ndescription: Unrelated skill",
+            "UNRELATED_SKILL_BODY",
+        );
+        skills.skills.extend(unrelated.skills);
+        let harness = create_harness(HarnessOptions {
+            skills: Some(skills),
+            ..Default::default()
+        })
+        .await;
+        let mut definition = builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.name == "reviewer")
+            .expect("read-only reviewer profile");
+        definition.skills = vec!["audit-selected".to_owned()];
+
+        let observed = Arc::new(std::sync::Mutex::new(String::new()));
+        let capture = Arc::clone(&observed);
+        harness.set_responses(vec![FauxResponseStep::message_factory(move |request| {
+            *capture.lock().unwrap() = kiana_ai::utils::transcript::get_current_system_prompt(
+                &request.context.as_context().messages,
+            );
+            async {
+                kiana_ai::providers::faux::faux_assistant_message("Verified", Default::default())
+            }
+        })]);
+        let outcome = harness
+            .session
+            .spawn_subagent(
+                definition,
+                Default::default(),
+                "Review the proposed change",
+                None,
+            )
+            .await
+            .expect("run reviewer");
+        assert_eq!(outcome.terminal.terminal, SubagentTerminal::Completed);
+        let prompt = observed.lock().unwrap();
+        assert_eq!(prompt.matches(selected_body).count(), 1, "{prompt}");
+        assert!(!prompt.contains("Selected frontmatter marker"), "{prompt}");
+        assert!(!prompt.contains("UNRELATED_SKILL_BODY"), "{prompt}");
+        drop(prompt);
+        harness.cleanup();
+    })
+    .await;
 }
 
 /// `/skill:<name>` 创建 SkillActivation；`allowed-tools` 在其存活期间把 Ask 放行。

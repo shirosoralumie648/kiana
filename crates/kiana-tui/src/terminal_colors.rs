@@ -1,6 +1,6 @@
 //! `terminal-colors.ts` + `colors.ts` 的类型契约。
 //!
-//! `colors.ts` 的色值模型（[`Color`]）是 `kiana-theme`（主题 token）、`kiana-tools`（diff 着色）、
+//! `colors.ts` 的色值模型（[`Color`]）是 [`crate::theme`]（主题 token）、`kiana-tools`（diff 着色）、
 //! `kiana-interactive`（组件）与 `kiana-tui`（渲染）之间的公共语言，必须在骨架阶段固定。
 //!
 //! 实现落在本文件；`colors.rs` 只放函数（解析、OKLAB/OKHSL 变换、ANSI 序列拼接），
@@ -313,14 +313,9 @@ pub enum ProgramStatusKind {
 
 /// 终端抽象（TS `interface Terminal`）。
 ///
-/// TS 的 `get columns()` / `get rows()` 在 Rust 里是普通方法（`&self`）。
-/// `restore_on_exit` 是可选成员，默认空实现。
+/// 渲染器通过 `Box<dyn Terminal>` 访问真实终端或测试替身。
 ///
-/// TUI 渲染层通过 `Box<dyn Terminal>` 持有终端（见 `crate::alt_screen` /
-/// `crate::main_screen`），测试替身则实现本 trait 并捕获写入的字节流。
-/// 方法都是同步的；唯一返回 future 的是 `drain_input`，它借用 `self`。
-/// `start` 注册的回调由实现决定触发时机——`ProcessTerminal` 在 `poll_input` /
-/// `poll_resize` 的调用线程上同步触发，测试替身则在测试主动注入时触发。
+/// `ProcessTerminal` 在轮询输入或尺寸的线程上同步触发注册的回调。
 pub trait Terminal {
     /// 开始会话：保存 `on_input` / `on_resize` 回调，并让终端进入可接收按键的状态。
     ///
@@ -344,9 +339,14 @@ pub trait Terminal {
         &mut self,
         max_ms: u64,
         idle_ms: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
     /// 原样写出文本；换行、光标与样式都由调用方拼好。
     fn write(&mut self, data: &str);
+    /// Send a clipboard control sequence, propagating observable write errors.
+    fn write_clipboard_sequence(&mut self, sequence: &str) -> std::io::Result<()> {
+        self.write(sequence);
+        Ok(())
+    }
     /// 当前终端宽度（列，字符单元）。
     fn columns(&self) -> usize;
     /// 当前终端高度（行）。
@@ -372,7 +372,7 @@ pub trait Terminal {
     /// 上报程序状态（OSC 7501；编码见 `crate::program_status`）。
     fn set_program_status(&mut self, status: &ProgramStatus);
 
-    /// 发送一条桌面通知（`ProcessTerminal` 用 OSC 9 写出）。
+    /// 发送一条桌面通知（`ProcessTerminal` 根据终端选择协议）。
     ///
     /// 序列生成（含控制字符转义）由 `crate::terminal::format_terminal_notification`
     /// 负责；不支持通知的实现保持默认空操作（测试替身、`NullTerminal` 等）。
@@ -669,8 +669,8 @@ mod tests {
     fn color_serializes_with_kind_tag() {
         let c = Color::Indexed { index: 3 };
         assert_eq!(
-            serde_json::to_string(&c).unwrap(),
-            r#"{"kind":"indexed","index":3}"#
+            serde_json::to_vec(&c).unwrap(),
+            br#"{"kind":"indexed","index":3}"#
         );
         let c = Color::Oklch {
             l: 0.5,
@@ -678,16 +678,16 @@ mod tests {
             h: 120.0,
         };
         assert_eq!(
-            serde_json::to_string(&c).unwrap(),
-            r#"{"kind":"oklch","l":0.5,"c":0.1,"h":120.0}"#
+            serde_json::to_vec(&c).unwrap(),
+            br#"{"kind":"oklch","l":0.5,"c":0.1,"h":120.0}"#
         );
     }
 
     #[test]
     fn color_mode_matches_ts_spelling() {
         assert_eq!(
-            serde_json::to_string(&TerminalColorMode::Palette256).unwrap(),
-            "\"256color\""
+            serde_json::to_vec(&TerminalColorMode::Palette256).unwrap(),
+            b"\"256color\""
         );
     }
 }

@@ -1,53 +1,12 @@
-//! `npmCommand` / 安装参数 / `get_latest_npm_version` / 全局根。
+//! npm, pnpm and Bun command construction, installed-version lookup, and legacy global discovery.
 //!
-//! TS: `package-manager.ts` 的 `getNpmCommand` / `getPackageManagerName` /
-//! `getGitDependencyInstallArgs` / `getNpmInstallArgs` / `installNpm` / `uninstallNpm` /
-//! `runNpmCommand` / `getGlobalNpmRoot` / `getPnpmGlobalPackagePath` /
-//! `getLegacyGlobalNpmInstallPath` / `getLatestNpmVersion` / `installNpmBatch`。
-//!
-//! argv 形态必须逐字（`spec/ca-resources.md` §2.10.19）：例如
-//! `npm install <spec> --prefix <realpath(root)> --legacy-peer-deps`。
-//!
-//! # 这个文件负责什么
-//!
-//! 它把 settings 里用户配置的 `npmCommand`（一个 argv 数组，可能是 `npm`、
-//! `pnpm`、`bun`，也可能是 `mise exec node@20 -- npm` 这类包装命令）解析成
-//! `NpmCommand`，再据此构造各包管理器的安装/卸载参数并执行子进程。输入是
-//! settings 快照与 `NpmSource`/spec 列表；输出是 `Result` 型的执行结果或探测值
-//! （最新版本号、全局根路径）。git checkout 内依赖的安装参数也由这里提供
-//! （`get_git_dependency_install_args`，被 `git` 子模块调用）。
-//!
-//! # 调用关系
-//!
-//! - `mod.rs` 的 `PackageManager::install` / `remove` / `update_npm_batch` 调用
-//!   `install_npm` / `uninstall_npm` / `install_npm_batch`；`mod.rs` 的
-//!   `npm_has_available_update` 调用 `get_latest_npm_version` 探测 registry 目标版本。
-//! - `paths.rs` 的 `get_npm_install_path` 在 user 作用域回退时调用
-//!   `get_legacy_global_npm_install_path`（会执行 `npm root -g` / `npm list -g` 子进程）。
-//! - 本文件调用 `exec` 的 `run_command` / `run_command_capture` / `run_command_sync`
-//!   执行子进程，调用 `parse` 的 `max_satisfying` / `highest_version` 比较版本。
-//!
-//! # 关键约束与失败模式
-//!
-//! - `npmCommand` 的解析逐字复刻 TS 的两步语义（见 `npm_command_from_values` 文档），
-//!   包括字符串按码点展开、falsy 回退默认 npm、不可迭代值抛 V8 同款 TypeError 文案。
-//!   错误文案是字节级契约的一部分，调用方（如交互式 UI）依赖它们与 TS 行为一致。
-//! - `get_global_npm_root` 的结果缓存在 `DefaultPackageManager` 内的 `Mutex` 里，
-//!   缓存 key 是当前 npmCommand；npmCommand 变化或结果为空都不命中缓存。
-//! - `run_command_sync`（`npm root -g`、`npm list -g`）没有超时机制；`get_latest_npm_version`
-//!   的 `npm view` 使用 10 秒超时（`NETWORK_TIMEOUT_MS`）。
-//!
-//! # 阅读顺序
-//!
-//! 先看 `npm_command_from_values` 与 `get_npm_command` 理解配置如何变成 argv，再看
-//! `get_package_manager_name` 理解包装命令如何识别出真正的包管理器，最后看各
-//! install/uninstall/查询方法。
+//! The configured command may wrap the underlying package manager. Install flags are selected
+//! for that manager and disable lifecycle scripts by default. Global lookups use bounded
+//! subprocesses, with a cache keyed by the configured command for the global root.
 
 use indexmap::IndexSet;
 
-use super::exec::{
-    CaptureOptions, NETWORK_TIMEOUT_MS, js_trim, run_command_capture, run_command_sync,
-};
+use super::exec::{js_trim, run_command_capture, run_command_sync};
 use super::parse::{NpmRange, NpmSource, highest_version, max_satisfying};
 use super::paths::{basename, dirname, join, path_exists};
 use super::types::SourceScope;
@@ -225,7 +184,7 @@ impl DefaultPackageManager {
     pub(crate) fn get_git_dependency_install_args(
         &self,
     ) -> Result<Vec<String>, PackageManagerError> {
-        Ok(match self.get_package_manager_name()?.as_str() {
+        let mut args = match self.get_package_manager_name()?.as_str() {
             "bun" => vec![
                 "install".to_string(),
                 "--omit=dev".to_string(),
@@ -236,7 +195,6 @@ impl DefaultPackageManager {
                 "--prod".to_string(),
                 "--config.auto-install-peers=false".to_string(),
                 "--config.strict-peer-dependencies=false".to_string(),
-                "--config.strict-dep-builds=false".to_string(),
             ],
             "npm" => vec![
                 "install".to_string(),
@@ -244,7 +202,9 @@ impl DefaultPackageManager {
                 "--legacy-peer-deps".to_string(),
             ],
             _ => vec!["install".to_string()],
-        })
+        };
+        self.disable_lifecycle_scripts(&mut args);
+        Ok(args)
     }
 
     /// `getNpmInstallArgs(specs, root)`。
@@ -253,8 +213,7 @@ impl DefaultPackageManager {
     /// `run_npm_command` 拼接）。`root` 会先做存在性检查再 canonicalize（TS 逐字：对任何
     /// 包管理器都如此）——npm 在 `--prefix` 指向符号链接时会写出损坏的嵌套
     /// package-lock.json 路径，因此已存在的目录必须取真实路径；不存在的路径（首次安装前）
-    /// 保持原样。bun 用 `--cwd` 且只加 `--omit=peer`；npm 追加 `--legacy-peer-deps`；pnpm
-    /// 用一组 `--config.*` 显式关闭 peer 交互与构建严格检查。
+    /// 保持原样。默认对所有包管理器关闭生命周期脚本。
     pub(crate) fn get_npm_install_args(
         &self,
         specs: &[String],
@@ -266,31 +225,30 @@ impl DefaultPackageManager {
         } else {
             root.to_string()
         };
-        let package_manager_name = self.get_package_manager_name()?;
-        if package_manager_name == "bun" {
-            let mut args = vec!["install".to_string()];
-            args.extend(specs.iter().cloned());
-            args.push("--cwd".to_string());
-            args.push(install_root);
-            args.push("--omit=peer".to_string());
-            return Ok(args);
-        }
-        if package_manager_name == "pnpm" {
-            let mut args = vec!["install".to_string()];
-            args.extend(specs.iter().cloned());
-            args.push("--prefix".to_string());
-            args.push(install_root);
-            args.push("--config.auto-install-peers=false".to_string());
-            args.push("--config.strict-peer-dependencies=false".to_string());
-            args.push("--config.strict-dep-builds=false".to_string());
-            return Ok(args);
-        }
         let mut args = vec!["install".to_string()];
         args.extend(specs.iter().cloned());
-        args.push("--prefix".to_string());
-        args.push(install_root);
-        args.push("--legacy-peer-deps".to_string());
+        match self.get_package_manager_name()?.as_str() {
+            "bun" => args.extend(["--cwd".to_string(), install_root, "--omit=peer".to_string()]),
+            "pnpm" => args.extend([
+                "--prefix".to_string(),
+                install_root,
+                "--config.auto-install-peers=false".to_string(),
+                "--config.strict-peer-dependencies=false".to_string(),
+            ]),
+            _ => args.extend([
+                "--prefix".to_string(),
+                install_root,
+                "--legacy-peer-deps".to_string(),
+            ]),
+        }
+        self.disable_lifecycle_scripts(&mut args);
         Ok(args)
+    }
+
+    fn disable_lifecycle_scripts(&self, args: &mut Vec<String>) {
+        if !self.allow_lifecycle_scripts {
+            args.push("--ignore-scripts".to_string());
+        }
     }
 
     /// `runNpmCommand(args, options?)`。
@@ -302,7 +260,13 @@ impl DefaultPackageManager {
         let npm_command = self.get_npm_command()?;
         let mut full_args = npm_command.args.clone();
         full_args.extend(args.iter().cloned());
-        super::exec::run_command(&npm_command.command, &full_args, cwd).await
+        super::exec::run_command(
+            &npm_command.command,
+            &full_args,
+            cwd,
+            self.package_mutation_timeout(),
+        )
+        .await
     }
 
     /// `runNpmCommandSync(args)`。
@@ -313,7 +277,11 @@ impl DefaultPackageManager {
         let npm_command = self.get_npm_command()?;
         let mut full_args = npm_command.args.clone();
         full_args.extend(args.iter().cloned());
-        run_command_sync(&npm_command.command, &full_args)
+        run_command_sync(
+            &npm_command.command,
+            &full_args,
+            self.package_query_timeout(),
+        )
     }
 
     /// `installNpm(source, scope, temporary)`。
@@ -328,10 +296,9 @@ impl DefaultPackageManager {
         scope: SourceScope,
         temporary: bool,
     ) -> Result<(), PackageManagerError> {
-        let install_root = self.get_npm_install_root(scope, temporary)?;
-        self.ensure_npm_project(&install_root)?;
-        let args = self.get_npm_install_args(std::slice::from_ref(&source.spec), &install_root)?;
-        self.run_npm_command(&args, None).await
+        debug_assert_eq!(temporary, scope == SourceScope::Temporary);
+        self.install_npm_batch(std::slice::from_ref(&source.spec), scope)
+            .await
     }
 
     /// `uninstallNpm(source, scope)`。
@@ -344,6 +311,7 @@ impl DefaultPackageManager {
         source: &NpmSource,
         scope: SourceScope,
     ) -> Result<(), PackageManagerError> {
+        let package_path = self.get_managed_npm_install_path(source, scope)?;
         let root = self.get_npm_install_root(scope, false)?;
         if !path_exists(&root) {
             return Ok(());
@@ -361,7 +329,8 @@ impl DefaultPackageManager {
                     ],
                     None,
                 )
-                .await;
+                .await
+                .and_then(|()| self.remove_package_integrity(&package_path));
         }
         let mut args = vec![
             "uninstall".to_string(),
@@ -372,23 +341,38 @@ impl DefaultPackageManager {
         if package_manager_name != "pnpm" {
             args.push("--legacy-peer-deps".to_string());
         }
-        self.run_npm_command(&args, None).await
+        self.run_npm_command(&args, None).await?;
+        self.remove_package_integrity(&package_path)
     }
 
     /// `installNpmBatch(specs, scope)`。
     ///
     /// 在同一条 npm 命令里安装多个 spec（来自 `update_npm_batch`），只做一次
     /// `ensure_npm_project` 与一次子进程调用；任一 spec 失败时整条命令失败。总是使用
-    /// 非 temporary 安装根（批量更新只发生在 user/project 作用域）。
+    /// 安装根随作用域而定。
     pub(crate) async fn install_npm_batch(
         &self,
         specs: &[String],
         scope: SourceScope,
     ) -> Result<(), PackageManagerError> {
-        let install_root = self.get_npm_install_root(scope, false)?;
+        let install_root = self.get_npm_install_root(scope, scope == SourceScope::Temporary)?;
+        let mut names = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (name, _) = super::parse::parse_npm_spec(spec)?;
+            let path = self.get_managed_npm_path_by_name(&name, scope)?;
+            self.verify_recorded_package(&path)?;
+            names.push(name);
+        }
         self.ensure_npm_project(&install_root)?;
         let args = self.get_npm_install_args(specs, &install_root)?;
-        self.run_npm_command(&args, None).await
+        self.run_npm_command(&args, None).await?;
+        if self.verify_integrity {
+            for name in names {
+                let path = self.get_managed_npm_path_by_name(&name, scope)?;
+                self.record_package_integrity(&path, false)?;
+            }
+        }
+        Ok(())
     }
 
     /// `getGlobalNpmRoot()`（带 npmCommand 缓存）。
@@ -523,11 +507,8 @@ impl DefaultPackageManager {
         let stdout = run_command_capture(
             &npm_command.command,
             &args,
-            &CaptureOptions {
-                cwd: Some(self.cwd.clone()),
-                timeout_ms: Some(NETWORK_TIMEOUT_MS),
-                env: Vec::new(),
-            },
+            Some(&self.cwd),
+            self.package_query_timeout(),
         )
         .await?;
         let raw = js_trim(&stdout);
@@ -574,7 +555,6 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn manager_with_npm_command(command: Option<Vec<String>>) -> DefaultPackageManager {
         let dir = tempfile::tempdir().expect("tempdir");
         let settings = kiana_config::settings::Settings {
@@ -592,7 +572,6 @@ mod tests {
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
     }
-
     #[test]
     fn package_manager_name_after_separator_wins() {
         let manager = manager_with_npm_command(Some(strings(&["npm", "exec", "--", "pnpm"])));
@@ -604,17 +583,15 @@ mod tests {
                 "--prod",
                 "--config.auto-install-peers=false",
                 "--config.strict-peer-dependencies=false",
-                "--config.strict-dep-builds=false"
+                "--ignore-scripts"
             ])
         );
     }
-
     #[test]
     fn corepack_wrapper_detects_pnpm_without_separator() {
         let manager = manager_with_npm_command(Some(strings(&["corepack", "pnpm"])));
         assert_eq!(manager.get_package_manager_name().expect("name"), "pnpm");
     }
-
     #[test]
     fn wrapped_npm_install_args_match_spec() {
         let manager =
@@ -629,11 +606,11 @@ mod tests {
                 "@scope/pkg",
                 "--prefix",
                 "/tmp/root",
-                "--legacy-peer-deps"
+                "--legacy-peer-deps",
+                "--ignore-scripts"
             ])
         );
     }
-
     #[test]
     fn bun_install_args_use_cwd_and_omit_peer() {
         let manager =
@@ -643,18 +620,27 @@ mod tests {
             .expect("args");
         assert_eq!(
             args,
-            strings(&["install", "@scope/pkg", "--cwd", "/tmp/root", "--omit=peer"])
+            strings(&[
+                "install",
+                "@scope/pkg",
+                "--cwd",
+                "/tmp/root",
+                "--omit=peer",
+                "--ignore-scripts"
+            ])
         );
     }
 
     #[tokio::test]
     async fn get_latest_npm_version_parses_json_strings_and_arrays() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let view = dir.path().join("npm-view.json");
         let settings = kiana_config::settings::Settings {
             npm_command: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "printf '%s' \"$KIANA_TEST_VIEW\"".to_string(),
+                "cat \"$0\"".to_string(),
+                view.to_string_lossy().into_owned(),
             ]),
             ..kiana_config::settings::Settings::default()
         };
@@ -666,9 +652,7 @@ mod tests {
         });
 
         // JSON string。
-        unsafe {
-            std::env::set_var("KIANA_TEST_VIEW", "\"1.2.3\"");
-        }
+        std::fs::write(&view, r#""1.2.3""#).expect("write npm view response");
         assert_eq!(
             manager
                 .get_latest_npm_version("example", None)
@@ -678,9 +662,7 @@ mod tests {
         );
 
         // JSON 数组 + range：maxSatisfying 选最高满足版本。
-        unsafe {
-            std::env::set_var("KIANA_TEST_VIEW", "[\"1.0.0\",\"1.2.0\",\"2.0.0\"]");
-        }
+        std::fs::write(&view, r#"["1.0.0","1.2.0","2.0.0"]"#).expect("write npm view response");
         let range = super::super::parse::NpmRange::parse("^1.0.0").expect("range");
         assert_eq!(
             manager
@@ -699,9 +681,7 @@ mod tests {
         );
 
         // 空输出 / 非预期输出。
-        unsafe {
-            std::env::set_var("KIANA_TEST_VIEW", "");
-        }
+        std::fs::write(&view, "").expect("clear npm view response");
         assert_eq!(
             manager
                 .get_latest_npm_version("example", None)
@@ -710,9 +690,7 @@ mod tests {
                 .message(),
             "Empty response from npm view"
         );
-        unsafe {
-            std::env::set_var("KIANA_TEST_VIEW", "42");
-        }
+        std::fs::write(&view, "42").expect("write npm view response");
         assert_eq!(
             manager
                 .get_latest_npm_version("example", None)
@@ -721,11 +699,7 @@ mod tests {
                 .message(),
             "Unexpected response from npm view"
         );
-        unsafe {
-            std::env::remove_var("KIANA_TEST_VIEW");
-        }
     }
-
     #[test]
     fn string_npm_command_is_spread_into_characters() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -743,7 +717,6 @@ mod tests {
         assert_eq!(command.command, "p");
         assert_eq!(command.args, strings(&["n", "p", "m"]));
     }
-
     #[test]
     fn empty_global_npm_root_is_not_cached() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -772,7 +745,6 @@ mod tests {
         assert_eq!(manager.get_global_npm_root().expect("root"), "/root2");
         assert_eq!(std::fs::read_to_string(&counter).expect("counter"), "2\n");
     }
-
     #[test]
     fn ambiguous_wrapped_managers_throw() {
         let manager = manager_with_npm_command(Some(strings(&["corepack", "pnpm", "npm"])));

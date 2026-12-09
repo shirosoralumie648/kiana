@@ -1,14 +1,14 @@
 //! Resolves text verbosity for Responses APIs.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::session_resources::register_session_resource_cleanup;
-use crate::types::Model;
+use crate::types::{AssistantMessage, AssistantMessageDiagnostic, Model};
+use crate::utils::diagnostics::{append_assistant_message_diagnostic, now_unix_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,7 +66,7 @@ pub fn resolve_text_verbosity(
     let requested = requested_raw.and_then(parse);
     let warning = requested_raw
         .filter(|_| requested.is_none())
-        .map(|raw| format!("Invalid textVerbosity {raw}. Expected low, medium, or high"));
+        .map(|_| "Invalid textVerbosity setting. Choose low, medium, or high.".to_owned());
     let compat = model.compat.as_ref();
     let compat_default = compat
         .and_then(|compat| compat.get("defaultVerbosity"))
@@ -87,7 +87,7 @@ pub fn resolve_text_verbosity(
             warning: warning.or_else(|| {
                 requested.map(|_| {
                     format!(
-                        "textVerbosity ignored for {}/{} ({}). The model does not support verbosity",
+                        "{}/{} ({}) does not support verbosity. Clear textVerbosity or choose a model that supports it.",
                         model.provider, model.id, model.api
                     )
                 })
@@ -122,10 +122,22 @@ fn record_warning(session_id: Option<&str>, warning: &str) -> bool {
         .insert(warning.to_owned())
 }
 
-/// Emits each diagnostic once per session, or once per process without a session ID.
-pub(super) fn warn_once(session_id: Option<&str>, warning: &str) {
-    if record_warning(session_id, warning) {
-        let _ = writeln!(std::io::stderr(), "Warning: {warning}");
+/// Attaches each warning once per session, or once per process without a session ID.
+pub(super) fn append_warning_once(
+    output: &mut AssistantMessage,
+    session_id: Option<&str>,
+    warning: String,
+) {
+    if record_warning(session_id, &warning) {
+        append_assistant_message_diagnostic(
+            output,
+            AssistantMessageDiagnostic {
+                kind: "text_verbosity_warning".into(),
+                timestamp: now_unix_ms(),
+                details: Some([("message".into(), warning.into())].into_iter().collect()),
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -161,5 +173,31 @@ mod tests {
             Some("text-verbosity-other-session"),
             "first warning"
         ));
+    }
+
+    #[test]
+    fn warning_is_attached_without_including_the_invalid_value() {
+        let model = Model {
+            api: "openai-responses".into(),
+            ..Default::default()
+        };
+        let warning = resolve_text_verbosity(&model, Some(&json!("secret-value")), None)
+            .warning
+            .expect("invalid setting warning");
+        let mut output = AssistantMessage::default();
+        for _ in 0..2 {
+            append_warning_once(
+                &mut output,
+                Some("verbosity-diagnostic-test"),
+                warning.clone(),
+            );
+        }
+        let diagnostics = output.diagnostics.expect("warning is reported");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind, "text_verbosity_warning");
+        assert_eq!(
+            diagnostics[0].details.as_ref().unwrap()["message"],
+            "Invalid textVerbosity setting. Choose low, medium, or high."
+        );
     }
 }

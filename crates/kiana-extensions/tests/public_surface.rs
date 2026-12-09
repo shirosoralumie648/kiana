@@ -17,6 +17,9 @@
 #![cfg(feature = "runtime")]
 #![allow(unused_imports)]
 
+#[path = "support/truecolor.rs"]
+mod truecolor;
+
 use kiana_extensions::{
     AfterProviderResponseEvent, AgentActivityOutcome, AgentBeforeSettleEvent,
     AgentBeforeSettleEventResult, AgentEndEvent, AgentSettledEvent, AgentStartEvent,
@@ -474,17 +477,19 @@ async fn reload_of_one_host_does_not_clobber_another_host() {
 /// 全局主题是进程级的；这些断言与其它读取主题的用例串行执行。
 static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// TS `theme.ts:1038-1057`：`highlightCode(code, lang)` 用 cli-highlight（highlight.js）
-/// 按语言着色；语言缺失/无效时**逐行**套 `mdCodeBlock`。
-///
-/// golden 逐字节取自 TS 参考实现（vitest, `initTheme("dark")`, `FORCE_COLOR=3`）。
+/// 已知语言交给当前 Rust 语法高亮器，缺失或无效的语言逐行使用 `mdCodeBlock`。
 #[test]
-fn kiana_tui_markdown_theme_highlight_code_matches_ts() {
+fn kiana_tui_markdown_theme_highlight_code_uses_the_native_grammar() {
+    if !truecolor::run_in_truecolor(
+        "kiana_tui_markdown_theme_highlight_code_uses_the_native_grammar",
+    ) {
+        return;
+    }
     let _guard = THEME_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let previous = kiana_theme::theme::current_theme();
-    kiana_theme::theme::init_theme(Some("dark"), false);
+    let previous = kiana_tui::theme::theme::current_theme();
+    kiana_tui::theme::theme::init_theme(Some("dark"), false);
 
     let generation = kiana_extensions::Generation::new().expect("generation");
     let engine = generation.engine();
@@ -498,6 +503,7 @@ fn kiana_tui_markdown_theme_highlight_code_matches_ts() {
                     md.highlightCode("const x = 1;"),
                     md.highlightCode("const x = 1;", "nonsense"),
                     md.highlightCode("def f(x):\n    return x + 1\n", "python"),
+                    md.highlightCode("const x = 1;", "javascript"),
                 ]);
             })()
             "#,
@@ -506,31 +512,39 @@ fn kiana_tui_markdown_theme_highlight_code_matches_ts() {
         .expect("highlightCode is callable");
     let value: serde_json::Value = serde_json::from_str(&json).expect("json");
 
-    // `js` 是 highlight.js 的别名 → javascript；分词结果与 TS 相同。
+    assert_eq!(
+        value[0], value[4],
+        "`js` and `javascript` select the same grammar"
+    );
     assert_eq!(
         value[0],
         serde_json::json!([
-            "\u{1b}[38;2;105;173;208mconst\u{1b}[39m x = \u{1b}[38;2;104;183;141m1\u{1b}[39m;"
+            "\u{1b}[38;2;105;173;208mconst\u{1b}[39m \u{1b}[38;2;93;179;186mx\u{1b}[39m \u{1b}[38;2;157;165;169m=\u{1b}[39m \u{1b}[38;2;104;183;141m1\u{1b}[39m\u{1b}[38;2;157;165;169m;\u{1b}[39m"
         ])
     );
-    // 无语言：每行 mdCodeBlock（TS 的 `validLang === undefined` 分支）。
     assert_eq!(
         value[1],
         serde_json::json!(["\u{1b}[38;2;104;183;141mconst x = 1;\u{1b}[39m"])
     );
-    // 无效语言与无语言相同（`supportsLanguage` 过滤）。
     assert_eq!(value[2], value[1]);
-    // 多行 + python（空尾行保留）。
-    assert_eq!(
-        value[3],
-        serde_json::json!([
-            "\u{1b}[38;2;105;173;208mdef\u{1b}[39m\u{1b}[38;2;205;154;34m \u{1b}[39m\u{1b}[38;2;205;154;34mf\u{1b}[39m\u{1b}[38;2;205;154;34m(\u{1b}[39m\u{1b}[38;2;93;179;186mx\u{1b}[39m\u{1b}[38;2;205;154;34m):\u{1b}[39m",
-            "    \u{1b}[38;2;105;173;208mreturn\u{1b}[39m x + \u{1b}[38;2;104;183;141m1\u{1b}[39m",
-            ""
-        ])
-    );
+
+    let python: Vec<&str> = value[3]
+        .as_array()
+        .expect("Python lines")
+        .iter()
+        .map(|line| line.as_str().expect("highlighted line"))
+        .collect();
+    let plain: Vec<String> = python
+        .iter()
+        .map(|line| kiana_tui::strip_terminal_sequences(line))
+        .collect();
+    assert_eq!(plain, ["def f(x):", "    return x + 1", ""]);
+    assert!(python[0].contains("\u{1b}[38;2;105;173;208mdef\u{1b}[39m"));
+    assert!(python[1].contains("\u{1b}[38;2;105;173;208mreturn\u{1b}[39m"));
+    assert!(python[1].contains("\u{1b}[38;2;104;183;141m1\u{1b}[39m"));
+    assert_eq!(python[2], "");
 
     if let Some(previous) = previous {
-        kiana_theme::theme::set_theme_instance(previous);
+        kiana_tui::theme::theme::set_theme_instance(previous);
     }
 }

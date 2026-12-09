@@ -34,13 +34,9 @@ use kiana_config::keybindings::{KeyIdList, KeybindingsConfig};
 use kiana_core::diagnostics::{DiagnosticKind, ResourceDiagnostic};
 use kiana_ext_api::{Extension, ExtensionShortcut};
 
-/// 与扩展快捷键竞争的保留键位 id（**18 项**，顺序即源码顺序）。
+/// 参与扩展快捷键冲突检测的 18 个编辑器全局操作。
 ///
-/// TS: `runner.ts#RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS`。
-/// 注释语义：只保留“编辑器全局”快捷键；picker 专属绑定不在其中。
-///
-/// 只有**成员资格**参与判定（`restrict_override`）；顺序用于与 TS 源码逐字核对，
-/// `tests/extension_keybindings.rs` 同时锁定数量、内容与顺序。
+/// `restrict_override` 只检查成员资格。列表以固定顺序公开，方便检查快捷键表的变动。
 pub const RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS: [&str; 18] = [
     "app.interrupt",
     "app.clear",

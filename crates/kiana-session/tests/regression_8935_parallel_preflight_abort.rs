@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use kiana_agent_core::types::{
     AgentMessage, AgentTool, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback,
+    ToolExecutionMode,
 };
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxContent, FauxResponseStep, faux_assistant_message,
@@ -68,7 +69,7 @@ fn external_write_tool(executions: Arc<Mutex<Vec<String>>>) -> AgentTool {
         constrained_sampling: None,
         output_schema: None,
         prepare_arguments: None,
-        execution_mode: None,
+        execution_mode: Some(ToolExecutionMode::Parallel),
         replay: None,
         execute: Arc::new(ExternalWriteTool { executions }),
     }

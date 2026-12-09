@@ -11,10 +11,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use kiana_evals::harness::{
     DOCUMENTATION_EVAL_TOOLS, HarnessContext, KianaCodingAgentHarnessOptions,
-    KianaCodingAgentModelSelection, ModelSelectionEnvironment, apply_isolated_environment,
-    create_kiana_coding_agent_harness, create_kiana_documentation_eval_harness,
-    exclude_kiana_documentation, resolve_documentation_variant, resolve_model_selection_from,
-    verify_system_prompt,
+    KianaCodingAgentModelSelection, ModelSelectionEnvironment, create_kiana_coding_agent_harness,
+    create_kiana_documentation_eval_harness, exclude_kiana_documentation, isolated_environment,
+    resolve_documentation_variant, resolve_model_selection_from, verify_system_prompt,
 };
 
 static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -174,7 +173,7 @@ fn resolve_model_selection_rejects_incomplete_model_selection_with_only_model() 
 
 /// TS: `isolateProcessEnvironment > removes runner metadata and restores the process environment`
 #[test]
-fn removes_runner_metadata_and_restores_the_process_environment() {
+fn isolates_shell_environment_without_changing_process_environment() {
     let _lock = env_lock();
     let _restore = EnvRestore::capture(&[
         "HOME",
@@ -189,20 +188,16 @@ fn removes_runner_metadata_and_restores_the_process_environment() {
         std::env::set_var("KIANA_EVAL_ARTIFACT_DIR", "/tmp/artifacts");
     }
     let old_home = std::env::var_os("HOME");
-    let restore = apply_isolated_environment("/tmp/eval-home", "/tmp/eval-agent");
-    assert_eq!(std::env::var("HOME").expect("HOME set"), "/tmp/eval-home");
+    let overrides = isolated_environment("/tmp/eval-home".as_ref(), "/tmp/eval-agent".as_ref());
+    assert_eq!(overrides["HOME"].as_deref(), Some("/tmp/eval-home"));
     assert_eq!(
-        std::env::var("KIANA_CODING_AGENT_DIR").expect("agent dir set"),
-        "/tmp/eval-agent"
+        overrides["KIANA_CODING_AGENT_DIR"].as_deref(),
+        Some("/tmp/eval-agent")
     );
-    assert!(std::env::var_os("KIANA_EVAL_VARIANT").is_none());
-    assert!(std::env::var_os("KIANA_EVAL_ARTIFACT_DIR").is_none());
-    restore();
+    assert_eq!(overrides["KIANA_EVAL_VARIANT"], None);
+    assert_eq!(overrides["KIANA_EVAL_ARTIFACT_DIR"], None);
     assert_eq!(std::env::var_os("HOME"), old_home);
-    assert_eq!(
-        std::env::var("KIANA_EVAL_VARIANT").expect("variant restored"),
-        "with_docs"
-    );
+    assert_eq!(std::env::var("KIANA_EVAL_VARIANT").unwrap(), "with_docs");
 }
 
 // ---------------------------------------------------------------------------
@@ -522,4 +517,58 @@ fn mkdtemp_failures_report_the_generated_template_path() {
     );
     assert!(!message.contains("XXXXXX"), "{message}");
     assert!(error.run().is_some(), "failed runs are attached");
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_setup_failure_preserves_host_auth() {
+    // Exercise the pre-drop path without changing the test process identity.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let marker = "KIANA_EVAL_AUTH_FIXTURE";
+    if std::env::var_os(marker).is_some() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let harness = create_kiana_coding_agent_harness(KianaCodingAgentHarnessOptions {
+                model: Some(selection("openai", "gpt-4")),
+                ..Default::default()
+            });
+            let error = harness
+                .run(
+                    kiana_evals::harness::KianaCodingAgentInput::Steps(Vec::new()),
+                    HarnessContext::new(None),
+                )
+                .await
+                .expect_err("non-root sandbox setup should fail");
+            let primary = error.causes().first().unwrap_or(&error);
+            assert!(
+                primary.message().contains("must start as root"),
+                "{primary}"
+            );
+        });
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let fixture = br#"{"openai":{"type":"api_key","key":"fixture"}}"#;
+    std::fs::write(&path, fixture).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sandbox_setup_failure_preserves_host_auth",
+            "--nocapture",
+        ])
+        .env(marker, "1")
+        .env("HOME", dir.path())
+        .env("KIANA_CODING_AGENT_DIR", dir.path())
+        .env("KIANA_EVAL_SANDBOX_UID", "65532")
+        .env("KIANA_EVAL_SANDBOX_GID", "65532")
+        .status()
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), fixture);
+    assert!(status.success());
 }

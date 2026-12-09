@@ -17,7 +17,7 @@
 //! - `configure` 在 `pre_exec`（fork 之后、exec 之前）里调用 `setsid()`，子进程因此成为新会话
 //!   与新进程组的组长，进程组 id 等于 pid；`kill_tree` 用 `kill(-pid, SIGKILL)` 一次杀掉整组。
 //! - `read_pipe` 在读线程里把 fd 设为非阻塞并每 100ms `poll` 一次，所以 `stop` 标志最多延迟
-//!   约一个轮询周期生效；`interrupt_reader` 在 Unix 是空实现，不需要取消阻塞读。
+//!   约一个轮询周期生效。
 //! - 所有 `fcntl`/`poll`/`kill`/signal 调用都直接走 `libc`，每个 `unsafe` 块都注明了前提。
 //!
 //! # 调用方
@@ -31,15 +31,16 @@
 //! - 路径一律以 UTF-8 `String` 传递，非 UTF-8 文件名只在 `raw_name` 里以原始字节出现。
 
 use super::{OpenMode, ShellConfig, path_exists};
-use crate::errors::Failure;
-use serde_json::{Map, Value};
+use crate::errors::{Failure, diagnostic_value};
+use serde_json::{Map, Value, json};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// libuv's name for an OS error.
@@ -246,7 +247,9 @@ pub fn read_pipe(mut pipe: impl Pipe, stop: &AtomicBool, mut on_data: impl FnMut
     // SAFETY: fcntl on a descriptor this thread owns.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if flags == -1 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == -1 {
+            return;
+        }
     }
     let mut buffer = vec![0u8; 64 * 1024];
     while !stop.load(Ordering::SeqCst) {
@@ -282,12 +285,6 @@ pub fn read_pipe(mut pipe: impl Pipe, stop: &AtomicBool, mut on_data: impl FnMut
     }
 }
 
-/// Readers poll `stop` every 100 ms.
-///
-/// 因此 Unix 不需要从外部打断阻塞读：这里保留空实现只是为了让 `exec.rs` 调用
-/// `sys::interrupt_reader` 时不必按平台分支。Windows 版才有实际动作（取消阻塞中的 `ReadFile`）。
-pub fn interrupt_reader(_reader: &std::thread::JoinHandle<()>) {}
-
 /// The program an argv command runs; `Command` searches `PATH` like `execvp`, as libuv does.
 ///
 /// Unix 上 `Command::spawn` 交给 `execvp`，`PATH` 查找由它完成，所以这里原样返回程序名；
@@ -301,32 +298,26 @@ pub fn resolve_program(
     Ok(program.to_string())
 }
 
-/// 用 `which bash` 在 `PATH` 中查找 bash：静默 stderr，只取 stdout 第一行；命令失败或
-/// 结果路径不存在都返回 `None`（由 `shell_config` 回退到 `"sh"`）。
-fn which_bash() -> Option<String> {
-    let output = Command::new("which")
-        .arg("bash")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let first = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .lines()
-        .next()?
-        .to_string();
-    path_exists(&first).then_some(first)
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
 }
 
-/// Node's shell resolution: a configured shell must exist; otherwise `/bin/bash`, `which bash`, then `sh`.
+fn find_shell(name: &str) -> Option<String> {
+    let search = std::env::var_os("PATH")?;
+    std::env::split_paths(&search)
+        .map(|directory| directory.join(name))
+        .find(|path| executable(path))
+        .and_then(|path| std::path::absolute(path).ok())
+        .and_then(|path| path.into_os_string().into_string().ok())
+}
+
+/// Node's shell resolution: a configured shell, `/bin/bash`, a `PATH` search for Bash, or `sh`.
 ///
-/// 顺序固定：显式 `shellPath`（`path_exists` 跟随符号链接，必须存在）→ `/bin/bash` → `which bash`
-/// 的第一个结果（仍需 `path_exists`）→ `"sh"`。显式路径不存在时返回 `shell_unavailable`
+/// 顺序固定：显式 `shellPath`（`path_exists` 跟随符号链接，必须存在）→ `/bin/bash` → `PATH`
+/// 下第一个可执行的 Bash → `"sh"`。显式路径不存在时返回 `shell_unavailable`
 /// （消息里带原路径）；后两级只是回退，若 `sh` 也不存在，错误会在 `Command::spawn` 时以
-/// `spawn_error` 出现。`which` 使用守护进程自己的 `PATH`，不读请求里的 `env`。
+/// `spawn_error` 出现。探测只读守护进程自己的 `PATH`，无需启动外部工具。
 pub fn shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
     let shell = |program: &str| ShellConfig {
         program: program.into(),
@@ -339,13 +330,55 @@ pub fn shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
         }
         return Err(Failure::new(
             "shell_unavailable",
-            format!("Custom shell path not found: {configured}"),
+            format!(
+                "Custom shell path not found: {}. Verify the path on the remote host or omit shellPath to auto-detect bash or sh.",
+                diagnostic_value(configured)
+            ),
         ));
     }
-    if path_exists("/bin/bash") {
+    if executable(Path::new("/bin/bash")) {
         return Ok(shell("/bin/bash"));
     }
-    Ok(shell(&which_bash().unwrap_or_else(|| "sh".into())))
+    Ok(shell(&find_shell("bash").unwrap_or_else(|| "sh".into())))
+}
+
+/// Shell used for plain string execution, reported without running user startup scripts.
+pub fn default_shell() -> Value {
+    let Ok(config) = shell_config(None) else {
+        return Value::Null;
+    };
+    let program = config.program;
+    let name = Path::new(&program)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let path = if Path::new(&program).is_absolute() {
+        Some(program.clone())
+    } else {
+        find_shell(&program).or_else(|| {
+            (program == "sh" && executable(Path::new("/bin/sh"))).then(|| "/bin/sh".into())
+        })
+    };
+    path.map_or(Value::Null, |path| json!({ "name": name, "path": path }))
+}
+
+/// An available login shell declared by the remote user's environment.
+pub fn login_shell() -> Option<String> {
+    let shell = std::env::var("SHELL").ok()?;
+    let path = Path::new(&shell);
+    (path.is_absolute() && executable(path)).then_some(shell)
+}
+
+pub fn login_shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
+    let detected = login_shell();
+    login_bash_config(shell_path.or(detected.as_deref()))
+}
+
+/// The normal Bash/sh execution shell, in login mode, also suitable for argv forwarding.
+pub fn login_bash_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
+    let mut config = shell_config(shell_path)?;
+    config.args = vec!["-lc".into()];
+    Ok(config)
 }
 
 /// Arguments, environment and process setup as libuv applies them.
@@ -354,10 +387,7 @@ pub fn shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
 /// 的 `env`，只接受 JSON 字符串值，非字符串值被忽略。
 ///
 /// `pre_exec` 在 fork 之后、exec 之前的子进程里运行，此处只能调用 async-signal-safe 的函数：
-/// `setsid` 建立新会话（同时成为进程组组长，供 `kill_tree` 整组回收），然后按 libuv 的做法
-/// 把编号 1 到 31 的信号（`SIGKILL`/`SIGSTOP` 除外）恢复默认处置并清空信号掩码，避免
-/// 守护进程的忽略/阻塞状态遗传给命令。这些调用失败不会中止 spawn，返回值都被忽略；
-/// Unix 不设置 umask。
+/// 恢复默认信号处置，建立独立会话，并在 exec 前清空信号掩码。Linux 另外设置父进程死亡信号。
 pub fn configure(
     command: &mut Command,
     args: &[String],
@@ -373,43 +403,11 @@ pub fn configure(
             command.env(key, value);
         }
     }
-    // SAFETY: only async-signal-safe calls between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            // A new session, so a kill reaches every descendant; default signal handling and an empty mask, as libuv sets.
-            libc::setsid();
-            for signal in 1..32 {
-                if signal != libc::SIGKILL && signal != libc::SIGSTOP {
-                    libc::signal(signal, libc::SIG_DFL);
-                }
-            }
-            let mut mask: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut());
-            Ok(())
-        });
-    }
+    configure_child(command, false);
 }
 
-/// Unix 版没有 spawn 后的额外步骤：进程组已在 `pre_exec` 的 `setsid` 中建立。
-///
-/// 与 Windows 的 Job Object 对应；保留这个空函数让 `exec::spawn` 两端调用一致。
-pub fn after_spawn(_child: &Child) {}
-
-/// Kill the command's process group, or the process if the group is gone.
-///
-/// `setsid` 让 pid 同时是进程组 id，所以 `-pid` 覆盖 shell 派生出的所有后代。先杀整组，
-/// 失败时再直接杀 pid；两次结果都忽略。`exec.rs` 的 timeout/abort/cleanup、`pty.rs` 的
-/// abort/kill，以及 `main.rs` 断线时的 `kill_all`（均经 `exec::kill_group`）最终调用这里。
-pub fn kill_tree(pid: u32) {
-    let pid = pid as i32;
-    // SAFETY: plain signal delivery.
-    unsafe {
-        if libc::kill(-pid, libc::SIGKILL) != 0 {
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
-}
+mod process;
+pub use process::*;
 
 /// A process killed by a signal has no exit code; report 128 + the signal, as the shell does.
 ///
@@ -457,199 +455,4 @@ pub fn path_identity(_path: &str, metadata: &Metadata, _follow: bool) -> (u64, u
 }
 
 #[cfg(test)]
-mod tests {
-    //! 锁定平台层的关键语义：libuv 错误名表、tmpdir 形状、mkdtemp 的六个随机字符与 NUL 拒绝、
-    //! 信号退出码、Node 的打开模式、`O_NOFOLLOW` 到 `SYMLINK` 的翻译、shell 解析顺序，以及
-    //! `read_pipe` 的三种结束条件（EOF、`stop`、回调返回 false）。这些测试不依赖外部服务。
-
-    use super::*;
-
-    // The libuv table (spec §2.2.9): 25 codes, every other errno "UNKNOWN".
-    const NAMES: [(&str, i32); 25] = [
-        ("EPERM", libc::EPERM),
-        ("ENOENT", libc::ENOENT),
-        ("EIO", libc::EIO),
-        ("EBADF", libc::EBADF),
-        ("EAGAIN", libc::EAGAIN),
-        ("ENOMEM", libc::ENOMEM),
-        ("EACCES", libc::EACCES),
-        ("EBUSY", libc::EBUSY),
-        ("EEXIST", libc::EEXIST),
-        ("EXDEV", libc::EXDEV),
-        ("ENOTDIR", libc::ENOTDIR),
-        ("EISDIR", libc::EISDIR),
-        ("EINVAL", libc::EINVAL),
-        ("ENFILE", libc::ENFILE),
-        ("EMFILE", libc::EMFILE),
-        ("ETXTBSY", libc::ETXTBSY),
-        ("EFBIG", libc::EFBIG),
-        ("ENOSPC", libc::ENOSPC),
-        ("EROFS", libc::EROFS),
-        ("EMLINK", libc::EMLINK),
-        ("ENAMETOOLONG", libc::ENAMETOOLONG),
-        ("ENOTEMPTY", libc::ENOTEMPTY),
-        ("ELOOP", libc::ELOOP),
-        ("ENOSYS", libc::ENOSYS),
-        ("ENOTSUP", libc::ENOTSUP),
-    ];
-
-    #[test]
-    fn names_every_libuv_error_and_unknown_otherwise() {
-        for (name, errno) in NAMES {
-            let error = io::Error::from_raw_os_error(errno);
-            assert_eq!(os_error_name(&error), name, "errno {errno}");
-        }
-        assert_eq!(os_error_name(&io::Error::from_raw_os_error(999)), "UNKNOWN");
-        assert_eq!(os_error_name(&io::Error::other("mine")), "UNKNOWN");
-    }
-
-    #[test]
-    fn tmpdir_falls_back_through_the_environment_and_drops_one_trailing_slash() {
-        // The daemon reads TMPDIR, TMP, TEMP; the tests run in one process, so only the shape is fixed here.
-        let path = tmpdir();
-        assert!(!path.is_empty());
-        assert!(
-            path.len() == 1 || !path.ends_with('/'),
-            "trailing slash removed: {path:?}"
-        );
-    }
-
-    #[test]
-    fn mkdtemp_creates_a_directory_with_six_random_characters() {
-        let base =
-            std::env::temp_dir().join(format!("kiana-env-unix-mkdtemp-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let prefix = format!("{}/pre-", base.to_string_lossy());
-        let created = mkdtemp(&prefix).unwrap();
-        assert!(created.starts_with(&prefix));
-        assert_eq!(created.len(), prefix.len() + 6);
-        assert!(std::path::Path::new(&created).is_dir());
-        // A prefix with a NUL byte cannot be a C string: EINVAL as libuv reports.
-        let error = mkdtemp("bad\0prefix").unwrap_err();
-        assert_eq!(os_error_name(&error), "EINVAL");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn exit_code_is_the_code_or_128_plus_the_signal() {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(exit_code(ExitStatus::from_raw(0)), 0);
-        assert_eq!(exit_code(ExitStatus::from_raw(3 << 8)), 3);
-        // Killed by SIGTERM: 128 + 15.
-        assert_eq!(exit_code(ExitStatus::from_raw(15)), 143);
-        assert_eq!(exit_code(ExitStatus::from_raw(9)), 137);
-    }
-
-    #[test]
-    fn open_modes_follow_node() {
-        let base = std::env::temp_dir().join(format!("kiana-env-unix-open-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let path = base.join("a.txt").to_string_lossy().into_owned();
-        // `w` creates and truncates; `a` appends without truncating.
-        let mut file = open(&path, OpenMode::Write).unwrap();
-        use std::io::Write;
-        file.write_all(b"abc").unwrap();
-        drop(file);
-        let mut file = open(&path, OpenMode::Append).unwrap();
-        file.write_all(b"d").unwrap();
-        drop(file);
-        assert_eq!(std::fs::read(&path).unwrap(), b"abcd");
-        let file = open(&path, OpenMode::Write).unwrap();
-        drop(file);
-        assert_eq!(std::fs::read(&path).unwrap(), b"");
-        // `r` and `r+` never create the file.
-        let missing = base.join("missing").to_string_lossy().into_owned();
-        assert_eq!(
-            os_error_name(&open(&missing, OpenMode::Read).unwrap_err()),
-            "ENOENT"
-        );
-        assert_eq!(
-            os_error_name(&open(&missing, OpenMode::ReadWrite).unwrap_err()),
-            "ENOENT"
-        );
-        open(&path, OpenMode::ReadWrite).unwrap();
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn reader_errors_become_symlink_for_a_final_link() {
-        let base =
-            std::env::temp_dir().join(format!("kiana-env-unix-reader-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let file = base.join("a.txt");
-        std::fs::write(&file, b"hello").unwrap();
-        let link = base.join("link");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        let failure = open_reader(&link.to_string_lossy(), true).unwrap_err();
-        assert_eq!(failure.code, "SYMLINK");
-        assert_eq!(failure.message, "Refusing to follow a symbolic link");
-        assert_eq!(
-            failure.to_json()["path"],
-            serde_json::json!(link.to_string_lossy())
-        );
-        open_reader(&link.to_string_lossy(), false).unwrap();
-        let missing = open_reader(&base.join("missing").to_string_lossy(), false).unwrap_err();
-        assert_eq!(missing.code, "ENOENT");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn shell_config_prefers_an_existing_path_then_bash_then_sh() {
-        let configured = shell_config(Some("/bin/sh")).unwrap();
-        assert_eq!(configured.program, "/bin/sh");
-        assert_eq!(configured.args, ["-c"]);
-        assert!(!configured.command_on_stdin);
-        let Err(failure) = shell_config(Some("/does/not/exist")) else {
-            panic!("a missing custom shell is an error");
-        };
-        assert_eq!(failure.code, "shell_unavailable");
-        assert_eq!(
-            failure.message,
-            "Custom shell path not found: /does/not/exist"
-        );
-        assert!(!shell_config(None).unwrap().program.is_empty());
-    }
-
-    #[test]
-    fn resolve_program_and_raw_name_leave_them_to_execvp() {
-        assert_eq!(
-            resolve_program("sh", "/", &Map::new()).unwrap(),
-            "sh",
-            "the Unix daemon leaves PATH lookup to Command"
-        );
-        assert_eq!(raw_name(OsStr::new("a.txt")).unwrap(), b"a.txt");
-        assert!(drive_cwds().is_empty());
-    }
-
-    #[test]
-    fn read_pipe_stops_at_the_end_of_the_pipe() {
-        use std::os::unix::net::UnixStream;
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        use std::io::Write;
-        writer.write_all(b"hello").unwrap();
-        drop(writer);
-        let stop = AtomicBool::new(false);
-        let mut collected = Vec::new();
-        read_pipe(reader, &stop, |bytes| {
-            collected.extend_from_slice(bytes);
-            true
-        });
-        assert_eq!(collected, b"hello");
-        // `stop` ends the loop without draining the pipe.
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        writer.write_all(b"more").unwrap();
-        let stop = AtomicBool::new(true);
-        read_pipe(reader, &stop, |_| panic!("on_data runs despite stop"));
-        // A callback returning false stops the reader too.
-        let (mut writer, reader) = UnixStream::pair().unwrap();
-        writer.write_all(b"again").unwrap();
-        let stop = AtomicBool::new(false);
-        let mut seen = 0;
-        read_pipe(reader, &stop, |_| {
-            seen += 1;
-            false
-        });
-        assert_eq!(seen, 1);
-        interrupt_reader(&std::thread::spawn(|| {}));
-    }
-}
+mod tests;

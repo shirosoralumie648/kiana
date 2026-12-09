@@ -1,3 +1,5 @@
+//! Classifies failures and decides whether a tool operation may be retried.
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -5,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::checkpoint::sha256_hex;
 use super::{Decider, EvidenceLocator, RecoveryPhase, json_string};
 
+/// Tool failure category consumed by the retry gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolErrorKind {
@@ -13,6 +16,7 @@ pub enum ToolErrorKind {
     UnknownOutcome,
 }
 
+/// Environment failure category consumed by the retry gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvErrorKind {
@@ -20,6 +24,7 @@ pub enum EnvErrorKind {
     Permanent,
 }
 
+/// Classified operation failure that determines retry eligibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
@@ -32,6 +37,7 @@ pub enum ErrorClass {
 }
 
 impl ErrorClass {
+    /// Reports whether the failure category is eligible for retry.
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
@@ -42,6 +48,7 @@ impl ErrorClass {
     }
 }
 
+/// Evidence source considered when attributing a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionSource {
@@ -49,6 +56,7 @@ pub enum AttributionSource {
     ModelHypothesis,
 }
 
+/// Whether an event is a cause, symptom, or contextual input to failure attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionRole {
@@ -59,6 +67,7 @@ pub enum AttributionRole {
     Host,
 }
 
+/// Confidence assigned to a causal attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionConfidence {
@@ -66,6 +75,7 @@ pub enum AttributionConfidence {
     Inferred,
 }
 
+/// Cause and supporting evidence used to explain a failed action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureAttribution {
     pub error_class: ErrorClass,
@@ -79,6 +89,7 @@ pub struct FailureAttribution {
     pub source: AttributionSource,
 }
 
+/// Terminal state of an event considered by failure attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureEventStatus {
     Ok,
@@ -89,6 +100,7 @@ pub enum FailureEventStatus {
     CommittedBoundary,
 }
 
+/// Observed event that may explain a later failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CausalEvent {
     pub event_id: String,
@@ -103,6 +115,7 @@ pub struct CausalEvent {
     pub evidence_locator: EvidenceLocator,
 }
 
+/// Terminal failure or interruption input used to derive attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureEnd<'a> {
     Event(&'a str),
@@ -203,6 +216,7 @@ pub fn locate_first_bad_event(
     ))
 }
 
+/// External event category that can affect retry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalKind {
@@ -214,6 +228,7 @@ pub enum SignalKind {
     Network,
 }
 
+/// Recorded external signal relevant to a recovery attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalSignal {
     pub kind: SignalKind,
@@ -221,6 +236,7 @@ pub struct ExternalSignal {
     pub digest: String,
 }
 
+/// Stable identity of the action considered by the retry gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionFingerprint {
     pub tool: String,
@@ -228,6 +244,7 @@ pub struct ActionFingerprint {
     pub target_resource: String,
 }
 
+/// Scope at which an automatic retry consumes its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryScope {
     Step,
@@ -236,6 +253,7 @@ pub enum RetryScope {
     Recovery,
 }
 
+/// Number of automatic retries already consumed at each scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryBudget {
     pub step: u8,
@@ -245,6 +263,7 @@ pub struct RetryBudget {
 }
 
 impl RetryBudget {
+    /// Returns the number of retries available for the supplied scope.
     pub fn remaining(&self, scope: RetryScope) -> u8 {
         let (used, limit) = self.counter(scope);
         limit.saturating_sub(used)
@@ -260,6 +279,7 @@ impl RetryBudget {
     }
 }
 
+/// Reason the gate refuses an automatic retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryBlocked {
     NonDeterministicAttribution,
@@ -270,6 +290,7 @@ pub enum RetryBlocked {
     RepeatedAction,
 }
 
+/// Evaluates action identity, failure evidence, and budget before permitting a retry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryGate {
     pub budget: RetryBudget,
@@ -323,6 +344,7 @@ impl RetryGate {
     }
 }
 
+/// Policy used to calculate retry delays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackoffKind {
     Tool,
@@ -349,6 +371,7 @@ impl BackoffKind {
     }
 }
 
+/// Backoff deadline, recording time, and selected delay cap in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryBackoff {
     pub recorded_at_ms: u64,
@@ -357,6 +380,7 @@ pub struct RetryBackoff {
 }
 
 impl RetryBackoff {
+    /// Returns the nonnegative time remaining before the retry is eligible.
     pub fn remaining_ms(self, now_ms: u64) -> u64 {
         if now_ms
             .checked_sub(self.recorded_at_ms)
@@ -370,6 +394,7 @@ impl RetryBackoff {
     }
 }
 
+/// Inputs used to recognize repeated failure during recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrashSignature {
     pub phase: RecoveryPhase,
@@ -380,11 +405,13 @@ pub struct CrashSignature {
 }
 
 impl CrashSignature {
+    /// Returns the stable digest used to compare crash signatures.
     pub fn digest(&self) -> String {
         sha256_hex(json_string(self).as_bytes())
     }
 }
 
+/// Details retained when recovery stops after repeated or exhausted attempts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadLetter {
     pub signature: String,
@@ -394,11 +421,13 @@ pub struct DeadLetter {
     pub evidence: EvidenceLocator,
 }
 
+/// Outcome of an attempt to begin recovery under dead-letter policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeadLetterDecision {
     ClearDeadLetter,
 }
 
+/// Tracks recovery attempts and stops retries that repeat a fatal failure.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadLetterGuard {
     recovery_attempts: u8,
@@ -410,14 +439,17 @@ pub struct DeadLetterGuard {
 }
 
 impl DeadLetterGuard {
+    /// Returns the stored terminal recovery record, if one exists.
     pub fn dead_letter(&self) -> Option<&DeadLetter> {
         self.dead_letter.as_ref()
     }
 
+    /// Returns the number of recovery attempts tracked by this guard.
     pub fn recovery_attempts(&self) -> u8 {
         self.recovery_attempts
     }
 
+    /// Reports whether the guard is tracking an active recovery attempt.
     pub fn in_flight(&self) -> bool {
         self.in_flight
     }
@@ -433,12 +465,14 @@ impl DeadLetterGuard {
         true
     }
 
+    /// Finishes the active attempt after recovery succeeds.
     pub fn finish_success(&mut self) {
         if self.in_flight && self.dead_letter.is_none() {
             *self = Self::default();
         }
     }
 
+    /// Finishes the active attempt with a failure and records a dead letter when required.
     pub fn finish_failure(
         &mut self,
         signature: &CrashSignature,
@@ -482,6 +516,7 @@ impl DeadLetterGuard {
         }
     }
 
+    /// Serializes the dead-letter record for persistence.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }

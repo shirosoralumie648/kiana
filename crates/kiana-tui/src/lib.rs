@@ -2,8 +2,8 @@
 //! TS 源：packages/tui/src/**
 //!
 //! Kiana 的终端 UI 基础层：组件抽象、布局、文本宽度/ANSI 处理、按键解码、颜色与终端能力
-//! 探测，以及主屏/备用屏两个渲染器。它不认识“对话”“工具调用”等业务概念；任何由
-//! [`tui::Component`] 组成的树都可以交给它画到终端并接收输入。
+//! 探测，以及主屏/备用屏两个渲染器。任何由 [`tui::Component`] 组成的树都可以交给它画到
+//! 终端并接收输入。[`theme`] 提供主题加载与终端颜色适配，[`ui_kit`] 提供可复用的终端组件。
 //!
 //! # 这个 crate 解决什么问题
 //!
@@ -22,12 +22,10 @@
 //! # 在系统中的位置
 //!
 //! - 调用方：`kiana-interactive` 的 `tui_renderer` 负责构造并驱动两个渲染器；
-//!   `kiana-theme`（主题 token）、`kiana-tools`（diff 着色）、`kiana-ui-kit`、
+//!   `kiana-tools`（diff 着色）、
 //!   `kiana-ext-api` / `kiana-extensions`（扩展 UI）使用这里的颜色与组件类型。
-//!   `ARCHITECTURE.md` §2.2 的依赖边里，有 14 个 crate 直接依赖 `kiana-tui`。
-//! - 依赖（本 crate 依赖的 crate）：仓库内只有 `kiana-json`（JS 数字/键序/字符串语义）；
-//!   其余依赖是外部 crate。
-//!   本 crate 在仓库依赖图里是叶子：仓库内除 `kiana-json` 外没有其它 kiana 依赖。
+//! - 仓库内依赖：`kiana-core` 提供平台能力、文件监听和语法高亮，`kiana-json` 提供 JS 数字、
+//!   键序和字符串语义。
 //! - 对应 TS：`packages/tui/src/**`。对外符号总表在 [`index`]（对应 `index.ts`）。除重命名
 //!   导出外（例如 `Box` 是 `components::box_component::BoxComponent` 的别名，只能写
 //!   `kiana_tui::Box` 或完整模块路径 `kiana_tui::components::box_component::BoxComponent`），
@@ -80,15 +78,13 @@
 //! - **没有统一的错误类型**，多数公开 API 在签名上不可失败：`Component::render` 返回
 //!   `Vec<String>`，`Terminal::write` 与 `Tui::render_now` 返回 `()`。渲染期的问题无法以
 //!   `Result` 的形式交给宿主。
-//! - 与 TS 同步 `throw` 等价的位置是 `panic!`：主屏渲染遇到超宽行、以及渲染期的文件系统
-//!   写入失败，都会 panic（见 `main_screen.rs` 模块文档的“已知偏差”）。
+//! - 主屏按终端列宽裁切超宽文本行，调试日志采用尽力写入。
 //! - [`terminal::ProcessTerminal`] 忽略所有输出错误（`write_raw` 丢弃 `io::Result`），
 //!   终端或管道断开不会被上报，相关方法也不返回 `Result`（见该类型的“约束”）。
 //! - 少数可恢复路径有专属错误类型：`components::scroll_view::ScrollViewError`（构造时
 //!   `axis` 非法，或对单子项容器的 `add_child` / `remove_child` / `clear` 被拒；`Display`
 //!   文案固定（当前稳定契约，改动需同步测试））与 `native::ClipboardError`（剪贴板传输失败）。
-//! - **平台层按 feature 编译**：默认 `default = []`；Linux / macOS / Windows 后端分别由
-//!   `x11` / `darwin` / `win32` 打开（`native` 本身是空 feature）。未开启时
+//! - **平台层按 feature 编译**：默认启用 `native`，按目标选择 `x11` / `darwin` / `win32`。未开启时
 //!   `native::get_native_clipboard()` 返回 `None`，调用方应按“没有剪贴板后端”处理。
 //!
 //! # 阅读顺序
@@ -105,8 +101,7 @@
 //! 7. 按需查阅：`keys` / `stdin` / `keybindings`（输入解码）、`colors` / `oklab` /
 //!    `terminal_image` / `native`（颜色、图片、平台能力）、`markdown` / `latex` /
 //!    `autocomplete` / `fuzzy`（组件依赖的子系统）。
-//! 8. [`index`]：对外符号总表。新增公开符号时，除了在所属模块写 `pub`，还必须在这里补一条
-//!    `pub use`，否则 crate 根看不到它。
+//! 8. [`index`]：TUI 基础层的 crate 根导出表。[`theme`] 与 [`ui_kit`] 各自管理模块的导出面。
 //!
 //! `src/` 下还有两个**私有**子模块不在下面的 `pub mod` 列表里：`text.rs` 用
 //! `#[path = "text_tables.rs"] mod text_tables;` 与 `#[path = "word_dict.rs"] mod word_dict;`
@@ -144,18 +139,23 @@
 //! | [`terminal_colors`] | `Terminal` trait 与颜色/样式类型（`terminal-colors.ts` + `colors.ts` 类型） |
 //! | [`terminal_image`] | 图片能力探测、Kitty/iTerm2 编码、OSC 8 链接（`terminal-image.ts`） |
 //! | [`text`] | 宽度、ANSI、换行、截断、按词移动、kill ring/撤销（`utils.ts` 等） |
+//! | [`theme`] | 主题 JSON、颜色 token、终端适配与热重载 |
 //! | [`tui`] | 组件协议、鼠标、overlay、`TuiBase`（`tui.ts`） |
+//! | [`ui_kit`] | 共用终端组件、diff 渲染与键位提示 |
 //! | [`wheel`] | 滚轮事件换算成行数（`wheel-scroll.ts`） |
 
 // --- 子模块 ---
 // 模块职责见文件头的「模块索引」；详细文档在各模块自己的文件顶部（//!）。
 // 不要在这些 `pub mod` 前加外层 `///`：外层文档会与文件内 `//!` 合并到父模块作用域解析
 // 链接，使 `//!` 里指向本模块条目的短链接失效（docs/COMMENT_STYLE.md §4.2）。
+pub mod accessibility;
 pub mod alt_screen;
 pub mod alt_screen_search;
 pub mod autocomplete;
+pub mod clipboard;
 pub mod colors;
 pub mod components;
+mod diagnostics;
 pub mod editor_component;
 pub mod flash;
 pub mod fuzzy;
@@ -172,18 +172,22 @@ pub mod native;
 pub mod oklab;
 pub mod program_status;
 pub mod sanitizer;
+mod selection_metadata;
 pub mod stdin;
 pub mod terminal;
 pub mod terminal_colors;
 pub mod terminal_image;
+mod terminal_osc;
 pub mod text;
+pub mod theme;
 pub mod tui;
+pub mod ui_kit;
 pub mod wheel;
 
 // --- crate 根导出面（对应 `index.ts`） ---
 //
 // TS 的 `@earendil-works/kiana-tui` 入口就是 `src/index.ts`；Rust 侧对应 crate 根，因此把
-// [`index`] 的再导出抬到根上，下游（`kiana-interactive` / `kiana-ui-kit` / `kiana-ext-api`）可以写
+// [`index`] 的再导出抬到根上，下游（`kiana-interactive` / `kiana-ext-api`）可以写
 // `kiana_tui::Component` 而不是 `kiana_tui::tui::Component`（ARCHITECTURE §4.10：跨 crate 接口
 // 一律 `pub` 且在 `lib.rs` 再导出）。模块路径仍然可用（`kiana_tui::tui::…`）。
 pub use crate::index::*;

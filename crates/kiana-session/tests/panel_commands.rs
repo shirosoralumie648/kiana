@@ -37,6 +37,7 @@ fn record(
         created_at_ms: created,
         updated_at_ms: created,
         pid: None,
+        process_start_token: None,
         work_backed: false,
         work_id: None,
         run_id: None,
@@ -63,6 +64,9 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
             "sandbox",
             "tasks",
             "work",
+            "fleet",
+            "workflow",
+            "charter",
             "restore",
             "todos",
             "agents",
@@ -221,7 +225,7 @@ mod session_support;
 use std::sync::Arc;
 
 use kiana_config::settings::{SandboxModeSetting, SandboxSettings, Settings, SettingsManager};
-use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };

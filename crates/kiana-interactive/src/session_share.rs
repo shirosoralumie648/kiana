@@ -63,7 +63,7 @@ use kiana_session_core::session_manager::SessionManagerError;
 use kiana_tui::terminal_image::hyperlink;
 use kiana_tui::text::is_js_whitespace;
 use kiana_tui::tui::{Container, Tui};
-use kiana_ui_kit::bordered_loader::BorderedLoader;
+use kiana_tui::ui_kit::bordered_loader::BorderedLoader;
 use serde_json::{Map, Value};
 
 use crate::tui_renderer::EditorSlot;
@@ -600,7 +600,7 @@ pub async fn share_session(context: SessionShareContext) -> Result<(), AuthError
         return Ok(());
     }
 
-    let theme_name = kiana_theme::current_theme_name();
+    let theme_name = kiana_tui::theme::current_theme_name();
     if let Err(error) = context.session.export_to_html(
         Some(html_file.to_string_lossy().into_owned()),
         Some(ExportThemeOptions { theme_name }),

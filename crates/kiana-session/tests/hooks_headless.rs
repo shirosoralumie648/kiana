@@ -12,7 +12,7 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::StopReason;
 use kiana_config::settings::layers::ConfigLayerSource;
 use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions};
-use kiana_hooks::{HookAuditOutcome, HookEvent, TrustHasher};
+use kiana_policy::hooks::{HookAuditOutcome, HookEvent, TrustHasher};
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
 use kiana_session::panel_commands::{execute_headless, is_panel_command_text};
@@ -194,7 +194,10 @@ async fn unapproved_hook_is_skipped_in_headless() {
         }).await;
         assert!(!is_panel_command_text("/hooks"));
         assert!(execute_headless(&harness.session, "/hooks").await.is_none());
-        assert!(harness.session.settings_config_diagnostics().iter().any(|message| message.contains("pendingApproval")));
+        assert!(harness.session.hook_listing_snapshot().events.iter().any(|(event, entries)|
+            *event == HookEvent::PreToolUse
+                && entries.iter().any(|entry| entry.pending_approval_hash().is_some())
+        ));
         read_tool_call(&harness, "unapproved-read");
         prompt(&harness, "/hooks").await;
         assert!(harness.session.messages().iter().any(|message| common::get_message_text(message) == "/hooks"));

@@ -1,13 +1,32 @@
 //! 处理工具调用前后的 hook、扩展回调、权限判定与审计。
-//! 会话工具执行流程和权限配置入口使用这里的方法。
+
+mod authorization;
 
 use super::*;
 use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
 };
-use kiana_headless_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
-use kiana_headless_protocol::result::PermissionDenial;
+use kiana_config::logging::{LogLevel::Warn, log};
+use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
+use kiana_protocol::result::PermissionDenial;
+
+impl AgentSession {
+    /// Resolve tool paths and arguments without keeping the session alive in callbacks.
+    pub fn permission_request_resolver(
+        &self,
+    ) -> impl Fn(&str, JsonValue, bool) -> Option<PermissionRequest> + use<> {
+        let core = Arc::downgrade(&self.core);
+        move |tool, args, resolved_command| {
+            let core = core.upgrade()?;
+            Some(if resolved_command && tool == "bash" {
+                PermissionRequest::from_tool_call(tool, &args, core.bash_cwd_for_spawn())
+            } else {
+                core.tool_permission_request(tool, args)
+            })
+        }
+    }
+}
 
 impl Core {
     // -- 工具钩子 -----------------------------------------------------------
@@ -258,6 +277,18 @@ impl Core {
             .then(|| self.settings_manager.get_shell_command_prefix())
             .flatten();
         let args = Self::tool_permission_args(tool_name, builtin, args, shell_prefix.as_deref());
+        if let Some(remote) = self.remote_tools.as_ref().filter(|_| builtin) {
+            let mut request =
+                PermissionRequest::from_tool_call_with(tool_name, &args, remote.cwd(), true);
+            if matches!(
+                tool_name,
+                "read" | "write" | "edit" | "ls" | "find" | "grep"
+            ) {
+                let path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
+                request.paths = vec![remote.permission_path(path)];
+            }
+            return request;
+        }
         let cwd = if builtin {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
         } else {
@@ -377,7 +408,7 @@ impl Core {
                     None
                 }
                 None => {
-                    let mut policy = PermissionPolicy::new(mode, self.cwd.as_str());
+                    let mut policy = PermissionPolicy::new(mode, self.workspace_execution_cwd());
                     policy.workspace_roots.extend(additional);
                     let engine = Arc::new(PermissionEngine::new(policy));
                     *guard = Some(Arc::clone(&engine));
@@ -411,8 +442,10 @@ impl Core {
             match guard.as_ref() {
                 Some(engine) => engine.set_rules(rules),
                 None => {
-                    let mut policy =
-                        PermissionPolicy::new(PermissionMode::Default, self.cwd.as_str());
+                    let mut policy = PermissionPolicy::new(
+                        PermissionMode::Default,
+                        self.workspace_execution_cwd(),
+                    );
                     policy.workspace_roots.extend(additional);
                     policy.rules = rules;
                     let engine = Arc::new(PermissionEngine::new(policy));
@@ -448,8 +481,10 @@ impl Core {
             match guard.as_ref() {
                 Some(engine) => engine.add_rules(rules),
                 None => {
-                    let mut policy =
-                        PermissionPolicy::new(PermissionMode::Default, self.cwd.as_str());
+                    let mut policy = PermissionPolicy::new(
+                        PermissionMode::Default,
+                        self.workspace_execution_cwd(),
+                    );
                     policy.workspace_roots.extend(additional);
                     policy.rules = rules;
                     let engine = Arc::new(PermissionEngine::new(policy));
@@ -551,111 +586,21 @@ impl Core {
         if self.side_active() {
             return Some(side::SIDE_TOOLS_DENIED.to_string());
         }
-        if self
-            .sandbox_manager()
-            .as_deref()
-            .is_some_and(super::setup::shell_sandbox_is_disabled)
+        if self.remote_tools.is_none()
+            && self
+                .sandbox_manager()
+                .as_deref()
+                .is_some_and(super::setup::shell_sandbox_is_disabled)
         {
             return Some(super::setup::SHELL_SANDBOX_DISABLED.to_string());
         }
-        let args = JsonValue::Object(
-            [(
-                "command".to_string(),
-                JsonValue::String(command.to_string()),
-            )]
-            .into_iter()
-            .collect(),
-        );
+        let args = serde_json::json!({"command": command});
         let request = PermissionRequest::from_tool_call("bash", &args, cwd);
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
         self.refusal_for(&engine, &request, false, None).await
-    }
-
-    /// 权限引擎的共用决策（含 PermissionDenied hook 接线）。
-    ///
-    /// `Allow` 返回 `None`；`Deny` 返回拒绝原因并发出 `permission_denied`；`Ask` 通过
-    /// 结构化审批（[`ApprovalDecision`]）询问用户。没有交互式 UI 时 fail-closed。
-    ///
-    /// 拒绝原因产生后运行 `PermissionDenied` hook：`retry: true` 只追加“可以重试”的
-    /// 提示，feedback 追加为模型可见文本；**绝不**把 deny 改成 allow，也不会自动重放
-    /// 工具调用。
-    async fn refusal_for(
-        &self,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        hook_allowed: bool,
-        tool_call: Option<(&str, &ToolArguments)>,
-    ) -> Option<String> {
-        let decision = self.tool_permission_decision(engine, request);
-        if matches!(decision, PermissionDecision::Ask { .. }) {
-            if hook_allowed {
-                return None;
-            }
-            if let Some((tool_use_id, args)) = tool_call {
-                let outcome = self
-                    .permission_request_hook(engine, request, tool_use_id, args.get())
-                    .await;
-                if let Some(outcome) = outcome {
-                    if let Some(reason) = outcome.blocking_error().or_else(|| {
-                        (!outcome.continue_execution)
-                            .then(|| outcome.stop_reason.as_deref().unwrap_or("Stopped by hook"))
-                    }) {
-                        let reason = format!("Permission denied by hook: {reason}");
-                        self.report_permission_denial(request, "permission-request-hook", &reason);
-                        return Some(self.permission_denied_message(request, reason).await);
-                    }
-                    if outcome.decision == kiana_hooks::HookDecision::Allow {
-                        return self
-                            .apply_permission_hook_allow(
-                                engine,
-                                request,
-                                args,
-                                outcome.updated_input,
-                            )
-                            .await;
-                    }
-                }
-            }
-            // 会话内建 `memory` 工具对每条写入意图有独立的门状态机（autoApproveSources、
-            // requireApproval、Session 级 AllowAlways、无 UI 拒绝文案），因此通用入口保留
-            // 安全地板、显式 `Deny` 与 hook，把 `Ask` 交给 `MemoryToolExecute` 精细审批。
-            if self.memory.is_some() && request.tool_name == "memory" {
-                return None;
-            }
-        }
-        self.permission_refusal_inner(engine, request, decision, tool_call)
-            .await
-    }
-
-    async fn apply_permission_hook_allow(
-        &self,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        args: &ToolArguments,
-        updated_input: Option<JsonValue>,
-    ) -> Option<String> {
-        let rewritten = updated_input.as_ref().map(|input| {
-            let request = self.tool_permission_request(&request.tool_name, input.clone());
-            self.record_touched_paths(&request);
-            request
-        });
-        let candidate = rewritten.as_ref().unwrap_or(request);
-        if let Some(reason) = self.safety_floor_refusal(candidate).await {
-            return Some(reason);
-        }
-        if let PermissionDecision::Deny { reason } =
-            self.tool_permission_decision(engine, candidate)
-        {
-            self.report_permission_denial(candidate, "policy", &reason);
-            return Some(self.permission_denied_message(candidate, reason).await);
-        }
-        if let Some(input) = updated_input {
-            args.set(input);
-        }
-        None
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
@@ -692,7 +637,7 @@ impl Core {
             .as_ref()
             .is_some_and(|engine| engine.mode().is_bypass());
         let roots = self.bash_cwd_roots();
-        let reason = kiana_permissions::request_floor_denial(request, &roots, allow_bypass)?;
+        let reason = kiana_policy::request_floor_denial(request, &roots, allow_bypass)?;
         self.report_permission_denial(request, "safety-floor", &reason);
         Some(self.permission_denied_message(request, reason).await)
     }
@@ -736,7 +681,7 @@ impl Core {
     fn record_permission_audit(&self, request: &PermissionRequest, source: &str, reason: &str) {
         let Some(session_file) = lock(&self.session_manager)
             .get_session_file()
-            .map(std::path::PathBuf::from)
+            .map(PathBuf::from)
         else {
             return;
         };
@@ -752,7 +697,7 @@ impl Core {
             "argsSummary": request.redacted_args_summary(),
         });
         if let Err(error) = crate::permission_audit::append(&session_file, &record) {
-            eprintln!("kiana: failed to append permission audit record: {error}");
+            log(Warn, "permission_audit", &format!("Append failed: {error}"));
         }
     }
 
@@ -771,10 +716,10 @@ impl Core {
             }
             None => engine.evaluate(request),
         };
-        if request.action == kiana_permissions::ActionKind::Mcp {
+        if request.action == kiana_policy::ActionKind::Mcp {
             let annotations = self.tool_annotations(&request.tool_name);
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
-                rule.decision() == kiana_permissions::RuleDecision::Deny && rule.matches(request)
+                rule.decision() == kiana_policy::RuleDecision::Deny && rule.matches(request)
             });
             engine.enforce_prompt_policy(apply_mcp_annotations(
                 annotations.as_ref(),
@@ -874,7 +819,7 @@ impl Core {
                 let decision =
                     dispatch_local(async move { ui_context.permission_card(card_request).await })
                         .await
-                        .flatten()
+                        .unwrap_or_default()
                         .map(permission_card_choice_to_decision)
                         .unwrap_or_else(|| ApprovalDecision::Reject {
                             reason: Some("Approval was cancelled.".to_string()),
@@ -933,28 +878,21 @@ impl Core {
             display_name: None,
             description: None,
         };
-        let signal = self
-            .agent
-            .signal()
-            .unwrap_or_else(|| self.config_watch_cancel.clone());
+        let parent = self.agent.signal();
+        let signal = parent.as_ref().unwrap_or(&self.config_watch_cancel);
         let child_cancel = signal.child_token();
+        let _cancel_on_drop = child_cancel.clone().drop_guard();
         let outcome = tokio::select! {
             biased;
-            _ = signal.cancelled() => {
-                child_cancel.cancel();
-                Err(ExternalPermissionError::Aborted)
-            }
+            _ = signal.cancelled() => Err(ExternalPermissionError::Aborted),
             outcome = handler.decide(prompt_request, child_cancel.clone()) => outcome,
         };
         let (reason, interrupt) = match outcome {
-            Ok(PermissionPromptOutcome::Allow {
-                updated_input: None,
-                ..
-            }) => return None,
             Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
+                let updated_input = updated_input?;
                 if let Some((_, args)) = tool_call {
                     return self
-                        .apply_permission_hook_allow(engine, request, args, updated_input)
+                        .apply_permission_hook_allow(engine, request, args, Some(updated_input))
                         .await;
                 }
                 (
@@ -1306,11 +1244,7 @@ impl AgentToolExecute for DirectToolHookExecute {
                 }
             })
             .await
-            .unwrap_or_else(|| {
-                Err(direct_tool_error(
-                    "Session runtime dispatch failed".to_string(),
-                ))
-            })
+            .unwrap_or_else(|error| Err(direct_tool_error(error.to_string())))
         })
     }
 }

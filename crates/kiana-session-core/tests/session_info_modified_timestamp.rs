@@ -249,3 +249,48 @@ async fn build_session_info_stringifies_raw_id_and_parent_session() {
     assert_eq!(sessions[0].id, "5");
     assert_eq!(sessions[0].parent_session_path.as_deref(), Some("7"));
 }
+
+#[tokio::test]
+async fn large_session_listing_reads_complete_records_from_head_and_tail() {
+    let temp = temp_dir("kiana-session-info-large-");
+    let dir = temp.path().to_string_lossy().into_owned();
+    let mut contents = concat!(
+        r#"{"type":"session","id":"large","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+        "\r\n",
+        r#"{"type":"message","message":{"role":"user","content":"first prompt","timestamp":101}}"#,
+        "\r",
+        r#"{"type":"session_info","name":"head title"}"#,
+        "\n",
+    )
+    .to_owned();
+    contents.push_str(&"x".repeat(80 * 1024));
+    contents.push('\n');
+    contents.push_str(
+        r#"{"type":"message","message":{"role":"user","content":"middle prompt","timestamp":1000}}"#,
+    );
+    contents.push('\n');
+    contents.push_str(&"x".repeat(1024 * 1024));
+    let tail = concat!(
+        // This fragment appears to be a malformed entry on its own, but starts inside a line.
+        r#"{"type":"message","message":null}"#,
+        "\r\n",
+        r#"{"type":"message","message":{"role":"assistant","content":"latest answer","timestamp":202}}"#,
+        "\r",
+        r#"{"type":"session_info","name":"  updated title  "}"#,
+    );
+    contents.push_str(tail);
+    contents.push_str(&" ".repeat(32 * 1024 - tail.len()));
+    std::fs::write(format!("{dir}/large.jsonl"), contents).unwrap();
+
+    let sessions = SessionManager::list("/tmp", Some(&dir), None, None)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session = &sessions[0];
+    assert_eq!(session.id, "large");
+    assert_eq!(session.first_message, "first prompt");
+    assert_eq!(session.all_messages_text, "first prompt latest answer");
+    assert_eq!(session.message_count, 2);
+    assert_eq!(session.name.as_deref(), Some("updated title"));
+    assert_eq!(session.modified, 202.0);
+}

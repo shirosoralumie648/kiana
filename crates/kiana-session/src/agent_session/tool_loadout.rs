@@ -1,6 +1,8 @@
 //! 维护会话工具表、ToolLoadout、记忆工具及 system prompt。
 //! 会话配置和请求准备使用这些方法构建工具和提示词。
 
+use kiana_resources::system_prompt::{CacheTier, LayeredSystemPrompt, build_layered_system_prompt};
+
 use super::plan_tools::plan_prompt;
 use super::*;
 
@@ -422,7 +424,7 @@ impl Core {
         // `format_skill_definitions_for_prompt` 为空时回退到默认 `format_skills_for_prompt`
         // （老路径仍应用 8000 字符预算/250 字符上限）。
         let mut sections = IndexMap::new();
-        self.update_git_status_section(&mut sections);
+        self.update_dynamic_prompt_sections(&mut sections);
         // 有定义时必须走新索引（空字符串表示“全部被 paths/disable-model-invocation
         // 隐藏”），不能回退到旧的 `format_skills_for_prompt` —— 旧格式会忽略 paths。
         let skills = match self.skill_prompt_section(skill_reader_for_tools(&valid)) {
@@ -440,22 +442,14 @@ impl Core {
         {
             sections.insert("memory".to_string(), index);
         }
-        // 第 12 周：output language 只影响模型回答语言，与 UI locale 无关。
-        if let Some(rule) = self
-            .output_language
-            .as_deref()
-            .and_then(kiana_resources::system_prompt::output_language_system_rule)
-        {
-            sections.insert("output_language".to_string(), rule);
-        }
         let mut options = normalize_build_system_prompt_options(&BuildSystemPromptOptions {
-            cwd: self.cwd.clone(),
+            cwd: self.workspace_execution_cwd().to_owned(),
             skills: Some(skills),
             context_files: Some(context_files),
             custom_prompt: system_prompt,
             append_system_prompt: Some(append_system_prompt),
             selected_tools: Some(valid),
-            hidden_tools: Some(lock(&self.hidden_declarations).iter().cloned().collect()),
+            hidden_tools: Some(self.prompt_hidden_tools()),
             tool_snippets: Some(tool_snippets),
             tool_guidelines: Some(lock(&self.tool_prompt_guidelines).clone()),
             sections: Some(sections),
@@ -466,19 +460,25 @@ impl Core {
         Some(options)
     }
 
-    pub(super) fn update_git_status_section(&self, sections: &mut IndexMap<String, String>) {
-        if self
-            .settings_manager
-            .get_git_settings()
-            .status_context
-            .enabled
-            && let Some(snapshot) = lock(&self.git_status_snapshot).clone()
-            && !snapshot.trim().is_empty()
-        {
-            sections.shift_insert(0, "git_status".to_string(), snapshot);
-        } else {
-            sections.shift_remove("git_status");
-        }
+    pub(super) fn compile_main_system_prompt(
+        &self,
+        options: &NormalizedBuildSystemPromptOptions,
+    ) -> Option<LayeredSystemPrompt> {
+        let mut input = normalized_to_build_options(options);
+        // Full overrides are request-local. The canonical transcript retains the layered prompt.
+        input.force_system_prompt = None;
+        let sections = input.sections.get_or_insert_with(IndexMap::new);
+        sections.retain(|name, _| CacheTier::for_section(name) == Some(CacheTier::Dynamic));
+        self.update_output_language_section(sections);
+        // A session tool without a prompt snippet is callable but omitted from the prompt.
+        input.hidden_tools.get_or_insert_with(Vec::new).extend(
+            options
+                .selected_tools
+                .iter()
+                .filter(|name| !options.tool_snippets.contains_key(*name))
+                .cloned(),
+        );
+        build_layered_system_prompt(self.prompt_mode(), &input).ok()
     }
 
     /// `_preparePromptAndToolLoadout(options, messages)`。
@@ -493,7 +493,7 @@ impl Core {
             .into_iter()
             .map(|tool| tool.name)
             .collect();
-        options.hidden_tools = lock(&self.hidden_declarations).iter().cloned().collect();
+        options.hidden_tools = self.prompt_hidden_tools();
         self.update_planning_section(&mut options);
         // 每一轮都按当前已触达路径重建技能索引：`paths` 技能在第一次 read 之后的
         // 下一轮系统提示增量里出现。定义/预算本身不变时输出确定，diff 为空。
@@ -510,22 +510,8 @@ impl Core {
         let previous = get_current_system_message(&llm)
             .and_then(|message| message.sections)
             .unwrap_or_default();
-        let current = build_system_prompt_sections(&BuildSystemPromptOptions {
-            custom_prompt: options.custom_prompt.clone(),
-            force_system_prompt: options.force_system_prompt.clone(),
-            selected_tools: Some(options.selected_tools.clone()),
-            hidden_tools: Some(options.hidden_tools.clone()),
-            tool_snippets: Some(options.tool_snippets.clone()),
-            tool_guidelines: Some(options.tool_guidelines.clone()),
-            prompt_guidelines: Some(options.prompt_guidelines.clone()),
-            append_system_prompt: Some(options.append_system_prompt.clone()),
-            sections: Some(options.sections.clone()),
-            cwd: options.cwd.clone(),
-            context_files: Some(options.context_files.clone()),
-            skills: Some(options.skills.clone()),
-        })
-        .ok()?;
-        let sections = diff_system_prompt_sections(&previous, &current)?;
+        let current = self.compile_main_system_prompt(&options)?;
+        let sections = diff_system_prompt_sections(&previous, &current.sections)?;
         Some(SystemMessage {
             role: SystemRole::System,
             content: SystemContent::Text(String::new()),

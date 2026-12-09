@@ -18,7 +18,7 @@
 //! # 位置信息从哪里来
 //!
 //! `serde_json` 只在**语法错误**上给出行/列；字段级错误需要自己找位置。这里用一个
-//! 与 `serde_json` 结果解耦的轻量扫描器 [`JsonSpanIndex`] 记录每个 key path 的 key
+//! 与 `serde_json` 结果解耦的轻量扫描器 `JsonSpanIndex` 记录每个 key path 的 key
 //! 与 value 起点。它不重复解析值语义，只做结构扫描；扫描失败（理论上不会发生在
 //! `serde_json` 已接受的文件上）时退化为 `1:1`，诊断本身仍然有效。
 //!
@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use serde_json::{Map, Value};
 
 use crate::settings::deprecated;
@@ -48,6 +48,10 @@ use crate::settings::schema::{
 };
 use crate::settings::schema_meta::settings_schema_fields;
 use crate::settings::validation_tips;
+
+mod permissions;
+
+pub(super) use permissions::permissions_schema;
 
 /// Diagnostic severity assigned by layer source, or warning for standalone validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -600,55 +604,6 @@ pub(super) const PERMISSION_MODES: [PermissionMode; 5] = [
     PermissionMode::AcceptEdits,
     PermissionMode::BypassPermissions,
 ];
-
-pub(super) fn permissions_schema(rule: FieldSchema) -> FieldSchema {
-    FieldSchema::object([
-        ("mode", FieldSchema::leaf(FieldKind::PermissionMode)),
-        ("defaultMode", FieldSchema::leaf(FieldKind::PermissionMode)),
-        ("rules", FieldSchema::array(rule)),
-        ("allow", FieldSchema::array(FieldSchema::any())),
-        ("deny", FieldSchema::array(FieldSchema::any())),
-        ("ask", FieldSchema::array(FieldSchema::any())),
-        ("addDirs", FieldSchema::array(FieldSchema::string())),
-        ("workspaceRoots", FieldSchema::array(FieldSchema::string())),
-        ("disableBypassPermissionsMode", FieldSchema::disable_flag()),
-        (
-            "disable_bypass_permissions_mode",
-            FieldSchema::disable_flag(),
-        ),
-        (
-            "additionalDirectories",
-            FieldSchema::array(FieldSchema::string()),
-        ),
-        (
-            "enabledMcpjsonServers",
-            FieldSchema::array(FieldSchema::string()),
-        ),
-        (
-            "disabledMcpjsonServers",
-            FieldSchema::array(FieldSchema::string()),
-        ),
-        // managed policy 键同样可以写在 `permissions` 里（`layers.rs` 的
-        // `PolicySettings::from_value` 会同时查两处）。
-        ("allowedMcpServers", FieldSchema::array(FieldSchema::any())),
-        (
-            "allowed_mcp_servers",
-            FieldSchema::array(FieldSchema::any()),
-        ),
-        ("deniedMcpServers", FieldSchema::array(FieldSchema::any())),
-        ("denied_mcp_servers", FieldSchema::array(FieldSchema::any())),
-        (
-            "allowManagedPermissionRulesOnly",
-            FieldSchema::disable_flag(),
-        ),
-        (
-            "allow_managed_permission_rules_only",
-            FieldSchema::disable_flag(),
-        ),
-        ("allowManagedHooksOnly", FieldSchema::disable_flag()),
-        ("allow_managed_hooks_only", FieldSchema::disable_flag()),
-    ])
-}
 
 /// 管理员策略的严格校验需要识别工作区边界键，同时保持发布 schema 的字节稳定。
 pub(super) fn strict_permissions_schema() -> FieldSchema {
@@ -1668,10 +1623,11 @@ mod tests {
 
     #[test]
     fn locates_fields_after_deep_lenient_values() {
+        // 511 nested containers exercise the span scanner fallback within the JSON parser limit.
         let text = format!(
             r#"{{"unknown":{}"escaped\" ] }} ["{}, "theme":7}}"#,
-            "[{\"nested\":".repeat(512),
-            "}]".repeat(512),
+            "[{\"nested\":".repeat(255),
+            "}]".repeat(255),
         );
         let value = kiana_json::js_parse::parse(&text).expect("valid lenient JSON");
         let diagnostics = validate_strict_settings(
@@ -1763,7 +1719,7 @@ mod tests {
             "continuity": {"enabled": true},
             "cron": {"enabled": true, "intervalSecs": 30}
         });
-        let text = serde_json::to_string(&value).expect("json");
+        let text = kiana_json::stringify(&value);
         let schema = strict_settings_schema();
         let (_, diagnostics) =
             parse_strict_settings(Path::new("managed.json"), &text, &schema).expect("valid");
@@ -1782,7 +1738,7 @@ mod tests {
             "allowedMcpServers": [{"serverName": "docs"}],
             "deniedMcpServers": [{"serverUrl": "https://*.example.com/*"}]
         });
-        let text = serde_json::to_string(&value).expect("json");
+        let text = kiana_json::stringify(&value);
         let schema = strict_settings_schema();
         let (_, diagnostics) =
             parse_strict_settings(Path::new("managed.json"), &text, &schema).expect("valid");

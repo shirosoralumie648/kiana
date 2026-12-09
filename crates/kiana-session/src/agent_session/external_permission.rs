@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use kiana_headless_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
+use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 use tokio_util::sync::CancellationToken;
 
 /// 外部权限回调的异步返回类型。

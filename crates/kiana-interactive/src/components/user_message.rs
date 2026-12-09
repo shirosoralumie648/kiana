@@ -49,10 +49,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformer};
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::components::markdown::{
     DefaultTextStyle, Markdown, MarkdownOptions, MarkdownTheme, StyleFn,
 };
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::{Component, Container};
 
 use super::markdown_transform::create_markdown_transform;
@@ -66,13 +66,13 @@ const OSC133_ZONE_END: &str = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bg(color: ThemeBg, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }

@@ -93,8 +93,8 @@ impl TestHost {
 }
 
 impl NestedToolCallHost for TestHost {
-    fn get_tools(&self) -> &[AgentTool] {
-        &self.tools
+    fn get_tools(&self) -> Vec<AgentTool> {
+        self.tools.clone()
     }
 
     fn is_sequential(&self) -> bool {

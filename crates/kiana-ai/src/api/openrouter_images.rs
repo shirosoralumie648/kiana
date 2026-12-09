@@ -33,9 +33,8 @@
 //!
 //! # 重要约束
 //!
-//! - 本文件逐行为对齐 TS：错误文案、属性读取顺序、JS 强制转换（`||`、`ToNumber`、数组
-//!   `toString`）都由 `tests/openrouter_images.rs` 与文件内单测锁定。改动前先确认 TS 的
-//!   行为，不要“顺手修正”。
+//! - 响应字段的读取顺序与兼容行为由 `tests/openrouter_images.rs` 与文件内单测覆盖，
+//!   畸形响应的诊断指出服务端返回的字段和排查步骤。
 //! - 请求体序列化走 `post_json` 内部的 `kiana_json::js_object::stringify`，与 JS 的数字
 //!   格式、键序一致；不要在本文件另用 `serde_json::to_string`。
 //! - 结果契约是冻结的：`response_id` 只能是字符串、usage 的 token 字段是 `u64`，因此 TS
@@ -494,32 +493,22 @@ fn parse_usage(raw_usage: &Value, model: &Model) -> Usage {
     }
 }
 
-/// 从 `choices[0]` 里收集文本与图片（并复刻 TS 在畸形响应上的取值顺序与错误文本）。
-///
-/// TS 的取值顺序是 `output.responseId` → `usage` → `choices[0].message.content` →
-/// `choices[0].message.images`，因此前一步已写入 `output` 的字段在后续抛错时**保留**。
-///
-/// 返回值语义：`Ok(())` 表示按 TS 逻辑走完，可能没有任何输出——`choices` 是空数组、空串、
-/// 数字/布尔，或对象缺少 `"0"` 键、`"0"` 值为假值，以及首元素为假值的数组等；`images`
-/// 为 `null` 或字符串、`message` 是原始值等更靠后的分支同样可能不产出。`Err` 表示 TS 会抛
-/// `TypeError` 的形状，消息逐字对齐 V8：`choices` 缺失或为 `null` 时返回 `Err`，非空字符串
-/// `choices` 也报错，而带真值 `"0"` 键的对象会继续解析（结果可能是输出、`Ok` 无输出或
-/// `Err`）。错误发生前已经 push 的文本/图片留在 `output` 里
-/// ——TS 的 catch 不清空 `output.output`。
+fn invalid_image_response(problem: &str) -> ClassifierHttpError {
+    ClassifierHttpError::new(format!(
+        "OpenRouter returned an invalid image response. {problem}. Check that the selected model supports image generation and that its baseUrl serves OpenRouter-compatible responses at /chat/completions."
+    ))
+}
+
+/// 从 `choices[0]` 里依次收集文本与图片。无输出的响应保留既有兼容行为，遇到畸形字段
+/// 时，已收集的结果块仍会保留在 `output` 中。
 fn apply_choice_output(
     output: &mut Vec<UserContentBlock>,
     body: &serde_json::Map<String, Value>,
 ) -> Result<(), ClassifierHttpError> {
-    // `const choice = imageResponse.choices[0];`
     let choices = match body.get("choices") {
-        None => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of undefined (reading '0')",
-            ));
-        }
-        Some(Value::Null) => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of null (reading '0')",
+        None | Some(Value::Null) => {
+            return Err(invalid_image_response(
+                "The required 'choices' field is missing or null",
             ));
         }
         Some(choices) => choices,
@@ -527,48 +516,32 @@ fn apply_choice_output(
     let choice: Option<&Value> = match choices {
         Value::Array(items) => items.first(),
         Value::Object(map) => map.get("0"),
-        // 字符串可索引：非空串的首字符为真值，随后 `choice.message.content` 报 undefined；
-        // 空串的 `[0]` 是 undefined（假值）。
         Value::String(text) if text.is_empty() => None,
         Value::String(_) => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of undefined (reading 'content')",
+            return Err(invalid_image_response(
+                "Expected an array at 'choices', received text",
             ));
         }
-        // 数字/布尔的属性访问得到 undefined → `[0]` 假值（null 已在上面处理）。
         Value::Number(_) | Value::Bool(_) | Value::Null => None,
     };
     let Some(choice) = choice else {
         return Ok(());
     };
-    // `if (choice)`：假值（null/false/0/""）直接跳过。
     if !js_truthy(choice) {
         return Ok(());
     }
-    // `choice.message.content`：`choice.message` 是 undefined 或 null 时抛错；原始值/数组的
-    // 属性访问得到 undefined（`.content`/`.images` 都不存在，整段跳过）。
-    let message = match choice {
-        Value::Object(object) => match object.get("message") {
-            None => {
-                return Err(ClassifierHttpError::new(
-                    "Cannot read properties of undefined (reading 'content')",
-                ));
-            }
-            Some(Value::Null) => {
-                return Err(ClassifierHttpError::new(
-                    "Cannot read properties of null (reading 'content')",
-                ));
-            }
-            Some(message) => message,
-        },
-        _ => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of undefined (reading 'content')",
+    let choice = choice
+        .as_object()
+        .ok_or_else(|| invalid_image_response("Expected an object at 'choices[0]'"))?;
+    let message = match choice.get("message") {
+        None | Some(Value::Null) => {
+            return Err(invalid_image_response(
+                "The required 'choices[0].message' field is missing or null",
             ));
         }
+        Some(message) => message,
     };
     let Some(message) = message.as_object() else {
-        // `message` 是原始值或数组：`.content` / `.images` 都是 undefined。
         return Ok(());
     };
     if let Some(Value::String(text)) = message.get("content")
@@ -580,69 +553,40 @@ fn apply_choice_output(
             text_signature: None,
         }));
     }
-    // `for (const image of choice.message.images ?? [])`
-    let images = match message.get("images") {
-        None | Some(Value::Null) => return Ok(()),
-        Some(images) => images,
-    };
-    let entries: Vec<&Value> = match images {
-        Value::Array(items) => items.iter().collect(),
-        // 字符串可迭代：逐字符的 `.image_url` 都是 undefined，全部跳过。
-        Value::String(_) => return Ok(()),
-        Value::Number(number) => {
-            let number = number.as_f64().unwrap_or(f64::NAN);
-            return Err(ClassifierHttpError::new(format!(
-                "number {} is not iterable (cannot read property Symbol(Symbol.iterator))",
-                kiana_json::js_num::format_js_number(number)
-            )));
-        }
-        Value::Bool(flag) => {
-            return Err(ClassifierHttpError::new(format!(
-                "boolean {flag} is not iterable (cannot read property Symbol(Symbol.iterator))"
-            )));
-        }
-        Value::Object(_) => {
-            return Err(ClassifierHttpError::new(
-                "object is not iterable (cannot read property Symbol(Symbol.iterator))",
+    let entries = match message.get("images") {
+        None | Some(Value::Null | Value::String(_)) => return Ok(()),
+        Some(Value::Array(items)) => items,
+        Some(_) => {
+            return Err(invalid_image_response(
+                "Expected an array at 'choices[0].message.images'",
             ));
         }
-        Value::Null => return Ok(()),
     };
-    for image in entries {
-        // `image.image_url`：null 上取值抛错；原始值的属性访问得到 undefined。
-        let image_url = match image {
-            Value::Null => {
-                return Err(ClassifierHttpError::new(
-                    "Cannot read properties of null (reading 'image_url')",
-                ));
-            }
-            Value::Object(object) => object.get("image_url"),
+    for (index, image) in entries.iter().enumerate() {
+        if image.is_null() {
+            return Err(invalid_image_response(&format!(
+                "'choices[0].message.images[{index}]' is null"
+            )));
+        }
+        let image_url = match image.get("image_url") {
+            Some(url @ Value::String(_)) => Some(url),
+            Some(Value::Object(object)) => object.get("url"),
             _ => None,
-        };
-        // `typeof image.image_url === "string" ? image.image_url : image.image_url?.url`
-        let image_url = match image_url {
-            Some(Value::String(url)) => Some(Value::String(url.clone())),
-            Some(Value::Object(object)) => object.get("url").cloned(),
-            Some(Value::Null) | None => None,
-            // 原始值的 `.url` 是 undefined。
-            Some(Value::Number(_)) | Some(Value::Bool(_)) | Some(Value::Array(_)) => None,
         };
         let image_url = match image_url {
             None | Some(Value::Null) => continue,
             Some(Value::String(url)) => url,
-            // `imageUrl?.startsWith is not a function`（数字/布尔/对象/数组）。
             Some(_) => {
-                return Err(ClassifierHttpError::new(
-                    "imageUrl?.startsWith is not a function",
-                ));
+                return Err(invalid_image_response(&format!(
+                    "Expected a URL string at 'choices[0].message.images[{index}].image_url.url'"
+                )));
             }
         };
-        // 非 `data:` 前缀或不符合 `DATA_URL` 的条目静默跳过（TS 也是 `continue`，不视为
-        // 错误，因此畸形图片不会让整次生成失败）。
+        // 非 data URL 的图片条目保持跳过。
         if !image_url.starts_with("data:") {
             continue;
         }
-        let Some(captures) = DATA_URL.captures(&image_url) else {
+        let Some(captures) = DATA_URL.captures(image_url) else {
             continue;
         };
         let (Some(mime_type), Some(data)) = (captures.get(1), captures.get(2)) else {
@@ -730,21 +674,19 @@ async fn run_with_env(
     }
     let body = match body {
         ParsedBody::Json(Value::Object(body)) => body,
-        // `imageResponse.id`：`undefined`/`null` 上取属性抛错；字符串、数字、布尔、数组的
-        // `.id` 是 undefined，随后 `.choices[0]` 在 `undefined` 上取下标才报错。
         ParsedBody::Undefined => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of undefined (reading 'id')",
+            return Err(invalid_image_response(
+                "The response body is empty. Expected a JSON object",
             ));
         }
-        ParsedBody::Json(Value::Null) => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of null (reading 'id')",
+        ParsedBody::Json(_) => {
+            return Err(invalid_image_response(
+                "Expected a JSON object at the response root",
             ));
         }
-        ParsedBody::Json(_) | ParsedBody::Text(_) => {
-            return Err(ClassifierHttpError::new(
-                "Cannot read properties of undefined (reading '0')",
+        ParsedBody::Text(_) => {
+            return Err(invalid_image_response(
+                "Expected a JSON response with a JSON Content-Type header",
             ));
         }
     };

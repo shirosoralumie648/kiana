@@ -1,20 +1,22 @@
 //! 提供子代理上下文、准备、派生和恢复的会话入口。
 //! 交互、print、RPC 和 Task 委派通过这些入口运行子代理。
 
+mod resume_api;
+
 use super::*;
 
 use super::work_lifecycle::{WorkLaunch, work_store_subagent_error};
 
 /// 第 11 周：子代理运行时入口。
 ///
-/// 这些方法只做**快照**，不启动模型循环：调用方拿到 [`SubagentRuntime`] 后自己驱动
+/// 这些方法只做**快照**，不启动模型循环：调用方拿到 [`crate::subagent::SubagentRuntime`] 后自己驱动
 /// 模型与工具。这样交互/TUI、print、RPC 三种前端可以复用同一套子代理状态机，而不会
 /// 把模型调用方式绑死在会话门面里。
 ///
 /// 父上下文的关键点：
 /// - 工具表用 `get_callable_tools()`（已应用激活名单、exposure 与 exclude 过滤）；
 /// - 权限策略取当前引擎的 policy，父会话的 `session_allow` 记录**不**复制；
-/// - 模型取 `agent.model()`（无模型时为默认模型），子代理的 `model: inherit` 使用它。
+/// - 模型及思考档位取父会话的当前值，供子代理按自身定义和模型能力继承。
 impl AgentSession {
     /// 当前 turn 的稳定身份（`<runSequence>:<turnIndex>`），用于 WorkRecord.parentTurnId。
     pub fn current_turn_id(&self) -> String {
@@ -42,9 +44,8 @@ impl AgentSession {
             .filter(|tool| !crate::subagent::task_tool::is_delegation_tool_name(&tool.name))
             .collect();
         let tools = crate::subagent::ToolPool::new(callable);
-        let policy = lock(&self.core.permissions)
-            .as_ref()
-            .map(|engine| engine.policy());
+        let permission_engine = lock(&self.core.permissions).clone();
+        let policy = permission_engine.as_ref().map(|engine| engine.policy());
         let permission_mode = policy
             .as_ref()
             .map(|policy| policy.mode)
@@ -54,7 +55,8 @@ impl AgentSession {
             .then(|| kiana_resources::system_prompt::render_project_context(&files));
         let mut context =
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
-                .with_project_context(project_context);
+                .with_project_context(project_context)
+                .with_skills(lock(&self.core.skill_definitions).clone());
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
         let notify_warning = Arc::new(move |event: HookEvent, message| {
@@ -86,9 +88,13 @@ impl AgentSession {
         }));
         context.allowed_tools = crate::subagent::ToolPermissionSet::all();
         context.permission_policy = policy;
+        context.parent_permission_engine = permission_engine;
         context.permission_mode = permission_mode;
         context.model = Some(self.core.agent.model());
+        context.thinking_level = Some(self.thinking_level());
         context.get_api_key = self.core.agent.get_api_key();
+        context.shared_budget = self.core.agent.budget();
+        context.output_language = Some(self.output_language());
         context.custom_tools = lock(&self.core.custom_tool_names).iter().cloned().collect();
         context.shell_command_prefix = self.settings_manager().get_shell_command_prefix();
         // MCP annotations 是权限决策的一部分：子代理走自己的权限上下文，必须拿到
@@ -139,22 +145,7 @@ impl AgentSession {
         options: crate::subagent::SubagentRuntimeOptions,
         session_path: impl AsRef<std::path::Path>,
     ) -> Result<crate::subagent::SubagentRuntime, crate::subagent::SubagentError> {
-        if definition.stages.is_some() {
-            return Err(crate::subagent::SubagentError::Agent {
-                message: format!(
-                    "agent `{}` declares stages; staged work is not resumable",
-                    definition.name
-                ),
-            });
-        }
-        self.core
-            .register_isolation_state_dir(options.isolation_options.state_dir.as_deref());
-        crate::subagent::SubagentRuntime::resume(
-            definition,
-            self.subagent_parent_context(),
-            options,
-            session_path,
-        )
+        self.resume_subagent_at_workspace(definition, options, session_path.as_ref(), None)
     }
 
     /// 解析子代理定义里的 `model:`。
@@ -237,6 +228,7 @@ impl AgentSession {
             runtime,
             crate::subagent::SubagentRunOptions {
                 model,
+                thinking_level: None,
                 stream_fn: Some(self.core.attested_subagent_stream_fn()),
                 prompt,
                 cancel,
@@ -537,36 +529,10 @@ impl AgentSession {
         .await
     }
 
-    /// 显式恢复一个中断的 Work。
-    ///
-    /// 不自动恢复：工具调用可能有副作用，必须由宿主确认。要求原记录
-    /// `request.resumable == true` 且有 `sessionFile`，并且没有仍存活的执行者。
-    /// 崩溃遗留的 Running 记录先以 CAS 落定为 `interrupted`（并发恢复的输家会在这里
-    /// 失败），然后创建一条新记录（新 `workId` / `runId`，`resumedFrom` 指向原记录，
-    /// `attempts + 1`），复用原 transcript 继续运行。
-    pub async fn resume_work(
+    pub(super) async fn resume_work_for_run(
         &self,
         work_id: crate::subagent::WorkId,
-        continuation_prompt: impl Into<String>,
-        cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> Result<crate::subagent::WorkRunOutcome, crate::subagent::SubagentError> {
-        self.resume_work_with_options(
-            work_id,
-            continuation_prompt,
-            cancel,
-            crate::subagent::WorkOptions::default(),
-        )
-        .await
-    }
-
-    /// 与 [`Self::resume_work`] 相同，但允许宿主提供事件接收器与时钟。
-    ///
-    /// 恢复**复用原 `WorkId`**，只追加新的 Run；没有 `event_sink` 时宿主收不到任何
-    /// `WorkEvent`，因此需要事件流的宿主应使用本方法。请求快照、`timeoutSeconds`
-    /// 与审批语义以原记录为准，`work_options` 的同名字段被忽略。
-    pub async fn resume_work_with_options(
-        &self,
-        work_id: crate::subagent::WorkId,
+        expected_run: Option<&crate::subagent::RunId>,
         continuation_prompt: impl Into<String>,
         cancel: Option<tokio_util::sync::CancellationToken>,
         work_options: crate::subagent::WorkOptions,
@@ -676,6 +642,14 @@ impl AgentSession {
                 });
             }
         }
+        if expected_run.is_some_and(|expected| *expected != original.run_id) {
+            return Err(crate::subagent::SubagentError::Agent {
+                message: format!(
+                    "work {} no longer has the requested run as its tip",
+                    work_id.0
+                ),
+            });
+        }
         if !original.request.resumable {
             return Err(crate::subagent::SubagentError::Agent {
                 message: format!("work {} is not resumable", work_id.0),
@@ -686,6 +660,7 @@ impl AgentSession {
                 message: format!("work {} has no session file to resume", work_id.0),
             });
         };
+        let expected_workspace = Self::retained_resume_workspace(&original)?;
         // 仍在运行的 Work 不能恢复：两个执行者会并发写同一 transcript。能否打开本会话
         // 的 durable 目录已经证明“另一个进程没有持有目录租约”，所以只有本进程的登记表
         // 命中才算活的。
@@ -712,31 +687,7 @@ impl AgentSession {
             });
         }
 
-        // ADR-006：profile 行为字段变化后不能把旧 transcript 当作同一位 Worker 续跑。
-        // 旧记录没有 hash 时允许恢复（兼容已发出的 Work 账本）。
-        if let Some(expected) = &original.request.profile_hash {
-            let actual = crate::subagent::work::compute_profile_hash(&definition);
-            if &actual != expected {
-                return Err(crate::subagent::SubagentError::Agent {
-                    message: format!(
-                        "work {} cannot be resumed: agent profile `{}` changed since the work was created",
-                        work_id.0, original.request.profile
-                    ),
-                });
-            }
-        }
-
-        if let Some(recorded) = original.recovery_binding.as_ref() {
-            let current = self.work_resume_binding(&definition);
-            if &current != recorded {
-                return Err(crate::subagent::SubagentError::Agent {
-                    message: format!(
-                        "work {} cannot be resumed with a changed tool schema or binary",
-                        work_id.0
-                    ),
-                });
-            }
-        }
+        self.validate_resume_binding(&original, &definition)?;
         // 先校验宿主给出的续跑输入，再改动账本：空 prompt 不该让原记录先被落定。
         let mut request = original.request.clone();
         request.prompt = continuation_prompt.into();
@@ -751,52 +702,34 @@ impl AgentSession {
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(SystemWorkClock));
         let now = clock.now_ms();
-        match &original.state {
-            WorkState::Running { .. } => {
-                // 宿主已确认恢复：先把崩溃遗留的 Running 落定为 interrupted，闭合原记录
-                // 的生命周期，也把“谁有权恢复”交给 CAS 的赢家。
-                let interrupted = WorkResult::interrupted(
-                    &original.request,
-                    "work interrupted: resumed by host",
-                    Some(session_file.clone()),
-                    original.created_at_ms,
-                    now,
-                );
-                match store
-                    .finish(&parent_session_id, &interrupted)
-                    .await
-                    .map_err(work_store_subagent_error)?
-                {
-                    WorkFinish::Finished(_) => {}
-                    WorkFinish::NotApplied(existing) => {
-                        return Err(crate::subagent::SubagentError::Agent {
-                            message: format!(
-                                "work {} is no longer resumable (status {})",
-                                work_id.0,
-                                existing.status()
-                            ),
-                        });
-                    }
-                    WorkFinish::Missing => {
-                        return Err(crate::subagent::SubagentError::Agent {
-                            message: format!("work {} disappeared during resume", work_id.0),
-                        });
-                    }
-                }
-            }
-            WorkState::Terminal { result, .. } => {
-                let interrupted = matches!(
-                    &result.terminal,
-                    crate::subagent::WorkTerminal::Failed { stop_reason, .. }
-                        if matches!(stop_reason.as_deref(), Some("interrupted" | "interrupted_network"))
-                );
-                if !interrupted {
+        if matches!(original.state, WorkState::Running { .. }) {
+            // 宿主已确认恢复：先把崩溃遗留的 Running 落定为 interrupted，闭合原记录
+            // 的生命周期，也把“谁有权恢复”交给 CAS 的赢家。
+            let interrupted = WorkResult::interrupted(
+                &original.request,
+                "work interrupted: resumed by host",
+                Some(session_file.clone()),
+                original.created_at_ms,
+                now,
+            );
+            match store
+                .finish(&parent_session_id, &interrupted)
+                .await
+                .map_err(work_store_subagent_error)?
+            {
+                WorkFinish::Finished(_) => {}
+                WorkFinish::NotApplied(existing) => {
                     return Err(crate::subagent::SubagentError::Agent {
                         message: format!(
-                            "work {} is not interrupted (status {}); refusing to resume",
+                            "work {} is no longer resumable (status {})",
                             work_id.0,
-                            result.terminal.status()
+                            existing.status()
                         ),
+                    });
+                }
+                WorkFinish::Missing => {
+                    return Err(crate::subagent::SubagentError::Agent {
+                        message: format!("work {} disappeared during resume", work_id.0),
                     });
                 }
             }
@@ -814,8 +747,11 @@ impl AgentSession {
         )
         .with_resumed_from(original.work_id);
         record.attempts = original.attempts.saturating_add(1);
+        record.continuation_of = Some(original.run_id.clone());
+        record.isolation_state_dir = original.isolation_state_dir.clone();
 
         let session_path = std::path::PathBuf::from(&session_file);
+        Self::validate_continuation_transcript(&original, &session_path)?;
         let mut runtime_options = crate::subagent::SubagentRuntimeOptions {
             // resume 只按 `session_path` 打开 transcript；`session_dir` 保持与记录一致，
             // 供运行时的会话文件链接使用。
@@ -826,6 +762,10 @@ impl AgentSession {
             depth: request.depth,
             token_budget: request.token_budget,
             isolation: request.isolation,
+            isolation_options: crate::subagent::IsolationOptions {
+                state_dir: original.isolation_state_dir,
+                ..Default::default()
+            },
             acceptance_criteria: request.acceptance_criteria.clone(),
             ..Default::default()
         };
@@ -848,6 +788,7 @@ impl AgentSession {
                 definition,
                 runtime_options,
                 session_path,
+                expected_workspace,
             }
         } else {
             self.record_continuity_diagnostic(format!(

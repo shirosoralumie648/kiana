@@ -23,13 +23,13 @@
 //!   loop 使用的执行签名。
 //! - 基础能力：`kiana-core`（路径、子进程、ANSI、临时文件、shell 配置、外部工具
 //!   解析）、`kiana-ai`/`kiana-json`（消息类型与 JS 数字/字符串语义）、
-//!   `kiana-tui`/`kiana-theme`/`kiana-ui-kit`（渲染）。
+//!   `kiana-tui`（主题和共用渲染组件）。
 //! - 下游：`kiana-session`（`AgentSession::build_runtime` 用 `create_all_tool_definitions`
 //!   组装默认工具表；`execute_bash` 直接使用 `bash_executor`）、`kiana-extensions`
-//!   （扩展工具经 `definition::wrap_tool_definition` 适配）、`kiana-builtin-extensions`
+//!   （扩展工具经 `definition::wrap_tool_definition` 适配）、`kiana-extensions::builtins`
 //!   （MCP/codemode 复用 `truncate`、`render_utils`、`definition`）、
 //!   `kiana-interactive`（渲染器与截断）、`kiana-coding-agent`（`sdk_exports` 的 SDK
-//!   再导出面）；`kiana-rpc-print` 也依赖本 crate。
+//!   再导出面）；`kiana-server` 也依赖本 crate。
 //!
 //! # 核心概念与类型
 //!
@@ -64,6 +64,7 @@
 //!   流式执行器）。
 //! - 注册与展示：`index`（工具名、按名创建、coding/read-only/all 三组集合）、
 //!   `renderers`（每个工具的 TUI 渲染器）。
+//! - [`remote`] 提供 SSH 部署、远端执行以及本机和 daemon 的文件系统和 shell 接口。
 //!
 //! crate 根只做 `pub use index::*`；`definition`、`renderers`、`bash_executor` 等
 //! 其余 API 必须走模块路径（例如 `kiana_tools::definition::wrap_tool_definition`）。
@@ -130,6 +131,8 @@
 //!    `render_utils` 与 `renderers/`。
 
 // --- 子模块 ---
+mod ast_truncate;
+mod atomic_write;
 pub mod bash;
 pub mod bash_executor;
 pub mod definition;
@@ -149,7 +152,9 @@ pub mod path_utils;
 pub mod pdf;
 pub mod powershell;
 pub mod read;
+pub mod remote;
 pub mod render_utils;
+#[cfg(feature = "tui")]
 #[path = "renderers.rs"]
 pub mod renderers;
 pub mod shell_snapshot;

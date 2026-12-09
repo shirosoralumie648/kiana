@@ -72,9 +72,8 @@
 //!   （适配器在每个事件处克隆当前消息），不是共享引用；不要从中推断增量或原地修改语义。
 //! - [`crate::types::StreamOptions`] 含回调、`CancellationToken`、HTTP 客户端与遥测 span，
 //!   因此不实现 `Serialize`；需要落盘的只有其中可序列化的字段。
-//! - 修改字段名/顺序前先看 `kiana-durable` 的持久化与 `kiana-agent-core::wire_keys` 的
-//!   重排规则：那里按 TS 字面量键序逐字节对齐（例如 `SystemMessage` 的
-//!   `toolsAdded`/`toolsRemoved`）。
+//! - 字段名和顺序涉及 `kiana-session-core` 的会话持久化与 `kiana-agent-core::wire_keys`
+//!   的稳定序列化规则，例如 `SystemMessage` 的 `toolsAdded` 和 `toolsRemoved`。
 
 use std::sync::Arc;
 
@@ -98,8 +97,7 @@ pub type JsonObject = IndexMap<String, JsonValue>;
 ///
 /// 一次请求的推理强度，序列化为 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`。
 /// 适配器通常先查 [`ThinkingLevelMap`] 做模型级覆盖，再回退到各家的默认折算
-/// （例如 Anthropic 把 minimal/low 折算成 effort 的 `low`）；Google 只认四档，
-/// `xhigh`/`max` 必须靠映射先折到四档之一。
+/// （例如 Anthropic 把 minimal/low 折算成 effort 的 `low`）。预算制适配器为每档分配独立预算。
 ///
 /// 该枚举不含关闭档：不请求推理在 [`SimpleStreamOptions::reasoning`] 里用 `None` 表达。
 /// 档位由弱到强依次为 `minimal` < `low` < `medium` < `high` < `xhigh` < `max`。
@@ -123,7 +121,9 @@ pub enum ThinkingLevel {
 /// （记录本次请求实际使用的档位）。此外 `models::thinking` 的 `clamp_thinking_level` /
 /// `EXTENDED_THINKING_LEVELS` 等查询与钳制 API 也以它为输入输出。
 /// `off` 是 `Default`，含义是「关闭推理」；其余档位由弱到强与 [`ThinkingLevel`] 同序。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelThinkingLevel {
     #[default]
@@ -1486,23 +1486,22 @@ pub enum ToolChoice {
 
 /// `ThinkingBudgets`。
 ///
-/// 按思考档位自定义的 token 预算。适配器只在支持显式预算的 API 使用它；
-/// `xhigh`/`max` 没有独立字段，经 `clamp_reasoning` 归一到 `high` 后取 `high` 的值，
-/// 未设置的档位使用内置默认预算（见 `api::simple_options::thinking_budget_for_level`）。
+/// Request-level token budget overrides. Missing tiers use a model
+/// override from [`crate::ModelThinkingBudgets`] when available, then the default tier.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThinkingBudgets {
-    /// `minimal` 档的预算（token）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal: Option<u64>,
-    /// `low` 档的预算（token）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low: Option<u64>,
-    /// `medium` 档的预算（token）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub medium: Option<u64>,
-    /// `high`（以及归一后的 `xhigh`/`max`）档的预算（token）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhigh: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
 }
 
 /// `Transport`。
@@ -1646,11 +1645,8 @@ pub struct ProviderResponse {
 
 /// `StreamOptions`：TS 的 `StreamOptions`。回调与取消令牌不参与序列化。
 ///
-/// 由 `api::simple_options::build_base_options` 从 [`SimpleStreamOptions`] 构造，是适配器
-/// 读取请求参数的统一入口。字段分两组：上半部是可序列化的数据（适配器写进请求），
-/// 下半部是不可序列化的载体（取消、回调、HTTP 客户端、遥测）。每个字段都是 `Option`，
-/// `None` 表示「不设置」，由适配器决定默认行为。
-#[derive(Default)]
+/// 适配器通用请求参数，包括协议选项和仅在运行时使用的句柄。
+#[derive(Clone, Default)]
 pub struct StreamOptions {
     // --- serializable data -------------------------------------------------
     /// 显式 API key；`None` 时由鉴权层解析（OAuth / 环境变量）。
@@ -1713,6 +1709,9 @@ pub struct StreamOptions {
     ///
     /// `None` 时适配器使用内置的 reqwest 实现（各模块的 `default_http_client()`）。
     pub fetch: Option<Arc<dyn crate::http::HttpClient>>,
+    /// Routes OpenAI Completions and Responses, Anthropic Messages and Gemini Developer API streams
+    /// through a shared pool with its own HTTP client and credentials.
+    pub upstream_gateway: Option<Arc<crate::api::upstream_gateway::UpstreamGateway>>,
     /// Parent telemetry span for this logical request.
     ///
     /// 由 `models` 层读取并据此创建请求观察器（`observe_model_request`）；适配器本身不直接
@@ -1770,40 +1769,9 @@ pub struct SimpleStreamOptions {
 }
 
 impl StreamOptions {
-    /// 逐字段复制（本类型是冻结契约、没有实现 `Clone`）。
-    ///
-    /// 用列全字段的结构体字面量而不是 `..Default::default()`：上游新增字段时这里会
-    /// 编译失败，强制每个拷贝点看到新字段。回调/客户端字段都是 `Arc`/`Option<Arc>`，
-    /// clone 只共享句柄，不做深拷贝。
-    ///
-    /// 所有需要复制请求选项的地方（会话 SDK、预热器、压缩、bug report、agent loop）
-    /// 都应调用本方法，避免各自维护一份字段清单而漂移。
+    /// Copies request settings and shares callback and transport handles.
     pub fn duplicate(&self) -> Self {
-        StreamOptions {
-            api_key: self.api_key.clone(),
-            env: self.env.clone(),
-            headers: self.headers.clone(),
-            identity: self.identity.clone(),
-            timeout_ms: self.timeout_ms,
-            max_retries: self.max_retries,
-            max_retry_delay_ms: self.max_retry_delay_ms,
-            temperature: self.temperature,
-            sampling_params: self.sampling_params.clone(),
-            max_tokens: self.max_tokens,
-            transport: self.transport,
-            cache_retention: self.cache_retention,
-            session_id: self.session_id.clone(),
-            websocket_connect_timeout_ms: self.websocket_connect_timeout_ms,
-            metadata: self.metadata.clone(),
-            extra: self.extra.clone(),
-            signal: self.signal.clone(),
-            on_payload: self.on_payload.clone(),
-            on_payload_async: self.on_payload_async.clone(),
-            on_response: self.on_response.clone(),
-            on_provider_stream_event: self.on_provider_stream_event.clone(),
-            fetch: self.fetch.clone(),
-            telemetry: self.telemetry.clone(),
-        }
+        self.clone()
     }
 }
 

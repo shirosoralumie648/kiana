@@ -53,17 +53,17 @@
 //!
 //! # 注意事项
 //!
-//! - `offset`/`limit` 只缩小输出范围，文件大小上限始终针对整文件。
+//! - 本地大文本按行流式读取。图片与 Notebook 仍使用各自的整文件读取预算。
 //! - 所有文件系统错误最终只保留 `message`（[`AgentToolError`] 的 `name`/`stack` 为
 //!   `None`）；唯一的例外是小数 offset 命中超长首行时模拟的 `TypeError`。
 //! - 取消通过 `tokio::select!` 丢弃 `run` 的 future 实现，后端方法拿不到取消令牌。
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -73,14 +73,11 @@ use kiana_ai::types::{
     ConstrainedSampling, ImageContent, ImageKind, JsonValue, Model, ModelImageResizeOptions,
     TextContent, TextKind, UserContentBlock,
 };
-use kiana_core::file_read_cache::{
-    DEFAULT_PER_FILE_CHARS, FileReadSnapshot, ReadLineRange, truncate_chars,
-};
 use kiana_core::image_process::{
     ImageResizeOptions, ProcessImageOptions, ProcessImageResult, process_image,
 };
 pub use kiana_ext_api::tool_types::{ReadToolDetails, ReadToolInput};
-use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolRenderers};
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -88,11 +85,24 @@ use tokio_util::sync::CancellationToken;
 use crate::definition::{is_missing_tool_context, wrap_tool_definition};
 use crate::path_utils::resolve_read_path_async;
 use crate::pdf::{PdfReadSettings, read_pdf_pages};
+#[cfg(feature = "tui")]
 use crate::renderers::read::read_renderers;
 use crate::truncate::{
     DEFAULT_MAX_BYTES, TruncatedBy, TruncationOptions, format_size, truncate_head,
     truncate_head_with_partial_first_line,
 };
+
+mod digest;
+mod page;
+mod registry;
+mod state;
+mod text;
+
+pub use digest::fingerprint_bytes;
+use digest::fingerprint_file;
+pub use registry::{ReadStateRegistry, with_read_scope};
+pub use state::ReadScope;
+use state::ReadSelection;
 
 /// `readToolSystemPromptContribution` 的 Rust 形状。
 ///
@@ -515,594 +525,6 @@ pub enum PriorReadStatus {
     NotText,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileIdentity {
-    dev: u64,
-    ino: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ReadSelection {
-    // Standalone tool definitions share the read gate, but may serve different conversations.
-    tool_id: u64,
-    offset: JsOptionalNumber,
-    limit: JsOptionalNumber,
-    notebook: bool,
-}
-
-#[derive(Debug)]
-struct ReadStateEntry {
-    record: ReadRecord,
-    selection: Option<ReadSelection>,
-}
-
-#[derive(Debug, Default)]
-struct ReadStateMap {
-    by_identity: HashMap<FileIdentity, ReadStateEntry>,
-    by_path: HashMap<PathBuf, FileIdentity>,
-}
-
-/// 会话级读记录表。
-///
-/// 生产路径使用进程级共享实例（[`ReadStateRegistry::global`]）；测试可以构造独立实例，
-/// 避免并行测试互相污染。
-#[derive(Debug, Default)]
-pub struct ReadStateRegistry {
-    inner: Mutex<ReadStateMap>,
-}
-
-/// 进程级共享读记录表。
-static GLOBAL_READ_STATE: LazyLock<Arc<ReadStateRegistry>> =
-    LazyLock::new(|| Arc::new(ReadStateRegistry::new()));
-
-/// 单表最多保留的快照数；超出后淘汰任意一项（读多写少，容量不是正确性问题）。
-const MAX_READ_RECORDS: usize = 4096;
-
-impl ReadStateRegistry {
-    /// 空注册表。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 进程级共享注册表。
-    pub fn global() -> Arc<Self> {
-        Arc::clone(&GLOBAL_READ_STATE)
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, ReadStateMap> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// 导出最近的读取快照（最多 `limit` 个，按 `captured_at_ms` 从新到旧）。
-    ///
-    /// 压缩前调用，把结果交给 `kiana-compaction` 的恢复预算；压缩后由
-    /// [`Self::restore_snapshot`] 重新 arm read gate。快照里的 `content_excerpt`
-    /// 只用于恢复提示，最多 [`DEFAULT_PER_FILE_CHARS`] 字符。
-    pub fn snapshots(&self, limit: usize) -> Vec<FileReadSnapshot> {
-        let records: Vec<ReadRecord> = {
-            let map = self.lock_state();
-            map.by_identity
-                .values()
-                .map(|entry| entry.record.clone())
-                .collect()
-        };
-        let mut records = records;
-        records.sort_by_key(|left| std::cmp::Reverse(left.captured_at_ms));
-        records.truncate(limit);
-        records
-            .into_iter()
-            .map(|record| {
-                let excerpt = read_prefix(&record.real_path, SNAPSHOT_PREFIX_BYTES)
-                    .ok()
-                    .map(|bytes| {
-                        truncate_chars(&String::from_utf8_lossy(&bytes), DEFAULT_PER_FILE_CHARS)
-                    })
-                    .unwrap_or_default();
-                FileReadSnapshot {
-                    path: record.real_path.clone(),
-                    content_hash: record.content_hash,
-                    line_count: record.line_count,
-                    ranges: record
-                        .ranges
-                        .iter()
-                        .map(|range| ReadLineRange::new(range.start, range.end))
-                        .collect(),
-                    text: record.text,
-                    captured_at_ms: record.captured_at_ms,
-                    content_excerpt: excerpt,
-                }
-            })
-            .collect()
-    }
-
-    /// 用压缩前的快照重新 arm read gate。
-    ///
-    /// 只有当磁盘当前内容与快照指纹一致时才恢复，避免把“模型看过旧版本”伪装成
-    /// “看过新版本”。文件缺失/被改动时返回对应 outcome（调用方只 warning，不阻塞
-    /// 压缩）；未恢复的路径会被写入门禁拒绝，直到模型重新 `read`。
-    pub fn restore_snapshot(&self, snapshot: &FileReadSnapshot) -> RestoreOutcome {
-        let digest = match fingerprint_file(&snapshot.path) {
-            Ok(digest) => digest,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return RestoreOutcome::Missing;
-            }
-            Err(error) => return RestoreOutcome::Unverifiable(error.to_string()),
-        };
-        if digest.hash != snapshot.content_hash {
-            return RestoreOutcome::Changed(snapshot.path.display().to_string());
-        }
-        let ranges = snapshot
-            .ranges
-            .iter()
-            .map(|range| LineRange::new(range.start, range.end))
-            .collect();
-        let line_count = if snapshot.text { digest.line_count } else { 0 };
-        match self.store_digest(
-            &snapshot.path,
-            digest.hash,
-            line_count,
-            ranges,
-            snapshot.text,
-            None,
-        ) {
-            Some(_) => RestoreOutcome::Restored,
-            None => RestoreOutcome::Unverifiable("read record was not storable".to_string()),
-        }
-    }
-
-    /// 记录一次成功读取。
-    ///
-    /// `contents` 是读取到的**原始字节**（文本分支含 BOM/非法 UTF-8 也按原样哈希）；
-    /// `ranges` 是模型实际看到的行范围；`text` 表示内容可作为文本编辑。路径不存在、
-    /// 不是普通文件、或文件系统不提供 inode（`ino == 0`）时不记录（写入门禁随后会
-    /// fail-closed）。
-    pub fn record_read(
-        &self,
-        absolute_path: &Path,
-        contents: &[u8],
-        ranges: Vec<LineRange>,
-        text: bool,
-    ) -> Option<ReadRecord> {
-        self.store(absolute_path, contents, ranges, text, None)
-            .map(|(record, _)| record)
-    }
-
-    /// 便捷入口：按「整文件文本读取」记录（测试与工具辅助用）。
-    pub fn record_full_read(&self, absolute_path: &Path) -> Option<ReadRecord> {
-        let contents = std::fs::read(absolute_path).ok()?;
-        let line_count = count_lines(&contents);
-        self.record_read(
-            absolute_path,
-            &contents,
-            vec![LineRange::new(1, line_count)],
-            true,
-        )
-    }
-
-    /// 记录一次成功写入。
-    ///
-    /// 写出的字节成为新的基线；`full` 为真时记录覆盖整个文件（`write` 或读记录已覆盖
-    /// 全文件时的 `edit`），否则只清空范围、要求后续操作重新 `read`。
-    pub fn record_write(
-        &self,
-        absolute_path: &Path,
-        contents: &[u8],
-        full: bool,
-    ) -> Option<ReadRecord> {
-        let line_count = count_lines(contents);
-        let ranges = if full {
-            vec![LineRange::new(1, line_count)]
-        } else {
-            Vec::new()
-        };
-        self.record_read(absolute_path, contents, ranges, true)
-    }
-
-    /// 记录一次**部分覆盖**的写入。
-    ///
-    /// `ranges` 是这次写入真正让模型看到的**新文件**行范围（1-based、闭区间）；只
-    /// 有这些行会被视为已读，其余行仍需重新 `read` 才能编辑。`apply_patch` 用它把
-    /// 补丁里的新增行登记为已读，避免“刚改完马上 edit 同一行”被误拒，同时不放开
-    /// 补丁从未涉及的区域。
-    pub fn record_write_ranges(
-        &self,
-        absolute_path: &Path,
-        contents: &[u8],
-        ranges: Vec<LineRange>,
-    ) -> Option<ReadRecord> {
-        self.record_read(absolute_path, contents, ranges, true)
-    }
-
-    fn store(
-        &self,
-        absolute_path: &Path,
-        contents: &[u8],
-        ranges: Vec<LineRange>,
-        text: bool,
-        selection: Option<ReadSelection>,
-    ) -> Option<(ReadRecord, bool)> {
-        let content_hash = fingerprint_bytes(contents);
-        let line_count = if text { count_lines(contents) } else { 0 };
-        self.store_digest(
-            absolute_path,
-            content_hash,
-            line_count,
-            ranges,
-            text,
-            selection,
-        )
-    }
-
-    /// 与 [`Self::store`] 相同，但使用调用方预先算好的内容指纹与行数。
-    ///
-    /// 压缩恢复只需要校验指纹，不应为了重新计算哈希把大文件整体读进内存；调用方用
-    /// [`fingerprint_file`] 流式计算后再走这里。
-    fn store_digest(
-        &self,
-        absolute_path: &Path,
-        content_hash: u64,
-        line_count: u64,
-        ranges: Vec<LineRange>,
-        text: bool,
-        selection: Option<ReadSelection>,
-    ) -> Option<(ReadRecord, bool)> {
-        let real_path = kiana_sandbox::resolve_real_path(absolute_path).ok()?;
-        let metadata = std::fs::symlink_metadata(&real_path).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        let (dev, ino) = metadata_file_identity(&metadata);
-        if ino == 0 {
-            // FAT/exFAT/SMB 等文件系统不提供可靠 inode；宁可让写入门禁拒绝，也不猜。
-            return None;
-        }
-        let identity = FileIdentity { dev, ino };
-        let mtime = metadata.modified().ok();
-        let size = metadata.len();
-        let ranges = normalize_ranges(ranges, line_count);
-
-        let mut map = self.lock_state();
-        // 同一路径现在指向不同 inode：旧快照已经失效（文件被替换）。
-        if let Some(previous) = map.by_path.get(&real_path).copied()
-            && previous != identity
-        {
-            map.by_identity.remove(&previous);
-        }
-
-        let mut unchanged = false;
-        let record = match map.by_identity.get(&identity) {
-            Some(entry)
-                if entry.record.size == size
-                    && entry.record.mtime == mtime
-                    && entry.record.content_hash == content_hash =>
-            {
-                let existing = &entry.record;
-                unchanged = selection.is_some()
-                    && entry.selection == selection
-                    && existing.real_path == real_path;
-                // 同一份字节的再次读取：保留既有范围（sticky 语义），仅并集新范围。
-                let mut merged = existing.ranges.clone();
-                if text {
-                    for range in ranges {
-                        merge_range(&mut merged, range);
-                    }
-                }
-                ReadRecord {
-                    dev,
-                    ino,
-                    real_path: real_path.clone(),
-                    mtime,
-                    size,
-                    content_hash,
-                    line_count,
-                    ranges: merged,
-                    text: existing.text || text,
-                    captured_at_ms: now_epoch_millis(),
-                }
-            }
-            _ => ReadRecord {
-                dev,
-                ino,
-                real_path: real_path.clone(),
-                mtime,
-                size,
-                content_hash,
-                line_count,
-                ranges,
-                text,
-                captured_at_ms: now_epoch_millis(),
-            },
-        };
-
-        if map.by_identity.len() >= MAX_READ_RECORDS
-            && !map.by_identity.contains_key(&identity)
-            && let Some(oldest) = map.by_identity.keys().next().copied()
-        {
-            map.by_identity.remove(&oldest);
-            // `by_path` 只做路径 → 身份的索引；身份被淘汰后必须同步清除，否则下次读取
-            // 该路径会命中指向已删除记录的索引（或被误判为同一文件）。
-            map.by_path.retain(|_, identity| *identity != oldest);
-        }
-        map.by_path.insert(real_path, identity);
-        map.by_identity.insert(
-            identity,
-            ReadStateEntry {
-                record: record.clone(),
-                selection,
-            },
-        );
-        Some((record, unchanged))
-    }
-
-    /// 检查写入门禁。
-    ///
-    /// 顺序固定：先解析真实路径（符号链接/大小写），再 stat，再比较文件身份与
-    /// `(mtime, size, content hash)`。任何无法验证的情况都返回拒绝信号，绝不默认放行。
-    pub fn check_prior_read(&self, absolute_path: &Path) -> PriorReadStatus {
-        let real_path = match kiana_sandbox::resolve_real_path(absolute_path) {
-            Ok(path) => path,
-            Err(error) => {
-                return PriorReadStatus::Unverifiable(format!(
-                    "cannot resolve {}: {error}",
-                    absolute_path.display()
-                ));
-            }
-        };
-        let metadata = match std::fs::symlink_metadata(&real_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let map = self.lock_state();
-                return if map.by_path.contains_key(&real_path) {
-                    PriorReadStatus::Changed("the file disappeared after it was read".to_string())
-                } else {
-                    PriorReadStatus::Missing
-                };
-            }
-            Err(error) => {
-                return PriorReadStatus::Unverifiable(format!(
-                    "cannot stat {}: {error}",
-                    real_path.display()
-                ));
-            }
-        };
-        if !metadata.is_file() {
-            return PriorReadStatus::Unverifiable(format!(
-                "{} is not a regular file",
-                real_path.display()
-            ));
-        }
-        let (dev, ino) = metadata_file_identity(&metadata);
-        if ino == 0 {
-            return PriorReadStatus::Unverifiable(format!(
-                "{} does not expose a verifiable inode identity",
-                real_path.display()
-            ));
-        }
-        let identity = FileIdentity { dev, ino };
-        let (record, path_known) = {
-            let map = self.lock_state();
-            (
-                map.by_identity
-                    .get(&identity)
-                    .map(|entry| entry.record.clone()),
-                map.by_path.contains_key(&real_path),
-            )
-        };
-        let Some(record) = record else {
-            return if path_known {
-                PriorReadStatus::Changed(
-                    "the file was replaced since it was read (inode changed)".to_string(),
-                )
-            } else {
-                PriorReadStatus::Missing
-            };
-        };
-
-        if record.size != metadata.len() {
-            return PriorReadStatus::Changed(format!(
-                "size changed from {} to {} bytes",
-                record.size,
-                metadata.len()
-            ));
-        }
-        let current_mtime = metadata.modified().ok();
-        if record.mtime != current_mtime {
-            return PriorReadStatus::Changed("mtime changed".to_string());
-        }
-        let contents = match std::fs::read(&real_path) {
-            Ok(contents) => contents,
-            Err(error) => {
-                return PriorReadStatus::Unverifiable(format!(
-                    "cannot read {} to verify its content: {error}",
-                    real_path.display()
-                ));
-            }
-        };
-        if fingerprint_bytes(&contents) != record.content_hash {
-            return PriorReadStatus::Changed("content hash changed".to_string());
-        }
-        if !record.text {
-            return PriorReadStatus::NotText;
-        }
-        PriorReadStatus::Fresh(record)
-    }
-
-    /// 让某个路径的读记录失效（成功写入、压缩删除 read 结果、外部删除时调用）。
-    pub fn invalidate(&self, absolute_path: &Path) {
-        let real_path = kiana_sandbox::resolve_real_path(absolute_path)
-            .unwrap_or_else(|_| absolute_path.to_path_buf());
-        let mut map = self.lock_state();
-        let mut identities: Vec<FileIdentity> = Vec::new();
-        if let Some(identity) = map.by_path.remove(&real_path) {
-            identities.push(identity);
-        }
-        identities.extend(
-            map.by_identity
-                .iter()
-                .filter(|(_, entry)| entry.record.real_path == real_path)
-                .map(|(identity, _)| *identity),
-        );
-        for identity in identities {
-            map.by_identity.remove(&identity);
-        }
-    }
-
-    /// 清空全部记录（测试/会话关闭）。
-    pub fn clear(&self) {
-        let mut map = self.lock_state();
-        map.by_identity.clear();
-        map.by_path.clear();
-    }
-
-    /// 当前记录数（诊断/测试）。
-    pub fn len(&self) -> usize {
-        self.lock_state().by_identity.len()
-    }
-
-    /// 是否为空。
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// 快照预览最多读取的前缀字节数（`content_excerpt` 只需要几千字符）。
-const SNAPSHOT_PREFIX_BYTES: usize = 64 * 1024;
-
-/// FNV-1a 64 位初始值。
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-/// FNV-1a 64 位乘数。
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-/// FNV-1a 64 位哈希：只用于同一进程内的快照比较，不用于密码学场景。
-pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-/// 流式计算文件的 FNV-1a 哈希与行数，内存占用固定为 64 KiB。
-fn fingerprint_file(path: &Path) -> std::io::Result<FileDigest> {
-    use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Read fingerprints require a regular file",
-        ));
-    }
-    let mut reader = file.take(u64::MAX);
-    let mut buffer = [0u8; 64 * 1024];
-    let mut hash = FNV_OFFSET_BASIS;
-    let mut line_count = 1u64;
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        for byte in &buffer[..read] {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-            if *byte == b'\n' {
-                line_count += 1;
-            }
-        }
-    }
-    Ok(FileDigest { hash, line_count })
-}
-
-/// 读取文件前 `limit` 个字节（不足则读取全部）。
-fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let mut reader = file.take(limit as u64);
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// [`fingerprint_file`] 的结果。
-struct FileDigest {
-    /// FNV-1a 64 位哈希。
-    hash: u64,
-    /// 按 `\n` 计的行数（空文件为 1）。
-    line_count: u64,
-}
-
-/// 按 `\n` 计行（与 read 工具 `split('\n')` 的行数一致：空文件为 1 行）。
-fn count_lines(contents: &[u8]) -> u64 {
-    contents.iter().filter(|byte| **byte == b'\n').count() as u64 + 1
-}
-
-/// 当前 Unix 毫秒；用于读记录的恢复排序。
-fn now_epoch_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as i64)
-}
-
-fn normalize_ranges(ranges: Vec<LineRange>, line_count: u64) -> Vec<LineRange> {
-    let mut normalized = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if line_count == 0 {
-            continue;
-        }
-        let start = range.start.max(1);
-        let end = range.end.min(line_count);
-        if start <= end {
-            merge_range(&mut normalized, LineRange::new(start, end));
-        }
-    }
-    normalized
-}
-
-/// 插入并合并相邻/重叠范围。
-fn merge_range(ranges: &mut Vec<LineRange>, range: LineRange) {
-    ranges.push(range);
-    ranges.sort_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<LineRange> = Vec::with_capacity(ranges.len());
-    for range in ranges.drain(..) {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end.saturating_add(1) => {
-                last.end = last.end.max(range.end);
-            }
-            _ => merged.push(range),
-        }
-    }
-    *ranges = merged;
-}
-
-#[cfg(unix)]
-fn metadata_file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino())
-}
-
-#[cfg(windows)]
-fn metadata_file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
-    use std::os::windows::fs::MetadataExt;
-    (
-        u64::from(metadata.volume_serial_number().unwrap_or(0)),
-        metadata.file_index().unwrap_or(0),
-    )
-}
-
-#[cfg(not(any(unix, windows)))]
-fn metadata_file_identity(_metadata: &std::fs::Metadata) -> (u64, u64) {
-    (0, 0)
-}
-
 /// 沙箱拒绝 → 工具错误。`OUTSIDE_WORKSPACE` / `PROTECTED_PATH` / `READ_ONLY` 等错误码
 /// 是给模型/程序化调用者的稳定契约。
 pub(crate) fn sandbox_denied_error(denial: kiana_sandbox::SandboxDenial) -> AgentToolError {
@@ -1211,26 +633,12 @@ pub(crate) async fn read_file_bytes(path: &Path) -> Result<Vec<u8>, ToolOperatio
     Ok(bytes)
 }
 
-/// `fs.writeFile`：`open(2)` 之后写完；写阶段的错误不带 path（Node: `ENOSPC: ..., write`）。
+/// Atomically replace the destination with the complete contents.
 pub(crate) async fn write_file_bytes(
     path: &Path,
     content: &[u8],
 ) -> Result<(), ToolOperationError> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(|error| ToolOperationError::from_io("open", path, error))?;
-    file.write_all(content)
-        .await
-        .map_err(|error| ToolOperationError::from_io_without_path("write", error))?;
-    // tokio 的 `File::write` 把写操作交给 blocking pool 后立即返回 Ready；必须 `flush`
-    // 等到它真正完成（否则调用方可能在数据落盘前读到空文件，写错误也会被吞掉）。
-    // Node 的 writeFile 同样在 write 完成后才 resolve，且写错误不带 path。
-    file.flush()
-        .await
-        .map_err(|error| ToolOperationError::from_io_without_path("write", error))?;
-    Ok(())
+    crate::atomic_write::write_atomic(path, content).await
 }
 
 impl std::fmt::Display for ToolOperationError {
@@ -1286,6 +694,11 @@ fn invalid_input_error(error: impl std::fmt::Display) -> AgentToolError {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ReadOperations: Send + Sync {
+    /// Workspace backend when the operation resolves paths on a remote daemon.
+    fn remote(&self) -> Option<&crate::remote::tool_operations::RemoteToolOperations> {
+        None
+    }
+
     /// 读取文件内容。
     async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError>;
     /// 读取文本文件。可提供有界读取，调用方也会检查返回的字节数。
@@ -1296,6 +709,14 @@ pub trait ReadOperations: Send + Sync {
     ) -> Result<Vec<u8>, ToolOperationError> {
         self.read_file(absolute_path).await
     }
+    /// Open a text byte stream when the bounded read exceeds its whole-file threshold.
+    async fn open_text_stream(
+        &self,
+        _absolute_path: &Path,
+    ) -> Result<Option<tokio::fs::File>, ToolOperationError> {
+        Ok(None)
+    }
+
     /// 检查文件可读（不可读时返回错误）。
     async fn access(&self, absolute_path: &Path) -> Result<(), ToolOperationError>;
     /// 按魔数检测图片 MIME 类型；非图片返回 `None`。
@@ -1318,15 +739,12 @@ pub trait ReadOperations: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalReadOperations;
 
+const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
 #[async_trait]
 impl ReadOperations for LocalReadOperations {
     async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError> {
-        let (mut file, _) = open_local_read(absolute_path).await?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .await
-            .map_err(|error| ToolOperationError::from_io("read", absolute_path, error))?;
-        Ok(bytes)
+        self.read_text_file(absolute_path, MAX_IMAGE_BYTES).await
     }
 
     async fn read_text_file(
@@ -1355,6 +773,15 @@ impl ReadOperations for LocalReadOperations {
             return Err(file_size_error(size, max_bytes));
         }
         Ok(bytes)
+    }
+
+    async fn open_text_stream(
+        &self,
+        absolute_path: &Path,
+    ) -> Result<Option<tokio::fs::File>, ToolOperationError> {
+        open_local_read(absolute_path)
+            .await
+            .map(|(file, _)| Some(file))
     }
 
     async fn access(&self, absolute_path: &Path) -> Result<(), ToolOperationError> {
@@ -1562,11 +989,11 @@ impl ReadTextSettings {
 
 /// `read` 工具的选项。
 ///
-/// [`create_read_tool_definition`] 接受 `Option<Self>`，`None` 等价于
-/// [`ReadToolOptions::default`]。
+/// The default options enable line numbers. The legacy no-options constructor keeps its
+/// unnumbered output.
 #[derive(Clone)]
 pub struct ReadToolOptions {
-    /// 文本读取配置。旧构造入口默认保留无行号呈现。
+    /// 文本读取配置。
     pub text: ReadTextSettings,
     /// 是否自动缩放图片。默认 `true`。
     ///
@@ -1591,10 +1018,7 @@ pub struct ReadToolOptions {
 impl Default for ReadToolOptions {
     fn default() -> Self {
         Self {
-            text: ReadTextSettings {
-                line_numbers: false,
-                ..ReadTextSettings::default()
-            },
+            text: ReadTextSettings::default(),
             auto_resize_images: true,
             resize_options: None,
             operations: None,
@@ -1788,7 +1212,7 @@ struct ReadExecute {
 
 static NEXT_READ_TOOL_ID: AtomicU64 = AtomicU64::new(0);
 
-fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
+pub(crate) fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
     ToolOperationError::with_code(
         "file_too_large",
         format!("File content ({size} bytes) exceeds maximum of {limit} bytes."),
@@ -1985,11 +1409,21 @@ impl ReadExecute {
         signal: Option<&CancellationToken>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         let cwd = effective_cwd(ctx, &self.cwd);
+        let read_state = self.read_state.for_context(ctx.as_ref());
         let path = input.path.as_str();
 
         // 阶段 1：解析路径。解析器不会因不存在而报错——它返回原路径（或 macOS 命名变体）；
         // 文件不存在/不可读由下一步的 access 报出（默认后端给出 Node 风格的 ENOENT/EACCES）。
-        let absolute_path = resolve_read_path_async(path, &cwd).await;
+        let remote = self.operations.remote();
+        let absolute_path = if let Some(remote) = remote {
+            let path = remote.resolve_path(path).await.map_err(operation_error)?;
+            remote
+                .canonical_path(&path)
+                .await
+                .map_err(operation_error)?
+        } else {
+            resolve_read_path_async(path, &cwd).await
+        };
         if blocked_device_path(&absolute_path) {
             return Ok(read_failure(blocked_device_error(&absolute_path)));
         }
@@ -2023,6 +1457,12 @@ impl ReadExecute {
             .map_err(operation_error)?;
 
         if pdf {
+            if remote.is_some() {
+                return Ok(read_failure(ToolOperationError::with_code(
+                    "pdf_read_failed",
+                    "PDF page rendering is unavailable for remote workspace files.",
+                )));
+            }
             let content = match read_pdf_pages(
                 &absolute_path,
                 pages,
@@ -2045,14 +1485,7 @@ impl ReadExecute {
             if let Ok(Ok(digest)) =
                 tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await
             {
-                self.read_state.store_digest(
-                    &absolute_path,
-                    digest.hash,
-                    0,
-                    Vec::new(),
-                    false,
-                    None,
-                );
+                read_state.store_digest(&absolute_path, digest.hash, 0, Vec::new(), false, None);
             }
             return Ok(read_success(content, None));
         }
@@ -2075,7 +1508,6 @@ impl ReadExecute {
         let model = ctx.model();
         let non_vision_image_note = get_non_vision_image_note(model.as_ref());
 
-        let mut details: Option<ReadToolDetails> = None;
         let content: Vec<UserContentBlock>;
 
         if let Some(mime_type) = mime_type {
@@ -2085,6 +1517,12 @@ impl ReadExecute {
                 .read_file(&absolute_path)
                 .await
                 .map_err(operation_error)?;
+            if buffer.len() as u64 > MAX_IMAGE_BYTES {
+                return Ok(read_failure(file_size_error(
+                    buffer.len() as u64,
+                    MAX_IMAGE_BYTES,
+                )));
+            }
             // 缩放配置优先级：模型目录的 images.resize → 工具选项 → 内置默认值。
             let resize_options = model
                 .as_ref()
@@ -2147,18 +1585,59 @@ impl ReadExecute {
                 }
             }
             // 图片按「非文本」记录：允许后续 read，但 edit/write 不能把它当文本改写。
-            self.read_state
-                .record_read(&absolute_path, &buffer, Vec::new(), false);
+            read_state.record_read(&absolute_path, &buffer, Vec::new(), false);
         } else {
-            let max_file_bytes = self.text.max_file_bytes;
-            let max_output_bytes = self.text.max_output_bytes;
-            let line_numbers = self.text.line_numbers;
+            let settings = self.text;
+            let offset = JsOptionalNumber::from_json(raw_params.get("offset"));
+            let limit = JsOptionalNumber::from_json(raw_params.get("limit"));
+            let selection = settings.unchanged_stub.then_some(ReadSelection {
+                tool_id: self.tool_id,
+                offset,
+                limit,
+                notebook,
+            });
+            let request = text::Request {
+                path,
+                absolute_path: &absolute_path,
+                settings,
+                offset,
+                limit,
+                selection,
+                read_state: &read_state,
+            };
             let buffer = match self
                 .operations
-                .read_text_file(&absolute_path, max_file_bytes)
+                .read_text_file(&absolute_path, settings.max_file_bytes)
                 .await
             {
-                Ok(buffer) => buffer,
+                Ok(buffer) if buffer.len() as u64 <= settings.max_file_bytes => buffer,
+                result
+                    if !notebook
+                        && (result.as_ref().is_ok()
+                            || result
+                                .as_ref()
+                                .is_err_and(|e| e.code.as_deref() == Some("file_too_large"))) =>
+                {
+                    match self.operations.open_text_stream(&absolute_path).await {
+                        Ok(Some(file)) => return page::read_paged(&request, file).await,
+                        Ok(None) => {
+                            let error = match result {
+                                Ok(buffer) => {
+                                    file_size_error(buffer.len() as u64, settings.max_file_bytes)
+                                }
+                                Err(error) => error,
+                            };
+                            return Ok(read_failure(error));
+                        }
+                        Err(error) => return Err(operation_error(error)),
+                    }
+                }
+                Ok(buffer) => {
+                    return Ok(read_failure(file_size_error(
+                        buffer.len() as u64,
+                        settings.max_file_bytes,
+                    )));
+                }
                 Err(error)
                     if matches!(
                         error.code.as_deref(),
@@ -2169,245 +1648,23 @@ impl ReadExecute {
                 }
                 Err(error) => return Err(operation_error(error)),
             };
-            if buffer.len() as u64 > max_file_bytes {
-                return Ok(read_failure(file_size_error(
-                    buffer.len() as u64,
-                    max_file_bytes,
-                )));
-            }
-            // `offset`/`limit` 需要区分 undefined 与 null（`limit !== undefined`）。
-            let offset = JsOptionalNumber::from_json(raw_params.get("offset"));
-            let limit = JsOptionalNumber::from_json(raw_params.get("limit"));
-            let selection = self.text.unchanged_stub.then_some(ReadSelection {
-                tool_id: self.tool_id,
-                offset,
-                limit,
-                notebook,
-            });
             if notebook {
                 let content = match crate::notebook::read_notebook(&buffer) {
                     Ok(content) => content,
                     Err(error) => return Ok(read_failure(error)),
                 };
                 // NotebookEdit 校验原始文件指纹。渲染后的单元格没有对应的 JSON 行范围。
-                let record =
-                    self.read_state
-                        .store(&absolute_path, &buffer, Vec::new(), true, selection);
+                let record = read_state.store(&absolute_path, &buffer, Vec::new(), true, selection);
                 return Ok(if record.is_some_and(|(_, unchanged)| unchanged) {
                     unchanged_response()
                 } else {
                     read_success(content, None)
                 });
             }
-            let (text_content, encoding) = match self.text.encoding.decode(&buffer) {
-                Ok(decoded) => decoded,
-                Err(error) => return Ok(read_failure(error)),
-            };
-            let mut all_lines: Vec<&str> = text_content.split('\n').collect();
-            let has_implicit_last_line = line_numbers && text_content.ends_with('\n');
-            if has_implicit_last_line {
-                all_lines.pop();
-            }
-            let total_file_lines = all_lines.len();
-
-            // `offset ? Math.max(0, offset - 1) : 0`：0/null/NaN 走 0 分支；负数先减 1
-            // 再被 max(0) 折回 0；小数 offset 保留小数，显示值与 slice 都按 JS 语义处理。
-            let start_line = if offset.is_defined() && js_truthy(offset.as_number()) {
-                (offset.as_number() - 1.0).max(0.0)
-            } else {
-                0.0
-            };
-            let start_line_display = start_line + 1.0;
-
-            // 超出末尾直接报错（在 limit 与截断处理之前），消息里的 offset 用 JS Number
-            // 格式化，因此小数/Infinity 会原样出现（Infinity 显示为 `Infinity`；
-            // NaN 的 offset 走 js_truthy 假分支，start_line 为 0，进不了这条错误）。
-            if start_line >= total_file_lines as f64 {
-                let offset_display = if offset.is_defined() {
-                    js_number_text(offset.as_number())
-                } else {
-                    "undefined".to_string()
-                };
-                return Err(AgentToolError {
-                    message: format!(
-                        "Offset {offset_display} is beyond end of file ({total_file_lines} lines total)"
-                    ),
-                    name: None,
-                    stack: None,
-                });
-            }
-
-            // limit 的端点 = Math.min(startLine + limit, 总行数)，NaN 经 js_math_min
-            // 传播；user_limited_lines 由已与总行数取 min 的端点减去 start_line 得到，
-            // 可能为负数（limit<0）或小数——上界已被夹到总行数，这里只是不把它下夹到
-            // 0（也不取整），脚注继续按 JS 算术使用。
-            let mut user_limited_lines: Option<f64> = None;
-            let limit_end = if limit.is_defined() {
-                // TS: `Math.min(startLine + limit, allLines.length)`（NaN 会传播，
-                // 随后的 `slice(startLine, NaN)` 返回空数组）。
-                let end_line = js_math_min(start_line + limit.as_number(), total_file_lines as f64);
-                user_limited_lines = Some(end_line - start_line);
-                Some(end_line)
-            } else {
-                None
-            };
-            // 本次实际选中的行范围（0-based 半开）；读记录只覆盖这部分。
-            let (selected_start, selected_end) =
-                js_slice_bounds(all_lines.len(), start_line, limit_end);
-            let selected_content = if selected_end <= selected_start {
-                String::new()
-            } else if line_numbers && !text_content.is_empty() {
-                let mut numbered = String::new();
-                for (index, line) in all_lines[selected_start..selected_end].iter().enumerate() {
-                    if index > 0 {
-                        numbered.push('\n');
-                    }
-                    let number = selected_start + index + 1;
-                    let line = if number < total_file_lines || has_implicit_last_line {
-                        line.strip_suffix('\r').unwrap_or(line)
-                    } else {
-                        line
-                    };
-                    write!(numbered, "{number}\t{line}").expect("writing to String cannot fail");
-                }
-                numbered
-            } else {
-                all_lines[selected_start..selected_end].join("\n")
-            };
-
-            let estimated_tokens = selected_content.len().div_ceil(4);
-            let max_output_tokens = self.text.output_token_limit();
-            if estimated_tokens > max_output_tokens {
-                return Ok(read_failure(ToolOperationError::with_code(
-                    "token_limit_exceeded",
-                    format!(
-                        "File selection (estimated {estimated_tokens} tokens) exceeds maximum of {max_output_tokens} tokens. Use offset and limit to read a smaller range."
-                    ),
-                )));
-            }
-
-            // 截断只针对“选中内容”。因此 details.truncation 的 totalLines/totalBytes 是
-            // 选中内容的统计，而脚注里的 “of N” 是整文件行数。
-            let options = TruncationOptions::new().with_max_bytes(max_output_bytes);
-            let legacy_output = !line_numbers && max_output_bytes == DEFAULT_MAX_BYTES;
-            let truncation = if legacy_output {
-                truncate_head(&selected_content, &options)
-            } else {
-                truncate_head_with_partial_first_line(&selected_content, &options)
-            };
-            // 部分显示的行不能作为整行编辑的依据。
-            let shown_lines = if truncation.truncated {
-                truncation.output_lines as usize - usize::from(truncation.last_line_partial)
-            } else {
-                selected_end.saturating_sub(selected_start)
-            };
-            let seen_ranges = if shown_lines == 0 || selected_start >= all_lines.len() {
-                Vec::new()
-            } else {
-                let end = (selected_start + shown_lines).min(all_lines.len());
-                // 读记录按原始字节把末尾换行记为一个空行。
-                let end = end + usize::from(has_implicit_last_line && end == total_file_lines);
-                vec![LineRange::new(selected_start as u64 + 1, end as u64)]
-            };
-            let mut output_text: String;
-            if !legacy_output && truncation.truncated_by == Some(TruncatedBy::Bytes) {
-                output_text = truncation.content.clone();
-                if !output_text.is_empty() {
-                    output_text.push_str("\n\n");
-                }
-                output_text.push_str("[... truncated ...]");
-                details = Some(ReadToolDetails {
-                    truncation: Some(truncation),
-                });
-            } else if truncation.first_line_exceeds_limit {
-                // TS: `Buffer.byteLength(allLines[startLine], "utf-8")`。小数索引不是数组
-                // 元素（`allLines[2.5] === undefined`），`Buffer.byteLength(undefined)`
-                // 抛 TypeError，整个调用 reject。
-                let Some(first_line) = js_array_get(&all_lines, start_line) else {
-                    return Err(AgentToolError {
-                        message: "The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer. Received undefined".to_string(),
-                        name: Some("TypeError".to_string()),
-                        stack: None,
-                    });
-                };
-                // first_line_size 是 UTF-8 字节数（等价 Buffer.byteLength）；脚注里的
-                // path 是用户传入的原文，不是解析后的绝对路径。
-                let first_line_size = format_size(first_line.len() as u64);
-                let max_bytes_display = format_size(DEFAULT_MAX_BYTES as u64);
-                output_text = format!(
-                    "[Line {} is {first_line_size}, exceeds {max_bytes_display} limit. Use bash: sed -n '{}p' {path} | head -c {DEFAULT_MAX_BYTES}]",
-                    js_number_text(start_line_display),
-                    js_number_text(start_line_display),
-                );
-                details = Some(ReadToolDetails {
-                    truncation: Some(truncation),
-                });
-            } else if truncation.truncated {
-                // 按行或按字节触顶：按字节时脚注额外标注 50.0KB 上限，其余文案逐字对齐 TS。
-                let end_line_display = start_line_display + truncation.output_lines as f64 - 1.0;
-                let next_offset = end_line_display + 1.0;
-                output_text = truncation.content.clone();
-                match truncation.truncated_by {
-                    Some(TruncatedBy::Lines) => {
-                        output_text.push_str(&format!(
-                            "\n\n[Showing lines {}-{} of {total_file_lines}. Use offset={} to continue.]",
-                            js_number_text(start_line_display),
-                            js_number_text(end_line_display),
-                            js_number_text(next_offset),
-                        ));
-                    }
-                    _ => {
-                        let max_bytes_display = format_size(DEFAULT_MAX_BYTES as u64);
-                        output_text.push_str(&format!(
-                            "\n\n[Showing lines {}-{} of {total_file_lines} ({max_bytes_display} limit). Use offset={} to continue.]",
-                            js_number_text(start_line_display),
-                            js_number_text(end_line_display),
-                            js_number_text(next_offset),
-                        ));
-                    }
-                }
-                details = Some(ReadToolDetails {
-                    truncation: Some(truncation),
-                });
-            } else if !line_numbers
-                && let Some(user_limited_lines) = user_limited_lines
-                && start_line + user_limited_lines < total_file_lines as f64
-            {
-                // 没有截断但用户 limit 没覆盖到文件末尾：脚注给出剩余行数与下一 offset。
-                // 条件与数值都用 JS 算术，负数/小数 limit 的结果见 golden 的
-                // limit-negative / offset-fraction 用例。
-                let remaining = total_file_lines as f64 - (start_line + user_limited_lines);
-                let next_offset = start_line + user_limited_lines + 1.0;
-                output_text = format!(
-                    "{}\n\n[{} more lines in file. Use offset={} to continue.]",
-                    truncation.content,
-                    js_number_text(remaining),
-                    js_number_text(next_offset),
-                );
-            } else {
-                output_text = truncation.content;
-            }
-
-            content = vec![UserContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: output_text,
-                text_signature: None,
-            })];
-            // 记录读到的原始字节与可见行范围；write/edit 的写入门禁以此为准。
-            // Edit/Write 的读记录校验按 UTF-8 字节解释行号，其他编码只支持读取。
-            let record = self.read_state.store(
-                &absolute_path,
-                &buffer,
-                seen_ranges,
-                encoding == UTF_8,
-                selection,
-            );
-            if record.is_some_and(|(_, unchanged)| unchanged) {
-                return Ok(unchanged_response());
-            }
+            return self.render_buffered_text(&request, &buffer);
         }
 
-        Ok(read_success(content, details))
+        Ok(read_success(content, None))
     }
 }
 
@@ -2490,17 +1747,24 @@ fn js_array_get<'a>(items: &'a [&'a str], index: f64) -> Option<&'a str> {
 /// prompt 元数据取 [`read_tool_system_prompt_contribution`]，参数/输出 schema 取
 /// [`read_parameters_schema`] / [`read_output_schema`]，受限采样固定为
 /// `{ type: "json_schema", strict: "prefer" }`。渲染器来自
-/// [`crate::renderers::read::read_renderers`]。
+/// `crate::renderers::read::read_renderers`。
 ///
-/// `cwd` 只在上下文缺失或为空时作为回退（`effective_cwd`）；`options` 为 `None` 等价于
-/// [`ReadToolOptions::default`]：自动缩放开启、使用 [`LocalReadOperations`]。
+/// `cwd` 只在上下文缺失或为空时作为回退（`effective_cwd`）；`options` 为 `None`
+/// 时保留旧版无行号输出。
 pub fn create_read_tool_definition(
     cwd: impl Into<String>,
     options: Option<ReadToolOptions>,
 ) -> ToolDefinition {
-    let options = options.unwrap_or_default();
+    let options = options.unwrap_or_else(|| ReadToolOptions {
+        text: ReadTextSettings {
+            line_numbers: false,
+            ..ReadTextSettings::default()
+        },
+        ..ReadToolOptions::default()
+    });
     let contribution = read_tool_system_prompt_contribution();
-    let renderers: ToolRenderers = read_renderers();
+    #[cfg(feature = "tui")]
+    let renderers = read_renderers();
     ToolDefinition {
         name: "read".to_string(),
         label: "read".to_string(),
@@ -2515,6 +1779,7 @@ pub fn create_read_tool_definition(
         ),
         parameters: read_parameters_schema(),
         constrained_sampling: Some(json_schema_prefer()),
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: Some(read_output_schema()),
@@ -2524,7 +1789,7 @@ pub fn create_read_tool_definition(
         annotations: None,
         default_active: None,
         prepare_loadout: None,
-        execution_mode: None,
+        execution_mode: Some(kiana_agent_core::ToolExecutionMode::Parallel),
         execute: Arc::new(ReadExecute {
             cwd: cwd.into(),
             text: options.text,
@@ -2536,7 +1801,9 @@ pub fn create_read_tool_definition(
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
             tool_id: NEXT_READ_TOOL_ID.fetch_add(1, Ordering::Relaxed),
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }
@@ -2594,5 +1861,49 @@ mod tests {
         assert!(!within_file);
         // Rust 的 `f64::min` 会错误地返回另一侧（这里不是 JS 语义）。
         assert_eq!((f64::NAN).min(3.0), 3.0);
+    }
+}
+
+#[cfg(test)]
+mod file_safety_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_image_is_rejected_before_loading() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        assert!(
+            LocalReadOperations
+                .read_file(file.path())
+                .await
+                .unwrap_err()
+                .message
+                .contains("exceeds maximum")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn final_symlink_is_never_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let alias = dir.path().join("alias");
+        std::fs::write(&original, "old").unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        assert!(write_file_bytes(&alias, b"new").await.is_err());
+        assert_eq!(std::fs::read(original).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_identity_matches_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::write(&first, "data").unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        let (_, identity) = metadata_with_identity(&first).unwrap();
+        assert_ne!(identity.1, 0);
+        assert_eq!(identity, metadata_with_identity(&second).unwrap().1);
     }
 }

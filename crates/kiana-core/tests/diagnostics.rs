@@ -21,7 +21,7 @@ fn collision() -> ResourceCollision {
 #[test]
 fn resource_collision_serializes_with_ts_field_names_and_order() {
     assert_eq!(
-        serde_json::to_string(&collision()).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(collision()).expect("serialize")),
         concat!(
             r#"{"resourceType":"skill","name":"review","#,
             r#""winnerPath":"/global/skills/review/SKILL.md","#,
@@ -74,7 +74,7 @@ fn diagnostic_serializes_type_message_path_and_collision() {
         collision: Some(collision()),
     };
     assert_eq!(
-        serde_json::to_string(&diagnostic).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&diagnostic).expect("serialize")),
         concat!(
             r#"{"type":"collision","message":"skill \"review\" from npm:foo is ignored","#,
             r#""path":"/project/.kiana/skills/review/SKILL.md","collision":{"resourceType":"skill","#,
@@ -93,7 +93,7 @@ fn diagnostic_omits_absent_optional_fields() {
         collision: None,
     };
     assert_eq!(
-        serde_json::to_string(&diagnostic).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&diagnostic).expect("serialize")),
         r#"{"type":"warning","message":"w"}"#
     );
     assert_eq!(
@@ -110,7 +110,7 @@ fn diagnostics_round_trip() {
         path: None,
         collision: Some(collision()),
     };
-    let text = serde_json::to_string(&original).expect("serialize");
+    let text = kiana_json::stringify(&serde_json::to_value(&original).expect("serialize"));
     let decoded: ResourceDiagnostic = serde_json::from_str(&text).expect("deserialize");
     assert_eq!(decoded, original);
 }

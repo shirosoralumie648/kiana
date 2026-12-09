@@ -1,24 +1,24 @@
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use async_trait::async_trait;
+use kiana_evals::work_d3::verifier::{
+    ConflictReproducer, ConflictReproduction, HostSuiteRunner, RawSuiteExecution,
+    SuiteExitClassification,
+};
+use kiana_evals::work_d3::workspace::{
+    BaseFiles, BaselineFile, EnvironmentFingerprint, FrozenSpec, MaterializedWorkspace,
+    TestSuiteManifest,
+};
+use kiana_evals::work_d3::{
+    AcceptanceProjection, SuiteRunEvidence, VerificationRequest, VerifierError,
+    VerifierProfileDigest,
+};
 use kiana_evals::work_d3_acceptance_bench::{
     AcceptanceBenchThresholds, BenchGateDecision, BlindScorer, DefectClass, SeededCase,
     preregister_acceptance_bench,
 };
 use kiana_session::work_d0::verification::ConflictEvidence;
 use kiana_session::work_d0::{ClauseId, Digest, EvidenceRef};
-use kiana_session::work_d3::verifier::{
-    ConflictReproducer, ConflictReproduction, HostSuiteRunner, RawSuiteExecution,
-    SuiteExitClassification,
-};
-use kiana_session::work_d3::workspace::{
-    BaseFiles, BaselineFile, EnvironmentFingerprint, FrozenSpec, MaterializedWorkspace,
-    TestSuiteManifest,
-};
-use kiana_session::work_d3::{
-    AcceptanceProjection, SuiteRunEvidence, VerificationRequest, VerifierError,
-    VerifierProfileDigest,
-};
 use tokio_util::sync::CancellationToken;
 
 const CHECK: &str = "value.positive";

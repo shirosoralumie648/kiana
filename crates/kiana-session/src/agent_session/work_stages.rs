@@ -1,6 +1,8 @@
 //! 执行声明式 Work 阶段，管理阶段预算并收尾。
 //! Work 生命周期和会话恢复入口使用这里的执行与收尾方法。
 
+mod deadline;
+
 use super::*;
 
 use super::work_lifecycle::terminal_keeps_resume_anchor;
@@ -180,44 +182,17 @@ impl AgentSession {
             let execution_runtime = std::sync::Arc::clone(&runtime);
             let stage_cancel = cancel.child_token();
             let stage_timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stage_timer = match stage.budget.timeout_seconds {
-                Some(seconds) => {
-                    let now = std::time::Instant::now();
-                    match now.checked_add(std::time::Duration::from_secs(seconds)) {
-                        // 只有严格早于 Work 截止时间的 stage deadline 才单独 arm：
-                        // 两个定时器落在同一 Instant 时，谁先被调度谁就把终态改写成
-                        // 自己的 reason/预算归属。Work 截止时间不晚于 stage 时，超时
-                        // 归 Work 级，由 `finish_work_outcome` 统一映射。
-                        Some(stage_deadline)
-                            if Self::stage_deadline_precedes_work(stage_deadline, deadline) =>
-                        {
-                            let timed_out = std::sync::Arc::clone(&stage_timed_out);
-                            let token = stage_cancel.clone();
-                            Some(tokio::spawn(async move {
-                                tokio::time::sleep_until(tokio::time::Instant::from_std(
-                                    stage_deadline,
-                                ))
-                                .await;
-                                timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
-                                token.cancel();
-                            }))
-                        }
-                        Some(_) => None,
-                        None => {
-                            self.record_continuity_diagnostic(format!(
-                                "stage `{}` timeout {}s exceeds the clock range; \
-                                 running without a stage deadline",
-                                stage.name, seconds
-                            ));
-                            None
-                        }
-                    }
-                }
-                None => None,
-            };
+            let stage_timer = self.start_stage_timer(
+                &stage.name,
+                stage.budget.timeout_seconds,
+                deadline,
+                &stage_cancel,
+                &stage_timed_out,
+            );
             let stage_prompt = crate::subagent::stages::build_stage_prompt(
                 &prompt, stage, index, total, &artifacts,
             );
+            work_control::attach_worker(&runtime, &self.session_id(), request, None);
             let run = self
                 .run_prepared_subagent(runtime, model, stage_prompt, Some(stage_cancel))
                 .await;
@@ -699,34 +674,6 @@ impl AgentSession {
             (None, Some(remaining)) => Some(remaining),
             (None, None) => None,
         }
-    }
-
-    /// stage 预算定时器是否真的决定了终态。
-    ///
-    /// stage 定时器只为**严格早于** Work 截止时间的预算 arm（见 `run_staged_work`），
-    /// 因此两个定时器落在同一 Instant 时不会互相改写终态归属。定时器取消与 stage
-    /// 收尾仍会竞争：已经 `Completed` 的运行（取消生效前已收尾）与 Work 级取消
-    /// （host cancel / Work deadline）都优先于 stage 超时，否则会把成功结果或宿主
-    /// 主动取消改写成 `TimedOut`，并丢掉已产出的 artifact。
-    pub(super) fn stage_deadline_won(
-        stage_timed_out: bool,
-        work_cancelled: bool,
-        terminal: crate::subagent::SubagentTerminal,
-    ) -> bool {
-        stage_timed_out
-            && !work_cancelled
-            && terminal != crate::subagent::SubagentTerminal::Completed
-    }
-
-    /// stage 预算是否严格早于 Work 截止时间（没有 Work 截止时间时总是由 stage 决定）。
-    ///
-    /// 相等也不行：两个定时器在同一 Instant 到期时谁先被调度取决于运行时，stage
-    /// 先跑会把 Work 级超时改写成 stage 的 reason 与预算归属。
-    pub(super) fn stage_deadline_precedes_work(
-        stage_deadline: std::time::Instant,
-        work_deadline: Option<std::time::Instant>,
-    ) -> bool {
-        work_deadline.is_none_or(|work| stage_deadline < work)
     }
 
     /// 后继在真正开始运行前失败时，把 `begin` 占用的恢复锚点还回去。

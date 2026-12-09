@@ -9,7 +9,7 @@ use kiana_config::settings::PlanMode;
 use kiana_ext_api::ui::{
     ExtensionUIDialogOptions, PLAN_APPROVAL_REQUIRES_UI, PlanApprovalChoice, PlanApprovalRequest,
 };
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::{SessionEntry, SessionManagerError};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -242,7 +242,7 @@ pub(super) async fn exit_on_session_thread(
         core.exit_plan_mode(signal, can_wait_for_ui).await
     })
     .await
-    .ok_or_else(|| tool_error("The session thread is unavailable"))?
+    .map_err(|error| tool_error(format!("The session thread is unavailable: {error}")))?
 }
 
 impl Core {

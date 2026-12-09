@@ -5,7 +5,7 @@ use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOption
 #[tokio::test]
 async fn reports_agents_and_empty_state() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(host.runtime, InteractiveModeOptions {
             terminal: Some(Box::new(common::TestTerminal::new())), ..Default::default()

@@ -1,26 +1,21 @@
 //! TUI panel and MCP command routing integration tests.
 
-#![allow(
-    clippy::await_holding_lock,
-    reason = "主题初始化是进程级状态：同文件的用例必须串行（TS 的 beforeAll(initTheme) 等价）"
-)]
-
 mod common;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiana_config::settings::TuiMode;
 use kiana_ext_api::types::{ExtensionFactory, RegisterCommandOptions};
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 
-static THEME_LOCK: Mutex<()> = Mutex::new(());
+static THEME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn theme() -> MutexGuard<'static, ()> {
-    let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+async fn theme() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = THEME_LOCK.lock().await;
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -64,7 +59,7 @@ async fn fixture_with_extension(
 
 #[tokio::test(flavor = "current_thread")]
 async fn permissions_command_mounts_the_panel_and_clears_the_editor() {
-    let _theme = theme();
+    let _theme = theme().await;
     common::run_local(async {
         let mut mode = fixture().await;
         mode.test_set_editor_text("/permissions");
@@ -78,7 +73,7 @@ async fn permissions_command_mounts_the_panel_and_clears_the_editor() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn permissions_with_arguments_reports_usage_without_mounting() {
-    let _theme = theme();
+    let _theme = theme().await;
     common::run_local(async {
         let mut mode = fixture().await;
         mode.test_dispatch_submit("/permissions allow");
@@ -91,7 +86,7 @@ async fn permissions_with_arguments_reports_usage_without_mounting() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn tasks_command_mounts_the_panel_after_loading_the_snapshot() {
-    let _theme = theme();
+    let _theme = theme().await;
     common::run_local(async {
         let mut mode = fixture().await;
         mode.test_set_editor_text("/tasks");
@@ -106,7 +101,7 @@ async fn tasks_command_mounts_the_panel_after_loading_the_snapshot() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn tasks_with_arguments_reports_usage_without_mounting() {
-    let _theme = theme();
+    let _theme = theme().await;
     common::run_local(async {
         let mut mode = fixture().await;
         mode.test_dispatch_submit("/tasks all");
@@ -120,7 +115,7 @@ async fn tasks_with_arguments_reports_usage_without_mounting() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn mcp_without_extension_stays_out_of_the_message_queue() {
-    let _theme = theme();
+    let _theme = theme().await;
     common::run_local(async {
         let agent_dir = tempfile::tempdir().unwrap();
         let _agent_dir_override = EnvOverride::set("KIANA_CODING_AGENT_DIR", agent_dir.path());
@@ -184,7 +179,7 @@ async fn wait_until(check: impl Fn() -> bool) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn registered_mcp_receives_empty_and_subcommand_arguments() {
-    let _theme = theme();
+    let _theme = theme().await;
     common::run_local(async {
         let _render_core_override = EnvOverride::set("KIANA_NEXT_RENDER_CORE", "1");
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -265,7 +260,7 @@ impl Drop for EnvOverride {
 
 #[tokio::test(flavor = "current_thread")]
 async fn builtin_mcp_manager_shows_live_tools_and_controls_the_connection() {
-    let _theme = theme();
+    let _theme = theme().await;
     if std::process::Command::new("node")
         .arg("--version")
         .output()
@@ -275,14 +270,14 @@ async fn builtin_mcp_manager_shows_live_tools_and_controls_the_connection() {
         return;
     }
     common::run_local(async {
-        use kiana_builtin_extensions::mcp::index::{McpExtensionOptions, create_mcp_extension};
         use kiana_ext_api::events::{ExtensionEventKind, ExtensionHandler};
+        use kiana_extensions::builtins::mcp::index::{McpExtensionOptions, create_mcp_extension};
         use serde_json::json;
 
         let agent_dir = tempfile::tempdir().unwrap();
         let _agent_dir_override = EnvOverride::set("KIANA_CODING_AGENT_DIR", agent_dir.path());
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../kiana-builtin-extensions/tests/fixtures/mcp_cli/stdio-server.mjs");
+            .join("../kiana-extensions/tests/fixtures/mcp_cli/stdio-server.mjs");
         let config_path = agent_dir.path().join("mcp.json");
         std::fs::write(
             &config_path,
@@ -301,7 +296,6 @@ async fn builtin_mcp_manager_shows_live_tools_and_controls_the_connection() {
         let send_key = |key: &str| queued_input.borrow_mut().push(key.to_string());
         let prompt_events = Arc::new(Mutex::new(Vec::new()));
         let events_by_extension = Arc::clone(&prompt_events);
-        let install_mcp = create_mcp_extension(McpExtensionOptions::default());
         let factory: ExtensionFactory = Arc::new(move |api| {
             for kind in [
                 ExtensionEventKind::UIPromptStart,
@@ -319,7 +313,7 @@ async fn builtin_mcp_manager_shows_live_tools_and_controls_the_connection() {
                     })),
                 );
             }
-            install_mcp(api)
+            create_mcp_extension(McpExtensionOptions::default())(api)
         });
         let mut mode = fixture_with_extension(Some(factory), terminal).await;
         mode.init().await;

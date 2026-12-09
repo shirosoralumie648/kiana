@@ -13,7 +13,7 @@ mod common;
 
 use std::sync::{Mutex, MutexGuard};
 
-use kiana_config::settings::TuiMode;
+use kiana_config::settings::{DoubleEscapeAction, TuiMode};
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 use kiana_session_core::session_manager::SessionManager;
 
@@ -21,7 +21,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -173,26 +173,58 @@ async fn user_message_selector_mounts_and_focuses_its_message_list() {
     .await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn tree_selector_mounts_for_seeded_sessions() {
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn double_escape_opens_the_cockpit_tree() {
     let _theme = theme();
     common::run_local(async {
         let mut fixture = fixture().await;
-        seed_messages(&fixture.mode);
-        fixture.mode.test_show_tree_selector(None);
-        assert!(fixture.mode.test_has_active_selector());
-        assert!(fixture.mode.test_selector_child_address().is_some());
+        let mode = &mut fixture.mode;
+        seed_messages(mode);
+        mode.settings_manager()
+            .set_double_escape_action(DoubleEscapeAction::Tree);
+        mode.test_handle_escape();
+        assert!(!mode.test_has_active_selector());
+        tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        mode.test_handle_escape();
+        assert!(mode.test_has_active_selector());
+        assert!(
+            mode.test_selector_render_text()
+                .contains("Conversation tree")
+        );
     })
     .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn session_selector_mounts() {
+async fn resume_slash_command_and_palette_share_the_session_browser() {
     let _theme = theme();
     common::run_local(async {
         let mut fixture = fixture().await;
-        fixture.mode.test_show_session_selector();
-        assert!(fixture.mode.test_has_active_selector());
+        let mode = &mut fixture.mode;
+        mode.init().await;
+        common::yield_tasks(10).await;
+        mode.test_set_editor_text("/resume");
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.test_has_active_selector()).await;
+        assert!(mode.test_selector_render_text().contains("Switch session"));
+        mode.test_ui_handle_input("\x1b");
+        common::wait_until(|| !mode.test_has_active_selector()).await;
+        common::yield_tasks(10).await;
+
+        mode.test_set_editor_text("keep this draft");
+        mode.test_ui_handle_input("\x1bk");
+        common::yield_tasks(10).await;
+        for character in "resume".chars() {
+            mode.test_ui_handle_input(&character.to_string());
+            common::yield_tasks(5).await;
+        }
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.test_has_active_selector()).await;
+        assert!(mode.test_selector_render_text().contains("Switch session"));
+        mode.test_ui_handle_input("\x1b");
+        common::wait_until(|| !mode.test_has_active_selector()).await;
+        common::yield_tasks(10).await;
+        assert_eq!(mode.test_editor_text(), "keep this draft");
     })
     .await;
 }
@@ -492,6 +524,95 @@ async fn copying_an_entry_with_empty_text_reports_no_text_to_copy() {
                 .chat_render_text()
                 .contains("Copied selected message to clipboard")
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tree_commands_share_cockpit_search_label_filters_and_navigation() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        let mode = &mut fixture.mode;
+        let target = seed_messages(mode);
+        mode.settings_manager()
+            .set_branch_summary_skip_prompt(true)
+            .unwrap();
+        mode.init().await;
+        common::yield_tasks(10).await;
+
+        // The direct slash command opens the same UI as the palette.
+        mode.test_set_editor_text("/tree");
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.test_has_active_selector()).await;
+        assert!(
+            mode.test_selector_render_text()
+                .contains("Conversation tree")
+        );
+        mode.test_ui_handle_input("\x1b[5~");
+        mode.test_ui_handle_input("L");
+        assert!(mode.test_selector_render_text().contains("Edit label"));
+        mode.test_ui_handle_input("中文标签");
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.session_manager().get_label(&target) == Some("中文标签")).await;
+        mode.test_ui_handle_input("\x0c");
+        let rendered = mode.test_selector_render_text();
+        assert!(rendered.contains("中文标签"), "{rendered}");
+        assert!(!rendered.contains("reply"), "{rendered}");
+        mode.test_ui_handle_input("T");
+        assert!(mode.test_selector_render_text().contains(" · 20"));
+        mode.test_ui_handle_input("L");
+        mode.test_ui_handle_input("\x01");
+        mode.test_ui_handle_input("\x0b");
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.session_manager().get_label(&target).is_none()).await;
+        mode.test_ui_handle_input("\x1b");
+        common::wait_until(|| !mode.test_has_active_selector()).await;
+
+        mode.test_ui_handle_input("\x1bk");
+        common::yield_tasks(10).await;
+        for character in "tree".chars() {
+            mode.test_ui_handle_input(&character.to_string());
+            common::yield_tasks(5).await;
+        }
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.test_has_active_selector()).await;
+        mode.test_ui_handle_input("first");
+        assert!(mode.test_selector_render_text().contains("first"));
+        assert!(!mode.test_selector_render_text().contains("second"));
+        mode.test_ui_handle_input("\r");
+        common::wait_until(|| mode.test_last_status_message() == "Navigated to selected point")
+            .await;
+        assert_eq!(mode.test_editor_text(), "first");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tree_branch_shortcuts_fold_and_restore_visible_descendants() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        let mode = &mut fixture.mode;
+        let root = seed_messages(mode);
+        mode.session().with_session_manager_mut(|manager| {
+            manager.branch(&root).unwrap();
+            manager
+                .append_message(common::user_msg("alternate branch"))
+                .unwrap();
+        });
+        mode.init().await;
+        common::yield_tasks(10).await;
+        mode.test_show_tree_selector(Some(root));
+        let rendered = mode.test_selector_render_text();
+        assert!(rendered.contains("alternate branch") && rendered.contains("second"));
+        mode.test_ui_handle_input("\x1b[1;5D");
+        let folded = mode.test_selector_render_text();
+        assert!(folded.contains('▸'), "{folded}");
+        assert!(!folded.contains("alternate branch"), "{folded}");
+        mode.test_ui_handle_input("\x1b[1;5C");
+        let unfolded = mode.test_selector_render_text();
+        assert!(unfolded.contains("alternate branch") && unfolded.contains("second"));
     })
     .await;
 }

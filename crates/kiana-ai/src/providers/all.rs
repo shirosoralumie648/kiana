@@ -6,7 +6,7 @@
 //!
 //! TS 的 `providers/all.ts` 是模型目录的门面：把 `models.generated.ts` 的三张静态表
 //! （`MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS`）包装成 `getBuiltin*` 查询，并负责
-//! 构造 42 个内置 provider。Rust 侧沿用同一分界：
+//! 构造 40 个内置 provider。Rust 侧沿用同一分界：
 //!
 //! - 原始 JSON 表、provider 顺序与 `generatedAt` 时间戳在 [`crate::providers::catalog`]
 //!   （由 `build.rs` 生成并校验）；
@@ -16,7 +16,7 @@
 //!
 //! - 查询：`get_builtin_model*` 先向 `catalog` 取 `&Value`，再由私有 `parse_model` 反序列化。
 //!   未知 provider/model 返回 `None` 或空 `Vec`（对应 TS 的 `MODELS[p]?.[id]` 与 `?? {}`）。
-//! - 组装：[`builtin_providers`] 每次调用都重新实例化全部 42 个 provider，顺序固定为
+//! - 组装：[`builtin_providers`] 每次调用都重新实例化全部 40 个 provider，顺序固定为
 //!   `spec/ai-core.md` §2.3.1；[`builtin_models`] 在其上建一个 `Models` 集合，逐个
 //!   `set_provider` 后返回。
 //!
@@ -170,7 +170,7 @@ pub fn get_all_builtin_models(provider: &str) -> Vec<AnyModel> {
 
 /// All built-in providers, freshly constructed.
 ///
-/// 顺序固定为 `spec/ai-core.md` §2.3.1 的 42 项（与 [`get_builtin_providers`] 相同），
+/// 顺序固定为 `spec/ai-core.md` §2.3.1 的 40 项（与 [`get_builtin_providers`] 相同），
 /// 其中 `radius` 使用 `RadiusProviderOptions::default()`。每次调用都会重新构造函数、
 /// 重新解析目录，返回的实例互不共享可变状态；需要长期持有时调用方应自行缓存。
 ///
@@ -187,7 +187,6 @@ pub fn builtin_providers() -> Vec<Arc<dyn Provider>> {
         minimax::minimax_provider, minimax_cn::minimax_cn_provider, mistral::mistral_provider,
         moonshotai::moonshotai_provider, moonshotai_cn::moonshotai_cn_provider,
         nvidia::nvidia_provider, openai::openai_provider, openai_codex::openai_codex_provider,
-        opencode::opencode_provider, opencode_go::opencode_go_provider,
         openrouter::openrouter_provider, qwen_token_plan::qwen_token_plan_provider,
         qwen_token_plan_cn::qwen_token_plan_cn_provider,
         qwen_token_plan_individual::qwen_token_plan_individual_provider,
@@ -224,8 +223,6 @@ pub fn builtin_providers() -> Vec<Arc<dyn Provider>> {
         nvidia_provider(),
         openai_provider(),
         openai_codex_provider(),
-        opencode_provider(),
-        opencode_go_provider(),
         openrouter_provider(),
         qwen_token_plan_provider(),
         qwen_token_plan_cn_provider(),

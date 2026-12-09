@@ -29,7 +29,7 @@
 //!    `resolves_each_field_independently_and_keeps_individual_getters_consistent` 锁定）；
 //! 3. 任何一步遇到类型/范围非法都立即返回 [`SettingsValueError`]，没有「跳过坏值继续」
 //!    的降级路径；调用方 `kiana-session` 的 `compaction_settings` 在 `Err` 时整体回退到
-//!    `kiana-compaction` 的 `CompactionSettings::default()`。
+//!    `kiana-session-core::compaction` 的 `CompactionSettings::default()`。
 //!
 //! # 边界
 //!

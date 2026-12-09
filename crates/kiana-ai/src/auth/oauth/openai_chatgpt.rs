@@ -327,14 +327,19 @@ impl ServerShared {
 /// `(code, text)` 用于拼 Node 的 `listen <code>: <text> <address>` 文案。未列出的 errno 由
 /// 调用方退化成通用 `listen <io::Error>` 文案，此时不设置 `error_code`，登录流程也不会识别成
 /// 端口占用。
-fn listen_strerror(errno: i32) -> Option<(&'static str, &'static str)> {
-    match errno {
-        libc::EADDRINUSE => Some(("EADDRINUSE", "address already in use")),
-        libc::EACCES => Some(("EACCES", "permission denied")),
-        libc::EADDRNOTAVAIL => Some(("EADDRNOTAVAIL", "address not available")),
-        libc::EAFNOSUPPORT => Some(("EAFNOSUPPORT", "address family not supported")),
-        libc::EINVAL => Some(("EINVAL", "invalid argument")),
-        libc::ENOMEM => Some(("ENOMEM", "not enough memory")),
+fn listen_strerror(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
+    use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EAFNOSUPPORT) {
+        return Some(("EAFNOSUPPORT", "address family not supported"));
+    }
+    match error.kind() {
+        ErrorKind::AddrInUse => Some(("EADDRINUSE", "address already in use")),
+        ErrorKind::PermissionDenied => Some(("EACCES", "permission denied")),
+        ErrorKind::AddrNotAvailable => Some(("EADDRNOTAVAIL", "address not available")),
+        ErrorKind::InvalidInput => Some(("EINVAL", "invalid argument")),
+        ErrorKind::OutOfMemory => Some(("ENOMEM", "not enough memory")),
         _ => None,
     }
 }
@@ -350,10 +355,7 @@ fn listen_error(host: &str, port: u16, error: &std::io::Error) -> AuthError {
     } else {
         format!("{host}:{port}")
     };
-    let Some(errno) = error.raw_os_error() else {
-        return AuthError::new(format!("listen {error}"));
-    };
-    let Some((code, text)) = listen_strerror(errno) else {
+    let Some((code, text)) = listen_strerror(error) else {
         return AuthError::new(format!("listen {error}"));
     };
     let mut auth_error = AuthError::new(format!("listen {code}: {text} {address}"));
@@ -370,14 +372,7 @@ fn listen_error(host: &str, port: u16, error: &std::io::Error) -> AuthError {
 /// 其余一律 `ENOTFOUND`。这是对 libc 文案的依赖：非英文 locale 或不同实现可能落入
 /// `ENOTFOUND` 分支；两种情况都只是错误文案，调用方都当失败处理。
 fn getaddrinfo_error(host: &str, error: &std::io::Error) -> AuthError {
-    let message = error.to_string();
-    let code = if message.contains("Temporary failure in name resolution") {
-        "EAI_AGAIN"
-    } else {
-        // Linux 的 "Name or service not known"、macOS 的 "nodename nor servname provided"
-        // 以及其余解析失败在 Node 里都是 ENOTFOUND。
-        "ENOTFOUND"
-    };
+    let code = super::callback_server::dns_error_code(error);
     AuthError::new(format!("getaddrinfo {code} {host}"))
 }
 
@@ -1193,7 +1188,7 @@ mod tests {
     #[test]
     fn listen_errors_use_node_messages() {
         // Node 26 实测：`listen EADDRINUSE: address already in use 127.0.0.1:1455`。
-        let error = std::io::Error::from_raw_os_error(libc::EADDRINUSE);
+        let error = std::io::Error::from(std::io::ErrorKind::AddrInUse);
         let auth = listen_error("127.0.0.1", 1455, &error);
         assert_eq!(
             auth.message,
@@ -1201,7 +1196,7 @@ mod tests {
         );
         assert_eq!(auth.error_code.as_deref(), Some("EADDRINUSE"));
 
-        let error = std::io::Error::from_raw_os_error(libc::EACCES);
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let auth = listen_error("127.0.0.1", 1455, &error);
         assert_eq!(
             auth.message,

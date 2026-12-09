@@ -348,7 +348,7 @@ pub type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// `emit` 使用手工的 `Pin<Box<dyn Future>>`。
 pub trait NestedToolCallHost: Sync {
     /// 嵌套调用可解析的工具集合。
-    fn get_tools(&self) -> &[AgentTool];
+    fn get_tools(&self) -> Vec<AgentTool>;
     /// 是否所有嵌套调用都以独占方式执行（如 agent 串行执行工具调用）。
     fn is_sequential(&self) -> bool;
     /// 通过工具管线执行调用，并以上报 `parentToolCallId` 的钩子报告更新。

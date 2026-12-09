@@ -54,10 +54,10 @@ pub fn global_ide_runtime(cwd: &Path) -> Arc<IdeRuntime> {
 }
 
 /// 兼容旧启动入口，将初始连接交给可变运行时。
-pub fn install_connection(connection: Option<IdeConnection>) {
+pub fn install_connection(mut connection: Option<IdeConnection>) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let runtime = global_ide_runtime(&cwd);
-    if let Err(connection) = runtime.try_install(connection) {
+    if !runtime.try_install(&mut connection) {
         // 启动时通常没有其他调用；竞争时在生命周期锁下安装。
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { runtime.install(connection).await });

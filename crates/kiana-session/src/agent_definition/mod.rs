@@ -17,7 +17,7 @@
 //! | `disallowedTools` | denylist；即使 `tools` 设置了也仍然生效 | 空 |
 //! | `model` | `inherit`（大小写不敏感）或模型名 | `Inherit` |
 //! | `effort` | `low`/`medium`/`high`/`xhigh`/`max` 或正整数 | 无 |
-//! | `permissionMode` | 映射到 `kiana_permissions::PermissionMode` | 继承父模式 |
+//! | `permissionMode` | 映射到 `kiana_policy::PermissionMode` | 继承父模式 |
 //! | `mcpServers` | 已配置的服务器名称引用 | 空 |
 //! | `hooks` | 原样保留为 JSON，由 hook 运行器解释 | 无 |
 //! | `skills` | 预加载技能名 | 空 |
@@ -38,7 +38,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use serde_json::Value as JsonValue;
 
 use crate::subagent::canonical_tool::{CanonicalToolId, ToolPattern, ToolSelection};

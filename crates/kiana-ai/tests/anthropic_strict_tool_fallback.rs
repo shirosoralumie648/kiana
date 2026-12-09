@@ -178,18 +178,22 @@ async fn retries_with_original_non_strict_schemas_and_preserves_required_tools()
         assert_eq!(payloads.len(), 2);
         let first = &payloads[0]["tools"];
         let second = &payloads[1]["tools"];
-        assert_eq!(first[0]["strict"], Value::Bool(true));
+        // SortTools deterministically orders tools by name: ordinary, preferred, required.
+        assert_eq!(first[0]["name"], json!("ordinary"));
+        assert_eq!(first[1]["name"], json!("preferred"));
+        assert_eq!(first[2]["name"], json!("required"));
+        assert_eq!(first[1]["strict"], Value::Bool(true));
         assert_eq!(
-            first[0]["input_schema"]["required"],
+            first[1]["input_schema"]["required"],
             json!(["value", "optional"])
         );
         assert_eq!(
-            first[0]["input_schema"]["properties"]["optional"],
+            first[1]["input_schema"]["properties"]["optional"],
             json!({ "anyOf": [{ "type": "number" }, { "type": "null" }] })
         );
-        assert!(second[0].get("strict").is_none());
+        assert!(second[1].get("strict").is_none());
         assert_eq!(
-            second[0]["input_schema"],
+            second[1]["input_schema"],
             json!({
                 "type": "object",
                 "properties": {
@@ -199,9 +203,9 @@ async fn retries_with_original_non_strict_schemas_and_preserves_required_tools()
                 "required": ["value"],
             })
         );
-        assert_eq!(second[1], first[1]);
-        assert_eq!(second[1]["strict"], Value::Bool(true));
+        assert_eq!(second[0], first[0]);
         assert_eq!(second[2], first[2]);
+        assert_eq!(second[2]["strict"], Value::Bool(true));
         assert_eq!(
             second[2]["cache_control"],
             json!({ "type": "ephemeral", "ttl": "1h" })

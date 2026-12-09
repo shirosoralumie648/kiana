@@ -11,7 +11,7 @@
 //! | 名字 | 作用 |
 //! |---|---|
 //! | `MAX_STORE_VALUE_CHARS` / `MAX_STORE_TOTAL_CHARS` / `MAX_OUTPUT_CHARS` / `MAX_OUTPUT_ITEMS` | prelude 使用的四个上限；`js/prelude.js` 里已替换成字面量（`tests/prelude.rs` 锁定每处出现两次） |
-//! | `PRELUDE_SOURCE` | `include_str!("../../js/prelude.js")`；17233 个 UTF-16 码元、全 ASCII |
+//! | `PRELUDE_SOURCE` | `include_str!("../../js/prelude.js")`，全 ASCII |
 //! | `PRELUDE_SOURCE_LEN` / `PRELUDE_HASH` / `PRELUDE_SOURCE_SHA256` | 逐字校验值；`PRELUDE_HASH` 进入 VM 指纹（`runtime/vm.rs`） |
 //! | `fnv1a` / `js_length` | 生成/校验上述值的辅助函数，按 **UTF-16 码元**计数与哈希 |
 //!

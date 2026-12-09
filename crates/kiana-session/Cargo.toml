@@ -7,6 +7,16 @@ license.workspace = true
 publish = false
 description = "对应 ca-session：AgentSession、AgentSessionRuntime/Services、SDK 工厂。"
 
+[features]
+default = ["tui"]
+tui = [
+    "dep:kiana-tui",
+    "kiana-ext-api/tui",
+    "kiana-extensions/tui",
+    "kiana-resources/tui",
+    "kiana-tools/tui",
+]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,31 +29,26 @@ futures = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-json = { workspace = true }
-kiana-headless-protocol = { workspace = true }
+kiana-protocol = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-telemetry = { workspace = true }
 kiana-core = { workspace = true }
-kiana-chord = { workspace = true }
-kiana-durable = { workspace = true }
 kiana-session-core = { workspace = true }
 kiana-config = { workspace = true }
-kiana-theme = { workspace = true }
-kiana-ext-api = { workspace = true }
-kiana-extensions = { workspace = true }
-kiana-tools = { workspace = true }
-kiana-hooks = { workspace = true }
+kiana-tui = { workspace = true, optional = true }
+kiana-ext-api = { workspace = true, default-features = false }
+kiana-extensions = { workspace = true, default-features = false }
+kiana-tools = { workspace = true, default-features = false }
 kiana-sandbox = { workspace = true }
-kiana-permissions = { workspace = true }
-kiana-compaction = { workspace = true }
-kiana-export = { workspace = true }
-kiana-resources = { workspace = true }
+kiana-policy = { workspace = true }
+kiana-resources = { workspace = true, default-features = false }
 kiana-memory = { workspace = true }
-kiana-tui = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }

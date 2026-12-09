@@ -111,7 +111,6 @@ use kiana_core::paths::{PathInputOptions, canonicalize_path, get_cwd_relative_pa
 use kiana_core::text::strip_bom;
 use kiana_ext_api::types::InlineExtension;
 use kiana_resources::loader::warnings::{format_package_install_warning, is_builtin_extension};
-use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
 use kiana_resources::package::{
     DefaultPackageManager, InstallOptions, InstallScope, PackageManager, PackageManagerOptions,
 };
@@ -1108,18 +1107,20 @@ fn config_usage_for(invoked_as: &str) -> String {
     }
 }
 
-/// `kiana packages --help` 和 `kiana config --help` 共用的帮助文本，用法行使用调用名。
-///
-/// `Style::detect()` 决定是否插入 ANSI（chalk 语义，每进程只检测一次），非 TTY 下是纯
-/// 文本。`tests/golden/package_help/{config,packages}.txt` 锁定这两份文本。
+/// `kiana packages --help` 与 `kiana config --help` 的帮助文本（`tests/golden/package_help/` 锁定）。
 pub fn render_config_command_help(invoked_as: &str) -> String {
-    let style = Style::detect();
+    let (style, dir) = (Style::detect(), kiana_core::config::CONFIG_DIR_NAME);
+    if invoked_as == "packages" {
+        return format!(
+            "{}\n  {}\n\nOpen the resource configuration TUI to enable or disable package resources.\nWithout -l, starts in global settings (~/{dir}/agent/settings.json).\nPress Tab in the TUI to switch between global and project-local modes.\n\nOptions:\n  -l, --local       Edit project overrides ({dir}/settings.json)\n  -a, --approve     Trust project-local files for this command with -l\n  -na, --no-approve Ignore project-local files for this command with -l\n\n",
+            style.bold("Usage:"),
+            packages_command_usage(),
+        );
+    }
     format!(
-        "{}\n  {}\n\nOpen the resource configuration TUI to enable or disable package resources.\nWithout -l, starts in global settings (~/{}/agent/settings.json).\nPress Tab in the TUI to switch between global and project-local modes.\n\nOptions:\n  -l, --local       Edit project overrides ({}/settings.json)\n  -a, --approve     Trust project-local files for this command with -l\n  -na, --no-approve Ignore project-local files for this command with -l\n\n",
+        "{}\n  {APP_NAME} config <get|set|unset|explain|validate|schema|backups|rollback> [options]\n  {}\n\nSettings subcommands (run \"{APP_NAME} config <subcommand> --help\" for details):\n  get <key>         Read an effective or scoped setting value\n  set <key> <val>   Write a setting value (use --string or --json-value)\n  unset <key>       Remove a setting key from the target scope\n  explain <key>     Show which configuration layer defines a key\n  validate          Validate settings files and report diagnostics\n  schema            Export the settings JSON schema\n  backups           List settings backups for a scope\n  rollback          Restore settings from a previous backup\n\nWithout a subcommand, opens the deprecated package resource configuration TUI\n(prefer \"{APP_NAME} packages [-l]\"). Without -l, starts in global settings\n(~/{dir}/agent/settings.json); press Tab to switch between global and project-local modes.\n\nOptions (resource TUI):\n  -l, --local       Edit project overrides ({dir}/settings.json)\n  -a, --approve     Trust project-local files for this command with -l\n  -na, --no-approve Ignore project-local files for this command with -l\n\n",
         style.bold("Usage:"),
-        config_usage_for(invoked_as),
-        kiana_core::config::CONFIG_DIR_NAME,
-        kiana_core::config::CONFIG_DIR_NAME,
+        config_command_usage(),
     )
 }
 
@@ -2023,21 +2024,19 @@ pub(crate) async fn create_command_settings_manager(
     let app_mode = get_command_app_mode();
     // 没有显式覆盖且 cwd 有需要信任的资源时，才加载项目扩展参与 project_trust 派发。
     // 扩展整体加载失败是致命的（`?` 直接上抛）；单个扩展返回的错误则降级为警告。
+    let extension_host = crate::app::extension_host::host_handle();
     let extensions_result = if options.project_trust_override.is_none()
         && has_trust_requiring_project_resources(&options.cwd)
     {
-        let loader = DefaultResourceLoader::new(DefaultResourceLoaderOptions {
-            cwd: options.cwd.clone(),
-            agent_dir: options.agent_dir.clone(),
-            settings_manager: Some(settings_manager.clone()),
-            extension_factories: options.extension_factories,
-            ..DefaultResourceLoaderOptions::default()
-        });
         Some(
-            loader
-                .load_project_trust_extensions()
-                .await
-                .map_err(|error| error.to_string())?,
+            crate::app::extension_host::load_trust_extensions(
+                &options.cwd,
+                &options.agent_dir,
+                &settings_manager,
+                options.extension_factories,
+                &extension_host,
+            )
+            .await?,
         )
     } else {
         None
@@ -2058,12 +2057,10 @@ pub(crate) async fn create_command_settings_manager(
         has_ui: app_mode == AppMode::Interactive,
         output: output.clone(),
     });
-    let emitter: Option<Arc<dyn ProjectTrustEmitter>> = extensions_result.map(|result| {
-        // 只有加载过扩展才构造 emitter；同样的视图也决定交互提示能否使用 UI。
-        Arc::new(ProjectTrustEmitterAdapter::new(
-            result,
-            views.extension.clone(),
-        )) as Arc<dyn ProjectTrustEmitter>
+    #[allow(clippy::arc_with_non_send_sync, reason = "thread-local Arc API")]
+    let emitter = extensions_result.map(|result| {
+        let adapter = ProjectTrustEmitterAdapter::new(result, views.extension.clone());
+        Arc::new(adapter) as Arc<dyn ProjectTrustEmitter>
     });
     let extension_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = Arc::clone(&extension_warnings);
@@ -3143,10 +3140,7 @@ mod tests {
             packages_help,
             include_str!("../tests/golden/package_help/packages.txt")
         );
-        assert_eq!(
-            packages_help.replace("kiana packages", "kiana config"),
-            config_help
-        );
+        assert!(config_help.contains("get|set|unset|explain|validate|schema"));
         assert_eq!(
             render_package_command_help(PackageCommand::Install),
             include_str!("../tests/golden/package_help/install.txt")

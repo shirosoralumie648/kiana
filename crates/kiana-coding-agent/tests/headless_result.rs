@@ -572,10 +572,10 @@ async fn budget_exhaustion_result_and_settings_merge() {
         ("--max-cost-usd", "0.001", "cost", "costCapped", 0.001),
         (
             "--max-wall-clock-ms",
-            "300",
+            "4000",
             "wallClock",
             "timeCapped",
-            300.0,
+            4000.0,
         ),
         ("--max-turns", "20", "cost", "costCapped", 0.001),
     ] {
@@ -592,7 +592,8 @@ async fn budget_exhaustion_result_and_settings_merge() {
         }
         let mut first = tool_reply(vec![call("read", json!({"path":"input.txt"}), 0)]);
         if kind == "wallClock" {
-            first = first.set_delay(Duration::from_millis(500));
+            // Give the CLI time to reach the provider, then hold the response beyond the cap.
+            first = first.set_delay(Duration::from_millis(4500));
         }
         mount(&server, vec![first, text_reply("final")]).await;
         let output = project
@@ -613,7 +614,8 @@ async fn budget_exhaustion_result_and_settings_merge() {
                 2
             } else {
                 1
-            }
+            },
+            "{kind} budget delivered an unexpected number of provider requests"
         );
     }
 }

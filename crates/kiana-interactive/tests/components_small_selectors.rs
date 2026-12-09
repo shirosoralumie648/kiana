@@ -25,8 +25,8 @@ use kiana_interactive::components::show_images_selector::ShowImagesSelectorCompo
 use kiana_interactive::components::theme_selector::ThemeSelectorComponent;
 use kiana_interactive::components::thinking_selector::ThinkingSelectorComponent;
 use kiana_interactive::components::trust_selector::{TrustSelectorComponent, TrustSelectorOptions};
-use kiana_theme::init_theme;
 use kiana_tui::keybindings::{KeybindingsConfig, KeybindingsManager, set_keybindings};
+use kiana_tui::theme::init_theme;
 use kiana_tui::tui::{Component, Timer, TuiMouseButton, TuiMouseEvent, TuiMouseEventType};
 
 fn theme() {
@@ -1148,7 +1148,8 @@ fn first_time_setup_without_models_shows_auth_guidance_and_configures_later() {
     assert!(!model_step.contains("Google: set"), "{model_step}");
     assert!(model_step.contains("Configure later"));
 
-    // "Configure later" 跳过模型选择：结果不带 provider/model，也不覆盖已有默认值。
+    // "Configure later" 跳过模型选择：结果不带 provider/model，也不覆盖已有默认值；
+    // 遥测默认关闭（opt-in）。
     component.handle_input("\r");
     assert_eq!(component.step_name(), "analytics");
     component.handle_input("\r");
@@ -1156,7 +1157,7 @@ fn first_time_setup_without_models_shows_auth_guidance_and_configures_later() {
         submits.borrow().clone(),
         vec![FirstTimeSetupResult {
             theme: "system".to_string(),
-            share_analytics: true,
+            share_analytics: false,
             default_provider: None,
             default_model: None,
         }]

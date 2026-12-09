@@ -3,6 +3,7 @@ use kiana_interactive::workbench::operations;
 use std::{
     collections::BTreeMap,
     io,
+    process::Command,
     sync::{Arc, Mutex},
 };
 
@@ -149,6 +150,37 @@ fn no_loss_on_disconnect() {
 
 #[test]
 fn osc9_opt_in() {
+    // The probe gates delivery, while the formatter selects a protocol from
+    // the process terminal profile. Use an isolated xterm profile so the
+    // surrounding terminal and other tests cannot change the expected frame.
+    const CHILD_PROFILE: &str = "KIANA_TEST_NOTIFICATION_OUTBOX_XTERM";
+    if std::env::var_os(CHILD_PROFILE).is_none() {
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", "osc9_opt_in", "--nocapture"])
+            .env(CHILD_PROFILE, "1")
+            .env("TERM", "xterm");
+        for key in [
+            "TERM_PROGRAM",
+            "KIANA_NOTIFICATIONS",
+            "TMUX",
+            "STY",
+            "KITTY_WINDOW_ID",
+            "VTE_VERSION",
+            "GHOSTTY_RESOURCES_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        let output = command.output().expect("run isolated notification test");
+        assert!(
+            output.status.success(),
+            "isolated notification test failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
     let terminal = terminal();
     for enabled in [false, true] {
         for osc9 in [false, true] {
@@ -160,15 +192,17 @@ fn osc9_opt_in() {
                 settings: EffectiveNotificationsSettings { enabled, osc9 },
                 ..context(&terminal)
             };
-            outbox
-                .deliver_next(&context, |delivery| {
-                    assert_eq!(delivery.osc9.is_some(), enabled && osc9);
-                    if let Some(osc) = &delivery.osc9 {
-                        assert_eq!(osc, "\x1b]9;Kiana: Work has a plan for review\x07");
-                    }
-                    Ok(())
-                })
-                .unwrap();
+            assert!(
+                outbox
+                    .deliver_next(&context, |delivery| {
+                        assert_eq!(delivery.osc9.is_some(), enabled && osc9);
+                        if let Some(osc) = &delivery.osc9 {
+                            assert_eq!(osc, "\x1b]9;Kiana: Work has a plan for review\x1b\\");
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+            );
         }
     }
 }

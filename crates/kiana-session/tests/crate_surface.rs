@@ -28,7 +28,7 @@ fn other_core_index_surfaces() {
     let _ = kiana_tools::bash_executor::execute_bash_with_operations;
     let _ = std::any::type_name::<kiana_config::cache::warmer::CacheWarmingDecision>();
     let _ = std::any::type_name::<kiana_config::cache::warmer::CacheWarmingStatus>();
-    let _ = std::any::type_name::<kiana_compaction::compaction::CompactionResult>();
+    let _ = std::any::type_name::<kiana_session_core::compaction::CompactionResult>();
     let _ = kiana_core::event_bus::create_event_bus;
     assert_trait::<dyn kiana_core::event_bus::EventBus>();
     let _ = kiana_config::defaults::are_experimental_features_enabled;

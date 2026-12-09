@@ -1,13 +1,17 @@
-//! 系统钥匙串凭据存储。每个 agent 目录对应一个保存完整凭据对象的条目。
+//! 系统钥匙串凭据存储。每个 agent 目录对应一份凭据对象。
 
 mod auto;
 mod backend;
 mod cache;
+#[cfg(any(target_os = "macos", windows, test))]
+mod chunked;
 mod ephemeral;
 #[cfg(any(target_os = "linux", test))]
 mod linux_secret_tool;
 #[cfg(any(target_os = "macos", test))]
 mod macos_security;
+#[cfg(windows)]
+mod windows_credentials;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -33,14 +37,17 @@ pub use linux_secret_tool::LinuxSecretTool;
 pub use macos_security::MacOsSecurity;
 
 use crate::atomic_file::{AtomicWriteMode, write_atomic};
+use crate::logging::write_cli_stderr_line;
+use crate::resolve_config_value::CommandExecutionPolicy;
 use crate::settings::CredentialsStoreMode;
 
-use self::backend::COMMAND_TIMEOUT;
+use self::backend::{COMMAND_TIMEOUT, UnsupportedKeyring};
 use self::cache::{Cache, Snapshot};
 use super::lock::{self, AsyncLockGuard, LockOptions};
 use super::storage::{
     AuthStorage, ReadOnlyAuthStorage, StorageDocument, abort_error_from_signal,
-    ensure_auth_parent_dir, entries_to_value, io_auth_error, lock_auth_error, throw_if_aborted_opt,
+    credential_command_policy, ensure_auth_parent_dir, entries_to_value, io_auth_error,
+    lock_auth_error, throw_if_aborted_opt,
 };
 
 const SERVICE: &str = "Kiana-credentials";
@@ -139,7 +146,7 @@ fn os_account_name() -> Option<String> {
     let mut user = MaybeUninit::<libc::passwd>::uninit();
     let mut found = ptr::null_mut();
     let mut buffer = [0_u8; 16 * 1024];
-    // getpwuid_r 只在成功时初始化 user，pw_name 指向本次调用提供的 buffer。
+    // SAFETY: the outputs are writable and a successful lookup borrows the supplied buffer.
     unsafe {
         let status = libc::getpwuid_r(
             libc::geteuid(),
@@ -164,7 +171,7 @@ fn os_account_name() -> Option<String> {
     None
 }
 
-/// 当前平台的系统后端。Linux 和 macOS 以外的平台返回 `None`。
+/// 当前平台的系统后端。Linux、macOS 和 Windows 以外的平台返回 `None`。
 pub fn system_keyring_backend() -> Option<Arc<dyn KeyringBackend>> {
     #[cfg(target_os = "linux")]
     {
@@ -174,7 +181,11 @@ pub fn system_keyring_backend() -> Option<Arc<dyn KeyringBackend>> {
     {
         Some(Arc::new(MacOsSecurity))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        Some(Arc::new(windows_credentials::WindowsCredentials))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -183,6 +194,7 @@ pub fn system_keyring_backend() -> Option<Arc<dyn KeyringBackend>> {
 /// 使用系统钥匙串的凭据存储。auth 路径用于派生记录键和共用文件模式的写锁。
 pub struct KeyringAuthStorage {
     auth_path: String,
+    command_policy: CommandExecutionPolicy,
     key: KeyringKey,
     backend: Arc<dyn KeyringBackend>,
     cache: Cache,
@@ -195,6 +207,7 @@ impl KeyringAuthStorage {
         let auth_path = normalize_path(auth_path, &PathInputOptions::default());
         Self {
             key: KeyringKey::for_auth_path(Path::new(&auth_path)),
+            command_policy: credential_command_policy(Some(&auth_path)),
             auth_path,
             backend,
             cache: Cache::default(),
@@ -331,20 +344,14 @@ impl KeyringAuthStorage {
         lock: &AsyncLockGuard,
         signal: Option<&AbortScope>,
     ) -> Result<(), AuthError> {
-        throw_if_aborted_opt(signal)?;
-        if let Some(error) = lock.compromised_error() {
-            return Err(lock_auth_error(error, signal));
-        }
+        check_lock(lock, signal)?;
         let payload = document_payload(&data);
         self.cache.expire();
         if let Err(error) = self.write_payload(payload.as_deref()).await {
             self.cache.expire();
             return Err(self.auth_error(error, false));
         }
-        if let Some(error) = lock.compromised_error() {
-            self.cache.expire();
-            return Err(lock_auth_error(error, signal));
-        }
+        check_lock(lock, None)?;
         let marker_result = if self.track_file_restore {
             update_file_restore_marker(&self.auth_path, payload.is_some())
         } else {
@@ -364,11 +371,15 @@ impl CredentialStore for KeyringAuthStorage {
     ) -> Result<Option<Credential>, AuthError> {
         let snapshot = self.read_snapshot(options.signal.as_ref()).await?;
         match snapshot {
-            Some(data) => data.read_credential_with_commands(
-                provider,
-                options.signal.as_ref(),
-                !self.read_only,
-            ),
+            Some(data) => {
+                data.read_credential_with_commands(
+                    provider,
+                    options.signal.as_ref(),
+                    !self.read_only,
+                    self.command_policy,
+                )
+                .await
+            }
             None => {
                 throw_if_aborted_opt(options.signal.as_ref())?;
                 Ok(None)
@@ -395,12 +406,9 @@ impl CredentialStore for KeyringAuthStorage {
         let empty = StorageDocument::default();
         let data = snapshot.as_deref().unwrap_or(&empty);
         let current = data.stored_credential(provider)?;
-        throw_if_aborted_opt(signal)?;
-        if let Some(error) = lock.compromised_error() {
-            return Err(lock_auth_error(error, signal));
-        }
+        check_lock(&lock, signal)?;
         let next = f(current.clone()).await?;
-        throw_if_aborted_opt(signal)?;
+        check_lock(&lock, signal)?;
         match next {
             Some(next) => {
                 self.persist(data.set_credential(provider, &next)?, &lock, signal)
@@ -408,9 +416,6 @@ impl CredentialStore for KeyringAuthStorage {
                 Ok(Some(next))
             }
             None => {
-                if let Some(error) = lock.compromised_error() {
-                    return Err(lock_auth_error(error, signal));
-                }
                 self.cache.replace(snapshot);
                 Ok(current)
             }
@@ -421,18 +426,20 @@ impl CredentialStore for KeyringAuthStorage {
         check_writable(self.read_only)?;
         let signal = options.signal.as_ref();
         let lock = self.lock_for_write(signal).await?;
-        if let Some(snapshot) = self.load_for_write(signal).await? {
-            let mut data = Arc::unwrap_or_clone(snapshot);
-            data.delete(provider)?;
-            self.persist(data, &lock, signal).await
-        } else {
-            throw_if_aborted_opt(signal)?;
-            if let Some(error) = lock.compromised_error() {
-                return Err(lock_auth_error(error, signal));
-            }
-            self.cache.replace(None);
-            Ok(())
-        }
+        let mut data = self
+            .load_for_write(signal)
+            .await?
+            .map_or_else(StorageDocument::default, Arc::unwrap_or_clone);
+        data.delete(provider)?;
+        self.persist(data, &lock, signal).await
+    }
+}
+
+fn check_lock(lock: &AsyncLockGuard, signal: Option<&AbortScope>) -> Result<(), AuthError> {
+    throw_if_aborted_opt(signal)?;
+    match lock.compromised_error() {
+        Some(error) => Err(lock_auth_error(error, signal)),
+        None => Ok(()),
     }
 }
 
@@ -531,10 +538,7 @@ async fn restore_file_mode(
         Err(error) if file_exists && is_backend_unavailable(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    throw_if_aborted_opt(signal)?;
-    if let Some(error) = lock.compromised_error() {
-        return Err(lock_auth_error(error, signal));
-    }
+    check_lock(&lock, signal)?;
     let warning = match payload {
         None => None,
         Some(_) if file_exists => Some("credentials diverged: kept plaintext file"),
@@ -554,27 +558,6 @@ fn is_backend_unavailable(error: &AuthError) -> bool {
         error.error_code.as_deref(),
         Some("keyring_unavailable" | "keyring_locked" | "keyring_timeout")
     )
-}
-
-struct UnsupportedKeyring;
-
-#[async_trait]
-impl KeyringBackend for UnsupportedKeyring {
-    fn name(&self) -> &str {
-        "system keyring"
-    }
-
-    async fn get(&self, _: &KeyringKey) -> Result<Option<String>, KeyringError> {
-        Err(KeyringError::Unavailable("unsupported platform".into()))
-    }
-
-    async fn set(&self, _: &KeyringKey, _: &str) -> Result<(), KeyringError> {
-        Err(KeyringError::Unavailable("unsupported platform".into()))
-    }
-
-    async fn delete(&self, _: &KeyringKey) -> Result<(), KeyringError> {
-        Err(KeyringError::Unavailable("unsupported platform".into()))
-    }
 }
 
 /// A selected credential store and its current backend diagnostics.
@@ -611,7 +594,7 @@ impl ConfiguredCredentialStore {
                     let keyring = KeyringAuthStorage::new(&auth_path, backend());
                     file_warning = restore_file_mode(&keyring, signal).await?;
                     if let Some(warning) = file_warning {
-                        eprintln!("Warning: {warning}");
+                        write_cli_stderr_line(&format!("Warning: {warning}"));
                     }
                 }
                 Arc::new(AuthStorage::create_private_file(&auth_path))

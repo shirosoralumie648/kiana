@@ -721,6 +721,82 @@ async fn should_handle_tool_calls_and_results() {
     assert_eq!(tool_result.usage, Some(patched_tool_usage));
 }
 
+#[tokio::test]
+async fn model_tool_calls_receive_ranked_suggestions_for_available_tools() {
+    let cases = [
+        (
+            "get_issue",
+            "Tool 'get_issue' not found. Did you mean: mcp__alpha__get_issue, mcp__bravo__get_issue, mcp__charlie__get_issue?",
+        ),
+        ("re", "Tool 're' not found. Did you mean: read?"),
+        ("READ", "Tool 'READ' not found. Did you mean: read?"),
+        ("mcp__alpha__go", "Tool 'mcp__alpha__go' not found."),
+    ];
+    let tools = [
+        "read",
+        "mcp__delta__get_issue",
+        "mcp__charlie__get_issue",
+        "mcp__bravo__get_issue",
+        "mcp__alpha__get_issue",
+        "mcp__alpha__hi",
+    ]
+    .into_iter()
+    .map(|name| {
+        agent_tool(
+            name,
+            empty_schema(),
+            Arc::new(|_, _, _, _| panic!("suggestions must not execute tools")),
+        )
+    })
+    .collect();
+    let calls = cases
+        .iter()
+        .map(|(name, _)| {
+            AssistantContentBlock::ToolCall(tool_call(name, name, serde_json::json!({})))
+        })
+        .collect();
+    let assistant = create_assistant_message(calls, StopReason::ToolUse);
+    let stream_fn = stream_fn_with(move |_, context, _| {
+        if matches!(
+            context.as_context().messages.last(),
+            Some(Message::ToolResult(_))
+        ) {
+            done_stream(create_assistant_message(
+                vec![text_block("done")],
+                StopReason::Stop,
+            ))
+        } else {
+            done_stream(assistant.clone())
+        }
+    });
+
+    let stream = agent_loop(
+        vec![create_user_message("go")],
+        AgentContext {
+            messages: Vec::new(),
+            tools: Some(tools),
+        },
+        base_config(),
+        None,
+        Some(stream_fn),
+    );
+    let messages = await_result(&stream).await;
+    let results: Vec<_> = messages
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::Standard(Message::ToolResult(result)) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), cases.len());
+    for (result, (requested, expected)) in results.into_iter().zip(cases) {
+        assert_eq!(result.tool_call_id, requested);
+        assert!(result.is_error);
+        assert_eq!(result.duration_ms, None);
+        assert_eq!(result.content, vec![UserContentBlock::Text(text(expected))]);
+    }
+}
+
 /// TS: "records how long execute() took on the tool result, excluding hooks"
 #[tokio::test]
 async fn records_how_long_execute_took_on_the_tool_result_excluding_hooks() {
@@ -1082,7 +1158,7 @@ async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_res
     let first_resolved_for_tool = first_resolved.clone();
     let parallel_for_tool = parallel_observed.clone();
     let release_for_tool = release_first.clone();
-    let tool = agent_tool(
+    let mut tool = agent_tool(
         "echo",
         echo_schema(),
         Arc::new(move |_id, params, _signal, _on_update| {
@@ -1110,6 +1186,7 @@ async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_res
         }),
     );
 
+    tool.execution_mode = Some(ToolExecutionMode::Parallel);
     let mut config = base_config();
     config.tool_execution = Some(ToolExecutionMode::Parallel);
 
@@ -1181,9 +1258,9 @@ async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_res
     assert_eq!(turn_tool_result_ids, vec!["tool-1", "tool-2"]);
 }
 
-/// TS: "should inject queued messages after all tool calls complete"
+/// Steering stops the next exclusive group. Both tool results precede the new user message.
 #[tokio::test]
-async fn should_inject_queued_messages_after_all_tool_calls_complete() {
+async fn should_inject_queued_messages_before_the_next_tool_group() {
     let executed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let executed_for_tool = executed.clone();
     let tool = agent_tool(
@@ -1279,11 +1356,7 @@ async fn should_inject_queued_messages_after_all_tool_calls_complete() {
     );
     let events = collect_events(&stream).await;
 
-    // 两条工具都执行完才注入 steering。
-    assert_eq!(
-        *executed.lock().unwrap(),
-        vec!["first".to_string(), "second".to_string()]
-    );
+    assert_eq!(*executed.lock().unwrap(), vec!["first".to_string()]);
     let tool_ends: Vec<bool> = events
         .iter()
         .filter_map(|event| match event {
@@ -1291,9 +1364,11 @@ async fn should_inject_queued_messages_after_all_tool_calls_complete() {
             _ => None,
         })
         .collect();
-    assert_eq!(tool_ends.len(), 2);
-    assert!(!tool_ends[0]);
-    assert!(!tool_ends[1]);
+    assert_eq!(tool_ends, [false]);
+    assert!(events.iter().any(|event| matches!(event,
+        AgentEvent::MessageEnd { message: AgentMessage::Standard(Message::ToolResult(result)) }
+        if result.tool_call_id == "tool-2" && result.is_error
+    )));
 
     let sequence = message_start_sequence(&events);
     let interrupt_index = sequence
@@ -3202,7 +3277,37 @@ async fn validates_runs_the_hooks_and_reports_failures_as_error_outcomes() {
     .await;
     assert_eq!(
         outcome.result.content,
-        vec![UserContentBlock::Text(text("Tool missing not found"))]
+        vec![UserContentBlock::Text(text("Tool 'missing' not found."))]
+    );
+    assert!(outcome.is_error);
+
+    let outcome = run_tool_call(
+        tool_call("f", "ehco", serde_json::json!({})),
+        options.clone(),
+    )
+    .await;
+    assert_eq!(
+        outcome.result.content,
+        vec![UserContentBlock::Text(text(
+            "Tool 'ehco' not found. Did you mean: echo?"
+        ))]
+    );
+    assert!(outcome.is_error);
+    assert_eq!(outcome.duration_ms, None);
+
+    let outcome = run_tool_call(
+        tool_call("g", "echo", serde_json::json!({})),
+        RunToolCallOptions {
+            tools: Vec::new(),
+            ..options.clone()
+        },
+    )
+    .await;
+    assert_eq!(
+        outcome.result.content,
+        vec![UserContentBlock::Text(text(
+            "Tool 'echo' not found. No tools are available in this turn."
+        ))]
     );
     assert!(outcome.is_error);
 

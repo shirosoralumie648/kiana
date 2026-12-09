@@ -33,7 +33,7 @@
 //! 4. 调用模型前：`convert_to_llm(&[AgentMessage]) -> Vec<Message>`，把自定义 role 变成
 //!    user 文本，标准 role 原样或宽松投影。
 //!
-//! 调用方：`kiana-session`（事件落盘、请求上下文）、`kiana-compaction`（压缩/分支摘要
+//! 调用方：`kiana-session`（事件落盘、请求上下文）、[`crate::compaction`]（压缩/分支摘要
 //! prompt）、`kiana-resources`（bug report）等；`convert_to_llm` 的输出会直接进入发给
 //! 模型的消息列表，结构体的序列化结果则会进入会话文件。
 //!

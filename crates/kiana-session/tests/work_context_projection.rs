@@ -10,6 +10,8 @@
 //! history）不被删改；`ContextRevision` 记录本次过滤与其来源条目。
 
 mod common;
+#[path = "common/large_stack.rs"]
+mod large_stack;
 
 use common::*;
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
@@ -31,7 +33,7 @@ fn text_message(text: &str) -> FauxResponseStep {
 }
 
 fn captured_text(messages: &[kiana_agent_core::types::AgentMessage]) -> String {
-    serde_json::to_string(messages).expect("messages")
+    common::json_text(messages).expect("messages")
 }
 
 #[tokio::test]
@@ -91,6 +93,13 @@ async fn active_work_scopes_history_without_touching_the_timeline() {
             .await
             .expect("work B prompt");
 
+        harness.session.set_active_work(None);
+        harness
+            .session
+            .send_custom_message(serde_json::from_value(serde_json::json!({"role":"custom","customType":"test","content":"unfocused-private-token","display":true})).unwrap(), Some(false), None)
+            .await
+            .unwrap();
+
         harness.session.set_active_work(Some(WorkId(1)));
         harness
             .session
@@ -104,6 +113,7 @@ async fn active_work_scopes_history_without_touching_the_timeline() {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(requests.len(), 4, "each prompt sends one request");
         let a_request = captured_text(&requests[3]);
+        assert!(!a_request.contains("unfocused-private-token"));
         assert!(
             a_request.contains("alpha-token-123"),
             "A's own fact must stay in A's request: {a_request}"
@@ -310,14 +320,15 @@ async fn active_work_context_injects_the_persisted_state() {
     .await;
 }
 
-#[tokio::test]
-async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
-    run(async {
+#[test]
+fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
+    large_stack::run(|| async {
         let harness = create_harness(HarnessOptions {
             provider: Some("mock-provider".to_string()),
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "mock-1".to_string(),
-                context_window: Some(6_000),
+                // Leave room for the layered prompt and the existing tool declarations.
+                context_window: Some(6_800),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),
@@ -345,7 +356,7 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
 
         // 摘要请求与普通请求共用 faux 队列；摘要固定包含 A canary，绝不包含 B secret。
         let dispatch = FauxResponseStep::message_factory(|input| async move {
-            let text = serde_json::to_string(&input.context).unwrap_or_default();
+            let text = common::json_text(&input.context).unwrap_or_default();
             if text.to_ascii_lowercase().contains("summary") {
                 faux_assistant_message("summary: alpha-token-123", Default::default())
             } else {
@@ -387,7 +398,7 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             "A、B 两个小 prompt 必须真正派发到 faux provider，不能在 precheck 阶段被重复工具声明挡掉"
         );
         harness.session.set_active_work(Some(WorkId(1)));
-        // 超过 6000 token 窗口，触发 ensure_request_fits_context 的 overflow 压缩。
+        // 超过模型窗口，触发 ensure_request_fits_context 的 overflow 压缩。
         harness
             .session
             .prompt(
@@ -444,7 +455,7 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
         assert!(revision.focus_applied, "{revision:?}");
         assert!(
             harness.get_pending_response_count() < 6,
-            "overflow 后的压缩摘要必须真正派发到 faux provider；最终的大请求仍受 6000-token 窗口限制"
+            "overflow 后的压缩摘要必须真正派发到 faux provider；最终的大请求仍受模型窗口限制"
         );
         let llm = (harness.agent.convert_to_llm())(requests.last().expect("request").clone());
         assert_eq!(
@@ -454,6 +465,5 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
         );
 
         harness.cleanup();
-    })
-    .await;
+    });
 }

@@ -827,6 +827,11 @@ fn differential_fuzz_matches_parse_streaming_json_at_every_prefix() {
             if read.chars().last().is_some_and(is_js_space) {
                 continue;
             }
+            // kiana-json (KJ-01) intentionally recovers incomplete trailing decimal numbers
+            // like `88.` as `88`, while StreamingJsonParser waits for a fractional digit.
+            if read.ends_with('.') {
+                continue;
+            }
             let snapshot = parser.snapshot();
             if matches!(snapshot.as_ref(), Some(Value::Null)) && "null".starts_with(&read) {
                 continue;

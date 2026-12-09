@@ -184,11 +184,15 @@ fn persist_uses_atomic_rename() {
     assert_ne!(changed.fingerprint, first.fingerprint);
     assert_eq!(manager.get_theme().as_deref(), Some("light"));
 
-    let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+    let mut entries: Vec<_> = fs::read_dir(path.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(entries.as_slice(), std::slice::from_ref(&path));
+    entries.sort();
+    assert_eq!(
+        entries,
+        [path.clone(), path.with_file_name("settings.json.lockfile")]
+    );
 
     #[cfg(unix)]
     {

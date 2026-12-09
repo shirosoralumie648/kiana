@@ -41,7 +41,7 @@ use serde_json::json;
 /// 初始化 dark 主题（进程级一次）并安装包含 `app.models.*` 的键位表（thread-local）。
 fn setup(user_bindings: KeybindingsConfig) {
     static THEME_ONCE: std::sync::Once = std::sync::Once::new();
-    THEME_ONCE.call_once(|| kiana_theme::init_theme(Some("dark"), false));
+    THEME_ONCE.call_once(|| kiana_tui::theme::init_theme(Some("dark"), false));
     set_keybindings(KeybindingsManager::new(
         keybindings().clone(),
         user_bindings,
@@ -227,6 +227,46 @@ fn noop_select() -> Box<dyn FnMut(Model)> {
 
 fn noop_cancel() -> Box<dyn FnMut()> {
     Box::new(|| {})
+}
+
+#[tokio::test]
+async fn selected_model_preserves_provider_and_id_without_rendering() {
+    setup(KeybindingsConfig::new());
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let id = "org/model-v2";
+            let runtime = FakeRuntime::new(vec![
+                model("local", id, "Shared name"),
+                model("local-gateway", id, "Shared name"),
+            ]);
+            let current = runtime.get_model("local-gateway", id);
+            let mut selector = ModelSelectorComponent::new(
+                None,
+                current,
+                runtime,
+                Vec::new(),
+                noop_select(),
+                noop_cancel(),
+                None,
+                None,
+                None,
+            );
+            let selected = selector.selected_model().unwrap();
+            assert_eq!(
+                (selected.provider.as_str(), selected.id.as_str()),
+                ("local-gateway", id)
+            );
+            selector.handle_input("\x1b[B");
+            let selected = selector.selected_model().unwrap();
+            assert_eq!(
+                (selected.provider.as_str(), selected.id.as_str()),
+                ("local", id)
+            );
+            selector.handle_input("no-such-model");
+            assert!(selector.selected_model().is_none());
+            selector.dispose();
+        })
+        .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,7 +1115,13 @@ async fn scoped_selector_shows_and_removes_an_enabled_model_without_a_catalog_en
     let rendered = render(&mut selector, 100);
     assert!(rendered.contains(&format!("{unavailable_id} [unavailable]")));
     let raw = selector.render(100).join("\n");
-    assert!(raw.contains(&kiana_theme::THEME.strikethrough(&unavailable_id).unwrap()));
+    assert!(
+        raw.contains(
+            &kiana_tui::theme::THEME
+                .strikethrough(&unavailable_id)
+                .unwrap()
+        )
+    );
 
     selector.handle_input("\r");
     assert_eq!(
@@ -1157,11 +1203,8 @@ async fn scoped_selector_treats_empty_refresh_status_as_absent() {
     assert_eq!(rendered, render(&mut without, 50));
 }
 
-// 过滤器激活时重排会让 TS 的 selectedIndex 变成 -1，随后 updateList 读取
-// `filteredItems[-1].model` 抛 TypeError，`notifyChange()` 不会执行
-// （scoped-models-selector.ts:302-318、269-275）。Rust 侧保留同一行为。
 #[test]
-fn scoped_selector_reorder_with_active_filter_throws_like_ts() {
+fn scoped_selector_reorder_with_active_filter_preserves_selected_model() {
     setup(KeybindingsConfig::new());
     let provider = "faux";
     let models = vec![
@@ -1195,27 +1238,18 @@ fn scoped_selector_reorder_with_active_filter_throws_like_ts() {
     for character in "ph".chars() {
         selector.handle_input(&character.to_string());
     }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        selector.handle_input("\x1b[1;3A"); // alt+up
-    }));
-    let panic = outcome.expect_err("TS throws TypeError for filteredItems[-1].model");
-    let message = panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("");
-    assert!(
-        message.contains("Cannot read properties of undefined"),
-        "unexpected panic message: {message}"
+    selector.handle_input("\x1b[1;3A"); // alt+up
+    assert_eq!(
+        &*changes.lock().unwrap(),
+        &[Some(vec![
+            "faux/alpha".to_string(),
+            "faux/beta".to_string(),
+            "faux/charlie".to_string(),
+        ])]
     );
-
-    // TS 在抛错前已经写入 enabledIds/isDirty，但 `notifyChange()` 位于 `refresh()` 之后，
-    // 因此宿主回调不会被调用。
-    assert!(changes.lock().unwrap().is_empty());
-
-    // selectedIndex 保持 -1：下一次渲染同样抛错。
-    let rerender = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| selector.render(120)));
-    assert!(rerender.is_err(), "selectedIndex stays -1 after the throw");
+    let rendered = render(&mut selector, 120);
+    assert!(rendered.contains("Model Name: Alpha"), "{rendered}");
+    assert!(rendered.contains("(unsaved)"), "{rendered}");
 }
 
 // ---------------------------------------------------------------------------

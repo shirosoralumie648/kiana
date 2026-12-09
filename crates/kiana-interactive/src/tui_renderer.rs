@@ -39,10 +39,9 @@
 //!
 //! - `interactive_mode` 的初始化与 `switch_tui_mode` 调用 [`create_interactive_tui`] /
 //!   [`create_interactive_tui_reference`]：先构造渲染器，再包一层引用交给交互模式与扩展 UI。
-//! - `InteractiveMode::run` 启动的轮询任务每 10 ms 调一次
-//!   [`InteractiveTuiReference::pump_events`]：轮询终端输入/定时器/尺寸 → 分发输入 →
-//!   到点渲染一帧。常规的输入分发与逐帧渲染由这条循环驱动；启动、退出与测试等路径也会
-//!   直接调用 `render_now`，但它们同样运行在同一个 `LocalSet` 线程上。
+//! - `InteractiveMode::run` 在终端输入、窗口变化、重绘请求和到期定时器发生时处理事件。
+//!   常规的输入分发与逐帧渲染由这条循环驱动；启动、退出与测试等路径也会直接调用
+//!   `render_now`，并且都运行在同一个 `LocalSet` 线程上。
 //! - 模式切换是"取出再交还"：调用方先用 [`InteractiveRenderer::focused_component_identity`]
 //!   保存焦点地址，再 [`InteractiveRenderer::take_children`] 取走全部子项，`stop` 旧渲染器，
 //!   替换枚举值后重新挂载。因此这些方法在本文件里成对出现。
@@ -86,16 +85,13 @@
 //!
 //! ## 阅读顺序
 //!
-//! [`InteractiveTuiOptions`] → [`create_interactive_tui`] → [`InteractiveRenderer`] 的分派 →
-//! [`InteractiveTuiReference`] → 共享代理（[`SharedComponentProxy`]、[`EditorSlot`]、
-//! [`SharedLoader`]）。
+//! 依次阅读 [`InteractiveTuiOptions`]、[`create_interactive_tui`]、[`InteractiveRenderer`]，
+//! 再看 [`InteractiveTuiReference`] 和共享代理 [`SharedComponentProxy`]、[`EditorSlot`]、[`SharedLoader`]。
 
 use std::cell::{Cell, RefCell};
-use std::pin::Pin;
-use std::rc::Rc;
+use std::{pin::Pin, rc::Rc, sync::Arc, time::Duration};
 
 use kiana_core::clipboard::{copy_to_clipboard, open_browser};
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::alt_screen::{
     CopySelectionDispatch, CopySelectionDone, CopySelectionResult, OpenUrlFn, RightClickPasteFn,
     ScrollToEndIndicatorFn, SearchNavigationButtonStyle, TuiAltScreen, TuiAltScreenOptions,
@@ -104,15 +100,21 @@ use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::keybindings::Keybinding;
 use kiana_tui::layout_node::SharedComponent;
 use kiana_tui::main_screen::{TuiMainScreen, TuiMainScreenRenderState};
-use kiana_tui::terminal::ProcessTerminal;
 use kiana_tui::terminal_colors::{Terminal, TerminalColors};
+use kiana_tui::theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::tui::{
     Component, Container, FocusTarget, Focusable, InputListenerId, OverlayHandle, OverlayOptions,
-    Tui, TuiInputListener, TuiMode, TuiMouseEvent, TuiMouseEventResult, TuiStopOptions,
-    ViewportTui,
+    RenderDecision, Tui, TuiInputListener, TuiMode, TuiMouseEvent, TuiMouseEventResult,
+    TuiStopOptions, ViewportTui,
 };
+use kiana_tui::ui_kit::keybinding_hints::key_display_text;
 use kiana_tui::wheel::WheelScrollLines;
-use kiana_ui_kit::keybinding_hints::key_display_text;
+use tokio::sync::Notify;
+
+mod reference_traits;
+pub(crate) mod terminal_events;
+
+type TuiChildren = Vec<Box<dyn Component>>;
 
 /// `ALT_SCREEN_BOTTOM`：跳到底部提示引用的快捷键（`tui.altScreen.bottom`）。
 ///
@@ -121,7 +123,7 @@ use kiana_ui_kit::keybinding_hints::key_display_text;
 /// 快捷键表里没有该绑定或显示文本为空时，指示条只显示文案、不带快捷键。
 const ALT_SCREEN_BOTTOM: Keybinding = "tui.altScreen.bottom";
 
-// 这组函数包装 [`kiana_theme::THEME`]（全局主题代理），把 `Result` 折叠成 panic：
+// 这组函数包装 [`kiana_tui::theme::THEME`]（全局主题代理），把 `Result` 折叠成 panic：
 // - 主题未初始化：代理返回 `Theme not initialized. Call initTheme() first.`；
 // - token 缺失：`fg`/`bg` 在当前主题的颜色表里找不到 token 时返回
 //   `Unknown theme color: …`。
@@ -129,31 +131,31 @@ const ALT_SCREEN_BOTTOM: Keybinding = "tui.altScreen.bottom";
 // [`create_interactive_tui`] 注入的全屏样式闭包，即这些 panic 只发生在渲染期的样式
 // 计算里——构造渲染器、切换模式等路径不读主题，不会触发。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bg(color: ThemeBg, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn inverse(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .inverse(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn underline(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .underline(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -283,7 +285,7 @@ impl InteractiveRenderer {
 
     /// 在渲染器内部借用期间访问顶层子项（供 `TuiArcAdapter` 覆写
     /// [`kiana_tui::tui::Tui::with_children`]）。
-    pub fn with_children(&mut self, f: &mut dyn FnMut(&mut Vec<Box<dyn Component>>)) {
+    pub fn with_children(&mut self, f: &mut dyn FnMut(&mut TuiChildren)) {
         f(self.as_tui().children())
     }
 
@@ -311,10 +313,7 @@ impl InteractiveRenderer {
 
     /// 宿主循环一步：轮询 stdin、定时器与尺寸，分发排队输入，并在到点时渲染一帧。
     ///
-    /// TS 的 Node 事件循环把这些拆成 `stdin.on("data")`、`setTimeout` 与
-    /// `stdout.on("resize")` 回调；Rust 用一个由 `InteractiveMode::run` 驱动的轮询任务
-    /// 复刻。轮询顺序与 `TuiBase::start` 的注释一致：先喂输入（推进 `pending_input`），
-    /// 再分发（`handleTerminalInput`），最后按 `renderDecision` 渲染。
+    /// 保留给需要立即推进整个终端的调用点，例如启动或模态对话框。
     ///
     /// 具体阶段：
     /// 1. 在同一把终端借用内依次 `poll_input` → `poll_timers` → `poll_resize`；
@@ -326,12 +325,21 @@ impl InteractiveRenderer {
     /// 第 2 步会调用组件回调，回调可能间接借用同一渲染器；调用方必须在不持有其它借用时
     /// 调用本方法。
     pub fn pump_events(&mut self) {
+        self.dispatch_terminal_events(true, true);
+        self.flush_pending_render();
+    }
+
+    fn dispatch_terminal_events(&mut self, input: bool, resize: bool) {
         let terminal = self.terminal();
         {
             let mut terminal = terminal.borrow_mut();
-            terminal.poll_input();
+            if input {
+                terminal.poll_input();
+            }
             terminal.poll_timers(std::time::Instant::now());
-            terminal.poll_resize();
+            if resize {
+                terminal.poll_resize();
+            }
         }
         match self {
             InteractiveRenderer::Regular(renderer) => {
@@ -339,7 +347,22 @@ impl InteractiveRenderer {
             }
             InteractiveRenderer::Fullscreen(renderer) => renderer.pump_pending_input(),
         }
-        self.flush_pending_render();
+    }
+
+    fn next_frame_delay(&mut self) -> Option<Duration> {
+        match match self {
+            InteractiveRenderer::Regular(renderer) => renderer.base_mut().render_decision(),
+            InteractiveRenderer::Fullscreen(renderer) => renderer.render_decision(),
+        } {
+            RenderDecision::Idle => None,
+            RenderDecision::Now => {
+                // An alternate-screen timer can settle while making this decision. Keep its
+                // frame requested for the next dispatch even though the timer was consumed.
+                self.request_render(false);
+                Some(Duration::ZERO)
+            }
+            RenderDecision::Wait(ms) => Some(Duration::from_secs_f64(ms / 1_000.0)),
+        }
     }
 
     /// 宿主渲染决策为 `Now` 时渲染一帧并返回 `true`（`flushPendingRender`）。
@@ -814,7 +837,7 @@ fn copy_selection_to_clipboard(text: &str, done: CopySelectionDone) -> CopySelec
 pub fn create_interactive_tui(options: InteractiveTuiOptions) -> Rc<RefCell<InteractiveRenderer>> {
     let terminal: Box<dyn Terminal> = options
         .terminal
-        .unwrap_or_else(|| Box::new(ProcessTerminal::new()));
+        .unwrap_or_else(crate::interactive_mode::terminal_runtime::fallback_process_terminal);
     let renderer = match options.tui_mode {
         TuiMode::Fullscreen => {
             let style_search_match = |text: &str| {
@@ -889,13 +912,51 @@ pub fn create_interactive_tui(options: InteractiveTuiOptions) -> Rc<RefCell<Inte
 pub struct InteractiveTuiReference {
     renderer: Rc<RefCell<InteractiveRenderer>>,
     terminal: Rc<RefCell<Box<dyn Terminal>>>,
+    wake: Arc<Notify>,
+    native_events: Option<Rc<terminal_events::TerminalEvents>>,
+    theme_deadlines: Rc<RefCell<Vec<tokio::time::Instant>>>,
 }
 
 impl InteractiveTuiReference {
     /// 用共享渲染器构造。
     pub fn new(renderer: Rc<RefCell<InteractiveRenderer>>) -> Self {
         let terminal = renderer.borrow().terminal();
-        InteractiveTuiReference { renderer, terminal }
+        Self {
+            renderer,
+            terminal,
+            wake: Arc::new(Notify::new()),
+            native_events: None,
+            theme_deadlines: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    pub(crate) fn set_native_events(
+        &mut self,
+        events: Option<Rc<terminal_events::TerminalEvents>>,
+    ) {
+        self.native_events = events;
+    }
+
+    pub(crate) fn native_events(&self) -> Option<Rc<terminal_events::TerminalEvents>> {
+        self.native_events.clone()
+    }
+
+    pub(crate) fn render_notification(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    pub(crate) fn schedule_theme_poll(&self, delay: Duration) {
+        self.theme_deadlines
+            .borrow_mut()
+            .push(tokio::time::Instant::now() + delay);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn next_theme_poll(&self) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let mut deadlines = self.theme_deadlines.borrow_mut();
+        deadlines.retain(|deadline| *deadline > now);
+        deadlines.iter().copied().min()
     }
 
     /// 当前渲染器句柄。
@@ -946,7 +1007,7 @@ impl InteractiveTuiReference {
     }
 
     /// 在底层渲染器内部借用期间访问顶层子项。
-    pub fn with_children(&mut self, f: &mut dyn FnMut(&mut Vec<Box<dyn Component>>)) {
+    pub fn with_children(&mut self, f: &mut dyn FnMut(&mut TuiChildren)) {
         self.renderer.borrow_mut().with_children(f);
     }
 
@@ -981,11 +1042,22 @@ impl InteractiveTuiReference {
     /// `start()`。
     pub fn start(&mut self) {
         self.renderer.borrow_mut().start();
+        self.wake.notify_one();
     }
 
     /// 宿主循环一步（见 [`InteractiveRenderer::pump_events`]）。
     pub fn pump_events(&mut self) {
         self.renderer.borrow_mut().pump_events();
+    }
+
+    pub(crate) fn dispatch_terminal_events(&mut self, input: bool, resize: bool) {
+        self.renderer
+            .borrow_mut()
+            .dispatch_terminal_events(input, resize);
+    }
+
+    pub(crate) fn next_frame_delay(&self) -> Option<Duration> {
+        self.renderer.borrow_mut().next_frame_delay()
     }
 
     /// 宿主渲染决策为 `Now` 时渲染一帧（见 [`InteractiveRenderer::flush_pending_render`]）。
@@ -1039,6 +1111,7 @@ impl InteractiveTuiReference {
     pub fn request_render(&mut self, force: bool) {
         if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
             renderer.request_render(force);
+            self.wake.notify_one();
         }
     }
 
@@ -1198,208 +1271,11 @@ impl InteractiveTuiReference {
     /// 取出 `requestRender` 的稳定句柄（TS `const requestRender = tui.requestRender`）。
     pub fn capture_request_render(&self) -> Rc<dyn Fn(bool)> {
         let renderer = Rc::clone(&self.renderer);
-        Rc::new(move |force| renderer.borrow_mut().request_render(force))
-    }
-}
-
-impl Component for InteractiveTuiReference {
-    /// 转发到当前渲染器（[`InteractiveRenderer::render`]）。
-    fn render(&mut self, width: usize) -> Vec<String> {
-        self.renderer.borrow_mut().render(width)
-    }
-
-    /// 转发到当前渲染器的 `handleInput`。
-    ///
-    /// 与 [`InteractiveRenderer::handle_terminal_input`] 不同，这条路径不经过全屏渲染器的
-    /// 视口输入处理（搜索、选择等）；处理终端字节应走后者。
-    fn handle_input(&mut self, data: &str) {
-        self.renderer.borrow_mut().handle_input(data);
-    }
-
-    /// 转发到当前渲染器的 `handleMouse`。
-    fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {
-        self.renderer.borrow_mut().handle_mouse(event)
-    }
-
-    /// 按当前变体转发到底层渲染器。
-    fn wants_key_release(&self) -> bool {
-        match &*self.renderer.borrow() {
-            InteractiveRenderer::Regular(renderer) => renderer.wants_key_release(),
-            InteractiveRenderer::Fullscreen(renderer) => renderer.wants_key_release(),
-        }
-    }
-
-    /// 按当前变体转发到底层渲染器。
-    fn handles_input(&self) -> bool {
-        match &*self.renderer.borrow() {
-            InteractiveRenderer::Regular(renderer) => renderer.handles_input(),
-            InteractiveRenderer::Fullscreen(renderer) => renderer.handles_input(),
-        }
-    }
-
-    /// 转发到当前渲染器的 `invalidate`。
-    fn invalidate(&mut self) {
-        self.renderer.borrow_mut().invalidate();
-    }
-
-    /// 返回代理自身（不是底层渲染器）；[`focus_component_address`] 依赖该向下转型。
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
-    }
-
-    /// 返回代理自身（可变）；[`focus_component_address`] 依赖该向下转型。
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
-    }
-
-    /// 代理本身不参与聚焦（返回 `None`）；焦点始终由底层渲染器维护。
-    fn as_focusable(&mut self) -> Option<&mut dyn Focusable> {
-        None
-    }
-}
-
-impl Tui for InteractiveTuiReference {
-    /// 当前渲染器的模式（[`InteractiveRenderer::mode`]）。
-    fn mode(&self) -> TuiMode {
-        self.renderer.borrow().mode()
-    }
-
-    /// 不可用：代理无法穿过 `Rc<RefCell<…>>` 借出底层子项列表。请用
-    /// [`InteractiveTuiReference::take_children`]（TS 侧唯一使用点是 `[...children]`）。
-    fn children(&mut self) -> &mut Vec<Box<dyn Component>> {
-        panic!("InteractiveTuiReference::children is unavailable; use take_children() instead")
-    }
-
-    /// 转发到 [`InteractiveTuiReference::children_len`]，避免代理路径调用会 panic 的
-    /// [`Tui::children`]。
-    fn children_len(&mut self) -> usize {
-        InteractiveTuiReference::children_len(self)
-    }
-
-    /// 转发到底层渲染器的借用窗口，供扩展 UI 遍历/删除子项。
-    fn with_children(&mut self, f: &mut dyn FnMut(&mut Vec<Box<dyn Component>>)) {
-        InteractiveTuiReference::with_children(self, f)
-    }
-
-    /// 转发到当前渲染器（[`InteractiveRenderer::add_child`]）。
-    fn add_child(&mut self, child: Box<dyn Component>) {
-        self.renderer.borrow_mut().add_child(child);
-    }
-
-    /// 转发到当前渲染器的 `removeChild`。
-    fn remove_child(&mut self, child: &dyn Component) {
-        self.renderer.borrow_mut().remove_child(child);
-    }
-
-    /// 转发到当前渲染器的 `removeChildAt`。
-    fn remove_child_at(&mut self, index: usize) -> Option<Box<dyn Component>> {
-        self.renderer.borrow_mut().remove_child_at(index)
-    }
-
-    /// 转发到当前渲染器的 `clear`；主屏可能因持焦子项而提前停止（见
-    /// [`InteractiveRenderer::clear`]）。
-    fn clear_children(&mut self) {
-        self.renderer.borrow_mut().clear();
-    }
-
-    /// 当前焦点目标（[`InteractiveRenderer::focus`]）。
-    fn focus(&self) -> Option<FocusTarget> {
-        self.renderer.borrow().focus()
-    }
-
-    /// 设置当前渲染器的焦点（[`InteractiveRenderer::set_focus`]）。
-    fn set_focus(&mut self, target: Option<FocusTarget>) {
-        self.renderer.borrow_mut().set_focus(target);
-    }
-
-    /// 转发到当前渲染器的 `showOverlay`；返回的句柄由底层实现持有生命周期。
-    fn show_overlay(
-        &mut self,
-        component: Box<dyn Component>,
-        options: OverlayOptions,
-    ) -> Box<dyn OverlayHandle> {
-        self.renderer.borrow_mut().show_overlay(component, options)
-    }
-
-    /// 转发到当前渲染器的 `hideOverlay`。
-    fn hide_overlay(&mut self) {
-        self.renderer.borrow_mut().hide_overlay();
-    }
-
-    /// 当前渲染器是否有可见 overlay（[`InteractiveRenderer::has_overlay`]）。
-    fn has_overlay(&self) -> bool {
-        self.renderer.borrow().has_overlay()
-    }
-
-    /// 转发到当前渲染器的 `start`。
-    fn start(&mut self) {
-        self.renderer.borrow_mut().start();
-    }
-
-    /// 转发到当前渲染器的 `stop`；`options` 原样传给底层实现。
-    fn stop(&mut self, options: TuiStopOptions) {
-        self.renderer.borrow_mut().stop(options);
-    }
-
-    /// 转发到当前渲染器的 `renderNow`。
-    fn render_now(&mut self, force: bool) {
-        self.renderer.borrow_mut().render_now(force);
-    }
-
-    /// 转发到当前渲染器的 `requestRender`。
-    ///
-    /// 注意本 trait 实现使用 `borrow_mut()`；同名的固有方法
-    /// [`InteractiveTuiReference::request_render`] 为可重入场景改用 `try_borrow_mut()`。
-    /// 通过 `dyn Tui` 调用时，若渲染器已被借用会 panic。
-    fn request_render(&mut self, force: bool) {
-        self.renderer.borrow_mut().request_render(force);
-    }
-
-    fn render_requested_handle(&self) -> Option<Rc<Cell<bool>>> {
-        Some(InteractiveTuiReference::render_requested_handle(self))
-    }
-
-    /// 转发到当前渲染器的 `addInputListener`。
-    fn add_input_listener(&mut self, listener: TuiInputListener) -> InputListenerId {
-        self.renderer.borrow_mut().add_input_listener(listener)
-    }
-
-    /// 转发到当前渲染器的 `removeInputListener`；未知 id 为 no-op（由底层实现决定）。
-    fn remove_input_listener(&mut self, id: InputListenerId) {
-        self.renderer.borrow_mut().remove_input_listener(id);
-    }
-
-    /// 查询终端颜色：内部 future 在整个查询期间持有渲染器的可变借用。
-    ///
-    /// 因此 `timeout_ms` 到期前不能有其它借用者；本 crate 在单线程 `LocalSet` 上运行，
-    /// 查询期间没有并发借用（与 `TuiBase` 的 pending 查询模型一致）。
-    // 内部 future 借用 `&mut self`（查询期间需要持续访问渲染器）。单线程 + LocalSet 下
-    // 没有并发借用者；与 TuiBase 的 pending 查询一致。
-    #[allow(
-        clippy::await_holding_refcell_ref,
-        reason = "the inner query future borrows the renderer for its whole lifetime; no concurrent borrower exists on the LocalSet thread"
-    )]
-    fn query_terminal_colors(
-        &mut self,
-        timeout_ms: u64,
-    ) -> Pin<Box<dyn std::future::Future<Output = TerminalColors> + '_>> {
-        let renderer = Rc::clone(&self.renderer);
-        Box::pin(async move {
-            let mut renderer = renderer.borrow_mut();
-            match &mut *renderer {
-                InteractiveRenderer::Regular(renderer) => {
-                    renderer.query_terminal_colors(timeout_ms).await
-                }
-                InteractiveRenderer::Fullscreen(renderer) => {
-                    renderer.query_terminal_colors(timeout_ms).await
-                }
-            }
+        let wake = self.render_notification();
+        Rc::new(move |force| {
+            renderer.borrow_mut().request_render(force);
+            wake.notify_one();
         })
-    }
-
-    /// 只有全屏渲染器返回 `true`（[`InteractiveRenderer::is_viewport_tui`]）。
-    fn is_viewport_tui(&self) -> bool {
-        self.renderer.borrow().is_viewport_tui()
     }
 }
 
@@ -1683,17 +1559,17 @@ impl EditorSlot {
 // BorderedLoader 共享代理
 // ---------------------------------------------------------------------------
 
-/// 当前主题（[`BorderedLoader`](kiana_ui_kit::bordered_loader::BorderedLoader) 需要 `Arc<Theme>`）。
+/// 当前主题（[`BorderedLoader`](kiana_tui::ui_kit::bordered_loader::BorderedLoader) 需要 `Arc<Theme>`）。
 ///
 /// 优先全局当前主题；未初始化时退回内置 `"dark"`，两者都取不到才 panic。因此加载器
 ///（例如 `bug_report` / `session_share` 的进度框）可以在主题初始化之前的路径上构造。
 ///
-/// 具体来源依次是：当前主题（[`kiana_theme::current_theme`]）→ 内置 `"dark"` 主题
-/// （[`kiana_theme::get_theme_by_name`]）；Rust 在两者都取不到时才 panic。与 TS 不同，
+/// 具体来源依次是：当前主题（[`kiana_tui::theme::current_theme`]）→ 内置 `"dark"` 主题
+/// （[`kiana_tui::theme::get_theme_by_name`]）；Rust 在两者都取不到时才 panic。与 TS 不同，
 /// 主题未初始化时这里退回内置 dark 主题而不抛错。
-pub fn loader_theme() -> std::sync::Arc<kiana_theme::Theme> {
-    kiana_theme::current_theme()
-        .or_else(|| kiana_theme::get_theme_by_name("dark"))
+pub fn loader_theme() -> std::sync::Arc<kiana_tui::theme::Theme> {
+    kiana_tui::theme::current_theme()
+        .or_else(|| kiana_tui::theme::get_theme_by_name("dark"))
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
@@ -1707,10 +1583,10 @@ pub fn loader_theme() -> std::sync::Arc<kiana_theme::Theme> {
 pub fn create_bordered_loader(
     ui: &Rc<RefCell<dyn Tui>>,
     message: &str,
-) -> Rc<RefCell<kiana_ui_kit::bordered_loader::BorderedLoader>> {
+) -> Rc<RefCell<kiana_tui::ui_kit::bordered_loader::BorderedLoader>> {
     let request_render = request_render_callback(ui);
     Rc::new(RefCell::new(
-        kiana_ui_kit::bordered_loader::BorderedLoader::new(
+        kiana_tui::ui_kit::bordered_loader::BorderedLoader::new(
             Some(request_render),
             loader_theme(),
             message,
@@ -1719,24 +1595,24 @@ pub fn create_bordered_loader(
     ))
 }
 
-/// 共享 [`BorderedLoader`](kiana_ui_kit::bordered_loader::BorderedLoader) 的组件代理。
+/// 共享 [`BorderedLoader`](kiana_tui::ui_kit::bordered_loader::BorderedLoader) 的组件代理。
 ///
-/// 与 `kiana_ui_kit` 内部私有的同名类型不是一回事：那个代理只把加载器挂进
+/// 与 `kiana_tui::ui_kit` 内部私有的同名类型不是一回事：那个代理只把加载器挂进
 /// `BorderedLoader` 自己的容器，本类型用于把**整个** `BorderedLoader` 共享给调用方。
 ///
 /// 这里只覆写渲染、输入、失效、`dispose` 与 `as_any`/`as_any_mut`（返回代理自身，
 /// 而非 [`Component`] 默认的 `None`）；其余方法沿用 [`Component`] 默认实现
 ///（例如 `handle_mouse` 返回 `None`、`handles_input` 默认为 `true`）。
-pub struct SharedLoader(Rc<RefCell<kiana_ui_kit::bordered_loader::BorderedLoader>>);
+pub struct SharedLoader(Rc<RefCell<kiana_tui::ui_kit::bordered_loader::BorderedLoader>>);
 
 impl SharedLoader {
     /// 包装共享加载器（不复制，与调用方共享同一个 `Rc`）。
-    pub fn new(loader: Rc<RefCell<kiana_ui_kit::bordered_loader::BorderedLoader>>) -> Self {
+    pub fn new(loader: Rc<RefCell<kiana_tui::ui_kit::bordered_loader::BorderedLoader>>) -> Self {
         SharedLoader(loader)
     }
 
     /// 底层共享句柄。
-    pub fn loader(&self) -> &Rc<RefCell<kiana_ui_kit::bordered_loader::BorderedLoader>> {
+    pub fn loader(&self) -> &Rc<RefCell<kiana_tui::ui_kit::bordered_loader::BorderedLoader>> {
         &self.0
     }
 }
@@ -1777,7 +1653,7 @@ impl Component for SharedLoader {
 /// `requestRender()`。
 pub fn restore_editor_with_loader(
     slot: &EditorSlot,
-    loader: &Rc<RefCell<kiana_ui_kit::bordered_loader::BorderedLoader>>,
+    loader: &Rc<RefCell<kiana_tui::ui_kit::bordered_loader::BorderedLoader>>,
 ) {
     loader.borrow_mut().dispose();
     slot.restore();

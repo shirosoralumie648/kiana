@@ -7,12 +7,12 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     ExtensionEvent, ExtensionEventKind, ExtensionEventResult, SessionBeforeCompactResult,
     SessionCompactEvent, SessionEvent,
 };
 use kiana_ext_api::types::ExtensionApi;
+use kiana_session_core::compaction::CompactionResult;
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::json;
 

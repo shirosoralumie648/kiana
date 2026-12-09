@@ -5,64 +5,15 @@
 //! `matchesAnyExactPattern` / `getOverridePatterns` / `isEnabledByOverrides` / `applyPatterns` /
 //! `applyAutoloadDisabledPatterns` / `resourcePrecedenceRank`。
 //!
-//! ## MiniMatch
-//!
-//! TS 用 `minimatch@10`（默认选项：`dot:false`、`nocase:false`、`nocomment:false`、
-//! `nonegate:false`）。`globset` 缺少前导 `!` 否定、`#` 注释与 dot 规则，
-//! 因此这里实现一个私有子集：`*`、`?`、`**`（整段）、`{a,b}`、`{a..c}`、`[abc]`、`[!abc]`、
-//! 反斜杠转义、前导 `!` 否定、`#` 注释。匹配按 UTF-16 code unit 进行（与 JS 正则的
-//! 无 `u` 模式一致）。
-//!
-//! ## 为什么需要这个模块
-//!
-//! 解析包时，`resolve` 要把 settings 与 `package.json` 里的过滤模式应用到磁盘上收集到的
-//! 文件列表，决定每个资源启用还是禁用；自动发现的资源还要判断是否被 overrides 排除。
-//! TS 版直接复用 Node 的 `minimatch` 与 `fs.globSync`，Rust 依赖里没有语义等价物
-//! （`globset` 缺前导 `!`、`#` 注释与 dot 规则），所以这里自带两个兼容实现：
-//! 纯内存的 `MiniMatch` 与遍历文件系统的 `expand_package_glob`。任何与 Node 不一致的
-//! 细节都会让同一份配置在 TS 与 Rust 版本下启用不同的扩展 / 技能 / prompt。
-//!
-//! ## 调用关系与边界
-//!
-//! 本文件只被同 crate 的 `super::resolve` 使用：`split_patterns` 与 `apply_patterns`
-//! 处理 settings / manifest 条目，`is_enabled_by_overrides` 处理自动发现资源，
-//! `expand_package_glob` 展开 manifest 里的 glob 条目，`resource_precedence_rank` 则是
-//! `map_to_resolved` 的稳定排序键。本文件不读 settings、不安装包；只有
-//! `expand_package_glob` 会遍历文件系统。
-//!
-//! ## 两条处理链
-//!
-//! 1. 过滤链（纯字符串）：`split_patterns` 按 `is_pattern` 把条目分成普通路径与模式；
-//!    `apply_patterns` 按 includes → excludes → force-includes（精确）→ force-excludes
-//!    （精确）四步产出启用集合；`is_enabled_by_overrides` 默认启用，`!` 关闭，
-//!    `+` 重新打开，`-` 最后关闭。
-//! 2. glob 链（文件系统）：`expand_package_glob` 先把 `\` 归一为 `/`、做花括号展开；
-//!    每个展开结果再按 `/` 切段、词法归一 `.` / `..`，然后递归遍历目录；命中路径拼到
-//!    `root` 下、过滤含 `.` 开头段的相对路径、按 UTF-16 码元序排序并去重。
-//!
-//! ## 重要约束
-//!
-//! - 匹配单位是 UTF-16 code unit（对应 JS 正则的无 `u` 模式），不是 Unicode 标量：
-//!   BMP 之外的字符占两个单位，`?` 只吃一个单位。
-//! - dot 规则：默认选项下 `*`、`?`、`[...]`、`**` 都不匹配 `.` 开头的段；只有模式显式
-//!   以字面量 `.` 开头（包括被折叠成字面量的 `[.]`）才允许。
-//! - 文件系统错误一律静默：读目录失败视为空目录、`metadata` 失败视为不存在，因此
-//!   `expand_package_glob` 目前不会返回 `Err`；调用方用 `if let Ok(...)` 接收。
-//! - `**` 遍历不进入符号链接目录；只有模式里显式的字面量段命中链接目录时，才会用跟随
-//!   链接的 `metadata` 继续下探。
-//! - 测试用 `tests/fixtures/package/minimatch_golden.json`（参考实现生成的用例表）与
-//!   若干临时目录用例锁定上述行为；改动匹配语义必须同步核对它们。
-//!
-//! ## 阅读顺序
-//!
-//! 先读过滤链（`is_pattern` → `split_patterns` → `matches_any_pattern` /
-//! `apply_patterns` / `is_enabled_by_overrides`），再读 glob 链
-//! （`expand_package_glob` → `parse_glob_pattern` → `glob_walk`），最后读 `MiniMatch`
-//! 的原子解析与匹配、以及 brace 展开。`resource_precedence_rank` 是独立的排序键，可最后看。
+//! 模式匹配复现 minimatch 的 UTF-16、点文件和覆盖规则。Manifest glob 沿用
+//! Node 的匹配顺序，允许显式命名包内符号链接，并在读目录前检查包根与扫描深度。
+
+use std::path::Path;
 
 use indexmap::{IndexMap, IndexSet};
 
-use super::PackageManagerError;
+use crate::directory_scan::DirectoryScan;
+
 use super::paths::{
     basename, dirname, join, js_string_cmp, read_dir_sorted, relative, resolve_join, sep,
     to_posix_path,
@@ -149,32 +100,32 @@ pub(crate) fn get_override_patterns(entries: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `expandPackageGlob(pattern, root)`：Node `fs.globSync` 的等价物（`dot:false`）。
-///
-/// 结果按 JS 字符串序（UTF-16 code unit）升序，并去重；相对路径里的 `.` 开头段被过滤
-/// （`..` 允许，虽然 glob 不会产生它）。
-///
-/// 返回值中的每个元素都是 `resolve_join([root, 相对命中])` 后的路径；绝对 pattern
-/// 命中时该路径本身就是绝对路径。调用方 `resolve.rs` 只做 `if let Ok(...)` 接收，
-/// 因为按上述语义当前实现不会返回 `Err`。
-///
-/// 语义按 Node 的 `internal/fs/glob` 实现：
-/// - 每段用 minimatch 默认选项匹配（`**` 只在整段时才是递归通配）；
-/// - 花括号在整条 pattern 上先展开（单个分支的 `{x}` 保持字面量）；
-/// - `**` 不跟随符号链接目录，但**显式字面量**命名到的符号链接目录会继续遍历；
-/// - 非法 pattern（如 `[`）返回空列表而不是错误。
-pub(crate) fn expand_package_glob(
+/// Expand manifest globs without listing directories outside the canonical package root.
+pub(crate) fn expand_confined_package_glob(
     pattern: &str,
     root: &str,
-) -> Result<Vec<String>, PackageManagerError> {
-    // Node 的 fs.glob 用 `windowsPathsNoEscape: true` 的 minimatch：先把 `\` 换成 `/`，
-    // 再展开花括号。
+    boundary: &Path,
+) -> Vec<String> {
+    expand_glob(pattern, root, Some(boundary))
+}
+
+fn expand_glob(pattern: &str, root: &str, boundary: Option<&Path>) -> Vec<String> {
     let pattern = pattern.replace('\\', "/");
     let mut patterns = Vec::new();
     expand_braces(&pattern, &mut patterns);
-    let mut matches: Vec<String> = Vec::new();
+    let mut matches = Vec::new();
+    let mut scan = boundary.map(|root| DirectoryScan::new(Some(root)));
     for expanded in &patterns {
-        glob_walk_pattern(expanded, root, &mut matches);
+        let pattern = match boundary {
+            Some(boundary) => {
+                let Some(relative_pattern) = package_relative_glob(expanded, root, boundary) else {
+                    continue;
+                };
+                relative_pattern
+            }
+            None => expanded.as_str(),
+        };
+        glob_walk_pattern(pattern, root, &mut matches, &mut scan);
     }
     let mut result: Vec<String> = matches
         .into_iter()
@@ -189,7 +140,24 @@ pub(crate) fn expand_package_glob(
         .collect();
     result.sort_by(|a, b| js_string_cmp(a, b));
     result.dedup();
-    Ok(result)
+    if let Some(mut scan) = scan {
+        result.retain(|path| scan.canonical_path(Path::new(path)).is_some());
+        scan.report_package_diagnostics();
+    }
+    result
+}
+
+// For absolute patterns, begin inside the package instead of walking from the filesystem root.
+fn package_relative_glob<'a>(pattern: &'a str, root: &str, boundary: &Path) -> Option<&'a str> {
+    if !pattern.starts_with('/') && !Path::new(pattern).is_absolute() {
+        return Some(pattern);
+    }
+    [root, boundary.to_str()?].into_iter().find_map(|prefix| {
+        let prefix = prefix.replace('\\', "/");
+        pattern
+            .strip_prefix(prefix.trim_end_matches('/'))?
+            .strip_prefix('/')
+    })
 }
 
 /// 展开后 pattern 的一段。
@@ -333,9 +301,19 @@ fn class_end(chars: &[char], open: usize) -> Option<usize> {
 }
 
 /// 在 `root` 下执行一次 glob，把 Node 风格的相对结果（`.` 起始）追加到 `out`。
-fn glob_walk_pattern(pattern: &str, root: &str, out: &mut Vec<String>) {
+fn glob_walk_pattern(
+    pattern: &str,
+    root: &str,
+    out: &mut Vec<String>,
+    scan: &mut Option<DirectoryScan<'_>>,
+) {
     let parsed = parse_glob_pattern(pattern);
     if parsed.segments.is_empty() {
+        return;
+    }
+    if let Some(scan) = scan
+        && !scan.within_depth(Path::new(root), parsed.segments.len().saturating_sub(1))
+    {
         return;
     }
     let (start_path, start_rel) = if parsed.absolute {
@@ -343,86 +321,38 @@ fn glob_walk_pattern(pattern: &str, root: &str, out: &mut Vec<String>) {
     } else {
         (root.to_string(), String::from("."))
     };
-    glob_walk(&start_path, &start_rel, &parsed.segments, 0, &parsed, out);
+    glob_walk(&start_path, &start_rel, 0, &parsed, out, scan, 0);
 }
 
-/// `glob_walk_pattern` 的递归主体：当前目录 `dir`、其相对起点 `rel`、
-/// 待匹配段 `segments[index..]`。
-///
-/// 按段类型分派：
-/// - `DirectoryOnly`（末尾 `/`）：仅当 `dir` 本身是目录时把 `rel` 记入 `out`；
-/// - `Globstar`：末段时记录 `rel` 及其下所有非 `.` 开头后代（递归只进入真实目录）；
-///   非末段时先尝试“零个目录”，再对每个真实目录递归；`.` 开头的目录只有在下一段
-///   能匹配它时才下探；
-/// - `Literal`：用跟随符号链接的 `metadata` 检查存在性，命中末段则记录，否则下探；
-/// - `Magic`：读目录逐个用 `match_glob_segment` 匹配，末段直接记录，否则仅对真实
-///   目录递归。
-///
-/// 任何文件系统失败（读目录、`metadata`）都被当作“没有条目/不存在”静默跳过，
-/// 所以本函数没有 `Result`，上层 [`expand_package_glob`] 也不会因 IO 错误失败。
+/// 按模式段展开匹配项。显式字面量才允许下探符号链接目录。
 fn glob_walk(
     dir: &str,
     rel: &str,
-    segments: &[GlobSegment],
     index: usize,
     parsed: &GlobPattern,
     out: &mut Vec<String>,
+    scan: &mut Option<DirectoryScan<'_>>,
+    depth: usize,
 ) {
+    if let Some(scan) = scan {
+        let dir = Path::new(dir);
+        if !scan.within_depth(dir, depth) || scan.canonical_path(dir).is_none() {
+            return;
+        }
+    }
+    let segments = &parsed.segments;
     let Some(segment) = segments.get(index) else {
         return;
     };
     let last = index + 1 == segments.len();
     match segment {
         GlobSegment::DirectoryOnly => {
-            // Node 的 `last === ""` 分支：p 为空时只有目录本身可以命中。
             if path_is_dir(dir) {
                 out.push(rel.to_string());
             }
         }
         GlobSegment::Globstar => {
-            if last {
-                // 尾部 `**` 包含起始目录本身（Node：path !== "." 或 pattern 以 "." 开头，
-                // 或 pattern 就是 "**"）。
-                if rel != "." || parsed.starts_with_dot || index == 0 {
-                    out.push(rel.to_string());
-                }
-                let Some(entries) = read_dir_sorted(dir) else {
-                    return;
-                };
-                for entry in entries {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    let child_rel = join(&[rel, &name]);
-                    let is_dir = entry_is_real_dir(&entry);
-                    out.push(child_rel.clone());
-                    if is_dir {
-                        let child_path = join(&[dir, &name]);
-                        glob_walk(&child_path, &child_rel, segments, index, parsed, out);
-                    }
-                }
-            } else {
-                // 零个目录。
-                glob_walk(dir, rel, segments, index + 1, parsed, out);
-                // 一个或多个目录：`**` 只下探真实目录（不跟随符号链接）；
-                // 但能匹配下一段的点开头目录仍可继续（Node 的 matchesDot 分支）。
-                let Some(entries) = read_dir_sorted(dir) else {
-                    return;
-                };
-                for entry in entries {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if !entry_is_real_dir(&entry) {
-                        continue;
-                    }
-                    if name.starts_with('.') && !segment_matches_at(segments, index + 1, &name) {
-                        continue;
-                    }
-                    let child_rel = join(&[rel, &name]);
-                    let child_path = join(&[dir, &name]);
-                    glob_walk(&child_path, &child_rel, segments, index, parsed, out);
-                }
-            }
+            glob_walk_star(dir, rel, index, parsed, out, scan, depth);
         }
         GlobSegment::Literal(value) => {
             let child_rel = if value.is_empty() {
@@ -435,8 +365,11 @@ fn glob_walk(
             } else {
                 join(&[dir, value])
             };
-            // 字面量用 stat（跟随符号链接）：显式命名的链接目录可以继续遍历。
-            if !path_exists(&child_path) {
+            let exists = match scan {
+                Some(scan) => scan.canonical_path(Path::new(&child_path)).is_some(),
+                None => path_exists(&child_path),
+            };
+            if !exists {
                 return;
             }
             if last {
@@ -444,7 +377,15 @@ fn glob_walk(
                     out.push(child_rel);
                 }
             } else {
-                glob_walk(&child_path, &child_rel, segments, index + 1, parsed, out);
+                glob_walk(
+                    &child_path,
+                    &child_rel,
+                    index + 1,
+                    parsed,
+                    out,
+                    scan,
+                    depth + 1,
+                );
             }
         }
         GlobSegment::Magic(pattern) => {
@@ -464,9 +405,50 @@ fn glob_walk(
                     out.push(child_rel);
                 } else if entry_is_real_dir(&entry) {
                     let child_path = join(&[dir, &name]);
-                    glob_walk(&child_path, &child_rel, segments, index + 1, parsed, out);
+                    glob_walk(
+                        &child_path,
+                        &child_rel,
+                        index + 1,
+                        parsed,
+                        out,
+                        scan,
+                        depth + 1,
+                    );
                 }
             }
+        }
+    }
+}
+
+fn glob_walk_star(
+    dir: &str,
+    rel: &str,
+    index: usize,
+    parsed: &GlobPattern,
+    out: &mut Vec<String>,
+    scan: &mut Option<DirectoryScan<'_>>,
+    depth: usize,
+) {
+    let last = index + 1 == parsed.segments.len();
+    if !last {
+        glob_walk(dir, rel, index + 1, parsed, out, scan, depth);
+    } else if rel != "." || parsed.starts_with_dot || index == 0 {
+        out.push(rel.to_string());
+    }
+
+    for entry in read_dir_sorted(dir).into_iter().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            && (last || !segment_matches_at(&parsed.segments, index + 1, &name))
+        {
+            continue;
+        }
+        let child_rel = join(&[rel, &name]);
+        if entry_is_real_dir(&entry) {
+            let child_path = join(&[dir, &name]);
+            glob_walk(&child_path, &child_rel, index, parsed, out, scan, depth + 1);
+        } else if last {
+            out.push(child_rel);
         }
     }
 }
@@ -2043,6 +2025,11 @@ pub(crate) fn minimatch(path: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package::PackageManagerError;
+
+    fn expand_package_glob(pattern: &str, root: &str) -> Result<Vec<String>, PackageManagerError> {
+        Ok(expand_glob(pattern, root, None))
+    }
 
     #[test]
     fn minimatch_matches_the_generated_reference_fixture() {
@@ -2244,13 +2231,11 @@ mod tests {
 
     #[test]
     fn minimatch_brace_expansion_only_expands_comma_or_range_groups() {
-        // minimatch：`*.{json}` 不展开（单分支花括号保持字面量）。
         assert!(!mm("dark.json", "*.{json}"));
         assert!(mm("dark.json", "*.json"));
         assert!(mm("x.ts", "*.{ts,js}"));
         assert!(mm("x.js", "*.{ts,js}"));
         assert!(!mm("x.js", "*.{ts}"));
-        // 单分支保留，但同级/嵌套的可展开组仍会展开。
         assert!(mm("{a}x.ts", "{a}{x,y}.ts"));
         assert!(mm("{a}y.ts", "{a}{x,y}.ts"));
         assert!(!mm("ab", "{a{b,c}}"));
@@ -2263,7 +2248,6 @@ mod tests {
 
     #[test]
     fn minimatch_dot_rule_allows_single_dot_character_class() {
-        // minimatch 把 `[.]` 折叠成字面量 `.`，但其它以 `[` 开头的类仍然禁止点开头。
         assert!(mm(".hidden.json", "[.]hidden.json"));
         assert!(mm(".hidden.json", "[.]*"));
         assert!(!mm(".hidden.json", "[._]*"));
@@ -2276,7 +2260,6 @@ mod tests {
 
     #[test]
     fn minimatch_matches_minimatch_10_edge_cases() {
-        // (a) 转义的前导点可以匹配 dotfile。
         assert!(mm(".a.ts", "\\.a.ts"));
         assert!(mm(".a", "\\.*"));
         // (b) minimatch 对 pattern 侧做 /+ 折叠与 levelOne `..` 归一；path 侧只折叠 /+。
@@ -2312,7 +2295,6 @@ mod tests {
             vec!["01.ts", "02.ts", "03.ts"]
         );
         assert_eq!(glob_relative(root, "{001..3}.ts"), Vec::<String>::new());
-        // Node fs.glob 的 `windowsPathsNoEscape: true`：反斜杠先变成 `/`。
         std::fs::create_dir_all(root.join("a")).expect("mkdir");
         write_file(&root.join("a/x.ts"), "");
         assert_eq!(glob_relative(root, "a\\?.ts"), vec!["a/x.ts"]);
@@ -2341,7 +2323,6 @@ mod tests {
         write_file(&root.join("extensions/keep.tmp"), "");
         write_file(&root.join("extensions/sub/c.ts"), "");
 
-        // Node `fs.globSync("extensions/**")` 返回目录本身与全部后代（含顶层文件）。
         assert_eq!(
             glob_relative(root, "extensions/**"),
             vec![

@@ -3,8 +3,8 @@
 //! TS 源：`packages/coding-agent/test/keybindings.test.ts`（5 个 `it(...)`）。
 //! 每个测试的 `TS:` 注释保留原测试标题逐字。
 //!
-//! 另外用 TS 参考实现生成的四份 golden fixture（`tests/fixtures/keybindings_defaults_*.json`）
-//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的原有 92 项默认表
+//! 另外用四份 golden fixture（`tests/fixtures/keybindings_defaults_*.json`）
+//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的 94 项默认表
 //! （`KEYBINDINGS` 是模块级常量，TS 测试只能覆盖当前平台；这里把全部分支都钉住）。
 
 use std::fs;
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use kiana_config::keybindings::{
     KeyIdList, KeybindingDefinition, KeybindingDefinitions, KeybindingEnv, KeybindingsManager,
-    app_keybindings, keybindings, keybindings_for, use_windows_keybindings,
+    app_keybindings, cockpit_keybindings, keybindings, keybindings_for, use_windows_keybindings,
     work_keybinding_slash_equivalents,
 };
 use serde_json::Value;
@@ -66,7 +66,7 @@ fn expected_table(variant: &str) -> KeybindingDefinitions {
 fn assert_tables_equal(actual: &KeybindingDefinitions, expected: &KeybindingDefinitions) {
     let actual_ids: Vec<&String> = actual
         .keys()
-        .filter(|id| !id.starts_with("app.work."))
+        .filter(|id| !id.starts_with("app.work.") && !id.starts_with("app.cockpit."))
         .collect();
     let expected_ids: Vec<&String> = expected.keys().collect();
     assert_eq!(actual_ids, expected_ids);
@@ -240,17 +240,17 @@ fn current_platform_table_matches_its_golden_variant() {
 
 #[test]
 fn keybindings_is_tui_defaults_then_overrides_then_app_keybindings() {
-    let tui = kiana_tui::keybindings::tui_keybindings();
+    let tui = kiana_core::keybindings::tui_keybindings();
     let actual: Vec<&String> = keybindings().keys().collect();
     let tui_ids: Vec<&String> = tui.keys().collect();
     let app_ids: Vec<&String> = app_keybindings().keys().collect();
 
     assert_eq!(&actual[..tui.len()], tui_ids.as_slice());
     assert_eq!(&actual[tui.len()..], app_ids.as_slice());
-    assert_eq!(tui.len(), 47);
+    assert_eq!(tui.len(), 49);
     assert_eq!(
         app_ids.len(),
-        45 + work_keybinding_slash_equivalents().len()
+        45 + work_keybinding_slash_equivalents().len() + cockpit_keybindings().len()
     );
     assert_eq!(actual.len(), tui.len() + app_ids.len());
 }
@@ -263,7 +263,7 @@ fn overridden_tui_definitions_keep_their_descriptions() {
         "tui.altScreen.nextPrompt",
         "tui.altScreen.search",
     ] {
-        let tui = kiana_tui::keybindings::tui_keybindings();
+        let tui = kiana_core::keybindings::tui_keybindings();
         assert_eq!(
             definition(id).description,
             tui.get(id).expect("tui id").description,
@@ -280,7 +280,11 @@ fn app_keybindings_keep_existing_actions_before_work_actions() {
         app.get_index(44).map(|(id, _)| id.as_str()),
         Some("app.tree.filter.cycleBackward")
     );
-    assert!(app.keys().skip(45).all(|id| id.starts_with("app.work.")));
+    assert!(
+        app.keys()
+            .skip(45)
+            .all(|id| id.starts_with("app.work.") || id.starts_with("app.cockpit."))
+    );
 }
 
 #[test]

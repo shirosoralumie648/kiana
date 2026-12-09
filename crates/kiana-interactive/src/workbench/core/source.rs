@@ -19,6 +19,7 @@ pub enum SourceUpdate {
 
 pub type Subscription = LocalBoxStream<'static, Result<SourceUpdate, ProtocolError>>;
 
+#[allow(clippy::double_must_use, reason = "Added by async_trait")]
 #[async_trait(?Send)]
 pub trait ForegroundSource {
     async fn snapshot(&self) -> Result<ForegroundSnapshot, ProtocolError>;

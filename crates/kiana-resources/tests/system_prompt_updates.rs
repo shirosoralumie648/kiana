@@ -4,7 +4,8 @@
 use indexmap::IndexMap;
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
 use kiana_resources::system_prompt::{
-    build_system_prompt_sections, build_system_prompt_state, diff_system_prompt_sections,
+    CacheTier, DYNAMIC_BOUNDARY, build_system_prompt_sections, build_system_prompt_state,
+    diff_system_prompt_sections,
 };
 
 fn nullable(sections: &IndexMap<String, String>) -> IndexMap<String, Option<String>> {
@@ -129,7 +130,15 @@ fn declares_default_sections_in_order() {
     .expect("sections");
     assert_eq!(
         sections.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["preamble", "tools", "rules", "docs", "cwd"]
+        vec![
+            "preamble",
+            "docs",
+            "tools",
+            "rules",
+            DYNAMIC_BOUNDARY,
+            "cwd",
+            "docs_paths"
+        ]
     );
     assert_eq!(
         sections.get("preamble").map(String::as_str),
@@ -140,5 +149,21 @@ fn declares_default_sections_in_order() {
     assert_eq!(
         sections.get("cwd").map(String::as_str),
         Some("<cwd>\n/tmp\n</cwd>")
+    );
+    let tiers: Vec<_> = sections
+        .keys()
+        .map(|name| CacheTier::for_section(name))
+        .collect();
+    assert_eq!(
+        tiers,
+        [
+            Some(CacheTier::GlobalStatic),
+            Some(CacheTier::GlobalStatic),
+            Some(CacheTier::SessionStatic),
+            Some(CacheTier::SessionStatic),
+            None,
+            Some(CacheTier::Dynamic),
+            Some(CacheTier::Dynamic),
+        ]
     );
 }

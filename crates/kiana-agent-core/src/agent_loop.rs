@@ -1,96 +1,34 @@
-//! agent-loop.ts。
+//! Runs a model through streamed turns and tool batches.
 //!
-//! TS 源：`packages/agent/src/agent-loop.ts`。
+//! [`run_agent_loop`] and [`run_agent_loop_continue`] await an event sink and
+//! return the new transcript messages. [`agent_loop`] and [`agent_loop_continue`]
+//! expose an observational event stream. Their background task closes the
+//! stream on normal completion. Callers that need asynchronous errors should
+//! await one of the direct entry points.
 //!
-//! 这里是整个 agent 包的核心：`runLoop` 的状态机、`streamAssistantResponse` 的流式上下
-//! 文维护、`declareToolChanges` 的工具装载差量，以及顺序/并行工具批次的执行。
-//!
-//! ## 与 TS 的对应关系
-//!
-//! - [`agent_loop`] / [`agent_loop_continue`]：`agentLoop` / `agentLoopContinue`。它们同步
-//!   返回一个可消费、可等待结果的 [`AgentEventStream`]；真正的循环在一个 tokio 任务里跑。
-//!   TS 里 `runAgentLoop(...).then(msgs => stream.end(msgs))` 没有 `catch`——循环 reject 时
-//!   流**不会**结束。Rust 侧完全保留这一点：任务在 [`run_agent_loop`] 返回 `Err`（或 panic）
-//!   时直接退出，不 `end()`、不合成错误事件，`result()` 永远 pending。
-//! - [`run_agent_loop`] / [`run_agent_loop_continue`]：对应的 `Promise` 形态，供 `Agent`
-//!   之类的调用方自己拿消息数组（而不是事件流）。
-//! - [`run_tool_call`]：`runToolCall`，让工具内部发起的调用复用同一套 prepare/validate/
-//!   hooks/execute/finalize 流程。
-//!
-//! 事件顺序、`durationMs` 的有无、并行批次「end 按完成序 / 消息按源序」等细节都按 TS
-//! 逐条保持（见 `spec/agent-codemode.md` §2.1.4 与 §8.2 第 5 点）。
-//!
-//! ## 在 crate 中的位置
-//!
-//! - 上游：`crate::agent::Agent` 用 [`run_agent_loop`] / [`run_agent_loop_continue`] 驱动一次
-//!   run：它自己消费返回的消息数组，并经自身的 `event_sink`（`crate::agent` 里的
-//!   `process_events`）转发事件。[`agent_loop`] / [`agent_loop_continue`] 只是对外的事件流
-//!   封装（内部 spawn 循环任务并在正常结束时 `end()` 流），仓库内目前只有测试直接调用它们，
-//!   **不是** `Agent` 的调用路径；工具实现（以及测试里的嵌套工具 runner）用
-//!   [`run_tool_call`] 复用同一套 prepare/validate/hooks/execute/finalize 管线。
-//! - 下游：provider 流是 `kiana-ai::event_stream::AssistantMessageEventStream`；工具声明的
-//!   回放与差量来自 `kiana-ai::utils::transcript`；参数校验来自
-//!   `kiana-ai::utils::validation`。本模块不直接接触 HTTP 或 provider 适配器。
-//!
-//! ## 一次 run 的执行流程
-//!
-//! 1. [`run_agent_loop`] 先对 `(context, prompts)` 跑 `declareToolChanges`：把「运行时可执行
-//!    工具集」与「transcript 里已声明的工具集」的差量写进 pending 消息（必要时新插一条
-//!    system 消息）；这些消息既是本轮的初始消息，也会被追加进上下文。
-//! 2. 发 `agent_start`、`turn_start`，并为每条初始消息发 `message_start` / `message_end`。
-//! 3. 进入 `run_loop`：`prepareNextTurn` → 投递 pending 消息 → `prepareRequest` → 流式
-//!    assistant 请求 → 工具批次 → `finishTurn` → `turn_end`，按结果决定继续内层、回到外层
-//!    还是结束整个 run。
-//! 4. 正常停止时发 `agent_end`；[`AgentEventStream`] 以此事件为完成信号并提交 `result()`。
-//!
-//! ## 并发与取消
-//!
-//! - 事件生产是单任务串行的：`emit` 被逐次 `await`，事件顺序就是源码里的调用顺序。
-//! - 并行工具批次不会为每个工具 `spawn` 任务：`join_all_ordered` 在同一个任务里按源顺序
-//!   协作式轮询所有 future。因此工具可以并发等待 I/O，但某个工具内部同步阻塞会拖住整批。
-//! - `signal` 会被克隆进 provider 流选项与每个工具钩子；工具管线在 `beforeToolCall` 返回后、
-//!   `prepare_tool_call` 返回 `Prepared` 之前，以及每个工具之间检查取消（`is_aborted`，
-//!   即 `CancellationToken::is_cancelled`）。在 `prepare_tool_call` 内部，查工具、
-//!   `prepareArguments`、校验与进入 `beforeToolCall` 这些步骤之前没有取消检查。取消不会
-//!   打断正在 `await` 的 `execute()`——工具是否响应取消由工具实现自己决定。
-//!
-//! ## 失败模式
-//!
-//! - [`run_agent_loop`] / [`run_agent_loop_continue`] 的 `Err` 来自：`run_agent_loop_continue`
-//!   开头两条前置校验（[`AgentLoopError::NoMessages`] / [`AgentLoopError::AssistantRole`]）、
-//!   默认流函数未配置、`stream_fn` 返回错误。[`AgentLoopError::StreamEnded`] 只是防御分支：
-//!   调用 `result()` 期间流句柄一直存活，kiana-ai 的契约下该错误不会返回；assistant 流
-//!   没有最终结果时 `result()` 会永远 pending（run 挂起），而不是得到 `Err`。钩子签名
-//!   不可失败；工具 `execute` 的 `Err` 会被转成 `isError: true` 的工具结果，不会冒泡成
-//!   [`AgentLoopError`]。
-//! - [`agent_loop`] / [`agent_loop_continue`] 把循环放进 `tokio::spawn`：任务里出现 `Err`
-//!   或 panic 时不会调用 `end()`，之后 `recv()` 在队列排空后永远等待、`result()` 永不返回
-//!   （与 TS 无 `catch` 的行为一致）。
-//!
-//! ## 阅读顺序
-//!
-//! 1. [`AgentEventStream`]（事件流原语）→ 2. [`agent_loop`] / [`run_agent_loop`]（入口与初始
-//!    事件）→ 3. `run_loop`（主状态机）→ 4. `declare_tool_changes`（工具差量）→
-//! 5. `stream_assistant_response`（流式上下文）→ 6. `prepare_tool_call` 开始的工具管线 →
-//! 7. [`run_tool_call`]（复用同一管线的公开入口）。
+//! Each turn prepares the request, streams the assistant response, and runs the
+//! requested tools. Consecutive shared calls may run concurrently. Exclusive
+//! calls run between those groups. Completion events follow execution order
+//! while transcript tool results follow the order of the assistant's calls.
+//! [`run_tool_call`] exposes the same tool pipeline for nested callers.
 
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use futures::FutureExt;
 use kiana_ai::error::{AiError, AiErrorKind};
-use kiana_ai::event_stream::{AssistantMessageEventStream, StreamEndedWithoutResult};
+use kiana_ai::event_stream::StreamEndedWithoutResult;
 use kiana_ai::types::ThinkingLevel as AiThinkingLevel;
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, AssistantMessageEvent, AssistantRole, Context,
-    Message, ModelThinkingLevel, SimpleStreamOptions, StopReason, SystemContent, SystemMessage,
-    SystemRole, TextContent, TextKind, Tool, ToolResultMessage, ToolResultRole, UserContentBlock,
+    AssistantContentBlock, AssistantMessage, Message, ModelThinkingLevel, SystemContent,
+    SystemMessage, SystemRole, TextContent, TextKind, Tool, ToolResultMessage, ToolResultRole,
+    UserContentBlock,
 };
-use kiana_ai::utils::identity::merge_client_identity;
 use kiana_ai::utils::transcript::{
-    ToolStateChanges, get_current_tools, get_tool_state_changes, normalize_context,
-    to_tool_declaration,
+    ToolStateChanges, get_current_tools, get_tool_state_changes, to_tool_declaration,
 };
 use kiana_ai::utils::validation::{
     check_json_schema, coerce_with_json_schema, collect_json_schema_errors, format_validation_path,
@@ -99,15 +37,18 @@ use kiana_ai::utils::validation::{
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::identity::default_agent_identity;
 use crate::stream_fn::{DefaultStreamFnError, get_default_stream_fn};
 use crate::types::{
     AfterToolCallContext, AfterToolCallFn, AfterToolCallResult, AgentContext, AgentEvent,
-    AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage, AgentRequestUpdate, AgentTool,
-    AgentToolCall, AgentToolCallOutcome, AgentToolResult, AgentToolUpdateCallback,
-    AgentTurnContext, AgentTurnDecision, BeforeToolCallContext, BeforeToolCallFn, BoxFuture,
-    JsonObject, JsonValue, PrepareRequestContext, StreamFn, ToolArguments, ToolExecutionMode,
+    AgentLoopConfig, AgentMessage, AgentTool, AgentToolCall, AgentToolCallOutcome, AgentToolResult,
+    AgentToolUpdateCallback, BeforeToolCallContext, BeforeToolCallFn, BoxFuture, JsonObject,
+    JsonValue, StreamFn, ToolArguments,
 };
+
+mod tool_scheduler;
+mod tool_suggestions;
+use tool_scheduler::{execute_tool_calls, wait_or_cancel};
+use tool_suggestions::unknown_tool_message;
 
 // ---------------------------------------------------------------------------
 // 事件流
@@ -271,7 +212,7 @@ impl AgentEventStream {
         let mut slot = lock(&self.shared.result);
         if slot.is_none() {
             *slot = Some(messages.clone());
-            let _ = self.shared.result_tx.send(Some(messages));
+            self.shared.result_tx.send_replace(Some(messages));
         }
     }
 
@@ -320,7 +261,7 @@ impl AgentEventStream {
 
     /// 接收下一个事件（`for await` 的一次迭代）；流已结束且队列为空时返回 `None`。
     ///
-    /// 等待期间 future 被 drop（`select!`、timeout）是安全的：[`AgentWaiterGuard`] 会
+    /// 等待期间 future 被 drop（`select!`、timeout）是安全的：`AgentWaiterGuard` 会
     /// 移除等待者条目，并把已投递但未消费的事件放回队首、转交给下一个等待者。
     pub async fn recv(&self) -> Option<AgentEvent> {
         let (guard, wake) = {
@@ -373,19 +314,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// （流不会 `end`），在 [`run_agent_loop`] 里则原样传播给调用方。
 pub type AgentEventSink = Arc<dyn Fn(AgentEvent) -> BoxFuture<'static, ()> + Send + Sync>;
 
-/// `runAgentLoop` / `runAgentLoopContinue` 的错误。
+/// Errors from [`run_agent_loop`] and [`run_agent_loop_continue`].
 ///
 /// 低层循环里唯一会失败的异步步骤是取流函数（未配置默认流函数）与 provider 流本身；
 /// 其余钩子按 TS 的类型都是不可失败的（TS 侧抛错行为在 Rust 的 `Fn` 契约里不存在）。
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum AgentLoopError {
-    /// `agentLoopContinue` 的前置校验（逐字）。
+    /// The supplied transcript cannot be continued.
     #[error("Cannot continue: no messages in context")]
     NoMessages,
-    /// `agentLoopContinue` 的前置校验（逐字）。
+    /// The supplied transcript cannot be continued.
     #[error("Cannot continue from message role: assistant")]
     AssistantRole,
-    /// `getDefaultStreamFn()` 未配置。
+    /// The host has not configured a stream function.
     #[error("{0}")]
     DefaultStreamFn(#[from] DefaultStreamFnError),
     /// provider 流创建失败（TS 的 `streamFunction` reject）。
@@ -398,8 +339,8 @@ pub enum AgentLoopError {
     /// （见 `crates/kiana-ai/src/event_stream.rs` 的 `result()`）。
     #[error("assistant message event stream ended without a result")]
     StreamEnded(#[from] StreamEndedWithoutResult),
-    /// loop guard 硬停。已经产生的消息（含此前的 tool result）仍已通过事件发出。
-    #[error("loop detected ({}): {}", .0.kind.as_str(), .0.message)]
+    /// 兼容早期调用方。当前循环用正常终态事件和 LoopGuard 快照报告硬停。
+    #[error("{}", .0.stop_message())]
     LoopDetected(Box<crate::loop_guard::LoopDetection>),
 }
 
@@ -407,10 +348,10 @@ pub enum AgentLoopError {
 // agentLoop / agentLoopContinue / runAgentLoop / runAgentLoopContinue
 // ---------------------------------------------------------------------------
 
-/// `agentLoop(prompts, context, config, signal, streamFn)`。
+/// Starts a background run with new prompt messages.
 ///
 /// Prompt 被追加进上下文并为它们发出 `message_start`/`message_end`；返回的流在循环正常
-/// 结束时以 `agent_end.messages` 结束。循环内部失败（如 `convertToLlm` panic、provider
+/// 结束时以 `agent_end.messages` 结束。循环内部失败（如 `convert_to_llm` panic、provider
 /// 流报错）时流**不会**结束（TS 无 `catch`）。
 ///
 /// 必须在 tokio 运行时内调用（内部会 spawn 循环任务）。
@@ -428,7 +369,13 @@ pub fn agent_loop(
     let stream = AgentEventStream::new();
     let sink_stream = stream.clone();
     let emit: AgentEventSink = Arc::new(move |event| {
-        sink_stream.push(event);
+        if let AgentEvent::AgentEnd { messages } = &event {
+            let messages = messages.clone();
+            sink_stream.push(event);
+            sink_stream.end(messages);
+        } else {
+            sink_stream.push(event);
+        }
         Box::pin(async {})
     });
     let task_stream = stream.clone();
@@ -442,7 +389,7 @@ pub fn agent_loop(
     stream
 }
 
-/// `agentLoopContinue(context, config, signal, streamFn)`。
+/// Starts a background run from an existing transcript.
 ///
 /// 同步前置校验在创建流之前完成，失败时不创建流：
 /// - 上下文没有消息 → [`AgentLoopError::NoMessages`]
@@ -462,7 +409,13 @@ pub fn agent_loop_continue(
     let stream = AgentEventStream::new();
     let sink_stream = stream.clone();
     let emit: AgentEventSink = Arc::new(move |event| {
-        sink_stream.push(event);
+        if let AgentEvent::AgentEnd { messages } = &event {
+            let messages = messages.clone();
+            sink_stream.push(event);
+            sink_stream.end(messages);
+        } else {
+            sink_stream.push(event);
+        }
         Box::pin(async {})
     });
     let task_stream = stream.clone();
@@ -476,7 +429,7 @@ pub fn agent_loop_continue(
     Ok(stream)
 }
 
-/// `runAgentLoop(prompts, context, config, emit, signal, streamFn)`。
+/// Runs new prompt messages with an awaited event sink.
 ///
 /// `stream_fn` 为 `None` 时在发出初始事件之后才解析默认流函数（TS 的惰性求值位置）。
 ///
@@ -526,7 +479,7 @@ pub async fn run_agent_loop(
     Ok(new_messages)
 }
 
-/// `runAgentLoopContinue(context, config, emit, signal, streamFn)`。
+/// Continues an existing transcript with an awaited event sink.
 ///
 /// 与 [`run_agent_loop`] 不同，这里不追加任何 prompt，也不预计算初始工具声明差量；进入
 /// `run_loop` 之后，每次请求前的 `declareToolChanges` 仍由 `run_loop` 执行。它重复一遍
@@ -580,7 +533,7 @@ fn validate_continue(context: &AgentContext) -> Result<(), AgentLoopError> {
     Ok(())
 }
 
-/// `streamFn ?? getDefaultStreamFn()`：显式传入的优先，否则读进程级默认值。
+/// Resolves the supplied stream function or the process-wide fallback.
 ///
 /// 这是 TS 的惰性求值点：`run_agent_loop` / `run_agent_loop_continue` 在发完初始事件之后
 /// 才调用它，所以未配置默认流函数时调用方会先看到 `agent_start` 等事件，然后得到 `Err`；
@@ -595,525 +548,13 @@ fn resolve_stream_fn(stream_fn: Option<StreamFn>) -> Result<StreamFn, AgentLoopE
     }
 }
 
-// ---------------------------------------------------------------------------
-// runLoop
-// ---------------------------------------------------------------------------
+mod request;
+mod run_control;
+mod run_turns;
 
-/// `runLoop`：主循环（伪代码见 `spec/agent-codemode.md` §2.1.4）。
-///
-/// 硬退出（`error`/`aborted`）仍会跑 `finishTurn` 并发出 `turn_end`/`agent_end`，且不再
-/// 轮询 steering/follow-up；正常结束的 turn 才可能设置 `explicitContinuation`。
-///
-/// # 状态
-///
-/// - `last_completed_turn`：上一个完成 turn 的快照（消息、工具结果、上下文、新增消息）；
-///   内层每次迭代开始时若存在就调用一次 `prepareNextTurn`。
-/// - `explicit_continuation`：`finishTurn` 返回 `Continue`、且本轮没有其他自然请求
-///   （无待继续的工具批次、无排队消息）时为真；外层据此再发一次“只用当前上下文”的请求。
-/// - `pending_messages`：steering 轮询结果；经 `declareToolChanges` 投递给模型后清空。
-///
-/// # 两层循环
-///
-/// - 外层：内层跑空后检查 follow-up 队列；有消息就带着它们回到内层，否则运行结束。
-/// - 内层：条件 `has_more_tool_calls || !pending_messages.is_empty()`。前者由工具批次的
-///   `terminate` 决定，后者由 steering 是否取到消息决定。
-///
-/// # 退出
-///
-/// - assistant 的 `stop_reason` 是 `error`/`aborted`：硬退出（见上）。
-/// - 正常 turn 且 `finishTurn` 返回 `End`：发 `turn_end` 后直接 `agent_end` 返回。
-/// - 内层条件不成立、follow-up 为空、也没有 `explicit_continuation`：跳出外层，发
-///   `agent_end` 返回。
-async fn run_loop(
-    initial_context: AgentContext,
-    new_messages: &mut Vec<AgentMessage>,
-    initial_config: AgentLoopConfig,
-    signal: Option<CancellationToken>,
-    emit: AgentEventSink,
-    stream_fn: StreamFn,
-) -> Result<(), AgentLoopError> {
-    let mut current_context = initial_context;
-    let mut config = initial_config;
-    let mut last_completed_turn: Option<AgentTurnContext> = None;
-    let mut unstarted_turn_cap = None;
-    let mut explicit_continuation = false;
-    // 进入外层循环之前先轮询一次 steering（用户可能在等待期间已输入）。
-    let mut pending_messages = poll_steering(&config).await;
+use run_turns::run_loop;
 
-    // 外层迭代：内层把工具调用与排队消息耗尽后，检查 follow-up；有消息就带回去重跑内层。
-    'outer: loop {
-        // 每次外层迭代都从 `true` 开始：即使 follow-up 没有触发工具调用，也要先发起一次
-        // 请求，否则内层循环一次都不会执行。
-        let mut has_more_tool_calls = true;
-
-        // 内层循环：处理工具调用与 steering 消息。
-        while has_more_tool_calls || !pending_messages.is_empty() {
-            if last_completed_turn.is_some() && is_aborted(&signal) {
-                break 'outer;
-            }
-            // 每次内层迭代 = 一次 provider 请求 = 一个 budget turn。turn / wall-clock
-            // 超限时在这里直接停止，不产生额外的 assistant 消息。
-            let mut budget_reminders: Vec<String> = Vec::new();
-            let mut budget_force_final: Option<crate::budget::BudgetStopReason> = None;
-            if let Some(budget) = &config.budget {
-                let decision = {
-                    let mut controller = budget
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    controller.begin_turn()
-                };
-                if let Some(reason) = decision.stop {
-                    lock(budget).mark_capped(reason);
-                    unstarted_turn_cap = Some(reason);
-                    // 队列已取出的消息仍应写入 transcript，避免丢失消息或重复触发续跑。
-                    for message in std::mem::take(&mut pending_messages) {
-                        emit(AgentEvent::MessageStart {
-                            message: message.clone(),
-                        })
-                        .await;
-                        emit(AgentEvent::MessageEnd {
-                            message: message.clone(),
-                        })
-                        .await;
-                        current_context.messages.push(message.clone());
-                        new_messages.push(message);
-                    }
-                    break 'outer;
-                }
-                budget_force_final = decision.force_final;
-                budget_reminders.extend(
-                    decision
-                        .warnings
-                        .iter()
-                        .map(crate::budget::BudgetWarning::reminder),
-                );
-                if let Some(reason) = budget_force_final {
-                    budget_reminders.push(crate::budget::final_turn_instruction(reason));
-                    // 100%：移除工具列表。`declare_tool_changes` 会把“工具被移除”的差量写进
-                    // system 消息，因此模型下一次请求看不到任何工具声明。
-                    current_context.tools = None;
-                }
-            }
-
-            let mut prepared_messages: Vec<AgentMessage> = Vec::new();
-            // 首个 turn 之前没有可用快照；`prepareNextTurn` 只在完成过 turn 之后调用。
-            if let Some(turn) = &last_completed_turn {
-                let snapshot: Option<AgentLoopTurnUpdate> = match config.prepare_next_turn.clone() {
-                    Some(prepare) => prepare(turn.clone()).await,
-                    None => None,
-                };
-                // 快照的每个字段独立可选：`None` 表示保留当前值（TS 的 `??` 语义）。
-                if let Some(snapshot) = snapshot {
-                    if let Some(context) = snapshot.context {
-                        current_context = context;
-                    }
-                    prepared_messages = snapshot.messages.unwrap_or_default();
-                    if let Some(model) = snapshot.model {
-                        config.model = model;
-                    }
-                    if let Some(level) = snapshot.thinking_level {
-                        config.options.reasoning = model_level_to_ai(level);
-                    }
-                }
-                // `prepareNextTurn` 返回的快照会恢复工具列表（会话侧总是回填
-                // `state.tools`）；final turn 必须保持无工具，且必须在
-                // `declareToolChanges` 之前清空，差量里才会出现 `toolsRemoved`。
-                if budget_force_final.is_some() {
-                    current_context.tools = None;
-                }
-                // 准备过程可能很慢（例如压缩），期间排队的 steering 在这里补取；
-                // 仅当之前那次轮询没有返回内容时才轮询，避免 one-at-a-time 模式一次送达两条。
-                if pending_messages.is_empty() {
-                    pending_messages = poll_steering(&config).await;
-                }
-                if is_aborted(&signal) {
-                    break 'outer;
-                }
-                emit(AgentEvent::TurnStart).await;
-            }
-
-            // 先处理 prepared 与排队消息，再请求下一次 assistant 回复。
-            // prepared 在前、steering 在后；两者一起过 `declareToolChanges`，因此工具差量
-            // 可以合并进其中的 system 消息，而不是另起一条。
-            let mut combined = prepared_messages;
-            combined.append(&mut pending_messages);
-            for message in declare_tool_changes(&current_context, &combined) {
-                emit(AgentEvent::MessageStart {
-                    message: message.clone(),
-                })
-                .await;
-                emit(AgentEvent::MessageEnd {
-                    message: message.clone(),
-                })
-                .await;
-                current_context.messages.push(message.clone());
-                new_messages.push(message);
-            }
-            pending_messages.clear();
-
-            // loop guard 的提醒只在**下一次请求前**注入；此时上一条 assistant(tool_calls)
-            // 与所有 toolResult 都已写入上下文，绝不会插在两者之间。
-            if let Some(guard) = &config.loop_guard {
-                let reminder = {
-                    let mut guard = guard
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.take_reminder()
-                };
-                if let Some(reminder) = reminder {
-                    budget_reminders.push(reminder);
-                }
-            }
-            for reminder in budget_reminders {
-                let message = AgentMessage::Standard(Message::System(SystemMessage {
-                    role: SystemRole::System,
-                    content: SystemContent::Text(reminder),
-                    sections: None,
-                    tools_added: None,
-                    tools_removed: None,
-                    timestamp: now_unix_ms(),
-                }));
-                emit(AgentEvent::MessageStart {
-                    message: message.clone(),
-                })
-                .await;
-                emit(AgentEvent::MessageEnd {
-                    message: message.clone(),
-                })
-                .await;
-                current_context.messages.push(message.clone());
-                new_messages.push(message);
-            }
-
-            // `prepareRequest` 看到的是已包含本轮新消息的上下文；返回的更新只覆盖给出的字段。
-            let update: Option<AgentRequestUpdate> = match config.prepare_request.clone() {
-                Some(prepare) => {
-                    prepare(
-                        PrepareRequestContext {
-                            context: current_context.clone(),
-                            model: config.model.clone(),
-                            thinking_level: reasoning_or_off(&config),
-                        },
-                        signal.clone(),
-                    )
-                    .await
-                }
-                None => None,
-            };
-            if let Some(update) = update {
-                if let Some(context) = update.context {
-                    current_context = context;
-                }
-                if let Some(model) = update.model {
-                    config.model = model;
-                }
-                if let Some(level) = update.thinking_level {
-                    config.options.reasoning = model_level_to_ai(level);
-                }
-            }
-            if budget_force_final.is_some() {
-                // `prepareRequest` 可能替换整个 context；final turn 仍然必须无工具。
-                current_context.tools = None;
-            }
-
-            // 流式 assistant 回复。final turn 的 cap 由这里写入 assistant 消息的
-            // `stop_reason`（`completed`/`failed` 不会被覆盖）。
-            let mut message = stream_assistant_response(
-                &mut current_context,
-                &config,
-                signal.clone(),
-                &emit,
-                &stream_fn,
-                budget_force_final,
-            )
-            .await?;
-
-            if let Some(budget) = &config.budget {
-                let mut controller = budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                controller.record_usage(&message.usage);
-            }
-            // `stream_assistant_response` 会把流式 partial 与最终消息都写入
-            // `current_context`（过程中反复替换最后一条，最终留下最终消息），但不写
-            // `new_messages`；返回值这一侧还要显式收一份（对应 TS 的
-            // `newMessages.push(message)`）。
-            new_messages.push(AgentMessage::Standard(Message::Assistant(message.clone())));
-
-            // 硬退出：`error`/`aborted` 的 turn 不做工具调用、不轮询队列，但仍走
-            // `finishTurn` 与 `turn_end`/`agent_end` 的正常收尾。
-            if message.stop_reason == StopReason::Error
-                || message.stop_reason == StopReason::Aborted
-            {
-                let turn = AgentTurnContext {
-                    message: message.clone(),
-                    tool_results: Vec::new(),
-                    context: current_context.clone(),
-                    new_messages: new_messages.clone(),
-                };
-                if let Some(finish) = config.finish_turn.clone() {
-                    let _ = finish(turn, signal.clone()).await;
-                }
-                emit(AgentEvent::TurnEnd {
-                    message: AgentMessage::Standard(Message::Assistant(message)),
-                    tool_results: Vec::new(),
-                })
-                .await;
-                emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
-                })
-                .await;
-                return Ok(());
-            }
-
-            // 检查工具调用。
-            let tool_calls: Vec<AgentToolCall> = message
-                .content
-                .iter()
-                .filter_map(|content| match content {
-                    AssistantContentBlock::ToolCall(tool_call) => Some(tool_call.clone()),
-                    _ => None,
-                })
-                .collect();
-
-            // token / cost 达到 100%：final turn 不执行任何工具，只把未执行的调用记成失败
-            // tool result（保持 transcript 的 assistant(tool_calls) → toolResult 形状），
-            // 然后以 cap stop reason 结束 run。
-            if let Some(reason) = budget_force_final {
-                let mut tool_results: Vec<ToolResultMessage> = Vec::new();
-                for call in &tool_calls {
-                    let result = emit_skipped_tool_result(
-                        call.clone(),
-                        format!(
-                            "Tool call `{}` was not executed: the {} budget is exhausted. \
-                             Respond with a final answer without tools.",
-                            call.name,
-                            reason.as_str()
-                        ),
-                        true,
-                        &emit,
-                    )
-                    .await;
-                    tool_results.push(result.clone());
-                    current_context
-                        .messages
-                        .push(AgentMessage::Standard(Message::ToolResult(result.clone())));
-                    new_messages.push(AgentMessage::Standard(Message::ToolResult(result)));
-                }
-                if let Some(budget) = &config.budget {
-                    let mut controller = budget
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    controller.finalize(message.stop_reason);
-                }
-                // final turn 与普通 turn 一样走 `finishTurn`：会话侧的 turn_end 边界、
-                // 遥测与扩展决策不能因为预算收尾而被跳过。
-                let turn = AgentTurnContext {
-                    message: message.clone(),
-                    tool_results: tool_results.clone(),
-                    context: current_context.clone(),
-                    new_messages: new_messages.clone(),
-                };
-                if let Some(finish) = config.finish_turn.clone() {
-                    let _ = finish(turn, signal.clone()).await;
-                }
-                emit(AgentEvent::TurnEnd {
-                    message: AgentMessage::Standard(Message::Assistant(message)),
-                    tool_results,
-                })
-                .await;
-                emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
-                })
-                .await;
-                return Ok(());
-            }
-
-            // 预算收尾已处理。普通轮次先观察模型输出，硬停时为已落盘的调用补齐结果。
-            if let Some(guard) = &config.loop_guard
-                && !is_aborted(&signal)
-            {
-                let outcome = {
-                    let mut guard = guard
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.observe_assistant(&message)
-                };
-                if let crate::loop_guard::LoopGuardOutcome::Stop(detection) = outcome {
-                    {
-                        let mut guard = lock(guard);
-                        for call in &tool_calls {
-                            guard.discard_pending_result(&call.id, &call.name, &call.arguments);
-                        }
-                    }
-                    for call in tool_calls {
-                        emit_skipped_tool_result(
-                            call,
-                            format!(
-                                "Tool call was not executed: loop detected. The loop guard stopped this run ({}).",
-                                detection.message
-                            ),
-                            true,
-                            &emit,
-                        )
-                        .await;
-                    }
-                    return Err(AgentLoopError::LoopDetected(Box::new(detection)));
-                }
-            }
-
-            let mut tool_results: Vec<ToolResultMessage> = Vec::new();
-            has_more_tool_calls = false;
-            if !tool_calls.is_empty() {
-                // `length` 表示输出被 token 上限截断：消息里的工具调用参数可能不完整，
-                // 全部按失败处理，而不是执行可能已损坏的调用。
-                let batch = if message.stop_reason == StopReason::Length {
-                    fail_tool_calls_from_truncated_message(&tool_calls, &emit).await
-                } else {
-                    execute_tool_calls(
-                        &current_context,
-                        &mut message,
-                        &config,
-                        signal.clone(),
-                        &emit,
-                    )
-                    .await
-                };
-                // `prepareArguments` 就地改写的是 assistant 消息里的同一个 toolCall 对象
-                // （TS 引用共享）：把改写后的调用同步进上下文与本轮返回值里的副本。
-                sync_assistant_message(&mut current_context, new_messages, &message);
-                tool_results.extend(batch.messages.iter().cloned());
-                has_more_tool_calls = !batch.terminate;
-
-                for result in &batch.messages {
-                    current_context
-                        .messages
-                        .push(AgentMessage::Standard(Message::ToolResult(result.clone())));
-                    new_messages.push(AgentMessage::Standard(Message::ToolResult(result.clone())));
-                }
-
-                // loop guard：工具结果写入 transcript 之后再观察（失败重复、shell 停滞等）。
-                // 硬停返回 `LoopDetected`，前 N 个 tool result 已经保留。
-                if let Some(guard) = &config.loop_guard {
-                    let mut guard = lock(guard);
-                    if is_aborted(&signal) {
-                        // 取消后跳过结果观测，连同补写结果一起清除本批待匹配记录。
-                        for call in &tool_calls {
-                            guard.discard_pending_result(&call.id, &call.name, &call.arguments);
-                        }
-                    } else {
-                        let mut outcome = crate::loop_guard::LoopGuardOutcome::Continue;
-                        for result in &batch.messages {
-                            let Some(call) = tool_calls
-                                .iter()
-                                .find(|call| call.id == result.tool_call_id)
-                            else {
-                                continue;
-                            };
-                            let output = crate::loop_guard::tool_result_text(result);
-                            let observed = guard.observe_tool_result(
-                                &call.name,
-                                &call.arguments,
-                                &output,
-                                result.is_error,
-                            );
-                            outcome = outcome.merge(observed);
-                        }
-                        if let crate::loop_guard::LoopGuardOutcome::Stop(detection) = outcome {
-                            return Err(AgentLoopError::LoopDetected(Box::new(detection)));
-                        }
-                    }
-                }
-            }
-
-            // 快照在工具结果写入之后构造：`finishTurn` 能看到完整的 `tool_results` 与
-            // 已追加消息的上下文。
-            let turn = AgentTurnContext {
-                message: message.clone(),
-                tool_results: tool_results.clone(),
-                context: current_context.clone(),
-                new_messages: new_messages.clone(),
-            };
-            last_completed_turn = Some(turn.clone());
-            let decision: Option<AgentTurnDecision> = match config.finish_turn.clone() {
-                Some(finish) => finish(turn, signal.clone()).await,
-                None => None,
-            };
-            emit(AgentEvent::TurnEnd {
-                message: AgentMessage::Standard(Message::Assistant(message)),
-                tool_results,
-            })
-            .await;
-
-            // 结束或取消时停止轮询队列。
-            if decision == Some(AgentTurnDecision::End) || is_aborted(&signal) {
-                emit(AgentEvent::AgentEnd {
-                    messages: new_messages.clone(),
-                })
-                .await;
-                return Ok(());
-            }
-
-            // 有自然请求（工具批次还要继续 / steering 非空）时，`continue` 已经被这次请求
-            // 兑现，不应再额外发一次“只带上下文”的请求。
-            explicit_continuation = decision == Some(AgentTurnDecision::Continue);
-            pending_messages = poll_steering(&config).await;
-            if has_more_tool_calls || !pending_messages.is_empty() {
-                explicit_continuation = false;
-            }
-        }
-
-        if is_aborted(&signal) {
-            break;
-        }
-
-        // agent 本应在此停止：检查 follow-up 消息。
-        // follow-up 优先于 `explicit_continuation`：前者带回消息，后者只是重复当前上下文。
-        let follow_up_messages = match config.get_follow_up_messages.clone() {
-            Some(get_messages) => get_messages().await,
-            None => Vec::new(),
-        };
-        if !follow_up_messages.is_empty() {
-            explicit_continuation = false;
-            pending_messages = follow_up_messages;
-            continue 'outer;
-        }
-
-        // 没有任何自然请求满足 continue 决策时，用一次仅使用当前上下文的请求兑现它。
-        if explicit_continuation {
-            explicit_continuation = false;
-            continue 'outer;
-        }
-
-        break;
-    }
-
-    // 入口已发出首轮 TurnStart，预算阻止首个请求时也要结束该轮。
-    if let Some(reason) = unstarted_turn_cap
-        && last_completed_turn.is_none()
-    {
-        // 收尾消息只用于事件，避免把尚未发起的请求记进对话。
-        let message = AssistantMessage {
-            api: config.model.api.clone(),
-            provider: config.model.provider.clone(),
-            model: config.model.id.clone(),
-            stop_reason: reason.stop_reason(),
-            raw_stop_reason: Some(reason.as_str().to_owned()),
-            timestamp: now_unix_ms(),
-            ..Default::default()
-        };
-        emit(AgentEvent::TurnEnd {
-            message: AgentMessage::Standard(Message::Assistant(message)),
-            tool_results: Vec::new(),
-        })
-        .await;
-    }
-    emit(AgentEvent::AgentEnd {
-        messages: new_messages.clone(),
-    })
-    .await;
-    Ok(())
-}
+pub(crate) const LOOP_STOP_REASON: &str = "loopDetected";
 
 /// 把可能被 `prepareArguments` 就地改写的 assistant 消息同步进上下文与本轮返回值。
 ///
@@ -1441,225 +882,6 @@ fn with_tool_changes(message: &AgentMessage, changes: &ToolStateChanges) -> Agen
 }
 
 // ---------------------------------------------------------------------------
-// streamAssistantResponse
-// ---------------------------------------------------------------------------
-
-/// `streamAssistantResponse`：把 `AgentMessage[]` 转成 `Message[]` 并发起一次带流式事件的
-/// assistant 请求。
-///
-/// 关键点（逐条对应 TS）：
-/// - `transformContext` 先于 `convertToLlm`；
-/// - `getApiKey(provider) || config.apiKey`（空字符串按 JS 假值处理）；
-/// - `identity` 默认值逐字段合并；
-/// - `start` 事件把 partial 推入上下文，后续 delta 替换最后一条，`done`/`error` 再替换为
-///   最终消息；`message_update` 携带 partial 的浅拷贝；
-/// - 最终消息强制写入本次请求的 `thinkingLevel`（`config.reasoning ?? "off"`）。
-///
-/// 副作用：流式过程中的 partial 与最终消息都写进 `context.messages`（最后留下最终消息），
-/// 但**不**写 `new_messages`——调用方负责把返回的消息收进返回值。`transform_context`
-/// 拿到的是 `context.messages` 的克隆，`convert_to_llm` 也只看该克隆，因此两者都无法
-/// 修改运行中的上下文（TS 的引用语义在这里不成立，是值语义下的既定差异）。
-async fn stream_assistant_response(
-    context: &mut AgentContext,
-    config: &AgentLoopConfig,
-    signal: Option<CancellationToken>,
-    emit: &AgentEventSink,
-    stream_fn: &StreamFn,
-    stop_reason_override: Option<crate::budget::BudgetStopReason>,
-) -> Result<AssistantMessage, AgentLoopError> {
-    // AgentMessage[] → AgentMessage[]（可选的上下文变换）。
-    let messages = match config.transform_context.clone() {
-        Some(transform) => transform(context.messages.clone(), signal.clone()).await,
-        None => context.messages.clone(),
-    };
-
-    // AgentMessage[] → Message[]（LLM 兼容消息）。
-    let llm_messages = (config.convert_to_llm)(messages);
-    // `system_prompt` 与 `tools` 都是 `None`：`normalize_context` 不会前插 system 消息，
-    // 等价于把消息列表原样包装成 `TranscriptContext`。
-    let llm_context = normalize_context(&Context {
-        system_prompt: None,
-        messages: llm_messages,
-        tools: None,
-    });
-
-    // 解析 API key（过期 token 场景很重要）。
-    let resolved_api_key = match config.get_api_key.clone() {
-        Some(get_api_key) => get_api_key(config.model.provider.clone())
-            .await
-            .filter(|key| !key.is_empty()),
-        None => None,
-    }
-    .or_else(|| config.options.base.api_key.clone());
-
-    // 对应 TS 的 `{...config, apiKey, identity, signal}`：先整体复制，再覆盖这三项。
-    let mut options = clone_stream_options(&config.options);
-    options.base.api_key = resolved_api_key;
-    options.base.identity = merge_client_identity([
-        Some(default_agent_identity()),
-        config.options.base.identity.clone(),
-    ]);
-    options.base.signal = signal.clone();
-
-    let requested_level = config.options.reasoning;
-    let response = stream_fn(config.model.clone(), llm_context, Some(options))
-        .await
-        .map_err(|error| AgentLoopError::Ai(Box::new(error)))?;
-
-    let mut partial_message: Option<AssistantMessage> = None;
-    let mut added_partial = false;
-
-    // 消费 provider 事件直到事件通道结束。`recv()` 返回 `None` 只说明流已结束，不代表
-    // 一定出现过 `done`/`error`——循环之后还有一次兜底取值。
-    while let Some(event) = response.recv().await {
-        match &event {
-            AssistantMessageEvent::Start { partial } => {
-                // `start` 建立草稿：partial 先进入上下文，之后的增量都替换这最后一条。
-                let partial = (**partial).clone();
-                context
-                    .messages
-                    .push(AgentMessage::Standard(Message::Assistant(partial.clone())));
-                partial_message = Some(partial.clone());
-                added_partial = true;
-                emit(AgentEvent::MessageStart {
-                    message: AgentMessage::Standard(Message::Assistant(partial)),
-                })
-                .await;
-            }
-            AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {
-                // 终态结果由流保存，和流直接结束共用收尾路径。
-                break;
-            }
-            _ => {
-                // 其余增量事件只在已有草稿时生效；没有 `start` 的 delta 被忽略。
-                let Some(partial) = event.partial() else {
-                    continue;
-                };
-                let partial = partial.clone();
-                if partial_message.is_some() {
-                    partial_message = Some(partial.clone());
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = AgentMessage::Standard(Message::Assistant(partial.clone()));
-                    }
-                    emit(AgentEvent::MessageUpdate {
-                        message: AgentMessage::Standard(Message::Assistant(partial)),
-                        assistant_message_event: event,
-                    })
-                    .await;
-                }
-            }
-        }
-    }
-
-    // 若流从未提交结果，取消时用草稿合成 aborted 消息，继续闭合消息和本轮事件。
-    let final_message = apply_stop_override(
-        assistant_result(&response, requested_level, &signal)
-            .await?
-            .unwrap_or_else(|| aborted_assistant_message(config, partial_message.as_ref())),
-        stop_reason_override,
-    );
-    if added_partial {
-        if let Some(last) = context.messages.last_mut() {
-            *last = AgentMessage::Standard(Message::Assistant(final_message.clone()));
-        }
-    } else {
-        context
-            .messages
-            .push(AgentMessage::Standard(Message::Assistant(
-                final_message.clone(),
-            )));
-        emit(AgentEvent::MessageStart {
-            message: AgentMessage::Standard(Message::Assistant(final_message.clone())),
-        })
-        .await;
-    }
-    emit(AgentEvent::MessageEnd {
-        message: AgentMessage::Standard(Message::Assistant(final_message.clone())),
-    })
-    .await;
-    Ok(final_message)
-}
-
-/// 用已流出的草稿合成终止消息，让普通 aborted turn 路径负责收尾。
-fn aborted_assistant_message(
-    config: &AgentLoopConfig,
-    partial: Option<&AssistantMessage>,
-) -> AssistantMessage {
-    let mut message = partial.cloned().unwrap_or_default();
-    message.role = AssistantRole::Assistant;
-    message.api = config.model.api.clone();
-    message.provider = config.model.provider.clone();
-    message.model = config.model.id.clone();
-    message.stop_reason = StopReason::Aborted;
-    message.raw_stop_reason = None;
-    message.error_message = Some("Request aborted".to_string());
-    if message.timestamp == 0 {
-        message.timestamp = now_unix_ms();
-    }
-    message
-}
-
-/// 取流内结果的副本并设置 thinking level。流结束后仍无结果时，可通过取消返回 `None`。
-async fn assistant_result(
-    response: &AssistantMessageEventStream,
-    requested_level: Option<AiThinkingLevel>,
-    signal: &Option<CancellationToken>,
-) -> Result<Option<AssistantMessage>, AgentLoopError> {
-    // `result()` 在“流结束但没有提交结果”时永远 pending；取消必须能打断这次等待，
-    // 否则 run / headless 进程会挂死且发不出 `turn_end`/`agent_end`。
-    let mut message = match signal {
-        Some(token) => tokio::select! {
-            // 已在流里的结果优先：取消只在 `result()` 永远 pending 时需要打断等待。
-            biased;
-            result = response.result() => result?,
-            _ = token.cancelled() => return Ok(None),
-        },
-        None => response.result().await?,
-    };
-    message.thinking_level = Some(
-        requested_level
-            .map(ai_level_to_model)
-            .unwrap_or(ModelThinkingLevel::Off),
-    );
-    Ok(Some(message))
-}
-
-/// 写入预算 cap；`completed` / `failed` 优先，不会被覆盖。
-///
-/// 精确的 cap 变体写入 `stop_reason`（`TurnCapped` / `TokenCapped` / `CostCapped` /
-/// `TimeCapped`），`raw_stop_reason` 同时保留 camelCase 文本。
-fn apply_stop_override(
-    mut message: AssistantMessage,
-    stop_reason_override: Option<crate::budget::BudgetStopReason>,
-) -> AssistantMessage {
-    let Some(reason) = stop_reason_override else {
-        return message;
-    };
-    if matches!(
-        message.stop_reason,
-        StopReason::Error | StopReason::Aborted | StopReason::Pending
-    ) {
-        return message;
-    }
-    message.stop_reason = reason.stop_reason();
-    message.raw_stop_reason = Some(reason.as_str().to_string());
-    message
-}
-
-/// `{ ...config, apiKey, identity, signal }` 在 Rust 侧落在 `SimpleStreamOptions` 上。
-///
-/// `SimpleStreamOptions` 没有实现 `Clone`（冻结类型），这里逐字段复制；回调与句柄都是
-/// `Arc`，克隆很便宜。
-///
-/// 这里用显式结构体字面量而不是 `..Default::default()`：上游给 `StreamOptions` /
-/// `SimpleStreamOptions` 新增字段时本函数会编译失败，提醒同步复制，避免静默丢字段。
-fn clone_stream_options(options: &SimpleStreamOptions) -> SimpleStreamOptions {
-    // 字段清单集中在 `kiana_ai::types::SimpleStreamOptions::duplicate`，避免多处拷贝
-    // 漂移（新增字段时只需改那一处）。
-    options.duplicate()
-}
-
-// ---------------------------------------------------------------------------
 // 工具执行
 // ---------------------------------------------------------------------------
 
@@ -1667,8 +889,12 @@ fn clone_stream_options(options: &SimpleStreamOptions) -> SimpleStreamOptions {
 struct ExecutedToolCallBatch {
     /// 按源顺序排列的工具结果消息，与 assistant 消息里 toolCall 的顺序一致。
     messages: Vec<ToolResultMessage>,
-    /// 本批是否可以终止后续请求（见 `should_terminate_tool_batch`）。
+    /// Whether every tool requested an early return.
     terminate: bool,
+    /// Steering received between execution groups.
+    steering_messages: Vec<AgentMessage>,
+    /// First result synthesized because of steering.
+    skipped_by_steering_from: Option<usize>,
 }
 
 /// `FinalizedToolCallOutcome`（= `AgentToolCallOutcome`）。
@@ -1693,8 +919,8 @@ enum PreparedToolCall {
         /// 改写已反映在 `arguments` 上）。钩子、事件与最终消息都用它，而不是校验用的参数。
         tool_call: AgentToolCall,
         tool: Box<AgentTool>,
-        /// 校验后的参数（`beforeToolCall` 可就地改写，随后原样交给 `execute`）。
-        args: ToolArguments,
+        /// Final parameters after validation and any `beforeToolCall` rewrite.
+        args: JsonValue,
     },
     Immediate {
         /// assistant 消息里的原始调用（可能已被 `prepareArguments` 就地改写）。
@@ -1770,7 +996,7 @@ pub struct RunToolCallOptions {
     pub after_tool_call: Option<AfterToolCallFn>,
 }
 
-/// `runToolCall(toolCall, options)`。
+/// Executes a tool through the agent loop’s usual tool pipeline.
 ///
 /// 与模型发起的调用走同一流程：参数预处理、schema 校验、`beforeToolCall`、执行、
 /// `afterToolCall`；不发事件、不加消息。工具失败（未知工具、校验失败、被拦截、抛错）
@@ -1885,6 +1111,8 @@ async fn fail_tool_calls_from_truncated_message(
     ExecutedToolCallBatch {
         messages,
         terminate: false,
+        steering_messages: Vec::new(),
+        skipped_by_steering_from: None,
     }
 }
 
@@ -1909,317 +1137,6 @@ fn tool_call_at(message: &AssistantMessage, index: usize) -> AgentToolCall {
         Some(AssistantContentBlock::ToolCall(tool_call)) => tool_call.clone(),
         _ => panic!("tool call index must point at a toolCall content block"),
     }
-}
-
-/// `executeToolCalls`：按配置与工具自身的 `executionMode` 选择顺序/并行。
-///
-/// 顺序的条件：`config.tool_execution == Some(Sequential)`，或任一调用对应的工具在
-/// `current_context.tools` 里声明了 `execution_mode: Sequential`。未知工具不会命中这个
-/// 查找，最终会由 `prepare_tool_call` 产出一个 “not found” 的立即结果。
-async fn execute_tool_calls(
-    current_context: &AgentContext,
-    assistant_message: &mut AssistantMessage,
-    config: &AgentLoopConfig,
-    signal: Option<CancellationToken>,
-    emit: &AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let tool_call_indices = tool_call_content_indices(assistant_message);
-    let has_sequential_tool_call = tool_call_indices.iter().any(|&index| {
-        let name = &tool_call_at(assistant_message, index).name;
-        current_context
-            .tools
-            .as_ref()
-            .and_then(|tools| tools.iter().find(|tool| &tool.name == name))
-            .and_then(|tool| tool.execution_mode)
-            == Some(ToolExecutionMode::Sequential)
-    });
-    let hooks = ToolCallHooks::from_config(config);
-    let mut batch = if config.tool_execution == Some(ToolExecutionMode::Sequential)
-        || has_sequential_tool_call
-    {
-        execute_tool_calls_sequential(
-            current_context,
-            assistant_message,
-            &tool_call_indices,
-            &hooks,
-            signal,
-            emit,
-        )
-        .await
-    } else {
-        execute_tool_calls_parallel(
-            current_context,
-            assistant_message,
-            &tool_call_indices,
-            &hooks,
-            signal,
-            emit,
-        )
-        .await
-    };
-    // 已开始的调用由执行路径收尾，未开始的调用只补写结果消息。
-    for &index in &tool_call_indices[batch.messages.len()..] {
-        let result = emit_skipped_tool_result(
-            tool_call_at(assistant_message, index),
-            "Operation aborted",
-            false,
-            emit,
-        )
-        .await;
-        batch.messages.push(result);
-    }
-    batch
-}
-
-/// `executeToolCallsSequential`：逐个 start → prepare → execute → finalize → end。
-///
-/// 每个调用结束后立刻发 `tool_execution_end` 与结果消息，因此事件顺序与调用顺序一致。
-/// `Immediate` 结果（未知工具、校验失败、被拦截、abort）不执行工具、没有 `durationMs`，
-/// 也不会调用 `afterToolCall`。
-///
-/// 每次准备调用前检查取消；剩余调用由批次入口补写结果消息。
-async fn execute_tool_calls_sequential(
-    current_context: &AgentContext,
-    assistant_message: &mut AssistantMessage,
-    tool_call_indices: &[usize],
-    hooks: &ToolCallHooks,
-    signal: Option<CancellationToken>,
-    emit: &AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let mut finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
-    let mut messages: Vec<ToolResultMessage> = Vec::new();
-
-    for &content_index in tool_call_indices {
-        if is_aborted(&signal) {
-            break;
-        }
-        // `tool_execution_start` 在准备之前发出：`args` 是尚未被 `prepareArguments` 改写的对象。
-        let start_call = tool_call_at(assistant_message, content_index);
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: start_call.id.clone(),
-            tool_name: start_call.name.clone(),
-            args: arguments_to_json(&start_call.arguments),
-        })
-        .await;
-
-        let preparation = prepare_tool_call(
-            current_context,
-            assistant_message,
-            Some(content_index),
-            &start_call,
-            hooks,
-            signal.clone(),
-            current_context.tools.as_deref().unwrap_or(&[]),
-        )
-        .await;
-        let finalized = match preparation {
-            PreparedToolCall::Immediate {
-                tool_call,
-                result,
-                is_error,
-            } => FinalizedToolCallOutcome {
-                tool_call,
-                result: *result,
-                is_error,
-                duration_ms: None,
-            },
-            prepared @ PreparedToolCall::Prepared { .. } => {
-                // TS 的 `emitToolExecutionUpdate(toolCall, emit)` 捕获的是原始调用对象
-                // （`prepareArguments` 的就地改写已经反映在它的 `arguments` 上）。
-                let on_update = emit_tool_execution_update(prepared.tool_call(), emit);
-                let executed =
-                    execute_prepared_tool_call(&prepared, signal.clone(), &on_update).await;
-                finalize_executed_tool_call(
-                    current_context,
-                    assistant_message,
-                    &prepared,
-                    executed,
-                    hooks,
-                    signal.clone(),
-                )
-                .await
-            }
-        };
-
-        emit_tool_execution_end(&finalized, emit).await;
-        let tool_result_message = create_tool_result_message(&finalized);
-        emit_tool_result_message(&tool_result_message, emit).await;
-        finalized_calls.push(finalized);
-        messages.push(tool_result_message);
-    }
-
-    ExecutedToolCallBatch {
-        messages,
-        terminate: should_terminate_tool_batch(&finalized_calls),
-    }
-}
-
-/// 并行批次的条目：立即结果或延迟执行的已准备调用。
-///
-/// `Immediate` 在预检阶段就已经收尾并发出 `tool_execution_end`；`Deferred` 留到并发阶段
-/// 才执行。装箱是为了避免枚举变体尺寸失衡（`PreparedToolCall` 明显更大）。
-enum ParallelEntry {
-    Immediate(Box<FinalizedToolCallOutcome>),
-    Deferred(Box<PreparedToolCall>),
-}
-
-/// `executeToolCallsParallel`：先顺序预检，再并发执行所有已准备好的调用。
-///
-/// 三个阶段：
-/// 1. 顺序地对每个调用发 `tool_execution_start` 并 `prepare_tool_call`。立即结果在这里就
-///    发 `tool_execution_end`（可能与后续调用的 start 交错）；每步之后检查取消，可能 break。
-/// 2. 按源顺序把条目变成 future：立即结果直接完成，deferred 条目交给
-///    `run_prepared_tool_call`；由 `join_all_ordered` 在同一个任务里并发轮询。
-/// 3. 等全部完成后，按**源顺序**构造结果消息并发送；而 `tool_execution_end` 的顺序由各
-///    future 的实际完成顺序决定（测试
-///    `should_emit_tool_execution_end_in_completion_order_but_persist_tool_results_in_source_order`
-///    锁定这一点）。
-///
-/// 已取消的 token 会让尚未开始的 deferred 调用在 `run_prepared_tool_call` 开头直接产出
-/// `Operation aborted`。
-async fn execute_tool_calls_parallel(
-    current_context: &AgentContext,
-    assistant_message: &mut AssistantMessage,
-    tool_call_indices: &[usize],
-    hooks: &ToolCallHooks,
-    signal: Option<CancellationToken>,
-    emit: &AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let mut entries: Vec<ParallelEntry> = Vec::new();
-
-    // 预检阶段：顺序地 start + prepare；立即结果（未知工具、校验失败、被拦截、已 abort）
-    // 在这里就发出 tool_execution_end。
-    for &content_index in tool_call_indices {
-        if is_aborted(&signal) {
-            break;
-        }
-        let start_call = tool_call_at(assistant_message, content_index);
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: start_call.id.clone(),
-            tool_name: start_call.name.clone(),
-            args: arguments_to_json(&start_call.arguments),
-        })
-        .await;
-
-        let preparation = prepare_tool_call(
-            current_context,
-            assistant_message,
-            Some(content_index),
-            &start_call,
-            hooks,
-            signal.clone(),
-            current_context.tools.as_deref().unwrap_or(&[]),
-        )
-        .await;
-        match preparation {
-            PreparedToolCall::Immediate {
-                tool_call,
-                result,
-                is_error,
-            } => {
-                let finalized = FinalizedToolCallOutcome {
-                    tool_call,
-                    result: *result,
-                    is_error,
-                    duration_ms: None,
-                };
-                emit_tool_execution_end(&finalized, emit).await;
-                entries.push(ParallelEntry::Immediate(Box::new(finalized)));
-            }
-            prepared @ PreparedToolCall::Prepared { .. } => {
-                entries.push(ParallelEntry::Deferred(Box::new(prepared)));
-            }
-        }
-    }
-
-    // `Promise.all(...)`：按源顺序启动，全部并发跑，结果按源顺序收集。
-    //
-    // 延迟闭包在 TS 里捕获 `assistantMessage` 的**引用**，执行时能看到预检阶段所有
-    // `prepareArguments` 的就地改写，因此这里在预检全部结束后再克隆消息。
-    let mut futures: Vec<BoxFuture<'static, FinalizedToolCallOutcome>> =
-        Vec::with_capacity(entries.len());
-    for entry in entries {
-        match entry {
-            ParallelEntry::Immediate(finalized) => {
-                futures.push(Box::pin(async move { *finalized }));
-            }
-            ParallelEntry::Deferred(prepared) => {
-                let future = run_prepared_tool_call(
-                    *prepared,
-                    current_context.clone(),
-                    assistant_message.clone(),
-                    hooks.clone(),
-                    signal.clone(),
-                    emit.clone(),
-                );
-                futures.push(Box::pin(future));
-            }
-        }
-    }
-    let ordered_finalized_calls = join_all_ordered(futures).await;
-
-    let mut messages: Vec<ToolResultMessage> = Vec::with_capacity(ordered_finalized_calls.len());
-    for finalized in &ordered_finalized_calls {
-        let tool_result_message = create_tool_result_message(finalized);
-        emit_tool_result_message(&tool_result_message, emit).await;
-        messages.push(tool_result_message);
-    }
-
-    ExecutedToolCallBatch {
-        messages,
-        terminate: should_terminate_tool_batch(&ordered_finalized_calls),
-    }
-}
-
-/// 并行执行一个已准备好的工具调用（延迟闭包的函数体）。
-///
-/// TS 闭包捕获的循环变量 `toolCall` 就是 `prepared.toolCall`（原始对象，可能被
-/// `prepareArguments` 就地改写）：`tool_execution_update` 的 `args`、abort 结果与
-/// `afterToolCall` 的 `toolCall` 都用它，而不是校验用的 `args`。
-///
-/// 取消检查只在开头做一次：已取消则直接产出 `Operation aborted`（`durationMs` 为
-/// `None`），不执行工具、不调用 `afterToolCall`，但仍发 `tool_execution_end`。
-async fn run_prepared_tool_call(
-    prepared: PreparedToolCall,
-    current_context: AgentContext,
-    assistant_message: AssistantMessage,
-    hooks: ToolCallHooks,
-    signal: Option<CancellationToken>,
-    emit: AgentEventSink,
-) -> FinalizedToolCallOutcome {
-    if is_aborted(&signal) {
-        let finalized = FinalizedToolCallOutcome {
-            tool_call: prepared.tool_call().clone(),
-            result: create_error_tool_result("Operation aborted"),
-            is_error: true,
-            duration_ms: None,
-        };
-        emit_tool_execution_end(&finalized, &emit).await;
-        return finalized;
-    }
-    let on_update = emit_tool_execution_update(prepared.tool_call(), &emit);
-    let executed = execute_prepared_tool_call(&prepared, signal.clone(), &on_update).await;
-    let finalized = finalize_executed_tool_call(
-        &current_context,
-        &assistant_message,
-        &prepared,
-        executed,
-        &hooks,
-        signal.clone(),
-    )
-    .await;
-    emit_tool_execution_end(&finalized, &emit).await;
-    finalized
-}
-
-/// `finalizedCalls.length > 0 && every(f => f.result.terminate === true)`。
-///
-/// 空批次返回 `false`：没有工具调用的正常 turn 不应被当成“终止”。
-fn should_terminate_tool_batch(finalized_calls: &[FinalizedToolCallOutcome]) -> bool {
-    !finalized_calls.is_empty()
-        && finalized_calls
-            .iter()
-            .all(|finalized| finalized.result.terminate == Some(true))
 }
 
 /// `prepareToolCallArguments`：调用 `prepareArguments` 并区分「返回同一对象」与「返回新值」。
@@ -2351,8 +1268,8 @@ fn validate_prepared_tool_arguments(
 /// `prepareToolCall`：查工具、预处理参数、写回 assistant 消息、校验、`beforeToolCall`。
 ///
 /// `content_index` 是调用方已知的内容块下标；为 `None` 时按 `tool_call.id` 在
-/// `assistant_message` 里查找（`run_tool_call` 的路径）。找不到工具就返回
-/// `Tool <name> not found` 的立即结果（`<name>` 处是实际工具名）。
+/// `assistant_message` 里查找（`run_tool_call` 的路径）。找不到工具就立即返回错误，
+/// 并在有相近的可用工具时提供纠错建议。
 ///
 /// 顺序：
 /// 1. `prepareArguments`（可选）就地改写参数；结果先写回 assistant 消息里的内容块，
@@ -2378,9 +1295,9 @@ async fn prepare_tool_call(
     let Some(tool) = tools.iter().find(|tool| tool.name == tool_call.name) else {
         return PreparedToolCall::Immediate {
             tool_call: tool_call.clone(),
-            result: Box::new(create_error_tool_result(format!(
-                "Tool {} not found",
-                tool_call.name
+            result: Box::new(create_error_tool_result(unknown_tool_message(
+                &tool_call.name,
+                tools,
             ))),
             is_error: true,
         };
@@ -2419,7 +1336,7 @@ async fn prepare_tool_call(
     // `execute()`，不再校验。Rust 用共享句柄承载同一份参数（见 [`ToolArguments`]）。
     let args = ToolArguments::new(validated_args);
     if let Some(before_tool_call) = &hooks.before_tool_call {
-        let before_result = before_tool_call(
+        let before_hook = before_tool_call(
             BeforeToolCallContext {
                 assistant_message: assistant_message.clone(),
                 tool_call: mutated_call.clone(),
@@ -2427,8 +1344,8 @@ async fn prepare_tool_call(
                 context: current_context.clone(),
             },
             signal.clone(),
-        )
-        .await;
+        );
+        let before_result = wait_or_cancel(before_hook, signal.as_ref()).await.flatten();
         if is_aborted(&signal) {
             return PreparedToolCall::Immediate {
                 tool_call: mutated_call,
@@ -2464,7 +1381,8 @@ async fn prepare_tool_call(
     PreparedToolCall::Prepared {
         tool_call: mutated_call,
         tool: Box::new(tool),
-        args,
+        // Freeze the exact arguments used both by the scheduler and by the executor.
+        args: args.get(),
     }
 }
 
@@ -2625,17 +1543,23 @@ async fn execute_prepared_tool_call(
         })
     };
 
-    // 工具拿到的是 `args` 的当前值（`beforeToolCall` 可能已改写），且不再校验。
-    let executor = tool.execute.clone();
     let executor_future = async {
-        let result = executor
-            .execute(
-                &tool_call.id,
-                args.get(),
-                signal.as_ref(),
-                Some(update_callback),
-            )
-            .await;
+        let execution = AssertUnwindSafe(async {
+            tool.execute
+                .execute(
+                    &tool_call.id,
+                    args.clone(),
+                    signal.as_ref(),
+                    Some(update_callback),
+                )
+                .await
+        })
+        .catch_unwind();
+        let result = match wait_or_cancel(execution, signal.as_ref()).await {
+            Some(Ok(result)) => result.map_err(|error| error.message),
+            Some(Err(_)) => Err("Tool execution panicked".to_owned()),
+            None => Err("Operation aborted".to_owned()),
+        };
         // 计时只覆盖 `execute()` 的 await，不含钩子与更新回调。
         let duration_ms = elapsed();
         // 工具已 settle：停止接受新回调；drain 循环会在 `in_flight` 归零、事件排空后退出。
@@ -2648,8 +1572,12 @@ async fn execute_prepared_tool_call(
         (result, duration_ms)
     };
     // 执行与更新派发并发推进：更新在工具运行期间送达，而不是 settle 后集中补发。
-    let ((result, duration_ms), ()) =
-        tokio::join!(executor_future, drain_tool_updates(updates.clone()));
+    let drain = AssertUnwindSafe(drain_tool_updates(updates.clone())).catch_unwind();
+    let ((result, duration_ms), drained) =
+        tokio::join!(executor_future, wait_or_cancel(drain, signal.as_ref()));
+    if matches!(drained, Some(Err(_))) {
+        tracing::warn!(tool = %tool_call.name, "Tool update sink panicked");
+    }
 
     match result {
         Ok(result) => ExecutedToolCallOutcome {
@@ -2658,7 +1586,7 @@ async fn execute_prepared_tool_call(
             duration_ms,
         },
         Err(error) => ExecutedToolCallOutcome {
-            result: create_error_tool_result(error.message),
+            result: create_error_tool_result(error),
             is_error: true,
             duration_ms,
         },
@@ -2667,11 +1595,7 @@ async fn execute_prepared_tool_call(
 
 /// `finalizeExecutedToolCall`：`afterToolCall` 的逐字段合并（`??` 语义：`null` 等同缺省）。
 ///
-/// `assistant_message` 在两条路径上来源不同：并行路径是 `prepareArguments` 全部改写完成后
-/// `assistant_message.clone()` 的快照（`execute_tool_calls_parallel`），顺序路径则直接传入
-/// 当前的 `&mut assistant_message` 引用（`execute_tool_calls_sequential`），不是副本。
-/// `args` 在调用钩子时读取当前值。钩子返回 `None` 时原样保留执行结果。
-/// 钩子签名不可失败，因此不存在 TS 的 catch-转错误结果路径。
+/// The hook receives the argument snapshot used by the executor.
 async fn finalize_executed_tool_call(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
@@ -2691,22 +1615,27 @@ async fn finalize_executed_tool_call(
     let mut is_error = executed.is_error;
 
     if let Some(after_tool_call) = &hooks.after_tool_call {
-        let after_result = after_tool_call(
-            AfterToolCallContext {
-                assistant_message: assistant_message.clone(),
-                tool_call: tool_call.clone(),
-                args: args.get(),
-                result: result.clone(),
-                is_error,
-                context: current_context.clone(),
-            },
-            signal,
-        )
-        .await;
-        if let Some(after_result) = after_result {
-            let merged = merge_after_tool_call(result.clone(), is_error, after_result);
-            result = merged.0;
-            is_error = merged.1;
+        let hook = AssertUnwindSafe(async {
+            after_tool_call(
+                AfterToolCallContext {
+                    assistant_message: assistant_message.clone(),
+                    tool_call: tool_call.clone(),
+                    args: args.clone(),
+                    result: result.clone(),
+                    is_error,
+                    context: current_context.clone(),
+                },
+                signal.clone(),
+            )
+            .await
+        })
+        .catch_unwind();
+        match wait_or_cancel(hook, signal.as_ref()).await {
+            Some(Ok(Some(after_result))) => {
+                (result, is_error) = merge_after_tool_call(result, is_error, after_result);
+            }
+            Some(Err(_)) => tracing::warn!(tool = %tool_call.name, "After-tool hook panicked"),
+            _ => {}
         }
     }
 
@@ -2880,47 +1809,6 @@ fn is_aborted(signal: &Option<CancellationToken>) -> bool {
 /// 把工具结果写成事件字段用的 JSON（与 TS 事件里传对象等价）。
 fn to_json<T: serde::Serialize>(value: &T) -> JsonValue {
     serde_json::to_value(value).unwrap_or(JsonValue::Null)
-}
-
-/// `Promise.all` 语义的并发等待：按源顺序轮询所有 future，全部完成时按源顺序返回。
-///
-/// 不引入额外依赖（`futures` 只是 dev-dependency）。
-///
-/// 所有 future 在**同一个任务**里协作式轮询：每次唤醒都按索引顺序 poll 尚未完成的
-/// future。它们可以并发等待 I/O，但不会占用多个线程；某个 future 内部同步阻塞会拖住
-/// 整批。返回顺序固定为输入顺序，与完成顺序无关。
-///
-/// 任一 future panic 会沿 `poll_fn` 直接展开，剩余 future 被丢弃（没有 catch）。
-async fn join_all_ordered<T>(futures: Vec<BoxFuture<'static, T>>) -> Vec<T> {
-    let mut futures = futures;
-    let mut results: Vec<Option<T>> = (0..futures.len()).map(|_| None).collect();
-    let mut remaining = futures.len();
-    if remaining == 0 {
-        return Vec::new();
-    }
-    std::future::poll_fn(|context| {
-        for (index, future) in futures.iter_mut().enumerate() {
-            // 已完成的 future 不能再 poll（poll 一个返回过 Ready 的 future 会 panic）。
-            if results[index].is_some() {
-                continue;
-            }
-            if let std::task::Poll::Ready(value) = future.as_mut().poll(context) {
-                results[index] = Some(value);
-                remaining -= 1;
-            }
-        }
-        if remaining == 0 {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
-    // `poll_fn` 只在 `remaining == 0` 时返回 `Ready(())`，所以每个槽位都必然被填过。
-    results
-        .into_iter()
-        .map(|result| result.expect("every future completed before poll_fn returned Ready"))
-        .collect()
 }
 
 /// 当前 Unix 毫秒时间戳；系统时间早于 epoch 时返回 0。

@@ -254,6 +254,7 @@ fn full_definition(execute: Arc<dyn ToolDefinitionExecute>) -> ToolDefinition {
         prompt_guidelines: Some(vec!["guideline".to_owned()]),
         parameters: json!({ "type": "object", "properties": {} }),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: None,
         prepare_arguments: Some(Arc::new(|args: &mut JsonValue| {
             if let Some(object) = args.as_object_mut() {
@@ -270,7 +271,9 @@ fn full_definition(execute: Arc<dyn ToolDefinitionExecute>) -> ToolDefinition {
         prepare_loadout: None,
         execution_mode: Some(ToolExecutionMode::Sequential),
         execute,
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }

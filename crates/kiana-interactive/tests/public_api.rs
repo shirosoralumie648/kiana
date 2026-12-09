@@ -1,13 +1,11 @@
 //! 公开面编译期测试（`ARCHITECTURE.md` §5.1/§5.5、spec ca-interactive-mode §5.1、
 //! spec ca-interactive-components §5.2）。
 //!
-//! 本文件只做两件事：
+//! 本文件检查两类公开契约：
 //! 1. 让每个应导出的名字以**类型位置**出现一次（`Option<T>` 不需要构造，也没有副作用），
 //!    从而在编译期证明它确实从 crate 根可见；
 //! 2. 用 `type_name` 比较路径，证明 crate 根 / barrel 的再导出与子模块里的定义是**同一项**
 //!    （不是副本）。
-//!
-//! 不执行任何渲染、I/O 或主题初始化；所有断言与运行环境无关。
 
 #![allow(clippy::let_underscore_untyped)]
 
@@ -21,7 +19,6 @@ use std::any::type_name_of_val;
 #[test]
 fn component_barrel_types_resolve_from_crate_root() {
     // 消息组件。
-    let _: Option<kiana_interactive::ArminComponent> = None;
     let _: Option<kiana_interactive::AssistantMessageComponent> = None;
     let _: Option<kiana_interactive::BashExecutionComponent> = None;
     let _: Option<kiana_interactive::BranchSummaryMessageComponent> = None;
@@ -46,19 +43,15 @@ fn component_barrel_types_resolve_from_crate_root() {
     let _: Option<kiana_interactive::ModelsCallbacks> = None;
     let _: Option<kiana_interactive::ModelsConfig> = None;
     let _: Option<kiana_interactive::SessionSelectorComponent> = None;
-    let _: Option<kiana_interactive::SettingsCallbacks> = None;
-    let _: Option<kiana_interactive::SettingsConfig> = None;
-    let _: Option<kiana_interactive::SettingsSelectorComponent> = None;
     let _: Option<kiana_interactive::ShowImagesSelectorComponent> = None;
     let _: Option<kiana_interactive::ThemeSelectorComponent> = None;
     let _: Option<kiana_interactive::ThinkingSelectorComponent> = None;
     let _: Option<kiana_interactive::ToolExecutionComponent> = None;
     let _: Option<kiana_interactive::ToolExecutionOptions> = None;
-    let _: Option<kiana_interactive::TreeSelectorComponent> = None;
     let _: Option<kiana_interactive::TrustSelectorComponent> = None;
     let _: Option<kiana_interactive::UserMessageSelectorComponent> = None;
 
-    // kiana-ui-kit 的共用渲染小件（TS 文件在 components/ 下）。
+    // kiana-tui::ui_kit 的共用渲染小件（TS 文件在 components/ 下）。
     let _: Option<kiana_interactive::BorderedLoader> = None;
     let _: Option<kiana_interactive::DynamicBorder> = None;
     let _: Option<kiana_interactive::RenderDiffOptions> = None;
@@ -70,11 +63,8 @@ fn component_barrel_types_resolve_from_crate_root() {
     // 基础设施 / 非 barrel 的公开件（§2.1 要求可访问，Rust 侧以 pub 暴露）。
     let _: Option<kiana_interactive::FooterComponent> = None;
     let _: Option<kiana_interactive::CustomEntryComponent> = None;
-    let _: Option<kiana_interactive::EarendilAnnouncementComponent> = None;
     let _: Option<kiana_interactive::SelectSubmenu> = None;
     let _: Option<kiana_interactive::SteppedSubmenu> = None;
-    let _: Option<kiana_interactive::EasterEgg3dAnimation> = None;
-    let _: Option<kiana_interactive::EasterEgg3d> = None;
     let _: Option<kiana_interactive::AuthSelectorProvider> = None;
     let _: Option<kiana_interactive::RadiusOption> = None;
 
@@ -93,12 +83,6 @@ fn component_barrel_types_resolve_from_crate_root() {
     let _: Option<kiana_interactive::NameFilter> = None;
     let _: Option<kiana_interactive::ParsedSearchQuery> = None;
     let _: Option<kiana_interactive::MatchResult> = None;
-
-    // 常量。
-    let _: usize = kiana_interactive::ARMIN_WIDTH;
-    let _: usize = kiana_interactive::ARMIN_HEIGHT;
-    assert_eq!(kiana_interactive::ARMIN_WIDTH, 31);
-    assert_eq!(kiana_interactive::ARMIN_HEIGHT, 36);
 }
 
 // ---------------------------------------------------------------------------
@@ -134,12 +118,6 @@ fn exported_functions_resolve_from_crate_root() {
     let _ = kiana_interactive::create_mermaid_markdown_transformer;
     let _ = kiana_interactive::create_markdown_transform;
 
-    // 3D 彩蛋。
-    let _ = kiana_interactive::play_kiana_logo_3d;
-    let _ = kiana_interactive::play_armin_3d;
-    let _ = kiana_interactive::play_easter_egg_3d;
-    let _ = kiana_interactive::is_armin_pixel;
-
     // 选择器辅助函数。
     let _ = kiana_interactive::format_auth_selector_provider_type;
     let _ = kiana_interactive::format_auth_selector_provider_status;
@@ -157,6 +135,30 @@ fn exported_functions_resolve_from_crate_root() {
     let _ = kiana_interactive::format_resume_command;
     let _ = kiana_interactive::create_interactive_tui;
     let _ = kiana_interactive::create_interactive_tui_reference;
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_timer_dispatches_from_the_interactive_task_set() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use kiana_interactive::components::local_timer::LocalTimer;
+    use kiana_tui::tui::Timer;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let running = Rc::new(Cell::new(true));
+            let mut timer = LocalTimer::new(Rc::clone(&running));
+            let (sent, received) = tokio::sync::oneshot::channel();
+            timer.set(1, Box::new(move || sent.send(()).expect("timer receiver")));
+            tokio::time::timeout(Duration::from_secs(1), received)
+                .await
+                .expect("timer elapsed")
+                .expect("timer callback delivered");
+            assert!(running.get());
+        })
+        .await;
 }
 
 /// `create_login_menu_selector` 带 `impl FnMut` 参数，不能直接按 fn item 引用；
@@ -197,10 +199,6 @@ fn create_login_menu_selector_signature_is_public() {
 fn crate_root_reexports_are_the_same_items_as_the_submodules() {
     // components/index.ts 的成员。
     assert_eq!(
-        type_name::<kiana_interactive::ArminComponent>(),
-        type_name::<kiana_interactive::components::armin::ArminComponent>()
-    );
-    assert_eq!(
         type_name::<kiana_interactive::components::index::AssistantMessageComponent>(),
         type_name::<kiana_interactive::components::assistant_message::AssistantMessageComponent>()
     );
@@ -217,56 +215,56 @@ fn crate_root_reexports_are_the_same_items_as_the_submodules() {
         type_name::<kiana_interactive::components::tool_execution::ToolExecutionOptions>()
     );
 
-    // kiana-ui-kit 的 9 个共用小件：再导出即 kiana-ui-kit 里的定义。
+    // kiana-tui::ui_kit 的 9 个共用小件：再导出即 kiana-tui::ui_kit 里的定义。
     assert_eq!(
         type_name::<kiana_interactive::BorderedLoader>(),
-        type_name::<kiana_ui_kit::bordered_loader::BorderedLoader>()
+        type_name::<kiana_tui::ui_kit::bordered_loader::BorderedLoader>()
     );
     assert_eq!(
         type_name::<kiana_interactive::DynamicBorder>(),
-        type_name::<kiana_ui_kit::dynamic_border::DynamicBorder>()
+        type_name::<kiana_tui::ui_kit::dynamic_border::DynamicBorder>()
     );
     assert_eq!(
         type_name::<kiana_interactive::RenderDiffOptions>(),
-        type_name::<kiana_ui_kit::diff::RenderDiffOptions>()
+        type_name::<kiana_tui::ui_kit::diff::RenderDiffOptions>()
     );
     assert_eq!(
         type_name::<kiana_interactive::VisualTruncateResult>(),
-        type_name::<kiana_ui_kit::visual_truncate::VisualTruncateResult>()
+        type_name::<kiana_tui::ui_kit::visual_truncate::VisualTruncateResult>()
     );
     assert_eq!(
         type_name::<kiana_interactive::CountdownTimer>(),
-        type_name::<kiana_ui_kit::countdown_timer::CountdownTimer>()
+        type_name::<kiana_tui::ui_kit::countdown_timer::CountdownTimer>()
     );
     assert_eq!(
         type_name::<kiana_interactive::ThemedText>(),
-        type_name::<kiana_ui_kit::themed_text::ThemedText>()
+        type_name::<kiana_tui::ui_kit::themed_text::ThemedText>()
     );
     assert_eq!(
         type_name::<kiana_interactive::VisualLinePreview>(),
-        type_name::<kiana_ui_kit::visual_truncate::VisualLinePreview>()
+        type_name::<kiana_tui::ui_kit::visual_truncate::VisualLinePreview>()
     );
 
     // 函数：根、barrel、源模块是同一个 fn item。
     assert_eq!(
         type_name_of_val(&kiana_interactive::render_diff),
-        type_name_of_val(&kiana_ui_kit::diff::render_diff)
+        type_name_of_val(&kiana_tui::ui_kit::diff::render_diff)
     );
     assert_eq!(
         type_name_of_val(&kiana_interactive::components::index::key_hint),
-        type_name_of_val(&kiana_ui_kit::keybinding_hints::key_hint)
+        type_name_of_val(&kiana_tui::ui_kit::keybinding_hints::key_hint)
     );
     assert_eq!(
         type_name_of_val(&kiana_interactive::key_text),
-        type_name_of_val(&kiana_ui_kit::keybinding_hints::key_text)
+        type_name_of_val(&kiana_tui::ui_kit::keybinding_hints::key_text)
     );
     assert_eq!(
         type_name_of_val(&kiana_interactive::raw_key_hint),
-        type_name_of_val(&kiana_ui_kit::keybinding_hints::raw_key_hint)
+        type_name_of_val(&kiana_tui::ui_kit::keybinding_hints::raw_key_hint)
     );
     assert_eq!(
         type_name_of_val(&kiana_interactive::truncate_to_visual_lines),
-        type_name_of_val(&kiana_ui_kit::visual_truncate::truncate_to_visual_lines)
+        type_name_of_val(&kiana_tui::ui_kit::visual_truncate::truncate_to_visual_lines)
     );
     assert_eq!(
         type_name_of_val(&kiana_interactive::format_tokens),
@@ -278,11 +276,6 @@ fn crate_root_reexports_are_the_same_items_as_the_submodules() {
             &kiana_interactive::components::session_selector_search::parse_search_query
         )
     );
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::play_armin_3d),
-        type_name_of_val(&kiana_interactive::components::easter_egg_3d::play_armin_3d)
-    );
-
     // modes/index.ts 的交互侧与 interactive-mode.ts 是同一项。
     assert_eq!(
         type_name::<kiana_interactive::InteractiveMode>(),

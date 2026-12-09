@@ -118,6 +118,30 @@ fn record_counts(requests: &[CapturedRequest]) -> [usize; 3] {
     counts
 }
 
+fn failed_record_counts(exporter: &OtlpExporter) -> [u64; 3] {
+    [OtlpSignal::Traces, OtlpSignal::Metrics, OtlpSignal::Logs]
+        .map(|signal| exporter.dropped_count(signal, DropReason::ExportFailed))
+}
+
+async fn assert_no_duplicate_records(
+    telemetry: &SessionTelemetry,
+    exporter: &OtlpExporter,
+    collector: Option<&Collector>,
+) {
+    let before = failed_record_counts(exporter);
+    let next = telemetry.flush().await;
+    if collector.is_some() {
+        assert_eq!(next.attempted_requests, 0);
+    } else {
+        // The failed export leaves a drop-counter metric pending. It can retry without
+        // re-enqueueing any trace, application metric, or log records.
+        assert_eq!(next.attempted_requests, 1, "{next:?}");
+        assert_eq!(next.failures.len(), 1, "{next:?}");
+        assert!(next.failures[0].contains("metrics:"), "{next:?}");
+        assert_eq!(failed_record_counts(exporter), before);
+    }
+}
+
 #[tokio::test]
 async fn periodic_export_counts() {
     run(async {
@@ -141,6 +165,8 @@ async fn periodic_export_counts() {
             requests.extend(collector.take_requests());
             assert_eq!(requests.len(), 5);
             assert_eq!(record_counts(&requests), [3, 1, 1]);
+        } else {
+            assert_eq!(failed_record_counts(&exporter), [3, 1, 1]);
         }
         telemetry.export_tick().await;
         if let Some(collector) = &mut collector {
@@ -148,6 +174,8 @@ async fn periodic_export_counts() {
                 collector.take_requests().is_empty(),
                 "fourth tick must be empty"
             );
+        } else {
+            assert_eq!(failed_record_counts(&exporter), [3, 1, 1]);
         }
 
         record_metric(&telemetry);
@@ -157,14 +185,9 @@ async fn periodic_export_counts() {
             assert_eq!(requests.len(), 6);
             assert_eq!(record_counts(&requests), [3, 2, 1]);
         } else {
-            assert!(
-                exporter
-                    .last_export_error()
-                    .expect("final export attempted")
-                    .contains("metrics:")
-            );
+            assert_eq!(failed_record_counts(&exporter), [3, 2, 1]);
         }
-        assert_eq!(telemetry.flush().await.attempted_requests, 0);
+        assert_no_duplicate_records(&telemetry, &exporter, collector.as_ref()).await;
         for signal in OtlpSignal::ALL {
             assert_eq!(exporter.dropped_count(signal, DropReason::Cancelled), 0);
         }
@@ -186,18 +209,15 @@ async fn flush_does_not_duplicate() {
             assert_eq!(requests.len(), 1);
             assert_eq!(record_counts(&requests), [1, 0, 0]);
         } else {
-            assert!(
-                exporter
-                    .last_export_error()
-                    .expect("span export attempted")
-                    .contains("traces:")
-            );
+            assert_eq!(failed_record_counts(&exporter), [1, 0, 0]);
         }
         session_runtime(&harness).dispose().await;
         if let Some(collector) = &mut collector {
             assert!(collector.take_requests().is_empty());
+        } else {
+            assert_eq!(failed_record_counts(&exporter), [1, 0, 0]);
         }
-        assert_eq!(telemetry.flush().await.attempted_requests, 0);
+        assert_no_duplicate_records(&telemetry, &exporter, collector.as_ref()).await;
         assert_eq!(
             exporter.dropped_count(OtlpSignal::Traces, DropReason::Cancelled),
             0
@@ -221,22 +241,12 @@ async fn interval_fires_at_configured_period() {
 
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
-        assert!(
-            exporter
-                .last_export_error()
-                .expect("periodic export attempted")
-                .contains("metrics:")
-        );
+        assert_eq!(failed_record_counts(&exporter), [0, 1, 0]);
         assert!(telemetry.memory().unwrap().get_metrics().is_empty());
 
         record_span(&telemetry).await;
         runtime.dispose().await;
-        assert!(
-            exporter
-                .last_export_error()
-                .expect("final export attempted")
-                .contains("traces:")
-        );
+        assert_eq!(failed_record_counts(&exporter), [1, 1, 0]);
         assert_eq!(
             exporter.dropped_count(OtlpSignal::Traces, DropReason::Cancelled),
             0

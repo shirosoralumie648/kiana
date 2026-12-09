@@ -43,8 +43,7 @@
 //! # 同步 I/O 与 async
 //!
 //! [`resolve_project_trusted`] 是 async 函数（需要 await 扩展与 UI），但 [`ProjectTrustStore`]
-//! 的读写是同步的。锁竞争时，`auth::lock` 最多尝试 10 次，两次尝试之间用 `std::thread::sleep`
-//! 睡眠 20 ms（最多睡眠 9 次），占用调用者的执行器线程。无竞争时只有普通文件 I/O。
+//! 的读写是同步的。读取直接打开原子快照。同步写入竞争时最多尝试 10 次，重试间隔 20 ms。
 
 use std::sync::Arc;
 

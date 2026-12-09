@@ -12,7 +12,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     let changelog = dir.path().join("CHANGELOG.md");
     std::fs::write(
         &changelog,
-        "# Changelog\n\n## [1.2.10] - 2026-11-20\nCurrent release.\n\n## 1.2.9\nEarlier release.\n",
+        "# Changelog\n\n## 1.2.9\nEarlier release.\n\n## [1.2.10] - 2026-11-20\nCurrent release.\n",
     )
     .unwrap();
     (dir, changelog)
@@ -61,9 +61,9 @@ async fn json_contract() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn slash_dispatch_renders_the_friendly_missing_version() {
+async fn slash_dispatch_renders_a_missing_version_and_the_supported_usage() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(
             host.runtime,
@@ -77,6 +77,11 @@ async fn slash_dispatch_renders_the_friendly_missing_version() {
             mode.chat_render_text()
                 .contains("No release notes found for 9999.0.0.")
         );
+        assert_eq!(mode.test_pending_user_input_count(), 0);
+        mode.test_dispatch_submit("/release-notes --since");
+        let chat = mode.chat_render_text();
+        assert!(chat.contains("expected all, latest, a version, --since VERSION, or FROM..TO"));
+        assert!(chat.contains("[all|latest|VERSION|--since VERSION|FROM..TO] [--json]"));
         assert_eq!(mode.test_pending_user_input_count(), 0);
     })
     .await;

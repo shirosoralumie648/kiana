@@ -19,12 +19,12 @@ use kiana_interactive::components::extension_input::{
 use kiana_interactive::components::extension_selector::{
     ExtensionSelectorComponent, ExtensionSelectorOptions,
 };
-use kiana_theme::init_theme;
 use kiana_tui::components::editor::EditorTui;
 use kiana_tui::keybindings::{
     KeybindingsConfig as TuiKeybindingsConfig, KeybindingsManager, set_keybindings,
 };
 use kiana_tui::terminal_colors::{ProgramStatus, Terminal, TerminalColors};
+use kiana_tui::theme::init_theme;
 use kiana_tui::tui::{
     Component, FocusTarget, Focusable, InputListenerId, OverlayBounds, OverlayHandle,
     OverlayOptions, OverlayUnfocusOptions, Tui, TuiInputListener, TuiMode, TuiMouseButton,
@@ -101,6 +101,7 @@ fn mouse_event(
 struct FakeTui {
     children: Vec<Box<dyn Component>>,
     focus: Option<FocusTarget>,
+    busy: Rc<Cell<bool>>,
     stops: Rc<Cell<usize>>,
     starts: Rc<Cell<usize>>,
     forced_renders: Rc<Cell<usize>>,
@@ -131,6 +132,10 @@ impl Component for FakeTui {
 }
 
 impl Tui for FakeTui {
+    fn busy(&self) -> bool {
+        self.busy.get()
+    }
+
     fn mode(&self) -> TuiMode {
         TuiMode::Regular
     }
@@ -185,6 +190,10 @@ impl Tui for FakeTui {
     }
 
     fn stop(&mut self, _options: TuiStopOptions) {
+        assert!(
+            !self.busy.get(),
+            "cannot stop while dispatching terminal input"
+        );
         self.stops.set(self.stops.get() + 1);
     }
 
@@ -244,7 +253,7 @@ impl Terminal for FakeTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
     fn write(&mut self, data: &str) {
@@ -272,6 +281,7 @@ impl Terminal for FakeTerminal {
 
 struct TuiHarness {
     tui: Rc<RefCell<dyn Tui>>,
+    busy: Rc<Cell<bool>>,
     stops: Rc<Cell<usize>>,
     starts: Rc<Cell<usize>>,
     forced_renders: Rc<Cell<usize>>,
@@ -280,6 +290,7 @@ struct TuiHarness {
 type PendingEditorTask = Rc<RefCell<Option<Pin<Box<dyn std::future::Future<Output = ()>>>>>>;
 
 fn fake_tui() -> TuiHarness {
+    let busy = Rc::new(Cell::new(false));
     let stops = Rc::new(Cell::new(0));
     let starts = Rc::new(Cell::new(0));
     let forced_renders = Rc::new(Cell::new(0));
@@ -287,6 +298,7 @@ fn fake_tui() -> TuiHarness {
     let s = Rc::clone(&starts);
     let f = Rc::clone(&forced_renders);
     let tui: Rc<RefCell<dyn Tui>> = Rc::new(RefCell::new(FakeTui {
+        busy: Rc::clone(&busy),
         stops: c,
         starts: s,
         forced_renders: f,
@@ -294,6 +306,7 @@ fn fake_tui() -> TuiHarness {
     }));
     TuiHarness {
         tui,
+        busy,
         stops,
         starts,
         forced_renders,
@@ -696,7 +709,7 @@ fn extension_editor_ctrl_g_runs_the_external_editor_between_stop_and_start() {
 }
 
 #[test]
-fn extension_editor_external_failure_keeps_the_text_and_still_restarts_the_tui() {
+fn extension_editor_defers_stopping_a_busy_tui_and_restarts_it_on_failure() {
     theme();
     install_keybindings();
     let harness = fake_tui();
@@ -725,7 +738,10 @@ fn extension_editor_external_failure_keeps_the_text_and_still_restarts_the_tui()
         *pending_log.borrow_mut() = Some(future);
     }));
 
+    harness.busy.set(true);
     editor.handle_input("\x07");
+    assert_eq!(harness.stops.get(), 0);
+    harness.busy.set(false);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -230,7 +230,19 @@ async fn resolver_default_matches_session_default() {
             false,
         ),
         (
-            json!({"alwaysThinkingEnabled": false, "thinkingBudgets": {"low": 0}}),
+            json!({"alwaysThinkingEnabled": false, "thinkingBudgets": {"xhigh": 400}}),
+            &ordinary,
+            Medium,
+            false,
+        ),
+        (
+            json!({"alwaysThinkingEnabled": false, "thinkingBudgets": {"max": 400}}),
+            &ordinary,
+            Medium,
+            false,
+        ),
+        (
+            json!({"alwaysThinkingEnabled": false, "thinkingBudgets": {"low": 0, "xhigh": 0, "max": 0}}),
             &ordinary,
             Off,
             false,

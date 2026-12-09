@@ -716,7 +716,7 @@ mod tests {
     fn parameters_serialize_in_typebox_key_order() {
         // TypeBox 的 `JSON.stringify(Type.Object({...}))` 键序：type、required、properties。
         assert_eq!(
-            serde_json::to_string(&calculate_parameters()).expect("serialize"),
+            kiana_json::stringify(&calculate_parameters()),
             r#"{"type":"object","required":["expression"],"properties":{"expression":{"type":"string","description":"The mathematical expression to evaluate"}}}"#
         );
     }

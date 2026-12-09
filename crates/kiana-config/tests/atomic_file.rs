@@ -6,6 +6,7 @@ use std::thread;
 use kiana_config::atomic_file::{
     AtomicWriteMode, acquire_lock_sync_with_retry, acquire_lock_sync_with_retry_at, write_atomic,
 };
+use kiana_config::settings::{FileSettingsStorage, SettingsScope, SettingsStorage};
 use tempfile::tempdir;
 
 #[cfg(unix)]
@@ -132,11 +133,11 @@ fn refuses_a_symlink_parent_directory() {
 }
 
 #[test]
-fn concurrent_read_modify_write_uses_the_existing_lock_directory() {
+fn concurrent_read_modify_write_shares_a_stable_lock_file() {
     const WRITERS: u64 = 4;
     let directory = tempdir().unwrap();
     let path = directory.path().join("mcp.json");
-    let lock = directory.path().join("mcp.json.lock");
+    let lock = directory.path().join("mcp.json.lockfile");
     write_atomic(&path, b"0", AtomicWriteMode::ProjectShared).unwrap();
 
     let start = Barrier::new(WRITERS as usize + 1);
@@ -160,7 +161,7 @@ fn concurrent_read_modify_write_uses_the_existing_lock_directory() {
                         Err(error) => panic!("unexpected lock error: {error}"),
                     }
                 };
-                assert!(lock.is_dir());
+                assert!(lock.is_file());
                 let count = read_json(path).as_u64().unwrap();
                 write_atomic(
                     path,
@@ -178,7 +179,24 @@ fn concurrent_read_modify_write_uses_the_existing_lock_directory() {
     });
 
     assert_eq!(read_json(&path), WRITERS);
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert!(lock.is_file());
+}
+
+#[test]
+fn reads_settings_while_a_writer_holds_the_lock() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().to_str().unwrap();
+    let storage = FileSettingsStorage::new(root, root);
+    let path = Path::new(storage.global_settings_path());
+    write_atomic(path, b"{}", AtomicWriteMode::Private).unwrap();
+    let _held = acquire_lock_sync_with_retry(path).unwrap();
+
+    storage
+        .with_lock(SettingsScope::Global, &mut |current| {
+            assert_eq!(current, Some("{}"));
+            Ok(None)
+        })
+        .unwrap();
 }
 
 fn read_json(path: &Path) -> serde_json::Value {

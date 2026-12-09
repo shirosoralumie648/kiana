@@ -48,12 +48,12 @@
 //!   `true`；否则不重试，响应原样返回，由 `check_response` 按状态分类成错误。
 //! - `crate::oauth` 的 `flow` / `discovery`：用 [`McpFetch`] 做发现与令牌请求。
 //! - `crate::transports::stdio` 与 `in_memory`：只用错误信封 [`McpTransportError`]。
-//! - 另一个 crate `kiana-builtin-extensions`：实现 [`AuthProvider`]（OAuth），并包装
+//! - 另一个 crate `kiana-extensions::builtins`：实现 [`AuthProvider`]（OAuth），并包装
 //!   [`McpFetch`] 给每次 OAuth 请求套一层超时。
 //!
 //! 由此，改 [`JsHeaders`] 的校验规则、改 `fetch` 的默认头或改错误 `name()`，都会同时波及
 //! MCP 传输与 OAuth 两条链路。`name()` 返回的字符串是跨 crate 的契约：例如
-//! `kiana-builtin-extensions` 的 `needs_sign_in` 经
+//! `kiana-extensions::builtins` 的 `needs_sign_in` 经
 //! [`McpTransportError::is_oauth_authorization_required`] 按
 //! `McpOAuthAuthorizationRequiredError` 这个名字分支。
 //!
@@ -61,8 +61,7 @@
 //!
 //! 1. 拒绝 GET/HEAD 带体（在发请求**之前**报 `TypeError`，与 `fetch` 规范一致）。
 //! 2. 把 `Method` 转成 `reqwest::Method`；请求体对应的 `content-type` 只在调用方没设时补齐。
-//! 3. 补齐 Node `fetch` 的默认头（`accept`、`accept-language`、`sec-fetch-mode`、
-//!    `user-agent`、`accept-encoding`）；调用方显式设置的同名头优先。
+//! 3. 补齐默认请求头，包括原生 `kiana-mcp/<version>` 用户代理。调用方显式设置的同名头优先。
 //! 4. `JsHeaders::try_to_header_map()`：头值里的控制字符到这一步才报 `TypeError`。
 //! 5. 在发请求**之前**算出绝对截止时刻 `deadline`；`send()` 外面套 `tokio::time::timeout`，
 //!    取消令牌用 `biased` 的 `select!` 与它竞争。
@@ -78,8 +77,7 @@
 //! - **取消优先**：两处 `select!`（发请求与读体）都是 `biased`，同一轮里取消信号已就绪时，
 //!   即使请求或读取也已完成，返回的仍是 `AbortError`。
 //! - **体只能读一次**：`bytes` / `text` / `json` 先把流取走再等待读取；取消、超时或流错误之后
-//!   `consumed` 已置位、`body` 已为 `None`，再读只会得到
-//!   `TypeError("Body is unusable: Body has already been read")`。
+//!   `body` 已为 `None`，再读会得到 `TypeError`，并提示复用第一次读取的数据。
 //! - **错误身份**：取消是 `AbortError`、`AbortSignal.timeout` 是 `TimeoutError`（两者都是
 //!   `DOMException` 身份）、网络失败是 `TypeError`、`json()` 的解析失败是 `SyntaxError`；
 //!   上层按 `name()` 分支，不要按消息文本判断。
@@ -95,6 +93,17 @@ use url::Url;
 
 use crate::jsonrpc::McpError;
 
+mod address_policy;
+mod reqwest_fetch;
+
+pub(crate) use address_policy::validate_remote_target;
+pub use reqwest_fetch::{DEFAULT_MAX_REDIRECTS, ReqwestFetch};
+
+tokio::task_local! {
+    // Keep the discovery scope when an existing wrapper forwards only `fetch`.
+    static FETCH_SOURCE: Url;
+}
+
 /// 传输层错误信封（TS 的 `Error` 家族）。
 ///
 /// `Display` == `error.message`（逐字）；[`McpTransportError::name`] == `error.name`。
@@ -107,6 +116,10 @@ pub struct McpTransportError {
 enum ErrorKind {
     /// `McpError` / `McpConnectionClosedError` / `McpTimeoutError` / `McpAbortError`。
     Mcp(McpError),
+    RequestTimeout {
+        error: Box<McpError>,
+        message: String,
+    },
     /// `McpHttpError` 家族：`name` 为三者之一，带 HTTP 状态与响应体摘录。
     Http {
         name: &'static str,
@@ -134,6 +147,24 @@ enum ErrorKind {
 }
 
 impl McpTransportError {
+    /// Keep the typed timeout payload while describing the request for callers.
+    pub(crate) fn request_timeout(timeout_ms: u64, method: &str, tool_name: Option<&str>) -> Self {
+        let error = McpError::Timeout { timeout_ms };
+        let request = match tool_name {
+            Some(name) => format!("{method:?} (tool {name:?})"),
+            None => format!("{method:?}"),
+        };
+        let message = format!(
+            "{error} while waiting for {request}. Check that the MCP server is responding or increase the request timeout."
+        );
+        Self {
+            kind: ErrorKind::RequestTimeout {
+                error: Box::new(error),
+                message,
+            },
+        }
+    }
+
     /// `new Error(message)`（`name === "Error"`）。
     pub fn new(message: impl Into<String>) -> Self {
         McpTransportError {
@@ -240,6 +271,7 @@ impl McpTransportError {
     pub fn name(&self) -> &'static str {
         match &self.kind {
             ErrorKind::Mcp(error) => error.name(),
+            ErrorKind::RequestTimeout { error, .. } => error.name(),
             ErrorKind::Http { name, .. } => name,
             ErrorKind::Dom { name, .. } => name,
             ErrorKind::Syntax { .. } => "SyntaxError",
@@ -249,30 +281,16 @@ impl McpTransportError {
         }
     }
 
-    /// `error.message`（`Display` 同值；`McpTimeoutError` 的消息是拼出来的，因此返回 `String`）。
+    /// `error.message`（与 `Display` 同值）。
     pub fn message(&self) -> String {
-        match &self.kind {
-            ErrorKind::Mcp(error) => match error {
-                McpError::JsonRpc { message, .. } | McpError::ConnectionClosed { message } => {
-                    message.clone()
-                }
-                McpError::Aborted { message } => message.clone(),
-                McpError::Timeout { timeout_ms } => {
-                    format!("MCP request timed out after {timeout_ms}ms")
-                }
-            },
-            ErrorKind::Http { message, .. }
-            | ErrorKind::Dom { message, .. }
-            | ErrorKind::Syntax { message }
-            | ErrorKind::Plain { message, .. }
-            | ErrorKind::Named { message, .. } => message.clone(),
-        }
+        self.to_string()
     }
 
     /// 包装的 [`McpError`]（若有）。
     pub fn as_mcp(&self) -> Option<&McpError> {
         match &self.kind {
             ErrorKind::Mcp(error) => Some(error),
+            ErrorKind::RequestTimeout { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -367,9 +385,8 @@ impl McpTransportError {
     /// 上层（例如 coding-agent 的 abort 处理）按 `error.name` 分支，因此两者都必须命中。
     pub fn is_abort(&self) -> bool {
         match &self.kind {
-            ErrorKind::Mcp(error) => error.is_abort(),
             ErrorKind::Dom { name, .. } => *name == "AbortError",
-            _ => false,
+            _ => self.as_mcp().is_some_and(McpError::is_abort),
         }
     }
 
@@ -397,9 +414,12 @@ impl McpTransportError {
         }
     }
 
-    /// `TypeError("Body is unusable: Body has already been read")`（Node 的 `Response`）。
+    /// 响应体已经读完或丢弃，无法再次读取。
     pub fn body_unusable() -> Self {
-        McpTransportError::network("Body is unusable: Body has already been read")
+        McpTransportError::network(
+            "Cannot read the HTTP response body again. Each response body can only be read once. \
+             Reuse the data from the first read, or send a new request if it was discarded.",
+        )
     }
 
     /// `SyntaxError`（`Response.json()` 的解析失败）。
@@ -448,7 +468,8 @@ impl std::fmt::Display for McpTransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             ErrorKind::Mcp(error) => write!(f, "{error}"),
-            ErrorKind::Http { message, .. }
+            ErrorKind::RequestTimeout { message, .. }
+            | ErrorKind::Http { message, .. }
             | ErrorKind::Dom { message, .. }
             | ErrorKind::Syntax { message }
             | ErrorKind::Plain { message, .. }
@@ -472,14 +493,14 @@ impl From<McpError> for McpTransportError {
 }
 
 impl From<reqwest::Error> for McpTransportError {
-    /// `fetch` 把网络失败报成 `TypeError`；HTTP 状态错误不是错误（由调用方看 `status`）。
-    ///
-    /// `is_timeout()` 也归到这里：TS 的 `fetch` 本身没有超时，底层 socket 超时在 Node 里是
-    /// `TypeError: fetch failed`（cause 为 `UND_ERR_HEADERS_TIMEOUT` 之类）——即 `TypeError`。
-    ///
-    /// 只有上面列出的网络/构建/请求/连接/体/解码/超时变体算 `TypeError`；其余变体
-    /// （`is_status`、`is_redirect` 等）落到普通 `Error`。
+    /// 请求构建、连接、收发、解码和超时错误沿用 `TypeError` 分类，供流重连判定。
     fn from(error: reqwest::Error) -> Self {
+        if error.is_redirect() {
+            return McpTransportError::network(std::error::Error::source(&error).map_or_else(
+                || "MCP HTTP redirect was rejected".to_owned(),
+                ToString::to_string,
+            ));
+        }
         let message = error.to_string();
         if error.is_builder()
             || error.is_request()
@@ -495,14 +516,21 @@ impl From<reqwest::Error> for McpTransportError {
     }
 }
 
-/// `kiana_json::ParseError` → 普通 `Error`（`message` 逐字，**不是** `SyntaxError`）。
-///
-/// `Response.json()` 不走这个转换：它用 [`McpTransportError::syntax`] 显式构造 `SyntaxError`
-/// （Node 的 `Response.json()` 正是抛 `SyntaxError`）。需要区分两者时按 `name()` 判断。
+/// 将 JSON 解析错误转换成普通 `Error`。HTTP 响应的 JSON 解析保留单独的 `SyntaxError` 类型。
 impl From<kiana_json::ParseError> for McpTransportError {
     fn from(error: kiana_json::ParseError) -> Self {
-        McpTransportError::new(error.message)
+        let location = json_error_location(error.position);
+        McpTransportError::new(format!(
+            "Invalid JSON{location}. The input could not be parsed as a JSON document. \
+             Check the JSON syntax and try again."
+        ))
     }
+}
+
+fn json_error_location(position: Option<(usize, usize)>) -> String {
+    position.map_or_else(String::new, |(line, column)| {
+        format!(" at line {line}, column {column}")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -525,10 +553,18 @@ impl From<kiana_json::ParseError> for McpTransportError {
 /// 因此 JsHeaders 只能在 [`JsHeaders::try_to_header_map`] 时才失败，不能把校验提前交给
 /// `HeaderMap`；`set` 覆盖时还要保住首次插入的位置，而 `HeaderMap` 的迭代顺序不保留插入序。
 /// 按名字查找是线性扫描，没有额外索引。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct JsHeaders {
     /// 小写名字 + 有序列（重复名字来自 `append`，按插入序合并）。
     entries: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for JsHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsHeaders")
+            .field("count", &self.entries.len())
+            .finish()
+    }
 }
 
 impl JsHeaders {
@@ -668,21 +704,22 @@ impl JsHeaders {
         self.try_to_header_map().unwrap_or_default()
     }
 
-    /// 转换成 `http::HeaderMap`；有无法表达的条目时返回 `TypeError`。
-    ///
-    /// Node 的 `Headers.set` 接受控制字符（0x01、0x7F），但 `fetch` 在发请求前会以
-    /// `TypeError: fetch failed` 拒绝它们（undici 的 `invalid <name> header`，已实测）。
-    /// 这里同样在**上线时**才失败，而不是在 `set` 时静默丢弃。
-    ///
-    /// 在**第一个**无法表达的条目上就返回：错误名是 `TypeError`，消息固定为 `fetch failed`
-    /// （只保留 Node 的通用前缀，具体 cause 不建模）。调用方拿不到已经转换成功的部分。
+    /// 转换成 `http::HeaderMap`。无法发出的头在这里返回 `TypeError`，错误消息省略头值。
     pub fn try_to_header_map(&self) -> Result<HeaderMap, McpTransportError> {
         let mut map = HeaderMap::new();
         for (name, value) in &self.entries {
-            let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| McpTransportError::network("fetch failed"))?;
-            let header_value = HeaderValue::from_bytes(&latin1_bytes(value))
-                .map_err(|_| McpTransportError::network("fetch failed"))?;
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                McpTransportError::network(
+                    "Cannot send an invalid HTTP header name. The request headers could not be encoded. \
+                     Check the configured header names for characters that HTTP does not allow.",
+                )
+            })?;
+            let header_value = HeaderValue::from_bytes(&latin1_bytes(value)).map_err(|_| {
+                McpTransportError::network(format!(
+                    "The {name:?} HTTP header contains a control character. The request was not sent. \
+                     Remove control characters from the configured header value."
+                ))
+            })?;
             map.append(header_name, header_value);
         }
         Ok(map)
@@ -740,65 +777,56 @@ fn is_token_char(byte: u8) -> bool {
         )
 }
 
-/// `headers.<method>` 的名字规范：先做 `ByteString` 转换（`> U+00FF` 抛），再校验 token。
-///
-/// WHATWG 的 WebIDL 转换对 `name` / `value` 都按 **ByteString** 处理，且顺序是**参数顺序**
-/// （先 `name` 后 `value`），之后才做名字/值的合法性检查。Node 26 实测：
-/// - `set("bad name", "a\nb")` → 名字错（两个 ByteString 都通过，名字检查在前）；
-/// - `set("中", "😀")` → 报 `中` 的索引 0（名字的 ByteString 先失败）；
-/// - `set("bad name", "中")` → 报 `中` 的 ByteString 错（名字的 ByteString 通过、值的不通过，
-///   还没走到名字检查）。
+/// 按 WHATWG 规则，转换为单字节后再校验 HTTP 头名称。
 fn normalize_header_name(method: &str, name: &str) -> Result<String, McpTransportError> {
-    byte_string(name)?;
+    byte_string(name, "name")?;
     if name.is_empty() || !name.bytes().all(is_token_char) {
-        return Err(McpTransportError::network(format!(
-            "Headers.{method}: \"{name}\" is an invalid header name."
-        )));
+        return Err(invalid_header_name(method));
     }
     Ok(name.to_ascii_lowercase())
 }
 
-/// `set`/`append` 的完整校验顺序（见 [`normalize_header_name`] 的文档）。
-///
-/// 返回 `(小写名字, 裁剪后的值)`。
+/// 依次转换名称和值，再校验两者。返回小写名称与裁剪后的值。
 fn normalize_header_pair(
     method: &str,
     name: &str,
     value: &str,
 ) -> Result<(String, String), McpTransportError> {
     // 1) 两个参数按**参数顺序**做 ByteString 转换。
-    let name_bytes = byte_string(name)?;
-    let value_bytes = byte_string(value)?;
+    let name_bytes = byte_string(name, "name")?;
+    let value_bytes = byte_string(value, "value")?;
     // 2) 名字校验。
     if name_bytes.is_empty() || !name_bytes.iter().copied().all(is_token_char) {
-        return Err(McpTransportError::network(format!(
-            "Headers.{method}: \"{name}\" is an invalid header name."
-        )));
+        return Err(invalid_header_name(method));
     }
+    let name = name.to_ascii_lowercase();
     // 3) 值校验（裁剪首尾 HTTP 空白后再查 `\n`/`\r`/`\0`）。
     let value: String = value_bytes.iter().map(|byte| char::from(*byte)).collect();
     let trimmed = value.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
     if trimmed.contains(['\n', '\r', '\0']) {
         return Err(McpTransportError::network(format!(
-            "Headers.{method}: \"{trimmed}\" is an invalid header value."
+            "The {name:?} HTTP header contains a line break or a NUL character. \
+             The header {method} operation failed. Enter the value on one line without control characters."
         )));
     }
-    Ok((name.to_ascii_lowercase(), trimmed.to_owned()))
+    Ok((name, trimmed.to_owned()))
 }
 
-/// WHATWG `ByteString` 转换：任一码位 `> U+00FF` 即 `TypeError`。
-///
-/// 返回按 UTF-16 索引的原始码位（错误消息里要报 `index` 与 `value`）。
-///
-/// 错误里的 `index` 按 **UTF-16 代码单元**计（JS 字符串的索引），不是 Unicode 码位：非 BMP
-/// 字符（如 emoji）报的是其高代理项的位置与值（`😀` → index 2、value 55357）。
-fn byte_string(value: &str) -> Result<Vec<u8>, McpTransportError> {
+fn invalid_header_name(method: &str) -> McpTransportError {
+    McpTransportError::network(format!(
+        "Invalid HTTP header name. The header {method} operation failed. \
+         Use a nonempty ASCII header name without spaces, such as X-Request-ID."
+    ))
+}
+
+/// 将 HTTP 头的字符转为单字节表示，错误位置为从零开始的 UTF-16 索引。
+fn byte_string(value: &str, field: &str) -> Result<Vec<u8>, McpTransportError> {
     let mut bytes = Vec::with_capacity(value.len());
     for (index, unit) in value.encode_utf16().enumerate() {
         if unit > 0xff {
             return Err(McpTransportError::network(format!(
-                "Cannot convert argument to a ByteString because the character at index {index} \
-                 has a value of {unit} which is greater than 255."
+                "Unsupported character at index {index} in the HTTP header {field}. \
+                 HTTP headers here use single-byte characters. Use ASCII or encode the text as required by the server."
             )));
         }
         bytes.push(unit as u8);
@@ -863,6 +891,9 @@ pub struct FetchInit {
     /// 这是一个**总**预算而不是两段各一份：截止时刻在发请求前算出，响应头阶段用掉的时间会
     /// 从体读取的剩余时间里扣掉（见模块文档「取消、超时与失败模式」）。
     pub timeout: Option<Duration>,
+    /// Marks credential-free OAuth metadata discovery. Only the built-in
+    /// fetcher's explicitly configured metadata redirect origins apply here.
+    pub oauth_metadata: bool,
 }
 
 impl FetchInit {
@@ -912,10 +943,33 @@ impl FetchInit {
         self.timeout = timeout;
         self
     }
+
+    fn request_headers(&self) -> Result<HeaderMap, McpTransportError> {
+        let mut headers = self.headers.clone();
+        if let Some(content_type) = self.body.as_ref().and_then(FetchBody::content_type)
+            && !headers.has("content-type")
+        {
+            headers.set("content-type", content_type)?;
+        }
+        for (name, value) in [
+            ("accept", "*/*"),
+            ("accept-language", "*"),
+            (
+                "user-agent",
+                concat!("kiana-mcp/", env!("CARGO_PKG_VERSION")),
+            ),
+            ("accept-encoding", "gzip, deflate"),
+        ] {
+            if !headers.has(name) {
+                headers.set(name, value)?;
+            }
+        }
+        headers.try_to_header_map()
+    }
 }
 
 /// `RequestInit.body` 的三种实际形态。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum FetchBody {
     /// 字符串体（UTF-8 编码后发送）。
     Text(String),
@@ -924,6 +978,12 @@ pub enum FetchBody {
     /// `URLSearchParams`：按 `application/x-www-form-urlencoded` 序列化
     /// （`fetch` 会同时把它自己设成 `content-type: application/x-www-form-urlencoded;charset=UTF-8`）。
     Form(Vec<(String, String)>),
+}
+
+impl std::fmt::Debug for FetchBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchBody").finish_non_exhaustive()
+    }
 }
 
 impl FetchBody {
@@ -989,19 +1049,16 @@ pub type FetchByteStream =
 
 /// `Response` 的 Rust 形态：状态、状态文本、头、**流式**体。
 ///
-/// 只建模本 crate 用到的字段（`status`、`statusText`、`headers`、体、体是否已读）；
-/// `url`、`redirected`、`type` 等其余 `Response` 属性没有对应物。
+/// 包含状态、响应头、响应体和底层 HTTP 客户端报告的最终地址。
 ///
 /// `fetch` 在响应头到达时即 resolve，体按需读取（SSE 场景必须流式）。与 Node 的 `Response`
-/// 一致，体只能读一次：读过的响应再读会报 `TypeError("Body is unusable: Body has already been
-/// read")`，`json()` 的解析失败是 `SyntaxError`。
+/// 一致，体只能读一次：读过的响应再读会报 `TypeError`，`json()` 的解析失败是 `SyntaxError`。
 pub struct FetchResponse {
     status: u16,
     status_text: String,
     headers: HeaderMap,
+    effective_url: Option<Url>,
     body: Option<FetchByteStream>,
-    /// 体是否已被读取（`Response.bodyUsed` 的等价物）。
-    consumed: bool,
     /// 取消信号（体读取也受它约束）。
     signal: Option<CancellationToken>,
     /// 超时的绝对时刻（`AbortSignal.timeout` 会中止体读取）。
@@ -1015,8 +1072,8 @@ impl FetchResponse {
             status,
             status_text: String::new(),
             headers,
+            effective_url: None,
             body: Some(body),
-            consumed: false,
             signal: None,
             deadline: None,
         }
@@ -1028,8 +1085,8 @@ impl FetchResponse {
             status,
             status_text: String::new(),
             headers,
+            effective_url: None,
             body: Some(single_chunk_stream(bytes)),
-            consumed: false,
             signal: None,
             deadline: None,
         }
@@ -1042,6 +1099,17 @@ impl FetchResponse {
     pub fn with_status_text(mut self, status_text: impl Into<String>) -> Self {
         self.status_text = status_text.into();
         self
+    }
+
+    /// Set the effective response URL after redirects completed.
+    pub fn with_effective_url(mut self, url: Url) -> Self {
+        self.effective_url = Some(url);
+        self
+    }
+
+    /// Returns the final URL reported by the HTTP layer, when available.
+    pub fn effective_url(&self) -> Option<&Url> {
+        self.effective_url.as_ref()
     }
 
     /// 让体读取也受取消信号与超时约束（`AbortSignal`/`AbortSignal.timeout` 会中止体读取）。
@@ -1094,8 +1162,6 @@ impl FetchResponse {
 
     /// 取走体流（SSE / 一次性读取）。取走后其余读取方法报 `TypeError`（体已不可用）。
     ///
-    /// 与 [`FetchResponse::bytes`] 不同，它不置 `consumed`；但 `body` 已经是 `None`，因此
-    /// `bytes`/`text`/`json` 会走 `body_unusable()` 分支。
     pub fn take_stream(&mut self) -> Option<FetchByteStream> {
         self.body.take()
     }
@@ -1109,105 +1175,148 @@ impl FetchResponse {
         self.body.is_some()
     }
 
-    /// `await response.arrayBuffer()`。
-    ///
-    /// 失败模式：流在等待读取**之前**就被取走，且 `consumed` 立即置位。因此取消、超时或流错误
-    /// 之后体已永久不可用，再读只会得到 `body_unusable`（`TypeError`），不能重试。
+    /// 读取完整响应体，上限为默认 MCP 消息大小。
     pub async fn bytes(&mut self) -> Result<Vec<u8>, McpTransportError> {
-        if self.consumed || self.body.is_none() {
-            return Err(McpTransportError::body_unusable());
-        }
+        self.read_bounded_bytes(crate::transports::DEFAULT_MAX_MESSAGE_BYTES)
+            .await
+    }
+
+    /// 读取完整响应体，收到第一个超出字节上限的分片时返回错误并丢弃体流。
+    pub async fn read_bounded_bytes(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, McpTransportError> {
+        self.read_bytes(max_bytes, false).await
+    }
+
+    /// 最多读取指定字节数，达到上限后丢弃体流。
+    pub(crate) async fn read_truncated_bytes(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, McpTransportError> {
+        self.read_bytes(max_bytes, true).await
+    }
+    ///
+    /// 流在读取前取走，取消、超时或读取失败后再读都返回 `body_unusable`。
+    async fn read_bytes(
+        &mut self,
+        max_bytes: usize,
+        truncate: bool,
+    ) -> Result<Vec<u8>, McpTransportError> {
         let Some(stream) = self.body.take() else {
-            unreachable!("checked above");
+            return Err(McpTransportError::body_unusable());
         };
-        self.consumed = true;
-        collect_stream(stream, self.signal.clone(), self.deadline).await
+        collect_stream(
+            stream,
+            self.signal.clone(),
+            self.deadline,
+            max_bytes,
+            truncate,
+        )
+        .await
     }
 
     /// `await response.text()`：UTF-8 解码（非法序列替换为 U+FFFD），并去掉开头的 BOM。
     pub async fn text(&mut self) -> Result<String, McpTransportError> {
-        let bytes = self.bytes().await?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(text
-            .strip_prefix('\u{feff}')
-            .map(str::to_owned)
-            .unwrap_or(text))
+        self.read_bounded_text(crate::transports::DEFAULT_MAX_MESSAGE_BYTES)
+            .await
+    }
+
+    pub(crate) async fn read_bounded_text(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<String, McpTransportError> {
+        Ok(decode_response_text(
+            &self.read_bounded_bytes(max_bytes).await?,
+        ))
+    }
+
+    /// 读取指定字节数的前缀并解码为 UTF-8。
+    pub async fn read_truncated_text(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<String, McpTransportError> {
+        Ok(decode_response_text(
+            &self.read_truncated_bytes(max_bytes).await?,
+        ))
     }
 
     /// `await response.json()`：`JSON.parse(await text())`（V8 语义，见 `kiana_json::js_parse`）。
     ///
     /// 解析失败是 `SyntaxError`（Node 的 `Response.json()` 正是如此），而不是普通 `Error`。
     pub async fn json(&mut self) -> Result<Value, McpTransportError> {
-        let text = self.text().await?;
-        kiana_json::js_parse::parse(&text).map_err(|error| McpTransportError::syntax(error.message))
+        self.read_bounded_json(crate::transports::DEFAULT_MAX_MESSAGE_BYTES)
+            .await
+    }
+
+    pub(crate) async fn read_bounded_json(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Value, McpTransportError> {
+        let text = self.read_bounded_text(max_bytes).await?;
+        kiana_json::js_parse::parse(&text).map_err(|error| {
+            let position = json_error_location(error.position);
+            McpTransportError::syntax(format!(
+                "Invalid JSON{position} in the HTTP response body. This request expects a JSON reply. \
+                 Check the server or gateway logs for a malformed or incomplete response."
+            ))
+        })
     }
 
     /// `discard(response)`：`response.body?.cancel().catch(() => {})`。
     ///
     /// Rust 中 drop 流即取消底层连接，因此这里只丢弃体。
     ///
-    /// 它不置 `consumed`，但 `body` 已为 `None`；之后任何读取仍报
-    /// `TypeError("Body is unusable: Body has already been read")`
-    /// （`tests/fetch.rs` 的 `response_body_semantics_match_node` 钉住了这一点）。
+    /// 之后任何读取仍报 `TypeError`。
     pub async fn discard(&mut self) {
         self.body = None;
     }
 }
 
-/// 读完整个字节流，期间响应取消信号与超时（与 `AbortSignal` 中止体读取一致）。
-///
-/// 分三层叠加，顺序即嵌套顺序：
-/// 1. 内层把流排空进 `Vec<u8>`，流的错误原样向上传播（它已经是 [`McpTransportError`]）；
-/// 2. 中层用绝对截止时刻 `timeout_at`，到点报 `TimeoutError`；
-/// 3. 外层用 `biased` 的 `select!` 让取消优先，命中时报 `AbortError`。
-///
-/// 内层用 `Option<Vec<u8>>` 记录结果：成功完成（`Ready(None)`）后再被 poll 会命中
-/// `expect("polled after completion")`；错误完成（`Ready(Some(Err(_)))`）时 `collected`
-/// 仍为 `Some`，再次 poll 会继续调用 `poll_next` 驱动流而不会 panic。两种情况都依赖
-/// `Future` 的「完成后不再 poll」契约，这里不自己实现幂等。
+pub(crate) const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_OAUTH_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+
+fn decode_response_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).into_owned()
+}
+
+/// 逐分片执行上限检查，流错误原样上抛，取消优先于响应截止时刻。
 async fn collect_stream(
-    stream: FetchByteStream,
+    mut stream: FetchByteStream,
     signal: Option<CancellationToken>,
     deadline: Option<tokio::time::Instant>,
+    max_bytes: usize,
+    truncate: bool,
 ) -> Result<Vec<u8>, McpTransportError> {
-    // 阶段 1：把响应体流排空到内存。每个 chunk 追加，`Ready(None)` 时取走结果；
-    // 流返回的错误直接上抛，不再包装。
-    let read_all = async move {
-        let mut stream = stream;
-        let mut collected: Option<Vec<u8>> = Some(Vec::new());
-        std::future::poll_fn(move |cx| {
-            loop {
-                let buffer = collected.as_mut().expect("polled after completion");
-                match stream.as_mut().poll_next(cx) {
-                    std::task::Poll::Ready(Some(Ok(chunk))) => buffer.extend_from_slice(&chunk),
-                    std::task::Poll::Ready(Some(Err(error))) => {
-                        return std::task::Poll::Ready(Err(error));
-                    }
-                    std::task::Poll::Ready(None) => {
-                        let done = collected.take().expect("polled after completion");
-                        return std::task::Poll::Ready(Ok(done));
-                    }
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
-                }
+    let read = async move {
+        let mut buffer = Vec::new();
+        while !truncate || buffer.len() < max_bytes {
+            // Give cancellation and the timer a chance even for a continuously ready body.
+            tokio::task::consume_budget().await;
+            let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await else {
+                break;
+            };
+            let chunk = chunk?;
+            let remaining = max_bytes - buffer.len();
+            if !truncate && chunk.len() > remaining {
+                return Err(McpTransportError::new(format!(
+                    "HTTP response body exceeds the {max_bytes}-byte limit"
+                )));
             }
-        })
-        .await
+            buffer.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+        Ok(buffer)
     };
 
-    // 体读取同样受超时与取消约束：`AbortSignal.timeout` 会中止整个交换，不只是响应头。
-    // 阶段 2：绝对截止时刻。它与 `ReqwestFetch::fetch` 里约束响应头的是同一个时刻，
-    // 因此体读取只拿剩余预算。
     let with_deadline = async {
         match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, read_all)
+            Some(deadline) => tokio::time::timeout_at(deadline, read)
                 .await
                 .map_err(|_| McpTransportError::timed_out())?,
-            None => read_all.await,
+            None => read.await,
         }
     };
 
-    // 阶段 3：取消优先。`biased` 让取消分支先被 poll，因此读取刚好完成与取消同时发生时
-    // 报的是 `AbortError`（体已经被取走，结果被丢弃）。
     match signal {
         Some(signal) => tokio::select! {
             biased;
@@ -1238,35 +1347,6 @@ impl futures_core::Stream for SingleChunk {
     }
 }
 
-/// `reqwest` 的字节流 → [`FetchByteStream`]。
-struct ReqwestByteStreamAdapter<S> {
-    inner: S,
-}
-
-impl<S, B> futures_core::Stream for ReqwestByteStreamAdapter<S>
-where
-    S: futures_core::Stream<Item = Result<B, reqwest::Error>> + Send + Unpin,
-    B: AsRef<[u8]>,
-{
-    type Item = Result<Vec<u8>, McpTransportError>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
-            std::task::Poll::Ready(Some(Ok(bytes))) => {
-                std::task::Poll::Ready(Some(Ok(bytes.as_ref().to_vec())))
-            }
-            std::task::Poll::Ready(Some(Err(error))) => {
-                std::task::Poll::Ready(Some(Err(McpTransportError::from(error))))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-}
-
 /// `McpFetch`：可替换的 HTTP 栈（TS 的 `type McpFetch = (input, init) => Promise<Response>`）。
 ///
 /// 必须是对象安全的（`Arc<dyn McpFetch>`）：`streamable-http` 把 `Arc<dyn McpFetch>` 交给
@@ -1286,197 +1366,24 @@ where
 pub trait McpFetch: Send + Sync {
     /// 发起请求；响应头到达即返回（体是流）。
     async fn fetch(&self, url: &Url, init: FetchInit) -> Result<FetchResponse, McpTransportError>;
-}
 
-/// 默认 `McpFetch`：`reqwest` + rustls。
-///
-/// 行为对齐 `fetch`：默认跟随重定向、自动解压（gzip/deflate/brotli）、无整体超时
-/// （除非 [`FetchInit::timeout`]）、网络失败报成 `TypeError` 等价物。
-#[derive(Debug, Clone)]
-pub struct ReqwestFetch {
-    client: reqwest::Client,
-}
-
-/// 默认最多跟随的重定向次数（与 reqwest/Node `fetch` 的 10 次一致）。
-pub const DEFAULT_MAX_REDIRECTS: usize = 10;
-
-/// 重定向重新校验：新 URL 必须是 http/https；不许把 HTTPS 降级到非 loopback 的 HTTP。
-///
-/// 返回 `Err` 时策略拒绝跟随（reqwest 把该文案包成请求错误）。跨**源**（scheme/host/
-/// port 任一不同）时 reqwest 自己会剥离 `Authorization`/`Cookie`/`Proxy-Authorization`/
-/// `Www-Authenticate`，这里只需要补充“目标是否可接受”的校验。保留 loopback 的
-/// HTTPS→HTTP 例外是为了本地开发服务器。
-fn validate_redirect(previous: &[Url], next: &Url) -> Result<(), &'static str> {
-    if previous.len() >= DEFAULT_MAX_REDIRECTS {
-        return Err("too many redirects");
-    }
-    if !matches!(next.scheme(), "http" | "https") {
-        return Err("redirect target must use http or https");
-    }
-    let downgrades = previous
-        .last()
-        .is_some_and(|last| last.scheme() == "https" && next.scheme() == "http");
-    if downgrades && !is_loopback_host(next) {
-        return Err("refusing to follow an HTTPS-to-HTTP redirect");
-    }
-    Ok(())
-}
-
-/// 主机是否是 loopback（`localhost` / `127.0.0.0/8` / `::1`）。
-fn is_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    }
-}
-
-/// `fetch` 的默认重定向策略：每跳重新校验，跨源敏感头由 reqwest 剥离。
-fn default_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if let Err(message) = validate_redirect(attempt.previous(), attempt.url()) {
-            return attempt.error(message);
-        }
-        attempt.follow()
-    })
-}
-
-impl Default for ReqwestFetch {
-    fn default() -> Self {
-        // `ClientBuilder::build` 只在 TLS 后端初始化失败时报错（极罕见）；退回
-        // `Client::new()` 仍保留 reqwest 的跨源头剥离，只是失去自定义策略。
-        let client = reqwest::Client::builder()
-            .redirect(default_redirect_policy())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        ReqwestFetch { client }
-    }
-}
-
-impl ReqwestFetch {
-    /// 用默认配置构造。
-    pub fn new() -> Self {
-        ReqwestFetch::default()
+    /// 校验由已有端点发现的 URL。实现者可以在此补充 DNS 地址策略。
+    async fn validate_target(&self, source: &Url, target: &Url) -> Result<(), McpTransportError> {
+        validate_remote_target(source, target).map_err(McpTransportError::network)
     }
 
-    /// 复用调用方给的 `reqwest::Client`（代理/超时由嵌入方统一装配）。
-    pub fn from_client(client: reqwest::Client) -> Self {
-        ReqwestFetch { client }
-    }
-
-    /// 共享句柄，可直接塞进 [`UnauthorizedContext::fetch`]。
-    pub fn shared(self) -> Arc<dyn McpFetch> {
-        Arc::new(self)
-    }
-
-    /// 底层 client 的只读访问（测试断言代理配置时用）。
-    pub fn client(&self) -> &reqwest::Client {
-        &self.client
-    }
-}
-
-#[async_trait]
-impl McpFetch for ReqwestFetch {
-    async fn fetch(&self, url: &Url, init: FetchInit) -> Result<FetchResponse, McpTransportError> {
-        // `fetch` 的规范：GET/HEAD 不允许带体（Node 抛 `TypeError`）。
-        if init.body.is_some() && matches!(init.method, Method::GET | Method::HEAD) {
-            return Err(McpTransportError::network(
-                "Request with GET/HEAD method cannot have body.",
-            ));
-        }
-        let method = reqwest::Method::from_bytes(init.method.as_str().as_bytes())
-            .map_err(|error| McpTransportError::network(error.to_string()))?;
-        let mut headers = init.headers.clone();
-        // fetch 的请求体提取规则：`Text`/`Form` 在调用方没设 `content-type` 时补上默认值，
-        // `Bytes` 不补（见 [`FetchBody::content_type`]）。
-        if let Some(content_type) = init
-            .body
-            .as_ref()
-            .and_then(FetchBody::content_type)
-            .filter(|_| !headers.has("content-type"))
-        {
-            let _ = headers.set("content-type", content_type);
-        }
-        // Node 的 `fetch` 默认头（本机 Node 26 抓包实测）：`accept: */*`、
-        // `accept-language: *`、`sec-fetch-mode: cors`、`user-agent: node`、
-        // `accept-encoding: gzip, deflate`。reqwest 只自己补 `accept: */*`（值相同），
-        // 其余都不设，服务器能观察到差别，所以这里按 Node 的默认值补齐（调用方显式设置时保留
-        // 其值；插入顺序也按 Node 的抓包顺序）。评审 finding 7：修复前漏了 accept-language 与
-        // sec-fetch-mode。
-        if !headers.has("accept") {
-            let _ = headers.set("accept", "*/*");
-        }
-        if !headers.has("accept-language") {
-            let _ = headers.set("accept-language", "*");
-        }
-        if !headers.has("sec-fetch-mode") {
-            let _ = headers.set("sec-fetch-mode", "cors");
-        }
-        if !headers.has("user-agent") {
-            let _ = headers.set("user-agent", "node");
-        }
-        if !headers.has("accept-encoding") {
-            let _ = headers.set("accept-encoding", "gzip, deflate");
-        }
-        // 头在这里才做最终校验：控制字符会在这里变成 `TypeError`（见 `try_to_header_map`）。
-        let mut request = self
-            .client
-            .request(method, url.clone())
-            .headers(headers.try_to_header_map()?);
-        if let Some(body) = &init.body {
-            request = request.body(body.to_bytes());
-        }
-
-        // 截止时刻在发请求前算好；下面的 `timeout(timeout, send)` 与它同源，响应头阶段花掉的
-        // 时间会从体读取的剩余预算里扣掉。
-        // `AbortSignal.timeout(ms)` 的截止时刻（绝对时刻，装到响应上约束体读取）。
-        let deadline = init
-            .timeout
-            .map(|timeout| tokio::time::Instant::now() + timeout);
-        let send = async {
-            let response = request.send().await?;
-            let status = response.status().as_u16();
-            // `statusText`：hyper 在状态行的短语与注册短语不同（或为空）时把它放进
-            // `extensions` 的 `ReasonPhrase`；与注册短语相同则不放。
-            let status_text = match response.extensions().get::<hyper::ext::ReasonPhrase>() {
-                Some(reason) => String::from_utf8_lossy(reason.as_bytes()).into_owned(),
-                None => response
-                    .status()
-                    .canonical_reason()
-                    .map(str::to_owned)
-                    .unwrap_or_default(),
-            };
-            let headers = response.headers().clone();
-            let stream: FetchByteStream = Box::pin(ReqwestByteStreamAdapter {
-                inner: response.bytes_stream(),
-            });
-            Ok::<FetchResponse, McpTransportError>(
-                FetchResponse::new(status, headers, stream)
-                    .with_status_text(status_text)
-                    .with_abort(init.signal.clone(), deadline),
-            )
-        };
-
-        // 超时同时约束 `send()`（响应头）与响应体读取：`AbortSignal.timeout` 中止整个交换，
-        // 错误是 `DOMException(name = "TimeoutError")`。
-        let with_timeout = async {
-            match init.timeout {
-                Some(timeout) => tokio::time::timeout(timeout, send)
-                    .await
-                    .map_err(|_| McpTransportError::timed_out())?,
-                None => send.await,
-            }
-        };
-
-        match &init.signal {
-            Some(signal) => tokio::select! {
-                biased;
-                _ = signal.cancelled() => Err(McpTransportError::aborted()),
-                result = with_timeout => result,
-            },
-            None => with_timeout.await,
-        }
+    /// 请求由 `source` 发现的 URL，保留原始端点的地址范围。派生独立任务的包装器应显式传递
+    /// `source` 到底层 HTTP 实现。
+    async fn fetch_with_source(
+        &self,
+        source: &Url,
+        url: &Url,
+        init: FetchInit,
+    ) -> Result<FetchResponse, McpTransportError> {
+        self.validate_target(source, url).await?;
+        FETCH_SOURCE
+            .scope(source.clone(), self.fetch(url, init))
+            .await
     }
 }
 
@@ -1528,6 +1435,11 @@ pub trait AuthProvider: Send + Sync {
     /// `crate::oauth` 的适配器就是这么降级的，见 `oauth::flow` 里 `AdaptedOAuthProvider::token`
     /// 的文档。
     async fn token(&self) -> Option<String>;
+
+    /// Obtain the next token and report credential-store failures to the transport.
+    async fn try_token(&self) -> Result<Option<String>, McpTransportError> {
+        Ok(self.token().await)
+    }
 
     /// 收到 401（或 `insufficient_scope` 403）时调用一次；返回 `Err` 会把错误抛给请求方。
     ///
@@ -1594,24 +1506,14 @@ mod tests {
         assert!(headers.set("X-Ok", "v").is_ok());
     }
 
-    /// 回归测试（评审 finding #4，major）：WHATWG `Headers` 的 ByteString 与错误文案，
-    /// 全部对照本机 Node 26 实测结果。
     #[test]
-    fn js_headers_match_whatwg_bytestring_and_error_messages() {
-        // > U+00FF 抛 TypeError（消息带 UTF-16 索引与码位值）。
+    fn js_headers_preserve_byte_validation_with_actionable_diagnostics() {
         let error = JsHeaders::new().set("x", "中").unwrap_err();
         assert_eq!(error.name(), "TypeError");
-        assert_eq!(
-            error.to_string(),
-            "Cannot convert argument to a ByteString because the character at index 0 has a \
-             value of 20013 which is greater than 255."
-        );
+        assert!(error.message().contains("index 0 in the HTTP header value"));
+        assert!(error.message().contains("Use ASCII"));
         let error = JsHeaders::new().set("x", "aé😀").unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("at index 2 has a value of 55357")
-        );
+        assert!(error.message().contains("index 2 in the HTTP header value"));
 
         // U+0080..=U+00FF 合法，且按 latin1 单字节上线。
         let mut headers = JsHeaders::new();
@@ -1620,20 +1522,16 @@ mod tests {
         let map = headers.to_header_map();
         assert_eq!(map.get("x").unwrap().as_bytes(), b"caf\xe9");
 
-        // 0x01 / 0x7F 在 Headers 层合法（undici 稍后在 fetch 时才拒），不能静默丢弃：
-        // `try_to_header_map` 在上线时报 `TypeError`。
         let mut headers = JsHeaders::new();
-        headers.set("x", "a\x01b").unwrap();
-        assert_eq!(headers.get("x"), Some("a\x01b"));
+        headers.set("Authorization", "secret\x01value").unwrap();
         let error = headers.try_to_header_map().unwrap_err();
         assert_eq!(error.name(), "TypeError");
+        assert!(error.message().contains("authorization"));
+        assert!(error.message().contains("Remove control characters"));
+        assert!(!error.message().contains("secret"));
 
-        // 非法名的错误文案与 `Headers.<method>` 前缀。
         let error = JsHeaders::new().set("bad name", "1").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Headers.set: \"bad name\" is an invalid header name."
-        );
+        assert!(error.message().contains("Invalid HTTP header name"));
         assert_eq!(
             JsHeaders::new().get("bad name").map(str::to_owned),
             None,
@@ -1643,37 +1541,35 @@ mod tests {
         let mut headers = JsHeaders::new();
         assert!(headers.delete("bad name").is_err());
 
-        // 非法值：先裁剪首尾空白再检查（`"  a\nb  "` 报的是裁剪后的值）。
-        let error = JsHeaders::new().set("x", "  a\nb  ").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Headers.set: \"a\nb\" is an invalid header value.",
-            "message keeps the real newline (probed with Node)"
-        );
+        let error = JsHeaders::new().set("x", "  secret\nvalue  ").unwrap_err();
+        assert!(error.message().contains("line break or a NUL character"));
+        assert!(!error.message().contains("secret"));
 
-        // 校验顺序（评审 finding #2，major）：WebIDL 按**参数顺序**先对 name 再做 value 的
-        // ByteString 转换，两个都通过后才做名字检查、最后值检查。Node 26 实测：
-        // - `set("bad name", "a\nb")` → 名字错（ByteString 都过，名字检查在前）；
-        // - `set("中", "😀")` → 报 name 的索引 0（20013），不是 value 的 55357；
-        // - `set("bad name", "中")` → 报 value 的 ByteString 错（还没走到名字检查）。
+        // 保持参数转换与名称、值的校验顺序。
         let error = JsHeaders::new().set("bad name", "a\nb").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Headers.set: \"bad name\" is an invalid header name."
-        );
+        assert!(error.message().contains("Invalid HTTP header name"));
         let error = JsHeaders::new().set("中", "😀").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Cannot convert argument to a ByteString because the character at index 0 has a \
-             value of 20013 which is greater than 255."
-        );
+        assert!(error.message().contains("index 0 in the HTTP header name"));
         let error = JsHeaders::new().append("中", "😀").unwrap_err();
-        assert!(
-            error.to_string().contains("value of 20013"),
-            "append reports the name's ByteString error: {error}"
-        );
+        assert!(error.message().contains("index 0 in the HTTP header name"));
         let error = JsHeaders::new().set("bad name", "中").unwrap_err();
-        assert!(error.to_string().contains("ByteString"), "{error}");
+        assert!(error.message().contains("index 0 in the HTTP header value"));
+    }
+
+    #[test]
+    fn request_headers_default_to_native_user_agent_and_allow_overrides() {
+        let headers = FetchInit::get().request_headers().unwrap();
+        assert_eq!(
+            headers[http::header::USER_AGENT],
+            concat!("kiana-mcp/", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!headers.contains_key("sec-fetch-mode"));
+
+        let headers = FetchInit::get()
+            .header("User-Agent", "configured-agent/1")
+            .request_headers()
+            .unwrap();
+        assert_eq!(headers[http::header::USER_AGENT], "configured-agent/1");
     }
 
     /// 回归测试（评审 finding #4b）：`new Headers({Accept:"a", accept:"b"})` 以 `append`
@@ -1768,42 +1664,6 @@ mod tests {
         let mut empty = FetchResponse::from_bytes(404, HeaderMap::new(), Vec::new());
         assert!(!empty.ok());
         assert_eq!(empty.text().await.unwrap(), "");
-    }
-
-    #[test]
-    fn redirect_validation_rechecks_scheme_and_downgrade() {
-        let https = Url::parse("https://example.com/a").unwrap();
-        let http = Url::parse("http://example.com/b").unwrap();
-        let ftp = Url::parse("ftp://example.com/b").unwrap();
-        let loopback = Url::parse("http://127.0.0.1:8080/b").unwrap();
-
-        assert_eq!(
-            validate_redirect(&[https.clone()], &http),
-            Err("refusing to follow an HTTPS-to-HTTP redirect")
-        );
-        assert_eq!(validate_redirect(&[https.clone()], &loopback), Ok(()));
-        assert_eq!(validate_redirect(&[https.clone()], &https), Ok(()));
-        assert_eq!(
-            validate_redirect(&[https.clone()], &ftp),
-            Err("redirect target must use http or https")
-        );
-        let chain = vec![https; DEFAULT_MAX_REDIRECTS];
-        assert_eq!(validate_redirect(&chain, &http), Err("too many redirects"));
-    }
-
-    #[test]
-    fn loopback_hosts_are_recognised() {
-        for url in [
-            "http://localhost:1/",
-            "http://127.0.0.1/",
-            "http://127.9.8.7/",
-            "http://[::1]/",
-        ] {
-            assert!(is_loopback_host(&Url::parse(url).unwrap()), "{url}");
-        }
-        for url in ["http://example.com/", "http://10.0.0.1/"] {
-            assert!(!is_loopback_host(&Url::parse(url).unwrap()), "{url}");
-        }
     }
 
     #[test]

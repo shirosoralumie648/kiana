@@ -10,8 +10,8 @@
 //!   Rust 同样映射为 [`ExternalEditorResult::Failed`]。
 //! * `process.stdout.write` → `std::io::stdout().write_all`（错误静默，TS 写 stdout 失败会
 //!   抛异常，但随后的 finally 仍会清理目录）。
-//! * Windows 的 `shell: true` 用 `cmd /d /s /c` 复刻（Node 的 `child_process` 在 win32 上
-//!   用 `cmd.exe /d /s /c`）。
+//! * 编辑器命令只做词法分词，不做 shell 展开。Windows 批处理脚本由 Rust 的进程 API
+//!   按批处理语法转义参数。
 //!
 //! ## 执行流程
 //! 1. 在系统临时目录创建 `kiana-editor-*` 目录（Unix 上显式 0700），写入 `prompt.md`；
@@ -23,7 +23,7 @@
 //! ## 被谁调用
 //! `interactive_mode` 的编辑器动作与 [`crate::components::extension_editor`] 都经由
 //! [`edit_in_external_editor`] 复用这条流程。`/memory edit` 通过
-//! [`edit_in_external_editor_with_reason`] 读取完整文件并获取失败原因。调用方负责停/启 TUI。
+//! `edit_in_external_editor_with_reason` 读取完整文件并获取失败原因。调用方负责停/启 TUI。
 //!
 //! ## 失败模式
 //! - 临时目录/文件 I/O 失败、读回失败：返回 [`std::io::Result`] 的 `Err`；
@@ -32,10 +32,13 @@
 //! - 无论成功失败，临时目录都在返回前删除；删除失败不改变返回值。
 
 use std::io::Write;
+use std::iter::Peekable;
 use std::path::Path;
 use std::process::Stdio;
+use std::str::Chars;
 
 use tempfile::Builder;
+use tokio::process::Command;
 
 const EDITOR_OVERRIDES: &[(&str, &str)] = &[
     ("code", "-w"),
@@ -48,7 +51,7 @@ const EDITOR_OVERRIDES: &[(&str, &str)] = &[
 /// `ExternalEditorOptions`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalEditorOptions {
-    /// 编辑器命令（按空格切分：`[editor, ...args]`）。
+    /// 编辑器命令（程序名与参数可用引号包裹）。
     pub command: String,
     /// 写入 `prompt.md` 的初始内容。
     pub content: String,
@@ -73,8 +76,7 @@ pub(crate) enum ExternalEditorOutcome {
 
 /// `editInExternalEditor(options)`。
 ///
-/// 输入：`options.command` 是完整命令行字符串，按**单个空格**切分（与 TS 的 `split(" ")`
-/// 一致，不支持带空格的路径或引号语法）；`options.content` 写入临时文件作为初始内容。
+/// `options.command` 支持用引号包裹含空格的程序名和参数。`options.content` 写入临时文件。
 ///
 /// 输出：`Complete` 携带读回并清理后的文本（可能为空串），`Failed` 表示编辑器没有以
 /// 退出码 0 结束。
@@ -134,46 +136,136 @@ pub(crate) async fn edit_in_external_editor_with_reason(
     Ok(ExternalEditorOutcome::Complete(std::fs::read(&file_path)?))
 }
 
-fn editor_wait_flag(editor: &str, args: &[&str]) -> Option<&'static str> {
+fn editor_wait_flag(editor: &str, args: &[String]) -> Option<&'static str> {
     let name = Path::new(editor).file_name()?.to_str()?;
-    if args.contains(&"-w") || args.contains(&"--wait") {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-w" | "--wait"))
+    {
         return None;
     }
-    EDITOR_OVERRIDES
-        .iter()
-        .find_map(|&(executable, flag)| (name == executable).then_some(flag))
+    EDITOR_OVERRIDES.iter().find_map(|&(executable, flag)| {
+        (name == executable || (cfg!(windows) && name.eq_ignore_ascii_case(executable)))
+            .then_some(flag)
+    })
 }
 
-async fn spawn_editor(command: &str, file_path: &Path) -> Result<(), String> {
-    let mut parts = command.split(' ');
-    let editor = parts.next().unwrap_or("");
-    let editor_args: Vec<&str> = parts.collect();
-    let wait_flag = editor_wait_flag(editor, &editor_args);
+fn editor_words(command: &str, windows: bool) -> Result<Vec<String>, &'static str> {
+    let mut words = Vec::new();
+    let mut word = None;
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            character if quote == Some(character) => quote = None,
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(character);
+                word.get_or_insert_with(String::new);
+            }
+            ' ' | '\t' | '\n' if quote.is_none() => words.extend(word.take()),
+            '#' if !windows && quote.is_none() && word.is_none() => {
+                let _ = chars.find(|&character| character == '\n');
+            }
+            '\\' if windows && quote != Some('\'') => {
+                push_windows_backslashes(word.get_or_insert_with(String::new), &mut chars);
+            }
+            '\\' if quote != Some('\'') => {
+                match chars.next_if(|&next| {
+                    quote.is_none() || matches!(next, '\\' | '"' | '$' | '`' | '\n')
+                }) {
+                    Some('\n') => {}
+                    next => word
+                        .get_or_insert_with(String::new)
+                        .push(next.unwrap_or('\\')),
+                }
+            }
+            character => word.get_or_insert_with(String::new).push(character),
+        }
+    }
+    if quote.is_some() {
+        return Err("Editor command has an unterminated quote");
+    }
+    words.extend(word);
+    Ok(words)
+}
 
-    let mut cmd = if cfg!(windows) {
-        let command = match wait_flag {
-            Some(flag) => format!("{editor} {flag}{}", &command[editor.len()..]),
-            None => command.to_string(),
-        };
-        let mut cmd = tokio::process::Command::new("cmd");
-        cmd.arg("/d")
-            .arg("/s")
-            .arg("/c")
-            .arg(format!("{} {}", command, file_path.display()));
-        cmd
+fn push_windows_backslashes(word: &mut String, chars: &mut Peekable<Chars<'_>>) {
+    let mut count = 1;
+    while chars.next_if_eq(&'\\').is_some() {
+        count += 1;
+    }
+    // Windows only interprets backslashes as escapes immediately before a double quote.
+    if chars.peek() == Some(&'"') {
+        word.extend(std::iter::repeat_n('\\', count / 2));
+        if !count.is_multiple_of(2) {
+            chars.next();
+            word.push('"');
+        }
     } else {
-        let mut cmd = tokio::process::Command::new(editor);
-        cmd.args(wait_flag).args(&editor_args).arg(file_path);
-        cmd
-    };
-    cmd.stdin(Stdio::inherit())
+        word.extend(std::iter::repeat_n('\\', count));
+    }
+}
+
+fn editor_process(editor: &str, args: &[String], file_path: &Path) -> Command {
+    let mut cmd = Command::new(editor);
+    // Regular arguments let the Windows standard library select its batch-file quoting only
+    // for .cmd/.bat. Native executables receive the arguments directly on all platforms.
+    cmd.args(editor_wait_flag(editor, args))
+        .args(args)
+        .arg(file_path)
+        .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    cmd
+}
 
-    let status = cmd
-        .status()
+#[cfg(windows)]
+fn spawn_windows_editor(
+    editor: &str,
+    args: &[String],
+    file_path: &Path,
+) -> std::io::Result<tokio::process::Child> {
+    use std::io::ErrorKind::NotFound;
+
+    let result = editor_process(editor, args, file_path).spawn();
+    if result.as_ref().is_err_and(|error| error.kind() == NotFound)
+        && Path::new(editor).extension().is_none()
+    {
+        // Windows Command searches for an .exe by default. Keep names such as `code` working
+        // when the editor is installed on PATH as a .cmd or .bat shim.
+        let explicit_path = Path::new(editor).components().count() > 1;
+        for extension in ["cmd", "bat"] {
+            let batch = format!("{editor}.{extension}");
+            // For explicit paths the standard library can launch cmd.exe even when the script
+            // does not exist. Skip those candidates so the next extension can be tried.
+            if explicit_path && !Path::new(&batch).is_file() {
+                continue;
+            }
+            match editor_process(&batch, args, file_path).spawn() {
+                Err(error) if error.kind() == NotFound => continue,
+                result => return result,
+            }
+        }
+    }
+    result
+}
+
+pub(crate) async fn spawn_editor(command: &str, file_path: &Path) -> Result<(), String> {
+    let words = editor_words(command, cfg!(windows))?;
+    let (editor, args) = words
+        .split_first()
+        .filter(|(editor, _)| !editor.is_empty())
+        .ok_or("Editor command is empty")?;
+
+    #[cfg(windows)]
+    let child = spawn_windows_editor(editor, args, file_path);
+    #[cfg(not(windows))]
+    let child = editor_process(editor, args, file_path).spawn();
+    let status = child
+        .map_err(|error| format!("Could not run editor {editor}: {error}"))?
+        .wait()
         .await
-        .map_err(|error| format!("Could not run editor {editor}: {error}"))?;
+        .map_err(|error| format!("Could not wait for editor {editor}: {error}"))?;
     match status.code() {
         Some(0) => Ok(()),
         Some(code) => Err(format!("{editor} exited with code {code}")),
@@ -198,13 +290,74 @@ mod tests {
 
     #[test]
     fn supplies_wait_flags_only_when_missing() {
-        assert_eq!(editor_wait_flag("code", &["--reuse-window"]), Some("-w"));
+        assert_eq!(
+            editor_wait_flag("code", &["--reuse-window".into()]),
+            Some("-w")
+        );
         assert_eq!(editor_wait_flag("subl", &[]), Some("--wait"));
         for editor in ["code", "subl"] {
-            assert_eq!(editor_wait_flag(editor, &["-w"]), None);
-            assert_eq!(editor_wait_flag(editor, &["--wait"]), None);
+            assert_eq!(editor_wait_flag(editor, &["-w".into()]), None);
+            assert_eq!(editor_wait_flag(editor, &["--wait".into()]), None);
         }
-        assert_eq!(editor_wait_flag("nano", &["-l"]), None);
+        assert_eq!(editor_wait_flag("nano", &["-l".into()]), None);
+    }
+
+    #[test]
+    fn parses_quoted_windows_editor_and_preserves_literal_filename_argument() {
+        use std::ffi::OsStr;
+
+        let program = r"C:\Program Files\Code\code.exe";
+        let words = editor_words(&format!(r#""{program}" --wait"#), true).unwrap();
+        let (editor, args) = words.split_first().unwrap();
+        for filename in ["a & calc.txt", "$(id).txt"] {
+            let command = editor_process(editor, args, Path::new(filename));
+            let command = command.as_std();
+            assert_eq!(command.get_program(), OsStr::new(program));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [OsStr::new("--wait"), OsStr::new(filename)]
+            );
+        }
+    }
+
+    #[test]
+    fn quotes_and_escapes_only_form_words() {
+        assert_eq!(
+            editor_words(
+                "editor\t'one two' three\\ four \"\" \"\\$name\" # comment",
+                false
+            )
+            .unwrap(),
+            ["editor", "one two", "three four", "", "$name"]
+        );
+        assert_eq!(
+            editor_words(r#"\\host\tools\editor.exe "folder name\\" "a\"b""#, true).unwrap(),
+            [r"\\host\tools\editor.exe", r"folder name\", "a\"b"]
+        );
+        assert!(editor_words("editor 'unterminated", false).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn opens_literal_metacharacter_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let command = {
+            let script = dir.path().join("test editor.sh");
+            std::fs::write(&script, "printf edited > \"$1\"\n").unwrap();
+            format!("sh \"{}\"", script.display())
+        };
+        #[cfg(windows)]
+        let command = {
+            let script = dir.path().join("test editor.bat");
+            std::fs::write(&script, "@echo off\r\necho edited>\"%~1\"\r\n").unwrap();
+            format!("\"{}\"", script.with_extension("").display())
+        };
+        for filename in ["a & calc.txt", "$(id).txt"] {
+            let file = dir.path().join(filename);
+            spawn_editor(&command, &file).await.unwrap();
+            assert_eq!(std::fs::read_to_string(file).unwrap().trim_end(), "edited");
+        }
     }
 
     #[cfg(unix)]

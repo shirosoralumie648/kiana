@@ -1,7 +1,6 @@
 //! 会话恢复：先分类，再修复。
 //!
-//! 一次会话可能在任何一步被杀掉。恢复的第一步必须是**只读分类**，而不是先改
-//! transcript：
+//! 一次会话可能在任何一步被杀掉。恢复的第一步必须是**只读分类**，而不是先改 transcript：
 //!
 //! - [`RecoveryClass::Clean`]：最后一条消息正常结束，不需要任何修复；
 //! - [`RecoveryClass::InterruptedPrompt`]：尾部是 user 消息（prompt 已发出、模型
@@ -42,8 +41,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{
-    AssistantContentBlock, Message, TextContent, TextKind, ToolResultMessage, ToolResultRole,
-    UserContentBlock,
+    AssistantContentBlock, JsonValue, Message, TextContent, TextKind, ToolResultMessage,
+    ToolResultRole, UserContentBlock,
 };
 use serde::{Deserialize, Serialize};
 
@@ -223,7 +222,7 @@ pub enum CanonicalRepair {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestViewRepair {
-    /// 从请求视图移除孤儿 / 重复 tool result。
+    /// 从请求视图移除没有对应调用的 tool result。
     RemoveOrphanToolResult {
         /// tool result 所属条目 id。
         entry_id: String,
@@ -242,6 +241,7 @@ pub enum RequestViewRepair {
 }
 
 /// 恢复后的继续动作。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecoveryContinuation {
     /// `InterruptedPrompt`：把尾部 user 原样重放一次。
@@ -468,9 +468,7 @@ pub fn plan_recovery(entries: &[SessionEntry]) -> RecoveryPlan {
     let mut request_view_repairs = Vec::new();
 
     for issue in &classification.degraded {
-        if issue.kind == DegradedIssueKind::OrphanToolResult
-            || issue.kind == DegradedIssueKind::DuplicateToolResult
-        {
+        if issue.kind == DegradedIssueKind::OrphanToolResult {
             request_view_repairs.push(RequestViewRepair::RemoveOrphanToolResult {
                 entry_id: issue.entry_id.clone(),
                 tool_call_id: issue.tool_call_id.clone(),
@@ -589,7 +587,7 @@ pub fn repair_request_view(messages: &[AgentMessage], plan: &RecoveryPlan) -> Re
         })
         .collect();
 
-    // “已应答”只统计会保留在请求视图里的结果（被移除的孤儿/重复不参与配对）。
+    // 只按调用 ID 剔除孤儿。重复结果由 seen_results 保留第一条。
     let mut answered: HashSet<String> = messages
         .iter()
         .filter_map(|message| tool_result_id(message))
@@ -695,8 +693,18 @@ fn tool_call_ids(message: &AgentMessage) -> Vec<ToolCallRef> {
 }
 
 fn tool_result_id(message: &AgentMessage) -> Option<&str> {
-    match standard_message(message) {
-        Some(Message::ToolResult(result)) => Some(result.tool_call_id.as_str()),
+    tool_result(message).map(|(id, _)| id)
+}
+
+fn tool_result(message: &AgentMessage) -> Option<(&str, Option<&str>)> {
+    match message {
+        AgentMessage::Standard(Message::ToolResult(result)) => {
+            Some((&result.tool_call_id, Some(&result.tool_name)))
+        }
+        AgentMessage::Custom(object) if message.role() == "toolResult" => Some((
+            object.get("toolCallId")?.as_str()?,
+            object.get("toolName").and_then(JsonValue::as_str),
+        )),
         _ => None,
     }
 }
@@ -762,38 +770,30 @@ fn detect_structural_issues(messages: &[MessageRef<'_>]) -> Vec<DegradedIssue> {
         }
     }
 
-    let mut result_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_results = HashSet::new();
     let mut issues = Vec::new();
     // 按出现顺序标记孤儿与重复；第一次出现保留。
     for message in messages {
-        let Some(Message::ToolResult(result)) = standard_message(message.message) else {
+        let Some((id, name)) = tool_result(message.message) else {
             continue;
         };
-        if !calls.contains_key(&result.tool_call_id) {
-            issues.push(DegradedIssue {
-                kind: DegradedIssueKind::OrphanToolResult,
-                entry_id: message.entry_id.clone(),
-                tool_call_id: result.tool_call_id.clone(),
-                tool_name: Some(result.tool_name.clone()),
-            });
+        let kind = if !calls.contains_key(id) {
+            DegradedIssueKind::OrphanToolResult
+        } else if !seen_results.insert(id) {
+            DegradedIssueKind::DuplicateToolResult
+        } else {
             continue;
-        }
-        let count = result_counts
-            .entry(result.tool_call_id.clone())
-            .or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            issues.push(DegradedIssue {
-                kind: DegradedIssueKind::DuplicateToolResult,
-                entry_id: message.entry_id.clone(),
-                tool_call_id: result.tool_call_id.clone(),
-                tool_name: Some(result.tool_name.clone()),
-            });
-        }
+        };
+        issues.push(DegradedIssue {
+            kind,
+            entry_id: message.entry_id.clone(),
+            tool_call_id: id.to_owned(),
+            tool_name: name.map(str::to_owned),
+        });
     }
 
     for (call_id, (tool_name, entry_id)) in calls {
-        if !result_counts.contains_key(&call_id) {
+        if !seen_results.contains(call_id.as_str()) {
             issues.push(DegradedIssue {
                 kind: DegradedIssueKind::DanglingToolCall,
                 entry_id,

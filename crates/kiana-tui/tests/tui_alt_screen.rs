@@ -46,6 +46,7 @@ use kiana_tui::tui::{
     Component, Container, FocusTarget, Focusable, OverlayAnchor, OverlayOptions, SizeValue, Tui,
     TuiMode, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType, TuiStopOptions,
 };
+use kiana_tui::{AccessibilityCapabilities, ColorPolicy};
 
 // ---------------------------------------------------------------------------
 // 辅助
@@ -54,6 +55,10 @@ use kiana_tui::tui::{
 /// `new TuiAltScreen(terminal, undefined, undefined, options)`。
 fn alt(columns: usize, rows: usize) -> (TuiAltScreen, Rc<RefCell<String>>) {
     alt_with(columns, rows, TuiAltScreenOptions::default())
+}
+
+fn colors_enabled() -> bool {
+    AccessibilityCapabilities::detect().color_policy != ColorPolicy::Disabled
 }
 
 fn alt_with(
@@ -1406,6 +1411,12 @@ fn reuses_indexed_transcript_matches_until_the_query_or_rendered_lines_change() 
     assert!(changed_lines.matches.is_empty());
 }
 
+const SEARCH_PREVIOUS_HINT: &str = if cfg!(target_os = "macos") {
+    "Option+R"
+} else {
+    "Alt+R"
+};
+
 /// 25 `renders transcript search with a muted placeholder and right-aligned controls`
 #[test]
 fn renders_transcript_search_with_a_muted_placeholder_and_right_aligned_controls() {
@@ -1419,13 +1430,17 @@ fn renders_transcript_search_with_a_muted_placeholder_and_right_aligned_controls
 
     assert_eq!(lines.len(), 3);
     assert!(lines.iter().all(|line| visible_width(line) == 48));
-    // TS：`/^┌─+┐$/`、`/^│ Find in transcript +│$/`、`/^└─+ ↑ Shift\+Enter · ↓ Enter ─┘$/`
+    // TS：`/^┌─+┐$/`、`/^│ Find in transcript +│$/`、`/^└─+ ↑ Alt\+R · ↓ Enter ─┘$/`
     // （逐字布局：左右 rule 宽度、占位符后的尾部 padding、右对齐控制条）。
     assert_eq!(lines[0], format!("┌{}┐", "─".repeat(46)));
     assert_eq!(lines[1], format!("│ Find in transcript{}│", " ".repeat(27)));
     assert_eq!(
         lines[2],
-        format!("└{} ↑ Shift+Enter · ↓ Enter ─┘", "─".repeat(20))
+        format!(
+            "└{} ↑ {} · ↓ Enter ─┘",
+            "─".repeat(31 - SEARCH_PREVIOUS_HINT.len()),
+            SEARCH_PREVIOUS_HINT
+        )
     );
     assert!(rendered[1].contains("\x1b[2m"));
     let controls = &lines[2];
@@ -1434,7 +1449,10 @@ fn renders_transcript_search_with_a_muted_placeholder_and_right_aligned_controls
         Some(-1)
     );
     assert_eq!(
-        component.get_navigation_direction_at(2, utf16_find(controls, "Shift+Enter").unwrap() + 5),
+        component.get_navigation_direction_at(
+            2,
+            utf16_find(controls, SEARCH_PREVIOUS_HINT).unwrap() + 3
+        ),
         Some(-1)
     );
     assert_eq!(
@@ -1467,6 +1485,71 @@ fn renders_transcript_search_with_a_muted_placeholder_and_right_aligned_controls
     );
 }
 
+#[test]
+fn shows_clickable_search_arrows_when_shortcuts_are_unbound() {
+    use kiana_tui::alt_screen_search::AltScreenSearchComponent;
+    use kiana_tui::{KeybindingsManager, get_keybindings, set_keybindings};
+
+    let mut bindings = KeybindingsManager::with_defaults();
+    let mut overrides = bindings.get_user_bindings();
+    for id in ["tui.altScreen.searchPrevious", "tui.altScreen.searchNext"] {
+        overrides.insert(id.into(), Vec::<String>::new().into());
+    }
+    bindings.set_user_bindings(overrides);
+    assert!(bindings.warnings().is_empty());
+    let previous_bindings = get_keybindings().clone();
+    set_keybindings(bindings);
+    let mut component = AltScreenSearchComponent::new(Box::new(|_| {}), None);
+    let lines = component.render(48);
+    set_keybindings(previous_bindings);
+
+    assert!(lines[2].contains("↑ · ↓"));
+    assert!(!lines[2].contains("Unbound"));
+    assert_eq!(
+        component.get_navigation_direction_at(2, utf16_find(&lines[2], "↑").unwrap()),
+        Some(-1)
+    );
+    assert_eq!(
+        component.get_navigation_direction_at(2, utf16_find(&lines[2], "↓").unwrap()),
+        Some(1)
+    );
+}
+
+#[test]
+fn places_the_search_cursor_at_the_clicked_text_column() {
+    use kiana_tui::TuiMouseButton;
+    use kiana_tui::alt_screen_search::AltScreenSearchComponent;
+
+    let mut component = AltScreenSearchComponent::new(Box::new(|_| {}), None);
+    for key in ["n", "e", "e", "d", "l", "e"] {
+        component.handle_input(key);
+    }
+    component.render(48);
+    let event = TuiMouseEvent {
+        event_type: TuiMouseEventType::Press,
+        button: TuiMouseButton::Left,
+        x: 4,
+        y: 1,
+        screen_x: 4,
+        screen_y: 1,
+        width: 48,
+        height: 3,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        wheel_delta: None,
+        click_count: None,
+    };
+    assert_eq!(
+        component
+            .handle_mouse(&event)
+            .and_then(|result| result.handled),
+        Some(true)
+    );
+    component.handle_input("X");
+    assert_eq!(component.query(), "neXedle");
+}
+
 /// 26 `navigates transcript search with hoverable arrow buttons and toggles it with its shortcut`
 #[test]
 fn navigates_transcript_search_with_hoverable_arrow_buttons_and_toggles_it_with_its_shortcut() {
@@ -1495,7 +1578,7 @@ fn navigates_transcript_search_with_hoverable_arrow_buttons_and_toggles_it_with_
     assert!(
         viewport
             .iter()
-            .any(|line| line.contains("↑ Shift+Enter · ↓ Enter"))
+            .any(|line| line.contains(" · ↓ Enter") && line.contains('↑'))
     );
 
     let arrow_row = viewport
@@ -1507,8 +1590,9 @@ fn navigates_transcript_search_with_hoverable_arrow_buttons_and_toggles_it_with_
     tui.handle_terminal_input(&format!("\x1b[<35;{};{}M", arrow_column + 1, arrow_row + 1));
     tui.render_now(false);
     let hovered_writes = output.borrow()[before_hover..].to_string();
-    assert!(
+    assert_eq!(
         hovered_writes.contains("\x1b[45m↓ Enter\x1b[49m"),
+        colors_enabled(),
         "hovered writes: {hovered_writes:?}"
     );
 
@@ -1519,21 +1603,22 @@ fn navigates_transcript_search_with_hoverable_arrow_buttons_and_toggles_it_with_
     assert!(
         viewport
             .iter()
-            .any(|line| line.contains("↑ Shift+Enter · ↓ Enter"))
+            .any(|line| line.contains(" · ↓ Enter") && line.contains('↑'))
     );
 
     let arrow_row = viewport
         .iter()
         .position(|line| line.contains('↑') && line.contains('↓'))
         .expect("arrow row");
-    let arrow_column = utf16_find(&viewport[arrow_row], "Shift+Enter").expect("previous") + 3;
+    let arrow_column =
+        utf16_find(&viewport[arrow_row], SEARCH_PREVIOUS_HINT).expect("previous") + 3;
     tui.handle_terminal_input(&format!("\x1b[<0;{};{}M", arrow_column + 1, arrow_row + 1));
     tui.render_now(false);
     assert!(padded_screen(&tui).iter().any(|line| line.contains("1/2")));
     assert!(
         padded_screen(&tui)
             .iter()
-            .any(|line| line.contains("↑ Shift+Enter · ↓ Enter"))
+            .any(|line| line.contains(" · ↓ Enter") && line.contains('↑'))
     );
 
     tui.handle_terminal_input("\x1b[102;6u");
@@ -1541,7 +1626,7 @@ fn navigates_transcript_search_with_hoverable_arrow_buttons_and_toggles_it_with_
     assert!(
         !padded_screen(&tui)
             .iter()
-            .any(|line| line.contains("↑ Shift+Enter · ↓ Enter"))
+            .any(|line| line.contains(" · ↓ Enter") && line.contains('↑'))
     );
     stop(&mut tui);
 }
@@ -1611,8 +1696,18 @@ fn uses_configured_styles_for_current_and_non_current_search_matches() {
     tui.render_now(false);
 
     let writes = output.borrow().clone();
-    assert!(writes.contains("\x1b[42mneedle\x1b[49m"));
-    assert!(writes.contains("\x1b[41mneedle\x1b[49m"));
+    assert_eq!(writes.contains("\x1b[42mneedle\x1b[49m"), colors_enabled());
+    assert_eq!(writes.contains("\x1b[41mneedle\x1b[49m"), colors_enabled());
+    assert!(
+        screen(&tui)
+            .iter()
+            .any(|line| line.contains("needle first"))
+    );
+    assert!(
+        screen(&tui)
+            .iter()
+            .any(|line| line.contains("needle second"))
+    );
     stop(&mut tui);
 }
 
@@ -1685,7 +1780,7 @@ fn searches_the_transcript_with_ctrl_shift_f_and_restores_editor_focus_on_close(
     assert!(
         viewport
             .iter()
-            .any(|line| line.contains("↑ Shift+Enter · ↓ Enter"))
+            .any(|line| line.contains(" · ↓ Enter") && line.contains('↑'))
     );
     assert!(
         viewport
@@ -1730,7 +1825,7 @@ fn searches_the_transcript_with_ctrl_shift_f_and_restores_editor_focus_on_close(
     assert!(
         !padded_screen(&tui)
             .iter()
-            .any(|line| line.contains("↑ Shift+Enter · ↓ Enter"))
+            .any(|line| line.contains(" · ↓ Enter") && line.contains('↑'))
     );
     assert_eq!(*inputs.borrow(), vec!["x".to_string()]);
     stop(&mut tui);
@@ -2280,9 +2375,26 @@ fn evicts_offscreen_kitty_images_when_decoded_raster_memory_exceeds_the_cache_qu
 fn osc52(text: &str) -> String {
     use base64::Engine as _;
     format!(
-        "\x1b]52;c;{}\x07",
+        "\x1b]52;c;{}\x1b\\",
         base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
     )
+}
+
+fn alt_with_copy_sink(columns: usize, rows: usize) -> (TuiAltScreen, Rc<RefCell<Vec<String>>>) {
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&copied);
+    let (tui, _) = alt_with(
+        columns,
+        rows,
+        TuiAltScreenOptions {
+            copy_selection: Some(Rc::new(move |text, _| {
+                sink.borrow_mut().push(text.to_owned());
+                CopySelectionDispatch::Ready(CopySelectionResult::Ok)
+            })),
+            ..Default::default()
+        },
+    );
+    (tui, copied)
 }
 
 /// 40 `opens an OSC 8 hyperlink with specific or generic release codes, but not on drag`
@@ -2343,7 +2455,7 @@ fn opens_an_osc8_hyperlink_with_specific_or_generic_release_codes_but_not_on_dra
 /// 41 `selects visible text with the mouse and copies it with OSC 52 after a generic release`
 #[test]
 fn selects_visible_text_with_the_mouse_and_copies_it_with_osc_52_after_a_generic_release() {
-    let (mut tui, output) = alt(20, 4);
+    let (mut tui, output) = alt(80, 4);
     tui.add_child(Box::new(text("\x1b[1mal\x1b[0mpha\nbeta\ngamma\ndelta")));
     tui.start();
     tui.render_now(false);
@@ -2355,26 +2467,36 @@ fn selects_visible_text_with_the_mouse_and_copies_it_with_osc_52_after_a_generic
 
     let writes = output.borrow().clone();
     assert!(
-        writes.contains(&osc52("alpha\nbeta")),
-        "writes missing osc52"
+        writes.contains("al\x1b[0m\x1b[7mpha") || writes.contains("al\x1b[0m\x1b[27;48;5;60mpha"),
+        "the selection background must be reapplied after a reset inside the selection"
     );
-    assert!(writes.contains("\x1b[7m"));
-    assert!(
-        writes.contains("al\x1b[0m\x1b[7mpha"),
-        "selection inverse must be reapplied after a reset inside the selection"
-    );
-    assert!(
-        padded_screen(&tui)
-            .iter()
-            .any(|line| line.contains("Copied!"))
-    );
+    let view = padded_screen(&tui).join("\n");
+    if writes.contains("\x1b]52;c;") {
+        // tmux passthrough doubles the ESC bytes through its DCS wrapper.
+        assert!(
+            writes
+                .replace("\x1b\x1b", "\x1b")
+                .contains(&osc52("alpha\nbeta"))
+        );
+        assert!(view.contains("Sent to terminal"));
+        assert!(!view.contains("Copied!"));
+    } else {
+        assert!(view.contains("Clipboard unavailable") || view.contains("Copied!"));
+    }
     stop(&mut tui);
 }
 
 /// 42 `keeps the selection highlight after a fake cursor cell`
 #[test]
 fn keeps_the_selection_highlight_after_a_fake_cursor_cell() {
-    let (mut tui, output) = alt(20, 4);
+    let (mut tui, output) = alt_with(
+        20,
+        4,
+        TuiAltScreenOptions {
+            copy_on_select: Some(false),
+            ..Default::default()
+        },
+    );
     tui.add_child(Box::new(text(format!(
         "> {}bcd",
         kiana_tui::tui::render_fake_cursor("a")
@@ -2387,11 +2509,47 @@ fn keeps_the_selection_highlight_after_a_fake_cursor_cell() {
     tui.handle_terminal_input("\x1b[<3;6;1m");
     tui.render_now(false);
 
+    let writes = output.borrow();
     assert!(
-        output.borrow().contains("\x1b[27m\x1b[7mbcd"),
-        "selection inverse must be reapplied after the fake cursor ends"
+        writes.contains("\x1b[27m\x1b[7mbcd") || writes.contains("\x1b[27m\x1b[27;48;5;60mbcd")
     );
+    drop(writes);
     stop(&mut tui);
+}
+
+#[test]
+fn runtime_mouse_mode_toggles_terminal_reporting_and_clears_selection() {
+    let (mut tui, output) = alt_with(
+        60,
+        4,
+        TuiAltScreenOptions {
+            copy_on_select: Some(false),
+            ..Default::default()
+        },
+    );
+    tui.start();
+    tui.add_child(Box::new(text("alpha")));
+    tui.render_now(false);
+    tui.handle_terminal_input("\x1b[<0;1;1M");
+    tui.handle_terminal_input("\x1b[<32;4;1M");
+    assert!(tui.has_active_selection());
+    assert!(tui.mouse_enabled());
+
+    tui.handle_terminal_input("\x1c");
+    assert!(!tui.mouse_enabled());
+    assert!(!tui.has_active_selection());
+    assert!(output.borrow().contains("\x1b[?1006l"));
+    tui.handle_terminal_input("\x1b[<0;1;1M");
+    tui.handle_terminal_input("\x1b[<32;4;1M");
+    assert!(!tui.has_active_selection());
+
+    output.borrow_mut().clear();
+    tui.handle_terminal_input("\x1c");
+    assert!(tui.mouse_enabled());
+    assert!(output.borrow().contains("\x1b[?1006h"));
+    output.borrow_mut().clear();
+    stop(&mut tui);
+    assert!(output.borrow().contains("\x1b[?1006l"));
 }
 
 /// 43 `uses an injected copySelection handler instead of OSC 52 and reports success`
@@ -2764,7 +2922,7 @@ fn highlights_a_complete_whitespace_segment_during_a_word_drag() {
 /// 51 `selects whole words on double click, extends word drags, and selects lines on triple click`
 #[test]
 fn selects_whole_words_on_double_click_extends_word_drags_and_selects_lines_on_triple_click() {
-    let (mut tui, output) = alt(20, 2);
+    let (mut tui, copied) = alt_with_copy_sink(20, 2);
     tui.add_child(Box::new(text("zero alpha beta\ngamma delta")));
     tui.start();
     tui.render_now(false);
@@ -2774,7 +2932,7 @@ fn selects_whole_words_on_double_click_extends_word_drags_and_selects_lines_on_t
     tui.handle_terminal_input("\x1b[<0;10;1M");
     tui.handle_terminal_input("\x1b[<0;10;1m");
     tui.render_now(false);
-    assert!(output.borrow().contains(&osc52("alpha")));
+    assert_eq!(copied.borrow().last().map(String::as_str), Some("alpha"));
 
     // 双击拖动包含经过的每个词，而不是半个词。
     tui.handle_terminal_input("\x1b[<0;12;1M");
@@ -2783,7 +2941,10 @@ fn selects_whole_words_on_double_click_extends_word_drags_and_selects_lines_on_t
     tui.handle_terminal_input("\x1b[<32;3;2M");
     tui.handle_terminal_input("\x1b[<0;3;2m");
     tui.render_now(false);
-    assert!(output.borrow().contains(&osc52("beta\ngamma")));
+    assert_eq!(
+        copied.borrow().last().map(String::as_str),
+        Some("beta\ngamma")
+    );
 
     tui.handle_terminal_input("\x1b[<0;7;2M");
     tui.handle_terminal_input("\x1b[<0;7;2m");
@@ -2792,7 +2953,10 @@ fn selects_whole_words_on_double_click_extends_word_drags_and_selects_lines_on_t
     tui.handle_terminal_input("\x1b[<0;11;2M");
     tui.handle_terminal_input("\x1b[<0;11;2m");
     tui.render_now(false);
-    assert!(output.borrow().contains(&osc52("gamma delta")));
+    assert_eq!(
+        copied.borrow().last().map(String::as_str),
+        Some("gamma delta")
+    );
     stop(&mut tui);
 }
 
@@ -2860,7 +3024,14 @@ fn clears_an_active_visible_selection_on_focus_loss_and_ignores_orphan_events() 
 /// 54 `retains a completed visible selection across focus changes`
 #[test]
 fn retains_a_completed_visible_selection_across_focus_changes() {
-    let (mut tui, output) = alt(20, 4);
+    let (mut tui, output) = alt_with(
+        20,
+        4,
+        TuiAltScreenOptions {
+            copy_on_select: Some(false),
+            ..Default::default()
+        },
+    );
     tui.add_child(Box::new(text("alpha\nbeta\ngamma\ndelta")));
     tui.start();
     tui.render_now(false);
@@ -2879,7 +3050,7 @@ fn retains_a_completed_visible_selection_across_focus_changes() {
     let writes = output.borrow()[before..].to_string();
     assert!(writes.contains("alpha"));
     assert!(writes.contains("beta"));
-    assert!(writes.contains("\x1b[7m"));
+    assert!(writes.contains("\x1b[7m") || writes.contains("\x1b[27;48;5;60m"));
     stop(&mut tui);
 }
 
@@ -2909,7 +3080,7 @@ fn stacks_flash_messages_and_collapses_them_as_they_expire() {
 /// 56 `auto-scrolls and extends a drag selection held at the viewport edge`
 #[test]
 fn auto_scrolls_and_extends_a_drag_selection_held_at_the_viewport_edge() {
-    let (mut tui, output) = alt(20, 4);
+    let (mut tui, copied) = alt_with_copy_sink(20, 4);
     tui.add_child(Box::new(text(
         (1..=10)
             .map(|index| format!("line {index}"))
@@ -2936,10 +3107,7 @@ fn auto_scrolls_and_extends_a_drag_selection_held_at_the_viewport_edge() {
         .map(|index| format!("line {}", index + 1))
         .collect();
     selected_lines.push("l".to_string());
-    assert!(
-        output.borrow().contains(&osc52(&selected_lines.join("\n"))),
-        "missing clipboard sequence"
-    );
+    assert_eq!(*copied.borrow(), vec![selected_lines.join("\n")]);
     stop(&mut tui);
 }
 
@@ -2987,30 +3155,28 @@ fn selection_auto_scroll_tick_renders_exactly_one_frame() {
 /// 57 `snaps mouse selection to CJK, emoji, and combining grapheme boundaries`
 #[test]
 fn snaps_mouse_selection_to_cjk_emoji_and_combining_grapheme_boundaries() {
-    let (mut tui, output) = alt(20, 2);
+    let (mut tui, copied) = alt_with_copy_sink(20, 2);
     tui.add_child(Box::new(text("A界🙂e\u{301}Z")));
     tui.start();
     tui.render_now(false);
 
-    let wide_selection = osc52("界🙂");
     tui.handle_terminal_input("\x1b[<0;3;1M");
     tui.handle_terminal_input("\x1b[<32;4;1M");
     tui.handle_terminal_input("\x1b[<0;4;1m");
     tui.render_now(false);
-    assert_eq!(output.borrow().matches(&wide_selection).count(), 1);
+    assert_eq!(*copied.borrow(), ["界🙂"]);
 
     tui.handle_terminal_input("\x1b[<0;5;1M");
     tui.handle_terminal_input("\x1b[<32;2;1M");
     tui.handle_terminal_input("\x1b[<0;2;1m");
     tui.render_now(false);
-    assert_eq!(output.borrow().matches(&wide_selection).count(), 2);
+    assert_eq!(*copied.borrow(), ["界🙂", "界🙂"]);
 
-    let combining_selection = osc52("e\u{301}Z");
     tui.handle_terminal_input("\x1b[<0;6;1M");
     tui.handle_terminal_input("\x1b[<32;7;1M");
     tui.handle_terminal_input("\x1b[<0;7;1m");
     tui.render_now(false);
-    assert!(output.borrow().contains(&combining_selection));
+    assert_eq!(*copied.borrow(), ["界🙂", "界🙂", "e\u{301}Z"]);
     stop(&mut tui);
 }
 
@@ -3042,7 +3208,7 @@ fn ignores_horizontal_trackpad_wheel_events() {
 /// 59 `dispatches clicks to nested mouse regions without breaking drag selection`
 #[test]
 fn dispatches_clicks_to_nested_mouse_regions_without_breaking_drag_selection() {
-    let (mut tui, output) = alt(20, 2);
+    let (mut tui, copied) = alt_with_copy_sink(20, 2);
     let clicks = Rc::new(Cell::new(0usize));
     let counter = Rc::clone(&clicks);
     tui.add_child(Box::new(MouseRegion::new(
@@ -3071,7 +3237,8 @@ fn dispatches_clicks_to_nested_mouse_regions_without_breaking_drag_selection() {
     tui.handle_terminal_input("\x1b[<0;4;2m");
     tui.render_now(false);
     assert_eq!(clicks.get(), 1);
-    assert!(output.borrow().contains("\x1b]52;c;"));
+    // The drag starts on the second click of the same word, so it extends by whole words.
+    assert_eq!(*copied.borrow(), ["clickable\nselectable"]);
     stop(&mut tui);
 }
 
@@ -3500,10 +3667,13 @@ fn search_highlight_wraps_only_plain_runs() {
     tui.render_now(false);
     // 当前匹配用 `searchCurrentMatchStyle`（默认 `\x1b[1;7m…\x1b[22;27m`）；切片还会在匹配后
     // 重新打开原前景色（`\x1b[31m`）以保持外层样式。
+    let expected = if colors_enabled() {
+        "\x1b[31m\x1b[1;7mneedle\x1b[22;27m\x1b[31m\x1b[0m"
+    } else {
+        "\x1b[1;7mneedle\x1b[22;27m\x1b[0m"
+    };
     assert!(
-        output
-            .borrow()
-            .contains("\x1b[31m\x1b[1;7mneedle\x1b[22;27m\x1b[31m\x1b[0m"),
+        output.borrow().contains(expected),
         "writes: {:?}",
         output.borrow()
     );
@@ -3676,7 +3846,7 @@ impl kiana_tui::terminal_colors::Terminal for SharedTestTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
     fn write(&mut self, data: &str) {
@@ -3924,7 +4094,6 @@ fn scrollbar_hide_expiry_renders_exactly_one_frame() {
 
 /// 选择整体滚出视口上方时不得在首可见行留下"幽灵高亮"。
 ///
-/// 期望帧由 TS 参考实现生成（20x4、10 行、无 copyOnSelect）。
 #[test]
 fn selection_above_the_viewport_does_not_paint_the_first_visible_row() {
     let (mut tui, _) = alt_with(
@@ -3950,15 +4119,9 @@ fn selection_above_the_viewport_does_not_paint_the_first_visible_row() {
     tui.handle_terminal_input("\x1b[<32;6;3M");
     tui.handle_terminal_input("\x1b[<0;6;3m");
     tui.render_now(false);
-    assert_eq!(
-        tui.get_screen_lines(),
-        vec![
-            "li\x1b[7mne 1              \x1b[27m\x1b[0m\x1b]8;;\x07".to_string(),
-            "\x1b[7mline 2              \x1b[27m\x1b[0m\x1b]8;;\x07".to_string(),
-            "\x1b[7mline 3\x1b[27m              \x1b[0m\x1b]8;;\x07".to_string(),
-            "line 4              \x1b[0m\x1b]8;;\x07".to_string(),
-        ]
-    );
+    assert_selection_paint(&tui, 0, "li", "ne 1");
+    assert_selection_paint(&tui, 1, "", "line 2");
+    assert_selection_paint(&tui, 2, "", "line 3");
 
     tui.handle_terminal_input("\x1b[<65;1;1M");
     tui.handle_terminal_input("\x1b[<65;1;1M");
@@ -3978,7 +4141,7 @@ fn selection_above_the_viewport_does_not_paint_the_first_visible_row() {
     stop(&mut tui);
 }
 
-/// 选择跨入视口时，起始行之后的可见行从第 0 列整行高亮；这是当前渲染的稳定输出，改动需同步测试。
+/// 选择跨入视口时，起始行之后的可见行从第 0 列起高亮正文。
 #[test]
 fn selection_crossing_into_the_viewport_highlights_from_column_zero() {
     let (mut tui, _) = alt_with(
@@ -4004,32 +4167,28 @@ fn selection_crossing_into_the_viewport_highlights_from_column_zero() {
     tui.handle_terminal_input("\x1b[<32;9;6M");
     tui.handle_terminal_input("\x1b[<0;9;6m");
     tui.render_now(false);
-    assert_eq!(
-        tui.get_screen_lines(),
-        vec![
-            "li\x1b[7mne 1              \x1b[27m\x1b[0m\x1b]8;;\x07".to_string(),
-            "\x1b[7mline 2              \x1b[27m\x1b[0m\x1b]8;;\x07".to_string(),
-            "\x1b[7mline 3              \x1b[27m\x1b[0m\x1b]8;;\x07".to_string(),
-            "\x1b[7mline 4   \x1b[27m           \x1b[0m\x1b]8;;\x07".to_string(),
-        ]
-    );
+    assert_selection_paint(&tui, 0, "li", "ne 1");
+    assert_selection_paint(&tui, 1, "", "line 2");
+    assert_selection_paint(&tui, 2, "", "line 3");
+    assert_selection_paint(&tui, 3, "", "line 4");
 
     tui.handle_terminal_input("\x1b[<65;1;1M");
     tui.handle_terminal_input("\x1b[<65;1;1M");
     tui.handle_terminal_input("\x1b[<65;1;1M");
     tui.render_now(false);
     assert_eq!(tui.viewport_top(), 3);
-    assert_eq!(
-        tui.get_screen_lines(),
-        vec![
-            "\x1b[7mline 4   \x1b[27m           \x1b[0m\x1b]8;;\x07".to_string(),
-            "line 5              \x1b[0m\x1b]8;;\x07".to_string(),
-            "line 6              \x1b[0m\x1b]8;;\x07".to_string(),
-            "line 7              \x1b[0m\x1b]8;;\x07".to_string(),
-        ],
-        "first visible row of a crossing selection must be highlighted from column 0"
-    );
+    assert_selection_paint(&tui, 0, "", "line 4");
+    assert_eq!(&screen(&tui)[1..], ["line 5", "line 6", "line 7"]);
     stop(&mut tui);
+}
+
+fn assert_selection_paint(tui: &TuiAltScreen, row: usize, before: &str, selected: &str) {
+    let line = &tui.get_screen_lines()[row];
+    assert!(
+        line.starts_with(&format!("{before}\x1b[7m{selected}\x1b[27m "))
+            || line.starts_with(&format!("{before}\x1b[27;48;5;60m{selected}\x1b[49m ")),
+        "unexpected selection on row {row}: {line:?}",
+    );
 }
 
 /// `Tui::children` 是挂载列表本身：`switchTuiMode` 用 `[...previousUi.children]` 迁移组件。

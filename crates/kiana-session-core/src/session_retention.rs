@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+/// Age and per-project count limits for retaining persisted session history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRetentionSettings {
     pub cleanup_period_days: u32,
@@ -23,6 +24,7 @@ impl Default for SessionRetentionSettings {
     }
 }
 
+/// Invalid retention settings or policy values.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SessionRetentionError {
     #[error("sessionRetention must be an object")]

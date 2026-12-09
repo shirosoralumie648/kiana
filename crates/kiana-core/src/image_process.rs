@@ -78,7 +78,7 @@
 //!   `process_image` 再把 `None` 映射成 `[Image omitted: ...]` 文案。
 //! - 模块不创建线程：解码/缩放/编码都在调用线程同步执行；只有剪贴板读取是 `async` 的
 //!   （执行外部命令并读临时文件）。
-//! - [`ensure_png_transcoder`] 的注册状态与 `kiana-tui` 的能力缓存/转码器都是线程本地状态，
+//! - [`ensure_png_transcoder`] 的注册状态与 终端能力缓存/转码器都是线程本地状态，
 //!   必须在同一线程（TUI 渲染线程）调用。
 //! - 剪贴板读取区分三态：后端失败（`Unavailable`）继续后面的回退；后端可用但没有图片
 //!   （`Empty`）不会再试 `xclip`，但 WSL 仍会试 PowerShell（Windows 截图不会进入 Linux
@@ -95,8 +95,6 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use kiana_ai::{ImageContent, ModelImageResizeOptions, TextContent, UserContentBlock};
-use kiana_tui::native::{ClipboardError, ClipboardValue};
-use kiana_tui::{ImageProtocol, ImageTranscoder, get_capabilities, set_image_transcoder};
 use photon_rs::PhotonImage;
 use photon_rs::transform::{SamplingFilter, fliph, flipv, resize as photon_resize};
 
@@ -104,7 +102,10 @@ use crate::clipboard::{
     ClipboardTestIo, DEFAULT_TIMEOUT_MS, EnvMap, env_equals, env_truthy, node_tmpdir,
     run_io_command,
 };
+use crate::image_transcoder::{ImageTranscoder, set_image_transcoder};
 use crate::mime::detect_supported_image_mime_type;
+use crate::native::{ClipboardError, ClipboardValue};
+use crate::terminal_capabilities::{ImageProtocol, get_capabilities};
 
 // ===========================================================================
 // image-resize-core.ts
@@ -828,8 +829,7 @@ pub struct PngConversion {
 ///
 /// `mime_type == "image/png"` 是严格字符串相等：带参数（`image/png; charset=binary`）或
 /// 大小写不同的输入都会走解码 → 重编码。输入 base64 用 Node 风格的宽松解码
-///（`kiana_tui::terminal_image::base64_decode`）：忽略非法字符、接受 URL-safe 字母表，
-/// 尾组多余低位不校验（实现注释里列出了与 V8 对齐的依据）。
+///（[`crate::base64_decode`]）：忽略非法字符、接受 URL-safe 字母表，尾组多余低位不校验。
 pub fn convert_to_png(base64_data: &str, mime_type: &str) -> Option<PngConversion> {
     // 已是 PNG，无需转换（严格相等，不做 base 归一化）。
     if mime_type == "image/png" {
@@ -839,7 +839,7 @@ pub fn convert_to_png(base64_data: &str, mime_type: &str) -> Option<PngConversio
         });
     }
 
-    let bytes = kiana_tui::terminal_image::base64_decode(base64_data);
+    let bytes = crate::base64_decode(base64_data);
     let png_bytes = convert_image_bytes_to_png(&bytes)?;
     Some(PngConversion {
         data: base64_encode(&png_bytes),
@@ -853,13 +853,13 @@ pub fn convert_to_png(base64_data: &str, mime_type: &str) -> Option<PngConversio
 /// [`ensure_png_transcoder`] 的失败分支。
 ///
 /// 返回的闭包签名是 `(base64 数据, MIME) -> Option<base64 PNG>`，解码/编码失败返回 `None`。
-/// 闭包不捕获状态，本身可跨线程移动；但 `kiana-tui` 的转码器槽位是线程本地的，注册动作
+/// 闭包不捕获状态，本身可跨线程移动；但 转码器槽位是线程本地的，注册动作
 /// （[`ensure_png_transcoder`]）仍要在 TUI 线程完成。
 pub fn load_png_transcoder() -> Option<ImageTranscoder> {
     let _photon = load_photon()?;
     Some(Arc::new(|base64_data: &str, _mime_type: &str| {
         // TS：`new Uint8Array(Buffer.from(base64Data, "base64"))`——Node 的宽松解码。
-        let bytes = kiana_tui::terminal_image::base64_decode(base64_data);
+        let bytes = crate::base64_decode(base64_data);
         encode_png(&bytes).map(|png_bytes| base64_encode(&png_bytes))
     }))
 }
@@ -872,7 +872,7 @@ thread_local! {
 }
 
 /// `attempted`：是否已经尝试过加载（失败也保持 true）；`registered`：转码器是否已写入
-/// `kiana-tui` 的线程本地槽位。
+/// 转码器的线程本地槽位。
 struct PngTranscoderState {
     attempted: bool,
     registered: bool,
@@ -884,7 +884,7 @@ struct PngTranscoderState {
 /// 成功后才调用。原生加载是同步的，所以不存在 TS 的「加载进行中」窗口——本函数同步完成注册并
 /// 直接调用 `on_registered`（TS 是 `loadPngTranscoder().then(...)`）。加载失败也缓存（TS 的
 /// `pngTranscoderLoad` 同样不会再重试）。
-/// `set_image_transcoder` 是 `kiana-tui` 的 thread-local，必须在 TUI 线程调用。
+/// `set_image_transcoder` 是 线程本地状态，必须在 TUI 线程调用。
 ///
 /// 状态转换（`PNG_TRANSCODER_STATE`，同样线程本地）：
 /// 1. 终端不是 Kitty → 直接返回（连 `attempted` 都不置真，换终端能力后可再试）；
@@ -1612,7 +1612,7 @@ pub fn normalize_tool_result_images<'a>(
         };
 
         // `Buffer.from(block.data, "base64")`（Node 的宽松解码）。
-        let bytes = kiana_tui::terminal_image::base64_decode(&image.data);
+        let bytes = crate::base64_decode(&image.data);
         let processed = process_image(
             &bytes,
             &image.mime_type,

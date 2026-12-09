@@ -24,11 +24,7 @@
 //!
 //! ## 已知偏差
 //!
-//! - 超宽行用 `panic!` 报告，载荷是**逐字相同**的错误文本（[`TuiMainScreen::do_render`] 的
-//!   crash 分支）。`Tui::render_now` 没有错误通道，panic 是唯一能同步中止本帧的语义。
-//! - TS 的 `fs.mkdirSync` / `fs.appendFileSync` / `fs.writeFileSync` 不捕获错误（失败会从
-//!   `doRender()` 抛出并中止本帧）；Rust 侧同样中止，但形式是 `panic!`，文本按 Node 的
-//!   `CODE: message, syscall 'path'` 格式重建（`panic_fs_error`）。
+//! - 超宽文本按终端列宽裁切，首次裁切写入结构化布局告警。日志写盘失败时继续渲染。
 //! - `Container.mouseLayout` 持有组件**引用**，`removeChild` 之后仍能向已脱离树的组件分发；
 //!   Rust 用 `TuiMainScreen::detached_children` 保活到下一次渲染来复现。两个无法完全复现的
 //!   角落：直接经 [`Tui::children`] 裸改 `Vec` 移除的组件不会被保活（也就无法再分发）；被移除
@@ -76,20 +72,20 @@
 //! 宿主（`kiana-interactive`）用 [`TuiMainScreen::flush_pending_render`] 驱动单帧，并用
 //! [`TuiMainScreen::capture_render_state`] / [`TuiMainScreen::restore_render_state`] 在
 //! 主屏与全屏之间搬运渲染基准。扩展 UI（`kiana-extensions`）通过 `Component::as_any`
-//! 向下转型后取 [`TuiMainScreen::terminal`]；`kiana-theme` 通过 [`TuiMainScreen::base_mut`]
+//! 向下转型后取 [`TuiMainScreen::terminal`]；[`crate::theme`] 通过 [`TuiMainScreen::base_mut`]
 //! 访问配色查询接口。
 
 use std::cell::RefCell;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexSet;
 
+use crate::diagnostics::{append_log_line, write_tui_diagnostic};
 use crate::terminal_colors::Terminal;
 use crate::terminal_image::{delete_kitty_image, is_image_line};
-use crate::text::visible_width;
+use crate::text::{truncate_to_width, visible_width};
 use crate::tui::{
     Component, FocusTarget, InputListenerId, OverlayHandle, OverlayOptions, Tui, TuiBase,
     TuiInputListener, TuiLifecycleHooks, TuiMode, TuiMouseEvent, TuiMouseEventResult,
@@ -121,6 +117,7 @@ const RESET_SIZE: i64 = -1;
 /// 重绘"分支依赖这一点）。
 struct BoundedTerminalWriter {
     buffer: String,
+    utf16_count: usize,
     written_chars: usize,
     write: Box<dyn FnMut(&str)>,
 }
@@ -129,6 +126,7 @@ impl BoundedTerminalWriter {
     fn new(write: Box<dyn FnMut(&str)>) -> Self {
         BoundedTerminalWriter {
             buffer: String::new(),
+            utf16_count: 0,
             written_chars: 0,
             write,
         }
@@ -136,34 +134,19 @@ impl BoundedTerminalWriter {
 
     /// `append(value)`：逐块填入；块满即写。
     fn append(&mut self, value: &str) {
-        let units: Vec<u16> = value.encode_utf16().collect();
-        let mut offset = 0usize;
-        while offset < units.len() {
-            let capacity = MAX_RENDER_WRITE_CHARS - utf16_len(&self.buffer);
-            if capacity == 0 {
+        let mut start = 0;
+        for (offset, ch) in value.char_indices() {
+            let units = ch.len_utf16();
+            if self.utf16_count + units > MAX_RENDER_WRITE_CHARS {
+                self.buffer.push_str(&value[start..offset]);
                 self.flush();
-                continue;
+                start = offset;
             }
-
-            let mut end = units.len().min(offset + capacity);
-            if end < units.len()
-                && (0xd800..=0xdbff).contains(&units[end - 1])
-                && (0xdc00..=0xdfff).contains(&units[end])
-            {
-                end -= 1;
-            }
-            if end == offset {
-                self.flush();
-                continue;
-            }
-
-            // 切分点落在 code unit 边界且不拆代理对，因此这里总能构造出合法字符串。
-            self.buffer
-                .push_str(&String::from_utf16_lossy(&units[offset..end]));
-            offset = end;
-            if utf16_len(&self.buffer) == MAX_RENDER_WRITE_CHARS {
-                self.flush();
-            }
+            self.utf16_count += units;
+        }
+        self.buffer.push_str(&value[start..]);
+        if self.utf16_count == MAX_RENDER_WRITE_CHARS {
+            self.flush();
         }
     }
 
@@ -172,20 +155,15 @@ impl BoundedTerminalWriter {
         if self.buffer.is_empty() {
             return;
         }
-        let buffer = std::mem::take(&mut self.buffer);
-        (self.write)(&buffer);
-        self.written_chars += utf16_len(&buffer);
+        (self.write)(&self.buffer);
+        self.buffer.clear();
+        self.written_chars += std::mem::take(&mut self.utf16_count);
     }
 
     /// `get length()`：已写出 + 缓冲中的 UTF-16 code unit 数。
     fn length(&self) -> usize {
-        self.written_chars + utf16_len(&self.buffer)
+        self.written_chars + self.utf16_count
     }
-}
-
-/// `string.length`（UTF-16 code unit 数）。
-fn utf16_len(value: &str) -> usize {
-    value.encode_utf16().count()
 }
 
 // ============================================================================
@@ -291,6 +269,8 @@ pub struct TuiMainScreenRenderState {
 /// 渲染器私有状态（TS 的同名私有字段）。
 #[derive(Debug, Default)]
 struct RenderState {
+    /// 主屏渲染器生命周期内被裁切的文本行数。
+    truncated_line_count: usize,
     /// 上一帧输出到终端的内容行。空可能是从未渲染、`reset_render_state` 清空，或上一帧
     /// 内容本身为空；首帧不清屏路径要求它为空且 `previous_width` / `previous_height`
     /// 均为 0。
@@ -369,8 +349,8 @@ pub struct TuiMainScreen {
     state: Rc<RefCell<RenderState>>,
     /// `Container.mouseLayout` 的等价物：宽度 + 每个子项的 `(组件身份, 渲染高度)`。
     ///
-    /// TS 缓存的是组件**引用**；Rust 用 [`component_identity`]（胖指针的数据指针 + vtable）
-    /// 代替引用相等：`Box` 在 `Vec` 里换位不改变身份，零大小组件的不同具体类型靠 vtable 区分。
+    /// TS 缓存的是组件**引用**；Rust 用 [`component_identity`]（数据地址与具体类型名）
+    /// 代替引用相等：`Box` 在 `Vec` 里换位不改变身份，零大小组件的不同具体类型靠类型名区分。
     mouse_layout: Option<(usize, Vec<(ComponentIdentity, usize)>)>,
     /// 已被 [`Tui::remove_child`] / [`Tui::clear_children`] 移出 `children`、但 `mouse_layout`
     /// 可能仍在引用的组件。
@@ -390,12 +370,12 @@ impl TuiMainScreen {
 
     /// `new TuiMainScreen(terminal, showHardwareCursor?, logDirectory?)`。
     ///
-    /// - `show_hardware_cursor`：`None` 按 `false` 处理（`TuiBase::new` 的 `unwrap_or(false)`）；
+    /// - `show_hardware_cursor`：`None` 默认显示系统光标，以定位输入法候选窗；
     ///   `true` 时每帧渲染后在焦点光标处显示真实光标，没有光标标记时隐藏（见
     ///   [`TuiMainScreen::do_render`] 末尾的定位逻辑）。
-    /// - `log_directory`：`Some` 时同时启用两类调试文件——`KIANA_TUI_DEBUG_REDRAW=1` 下的
-    ///   `kiana-tui-debug.log`，以及超宽行 crash 时的 `kiana-tui-crash.log`；`None` 时重绘
-    ///   日志关闭，crash 日志回退到 `os.tmpdir()`。
+    /// - `log_directory`：布局告警写入该目录的 `kiana-tui-diagnostics.jsonl`；
+    ///   `KIANA_TUI_DEBUG_REDRAW=1` 时写入重绘日志，`KIANA_TUI_DEBUG=1` 时写入帧转储。
+    ///   未配置目录时，布局告警和帧转储使用系统临时目录下的 `tui` 子目录。
     ///
     /// 构造时安装 `MainScreenHooks`（`beforeTerminalStop` 覆写点），并把共享的 `state`
     /// 同时交给渲染器与钩子。
@@ -748,7 +728,7 @@ impl TuiMainScreen {
     fn full_render(
         &mut self,
         clear: bool,
-        new_lines: &[String],
+        new_lines: Vec<String>,
         cursor_pos: Option<(usize, usize)>,
         width: usize,
         height: usize,
@@ -775,7 +755,7 @@ impl TuiMainScreen {
             let line = &new_lines[i];
             let is_image = is_image_line(line);
             let image_reserved_rows = if is_image {
-                self.get_kitty_image_reserved_rows(new_lines, i, None)
+                self.get_kitty_image_reserved_rows(&new_lines, i, None)
             } else {
                 1
             };
@@ -816,8 +796,8 @@ impl TuiMainScreen {
         self.position_hardware_cursor(cursor_pos, new_lines.len());
 
         let mut state = self.state.borrow_mut();
-        state.previous_lines = new_lines.to_vec();
-        state.previous_kitty_image_ids = Self::collect_kitty_image_ids(new_lines);
+        state.previous_kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
+        state.previous_lines = new_lines;
         state.previous_width = width as i64;
         state.previous_height = height as i64;
     }
@@ -848,93 +828,50 @@ impl TuiMainScreen {
             new_len,
             height,
         );
-        if let Some(parent) = log_path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            // TS `fs.mkdirSync(..., { recursive: true })` 不捕获错误：失败会抛出并中止本帧。
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                panic_fs_error(&error, "mkdir", parent);
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path);
-        // TS `fs.appendFileSync`：打开失败记 `open`，写入失败记 `write`。
-        let mut file = match file {
-            Ok(file) => file,
-            Err(error) => panic_fs_error(&error, "open", log_path),
-        };
-        if let Err(error) = file.write_all(msg.as_bytes()) {
-            panic_fs_error(&error, "write", log_path);
-        }
+        let _ = append_log_line(log_path, &msg);
     }
 
-    /// 超宽行 crash 分支：写 crash 日志、`stop()`、按 TS 的逐字错误消息 panic。
-    ///
-    /// 触发条件是差分路径里非图片行的 `visible_width(line) > width`。顺序固定为：
-    /// 先写 `kiana-tui-crash.log`（文件系统错误会先 panic，不会走到 `stop()`），再调用
-    /// `stop()` 收拾终端，最后 panic 逐字错误消息。日志内容包含时间、终端宽度、越界行号与
-    /// 可见宽度，以及全部已渲染行（每行标注 `visible_width`）。
-    fn crash_line_exceeds_width(
-        &mut self,
-        index: usize,
-        line: &str,
-        new_lines: &[String],
-        width: usize,
-    ) -> ! {
-        // TS：`path.join(this.logDirectory ?? os.tmpdir(), "kiana-tui-crash.log")`
-        // （`??` 只在 null/undefined 时回退，空串是合法目录；`path.join` 会折叠 `.`/`..`
-        // 与重复分隔符，因此错误消息里的路径也必须用同一份结果）。
-        let crash_directory = match self.base.log_directory.as_deref() {
-            Some(directory) => directory.to_string(),
-            None => os_tmpdir().to_string(),
+    fn truncate_overwide_lines(&self, lines: &mut [String], width: usize) {
+        let mut count = 0;
+        let mut first_line_number = None;
+        let mut widest_line = 0;
+        for (index, line) in lines.iter_mut().enumerate() {
+            if is_image_line(line) {
+                continue;
+            }
+            let columns = visible_width(line);
+            if columns > width {
+                // The truncation helper keeps whole graphemes and closes active terminal styles.
+                *line = truncate_to_width(line, width, "", false);
+                count += 1;
+                first_line_number.get_or_insert(index + 1);
+                widest_line = widest_line.max(columns);
+            }
+        }
+        let Some(first_line_number) = first_line_number else {
+            return;
         };
-        let crash_log_path = node_path_join(&crash_directory, "kiana-tui-crash.log");
-        let line_width = visible_width(line);
-        let mut crash_data = String::new();
-        crash_data.push_str(&format!("Crash at {}\n", iso_timestamp()));
-        crash_data.push_str(&format!("Terminal width: {width}\n"));
-        crash_data.push_str(&format!("Line {index} visible width: {line_width}\n"));
-        crash_data.push('\n');
-        crash_data.push_str("=== All rendered lines ===\n");
-        for (idx, rendered) in new_lines.iter().enumerate() {
-            if idx > 0 {
-                crash_data.push('\n');
-            }
-            crash_data.push_str(&format!(
-                "[{idx}] (w={}) {rendered}",
-                visible_width(rendered)
-            ));
+        let first_warning = {
+            let mut state = self.state.borrow_mut();
+            let first_warning = state.truncated_line_count == 0;
+            state.truncated_line_count = state.truncated_line_count.saturating_add(count);
+            first_warning
+        };
+        // A persistently overwide component must not perform disk I/O on every frame.
+        if first_warning {
+            let _ = write_tui_diagnostic(
+                self.base.log_directory.as_deref(),
+                serde_json::json!({
+                    "event": "tui.main_screen.line_clipped",
+                    "level": "warn",
+                    "message": "A rendered line exceeded the terminal width and was clipped.",
+                    "terminal_width": width,
+                    "first_line_number": first_line_number,
+                    "widest_line_width": widest_line,
+                    "truncated_lines": count,
+                }),
+            );
         }
-        // TS 在数组末尾追加 `""` 再 `join("\n")`：只贡献最后一行之后的**一个**换行。
-        crash_data.push('\n');
-        if let Some(parent) = Path::new(&crash_log_path).parent() {
-            // TS `fs.mkdirSync` / `fs.writeFileSync` 不捕获错误：失败时先抛出文件系统错误
-            // （而不是下面那行超宽错误），也不会走到 `stop()`。
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                panic_fs_error(&error, "mkdir", parent);
-            }
-        }
-        if let Err(error) = std::fs::write(&crash_log_path, crash_data) {
-            panic_fs_error(&error, "open", Path::new(&crash_log_path));
-        }
-
-        // 抛出之前先收拾终端状态。
-        self.base.stop(TuiStopOptions::default());
-
-        let error_msg = [
-            format!("Rendered line {index} exceeds terminal width ({line_width} > {width})."),
-            String::new(),
-            "This is likely caused by a custom TUI component not truncating its output."
-                .to_string(),
-            "Use visibleWidth() to measure and truncateToWidth() to truncate lines.".to_string(),
-            String::new(),
-            format!("Debug log written to: {crash_log_path}"),
-        ]
-        .join("\n");
-        panic!("{error_msg}");
     }
 
     /// `doRender()`：主屏差分渲染（`spec/tui-core.md` §2.10.5 的逐句算法）。
@@ -942,7 +879,7 @@ impl TuiMainScreen {
     /// 阶段划分（`// 阶段 N` 标记与代码一一对应）：
     ///
     /// 1. 早退检查、焦点标志刷新、读尺寸并推算视口。
-    /// 2. 文本管线：渲染子项 → 伪光标 → overlay → 提取光标 → 行尾 reset。
+    /// 2. 文本管线：渲染子项 → 伪光标 → overlay → 提取光标 → 行尾 reset → 裁切。
     /// 3. 全量重绘判定（阶段 3 内 4 个分支，按固定优先级：首次渲染、宽度变化、高度变化、
     ///    `clearOnShrink`；另有 4 类在阶段 4/5 触发）。
     /// 4. 差分区间计算与 Kitty 图片块扩展（无变化 / 全删除就在这里返回；全删除分支里的
@@ -951,9 +888,6 @@ impl TuiMainScreen {
     /// 5. 差分输出；必要时先滚屏，再重写 `first_changed..=render_end`（"Kitty 图片预清
     ///    会滚屏"在这里退回全量重绘）。
     /// 6. 回写光标行/视口顶等字段 → 定位硬件光标 → 覆盖 `previous_lines`、图片 id 与尺寸。
-    ///
-    /// 失败路径：超宽非图片行走 `crash_line_exceeds_width`（panic）；调试日志的文件系统
-    /// 错误也以 panic 中止本帧。正常路径没有 `Result` 返回。
     pub fn do_render(&mut self) {
         if self.base.stopped.get() {
             return;
@@ -968,6 +902,9 @@ impl TuiMainScreen {
         // 高度变化时用"上一帧视口顶 + 上一帧高度"还原缓冲区总长，再按新高度重新对齐视口顶。
         let width = self.base.terminal.borrow().columns();
         let height = self.base.terminal.borrow().rows();
+        if width == 0 || height == 0 {
+            return;
+        }
         let (previous_width, previous_height, previous_viewport_top) = {
             let state = self.state.borrow();
             (
@@ -1002,9 +939,13 @@ impl TuiMainScreen {
         }
 
         // 光标位置必须在补行尾 reset 之前提取（marker 要能被找到）。
-        let cursor_pos = self.base.extract_cursor_position(&mut new_lines, height);
+        let cursor_pos = self
+            .base
+            .extract_cursor_position(&mut new_lines, height)
+            .map(|(row, col)| (row, col.min(width - 1)));
 
         new_lines = self.base.apply_line_resets(new_lines);
+        self.truncate_overwide_lines(&mut new_lines, width);
 
         let redraw_log_path = self.redraw_log_path();
         let new_len = new_lines.len();
@@ -1013,7 +954,7 @@ impl TuiMainScreen {
         // 首次渲染：直接全量输出，不清屏（假定屏幕是干净的）。
         if self.state.borrow().previous_lines.is_empty() && !width_changed && !height_changed {
             self.log_redraw(redraw_log_path.as_deref(), "first render", new_len, height);
-            self.full_render(false, &new_lines, cursor_pos, width, height);
+            self.full_render(false, new_lines, cursor_pos, width, height);
             return;
         }
 
@@ -1025,7 +966,7 @@ impl TuiMainScreen {
                 new_len,
                 height,
             );
-            self.full_render(true, &new_lines, cursor_pos, width, height);
+            self.full_render(true, new_lines, cursor_pos, width, height);
             return;
         }
 
@@ -1037,7 +978,7 @@ impl TuiMainScreen {
                 new_len,
                 height,
             );
-            self.full_render(true, &new_lines, cursor_pos, width, height);
+            self.full_render(true, new_lines, cursor_pos, width, height);
             return;
         }
 
@@ -1053,34 +994,18 @@ impl TuiMainScreen {
                 new_len,
                 height,
             );
-            self.full_render(true, &new_lines, cursor_pos, width, height);
+            self.full_render(true, new_lines, cursor_pos, width, height);
             return;
         }
 
         // 阶段 4：行级差分。按两侧较长的长度逐行比较，缺失的行按空串处理。
         // 找首/末变化行。
-        let previous_len = self.state.borrow().previous_lines.len();
-        let mut first_changed: isize = -1;
-        let mut last_changed: isize = -1;
-        let max_lines = new_lines.len().max(previous_len);
-        for i in 0..max_lines {
-            let old_line = if i < previous_len {
-                self.state.borrow().previous_lines[i].clone()
-            } else {
-                String::new()
-            };
-            let new_line = if i < new_lines.len() {
-                new_lines[i].clone()
-            } else {
-                String::new()
-            };
-            if old_line != new_line {
-                if first_changed == -1 {
-                    first_changed = i as isize;
-                }
-                last_changed = i as isize;
-            }
-        }
+        let (previous_len, mut first_changed, mut last_changed) = {
+            let state = self.state.borrow();
+            let previous_lines = state.previous_lines.as_slice();
+            let (first, last) = changed_line_bounds(previous_lines, &new_lines);
+            (previous_lines.len(), first, last)
+        };
         // 尾部追加一定算变化：新增的空串与 old="" 比较不出差异，因此这里显式把区间推到末尾。
         let appended_lines = new_lines.len() > previous_len;
         if appended_lines {
@@ -1130,7 +1055,7 @@ impl TuiMainScreen {
                         new_len,
                         height,
                     );
-                    self.full_render(true, &new_lines, cursor_pos, width, height);
+                    self.full_render(true, new_lines, cursor_pos, width, height);
                     return;
                 }
                 let line_diff = compute_line_diff(
@@ -1154,7 +1079,7 @@ impl TuiMainScreen {
                         new_len,
                         height,
                     );
-                    self.full_render(true, &new_lines, cursor_pos, width, height);
+                    self.full_render(true, new_lines, cursor_pos, width, height);
                     return;
                 }
                 let clear_start_offset = if new_lines.is_empty() { 0 } else { 1 };
@@ -1196,7 +1121,7 @@ impl TuiMainScreen {
                 new_len,
                 height,
             );
-            self.full_render(true, &new_lines, cursor_pos, width, height);
+            self.full_render(true, new_lines, cursor_pos, width, height);
             return;
         }
 
@@ -1256,8 +1181,8 @@ impl TuiMainScreen {
             if i > first_changed as usize {
                 output.append("\r\n");
             }
-            let line = new_lines[i].clone();
-            let image = is_image_line(&line);
+            let line = &new_lines[i];
+            let image = is_image_line(line);
             let image_reserved_rows = if image {
                 self.get_kitty_image_reserved_rows(&new_lines, i, Some(render_end))
             } else {
@@ -1277,7 +1202,7 @@ impl TuiMainScreen {
                         new_len,
                         height,
                     );
-                    self.full_render(true, &new_lines, cursor_pos, width, height);
+                    self.full_render(true, new_lines, cursor_pos, width, height);
                     return;
                 }
 
@@ -1286,15 +1211,12 @@ impl TuiMainScreen {
                     output.append("\r\n\x1b[2K");
                 }
                 output.append(&format!("\x1b[{}A", image_reserved_rows - 1));
-                output.append(&line);
+                output.append(line);
                 output.append(&format!("\x1b[{}B", image_reserved_rows - 1));
                 i += image_reserved_rows - 1;
             } else {
                 output.append("\x1b[2K");
-                if !image && visible_width(&line) > width {
-                    self.crash_line_exceeds_width(i, &line, &new_lines, width);
-                }
-                output.append(&line);
+                output.append(line);
             }
             i += 1;
         }
@@ -1317,15 +1239,24 @@ impl TuiMainScreen {
         }
 
         output.append(END_SYNCHRONIZED_OUTPUT);
+        output.flush();
 
         if env_flag("KIANA_TUI_DEBUG") {
-            write_debug_dump(
+            let state = self.state.borrow();
+            let debug_dir = self
+                .base
+                .log_directory
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("tui"));
+            let _ = write_debug_dump(
+                &debug_dir,
                 &new_lines,
-                &self.state.borrow().previous_lines,
+                &state.previous_lines,
                 &DebugDump {
                     first_changed,
                     viewport_top,
-                    cursor_row: self.state.borrow().cursor_row,
+                    cursor_row: state.cursor_row,
                     height,
                     line_diff,
                     hardware_cursor_row,
@@ -1333,11 +1264,10 @@ impl TuiMainScreen {
                     final_cursor_row,
                     cursor_pos,
                     written_chars: output.length(),
+                    truncated_line_count: state.truncated_line_count,
                 },
             );
         }
-
-        output.flush();
 
         // 阶段 6：记录下一轮的光标位置：
         // cursorRow 是内容末尾的下标（只供状态快照与调试转储，不参与视口计算），
@@ -1364,6 +1294,22 @@ impl TuiMainScreen {
     }
 }
 
+fn changed_line_bounds(previous: &[String], current: &[String]) -> (isize, isize) {
+    let mut first = -1;
+    let mut last = -1;
+    for index in 0..previous.len().max(current.len()) {
+        let old = previous.get(index).map_or("", String::as_str);
+        let new = current.get(index).map_or("", String::as_str);
+        if old != new {
+            if first == -1 {
+                first = index as isize;
+            }
+            last = index as isize;
+        }
+    }
+    (first, last)
+}
+
 /// `computeLineDiff(targetRow)`：目标行与当前屏幕行的差（正数向下）。
 fn compute_line_diff(
     target_row: usize,
@@ -1376,22 +1322,7 @@ fn compute_line_diff(
     target_screen_row - current_screen_row
 }
 
-/// 组件的稳定身份：胖指针的（数据指针, vtable 指针）。
-///
-/// TS 的 `mouseLayout` 存组件引用，按引用相等匹配；Rust 里：
-/// - 数据指针区分不同的 `Box` 分配，`Box` 在 `Vec` 里换位不影响它；
-/// - vtable 指针区分**不同的零大小组件类型**（`Box::new(Zst)` 的数据指针都是
-///   `NonNull::dangling()`，只有 vtable 不同）。同一类型的两个零大小实例无法区分，
-///   但零大小组件没有实例状态，对其中任意一个分发在可观察行为上相同。
-type ComponentIdentity = (usize, usize);
-
-fn component_identity(component: &dyn Component) -> ComponentIdentity {
-    let raw: *const dyn Component = component;
-    // SAFETY: `*const dyn Component` 与 `[usize; 2]` 在支持的平台（64 位）上同宽同布局：
-    // 第一个字是数据指针，第二个字是 vtable 指针。
-    let [data, vtable]: [usize; 2] = unsafe { std::mem::transmute(raw) };
-    (data, vtable)
-}
+use crate::tui::{ComponentKey as ComponentIdentity, component_key as component_identity};
 
 // ============================================================================
 // Component / Tui 实现
@@ -1635,13 +1566,14 @@ impl Tui for TuiMainScreen {
 // 调试/时间辅助
 // ============================================================================
 
-/// `KIANA_TUI_DEBUG === "1"` 时写 `/tmp/tui/render-<Date.now()>-<random>.log`。
-fn write_debug_dump(new_lines: &[String], previous_lines: &[String], dump: &DebugDump) {
-    let debug_dir = PathBuf::from("/tmp/tui");
-    // TS 不捕获 `fs.mkdirSync` / `fs.writeFileSync` 的错误：失败会抛出并中止本帧。
-    if let Err(error) = std::fs::create_dir_all(&debug_dir) {
-        panic_fs_error(&error, "mkdir", &debug_dir);
-    }
+/// `KIANA_TUI_DEBUG === "1"` 时写 `render-<Date.now()>-<random>.log`。
+fn write_debug_dump(
+    debug_dir: &Path,
+    new_lines: &[String],
+    previous_lines: &[String],
+    dump: &DebugDump,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(debug_dir)?;
     let debug_path = debug_dir.join(format!("render-{}-{}.log", now_millis(), random_base36()));
     let cursor_pos_text = match dump.cursor_pos {
         Some((row, col)) => format!("{{\"row\":{row},\"col\":{col}}}"),
@@ -1668,6 +1600,7 @@ fn write_debug_dump(new_lines: &[String], previous_lines: &[String], dump: &Debu
         format!("cursorPos: {cursor_pos_text}"),
         format!("newLines.length: {}", new_lines.len()),
         format!("previousLines.length: {}", previous_lines.len()),
+        format!("truncatedLineCount: {}", dump.truncated_line_count),
         String::new(),
         "=== newLines ===".to_string(),
         lines_json(new_lines),
@@ -1679,33 +1612,7 @@ fn write_debug_dump(new_lines: &[String], previous_lines: &[String], dump: &Debu
         format!("[{} chars written in bounded chunks]", dump.written_chars),
     ]
     .join("\n");
-    if let Err(error) = std::fs::write(&debug_path, debug_data) {
-        panic_fs_error(&error, "open", &debug_path);
-    }
-}
-
-/// 文件系统错误 → Node `fs` 同步 API 抛出的文本：`CODE: message, syscall 'path'`。
-///
-/// TS 的 `fs.mkdirSync` / `fs.appendFileSync` / `fs.writeFileSync` 都不捕获错误，失败会从
-/// `doRender()` 抛出并中止本帧。Rust 的 [`TuiMainScreen::do_render`] 没有错误通道，因此用
-/// 同样语义的 `panic!` 中止（见模块文档的"已知偏差"）。
-///
-/// 只映射常见的 [`std::io::ErrorKind`]；其他种类直接 panic 该错误的 `Display` 文本，
-/// 此时文本形式与 Node 不同（不是 `CODE: message, syscall` 格式）。
-fn panic_fs_error(error: &std::io::Error, syscall: &str, path: &Path) -> ! {
-    let (code, message) = match error.kind() {
-        std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
-        std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
-        std::io::ErrorKind::AlreadyExists => ("EEXIST", "file already exists"),
-        std::io::ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
-        std::io::ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
-        std::io::ErrorKind::ReadOnlyFilesystem => ("EROFS", "read-only file system"),
-        std::io::ErrorKind::StorageFull => ("ENOSPC", "no space left on device"),
-        _ => {
-            panic!("{error}");
-        }
-    };
-    panic!("{code}: {message}, {syscall} '{}'", path.to_string_lossy());
+    std::fs::write(debug_path, debug_data)
 }
 
 /// `KIANA_TUI_DEBUG` 日志用到的渲染中间量。
@@ -1720,6 +1627,7 @@ struct DebugDump {
     final_cursor_row: isize,
     cursor_pos: Option<(usize, usize)>,
     written_chars: usize,
+    truncated_line_count: usize,
 }
 
 /// `Date.now()`。
@@ -1782,45 +1690,10 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// `os.tmpdir()`（Node `lib/os.js`）：POSIX 依次读 `TMPDIR` / `TMP` / `TEMP`，都未设置
-/// （或为空串，Node 用真值判断）时回退 `/tmp`；Windows 依次读 `TEMP` / `TMP`，
-/// 再回退 `SystemRoot`/`windir` 下的 `temp`。
-fn os_tmpdir() -> &'static str {
-    #[cfg(windows)]
-    {
-        for key in ["TEMP", "TMP"] {
-            if let Ok(value) = std::env::var(key)
-                && !value.is_empty()
-            {
-                return Box::leak(value.into_boxed_str());
-            }
-        }
-        for key in ["SystemRoot", "windir"] {
-            if let Ok(value) = std::env::var(key)
-                && !value.is_empty()
-            {
-                return Box::leak(format!("{value}\\temp").into_boxed_str());
-            }
-        }
-        "C:\\temp"
-    }
-    #[cfg(not(windows))]
-    {
-        for key in ["TMPDIR", "TMP", "TEMP"] {
-            if let Ok(value) = std::env::var(key)
-                && !value.is_empty()
-            {
-                return Box::leak(value.into_boxed_str());
-            }
-        }
-        "/tmp"
-    }
-}
-
 /// `path.join(dir, name)`（Node POSIX 语义）：空参数被丢弃，随后 `normalize` 折叠 `.`、
 /// `..` 与重复分隔符；全部为空时结果是 `"."`。
 ///
-/// TS 的 crash 日志路径依赖它（`logDirectory` 可能是 `"./logs"`、`"logs/"`、空串等），
+/// 重绘日志路径使用该行为（`logDirectory` 可能是 `"./logs"`、`"logs/"`、空串等），
 /// 因此这里逐字复现 Node 的结果，而不是 `PathBuf::join` 的"原样拼接"。
 fn node_path_join(directory: &str, name: &str) -> String {
     let mut joined = String::new();
@@ -1889,22 +1762,20 @@ mod tests {
     #[test]
     fn bounded_writer_never_splits_surrogate_pairs() {
         // 每个 emoji 在 UTF-16 里占 2 个 code unit；分块不得把它们拆开。
-        let emoji = "\u{1F600}";
-        let chunk = emoji.repeat(MAX_RENDER_WRITE_CHARS / 2 + 1);
+        let chunk = "\u{1F600}".repeat(MAX_RENDER_WRITE_CHARS / 2 + 1);
         let writes: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&writes);
         let mut writer = BoundedTerminalWriter::new(Box::new(move |data: &str| {
             sink.borrow_mut().push(data.to_string());
         }));
+        writer.append("x");
         writer.append(&chunk);
+        assert_eq!(writer.length(), chunk.encode_utf16().count() + 1);
         writer.flush();
         let writes = writes.borrow();
-        let total: usize = writes.iter().map(|write| utf16_len(write)).sum();
-        assert_eq!(total, utf16_len(&chunk));
-        for write in writes.iter() {
-            assert!(utf16_len(write) <= MAX_RENDER_WRITE_CHARS);
-        }
-        assert!(writes.len() >= 2);
+        assert_eq!(writes[0].encode_utf16().count(), MAX_RENDER_WRITE_CHARS - 1);
+        assert_eq!(writes[1].encode_utf16().count(), 4);
+        assert_eq!(writes.join(""), format!("x{chunk}"));
     }
 
     #[test]
@@ -1948,70 +1819,42 @@ mod tests {
     #[test]
     fn node_path_join_matches_node_posix() {
         let cases = [
-            ("/tmp", "/tmp/kiana-tui-crash.log"),
-            ("/tmp/", "/tmp/kiana-tui-crash.log"),
-            ("/a//b", "/a/b/kiana-tui-crash.log"),
-            ("./logs", "logs/kiana-tui-crash.log"),
-            ("/a/./b/../c", "/a/c/kiana-tui-crash.log"),
-            ("", "kiana-tui-crash.log"),
-            (".", "kiana-tui-crash.log"),
-            ("../logs", "../logs/kiana-tui-crash.log"),
-            ("/a/../../b", "/b/kiana-tui-crash.log"),
-            ("logs/", "logs/kiana-tui-crash.log"),
-            ("//", "/kiana-tui-crash.log"),
-            ("a//b//", "a/b/kiana-tui-crash.log"),
+            ("/tmp", "/tmp/kiana-tui-debug.log"),
+            ("/tmp/", "/tmp/kiana-tui-debug.log"),
+            ("/a//b", "/a/b/kiana-tui-debug.log"),
+            ("./logs", "logs/kiana-tui-debug.log"),
+            ("/a/./b/../c", "/a/c/kiana-tui-debug.log"),
+            ("", "kiana-tui-debug.log"),
+            (".", "kiana-tui-debug.log"),
+            ("../logs", "../logs/kiana-tui-debug.log"),
+            ("/a/../../b", "/b/kiana-tui-debug.log"),
+            ("logs/", "logs/kiana-tui-debug.log"),
+            ("//", "/kiana-tui-debug.log"),
+            ("a//b//", "a/b/kiana-tui-debug.log"),
         ];
         for (directory, expected) in cases {
             assert_eq!(
-                node_path_join(directory, "kiana-tui-crash.log"),
+                node_path_join(directory, "kiana-tui-debug.log"),
                 expected,
                 "path.join({directory:?}, ...)"
             );
         }
     }
 
-    /// Node `os.tmpdir()` 的 POSIX 回退顺序：`TMPDIR` → `TMP` → `TEMP` → `/tmp`（空串视为未设置）。
-    /// 该测试改写进程环境变量，独占运行以免与其他读写同一变量的测试互相干扰。
     #[test]
-    fn os_tmpdir_falls_back_in_node_order() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let saved: Vec<(&str, Option<String>)> = ["TMPDIR", "TMP", "TEMP"]
-            .into_iter()
-            .map(|name| (name, std::env::var(name).ok()))
-            .collect();
-        let restore = || {
-            for (name, value) in &saved {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(name, value) },
-                    None => unsafe { std::env::remove_var(name) },
-                }
-            }
-        };
+    fn cropping_counts_text_lines_and_leaves_images_untouched() {
+        let tui = TuiMainScreen::new(Box::new(StubTerminal));
+        let image = "\x1b_Ga=T,f=100;payload\x1b\\";
+        let mut lines = ["界".to_string(), "a".to_string(), image.to_string()];
 
-        // 全部未设置 → /tmp。
-        for name in ["TMPDIR", "TMP", "TEMP"] {
-            unsafe { std::env::remove_var(name) };
-        }
-        assert_eq!(os_tmpdir(), "/tmp");
-        // TMPDIR 为空串 → 落到 TMP。
-        unsafe {
-            std::env::set_var("TMPDIR", "");
-            std::env::set_var("TMP", "/from-tmp");
-        }
-        assert_eq!(os_tmpdir(), "/from-tmp");
-        // TMPDIR 优先。
-        unsafe { std::env::set_var("TMPDIR", "/from-tmpdir") };
-        assert_eq!(os_tmpdir(), "/from-tmpdir");
-        // TEMP 是最后的环境回退。
-        unsafe {
-            std::env::remove_var("TMPDIR");
-            std::env::remove_var("TMP");
-            std::env::set_var("TEMP", "/from-temp");
-        }
-        assert_eq!(os_tmpdir(), "/from-temp");
+        tui.truncate_overwide_lines(&mut lines, 1);
+        assert_eq!(visible_width(&lines[0]), 0);
+        assert!(lines[0].ends_with("\x1b[0m"));
+        assert_eq!(&lines[1..], ["a", image]);
+        assert_eq!(tui.state.borrow().truncated_line_count, 1);
 
-        restore();
+        tui.truncate_overwide_lines(&mut lines, 1);
+        assert_eq!(tui.state.borrow().truncated_line_count, 1);
     }
 
     #[test]
@@ -2060,7 +1903,7 @@ mod tests {
             &mut self,
             _max_ms: u64,
             _idle_ms: u64,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
             Box::pin(async {})
         }
         fn write(&mut self, _data: &str) {}

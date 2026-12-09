@@ -2,9 +2,12 @@
 //!
 //! 覆盖修复规则与「抛修复后那次错误」的分支这两类测试意图。
 
+use std::borrow::Cow;
+
 use kiana_json::js_object::stringify;
 use kiana_json::js_parse::{parse, parse_with_repair, repair};
-use serde_json::Value;
+use kiana_json::{parse_with_terminal_repair, repair_cow};
+use serde_json::{Value, json};
 
 fn load(name: &str) -> Value {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -115,6 +118,52 @@ fn repair_only_escapes_inside_strings() {
     );
     // 末尾反斜杠双写。
     assert_eq!(repair("\"a\\").as_deref(), Some("\"a\\\\"));
+}
+
+#[test]
+fn repair_borrows_unchanged_utf8_input() {
+    for text in ["", "plain", r#"{"路径":"😀\u00e9","x":"\\"}"#, "[1,2,]"] {
+        let Cow::Borrowed(repaired) = repair_cow(text) else {
+            panic!("unchanged input was copied: {text:?}");
+        };
+        assert_eq!(repaired.as_ptr(), text.as_ptr());
+    }
+    let changed = repair_cow("{\"路径\":\"😀\x01\ny\\q\"}");
+    assert!(matches!(changed, Cow::Owned(_)));
+    assert_eq!(changed, r#"{"路径":"😀\u0001\ny\\q"}"#);
+}
+
+#[test]
+fn terminal_repair_accepts_trailing_commas_and_string_repairs() {
+    let text = "{\"路径\":[\"a,]😀\nb\\q\", {\"k\":1, \n},\t], \r\n}";
+    assert_eq!(
+        parse_with_terminal_repair(text).unwrap(),
+        json!({"路径": ["a,]😀\nb\\q", {"k": 1}]})
+    );
+    assert_eq!(
+        parse_with_terminal_repair("[1, 2,]").unwrap(),
+        json!([1, 2])
+    );
+    assert_eq!(parse_with_terminal_repair("null").unwrap(), Value::Null);
+    assert!(parse_with_repair("[1, 2,]").is_err());
+}
+
+#[test]
+fn terminal_repair_requires_one_finished_document() {
+    for text in [
+        "[,]",
+        "{,}",
+        "[1,,]",
+        r#"{"a":1,,}"#,
+        r#"{"a":,}"#,
+        "[1,}",
+        "[1,",
+        "[1,]{}",
+        "[1,] trailing",
+        "[NaN,]",
+    ] {
+        assert!(parse_with_terminal_repair(text).is_err(), "input {text:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

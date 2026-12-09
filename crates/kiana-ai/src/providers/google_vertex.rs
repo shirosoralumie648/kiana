@@ -22,7 +22,7 @@
 //!
 //! 1. 凭证里的 `key` > `GOOGLE_CLOUD_API_KEY`；命中即用 API key，`env` 为 `None`；
 //! 2. 否则确定 ADC 文件：凭证 `env.GOOGLE_APPLICATION_CREDENTIALS` > 进程同名变量 >
-//!    默认 `VERTEX_ADC_PATH`（`~/.config/gcloud/application_default_credentials.json`）；
+//!    默认 gcloud 凭据文件（Windows 的 `%APPDATA%\gcloud`，其它平台的 `~/.config/gcloud`）；
 //! 3. project：凭证 env > `GOOGLE_CLOUD_PROJECT` > `GCLOUD_PROJECT`；location：凭证 env >
 //!    `GOOGLE_CLOUD_LOCATION`；
 //! 4. 文件存在且 project/location 非空才算配置完成：返回空 `ModelAuth` 与原样 `env`，
@@ -34,6 +34,7 @@
 //! 调用方：[`crate::providers::all::builtin_providers`]；模型目录来自
 //! `providers/data/google-vertex.json`（由 `build.rs` 编成静态表）。
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -45,12 +46,10 @@ use crate::auth::types::{
     AuthInteraction, AuthPrompt, AuthPromptRequest, AuthResult, AuthSelectOption, ModelAuth,
     ProviderAuth, throw_if_aborted,
 };
+use crate::env_api_keys::gcloud_adc_path;
 use crate::models::{CreateProviderOptions, Provider, create_provider};
 use crate::providers::catalog_chat_models;
 use crate::utils::abort::AbortScope;
-
-/// `~/.config/gcloud/application_default_credentials.json`。
-const VERTEX_ADC_PATH: &str = "~/.config/gcloud/application_default_credentials.json";
 
 /// Vertex accepts an explicit API key or Application Default Credentials
 /// (`gcloud auth application-default login`). ADC additionally requires
@@ -225,10 +224,28 @@ impl ApiKeyAuth for VertexAuth {
             Some(path) => Some(path.clone()),
             None => env(ctx, "GOOGLE_APPLICATION_CREDENTIALS", signal).await?,
         };
+        let adc_path = match adc_path {
+            Some(path) => Some(path),
+            None => {
+                #[cfg(windows)]
+                let directory = match stored_env.and_then(|env| env.get("APPDATA")) {
+                    Some(path) if !path.is_empty() => Some(path.clone()),
+                    _ => env(ctx, "APPDATA", signal).await?,
+                };
+                #[cfg(not(windows))]
+                let directory = Some("~/.config");
+                directory.filter(|path| !path.is_empty()).map(|path| {
+                    gcloud_adc_path(Path::new(&path))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            }
+        };
         throw_if_aborted(signal)?;
-        let has_credentials = ctx
-            .file_exists(adc_path.as_deref().unwrap_or(VERTEX_ADC_PATH))
-            .await;
+        let Some(adc_path) = adc_path else {
+            return Ok(None);
+        };
+        let has_credentials = ctx.file_exists(&adc_path).await;
         throw_if_aborted(signal)?;
         // project 允许 GCLOUD_PROJECT 作为次选；location 没有对应的旧变量。
         let project = match stored_env.and_then(|env| env.get("GOOGLE_CLOUD_PROJECT")) {

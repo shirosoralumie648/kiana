@@ -1,4 +1,4 @@
-//! Credential migration and fallback using the same directory lock as file mode.
+//! Credential migration and fallback using the same kernel file lock as file mode.
 
 use std::fs;
 use std::io;
@@ -13,14 +13,14 @@ use kiana_ai::auth::types::{
 use kiana_ai::utils::abort::AbortScope;
 
 use super::{
-    KeyringAuthStorage, KeyringBackend, KeyringError, check_writable, document_payload,
+    KeyringAuthStorage, KeyringBackend, KeyringError, check_lock, check_writable, document_payload,
     is_backend_unavailable, update_file_restore_marker, with_read_signal,
 };
 use crate::auth::lock::AsyncLockGuard;
 use crate::auth::storage::{
-    FileAuthStorageBackend, StorageDocument, io_auth_error, lock_auth_error, lock_state,
-    throw_if_aborted_opt,
+    FileAuthStorageBackend, StorageDocument, io_auth_error, lock_state, throw_if_aborted_opt,
 };
+use crate::logging::write_cli_stderr_line;
 use crate::settings::CredentialsStoreMode;
 
 const DIVERGENCE_WARNING: &str = "credentials diverged: merged plaintext and keyring";
@@ -39,7 +39,7 @@ struct Snapshot {
 
 enum Destination {
     Keyring(Option<String>),
-    File,
+    File(KeyringError),
 }
 
 /// Store credentials in the keyring when available, migrating legacy plaintext on writes.
@@ -78,7 +78,7 @@ impl AutoAuthStorage {
         if let Some((prefix, warning)) = warning
             && !status.warnings.iter().any(|old| old.starts_with(prefix))
         {
-            eprintln!("Warning: {warning}");
+            write_cli_stderr_line(&format!("Warning: {warning}"));
             status.warnings.push(warning);
         }
     }
@@ -124,7 +124,7 @@ impl AutoAuthStorage {
                     return Err(auth_error);
                 }
                 self.unavailable(&error);
-                (Destination::File, None)
+                (Destination::File(error), None)
             }
         };
         let file = StorageDocument::parse(plaintext.as_deref())?;
@@ -158,6 +158,7 @@ impl AutoAuthStorage {
     async fn persist(
         &self,
         snapshot: Snapshot,
+        allow_fallback: bool,
         lock: &AsyncLockGuard,
         signal: Option<&AbortScope>,
     ) -> Result<(), AuthError> {
@@ -167,8 +168,12 @@ impl AutoAuthStorage {
             plaintext_exists,
             keyring,
         } = snapshot;
-        let Destination::Keyring(original) = keyring else {
-            return self.file.write_current(&data.to_json_string());
+        let original = match keyring {
+            Destination::Keyring(original) => original,
+            Destination::File(_) if allow_fallback => {
+                return self.file.write_current(&data.to_json_string());
+            }
+            Destination::File(error) => return Err(self.keyring.auth_error(error, false)),
         };
         // Keyring records hold objects. Legacy top-level arrays and scalars have the same
         // enumerable property semantics as file mode.
@@ -181,7 +186,7 @@ impl AutoAuthStorage {
         if let Err(error) = self.keyring.write_payload(payload.as_deref()).await {
             let auth_error = self.keyring.auth_error(error.clone(), false);
             let rollback = self.rollback(original.as_deref(), lock).await;
-            if is_backend_unavailable(&auth_error) && rollback.is_ok() {
+            if allow_fallback && is_backend_unavailable(&auth_error) && rollback.is_ok() {
                 check_lock(lock, signal)?;
                 self.unavailable(&error);
                 return self.file.write_current(&data.to_json_string());
@@ -239,14 +244,6 @@ impl AutoAuthStorage {
     }
 }
 
-fn check_lock(lock: &AsyncLockGuard, signal: Option<&AbortScope>) -> Result<(), AuthError> {
-    throw_if_aborted_opt(signal)?;
-    if let Some(error) = lock.compromised_error() {
-        return Err(lock_auth_error(error, signal));
-    }
-    Ok(())
-}
-
 fn attach_rollback_error(error: AuthError, rollback: Result<(), AuthError>) -> AuthError {
     match rollback {
         Ok(()) => error,
@@ -265,7 +262,13 @@ impl CredentialStore for AutoAuthStorage {
         self.snapshot(signal)
             .await?
             .data
-            .read_credential_with_commands(provider, signal, !self.read_only)
+            .read_credential_with_commands(
+                provider,
+                signal,
+                !self.read_only,
+                self.keyring.command_policy,
+            )
+            .await
     }
 
     async fn list(&self, options: AuthOperationOptions) -> Result<Vec<CredentialInfo>, AuthError> {
@@ -293,7 +296,7 @@ impl CredentialStore for AutoAuthStorage {
             return Ok(current);
         };
         snapshot.data = snapshot.data.set_credential(provider, &next)?;
-        self.persist(snapshot, &lock, signal).await?;
+        self.persist(snapshot, true, &lock, signal).await?;
         Ok(Some(next))
     }
 
@@ -303,6 +306,6 @@ impl CredentialStore for AutoAuthStorage {
         let lock = self.keyring.lock_for_write(signal).await?;
         let mut snapshot = self.snapshot(signal).await?;
         snapshot.data.delete(provider)?;
-        self.persist(snapshot, &lock, signal).await
+        self.persist(snapshot, false, &lock, signal).await
     }
 }

@@ -32,7 +32,7 @@ Disable all hooks: on (read-only · policy)
   SubagentStart
     managed · * · command · allHooksDisabled · Running managed checks
   SubagentStop
-    local · * · command · allHooksDisabled · command hook requires a non-empty `command`
+    local · * · command · allHooksDisabled · hooks config error at hooks.SubagentStop.0.hooks.0.command: A co[0m...[0m
     managed · * · command · allHooksDisabled · Running managed checks
   PermissionRequest
     managed · * · command · allHooksDisabled · Running managed checks

@@ -15,8 +15,8 @@ use kiana_config::settings::schema::SessionShareDestination;
 use kiana_interactive::session_share::{
     SessionShareContext, export_session_for_share, share_session, summarize_session_for_share,
 };
-use kiana_theme::init_theme;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::init_theme;
 use kiana_tui::tui::Tui;
 use serde_json::json;
 

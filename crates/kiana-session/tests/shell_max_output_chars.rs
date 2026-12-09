@@ -4,7 +4,7 @@ mod common;
 
 use common::{HarnessOptions, create_harness, run, settings_from_json};
 use kiana_ai::types::UserContentBlock;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
 

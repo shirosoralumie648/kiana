@@ -156,9 +156,10 @@ fn capturing_response(requests: Arc<Mutex<Vec<String>>>, text: &str) -> FauxResp
         let requests = Arc::clone(&requests);
         let text = text.clone();
         async move {
-            requests.lock().unwrap().push(
-                serde_json::to_string(&input.context.as_context().messages).unwrap_or_default(),
-            );
+            requests
+                .lock()
+                .unwrap()
+                .push(common::json_text(&input.context.as_context().messages).unwrap_or_default());
             faux_assistant_message(text, Default::default())
         }
     })
@@ -214,7 +215,7 @@ fn compaction_factory(summary: &'static str) -> kiana_ext_api::types::ExtensionF
                     Ok(Some(ExtensionEventResult::SessionBeforeCompact(
                         SessionBeforeCompactResult {
                             cancel: None,
-                            compaction: Some(kiana_compaction::compaction::CompactionResult {
+                            compaction: Some(kiana_session_core::compaction::CompactionResult {
                                 summary: summary.to_string(),
                                 first_kept_entry_id: before.preparation.first_kept_entry_id.clone(),
                                 tokens_before: before.preparation.tokens_before,
@@ -1311,7 +1312,8 @@ async fn keeps_omissions_and_does_not_retry_when_recovery_compaction_fails() {
         let harness = create_harness(HarnessOptions {
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "faux-1".to_string(),
-                context_window: Some(1000),
+                // The summarizer must reach the provider's scripted failure.
+                context_window: Some(2200),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),

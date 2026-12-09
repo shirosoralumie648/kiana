@@ -113,7 +113,7 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
     assert_eq!(usage.code, 1);
     assert_eq!(
         usage.stderr_text().trim(),
-        "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]"
+        "Usage: /work [list | create <objective> [--accept <criterion>]... | focus [id] | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]"
     );
 }
 
@@ -145,13 +145,56 @@ fn help_matches_the_checked_in_golden_on_stdout() {
         include_str!("golden/help.txt"),
         "help text differs from the TS golden"
     );
-    // TS 的 `--help` 在干净环境下 stderr 为空；这也覆盖内置扩展不得在加载阶段报错
-    // （回归：`builtin:codemode` 曾在工厂里调用 `kiana.getSettings()` 触发 panic）。
     assert_eq!(
         result.stderr_text(),
         "",
         "help must not write anything to stderr"
     );
+}
+
+#[test]
+fn plain_metadata_ignores_corrupt_auth_and_skips_migrations() {
+    let root = create_workspace();
+    let agent = root.join("agent");
+    let auth = agent.join("auth.json");
+    fs::write(&auth, "{invalid auth").expect("corrupt auth");
+    fs::create_dir(agent.join("tools")).expect("legacy tools");
+    let legacy_tool = agent.join("tools/rg");
+    fs::write(&legacy_tool, "legacy binary").expect("legacy tool");
+    fs::create_dir(agent.join("extensions")).expect("extensions");
+    fs::write(
+        agent.join("extensions/broken.ts"),
+        "this is intentionally invalid TypeScript;",
+    )
+    .expect("broken extension");
+
+    for binary in [env!("CARGO_BIN_EXE_kiana"), env!("CARGO_BIN_EXE_kiana-rpc")] {
+        for (flag, expected) in [
+            ("--version", concat!(env!("CARGO_PKG_VERSION"), "\n")),
+            ("--help", include_str!("golden/help.txt")),
+        ] {
+            let start = Instant::now();
+            let result = run_cli(
+                binary,
+                &[flag],
+                &root,
+                &[("NODE_EXTRA_CA_CERTS", "nonexistent-ca.pem")],
+                "fast-metadata",
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "{binary} {flag} was slow"
+            );
+            assert_eq!(result.code, 0, "{binary} {flag}: {}", result.stderr_text());
+            assert_eq!(result.stdout_text(), expected, "{binary} {flag}");
+            assert!(result.stderr.is_empty(), "{binary} {flag}");
+        }
+    }
+
+    assert!(legacy_tool.is_file());
+    assert!(!agent.join("bin").exists());
+    assert!(!agent.join("logs").exists());
+    assert_eq!(fs::read_to_string(auth).expect("auth"), "{invalid auth");
 }
 
 #[test]
@@ -322,12 +365,8 @@ fn rpc_binary_prints_the_same_version() {
     assert_eq!(result.stderr_text(), "");
 }
 
-/// Node 的 `process.stdin` `end` 事件之后事件循环耗尽，进程执行 `exit` 处理器（写 fd 1 的
-/// 终端恢复序列）后以 0 退出。回归：启动期 TUI 驱动循环曾经永远等不到事件，`--resume`
-/// 配合关闭的 stdin 会永久挂起。
-///
-/// 同时覆盖 stdout 接管：`--mode json` 接管 stdout 后 TUI 字节必须进 stderr（TS 的
-/// `takeOverStdout` 替换 `process.stdout.write`），协议通道只剩 18 字节的终端恢复序列。
+/// Protocol stdout remains empty when the selector encounters EOF. Its frames
+/// and the terminal restore sequence share stderr.
 #[test]
 fn resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
     let root = create_workspace();
@@ -339,15 +378,13 @@ fn resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
         "json-resume-eof",
     );
     assert_eq!(result.code, 0, "stdin EOF must exit 0 like Node");
-    assert_eq!(
-        result.stdout, b"\x1b[?25h\x1b[?2004l\x1b[<u",
-        "stdout must carry only the exit-restore sequence"
-    );
+    assert!(result.stdout.is_empty(), "protocol stdout must stay empty");
     let stderr = result.stderr_text();
     assert!(
         stderr.contains("\x1b[?2026h"),
         "the TUI frame must be written to stderr while stdout is taken over"
     );
+    assert!(stderr.contains("\x1b[?25h\x1b[?2004l\x1b[<u"), "{stderr}");
     assert!(
         !stderr.contains("panicked"),
         "unexpected panic on stderr: {stderr}"
@@ -366,8 +403,10 @@ fn rpc_resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
         "rpc-resume-eof",
     );
     assert_eq!(result.code, 0, "stdin EOF must exit 0 like Node");
-    assert_eq!(result.stdout, b"\x1b[?25h\x1b[?2004l\x1b[<u");
-    assert!(result.stderr_text().contains("\x1b[?2026h"));
+    assert!(result.stdout.is_empty(), "protocol stdout must stay empty");
+    let stderr = result.stderr_text();
+    assert!(stderr.contains("\x1b[?2026h"));
+    assert!(stderr.contains("\x1b[?25h\x1b[?2004l\x1b[<u"), "{stderr}");
 }
 
 /// 两个资源配置入口都在 stdin EOF 后退出 0。
@@ -458,11 +497,124 @@ fn empty_session_value_is_falsy_for_conflict_validation() {
     );
 }
 
+#[tokio::test]
+async fn acp_stdio_negotiates_and_creates_fresh_workspace_sessions() {
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&agent_dir).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_kiana"))
+        .args([
+            "--mode",
+            "acp",
+            "--offline",
+            "--no-config",
+            "--no-mcp",
+            "-ne",
+        ])
+        .current_dir(root.path())
+        .env_clear()
+        .env("HOME", root.path())
+        .env("KIANA_CODING_AGENT_DIR", &agent_dir)
+        .env("KIANA_PACKAGE_DIR", package_root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut replies = Vec::new();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        ),
+        (
+            2,
+            "session/new",
+            json!({"cwd": "relative", "mcpServers": []}),
+        ),
+        (
+            3,
+            "session/new",
+            json!({"cwd": workspace, "mcpServers": []}),
+        ),
+        (
+            4,
+            "session/new",
+            json!({"cwd": workspace, "mcpServers": []}),
+        ),
+    ] {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let frame = kiana_json::stringify_native(&request);
+        stdin.write_all(frame.as_bytes()).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+        let line = timeout(Duration::from_secs(10), stdout.next_line())
+            .await
+            .expect("ACP response timed out")
+            .unwrap()
+            .expect("ACP stdout closed");
+        let reply: Value = kiana_json::parse_native(&line).expect("ACP protocol-only stdout");
+        assert_eq!(reply["id"], id);
+        replies.push(reply);
+    }
+    drop(stdin);
+    let output = timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("ACP process did not exit")
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    assert_eq!(replies[0]["result"]["protocolVersion"], 1);
+    assert!(replies[1]["error"].is_object());
+    let first = replies[2]["result"]["sessionId"].as_str().expect(&errors);
+    let second = replies[3]["result"]["sessionId"].as_str().expect(&errors);
+    assert_ne!(first, second);
+}
+
 /// I-05：`--serve` 的真实产品路径。启动二进制 → 读取监听地址 → HTTP `/healthz` 与
 /// `/events/latest` → SIGINT 走 dispose 并以 0 退出。
 #[cfg(unix)]
 #[test]
 fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
+    match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(_) => {
+            exercise_daemon(false);
+            exercise_daemon(true);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            assert_ne!(
+                std::env::var("KIANA_TEST_REQUIRE_DAEMON_SOCKET").as_deref(),
+                Ok("1"),
+                "The required daemon TCP listener could not bind: {error}",
+            );
+            let root = create_workspace();
+            let daemon = run_cli(
+                env!("CARGO_BIN_EXE_kiana"),
+                &["--serve", "--serve-control"],
+                &root,
+                &[],
+                "serve-denied",
+            );
+            let stderr = daemon.stderr_text();
+            assert_eq!(daemon.code, 1, "{stderr}");
+            assert!(stderr.contains("failed to start daemon"), "{stderr}");
+            assert!(!stderr.contains("Daemon pairing code"), "{stderr}");
+        }
+        Err(error) => panic!("Cannot open a loopback TCP listener: {error}"),
+    }
+}
+
+#[cfg(unix)]
+fn exercise_daemon(control: bool) {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -471,14 +623,12 @@ fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
     let stderr_path = root.join("serve.err");
     let stdout = fs::File::create(&stdout_path).expect("stdout file");
     let stderr = fs::File::create(&stderr_path).expect("stderr file");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kiana"))
-        .args([
-            "--serve",
-            "--serve-addr",
-            "127.0.0.1:0",
-            "--serve-token",
-            "cli-smoke-token",
-        ])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
+    command.args(["--serve", "--serve-token", "cli-smoke-token"]);
+    if control {
+        command.arg("--serve-control");
+    }
+    let mut child = command
         .current_dir(root.join("project"))
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -489,7 +639,7 @@ fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
         .env("KIANA_OFFLINE", "1")
         .env("FORCE_COLOR", "0")
         .env("TERM", "dumb")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .spawn()
@@ -520,14 +670,15 @@ fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    let http_get = |path: &str| {
+    let exchange = |method: &str, path: &str, headers: &str, body: &str| {
         let mut stream = TcpStream::connect(&address).expect("connect daemon");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("read timeout");
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cli-smoke-token\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+            body.len(),
         )
         .expect("write request");
         let mut response = Vec::new();
@@ -535,15 +686,65 @@ fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
         String::from_utf8_lossy(&response).into_owned()
     };
 
-    let health = http_get("/healthz");
+    let health = exchange("GET", "/healthz", "", "");
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
     assert!(health.ends_with("ok"), "{health}");
 
-    let latest = http_get("/events/latest?limit=5");
+    let latest = exchange(
+        "GET",
+        "/events/latest?limit=5",
+        "Authorization: Bearer cli-smoke-token\r\n",
+        "",
+    );
     assert!(latest.starts_with("HTTP/1.1 200"), "{latest}");
     let body = latest.split("\r\n\r\n").nth(1).expect("body");
     let value: serde_json::Value = serde_json::from_str(body).expect("latest json");
     assert!(value["events"].is_array(), "latest payload: {value}");
+
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    let code = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Daemon pairing code (valid for 60 seconds): "));
+    assert_eq!(code.is_some(), control, "{stderr}");
+    let headers = format!("Origin: http://{address}\r\nContent-Type: application/json\r\n");
+    if let Some(code) = code {
+        let pairing = exchange(
+            "POST",
+            "/pair",
+            &headers,
+            &format!(r#"{{"code":"{code}"}}"#),
+        );
+        assert!(pairing.starts_with("HTTP/1.1 200"), "{pairing}");
+        let (response_headers, body) = pairing.split_once("\r\n\r\n").unwrap();
+        let cookie = response_headers
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: "))
+            .and_then(|value| value.split(';').next())
+            .expect("pairing response cookie");
+        let body = kiana_json::parse_native(body).unwrap();
+        let client_id = body["result"]["client_id"].as_str().unwrap();
+        let headers = format!("{headers}X-Kiana-Client: {client_id}\r\nCookie: {cookie}\r\n");
+        let hello = exchange(
+            "POST",
+            "/rpc",
+            &headers,
+            r#"{"v":1,"schema_version":3,"id":"hello","method":"hello","params":{"protocol":{"min":1,"max":1},"protocol_schema":{"min":3,"max":3},"client":{"purpose":"daemon-rpc"}}}"#,
+        );
+        assert!(hello.starts_with("HTTP/1.1 200"), "{hello}");
+        let snapshot = exchange(
+            "POST",
+            "/rpc",
+            &headers,
+            r#"{"v":1,"schema_version":3,"id":"snapshot","method":"foreground.snapshot","params":{}}"#,
+        );
+        assert!(snapshot.starts_with("HTTP/1.1 200"), "{snapshot}");
+        let (_, body) = snapshot.split_once("\r\n\r\n").unwrap();
+        let snapshot = kiana_json::parse_native(body).unwrap();
+        assert!(snapshot["result"]["session_id"].is_string(), "{snapshot}");
+    } else {
+        let absent = exchange("POST", "/pair", &headers, "{}");
+        assert!(absent.starts_with("HTTP/1.1 404"), "{absent}");
+    }
 
     // SIGINT：daemon 必须走 dispose 路径并正常退出。
     // SAFETY: `child.id()` 是仍然存活的子进程 pid；只发送 SIGINT。

@@ -133,10 +133,10 @@ fn includes_xhigh_and_max_but_not_off_for_anthropic_claude_fable_5_on_anthropic_
 }
 
 #[test]
-fn does_not_include_xhigh_or_max_for_claude_sonnet_4_5() {
+fn includes_xhigh_and_max_budgets_for_claude_sonnet_4_5() {
     let levels = levels("anthropic", "claude-sonnet-4-5");
-    assert!(!l(&levels, ModelThinkingLevel::Xhigh));
-    assert!(!l(&levels, ModelThinkingLevel::Max));
+    assert!(l(&levels, ModelThinkingLevel::Xhigh));
+    assert!(l(&levels, ModelThinkingLevel::Max));
 }
 
 #[test]
@@ -338,18 +338,6 @@ fn preserves_low_high_max_metadata_for_deepseek_v4_1_flash_on_openrouter() {
 }
 
 #[test]
-fn preserves_low_high_max_metadata_for_deepseek_v4_1_flash_on_opencode_go() {
-    assert_eq!(
-        levels("opencode-go", "deepseek-v4.1-flash"),
-        vec![
-            ModelThinkingLevel::Low,
-            ModelThinkingLevel::High,
-            ModelThinkingLevel::Max,
-        ]
-    );
-}
-
-#[test]
 fn excludes_thinking_off_for_moonshot_kimi_k2_7_code_models() {
     for provider in ["moonshotai", "moonshotai-cn"] {
         assert_eq!(
@@ -398,14 +386,6 @@ fn excludes_off_for_always_thinking_kimi_coding_highspeed() {
         &levels("kimi-coding", "kimi-for-coding-highspeed"),
         ModelThinkingLevel::Off
     ));
-}
-
-#[test]
-fn includes_only_high_for_opencode_grok_build() {
-    assert_eq!(
-        levels("opencode", "grok-build-0.1"),
-        vec![ModelThinkingLevel::High]
-    );
 }
 
 #[test]

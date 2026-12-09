@@ -528,6 +528,7 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(fs::read(&older).unwrap(), b"earlier bytes");
         assert!(!audit.exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(dir.path().join("settings.json.lockfile").is_file());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

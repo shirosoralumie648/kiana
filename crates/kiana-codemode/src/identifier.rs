@@ -26,7 +26,7 @@
 //! `[A-Za-z0-9_$]`）。`declarations` 的 `render_tool_signature` 把它拼进
 //! `declare const tools` 的对象成员签名；顶层 `declare function` 的全局名直接用
 //! `CodemodeTool::name`，不经过本函数。
-//! `kiana-builtin-extensions` 与 `kiana-durable` 用它做工具/命名空间的查找键。
+//! `kiana-extensions::builtins` 与 `kiana-durable` 用它做工具/命名空间的查找键。
 
 /// 脚本里代表工具的标识符：不合法字符逐**码点**变成 `_`（不是逐 UTF-16 码元）。
 ///

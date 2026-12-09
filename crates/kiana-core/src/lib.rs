@@ -19,12 +19,12 @@
 //!
 //! # 在系统中的位置
 //!
-//! - 上游（本 crate 依赖）：`kiana-ai`、`kiana-agent-core`、`kiana-tui`，以及 `kiana-json`
+//! - 上游（本 crate 依赖）：`kiana-ai`、`kiana-agent-core`，以及 `kiana-json`
 //!   （JS 数字/字符串语义）。依赖边与逐条理由见 `ARCHITECTURE.md` §2.2、§2.3。
-//! - 下游：15 个 crate 在各自的 `Cargo.toml` 中直接依赖本 crate，即 `kiana-session-core`、
-//!   `kiana-config`、`kiana-theme`、`kiana-ui-kit`、`kiana-ext-api`、`kiana-export`、`kiana-tools`、
-//!   `kiana-extensions`、`kiana-compaction`、`kiana-builtin-extensions`、`kiana-resources`、
-//!   `kiana-session`、`kiana-interactive`、`kiana-rpc-print`、`kiana-coding-agent`；分层见
+//! - 下游包括 `kiana-session-core`、
+//!   `kiana-config`、`kiana-policy`、`kiana-tui`、`kiana-ext-api`、`kiana-tools`、
+//!   `kiana-extensions`、`kiana-resources`、
+//!   `kiana-session`、`kiana-interactive`、`kiana-server`、`kiana-coding-agent` 和 `kiana-desktop-core`；分层见
 //!   `ARCHITECTURE.md` §2.1。
 //! - 本 crate 位于 L3。§2.2 要求每条依赖边都有实际用途、不允许顺手加依赖，因此这里的
 //!   `[dependencies]` 变化会影响整个 workspace 的编译顺序，改之前先核对 §2.2。
@@ -45,6 +45,7 @@
 //! - 跨 crate 契约与共享设施：`source_info`、`diagnostics`、`timings`、`kiana_manifest`、
 //!   `slash_commands`，以及 `event_bus`（发布/订阅总线：`create_event_bus()` 每次返回一个
 //!   独立的 `Arc<DefaultEventBus>`，由宿主创建并注入；本 crate 不提供进程级单例）；
+//! - 诊断脱敏：`redact` 屏蔽 CLI 诊断包和桌面错误信息中的凭据和主目录路径。
 //! - 其余工具：`mcp_servers`（MCP 配置校验与注册表）、`changelog`（变更日志/版本检查/自更新/
 //!   WSL/deprecation/User-Agent）、`git`（Git URL 解析）、`zip`、`output_files`、`tools_manager`
 //!   （fd/ripgrep 的查找与安装）、`syntax_highlight`（highlight.js 10.7.3 的移植）、
@@ -56,8 +57,8 @@
 //! （`crates/kiana-coding-agent/src/app.rs` 的 `run_main`）：
 //! 1. 第一步调用 `timings::reset_timings(TimingLabel::Main)` 重置主阶段计时；
 //! 2. 解析参数后，在非交互模式且不是纯元数据命令时调用 `output_guard::take_over_stdout()`；
-//!    此后经 `Output`、TUI 写钩子等“接管感知”路径的普通输出在接管时改写到 stderr，
-//!    而直接调用 `println!` / `std::io::stdout()` 的代码不会被重定向；
+//!    Unix 将 fd 1 重定向到 stderr，协议仍写入保存的原始 descriptor。其他平台通过
+//!    `Output` 与 TUI 写钩子将普通输出改写到 stderr；
 //! 3. 期间用 `config` 的常量/目录函数与 `paths` 的规范化函数定位配置、session 与资源目录；
 //! 4. 只有 Print/JSON 模式会在 `run_print_mode` 返回后调用 `output_guard::restore_stdout()`；
 //!    RPC 分支（`run_rpc_mode` 返回后）以及接管之后的提前返回（例如参数校验失败）都不调用
@@ -97,6 +98,7 @@
 //! `#[cfg(test)] mod tests`，且并非每个模块头都注明了测试位置。先读模块文档，再按这两处定位测试。
 pub mod abort;
 pub mod ansi;
+mod base64_decode;
 // 第 6 周：工具输出落盘 / 预算 / 结构大纲 / 读取缓存（压缩恢复基础设施）。
 pub mod artifact_store;
 pub mod changelog;
@@ -109,37 +111,55 @@ pub mod event_bus;
 pub mod exec;
 pub mod file_lock;
 pub mod file_read_cache;
+mod file_url;
 pub mod frontmatter;
 pub mod fs_watch;
 pub mod git;
+mod home;
 pub mod html;
 pub mod http_dispatcher;
 pub mod image_process;
+pub mod image_transcoder;
 pub mod json;
 pub mod json_outline;
+pub mod keybindings;
+pub mod keys;
 pub mod kiana_manifest;
+pub mod locale;
 pub mod management_http;
 pub mod mcp_servers;
 pub mod mime;
+pub mod native;
 pub mod output_budget;
 pub mod output_files;
 pub mod output_guard;
 pub mod paths;
 pub mod process;
+pub mod redact;
 pub mod release_notes;
+mod scroll_settings;
 pub mod shell;
 pub mod slash_commands;
 pub mod sleep;
 pub mod source_info;
+pub mod storage;
 pub mod syntax_highlight;
+pub mod terminal_capabilities;
+#[doc(hidden)]
+pub mod terminal_diagnostics;
 pub mod text;
 pub mod timings;
 pub mod tools_manager;
 pub mod updates;
 pub mod zip;
 
-// 模块树与 `ARCHITECTURE.md` §5 的 33 个文件一一对应（32 个 `pub mod` + 本文件）。
-// 第 6 周新增的 4 个压缩/工具输出基础设施模块不在这 33 个 TS 源文件里：
-// `artifact_store`、`output_budget`、`json_outline`、`file_read_cache`。
-// 下游一律用模块路径访问（如 `kiana_core::http_dispatcher::shared_http_client`、
-// `kiana_core::changelog::is_wsl`）；实现单元**不要**在这里加 `pub use`（并行编译会互相打断）。
+// `ARCHITECTURE.md` §5 记录模块职责以及与历史 TS 源的对应关系。
+// These exports provide the shared helper and preference APIs used by terminal and headless callers.
+
+pub use base64_decode::base64_decode;
+pub use file_url::{path_to_file_url, path_to_file_url_windows};
+pub use home::home_dir;
+pub use locale::locale_compare;
+pub use scroll_settings::{ScrollViewScrollbar, WheelScrollLines};
+pub use terminal_capabilities::{CapabilityOverrides, ImageProtocol};
+pub use text::punctuation_regex;

@@ -169,7 +169,8 @@ async fn all_typed_keys_come_from_merged_layers() {
             terminal
         ),
         key_case!("images", {"autoResize": false, "blockImages": true}, images),
-        key_case!("ui", {"locale": "zh-CN", "paste": {"maxLines": 5}}, ui),
+        key_case!("ui", {"locale": "zh-CN", "outputLanguage": "ja", "paste": {"maxLines": 5}}, ui),
+        key_case!("output_language", "fr", output_language),
         key_case!("notifications", {"enabled": false, "osc9": true}, notifications),
         key_case!("workbench", {"enabled": true, "readonly": true}, workbench),
         key_case!("diff", {"wordLevel": true, "contextLines": 2}, diff),
@@ -212,7 +213,7 @@ async fn all_typed_keys_come_from_merged_layers() {
             "disabled",
             websocket_connect_timeout_ms
         ),
-        key_case!("tuiMode", "regular", tui_mode),
+        key_case!("tuiMode", "fullscreen", tui_mode),
         key_case!(
             "fullscreenExitOutput",
             "resume-hint",
@@ -266,6 +267,7 @@ async fn all_typed_keys_come_from_merged_layers() {
             hook_trust
         ),
         key_case!("sandbox", {"mode": "workspace-write"}, sandbox),
+        key_case!("memory", {"enabled": true, "autoExtract": false}, memory),
     ];
 
     let known_keys: BTreeSet<_> = Settings::known_keys()
@@ -995,13 +997,10 @@ async fn policy_layers_feed_typed_keys_in_precedence_order() {
     assert_eq!(manager.get_settings().default_model.as_deref(), Some("e"));
     manager.set_default_model("user".to_string());
     manager.flush().await;
-    assert_eq!(
-        manager.get_settings().default_model.as_deref(),
-        Some("user")
-    );
+    assert_eq!(manager.get_settings().default_model.as_deref(), Some("e"));
     assert_eq!(
         manager.resolved().origin("defaultModel"),
-        Some(ConfigLayerSource::User)
+        Some(ConfigLayerSource::Enterprise)
     );
     assert_eq!(
         parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap()["defaultModel"],
@@ -1333,6 +1332,35 @@ async fn http_tls_settings_merge_by_field_and_preserve_explicit_null() {
     let http = manager.get_http_settings();
     assert_eq!(http.ca_file.as_deref(), Some("user-ca.pem"));
     assert_eq!(http.client_key.as_deref(), Some("user-key.pem"));
+}
+
+#[test]
+fn thinking_budgets_merge_by_tier_across_settings_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    write_json(
+        &paths.user_settings,
+        &json!({"thinkingBudgets": {"high": 16384, "xhigh": 32000, "max": 48000}}),
+    );
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    manager.set_cli_overrides(json!({"thinkingBudgets": {"xhigh": 25000}}));
+    manager.push_session_layer(json!({"thinkingBudgets": {"max": 0}}));
+
+    let budgets = manager.get_thinking_budgets().unwrap();
+    assert_eq!(budgets.high, Some(16_384.0));
+    assert_eq!(budgets.xhigh, Some(25_000.0));
+    assert_eq!(budgets.max, Some(0.0));
+    assert!(budgets.extra.is_empty());
+
+    let merged = manager.resolved();
+    for (path, source) in [
+        ("thinkingBudgets.high", ConfigLayerSource::User),
+        ("thinkingBudgets.xhigh", ConfigLayerSource::CliFlag),
+        ("thinkingBudgets.max", ConfigLayerSource::Session),
+    ] {
+        assert_eq!(merged.origin(path), Some(source));
+    }
 }
 
 #[test]

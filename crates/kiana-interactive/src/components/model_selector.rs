@@ -57,7 +57,8 @@
 //! - 后台刷新用 `tokio::task::spawn_local` 启动，因此组件只能在 `LocalSet` 上下文中构造
 //!   （交互模式与测试都这样安排）。
 
-use std::any::Any;
+mod component;
+
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -68,7 +69,6 @@ use kiana_ai::models::ModelsRefreshResult;
 use kiana_ai::models::thinking::{clamp_thinking_level, get_supported_thinking_levels};
 use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_config::models::runtime::ModelRuntime;
-use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::components::input::{Input, InputOptions};
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::components::spacer::Spacer;
@@ -77,12 +77,12 @@ use kiana_tui::fuzzy::fuzzy_filter;
 use kiana_tui::keybindings::get_keybindings;
 use kiana_tui::keys::matches_key;
 use kiana_tui::text::trim_js;
+use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::{
-    Component, Container, Focusable, MouseFocusTarget, TuiMouseEvent, TuiMouseEventResult,
-    dispatch_mouse_event,
+    Component, Container, TuiMouseEvent, TuiMouseEventResult, dispatch_mouse_event,
 };
-use kiana_ui_kit::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::{key_display_text, key_hint};
+use kiana_tui::ui_kit::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::{key_display_text, key_hint};
 use tokio_util::sync::CancellationToken;
 
 use crate::model_catalog_refresh::{ModelCatalogRuntime, refresh_model_catalogs};
@@ -1455,6 +1455,21 @@ impl ModelSelectorComponent {
         Ref::map(self.inner.borrow(), |inner| &inner.search_input)
     }
 
+    /// Returns the highlighted model from the filtered list.
+    pub fn selected_model(&self) -> Option<Model> {
+        let inner = self.inner.borrow();
+        inner
+            .filtered_models
+            .get(inner.selected_index)
+            .map(|item| item.model.clone())
+    }
+
+    pub(crate) fn selected_thinking_level(&self) -> Option<ModelThinkingLevel> {
+        let inner = self.inner.borrow();
+        let item = inner.filtered_models.get(inner.selected_index)?;
+        inner.thinking_draft(&item.model).map(|draft| draft.level)
+    }
+
     /// 处理一次键盘输入。
     ///
     /// 先在借用内把按键解析成延迟动作，借用释放后再调用宿主回调；因此回调运行时不持有
@@ -1508,59 +1523,5 @@ impl ModelSelectorComponent {
                 self.inner.borrow_mut().on_cancel = callback;
             }
         }
-    }
-}
-
-impl Component for ModelSelectorComponent {
-    /// 每帧入口：重建列表并把各子组件行数记录到 `mouse_layout`。
-    fn render(&mut self, width: usize) -> Vec<String> {
-        self.inner.borrow_mut().render_lines(width)
-    }
-
-    /// trait 入口：宿主以 `Box<dyn Component>` 持有时走这里，委托给固有方法。
-    fn handle_input(&mut self, data: &str) {
-        ModelSelectorComponent::handle_input(self, data);
-    }
-
-    fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {
-        let result = self.inner.borrow_mut().handle_mouse(event);
-        // TS `Container.handleMouse`：转发型容器定义了 `handleInput` 时，子控件请求焦点会把
-        // 焦点留给自己（`ModelSelectorComponent` 定义了 `handleInput`）。
-        // 这里的地址算法与 `dispatch_mouse_event` 记录接收者时相同，宿主据此解析焦点。
-        result.map(|mut result| {
-            if result.focus == Some(true) {
-                let address = self as *const ModelSelectorComponent as *const () as usize;
-                result.focus_target = Some(MouseFocusTarget::Address(address));
-            }
-            result
-        })
-    }
-
-    /// 焦点状态实际存在内部搜索框上（见 [`Focusable`] 实现）；宿主可经这里拿到 `self`。
-    fn as_focusable(&mut self) -> Option<&mut dyn Focusable> {
-        Some(self)
-    }
-
-    /// TS 的 `Component` 接口没有 `dispose`；宿主（`InteractiveMode.showSelector` 的
-    /// `dispose` 回调）需要在替换选择器时中止后台刷新，因此提供向下转型入口。
-    fn as_any(&self) -> Option<&dyn Any> {
-        Some(self)
-    }
-
-    /// [`Component::as_any`] 的可变版本；`dispose` 需要 `&mut self` 时用它。
-    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
-        Some(self)
-    }
-}
-
-impl Focusable for ModelSelectorComponent {
-    /// 焦点状态存储在内部搜索框上；`Input` 聚焦时会输出硬件光标标记。
-    fn focused(&self) -> bool {
-        self.inner.borrow().search_input.focused()
-    }
-
-    /// 把焦点转交给搜索框（不改变选择器其它状态）。
-    fn set_focused(&mut self, focused: bool) {
-        self.inner.borrow_mut().search_input.set_focused(focused);
     }
 }

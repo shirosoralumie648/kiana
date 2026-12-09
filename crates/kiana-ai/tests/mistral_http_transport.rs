@@ -95,7 +95,7 @@ fn mock_client(
 fn sse_body(events: &[Value]) -> String {
     let mut body = events
         .iter()
-        .map(|event| format!("data: {}", serde_json::to_string(event).unwrap()))
+        .map(|event| format!("data: {}", kiana_json::js_object::stringify(event)))
         .collect::<Vec<_>>()
         .join("\r\n\r\n");
     body.push_str("\r\n\r\ndata: [DONE]\r\n\r\n");
@@ -879,10 +879,9 @@ async fn applies_the_request_timeout_while_waiting_for_response_headers() {
     .await
     .expect("result");
     assert_eq!(message.stop_reason, kiana_ai::types::StopReason::Error);
-    assert_eq!(
-        message.error_message.as_deref(),
-        Some("Mistral response headers timed out after 5ms")
-    );
+    let error = message.error_message.unwrap();
+    assert!(error.contains("Mistral response headers timed out after 5ms"));
+    assert!(error.contains("https://api.mistral.ai"));
 }
 
 #[tokio::test]
@@ -894,12 +893,12 @@ async fn does_not_abort_an_active_stream_that_lasts_longer_than_the_request_time
     for _ in 0..5 {
         body.push_str(&format!(
             "data: {}\n\n",
-            serde_json::to_string(&thinking_event).unwrap()
+            kiana_json::js_object::stringify(&thinking_event)
         ));
     }
     body.push_str(&format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        serde_json::to_string(&terminal_event("stop")).unwrap()
+        kiana_json::js_object::stringify(&terminal_event("stop"))
     ));
     let client = mock_client(Arc::clone(&requests), move |_request| MockOutcome::Stream {
         status: 200,

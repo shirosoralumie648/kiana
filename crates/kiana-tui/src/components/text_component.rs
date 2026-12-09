@@ -26,9 +26,8 @@
 use std::sync::Arc;
 
 use crate::sanitizer::{SanitizeOptions, sanitize};
-use crate::text::{
-    apply_background_to_line, flatten_lines, trim_js, visible_width, wrap_text_with_ansi,
-};
+use crate::selection_metadata::{capturing, mark_decoration_line, mark_no_select, pad_text_line};
+use crate::text::{apply_background_to_line, flatten_lines, trim_js, wrap_selectable_text};
 use crate::tui::Component;
 
 /// 主题/样式函数（TS `(text: string) => string`）。
@@ -56,6 +55,7 @@ pub struct Text {
     cached_width: Option<usize>,
     /// 上次渲染的完整输出（含上下留白）。
     cached_lines: Option<Vec<String>>,
+    cached_with_selection_metadata: bool,
 }
 
 impl Default for Text {
@@ -99,6 +99,7 @@ impl Text {
             cached_text: None,
             cached_width: None,
             cached_lines: None,
+            cached_with_selection_metadata: false,
         }
     }
 
@@ -151,13 +152,16 @@ impl Text {
 impl Component for Text {
     fn render(&mut self, width: usize) -> Vec<String> {
         // 缓存命中：cachedLines && cachedText === text && cachedWidth === width。
+        let with_selection_metadata = capturing();
         if let (Some(lines), Some(cached_text), Some(cached_width)) =
             (&self.cached_lines, &self.cached_text, self.cached_width)
             && cached_text == &self.text
             && cached_width == width
+            && self.cached_with_selection_metadata == with_selection_metadata
         {
             return lines.clone();
         }
+        self.cached_with_selection_metadata = with_selection_metadata;
 
         let sanitized = self.sanitizer.map(|options| sanitize(&self.text, options));
         let text = sanitized.as_deref().unwrap_or(&self.text);
@@ -178,32 +182,26 @@ impl Component for Text {
         let content_width = (width.saturating_sub(padding_x * 2)).max(1);
 
         // 换行宽度至少 1；wrap 保留 ANSI/OSC 8 状态并保证返回至少一行。
-        let wrapped_lines = wrap_text_with_ansi(&normalized_text, content_width);
+        let wrapped_lines = wrap_selectable_text(&normalized_text, content_width);
 
         // 每行两侧加留白；有背景函数时先由 `apply_background_to_line` 按可见宽度补齐到
         // `width`、再把整行交给它上色，否则手动补空格。
-        let margin = " ".repeat(padding_x);
+        let margin = mark_no_select(" ".repeat(padding_x));
         let mut content_lines: Vec<String> = Vec::with_capacity(wrapped_lines.len());
         for line in &wrapped_lines {
-            let line_with_margins = format!("{margin}{line}{margin}");
+            let line_with_margins = pad_text_line(line, &margin, padding_x, width);
             match &self.custom_bg_fn {
                 Some(bg_fn) => content_lines.push(apply_background_to_line(
                     &line_with_margins,
                     width,
                     bg_fn.as_ref(),
                 )),
-                None => {
-                    // 无背景：按可见列宽补空（ANSI 序列不计宽）。
-                    let visible_len = visible_width(&line_with_margins);
-                    let padding_needed = width.saturating_sub(visible_len);
-                    content_lines
-                        .push(format!("{line_with_margins}{}", " ".repeat(padding_needed)));
-                }
+                None => content_lines.push(line_with_margins),
             }
         }
 
         // 上下留白是整宽空格行；背景函数同样作用于它们（与内容行一致）。
-        let empty_line = " ".repeat(width);
+        let empty_line = mark_decoration_line(" ".repeat(width));
         let mut empty_lines: Vec<String> = Vec::with_capacity(self.padding_y);
         for _ in 0..self.padding_y {
             empty_lines.push(match &self.custom_bg_fn {

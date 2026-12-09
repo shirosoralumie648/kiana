@@ -5,26 +5,9 @@
 //!
 //! ## 常量取值（决策：`ARCHITECTURE.md` §8 第 24 条 / GAPS G5.1）
 //!
-//! TS 在模块加载时读一次 `package.json`（`getPackageJsonPath()`），用 `pkg.version`、
-//! `pkg.name`、`pkg.kianaConfig.{name,configDir}` 得到下面这些常量。Rust 版把
-//! `package.json` 的 `name`/`kianaConfig` 值直接写成字面量，不读文件；`VERSION` 是
-//! **产品版本**，编译期取自 workspace 的 `CARGO_PKG_VERSION`（`0.1.0`），`--version`、
-//! 版本检查与安装遥测使用同一个值。ADR-015 取消 Pi 长期兼容后，不再沿用上游 npm 包的
-//! 产品版本 `1.4.0`；AI 客户端 detailed User-Agent 仍由独立的 `KIANA_AI_VERSION` 决定：
-//!
-//! | TS | 值 | 来源 |
-//! |---|---|---|
-//! | `PACKAGE_NAME` | `"@earendil-works/kiana-coding-agent"` | `package.json#name` |
-//! | `APP_NAME` | `"kiana"` | `kianaConfig.name` 缺省时的回退 |
-//! | `APP_TITLE` | `"Kiana"` | `kianaConfig.name` 缺省时的回退 |
-//! | `CONFIG_DIR_NAME` | `".kiana"` | `package.json#kianaConfig.configDir` |
-//! | `VERSION` | workspace `0.1.0` | 编译期 `CARGO_PKG_VERSION` |
-//!
-//! 升级 workspace 版本即自动改变 `VERSION`，无需再手工同步 `package.json`。
-//! `kiana_ai::KIANA_AI_VERSION` 是另一份独立的 TS 移植常量（AI 客户端对外标识，见该常量
-//! 文档），与产品版本用途不同，两者不要求相等。`ENV_AGENT_DIR`/`ENV_SESSION_DIR` 由
-//! `APP_NAME` 派生（`"KIANA_CODING_AGENT_DIR"`/`"KIANA_CODING_AGENT_SESSION_DIR"`），由
-//! `tests/config.rs` 断言与 `APP_NAME` 一致。
+//! `PACKAGE_NAME` / `APP_NAME` / `APP_TITLE` / `CONFIG_DIR_NAME` 为固定字面量，`VERSION` 取自
+//! 编译期 workspace `CARGO_PKG_VERSION`，`ENV_AGENT_DIR` / `ENV_SESSION_DIR` 由 `APP_NAME` 派生。
+//! 另含 `env_bool` 子模块提供的统一布尔环境变量解析与离线模式辅助函数。
 //!
 //! ## 运行期检测常量
 //!
@@ -108,7 +91,7 @@
 //!   `SelfUpdateCommand::steps` 逐条执行（有卸载步骤时先卸载旧包名）。
 //! - `kiana-interactive` 的 `interactive_mode::session`：`detect_install_change(None)` 决定
 //!   是否提示“运行期间安装被更新/移除”。
-//! - `kiana-extensions` 的 `virtual_modules`、`kiana-resources`、`kiana-theme` 等：读取
+//! - `kiana-extensions` 的 `virtual_modules`、`kiana-resources`、`kiana-tui::theme` 等：读取
 //!   常量与目录辅助函数。
 //!
 //! ## 何时访问文件系统 / 启动子进程
@@ -153,6 +136,14 @@ use crate::paths::{
 };
 use crate::text::strip_bom;
 
+mod env_bool;
+pub use env_bool::{
+    OfflineOverride, clear_env_bool_warnings_for_tests, format_offline_blocked_message,
+    is_offline_mode_enabled, is_offline_mode_nonempty, offline_override_enabled, parse_bool_str,
+    parse_env_bool, parse_os_bool,
+};
+pub(crate) use env_bool::{parse_env_bool_in, parse_named_bool_str};
+
 /// `package.json#name`。
 pub const PACKAGE_NAME: &str = "@earendil-works/kiana-coding-agent";
 /// `kianaConfig.name` 的回退值（也是 CLI 名）。
@@ -161,10 +152,7 @@ pub const APP_NAME: &str = "kiana";
 pub const APP_TITLE: &str = "Kiana";
 /// `kianaConfig.configDir`：`~/.kiana`。
 pub const CONFIG_DIR_NAME: &str = ".kiana";
-/// 产品版本：workspace 的 `CARGO_PKG_VERSION`（`kiana --version` 的输出）。
-///
-/// 编译期由 `env!` 取自 workspace 的 `[workspace.package] version`，不做运行期文件读取；
-/// 升级 workspace 版本即同步，不存在单独维护的副本。
+/// 产品版本：编译期取自 workspace `CARGO_PKG_VERSION`（`kiana --version`）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// TS 的 `isBunBinary`：原生二进制恒 `false`。
@@ -1544,7 +1532,7 @@ pub fn detect_install_change(package_json_path: Option<&Path>) -> Option<Install
         return None;
     }
     // `installed.version !== VERSION` 是 **JS 严格不等**：只有字符串恰好等于 VERSION 时
-    // 才算“没有变化”。`["0.1.0"]`（数组）等即使 `String(value)` 与 VERSION 相同也报告
+    // 才算“没有变化”。包含当前版本号的数组即使 `String(value)` 与 VERSION 相同也报告
     // updated（非字符串一律算变更）；返回值是 `${change.version}` 插值（`String(value)`）。
     if let serde_json::Value::String(text) = version
         && text.as_str() == VERSION

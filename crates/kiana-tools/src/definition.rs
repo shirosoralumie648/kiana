@@ -47,6 +47,7 @@
 //!
 //! [`ToolDefinitionExecute::execute`]: kiana_ext_api::tool_types::ToolDefinitionExecute::execute
 
+#[cfg(feature = "tui")]
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -55,7 +56,7 @@ use kiana_agent_core::types::BoxFuture;
 use kiana_agent_core::{
     AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback,
 };
-use kiana_ai::types::{JsonValue, UserContentBlock};
+use kiana_ai::types::JsonValue;
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
@@ -63,16 +64,20 @@ use kiana_ext_api::types::{
     CompactOptions, ContextUsage, ExecuteToolOptions, ExtensionContextApi, ExtensionMode,
     ExtensionToolContextApi,
 };
+#[cfg(feature = "tui")]
 use kiana_ext_api::ui::{
-    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory,
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-    HeaderFactory, NotifyKind, TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult,
-    WidgetContent,
+    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory, FooterFactory,
+    HeaderFactory, ThemeInfo, ThemeOrName, ThemeResult,
+};
+use kiana_ext_api::ui::{
+    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, NotifyKind,
+    TerminalInputHandler, WidgetContent,
 };
 use kiana_session_core::session_manager::{
     ReadonlySessionManager, SessionEntry, SessionHeader, SessionProjection, SessionTreeNode,
 };
-use kiana_theme::theme::Theme;
+#[cfg(feature = "tui")]
+use kiana_tui::theme::theme::Theme;
 use tokio_util::sync::CancellationToken;
 
 /// 为每次工具调用创建上下文。
@@ -145,6 +150,7 @@ pub fn create_tool_definition_from_agent_tool(tool: AgentTool) -> ToolDefinition
         execution_mode: tool.execution_mode,
         prompt_snippet: None,
         prompt_guidelines: None,
+        #[cfg(feature = "tui")]
         render_shell: None,
         exposure: None,
         namespace: None,
@@ -155,7 +161,9 @@ pub fn create_tool_definition_from_agent_tool(tool: AgentTool) -> ToolDefinition
         execute: Arc::new(AgentToolDefinitionExecute {
             execute: tool.execute,
         }),
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }
@@ -213,11 +221,8 @@ impl std::fmt::Debug for OutputBudgetOptions {
     }
 }
 
-/// 执行后应用输出预算的适配器。
-///
-/// 只处理**纯文本**结果：含图片的结果原样返回（图片由 provider 视觉预算管理，不做
-/// 文本 middle-out）。落盘成功后把 handle 写入 `details.artifact`，方便 UI/恢复逻辑
-/// 复用；`details` 为空时创建对象。
+mod output;
+
 struct BudgetedExecute {
     inner: Arc<dyn AgentToolExecute>,
     tool_name: String,
@@ -242,62 +247,19 @@ impl AgentToolExecute for BudgetedExecute {
             let max_chars = self
                 .shell_max_output_chars
                 .filter(|_| matches!(self.tool_name.as_str(), "bash" | "powershell" | "shell"));
+            let source_path = output::path_from_params(&params);
             let execute = self.inner.execute(tool_call_id, params, signal, on_update);
             let mut result = match max_chars {
                 Some(max_chars) => SHELL_OUTPUT_MAX_CHARS.scope(max_chars, execute).await?,
                 None => execute.await?,
             };
-            if result.content.is_empty()
-                || result
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, UserContentBlock::Image(_)))
-            {
-                return Ok(result);
-            }
-            let joined: String = result
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    UserContentBlock::Text(text) => Some(text.text.as_str()),
-                    UserContentBlock::Image(_) => None,
-                })
-                .collect();
-            let mut policy = kiana_core::output_budget::ToolOutputPolicy::for_tool(&self.tool_name);
-            if let Some(max_chars) = max_chars {
-                policy = policy.with_max_chars(max_chars);
-            }
-            let budgeted = kiana_core::output_budget::apply_output_budget_with_policy(
+            output::apply_budget(
+                &mut result,
                 &self.tool_name,
-                &joined,
-                Some(&self.store),
-                policy,
+                &self.store,
+                max_chars,
+                source_path.as_deref(),
             );
-            if !budgeted.truncated {
-                return Ok(result);
-            }
-            result.content = vec![UserContentBlock::Text(kiana_ai::types::TextContent {
-                kind_text: kiana_ai::types::TextKind::Text,
-                text: budgeted.content,
-                text_signature: None,
-            })];
-            if budgeted.spilled && result.details.is_null() {
-                result.details = serde_json::json!({});
-            }
-            if let Some(handle) = &budgeted.artifact
-                && let JsonValue::Object(details) = &mut result.details
-            {
-                details.insert(
-                    "artifact".to_string(),
-                    serde_json::json!({
-                        "id": handle.id,
-                        "uri": handle.uri(),
-                        "path": handle.path.to_string_lossy(),
-                        "bytes": handle.bytes,
-                        "redacted": handle.redacted,
-                    }),
-                );
-            }
             Ok(result)
         })
     }
@@ -599,12 +561,15 @@ impl ExtensionUiContext for UnavailableUi {
     ) {
     }
 
+    #[cfg(feature = "tui")]
     fn set_footer(&self, _factory: Option<FooterFactory>) {}
 
+    #[cfg(feature = "tui")]
     fn set_header(&self, _factory: Option<HeaderFactory>) {}
 
     fn set_title(&self, _title: &str) {}
 
+    #[cfg(feature = "tui")]
     fn custom(
         &self,
         _factory: CustomFactory,
@@ -625,32 +590,39 @@ impl ExtensionUiContext for UnavailableUi {
         Box::pin(async { None })
     }
 
+    #[cfg(feature = "tui")]
     fn add_autocomplete_provider(&self, _factory: AutocompleteProviderFactory) {}
 
+    #[cfg(feature = "tui")]
     fn set_editor_component(&self, _factory: Option<EditorFactory>) {}
 
+    #[cfg(feature = "tui")]
     fn get_editor_component(&self) -> Option<EditorFactory> {
         None
     }
 
+    #[cfg(feature = "tui")]
     fn theme(&self) -> &Theme {
         // 内置 dark 主题总是可用；`current_theme()` 是注册表的兜底。
         static THEME: LazyLock<Arc<Theme>> = LazyLock::new(|| {
-            kiana_theme::theme::get_theme_by_name("dark")
-                .or_else(kiana_theme::theme::current_theme)
+            kiana_tui::theme::theme::get_theme_by_name("dark")
+                .or_else(kiana_tui::theme::theme::current_theme)
                 .expect("no theme is available for the placeholder context")
         });
         &THEME
     }
 
+    #[cfg(feature = "tui")]
     fn get_all_themes(&self) -> Vec<ThemeInfo> {
         Vec::new()
     }
 
+    #[cfg(feature = "tui")]
     fn get_theme(&self, _name: &str) -> Option<Theme> {
         None
     }
 
+    #[cfg(feature = "tui")]
     fn set_theme(&self, _theme: ThemeOrName) -> ThemeResult {
         ThemeResult {
             success: false,

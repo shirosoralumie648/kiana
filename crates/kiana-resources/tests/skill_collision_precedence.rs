@@ -69,7 +69,7 @@ impl Fixture {
             "settings.json",
             &format!(
                 "{{\n  \"packages\": [{}]\n}}",
-                serde_json::to_string(&s(pkg_dir)).expect("quote")
+                kiana_json::stringify(&serde_json::Value::String(s(pkg_dir)))
             ),
         );
     }

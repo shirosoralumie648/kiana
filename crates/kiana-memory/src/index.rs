@@ -11,16 +11,17 @@
 //! ```text
 //! <!-- kiana-memory-format: 1 -->
 //! <!-- revision: 7 -->
-//! - [Short responses](topics/short-responses.md) — Use short responses when debugging
+//! - [feedback] [Short responses](topics/short-responses.md) — Use short responses when debugging
 //! ```
 //!
+//! 旧版没有类型徽标的条目行仍可读取。
 //! 解析是严格的：格式头、revision、条目行、可选警告行之外的任何内容都视为文件损坏。
 //! 调用方在覆盖前必须能往返解析；否则备份 `.bak` 并拒绝写入（避免静默丢数据）。
 
 use std::fmt;
 
-use crate::config::MemoryLimits;
-use crate::entry::is_valid_id;
+use crate::config::{DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_LINES, MemoryLimits};
+use crate::entry::{MemoryType, is_valid_id};
 use crate::error::MemoryError;
 
 /// 当前索引格式版本。
@@ -39,6 +40,8 @@ pub struct IndexEntry {
     pub name: String,
     /// 一行描述。
     pub description: String,
+    /// 条目类型。旧索引没有记录类型。
+    pub mtype: Option<MemoryType>,
 }
 
 impl IndexEntry {
@@ -52,6 +55,7 @@ impl IndexEntry {
             id: id.into(),
             name: name.into(),
             description: description.into(),
+            mtype: None,
         }
     }
 }
@@ -109,31 +113,30 @@ impl fmt::Display for IndexParseError {
 /// 渲染单条索引行，保证不超过 `max_chars` 个字符。
 ///
 /// 名称里的 `[`/`]` 会被替换成 `(`/`)`，否则会破坏 Markdown 链接；名称过长时先截断
-/// 名称，再截断描述。结果始终是一行。
+/// 名称，再截断描述。如果限定长度容不下完整链接，返回空字符串。
 pub fn render_entry_line(entry: &IndexEntry, max_chars: usize) -> String {
     let path = format!("topics/{}.md", entry.id);
-    let mut name: String = entry
+    let start = entry.mtype.map_or_else(
+        || "- [".to_owned(),
+        |mtype| format!("- [{}] [", mtype.as_str()),
+    );
+    let end = format!("]({path}) — ");
+    let available = max_chars.saturating_sub(start.chars().count() + end.chars().count());
+    if available == 0 {
+        return String::new();
+    }
+    let name = entry
         .name
         .replace('[', "(")
         .replace(']', ")")
         .replace(['\n', '\r'], " ");
     // 名称最多占 1/4 的行预算，给路径与描述留空间。
-    let name_budget = (max_chars / 4).max(1);
-    if name.chars().count() > name_budget {
-        name = truncate_chars(&name, name_budget);
-    }
-    let prefix = format!("- [{name}]({path}) — ");
-    let prefix_len = prefix.chars().count();
-    if prefix_len >= max_chars {
-        return truncate_chars(&format!("- [{name}]({path})"), max_chars);
-    }
-    let available = max_chars - prefix_len;
-    let description = truncate_chars(&entry.description.replace(['\n', '\r'], " "), available);
-    let mut line = format!("{prefix}{description}");
-    if line.chars().count() > max_chars {
-        line = truncate_chars(&line, max_chars);
-    }
-    line
+    let name = truncate_chars(&name, (max_chars / 4).max(1).min(available));
+    let description = truncate_chars(
+        &entry.description.replace(['\n', '\r'], " "),
+        available - name.chars().count(),
+    );
+    format!("{start}{name}{end}{description}")
 }
 
 /// 渲染索引并按 [`MemoryLimits`] 截断。
@@ -141,10 +144,22 @@ pub fn render_entry_line(entry: &IndexEntry, max_chars: usize) -> String {
 /// 截断时**预留**格式头与一条警告行，因此返回内容同时满足 `max_index_lines` 与
 /// `max_index_bytes`（除非头部本身已经超过预算）。
 pub fn render_index(entries: &[IndexEntry], revision: u64, limits: &MemoryLimits) -> IndexRender {
+    render_index_with_warning(entries, revision, limits, None)
+}
+
+pub(crate) fn render_index_with_warning(
+    entries: &[IndexEntry],
+    revision: u64,
+    limits: &MemoryLimits,
+    retained_warning: Option<&str>,
+) -> IndexRender {
     let header = format!("{INDEX_FORMAT_HEADER}\n<!-- revision: {revision} -->\n");
+    let max_lines = limits.max_index_lines.min(DEFAULT_MAX_INDEX_LINES);
+    let max_bytes = limits.max_index_bytes.min(DEFAULT_MAX_INDEX_BYTES);
     let lines: Vec<String> = entries
         .iter()
         .map(|entry| render_entry_line(entry, limits.max_index_entry_chars))
+        .take_while(|line| !line.is_empty())
         .collect();
 
     let header_lines = 2usize;
@@ -156,7 +171,10 @@ pub fn render_index(entries: &[IndexEntry], revision: u64, limits: &MemoryLimits
         }
         content
     };
-    if header_lines + lines.len() <= limits.max_index_lines && plain.len() <= limits.max_index_bytes
+    if retained_warning.is_none()
+        && lines.len() == entries.len()
+        && header_lines + lines.len() <= max_lines
+        && plain.len() <= max_bytes
     {
         return IndexRender {
             line_count: header_lines + lines.len(),
@@ -170,16 +188,23 @@ pub fn render_index(entries: &[IndexEntry], revision: u64, limits: &MemoryLimits
     }
 
     // 需要截断：预留 1 行警告。逐步减少条目直到行数与字节都满足预算。
-    let max_entries_by_lines = limits
-        .max_index_lines
-        .saturating_sub(header_lines + 1)
-        .min(lines.len());
+    let max_entries_by_lines = max_lines.saturating_sub(header_lines + 1).min(lines.len());
+    let warning_budget = max_bytes
+        .saturating_sub(header.len() + 1)
+        .max(INDEX_WARNING_PREFIX.len());
     let mut allowed = max_entries_by_lines;
     loop {
-        let dropped = lines.len() - allowed;
-        let warning = format!(
-            "{INDEX_WARNING_PREFIX} ({dropped} entries omitted); keep index entries short and move detail into topic files."
+        let dropped = entries.len() - allowed;
+        let mut warning = retained_warning.map_or_else(
+            || format!(
+                "{INDEX_WARNING_PREFIX} ({dropped} entries omitted). Run `kiana memory list` to view all {} entries.",
+                entries.len()
+            ),
+            str::to_owned,
         );
+        if warning.len() > warning_budget {
+            warning.truncate(warning.floor_char_boundary(warning_budget));
+        }
         let mut content = String::new();
         content.push_str(&header);
         for line in lines.iter().take(allowed) {
@@ -189,9 +214,7 @@ pub fn render_index(entries: &[IndexEntry], revision: u64, limits: &MemoryLimits
         content.push_str(&warning);
         content.push('\n');
         let line_count = header_lines + allowed + 1;
-        if (line_count <= limits.max_index_lines && content.len() <= limits.max_index_bytes)
-            || allowed == 0
-        {
+        if (line_count <= max_lines && content.len() <= max_bytes) || allowed == 0 {
             return IndexRender {
                 line_count,
                 byte_count: content.len(),
@@ -308,6 +331,17 @@ fn parse_entry_line(line: &str) -> Result<IndexEntry, String> {
     let rest = line
         .strip_prefix("- [")
         .ok_or_else(|| "entry must start with `- [`".to_string())?;
+    let badge = rest
+        .split_once(']')
+        .and_then(|(badge, rest)| rest.strip_prefix(" [").map(|name| (badge, name)));
+    let (mtype, rest) = match badge {
+        Some((badge, name)) => {
+            let mtype = MemoryType::parse(badge)
+                .ok_or_else(|| format!("unknown memory type badge `{badge}`"))?;
+            (Some(mtype), name)
+        }
+        None => (None, rest),
+    };
     let name_end = rest
         .find("](")
         .ok_or_else(|| "entry is missing `](`".to_string())?;
@@ -332,6 +366,7 @@ fn parse_entry_line(line: &str) -> Result<IndexEntry, String> {
         id: file.to_string(),
         name: name.to_string(),
         description: description.to_string(),
+        mtype,
     })
 }
 
@@ -412,6 +447,42 @@ mod tests {
     fn entry_lines_are_bounded() {
         let line = render_entry_line(&IndexEntry::new("x", "n".repeat(500), "d".repeat(500)), 200);
         assert!(line.chars().count() <= 200);
+    }
+
+    #[test]
+    fn parses_legacy_lines_and_round_trips_all_type_badges() {
+        let mut entries = vec![IndexEntry::new(
+            "legacy",
+            "reference",
+            "旧说明] [within text",
+        )];
+        for mtype in [
+            MemoryType::User,
+            MemoryType::Project,
+            MemoryType::Feedback,
+            MemoryType::Reference,
+        ] {
+            let mut entry = IndexEntry::new(mtype.as_str(), "中文标题", "类型示例");
+            entry.mtype = Some(mtype);
+            entries.push(entry);
+        }
+        let rendered = render_index(&entries, 7, &limits());
+        assert!(rendered.content.contains("- [reference](topics/legacy.md)"));
+        assert!(rendered.content.contains("- [feedback] [中文标题]"));
+        assert_eq!(parse_index(&rendered.content).unwrap().entries, entries);
+    }
+
+    #[test]
+    fn an_entry_line_too_small_for_a_link_is_omitted() {
+        let mut entry = IndexEntry::new("topic", "中文标题", "类型示例");
+        entry.mtype = Some(MemoryType::Reference);
+        let limits = MemoryLimits {
+            max_index_entry_chars: 23,
+            ..limits()
+        };
+        let rendered = render_index(&[entry], 7, &limits);
+        assert_eq!(rendered.dropped, 1);
+        assert!(parse_index(&rendered.content).unwrap().entries.is_empty());
     }
 
     #[test]

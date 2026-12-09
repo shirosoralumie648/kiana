@@ -19,27 +19,13 @@
 //! `UiPromptHost::emit_ui_prompt` 本身是同步的；`runner-core` 的实现负责把它交给通用
 //! `emit`（自身的 spawn 也是允许的，双重延后仍然保持“不是同步发出”）。
 //!
-//! 出错/取消：`UiPromptGuard` 在 `Drop` 时归零深度，因此同步 panic（TS 的 `run()` 同步抛错）
-//! 与 future 被丢弃都会发出配对的 `end`，深度不会泄漏。
+//! 深度在调用点同步增加。首次进入时保存外层对话框的 kind/title 并调度开始事件。
+//! [`UiPromptGuard`] 在 future 完成、被丢弃或发生 panic 时递减深度，归零后调度配对结束事件。
 //!
-//! # 状态机
+//! # 阻塞成员
 //!
-//! 状态只有两个字段：`depth`（当前打开的阻塞式对话框数）与 `active`（最外层 prompt 的
-//! `kind`/`title`）。
-//!
-//! 1. [`UiPromptContext::enter`]：归一化标题后加锁；`depth == 0` 时记录 `active` 并调度
-//!    `ui_prompt_start`，否则只加计数。返回的 [`UiPromptGuard`] 持有本次 kind/title。
-//! 2. [`UiPromptGuard`] 的 `Drop` 调用私有的 `finish`：`depth` 减一；仍大于 0 时不发事件；
-//!    归零时取走 `active` 并调度 `ui_prompt_end`（`active` 缺失时用 guard 的值兜底）。
-//! 3. 因此嵌套 prompt 只产生最外层的一对事件，`end` 的 kind/title 也来自最外层。
-//!
-//! 深度在调用点**同步**增加（不是等 future 首次 poll），事件则经调度器延后。future 被
-//! 丢弃、取消或同步 panic 都会在 `Drop` 中配对发出 `end`，深度不会泄漏。
-//!
-//! # 5 个阻塞成员与其余成员
-//!
-//! 只有 `select`/`confirm`/`input`/`editor`/`custom` 进入上述状态机；其余成员直接转发给被
-//! 包装的上下文。`select`/`confirm`/`input` 会在调用点检查 `opts.signal` 是否已取消，已取消
+//! `select`/`confirm`/`input`/`editor` 与 TUI 的 `custom` 进入状态机，其余成员直接转发。
+//! `select`/`confirm`/`input` 会在调用点检查 `opts.signal` 是否已取消，已取消
 //! 则不调用内层实现，直接以 `None`/`false` 完成——但 `start` 已经入队，`end` 随 future
 //! 完成配对发出（TS 的 `withUIPrompt` 包住了整段早退逻辑）。`editor`/`custom` 的签名没有
 //! `opts`，不做该检查。
@@ -52,12 +38,6 @@
 //! tokio 路径在排空后把第一个 panic 重新展开，后台线程路径则吞掉它（线程不能因单个事件
 //! 退出）。
 //!
-//! # 调用方
-//!
-//! [`ExtensionRunner::set_ui_context`](super::ExtensionRunner::set_ui_context) 在 `Some(ui)`
-//! 时用 [`UiPromptContext::wrap`] 包装真实 UI，并注入 `RunnerUiPromptHost`（把事件转给
-//! 通用 `emit`，见 `runner` 模块）。包装后的上下文与原始 `Arc` **不是**同一个指针，
-//! `has_ui()` 因此仍为 true；`set_ui_context(None, mode)` 则回落到 no-op 单例，不经过本模块。
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -67,13 +47,17 @@ use kiana_ext_api::events::{
     ExtensionEvent, UIPromptEndEvent, UIPromptEndEventType, UIPromptKind, UIPromptReason,
     UIPromptStartEvent, UIPromptStartEventType,
 };
+#[cfg(feature = "tui")]
 use kiana_ext_api::ui::{
-    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory,
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-    HeaderFactory, NotifyKind, TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult,
-    WidgetContent, WorkingIndicatorOptions,
+    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory, FooterFactory,
+    HeaderFactory, ThemeInfo, ThemeOrName, ThemeResult,
 };
-use kiana_theme::theme::Theme;
+use kiana_ext_api::ui::{
+    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, NotifyKind,
+    TerminalInputHandler, WidgetContent, WorkingIndicatorOptions,
+};
+#[cfg(feature = "tui")]
+use kiana_tui::theme::theme::Theme;
 
 /// `ui_prompt_start` / `ui_prompt_end` 的接收方。
 ///
@@ -557,6 +541,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // 其余 23 个成员只做转发；它们不改变深度，也不产生 `ui_prompt_*` 事件。
 
 impl ExtensionUiContext for UiPromptContext {
+    fn dialog_delegate(&self) -> Option<&dyn ExtensionUiContext> {
+        Some(self.inner.as_ref())
+    }
+
     fn select<'a>(
         &'a self,
         title: &str,
@@ -639,6 +627,7 @@ impl ExtensionUiContext for UiPromptContext {
         })
     }
 
+    #[cfg(feature = "tui")]
     fn custom<'a>(
         &'a self,
         factory: CustomFactory,
@@ -692,10 +681,12 @@ impl ExtensionUiContext for UiPromptContext {
         self.inner.set_widget(key, content, options);
     }
 
+    #[cfg(feature = "tui")]
     fn set_footer(&self, factory: Option<FooterFactory>) {
         self.inner.set_footer(factory);
     }
 
+    #[cfg(feature = "tui")]
     fn set_header(&self, factory: Option<HeaderFactory>) {
         self.inner.set_header(factory);
     }
@@ -716,30 +707,37 @@ impl ExtensionUiContext for UiPromptContext {
         self.inner.get_editor_text()
     }
 
+    #[cfg(feature = "tui")]
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory) {
         self.inner.add_autocomplete_provider(factory);
     }
 
+    #[cfg(feature = "tui")]
     fn set_editor_component(&self, factory: Option<EditorFactory>) {
         self.inner.set_editor_component(factory);
     }
 
+    #[cfg(feature = "tui")]
     fn get_editor_component(&self) -> Option<EditorFactory> {
         self.inner.get_editor_component()
     }
 
+    #[cfg(feature = "tui")]
     fn theme(&self) -> &Theme {
         self.inner.theme()
     }
 
+    #[cfg(feature = "tui")]
     fn get_all_themes(&self) -> Vec<ThemeInfo> {
         self.inner.get_all_themes()
     }
 
+    #[cfg(feature = "tui")]
     fn get_theme(&self, name: &str) -> Option<Theme> {
         self.inner.get_theme(name)
     }
 
+    #[cfg(feature = "tui")]
     fn set_theme(&self, theme: ThemeOrName) -> ThemeResult {
         self.inner.set_theme(theme)
     }

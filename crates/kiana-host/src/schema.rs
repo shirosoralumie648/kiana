@@ -1,3 +1,5 @@
+//! Publishes the host's versioned protocol schemas on request.
+
 use std::io::{self, Write};
 
 use kiana_json::js_object::stringify_pretty;

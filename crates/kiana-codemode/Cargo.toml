@@ -33,6 +33,7 @@ libc = { workspace = true }
 [dev-dependencies]
 # 测试里校验 prelude.js 与 quickjs.wasm 的指纹（spec §2.2.7 / ARCHITECTURE.md §8 第 22 条）。
 sha2 = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 # 阶段 1 的验收里程碑（§8.4 第 3 步）要求 `wasm` 后端：`tests/vm.rs` 直接驱动
@@ -44,7 +45,7 @@ wasm = ["dep:wasmtime"]
 # 原生 rquickjs 后端（仅备选，不实现）。
 quickjs = ["dep:rquickjs"]
 # Cloudflare Workers 适配（src/cloudflare.rs）：不移植（ARCHITECTURE.md §8 第 3 条）。
-# 占位模块**无条件编译**（与骨架和 kiana-durable/kiana-chord 的同批占位一致）：常量 + 逐字
+# 占位模块**无条件编译**：常量 + 逐字
 # not supported 错误的构造入口。本 feature 保留为空开关，供阶段 8 之后引入 wasm32 目标时
 # 替换实现；打开与否不改变公开面。
 cloudflare = []

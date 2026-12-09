@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 use super::instructions::{
-    InstructionFile, InstructionOrigin, InstructionsConfig, InstructionsResult, read_file, warning,
+    InstructionExcludes, InstructionFile, InstructionOrigin, InstructionsConfig,
+    InstructionsResult, absolute_lexical_path, is_sensitive_path, read_canonical_file, warning,
 };
 
 pub(super) fn expand_imports(
@@ -17,13 +18,21 @@ pub(super) fn expand_imports(
     agent_dir: &str,
     additional_dirs: &[String],
     config: &InstructionsConfig,
+    excludes: &InstructionExcludes,
+    load_project: bool,
 ) {
     if !config.imports || config.max_import_depth == 0 || result.files.is_empty() {
         return;
     }
 
     let cwd = Path::new(cwd);
-    let allowed_roots = allowed_roots(cwd, Path::new(agent_dir), additional_dirs, config);
+    let allowed_roots = ImportRoots::new(
+        cwd,
+        Path::new(agent_dir),
+        additional_dirs,
+        config,
+        load_project,
+    );
     let roots = std::mem::take(&mut result.files);
     let canonical_roots: Vec<_> = roots
         .iter()
@@ -37,11 +46,11 @@ pub(super) fn expand_imports(
     let mut active = HashMap::new();
     let mut stack = Vec::new();
     let mut imported = 0;
-    let first_import_diagnostic = result.diagnostics.len();
 
     for (root, canonical_path) in roots.into_iter().zip(canonical_roots) {
         let source_path = PathBuf::from(&root.path);
-        stack.push(Frame::new(root, source_path, canonical_path, result));
+        let scope = allowed_roots.child_scope(root.origin, &canonical_path);
+        stack.push(Frame::new(root, source_path, canonical_path, scope, result));
         active.insert(stack[0].canonical_path.clone(), 0);
 
         // 显式栈让用户配置的深度上限不受线程调用栈大小影响。
@@ -54,6 +63,7 @@ pub(super) fn expand_imports(
             let parent = &result.files[frame.file_index];
             let parent_path = parent.path.clone();
             let depth = parent.depth + 1;
+            let scope = frame.scope;
             let message = if depth > config.max_import_depth {
                 format!(
                     "Import depth limit ({}) exceeded at {parent_path}; skipped {import}",
@@ -68,7 +78,7 @@ pub(super) fn expand_imports(
                     config.max_import_files
                 )
             } else {
-                match resolve_import(&import, &frame.source_path, &allowed_roots) {
+                match resolve_import(&import, &frame.source_path, &allowed_roots, scope, excludes) {
                     Ok(None) => continue,
                     Err(reason) => format!("Import {import} in {parent_path} rejected: {reason}"),
                     Ok(Some((source_path, canonical_path))) => {
@@ -81,8 +91,11 @@ pub(super) fn expand_imports(
                             format!("Import cycle detected: {}", cycle.join(" -> "))
                         } else {
                             if !seen.contains(&canonical_path)
-                                && let Some(file) =
-                                    read_file(&canonical_path, Some(&mut result.diagnostics))
+                                && let Some(file) = read_canonical_file(
+                                    &source_path,
+                                    &canonical_path,
+                                    Some(&mut result.diagnostics),
+                                )
                             {
                                 let mut file = InstructionFile::from_context_file(
                                     file,
@@ -94,7 +107,14 @@ pub(super) fn expand_imports(
                                 imported += 1;
                                 seen.insert(canonical_path.clone());
                                 active.insert(canonical_path.clone(), stack.len());
-                                stack.push(Frame::new(file, source_path, canonical_path, result));
+                                let scope = allowed_roots.child_scope(scope, &canonical_path);
+                                stack.push(Frame::new(
+                                    file,
+                                    source_path,
+                                    canonical_path,
+                                    scope,
+                                    result,
+                                ));
                             }
                             continue;
                         }
@@ -105,24 +125,13 @@ pub(super) fn expand_imports(
             result.diagnostics.push(warning(message, Some(parent_path)));
         }
     }
-
-    let mut reported = HashSet::new();
-    let mut index = 0;
-    result.diagnostics.retain(|diagnostic| {
-        index += 1;
-        index <= first_import_diagnostic
-            || reported.insert((
-                diagnostic.kind,
-                diagnostic.message.clone(),
-                diagnostic.path.clone(),
-            ))
-    });
 }
 
 struct Frame {
     file_index: usize,
     source_path: PathBuf,
     canonical_path: PathBuf,
+    scope: InstructionOrigin,
     imports: std::vec::IntoIter<String>,
 }
 
@@ -131,6 +140,7 @@ impl Frame {
         file: InstructionFile,
         source_path: PathBuf,
         canonical_path: PathBuf,
+        scope: InstructionOrigin,
         result: &mut InstructionsResult,
     ) -> Self {
         let imports = scan_imports(&file.content).into_iter();
@@ -140,47 +150,95 @@ impl Frame {
             file_index,
             source_path,
             canonical_path,
+            scope,
             imports,
         }
     }
 }
 
-fn allowed_roots(
-    cwd: &Path,
-    agent_dir: &Path,
-    additional_dirs: &[String],
-    config: &InstructionsConfig,
-) -> HashSet<PathBuf> {
-    let project_root = cwd
-        .ancestors()
-        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
-        .unwrap_or(cwd);
-    let managed_file = config
-        .managed_file
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .and_then(|path| local_path(path, cwd).ok());
-    [
-        project_root.to_owned(),
-        cwd.to_owned(),
-        agent_dir.to_owned(),
-    ]
-    .into_iter()
-    .chain(
-        additional_dirs
-            .iter()
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| local_path(path, cwd).ok()),
-    )
-    .chain(
-        managed_file
+struct ImportRoots {
+    workspace: HashSet<PathBuf>,
+    agent: HashSet<PathBuf>,
+    managed: HashSet<PathBuf>,
+}
+
+impl ImportRoots {
+    fn new(
+        cwd: &Path,
+        agent_dir: &Path,
+        additional_dirs: &[String],
+        config: &InstructionsConfig,
+        load_project: bool,
+    ) -> Self {
+        let project = load_project.then(|| {
+            let root = cwd
+                .ancestors()
+                .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+                .unwrap_or(cwd);
+            [root.to_owned(), cwd.to_owned()]
+        });
+        let workspace = project
+            .into_iter()
+            .flatten()
+            .chain(
+                additional_dirs
+                    .iter()
+                    .filter(|path| !path.is_empty())
+                    .filter_map(|path| local_path(path, cwd).ok()),
+            )
+            .filter_map(|path| path.canonicalize().ok())
+            .filter(|path| path.is_dir())
+            .collect();
+
+        let managed_file = config
+            .managed_file
             .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_owned),
-    )
-    .filter_map(|root| root.canonicalize().ok())
-    .filter(|root| root.is_dir())
-    .collect()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| local_path(path, cwd).ok());
+        let canonical_managed_file = managed_file
+            .as_deref()
+            .and_then(|path| path.canonicalize().ok());
+        let managed = [managed_file.as_deref(), canonical_managed_file.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(Path::parent)
+            .flat_map(root_variants)
+            .collect();
+        let agent = root_variants(agent_dir).collect();
+        Self {
+            workspace,
+            agent,
+            managed,
+        }
+    }
+
+    fn allows_private_path(&self, path: &Path, scope: InstructionOrigin) -> bool {
+        (scope == InstructionOrigin::User || !is_under(path, &self.agent))
+            && (scope == InstructionOrigin::Managed || !is_under(path, &self.managed))
+    }
+
+    fn allows(&self, path: &Path, scope: InstructionOrigin) -> bool {
+        self.allows_private_path(path, scope)
+            && (is_under(path, &self.workspace)
+                || self.child_scope(scope, path) != InstructionOrigin::Project)
+    }
+
+    fn child_scope(&self, parent: InstructionOrigin, path: &Path) -> InstructionOrigin {
+        match parent {
+            InstructionOrigin::User if is_under(path, &self.agent) => InstructionOrigin::User,
+            InstructionOrigin::Managed if is_under(path, &self.managed) => {
+                InstructionOrigin::Managed
+            }
+            // 进入工作区后，后续导入不能借用上游用户或管理指令的权限。
+            _ => InstructionOrigin::Project,
+        }
+    }
+}
+
+fn root_variants(path: &Path) -> impl Iterator<Item = PathBuf> {
+    absolute_lexical_path(path)
+        .into_iter()
+        .chain(path.canonicalize().ok())
 }
 
 fn local_path(path: &str, base: &Path) -> Result<PathBuf, &'static str> {
@@ -205,7 +263,9 @@ fn local_path(path: &str, base: &Path) -> Result<PathBuf, &'static str> {
 fn resolve_import(
     import: &str,
     source_path: &Path,
-    allowed_roots: &HashSet<PathBuf>,
+    allowed_roots: &ImportRoots,
+    scope: InstructionOrigin,
+    excludes: &InstructionExcludes,
 ) -> Result<Option<(PathBuf, PathBuf)>, &'static str> {
     if !(cfg!(windows) && Path::new(import).is_absolute())
         && let Some(scheme) = url_scheme(import)
@@ -216,7 +276,7 @@ fn resolve_import(
             && url.host_str().is_none_or(|host| host == "localhost")
             && let Ok(path) = url.to_file_path()
             && let Ok(path) = path.canonicalize()
-            && !is_allowed(&path, allowed_roots)
+            && !allowed_roots.allows(&path, scope)
         {
             return Err("outside allowed roots");
         }
@@ -225,6 +285,14 @@ fn resolve_import(
 
     let base = source_path.parent().ok_or("unresolvable path")?;
     let source_path = local_path(import, base)?;
+    if is_sensitive_path(&source_path) {
+        return Err("sensitive credential or session path");
+    }
+    if absolute_lexical_path(&source_path)
+        .is_some_and(|path| !allowed_roots.allows_private_path(&path, scope))
+    {
+        return Err("outside allowed roots");
+    }
     let canonical_path = match source_path.canonicalize() {
         Ok(path) => path,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -232,8 +300,32 @@ fn resolve_import(
         }
         Err(_) => return Err("unresolvable path"),
     };
-    if !is_allowed(&canonical_path, allowed_roots) {
+    if is_sensitive_path(&canonical_path) {
+        return Err("sensitive credential or session path");
+    }
+    if !allowed_roots.allows(&canonical_path, scope) {
         return Err("outside allowed roots");
+    }
+    let canonical_parent = source_path
+        .parent()
+        .and_then(|path| path.canonicalize().ok());
+    if let Some(parent) = &canonical_parent {
+        if is_sensitive_path(parent) {
+            return Err("sensitive credential or session path");
+        }
+        if !allowed_roots.allows_private_path(parent, scope) {
+            return Err("outside allowed roots");
+        }
+    }
+    let canonical_alias = canonical_parent
+        .zip(source_path.file_name())
+        .map(|(parent, name)| parent.join(name));
+    if excludes.matches(&source_path, Some(&canonical_path))
+        || canonical_alias
+            .as_deref()
+            .is_some_and(|path| excludes.matches(path, Some(&canonical_path)))
+    {
+        return Err("excluded instruction path");
     }
     let metadata = match canonical_path.metadata() {
         Ok(metadata) => metadata,
@@ -257,8 +349,8 @@ fn url_scheme(path: &str) -> Option<&str> {
     .then_some(scheme)
 }
 
-fn is_allowed(path: &Path, allowed_roots: &HashSet<PathBuf>) -> bool {
-    allowed_roots.iter().any(|root| path.starts_with(root))
+fn is_under(path: &Path, roots: &HashSet<PathBuf>) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
 }
 
 fn display_path(path: &Path) -> String {
@@ -281,12 +373,12 @@ fn scan_imports(content: &str) -> Vec<String> {
     let mut boundary = true;
     while let Some(ch) = content[offset..].chars().next() {
         let tail = &content[offset..];
-        if offset == 0 || matches!(content.as_bytes()[offset - 1], b'\n' | b'\r') {
-            if let Some(end) = fenced_block_end(tail).or_else(|| html_block_end(tail)) {
-                offset += end;
-                boundary = true;
-                continue;
-            }
+        if (offset == 0 || matches!(content.as_bytes()[offset - 1], b'\n' | b'\r'))
+            && let Some(end) = fenced_block_end(tail).or_else(|| html_block_end(tail))
+        {
+            offset += end;
+            boundary = true;
+            continue;
         }
         if let Some(comment) = tail.strip_prefix("<!--") {
             let end = comment.find("-->").map_or(tail.len(), |end| end + 7);

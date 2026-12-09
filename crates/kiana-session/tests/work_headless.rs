@@ -113,6 +113,7 @@ async fn read_text_write_unsupported_no_mutation() {
         for subcommand in [
             "create",
             "use",
+            "focus",
             "submit",
             "verify",
             "rework",

@@ -35,7 +35,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use kiana_core::artifact_store::redact_secrets;
-use kiana_session::work_d4::Decision;
+use kiana_session::work_d0::Decision;
 use kiana_tui::text::{truncate_to_width, wrap_text_with_ansi};
 use kiana_tui::tui::Component;
 
@@ -779,8 +779,7 @@ impl ApprovalCard {
                 translator
                     .map(|translator| translator.t("approval.dangerous", &[]))
                     .unwrap_or_else(|| {
-                        "Dangerous action: default selection is Reject; Enter does not approve."
-                            .to_string()
+                        "Dangerous action: default selection is Reject; select an allow option and press Ctrl+Enter or Y to approve (Enter does not approve).".to_string()
                     }),
             );
         }
@@ -794,7 +793,7 @@ impl ApprovalCard {
             let hint = match translator {
                 Some(t) => t.t(hint, &[]),
                 None if self.dangerous => {
-                    "Up or Down chooses an action. Ctrl+Enter approves. Esc rejects.".into()
+                    "Up or Down chooses an action. Ctrl+Enter or uppercase Y confirms the selected action. Esc rejects.".into()
                 }
                 None => "Up or Down chooses an action. Enter confirms. Esc rejects.".into(),
             };
@@ -1245,8 +1244,7 @@ fn redact_value(value: &serde_json::Value, depth: usize) -> serde_json::Value {
 
 fn summarize_args(args: &serde_json::Value) -> String {
     let redacted = redact_args(args);
-    let mut text =
-        serde_json::to_string(&redacted).unwrap_or_else(|_| "[unserializable]".to_string());
+    let mut text = kiana_json::js_object::stringify(&redacted);
     if text.chars().count() > 500 {
         text = text.chars().take(497).collect::<String>() + "...";
     }

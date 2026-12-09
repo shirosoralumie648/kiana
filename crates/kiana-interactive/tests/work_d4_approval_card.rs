@@ -3,7 +3,7 @@ use kiana_interactive::render_core::approval::{
     WorkApprovalBinding, WorkApprovalMetadata, WorkApprovalQueue, WorkApprovalRequest,
 };
 use kiana_interactive::render_core::i18n::{Translator, builtin_pack};
-use kiana_session::work_d4::Decision;
+use kiana_session::work_d0::Decision;
 
 fn translator() -> Translator {
     let en = builtin_pack("en").expect("English language pack");

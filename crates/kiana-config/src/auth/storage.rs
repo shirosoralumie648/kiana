@@ -3,7 +3,7 @@
 //! 文件和内存凭据存储、共享 JSON 文档语义与钥匙串入口。
 //!
 //! 结构映射：
-//! - [`FileAuthStorageBackend`]：`proper-lockfile` 目录锁 + `auth.json` 读写；同步路径 10×20 ms
+//! - [`FileAuthStorageBackend`]：内核文件锁 + `auth.json` 读写；同步路径 10×20 ms
 //!   重试，异步路径 30 s 预算的指数退避（[`crate::auth::lock`] 提供锁语义）。
 //! - [`InMemoryAuthStorageBackend`]：单进程内存 JSON 文本；异步操作以 `tokio::sync::Mutex`
 //!   串行化并按 `AbortSignal` 取消排队项。
@@ -36,9 +36,9 @@
 //!
 //! - 上游调用方：`kiana_config::models::runtime` 构造 [`AuthStorage`] 作为 `Models` 的
 //!   `CredentialStore`；`kiana-coding-agent` 的 `auth check` 在 `--no-refresh` 时改用
-//!   [`ReadOnlyAuthStorage`]；`kiana-builtin-extensions` 的 MCP OAuth 状态存储复用
+//!   [`ReadOnlyAuthStorage`]；`kiana-extensions::builtins` 的 MCP OAuth 状态存储复用
 //!   [`FileAuthStorageBackend`] / [`InMemoryAuthStorageBackend`]。
-//! - 下游依赖：[`crate::auth::lock`] 提供跨进程目录锁，`kiana_core::paths::get_file_revision`
+//! - 下游依赖：[`crate::auth::lock`] 提供跨进程文件锁，`kiana_core::paths::get_file_revision`
 //!   提供「文件是否变化」的不透明令牌，`kiana_json` 提供 V8 兼容的 JSON 解析与序列化。
 //!
 //! # 一次读与一次写
@@ -96,7 +96,11 @@ use tokio::sync::watch;
 
 use crate::auth::keyring::{KeyringAuthStorage, KeyringBackend};
 use crate::auth::lock::{self, LockError, LockOptions};
-use crate::resolve_config_value::{is_command_config_value, resolve_config_value};
+use crate::resolve_config_value::{
+    CommandExecutionPolicy, is_command_config_value, resolve_config_value,
+    resolve_config_value_async,
+};
+use crate::settings::layers::ConfigLayerSource;
 
 /// `type AuthStorageData = Record<string, Credential>`。
 ///
@@ -126,6 +130,12 @@ pub enum StorageDocument {
 /// 只设置 `name`；`message` 由调用方逐字提供——这些文案是 TS 测试锁定的可观察行为。
 fn js_type_error(message: impl Into<String>) -> AuthError {
     AuthError::with_name("TypeError", message)
+}
+
+/// Keep the legacy null property-read message for malformed credential documents.
+fn null_property_read_error(key: &str) -> AuthError {
+    let failure = "Cannot read properties";
+    js_type_error(format!("{failure} of null (reading '{key}')"))
 }
 
 /// JS 数组索引键：`ToString(ToUint32(key)) === key` 且 `key < 2^32 - 1`。
@@ -298,9 +308,7 @@ impl StorageDocument {
                 }
                 Ok(js_array_index(key).and_then(|index| items.get(index as usize).cloned()))
             }
-            Self::Scalar(Value::Null) => Err(js_type_error(format!(
-                "Cannot read properties of null (reading '{key}')"
-            ))),
+            Self::Scalar(Value::Null) => Err(null_property_read_error(key)),
             Self::Scalar(Value::String(text)) => {
                 if key == "length" {
                     return Ok(Some(Value::from(text.encode_utf16().count())));
@@ -456,19 +464,12 @@ impl StorageDocument {
         self.set_spread(provider, value)
     }
 
-    pub(super) fn read_credential(
-        &self,
-        provider: &str,
-        signal: Option<&AbortScope>,
-    ) -> Result<Option<Credential>, AuthError> {
-        self.read_credential_with_commands(provider, signal, true)
-    }
-
-    pub(super) fn read_credential_with_commands(
+    pub(super) async fn read_credential_with_commands(
         &self,
         provider: &str,
         signal: Option<&AbortScope>,
         allow_commands: bool,
+        policy: CommandExecutionPolicy,
     ) -> Result<Option<Credential>, AuthError> {
         // TS: `const credential = data[provider]; signal?.throwIfAborted();`
         let Some(value) = self.get(provider)? else {
@@ -486,7 +487,7 @@ impl StorageDocument {
             // TS 在 `resolveConfigValue(credential.key, ...)` 里对非字符串 key 抛 TypeError
             // （`config.startsWith` / `null.startsWith`），这里逐字复刻。
             return Err(if key.is_null() {
-                js_type_error("Cannot read properties of null (reading 'startsWith')")
+                null_property_read_error("startsWith")
             } else {
                 js_type_error("config.startsWith is not a function")
             });
@@ -503,7 +504,11 @@ impl StorageDocument {
         if !allow_commands && is_command_config_value(key) {
             return Ok(Some(credential));
         }
-        let resolved = resolve_config_value(key, api_key.env.as_ref());
+        let cancellation = signal.map(AbortScope::token);
+        let resolved =
+            resolve_config_value_async(key, api_key.env.as_ref(), policy, cancellation.as_ref())
+                .await;
+        throw_if_aborted_opt(signal)?;
         let mut api_key = api_key.clone();
         api_key.key = resolved;
         Ok(Some(Credential::ApiKey(api_key)))
@@ -514,9 +519,7 @@ impl StorageDocument {
         for (provider_id, value) in self.entries()? {
             // TS: `credential.type`；`null` 条目会抛 TypeError。
             if value.is_null() {
-                return Err(js_type_error(
-                    "Cannot read properties of null (reading 'type')",
-                ));
+                return Err(null_property_read_error("type"));
             }
             // TS: `{ providerId, type: credential.type }`。冻结的 `CredentialInfo.type` 是
             // `AuthType`（只有 api_key/oauth），未知 type 的条目无法表达，只能省略（TS 会给出
@@ -746,21 +749,13 @@ pub(super) fn io_auth_error(syscall: &str, path: &Path, error: io::Error) -> Aut
 /// - `Io`：message 来自 `Display`（`CODE: message, syscall 'path'`），`error_code` 用底层
 ///   errno 名；errno 名来自 `node_error_parts` 的表，raw 码缺失或不在表中时按 `ErrorKind`
 ///   fallback 归类（见该函数文档）；
-/// - 其余变体：message 是锁的英文文案，`error_code` 分别是
-///   `ELOCKED`/`ERELEASED`/`ENOTACQUIRED`/`ECOMPROMISED`。
+/// - `Locked`：保留 ELOCKED 和可见错误文案。
 ///
-/// `modify`/`delete` 会把这个错误原样返回；`read` 仅在带 signal 时原样返回，无 signal 时
-/// 回退旧快照（见 `read_latest_data`）。因此 name/message/code 是公开可观察契约。
+/// 等待取消保留调用方的 reason。写入失败不会覆盖回调的原始错误。
 pub(super) fn lock_auth_error(error: LockError, signal: Option<&AbortScope>) -> AuthError {
     match &error {
         LockError::Aborted => abort_error_from_signal(signal),
         LockError::Locked { .. } => AuthError::new(error.to_string()).with_error_code("ELOCKED"),
-        LockError::Released { .. } => {
-            AuthError::new(error.to_string()).with_error_code("ERELEASED")
-        }
-        LockError::NotAcquired { .. } => {
-            AuthError::new(error.to_string()).with_error_code("ENOTACQUIRED")
-        }
         LockError::Compromised { .. } => {
             AuthError::new(error.to_string()).with_error_code("ECOMPROMISED")
         }
@@ -784,6 +779,17 @@ pub fn default_auth_path() -> String {
         .join("auth.json")
         .to_string_lossy()
         .into_owned()
+}
+
+pub(super) fn credential_command_policy(path: Option<&str>) -> CommandExecutionPolicy {
+    let path_is_user_configuration = path.is_some_and(|path| {
+        Path::new(path).is_absolute() && Path::new(path) == Path::new(&default_auth_path())
+    });
+    if path_is_user_configuration {
+        CommandExecutionPolicy::for_source(ConfigLayerSource::User)
+    } else {
+        CommandExecutionPolicy::default()
+    }
 }
 
 /// 路径的父目录（`path.dirname`；空串/没有父目录 → `"."`）。
@@ -932,14 +938,12 @@ enum FileWritePermissions {
 ///
 /// TS: `auth-storage.ts#FileAuthStorageBackend`
 ///
-/// 实例本身没有内存锁状态：`Clone` 只复制路径与测试钩子，两个克隆之间的互斥完全依赖文件
-/// 锁（同进程内的两次加锁同样是真实的目录锁互斥，不共享额外的内存锁）。路径在构造时
+/// 实例本身没有内存锁状态：`Clone` 只复制路径和写入模式，两个克隆之间的互斥完全依赖文件
+/// 锁（同进程内的两次加锁同样互斥，不共享额外的内存锁）。路径在构造时
 /// 规范化一次，之后不再改变。
 #[derive(Debug, Clone)]
 pub struct FileAuthStorageBackend {
     auth_path: String,
-    /// 测试钩子：异步锁的 `update_ms`（proper-lockfile 的 `update`）。
-    async_update_ms: Option<u64>,
     write_permissions: FileWritePermissions,
 }
 
@@ -951,7 +955,6 @@ impl FileAuthStorageBackend {
     pub fn new(auth_path: &str) -> Self {
         Self {
             auth_path: normalize_path(auth_path, &PathInputOptions::default()),
-            async_update_ms: None,
             write_permissions: FileWritePermissions::Preserve,
         }
     }
@@ -973,16 +976,6 @@ impl FileAuthStorageBackend {
     /// 返回值在构造时确定；`AuthStorage::create` 用同一个规范化结果作为共享读状态的键。
     pub fn path(&self) -> &str {
         &self.auth_path
-    }
-
-    /// **test hook, not public API**：缩短异步锁的心跳间隔（compromise 测试用）。
-    ///
-    /// 值最终经 `LockOptions::effective_update_ms` 钳制到 `[1000, stale/2]`，所以传 1 实际
-    /// 等价于 1 s 心跳——compromise 测试依赖这个下限让心跳可观察。
-    #[doc(hidden)]
-    pub fn with_async_update_ms(mut self, update_ms: u64) -> Self {
-        self.async_update_ms = Some(update_ms);
-        self
     }
 
     /// `ensureFileExists()`：不存在 → 写入 `{}`（创建时 mode 0600）。
@@ -1095,31 +1088,18 @@ impl FileAuthStorageBackend {
         let current = self.read_current()?;
         let outcome = f(current.as_deref())?;
         if let Some(next) = &outcome.next {
+            if let Some(error) = guard.compromised_error() {
+                return Err(lock_auth_error(error, None));
+            }
             self.write_current(next)?;
         }
         drop(guard);
         Ok(outcome.result)
     }
 
-    /// `withLockAsync(fn, options)`：异步加锁执行（30 s 预算，`onCompromised` → 错误）。
+    /// 异步等待内核文件锁，竞争期间可取消。
     ///
-    /// 时序：
-    /// 1. 先检查 signal（`throwIfAborted`），因此已取消的调用不会创建目录/文件；
-    /// 2. 创建父目录；
-    /// 3. 以 `LockOptions::async_default()`（stale 30 s、心跳 15 s）等待文件锁；等待可被
-    ///    signal 取消，`on_compromised` 只把错误记进共享槽，由后续检查抛出；
-    /// 4. 持锁后依次检查锁破坏与取消，确保凭据文件存在，读取当前文本，再 await 回调；
-    /// 5. 回调之后再次检查破坏/取消，然后（有 `next` 时）写盘，写完再检查一次破坏；
-    /// 6. guard 的 `Drop` 停止心跳并删除锁目录，等价于忽略错误的 `release()`。
-    ///
-    /// 取消语义：等待锁阶段被取消 → 立即返回 `AbortError`，回调不执行；回调**已开始**后
-    /// 取消不会打断它（future 继续跑完），但其 `next` 不会提交，调用方仍得到 `AbortError`
-    /// （测试 `holds_the_file_lock_until_a_cancelled_active_callback_settles_without_committing_it`
-    /// 锁定该行为）。
-    ///
-    /// 错误：任一步失败都会先 `drop(guard)` 再返回，避免把锁留给后续调用；写盘时的打开/
-    /// 写入失败分别按 `open`/`write` syscall 包装。最后一次破坏检查在写盘之后——若锁恰在
-    /// 写入后才被观察到破坏，调用方得到 `ECOMPROMISED`，但文件已经写入。
+    /// 回调启动后会在持锁状态下执行完毕。如果调用方在回调期间取消，则放弃写回。
     pub async fn with_lock_async<T, F>(
         &self,
         f: F,
@@ -1129,74 +1109,29 @@ impl FileAuthStorageBackend {
         T: Send + 'static,
         F: FnOnce(Option<String>) -> LockFuture<T> + Send + 'static,
     {
-        let signal = options.signal.clone();
-        // 先于任何文件系统操作检查：已取消的调用不应创建 auth.json 或锁目录。
-        throw_if_aborted_opt(signal.as_ref())?;
+        let signal = options.signal.as_ref();
+        throw_if_aborted_opt(signal)?;
         ensure_auth_parent_dir(&self.auth_path)?;
+        let token = signal.map(AbortScope::token);
+        let guard = lock::lock_async(
+            Path::new(&self.auth_path),
+            &LockOptions::async_default(),
+            token.as_ref(),
+        )
+        .await
+        .map_err(|error| lock_auth_error(error, signal))?;
 
-        // `on_compromised` 在心跳线程上同步调用，不能在那里直接返回错误；回调只把错误记进
-        // 共享槽，本任务在进入回调前、写盘前、写盘后各检查一次。
-        let compromised: Arc<Mutex<Option<AuthError>>> = Arc::new(Mutex::new(None));
-        let callback_compromised = Arc::clone(&compromised);
-        let mut lock_options = LockOptions::async_default();
-        if let Some(update_ms) = self.async_update_ms {
-            lock_options = lock_options.with_update_ms(update_ms);
-        }
-        lock_options = lock_options.with_on_compromised(Arc::new(move |error: LockError| {
-            let mut slot = lock_state(&callback_compromised);
-            *slot = Some(AuthError::new(error.to_string()).with_error_code("ECOMPROMISED"));
-        }));
-
-        let token = signal.as_ref().map(AbortScope::token);
-        let guard = lock::lock_async(Path::new(&self.auth_path), &lock_options, token.as_ref())
-            .await
-            .map_err(|error| lock_auth_error(error, signal.as_ref()))?;
-
-        let throw_if_compromised = || -> Result<(), AuthError> {
-            match lock_state(&compromised).as_ref() {
-                Some(error) => Err(error.clone()),
-                None => Ok(()),
+        throw_if_aborted_opt(signal)?;
+        self.ensure_file_exists()?;
+        let current = self.read_current()?;
+        let outcome = f(current).await?;
+        throw_if_aborted_opt(signal)?;
+        if let Some(next) = &outcome.next {
+            if let Some(error) = guard.compromised_error() {
+                return Err(lock_auth_error(error, signal));
             }
-        };
-
-        let outcome = async {
-            throw_if_compromised()?;
-            throw_if_aborted_opt(signal.as_ref())?;
-            self.ensure_file_exists()?;
-            let current = self.read_current()?;
-            let outcome = f(current).await?;
-            Ok(outcome)
+            self.write_current(next)?;
         }
-        .await;
-
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                drop(guard);
-                return Err(error);
-            }
-        };
-
-        if let Err(error) = throw_if_compromised() {
-            drop(guard);
-            return Err(error);
-        }
-        if let Err(error) = throw_if_aborted_opt(signal.as_ref()) {
-            drop(guard);
-            return Err(error);
-        }
-        if let Some(next) = &outcome.next
-            && let Err(error) = self.write_current(next)
-        {
-            drop(guard);
-            return Err(error);
-        }
-        if let Err(error) = throw_if_compromised() {
-            drop(guard);
-            return Err(error);
-        }
-        // TS 的 `await release()`（错误被忽略）；Drop 同样停止心跳并删除锁目录。
-        drop(guard);
         Ok(outcome.result)
     }
 }
@@ -1439,6 +1374,7 @@ fn shared_read_state(path: &str) -> Arc<Mutex<AuthReadState>> {
 struct AuthStorageInner {
     storage: AuthStorageBackend,
     auth_path: Option<String>,
+    command_policy: CommandExecutionPolicy,
     read_state: Arc<Mutex<AuthReadState>>,
 }
 
@@ -1477,24 +1413,35 @@ impl AuthStorage {
     /// 路径先经 `normalize_path` 再交给文件后端。构造会装载初始快照：需要真实读取时通过
     /// `reload` 加锁；文件缺失则由 `ensureFileExists` 创建为 `{}`，新建文件权限是 0600。
     pub fn create(auth_path: &str) -> Self {
-        Self::create_file(auth_path, true)
+        Self::create_file(auth_path, true, false)
+    }
+
+    /// Open an absolute credentials file selected by a trusted caller as user configuration.
+    pub fn create_user(auth_path: &str) -> Self {
+        Self::create_file(auth_path, false, true)
     }
 
     pub(super) fn create_private_file(auth_path: &str) -> Self {
-        Self::create_file(auth_path, false)
+        Self::create_file(auth_path, false, false)
     }
 
-    fn create_file(auth_path: &str, preserve_legacy_group_mode: bool) -> Self {
+    fn create_file(auth_path: &str, preserve_legacy_group_mode: bool, user_path: bool) -> Self {
         let mut backend = FileAuthStorageBackend::for_credentials(auth_path);
         // Explicit-path legacy callers can share an auth file via group write access.
         if preserve_legacy_group_mode {
             backend.write_permissions = FileWritePermissions::LegacyCredential;
         }
         let normalized = backend.path().to_owned();
+        let command_policy = if user_path && Path::new(&normalized).is_absolute() {
+            CommandExecutionPolicy::for_source(ConfigLayerSource::User)
+        } else {
+            credential_command_policy(Some(&normalized))
+        };
         Self {
             kind: AuthStorageKind::Json(JsonAuthStorage::new(
                 AuthStorageBackend::File(backend),
                 Some(normalized),
+                command_policy,
             )),
         }
     }
@@ -1512,7 +1459,11 @@ impl AuthStorage {
     /// 传入后端决定（内存后端是进程内串行门，文件后端仍是跨进程文件锁）。
     pub fn from_storage(storage: AuthStorageBackend) -> Self {
         Self {
-            kind: AuthStorageKind::Json(JsonAuthStorage::new(storage, None)),
+            kind: AuthStorageKind::Json(JsonAuthStorage::new(
+                storage,
+                None,
+                CommandExecutionPolicy::default(),
+            )),
         }
     }
 
@@ -1618,7 +1569,11 @@ impl JsonAuthStorage {
     ///
     /// 该函数不是 async：需要重载时会就在当前线程上做阻塞的文件 IO 与文件锁，且 `reload`
     /// 的文件后端会在文件缺失时创建目录与 `auth.json`。
-    fn new(storage: AuthStorageBackend, auth_path: Option<String>) -> Self {
+    fn new(
+        storage: AuthStorageBackend,
+        auth_path: Option<String>,
+        command_policy: CommandExecutionPolicy,
+    ) -> Self {
         let read_state = match &auth_path {
             Some(path) => shared_read_state(path),
             None => Arc::new(Mutex::new(AuthReadState::default())),
@@ -1627,6 +1582,7 @@ impl JsonAuthStorage {
             inner: Arc::new(AuthStorageInner {
                 storage,
                 auth_path,
+                command_policy,
                 read_state,
             }),
         };
@@ -1875,7 +1831,13 @@ impl JsonAuthStorage {
         options: &AuthOperationOptions,
     ) -> Result<Option<Credential>, AuthError> {
         let data = self.read_latest_data(options).await?;
-        data.read_credential(provider, options.signal.as_ref())
+        data.read_credential_with_commands(
+            provider,
+            options.signal.as_ref(),
+            true,
+            self.inner.command_policy,
+        )
+        .await
     }
 
     /// `modify(provider, fn, options)`：唯一写路径；`f` 返回 `None` 时不写盘。

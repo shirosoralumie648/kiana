@@ -136,7 +136,7 @@ fn supports_a_hole_between_high_and_max() {
     );
     assert_eq!(
         clamp_thinking_level(&model, ModelThinkingLevel::Xhigh),
-        ModelThinkingLevel::Max
+        ModelThinkingLevel::High
     );
 }
 

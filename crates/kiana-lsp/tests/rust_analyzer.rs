@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use kiana_lsp::{
-    LspConfig, LspError, LspOperation, LspResponse, LspServerConfig, LspServerManager,
-};
+use kiana_lsp::{LspConfig, LspError, LspOperation, LspResponse, LspServerManager};
 use serde_json::json;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -31,18 +29,17 @@ async fn rust_analyzer_go_to_definition() {
             )
             .unwrap();
 
-            let mut config = LspServerConfig::new("rust-analyzer");
-            config.file_extensions.push("rs".to_owned());
-            config.env.insert(
-                "CARGO_TARGET_DIR".to_owned(),
-                root.join("target").to_string_lossy().into_owned(),
-            );
-            let manager = LspServerManager::new(
-                LspConfig {
-                    servers: [("rust-analyzer".to_owned(), config)].into_iter().collect(),
-                },
-                root,
-            );
+            let mut config = LspConfig::discover(root).await;
+            config
+                .servers
+                .get_mut("rust-analyzer")
+                .expect("rust-analyzer should be discoverable on PATH")
+                .env
+                .insert(
+                    "CARGO_TARGET_DIR".to_owned(),
+                    root.join("target").to_string_lossy().into_owned(),
+                );
+            let manager = LspServerManager::new(config, root);
             let cancellation = CancellationToken::new();
             let client = manager
                 .client_for_file(&source, &cancellation)
@@ -91,13 +88,8 @@ async fn rust_analyzer_go_to_definition() {
             assert_eq!(location.range.start.line, 0);
             assert_eq!(location.range.start.character, 3);
 
-            // Some rust-analyzer versions wait for stdin EOF during exit.
-            // The manager's timeout path still reaps the process.
-            match shutdown {
-                Ok(()) => assert!(status.success(), "{status}"),
-                Err(LspError::Timeout { method, .. }) if method == "shutdown" => {}
-                Err(error) => panic!("could not shut down rust-analyzer: {error}"),
-            }
+            shutdown.expect("rust-analyzer should exit after receiving stdin EOF");
+            assert!(status.success(), "{status}");
         })
         .await;
 }

@@ -50,18 +50,21 @@
 // 这些符号由本 crate 的 `declarations` 与 `runtime::{execution,host,inline,remote}` 提供，
 // 主入口的公开面因此逐字等于 spec §2.2.15 的清单。
 pub use crate::declarations::{
-    DEFAULT_INPUT_SCHEMA_MAX_CHARS, RenderDeclarationsOptions, render_declarations,
-    render_tool_output_type, render_tool_sample, render_tool_signature, schema_to_type,
+    BUILTIN_GLOBALS_DECLARATIONS, DEFAULT_INPUT_SCHEMA_MAX_CHARS, RenderDeclarationsOptions,
+    render_declarations, render_declarations_with_builtins, render_tool_output_type,
+    render_tool_sample, render_tool_signature, schema_to_type,
 };
-pub use crate::runtime::execution::CodemodeSandboxBase;
+pub use crate::runtime::execution::{
+    CodemodeEvent, CodemodeEventHandler, CodemodeSandboxBase, CodemodeToolCallLimits,
+};
 pub use crate::runtime::host::CodemodeSandbox;
 pub use crate::runtime::inline::{
     DEFAULT_INTERRUPT_BUDGET, InlineCodemodeSandbox, InlineCodemodeSandboxOptions,
 };
 pub use crate::runtime::remote::{
-    CodemodeRemote, CodemodeRemoteExchange, CodemodeRemoteMessage, CodemodeRemoteReply,
-    CodemodeRemoteRequest, CodemodeServeOptions, RemoteCodemodeSandbox,
-    RemoteCodemodeSandboxOptions, serve_codemode_remote,
+    CodemodeRemote, CodemodeRemoteExchange, CodemodeRemoteLifecycle, CodemodeRemoteMessage,
+    CodemodeRemoteReply, CodemodeRemoteRequest, CodemodeServeOptions, RemoteCodemodeSandbox,
+    RemoteCodemodeSandboxOptions, serve_codemode_remote, serve_codemode_remote_with_lifecycle,
 };
 // --- identifier.ts ---
 pub use crate::identifier::to_codemode_identifier;
@@ -71,8 +74,8 @@ pub use crate::runtime::prelude_source::{
 };
 // --- source.ts ---
 pub use crate::source::{
-    CODEMODE_OPTIONS_PREFIX, CODEMODE_SOURCE_GRAMMAR, CodemodeSourceError, CodemodeSourceOptions,
-    ParsedCodemodeSource, parse_codemode_source,
+    CODEMODE_OPTIONS_PREFIX, CODEMODE_SOURCE_GRAMMAR, CodemodeSourceError, CodemodeSourceIntent,
+    CodemodeSourceOptions, ParsedCodemodeSource, inspect_codemode_source, parse_codemode_source,
 };
 // --- types.ts（§2.2.15 的 21 个类型） ---
 pub use crate::types::{
@@ -80,7 +83,9 @@ pub use crate::types::{
     CodemodeError, CodemodeErrorKind, CodemodeExecuteOptions, CodemodeHostCall, CodemodeJsonSchema,
     CodemodeOutcome, CodemodeOutputItem, CodemodeResult, CodemodeRun, CodemodeRunOptions,
     CodemodeSandboxBaseOptions, CodemodeSandboxOptions, CodemodeStoreWrites, CodemodeTool,
-    CodemodeToolContext,
+    CodemodeToolContext, CodemodeWorkerHooks,
 };
 // --- wasm.ts ---
-pub use crate::wasm::{CodemodeWasmModule, load_quickjs_wasm};
+pub use crate::wasm::{
+    CodemodeWasmLoadProgress, CodemodeWasmModule, load_quickjs_wasm, warm_quickjs_wasm,
+};

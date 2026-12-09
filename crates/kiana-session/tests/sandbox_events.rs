@@ -4,7 +4,7 @@ mod session_support;
 use std::path::Path;
 
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_sandbox::{SandboxDegradation, SandboxType};
 use kiana_session::agent_session::AgentSessionEvent;
 use kiana_session::agent_session::sandbox_config::{

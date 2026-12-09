@@ -33,26 +33,26 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use kiana_ai::auth::types::{ApiKeyAuth, AuthCheck, AuthType, OAuthAuth};
-use kiana_theme::ThemeColor;
 use kiana_tui::components::input::Input;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::truncated_text::TruncatedText;
 use kiana_tui::fuzzy::fuzzy_filter;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Container, Focusable, TuiMouseEvent, TuiMouseEventResult};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
 
 /// 按全局主题着色（TS `theme.fg(token, str)`）。与 `login_dialog.rs` 的同名函数一致：
 /// 主题未初始化时 panic，因为 TS 渲染路径同样会在此时抛错。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 /// TS `theme.bold(text)`。
 fn bold(text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }

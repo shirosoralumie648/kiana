@@ -7,7 +7,12 @@ license.workspace = true
 publish = false
 description = "对应 ca-interactive-mode + ca-interactive-components：交互主控与 48 个组件。"
 
+[features]
+default = []
+easter-egg = []
+
 [dependencies]
+errno = "0.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
@@ -31,18 +36,14 @@ kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
 kiana-config = { workspace = true }
-kiana-theme = { workspace = true }
 kiana-tui = { workspace = true }
-kiana-ui-kit = { workspace = true }
-kiana-tools = { workspace = true }
+kiana-tools = { workspace = true, features = ["tui"] }
 kiana-session-core = { workspace = true }
-kiana-permissions = { workspace = true }
-kiana-ext-api = { workspace = true }
-kiana-extensions = { workspace = true }
-kiana-resources = { workspace = true }
-kiana-session = { workspace = true }
-kiana-export = { workspace = true }
-kiana-builtin-extensions = { workspace = true }
+kiana-policy = { workspace = true }
+kiana-ext-api = { workspace = true, features = ["tui"] }
+kiana-extensions = { workspace = true, features = ["tui"] }
+kiana-resources = { workspace = true, features = ["tui"] }
+kiana-session = { workspace = true, features = ["tui"] }
 libm = { workspace = true }
 
 [dev-dependencies]

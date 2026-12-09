@@ -8,12 +8,12 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxModelDefinition, faux_assistant_message,
 };
 use kiana_ai::types::{StopReason, Usage, UsageCost};
-use kiana_compaction::compaction::CompactionResult;
 use kiana_ext_api::events::{
     CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
     SessionBeforeCompactResult, SessionEvent,
 };
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+use kiana_session_core::compaction::CompactionResult;
 
 fn usage_with_total(total: u64) -> Usage {
     Usage {

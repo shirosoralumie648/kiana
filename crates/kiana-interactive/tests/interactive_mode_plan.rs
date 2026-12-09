@@ -17,7 +17,7 @@ use kiana_ext_api::ui::{
     PermissionCardChoice, PermissionCardRequest, WidgetContent,
 };
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::AgentSession;
 use kiana_session::agent_session::{PlanStep, PlanStepStatus, SessionPlanState};
 use kiana_session_core::session_manager::SessionEntry;
@@ -31,7 +31,7 @@ const ESC: &str = "\x1b";
 
 fn initialize() -> MutexGuard<'static, ()> {
     let guard = common::lock(&TEST_LOCK);
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     unsafe { std::env::set_var("KIANA_OFFLINE", "1") };
     guard
 }
@@ -542,13 +542,13 @@ async fn plan_edit_opens_editor_with_plan_path() {
         let mode = &mut fixture.mode;
         let session = mode.session();
         let path = fixture.temp.path().join("plan with spaces.md");
-        let capture = fixture.temp.path().join("capture.json");
+        let capture = fixture.temp.path().join("capture with spaces.json");
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-external-editor.mjs");
         let node = std::env::var("NODE").unwrap_or_else(|_| "node".into());
         mode.settings_manager()
             .set_external_editor_command(Some(format!(
-                "{node} {} {}",
+                r#""{node}" "{}" "{}""#,
                 script.display(),
                 capture.display()
             )));

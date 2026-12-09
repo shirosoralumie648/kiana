@@ -1,0 +1,201 @@
+---
+source: crates/kiana-policy/tests/hooks_event_matrix.rs
+expression: "stringify_pretty(&Value::Array(rows), 2)"
+---
+[
+  {
+    "name": "PreToolUse",
+    "matcher_field": "tool_name",
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": true,
+    "requires_tool_name": true,
+    "required_input_fields": [
+      "tool_name",
+      "tool_input"
+    ]
+  },
+  {
+    "name": "PostToolUse",
+    "matcher_field": "tool_name",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": true,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": true,
+    "required_input_fields": [
+      "tool_name",
+      "tool_input",
+      "tool_response"
+    ]
+  },
+  {
+    "name": "PostToolUseFailure",
+    "matcher_field": "tool_name",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": true,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": true,
+    "required_input_fields": [
+      "tool_name",
+      "error"
+    ]
+  },
+  {
+    "name": "PermissionDenied",
+    "matcher_field": "tool_name",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": true,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": true,
+    "required_input_fields": [
+      "tool_name",
+      "reason"
+    ]
+  },
+  {
+    "name": "UserPromptSubmit",
+    "matcher_field": null,
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "prompt"
+    ]
+  },
+  {
+    "name": "SessionStart",
+    "matcher_field": "source",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "source"
+    ]
+  },
+  {
+    "name": "SessionEnd",
+    "matcher_field": "reason",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "reason"
+    ]
+  },
+  {
+    "name": "Stop",
+    "matcher_field": null,
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "stop_hook_active",
+      "last_assistant_message"
+    ]
+  },
+  {
+    "name": "PreCompact",
+    "matcher_field": "trigger",
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "trigger"
+    ]
+  },
+  {
+    "name": "PostCompact",
+    "matcher_field": "trigger",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "trigger"
+    ]
+  },
+  {
+    "name": "ConfigChange",
+    "matcher_field": "source",
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "source",
+      "file_path"
+    ]
+  },
+  {
+    "name": "SubagentStart",
+    "matcher_field": "agent_type",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": true,
+    "accepts_additional_context": true,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "agent_id",
+      "agent_type"
+    ]
+  },
+  {
+    "name": "SubagentStop",
+    "matcher_field": "agent_type",
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "agent_id",
+      "agent_type",
+      "agent_transcript_path",
+      "stop_hook_active",
+      "last_assistant_message"
+    ]
+  },
+  {
+    "name": "PermissionRequest",
+    "matcher_field": "tool_name",
+    "blocks_on_exit_two": true,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": true,
+    "required_input_fields": [
+      "tool_name",
+      "tool_input",
+      "permission_suggestions"
+    ]
+  },
+  {
+    "name": "Notification",
+    "matcher_field": "notification_type",
+    "blocks_on_exit_two": false,
+    "feedback_on_exit_two": false,
+    "plain_stdout_is_context": false,
+    "accepts_additional_context": false,
+    "requires_tool_name": false,
+    "required_input_fields": [
+      "message",
+      "notification_type"
+    ]
+  }
+]

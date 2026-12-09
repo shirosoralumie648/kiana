@@ -1,0 +1,15 @@
+---
+source: crates/kiana-extensions/src/builtins/llama/ui.rs
+expression: "render_text(&view, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+ llama.cpp models                                                               
+ http://127.0.0.1:8080                                                          
+
+→ loaded-model                        loaded · 33k context
+  loading-model                       loading
+  sleeping-model                      sleeping
+  Download model…                     Hugging Face owner/repository[:quant]
+
+ enter load/unload/download • escape/ctrl+c close                               
+────────────────────────────────────────────────────────────────────────────────

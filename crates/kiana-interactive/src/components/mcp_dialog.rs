@@ -27,7 +27,7 @@
 //!
 //! - **配置**：[`load_mcp_config`]（`McpServerEntry` / `LoadedMcpConfig`）读取并合并全局与
 //!   项目 `mcp.json`。它只读文件，不解析连接、不访问网络。
-//! - **运行期状态**：[`McpServerStatus`]（`kiana-builtin-extensions` 的稳定诊断快照），
+//! - **运行期状态**：[`McpServerStatus`]（`kiana-extensions::builtins` 的稳定诊断快照），
 //!   字段与 `kiana mcp list --json` 的 `ServerReport` 对齐：`state`、`last_error`、
 //!   `tool_count`、`prompt_count`。宿主从活会话的 `McpServerConnection::status(enabled)`
 //!   取得后通过 [`McpServerRow::apply_status`] 回填。
@@ -39,7 +39,7 @@
 //!
 //! `mcp.json` 的字段是 `enabled`（缺省 `true`，`false` 表示保留条目但不连接），**不是**
 //! `disabled`。仓库里已有写盘 setter：[`update_mcp_server_config`] +
-//! `McpServerConfigPatch::enabled`（`kiana-builtin-extensions/src/mcp/config.rs`）。
+//! `McpServerConfigPatch::enabled`（`kiana-extensions/src/builtins/mcp/config.rs`）。
 //! [`write_mcp_server_enabled`] 只是把通道层的“目标文件选择”拼在它前面：
 //! `override_path ?? source`，与扩展的 `/mcp` 保存动作（`default_update_config`）一致。
 //! 扩展注册的条目（[`McpServerScope::Extension`]）没有可写文件，直接返回错误。
@@ -72,27 +72,20 @@
 //! - 主题未初始化时渲染退化为无颜色文本而不是 panic（面板不是启动路径的一环）。
 //! - 组件只处理键盘；鼠标事件不在 P0 范围（与 `/permissions` 面板一致）。
 //!
-//! # 与共享文件的集成
-//!
-//! 本文件由 Integrate 环节统一在 `components/mod.rs` 声明；在此之前，集成测试通过
-//! `#[path = "../src/components/mcp_dialog.rs"]` 把源文件直接编进测试 crate（与
-//! `tests/permissions_dialog.rs` 的引入方式相同）。文件内部不引用
-//! `crate::components::…` 的其它组件，因此测试不需要额外的命名空间垫片。
-
 use std::any::Any;
 use std::path::Path;
 
 use indexmap::IndexMap;
-use kiana_builtin_extensions::mcp::config::{
+use kiana_extensions::builtins::mcp::config::{
     LoadMcpConfigOptions, LoadedMcpConfig, McpExposure, McpServerConfig, McpServerConfigPatch,
     McpServerEntry, McpServerScope, UpdateMcpServerConfigOptions, load_mcp_config,
     update_mcp_server_config,
 };
-use kiana_builtin_extensions::mcp::runtime::{McpServerStatus, McpServerStatusState};
-use kiana_theme::{THEME, ThemeColor};
+use kiana_extensions::builtins::mcp::runtime::{McpServerStatus, McpServerStatusState};
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::keybindings::get_keybindings;
 use kiana_tui::text::{truncate_to_width_default, visible_width};
+use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::{Component, Focusable};
 use serde_json::Value;
 

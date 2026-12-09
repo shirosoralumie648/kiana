@@ -5,9 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Remote execution environment daemon for Kiana Durable"
+description = "Remote execution environment daemon for Kiana"
 
 [dependencies]
+kiana-json = { workspace = true }
 serde_json = { workspace = true }
 encoding_rs = { workspace = true }
 ignore = { workspace = true }
@@ -17,7 +18,7 @@ notify = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
 
 [[bin]]
 name = "kiana-env"

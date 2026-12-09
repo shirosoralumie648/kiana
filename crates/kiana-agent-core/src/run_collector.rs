@@ -645,7 +645,7 @@ impl AgentRunCollector {
     /// - `turn_start` 开 chat（模型/provider 在 `turn_end` 从消息补全）；
     /// - `turn_end` 收 chat；
     /// - `tool_execution_start/end` 收工具（按 `duration_ms`/结果文本区分
-    ///   blocked / skipped / timeout / aborted，见 [`tool_status_from_event`]）；
+    ///   blocked / skipped / timeout / aborted，见 `tool_status_from_event`）；
     /// - `agent_end` 标记 run 结束。
     pub fn observe_event(&self, event: &AgentEvent) {
         self.observe_event_with_usage(event, None);

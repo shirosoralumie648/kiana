@@ -245,7 +245,7 @@ fn only_treats_bodyless_400_errors_as_overflow_for_cerebras() {
         Some(131_072)
     ));
     assert!(!is_context_overflow(
-        &create_error_message(error_message, "opencode-go"),
+        &create_error_message(error_message, "openai"),
         Some(1_000_000)
     ));
 }

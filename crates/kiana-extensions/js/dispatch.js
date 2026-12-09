@@ -995,7 +995,7 @@
     return null;
   }
 
-  globalThis.__kiana_dispatch = {
+  const dispatch = {
     emit: emit,
     emitBoundary: emitBoundary,
     emitCacheWarmingDecision: emitCacheWarmingDecision,
@@ -1011,4 +1011,10 @@
     emitInput: emitInput,
     emitProjectTrust: emitProjectTrust,
   };
+  Object.defineProperty(globalThis, "__kiana_dispatch", {
+    value: Object.freeze(dispatch),
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
 })();

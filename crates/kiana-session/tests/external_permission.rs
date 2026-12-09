@@ -14,8 +14,8 @@ use kiana_config::auth::storage::AuthStorage;
 use kiana_config::models::composer::ProviderConfigInput;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
-use kiana_headless_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
-use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_policy::{PermissionMode, PermissionRule, RuleDecision};
+use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 use kiana_session::agent_session::{
     AgentSession, ExternalPermissionError, ExternalPermissionFuture, ExternalPermissionHandler,
 };

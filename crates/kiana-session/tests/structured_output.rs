@@ -344,10 +344,10 @@ fn transcript(session: &AgentSession) -> Vec<String> {
         .into_iter()
         .filter_map(|message| match message {
             AgentMessage::Standard(Message::User(user)) => {
-                Some(serde_json::to_string(&user.content).unwrap())
+                Some(kiana_json::stringify_native(&json!(user.content)))
             }
             AgentMessage::Standard(Message::Assistant(assistant)) => {
-                Some(serde_json::to_string(&assistant.content).unwrap())
+                Some(kiana_json::stringify_native(&json!(assistant.content)))
             }
             _ => None,
         })

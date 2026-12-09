@@ -43,23 +43,17 @@
 //!    `Arc`，返回闭包式 [`Harness`]；此时不读环境、不建目录。
 //! 2. `run()` 先做「失败也不需要清理」的检查：中止信号、模型选择、沙箱身份
 //!    （`KIANA_EVAL_SANDBOX_UID`/`_GID`）、`mkdtemp` 建临时根目录。
-//! 3. [`apply_isolated_environment`] 改写进程环境（`HOME`/`USERPROFILE`/
-//!    `KIANA_CODING_AGENT_DIR`），agent 的配置与会话因此落在临时目录。
+//! 3. 配置和会话目录显式传入 services。
 //! 4. 在临时 `root` 下建 `workspace`、`home/.kiana/agent`、`sessions`，读取宿主凭证，
 //!    构造 `ModelRuntime` 与 `AgentSession`，再按 step 依次 `prompt` / `reload`。
 //! 5. 收集 transcript、用量、system prompt 摘要，做文档变体校验与 `output` 回调。
 //! 6. 无论成功失败都走 `finally` 段：把会话 JSONL 快照写入 artifact、`dispose()` 会话、
-//!    递归删除临时根目录、恢复进程环境，并把 cleanup 错误与运行错误合并。
+//!    递归删除临时根目录，并把 cleanup 错误与运行错误合并。
 //! 7. `complete_harness_run` 归一化成 [`HarnessRun`]（events 为空即失败）并补根 run span；
 //!    失败时把 run 挂到 [`HarnessError`] 上（用 `error.run()` 取回）。
 //!
 //! # 重要约束（改动前先确认）
 //!
-//! - **进程环境是全局状态**：环境隔离、隐藏凭证、沙箱降权都直接改进程级状态，调用方必须
-//!   保证没有并发读者（测试里用互斥锁串行化）。环境变量由 `finally` 恢复；沙箱路径下被
-//!   删除的 `auth.json` 不会重建。
-//! - **顺序有依赖**：沙箱身份、文档变体等 `KIANA_EVAL_*` 变量必须在
-//!   [`apply_isolated_environment`] **之前**读取——它会把所有 `KIANA_EVAL_` 前缀的键删掉。
 //! - **沙箱降权是单向的**：设置沙箱身份后，`enter_tool_sandbox` 会对整个进程执行
 //!   `setgroups`/`setgid`/`setuid`，代码不再切回原身份。
 //! - **错误文案是冻结契约**：本模块自己构造的 [`HarnessError`] 消息逐字对齐 Node 原文；
@@ -70,7 +64,6 @@
 //!   新增失败路径时不要绕过它直接返回错误。
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -636,9 +629,9 @@ fn ensure_run_trace(
 ///
 /// 三种结局的处理不同：
 /// - 成功：归一化后补 trace；
-/// - 失败且错误上已有 partial run（诊断快照之后才失败）：只补 artifacts（原本为空时）与
-///   trace，保留原有的 events/usage；
+/// - 失败且已有 partial run：只补缺失的 artifacts 与 trace，保留已有的 events/usage；
 /// - 失败且没有 run（诊断快照之前失败）：合成只含输入 user message 的失败 run。
+///
 /// 归一化本身失败（events 为空）也走最后一条，并把带 run 的错误返回。
 fn complete_harness_run(
     name: &str,
@@ -918,67 +911,24 @@ pub fn resolve_model_selection_from(
     Ok(KianaCodingAgentModelSelection { provider, id })
 }
 
-/// 覆盖进程环境并返回恢复闭包。
-///
-/// TS: `harness.ts#applyIsolatedEnvironment(home, agentDir)`
-///
-/// 删除所有 `KIANA_EVAL_` 前缀的键（记住原值），再设置 `HOME`/`USERPROFILE`=`home`、
-/// `KIANA_CODING_AGENT_DIR`=`agentDir`（原值未被记录时先记录）。恢复闭包逐个还原
-/// （原值为 `undefined` 时删除）。
-///
-/// 进程环境是全局状态；调用方必须保证没有并发读者（测试里用互斥锁串行化）。
-///
-/// # 顺序约束
-///
-/// 必须在读取 `KIANA_EVAL_SANDBOX_UID`/`KIANA_EVAL_SANDBOX_GID`、`KIANA_EVAL_VARIANT` 等
-/// 变量**之后**调用：本函数会把所有 `KIANA_EVAL_` 前缀的键从进程环境删除。
-/// `run_kiana_coding_agent` 就是这样排序的（先解析模型选择与沙箱身份，再调用本函数）。
-///
-/// 返回的恢复闭包是 `FnOnce`：重复调用不会二次恢复；丢弃不调用则环境保持被改写状态。
-///
-/// 参数是 `&str`：`run_kiana_coding_agent` 先把临时路径 `to_string_lossy` 再传入，因此
-/// `TMPDIR` 指向非 UTF-8 路径时，写进环境变量的值会有损（文件系统操作用的是原始 `Path`）。
-pub fn apply_isolated_environment(home: &str, agent_dir: &str) -> impl FnOnce() {
-    let mut previous: Vec<(OsString, Option<OsString>)> = Vec::new();
-    let mut recorded: HashSet<String> = HashSet::new();
-    // 先快照所有键再删除：不要一边迭代 `vars_os()` 一边修改进程环境。
-    let keys: Vec<OsString> = std::env::vars_os().map(|(key, _)| key).collect();
-    for key in keys {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if !name.starts_with("KIANA_EVAL_") {
-            continue;
-        }
-        previous.push((key.clone(), std::env::var_os(&key)));
-        recorded.insert(name.to_string());
-        // SAFETY: 调用方保证没有并发进程环境读写（与 TS 修改 process.env 的前提一致）。
-        unsafe { std::env::remove_var(&key) };
-    }
-    let overrides = [
+/// Build shell environment overrides without changing the host process.
+pub fn isolated_environment(
+    home: &Path,
+    agent_dir: &Path,
+) -> indexmap::IndexMap<String, Option<String>> {
+    let mut overrides: indexmap::IndexMap<_, _> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with("KIANA_EVAL_"))
+        .map(|name| (name, None))
+        .collect();
+    for (name, path) in [
         ("HOME", home),
         ("USERPROFILE", home),
         ("KIANA_CODING_AGENT_DIR", agent_dir),
-    ];
-    for (name, value) in overrides {
-        // `recorded` 防止同一个键被记录两次；恢复闭包按记录顺序逐个还原（每个键只出现
-        // 一次，因此顺序不影响结果）。
-        if !recorded.contains(name) {
-            previous.push((OsString::from(name), std::env::var_os(name)));
-        }
-        // SAFETY: 同上；名称是合法的 UTF-8 环境变量名。
-        unsafe { std::env::set_var(name, value) };
+    ] {
+        overrides.insert(name.into(), Some(path.to_string_lossy().into_owned()));
     }
-    move || {
-        for (name, value) in previous {
-            match value {
-                // SAFETY: 恢复调用发生在同一线程的任务收尾阶段，调用方保证独占环境。
-                Some(value) => unsafe { std::env::set_var(&name, value) },
-                // SAFETY: 删除一个此前不存在或已记录的键。
-                None => unsafe { std::env::remove_var(&name) },
-            }
-        }
-    }
+    overrides
 }
 
 /// 沙箱身份。
@@ -1083,13 +1033,17 @@ fn parse_sandbox_id(name: &str) -> Result<Option<u32>, HarnessError> {
     let Some(value) = std::env::var(name).ok() else {
         return Ok(None);
     };
-    let id = parse_js_number(&value);
-    if !is_safe_integer(id) || id < 1.0 {
+    parse_sandbox_value(name, &value).map(Some)
+}
+
+fn parse_sandbox_value(name: &str, value: &str) -> Result<u32, HarnessError> {
+    let id = parse_js_number(value);
+    if !is_safe_integer(id) || !(1.0..f64::from(u32::MAX)).contains(&id) {
         return Err(HarnessError::new(format!(
             "{name} must be a positive integer."
         )));
     }
-    Ok(Some(id as u32))
+    Ok(id as u32)
 }
 
 /// `resolveSandboxIdentity()`。
@@ -1840,12 +1794,6 @@ pub fn exclude_kiana_documentation(default_prompt: &str) -> Result<String, Harne
 
 /// `chownTree(path, identity)`：`lstat`，递归真实目录（不跟随符号链接），最后 chown。
 ///
-/// 遍历用显式栈做深度优先，把访问过的路径按「父在前、子在后」收集进 `post_order`，再逆序
-/// （先子后父）逐个 chown。目录判断用 `symlink_metadata`（lstat）：符号链接不会被当成
-/// 目录展开，因此遍历不会进入临时 root 之外；但真正执行的是 `libc::chown`，它会跟随
-/// 链接（与 Node 的 `fs.chown` 一致，见下方 SAFETY 注释），所以 root 内若有指向外部的
-/// 符号链接，chown 会作用到链接目标。
-///
 /// 任何 `lstat`/`scandir`/`chown` 失败都以 Node 的 syscall 文案返回；调用方（降权流程）
 /// 在失败时中止，不会继续 `setuid`。
 #[cfg(unix)]
@@ -1877,9 +1825,8 @@ async fn chown_tree(root: &Path, identity: &SandboxIdentity) -> Result<(), Harne
         // 逆序处理（先子后父）。chown 只改属主/属组，遍历顺序不影响最终结果。
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| HarnessError::new("EINVAL: invalid argument, chown"))?;
-        // SAFETY: `c_path` 是合法的 NUL 结尾路径。Node 的 `fs.promises.chown` 走 `chown(2)`
-        // （跟随符号链接；`lchown` 才是 no-follow），这里按 TS 参考实现保持跟随。
-        let result = unsafe { libc::chown(c_path.as_ptr(), identity.uid, identity.gid) };
+        // SAFETY: the NUL-terminated path stays live during lchown.
+        let result = unsafe { libc::lchown(c_path.as_ptr(), identity.uid, identity.gid) };
         if result != 0 {
             return Err(node_fs_error(
                 &std::io::Error::last_os_error(),
@@ -1891,74 +1838,59 @@ async fn chown_tree(root: &Path, identity: &SandboxIdentity) -> Result<(), Harne
     Ok(())
 }
 
-/// `chmod(path, mode)`。
+/// Open every component relative to a pinned directory descriptor.
 #[cfg(unix)]
-async fn chmod(path: &Path, mode: u32) -> Result<(), HarnessError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .await
-        .map_err(|error| node_fs_error(&error, "chmod", Some(path)))
-}
-
-/// `protectTransformedModules()`：把 tmpdir 下每个目录的 `ssr` 缓存设为不可读。
-///
-/// 「transformed module」是 eval 运行时转换后的模块缓存（目录名 `ssr`）。目的是让降权后
-/// 的工具进程读不到 eval 自身的 transformed module，否则降权后的复查会报错（见
-/// `enter_tool_sandbox_unix`）。做法：在仍然持有 root 权限时，把 `os.tmpdir()` 下每个目录
-/// 的 `<dir>/ssr` 权限收紧：目录 0o755、其中的普通文件 0o600。文件属主是 root 时，降权
-/// 后即不可读；属主恰好是沙箱用户的文件不会被这一步挡住，由降权后的复查发现。
-/// 返回被收紧的文件路径，供降权后逐个尝试打开来验证。
-///
-/// 边界：只扫描 `os.tmpdir()` 的直接子目录，且只处理名为 `ssr` 的子目录；不存在的跳过。
-/// 它修改的是 tmpdir 下**所有**匹配目录（不只本次评测创建的），属于进程级副作用。
-#[cfg(unix)]
-async fn protect_transformed_modules() -> Result<Vec<PathBuf>, HarnessError> {
-    let tmpdir = node_tmpdir();
-    let mut protected_paths = Vec::new();
-    let mut directories = tokio::fs::read_dir(&tmpdir)
-        .await
-        .map_err(|error| node_fs_error(&error, "scandir", Some(&tmpdir)))?;
-    while let Some(directory) = directories
-        .next_entry()
-        .await
-        .map_err(|error| node_fs_error(&error, "scandir", Some(&tmpdir)))?
-    {
-        let cache_root = directory.path();
-        let is_directory = directory
-            .file_type()
-            .await
-            .map_err(|error| node_fs_error(&error, "lstat", Some(&cache_root)))?
-            .is_dir();
-        if !is_directory {
+fn protect_transformed_modules(tmpdir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    use rustix::fs::{Dir, Mode, OFlags, fchmod, open, openat};
+    use rustix::io::Errno;
+    use std::os::unix::ffi::OsStrExt;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dirs = flags | OFlags::DIRECTORY;
+    let root = open(tmpdir, dirs, Mode::empty())?;
+    let mut protected = Vec::new();
+    for entry in Dir::read_from(&root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let ssr_root = cache_root.join("ssr");
-        let mut files = match tokio::fs::read_dir(&ssr_root).await {
-            Ok(files) => files,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(node_fs_error(&error, "scandir", Some(&ssr_root))),
+        let cache = match openat(&root, name, dirs, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOTDIR | Errno::NOENT | Errno::LOOP) => continue,
+            Err(err) => return Err(err.into()),
         };
-        chmod(&cache_root, 0o755).await?;
-        chmod(&ssr_root, 0o755).await?;
-        while let Some(file) = files
-            .next_entry()
-            .await
-            .map_err(|error| node_fs_error(&error, "scandir", Some(&ssr_root)))?
-        {
-            let path = file.path();
-            let is_file = file
-                .file_type()
-                .await
-                .map_err(|error| node_fs_error(&error, "lstat", Some(&path)))?
-                .is_file();
-            if !is_file {
+        let ssr = match openat(&cache, "ssr", dirs, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOTDIR | Errno::NOENT | Errno::LOOP) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        fchmod(&cache, Mode::from_raw_mode(0o755))?;
+        fchmod(&ssr, Mode::from_raw_mode(0o755))?;
+        for file in Dir::read_from(&ssr)? {
+            let file = file?;
+            let name_in_cache = file.file_name();
+            if file.file_type() != rustix::fs::FileType::RegularFile {
                 continue;
             }
-            chmod(&path, 0o600).await?;
-            protected_paths.push(path);
+            let fd = match openat(&ssr, name_in_cache, flags, Mode::empty()) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(Errno::LOOP | Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let meta = fd.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.nlink() == 1 {
+                fchmod(&fd, Mode::from_raw_mode(0o600))?;
+                protected.push(
+                    tmpdir
+                        .join(std::ffi::OsStr::from_bytes(name.to_bytes()))
+                        .join("ssr")
+                        .join(std::ffi::OsStr::from_bytes(name_in_cache.to_bytes())),
+                );
+            }
         }
     }
-    Ok(protected_paths)
+    Ok(protected)
 }
 
 /// `enterToolSandbox(root, identity)`。
@@ -2011,7 +1943,9 @@ async fn enter_tool_sandbox_unix(
     }
 
     // 阶段 2：文件系统准备必须在 setuid 之前完成（chown 需要 root 权限）。
-    let protected_paths = protect_transformed_modules().await?;
+    let tmpdir = node_tmpdir();
+    let protected_paths = protect_transformed_modules(&tmpdir)
+        .map_err(|e| node_fs_error(&e, "chmod", Some(&tmpdir)))?;
     chown_tree(root, identity).await?;
     // 阶段 3：先清空附加组，再切 gid、最后切 uid；切换之后不再尝试改动组身份。
     // SAFETY: `setgroups(0, NULL)` 清空附加组；参数与 Linux/BSD 语义一致。
@@ -2040,32 +1974,43 @@ async fn enter_tool_sandbox_unix(
     // 内容说明隔离失败（PERMISSION_DENIED / NOT_FOUND 都算正常）。
     // SAFETY: `getuid`/`geteuid` 无参数、无副作用。
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-    if uid != identity.uid || euid != identity.uid {
+    // SAFETY: zero-sized getgroups queries the group count without writing.
+    let (gid, egid, groups) = unsafe {
+        (
+            libc::getgid(),
+            libc::getegid(),
+            libc::getgroups(0, std::ptr::null_mut()),
+        )
+    };
+    if uid != identity.uid
+        || euid != identity.uid
+        || gid != identity.gid
+        || egid != identity.gid
+        || groups != 0
+    {
         return Err(HarnessError::new(
             "Failed to enter the unprivileged eval tool sandbox.",
         ));
     }
     for path in protected_paths {
-        use tokio::io::AsyncReadExt as _;
-        let mut file = match tokio::fs::File::open(&path).await {
-            Ok(file) => file,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    || error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                continue;
-            }
-            Err(error) => return Err(node_fs_error(&error, "open", Some(&path))),
-        };
-        let mut contents = Vec::new();
-        match file.read_to_end(&mut contents).await {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
             Ok(_) => {
                 return Err(HarnessError::new(format!(
                     "The unprivileged eval process can read a transformed eval module: {}",
                     path.display()
                 )));
             }
-            Err(error) => return Err(node_fs_error(&error, "read", Some(&path))),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                ) => {}
+            Err(error) => return Err(node_fs_error(&error, "open", Some(&path))),
         }
     }
     Ok(())
@@ -2104,21 +2049,15 @@ fn is_environment_variable_name(target: &str) -> bool {
 
 /// JS 数字 → JSON 值。
 ///
-/// 走 [`crate::report::js_number::format_js_number`]（ECMA-262 `Number::toString`），再解析回
-/// `serde_json::Number`：整数写成 `0`/`1234`，而不是 `serde_json` 的 `0.0`/`1234.0`。
+/// 通过 [`crate::report::js_number::format_json_number`] 往返，整数按 JS 写作 `0`/`1234`。
 /// `NaN`/`±Infinity` 保持 `JSON.stringify` 的 `null`。
 ///
 /// `serde_json::Number` 不保留原始文本，因此反序列化后再序列化会走 ryu；承载这些数值的
 /// metadata 字段在 `report.rs` 里用自定义序列化器重新按 ECMAScript 格式写出
 /// （`serialize_optional_js_metadata`），所以 `5e-6` 仍写成 `0.000005`。
 fn js_number_value(value: f64) -> Value {
-    serde_json::from_str(&crate::report::js_number::format_js_number(value)).unwrap_or(Value::Null)
-}
-
-/// 隐藏的凭证环境变量（cleanup 时恢复）。
-struct HiddenCredentialEnvironment {
-    name: String,
-    value: OsString,
+    serde_json::from_str(&crate::report::js_number::format_json_number(value))
+        .unwrap_or(Value::Null)
 }
 
 /// 执行一次 Kiana coding agent 评测。
@@ -2138,11 +2077,6 @@ async fn run_kiana_coding_agent(
     output: Option<&NormalizedOutputFn>,
 ) -> Result<SimpleHarnessResult<JsonValue>, HarnessError> {
     // 阶段 1：失败也无需清理的准备工作——中止检查、模型选择、沙箱身份、临时根目录。
-    // 顺序不能随意调整：沙箱身份读 KIANA_EVAL_SANDBOX_*，apply_isolated_environment
-    // 会删除所有 KIANA_EVAL_ 前缀键，必须在它之前读取；host_agent_dir 也必须先取
-    // （apply 会把 KIANA_CODING_AGENT_DIR 改写成隔离目录，而 get_agent_dir 正是读它）。
-    // 模型选择读的 KIANA_PROVIDER/KIANA_MODEL 不受 apply 影响，保持在前只是为了
-    // 与 TS 的读取顺序一致。
     let started_at = Instant::now();
     let signal = context.signal().cloned();
     throw_if_aborted(signal.as_ref())?;
@@ -2238,10 +2172,7 @@ async fn run_kiana_coding_agent(
     let mut run_diagnostics: Option<SimpleHarnessResult<JsonValue>> = None;
     let mut run_error: Option<HarnessError> = None;
     let mut cleanup_errors: Vec<HarnessError> = Vec::new();
-    let mut hidden_credential_environment: Option<HiddenCredentialEnvironment> = None;
-    let isolated_home_string = isolated_home.to_string_lossy().into_owned();
     let agent_dir_string = agent_dir.to_string_lossy().into_owned();
-    let restore_environment = apply_isolated_environment(&isolated_home_string, &agent_dir_string);
     let mut session_file: Option<String> = None;
     let expected_inline_paths: HashSet<String> = extension_factories
         .iter()
@@ -2254,8 +2185,7 @@ async fn run_kiana_coding_agent(
     // 主流程包在 async 块里：块内的 `?` 只会让它求值为 Err，下面的 finally 段仍然执行；
     // 这是 Rust 里模拟 `try/finally` 的方式。
     let run = async {
-        // 阶段 4：凭证与模型运行时。宿主 auth.json 里的凭证被读进内存存储，后续即使磁盘
-        // 文件在沙箱路径下被删除，本次 run 仍能鉴权。
+        // 宿主凭证只读，运行时使用内存存储。
         let auth_path = Path::new(&host_agent_dir).join("auth.json");
         let auth_path_string = auth_path.to_string_lossy().into_owned();
         let credentials = InMemoryCredentialStore::new();
@@ -2271,13 +2201,14 @@ async fn run_kiana_coding_agent(
                 .map_err(|error| HarnessError::new(error.message))?;
         }
         let model_runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+            models_path: kiana_coding_agent::sdk_exports::ModelsPathOption::Disabled,
             credentials: Some(Arc::new(credentials) as Arc<dyn CredentialStore>),
             ..Default::default()
         })
         .await
         .map_err(|error| HarnessError::new(error.message))?;
         // 阶段 5：临时目录布局。workspace 是 agent 的 cwd；agent_dir 用 create_dir_all
-        // 预建（HOME 已指向 isolated_home，SDK 会在这里找配置）；fixture 按插入序写入。
+        // 预建（显式传给 SDK）；fixture 按插入序写入。
         tokio::fs::create_dir(&workspace)
             .await
             .map_err(|error| node_fs_error(&error, "mkdir", Some(&workspace)))?;
@@ -2317,39 +2248,25 @@ async fn run_kiana_coding_agent(
                 .await
                 .map_err(|error| HarnessError::new(error.message()))?;
         }
-        // 阶段 7：沙箱路径下抹掉磁盘与环境中的凭证，只保留内存副本。
-        // `host_agent_dir` 是在 apply_isolated_environment 之前取的，因此通常指向宿主机
-        // 的 agent 目录；这里删除的 auth.json 在 cleanup 阶段不会重建——在宿主机上启用
-        // 沙箱身份会删掉真实的 auth.json。
-        if sandbox_identity.is_some() {
-            match tokio::fs::remove_file(&auth_path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(node_fs_error(&error, "unlink", Some(auth_path.as_path())));
-                }
-            }
-            if let Some(source) = auth.source.as_deref()
-                && is_environment_variable_name(source)
-                && let Some(value) = std::env::var_os(source)
-                && !value.is_empty()
-            {
-                hidden_credential_environment = Some(HiddenCredentialEnvironment {
-                    name: source.to_string(),
-                    value: value.clone(),
-                });
-                // SAFETY: runKianaCodingAgent 独占进程环境（与 TS 删除 process.env 的前提一致）。
-                unsafe { std::env::remove_var(source) };
-            }
+        let mut overrides = isolated_environment(&isolated_home, &agent_dir);
+        if sandbox_identity.is_some()
+            && let Some(source) = auth
+                .source
+                .as_deref()
+                .filter(|s| is_environment_variable_name(s))
+        {
+            overrides.insert(source.to_owned(), None);
         }
 
         // 阶段 8：创建 services 与会话。services 以 workspace 为 cwd，并注入上面登记的
         // 扩展工厂；会话文件放在临时 root 的 sessions 目录，避免污染宿主。
         let workspace_string = workspace.to_string_lossy().into_owned();
-        let services = create_agent_session_services(CreateAgentSessionServicesOptions {
+        let mut services = create_agent_session_services(CreateAgentSessionServicesOptions {
             cwd: workspace_string.clone(),
+            agent_dir: Some(agent_dir_string.clone()),
             model_runtime: Some(model_runtime),
             resource_loader_options: Some(DefaultResourceLoaderOptions {
+                no_extensions: true,
                 extension_factories,
                 ..Default::default()
             }),
@@ -2358,6 +2275,8 @@ async fn run_kiana_coding_agent(
         .await
         .map_err(|error| HarnessError::new(error.message))?;
         throw_if_aborted(signal.as_ref())?;
+        let env = services.effective_env.take().unwrap_or_default();
+        services.effective_env = Some(Arc::new((*env).clone().with_child_overrides(overrides)));
         let sessions_dir = root.join("sessions").to_string_lossy().into_owned();
         let session_manager = SessionManager::create(&workspace_string, Some(&sessions_dir), None)
             .map_err(|error| HarnessError::new(error.to_string()))?;
@@ -2569,13 +2488,6 @@ async fn run_kiana_coding_agent(
     if let Err(error) = node_rm_recursive(root.clone()).await {
         cleanup_errors.push(error);
     }
-    // 4) 恢复进程环境与临时隐藏的凭证变量。注意 auth.json 文件本身不会恢复（见阶段 7）。
-    restore_environment();
-    if let Some(hidden) = hidden_credential_environment.take() {
-        // SAFETY: 恢复此前隐藏的凭证环境变量（独占环境的同一前提）。
-        unsafe { std::env::set_var(&hidden.name, &hidden.value) };
-    }
-
     // 5) 合并运行错误与 cleanup 错误（规则是当前稳定契约）：
     //    - 运行失败 + 清理失败 → AggregateError，第一个 cause 是运行错误；
     //    - 只有清理失败：1 条用原错误，多条用 AggregateError；
@@ -2799,7 +2711,6 @@ fn documentation_options(
 
 // 供从 TS 迁移过来的调用方使用：这些别名不是新 API，rustdoc 会直接展示目标项的文档，
 // 维护时只改目标函数即可，别名不必重复注释。
-pub use self::apply_isolated_environment as applyIsolatedEnvironment;
 pub use self::create_kiana_coding_agent_harness as createKianaCodingAgentHarness;
 pub use self::create_kiana_coding_agent_harness_with_output as createKianaCodingAgentHarnessWithOutput;
 pub use self::create_kiana_documentation_eval_harness as createKianaDocumentationEvalHarness;
@@ -2835,19 +2746,16 @@ mod tests {
     /// `JSON.stringify` 里 token 计数与费用必须是 JS 数字文本（`0` 而不是 `0.0`）。
     #[test]
     fn js_number_values_use_javascript_number_formatting() {
-        assert_eq!(serde_json::to_string(&js_number_value(0.0)).unwrap(), "0");
+        assert_eq!(crate::stringify(&js_number_value(0.0)).unwrap(), "0");
+        assert_eq!(crate::stringify(&js_number_value(1234.0)).unwrap(), "1234");
+        assert_eq!(crate::stringify(&js_number_value(2.0)).unwrap(), "2");
+        assert_eq!(crate::stringify(&js_number_value(0.5)).unwrap(), "0.5");
         assert_eq!(
-            serde_json::to_string(&js_number_value(1234.0)).unwrap(),
-            "1234"
-        );
-        assert_eq!(serde_json::to_string(&js_number_value(2.0)).unwrap(), "2");
-        assert_eq!(serde_json::to_string(&js_number_value(0.5)).unwrap(), "0.5");
-        assert_eq!(
-            serde_json::to_string(&js_number_value(f64::NAN)).unwrap(),
+            crate::stringify(&js_number_value(f64::NAN)).unwrap(),
             "null"
         );
         assert_eq!(
-            serde_json::to_string(&js_number_value(f64::INFINITY)).unwrap(),
+            crate::stringify(&js_number_value(f64::INFINITY)).unwrap(),
             "null"
         );
     }
@@ -2869,7 +2777,7 @@ mod tests {
             metadata: Some(metadata),
             ..Default::default()
         };
-        let text = serde_json::to_string(&usage).expect("serialize usage");
+        let text = crate::stringify(&usage).expect("serialize usage");
         assert!(text.contains("\"cacheReadTokens\":0,"), "{text}");
         assert!(text.contains("\"cacheWriteTokens\":2,"), "{text}");
         assert!(text.contains("\"estimatedCostUsd\":0}"), "{text}");
@@ -3137,12 +3045,12 @@ mod tests {
         let process = node_process_error(&std::io::Error::from_raw_os_error(1), "setuid");
         assert_eq!(process.message(), "EPERM, Operation not permitted");
         assert_eq!(
-            serde_json::to_string(process.own_properties.as_ref().unwrap()).unwrap(),
+            crate::stringify(process.own_properties.as_ref().unwrap()).unwrap(),
             r#"{"errno":1,"code":"EPERM","syscall":"setuid"}"#
         );
         let fs_error = node_fs_error(&std::io::Error::from_raw_os_error(2), "open", Some(path));
         assert_eq!(
-            serde_json::to_string(fs_error.own_properties.as_ref().unwrap()).unwrap(),
+            crate::stringify(fs_error.own_properties.as_ref().unwrap()).unwrap(),
             r#"{"errno":-2,"code":"ENOENT","syscall":"open","path":"/workspace/file"}"#
         );
     }
@@ -3194,7 +3102,7 @@ mod tests {
         let error = node_fs_error(&std::io::Error::from_raw_os_error(2), "open", Some(path));
         let normalized = normalize_simple_error(&error);
         assert_eq!(
-            serde_json::to_string(&normalized).unwrap(),
+            crate::stringify(&normalized).unwrap(),
             r#"{"errno":-2,"code":"ENOENT","syscall":"open","path":"/workspace/file"}"#
         );
         // 合成 trace 的根 span：没有字符串 message 的对象走 serializeError 回退。
@@ -3205,7 +3113,7 @@ mod tests {
 
         let plain = normalize_simple_error(&HarnessError::new("boom"));
         assert_eq!(
-            serde_json::to_string(&plain).unwrap(),
+            crate::stringify(&plain).unwrap(),
             r#"{"type":"Error","message":"boom"}"#
         );
         let aggregate = normalize_simple_error(&HarnessError::aggregate(
@@ -3213,7 +3121,7 @@ mod tests {
             "Agent cleanup failed.",
         ));
         assert_eq!(
-            serde_json::to_string(&aggregate).unwrap(),
+            crate::stringify(&aggregate).unwrap(),
             r#"{"type":"AggregateError","message":"Agent cleanup failed."}"#
         );
         let span_error = span_error_from_json(&plain);
@@ -3238,7 +3146,7 @@ mod tests {
             metadata: Some(metadata),
             ..Default::default()
         };
-        let text = serde_json::to_string(&usage).expect("serialize usage");
+        let text = crate::stringify(&usage).expect("serialize usage");
         assert!(text.contains(r#""estimatedCostUsd":0.000005"#), "{text}");
         assert!(text.contains(r#""cacheReadTokens":1e+21"#), "{text}");
     }
@@ -3269,5 +3177,56 @@ mod tests {
         node_rm_recursive(directory.path().join("missing"))
             .await
             .expect("missing path is ignored");
+    }
+}
+
+#[cfg(test)]
+mod sandbox_regressions {
+    use super::*;
+
+    #[test]
+    fn sandbox_identity_excludes_sentinel_and_out_of_range_values() {
+        for value in ["0", "-1", "4294967295", "4294967296"] {
+            assert!(parse_sandbox_value("uid", value).is_err());
+        }
+        assert_eq!(
+            parse_sandbox_value("uid", "4294967294").unwrap(),
+            u32::MAX - 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_do_not_redirect_chown_or_cache_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let target = external.path().join("private");
+        std::fs::write(&target, b"fixture").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let cache = root.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        symlink(external.path(), cache.join("ssr")).unwrap();
+        assert!(protect_transformed_modules(root.path()).unwrap().is_empty());
+        std::fs::remove_file(cache.join("ssr")).unwrap();
+        std::fs::create_dir(cache.join("ssr")).unwrap();
+        symlink(&target, cache.join("ssr/link")).unwrap();
+        assert!(protect_transformed_modules(root.path()).unwrap().is_empty());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        symlink(
+            external.path().join("missing"),
+            root.path().join("dangling"),
+        )
+        .unwrap();
+        let identity = SandboxIdentity {
+            // SAFETY: getuid takes no arguments and has no caller preconditions.
+            uid: unsafe { libc::getuid() },
+            // SAFETY: getgid takes no arguments and has no caller preconditions.
+            gid: unsafe { libc::getgid() },
+        };
+        chown_tree(root.path(), &identity).await.unwrap();
     }
 }

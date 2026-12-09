@@ -52,7 +52,7 @@ async fn sandbox_panel_registration_routes_bare_and_status_to_the_tui() {
     assert!(command.tui);
 
     let _theme = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     common::run_local(async {
         let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
         let mut mode = mode(host.runtime);
@@ -81,7 +81,7 @@ async fn sandbox_panel_registration_routes_bare_and_status_to_the_tui() {
 #[tokio::test(flavor = "current_thread")]
 async fn sandbox_panel_renders_mode_backend_and_reset_results() {
     let _theme = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     common::run_local(async {
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(json!({
@@ -124,7 +124,7 @@ async fn sandbox_panel_renders_mode_backend_and_reset_results() {
 #[tokio::test(flavor = "current_thread")]
 async fn sandbox_panel_renders_usage_warning_for_invalid_arguments() {
     let _theme = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     common::run_local(async {
         let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
         let mut mode = mode(host.runtime);

@@ -44,6 +44,7 @@ use kiana_ext_api::ui::{
     WorkingIndicatorOptions,
 };
 use kiana_extensions::loader::discovery::resolve_extension_entries;
+use kiana_extensions::loader::js_host::JsHostConfig;
 use kiana_extensions::loader::{
     load_extensions, runtime_pending_native_provider_registrations,
     runtime_pending_provider_registrations, runtime_pending_virtual_model_registrations,
@@ -54,7 +55,7 @@ use kiana_extensions::{EngineConfig, Generation};
 use kiana_session_core::session_manager::{
     ReadonlySessionManager, SessionEntry, SessionHeader, SessionProjection, SessionTreeNode,
 };
-use kiana_theme::theme::Theme;
+use kiana_tui::theme::theme::Theme;
 
 // ===========================================================================
 // 路径与清单
@@ -180,7 +181,8 @@ fn corpus_generation() -> Generation {
         watchdog: Duration::from_secs(5),
         ..EngineConfig::default()
     };
-    Generation::with_config(config).expect("assemble corpus generation")
+    Generation::with_js_host_config(config, JsHostConfig::trusted_compatibility())
+        .expect("assemble corpus generation")
 }
 
 async fn load_entry(entry: &Path) -> kiana_ext_api::types::LoadExtensionsResult {

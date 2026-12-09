@@ -11,6 +11,7 @@ use crate::usage_totals::{
     UsageTotals, add_usage_to_totals, create_usage_totals, get_usage_cost_breakdown,
 };
 
+/// Usage and cost totals attributed to one model in a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCostEntry {
@@ -19,6 +20,7 @@ pub struct ModelCostEntry {
     pub tokens: f64,
 }
 
+/// Aggregated session costs and the contributing per-model entries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostSummary {
@@ -67,6 +69,7 @@ impl CostSummary {
         summary
     }
 
+    /// Serializes the cost summary using the shared JSON formatter.
     pub fn to_json_string(&self) -> String {
         kiana_json::js_object::stringify(
             &serde_json::to_value(self).expect("cost summary contains only JSON values"),

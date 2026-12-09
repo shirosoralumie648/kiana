@@ -33,16 +33,22 @@
 //! Rust-only helper。
 
 // --- UI 上下文（TS: types.ts 的 UI 段）------------------------------------
+#[cfg(feature = "tui")]
+pub use crate::ui::{AutocompleteProviderFactory, EditorFactory};
 pub use crate::ui::{
-    AutocompleteProviderFactory, EditorFactory, ExtensionUIDialogOptions, ExtensionUiContext,
-    ExtensionWidgetOptions, PermissionCardChoice, PermissionCardRequest, PermissionScopeKind,
-    TerminalInputHandler, WidgetPlacement, WorkingIndicatorOptions,
+    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, PermissionCardChoice,
+    PermissionCardRequest, PermissionScopeKind, TerminalInputHandler, WidgetPlacement,
+    WorkingIndicatorOptions,
 };
 
 // --- 工具类型（TS: types.ts 的 Tool Types 段）----------------------------
 pub use crate::tool_types::{
     ToolAnnotations, ToolDefinition, ToolExposure, ToolLoadout, ToolLoadoutChanges, ToolNamespace,
-    ToolRenderContext, ToolRenderResultOptions, ToolRendererResolver, ToolRenderers, define_tool,
+    define_tool,
+};
+#[cfg(feature = "tui")]
+pub use crate::tool_types::{
+    ToolRenderContext, ToolRenderResultOptions, ToolRendererResolver, ToolRenderers,
 };
 
 // --- 启动 / 资源 / 会话 / agent / 工具事件与守卫 -------------------------
@@ -77,19 +83,22 @@ pub use crate::events::{
 
 // --- 上下文 / 渲染 / 命令 / API / provider / 加载产物 ---------------------
 pub use crate::types::{
-    AppendEntryHandler, CompactOptions, ContextUsage, EntryRenderOptions, EntryRenderer,
-    ExecuteToolOptions, Extension, ExtensionActions, ExtensionApi, ExtensionCommandContextActions,
-    ExtensionCommandContextApi, ExtensionContextActions, ExtensionContextApi, ExtensionError,
-    ExtensionFactory, ExtensionFlag, ExtensionMode, ExtensionRuntime, ExtensionRuntimeState,
-    ExtensionShortcut, ExtensionToolContextApi, ExtensionVirtualModel, GetActiveToolsHandler,
-    GetAllToolsHandler, GetCommandsHandler, GetSessionNameHandler, GetSettingsHandler,
-    GetThinkingLevelHandler, InlineExtension, LoadExtensionsResult, MarkdownTransformContext,
-    MarkdownTransformer, MessageRenderOptions, MessageRenderer, ProviderChatModelConfig,
-    ProviderClassifierModelConfig, ProviderConfig, ProviderImageModelConfig, ProviderModelConfig,
-    RefreshToolsHandler, RegisteredCommand, RegisteredTool, ReplacedSessionContextApi,
-    ResolvedCommand, SendMessageHandler, SendUserMessageHandler, SetActiveToolsHandler,
-    SetLabelHandler, SetModelHandler, SetSessionNameHandler, SetThinkingLevelHandler, ToolInfo,
+    AppendEntryHandler, CompactOptions, ContextUsage, ExecuteToolOptions, Extension,
+    ExtensionActions, ExtensionApi, ExtensionCommandContextActions, ExtensionCommandContextApi,
+    ExtensionContextActions, ExtensionContextApi, ExtensionError, ExtensionFactory, ExtensionFlag,
+    ExtensionMode, ExtensionRuntime, ExtensionRuntimeState, ExtensionShortcut,
+    ExtensionToolContextApi, ExtensionVirtualModel, GetActiveToolsHandler, GetAllToolsHandler,
+    GetCommandsHandler, GetSessionNameHandler, GetSettingsHandler, GetThinkingLevelHandler,
+    InlineExtension, LoadExtensionsResult, MarkdownTransformContext, MarkdownTransformer,
+    ProviderChatModelConfig, ProviderClassifierModelConfig, ProviderConfig,
+    ProviderImageModelConfig, ProviderModelConfig, RefreshToolsHandler, RegisteredCommand,
+    RegisteredTool, ReplacedSessionContextApi, ResolvedCommand, SendMessageHandler,
+    SendUserMessageHandler, SetActiveToolsHandler, SetLabelHandler, SetModelHandler,
+    SetSessionNameHandler, SetThinkingLevelHandler, ToolInfo,
 };
+
+#[cfg(feature = "tui")]
+pub use crate::types::{EntryRenderOptions, EntryRenderer, MessageRenderOptions, MessageRenderer};
 
 // --- 顶部再导出（TS: types.ts 的 4 组 + cache-warmer 一组，共 11 个名字）----
 

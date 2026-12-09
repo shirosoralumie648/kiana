@@ -1,10 +1,5 @@
 //! `PermissionsDialog` 与 `ApprovalModeIndicator` 的渲染/按键/回调测试。
 //!
-//! 组件文件通过 `#[path]` 直接编进测试 crate：`components/mod.rs` 由 Integrate agent
-//! 统一声明，本任务不修改共享文件，因此这里构造一个本地 `components` 命名空间来解析
-//! 组件内部的 `crate::components::approval_mode_indicator` 引用。Integrate 声明模块后，
-//! 该测试的引入方式可以原样保留（两边的模块路径同名同形）。
-//!
 //! 锁定行为：
 //! - 四个标签页、`+ Add rule…` 首行、规则来源列与空标签页提示；
 //! - Tab/Shift+Tab/←/→ 的循环顺序；
@@ -14,38 +9,27 @@
 //! - 模式切换（含作用域选择与 bypass 禁用）；
 //! - `ApprovalModeIndicator` 的空态、文本、颜色与加粗。
 
-#[path = "../src/components/approval_mode_indicator.rs"]
-pub mod approval_mode_indicator;
-#[path = "../src/components/permissions_dialog.rs"]
-pub mod permissions_dialog;
-
-/// 组件内部的 `crate::components::…` 引用在测试 crate 里的等价命名空间。
-mod components {
-    pub use super::approval_mode_indicator;
-    pub use super::permissions_dialog;
-}
-
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
-use components::approval_mode_indicator::{
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
+use kiana_interactive::components::approval_mode_indicator::{
     ApprovalModeIndicator, PermissionModeVisual, permission_mode_visual,
 };
-use components::permissions_dialog::{
+use kiana_interactive::components::permissions_dialog::{
     ModePersistenceScope, PanelNotice, PermissionRuleEntry, PermissionRuleScope,
     PermissionRuleScopeChoice, PermissionSettingsLayer, PermissionSnapshot,
     PermissionSnapshotInput, PermissionsCallbacks, PermissionsDialog, PermissionsDialogOptions,
     PermissionsView, RuleTab, WorkspaceWrite, collect_settings_layers, display_rule_text,
-    parse_settings_rule_value, parse_shorthand_rule_value,
+    parse_settings_rule_value,
 };
-use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
-use kiana_permissions::{
+use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRule, RuleDecision, parse_cli_rule,
 };
-use kiana_theme::ThemeColor;
 use kiana_tui::text::visible_width;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Focusable};
 use serde_json::json;
 
@@ -57,7 +41,7 @@ use serde_json::json;
 fn setup() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -1294,10 +1278,6 @@ fn permission_snapshot_dedupes_rule_diagnostics() {
         PermissionSettingsLayer::new(PermissionRuleScope::Project, Some(permissions)),
     ];
     let expected_rule = parse_settings_rule_value(&good, &cwd).expect("glob rule");
-    assert_eq!(
-        parse_shorthand_rule_value("Read(./src/**)", RuleDecision::Allow, &cwd).as_ref(),
-        Some(&expected_rule)
-    );
     let snapshot = PermissionSnapshot::build(PermissionSnapshotInput {
         cwd,
         mode: Some(PermissionMode::Default),
@@ -1484,7 +1464,7 @@ fn build_snapshot_keeps_rule_reason_out_of_identity() {
     let raw = json!({"tool": "edit", "decision": "allow", "reason": "because"});
     let rule = parse_settings_rule_value(&raw, &cwd).expect("rule");
     assert_eq!(
-        components::permissions_dialog::rule_reason(&rule),
+        kiana_interactive::components::permissions_dialog::rule_reason(&rule),
         Some("because")
     );
     let snapshot = PermissionSnapshot::build(PermissionSnapshotInput {
@@ -1563,15 +1543,15 @@ fn indicator_each_mode_has_text_and_color() {
             }
         );
         let expected_styled = if is_bold {
-            kiana_theme::THEME
+            kiana_tui::theme::THEME
                 .bold(
-                    &kiana_theme::THEME
+                    &kiana_tui::theme::THEME
                         .fg(color, text)
                         .expect("theme initialized"),
                 )
                 .expect("theme initialized")
         } else {
-            kiana_theme::THEME
+            kiana_tui::theme::THEME
                 .fg(color, text)
                 .expect("theme initialized")
         };

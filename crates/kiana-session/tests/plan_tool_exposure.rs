@@ -8,7 +8,7 @@ use common::{
 use kiana_ai::providers::faux::faux_tool_call;
 use kiana_ai::types::StopReason;
 use kiana_config::settings::tools::DEFAULT_TOOL_NAMES;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::{PlanStep, PlanStepStatus, PromptOptions};
 use kiana_session::panel_commands::{PlanCommand, parse_plan_command};
 use serde_json::json;

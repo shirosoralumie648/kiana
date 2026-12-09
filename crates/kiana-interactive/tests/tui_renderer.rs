@@ -194,7 +194,7 @@ fn restoring_the_editor_does_not_request_a_render() {
 /// `restore_editor_with_loader` 是它的 Rust 等价物。
 #[test]
 fn restoring_with_a_bug_report_loader_requests_a_render() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let screen = main_screen(TestTerminal::new());
     let requested = screen.base().render_requested_handle();
     let ui: Rc<RefCell<dyn Tui>> = Rc::new(RefCell::new(screen));

@@ -19,7 +19,7 @@
 //! 不会被误删。
 
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
+use kiana_ai::types::{JsonValue, Message, UserContent, UserMessage, UserRole};
 use kiana_session_core::session_manager::{
     NewSessionOptions, SessionEntry, SessionManager, SessionManagerError,
 };
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub const SUBAGENT_LINK_CUSTOM_TYPE: &str = "kiana.subagent.link";
 /// 父会话记录 spawn 的 `customType`。
 pub const SUBAGENT_SPAWNED_CUSTOM_TYPE: &str = "kiana.subagent.spawned";
+const SUBAGENT_WORKSPACE_CUSTOM_TYPE: &str = "kiana.subagent.workspace";
 
 /// 子会话与父会话的关联。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +265,38 @@ impl SubagentTranscript {
         }
         self.append_user_text(prompt)?;
         Ok(true)
+    }
+
+    pub(super) fn recorded_workspace(&self) -> String {
+        self.manager
+            .get_entries()
+            .into_iter()
+            .rev()
+            .find_map(|entry| {
+                let SessionEntry::Custom(custom) = entry else {
+                    return None;
+                };
+                (custom.custom_type == SUBAGENT_WORKSPACE_CUSTOM_TYPE)
+                    .then_some(custom.data)
+                    .flatten()
+                    .and_then(|data| data.as_str().map(str::to_owned))
+            })
+            .or_else(|| {
+                self.manager
+                    .get_header_json()
+                    .get("cwd")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record_workspace(&mut self, cwd: &str) -> Result<(), TranscriptError> {
+        self.manager.append_custom_entry(
+            SUBAGENT_WORKSPACE_CUSTOM_TYPE,
+            Some(JsonValue::String(cwd.to_owned())),
+        )?;
+        Ok(())
     }
 
     /// 读取底层会话管理器（只读用途）。

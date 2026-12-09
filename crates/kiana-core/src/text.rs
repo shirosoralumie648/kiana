@@ -14,7 +14,7 @@
 //!
 //! 从磁盘读取的文本（主题 JSON、配置文件、迁移数据、prompt/context 文件）可能以 BOM
 //! 开头；在交给 `serde_json` 或 JS 语义的解析器之前先调用 [`strip_bom`]，否则 BOM 会被
-//! 当作正文首字符导致解析失败。调用方分布在 `kiana-theme`、`kiana-resources`、
+//! 当作正文首字符导致解析失败。调用方分布在 `kiana-tui::theme`、`kiana-resources`、
 //! `kiana-config`、`kiana-coding-agent` 等 crate。
 //!
 //! 两个函数都会产生新分配的 `String` 数据（即使输入没有 BOM 也会复制一遍）：`split_bom`
@@ -23,6 +23,10 @@
 //!
 //! 只去掉**开头一个** BOM；文本中间的 U+FEFF 原样保留（`tests/text.rs` 断言）。
 //! 空串输入得到空 `bom` 与空 `text`；只有 BOM 的输入得到 `bom == "\u{FEFF}"`、`text == ""`。
+
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// `splitBom(content)` 的返回值：`bom` 是 `"﻿"` 或空串，`text` 是去掉 BOM 的正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,4 +59,12 @@ pub fn split_bom(content: &str) -> BomSplit {
 /// 等价于 `split_bom(content).text`，BOM 本身被丢弃；输入无 BOM 时原样复制返回。
 pub fn strip_bom(content: &str) -> String {
     split_bom(content).text
+}
+
+/// `PUNCTUATION_REGEX`（`/g` 版本派生用）。
+pub fn punctuation_regex() -> &'static Regex {
+    static REGEX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"[(){}\[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]"#).expect("PUNCTUATION_REGEX compiles")
+    });
+    &REGEX
 }

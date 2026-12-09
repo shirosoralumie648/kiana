@@ -2,12 +2,8 @@
 //!
 //! TS 源：`packages/codemode/src/runtime/prelude-source.ts`（522 行）。TS 里
 //! `PRELUDE_SOURCE` 是模板字面量，12 处 `${…}` 插值（5 个不同表达式）在求值时被替换；
-//! 解析后的文本是 **17233 个 UTF-16 码元、全 ASCII**，TAB 缩进、`\n` 换行、无 BOM/CR。
-//! Rust 侧把**解析后的同一文本**保存为 `js/prelude.js` 并 `include_str!`（见
-//! ARCHITECTURE.md §8 第 22 条与 spec 附录 A），因此本模块的常量必须与基准文本逐字一致。
-//!
-//! 校验值（`tests/prelude.rs` 断言）：UTF-16 长度 17233、FNV-1a = `8c6c9242`、
-//! SHA-256 = `57c8dc8c0e812117d82167fa751bc368f249d5aaee56d321066fc5280c785281`。
+//! Rust 侧把已插值的脚本保存为 `js/prelude.js` 并通过 `include_str!` 引入。
+//! 脚本使用 ASCII、TAB 缩进和 `\n` 换行，具体版本由下方的长度及哈希锁定。
 //!
 //! `PRELUDE_SOURCE` 不作为任何公开入口导出（`index.ts`/`portable.ts` 都不导出它），
 //! 但 Rust 侧 `pub`（crate 内与测试使用；spec §3.3 明说“可 `pub` 但不算公开 API”）。
@@ -16,7 +12,7 @@
 //!
 //! TS 的模板字面量在求值时替换 12 处插值（5 个不同表达式）。Rust 侧若手写等价字符串，转义、
 //! TAB 或换行的任何差异都会改变 VM 实际 `eval` 的文本，并让下面这组长度/哈希校验值失配。
-//! 因此这里嵌入**已插值**的文本，并用长度 + FNV-1a + SHA-256 三重锁定它与 TS 的等价性。
+//! 因此这里嵌入**已插值**的文本，并用长度、FNV-1a 和 SHA-256 三重锁定当前版本。
 //!
 //! # 修改禁忌
 //!
@@ -24,7 +20,7 @@
 //!   换行、无 BOM/CR（`tests/prelude.rs` 的 `prelude_is_ascii_with_tab_indentation_and_lf`
 //!   断言）。
 //! - 改文本必须同步更新 `PRELUDE_SOURCE_LEN`、`PRELUDE_HASH`、`PRELUDE_SOURCE_SHA256`，并
-//!   核对 4 个 `MAX_*` 字面量是否仍各出现两次；否则 `tests/prelude.rs` 失败。
+//!   核对 4 个 `MAX_*` 字面量的定义；否则 `tests/prelude.rs` 失败。
 //!
 //! # 常量与函数被谁使用
 //!
@@ -50,27 +46,27 @@ pub const MAX_OUTPUT_ITEMS: usize = 100_000;
 
 /// `PRELUDE_SOURCE`：在脚本运行前于 VM 内 `eval` 的 JavaScript。
 ///
-/// 求值结果是一个函数 `(bridge, toolsJson, globalsJson, storeJson) =>
-/// { settle, run, stalled }`（见 spec §2.2.7 的行为规格）。
+/// 求值结果是一个函数 `(bridge, toolsJson, globalsJson, storeJson, optionsJson) =>
+/// { settle, run, stalled, describeRejection }`。
 ///
 /// 文本来自 crate 根目录的 `js/prelude.js`（`include_str!`），不是 Rust 里手写的字符串；
 /// 修改前先读模块文档的「修改禁忌」——任何字节变化都会改变 VM 实际 `eval` 的文本，并让
 /// `PRELUDE_SOURCE_LEN`、`PRELUDE_HASH`、`PRELUDE_SOURCE_SHA256` 这组校验值失配。
 pub const PRELUDE_SOURCE: &str = include_str!("../../js/prelude.js");
 
-/// prelude 的 UTF-16 码元长度（`8c6c9242` 指纹与长度一起锁定等价性）。
+/// prelude 的 UTF-16 码元长度。
 ///
 /// prelude 全 ASCII，所以它同时等于 UTF-8 字节数；`tests/prelude.rs` 断言了这一等式。
-pub const PRELUDE_SOURCE_LEN: usize = 17_233;
+pub const PRELUDE_SOURCE_LEN: usize = 23_032;
 
 /// prelude 的 FNV-1a 哈希（8 位十六进制），进入确定性指纹。
-pub const PRELUDE_HASH: &str = "8c6c9242";
+pub const PRELUDE_HASH: &str = "699d9681";
 
 /// prelude 的 SHA-256（小写十六进制）。
 ///
 /// 运行时代码不读取；`tests/prelude.rs` 用它做比 FNV-1a 更强的逐字节锁定。
 pub const PRELUDE_SOURCE_SHA256: &str =
-    "57c8dc8c0e812117d82167fa751bc368f249d5aaee56d321066fc5280c785281";
+    "f19d3ce70ba7df9ceed254c68d10d3c4bb5bf15fb1d5a490fb679f11fe727dcc";
 
 /// `fnv1a(text)`：逐 **UTF-16 码元**（`charCodeAt`）的 FNV-1a，`Math.imul` 即 32 位回绕乘法，
 /// 结果是无符号 32 位的 8 位十六进制（`(hash >>> 0).toString(16).padStart(8, "0")`）。
@@ -124,13 +120,9 @@ mod tests {
     #[test]
     fn prelude_has_the_documented_boundaries() {
         assert!(PRELUDE_SOURCE.starts_with(
-            "(function (bridge, toolsJson, globalsJson, storeJson) {\n\t\"use strict\";\n\n\t// Freeze every object reachable"
+            "(function (bridge, toolsJson, globalsJson, storeJson, optionsJson) {\n\t\"use strict\";\n\n\t// Freeze every object reachable"
         ));
-        assert!(PRELUDE_SOURCE.ends_with("\t\t\treturn true;\n\t\t},\n\t};\n})"));
-        assert_eq!(
-            &PRELUDE_SOURCE[PRELUDE_SOURCE.len() - 10..],
-            "\t},\n\t};\n})"
-        );
+        assert!(PRELUDE_SOURCE.ends_with("\t\t\treturn true;\n\t\t},\n\t};\n})\n"));
         // 插值已替换为字面数字（模板里的 `${MAX_*}` 不再出现）。
         assert!(!PRELUDE_SOURCE.contains("${"));
         assert!(PRELUDE_SOURCE.contains("262144"));

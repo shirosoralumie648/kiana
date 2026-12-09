@@ -3,7 +3,9 @@
 //! Content stays out of telemetry by default. The legacy GenAI environment
 //! variable takes precedence over settings when present.
 
+use crate::env::parse_env_bool;
 use crate::index::{AttributeValue, SpanAttributes};
+use crate::privacy_pipelines::{REDACTED, is_sensitive_key, scrub_text};
 
 /// 内容捕获环境变量名。
 pub const CAPTURE_MESSAGE_CONTENT_ENV: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
@@ -21,6 +23,17 @@ impl Default for ContentCapture {
     fn default() -> Self {
         Self::disabled()
     }
+}
+
+pub(crate) fn is_content_key(key: &str) -> bool {
+    matches!(
+        key,
+        "gen_ai.input.messages"
+            | "gen_ai.output.messages"
+            | "gen_ai.tool.call.arguments"
+            | "gen_ai.tool.call.result"
+            | "kiana.file.content"
+    )
 }
 
 impl ContentCapture {
@@ -42,7 +55,7 @@ impl ContentCapture {
 
     pub fn from_settings(enabled: bool, max_chars: usize, legacy_env: Option<&str>) -> Self {
         Self {
-            enabled: legacy_env.map_or(enabled, |value| value.trim().eq_ignore_ascii_case("true")),
+            enabled: legacy_env.map_or(enabled, |value| parse_env_bool(value) == Some(true)),
             max_chars,
         }
     }
@@ -65,50 +78,69 @@ impl ContentCapture {
 
     /// Apply the capture policy to known message, tool, and file content attributes.
     pub fn filter_attributes(self, attributes: &mut SpanAttributes) {
+        self.filter_attributes_for_export(attributes, false);
+    }
+
+    pub(crate) fn max_chars(self) -> usize {
+        self.max_chars
+    }
+
+    pub(crate) fn filter_attributes_for_export(
+        self,
+        attributes: &mut SpanAttributes,
+        scrub_paths: bool,
+    ) {
         let mut truncated = false;
-        attributes.retain(|key, value| {
-            if !matches!(
-                key.as_str(),
-                "gen_ai.input.messages"
-                    | "gen_ai.output.messages"
-                    | "gen_ai.tool.call.arguments"
-                    | "gen_ai.tool.call.result"
-                    | "kiana.file.content"
-            ) {
-                return true;
+        for (mut key, mut value) in std::mem::take(attributes) {
+            let content = is_content_key(&key);
+            if is_sensitive_key(&key) || (content && !self.enabled) {
+                continue;
             }
-            if !self.enabled {
-                return false;
-            }
-            match value {
-                AttributeValue::String(content) => {
-                    if let Some((prefix, true)) = self.capture(content) {
-                        let end = prefix.len();
-                        content.truncate(end);
-                        truncated = true;
+            scrub_text(&mut key, scrub_paths);
+            match &mut value {
+                AttributeValue::String(text) => scrub_text(text, scrub_paths),
+                AttributeValue::StringArray(values) => {
+                    if let [key, value] = values.as_mut_slice()
+                        && is_sensitive_key(key)
+                    {
+                        *value = REDACTED.into();
+                    }
+                    for text in values {
+                        scrub_text(text, scrub_paths);
                     }
                 }
-                AttributeValue::StringArray(contents) => {
-                    let mut remaining = self.max_chars;
-                    contents.retain_mut(|content| {
-                        if remaining == 0 {
-                            truncated = true;
-                            return false;
-                        }
-                        if let Some((end, _)) = content.char_indices().nth(remaining) {
-                            content.truncate(end);
-                            truncated = true;
-                            remaining = 0;
-                        } else {
-                            remaining -= content.chars().count();
-                        }
-                        true
-                    });
-                }
-                _ => return false,
+                _ => {}
             }
-            true
-        });
+            if content {
+                match &mut value {
+                    AttributeValue::String(content) => {
+                        if let Some((prefix, true)) = self.capture(content) {
+                            content.truncate(prefix.len());
+                            truncated = true;
+                        }
+                    }
+                    AttributeValue::StringArray(contents) => {
+                        let mut remaining = self.max_chars;
+                        contents.retain_mut(|content| {
+                            if remaining == 0 {
+                                truncated = true;
+                                return false;
+                            }
+                            if let Some((end, _)) = content.char_indices().nth(remaining) {
+                                content.truncate(end);
+                                truncated = true;
+                                remaining = 0;
+                            } else {
+                                remaining -= content.chars().count();
+                            }
+                            true
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+            attributes.entry(key).or_insert(value);
+        }
         if truncated {
             attributes.insert("truncated".into(), AttributeValue::Boolean(true));
         }
@@ -125,14 +157,33 @@ impl ContentCapture {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enabled_capture_scrubs_token_values_and_secret_headers() {
+        let mut attrs = crate::index::SpanAttributes::new();
+        attrs.insert(
+            "authorization".into(),
+            crate::index::AttributeValue::String("credential".into()),
+        );
+        attrs.insert(
+            "gen_ai.input.messages".into(),
+            crate::index::AttributeValue::String("Bearer test-token".into()),
+        );
+        super::ContentCapture::enabled().filter_attributes(&mut attrs);
+        assert!(!attrs.contains_key("authorization"));
+        assert_eq!(
+            attrs["gen_ai.input.messages"],
+            crate::index::AttributeValue::String("Bearer [REDACTED]".into())
+        );
+    }
+
     use super::*;
 
     #[test]
-    fn only_true_enables_capture() {
-        assert!(ContentCapture::from_value(Some("true")).is_enabled());
-        assert!(ContentCapture::from_value(Some("TRUE")).is_enabled());
-        assert!(ContentCapture::from_value(Some(" true ")).is_enabled());
-        for value in [None, Some(""), Some("1"), Some("yes"), Some("false")] {
+    fn capture_respects_env_and_defaults_off() {
+        for value in ["1", "true", " TrUE ", "YeS", "on"] {
+            assert!(ContentCapture::from_value(Some(value)).is_enabled());
+        }
+        for value in [None, Some(""), Some("0"), Some("false"), Some("maybe")] {
             assert!(!ContentCapture::from_value(value).is_enabled(), "{value:?}");
         }
     }

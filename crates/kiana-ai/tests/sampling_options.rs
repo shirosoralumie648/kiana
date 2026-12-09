@@ -129,12 +129,12 @@ fn applies_sampling_params_for_the_effective_thinking_level_over_model_defaults(
         Some(json!({ "temperature": 1, "top_p": 0.95 })),
         json!({
             "reasoning": true,
-            "thinkingLevelMap": { "low": null, "medium": null },
-            "samplingParamsByThinkingLevel": { "high": { "temperature": 0.8, "top_k": 64 } }
+            "thinkingLevelMap": { "medium": null },
+            "samplingParamsByThinkingLevel": { "low": { "temperature": 0.8, "top_k": 64 } }
         }),
     );
     let mut options = options_with_sampling(None);
-    options.reasoning = Some(ThinkingLevel::Low);
+    options.reasoning = Some(ThinkingLevel::Medium);
     let base = build_base_options(&model, &make_context(), Some(&options), None);
     let params = base.sampling_params.expect("sampling params");
     assert_eq!(params["temperature"], json!(0.8));

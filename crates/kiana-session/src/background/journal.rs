@@ -2,21 +2,12 @@
 //!
 //! [`BackgroundTaskJournal`] 是 kiana-session 与持久化层之间的**窄接口**：它不是
 //! 队列，只负责保存任务记录、在终态转换时做一次 compare-and-set、持久化尝试次数，
-//! 以及记录通知是否已发出。生产接线应使用 `kiana-durable` 的 inbox/scheduler
-//! 实现这个 trait（见 `docs/history/porting/handoffs/phase-11b.md`），不另造一套队列。
+//! 以及记录通知是否已发出。生产实现使用 `kiana_core::storage` 的会话文档。
 //!
 //! 终态转换的原子性由 [`BackgroundTaskJournal::finish`] 负责：只有把 Running 改成
 //! terminal 的那一次调用返回 `Some(record)`；并发完成/取消的失败者得到 `None`，
 //! 因此 terminal 通知最多发布一次（按 `(task_id, terminal_seq)` 去重）。
 //!
-//! 参考设计：
-//! - `reference_project/ClaudeCode/src/tasks/LocalShellTask/LocalShellTask.tsx` 的
-//!   `notified` 原子 check-and-set（取消后抑制迟到通知）；
-//! - `reference_project/ClaudeCode/src/tasks/stopTask.ts` 的 “stop 先标记 notified，
-//!   后到的完成不再发通知”；
-//! - `reference_project/qwen-code/packages/cli/src/serve/prompt-terminal-ledger.ts`
-//!   的 terminal ledger 去重思路。
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -150,6 +141,9 @@ pub struct BackgroundTaskRecord {
     /// 任务进程 id（若已知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// 任务进程的启动指纹，用于区分复用的 PID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_token: Option<String>,
     /// 该 attempt 是否由 Work 账本驱动。
     ///
     /// Work 的权威终态在 `kiana.work_records`，后台记录只是这次 attempt 的输出/
@@ -341,7 +335,7 @@ pub enum BackgroundTaskError {
     InvalidOutcome(String),
 }
 
-/// 持久化 journal（由 kiana-durable 适配实现）。
+/// 持久化 journal。
 // `async_trait` 展开的 Future 方法自带 `#[must_use]`，clippy 看不到宏内属性。
 #[allow(clippy::double_must_use)]
 #[async_trait]
@@ -413,7 +407,7 @@ pub trait BackgroundTaskJournal: Send + Sync {
     }
 }
 
-/// terminal 通知出口（生产实现应写入 kiana-durable 的 inbox）。
+/// terminal 通知出口。
 // `async_trait` 展开的 Future 方法自带 `#[must_use]`，clippy 看不到宏内属性。
 #[allow(clippy::double_must_use)]
 #[async_trait]

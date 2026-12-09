@@ -55,7 +55,7 @@ fn create_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn read_png_dimensions(base64_data: &str) -> (u32, u32) {
-    let buffer = kiana_tui::terminal_image::base64_decode(base64_data);
+    let buffer = kiana_core::base64_decode(base64_data);
     (
         u32::from_be_bytes(buffer[16..20].try_into().expect("width")),
         u32::from_be_bytes(buffer[20..24].try_into().expect("height")),
@@ -128,10 +128,7 @@ fn returns_the_original_array_when_there_are_no_image_blocks() {
 fn returns_the_original_array_when_images_are_already_within_limits() {
     let content: Vec<ToolResultContent> = vec![
         text_block("screenshot"),
-        image_block(
-            &kiana_tui::terminal_image::base64_decode(TINY_PNG_BASE64),
-            "image/png",
-        ),
+        image_block(&kiana_core::base64_decode(TINY_PNG_BASE64), "image/png"),
     ];
 
     let result = normalize_tool_result_images(&content, None);

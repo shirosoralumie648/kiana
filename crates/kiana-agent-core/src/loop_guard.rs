@@ -1,9 +1,8 @@
 //! Agent loop 失控保护（loop guard）。
 //!
 //! 这一层只回答「当前这次观察是否像原地打转」，不负责改写 transcript：它输出
-//! [`LoopDetection`]，由 agent loop 在**下一次 `prepare_request` 之前**把提醒作为一条 system
-//! 消息追加到请求末尾；达到 `stop_at` 时 agent loop 返回
-//! [`crate::agent_loop::AgentLoopError::LoopDetected`]，而不是 panic。
+//! [`LoopDetection`]，由 agent loop 将提醒追加到下一次请求的临时用户消息中；
+//! 达到 `stop_at` 时，agent loop 完成本轮并正常返回，检测详情保存在 guard 快照中。
 //!
 //! # 检测器
 //!
@@ -12,7 +11,7 @@
 //! | [`LoopDetectorKind::ConsecutiveToolCalls`] | 连续相同的 `repeat_key` | 3 / 5 |
 //! | [`LoopDetectorKind::GlobalRepeatedToolCalls`] | 窗口内同一 key 的总次数 | 8 / 15 |
 //! | [`LoopDetectorKind::AlternatingToolCalls`] | A-B-A-B 交替周期 | 3 / 5 个周期 |
-//! | [`LoopDetectorKind::ReadFileLoop`] | 同一路径的连续读 | 4 / 8 |
+//! | [`LoopDetectorKind::ReadFileLoop`] | 同一路径的连续读且范围没有进展 | 4 / 8 |
 //! | [`LoopDetectorKind::ShellStagnation`] | 同一 shell 命令且输出逐字相同 | 2 / 4 |
 //! | [`LoopDetectorKind::ActionStagnation`] | 同一非 shell 调用且结果相同 | 4 / 6 |
 //! | [`LoopDetectorKind::InvalidArgumentRepeat`] | 参数校验失败且调用相同 | 2 / 3 |
@@ -34,7 +33,7 @@
 //! # 为什么提醒不在工具调用之间注入
 //!
 //! 正常的 transcript 形状是 `assistant(tool_calls)` → `toolResult`*。如果把提醒插在两者
-//! 之间，provider 会看到一条孤立的 assistant tool call 或 system 消息，部分 provider 会直接
+//! 之间，provider 会看到未配对的 assistant tool call，部分 provider 会直接
 //! 拒绝请求。因此 [`LoopGuard::take_reminder`] 只缓存提醒，agent loop 在下一次请求前才追加。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -45,6 +44,10 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
 use kiana_ai::types::{AssistantContentBlock, AssistantMessage};
+
+mod guidance;
+mod read_target;
+use read_target::ReadTarget;
 
 /// 检测器种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -204,6 +207,16 @@ pub struct LoopDetection {
     pub message: String,
 }
 
+impl LoopDetection {
+    pub(crate) fn stop_message(&self) -> String {
+        format!(
+            "The loop guard stopped this run because {}. The conversation history is preserved. {}",
+            self.message,
+            self.kind.recovery()
+        )
+    }
+}
+
 /// 观察结果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "action")]
@@ -238,14 +251,15 @@ impl LoopGuardOutcome {
 #[derive(Debug, Clone)]
 struct ToolCallRecord {
     key: String,
+    tool_name: String,
     /// 产生这条记录的 toolCall id（`observe_assistant` 路径有值）。
     tool_call_id: Option<String>,
-    read_target: Option<String>,
+    batch: u64,
+    read_target: Option<ReadTarget>,
     shell: bool,
     output_hash: Option<String>,
     is_error: bool,
     invalid_arguments: bool,
-    result_seen: bool,
 }
 
 /// 共享句柄：agent loop 与调用方共用一个 guard。
@@ -256,6 +270,7 @@ pub type LoopGuardHandle = Arc<std::sync::Mutex<LoopGuard>>;
 pub struct LoopGuard {
     config: LoopGuardConfig,
     history: VecDeque<ToolCallRecord>,
+    tool_batch: u64,
     /// 还没有收到 tool result 的调用（同一 key 可能在同一批里出现多次，按 FIFO 取）。
     pending_result: HashMap<String, Vec<usize>>,
     /// 已发过提醒的 `(kind, key)`，避免同一动作每轮都提醒。
@@ -266,13 +281,14 @@ pub struct LoopGuard {
     consecutive_thinking: u32,
     /// assistant 文本（用于 chanting / 长周期重复）。
     content_history: String,
+    /// 每个 Unicode 字符在 `content_history` 中的 UTF-8 起点。
+    content_char_offsets: Vec<usize>,
+    /// 下一个 64 字符滑窗的起点（字符索引）。
     content_processed: usize,
-    /// 已处理的 64 字符块的哈希 → 位置。
+    /// 已处理的 64 字符块的哈希 → 字符索引。
     content_chunks: HashMap<String, Vec<usize>>,
     /// 当前是否处在 Markdown 围栏代码块内（跨 `observe_content` 调用保持）。
     content_in_code_block: bool,
-    /// 最近一次 turn 的工具调用数。
-    turn_tool_calls: u32,
 }
 
 impl Default for LoopGuard {
@@ -287,6 +303,7 @@ impl LoopGuard {
         LoopGuard {
             config,
             history: VecDeque::new(),
+            tool_batch: 0,
             pending_result: HashMap::new(),
             warned: HashSet::new(),
             pending_reminder: None,
@@ -294,10 +311,10 @@ impl LoopGuard {
             last_thinking: None,
             consecutive_thinking: 0,
             content_history: String::new(),
+            content_char_offsets: Vec::new(),
             content_processed: 0,
             content_chunks: HashMap::new(),
             content_in_code_block: false,
-            turn_tool_calls: 0,
         }
     }
 
@@ -326,50 +343,27 @@ impl LoopGuard {
     ///
     /// 工具批次被取消（或 guard 跳过执行）时，`observe_assistant` 已经为每个调用登记了
     /// `pending_result`；不清理的话，后续同名同参调用的结果会被匹配到这条过期的历史记录
-    /// 上。同一批里可能有多个同名同参调用，必须按 `tool_call_id` 精确删除——按 FIFO 删除
-    /// 会把已执行调用的位置丢掉，导致结果归因到错误记录。记录保留在 `history` 中
-    /// （`result_seen` 仍为 false），只是不再等待结果。
+    /// 上。同一批里可能有多个同名同参调用，按 `tool_call_id` 精确删除待匹配位置。
     pub fn discard_pending_result(
         &mut self,
         tool_call_id: &str,
         tool_name: &str,
         arguments: &indexmap::IndexMap<String, JsonValue>,
     ) {
-        let key = repeat_key(tool_name, arguments);
-        let position = {
-            let Some(positions) = self.pending_result.get(&key) else {
-                return;
-            };
-            positions.iter().copied().find(|position| {
-                self.history
-                    .get(*position)
-                    .is_some_and(|record| record.tool_call_id.as_deref() == Some(tool_call_id))
-            })
-        };
-        let Some(position) = position else {
-            return;
-        };
-        if let Some(positions) = self.pending_result.get_mut(&key) {
-            positions.retain(|candidate| *candidate != position);
-            if positions.is_empty() {
-                self.pending_result.remove(&key);
-            }
-        }
+        self.take_pending_result(&repeat_key(tool_name, arguments), Some(tool_call_id));
     }
 
     /// 清空会话历史（保留配置与已停状态）。
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.tool_batch = 0;
         self.pending_result.clear();
         self.warned.clear();
         self.pending_reminder = None;
         self.last_thinking = None;
         self.consecutive_thinking = 0;
-        self.content_history.clear();
-        self.content_processed = 0;
-        self.content_chunks.clear();
+        self.reset_content_tracking();
         self.content_in_code_block = false;
-        self.turn_tool_calls = 0;
     }
 
     /// 观察一条 assistant 消息：工具调用、thinking 与文本。
@@ -391,7 +385,7 @@ impl LoopGuard {
             })
             .collect();
 
-        self.turn_tool_calls = tool_calls.len() as u32;
+        self.tool_batch += 1;
 
         for call in &tool_calls {
             let outcome_for_call =
@@ -402,58 +396,9 @@ impl LoopGuard {
             }
         }
 
-        // 同一批工具调用达到软/硬上限：按「本 turn 的工具调用数」处理。
-        //
-        // 阈值有两个来源：`soft_tool_calls_per_turn` + `hard_tool_call_multiplier`，
-        // 以及 `thresholds[TurnToolCallLimit]`。两者都可能被单独配置，取更严格（更小）
-        // 的那个，否则显式配置的 `stop_at` 会变成死字段。
-        let limit = self.config.threshold(LoopDetectorKind::TurnToolCallLimit);
-        // 0 表示“未配置”而不是“每条消息都停”：与 `DetectorThreshold::new` 一样抬到 1。
-        let soft = self
-            .config
-            .soft_tool_calls_per_turn
-            .max(1)
-            .min(limit.reminder_at.max(1));
-        let hard = self
-            .config
-            .soft_tool_calls_per_turn
-            .saturating_mul(self.config.hard_tool_call_multiplier.max(1))
-            .min(limit.stop_at)
-            .max(soft);
-        // "达到"阈值即触发（`>=`）：恰好等于 hard 也必须停下。
-        if self.turn_tool_calls >= hard {
-            let detection = self.detection(
-                LoopDetectorKind::TurnToolCallLimit,
-                self.turn_tool_calls,
-                DetectorThreshold {
-                    reminder_at: soft,
-                    stop_at: hard,
-                },
-                None,
-                None,
-                format!(
-                    "assistant turn issued {} tool calls (hard limit {hard}); break the batch into smaller steps",
-                    self.turn_tool_calls
-                ),
-            );
-            return self.stop_or_warn(detection);
-        }
-        if self.turn_tool_calls >= soft {
-            let detection = self.detection(
-                LoopDetectorKind::TurnToolCallLimit,
-                self.turn_tool_calls,
-                DetectorThreshold {
-                    reminder_at: soft,
-                    stop_at: hard,
-                },
-                None,
-                None,
-                format!(
-                    "assistant turn issued {} tool calls (soft limit {soft}); consider a smaller batch",
-                    self.turn_tool_calls
-                ),
-            );
-            outcome = outcome.merge(self.stop_or_warn(detection));
+        outcome = outcome.merge(self.observe_turn_tool_call_limit(tool_calls.len() as u32));
+        if outcome.is_stop() {
+            return outcome;
         }
 
         // 思考内容重复。没有 thinking 的 assistant 消息会打断“连续相同思考”，
@@ -481,6 +426,7 @@ impl LoopGuard {
         tool_name: &str,
         arguments: &indexmap::IndexMap<String, JsonValue>,
     ) -> LoopGuardOutcome {
+        self.tool_batch += 1;
         self.observe_tool_call_with_id(tool_name, arguments, None)
     }
 
@@ -500,13 +446,14 @@ impl LoopGuard {
         let key = repeat_key(tool_name, arguments);
         let record = ToolCallRecord {
             key: key.clone(),
+            tool_name: tool_name.to_owned(),
             tool_call_id: tool_call_id.map(str::to_string),
-            read_target: read_target(tool_name, arguments),
+            batch: self.tool_batch,
+            read_target: ReadTarget::from_call(tool_name, arguments),
             shell: is_shell_tool(tool_name),
             output_hash: None,
             is_error: false,
             invalid_arguments: false,
-            result_seen: false,
         };
         let index = self.history.len();
         self.history.push_back(record);
@@ -538,7 +485,7 @@ impl LoopGuard {
         if matches!(outcome, LoopGuardOutcome::Stop(_)) {
             return outcome;
         }
-        outcome = outcome.merge(self.observe_alternating(tool_name));
+        outcome = outcome.merge(self.observe_alternating());
         if matches!(outcome, LoopGuardOutcome::Stop(_)) {
             return outcome;
         }
@@ -554,6 +501,35 @@ impl LoopGuard {
         output_text: &str,
         is_error: bool,
     ) -> LoopGuardOutcome {
+        self.observe_result(None, tool_name, arguments, output_text, is_error)
+    }
+
+    /// 按调用 ID 匹配结果，用于同批包含相同工具与参数的调用。
+    pub fn observe_tool_result_for_call(
+        &mut self,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: &indexmap::IndexMap<String, JsonValue>,
+        output_text: &str,
+        is_error: bool,
+    ) -> LoopGuardOutcome {
+        self.observe_result(
+            Some(tool_call_id),
+            tool_name,
+            arguments,
+            output_text,
+            is_error,
+        )
+    }
+
+    fn observe_result(
+        &mut self,
+        tool_call_id: Option<&str>,
+        tool_name: &str,
+        arguments: &indexmap::IndexMap<String, JsonValue>,
+        output_text: &str,
+        is_error: bool,
+    ) -> LoopGuardOutcome {
         if !self.config.enabled {
             return LoopGuardOutcome::Continue;
         }
@@ -561,42 +537,32 @@ impl LoopGuard {
             return LoopGuardOutcome::Stop(detection.clone());
         }
         let key = repeat_key(tool_name, arguments);
-        let Some(position) = self
-            .pending_result
-            .get_mut(&key)
-            .and_then(|positions| positions.first().copied())
-        else {
+        let Some(position) = self.take_pending_result(&key, tool_call_id) else {
             return LoopGuardOutcome::Continue;
         };
-        if let Some(positions) = self.pending_result.get_mut(&key) {
-            positions.remove(0);
-            if positions.is_empty() {
-                self.pending_result.remove(&key);
-            }
-        }
         let Some(record) = self.history.get_mut(position) else {
             return LoopGuardOutcome::Continue;
         };
         record.output_hash = Some(hash_text(output_text));
         record.is_error = is_error;
         record.invalid_arguments = is_error && looks_like_invalid_arguments(output_text);
-        record.result_seen = true;
-        let shell = record.shell;
-        let invalid_arguments = record.invalid_arguments;
+        self.observe_result_streaks(position, &key, tool_name)
+    }
 
-        let mut outcome = LoopGuardOutcome::Continue;
-        if shell {
-            outcome = outcome.merge(self.observe_shell_stagnation(&key, tool_name));
-        } else {
-            outcome = outcome.merge(self.observe_action_stagnation(&key, tool_name));
+    fn take_pending_result(&mut self, key: &str, tool_call_id: Option<&str>) -> Option<usize> {
+        let positions = self.pending_result.get_mut(key)?;
+        let pending_index = match tool_call_id {
+            Some(id) => positions
+                .iter()
+                .position(|position| self.history[*position].tool_call_id.as_deref() == Some(id))?,
+            None if !positions.is_empty() => 0,
+            None => return None,
+        };
+        let position = positions.remove(pending_index);
+        if positions.is_empty() {
+            self.pending_result.remove(key);
         }
-        if invalid_arguments {
-            outcome = outcome.merge(self.observe_invalid_arguments(&key, tool_name));
-        }
-        if is_error {
-            outcome = outcome.merge(self.observe_execution_failure(&key, tool_name));
-        }
-        outcome
+        Some(position)
     }
 
     /// 供预算/会话层查询的摘要。
@@ -611,6 +577,58 @@ impl LoopGuard {
     // -----------------------------------------------------------------
     // 各检测器
     // -----------------------------------------------------------------
+
+    fn observe_turn_tool_call_limit(&mut self, tool_calls: u32) -> LoopGuardOutcome {
+        // 同一批工具调用达到软/硬上限：按「本 turn 的工具调用数」处理。
+        //
+        // 阈值有两个来源：`soft_tool_calls_per_turn` + `hard_tool_call_multiplier`，
+        // 以及 `thresholds[TurnToolCallLimit]`。两者都可能被单独配置，取更严格（更小）
+        // 的那个，否则显式配置的 `stop_at` 会变成死字段。
+        let limit = self.config.threshold(LoopDetectorKind::TurnToolCallLimit);
+        // 0 表示“未配置”而不是“每条消息都停”：与 `DetectorThreshold::new` 一样抬到 1。
+        let soft = self
+            .config
+            .soft_tool_calls_per_turn
+            .max(1)
+            .min(limit.reminder_at.max(1));
+        let hard = self
+            .config
+            .soft_tool_calls_per_turn
+            .max(1)
+            .saturating_mul(self.config.hard_tool_call_multiplier.max(1))
+            .min(limit.stop_at)
+            .max(soft);
+        // "达到"阈值即触发（`>=`）：恰好等于 hard 也必须停下。
+        if tool_calls >= hard {
+            let detection = self.detection(
+                LoopDetectorKind::TurnToolCallLimit,
+                tool_calls,
+                DetectorThreshold {
+                    reminder_at: soft,
+                    stop_at: hard,
+                },
+                None,
+                None,
+                format!("assistant turn issued {tool_calls} tool calls (hard limit {hard})"),
+            );
+            return self.stop_or_warn(detection);
+        }
+        if tool_calls >= soft {
+            let detection = self.detection(
+                LoopDetectorKind::TurnToolCallLimit,
+                tool_calls,
+                DetectorThreshold {
+                    reminder_at: soft,
+                    stop_at: hard,
+                },
+                None,
+                None,
+                format!("assistant turn issued {tool_calls} tool calls (soft limit {soft})"),
+            );
+            return self.stop_or_warn(detection);
+        }
+        LoopGuardOutcome::Continue
+    }
 
     fn observe_consecutive(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
         let count = self
@@ -661,30 +679,23 @@ impl LoopGuard {
         self.stop_or_warn(detection)
     }
 
-    fn observe_alternating(&mut self, tool_name: &str) -> LoopGuardOutcome {
-        let keys: Vec<&str> = self
+    fn observe_alternating(&mut self) -> LoopGuardOutcome {
+        let len = self.history.len();
+        if len < 4 {
+            return LoopGuardOutcome::Continue;
+        }
+        let last = &self.history[len - 1];
+        let previous = &self.history[len - 2];
+        if last.key == previous.key {
+            return LoopGuardOutcome::Continue;
+        }
+        let length = self
             .history
             .iter()
-            .map(|record| record.key.as_str())
-            .collect();
-        if keys.len() < 4 {
-            return LoopGuardOutcome::Continue;
-        }
-        let last = keys[keys.len() - 1];
-        let previous = keys[keys.len() - 2];
-        if last == previous {
-            return LoopGuardOutcome::Continue;
-        }
-        let mut length = 0usize;
-        let mut expected = last;
-        for index in (0..keys.len()).rev() {
-            if keys[index] == expected {
-                length += 1;
-                expected = if expected == last { previous } else { last };
-            } else {
-                break;
-            }
-        }
+            .rev()
+            .zip([&last.key, &previous.key].into_iter().cycle())
+            .take_while(|(record, key)| &record.key == *key)
+            .count();
         let cycles = (length / 2) as u32;
         let threshold = self
             .config
@@ -692,32 +703,44 @@ impl LoopGuard {
         if cycles < threshold.reminder_at {
             return LoopGuardOutcome::Continue;
         }
+        let message = if previous.tool_name == last.tool_name {
+            format!(
+                "tool `{}` alternated between two argument sets for {cycles} cycles",
+                last.tool_name
+            )
+        } else {
+            format!(
+                "tools `{}` and `{}` alternated for {cycles} cycles with the same arguments on each repeat",
+                previous.tool_name, last.tool_name
+            )
+        };
         let detection = self.detection(
             LoopDetectorKind::AlternatingToolCalls,
             cycles,
             threshold,
-            Some(last),
-            Some(tool_name),
-            format!(
-                "tools alternate between two identical calls for {cycles} cycles; change the approach"
-            ),
+            Some(&last.key),
+            Some(&last.tool_name),
+            message,
         );
         self.stop_or_warn(detection)
     }
 
     fn observe_read_file(&mut self, tool_name: &str) -> LoopGuardOutcome {
-        let Some(target) = self
-            .history
-            .back()
-            .and_then(|record| record.read_target.clone())
-        else {
-            return LoopGuardOutcome::Continue;
-        };
-        let count = self
+        let mut reads = self
             .history
             .iter()
             .rev()
-            .take_while(|record| record.read_target.as_deref() == Some(target.as_str()))
+            .map_while(|record| record.read_target.as_ref());
+        let Some(target) = reads.next() else {
+            return LoopGuardOutcome::Continue;
+        };
+        let mut current = target;
+        let count = 1 + reads
+            .take_while(|previous| {
+                let stalled = current.stalls_after(previous);
+                current = previous;
+                stalled
+            })
             .count() as u32;
         let threshold = self.config.threshold(LoopDetectorKind::ReadFileLoop);
         if count < threshold.reminder_at {
@@ -729,132 +752,98 @@ impl LoopGuard {
             threshold,
             None,
             Some(tool_name),
-            format!("file `{target}` read {count} times in a row without other progress"),
-        );
-        self.stop_or_warn(detection)
-    }
-
-    fn observe_shell_stagnation(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
-        let count = self
-            .history
-            .iter()
-            .rev()
-            .take_while(|record| record.shell && record.key == key && record.output_hash.is_some())
-            .count() as u32;
-        let threshold = self.config.threshold(LoopDetectorKind::ShellStagnation);
-        if count < threshold.reminder_at {
-            return LoopGuardOutcome::Continue;
-        }
-        // 连续段里输出必须逐字相同；只要有一次变化就视为有进展。
-        let outputs: Vec<&str> = self
-            .history
-            .iter()
-            .rev()
-            .take(count as usize)
-            .filter_map(|record| record.output_hash.as_deref())
-            .collect();
-        if outputs
-            .first()
-            .is_none_or(|first| outputs.iter().any(|candidate| *candidate != *first))
-        {
-            return LoopGuardOutcome::Continue;
-        }
-        let detection = self.detection(
-            LoopDetectorKind::ShellStagnation,
-            count,
-            threshold,
-            Some(key),
-            Some(tool_name),
             format!(
-                "shell command produced identical output {count} times in a row; polling without state change"
+                "file `{}` read {count} times in a row without advancing the range",
+                target.path
             ),
         );
         self.stop_or_warn(detection)
     }
 
-    fn observe_action_stagnation(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
-        let count = self
-            .history
-            .iter()
-            .rev()
-            .take_while(|record| !record.shell && record.key == key && record.output_hash.is_some())
-            .count() as u32;
-        let threshold = self.config.threshold(LoopDetectorKind::ActionStagnation);
-        if count < threshold.reminder_at {
-            return LoopGuardOutcome::Continue;
+    fn observe_result_streaks(
+        &mut self,
+        position: usize,
+        key: &str,
+        tool_name: &str,
+    ) -> LoopGuardOutcome {
+        use LoopDetectorKind::{
+            ActionStagnation, ExecutionFailureRepeat, InvalidArgumentRepeat, ShellStagnation,
+        };
+
+        let observed = &self.history[position];
+        let stagnation = if observed.shell {
+            ShellStagnation
+        } else {
+            ActionStagnation
+        };
+        let identical = self.count_result_streak(position, |record| {
+            record.output_hash == observed.output_hash
+        });
+        let invalid = self.count_result_streak(position, |record| record.invalid_arguments);
+        let failed = self.count_result_streak(position, |record| record.is_error);
+        let mut outcome = LoopGuardOutcome::Continue;
+
+        for (kind, count) in [
+            (stagnation, identical),
+            (InvalidArgumentRepeat, invalid),
+            (ExecutionFailureRepeat, failed),
+        ] {
+            let threshold = self.config.threshold(kind);
+            if count < threshold.reminder_at {
+                continue;
+            }
+            let message = match kind {
+                ShellStagnation => {
+                    format!("shell command produced identical output {count} times in a row")
+                }
+                ActionStagnation => format!(
+                    "tool `{tool_name}` produced the same result {count} times without changing state"
+                ),
+                InvalidArgumentRepeat => {
+                    format!("tool `{tool_name}` rejected its arguments {count} times in a row")
+                }
+                ExecutionFailureRepeat => format!(
+                    "tool `{tool_name}` failed {count} times in a row with the same arguments"
+                ),
+                _ => unreachable!("only tool-result detectors are evaluated"),
+            };
+            let detection =
+                self.detection(kind, count, threshold, Some(key), Some(tool_name), message);
+            outcome = outcome.merge(self.stop_or_warn(detection));
+            if outcome.is_stop() {
+                break;
+            }
         }
-        let outputs: Vec<&str> = self
-            .history
-            .iter()
-            .rev()
-            .take(count as usize)
-            .filter_map(|record| record.output_hash.as_deref())
-            .collect();
-        if outputs
-            .first()
-            .is_none_or(|first| outputs.iter().any(|candidate| *candidate != *first))
-        {
-            return LoopGuardOutcome::Continue;
-        }
-        let detection = self.detection(
-            LoopDetectorKind::ActionStagnation,
-            count,
-            threshold,
-            Some(key),
-            Some(tool_name),
-            format!(
-                "tool `{tool_name}` produced the same result {count} times without changing state"
-            ),
-        );
-        self.stop_or_warn(detection)
+        outcome
     }
 
-    fn observe_invalid_arguments(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
-        let count = self
-            .history
-            .iter()
-            .rev()
-            .take_while(|record| record.key == key && record.invalid_arguments)
-            .count() as u32;
-        let threshold = self
-            .config
-            .threshold(LoopDetectorKind::InvalidArgumentRepeat);
-        if count < threshold.reminder_at {
-            return LoopGuardOutcome::Continue;
+    fn count_result_streak(
+        &self,
+        position: usize,
+        matches_result: impl Fn(&ToolCallRecord) -> bool,
+    ) -> u32 {
+        let observed = &self.history[position];
+        let mut batch = observed.batch;
+        let mut matched_batch = false;
+        let mut count = 0;
+        for record in self.history.iter().take(position + 1).rev() {
+            // 同批其他调用不影响计数。没有同类调用或未执行工具的批次会打断连续记录。
+            if record.batch != batch {
+                if !matched_batch || record.batch + 1 != batch {
+                    break;
+                }
+                matched_batch = false;
+                batch = record.batch;
+            }
+            if record.key == observed.key {
+                if !matches_result(record) {
+                    break;
+                }
+                matched_batch = true;
+                count += 1;
+            }
         }
-        let detection = self.detection(
-            LoopDetectorKind::InvalidArgumentRepeat,
-            count,
-            threshold,
-            Some(key),
-            Some(tool_name),
-            format!("tool `{tool_name}` rejected its arguments {count} times in a row"),
-        );
-        self.stop_or_warn(detection)
-    }
-
-    fn observe_execution_failure(&mut self, key: &str, tool_name: &str) -> LoopGuardOutcome {
-        let count = self
-            .history
-            .iter()
-            .rev()
-            .take_while(|record| record.key == key && record.is_error)
-            .count() as u32;
-        let threshold = self
-            .config
-            .threshold(LoopDetectorKind::ExecutionFailureRepeat);
-        if count < threshold.reminder_at {
-            return LoopGuardOutcome::Continue;
-        }
-        let detection = self.detection(
-            LoopDetectorKind::ExecutionFailureRepeat,
-            count,
-            threshold,
-            Some(key),
-            Some(tool_name),
-            format!("tool `{tool_name}` failed {count} times in a row with the same arguments"),
-        );
-        self.stop_or_warn(detection)
+        count
     }
 
     fn observe_thinking(&mut self, text: &str) -> LoopGuardOutcome {
@@ -912,35 +901,36 @@ impl LoopGuard {
     }
 
     fn append_content(&mut self, text: &str) {
+        let start = self.content_history.len();
         self.content_history.push_str(text);
-        // 上限 8000 字符：足够覆盖两次长周期重复，又不会无限增长。
+        self.content_char_offsets
+            .extend(text.char_indices().map(|(offset, _)| start + offset));
+
         const MAX_HISTORY: usize = 8_000;
-        if self.content_history.len() > MAX_HISTORY {
-            let excess = self.content_history.len() - MAX_HISTORY;
-            // `String::drain` 需要 UTF-8 边界；从 excess 起向后找到最近的安全切点。
-            let mut split = excess;
-            while split < self.content_history.len()
-                && !self.content_history.is_char_boundary(split)
-            {
-                split += 1;
-            }
-            self.content_history.drain(..split);
-            self.content_processed = self.content_processed.saturating_sub(split);
-            for positions in self.content_chunks.values_mut() {
-                positions.retain(|position| *position >= split);
-                for position in positions.iter_mut() {
-                    *position -= split;
-                }
-            }
-            // 所有位置都落在被裁掉的前缀里之后，这个 hash 不会再命中；不清理会让
-            // 每个历史 64 字节块永久占一个 HashMap 条目。
-            self.content_chunks
-                .retain(|_, positions| !positions.is_empty());
+        let excess = self.content_char_offsets.len().saturating_sub(MAX_HISTORY);
+        if excess == 0 {
+            return;
         }
+
+        let removed_bytes = self.content_char_offsets[excess];
+        self.content_history.drain(..removed_bytes);
+        self.content_char_offsets.drain(..excess);
+        for offset in &mut self.content_char_offsets {
+            *offset -= removed_bytes;
+        }
+        self.content_processed = self.content_processed.saturating_sub(excess);
+        self.content_chunks.retain(|_, positions| {
+            positions.retain(|position| *position >= excess);
+            for position in positions.iter_mut() {
+                *position -= excess;
+            }
+            !positions.is_empty()
+        });
     }
 
     fn reset_content_tracking(&mut self) {
         self.content_history.clear();
+        self.content_char_offsets.clear();
         self.content_processed = 0;
         self.content_chunks.clear();
     }
@@ -948,65 +938,45 @@ impl LoopGuard {
     fn detect_content_chanting(&mut self) -> LoopGuardOutcome {
         const CHUNK: usize = 64;
         const MAX_DISTANCE: usize = CHUNK * 5;
+        let threshold = self.config.threshold(LoopDetectorKind::ContentChanting);
         let mut outcome = LoopGuardOutcome::Continue;
-        let history_len = self.content_history.len();
-        while self.content_processed + CHUNK <= history_len {
-            // 仅在 UTF-8 边界上切块，避免把多字节字符切开。这里从当前游标向后最多
-            // 走 3 个字节，不能每轮都从 0 扫描 `char_indices()`（那是 O(n²)）。
-            let mut start = self.content_processed;
-            while start < history_len && !self.content_history.is_char_boundary(start) {
-                start += 1;
-            }
-            if start + CHUNK > history_len {
-                break;
-            }
-            let mut end = start + CHUNK;
-            while end < history_len && !self.content_history.is_char_boundary(end) {
-                end += 1;
-            }
-            if end - start < CHUNK / 2 {
-                break;
-            }
-            let chunk = &self.content_history[start..end];
+        let char_count = self.content_char_offsets.len();
+        while self.content_processed + CHUNK <= char_count {
+            let start = self.content_processed;
+            self.content_processed += 1;
+            let start_byte = self.content_char_offsets[start];
+            let end_byte = self
+                .content_char_offsets
+                .get(start + CHUNK)
+                .copied()
+                .unwrap_or(self.content_history.len());
+            let chunk = &self.content_history[start_byte..end_byte];
             let hash = hash_text(chunk);
             let positions = self.content_chunks.entry(hash).or_default();
             positions.push(start);
-            let threshold = self.config.threshold(LoopDetectorKind::ContentChanting);
-            if positions.len() as u32 >= threshold.reminder_at {
-                let recent: Vec<usize> = positions
-                    .iter()
-                    .rev()
-                    .take(threshold.stop_at as usize)
-                    .copied()
-                    .collect();
-                let mut recent = recent;
-                recent.reverse();
-                let distance = recent
-                    .last()
-                    .copied()
-                    .unwrap_or(start)
-                    .saturating_sub(recent.first().copied().unwrap_or(start));
-                let average = if recent.len() > 1 {
-                    distance / (recent.len() - 1)
-                } else {
-                    distance
-                };
-                if average <= MAX_DISTANCE {
-                    let count = recent.len() as u32;
-                    let detection = self.detection(
-                        LoopDetectorKind::ContentChanting,
-                        count,
-                        threshold,
-                        None,
-                        None,
-                        format!(
-                            "assistant content repeats the same {CHUNK}-char chunk {count} times in a short window"
-                        ),
-                    );
-                    outcome = outcome.merge(self.stop_or_warn(detection));
-                }
+            if (positions.len() as u32) < threshold.reminder_at {
+                continue;
             }
-            self.content_processed = start + 1;
+            let recent = &positions[positions.len().saturating_sub(threshold.stop_at as usize)..];
+            let distance = recent.first().map_or(0, |first| start - first);
+            if distance / recent.len().saturating_sub(1).max(1) > MAX_DISTANCE {
+                continue;
+            }
+            let count = recent.len() as u32;
+            let detection = self.detection(
+                LoopDetectorKind::ContentChanting,
+                count,
+                threshold,
+                None,
+                None,
+                format!(
+                    "assistant content repeats the same {CHUNK}-char chunk {count} times in a short window"
+                ),
+            );
+            outcome = outcome.merge(self.stop_or_warn(detection));
+            if outcome.is_stop() {
+                break;
+            }
         }
         outcome
     }
@@ -1014,46 +984,49 @@ impl LoopGuard {
     fn detect_long_cycle(&mut self) -> LoopGuardOutcome {
         const LONG_CHUNK: usize = 160;
         const WINDOW: usize = 4_000;
-        if self.content_processed < LONG_CHUNK {
+        let char_count = self.content_char_offsets.len();
+        if char_count < LONG_CHUNK * 2 {
             return LoopGuardOutcome::Continue;
         }
-        let history_len = self.content_history.len();
-        if history_len < LONG_CHUNK * 2 {
-            return LoopGuardOutcome::Continue;
-        }
-        let mut start = history_len - LONG_CHUNK;
-        while start < history_len && !self.content_history.is_char_boundary(start) {
-            start += 1;
-        }
-        if start + LONG_CHUNK > history_len {
-            return LoopGuardOutcome::Continue;
-        }
-        let tail = &self.content_history[start..history_len];
+        let start = char_count - LONG_CHUNK;
+        let start_byte = self.content_char_offsets[start];
+        let tail = &self.content_history[start_byte..];
         // 向前搜索同一段长文本；只在窗口内找，避免把正常重复的模板算成循环。
-        let search_start = start.saturating_sub(WINDOW);
-        let mut window_start = search_start;
-        while window_start < start && !self.content_history.is_char_boundary(window_start) {
-            window_start += 1;
-        }
-        let search_window = &self.content_history[window_start..start];
+        let window_start = start.saturating_sub(WINDOW);
+        let window_start_byte = self.content_char_offsets[window_start];
+        let search_window = &self.content_history[window_start_byte..start_byte];
         let Some(offset) = search_window.rfind(tail) else {
             return LoopGuardOutcome::Continue;
         };
-        let found = window_start + offset;
-        // 出现第二次记为 2，第三次记为 3；只统计尾部连续重复。
-        let mut count = 2u32;
-        let mut cursor = found;
-        while cursor >= LONG_CHUNK {
-            let previous_start = cursor - LONG_CHUNK;
+        let Ok(found) = self
+            .content_char_offsets
+            .binary_search(&(window_start_byte + offset))
+        else {
+            return LoopGuardOutcome::Continue;
+        };
+        let period = start - found;
+        let cycle_start = found + LONG_CHUNK;
+        let cycle = &self.content_history[self.content_char_offsets[cycle_start]..];
+        let mut cursor = cycle_start;
+        let mut complete_copies = 1;
+        while let Some(previous_start) = cursor.checked_sub(period) {
             if previous_start < window_start
-                || !self.content_history.is_char_boundary(previous_start)
-                || !self.content_history[previous_start..].starts_with(tail)
+                || &self.content_history
+                    [self.content_char_offsets[previous_start]..self.content_char_offsets[cursor]]
+                    != cycle
             {
                 break;
             }
-            count += 1;
+            complete_copies += 1;
             cursor = previous_start;
         }
+        // 两处相同后缀足以提示。更高计数要求完整周期逐字相同。
+        let count = complete_copies.max(2);
+        let matched_chars = if complete_copies > 1 {
+            period
+        } else {
+            LONG_CHUNK
+        };
         let threshold = self.config.threshold(LoopDetectorKind::LongCycleRepetition);
         if count < threshold.reminder_at {
             return LoopGuardOutcome::Continue;
@@ -1064,7 +1037,7 @@ impl LoopGuard {
             threshold,
             None,
             None,
-            format!("assistant repeated a {LONG_CHUNK}-char block {count} times verbatim"),
+            format!("assistant repeated a {matched_chars}-char block {count} times verbatim"),
         );
         self.stop_or_warn(detection)
     }
@@ -1111,14 +1084,13 @@ impl LoopGuard {
             return LoopGuardOutcome::Continue;
         }
         let reminder = format!(
-            "<loop-guard kind=\"{}\" count=\"{}\" reminder-at=\"{}\" stop-at=\"{}\">{}\n\
-             Stop repeating this action. Change the arguments, the approach, or explain why the \
-             repetition is necessary before continuing.</loop-guard>",
+            "<loop-guard kind=\"{}\" count=\"{}\" reminder-at=\"{}\" stop-at=\"{}\">{}\n{}</loop-guard>",
             detection.kind.as_str(),
             detection.count,
             detection.reminder_at,
             detection.stop_at,
-            detection.message
+            detection.message,
+            detection.kind.reminder()
         );
         self.pending_reminder = Some(reminder);
         LoopGuardOutcome::Warn(detection)
@@ -1253,26 +1225,6 @@ fn normalize_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
-}
-
-fn read_target(
-    tool_name: &str,
-    arguments: &indexmap::IndexMap<String, JsonValue>,
-) -> Option<String> {
-    let normalized = tool_name.to_ascii_lowercase();
-    let is_read = matches!(
-        normalized.as_str(),
-        "read" | "read_file" | "readfile" | "read-file" | "read_file_tool"
-    );
-    if !is_read {
-        return None;
-    }
-    for key in ["path", "file_path", "filePath", "file", "filepath"] {
-        if let Some(JsonValue::String(path)) = arguments.get(key) {
-            return Some(path.replace('\\', "/"));
-        }
-    }
-    None
 }
 
 fn is_shell_tool(tool_name: &str) -> bool {

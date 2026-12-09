@@ -35,9 +35,9 @@ async fn should_parse_https_url() {
         .expect("install");
     let clone = env.first_call("git").expect("git clone");
     assert_eq!(clone.args[0], "clone");
-    assert_eq!(clone.args[1], "https://github.com/user/repo");
+    assert_eq!(clone.args[2], "https://github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
@@ -50,9 +50,9 @@ async fn should_parse_ssh_url() {
         .await
         .expect("install");
     let clone = env.first_call("git").expect("git clone");
-    assert_eq!(clone.args[1], "ssh://git@github.com/user/repo");
+    assert_eq!(clone.args[2], "ssh://git@github.com/user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 // ===========================================================================
@@ -69,9 +69,9 @@ async fn should_parse_git_at_host_path_format() {
         .await
         .expect("install");
     let clone = env.first_call("git").expect("git clone");
-    assert_eq!(clone.args[1], "git@github.com:user/repo");
+    assert_eq!(clone.args[2], "git@github.com:user/repo");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
@@ -85,7 +85,7 @@ async fn should_parse_host_path_shorthand() {
         .expect("install");
     let clone = env.first_call("git").expect("git clone");
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clone.args[2], target.to_string_lossy());
+    assert_eq!(clone.args[3], target.to_string_lossy());
 }
 
 #[tokio::test]
@@ -101,11 +101,22 @@ async fn should_parse_shorthand_with_ref() {
         .await
         .expect("install");
     let calls = env.calls("git");
-    assert_eq!(calls[0].args[0], "clone");
-    assert_eq!(calls[0].args[1], "git@github.com:user/repo");
+    assert_eq!(&calls[0].args[..2], ["clone", "--"]);
+    assert_eq!(calls[0].args[2], "git@github.com:user/repo");
+    for call in &calls {
+        assert_eq!(
+            call.git_config,
+            ["core.hooksPath=/dev/null", "core.fsmonitor=false"]
+        );
+        assert_eq!(call.git_terminal_prompt.as_deref(), Some("0"));
+    }
     assert_eq!(
         calls[1].args,
-        vec!["checkout".to_string(), "v1.0.0".to_string()]
+        vec![
+            "checkout".to_string(),
+            "v1.0.0".to_string(),
+            "--".to_string()
+        ]
     );
 }
 
@@ -171,5 +182,5 @@ async fn should_normalize_protocol_and_shorthand_prefixed_urls_to_same_identity(
         .collect();
     assert_eq!(clones.len(), 1);
     let target = Path::new(&env.agent_dir).join("git/github.com/user/repo");
-    assert_eq!(clones[0].args[2], target.to_string_lossy());
+    assert_eq!(clones[0].args[3], target.to_string_lossy());
 }

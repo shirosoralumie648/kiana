@@ -22,7 +22,7 @@
 //!   `The powershell tool is only available on Windows.`，工具据此不可用）；
 //! - `kiana-config/src/resolve_config_value.rs`：`!command` 执行消费同一份 [`ShellConfig`]
 //!   与 [`CommandTransport`]；
-//! - `kiana-rpc-print` / `kiana-interactive`：退出或取消时调用
+//! - `kiana-server` / `kiana-interactive`：退出或取消时调用
 //!   [`kill_tracked_detached_children`]；
 //! - `kiana-coding-agent/src/sdk_exports.rs`：以 TS 原名再导出两个配置函数。
 //!
@@ -653,24 +653,19 @@ pub fn get_power_shell_config() -> Result<ShellConfig, ShellConfigError> {
     )
 }
 
-/// `getShellEnv()`：把 `getBinDir()` 前置到 PATH（保持原 env 顺序与 PATH 键名大小写）。
+/// 为 Bash 子进程复制当前环境，并把 agent 的 bin 目录放进 PATH。
 ///
-/// 步骤：
-///
-/// 1. 取 `crate::config::get_bin_dir()`（`<agentDir>/bin`）的文本形式；
-/// 2. 对 `std::env::vars_os()` 做快照——标准库不承诺顺序，这里的“保持原顺序”是指不做额外
-///    排序/重排，更新 PATH 时保持它在原位置，缺失时追加到向量末尾；
-/// 3. 找键名大小写不敏感等于 `path` 的第一个条目，保留其原始拼写；找不到就用 `"PATH"`；
-/// 4. 按平台分隔符（Windows `;`、其它 `:`）切分现有 PATH 并忽略空项；若已有条目**逐字**
-///    等于 binDir 则不改动，否则把 binDir 放在最前面（binDir 为空时不添加）。
-///
-/// 返回的是完整环境列表，调用方（Bash 工具）会把它整体交给子进程；本函数不修改进程自身
-/// 的环境。
-///
-/// 注意：同一环境里若存在多个大小写不同的 PATH 键，只有第一个会被更新，其余保持原值。
+/// 按平台分隔符查找已有的目录匹配，必要时才前置非空目录。更新以忽略大小写的方式
+/// 找到的第一个 PATH 键，保留其拼写和在快照中的位置。PATH 缺失时，在末尾添加该键。
 pub fn get_shell_env() -> Vec<(OsString, OsString)> {
     let bin_dir = crate::config::get_bin_dir();
-    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    prepend_shell_bin_dir(std::env::vars_os().collect(), &bin_dir)
+}
+
+fn prepend_shell_bin_dir(
+    mut env: Vec<(OsString, OsString)>,
+    bin_dir: &Path,
+) -> Vec<(OsString, OsString)> {
     let path_key_index = env
         .iter()
         .position(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("path"));
@@ -681,8 +676,9 @@ pub fn get_shell_env() -> Vec<(OsString, OsString)> {
     let delimiter = if cfg!(windows) { ';' } else { ':' };
     // 用 `OsString`/`split_paths` 处理 PATH：Unix 上 PATH 条目可以是合法但非 UTF-8
     // 的字节串，`to_string_lossy` 会把它们替换成 U+FFFD，导致那些目录里的程序找不到。
-    let has_bin_dir = path_key_index
-        .is_some_and(|index| std::env::split_paths(&env[index].1).any(|entry| entry == bin_dir));
+    let has_bin_dir = path_key_index.is_some_and(|index| {
+        std::env::split_paths(&env[index].1).any(|entry| entry.as_path() == bin_dir)
+    });
     if has_bin_dir {
         return env;
     }
@@ -852,6 +848,9 @@ pub fn kill_process_tree_with(
     kill: &mut dyn FnMut(i32, KillSignal) -> std::io::Result<()>,
     spawn: &dyn Fn(&str, &[String]) -> std::io::Result<()>,
 ) {
+    if pid <= 1 {
+        return;
+    }
     if platform.is_windows() {
         // 用 System32 里的可信可执行文件，避免依赖 PATH（#9490）。
         let system_root = env_lookup("SystemRoot").unwrap_or_else(|| "C:\\Windows".to_string());
@@ -867,13 +866,16 @@ pub fn kill_process_tree_with(
         return;
     }
 
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
     if platform == Platform::Darwin {
         // macOS 先 best-effort SIGSTOP 进程组，减少 `a; b` 在取消时启动 b 的竞态（#11252）。
         // 停止失败不能阻止后面的 kill 或单进程回退。
-        let _ = kill(-(pid as i32), KillSignal::SigStop);
+        let _ = kill(-pid, KillSignal::SigStop);
     }
-    if kill(-(pid as i32), KillSignal::SigKill).is_err() {
-        let _ = kill(pid as i32, KillSignal::SigKill);
+    if kill(-pid, KillSignal::SigKill).is_err() {
+        let _ = kill(pid, KillSignal::SigKill);
     }
 }
 
@@ -891,6 +893,15 @@ pub fn kill_process_tree(pid: u32) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn reserved_pids_never_reach_signal_or_spawn() {
+        for pid in [0, 1] {
+            for platform in [Platform::Darwin, Platform::Win32] {
+                kill_process_tree_with(pid, platform, &mut |_, _| panic!(), &|_, _| panic!());
+            }
+        }
+    }
 
     fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
@@ -950,68 +961,32 @@ mod tests {
 
     #[test]
     fn shell_env_prepends_the_bin_dir_and_keeps_key_casing() {
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let saved_dir = std::env::var_os("KIANA_CODING_AGENT_DIR");
-        let saved_path = std::env::var_os("PATH");
-        // SAFETY: 本测试独占 env（模块内只有这一个测试读写环境）。
-        unsafe {
-            std::env::set_var("KIANA_CODING_AGENT_DIR", "/tmp/kiana-shell-env-agent");
-            std::env::set_var("PATH", "/usr/bin:/bin");
-        }
+        let bin_dir = Path::new("agent").join("bin");
+        let system_bin = Path::new("system-bin");
+        let system_tools = Path::new("system-tools");
+        let inherited_path = std::env::join_paths([system_bin, system_tools]).expect("system PATH");
+        let augmented_path = std::env::join_paths([bin_dir.as_path(), system_bin, system_tools])
+            .expect("augmented PATH");
+        let other = (OsString::from("OTHER"), OsString::from("unchanged"));
 
-        let env = get_shell_env();
-        let path_entry = env
-            .iter()
-            .find(|(key, _)| key.to_string_lossy() == "PATH")
-            .expect("PATH entry");
-        assert_eq!(
-            path_entry.1.to_string_lossy(),
-            "/tmp/kiana-shell-env-agent/bin:/usr/bin:/bin"
-        );
+        let env = vec![other.clone(), (OsString::from("Path"), inherited_path)];
+        let expected = vec![other, (OsString::from("Path"), augmented_path)];
+        assert_eq!(prepend_shell_bin_dir(env, &bin_dir), expected);
 
-        // 已经包含 binDir 时值不变。
-        // SAFETY: 同上。
-        unsafe { std::env::set_var("PATH", "/tmp/kiana-shell-env-agent/bin:/usr/bin") };
-        let env = get_shell_env();
-        let path_entry = env
-            .iter()
-            .find(|(key, _)| key.to_string_lossy() == "PATH")
-            .expect("PATH entry");
-        assert_eq!(
-            path_entry.1.to_string_lossy(),
-            "/tmp/kiana-shell-env-agent/bin:/usr/bin"
-        );
+        // An existing bin entry leaves the whole PATH intact.
+        assert_eq!(prepend_shell_bin_dir(expected.clone(), &bin_dir), expected);
 
-        // 非 UTF-8 的 PATH 条目必须逐字保留，不能被 lossy 替换成 U+FFFD。
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt as _;
-            let mut non_utf8 = OsString::from_vec(b"/tmp/kiana-shell-env-agent/bin:/tmp/".to_vec());
-            non_utf8.push(OsString::from_vec(vec![0xff]));
-            non_utf8.push(OsString::from_vec(b"/bin".to_vec()));
-            // SAFETY: 同上。
-            unsafe { std::env::set_var("PATH", &non_utf8) };
-            let env = get_shell_env();
-            let path_entry = env
-                .iter()
-                .find(|(key, _)| key.to_string_lossy() == "PATH")
-                .expect("PATH entry");
-            assert_eq!(path_entry.1, non_utf8);
-        }
 
-        // SAFETY: 恢复。
-        unsafe {
-            match saved_dir {
-                Some(value) => std::env::set_var("KIANA_CODING_AGENT_DIR", value),
-                None => std::env::remove_var("KIANA_CODING_AGENT_DIR"),
-            }
-            match saved_path {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
+            // A non-UTF-8 entry must keep its original bytes.
+            let non_utf8_dir = OsString::from_vec(b"/tmp/non-utf8-\xff/bin".to_vec());
+            let non_utf8_path =
+                std::env::join_paths([bin_dir.as_os_str(), non_utf8_dir.as_os_str()])
+                    .expect("non-UTF-8 PATH");
+            let env = vec![(OsString::from("PATH"), non_utf8_path)];
+            assert_eq!(prepend_shell_bin_dir(env.clone(), &bin_dir), env);
         }
     }
 

@@ -2,6 +2,6 @@
 source: crates/kiana-interactive/tests/contract.rs
 expression: ContractView.render()
 ---
-/work contract clarify · Unconnected / 未接入 · S4 · WP21 §6.8
-/work contract approve · Unconnected / 未接入 · S4 · WP21 §6.8
-/work contract change · Unconnected / 未接入 · S4 · WP21 §6.8
+/work contract clarify · Unconnected / 未接入 · S4 · docs/guide/interactive-mode.md#work-工作台
+/work contract approve · Unconnected / 未接入 · S4 · docs/guide/interactive-mode.md#work-工作台
+/work contract change · Unconnected / 未接入 · S4 · docs/guide/interactive-mode.md#work-工作台

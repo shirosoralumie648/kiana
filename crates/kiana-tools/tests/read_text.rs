@@ -181,13 +181,14 @@ async fn read_size_limits() {
     assert_eq!(result.is_error, None);
     assert_eq!(text_output(&result), "2\tvisible");
     fs::write(&path, format!("{exact}x")).unwrap();
-    for params in [range, json!({"path": "size.txt"})] {
-        let result = read(&tool, &temp, params).await;
-        assert_eq!(
-            assert_failure(&result),
-            "File content (262145 bytes) exceeds maximum of 262144 bytes."
-        );
-    }
+    let page = read(&tool, &temp, range).await;
+    assert_eq!(page.is_error, None);
+    assert_eq!(text_output(&page), "2\tvisible");
+    let head = read(&tool, &temp, json!({"path": "size.txt"})).await;
+    assert_eq!(head.is_error, None);
+    assert!(text_output(&head).starts_with("1\tfirst\n2\tvisible"));
+    assert!(text_output(&head).len() <= 51_200);
+    assert_eq!(head.details["truncation"]["truncatedBy"], "bytes");
 
     // 341 CJK code points fit in 1024 bytes. The next one must stay intact.
     fs::write(&path, "中".repeat(400)).unwrap();

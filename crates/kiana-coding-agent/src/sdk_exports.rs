@@ -89,7 +89,7 @@ pub use kiana_config::cache::warmer::{CacheWarmingDecision, CacheWarmingStatus};
 // core/compaction/index.ts
 // ============================================================================
 
-pub use kiana_compaction::{
+pub use kiana_session_core::compaction::{
     BranchPreparation, BranchSummaryResult, CollectEntriesResult, CompactionResult, CutPointResult,
     DEFAULT_COMPACTION_SETTINGS, FileOperations, GenerateBranchSummaryOptions,
     calculate_context_tokens, collect_entries_for_branch_summary, compact, estimate_tokens,
@@ -98,18 +98,18 @@ pub use kiana_compaction::{
     serialize_conversation, should_compact,
 };
 // camelCase 别名（TS index.ts 的函数名）。
-pub use kiana_compaction::calculate_context_tokens as calculateContextTokens;
-pub use kiana_compaction::collect_entries_for_branch_summary as collectEntriesForBranchSummary;
-pub use kiana_compaction::estimate_tokens as estimateTokens;
-pub use kiana_compaction::find_cut_point as findCutPoint;
-pub use kiana_compaction::find_turn_start_index as findTurnStartIndex;
-pub use kiana_compaction::generate_branch_summary as generateBranchSummary;
-pub use kiana_compaction::generate_summary as generateSummary;
-pub use kiana_compaction::generate_summary_with_usage as generateSummaryWithUsage;
-pub use kiana_compaction::get_last_assistant_usage as getLastAssistantUsage;
-pub use kiana_compaction::prepare_branch_entries as prepareBranchEntries;
-pub use kiana_compaction::serialize_conversation as serializeConversation;
-pub use kiana_compaction::should_compact as shouldCompact;
+pub use kiana_session_core::compaction::calculate_context_tokens as calculateContextTokens;
+pub use kiana_session_core::compaction::collect_entries_for_branch_summary as collectEntriesForBranchSummary;
+pub use kiana_session_core::compaction::estimate_tokens as estimateTokens;
+pub use kiana_session_core::compaction::find_cut_point as findCutPoint;
+pub use kiana_session_core::compaction::find_turn_start_index as findTurnStartIndex;
+pub use kiana_session_core::compaction::generate_branch_summary as generateBranchSummary;
+pub use kiana_session_core::compaction::generate_summary as generateSummary;
+pub use kiana_session_core::compaction::generate_summary_with_usage as generateSummaryWithUsage;
+pub use kiana_session_core::compaction::get_last_assistant_usage as getLastAssistantUsage;
+pub use kiana_session_core::compaction::prepare_branch_entries as prepareBranchEntries;
+pub use kiana_session_core::compaction::serialize_conversation as serializeConversation;
+pub use kiana_session_core::compaction::should_compact as shouldCompact;
 
 // ============================================================================
 // core/event-bus.ts
@@ -424,14 +424,14 @@ pub use kiana_session_core::virtual_models::{
 // extensions/codemode、extensions/mcp、extensions/tool-search
 // ============================================================================
 
-pub use kiana_builtin_extensions::codemode::tool::{CodemodeStoreEntryData, CodemodeToolDetails};
-pub use kiana_builtin_extensions::create_codemode_extension as createCodemodeExtension;
-pub use kiana_builtin_extensions::create_mcp_extension as createMcpExtension;
-pub use kiana_builtin_extensions::create_tool_search_extension as createToolSearchExtension;
-pub use kiana_builtin_extensions::mcp::config::{
+pub use kiana_extensions::builtins::codemode::tool::{CodemodeStoreEntryData, CodemodeToolDetails};
+pub use kiana_extensions::builtins::create_codemode_extension as createCodemodeExtension;
+pub use kiana_extensions::builtins::create_mcp_extension as createMcpExtension;
+pub use kiana_extensions::builtins::create_tool_search_extension as createToolSearchExtension;
+pub use kiana_extensions::builtins::mcp::config::{
     LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry,
 };
-pub use kiana_builtin_extensions::{
+pub use kiana_extensions::builtins::{
     CodemodeExtensionOptions, McpExtensionOptions, McpTransportFactory, create_codemode_extension,
     create_mcp_extension, create_tool_search_extension,
 };
@@ -447,9 +447,9 @@ pub use crate::app::{MainOptions, main};
 // ============================================================================
 
 pub use kiana_interactive::{InteractiveMode, InteractiveModeOptions};
-pub use kiana_rpc_print::run_print_mode as runPrintMode;
-pub use kiana_rpc_print::run_rpc_mode as runRpcMode;
-pub use kiana_rpc_print::{
+pub use kiana_server::run_print_mode as runPrintMode;
+pub use kiana_server::run_rpc_mode as runRpcMode;
+pub use kiana_server::{
     JsonAgentSessionEvent, ModelInfo, PrintModeOptions, RpcClient, RpcClientOptions, RpcCommand,
     RpcEventListener, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse, RpcSessionState,
     run_print_mode, run_rpc_mode,
@@ -470,13 +470,13 @@ pub use kiana_interactive::components::index::{
 // modes/interactive/theme/theme.ts
 // ============================================================================
 
-pub use kiana_theme::get_language_from_path as getLanguageFromPath;
-pub use kiana_theme::get_markdown_theme as getMarkdownTheme;
-pub use kiana_theme::get_select_list_theme as getSelectListTheme;
-pub use kiana_theme::get_settings_list_theme as getSettingsListTheme;
-pub use kiana_theme::highlight_code as highlightCode;
-pub use kiana_theme::init_theme as initTheme;
-pub use kiana_theme::{
+pub use kiana_tui::theme::get_language_from_path as getLanguageFromPath;
+pub use kiana_tui::theme::get_markdown_theme as getMarkdownTheme;
+pub use kiana_tui::theme::get_select_list_theme as getSelectListTheme;
+pub use kiana_tui::theme::get_settings_list_theme as getSettingsListTheme;
+pub use kiana_tui::theme::highlight_code as highlightCode;
+pub use kiana_tui::theme::init_theme as initTheme;
+pub use kiana_tui::theme::{
     Theme, ThemeAppearance, ThemeBg, ThemeColor, ThemeStyle, ThemeToken, get_language_from_path,
     get_markdown_theme, get_select_list_theme, get_settings_list_theme, highlight_code, init_theme,
 };

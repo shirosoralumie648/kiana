@@ -38,13 +38,13 @@
 //!
 //! 本文件只接受**已经解析成 `serde_json::Value` 的配置**，输出类型化后的配置或错误字符串。
 //! 它不读文件、不访问网络、不展开 `${NAME}`/`!cmd` 占位符、不建立 MCP 连接；`mcp.json`
-//! 的读取/合并/重写在 `kiana-builtin-extensions` 的 `mcp` 模块，连接与 OAuth 由该模块与
+//! 的读取/合并/重写在 `kiana-extensions::builtins` 的 `mcp` 模块，连接与 OAuth 由该模块与
 //! `kiana-mcp`（TS 的 `packages/mcp`）实现。
 //!
 //! 下游导入方（按调用点）：
 //! - `kiana-extensions`：用 [`validate_mcp_server_config`] + [`McpServerRegistry`] 实现扩展的
 //!   `registerMcpServer`（校验 → 所有权/命名空间检查 → 注册）。
-//! - `kiana-builtin-extensions` 的 `mcp` 模块：用 [`validate_mcp_server_config`] 读取并合并
+//! - `kiana-extensions::builtins` 的 `mcp` 模块：用 [`validate_mcp_server_config`] 读取并合并
 //!   `mcp.json`、用 [`get_mcp_tool_exposure`] 计算每个工具的 exposure。
 //! - `kiana-session`：用 [`create_tool_name_matcher`] 与 [`is_mcp_tool_name`] 过滤工具名。
 //! - `kiana-ext-api`：`ExtensionRuntimeState` 内嵌 [`McpServerRegistry`]
@@ -453,7 +453,7 @@ fn js_number_value(value: f64) -> Value {
 ///
 /// 这些缺省值不在本文件实现：本文件的 [`get_mcp_tool_exposure`] 只负责 `exposure` 的
 /// `codemode` 缺省；`enabled` 由下游按 `!= Some(false)` 判断，`timeout` 由下游按
-/// `unwrap_or(60.0)` 取秒数（`kiana-builtin-extensions` 的 `mcp` 模块）。
+/// `unwrap_or(60.0)` 取秒数（`kiana-extensions::builtins` 的 `mcp` 模块）。
 ///
 /// 派生的 `Serialize` 只在**单独序列化** `McpServerConfigBase` 时使用；作为两个 transport
 /// 变体的一部分写出时走各变体手写的 `js_fields`，两者字段顺序一致（声明序）。

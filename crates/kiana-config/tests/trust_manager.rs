@@ -119,7 +119,7 @@ fn trust_file_reads_legacy_bytes_and_replaces_them_atomically() {
     let temp_dir = TempDir::new().unwrap();
     let store = ProjectTrustStore::new(&path_string(temp_dir.path()));
     let cwd = path_string(&temp_dir.path().join("project"));
-    let key = serde_json::to_string(&normalize_cwd(&cwd)).unwrap();
+    let key = kiana_json::stringify_native(&serde_json::json!(normalize_cwd(&cwd)));
     let original = format!("{{{key}:false}}");
     fs::File::create(store.trust_path())
         .unwrap()
@@ -138,11 +138,12 @@ fn trust_file_reads_legacy_bytes_and_replaces_them_atomically() {
         render_trust_store_json(&[(normalize_cwd(&cwd), Some(true))])
     );
     assert_eq!(store.get(&cwd).unwrap(), Some(true));
-    let files: Vec<_> = fs::read_dir(temp_dir.path())
+    let mut files: Vec<_> = fs::read_dir(temp_dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(files, ["trust.json"]);
+    files.sort();
+    assert_eq!(files, ["trust.json", "trust.json.lockfile"]);
 }
 
 #[test]
@@ -175,11 +176,12 @@ fn trust_file_keeps_all_ten_concurrent_updates_without_temporary_files() {
     for cwd in &projects {
         assert_eq!(entries[&normalize_cwd(cwd)], true);
     }
-    let files: Vec<_> = fs::read_dir(temp_dir.path())
+    let mut files: Vec<_> = fs::read_dir(temp_dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(files, ["trust.json"]);
+    files.sort();
+    assert_eq!(files, ["trust.json", "trust.json.lockfile"]);
 }
 
 #[cfg(unix)]
@@ -198,7 +200,8 @@ fn trust_file_refuses_symbolic_links() {
     assert!(store.set(&cwd, Some(true)).is_err());
     assert_eq!(fs::read(&referent).unwrap(), b"{}");
     assert_eq!(fs::read_link(store.trust_path()).unwrap(), referent);
-    assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 2);
+    assert!(temp_dir.path().join("trust.json.lockfile").is_file());
+    assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 3);
 }
 
 /// detects trust-requiring project resources
@@ -455,8 +458,8 @@ fn reports_node_style_trust_store_io_errors() {
     assert_eq!(
         error.message,
         format!(
-            "ENOTDIR: not a directory, mkdir '{}'",
-            path_string(&blocked_agent)
+            "Failed to read trust store {path}: ENOTDIR: not a directory, open '{path}'",
+            path = store.trust_path()
         )
     );
 }
@@ -497,57 +500,39 @@ fn builds_project_trust_options_in_order() {
 }
 
 #[test]
-fn reports_lock_contention_for_reads_and_writes() {
+fn reads_the_atomic_snapshot_while_writes_wait_for_the_lock() {
     let temp_dir = TempDir::new().unwrap();
-    let store = ProjectTrustStore::new(&path_string(&temp_dir.path().join("agent")));
-    let project = temp_dir.path().join("project");
-    fs::create_dir_all(&project).unwrap();
-    let cwd = path_string(&project);
+    let agent = temp_dir.path().join("agent");
+    let store = ProjectTrustStore::new(&path_string(&agent));
+    let cwd = path_string(&temp_dir.path().join("project"));
 
-    let lock_path = format!("{}.lock", store.trust_path());
-    fs::create_dir_all(&lock_path).unwrap();
+    assert_eq!(store.get(&cwd).unwrap(), None);
+    assert!(!agent.exists());
+    store.set(&cwd, Some(false)).unwrap();
+    let guard =
+        kiana_config::auth::lock::acquire_lock_sync_with_retry(Path::new(store.trust_path()))
+            .unwrap();
 
-    let error = store
-        .get(&cwd)
-        .expect_err("read must fail while the trust store lock is held");
-    assert!(
-        error.message.contains("Lock file is already being held"),
-        "unexpected read error: {}",
-        error.message
-    );
-
-    let error = store
-        .set(&cwd, Some(true))
-        .expect_err("write must fail while the trust store lock is held");
-    assert!(
-        error.message.contains("Lock file is already being held"),
-        "unexpected write error: {}",
-        error.message
-    );
-
-    fs::remove_dir_all(&lock_path).unwrap();
+    assert_eq!(store.get(&cwd).unwrap(), Some(false));
+    let error = store.set(&cwd, Some(true)).unwrap_err();
+    assert_eq!(error.message, "Lock file is already being held");
+    drop(guard);
+    store.set(&cwd, Some(true)).unwrap();
+    assert_eq!(store.get(&cwd).unwrap(), Some(true));
 }
 
-#[cfg(unix)]
 #[test]
-fn takes_over_stale_lock_left_by_killed_process() {
+fn writes_despite_an_abandoned_nonempty_legacy_lock_directory() {
     let temp_dir = TempDir::new().unwrap();
     let store = ProjectTrustStore::new(&path_string(&temp_dir.path().join("agent")));
-    let project = temp_dir.path().join("project");
-    fs::create_dir_all(&project).unwrap();
-    let cwd = path_string(&project);
+    let cwd = path_string(&temp_dir.path().join("project"));
 
-    let lock_dir = format!("{}.lock", store.trust_path());
-    fs::create_dir_all(&lock_dir).unwrap();
-    let handle = fs::File::open(&lock_dir).expect("open lock dir");
-    handle
-        .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-        .expect("set lock mtime");
-    drop(handle);
+    let legacy_dir = std::path::PathBuf::from(format!("{}.lock", store.trust_path()));
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let marker = legacy_dir.join(".kiana-lock-touch");
+    fs::write(&marker, b"legacy marker").unwrap();
 
-    store
-        .set(&cwd, Some(true))
-        .expect("stale lock must be taken over");
-    assert!(!Path::new(&lock_dir).exists(), "stale lock remains");
+    store.set(&cwd, Some(true)).unwrap();
     assert_eq!(store.get(&cwd).unwrap(), Some(true));
+    assert_eq!(fs::read(marker).unwrap(), b"legacy marker");
 }

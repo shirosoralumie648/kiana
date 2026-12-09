@@ -49,10 +49,8 @@
 //!
 //! ## 注意事项
 //!
-//! - 标题、提示与 footer 的着色在构造或刷新时立即执行，调用前全局主题必须已初始化，否则
-//!   `fg` / `bold` / `strikethrough` 会 panic（TS 在对应位置抛异常）。
-//! - `selected_index` 用 `isize` 保留 TS 可能出现的 `-1`：过滤激活时重排会触发它，随后
-//!   `update_list()` 按 TS 的同一文本 panic，详见该字段与 `handle_input` 的注释。
+//! - 全局主题尚未初始化时使用纯文本。
+//! - 重排后按模型 id 恢复选中行，兼容搜索结果与启用列表顺序不同的情况。
 //! - 子组件集合与顺序在构造后固定（状态行要么一开始就有、要么永远没有），因此 `handle_mouse`
 //!   可以直接用下标对齐 `children_mut()`，不需要 `Container` 那套稳定 child id。
 
@@ -62,41 +60,37 @@ use std::pin::Pin;
 use std::task::{Context, Waker};
 
 use kiana_ai::types::Model;
-use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::components::input::{Input, InputOptions};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::fuzzy::fuzzy_filter;
 use kiana_tui::keybindings::get_keybindings;
 use kiana_tui::keys::matches_key;
+use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::{
     Component, Container, Focusable, MouseFocusTarget, TuiMouseEvent, TuiMouseEventResult,
     dispatch_mouse_event,
 };
-use kiana_ui_kit::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::key_display_text;
+use kiana_tui::ui_kit::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::key_display_text;
 
 use crate::model_search::{get_distinct_model_name, get_model_search_text};
 
 /// 按全局主题着色（TS `theme.fg(token, str)`）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    THEME
-        .fg(color, text)
-        .expect("theme must be initialized before rendering (TS throws here)")
+    THEME.fg(color, text).unwrap_or_else(|_| text.to_owned())
 }
 
 /// TS `theme.bold(str)`。
 fn bold(text: &str) -> String {
-    THEME
-        .bold(text)
-        .expect("theme must be initialized before rendering (TS throws here)")
+    THEME.bold(text).unwrap_or_else(|_| text.to_owned())
 }
 
 /// TS `theme.strikethrough(str)`。
 fn strikethrough(text: &str) -> String {
     THEME
         .strikethrough(text)
-        .expect("theme must be initialized before rendering (TS throws here)")
+        .unwrap_or_else(|_| text.to_owned())
 }
 
 /// `onChange` / `onPersist` 的返回值（TS `void | Promise<void>`）。
@@ -366,8 +360,7 @@ fn run_callback(future: ModelsCallbackFuture) {
 ///   显式列表可能包含快照中不存在的 id（不可用模型），它们会保留显示并可被移除。
 /// - `filtered_items` 是派生数据：由 `enabled_ids`、`all_ids` 与搜索框当前值重建，搜索非空时
 ///   再经 `fuzzy_filter` 过滤排序。不要把它当作长期状态。
-/// - `selected_index` 是 `filtered_items` 的下标（`isize` 以保留 TS 的 `-1`），其余字段都只
-///   影响呈现或回调时序。
+/// - `selected_index` 是 `filtered_items` 的下标，结果为空时为零。
 ///
 /// # 生命周期
 ///
@@ -375,12 +368,6 @@ fn run_callback(future: ModelsCallbackFuture) {
 /// 后台目录刷新完成后调用 `update_models*`；用户按键经 `handle_input` 进入，渲染经 `render`。
 /// 本组件不持有定时器或后台任务，也不需要 `dispose`：需要取消的外部工作（目录刷新）由宿主
 /// 自己的 dispose 回调负责。
-///
-/// # 失败模式
-///
-/// 构造与刷新时的着色要求全局主题已初始化（见文件级文档）；TS 在过滤激活时重排会把
-/// `selected_index` 变成 `-1` 并在渲染时抛 `TypeError`，Rust 侧保留同一行为（见
-/// `handle_input` 的重排分支与 `update_list`）。
 pub struct ScopedModelsSelectorComponent {
     /// 最近一次目录快照：全 id → 模型；目录中缺失的启用 id 不在这里。
     models_by_id: std::collections::HashMap<String, Model>,
@@ -390,9 +377,7 @@ pub struct ScopedModelsSelectorComponent {
     enabled_ids: EnabledIds,
     /// `enabled_ids` + `all_ids` + 搜索词的派生列表，由 `refresh` 或构造重建。
     filtered_items: Vec<ModelItem>,
-    /// TS 的 `selectedIndex` 是普通 `number`：重排 + 过滤时可以变成 `-1`（随后渲染抛
-    /// TypeError）。用 `isize` 保留这个负值，见 `handle_input` 的重排分支。
-    selected_index: isize,
+    selected_index: usize,
     /// 搜索框；未被命令消费的按键都交给它，其值参与 `refresh` 的过滤。
     search_input: Input,
     /// 模型列表行（含滚动指示与详情行），每次 `update_list` 清空重建。
@@ -522,16 +507,7 @@ impl ScopedModelsSelectorComponent {
             self.models_by_id.insert(full_id.clone(), model.clone());
             self.all_ids.push(full_id);
         }
-        self.refresh();
-        let refreshed_index = selected_id.and_then(|id| {
-            self.filtered_items
-                .iter()
-                .position(|item| item.full_id == id)
-        });
-        if let Some(index) = refreshed_index {
-            self.selected_index = index as isize;
-            self.update_list();
-        }
+        self.refresh_selecting(selected_id.as_deref());
     }
 
     /// `updateModels(models)`：保持当前启用集合（TS 省略第二个参数）。
@@ -582,12 +558,8 @@ impl ScopedModelsSelectorComponent {
             .collect()
     }
 
-    /// TS `this.filteredItems[this.selectedIndex]`：负下标（重排 + 过滤后的 `-1`）与越界都
-    /// 返回 `None`（对应 JS 的 `undefined`）。
     fn selected_item(&self) -> Option<&ModelItem> {
-        usize::try_from(self.selected_index)
-            .ok()
-            .and_then(|index| self.filtered_items.get(index))
+        self.filtered_items.get(self.selected_index)
     }
 
     /// `getFooterText()`：底部一行快捷键提示 + 计数 + 可选的 `(unsaved)`。
@@ -646,6 +618,10 @@ impl ScopedModelsSelectorComponent {
     /// 搜索框非空时走 `fuzzy_filter`：按匹配分数升序稳定排序（同分保持 `build_items` 的
     /// 顺序），因此过滤会改变行的顺序。本方法只刷新呈现，不触发 `on_change`。
     fn refresh(&mut self) {
+        self.refresh_selecting(None);
+    }
+
+    fn refresh_selecting(&mut self, selected_id: Option<&str>) {
         let query = self.search_input.get_value().to_string();
         let items = self.build_items();
         self.filtered_items = if query.is_empty() {
@@ -656,10 +632,16 @@ impl ScopedModelsSelectorComponent {
                 None => item.full_id.clone(),
             })
         };
-        // TS: `Math.min(this.selectedIndex, Math.max(0, this.filteredItems.length - 1))`。
-        // `selectedIndex` 可以是重排留下的 `-1`；对非负值这里等价于 clamp 到 `len - 1`。
-        let max_index = 0.max(self.filtered_items.len() as isize - 1);
-        self.selected_index = self.selected_index.min(max_index);
+        self.selected_index = selected_id
+            .and_then(|id| {
+                self.filtered_items
+                    .iter()
+                    .position(|item| item.full_id == id)
+            })
+            .unwrap_or_else(|| {
+                self.selected_index
+                    .min(self.filtered_items.len().saturating_sub(1))
+            });
         self.update_list();
         self.footer_text.set_text(self.get_footer_text());
     }
@@ -683,21 +665,17 @@ impl ScopedModelsSelectorComponent {
         }
 
         // 可见窗口：以选中行为中心，上下各留 max_visible/2，再夹到 [0, len - max_visible]。
-        // len <= max_visible 时 upper <= 0，结果从 0 开始、end_index 取 len，即显示全部。
-        // selected_index 为 -1 时窗口退化为从 0 开始，且没有行会被标成选中；随后详情行的
-        // selected_item() 会按 TS 的行为 panic（见下方）。
         let len = self.filtered_items.len();
-        let start_index = {
-            let start = self.selected_index as i64 - (self.max_visible / 2) as i64;
-            let upper = len as i64 - self.max_visible as i64;
-            start.min(upper).max(0) as usize
-        };
+        let start_index = self
+            .selected_index
+            .saturating_sub(self.max_visible / 2)
+            .min(len.saturating_sub(self.max_visible));
         let end_index = (start_index + self.max_visible).min(len);
         // 每行依次是：选中箭头、启用勾选、模型 id（不可用则加删除线）、可选的展示名、
         // provider 徽标（不可用显示 [unavailable]）。
         for index in start_index..end_index {
             let item = &self.filtered_items[index];
-            let is_selected = index as isize == self.selected_index;
+            let is_selected = index == self.selected_index;
             let prefix = if is_selected {
                 fg(ThemeColor::Accent, "→ ")
             } else {
@@ -747,14 +725,9 @@ impl ScopedModelsSelectorComponent {
             ));
         }
 
-        // 详情行取当前选中项。`selected_index == -1`（或越界）时 `selected_item()` 返回
-        // `None`，这里刻意让缺失选中项 panic：不静默降级，把内部状态不一致当作 bug 暴露出来。
-        let selected = match self.selected_item() {
-            Some(selected) => selected,
-            // TS `updateList()`：`this.filteredItems[this.selectedIndex]` 为 `undefined` 时
-            // 读取 `.model` 抛 `TypeError: Cannot read properties of undefined (reading 'model')`
-            // （只有 `handleInput` 的重排分支 + 过滤能把 selectedIndex 变成 -1）。
-            None => panic!("Cannot read properties of undefined (reading 'model')"),
+        let Some(selected) = self.selected_item() else {
+            self.list_container_push(fg(ThemeColor::Muted, "  No model selected"));
+            return;
         };
         let detail = match &selected.model {
             Some(model) => format!("Model Name: {}", model.name),
@@ -878,8 +851,6 @@ impl ScopedModelsSelectorComponent {
     /// `kiana_config` 的键位表后才可用；`ctrl+c` 与 `escape` 用硬编码匹配，不查表。
     ///
     /// 会改变选择的分支统一执行「改 `enabled_ids` → `refresh()` → `notify_change()`」。
-    /// 若 `refresh()` 因 `selected_index == -1` 触发 `update_list()` 的 panic（TS 的同一
-    /// 行为），`notify_change()` 不会执行，宿主看到的仍是上一次的选择。
     pub fn handle_input(&mut self, data: &str) {
         // 顺序即优先级：命中任一分支后立即 return。
         let kb = get_keybindings();
@@ -890,7 +861,7 @@ impl ScopedModelsSelectorComponent {
                 return;
             }
             self.selected_index = if self.selected_index == 0 {
-                self.filtered_items.len() as isize - 1
+                self.filtered_items.len() - 1
             } else {
                 self.selected_index - 1
             };
@@ -901,7 +872,7 @@ impl ScopedModelsSelectorComponent {
             if self.filtered_items.is_empty() {
                 return;
             }
-            self.selected_index = if self.selected_index == self.filtered_items.len() as isize - 1 {
+            self.selected_index = if self.selected_index == self.filtered_items.len() - 1 {
                 0
             } else {
                 self.selected_index + 1
@@ -914,35 +885,13 @@ impl ScopedModelsSelectorComponent {
         let reorder_up = kb.matches(data, "app.models.reorderUp");
         let reorder_down = kb.matches(data, "app.models.reorderDown");
         if reorder_up || reorder_down {
-            if self.enabled_ids.is_none() {
-                return;
-            }
-            let selected = self.selected_item().map(|item| {
-                (
-                    item.full_id.clone(),
-                    is_enabled(&self.enabled_ids, &item.full_id),
-                )
-            });
-            if let Some((full_id, enabled)) = selected
-                && enabled
-            {
-                let delta: isize = if reorder_up { -1 } else { 1 };
-                let ids = self.enabled_ids.as_ref().expect("checked above");
-                let current_index = ids
-                    .iter()
-                    .position(|id| *id == full_id)
-                    .expect("enabled model is in enabledIds");
-                let new_index = current_index as isize + delta;
-                // 只在界内移动。
-                if new_index >= 0 && (new_index as usize) < ids.len() {
-                    self.enabled_ids = move_id(&self.enabled_ids, &full_id, delta);
+            if let Some(full_id) = self.selected_item().map(|item| item.full_id.clone()) {
+                let delta = if reorder_up { -1 } else { 1 };
+                let reordered = move_id(&self.enabled_ids, &full_id, delta);
+                if reordered != self.enabled_ids {
+                    self.enabled_ids = reordered;
                     self.is_dirty = true;
-                    // TS: `selectedIndex += delta`（无下界检查）。过滤激活且选中的启用项不在
-                    // 启用列表首位时，这里会得到 -1；随后 `refresh()` → `updateList()` 读取
-                    // `filteredItems[-1].model` 抛 TypeError，`notifyChange()` 不会执行。
-                    // Rust 用 isize 保留 -1，并在 `update_list` 里按同一文本 panic。
-                    self.selected_index += delta;
-                    self.refresh();
+                    self.refresh_selecting(Some(&full_id));
                     self.notify_change();
                 }
             }

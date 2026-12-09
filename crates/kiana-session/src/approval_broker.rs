@@ -17,9 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::JsonValue;
-use kiana_permissions::PermissionRequest;
+use kiana_policy::PermissionRequest;
 use kiana_session_core::session_manager::SessionEntry;
 use serde::{Deserialize, Serialize};
+
+mod standing_grant;
 
 /// 审批请求 custom entry 类型。
 pub const APPROVAL_REQUEST_CUSTOM_TYPE: &str = "kiana.approval.request";
@@ -75,6 +77,8 @@ pub struct ApprovalRecord {
 pub enum ApprovalDecisionKind {
     /// 批准。
     Approved,
+    /// Approval with a time-limited grant for identical reads during this Work run.
+    ApprovedAlways,
     /// 拒绝。
     Denied,
     /// 过期。
@@ -82,10 +86,15 @@ pub enum ApprovalDecisionKind {
 }
 
 impl ApprovalDecisionKind {
+    pub(crate) fn is_approved(self) -> bool {
+        matches!(self, Self::Approved | Self::ApprovedAlways)
+    }
+
     /// wire 文本。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Approved => "approved",
+            Self::ApprovedAlways => "approved_always",
             Self::Denied => "denied",
             Self::Expired => "expired",
         }
@@ -246,12 +255,14 @@ pub fn fold_approvals(entries: &[SessionEntry], now: u64) -> Vec<ApprovalView> {
             let decision = decisions.remove(&approval_id);
             let status = match &decision {
                 Some(decision) => match decision.decision {
-                    ApprovalDecisionKind::Approved
+                    ApprovalDecisionKind::Approved | ApprovalDecisionKind::ApprovedAlways
                         if recovery_expired.contains(approval_id.as_str()) =>
                     {
                         ApprovalStatus::Expired
                     }
-                    ApprovalDecisionKind::Approved => ApprovalStatus::ApprovedPendingExecution,
+                    ApprovalDecisionKind::Approved | ApprovalDecisionKind::ApprovedAlways => {
+                        ApprovalStatus::ApprovedPendingExecution
+                    }
                     ApprovalDecisionKind::Denied => ApprovalStatus::Denied,
                     ApprovalDecisionKind::Expired => ApprovalStatus::Expired,
                 },
@@ -399,9 +410,28 @@ pub enum ApprovalOutcome {
     },
 }
 
-/// Broker 等待者表：`approvalId -> oneshot sender`。
-pub type ApprovalWaiters =
-    Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApprovalDecisionKind>>>>;
+/// Arguments stay in memory only while their execution is waiting for a decision.
+pub struct ApprovalWaiter {
+    decision: tokio::sync::oneshot::Sender<ApprovalDecisionKind>,
+    args: JsonValue,
+    grant_eligible: bool,
+}
+
+pub type ApprovalWaiters = Arc<Mutex<HashMap<String, ApprovalWaiter>>>;
+
+struct WaiterRegistration<'a> {
+    waiters: &'a ApprovalWaiters,
+    id: &'a str,
+}
+
+impl Drop for WaiterRegistration<'_> {
+    fn drop(&mut self) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(self.id);
+    }
+}
 
 /// 可克隆的 Broker 句柄（进程内，经 Core registry 访问会话）。
 #[derive(Clone)]
@@ -439,9 +469,17 @@ impl ApprovalBrokerHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(approval_id);
         match sender {
-            Some(sender) => sender.send(decision).is_ok(),
+            Some(waiter) => waiter.decision.send(decision).is_ok(),
             None => false,
         }
+    }
+
+    pub fn review_arguments(&self, approval_id: &str) -> Option<JsonValue> {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(approval_id)
+            .map(|waiter| waiter.args.clone())
     }
 
     /// 记录一次审批执行阶段（best-effort 由调用方决定是否 fail-closed）。
@@ -472,6 +510,15 @@ impl ApprovalBrokerHandle {
         input: ApprovalRequestInput,
         signal: Option<tokio_util::sync::CancellationToken>,
     ) -> ApprovalOutcome {
+        self.request_with_grant(input, signal, false).await
+    }
+
+    pub(crate) async fn request_with_grant(
+        &self,
+        input: ApprovalRequestInput,
+        signal: Option<tokio_util::sync::CancellationToken>,
+        grant_eligible: bool,
+    ) -> ApprovalOutcome {
         let Some(core) = crate::agent_session::lookup_core(self.registry_id) else {
             return ApprovalOutcome::Unavailable {
                 reason: "session is not available for approval".to_string(),
@@ -495,186 +542,49 @@ impl ApprovalBrokerHandle {
             created_at_ms: now,
             expires_at_ms: now.saturating_add(self.ttl_ms),
         };
+        let grant_eligible = grant_eligible && record.work_uid.is_some();
+        let grant = grant_eligible
+            .then(|| standing_grant::find(&core.approval_branch(), &record, now))
+            .flatten();
         let approval_id = record.approval_id.clone();
-        let expected_digest = record.args_digest.clone();
-        let expected_scope = record.resource_scope.clone();
-        let expected_policy_version = record.policy_version;
-        let expected_profile_hash = record.profile_hash.clone();
-        let expected_permission_mode = record.permission_mode.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.waiters
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(approval_id.clone(), sender);
-        if let Err(error) = core.begin_approval(record).await {
-            self.waiters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&approval_id);
+            .insert(
+                approval_id.clone(),
+                ApprovalWaiter {
+                    decision: sender,
+                    args: input.args,
+                    grant_eligible,
+                },
+            );
+        let _registration = WaiterRegistration {
+            waiters: &self.waiters,
+            id: &approval_id,
+        };
+        if let Err(error) = core.begin_approval(record.clone()).await {
             return ApprovalOutcome::Unavailable {
                 reason: error.to_string(),
             };
         }
-        let expires_at_ms = now.saturating_add(self.ttl_ms);
-        let wait = async {
-            tokio::select! {
-                decision = receiver => match decision {
-                    Ok(ApprovalDecisionKind::Approved) => ApprovalOutcome::Approved {
-                        approval_id: approval_id.clone(),
-                        args_digest: expected_digest,
-                        resource_scope: expected_scope,
-                        policy_version: expected_policy_version,
-                        profile_hash: expected_profile_hash,
-                        permission_mode: expected_permission_mode,
-                    },
-                    Ok(ApprovalDecisionKind::Denied) => ApprovalOutcome::Denied {
-                        reason: "approval denied by user".to_string(),
-                    },
-                    Ok(ApprovalDecisionKind::Expired) => ApprovalOutcome::Expired,
-                    Err(_) => ApprovalOutcome::Unavailable {
-                        reason: "approval waiter was dropped".to_string(),
-                    },
-                },
-                _ = tokio::time::sleep(Duration::from_millis(
-                    expires_at_ms.saturating_sub(now_ms()),
-                )) => {
-                    let decision = core.expire_approval(&approval_id).await;
-                    match decision {
-                        Ok(view) => match view.status {
-                            ApprovalStatus::Expired => ApprovalOutcome::Expired,
-                            ApprovalStatus::ApprovedPendingExecution => ApprovalOutcome::Approved {
-                                approval_id: view.record.approval_id.clone(),
-                                args_digest: view.record.args_digest.clone(),
-                                resource_scope: view.record.resource_scope.clone(),
-                                policy_version: view.record.policy_version,
-                                profile_hash: view.record.profile_hash.clone(),
-                                permission_mode: view.record.permission_mode.clone(),
-                            },
-                            ApprovalStatus::Denied => ApprovalOutcome::Denied {
-                                reason: view
-                                    .decision
-                                    .and_then(|decision| decision.reason)
-                                    .unwrap_or_else(|| "approval denied".to_string()),
-                            },
-                            ApprovalStatus::Pending => ApprovalOutcome::Unavailable {
-                                reason: "approval expiry did not resolve".to_string(),
-                            },
-                        },
-                        Err(error) => ApprovalOutcome::Unavailable {
-                            reason: error.to_string(),
-                        },
-                    }
-                }
-                _ = async {
-                    match signal {
-                        Some(token) => token.cancelled().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    self.waiters
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&approval_id);
-                    ApprovalOutcome::Unavailable {
-                        reason: "approval wait was cancelled".to_string(),
-                    }
-                }
+        if let Some((source, expires_at)) = grant
+            && now_ms() < expires_at
+            && !signal.as_ref().is_some_and(|token| token.is_cancelled())
+        {
+            let actor = format!("standing-grant:{source}");
+            if let Err(error) = core
+                .decide_approval(&approval_id, ApprovalDecisionKind::Approved, &actor, None)
+                .await
+            {
+                return ApprovalOutcome::Unavailable {
+                    reason: error.to_string(),
+                };
             }
-        };
-        wait.await
+        }
+        standing_grant::wait_for_decision(&core, record, receiver, signal).await
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request_entry(id: &str, approval_id: &str, expires_at_ms: u64) -> SessionEntry {
-        serde_json::from_value(serde_json::json!({
-            "type": "custom",
-            "customType": APPROVAL_REQUEST_CUSTOM_TYPE,
-            "id": id,
-            "data": {
-                "approvalId": approval_id,
-                "workUid": "uid-1",
-                "workId": 1,
-                "runId": "run-1",
-                "toolCallId": "call-1",
-                "tool": "bash",
-                "prompt": "first",
-                "reason": "policy",
-                "argsDigest": "digest",
-                "resourceScope": {},
-                "policyVersion": 1,
-                "profileHash": null,
-                "permissionMode": "workspace",
-                "createdAtMs": 10,
-                "expiresAtMs": expires_at_ms
-            }
-        }))
-        .expect("request entry")
-    }
-
-    fn decision_entry(id: &str, approval_id: &str, decision: &str, at: u64) -> SessionEntry {
-        serde_json::from_value(serde_json::json!({
-            "type": "custom",
-            "customType": APPROVAL_DECISION_CUSTOM_TYPE,
-            "id": id,
-            "data": {
-                "approvalId": approval_id,
-                "decision": decision,
-                "decidedBy": "user",
-                "decidedAtMs": at,
-                "reason": null
-            }
-        }))
-        .expect("decision entry")
-    }
-
-    #[test]
-    fn fold_keeps_the_first_request_and_first_decision() {
-        let entries = vec![
-            request_entry("e1", "a", 100),
-            request_entry("e2", "a", 200),
-            decision_entry("e3", "a", "denied", 30),
-            decision_entry("e4", "a", "approved", 40),
-            request_entry("e5", "b", 100),
-        ];
-        let views = fold_approvals(&entries, 50);
-        let a = views
-            .iter()
-            .find(|view| view.record.approval_id == "a")
-            .expect("a");
-        assert_eq!(a.record.prompt, "first");
-        assert_eq!(a.record.expires_at_ms, 100);
-        assert_eq!(a.status, ApprovalStatus::Denied);
-        assert_eq!(
-            a.decision.as_ref().map(|decision| decision.decision),
-            Some(ApprovalDecisionKind::Denied)
-        );
-
-        let expired = fold_approvals(&entries, 150)
-            .into_iter()
-            .find(|view| view.record.approval_id == "b")
-            .expect("b");
-        assert_eq!(expired.status, ApprovalStatus::Expired);
-        assert!(expired.decision.is_none());
-    }
-
-    #[test]
-    fn args_digest_is_canonical_and_sensitive() {
-        let first: JsonValue = serde_json::json!({"b": 1, "a": "x"});
-        // 同一参数值稳定；不同参数（含数字语义）必须不同。
-        assert_eq!(args_digest(&first), args_digest(&first.clone()));
-        assert_ne!(
-            args_digest(&first),
-            args_digest(&serde_json::json!({"a": "x", "b": 2}))
-        );
-        // JS 数字规则：1 与 1.0 序列化相同，摘要一致。
-        assert_eq!(
-            args_digest(&serde_json::json!({"n": 1})),
-            args_digest(&serde_json::json!({"n": 1.0}))
-        );
-        assert_eq!(args_digest(&first).len(), 64);
-    }
-}
+mod tests;

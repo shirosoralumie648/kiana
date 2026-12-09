@@ -1587,7 +1587,6 @@ export function formatUserAgent(identity) {
 }
 
 const NVIDIA_NIM_HOST = "integrate.api.nvidia.com";
-const OPENCODE_HOST = "opencode.ai";
 
 function matchesHost(baseUrl, expectedHost) {
 	try {
@@ -1605,14 +1604,6 @@ function isNvidiaNim(target) {
 	return target.provider === "nvidia" || matchesHost(target.baseUrl, NVIDIA_NIM_HOST);
 }
 
-function isOpenCode(target) {
-	return (
-		target.provider === "opencode" ||
-		target.provider === "opencode-go" ||
-		matchesHost(target.baseUrl, OPENCODE_HOST)
-	);
-}
-
 /** Provider attribution headers of an identity for a request target. */
 export function getAttributionHeaders(target, identity) {
 	const attribution = identity?.attribution;
@@ -1628,13 +1619,12 @@ export function getAttributionHeaders(target, identity) {
 		};
 	}
 	if (isNvidiaNim(target)) return { "X-BILLING-INVOKE-ORIGIN": name.charAt(0).toUpperCase() + name.slice(1) };
-	if (isOpenCode(target)) return { "x-opencode-client": name };
 	return {};
 }
 
-/** OpenCode's per-conversation routing header, or undefined for other targets. */
-export function getOpenCodeSessionHeaders(target, sessionId) {
-	return sessionId && isOpenCode(target) ? { "x-opencode-session": sessionId } : undefined;
+/** Compatibility stub: built-in OpenCode presets are removed, so this always returns undefined. */
+export function getOpenCodeSessionHeaders(_target, _sessionId) {
+	return undefined;
 }
 
 /** Default headers an identity adds to a request: `User-Agent` and provider attribution. */

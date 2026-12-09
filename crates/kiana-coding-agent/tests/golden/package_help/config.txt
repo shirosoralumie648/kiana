@@ -1,11 +1,22 @@
 Usage:
+  kiana config <get|set|unset|explain|validate|schema|backups|rollback> [options]
   kiana config [-l] [--approve|--no-approve]
 
-Open the resource configuration TUI to enable or disable package resources.
-Without -l, starts in global settings (~/.kiana/agent/settings.json).
-Press Tab in the TUI to switch between global and project-local modes.
+Settings subcommands (run "kiana config <subcommand> --help" for details):
+  get <key>         Read an effective or scoped setting value
+  set <key> <val>   Write a setting value (use --string or --json-value)
+  unset <key>       Remove a setting key from the target scope
+  explain <key>     Show which configuration layer defines a key
+  validate          Validate settings files and report diagnostics
+  schema            Export the settings JSON schema
+  backups           List settings backups for a scope
+  rollback          Restore settings from a previous backup
 
-Options:
+Without a subcommand, opens the deprecated package resource configuration TUI
+(prefer "kiana packages [-l]"). Without -l, starts in global settings
+(~/.kiana/agent/settings.json); press Tab to switch between global and project-local modes.
+
+Options (resource TUI):
   -l, --local       Edit project overrides (.kiana/settings.json)
   -a, --approve     Trust project-local files for this command with -l
   -na, --no-approve Ignore project-local files for this command with -l

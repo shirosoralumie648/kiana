@@ -51,13 +51,13 @@
 //!
 //! # 布局与失败模式
 //!
-//! - [`RenderShell::Default`]：`Spacer` + `BoxComponent`（背景随 partial / 成功 / 失败切换）
-//!   + 每张图片前的 `Spacer`；[`RenderShell::SelfRender`]：工具自己的 `Container` + 图片，
+//! - [`RenderShell::Default`] 使用 `Spacer`、`BoxComponent`（背景随 partial / 成功 / 失败切换）
+//!   和每张图片前的 `Spacer`。[`RenderShell::SelfRender`] 使用工具自己的 `Container` 和图片，
 //!   首行是否留空由 `render_self_shell` 决定。
 //! - 渲染器 panic 由 `catch_unwind_silent` 吞掉，退回兜底文本且不缓存 `last_component`；
 //!   这保证单个渲染器出错不会打断整个 TUI 渲染。
 //! - 主题未初始化时 `fg` / `bg` / `render_theme` 会 panic（TS 在这里同样抛异常），
-//!   宿主必须先调用 `kiana_theme::init_theme`。
+//!   宿主必须先调用 `kiana_tui::theme::init_theme`。
 //! - 图片只在终端支持图片协议、`show_images` 为真、且 data 与 MIME 都非空时创建；
 //!   非 PNG 图片需要 `kiana-core` 的 PNG 转码器，转码器注册成功后通过 `dirty` 标志
 //!   触发下一帧重建。
@@ -90,7 +90,6 @@ use crate::components::markdown_transform::catch_unwind_silent;
 
 /// TS `export type { ToolRenderers }`。
 pub use kiana_ext_api::tool_types::ToolRenderers;
-use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tools::render_utils::{format_tool_call_with_args, get_text_output};
 use kiana_tui::components::box_component::BoxComponent;
 use kiana_tui::components::image::{Image, ImageOptions, ImageTheme};
@@ -98,10 +97,12 @@ use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::terminal_image::get_capabilities;
+use kiana_tui::theme::{THEME, Theme, ThemeBg, ThemeColor};
 use kiana_tui::tui::{
     Component, Container, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType,
     dispatch_mouse_event,
 };
+use kiana_tui::ui_kit::key_hint;
 
 /// 无渲染器时的结果预览行数。
 const FALLBACK_PREVIEW_LINES: usize = 10;
@@ -109,13 +110,13 @@ const FALLBACK_PREVIEW_LINES: usize = 10;
 // 前景/背景着色的小包装。两者在主题未初始化时 panic：调用点都在渲染路径上，
 // 与 TS 在这里直接抛异常的行为一致，因此不返回 Result。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 fn bg(color: ThemeBg, text: &str) -> String {
-    kiana_theme::THEME
+    THEME
         .bg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -507,8 +508,8 @@ impl ToolExecutionComponent {
         self.tool_definition.is_some()
     }
 
-    fn render_theme() -> Arc<kiana_theme::theme::Theme> {
-        kiana_theme::THEME
+    fn render_theme() -> Arc<Theme> {
+        THEME
             .current()
             .expect("theme must be initialized before rendering (TS throws here)")
     }
@@ -653,7 +654,7 @@ impl ToolExecutionComponent {
 
     // 兜底调用头：标题 + 参数（折叠时是 `key=value` 预览，展开时逐项多行），由
     // kiana-tools 的 `format_tool_call_with_args` 生成；外层包装为非缓存区域。
-    fn create_call_fallback(&self, theme: &kiana_theme::theme::Theme) -> Box<dyn Component> {
+    fn create_call_fallback(&self, theme: &Theme) -> Box<dyn Component> {
         Box::new(Text::with_padding(
             format_tool_call_with_args(
                 &self.tool_name,
@@ -669,10 +670,7 @@ impl ToolExecutionComponent {
     // 兜底结果文本。输出为空时返回 None（调用方不添加结果子组件）；折叠时只取前
     // `FALLBACK_PREVIEW_LINES` 行，并在末尾追加 "... (N more lines, <展开快捷键>)"。
     // 行数按 `\n` 切分：末尾换行会产生一个空行并计入总数。
-    fn create_result_fallback(
-        &self,
-        theme: &kiana_theme::theme::Theme,
-    ) -> Option<Box<dyn Component>> {
+    fn create_result_fallback(&self, theme: &Theme) -> Option<Box<dyn Component>> {
         let output = self.get_text_output();
         if output.is_empty() {
             return None;
@@ -695,7 +693,7 @@ impl ToolExecutionComponent {
                 &format!("\n... ({remaining} more lines,"),
             ));
             text.push(' ');
-            text.push_str(&kiana_ui_kit::key_hint("app.tools.expand", "to expand"));
+            text.push_str(&key_hint("app.tools.expand", "to expand"));
             text.push_str(&theme.fg(ThemeColor::Muted, ")"));
         }
         Some(Box::new(Text::with_padding(text, 0, 0)))
@@ -819,7 +817,7 @@ impl ToolExecutionComponent {
 
     // 无 toolDefinition 时的整行文本：标题 + 缩进 2 空格的 pretty JSON 参数 + 文本输出。
     // 该文本整体放进 content_text（可点击展开的 ContentTextRegion），不做按行折叠。
-    fn format_tool_execution(&self, theme: &kiana_theme::theme::Theme) -> String {
+    fn format_tool_execution(&self, theme: &Theme) -> String {
         let mut text = theme.fg(ThemeColor::ToolTitle, &theme.bold(&self.tool_name));
         let content = kiana_json::js_object::stringify_pretty(&self.args, 2);
         if !content.is_empty() {

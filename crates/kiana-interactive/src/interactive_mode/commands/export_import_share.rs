@@ -34,7 +34,7 @@ use kiana_json::js_trim;
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
 use kiana_session_core::session_cwd::format_missing_session_cwd_prompt;
 use kiana_tui::components::spacer::Spacer;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use crate::bug_report::{BugReportContext, report_bug};
 use crate::interactive_mode::extension_ui::widgets::TuiArcAdapter;
@@ -42,14 +42,13 @@ use crate::session_share::{
     SHARE_CONFIRMATION_CONFIRM, SessionShareContext, share_confirmation_options, share_session,
     summarize_session_for_share,
 };
-use crate::tui_renderer::InteractiveTuiReference;
 
 use super::super::InteractiveMode;
 use super::{is_js_whitespace, js_trim_start};
 
 /// 按主题给文本着色；主题未初始化时 panic（TS 在同样位置抛错）。
-fn fg(color: kiana_theme::theme_tokens::ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+fn fg(color: kiana_tui::theme::theme_tokens::ThemeColor, text: &str) -> String {
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -76,7 +75,7 @@ impl InteractiveMode {
             session.export_to_html(
                 output_path.clone(),
                 Some(kiana_session::agent_session::ExportThemeOptions {
-                    theme_name: kiana_theme::THEME.name().ok().flatten(),
+                    theme_name: kiana_tui::theme::THEME.name().ok().flatten(),
                 }),
             )
         };
@@ -143,8 +142,7 @@ impl InteractiveMode {
                             "Failed to import session",
                             &error.to_string(),
                             None,
-                        )
-                        .await;
+                        );
                     }
                 }
             }
@@ -156,8 +154,7 @@ impl InteractiveMode {
                     "Failed to import session",
                     &error.to_string(),
                     None,
-                )
-                .await;
+                );
             }
         }
     }
@@ -365,7 +362,7 @@ impl InteractiveMode {
                         chat.add_child(Box::new(ThemedText::with_padding(
                             Box::new(move || {
                                 fg(
-                                    kiana_theme::theme_tokens::ThemeColor::Dim,
+                                    kiana_tui::theme::theme_tokens::ThemeColor::Dim,
                                     &format!("Session name: {current_name}"),
                                 )
                             }),
@@ -402,7 +399,7 @@ impl InteractiveMode {
             chat.add_child(Box::new(ThemedText::with_padding(
                 Box::new(move || {
                     fg(
-                        kiana_theme::theme_tokens::ThemeColor::Dim,
+                        kiana_tui::theme::theme_tokens::ThemeColor::Dim,
                         &format!("Session name set: {display_name}"),
                     )
                 }),
@@ -437,10 +434,7 @@ impl InteractiveMode {
     /// 每次都新建一个 `TuiArcAdapter` 包住当前渲染器的 `InteractiveTuiReference`，
     /// 因此拿到的句柄只在本次命令期间有效；渲染器仍由 `inner` 持有 `Rc`，不会悬空。
     fn tui_handle(&self) -> Rc<std::cell::RefCell<dyn kiana_tui::tui::Tui>> {
-        let renderer = Rc::clone(&self.inner.borrow().renderer);
-        Rc::new(std::cell::RefCell::new(TuiArcAdapter::new(
-            InteractiveTuiReference::new(renderer),
-        )))
+        Rc::new(std::cell::RefCell::new(TuiArcAdapter::new(self)))
     }
 
     /// `handleExportCommand` 的测试接缝。
@@ -487,12 +481,8 @@ impl InteractiveMode {
 }
 
 /// `JSON.stringify(value)`（字符串）。
-///
-/// `serde_json` 与 `JSON.stringify` 对本函数接受的 `&str` 输出一致（转义引号、反斜杠、
-/// 控制字符）。序列化本身不会失败，`unwrap_or_else` 只是兜底，用最小合法 JSON 字符串
-/// 保证提示文案不会 panic。
 fn json_stringify(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+    kiana_json::js_string::js_quote(value)
 }
 
 /// `getPathCommandArgument(text, command)`：命令后第一个参数（支持引号）。

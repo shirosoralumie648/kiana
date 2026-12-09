@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::events::{ExtensionEvent, UIPromptKind, UIPromptReason, UIPromptStartEventType};
-use kiana_ext_api::ui::{CustomFactory, ExtensionUiContext};
+#[cfg(feature = "tui")]
+use kiana_ext_api::ui::CustomFactory;
+use kiana_ext_api::ui::ExtensionUiContext;
 use kiana_extensions::runner::noop_ui::no_op_ui_context;
 use kiana_extensions::runner::ui_prompt::{
     ActivePrompt, DeferredScheduler, UiPromptContext, UiPromptHost, UiPromptScheduler,
@@ -118,6 +120,7 @@ fn setup() -> (
     (context, host, scheduler)
 }
 
+#[cfg(feature = "tui")]
 fn custom_factory() -> CustomFactory {
     Arc::new(|_tui, _theme, _keybindings, _done| Box::pin(std::future::pending()))
 }
@@ -212,13 +215,14 @@ async fn pre_aborted_signal_still_emits_the_start_end_pair() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn emits_the_kind_for_all_five_blocking_prompts_and_omits_empty_titles() {
+async fn emits_the_kind_for_each_blocking_prompt_and_omits_empty_titles() {
     let (context, host, scheduler) = setup();
 
     assert_eq!(context.select("", &[], None).await, None);
     assert!(!context.confirm("", "message", None).await);
     assert_eq!(context.input("", None, None).await, None);
     assert_eq!(context.editor("", None).await, None);
+    #[cfg(feature = "tui")]
     let _ = context.custom(custom_factory(), None).await;
     scheduler.run_all();
 
@@ -233,7 +237,9 @@ async fn emits_the_kind_for_all_five_blocking_prompts_and_omits_empty_titles() {
             end(UIPromptKind::Input, None),
             start(UIPromptKind::Editor, None),
             end(UIPromptKind::Editor, None),
+            #[cfg(feature = "tui")]
             start(UIPromptKind::Custom, None),
+            #[cfg(feature = "tui")]
             end(UIPromptKind::Custom, None),
         ]
     );
@@ -260,6 +266,7 @@ async fn keeps_non_empty_titles_on_the_events() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[tokio::test(flavor = "current_thread")]
 async fn nesting_emits_only_the_outer_pair() {
     let (context, host, scheduler) = setup();
@@ -468,4 +475,70 @@ async fn the_default_scheduler_never_emits_on_the_current_synchronous_stack() {
             end(UIPromptKind::Select, Some("Deferred")),
         ]
     );
+}
+
+#[cfg(not(feature = "tui"))]
+#[tokio::test(flavor = "current_thread")]
+async fn headless_js_ui_delivers_text_dialogs() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let generation = kiana_extensions::Generation::new().expect("generation");
+            let engine = generation.engine();
+            let (ui, host, scheduler) = setup();
+            let handle = kiana_extensions::runner::context::register_ui_context(ui);
+            engine
+                .eval_script::<()>(
+                    &format!("globalThis.ui = __kiana_ctx_make_ui({handle});"),
+                    "<headless-ui>",
+                )
+                .expect("make UI");
+            engine
+                .eval_script::<()>(
+                    r#"
+                ui.setStatus("state", "waiting");
+                ui.setWidget("state", ["waiting"]);
+                ui.setEditorText("text");
+                ui.confirm("Proceed?", "message").then((result) => {
+                    globalThis.confirmed = result;
+                });
+                "#,
+                    "<headless-ui>",
+                )
+                .expect("call UI");
+            let confirmed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    engine.try_drain_completions();
+                    let result: Option<bool> = engine
+                        .eval_script("globalThis.confirmed", "<headless-ui>")
+                        .expect("read result");
+                    if let Some(result) = result {
+                        break result;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dialog resolves");
+            assert!(!confirmed);
+            scheduler.run_all();
+            assert_eq!(
+                host.events(),
+                [
+                    start(UIPromptKind::Confirm, Some("Proceed?")),
+                    end(UIPromptKind::Confirm, Some("Proceed?")),
+                ]
+            );
+            let shortcut: String = engine
+                .eval_script(
+                    r#"__kiana_virtual["@earendil-works/kiana-tui"].Key.ctrlShift("u")"#,
+                    "<headless-ui>",
+                )
+                .expect("shortcut helper");
+            assert_eq!(shortcut, "ctrl+shift+u");
+            let native_tui: String = engine
+                .eval_script("typeof __kiana_tui_native", "<headless-ui>")
+                .expect("inspect TUI installation");
+            assert_eq!(native_tui, "undefined");
+        })
+        .await;
 }

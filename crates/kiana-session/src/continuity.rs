@@ -40,7 +40,7 @@
 //!
 //! 分项独立开启时只创建对应子目录（目录仍是懒创建）。
 //!
-//! 后台任务的 journal/notifier 使用 `kiana-durable` 上的
+//! 后台任务的 journal/notifier 使用 `kiana_core::storage` 上的
 //! [`DurableTaskJournal`]（见 `background::durable`）：每个会话一个 durable JSONL
 //! 存储，记录、attempt 计数与终态通知都由 durable 事务持久化，进程重启后
 //! `BackgroundTaskManager::sweep` 能按持久记录恢复或 terminalize。
@@ -209,7 +209,7 @@ impl ContinuityOptions {
     ///
     /// 总开关 `KIANA_CONTINUITY` 只提供默认值：真值时五个分项默认全开，否则默认全关。
     /// `KIANA_CONTINUITY_EXECUTION`/`_CHECKPOINTS`/`_BACKGROUND`/`_WORK`/`_ACCEPTANCE`
-    /// 是显式分项开关（真值语义见 [`env_truthy`]）：显式值优先于总开关默认值，因此
+    /// 是显式分项开关（真值语义见 `env_truthy`）：显式值优先于总开关默认值，因此
     /// 总开关未设置或为假时，一个显式真值的分项也能单独启用，其余分项保持关闭。
     /// 五个分项最终都关闭时返回 `None`。
     ///
@@ -1099,7 +1099,7 @@ mod tests {
         };
         let runtime = ContinuityRuntime::new(options.clone());
         let store = runtime.work_store().expect("work store").clone();
-        // 打开 per-session 目录，取得 `owner.json` + `flock` 租约。
+        // 打开 per-session 目录，取得 `owner.json` 与文件锁 租约。
         store
             .allocate_work_id("session-lease")
             .await
@@ -1413,54 +1413,43 @@ mod tests {
         assert!(ContinuityOptions::from_settings(None).is_none());
     }
 
-    /// 测试期间临时设置环境变量；drop 时恢复原值。
-    struct EnvVarGuard {
-        name: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
+    const CONTINUITY_TEST_CHILD: &str = "KIANA_TEST_CONTINUITY_CHILD";
 
-    impl EnvVarGuard {
-        fn set(name: &'static str, value: &str) -> Self {
-            let previous = std::env::var_os(name);
-            // SAFETY: 只修改本用例独占的 `KIANA_CONTINUITY_*` 变量，并在 drop 时恢复。
-            unsafe { std::env::set_var(name, value) };
-            Self { name, previous }
+    fn run_with_continuity_env(test: &str, overrides: &[(&str, &str)]) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &format!("continuity::tests::{test}")])
+            .env(CONTINUITY_TEST_CHILD, "1");
+        for key in [
+            "KIANA_CONTINUITY",
+            "KIANA_CONTINUITY_EXECUTION",
+            "KIANA_CONTINUITY_CHECKPOINTS",
+            "KIANA_CONTINUITY_BACKGROUND",
+            "KIANA_CONTINUITY_WORK",
+            "KIANA_CONTINUITY_ACCEPTANCE",
+        ] {
+            child.env_remove(key);
         }
-
-        /// 删除变量；drop 时恢复进入用例前的值。
-        fn remove(name: &'static str) -> Self {
-            let previous = std::env::var_os(name);
-            // SAFETY: 同上。
-            unsafe { std::env::remove_var(name) };
-            Self { name, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            // SAFETY: 同上；恢复进入用例前的值。
-            match &self.previous {
-                Some(value) => unsafe { std::env::set_var(self.name, value) },
-                None => unsafe { std::env::remove_var(self.name) },
-            }
-        }
-    }
-
-    /// 串行化会修改进程级环境变量的用例（`cargo test` 的线程模型下尤其重要；
-    /// nextest 默认每个用例独立进程）。
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        assert!(
+            child
+                .envs(overrides.iter().copied())
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     /// 回归（第六轮评审 finding #8）：settings 提供 `continuity` 时，
     /// `KIANA_CONTINUITY_WORK=0` 仍必须能单独关闭 Work。
     #[test]
     fn settings_options_still_honor_environment_kill_switches() {
-        let _serial = env_lock();
+        if std::env::var_os(CONTINUITY_TEST_CHILD).is_none() {
+            let test = "settings_options_still_honor_environment_kill_switches";
+            run_with_continuity_env(test, &[]);
+            run_with_continuity_env(test, &[("KIANA_CONTINUITY_WORK", "0")]);
+            run_with_continuity_env(test, &[("KIANA_CONTINUITY_WORK", "1")]);
+            return;
+        }
         let temp = tempfile::tempdir().expect("tempdir");
         let options = ContinuityOptions::from_settings(Some(&serde_json::json!({
             "enabled": true,
@@ -1470,20 +1459,16 @@ mod tests {
         .expect("enabled");
         assert!(options.work);
 
-        let guard = EnvVarGuard::set("KIANA_CONTINUITY_WORK", "0");
-        let overridden = options.clone().with_env_overrides();
-        assert!(
-            !overridden.work,
-            "the environment kill-switch must not be ignored when settings exist"
+        let overridden = options.with_env_overrides();
+        assert_eq!(
+            overridden.work,
+            std::env::var("KIANA_CONTINUITY_WORK").as_deref() != Ok("0"),
+            "only the disabling value should turn Work off"
         );
         assert!(
             overridden.background,
             "unrelated capabilities keep their settings value"
         );
-        drop(guard);
-
-        assert!(options.with_env_overrides().work);
-
         // settings 显式关闭的能力不能被环境变量重新打开（环境只是 kill-switch）。
         let disabled = ContinuityOptions::from_settings(Some(&serde_json::json!({
             "enabled": true,
@@ -1492,12 +1477,10 @@ mod tests {
         })))
         .expect("enabled");
         assert!(!disabled.work);
-        let guard = EnvVarGuard::set("KIANA_CONTINUITY_WORK", "1");
         assert!(
             !disabled.with_env_overrides().work,
             "the environment must not re-enable a settings-disabled capability"
         );
-        drop(guard);
     }
 
     /// `from_env` 的纯核心：总开关未设置时，一个显式分项真值即可启用该分项。
@@ -1552,23 +1535,19 @@ mod tests {
     /// 生产路径：总开关未设置时，`KIANA_CONTINUITY_CHECKPOINTS=1` 也能单独生效。
     #[test]
     fn from_env_enables_one_feature_without_the_master_switch() {
-        let _serial = env_lock();
-        let _master = EnvVarGuard::remove("KIANA_CONTINUITY");
-        let _execution = EnvVarGuard::remove("KIANA_CONTINUITY_EXECUTION");
-        let _background = EnvVarGuard::remove("KIANA_CONTINUITY_BACKGROUND");
-        let _work = EnvVarGuard::remove("KIANA_CONTINUITY_WORK");
-        let _acceptance = EnvVarGuard::remove("KIANA_CONTINUITY_ACCEPTANCE");
-        let checkpoints = EnvVarGuard::set("KIANA_CONTINUITY_CHECKPOINTS", "1");
-
+        if std::env::var_os(CONTINUITY_TEST_CHILD).is_none() {
+            let test = "from_env_enables_one_feature_without_the_master_switch";
+            run_with_continuity_env(test, &[("KIANA_CONTINUITY_CHECKPOINTS", "1")]);
+            run_with_continuity_env(
+                test,
+                &[
+                    ("KIANA_CONTINUITY", "0"),
+                    ("KIANA_CONTINUITY_CHECKPOINTS", "on"),
+                ],
+            );
+            return;
+        }
         let options = ContinuityOptions::from_env().expect("checkpoint alone");
-        assert!(options.checkpoints);
-        assert!(!options.execution && !options.background && !options.work && !options.acceptance);
-        drop(checkpoints);
-
-        // 显式分项优先于总开关的默认值：总开关 0 时只有 checkpoint 开启。
-        let _master_off = EnvVarGuard::set("KIANA_CONTINUITY", "0");
-        let _checkpoints = EnvVarGuard::set("KIANA_CONTINUITY_CHECKPOINTS", "on");
-        let options = ContinuityOptions::from_env().expect("explicit feature wins");
         assert!(options.checkpoints);
         assert!(!options.execution && !options.background && !options.work && !options.acceptance);
     }

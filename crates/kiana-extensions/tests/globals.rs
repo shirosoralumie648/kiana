@@ -11,9 +11,13 @@ use kiana_extensions::loader::js_host;
 use support::{Harness, run_local};
 
 fn node_harness() -> Harness {
+    node_harness_with_config(js_host::JsHostConfig::trusted_compatibility())
+}
+
+fn node_harness_with_config(config: js_host::JsHostConfig) -> Harness {
     let harness = Harness::new();
     js_host::install_intl(&harness.engine).expect("install intl");
-    js_host::install(&harness.engine).expect("install node globals");
+    js_host::install_with_config(&harness.engine, config).expect("install node globals");
     harness
 }
 
@@ -649,4 +653,254 @@ fn installs_a_working_webassembly_backend() {
     let probe: String = harness
         .eval::<String>("globalThis.__wasmProbe === undefined ? 'none' : globalThis.__wasmProbe");
     assert_eq!(probe, "ok:9");
+}
+
+#[cfg(feature = "webassembly")]
+#[test]
+fn wasm_import_runs_in_the_calling_js_context() {
+    let host = kiana_extensions::ExtensionHost::new().unwrap();
+    let answer = host
+        .engine()
+        .with_js(|ctx| {
+            ctx.eval::<i32, _>(
+                r#"
+        const bytes = new Uint8Array([
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127,
+            2,7,1,1,109,1,102,0,0, 3,2,1,0,
+            7,7,1,3,114,117,110,0,1, 10,6,1,4,0,16,0,11
+        ]);
+        new WebAssembly.Instance(new WebAssembly.Module(bytes), {m:{f:()=>42}}).exports.run()
+    "#,
+            )
+        })
+        .unwrap();
+    assert_eq!(answer, 42);
+}
+
+#[test]
+fn native_default_denies_process_authority_and_freezes_bridges() {
+    let harness = node_harness_with_config(js_host::JsHostConfig::default());
+    assert!(harness.eval::<bool>(
+        r#"(() => {
+            const host = __kiana_host;
+            const cwd = host.cwd;
+            const descriptor = Object.getOwnPropertyDescriptor(globalThis, "__kiana_host");
+            const replacement = Reflect.set(globalThis, "__kiana_host", {});
+            const memberReplacement = Reflect.set(host, "cwd", () => "spoofed");
+            const deleted = Reflect.deleteProperty(globalThis, "__kiana_host");
+            return Object.isFrozen(__kiana) && Object.isFrozen(host)
+                && !descriptor.writable && !descriptor.configurable
+                && !replacement && !memberReplacement && !deleted
+                && host === __kiana_host && host.cwd === cwd;
+        })()"#,
+    ));
+    assert_eq!(harness.eval::<i32>("Object.keys(process.env).length"), 0);
+    assert_eq!(
+        harness.eval::<String>(
+            r#"try { process.kill(process.pid, "SIGTERM"); } catch (e) { e.code; }"#
+        ),
+        "ESRCH"
+    );
+    assert_eq!(
+        harness.eval::<String>(r#"try { __kiana_host.spawnSync("{}"); } catch (e) { e.code; }"#,),
+        "EACCES"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn filesystem_checks_cover_sync_and_async_paths_and_virtual_cwd() {
+    run_local(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().canonicalize().unwrap();
+        let allowed = parent.join("allowed");
+        let outside = parent.join("outside");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(allowed.join("in.txt"), "allowed").unwrap();
+        std::fs::write(outside.join("out.txt"), "outside").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, allowed.join("linked")).unwrap();
+        let mut config = js_host::JsHostConfig::default();
+        config.capabilities.fs_read_roots.push(allowed.clone());
+        config.capabilities.fs_write_roots.push(allowed.clone());
+        let harness = node_harness_with_config(config);
+        let initial_cwd = std::env::current_dir().unwrap();
+        let first_scope = parent.join("first.js?v=1-1").to_string_lossy().into_owned();
+        let second_scope = parent.join("second.js?v=1-2").to_string_lossy().into_owned();
+        let directory = serde_json::Value::String(allowed.to_string_lossy().into_owned());
+        let script = format!("process.chdir({directory}); process.cwd()");
+        assert_eq!(
+            harness.engine.eval_script::<String>(&script, &first_scope).unwrap(),
+            allowed.to_string_lossy()
+        );
+        assert_eq!(
+            harness.engine.eval_script::<String>("process.cwd()", &second_scope).unwrap(),
+            initial_cwd.to_string_lossy()
+        );
+        assert_eq!(std::env::current_dir().unwrap(), initial_cwd);
+        let script = r#"(() => {
+            const fs = __kiana_node_shims.fs;
+            const codes = [];
+            for (const invoke of [
+                () => fs.readFileSync("../outside/out.txt"),
+                () => fs.writeFileSync("../outside/new.txt", "forbidden"),
+                () => fs.mkdtempSync(process.cwd()),
+            ]) {
+                try { invoke(); codes.push("granted"); } catch (e) { codes.push(e.code); }
+            }
+            fs.writeFileSync("created.txt", "created");
+            return JSON.stringify([fs.readFileSync("in.txt", "utf8"), ...codes]);
+        })()"#;
+        assert_eq!(
+            harness.engine.eval_script::<String>(script, &first_scope).unwrap(),
+            r#"["allowed","EACCES","EACCES","EACCES"]"#
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            harness.engine.eval_script::<String>(
+                r#"try { __kiana_node_shims.fs.readFileSync("linked/out.txt"); } catch (e) { e.code; }"#,
+                &first_scope,
+            ).unwrap(),
+            "EACCES"
+        );
+        harness.engine.eval_script::<()>(
+            r#"__kiana_node_shims.fs.promises.writeFile("../outside/out.txt", "changed").then(
+                () => { globalThis.fsResult = "granted"; },
+                (e) => { globalThis.fsResult = e.code; }
+            );"#,
+            &first_scope,
+        ).unwrap();
+        assert!(harness.drive_until(Duration::from_secs(2), |h| h.eval::<bool>(
+            "typeof fsResult === 'string'"
+        )).await);
+        assert_eq!(harness.eval::<String>("fsResult"), "EACCES");
+        assert_eq!(std::fs::read_to_string(allowed.join("created.txt")).unwrap(), "created");
+        assert_eq!(std::fs::read_to_string(outside.join("out.txt")).unwrap(), "outside");
+        assert!(!outside.join("new.txt").exists());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fetch_denies_metadata_even_with_an_explicit_host_grant() {
+    run_local(async {
+        let mut config = js_host::JsHostConfig::default();
+        config.capabilities.allowed_hosts = vec![
+            "169.254.169.254".into(),
+            "fd00:ec2::254".into(),
+            "metadata.google.internal".into(),
+        ];
+        let harness = node_harness_with_config(config);
+        harness.eval::<()>(
+            r#"Promise.all([
+                "http://169.254.169.254/",
+                "http://[fd00:ec2::254]/",
+                "http://metadata.google.internal/",
+                "http://127.0.0.1/",
+            ].map(url => fetch(url).then(() => "granted", e => e.cause?.code)))
+                .then(codes => { globalThis.fetchCodes = JSON.stringify(codes); });"#,
+        );
+        assert!(
+            harness
+                .drive_until(Duration::from_secs(2), |h| h
+                    .eval::<bool>("typeof fetchCodes === 'string'"))
+                .await
+        );
+        assert_eq!(
+            harness.eval::<String>("fetchCodes"),
+            r#"["EACCES","EACCES","EACCES","EACCES"]"#
+        );
+    })
+    .await;
+}
+
+#[test]
+fn decompression_rejects_output_over_the_limit() {
+    let mut config = js_host::JsHostConfig::default();
+    config.max_decompress_bytes = 32;
+    let harness = node_harness_with_config(config);
+    assert_eq!(
+        harness.eval::<i32>(
+            r#"(() => {
+            const zlib = __kiana_node_shims.zlib;
+            return zlib.gunzipSync(zlib.gzipSync(Buffer.alloc(32, 65))).length;
+        })()"#,
+        ),
+        32
+    );
+    assert!(
+        harness
+            .expect_error(
+                r#"(() => {
+            const zlib = __kiana_node_shims.zlib;
+            return zlib.gunzipSync(zlib.gzipSync(Buffer.alloc(8 * 1024, 65)));
+        })()"#,
+            )
+            .message
+            .contains("decompressed output exceeds 32 bytes")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn child_signals_require_the_owning_module_graph() {
+    run_local(async {
+        let mut config = js_host::JsHostConfig::default();
+        config.capabilities.shell_exec = true;
+        let harness = node_harness_with_config(config);
+        let owner = "/extension/entry.js?v=1-1";
+        let dependency = "/extension/dep.js?v=1-1";
+        let other = "/different/entry.js?v=1-2";
+        harness
+            .engine
+            .eval_script::<()>(
+                r#"
+                __kiana.promise("child.spawn", {
+                    command: "/bin/sleep",
+                    args: ["5"],
+                    options: {},
+                    onEvent(event) {
+                        if (event.type === "close") globalThis.childClosed = true;
+                    },
+                }).then(child => { globalThis.activeChild = child; });
+                "#,
+                owner,
+            )
+            .unwrap();
+        assert!(
+            harness
+                .drive_until(Duration::from_secs(2), |h| h
+                    .eval::<bool>("typeof activeChild !== 'undefined'"))
+                .await
+        );
+        assert_eq!(
+            harness
+                .engine
+                .eval_script::<String>(
+                    r#"
+                    (() => {
+                        const usable = __kiana_host.spawnKill(activeChild.handle, "SIGTERM");
+                        try { return "granted " + process.kill(activeChild.pid, "SIGTERM"); }
+                        catch (error) { return [usable, error.code].join(":"); }
+                    })()
+                    "#,
+                    other,
+                )
+                .unwrap(),
+            "false:ESRCH"
+        );
+        assert!(
+            harness
+                .engine
+                .eval_script::<bool>("process.kill(activeChild.pid, 'SIGTERM')", dependency)
+                .unwrap()
+        );
+        assert!(
+            harness
+                .drive_until(Duration::from_secs(2), |h| h
+                    .eval::<bool>("globalThis.childClosed === true"))
+                .await
+        );
+    })
+    .await;
 }

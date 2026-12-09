@@ -240,6 +240,60 @@ fn compares_versions_by_major_minor_patch() {
     assert_eq!(compare_versions(&c, &a), 1);
 }
 
+#[test]
+fn compares_and_filters_numeric_versions_and_prereleases() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("CHANGELOG.md");
+    std::fs::write(
+        &path,
+        "## v0.9.0\n## [v0.10.0-rc.10]\n## 0.10.0\n## 0.10.0-rc.2\n",
+    )
+    .expect("write changelog");
+    let entries = parse_changelog(&path);
+
+    let mut sorted = entries.clone();
+    sorted.sort_by(|left, right| compare_versions(right, left).cmp(&0));
+    let headings: Vec<_> = sorted.iter().map(|entry| entry.content.as_str()).collect();
+    assert_eq!(
+        headings,
+        [
+            "## 0.10.0",
+            "## [v0.10.0-rc.10]",
+            "## 0.10.0-rc.2",
+            "## v0.9.0"
+        ]
+    );
+
+    let newer = get_new_entries(&entries, "v0.10.0-rc.2+local");
+    let headings: Vec<_> = newer.iter().map(|entry| entry.content.as_str()).collect();
+    assert_eq!(headings, ["## [v0.10.0-rc.10]", "## 0.10.0"]);
+    assert!(get_new_entries(&entries, "0.10.0+local").is_empty());
+    assert_eq!(
+        normalize_changelog_links("[Guide](README.md)", &newer[0]),
+        "[Guide](https://github.com/shirosoralumie648/kiana/blob/v0.10.0-rc.10/packages/coding-agent/README.md)"
+    );
+}
+
+#[test]
+fn compares_large_prerelease_identifiers_exactly() {
+    let older = ChangelogEntry {
+        major: 1,
+        content: "## 1.0.0-rc.9007199254740992".to_owned(),
+        ..ChangelogEntry::default()
+    };
+    let newer = ChangelogEntry {
+        major: 1,
+        content: "## 1.0.0-rc.9007199254740993".to_owned(),
+        ..ChangelogEntry::default()
+    };
+
+    assert!(compare_versions(&newer, &older) > 0);
+    assert_eq!(
+        get_new_entries(std::slice::from_ref(&newer), "1.0.0-rc.9007199254740992"),
+        [newer]
+    );
+}
+
 fn sample_entries() -> Vec<ChangelogEntry> {
     vec![
         ChangelogEntry {

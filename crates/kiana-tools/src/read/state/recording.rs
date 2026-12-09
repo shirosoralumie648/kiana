@@ -1,0 +1,164 @@
+use super::*;
+
+impl ReadScope {
+    pub(crate) fn check_remote_read(&self, path: &Path, contents: &[u8]) -> PriorReadStatus {
+        let state = self.lock_state();
+        let Some(entry) = state.remote.get(path) else {
+            return PriorReadStatus::Missing;
+        };
+        if entry.record.content_hash != fingerprint_bytes(contents) {
+            PriorReadStatus::Changed("content hash changed".to_owned())
+        } else if !entry.record.text {
+            PriorReadStatus::NotText
+        } else {
+            PriorReadStatus::Fresh(entry.record.clone())
+        }
+    }
+
+    pub(super) fn store_remote(
+        &self,
+        mut record: ReadRecord,
+        selection: Option<ReadSelection>,
+    ) -> (ReadRecord, bool) {
+        let mut state = self.lock_state();
+        let unchanged = state.remote.get(&record.real_path).is_some_and(|entry| {
+            if entry.record.content_hash != record.content_hash {
+                return false;
+            }
+            for range in &entry.record.ranges {
+                merge_range(&mut record.ranges, *range);
+            }
+            record.text |= entry.record.text;
+            selection.is_some() && entry.selection == selection
+        });
+        if state.remote.len() >= MAX_READ_RECORDS
+            && !state.remote.contains_key(&record.real_path)
+            && let Some(oldest) = state.remote.keys().next().cloned()
+        {
+            state.remote.remove(&oldest);
+        }
+        state.remote.insert(
+            record.real_path.clone(),
+            ReadStateEntry {
+                record: record.clone(),
+                selection,
+            },
+        );
+        (record, unchanged)
+    }
+
+    /// 与 [`Self::store`] 相同，但使用调用方预先算好的内容指纹与行数。
+    ///
+    /// 压缩恢复只需要校验指纹，不应为了重新计算哈希把大文件整体读进内存；调用方用
+    /// [`fingerprint_file`] 流式计算后再走这里。
+    pub(in crate::read) fn store_digest(
+        &self,
+        absolute_path: &Path,
+        content_hash: u64,
+        line_count: u64,
+        ranges: Vec<LineRange>,
+        text: bool,
+        selection: Option<ReadSelection>,
+    ) -> Option<(ReadRecord, bool)> {
+        if self.remote {
+            let record = ReadRecord {
+                dev: 0,
+                ino: 0,
+                real_path: absolute_path.to_owned(),
+                mtime: None,
+                size: 0,
+                content_hash,
+                line_count,
+                ranges: normalize_ranges(ranges, line_count),
+                text,
+                captured_at_ms: now_epoch_millis(),
+            };
+            return Some(self.store_remote(record, selection));
+        }
+        let real_path = kiana_sandbox::resolve_real_path(absolute_path).ok()?;
+        let (metadata, (dev, ino)) = metadata_with_identity(&real_path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        if ino == 0 {
+            // FAT/exFAT/SMB 等文件系统不提供可靠 inode；宁可让写入门禁拒绝，也不猜。
+            return None;
+        }
+        let identity = FileIdentity { dev, ino };
+        let mtime = metadata.modified().ok();
+        let size = metadata.len();
+        let ranges = normalize_ranges(ranges, line_count);
+
+        let mut map = self.lock_state();
+        // 同一路径现在指向不同 inode：旧快照已经失效（文件被替换）。
+        if let Some(previous) = map.by_path.get(&real_path).copied()
+            && previous != identity
+        {
+            map.by_identity.remove(&previous);
+        }
+
+        let mut unchanged = false;
+        let record = match map.by_identity.get(&identity) {
+            Some(entry)
+                if entry.record.size == size
+                    && entry.record.mtime == mtime
+                    && entry.record.content_hash == content_hash =>
+            {
+                let existing = &entry.record;
+                unchanged = selection.is_some()
+                    && entry.selection == selection
+                    && existing.real_path == real_path;
+                // 同一份字节的再次读取：保留既有范围（sticky 语义），仅并集新范围。
+                let mut merged = existing.ranges.clone();
+                if text {
+                    for range in ranges {
+                        merge_range(&mut merged, range);
+                    }
+                }
+                ReadRecord {
+                    dev,
+                    ino,
+                    real_path: real_path.clone(),
+                    mtime,
+                    size,
+                    content_hash,
+                    line_count,
+                    ranges: merged,
+                    text: existing.text || text,
+                    captured_at_ms: now_epoch_millis(),
+                }
+            }
+            _ => ReadRecord {
+                dev,
+                ino,
+                real_path: real_path.clone(),
+                mtime,
+                size,
+                content_hash,
+                line_count,
+                ranges,
+                text,
+                captured_at_ms: now_epoch_millis(),
+            },
+        };
+
+        if map.by_identity.len() >= MAX_READ_RECORDS
+            && !map.by_identity.contains_key(&identity)
+            && let Some(oldest) = map.by_identity.keys().next().copied()
+        {
+            map.by_identity.remove(&oldest);
+            // `by_path` 只做路径 → 身份的索引；身份被淘汰后必须同步清除，否则下次读取
+            // 该路径会命中指向已删除记录的索引（或被误判为同一文件）。
+            map.by_path.retain(|_, identity| *identity != oldest);
+        }
+        map.by_path.insert(real_path, identity);
+        map.by_identity.insert(
+            identity,
+            ReadStateEntry {
+                record: record.clone(),
+                selection,
+            },
+        );
+        Some((record, unchanged))
+    }
+}

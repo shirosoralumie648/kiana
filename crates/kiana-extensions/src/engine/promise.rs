@@ -43,8 +43,7 @@
 //! 3. handler 在 `spawn_local` 之前用 `HostCall::payload_json` 解析 payload；任务结束后
 //!    用 `resolve`/`reject`（流式场景用 `invoke`）把 [`HostCompletion`] 投进无界通道；
 //! 4. 主循环 [`JsEngine::pump_completions`]（或 [`JsEngine::try_drain_completions`]）一次
-//!    取走队列里的全部事件，交给 `apply_completions` 在**一个** `with_js` 事务里依次
-//!    `__kiana.settle` / 调用回调，批次结束后统一 `pump_jobs_with` 一次。
+//!    取走队列里的事件，为每个事件和它的微任务分配独立的 handler 预算。
 //!
 //! 主循环里的消费者是 `runner::dispatch` 的 `await_promise` 与 `loader` 的
 //! `await_js_promise`（以及同一推进循环的原始值版本 `await_js_promise_value`；三者都是
@@ -52,8 +51,7 @@
 //!
 //! # 注意事项
 //!
-//! - 完成事件按通道 FIFO 顺序处理；同一批的 settle 全部应用后才运行 `then` 回调
-//!   （定时器路径相反：每个回调一次事务，见 `super::timers`）。
+//! - 完成事件按通道 FIFO 顺序处理，每次交付后执行该事件的微任务。
 //! - `EngineShared::completions` 里保存的发送端**不带** runtime 锚；带锚的副本由
 //!   `JsEngine::completion_sender` / `HostCall::completion_sender` 现做现发，不存回共享状态。
 //!   `HostCompletionSender` 的每个克隆都会延长 runtime 的生命周期。
@@ -239,15 +237,12 @@ fn make_error<'js>(ctx: &Ctx<'js>, name: &str, message: &str) -> Value<'js> {
 /// 的 JS 异常；`ctx.json_parse` 的语法错误（正常输入不会出现，因为文本来自
 /// `serde_json`）按 rquickjs 的错误传播。
 fn json_to_js<'js>(ctx: &Ctx<'js>, value: &serde_json::Value) -> EngineResult<Value<'js>> {
-    let text = serde_json::to_string(value).map_err(|error| {
-        Exception::throw_message(ctx, &format!("failed to serialize host value: {error}"))
-    })?;
-    ctx.json_parse(text)
+    ctx.json_parse(kiana_json::js_object::stringify(value))
 }
 
 /// 宿主任务 → 主循环的完成事件。
 ///
-/// 事件按投递顺序处理，同一批在**一个** `with_js` 事务里应用（见 `apply_completions`）。
+/// 事件按投递顺序处理，每个事件在一个独立的 handler 预算内应用。
 /// `Settle` 应用后总会按 id 移除 `EngineShared::pending` 条目，即使 JS 侧的 waiter
 /// 已经不存在（重复 settle；此时 JS 的 `settle` 返回 `false`）。`Invoke` 只用于流式
 /// 回调，不涉及 promise。
@@ -311,6 +306,7 @@ impl std::fmt::Debug for HostCompletion {
 #[derive(Clone)]
 pub struct HostCompletionSender {
     tx: tokio::sync::mpsc::UnboundedSender<HostCompletion>,
+    activity: tokio::sync::watch::Sender<u64>,
     /// `Some` 表示这个发送端锚住了 runtime（只能来自引擎的公开发送端）。
     runtime: Option<Runtime>,
 }
@@ -326,14 +322,22 @@ impl std::fmt::Debug for HostCompletionSender {
 
 impl HostCompletionSender {
     /// 从 tokio 通道发送端构造（引擎内部用；不带 runtime 锚）。
-    pub(crate) fn from_sender(tx: tokio::sync::mpsc::UnboundedSender<HostCompletion>) -> Self {
-        Self { tx, runtime: None }
+    pub(crate) fn from_sender(
+        tx: tokio::sync::mpsc::UnboundedSender<HostCompletion>,
+        activity: tokio::sync::watch::Sender<u64>,
+    ) -> Self {
+        Self {
+            tx,
+            activity,
+            runtime: None,
+        }
     }
 
     /// 克隆一份并锚住 `runtime`（引擎的公开发送端用）。
     pub(crate) fn anchored(&self, runtime: &Runtime) -> Self {
         Self {
             tx: self.tx.clone(),
+            activity: self.activity.clone(),
             runtime: Some(runtime.clone()),
         }
     }
@@ -353,7 +357,11 @@ impl HostCompletionSender {
     /// 发送失败时事件（包括其中的 `Persistent`）在返回前就被丢弃，所以调用方即使
     /// 在引擎销毁之后发送也不会让 JS 值活过 runtime。
     pub fn send(&self, completion: HostCompletion) -> bool {
-        self.tx.send(completion).is_ok()
+        if self.tx.send(completion).is_err() {
+            return false;
+        }
+        super::activity::signal_activity(&self.activity);
+        true
     }
 
     /// resolve 一个宿主 promise。
@@ -739,7 +747,7 @@ pub(crate) fn install_rejection_tracker(rt: &Runtime, shared: Rc<EngineShared>) 
                     .retain(|entry| entry.promise.as_ref() != Some(&promise));
                 return;
             }
-            shared.errors.borrow_mut().push(PendingJsError {
+            shared.record_error(PendingJsError {
                 kind: JsErrorKind::UnhandledRejection,
                 promise: Some(Persistent::save(&ctx, promise)),
                 reason: Persistent::save(&ctx, reason),
@@ -784,7 +792,7 @@ fn make_record_error<'js>(ctx: Ctx<'js>, shared: Rc<EngineShared>) -> EngineResu
     Function::new(
         ctx,
         move |ctx: Ctx<'js>, kind: String, value: Value<'js>| -> EngineResult<()> {
-            shared.errors.borrow_mut().push(PendingJsError {
+            shared.record_error(PendingJsError {
                 kind: JsErrorKind::parse(&kind),
                 promise: None,
                 reason: Persistent::save(&ctx, value),
@@ -806,6 +814,12 @@ fn host_start<'js>(
     kind: String,
     payload: Value<'js>,
 ) -> EngineResult<()> {
+    if shared.shutdown_token.is_cancelled() {
+        return Err(Exception::throw_message(
+            ctx,
+            "Extension runtime is shutting down",
+        ));
+    }
     // 借用只在这个块里：`handler.start` 是任意宿主代码，调用期间不持有 `host_kinds`
     // 的 `RefCell` 借用。
     let handler = {
@@ -845,6 +859,7 @@ fn host_start<'js>(
         payload,
         // 宿主任务会克隆这个发送端并跨 `await` 持有 JS 回调，所以带 runtime 锚。
         completions: shared.anchored_sender(),
+        shutdown: shared.shutdown_token.clone(),
     };
     match handler.start(call) {
         Ok(()) => Ok(()),
@@ -871,64 +886,38 @@ pub(crate) fn call_settle<'js>(
     settle.call((This(kiana.clone()), id, ok, value))
 }
 
-/// 把一批完成事件应用到 JS：`settle` / 回调调用，然后泵 job。
+/// 按队列顺序用独立的 handler 预算交付事件并执行其微任务。
 ///
-/// 必须在 `with_js` 之外调用（本函数内部进入一次 `with_js`）。
-///
-/// # 执行顺序
-///
-/// 1. `__kiana` 全局只查一次；缺失（prelude 未安装/安装失败）时 `Settle` 仍会删除
-///    `pending` 条目，`Invoke` 仍会执行。
-/// 2. 按队列顺序逐个处理：`Settle` 物化值后调用 `__kiana.settle(id, ok, value)`；
-///    `Invoke` 恢复回调、物化参数并 `call_arg`。
-/// 3. 整批处理完后只调用一次 `pump_jobs_with`：本批所有 `then`/`catch` 回调在这里才
-///    运行（顺序与 promise 被 settle 的顺序一致）。
-///
-/// # 失败模式
-///
-/// - `Settle` 的值物化失败时用 `undefined` 继续 settle，不会让 promise 永远挂起；
-/// - `settle` 本身抛错只清掉挂起异常，不记入错误队列；
-/// - `Invoke` 的回调 `restore` 失败（runtime 不匹配）时静默跳过该事件；
-/// - 参数物化失败时该参数被跳过（回调收到的实参可能少于 `args.len()`）；
-/// - `Invoke` 的回调抛错会记成 [`JsErrorKind::Host`]，不静默丢弃。
-///
-/// 返回值是输入 `batch` 的长度，包含被跳过/失败的事件。
+/// 完成事件和异步续体可以比一次渲染耗时更长。每个事件单独计时，使前一个
+/// 回调的超时不会消耗后续事件的预算。
 pub(crate) fn apply_completions(engine: &JsEngine, batch: Vec<HostCompletion>) -> usize {
-    if batch.is_empty() {
-        return 0;
-    }
     let count = batch.len();
-    engine.with_js(|ctx| {
-        let kiana = match ctx.globals().get::<_, Object>("__kiana") {
-            Ok(kiana) => Some(kiana),
-            Err(_) => {
-                let _ = ctx.catch();
-                None
-            }
-        };
-        // 整批共享一个事务：每次 settle 只是把 then/catch 的 job 放进队列，最后统一泵一次。
-        for completion in batch {
+    for completion in batch {
+        engine.with_js_handler_deadline(|ctx| {
             match completion {
                 HostCompletion::Settle { id, ok, value } => {
-                    if let Some(kiana) = &kiana {
-                        let value = match value.into_js(&ctx) {
-                            Ok(value) => value,
-                            Err(_) => {
+                    match ctx.globals().get::<_, Object>("__kiana") {
+                        Ok(kiana) => {
+                            let value = match value.into_js(&ctx) {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    let _ = ctx.catch();
+                                    Value::new_undefined(ctx.clone())
+                                }
+                            };
+                            if call_settle(&kiana, id, ok, value).is_err() {
                                 let _ = ctx.catch();
-                                Value::new_undefined(ctx.clone())
                             }
-                        };
-                        if call_settle(kiana, id, ok, value).is_err() {
+                        }
+                        Err(_) => {
                             let _ = ctx.catch();
                         }
                     }
-                    // 无论 JS waiter 是否存在、settle 是否抛错，Rust 侧条目都要移除：
-                    // 它只跟踪“宿主任务尚未交付结果”。
                     engine.shared.pending.borrow_mut().remove(&id);
                 }
                 HostCompletion::Invoke { callback, args } => {
                     let Ok(callback) = callback.restore(&ctx) else {
-                        continue;
+                        return;
                     };
                     let mut js_args = Args::new(ctx.clone(), args.len());
                     for arg in args {
@@ -944,10 +933,8 @@ pub(crate) fn apply_completions(engine: &JsEngine, batch: Vec<HostCompletion>) -
                         }
                     }
                     if callback.call_arg::<Value>(js_args).is_err() {
-                        // 回调抛出的异常不能静默丢弃：TS 里它会让被 await 的
-                        // tool/stream 路径 reject，最终成为扩展错误（设计文档 §2.3/§2.4）。
                         let value = ctx.catch();
-                        engine.shared.errors.borrow_mut().push(PendingJsError {
+                        engine.shared.record_error(PendingJsError {
                             kind: JsErrorKind::Host,
                             promise: None,
                             reason: Persistent::save(&ctx, value),
@@ -955,8 +942,11 @@ pub(crate) fn apply_completions(engine: &JsEngine, batch: Vec<HostCompletion>) -
                     }
                 }
             }
-        }
-        super::pump_jobs_with(&ctx);
-    });
+            super::pump_jobs_with(&ctx);
+        });
+    }
+    if count > 0 {
+        engine.shared.signal_activity();
+    }
     count
 }

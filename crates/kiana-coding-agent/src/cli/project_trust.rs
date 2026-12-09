@@ -165,17 +165,8 @@ pub struct ProjectTrustOptions {
 
 /// `createProjectTrustContext(options)`：构造扩展侧的项目信任上下文。
 ///
-/// 返回的四个回调共享同一份选项克隆：
-/// - `select`/`input`：`!has_ui` 或 `mode != Interactive` 时直接返回 `None`，否则弹启动期
-///   选择器/输入框；`select` 的候选值是标签本身（`label == value`）；
-/// - `confirm`：同样短路返回 `false`；否则以 `"{title}\n{message}"` 为标题展示固定的
-///   Yes/No 两项，非 “Yes”（含取消、未知标签）都得到 `false`；
-/// - `notify`：交互模式 no-op（TUI 自己展示）；非交互模式按 kind 染色（Error 红、
-///   Warning 黄、Info/未指定 青）写 [`Output`] 的 stderr。
-///
-/// 三个对话框回调都忽略第三个参数 `ExtensionUIDialogOptions`（其中的 abort signal /
-/// timeout 不会关闭对话框）。回调类型是 `Send + Sync`，但产生的 future 是 `!Send`，
-/// 只能在创建它的 UI 线程上 poll。
+/// 启动选择器、输入框和确认框只在交互模式打开，忽略扩展传入的取消信号与超时。
+/// 非交互模式的通知写入 stderr。各回调产生的 future 在 UI 线程运行。
 pub fn create_project_trust_context(options: ProjectTrustOptions) -> ExtProjectTrustContext {
     let mode = options.mode;
     let has_ui = options.has_ui;
@@ -353,8 +344,14 @@ impl ProjectTrustEmitter for ProjectTrustEmitterAdapter {
         &self,
         event: kiana_config::trust::project_trust::ProjectTrustEvent,
     ) -> EmitProjectTrustResult {
-        // TS 的 `emitProjectTrustEvent` 遍历扩展列表：没有扩展时不会碰运行时。
-        if self.result.extensions.is_empty() {
+        let mut extensions = self.result.extensions.clone();
+        kiana_extensions::loader::refresh_extensions(&mut extensions);
+        if !extensions.iter().any(|extension| {
+            extension
+                .handlers
+                .get("project_trust")
+                .is_some_and(|handlers| !handlers.is_empty())
+        }) {
             return EmitProjectTrustResult::default();
         }
         let outcome = kiana_extensions::project_trust::emit_project_trust_event(

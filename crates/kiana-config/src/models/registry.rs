@@ -62,6 +62,7 @@ use kiana_ai::types::{
 use kiana_session_core::virtual_models::VirtualModelDefinition;
 
 use crate::models::composer::AuthStatus;
+use crate::models::config_file::ModelConfigDiagnostic;
 use crate::models::runtime::{ModelRuntime, ModelRuntimeError};
 
 // TS 的 `model-registry.ts` 还再导出了 `ProviderConfigInput` 与 `clearApiKeyCache`；Rust
@@ -187,6 +188,11 @@ impl ModelRegistry {
     /// 没有任何错误时返回 `None`。
     pub fn get_error(&self) -> Option<String> {
         self.runtime.get_error()
+    }
+
+    /// Entry-level warnings from loading and applying the current model configuration.
+    pub fn model_config_diagnostics(&self) -> Vec<ModelConfigDiagnostic> {
+        self.runtime.model_config_diagnostics()
     }
 
     /// `getAll()`。

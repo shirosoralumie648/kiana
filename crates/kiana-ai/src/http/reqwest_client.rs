@@ -17,13 +17,7 @@
 //!   `HttpClient` 契约（ARCHITECTURE §4.9）没有传它的通道，所以自定义 reason 无法保留
 //!   （默认 reason 的文案已对齐）。provider 仍按 `signal.is_cancelled()` 改写为用户可见文案。
 //! - **重定向**：reqwest 默认 `follow`（与 `fetch` 相同）。
-//! - **错误文本**：`HttpError::message` 必须是当前稳定契约要求的错误文案
-//!   （`ARCHITECTURE.md` §8 第 19 条，改动需同步测试）。Node 的 `fetch` 只在 URL 解析
-//!   失败时给出专属文案（`Failed to parse URL from <input>`），其余请求阶段失败（连接被拒/DNS/TLS/重定向次数/
-//!   不支持的 scheme……）都是 `TypeError: fetch failed`（`cause` 才是底层细节）。因此
-//!   `map_reqwest_error` 将底层超时映射到固定超时文案，其余传输错误映射到 `fetch failed`，**不透出**
-//!   `error sending request for url (...)`。`fetch failed` 是 `utils/retry.ts` 的可重试模式，
-//!   也是 `/llama` 连接错误识别（`isConnectionError`）的输入。
+//! - **诊断**：底层错误链用于错误分类，显示时仅使用脱敏端点、原因和排查指引。
 //! - **不自动重试**：TS 的重试在 `utils/retry.ts`/`provider-retry.ts`，reqwest 没有内建重试。
 //! - **压缩/解压**：与 `fetch` 一样**按 `content-encoding` 解压，并原样保留该响应头**
 //!   （Node 的 `headersToRecord(response.headers)` 能看到 `content-encoding`/`content-length`）。
@@ -31,8 +25,8 @@
 //!   `gzip,deflate,br`，因此本客户端**逐 client 关闭**它
 //!   （`.no_gzip()/.no_deflate()/.no_brotli()/.no_zstd()`），改用 `async-compression` 的解码器
 //!   手工驱动（见 `DecodeReader`）。
-//! - **默认请求头**：Node `fetch` 在调用方没给时补 `connection: keep-alive`、`accept: */*`、
-//!   `accept-language: *`、`sec-fetch-mode: cors`、`user-agent: node`，以及
+//! - **默认请求头**：在调用方没给时补 `connection: keep-alive`、`accept: */*`、
+//!   `accept-language: *`、`sec-fetch-mode: cors`、`user-agent: kiana`，以及
 //!   `accept-encoding`（见下一条）；调用方显式给出（名字大小写不敏感）时不覆盖。
 //! - **`accept-encoding`**：未显式给出时按 undici 的规则补（`undici/lib/web/fetch/index.js`
 //!   第 18/19 步）：带 `Range` 时追加 `identity`；否则 https 为 `br, gzip, deflate, zstd`、
@@ -42,7 +36,7 @@
 //!   写进普通对象时后者覆盖前者。本实现逐条复刻：按下小写名排序后写入 `IndexMap`。
 //!   头**值**按 Node HTTP 解析器的语义解码为 latin1（每个字节 0x80–0xFF → U+0080–U+00FF），
 //!   不是 UTF-8（`String::from_utf8_lossy` 会把 0x80 变成 U+FFFD）。
-//! - **状态码**：非 2xx **不**在这里判错（provider 需要读错误体）。
+//! - **状态码**：代理认证 407 作为传输错误诊断。其他非 2xx 交给 provider 读取错误体。
 //! - **传输特性**：root `Cargo.toml` 的 reqwest 打开 `http2`（ALPN 协商 h2）与 `system-proxy`
 //!   （Linux 上等价 `hyper-util` 的 `from_env()`，即 HTTP_PROXY/HTTPS_PROXY/NO_PROXY，与 Node
 //!   fetch 一致）。**没有**打开 `charset`：它只影响 `reqwest::Response::text()` 的解码，而本层
@@ -72,7 +66,7 @@
 //! ## 执行流程（一次 `execute` 的四段）
 //!
 //! 1. **装配**（`build_request`）：method / URL / header / body 转成
-//!    `reqwest::RequestBuilder`。失败全部发生在拨号之前，按 Node `fetch` 的文案返回。
+//!    `reqwest::RequestBuilder`。失败全部发生在拨号之前。
 //! 2. **等响应头**：`timeout_ms` 换算成绝对 `deadline`（只算一次），`timeout_at` 包住
 //!    `send()`；同时用 `select!` 与调用方 signal 竞争，取消优先。
 //! 3. **建流**：读取状态码与响应头（非 2xx 不判错），按 method / status 决定是否解析
@@ -90,12 +84,12 @@
 //!   （`content-encoding` 为单个可识别的 `gzip`/`deflate`/`br`/`zstd`，且对应 feature
 //!   已启用）`content-encoding` / `content-length` 会被删掉；未识别或多编码的响应头仍
 //!   原样可见。本层无法检测或修复，属于装配方的责任。
-//! - 错误文案属于可观察契约（`ARCHITECTURE.md` §8 第 19 条）：改文案前先核对
-//!   `utils/retry.ts` 的可重试模式与 provider 层对超时 / 取消文案的改写。
 
 use std::collections::BTreeMap;
+use std::env;
+use std::error::Error;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -104,18 +98,17 @@ use async_compression::codecs::{
 };
 use async_compression::core::util::{PartialBuffer, WriteBuffer};
 use futures::StreamExt;
+use reqwest::{Client, ClientBuilder, NoProxy, Proxy, redirect::Policy};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
 
-use super::{ByteStream, HttpClient, HttpError, HttpRequest, HttpResponse};
+use super::reqwest_error::{classify_transport_source, map_reqwest_error};
+use super::{ByteStream, HttpClient, HttpError, HttpRequest, HttpResponse, TransportErrorKind};
 use crate::http::BoxFuture;
 use crate::types::ProviderResponse;
 
-/// `AbortSignal.timeout(ms)` 触发时的 `DOMException.message`（本机 Node 26 实测）。
-///
-/// provider 层只在调用方 `signal` 未取消时把它改写为各自的文案
-/// （如 `Mistral response headers timed out after <ms>ms`，`spec/ai-api-other.md` §2.12）。
+/// Compatibility message used by custom clients that cannot return a typed timeout.
 pub const TIMEOUT_MESSAGE: &str = "The operation was aborted due to timeout";
 
 /// 调用方取消时返回的消息。
@@ -136,7 +129,8 @@ pub const TERMINATED_MESSAGE: &str = "terminated";
 /// undici 允许的 `content-encoding` 个数上限（CVE 缓解：`too many content-encodings`）。
 pub const MAX_CONTENT_ENCODINGS: usize = 5;
 
-static DEFAULT_READ_TIMEOUT: RwLock<Option<Duration>> = RwLock::new(Some(Duration::from_secs(300)));
+pub use super::default_client::default_reqwest_client;
+pub(crate) use super::default_client::try_default_reqwest_client;
 
 /// 默认实现。也用作测试里 `wiremock` 服务器指向的客户端。
 ///
@@ -162,16 +156,12 @@ impl ReqwestHttpClient {
 
     /// 当前默认空闲读超时。
     pub fn default_read_timeout() -> Option<Duration> {
-        *DEFAULT_READ_TIMEOUT
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        super::default_client::read_timeout()
     }
 
     /// 设置后续默认客户端的空闲读超时。
     pub fn set_default_read_timeout(read_timeout: Option<Duration>) {
-        *DEFAULT_READ_TIMEOUT
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = read_timeout;
+        super::default_client::set_read_timeout(read_timeout);
     }
 
     /// 按读操作设置空闲超时；`None` 表示禁用。解压始终由本层处理。
@@ -185,24 +175,18 @@ impl ReqwestHttpClient {
     pub fn with_read_timeout_no_redirects(
         read_timeout: Option<Duration>,
     ) -> Result<Self, HttpError> {
-        Self::build(
-            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
-            read_timeout,
-        )
+        Self::build(Client::builder().redirect(Policy::none()), read_timeout)
     }
 
-    fn build(
-        builder: reqwest::ClientBuilder,
-        read_timeout: Option<Duration>,
-    ) -> Result<Self, HttpError> {
-        let mut builder = builder.no_gzip().no_deflate().no_brotli().no_zstd();
+    fn build(builder: ClientBuilder, read_timeout: Option<Duration>) -> Result<Self, HttpError> {
+        let mut builder = apply_env_proxies(builder.no_gzip().no_deflate().no_brotli().no_zstd());
         if let Some(read_timeout) = read_timeout {
             builder = builder.read_timeout(read_timeout);
         }
         builder
             .build()
             .map(|client| ReqwestHttpClient { client })
-            .map_err(map_reqwest_error)
+            .map_err(|error| map_reqwest_error(error, None))
     }
 
     /// 复用调用方给的 `reqwest::Client`（代理/超时由 `kiana-core::http_dispatcher` 统一装配）。
@@ -224,6 +208,34 @@ impl ReqwestHttpClient {
     }
 }
 
+fn expand_loopback_no_proxy(raw: &str) -> Option<String> {
+    const LB: &str = "127.* 127.0.0.1 127.0.0.0/8 localhost .localhost *.localhost ::1 [::1]";
+    raw.split(',')
+        .any(|e| LB.split(' ').any(|p| e.trim().eq_ignore_ascii_case(p)))
+        .then(|| format!("{raw},127.0.0.0/8,::1,localhost"))
+}
+
+fn apply_env_proxies(mut b: ClientBuilder) -> ClientBuilder {
+    let get = |k: &str| env::var(k).or_else(|_| env::var(k.to_lowercase())).ok();
+    if env::var_os("REQUEST_METHOD").is_none()
+        && let Some(np) = get("NO_PROXY").and_then(|v| expand_loopback_no_proxy(&v))
+        && let Some(np) = NoProxy::from_string(&np)
+    {
+        type ProxyBuilder = fn(String) -> reqwest::Result<Proxy>;
+        let specs: [(&str, ProxyBuilder); 3] = [
+            ("HTTP_PROXY", Proxy::http),
+            ("HTTPS_PROXY", Proxy::https),
+            ("ALL_PROXY", Proxy::all),
+        ];
+        for (k, f) in specs {
+            if let Some(Ok(p)) = get(k).filter(|v| !v.is_empty()).map(f) {
+                b = b.proxy(p.no_proxy(Some(np.clone())));
+            }
+        }
+    }
+    b
+}
+
 impl HttpClient for ReqwestHttpClient {
     // `HttpClient::execute` 的实现：契约语义（返回时机、错误形状）见 `http` 模块中 trait
     // 的注释；下面各阶段注释说明本实现特有的取舍。
@@ -234,23 +246,30 @@ impl HttpClient for ReqwestHttpClient {
     ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
             // 阶段 1：装配。非法 method / URL / header 都在这里返回，尚未发生网络 IO。
-            let builder = self.build_request(&request)?;
+            let (builder, url) = self.build_request(&request)?;
             // deadline 只计算一次：等响应头与后续读 body 共用同一截止时刻，使整条请求受
             // 同一个超时约束（模块文档有 Node 实测依据）。
             let deadline = request
                 .timeout_ms
                 .map(|timeout_ms| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
-            let send = async move {
+            let send = async {
                 // 第一段：等响应头。超时信号覆盖整条请求（见模块文档），body 由下面的流继续受
                 // 同一 deadline 约束。
                 match deadline {
                     Some(deadline) => {
                         match tokio::time::timeout_at(deadline, builder.send()).await {
-                            Ok(result) => result.map_err(map_reqwest_error),
-                            Err(_) => Err(HttpError::new(TIMEOUT_MESSAGE)),
+                            Ok(result) => {
+                                result.map_err(|error| map_reqwest_error(error, Some(&url)))
+                            }
+                            Err(_) => {
+                                Err(HttpError::at_url(TransportErrorKind::Timeout, Some(&url)))
+                            }
                         }
                     }
-                    None => builder.send().await.map_err(map_reqwest_error),
+                    None => builder
+                        .send()
+                        .await
+                        .map_err(|error| map_reqwest_error(error, Some(&url))),
                 }
             };
             // `biased` 让取消优先，与 `AbortSignal.any([signal, timeout])` 中调用方 signal 的
@@ -266,6 +285,13 @@ impl HttpClient for ReqwestHttpClient {
 
             // 阶段 3：响应头已到。先固化状态码与头；非 2xx 不判错（provider 要读错误体）。
             let status = response.status().as_u16();
+            if status == 407 {
+                return Err(HttpError::at_url(
+                    TransportErrorKind::ProxyAuthentication,
+                    Some(response.url()),
+                )
+                .with_response_status(Some(status)));
+            }
             let headers = response_headers(response.headers());
             // `fetch` 只在“有 body 的响应”上解压：HEAD/CONNECT 与 101/204/205/304 不装饰。
             let decodable = request.method != "HEAD"
@@ -281,6 +307,7 @@ impl HttpClient for ReqwestHttpClient {
             // 阶段 4：body。超时 sleep 与取消 future 与响应流一起存进结构体，每次 poll 先
             // 检查它们；`cancelled_owned` 取得 token 所有权，才能跨出本函数的借用生命周期。
             let inner: ByteStream = Box::pin(ResponseByteStream {
+                endpoint: response.url().origin().ascii_serialization(),
                 inner: Box::pin(response.bytes_stream()),
                 status,
                 sleep: deadline.map(|instant| Box::pin(tokio::time::sleep_until(instant))),
@@ -302,15 +329,10 @@ impl HttpClient for ReqwestHttpClient {
 }
 
 impl ReqwestHttpClient {
-    /// method/url/headers/body 装配。
-    ///
-    /// 失败时的文案逐字取自 Node `fetch`（本机 Node 26 实测）：
-    /// - 非法 method：`'<method>' is not a valid HTTP method.`
-    /// - 禁用 method（CONNECT/TRACE/TRACK）：`'<method>' HTTP method is unsupported.`
-    /// - 非法 URL：`Failed to parse URL from <input>`
-    /// - 非法头名：`Headers.append: "<name>" is an invalid header name.`
-    /// - 非法头值：`fetch failed`（Node 在发送阶段才失败）
-    fn build_request(&self, request: &HttpRequest) -> Result<reqwest::RequestBuilder, HttpError> {
+    fn build_request(
+        &self,
+        request: &HttpRequest,
+    ) -> Result<(reqwest::RequestBuilder, url::Url), HttpError> {
         // `from_bytes` 按 HTTP token 语法校验（与 Node 的 method 语法一致），但会接受任意
         // 扩展 method，因此禁用列表要自己补。`TRACK` 没有对应的 `reqwest::Method` 常量，
         // 只能按字符串比较（大小写不敏感只覆盖 `TRACK` 这一处）。注意 CONNECT/TRACE 走
@@ -318,41 +340,36 @@ impl ReqwestHttpClient {
         // `connect`/`trace` 会成为扩展 method、绕过禁用检查；undici 在 `request.js` 中先
         // `method.toUpperCase()` 再查 `forbiddenMethodsSet`（CONNECT/TRACE/TRACK），因此
         // 本实现与 fetch 的 forbidden method 判定**不完全一致**（待核实的代码问题）。
-        let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| {
-            HttpError::new(format!("'{}' is not a valid HTTP method.", request.method))
-        })?;
+        let url = reqwest::Url::parse(&request.url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .ok_or_else(|| HttpError::at_url(TransportErrorKind::InvalidRequest, None))?;
+        let invalid_request = || HttpError::at_url(TransportErrorKind::InvalidRequest, Some(&url));
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|_| invalid_request())?;
         if matches!(method, reqwest::Method::CONNECT | reqwest::Method::TRACE)
             || request.method.eq_ignore_ascii_case("TRACK")
         {
-            return Err(HttpError::new(format!(
-                "'{}' HTTP method is unsupported.",
-                request.method
-            )));
+            return Err(invalid_request());
         }
-        let url = reqwest::Url::parse(&request.url)
-            .map_err(|_| HttpError::new(format!("Failed to parse URL from {}", request.url)))?;
-        let mut builder = self.client.request(method, url);
+        let mut builder = self.client.request(method, url.clone());
         // 头顺序与大小写按 TS 的 `Headers` 语义：名字大小写不敏感、同名多值保留。
         // provider 侧已经算好最终列表（`applyAuth` 的合并顺序），这里只搬运并补 `fetch` 默认头。
         let headers = final_request_headers(request);
         // 用 `append` 而非 `insert`：同名多值头必须保留，`insert` 会覆盖前一个值。
         let mut header_map = reqwest::header::HeaderMap::new();
         for (name, value) in headers {
-            let header_name =
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                    HttpError::new(format!(
-                        "Headers.append: \"{name}\" is an invalid header name."
-                    ))
-                })?;
-            let header_value = reqwest::header::HeaderValue::from_str(&value)
-                .map_err(|_| HttpError::new("fetch failed"))?;
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid_request())?;
+            let header_value =
+                reqwest::header::HeaderValue::from_str(&value).map_err(|_| invalid_request())?;
             header_map.append(header_name, header_value);
         }
         builder = builder.headers(header_map);
         if let Some(body) = &request.body {
             builder = builder.body(body.clone());
         }
-        Ok(builder)
+        Ok((builder, url))
     }
 }
 
@@ -362,7 +379,7 @@ impl ReqwestHttpClient {
 /// - `connection: keep-alive`（Node HTTP 层在调用方没给时补；参考实现实测的线上顺序是
 ///   `host, connection, <调用方头>, accept, accept-language, sec-fetch-mode, user-agent,
 ///   accept-encoding`）；
-/// - `accept: */*`、`accept-language: *`、`sec-fetch-mode: cors`、`user-agent: node`；
+/// - `accept: */*`、`accept-language: *`、`sec-fetch-mode: cors`、`user-agent: kiana`；
 /// - 带 `Range` → 追加 `accept-encoding: identity`（已有同名头时用 `", "` 连接，与 Node 在
 ///   线上合并两个头的方式一致）；
 /// - 仍无 `accept-encoding` → http 补 `gzip, deflate`，https 补 `br, gzip, deflate, zstd`。
@@ -385,7 +402,7 @@ fn final_request_headers(request: &HttpRequest) -> Vec<(String, String)> {
         ("accept", "*/*"),
         ("accept-language", "*"),
         ("sec-fetch-mode", "cors"),
-        ("user-agent", "node"),
+        ("user-agent", "kiana"),
     ] {
         if !has(name) {
             headers.push((name.to_string(), value.to_string()));
@@ -968,27 +985,6 @@ impl AsyncRead for PrefixedReader {
     }
 }
 
-/// `reqwest::Error` → TS `fetch` 的 `error.message`（`ARCHITECTURE.md` §8 第 19 条）。
-///
-/// Node 的 `fetch` 对**所有**发送阶段失败（连接被拒、DNS、TLS、重定向次数超限、不支持的
-/// scheme、代理失败……）都抛 `TypeError: fetch failed`，底层原因放在 `error.cause` 里；
-/// reqwest 的 Display（`error sending request for url (...)` / `builder error` /
-/// `error following redirect`）**不能透出**，否则 `utils/retry.ts` 的 `fetch failed`
-/// 可重试判定和 `/llama` 的 `isConnectionError` 都会失效。URL 解析失败的专属文案在
-/// [`ReqwestHttpClient::build_request`] 里处理（Node 在建立请求前就抛
-/// `Failed to parse URL from <input>`）。
-fn map_reqwest_error(error: reqwest::Error) -> HttpError {
-    // `status` 只在极少数错误上存在（本层不会对非 2xx 报错），保留它不改变文案。
-    HttpError {
-        message: if error.is_timeout() {
-            TIMEOUT_MESSAGE.to_string()
-        } else {
-            "fetch failed".to_string()
-        },
-        status: error.status().map(|status| status.as_u16()),
-    }
-}
-
 /// `response.bytes_stream()` → [`ByteStream`]，每块 `Vec<u8>`。
 ///
 /// 除了转发字节，它还实现 `fetch` 的取消/超时语义：调用方 signal 取消或 deadline 到期时，
@@ -996,6 +992,7 @@ fn map_reqwest_error(error: reqwest::Error) -> HttpError {
 /// `AbortError`/`TimeoutError` 的文案（与 Node 实测一致，且**不**依赖是否有解压层）；
 /// 底层传输错误（内容长度不足、chunked 流断开、非法 chunk）统一成 `TypeError: terminated`。
 struct ResponseByteStream<S> {
+    endpoint: String,
     inner: Pin<Box<S>>,
     status: u16,
     /// 截止时刻（`AbortSignal.timeout`）；`None` 表示不设超时。
@@ -1044,25 +1041,27 @@ where
             if timed_out {
                 this.armed = false;
                 this.failed = true;
-                return Poll::Ready(Some(Err(HttpError::with_status(
-                    TIMEOUT_MESSAGE,
-                    this.status,
-                ))));
+                let error = HttpError::transport(TransportErrorKind::Timeout, &this.endpoint)
+                    .with_response_status(Some(this.status));
+                return Poll::Ready(Some(Err(error)));
             }
         }
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes.as_ref().to_vec()))),
             Poll::Ready(Some(Err(error))) => {
-                // 空闲超时使用统一超时文案，其他传输错误使用 `terminated`。
+                // Keep the existing response framing diagnostics for non-transport failures.
                 this.failed = true;
-                Poll::Ready(Some(Err(HttpError::with_status(
-                    if error.is_timeout() {
-                        TIMEOUT_MESSAGE
-                    } else {
-                        TERMINATED_MESSAGE
-                    },
-                    this.status,
-                ))))
+                let kind = if error.is_timeout() {
+                    Some(TransportErrorKind::Timeout)
+                } else {
+                    classify_transport_source(error.source())
+                };
+                let error = match kind {
+                    Some(kind) => HttpError::transport(kind, &this.endpoint)
+                        .with_response_status(Some(this.status)),
+                    None => HttpError::with_status(TERMINATED_MESSAGE, this.status),
+                };
+                Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
@@ -1394,7 +1393,7 @@ mod tests {
         assert_eq!(find(&http, "accept"), Some("*/*"));
         assert_eq!(find(&http, "accept-language"), Some("*"));
         assert_eq!(find(&http, "sec-fetch-mode"), Some("cors"));
-        assert_eq!(find(&http, "user-agent"), Some("node"));
+        assert_eq!(find(&http, "user-agent"), Some("kiana"));
         assert_eq!(find(&http, "connection"), Some("keep-alive"));
 
         let https = final_request_headers(&HttpRequest {
@@ -1463,7 +1462,7 @@ mod tests {
             .execute(
                 HttpRequest {
                     method: "GET".into(),
-                    url: base,
+                    url: base.clone(),
                     ..Default::default()
                 },
                 None,
@@ -1477,7 +1476,8 @@ mod tests {
             .expect("client should time out")
             .unwrap()
             .unwrap_err();
-        assert_eq!(error.message, TIMEOUT_MESSAGE);
+        assert_eq!(error.kind(), Some(TransportErrorKind::Timeout));
+        assert_eq!(error.endpoint(), Some(base.as_str()));
         assert_eq!(error.status, Some(200));
         assert!(response.body.next().await.is_none());
         server.abort();
@@ -1555,8 +1555,8 @@ mod tests {
             )
             .await;
         let error = into_error(error);
-        // TS `AbortSignal.timeout` 的 DOMException 文案（见模块文档）。
-        assert_eq!(error.message, TIMEOUT_MESSAGE);
+        assert_eq!(error.kind(), Some(TransportErrorKind::Timeout));
+        assert_eq!(error.endpoint(), Some(server.uri().as_str()));
         assert_eq!(error.status, None);
     }
 
@@ -1587,7 +1587,9 @@ mod tests {
 
         let (bytes, error) = read_body_result(response).await;
         assert_eq!(bytes, b"hello");
-        assert_eq!(error.as_deref(), Some(TIMEOUT_MESSAGE));
+        let error = error.expect("read timed out");
+        assert!(error.contains("timed out"));
+        assert!(error.contains(&base));
     }
 
     #[tokio::test]
@@ -1728,36 +1730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_failures_report_fetch_failed() {
-        // 端口 1 上不会有服务（Node 里也是 `fetch failed`，底层 cause 是 ECONNREFUSED）。
-        // 本机可能配了 `HTTP_PROXY`（CI/开发机常见），因此这条测试用 `no_proxy` 客户端，
-        // 否则请求会经代理成功/失败成别的文本。
-        let raw = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client builds");
-        let error = ReqwestHttpClient::from_client(raw)
-            .execute(
-                HttpRequest {
-                    method: "GET".into(),
-                    url: "http://127.0.0.1:1/".into(),
-                    ..HttpRequest::default()
-                },
-                None,
-            )
-            .await;
-        let error = into_error(error);
-        // ARCHITECTURE §8 第 19 条：`message` 是当前稳定契约要求的错误文案
-        // （Node: TypeError "fetch failed"）；reqwest 的 Display 不能透出。
-        assert_eq!(error.message, "fetch failed");
-        assert_eq!(error.status, None);
-        // `fetch failed` 是 `utils/retry.ts` 的可重试模式，也是 `/llama` 的连接错误识别输入。
-        assert!(error.message.contains("fetch failed"));
-    }
-
-    #[tokio::test]
-    async fn unsupported_schemes_report_fetch_failed() {
-        // Node: `fetch("ftp://...")` → TypeError "fetch failed"（url scheme not allowed 在 cause 里）。
+    async fn unsupported_schemes_report_an_invalid_request() {
         let error = client()
             .execute(
                 HttpRequest {
@@ -1769,11 +1742,12 @@ mod tests {
             )
             .await;
         let error = into_error(error);
-        assert_eq!(error.message, "fetch failed");
+        assert_eq!(error.kind(), Some(TransportErrorKind::InvalidRequest));
+        assert!(error.message.contains("absolute HTTP(S) URL"));
     }
 
     #[tokio::test]
-    async fn invalid_url_is_reported_with_the_node_message() {
+    async fn invalid_url_does_not_echo_the_input() {
         let error = client()
             .execute(
                 HttpRequest {
@@ -1785,8 +1759,8 @@ mod tests {
             )
             .await;
         let error = into_error(error);
-        // Node 26: `fetch("not a url")` → TypeError "Failed to parse URL from not a url".
-        assert_eq!(error.message, "Failed to parse URL from not a url");
+        assert_eq!(error.kind(), Some(TransportErrorKind::InvalidRequest));
+        assert!(!error.message.contains("not a url"));
     }
 
     #[test]
@@ -2102,7 +2076,7 @@ mod tests {
         assert_eq!(header("accept").as_deref(), Some("*/*"));
         assert_eq!(header("accept-language").as_deref(), Some("*"));
         assert_eq!(header("sec-fetch-mode").as_deref(), Some("cors"));
-        assert_eq!(header("user-agent").as_deref(), Some("node"));
+        assert_eq!(header("user-agent").as_deref(), Some("kiana"));
         assert_eq!(header("accept-encoding").as_deref(), Some("gzip, deflate"));
     }
 
@@ -2237,5 +2211,29 @@ mod tests {
             assert_eq!(bytes, payload[..], "{encoding} trailing garbage");
             assert_eq!(error, None, "{encoding} trailing garbage");
         }
+    }
+
+    #[tokio::test]
+    async fn loopback_no_proxy_expands_glob_and_bypasses_proxy_for_127_0_0_1() {
+        let expanded = expand_loopback_no_proxy("localhost,127.*,example.com").unwrap();
+        assert!(expanded.contains("127.0.0.0/8") && expanded.contains("::1"));
+        assert!(expand_loopback_no_proxy("example.com,.corp.local").is_none());
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec();
+        let (base, _req, _srv) = spawn_raw_server(vec![(head, Duration::ZERO)]).await;
+        let proxy = reqwest::Proxy::http("http://127.0.0.1:1")
+            .unwrap()
+            .no_proxy(reqwest::NoProxy::from_string(&expanded));
+        let client = ReqwestHttpClient::from_client(
+            reqwest::Client::builder().proxy(proxy).build().unwrap(),
+        );
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("{base}/ok"),
+            ..Default::default()
+        };
+        assert_eq!(
+            client.execute(req, None).await.unwrap().response.status,
+            200
+        );
     }
 }

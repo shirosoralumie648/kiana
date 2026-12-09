@@ -18,7 +18,7 @@
 //! 该策略不读取、也不修改任何持久状态，因此不会把 hint 变成 `AllowAlways` 规则。
 
 use kiana_ext_api::tool_types::ToolAnnotations;
-use kiana_permissions::{PermissionDecision, PermissionMode};
+use kiana_policy::{PermissionDecision, PermissionMode};
 
 /// `destructiveHint` 强制 ask 时使用的决策原因。
 pub const DESTRUCTIVE_HINT_REASON: &str =

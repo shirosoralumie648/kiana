@@ -29,7 +29,7 @@
 //!   保证从第 0 帧重新开始；
 //! - `start()`：先把显示同步到"此刻"，再从当前基准帧开新相位；
 //! - `stop()`：把此刻的帧冻结进 `current_frame` 并清掉相位起点，因此再次 `start()` 不会跳帧；
-//! - `frames.len() <= 1`：`restart_animation()` 直接返回，不建立相位、也不排程定时器。
+//! - 单帧或减少动效时不排程定时器。减少动效时默认动画改为静态 `◌`，自定义帧保留首帧。
 //!
 //! 没有相位起点（`started_at == None`）时所有计算都返回冻结的 `current_frame`；`frames`
 //! 为空或 `interval_ms <= 0` 时也直接返回它，避免除零/取模零。
@@ -195,6 +195,7 @@ pub struct Loader {
     request_render: Option<RequestRenderCallback>,
     timer: Option<Rc<AnimationClock>>,
     render_indicator_verbatim: bool,
+    reduce_motion: bool,
     spinner_color_fn: StyleFn,
     message_color_fn: StyleFn,
     message: String,
@@ -203,10 +204,7 @@ pub struct Loader {
 impl Loader {
     /// `constructor(ui, spinnerColorFn, messageColorFn, message = "Loading...", indicator?)`。
     ///
-    /// 构造末尾会调用 `set_indicator(indicator)`：确定帧表与间隔、把相位归零并 `start()`
-    /// （帧数大于 1 时动画才真正开始推进），同时经由 `update_display()` 请求一次重绘
-    /// （若已提供 `request_render`）。`message` 是必填参数；需要 TS 的默认值 `"Loading..."`
-    /// 时可传 [`DEFAULT_MESSAGE`]，但它不会自动生效。
+    /// `set_indicator` 配置帧表与间隔并请求重绘。默认消息可显式传入 [`DEFAULT_MESSAGE`]。
     pub fn new(
         request_render: Option<RequestRenderCallback>,
         spinner_color_fn: StyleFn,
@@ -244,6 +242,7 @@ impl Loader {
             request_render,
             timer: None,
             render_indicator_verbatim: false,
+            reduce_motion: crate::AccessibilityCapabilities::detect().reduce_motion,
             spinner_color_fn,
             message_color_fn,
             message: message.to_string(),
@@ -300,7 +299,7 @@ impl Loader {
     /// `start()`：刷新显示并开始动画。
     ///
     /// 先同步文本（可能请求重绘），再由 `restart_animation()` 决定是否建立新相位：
-    /// 只有帧数大于 1 时才设置 `started_at` 并启动定时器。
+    /// 帧数大于 1 且用户未要求减少动效时才启动定时器。
     pub fn start(&mut self) {
         self.update_display();
         self.restart_animation();
@@ -379,7 +378,7 @@ impl Loader {
 
     fn restart_animation(&mut self) {
         self.stop();
-        if self.frames.len() <= 1 {
+        if self.reduce_motion || self.frames.len() <= 1 {
             return;
         }
         self.started_at = Some(Instant::now());
@@ -423,12 +422,12 @@ impl Loader {
         let frame = self
             .frames
             .get(self.frame_value_at(now))
-            .cloned()
-            .unwrap_or_default();
-        if self.render_indicator_verbatim {
-            frame
-        } else {
-            (self.spinner_color_fn)(&frame)
+            .map_or("", String::as_str);
+        let reduce = self.reduce_motion && self.frames.len() > 1;
+        match (self.render_indicator_verbatim, reduce) {
+            (true, _) => frame.to_owned(),
+            (false, true) => (self.spinner_color_fn)("◌"),
+            (false, false) => (self.spinner_color_fn)(frame),
         }
     }
 
@@ -714,16 +713,8 @@ mod tests {
         assert!(pending.borrow().is_none());
         assert!(cancels.get() > 0);
     }
-
-    #[test]
-    fn a_single_frame_does_not_schedule_a_timer() {
-        let mut loader = Loader::new(None, identity(), identity(), "msg", frames(&["*"], 10.0));
-        let pending: PendingCallback = Rc::new(RefCell::new(None));
-        loader.set_timer(Box::new(FakeTimer {
-            pending: Rc::clone(&pending),
-            delays: Rc::new(RefCell::new(Vec::new())),
-            cancels: Rc::new(Cell::new(0)),
-        }));
-        assert!(pending.borrow().is_none());
-    }
 }
+
+#[cfg(test)]
+#[path = "loader/motion_tests.rs"]
+mod motion_tests;

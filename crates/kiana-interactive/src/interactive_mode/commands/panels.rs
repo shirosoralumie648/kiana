@@ -3,17 +3,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use kiana_theme::{THEME, ThemeColor};
-use kiana_tui::layout_node::SharedComponent;
-use kiana_tui::text::truncate_to_width;
-use kiana_tui::tui::{Component, Focusable};
-
-use crate::components::permissions_dialog::{PermissionsDialog, PermissionsView};
 use crate::components::todo_panel::TodoPanel;
-use crate::tui_renderer::SharedComponentProxy;
 
 use super::super::InteractiveMode;
-use super::{SelectorCreation, SelectorFocus, misc::mode_cycle_hotkeys};
+use super::{SelectorCreation, SelectorFocus};
+
+mod work_engine;
+
+pub(in crate::interactive_mode) use work_engine::work_engine_subcommands;
 
 impl InteractiveMode {
     /// 尝试把一条输入作为面板命令处理。
@@ -27,16 +24,14 @@ impl InteractiveMode {
         if self.try_dispatch_workbench_slash(text) {
             return true;
         }
+        if self.try_dispatch_work_engine_command(text) {
+            return true;
+        }
         // 文本面板共用异步入口。`/work` 与 `/restore` 的输出依赖账本或 checkpoint I/O。
-        if text == "/work"
-            || text.starts_with("/work ")
-            || text == "/restore"
-            || text.starts_with("/restore ")
-            || matches!(
-                text.split_whitespace().next(),
-                Some("/context" | "/sandbox")
-            )
-        {
+        if matches!(
+            text.split_whitespace().next(),
+            Some("/work" | "/restore" | "/context" | "/sandbox")
+        ) {
             let input = text.to_string();
             let weak = self.downgrade();
             tokio::task::spawn_local(async move {
@@ -47,7 +42,7 @@ impl InteractiveMode {
             return true;
         }
         if text == "/permissions" {
-            self.show_permissions_selector();
+            self.show_cockpit_permissions();
             return true;
         }
         if text.starts_with("/permissions ") {
@@ -112,7 +107,7 @@ impl InteractiveMode {
             return true;
         }
         if text == "/tasks" {
-            self.show_tasks_selector();
+            self.show_cockpit_tasks();
             return true;
         }
         if text.starts_with("/tasks ") {
@@ -158,59 +153,36 @@ impl InteractiveMode {
 
     /// 执行文本面板命令并把稳定文本写进聊天区。错误显示为警告。
     pub(crate) async fn handle_text_command(&mut self, text: &str) {
+        use kiana_session::panel_commands::{WORK_COMMAND_USAGE, execute_headless, execute_work};
+
         let session = self.session();
-        match kiana_session::panel_commands::execute_headless(&session, text).await {
+        let work_args = text
+            .strip_prefix("/work")
+            .filter(|args| args.is_empty() || args.starts_with(char::is_whitespace));
+        let focus_change = work_args.filter(|args| {
+            let mut parts = args.split_whitespace();
+            match parts.next() {
+                Some("use" | "clear") => true,
+                Some("focus") => parts.next().is_some(),
+                _ => false,
+            }
+        });
+        let output = if let Some(args) = focus_change {
+            if self.settings_manager().get_workbench_settings().readonly {
+                self.show_warning("Workbench is read-only; focus change blocked.");
+                return;
+            }
+            Some(execute_work(&session, args).await)
+        } else {
+            execute_headless(&session, text).await
+        };
+        match output {
             Some(Ok(output)) => self.show_panel_text(&output),
             Some(Err(message)) => self.show_warning(&message),
-            None => self.show_warning(kiana_session::panel_commands::WORK_COMMAND_USAGE),
+            None => self.show_warning(WORK_COMMAND_USAGE),
         }
-        if text == "/work" || text.starts_with("/work ") {
+        if work_args.is_some() {
             self.refresh_workbench_now().await;
         }
-    }
-}
-
-// Keep shortcut labels on the mode picker, using the same resolved keys as /hotkeys.
-pub(super) fn with_permission_mode_shortcuts(component: SharedComponent) -> SharedComponent {
-    if component
-        .borrow()
-        .as_any()
-        .is_some_and(|any| any.is::<PermissionsDialog>())
-    {
-        return Rc::new(RefCell::new(PermissionModeShortcuts(
-            SharedComponentProxy::new(component),
-        )));
-    }
-    component
-}
-
-struct PermissionModeShortcuts(SharedComponentProxy);
-
-impl Component for PermissionModeShortcuts {
-    fn render(&mut self, width: usize) -> Vec<String> {
-        let mut lines = self.0.render(width);
-        let dialog = self.0.component().borrow();
-        let selecting_mode = dialog
-            .as_any()
-            .and_then(|any| any.downcast_ref::<PermissionsDialog>())
-            .is_some_and(|dialog| matches!(dialog.view(), PermissionsView::ModeSelect { .. }));
-        if selecting_mode {
-            let theme = THEME.current().expect("theme initialized");
-            let hints = mode_cycle_hotkeys().map(|(key, action)| {
-                let hint = theme.fg(ThemeColor::Muted, &format!(" {key} · {action}"));
-                truncate_to_width(&hint, width, "…", false)
-            });
-            let before_border = lines.len().saturating_sub(1);
-            lines.splice(before_border..before_border, hints);
-        }
-        lines
-    }
-
-    fn handle_input(&mut self, data: &str) {
-        self.0.handle_input(data);
-    }
-
-    fn as_focusable(&mut self) -> Option<&mut dyn Focusable> {
-        self.0.as_focusable()
     }
 }

@@ -6,17 +6,13 @@
 //! 访问网络。本 crate 把「一条命令」包进一个受控的执行环境，提供三种后端：
 //!
 //! - **bubblewrap（Linux 主后端）**：用 `bwrap` 构造挂载命名空间。默认只读绑定 `/`，
-//!   再把策略允许的根目录以读写方式绑回去；网络用 `--unshare-net` 关闭。这是最完整的
-//!   一层：写与网络都受约束；读取仍然是全盘可读（见下方边界说明）。
-//! - **Landlock（Linux 回退）**：内核 5.13+ 的 unprivileged LSM。只处理写类访问，
-//!   因此它限制「写哪里」，不限制「读哪里」；ABI 4+ 还能拒绝 TCP bind/connect，
-//!   但 UDP、ICMP、Unix socket 不在覆盖范围内。在 `bwrap` 不可用（容器、无 user
-//!   namespace）时仍然能挡住最危险的写操作；需要完整网络隔离时应使用 bubblewrap。
-//!   策略禁止网络而内核 ABI < 4 时，Landlock 后端会拒绝启用（fail-closed），不会
-//!   静默放行网络。Landlock 也没有减法规则，无法在「可写整个根」之后再让
+//!   再绑回可写根、屏蔽敏感路径，并使用 seccomp 及独立网络命名空间限制子进程。
+//! - **Landlock（Linux 回退）**：内核的 unprivileged LSM。以路径白名单保护敏感
+//!   内容并约束写入，结合 seccomp 对禁网策略限制 socket 创建。禁网要求 ABI 4+。
+//!   Landlock 没有减法规则，无法在「可写整个根」之后再让
 //!   `.git` / `.kiana` 只读。**自动选择**在 `bwrap` 不可用时会降级到 Landlock：
-//!   stderr 打印一次显眼警告，并通过 [`SandboxManager::degradation`] 暴露结构化
-//!   降级信息；显式 `KIANA_SANDBOX=bwrap` / `landlock` 不会静默换后端。两种后端
+//!   通过 [`SandboxManager::degradation`] 暴露结构化降级信息。显式选择 bubblewrap
+//!   或 Landlock 时保持该后端。两种后端
 //!   都不可用时 fail-closed，错误文本给出安装 bubblewrap 与逃生舱指引
 //!   （见 [`SandboxManager::new`]）。
 //!
@@ -26,7 +22,7 @@
 //! # 设计边界
 //!
 //! - **不做审批**。本 crate 只回答「这条命令在什么沙箱里跑」，不回答「用户是否允许」。
-//!   审批/权限策略属于 `kiana-permissions`（后续）。
+//!   审批/权限策略属于 `kiana-policy`（后续）。
 //! - **不替换 bash 执行器**。调用方仍然负责超时、流式输出、进程树清理与错误文案；
 //!   本 crate 只提供 [`SandboxManager::spawn`] 与 [`SandboxManager::wrap_command`]。
 //! - **fail-closed**。策略需要沙箱但后端不可用时，`spawn` 返回错误；只有显式
@@ -34,43 +30,69 @@
 //!
 //! # 环境变量
 //!
-//! - `KIANA_SANDBOX`：`auto`（默认）/ `bwrap` / `landlock` / `none`。
+//! - 旧版 `KIANA_SANDBOX`：`auto`（默认）/ `bwrap` / `landlock` / `none`。
 //! - `KIANA_SANDBOX_POLICY`：`read-only` / `workspace-write` / `danger-full-access`。
-//!   设置后 [`SandboxManager::from_env`] 会为 `bash` 工具自动构造沙箱；未设置时保持
-//!   现有行为（不启用沙箱）。
+//!   [`SandboxManager::from_env`] 使用统一的工作区写入默认策略。
 //! - `KIANA_BWRAP`：显式指定 `bwrap` 可执行文件路径。
 //!
-//! # 与 Codex 的关系
-//!
-//! 架构取自 `reference_project/codex/codex-rs/sandboxing` 与 `linux-sandbox`：
-//! `SandboxManager` 负责选择后端、构造命令；bubblewrap 参数遵循其「先只读绑定 `/`，
-//! 再逐层绑定可写根与只读子路径」的顺序。Kiana 侧刻意缩小了策略模型（三种策略而不是
-//! Codex 的完整 permission profile），避免把 `codex-protocol` 的类型带进来。
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod bwrap_diagnostic;
+#[cfg(target_os = "linux")]
+mod bwrap_manager;
+mod degradation;
 pub mod env_policy;
 mod error;
+mod git_worktree;
+mod hardening;
+pub mod network_policy;
 mod policy;
+mod preset;
+mod probe;
+pub mod proxy;
+mod retry;
 mod spawn;
+mod summary;
+mod violation;
 
 #[cfg(target_os = "linux")]
-mod bwrap;
+#[doc(hidden)]
+pub mod bwrap;
 mod execution_policy;
 #[cfg(target_os = "linux")]
 mod landlock;
+#[cfg(target_os = "linux")]
+mod landlock_read;
 mod relay;
 pub mod seatbelt;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
+#[cfg(windows)]
+mod windows_relay;
 
+pub use bwrap_diagnostic::{BwrapProbeDiagnostic, BwrapProbeFailure};
+pub use degradation::SandboxDegradation;
 pub use error::SandboxError;
 pub use execution_policy::{
     ExecutionPolicy, ExecutionStatus, SandboxDecision, SandboxDenial, ToolInput,
     case_insensitive_filesystem, normalize_lexical, path_is_within, resolve_real_path,
 };
+pub use hardening::{disable_process_dumping, pre_main_hardening};
+pub use network_policy::{DestinationGroup, NetworkPolicy, classify_destination};
 pub use policy::{DEFAULT_PROTECTED_SUBDIR_NAMES, SandboxPolicy, default_protected_subpaths};
+pub use preset::{SandboxExclude, SandboxToml, SandboxTomlError};
+pub use probe::{SandboxProbe, SandboxProbeReport, invalidate_probe_cache};
 pub use relay::{RelayedChild, parse_status};
 pub use spawn::{SpawnOptions, StdioMode};
+pub use summary::{SandboxReadScope, SandboxSummary};
+pub use violation::{
+    DenialEvidence, DenialInput, RetryPermission, SandboxViolation, SandboxViolationKind,
+    SuggestedRetry, classify_denial,
+};
 
+use degradation::{bubblewrap_guidance, no_backend_guidance};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 /// 实际使用的沙箱后端。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +101,7 @@ pub enum SandboxType {
     None,
     /// Linux bubblewrap（挂载命名空间 + 可选网络命名空间）。
     LinuxBubblewrap,
-    /// Linux Landlock（只限制写类文件系统访问）。
+    /// Linux Landlock 与 seccomp。
     LinuxLandlock,
     /// macOS Seatbelt（sandbox-exec）。
     MacosSeatbelt,
@@ -138,133 +160,13 @@ pub enum SandboxBackend {
     None,
 }
 
-/// 后端探测快照。可执行文件路径应为绝对路径。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SandboxProbe {
-    pub platform: SandboxPlatform,
-    pub bwrap: Option<PathBuf>,
-    pub landlock_supported: bool,
-    pub seatbelt: Option<PathBuf>,
-}
-
-impl SandboxProbe {
-    /// 探测宿主上可用于默认只读策略的后端。
-    pub fn detect() -> Self {
-        let policy = SandboxPolicy::read_only();
-        let probe = Self::detect_for(SandboxBackend::Auto, &policy, None);
-        #[cfg(target_os = "linux")]
-        if probe.bwrap.is_some() {
-            return Self {
-                landlock_supported: landlock_available(&policy),
-                ..probe
-            };
-        }
-        probe
-    }
-
-    fn detect_for(
-        backend: SandboxBackend,
-        policy: &SandboxPolicy,
-        bwrap_path: Option<&Path>,
-    ) -> Self {
-        let mut probe = Self::default();
-        match probe.platform {
-            #[cfg(target_os = "linux")]
-            SandboxPlatform::Linux => {
-                if matches!(backend, SandboxBackend::Auto | SandboxBackend::Bubblewrap) {
-                    probe.bwrap = probe_configured_bwrap(bwrap_path);
-                }
-                if backend == SandboxBackend::Landlock
-                    || (backend == SandboxBackend::Auto && probe.bwrap.is_none())
-                {
-                    probe.landlock_supported = landlock_available(policy);
-                }
-            }
-            SandboxPlatform::Macos
-                if matches!(backend, SandboxBackend::Auto | SandboxBackend::Seatbelt) =>
-            {
-                probe.seatbelt = seatbelt::probe_seatbelt();
-            }
-            _ => {}
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (policy, bwrap_path);
-        probe
-    }
-}
-
-impl Default for SandboxProbe {
-    fn default() -> Self {
-        Self {
-            platform: SandboxPlatform::current(),
-            bwrap: None,
-            landlock_supported: false,
-            seatbelt: None,
-        }
-    }
-}
-
 /// 启动配置。提供探测快照时，构造 manager 不再执行宿主探测。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxLaunchConfig {
     pub requested_backend: SandboxBackend,
-    /// 优先探测的 bubblewrap 绝对路径，随后搜索 PATH。
+    /// 显式配置的 bubblewrap 绝对路径。未指定时搜索 PATH。
     pub bwrap_path: Option<PathBuf>,
     pub probe: Option<SandboxProbe>,
-}
-
-/// 自动降级到 Landlock 时的结构化描述。
-///
-/// 只有**自动选择**（`KIANA_SANDBOX` 未设置、为 `auto` 或其它无法识别的值）在
-/// bubblewrap 不可用、而 Landlock 可用时才会产生：这是唯一一条允许换后端的路径。
-/// 显式 `KIANA_SANDBOX=bwrap` / `landlock` 不会降级，也不会产生本结构。
-///
-/// 构造 manager 时本 crate 会向 stderr 打印一次人类可读警告；不希望解析文本的
-/// 上层（会话事件、遥测）应读取 [`SandboxManager::degradation`]。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SandboxDegradation {
-    /// 策略名称（`read-only` / `workspace-write`）。
-    pub policy: &'static str,
-    /// 本来应使用的后端。
-    pub expected: SandboxType,
-    /// 实际使用的后端。
-    pub actual: SandboxType,
-    /// 在 Landlock 下不再受只读保护的子路径（通常是 `.git` / `.kiana`）。
-    ///
-    /// 对没有可写根的策略（`read-only`）为空。
-    pub unprotected_subpaths: Vec<PathBuf>,
-}
-
-impl SandboxDegradation {
-    /// 稳定事件名，供上层写入日志/会话事件时匹配。
-    pub const EVENT_NAME: &'static str = "sandbox_degraded";
-
-    /// 人类可读摘要（stderr 一次性警告的正文）。
-    pub fn message(&self) -> String {
-        let protection = if self.unprotected_subpaths.is_empty() {
-            "Landlock only restricts write-like filesystem access and TCP; UDP, ICMP and \
-             Unix-socket traffic is not isolated"
-                .to_string()
-        } else {
-            format!(
-                "these protected subpaths are no longer read-only inside writable roots: {}",
-                self.unprotected_subpaths
-                    .iter()
-                    .map(|path| format!("`{}`", path.display()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        format!(
-            "sandbox degraded: `{}` is unavailable, using the weaker `{}` backend for policy \
-             `{}`; {protection}; {BUBBLEWRAP_INSTALL_HINT} for full protection, or set \
-             KIANA_SANDBOX=none to run unsandboxed (that removes all filesystem and network \
-             isolation, so only do it for commands you trust)",
-            self.expected.as_str(),
-            self.actual.as_str(),
-            self.policy,
-        )
-    }
 }
 
 /// 包装后的命令：`program` + `args`。
@@ -287,7 +189,8 @@ pub struct SandboxCommand {
 ///
 /// 构造时做一次后端探测（bubblewrap 会跑一个 500ms 上限的探针）；之后 clone 只是
 /// `Arc` 计数。Landlock 的 ruleset 在**每次 `spawn`** 时按当时的策略与现状新建，
-/// 这样构造之后才创建/替换的可写根仍然是可写的。
+/// 这样构造之后才创建/替换的可写根仍然是可写的。请保留 manager 或其克隆，直到
+/// 需要其私有临时目录的子进程退出。
 #[derive(Clone)]
 pub struct SandboxManager {
     inner: Arc<ManagerInner>,
@@ -299,14 +202,21 @@ struct ManagerInner {
     platform: SandboxPlatform,
     backend: Backend,
     degradation: Option<SandboxDegradation>,
+    bwrap_diagnostic: Option<BwrapProbeDiagnostic>,
+    #[cfg(target_os = "linux")]
+    landlock_scratch: landlock::SessionScratch,
+    #[cfg(target_os = "linux")]
+    managed_proxy: Option<Arc<proxy::ManagedProxy>>,
+    #[cfg(target_os = "linux")]
+    proxy_stop: tokio::sync::watch::Sender<()>,
+    #[cfg(target_os = "macos")]
+    seatbelt_scratch: seatbelt::SessionScratch,
 }
 
 #[derive(Clone)]
 enum Backend {
-    /// 不施加隔离。`explicit` 为真表示调用方明确关闭；为假表示「需要沙箱但没有后端」。
-    None {
-        explicit: bool,
-    },
+    /// 调用方明确关闭隔离。
+    Disabled,
     /// 后端不可用或配置非法：`spawn`/`wrap_command` 一律 fail-closed。
     Unavailable {
         reason: String,
@@ -335,62 +245,31 @@ impl std::fmt::Debug for SandboxManager {
 }
 
 impl SandboxManager {
-    /// 按平台与环境变量选择后端。
-    ///
-    /// `DangerFullAccess` 直接返回 `None` 后端。未显式指定后端时，Linux 依次
-    /// 尝试 bubblewrap 和 Landlock，macOS 尝试固定系统路径的 Seatbelt。
-    ///
-    /// **自动选择**（`KIANA_SANDBOX` 未设置、`auto` 或无法识别的值）在 bubblewrap
-    /// 不可用时会降级到 Landlock，即使策略要求保护 `.git` / `.kiana`：
-    /// - 向 stderr 打印一次进程级警告（不会每条命令刷屏）；
-    /// - 通过 [`SandboxManager::degradation`] 暴露结构化降级描述，供上层事件/日志使用。
-    ///
-    /// 显式 `KIANA_SANDBOX=bwrap` / `landlock` **不会**静默降级到另一个后端：指定的
-    /// 后端不可用时保持 fail-closed，第一条命令报错。两种后端都不可用时同样
-    /// fail-closed，错误文本包含安装 bubblewrap、显式 `KIANA_SANDBOX=landlock` 与
-    /// `KIANA_SANDBOX=none`（含风险提示）的可操作指引。
-    ///
-    /// 第一次构造会执行 bubblewrap 探针（最多阻塞 500ms）与 Landlock ABI 探测。
-    /// 成功结果在进程内永久缓存，失败结果 30 秒后重试；在异步上下文里应尽量在启动
-    /// 阶段构造 manager，避免在 worker 上做这次探测。
+    /// 按平台、策略及 `KIANA_SANDBOX` 和 `KIANA_BWRAP` 选择后端。
+    /// Linux 自动降级时报告 [`SandboxManager::degradation`]，显式后端不可用时拒绝启动。
+    /// bubblewrap 探测结果会被缓存，单次探测最多阻塞 500ms。
     pub fn new(policy: SandboxPolicy, cwd: impl Into<PathBuf>) -> Self {
         let cwd = cwd.into();
         if !policy.requires_sandbox() {
-            return Self::disabled(policy, cwd, true);
+            return Self::disabled(policy, cwd);
         }
 
         let preference = parse_backend_preference(std::env::var("KIANA_SANDBOX").ok().as_deref());
-        if preference == SandboxBackend::None {
-            return Self::disabled(policy, cwd, true);
+        if preference == SandboxBackend::None
+            && !matches!(policy.network_policy(), NetworkPolicy::ProxyOnly { .. })
+        {
+            return Self::disabled(policy, cwd);
         }
 
-        let mut probe = SandboxProbe::default();
-        #[cfg(target_os = "linux")]
-        {
-            if matches!(
-                preference,
-                SandboxBackend::Auto | SandboxBackend::Bubblewrap
-            ) {
-                probe.bwrap = bwrap::working_bwrap();
-            }
-            if preference == SandboxBackend::Landlock
-                || (preference == SandboxBackend::Auto && probe.bwrap.is_none())
-            {
-                probe.landlock_supported = landlock_available(&policy);
-            }
-        }
-        if probe.platform == SandboxPlatform::Macos && preference == SandboxBackend::Auto {
-            probe.seatbelt = seatbelt::probe_seatbelt();
-        }
-        if probe.platform != SandboxPlatform::Linux
-            && matches!(
-                preference,
-                SandboxBackend::Bubblewrap | SandboxBackend::Landlock
-            )
-        {
-            return Self::disabled(policy, cwd, false);
-        }
-        Self::from_probe(policy, cwd, preference, probe)
+        Self::from_config(
+            policy,
+            cwd,
+            SandboxLaunchConfig {
+                requested_backend: preference,
+                bwrap_path: std::env::var_os("KIANA_BWRAP").map(PathBuf::from),
+                probe: None,
+            },
+        )
     }
 
     /// 用类型化配置选择后端，不读取旧的 KIANA_SANDBOX 环境变量。
@@ -399,13 +278,7 @@ impl SandboxManager {
             let platform = config
                 .probe
                 .map_or_else(SandboxPlatform::current, |probe| probe.platform);
-            return Self::with_backend(
-                policy,
-                cwd,
-                platform,
-                Backend::None { explicit: true },
-                None,
-            );
+            return Self::with_backend(policy, cwd, platform, Backend::Disabled, None, None);
         }
 
         let SandboxLaunchConfig {
@@ -413,10 +286,28 @@ impl SandboxManager {
             bwrap_path,
             probe,
         } = config;
-        let probe = probe.unwrap_or_else(|| {
-            SandboxProbe::detect_for(requested_backend, &policy, bwrap_path.as_deref())
-        });
-        Self::from_probe(policy, cwd, requested_backend, probe)
+        if let Err(error) = ensure_launch_policy(&policy) {
+            return Self::fail_closed(policy, cwd, error.to_string());
+        }
+        let report = match probe.map_or_else(
+            || SandboxProbe::detect_for(requested_backend, &policy, &cwd, bwrap_path.as_deref()),
+            |probe| {
+                Ok(SandboxProbeReport {
+                    probe,
+                    bwrap_diagnostic: None,
+                })
+            },
+        ) {
+            Ok(probe) => probe,
+            Err(error) => return Self::fail_closed(policy, cwd, error.to_string()),
+        };
+        Self::from_probe(
+            policy,
+            cwd,
+            requested_backend,
+            report.probe,
+            report.bwrap_diagnostic,
+        )
     }
 
     fn from_probe(
@@ -424,6 +315,7 @@ impl SandboxManager {
         cwd: PathBuf,
         preference: SandboxBackend,
         probe: SandboxProbe,
+        bwrap_diagnostic: Option<BwrapProbeDiagnostic>,
     ) -> Self {
         use SandboxBackend::{Auto, Bubblewrap, Landlock, Seatbelt};
         use SandboxPlatform::{Linux, Macos, Other, Windows};
@@ -432,7 +324,7 @@ impl SandboxManager {
         let backend = match (probe.platform, preference) {
             (_, SandboxBackend::None) => Backend::Unavailable {
                 reason: format!(
-                    "sandbox.backend=none requires danger-full-access for {}",
+                    "sandbox.backend=none requires danger-full-access for {}. Next action: set sandbox.backend to \"auto\" or use `kiana --no-sandbox` for a trusted command.",
                     policy.label()
                 ),
             },
@@ -446,19 +338,23 @@ impl SandboxManager {
                             actual: SandboxType::LinuxLandlock,
                             unprotected_subpaths: policy.read_only_subpaths().to_vec(),
                         };
-                        warn_degradation_once(&details);
                         degradation = Some(details);
                         Backend::Landlock
                     }
                     (Landlock, _, true) => Backend::Landlock,
                     (Auto, None, false) => Backend::Unavailable {
-                        reason: no_backend_guidance(),
+                        reason: no_backend_guidance(bwrap_diagnostic.as_ref()),
                     },
-                    _ => Backend::None { explicit: false },
+                    (Bubblewrap, None, _) => Backend::Unavailable {
+                        reason: bubblewrap_guidance(bwrap_diagnostic.as_ref()),
+                    },
+                    _ => Backend::Unavailable {
+                        reason: LANDLOCK_UNAVAILABLE.into(),
+                    },
                 }
             }
             (Linux, Seatbelt) => Backend::Unavailable {
-                reason: "seatbelt is only available on macOS".to_string(),
+                reason: "seatbelt is only available on macOS. Next action: set sandbox.backend to \"auto\".".to_string(),
             },
             (Macos, Auto | Seatbelt) => match probe.seatbelt {
                 Some(executable) => Backend::Seatbelt { executable },
@@ -480,67 +376,38 @@ impl SandboxManager {
                 .to_string(),
             },
         };
-        Self::with_backend(policy, cwd, probe.platform, backend, degradation)
+        Self::with_backend(
+            policy,
+            cwd,
+            probe.platform,
+            backend,
+            degradation,
+            bwrap_diagnostic,
+        )
     }
 
-    /// 从 `KIANA_SANDBOX_POLICY` 构造；未设置或为 `danger-full-access` 时返回 `None`。
-    ///
-    /// 这是给 `bash` 工具的零配置入口：设置
-    /// `KIANA_SANDBOX_POLICY=workspace-write` 即可让默认工具表启用沙箱。
-    ///
-    /// 无法识别的策略名不会被当成「不沙箱」（那会把拼写错误变成 fail-open），而是
-    /// 返回一个 `spawn` 必然失败的 manager，让错误在第一条命令上显式暴露。
-    /// `KIANA_SANDBOX=none` 在这里仍然有效：它是显式的、整条策略链的关闭开关。
+    /// Parse the legacy environment with the same default workspace guards as
+    /// [`ExecutionPolicy::from_env`]. Explicit OS opt-out returns no manager.
     pub fn from_env(cwd: impl AsRef<Path>) -> Option<Self> {
         let cwd = cwd.as_ref().to_path_buf();
-        // 显式关闭优先级最高：错误信息里给出的 `KIANA_SANDBOX=none` 逃生舱对
-        // 「策略值非法 / 非 UTF-8」同样有效。
         if sandbox_explicitly_disabled() {
             return None;
         }
-        let raw = std::env::var_os("KIANA_SANDBOX_POLICY")?;
-        // 非 UTF-8 的值不能被 `.ok()?` 当成「未设置」——那会静默关闭沙箱。
-        let policy_name = match raw.into_string() {
-            Ok(name) => name,
-            Err(_) => {
-                return Some(Self::fail_closed(
-                    SandboxPolicy::read_only(),
-                    cwd,
-                    "KIANA_SANDBOX_POLICY is not valid UTF-8; expected read-only, \
-                     workspace-write, or danger-full-access (set KIANA_SANDBOX=none to run \
-                     unsandboxed)"
-                        .to_string(),
-                ));
-            }
-        };
-        // 空字符串等价于「未设置」：CI 里常见的 `export KIANA_SANDBOX_POLICY="${X:-}"`
-        // 不应让所有 bash 调用 fail-closed。
-        if policy_name.trim().is_empty() {
-            return None;
+        let execution = ExecutionPolicy::from_env(&cwd);
+        if let Some(reason) = execution.invalid_reason() {
+            return Some(Self::fail_closed(
+                SandboxPolicy::read_only(),
+                cwd,
+                reason.to_owned(),
+            ));
         }
-        let policy = match policy_name.trim().to_ascii_lowercase().as_str() {
-            "read-only" | "readonly" => SandboxPolicy::read_only(),
-            "workspace-write" | "workspace" => SandboxPolicy::workspace_write(&cwd),
-            "danger-full-access" | "danger" | "none" | "off" | "disabled" => return None,
-            _ => {
-                return Some(Self::fail_closed(
-                    SandboxPolicy::read_only(),
-                    cwd,
-                    format!(
-                        "unrecognized KIANA_SANDBOX_POLICY value {:?}; expected read-only, \
-                         workspace-write, or danger-full-access (set KIANA_SANDBOX=none to run \
-                         unsandboxed)",
-                        policy_name.trim()
-                    ),
-                ));
-            }
-        };
-        Some(Self::new(policy, cwd))
+        let policy = execution.policy().clone();
+        policy.requires_sandbox().then(|| Self::new(policy, cwd))
     }
 
     /// 显式指定后端，主要用于测试与上层配置。
     ///
-    /// `SandboxType::None` 表示明确关闭沙箱（即使策略不是 `DangerFullAccess`）。
+    /// `SandboxType::None` 表示明确关闭 OS 沙箱。受管代理要求有效的隔离后端。
     pub fn with_type(
         sandbox_type: SandboxType,
         policy: SandboxPolicy,
@@ -548,24 +415,28 @@ impl SandboxManager {
     ) -> Result<Self, SandboxError> {
         let cwd = cwd.into();
         if matches!(sandbox_type, SandboxType::None) || !policy.requires_sandbox() {
-            return Ok(Self::disabled(policy, cwd, true));
+            if matches!(policy.network_policy(), NetworkPolicy::ProxyOnly { .. }) {
+                return Err(unsupported_managed_proxy(&policy));
+            }
+            return Ok(Self::disabled(policy, cwd));
+        }
+        ensure_launch_policy(&policy)?;
+        if sandbox_type != SandboxType::LinuxBubblewrap && policy.managed_proxy().is_some() {
+            return Err(unsupported_managed_proxy(&policy));
         }
 
         match sandbox_type {
-            SandboxType::None => Ok(Self::disabled(policy, cwd, true)),
+            SandboxType::None => Ok(Self::disabled(policy, cwd)),
             SandboxType::LinuxBubblewrap => {
                 #[cfg(target_os = "linux")]
                 {
-                    let path = bwrap::working_bwrap().ok_or_else(|| SandboxError::Unavailable {
-                        policy: policy.label(),
-                        reason: "bubblewrap was not found or its user-namespace probe failed"
-                            .to_string(),
-                    })?;
+                    let path = explicit_bwrap_path(&policy, &cwd)?;
                     Ok(Self::with_backend(
                         policy,
                         cwd,
                         SandboxPlatform::Linux,
                         Backend::Bubblewrap { path },
+                        None,
                         None,
                     ))
                 }
@@ -578,17 +449,18 @@ impl SandboxManager {
             SandboxType::LinuxLandlock => {
                 #[cfg(target_os = "linux")]
                 {
-                    landlock::LandlockRuleset::new(&policy)?.ok_or_else(|| {
-                        SandboxError::Unavailable {
+                    landlock::LandlockRuleset::new(&policy, &cwd, None, None)?.ok_or_else(
+                        || SandboxError::Unavailable {
                             policy: policy.label(),
-                            reason: "the running kernel does not support Landlock".to_string(),
-                        }
-                    })?;
+                            reason: LANDLOCK_UNAVAILABLE.to_string(),
+                        },
+                    )?;
                     Ok(Self::with_backend(
                         policy,
                         cwd,
                         SandboxPlatform::Linux,
                         Backend::Landlock,
+                        None,
                         None,
                     ))
                 }
@@ -598,35 +470,38 @@ impl SandboxManager {
                     Err(SandboxError::Unsupported("linux-landlock"))
                 }
             }
-            SandboxType::MacosSeatbelt => {
-                if SandboxPlatform::current() != SandboxPlatform::Macos {
-                    return Err(SandboxError::Unsupported("macos-seatbelt"));
-                }
-                let executable =
-                    seatbelt::probe_seatbelt().ok_or_else(|| SandboxError::Unavailable {
-                        policy: policy.label(),
-                        reason: format!(
-                            "Seatbelt executable {} is unavailable",
-                            seatbelt::SEATBELT_EXECUTABLE
-                        ),
-                    })?;
-                Ok(Self::with_backend(
-                    policy,
-                    cwd,
-                    SandboxPlatform::Macos,
-                    Backend::Seatbelt { executable },
-                    None,
-                ))
-            }
+            SandboxType::MacosSeatbelt => Self::with_seatbelt(policy, cwd),
         }
     }
 
-    fn disabled(policy: SandboxPolicy, cwd: PathBuf, explicit: bool) -> Self {
+    fn with_seatbelt(policy: SandboxPolicy, cwd: PathBuf) -> Result<Self, SandboxError> {
+        if SandboxPlatform::current() != SandboxPlatform::Macos {
+            return Err(SandboxError::Unsupported("macos-seatbelt"));
+        }
+        let executable = seatbelt::probe_seatbelt().ok_or_else(|| SandboxError::Unavailable {
+            policy: policy.label(),
+            reason: format!(
+                "Seatbelt executable {} is unavailable",
+                seatbelt::SEATBELT_EXECUTABLE
+            ),
+        })?;
+        Ok(Self::with_backend(
+            policy,
+            cwd,
+            SandboxPlatform::Macos,
+            Backend::Seatbelt { executable },
+            None,
+            None,
+        ))
+    }
+
+    fn disabled(policy: SandboxPolicy, cwd: PathBuf) -> Self {
         Self::with_backend(
             policy,
             cwd,
             SandboxPlatform::current(),
-            Backend::None { explicit },
+            Backend::Disabled,
+            None,
             None,
         )
     }
@@ -639,16 +514,51 @@ impl SandboxManager {
             SandboxPlatform::current(),
             Backend::Unavailable { reason },
             None,
+            None,
         )
     }
 
     fn with_backend(
-        policy: SandboxPolicy,
+        mut policy: SandboxPolicy,
         cwd: PathBuf,
         platform: SandboxPlatform,
-        backend: Backend,
+        mut backend: Backend,
         degradation: Option<SandboxDegradation>,
+        bwrap_diagnostic: Option<BwrapProbeDiagnostic>,
     ) -> Self {
+        if let Err(error) = policy.anchor_unreadable_paths(&cwd) {
+            backend = Backend::Unavailable {
+                reason: format!("cannot anchor sandbox unreadable paths: {error}"),
+            };
+        }
+        #[cfg(target_os = "linux")]
+        let mut managed_proxy = None;
+        if let Some(config) = policy.managed_proxy()
+            && !matches!(
+                backend,
+                Backend::Unavailable { .. } | Backend::Unsupported(_)
+            )
+        {
+            if cfg!(target_os = "linux")
+                && platform == SandboxPlatform::Linux
+                && matches!(backend, Backend::Bubblewrap { .. })
+            {
+                #[cfg(target_os = "linux")]
+                match proxy::ManagedProxy::new(config.clone(), policy.network_policy()) {
+                    Ok(proxy) => managed_proxy = Some(Arc::new(proxy)),
+                    Err(error) => {
+                        backend = Backend::Unavailable {
+                            reason: error.to_string(),
+                        }
+                    }
+                }
+            } else {
+                let _ = config;
+                backend = Backend::Unavailable {
+                    reason: unsupported_managed_proxy(&policy).to_string(),
+                };
+            }
+        }
         Self {
             inner: Arc::new(ManagerInner {
                 policy,
@@ -656,6 +566,15 @@ impl SandboxManager {
                 platform,
                 backend,
                 degradation,
+                bwrap_diagnostic,
+                #[cfg(target_os = "linux")]
+                landlock_scratch: landlock::SessionScratch::default(),
+                #[cfg(target_os = "linux")]
+                managed_proxy,
+                #[cfg(target_os = "linux")]
+                proxy_stop: tokio::sync::watch::channel(()).0,
+                #[cfg(target_os = "macos")]
+                seatbelt_scratch: seatbelt::SessionScratch::default(),
             }),
         }
     }
@@ -675,6 +594,11 @@ impl SandboxManager {
         ExecutionPolicy::new(self.inner.policy.clone(), self.inner.cwd.clone())
     }
 
+    /// Attribute a completed command failure to this manager's active policy.
+    pub fn classify_denial(&self, input: DenialInput<'_>) -> Option<SandboxViolation> {
+        classify_denial(self.sandbox_type(), &self.execution_policy(), input)
+    }
+
     /// 策略绑定的工作目录（bubblewrap 的 `--chdir`）。
     pub fn cwd(&self) -> &Path {
         &self.inner.cwd
@@ -683,7 +607,7 @@ impl SandboxManager {
     /// 实际后端。
     pub fn sandbox_type(&self) -> SandboxType {
         match &self.inner.backend {
-            Backend::None { .. } | Backend::Unavailable { .. } | Backend::Unsupported(_) => {
+            Backend::Disabled | Backend::Unavailable { .. } | Backend::Unsupported(_) => {
                 SandboxType::None
             }
             Backend::Bubblewrap { .. } => SandboxType::LinuxBubblewrap,
@@ -694,12 +618,14 @@ impl SandboxManager {
 
     /// 自动降级到 Landlock 时的结构化描述；没有降级时为 `None`。
     ///
-    /// 显式选择的后端不会降级，因此显式 `KIANA_SANDBOX=landlock` 返回 `None`——
-    /// 调用方当时已知情接受 Landlock 的弱隔离。降级发生时本 crate 已在构造时向
-    /// stderr 打印过一次警告；上层如需把降级写入会话事件/遥测，应读取这个结构而
-    /// 不是解析 stderr。
+    /// 上层可直接使用此结构发布会话事件或记录诊断。
     pub fn degradation(&self) -> Option<&SandboxDegradation> {
         self.inner.degradation.as_ref()
+    }
+
+    /// 本次后端选择中 bubblewrap 发现或探针失败的结构化诊断。
+    pub fn bwrap_probe_diagnostic(&self) -> Option<&BwrapProbeDiagnostic> {
+        self.inner.bwrap_diagnostic.as_ref()
     }
 
     /// 策略要求沙箱时，后端是否真的可用。
@@ -707,11 +633,10 @@ impl SandboxManager {
     /// 显式关闭（`KIANA_SANDBOX=none` / `SandboxType::None`）也算可用：调用方已经
     /// 明确选择不隔离，`spawn` 不会因此失败。
     pub fn is_available(&self) -> bool {
-        match &self.inner.backend {
-            Backend::None { explicit } => *explicit || !self.inner.policy.requires_sandbox(),
-            Backend::Unavailable { .. } | Backend::Unsupported(_) => false,
-            Backend::Bubblewrap { .. } | Backend::Landlock | Backend::Seatbelt { .. } => true,
-        }
+        !matches!(
+            self.inner.backend,
+            Backend::Unavailable { .. } | Backend::Unsupported(_)
+        )
     }
 
     /// 后端是否支持「可写根内的只读子路径」这种减法规则。
@@ -722,11 +647,8 @@ impl SandboxManager {
         self.sandbox_type().enforces_read_only_subpaths()
     }
 
-    /// 把 `program args` 包装成最终要执行的命令。
-    ///
-    /// - bubblewrap 和 Seatbelt：返回沙箱可执行文件及完整参数；
-    /// - Landlock：返回原命令（隔离在 [`SandboxManager::spawn`] 的 `pre_exec` 中）；
-    /// - 无后端且策略要求沙箱：返回 [`SandboxError::Unavailable`]。
+    /// 预览后端命令和参数。实际执行须使用 [`SandboxManager::spawn`] 或
+    /// [`SandboxManager::spawn_relayed`]，由启动入口安装继承 FD、Landlock 和私有临时目录。
     ///
     /// `--chdir` 使用 [`SandboxManager::cwd`]；需要让命令在别的工作目录里跑时用
     /// [`SandboxManager::spawn`]（它读取 [`SpawnOptions::cwd`]）。
@@ -735,7 +657,7 @@ impl SandboxManager {
         program: &str,
         args: &[String],
     ) -> Result<SandboxCommand, SandboxError> {
-        self.wrap_command_in(program, args, &self.inner.cwd)
+        self.wrap_command_in(program, args, &self.inner.cwd, None)
     }
 
     fn wrap_command_in(
@@ -743,6 +665,7 @@ impl SandboxManager {
         program: &str,
         args: &[String],
         cwd: &Path,
+        scratch: Option<&Path>,
     ) -> Result<SandboxCommand, SandboxError> {
         if program.is_empty() {
             return Err(SandboxError::EmptyCommand);
@@ -776,20 +699,19 @@ impl SandboxManager {
                             "Seatbelt requires an absolute UTF-8 executable path",
                         )
                     })?;
-                let (_, args) = seatbelt::build_command(
+                let (_, args) = seatbelt::build_command_with_scratch(
                     &self.inner.policy,
                     &seatbelt::SeatbeltProfileOptions::default(),
                     program,
                     args,
+                    &self.inner.cwd,
+                    scratch,
                 )?;
                 (executable.to_owned(), args)
             }
-            Backend::None { explicit } if self.inner.policy.requires_sandbox() && !explicit => {
-                return Err(self.unavailable());
-            }
             #[cfg(target_os = "linux")]
             Backend::Landlock => (program.to_owned(), args.to_vec()),
-            Backend::None { .. } => (program.to_owned(), args.to_vec()),
+            Backend::Disabled => (program.to_owned(), args.to_vec()),
         };
         Ok(SandboxCommand {
             program,
@@ -802,23 +724,64 @@ impl SandboxManager {
         &self,
         program: &str,
         args: &[String],
-        options: &SpawnOptions,
+        options: &mut SpawnOptions,
     ) -> Result<SandboxCommand, SandboxError> {
-        let cwd = options
+        #[cfg(target_os = "macos")]
+        let scratch = if self.sandbox_type() == SandboxType::MacosSeatbelt {
+            let path = self.inner.seatbelt_scratch.path()?;
+            seatbelt::set_scratch_environment(options, &path);
+            Some(path)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let scratch: Option<PathBuf> = None;
+
+        let cwd = self.launch_cwd(options);
+        let command = self.wrap_command_in(program, args, cwd, scratch.as_deref())?;
+        match &self.inner.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Bubblewrap { path } => {
+                let trusted =
+                    bwrap::trusted_executable(path, cwd, self.inner.policy.writable_roots())
+                        .filter(|trusted| {
+                            bwrap::trusted_executable(
+                                trusted,
+                                &self.inner.cwd,
+                                self.inner.policy.writable_roots(),
+                            )
+                            .is_some()
+                        })
+                        .ok_or_else(|| {
+                            self.unavailable_reason(
+                                "bubblewrap executable is not in a trusted location",
+                            )
+                        })?;
+                let program = trusted
+                    .to_str()
+                    .ok_or_else(|| SandboxError::NonUtf8Path(trusted.clone()))?
+                    .to_owned();
+                return Ok(SandboxCommand { program, ..command });
+            }
+            Backend::Seatbelt { executable }
+                if seatbelt::probe_seatbelt_at(executable).is_none() =>
+            {
+                return Err(self.unavailable_reason(&format!(
+                    "Seatbelt executable {} is unavailable",
+                    executable.display()
+                )));
+            }
+            _ => {}
+        }
+        Ok(command)
+    }
+
+    fn launch_cwd<'a>(&'a self, options: &'a SpawnOptions) -> &'a Path {
+        options
             .cwd
             .as_deref()
             .filter(|cwd| !cwd.as_os_str().is_empty())
-            .unwrap_or(&self.inner.cwd);
-        let command = self.wrap_command_in(program, args, cwd)?;
-        if command.sandbox_type == SandboxType::MacosSeatbelt
-            && seatbelt::probe_seatbelt_at(Path::new(&command.program)).is_none()
-        {
-            return Err(self.unavailable_reason(&format!(
-                "Seatbelt executable {} is unavailable",
-                command.program,
-            )));
-        }
-        Ok(command)
+            .unwrap_or(&self.inner.cwd)
     }
 
     /// 在沙箱中启动进程。
@@ -831,67 +794,99 @@ impl SandboxManager {
         args: &[String],
         options: &SpawnOptions,
     ) -> Result<tokio::process::Child, SandboxError> {
-        let command = self.prepare_launch(program, args, options)?;
+        let mut options = options.clone();
+        let command = self.prepare_launch(program, args, &mut options)?;
         #[cfg(target_os = "linux")]
-        if command.sandbox_type == SandboxType::LinuxLandlock {
-            // 规则绑定目录当前的 inode，必须在每次启动时重建。
-            let ruleset = landlock::LandlockRuleset::new(&self.inner.policy)?
-                .ok_or_else(|| self.landlock_unavailable())?;
-            return spawn::spawn_command(
-                &command.program,
-                &command.args,
-                options,
-                Some(ruleset.fd()),
-            );
+        match command.sandbox_type {
+            SandboxType::LinuxLandlock => {
+                let rules = self.landlock_rules(&mut options)?;
+                let filter = seccomp::compile_landlock(self.inner.policy.network_access())?;
+                return spawn::spawn_with_attachments(
+                    &command.program,
+                    &command.args,
+                    &options,
+                    spawn::SpawnAttachments {
+                        landlock_fd: Some(rules.fd()),
+                        seccomp: Some(filter),
+                        ..Default::default()
+                    },
+                );
+            }
+            SandboxType::LinuxBubblewrap => {
+                let mut command = command;
+                let (_filter, attachments, transport) =
+                    self.prepare_bubblewrap(&mut command, &mut options)?;
+                let mut child = spawn::spawn_with_attachments(
+                    &command.program,
+                    &command.args,
+                    &options,
+                    attachments,
+                )?;
+                self.activate_proxy(transport, &mut child);
+                return Ok(child);
+            }
+            _ => {}
         }
-        spawn::spawn_command(&command.program, &command.args, options, None)
+        spawn::spawn_command(&command.program, &command.args, &options)
     }
 
-    /// 在沙箱中启动进程，并额外套一个 relay 监督进程来给出确定状态。
+    /// 启动沙箱命令并提供可在等待后查询的执行结果。
     ///
-    /// 与 [`SandboxManager::spawn`] 的区别：
-    /// - 实际返回的 `child` 是 relay（`/bin/sh` 脚本），它会启动真正的沙箱命令；
-    /// - relay 在命令启动前写 `started`、结束后写 `exit <code>`，调用方在 `wait` 之后用
-    ///   [`RelayedChild::outcome`] 获取 [`ExecutionStatus`]；
-    /// - relay 被外部杀死（超时/取消的进程树清理）时状态是 `Unconfirmed`，而不是一个
-    ///   看似确定的退出码。
-    ///
-    /// `options` 的 stdio/cwd/env 同时作用于 relay 与命令（命令继承 relay 的 cwd/env）。
-    /// 后端不可用时在创建任何临时文件之前返回错误；调用方应把它映射为
-    /// [`ExecutionStatus::BackendUnavailable`]。
+    /// Unix 监督进程在启动受包装命令前写入 started 记录，在等待完成后写入退出码。
+    /// 启动记录只表明已经尝试执行包装命令。监督进程在写退出记录前被强制终止时，
+    /// [`RelayedChild::outcome`] 返回 [`ExecutionStatus::Unconfirmed`]。
+    /// Windows 使用私有 Job Object 监督进程树，并从内核查询退出状态。
     pub fn spawn_relayed(
         &self,
         program: &str,
         args: &[String],
         options: &SpawnOptions,
     ) -> Result<RelayedChild, SandboxError> {
-        let command = self.prepare_launch(program, args, options)?;
-
+        let mut options = options.clone();
+        let command = self.prepare_launch(program, args, &mut options)?;
         #[cfg(unix)]
         {
             #[cfg(target_os = "linux")]
             if command.sandbox_type == SandboxType::LinuxLandlock {
-                let status_dir = relay::create_status_dir()?;
-                // Landlock 在 relay 进程上生效，需额外授权它写入自己的状态目录。
-                let ruleset = landlock::LandlockRuleset::new_with_extra_writable_roots(
-                    &self.inner.policy,
-                    std::slice::from_ref(&status_dir),
-                )
-                .and_then(|ruleset| ruleset.ok_or_else(|| self.landlock_unavailable()));
-                let ruleset = match ruleset {
-                    Ok(ruleset) => ruleset,
-                    Err(error) => {
-                        let _ = std::fs::remove_dir_all(&status_dir);
-                        return Err(error);
-                    }
-                };
-                return self.spawn_relay_process(&command, options, Some(ruleset.fd()), status_dir);
+                let ruleset = self.landlock_rules(&mut options)?;
+                let seccomp = seccomp::compile_landlock(self.inner.policy.network_access())?;
+                return Self::spawn_relay_process(
+                    &command,
+                    &options,
+                    spawn::SpawnAttachments {
+                        landlock_fd: Some(ruleset.fd()),
+                        seccomp: Some(seccomp),
+                        ..Default::default()
+                    },
+                    relay::RelayStatus::landlock_pipe()?,
+                );
             }
-
-            let status_dir = relay::create_status_dir()?;
-            self.spawn_relay_process(&command, options, None, status_dir)
+            #[cfg(target_os = "linux")]
+            if command.sandbox_type == SandboxType::LinuxBubblewrap {
+                let mut command = command;
+                let (_filter, attachments, transport) =
+                    self.prepare_bubblewrap(&mut command, &mut options)?;
+                let mut child = Self::spawn_relay_process(
+                    &command,
+                    &options,
+                    attachments,
+                    relay::RelayStatus::pipe()?,
+                )?;
+                child.proxy_log = self.activate_proxy(transport, child.child_mut());
+                return Ok(child);
+            }
+            Self::spawn_relay_process(
+                &command,
+                &options,
+                spawn::SpawnAttachments::default(),
+                relay::RelayStatus::pipe()?,
+            )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            windows_relay::spawn_relayed(&command.program, &command.args, &options)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = command;
             Err(SandboxError::Unsupported("sandbox relay"))
@@ -900,29 +895,36 @@ impl SandboxManager {
 
     #[cfg(unix)]
     fn spawn_relay_process(
-        &self,
         command: &SandboxCommand,
         options: &SpawnOptions,
-        landlock_fd: Option<i32>,
-        status_dir: PathBuf,
+        mut attachments: spawn::SpawnAttachments,
+        channel: (relay::RelayStatus, std::os::fd::OwnedFd),
     ) -> Result<RelayedChild, SandboxError> {
-        let status_file = status_dir.join("status");
-        let (relay_program, relay_args) =
-            relay::relay_command(&command.program, &command.args, &status_file);
-        match spawn::spawn_command(&relay_program, &relay_args, options, landlock_fd) {
-            Ok(child) => Ok(RelayedChild::new(child, status_file, status_dir)),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&status_dir);
-                Err(error)
-            }
-        }
+        use std::os::fd::AsRawFd;
+        let (status, writer) = channel;
+        let (relay_program, relay_args) = relay::relay_command(&command.program, &command.args);
+        attachments.status_fd = Some(writer.as_raw_fd());
+        let child =
+            spawn::spawn_with_attachments(relay_program, &relay_args, options, attachments)?;
+        Ok(RelayedChild::new(child, status))
     }
 
     #[cfg(target_os = "linux")]
-    fn landlock_unavailable(&self) -> SandboxError {
-        self.unavailable_reason(
-            "the running kernel does not support Landlock (or cannot enforce the policy's network restriction)",
-        )
+    fn landlock_rules(
+        &self,
+        options: &mut SpawnOptions,
+    ) -> Result<landlock::LandlockRuleset, SandboxError> {
+        let scratch = self.inner.landlock_scratch.path()?;
+        let home = landlock::launch_home(options);
+        let rules = landlock::LandlockRuleset::new(
+            &self.inner.policy,
+            self.launch_cwd(options),
+            Some(&scratch),
+            home.as_deref(),
+        )?
+        .ok_or_else(|| self.unavailable_reason(LANDLOCK_UNAVAILABLE))?;
+        landlock::set_scratch_environment(options, &scratch);
+        Ok(rules)
     }
 
     fn unavailable_reason(&self, reason: &str) -> SandboxError {
@@ -931,45 +933,42 @@ impl SandboxManager {
             reason: reason.to_string(),
         }
     }
-    fn unavailable(&self) -> SandboxError {
-        SandboxError::Unavailable {
-            policy: self.inner.policy.label(),
-            reason: "no working bubblewrap or Landlock backend is available; \
-                     install bubblewrap or set KIANA_SANDBOX=none to run unsandboxed"
-                .to_string(),
+}
+
+fn ensure_launch_policy(policy: &SandboxPolicy) -> Result<(), SandboxError> {
+    if let NetworkPolicy::ProxyOnly { endpoint, .. } = policy.network_policy() {
+        let managed = policy.managed_proxy().is_some();
+        if managed && endpoint.is_ipv4() && endpoint.ip().is_loopback() && endpoint.port() != 0 {
+            return Ok(());
         }
+        return Err(SandboxError::Unavailable {
+            policy: policy.label(),
+            reason: "proxy-only networking requires a managed proxy transport with a numeric IPv4 loopback endpoint".into(),
+        });
+    }
+    Ok(())
+}
+
+fn unsupported_managed_proxy(policy: &SandboxPolicy) -> SandboxError {
+    SandboxError::Unavailable {
+        policy: policy.label(),
+        reason: "managed proxy transport requires isolated Linux bubblewrap networking".into(),
     }
 }
 
-/// bubblewrap 的安装指引。包名在各发行版里都叫 `bubblewrap`，区别只在包管理器。
-const BUBBLEWRAP_INSTALL_HINT: &str = "install bubblewrap with your package manager (Debian/Ubuntu: apt install bubblewrap; \
-     Fedora: dnf install bubblewrap; Arch: pacman -S bubblewrap)";
-
-/// 自动选择且两种后端都不可用时的错误原因：面向用户的可操作指引。
-///
-/// 这里刻意不只说「后端不可用」：普通用户看到的第一反应应该是装 bubblewrap，
-/// 或者明确选择较弱的后端/显式关闭沙箱。`KIANA_SANDBOX=none` 的风险必须写清楚，
-/// 避免把逃生舱变成静默 fail-open。
-fn no_backend_guidance() -> String {
-    format!(
-        "bubblewrap is not installed or cannot create user namespaces, and Landlock is not \
-         available on this kernel. Fix one of: {BUBBLEWRAP_INSTALL_HINT} and retry; set \
-         KIANA_SANDBOX=landlock to request the weaker write-only backend explicitly (only works \
-         if the kernel supports it); or set KIANA_SANDBOX=none to run unsandboxed (this removes \
-         all filesystem and network isolation, so only do it if you accept the risk)"
-    )
+#[cfg(target_os = "linux")]
+fn explicit_bwrap_path(policy: &SandboxPolicy, cwd: &Path) -> Result<PathBuf, SandboxError> {
+    let override_path = std::env::var_os("KIANA_BWRAP").map(PathBuf::from);
+    match bwrap::working_bwrap(policy, cwd, override_path.as_deref())? {
+        bwrap::BwrapDiscovery::Available(path) => Ok(path),
+        bwrap::BwrapDiscovery::Unavailable(diagnostic) => Err(SandboxError::Unavailable {
+            policy: policy.label(),
+            reason: bubblewrap_guidance(Some(&diagnostic)),
+        }),
+    }
 }
 
-/// 进程级一次性 stderr 警告。
-///
-/// manager 可能在每个会话/每条命令路径上构造；降级是进程级事实，只提示一次，
-/// 避免把日志刷满。结构化数据仍通过 [`SandboxManager::degradation`] 对每次构造可见。
-fn warn_degradation_once(degradation: &SandboxDegradation) {
-    static WARNING: Once = Once::new();
-    WARNING.call_once(|| {
-        eprintln!("warning: {}", degradation.message());
-    });
-}
+const LANDLOCK_UNAVAILABLE: &str = "the running kernel does not support Landlock or cannot enforce this policy's network restriction. Next action: set sandbox.backend to \"auto\" to try bubblewrap.";
 
 /// 解析 `KIANA_SANDBOX`；去空白、大小写不敏感，无法识别的值按自动处理（与现状一致）。
 fn parse_backend_preference(value: Option<&str>) -> SandboxBackend {
@@ -980,72 +979,12 @@ fn parse_backend_preference(value: Option<&str>) -> SandboxBackend {
         Some("none" | "off" | "disabled" | "false") => SandboxBackend::None,
         Some("bwrap" | "bubblewrap") => SandboxBackend::Bubblewrap,
         Some("landlock") => SandboxBackend::Landlock,
+        Some("seatbelt") => SandboxBackend::Seatbelt,
         _ => SandboxBackend::Auto,
     }
 }
 
-#[cfg(target_os = "linux")]
-fn landlock_available(policy: &SandboxPolicy) -> bool {
-    matches!(landlock::LandlockRuleset::new(policy), Ok(Some(_)))
-}
-
-/// 类型化配置优先使用指定路径，再从 PATH 探测。旧入口继续使用原有探测缓存。
-#[cfg(target_os = "linux")]
-fn probe_configured_bwrap(override_path: Option<&Path>) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let search_path = std::env::var_os("PATH");
-    let path_dirs = || search_path.iter().flat_map(std::env::split_paths);
-    let shell = [PathBuf::from("/bin/sh"), PathBuf::from("/usr/bin/sh")]
-        .into_iter()
-        .chain(path_dirs().map(|directory| directory.join("sh")))
-        .find_map(|path| seatbelt::probe_seatbelt_at(&path)?.canonicalize().ok())?;
-    let args = bwrap::build_args(
-        &SandboxPolicy::read_only_with_network(),
-        Path::new("/"),
-        shell.to_str()?,
-        &["-c".to_owned(), "true".to_owned()],
-    )
-    .ok()?;
-
-    override_path
-        .filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-        .into_iter()
-        .chain(path_dirs().map(|directory| directory.join("bwrap")))
-        .filter_map(|path| seatbelt::probe_seatbelt_at(&path)?.canonicalize().ok())
-        .filter(|path| path.to_str().is_some())
-        .find(|path| {
-            let Ok(mut child) = Command::new(path)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return false;
-            };
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => return status.success(),
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return false;
-                    }
-                }
-            }
-        })
-}
-
 /// `KIANA_SANDBOX` 是否被显式设成「关闭沙箱」。
-///
-/// `from_env` 的未知策略分支用它兑现错误信息里的 `KIANA_SANDBOX=none` 逃生舱。
 fn sandbox_explicitly_disabled() -> bool {
     std::env::var("KIANA_SANDBOX")
         .map(|value| {
@@ -1185,6 +1124,7 @@ mod tests {
                 PathBuf::from("/workspace"),
                 SandboxBackend::Auto,
                 probe(bwrap, landlock),
+                None,
             );
             assert_eq!(manager.sandbox_type(), expected);
             assert_eq!(manager.degradation().is_some(), !bwrap && landlock);
@@ -1212,6 +1152,7 @@ mod tests {
                         PathBuf::from("/workspace"),
                         backend,
                         probe(bwrap, landlock),
+                        None,
                     );
                     assert_eq!(manager.is_available(), available);
                     assert_eq!(
@@ -1228,63 +1169,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn degradation_message_explains_the_protection_gap() {
-        let degradation = SandboxDegradation {
-            policy: "workspace-write",
-            expected: SandboxType::LinuxBubblewrap,
-            actual: SandboxType::LinuxLandlock,
-            unprotected_subpaths: vec![
-                PathBuf::from("/workspace/.git"),
-                PathBuf::from("/workspace/.kiana"),
-            ],
-        };
-        let message = degradation.message();
-        assert!(message.contains("sandbox degraded"), "{message}");
-        assert!(
-            message.contains("linux-bubblewrap") && message.contains("linux-landlock"),
-            "{message}"
-        );
-        assert!(
-            message.contains("/workspace/.git") && message.contains("/workspace/.kiana"),
-            "{message}"
-        );
-        assert!(message.contains("no longer read-only"), "{message}");
-        assert!(message.contains("KIANA_SANDBOX=none"), "{message}");
-        assert_eq!(SandboxDegradation::EVENT_NAME, "sandbox_degraded");
-    }
-
-    #[test]
-    fn degradation_message_without_subpaths_describes_weaker_isolation() {
-        let degradation = SandboxDegradation {
-            policy: "read-only",
-            expected: SandboxType::LinuxBubblewrap,
-            actual: SandboxType::LinuxLandlock,
-            unprotected_subpaths: Vec::new(),
-        };
-        let message = degradation.message();
-        assert!(message.contains("sandbox degraded"), "{message}");
-        assert!(message.contains("not isolated"), "{message}");
-    }
-
-    #[test]
-    fn no_backend_guidance_is_actionable() {
-        let guidance = no_backend_guidance();
-        for needle in [
-            "apt install bubblewrap",
-            "dnf install bubblewrap",
-            "pacman -S bubblewrap",
-            "KIANA_SANDBOX=landlock",
-            "KIANA_SANDBOX=none",
-            "isolation",
-        ] {
-            assert!(
-                guidance.contains(needle),
-                "missing {needle:?} in {guidance}"
-            );
-        }
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn auto_selection_degrades_with_structured_event() {
@@ -1293,6 +1177,7 @@ mod tests {
             PathBuf::from("/workspace"),
             SandboxBackend::Auto,
             probe(false, true),
+            None,
         );
         assert_eq!(manager.sandbox_type(), SandboxType::LinuxLandlock);
         assert!(
@@ -1326,6 +1211,7 @@ mod tests {
             PathBuf::from("/workspace"),
             SandboxBackend::Auto,
             probe(false, false),
+            None,
         );
         assert!(!manager.is_available());
         assert!(manager.degradation().is_none());
@@ -1335,7 +1221,7 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("apt install bubblewrap"), "{text}");
         assert!(
-            text.contains("KIANA_SANDBOX=none") && text.contains("isolation"),
+            text.contains("kiana --no-sandbox") && text.contains("isolation"),
             "{text}"
         );
     }
@@ -1348,6 +1234,7 @@ mod tests {
             PathBuf::from("/workspace"),
             SandboxBackend::Bubblewrap,
             probe(false, true),
+            None,
         );
         assert_eq!(manager.sandbox_type(), SandboxType::None);
         assert!(

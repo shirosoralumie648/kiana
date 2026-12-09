@@ -33,7 +33,7 @@
     }
    }
   ],
-  "expected": "declare const tools: {\n  /**\n   * Read a file.\n   * Second line.\n   */\n  read(args: { path: string; }): Promise<string>;\n  remote_api(args: unknown): Promise<unknown>;\n};\n\n/** Attach it. */\ndeclare function attach(args: string): Promise<unknown>;"
+  "expected": "declare const tools: {\n  /**\n   * Read a file.\n   * Second line.\n   */\n  read(args: { path: string; }): Promise<string>;\n  \"remote-api\"(args: unknown): Promise<unknown>;\n};\n\n/** Attach it. */\ndeclare function attach(args: string): Promise<unknown>;"
  },
  {
   "name": "namespaced globals and explicit signatures",
@@ -143,7 +143,7 @@
    }
   ],
   "globals": [],
-  "expected": "declare const tools: {\n  /** Do it. */\n  do_it(args: {\n  // Count.\n  // @integer @minimum 2\n  n?: number;\n}): Promise<Array<string>>;\n};"
+  "expected": "declare const tools: {\n  /** Do it. */\n  \"do-it\"(args?: {\n  // Count.\n  // @integer @minimum 2\n  n?: number;\n}): Promise<Array<string>>;\n};"
  },
  {
   "name": "global without description",
@@ -227,6 +227,6 @@
     "signature": "(): void"
    }
   ],
-  "expected": "declare const tools: {\n  /** d */\n  x(args: {\n  // @integer @minimum 1\n  n?: number;\n}): Promise<unknown>;\n};\n\ndeclare const a: {\n  b(): void;\n  c(): void;\n};"
+  "expected": "declare const tools: {\n  /** d */\n  x(args?: {\n  // @integer @minimum 1\n  n?: number;\n}): Promise<unknown>;\n};\n\ndeclare const a: {\n  b(): void;\n  c(): void;\n};"
  }
 ]

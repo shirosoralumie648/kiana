@@ -55,7 +55,7 @@ use crate::js_string::js_quote;
 
 /// 是否是「数组索引」形态的键：`0`、`1`、…、`4294967294`（无前导零）。
 /// JS 规范里 `ToString(ToUint32(k)) === k && k !== "4294967295"`。
-fn is_array_index(key: &str) -> Option<u32> {
+pub fn is_array_index(key: &str) -> Option<u32> {
     if key.is_empty() || key.len() > 10 {
         return None;
     }
@@ -240,8 +240,7 @@ pub fn stringify(value: &Value) -> String {
 /// JS 的 `space` 语义是 `ToInteger` 后 clamp 到 0..=10：`<= 0` 时退化为**紧凑输出**
 /// （`JSON.stringify(v, null, 0) === JSON.stringify(v)`），`> 10` 时按 10 处理。
 ///
-/// 冻结签名只有 `usize`，因此无法表达 JS 的另外两种 `space` 形态（字符串缩进如 `"\t"`，
-/// 以及 0.5 这类 `ToInteger` 为 0 但仍是 pretty 的浮点）；若上游需要走 §7.0 规则 1 新开函数。
+/// 可使用 [`stringify_pretty_with_indent`] 指定制表符等字符串缩进。
 ///
 /// # 与 JS 的对应
 /// 等价于 `JSON.stringify(value, null, indent)`：每级缩进 `indent` 个空格，`indent`
@@ -251,12 +250,26 @@ pub fn stringify(value: &Value) -> String {
 /// # 边界
 /// `indent == 0` 直接转调 [`stringify()`]，不进入 pretty 任务栈。
 pub fn stringify_pretty(value: &Value, indent: usize) -> String {
-    if indent == 0 {
+    stringify_pretty_padded(value, &" ".repeat(indent.min(10)))
+}
+
+/// `JSON.stringify(value, null, indent)` 的字符串缩进版本，例如 `"\t"`。
+/// 空字符串使用紧凑输出。按 JS 规则最多取前 10 个 UTF-16 码元；若截断拆开代理对，
+/// Rust 字符串以 U+FFFD 表示余下的孤立码元。要得到可解析的 JSON，请只用 JSON 空白。
+pub fn stringify_pretty_with_indent(value: &Value, indent: &str) -> String {
+    if indent.len() <= 10 {
+        return stringify_pretty_padded(value, indent);
+    }
+    let units: Vec<_> = indent.encode_utf16().take(10).collect();
+    stringify_pretty_padded(value, &String::from_utf16_lossy(&units))
+}
+
+fn stringify_pretty_padded(value: &Value, pad: &str) -> String {
+    if pad.is_empty() {
         return stringify(value);
     }
-    let pad = " ".repeat(indent.min(10));
     let mut out = String::new();
-    write_value_pretty(value, &mut out, &pad);
+    write_value_pretty(value, &mut out, pad);
     out
 }
 
@@ -337,7 +350,7 @@ fn write_value(value: &Value, out: &mut String) {
     }
 }
 
-fn newline(out: &mut String, pad: &str, depth: usize) {
+pub(crate) fn newline(out: &mut String, pad: &str, depth: usize) {
     out.push('\n');
     for _ in 0..depth {
         out.push_str(pad);

@@ -16,7 +16,7 @@
 //!
 //! - [`JsEngineSlot`]：线程局部引擎登记（工厂闭包是 `Send + Sync`，不能捕获 `Rc`；
 //!   统一在调用时按线程查回引擎，设计文档 §5.6 的 `JsComponent` 说明）；
-//! - [`ActiveCtxGuard`]：同一事务内的重入（Rust 原生类的 render 里调用 JS 覆写、JS 样式函数
+//! - `ActiveCtxGuard`：同一事务内的重入（Rust 原生类的 render 里调用 JS 覆写、JS 样式函数
 //!   回调 Rust 组件等）必须复用当前 `Ctx`，绝不能再次 [`JsEngine::with_js`]（§2.2）；
 //! - `__kiana_refs`：JS 值引用表。原生类持有 JS 回调用引用 id（不是 `Persistent`），
 //!   值的生命周期由 JS 堆管理，引擎销毁时不会留下悬空的 `Persistent`。
@@ -38,7 +38,7 @@
 //!
 //! 1. [`Component::render`] 收到 `usize` 宽度，转成 `f64` 再传给 JS（JS 只有 Number）；
 //! 2. `with_object` 经 [`with_engine_js`] 取得 `Ctx`：线程上已有 JS 事务就直接复用，
-//!    否则在 `Weak` 指向的引擎上开一个新事务并登记 [`ActiveCtxGuard`]；
+//!    否则在 `Weak` 指向的引擎上开一个新事务并登记 `ActiveCtxGuard`；
 //! 3. 从引用表取回组件对象，以 `this = 组件对象` 调用 `render(width)`；
 //! 4. 返回值是数组（逐元素按 JS `String()` 转换）或 `undefined`/`null`（本次渲染为空）；
 //!    其它类型算错误；
@@ -66,7 +66,7 @@
 //! `dispose()` 与 [`release_ref`] 可能在 JS 事务之外被调用：rquickjs 的类终结器在 JS 堆
 //! 释放对象时运行，此时 runtime 的 `RefCell` 已被借用，再进 [`JsEngine::with_js`] 会 panic
 //! （设计文档 §2.2）。这类调用只把 id 推入线程局部的延迟队列，真正的清理发生在下一次
-//! [`ActiveCtxGuard::enter`]——原生方法入口普遍会调用它，它可能仍位于同一个 JS 事务内部，
+//! `ActiveCtxGuard::enter`——原生方法入口普遍会调用它，它可能仍位于同一个 JS 事务内部，
 //! 而不一定是一个新事务。清理函数用 `pop()` 逐个取走，因此同一批清理的执行顺序与登记
 //! 顺序相反；清理过程中新登记的 id 会在同一个循环里处理完。
 //!
@@ -90,16 +90,32 @@
 //! 必须避免跨引擎的嵌套事务，否则会读到错误的引用表。
 
 use std::cell::RefCell;
+#[cfg(feature = "tui")]
 use std::collections::{HashMap, HashSet};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
+#[cfg(feature = "tui")]
+use std::rc::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "tui")]
 use kiana_tui::editor_component::{EditorBorderColor, EditorComponent, EditorTextCallback};
+#[cfg(feature = "tui")]
 use kiana_tui::tui::{Component, Focusable, MouseFocusTarget, TuiMouseEvent, TuiMouseEventResult};
+#[cfg(feature = "tui")]
 use rquickjs::function::{Args, This};
-use rquickjs::{Array, Ctx, Exception, Function, Object, Value};
+use rquickjs::{Ctx, Object, Value};
+#[cfg(feature = "tui")]
+use rquickjs::{Exception, Function};
 
-use crate::engine::{JsEngine, JsError, JsErrorKind, take_exception};
+use crate::engine::JsEngine;
+#[cfg(feature = "tui")]
+use crate::engine::{JsError, JsErrorKind, take_exception};
+
+mod values;
+pub use values::{
+    JsArg, call_method, call_ref, call_ref_with_values, call_with_this, js_string, js_truthy,
+    json_to_value, opt_bool, opt_number, opt_string, strings_from_array, value_to_json,
+};
 
 // ===========================================================================
 // 线程局部引擎登记
@@ -159,7 +175,21 @@ impl JsEngineSlot {
     /// `None` 而不是 panic。
     pub fn current() -> Option<Rc<JsEngine>> {
         ENGINE_SLOT
-            .try_with(|slot| slot.borrow().last().cloned())
+            .try_with(|slot| {
+                let owner = ACTIVE_CTX
+                    .try_with(|stack| stack.borrow().last().map(|(owner, _)| *owner))
+                    .ok()
+                    .flatten();
+                let engines = slot.borrow();
+                match owner {
+                    Some(owner) => engines
+                        .iter()
+                        .rev()
+                        .find(|engine| engine.context_id() == owner)
+                        .cloned(),
+                    None => engines.last().cloned(),
+                }
+            })
             .ok()
             .flatten()
     }
@@ -183,11 +213,11 @@ thread_local! {
     /// 事务的克隆（`Ctx::clone` 会 `JS_DupContext`，Drop 时配对释放），并保证在事务结束前
     /// 全部弹出。作用与「把 Ctx 作为参数层层传递」相同，但让 `Arc<dyn Fn>` 形态的
     /// 主题/边框回调也能在同一事务里同步调用 JS。
-    static ACTIVE_CTX: RefCell<Vec<Ctx<'static>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_CTX: RefCell<Vec<(usize, Ctx<'static>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 作用域守卫：进入时登记当前 `Ctx`，离开时弹出。
-pub struct ActiveCtxGuard {
+struct ActiveCtxGuard {
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -200,11 +230,15 @@ impl ActiveCtxGuard {
     ///
     /// 守卫内含 `PhantomData<*const ()>`，是 `!Send` 的：事务栈与 JS 值都绑定当前线程。
     /// 它只能包住一次同步的 `Ctx::with` 执行，不能跨 `await` 或线程保存。
-    pub fn enter(ctx: &Ctx<'_>) -> ActiveCtxGuard {
+    fn enter(ctx: &Ctx<'_>) -> ActiveCtxGuard {
         // SAFETY: 值只用于同一事务内的同步重入；`enter`..`drop` 的作用域严格嵌套在
         // `Ctx::with` 里，守卫析构后该指针不再被读取。`Ctx::clone` 增加引用计数。
         let cloned: Ctx<'static> = unsafe { std::mem::transmute(ctx.clone()) };
-        ACTIVE_CTX.with(|stack| stack.borrow_mut().push(cloned));
+        ACTIVE_CTX.with(|stack| {
+            stack
+                .borrow_mut()
+                .push((ctx.as_raw().as_ptr() as usize, cloned))
+        });
         let guard = ActiveCtxGuard {
             _not_send: std::marker::PhantomData,
         };
@@ -212,6 +246,12 @@ impl ActiveCtxGuard {
         flush_pending_disposals(ctx);
         guard
     }
+}
+
+/// Installs a context for one synchronous call, including unwinding.
+pub fn with_active_ctx<R>(ctx: Ctx<'_>, f: impl FnOnce() -> R) -> R {
+    let _guard = ActiveCtxGuard::enter(&ctx);
+    f()
 }
 
 impl Drop for ActiveCtxGuard {
@@ -242,6 +282,7 @@ thread_local! {
     /// 不能再次 [`JsEngine::with_js`]（会 panic）。因此 Drop 只登记，真正清理发生在下一次
     /// `ActiveCtxGuard::enter`（该入口可能是同一个 JS 事务里的另一个原生方法调用，不一定
     /// 是新事务）。引用 id 进程内唯一，跨引擎删除不存在的 id 是无害的空操作。
+    #[cfg(feature = "tui")]
     static PENDING_DISPOSALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// 在 JS 事务之外被 drop 的普通组件引用 id（只释放引用表项，**不**调用 `dispose()`）。
     /// 清理时机与 `PENDING_DISPOSALS` 相同（下一次 `ActiveCtxGuard::enter`）。
@@ -250,6 +291,7 @@ thread_local! {
 
 /// JS 事务外被 drop 的所有者组件（widget/footer/header/custom）：登记引用 id，
 /// 等待下一次 `ActiveCtxGuard::enter` 清理（`dispose()` + 释放引用）。
+#[cfg(feature = "tui")]
 pub(crate) fn schedule_disposal(reference: u64) {
     // 线程退出时引擎的终结器可能晚于本模块 TLS 的销毁（见 [`has_active_ctx`]）：丢弃即可。
     let _ = PENDING_DISPOSALS.try_with(|pending| pending.borrow_mut().push(reference));
@@ -284,6 +326,7 @@ pub fn release_ref(reference: u64) {
 /// 队列为空，清理过程中新登记的 id（JS `dispose()` 可能同步丢弃其它组件）会在同一轮里
 /// 处理完。单条 `dispose` 的调用结果被忽略（`let _ = ...`），失败不会中断后续条目。
 fn flush_pending_disposals<'js>(ctx: &Ctx<'js>) {
+    #[cfg(feature = "tui")]
     while let Some(reference) = PENDING_DISPOSALS.with(|pending| pending.borrow_mut().pop()) {
         if let Ok(value) = load_ref(ctx, reference)
             && let Some(object) = value.as_object()
@@ -305,23 +348,28 @@ fn flush_pending_disposals<'js>(ctx: &Ctx<'js>) {
 /// 两个分支：
 /// - 线程上已有活跃事务（`ACTIVE_CTX` 非空）：直接把该 `Ctx` 交给 `f`，不进入引擎、
 ///   不登记新守卫。JS→Rust→JS 的同步重入走这条路径。
-/// - 没有活跃事务：`engine.with_js(...)` 开事务并登记 [`ActiveCtxGuard`]；后者顺带清理
+/// - 没有活跃事务：`engine.with_js(...)` 开事务并登记 `ActiveCtxGuard`；后者顺带清理
 ///   延迟队列。
 ///
-/// 注意本函数只按线程判断“有没有事务”，**不**校验活跃 `Ctx` 属于 `engine`；同一线程上
-/// 有多个引擎时，调用方必须保证当前事务属于要操作的那个引擎。
+/// 嵌套引擎只复用所属引擎的事务。
 pub fn with_engine_js<R>(engine: &Rc<JsEngine>, f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
     // 线程退出阶段该 TLS 可能已销毁（见 [`JsEngineSlot::current`]）：按“无活动事务”处理。
     let active = ACTIVE_CTX
-        .try_with(|stack| stack.borrow().last().cloned())
+        .try_with(|stack| {
+            let stack = stack.borrow();
+            stack
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, (owner, _))| *owner == engine.context_id())
+                .map(|(depth, (_, ctx))| (depth, ctx.clone()))
+        })
         .ok()
         .flatten();
     match active {
-        Some(ctx) => f(ctx),
-        None => engine.with_js(|ctx| {
-            let _active = ActiveCtxGuard::enter(&ctx);
-            f(ctx)
-        }),
+        Some((0, ctx)) => f(ctx),
+        Some((_, ctx)) => with_active_ctx(ctx.clone(), || f(ctx)),
+        None => engine.with_js(|ctx| with_active_ctx(ctx.clone(), || f(ctx))),
     }
 }
 
@@ -391,288 +439,6 @@ pub fn drop_ref_on_engine(engine: &Rc<JsEngine>, id: u64) {
 }
 
 // ===========================================================================
-// 调用辅助
-// ===========================================================================
-
-/// 一个 JS 调用参数。
-#[derive(Clone, Debug)]
-pub enum JsArg {
-    /// `undefined`
-    Undefined,
-    /// `null`
-    Null,
-    /// 布尔
-    Bool(bool),
-    /// 数字（JS 的 Number）
-    Number(f64),
-    /// 字符串
-    String(String),
-    /// JSON 值（对象按键序物化）
-    Json(serde_json::Value),
-    /// 已保存的 JS 引用
-    Ref(u64),
-}
-
-impl JsArg {
-    fn into_js<'js>(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        match self {
-            JsArg::Undefined => Ok(Value::new_undefined(ctx.clone())),
-            JsArg::Null => Ok(Value::new_null(ctx.clone())),
-            JsArg::Bool(value) => Ok(Value::new_bool(ctx.clone(), value)),
-            JsArg::Number(value) => Ok(Value::new_number(ctx.clone(), value)),
-            JsArg::String(value) => {
-                Ok(rquickjs::String::from_str(ctx.clone(), &value)?.into_value())
-            }
-            JsArg::Json(value) => json_to_value(ctx, &value),
-            JsArg::Ref(id) => load_ref(ctx, id),
-        }
-    }
-
-    /// 便捷构造：`&str`。
-    pub fn str(value: impl Into<String>) -> JsArg {
-        JsArg::String(value.into())
-    }
-
-    /// 便捷构造：f64。
-    pub fn num(value: impl Into<f64>) -> JsArg {
-        JsArg::Number(value.into())
-    }
-}
-
-/// `serde_json::Value` → JS 值（对象键序保留；依赖 `serde_json` 的 `preserve_order`，
-/// 工作区已在 `Cargo.toml` 打开该特性）。
-///
-/// 数字统一物化成 JS Number（`serde_json::Number::as_f64`）；数组按下标 `set`，对象按
-/// 迭代顺序逐键 `set`。
-pub fn json_to_value<'js>(
-    ctx: &Ctx<'js>,
-    value: &serde_json::Value,
-) -> rquickjs::Result<Value<'js>> {
-    match value {
-        serde_json::Value::Null => Ok(Value::new_null(ctx.clone())),
-        serde_json::Value::Bool(value) => Ok(Value::new_bool(ctx.clone(), *value)),
-        serde_json::Value::Number(number) => Ok(Value::new_number(
-            ctx.clone(),
-            number.as_f64().unwrap_or(f64::NAN),
-        )),
-        serde_json::Value::String(text) => {
-            Ok(rquickjs::String::from_str(ctx.clone(), text)?.into_value())
-        }
-        serde_json::Value::Array(items) => {
-            let array = Array::new(ctx.clone())?;
-            for (index, item) in items.iter().enumerate() {
-                array.set(index, json_to_value(ctx, item)?)?;
-            }
-            Ok(array.into_value())
-        }
-        serde_json::Value::Object(object) => {
-            let result = Object::new(ctx.clone())?;
-            for (key, item) in object {
-                result.set(key.as_str(), json_to_value(ctx, item)?)?;
-            }
-            Ok(result.into_value())
-        }
-    }
-}
-
-/// JS 值 → `serde_json::Value`（`undefined` → `null`）。
-///
-/// 语义就是 `JSON.stringify`：顶层 `undefined`/函数/Symbol 得到 `None`（→ `null`）；
-/// 循环引用等让 `JSON.stringify` 抛错的情况以 `Err` 返回；字符串化成功但反序列化失败时
-/// 回退 `Null`（`unwrap_or`）。
-pub fn value_to_json<'js>(
-    ctx: &Ctx<'js>,
-    value: Value<'js>,
-) -> rquickjs::Result<serde_json::Value> {
-    match ctx.json_stringify(value)? {
-        Some(text) => {
-            let text = text.to_string()?;
-            Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
-        }
-        None => Ok(serde_json::Value::Null),
-    }
-}
-
-/// 读取 JS 数组为 `Vec<String>`（非字符串元素按 JS `String()` 语义转换）。
-///
-/// 下限是 0、上限在进入循环时取一次 `Array::len`。数组空洞读出来是 `undefined`，
-/// 按 `String(undefined)` 变成字符串 `"undefined"`。
-pub fn strings_from_array<'js>(array: &Array<'js>) -> rquickjs::Result<Vec<String>> {
-    let mut result = Vec::with_capacity(array.len());
-    for index in 0..array.len() {
-        let value: Value<'js> = array.get(index)?;
-        result.push(js_string(&value)?);
-    }
-    Ok(result)
-}
-
-/// `String(value)`。
-///
-/// 每次调用都从 `globalThis` 重新取 `String` 函数，因此扩展若覆盖了全局 `String`，
-/// 这里的转换结果也随之改变；对象值走 JS 自己的 `toString`/`valueOf`。
-pub fn js_string<'js>(value: &Value<'js>) -> rquickjs::Result<String> {
-    let ctx = value.ctx();
-    let string: rquickjs::String<'js> = ctx
-        .globals()
-        .get::<_, Function<'js>>("String")?
-        .call((value.clone(),))?;
-    string.to_string()
-}
-
-/// 以 `this = receiver` 调用一个函数值。
-///
-/// `receiver = None` 时以 `this = undefined` 调用（`Args::new` 的初始值）；参数按传入顺序
-/// 入栈。`this` 或参数的 `IntoJs` 出错时提前返回 `Err`，函数不会被调用。
-pub fn call_with_this<'js, R>(
-    ctx: &Ctx<'js>,
-    function: &Function<'js>,
-    receiver: Option<Value<'js>>,
-    args: Vec<Value<'js>>,
-) -> rquickjs::Result<R>
-where
-    R: rquickjs::FromJs<'js>,
-{
-    let mut call_args = Args::new(ctx.clone(), args.len());
-    if let Some(receiver) = receiver {
-        call_args.this(receiver)?;
-    }
-    for arg in args {
-        call_args.push_arg(arg)?;
-    }
-    call_args.apply(function)
-}
-
-/// 调用引用 `id` 指向的函数；`this` 由 `receiver` 指定。
-///
-/// 引用不存在（含已释放）或指向的不是函数时抛 JS 异常（消息 `value is not a function`），
-/// 以 `Err` 返回，不区分这两种情况；需要区分时先自行 [`load_ref`] 检查。
-pub fn call_ref<'js, R>(
-    ctx: &Ctx<'js>,
-    id: u64,
-    receiver: Option<Value<'js>>,
-    args: &[JsArg],
-) -> rquickjs::Result<R>
-where
-    R: rquickjs::FromJs<'js>,
-{
-    let value = load_ref(ctx, id)?;
-    let Some(function) = value.as_function() else {
-        return Err(Exception::throw_message(ctx, "value is not a function"));
-    };
-    let mut js_args = Vec::with_capacity(args.len());
-    for arg in args {
-        js_args.push(arg.clone().into_js(ctx)?);
-    }
-    call_with_this(ctx, function, receiver, js_args)
-}
-
-/// 调用引用 `id` 指向的函数，参数是现成的 JS 值（用于把新构造的代理对象传给 JS 工厂）。
-pub fn call_ref_with_values<'js>(
-    ctx: &Ctx<'js>,
-    id: u64,
-    receiver: Option<Value<'js>>,
-    args: Vec<Value<'js>>,
-) -> rquickjs::Result<Value<'js>> {
-    let value = load_ref(ctx, id)?;
-    let Some(function) = value.as_function() else {
-        return Err(Exception::throw_message(ctx, "value is not a function"));
-    };
-    call_with_this(ctx, function, receiver, args)
-}
-
-/// 通过 `this` 对象调用 `name` 方法；方法缺失时返回 `Ok(None)`。
-///
-/// “缺失”包括属性不存在与属性存在但不是函数，两者都返回 `Ok(None)`（TS 的可选方法
-/// `obj.name?.(...)` 语义）。`Ok(Some(_))` 中的返回值经 `R::from_js` 转换，转换失败则
-/// 返回 `Err`。
-pub fn call_method<'js, R>(
-    ctx: &Ctx<'js>,
-    receiver: &Object<'js>,
-    name: &str,
-    args: &[JsArg],
-) -> rquickjs::Result<Option<R>>
-where
-    R: rquickjs::FromJs<'js>,
-{
-    let member: Value<'js> = receiver.get(name)?;
-    let Some(function) = member.as_function() else {
-        return Ok(None);
-    };
-    let mut js_args = Vec::with_capacity(args.len());
-    for arg in args {
-        js_args.push(arg.clone().into_js(ctx)?);
-    }
-    let value =
-        call_with_this::<Value<'js>>(ctx, function, Some(receiver.clone().into_value()), js_args)?;
-    Ok(Some(R::from_js(ctx, value)?))
-}
-
-/// 读取 JS 对象上的可选字段（缺失与 `undefined` 都返回 `None`）。
-///
-/// `null` 也折叠为 `None`；其它类型按 JS `String()` 转换（对象走 `toString`）。
-pub fn opt_string<'js>(object: &Object<'js>, key: &str) -> rquickjs::Result<Option<String>> {
-    let value: Value<'js> = object.get(key)?;
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(js_string(&value)?))
-}
-
-/// 读取 JS 对象上的数字字段（按 JS `Number()` 语义）。
-///
-/// 缺失、`undefined` 与 `null` 都返回 `None`——注意 `null` **不会**像 JS `Number(null)`
-/// 那样变成 0，而是与“未提供”等价。
-pub fn opt_number<'js>(object: &Object<'js>, key: &str) -> rquickjs::Result<Option<f64>> {
-    let value: Value<'js> = object.get(key)?;
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    let ctx = object.ctx();
-    let number: f64 = ctx
-        .globals()
-        .get::<_, Function<'js>>("Number")?
-        .call((value,))?;
-    Ok(Some(number))
-}
-
-/// 读取 JS 对象上的布尔字段（按 JS truthiness）。
-///
-/// 缺失、`undefined` 与 `null` 都返回 `None`；其余值经 [`js_truthy`] 转成布尔
-/// （`0`、空串为假，对象/函数为真）。
-pub fn opt_bool<'js>(object: &Object<'js>, key: &str) -> rquickjs::Result<Option<bool>> {
-    let value: Value<'js> = object.get(key)?;
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(js_truthy(&value)))
-}
-
-/// JS `Boolean(value)`（TO-BOOL 抽象操作）。
-///
-/// `undefined`/`null` 为假（调用方通常已折叠成 `None`）；`0`、`-0`、`NaN`、空串为假；
-/// 其余数字/字符串以及对象、函数、Symbol、BigInt 为真。
-///
-/// 实现只检查布尔、数字、字符串三种原生类型，其余一律落到最后的 `true`。因此 BigInt
-/// `0n` 在这里为真，而 ECMAScript 的 TO-BOOL 规定它为假；其余调用点读取的都是 TS 里
-/// 声明为布尔/数字的字段（或如 `TuiProxy::unfocus` 用它判定整个 `options` 对象的真值），
-/// 只有扩展传入异常类型时才会碰到这个差异。
-pub fn js_truthy(value: &Value<'_>) -> bool {
-    if let Some(flag) = value.as_bool() {
-        return flag;
-    }
-    if let Some(number) = value.as_number() {
-        return number != 0.0 && !number.is_nan();
-    }
-    if let Some(text) = value.as_string() {
-        return text
-            .to_string()
-            .map(|text| !text.is_empty())
-            .unwrap_or(true);
-    }
-    true
-}
-
-// ===========================================================================
 // JsComponent
 // ===========================================================================
 
@@ -688,6 +454,7 @@ pub fn js_truthy(value: &Value<'_>) -> bool {
 /// 每个字段独立读取：缺失或 `null` 留 `None`（区别于显式的 `false`），其余值经
 /// [`js_truthy`] 转成 `Some(bool)`。`focusTarget` 只有是对象时才记为 `SelfComponent`，
 /// 其它类型（字符串/数字等）都当作没有指定目标。
+#[cfg(feature = "tui")]
 fn mouse_result_from_js(value: Value<'_>) -> rquickjs::Result<Option<TuiMouseEventResult>> {
     if value.is_undefined() || value.is_null() {
         return Ok(None);
@@ -721,6 +488,7 @@ fn mouse_result_from_js(value: Value<'_>) -> rquickjs::Result<Option<TuiMouseEve
 ///
 /// `engine` 是 `Weak`：组件本身可能被 TUI 持有到引擎销毁之后（例如关闭流程里仍在渲染），
 /// 此时渲染返回上一次成功的行。
+#[cfg(feature = "tui")]
 pub struct JsComponent {
     /// 组件对象在 `__kiana_refs` 里的引用 id（0 表示已释放）。
     reference: u64,
@@ -735,6 +503,7 @@ pub struct JsComponent {
     extra_refs: Vec<u64>,
 }
 
+#[cfg(feature = "tui")]
 impl JsComponent {
     /// 从引用 id 构造（组件对象已保存在 `__kiana_refs`）。
     ///
@@ -923,6 +692,7 @@ impl JsComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Drop for JsComponent {
     fn drop(&mut self) {
         // TS 里普通容器成员从不会被 owner `dispose()`；这里只释放引用（`Box.clear`、
@@ -931,6 +701,7 @@ impl Drop for JsComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Component for JsComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
         // JS 侧只认 Number：宽度先转成 f64；`this` 必须是组件对象本身，JS 子类里的
@@ -1070,6 +841,7 @@ impl Component for JsComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Focusable for JsComponent {
     fn focused(&self) -> bool {
         // 只接受 JS 布尔（`as_bool` 对其它类型返回 None，这里折算成 false）；
@@ -1107,10 +879,12 @@ impl Focusable for JsComponent {
 /// `OwnedComponent` 会转发这个 trait 方法，见 `kiana-interactive` 的 `extension_ui/widgets.rs`
 /// 中 `OwnedComponent` 的 `dispose` 转发；行号在注释改造中会持续漂移，故只指符号）。
 /// 实际的 JS `dispose()` 触发点是下面的 `Drop`：组件被替换/清除后由容器丢弃时执行。
+#[cfg(feature = "tui")]
 pub struct OwnedJsComponent {
     inner: JsComponent,
 }
 
+#[cfg(feature = "tui")]
 impl OwnedJsComponent {
     /// 包装一个 JS 组件。
     pub fn new(inner: JsComponent) -> Self {
@@ -1125,6 +899,7 @@ impl OwnedJsComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Drop for OwnedJsComponent {
     fn drop(&mut self) {
         // 不区分当前是否有活跃 JS 事务：事务外会走延迟队列，在下一个
@@ -1133,6 +908,7 @@ impl Drop for OwnedJsComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Component for OwnedJsComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
         self.inner.render(width)
@@ -1180,6 +956,7 @@ impl Component for OwnedJsComponent {
 ///
 /// 与 [`JsComponent`] 共用引用表与错误处理；额外实现 `getText`/`setText` 与
 /// `onSubmit`/`onChange`/`borderColor` 的赋值语义（TS 里是公开可写属性）。
+#[cfg(feature = "tui")]
 pub struct JsEditorComponent {
     inner: JsComponent,
     /// `onSubmit`/`onChange`/`borderColor` 属性上当前回调的引用 id（替换时释放旧的，
@@ -1187,6 +964,7 @@ pub struct JsEditorComponent {
     property_refs: RefCell<HashMap<String, u64>>,
 }
 
+#[cfg(feature = "tui")]
 impl JsEditorComponent {
     /// 从引用 id 构造。
     pub fn from_ref(engine: &Rc<JsEngine>, reference: u64) -> Self {
@@ -1248,6 +1026,7 @@ impl JsEditorComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Drop for JsEditorComponent {
     fn drop(&mut self) {
         // 自定义 Drop 先于字段析构执行：这里释放全部属性回调引用；组件对象本身的
@@ -1264,6 +1043,7 @@ impl Drop for JsEditorComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Component for JsEditorComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
         self.inner.render(width)
@@ -1307,6 +1087,7 @@ impl Component for JsEditorComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Focusable for JsEditorComponent {
     fn focused(&self) -> bool {
         self.inner
@@ -1322,6 +1103,7 @@ impl Focusable for JsEditorComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl EditorComponent for JsEditorComponent {
     fn get_text(&self) -> String {
         // `getText` 缺失（`Ok(None)`）或调用/转换失败时返回空串：这是 `&self` 读取接口，
@@ -1512,6 +1294,7 @@ impl EditorComponent for JsEditorComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl JsEditorComponent {
     /// 把引用设为 `onSubmit`（内部辅助，供闭包外使用）。
     fn set_property_ref(&mut self, reference: u64) {
@@ -1551,6 +1334,7 @@ impl JsEditorComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl std::fmt::Debug for JsComponent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1561,6 +1345,7 @@ impl std::fmt::Debug for JsComponent {
     }
 }
 
+#[cfg(feature = "tui")]
 impl std::fmt::Debug for JsEditorComponent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1574,6 +1359,29 @@ impl std::fmt::Debug for JsEditorComponent {
 ///
 /// 只取 `message`（不含 `name`/`stack`）；错误在引擎侧已按
 /// `error instanceof Error ? error.message : String(error)` 物化过。
+#[cfg(feature = "tui")]
 pub fn js_error_message(error: &JsError) -> String {
     error.message.clone()
+}
+
+#[cfg(test)]
+mod active_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn nested_engines_reenter_their_own_context() {
+        let first = Rc::new(JsEngine::new().unwrap());
+        let second = Rc::new(JsEngine::new().unwrap());
+        with_engine_js(&first, |outer| {
+            with_engine_js(&second, |inner| {
+                assert_ne!(outer.as_raw(), inner.as_raw());
+                with_engine_js(&first, |again| {
+                    assert_eq!(again.as_raw(), outer.as_raw());
+                    ACTIVE_CTX.with(|stack| {
+                        assert_eq!(stack.borrow().last().unwrap().0, first.context_id());
+                    });
+                });
+            });
+        });
+    }
 }

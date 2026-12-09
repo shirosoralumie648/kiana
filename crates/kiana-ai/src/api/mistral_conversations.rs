@@ -79,8 +79,7 @@ use crate::models::clamp_thinking_level;
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, AssistantRole, CacheRetention,
     ErrorReason, JsonObject, Message, Model, ModelThinkingLevel, SimpleStreamOptions, StopReason,
-    StreamOptions, ThinkingLevel, Tool, ToolCallKind, TranscriptContext, Usage, UserContent,
-    UserContentBlock,
+    StreamOptions, Tool, ToolCallKind, TranscriptContext, Usage, UserContent, UserContentBlock,
 };
 use crate::utils::error_body::truncate_error_text;
 use crate::utils::hash::short_hash;
@@ -88,7 +87,7 @@ use crate::utils::identity::{ClientIdentityTarget, get_identity_headers};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
 use crate::utils::text::{get_system_message_text, render_system_message_update};
-use crate::utils::transcript::{get_current_tools, resolve_transcript};
+use crate::utils::transcript::resolve_transcript;
 
 /// `MISTRAL_TOOL_CALL_ID_LENGTH`。
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
@@ -231,7 +230,7 @@ pub fn stream_simple(
     let base = build_base_options(model, context, Some(&options), Some(&api_key));
     let clamped = options
         .reasoning
-        .map(|reasoning| clamp_thinking_level(model, to_model_thinking_level(reasoning)));
+        .map(|reasoning| clamp_thinking_level(model, reasoning.into()));
     let reasoning = clamped.filter(|level| *level != ModelThinkingLevel::Off);
     // 有 thinkingLevelMap 的模型用 `reasoning_effort`；其它 reasoning 模型用 `prompt_mode`。
     let effort_map = model
@@ -243,7 +242,7 @@ pub fn stream_simple(
             Some(level) => map
                 .get(&level)
                 .and_then(|value| value.clone())
-                .or_else(|| Some("high".into())),
+                .or_else(|| Some(reasoning_level_name(level).into())),
             None => map
                 .get(&ModelThinkingLevel::Off)
                 .and_then(|value| value.clone()),
@@ -271,17 +270,15 @@ pub fn stream_simple(
     ))
 }
 
-// `ThinkingLevel`（调用方语义档位）→ `ModelThinkingLevel`（模型目录里的档位）的机械映射；
-// 除 `ModelThinkingLevel::Off` 外，六个档位一一对应；是否真正受模型支持由
-// `clamp_thinking_level` 决定，它可能把结果收敛为 `Off`（例如模型不支持推理时）。
-fn to_model_thinking_level(level: ThinkingLevel) -> ModelThinkingLevel {
+fn reasoning_level_name(level: ModelThinkingLevel) -> &'static str {
     match level {
-        ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
-        ThinkingLevel::Low => ModelThinkingLevel::Low,
-        ThinkingLevel::Medium => ModelThinkingLevel::Medium,
-        ThinkingLevel::High => ModelThinkingLevel::High,
-        ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
-        ThinkingLevel::Max => ModelThinkingLevel::Max,
+        ModelThinkingLevel::Off => "none",
+        ModelThinkingLevel::Minimal => "minimal",
+        ModelThinkingLevel::Low => "low",
+        ModelThinkingLevel::Medium => "medium",
+        ModelThinkingLevel::High => "high",
+        ModelThinkingLevel::Xhigh => "xhigh",
+        ModelThinkingLevel::Max => "max",
     }
 }
 
@@ -623,8 +620,15 @@ async fn request_mistral_stream(
     api_key: &str,
     options: &StreamOptions,
 ) -> Result<ByteStream, MistralFailure> {
-    let base_url = url::Url::parse(&model.base_url)
-        .map_err(|_| MistralFailure::Other(format!("Invalid URL {}", model.base_url)))?;
+    let base_url = url::Url::parse(&model.base_url).map_err(|_| {
+        MistralFailure::Other(
+            crate::http::HttpError::transport(
+                crate::http::TransportErrorKind::InvalidRequest,
+                &model.base_url,
+            )
+            .message,
+        )
+    })?;
     // 复制后再改 path：`Url::join` 对以 `/` 结尾的基地址做“追加”，与 TS 的相对 URL
     // 解析规则相同；query/fragment 会在 join 时按相对引用规则丢弃。
     let mut joined = base_url.clone();
@@ -655,18 +659,17 @@ async fn request_mistral_stream(
     let client = resolve_client(options).map_err(|error| MistralFailure::Other(error.message))?;
 
     let execute = client.execute(request, Some(&header_token));
-    let timed_out;
     let response = tokio::select! {
-        result = execute => {
-            timed_out = false;
-            result
-        }
+        result = execute => result,
         _ = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
             header_token.cancel();
-            timed_out = true;
-            Err(crate::http::HttpError::new(
-                format!("Mistral response headers timed out after {timeout_ms}ms"),
-            ))
+            let diagnosis = crate::http::HttpError::transport(
+                crate::http::TransportErrorKind::Timeout,
+                url.as_str(),
+            );
+            return Err(MistralFailure::Other(format!(
+                "Mistral response headers timed out after {timeout_ms}ms. {diagnosis}"
+            )));
         }
     };
     match response {
@@ -690,18 +693,7 @@ async fn request_mistral_stream(
             }
             Ok(response.body)
         }
-        Err(error) => {
-            // 超时分支已构造 “Mistral response headers timed out after ...ms”；`timed_out`
-            // 为 true 时 `error` 必然是那条合成错误，因此这里仅在调用方未取消时重复构造
-            // 同一文案，调用方已取消时直接透传 `error.message`（两条路径文本相同）。
-            // `stream` 会依据 signal 把 stop_reason 改写成 Aborted。
-            if timed_out && !options.signal.as_ref().is_some_and(|s| s.is_cancelled()) {
-                return Err(MistralFailure::Other(format!(
-                    "Mistral response headers timed out after {timeout_ms}ms"
-                )));
-            }
-            Err(MistralFailure::Other(error.message))
-        }
+        Err(error) => Err(MistralFailure::Other(error.message)),
     }
 }
 
@@ -950,7 +942,7 @@ fn set_property(record: &mut Map<String, Value>, target: &str, value: Value) {
 /// - `messages` 是 `transform_messages_with` 处理过的副本，用于 `messages` 字段
 ///   （thinking 已按模型过滤、跨模型的 tool call id 已规范化为 9 位，同模型 id 不动）；
 /// - `context` 是 `resolve_transcript` 之后、**未经** `transform_messages` 的 transcript，
-///   用于 `get_current_tools` 取**当前**工具集（回放 system 消息里的 toolsAdded/toolsRemoved）。
+///   用于回放 system 消息中的工具变更，并构造按名称排序的当前工具集。
 ///
 /// 只写入已提供的字段：`temperature`、`maxTokens`、`toolChoice`（经 [`map_tool_choice`]，
 /// `null` 或无法映射时整项省略）、`promptMode`、`reasoningEffort`、`promptCacheKey`。
@@ -978,7 +970,7 @@ pub fn build_chat_payload(
         )),
     );
 
-    let current_tools = get_current_tools(&context.0.messages);
+    let current_tools = crate::cache_engineering::tools_for_request(&context.0.messages);
     if !current_tools.is_empty() {
         payload.insert(
             "tools".into(),

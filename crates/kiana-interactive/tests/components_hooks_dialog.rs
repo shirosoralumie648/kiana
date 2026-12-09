@@ -22,6 +22,7 @@ struct Layers {
     user: Value,
     project: Value,
     local: Value,
+    system: Value,
     managed: Value,
     trusted: bool,
 }
@@ -45,6 +46,7 @@ impl Fixture {
             (ConfigLayerSource::User, layers.user),
             (ConfigLayerSource::Project, layers.project),
             (ConfigLayerSource::Local, layers.local),
+            (ConfigLayerSource::System, layers.system),
             (ConfigLayerSource::Managed, layers.managed),
         ] {
             if value.is_object() {
@@ -120,7 +122,6 @@ fn full_layers() -> Layers {
         user: json!({
             "disableAllHooks": true,
             "hooksRequireApproval": true,
-            "hookTrust": ["457ed9a43068d523f78cfcc81beeede235cd6cc8868e6928f0838f670630b931"],
             "hooks": {
                 "PreToolUse": [{"matcher": "read", "hooks": [{"command": "echo disabled"}]}],
                 "SessionStart": [{"hooks": [{"command": "echo pending"}]}],
@@ -128,7 +129,9 @@ fn full_layers() -> Layers {
         }),
         project: json!({"hooks": {"PostToolUse": [{"matcher": "read", "hooks": [{"command": "echo untrusted"}]}]}}),
         local: json!({"hooks": {"SubagentStop": [{"hooks": [{"type": "command", "command": false}]}]}}),
-        managed: json!({"hooks": managed_hooks}),
+        // System hooks are listed as managed without imposing managed-only policy.
+        system: json!({"hooks": managed_hooks}),
+        managed: Value::Null,
     }
 }
 
@@ -136,6 +139,15 @@ fn full_layers() -> Layers {
 async fn hooks_dialog_lists_events_and_disabled_reasons() {
     common::run_local(async {
         let fixture = Fixture::new(full_layers()).await;
+        let listing = fixture.session.hook_listing_snapshot();
+        let hash = listing
+            .events
+            .iter()
+            .flat_map(|(_, entries)| entries)
+            .find(|entry| entry.payload.as_deref() == Some("echo disabled"))
+            .and_then(|entry| entry.pending_approval_hash())
+            .expect("configured hook requires approval");
+        fixture.session.approve_hook_hash(hash).unwrap();
         let screen = render(&fixture.dialog());
         for reason in [
             "allHooksDisabled",
@@ -158,16 +170,22 @@ async fn hooks_dialog_lists_events_and_disabled_reasons() {
         );
         insta::assert_snapshot!("hooks_dialog_lists_events_and_disabled_reasons", screen);
 
-        let mut layers = full_layers();
-        layers.managed["allowManagedHooksOnly"] = json!(true);
-        let fixture = Fixture::new(layers).await;
-        let screen = render(&fixture.dialog());
-        assert!(screen.contains("Managed-only policy is active"));
-        assert!(screen.contains("managed ·"));
-        for source in ["local", "project", "user"] {
-            assert!(!screen.contains(&format!("{source} ·")));
+        for explicit_policy in [true, false] {
+            let mut layers = full_layers();
+            layers.managed = if explicit_policy {
+                json!({"allowManagedHooksOnly": true})
+            } else {
+                std::mem::take(&mut layers.system)
+            };
+            let fixture = Fixture::new(layers).await;
+            let screen = render(&fixture.dialog());
+            assert!(screen.contains("Managed-only policy is active"));
+            assert!(screen.contains("managed ·"));
+            for source in ["local", "project", "user"] {
+                assert!(!screen.contains(&format!("{source} ·")));
+            }
+            insta::assert_snapshot!("hooks_dialog_managed_only", screen);
         }
-        insta::assert_snapshot!("hooks_dialog_managed_only", screen);
     })
     .await;
 }
@@ -267,7 +285,7 @@ async fn approve_writes_hook_trust_and_enables_hook() {
 #[allow(clippy::await_holding_lock, reason = "the TUI theme is process-wide")]
 async fn toggle_disable_all_hooks_persists() {
     let _guard = THEME_LOCK.lock().unwrap();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     common::run_local(async {
         let hooks = json!({"SessionStart": [{"hooks": [{"command": "echo start"}]}]});
         let host = common::runtime_host(common::RuntimeHostOptions {

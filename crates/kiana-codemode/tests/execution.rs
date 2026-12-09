@@ -17,10 +17,13 @@ use kiana_codemode::types::{CodemodeOutcomeErr, CodemodeOutcomeOk};
 use kiana_codemode::{
     CodemodeCallStatus, CodemodeDeclaredGlobal, CodemodeDeclaredTool, CodemodeExecuteOptions,
     CodemodeOutcome, CodemodeResult, CodemodeRunOptions, CodemodeSandboxBaseOptions,
-    CodemodeStoreWrites, CodemodeTool, CodemodeToolContext,
+    CodemodeStoreWrites, CodemodeTool, CodemodeToolCallLimits, CodemodeToolContext,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+#[path = "support/json.rs"]
+mod test_json;
 
 // ---------------------------------------------------------------------------
 // 假 launcher：记录宿主发出的消息，暴露 events 让测试注入 VM 消息。
@@ -156,8 +159,7 @@ fn run_options() -> CodemodeRunOptions {
         started_at: 1_700_000_000_000.0,
         seed: 1.0,
         timeout_ms: Some(f64::INFINITY),
-        // TS 的 `onCall` 是必填字段；没有它时任何 call 都会抛
-        // `control.onCall is not a function`（回归见 `start_without_on_call_fails_the_host`）。
+        // Supply a callback for deterministic calls.
         on_call: Some(Arc::new(|_call: kiana_codemode::CodemodeHostCall| {})),
         ..Default::default()
     }
@@ -183,6 +185,152 @@ fn error_of(result: &CodemodeResult) -> &kiana_codemode::CodemodeError {
         CodemodeResult::Err(error) => &error.error,
         CodemodeResult::Ok(_) => panic!("expected a failed result, got {result:?}"),
     }
+}
+
+#[tokio::test]
+async fn execute_snapshots_the_concurrent_tool_call_limit() {
+    let launcher = FakeLauncher::new();
+    let base = base_with(&launcher, defaults());
+    let (notify, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::clone(&release);
+    base.register_tool(CodemodeTool::new(
+        "queued",
+        Arc::new(move |args, _| {
+            let gate = Arc::clone(&gate);
+            notify.send(args.clone()).unwrap();
+            Box::pin(async move {
+                gate.acquire().await.unwrap().forget();
+                Ok(args)
+            })
+        }),
+    ))
+    .unwrap();
+    base.set_tool_call_limits(CodemodeToolCallLimits {
+        max_concurrent_calls: 1,
+        max_total_calls: 10,
+    });
+    let result = base.execute("", execute_options());
+    base.set_tool_call_limits(CodemodeToolCallLimits::default());
+    let events = launcher.events().await;
+    for id in 1..=3 {
+        events.message(
+            json!({"type":"call","id":id,"target":"tool","name":"queued","args":id.to_string()}),
+        );
+    }
+
+    for id in 1..=3 {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), starts.recv())
+                .await
+                .unwrap(),
+            Some(json!(id)),
+        );
+        tokio::task::yield_now().await;
+        assert!(starts.try_recv().is_err());
+        release.add_permits(1);
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while launcher.channel.results().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    events.message(json!({"type":"done","ok":true,"writes":"[]"}));
+    let CodemodeResult::Ok(success) = result.await.unwrap() else {
+        panic!("queued execution failed");
+    };
+    assert_eq!(success.calls.len(), 3);
+    assert!(
+        success
+            .calls
+            .iter()
+            .all(|call| call.status == CodemodeCallStatus::Ok)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_preparation_has_its_own_budget_and_progress() {
+    use kiana_codemode::{CodemodeErrorKind, CodemodeEvent};
+
+    let (ready_for_test, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let launch: VmLauncher = Arc::new(move |_, events| {
+        let ready_for_test = ready_for_test.clone();
+        Box::pin(async move {
+            events.preparing_sandbox();
+            ready_for_test
+                .send(events)
+                .unwrap_or_else(|_| panic!("test receiver closed"));
+            Ok(Arc::new(FakeChannel::default()) as Arc<dyn VmChannel>)
+        })
+    });
+    let base = CodemodeSandboxBase::new(defaults(), launch).unwrap();
+    let (send, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let result = base.execute_with_events(
+        r#"// @options: {"timeout_ms": 20}
+        return 1"#,
+        execute_options(),
+        Arc::new(move |event| send.send(event).unwrap()),
+    );
+    let events = events.recv().await.unwrap();
+    assert_eq!(progress.recv().await, Some(CodemodeEvent::PreparingSandbox));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(progress.try_recv().is_err());
+    events.script_ready();
+    assert_eq!(progress.recv().await, Some(CodemodeEvent::Running));
+    let result = tokio::time::timeout(Duration::from_millis(100), result)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(error_of(&result).kind, CodemodeErrorKind::Timeout);
+    assert!(
+        error_of(&result)
+            .message
+            .starts_with("Execution timed out after 20 ms.")
+    );
+}
+
+#[tokio::test]
+async fn start_reports_the_total_tool_call_limit_after_a_completed_call() {
+    let launcher = FakeLauncher::new();
+    let base = base_with(&launcher, defaults());
+    base.set_tool_call_limits(CodemodeToolCallLimits {
+        max_concurrent_calls: 10,
+        max_total_calls: 1,
+    });
+    let run = base.start("", run_options()).expect("run");
+    let events = launcher.events().await;
+    events.message(json!({"type":"call","id":1,"target":"tool","name":"echo"}));
+    run.deliver(
+        1.0,
+        1_700_000_000_000.0,
+        1,
+        CodemodeOutcome::Ok(CodemodeOutcomeOk {
+            ok: true,
+            value: Some(json!(1)),
+        }),
+    )
+    .expect("the first call is admitted");
+    events.message(json!({"type":"call","id":2,"target":"tool","name":"echo"}));
+
+    let result = tokio::time::timeout(Duration::from_secs(1), run.result)
+        .await
+        .expect("the excess call finishes the execution");
+    let CodemodeResult::Err(failure) = result else {
+        panic!("expected a call limit failure, got {result:?}");
+    };
+    assert_eq!(
+        failure.error.kind,
+        kiana_codemode::CodemodeErrorKind::Script
+    );
+    assert_eq!(failure.error.name.as_deref(), Some("ToolCallLimitExceeded"));
+    assert_eq!(
+        failure.error.message,
+        "Maximum total tool calls exceeded (limit: 1)"
+    );
+    assert_eq!(failure.calls.len(), 1);
+    assert_eq!(failure.calls[0].status, CodemodeCallStatus::Ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -850,12 +998,8 @@ async fn a_run_abort_reason_becomes_the_error_message() {
     .expect("finished runs ignore deliver");
 }
 
-/// TS: `CodemodeRunOptions.onCall` 是必填字段；运行时缺了它，`forwardCall` 里的
-/// `control.onCall({...})` 抛 `TypeError: control.onCall is not a function`，`receive` 折成
-/// `Sandbox host failed: control.onCall is not a function`。pending 已经登记，`finish()` 补上
-/// duration、状态保持 `cancelled`（node 26 实测）。
 #[tokio::test]
-async fn start_without_on_call_fails_the_host() {
+async fn start_with_tools_and_no_callback_fails_before_launch() {
     let launcher = FakeLauncher::new();
     let base = base_with(&launcher, defaults());
     let mut options = run_options();
@@ -865,25 +1009,15 @@ async fn start_without_on_call_fails_the_host() {
         js_name: None,
         description: None,
     }]);
-    let run = base.start("await tools.echo(1)", options).expect("run");
-    let events = launcher.events().await;
-    events.message(json!({"type":"call","id":1,"target":"tool","name":"echo","args":"1"}));
-    let result = run.result.await;
-    let error = error_of(&result);
-    assert_eq!(error.kind, kiana_codemode::CodemodeErrorKind::Sandbox);
+    let error = base
+        .start("await tools.echo(1)", options)
+        .err()
+        .expect("start needs a callback for declared tools");
     assert_eq!(
-        error.message,
-        "Sandbox host failed: control.onCall is not a function"
+        error.to_string(),
+        "CodemodeRunOptions::on_call is required when a deterministic run declares tools or globals."
     );
-    let CodemodeResult::Err(failure) = &result else {
-        panic!("expected failure");
-    };
-    assert!(failure.output.is_empty());
-    assert_eq!(failure.calls.len(), 1);
-    assert_eq!(failure.calls[0].name, "echo");
-    assert_eq!(failure.calls[0].status, CodemodeCallStatus::Cancelled);
-    assert!(failure.calls[0].duration_ms >= 0.0);
-    wait_for_stops(&launcher.channel, 1).await;
+    assert!(launcher.data.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -913,7 +1047,16 @@ async fn an_already_cancelled_signal_finishes_before_launching() {
 #[tokio::test]
 async fn the_deadline_reports_the_configured_timeout() {
     let launcher = FakeLauncher::new();
-    let base = base_with(&launcher, defaults());
+    let base = base_with(
+        &launcher,
+        CodemodeSandboxBaseOptions {
+            tools: Some(vec![CodemodeTool::new(
+                "hang",
+                Arc::new(|_, _| Box::pin(std::future::pending())),
+            )]),
+            ..defaults()
+        },
+    );
     let result = base.execute(
         "while (true) {}",
         CodemodeExecuteOptions {
@@ -926,7 +1069,18 @@ async fn the_deadline_reports_the_configured_timeout() {
     let result = result.await.expect("not closed");
     let error = error_of(&result);
     assert_eq!(error.kind, kiana_codemode::CodemodeErrorKind::Timeout);
-    assert_eq!(error.message, "Execution timed out after 30 ms");
+    assert!(
+        error
+            .message
+            .starts_with("Execution timed out after 30 ms.")
+    );
+    assert!(error.message.contains("tool \"hang\" (call #1)"));
+    assert!(error.message.contains("0 of 1 host call steps answered"));
+    assert!(
+        error
+            .message
+            .contains("Split the script or reduce each batch")
+    );
 }
 
 #[tokio::test]
@@ -955,6 +1109,83 @@ async fn the_default_timeout_is_five_minutes() {
     let events = launcher.events().await;
     events.message(json!({"type":"done","ok":true,"value":"1","writes":"[]"}));
     assert!(result.await.expect("not closed").ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_without_timeout_has_no_deadline_after_five_minutes() {
+    let launcher = FakeLauncher::new();
+    let base = base_with(&launcher, CodemodeSandboxBaseOptions::default());
+    let run = base
+        .start(
+            "return 1",
+            CodemodeRunOptions {
+                timeout_ms: None,
+                ..run_options()
+            },
+        )
+        .expect("run");
+    let events = launcher.events().await;
+
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    assert!(!run.finished());
+    events.message(json!({"type":"done","ok":true,"value":"1","writes":"[]"}));
+    assert!(run.result.await.ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_honors_an_explicit_timeout_above_five_minutes() {
+    let launcher = FakeLauncher::new();
+    let base = base_with(&launcher, CodemodeSandboxBaseOptions::default());
+    let run = base
+        .start(
+            "",
+            CodemodeRunOptions {
+                timeout_ms: Some(600_000.0),
+                ..run_options()
+            },
+        )
+        .expect("run");
+    let _events = launcher.events().await;
+
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    assert!(!run.finished());
+    let result = tokio::time::timeout(Duration::from_secs(300), run.result)
+        .await
+        .expect("the configured deadline expires");
+    let error = error_of(&result);
+    assert_eq!(error.kind, kiana_codemode::CodemodeErrorKind::Timeout);
+    assert!(
+        error
+            .message
+            .starts_with("Execution timed out after 600 s (600000 ms).")
+    );
+    assert!(error.message.contains("before the first host call"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn execute_uses_the_sandbox_timeout_without_an_override() {
+    let launcher = FakeLauncher::new();
+    let base = base_with(
+        &launcher,
+        CodemodeSandboxBaseOptions {
+            timeout_ms: Some(30.0),
+            ..Default::default()
+        },
+    );
+    let result = base.execute("", execute_options());
+    let _events = launcher.events().await;
+    let result = tokio::time::timeout(Duration::from_millis(100), result)
+        .await
+        .expect("the configured deadline expires")
+        .expect("not closed");
+    let error = error_of(&result);
+    assert_eq!(error.kind, kiana_codemode::CodemodeErrorKind::Timeout);
+    assert!(
+        error
+            .message
+            .starts_with("Execution timed out after 30 ms.")
+    );
+    assert!(error.message.contains("0 of 0 host call steps answered"));
 }
 
 #[tokio::test]
@@ -1392,8 +1623,8 @@ fn start_validates_tool_names_and_script_names() {
             CodemodeRunOptions {
                 tools: Some(vec![
                     CodemodeDeclaredTool {
-                        name: "a-b".into(),
-                        js_name: None,
+                        name: "a".into(),
+                        js_name: Some("a_b".into()),
                         description: None,
                     },
                     CodemodeDeclaredTool {
@@ -1580,7 +1811,7 @@ async fn deliver_posts_a_result_message_with_seq_now_and_properties() {
         Some("{\"structuredOutput\":{\"code\":7}}")
     );
     // 消息的线格式（JSON）是稳定契约，改动需同步锁定测试。
-    let wire = serde_json::to_string(&HostToWorkerMessage::Result(replies[0].clone())).unwrap();
+    let wire = test_json::serialize_json(&HostToWorkerMessage::Result(replies[0].clone())).unwrap();
     assert_eq!(
         wire,
         r#"{"type":"result","id":7,"ok":false,"payload":"denied","seq":1,"now":1700000001000,"properties":"{\"structuredOutput\":{\"code\":7}}"}"#

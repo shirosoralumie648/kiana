@@ -68,7 +68,7 @@ fn limit_status(
     output_truncated: bool,
     settings: &GitStatusContextSettings,
 ) -> (String, bool) {
-    let text = text.trim();
+    let text = text.trim_end_matches(['\r', '\n']);
     let (available, files_truncated) = if settings.max_dirty_files == 0 {
         ("", !text.is_empty() || output_truncated)
     } else if let Some((next_line, _)) = text.match_indices('\n').nth(settings.max_dirty_files - 1)
@@ -137,4 +137,14 @@ pub fn format_git_status_prompt(snapshot: &GitStatusSnapshot) -> String {
         snapshot.recent_commits.join("\n")
     ));
     sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod porcelain_tests {
+    #[test]
+    fn retains_unstaged_status_column() {
+        let (status, truncated) = super::limit_status(" M tracked\r\n", false, &Default::default());
+        assert_eq!(status, " M tracked");
+        assert!(!truncated);
+    }
 }

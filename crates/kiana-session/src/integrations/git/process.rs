@@ -141,6 +141,7 @@ impl GitRunner for SystemGitRunner {
             let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
                 tokio::try_join!(read_capped(stdout, limit), read_capped(stderr, limit))?;
             // 保留组长 PID 至管道读完，超时或取消时仍可结束持有管道的后代进程。
+            group.0 = None;
             let exit_code = child.wait().await?.code();
             Ok(GitOutput {
                 exit_code,
@@ -157,9 +158,7 @@ impl GitRunner for SystemGitRunner {
                 result.unwrap_or(Err(GitError::TimedOut))
             }
         };
-        if result.is_ok() {
-            group.0 = None;
-        } else {
+        if result.is_err() {
             drop(group);
             let _ = child.kill().await;
         }
@@ -190,7 +189,11 @@ struct ProcessGroupGuard(Option<u32>);
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.0.and_then(|pid| i32::try_from(pid).ok()) {
+        if let Some(pid) = self
+            .0
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+        {
             // SAFETY: 组号来自刚启动的子进程，killpg 不读取调用方内存。
             unsafe {
                 libc::killpg(pid, libc::SIGKILL);

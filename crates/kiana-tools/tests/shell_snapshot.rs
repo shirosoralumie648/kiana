@@ -11,6 +11,8 @@ use indexmap::IndexMap;
 use kiana_config::settings::ShellSnapshotSettings;
 use kiana_core::shell::{ComposeShellScriptOptions, compose_shell_script};
 use kiana_ext_api::tool_types::ToolDefinition;
+#[cfg(unix)]
+use kiana_sandbox::{SandboxManager, SandboxPolicy};
 use kiana_tools::bash::{
     BashToolOptions, create_bash_tool_definition, create_local_bash_operations_with_snapshot,
 };
@@ -74,17 +76,21 @@ impl Fixture {
                     snapshot.map(Arc::new),
                 )),
                 login,
-                settings_env: IndexMap::from([
-                    (
-                        "HOME".into(),
-                        self.home.to_str().expect("utf-8 HOME").to_owned(),
-                    ),
-                    ("LC_ALL".into(), "C".into()),
-                ]),
+                settings_env: IndexMap::from([("LC_ALL".into(), "C".into())]),
+                spawn_hook: Some(Self::home_override(self.home.clone())),
                 expose_session_environment: false,
                 ..BashToolOptions::default()
             }),
         )
+    }
+
+    fn home_override(home: PathBuf) -> kiana_tools::bash::BashSpawnHook {
+        Arc::new(move |mut context| {
+            context
+                .env
+                .insert("HOME".into(), home.to_str().expect("utf-8 HOME").to_owned());
+            context
+        })
     }
 
     fn only_snapshot(&self) -> PathBuf {
@@ -144,7 +150,7 @@ async fn snapshot_contents() {
     let fixture = Fixture::new();
     let bashrc = fixture.write_rc("alias kk='echo snapshot-alias'\n");
     let definition = fixture.definition(Some(fixture.provider()), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
         .await
@@ -172,6 +178,129 @@ async fn snapshot_contents() {
     assert_permissions(&path, &fixture.snapshots);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_execution_never_prepares_a_host_snapshot() {
+    let fixture = Fixture::new();
+    fixture.write_rc("printf ran > snapshot-startup-marker\n");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let snapshot = fixture.provider().with_command_runner({
+        let attempts = Arc::clone(&attempts);
+        move |request| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            kiana_tools::shell_snapshot::default_command_runner(request)
+        }
+    });
+    let sandbox = SandboxManager::new(SandboxPolicy::workspace_write(&fixture.cwd), &fixture.cwd);
+    let definition = create_bash_tool_definition(
+        fixture.cwd.to_str().expect("utf-8 cwd"),
+        Some(BashToolOptions {
+            sandbox: Some(Arc::new(sandbox)),
+            snapshot: Some(Arc::new(snapshot)),
+            spawn_hook: Some(Fixture::home_override(fixture.home.clone())),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
+    match execute(&definition, json!({"command": "printf sandbox"}), &ctx).await {
+        Ok(result) => {
+            assert_eq!(text_output(&result), "sandbox");
+            assert_warning(
+                &result.details,
+                "shell snapshot disabled because sandbox execution is configured",
+            );
+        }
+        Err(error) => assert!(
+            error.message.contains("BackendUnavailable"),
+            "{}",
+            error.message
+        ),
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    assert!(!fixture.cwd.join("snapshot-startup-marker").exists());
+    assert!(!fixture.snapshots.exists());
+}
+
+#[tokio::test]
+async fn untrusted_project_disables_login_and_snapshot_startup() {
+    let fixture = Fixture::new();
+    let bashrc = fixture.write_rc("printf ran > snapshot-startup-marker\n");
+    let home_override = Fixture::home_override(fixture.home.clone());
+    let definition = create_bash_tool_definition(
+        fixture.cwd.to_str().expect("utf-8 cwd"),
+        Some(BashToolOptions {
+            operations: Some(create_local_bash_operations_with_snapshot(
+                None,
+                Some(Arc::new(fixture.provider())),
+            )),
+            login: true,
+            spawn_hook: Some(Arc::new(move |context| {
+                let mut context = home_override(context);
+                context.env.insert(
+                    "BASH_ENV".into(),
+                    bashrc.to_str().expect("utf-8 bashrc").to_owned(),
+                );
+                context
+            })),
+            ..Default::default()
+        }),
+    );
+    let result = execute(
+        &definition,
+        json!({"command": LOGIN_CHECK}),
+        &TestContext::new(&fixture.cwd),
+    )
+    .await
+    .expect("ordinary Bash command succeeds");
+    assert_eq!(text_output(&result).trim_end(), "NOLOGIN");
+    let diagnostics = result.details["shellDiagnostics"]
+        .as_array()
+        .expect("startup diagnostics");
+    for affected in ["shell login", "shell snapshot"] {
+        let expected = format!("{affected} disabled because the project is untrusted");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["message"] == expected)
+        );
+    }
+    assert!(!fixture.cwd.join("snapshot-startup-marker").exists());
+    assert!(!fixture.snapshots.exists());
+}
+
+#[tokio::test]
+async fn snapshot_does_not_source_relative_or_settings_home() {
+    for home_from_settings in [false, true] {
+        let fixture = Fixture::new();
+        fixture.write_rc("printf ran > snapshot-startup-marker\n");
+        let mut options = BashToolOptions {
+            operations: Some(create_local_bash_operations_with_snapshot(
+                None,
+                Some(Arc::new(fixture.provider())),
+            )),
+            ..Default::default()
+        };
+        let reason = if home_from_settings {
+            options
+                .settings_env
+                .insert("HOME".into(), fixture.home.to_str().unwrap().to_owned());
+            "HOME comes from shell settings"
+        } else {
+            options.spawn_hook = Some(Fixture::home_override("../home".into()));
+            "HOME is not absolute"
+        };
+        let definition = create_bash_tool_definition(fixture.cwd.to_str().unwrap(), Some(options));
+        let ctx = TestContext::with_trust(&fixture.cwd, true);
+        let result = execute(&definition, json!({"command": LOGIN_CHECK}), &ctx)
+            .await
+            .expect("ordinary Bash command succeeds");
+        assert_eq!(text_output(&result).trim_end(), "NOLOGIN");
+        assert_warning(&result.details, reason);
+        assert!(!fixture.cwd.join("snapshot-startup-marker").exists());
+        assert!(!fixture.snapshots.exists());
+    }
+}
+
 #[tokio::test]
 async fn snapshot_omits_sensitive_exports_and_runs_bashrc_only_once() {
     let fixture = Fixture::new();
@@ -187,7 +316,7 @@ alias snapshot_alias='echo snapshot-alias'
 "#,
     );
     let definition = fixture.definition(Some(fixture.provider()), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
     let command = r#"snapshot_function
 snapshot_alias
 printf '%s\n' "${PATH%%:*}"
@@ -219,7 +348,7 @@ async fn snapshot_alias_from_rc() {
     let fixture = Fixture::new();
     fixture.write_rc("alias kk='echo snapshot-alias'\n");
     let definition = fixture.definition(Some(fixture.provider()), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
     let command =
         "unset kiana_snapshot_test_missing\nkk\nprintf '[%s]\\n' \"$kiana_snapshot_test_missing\"";
 
@@ -233,7 +362,7 @@ async fn snapshot_alias_from_rc() {
 async fn snapshot_permissions() {
     let fixture = Fixture::new();
     let definition = fixture.definition(Some(fixture.provider()), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     execute(&definition, json!({"command": "true"}), &ctx)
         .await
@@ -260,7 +389,7 @@ async fn snapshot_creation_timeout_falls_back() {
             }
         });
     let definition = fixture.definition(Some(snapshot), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
     let start = Instant::now();
 
     let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
@@ -283,7 +412,7 @@ async fn snapshot_disabled_writes_nothing() {
     let snapshot = ShellSnapshot::from_settings(&fixture.settings(false, 10_000));
     assert!(snapshot.is_none());
     let definition = fixture.definition(snapshot, false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
         .await
@@ -325,7 +454,7 @@ async fn snapshot_cached_across_commands() {
         }
     });
     let definition = fixture.definition(Some(snapshot), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     for _ in 0..3 {
         execute(&definition, json!({"command": "true"}), &ctx)
@@ -364,7 +493,7 @@ async fn snapshot_cleanup_keeps_live_foreign_pid_and_removes_stale_dead_pid() {
         .join(format!("snapshot-bash-0-{pid}-0.sh"));
     std::fs::write(&live, MINIMAL_SNAPSHOT).expect("live foreign snapshot");
     let definition = fixture.definition(Some(fixture.provider()), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
     execute(&definition, json!({"command": "true"}), &ctx)
         .await
         .expect("first cleanup");
@@ -407,7 +536,7 @@ async fn missing_snapshot_recreates_once() {
         }
     });
     let definition = fixture.definition(Some(snapshot), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     execute(&definition, json!({"command": "true"}), &ctx)
         .await
@@ -452,7 +581,7 @@ async fn snapshot_alias_visible() {
     let fixture = Fixture::new();
     fixture.write_rc("alias ll='ls -l'\n");
     let definition = fixture.definition(Some(fixture.provider()), false);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     let result = execute(&definition, json!({"command": "type ll"}), &ctx)
         .await
@@ -465,7 +594,7 @@ async fn snapshot_is_loaded_for_login_shell() {
     let fixture = Fixture::new();
     fixture.write_rc("alias ll='ls -l'\n");
     let definition = fixture.definition(Some(fixture.provider()), true);
-    let ctx = TestContext::new(&fixture.cwd);
+    let ctx = TestContext::with_trust(&fixture.cwd, true);
 
     let result = execute(
         &definition,

@@ -15,7 +15,7 @@ use kiana_ai::types::{
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::types::ContextUsage;
 use kiana_ext_api::ui::ReadonlyFooterDataProvider;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::{
     ReadonlySessionManager, SessionEntry, SessionHeader, SessionManager, SessionProjection,
     SessionTreeNode,
@@ -374,7 +374,7 @@ fn format_tokens_matches_the_ts_boundaries() {
 #[test]
 fn renders_basic_footer_like_the_ts_component() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         assistant_usage: Some(usage(12_345, 6_789, 50, 50, 1.234)),
         ..SessionOptions::default()
@@ -386,7 +386,7 @@ fn renders_basic_footer_like_the_ts_component() {
 #[test]
 fn renders_session_name_provider_suffix_and_sorted_extension_statuses() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         session_name: Some("my session"),
         model_id: "gpt-5",
@@ -413,7 +413,7 @@ fn renders_session_name_provider_suffix_and_sorted_extension_statuses() {
 #[test]
 fn shows_the_physical_model_a_virtual_model_routed_to() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         model_id: "auto",
         reasoning: true,
@@ -432,7 +432,7 @@ fn shows_the_physical_model_a_virtual_model_routed_to() {
 #[test]
 fn includes_summary_and_tool_result_usage_in_the_total_cost() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         assistant_usage: Some(usage(100, 10, 0, 0, 0.5)),
         branch_usage: Some(usage(20, 5, 0, 0, 0.25)),
@@ -447,7 +447,7 @@ fn includes_summary_and_tool_result_usage_in_the_total_cost() {
 #[test]
 fn updates_usage_totals_after_an_entry_is_appended() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let usage = usage(10, 1, 0, 0, 0.5);
     let (session, manager) = create_session(SessionOptions {
         assistant_usage: Some(usage.clone()),
@@ -470,7 +470,7 @@ fn updates_usage_totals_after_an_entry_is_appended() {
 #[test]
 fn shows_the_latest_cache_hit_rate_when_cache_usage_is_present() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         assistant_usage: Some(usage(100, 10, 50, 50, 0.001)),
         ..SessionOptions::default()
@@ -482,7 +482,7 @@ fn shows_the_latest_cache_hit_rate_when_cache_usage_is_present() {
 #[test]
 fn marks_kimi_coding_costs_as_subscription_estimates() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         provider: "kimi-coding",
         assistant_usage: Some(usage(100, 10, 0, 0, 1.234)),
@@ -496,7 +496,7 @@ fn marks_kimi_coding_costs_as_subscription_estimates() {
 #[test]
 fn marks_explicitly_identified_subscription_auth() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         provider: "anthropic",
         using_subscription: true,
@@ -509,7 +509,7 @@ fn marks_explicitly_identified_subscription_auth() {
 #[test]
 fn does_not_mark_generic_oauth_sign_in_as_a_subscription() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         provider: "openrouter",
         assistant_usage: Some(usage(100, 10, 0, 0, 1.234)),
@@ -524,7 +524,7 @@ fn does_not_mark_generic_oauth_sign_in_as_a_subscription() {
 #[test]
 fn null_context_percent_renders_a_question_mark() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         context_usage: Some(ContextUsage {
             tokens: None,
@@ -540,7 +540,7 @@ fn null_context_percent_renders_a_question_mark() {
 #[test]
 fn high_context_usage_is_colored_as_an_error() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         context_usage: Some(ContextUsage {
             tokens: Some(190_000),
@@ -556,7 +556,7 @@ fn high_context_usage_is_colored_as_an_error() {
 #[test]
 fn keeps_all_lines_within_width_for_wide_session_names() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let width = 93;
     let (session, _manager) = create_session(SessionOptions {
         session_name: Some(
@@ -576,7 +576,7 @@ fn keeps_all_lines_within_width_for_wide_session_names() {
 #[test]
 fn keeps_stats_line_within_width_for_wide_model_and_provider_names() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let width = 60;
     let (session, _manager) = create_session(SessionOptions {
         model_id: "模模模模模模模模模模模模模模模模模模模模模模模模模模模模模模",
@@ -598,7 +598,7 @@ fn keeps_stats_line_within_width_for_wide_model_and_provider_names() {
 #[test]
 fn no_context_usage_renders_zero_percent_with_the_model_window() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         context_usage: None,
         ..SessionOptions::default()
@@ -610,7 +610,7 @@ fn no_context_usage_renders_zero_percent_with_the_model_window() {
 #[test]
 fn auto_compact_indicator_can_be_disabled() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions::default());
     let mut footer = FooterComponent::from_parts(session, footer_data(1));
     footer.set_auto_compact_enabled(false);
@@ -620,7 +620,7 @@ fn auto_compact_indicator_can_be_disabled() {
 #[test]
 fn permission_mode_none_keeps_existing_goldens() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions {
         assistant_usage: Some(usage(12_345, 6_789, 50, 50, 1.234)),
         ..SessionOptions::default()
@@ -633,7 +633,7 @@ fn permission_mode_none_keeps_existing_goldens() {
 #[test]
 fn each_permission_mode_appends_text_and_color() {
     ensure_home();
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions::default());
     let mut footer = FooterComponent::from_parts(session, footer_data(1));
     for (mode, text) in [

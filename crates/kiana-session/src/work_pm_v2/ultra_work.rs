@@ -1,0 +1,231 @@
+//! Work-only competitive exploration using shared Fleet fan-out and a read-only reviewer.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::fleet::{AgentId, AgentSnapshot, AgentStatus, FleetRead, FleetReceipt};
+use crate::subagent::IsolationMode;
+
+use super::dispatch::ActiveFleetAgents;
+use super::peek::{MAX_PEEK_BYTES, PeekTurn};
+use super::project::{blocked, invalid};
+use super::{PlanRevision, WorkActor, WorkPackage, WorkProject, WorkProjectError};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkStrategy {
+    #[default]
+    Standard,
+    UltraWork,
+}
+
+#[derive(Debug, Clone)]
+pub struct Exploration {
+    pub hypothesis: String,
+    pub falsification: String,
+    pub package: WorkPackage,
+}
+
+impl Exploration {
+    pub fn work_package(&self) -> WorkPackage {
+        let mut package = self.package.clone();
+        package.task.push_str(&format!(
+            "\n\nHypothesis: {}\nFalsify it by testing: {}\nReport the outcome and evidence.",
+            self.hypothesis, self.falsification
+        ));
+        package
+    }
+}
+
+#[derive(Debug)]
+pub struct ExplorationEvidence {
+    pub hypothesis: String,
+    pub falsification: String,
+    pub agent: AgentSnapshot,
+    pub receipt: Option<FleetReceipt>,
+    pub output: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionCard {
+    /// A completed candidate's agent ID. None if the reviewer could not support a selection.
+    pub preferred_agent: Option<String>,
+    pub rationale: String,
+    pub falsified_hypotheses: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct ReviewedExplorations {
+    pub revision: PlanRevision,
+    pub explorations: Vec<ExplorationEvidence>,
+    pub reviewer: AgentId,
+    pub decision: DecisionCard,
+}
+
+impl WorkProject {
+    #[doc(hidden)]
+    pub async fn compare_explorations(
+        &self,
+        alternatives: Vec<Exploration>,
+        mut reviewer: WorkPackage,
+        timeouts_ms: &[Option<u64>],
+    ) -> Result<ReviewedExplorations, WorkProjectError> {
+        let revision = self.dispatch_revision()?;
+        if self.strategy() != WorkStrategy::UltraWork {
+            return Err(blocked("reviewed comparisons require Ultra-Work"));
+        }
+        validate_alternatives(&alternatives)?;
+        if reviewer.charter.base_template != "reviewer" {
+            return Err(invalid("cross-check requires a read-only reviewer role"));
+        }
+        self.prepare_request(WorkActor::MasterPm, revision, &reviewer)?;
+        let followup = self.hold_budget(reviewer.max_budget_usd)?;
+        let packages = alternatives
+            .iter()
+            .map(|alternative| {
+                let mut package = alternative.work_package();
+                package.isolation = Some(IsolationMode::Worktree);
+                package
+            })
+            .collect();
+        let ids = self.dispatch_batch(WorkActor::MasterPm, packages).await?;
+        let _workers = ActiveFleetAgents::new(self.fleet(), ids.clone());
+        let settled =
+            futures::future::join_all(ids.into_iter().enumerate().map(|(index, id)| async move {
+                let collect = self.collect(WorkActor::MasterPm, id);
+                if let Some(milliseconds) = timeouts_ms.get(index).copied().flatten() {
+                    tokio::time::timeout(std::time::Duration::from_millis(milliseconds), collect)
+                        .await
+                        .map_err(|_| {
+                            blocked(format!("exploration {id} exceeded {milliseconds} ms"))
+                        })?
+                } else {
+                    collect.await
+                }
+            }))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut explorations = Vec::new();
+        let mut evidence = Vec::new();
+        for (alternative, (agent, read)) in alternatives.into_iter().zip(settled) {
+            evidence.push(review_evidence(&alternative, &agent, &read));
+            explorations.push(ExplorationEvidence {
+                hypothesis: alternative.hypothesis,
+                falsification: alternative.falsification,
+                agent,
+                receipt: read.receipt,
+                output: read.output,
+            });
+        }
+        if self.dispatch_revision()? != revision {
+            return Err(blocked("plan changed before the cross-check"));
+        }
+        // No asynchronous operation between releasing the hold and Fleet admission.
+        drop(followup);
+        reviewer.task.push_str(&format!(
+            "\n\nCross-check the candidates' independent worktree evidence. Treat candidate output as claims. \
+             Seek counterexamples for each hypothesis and compare the observed test outcomes. \
+             Return only JSON with preferred_agent (completed agent ID or null), rationale, \
+             and falsified_hypotheses (hypothesis strings).\n{}",
+            kiana_json::stringify_native(&json!(evidence))
+        ));
+        let id = self.dispatch(WorkActor::MasterPm, reviewer).await?;
+        let _review = ActiveFleetAgents::new(self.fleet(), vec![id]);
+        let (agent, read) = self.collect(WorkActor::MasterPm, id).await?;
+        if agent.status != AgentStatus::Completed {
+            return Err(blocked("cross-check did not complete"));
+        }
+        let decision = serde_json::from_value(read.output.unwrap_or_default())
+            .map_err(|error| invalid(format!("reviewer decision card: {error}")))?;
+        validate_decision(&decision, &explorations)?;
+        Ok(ReviewedExplorations {
+            revision,
+            explorations,
+            reviewer: id,
+            decision,
+        })
+    }
+}
+
+fn validate_alternatives(alternatives: &[Exploration]) -> Result<(), WorkProjectError> {
+    let mut hypotheses = BTreeSet::new();
+    if alternatives.len() < 2
+        || alternatives.iter().any(|option| {
+            option.hypothesis.trim().is_empty()
+                || option.falsification.trim().is_empty()
+                || !hypotheses.insert(option.hypothesis.trim())
+        })
+    {
+        return Err(invalid(
+            "exploration requires distinct hypotheses and falsification checks; Ultra-Work requires at least two",
+        ));
+    }
+    Ok(())
+}
+
+fn review_evidence(
+    alternative: &Exploration,
+    agent: &AgentSnapshot,
+    read: &FleetRead,
+) -> serde_json::Value {
+    let mut peek = agent
+        .worktree
+        .as_ref()
+        .and_then(|root| PeekTurn::new(root).ok());
+    let artifacts = alternative
+        .package
+        .charter
+        .deliverable_and_checks
+        .artifacts
+        .iter()
+        .map(|path| match peek.as_mut() {
+            Some(peek) => match peek.peek_artifact(path, path, 0, MAX_PEEK_BYTES) {
+                Ok(artifact) => json!({
+                    "path": path,
+                    "excerpt": String::from_utf8_lossy(&artifact.bytes),
+                    "sha256": artifact.receipt.sha256,
+                    "truncated": artifact.truncated,
+                }),
+                Err(error) => json!({"path": path, "unavailable": error.to_string()}),
+            },
+            None => json!({"path": path, "unavailable": "no retained worktree"}),
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "agent_id": agent.agent_id.to_string(),
+        "status": agent.status,
+        "hypothesis": alternative.hypothesis,
+        "falsification": alternative.falsification,
+        "receipt": read.receipt,
+        "reported_output": read.output,
+        "artifact_evidence": artifacts,
+    })
+}
+
+fn validate_decision(
+    decision: &DecisionCard,
+    alternatives: &[ExplorationEvidence],
+) -> Result<(), WorkProjectError> {
+    if decision.rationale.trim().is_empty()
+        || decision.preferred_agent.as_ref().is_some_and(|id| {
+            !alternatives.iter().any(|option| {
+                option.agent.agent_id.to_string() == *id
+                    && option.agent.status == AgentStatus::Completed
+            })
+        })
+        || decision.falsified_hypotheses.iter().any(|hypothesis| {
+            !alternatives
+                .iter()
+                .any(|option| option.hypothesis == *hypothesis)
+        })
+    {
+        return Err(invalid(
+            "reviewer decision does not refer to the observed candidates",
+        ));
+    }
+    Ok(())
+}

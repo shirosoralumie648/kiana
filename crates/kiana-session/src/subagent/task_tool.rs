@@ -15,6 +15,11 @@
 //! TS 参照：`reference_project/ClaudeCode/src/tools/AgentTool/`（wire name 采用
 //! oh-my-pi 的 `task`，见 ADR-007）。
 
+mod delegation;
+
+pub use delegation::run_delegation;
+pub(crate) use delegation::run_delegation_with_options;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,6 +101,8 @@ pub struct TaskRequest {
     pub subagent_type: Option<String>,
     /// 是否后台执行（W-03）。
     pub run_in_background: bool,
+    /// Store the child transcript so terminal runs can receive continuations.
+    pub resumable: bool,
     /// 验收标准（与 Work acceptance 同一词汇）；为空时拒绝委派。
     pub acceptance_criteria: Vec<String>,
 }
@@ -226,6 +233,10 @@ fn parse_request(params: &Value) -> Result<TaskRequest, AgentToolError> {
         prompt,
         subagent_type,
         run_in_background,
+        resumable: params
+            .get("resumable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         acceptance_criteria,
     })
 }
@@ -305,7 +316,7 @@ fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> T
     let (description, parameters) = match name {
         TASK_TOOL_NAME => (TASK_TOOL_DESCRIPTION, task_parameters_schema()),
         TASK_SEND_TOOL_NAME => (
-            "Send steering or a follow-up message to a running delegated task.",
+            "Send a message to a running delegated task or continue a terminal, resumable Work.",
             control_schema(&[
                 (
                     "mode",
@@ -330,7 +341,7 @@ fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> T
             control_schema(&[]),
         ),
         TASK_RESUME_TOOL_NAME => (
-            "Continue an interrupted, resumable Work in a new run.",
+            "Continue a resumable Work in a new run.",
             control_schema(&[("prompt", json!({"type":"string","minLength":1}), true)]),
         ),
         _ => unreachable!("task definition requested for {name}"),
@@ -352,6 +363,7 @@ fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> T
         }),
         parameters,
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: None,
         prepare_arguments: None,
         output_schema: None,
@@ -363,7 +375,9 @@ fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> T
         prepare_loadout: None,
         execution_mode: None,
         execute: Arc::new(TaskToolExecute { name, delegator }),
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }
@@ -412,6 +426,10 @@ pub fn task_parameters_schema() -> Value {
                 "type": "boolean",
                 "description": "Run the Worker as a bounded background task and return immediately with task/work identities. Completion arrives as a background notification; requires continuity.background and a durable Work ledger."
             },
+            "resumable": {
+                "type": "boolean",
+                "description": "Persist the child transcript for later task_resume or task_send. Requires a durable Work ledger."
+            },
             "acceptance_criteria": {
                 "type": "array",
                 "minItems": 1,
@@ -441,189 +459,6 @@ pub(crate) fn tool_error(message: impl Into<String>) -> AgentToolError {
         message: message.into(),
         name: None,
         stack: None,
-    }
-}
-
-/// 在会话线程上执行一次真实委派（由 `TaskDelegator` 的会话实现调用）。
-pub async fn run_delegation(
-    session: &AgentSession,
-    request: TaskRequest,
-    cancel: Option<CancellationToken>,
-) -> Result<TaskOutcome, AgentToolError> {
-    run_delegation_with_options(session, request, cancel, WorkOptions::default()).await
-}
-
-pub(crate) async fn run_delegation_with_options(
-    session: &AgentSession,
-    request: TaskRequest,
-    cancel: Option<CancellationToken>,
-    mut work_options: WorkOptions,
-) -> Result<TaskOutcome, AgentToolError> {
-    let degradation_reason = crate::work_d1::routing::DegradationReason::DefaultSerial.as_str();
-    let agent = request
-        .subagent_type
-        .clone()
-        .unwrap_or_else(|| "general-purpose".to_string());
-    let runtime_options = crate::subagent::SubagentRuntimeOptions {
-        acceptance_criteria: request.acceptance_criteria.clone(),
-        ..Default::default()
-    };
-    // P3：默认委派保持 Headless（Ask→Deny）；宿主需要审批时通过 WorkOptions
-    // 显式选择 `WorkApproval::Interactive`，Broker 才有权挂起并等待决定。
-    // 在 RPC/TUI 的审批传输接线前，不把“无路可批”的阻塞变成默认行为。
-    work_options.approval = crate::subagent::WorkApproval::Headless;
-    // P1：有显式 active Work 时，委派追加为该 Work 的 Run（WorkId 稳定）；
-    // 没有焦点时保持旧行为（每次委派创建新 Work）。
-    work_options.work_id = session.active_work();
-    // 产品委派默认严格：Worker 成功只是提交，Unverified/Failed 都拒绝。
-    work_options.acceptance_policy = crate::subagent::WorkAcceptancePolicy::RequirePassed;
-    let store = session.durable_work_store();
-    let persisted = store.is_some();
-    work_options.store = store.map(|store| store as Arc<dyn crate::subagent::WorkStore>);
-
-    let parent_turn_id = session.current_turn_id();
-    if request.run_in_background {
-        if session.background_task_manager().is_none() {
-            return Err(tool_error(
-                "background_continuity_unavailable: background work requires continuity.background",
-            ));
-        }
-        if !persisted {
-            return Err(tool_error(
-                "work_store_unavailable: background work requires a durable work store",
-            ));
-        }
-        let handle = session
-            .spawn_named_subagent_with_work_in_background(
-                &agent,
-                runtime_options,
-                request.prompt.clone(),
-                cancel,
-                work_options,
-            )
-            .await
-            .map_err(|error| tool_error(format!("task_launch_rejected: {error}")))?;
-        return Ok(TaskOutcome {
-            content: format!(
-                "task {} queued in the background (agent `{agent}`, work {}, run {})",
-                handle.task_id, handle.work_id.0, handle.run_id.0
-            ),
-            details: json!({
-                "background": true,
-                "taskId": handle.task_id,
-                "workId": handle.work_id.0,
-                "runId": handle.run_id.0,
-                "generation": 1,
-                "degradationReason": degradation_reason,
-                "outputPath": handle.output_path.to_string_lossy(),
-                "agent": agent,
-                "description": request.description,
-                "parentTurnId": parent_turn_id,
-                "status": "background",
-                "acceptanceCriteria": request.acceptance_criteria,
-                "persisted": true,
-            }),
-            is_error: false,
-        });
-    }
-    let outcome = session
-        .spawn_named_subagent_with_work(
-            &agent,
-            runtime_options,
-            request.prompt.clone(),
-            cancel,
-            work_options,
-        )
-        .await
-        .map_err(|error| tool_error(format!("task_launch_rejected: {error}")))?;
-
-    let spawn_entry = session.with_session_manager_mut(|manager| {
-        crate::subagent::record_spawn_in_parent(manager, &outcome.outcome.link)
-            .map_err(|error| error.to_string())
-    });
-
-    let final_text = outcome
-        .outcome
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| message.as_assistant())
-        .and_then(|message| crate::subagent::runner::assistant_text(Some(message)))
-        .unwrap_or_default();
-    let (is_error, terminal_text) = describe_terminal(&outcome.result.terminal);
-    let content = if final_text.trim().is_empty() {
-        format!(
-            "task {} {} (agent `{agent}`, work {})",
-            outcome.result.work_id.0,
-            outcome.result.terminal.status(),
-            outcome.result.work_id.0
-        )
-    } else if terminal_text.is_empty() {
-        final_text
-    } else {
-        format!("{terminal_text}\n\n{final_text}")
-    };
-
-    let details = json!({
-        "workId": outcome.result.work_id.0,
-        "runId": outcome.result.run_id.as_ref().map(|run| run.0.clone()),
-        "generation": 1,
-        "degradationReason": degradation_reason,
-        "status": outcome.result.terminal.status(),
-        "terminal": outcome.result.terminal,
-        "agent": agent,
-        "description": request.description,
-        "parentTurnId": parent_turn_id,
-        "sessionFile": outcome.result.session_file,
-        "acceptance": outcome.result.acceptance,
-        "acceptanceCriteria": request.acceptance_criteria,
-        "persisted": persisted && outcome.store_error.is_none(),
-        "storeError": outcome.store_error,
-        "spawnEntry": match &spawn_entry {
-            Ok(_) => Value::Bool(true),
-            Err(error) => Value::String(error.clone()),
-        },
-    });
-    Ok(TaskOutcome {
-        content,
-        details,
-        is_error,
-    })
-}
-
-/// 终态 → (是否失败, 前缀文本)。成功终态的前缀为空，由最终助手文本承担内容。
-fn describe_terminal(terminal: &WorkTerminal) -> (bool, String) {
-    match terminal {
-        WorkTerminal::Success { .. } => (false, String::new()),
-        WorkTerminal::Failed { error, stop_reason } => {
-            let stop = stop_reason
-                .as_deref()
-                .map(|reason| format!(" (stop reason: {reason})"))
-                .unwrap_or_default();
-            (true, format!("task failed: {error}{stop}"))
-        }
-        WorkTerminal::Cancelled { reason } => (
-            true,
-            format!(
-                "task cancelled{}",
-                reason
-                    .as_deref()
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
-            ),
-        ),
-        WorkTerminal::TimedOut { reason } => (
-            true,
-            format!(
-                "task timed out{}",
-                reason
-                    .as_deref()
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
-            ),
-        ),
-        WorkTerminal::Suspended { reason } => (true, format!("task suspended: {reason}")),
-        WorkTerminal::Skipped { reason } => (true, format!("task skipped: {reason}")),
     }
 }
 

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{self, Command, Output};
 
 use kiana_sandbox::{SandboxManager, SandboxPolicy, SandboxType, SpawnOptions, StdioMode};
-use tempfile::{Builder, TempDir};
+use tempfile::TempDir;
 
 fn workspace() -> TempDir {
     tempfile::tempdir().expect("create test workspace")
@@ -79,7 +79,7 @@ async fn can_read_system_files() {
 
 #[tokio::test]
 async fn cannot_write_outside_workspace() {
-    // A user-owned file outside both shared scratch roots controls for host permissions.
+    // Use user-owned files to distinguish policy denial from host permissions.
     let home = fs::canonicalize(std::env::var_os("HOME").expect("HOME is set"))
         .expect("resolve home directory");
     assert!(!home.starts_with("/private/tmp") && !home.starts_with("/private/var/tmp"));
@@ -88,24 +88,22 @@ async fn cannot_write_outside_workspace() {
     fs::create_dir(&workspace).expect("create test workspace");
     let outside = fixture.path().join("outside");
     fs::write(&outside, "original").expect("seed writable file outside workspace");
-    let scratch = Builder::new()
-        .prefix(&format!("kiana-wp08-{}", process::id()))
-        .rand_bytes(0)
-        .tempdir_in("/private/tmp")
-        .expect("create shared scratch fixture");
+    let scratch = tempfile::tempdir_in("/private/tmp").expect("create shared scratch fixture");
     let scratch_file = scratch.path().join("x");
+    fs::write(&scratch_file, "original").expect("seed host scratch file");
     let manager = seatbelt(&workspace, false);
 
     let output = bash(
         &manager,
         "-c",
-        r#"printf scratch > "$1" && printf workspace > inside"#,
-        &[scratch_file.to_str().expect("UTF-8 scratch path")],
+        r#"printf scratch > "$TMPDIR/x" && printf workspace > inside && echo "$TMPDIR/x""#,
+        &[],
     )
     .await;
     assert_success(&output);
+    let private_file = std::str::from_utf8(&output.stdout).unwrap().trim_end();
     assert_eq!(
-        fs::read(scratch_file).expect("read scratch file"),
+        fs::read(private_file).expect("read private scratch file"),
         b"scratch"
     );
     assert_eq!(
@@ -120,6 +118,16 @@ async fn cannot_write_outside_workspace() {
     )
     .await;
     assert_eq!(fs::read(outside).expect("read outside file"), b"original");
+    let scratch_file = scratch_file.to_str().unwrap();
+    assert_denied(&manager, r#"/bin/cat "$1""#, &[scratch_file]).await;
+    assert_denied(&manager, r#"printf changed > "$1""#, &[scratch_file]).await;
+    assert_eq!(
+        fs::read(scratch_file).expect("read host scratch file"),
+        b"original"
+    );
+
+    let second = seatbelt(&workspace, false);
+    assert_denied(&second, r#"/bin/cat "$1""#, &[private_file]).await;
 }
 
 #[tokio::test]

@@ -463,7 +463,7 @@ async fn bash_background_returns_task_id_and_delivers_terminal_notification() {
             .expect("prompt");
 
         // 父 turn 已结束，但任务还在运行/刚结束；解析工具结果里的 task id。
-        let messages = serde_json::to_string(&harness.session.messages()).expect("messages");
+        let messages = common::json_text(&harness.session.messages()).expect("messages");
         let marker = "Background task started: ";
         let start = messages.find(marker).expect("background task id in tool result") + marker.len();
         let task_id: String = messages[start..]
@@ -496,7 +496,7 @@ async fn bash_background_returns_task_id_and_delivers_terminal_notification() {
         let record = record.unwrap_or_else(|| {
             panic!(
                 "background task completes after the parent turn (last={last_seen:?}, messages={})",
-                serde_json::to_string(&harness.session.messages()).expect("messages")
+                common::json_text(&harness.session.messages()).expect("messages")
             )
         });
         assert_eq!(record.status.as_str(), "completed", "{record:?}");
@@ -524,7 +524,7 @@ async fn bash_background_returns_task_id_and_delivers_terminal_notification() {
             .prompt("continue".to_string(), Default::default())
             .await
             .expect("second prompt");
-        let messages = serde_json::to_string(&harness.session.messages()).expect("messages");
+        let messages = common::json_text(&harness.session.messages()).expect("messages");
         assert!(messages.contains("kiana.background-task"), "{messages}");
         assert!(messages.contains(&task_id), "{messages}");
         // custom-role 投影只接受字符串/数组内容；object 会变成空 user turn。
@@ -885,6 +885,7 @@ async fn startup_sweep_terminalizes_durable_records_from_a_crashed_process() {
                 created_at_ms: 1,
                 updated_at_ms: 1,
                 pid: Some(std::process::id()),
+                process_start_token: None,
                 work_backed: false,
                 work_id: None,
                 run_id: None,

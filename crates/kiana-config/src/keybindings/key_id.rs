@@ -57,7 +57,7 @@
 //!   模式必须从 TS 重新生成（测试锁定长度 343 与负向前瞻片段）。
 //! - [`BASE_KEYS`] 同样不参与正则拼接：新增基础键要同时改本表并重新生成 pattern。
 //! - 本文件只回答「字符串是否是合法 KeyId」，不解析成键序列；真正的按键匹配在
-//!   `kiana_tui::keys::matches_key`。
+//!   `kiana_core::keys::matches_key`。
 
 use std::sync::LazyLock;
 

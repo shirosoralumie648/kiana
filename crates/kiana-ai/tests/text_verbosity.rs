@@ -113,7 +113,8 @@ async fn settings_verbosity_reaches_openai_responses_body() {
         let resolved = resolve_text_verbosity(&model, Some(&invalid), None);
         assert_eq!(resolved.value, None);
         let warning = resolved.warning.expect("invalid setting warning");
-        assert!(warning.contains("textVerbosity") && warning.contains(&invalid.to_string()));
+        assert!(warning.contains("textVerbosity"));
+        assert!(!warning.contains(&invalid.to_string()));
         let body = responses_body(&model, options(Some(invalid))).await;
         assert!(body.get("text").is_none());
     }
@@ -165,6 +166,35 @@ async fn verbosity_on_unsupported_model_warns_and_omits() {
             assert!(body.get("text").is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn responses_stream_reports_verbosity_as_a_message_diagnostic() {
+    let model = model("openai-responses", "openai", None);
+    let mut base = options(Some(json!("high")));
+    base.session_id = Some("verbosity-message-diagnostic".into());
+    base.fetch = Some(responses_mock());
+    let response = harness::run_to_result(
+        openai_responses::stream_simple(
+            &model,
+            &prompt(),
+            SimpleStreamOptions {
+                base,
+                ..Default::default()
+            },
+        )
+        .expect("Responses stream"),
+    )
+    .await;
+    assert_eq!(response.stop_reason, StopReason::Stop);
+    let diagnostics = response.diagnostics.expect("verbosity warning");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].kind, "text_verbosity_warning");
+    let message = diagnostics[0].details.as_ref().unwrap()["message"]
+        .as_str()
+        .expect("warning message");
+    assert!(message.contains(&model.id));
+    assert!(message.contains("Clear textVerbosity"));
 }
 
 #[tokio::test]

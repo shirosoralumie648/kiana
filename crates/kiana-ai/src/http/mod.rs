@@ -47,16 +47,10 @@
 //! - **超时与取消覆盖整条请求**：`timeout_ms` 对应 TS 的 `AbortSignal.timeout(ms)`，
 //!   `signal` 对应 `options.signal`，两者都应约束「等响应头」与「读 body」两个阶段。
 //!   默认实现已对齐；自定义实现若只在等头阶段观察，SSE 长连接会失去取消能力。
-//! - **错误文本是契约**：默认实现的 `HttpError::message` 逐字对齐 TS 的 `error.message`
-//!   （`ARCHITECTURE.md` §8 第 19 条）。`utils::retry` 按文本识别超时与 `fetch failed`
-//!   （取消走结构化的 `AbortScope` / `StopReason::Aborted`，不依赖文本）；`auth/oauth` 与
-//!   部分 provider 则按文本识别超时/取消（直接比较 `ABORTED_MESSAGE` 等常量）。
-//!   改文案会改变可观察行为。
+//! - **结构化传输诊断**：发送和读取失败时，默认实现提供错误类别、脱敏端点和排查指引。
+//!   注入的客户端仍可通过 `HttpError::new` 返回普通错误。
 //! - **body 只能消费一次**：[`crate::http::ByteStream`] 是单向流，丢弃即放弃剩余 body；
 //!   重试要重新构造请求（`HttpRequest` 的 `Clone` 就是给重试循环用的），不能重读旧流。
-//! - **没有结构化错误种类**：`HttpError` 只有 `message` 与 `status`，取消/超时靠约定文案
-//!   识别（`auth/oauth/mod.rs` 的 `http_error` 即如此）；若将来新增错误类别，必须保留这些
-//!   文本，否则现有判定链路会失效。
 
 use std::sync::Arc;
 
@@ -64,7 +58,14 @@ use serde_json::Value;
 
 use crate::types::ProviderResponse;
 
+mod default_client;
+mod diagnostics;
 pub mod reqwest_client;
+mod reqwest_error;
+mod token_cache;
+
+pub use diagnostics::{HttpError, TransportErrorKind};
+pub use token_cache::ExpiringTokenCache;
 
 /// 盒装 future。
 ///
@@ -111,50 +112,13 @@ pub struct HttpRequest {
 /// 流式响应体：按到达顺序产出字节块。
 ///
 /// `Ok` 块是任意大小的字节片段，不保证对齐 SSE 行或 JSON 边界，解析方需自行缓冲。
-/// `Err` 表示读取失败：传输/解压错误，或 body 阶段的取消/超时（默认实现分别以
-/// `reqwest_client::ABORTED_MESSAGE` / `TIMEOUT_MESSAGE` 产出，见该文件的
-/// `ResponseByteStream`）。默认实现报错一次后即结束（后续 poll 返回 `None`），调用方
+/// `Err` 表示读取失败：传输/解压错误，或 body 阶段的取消/超时。
+/// 默认实现报错一次后即结束（后续 poll 返回 `None`），调用方
 /// 应在第一次 `Err` 时停止读取；错误里的 [`HttpError::status`] 是已到达的响应状态码。
 ///
 /// 流只能消费一次，丢弃它等于放弃剩余 body。
 pub type ByteStream =
     std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, HttpError>> + Send>>;
-
-/// HTTP 失败。
-///
-/// `Display` == TS `error.message`。`status` 只在响应头已到、但后续读取失败时出现。
-///
-/// 没有结构化的错误种类：取消、超时、连接失败只能靠 `message` 的约定文本区分。
-/// `utils::retry` 只按文本识别超时与 `fetch failed`（取消走 `AbortScope` /
-/// `StopReason::Aborted` 的结构化判定），`auth/oauth` 与部分 provider 则按文本比较常量
-/// （如 `ABORTED_MESSAGE`、`TIMEOUT_MESSAGE`）；改文案等同于改行为。
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("{message}")]
-pub struct HttpError {
-    /// 错误文本；默认实现与 Node `fetch` 的 `error.message` 保持一致，是稳定契约。
-    pub message: String,
-    /// body 阶段失败时的 HTTP 状态码（响应头已到）；连接/URL/取消/超时等头部到达前的
-    /// 失败为 `None`。
-    pub status: Option<u16>,
-}
-
-impl HttpError {
-    /// 构造没有状态码的错误（头部到达前的失败：连接、URL/header 解析、取消、超时）。
-    pub fn new(message: impl Into<String>) -> Self {
-        HttpError {
-            message: message.into(),
-            status: None,
-        }
-    }
-
-    /// 构造带状态码的错误（响应头已到，随后读取 body 失败）。
-    pub fn with_status(message: impl Into<String>, status: u16) -> Self {
-        HttpError {
-            message: message.into(),
-            status: Some(status),
-        }
-    }
-}
 
 /// `fetch` 的实现点。
 ///

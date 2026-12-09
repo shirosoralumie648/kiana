@@ -375,6 +375,7 @@ fn running_record(task_id: &str, output_path: PathBuf, attempts: u32) -> Backgro
         updated_at_ms: 1,
         // 未知 pid 无法证明记录仍被占用：sweep 按“进程丢失”处理。
         pid: None,
+        process_start_token: None,
         work_backed: false,
         work_id: None,
         run_id: None,
@@ -485,7 +486,10 @@ async fn sweep_skips_tasks_owned_by_a_live_process() {
         .expect("spawn live process");
     let mut record = running_record("task_live", output_path, 1);
     record.pid = Some(child.id());
-    journal.save(record).await.expect("save");
+    journal
+        .save(record.clone())
+        .await
+        .expect("save legacy record");
 
     let manager = manager(
         &temp.path().join("outputs"),
@@ -506,6 +510,21 @@ async fn sweep_skips_tasks_owned_by_a_live_process() {
             .is_terminal(),
         "another live process still owns the task"
     );
+
+    if let Some(token) = kiana_core::process::process_start_time(child.id()) {
+        record.process_start_token = Some(token.to_string());
+        journal
+            .save(record.clone())
+            .await
+            .expect("save known token");
+        assert_eq!(manager.sweep().await.expect("sweep").skipped_live.len(), 1);
+
+        record.process_start_token = Some(format!("{token}0"));
+        journal.save(record).await.expect("save stale token");
+        let report = manager.sweep().await.expect("sweep reused PID");
+        assert!(report.skipped_live.is_empty());
+        assert_eq!(report.terminalized, vec!["task_live".to_string()]);
+    }
 
     let _ = child.kill();
     let _ = child.wait();

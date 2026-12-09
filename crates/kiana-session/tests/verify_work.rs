@@ -52,6 +52,7 @@ fn evidence(seq: u64, arguments: JsonValue, output: JsonValue) -> WorkEvidence {
         arguments: Some(arguments),
         output: Some(output),
         status: "succeeded".to_string(),
+        host_builtin: Some(true),
     }
 }
 

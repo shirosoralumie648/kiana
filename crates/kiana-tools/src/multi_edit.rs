@@ -20,7 +20,7 @@
 //!    再匹配（保留原文偏移映射，替换仍落在原文字节上）；
 //! 3. [`EditStrategy::Fuzzy`]：仅当前两者都失败，按行窗口做归一化（NFKC、行尾空白、
 //!    智能引号/破折号/特殊空格）+ 加权编辑距离匹配；要求 `oldText` 至少 10 个字符，
-//!    归一化后得分 ≤ 0.1，且只接受**唯一**的非重叠候选。
+//!    首尾行的非空白内容必须分别对齐；归一化后得分 ≤ 0.1，且候选必须唯一。
 //!
 //! 永远不会「整基底无声切换」：每个 edit 的匹配基底与策略都记录在
 //! [`AppliedEdit`] 中并进入工具 details 的 `strategy`/`editStrategies`/
@@ -44,6 +44,9 @@
 //!
 //! 以上错误都不会让本模块返回 `new_content`，因此「任一失败该文件零落盘」是类型层面的
 //! 保证：只有 [`FileEditOutcome::Applied`] 里才有可写内容。
+
+#[path = "multi_edit/fuzzy.rs"]
+mod fuzzy;
 
 use serde::{Deserialize, Serialize};
 
@@ -645,7 +648,7 @@ pub fn plan_file_edits(path: &str, content: &str, edits: &[ReplaceEdit]) -> File
             return FileEditOutcome::Rejected(FileEditRejection { error, statuses });
         }
         if matched.strategy == EditStrategy::Fuzzy {
-            new_text = align_fuzzy_replacement(&base, matched, &new_text);
+            new_text = fuzzy::align(&base[matched.start..matched.end], edit, &new_text);
         }
         replacements.push(Replacement {
             edit_index: index,
@@ -765,7 +768,7 @@ fn find_matches(content: &str, old_text: &str) -> MatchSearch {
         );
     }
 
-    let fuzzy = fuzzy_matches(content, old_text);
+    let fuzzy = fuzzy::matches(content, old_text);
     if !fuzzy.is_empty() {
         return MatchSearch::Found(fuzzy);
     }
@@ -863,102 +866,6 @@ fn quote_normalized_matches(content: &str, needle: &str) -> Vec<(usize, usize)> 
         .collect()
 }
 
-/// 模糊匹配的阈值（gemini-cli 的 `FUZZY_MATCH_THRESHOLD`）。
-const FUZZY_MATCH_THRESHOLD: f64 = 0.1;
-/// 空白差异的惩罚系数（gemini-cli 的 `WHITESPACE_PENALTY_FACTOR`）。
-const FUZZY_WHITESPACE_PENALTY: f64 = 0.1;
-/// 太短的 oldText 不做模糊匹配，避免误命中。
-const FUZZY_MIN_CHARS: usize = 10;
-/// 模糊搜索的复杂度上限（行数 × 文本长度²）。
-const FUZZY_WORK_LIMIT: usize = 400_000_000;
-
-fn fuzzy_matches(content: &str, old_text: &str) -> Vec<CandidateMatch> {
-    if old_text.chars().count() < FUZZY_MIN_CHARS {
-        return Vec::new();
-    }
-    let lines = content_lines(content);
-    let mut search_lines: Vec<String> = old_text.split('\n').map(ToString::to_string).collect();
-    if old_text.ends_with('\n') {
-        search_lines.pop();
-    }
-    let window_size = search_lines.len();
-    if window_size == 0 || window_size > lines.len() {
-        return Vec::new();
-    }
-    let normalized_search: Vec<String> = search_lines
-        .iter()
-        .map(|line| normalize_for_fuzzy_match(line))
-        .collect();
-    let search_block = normalized_search.join("\n");
-    if search_block.is_empty() {
-        return Vec::new();
-    }
-    let search_char_len = search_block.chars().count();
-    if lines.len() * search_char_len.saturating_mul(search_char_len) > FUZZY_WORK_LIMIT {
-        return Vec::new();
-    }
-    let normalized_lines: Vec<String> = lines
-        .iter()
-        .map(|line| normalize_for_fuzzy_match(&line.text))
-        .collect();
-
-    let mut candidates: Vec<(usize, f64)> = Vec::new();
-    for start in 0..=lines.len().saturating_sub(window_size) {
-        let window_block = normalized_lines[start..start + window_size].join("\n");
-        let raw_distance = levenshtein_chars(&window_block, &search_block);
-        let length_difference = window_block.chars().count().abs_diff(search_char_len);
-        if search_char_len > 0
-            && length_difference as f64 / search_char_len as f64
-                > FUZZY_MATCH_THRESHOLD / FUZZY_WHITESPACE_PENALTY
-        {
-            continue;
-        }
-        let stripped_window: String = window_block
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        let stripped_search: String = search_block
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        let normalized_distance = levenshtein_chars(&stripped_window, &stripped_search);
-        let weighted_distance = normalized_distance as f64
-            + (raw_distance - normalized_distance) as f64 * FUZZY_WHITESPACE_PENALTY;
-        let score = weighted_distance / search_char_len as f64;
-        if score <= FUZZY_MATCH_THRESHOLD {
-            candidates.push((start, score));
-        }
-    }
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    // 选取得分最高的非重叠窗口（重叠定义：起始行相距 < window_size）。
-    candidates.sort_by(|left, right| {
-        left.1
-            .total_cmp(&right.1)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    let mut selected: Vec<usize> = Vec::new();
-    for (start, _) in candidates {
-        if selected
-            .iter()
-            .all(|existing| existing.abs_diff(start) >= window_size)
-        {
-            selected.push(start);
-        }
-    }
-    selected.sort_unstable();
-    selected
-        .into_iter()
-        .map(|start| CandidateMatch {
-            strategy: EditStrategy::Fuzzy,
-            start: lines[start].start,
-            end: lines[start + window_size - 1].end,
-            line_range: LineRange::new(start as u64 + 1, (start + window_size) as u64),
-        })
-        .collect()
-}
-
 struct ContentLine {
     text: String,
     start: usize,
@@ -1014,41 +921,6 @@ fn already_applied_range(content: &str, new_text: &str) -> Option<LineRange> {
     quote_normalized_matches(content, new_text)
         .first()
         .map(|(start, end)| line_range_of_span(content, *start, *end))
-}
-
-/// fuzzy 命中后把新文本对齐到原文缩进，并保留匹配区域末尾的换行。
-fn align_fuzzy_replacement(base: &str, matched: &CandidateMatch, new_text: &str) -> String {
-    let first_line_start = base[..matched.start]
-        .rfind('\n')
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    let indent: String = base[first_line_start..]
-        .chars()
-        .take_while(|character| *character == ' ' || *character == '\t')
-        .collect();
-    let mut text = if indent.is_empty() {
-        new_text.to_string()
-    } else {
-        new_text
-            .split('\n')
-            .map(|line| {
-                if line.is_empty() || line.starts_with(&indent) {
-                    line.to_string()
-                } else {
-                    format!("{indent}{line}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    if matched.end > matched.start
-        && base[..matched.end].ends_with('\n')
-        && !text.is_empty()
-        && !text.ends_with('\n')
-    {
-        text.push('\n');
-    }
-    text
 }
 
 /// 构造单个 edit 的 unified hunk（4 行上下文）。

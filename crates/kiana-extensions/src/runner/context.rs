@@ -114,6 +114,9 @@ use kiana_ai::utils::abort::AbortScope;
 use kiana_config::models::composer::ProviderConfigInput;
 use kiana_config::models::registry::ModelRegistry;
 use kiana_config::models::resolver::ScopedModel;
+use kiana_ext_api::ExtensionCapability::{
+    EnvRead, ProviderIntercept, ProviderRegister, SessionMutate,
+};
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::system_prompt::BuildSystemPromptOptions;
 use kiana_ext_api::types::{
@@ -130,6 +133,7 @@ use rquickjs::{Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Valu
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{EngineResult, HostCall, HostValue, JsEngine};
+use crate::loader::{check_context_host_call, require_for_context, require_provider_config};
 
 // ===========================================================================
 // 上下文种类
@@ -1821,10 +1825,7 @@ fn tool_result_json(result: &kiana_agent_core::AgentToolResult<JsonValue>) -> Js
 
 /// `serde_json::Value` → JS（走 `JSON.parse`：键序、`__proto__`、数字语义都按 JS）。
 fn json_value<'js>(ctx: &Ctx<'js>, value: &JsonValue) -> EngineResult<Value<'js>> {
-    let text = serde_json::to_string(value).map_err(|error| {
-        Exception::throw_message(ctx, &format!("failed to serialize context value: {error}"))
-    })?;
-    ctx.json_parse(text)
+    ctx.json_parse(kiana_json::js_object::stringify(value))
 }
 
 /// `kiana-ai` 的 `JsonObject`（`IndexMap`）→ `serde_json::Value::Object`（保持插入序）。
@@ -2081,6 +2082,7 @@ impl JsExtensionContext {
     /// `ctx.abort()`。
     #[qjs(rename = "abort")]
     fn abort(&self, ctx: Ctx<'_>) -> EngineResult<()> {
+        require_for_context(&ctx, SessionMutate)?;
         require_active(&ctx, &self.inner.host)?;
         self.inner.host.abort();
         Ok(())
@@ -2096,6 +2098,7 @@ impl JsExtensionContext {
     /// `ctx.shutdown()`。
     #[qjs(rename = "shutdown")]
     fn shutdown(&self, ctx: Ctx<'_>) -> EngineResult<()> {
+        require_for_context(&ctx, SessionMutate)?;
         require_active(&ctx, &self.inner.host)?;
         self.inner.host.shutdown();
         Ok(())
@@ -2120,6 +2123,7 @@ impl JsExtensionContext {
     /// 压缩完成后由回调桥触发（`examples/extensions/trigger-compact.ts` 依赖两者）。
     #[qjs(rename = "compact")]
     fn compact<'js>(&self, ctx: Ctx<'js>, options: Opt<Value<'js>>) -> EngineResult<()> {
+        require_for_context(&ctx, SessionMutate)?;
         require_active(&ctx, &self.inner.host)?;
         let mut payload = JsonObject::new();
         let mut custom_instructions: Option<String> = None;
@@ -2178,12 +2182,7 @@ impl JsExtensionContext {
         Ok(())
     }
 
-    /// `ctx.getSystemPrompt()`。
-    ///
-    /// TS 在 `before_agent_start` 期间把该槽替换成 `() => buildSystemPrompt(currentOptions)`：
-    /// 每次读取都按**当前**（可能已被 handler 原地修改的）选项重新渲染。dispatch.js 在派发
-    /// 期间安装 `__kiana_before_agent_start_render`（闭包持有活的选项对象）；存在时优先调用它，
-    /// 否则退回 runner 的覆盖槽（同步入口时写入的渲染值）。
+    /// Return the current prompt, including the live override during dispatch.
     #[qjs(rename = "getSystemPrompt")]
     fn get_system_prompt(&self, ctx: Ctx<'_>) -> EngineResult<String> {
         require_active(&ctx, &self.inner.host)?;
@@ -2301,14 +2300,7 @@ impl JsExtensionContext {
         Ok(array.into_value())
     }
 
-    /// `ctx.executeTool(name, args, options?)` → `Promise<AgentToolCallOutcome>`。
-    ///
-    /// `options` 是活 JS 值：`signal` 转成宿主句柄、`onUpdate` 登记成回调 id（函数不能进
-    /// JSON payload）。TS 把调用方 options 原样转交（`{...options, signal: options.signal ??
-    /// signal}`），这里两者都保留。
-    ///
-    /// 种类错误（非 tool ctx）同步抛 `TypeError`；stale 时返回 rejected Promise（TS 的
-    /// `async` 方法语义）。
+    /// Execute an authorized nested tool with the caller's signal and update callback.
     #[qjs(rename = "executeTool")]
     fn execute_tool<'js>(
         &self,
@@ -2625,18 +2617,10 @@ fn field_u64(args: &JsonValue, name: &str) -> u64 {
     args.get(name).and_then(JsonValue::as_u64).unwrap_or(0)
 }
 
-// `__kiana.promise("kiana_ctx", payload)` 的分派点（JS 线程；payload 在 spawn_local 之前
-// 解析成 Rust 类型，见 `engine::HostKindHandler`）。payload 里出现任一非零回调 id 时先启动
-// 回调桥；没有回调的调用不建泵任务。
-//
-// 路由：
-// - `executeTool` / `tool.execute`：工具路径，各自的上下文失效/查找失败错误文案不同；
-// - `modelRegistry.*`：只认模型注册表句柄（`ctx.modelRegistry` 是读时构造的临时对象）；
-// - `modelRegistry.streamNext` / `streamResult` / `streamClose`：只认流 id，payload 的
-//   `handle` 由 JS 侧固定为 0（`__kiana_ctx.invoke(0, …)`）；
-// - 其余：`spawn_context_op` 的通用上下文操作。
+// Gate the Promise bridge before resolving handles or registering callbacks.
 fn handle_context_call<'js>(call: HostCall<'js>) -> EngineResult<()> {
     let request: ContextRequest = call.payload_json()?;
+    check_context_host_call(call.ctx(), &request.op)?;
     let sender = call.completion_sender();
     let id = call.id();
     let bridge = if has_callback_values(&request.args) {
@@ -4546,6 +4530,7 @@ impl JsModelRegistry {
     /// `getProvider(provider)` → JS `Provider`（未知 provider 为 `undefined`）。
     #[qjs(rename = "getProvider")]
     fn get_provider<'js>(&self, ctx: Ctx<'js>, provider: String) -> EngineResult<Value<'js>> {
+        require_for_context(&ctx, ProviderIntercept)?;
         match self.registry.get_provider(&provider) {
             Some(provider) => provider_to_js(&ctx, provider),
             None => Ok(undefined(&ctx)),
@@ -4820,6 +4805,7 @@ impl JsModelRegistry {
         provider_or_name: Value<'js>,
         config: Opt<Value<'js>>,
     ) -> EngineResult<Value<'js>> {
+        require_for_context(&ctx, ProviderRegister)?;
         match provider_or_name.as_string() {
             Some(name) => {
                 let name = name.to_string()?;
@@ -4838,6 +4824,7 @@ impl JsModelRegistry {
                 if let Some(message) = models_error {
                     return Err(Exception::throw_message(&ctx, &message));
                 }
+                require_provider_config(&ctx, &config)?;
                 let input = crate::runner::provider_config_input(&config);
                 self.registry
                     .register_provider(&name, Some(input))
@@ -4855,8 +4842,10 @@ impl JsModelRegistry {
 
     /// `unregisterProvider(providerName)`。
     #[qjs(rename = "unregisterProvider")]
-    fn unregister_provider(&self, provider_name: String) {
+    fn unregister_provider(&self, ctx: Ctx<'_>, provider_name: String) -> EngineResult<()> {
+        require_for_context(&ctx, ProviderRegister)?;
         self.registry.unregister_provider(&provider_name);
+        Ok(())
     }
 
     /// `registerVirtualModel(definition)`。
@@ -4869,6 +4858,7 @@ impl JsModelRegistry {
         ctx: Ctx<'js>,
         model: Value<'js>,
     ) -> EngineResult<Value<'js>> {
+        require_for_context(&ctx, ProviderRegister)?;
         let model = crate::loader::virtual_model_from_js(&ctx, model)?;
         let context = Arc::clone(&self.context);
         let route = Arc::clone(&model.route);
@@ -4892,10 +4882,16 @@ impl JsModelRegistry {
         Ok(undefined(&ctx))
     }
 
-    /// `unregisterVirtualModel(providerName, id)`。
     #[qjs(rename = "unregisterVirtualModel")]
-    fn unregister_virtual_model(&self, provider_name: String, id: String) {
+    fn unregister_virtual_model(
+        &self,
+        ctx: Ctx<'_>,
+        provider_name: String,
+        id: String,
+    ) -> EngineResult<()> {
+        require_for_context(&ctx, ProviderRegister)?;
         self.registry.unregister_virtual_model(&provider_name, &id);
+        Ok(())
     }
 
     /// `getRegisteredProviderConfig(providerName)`。
@@ -4909,19 +4905,20 @@ impl JsModelRegistry {
         ctx: Ctx<'js>,
         provider_name: String,
     ) -> EngineResult<Value<'js>> {
+        require_for_context(&ctx, EnvRead)?;
         match self.registry.get_registered_provider_config(&provider_name) {
             Some(config) => provider_config_input_to_js(&ctx, &config),
             None => Ok(undefined(&ctx)),
         }
     }
 
-    /// `getRegisteredNativeProvider(providerName)` → JS `Provider | undefined`。
     #[qjs(rename = "getRegisteredNativeProvider")]
     fn get_registered_native_provider<'js>(
         &self,
         ctx: Ctx<'js>,
         provider_name: String,
     ) -> EngineResult<Value<'js>> {
+        require_for_context(&ctx, EnvRead)?;
         match self.registry.get_registered_native_provider(&provider_name) {
             Some(provider) => provider_to_js(&ctx, provider),
             None => Ok(undefined(&ctx)),

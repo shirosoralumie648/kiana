@@ -1,93 +1,17 @@
-//! 可选 `WebAssembly` 宿主绑定（`feature = "webassembly"`，wasmtime 后端）。
+//! QuickJS 的 `WebAssembly` 绑定。通过 `webassembly` 特性安装在 Node 兼容层。
 //!
-//! 设计文档 §7.4 第 3 条 / §11.3：默认不提供 `WebAssembly`；启用该特性时用 wasmtime
-//! 绑定 `WebAssembly.Module` / `WebAssembly.Instance` / `WebAssembly.instantiate`
-//! （doom-overlay 示例的引擎）。TS 的 Node 运行时由 V8 提供同一组 API。
+//! Wasmtime 负责编译、链接、实例化、值转换和执行。JS 助手通过真正的 class 提供
+//! `Module`、`Instance` 等接口，并包装导出的函数、内存、表和全局变量。
+//! `compile` / `instantiate` 在成功时以 Promise 包装结果，参数和 Wasmtime 错误则同步抛出。
 //!
-//! # 覆盖范围
+//! 每个实例有独立的 store。导出值共享 `Rc<InstanceData>`，只能在创建实例的
+//! 线程使用。Wasmtime 调用导入的 JS 函数时复用当前 JS 事务；回调重入同一 store
+//! 会得到 `RuntimeError`。函数导入随实例释放自动注销。
 //!
-//! - `new WebAssembly.Module(bytes)`、`WebAssembly.compile`、`WebAssembly.validate`、
-//!   `WebAssembly.Module.exports/imports`；
-//! - `new WebAssembly.Instance(module, imports)`、`WebAssembly.instantiate(moduleOrBytes, imports)`；
-//! - 导出/导入函数（i32/i64/f32/f64），导出内存（`buffer` / `grow`）与全局变量；
-//! - 导入的 memory/table/global 按模块声明类型分配（JS 传入的对象不共享，
-//!   见下文“已知限制”）。
-//!
-//! # 已知限制（Emscripten 语料）
-//!
-//! - **内存不共享**：`Memory.buffer` 每次读取返回当前 wasm 内存的**拷贝**（QuickJS 的
-//!   `ArrayBuffer` 不能指向 wasmtime 的可增长线性内存）。Emscripten 的 `HEAPU8` 因此
-//!   不会写回 wasm；doom-overlay 的 `_doomgeneric_Tick` 仍会读到零页。设计文档已注明
-//!   `doom-overlay` 即使有本特性“大概率仍失败”。模块**编译/实例化**本身是真实的。
-//! - 导入的 `WebAssembly.Memory` 不跨 store 共享：按模块声明类型在实例 store 内新分配。
-//! - 多返回值函数把结果数组转成 JS 数组；引用类型（externref/anyref/GC）不支持。
-//!
-//! 这些限制只影响可选的 doom 示例；`WebAssembly` 的 API 形状与错误文案对齐 Node。
-//!
-//! 未提供：`WebAssembly.Module.customSections`、`WebAssembly.Global` / `WebAssembly.Table`
-//! 的构造器，以及 `WebAssembly.CompileError` / `LinkError` / `RuntimeError` 三个全局错误
-//! 构造器（错误对象由 `__kiana_wasm.error` 现场创建）；`new WebAssembly.Memory(...)`
-//! 恒抛 `LinkError`。
-//!
-//! # 在系统中的位置
-//!
-//! 本模块由 `loader/mod.rs` 以 `#[cfg(feature = "webassembly")] pub mod wasm;` 挂载，
-//! 唯一调用方是 `loader::js_host::install`（在该函数末尾、Node 全局安装完成之后）。
-//! 装配器 `Generation::with_config` 的第 4 步调用 `js_host::install`，因此未启用
-//! `webassembly` 的构建里连这个模块都不存在，扩展看到的 `WebAssembly` 是未定义全局。
-//!
-//! # 两层实现：Rust 闭包 + 内嵌 JS
-//!
-//! wasmtime 的 `Store` / `Func` / `Memory` / `Global` 是宿主对象，不能直接变成 JS 值，
-//! 因此本文件分成两层：
-//!
-//! 1. Rust 侧负责编译（`Module::new`）、实例化（`Instance::new`）、值转换（`Val` 与
-//!    JS Number/BigInt 互转）与 store 借用；
-//! 2. `HELPERS_JS` 求值出全局 `__kiana_wasm`，提供真正的 JS `class`（`Instance`、
-//!    `Memory`）与桥接工厂（`memory` / `global` / `table` / `makeInstance`）。
-//!    Rust 闭包不是 JS constructor，`new WebAssembly.Instance(...)` 只能由 JS class
-//!    承接，构造器再回调 `__kiana_wasm.instance` 里的 Rust 实现。
-//!
-//! # 一次调用的执行顺序
-//!
-//! - **安装**：`install` → `install_in_ctx`：幂等检查 → 求值 `HELPERS_JS` → 建
-//!   `WebAssembly` 对象 → 定义 `Module` 类与静态 `exports` / `imports` →
-//!   挂 `validate` / `compile` / `instantiate` → 挂 JS class `Instance` / `Memory`。
-//! - **编译**：`new WebAssembly.Module(bytes)` 或 `compile(bytes)`：JS 侧把 BufferSource
-//!   转成字节数组 → `Module::new(ENGINE, bytes)` → 包成 `JsWasmModule`。
-//! - **实例化**：`instantiate`：新建 `Store` → 按 `module.imports()` 顺序解析导入
-//!   （函数登记为 `JsCallback`；memory/table/global 按声明类型新分配）→ `Instance::new`
-//!   → 遍历 `module.exports()` 为每个导出生成 JS 函数/对象。
-//! - **JS 调导出**：导出的 JS 函数借出 store 并同步调用 wasm。
-//! - **wasm 调导入**：wasmtime 宿主闭包经线程本地 `current_engine` 重新进入 JS，
-//!   调用实例化时登记的 JS 函数。
-//!
-//! # 线程与重入约束
-//!
-//! - 引擎是进程级 `static`；实例状态挂在 `Rc<InstanceData>` 上（`Store` 在 `RefCell`
-//!   里），由导出的函数/内存/全局对象的 JS 闭包共享。因此实例只能在其创建线程上使用，
-//!   与 `JsEngine` 的单线程模型一致。
-//! - **重入**：导出的 JS 函数在整次 wasm 调用期间持有 store 的可变借用。若被调用的
-//!   wasm 同步回调导入的 JS，且该 JS 再调用同一实例的导出或读 `memory.buffer`，
-//!   `try_borrow(_mut)` 会失败并抛 `RuntimeError`（文案见各包装函数），而不是 panic。
-//! - 每个实例有自己的 `Store`：导入的 memory/table/global 不会与 JS 传入的对象或其它
-//!   实例共享状态。
-//!
-//! # 错误传播
-//!
-//! 错误由 `throw_wasm_error` 造成带 `name` 的 JS `Error`：`CompileError`（编译失败）、
-//! `LinkError`（导入缺失、类型不符、签名不支持）、`RuntimeError`（wasm 执行失败、
-//! 借用冲突、不支持的返回值类型）；参数类型错误另有 `TypeError`。`compile` /
-//! `instantiate` 的失败是**同步抛出**的，不会变成 rejected promise——返回的 Promise
-//! 只在成功路径上由 `Promise.resolve` 包装。
-//!
-//! # 阅读顺序
-//!
-//! 1. `HELPERS_JS`：JS 侧接口的形状；
-//! 2. `install` / `install_in_ctx`：全局怎么装出来；
-//! 3. `instantiate`：导入解析与导出包装；
-//! 4. `export_func` / `export_memory` / `export_global` 与 `call_js_import`：两个方向的
-//!    调用、store 借用与错误转换。
+//! 函数支持 i32/i64/f32/f64 和多返回值。导入的 memory/table/global 按声明新建，
+//! 无法与 JS 提供的对象共享。导出的 `Memory.buffer` 是拷贝，Emscripten 对
+//! `HEAPU8` 的写入不会写回 Wasm。独立的 `Memory` 构造、`customSections`、
+//! `Global` / `Table` 构造器及引用类型尚未支持。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -103,12 +27,41 @@ use wasmtime::{
 
 use crate::engine::{EngineResult, JsEngine, JsErrorKind, take_exception};
 
+const WASM_CALL_FUEL: u64 = 50_000_000;
+const WASM_EPOCH_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+const WASM_EPOCH_DEADLINE_TICKS: u64 = 100;
+
 /// wasmtime 引擎（进程级；编译出的 `Module` 绑定到它）。
 ///
-/// `LazyLock` 在第一次需要引擎时创建（编译、校验或建 `Store`）；之后所有 `Module` 与
-/// 每个实例的 `Store` 都绑定到这一份引擎。`Engine::default()` 表示没有自定义 `Config`，
-/// wasmtime 的默认设置原样生效。
-static ENGINE: LazyLock<Engine> = LazyLock::new(Engine::default);
+/// 禁用非必需的扩展提案（multi-memory、threads、memory64、gc）并开启 fuel 与
+/// epoch 中断，避免恶意模块通过新特性或长循环耗尽宿主线程。
+static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+    let mut config = wasmtime::Config::new();
+    config
+        .consume_fuel(true)
+        .epoch_interruption(true)
+        .wasm_multi_memory(false)
+        .wasm_threads(false)
+        .wasm_memory64(false)
+        .wasm_gc(false);
+    let engine = Engine::new(&config).expect("configured WebAssembly engine");
+    let clock = engine.clone();
+    let _ = std::thread::Builder::new()
+        .name("kiana-js-wasm-epoch".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(WASM_EPOCH_TICK);
+                clock.increment_epoch();
+            }
+        });
+    engine
+});
+
+fn reset_store_budget(store: &mut Store<wasmtime::StoreLimits>) -> wasmtime::Result<()> {
+    store.set_fuel(WASM_CALL_FUEL)?;
+    store.set_epoch_deadline(WASM_EPOCH_DEADLINE_TICKS);
+    Ok(())
+}
 
 /// JS 侧辅助函数（全局 `__kiana_wasm`）。
 ///
@@ -352,7 +305,7 @@ fn module_from_value<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> EngineResult<Rc
 ///
 /// 只能在同一线程使用：`Rc` + `RefCell` + JS 值都不是 `Send`。
 struct InstanceData {
-    store: RefCell<Store<()>>,
+    store: RefCell<Store<wasmtime::StoreLimits>>,
     instance: Instance,
 }
 
@@ -472,28 +425,37 @@ fn import_sig(ty: &FuncType) -> Option<ImportSig> {
     })
 }
 
-/// wasm → JS 的调用：在已激活的 JS 事务里执行保存的函数。
-///
-/// 步骤：
-///
-/// 1. 取线程本地的当前引擎；没有引擎则返回错误字符串（最终变成 wasmtime 错误）；
-/// 2. 进入 `with_js`，用 `JsCallback::with_function` 从引擎持久槽恢复 JS 函数；
-/// 3. 实参逐个 `val_to_js` 推进 `Args` 后调用；异常用 `take_exception` 取文案
-///    （同时清空异常槽，后续 JS 调用不会误读旧异常）；
-/// 4. 结果：多个要求 JS 返回数组并按下标转换，单个直接转换，零个忽略返回值。
-///
-/// 所有失败都压成 `String`（wasmtime 宿主函数只能返回 `wasmtime::Error`），因此原始
-/// JS 错误对象不会穿过边界；外层 `export_func` 再把它包成 `RuntimeError: ...`。
+/// Wasmtime owns the callback registration for the lifetime of the imported function.
+struct ImportedJsCallback(super::JsCallback);
+
+impl ImportedJsCallback {
+    fn call(
+        &self,
+        params: &[Val],
+        result_types: &[NumType],
+        results: &mut [Val],
+    ) -> wasmtime::Result<()> {
+        call_js_import(&self.0, params, result_types, results).map_err(wasmtime::Error::msg)
+    }
+}
+
+impl Drop for ImportedJsCallback {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// 在已激活的 JS 事务里恢复导入函数，将数值往返转换并向 Wasmtime 报告错误。
 fn call_js_import(
     callback: &super::JsCallback,
     params: &[Val],
     result_types: &[NumType],
     results: &mut [Val],
 ) -> Result<(), String> {
-    let engine = super::current_engine().ok_or_else(|| "no JS engine is active".to_string())?;
-    engine.with_js(|ctx| -> Result<(), String> {
-        callback
-            .with_function(&ctx, |ctx, function| -> Result<(), String> {
+    let engine = super::engine_for_context(callback.owner)
+        .ok_or_else(|| "no matching JS engine".to_string())?;
+    crate::ui::adapter::with_engine_js(&engine, |ctx| {
+        callback.with_function(&ctx, |ctx, function| -> Result<(), String> {
                 let mut args = rquickjs::function::Args::new_unsized(ctx.clone());
                 for value in params {
                     let value = val_to_js(ctx, value).map_err(|error| error.to_string())?;
@@ -568,10 +530,12 @@ fn export_func<'js>(
                 let mut store = data.store.try_borrow_mut().map_err(|_| {
                     throw_wasm_error(&ctx, "RuntimeError", "recursive WebAssembly call")
                 })?;
-                func.call(&mut *store, &values, &mut outputs)
-                    .map_err(|error| {
-                        throw_wasm_error(&ctx, "RuntimeError", format!("{error:#}"))
-                    })?;
+                reset_store_budget(&mut store)
+                    .map_err(|e| throw_wasm_error(&ctx, "RuntimeError", e.to_string()))?;
+                crate::ui::adapter::with_active_ctx(ctx.clone(), || {
+                    func.call(&mut *store, &values, &mut outputs)
+                })
+                .map_err(|error| throw_wasm_error(&ctx, "RuntimeError", format!("{error:#}")))?;
             }
             match outputs.len() {
                 0 => Ok(Value::new_undefined(ctx.clone())),
@@ -711,19 +675,19 @@ fn export_global<'js>(
 /// 3. `Instance::new` 完成链接与实例化，失败统一转成 `LinkError`；
 /// 4. 遍历 `module.exports()`，把每个导出包装成 JS 值写进 `exports`；不认识的导出跳过。
 ///
-/// 返回值里的 `Rc<InstanceData>` 由调用方决定挂到哪里：`install_in_ctx` 的两个入口都只
-/// 保留导出的 JS 值，实例的存活因此由这些值（函数/内存/全局对象里的闭包）的引用计数
-/// 决定——模块没有任何此类导出时，store 在返回后即被释放。
-///
-/// 函数导入的另一侧不会随实例释放：`JsCallback::new` 把 JS 函数写进**引擎**的持久槽，
-/// 本文件没有注销路径，这条登记要等引擎 `Drop` 才清除。反复实例化带函数导入的模块会
-/// 累积持久槽条目。
+/// 导出对象持有 `Rc<InstanceData>`。实例释放或链接失败时自动注销导入函数。
 fn instantiate<'js>(
     ctx: &Ctx<'js>,
     module: &Module,
     imports: Option<&Object<'js>>,
 ) -> EngineResult<(Rc<InstanceData>, Object<'js>)> {
-    let mut store = Store::new(&ENGINE, ());
+    let limits = wasmtime::StoreLimitsBuilder::new()
+        .memory_size(64 << 20)
+        .build();
+    let mut store = Store::new(&ENGINE, limits);
+    store.limiter(|limits| limits);
+    reset_store_budget(&mut store)
+        .map_err(|e| throw_wasm_error(ctx, "RuntimeError", e.to_string()))?;
     let mut externs = Vec::new();
     // 按模块声明的导入顺序解析；错误文案里的 `#index` 就是这里的序号。
     for (index, import) in module.imports().enumerate() {
@@ -763,15 +727,12 @@ fn instantiate<'js>(
                         ),
                     ));
                 };
-                let callback = super::JsCallback::new(ctx, function);
+                let callback = ImportedJsCallback(super::JsCallback::new(ctx, function));
                 let result_types = sig.results.clone();
                 let func = Func::new(
                     &mut store,
                     sig.signature,
-                    move |_caller, params, results| {
-                        call_js_import(&callback, params, &result_types, results)
-                            .map_err(wasmtime::Error::msg)
-                    },
+                    move |_caller, params, results| callback.call(params, &result_types, results),
                 );
                 Extern::Func(func)
             }
@@ -817,8 +778,10 @@ fn instantiate<'js>(
         externs.push(extern_);
     }
 
-    let instance = Instance::new(&mut store, module, &externs)
-        .map_err(|error| throw_wasm_error(ctx, "LinkError", format!("{error:#}")))?;
+    let instance = crate::ui::adapter::with_active_ctx(ctx.clone(), || {
+        Instance::new(&mut store, module, &externs)
+    })
+    .map_err(|error| throw_wasm_error(ctx, "LinkError", format!("{error:#}")))?;
     let data = Rc::new(InstanceData {
         store: RefCell::new(store),
         instance,
@@ -1052,5 +1015,25 @@ fn install_in_ctx<'js>(ctx: &Ctx<'js>) -> EngineResult<()> {
         wasm.set("Instance", helpers.get::<_, Function>("Instance")?)?;
         wasm.set("Memory", helpers.get::<_, Function>("Memory")?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn instances_start_with_bounded_fuel_and_memory() {
+        let engine = JsEngine::new().unwrap();
+        let empty = Module::new(&ENGINE, b"\0asm\x01\0\0\0").unwrap();
+        engine.with_js(|ctx| {
+            let (instance, _) = instantiate(&ctx, &empty, None).unwrap();
+            let mut store = instance.store.borrow_mut();
+            assert_eq!(store.get_fuel().unwrap(), 50_000_000);
+            let memory =
+                wasmtime::Memory::new(&mut *store, wasmtime::MemoryType::new(1, None)).unwrap();
+            assert!(memory.grow(&mut *store, 1024).is_err());
+            assert_eq!(memory.size(&*store), 1);
+        });
     }
 }

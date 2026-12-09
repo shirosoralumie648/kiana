@@ -8,7 +8,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "对应 ca-extensions 的运行时部分：加载器、ExtensionRunner、事件派发、虚拟模块。"
+description = "扩展运行时与内置扩展：加载器、ExtensionRunner、事件派发、虚拟模块。"
 
 [dependencies]
 serde = { workspace = true }
@@ -24,11 +24,10 @@ kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
 kiana-session-core = { workspace = true }
 kiana-config = { workspace = true }
-kiana-theme = { workspace = true }
-kiana-tools = { workspace = true }
-kiana-ext-api = { workspace = true }
+kiana-tools = { workspace = true, default-features = false }
+kiana-ext-api = { workspace = true, default-features = false }
 kiana-json = { workspace = true }
-kiana-tui = { workspace = true }
+kiana-tui = { workspace = true, optional = true }
 
 # ---- 运行时第三方依赖（spec/design-extension-runtime.md §1.2）----
 # Node 内建与全局：url/percent-encoding（node:url）、base64（Buffer/atob）、
@@ -51,6 +50,14 @@ unicode-segmentation = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
 libc = { workspace = true }
+
+# ---- 内置扩展 ----
+dirs = { workspace = true, optional = true }
+globset = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+kiana-codemode = { workspace = true, optional = true }
+kiana-mcp = { workspace = true, optional = true }
+kiana-sandbox = { workspace = true, optional = true }
 
 # ---- 扩展运行时（spec/design-extension-runtime.md §1.2）----
 # 骨架期默认不编译（编译 C/oxc 很重）；阶段 5 起把 `runtime` 加进 default。
@@ -78,10 +85,10 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 # `extension_context` 的 fake host 需要构造 `CompactionResult`（compact 的 onComplete 回调）。
-kiana-compaction = { workspace = true }
 # 测试用的临时目录（loader/corpus 的扩展发现测试）与快照（insta 的 `.snap`）。
 tempfile = { workspace = true }
 insta = { workspace = true }
+wiremock = { workspace = true }
 # 仅测试构建启用 tokio 的 mock 时钟（`start_paused`），引擎的定时器测试因此不依赖墙钟
 # （ARCHITECTURE.md §4.8 第 8 条）。普通依赖不启用 test-util。
 tokio = { workspace = true, features = ["test-util"] }
@@ -91,9 +98,23 @@ tokio = { workspace = true, features = ["test-util"] }
 # `--no-default-features` 时全部运行期模块按 `#[cfg(feature = "runtime")]` 消失，crate
 # 退化为 `kiana-ext-api` 的再导出面；该构建已验证为绿色（`cargo check -p kiana-extensions
 # --no-default-features`）。
-default = ["runtime", "locale-data"]
-# JS 引擎 + TS 去类型 + 模块解析（设计文档 §1.2）
+default = ["tui"]
+tui = [
+    "runtime",
+    "locale-data",
+    "webassembly",
+    "dep:kiana-tui",
+    "kiana-ext-api/tui",
+    "kiana-tools/tui",
+]
+# JS 引擎、TS 去类型、模块解析与内置扩展。
 runtime = [
+    "dep:dirs",
+    "dep:globset",
+    "dep:hex",
+    "dep:kiana-codemode",
+    "dep:kiana-mcp",
+    "dep:kiana-sandbox",
     "dep:rquickjs",
     "dep:oxc_allocator",
     "dep:oxc_ast",
@@ -128,7 +149,7 @@ required-features = ["runtime"]
 [[test]]
 name = "corpus"
 path = "tests/corpus.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "dispatch"
@@ -193,12 +214,12 @@ required-features = ["runtime"]
 [[test]]
 name = "extension_noop_ui"
 path = "tests/extension_noop_ui.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "extension_ui_context"
 path = "tests/extension_ui_context.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "extension_ui_prompt"
@@ -213,7 +234,7 @@ required-features = ["runtime"]
 [[test]]
 name = "extensions_loader"
 path = "tests/extensions_loader.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "extensions_runner"
@@ -233,7 +254,7 @@ required-features = ["runtime"]
 [[test]]
 name = "js_component"
 path = "tests/js_component.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "loader_impl"
@@ -273,17 +294,17 @@ required-features = ["runtime"]
 [[test]]
 name = "public_surface"
 path = "tests/public_surface.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "render"
 path = "tests/render.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "tool_renderers"
 path = "tests/tool_renderers.rs"
-required-features = ["runtime"]
+required-features = ["runtime", "tui"]
 
 [[test]]
 name = "ts_transpile"
@@ -308,5 +329,121 @@ required-features = ["runtime"]
 [[test]]
 name = "wrapper"
 path = "tests/wrapper.rs"
+required-features = ["runtime"]
+
+# ---- 内置扩展的集成测试 ----
+[[test]]
+name = "auth_url_copy"
+path = "tests/auth_url_copy.rs"
+required-features = ["runtime", "tui"]
+
+[[test]]
+name = "builtin_registry"
+path = "tests/builtin_registry.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "codemode_renderer"
+path = "tests/codemode_renderer.rs"
+required-features = ["runtime", "tui"]
+
+[[test]]
+name = "codemode_store"
+path = "tests/codemode_store.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "codemode_worker_admission"
+path = "tests/codemode_worker_admission.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "llama_extension"
+path = "tests/llama_extension.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_approval"
+path = "tests/mcp_approval.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_command"
+path = "tests/mcp_command.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_config"
+path = "tests/mcp_config.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_connections"
+path = "tests/mcp_connections.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_extension"
+path = "tests/mcp_extension.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_local_scope"
+path = "tests/mcp_local_scope.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_log"
+path = "tests/mcp_log.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_manager_view"
+path = "tests/mcp_manager_view.rs"
+required-features = ["runtime", "tui"]
+
+[[test]]
+name = "mcp_oauth_flags"
+path = "tests/mcp_oauth_flags.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_oauth_refresh"
+path = "tests/mcp_oauth_refresh.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_oauth_store"
+path = "tests/mcp_oauth_store.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_policy"
+path = "tests/mcp_policy.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_redaction"
+path = "tests/mcp_redaction.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_system_prompt"
+path = "tests/mcp_system_prompt.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "mcp_tool_renderers_regression"
+path = "tests/mcp_tool_renderers_regression.rs"
+required-features = ["runtime", "tui"]
+
+[[test]]
+name = "mcp_tools"
+path = "tests/mcp_tools.rs"
+required-features = ["runtime"]
+
+[[test]]
+name = "tool_search"
+path = "tests/tool_search.rs"
 required-features = ["runtime"]
 

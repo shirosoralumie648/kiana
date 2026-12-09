@@ -1,62 +1,28 @@
 //! bubblewrap 后端：参数构造与可用性探测。
 
+use std::io::ErrorKind;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
-use crate::error::SandboxError;
-use crate::policy::SandboxPolicy;
+use crate::{SandboxError, SandboxPolicy};
 
-const BWRAP_NAME: &str = "bwrap";
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// 探针失败后的重试间隔（成功结果永久缓存）。
-const PROBE_RETRY_AFTER: Duration = Duration::from_secs(30);
+mod probe;
+pub(crate) mod proxy_transport;
+mod wsl;
 
-/// 找到并缓存一个真正能创建用户命名空间的 `bwrap`。
-///
-/// 成功结果永久缓存。失败结果只缓存 [`PROBE_RETRY_AFTER`]：一次瞬时失败（机器负载、
-/// 探针超时）不会把 bubblewrap 在进程生命周期内判死，同时也不会在每次构造 manager
-/// 时重复付 500ms 的探测代价。`KIANA_BWRAP` 指定的路径优先，但仍要经过同一探针
-/// （避免指向一个不能用的包装脚本）。
-pub(crate) fn working_bwrap() -> Option<PathBuf> {
-    struct ProbeCache {
-        checked_at: Instant,
-        path: Option<PathBuf>,
-    }
-    static CACHE: Mutex<Option<ProbeCache>> = Mutex::new(None);
-
-    {
-        let guard = lock(&CACHE);
-        if let Some(cache) = guard.as_ref()
-            && (cache.path.is_some() || cache.checked_at.elapsed() < PROBE_RETRY_AFTER)
-        {
-            return cache.path.clone();
-        }
-    }
-
-    let found = candidates().into_iter().find(|path| probe(path));
-    *lock(&CACHE) = Some(ProbeCache {
-        checked_at: Instant::now(),
-        path: found.clone(),
-    });
-    found
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+pub use probe::trusted_executable;
+pub(crate) use probe::{BwrapDiscovery, invalidate_probe_cache, working_bwrap};
+pub use wsl::WslVersion;
+use wsl::current_wsl_version;
+pub(crate) use wsl::{WSL_PROTECTED_PATHS, ensure_supported_wsl};
 
 /// 构造 `bwrap` 的完整参数（不包含 `bwrap` 自身）。
 ///
 /// 顺序遵循 Codex 的挂载模型：
 /// 1. 先 `--ro-bind / /`，让整个文件系统只读；
-/// 2. `--dev /dev` / `--proc /proc` 提供最小设备与进程视图；
+/// 2. 逐个 `--bind` 可写根，再逐个 `--ro-bind` 保护子路径（后绑定的规则胜出）；
 /// 3. `/tmp` 用 tmpfs 覆盖（除非策略显式把 `/tmp` 当可写根/只读子路径）；
-/// 4. 逐个 `--bind` 可写根，再逐个 `--ro-bind` 保护子路径（后绑定的规则胜出）；
+/// 4. `--dev /dev` / `--proc /proc` 提供最小设备与进程视图，然后屏蔽敏感路径；
 /// 5. 命名空间：user / pid / ipc，按需 net；
 /// 6. `--chdir` 到策略工作目录，`--cap-drop ALL`，`--` 分隔原始命令。
 pub(crate) fn build_args(
@@ -65,10 +31,57 @@ pub(crate) fn build_args(
     program: &str,
     args: &[String],
 ) -> Result<Vec<String>, SandboxError> {
+    build_args_with_wsl(policy, cwd, program, args, current_wsl_version(policy)?)
+}
+
+/// Generate bubblewrap arguments for a specified kernel environment.
+pub fn build_args_with_wsl(
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+    wsl: WslVersion,
+) -> Result<Vec<String>, SandboxError> {
     if program.is_empty() {
         return Err(SandboxError::EmptyCommand);
     }
+    wsl::check_version(policy, wsl)?;
+    if wsl == WslVersion::Wsl2 {
+        wsl::check_arguments(policy, cwd, program, args)?;
+    }
 
+    let mut output = filesystem_args(policy, cwd)?;
+    mask_unreadable(&mut output, policy, cwd, wsl)?;
+    for flag in ["--unshare-user", "--unshare-pid", "--unshare-ipc"] {
+        push(&mut output, flag);
+    }
+    if !policy.network_access() {
+        push(&mut output, "--unshare-net");
+    }
+    let cwd = path_string(cwd)?;
+    output.extend(["--chdir", &cwd, "--cap-drop", "ALL", "--", program].map(String::from));
+    output.extend(args.iter().cloned());
+    Ok(output)
+}
+
+pub(crate) fn insert_filter_args(args: &mut Vec<String>, fd: RawFd) {
+    // Bubblewrap reads the program during setup and installs it immediately before exec.
+    args.splice(..0, ["--seccomp".to_owned(), fd.to_string()]);
+}
+
+pub(crate) fn use_prepared_network(args: &mut Vec<String>) {
+    // The pre-exec hook creates a private namespace and its loopback listener.
+    // Keep that namespace instead of having bwrap replace it with an empty one.
+    if let Some(index) = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .position(|arg| arg == "--unshare-net")
+    {
+        args.remove(index);
+    }
+}
+
+fn filesystem_args(policy: &SandboxPolicy, cwd: &Path) -> Result<Vec<String>, SandboxError> {
     let mut output = Vec::new();
     // `--new-session` 让子进程脱离调用方的控制终端：否则沙箱里的程序仍能向用户终端
     // 写入转义序列或 TIOCSTI 注入。调用方自己的 `detached` 只影响宿主进程的会话，
@@ -78,11 +91,8 @@ pub(crate) fn build_args(
     push(&mut output, "--ro-bind");
     push(&mut output, "/");
     push(&mut output, "/");
-    push(&mut output, "--dev");
-    push(&mut output, "/dev");
-    push(&mut output, "--proc");
-    push(&mut output, "/proc");
 
+    let git = crate::git_worktree::access(policy, cwd);
     // tmpfs 会遮住宿主 /tmp。只有策略明确把 /tmp 或其子路径列为可写根/保护子路径时
     // 才放弃覆盖（否则后面的 bind 目标会不存在）；cwd 落在 /tmp 时在 tmpfs 之后用
     // 只读 bind 把真实目录挂回原位。
@@ -90,16 +100,10 @@ pub(crate) fn build_args(
         .writable_roots()
         .iter()
         .chain(policy.read_only_subpaths().iter())
+        .chain(&git.writable)
         .any(|path| path == Path::new("/tmp") || path.starts_with("/tmp/"));
     let cwd_under_tmp = cwd == Path::new("/tmp") || cwd.starts_with("/tmp/");
-    let mut tmpfs_added = false;
-    if !tmp_is_policy_visible && Path::new("/tmp").is_dir() {
-        push(&mut output, "--tmpfs");
-        push(&mut output, "/tmp");
-        tmpfs_added = true;
-    }
-
-    for root in policy.writable_roots() {
+    for root in policy.writable_roots().iter().chain(&git.writable) {
         if !root.exists() {
             // 与 Codex 一致：不存在于本机的根目录跳过，让跨平台配置可以共用一份策略。
             continue;
@@ -110,25 +114,22 @@ pub(crate) fn build_args(
         push(&mut output, &root);
     }
 
-    // 可写根是 `/` 时，后置的 `--bind / /` 会把私有的 `/dev`、`/proc`、`/tmp`
-    // 重新盖回宿主视图：`--unshare-pid` 失效、宿主设备节点全部暴露。在只读子路径
-    // 之前把它们再挂一次（否则会盖掉 `/dev`、`/proc` 下的保护路径）。
-    if policy
-        .writable_roots()
-        .iter()
-        .any(|root| root == Path::new("/"))
-    {
-        push(&mut output, "--dev");
-        push(&mut output, "/dev");
-        push(&mut output, "--proc");
-        push(&mut output, "/proc");
-        if tmpfs_added {
-            push(&mut output, "--tmpfs");
-            push(&mut output, "/tmp");
-        }
+    let tmpfs_added = !tmp_is_policy_visible && Path::new("/tmp").is_dir();
+    if tmpfs_added {
+        push(&mut output, "--tmpfs");
+        push(&mut output, "/tmp");
     }
 
+    for protected in &git.read_only {
+        if protected.exists() && !policy.read_only_subpaths().contains(protected) {
+            let protected = path_string(protected)?;
+            output.extend(["--ro-bind", &protected, &protected].map(String::from));
+        }
+    }
     for subpath in policy.read_only_subpaths() {
+        if git.relaxed.contains(subpath) {
+            continue;
+        }
         let subpath = path_string(subpath)?;
         if Path::new(&subpath).exists() {
             push(&mut output, "--ro-bind");
@@ -162,22 +163,78 @@ pub(crate) fn build_args(
         push(&mut output, &cwd_text);
     }
 
-    push(&mut output, "--unshare-user");
-    push(&mut output, "--unshare-pid");
-    push(&mut output, "--unshare-ipc");
-    if !policy.network_access() {
-        push(&mut output, "--unshare-net");
-    }
-
-    let cwd = path_string(cwd)?;
-    push(&mut output, "--chdir");
-    push(&mut output, &cwd);
-    push(&mut output, "--cap-drop");
-    push(&mut output, "ALL");
-    push(&mut output, "--");
-    push(&mut output, program);
-    output.extend(args.iter().cloned());
+    // Keep host process fds and device nodes outside the sandbox, even when a
+    // policy bind covers these prefixes through an alias or grants the whole root.
+    output.extend(["--dev", "/dev", "--proc", "/proc"].map(String::from));
     Ok(output)
+}
+
+fn mask_unreadable(
+    output: &mut Vec<String>,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    wsl: WslVersion,
+) -> Result<(), SandboxError> {
+    let paths =
+        policy
+            .unreadable_path_variants(cwd)
+            .map_err(|error| SandboxError::Unavailable {
+                policy: policy.label(),
+                reason: format!("could not resolve unreadable sandbox paths: {error}"),
+            })?;
+    let mut targets = Vec::new();
+    for path in paths {
+        match path.canonicalize() {
+            Ok(resolved) => targets.push((resolved, false)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(mask_error(policy, &path, error)),
+        }
+    }
+    if wsl == WslVersion::Wsl2 {
+        targets.extend(WSL_PROTECTED_PATHS.map(|path| (PathBuf::from(path), true)));
+    }
+    targets.sort_unstable_by(|(left, _), (right, _)| {
+        left.components()
+            .count()
+            .cmp(&right.components().count())
+            .then_with(|| left.cmp(right))
+    });
+    let mut masked = Vec::<PathBuf>::new();
+    for (path, wsl_directory) in targets {
+        if masked.iter().any(|parent| path.starts_with(parent)) {
+            continue;
+        }
+        let is_directory = match path.metadata() {
+            Ok(metadata) => metadata.is_dir(),
+            Err(error) if error.kind() == ErrorKind::NotFound && wsl_directory => true,
+            Err(error) => return Err(mask_error(policy, &path, error)),
+        };
+        let target = path_string(&path)?;
+        if is_directory {
+            output.extend(
+                [
+                    "--perms",
+                    "000",
+                    "--tmpfs",
+                    &target,
+                    "--remount-ro",
+                    &target,
+                ]
+                .map(String::from),
+            );
+        } else {
+            output.extend(["--ro-bind", "/dev/null", &target].map(String::from));
+        }
+        masked.push(path);
+    }
+    Ok(())
+}
+
+fn mask_error(policy: &SandboxPolicy, path: &Path, error: std::io::Error) -> SandboxError {
+    SandboxError::Unavailable {
+        policy: policy.label(),
+        reason: format!("could not mask unreadable path {}: {error}", path.display()),
+    }
 }
 
 fn push(output: &mut Vec<String>, value: &str) {
@@ -190,114 +247,11 @@ fn path_string(path: &Path) -> Result<String, SandboxError> {
         .ok_or_else(|| SandboxError::NonUtf8Path(path.to_path_buf()))
 }
 
-fn candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(explicit) = std::env::var_os("KIANA_BWRAP") {
-        candidates.push(PathBuf::from(explicit));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            candidates.push(directory.join(BWRAP_NAME));
-        }
-    }
-    // 缓存与 spawn 用的路径必须是**绝对且已解析**的：spawn 会先 chdir 到不受信任的
-    // 工作目录，相对路径（`KIANA_BWRAP=./bwrap`、PATH 里的相对项）会被解析到那里，
-    // 让模型写入的同名文件在沙箱建立前以宿主权限执行。
-    let mut candidates: Vec<PathBuf> = candidates
-        .into_iter()
-        .filter(|path| is_executable(path))
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .collect();
-    candidates.dedup();
-    candidates
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-fn probe(path: &Path) -> bool {
-    // 探针要在一个用户命名空间里真的执行一个程序。`/bin/sh` 在 NixOS / Guix /
-    // 极简容器里可能不在固定路径上，所以在 PATH 里再找一次；完全找不到可执行程序时
-    // 判为不可用（fail-closed），而不是用 `bwrap --version` 假装可用——那会让
-    // `is_available()` 为真、实际 `spawn` 却全部失败。
-    let Some((program, program_args)) = probe_program() else {
-        return false;
-    };
-
-    // 不请求 `--unshare-net`：`with_network_access(true)` 的真实命令不会创建网络
-    // 命名空间，探针不应因此否掉一个可用的 bwrap。
-    let mut child = match Command::new(path)
-        .args([
-            "--die-with-parent",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--cap-drop",
-            "ALL",
-            "--",
-        ])
-        .arg(&program)
-        .args(program_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            Ok(None) => std::thread::sleep(PROBE_POLL_INTERVAL),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-fn probe_program() -> Option<(PathBuf, &'static [&'static str])> {
-    let mut shells = vec![PathBuf::from("/bin/sh"), PathBuf::from("/usr/bin/sh")];
-    if let Some(path) = std::env::var_os("PATH") {
-        shells.extend(std::env::split_paths(&path).map(|directory| directory.join("sh")));
-    }
-    if let Some(shell) = shells.into_iter().find(|path| is_executable(path)) {
-        return Some((shell, &["-c", "true"]));
-    }
-    ["/bin/true", "/usr/bin/true"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|path| is_executable(path))
-        .map(|program| (program, &[][..]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args_for(policy: &SandboxPolicy, cwd: &Path) -> Vec<String> {
+    pub(super) fn args_for(policy: &SandboxPolicy, cwd: &Path) -> Vec<String> {
         build_args(
             policy,
             cwd,
@@ -305,6 +259,27 @@ mod tests {
             &["-c".to_string(), "true".to_string()],
         )
         .expect("build args")
+    }
+
+    #[test]
+    fn masks_credentials_inside_writable_root() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        let auth = home.path().join("auth.json");
+        std::fs::create_dir(&ssh).unwrap();
+        std::fs::write(&auth, "{}").unwrap();
+        let policy = SandboxPolicy::workspace_write(home.path())
+            .with_unreadable_paths(vec![ssh.clone(), auth.clone()]);
+        let args = args_for(&policy, home.path());
+        let ssh = ssh.to_str().unwrap();
+        assert!(
+            args.windows(6)
+                .any(|w| w == ["--perms", "000", "--tmpfs", ssh, "--remount-ro", ssh])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", auth.to_str().unwrap()])
+        );
     }
 
     #[test]
@@ -346,20 +321,6 @@ mod tests {
             .expect("protected subpath");
         assert!(bind_at < protect_at, "保护子路径必须后绑定");
         assert!(!args.contains(&"--unshare-net".to_string()));
-    }
-
-    #[test]
-    fn workspace_write_protects_subpaths_that_do_not_exist_yet() {
-        let root = tempfile::TempDir::new().expect("tempdir");
-        let policy = SandboxPolicy::workspace_write(root.path()).with_network_access(true);
-        let git = root.path().join(".git");
-        let args = args_for(&policy, root.path());
-        let git_text = git.to_str().unwrap();
-        assert!(
-            args.windows(4)
-                .any(|w| w == ["--tmpfs", git_text, "--remount-ro", git_text]),
-            "不存在的 .git 也要用只读 tmpfs 占位：{args:?}"
-        );
     }
 
     #[test]
@@ -435,3 +396,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod git_tests;

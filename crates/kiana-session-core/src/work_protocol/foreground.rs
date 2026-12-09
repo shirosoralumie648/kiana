@@ -1,3 +1,5 @@
+//! Foreground snapshots and delta payloads for a client's active Work view.
+
 use std::collections::{HashMap, HashSet};
 
 use kiana_json::js_object::stringify;
@@ -11,13 +13,18 @@ use super::hello::{MAX_DELTA_BYTES, MAX_DELTA_EVENTS, OFFLINE_AFTER_MS, SNAPSHOT
 use super::partitions::InboxItem;
 use super::{MAX_SAFE_SEQ, SCHEMA_VERSION, WireState, safe_seq, serialize_seq};
 
-wire_enum!(FocusKind {
+mod coalesce;
+
+pub use coalesce::{COALESCE_MAX_ENTRIES, COALESCE_WINDOW_MS, coalesce_entries};
+
+wire_enum!("Resolution mode currently reported for the foreground focus.", FocusKind {
     None => "none",
     Applied => "applied",
     Required => "required",
     RepairRequired => "repair_required",
 });
 
+/// Holder and Work associated with a focus lease at a specific epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusSlot {
     pub work_uid: String,
@@ -26,6 +33,7 @@ pub struct FocusSlot {
     pub lease_expires_at_ms: u64,
 }
 
+/// Foreground focus assignment or a choice of candidates when focus is ambiguous.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusResolution {
     None,
@@ -88,12 +96,14 @@ impl<'de> Deserialize<'de> for FocusResolution {
     }
 }
 
+/// Work that can be selected as the foreground focus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusCandidate {
     pub work_uid: String,
     pub reference: String,
 }
 
+/// Inbox badge totals displayed with the foreground projection.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxCounts {
     pub receipt: u32,
@@ -103,7 +113,7 @@ pub struct InboxCounts {
     pub unread: u32,
 }
 
-wire_enum!(WorkLifecycle {
+wire_enum!("Lifecycle state of a Work on the foreground projection.", WorkLifecycle {
     Open => "Open",
     Running => "Running",
     AwaitingApproval => "AwaitingApproval",
@@ -116,14 +126,14 @@ wire_enum!(WorkLifecycle {
     Archived => "Archived",
 });
 
-wire_enum!(RunState {
+wire_enum!("Current state of a foreground run.", RunState {
     Pending => "Pending",
     Running => "Running",
     AwaitingApproval => "AwaitingApproval",
     Terminal => "Terminal",
 });
 
-wire_enum!(TerminalOutcome {
+wire_enum!("Final outcome of a completed foreground run.", TerminalOutcome {
     Success => "Success",
     Failed => "Failed",
     TimedOut => "TimedOut",
@@ -131,6 +141,7 @@ wire_enum!(TerminalOutcome {
     Interrupted => "Interrupted",
 });
 
+/// Terminal run outcome attached to the foreground view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTerminal {
     pub state: WireState<RunState>,
@@ -138,7 +149,7 @@ pub struct RunTerminal {
     pub terminal: Option<WireState<TerminalOutcome>>,
 }
 
-wire_enum!(ReceiptStatus {
+wire_enum!("Current verification or lifecycle status of a receipt.", ReceiptStatus {
     Completed => "Completed",
     Partial => "Partial",
     Failed => "Failed",
@@ -146,7 +157,7 @@ wire_enum!(ReceiptStatus {
     Interrupted => "Interrupted",
 });
 
-wire_enum!(Verdict {
+wire_enum!("Evaluation verdict associated with foreground acceptance.", Verdict {
     Passed => "Passed",
     Failed => "Failed",
     Unverified => "Unverified",
@@ -155,7 +166,7 @@ wire_enum!(Verdict {
     SpecTestConflict => "SpecTestConflict",
 });
 
-wire_enum!(GateOutcome {
+wire_enum!("Outcome of an acceptance gate.", GateOutcome {
     Accept => "Accept",
     Reject => "Reject",
     StaySubmitted => "StaySubmitted",
@@ -164,12 +175,14 @@ wire_enum!(GateOutcome {
     SpecTestConflict => "SpecTestConflict",
 });
 
+/// Evidence that the available test result conflicts with the Work specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecTestConflict {
     pub frozen_clause_refs: Vec<String>,
     pub reproduction_evidence_refs: Vec<String>,
 }
 
+/// Foreground acceptance state, observation, and optional conflict details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptanceView {
     pub verdict: Option<WireState<Verdict>>,
@@ -183,6 +196,7 @@ impl AcceptanceView {
         unsupported(&self.verdict) || unsupported(&self.gate_outcome)
     }
 
+    /// Checks that acceptance state and evidence fields form a consistent projection.
     pub fn validate(&self) -> Result<(), ErrorCode> {
         let conflict = self.verdict == Some(Verdict::SpecTestConflict.into())
             || self.gate_outcome == Some(GateOutcome::SpecTestConflict.into());
@@ -200,23 +214,26 @@ impl AcceptanceView {
     }
 }
 
+/// Budget consumption displayed with a foreground Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSummary {
     pub used_micro_usd: u64,
     pub limit_micro_usd: Option<u64>,
 }
 
+/// Currently pending attention associated with a foreground Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionSummary {
     pub blocking: u32,
     pub open: u32,
 }
 
-wire_enum!(RoutingStrategy {
+wire_enum!("Strategy selected for routing a Work operation.", RoutingStrategy {
     SingleAgent => "SingleAgent",
     PmWorkers => "PmWorkers",
 });
 
+/// Routing strategy and decision metadata displayed for a foreground Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicRouting {
     pub strategy: WireState<RoutingStrategy>,
@@ -232,23 +249,27 @@ impl Default for DynamicRouting {
     }
 }
 
+/// Current local recovery status for the foreground Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalRepair {
     pub scope: Vec<String>,
     pub generation: u64,
 }
 
+/// Dependency between activities included in a deadlock report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitForEdge {
     pub waiting_on: String,
     pub blocked: String,
 }
 
+/// Cycle and participants reported for a deadlocked Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadlockDetected {
     pub wait_for_cycle: Vec<WaitForEdge>,
 }
 
+/// Failure information exposed in foreground activity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureEvent {
     pub probe_id: String,
@@ -258,6 +279,7 @@ pub struct FailureEvent {
     pub evidence_refs: Vec<String>,
 }
 
+/// Client-visible state for one Work in the foreground snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkForegroundView {
     pub work_uid: String,
@@ -288,6 +310,7 @@ fn unsupported<T>(field: &Option<WireState<T>>) -> bool {
 }
 
 impl WorkForegroundView {
+    /// Reports whether an unknown state prevents the client from fully interpreting the projection.
     pub fn is_unsupported(&self) -> bool {
         self.lifecycle.is_unsupported()
             || self.run_terminal.state.is_unsupported()
@@ -300,10 +323,12 @@ impl WorkForegroundView {
                 .is_some_and(|r| r.strategy.is_unsupported())
     }
 
+    /// Returns the Work's current routing projection.
     pub fn routing(&self) -> DynamicRouting {
         self.routing.clone().unwrap_or_default()
     }
 
+    /// Returns the localization key for an unsupported foreground state, if present.
     pub fn unsupported_label_key(&self) -> Option<&'static str> {
         self.is_unsupported().then_some("state.unsupported")
     }
@@ -322,6 +347,7 @@ impl WorkForegroundView {
     }
 }
 
+/// Complete foreground projection at a specified event sequence watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForegroundSnapshot {
     pub schema_version: u32,
@@ -357,7 +383,7 @@ impl ForegroundSnapshot {
     }
 }
 
-wire_enum!(ForegroundEventType {
+wire_enum!("Known event names used to update the foreground view.", ForegroundEventType {
     FocusChanged => "focus_changed",
     EntryAppended => "entry_appended",
     InboxAdded => "inbox_added",
@@ -365,12 +391,14 @@ wire_enum!(ForegroundEventType {
     ReceiptStatusChanged => "receipt_status_changed",
 });
 
+/// Delta payload carrying the updated focus assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusChanged {
     pub focus: FocusResolution,
     pub candidates: Vec<FocusCandidate>,
 }
 
+/// Delta payload announcing an appended Work activity entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryAppended {
     pub entry_ids: Vec<String>,
@@ -378,18 +406,21 @@ pub struct EntryAppended {
     pub work_view: Option<Box<WorkForegroundView>>,
 }
 
+/// Delta payload for a new inbox item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxAdded {
     pub item: InboxItem,
     pub counts: InboxCounts,
 }
 
+/// Delta payload carrying read state changes for an inbox item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxReadEvent {
     pub id: String,
     pub counts: InboxCounts,
 }
 
+/// Delta payload carrying the updated status of a receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptStatusChanged {
     pub receipt_id: String,
@@ -397,6 +428,7 @@ pub struct ReceiptStatusChanged {
     pub status: Option<WireState<ReceiptStatus>>,
 }
 
+/// Known typed event payloads that change the foreground view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ForegroundEvent {
@@ -407,6 +439,7 @@ pub enum ForegroundEvent {
     ReceiptStatusChanged(ReceiptStatusChanged),
 }
 
+/// One typed or extensible event within a foreground delta.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeltaEvent {
     pub work_uid: String,
@@ -428,6 +461,7 @@ pub struct DeltaEvent {
 }
 
 impl DeltaEvent {
+    /// Decodes a recognized event payload and leaves unknown event types unprojected.
     pub fn typed(&self) -> Result<Option<ForegroundEvent>, ErrorCode> {
         let Some(kind) = ForegroundEventType::ALL
             .iter()
@@ -449,6 +483,7 @@ impl DeltaEvent {
     }
 }
 
+/// Ordered client updates between foreground sequence watermarks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForegroundDelta {
     #[serde(deserialize_with = "safe_seq", serialize_with = "serialize_seq")]
@@ -458,6 +493,7 @@ pub struct ForegroundDelta {
     pub events: Vec<DeltaEvent>,
 }
 
+/// Liveness event carrying the current event watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Heartbeat {
     #[serde(deserialize_with = "safe_seq", serialize_with = "serialize_seq")]
@@ -465,6 +501,7 @@ pub struct Heartbeat {
     pub server_time_ms: u64,
 }
 
+/// Queue overflow notification indicating which updates may require replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overflow {
     pub dropped_from_seq: u64,
@@ -472,6 +509,7 @@ pub struct Overflow {
     pub snapshot_ref: String,
 }
 
+/// Typed dynamic routing, local repair, and failure updates for a foreground Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum DynamicWorkEvent {
@@ -481,14 +519,14 @@ pub enum DynamicWorkEvent {
     FailureEvent(FailureEvent),
 }
 
-wire_enum!(ReplayState {
+wire_enum!("Client state while reconciling snapshots and incremental events.", ReplayState {
     AwaitingSnapshot => "awaiting_snapshot",
     Current => "current",
     ResnapshotRequired => "resnapshot_required",
     Offline => "offline",
 });
 
-wire_enum!(ReplayEffect {
+wire_enum!("Observable effect of processing a foreground event or delta.", ReplayEffect {
     Applied => "applied",
     Ignored => "ignored",
     Heartbeat => "heartbeat",
@@ -527,22 +565,27 @@ impl Default for ForegroundReplay {
 }
 
 impl ForegroundReplay {
+    /// Returns the replay machine's current state.
     pub fn state(&self) -> ReplayState {
         self.state
     }
 
+    /// Borrows the last installed foreground snapshot.
     pub fn snapshot(&self) -> Option<&ForegroundSnapshot> {
         self.snapshot.as_ref()
     }
 
+    /// Borrows the current inbox projection.
     pub fn inbox(&self) -> &[InboxItem] {
         &self.inbox
     }
 
+    /// Returns the last observed sequence for the specified Work lane.
     pub fn lane_seq(&self, work_uid: &str) -> Option<u64> {
         self.lanes.get(work_uid).copied()
     }
 
+    /// Reports whether the replay state or contract binding prevents writing to the named Work.
     pub fn is_read_only(&self, work_uid: &str) -> bool {
         self.state != ReplayState::Current
             || self.schema_read_only
@@ -554,19 +597,23 @@ impl ForegroundReplay {
             })
     }
 
+    /// Records the hash that the named Work must match before writes can proceed.
     pub fn expect_contract(&mut self, work_uid: String, contract_hash: String) {
         self.contracts.insert(work_uid, contract_hash);
     }
 
+    /// Marks foreground replay offline after losing the transport.
     pub fn disconnected(&mut self) {
         self.state = ReplayState::Offline;
     }
 
+    /// Restarts replay in the awaiting-snapshot state and updates liveness timing.
     pub fn reconnected(&mut self, received_at_ms: u64) {
         self.state = ReplayState::AwaitingSnapshot;
         self.last_frame_at_ms = Some(received_at_ms);
     }
 
+    /// Checks for missing heartbeats and updates the replay state when the server goes offline.
     pub fn check_liveness(&mut self, now_ms: u64) -> bool {
         if self
             .last_frame_at_ms
@@ -577,6 +624,7 @@ impl ForegroundReplay {
         self.state != ReplayState::Offline
     }
 
+    /// Validates snapshot compatibility and resets replay to its watermark.
     pub fn install_snapshot(&mut self, mut snapshot: ForegroundSnapshot) -> Result<(), ErrorCode> {
         snapshot.validate()?;
         if self.snapshot.as_ref().is_some_and(|old| {
@@ -605,6 +653,7 @@ impl ForegroundReplay {
         Ok(())
     }
 
+    /// Receives a typed event envelope and applies it to replay at the recorded receipt time.
     pub fn receive(
         &mut self,
         event: EventEnvelope,
@@ -620,6 +669,7 @@ impl ForegroundReplay {
         Ok(effect)
     }
 
+    /// Decodes and applies a received frame, updating liveness and projection state as appropriate.
     pub fn receive_frame(
         &mut self,
         frame: Value,
@@ -751,6 +801,7 @@ impl ForegroundReplay {
         Ok(ReplayEffect::Applied)
     }
 
+    /// Replays an ordered foreground delta subject to sequence and contract checks.
     pub fn apply_delta(&mut self, delta: ForegroundDelta) -> Result<ReplayEffect, ErrorCode> {
         if self.state != ReplayState::Current {
             return Ok(ReplayEffect::Ignored);
@@ -980,68 +1031,4 @@ fn count_unknown_fields(schema: &Value, value: &Value) -> u64 {
             .sum();
     }
     0
-}
-
-pub const COALESCE_WINDOW_MS: u64 = 30_000;
-pub const COALESCE_MAX_ENTRIES: usize = 20;
-
-/// Merge adjacent streaming entries from the same lane. Facts and unknown events
-/// form barriers so the resulting stream preserves their relative order.
-pub fn coalesce_entries(delta: &mut ForegroundDelta) -> Result<(), ErrorCode> {
-    let mut output = Vec::<DeltaEvent>::new();
-    let mut group_start = None;
-    let mut group_len = 0;
-    for mut event in delta.events.iter().cloned() {
-        let can_merge = output.last().is_some_and(|previous| {
-            previous.event_type == "entry_appended"
-                && event.event_type == "entry_appended"
-                && previous.work_uid == event.work_uid
-                && previous.contract_hash == event.contract_hash
-                && previous.seq < event.seq
-                && group_len < COALESCE_MAX_ENTRIES
-                && group_start
-                    .zip(previous.at_ms)
-                    .zip(event.at_ms)
-                    .is_some_and(|((start, last), next)| {
-                        last <= next && next - start <= COALESCE_WINDOW_MS
-                    })
-        });
-        if can_merge {
-            let previous = output.last_mut().expect("merge candidate");
-            let mut first: EntryAppended = decode(previous.payload.clone())?;
-            let last: EntryAppended = decode(event.payload)?;
-            union(&mut first.entry_ids, last.entry_ids);
-            first.timeline_cursor = last.timeline_cursor;
-            if last.work_view.is_some() {
-                first.work_view = last.work_view;
-            }
-            union(&mut previous.ids, std::mem::take(&mut event.ids));
-            union(
-                &mut previous.invalidates,
-                std::mem::take(&mut event.invalidates),
-            );
-            union(
-                &mut previous.evidence_refs,
-                std::mem::take(&mut event.evidence_refs),
-            );
-            previous.seq = event.seq;
-            previous.at_ms = event.at_ms;
-            previous.payload = serde_json::to_value(first).map_err(|_| ErrorCode::InvalidParams)?;
-            group_len += 1;
-        } else {
-            group_start = event.at_ms;
-            group_len = 1;
-            output.push(event);
-        }
-    }
-    delta.events = output;
-    Ok(())
-}
-
-fn union(first: &mut Vec<String>, last: Vec<String>) {
-    for id in last {
-        if !first.contains(&id) {
-            first.push(id);
-        }
-    }
 }

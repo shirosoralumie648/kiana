@@ -1145,8 +1145,8 @@ mod tests {
     // 修改本文件序列化字段时，这些断言会直接失败，属于预期的回归保护。
     use super::*;
 
-    fn credential_json(credential: &Credential) -> String {
-        serde_json::to_string(credential).expect("serialize")
+    fn credential_json(value: &impl Serialize) -> String {
+        kiana_json::js_object::stringify(&serde_json::to_value(value).expect("serialize"))
     }
 
     #[test]
@@ -1352,20 +1352,13 @@ mod tests {
 
     #[test]
     fn auth_type_serializes_the_ts_literals() {
+        assert_eq!(credential_json(&AuthType::ApiKey), "\"api_key\"");
+        assert_eq!(credential_json(&AuthType::OAuth), "\"oauth\"");
         assert_eq!(
-            serde_json::to_string(&AuthType::ApiKey).unwrap(),
-            "\"api_key\""
-        );
-        assert_eq!(
-            serde_json::to_string(&AuthType::OAuth).unwrap(),
-            "\"oauth\""
-        );
-        assert_eq!(
-            serde_json::to_string(&CredentialInfo {
+            credential_json(&CredentialInfo {
                 provider_id: "p".into(),
                 r#type: AuthType::ApiKey,
-            })
-            .unwrap(),
+            }),
             r#"{"providerId":"p","type":"api_key"}"#
         );
     }

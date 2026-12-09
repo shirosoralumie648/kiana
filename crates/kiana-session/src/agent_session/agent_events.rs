@@ -2,131 +2,136 @@
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
 use super::*;
+use session_thread::log_bridge_error;
+
+mod context_bridge;
 
 impl Core {
     // -- 安装 Agent 钩子 ----------------------------------------------------
 
-    /// `_installAgentHooks`：把会话层逻辑挂到 [`Agent`] 的各个钩子上（工具调用前后、
-    /// `finishTurn`、`prepareNextTurnWithContext`、`prepareRequest`、两层
-    /// `transformContext`）并订阅 agent 事件。钩子闭包只捕获注册 id（usize），以及需要
-    /// 链式调用的前一层钩子（`previous_finish_turn`/`previous_prepare_next`/
-    /// `previous_prepare_request`/`previous_transform`，用于会话释放或钩子链式转发）；
-    /// 运行时经 `CORE_REGISTRY` 升级回 `Arc<Core>`，再经 [`dispatch_local`] 把 `!Send` 的
-    /// 扩展派发桥回本线程；会话已释放时钩子退化为只调前一层钩子。
+    /// Agent 钩子经显式桥接句柄在会话线程查找 Core 并运行本地扩展逻辑。
     pub(super) fn install_agent_hooks(self: &Arc<Self>) {
         self.snapshot.set_owner(self);
         let weak = Arc::downgrade(self);
         *lock(&self.self_ref) = weak.clone();
         let session_id = register_core(self);
         self.registry_id.store(session_id as u64, Ordering::SeqCst);
+        let bridge = SessionThreadBridge::bind();
 
-        // 工具调用 / 结果钩子（扩展派发经 `spawn_local_task` 桥回当前 LocalSet）。
-        let before_id = session_id;
+        let before_bridge = bridge.clone();
         self.agent
             .set_before_tool_call(Some(Arc::new(move |context, _signal| {
+                let bridge = before_bridge.clone();
                 Box::pin(async move {
-                    match dispatch_local(async move {
-                        match lookup_core(before_id) {
-                            Some(core) => core.before_tool_call(context, None).await,
-                            None => None,
-                        }
-                    })
-                    .await
+                    // The authorization hook records its own denial when the run is cancelled.
+                    match bridge
+                        .dispatch_detached(move || async move {
+                            match lookup_core(session_id) {
+                                Some(core) => core.before_tool_call(context, None).await,
+                                None => None,
+                            }
+                        })
+                        .await
                     {
                         // 授权链路的桥不可用时必须 fail-closed；`None` 在 agent loop 里
                         // 表示“没有 block”，不能用来表达执行环境失败。
-                        Some(result) => result,
-                        None => Some(kiana_agent_core::types::BeforeToolCallResult {
+                        Ok(result) => result,
+                        Err(error) => Some(kiana_agent_core::types::BeforeToolCallResult {
                             block: Some(true),
-                            reason: Some(
-                                "permission context unavailable: session runtime dispatch failed or is not running"
-                                    .to_string(),
-                            ),
+                            reason: Some(format!("permission context unavailable: {error}")),
                             terminate: Some(false),
                         }),
                     }
                 })
             })));
-        let after_id = session_id;
+        let after_bridge = bridge.clone();
         self.agent
             .set_after_tool_call(Some(Arc::new(move |context, _signal| {
+                let bridge = after_bridge.clone();
                 Box::pin(async move {
-                    dispatch_local(async move {
-                        match lookup_core(after_id) {
-                            Some(core) => core.after_tool_call(context, None).await,
-                            None => None,
-                        }
-                    })
-                    .await
-                    .flatten()
+                    bridge
+                        .dispatch_detached(move || async move {
+                            match lookup_core(session_id) {
+                                Some(core) => core.after_tool_call(context, None).await,
+                                None => None,
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                 })
             })));
 
         // finishTurn：turn_end 边界。
         let previous_finish_turn = self.agent.finish_turn();
-        let finish_id = session_id;
+        let finish_bridge = bridge.clone();
         self.agent
             .set_finish_turn(Some(Arc::new(move |turn, signal| {
                 let previous = previous_finish_turn.clone();
+                let bridge = finish_bridge.clone();
                 Box::pin(async move {
                     let previous_snapshot = previous.clone();
-                    dispatch_local(async move {
-                        let Some(core) = lookup_core(finish_id) else {
-                            return match &previous_snapshot {
+                    bridge
+                        .dispatch_detached(move || async move {
+                            let Some(core) = lookup_core(session_id) else {
+                                return match &previous_snapshot {
+                                    Some(previous) => previous(turn, signal).await,
+                                    None => None,
+                                };
+                            };
+                            // `message_end` 扩展替换后的 assistant/toolResult 才是 TS 里被原地修改、
+                            // 也被持久化的那个对象。
+                            let effective_assistant = match core.effective_message(
+                                &AgentMessage::Standard(Message::Assistant(turn.message.clone())),
+                            ) {
+                                AgentMessage::Standard(Message::Assistant(assistant)) => assistant,
+                                _ => turn.message.clone(),
+                            };
+                            let effective_tool_results: Vec<ToolResultMessage> = turn
+                                .tool_results
+                                .iter()
+                                .map(|result| {
+                                    match core.effective_message(&AgentMessage::Standard(
+                                        Message::ToolResult(result.clone()),
+                                    )) {
+                                        AgentMessage::Standard(Message::ToolResult(updated)) => {
+                                            updated
+                                        }
+                                        _ => result.clone(),
+                                    }
+                                })
+                                .collect();
+                            lock(&core.boundary_dispatched_messages).insert(message_key(
+                                &AgentMessage::Standard(Message::Assistant(
+                                    effective_assistant.clone(),
+                                )),
+                            ));
+                            let extension_continue = core
+                                .dispatch_turn_end_boundary(
+                                    &effective_assistant,
+                                    &effective_tool_results,
+                                )
+                                .await;
+                            let previous_decision = match &previous_snapshot {
                                 Some(previous) => previous(turn, signal).await,
                                 None => None,
                             };
-                        };
-                        // `message_end` 扩展替换后的 assistant/toolResult 才是 TS 里被原地修改、
-                        // 也被持久化的那个对象。
-                        let effective_assistant = match core.effective_message(
-                            &AgentMessage::Standard(Message::Assistant(turn.message.clone())),
-                        ) {
-                            AgentMessage::Standard(Message::Assistant(assistant)) => assistant,
-                            _ => turn.message.clone(),
-                        };
-                        let effective_tool_results: Vec<ToolResultMessage> = turn
-                            .tool_results
-                            .iter()
-                            .map(|result| {
-                                match core.effective_message(&AgentMessage::Standard(
-                                    Message::ToolResult(result.clone()),
-                                )) {
-                                    AgentMessage::Standard(Message::ToolResult(updated)) => updated,
-                                    _ => result.clone(),
-                                }
-                            })
-                            .collect();
-                        lock(&core.boundary_dispatched_messages).insert(message_key(
-                            &AgentMessage::Standard(Message::Assistant(
-                                effective_assistant.clone(),
-                            )),
-                        ));
-                        let extension_continue = core
-                            .dispatch_turn_end_boundary(
-                                &effective_assistant,
-                                &effective_tool_results,
-                            )
-                            .await;
-                        let previous_decision = match &previous_snapshot {
-                            Some(previous) => previous(turn, signal).await,
-                            None => None,
-                        };
-                        if previous_decision
-                            == Some(kiana_agent_core::types::AgentTurnDecision::End)
-                        {
-                            return previous_decision;
-                        }
-                        if extension_continue
-                            || previous_decision
-                                == Some(kiana_agent_core::types::AgentTurnDecision::Continue)
-                        {
-                            return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
-                        }
-                        None
-                    })
-                    .await
-                    .flatten()
+                            if previous_decision
+                                == Some(kiana_agent_core::types::AgentTurnDecision::End)
+                            {
+                                return previous_decision;
+                            }
+                            if extension_continue
+                                || previous_decision
+                                    == Some(kiana_agent_core::types::AgentTurnDecision::Continue)
+                            {
+                                return Some(kiana_agent_core::types::AgentTurnDecision::Continue);
+                            }
+                            None
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                 })
             })));
 
@@ -152,98 +157,69 @@ impl Core {
                 ) as kiana_agent_core::agent::AgentPrepareNextTurnWithContextFn
             })
         });
-        let next_id = session_id;
+        let next_bridge = bridge.clone();
         self.agent
             .set_prepare_next_turn_with_context(Some(Arc::new(move |turn, signal| {
                 let previous = previous_prepare_next.clone();
+                let bridge = next_bridge.clone();
                 Box::pin(async move {
                     let previous_snapshot = previous.clone();
-                    dispatch_local(async move {
-                        match lookup_core(next_id) {
-                            Some(core) => {
-                                core.prepare_next_turn(turn, signal, previous_snapshot)
-                                    .await
+                    bridge
+                        .dispatch_detached(move || async move {
+                            match lookup_core(session_id) {
+                                Some(core) => {
+                                    core.prepare_next_turn(turn, signal, previous_snapshot)
+                                        .await
+                                }
+                                None => match &previous_snapshot {
+                                    Some(previous) => previous(turn, signal).await,
+                                    None => None,
+                                },
                             }
-                            None => match &previous_snapshot {
-                                Some(previous) => previous(turn, signal).await,
-                                None => None,
-                            },
-                        }
-                    })
-                    .await
-                    .flatten()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                 })
             })));
 
         // prepareRequest：canonical context + 虚拟模型路由 + 阈值压缩。
         let previous_prepare_request = self.agent.prepare_request();
-        let request_id = session_id;
+        let request_bridge = bridge.clone();
         self.agent
             .set_prepare_request(Some(Arc::new(move |request, signal| {
                 let previous = previous_prepare_request.clone();
+                let bridge = request_bridge.clone();
                 Box::pin(async move {
-                    dispatch_local(async move {
-                        match lookup_core(request_id) {
-                            Some(core) => core.prepare_request(request, signal, previous).await,
-                            None => None,
-                        }
-                    })
-                    .await
-                    .flatten()
+                    bridge
+                        .dispatch_detached(move || async move {
+                            match lookup_core(session_id) {
+                                Some(core) => core.prepare_request(request, signal, previous).await,
+                                None => None,
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                 })
             })));
 
-        // transformContext：隐藏声明投影。
-        let previous_transform = self.agent.transform_context();
-        let hidden_id = session_id;
-        self.agent
-            .set_transform_context(Some(Arc::new(move |messages, signal| {
-                let previous = previous_transform.clone();
-                Box::pin(async move {
-                    dispatch_local(async move {
-                        match lookup_core(hidden_id) {
-                            Some(core) => {
-                                core.transform_hidden_declarations(messages, signal, previous)
-                                    .await
-                            }
-                            None => messages,
-                        }
-                    })
-                    .await
-                    .unwrap_or_default()
-                })
-            })));
-
-        // transformContext：强制系统提示投影（在隐藏声明投影之后）。
-        let previous_transform = self.agent.transform_context();
-        let forced_id = session_id;
-        self.agent
-            .set_transform_context(Some(Arc::new(move |messages, signal| {
-                let previous = previous_transform.clone();
-                Box::pin(async move {
-                    dispatch_local(async move {
-                        match lookup_core(forced_id) {
-                            Some(core) => {
-                                core.transform_forced_prompt(messages, signal, previous)
-                                    .await
-                            }
-                            None => messages,
-                        }
-                    })
-                    .await
-                    .unwrap_or_default()
-                })
-            })));
+        self.install_context_hooks(session_id, bridge.clone());
 
         // 订阅 agent 事件。
         let listener: AgentListener = Arc::new(move |event, _signal| {
+            let bridge = bridge.clone();
             Box::pin(async move {
-                dispatch_local(async move {
-                    if let Some(core) = lookup_core(session_id) {
-                        core.handle_agent_event(event).await;
-                    }
-                })
-                .await;
+                if let Err(error) = bridge
+                    .dispatch_detached(move || async move {
+                        if let Some(core) = lookup_core(session_id) {
+                            core.handle_agent_event(event).await;
+                        }
+                    })
+                    .await
+                {
+                    log_bridge_error("session event dispatch failed", error);
+                }
             })
         });
         let subscription = self.agent.subscribe(listener);

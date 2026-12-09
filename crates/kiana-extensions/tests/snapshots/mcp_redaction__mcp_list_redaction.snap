@@ -1,0 +1,53 @@
+---
+source: crates/kiana-extensions/tests/mcp_redaction.rs
+expression: output
+---
+local: disabled (codemode, global)
+  node server.mjs --api-key *** --token=*** --port 3000
+  env: {"GITHUB_TOKEN":"***","MODE":"dev"}
+remote: disabled (codemode, global)
+  https://mcp.example.com/sse
+  headers: {"Authorization":"***","X-Trace":"1","X-Cmd":"***"}
+  oauth: {"clientSecret":"***"}
+
+{
+  "servers": [
+    {
+      "name": "local",
+      "scope": "global",
+      "source": "<test-dir>/mcp.json",
+      "enabled": false,
+      "exposure": "codemode",
+      "transport": "node server.mjs --api-key *** --token=*** --port 3000",
+      "config": {
+        "env": {
+          "GITHUB_TOKEN": "***",
+          "MODE": "dev"
+        }
+      },
+      "state": "disabled",
+      "tools": []
+    },
+    {
+      "name": "remote",
+      "scope": "global",
+      "source": "<test-dir>/mcp.json",
+      "enabled": false,
+      "exposure": "codemode",
+      "transport": "https://mcp.example.com/sse",
+      "config": {
+        "headers": {
+          "Authorization": "***",
+          "X-Trace": "1",
+          "X-Cmd": "***"
+        },
+        "oauth": {
+          "clientSecret": "***"
+        }
+      },
+      "state": "disabled",
+      "tools": []
+    }
+  ],
+  "errors": []
+}

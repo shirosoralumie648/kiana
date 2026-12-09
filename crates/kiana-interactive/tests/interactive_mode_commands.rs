@@ -18,7 +18,7 @@ static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -319,14 +319,13 @@ async fn hotkeys_command_lists_the_bash_shortcuts() {
 async fn hotkeys_command_groups_fullscreen_and_session_picker_defaults() {
     let _theme = theme();
     common::run_local(async {
-        for (platform, search, previous_prompt, next_prompt) in [
+        for (platform, previous_prompt, next_prompt) in [
             (
                 "linux",
-                "Ctrl+Shift+F",
-                "Ctrl+Shift+Up/Ctrl+Up",
-                "Ctrl+Shift+Down/Ctrl+Down",
+                "Alt+M/Ctrl+Shift+Up/Ctrl+Up",
+                "Alt+N/Ctrl+Shift+Down/Ctrl+Down",
             ),
-            ("win32", "Ctrl+F", "Ctrl+Up", "Ctrl+Down"),
+            ("win32", "Alt+M/Ctrl+Up", "Alt+N/Ctrl+Down"),
         ] {
             let mut fixture = fixture().await;
             let definitions = kiana_config::keybindings::keybindings_for(
@@ -350,7 +349,7 @@ async fn hotkeys_command_groups_fullscreen_and_session_picker_defaults() {
                 !fullscreen.contains("Toggle selected session preview"),
                 "{fullscreen}"
             );
-            assert_hotkeys_row(fullscreen, search, "Find text in transcript");
+            assert_hotkeys_row(fullscreen, "Alt+//Ctrl+Shift+F", "Find text in transcript");
             assert_hotkeys_row(
                 fullscreen,
                 "Enter/Ctrl+G",
@@ -358,7 +357,7 @@ async fn hotkeys_command_groups_fullscreen_and_session_picker_defaults() {
             );
             assert_hotkeys_row(
                 fullscreen,
-                "Shift+Enter/Ctrl+Shift+G",
+                "Alt+R/Shift+Enter/Ctrl+Shift+G",
                 "Previous match while search is focused",
             );
             assert_hotkeys_row(fullscreen, "Escape", "Close focused transcript search");
@@ -685,7 +684,7 @@ async fn bash_command_cancelled_from_the_editor_keeps_cancelled_status() {
         fixture
             .mode
             .session()
-            .set_permission_mode(kiana_permissions::PermissionMode::BypassPermissions);
+            .set_permission_mode(kiana_policy::PermissionMode::BypassPermissions);
 
         fixture
             .mode
@@ -855,7 +854,7 @@ async fn settings_changes_apply_to_existing_chat_components() {
         fixture.mode.test_add_tool_component_to_chat(&tool);
 
         // Show images: true → false.
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "show images".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -889,7 +888,7 @@ async fn settings_changes_apply_to_existing_chat_components() {
         );
 
         // Image width: 60 → 80.
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "image width".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -900,7 +899,7 @@ async fn settings_changes_apply_to_existing_chat_components() {
         assert_eq!(tool.borrow().image_width_cells(), 80.0);
 
         // Output padding: 1 → 0.
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "output padding".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -921,7 +920,7 @@ async fn settings_language_change_persists_and_localizes_pending_lines() {
         let mut fixture = fixture().await;
         fixture.mode.init().await;
         common::yield_tasks(10).await;
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "language".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -979,7 +978,7 @@ async fn settings_write_error_is_reported_and_reverts_the_displayed_value() {
         fixture.mode.init().await;
         common::yield_tasks(10).await;
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "block images".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1000,7 +999,7 @@ async fn settings_write_error_is_reported_and_reverts_the_displayed_value() {
             "{selector}"
         );
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "automatic retry".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1016,7 +1015,7 @@ async fn settings_write_error_is_reported_and_reverts_the_displayed_value() {
             "{selector}"
         );
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "skip branch summary prompt".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1056,7 +1055,7 @@ async fn changing_cache_miss_setting_defers_transcript_rebuild_until_input_retur
             })
             .expect("append history message");
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "cache miss notices".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1091,7 +1090,7 @@ async fn settings_expose_retry_branch_summary_and_analytics_preferences() {
         common::yield_tasks(10).await;
 
         assert!(fixture.mode.session().auto_retry_enabled());
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "automatic retry".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1101,7 +1100,7 @@ async fn settings_expose_retry_branch_summary_and_analytics_preferences() {
         assert!(!fixture.mode.settings_manager().get_retry_enabled());
         assert!(!fixture.mode.session().auto_retry_enabled());
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "skip branch summary prompt".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1115,7 +1114,7 @@ async fn settings_expose_retry_branch_summary_and_analytics_preferences() {
                 .get_branch_summary_skip_prompt()
         );
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "anonymous usage analytics".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1135,7 +1134,7 @@ async fn settings_text_submenus_persist_shell_options() {
         fixture.mode.init().await;
         common::yield_tasks(10).await;
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "shell path".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1152,7 +1151,7 @@ async fn settings_text_submenus_persist_shell_options() {
             Some("/bin/sh".to_string())
         );
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "shell path".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1167,7 +1166,7 @@ async fn settings_text_submenus_persist_shell_options() {
             Some("/bin/sh".to_string())
         );
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "bash command prefix".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());
@@ -1184,7 +1183,7 @@ async fn settings_text_submenus_persist_shell_options() {
             Some("env KIANATEST=1".to_string())
         );
 
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(5).await;
         for character in "external editor".chars() {
             fixture.mode.test_ui_handle_input(&character.to_string());

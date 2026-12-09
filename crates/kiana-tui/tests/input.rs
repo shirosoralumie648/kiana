@@ -39,6 +39,13 @@ fn inserts_backslash_as_regular_character() {
     assert_eq!(input.get_value(), "\\x");
 }
 
+#[test]
+fn inserts_kitty_associated_text_in_single_line_input() {
+    let mut input = new_input();
+    input.handle_input("\x1b[0;;20320:22909:128512u");
+    assert_eq!(input.get_value(), "你好😀");
+}
+
 // ============================================================================
 // render
 // ============================================================================
@@ -709,6 +716,37 @@ fn positions_a_single_line_input_cursor_on_press() {
     assert_eq!(input.get_value(), "heXllo");
 }
 
+#[test]
+fn positions_the_cursor_using_the_prompt_display_width() {
+    for (prompt, width) in [("", 0), (" ", 1), ("\x1b[32m搜索\x1b[0m ", 5)] {
+        let mut input = Input::new(InputOptions {
+            prompt: Some(prompt.to_owned()),
+            ..Default::default()
+        });
+        input.set_value("a中cd");
+        input.render(20);
+        input.handle_mouse(&mouse(TuiMouseEventType::Press, width + 3, 0, 20, 1));
+        input.handle_input("X");
+        assert_eq!(input.get_value(), "a中Xcd", "prompt {prompt:?}");
+    }
+}
+
+#[test]
+fn positions_the_cursor_in_the_scrolled_window() {
+    let mut input = Input::new(InputOptions {
+        prompt: Some(" ".into()),
+        ..Default::default()
+    });
+    input.set_value("abcdefghij");
+    input.handle_input("\x05");
+    input.render(5);
+    assert_eq!(input.rendered_start_column(), 7);
+
+    input.handle_mouse(&mouse(TuiMouseEventType::Press, 2, 0, 5, 1));
+    input.handle_input("X");
+    assert_eq!(input.get_value(), "abcdefghXij");
+}
+
 // ============================================================================
 // 回归（minor）：`yankPop` 的负下标语义
 //
@@ -761,4 +799,16 @@ fn yank_pop_counts_a_negative_slice_end_from_the_end_of_the_value() {
     input.handle_input("Z");
     assert_eq!(input.get_value(), "firZstab");
     assert_eq!(input.cursor(), 4);
+}
+
+#[test]
+fn recovers_unterminated_direct_paste_into_single_line_input() {
+    let mut input = Input::default();
+    input.handle_input("\x1b[200~中\n文");
+    assert_eq!(input.get_value(), "");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = input.render(20);
+    assert_eq!(input.get_value(), "中文");
+    input.handle_input("\x1b[201~!");
+    assert_eq!(input.get_value(), "中文!");
 }

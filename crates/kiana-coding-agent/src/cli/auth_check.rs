@@ -310,7 +310,11 @@ pub(crate) async fn create_auth_model_runtime(
     ModelRuntime::create(CreateModelRuntimeOptions {
         credentials: Some(credentials),
         auth_context,
-        models_path: ModelsPathOption::Default,
+        models_path: if crate::ephemeral::EphemeralSessionGuard::active_store().is_some() {
+            ModelsPathOption::Disabled
+        } else {
+            ModelsPathOption::Default
+        },
         models_store: Some(models_store),
         allow_model_network: false,
         refresh_on_create: Some(false),

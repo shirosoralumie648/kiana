@@ -4,22 +4,6 @@
 //! TS 源：`packages/mcp/src/oauth/discovery.ts`
 //! （改编自 `modelcontextprotocol/typescript-sdk` v1.29.0 `src/client/auth.ts`，MIT，见模块底部）。
 //!
-//! # `parseWwwAuthenticate` 的正则怪癖（§27.5）
-//!
-//! TS 用 `(?:^|[,\s])NAME=(?:"([^"]*)"|([^\s,]+))`（大小写不敏感）逐字段搜索**原始头字符串**，
-//! 本模块逐项复刻，包括看起来像 bug 的行为（**不要**换成 RFC 7235 解析器）：
-//! - 名字前必须有行首、逗号或空白 → `xerror="..."` 不匹配 `error`；
-//! - `=` 两侧**不能**有空格 → `error = "x"` 解析不出；
-//! - 无引号值读到空白/逗号为止 → `error=insufficient_scopeX` 得到 `"insufficient_scopeX"`；
-//! - 引号值里的 `=`/`"` 属于值，但**后续字段的搜索仍会扫过引号内部** →
-//!   `error_description="bad scope=x"` 之后 `scope` 命中 `x"`；
-//! - `scope="a"error="b"` → `scope="a"`、`error` 缺失（`"` 后紧跟 `e` 不构成分隔符）；
-//! - `""` → `undefined`（空值不携带信息）；第一个匹配胜出（`scope="a", scope="b"` → `a`）。
-//!
-//! scheme 判定同样是原文规则：`header.trimStart().split(/\s+/, 1)[0].toLowerCase()`，必须
-//! 是 `bearer` 或 `dpop`；`Bearer,error="..."` 的第一个 token 是整个 `bearer,error="..."`，
-//! 因此返回空 challenge。
-//!
 //! # URL 语义
 //!
 //! `origin` 用 `js_origin`，逐字复刻 JS 的 `URL.origin`（`https://x.example`，无尾斜杠）：
@@ -38,18 +22,10 @@
 //! `trim_start_matches('/')`），`file://host//a`、`file:////a` 都表示不出来。受影响的是把
 //! `new URL(...)` 结果**序列化**或比较 pathname 的地方：`resourceUrlFromServerUrl`、
 //! `parseWwwAuthenticate` 的 `resourceMetadataUrl`、`selectResource` 的判定/消息。
-//! `buildAuthorizationServerDiscoveryUrls` 不受影响：`file:` 的 origin 是 `null`，两边都在
-//! 构造 base 时抛 `TypeError: Invalid URL`。`file:` URL 既不是 `MCP` 传输的合法端点（HTTP
-//! 传输要求 http(s)），`parseProtectedResourceMetadata` 也用 `safeUrl` 把 `resource` 限制为
-//! http(s)，因此现实输入到不了这些路径；`tests/fixtures/oauth_origin_golden.json` 里带
-//! `"rust"` 标签的用例把归一化后的结果钉住。
+//! `file:` URL 的 origin 不透明，因此 OAuth 发现会拒绝它。`oauth_origin_golden.json` 中的
+//! `"rust"` 用例覆盖归一化差异。
 //!
-//! 发现 URL 走 `js_url`：它复刻 `new URL(relative, base)`（WHATWG 的 relative-URL 解析），
-//! 而不是字符串拼接。二者的差别在 TS 里真实可见：第三个候选 `new URL(\`${path}/.well-known/…\`,
-//! issuer.origin)` 的 `path` 以 `//` 开头时是**协议相对**引用，会解析到**另一个主机**
-//! （`https://x.example//mcp` → `https://mcp/.well-known/openid-configuration`；`https://x.example//`
-//! → `https://.well-known/openid-configuration`），主机段非法时整个调用抛 `TypeError: Invalid URL`
-//! （`//%2F`、`//:1234`、`//a%20b` …）。
+//! 授权服务器发现用 `Url::set_path` 构造候选，路径中的 `//` 不会改变来源。
 //!
 //! `js_url` 同时补齐 WHATWG **特殊 scheme** 的路径百分号编码集合：Node 把路径里的 `^` 编码成
 //! `%5E`，`url` crate 原样保留。这是本单元唯一一处 `url` crate 与 WHATWG 的编码差异
@@ -88,7 +64,7 @@
 //!   [`discover_authorization_server_metadata`]，最后用 [`select_resource`] 校验受保护资源。
 //!   元数据允许缺失，`run_flow` 会按 `?? new URL("/authorize", ...)` / `?? new URL("/token", ...)`
 //!   回退到默认端点。
-//! - 401 路径：[`parse_www_authenticate`] 解析挑战；crate 外的 `kiana-builtin-extensions`
+//! - 401 路径：[`parse_www_authenticate`] 解析挑战；crate 外的 `kiana-extensions::builtins`
 //!   MCP OAuth 也直接调用它，把 `resourceMetadataUrl` 与 `scope` 交给授权流程。
 //! - 网络：全部经 `McpFetch`（默认 [`ReqwestFetch`]），本模块不直接使用 `reqwest`。
 //!
@@ -104,7 +80,7 @@
 //!
 //! [`parse_www_authenticate`]、[`select_resource`]、[`resource_url_from_server_url`] 与
 //! [`build_authorization_server_discovery_urls`] 是纯函数，不发请求，可独立使用；本 crate 的
-//! 集成测试直接调用它们，`kiana-builtin-extensions` 也直接使用 `parse_www_authenticate`。
+//! 集成测试直接调用它们，`kiana-extensions::builtins` 也直接使用 `parse_www_authenticate`。
 //!
 //! # 重要约束与注意事项
 //!
@@ -126,13 +102,21 @@ use std::sync::Arc;
 
 use url::Url;
 
-use crate::auth_provider::{FetchInit, FetchResponse, JsHeaders, McpFetch, ReqwestFetch};
+use crate::auth_provider::{
+    FetchInit, FetchResponse, JsHeaders, MAX_OAUTH_RESPONSE_BODY_BYTES, McpFetch, ReqwestFetch,
+    validate_remote_target,
+};
 use crate::oauth::errors::{OAuthFailure, OAuthIssuerMismatchError};
+use crate::oauth::flow::secure_endpoint;
 use crate::oauth::types::{
-    AuthorizationServerMetadata, OAuthChallenge, OAuthProtectedResourceMetadata, OAuthServerInfo,
+    AuthorizationServerMetadata, OAuthProtectedResourceMetadata, OAuthServerInfo,
     parse_authorization_server_metadata, parse_protected_resource_metadata,
 };
 use crate::protocol_types::LATEST_PROTOCOL_VERSION;
+
+mod challenge;
+
+pub use challenge::{field, parse_www_authenticate};
 
 /// 默认的 `McpFetch`（TS 的 `globalThis.fetch`；Rust 侧是 [`ReqwestFetch`]）。
 ///
@@ -174,213 +158,50 @@ pub fn path_suffix(pathname: &str) -> &str {
     pathname.strip_suffix('/').unwrap_or(pathname)
 }
 
-/// `header.trimStart()`（ECMAScript 的 `WhiteSpace` + `LineTerminator`）。
-fn trim_start_js(text: &str) -> &str {
-    let start = text
-        .char_indices()
-        .find(|(_, ch)| !is_js_whitespace(*ch))
-        .map(|(index, _)| index)
-        .unwrap_or(text.len());
-    &text[start..]
-}
-
-/// `\s`（JS 正则，不含 `u` 标志）：`[\t\n\v\f\r    -     　﻿]`。
-fn is_js_whitespace(ch: char) -> bool {
-    matches!(
-        ch,
-        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
-/// 逐字符匹配 TS 的 `[,\s]`。
-fn is_field_separator(ch: char) -> bool {
-    ch == ',' || is_js_whitespace(ch)
-}
-
-/// `field(header, name)`：`(?:^|[,\s])NAME=(?:"([^"]*)"|([^\s,]+))`（大小写不敏感）。
-///
-/// 返回第 1 组（引号内）或第 2 组（无引号 token）；`""` → `None`（与 TS 的
-/// `match?.[1] || match?.[2] || undefined` 一致：空串落到下一项，最终 `undefined`）。
-///
-/// **只认第一个匹配位置**：正则引擎在该位置匹配成功（哪怕第 1 组为空）后就不再向后搜索，
-/// 因此 `error="" scope, error=x` 的 `error` 是 `undefined` 而不是后面那个 `x`。
-pub fn field(header: &str, name: &str) -> Option<String> {
-    // `name` 是内部常量（`resource_metadata`/`scope`/`error`/`error_description`），但 TS 把它
-    // 插进 `new RegExp` 的源码里，正则元字符会被解释。这里保持同样语义。
-    let name_chars: Vec<char> = name.chars().collect();
-    let haystack: Vec<char> = header.chars().collect();
-    for start in 0..haystack.len() {
-        if let Some(value) = match_at(&haystack, start, &name_chars) {
-            return value;
-        }
-    }
-    None
-}
-
-/// 尝试在 `haystack[at..]` 匹配 `(?:^|[,\s])NAME=(?:"([^"]*)"|([^\s,]+))`。
-///
-/// 返回 `None` 表示该位置不匹配；`Some(value)` 表示匹配成功（`value` 即 `field` 的返回值，
-/// 带引号的空值是 `Some(None)`）。
-fn match_at(haystack: &[char], at: usize, name: &[char]) -> Option<Option<String>> {
-    let mut cursor = at;
-    // `(?:^|[,\s])`
-    if at != 0 {
-        let previous = haystack[at - 1];
-        if !is_field_separator(previous) {
-            return None;
-        }
-    }
-    // NAME（大小写不敏感）
-    for letter in name {
-        let candidate = haystack.get(cursor)?;
-        if !chars_equal_ignore_case(*candidate, *letter) {
-            return None;
-        }
-        cursor += 1;
-    }
-    // `=`
-    if *haystack.get(cursor)? != '=' {
-        return None;
-    }
-    cursor += 1;
-    // `"([^"]*)"`：先试带引号的分支（`""` 匹配成功但值是空串 → `undefined`）。
-    if haystack.get(cursor) == Some(&'"')
-        && let Some(close) = haystack[cursor + 1..].iter().position(|ch| *ch == '"')
-    {
-        let value: String = haystack[cursor + 1..cursor + 1 + close].iter().collect();
-        // `match?.[1] || match?.[2] || undefined`：空串 → 第 2 组不存在 → None。
-        return Some((!value.is_empty()).then_some(value));
-    }
-    // `([^\s,]+)`：没有闭合引号时正则回溯到这个分支，从开引号处开始吃 token
-    // （实测 TS：`error="abc` → `"abc`、`error="a b` → `"a`、`error="` → `"`）。
-    let value_start = cursor;
-    let mut end = value_start;
-    while let Some(ch) = haystack.get(end) {
-        // `\s` 的集合见 `is_js_whitespace`（`\u{85}` NEL 在 JS 正则里**不是** `\s`）。
-        if is_js_whitespace(*ch) || *ch == ',' {
-            break;
-        }
-        end += 1;
-    }
-    if end == value_start {
-        return None;
-    }
-    Some(Some(haystack[value_start..end].iter().collect()))
-}
-
-/// JS 正则 `/i` **不带 `u` 标志**时的 canonicalize（ECMA-262 `Canonicalize`）。
-///
-/// 规则（逐字）：`ch.toUpperCase()` 必须是**单个 code unit**，否则原样返回；再若
-/// `ch` 的 code unit ≥ 128 而大写结果的 code unit < 128，也原样返回（因此 `ſ`~`s`、
-/// `K`(U+212A)~`k` **不**成立 —— V8 实测如此）。
-fn canonicalize(ch: char) -> char {
-    let upper: Vec<char> = ch.to_uppercase().collect();
-    if upper.len() != 1 {
-        return ch;
-    }
-    let upper = upper[0];
-    if (ch as u32) >= 128 && (upper as u32) < 128 {
-        return ch;
-    }
-    upper
-}
-
-/// `/i` 下的字符相等：两侧各自 canonicalize 后比较。
-fn chars_equal_ignore_case(a: char, b: char) -> bool {
-    a == b || canonicalize(a) == canonicalize(b)
-}
-
-/// `parseWwwAuthenticate(header)`。
-///
-/// 返回的结构**总有**四个键（`None` 即 TS 的 `undefined`，`JSON.stringify` 会省略）。
-/// `null`/空串 → 空 challenge。
-pub fn parse_www_authenticate(header: Option<&str>) -> OAuthChallenge {
-    let Some(header) = header.filter(|text| !text.is_empty()) else {
-        return OAuthChallenge::default();
-    };
-    // 空串与缺失都归一成空 challenge；接着先判定 scheme，只有 bearer/dpop 才继续解析参数，
-    // 因此 `Basic realm="x"` 这类挑战连 `scope` 都不会被扫描。
-    // `header.trimStart().split(/\s+/, 1)[0]?.toLowerCase()`
-    let trimmed = trim_start_js(header);
-    let scheme: String = trimmed
-        .split(is_js_whitespace)
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    if scheme != "bearer" && scheme != "dpop" {
-        return OAuthChallenge::default();
-    }
-    // 四个字段各自在**原始** header 上独立搜索（见 [`field`]），不做 token 切分；
-    // `resource_metadata` 的 URL 解析失败只丢弃该字段，不影响其余三个。
-    let resource_metadata = field(header, "resource_metadata");
-    let mut resource_metadata_url = None;
-    if let Some(resource_metadata) = resource_metadata {
-        // `new URL(...)` 失败被吞掉（`try {} catch {}`）。
-        resource_metadata_url = new_url(&resource_metadata).ok();
-    }
-    OAuthChallenge {
-        resource_metadata_url,
-        scope: field(header, "scope"),
-        error: field(header, "error"),
-        error_description: field(header, "error_description"),
-    }
-}
-
-/// `fetchMetadata(url, fetch, protocolVersion, signal)`：GET + 两个头。
-///
-/// TS 把 `{ headers: { Accept, "MCP-Protocol-Version" } }` 交给 `fetch`，`Request` 构造时按
-/// `new Headers(record)` 逐对 `append`。非法值（`\n`/`\r`/`\0`、非 ByteString）在**发请求前**
-/// 抛 `TypeError`（消息前缀 `Headers.append:`，逐字与 Node 相同），底层 `fetch` 不会被调用。
-/// 这里必须显式构造 [`JsHeaders`]：`FetchInit::header` 是 builder 风格，会吞掉 `Headers.set`
-/// 的错误，把非法值静默丢掉。错误经 `From<McpTransportError>` 变成 `TypeError`，名字与消息
-/// 都保留。
-///
-/// 与自定义 `McpFetch` 的唯一差别：TS 里头记录只是交给 fetch 实现的普通对象，是否校验取决于
-/// 该实现；Rust 的 [`FetchInit`] 用 [`JsHeaders`] 持有头，非法头**根本无法**进入请求，因此校验
-/// 固定在构造处（默认 `fetch` 的行为）。
-///
-/// `signal` 只是放进 [`FetchInit`]；本函数不等待取消，也不检查令牌状态——是否中断由传入的
-/// `McpFetch` 实现决定（默认实现见 [`ReqwestFetch`]，被取消时返回 `AbortError` 等价的传输错误）。
+/// GETs a secure metadata endpoint with the JSON and MCP protocol headers.
+/// Invalid header values fail before dispatch. The fetch implementation handles cancellation.
 pub async fn fetch_metadata(
     url: &Url,
     fetch: &Arc<dyn McpFetch>,
     protocol_version: &str,
     signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<FetchResponse, OAuthFailure> {
+    fetch_metadata_from(url, url, fetch, protocol_version, signal).await
+}
+
+async fn fetch_metadata_from(
+    source: &Url,
+    url: &Url,
+    fetch: &Arc<dyn McpFetch>,
+    protocol_version: &str,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<FetchResponse, OAuthFailure> {
+    let url = secure_endpoint(url.as_str())?;
     let headers = JsHeaders::from_pairs([
         ("Accept", "application/json"),
         ("MCP-Protocol-Version", protocol_version),
     ])?;
-    let init = FetchInit::get()
+    let mut init = FetchInit::get()
         .with_headers(headers)
         .with_signal(signal.cloned());
-    Ok(fetch.fetch(url, init).await?)
+    init.oauth_metadata = true;
+    Ok(fetch.fetch_with_source(source, &url, init).await?)
 }
 
-/// `new URL(...)` 失败：Node 报 `TypeError: Invalid URL`（逐字）。
-fn invalid_url() -> OAuthFailure {
-    OAuthFailure::type_error("Invalid URL")
+/// 忽略原始 URL 的内容，以免把其中的凭据带入错误消息。
+pub(super) fn invalid_url(field: &str) -> OAuthFailure {
+    OAuthFailure::type_error(format!(
+        "The OAuth URL is invalid. Check the {field} used for MCP sign-in. Supply a complete HTTPS URL, or an HTTP URL for a local loopback service."
+    ))
 }
 
-/// `new URL(input)`：WHATWG 绝对 URL 解析，失败是 `TypeError: Invalid URL`。
-///
-/// 见 `js_url` 的模块文档。
-fn new_url(input: &str) -> Result<Url, OAuthFailure> {
-    js_url::parse(input).map_err(|_| invalid_url())
+fn new_url(input: &str, field: &str) -> Result<Url, OAuthFailure> {
+    js_url::parse(input).map_err(|_| invalid_url(field))
 }
 
-/// `new URL(relative, base)`：WHATWG relative-URL 解析（`base` 必须是已解析的 URL）。
-///
-/// 见 `js_url` 的模块文档。
 fn new_url_relative(base: &Url, relative: &str) -> Result<Url, OAuthFailure> {
-    js_url::parse_relative(base, relative).map_err(|_| invalid_url())
+    js_url::parse_relative(base, relative)
+        .map_err(|_| invalid_url("base URL used to discover server metadata"))
 }
 
 /// JS 的 `URL.origin`（HTML 的 origin 序列化），返回 `"null"` 表示不透明 origin。
@@ -404,32 +225,26 @@ fn js_origin(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
-/// `new URL(relative, url.origin)` 的 base：TS 的 `origin` 是 `scheme://host[:port]` 字符串
-/// （不透明 origin 是 `"null"`，用作 base 时抛 `TypeError: Invalid URL`）。
-///
-/// 非 `blob:` URL 直接由已解析的 [`Url`] 改出 base（清掉 userinfo/path/query/fragment），
-/// **不**重新解析 `origin().ascii_serialization()`：那个字符串对 `.well-known` 这类主机只是
-/// 文本，重新解析会多走一遍 `idna`，失败面比 TS 大。
-///
-/// `blob:` URL 是 cannot-be-a-base，`set_path("/")` 只会把路径写成 `%2F`（得到 `blob:%2F`），
-/// 因此必须像 TS 一样从 origin **字符串**重建 base——这也是 `blob:https://host/uuid` 的发现
-/// 请求落在 `https://host/...` 的唯一途径。
+/// 从服务器 origin 构造发现请求的 base，拒绝不透明 origin。
+/// 普通 URL 直接清除路径、凭据、查询和片段，避免重复进行 IDNA 解析。
+/// `blob:` URL 需要用内层 origin 重建 base。
 fn origin_base(url: &Url) -> Result<Url, OAuthFailure> {
     let origin = js_origin(url);
+    let invalid_origin = || invalid_url("server origin used to discover OAuth metadata");
     if origin == "null" {
         // 不透明 origin（非特殊 scheme、`file:`、`blob:` 的非 http(s) 内层）：
         // `new URL(rel, "null")` 抛 TypeError。
-        return Err(invalid_url());
+        return Err(invalid_origin());
     }
     if url.scheme() == "blob" {
-        return new_url(&origin);
+        return js_url::parse(&origin).map_err(|_| invalid_origin());
     }
     let mut base = url.clone();
     base.set_path("/");
     base.set_query(None);
     base.set_fragment(None);
-    base.set_username("").map_err(|_| invalid_url())?;
-    base.set_password(None).map_err(|_| invalid_url())?;
+    base.set_username("").map_err(|_| invalid_origin())?;
+    base.set_password(None).map_err(|_| invalid_origin())?;
     Ok(base)
 }
 
@@ -661,62 +476,52 @@ impl std::fmt::Debug for DiscoverProtectedResourceOptions {
     }
 }
 
-/// `discoverProtectedResourceMetadata(serverUrl, options?)`。
-///
-/// 1. `server = new URL(serverUrl)`；首个 URL 是 `options.resourceMetadataUrl`，否则
-///    `{origin}/.well-known/oauth-protected-resource{pathSuffix(server.pathname)}`；
-/// 2. 未显式给 URL、`pathname !== "/"` 且首个响应是 discovery miss → 丢弃响应后重试裸路径；
-/// 3. 非 ok → `HTTP {status} loading OAuth protected resource metadata`；
-/// 4. `parseProtectedResourceMetadata(await response.json())`（JSON 解析失败是 `SyntaxError`）。
-///
-/// `serverUrl` 解析失败是 `TypeError`（TS 的 `new URL(serverUrl)`）。
+/// Discovers protected-resource metadata over HTTPS or HTTP loopback.
+/// An automatically derived, path-specific candidate can fall back to the root well-known URL.
 pub async fn discover_protected_resource_metadata(
     server_url: impl AsRef<str>,
     options: &DiscoverProtectedResourceOptions,
 ) -> Result<OAuthProtectedResourceMetadata, OAuthFailure> {
     let server_url = server_url.as_ref();
-    // 阶段 1：解析 serverUrl。失败即 `TypeError: Invalid URL`（TS 的 `new URL(serverUrl)`），
-    // 此时一个请求都不会发出。协议版本与 HTTP 栈也在这里定下缺省值。
-    let server = new_url(server_url)?;
+    let server = new_url(server_url, "MCP server URL")?;
+    let source = origin_base(&server)?;
     let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
     let version = options
         .protocol_version
         .clone()
         .unwrap_or_else(|| LATEST_PROTOCOL_VERSION.to_owned());
-    // 阶段 2：确定第一个候选。显式 URL 原样使用（也因此禁用回退）；否则由 origin 拼上
-    // well-known 路径与去掉一个尾斜杠的 pathname——`origin_base` 会去掉 userinfo，所以发现
-    // 请求不带凭据；路径沿用 URL 解析后的形态（`^` 此时已是 `%5E`）。
     let first_url = match &options.resource_metadata_url {
         Some(url) => url.clone(),
         None => new_url_relative(
-            &origin_base(&server)?,
+            &source,
             &format!(
                 "/.well-known/oauth-protected-resource{}",
                 path_suffix(server.path())
             ),
         )?,
     };
-    let mut response =
-        fetch_metadata(&first_url, &fetch, &version, options.signal.as_ref()).await?;
-    // 阶段 3：只有"自动推导 + 非根路径 + 首个响应是 4xx/502"才回退到裸路径；显式 URL 与
-    // 根路径都不重试。重试前先丢弃旧响应体（见 [`discard`]）。
+    let mut response = fetch_metadata_from(
+        &source,
+        &first_url,
+        &fetch,
+        &version,
+        options.signal.as_ref(),
+    )
+    .await?;
     if options.resource_metadata_url.is_none()
         && server.path() != "/"
         && is_discovery_miss(response.status())
     {
         discard(Some(response)).await;
-        response = fetch_metadata(
-            &new_url_relative(
-                &origin_base(&server)?,
-                "/.well-known/oauth-protected-resource",
-            )?,
+        response = fetch_metadata_from(
+            &source,
+            &new_url_relative(&source, "/.well-known/oauth-protected-resource")?,
             &fetch,
             &version,
             options.signal.as_ref(),
         )
         .await?;
     }
-    // 阶段 4：回退后仍非 2xx 就是终止性错误；消息只带状态码，响应体不进入消息。
     if !response.ok() {
         let status = response.status();
         discard(Some(response)).await;
@@ -724,9 +529,9 @@ pub async fn discover_protected_resource_metadata(
             "HTTP {status} loading OAuth protected resource metadata"
         )));
     }
-    // 阶段 5：JSON 解析失败是 `SyntaxError`（`McpTransportError`），字段校验失败是
-    // `Invalid …` 普通错误；本函数两者都不吞，直接上抛。
-    let value = response.json().await?;
+    let value = response
+        .read_bounded_json(MAX_OAUTH_RESPONSE_BODY_BYTES)
+        .await?;
     parse_protected_resource_metadata(&value)
 }
 
@@ -763,36 +568,44 @@ impl DiscoveryUrlKind {
 /// 依次是：
 /// 1. `{origin}/.well-known/oauth-authorization-server{path}`（`oauth`）；
 /// 2. `{origin}/.well-known/openid-configuration{path}`（`oidc`）；
-/// 3. 仅当 `path` 非空：`new URL(\`{path}/.well-known/openid-configuration\`, origin)`（`oidc`）。
-///
-/// 第 3 条是**相对引用**：`path` 以 `//` 开头时它会换主机（`https://x.example//mcp` →
-/// `https://mcp/…`），主机段非法时抛 `TypeError`（见 `js_url`）。
-/// 前两条以 `/.well-known/…` 开头，相对解析的结果等于 `origin + path`。
+/// 3. 仅当 `path` 非空：`{origin}{path}/.well-known/openid-configuration`（`oidc`）。
 ///
 /// `path = pathSuffix(issuer.pathname)`（去掉恰好一个尾斜杠）。`issuer` 解析失败是 `TypeError`。
 pub fn build_authorization_server_discovery_urls(
     authorization_server_url: impl AsRef<str>,
 ) -> Result<Vec<DiscoveryUrl>, OAuthFailure> {
-    let issuer = new_url(authorization_server_url.as_ref())?;
+    let issuer = new_url(
+        authorization_server_url.as_ref(),
+        "authorization server URL",
+    )?;
     let base = origin_base(&issuer)?;
-    let path = path_suffix(issuer.path()).to_owned();
+    let path = path_suffix(issuer.path());
+    let with_path = |path: String| {
+        let mut url = base.clone();
+        url.set_path(&path);
+        url
+    };
     let mut urls = vec![
         DiscoveryUrl {
-            url: new_url_relative(
-                &base,
-                &format!("/.well-known/oauth-authorization-server{path}"),
-            )?,
+            url: with_path(format!("/.well-known/oauth-authorization-server{path}")),
             kind: DiscoveryUrlKind::OAuth,
         },
         DiscoveryUrl {
-            url: new_url_relative(&base, &format!("/.well-known/openid-configuration{path}"))?,
+            url: with_path(format!("/.well-known/openid-configuration{path}")),
             kind: DiscoveryUrlKind::Oidc,
         },
     ];
     // 根路径时 `path` 为空，第三条会与第二条完全相同，因此不添加。
     if !path.is_empty() {
+        let inner;
+        let path = if issuer.scheme() == "blob" {
+            inner = new_url(issuer.path(), "embedded authorization server URL")?;
+            path_suffix(inner.path())
+        } else {
+            path
+        };
         urls.push(DiscoveryUrl {
-            url: new_url_relative(&base, &format!("{path}/.well-known/openid-configuration"))?,
+            url: with_path(format!("{path}/.well-known/openid-configuration")),
             kind: DiscoveryUrlKind::Oidc,
         });
     }
@@ -845,6 +658,20 @@ pub async fn discover_authorization_server_metadata(
     options: &DiscoverAuthorizationServerOptions,
 ) -> Result<Option<AuthorizationServerMetadata>, OAuthFailure> {
     let authorization_server_url = authorization_server_url.as_ref();
+    let issuer = new_url(authorization_server_url, "authorization server URL")?;
+    discover_authorization_server_metadata_from(
+        &origin_base(&issuer)?,
+        authorization_server_url,
+        options,
+    )
+    .await
+}
+
+async fn discover_authorization_server_metadata_from(
+    source: &Url,
+    authorization_server_url: &str,
+    options: &DiscoverAuthorizationServerOptions,
+) -> Result<Option<AuthorizationServerMetadata>, OAuthFailure> {
     let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
     let version = options
         .protocol_version
@@ -854,8 +681,14 @@ pub async fn discover_authorization_server_metadata(
     // 候选的网络失败经 `?` 中断整个循环；已拿到 2xx 后的 JSON/字段解析失败与 issuer 不匹配
     // 同样立即上抛，都不会退到后续候选。
     for candidate in build_authorization_server_discovery_urls(authorization_server_url)? {
-        let mut response =
-            fetch_metadata(&candidate.url, &fetch, &version, options.signal.as_ref()).await?;
+        let mut response = fetch_metadata_from(
+            source,
+            &candidate.url,
+            &fetch,
+            &version,
+            options.signal.as_ref(),
+        )
+        .await?;
         // 先丢弃响应体再分类：miss 继续下一个候选，其它状态立即以
         // `HTTP {status} loading authorization server metadata from {候选 href}` 终止。
         if !response.ok() {
@@ -869,7 +702,9 @@ pub async fn discover_authorization_server_metadata(
                 candidate.url.as_str()
             )));
         }
-        let value = response.json().await?;
+        let value = response
+            .read_bounded_json(MAX_OAUTH_RESPONSE_BODY_BYTES)
+            .await?;
         let metadata = parse_authorization_server_metadata(&value)?;
         if !options.skip_issuer_validation {
             let expected = authorization_server_url;
@@ -924,24 +759,14 @@ impl std::fmt::Debug for DiscoverOAuthServerInfoOptions {
     }
 }
 
-/// `discoverOAuthServerInfo(serverUrl, options?)`。
-///
-/// - 受保护资源发现失败时吞掉错误（`TypeError` 例外，向上传播），`resourceMetadata` 保持
-///   `None`（元数据非法也走这条路）。
-/// - 给了 `authorizationServerMetadataUrl` 时用 [`LATEST_PROTOCOL_VERSION`] 取该文档，非 ok →
-///   `` HTTP {status} loading authorization server metadata from {url} ``；**不**校验 issuer；
-///   返回 `authorizationServerUrl = metadata.issuer`。
-/// - 否则 `authorizationServerUrl = resourceMetadata?.authorization_servers?.[0] ??
-///   String(new URL("/", serverUrl))`（带尾斜杠的 origin），再按需发现授权服务器元数据。
-///
-/// 顺序固定：即使给了 `authorization_server_metadata_url`，也会**先**做受保护资源发现
-/// （结果仍进入返回值，错误仍按上面的规则吞或抛），然后才取配置文档；此时完全跳过授权
-/// 服务器 well-known 发现。
+/// 先发现受保护资源，再读取显式配置的授权服务器文档或执行 well-known 发现。
+/// 受保护资源发现的类型错误和不安全端点错误会中断整条流程。
 pub async fn discover_oauth_server_info(
     server_url: impl AsRef<str>,
     options: &DiscoverOAuthServerInfoOptions,
 ) -> Result<OAuthServerInfo, OAuthFailure> {
     let server_url = server_url.as_ref();
+    let source = new_url(server_url, "MCP server URL")?;
     let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
     // 阶段 1：受保护资源发现。这里没有 protocolVersion 选项，传 `None` 即
     // LATEST_PROTOCOL_VERSION；`resource_metadata_url` 原样透传（有值时禁用回退）。
@@ -958,10 +783,7 @@ pub async fn discover_oauth_server_info(
     {
         Ok(metadata) => Some(metadata),
         Err(error) => {
-            // `error instanceof TypeError` → 重新抛出；其余吞掉。
-            // 于是 HTTP 非 2xx、`SyntaxError`、`Invalid …` 都变成"没有资源元数据"，
-            // 后续继续做授权服务器发现。
-            if error.is_type_error() {
+            if error.is_type_error() || error.as_insecure_endpoint().is_some() {
                 return Err(error);
             }
             None
@@ -970,29 +792,14 @@ pub async fn discover_oauth_server_info(
     // 阶段 2a：配置了元数据文档时以它为准——跳过授权服务器 well-known 发现，也跳过 issuer
     // 校验（配置输入被视为可信）；请求固定用 LATEST_PROTOCOL_VERSION。
     if let Some(url) = &options.authorization_server_metadata_url {
-        let mut response = fetch_metadata(
+        return load_explicit_authorization_server_metadata(
+            &source,
             url,
             &fetch,
-            LATEST_PROTOCOL_VERSION,
             options.signal.as_ref(),
-        )
-        .await?;
-        if !response.ok() {
-            let status = response.status();
-            discard(Some(response)).await;
-            return Err(OAuthFailure::error(format!(
-                "HTTP {status} loading authorization server metadata from {}",
-                url.as_str()
-            )));
-        }
-        let value = response.json().await?;
-        let metadata = parse_authorization_server_metadata(&value)?;
-        let authorization_server_url = metadata.issuer().unwrap_or_default().to_owned();
-        return Ok(OAuthServerInfo {
-            authorization_server_url,
-            authorization_server_metadata: Some(metadata),
             resource_metadata,
-        });
+        )
+        .await;
     }
     // 阶段 2b：优先用资源元数据广告的第一个授权服务器（原样字符串，不做 URL 规范化）；
     // 没有可用项时回退到 `String(new URL("/", serverUrl))`——带尾斜杠的根 URL，保留 userinfo
@@ -1001,19 +808,24 @@ pub async fn discover_oauth_server_info(
         .as_ref()
         .and_then(OAuthProtectedResourceMetadata::first_authorization_server)
     {
-        Some(url) => url.to_owned(),
+        Some(url) => {
+            validate_remote_target(&source, &secure_endpoint(url)?)
+                .map_err(OAuthFailure::type_error)?;
+            url.to_owned()
+        }
         // `String(new URL("/", serverUrl))`：带尾斜杠的 origin（含 userinfo/端口，`file:` 例外）。
         None => {
-            let server = new_url(server_url)?;
-            let mut root = js_url::parse_relative(&server, "/").map_err(|_| invalid_url())?;
+            let mut root = new_url_relative(&source, "/")?;
             root.set_fragment(None);
             root.set_query(None);
+            let _ = secure_endpoint(root.as_str())?;
             root.as_str().to_owned()
         }
     };
     // 阶段 3：授权服务器发现。TypeError、非 miss 的 HTTP 状态与 issuer 不匹配都不再被吞；
     // 全部候选 miss 时 metadata 为 `None`，但 authorization_server_url 仍照常返回。
-    let authorization_server_metadata = discover_authorization_server_metadata(
+    let authorization_server_metadata = discover_authorization_server_metadata_from(
+        &source,
         &authorization_server_url,
         &DiscoverAuthorizationServerOptions {
             fetch: options.fetch.clone(),
@@ -1030,12 +842,43 @@ pub async fn discover_oauth_server_info(
     })
 }
 
+async fn load_explicit_authorization_server_metadata(
+    source: &Url,
+    url: &Url,
+    fetch: &Arc<dyn McpFetch>,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+    resource_metadata: Option<OAuthProtectedResourceMetadata>,
+) -> Result<OAuthServerInfo, OAuthFailure> {
+    let mut response =
+        fetch_metadata_from(source, url, fetch, LATEST_PROTOCOL_VERSION, signal).await?;
+    if !response.ok() {
+        let status = response.status();
+        discard(Some(response)).await;
+        return Err(OAuthFailure::error(format!(
+            "HTTP {status} loading authorization server metadata from {}",
+            url.as_str()
+        )));
+    }
+    let value = response
+        .read_bounded_json(MAX_OAUTH_RESPONSE_BODY_BYTES)
+        .await?;
+    let metadata = parse_authorization_server_metadata(&value)?;
+    let authorization_server_url = metadata.issuer().unwrap_or_default().to_owned();
+    validate_remote_target(source, &secure_endpoint(&authorization_server_url)?)
+        .map_err(OAuthFailure::type_error)?;
+    Ok(OAuthServerInfo {
+        authorization_server_url,
+        authorization_server_metadata: Some(metadata),
+        resource_metadata,
+    })
+}
+
 /// `resourceUrlFromServerUrl(value)`：`new URL(value)` 且清掉 `hash`。
 ///
 /// query 原样保留；`new URL` 完成的规范化（scheme/host 大小写、点段、默认端口）都会保留在
 /// 返回值里。解析失败是 `TypeError`（TS 的 `new URL`）。
 pub fn resource_url_from_server_url(value: impl AsRef<str>) -> Result<Url, OAuthFailure> {
-    let mut url = new_url(value.as_ref())?;
+    let mut url = new_url(value.as_ref(), "MCP server URL")?;
     url.set_fragment(None);
     Ok(url)
 }
@@ -1054,12 +897,10 @@ pub fn select_resource(
     let Some(metadata) = metadata else {
         return Ok(None);
     };
-    // TS 先 `resourceUrlFromServerUrl(serverUrl)` 再 `new URL(metadata.resource)`：后者在
-    // `resource` 缺失时得到 `new URL(undefined)` → `TypeError: Invalid URL`（`String(undefined)`
-    // 是 `"undefined"`，不是合法 URL）。这里照抄，包括求值顺序。
+    // 先解析配置的服务器地址，再校验服务端提供的 resource 地址。
     let requested = resource_url_from_server_url(server_url)?;
     let resource = kiana_json::js_string::js_string(metadata.get("resource"));
-    let configured = new_url(&resource)?;
+    let configured = new_url(&resource, "resource URL in the protected resource metadata")?;
     let mismatch = || {
         OAuthFailure::error(format!(
             "Protected resource {resource} does not match MCP server {}",
@@ -1099,106 +940,6 @@ pub fn select_resource(
 mod tests {
     use super::*;
     use serde_json::Value;
-
-    /// §27.5 的向量（本机 Node 26 实测，见 `tests/fixtures/oauth_www_authenticate_golden.json`）。
-    #[test]
-    fn www_authenticate_vectors_match_the_ts_implementation() {
-        let challenge = parse_www_authenticate(Some(
-            "Bearer resource_metadata=\"https://auth.example/.well-known/oauth-protected-resource\", \
-             scope=\"repo read\"",
-        ));
-        assert_eq!(
-            challenge.resource_metadata_url.as_ref().map(Url::as_str),
-            Some("https://auth.example/.well-known/oauth-protected-resource")
-        );
-        assert_eq!(challenge.scope.as_deref(), Some("repo read"));
-        assert!(challenge.error.is_none());
-        assert!(challenge.error_description.is_none());
-
-        let challenge = parse_www_authenticate(Some(
-            "Bearer error=\"insufficient_scope\", scope=\"repo admin\", error_description=\"need admin\"",
-        ));
-        assert_eq!(challenge.scope.as_deref(), Some("repo admin"));
-        assert_eq!(challenge.error.as_deref(), Some("insufficient_scope"));
-        assert_eq!(challenge.error_description.as_deref(), Some("need admin"));
-
-        // scheme 不是 bearer/dpop → 空对象。
-        assert_eq!(
-            parse_www_authenticate(Some("Basic realm=\"x\"")),
-            OAuthChallenge::default()
-        );
-        assert_eq!(
-            parse_www_authenticate(Some("Bearer,error=\"insufficient_scope\"")),
-            OAuthChallenge::default()
-        );
-        assert_eq!(
-            parse_www_authenticate(Some("xerror=\"insufficient_scope\"")),
-            OAuthChallenge::default()
-        );
-
-        // 空值视为缺省；解析失败的 URL 被吞掉。
-        let challenge = parse_www_authenticate(Some("Bearer scope=\"\""));
-        assert!(challenge.scope.is_none());
-        let challenge = parse_www_authenticate(Some("dpop resource_metadata=\"not a url\""));
-        assert!(challenge.resource_metadata_url.is_none());
-        assert!(challenge.scope.is_none());
-
-        // 无引号值可解析；`=` 两侧不能有空格；无尾边界检查。
-        let challenge = parse_www_authenticate(Some("bearer error=insufficient_scope"));
-        assert_eq!(challenge.error.as_deref(), Some("insufficient_scope"));
-        let challenge = parse_www_authenticate(Some("Bearer error = \"insufficient_scope\""));
-        assert!(challenge.error.is_none());
-        let challenge = parse_www_authenticate(Some("Bearer error=insufficient_scopeX"));
-        assert_eq!(challenge.error.as_deref(), Some("insufficient_scopeX"));
-
-        // 后续字段搜索会扫过引号内部。
-        let challenge = parse_www_authenticate(Some("Bearer error_description=\"bad scope=x\""));
-        assert_eq!(challenge.error_description.as_deref(), Some("bad scope=x"));
-        assert_eq!(challenge.scope.as_deref(), Some("x\""));
-        // `"` 后紧跟字母不构成分隔符。
-        let challenge = parse_www_authenticate(Some("Bearer scope=\"a\"error=\"b\""));
-        assert_eq!(challenge.scope.as_deref(), Some("a"));
-        assert!(challenge.error.is_none());
-
-        // 大小写不敏感；首尾空白；制表符分隔。
-        let challenge = parse_www_authenticate(Some("BEARER SCOPE=\"a b\""));
-        assert_eq!(challenge.scope.as_deref(), Some("a b"));
-        let challenge = parse_www_authenticate(Some("   Bearer error=\"x\""));
-        assert_eq!(challenge.error.as_deref(), Some("x"));
-        let challenge = parse_www_authenticate(Some("Bearer\t error=\"x\""));
-        assert_eq!(challenge.error.as_deref(), Some("x"));
-
-        // 第一个匹配胜出。
-        let challenge = parse_www_authenticate(Some("Bearer scope=\"repo read\", scope=\"other\""));
-        assert_eq!(challenge.scope.as_deref(), Some("repo read"));
-        // 名字前必须是行首/逗号/空白。
-        let challenge = parse_www_authenticate(Some(
-            "Bearer Xresource_metadata=\"https://evil\" resource_metadata=\"https://ok.example/meta\"",
-        ));
-        assert_eq!(
-            challenge.resource_metadata_url.as_ref().map(Url::as_str),
-            Some("https://ok.example/meta")
-        );
-    }
-
-    #[test]
-    fn www_authenticate_handles_null_and_empty_headers() {
-        assert_eq!(parse_www_authenticate(None), OAuthChallenge::default());
-        assert_eq!(parse_www_authenticate(Some("")), OAuthChallenge::default());
-        // 只有 scheme、没有参数。
-        let challenge = parse_www_authenticate(Some("Bearer"));
-        assert_eq!(challenge, OAuthChallenge::default());
-    }
-
-    #[test]
-    fn field_returns_none_for_empty_quoted_values() {
-        assert_eq!(field("error=\"\"", "error"), None);
-        assert_eq!(field("error=\"\"", "error"), None::<String>);
-        assert_eq!(field("error", "error"), None);
-        assert_eq!(field("error =x", "error"), None);
-        assert_eq!(field(",error=x", "error"), Some("x".to_owned()));
-        assert_eq!(field("x=1 error=x", "error"), Some("x".to_owned()));
-    }
 
     #[test]
     fn path_suffix_strips_exactly_one_trailing_slash() {

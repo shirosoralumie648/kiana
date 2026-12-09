@@ -75,18 +75,16 @@ use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::{
     CommandTransport, ComposeShellScriptOptions, ShellConfig, ShellConfigError, ShellCwdState,
     compose_shell_script, get_shell_config, get_shell_env, kill_process_tree, shell_argv,
-    shell_quote, track_detached_child_pid, untrack_detached_child_pid,
+    shell_quote,
 };
 pub use kiana_ext_api::tool_result::{
     BashExecOptions, BashExecResult, BashExecutionStatus, BashOperations,
 };
 pub use kiana_ext_api::tool_types::{BashToolDetails, BashToolInput};
-use kiana_ext_api::tool_types::{
-    ShellToolDiagnostic, ToolDefinition, ToolDefinitionExecute, ToolRenderers,
-};
+use kiana_ext_api::tool_types::{ShellToolDiagnostic, ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_sandbox::{
-    ExecutionPolicy, ExecutionStatus, RelayedChild, SandboxDecision, SandboxManager, SandboxPolicy,
+    ExecutionPolicy, ExecutionStatus, SandboxDecision, SandboxManager, SandboxPolicy,
     SpawnOptions as SandboxSpawnOptions, StdioMode as SandboxStdioMode, ToolInput,
 };
 use tokio::io::AsyncWriteExt;
@@ -98,9 +96,21 @@ use crate::output_accumulator::{
     OutputAccumulator, OutputAccumulatorError, OutputAccumulatorOptions, OutputSnapshot,
 };
 use crate::read::effective_cwd;
-use crate::renderers::bash::{BASH_UPDATE_THROTTLE_MS, create_shell_renderers};
-use crate::shell_snapshot::{ShellSnapshot, SnapshotCommandRequest};
+#[cfg(feature = "tui")]
+use crate::renderers::bash::create_shell_renderers;
+use crate::shell_snapshot::ShellSnapshot;
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size};
+
+pub(crate) mod security;
+
+use security::{
+    ChildCleanupGuard, RunningChild, SHELL_INVOCATION, ShellInvocation, ShellStartup,
+    prepare_shell_startup, scrub_process_env, shell_invocation,
+};
+pub use security::{is_sensitive_subprocess_env_name, scrub_sensitive_env, scrubbed_shell_env};
+
+/// Minimum interval between streamed output updates, in milliseconds.
+pub const BASH_UPDATE_THROTTLE_MS: u64 = 100;
 
 /// `MAX_TIMEOUT_MS = 2_147_483_647`（2^31-1，Node 定时器上限）。
 pub const MAX_TIMEOUT_MS: f64 = 2_147_483_647.0;
@@ -294,72 +304,6 @@ fn js_number_text(value: f64) -> String {
     kiana_json::js_num::format_js_number(value)
 }
 
-/// JS 对象字面量的 `delete env.KEY`。
-///
-/// 用 `shift_remove` 而不是 `swap_remove`：环境变量的键序要保持与 `getShellEnv()` 一致，
-/// 删除后不能打乱其余键的相对顺序（spawn 时按该顺序写入子进程环境）。
-fn remove_env(env: &mut IndexMap<String, String>, key: &str) {
-    env.shift_remove(key);
-}
-
-/// 把 `getShellEnv()` 的 `(OsString, OsString)` 列表转成 JS 对象键序的 `IndexMap`。
-///
-/// 非 UTF-8 的键/值经 `to_string_lossy` 转成文本（TS 的 `process.env` 本来就是字符串），
-/// 因此这里可能发生有损转换；顺序保持不变。
-fn shell_env_map() -> IndexMap<String, String> {
-    let mut env: IndexMap<String, String> = IndexMap::new();
-    for (key, value) in get_shell_env() {
-        env.insert(
-            key.to_string_lossy().into_owned(),
-            value.to_string_lossy().into_owned(),
-        );
-    }
-    env
-}
-
-/// 名字是否看起来持有凭据（ADR-005 Stage 1 环境剥离）。
-///
-/// 与 MCP stdio 的 `is_sensitive_env_name` 使用同一组后缀规则，并额外覆盖几个常见的
-/// 连接串变量。比较前统一转大写，因此 `openai_api_key` 也会命中。
-///
-/// 刻意保留 `SSH_AUTH_SOCK`、`KUBECONFIG` 这类“指向凭据的代理/配置”变量：它们本身
-/// 不是秘密，剥离会让正常的 git/kubectl 工作流断掉；真正的私钥文件由凭据路径地板
-/// （`kiana_permissions::sensitive`）保护。
-pub fn is_sensitive_subprocess_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.contains("_KEY")
-        || upper.contains("_TOKEN")
-        || upper.contains("_SECRET")
-        || upper.contains("_PASSWORD")
-        || upper.contains("_CREDENTIAL")
-        || matches!(
-            upper.as_str(),
-            "DATABASE_URL" | "REDIS_URL" | "MONGODB_URI" | "DOCKER_AUTH_CONFIG"
-        )
-}
-
-/// 原地剥离敏感环境变量；保留其余键的插入顺序。
-pub fn scrub_sensitive_env(env: &mut IndexMap<String, String>) {
-    let keys: Vec<String> = env
-        .keys()
-        .filter(|key| is_sensitive_subprocess_env_name(key))
-        .cloned()
-        .collect();
-    for key in keys {
-        remove_env(env, &key);
-    }
-}
-
-/// bash/powershell 子进程使用的环境快照：完整宿主环境减去敏感凭据变量。
-///
-/// 这是 ADR-005 Stage 1 的默认行为，不依赖权限引擎。显式 `spawn_hook` 仍可在之后
-/// 增删变量（受信任的宿主代码）。
-pub fn scrubbed_shell_env() -> IndexMap<String, String> {
-    let mut env = shell_env_map();
-    scrub_sensitive_env(&mut env);
-    env
-}
-
 /// `BashSpawnContext`：spawn hook 看到的命令、cwd 与环境变量。
 ///
 /// TS: `bash.ts#BashSpawnContext`（`env: NodeJS.ProcessEnv`）。
@@ -492,6 +436,7 @@ impl std::fmt::Debug for BashToolOptions {
 ///
 /// Rust 的渲染状态是 JSON（`kiana_ext_api::tool_types::RenderState`），`interval` 用
 /// `true` 表示每秒重绘计时器存活（见 `render_utils::tool_timer_text`）。
+#[cfg(feature = "tui")]
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BashRenderState {
@@ -711,42 +656,6 @@ struct ChildExit {
     signal: Option<i32>,
 }
 
-/// 实际运行的是直接子进程还是沙箱 relay。
-///
-/// relay 是 `/bin/sh` 监督进程：命令的 stdout/stderr 与退出码都经它转发，但“命令到底
-/// 有没有启动、有没有被外层 kill”只有 relay 的状态文件知道。非沙箱路径保持原来的
-/// 直接 spawn（没有 relay，也没有 `Unconfirmed` 概念）。
-enum RunningChild {
-    /// 无沙箱：直接等待 shell。
-    Direct(tokio::process::Child),
-    /// 沙箱：等待 relay，结束后读取状态文件。
-    Relayed(RelayedChild),
-}
-
-impl RunningChild {
-    fn child_mut(&mut self) -> &mut tokio::process::Child {
-        match self {
-            Self::Direct(child) => child,
-            Self::Relayed(relayed) => relayed.child_mut(),
-        }
-    }
-
-    /// relay 的最终状态；直接子进程返回 `None`。
-    fn relay_outcome(&self) -> Option<ExecutionStatus> {
-        match self {
-            Self::Direct(_) => None,
-            Self::Relayed(relayed) => Some(relayed.outcome()),
-        }
-    }
-
-    fn pid(&self) -> Option<u32> {
-        match self {
-            Self::Direct(child) => child.id(),
-            Self::Relayed(relayed) => relayed.pid(),
-        }
-    }
-}
-
 /// 从 `ExitStatus` 取信号编号。
 fn exit_status_signal(status: &std::process::ExitStatus) -> Option<i32> {
     #[cfg(unix)]
@@ -847,13 +756,15 @@ impl BashOperations for LocalShellOperations {
                 shell_config.command_transport == Some(CommandTransport::Stdin);
             // 调用方（ShellExecute）总是传 Some；trait 的其他调用者传 None 时沿用
             // getShellEnv()（含把 binDir 前置到 PATH 的处理）。
-            let env: Vec<(OsString, OsString)> = match &options.env {
+            let mut env: Vec<(OsString, OsString)> = match &options.env {
                 Some(env) => env
                     .iter()
                     .map(|(key, value)| (OsString::from(key), OsString::from(value)))
                     .collect(),
                 None => get_shell_env(),
             };
+            let trusted = shell_invocation().project_trusted;
+            scrub_process_env(&mut env, options.env.is_none() || !trusted, trusted);
             // 环境驱动的沙箱在这里才解析（blocking 线程），不在工具构造时探测。
             // 解析失败必须 fail-closed：绝不能退化成无沙箱启动。
             let sandbox = self
@@ -885,38 +796,21 @@ impl BashOperations for LocalShellOperations {
                 return Err(boxed(BashOperationError::new(denial.message())));
             }
 
-            let mut diagnostics = Vec::new();
-            let mut effective_login = options.login;
-            let mut snapshot_path = None;
-            if let Some(snapshot) = &self.snapshot
-                && !command_from_stdin
-            {
-                let request = SnapshotCommandRequest {
-                    path: std::path::PathBuf::new(),
-                    shell: shell_config.shell.clone(),
-                    args: vec!["-lc".to_string()],
-                    script: String::new(),
-                    cwd: cwd.to_string(),
-                    env: env.clone(),
-                };
-                let prepare = snapshot.prepare(options.login, request);
-                let outcome = match &options.signal {
-                    Some(signal) => {
-                        tokio::select! {
-                            biased;
-                            _ = signal.cancelled() => {
-                                return Err(boxed(BashOperationError::new("aborted")));
-                            }
-                            outcome = prepare => outcome,
-                        }
-                    }
-                    None => prepare.await,
-                };
-                snapshot_path = outcome.path;
-                effective_login |= outcome.fallback_login;
-                diagnostics.extend(outcome.diagnostics);
-            }
-            let (mut args, argv_diagnostics) = shell_argv(&shell_config, effective_login);
+            let ShellStartup {
+                login,
+                snapshot_path,
+                mut diagnostics,
+            } = prepare_shell_startup(
+                self.snapshot.as_deref(),
+                &shell_config,
+                cwd,
+                &env,
+                sandbox.is_some(),
+                &options,
+            )
+            .await
+            .map_err(boxed)?;
+            let (mut args, argv_diagnostics) = shell_argv(&shell_config, login);
             diagnostics.extend(argv_diagnostics);
             if !command_from_stdin {
                 args.push(compose_shell_script(
@@ -943,7 +837,7 @@ impl BashOperations for LocalShellOperations {
                 windows_hide: true,
                 env: Some(env),
             };
-            let mut child = if let Some(sandbox) = &sandbox {
+            let child = if let Some(sandbox) = &sandbox {
                 let sandbox_options = SandboxSpawnOptions {
                     cwd: spawn_options.cwd.clone(),
                     stdin: sandbox_stdio(spawn_options.stdin),
@@ -972,8 +866,10 @@ impl BashOperations for LocalShellOperations {
                     )?,
                 )
             };
+            let mut cleanup = ChildCleanupGuard::new(child);
+            let pid = cleanup.child_mut().id();
 
-            if command_from_stdin && let Some(mut stdin) = child.child_mut().stdin.take() {
+            if command_from_stdin && let Some(mut stdin) = cleanup.child_mut().stdin.take() {
                 let command = command.to_string();
                 // TS 的 `stdin.end(command)` 不阻塞等待：放到后台任务里写，避免子进程
                 // 在写端缓冲区满时与输出管道互相等待。写失败（例如子进程提前退出）被忽略，
@@ -984,25 +880,18 @@ impl BashOperations for LocalShellOperations {
                 });
             }
 
-            // 先登记 PID：进程退出清理（`kill_tracked_detached_children`）据此找到它；
-            // 等 wait 结束后无论成功或失败都配对 untrack。
-            let pid = child.pid();
-            if let Some(pid) = pid {
-                track_detached_child_pid(pid);
-            }
-
             // 阶段 6：三路竞速。超时/中止只置位并 kill 进程树，循环继续等 wait 返回，
-            // 以便排空管道并回收 Child；标志位防止同一分支重复触发。
-            // 注意 Child 没有 kill_on_drop：只有这两个分支会主动杀进程，若整个 future 被
-            // 丢弃，子进程不会被自动清理。
+            // 以便排空管道并回收 Child。外层提前丢弃 future 时由 cleanup 回收进程组。
             //
             // `pin!` 的 future 持有 `child` 的可变借用；把它放进独立块，块结束即释放，
             // 之后才能读取 relay 状态文件。
             let (exit, timed_out, _abort_observed) = {
                 let mut timed_out = false;
                 let mut abort_observed = false;
-                let mut wait =
-                    std::pin::pin!(wait_for_child_streaming(child.child_mut(), options.on_data));
+                let mut wait = std::pin::pin!(wait_for_child_streaming(
+                    cleanup.child_mut(),
+                    options.on_data
+                ));
                 let timeout_sleep = async {
                     match timeout_ms {
                         Some(timeout_ms) => {
@@ -1040,14 +929,12 @@ impl BashOperations for LocalShellOperations {
                 (exit, timed_out, abort_observed)
             };
 
-            if let Some(pid) = pid {
-                untrack_detached_child_pid(pid);
-            }
             let exit = exit
                 .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
+            cleanup.disarm();
 
             // 先报告中止，再报告超时：两者同时发生时 abort 优先（调用方已放弃结果，取消状态应压过超时）。
-            let relay_outcome = child.relay_outcome();
+            let relay_outcome = cleanup.relay_outcome();
             if options
                 .signal
                 .as_ref()
@@ -1730,6 +1617,27 @@ struct ShellExecute {
     shell_cwd_is_scoped: Option<fn() -> bool>,
 }
 
+impl ShellExecute {
+    fn exec_with_startup_policy<'a>(
+        &'a self,
+        project_trusted: bool,
+        command: &'a str,
+        cwd: &'a str,
+        options: BashExecOptions<'a>,
+    ) -> impl Future<Output = Result<BashExecResult, Box<dyn std::error::Error + Send + Sync>>> + 'a
+    {
+        let invocation = ShellInvocation {
+            project_trusted,
+            home_from_settings: self
+                .settings_env
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("HOME")),
+            sandbox_configured: matches!(&*self.sandbox, SandboxSource::Fixed(Some(_))),
+        };
+        SHELL_INVOCATION.scope(invocation, self.operations.exec(command, cwd, options))
+    }
+}
+
 impl ToolDefinitionExecute for ShellExecute {
     fn execute<'a>(
         &'a self,
@@ -1896,7 +1804,6 @@ impl ToolDefinitionExecute for ShellExecute {
                 });
             }
 
-            // 墙钟计时从调用 ops.exec 之前开始，不包含参数解析、cwd/hook 与初始空更新。
             let started_at = Instant::now();
             // 工具层在启动进程前补齐默认超时，并按配置的上限校验显式值。
             let timeout = Some(
@@ -1920,7 +1827,8 @@ impl ToolDefinitionExecute for ShellExecute {
                     }
                 }
             }
-            let exec = self.operations.exec(
+            let exec = self.exec_with_startup_policy(
+                ctx.is_project_trusted(),
                 &spawn_context.command,
                 &spawn_context.cwd,
                 BashExecOptions {
@@ -2125,7 +2033,8 @@ pub fn create_shell_tool_definition(
     } else {
         None
     };
-    let renderers: ToolRenderers = create_shell_renderers(&config.prompt);
+    #[cfg(feature = "tui")]
+    let renderers = create_shell_renderers(&config.prompt);
     let timeout_policy = options.timeout_policy.unwrap_or_default();
     ToolDefinition {
         name: config.name.clone(),
@@ -2141,6 +2050,7 @@ pub fn create_shell_tool_definition(
         prompt_guidelines,
         parameters: bash_parameters_schema(&timeout_policy),
         constrained_sampling: Some(json_schema_prefer()),
+        #[cfg(feature = "tui")]
         render_shell: renderers.render_shell,
         prepare_arguments: None,
         output_schema: Some(bash_output_schema()),
@@ -2168,7 +2078,9 @@ pub fn create_shell_tool_definition(
             cwd_capture_temp_dir: options.cwd_capture_temp_dir,
             shell_cwd_is_scoped: options.shell_cwd_is_scoped,
         }),
+        #[cfg(feature = "tui")]
         render_call: renderers.render_call,
+        #[cfg(feature = "tui")]
         render_result: renderers.render_result,
     }
 }
@@ -2319,7 +2231,7 @@ mod tests {
             exit_code: 0,
             wall_time_seconds: 0.0,
         };
-        let json = serde_json::to_string(&output).expect("serialize");
+        let json = kiana_json::stringify(&serde_json::to_value(&output).expect("serialize"));
         assert!(json.contains("\"wall_time_seconds\":0"));
         assert!(!json.contains("0.0"));
     }

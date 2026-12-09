@@ -476,7 +476,7 @@ impl Core {
             let mut base = lock(&self.base_system_prompt_options);
             if let Some(options) = base.as_mut() {
                 // SDK 在构造会话之后绑定启动快照，首次请求需要同步缓存的提示词。
-                self.update_git_status_section(&mut options.sections);
+                self.update_dynamic_prompt_sections(&mut options.sections);
             }
             base.clone()
         };
@@ -925,11 +925,7 @@ impl Core {
             // P2-A：与自动压缩相同的作用域判定；Applied 下只写 Work checkpoint。
             self.refresh_work_scope().await;
             let applied_scope = match self.resolve_scope_sync(&self.projection()) {
-                Ok(scope)
-                    if scope.status == crate::work_context::ScopeStatus::Applied =>
-                {
-                    Some(scope)
-                }
+                Ok(scope) if scope.status.is_filtered() => Some(scope),
                 Ok(_) => None,
                 Err(error) => return Err(AgentSessionError::ContextScope(error)),
             };
@@ -971,13 +967,9 @@ impl Core {
                     return Err(AgentSessionError::AlreadyCompacted);
                 }
                 if let Some(scope) = applied_scope.as_ref()
-                    && let Some(work_id) = scope.work_id
                     && let Some(last_entry) = last
-                    && crate::work_context::latest_work_checkpoint(
-                        &path_entries,
-                        work_id,
-                        scope.work_uid.as_deref(),
-                    ).is_some_and(|(checkpoint_id, _)| checkpoint_id == last_entry.id())
+                    && scope.latest_checkpoint(&path_entries, &self.session_id())
+                        .is_some_and(|(checkpoint_id, _)| checkpoint_id == last_entry.id())
                 {
                     return Err(AgentSessionError::AlreadyCompacted);
                 }
@@ -1105,10 +1097,10 @@ impl Core {
                     }
                     let after_edits = HistorySnapshot::capture(manager);
                     if let Some(scope) = applied_scope.as_ref() {
+                        let (work_id, work_uid) = scope.checkpoint_identity(manager.get_session_id());
                         let checkpoint = crate::work_context::WorkContextCheckpoint {
-                            work_uid: scope.work_uid.clone(),
-                            work_id: scope
-                                .work_id
+                            work_uid,
+                            work_id: work_id
                                 .map(|work_id| work_id.0.to_string())
                                 .unwrap_or_default(),
                             summary: compaction.summary.clone(),

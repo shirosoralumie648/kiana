@@ -1,0 +1,55 @@
+[package]
+name = "kiana-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "对应 ca-rpc-print：print/json 单次运行、RPC 服务端与客户端、JSONL。"
+
+[features]
+default = ["tui"]
+tui = [
+    "dep:kiana-tui",
+    "kiana-ext-api/tui",
+    "kiana-extensions/tui",
+    "kiana-session/tui",
+    "kiana-tools/tui",
+]
+
+[dependencies]
+agent-client-protocol = { workspace = true }
+agent-client-protocol-schema = { workspace = true }
+errno = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+notify = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["server", "http1", "tokio"] }
+http-body-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures = { workspace = true }
+kiana-json = { workspace = true }
+kiana-protocol = { workspace = true }
+kiana-ai = { workspace = true }
+kiana-agent-core = { workspace = true }
+kiana-core = { workspace = true }
+kiana-config = { workspace = true }
+kiana-tui = { workspace = true, optional = true }
+kiana-session-core = { workspace = true }
+kiana-ext-api = { workspace = true, default-features = false }
+kiana-extensions = { workspace = true, default-features = false }
+kiana-session = { workspace = true, default-features = false }
+kiana-tools = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile = { workspace = true }

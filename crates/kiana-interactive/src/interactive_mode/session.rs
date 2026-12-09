@@ -32,7 +32,7 @@
 //!
 //! # 崩溃报告
 //!
-//! `handle_fatal_runtime_error`（以 `!` 结束进程）编排本文件的三个辅助：
+//! `handle_fatal_runtime_error` 汇集本文件的三个诊断辅助：
 //! `get_crash_extension_hint` 从调用栈判定可疑扩展、`record_crash` 把崩溃追加进 crash log
 //! （写失败只省略"如何报告"提示，不改变流程）、`crash_report_instructions` 生成报告指引文案。
 //! 另有一组"是否值得提示 `/bug`"的辅助（`maybe_suggest_bug_report` /
@@ -71,14 +71,14 @@ use kiana_session::agent_session_runtime::{
     AgentSessionRuntimeError, ForkSessionOptions, NewSessionOptionsInput, SwitchSessionOptions,
 };
 use kiana_session_core::session_cwd::format_missing_session_cwd_prompt;
-use kiana_theme::theme_tokens::ThemeColor;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::theme::theme_tokens::ThemeColor;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use super::{InteractiveMode, InteractiveModeInner};
 
 /// 用当前主题的前景色渲染文本；主题未初始化时 panic（对应 TS 在同样位置的调用错误）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -309,7 +309,7 @@ impl InteractiveMode {
     /// `current_mode()` 从线程局部取回模式；`Weak` 升级失败说明模式已释放，动作按
     /// "已取消" 或 no-op 处理。需要**替换会话**的动作（`new_session` / `fork` /
     /// `switch_session`）走 `AgentSessionRuntime` 的统一入口，出错时经
-    /// `handle_fatal_runtime_error` 直接退出进程（与 TS 把异常抛给顶层一致）；
+    /// `handle_fatal_runtime_error` 通知交互循环返回；
     /// `navigate_tree` 不替换会话，见下。
     ///
     /// # 各回调的行为
@@ -374,8 +374,8 @@ impl InteractiveMode {
                             "Failed to create session",
                             &error.to_string(),
                             None,
-                        )
-                        .await
+                        );
+                        NewSessionResult { cancelled: true }
                     }
                 }
             }) as LocalBoxFuture<'static, NewSessionResult>
@@ -413,8 +413,8 @@ impl InteractiveMode {
                                 "Failed to fork session",
                                 &error.to_string(),
                                 None,
-                            )
-                            .await
+                            );
+                            NewSessionResult { cancelled: true }
                         }
                     }
                 }) as LocalBoxFuture<'static, NewSessionResult>
@@ -465,8 +465,8 @@ impl InteractiveMode {
                                 "Failed to navigate session",
                                 &error.to_string(),
                                 None,
-                            )
-                            .await
+                            );
+                            NewSessionResult { cancelled: true }
                         }
                     }
                 }) as LocalBoxFuture<'static, NewSessionResult>
@@ -556,25 +556,22 @@ impl InteractiveMode {
         self.show_startup_notices_if_needed();
     }
 
-    /// `handleFatalRuntimeError(prefix, error)`：报告并退出进程（返回 `!`）。
-    ///
-    /// 执行顺序：显示错误 → 用调用栈判定可疑扩展并在聊天区提示 → 追加 crash 记录、
-    /// 成功时再显示"如何报告"提示 → 停主题监听 → 按 Transcript 模式退出 TUI →
-    /// 进程以退出码 1 结束。返回类型是 `!`，因此所有调用点（本文件的
-    /// `new_session` / `fork` / `navigate_tree` / `switch_session` 回调与
-    /// `handle_resume_session`）都不需要再处理错误分支。
+    /// 报告致命运行时错误，按 Transcript 模式退出 TUI，并通知交互循环返回。
     ///
     /// TS 把原始 `Error` 交给 `getCrashExtensionHint` / `recordCrash`（`error.stack`）。
     /// Rust 的运行时错误类型不携带回溯，调用方也没有可透传的栈；这里在报告点捕获一份
     /// `std::backtrace::Backtrace` 作为 `Error.stack` 的等价物（首行与 JS 一样是
     /// `Error: <message>`，供 `findExtensionStackMatches` 跳过）。调用方显式传入 `stack`
     /// 时（`stack` 参数非 `None`）原样使用，不另捕获。
-    pub(crate) async fn handle_fatal_runtime_error(
+    pub(crate) fn handle_fatal_runtime_error(
         &mut self,
         prefix: &str,
         message: &str,
         stack: Option<&str>,
-    ) -> ! {
+    ) {
+        if !self.begin_shutdown() {
+            return;
+        }
         let captured_stack;
         let stack = match stack {
             Some(stack) => Some(stack),
@@ -609,9 +606,14 @@ impl InteractiveMode {
                     0,
                 )));
         }
-        kiana_theme::stop_theme_watcher();
+        kiana_tui::theme::stop_theme_watcher();
         self.stop_with(kiana_config::settings::FullscreenExitOutput::Transcript);
-        std::process::exit(1);
+        self.unregister_signal_handlers();
+        self.complete_exit(super::InteractiveExit {
+            code: 1,
+            resume_hint: None,
+            reason: super::ExitReason::FatalRuntimeError,
+        });
     }
 
     /// `getCrashExtensionHint(error)`。
@@ -885,7 +887,7 @@ impl InteractiveMode {
     /// 3. `MissingSessionCwd` 错误是**可恢复**的唯一分支：先弹确认框，用户选择继续时
     ///    携带 `cwd_override` 重试一次 switch（工厂与选项同样重建）；取消则返回
     ///    `cancelled: true` 并显示 "Resume cancelled"。
-    /// 4. 其余错误调用 `handle_fatal_runtime_error` 退出进程（不会返回到本函数的调用方）。
+    /// 4. 其余错误通知交互循环返回，并将此次会话切换标记为取消。
     ///
     /// 注意两次重试共用同一个 `with_session` 回调：`Option::map` 消耗所有权，所以
     /// 第一次先 `clone()`。
@@ -986,8 +988,8 @@ impl InteractiveMode {
                             "Failed to resume session",
                             &error.to_string(),
                             None,
-                        )
-                        .await
+                        );
+                        NewSessionResult { cancelled: true }
                     }
                 }
             }
@@ -996,8 +998,8 @@ impl InteractiveMode {
                     "Failed to resume session",
                     &error.to_string(),
                     None,
-                )
-                .await
+                );
+                NewSessionResult { cancelled: true }
             }
         }
     }
@@ -1074,12 +1076,9 @@ fn same_session(a: &AgentSession, b: &AgentSession) -> bool {
 
 #[doc(hidden)]
 impl InteractiveMode {
-    /// `handleFatalRuntimeError(prefix, error)` 的测试接缝（进程会以 1 退出）。
-    ///
-    /// `tests/interactive_mode_lifecycle.rs` 在子进程里调用它，验证崩溃记录与退出码
-    /// 1；因为函数不返回，测试只能在子进程里跑。正常代码不应调用。
-    pub async fn test_handle_fatal_runtime_error(&mut self, prefix: &str, message: &str) -> ! {
-        self.handle_fatal_runtime_error(prefix, message, None).await
+    /// 触发致命运行时错误，用于验证崩溃记录与结构化状态。
+    pub fn test_handle_fatal_runtime_error(&mut self, prefix: &str, message: &str) {
+        self.handle_fatal_runtime_error(prefix, message, None);
     }
 
     /// 通过运行时创建一个新会话（触发真实的 `rebindSession` 流程；测试接缝）。

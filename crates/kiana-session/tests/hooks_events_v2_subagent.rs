@@ -11,7 +11,7 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message,
 };
 use kiana_ai::types::{Message, StopReason};
-use kiana_hooks::HookEvent;
+use kiana_policy::hooks::HookEvent;
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::AgentSessionEvent;
 use kiana_session::subagent::{SubagentRunOutcome, SubagentRuntimeOptions, SubagentTerminal};

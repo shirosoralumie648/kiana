@@ -401,7 +401,7 @@ mod tests {
             state
         };
         for _ in 0..20_000 {
-            let window = Some(next() % 65_536 + 1);
+            let window = next() % 65_536 + 1;
             let model_max = Some(next() % 300_000 + 1);
             let prompt = next() % 45_000;
             let caller = match next() % 3 {
@@ -409,7 +409,7 @@ mod tests {
                 1 => Some(next() % 200_000),
                 _ => Some(0),
             };
-            match compute_output_budget(&input(caller, model_max, window, prompt)) {
+            match compute_output_budget(&input(caller, model_max, Some(window), prompt)) {
                 Ok(budget) => {
                     let available = budget.available.expect("window known");
                     assert!(budget.max_tokens <= available, "{budget:?}");
@@ -422,7 +422,7 @@ mod tests {
                 Err(OutputBudgetError::ContextOverflow(overflow)) => {
                     assert_eq!(
                         overflow.available,
-                        window.unwrap() as i64 - prompt as i64 - OUTPUT_RESERVE_TOKENS as i64
+                        window as i64 - prompt as i64 - OUTPUT_RESERVE_TOKENS as i64
                     );
                     assert!(overflow.available < 1);
                 }

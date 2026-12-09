@@ -78,7 +78,9 @@ use crate::api::fast_mode::{FAST_MODE_BETA_HEADER, model_supports_fast_mode};
 use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copilot_vision_input};
 use crate::api::lazy::{lazy_api, lazy_stream_error};
 use crate::api::simple_options::{
-    adjust_max_tokens_for_thinking, build_base_options, clamp_max_tokens_to_context,
+    MIN_ANSWER_TOKENS, adjust_max_tokens_for_thinking_budget, build_base_options,
+    clamp_max_tokens_to_context, clamp_thinking_budget_to_answer_room,
+    thinking_budget_for_model_level,
 };
 use crate::api::transform_messages::{split_error_tool_result_images, transform_messages_with};
 use crate::env_api_keys::{
@@ -88,8 +90,12 @@ use crate::env_api_keys::{
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpError, HttpRequest, HttpResponse, SharedHttpClient};
-use crate::models::calculate_cost;
 use crate::models::provider::ProviderStreams;
+use crate::models::{calculate_cost, clamp_thinking_level};
+use crate::request_policy::cache::{
+    ANTHROPIC_MAX_CACHE_BREAKPOINTS, apply_payload, count_cache_breakpoints,
+    count_payload_breakpoints,
+};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, AssistantRole, CacheRetention,
     DoneReason, ErrorReason, ImageContent, JsonObject, Message, Model, ModelThinkingLevel,
@@ -638,9 +644,7 @@ pub fn get_anthropic_federation(
 
 #[allow(clippy::result_large_err)]
 fn default_http_client() -> Result<SharedHttpClient, AiError> {
-    crate::http::reqwest_client::ReqwestHttpClient::new()
-        .map(|client| client.shared())
-        .map_err(AiError::from)
+    Ok(crate::http::reqwest_client::try_default_reqwest_client()?)
 }
 
 /// SDK `TokenCache` 的进程级单例。TS 的 `federationClient` 只有**一个**槽位：key
@@ -709,7 +713,7 @@ fn require_secure_token_endpoint(base_url: &str) -> Result<(), AiError> {
     let Ok(parsed) = url::Url::parse(base_url) else {
         return Err(AiError::new(
             AiErrorKind::Auth,
-            format!("Invalid token endpoint base URL \"{base_url}\": TypeError: Invalid URL"),
+            "The Anthropic token endpoint URL is invalid. Check that `baseUrl` is an absolute HTTPS URL.",
         ));
     };
     if parsed.scheme() == "https" {
@@ -722,7 +726,7 @@ fn require_secure_token_endpoint(base_url: &str) -> Result<(), AiError> {
     }
     Err(AiError::new(
         AiErrorKind::Auth,
-        format!("Refusing to send credential over non-https token endpoint \"{base_url}\""),
+        "Refusing to send a credential over an insecure Anthropic token endpoint. Use HTTPS in `baseUrl` for a remote server.",
     ))
 }
 
@@ -854,7 +858,7 @@ async fn exchange_federation_token(
     let url = format!("{effective_base_url}/v1/oauth/token");
     let request = HttpRequest {
         method: "POST".into(),
-        url: url.clone(),
+        url,
         headers: vec![
             ("Content-Type".into(), "application/json".into()),
             (
@@ -868,12 +872,15 @@ async fn exchange_federation_token(
         timeout_ms: None,
     };
     let response = fetch.execute(request, signal).await.map_err(|error| {
+        let diagnosis = if error.kind().is_none() && error.message == "fetch failed" {
+            HttpError::transport(crate::http::TransportErrorKind::Network, effective_base_url)
+                .message
+        } else {
+            error.message
+        };
         AiError::new(
             AiErrorKind::Auth,
-            format!(
-                "Failed to reach token endpoint {url}: TypeError: {}",
-                error.message
-            ),
+            format!("Anthropic token exchange failed. {diagnosis}"),
         )
     })?;
     let status = response.response.status;
@@ -923,10 +930,9 @@ async fn exchange_federation_token(
         ));
     };
     if parsed.is_null() {
-        // `data.access_token` 对 null 抛 V8 TypeError（未包装，直接冒泡）。
         return Err(AiError::new(
             AiErrorKind::Auth,
-            "Cannot read properties of null (reading 'access_token')",
+            "The Anthropic token endpoint returned null instead of an object with access_token. Check the configured token endpoint and retry.",
         ));
     }
     let access_token_value = obj(&parsed, "access_token");
@@ -1083,7 +1089,7 @@ pub struct AnthropicApiError {
     pub error_type: Option<String>,
     /// 按 SDK `APIError.makeMessage` 公式拼出的可读消息。
     pub message: String,
-    /// 响应头取值回调（重试策略用）；传输层错误时为 `None`。
+    /// 响应头取值回调或传输层重试决定。
     pub header: HeaderLookup,
 }
 
@@ -1501,6 +1507,9 @@ async fn create_message_response(
         // `HttpClient` 的超时（覆盖整个 body）保持关闭。
         timeout_ms: None,
     };
+    let request_url = request.url.clone();
+    let timeout_error =
+        || HttpError::transport(crate::http::TransportErrorKind::Timeout, &request_url);
     let send = client.fetch.execute(request, signal);
     let timeout_ms = timeout_ms.filter(|timeout| *timeout > 0);
     let result = match (timeout_ms, signal) {
@@ -1515,16 +1524,14 @@ async fn create_message_response(
                     send,
                 ) => match result {
                     Ok(result) => result,
-                    Err(_) => Err(HttpError::new(
-                        crate::http::reqwest_client::TIMEOUT_MESSAGE,
-                    )),
+                    Err(_) => Err(timeout_error()),
                 },
             }
         }
         (Some(timeout_ms), None) => {
             match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send).await {
                 Ok(result) => result,
-                Err(_) => Err(HttpError::new(crate::http::reqwest_client::TIMEOUT_MESSAGE)),
+                Err(_) => Err(timeout_error()),
             }
         }
         (None, _) => send.await,
@@ -1545,20 +1552,22 @@ async fn create_message_response(
             }
         }
         Err(error) => {
-            // SDK 把底层 fetch 失败包装成 `APIConnectionError`（"Connection error."），
-            // 超时是 `APIConnectionTimeoutError`（"Request timed out."）。
-            let message = if error.message == crate::http::reqwest_client::TIMEOUT_MESSAGE {
+            let header = error.retry_override();
+            let status = error.status.unwrap_or_default();
+            let message = if error.kind().is_some() {
+                error.message
+            } else if error.is_timeout() {
                 "Request timed out.".to_string()
-            } else if error.message == crate::http::reqwest_client::ABORTED_MESSAGE {
+            } else if error.is_aborted() {
                 "Request was aborted".to_string()
             } else {
                 "Connection error.".to_string()
             };
             Err(AnthropicApiError {
-                status: 0,
+                status,
                 error_type: None,
                 message,
-                header: None,
+                header,
             })
         }
     }
@@ -1858,15 +1867,11 @@ impl AnthropicSseReader {
         }
         match parse_json_with_repair(&sse.data) {
             Ok(event) => {
-                // TS 在 try 里访问 `event.type`；JSON null 会抛 TypeError，被 catch 包成
-                // 解析错误并结束流（V8 的消息逐字）。
                 if event.is_null() {
                     return Err(AiError::new(
                         AiErrorKind::Parse,
                         format!(
-                            "Could not parse Anthropic SSE event {event_name}: Cannot read properties of null (reading 'type'); data={}; raw={}",
-                            sse.data,
-                            sse.raw.join("\\n")
+                            "Anthropic SSE event {event_name} contains null instead of an event object. Retry the request or check your gateway's streaming response."
                         ),
                     ));
                 }
@@ -1934,32 +1939,19 @@ pub fn stream(
 /// `No API key for provider: <provider>`。随后把 `SimpleStreamOptions` 翻译成
 /// [`AnthropicOptions`]：
 ///
-/// - `reasoning` 为 `None` → 显式关闭思考；
+/// - `reasoning` 为 `None` 或钳制为 `Off` → 显式关闭思考；
 /// - `tool_choice` 的 `Auto`/`None` 分别写成 `{ "type": "auto" }` / `{ "type": "none" }`；
 /// - `forceAdaptiveThinking` → 设置 effort 并走 adaptive thinking；
 /// - 模型没有 `max_tokens` → 保留 TS 的 NaN 语义：请求体写 `max_tokens: null`、budget 回落
 ///   到 1024；
-/// - 其余情况按 [`adjust_max_tokens_for_thinking`] 计算预算，再按上下文上限裁剪。
+/// - 其余情况按模型的档位预算与剩余上下文裁剪。
 #[allow(clippy::result_large_err)]
 pub fn stream_simple(
     model: &Model,
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
-    let api_key = options.base.api_key.clone();
-    let federation = get_anthropic_federation(
-        model,
-        api_key.as_deref(),
-        options.base.headers.as_ref(),
-        options.base.env.as_ref(),
-    );
-    if federation.is_none() {
-        assert_request_auth(
-            &model.provider,
-            api_key.as_deref(),
-            options.base.headers.as_ref(),
-        )?;
-    }
+    let (api_key, _) = resolve_stream_auth(model, &options.base)?;
 
     let mut base = build_base_options(model, context, Some(&options), api_key.as_deref());
     if let Some(tool_choice) = options.tool_choice {
@@ -1977,7 +1969,10 @@ pub fn stream_simple(
     let mut anthropic_options = AnthropicOptions::from_stream_options(base);
     let model_max_tokens_missing = model.max_tokens.is_none();
     let base_max_tokens_missing = anthropic_options.base.max_tokens.is_none();
-    let Some(reasoning) = options.reasoning else {
+    let reasoning = options
+        .reasoning
+        .and_then(|level| clamp_thinking_level(model, level.into()).as_reasoning());
+    let Some(reasoning) = reasoning else {
         // TS: `buildBaseOptions` 用 `clampMaxTokensToContext(..., undefined)` 得到 NaN，
         // 序列化为 `max_tokens: null`。
         anthropic_options.force_null_max_tokens =
@@ -1986,7 +1981,7 @@ pub fn stream_simple(
         return Ok(stream(model, context, anthropic_options));
     };
 
-    if force_adaptive_thinking(model) {
+    if force_adaptive_thinking(model) || supports_mid_convo_effort(model) {
         anthropic_options.force_null_max_tokens =
             model_max_tokens_missing && base_max_tokens_missing;
         let effort = map_thinking_level_to_effort(model, Some(reasoning));
@@ -1995,7 +1990,7 @@ pub fn stream_simple(
         return Ok(stream(model, context, anthropic_options));
     }
 
-    if model_max_tokens_missing {
+    if model_max_tokens_missing && base_max_tokens_missing {
         // TS: `Math.min(baseMaxTokens + thinkingBudget, undefined)` 是 NaN，随后
         // `clampMaxTokensToContext` 仍是 NaN → `max_tokens: null`；而
         // `Math.min(thinkingBudget, Math.max(0, NaN - 1024))` 也是 NaN，
@@ -2006,18 +2001,21 @@ pub fn stream_simple(
         anthropic_options.thinking_budget_tokens = Some(0);
         return Ok(stream(model, context, anthropic_options));
     }
-    let adjusted = adjust_max_tokens_for_thinking(
+    let budget =
+        thinking_budget_for_model_level(model, reasoning, options.thinking_budgets.as_ref());
+    let adjusted = adjust_max_tokens_for_thinking_budget(
         anthropic_options.base.max_tokens,
-        model.max_tokens.unwrap_or(0),
-        reasoning,
-        options.thinking_budgets.as_ref(),
+        model
+            .max_tokens
+            .or(anthropic_options.base.max_tokens)
+            .unwrap_or(0),
+        budget,
     );
     let max_tokens = clamp_max_tokens_to_context(model, context, adjusted.max_tokens);
-    let thinking_budget = adjusted
-        .thinking_budget
-        .min(max_tokens.saturating_sub(1024));
+    let thinking_budget =
+        clamp_thinking_budget_to_answer_room(adjusted.thinking_budget, max_tokens);
     anthropic_options.base.max_tokens = Some(max_tokens);
-    anthropic_options.thinking_enabled = Some(true);
+    anthropic_options.thinking_enabled = Some(thinking_budget >= MIN_ANSWER_TOKENS);
     anthropic_options.thinking_budget_tokens = Some(thinking_budget);
     Ok(stream(model, context, anthropic_options))
 }
@@ -2146,6 +2144,31 @@ fn zero_usage() -> Usage {
     }
 }
 
+#[allow(clippy::result_large_err)]
+fn resolve_stream_auth(
+    model: &Model,
+    options: &StreamOptions,
+) -> Result<(Option<String>, Option<AnthropicFederationConfig>), AiError> {
+    if options.upstream_gateway.is_some() {
+        return Ok((None, None));
+    }
+    let api_key = options.api_key.clone();
+    let federation = get_anthropic_federation(
+        model,
+        api_key.as_deref(),
+        options.headers.as_ref(),
+        options.env.as_ref(),
+    );
+    if federation.is_none() {
+        assert_request_auth(
+            &model.provider,
+            api_key.as_deref(),
+            options.headers.as_ref(),
+        )?;
+    }
+    Ok((api_key, federation))
+}
+
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn run_stream_inner(
     model: &Model,
@@ -2159,20 +2182,7 @@ async fn run_stream_inner(
 ) -> Result<(), AiError> {
     // 阶段 1：鉴权。federation 仅在 provider=anthropic 且当前没有其他鉴权时返回配置；
     // federation 与 api key/头都没有则直接失败，该错误不进入重试。
-    let api_key = options.base.api_key.clone();
-    let federation = get_anthropic_federation(
-        model,
-        api_key.as_deref(),
-        options.base.headers.as_ref(),
-        options.base.env.as_ref(),
-    );
-    if federation.is_none() {
-        assert_request_auth(
-            &model.provider,
-            api_key.as_deref(),
-            options.base.headers.as_ref(),
-        )?;
-    }
+    let (api_key, federation) = resolve_stream_auth(model, &options.base)?;
 
     // 阶段 2：装配客户端。Copilot 需要按消息内容生成动态头；缓存关闭（None）时不发
     // 会话亲和头，因此 session_id 也一并丢弃。
@@ -2191,11 +2201,16 @@ async fn run_stream_inner(
     } else {
         options.base.session_id.clone()
     };
+    let gateway_client = options
+        .base
+        .upstream_gateway
+        .as_ref()
+        .map(|gateway| gateway.client("/v1/messages?beta=true", options.base.timeout_ms));
     let (client, is_oauth) = create_client(
         model,
         api_key.as_deref(),
         options.base.headers.as_ref(),
-        options.base.fetch.as_ref(),
+        gateway_client.as_ref().or(options.base.fetch.as_ref()),
         copilot_dynamic_headers.as_ref(),
         cache_session_id.as_deref(),
         federation.as_ref(),
@@ -2203,7 +2218,9 @@ async fn run_stream_inner(
     )?;
     // SDK `validateHeaders`：鉴权头在**请求之前**解析失败时抛普通 Error（不是 APIError），
     // 因此 `retryProviderRequest` 不会重试它。放在重试循环外，等价于“每次请求都同样失败”。
-    client.validate_headers(&client.headers(None, None))?;
+    if gateway_client.is_none() {
+        client.validate_headers(&client.headers(None, None))?;
+    }
     // SDK `validatePositiveInteger('timeout', options.timeout)`：`timeoutMs: 0` 直接抛错。
     if options.base.timeout_ms == Some(0) {
         return Err(AiError::new(
@@ -2235,14 +2252,23 @@ async fn run_stream_inner(
         if let Some(level) = &built.provider_thinking_level {
             output.provider_thinking_level = Some(level.clone());
         }
-        let mut params = built.params;
-        if let Some(next) = options.base.apply_on_payload(params.clone(), model).await {
+        let mut params = super::body_extensions::extend(built.params, model, &options.base);
+        if let Some(next) = apply_payload(&options.base, params.clone(), model, true).await {
             let mut map = match next {
                 Value::Object(map) => map,
                 _ => Map::new(),
             };
             map.insert("stream".into(), Value::Bool(true));
             params = Value::Object(map);
+        }
+        let total = count_payload_breakpoints(&params);
+        if total > ANTHROPIC_MAX_CACHE_BREAKPOINTS {
+            return Err(AiError::new(
+                AiErrorKind::Request,
+                format!(
+                    "Anthropic requests support at most {ANTHROPIC_MAX_CACHE_BREAKPOINTS} cache_control breakpoints; got {total}"
+                ),
+            ));
         }
         let betas = params
             .as_object()
@@ -2272,10 +2298,15 @@ async fn run_stream_inner(
             ),
             None => None,
         };
-        let timeout_ms = anthropic_request_timeout_ms(options.base.timeout_ms);
+        let timeout_ms = if gateway_client.is_some() {
+            None
+        } else {
+            anthropic_request_timeout_ms(options.base.timeout_ms)
+        };
         let signal = options.base.signal.clone();
         let retry_options = ProviderRetryOptions {
-            max_retries: options.base.max_retries.map(u64::from),
+            max_retries: super::upstream_gateway::provider_retry_limit(&options.base)
+                .map(u64::from),
             max_retry_delay_ms: options.base.max_retry_delay_ms,
             signal: signal.clone().map(crate::utils::abort::AbortScope::from),
             no_retry_statuses: Vec::new(),
@@ -2938,13 +2969,12 @@ fn open_router_usage_accounting(usage: &Value) -> Option<OpenRouterUsageAccounti
 /// `mapThinkingLevelToEffort(model, level)`。
 ///
 /// 先查 `model.thinking_level_map`（键是模型级 thinking level）：映射为 `Some("...")` 时直接
-/// 返回；映射为 `null` 时忽略并落到默认表。默认表：minimal/low → `"low"`，medium →
-/// `"medium"`，high/xhigh/max 以及 `None` → `"high"`。
+/// 返回。默认值使用 Anthropic 的原生档位，其中 `minimal` 对应 `low`，`None` 对应 `high`。
 pub fn map_thinking_level_to_effort(
     model: &Model,
     level: Option<ThinkingLevel>,
 ) -> AnthropicEffort {
-    let model_level = level.map(thinking_level_to_model);
+    let model_level = level.map(ModelThinkingLevel::from);
     if let Some(model_level) = model_level
         && let Some(Some(mapped)) = model
             .thinking_level_map
@@ -2956,19 +2986,9 @@ pub fn map_thinking_level_to_effort(
     match level {
         Some(ThinkingLevel::Minimal) | Some(ThinkingLevel::Low) => "low".to_string(),
         Some(ThinkingLevel::Medium) => "medium".to_string(),
-        Some(ThinkingLevel::High) => "high".to_string(),
-        _ => "high".to_string(),
-    }
-}
-
-fn thinking_level_to_model(level: ThinkingLevel) -> ModelThinkingLevel {
-    match level {
-        ThinkingLevel::Minimal => ModelThinkingLevel::Minimal,
-        ThinkingLevel::Low => ModelThinkingLevel::Low,
-        ThinkingLevel::Medium => ModelThinkingLevel::Medium,
-        ThinkingLevel::High => ModelThinkingLevel::High,
-        ThinkingLevel::Xhigh => ModelThinkingLevel::Xhigh,
-        ThinkingLevel::Max => ModelThinkingLevel::Max,
+        Some(ThinkingLevel::Xhigh) => "xhigh".to_string(),
+        Some(ThinkingLevel::Max) => "max".to_string(),
+        Some(ThinkingLevel::High) | None => "high".to_string(),
     }
 }
 
@@ -3139,7 +3159,6 @@ type ConvertToolDefinitions<'a> =
 fn convert_messages(
     transformed_messages: &[Message],
     is_oauth_token: bool,
-    cache_control: Option<&Value>,
     allow_empty_signature: bool,
     managed_provider: Option<&str>,
     convert_tool_definitions: Option<ConvertToolDefinitions<'_>>,
@@ -3370,55 +3389,80 @@ fn convert_messages(
     }
     params.append(&mut pending_system_messages);
 
-    // 只给最后一条 user/system 消息的最后一个可缓存块挂 cache_control；assistant 结尾不挂，
-    // 且 tool_use/thinking 等类型不在允许列表内。
-    if let Some(cache_control) = cache_control
-        && let Some(last_message) = params.last_mut()
-    {
-        let role = str_of(last_message, "role").unwrap_or_default();
-        if role == "user" || role == "system" {
-            match obj(last_message, "content").cloned() {
-                Some(Value::Array(mut blocks)) => {
-                    if let Some(last_block) = blocks.last_mut() {
-                        let kind = str_of(last_block, "type").unwrap_or_default();
-                        if [
-                            "text",
-                            "image",
-                            "tool_result",
-                            "tool_addition",
-                            "tool_removal",
-                        ]
-                        .contains(&kind)
-                            && let Value::Object(map) = last_block
-                        {
-                            map.insert("cache_control".into(), cache_control.clone());
-                        }
-                    }
-                    if let Value::Object(map) = last_message {
-                        map.insert("content".into(), Value::Array(blocks));
-                    }
-                }
-                Some(Value::String(text)) => {
-                    if let Value::Object(map) = last_message {
-                        map.insert(
-                            "content".into(),
-                            Value::Array(vec![json!({
-                                "type": "text",
-                                "text": text,
-                                "cache_control": cache_control,
-                            })]),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     Ok(ConvertedAnthropicMessages {
         messages: params,
         assistant_levels,
     })
+}
+
+fn mark_message_cache_breakpoint(message: &mut Value, cache_control: &Value) -> bool {
+    match message.get_mut("content") {
+        Some(content @ Value::String(_)) => {
+            *content = Value::Array(vec![json!({
+                "type": "text",
+                "text": content.as_str(),
+                "cache_control": cache_control,
+            })]);
+            true
+        }
+        Some(Value::Array(blocks)) => {
+            if let Some(block) = blocks.last_mut()
+                && matches!(
+                    str_of(block, "type"),
+                    Some("text" | "image" | "tool_result" | "tool_addition" | "tool_removal")
+                )
+                && let Value::Object(map) = block
+            {
+                map.insert("cache_control".into(), cache_control.clone());
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn place_message_cache_breakpoints(
+    messages: &mut [Value],
+    cache_control: &Value,
+    remaining: usize,
+) {
+    let Some((tail, history)) = messages.split_last_mut() else {
+        return;
+    };
+    let tail_is_system = str_of(tail, "role") == Some("system");
+    if remaining == 0 || !(tail_is_system || str_of(tail, "role") == Some("user")) {
+        return;
+    }
+    if !mark_message_cache_breakpoint(tail, cache_control) || remaining < 2 {
+        return;
+    }
+
+    // 至少完成两次助手响应才启用前锚点，保留单次工具往返和短对话的末尾断点。
+    let mut assistants = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| str_of(message, "role") == Some("assistant"));
+    let (Some((last_assistant, _)), Some(_)) = (assistants.next(), assistants.next()) else {
+        return;
+    };
+    // 助手消息分隔两轮用户输入。相邻的用户消息和工具结果属于同一轮。
+    let (previous_turns, current_turn) = history.split_at_mut(last_assistant);
+    if tail_is_system
+        && !current_turn
+            .iter()
+            .any(|message| str_of(message, "role") == Some("user"))
+    {
+        return;
+    }
+    if let Some(previous_user) = previous_turns
+        .iter_mut()
+        .rev()
+        .find(|message| str_of(message, "role") == Some("user"))
+    {
+        mark_message_cache_breakpoint(previous_user, cache_control);
+    }
 }
 
 fn print_opt_string(map: &mut Map<String, Value>, key: &str, value: Option<String>) {
@@ -3697,11 +3741,11 @@ fn build_params(
                 .and_then(|map| map.get(&ModelThinkingLevel::Off)),
             Some(None)
         );
-    let effort_messages = supports_mid_convo_effort(model) && !thinking_disabled;
-    let converted = convert_messages(
+    let effort_messages =
+        supports_mid_convo_effort(model) && options.thinking_enabled != Some(false);
+    let mut converted = convert_messages(
         &conversation_messages,
         is_oauth_token,
-        cache_control,
         compat.allow_empty_signature,
         effort_messages.then_some(model.provider.as_str()),
         native_tool_changes.then_some(&convert_tool_definitions as ConvertToolDefinitions<'_>),
@@ -3715,15 +3759,8 @@ fn build_params(
     // 下游若有逐字节断言会观察到这里。
     let mut params = Map::new();
     push(&mut params, "model", Value::String(model.id.clone()));
-    push(
-        &mut params,
-        "messages",
-        Value::Array(if effort_messages {
-            insert_thinking_level_messages(&converted, &active_effort)
-        } else {
-            converted.messages.clone()
-        }),
-    );
+    // 先保留字段顺序，生成 system 和 tools 后再分配消息断点。
+    push(&mut params, "messages", Value::Null);
     if options.force_null_max_tokens {
         // TS 的数值路径产生 NaN，`JSON.stringify` 写作 null。
         push(&mut params, "max_tokens", Value::Null);
@@ -3799,7 +3836,7 @@ fn build_params(
         tools.push(deferred_tool_placeholder());
         push(&mut params, "tools", Value::Array(tools));
     } else {
-        let tools = get_current_tools(&context.0.messages);
+        let tools = crate::cache_engineering::tools_for_request(&context.0.messages);
         if !tools.is_empty() {
             push(
                 &mut params,
@@ -3808,6 +3845,25 @@ fn build_params(
             );
         }
     }
+
+    if let Some(cache_control) = cache_control {
+        let used_in_system_and_tools = ["system", "tools"]
+            .into_iter()
+            .filter_map(|key| params.get(key))
+            .map(count_cache_breakpoints)
+            .sum::<usize>();
+        let remaining = ANTHROPIC_MAX_CACHE_BREAKPOINTS.saturating_sub(used_in_system_and_tools);
+        place_message_cache_breakpoints(&mut converted.messages, cache_control, remaining);
+    }
+    push(
+        &mut params,
+        "messages",
+        Value::Array(if effort_messages {
+            insert_thinking_level_messages(&converted, &active_effort)
+        } else {
+            converted.messages
+        }),
+    );
 
     // thinking 的配置分支互斥，按 TS 优先级判定：disabled > mid-convo adaptive >
     // 普通 enabled/adaptive；其中 mid-convo 与 force-adaptive 分支会同时发送 thinking 与
@@ -4056,19 +4112,19 @@ mod tests {
         );
         assert_eq!(
             map_thinking_level_to_effort(&model, Some(ThinkingLevel::Xhigh)),
-            "high"
+            "xhigh"
         );
         assert_eq!(
             map_thinking_level_to_effort(&model, Some(ThinkingLevel::Max)),
-            "high"
+            "max"
         );
         model.thinking_level_map = Some(indexmap::IndexMap::from([(
             ModelThinkingLevel::Xhigh,
-            Some("xhigh".into()),
+            Some("custom-effort".into()),
         )]));
         assert_eq!(
             map_thinking_level_to_effort(&model, Some(ThinkingLevel::Xhigh)),
-            "xhigh"
+            "custom-effort"
         );
     }
 

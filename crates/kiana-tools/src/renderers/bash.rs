@@ -4,9 +4,6 @@
 //! 与 `(timeout Ns)`，结果行的折叠预览（5 个可视行、`keep=end`）或展开视图，
 //! 以及 `[Full output: ... . Truncated: ...]` 警告行。
 //!
-//! `BASH_UPDATE_THROTTLE_MS` 从这里导出给 `bash.rs`（TS 的依赖方向是 bash.ts →
-//! renderers/bash.ts）。
-//!
 //! 组件复用：TS 用 `context.lastComponent` 原地 `setText`；Rust 的 `lastComponent` 是借用，
 //! 因此每次返回新 [`Text`] / [`Container`]，渲染输出完全相同。
 //!
@@ -27,8 +24,6 @@
 //! # 注意事项
 //! - details 按 JS 属性访问语义宽松读取（见 `super::details`），旧记录/扩展结果缺字段时
 //!   渲染照常进行，缺省上限回落到 `truncate` 的默认值。
-//! - [`BASH_UPDATE_THROTTLE_MS`] 只是给 `bash.rs` 的流式更新循环使用的常量（TS 的依赖
-//!   方向是 bash.ts → 本文件）；本渲染器不做节流，每帧全量重建。
 //! - 计时文本的每秒刷新由 `crate::render_utils::tool_timer_text` 的后台线程驱动，本文件
 //!   只消费它的返回值，不自己启动计时器。
 
@@ -39,13 +34,13 @@ use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::{
     RenderCallFn, RenderResultFn, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
 };
-use kiana_theme::theme::Theme;
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
+use kiana_tui::theme::theme::Theme;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::{Component, Container};
-use kiana_ui_kit::keybinding_hints::key_hint;
-use kiana_ui_kit::visual_truncate::{Keep, VisualLinePreview, VisualLinePreviewOptions};
+use kiana_tui::ui_kit::keybinding_hints::key_hint;
+use kiana_tui::ui_kit::visual_truncate::{Keep, VisualLinePreview, VisualLinePreviewOptions};
 
 use super::details;
 use crate::render_utils::{
@@ -55,8 +50,7 @@ use crate::render_utils::{
 /// `BASH_PREVIEW_LINES = 5`。
 pub const BASH_PREVIEW_LINES: usize = 5;
 
-/// 流式更新的最小间隔（毫秒）；`bash.ts` 用它做节流。
-pub const BASH_UPDATE_THROTTLE_MS: u64 = 100;
+pub use crate::bash::BASH_UPDATE_THROTTLE_MS;
 
 /// JS 的 `String.prototype.trimEnd` 空白集合（`WhiteSpace + LineTerminator`）。
 ///
@@ -180,7 +174,7 @@ fn rebuild_bash_result_render_component(
                 // 不捕获构造时的主题实例。
                 format_hint: Box::new(|hidden| {
                     let muted = |text: &str| {
-                        kiana_theme::theme::THEME
+                        kiana_tui::theme::theme::THEME
                             .fg(ThemeColor::Muted, text)
                             .unwrap_or_else(|_| text.to_string())
                     };

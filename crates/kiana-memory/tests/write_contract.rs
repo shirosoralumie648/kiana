@@ -135,9 +135,25 @@ fn corrupt_topic_file_is_backed_up_and_never_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(dir.path());
     let paths = service.store().paths().clone();
-    fs::write(paths.topics_dir.join("broken.md"), b"no frontmatter here").unwrap();
+    let broken = paths.entry_path("broken");
+    fs::write(&broken, b"no frontmatter here").unwrap();
+
+    let rebuilt = service.rebuild_index_with(1, false).unwrap();
+    assert!(rebuilt.snapshot.entries.is_empty());
+    assert_eq!(rebuilt.scan_errors.len(), 1);
+    assert_eq!(rebuilt.scan_errors[0].path, broken);
+
+    let report = service
+        .apply(
+            WriteBatch::new().add(user("broken", "healthy body")),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    assert_eq!(report.applied[0].id, "broken-2");
+    assert_eq!(service.store().list_entries().unwrap().len(), 1);
+
     let error = service
-        .apply(WriteBatch::new().add(user("x", "body")), WriteSource::Tool)
+        .apply(WriteBatch::new().remove("broken"), WriteSource::Tool)
         .unwrap_err();
     match error {
         MemoryError::CorruptEntry { backup, .. } => {
@@ -146,10 +162,10 @@ fn corrupt_topic_file_is_backed_up_and_never_overwritten() {
         }
         other => panic!("unexpected error: {other}"),
     }
-    assert_eq!(
-        fs::read(paths.topics_dir.join("broken.md")).unwrap(),
-        b"no frontmatter here"
-    );
+    service
+        .forget("broken-2", "test", 2, WriteSource::Tool)
+        .unwrap();
+    assert_eq!(fs::read(broken).unwrap(), b"no frontmatter here");
 }
 
 #[test]
@@ -265,16 +281,16 @@ fn manifest_scan_is_capped_at_two_hundred_files() {
     let service = service(dir.path());
     let paths = service.store().paths().clone();
     for index in 0..250u32 {
-        let entry = kiana_memory::MemoryEntry {
-            id: format!("entry-{index}"),
-            name: format!("Entry {index}"),
-            description: format!("description {index}"),
-            mtype: MemoryType::User,
-            body: "body".into(),
-            revision: 1,
-            derived_from: Vec::new(),
-            source_key: None,
-        };
+        let entry = kiana_memory::MemoryEntry::from_draft(
+            MemoryEntryDraft::new(
+                format!("Entry {index}"),
+                format!("description {index}"),
+                MemoryType::User,
+                "body",
+            ),
+            format!("entry-{index}"),
+            1,
+        );
         fs::write(paths.entry_path(&entry.id), entry.to_file_bytes()).unwrap();
     }
     let manifest = service.store().scan_manifest().unwrap();

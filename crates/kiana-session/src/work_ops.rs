@@ -471,7 +471,9 @@ pub async fn check_work(
 }
 
 fn test_execution(evidence: &WorkEvidence) -> Option<ExecutionRecord> {
-    if !crate::acceptance::is_shell_tool(&evidence.tool) {
+    // 与实时验收一致：只信任宿主显式签发 `host_builtin == Some(true)` 的内建 shell 回执；
+    // 扩展遮蔽 (`Some(false)`) 或旧账本缺省来源 (`None`) 不得重建为测试执行记录。
+    if evidence.host_builtin != Some(true) || !crate::acceptance::is_shell_tool(&evidence.tool) {
         return None;
     }
     let arguments = evidence.arguments.as_ref()?;
@@ -736,7 +738,7 @@ fn scrub_audit(value: &mut Value) {
     });
     static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)\b(?:sk-[a-z0-9_-]{4,}|gh[pousr]_[a-z0-9_-]+|github_pat_[a-z0-9_-]+|AKIA[A-Z0-9]{16})\b|\bbearer\s+[\w.+/=-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:authorization|cookie|passw(?:or)?d|secret|api[-_]?key|access[-_]?token|client[-_]?secret|token|credential)\s*[=:]\s*\S+",
+            r"(?i)\b(?:sk-[a-z0-9_-]{4,}|gh[pousr]_[a-z0-9_-]+|github_pat_[a-z0-9_-]+|AKIA[A-Z0-9]{16})\b|\bbearer\s+[\w.+/=-]+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)|\b(?:authorization|cookie|passw(?:or)?d|secret|api[-_]?key|access[-_]?token|client[-_]?secret|token|credential)\s*[=:]\s*\S+",
         )
         .expect("valid credential pattern")
     });
@@ -808,7 +810,7 @@ pub fn canonical_lexical_json(value: &Value) -> String {
                 out.push('{');
                 stack.push(Task::Raw("}"));
                 let mut pairs: Vec<(&String, &Value)> = map.iter().collect();
-                pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                pairs.sort_by_key(|(key, _)| *key);
                 for (index, (key, val)) in pairs.into_iter().enumerate().rev() {
                     stack.push(Task::Val(val));
                     stack.push(Task::Key(key.as_str()));
@@ -1095,4 +1097,16 @@ pub fn write_audit_bundle_atomic(path: &Path, bundle: &str, force: bool) -> io::
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod audit_private_key_tests {
+    #[test]
+    fn removes_multiline_pem_body_and_preserves_adjacent_text() {
+        let mut value = serde_json::json!(
+            "before -----BEGIN RSA PRIVATE KEY-----\nfirst\nsecond\n-----END RSA PRIVATE KEY----- after"
+        );
+        super::sanitize_audit(&mut value);
+        assert_eq!(value, "before [redacted] after");
+    }
 }

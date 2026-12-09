@@ -35,7 +35,8 @@ use fancy_regex::Regex;
 
 use crate::components::markdown::{InlineStyleContext, Markdown};
 use crate::markdown::{ListItem, ListToken, Token};
-use crate::text::{visible_width, wrap_text_with_ansi};
+use crate::selection_metadata::mark_no_select;
+use crate::text::{visible_width, wrap_selectable_text};
 
 /// 从条目源码开头匹配有序 marker：最多 3 个前导空格、1–9 位数字、`.` 或 `)`，后跟空白。
 ///
@@ -137,8 +138,10 @@ impl Markdown {
             };
             let marker = format!("{bullet}{task_marker}");
             // 首行前缀带主题样式；续行用纯空格，宽度按未着色的 marker 计算。
-            let first_prefix = format!("{indent}{}", (self.theme.list_bullet)(&marker));
-            let continuation_prefix = format!("{indent}{}", " ".repeat(visible_width(&marker)));
+            let first_prefix =
+                mark_no_select(format!("{indent}{}", (self.theme.list_bullet)(&marker)));
+            let continuation_prefix =
+                mark_no_select(format!("{indent}{}", " ".repeat(visible_width(&marker))));
             // 扣掉首行前缀的可见宽度；下限 1，避免宽度为 0 时换行函数退化。
             let item_width = width.saturating_sub(visible_width(&first_prefix)).max(1);
             let mut rendered_any_line = false;
@@ -157,7 +160,7 @@ impl Markdown {
                 let item_lines = self.render_token(item_token, item_width, None, style_context);
                 for line in &item_lines {
                     // 渲染出的行可能仍超过内容宽度，这里统一再换行一次。
-                    for wrapped_line in wrap_text_with_ansi(line, item_width) {
+                    for wrapped_line in wrap_selectable_text(line, item_width) {
                         let line_prefix = if rendered_any_line {
                             &continuation_prefix
                         } else {

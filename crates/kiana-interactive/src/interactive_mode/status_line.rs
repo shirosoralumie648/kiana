@@ -10,8 +10,12 @@ use crate::components::status_line_setup::{command_payload, ops_snapshot, run_co
 
 use super::InteractiveMode;
 
+#[path = "cockpit_inspector.rs"]
+mod cockpit_inspector;
+
 #[derive(Default)]
 pub(super) struct StatusLineRuntime {
+    inspector: cockpit_inspector::InspectorRuntime,
     session_id: String,
     next_refresh: Option<Instant>,
     pending: Option<CancellationToken>,
@@ -159,5 +163,11 @@ impl InteractiveMode {
             }
             mode.request_render();
         });
+    }
+
+    pub(super) fn next_status_line_refresh(&self) -> Option<Instant> {
+        let inner = self.inner.borrow();
+        let state = &inner.status_line;
+        state.next_refresh.filter(|_| state.pending.is_none())
     }
 }

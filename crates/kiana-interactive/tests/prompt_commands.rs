@@ -19,7 +19,7 @@ fn clean_status(cwd: &Path) {
 
 async fn captured_prompt(command: &str, existing: bool) -> String {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let repo = tempfile::tempdir().unwrap();
         let git = repo.path().join(".git");
         for subdir in ["objects", "refs", "info"] {

@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kiana_config::settings::TuiMode;
@@ -14,7 +14,7 @@ use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOption
 use kiana_interactive::render_core::modal::{
     AskUserAnswer, AskUserDialog, AskUserOption, AskUserQuestion, ModalKey,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 fn single() -> AskUserQuestion {
@@ -136,7 +136,7 @@ fn ask_user_multi_other() {
     );
 }
 
-static THEME_LOCK: Mutex<()> = Mutex::new(());
+static THEME_LOCK: Mutex<()> = Mutex::const_new(());
 
 struct Fixture {
     mode: InteractiveMode,
@@ -146,7 +146,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
     let mode = InteractiveMode::new(
         host.runtime,
@@ -197,7 +197,7 @@ async fn declined(call: JoinHandle<Result<Vec<AskUserPromptAnswer>, String>>) {
 
 #[tokio::test]
 async fn ask_user_dialog_closes_on_cancel() {
-    let _theme = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _theme = THEME_LOCK.lock().await;
     common::run_local(async {
         let mut fixture = fixture().await;
         let mode = &mut fixture.mode;
@@ -254,7 +254,7 @@ async fn ask_user_dialog_closes_on_cancel() {
 
 #[tokio::test]
 async fn ask_user_dialog_queues_concurrent_requests_in_order() {
-    let _theme = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _theme = THEME_LOCK.lock().await;
     common::run_local(async {
         let mut fixture = fixture().await;
         let mode = &mut fixture.mode;
@@ -300,7 +300,7 @@ async fn ask_user_dialog_queues_concurrent_requests_in_order() {
 
 #[tokio::test]
 async fn ask_user_dialog_closes_when_caller_drops_or_ui_resets() {
-    let _theme = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _theme = THEME_LOCK.lock().await;
     common::run_local(async {
         let mut fixture = fixture().await;
         let mode = &mut fixture.mode;

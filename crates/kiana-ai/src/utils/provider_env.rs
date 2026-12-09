@@ -15,8 +15,7 @@
 //!
 //! # 执行流程
 //! 1. 传入了 `env` 且 `env[name]` 存在且非空：直接返回该值（克隆一份 `String`）。
-//! 2. 否则读进程环境；这一步每次调用都会重新查，运行期 `set_var`/`remove_var` 的结果
-//!    对后续调用可见。
+//! 2. 否则读取进程环境。此分支每次调用都会重新查找。
 //! 3. 前两步都拿不到非空值时才考虑 `/proc/self/environ` 回退。只有「进程环境里一个
 //!    变量都没有」这种异常情形才会真正去读文件，其余情况立即得到 `None`。
 //!
@@ -115,48 +114,46 @@ pub fn get_provider_env_value(name: &str, env: Option<&ProviderEnv>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, process::Command};
 
     #[test]
-    fn scoped_env_wins_and_empty_is_missing() {
-        let mut env = ProviderEnv::new();
-        env.insert("KIANA_AI_TEST_ENV_KEY".into(), "scoped".into());
-        assert_eq!(
-            get_provider_env_value("KIANA_AI_TEST_ENV_KEY", Some(&env)),
-            Some("scoped".to_string())
-        );
-        env.insert("KIANA_AI_TEST_ENV_KEY".into(), String::new());
-        // 空串视为缺失：回落到进程 env（该变量不存在）。
-        assert_eq!(
-            get_provider_env_value("KIANA_AI_TEST_ENV_KEY", Some(&env)),
-            None
-        );
-    }
+    fn provider_env_precedence() {
+        const CHILD_CASE: &str = "KIANA_AI_PROVIDER_ENV_TEST_CASE";
+        const KEY: &str = "KIANA_AI_PROVIDER_ENV_TEST_VALUE";
+        let Ok(case) = env::var(CHILD_CASE) else {
+            for case in ["set", "unset"] {
+                let mut child = Command::new(env::current_exe().expect("test binary"));
+                child
+                    .args([
+                        "--exact",
+                        "utils::provider_env::tests::provider_env_precedence",
+                    ])
+                    .env(CHILD_CASE, case)
+                    .env_remove(KEY);
+                if case == "set" {
+                    child.env(KEY, "process");
+                }
+                let output = child.output().expect("run environment fixture");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return;
+        };
 
-    #[test]
-    fn falls_back_to_process_env() {
-        // SAFETY: 测试进程内唯一的写者（该变量名不与其它测试共享）。
-        unsafe { std::env::set_var("KIANA_AI_TEST_PROCESS_ENV", "process") };
+        let expected = (case == "set").then(|| "process".to_owned());
+        assert_eq!(get_provider_env_value(KEY, None), expected);
+        let mut provider_env = ProviderEnv::new();
+        provider_env.insert(KEY.into(), "scoped".into());
         assert_eq!(
-            get_provider_env_value("KIANA_AI_TEST_PROCESS_ENV", None),
-            Some("process".to_string())
+            get_provider_env_value(KEY, Some(&provider_env)),
+            Some("scoped".to_owned())
         );
-        unsafe { std::env::remove_var("KIANA_AI_TEST_PROCESS_ENV") };
-        assert_eq!(
-            get_provider_env_value("KIANA_AI_TEST_PROCESS_ENV", None),
-            None
-        );
-    }
-
-    #[test]
-    fn scoped_env_beats_process_env() {
-        unsafe { std::env::set_var("KIANA_AI_TEST_OVERRIDE_ENV", "process") };
-        let mut env = ProviderEnv::new();
-        env.insert("KIANA_AI_TEST_OVERRIDE_ENV".into(), "scoped".into());
-        assert_eq!(
-            get_provider_env_value("KIANA_AI_TEST_OVERRIDE_ENV", Some(&env)),
-            Some("scoped".to_string())
-        );
-        unsafe { std::env::remove_var("KIANA_AI_TEST_OVERRIDE_ENV") };
+        provider_env.insert(KEY.into(), String::new());
+        assert_eq!(get_provider_env_value(KEY, Some(&provider_env)), expected);
     }
 
     #[test]

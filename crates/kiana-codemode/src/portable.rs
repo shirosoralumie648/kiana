@@ -54,7 +54,7 @@ pub use crate::wasm::CodemodeWasmModule;
 //
 // 这些行无条件生效（本文件没有 `#[cfg]` 属性），与 `index` 共用同一批源项。
 // `tests/api_surface.rs` 的 `portable_entry_exports_the_frozen_surface` 在编译期逐个引用它们。
-pub use crate::runtime::execution::CodemodeSandboxBase;
+pub use crate::runtime::execution::{CodemodeSandboxBase, CodemodeToolCallLimits};
 pub use crate::runtime::inline::{
     DEFAULT_INTERRUPT_BUDGET, InlineCodemodeSandbox, InlineCodemodeSandboxOptions,
 };

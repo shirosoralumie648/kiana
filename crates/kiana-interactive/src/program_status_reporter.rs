@@ -423,12 +423,14 @@ mod tests {
 
         // 不能直接用 `ProgramStatus` 的 serde 顺序（state, app, kind, message）。
         assert_eq!(
-            serde_json::to_string(&status(
-                ProgramStatusState::Blocked,
-                Some(ProgramStatusKind::Auth),
-                Some("Log in")
-            ))
-            .unwrap(),
+            kiana_json::stringify_native(
+                &serde_json::to_value(status(
+                    ProgramStatusState::Blocked,
+                    Some(ProgramStatusKind::Auth),
+                    Some("Log in")
+                ))
+                .unwrap()
+            ),
             r#"{"state":"blocked","app":"kiana","kind":"auth","message":"Log in"}"#
         );
     }

@@ -80,9 +80,9 @@ impl fmt::Display for TimingLabel {
     }
 }
 
-/// `KIANA_TIMING === "1"`，首次使用时求值一次。
+/// `KIANA_TIMING`（`1`/`true`/`yes`/`on` 启用，`0`/`false`/`no`/`off`/空关闭），首次使用时求值一次。
 static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("KIANA_TIMING").is_some_and(|value| value == "1"));
+    LazyLock::new(|| crate::config::parse_env_bool("KIANA_TIMING").unwrap_or(false));
 
 /// 测试缝：`-1` = 未设置（用 [`ENABLED`]），`0` = 强制关闭，`1` = 强制开启。
 ///

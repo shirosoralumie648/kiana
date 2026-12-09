@@ -35,6 +35,9 @@ pub enum MdmProbe {
 /// 提供平台探测顺序及探测输入。实现应立即返回，将阻塞探测交给 `MdmProbe::Command`。
 pub trait MdmPolicyReader: Send + Sync {
     fn primary_sources(&self) -> Vec<MdmSourceKind>;
+    fn discover_primary_sources(&self) -> io::Result<Vec<MdmSourceKind>> {
+        Ok(self.primary_sources())
+    }
     fn fallback_source(&self) -> Option<MdmSourceKind> {
         None
     }
@@ -49,31 +52,38 @@ pub struct PlatformMdmPolicyReader;
 
 impl MdmPolicyReader for PlatformMdmPolicyReader {
     fn primary_sources(&self) -> Vec<MdmSourceKind> {
+        self.discover_primary_sources().unwrap_or_default()
+    }
+
+    fn discover_primary_sources(&self) -> io::Result<Vec<MdmSourceKind>> {
         #[cfg(target_os = "macos")]
         {
             let directory = std::path::Path::new("/Library/Managed Preferences");
             let file = format!("{MACOS_MDM_DOMAIN}.plist");
             // 账户名由系统工具读取，避免把进程环境里的名字作为策略路径。
-            let user = run_command(Command::new("/usr/bin/id").arg("-un"), self.timeout())
-                .ok()
-                .filter(|(status, _)| status.success())
-                .map(|(_, name)| name.trim().to_owned())
-                .filter(|name| {
-                    !name.is_empty() && !name.contains('/') && name != "." && name != ".."
-                });
-            user.into_iter()
-                .map(|name| MdmSourceKind::MacPlist(directory.join(name).join(&file)))
-                .chain(std::iter::once(MdmSourceKind::MacPlist(
-                    directory.join(&file),
-                )))
-                .collect()
+            let (status, name) =
+                run_command(Command::new("/usr/bin/id").arg("-un"), self.timeout())?;
+            let name = name.trim();
+            if !status.success()
+                || name.is_empty()
+                || name.contains('/')
+                || matches!(name, "." | "..")
+            {
+                return Err(io::Error::other(
+                    "could not determine the macOS managed preferences account",
+                ));
+            }
+            Ok(vec![
+                MdmSourceKind::MacPlist(directory.join(name).join(&file)),
+                MdmSourceKind::MacPlist(directory.join(&file)),
+            ])
         }
         #[cfg(target_os = "windows")]
         {
-            vec![MdmSourceKind::WindowsHklm]
+            Ok(vec![MdmSourceKind::WindowsHklm])
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        Vec::new()
+        Ok(Vec::new())
     }
 
     fn fallback_source(&self) -> Option<MdmSourceKind> {
@@ -104,37 +114,79 @@ impl MdmPolicyReader for PlatformMdmPolicyReader {
             _source,
             MdmSourceKind::WindowsHklm | MdmSourceKind::WindowsHkcu
         ) {
-            let mut command = Command::new(windows_registry_executable()?);
-            command
-                .arg("query")
-                .arg(_source.path())
-                .args(["/v", "Settings"]);
-            return Ok(Some(MdmProbe::Command(command)));
+            return read_windows_registry(_source).map(|policy| policy.map(MdmProbe::Json));
         }
         Ok(None)
     }
 }
 
 #[cfg(target_os = "windows")]
-fn windows_registry_executable() -> io::Result<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
+fn read_windows_registry(source: &MdmSourceKind) -> io::Result<Option<String>> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
+    let hive = match source {
+        MdmSourceKind::WindowsHklm => HKEY_LOCAL_MACHINE,
+        MdmSourceKind::WindowsHkcu => HKEY_CURRENT_USER,
+        MdmSourceKind::MacPlist(_) => return Ok(None),
+    };
+    let subkey: Vec<_> = r"SOFTWARE\Policies\Kiana"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let name: Vec<_> = "Settings".encode_utf16().chain([0]).collect();
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY;
+    let read_value = |data: *mut c_void, size: &mut u32| {
+        // SAFETY: names are NUL-terminated and data is null or writable for *size bytes.
+        unsafe {
+            RegGetValueW(
+                hive,
+                subkey.as_ptr(),
+                name.as_ptr(),
+                flags,
+                null_mut(),
+                data,
+                size,
+            )
+        }
+    };
+    let mut size = 0;
+    match read_value(null_mut(), &mut size) {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
+        ERROR_SUCCESS => {}
+        code => return Err(io::Error::from_raw_os_error(code as i32)),
     }
-
-    let mut buffer = [0u16; 32768];
-    // 从系统 API 获取目录，避免从调用进程的环境选择要执行的程序。
-    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-    if length == 0 {
-        return Err(io::Error::last_os_error());
+    if size == 0 || size > 1024 * 1024 || !size.is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid MDM registry value size",
+        ));
     }
-    let directory = buffer
-        .get(..length as usize)
-        .ok_or_else(|| io::Error::other("Windows system directory is too long"))?;
-    Ok(PathBuf::from(OsString::from_wide(directory)).join("reg.exe"))
+    let mut data = vec![0_u16; size as usize / 2 + 1];
+    size += 2;
+    let code = read_value(data.as_mut_ptr().cast(), &mut size);
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let value = data
+        .get(..size as usize / 2)
+        .and_then(|value| value.strip_suffix(&[0]))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid MDM registry string terminator",
+            )
+        })?;
+    String::from_utf16(value)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub(super) fn read_payload(
@@ -145,7 +197,11 @@ pub(super) fn read_payload(
     if std::time::Instant::now() >= deadline {
         return Err(timeout_error());
     }
-    match reader.probe(source)? {
+    let probe = reader.probe(source)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(timeout_error());
+    }
+    match probe {
         None => Ok(None),
         Some(MdmProbe::Json(json)) => Ok(Some(json)),
         Some(MdmProbe::Command(mut command)) => {
@@ -157,9 +213,6 @@ pub(super) fn read_payload(
                 source,
                 MdmSourceKind::WindowsHklm | MdmSourceKind::WindowsHkcu
             );
-            if registry && status.code() == Some(1) {
-                return Ok(None);
-            }
             if !status.success() {
                 return Err(io::Error::other(format!(
                     "MDM command failed with {status}"

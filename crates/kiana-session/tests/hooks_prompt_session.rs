@@ -13,7 +13,7 @@ use kiana_ai::providers::faux::{
 };
 use kiana_ai::types::{Message, StopReason};
 use kiana_ai::utils::text::{content_text_user, content_text_user_content};
-use kiana_hooks::{HookAuditOutcome, HookEvent};
+use kiana_policy::hooks::{HookAuditOutcome, HookEvent};
 use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;

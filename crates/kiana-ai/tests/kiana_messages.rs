@@ -72,7 +72,7 @@ fn usage_json() -> Value {
 async fn mount_sse(server: &MockServer, events: Vec<Value>) {
     let body: String = events
         .iter()
-        .map(|event| format!("data: {}\n\n", serde_json::to_string(event).unwrap()))
+        .map(|event| format!("data: {}\n\n", kiana_json::js_object::stringify(event)))
         .collect();
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -506,11 +506,8 @@ async fn surfaces_backend_error_responses_with_diagnostics() {
         .respond_with(
             ResponseTemplate::new(401)
                 .insert_header("content-type", "application/json")
-                .set_body_string(
-                    serde_json::to_string(
-                        &json!({"error": {"message": "Token expired", "code": "unauthorized"}}),
-                    )
-                    .unwrap(),
+                .set_body_json(
+                    json!({"error": {"message": "Token expired", "code": "unauthorized"}}),
                 ),
         )
         .mount(&server)

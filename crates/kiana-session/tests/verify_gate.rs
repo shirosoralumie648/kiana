@@ -82,6 +82,7 @@ fn verified_evidence(path: &str) -> WorkEvidence {
         arguments: Some(arguments),
         output: Some(output),
         status: "succeeded".to_string(),
+        host_builtin: Some(true),
     }
 }
 
@@ -216,7 +217,7 @@ async fn a_rechecked_success_claim_is_accepted_and_bound_to_the_git_revision() {
                 )
             })
             .expect("verification audit entry");
-        let json = serde_json::to_string(&audit).expect("audit json");
+        let json = common::json_text(&audit).expect("audit json");
         assert!(json.contains("\"verdict\":\"accepted\""), "{json}");
         assert!(json.contains("\"workspaceRevision\":\"git:"), "{json}");
         harness.cleanup();
@@ -324,7 +325,7 @@ async fn a_user_override_is_recorded_as_unverified_not_accepted() {
                 )
             })
             .expect("user acceptance audit entry");
-        let json = serde_json::to_string(&audit).expect("audit json");
+        let json = common::json_text(&audit).expect("audit json");
         assert!(json.contains("user_accepted_unverified"), "{json}");
         assert!(
             json.contains("user inspected the artifact manually"),

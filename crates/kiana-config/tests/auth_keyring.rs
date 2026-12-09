@@ -12,6 +12,7 @@ use kiana_ai::auth::types::{
 };
 use kiana_ai::utils::abort::AbortScope;
 use kiana_config::auth::keyring::{KeyringBackend, KeyringError, KeyringKey};
+use kiana_config::auth::lock::{LockOptions, try_lock_sync};
 use kiana_config::auth::storage::AuthStorage;
 use serde_json::json;
 use tempfile::TempDir;
@@ -197,7 +198,7 @@ async fn keyring_roundtrip_uses_kiana_json_bytes() {
 async fn keyring_never_writes_auth_json() {
     let (_root, store, backend, _) = setup();
     let path = store.path().unwrap();
-    let lock = format!("{path}.lock");
+    let target = Path::new(path).to_owned();
     assert!(!Path::new(path).parent().unwrap().exists());
     assert!(store.list_credentials(&options()).await.unwrap().is_empty());
     assert!(!Path::new(path).parent().unwrap().exists());
@@ -207,7 +208,11 @@ async fn keyring_never_writes_auth_json() {
             "provider",
             Box::new(move |_| {
                 Box::pin(async move {
-                    assert!(Path::new(&lock).is_dir());
+                    assert!(
+                        try_lock_sync(&target, &LockOptions::sync_default())
+                            .unwrap_err()
+                            .is_locked()
+                    );
                     Ok(Some(api_key("first")))
                 })
             }),
@@ -217,6 +222,8 @@ async fn keyring_never_writes_auth_json() {
         .unwrap();
     assert!(!Path::new(path).exists());
     assert!(!Path::new(&format!("{path}.lock")).exists());
+    assert!(Path::new(&format!("{path}.lockfile")).is_file());
+    assert!(try_lock_sync(Path::new(path), &LockOptions::sync_default()).is_ok());
 
     // 已存在的明文也不会被读取、修复或删除。
     fs::write(path, "invalid JSON".as_bytes()).unwrap();

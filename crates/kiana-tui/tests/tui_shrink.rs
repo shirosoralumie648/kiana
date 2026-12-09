@@ -41,7 +41,7 @@ impl Terminal for RecordingTerminal {
         &mut self,
         _max_ms: u64,
         _idle_ms: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
         Box::pin(async {})
     }
     fn write(&mut self, data: &str) {

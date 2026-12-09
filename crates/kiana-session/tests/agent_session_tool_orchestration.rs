@@ -18,7 +18,7 @@ use kiana_ext_api::tool_types::{
     PrepareLoadoutFn, ToolDefinitionExecute, ToolExposure, ToolLoadoutChanges,
 };
 use kiana_ext_api::types::ExtensionApi;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::json;
@@ -55,13 +55,18 @@ impl ToolDefinitionExecute for HelperExecute {
         _tool_call_id: &'a str,
         _params: serde_json::Value,
         _signal: Option<&'a tokio_util::sync::CancellationToken>,
-        _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+        on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
         _ctx: Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
     ) -> BoxFuture<
         'a,
         Result<kiana_agent_core::types::AgentToolResult<serde_json::Value>, AgentToolError>,
     > {
-        Box::pin(async move { Ok(tool_result("helped".to_string())) })
+        Box::pin(async move {
+            if let Some(update) = on_update {
+                update(tool_result("streaming helper".into()));
+            }
+            Ok(tool_result("helped".to_string()))
+        })
     }
 }
 
@@ -80,7 +85,20 @@ impl ToolDefinitionExecute for RunToolsExecute {
         Result<kiana_agent_core::types::AgentToolResult<serde_json::Value>, AgentToolError>,
     > {
         Box::pin(async move {
-            let helper = ctx.execute_tool("helper", json!({}), None).await;
+            let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let delivered = seen.clone();
+            let options = kiana_ext_api::types::ExecuteToolOptions {
+                signal: None,
+                on_update: Some(Arc::new(move |partial| {
+                    assert_eq!(
+                        partial.content,
+                        tool_result("streaming helper".into()).content
+                    );
+                    delivered.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            };
+            let helper = ctx.execute_tool("helper", json!({}), Some(options)).await;
+            assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
             let echo = ctx.execute_tool("echo", json!({"text": "hi"}), None).await;
             let self_call = ctx.execute_tool("run_tools", json!({}), None).await;
             let text = [helper, echo, self_call]
@@ -305,7 +323,7 @@ async fn supports_tools_that_call_other_tools_through_the_extension_api() {
             .expect("tool result");
         assert_eq!(
             tool_text(&result),
-            "helped | echo: hi | Tool run_tools not found"
+            "helped | echo: hi | Tool 'run_tools' not found."
         );
         let parent = match &result {
             AgentMessage::Standard(Message::ToolResult(result)) => result.tool_call_id.clone(),

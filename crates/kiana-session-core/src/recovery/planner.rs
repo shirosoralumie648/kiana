@@ -1,8 +1,8 @@
+//! Derives Work recovery plans from current facts, tool effects, and approval state.
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::checkpoint::TranscriptIndex;
 use super::*;
-
 type CallIdentity<'a> = (&'a str, &'a str);
 
 #[derive(Default)]
@@ -112,7 +112,7 @@ struct Planner<'a> {
     dead_letters: Vec<DeadLetterSummary>,
     can_write: bool,
 }
-
+/// Builds a recovery plan from persisted facts without applying the proposed operations.
 pub fn plan_work_recovery(facts: &RecoveryFacts) -> WorkRecoveryPlan {
     let mut planner = Planner {
         facts,

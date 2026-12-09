@@ -15,7 +15,7 @@ use kiana_agent_core::context_report::{
     observe_condensation_with_signal,
 };
 use kiana_agent_core::loop_guard::{
-    LoopDetectorKind, LoopGuard, LoopGuardConfig, LoopGuardOutcome,
+    DetectorThreshold, LoopDetectorKind, LoopGuard, LoopGuardConfig, LoopGuardOutcome,
 };
 use kiana_agent_core::types::{
     AgentContext, AgentEvent, AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage, AgentTool,
@@ -25,7 +25,7 @@ use kiana_ai::event_stream::create_assistant_message_event_stream;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, AssistantRole, Context,
     DoneReason, Message, Model, SimpleStreamOptions, StopReason, TextContent, TextKind, ToolCall,
-    ToolCallKind, TranscriptContext, Usage, UserContentBlock, UserMessage, UserRole,
+    ToolCallKind, ToolChoice, TranscriptContext, Usage, UserContentBlock, UserMessage, UserRole,
 };
 use kiana_ai::utils::transcript::{get_current_tools, normalize_context};
 use serde_json::{Value, json};
@@ -341,13 +341,17 @@ async fn consecutive_bash_calls_warn_at_three_and_stop_at_five() {
     let stream_fn = scripted_stream(script, requests.clone());
 
     let (result, events) = run(context, config, stream_fn).await;
-    match result {
-        Err(AgentLoopError::LoopDetected(detection)) => {
-            assert_eq!(detection.kind, LoopDetectorKind::ConsecutiveToolCalls);
-            assert_eq!(detection.count, 5);
-        }
-        other => panic!("expected LoopDetected, got {other:?}"),
-    }
+    let messages = result.expect("loop guard closes the run");
+    let detection = guard
+        .lock()
+        .unwrap()
+        .snapshot()
+        .stopped
+        .expect("loop detected");
+    assert_eq!(detection.kind, LoopDetectorKind::ConsecutiveToolCalls);
+    assert_eq!(detection.count, 5);
+    assert!(!messages.iter().any(is_reminder));
+    assert_terminal_turn(&events, StopReason::ToolUse, 1, 1);
 
     // 5 次 assistant 请求；第 5 次在工具执行前硬停。
     let requests = requests
@@ -368,8 +372,106 @@ async fn consecutive_bash_calls_warn_at_three_and_stop_at_five() {
         .expect("synthetic tool result");
     assert_eq!(last_result.tool_call_id, "call-bash");
     assert!(last_result.is_error);
+    let stop_text = kiana_ai::utils::text::content_text_user(&last_result.content, "\n");
+    assert!(stop_text.contains("The conversation history is preserved"));
+    assert!(stop_text.contains("asking for a different tool or approach"));
     // 第 3 次调用产生的 reminder 出现在第 4 次请求末尾。
     assert!(last_message_text(&requests[3]).contains("loop-guard"));
+}
+
+#[tokio::test]
+async fn text_loop_reports_how_to_resume_without_a_tool_result() {
+    let guard = Arc::new(Mutex::new(LoopGuard::new(
+        LoopGuardConfig::default().with_threshold(
+            LoopDetectorKind::ContentChanting,
+            DetectorThreshold::new(2, 2),
+        ),
+    )));
+    let chunk = format!("目{}", "界".repeat(63));
+    let text = chunk.repeat(2);
+    let content = vec![text_block(&text)];
+    let script = Arc::new(Mutex::new(VecDeque::from([assistant(
+        content.clone(),
+        StopReason::Stop,
+        1,
+    )])));
+    let (result, events) = run(
+        AgentContext {
+            messages: Vec::new(),
+            tools: None,
+        },
+        base_config().with_loop_guard(guard),
+        scripted_stream(script, Arc::default()),
+    )
+    .await;
+    assert_terminal_turn(&events, StopReason::Stop, 1, 0);
+    let messages = result.expect("loop guard closes the run");
+    let last = assert_loop_stop_guidance(&messages, "continue from the last useful point");
+    assert_eq!(last.content, content);
+}
+
+#[tokio::test]
+async fn repeated_tool_failures_report_how_to_resume_with_the_results_preserved() {
+    let guard = Arc::new(Mutex::new(LoopGuard::new(
+        LoopGuardConfig::default().with_threshold(
+            LoopDetectorKind::ExecutionFailureRepeat,
+            DetectorThreshold::new(2, 2),
+        ),
+    )));
+    let tool = simple_tool(
+        "bash",
+        json!({"type": "object"}),
+        Arc::new(|_| AgentToolResult {
+            is_error: Some(true),
+            ..result_text("command failed")
+        }),
+    );
+    let context = AgentContext {
+        messages: Vec::new(),
+        tools: Some(vec![tool]),
+    };
+    let reply = assistant(
+        vec![tool_call("bash", json!({"command": "check"}))],
+        StopReason::ToolUse,
+        1,
+    );
+    let script = Arc::new(Mutex::new(VecDeque::from([reply.clone(), reply])));
+    let (result, events) = run(
+        context,
+        base_config().with_loop_guard(guard),
+        scripted_stream(script, Arc::default()),
+    )
+    .await;
+    assert_terminal_turn(&events, StopReason::ToolUse, 1, 1);
+    let messages = result.expect("loop guard closes the run");
+    assert_loop_stop_guidance(&messages, "Resolve the reported error");
+    let Some(AgentMessage::Standard(Message::ToolResult(result))) = messages.last() else {
+        panic!("expected the final failed tool result");
+    };
+    assert!(result.is_error);
+    assert_eq!(
+        kiana_ai::utils::text::content_text_user(&result.content, "\n"),
+        "command failed"
+    );
+}
+
+fn assert_loop_stop_guidance<'a>(
+    messages: &'a [AgentMessage],
+    guidance: &str,
+) -> &'a AssistantMessage {
+    let last = messages
+        .iter()
+        .rev()
+        .find_map(AgentMessage::as_assistant)
+        .expect("terminal assistant");
+    assert_eq!(last.raw_stop_reason.as_deref(), Some("loopDetected"));
+    let error = last.error_message.as_deref().expect("loop stop guidance");
+    assert!(
+        error.contains("The conversation history is preserved"),
+        "{error}"
+    );
+    assert!(error.contains(guidance), "{error}");
+    last
 }
 
 #[tokio::test]
@@ -540,7 +642,7 @@ async fn budget_stop_before_first_request_closes_the_open_turn() {
 }
 
 #[tokio::test]
-async fn token_budget_forces_final_turn_without_tools() {
+async fn token_budget_disables_final_tool_calls_without_changing_the_prefix() {
     let calls = Arc::new(AtomicUsize::new(0));
     let context = AgentContext {
         messages: Vec::new(),
@@ -555,9 +657,15 @@ async fn token_budget_forces_final_turn_without_tools() {
         hard_tool_call_multiplier: 1,
         ..Default::default()
     })));
-    let config = base_config()
+    let mut config = base_config()
         .with_budget(budget.clone())
         .with_loop_guard(guard.clone());
+    let attested = Arc::new(Mutex::new(None));
+    let signing = attested.clone();
+    config.transform_context = Some(Arc::new(move |messages, _signal| {
+        *signing.lock().unwrap() = Some(identity_convert()(messages.clone()));
+        Box::pin(async move { messages })
+    }));
     let script: Script = Arc::new(Mutex::new(VecDeque::from(vec![
         assistant(
             vec![tool_call("bash", json!({"command": "step 1"}))],
@@ -580,15 +688,44 @@ async fn token_budget_forces_final_turn_without_tools() {
     ])));
     let requests: Requests = Arc::new(Mutex::new(Vec::new()));
     let stream_fn = scripted_stream(script, requests.clone());
+    let choices = Arc::new(Mutex::new(Vec::new()));
+    let recorded = choices.clone();
+    let stream_fn: StreamFn = Arc::new(move |model, context, options| {
+        let prepared = attested
+            .lock()
+            .unwrap()
+            .take()
+            .expect("transform attested the request");
+        assert_eq!(prepared, context.as_context().messages);
+        recorded
+            .lock()
+            .unwrap()
+            .push(options.as_ref().and_then(|options| options.tool_choice));
+        stream_fn(model, context, options)
+    });
     let (result, events) = run(context, config, stream_fn).await;
-    assert!(result.is_ok());
+    assert!(!result.unwrap().iter().any(is_reminder));
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
+    assert_eq!(
+        *choices.lock().unwrap(),
+        [None, None, Some(ToolChoice::None)]
+    );
     // 50% 提醒在第 2 次请求末尾注入；100% 的 final 指令在第 3 次请求末尾。
     assert!(last_message_text(&requests[1]).contains("budget-warning"));
     assert!(last_message_text(&requests[2]).contains("budget-exhausted"));
-    // 最后一轮请求里没有任何可用工具。
-    assert!(get_current_tools(requests[2].as_context().messages.as_slice()).is_empty());
+    let first = &requests[0].as_context().messages;
+    for request in requests.iter().skip(1) {
+        let history = &request.as_context().messages;
+        assert!(matches!(&history[0], Message::System(_)));
+        assert_eq!(
+            serde_json::to_vec(&history[0]).unwrap(),
+            serde_json::to_vec(&first[0]).unwrap()
+        );
+        assert_eq!(get_current_tools(history), get_current_tools(first));
+        assert!(matches!(history.last(), Some(Message::User(_))));
+        assert!(last_message_text(request).starts_with("<system-reminder>"));
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(guard.lock().unwrap().stopped().is_none());
     let [
@@ -917,10 +1054,8 @@ async fn force_final_synthetic_results_are_persisted_and_finish_turn_runs() {
     )));
 }
 
-/// round-20 #9：`prepareNextTurn` 恢复的工具列表不能让 final turn 重新带上工具；
-/// `declareToolChanges` 必须记录 `toolsRemoved`。
 #[tokio::test]
-async fn prepare_next_turn_cannot_restore_tools_for_the_budget_final_turn() {
+async fn prepare_next_turn_keeps_tool_declarations_stable_for_the_budget_final_turn() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_prepare = calls.clone();
     let context = AgentContext {
@@ -961,23 +1096,49 @@ async fn prepare_next_turn_cannot_restore_tools_for_the_budget_final_turn() {
     assert!(result.is_ok());
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    let first = requests[0].as_context();
     let second = requests[1].as_context();
-    assert!(
-        get_current_tools(&second.messages).is_empty(),
-        "final turn must not see tools"
+    assert_eq!(
+        get_current_tools(&first.messages),
+        get_current_tools(&second.messages)
     );
-    let removed = second.messages.iter().any(|message| match message {
-        Message::System(system) => system
-            .tools_removed
-            .as_ref()
-            .is_some_and(|tools| tools.iter().any(|tool| tool.name == "bash")),
-        _ => false,
-    });
-    assert!(removed, "declareToolChanges must record toolsRemoved");
+    assert_eq!(get_current_tools(&second.messages).len(), 1);
+    assert!(second.messages.iter().all(|message| match message {
+        Message::System(system) => system.tools_removed.is_none(),
+        _ => true,
+    }));
 }
 
 /// round-20 #3 / round-21 #1、#6：预算在请求前停止时，已 drain 的 steering 消息必须
 /// 写入 transcript（而不是回填粘性的 steering 队列，导致自动 continuation 死循环）。
+#[tokio::test]
+async fn cancellation_preserves_dequeued_follow_up() {
+    let signal = CancellationToken::new();
+    let cancel = signal.clone();
+    let mut config = base_config();
+    config.get_follow_up_messages = Some(Arc::new(move || {
+        cancel.cancel();
+        Box::pin(async { vec![user_message("queued follow up")] })
+    }));
+    let script = Arc::new(Mutex::new(VecDeque::from([assistant(
+        vec![text_block("done")],
+        StopReason::Stop,
+        1,
+    )])));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let stream = kiana_agent_core::agent_loop::agent_loop(
+        vec![user_message("go")],
+        context_with_tools(),
+        config,
+        Some(signal),
+        Some(scripted_stream(script, requests)),
+    );
+    let messages = tokio::time::timeout(Duration::from_secs(2), stream.result())
+        .await
+        .unwrap();
+    assert_eq!(messages.last(), Some(&user_message("queued follow up")));
+}
+
 #[tokio::test]
 async fn budget_stop_persists_already_drained_steering_messages() {
     let polls = Arc::new(AtomicUsize::new(0));
@@ -1061,12 +1222,20 @@ async fn loop_guard_stop_emits_synthetic_results_and_resets_between_runs() {
     )])));
     let requests: Requests = Arc::new(Mutex::new(Vec::new()));
     let (result, events) = run(context, config, scripted_stream(script, requests)).await;
-    match result {
-        Err(AgentLoopError::LoopDetected(detection)) => {
-            assert_eq!(detection.kind, LoopDetectorKind::TurnToolCallLimit);
-        }
-        other => panic!("expected loop detection, got {other:?}"),
-    }
+    let messages = result.expect("loop guard closes the run");
+    let detection = guard
+        .lock()
+        .unwrap()
+        .snapshot()
+        .stopped
+        .expect("loop detected");
+    assert_eq!(detection.kind, LoopDetectorKind::TurnToolCallLimit);
+    assert_terminal_turn(&events, StopReason::ToolUse, 1, 1);
+    assert!(messages.iter().any(|message| {
+        message
+            .as_assistant()
+            .is_some_and(|assistant| assistant.raw_stop_reason.as_deref() == Some("loopDetected"))
+    }));
     assert_eq!(calls.load(Ordering::SeqCst), 0, "tool must not execute");
     let ended_tool_results: Vec<_> = events
         .iter()
@@ -1077,6 +1246,13 @@ async fn loop_guard_stop_emits_synthetic_results_and_resets_between_runs() {
             _ => None,
         })
         .collect();
+    let Some(AgentEvent::AgentEnd { messages }) = events.last() else {
+        panic!("hard stop must end the stream");
+    };
+    assert!(matches!(
+        messages.last(),
+        Some(AgentMessage::Standard(Message::ToolResult(_)))
+    ));
     assert_eq!(ended_tool_results.len(), 1);
     assert!(ended_tool_results[0].is_error);
     let text = kiana_ai::utils::text::content_text_user(&ended_tool_results[0].content, "\n");
@@ -1221,7 +1397,7 @@ fn discarding_a_pending_result_prevents_stale_matches() {
     let mut config = LoopGuardConfig::default();
     config.thresholds.insert(
         LoopDetectorKind::ShellStagnation,
-        kiana_agent_core::loop_guard::DetectorThreshold::new(1, 2),
+        DetectorThreshold::new(1, 2),
     );
     let mut guard = LoopGuard::new(config);
     let arguments: IndexMap<String, Value> = match json!({"command": "echo hi"}) {
@@ -1243,14 +1419,309 @@ fn discarding_a_pending_result_prevents_stale_matches() {
         LoopGuardOutcome::Continue
     );
     guard.discard_pending_result("call-skipped", "bash", &arguments);
-    // 若按 FIFO 丢弃第一条，此结果会错误归入第二条并触发停滞提醒。
+    assert_eq!(
+        guard.observe_tool_result_for_call("call-skipped", "bash", &arguments, "output", false),
+        LoopGuardOutcome::Continue
+    );
+    let LoopGuardOutcome::Warn(detection) =
+        guard.observe_tool_result("bash", &arguments, "output", false)
+    else {
+        panic!("the non-discarded call should reach the one-result warning threshold");
+    };
+    assert_eq!(detection.kind, LoopDetectorKind::ShellStagnation);
+    assert_eq!(detection.count, 1);
     assert_eq!(
         guard.observe_tool_result("bash", &arguments, "output", false),
         LoopGuardOutcome::Continue
     );
-    // 已跳过的记录没有待匹配结果，因此后续重复结果也不能误触发提醒。
+}
+
+fn is_reminder(message: &AgentMessage) -> bool {
+    matches!(message, AgentMessage::Standard(Message::User(user))
+        if kiana_ai::utils::text::content_text_user_content(&user.content, "\n")
+            .starts_with("<system-reminder>"))
+}
+
+fn assert_terminal_turn(events: &[AgentEvent], reason: StopReason, tokens: u64, tool_count: usize) {
+    let [
+        ..,
+        AgentEvent::TurnEnd {
+            message,
+            tool_results,
+        },
+        AgentEvent::AgentEnd { .. },
+    ] = events
+    else {
+        panic!("expected one finished terminal turn");
+    };
+    let assistant = message.as_assistant().expect("assistant");
+    assert_eq!(assistant.stop_reason, reason);
+    assert_eq!(assistant.usage.total_tokens, tokens);
+    assert_eq!(tool_results.len(), tool_count);
     assert_eq!(
-        guard.observe_tool_result("bash", &arguments, "output", false),
-        LoopGuardOutcome::Continue
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+            .count(),
+        1
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wall_clock_interrupts_an_open_provider_stream_and_keeps_the_partial_usage() {
+    let budget = budget_handle(BudgetConfig::new().with_max_wall_clock(Duration::from_millis(500)));
+    let stream_fn: StreamFn = Arc::new(|_, _, _| {
+        Box::pin(async {
+            let stream = create_assistant_message_event_stream();
+            let _ = stream.push(AssistantMessageEvent::Start {
+                partial: Box::new(assistant(
+                    vec![text_block("partial")],
+                    StopReason::Pending,
+                    7,
+                )),
+            });
+            Ok(stream)
+        })
+    });
+    let (result, events) = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(
+            context_with_tools(),
+            base_config().with_budget(budget.clone()),
+            stream_fn,
+        ),
+    )
+    .await
+    .expect("wall-clock deadline must wake recv");
+    let messages = result.expect("timeout closes normally");
+    assert_eq!(
+        messages
+            .last()
+            .and_then(AgentMessage::as_assistant)
+            .unwrap()
+            .stop_reason,
+        StopReason::TimeCapped
+    );
+    assert_terminal_turn(&events, StopReason::TimeCapped, 7, 0);
+    assert_eq!(
+        budget.lock().unwrap().stop_reason(),
+        Some(BudgetStopReason::TimeCapped)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn wall_clock_interrupts_a_noncooperative_tool_and_pairs_every_call() {
+    struct NeverReturns;
+
+    impl kiana_agent_core::types::AgentToolExecute for NeverReturns {
+        fn execute<'a>(
+            &'a self,
+            _id: &'a str,
+            _params: Value,
+            _signal: Option<&'a CancellationToken>,
+            _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+        ) -> kiana_agent_core::types::BoxFuture<
+            'a,
+            Result<AgentToolResult<Value>, kiana_agent_core::types::AgentToolError>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut slow_tool = bash_tool(
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    slow_tool.execute = Arc::new(NeverReturns);
+    let context = AgentContext {
+        messages: Vec::new(),
+        tools: Some(vec![slow_tool, read_tool()]),
+    };
+    let script = Arc::new(Mutex::new(VecDeque::from([assistant(
+        vec![
+            tool_call("bash", json!({"command": "test"})),
+            tool_call("read", json!({"path": "test"})),
+        ],
+        StopReason::ToolUse,
+        12,
+    )])));
+    let budget = budget_handle(BudgetConfig::new().with_max_wall_clock(Duration::from_millis(500)));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (result, events) = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(
+            context,
+            base_config().with_budget(budget.clone()),
+            scripted_stream(script, requests.clone()),
+        ),
+    )
+    .await
+    .expect("wall-clock deadline must stop both running and queued calls");
+    let messages = result.expect("timeout closes normally");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(tool_result_messages(&events), 2);
+    assert_terminal_turn(&events, StopReason::TimeCapped, 12, 2);
+    assert_eq!(
+        budget.lock().unwrap().stop_reason(),
+        Some(BudgetStopReason::TimeCapped)
+    );
+    let message = messages
+        .iter()
+        .find_map(AgentMessage::as_assistant)
+        .unwrap();
+    assert_eq!(message.raw_stop_reason.as_deref(), Some("timeCapped"));
+    assert!(
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                AgentMessage::Standard(Message::ToolResult(result)) => Some(result),
+                _ => None,
+            })
+            .all(|result| result.is_error)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn user_cancellation_interrupts_an_open_provider_stream_without_a_budget() {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let stream_fn: StreamFn = Arc::new(move |_, _, _| {
+        let cancel = cancel.clone();
+        Box::pin(async {
+            let stream = create_assistant_message_event_stream();
+            let _ = stream.push(AssistantMessageEvent::Start {
+                partial: Box::new(assistant(
+                    vec![
+                        text_block("partial"),
+                        tool_call("read", json!({"path": "demo"})),
+                    ],
+                    StopReason::Pending,
+                    4,
+                )),
+            });
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                cancel.cancel();
+            });
+            Ok(stream)
+        })
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    let emit: AgentEventSink = Arc::new(move |event| {
+        recorded.lock().unwrap().push(event);
+        Box::pin(async {})
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        run_agent_loop(
+            vec![user_message("go")],
+            context_with_tools(),
+            base_config(),
+            emit,
+            Some(token),
+            Some(stream_fn),
+        ),
+    )
+    .await
+    .expect("user cancellation must wake recv")
+    .expect("cancelled run closes normally");
+    let events = events.lock().unwrap();
+    assert_terminal_turn(&events, StopReason::Aborted, 4, 1);
+    assert!(events.iter().any(|event| matches!(event,
+        AgentEvent::MessageEnd { message: AgentMessage::Standard(Message::ToolResult(result)) }
+            if result.tool_call_id == "call-read" && result.is_error
+    )));
+}
+
+#[tokio::test]
+async fn dynamic_model_updates_refresh_budget_prices_before_dispatch() {
+    let priced = Model {
+        cost: kiana_ai::types::ModelCost {
+            input: 1.0,
+            ..Default::default()
+        },
+        ..model()
+    };
+    let budget = Arc::new(Mutex::new(BudgetController::new(
+        BudgetConfig::new().with_max_cost_usd(1.0),
+        &priced,
+    )));
+    let mut config = base_config().with_budget(budget.clone());
+    config.model = priced.clone();
+    config.prepare_next_turn = Some(Arc::new(move |turn| {
+        Box::pin(async move {
+            (turn.message.usage.total_tokens == 1).then(|| AgentLoopTurnUpdate {
+                model: Some(Model {
+                    id: "unpriced".into(),
+                    ..model()
+                }),
+                ..Default::default()
+            })
+        })
+    }));
+    let counter = Arc::new(AtomicUsize::new(0));
+    config.prepare_request = Some(Arc::new(move |_, _| {
+        let is_third = counter.fetch_add(1, Ordering::SeqCst) == 2;
+        let priced = priced.clone();
+        Box::pin(async move {
+            is_third.then_some(kiana_agent_core::types::AgentRequestUpdate {
+                model: Some(priced),
+                ..Default::default()
+            })
+        })
+    }));
+    let context = AgentContext {
+        messages: Vec::new(),
+        tools: Some(vec![read_tool()]),
+    };
+    let answers = (1..=3)
+        .map(|turn| {
+            let mut message = if turn <= 2 {
+                assistant(
+                    vec![tool_call("read", json!({"path": format!("file-{turn}")}))],
+                    StopReason::ToolUse,
+                    turn,
+                )
+            } else {
+                assistant(vec![text_block("done")], StopReason::Stop, turn)
+            };
+            message.usage.cost.total = match turn {
+                1 => 0.01,
+                3 => 0.02,
+                _ => 0.0,
+            };
+            message
+        })
+        .collect::<VecDeque<_>>();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let answers = Mutex::new(answers);
+    let budget_for_request = budget.clone();
+    let stream_fn: StreamFn = Arc::new(move |model, context, _| {
+        let cost_unknown = budget_for_request.lock().unwrap().cost_unknown();
+        recorded
+            .lock()
+            .unwrap()
+            .push((context, model.id, cost_unknown));
+        let answer = answers.lock().unwrap().pop_front().unwrap();
+        Box::pin(async move { Ok(stream_for(answer)) })
+    });
+    let (result, _) = run(context, config, stream_fn).await;
+    assert!(!result.unwrap().iter().any(is_reminder));
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|(_, model, unknown)| (model.as_str(), *unknown))
+            .collect::<Vec<_>>(),
+        [
+            ("test-model", false),
+            ("unpriced", true),
+            ("test-model", false)
+        ]
+    );
+    assert!(last_message_text(&requests[1].0).contains("Model pricing is unavailable"));
+    assert!(!last_message_text(&requests[2].0).contains("Model pricing is unavailable"));
+    assert!((budget.lock().unwrap().cost_usd() - 0.03).abs() < f64::EPSILON);
 }

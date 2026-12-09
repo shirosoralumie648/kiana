@@ -97,6 +97,7 @@ pub fn resolve_commands(commands: &[RegisteredCommand]) -> Vec<ResolvedCommand> 
             name: command.name.clone(),
             source_info: command.source_info.clone(),
             description: command.description.clone(),
+            #[cfg(feature = "tui")]
             get_argument_completions: command.get_argument_completions.clone(),
             handler: command.handler.clone(),
             invocation_name,

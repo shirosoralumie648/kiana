@@ -1,0 +1,32 @@
+%YAML 1.2
+---
+name: TypeScript
+file_extensions: [ts, tsx, cts, mts]
+scope: source.ts
+variables:
+  identifier: '[$A-Za-z_][$\w]*'
+contexts:
+  main:
+    - match: '(@)({{identifier}}(?:\.{{identifier}})*)'
+      scope: meta.annotation.ts
+    - match: '\b(interface|type|enum|namespace|class)\s+({{identifier}})'
+      captures:
+        1: keyword.declaration.ts
+        2: entity.name.type.ts
+    - match: '\b(function)\s+({{identifier}})'
+      captures:
+        1: keyword.declaration.ts
+        2: entity.name.function.ts
+    - match: '\b(abstract|as|asserts|declare|implements|infer|is|keyof|never|override|private|protected|public|readonly|satisfies|type|unique|unknown)\b'
+      scope: keyword.other.ts
+    - match: '\b(any|bigint|boolean|number|object|string|symbol|void)\b'
+      scope: storage.type.primitive.ts
+    - match: '\b(const|let|var)\b'
+      scope: keyword.declaration.ts
+    - match: '\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?)(?:n\b|\b)'
+      scope: constant.numeric.ts
+    - match: '(</?)({{identifier}})(?=[\s/>])'
+      captures:
+        1: punctuation.definition.tag.ts
+        2: entity.name.tag.ts
+    - include: scope:source.js

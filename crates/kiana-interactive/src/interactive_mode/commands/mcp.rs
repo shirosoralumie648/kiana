@@ -1,6 +1,6 @@
 //! Read-only configuration viewer for sessions without a registered MCP command.
 
-use kiana_builtin_extensions::mcp::config::LoadMcpConfigOptions;
+use kiana_extensions::builtins::mcp::config::LoadMcpConfigOptions;
 
 use crate::components::mcp_dialog::{
     McpDialog, McpDialogCallbacks, McpDialogOptions, McpDialogSnapshot,

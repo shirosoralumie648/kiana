@@ -36,19 +36,19 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 use kiana_agent_core::ThinkingLevel;
-use kiana_theme::ThemeColor;
 use kiana_tui::components::input::Input;
 use kiana_tui::components::select_list::{SelectItem, SelectList, SelectListLayoutOptions};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::fuzzy::fuzzy_filter;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::theme::ThemeColor;
 use kiana_tui::tui::{Component, Container, Focusable, TuiMouseEvent, TuiMouseEventResult};
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::key_display_text;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::key_display_text;
 
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
@@ -289,7 +289,7 @@ impl ThinkingSelectorComponent {
         let mut list = SelectList::new(
             items.to_vec(),
             usize::max(1, items.len()),
-            kiana_theme::get_select_list_theme(),
+            kiana_tui::theme::get_select_list_theme(),
             layout(),
         );
         if let Some(preselect) = preselect {

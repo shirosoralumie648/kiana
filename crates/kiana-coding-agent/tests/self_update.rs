@@ -2,7 +2,14 @@
 
 mod ops_support;
 
-use ops_support::{Workspace, code, fixture, install_old, json_output, run, update_command};
+use std::fs;
+use std::path::Path;
+use std::process::Output;
+
+use ops_support::{
+    UPDATE_KEY_ID, UPDATE_PUBLIC_KEY, Workspace, code, fixture, install_old, json_output, run,
+    update_command,
+};
 
 #[test]
 fn exit_code_matrix() {
@@ -60,4 +67,133 @@ fn newest_installed_is_up_to_date() {
         run(update_command(&w, w.root(), manifest.to_str().unwrap()).args(["--check", "--json"]));
     code(&output, 0);
     assert_eq!(json_output(&output)["status"], "up_to_date");
+}
+
+fn assert_update_refused(workspace: &Workspace, output: &Output, error: &str) {
+    code(output, 1);
+    let report = json_output(output);
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["currentVersion"], "1.0.0");
+    assert!(report["latestVersion"].is_null(), "{report}");
+    assert!(
+        report["error"].as_str().unwrap().contains(error),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_link(workspace.root().join("current")).unwrap(),
+        Path::new("releases/1.0.0"),
+    );
+    assert!(!workspace.root().join("releases/1.0.1").exists());
+}
+
+#[test]
+fn signature_required_for_every_self_update_mode() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = w.cwd.join("manifest.json");
+    fs::copy(fixture("dist/manifest.json"), &manifest).unwrap();
+    for flag in ["--check", "--dry-run", "--yes"] {
+        let output =
+            run(update_command(&w, w.root(), manifest.to_str().unwrap()).args([flag, "--json"]));
+        assert_update_refused(&w, &output, "manifest.json.sig");
+    }
+}
+
+#[test]
+fn rejects_changed_manifest_bytes() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = w.cwd.join("manifest.json");
+    let mut bytes = fs::read(fixture("dist/manifest.json")).unwrap();
+    bytes.push(b'\n');
+    fs::write(&manifest, bytes).unwrap();
+    fs::copy(
+        fixture("dist/manifest.json.sig"),
+        w.cwd.join("manifest.json.sig"),
+    )
+    .unwrap();
+
+    let output =
+        run(update_command(&w, w.root(), manifest.to_str().unwrap()).args(["--check", "--json"]));
+    assert_update_refused(&w, &output, "signature verification failed");
+}
+
+#[test]
+fn rejects_malformed_and_invalid_signatures() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = w.cwd.join("manifest.json");
+    fs::copy(fixture("dist/manifest.json"), &manifest).unwrap();
+    let mut signature = fs::read(fixture("dist/manifest.json.sig")).unwrap();
+    signature[0] ^= 1;
+    for (bytes, error) in [
+        (&signature[..63], "raw 64-byte Ed25519 signature"),
+        (signature.as_slice(), "signature verification failed"),
+    ] {
+        fs::write(w.cwd.join("manifest.json.sig"), bytes).unwrap();
+        let output =
+            run(update_command(&w, w.root(), manifest.to_str().unwrap())
+                .args(["--dry-run", "--json"]));
+        assert_update_refused(&w, &output, error);
+    }
+}
+
+#[test]
+fn rejects_untrusted_manifest_key_id() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = fixture("dist/manifest.json");
+    let output = run(update_command(&w, w.root(), manifest.to_str().unwrap())
+        .env(
+            "KIANA_RELEASE_UPDATE_KEYS",
+            format!("other={UPDATE_PUBLIC_KEY}"),
+        )
+        .args(["--check", "--json"]));
+    assert_update_refused(&w, &output, "keyId is not trusted");
+}
+
+#[test]
+fn rejects_missing_trust_when_built_without_release_keys() {
+    let has_compiled_keys = [
+        option_env!("KIANA_RELEASE_UPDATE_KEYS"),
+        option_env!("KIANA_DESKTOP_UPDATE_KEYS"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|keys| !keys.is_empty());
+    if has_compiled_keys {
+        return;
+    }
+
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = fixture("dist/manifest.json");
+    let output = run(update_command(&w, w.root(), manifest.to_str().unwrap())
+        .env_remove("KIANA_RELEASE_UPDATE_KEYS")
+        .args(["--check", "--json"]));
+    assert_update_refused(
+        &w,
+        &output,
+        "release signature verification key is not configured",
+    );
+}
+
+#[test]
+fn rejects_invalid_explicit_key_configuration() {
+    let w = Workspace::new();
+    install_old(w.root(), "1.0.0");
+    let manifest = fixture("dist/manifest.json");
+    let valid = format!("{UPDATE_KEY_ID}={UPDATE_PUBLIC_KEY}");
+    let weak_key = format!("weak=01{}", "00".repeat(31));
+    for keys in [
+        " ".to_owned(),
+        format!("{valid},broken"),
+        format!("{valid},{weak_key}"),
+        format!("{valid},{valid}"),
+    ] {
+        let output = run(update_command(&w, w.root(), manifest.to_str().unwrap())
+            .env("KIANA_RELEASE_UPDATE_KEYS", keys)
+            .args(["--check", "--json"]));
+        assert_update_refused(&w, &output, "invalid release update key configuration");
+    }
 }

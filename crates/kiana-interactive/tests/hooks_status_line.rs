@@ -7,7 +7,7 @@ use kiana_session::agent_session::AgentSessionEvent;
 
 #[tokio::test(flavor = "current_thread")]
 async fn status_line_shows_hook_message() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     common::run_local(async {
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(

@@ -79,7 +79,7 @@ fn settings_compat_legacy_four_layers_keep_effective_values_and_defaults() {
     }
     for (key, source) in [
         ("defaultProvider", User),
-        ("defaultModel", Local),
+        ("defaultModel", Managed),
         ("compaction.enabled", Project),
         ("compaction.keepRecentTokens", Builtin),
         ("retry.enabled", Local),
@@ -95,7 +95,7 @@ fn settings_compat_legacy_four_layers_keep_effective_values_and_defaults() {
     assert!(manager.get_default_tools().is_none());
 
     let mut expected = parse(LEGACY_EFFECTIVE).unwrap();
-    expected["defaultModel"] = json!("local-model");
+    expected["defaultModel"] = json!("managed-model");
     expected["compaction"]["enabled"] = json!(false);
     expected["retry"]["enabled"] = json!(false);
     expected["retry"]["maxRetries"] = json!(5);

@@ -1,9 +1,0 @@
----
-source: crates/kiana-theme/tests/theme_command.rs
-expression: snapshot
----
-accent #123456
-border #5fa8cc
-toolDiffAdded #68b78d
-syntaxKeyword #69add0
-selectedBg #213b49

@@ -14,7 +14,7 @@ use kiana_resources::skills::{LoadSkillsFromDirOptions, load_skills_from_dir};
 #[tokio::test]
 async fn reports_empty_and_unreadable_paths() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(serde_json::json!({"skills":["cyclic"]})),
             ..Default::default()

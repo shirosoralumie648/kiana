@@ -17,7 +17,7 @@ impl Core {
         let scoped = self
             .resolve_scope_sync(&projection)
             .ok()
-            .filter(|scope| scope.status == crate::work_context::ScopeStatus::Applied);
+            .filter(|scope| scope.status.is_filtered());
         let (context_entries, context_messages) = match &scoped {
             Some(scope) => {
                 let included: std::collections::HashSet<&str> = scope
@@ -118,14 +118,7 @@ impl Core {
                     if let Some(scope) = applied_scope {
                         // P2-A：扩展边界压缩同样遵守 Work 隔离，写 checkpoint 而不是全局条目。
                         let prior_covered = scope
-                            .work_id
-                            .and_then(|work_id| {
-                                crate::work_context::latest_work_checkpoint(
-                                    &branch,
-                                    work_id,
-                                    scope.work_uid.as_deref(),
-                                )
-                            })
+                            .latest_checkpoint(&branch, manager.get_session_id())
                             .map(|(_, checkpoint)| checkpoint.covered_entry_ids)
                             .unwrap_or_default();
                         let mut covered = prior_covered;
@@ -142,10 +135,11 @@ impl Core {
                         }
                         covered.sort();
                         covered.dedup();
+                        let (work_id, work_uid) =
+                            scope.checkpoint_identity(manager.get_session_id());
                         let checkpoint = crate::work_context::WorkContextCheckpoint {
-                            work_uid: scope.work_uid.clone(),
-                            work_id: scope
-                                .work_id
+                            work_uid,
+                            work_id: work_id
                                 .map(|work_id| work_id.0.to_string())
                                 .unwrap_or_default(),
                             summary: draft.summary.clone(),
@@ -192,7 +186,7 @@ impl Core {
         let applied_scope = self
             .resolve_scope_sync(&self.projection())
             .ok()
-            .filter(|scope| scope.status == crate::work_context::ScopeStatus::Applied);
+            .filter(|scope| scope.status.is_filtered());
         let appended = self.with_session_mut(|manager| {
             self.apply_boundary_drafts(manager, &drafts, applied_scope.as_ref())
         });

@@ -188,12 +188,19 @@ async fn overlong_line_reports_the_byte_limit_and_keeps_streaming() {
     .await;
     assert_eq!(collector.messages.lock().unwrap()[0]["method"], "ok");
     let errors = collector.errors.lock().unwrap().clone();
-    assert_eq!(
-        errors,
-        vec![(
-            "Error".to_owned(),
-            "MCP stdio message exceeds 35 bytes".to_owned()
-        )]
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "Error");
+    assert!(
+        errors[0]
+            .1
+            .starts_with("MCP stdio message exceeds 35 bytes"),
+        "message: {}",
+        errors[0].1
+    );
+    assert!(
+        errors[0].1.contains("max_message_bytes"),
+        "message: {}",
+        errors[0].1
     );
     transport.close().await.expect("close");
 }
@@ -215,13 +222,45 @@ async fn unterminated_oversized_buffer_is_dropped_and_reported() {
         (!errors.is_empty()).then(|| errors.clone())
     })
     .await;
-    assert_eq!(
-        *collector.errors.lock().unwrap(),
-        vec![(
-            "Error".to_owned(),
-            "MCP stdio message exceeds 20 bytes".to_owned()
-        )]
+    let errors = collector.errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "Error");
+    assert!(
+        errors[0]
+            .1
+            .starts_with("MCP stdio message exceeds 20 bytes"),
+        "message: {}",
+        errors[0].1
     );
+    assert!(
+        errors[0].1.contains("max_message_bytes"),
+        "message: {}",
+        errors[0].1
+    );
+    transport.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn default_eight_mib_limit_rejects_the_response_and_preserves_the_next_frame() {
+    require_node();
+    let transport = StdioTransport::new(node_script(
+        r#"const oversized = "x".repeat(8 * 1024 * 1024);
+process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:7,result:oversized}) + "\n");
+process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"next"}) + "\n");"#,
+    ));
+    let collector = collect(&transport);
+    transport.start().await.expect("start");
+    let messages = wait_for("error response and next frame", || {
+        let messages = collector.messages.lock().unwrap();
+        (messages.len() == 2).then(|| messages.clone())
+    })
+    .await;
+    assert_eq!(messages[0]["id"], 7);
+    let message = messages[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("8388608 bytes"), "{message}");
+    assert!(message.contains("max_message_bytes"), "{message}");
+    assert_eq!(messages[1]["method"], "next");
+    assert_eq!(collector.errors.lock().unwrap().len(), 1);
     transport.close().await.expect("close");
 }
 
@@ -264,7 +303,20 @@ async fn invalid_json_reports_an_error_and_the_transport_stays_open() {
     let errors = collector.errors.lock().unwrap().clone();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].0, "SyntaxError");
-    assert!(errors[0].1.contains("JSON"), "message: {}", errors[0].1);
+    assert!(
+        errors[0].1.contains("sent invalid JSON"),
+        "message: {}",
+        errors[0].1
+    );
+    assert!(
+        errors[0].1.contains("write logs to stderr"),
+        "message: {}",
+        errors[0].1
+    );
+    assert!(
+        !errors[0].1.contains("not json"),
+        "invalid payload must stay out of errors"
+    );
     assert_eq!(*collector.closes.lock().unwrap(), 0);
     // 传输仍然可用：再发一条。
     transport
@@ -364,8 +416,18 @@ async fn framing_event_order_matches_the_typescript_golden() {
         }
         let actual = events.lock().unwrap().clone();
         assert_eq!(actual.len(), expected.len(), "event count, case {case:?}");
-        // 全部事件逐字相等：`kiana_json::js_parse` 的错误文本就是 V8 的模板，`SyntaxError` 也一致。
-        assert_eq!(actual, expected, "events, case {case:?}");
+        // 逐项校验事件顺序和类型，超限错误包含当前排障引导。
+        for (actual_event, expected_event) in actual.iter().zip(expected.iter()) {
+            if expected_event.starts_with("err:Error:MCP stdio message exceeds ") {
+                assert!(
+                    actual_event.starts_with(expected_event)
+                        && actual_event.contains("max_message_bytes"),
+                    "oversized event mismatch: actual={actual_event:?}, expected_prefix={expected_event:?}"
+                );
+            } else {
+                assert_eq!(actual_event, expected_event, "events, case {case:?}");
+            }
+        }
         transport.close().await.expect("close");
     }
 }
@@ -394,12 +456,18 @@ async fn max_message_bytes_zero_reports_every_non_empty_line() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        *collector.errors.lock().unwrap(),
-        vec![(
-            "Error".to_owned(),
-            "MCP stdio message exceeds 0 bytes".to_owned()
-        )]
+    let errors = collector.errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "Error");
+    assert!(
+        errors[0].1.starts_with("MCP stdio message exceeds 0 bytes"),
+        "message: {}",
+        errors[0].1
+    );
+    assert!(
+        errors[0].1.contains("max_message_bytes"),
+        "message: {}",
+        errors[0].1
     );
     assert!(collector.messages.lock().unwrap().is_empty());
     transport.close().await.expect("close");
@@ -433,18 +501,25 @@ async fn stderr_tail_keeps_the_last_bytes_and_on_stderr_gets_raw_chunks() {
 }
 
 #[tokio::test]
-async fn stderr_tail_decodes_lossily_when_truncated_mid_character() {
+async fn stderr_tail_truncates_at_utf8_char_boundaries_without_replacement_chars() {
     require_node();
-    // "é" 是 0xC3 0xA9；上限 1 字节 → 尾部只剩 0xA9 → U+FFFD。
-    let mut options = node_script(r#"process.stderr.write("é"); setTimeout(() => {}, 60_000);"#);
-    options.max_stderr_bytes = Some(1);
+    // "你好世界" 是 12 字节（每个汉字 3 字节）；上限 7 字节应按 UTF-8 字符边界丢弃残缺首字符，
+    // 只保留完整的 "世界"（6 字节），绝不产生 U+FFFD 乱码。
+    let mut options =
+        node_script(r#"process.stderr.write("你好世界"); setTimeout(() => {}, 60_000);"#);
+    options.max_stderr_bytes = Some(7);
     let transport = StdioTransport::new(options);
     transport.start().await.expect("start");
     wait_for("stderr tail", || {
         (!transport.stderr().is_empty()).then(|| transport.stderr())
     })
     .await;
-    assert_eq!(transport.stderr(), "\u{fffd}");
+    let tail = transport.stderr();
+    assert_eq!(tail, "世界");
+    assert!(
+        !tail.contains('\u{fffd}'),
+        "tail must not contain U+FFFD: {tail:?}"
+    );
     transport.close().await.expect("close");
 }
 
@@ -524,8 +599,10 @@ async fn spawn_failure_rejects_start_and_closes_once() {
     }));
     let error = transport.start().await.expect_err("spawn fails");
     assert_eq!(error.name(), "Error");
-    // Node 的异步 spawn 错误文本带文件名：`spawn <file> ENOENT`（并带 `code`）。
-    assert_eq!(error.to_string(), "spawn /definitely/not/here-xyz ENOENT");
+    let message = error.to_string();
+    assert!(message.contains("could not be found"), "{message}");
+    assert!(message.contains("/definitely/not/here-xyz"), "{message}");
+    assert!(message.contains("add it to PATH"), "{message}");
     assert_eq!(error.code(), Some("ENOENT"));
     assert_eq!(transport.pid(), None);
     wait_for("close after spawn failure", || {
@@ -722,45 +799,28 @@ async fn close_right_after_a_failed_spawn_does_not_emit_a_second_close() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn close_after_exit_but_before_close_only_ends_stdin() {
+async fn close_cleans_up_the_process_group_after_its_leader_exits() {
     require_node();
-    // 子进程 exit 后，孙进程仍持有它的 stdout 管道 ⇒ Node 的 `close` 事件迟迟不来（只有 `exit` 到了）。
-    // §15.3：此时 `close()` 走 `exitCode !== null` 分支——只 end stdin，**不** emitClose。
-    let transport = StdioTransport::new(node_script(
+    let mut options = node_script(
         r#"const { spawn } = require("node:child_process");
 const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "ignore"] });
 process.stderr.write("holder " + child.pid + "\n");
 process.exit(0);"#,
-    ));
+    );
+    options.close_timeout_ms = Some(100);
+    let transport = StdioTransport::new(options);
     let collector = collect(&transport);
     transport.start().await.expect("start");
-    let holder = wait_for("holder pid", || {
-        let stderr = transport.stderr();
-        let index = stderr.find("holder ")?;
-        stderr[index + "holder ".len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .parse::<i32>()
-            .ok()
+    wait_for("leader reaped and child started", || {
+        (transport.pid().is_none() && transport.stderr().contains("holder ")).then_some(())
     })
     .await;
-    // 等子进程 exit（pid 变 None 前的窗口由 close_pending/alive 状态保护）。
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    transport.close().await.expect("close");
-    assert_eq!(
-        *collector.closes.lock().unwrap(),
-        0,
-        "close() after exit must not emitClose"
-    );
-    // 收尾：杀掉仍然持有管道的孙进程，close 事件随后到达。
-    unsafe {
-        libc::kill(holder, libc::SIGKILL);
-    }
-    wait_for("close after the pipe holder died", || {
-        (*collector.closes.lock().unwrap() > 0).then_some(())
-    })
-    .await;
+    assert_eq!(*collector.closes.lock().unwrap(), 0);
+    tokio::time::timeout(Duration::from_secs(2), transport.close())
+        .await
+        .expect("close must clean up the group before the pipe drain deadline")
+        .expect("close");
+    assert_eq!(*collector.closes.lock().unwrap(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -768,18 +828,20 @@ process.exit(0);"#,
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn spawn_errors_carry_the_command_and_node_error_codes() {
-    // 评审 finding #2：Node 的文本是 `spawn <file> <CODE>`，且 9 个映射之外的 errno 也带 code。
+async fn spawn_errors_carry_the_command_and_system_error_codes() {
     require_node();
     // ENOENT（异步类）：带文件名。
     let transport = StdioTransport::new(StdioTransportOptions::new("/definitely/not/here-xyz"));
     let error = transport.start().await.expect_err("missing binary");
     assert_eq!(error.name(), "Error");
-    assert_eq!(error.to_string(), "spawn /definitely/not/here-xyz ENOENT");
+    let message = error.to_string();
+    assert!(message.contains("could not be found"), "{message}");
+    assert!(message.contains("/definitely/not/here-xyz"), "{message}");
+    assert!(message.contains("add it to PATH"), "{message}");
     assert_eq!(error.code(), Some("ENOENT"));
     transport.close().await.expect("close");
 
-    // E2BIG（同步类）：**不带**文件名，且没有 close 事件。
+    // E2BIG（同步类）：带配置的命令名，且没有 close 事件。
     let mut options = StdioTransportOptions::new("node");
     options.args = Some(vec![
         "-e".to_owned(),
@@ -790,7 +852,13 @@ async fn spawn_errors_carry_the_command_and_node_error_codes() {
     let collector = collect(&transport);
     let error = transport.start().await.expect_err("argv too long");
     assert_eq!(error.name(), "Error");
-    assert_eq!(error.to_string(), "spawn E2BIG");
+    let message = error.to_string();
+    assert!(
+        message.contains("exceed the operating system limit"),
+        "{message}"
+    );
+    assert!(message.contains("configured to run \"node\""), "{message}");
+    assert!(message.contains("Shorten the arguments"), "{message}");
     assert_eq!(error.code(), Some("E2BIG"));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -824,10 +892,13 @@ async fn spawn_errors_for_an_unexecutable_file_include_the_path() {
     let error = transport.start().await.expect_err("not executable");
     let _ = std::fs::remove_file(&path);
     assert_eq!(error.name(), "Error");
-    assert_eq!(
-        error.to_string(),
-        format!("spawn {} EACCES", path.to_string_lossy())
+    let message = error.to_string();
+    assert!(message.contains("Permission to launch"), "{message}");
+    assert!(
+        message.contains(path.to_string_lossy().as_ref()),
+        "{message}"
     );
+    assert!(message.contains("required permissions"), "{message}");
     assert_eq!(error.code(), Some("EACCES"));
     wait_for("close after EACCES", || {
         (*collector.closes.lock().unwrap() > 0).then_some(())
@@ -843,7 +914,7 @@ async fn invalid_spawn_arguments_reject_with_a_type_error_and_no_events() {
     let cases: Vec<(StdioTransportOptions, &str)> = vec![
         (
             StdioTransportOptions::new(""),
-            "The argument 'file' cannot be empty. Received ''",
+            "No executable was specified for the local MCP server. The command setting is empty. Set command to an executable name or absolute path.",
         ),
         (
             {
@@ -851,7 +922,7 @@ async fn invalid_spawn_arguments_reject_with_a_type_error_and_no_events() {
                 options.args = Some(vec!["-e".to_owned(), "1".to_owned(), "a\0b".to_owned()]);
                 options
             },
-            "The argument 'args[2]' must be a string without null bytes. Received 'a\\x00b'",
+            "A null byte prevents the local MCP server from starting. The args[2] setting contains a null byte. Remove it from the server configuration and retry.",
         ),
         (
             {
@@ -862,7 +933,7 @@ async fn invalid_spawn_arguments_reject_with_a_type_error_and_no_events() {
                 options.env = Some(env);
                 options
             },
-            "The property 'options.env['A']' must be a string without null bytes. Received 'x\\x00y'",
+            "A null byte prevents the local MCP server from starting. The env[\"A\"] setting contains a null byte. Remove it from the server configuration and retry.",
         ),
     ];
     for (options, message) in cases {
@@ -889,30 +960,35 @@ async fn invalid_spawn_arguments_reject_with_a_type_error_and_no_events() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn close_timeout_above_the_timer_maximum_clamps_like_set_timeout() {
-    // 评审 finding #5：Node 把 > 2^31-1 的 setTimeout 延迟钳到 1 ms；旧实现在 debug 下
-    // 加法溢出 panic，release 下等约 49 天。
-    //
-    // 本轮评审 finding #4：钳位后 SIGKILL 定时器（1 ms）**早于** SIGTERM 定时器（500 ms）
-    // 到期，Node 的定时器按到期时间触发，因此 close() 应在毫秒级完成（TS 实测 5–9 ms）；
-    // 旧实现按注册顺序先等 500 ms 的 SIGTERM，要用 505 ms 左右。
+async fn close_timeout_above_the_timer_maximum_preserves_sigterm_grace() {
     require_node();
     for close_timeout_ms in [u64::MAX, 4_294_967_295, 2_147_483_648] {
-        let mut options =
-            node_script("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);");
+        let mut options = node_script(
+            r#"
+            process.on("SIGTERM", () => { require("node:fs").writeSync(2, "stopped by SIGTERM"); process.exit(0); });
+            process.stderr.write("ready");
+            setTimeout(() => process.exit(1), 3000);
+            "#,
+        );
         options.close_timeout_ms = Some(close_timeout_ms);
         let transport = StdioTransport::new(options);
         transport.start().await.expect("start");
-        let started = std::time::Instant::now();
+        wait_for("signal handler ready", || {
+            transport.stderr().contains("ready").then_some(())
+        })
+        .await;
         transport.close().await.expect("close");
         assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "closeTimeoutMs {close_timeout_ms} should SIGKILL at the clamped 1 ms deadline, took {:?}",
-            started.elapsed()
+            transport.stderr().contains("stopped by SIGTERM"),
+            "close timeout {close_timeout_ms} must give the server a chance to exit on SIGTERM",
         );
     }
 }
+
+#[cfg(unix)]
+const STDIN_CLOSED_MESSAGE: &str = "The local MCP server closed its input. Kiana could not send a request over stdio. Check the server logs and reconnect.";
 
 #[cfg(unix)]
 #[tokio::test]
@@ -938,7 +1014,7 @@ async fn sends_after_a_write_failure_report_connection_closed() {
         .await
         .expect_err("first write fails");
     assert_eq!(first.name(), "Error");
-    assert_eq!(first.to_string(), "write EPIPE");
+    assert_eq!(first.to_string(), STDIN_CLOSED_MESSAGE);
     assert_eq!(first.code(), Some("EPIPE"));
     for index in 0..3 {
         let error = transport
@@ -952,7 +1028,7 @@ async fn sends_after_a_write_failure_report_connection_closed() {
     }
     assert_eq!(
         *collector.errors.lock().unwrap(),
-        vec![("Error".to_owned(), "write EPIPE".to_owned())],
+        vec![("Error".to_owned(), STDIN_CLOSED_MESSAGE.to_owned())],
         "only the first failure emits an error event"
     );
     transport.close().await.expect("close");
@@ -997,7 +1073,7 @@ async fn concurrent_sends_after_a_broken_pipe_emit_one_error_and_close_the_rest(
     for task in tasks {
         let error = task.await.expect("send task");
         if error.name() == "Error" && error.code() == Some("EPIPE") {
-            assert_eq!(error.to_string(), "write EPIPE");
+            assert_eq!(error.to_string(), STDIN_CLOSED_MESSAGE);
             broken_pipe += 1;
         } else if error.name() == "McpConnectionClosedError" {
             closed += 1;
@@ -1009,7 +1085,7 @@ async fn concurrent_sends_after_a_broken_pipe_emit_one_error_and_close_the_rest(
     assert_eq!(closed, 4, "the rest see stdin as non-writable");
     assert_eq!(
         *collector.errors.lock().unwrap(),
-        vec![("Error".to_owned(), "write EPIPE".to_owned())],
+        vec![("Error".to_owned(), STDIN_CLOSED_MESSAGE.to_owned())],
         "one stdin error event, not one per send"
     );
     transport.close().await.expect("close");
@@ -1052,63 +1128,41 @@ async fn buffered_writes_all_fail_with_one_error_event() {
     for task in tasks {
         let error = task.await.expect("send task");
         assert_eq!(error.name(), "Error", "{error}");
-        assert_eq!(error.to_string(), "write EPIPE", "{error}");
+        assert_eq!(error.to_string(), STDIN_CLOSED_MESSAGE, "{error}");
         assert_eq!(error.code(), Some("EPIPE"));
     }
     assert_eq!(
         *collector.errors.lock().unwrap(),
-        vec![("Error".to_owned(), "write EPIPE".to_owned())],
+        vec![("Error".to_owned(), STDIN_CLOSED_MESSAGE.to_owned())],
         "one stream error event for every buffered write"
     );
     transport.close().await.expect("close");
 }
 
 #[tokio::test]
-async fn invalid_argument_messages_truncate_at_128_utf16_code_units() {
-    // 本轮评审 finding #2（major）：Node 用 `inspected.length > 128` 判断、`slice(0, 128)`
-    // 截断，单位是 **UTF-16 码元**（emoji 占 2 个）；旧实现按 Unicode 标量计数，截断位置偏后。
-    // 期望值来自 TS 参考实现的实测输出（同一条 `args[2]` 的 NUL 报错）。
-    let emoji = "😀";
-    let cases: Vec<(String, String)> = vec![
-        // 61 个：inspect 长度恰好 128 个码元，不截断。
-        (
-            emoji.repeat(61) + "\0",
-            format!("'{}\\x00'", emoji.repeat(61)),
-        ),
-        // 62 个：130 个码元 → 切在第 128 个（`\x00` 的第 3 个字符）之后。
-        (
-            emoji.repeat(62) + "\0",
-            format!("'{}\\x0...", emoji.repeat(62)),
-        ),
-        // 63 个：132 个码元 → 恰好切在转义的反斜杠之后。
-        (
-            emoji.repeat(63) + "\0",
-            format!("'{}\\...", emoji.repeat(63)),
-        ),
-        // 64/65 个：切点落在代理对中间；Node 留下孤立代理项 `\ud83d`，Rust 用 U+FFFD 代替
-        // （模块文档"与 TS 的实现差异"第 6 条）。
-        (
-            emoji.repeat(64) + "\0",
-            format!("'{}\u{FFFD}...", emoji.repeat(63)),
-        ),
-        (
-            emoji.repeat(65) + "\0",
-            format!("'{}\u{FFFD}...", emoji.repeat(63)),
-        ),
-    ];
-    for (value, expected_inspect) in cases {
-        let mut options = StdioTransportOptions::new("node");
-        options.args = Some(vec!["-e".to_owned(), "1".to_owned(), value]);
-        let transport = StdioTransport::new(options);
-        let error = transport.start().await.expect_err("NUL in args");
-        assert_eq!(error.code(), Some("ERR_INVALID_ARG_VALUE"));
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "The argument 'args[2]' must be a string without null bytes. Received {expected_inspect}"
-            )
-        );
-    }
+async fn invalid_argument_messages_do_not_echo_credentials() {
+    let secret = "example-api-key-secret";
+    let mut options = StdioTransportOptions::new("node");
+    options.args = Some(vec![format!("--token={secret}\0")]);
+    let transport = StdioTransport::new(options);
+    let error = transport.start().await.expect_err("NUL in args");
+    assert_eq!(error.code(), Some("ERR_INVALID_ARG_VALUE"));
+    assert!(error.to_string().contains("args[0]"));
+    assert!(!error.to_string().contains(secret));
+
+    let mut options = StdioTransportOptions::new("node");
+    options.env = Some(indexmap::IndexMap::from([(
+        "MCP_TOKEN".to_owned(),
+        format!("{secret}\0"),
+    )]));
+    let transport = StdioTransport::new(options);
+    let error = transport
+        .start()
+        .await
+        .expect_err("NUL in environment value");
+    assert_eq!(error.code(), Some("ERR_INVALID_ARG_VALUE"));
+    assert!(error.to_string().contains("MCP_TOKEN"));
+    assert!(!error.to_string().contains(secret));
 }
 
 #[tokio::test]
@@ -1159,8 +1213,7 @@ async fn stderr_chunks_are_split_like_node_pipe_reads() {
     );
     transport.close().await.expect("close");
 
-    // 多字节字符跨 64 KiB 边界：TS 同样把它切成两个 U+FFFD（整块 lossy 解码），
-    // 所以两边的 joined 文本都是 65547 个字符（含两个替换符）。
+    // 多字节字符跨 64 KiB 边界：按 UTF-8 字符边界缓冲残缺首字节并在下一块拼齐，绝不产生 U+FFFD。
     let payload: String = format!("{}{}{}", "x".repeat(65535), 'é', "y".repeat(10));
     let encoded = {
         use base64::Engine;
@@ -1177,20 +1230,18 @@ async fn stderr_chunks_are_split_like_node_pipe_reads() {
     let transport = StdioTransport::new(options);
     transport.start().await.expect("start");
     wait_for("stderr chunks", || {
-        (chunks.lock().unwrap().len() >= 2).then_some(())
+        (chunks.lock().unwrap().concat().len() >= payload.len()).then_some(())
     })
     .await;
     let chunks = chunks.lock().unwrap().clone();
-    // 一次 64 KiB 管道读取 = 65536 字节；其中第 65536 字节是 `é` 的首字节，被整块 lossy 解码
-    // 成 U+FFFD，所以首块的**字符**数正好是 65536（TS 实测同样是 65536 个字符）。
     assert_eq!(
         chunks[0].chars().count(),
-        65536,
-        "first chunk is one pipe read"
+        65535,
+        "first chunk holds back the split multi-byte lead byte"
     );
     let joined = chunks.concat();
-    assert_eq!(joined.chars().count(), 65547);
-    assert_eq!(joined.matches('\u{FFFD}').count(), 2);
+    assert_eq!(joined, payload);
+    assert_eq!(joined.matches('\u{FFFD}').count(), 0);
     transport.close().await.expect("close");
 }
 

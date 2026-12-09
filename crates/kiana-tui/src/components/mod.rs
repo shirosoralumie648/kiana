@@ -5,7 +5,7 @@
 //! # 职责与边界
 //!
 //! 这里放的是 TS `packages/tui` 自己拥有的基础组件（文本、输入、布局栈、列表、图片、
-//! Markdown 等）。上层包（`kiana-interactive`、`kiana-ui-kit`、`kiana-extensions`）在这些
+//! Markdown 等）。[`crate::ui_kit`] 与上层包（`kiana-interactive`、`kiana-extensions`）在这些
 //! 组件之上组合界面，不重复实现它们；`crate::index` 把常用类型再导出到 crate 根
 //! （例如 `kiana_tui::Input`），模块路径 `kiana_tui::components::input::Input` 同样可用。
 //!

@@ -5,7 +5,7 @@
 use indexmap::IndexMap;
 use kiana_core::source_info::{SyntheticSourceInfoOptions, create_synthetic_source_info};
 use kiana_ext_api::system_prompt::{BuildSystemPromptOptions, ContextFile, Skill};
-use kiana_resources::system_prompt::build_system_prompt;
+use kiana_resources::system_prompt::{DYNAMIC_BOUNDARY, build_system_prompt};
 
 fn cwd() -> String {
     std::env::current_dir()
@@ -95,7 +95,7 @@ fn keeps_the_default_and_custom_prompt_prefixes_exact() {
     assert!(
         default_prompt.starts_with("You are an expert coding assistant operating inside kiana")
     );
-    assert!(custom_prompt.starts_with("You are Exact.\n\n<cwd>"));
+    assert!(custom_prompt.starts_with(&format!("You are Exact.\n\n{DYNAMIC_BOUNDARY}\n\n<cwd>")));
 }
 
 #[test]
@@ -245,6 +245,63 @@ fn instructs_models_to_resolve_kiana_docs_and_examples_under_absolute_base_paths
     assert!(prompt.contains(
         "environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md)"
     ));
+    let (prefix, dynamic) = prompt
+        .split_once(DYNAMIC_BOUNDARY)
+        .expect("dynamic boundary");
+    assert!(prefix.contains("<docs>"));
+    assert!(!prefix.contains("- Main documentation:"));
+    assert!(dynamic.contains("<docs_paths>"));
+    for path in [
+        kiana_core::config::get_readme_path(),
+        kiana_core::config::get_docs_path(),
+        kiana_core::config::get_examples_path(),
+    ] {
+        assert!(path.is_absolute());
+        assert!(!prefix.contains(path.to_string_lossy().as_ref()));
+        assert!(dynamic.contains(path.to_string_lossy().as_ref()));
+    }
+}
+
+#[test]
+fn keeps_the_same_static_prefix_when_project_state_changes() {
+    fn prompt(project_root: &str) -> String {
+        build_system_prompt(&BuildSystemPromptOptions {
+            cwd: project_root.to_string(),
+            context_files: Some(vec![ContextFile {
+                path: format!("{project_root}/AGENTS.md"),
+                content: format!("Instructions for {project_root}"),
+            }]),
+            skills: Some(vec![test_skill()]),
+            sections: Some(IndexMap::from([
+                ("planning".to_string(), format!("Plan for {project_root}")),
+                ("memory".to_string(), format!("Memory for {project_root}")),
+                (
+                    "git_status".to_string(),
+                    format!("Git status for {project_root}"),
+                ),
+            ])),
+            ..Default::default()
+        })
+        .expect("prompt")
+    }
+    let first = prompt("/project/first");
+    let second = prompt("/project/second");
+    let (first_static, first_dynamic) = first.split_once(DYNAMIC_BOUNDARY).unwrap();
+    let (second_static, second_dynamic) = second.split_once(DYNAMIC_BOUNDARY).unwrap();
+    assert_eq!(first_static, second_static);
+    assert_ne!(first_dynamic, second_dynamic);
+    let ordered_tags = [
+        "project_context",
+        "skills",
+        "cwd",
+        "git_status",
+        "memory",
+        "planning",
+    ];
+    let mut remainder = first_dynamic;
+    for name in ordered_tags {
+        (_, remainder) = remainder.split_once(&format!("<{name}>\n")).expect(name);
+    }
 }
 
 #[test]

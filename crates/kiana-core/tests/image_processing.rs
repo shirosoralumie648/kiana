@@ -29,11 +29,11 @@ const MEDIUM_PNG_100X100: &str = "iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAAAAABVicqIAA
 const LARGE_PNG_200X200: &str = "iVBORw0KGgoAAAANSUhEUgAAAMgAAADIEAIAAAByquWKAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGYktHRP///////wlY99wAAAAHdElNRQfqAQ4AMzqU03BFAAAEEElEQVR42u3dvWqUURSF4XXMRAyIhSAWQvwnWtjaWusFx9bW1kKD/wELESxEiBjDjJdwysOC57mCXW32+zGcGbtdACpsdi+T8Xz1GABzm91xMl6sHgNgblzcT/Y+rh4DYG6cv0/2H64eA2BOEgI1fHQHaoyzbXIwVo8BMCcJgRqSEKgxft9Lrn5aPQbA3Ph1klw7Wj0GwJwkBGpYWECN8fMiub63egyAORcWUMPCAmqMH3eTG59XjwEwN76/S24+Wj0GwJwkBGpYWECN8e1fcmuzegyAORcWUMPCAmqM09vJ4dfVYwDMjS9vkzuPV48BMCcJgRqeSAZqjA/nyYP91WMAzElCoIYkBGqMk8Pk6HT1GABzm+3L5JIkBApIQqCGj+5AjfHmb/Lk8uoxAOYkIVBDEgI1LCygxmZ7nFyShEABFxZQw8ICaozXf5KnV1aPATDnwgJqWFhADQsLqOFnDUANFxZQw8ICaoxXZ8mzg9VjAMy5sIAaFhZQw3tYQA1/QgHUkIRADUkI1JCEQA1JCNSQhEANFxZQwzcsoIYkBGpIQqCGJARqSEKghiQEalhYQA1/QgHUcGEBNSwsoIYkBGq4sIAaFhZQw8ICaviGBdRwYQE1LCyghiQEariwgBoWFlDDe1hADS+OAjUkIVBDEgI1JCFQQxICNSQhUMOFBdTwDQuoIQmBGpIQqCEJgRqSEKghCYEaFhZQw4ujQA0XFlDDwgJqSEKghgsLqGFhATUsLKCGb1hADRcWUMPCAmpIQqCGCwuoYWEBNbyHBdTw4ihQQxICNSQhUEMSAjUkIVBDEgI1XFhADd+wgBqSEKghCYEakhCoIQmBGpIQqGFhATW8OArUcGEBNSwsoIYkBGq4sIAaFhZQw8ICaviGBdRwYQE1LCyghiQEariwgBoWFlDDe1hADS+OAjUkIVBDEgI1JCFQQxICNSQhUMOFBdTwDQuoIQmBGpIQqCEJgRqSEKghCYEa49lB8ups9RgAc14cBWpIQqCGhQXUkIRADRcWUMPCAmqMp1eS139WjwEw5xsWUEMSAjUsLKCGJARquLCAGhYWUGM8uZy8+bt6DIA5L44CNSQhUMMTyUCNcXSanByuHgNgThICNSQhUGM82E8+nK8eA2DOzxqAGpIQqDHuPE6+vF09BsDcOPyanN5ePQbAnCQEavgdFlBj3Nok3/6tHgNgzoujQA1JCNQYNx8l39+tHgNgbtz4nPy4u3oMgDlJCNSwsIAa4/pe8vNi9RgAc37WANSQhECNce0o+XWyegyAuXH1U/L73uoxAOYkIVDDwgJqjIORnG1XjwEw508ogBqSEKgx9h8m5+9XjwEwN/Y+Jhf3V48BMCcJgRpjPE+2x6vHAJgbSbLbrR4DYO4/GqiSgXN+ksgAAAAldEVYdGRhdGU6Y3JlYXRlADIwMjYtMDEtMTRUMDA6NTE6NTcrMDA6MDDpysx4AAAAJXRFWHRkYXRlOm1vZGlmeQAyMDI2LTAxLTE0VDAwOjUxOjU3KzAwOjAwmJd0xAAAACh0RVh0ZGF0ZTp0aW1lc3RhbXAAMjAyNi0wMS0xNFQwMDo1MTo1NyswMDowMM+CVRsAAAAASUVORK5CYII=";
 
 fn image_bytes(base64_data: &str) -> Vec<u8> {
-    kiana_tui::terminal_image::base64_decode(base64_data)
+    kiana_core::base64_decode(base64_data)
 }
 
 fn decode(base64_data: &str) -> Vec<u8> {
-    kiana_tui::terminal_image::base64_decode(base64_data)
+    kiana_core::base64_decode(base64_data)
 }
 
 fn png_dimensions(base64_data: &str) -> (u32, u32) {
@@ -155,7 +155,7 @@ fn convert_to_png_returns_none_for_undecodable_input() {
     assert!(convert_to_png(&base64_encode(b"not an image"), "image/jpeg").is_none());
 }
 
-// Issue #10292: kiana-tui uses this transcoder to show non-PNG images on Kitty-protocol terminals.
+// Issue #10292: the TUI uses this transcoder to show non-PNG images on Kitty-protocol terminals.
 #[test]
 fn load_png_transcoder_converts_synchronously_to_oriented_png_data() {
     let transcoder = load_png_transcoder().expect("photon is available");
@@ -427,11 +427,13 @@ fn ignores_missing_or_invalid_orientation() {
 fn ensure_png_transcoder_registers_once_on_kitty_terminals() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    kiana_tui::set_capabilities(kiana_tui::TerminalCapabilities {
-        images: Some(kiana_tui::ImageProtocol::Kitty),
-        true_color: false,
-        hyperlinks: false,
-    });
+    kiana_core::terminal_capabilities::set_capabilities(
+        kiana_core::terminal_capabilities::TerminalCapabilities {
+            images: Some(kiana_core::ImageProtocol::Kitty),
+            true_color: false,
+            hyperlinks: false,
+        },
+    );
 
     let calls = std::sync::Arc::new(AtomicUsize::new(0));
     let calls_for_callback = calls.clone();
@@ -453,11 +455,13 @@ fn ensure_png_transcoder_registers_once_on_kitty_terminals() {
 fn ensure_png_transcoder_ignores_non_kitty_terminals() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    kiana_tui::set_capabilities(kiana_tui::TerminalCapabilities {
-        images: Some(kiana_tui::ImageProtocol::Iterm2),
-        true_color: false,
-        hyperlinks: false,
-    });
+    kiana_core::terminal_capabilities::set_capabilities(
+        kiana_core::terminal_capabilities::TerminalCapabilities {
+            images: Some(kiana_core::ImageProtocol::Iterm2),
+            true_color: false,
+            hyperlinks: false,
+        },
+    );
 
     let called = std::sync::Arc::new(AtomicBool::new(false));
     let called_for_callback = called.clone();

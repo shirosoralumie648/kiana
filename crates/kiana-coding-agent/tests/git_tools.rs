@@ -133,7 +133,7 @@ async fn status_is_registered_in_a_repository_and_only_status_is_truncated() {
         result.details["status"]
             .as_str()
             .unwrap()
-            .starts_with("M src/mai\n...")
+            .starts_with(" M src/ma\n...")
     );
     assert!(text(&result).starts_with("This is the git status at the start of the conversation."));
     assert!(text(&result).contains("Git user: Fixture User"));

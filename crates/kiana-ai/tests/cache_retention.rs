@@ -22,8 +22,8 @@
 //! - `api-openai`（`openai-responses`，16 条）：`prompt_cache_options`（`{mode:"explicit"}` /
 //!   带 ttl）与 `prompt_cache_retention` 在 6 + 4 个 it.each 模型列表上的矩阵、
 //!   `none`/`short`/`long` 的省略规则。
-//! - `api-openai`（`openai-completions`，9 条）：`prompt_cache_key` + `prompt_cache_retention`
-//!   的 5 个 opencode / 2 个 cerebras it.each 矩阵。
+//! - `api-openai`（`openai-completions`）：Cerebras 的 `prompt_cache_key` +
+//!   `prompt_cache_retention` 矩阵。
 //!
 //! 合并时请核对上述单元的 `ownedPaths` 是否包含 `test/cache-retention.test.ts` 的移植。
 

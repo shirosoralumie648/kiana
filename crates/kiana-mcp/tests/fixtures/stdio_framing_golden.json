@@ -88,7 +88,7 @@
         {
           "kind": "error",
           "name": "SyntaxError",
-          "message": "Unexpected non-whitespace character after JSON at position 31 (line 2 column 1)"
+          "message": "The local MCP server sent invalid JSON. Each line on stdout must contain one JSON-RPC message. Configure the server to write logs to stderr and check its stdout framing."
         },
         {
           "kind": "error",

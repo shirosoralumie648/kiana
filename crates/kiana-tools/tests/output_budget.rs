@@ -216,3 +216,37 @@ async fn override_does_not_affect_grep() {
     assert!(result.details.get("artifact").is_none());
     assert_eq!(ToolOutputPolicy::for_tool("grep").max_chars, 30_000);
 }
+
+#[tokio::test]
+async fn oversized_source_output_uses_an_ast_preview_and_keeps_its_artifact() {
+    let directory = TempDir::new().unwrap();
+    let store = Arc::new(ArtifactStore::new(directory.path(), "session").unwrap());
+    let source = format!(
+        "pub struct First;\nfn body() {{\n{}}}\npub struct Last;\n",
+        "    let _inner = 1;\n".repeat(3_000)
+    );
+    let tool = wrap_tool_definition_with_output_budget(
+        definition_with_text(directory.path(), "source_output", source.clone()),
+        None,
+        OutputBudgetOptions {
+            store: Arc::clone(&store),
+            shell_max_output_chars: None,
+        },
+    );
+
+    let result = tool
+        .execute
+        .execute("call", json!({"path": "generated.rs"}), None, None)
+        .await
+        .unwrap();
+    let UserContentBlock::Text(text) = &result.content[0] else {
+        panic!("expected source preview")
+    };
+    assert!(text.text.contains("Structured source preview"));
+    assert!(text.text.contains("pub struct First"));
+    assert!(text.text.contains("pub struct Last"));
+    assert!(text.text.contains("lines omitted"));
+    assert!(!text.text.contains("_inner"));
+    let id = result.details["artifact"]["id"].as_str().unwrap();
+    assert_eq!(store.read(id).unwrap(), source);
+}

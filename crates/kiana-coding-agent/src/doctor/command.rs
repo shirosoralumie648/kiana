@@ -1,0 +1,192 @@
+use std::path::{Path, PathBuf};
+
+use kiana_core::config::get_agent_dir;
+
+use crate::cli::{CliResult, Output};
+
+use super::{
+    CheckStatus, bundle, collect_checks_with_offline, collect_config_checks, collect_config_layers,
+    diagnostic_env_snapshot, exit_code, render_environment, render_json_report_with_config,
+    render_report,
+};
+
+const DOCTOR_USAGE: &str =
+    "Usage: kiana doctor [--help] [--env] [--json] [--strict] [--bundle <path> | --bundle-preview]";
+
+/// 帮助文本。
+const DOCTOR_HELP: &str = "\
+kiana doctor - read-only environment diagnostics
+
+Usage:
+  kiana doctor [--help]
+  kiana doctor --env
+  kiana doctor --json [--strict]
+  kiana doctor --strict
+  kiana doctor --bundle <path>
+  kiana doctor --bundle-preview [--bundle <path>]
+
+Checks version/platform, terminal capabilities, settings/models/auth files, the
+session directory, free disk space, the sandbox backend, recent crash records,
+the rolling log setup, and the configuration audit log. Secrets are never printed.
+
+--env lists registered environment variables, their origins, and masked values.
+--json prints the check results as a single JSON object.
+--offline skips network checks.
+--strict exits with 1 on any warning or failure.
+--bundle writes a redacted ZIP archive to a new path.
+--bundle-preview prints the ZIP entry list and redaction counts as JSON without writing.
+Bundle modes gather diagnostics offline. A successful export or preview exits with 0.
+
+Exit code: 0 for --env or when every check is OK or WARN, 1 when any check FAILs.";
+
+/// 在应用解析全局参数之前识别 doctor 命令。
+pub fn is_doctor_command(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("doctor")
+}
+
+/// 执行 `kiana doctor`。调用方必须先用 [`is_doctor_command`] 判断。
+pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i32> {
+    match render_doctor(args.get(1..).unwrap_or_default(), is_doctor_command(args)).await {
+        Ok((report, code)) => {
+            output.write_stdout(&report);
+            Ok(code)
+        }
+        Err(error) => {
+            output.write_line_stderr(&error);
+            Ok(1)
+        }
+    }
+}
+
+/// Render doctor with arguments after the command name. Success contains the exact stdout bytes
+/// and exit code (including failed health checks). Usage errors are returned for stderr.
+pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), String> {
+    render_doctor(rest, false).await
+}
+
+async fn render_doctor(rest: &[String], allow_export: bool) -> Result<(String, i32), String> {
+    let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
+    let show_environment = rest.iter().any(|arg| arg == "--env");
+    if rest.iter().any(|arg| {
+        matches!(arg.as_str(), "--bundle" | "--bundle-preview") || arg.starts_with("--bundle=")
+    }) {
+        if help {
+            return Ok((format!("{DOCTOR_HELP}\n"), 0));
+        }
+        let mode = parse_bundle_mode(rest)?;
+        if matches!(mode, BundleMode::Export(_)) && !allow_export {
+            return Err(
+                "Error: run `kiana doctor --bundle <path>` directly to export a ZIP".into(),
+            );
+        }
+        let agent_dir = get_agent_dir();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let bundle = bundle::Bundle::collect(&agent_dir, &cwd).await;
+        return match mode {
+            BundleMode::Preview => Ok((bundle.preview(), 0)),
+            BundleMode::Export(path) => {
+                bundle.write_zip(path).map_err(bundle::export_error)?;
+                Ok(("Redacted doctor bundle written (ZIP).\n".into(), 0))
+            }
+        };
+    }
+    if (!help || show_environment)
+        && let Some(unknown) = rest.iter().find(|arg| {
+            !matches!(
+                arg.as_str(),
+                "" | "--env" | "--json" | "--offline" | "--strict" | "--help" | "-h"
+            )
+        })
+    {
+        return Err(format!(
+            "Error: unknown doctor argument: {unknown}\n{DOCTOR_USAGE}"
+        ));
+    }
+    if help {
+        return Ok((format!("{DOCTOR_HELP}\n"), 0));
+    }
+    if show_environment {
+        return Ok((render_environment(&diagnostic_env_snapshot()), 0));
+    }
+
+    let agent_dir = get_agent_dir();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let offline = rest.iter().any(|arg| arg == "--offline");
+    let checks = collect_checks_with_offline(&agent_dir, &cwd, offline).await;
+    let layers = collect_config_layers(&cwd);
+    let config_checks = collect_config_checks(&agent_dir);
+    let strict_failure = rest.iter().any(|arg| arg == "--strict")
+        && checks
+            .iter()
+            .chain(&config_checks)
+            .any(|check| check.status != CheckStatus::Ok);
+    let report = if rest.iter().any(|arg| arg == "--json") {
+        render_json_report_with_config(&checks, &layers, &config_checks)
+    } else {
+        let mut report = render_report(&checks, &layers);
+        for check in config_checks {
+            report.push_str(&format!(
+                "\n{}{}: {}",
+                check.status.prefix(),
+                check.name,
+                check.detail
+            ));
+            if let Some(hint) = check.hint {
+                report.push_str(&format!("\n       hint: {hint}"));
+            }
+        }
+        report
+    };
+    Ok((
+        format!("{report}\n"),
+        if strict_failure {
+            1
+        } else {
+            exit_code(&checks)
+        },
+    ))
+}
+
+#[derive(Debug)]
+enum BundleMode<'a> {
+    Preview,
+    Export(&'a Path),
+}
+
+fn parse_bundle_mode(args: &[String]) -> Result<BundleMode<'_>, String> {
+    let mut args = args.iter().map(String::as_str);
+    let mut destination = None;
+    let mut preview = false;
+    while let Some(arg) = args.next() {
+        let path = match arg {
+            "--bundle" => args.next().filter(|path| !path.starts_with('-')),
+            "--bundle-preview" if !preview => {
+                preview = true;
+                continue;
+            }
+            "--offline" => continue,
+            arg if arg.starts_with("--bundle=") => arg.strip_prefix("--bundle="),
+            _ => {
+                return Err(format!(
+                    "Error: unsupported or duplicate doctor bundle option\n{DOCTOR_USAGE}"
+                ));
+            }
+        }
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| format!("Error: --bundle requires a destination path\n{DOCTOR_USAGE}"))?;
+        if destination.replace(Path::new(path)).is_some() {
+            return Err(format!(
+                "Error: --bundle may only be used once\n{DOCTOR_USAGE}"
+            ));
+        }
+    }
+    if preview {
+        Ok(BundleMode::Preview)
+    } else {
+        let path =
+            destination.ok_or_else(|| format!("Error: missing bundle path\n{DOCTOR_USAGE}"))?;
+        Ok(BundleMode::Export(path))
+    }
+}
+
+pub use render_headless_doctor as run_doctor_for_headless;

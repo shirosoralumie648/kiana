@@ -91,6 +91,7 @@ pub mod context;
 pub mod dispatch;
 pub mod keybindings;
 pub mod mcp_registration;
+pub(crate) mod mcp_requests;
 pub mod noop_ui;
 pub mod renderers;
 pub mod ui_prompt;
@@ -221,9 +222,9 @@ use kiana_ext_api::types::{
     ResolvedCommand,
 };
 use kiana_ext_api::ui::ExtensionUiContext;
-use kiana_ext_api::{
-    EntryRenderer, Extension, LocalBoxFuture, MarkdownTransformer, MessageRenderer, ToolRenderers,
-};
+#[cfg(feature = "tui")]
+use kiana_ext_api::{EntryRenderer, MessageRenderer, ToolRenderers};
+use kiana_ext_api::{Extension, LocalBoxFuture, MarkdownTransformer};
 use kiana_session_core::messages::CustomMessage;
 use kiana_session_core::session_manager::ReadonlySessionManager;
 use kiana_session_core::virtual_models::VirtualModelDefinition;
@@ -460,6 +461,7 @@ pub struct RunnerCore {
     session_manager: Arc<dyn ReadonlySessionManager>,
     model_registry: Arc<ModelRegistry>,
     mcp_settings_env: Mutex<Arc<IndexMap<String, String>>>,
+    mcp_sampler: Mutex<Option<crate::builtins::mcp::modern::McpSamplingFn>>,
     actions: Mutex<Option<ExtensionContextActions>>,
     command_actions: Mutex<Option<ExtensionCommandContextActions>>,
     ui_context: Mutex<Arc<dyn ExtensionUiContext>>,
@@ -524,6 +526,7 @@ impl RunnerCore {
             session_manager,
             model_registry,
             mcp_settings_env: Mutex::default(),
+            mcp_sampler: Mutex::default(),
             actions: Mutex::new(None),
             command_actions: Mutex::new(None),
             ui_context: Mutex::new(noop_ui::no_op_ui_context()),
@@ -612,6 +615,9 @@ impl RunnerCore {
             .iter()
             .map(|(_, listener)| Arc::clone(listener))
             .collect();
+        if listeners.is_empty() {
+            tracing::warn!(kind = %error.event, error = %error.error, "Extension runtime error");
+        }
         for listener in listeners {
             listener(error.clone());
         }
@@ -641,38 +647,42 @@ type ContextValueFactory = Arc<
     dyn for<'js> Fn(&rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> + Send + Sync,
 >;
 
-/// `Arc<dyn ExtensionContextApi>` 的地址 → （存活校验 + JS 物化工厂）。
-///
-/// loader 的 `ContextBridge` 只拿到 trait 对象（`kiana-ext-api` 冻结，无下转型 API），而
-/// 具体类型 [`context::ExtensionContext`] 的 kind/toolCallId/signal 是私有的。runner 在
-/// 创建上下文时登记一个重建 JS 值的闭包；桥按地址取回。`Weak` 保证上下文销毁后不会
-/// 命中（地址复用由新的登记覆盖）。
-#[allow(clippy::type_complexity)] // 同上：注册表值就是（存活校验, 工厂）
-type ContextFactoryRegistry =
-    Mutex<HashMap<usize, (Weak<dyn ExtensionContextApi>, ContextValueFactory)>>;
+struct ContextFactoryEntry {
+    context: Weak<dyn ExtensionContextApi>,
+    factory: ContextValueFactory,
+    runner: Weak<RunnerCore>,
+}
 
-static CONTEXT_VALUE_FACTORIES: LazyLock<ContextFactoryRegistry> =
+static CONTEXT_VALUE_FACTORIES: LazyLock<Mutex<HashMap<usize, ContextFactoryEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn context_key(context: &Arc<dyn ExtensionContextApi>) -> usize {
     Arc::as_ptr(context) as *const () as usize
 }
 
-// 登记前顺手清掉已销毁的条目，避免地址复用后旧条目仍占着 key；查询时命中失效的 Weak
-// 也会删除。表是进程级（不是线程本地）：键是堆地址 + Weak 存活校验，同一地址只可能对应
-// 同一个仍存活的 Arc。
-fn register_context_factory(context: &Arc<dyn ExtensionContextApi>, factory: ContextValueFactory) {
+fn register_context_factory(
+    runner: &Arc<RunnerCore>,
+    context: &Arc<dyn ExtensionContextApi>,
+    factory: ContextValueFactory,
+) {
     let key = context_key(context);
     let mut factories = lock(&CONTEXT_VALUE_FACTORIES);
-    factories.retain(|_, (weak, _)| weak.strong_count() > 0);
-    factories.insert(key, (Arc::downgrade(context), factory));
+    factories.retain(|_, entry| entry.context.strong_count() > 0);
+    factories.insert(
+        key,
+        ContextFactoryEntry {
+            context: Arc::downgrade(context),
+            factory,
+            runner: Arc::downgrade(runner),
+        },
+    );
 }
 
 fn context_factory(context: &Arc<dyn ExtensionContextApi>) -> Option<ContextValueFactory> {
     let key = context_key(context);
     let mut factories = lock(&CONTEXT_VALUE_FACTORIES);
     match factories.get(&key) {
-        Some((weak, factory)) if weak.strong_count() > 0 => Some(Arc::clone(factory)),
+        Some(entry) if entry.context.strong_count() > 0 => Some(Arc::clone(&entry.factory)),
         Some(_) => {
             factories.remove(&key);
             None
@@ -717,10 +727,17 @@ fn install_context_bridges() {
     // `kiana.off()`/退订闭包立即影响后续派发。Rust 的扩展表是值快照，live 条目在最后一个
     // JS 句柄释放后就查不到了（`refresh_extension_handlers` 的 Weak 查找失败），因此
     // loader 在每次 handler 增删后把快照推过来，按 (path, resolvedPath) 对齐所有 runner 表。
-    loader::set_extension_live_sync(Some(Box::new(|extension: &Extension| {
+    loader::set_extension_live_sync(Some(Box::new(|id, extension: &Extension| {
         EXTENSION_TABLES.with(|tables| {
             for extensions in tables.borrow_mut().values_mut() {
-                for current in extensions.iter_mut() {
+                if !extensions
+                    .records
+                    .iter()
+                    .any(|record| record.entry_id == id)
+                {
+                    continue;
+                }
+                for current in &mut extensions.extensions {
                     if current.path == extension.path
                         && current.resolved_path == extension.resolved_path
                     {
@@ -732,20 +749,21 @@ fn install_context_bridges() {
     })));
 }
 
-/// 安装 loader 的扩展错误上报器（command / shortcut handler 的 rejection）。
-///
-/// TS 在两个不同的调用点处理这类错误：`AgentSession._tryExecuteExtensionCommand`
-/// 用 `runner.emitError({ extensionPath: "command:<name>", event: "command" })`
-/// （`agent-session.ts:2193-2205`），交互模式对快捷键 rejection 显示
-/// `Shortcut handler error: <message>`（`interactive-mode.ts:2289-2292`）。Rust 的
-/// `CommandHandler` / `ShortcutHandler` 是冻结的 `Fn`（无错误通道），loader 适配器只能
-/// 通过线程本地上报器转交；本函数把 report 原样映射成 [`ExtensionError`] 交给
-/// `emitError`，`event` 保留 `"command"` / `"shortcut"` 供监听方区分。未安装时 loader
-/// 退回 `tracing::error!`（独立使用 loader、没有 runner 的场景）。
-///
-/// 线程本地：同线程后创建的 runner 覆盖前一个（与 [`install_context_bridges`] 相同语义）；
-/// TS 的每个 session 一个 runner，单线程装配下同样只有一个活跃 runner。
 fn install_error_reporter(core: Arc<RunnerCore>) {
+    if let Some(engine) = dispatch::current_engine() {
+        crate::generation_driver::start(&engine);
+        let weak = Arc::downgrade(&core);
+        crate::generation_driver::set_error_listener(
+            &engine,
+            Arc::new(move |error| {
+                if let Some(core) = weak.upgrade() {
+                    core.emit_error(error);
+                } else {
+                    tracing::warn!(kind = %error.event, error = %error.error, "Extension runtime error");
+                }
+            }),
+        );
+    }
     loader::set_extension_error_reporter(Some(Arc::new(
         move |report: loader::ExtensionErrorReport| {
             core.emit_error(ExtensionError {
@@ -782,6 +800,7 @@ impl RunnerHost {
         let api: Arc<dyn ExtensionContextApi> = context;
         let factory_host = Arc::clone(&host);
         register_context_factory(
+            &self.core,
             &api,
             Arc::new(move |ctx| context::create_context_value(ctx, Arc::clone(&factory_host))),
         );
@@ -804,6 +823,7 @@ impl RunnerHost {
         let factory_host = Arc::clone(&host);
         let factory_tool_call_id = tool_call_id.to_owned();
         register_context_factory(
+            &self.core,
             &api_base,
             Arc::new(move |ctx| {
                 context::create_tool_context_value(
@@ -829,6 +849,7 @@ impl RunnerHost {
         let api_base: Arc<dyn ExtensionContextApi> = api.clone();
         let factory_host = Arc::clone(&host);
         register_context_factory(
+            &self.core,
             &api_base,
             Arc::new(move |ctx| {
                 context::create_command_context_value(ctx, Arc::clone(&factory_host))
@@ -838,21 +859,8 @@ impl RunnerHost {
     }
 }
 
-// ContextHost 的读取全部转发到 `RunnerCore`。未绑定动作时（`bind_core` /
-// `bind_command_context` 之前，或独立使用 runner 的测试）不会 panic，而是给确定回落值：
-// - `model` / `signal` / `get_context_usage` / `thinking_level`：`None`；
-// - `scoped_models` / `get_callable_tools`：空 `Vec`；
-// - `is_idle` / `is_project_trusted`：`true`（没有动作就按空闲/已信任处理）；
-// - `has_pending_messages`：`false`；
-// - `get_system_prompt`：空串（`before_agent_start` 期间的覆盖栈优先，见
-//   `RunnerCore::system_prompt_overrides`）；
-// - `get_system_prompt_options`：`default_system_prompt_options(cwd)`；
-// - future 型：立即完成；会话操作返回 `NewSessionResult { cancelled: false }`；
-// - `execute_tool`：`None`（语义为“没有绑定 executeTool 动作”）；
-// - `abort` / `shutdown` / `compact`：空操作。
-// `is_project_trusted` 的 `true` 是回落值而非策略判断：装配方必须在依赖项目信任结果的
-// 动作发生前完成 `bind_core`。`mode` 在 `set_ui_context` 之前是 `ExtensionMode::Print`，
-// `ui` 是进程级 no-op 上下文。
+// RunnerCore provides defaults before actions are bound. Bind actions before relying on
+// `is_project_trusted`. The default UI mode is Print with a no-op context.
 impl ContextHost for RunnerHost {
     fn assert_active(&self) -> Result<(), ContextError> {
         self.core.assert_active()
@@ -1110,7 +1118,7 @@ static NEXT_EXTENSION_TABLE: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// runner id → 扩展集合（`Extension` 含非 `Send` 的 handler 闭包）。
-    static EXTENSION_TABLES: RefCell<HashMap<u64, Vec<Extension>>> = RefCell::new(HashMap::new());
+    static EXTENSION_TABLES: RefCell<HashMap<u64, RunnerExtensions>> = RefCell::new(HashMap::new());
 }
 
 /// 扩展集合的句柄（`Send + Sync`；数据在线程本地表里）。
@@ -1127,11 +1135,28 @@ pub struct ExtensionTable {
     thread: ThreadId,
 }
 
+struct RunnerExtensions {
+    extensions: Vec<Extension>,
+    records: std::rc::Rc<Vec<loader::LiveExtensionRecord>>,
+}
+
+impl RunnerExtensions {
+    fn with<R>(&mut self, f: impl FnOnce(&mut [Extension]) -> R) -> R {
+        loader::with_live_records(self.records.clone(), || f(&mut self.extensions))
+    }
+}
+
 impl ExtensionTable {
     fn register(extensions: Vec<Extension>) -> Self {
         let id = NEXT_EXTENSION_TABLE.fetch_add(1, Ordering::SeqCst);
         EXTENSION_TABLES.with(|tables| {
-            tables.borrow_mut().insert(id, extensions);
+            tables.borrow_mut().insert(
+                id,
+                RunnerExtensions {
+                    extensions,
+                    records: loader::capture_live_records(),
+                },
+            );
         });
         Self {
             id,
@@ -1175,7 +1200,7 @@ impl ExtensionTable {
         EXTENSION_TABLES.with(|tables| {
             let mut tables = tables.borrow_mut();
             let extensions = tables.get_mut(&self.id)?;
-            Some(f(extensions.as_mut_slice()))
+            Some(extensions.with(f))
         })
     }
 
@@ -1190,7 +1215,7 @@ impl ExtensionTable {
             let extensions = tables
                 .get_mut(&self.id)
                 .expect("extension table is no longer registered");
-            f(extensions.as_mut_slice())
+            extensions.with(f)
         })
     }
 }
@@ -1243,13 +1268,6 @@ impl Drop for ExtensionRunner {
 
 impl ExtensionRunner {
     /// `new ExtensionRunner(extensions, runtime, cwd, sessionManager, modelRegistry)`。
-    ///
-    /// 副作用都在线程本地，重复创建会覆盖前一个 runner 的安装：
-    /// - 安装 `ctx` 物化桥（`install_context_bridges`）与扩展错误上报器
-    ///   （`install_error_reporter`）；
-    /// - 确保本线程有一个常驻的 `LocalSet`（`ensure_extension_local`，供 OAuth 的
-    ///   `Send` 任务驱动 JS future；没有 tokio 运行时时此步失败但不影响其余功能）；
-    /// - 登记扩展集合（[`ExtensionTable`]），由本 runner 负责在 `Drop` 时注销。
     ///
     /// `extensions` 的顺序就是后续派发与收集（工具/命令/flag）的顺序。
     pub fn new(
@@ -1807,6 +1825,7 @@ impl ExtensionRunner {
     }
 
     /// 按 `customType` 取消息渲染器。
+    #[cfg(feature = "tui")]
     pub fn get_message_renderer(&self, custom_type: &str) -> Option<MessageRenderer> {
         self.with_live_extensions(|extensions| {
             renderers::get_message_renderer(extensions, custom_type)
@@ -1819,6 +1838,7 @@ impl ExtensionRunner {
     }
 
     /// 解析工具渲染器链。
+    #[cfg(feature = "tui")]
     pub fn resolve_tool_renderers(
         &self,
         tool_name: &str,
@@ -1830,6 +1850,7 @@ impl ExtensionRunner {
     }
 
     /// 按 `customType` 取条目渲染器。
+    #[cfg(feature = "tui")]
     pub fn get_entry_renderer(&self, custom_type: &str) -> Option<EntryRenderer> {
         self.with_live_extensions(|extensions| {
             renderers::get_entry_renderer(extensions, custom_type)

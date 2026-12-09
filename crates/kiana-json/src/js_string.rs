@@ -288,6 +288,13 @@ pub fn js_trim(text: &str) -> &str {
 /// `\udXXX` 的成对转义。
 pub fn js_quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
+    write_js_quote(&mut out, text);
+    out
+}
+
+pub(crate) fn write_js_quote(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
     out.push('"');
     for ch in text.chars() {
         match ch {
@@ -299,13 +306,15 @@ pub fn js_quote(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let code = c as usize;
+                out.push_str("\\u00");
+                out.push(char::from(HEX[code >> 4]));
+                out.push(char::from(HEX[code & 0x0f]));
             }
             c => out.push(c),
         }
     }
     out.push('"');
-    out
 }
 
 #[cfg(test)]

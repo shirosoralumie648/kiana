@@ -24,14 +24,14 @@ use kiana_interactive::interactive_mode::input::{ClipboardSource, clipboard_past
 use kiana_interactive::interactive_mode::lifecycle::{
     CtrlZPlatform, set_exit_hook_for_test, set_stdout_hook_for_test,
 };
-use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
+use kiana_interactive::interactive_mode::{ExitReason, InteractiveMode, InteractiveModeOptions};
 use kiana_tui::tui::TuiMode as RendererTuiMode;
 
 static THEME_LOCK: Mutex<()> = Mutex::new(());
 
 fn theme() -> MutexGuard<'static, ()> {
     let guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     guard
 }
 
@@ -152,7 +152,7 @@ async fn switch_tui_mode_keeps_the_focused_component_identity() {
     common::run_local(async {
         let mut fixture = fixture().await;
         fixture.mode.init().await;
-        fixture.mode.test_show_settings_selector();
+        fixture.mode.test_show_cockpit_settings();
         common::yield_tasks(10).await;
         let focused = fixture
             .mode
@@ -507,6 +507,7 @@ async fn bash_mode_shell_quotes_file_paths() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg(unix)]
 async fn sigterm_child_process() {
     if std::env::var("KIANA_SIGTERM_CHILD").ok().as_deref() != Some("1") {
         return;
@@ -518,12 +519,16 @@ async fn sigterm_child_process() {
         if let Ok(ready) = std::env::var("KIANA_SIGTERM_READY") {
             std::fs::write(ready, "ready").expect("ready marker");
         }
-        std::future::pending::<()>().await;
+        fixture.mode.run().await;
+        let result = fixture.mode.last_exit().expect("SIGTERM exit");
+        assert_eq!(result.reason, ExitReason::Signal);
+        assert_eq!(result.code, 0);
     })
     .await;
 }
 
 #[test]
+#[cfg(unix)]
 fn sigterm_exits_with_zero_not_signal_death() {
     let exe = std::env::current_exe().expect("current exe");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -547,7 +552,6 @@ fn sigterm_exits_with_zero_not_signal_death() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    #[cfg(unix)]
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
@@ -625,9 +629,13 @@ impl CtrlZPlatform for RecordingCtrlZ {
         Box::new(move || calls.borrow_mut().push("removeListener:SIGINT".to_string()))
     }
 
-    fn on_sigcont(&mut self, handler: Box<dyn FnMut() + 'static>) {
+    fn on_sigcont(&mut self, handler: Box<dyn FnMut()>) -> std::io::Result<Box<dyn FnOnce()>> {
         self.calls.borrow_mut().push("once:SIGCONT".to_string());
         *self.sigcont.borrow_mut() = Some(handler);
+        let slot = Rc::clone(&self.sigcont);
+        Ok(Box::new(move || {
+            slot.borrow_mut().take();
+        }))
     }
 
     fn kill_sigtstp(&mut self) -> std::io::Result<()> {
@@ -711,12 +719,7 @@ async fn ctrl_z_cleans_up_temporary_handlers_when_suspension_fails() {
         let mut platform = RecordingCtrlZ::new(false);
         platform.kill_error = Some("suspend failed");
 
-        let result = kiana_interactive::components::markdown_transform::catch_unwind_guarded(
-            std::panic::AssertUnwindSafe(|| {
-                fixture.mode.test_handle_ctrl_z_with_platform(&mut platform)
-            }),
-        );
-        assert!(result.is_err(), "suspension failure must propagate");
+        fixture.mode.test_handle_ctrl_z_with_platform(&mut platform);
         let calls = platform.calls();
         assert!(calls.contains(&"setInterval".to_string()), "{calls:?}");
         assert!(calls.contains(&"clearInterval".to_string()), "{calls:?}");
@@ -726,9 +729,10 @@ async fn ctrl_z_cleans_up_temporary_handlers_when_suspension_fails() {
         );
         assert_eq!(
             fixture.output.borrow().matches("\x1b[?2004h").count(),
-            0,
-            "the TUI must not be restarted"
+            1,
+            "the TUI must be restarted after a failed suspension"
         );
+        assert!(fixture.mode.chat_render_text().contains("suspend failed"));
     })
     .await;
 }
@@ -846,6 +850,10 @@ async fn interactive_quit_prints_the_resume_hint_only_for_persisted_sessions() {
             printed.contains("To resume this session:") && printed.contains("--session"),
             "{printed:?}"
         );
+        let exit = fixture.mode.last_exit().expect("requested exit");
+        assert_eq!(exit.reason, ExitReason::Requested);
+        assert_eq!(exit.code, 0);
+        assert!(printed.contains(&exit.resume_hint.expect("resume command")));
         set_exit_hook_for_test(None);
         set_stdout_hook_for_test(None);
         kiana_interactive::interactive_mode::lifecycle::set_stdout_is_tty_for_test(None);
@@ -893,10 +901,18 @@ async fn dead_terminal_errors_exit_129_without_terminal_writes_or_crash_record()
         fixture.mode.init().await;
         fixture.output.borrow_mut().clear();
 
-        let code = fixture
-            .mode
-            .test_uncaught_crash_code(&std::io::Error::from_raw_os_error(libc::EIO));
+        #[cfg(unix)]
+        let error = std::io::Error::from_raw_os_error(libc::EIO);
+        #[cfg(windows)]
+        let error = std::io::Error::from_raw_os_error(232);
+        #[cfg(not(any(unix, windows)))]
+        let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let code = fixture.mode.test_uncaught_crash_code(&error);
         assert_eq!(code, 129);
+        assert_eq!(
+            fixture.mode.last_exit().unwrap().reason,
+            ExitReason::TerminalDisconnected
+        );
         assert!(
             !fixture.output.borrow().contains("\x1b[?2004l"),
             "dead-terminal exit must not write restore sequences"
@@ -970,35 +986,22 @@ async fn bug_command_rejections_follow_the_crash_path() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn external_editor_io_failures_follow_the_crash_path() {
+async fn external_editor_io_failures_keep_the_draft_and_interactive_session() {
     let _theme = theme();
     common::run_local(async {
         let mut fixture = fixture().await;
         fixture.mode.init().await;
-        let agent_dir = tempfile::tempdir().expect("agent dir");
-        let previous = std::env::var_os("KIANA_CODING_AGENT_DIR");
-        unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.path()) };
-        let exits: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
-        let recorded = Rc::clone(&exits);
-        set_exit_hook_for_test(Some(Box::new(move |code| {
-            recorded.borrow_mut().push(code);
-        })));
-
-        // `mkdtempSync`/`writeFileSync`/`readFileSync` 失败 → Promise 拒绝。
+        fixture.mode.test_set_editor_text("draft text");
         fixture
             .mode
             .test_finish_open_external_editor(Err(std::io::Error::other(
                 "external editor io failure",
             )));
 
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("KIANA_CODING_AGENT_DIR", value),
-                None => std::env::remove_var("KIANA_CODING_AGENT_DIR"),
-            }
-        }
-        set_exit_hook_for_test(None);
-        assert_eq!(&*exits.borrow(), &[1]);
+        assert_eq!(fixture.mode.test_editor_text(), "draft text");
+        assert!(fixture.mode.is_initialized());
+        let rendered = fixture.mode.chat_render_text();
+        assert!(rendered.contains("External editor failed: external editor io failure"));
     })
     .await;
 }
@@ -1083,8 +1086,8 @@ async fn signal_shutdown_keeps_signal_handlers_registered_while_cleanup_runs() {
         assert_eq!(&*exits.borrow(), &[0]);
         assert_eq!(
             fixture.mode.test_signal_cleanup_handler_count(),
-            before,
-            "signal handlers must stay registered until the process exits"
+            0,
+            "signal handlers are released after cleanup returns"
         );
         set_exit_hook_for_test(None);
     })
@@ -1107,7 +1110,13 @@ async fn uncaught_panic_child_process() {
         if let Ok(ready) = std::env::var("KIANA_PANIC_READY") {
             std::fs::write(ready, "ready").expect("ready marker");
         }
-        panic!("boom from an uncaught panic");
+        tokio::task::spawn_local(async {
+            panic!("boom from an uncaught panic");
+        });
+        fixture.mode.run().await;
+        let result = fixture.mode.last_exit().expect("panic exit");
+        assert_eq!(result.reason, ExitReason::Panic);
+        assert_eq!(result.code, 1);
     })
     .await;
 }
@@ -1152,7 +1161,7 @@ fn uncaught_panic_exits_with_one_and_records_a_crash() {
             }
         }
     };
-    assert_eq!(status.code(), Some(1), "status={status:?}");
+    assert!(status.success(), "status={status:?}");
 
     let records = kiana_resources::crash_log::read_crash_log(
         &agent_dir.join("crashes.json").to_string_lossy(),
@@ -1177,7 +1186,7 @@ fn uncaught_panic_exits_with_one_and_records_a_crash() {
         "crash stack must carry the panic message: {stack}"
     );
     assert!(
-        stack.contains("uncaught_panic_child_process"),
+        stack.contains("interactive_mode_lifecycle.rs"),
         "crash stack must carry the panic location: {stack}"
     );
 }
@@ -1196,8 +1205,10 @@ async fn fatal_runtime_error_child_process() {
         }
         fixture
             .mode
-            .test_handle_fatal_runtime_error("Failed to create session", "fatal boom")
-            .await;
+            .test_handle_fatal_runtime_error("Failed to create session", "fatal boom");
+        let result = fixture.mode.last_exit().expect("fatal exit");
+        assert_eq!(result.reason, ExitReason::FatalRuntimeError);
+        assert_eq!(result.code, 1);
     })
     .await;
 }
@@ -1245,7 +1256,7 @@ fn fatal_runtime_error_records_a_stack_and_exits_with_one() {
             }
         }
     };
-    assert_eq!(status.code(), Some(1), "status={status:?}");
+    assert!(status.success(), "status={status:?}");
 
     let records = kiana_resources::crash_log::read_crash_log(
         &agent_dir.join("crashes.json").to_string_lossy(),

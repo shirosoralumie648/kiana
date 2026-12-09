@@ -1,0 +1,294 @@
+{
+  "files": {
+    "crates/kiana-agent-core/src/proxy.rs": {
+      "9dbecc85450ad93005857e2463a6178b935829c03b683ea221e5e4644c348000": 1,
+      "fa1a9c92e193e0ab47136be81f475f6bbe6a9e4d484b5e72d68273af4cdd0951": 1
+    },
+    "crates/kiana-ai/src/api/anthropic_messages.rs": {
+      "a1531614339fb465141f1f685d3fb1fa7746d89b77e298de4675b7482b6d12e7": 1,
+      "b2a4219359da837c6fef42b5bc0910d1fce3faeae312a4d02b51618de98f5169": 1
+    },
+    "crates/kiana-ai/src/api/constrained_sampling.rs": {
+      "0cefbfadcf319681af1f3a47dd68fed63f4ac0b6b9a292f57d6b5357d51a382d": 1,
+      "2ccd980d8f9ec65f968cb7f8c386f48284b093fc7a20039a111523a0c40db597": 1,
+      "c1014ddd372a0860d3386efeb0861399db419e9d79306d4bace4817bbb9bd67d": 1
+    },
+    "crates/kiana-ai/src/api/kiana_messages.rs": {
+      "0075cad43facae1f8abbef86432d73a1869075f542b7cc2486a2be1ca6a5732b": 1,
+      "0816b877fbc137d0512d3db371b50b869cfb26e64d000a488e1d9e04639c2332": 1
+    },
+    "crates/kiana-ai/src/api/openai_codex_responses.rs": {
+      "bde56cc681366da47fee63d8a0b21295322ede3c824f6ce106103f5b04d850c6": 1
+    },
+    "crates/kiana-ai/src/api/openai_responses_shared.rs": {
+      "0e468c2a28cf2d1d17ac6e91e15d213c502df0a80ca997908a81a7cce877f10b": 1,
+      "5b04513f9a37f72328d180aee41f8943cd276f95688ace6778530ae52a9052c1": 1
+    },
+    "crates/kiana-ai/src/api/openrouter_images.rs": {
+      "00639137dced2ae3a5bf8fd70fb963ac0296c0b7d939c6c852b89729632a25ec": 1,
+      "0860bd362e6d0f8a248184818cc60c184c61261208f2c79863caa6ca5c219a95": 1,
+      "92ddf19070011c9ee11802ba9fcbcebc037e3c4467a12c0071ba603b8c746128": 1,
+      "93a3276ca5b8106434232870c53b8aa65aeb29e768ad53ab45b22387ef1e45ba": 1,
+      "9eb60f6b883ea15a8a276088e5208feed8f520f91ceda666f6d259bcc9b55d21": 1,
+      "a453d63b3d6c24b6401782707133e8636ad26852d31eacacc067223a84c0dfff": 3,
+      "f78b678da271ab4c0584064dcc639385f89e8e82dc0f9255741968719a8046cf": 1,
+      "fbdb2df3401c0aafee3014272873b8f7a307c8c14a92a6f957ac84b6158d5f06": 1
+    },
+    "crates/kiana-ai/src/auth/oauth/radius.rs": {
+      "478b768b151977485e40fcec31665f03b1427526dd09b3f6f0c718eed9f7bf62": 1,
+      "85ca2b93ea7de5aac83be2225e53ddb1478367da129ad14c531f5b1f904723bc": 1,
+      "fd65fc5ee04e6267ae2b2212eaca8e45f98c66f15e924d1c1fbd0a92c3eb8ee1": 1
+    },
+    "crates/kiana-ai/src/cli.rs": {
+      "25ddbbeaf90dd5498e36fab9422aaf2b796294f46be044dd47506f8b4ba141be": 1,
+      "40dc6373bc782bde57ae3fa0ac959ebbeed842ade3d66938e065edc442fd9c18": 1,
+      "448ae1b1e07417a749772992367d226b3f00e73f69ad01ab115c2dfcb45609d3": 1,
+      "622a5af394042103aaf5b973350c1a2fc266c085c754468f1e371bfe5db282b2": 1,
+      "730f74b0760c70d2cdbacde751be92932167d3c6a4d9482db9c3a1d824ec45a6": 1,
+      "735c2a156f03b5e919383d139b73b1946e09ecc9b64daf8d2b5a2473662d1935": 1,
+      "86774a328565b20eab5cbdcb27dfa82f26d883a01580b57a31056766e9adc5b7": 1,
+      "8cbba91e2b8e8ba5d44d2563b3b0d7165f94c3ce8b7dd041fc7b958ed2e7034a": 1,
+      "926be790bda8bcfe867e59464a31b668851ba4a493bb18c27d806cfe1bc11b91": 1,
+      "92d4a81675e5f32160bb3189540db7f9b6abbbc4c009cef2e83259b90248597c": 1,
+      "a88b82107e326461cb05117f7cf20186aac6cdcb22aaff43fc206a12e4596435": 1,
+      "bae7fb2fbc069e118c7a087a63dfa5aaab648b63f0618261d794c812e03f7c97": 1,
+      "e8589db295c4dce45007b1389d6bd9daeb52f813870d13b12c34a3554a0a310e": 1,
+      "f8dc78bfb3348423952e64da0c76f99476189f31d1c1ad751cd445f9f598f938": 1
+    },
+    "crates/kiana-ai/src/model_catalog.rs": {
+      "0a4596d243becdf9ffcd3c44c64d1ba2d889e520b13b2f8f3be2970b1702b858": 1,
+      "ec04e2d71e389fc3f3d9e70cd8698689f164b2ae0ada3019c33fa90d7678c45a": 1
+    },
+    "crates/kiana-ai/src/utils/validation/mod.rs": {
+      "c379ef329dc2720ba536956cd544dc16fe3a2ad3b501e5711d2cf17abdfc2ba6": 1
+    },
+    "crates/kiana-codemode/src/runtime/vm/session.rs": {
+      "0299b0e3af6e47f276d8d42c04c91f3b87b217376e886f6f6a7af719ee8fd57f": 1
+    },
+    "crates/kiana-coding-agent/src/app/ephemeral_rpc.rs": {
+      "8b436fc440ebcc8ddcdaaaff2b30bda53f4a7228501afc96dae4cffb0e84ce9f": 1
+    },
+    "crates/kiana-coding-agent/src/app/session_runtime.rs": {
+      "ae505b255c2640b92989abdde9b10584baa9134f6511a93c488a5caeec88c55e": 1,
+      "f0e9d5d7d25b97865262513b2a85f74cf9d72450bf76f5af04f6b35d1271990e": 1
+    },
+    "crates/kiana-coding-agent/src/cli/args/help.rs": {
+      "e4c4be64d56a4b522e5cad34dcadd40149faf08cc2dcc3ef838cd2130480ddba": 1
+    },
+    "crates/kiana-config/src/auth/keyring/auto.rs": {
+      "1c6d3d546321cb41411f07f189d02eb5095ddfd6da9a54effc165099b38d53a3": 1
+    },
+    "crates/kiana-config/src/auth/keyring/cache.rs": {
+      "33172db271fcd01327df00a3cb219179e2bfae32ad951b129948620940aef5cb": 1
+    },
+    "crates/kiana-config/src/auth/keyring/mod.rs": {
+      "4665e6902cd7340620ddbed13ecf6155ef18550d1b46430139523ea4e2d01049": 1
+    },
+    "crates/kiana-config/src/auth/storage.rs": {
+      "171abd43cb67a49542e282b31b3c97cd7d11b3177cf45ab49c27d57984f7de4b": 1,
+      "52e49cc942cae00778805dff6b547a56358e9b69faec36885d4080e5332b7abf": 1,
+      "b590f8277249a36916cbd0a7635c4a0b3e730ec48e947f3842c00487394bfaa4": 1
+    },
+    "crates/kiana-config/src/models/resolver.rs": {
+      "0e2bd18970f3c7b81a495b9bef81510c4dfe50ccf49f2dbaf93c6be00ef5b171": 1,
+      "1dd2e661ad62ddce6830ea1777f56abb2fac4f0592316da64d48890ded789bd2": 1,
+      "7c0de5f60585d7e9e74c5ca1554fed1449b6418b56475b38fe897fd9442cedb3": 1,
+      "ef8fd9b5a6d9c9258eac77facba104ef721693c3d80391448aeefe3331823327": 1
+    },
+    "crates/kiana-core/src/changelog.rs": {
+      "a733e43500d4f14fc36281c50e9c0e49e9bb9fc620a5f4152429d3ea2b3292d1": 1
+    },
+    "crates/kiana-core/src/http_dispatcher.rs": {
+      "69eb50d4f268c0476d3016cbe46433ea24007980d6f344301f9724a8391a445e": 1
+    },
+    "crates/kiana-env/src/cli.rs": {
+      "2977f30b23fad2821086313a231f364344134a1ee0cd6949972866e97e8caeb5": 1,
+      "76ef0ca6968b2ce822d82fd265ba3c3e5c1f23f826fe96fe38408b19d4347076": 1,
+      "eb84c32b936257d526fd6b755e0949448e6037d6ba0f9d7696130479ee1f2cf2": 1
+    },
+    "crates/kiana-env/src/sys/windows/process.rs": {
+      "0ecdea0e448b2061301823d44e00df37688c22197b2504a000c89761a5101da4": 1
+    },
+    "crates/kiana-evals/src/cli.rs": {
+      "8ccb36a0d1f5207e099e96cb8500013fd6dddd3707decf790cb2ed70ca683959": 1,
+      "c190a6bf290c8b4ae0bdd9c640e1bb78a505035b8cfe8d656ce2bc9a5d334744": 1,
+      "e60f798e5c176db4c6064a6b22c7c3de497896a901b2765242e83cc18c99217e": 1
+    },
+    "crates/kiana-evals/src/cli/commands.rs": {
+      "36d5d3d563bdf67a9ecbdeb99573172258f602b8db21e801819c16a9c1137140": 1,
+      "f63b51c9eedbb6ab996494f6c11609a8be41d3ba32987b55ab24e6eb784ac8e1": 1
+    },
+    "crates/kiana-evals/src/docker/rust_runner.rs": {
+      "288a09f88a95e1ca1c8a12e7a1a9cbd9c11831b9e40c249d9270c25766874a92": 1,
+      "876233527d331bd5ac52609228a033a9b98644280ca131f4b455f93f5b6e6c55": 1
+    },
+    "crates/kiana-evals/src/native/cli.rs": {
+      "5d868bcc80566ae82dd7c30e970de9fcff2d13a1cf56ad1b042f8e7808d9227d": 1,
+      "7c176391a4063e7ebfec27071cfe86c92f99622252829ab3d92c8847a069e8ed": 1,
+      "b4829e78beca1b87ef5a431379016f785b9ff84dd7f013833b88fbf6e51e6741": 1,
+      "f5ff78e953e9306674f944604f41174e2d989da6017d3e283af8b7c68663ca17": 1
+    },
+    "crates/kiana-extensions/src/builtins/codemode/execute.rs": {
+      "5078a8c1a1e6faa28b3c1262be3692ee27567bf5f653c8a381c03b759cbc9fd5": 2,
+      "6a1273eab1ae1ab7b5880b36a902ba8ed4e17c36e9fd8669c8b4d30a2933f004": 1,
+      "a0b3e4581d303f5d055e9fd4abe00fc398bdcd00339a7c0701727a4f94f25fc5": 1
+    },
+    "crates/kiana-extensions/src/builtins/mcp/cli.rs": {
+      "2262327e28b8a140dfdd3dd41fbc30d705bbdfbafe60a39d7b717e2d8e929b59": 1,
+      "2ade891ddb698ef9606514712cc10a730bca147050663b572bf8995e7d57f1f0": 1
+    },
+    "crates/kiana-extensions/src/builtins/mcp/index/lifecycle.rs": {
+      "000105742b7d9be633c71d832a9582ec300f40dfe5c48cbd49f6b3d949eaed57": 1
+    },
+    "crates/kiana-extensions/src/builtins/mcp/index/manager.rs": {
+      "b80c1fe31c6f40aa607025787d272ff88b89d6fbd4732769ee1e4fd1487b61c0": 1
+    },
+    "crates/kiana-extensions/src/builtins/tool_search/tool.rs": {
+      "978df127feb3b69026fa8488fb86de919288b5aa7dc8fb9fdde78dda5c628263": 1,
+      "c88952655828c989d9c0ba20c70c8a0b813a124715b637affeb134d19513e15d": 1
+    },
+    "crates/kiana-extensions/src/loader/host_registration.rs": {
+      "84c42428041076fe76b2033a60ac6774f35f242724301527e169b043cef3a3ad": 1,
+      "f6727840f91f8d8afb4b37cf4716d9a42967f1d6b9a2c6f5f92153cbea4a2996": 1
+    },
+    "crates/kiana-extensions/src/loader/project_trust.rs": {
+      "2f4a637ad07dec5899ffec3c60d78bf6c16c8a9a2fa3eceb9eeab1ce51c2fae5": 2,
+      "6a06610fd254e539450745204eac59b2e6036f448e7c840077209c2c3de19cbe": 1
+    },
+    "crates/kiana-host/src/cli.rs": {
+      "3e4685e27486bcee158db73833abed94069bbf1086c6b5a8d98d80b56bec3985": 1,
+      "64ad4c3ca1eae9350016005cfc5d4ff97f5705a5714f676f0c0b4ea160ad25ba": 1,
+      "828d1ecc5c834b5bbe847b5d9b91ced06bd74cc0aefaf569d815b407bcc8f35f": 1,
+      "dc33f9010a852910268208b22dd22eae265d497bd40de62169c5b8dc9a90355b": 1
+    },
+    "crates/kiana-host/src/lib.rs": {
+      "230fd6f6d3fc3945176f8c9babb54aca38a0f57221b70c98060bcdea61b3418e": 1,
+      "32eb494c859f8fead2b9f3d76edfbe3e118152a9ea6d9a4a6593e42acdcd151b": 1,
+      "e15c4b40538fc4e42511b9dbdb2de4b8071ddefcd2a22a80cf0cb1fa22efc5af": 1,
+      "f77867c1e2664f87c68a4d621a13c465810c64c56be6de6fd419cb6d53be240e": 1
+    },
+    "crates/kiana-host/src/lifecycle.rs": {
+      "2592a076848e5ff21d35ff8e68aa17e0aee43c9c73f3a6bb866d58170470e8b1": 1
+    },
+    "crates/kiana-interactive/src/interactive_mode/startup.rs": {
+      "250a28ba8b51d783783222ba4029fb8e65209b3278a211591b934743ec701085": 1
+    },
+    "crates/kiana-interactive/src/workbench/core/commands.rs": {
+      "403135ca84f5d5f26e1c0f1eb99739e84cc3f9bb7e3ff2b5f93d766313ad92ad": 1,
+      "65b9eafaba9d6555afbb9ede08f6583197a4617a1094e4dcb3e761d5c5e30b9a": 1,
+      "8312762766a5f2cdf0bffa38094eb36e79682d0594c8808f8d6dd515731194d4": 1
+    },
+    "crates/kiana-interactive/src/workbench/operations/governance.rs": {
+      "0c766c2b677ab5bd3ce39ebbfb6b6cec06586cc3619b409d39730449e26894fb": 1,
+      "5d3c1f2d52c777140e880f47766b0a4b42e15f8524f3caab59194c50148d868b": 1,
+      "65b9eafaba9d6555afbb9ede08f6583197a4617a1094e4dcb3e761d5c5e30b9a": 1,
+      "9064c569c87a2018ed02bbbc4c508a80f0433095137a29e808b9b8e4fb83340a": 1,
+      "97b4575c5dffb584bdcca9b5f0e9078dcf134e83ec73dab5e76d197ee95e1683": 1,
+      "e3b45fdf9803df72493bc840c042e801470af8f5275c6bcdf48c199bf8fe4efe": 1,
+      "ead25014ba69f7085fcc858a4cac8e27e5a4e8f43afd456b426b8f7f9001d5dd": 1
+    },
+    "crates/kiana-interactive/src/workbench/review/contract.rs": {
+      "4526b2c3ab60c4e2ce39cc1733f278da462986ff4c0489d342615928d7060425": 3
+    },
+    "crates/kiana-mcp/src/oauth/flow/protocol_compat.rs": {
+      "0bd29ff3c7f15aca461e926e0f963bf5e9c4fe25c896fd397778114122e9e0cf": 1,
+      "6a975cf50f8214baffa26c339f5af14f2fdc9f240db5a3402ad55c2f846ff9be": 1
+    },
+    "crates/kiana-mcp/src/oauth/flow/registration.rs": {
+      "4c39257513bd558b691247cf4ca0fda5608b9bea4066aebee80304664f590222": 1,
+      "cce11d0ad9b0a4f8a3f76379e40d37953046a4c2dc42b4ef2f5c257d357fd304": 1
+    },
+    "crates/kiana-mcp/src/protocol_types/llm.rs": {
+      "3b758ccc7da1240c345bce79f5dbc2e573dbe833addcdbd46a6b60462ef99f44": 1,
+      "564a5db44de45d2752daff9f6510254d48b7ba69324b9881d9ed7838fcdb123b": 1,
+      "f8f87c2ae2d4a2ae7fc3390be6722377ecc4a8dbf82372297dd34a2b9cbfa497": 1
+    },
+    "crates/kiana-resources/src/loader/warnings.rs": {
+      "33e28c8ca1d98237c0c5f453c5691fd8b4475bd3ee86eb53eff9a292aeee53f6": 1
+    },
+    "crates/kiana-resources/src/package/parse.rs": {
+      "b4c4f738fe7913ed41139970dc6fd78da660869d8affe0fcb2528424dff1b6aa": 1
+    },
+    "crates/kiana-resources/src/package/settings_io.rs": {
+      "186fbbe4b93767159ae28be43c18774536db3a1bb0d7b15d076288c4205f60f7": 1
+    },
+    "crates/kiana-server/src/daemon.rs": {
+      "198fb79a35341b628f4d1237f6595702ffc255aa8294871745146f0c53fb72f4": 1
+    },
+    "crates/kiana-server/src/daemon/control.rs": {
+      "04609ad092b551900f8464f89df4d11facd2e4cdc6c19acd3fae5b9e6a81a455": 1
+    },
+    "crates/kiana-server/src/daemon/gateway.rs": {
+      "d4b9ae372fdf62c97125b39cbca5710ef31e966b463cf94283db61ce9e7a95e1": 1,
+      "db058adacdf50a1022ff1849972d5179cb13aa3bd5b1bde3d9c92ee3785609fe": 1
+    },
+    "crates/kiana-server/src/print_mode.rs": {
+      "40f378273ab9b527dd157702336c3b99bb1f1ab48885a64c7afbf710f8ad49f7": 1,
+      "d05e91531047a84495b4d3d0090cdc8fffc33ce110c5a084c4cecde55313558a": 1
+    },
+    "crates/kiana-server/src/rpc_mode/js_values.rs": {
+      "2598f2f27671163677d24dcfd0cbafe2fa9832ffb9e18f4c6f74482ac12c94d2": 1,
+      "3149b11c081dc0beff657093d0a6b4ff062ea4977f09eef28292c47ba6f62d87": 1
+    },
+    "crates/kiana-server/src/rpc_mode/server/commands/prompt.rs": {
+      "81dd5fdcd40326f6d12d80fec9f3c1b10acd36aca484c8f3cefe736c9cc1a4dd": 1,
+      "bd20070f9b00863fb07b2907ae3d9f49122b03a974f92f7d47dbd4034f4c1a64": 1,
+      "ca5d3ff00ac743ff8fb07657dcab9675f93c8564c8cc110175958032f575a1dc": 1
+    },
+    "crates/kiana-server/src/rpc_mode/session_events.rs": {
+      "6dc197244fcfde92e2fb5393d6125447bc3f901f16928b9f3ea55c4e4e1d6aa3": 1
+    },
+    "crates/kiana-server/src/rpc_mode/ui.rs": {
+      "324a0d22d9a736606459fd06b0ea760793ce0214b7dcc1c6eeece811e3f0e0ca": 1,
+      "4ad7d1985eeb84b19abef70e0ede88c30392a23855d56383897a3d39172602d2": 1,
+      "ca4db04b25d864527345cf7d3f96ab97f0d8a2806d7e8b50c2ce556253971681": 1,
+      "e399fb1b9fcb83480b4935b2611dbe09e618c1fb4e60a275923d53a81d82493b": 1
+    },
+    "crates/kiana-server/src/rpc_mode/wire.rs": {
+      "9494d84256cc2141463bf980959c1a8adfd867b96f829d773407cf5f58eeda5f": 1
+    },
+    "crates/kiana-server/src/v3_control/turns.rs": {
+      "73097cbca14430474bcd01b7be60e2e51b812bfdd4e40f9b59fdbe010fc9739d": 1
+    },
+    "crates/kiana-session-core/src/session_manager/listing_info.rs": {
+      "37c64e393eeef7af6930716c4c9c92ad0199a5d3749936e0997e5491bf68fc16": 1,
+      "416cfeb4ed53a437882d00157d4561ec254ed1cb23bc93714d9a18ae3feccda7": 1
+    },
+    "crates/kiana-session/src/agent_session/builtin_tools/read_options.rs": {
+      "d83fff856896b161e063ec227f87a055e4d960fa1c64162c99a3bee69e6a0fc7": 1
+    },
+    "crates/kiana-session/src/agent_session/plan_state.rs": {
+      "75ddaa832119448963ebc146ebeb9cdc656522440c3e5f629ae28bb318d4dd4c": 1
+    },
+    "crates/kiana-session/src/agent_session/request.rs": {
+      "7c32b55432a69d80787326acd8276a4e120ce38e7e6c579c475ec1919e29e9b8": 1
+    },
+    "crates/kiana-session/src/agent_session/tool_policy.rs": {
+      "a7a985ef933bb8b101b24e2d41c3fb5228f9ea72b88025c7da60a327cf881abe": 1
+    },
+    "crates/kiana-session/src/memory_wiring.rs": {
+      "707cac5e0475555122edac04ff1cf1de75eee71db2d56291fef112ca8353e652": 1
+    },
+    "crates/kiana-session/src/panel_commands.rs": {
+      "0138bc0d79aea5eca0963a353e9faef42dd637e423de7e5f8e6e345242e55bfe": 1
+    },
+    "crates/kiana-session/src/subagent/nested_scope/execute.rs": {
+      "6ddc229c3884116ae380d5238e4584b5ff1acbf899c79c8d5c306d267db4ef63": 1
+    },
+    "crates/kiana-session/src/work_d4/approval_v3.rs": {
+      "790eb6bffa94a152a4df8a983788cb327559131764240d213394304358b87e0a": 1
+    },
+    "crates/kiana-session/src/work_d4/trust.rs": {
+      "87628f7f1caa0a68ce470ca0f269ad4e9269207af4db76a9602083a3daf199b7": 1
+    },
+    "crates/kiana-telemetry/src/memory.rs": {
+      "1a4fdfc6b9b443aacb2624c221db380a8ab3b69e64683f2e009f2429adb0ad8f": 1
+    },
+    "crates/kiana-tui/src/theme/theme_schema.rs": {
+      "ca07ba392afe3d52db74d37f262103645b83aac4d3b2daa6abf67a5460c4d103": 1,
+      "d956e8486c68d48bcc6b59a6a22d718ae62de2f3739f578e2b20d26314236c7a": 1,
+      "e7b6ef102257257dd7d1233aaf998eab8bacc054d1e3bd01a9c622ab5cf6d560": 1
+    }
+  },
+  "version": 1
+}

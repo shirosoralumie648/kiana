@@ -8,7 +8,7 @@ use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOption
 
 #[tokio::test]
 async fn integration_output_stays_in_chat_and_commit_prompt_uses_normal_input() {
-    kiana_theme::init_theme(Some("dark"), false);
+    kiana_tui::theme::init_theme(Some("dark"), false);
     common::run_local(async {
         let host = common::runtime_host(Default::default()).await;
         let mut mode = InteractiveMode::new(

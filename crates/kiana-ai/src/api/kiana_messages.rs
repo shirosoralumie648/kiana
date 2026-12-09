@@ -565,8 +565,7 @@ impl EventConverter {
                 let delta = crate::api::google_shared::js_string_of_value(event.get("delta"));
                 if let Some(index) = index {
                     if self.is_hole(index) {
-                        // V8: `(undefined).text += delta` → TypeError。
-                        return Err("Cannot read properties of undefined (reading 'text')".into());
+                        return Err(format!("No text block {index}. Check event order."));
                     }
                     if let Some(AssistantContentBlock::Text(text)) =
                         self.partial.content.get_mut(index)
@@ -629,9 +628,7 @@ impl EventConverter {
                 let delta = crate::api::google_shared::js_string_of_value(event.get("delta"));
                 if let Some(index) = index {
                     if self.is_hole(index) {
-                        return Err(
-                            "Cannot read properties of undefined (reading 'thinking')".into()
-                        );
+                        return Err(format!("No thinking block {index}. Check event order."));
                     }
                     if let Some(AssistantContentBlock::Thinking(thinking)) =
                         self.partial.content.get_mut(index)
@@ -1269,11 +1266,14 @@ async fn run_stream(
             ))
         })?;
 
-    // 阶段 2a：URL。TS 用 `new URL(...)` 抛 TypeError；这里返回带固定文案的 StreamFailure。
+    // 阶段 2a：URL。解析失败时只返回脱敏请求诊断。
     // `trim_end_matches('/')` 对应 TS 的正则 `/\/+$/u`（去掉所有结尾斜杠）。
     let base_url = model.base_url.trim_end_matches('/').to_string();
-    let mut url = url::Url::parse(&format!("{base_url}/messages"))
-        .map_err(|_| StreamFailure::Other(format!("Invalid URL {base_url}/messages")))?;
+    let mut url = url::Url::parse(&format!("{base_url}/messages")).map_err(|_| {
+        let error =
+            HttpError::transport(crate::http::TransportErrorKind::InvalidRequest, &base_url);
+        StreamFailure::Other(error.message)
+    })?;
     if debug {
         // `URLSearchParams.set('debug', '1')`：已有 debug 参数时替换，不能追加成
         // `?debug=0&debug=1`（服务端可能只读第一个值）。
@@ -1559,16 +1559,14 @@ pub fn json_object<const N: usize>(pairs: [(&str, Value); N]) -> Value {
 /// `options.fetch` 或默认 reqwest 实现。
 ///
 /// `options.fetch` 是 crate 的 fetch 注入点（`HttpClient` 抽象），测试用它替换真实网络。
-/// 没有注入时每次调用都新建一个 `ReqwestHttpClient`（独立连接池）；需要复用连接或统一
-/// 代理/超时的调用方应通过 `fetch` 传入共享客户端。TLS 初始化失败等构造错误映射为
-/// `AiErrorKind::Transport`。
+/// 没有注入时复用进程级连接池。客户端初始化失败映射为 `AiErrorKind::Transport`。
 pub(crate) fn resolve_client(options: &StreamOptions) -> Result<Arc<dyn HttpClient>, AiError> {
     if let Some(fetch) = &options.fetch {
         return Ok(fetch.clone());
     }
-    crate::http::reqwest_client::ReqwestHttpClient::new()
-        .map(|client| client.shared())
-        .map_err(|error| AiError::new(AiErrorKind::Transport, error.message))
+    let client = crate::http::reqwest_client::try_default_reqwest_client()
+        .map_err(|error| AiError::new(AiErrorKind::Transport, error.message))?;
+    Ok(client)
 }
 
 /// 读完整 body 的文本（`response.text()`：UTF-8，非法字节替换成 U+FFFD）。
@@ -1627,7 +1625,7 @@ pub(crate) async fn next_chunk(
 }
 
 /// 把 `HttpError` 映射成 `AiError`：取消令牌已触发时归为 `Aborted`（即使底层报的是传输
-/// 错误），否则归为 `Transport`。`HttpError` 本身没有错误分类，只能靠信号状态判断这层
+/// 错误），否则归为 `Transport`。取消令牌用于判断这层
 /// 竞态：用户先取消、底层随后返回错误时，应以取消呈现。
 fn http_error_to_ai(
     error: HttpError,

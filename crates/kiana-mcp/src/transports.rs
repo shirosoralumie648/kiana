@@ -14,7 +14,7 @@
 //! [`McpTransport`] 是客户端与具体传输之间的唯一接口：`crate::client::McpClient` 只持有
 //! `Arc<dyn McpTransport>`，因此 stdio / streamable-http / in-memory 可以互换，客户端不
 //! 认识任何具体传输类型。本文件另外提供的 [`TransportEvents`] 是三个实现共用的监听器簿记；
-//! crate 外 `kiana-builtin-extensions` 的 `mcp/runtime.rs` 自己实现 `McpTransport` 时也复用
+//! crate 外 `kiana-extensions::builtins` 的 `mcp/runtime.rs` 自己实现 `McpTransport` 时也复用
 //! 它（见该 crate 的 `FailingTransport`）。
 //!
 //! # 为什么 `send` 收 `serde_json::Value`
@@ -45,7 +45,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +53,10 @@ use crate::auth_provider::McpTransportError;
 pub mod in_memory;
 pub mod stdio;
 pub mod streamable_http;
+
+mod transport;
+
+pub use transport::{McpTransport, TransportDiagnostics};
 
 /// `DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024`。
 ///
@@ -380,246 +383,13 @@ impl TransportEvents {
     }
 }
 
-/// MCP 传输（`transports/transport.ts` 的 `McpTransport`）。
-///
-/// 所有方法都取 `&self`：传输以 `Arc<dyn McpTransport>` 共享给客户端与服务端请求 handler。
-///
-/// 本 crate 的实现：[`crate::transports::stdio::StdioTransport`]、
-/// [`crate::transports::streamable_http::StreamableHttpTransport`]、
-/// [`crate::transports::in_memory::InMemoryTransport`]（测试用）。crate 外
-/// `kiana-builtin-extensions` 的 `mcp/runtime.rs` 也直接实现本 trait（一个只会失败的
-/// `FailingTransport`）。`crate::client::McpClient` 只按 trait 对象使用传输，新增传输类型
-/// 不需要改客户端。
-// 同 `auth_provider`：`async-trait` 生成的 `#[must_use]` 触发 `double_must_use`。
-#[allow(clippy::double_must_use)]
-#[async_trait]
-pub trait McpTransport: Send + Sync {
-    /// `start()`：打开底层连接。重复调用在 TS 里抛
-    /// `` `MCP ... transport already started` ``。
-    ///
-    /// 本 crate 的三个实现并不一致：`StdioTransport` 与 `StreamableHttpTransport` 返回同名
-    /// 错误，`InMemoryTransport` 的重复 `start` 只是再次置位 `started`（no-op，见其
-    /// `start_twice_is_a_no_op_and_start_after_close_fails` 测试）。需要统一行为的调用方
-    /// 应自己记录启动状态。
-    async fn start(&self) -> Result<(), McpTransportError>;
-
-    /// `send(message, options?)`。
-    ///
-    /// 收 [`Value`] 而不是 `JsonRpcMessage`：见模块文档（服务端风格的响应、键序逐字保留）。
-    /// 观察 `options.signal` 的传输（目前是 `StreamableHttpTransport`）在 signal 已取消时
-    /// **不得**再派发消息（例如授权刷新后的重试），但已经派发的消息不会被撤销；stdio 与
-    /// in-memory 按 TS 语义完全忽略 `McpTransportSendOptions`（§15.2、§30.6），已取消的
-    /// signal 仍会投递。细节见 [`McpTransportSendOptions`]。
-    async fn send(
-        &self,
-        message: Value,
-        options: McpTransportSendOptions,
-    ) -> Result<(), McpTransportError>;
-
-    /// `close()`：幂等。
-    ///
-    /// 实现负责释放底层资源（子进程、在途 HTTP 请求/SSE 读循环、对端连接），并通过
-    /// [`TransportEvents::emit_close`] 通知 close 监听器（每个实例至多一次）。返回 `Ok` 不
-    /// 保证监听器已经跑完：stdio 在 spawn 失败等路径上由后台任务稍后发出 close 事件。
-    async fn close(&self) -> Result<(), McpTransportError>;
-
-    /// `onMessage(listener)`，返回退订句柄。
-    fn on_message(&self, listener: McpTransportMessageListener) -> Subscription;
-
-    /// `onError(listener)`，返回退订句柄。
-    fn on_error(&self, listener: McpTransportErrorListener) -> Subscription;
-
-    /// `onClose(listener)`，返回退订句柄。
-    fn on_close(&self, listener: McpTransportCloseListener) -> Subscription;
-
-    /// `setProtocolVersion?(version)`：只有 HTTP 传输实现；默认 no-op。
-    ///
-    /// [`crate::client::McpClient`] 在 `initialize` 成功后无条件调用它（见 `client.rs` 的
-    /// 握手流程），stdio 与 in-memory 忽略参数。`StreamableHttpTransport` 把版本存下来，
-    /// 后续请求据此发 `MCP-Protocol-Version` 头（空串等价于未设置）。
-    fn set_protocol_version(&self, _version: &str) {}
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-    #[test]
-    fn emit_message_calls_listeners_in_registration_order() {
-        let events = TransportEvents::new();
-        let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let first = Arc::clone(&calls);
-        let _a = events.on_message(move |_| {
-            first.lock().unwrap().push("a");
-            Ok(())
-        });
-        let second = Arc::clone(&calls);
-        let _b = events.on_message(move |_| {
-            second.lock().unwrap().push("b");
-            Ok(())
-        });
-        events
-            .emit_message(&json!({"jsonrpc":"2.0","method":"m"}))
-            .unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec!["a", "b"]);
-    }
-
-    #[test]
-    fn unsubscribe_takes_effect_immediately_even_mid_emit() {
-        // TS 的 `Set` 迭代语义（§30.3）：迭代期间删除尚未访问的监听器 → 不会被调用。
-        let events = TransportEvents::new();
-        let called = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
-
-        let first_calls = Arc::clone(&called);
-        let first_slot = Arc::clone(&slot);
-        let _first = events.on_message(move |_| {
-            first_calls.lock().unwrap().push("first");
-            if let Some(second) = first_slot.lock().unwrap().as_ref() {
-                second.unsubscribe();
-            }
-            Ok(())
-        });
-
-        let second_calls = Arc::clone(&called);
-        let second = events.on_message(move |_| {
-            second_calls.lock().unwrap().push("second");
-            Ok(())
-        });
-        *slot.lock().unwrap() = Some(second.clone());
-
-        events.emit_message(&json!({})).unwrap();
-        assert_eq!(*called.lock().unwrap(), vec!["first"]);
-        assert!(second.is_unsubscribed());
-    }
-
-    #[test]
-    fn listener_errors_propagate_and_stop_the_loop() {
-        // §30.4：TS 的 `emitError`/`emitMessage` 不 try/catch，异常中断后续监听器并抛给调用方。
-        let events = TransportEvents::new();
-        let called = Arc::new(AtomicUsize::new(0));
-        let _failing = events.on_message(|_| Err(McpTransportError::new("listener boom")));
-        let after = Arc::clone(&called);
-        let _after = events.on_message(move |_| {
-            after.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(())
-        });
-        let error = events.emit_message(&json!({})).unwrap_err();
-        assert_eq!(error.to_string(), "listener boom");
-        assert_eq!(called.load(AtomicOrdering::SeqCst), 0);
-    }
-
-    /// 回归测试（评审 finding #6）：V8 的 `Set` 迭代会访问**迭代期间新增**的监听器
-    /// （实测 `["a","b","late"]`）。旧实现用 emit 开始时的 id 快照，新增的要等下一次 emit。
-    #[test]
-    fn listeners_added_during_an_emit_run_in_the_same_emit() {
-        let events = Arc::new(TransportEvents::new());
-        let called = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-
-        let first_calls = Arc::clone(&called);
-        let late_events = Arc::clone(&events);
-        let _first = events.on_message(move |_| {
-            first_calls.lock().unwrap().push("a");
-            let late_calls = Arc::clone(&first_calls);
-            late_events.on_message(move |_| {
-                late_calls.lock().unwrap().push("late");
-                Ok(())
-            });
-            Ok(())
-        });
-        let second_calls = Arc::clone(&called);
-        let _second = events.on_message(move |_| {
-            second_calls.lock().unwrap().push("b");
-            Ok(())
-        });
-
-        events.emit_message(&json!({})).unwrap();
-        assert_eq!(*called.lock().unwrap(), vec!["a", "b", "late"]);
-    }
-
-    /// 回归测试（评审 finding #6）：监听器删掉自己时，游标不能跳过紧跟其后的那个。
-    #[test]
-    fn a_listener_that_removes_itself_does_not_skip_its_successor() {
-        let events = Arc::new(TransportEvents::new());
-        let called = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-
-        let self_slot: Arc<Mutex<Option<Subscription>>> = Arc::new(Mutex::new(None));
-        let first_calls = Arc::clone(&called);
-        let first_slot = Arc::clone(&self_slot);
-        let first = events.on_message(move |_| {
-            first_calls.lock().unwrap().push("a");
-            if let Some(subscription) = first_slot.lock().unwrap().as_ref() {
-                subscription.unsubscribe();
-            }
-            Ok(())
-        });
-        *self_slot.lock().unwrap() = Some(first);
-
-        let second_calls = Arc::clone(&called);
-        let _second = events.on_message(move |_| {
-            second_calls.lock().unwrap().push("b");
-            Ok(())
-        });
-
-        events.emit_message(&json!({})).unwrap();
-        assert_eq!(*called.lock().unwrap(), vec!["a", "b"]);
-    }
-
-    #[test]
-    fn emit_close_fires_at_most_once() {
-        let events = TransportEvents::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let _listener = events.on_close(move || {
-            counter.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(())
-        });
-        events.emit_close().unwrap();
-        events.emit_close().unwrap();
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
-        assert!(events.close_emitted());
-        // close 之后新增的监听器不会再被调用（emitClose 已经用掉唯一一次）。
-        let late = Arc::new(AtomicUsize::new(0));
-        let late_counter = Arc::clone(&late);
-        let _late = events.on_close(move || {
-            late_counter.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(())
-        });
-        events.emit_close().unwrap();
-        assert_eq!(late.load(AtomicOrdering::SeqCst), 0);
-    }
-
-    #[test]
-    fn error_listeners_receive_the_normalized_error() {
-        let events = TransportEvents::new();
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let sink = Arc::clone(&seen);
-        let _listener = events.on_error(move |error| {
-            sink.lock().unwrap().push(error.name().to_owned());
-            Ok(())
-        });
-        events
-            .emit_error(&McpTransportError::network("socket hang up"))
-            .unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec!["TypeError"]);
-    }
-
-    #[test]
-    fn send_options_report_aborts() {
-        let token = CancellationToken::new();
-        let options = McpTransportSendOptions::with_signal(Some(token.clone()));
-        assert!(!options.is_aborted());
-        token.cancel();
-        assert!(options.is_aborted());
-        assert!(!McpTransportSendOptions::none().is_aborted());
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod trait_tests {
     use super::*;
+    use async_trait::async_trait;
     use serde_json::json;
     use std::sync::Arc;
 

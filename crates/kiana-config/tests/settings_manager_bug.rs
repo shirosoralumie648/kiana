@@ -75,10 +75,9 @@ async fn should_preserve_file_changes_to_packages_array_when_changing_unrelated_
 
     write_file(
         &settings_path,
-        &serde_json::to_string(
+        &kiana_json::stringify_native(
             &serde_json::json!({ "theme": "dark", "packages": ["npm:kiana-mcp-adapter"] }),
-        )
-        .expect("serialize"),
+        ),
     );
 
     let manager = SettingsManager::create(dirs.project(), dirs.agent());
@@ -90,7 +89,7 @@ async fn should_preserve_file_changes_to_packages_array_when_changing_unrelated_
 
     let mut current = read_json(&settings_path);
     current["packages"] = serde_json::json!([]);
-    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    let external = kiana_json::stringify_native_pretty(&current, 2);
     write_file(&settings_path, &external);
     assert_eq!(read_json(&settings_path)["packages"], serde_json::json!([]));
 
@@ -119,17 +118,16 @@ async fn should_preserve_file_changes_to_extensions_array_when_changing_unrelate
 
     write_file(
         &settings_path,
-        &serde_json::to_string(
+        &kiana_json::stringify_native(
             &serde_json::json!({ "theme": "dark", "extensions": ["/old/extension.ts"] }),
-        )
-        .expect("serialize"),
+        ),
     );
 
     let manager = SettingsManager::create(dirs.project(), dirs.agent());
 
     let mut current = read_json(&settings_path);
     current["extensions"] = serde_json::json!(["/new/extension.ts"]);
-    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    let external = kiana_json::stringify_native_pretty(&current, 2);
     write_file(&settings_path, &external);
 
     manager.set_default_thinking_level(ModelThinkingLevel::High);
@@ -157,18 +155,17 @@ async fn should_preserve_external_project_settings_changes_when_updating_unrelat
     let project_settings_path = dirs.project_settings_path();
     write_file(
         &project_settings_path,
-        &serde_json::to_string(&serde_json::json!({
+        &kiana_json::stringify_native(&serde_json::json!({
             "extensions": ["./old-extension.ts"],
             "prompts": ["./old-prompt.md"],
-        }))
-        .expect("serialize"),
+        })),
     );
 
     let manager = SettingsManager::create(dirs.project(), dirs.agent());
 
     let mut current = read_json(&project_settings_path);
     current["prompts"] = serde_json::json!(["./new-prompt.md"]);
-    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    let external = kiana_json::stringify_native_pretty(&current, 2);
     write_file(&project_settings_path, &external);
 
     let error = manager
@@ -199,17 +196,16 @@ async fn should_let_in_memory_project_changes_override_external_changes_for_the_
     let project_settings_path = dirs.project_settings_path();
     write_file(
         &project_settings_path,
-        &serde_json::to_string(&serde_json::json!({
+        &kiana_json::stringify_native(&serde_json::json!({
             "extensions": ["./initial-extension.ts"],
-        }))
-        .expect("serialize"),
+        })),
     );
 
     let manager = SettingsManager::create(dirs.project(), dirs.agent());
 
     let mut current = read_json(&project_settings_path);
     current["extensions"] = serde_json::json!(["./external-extension.ts"]);
-    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    let external = kiana_json::stringify_native_pretty(&current, 2);
     write_file(&project_settings_path, &external);
 
     let error = manager

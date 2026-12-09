@@ -5,9 +5,9 @@
 //! 1. `scripts/generate-models.ts --strict --data-only` 写 `providers/data/<provider>.json`
 //!    （git-ignored 的 hydrate 产物），每个文件两层：`api -> "type:id" -> 模型对象`；
 //! 2. 每个 `<provider>.models.ts` 用 `flattenChatModelCatalog()` 把它摊平成 `{[id]: model}`，
-//!    `models.generated.ts` 再把 42 个分片聚合成 `MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS`。
+//!    `models.generated.ts` 再把 40 个分片聚合成 `MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS`。
 //!
-//! Rust 侧不手写 42 份重复代码，也不在运行期读盘：本脚本在编译期把同一批 JSON 摊平成
+//! Rust 侧不手写 40 份重复代码，也不在运行期读盘：本脚本在编译期把同一批 JSON 摊平成
 //! TS 那三张表的形状，写成 `$OUT_DIR/model_catalog.json`（按 provider 顺序、组内按摊平顺序），
 //! 由 `src/providers/catalog.rs` 用 `include_str!` 引入并解析成 `IndexMap` 静态表。
 //! `serde_json` 在工作区开启了 `preserve_order`，所以 JSON 的键序就是 `IndexMap` 的键序，
@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 /// `.manifest.json` 允许的 schema 版本（`MODEL_DATA_SCHEMA_VERSION`）。
 const MODEL_DATA_SCHEMA_VERSION: i64 = 6;
 
-/// 42 个 provider 的**固定顺序**：`spec/ai-core.md` §2.3.1 == `models.generated.ts` 的 import 顺序
+/// 40 个 provider 的**固定顺序**：`spec/ai-core.md` §2.3.1 == `models.generated.ts` 的 import 顺序
 /// == `Object.keys(MODELS)`。`.manifest.json` 的 `files` 是**码元序**，不是这个顺序
 /// （`google-vertex` 排在 `google` 前、`minimax-cn` 排在 `minimax` 前……），所以顺序以本表为准。
 const PROVIDER_ORDER: &[&str] = &[
@@ -66,8 +66,6 @@ const PROVIDER_ORDER: &[&str] = &[
     "nvidia",
     "openai",
     "openai-codex",
-    "opencode",
-    "opencode-go",
     "openrouter",
     "qwen-token-plan",
     "qwen-token-plan-cn",
@@ -110,7 +108,7 @@ fn main() {
         .get("files")
         .and_then(Value::as_object)
         .unwrap_or_else(|| panic!("model data manifest has no file hashes"));
-    // 顺序以 `PROVIDER_ORDER` 为准；manifest 必须恰好覆盖这 42 个文件（哈希逐个取出）。
+    // 顺序以 `PROVIDER_ORDER` 为准；manifest 必须恰好覆盖这 40 个文件（哈希逐个取出）。
     let provider_files: Vec<(String, String)> = PROVIDER_ORDER
         .iter()
         .map(|provider| {
@@ -275,6 +273,10 @@ fn main() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
     let out_path = out_dir.join("model_catalog.json");
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "build.rs only depends on serde_json in [build-dependencies]"
+    )]
     let text =
         serde_json::to_string(&Value::Object(document)).expect("catalog document is serializable");
     std::fs::write(&out_path, text)
@@ -302,7 +304,7 @@ fn resolve_data_dir() -> PathBuf {
         return vendored;
     }
     panic!(
-        "generated model data is missing: set KIANA_MODEL_DATA_DIR to a directory holding the 42 \
+        "generated model data is missing: set KIANA_MODEL_DATA_DIR to a directory holding the 40 \
          <provider>.json files plus .manifest.json, or restore {} (ARCHITECTURE.md §8 items 5/21; \
          in the TypeScript repo run `npm run hydrate-model-data`)",
         vendored.display()
@@ -341,7 +343,13 @@ fn stringify_structure(structure: &BTreeMap<String, BTreeMap<String, String>>) -
             })
             .collect(),
     );
-    serde_json::to_string(&value).expect("structure is serializable")
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "build.rs only depends on serde_json in [build-dependencies]"
+    )]
+    {
+        serde_json::to_string(&value).expect("structure is serializable")
+    }
 }
 
 /// `validateModelDataDirectory` 的逐模型检查：`validateModelValue` 的字段错误，加上
@@ -565,7 +573,13 @@ fn js_number(number: &serde_json::Number) -> String {
 
 /// `JSON.stringify` 的字符串字面量（serde_json 与 V8 的转义规则一致）。
 fn quote_json(value: &str) -> String {
-    serde_json::to_string(value).expect("strings are serializable")
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "build.rs only depends on serde_json in [build-dependencies]"
+    )]
+    {
+        serde_json::to_string(value).expect("strings are serializable")
+    }
 }
 
 /// `describeSetDifference`（`scripts/model-data.ts`）：`missing: ...; extra: ...`。

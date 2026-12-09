@@ -12,7 +12,7 @@ use kiana_coding_agent::cli::setup::{Output, Style};
 use kiana_config::settings::TuiMode;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use serde_json::json;
 
 fn parse(args: &[&str]) -> Args {
@@ -640,7 +640,7 @@ fn rejects_invalid_mode_value_yaml() {
     assert_eq!(
         result.diagnostics,
         vec![error(
-            "Invalid mode \"yaml\". Valid values: text, json, rpc"
+            "Invalid mode \"yaml\". Valid values: text, json, rpc, acp"
         )]
     );
 }
@@ -652,7 +652,9 @@ fn rejects_invalid_mode_value_empty() {
     assert!(result.version);
     assert_eq!(
         result.diagnostics,
-        vec![error("Invalid mode \"\". Valid values: text, json, rpc")]
+        vec![error(
+            "Invalid mode \"\". Valid values: text, json, rpc, acp"
+        )]
     );
 }
 
@@ -663,7 +665,7 @@ fn reports_a_missing_mode_value() {
     assert_eq!(result.unknown_flags.len(), 0);
     assert_eq!(
         result.diagnostics,
-        vec![error("--mode requires text, json, or rpc")]
+        vec![error("--mode requires text, json, rpc, or acp")]
     );
 }
 
@@ -675,7 +677,7 @@ fn does_not_consume_another_option_as_a_mode_value() {
     assert_eq!(result.unknown_flags.len(), 0);
     assert_eq!(
         result.diagnostics,
-        vec![error("--mode requires text, json, or rpc")]
+        vec![error("--mode requires text, json, rpc, or acp")]
     );
 }
 
@@ -685,9 +687,22 @@ fn reports_an_invalid_mode_value_after_a_valid_one() {
     assert_eq!(
         result.diagnostics,
         vec![error(
-            "Invalid mode \"yaml\". Valid values: text, json, rpc"
+            "Invalid mode \"yaml\". Valid values: text, json, rpc, acp"
         )]
     );
+}
+
+#[test]
+fn parses_acp_mode_and_rejects_other_prompt_transports() {
+    for argv in [&["--mode", "acp"][..], &["--mode=acp"][..]] {
+        let parsed = parse(argv);
+        assert_eq!(parsed.mode, Some(Mode::Acp));
+        assert!(parsed.diagnostics.is_empty());
+    }
+    for argument in ["--serve", "--output-format=json", "a prompt"] {
+        let parsed = parse(&["--mode=acp", argument]);
+        assert!(!parsed.diagnostics.is_empty(), "{argument}");
+    }
 }
 
 // describe("--name flag")
@@ -1571,6 +1586,15 @@ fn serve_defaults_are_off() {
     assert!(!parsed.serve);
     assert_eq!(parsed.serve_addr, None);
     assert_eq!(parsed.serve_token, None);
+    assert!(!parsed.serve_control);
+}
+
+#[test]
+fn serve_control_requires_explicit_daemon_mode() {
+    assert!(!parse(&["--serve-control"]).diagnostics.is_empty());
+    let enabled = parse(&["--serve", "--serve-control"]);
+    assert!(enabled.diagnostics.is_empty());
+    assert!(enabled.serve_control);
 }
 
 #[test]

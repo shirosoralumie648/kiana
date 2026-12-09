@@ -19,7 +19,7 @@
 //! # 为什么单独成模块
 //!
 //! 本模块**不**在 `#[cfg(test)]` 下：它编译进普通库，供其他 crate 的集成测试使用
-//! （例如 `crates/kiana-builtin-extensions/tests/mcp_connections.rs` 用一对 in-memory 传输
+//! （例如 `crates/kiana-extensions/tests/mcp_connections.rs` 用一对 in-memory 传输
 //! 搭假 MCP 服务器）。它只做再导出，类型与实现都在 [`crate::transports::in_memory`]；
 //! 与 TS 一样，两个名字都**不**进 crate 根（`src/index.ts` 不含 `/testing` 子路径）。
 

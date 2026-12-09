@@ -1,0 +1,415 @@
+#![cfg(unix)]
+
+mod u3_terminal_support;
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use kiana_tui::text::{strip_terminal_sequences, visible_width};
+use regex::Regex;
+use serde_json::{Value, json};
+use u3_terminal_support::{Sandbox, Terminal, frames};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+const UNUSED_PROVIDER: &str = "http://127.0.0.1:1/v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorDepth {
+    Mono,
+    Basic,
+    Indexed,
+    Rgb,
+}
+
+fn color_depth(frame: &str) -> ColorDepth {
+    let sgr = Regex::new(r"\x1b\[([0-9;]*)m").unwrap();
+    let truecolor = Regex::new(r"(^|;)(38|48|58);2;").unwrap();
+    let indexed = Regex::new(r"(^|;)(38|48|58);5;").unwrap();
+    let mut depth = ColorDepth::Mono;
+    for group in sgr.captures_iter(frame) {
+        let args = &group[1];
+        if truecolor.is_match(args) {
+            return ColorDepth::Rgb;
+        }
+        if indexed.is_match(args) {
+            depth = ColorDepth::Indexed;
+        } else if depth == ColorDepth::Mono
+            && args.split(';').any(|code| {
+                matches!(
+                    code.parse::<u8>(),
+                    Ok(30..=37 | 40..=47 | 90..=97 | 100..=107)
+                )
+            })
+        {
+            depth = ColorDepth::Basic;
+        }
+    }
+    depth
+}
+
+fn terminal_profile(
+    fixture: &Sandbox,
+    term: &str,
+    colorterm: Option<&str>,
+    no_color: bool,
+) -> Command {
+    let mut cmd = fixture.interactive();
+    cmd.args(["--tui-mode", "regular"]).env("TERM", term);
+    match colorterm {
+        Some(value) => cmd.env("COLORTERM", value),
+        None => cmd.env_remove("COLORTERM"),
+    };
+    if no_color {
+        cmd.env("NO_COLOR", "1");
+    }
+    cmd
+}
+
+#[test]
+fn terminal_color_width_and_palette_matrix() {
+    use ColorDepth::{Basic, Indexed, Mono, Rgb};
+
+    let fixture = Sandbox::new(UNUSED_PROVIDER);
+    for (name, term, colorterm, no_color, columns, rows, expected_depth) in [
+        (
+            "truecolor",
+            "xterm-256color",
+            Some("truecolor"),
+            false,
+            100,
+            30,
+            Rgb,
+        ),
+        ("16 colors", "xterm", None, false, 100, 30, Basic),
+        (
+            "NO_COLOR",
+            "xterm-256color",
+            Some("truecolor"),
+            true,
+            100,
+            30,
+            Mono,
+        ),
+        ("dumb", "dumb", None, false, 100, 30, Mono),
+        (
+            "narrow 60×20",
+            "xterm-256color",
+            Some("truecolor"),
+            false,
+            60,
+            20,
+            Rgb,
+        ),
+        (
+            "tmux",
+            "tmux-256color",
+            Some("truecolor"),
+            false,
+            100,
+            30,
+            Indexed,
+        ),
+        (
+            "screen",
+            "screen-256color",
+            Some("truecolor"),
+            false,
+            100,
+            30,
+            Indexed,
+        ),
+    ] {
+        let cmd = terminal_profile(&fixture, term, colorterm, no_color);
+        let mut terminal = Terminal::spawn(cmd, columns, rows);
+        terminal.first_frame();
+        {
+            let output = String::from_utf8_lossy(&terminal.output);
+            let frame = frames(&output)
+                .find(|frame| frame.contains("Type a message"))
+                .expect("composer frame");
+            assert_eq!(color_depth(frame), expected_depth, "{name}");
+            assert!(
+                frame
+                    .lines()
+                    .all(|line| visible_width(line) <= usize::from(columns)),
+                "frame content exceeded the {columns}-column PTY for {name}"
+            );
+        }
+        terminal.output.clear();
+        terminal.send("\x0b");
+        terminal.wait_for_text("Command palette");
+        terminal.output.clear();
+        terminal.send("\x1b");
+        terminal.wait_for("main screen input after palette dismissal", |output| {
+            output
+                .split_once("\x1b[?1049l")
+                .is_some_and(|(_, restored)| restored.contains("\x1b[?2004h"))
+        });
+        terminal.quit();
+        println!("terminal profile {name} ({term}, {columns}×{rows}): {expected_depth:?}");
+    }
+}
+
+#[test]
+fn cjk_composer_repositions_visible_hardware_cursor_by_display_columns() {
+    let fixture = Sandbox::new(UNUSED_PROVIDER);
+    let mut terminal = Terminal::spawn(
+        terminal_profile(&fixture, "xterm-256color", Some("truecolor"), false),
+        60,
+        20,
+    );
+    terminal.first_frame();
+    terminal.output.clear();
+    // One ASCII and two double-width characters precede B.
+    terminal.send("A界文B");
+    assert_cjk_cursor(&mut terminal, "A界文B", 10);
+
+    // Legacy Left crosses B, then a second Left crosses a full-width character.
+    terminal.output.clear();
+    terminal.send("\x1b[D");
+    terminal.wait_for("cursor left across ASCII", |output| {
+        output.contains(&cursor_at(9))
+    });
+    terminal.output.clear();
+    terminal.send("\x1b[D");
+    terminal.wait_for("cursor left across CJK", |output| {
+        output.contains(&cursor_at(7))
+    });
+    terminal.output.clear();
+    terminal.send("\x1b[3~");
+    assert_cjk_cursor(&mut terminal, "A界B", 7);
+    terminal.output.clear();
+    terminal.send("\x03");
+    terminal.wait_for_text("Type a message");
+    terminal.quit();
+}
+
+fn cursor_at(column: usize) -> String {
+    format!("\x1b[{column}G\x1b[?25h")
+}
+
+fn assert_cjk_cursor(terminal: &mut Terminal, text: &str, column: usize) {
+    let position = cursor_at(column);
+    terminal.wait_for(text, |output| {
+        output.split("\x1b[?2026h").skip(1).any(|region| {
+            let Some((frame, cursor)) = region.split_once("\x1b[?2026l") else {
+                return false;
+            };
+            frame.lines().any(|line| {
+                let plain = strip_terminal_sequences(line);
+                plain
+                    .trim_start_matches('\r')
+                    .starts_with(&format!("▏  {text}"))
+                    && visible_width(line) == 60
+            }) && cursor.contains(&position)
+        })
+    });
+}
+
+const DENY_REASON: &str = "keep the workspace unchanged";
+
+fn completion(request: &Request) -> ResponseTemplate {
+    let body: Value = request.body_json().expect("completion request JSON");
+    let follow_up = body["messages"]
+        .as_array()
+        .expect("completion messages")
+        .iter()
+        .any(|message| message["role"] == "tool");
+    let (delta, reason) = if follow_up {
+        (json!({"content": "Denial received by provider."}), "stop")
+    } else {
+        (
+            json!({
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_terminal_matrix",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": kiana_json::stringify(&json!({"command": "printf ran > must-not-run.txt"}))
+                    }
+                }]
+            }),
+            "tool_calls",
+        )
+    };
+    let chunk = json!({
+        "id": "chatcmpl-terminal",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "terminal-fixture",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]
+    });
+    ResponseTemplate::new(200).set_body_raw(
+        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_csi_u_tab_rejects_approval_with_feedback() {
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(completion)
+        .expect(2)
+        .mount(&provider)
+        .await;
+    let fixture = Sandbox::new(&format!("{}/v1", provider.uri()));
+    let mut cmd = terminal_profile(&fixture, "xterm-256color", None, false);
+    cmd.env("TERM_PROGRAM", "Apple_Terminal");
+    let mut terminal = Terminal::spawn(cmd, 100, 30);
+    terminal.wait_for("keyboard protocol probe", |output| {
+        output.contains("\x1b[c")
+    });
+    // A legacy DA1 response acknowledges the terminal without reporting any CSI-u flags.
+    terminal.send("\x1b[?1;2c");
+    terminal.wait_for("legacy keyboard fallback", |output| {
+        output.contains("\x1b[>4;2m")
+    });
+    terminal.first_frame();
+    terminal.submit("Request a shell action");
+    terminal.wait_for_text("[Tab] Deny with reason");
+    terminal.send("\t");
+    terminal.wait_for_text("Deny with reason · Enter to send");
+    terminal.submit(DENY_REASON);
+    terminal.wait_for_text("Denial received by provider.");
+    assert!(!fixture.project().join("must-not-run.txt").exists());
+    terminal.quit();
+
+    let requests = provider
+        .received_requests()
+        .await
+        .expect("provider traffic");
+    assert_eq!(
+        requests.len(),
+        2,
+        "initial completion and denied tool follow-up"
+    );
+    let data: Value = requests.last().unwrap().body_json().unwrap();
+    let tool = data["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("denied tool result");
+    assert!(
+        kiana_json::stringify(&tool["content"]).contains(DENY_REASON),
+        "provider did not receive the user's feedback: {tool}"
+    );
+}
+
+#[test]
+#[ignore = "run alone so concurrent kiana processes do not keep the benchmark binary cached"]
+fn compiled_binary_startup_latency() {
+    let fixture = Sandbox::new(UNUSED_PROVIDER);
+    let help = || {
+        let mut command = fixture.command();
+        command.arg("--help");
+        let before = Instant::now();
+        let output = command.output().expect("run compiled kiana --help");
+        let elapsed = before.elapsed();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+        elapsed
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cold_samples = Vec::new();
+        for _ in 0..5 {
+            let (resident, total) =
+                executable_cache_pages().expect("inspect executable page cache");
+            let elapsed = help();
+            let label = if resident == 0 {
+                cold_samples.push(elapsed);
+                "cold"
+            } else {
+                "partially cached"
+            };
+            println!(
+                "--help {label} (executable pages resident {resident}/{total}): {:.3} ms",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        if cold_samples.is_empty() {
+            println!("--help cold: no sample had an empty executable page cache");
+        } else {
+            report_samples("--help cold", cold_samples, 15.0);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    println!("--help cold: unavailable (executable cache residency probe requires Linux)");
+
+    help();
+    report_samples("--help warm", (0..10).map(|_| help()).collect(), 15.0);
+
+    let mut first_frames = Vec::new();
+    for _ in 0..5 {
+        let fresh = Sandbox::new(UNUSED_PROVIDER);
+        let mut terminal = Terminal::spawn(fresh.interactive(), 100, 30);
+        first_frames.push(terminal.first_frame());
+        terminal.quit();
+    }
+    report_samples("TUI first frame", first_frames, 100.0);
+}
+
+fn report_samples(label: &str, mut samples: Vec<Duration>, target_ms: f64) {
+    samples.sort_unstable();
+    let millis: Vec<f64> = samples
+        .into_iter()
+        .map(|duration| duration.as_secs_f64() * 1000.0)
+        .collect();
+    let middle = millis.len() / 2;
+    let median = (millis[(millis.len() - 1) / 2] + millis[middle]) / 2.0;
+    println!("{label}: median {median:.3} ms, target < {target_ms} ms, samples {millis:.3?}");
+}
+
+#[cfg(target_os = "linux")]
+fn executable_cache_pages() -> std::io::Result<(usize, usize)> {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use u3_terminal_support::BINARY;
+
+    let binary = File::open(BINARY)?;
+    // The executable may have been linked immediately before this benchmark.
+    binary.sync_all()?;
+    let bytes = binary.metadata()?.len() as usize;
+    // SAFETY: fadvise accesses only the open executable's file range.
+    let error = unsafe { libc::posix_fadvise(binary.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    // SAFETY: this mapping is read-only metadata for mincore; it is never dereferenced.
+    let mapping = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            bytes,
+            libc::PROT_NONE,
+            libc::MAP_SHARED,
+            binary.as_raw_fd(),
+            0,
+        )
+    };
+    if mapping == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sysconf accepts the constant page-size selector.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    assert!(page_size > 0);
+    let mut pages = vec![0u8; bytes.div_ceil(page_size as usize)];
+    // SAFETY: the address is page aligned and pages has one byte per mapped page.
+    let result = unsafe { libc::mincore(mapping, bytes, pages.as_mut_ptr()) };
+    let probe_error = (result != 0).then(io::Error::last_os_error);
+    // SAFETY: release the mapping obtained above.
+    assert_eq!(unsafe { libc::munmap(mapping, bytes) }, 0);
+    if let Some(error) = probe_error {
+        return Err(error);
+    }
+    Ok((
+        pages.iter().filter(|page| **page & 1 != 0).count(),
+        pages.len(),
+    ))
+}

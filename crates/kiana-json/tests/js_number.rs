@@ -163,10 +163,9 @@ fn radix_edge_cases() {
 }
 
 #[test]
-#[should_panic(expected = "radix out of range")]
-fn radix_out_of_range_panics() {
-    // JS 抛 RangeError；签名返回 String，因此 panic。
-    let _ = to_radix_string(1.0, 1);
+fn radix_out_of_range_falls_back_to_decimal() {
+    assert_eq!(to_radix_string(1.5, 1), "1.5");
+    assert_eq!(to_radix_string(1e21, 37), "1e+21");
 }
 
 #[test]

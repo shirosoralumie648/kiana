@@ -211,7 +211,7 @@ impl ToolDefinitionExecute for AskUserExecute {
                 result = tokio::time::timeout(ttl, ask) => {
                     result
                         .map_err(|_| tool_error(ASK_USER_DECLINED))?
-                        .ok_or_else(unavailable)?
+                        .map_err(|_| unavailable())?
                         .map_err(tool_error)?
                 }
             };
@@ -234,6 +234,7 @@ impl Core {
             prompt_snippet: None,
             prompt_guidelines: None,
             constrained_sampling: None,
+            #[cfg(feature = "tui")]
             render_shell: None,
             prepare_arguments: None,
             output_schema: None,
@@ -248,7 +249,9 @@ impl Core {
                 core: lock(&self.self_ref).clone(),
                 ttl_override,
             }),
+            #[cfg(feature = "tui")]
             render_call: None,
+            #[cfg(feature = "tui")]
             render_result: None,
         }
     }

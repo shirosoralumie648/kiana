@@ -92,7 +92,10 @@ pub mod context_files;
 mod instruction_imports;
 pub mod instructions;
 pub mod source_info_map;
+#[cfg(feature = "tui")]
 pub mod themes;
+#[cfg(feature = "tui")]
+pub use themes::{ThemesOverride, ThemesResult};
 pub mod warnings;
 
 use std::collections::HashSet;
@@ -120,9 +123,6 @@ use kiana_ext_api::system_prompt::{ContextFile, Skill};
 use kiana_ext_api::types::{
     Extension, ExtensionFactory, ExtensionRuntime, InlineExtension, LoadError,
     LoadExtensionsResult, LoadWarning,
-};
-use kiana_tui::terminal_image::{
-    CapabilityOverrides, TerminalCapabilities, detect_capabilities, get_terminal_color_mode,
 };
 
 use self::instructions::{
@@ -228,19 +228,6 @@ pub struct PromptsResult {
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
-/// `getThemes()` 的返回值。TS: `resource-loader.ts#ResourceLoader.getThemes`。
-///
-/// 兼作 `themes_override` 的输入/输出。override 之后：有 `source_path` 的主题先查扩展来源
-/// 与 metadata；查不到且自身没有 `source_info` 时退回默认推断——这一步会对路径做 `stat`，
-/// 路径不存在会让整个 `reload` 返回 [`ResourceLoaderError::Io`]。
-#[derive(Debug, Clone, Default)]
-pub struct ThemesResult {
-    /// 主题（`Arc` 共享，与 TS 的对象引用一致）。
-    pub themes: Vec<Arc<kiana_theme::Theme>>,
-    /// 诊断。
-    pub diagnostics: Vec<ResourceDiagnostic>,
-}
-
 /// `getAgentsFiles()` 的返回值。TS: `resource-loader.ts#ResourceLoader.getAgentsFiles`。
 ///
 /// 也是 `agents_files_override` 的输入/输出；override 返回的列表整体替换自动发现结果。
@@ -325,8 +312,6 @@ pub type ExtensionsOverride = Box<dyn Fn(LoadExtensionsResult) -> LoadExtensions
 pub type SkillsOverride = Box<dyn Fn(SkillsResult) -> SkillsResult>;
 /// `promptsOverride`。入参已按 name 去重；返回后重新回填 `source_info`（见 [`PromptsResult`]）。
 pub type PromptsOverride = Box<dyn Fn(PromptsResult) -> PromptsResult>;
-/// `themesOverride`。入参已按 name 去重；返回后重新回填 `source_info`（见 [`ThemesResult`]）。
-pub type ThemesOverride = Box<dyn Fn(ThemesResult) -> ThemesResult>;
 /// `agentsFilesOverride`。接收提示视图，返回值原样成为 `get_agents_files()` 的最终结果。
 /// 新增或替换的文件由回调负责转义。
 pub type AgentsFilesOverride = Box<dyn Fn(AgentsFilesResult) -> AgentsFilesResult>;
@@ -336,7 +321,6 @@ pub type SystemPromptOverride = Box<dyn Fn(Option<String>) -> Option<String>>;
 /// `appendSystemPromptOverride`。入参是各来源解析后的正文列表（空串项已过滤）；返回值原样
 /// 成为 `get_append_system_prompt()`，不会再过滤。
 pub type AppendSystemPromptOverride = Box<dyn Fn(Vec<String>) -> Vec<String>>;
-
 /// `DefaultResourceLoader` 的构造选项。TS: `resource-loader.ts#DefaultResourceLoaderOptions`。
 ///
 /// 选项在 [`DefaultResourceLoader::new`] 时一次性消费：`cwd` / `agent_dir` 以进程当前目录为
@@ -410,6 +394,7 @@ pub struct DefaultResourceLoaderOptions {
     /// prompt 结果覆盖。
     pub prompts_override: Option<PromptsOverride>,
     /// 主题结果覆盖。
+    #[cfg(feature = "tui")]
     pub themes_override: Option<ThemesOverride>,
     /// 上下文文件覆盖。
     pub agents_files_override: Option<AgentsFilesOverride>,
@@ -454,7 +439,9 @@ struct LoaderState {
     skill_diagnostics: Vec<ResourceDiagnostic>,
     prompts: Vec<PromptTemplate>,
     prompt_diagnostics: Vec<ResourceDiagnostic>,
-    themes: Vec<Arc<kiana_theme::Theme>>,
+    #[cfg(feature = "tui")]
+    themes: Vec<Arc<kiana_tui::theme::Theme>>,
+    #[cfg(feature = "tui")]
     theme_diagnostics: Vec<ResourceDiagnostic>,
     instructions: InstructionsResult,
     agents_files: Vec<ContextFile>,
@@ -467,10 +454,12 @@ struct LoaderState {
     // ---- 上次安装的完整路径列表：extend_resources 在其上追加，reload 第 21-23 步整体覆盖 ----
     last_skill_paths: Vec<String>,
     last_prompt_paths: Vec<String>,
+    #[cfg(feature = "tui")]
     last_theme_paths: Vec<String>,
     // ---- extend_resources 注入的 路径→SourceInfo 表：reload 第 9 步清空 ----
     extension_skill_source_infos: IndexMap<String, SourceInfo>,
     extension_prompt_source_infos: IndexMap<String, SourceInfo>,
+    #[cfg(feature = "tui")]
     extension_theme_source_infos: IndexMap<String, SourceInfo>,
     // 第 14 步写入的 path→metadata 快照；IndexMap 的插入序决定前缀匹配优先级。
     resource_metadata_by_path: IndexMap<String, PathMetadata>,
@@ -486,7 +475,9 @@ impl LoaderState {
             skill_diagnostics: Vec::new(),
             prompts: Vec::new(),
             prompt_diagnostics: Vec::new(),
+            #[cfg(feature = "tui")]
             themes: Vec::new(),
+            #[cfg(feature = "tui")]
             theme_diagnostics: Vec::new(),
             instructions: InstructionsResult::default(),
             agents_files: Vec::new(),
@@ -496,9 +487,11 @@ impl LoaderState {
             append_system_prompt_source_paths: Vec::new(),
             last_skill_paths: Vec::new(),
             last_prompt_paths: Vec::new(),
+            #[cfg(feature = "tui")]
             last_theme_paths: Vec::new(),
             extension_skill_source_infos: IndexMap::new(),
             extension_prompt_source_infos: IndexMap::new(),
+            #[cfg(feature = "tui")]
             extension_theme_source_infos: IndexMap::new(),
             resource_metadata_by_path: IndexMap::new(),
             loaded: false,
@@ -530,6 +523,7 @@ pub trait ResourceLoader {
     /// `getPrompts()`：返回 prompt 模板与诊断的快照。
     fn get_prompts(&self) -> PromptsResult;
     /// `getThemes()`：返回主题（`Arc` 共享）与诊断的快照。
+    #[cfg(feature = "tui")]
     fn get_themes(&self) -> ThemesResult;
     /// `getAgentsFiles()`：返回用于系统提示的上下文文件列表。
     fn get_agents_files(&self) -> AgentsFilesResult;
@@ -588,6 +582,7 @@ pub struct DefaultResourceLoader {
     additional_extension_paths: Vec<String>,
     additional_skill_paths: Vec<String>,
     additional_prompt_template_paths: Vec<String>,
+    #[cfg(feature = "tui")]
     additional_theme_paths: Vec<String>,
     additional_instruction_dirs: Vec<String>,
     extension_factories: Vec<InlineExtension>,
@@ -596,6 +591,7 @@ pub struct DefaultResourceLoader {
     disabled_builtin_extensions: HashSet<String>,
     no_skills: bool,
     no_prompt_templates: bool,
+    #[cfg(feature = "tui")]
     no_themes: bool,
     no_context_files: bool,
     system_prompt_source: Option<String>,
@@ -603,6 +599,7 @@ pub struct DefaultResourceLoader {
     extensions_override: Option<ExtensionsOverride>,
     skills_override: Option<SkillsOverride>,
     prompts_override: Option<PromptsOverride>,
+    #[cfg(feature = "tui")]
     themes_override: Option<ThemesOverride>,
     agents_files_override: Option<AgentsFilesOverride>,
     system_prompt_override: Option<SystemPromptOverride>,
@@ -711,6 +708,7 @@ impl DefaultResourceLoader {
             additional_extension_paths: options.additional_extension_paths,
             additional_skill_paths: options.additional_skill_paths,
             additional_prompt_template_paths: options.additional_prompt_template_paths,
+            #[cfg(feature = "tui")]
             additional_theme_paths: options.additional_theme_paths,
             additional_instruction_dirs: options.additional_instruction_dirs,
             extension_factories,
@@ -719,6 +717,7 @@ impl DefaultResourceLoader {
             disabled_builtin_extensions: options.disabled_builtin_extensions.into_iter().collect(),
             no_skills: options.no_skills,
             no_prompt_templates: options.no_prompt_templates,
+            #[cfg(feature = "tui")]
             no_themes: options.no_themes,
             no_context_files: options.no_context_files,
             system_prompt_source: options.system_prompt,
@@ -726,6 +725,7 @@ impl DefaultResourceLoader {
             extensions_override: options.extensions_override,
             skills_override: options.skills_override,
             prompts_override: options.prompts_override,
+            #[cfg(feature = "tui")]
             themes_override: options.themes_override,
             agents_files_override: options.agents_files_override,
             system_prompt_override: options.system_prompt_override,
@@ -779,6 +779,7 @@ impl DefaultResourceLoader {
     ///
     /// 返回最近一次 reload 或 extensions 注入后安装的主题与诊断；主题是 `Arc`，调用方与
     /// loader 共享同一实例。
+    #[cfg(feature = "tui")]
     pub fn get_themes(&self) -> ThemesResult {
         let state = read_lock(&self.state);
         ThemesResult {
@@ -806,8 +807,7 @@ impl DefaultResourceLoader {
         if self.no_context_files || dirs.is_empty() {
             return InstructionsResult::default();
         }
-        let raw_config = self.settings_manager.get_settings().raw("instructions");
-        let (config, _) = InstructionsConfig::from_raw(raw_config.as_ref());
+        let (config, _) = InstructionsConfig::from_settings(&self.settings_manager);
         if !config.enabled
             || !config.include_subdirectories
             || (config.require_trust && !self.settings_manager.is_project_trusted())
@@ -886,6 +886,7 @@ impl DefaultResourceLoader {
     ) -> Result<(), ResourceLoaderError> {
         let skill_paths = self.normalize_extension_paths(&paths.skill_paths);
         let prompt_paths = self.normalize_extension_paths(&paths.prompt_paths);
+        #[cfg(feature = "tui")]
         let theme_paths = self.normalize_extension_paths(&paths.theme_paths);
 
         // TS 单线程、无锁：override 回调里调用 getter / extendResources 都能继续。
@@ -893,6 +894,7 @@ impl DefaultResourceLoader {
         let mut metadata = IndexMap::new();
         let mut skill_job = None;
         let mut prompt_job = None;
+        #[cfg(feature = "tui")]
         let mut theme_job = None;
         {
             let mut state = write_lock(&self.state);
@@ -908,6 +910,7 @@ impl DefaultResourceLoader {
                     create_source_info(&entry.path, &entry.metadata),
                 );
             }
+            #[cfg(feature = "tui")]
             for entry in &theme_paths {
                 state.extension_theme_source_infos.insert(
                     entry.path.clone(),
@@ -915,7 +918,10 @@ impl DefaultResourceLoader {
                 );
             }
 
-            if !skill_paths.is_empty() || !prompt_paths.is_empty() || !theme_paths.is_empty() {
+            let has_paths = !skill_paths.is_empty() || !prompt_paths.is_empty();
+            #[cfg(feature = "tui")]
+            let has_paths = has_paths || !theme_paths.is_empty();
+            if has_paths {
                 metadata = state.resource_metadata_by_path.clone();
             }
             if !skill_paths.is_empty() {
@@ -940,6 +946,7 @@ impl DefaultResourceLoader {
                     state.extension_prompt_source_infos.clone(),
                 ));
             }
+            #[cfg(feature = "tui")]
             if !theme_paths.is_empty() {
                 let new_paths: Vec<String> =
                     theme_paths.iter().map(|entry| entry.path.clone()).collect();
@@ -964,6 +971,7 @@ impl DefaultResourceLoader {
             state.prompts = result.prompts;
             state.prompt_diagnostics = result.diagnostics;
         }
+        #[cfg(feature = "tui")]
         if let Some((paths, source_infos)) = theme_job {
             let result = self.update_themes_from_paths(&paths, Some(&metadata), &source_infos)?;
             let mut state = write_lock(&self.state);
@@ -1061,7 +1069,10 @@ impl DefaultResourceLoader {
             state.resource_metadata_by_path = IndexMap::new();
             state.extension_skill_source_infos = IndexMap::new();
             state.extension_prompt_source_infos = IndexMap::new();
-            state.extension_theme_source_infos = IndexMap::new();
+            #[cfg(feature = "tui")]
+            {
+                state.extension_theme_source_infos = IndexMap::new();
+            }
         }
         let mut metadata_by_path: IndexMap<String, PathMetadata> = IndexMap::new();
 
@@ -1073,7 +1084,10 @@ impl DefaultResourceLoader {
         let enabled_skill_resources =
             get_enabled_resources(&resolved_paths.skills, &mut metadata_by_path);
         let enabled_prompts = get_enabled_paths(&resolved_paths.prompts, &mut metadata_by_path);
+        #[cfg(feature = "tui")]
         let enabled_themes = get_enabled_paths(&resolved_paths.themes, &mut metadata_by_path);
+        #[cfg(not(feature = "tui"))]
+        record_resource_metadata(&resolved_paths.themes, &mut metadata_by_path);
 
         // 11. 目录型技能（auto / package 来源）展开成 SKILL.md：仅当路径本身是目录且目录下
         //     存在 SKILL.md 时替换，否则保留原路径。
@@ -1119,8 +1133,11 @@ impl DefaultResourceLoader {
             get_enabled_paths(&cli_extension_paths.skills, &mut metadata_by_path);
         let cli_enabled_prompts =
             get_enabled_paths(&cli_extension_paths.prompts, &mut metadata_by_path);
+        #[cfg(feature = "tui")]
         let cli_enabled_themes =
             get_enabled_paths(&cli_extension_paths.themes, &mut metadata_by_path);
+        #[cfg(not(feature = "tui"))]
+        record_resource_metadata(&cli_extension_paths.themes, &mut metadata_by_path);
 
         // 14. 合并并对**最终集合**过滤 disabled 内置扩展。合并顺序：CLI 临时源在前、发现到的
         //     扩展在后（`merge_paths` 保留首次出现）；`no_extensions` 时只保留 CLI 源。
@@ -1292,50 +1309,11 @@ impl DefaultResourceLoader {
 
         // 23. 主题路径 + additional 主题路径诊断（**不**检查 isLocalPath）。路径合并规则与
         //     第 21 步一致；主题加载器自身的诊断是 warning，这里补的是 error。
-        let theme_paths = if self.no_themes {
-            source_info_map::merge_paths(
-                &self.cwd,
-                &cli_enabled_themes,
-                &self.additional_theme_paths,
-            )
-        } else {
-            let mut combined = cli_enabled_themes;
-            combined.extend(enabled_themes);
-            source_info_map::merge_paths(&self.cwd, &combined, &self.additional_theme_paths)
-        };
-        write_lock(&self.state).last_theme_paths = theme_paths.clone();
-        let extension_theme_source_infos =
-            read_lock(&self.state).extension_theme_source_infos.clone();
-        let themes_result = self.update_themes_from_paths(
-            &theme_paths,
-            Some(&metadata_by_path),
-            &extension_theme_source_infos,
-        )?;
-        let mut theme_diagnostics = themes_result.diagnostics;
-        for path in &self.additional_theme_paths {
-            let resolved = self.resolve_resource_path(path);
-            if !Path::new(&resolved).exists()
-                && !theme_diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.path.as_deref() == Some(resolved.as_str()))
-            {
-                theme_diagnostics.push(ResourceDiagnostic {
-                    kind: DiagnosticKind::Error,
-                    message: "Theme path does not exist".to_string(),
-                    path: Some(resolved),
-                    collision: None,
-                });
-            }
-        }
-        {
-            let mut state = write_lock(&self.state);
-            state.themes = themes_result.themes;
-            state.theme_diagnostics = theme_diagnostics;
-        }
+        #[cfg(feature = "tui")]
+        self.reload_themes(enabled_themes, cli_enabled_themes, &metadata_by_path)?;
 
         // 24. 指令发现按 requireTrust 应用项目信任门控。两份视图来自同一轮读取，禁用发现时仍调用 override。
-        let raw_config = self.settings_manager.get_settings().raw("instructions");
-        let (config, diagnostics) = InstructionsConfig::from_raw(raw_config.as_ref());
+        let (config, diagnostics) = InstructionsConfig::from_settings(&self.settings_manager);
         let escape = config.escape;
         let instructions = if !self.no_context_files && config.enabled {
             load_root_instructions(
@@ -1835,73 +1813,6 @@ impl DefaultResourceLoader {
         })
     }
 
-    /// `updateThemesFromPaths(themePaths, metadataByPath?)`。
-    ///
-    /// 加载前先算终端能力：`detect_capabilities(&mut || false)` 跳过 tmux 超链接探测（主题
-    /// 构造只需要真彩开关），再叠加 settings 里的 capability override。加载结果按 name 去重
-    /// （首见保留，`None` 记为 `"unnamed"`），然后才调用 override。override 之后为有
-    /// `source_path` 的主题回填 `source_info`；查不到且自身没有 `source_info` 时退回默认
-    /// 推断，该推断会对路径做 `stat`，失败即返回错误。
-    fn update_themes_from_paths(
-        &self,
-        theme_paths: &[String],
-        metadata_by_path: Option<&IndexMap<String, PathMetadata>>,
-        extra_source_infos: &IndexMap<String, SourceInfo>,
-    ) -> Result<ThemesResult, ResourceLoaderError> {
-        let themes_result = if self.no_themes && theme_paths.is_empty() {
-            ThemesResult::default()
-        } else {
-            // 主题构造只需要 trueColor，跳过无关的 tmux hyperlink 探测。
-            let capabilities = apply_capability_overrides(
-                detect_capabilities(&mut || false),
-                &self.settings_manager.get_terminal_capability_overrides(),
-            );
-            let color_mode = get_terminal_color_mode(capabilities);
-            let loaded =
-                themes::load_themes(&self.cwd, &self.agent_dir, theme_paths, false, color_mode);
-            let deduped = dedupe_themes(loaded.themes);
-            ThemesResult {
-                themes: deduped.themes,
-                diagnostics: {
-                    let mut diagnostics = loaded.diagnostics;
-                    diagnostics.extend(deduped.diagnostics);
-                    diagnostics
-                },
-            }
-        };
-        let resolved = match &self.themes_override {
-            Some(themes_override) => themes_override(themes_result),
-            None => themes_result,
-        };
-        let mut themes = Vec::with_capacity(resolved.themes.len());
-        for theme in resolved.themes {
-            if let Some(source_path) = theme.source_path() {
-                let source_path = source_path.to_string_lossy().into_owned();
-                if let Some(source_info) = source_info_map::find_source_info_for_path(
-                    &self.cwd,
-                    &self.agent_dir,
-                    &source_path,
-                    Some(extra_source_infos),
-                    metadata_by_path,
-                )? {
-                    theme.set_source_info(Some(source_info));
-                } else if theme.source_info().is_none() {
-                    let source_info = source_info_map::get_default_source_info_for_path(
-                        &self.cwd,
-                        &self.agent_dir,
-                        &source_path,
-                    )?;
-                    theme.set_source_info(Some(source_info));
-                }
-            }
-            themes.push(theme);
-        }
-        Ok(ThemesResult {
-            themes,
-            diagnostics: resolved.diagnostics,
-        })
-    }
-
     /// `applyExtensionSourceInfo(extensions, metadataByPath)`。
     ///
     /// 对每个扩展先查 metadata 表（不查扩展注入的 extra source infos）；查不到时退回默认
@@ -2066,6 +1977,7 @@ impl ResourceLoader for DefaultResourceLoader {
         DefaultResourceLoader::get_prompts(self)
     }
 
+    #[cfg(feature = "tui")]
     fn get_themes(&self) -> ThemesResult {
         DefaultResourceLoader::get_themes(self)
     }
@@ -2083,8 +1995,9 @@ impl ResourceLoader for DefaultResourceLoader {
     }
 
     fn instruction_escape(&self) -> InstructionEscape {
-        let raw_config = self.settings_manager.get_settings().raw("instructions");
-        InstructionsConfig::from_raw(raw_config.as_ref()).0.escape
+        InstructionsConfig::from_settings(&self.settings_manager)
+            .0
+            .escape
     }
 
     fn get_system_prompt(&self) -> Option<String> {
@@ -2115,6 +2028,17 @@ impl ResourceLoader for DefaultResourceLoader {
     }
 }
 
+fn record_resource_metadata(
+    resources: &[ResolvedResource],
+    metadata_by_path: &mut IndexMap<String, PathMetadata>,
+) {
+    for resource in resources {
+        if !metadata_by_path.contains_key(&resource.path) {
+            metadata_by_path.insert(resource.path.clone(), resource.metadata.clone());
+        }
+    }
+}
+
 /// `getEnabledResources(resources)`：先记录**全部**（含 disabled）path→metadata
 /// （不覆盖已有），再过滤 enabled。TS: `reload` 内的局部函数。
 ///
@@ -2123,11 +2047,7 @@ fn get_enabled_resources(
     resources: &[ResolvedResource],
     metadata_by_path: &mut IndexMap<String, PathMetadata>,
 ) -> Vec<ResolvedResource> {
-    for resource in resources {
-        if !metadata_by_path.contains_key(&resource.path) {
-            metadata_by_path.insert(resource.path.clone(), resource.metadata.clone());
-        }
-    }
+    record_resource_metadata(resources, metadata_by_path);
     resources
         .iter()
         .filter(|resource| resource.enabled)
@@ -2144,25 +2064,6 @@ fn get_enabled_paths(
         .into_iter()
         .map(|resource| resource.path)
         .collect()
-}
-
-/// `{...detectCapabilities(() => false), ...overrides}`：`Some` 的字段覆盖探测结果，`None`
-/// 的字段保留原值。
-fn apply_capability_overrides(
-    capabilities: TerminalCapabilities,
-    overrides: &CapabilityOverrides,
-) -> TerminalCapabilities {
-    let mut capabilities = capabilities;
-    if let Some(images) = overrides.images {
-        capabilities.images = images;
-    }
-    if let Some(true_color) = overrides.true_color {
-        capabilities.true_color = true_color;
-    }
-    if let Some(hyperlinks) = overrides.hyperlinks {
-        capabilities.hyperlinks = hyperlinks;
-    }
-    capabilities
 }
 
 /// `resolvePromptInput(input, description)`。TS: `resource-loader.ts#resolvePromptInput`。
@@ -2224,50 +2125,6 @@ fn dedupe_prompts(prompts: Vec<PromptTemplate>) -> PromptsResult {
     }
     PromptsResult {
         prompts: seen.into_values().collect(),
-        diagnostics,
-    }
-}
-
-/// `dedupeThemes(themes)`：按 `name ?? "unnamed"` 去重（首见保留）。
-/// TS: `resource-loader.ts#dedupeThemes`。
-///
-/// `name()` 为 `None` 的主题统一记为 `"unnamed"`；没有 `source_path` 的主题在冲突诊断里用
-/// `"<builtin>"` 占位。
-fn dedupe_themes(themes: Vec<Arc<kiana_theme::Theme>>) -> ThemesResult {
-    let mut seen: IndexMap<String, Arc<kiana_theme::Theme>> = IndexMap::new();
-    let mut diagnostics: Vec<ResourceDiagnostic> = Vec::new();
-    for theme in themes {
-        let name = theme.name().unwrap_or("unnamed").to_string();
-        let source_path = theme
-            .source_path()
-            .map(|path| path.to_string_lossy().into_owned());
-        match seen.get(&name) {
-            Some(existing) => {
-                let winner_path = existing
-                    .source_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "<builtin>".to_string());
-                diagnostics.push(ResourceDiagnostic {
-                    kind: DiagnosticKind::Collision,
-                    message: format!("name \"{name}\" collision"),
-                    path: source_path.clone(),
-                    collision: Some(ResourceCollision {
-                        resource_type: ResourceType::Theme,
-                        name,
-                        winner_path,
-                        loser_path: source_path.unwrap_or_else(|| "<builtin>".to_string()),
-                        winner_source: None,
-                        loser_source: None,
-                    }),
-                });
-            }
-            None => {
-                seen.insert(name, theme);
-            }
-        }
-    }
-    ThemesResult {
-        themes: seen.into_values().collect(),
         diagnostics,
     }
 }

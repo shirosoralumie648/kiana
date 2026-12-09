@@ -140,9 +140,12 @@ fn extension(path: &str) -> Extension {
         },
         handlers: IndexMap::new(),
         tools: IndexMap::new(),
+        #[cfg(feature = "tui")]
         message_renderers: IndexMap::new(),
+        #[cfg(feature = "tui")]
         tool_renderers: None,
         markdown_transformer: None,
+        #[cfg(feature = "tui")]
         entry_renderers: None,
         commands: IndexMap::new(),
         flags: IndexMap::new(),
@@ -180,6 +183,7 @@ fn command(name: &str) -> RegisteredCommand {
             base_dir: None,
         },
         description: None,
+        #[cfg(feature = "tui")]
         get_argument_completions: None,
         handler: Arc::new(|_args: String, _ctx: Arc<dyn ExtensionCommandContextApi>| {
             Box::pin(async {}) as LocalBoxFuture<'static, ()>
@@ -220,6 +224,7 @@ fn tool(name: &str) -> ToolDefinition {
         prompt_guidelines: None,
         parameters: json!({ "type": "object", "properties": {} }),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: None,
         prepare_arguments: None,
         output_schema: None,
@@ -231,7 +236,9 @@ fn tool(name: &str) -> ToolDefinition {
         prepare_loadout: None,
         execution_mode: None,
         execute: Arc::new(StubToolExecute),
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }

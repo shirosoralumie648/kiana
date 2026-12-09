@@ -119,6 +119,35 @@ async fn build_session_trace(telemetry: &InMemoryTelemetryContext) -> Vec<Stored
 }
 
 #[tokio::test]
+async fn direct_export_applies_capture_policy_and_scrubs_error_messages() {
+    let (endpoint, mut requests) = spawn_collector(1).await;
+    let mut settings = kiana_telemetry::otel::TelemetrySettings::default();
+    settings.traces.endpoint = Some(endpoint);
+    settings.traces.protocol = Some("http/json".into());
+    let exporter = OtlpExporter::from_settings_with_env(&settings, |_| None).unwrap();
+    let span = StoredSpan {
+        id: "id".into(),
+        trace_id: "trace".into(),
+        name: "test".into(),
+        attributes: attributes(&[(
+            "gen_ai.input.messages",
+            AttributeValue::String("private content".into()),
+        )]),
+        status: kiana_telemetry::index::SpanStatus::Error {
+            error: Some(kiana_telemetry::index::StatusError {
+                name: "Error".into(),
+                message: "Bearer private-token".into(),
+            }),
+        },
+        ..Default::default()
+    };
+    exporter.export_spans(&[span]).await.unwrap();
+    let body = String::from_utf8(requests.recv().await.unwrap().body).unwrap();
+    assert!(body.contains("[REDACTED]"));
+    assert!(!body.contains("private"));
+}
+
+#[tokio::test]
 async fn a_complete_session_exports_one_root_and_chat_tool_children() {
     let (endpoint, mut requests) = spawn_collector(1).await;
     let telemetry = InMemoryTelemetryContext::new();
@@ -243,10 +272,8 @@ async fn logs_and_metrics_are_exported_to_their_own_paths() {
             .len(),
         1
     );
-    assert_eq!(
-        logs["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["body"]["stringValue"],
-        Value::String("compaction finished".into())
-    );
+    let log = &logs["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+    assert!(log.get("body").is_none());
 
     let second = requests.recv().await.expect("metrics request");
     assert_eq!(second.path, "/v1/metrics");

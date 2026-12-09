@@ -124,8 +124,7 @@ def shutdown():
     for iteration in range(3):
         for mode, code in (("eof", 0), ("shutdown", 0), ("term", 143), ("int", 130)):
             with Host(WORK / f"{mode}-{iteration}.jsonl") as host:
-                if mode != "shutdown":
-                    host.hello()
+                host.hello()
                 deadline = time.monotonic() + LIMIT
                 if mode == "eof":
                     host.child.stdin.close()

@@ -828,7 +828,9 @@ export default function(kiana) {
     assert!(result.errors.is_empty(), "{:?}", result.errors);
 
     set_theme_bridge(Some(Arc::new(
-        |ctx: &Ctx<'_>, _theme: &kiana_theme::theme::Theme| -> EngineResult<rquickjs::Value<'_>> {
+        |ctx: &Ctx<'_>,
+         _theme: &kiana_tui::theme::theme::Theme|
+         -> EngineResult<rquickjs::Value<'_>> {
             let object = Object::new(ctx.clone())?;
             object.set(
                 "fg",
@@ -867,7 +869,7 @@ export default function(kiana) {
             expanded: true,
             output_pad: 2,
         },
-        &kiana_theme::theme::get_theme_by_name("dark").expect("dark theme"),
+        &kiana_tui::theme::theme::get_theme_by_name("dark").expect("dark theme"),
     )
     .expect("renderer returns a component");
     assert!(!component.render(80).is_empty());
@@ -925,7 +927,9 @@ export default function(kiana) {
     assert!(result.errors.is_empty(), "{:?}", result.errors);
 
     set_theme_bridge(Some(Arc::new(
-        |ctx: &Ctx<'_>, _theme: &kiana_theme::theme::Theme| -> EngineResult<rquickjs::Value<'_>> {
+        |ctx: &Ctx<'_>,
+         _theme: &kiana_tui::theme::theme::Theme|
+         -> EngineResult<rquickjs::Value<'_>> {
             let object = Object::new(ctx.clone())?;
             object.set(
                 "fg",
@@ -971,7 +975,7 @@ export default function(kiana) {
     };
     let mut component = render_call(
         &serde_json::json!({}),
-        &kiana_theme::theme::get_theme_by_name("dark").expect("dark theme"),
+        &kiana_tui::theme::theme::get_theme_by_name("dark").expect("dark theme"),
         &context,
     );
     assert!(!component.render(80).is_empty());
@@ -1040,8 +1044,8 @@ export default function(kiana) {
     .await;
     assert!(result.errors.is_empty(), "{:?}", result.errors);
 
-    let dark = kiana_theme::theme::get_theme_by_name("dark").expect("dark theme");
-    let expected_themed = dark.fg(kiana_theme::ThemeColor::Accent, "x");
+    let dark = kiana_tui::theme::theme::get_theme_by_name("dark").expect("dark theme");
+    let expected_themed = dark.fg(kiana_tui::theme::ThemeColor::Accent, "x");
     let expected_bold = dark.bold("b");
 
     let renderer = result.extensions[0]
@@ -1111,7 +1115,10 @@ export default function(kiana) {
         .engine()
         .eval_script::<String>("globalThis.__generationToolTheme", "<tool-theme>")
         .expect("read tool renderer theme");
-    assert_eq!(tool_theme, dark.fg(kiana_theme::ThemeColor::Accent, "call"));
+    assert_eq!(
+        tool_theme,
+        dark.fg(kiana_tui::theme::ThemeColor::Accent, "call")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1725,8 +1732,10 @@ export default function(kiana) {
     harness
         .engine
         .eval_script::<()>(
-            "globalThis.__logs = []; \
-             globalThis.__kiana_host.log = (level, text) => { globalThis.__logs.push([level, text]); };",
+            r#"globalThis.__logs = [];
+               console.error = (message, error) => {
+                   globalThis.__logs.push(["error", message + " " + error.stack]);
+               };"#,
             "<logs>",
         )
         .expect("capture console");
@@ -1747,8 +1756,7 @@ export default function(kiana) {
             "logs={logs}"
         );
     }
-    // console.error 的第二个参数是错误对象（Node 的 util.inspect 形态：这里渲染为
-    // QuickJS 的 stack，指向扩展源码里抛出的位置）。
+    // console.error 的第二个参数保留 QuickJS 错误对象及扩展源码位置。
     let first = entries[0][1].as_str().unwrap_or_default();
     let second = entries[1][1].as_str().unwrap_or_default();
     assert!(first.contains("events.ts"), "logs={logs}");

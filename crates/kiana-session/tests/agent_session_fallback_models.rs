@@ -342,7 +342,7 @@ async fn strips_thinking_blocks_before_fallback() {
         f.faux.set_responses(steps);
         f.prompt().await;
         let calls = lock(&f.calls);
-        let sent = serde_json::to_string(&calls.last().unwrap().messages).unwrap();
+        let sent = kiana_json::stringify_native(&json!(calls.last().unwrap().messages));
         assert!(sent.contains("prior visible answer"));
         for block in [
             "prior private reasoning",
@@ -358,7 +358,7 @@ async fn strips_thinking_blocks_before_fallback() {
         assert!(stored.contains("connector private data"));
         assert!(lock(&f.events).iter().any(|event| matches!(
             event, AgentSessionEvent::HookNotification { message, .. }
-                if message == "dropped thinking blocks=5"
+                if message == "Removed 5 model-specific blocks for fallback."
         )));
     })
     .await;
@@ -402,7 +402,7 @@ async fn drops_partial_turn_state_on_fallback() {
             message, Message::ToolResult(result)
                 if result.tool_call_id == "partial-tool-call" && !result.is_error
         )));
-        let fallback = serde_json::to_string(&calls.last().unwrap().messages).unwrap();
+        let fallback = kiana_json::stringify_native(&json!(calls.last().unwrap().messages));
         assert!(!fallback.contains("partial-tool-call"));
         assert!(!fallback.contains("partial from primary"));
         let path = f.session.session_file().unwrap();

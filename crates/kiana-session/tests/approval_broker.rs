@@ -55,14 +55,17 @@ fn interactive_options() -> WorkOptions {
 }
 
 async fn wait_for_pending(harness: &Harness) -> ApprovalRecord {
-    for _ in 0..20_000 {
-        let pending = harness.session.pending_approvals(false).await;
-        if let Some(view) = pending.first() {
-            return view.record.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = harness.session.pending_approvals(false).await;
+            if let Some(view) = pending.first() {
+                return view.record.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    panic!("no pending approval appeared");
+    })
+    .await
+    .expect("no pending approval appeared")
 }
 
 #[tokio::test]
@@ -296,21 +299,11 @@ async fn pending_approval_is_visible_from_persisted_entries() {
             None,
             work_options,
         );
-        let pending = async {
-            let record = wait_for_pending(&harness).await;
-            record
+        let record = tokio::select! {
+            result = work => panic!("work finished before reaching pending approval: {result:?}"),
+            record = wait_for_pending(&harness) => record,
         };
-        let (first, record) = tokio::join!(
-            async {
-                tokio::time::timeout(Duration::from_millis(80), work)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            },
-            pending
-        );
 
-        assert!(first.is_none(), "the work must still be awaiting approval");
         let entries = harness.session.session_manager().get_entries();
         let folded = fold_approvals(&entries, record.created_at_ms);
         let view = folded

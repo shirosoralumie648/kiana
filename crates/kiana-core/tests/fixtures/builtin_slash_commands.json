@@ -80,7 +80,7 @@
  {
   "name": "release-notes",
   "description": "Show release notes",
-  "argumentHint": "[version|all] [--json]"
+  "argumentHint": "[latest|all|<version>|--since <ver>|<from>..<to>] [--json]"
  },
  {
   "name": "ide",
@@ -113,7 +113,7 @@
  },
  {
   "name": "changelog",
-  "description": "Show changelog entries"
+  "description": "Show full local CHANGELOG.md entries"
  },
  {
   "name": "hotkeys",
@@ -157,6 +157,10 @@
   "name": "memory",
   "description": "Show, edit, and rebuild persistent memory",
   "argumentHint": "[status|list|show|edit|rebuild|audit]"
+ },
+ {
+  "name": "dream",
+  "description": "Consolidate persistent memory"
  },
  {
   "name": "fast",

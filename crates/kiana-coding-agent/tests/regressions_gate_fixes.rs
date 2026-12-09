@@ -59,6 +59,7 @@ fn prepare_cli(
         .env("KIANA_PACKAGE_DIR", package_root())
         .env("KIANA_SKIP_VERSION_CHECK", "1")
         .env("KIANA_OFFLINE", "1")
+        .env("KIANA_SANDBOX", "none")
         .env("FORCE_COLOR", "0")
         .env("TERM", "dumb")
         .stdin(stdin)
@@ -145,7 +146,7 @@ fn write_settings(root: &Path, json: &str) {
 fn invalid_http_idle_timeout_setting_aborts_startup() {
     let root = create_workspace();
     write_settings(&root, r#"{"httpIdleTimeoutMs":"abc"}"#);
-    let result = run_cli(&["--help"], &root, None, "http-idle");
+    let result = run_cli(&["--help", "--no-session"], &root, None, "http-idle");
     assert_eq!(result.code, 1);
     assert!(result.stdout.is_empty(), "stdout must stay empty");
     assert_eq!(
@@ -168,7 +169,7 @@ fn trust_store_read_error_aborts_startup_instead_of_warning() {
     )
     .expect("extension");
 
-    let result = run_cli(&["--help"], &root, None, "trust-store");
+    let result = run_cli(&["--help", "--no-session"], &root, None, "trust-store");
     assert_eq!(result.code, 1);
     assert!(result.stdout.is_empty(), "stdout must stay empty");
     let stderr = result.stderr_text();
@@ -223,14 +224,15 @@ fn trust_store_write_error_aborts_startup() {
         return;
     }
 
-    let result = run_cli(&["--help"], &root, None, "trust-write");
+    let result = run_cli(&["--help", "--no-session"], &root, None, "trust-write");
     fs::set_permissions(&agent, original_permissions).expect("restore agent dir");
 
     assert_eq!(result.code, 1);
     assert!(result.stdout.is_empty(), "stdout must stay empty");
     let stderr = result.stderr_text();
     assert!(
-        stderr.starts_with("Error: EACCES: permission denied, mkdir '"),
+        stderr.starts_with("Error: EACCES: permission denied, open '")
+            || stderr.starts_with("Error: EACCES: permission denied, mkdir '"),
         "stderr was: {stderr}"
     );
     assert!(stderr.contains("trust.json.lock"), "stderr was: {stderr}");
@@ -557,7 +559,7 @@ fn rpc_session_file_path_is_lexically_normalized() {
 fn non_iterable_settings_values_abort_startup() {
     let root = create_workspace();
     write_settings(&root, r#"{"packages":42}"#);
-    let packages = run_cli(&["--help"], &root, None, "packages-42");
+    let packages = run_cli(&["--help", "--no-session"], &root, None, "packages-42");
     assert_eq!(packages.code, 1);
     assert!(packages.stdout.is_empty(), "stdout must stay empty");
     assert_eq!(
@@ -567,7 +569,7 @@ fn non_iterable_settings_values_abort_startup() {
 
     let root = create_workspace();
     write_settings(&root, r#"{"extensions":42}"#);
-    let extensions = run_cli(&["--help"], &root, None, "extensions-42");
+    let extensions = run_cli(&["--help", "--no-session"], &root, None, "extensions-42");
     assert_eq!(extensions.code, 1);
     assert!(extensions.stdout.is_empty(), "stdout must stay empty");
     assert_eq!(extensions.stderr_text(), "Error: entries is not iterable\n");
@@ -575,7 +577,7 @@ fn non_iterable_settings_values_abort_startup() {
     // 对象值：V8 的值描述只写 `object`。
     let root = create_workspace();
     write_settings(&root, r#"{"packages":{"a":1}}"#);
-    let packages_object = run_cli(&["--help"], &root, None, "packages-object");
+    let packages_object = run_cli(&["--help", "--no-session"], &root, None, "packages-object");
     assert_eq!(packages_object.code, 1);
     assert!(packages_object.stdout.is_empty());
     assert_eq!(
@@ -592,7 +594,12 @@ fn agents_only_project_reads_trust_store_and_aborts_on_corrupt_file() {
     fs::create_dir_all(&agents).expect("agents dir");
     fs::write(agents.join("probe.md"), "# probe\n").expect("agent file");
 
-    let result = run_cli(&["--help"], &root, None, "agents-only-trust-store");
+    let result = run_cli(
+        &["--help", "--no-session"],
+        &root,
+        None,
+        "agents-only-trust-store",
+    );
     let stderr = result.stderr_text();
     assert_eq!(result.code, 1, "stderr was: {stderr}");
     assert!(result.stdout.is_empty(), "stderr was: {stderr}");
@@ -641,7 +648,7 @@ fn zero_byte_trust_store_aborts_and_recovers_after_delete() {
     fs::create_dir_all(&agents).expect("agents dir");
     fs::write(agents.join("probe.md"), "# probe\n").expect("agent file");
 
-    let result = run_cli(&["--help"], &root, None, "zero-byte-trust");
+    let result = run_cli(&["--help", "--no-session"], &root, None, "zero-byte-trust");
     let stderr = result.stderr_text();
     assert_eq!(result.code, 1, "stderr was: {stderr}");
     assert!(result.stdout.is_empty(), "stderr was: {stderr}");
@@ -664,7 +671,12 @@ fn zero_byte_trust_store_aborts_and_recovers_after_delete() {
 
     fs::remove_file(&trust_path).expect("remove trust.json");
 
-    let result = run_cli(&["--help"], &root, None, "zero-byte-trust-recovered");
+    let result = run_cli(
+        &["--help", "--no-session"],
+        &root,
+        None,
+        "zero-byte-trust-recovered",
+    );
     let stdout = result.stdout_text();
     let stderr = result.stderr_text();
     assert_eq!(result.code, 0, "stderr was: {stderr}");

@@ -60,11 +60,12 @@ impl Drop for OfflineEnvGuard {
     }
 }
 
+#[cfg(feature = "tui")]
 fn dark_theme_with_name(name: &str) -> String {
     let mut theme: serde_json::Value =
-        serde_json::from_str(kiana_theme::DARK_JSON).expect("parse dark theme");
+        serde_json::from_str(kiana_tui::theme::DARK_JSON).expect("parse dark theme");
     theme["name"] = serde_json::Value::String(name.to_string());
-    serde_json::to_string(&theme).expect("serialize theme")
+    kiana_json::stringify(&theme)
 }
 
 const USER_TRUST_EXTENSION: &str = r#"
@@ -89,6 +90,7 @@ async fn should_initialize_with_empty_results_before_reload() {
     assert!(loader.get_extensions().extensions.is_empty());
     assert!(loader.get_skills().skills.is_empty());
     assert!(loader.get_prompts().prompts.is_empty());
+    #[cfg(feature = "tui")]
     assert!(loader.get_themes().themes.is_empty());
 }
 
@@ -461,11 +463,13 @@ async fn should_prefer_project_resources_over_user_on_name_collisions() {
         ".kiana/skills/collision-skill/SKILL.md",
         "---\nname: collision-skill\ndescription: project\n---\nProject skill",
     );
+    #[cfg(feature = "tui")]
     let user_theme_path = write_file(
         &dirs.agent_dir,
         "themes/collision.json",
         &dark_theme_with_name("collision-theme"),
     );
+    #[cfg(feature = "tui")]
     let project_theme_path = write_file(
         &dirs.cwd,
         ".kiana/themes/collision.json",
@@ -493,13 +497,16 @@ async fn should_prefer_project_resources_over_user_on_name_collisions() {
     assert_eq!(skill.file_path, s(&project_skill_path));
     let _ = user_skill_path;
 
+    #[cfg(feature = "tui")]
     let theme = loader
         .get_themes()
         .themes
         .into_iter()
         .find(|theme| theme.name() == Some("collision-theme"))
         .expect("collision theme");
+    #[cfg(feature = "tui")]
     assert_eq!(theme.source_path().map(s), Some(s(&project_theme_path)));
+    #[cfg(feature = "tui")]
     let _ = user_theme_path;
 }
 
@@ -684,6 +691,7 @@ async fn should_honor_overrides_for_auto_discovered_resources() {
             .iter()
             .any(|prompt| prompt.name == "skip")
     );
+    #[cfg(feature = "tui")]
     assert!(!loader.get_themes().themes.iter().any(|theme| {
         theme
             .source_path()
@@ -832,6 +840,7 @@ async fn should_skip_project_resources_that_require_trust_when_project_is_not_tr
         "---\nname: project-skill\ndescription: Project skill\n---\nProject skill content",
     );
     write_file(&dirs.cwd, ".kiana/prompts/project.md", "Project prompt");
+    #[cfg(feature = "tui")]
     write_file(
         &dirs.cwd,
         ".kiana/themes/project.json",
@@ -883,6 +892,7 @@ async fn should_skip_project_resources_that_require_trust_when_project_is_not_tr
             .iter()
             .any(|prompt| prompt.name == "project")
     );
+    #[cfg(feature = "tui")]
     assert!(
         !loader
             .get_themes()
@@ -1268,6 +1278,7 @@ async fn should_keep_package_metadata_for_skills_prompts_and_themes() {
         "prompts/package-prompt.md",
         "---\ndescription: Package prompt\n---\nPackage prompt content",
     );
+    #[cfg(feature = "tui")]
     write_file(
         &package_root,
         "themes/package-theme.json",
@@ -1277,6 +1288,7 @@ async fn should_keep_package_metadata_for_skills_prompts_and_themes() {
     let extension_resource_dir = dirs.temp_path("extension-resources");
     let extension_skill_dir = extension_resource_dir.join("extension-skill");
     let extension_prompts_dir = extension_resource_dir.join("prompts");
+    #[cfg(feature = "tui")]
     let extension_themes_dir = extension_resource_dir.join("themes");
     write_file(
         &extension_skill_dir,
@@ -1288,6 +1300,7 @@ async fn should_keep_package_metadata_for_skills_prompts_and_themes() {
         "extension-prompt.md",
         "---\ndescription: Extension prompt\n---\nExtension prompt content",
     );
+    #[cfg(feature = "tui")]
     write_file(
         &extension_themes_dir,
         "extension.json",
@@ -1320,10 +1333,13 @@ async fn should_keep_package_metadata_for_skills_prompts_and_themes() {
                 path: s(&extension_prompts_dir),
                 metadata: extension_metadata.clone(),
             }],
+            #[cfg(feature = "tui")]
             theme_paths: vec![kiana_resources::loader::ResourceExtensionPath {
                 path: s(&extension_themes_dir),
                 metadata: extension_metadata.clone(),
             }],
+            #[cfg(not(feature = "tui"))]
+            theme_paths: Vec::new(),
         })
         .expect("extend resources");
 
@@ -1355,18 +1371,21 @@ async fn should_keep_package_metadata_for_skills_prompts_and_themes() {
         kiana_core::source_info::SourceOrigin::Package
     );
 
-    let theme = loader
-        .get_themes()
-        .themes
-        .into_iter()
-        .find(|theme| theme.name() == Some("package-theme"))
-        .expect("package theme");
-    let source_info = theme.source_info().expect("theme source info");
-    assert_eq!(source_info.source, "npm:metadata-pkg");
-    assert_eq!(
-        source_info.origin,
-        kiana_core::source_info::SourceOrigin::Package
-    );
+    #[cfg(feature = "tui")]
+    {
+        let theme = loader
+            .get_themes()
+            .themes
+            .into_iter()
+            .find(|theme| theme.name() == Some("package-theme"))
+            .expect("package theme");
+        let source_info = theme.source_info().expect("theme source info");
+        assert_eq!(source_info.source, "npm:metadata-pkg");
+        assert_eq!(
+            source_info.origin,
+            kiana_core::source_info::SourceOrigin::Package
+        );
+    }
 
     let skill = loader
         .get_skills()
@@ -1382,16 +1401,19 @@ async fn should_keep_package_metadata_for_skills_prompts_and_themes() {
         .find(|prompt| prompt.name == "extension-prompt")
         .expect("extension prompt");
     assert_eq!(prompt.source_info.source, "extension:discovery");
-    let theme = loader
-        .get_themes()
-        .themes
-        .into_iter()
-        .find(|theme| theme.name() == Some("extension-theme"))
-        .expect("extension theme");
-    assert_eq!(
-        theme.source_info().expect("theme source info").source,
-        "extension:discovery"
-    );
+    #[cfg(feature = "tui")]
+    {
+        let theme = loader
+            .get_themes()
+            .themes
+            .into_iter()
+            .find(|theme| theme.name() == Some("extension-theme"))
+            .expect("extension theme");
+        assert_eq!(
+            theme.source_info().expect("theme source info").source,
+            "extension:discovery"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2183,9 +2205,12 @@ fn bare_extension(path: &str) -> kiana_ext_api::types::Extension {
         ),
         handlers: Default::default(),
         tools: Default::default(),
+        #[cfg(feature = "tui")]
         message_renderers: Default::default(),
+        #[cfg(feature = "tui")]
         tool_renderers: None,
         markdown_transformer: None,
+        #[cfg(feature = "tui")]
         entry_renderers: None,
         commands: Default::default(),
         flags: Default::default(),
@@ -2225,6 +2250,7 @@ async fn extend_resources_overrides_may_call_getters_without_deadlocking() {
                 .expect("loader installed before extend_resources");
             // 旧实现持写锁调用 override，这里会死锁。
             let _ = loader.get_skills();
+            #[cfg(feature = "tui")]
             let _ = loader.get_themes();
             reentered_for_override.set(true);
             base

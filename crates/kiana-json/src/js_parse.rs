@@ -1,22 +1,20 @@
 //! `JSON.parse` 等价入口，以及「带修复」解析的分层。
 //!
-//! 三层（与 `packages/ai/src/utils/json-parse.ts` 及 `partial-json` 的对应关系）：
+//! 解析入口：
 //! 1. [`parse`]：严格的 `JSON.parse`。数字按 JS 语义解析（超出 f64 精确范围时舍入），
 //!    解析期间用 `preserve_order` 保持文本顺序、返回前再重排为 JS 键序；错误消息逐字
 //!    对齐 V8 的 `SyntaxError`。
-//! 2. [`repair`]：TS 的 `repairJson`——转义字符串内的非法转义与控制字符；`parse_with_repair`
-//!    在严格解析失败后重试。
-//! 3. [`parse_streaming`]：TS 的 `parseStreamingJson`——严格解析 → 修复 → `partial-json`
-//!    三级回退，对不完整输入返回「当前可用的部分」。
-//!
-//! 这一层是 `kiana-json` 里唯一允许返回「宽松结果」的地方；其余模块必须用严格 [`parse`]。
+//! 2. [`parse_native`]：沿用严格 JSON 语法，按原始顺序保留键和完整的 64 位整数。
+//! 3. [`parse_with_repair`]：严格解析失败后，修复字符串内的非法转义与控制字符再重试；
+//!    [`parse_with_terminal_repair`] 还支持闭合容器内的尾逗号。
+//! 4. [`parse_streaming`]：严格解析 → 修复 → 部分解析，对不完整输入返回当前快照。
 //!
 //! # 键序
 //!
 //! [`parse`] 的结果是**普通 JS 对象**：其枚举序（`Object.keys`/`for...in`/`Map` 迭代）是
 //! 「整数索引键升序 + 其余插入序」。因此 `parse` 在返回前就地重排每一层对象
 //! （`crate::js_object` 的就地重排，显式栈）。重复键按 JS 语义「值取最后一个、
-//! 位置取第一个」；`"__proto__"` 是普通自有键（与 `partial-json` 相反，见 `partial` 模块）。
+//! 位置取第一个」；`"__proto__"` 是普通自有键。
 //!
 //! # 两处与 V8 的被迫偏差（`ARCHITECTURE.md` §8 第 31、32 条）
 //!
@@ -33,9 +31,9 @@
 //!    （见 `crate::js_string` 模块文档的说明）。要真正保持这些语义需要自定义数字类型，
 //!    但 §4.9 的签名已冻结（`Value`），故记为被迫偏差。
 //!
-//! 递归深度不受 `serde_json` 的 `recursion_limit`（128）限制：解析器是显式栈实现的，且
-//! 解析结果的重排/序列化/深比较也都用显式栈。唯一残留的深度限制来自 `serde_json::Value`
-//! 自身的递归 `Drop`（外部类型，实测 8 MB 栈上约 100k–1M 层），见 [`crate::js_object`]。
+//! 解析器采用显式栈实现，并施加 `MAX_DEPTH = 512` 的最大容器嵌套深度上限（超出时报错
+//! `"JSON nesting limit exceeded"`），既避免触碰 `serde_json` 默认 128 层限制，又防止恶意
+//! 深层 JSON 在 `serde_json::Value` 析构时导致栈溢出；解析结果的重排/序列化/深比较同样使用显式栈。
 //!
 //! # 执行流程
 //!
@@ -65,74 +63,45 @@
 //! - 本模块的错误消息是**对外契约**（测试按 TS 记录的文本逐字比对），改任何模板前先看
 //!   `tests/api_golden.rs` 与 `tests/fixtures/` 下的期望值。
 //! - [`parse`] 的返回值已按 JS 键序重排，调用方不要再做一次 `sort_js_keys`。
-//! - [`repair`] 只修字符串字面量内部，绝不补括号/引号/逗号；补结构是 `partial` 的职责。
-//! - 从 `i64`/`u64` 字段手工构造的 `Value` 不会自动归一化，跨边界前要先过
-//!   [`normalize_numbers`]（或直接用 [`crate::js_object::stringify`]）。
+//! - [`repair_cow`] 借用无需修复的原文，修复后的文本也需经解析入口验证。
 
 use serde_json::Value;
 
 use crate::js_num::{parse_decimal_literal, trim_js_whitespace};
 
+mod diagnostic;
 pub mod partial;
+mod prefix;
+mod repair;
 
-/// 解析失败。
-///
-/// `message` 是当前稳定契约：严格面与 V8 的 `SyntaxError.message` 一致（`JSON.parse`
-/// 面），宽松面沿用 `repairJson`/`partial-json` 的错误文本。改动需同步测试。
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error("{message}")]
-pub struct ParseError {
-    /// 完整错误文本；带位置的错误已包含 `at position N (line L column C)` 后缀（与 `position`
-    /// 字段对应），无位置错误（如 `Unexpected end of JSON input`）只有模板文本。
-    /// 测试按 TS 记录的文本整串比对，因此模板与标点都不能随意改。
-    pub message: String,
-    /// 1-based 行/列；`serde_json` 提供，其他实现可缺省。
-    pub position: Option<(usize, usize)>,
-}
-
-impl ParseError {
-    /// 构造一条没有位置信息的错误。
-    ///
-    /// V8 有若干错误模板不带位置（如 `Unexpected end of JSON input`、特殊整串的
-    /// `"<input>" is not valid JSON`），这些路径用本构造函数。
-    pub fn new(message: impl Into<String>) -> Self {
-        ParseError {
-            message: message.into(),
-            position: None,
-        }
-    }
-
-    /// `"<prefix> in JSON at position N (line L column C)"`（V8 的 15 类位置模板）。
-    fn at_position(prefix: &str, source: &str, pos: usize) -> Self {
-        let (line, column) = file_location(source, pos);
-        ParseError {
-            message: format!("{prefix} in JSON at position {pos} (line {line} column {column})"),
-            position: Some((line, column)),
-        }
-    }
-
-    /// `"<prefix> at position N (line L column C)"`——
-    /// `Unexpected non-whitespace character after JSON` 的模板里没有 `in JSON`。
-    fn at_position_plain(prefix: &str, source: &str, pos: usize) -> Self {
-        let (line, column) = file_location(source, pos);
-        ParseError {
-            message: format!("{prefix} at position {pos} (line {line} column {column})"),
-            position: Some((line, column)),
-        }
-    }
-}
+use diagnostic::file_location;
+pub use diagnostic::{
+    JsonDiagnostic, JsonDiagnosticKind, ParseError, parse_config_json_diagnostic, parse_diagnostic,
+};
+pub use prefix::{JsonPrefixState, classify_json_prefix};
+pub use repair::{
+    parse_config_json, parse_llm_json, parse_native_with_repair, parse_with_repair,
+    parse_with_terminal_repair, repair, repair_cow, strip_utf8_bom, try_repair,
+};
 
 /// `JSON.parse(text)`。
 ///
 /// 与 `serde_json::from_str` 的差异（全部对齐 V8）：
 /// - 接受孤立代理项转义（替换为 U+FFFD，见模块文档）；
 /// - 接受数值溢出（`1e400` → `null`，见模块文档）；
-/// - 无递归深度限制；
+/// - 显式栈解析，最大嵌套深度上限 `MAX_DEPTH = 512`（超限报错 `"JSON nesting limit exceeded"`）；
 /// - 十进制字面量→f64 与 V8 逐 bit 一致；
 /// - 错误消息是 V8 的 16 类模板之一，位置是 0-based UTF-16 偏移 + 1-based 行列。
 pub fn parse(text: &str) -> Result<Value, ParseError> {
-    let mut parser = Parser::new(text);
-    parser.parse_document()
+    Parser::new(text, NumberMode::JavaScript).parse_document()
+}
+
+/// 严格解析 JSON，并保留可表示为 `i64` 或 `u64` 的整数词法单元。
+///
+/// 对象键保持文本顺序。小数、指数、负零和超出 64 位整数范围的数按 `f64` 解析，
+/// 溢出为非有限浮点值时返回错误。嵌套深度上限与 [`parse`] 相同。
+pub fn parse_native(text: &str) -> Result<Value, ParseError> {
+    Parser::new(text, NumberMode::Native).parse_document()
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +116,12 @@ const MAX_CONTEXT_CHARS: usize = 10;
 /// V8 `kMinOriginalSourceLengthForContext = kMaxContextCharacters * 2 + 1`。
 const MIN_SOURCE_LEN_FOR_CONTEXT: usize = MAX_CONTEXT_CHARS * 2 + 1;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberMode {
+    JavaScript,
+    Native,
+}
+
 /// 输入按 UTF-16 code unit 处理（与 V8 的 `JsonParser<uint16_t>` 一致）。
 ///
 /// JS 的 `String` 是 UTF-16 序列，V8 的 JSON.parse 位置、excerpt、行列全部按 code unit 计。
@@ -159,18 +134,22 @@ struct Parser<'a> {
     units: Vec<u16>,
     /// 当前游标（code unit 下标）。
     pos: usize,
+    mode: NumberMode,
 }
+
+const MAX_DEPTH: usize = 512;
 
 impl<'a> Parser<'a> {
     /// 建立解析器：一次性把整个输入展开成 UTF-16，时间和内存都是 O(n)。
     ///
     /// 之所以不边解析边按 `char` 迭代：同一份输入要多次按下标回看（excerpt、
     /// 数字子串、error 位置），先展开成随机访问的 `Vec<u16>` 最直接。
-    fn new(source: &'a str) -> Self {
+    fn new(source: &'a str, mode: NumberMode) -> Self {
         Parser {
             source,
             units: source.encode_utf16().collect(),
             pos: 0,
+            mode,
         }
     }
 
@@ -221,7 +200,11 @@ impl<'a> Parser<'a> {
     ///
     /// 行列循环 O(pos)，但前置的整串 UTF-16 展开是 O(n)，整体 O(n)（n 为输入长度）。
     fn err_at(&self, prefix: &str, pos: usize) -> ParseError {
-        ParseError::at_position(prefix, self.source, pos)
+        ParseError::at_position(format_args!("{prefix} in JSON"), self.source, pos)
+    }
+
+    fn located_error(&self, message: impl Into<String>, pos: usize) -> ParseError {
+        ParseError::located(message, self.source, pos)
     }
 
     /// `ReportUnexpectedCharacter` / `ReportUnexpectedToken` 的等价物。
@@ -232,7 +215,7 @@ impl<'a> Parser<'a> {
     /// - 其余 → `Unexpected token '<X>', <excerpt> is not valid JSON`。
     fn unexpected_token(&self, pos: usize) -> ParseError {
         let Some(ch) = self.char_at(pos) else {
-            return ParseError::new("Unexpected end of JSON input");
+            return self.located_error("Unexpected end of JSON input", pos);
         };
         // V8 的一张字符表 `one_char_json_tokens`：`-`/数字是 NUMBER，`"` 是 STRING，
         // 二者走专属模板（`LookUpErrorMessageForJsonToken` 的前两个 case）。
@@ -245,7 +228,7 @@ impl<'a> Parser<'a> {
         let token = render_code_unit(ch);
         let excerpt = match self.excerpt(pos) {
             Some(e) => e,
-            None => return ParseError::new("Unexpected end of JSON input"),
+            None => return self.located_error("Unexpected end of JSON input", pos),
         };
         // V8 的四种模板：整串、前缀省略、两侧省略、后缀省略。
         let message = if self.len() < MIN_SOURCE_LEN_FOR_CONTEXT {
@@ -257,7 +240,7 @@ impl<'a> Parser<'a> {
         } else {
             format!("Unexpected token '{token}', ...\"{excerpt}\" is not valid JSON")
         };
-        ParseError::new(message)
+        self.located_error(message, pos)
     }
 
     /// V8 `GetErrorMessageWithEllipses` 的 `arg2`（不含省略号）。
@@ -293,15 +276,12 @@ impl<'a> Parser<'a> {
         // 以 `[` 开头，否则会先进入 parse_array 并报成 `Unexpected token 'o'`。
         // 比较对象是未 trim 的 `self.source`，带首尾空白的输入不会命中这条特判。
         if SPECIAL_STRINGS.contains(&self.source) {
-            return Err(ParseError::new(format!(
-                "\"{}\" is not valid JSON",
-                self.source
-            )));
+            return Err(self.located_error(format!("\"{}\" is not valid JSON", self.source), 0));
         }
-        let value = self.parse_value()?;
+        let mut value = self.parse_value()?;
         self.skip_whitespace();
         if !self.at_end() {
-            return Err(ParseError::at_position_plain(
+            return Err(ParseError::at_position(
                 "Unexpected non-whitespace character after JSON",
                 self.source,
                 self.pos,
@@ -310,14 +290,15 @@ impl<'a> Parser<'a> {
         // `JSON.parse` 的结果在 JS 里是普通对象；`Object.keys`/`for...in`/`Map` 迭代按
         // 「整数索引键升序 + 其余插入序」枚举。`preserve_order` 的 `Map` 只保文本顺序，
         // 因此这里就地重排（显式栈，任意深度），让解析结果的枚举序直接等于 JS 的。
-        let mut value = value;
-        crate::js_object::reorder_in_place(&mut value);
+        if self.mode == NumberMode::JavaScript {
+            crate::js_object::reorder_in_place(&mut value);
+        }
         Ok(value)
     }
 
     // -- 值 ----------------------------------------------------------------
 
-    /// 解析一个值。用显式栈，避免 V8 之外的人为深度上限。
+    /// 解析一个值。显式栈限制嵌套深度，使返回的 Value 可以安全析构。
     fn parse_value(&mut self) -> Result<Value, ParseError> {
         // 容器栈：每个 frame 记录正在构建的容器与「等待键」状态。
         enum Frame {
@@ -330,14 +311,15 @@ impl<'a> Parser<'a> {
         // - 内层把刚产出的值挂到栈顶容器，然后看下一个字符决定去向：`,` 回到外层产下一个值；
         //   闭合符则弹出容器、把该容器当成「新值」继续向上挂；栈空表示整篇文档完成。
         // 不变量：`Frame::Object` 的 slot 为 `Some` 当且仅当「已读到键、正在等它的值」。
-        // 递归因此变成堆上的 `Vec`，解析深度只受内存限制（`serde_json::Value` 自身的
-        // 递归 `Drop` 是另一处限制，见模块文档）。
         let mut stack: Vec<Frame> = Vec::new();
         loop {
             // --- 产出一个值 ---
             self.skip_whitespace();
+            if stack.len() >= MAX_DEPTH && matches!(self.current(), Some(91 | 123)) {
+                return Err(self.located_error("JSON nesting limit exceeded", self.pos));
+            }
             let mut value = match self.current() {
-                None => return Err(ParseError::new("Unexpected end of JSON input")),
+                None => return Err(self.unexpected_token(self.pos)),
                 Some(c) if c == b'"' as u16 => Value::String(self.parse_string()?),
                 Some(c) if c == b'{' as u16 => {
                     self.advance();
@@ -483,7 +465,7 @@ impl<'a> Parser<'a> {
         self.advance();
         for &expected in &literal[1..] {
             match self.current() {
-                None => return Err(ParseError::new("Unexpected end of JSON input")),
+                None => return Err(self.unexpected_token(self.pos)),
                 Some(c) if c == expected as u16 => self.advance(),
                 Some(_) => return Err(self.unexpected_token(self.pos)),
             }
@@ -493,7 +475,7 @@ impl<'a> Parser<'a> {
 
     // -- 数字 --------------------------------------------------------------
 
-    /// V8 `ParseJsonNumberAsDoubleOrSmi` 的语法部分（我们只保留 double 语义）。
+    /// 按 V8 的 JSON 数字语法扫描，之后根据解析模式选择数字表示。
     ///
     /// 语法与报错点：
     /// - `-` 后必须跟数字，否则 `No number after minus sign`（位置在 `-` 之后）；
@@ -510,7 +492,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         // 整数部分。
-        let mut int_start = self.pos;
+        let int_start = self.pos;
         if self.current() == Some(b'0' as u16) {
             self.advance();
             // 前导零后紧跟数字 → Unexpected number（在第二个数字处）。
@@ -520,17 +502,15 @@ impl<'a> Parser<'a> {
                 return Err(self.err_at("Unexpected number", self.pos));
             }
         } else {
-            let digits_start = self.pos;
             while self.current().is_some_and(is_decimal_digit) {
                 self.advance();
             }
-            if self.pos == digits_start {
+            if self.pos == int_start {
                 // 空整数部分：只有 `-` 后无数字会走到这里。
                 return Err(self.err_at("No number after minus sign", self.pos));
             }
-            int_start = digits_start;
         }
-        let int_digits = self.slice_ascii(int_start, self.pos);
+        let int_end = self.pos;
 
         // 小数部分。
         let mut frac_digits = String::new();
@@ -546,66 +526,56 @@ impl<'a> Parser<'a> {
             frac_digits = self.slice_ascii(frac_start, self.pos);
         }
 
-        // 指数部分。
-        let mut exp10: i64 = 0;
-        if self
-            .current()
-            .is_some_and(|c| c == b'e' as u16 || c == b'E' as u16)
+        let exp10 = self.parse_number_exponent()?;
+        if self.mode == NumberMode::Native
+            && frac_digits.is_empty()
+            && exp10.is_none()
+            && let Some(number) = native_integer(&self.units[int_start..int_end], negative)
         {
-            self.advance();
-            let mut exp_negative = false;
-            if let Some(c) = self.current() {
-                if c == b'+' as u16 {
-                    self.advance();
-                } else if c == b'-' as u16 {
-                    exp_negative = true;
-                    self.advance();
-                }
-            }
-            let exp_start = self.pos;
-            while self.current().is_some_and(is_decimal_digit) {
-                self.advance();
-            }
-            if self.pos == exp_start {
-                return Err(self.err_at("Exponent part is missing a number", self.pos));
-            }
-            let text = self.slice_ascii(exp_start, self.pos);
-            // 指数可能极长（`0.4e006699…`）；饱和到 i64 边界即可，值会溢出/下溢成 ∞/0。
-            // `parse` 失败只可能是位数超出 i64；该量级已远超 f64 的十进制指数范围（约 ±324），
-            // 所以后续标准库解析必然给出 ∞ 或 0，饱和的具体数值不再影响结果。
-            exp10 = text.parse::<i64>().unwrap_or(i64::MAX / 4);
-            if exp_negative {
-                exp10 = -exp10;
-            }
+            return Ok(Value::Number(number));
         }
 
-        // `start` 记录了字面量起点，但后续没有读取点（错误都定位到具体子阶段）；
-        // `let _ = start;` 是显式丢弃，避免未使用变量警告。
-        let _ = start;
-        let magnitude = parse_decimal_literal(negative, &int_digits, &frac_digits, exp10);
-        // 非有限值（V8 得到 ±Infinity）存为 Null：JSON.stringify(Infinity) === "null"。
-        if !magnitude.is_finite() {
-            return Ok(Value::Null);
-        }
-        // 整数在内存里保留整数表示（`ARCHITECTURE.md` §4.3 第 4 条）：`as_u64()`/`as_i64()`
-        // 必须可用，`serde_json::to_string` 也才会写 `1` 而不是 `1.0`。JS 只有 f64 一个数字
-        // 类型，字面量怎么拼写无关紧要：`1`、`1.0`、`1e2`、`0.1e1` 在 V8 里都是
-        // `Number.isInteger` 为真的整数 1/100，TS 的强类型消费方（TypeBox `Integer`、
-        // Rust 侧 `i64`/`u64` 反序列化）也照收。因此判据是**解析出的 f64 值**是否整数，
-        // 而不是字面量里有没有小数点/指数。
-        //
-        // `-0` 不能走整数路径（`-0i64 == 0` 会丢符号）；JS 的 `-0` 在 `Object.is` 下可观察，
-        // 且 `format_js_number(-0.0)` 与 `format_js_number(0.0)` 都是 `"0"`，所以仅
-        // `Object.is(JSON.parse("-0"), -0)` 这类用例依赖它——按 f64 保留。
-        if !(negative && magnitude == 0.0)
-            && let Some(n) = integer_number(magnitude)
+        let int_digits = self.slice_ascii(int_start, int_end);
+        let number = parse_decimal_literal(negative, &int_digits, &frac_digits, exp10.unwrap_or(0));
+        // JS 按浮点值选择整数表示，包括 1.0、1e2 等。负零必须保留符号。
+        if self.mode == NumberMode::JavaScript
+            && !(negative && number == 0.0)
+            && let Some(n) = integer_number(number)
         {
             return Ok(Value::Number(n));
         }
-        match serde_json::Number::from_f64(magnitude) {
+        match serde_json::Number::from_f64(number) {
             Some(n) => Ok(Value::Number(n)),
-            None => Ok(Value::Null),
+            None if self.mode == NumberMode::JavaScript => Ok(Value::Null),
+            None => Err(self.err_at("Number is outside the finite range", start)),
         }
+    }
+
+    fn parse_number_exponent(&mut self) -> Result<Option<i64>, ParseError> {
+        if !self
+            .current()
+            .is_some_and(|c| c == b'e' as u16 || c == b'E' as u16)
+        {
+            return Ok(None);
+        }
+        self.advance();
+        let negative = self.current() == Some(b'-' as u16);
+        if negative || self.current() == Some(b'+' as u16) {
+            self.advance();
+        }
+        let start = self.pos;
+        while self.current().is_some_and(is_decimal_digit) {
+            self.advance();
+        }
+        if self.pos == start {
+            return Err(self.err_at("Exponent part is missing a number", self.pos));
+        }
+        // 指数超出 i64 时，有限的替代值已经足以让后续浮点运算溢出或下溢。
+        let magnitude = self
+            .slice_ascii(start, self.pos)
+            .parse()
+            .unwrap_or(i64::MAX / 4);
+        Ok(Some(if negative { -magnitude } else { magnitude }))
     }
 
     /// 取 `[start, end)` 的 ASCII 子串（数字字面量只含 ASCII）。
@@ -645,7 +615,7 @@ impl<'a> Parser<'a> {
                 let Some(esc) = self.current() else {
                     // V8: `\` 后是 EOS -> NextCharacter() 返回 kEndOfString，
                     // ReportUnexpectedCharacter(EOS) -> "Unexpected end of JSON input"。
-                    return Err(ParseError::new("Unexpected end of JSON input"));
+                    return Err(self.unexpected_token(self.pos));
                 };
                 if esc > 0xff {
                     // V8：转义字符超出 Latin1 → ReportUnexpectedCharacter(c)。
@@ -692,6 +662,19 @@ impl<'a> Parser<'a> {
         // 此时 `out` 是 JS 字符串的 code unit 序列。Rust 的 `String` 只能装合法 UTF-8，
         // 所以孤立的代理项在这里统一替换成 U+FFFD（模块文档记录的被迫偏差第 1 条）。
         Ok(decode_units_lossy(&out))
+    }
+}
+
+fn native_integer(digits: &[u16], negative: bool) -> Option<serde_json::Number> {
+    let magnitude = digits.iter().try_fold(0u64, |value, &digit| {
+        value
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - u16::from(b'0')))
+    })?;
+    match (negative, magnitude) {
+        (false, _) => Some(magnitude.into()),
+        (true, 0) => None,
+        (true, _) => i64::try_from(-i128::from(magnitude)).ok().map(Into::into),
     }
 }
 
@@ -873,164 +856,6 @@ fn decode_units_lossy(units: &[u16]) -> String {
     out
 }
 
-/// V8 `JsonParser::CalculateFileLocation`：位置是 0-based UTF-16 偏移，返回 1-based (line, column)。
-///
-/// JSON 只认 `\r` 与 `\n` 为换行；`\r\n` 只算一次；U+2028/U+2029 不算换行。
-/// `pos` 超过输入长度时先截到末尾。先把整串展开为 UTF-16（O(n)），再扫描到 `pos`；
-/// 只在构造错误时调用，成功路径没有这份开销。
-fn file_location(source: &str, pos: usize) -> (usize, usize) {
-    let units: Vec<u16> = source.encode_utf16().collect();
-    let pos = pos.min(units.len());
-    let mut line = 1usize;
-    let mut last_break = 0usize;
-    let mut i = 0usize;
-    while i < pos {
-        let c = units[i];
-        if c == b'\r' as u16 && i + 1 < pos && units[i + 1] == b'\n' as u16 {
-            i += 1;
-        }
-        if c == b'\r' as u16 || c == b'\n' as u16 {
-            line += 1;
-            last_break = i + 1;
-        }
-        i += 1;
-    }
-    (line, 1 + pos - last_break)
-}
-
-// ---------------------------------------------------------------------------
-// repairJson / parseJsonWithRepair / parseStreamingJson
-// ---------------------------------------------------------------------------
-
-/// TS 的 `repairJson`：修复 JSON 字符串字面量里的非法转义与原始控制字符。
-///
-/// 按 UTF-16 code unit 扫描（TS 的 `json[index]` 是 code unit），字符串外的内容一律原样复制，
-/// **绝不**补括号/引号/逗号（那是 `partial-json` 的职责）。
-///
-/// 规则（`spec/ai-core.md` §2.2.25）：
-/// - 串内 `"` → 原样并退出；
-/// - 串内 `\`：
-///   - 末尾（无后继）→ 输出 `\\`（两个字符）；
-///   - 后继 `u` 且随后 4 位都是 hex → 整段 `\uXXXX` 原样复制并跳过 5 位；
-///   - 后继在 `VALID_JSON_ESCAPES`（`" \ / b f n r t`）→ 原样复制两者并跳过 1 位；
-///   - 否则输出 `\\` 且**不消费**后继字符；
-/// - 串内控制字符（0x00-0x1F）→ `\b \f \n \r \t` 短形式，其余 `\u00xx` 小写四位；
-/// - 其余原样。
-///
-/// 与 TS 唯一的差别：TS 的字符串是 UTF-16，`json[index]` 对代理对是两个 code unit；这里同样
-/// 按 code unit 扫描，因此代理对原样保留（不会被拆开或替换）。
-///
-/// 当前实现没有失败分支，总是返回 `Some`；调用方仍按 `Option` 处理，把 `None` 当作
-/// 「没有可用的修复文本」。
-pub fn repair(text: &str) -> Option<String> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut repaired: Vec<u16> = Vec::with_capacity(units.len());
-    // 单遍状态机：`in_string` 表示当前是否位于字符串字面量内部。串外的字符（包括
-    // 多余的括号/逗号）一律原样复制；只有串内的转义与控制字符会被改写。
-    let mut in_string = false;
-    let mut index = 0usize;
-    while index < units.len() {
-        let ch = units[index];
-        if !in_string {
-            repaired.push(ch);
-            if ch == b'"' as u16 {
-                in_string = true;
-            }
-            index += 1;
-            continue;
-        }
-        if ch == b'"' as u16 {
-            repaired.push(ch);
-            in_string = false;
-            index += 1;
-            continue;
-        }
-        if ch == b'\\' as u16 {
-            let Some(next) = units.get(index + 1).copied() else {
-                // 末尾反斜杠 → 双写。
-                repaired.push(b'\\' as u16);
-                repaired.push(b'\\' as u16);
-                index += 1;
-                continue;
-            };
-            if next == b'u' as u16 {
-                let digits = units.get(index + 2..index + 6);
-                if let Some(digits) = digits
-                    && digits.iter().all(|&d| hex_value(d).is_some())
-                {
-                    repaired.push(b'\\' as u16);
-                    repaired.push(b'u' as u16);
-                    repaired.extend_from_slice(digits);
-                    index += 5;
-                    index += 1;
-                    continue;
-                }
-            }
-            if is_valid_json_escape(next) {
-                repaired.push(b'\\' as u16);
-                repaired.push(next);
-                index += 1;
-                index += 1;
-                continue;
-            }
-            repaired.push(b'\\' as u16);
-            repaired.push(b'\\' as u16);
-            index += 1;
-            continue;
-        }
-        if ch <= 0x1f {
-            match ch {
-                0x08 => push_ascii(&mut repaired, "\\b"),
-                0x0c => push_ascii(&mut repaired, "\\f"),
-                0x0a => push_ascii(&mut repaired, "\\n"),
-                0x0d => push_ascii(&mut repaired, "\\r"),
-                0x09 => push_ascii(&mut repaired, "\\t"),
-                _ => push_ascii(&mut repaired, &format!("\\u{ch:04x}")),
-            }
-            index += 1;
-            continue;
-        }
-        repaired.push(ch);
-        index += 1;
-    }
-    Some(String::from_utf16_lossy(&repaired))
-}
-
-fn push_ascii(out: &mut Vec<u16>, text: &str) {
-    out.extend(text.encode_utf16());
-}
-
-/// [`repair`] 认作合法的单字符转义集合：RFC 8259 的 `" \ / b f n r t` 八个。
-fn is_valid_json_escape(unit: u16) -> bool {
-    matches!(
-        unit,
-        c if c == b'"' as u16
-            || c == b'\\' as u16
-            || c == b'/' as u16
-            || c == b'b' as u16
-            || c == b'f' as u16
-            || c == b'n' as u16
-            || c == b'r' as u16
-            || c == b't' as u16
-    )
-}
-
-/// TS 的 `parseJsonWithRepair`：先严格解析；失败则修复后重试。
-///
-/// 关键语义（TS 源码）：修复文本与原文**不同**时，重新解析；若那次仍失败，抛的是**修复后**
-/// 那次的错误；修复文本与原文相同时，抛最初的错误。
-///
-/// 当前 [`repair`] 恒返回 `Some`，所以 `None` 分支实际不会命中，属于防御性写法。
-pub fn parse_with_repair(text: &str) -> Result<Value, ParseError> {
-    match parse(text) {
-        Ok(v) => Ok(v),
-        Err(first) => match repair(text) {
-            Some(repaired) if repaired != text => parse(&repaired),
-            _ => Err(first),
-        },
-    }
-}
-
 /// `(result ?? {})`：仅当结果是 `null` 字面量时替换为空对象。
 ///
 /// `NaN`/`Infinity` 在 JS 里不是 nullish，即使 Rust 侧把它们存成 `Value::Null` 也保持原样。
@@ -1044,40 +869,34 @@ fn apply_nullish(value: Value, kind: partial::PartialKind) -> Value {
     }
 }
 
-/// TS 的 `parseStreamingJson`：把（可能未完成的）流式 JSON 解析成当前快照。
+/// 把可能未完成的流式 JSON 解析成当前快照。
 ///
-/// 三级回退（与 `parseStreamingJson` 逐句对应）：
-/// 1. 空串或 trim 后为空 → `{}`；
-/// 2. `parseJsonWithRepair`（结果原样返回：可能是 `null`/`true`/`123`/字符串）；
-/// 3. 失败 → `partialParse(原文)`（`result ?? {}`）；
-/// 4. 失败 → `partialParse(repairJson(原文))`（`result ?? {}`）；
-/// 5. 再失败 → `{}`。
-///
-/// 返回的 `bool` 是 TS 不可观察的补充：`true` 表示结果来自第 2 步（严格/修复解析成功），
-/// `false` 表示来自 partial-json 回退或**空输入**（空输入的 `{}` 是函数自己造的，不是解析出来的）。
-/// 调用方（`kiana-ai`）只用 `value`。
+/// 完整输入优先走 [`parse_with_repair`]，成功时返回 `(value, true)`。
+/// 部分解析在读取各个字符串时处理非法转义和裸控制字符，返回 `(value, false)`。
+/// 空输入、回退失败或回退得到 `null` 字面量时，返回 `({}, false)`。
 pub fn parse_streaming(text: &str) -> (Value, bool) {
-    // 顺序就是优先级，不能调换：严格解析成功时必须原样返回；只有它失败才允许修复，
-    // 修复后仍失败才退到 partial-json（先原文、再修复文本）。空输入按 JS 的空白集合
-    // 判断（U+00A0/U+FEFF 也算空白），Rust 的 `str::trim` 用的不是同一集合。
+    parse_streaming_with_mode(text, NumberMode::JavaScript)
+}
+
+/// 像 [`parse_streaming`] 一样返回当前快照，并在完整文档和部分结果中保留原生 64 位整数。
+pub fn parse_streaming_native(text: &str) -> (Value, bool) {
+    parse_streaming_with_mode(text, NumberMode::Native)
+}
+
+fn parse_streaming_with_mode(text: &str, mode: NumberMode) -> (Value, bool) {
     if trim_js_whitespace(text).is_empty() {
         return (Value::Object(serde_json::Map::new()), false);
     }
-    if let Ok(value) = parse_with_repair(text) {
+    let complete = match mode {
+        NumberMode::JavaScript => parse_with_repair(text),
+        NumberMode::Native => parse_native_with_repair(text),
+    };
+    if let Ok(value) = complete {
         return (value, true);
     }
-    // TS 的 `(result ?? {})`：`??` 只在结果是 null/undefined 时替换为空对象。partial-json
-    // 对 `"nul"` 这类前缀返回 null，但 `"NaN"`/`"Inf"` 返回的是 **number**（Rust 侧落为
-    // `Value::Null`），因此用带标注的版本区分两者。
-    if let Ok((value, kind)) = partial::parse_partial_tagged(text) {
+    if let Ok((value, kind)) = partial::parse_streaming_tagged(text, mode) {
         return (apply_nullish(value, kind), false);
     }
-    let repaired = repair(text).unwrap_or_else(|| text.to_string());
-    if let Ok((value, kind)) = partial::parse_partial_tagged(&repaired) {
-        return (apply_nullish(value, kind), false);
-    }
-    // 前面所有解析尝试都失败：与 TS 的 catch 分支一致返回空对象；
-    // `false` 表示结果不是解析出来的。
     (Value::Object(serde_json::Map::new()), false)
 }
 
@@ -1192,12 +1011,9 @@ mod tests {
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
                 const DEPTH: usize = 100_000;
-                let text = format!(
-                    "{}18446744073709551615{}",
-                    "[".repeat(DEPTH),
-                    "]".repeat(DEPTH)
-                );
-                let value = normalize_numbers(crate::parse(&text).expect("deep parse"));
+                let value =
+                    (0..DEPTH).fold(Value::from(u64::MAX), |child, _| Value::Array(vec![child]));
+                let value = normalize_numbers(value);
                 // 穿透到底取叶子：序列化本身也是显式栈。
                 assert_eq!(
                     crate::js_object::stringify(&value),

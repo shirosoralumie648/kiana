@@ -11,21 +11,41 @@ impl AgentSession {
     /// 追加一条 `kiana.work.focus` custom entry；不进入 LLM 上下文，也不修改历史
     /// 消息。写入失败走 `record_persistence_error`，在 run 结束点暴露。
     pub fn set_active_work(&self, work_id: Option<crate::subagent::WorkId>) {
-        self.core.invalidate_work_scope();
         let data = crate::work_context::focus_marker_data(work_id);
-        match self.core.with_session_mut(|manager| {
-            manager.append_custom_entry(crate::work_context::ACTIVE_WORK_CUSTOM_TYPE, Some(data))
-        }) {
-            Ok(entry_id) => {
-                if let Some(entry) = self
-                    .core
-                    .with_session(|manager| manager.get_entry(&entry_id).cloned())
-                {
-                    self.core.emit(AgentSessionEvent::EntryAppended { entry });
-                }
-            }
-            Err(error) => self.core.record_persistence_error(error),
+        if let Err(error) = self.append_work_control(
+            &self.session_id(),
+            crate::work_context::ACTIVE_WORK_CUSTOM_TYPE,
+            data,
+        ) {
+            self.core.record_persistence_error(error);
         }
+    }
+
+    pub(crate) fn append_work_control(
+        &self,
+        session_id: &str,
+        entry_type: &str,
+        data: JsonValue,
+    ) -> Result<(), String> {
+        let entry = self.core.with_session_mut(|manager| {
+            if manager.get_session_id() != session_id {
+                return Err("The session changed while updating Work state.".to_string());
+            }
+            let id = manager
+                .append_custom_entry(entry_type, Some(data))
+                .map_err(|error| error.to_string())?;
+            Ok(manager.get_entry(&id).cloned())
+        })?;
+        self.core.invalidate_work_scope();
+        if let Some(entry) = entry {
+            self.core.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(())
+    }
+
+    /// Effective main-session prompt mode for the current branch.
+    pub fn prompt_mode(&self) -> kiana_resources::system_prompt::PromptMode {
+        self.core.prompt_mode()
     }
 
     /// 当前分支上最后一次显式选择的 Work。
@@ -112,6 +132,22 @@ impl AgentSession {
             .map_err(|error| error.to_string())
     }
 
+    /// Approve an eligible Work request and remember the exact read until its deadline.
+    pub async fn approve_work_standing(
+        &self,
+        approval_id: &str,
+    ) -> Result<crate::approval_broker::ApprovalView, String> {
+        self.core
+            .decide_approval(
+                approval_id,
+                crate::approval_broker::ApprovalDecisionKind::ApprovedAlways,
+                "user",
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// 拒绝一条审批：同一 Run 失败，工具不执行。
     pub async fn deny_work(
         &self,
@@ -159,6 +195,34 @@ impl AgentSession {
                     name: name.clone(),
                 })),
             );
+        }
+    }
+}
+
+impl Core {
+    pub(super) fn work_focus_state(&self) -> (Option<crate::subagent::WorkId>, bool) {
+        self.with_session(|manager| {
+            crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager))
+        })
+    }
+
+    pub(super) fn forced_system_prompt(
+        &self,
+        options: &NormalizedBuildSystemPromptOptions,
+    ) -> Option<String> {
+        let force = options.force_system_prompt.as_ref()?;
+        (self.prompt_mode() == kiana_resources::system_prompt::PromptMode::AgentPrecision)
+            .then(|| force.clone())
+    }
+
+    pub(super) fn prompt_mode(&self) -> kiana_resources::system_prompt::PromptMode {
+        use kiana_resources::system_prompt::PromptMode;
+
+        let (work_id, legacy) = self.work_focus_state();
+        if work_id.is_some() && !legacy {
+            PromptMode::WorkMasterPm
+        } else {
+            PromptMode::AgentPrecision
         }
     }
 }

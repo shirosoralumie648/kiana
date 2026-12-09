@@ -7,6 +7,14 @@ license.workspace = true
 publish = false
 description = "对应 ca-resources：包管理、资源加载、skills、prompt templates、system prompt、bug report、footer、crash log。"
 
+[features]
+default = ["tui"]
+tui = [
+    "dep:kiana-tui",
+    "kiana-ext-api/tui",
+    "kiana-extensions/tui",
+]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,11 +34,10 @@ kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
 kiana-session-core = { workspace = true }
 kiana-config = { workspace = true }
-kiana-permissions = { workspace = true }
-kiana-theme = { workspace = true }
-kiana-ext-api = { workspace = true }
-kiana-extensions = { workspace = true }
-kiana-tui = { workspace = true }
+kiana-policy = { workspace = true }
+kiana-ext-api = { workspace = true, default-features = false }
+kiana-extensions = { workspace = true, default-features = false }
+kiana-tui = { workspace = true, optional = true }
 url = { workspace = true }
 reqwest = { workspace = true }
 notify = { workspace = true }

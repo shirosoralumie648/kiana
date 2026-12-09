@@ -110,7 +110,7 @@ fn screenshot_tool(data: String) -> AgentTool {
 }
 
 fn png_dimensions(data: &str) -> (u32, u32) {
-    let bytes = kiana_tui::terminal_image::base64_decode(data);
+    let bytes = kiana_core::base64_decode(data);
     assert!(bytes.len() >= 24, "not a PNG");
     assert_eq!(&bytes[1..4], b"PNG");
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);

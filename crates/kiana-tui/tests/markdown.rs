@@ -9,12 +9,15 @@
 //! 主题用与 `test-themes.ts` 相同的 `chalk`（level 3）闭包；[`chalk_apply`] 逐行复刻
 //! chalk 的 `applyStyle`（close → close+open、换行包裹、openAll/closeAll）。
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use kiana_tui::components::markdown::StyleFn;
 use kiana_tui::markdown::{Lexer, Token};
 use kiana_tui::terminal_image::{TerminalCapabilities, reset_capabilities_cache, set_capabilities};
-use kiana_tui::text::{is_js_whitespace, trim_end_js, trim_js};
+use kiana_tui::text::{is_js_whitespace, trim_end_js, trim_js, visible_width};
 use kiana_tui::{Component, DefaultTextStyle, Markdown, MarkdownOptions, MarkdownTheme};
 
 // ---------------------------------------------------------------------------
@@ -158,6 +161,59 @@ fn default_markdown_theme() -> MarkdownTheme {
         highlight_code: None,
         code_block_indent: None,
     }
+}
+
+#[test]
+fn alternate_screen_selection_rejoins_quoted_code_and_excludes_gutters() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use kiana_tui::alt_screen::{
+        CopySelectionDispatch, CopySelectionResult, TuiAltScreen, TuiAltScreenOptions,
+    };
+    use kiana_tui::text::strip_terminal_sequences;
+    use kiana_tui::tui::{Tui, TuiStopOptions};
+
+    let command = "curl -fsS https://example.com/中文/abcdefghijklmnopqrstuvwxyz  --verbose";
+    let source = format!("> ```sh\n> {command}\n> echo done  \n> ```");
+    let terminal = common::TestTerminal::with_size(25, 12);
+    let output = terminal.output_handle();
+    let copied = Rc::new(RefCell::new(String::new()));
+    let sink = Rc::clone(&copied);
+    let mut tui = TuiAltScreen::new(
+        Box::new(terminal),
+        None,
+        None,
+        TuiAltScreenOptions {
+            copy_selection: Some(Rc::new(move |text, _| {
+                *sink.borrow_mut() = text.to_owned();
+                CopySelectionDispatch::Ready(CopySelectionResult::Ok)
+            })),
+            ..Default::default()
+        },
+    );
+    tui.add_child(Box::new(md(&source, 1, 0)));
+    tui.start();
+    tui.render_now(false);
+    let first_fence = tui
+        .get_screen_lines()
+        .iter()
+        .position(|line| strip_terminal_sequences(line).contains("```sh"))
+        .unwrap()
+        + 1;
+    let last_fence = tui
+        .get_screen_lines()
+        .iter()
+        .rposition(|line| strip_terminal_sequences(line).contains("```"))
+        .unwrap()
+        + 1;
+    tui.handle_terminal_input(&format!("\x1b[<0;1;{first_fence}M"));
+    tui.handle_terminal_input(&format!("\x1b[<32;24;{last_fence}M"));
+    tui.handle_terminal_input(&format!("\x1b[<0;24;{last_fence}m"));
+    tui.render_now(false);
+    assert_eq!(*copied.borrow(), format!("{command}\necho done"));
+    assert!(!output.borrow().contains("KIANA-SELECT"));
+    tui.stop(TuiStopOptions::default());
+    assert!(!output.borrow().contains("KIANA-SELECT"));
 }
 
 fn md(source: &str, padding_x: usize, padding_y: usize) -> Markdown {
@@ -791,13 +847,32 @@ fn render_table_with_alignment() {
         0,
         0,
     );
-    let lines = markdown.render(80);
-    let plain_lines = plain(&lines);
+    let lines = plain_trimmed(&markdown.render(80));
 
-    assert!(any_contains(&plain_lines, "Left"));
-    assert!(any_contains(&plain_lines, "Center"));
-    assert!(any_contains(&plain_lines, "Right"));
-    assert!(any_contains(&plain_lines, "Long text"));
+    assert_eq!(lines[1], "│ Left      │ Center │ Right │");
+    assert_eq!(lines[3], "│ A         │   B    │     C │");
+    assert_eq!(lines[5], "│ Long text │ Middle │   End │");
+}
+
+#[test]
+fn align_table_headers_and_wrapped_cjk_cells_by_display_width() {
+    let source = "| 宽 | 中 |\n| ---: | :---: |\n| **中文** abc | 测试 xyz |";
+    let mut markdown = md(source, 0, 0);
+    let lines = markdown.render(17);
+
+    assert_eq!(
+        plain_trimmed(&lines),
+        expect(&[
+            "┌───────┬───────┐",
+            "│    宽 │  中   │",
+            "├───────┼───────┤",
+            "│  中文 │ 测试  │",
+            "│   abc │  xyz  │",
+            "└───────┴───────┘",
+        ])
+    );
+    assert!(lines[3].contains("\x1b[1m中文"));
+    assert!(lines.iter().all(|line| visible_width(line) == 17));
 }
 
 #[test]
@@ -2702,4 +2777,24 @@ fn loose_task_item_keeps_checkbox_token_in_paragraph() {
 fn markdown_component_does_not_handle_input() {
     let markdown = Markdown::new("# hi", 0, 0, default_markdown_theme());
     assert!(!markdown.handles_input());
+}
+
+#[test]
+fn wide_tables_use_labeled_records_across_narrow_terminal_widths() {
+    let mut markdown = md(
+        "| 名称 | 状态 | 时间 | 备注 | 结果 |\n| --- | --- | --- | --- | --- |\n| 甲 | 完成 | 今天 | 长文本 | 成功 |\n| 乙 | 进行中 | 明天 | 短文本 | 等待 |",
+        0,
+        0,
+    );
+    for width in 18..=60 {
+        let lines = markdown.render(width);
+        let plain = plain_trimmed(&lines);
+        assert!(lines.iter().all(|line| visible_width(line) <= width));
+        assert!(plain.iter().any(|line| line.contains("完")));
+        if width < 26 {
+            assert!(plain.iter().any(|line| line == "状态: 完成"));
+            assert!(plain.iter().any(|line| line == "结果: 等待"));
+            assert!(plain.iter().all(|line| !line.starts_with('|')));
+        }
+    }
 }

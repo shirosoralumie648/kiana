@@ -68,144 +68,33 @@ use crate::plan::{DOCUMENTATION_VARIANTS, DocumentationVariant, EvalTask};
 pub const KIANA_SESSION_SNAPSHOT_ARTIFACT: &str = "kianaSessionJsonl";
 
 // ---------------------------------------------------------------------------
-// JS 数字格式化（kiana-json/js_num.rs 的本地移植）
+// JS 数字格式化
 // ---------------------------------------------------------------------------
 
-/// ECMAScript 数字 → JSON 文本。
-///
-/// 移植自 `crates/kiana-json/src/js_num.rs`（`kiana-json` 不在 `kiana-evals` 的依赖白名单里）。
-/// `serde_json` 自带的 f64 writer 与 JS 不同：`150.0`、`1e21`、`-0.0`、`NaN` 都会写错。
 pub(crate) mod js_number {
-    /// 把 `f64` 写成与 JS `JSON.stringify` / `String(number)` 一致的文本（不含引号）。
-    ///
-    /// `NaN` 与 `±Infinity` 在 JSON 里写作 `null`——这就是 TS 里 `JSON.stringify(NaN)` 的结果。
-    pub fn format_js_number(value: f64) -> String {
-        if value.is_nan() || value.is_infinite() {
-            return "null".to_string();
-        }
-        if value == 0.0 {
-            // -0 与 +0 都是 "0"。
-            return "0".to_string();
-        }
-
-        // ryu 给出最短往返表示；再按 ECMA-262 Number::toString 的规则重排。
-        let mut buffer = ryu::Buffer::new();
-        let ryu_text = buffer.format_finite(value);
-        let (digits, n) = decompose(ryu_text);
-
-        let negative = value.is_sign_negative();
-        let k = digits.len() as i32;
-        // ECMA-262 Number::toString 的四个区间（k = 有效数字位数，n = 小数点位置）：
-        // 1) 纯整数且无需补零；2) 小数点在有效数字中间；3) `0.000…` 形式；4) 科学计数法。
-        let body = if k <= n && n <= 21 {
-            let mut text = digits;
-            for _ in 0..(n - k) {
-                text.push('0');
-            }
-            text
-        } else if 0 < n && n <= 21 {
-            let split = n as usize;
-            let mut text = String::with_capacity(digits.len() + 1);
-            text.push_str(&digits[..split]);
-            text.push('.');
-            text.push_str(&digits[split..]);
-            text
-        } else if -6 < n && n <= 0 {
-            let mut text = String::with_capacity(digits.len() + 2 + (-n) as usize);
-            text.push_str("0.");
-            for _ in 0..(-n) {
-                text.push('0');
-            }
-            text.push_str(&digits);
-            text
+    /// 按 `JSON.stringify` 写出数字，非有限值写作 `null`。
+    pub fn format_json_number(value: f64) -> String {
+        if value.is_finite() {
+            kiana_json::js_num::format_js_number(value)
         } else {
-            let mut text = String::with_capacity(digits.len() + 6);
-            text.push_str(&digits[..1]);
-            if digits.len() > 1 {
-                text.push('.');
-                text.push_str(&digits[1..]);
-            }
-            text.push('e');
-            let exponent = n - 1;
-            if exponent > 0 {
-                text.push('+');
-            }
-            text.push_str(&exponent.to_string());
-            text
-        };
-
-        if negative {
-            let mut text = String::with_capacity(body.len() + 1);
-            text.push('-');
-            text.push_str(&body);
-            text
-        } else {
-            body
+            "null".to_string()
         }
     }
 
-    /// ECMAScript `String(number)`（`Number::toString`，即模板字符串里的 `${number}`）。
-    ///
-    /// 与 [`format_js_number`] 只在非有限值上不同：`String(Infinity)` 是 `"Infinity"`，而
-    /// `JSON.stringify(Infinity)` 是 `"null"`。有限值（包括 `-0`）两者一致。
+    /// 按 ECMAScript `String(number)` 写出数字。
     pub fn format_js_string(value: f64) -> String {
-        if value.is_nan() {
-            "NaN".to_string()
-        } else if value == f64::INFINITY {
-            "Infinity".to_string()
-        } else if value == f64::NEG_INFINITY {
-            "-Infinity".to_string()
+        if value.is_finite() {
+            kiana_json::js_num::format_js_number(value)
         } else {
-            format_js_number(value)
+            // 当前共享的 JSON formatter 将非有限值折叠为 null。
+            kiana_json::js_num::to_radix_string(value, 10)
         }
-    }
-
-    /// 把 ryu 的文本拆成 (有效数字串, 小数点位置 n)。
-    ///
-    /// 例：`"1.5e-7"` → `("15", -6)`。去掉前导/尾随零后，`n` 直接对应 ECMA-262 里
-    /// `Number::toString` 的 n（小数点相对于有效数字串起点的位置）。
-    fn decompose(text: &str) -> (String, i32) {
-        let text = text.strip_prefix('-').unwrap_or(text);
-
-        let (mantissa, exponent) = match text.find(['e', 'E']) {
-            Some(index) => {
-                let (mantissa, exponent) = text.split_at(index);
-                (mantissa, exponent[1..].parse::<i32>().unwrap_or(0))
-            }
-            None => (text, 0),
-        };
-
-        let (integer, fraction) = match mantissa.find('.') {
-            Some(index) => (&mantissa[..index], &mantissa[index + 1..]),
-            None => (mantissa, ""),
-        };
-
-        let mut digits = String::with_capacity(integer.len() + fraction.len());
-        digits.push_str(integer);
-        digits.push_str(fraction);
-
-        let mut n = integer.len() as i32 + exponent;
-
-        let leading = digits.chars().take_while(|c| *c == '0').count() as i32;
-        if leading > 0 {
-            digits.drain(..leading as usize);
-            n -= leading;
-        }
-        let trailing = digits.chars().rev().take_while(|c| *c == '0').count();
-        if trailing > 0 && trailing < digits.len() {
-            digits.truncate(digits.len() - trailing);
-        }
-        if digits.is_empty() {
-            digits.push('0');
-            n = 1;
-        }
-        (digits, n)
     }
 }
 
 /// JS 数字（`number`）的 JSON 序列化包装。
 ///
-/// `Serialize` 通过 [`serde_json::value::RawValue`] 写出 `js_number::format_js_number` 的文本，
+/// `Serialize` 通过 [`serde_json::value::RawValue`] 写出 `js_number::format_json_number` 的文本，
 /// 输出与 `JSON.stringify` 的数字格式一致（当前稳定契约）；`Deserialize` 按 `f64` 读取（不做有限性/范围校验）。
 ///
 /// 注意：RawValue 的写出依赖 serde_json 的特殊令牌，若把 `JsNumber` 嵌进 serde 的 `Content`
@@ -221,7 +110,7 @@ impl Serialize for JsNumber {
     where
         S: Serializer,
     {
-        let text = js_number::format_js_number(self.0);
+        let text = js_number::format_json_number(self.0);
         let raw =
             serde_json::value::RawValue::from_string(text).map_err(serde::ser::Error::custom)?;
         raw.serialize(serializer)
@@ -253,7 +142,7 @@ impl Serialize for JsJsonValue<'_> {
                 let Some(value) = number.as_f64() else {
                     return number.serialize(serializer);
                 };
-                let text = js_number::format_js_number(value);
+                let text = js_number::format_json_number(value);
                 serde_json::value::RawValue::from_string(text)
                     .map_err(serde::ser::Error::custom)?
                     .serialize(serializer)
@@ -1337,7 +1226,7 @@ mod reader {
     pub(super) fn rewrite_v8_json(text: &str) -> Option<String> {
         let bytes = text.as_bytes();
         let sentinel_text =
-            serde_json::to_string(&nonfinite_sentinel()).expect("a sentinel object serializes");
+            crate::stringify(&nonfinite_sentinel()).expect("a sentinel object serializes");
         let mut output = String::with_capacity(text.len());
         let mut copied_until = 0usize;
         let mut index = 0usize;
@@ -1600,7 +1489,7 @@ mod reader {
             .unwrap_or(0.0);
         format!(
             "{run_id}:{file}:{}:{}",
-            js_number::format_js_number(line),
+            js_number::format_json_number(line),
             assertion.full_name
         )
     }
@@ -1984,7 +1873,7 @@ async fn persist_session(
 
     // `JSON.stringify([evalSet, caseId, variant, model, runNumber])`
     // 变体的 serde 表示与 `as_str` 相同（snake_case），因此这里的字节稳定。
-    let identity = serde_json::to_string(&(
+    let identity = crate::stringify(&(
         task.eval_set.as_str(),
         task.case_id.as_str(),
         task.variant,
@@ -2228,7 +2117,7 @@ pub enum ComparisonFlag {
     ControlSaturated,
     /// 实验组已经全部通过。
     TreatmentSaturated,
-    /// 同一 case/variant 的多次运行结果不一致。
+    /// 同一 case/model/variant 的多次运行结果不一致。
     Flaky,
 }
 
@@ -2801,9 +2690,8 @@ fn variant_totals(
 
 /// TS: `report.ts#comparisonFlags`
 ///
-/// 通过率标记只有两侧都有通过率时才计算；`Flaky` 单独判断：按 `(case_id, variant)` 聚合
-/// 所有 pair 的「是否满分」，同一键既有 `true` 又有 `false` 即标记。注意这个键不含
-/// `eval_set`/`model`，同名 case 会共享一组结果。
+/// 通过率标记只有两侧都有通过率时才计算；`Flaky` 在各评测集内按
+/// `(case_id, model, variant)` 聚合同一组重复运行的满分与未满分结果。
 fn comparison_flags(
     pairs: &[Pair],
     control_pass_rate: Option<f64>,
@@ -2825,16 +2713,14 @@ fn comparison_flags(
         }
     }
 
-    let mut outcomes: IndexMap<(String, DocumentationVariant), HashSet<bool>> = IndexMap::new();
+    let mut outcomes: IndexMap<(&str, &str, DocumentationVariant), HashSet<bool>> = IndexMap::new();
     for pair in pairs {
-        outcomes
-            .entry((pair.control.case_id.clone(), pair.control.variant))
-            .or_default()
-            .insert(Pair::score(&pair.control) >= 1.0);
-        outcomes
-            .entry((pair.treatment.case_id.clone(), pair.treatment.variant))
-            .or_default()
-            .insert(Pair::score(&pair.treatment) >= 1.0);
+        for run in [&pair.control, &pair.treatment] {
+            outcomes
+                .entry((&run.case_id, &run.model, run.variant))
+                .or_default()
+                .insert(Pair::score(run) >= 1.0);
+        }
     }
     if outcomes.values().any(|values| values.len() > 1) {
         flags.push(ComparisonFlag::Flaky);
@@ -3371,20 +3257,20 @@ mod tests {
     /// 移植自 `crates/kiana-json/src/js_num.rs` 的黄金表（Node 26 实测）。
     #[test]
     fn formats_numbers_like_json_stringify() {
-        assert_eq!(js_number::format_js_number(0.0), "0");
-        assert_eq!(js_number::format_js_number(-0.0), "0");
-        assert_eq!(js_number::format_js_number(150.0), "150");
-        assert_eq!(js_number::format_js_number(1.0), "1");
-        assert_eq!(js_number::format_js_number(-1.5), "-1.5");
-        assert_eq!(js_number::format_js_number(0.1), "0.1");
-        assert_eq!(js_number::format_js_number(1e-6), "0.000001");
-        assert_eq!(js_number::format_js_number(1e-7), "1e-7");
-        assert_eq!(js_number::format_js_number(1e21), "1e+21");
-        assert_eq!(js_number::format_js_number(1e20), "100000000000000000000");
-        assert_eq!(js_number::format_js_number(f64::NAN), "null");
-        assert_eq!(js_number::format_js_number(f64::INFINITY), "null");
-        assert_eq!(js_number::format_js_number(f64::NEG_INFINITY), "null");
-        assert_eq!(js_number::format_js_number(1234.5), "1234.5");
+        assert_eq!(js_number::format_json_number(0.0), "0");
+        assert_eq!(js_number::format_json_number(-0.0), "0");
+        assert_eq!(js_number::format_json_number(150.0), "150");
+        assert_eq!(js_number::format_json_number(1.0), "1");
+        assert_eq!(js_number::format_json_number(-1.5), "-1.5");
+        assert_eq!(js_number::format_json_number(0.1), "0.1");
+        assert_eq!(js_number::format_json_number(1e-6), "0.000001");
+        assert_eq!(js_number::format_json_number(1e-7), "1e-7");
+        assert_eq!(js_number::format_json_number(1e21), "1e+21");
+        assert_eq!(js_number::format_json_number(1e20), "100000000000000000000");
+        assert_eq!(js_number::format_json_number(f64::NAN), "null");
+        assert_eq!(js_number::format_json_number(f64::INFINITY), "null");
+        assert_eq!(js_number::format_json_number(f64::NEG_INFINITY), "null");
+        assert_eq!(js_number::format_json_number(1234.5), "1234.5");
     }
 
     /// `String(number)` 与 `JSON.stringify` 只在非有限值上不同（Node 26 实测）。
@@ -3597,7 +3483,7 @@ mod tests {
             d: JsNumber(0.5),
         };
         assert_eq!(
-            serde_json::to_string(&sample).unwrap(),
+            crate::stringify(&sample).unwrap(),
             r#"{"a":150,"b":1e+21,"c":0,"d":0.5}"#
         );
     }

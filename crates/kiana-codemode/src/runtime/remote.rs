@@ -3,13 +3,8 @@
 //!
 //! TS 源：`packages/codemode/src/runtime/remote.ts`（277 行）。
 //!
-//! 问题：在调用线程上的 VM 在脚本计算期间会阻塞那个线程。在一个服务 agent 会话的 Durable
-//! Object 里，CPU 密集的脚本会卡住该会话的每个其它请求（包括用户的 abort）达数秒。Cloudflare
-//! 实测（2026 年 10 月）：计算 10 秒的脚本在会话对象或 Dynamic Worker 里运行会使会话的其它
-//! 请求延迟 10 秒，而在单独部署的 Worker 的 Durable Object 里只延迟约 50 ms。
-//!
-//! 解法：调用方保留宿主角色（[`RemoteCodemodeSandbox`]：工具、调用记录、deadline、abort），
-//! 远端只跑 VM（[`serve_codemode_remote`]）。
+//! 单独部署 VM 可避免 CPU 密集型脚本阻塞会话请求。调用方保留工具、调用记录、deadline
+//! 与 abort（[`RemoteCodemodeSandbox`]），远端运行 VM（[`serve_codemode_remote`]）。
 //!
 //! 协议，一次执行一个 RPC 调用：
 //!
@@ -81,12 +76,6 @@
 //!   同步计算期间不会发出 exchange（`tests/portable.rs` 的
 //!   `defers_remote_exchanges_until_the_script_yields` 锁定）。
 //!
-//! # 阅读顺序
-//!
-//! [`serve_codemode_remote`] 及其 `ServeState` 的 `end`/`reply`/`on_message`（远端）→
-//! `remote_launcher`（客户端 exchange 与失败映射）→ `RemoteChannel` →
-//! [`RemoteCodemodeSandbox`]（薄包装）。
-//!
 //! # 注意事项
 //!
 //! - `remote` 工厂不是构造 sandbox 时调用的：每次 `execute()`/`start()` 走一次 launcher
@@ -101,6 +90,13 @@
 //! - 本文件的类型经 `index.rs` 与 `portable.rs` 再导出，是冻结公开面的一部分
 //!   （`tests/api_surface.rs` 锁定它们存在）；改名或改签名属于 API 变更。
 
+mod channel;
+mod lifecycle;
+
+pub use lifecycle::{CodemodeRemote, CodemodeRemoteLifecycle};
+
+use channel::RemoteChannel;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,7 +105,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::runtime::execution::{CodemodeSandboxBase, StartError, VmChannel, VmEvents, VmLauncher};
+use crate::runtime::execution::{
+    CodemodeSandboxBase, CodemodeToolCallLimits, StartError, VmChannel, VmEvents, VmLauncher,
+};
 use crate::runtime::inline::{DEFAULT_INTERRUPT_BUDGET, inline_launcher};
 use crate::runtime::protocol::{HostToWorkerMessage, VmStartData, WorkerToHostMessage};
 use crate::types::{
@@ -274,30 +272,6 @@ pub type CodemodeRemoteExchange = Arc<
     dyn Fn(Vec<CodemodeRemoteMessage>) -> BoxFuture<'static, CodemodeRemoteReply> + Send + Sync,
 >;
 
-/// 远端端，通常是 `CodemodeSandboxDurableObject` 的 Durable Object stub；任何带这个方法的东西
-/// 都行，例如测试里的进程内对象。
-///
-/// TS: `remote.ts#CodemodeRemote`。
-pub trait CodemodeRemote: Send + Sync {
-    /// 跑一次执行；`exchange` 把 VM 的消息交给宿主并带回回答。
-    ///
-    /// 实现约定里有两处会改变调用方看到的错误：
-    ///
-    /// - 返回 `Ok(())` 之前应已通过 `exchange` 交付终态（`done`/`crash`）或 `failure`；
-    ///   否则客户端报 `Remote sandbox returned before the script settled`（`kind:
-    ///   "sandbox"`）。
-    /// - `Err(message)` 即 TS 里 Promise 的拒绝值（取 `errorMessage` 文本），执行以
-    ///   `Remote sandbox failed: <message>` 结束；future 的 panic 走同一条路径。
-    ///
-    /// 客户端已经 `stop`（正常结算、deadline、abort 或 `close()`）之后，上述错误不再上报：
-    /// 本次执行已在本地结算。
-    fn execute(
-        &self,
-        request: CodemodeRemoteRequest,
-        exchange: CodemodeRemoteExchange,
-    ) -> BoxFuture<'static, Result<(), String>>;
-}
-
 /// [`RemoteCodemodeSandbox`] 的选项。
 ///
 /// TS: `remote.ts#RemoteCodemodeSandboxOptions`（`extends CodemodeSandboxBaseOptions`）。
@@ -416,6 +390,25 @@ pub async fn serve_codemode_remote(
     exchange: CodemodeRemoteExchange,
     options: CodemodeServeOptions,
 ) {
+    serve_remote(request, exchange, options, None).await;
+}
+
+/// Serve a remote adapter that can relay readiness and stream requested events.
+pub async fn serve_codemode_remote_with_lifecycle(
+    request: CodemodeRemoteRequest,
+    exchange: CodemodeRemoteExchange,
+    options: CodemodeServeOptions,
+    lifecycle: CodemodeRemoteLifecycle,
+) {
+    serve_remote(request, exchange, options, Some(lifecycle)).await;
+}
+
+async fn serve_remote(
+    request: CodemodeRemoteRequest,
+    exchange: CodemodeRemoteExchange,
+    options: CodemodeServeOptions,
+    lifecycle: Option<CodemodeRemoteLifecycle>,
+) {
     let CodemodeRemoteRequest {
         data,
         interrupt_budget,
@@ -435,6 +428,10 @@ pub async fn serve_codemode_remote(
         memory_limit_bytes,
         ..data
     };
+    let live = data.deterministic.is_none()
+        && lifecycle
+            .as_ref()
+            .is_some_and(CodemodeRemoteLifecycle::wants_live_events);
 
     let (resolved_tx, resolved_rx) = oneshot::channel::<()>();
     let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel::<DispatchItem>();
@@ -443,6 +440,7 @@ pub async fn serve_codemode_remote(
         dispatch: dispatch_tx,
         channel: Mutex::new(None),
         ended: AtomicBool::new(false),
+        live,
         buffered: Mutex::new(Vec::new()),
         buffered_chars: AtomicUsize::new(0),
         unsent: Mutex::new(Vec::new()),
@@ -502,21 +500,13 @@ pub async fn serve_codemode_remote(
 
     let events: Arc<dyn VmEvents> = Arc::new(ServeEvents {
         state: Arc::clone(&state),
+        lifecycle,
     });
     let launch = inline_launcher(options.wasm, budget);
     match CatchUnwind::new(launch(data, events)).await {
         Ok(Ok(channel)) => {
-            *state.channel.lock().expect("channel mutex") = Some(Arc::clone(&channel));
-            if state.ended.load(Ordering::SeqCst) {
-                // `end()` 已经跑过（或正在跑）：它可能看到的 channel 还是 `None`，所以这里补上
-                // 停止（TS：`void started.stop()`，两处都停是幂等的）。
+            if !state.install_channel(&channel) {
                 let _ = CatchUnwind::new(channel.stop()).await;
-            } else {
-                // 在 channel 到位之前产生的回答，按序补发。
-                let unsent = std::mem::take(&mut *state.unsent.lock().expect("unsent mutex"));
-                for message in unsent {
-                    channel.post(message);
-                }
             }
         }
         // 拒绝（launcher 的 `Err` 与 panic 都按 Promise 拒绝语义处理）：`end({type:"failure",
@@ -550,6 +540,7 @@ struct ServeState {
     channel: Mutex<Option<Arc<dyn VmChannel>>>,
     /// `end()` 是否已开始（幂等门闩）：置位后 `on_message` 与 `reply` 丢弃后续输入。
     ended: AtomicBool,
+    live: bool,
     /// 尚未经 exchange 发出的输出与 `started`（分批规则见 `on_message`）。
     buffered: Mutex<Vec<CodemodeRemoteMessage>>,
     /// 缓冲里输出项的字符串长度之和（Text 的 `text` 或 Image 的 `data`，UTF-16 码元；
@@ -562,6 +553,18 @@ struct ServeState {
 }
 
 impl ServeState {
+    fn install_channel(&self, channel: &Arc<dyn VmChannel>) -> bool {
+        let mut installed = self.channel.lock().expect("channel mutex");
+        if self.ended.load(Ordering::SeqCst) {
+            return false;
+        }
+        for message in self.unsent.lock().expect("unsent mutex").drain(..) {
+            channel.post(message);
+        }
+        *installed = Some(Arc::clone(channel));
+        true
+    }
+
     /// `takeBuffer()`。
     fn take_buffer(&self) -> Vec<CodemodeRemoteMessage> {
         let batch = std::mem::take(&mut *self.buffered.lock().expect("buffered mutex"));
@@ -631,8 +634,8 @@ impl ServeState {
             CodemodeRemoteReply::Null => {}
             CodemodeRemoteReply::Stop => self.end(None),
             CodemodeRemoteReply::Result(message) => {
-                let channel = self.channel.lock().expect("channel mutex").clone();
-                match channel {
+                let channel = self.channel.lock().expect("channel mutex");
+                match channel.as_ref() {
                     Some(channel) => channel.post(message),
                     None => self.unsent.lock().expect("unsent mutex").push(message),
                 }
@@ -666,6 +669,13 @@ impl ServeState {
                     CodemodeOutputItem::Text { text, .. } => utf16_len(text),
                     CodemodeOutputItem::Image { data, .. } => utf16_len(data),
                 };
+                let is_console = matches!(
+                    &item,
+                    CodemodeOutputItem::Text {
+                        console: Some(true),
+                        ..
+                    }
+                );
                 let count = {
                     let mut buffered = self.buffered.lock().expect("buffered mutex");
                     buffered.push(CodemodeRemoteMessage::Worker(WorkerToHostMessage::Output {
@@ -677,7 +687,10 @@ impl ServeState {
                     .buffered_chars
                     .fetch_add(chars, Ordering::SeqCst)
                     .wrapping_add(chars);
-                if count >= FLUSH_ITEMS || buffered_chars >= FLUSH_CHARS {
+                if (self.live && is_console)
+                    || count >= FLUSH_ITEMS
+                    || buffered_chars >= FLUSH_CHARS
+                {
                     self.dispatch(self.take_buffer());
                 }
             }
@@ -705,9 +718,24 @@ impl ServeState {
 /// 把 serve 的 [`VmEvents`] 接到 [`ServeState`] 上。
 struct ServeEvents {
     state: Arc<ServeState>,
+    lifecycle: Option<CodemodeRemoteLifecycle>,
 }
 
 impl VmEvents for ServeEvents {
+    fn wants_live_events(&self) -> bool {
+        self.state.live
+    }
+
+    fn script_ready(&self) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.script_ready();
+        }
+    }
+
+    fn force_stop(&self) -> Option<Arc<AtomicBool>> {
+        self.lifecycle.as_ref()?.events.force_stop()
+    }
+
     fn message(&self, message: Value) {
         self.state.on_message(message);
     }
@@ -741,7 +769,6 @@ fn remote_launcher(
     Arc::new(move |data: VmStartData, events: Arc<dyn VmEvents>| {
         let remote = Arc::clone(&remote);
         Box::pin(async move {
-            // `stopped`：宿主侧的 channel 已经要求停止；`settled`：远端已交付终态或 failure。
             let stopped = Arc::new(AtomicBool::new(false));
             let settled = Arc::new(AtomicBool::new(false));
             let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<CodemodeRemoteReply>>>> =
@@ -817,99 +844,52 @@ fn remote_launcher(
                 data,
                 interrupt_budget,
             };
+            events.preparing_sandbox();
 
-            {
-                let events = Arc::clone(&events);
-                let stopped = Arc::clone(&stopped);
-                let settled = Arc::clone(&settled);
-                // `Promise.resolve().then(() => target.execute(request, exchange)).then(…)`
-                tokio::spawn(async move {
-                    let execute = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        target.execute(request, exchange)
-                    }));
-                    match execute {
-                        Ok(future) => match CatchUnwind::new(future).await {
-                            Ok(Ok(())) => {
-                                if !settled.load(Ordering::SeqCst)
-                                    && !stopped.load(Ordering::SeqCst)
-                                {
-                                    events.failure(CodemodeError::new(
-                                        CodemodeErrorKind::Sandbox,
-                                        "Remote sandbox returned before the script settled",
-                                    ));
-                                }
-                            }
-                            Ok(Err(message)) => {
-                                if !stopped.load(Ordering::SeqCst) {
-                                    events.failure(CodemodeError::new(
-                                        CodemodeErrorKind::Sandbox,
-                                        format!("Remote sandbox failed: {message}"),
-                                    ));
-                                }
-                            }
-                            Err(payload) => {
-                                if !stopped.load(Ordering::SeqCst) {
-                                    events.failure(CodemodeError::new(
-                                        CodemodeErrorKind::Sandbox,
-                                        format!(
-                                            "Remote sandbox failed: {}",
-                                            panic_message(payload)
-                                        ),
-                                    ));
-                                }
-                            }
-                        },
-                        // 同步 panic 等同 TS 的同步 throw → Promise 拒绝。
-                        Err(payload) => {
-                            if !stopped.load(Ordering::SeqCst) {
-                                events.failure(CodemodeError::new(
-                                    CodemodeErrorKind::Sandbox,
-                                    format!("Remote sandbox failed: {}", panic_message(payload)),
-                                ));
-                            }
-                        }
-                    }
-                });
-            }
+            tokio::spawn(run_remote(
+                target,
+                request,
+                exchange,
+                events,
+                Arc::clone(&stopped),
+                settled,
+            ));
 
             Ok(Arc::new(RemoteChannel { stopped, waiting }) as Arc<dyn VmChannel>)
         })
     })
 }
 
-/// 客户端对远端 VM 的 channel：`post` 唤醒等待该调用的 exchange，`stop` 用 `stop` 回答全部
-/// waiter。
-///
-/// `post` 只处理 `waiting` 里存在的 `id`：重复回答或 `stop` 之后到达的回答被忽略。
-/// `stop` 可重复调用：置位 `stopped` 并排空当前 waiter 表（每个 waiter 收到一次 `Stop`）。
-struct RemoteChannel {
+async fn run_remote(
+    target: Arc<dyn CodemodeRemote>,
+    request: CodemodeRemoteRequest,
+    exchange: CodemodeRemoteExchange,
+    events: Arc<dyn VmEvents>,
     stopped: Arc<AtomicBool>,
-    waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<CodemodeRemoteReply>>>>,
-}
-
-impl VmChannel for RemoteChannel {
-    fn post(&self, message: HostToWorkerMessage) {
-        let id = message.id();
-        let sender = self.waiting.lock().expect("waiting mutex").remove(&id);
-        if let Some(sender) = sender {
-            let _ = sender.send(CodemodeRemoteReply::Result(message));
-        }
+    settled: Arc<AtomicBool>,
+) {
+    let lifecycle = CodemodeRemoteLifecycle {
+        events: Arc::clone(&events),
+    };
+    let execute = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        target.execute_with_lifecycle(request, exchange, lifecycle)
+    }));
+    let outcome = match execute {
+        Ok(future) => match CatchUnwind::new(future).await {
+            Ok(result) => result,
+            Err(payload) => Err(panic_message(payload)),
+        },
+        Err(payload) => Err(panic_message(payload)),
+    };
+    if stopped.load(Ordering::SeqCst) {
+        return;
     }
-
-    fn stop(&self) -> BoxFuture<'static, ()> {
-        self.stopped.store(true, Ordering::SeqCst);
-        let waiters: Vec<oneshot::Sender<CodemodeRemoteReply>> = self
-            .waiting
-            .lock()
-            .expect("waiting mutex")
-            .drain()
-            .map(|(_, sender)| sender)
-            .collect();
-        for sender in waiters {
-            let _ = sender.send(CodemodeRemoteReply::Stop);
-        }
-        Box::pin(async {})
-    }
+    let message = match outcome {
+        Ok(()) if settled.load(Ordering::SeqCst) => return,
+        Ok(()) => "Remote sandbox returned before the script settled".to_owned(),
+        Err(message) => format!("Remote sandbox failed: {message}"),
+    };
+    events.failure(CodemodeError::new(CodemodeErrorKind::Sandbox, message));
 }
 
 /// 每次执行都在远端（通常是部署了 `CodemodeSandboxDurableObject` 的 Cloudflare Durable
@@ -945,6 +925,13 @@ impl RemoteCodemodeSandbox {
         &self.base
     }
 
+    /// 配置后续执行的并发和总调用上限。已启动的执行保留启动时的限额。
+    #[must_use]
+    pub fn with_tool_call_limits(self, limits: CodemodeToolCallLimits) -> Self {
+        self.base.set_tool_call_limits(limits);
+        self
+    }
+
     /// TS: `CodemodeSandboxBase.execute`。
     ///
     /// 脚本失败不会让 future 失败：结果在 [`CodemodeResult`] 的 `Err` 一支里；只有 sandbox
@@ -956,6 +943,16 @@ impl RemoteCodemodeSandbox {
         options: CodemodeExecuteOptions,
     ) -> BoxFuture<'static, Result<CodemodeResult, crate::runtime::execution::SandboxClosed>> {
         self.base.execute(code, options)
+    }
+
+    /// Execute with live sandbox, tool and console events.
+    pub fn execute_with_events(
+        &self,
+        code: &str,
+        options: CodemodeExecuteOptions,
+        on_event: crate::runtime::execution::CodemodeEventHandler,
+    ) -> BoxFuture<'static, Result<CodemodeResult, crate::runtime::execution::SandboxClosed>> {
+        self.base.execute_with_events(code, options, on_event)
     }
 
     /// TS: `CodemodeSandboxBase.start`。

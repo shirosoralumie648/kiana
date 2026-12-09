@@ -13,7 +13,7 @@ use kiana_config::settings::audit::{
     self, ACTOR_SESSION, AuditAction, AuditResult, ConfigAuditEntry,
 };
 use kiana_config::settings::watch::{ConfigChange, SettingsWatcher};
-use kiana_hooks::{HookDecision, POLICY_SETTINGS_SOURCE};
+use kiana_policy::hooks::{HookDecision, POLICY_SETTINGS_SOURCE};
 
 /// 配置来源对应的 `ConfigChange` hook stdin `source`。
 fn config_change_source(scope: ConfigLayerSource) -> Option<&'static str> {

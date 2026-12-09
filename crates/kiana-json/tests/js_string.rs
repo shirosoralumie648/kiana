@@ -145,19 +145,12 @@ fn deep_arrays_do_not_overflow_the_stack() {
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             const DEPTH: usize = 200_000;
-            let text = format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
-            let value = parse(&text).expect("deep arrays parse");
-            // `[[[…1…]]]` 的 `String()` 是 `"1"`（每层的 join 只有单个元素）。
-            assert_eq!(js_string(Some(&value)), "1");
-
-            // 深层字符串元素同样穿透到底。
-            let text = format!("{}\"x\"{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
-            let value = parse(&text).expect("deep arrays parse");
-            assert_eq!(js_string(Some(&value)), "x");
-
-            // 对象在 `String()` 里是 `"[object Object]"`，不递归；确认不 abort。
-            let text = format!("{}1{}", "{\"a\":".repeat(50_000), "}".repeat(50_000));
-            let value = parse(&text).expect("deep objects parse");
+            let nested = |leaf| (0..DEPTH).fold(leaf, |child, _| Value::Array(vec![child]));
+            assert_eq!(js_string(Some(&nested(Value::from(1)))), "1");
+            assert_eq!(js_string(Some(&nested(Value::from("x")))), "x");
+            let value = (0..50_000).fold(Value::from(1), |child, _| {
+                Value::Object([("a".to_owned(), child)].into_iter().collect())
+            });
             assert_eq!(js_string(Some(&value)), "[object Object]");
 
             // 广数组里的 null/undefined 元素仍写空串（多元素场景走显式栈的分隔符路径）。

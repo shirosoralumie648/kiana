@@ -124,8 +124,8 @@ pub struct Listing {
     pub payload: Vec<u8>,
     /// payload 中的记录条数；每条记录以 1 个 kind 字节开头，所以它也是 kind 字节的个数。
     pub count: u64,
-    /// 是否因为 `max_entries` / `max_bytes` / `timeout` 而提前停止；为 true 时 payload 只是前半棵树。
-    pub truncated: bool,
+    /// Why the listing stopped before all items were read.
+    pub truncated_reason: Option<&'static str>,
 }
 
 /// The path of `path` below `root`, its components joined with `/`; names that are not UTF-8 get replacement
@@ -186,21 +186,16 @@ pub fn list(root: &str, options: &Options, aborted: &dyn Fn() -> bool) -> Result
     let root_path = Path::new(root);
     let exclude = options.exclude.clone();
     let walk = WalkBuilder::new(root_path)
-        // `hidden(true)` 是“跳过隐藏项”，取反后协议里的 `hidden: true` 才是“包含隐藏项”。
         .hidden(!options.hidden)
         .ignore(false)
         .parents(options.gitignore)
         .git_ignore(options.gitignore)
         .git_exclude(options.gitignore)
         .git_global(options.gitignore)
-        // 没有这一项，普通目录里的 .gitignore 也会生效；协议只承诺在 git 工作树内跳过被忽略的内容。
         .require_git(true)
         .follow_links(false)
-        // The global excludes file is found relative to the listed directory, not the daemon's.
         .current_dir(root_path)
-        // 兄弟条目按文件名排序；协议要求深度优先且同级顺序固定（Unix 上 `OsStr` 比较即字节序）。
         .sort_by_file_name(|a, b| a.cmp(b))
-        // filter_entry 返回 false 的目录不会进入，整棵子树随之被跳过。
         .filter_entry(move |entry| {
             let name = entry.file_name();
             name != ".git" && !exclude.iter().any(|excluded| excluded == name)
@@ -210,19 +205,21 @@ pub fn list(root: &str, options: &Options, aborted: &dyn Fn() -> bool) -> Result
     let mut listing = Listing {
         payload: Vec::new(),
         count: 0,
-        truncated: false,
+        truncated_reason: None,
     };
     for entry in walk {
-        // 每处理一个条目检查一次取消：树可能很大，协议只承诺在条目之间停止。
         if aborted() {
             return Err(Failure::new("aborted", "aborted"));
         }
-        // 条目级错误（权限不足、遍历中被删除等）按协议跳过，不影响其余结果。
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
+        if entry.as_ref().is_ok_and(|entry| entry.depth() == 0) {
             // 根自身不是列表项：payload 只包含 root 下面的内容。
             continue;
         }
+        if started.elapsed() >= options.timeout {
+            listing.truncated_reason = Some("timeout");
+            break;
+        }
+        let Ok(entry) = entry else { continue };
         // 无法取得文件类型时不能分类成 f/d/l，只能跳过。
         let Some(file_type) = entry.file_type() else {
             continue;
@@ -243,12 +240,12 @@ pub fn list(root: &str, options: &Options, aborted: &dyn Fn() -> bool) -> Result
         };
         // 一条记录的编码长度 = 1 个 kind 字节 + 路径的 UTF-8 字节数 + 1 个 NUL。
         let size = path.len() as u64 + 2;
-        // 先检查预算再写入：宁可少一条，也不让 payload 越过 maxBytes / 条数上限 / 时间预算。
-        if listing.count >= options.max_entries
-            || listing.payload.len() as u64 + size > options.max_bytes
-            || started.elapsed() > options.timeout
-        {
-            listing.truncated = true;
+        if listing.count >= options.max_entries {
+            listing.truncated_reason = Some("max_entries");
+            break;
+        }
+        if listing.payload.len() as u64 + size > options.max_bytes {
+            listing.truncated_reason = Some("max_bytes");
             break;
         }
         listing.payload.push(kind);
@@ -260,7 +257,7 @@ pub fn list(root: &str, options: &Options, aborted: &dyn Fn() -> bool) -> Result
 }
 
 /// `listFiles` 的请求入口：读取 `path`，解析 [`Options`]，执行 [`list`]，返回
-/// `({ count, truncated }, payload)`。
+/// `({ count, truncated, truncatedReason? }, payload)`。
 ///
 /// `path` 缺失或不是字符串时返回 `EINVAL missing field path`；参数解析与遍历错误原样上抛。返回的 payload
 /// 由 `main.rs` 直接放进 RESULT 帧，因此其长度上限必须与 `MAX_PAYLOAD` 对齐（见 [`Options::from_json`]）。
@@ -269,10 +266,12 @@ pub fn run(json: &Value, aborted: &dyn Fn() -> bool) -> Result<(Value, Vec<u8>),
         .as_str()
         .ok_or_else(|| Failure::new("EINVAL", "missing field path"))?;
     let listing = list(root, &Options::from_json(json)?, aborted)?;
-    Ok((
-        json!({ "count": listing.count, "truncated": listing.truncated }),
-        listing.payload,
-    ))
+    let mut reply =
+        json!({ "count": listing.count, "truncated": listing.truncated_reason.is_some() });
+    if let Some(reason) = listing.truncated_reason {
+        reply["truncatedReason"] = json!(reason);
+    }
+    Ok((reply, listing.payload))
 }
 
 // 测试用自清理的临时目录锁定：排序、git 忽略的作用范围、符号链接不跟随、三种预算与错误码。
@@ -323,7 +322,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(entries.len() as u64, listing.count);
-            (entries, listing.truncated)
+            (entries, listing.truncated_reason.is_some())
         }
     }
 
@@ -381,9 +380,13 @@ mod tests {
         ]);
         tree.write(".gitignore", "out/\n*.log\n");
         tree.write("sub/.gitignore", "!keep.txt\n");
-        // Not a work tree yet: everything is listed.
+        // A temporary fixture can inherit a repository marker from its parent.
+        let root = tree.0.canonicalize().unwrap();
+        let in_work_tree = root
+            .ancestors()
+            .any(|path| path.join(".git").exists() || path.join(".jj").exists());
         let (entries, _) = tree.list(options());
-        assert!(entries.contains(&"f out/x.js".to_string()));
+        assert_eq!(entries.contains(&"f out/x.js".into()), !in_work_tree);
         tree.write(".git/HEAD", "ref: refs/heads/main\n");
         tree.write(".git/info/exclude", "keep.txt\n");
         let (entries, _) = tree.list(Options {
@@ -461,15 +464,11 @@ mod tests {
     #[test]
     fn fails_on_missing_roots_files_and_aborts() {
         let tree = Tree::new(&["file"]);
-        let missing = list(
-            &tree.0.join("missing").to_string_lossy(),
-            &options(),
-            &|| false,
-        );
+        let missing = tree.0.join("missing");
+        let missing = list(&missing.to_string_lossy(), &options(), &|| false);
         assert_eq!(missing.err().unwrap().code, "ENOENT");
-        let file = list(&tree.0.join("file").to_string_lossy(), &options(), &|| {
-            false
-        });
+        let file = tree.0.join("file");
+        let file = list(&file.to_string_lossy(), &options(), &|| false);
         assert_eq!(file.err().unwrap().code, "ENOTDIR");
         let aborted = list(&tree.0.to_string_lossy(), &options(), &|| true);
         assert_eq!(aborted.err().unwrap().code, "aborted");

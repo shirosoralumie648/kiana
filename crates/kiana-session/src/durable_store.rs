@@ -10,22 +10,24 @@
 //! 根下各有一个存储实例，互不覆盖。
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::fs::{File, TryLockError};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 
-use kiana_chord::context::BACKGROUND_CONTEXT;
-use kiana_durable::session::{SessionImpl, create_session};
-use kiana_durable::storage::jsonl::{JsonlStorageOptions, open_node_jsonl_storage};
-use kiana_durable::{DocTarget, JsonObject, Session as _, SessionChange};
+use kiana_core::storage::jsonl::{JsonlStorageOptions, open_node_jsonl_storage};
+use kiana_core::storage::session::{SessionImpl, create_session};
+use kiana_core::storage::{DocTarget, JsonObject, Session as _, SessionChange};
+
+use crate::process_identity::{current_process_start_token, process_is_alive};
 
 /// 会话存储目录里的所有者标记文件名。
 ///
 /// durable 根目录在所有会话、所有 kiana 进程之间共享。打开一个 JSONL 存储会做尾部
 /// 恢复（截断未确认的行），必须避免两个进程同时打开同一个目录。
 pub(crate) const OWNER_FILE: &str = "owner.json";
-/// 跨进程目录锁文件（unix 上对它执行 `flock`）。
+/// 跨进程目录锁文件，由操作系统管理锁的生命周期。
 pub(crate) const OWNER_LOCK_FILE: &str = "owner.lock";
 /// 所有者标记的大小上限：损坏/被篡改的文件不能让启动阶段无界读取。
 const MAX_OWNER_FILE_BYTES: u64 = 1024;
@@ -45,9 +47,6 @@ static OPEN_SESSIONS: LazyLock<StdMutex<HashMap<PathBuf, Weak<SessionImpl>>>> =
 /// 首次访问，代价可以忽略。
 static OPEN_SERIAL: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-/// owner 声明临时文件的序号（同一进程可并发打开不同目录）。
-static OWNER_CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn registered_session(directory: &Path) -> Option<Arc<SessionImpl>> {
     let mut sessions = OPEN_SESSIONS
@@ -69,72 +68,43 @@ fn register_session(directory: PathBuf, session: &Arc<SessionImpl>) {
         .insert(directory, Arc::downgrade(session));
 }
 
-/// 进程是否仍存活（`kill(pid, 0)` 只做存在性与权限检查，不发送信号）。
-#[cfg(unix)]
-pub(crate) fn process_is_alive(pid: u32) -> bool {
-    // `libc::pid_t` 是 i32；直接 `as` 会让越界 pid 回绕成负数，而 `kill(-n, 0)`
-    // 检查的是进程组  n，可能把损坏的 owner 标记误判成“活着”。无法表示的 pid
-    // 不能安全探测，按“不存活/可回收”处理。
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: 传 0 信号不会实际投递；全部参数都是标量。
-    let result = unsafe { libc::kill(pid, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnerRecord {
+    pub pid: u32,
+    #[serde(default)]
+    pub process_start_token: Option<String>,
 }
 
-/// 非 unix 平台没有无损的 pid 存活探测。
-///
-/// 与 `background` / `isolation` 的同名 helper 一致，按“不存活”处理：恒为 `true`
-/// 会让崩溃遗留的 `owner.json` 把目录永久锁死。该平台没有 `flock`，本就不具备
-/// 跨进程互斥，只能接受后写者接管。
-#[cfg(not(unix))]
-pub(crate) fn process_is_alive(_pid: u32) -> bool {
-    false
-}
-
-pub(crate) fn read_owner_pid(path: &Path) -> Option<u32> {
+pub(crate) fn read_owner_record(path: &Path) -> Option<OwnerRecord> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_OWNER_FILE_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value
-        .get("pid")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|pid| u32::try_from(pid).ok())
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn owner_contents() -> String {
-    let value = serde_json::json!({ "pid": std::process::id() });
+    let value = serde_json::json!({
+        "pid": std::process::id(),
+        "processStartToken": current_process_start_token(),
+    });
     kiana_json::stringify(&kiana_json::normalize_numbers(value))
 }
-
-/// 目录锁的平台载体。
-///
-/// unix 上是 `owner.lock` 的打开文件描述：`flock` 与它绑定，进程崩溃时由内核释放，
-/// 不需要心跳或超时。其它平台没有等价物，保留 `owner.json` 的 pid 协议。
-#[cfg(unix)]
-type DirectoryLock = std::fs::File;
-#[cfg(not(unix))]
-type DirectoryLock = ();
 
 /// 进程内持有的目录租约（带引用计数）。
 ///
 /// `owner.json` 是给外部/旧版本进程看的标记；真正防止两个进程同时打开同一 JSONL
-/// 目录的是 `owner.lock` 上的 `flock`。同一进程的多个 store/槽位共享同一租约：
-/// 引用计数归零时才删除 `owner.json` 并释放 `flock`。
+/// 目录的是 `owner.lock` 上的内核文件锁。同一进程的多个 store/槽位共享同一租约：
+/// 引用计数归零时才删除 `owner.json` 并释放锁。
 static OWNER_LEASES: LazyLock<StdMutex<HashMap<PathBuf, OwnerLease>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 struct OwnerLease {
     refs: usize,
-    /// 仅用于持有锁：字段 drop 时释放 `flock`，从不显式读取。
-    _lock: Option<DirectoryLock>,
+    /// 持有文件句柄直到租约释放。
+    _lock: File,
 }
 
 /// 目录租约的一个引用；最后一个引用 drop 时释放目录。
@@ -157,67 +127,61 @@ impl Drop for OwnerLeaseGuard {
         let Some(lease) = leases.remove(&self.canonical) else {
             return;
         };
-        // 先删除标记，再释放 `flock`：持锁期间没有别的 kiana 进程能接管这个目录，
+        // 先删除标记，再释放锁：持锁期间没有别的 kiana 进程能接管这个目录，
         // 因此不会出现“标记删了一半又被别人发布”的窗口。只删本进程的标记。
         let owner_path = self.canonical.join(OWNER_FILE);
-        if read_owner_pid(&owner_path) == Some(std::process::id()) {
+        if matches!(classify_owner_marker(&owner_path), OwnerMarker::Ours) {
             let _ = std::fs::remove_file(&owner_path);
         }
-        // `flock` 必须在仍持有 `OWNER_LEASES` 时释放：否则同进程的并发 acquire 会
+        // 文件锁必须在仍持有 `OWNER_LEASES` 时释放：否则同进程的并发 acquire 会
         // 看到“注册表里没有租约、但锁仍被占用”，把自己的目录误报成他人持有。
         drop(lease);
         drop(leases);
     }
 }
 
-/// 对目录执行非阻塞独占 `flock`。
-///
-/// 返回 `Ok(None)` 表示另一个进程持有目录；`Ok(Some(_))` 表示当前进程已经拿到锁，
-/// 返回的句柄必须活到释放为止。
-#[cfg(unix)]
-fn try_lock_directory(directory: &Path) -> Result<Option<DirectoryLock>, String> {
-    use std::os::unix::io::AsRawFd as _;
-
-    let path = directory.join(OWNER_LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|error| format!("opening durable store lock: {error}"))?;
-    loop {
-        // SAFETY: fd 属于仍然存活的 `file`；`flock` 只操作文件描述符。
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            return Ok(Some(file));
-        }
-        let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
-            // 已被另一个进程持有：正常跳过，不是错误。
-            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
-                return Ok(None);
-            }
-            Some(libc::EINTR) => continue,
-            _ => return Err(format!("locking durable store directory: {error}")),
+/// 非阻塞独占锁。返回的文件句柄存活期间由内核持有锁。
+pub(crate) fn try_lock_directory(directory: &Path) -> io::Result<Option<File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = options.open(directory.join(OWNER_LOCK_FILE))?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
     }
-}
-
-#[cfg(not(unix))]
-fn try_lock_directory(_directory: &Path) -> Result<Option<DirectoryLock>, String> {
-    // 非 unix 平台没有 `flock`，只能依赖 `owner.json` 的 pid 协议；该平台的
-    // `process_is_alive` 恒为真，因此陈旧/损坏标记一律按“他人持有”跳过。
-    Ok(Some(()))
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// `owner.json` 的归属判定。
 enum OwnerMarker {
     /// 标记已经是当前进程的。
     Ours,
-    /// 另一个仍存活的进程（仅在没有目录锁的平台上可判定）或无法分辨的损坏标记。
+    /// 可能由仍存活的旧版本（未实现文件锁）持有。
     LiveOther,
-    /// 死进程留下的标记（或 unix 上持锁时可安全回收的损坏标记）。
+    /// 已持锁，可回收无主或无效标记。
     Reclaimable,
 }
 
@@ -233,34 +197,24 @@ fn store_is_closed() -> String {
     "durable session store is shut down".to_string()
 }
 
-/// `try_lock_directory` 是否提供真正的跨进程互斥。
-///
-/// unix 上是 `flock`；其它平台的实现只是占位，互斥仍依赖 `owner.json` 的 pid 协议。
-const DIRECTORY_LOCK_IS_EXCLUSIVE: bool = cfg!(unix);
-
 fn classify_owner_marker(owner_path: &Path) -> OwnerMarker {
-    match read_owner_pid(owner_path) {
-        Some(pid) if pid == std::process::id() => OwnerMarker::Ours,
-        // 调用方已经持有跨进程锁：另一个“存活”的 pid 只可能是复用（目录不是它锁住
-        // 的），必须按可回收处理，否则被复用的 pid 会把目录永久钉住。
-        Some(_) if DIRECTORY_LOCK_IS_EXCLUSIVE => OwnerMarker::Reclaimable,
-        Some(pid) if process_is_alive(pid) => OwnerMarker::LiveOther,
-        Some(_) => OwnerMarker::Reclaimable,
-        None => {
-            if std::fs::symlink_metadata(owner_path).is_err() {
-                // 标记不存在：可以发布。
-                return OwnerMarker::Reclaimable;
-            }
-            // 标记存在但无法解析（空文件/被篡改）。持有跨进程锁时，删除与重发之间
-            // 没有别的合作者能插手；其它平台没有锁，损坏标记可能是另一个进程正在
-            // 发布的空文件，宁可跳过也不能回收。
-            if DIRECTORY_LOCK_IS_EXCLUSIVE {
-                OwnerMarker::Reclaimable
-            } else {
-                OwnerMarker::LiveOther
-            }
-        }
+    let Some(record) = read_owner_record(owner_path) else {
+        return OwnerMarker::Reclaimable;
+    };
+    if record.pid == std::process::id() {
+        return if record.process_start_token == current_process_start_token() {
+            OwnerMarker::Ours
+        } else {
+            OwnerMarker::Reclaimable
+        };
     }
+    // 持锁后可回收同样使用内核锁的进程残留。旧版非 Unix 程序没有文件锁，
+    // 其无令牌标记仍有可能对应活动写入者。
+    if cfg!(not(unix)) && record.process_start_token.is_none() && process_is_alive(record.pid, None)
+    {
+        return OwnerMarker::LiveOther;
+    }
+    OwnerMarker::Reclaimable
 }
 
 /// 原子地取得目录租约。
@@ -283,14 +237,14 @@ fn acquire_owner_lease(directory: &Path) -> Result<Option<OwnerLeaseGuard>, Stri
         return Ok(Some(OwnerLeaseGuard { canonical }));
     }
 
-    let Some(lock) = try_lock_directory(&canonical)? else {
+    let Some(lock) = try_lock_directory(&canonical)
+        .map_err(|error| format!("locking durable store directory: {error}"))?
+    else {
         return Ok(None);
     };
     let owner_path = canonical.join(OWNER_FILE);
     match classify_owner_marker(&owner_path) {
-        // 标记已经是本进程的（pid 复用或上次释放不完整）：持锁后可以直接沿用。
         OwnerMarker::Ours => {}
-        // 只有没有跨进程锁的平台才会走到这里（或损坏标记的保守处理）。
         OwnerMarker::LiveOther => {
             drop(lock);
             return Ok(None);
@@ -306,7 +260,7 @@ fn acquire_owner_lease(directory: &Path) -> Result<Option<OwnerLeaseGuard>, Stri
         canonical.clone(),
         OwnerLease {
             refs: 1,
-            _lock: Some(lock),
+            _lock: lock,
         },
     );
     Ok(Some(OwnerLeaseGuard { canonical }))
@@ -318,16 +272,12 @@ fn acquire_owner_lease(directory: &Path) -> Result<Option<OwnerLeaseGuard>, Stri
 /// 写入时已被他人接管”的窗口。即便不支持硬链接，调用方也已经持有目录锁，回退到
 /// `create_new` 不会与其它新版本进程竞争。
 fn publish_owner_marker(directory: &Path, owner_path: &Path) -> Result<MarkerOwnership, String> {
-    let sequence = OWNER_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_path = directory.join(format!(
-        ".{OWNER_FILE}.{}.{sequence}.tmp",
-        std::process::id()
-    ));
-    std::fs::write(&temp_path, owner_contents())
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|error| format!("creating owner claim: {error}"))?;
+    temporary
+        .write_all(owner_contents().as_bytes())
         .map_err(|error| format!("writing owner claim: {error}"))?;
-    let result = publish_temp_owner_file(&temp_path, owner_path);
-    let _ = std::fs::remove_file(&temp_path);
-    result
+    publish_temp_owner_file(temporary.path(), owner_path)
 }
 
 fn publish_temp_owner_file(temp_path: &Path, owner_path: &Path) -> Result<MarkerOwnership, String> {
@@ -417,7 +367,7 @@ impl DurableSessionSlot {
     /// 读取文档快照。
     pub(crate) async fn snapshot(&self, doc: &DocTarget) -> Result<Option<JsonObject>, String> {
         self.session
-            .snapshot(doc, &**BACKGROUND_CONTEXT)
+            .snapshot(doc)
             .await
             .map_err(|error| error.to_string())
     }
@@ -448,7 +398,7 @@ impl DurableSessionStore {
 
     /// 尽最大努力同步释放缓存的会话槽位。
     ///
-    /// 槽位持有目录租约（`owner.json` + `flock`）。干净关停必须让出它们，否则接管
+    /// 槽位持有目录租约（`owner.json` 与文件锁）。干净关停必须让出它们，否则接管
     /// 同一会话的下一个进程会一直看到 “owned by another live process”。`sessions`
     /// 是异步锁，而 `shutdown` 位于同步的 `dispose` 路径：这里用 `try_lock`，只有
     /// 同一时刻仍有并发打开时才会失败（返回 `false`，租约最终由进程退出释放）。
@@ -512,22 +462,19 @@ impl DurableSessionStore {
             })));
         }
 
-        // 不能对路径做 lossy 转换：`flock`/`owner.json` 使用原始 `Path`，lossy 后的
+        // 不能对路径做 lossy 转换：文件锁与 `owner.json` 使用原始 `Path`，lossy 后的
         // 字符串可能指向另一个目录（两个非 UTF-8 root 甚至可能映射到同一个 JSONL），
         // 造成“锁一个目录、写另一个目录”。拿不到 UTF-8 路径时直接失败。
-        let Some(directory_string) = directory.to_str().map(str::to_owned) else {
+        let Some(directory_string) = canonical.to_str() else {
             return Err(format!(
                 "durable session directory is not valid UTF-8: {}",
-                directory.display()
+                canonical.display()
             ));
         };
-        let storage = open_node_jsonl_storage(
-            &directory_string,
-            &**BACKGROUND_CONTEXT,
-            JsonlStorageOptions { fsync: true },
-        )
-        .await
-        .map_err(|error| format!("opening durable session storage: {error}"))?;
+        let storage =
+            open_node_jsonl_storage(directory_string, JsonlStorageOptions { fsync: true })
+                .await
+                .map_err(|error| format!("opening durable session storage: {error}"))?;
         let session = Arc::new(create_session(Arc::new(storage)));
         register_session(canonical, &session);
         Ok(OpenOutcome::Opened(Arc::new(DurableSessionSlot {
@@ -631,7 +578,7 @@ impl DurableSessionStore {
     pub(crate) async fn all_sessions_metered(
         &self,
     ) -> Result<(Vec<(String, Arc<DurableSessionSlot>)>, usize), String> {
-        // 扫描同样受 `closed` 门禁：清理之后在途的扫描不能重新获取 owner.json/flock
+        // 扫描同样受 `closed` 门禁：清理之后在途的扫描不能重新获取 标记与文件锁
         // 租约，否则关停中的 store 会再次持有目录。
         if self.closed.load(Ordering::SeqCst) {
             return Err(store_is_closed());
@@ -688,7 +635,7 @@ impl DurableSessionStore {
     ) -> Result<Box<dyn std::any::Any + Send>, String> {
         let slot = self.slot_for(session_id).await?;
         slot.session
-            .commit(change, &**BACKGROUND_CONTEXT, Default::default())
+            .commit(change, Default::default())
             .await
             .map_err(|error| error.to_string())
     }
@@ -796,14 +743,6 @@ mod tests {
         assert!(Arc::ptr_eq(&left.session, &right.session));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn invalid_pids_are_not_interpreted_as_process_groups() {
-        assert!(!process_is_alive(0));
-        assert!(!process_is_alive(u32::MAX));
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn slot_for_reclaims_an_invalid_owner_pid() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -820,16 +759,14 @@ mod tests {
             .slot_for("session-a")
             .await
             .expect("invalid pid must be reclaimable");
-        assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
-            Some(std::process::id()),
-            "the claim must be visible while a slot is alive"
-        );
+        let owner = read_owner_record(&directory.join(OWNER_FILE)).expect("owner");
+        assert_eq!(owner.pid, std::process::id());
+        assert_eq!(owner.process_start_token, current_process_start_token());
         drop(slot);
         // `slot_for` 的缓存仍持有租约；drop store 后最后一个引用消失。
         drop(store);
         assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
             None,
             "dropping the last slot must release the owner marker"
         );
@@ -854,7 +791,7 @@ mod tests {
         let right = second.slot_for("session-a").await.expect("second slot");
         assert!(Arc::ptr_eq(&left.session, &right.session));
         assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
             Some(std::process::id())
         );
 
@@ -863,12 +800,15 @@ mod tests {
         drop(right);
         drop(first);
         assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
             Some(std::process::id()),
             "another store in the same process still holds the lease"
         );
         drop(second);
-        assert_eq!(read_owner_pid(&directory.join(OWNER_FILE)), None);
+        assert_eq!(
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -882,12 +822,12 @@ mod tests {
         let scanned = store.all_sessions().await.expect("scan");
         assert_eq!(scanned.len(), 1);
         assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
             Some(std::process::id())
         );
         drop(scanned);
         assert_eq!(
-            read_owner_pid(&directory.join(OWNER_FILE)),
+            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
             None,
             "a read-only scan must not keep the lease after it returns"
         );
@@ -928,26 +868,19 @@ mod tests {
         assert!(error.contains("shut down"), "{error}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn slot_for_rejects_a_directory_held_by_a_flock_holder() {
-        use std::os::unix::io::AsRawFd as _;
-
+    async fn concurrent_directory_lock_excludes_store_until_release() {
         let temp = tempfile::tempdir().expect("tempdir");
         let store = DurableSessionStore::new(temp.path().join("root"));
         let directory = store.session_path("session-a");
         std::fs::create_dir_all(&directory).expect("directory");
-        // 模拟另一个存活进程：真正持有 `owner.lock` 的 `flock`。同一进程里第二次
-        // open 得到独立的 open file description，锁会真实互斥。
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join(OWNER_LOCK_FILE))
-            .expect("lock file");
-        // SAFETY: 传标量；`lock` 在测试期间保持打开。
-        let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-        assert!(locked, "the test must hold the directory lock");
+        let touched = directory.clone();
+        let lock = std::thread::spawn(move || {
+            try_lock_directory(&touched).expect("lock").expect("unheld")
+        })
+        .join()
+        .expect("locking thread");
+        assert!(try_lock_directory(&directory).expect("try lock").is_none());
 
         let error = match store.slot_for("session-a").await {
             Ok(_) => panic!("another live process owns the store"),
@@ -983,6 +916,7 @@ mod tests {
 
     /// 回归（round-16 finding #4）：无法纳入扫描的目录项必须计入 `skipped`，
     /// 否则上层会把部分账本当完整账本，sweep 误删其它会话可恢复的 worktree。
+    #[cfg(unix)]
     #[test]
     fn scan_session_directories_counts_unrepresentable_entries() {
         use std::os::unix::ffi::OsStringExt;

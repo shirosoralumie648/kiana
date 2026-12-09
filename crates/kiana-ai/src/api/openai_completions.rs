@@ -18,7 +18,7 @@
 //! provider/baseUrl 给出默认值，[`get_compat`] 再用 `model.compat` 的显式字段逐项覆盖。
 //!
 //! 调用方：`providers/*` 中 api 为 `openai-completions` 的服务商工厂（deepseek、groq、
-//! moonshotai、zai、qwen、xiaomi、opencode 等）都通过 [`openai_completions_api`] 取得实现；
+//! moonshotai、zai、qwen、xiaomi 等）都通过 [`openai_completions_api`] 取得实现；
 //! `compat.rs` 也把它登记进兼容入口表。
 //!
 //! # 一次请求的执行流程
@@ -46,9 +46,8 @@
 //!
 //! # 注意事项
 //!
-//! - 大量逻辑是「逐字节兼容 TS」：字段写入顺序、`??` 与 `||` 的区别、带工具历史的会话在
-//!   没有当前工具声明时仍写 `tools: []`，都会影响快照；改动前先看 `tests/openai_completions_*.rs`
-//!   与 `tests/fixtures/api-openai/` 的 golden fixture。
+//! - 有工具历史而无当前工具声明时仍发送 `tools: []`。显式零值与缺省值按字段规则区分。
+//!   请求回归由 `tests/openai_completions_*.rs` 和 `tests/fixtures/api-openai/` 覆盖。
 //! - 请求体用 `serde_json::Map`（workspace 启用了 `preserve_order`，保持插入顺序）逐项
 //!   写入，不要换成无序容器：快照测试按 JSON 文本逐字节比较。
 //! - [`stream`] 会先对 context 调一次 `resolve_transcript`（按 compat 折叠中途 system 消息），
@@ -60,7 +59,7 @@
 use std::collections::HashMap;
 
 use futures::StreamExt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -77,17 +76,18 @@ use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copi
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
 use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
 use crate::api::openai_responses_shared::{
-    RequestFailure, build_url, ensure_response_body, format_thrown_error_with_value, js_stringify,
-    json_from_object, json_object, provider_event_stream, request_with_retry, truthy,
+    RequestFailure, ensure_response_body, format_thrown_error_with_value, js_stringify,
+    json_from_object, json_object, openai_client_api_key, openai_stream_route,
+    provider_event_stream, request_with_retry, truthy,
 };
 use crate::api::simple_options::{
-    build_base_options, clamp_thinking_budget_to_answer_room, resolve_sampling_params,
-    thinking_budget_for_level,
+    build_base_options, clamp_max_tokens_to_context, clamp_thinking_budget_to_answer_room,
+    resolve_sampling_params, thinking_budget_for_model_level,
 };
 use crate::api::transform_messages::{NormalizeToolCallIdFn, transform_messages_with};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
-use crate::http::{HttpRequest, SharedHttpClient, json_body};
+use crate::http::{HttpRequest, json_body};
 use crate::models::{ProviderStreams, calculate_cost, clamp_thinking_level};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageEvent, CacheRetention, DoneReason,
@@ -193,44 +193,6 @@ pub struct ConvertCompletionsMessagesOptions {
 // ---------------------------------------------------------------------------
 // 鉴权 / header 小工具
 // ---------------------------------------------------------------------------
-
-/// `hasHeader(headers, name)`：大小写不敏感、值非空。
-fn has_header(headers: Option<&crate::types::ProviderHeaders>, name: &str) -> bool {
-    let Some(headers) = headers else {
-        return false;
-    };
-    let expected = name.to_ascii_lowercase();
-    headers.iter().any(|(key, value)| {
-        key.to_ascii_lowercase() == expected
-            && value
-                .as_deref()
-                .is_some_and(|value| !kiana_json::js_string::js_trim(value).is_empty())
-    })
-}
-
-/// `getClientApiKey(provider, apiKey, headers)`。
-///
-/// 空字符串等同于未提供；显式 `Authorization` 或 `cf-aig-authorization` 头存在时用
-/// 占位 key `"unused"`——`build_headers` 仍会先写 `Bearer unused`，真实鉴权头需由
-/// `model.headers` 或调用方 headers 覆盖。
-/// 注意**不**接受 `x-api-key`（与 Anthropic 适配器不同，见 spec §2.10.3）。
-/// 失败返回 [`AiErrorKind::Auth`]，消息逐字为 `No API key for provider: <provider>`。
-fn get_client_api_key(
-    provider: &str,
-    api_key: Option<&str>,
-    headers: Option<&crate::types::ProviderHeaders>,
-) -> Result<String, AiError> {
-    if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
-        return Ok(api_key.to_string());
-    }
-    if has_header(headers, "authorization") || has_header(headers, "cf-aig-authorization") {
-        return Ok("unused".to_string());
-    }
-    Err(AiError::new(
-        AiErrorKind::Auth,
-        format!("No API key for provider: {provider}"),
-    ))
-}
 
 /// `resolveCacheRetention(cacheRetention, env)`。
 ///
@@ -482,8 +444,6 @@ pub fn detect_compat(model: &Model) -> ResolvedOpenAICompletionsCompat {
         || is_deep_seek
         || is_zai
         || is_moonshot
-        || provider == "opencode"
-        || base_url.contains("opencode.ai")
         || is_cloudflare_workers_ai
         || is_cloudflare_ai_gateway
         || is_ant_ling;
@@ -931,12 +891,11 @@ fn resolve_thinking_token_budget_field(compat: &ResolvedOpenAICompletionsCompat)
 /// `resolveClampedThinkingBudget(model, options, params)`。
 ///
 /// 前置条件：传了 `reasoning_effort` 且 `model.reasoning == Some(true)`，否则不启用预算。
-/// 上限取「已写入 `params` 的 token 字段」（`max_tokens` 或 `max_completion_tokens`），
-/// 再回落到 `model.max_tokens`；预算由 `thinking_budget_for_level` 按档位取默认/自定义值
-/// （`xhigh`/`max` 在它内部被归一为 `high`），最后用 `clamp_thinking_budget_to_answer_room`
-/// 给回答预留空间。夹取后为 0 时返回 `None`，避免写一个无意义的 0 预算。
+/// 取已写入的输出上限、模型上限及剩余上下文的最小值，给回答预留空间。
+/// 夹取后为 0 时省略预算字段。
 fn resolve_clamped_thinking_budget(
     model: &Model,
+    context: &TranscriptContext,
     options: &OpenAICompletionsOptions,
     params: &Map<String, Value>,
 ) -> Option<u64> {
@@ -948,10 +907,13 @@ fn resolve_clamped_thinking_budget(
         .get("max_tokens")
         .and_then(Value::as_u64)
         .or_else(|| params.get("max_completion_tokens").and_then(Value::as_u64))
-        .or(model.max_tokens)?;
+        .into_iter()
+        .chain(model.max_tokens)
+        .min()
+        .unwrap_or(u64::MAX);
     let budget = clamp_thinking_budget_to_answer_room(
-        thinking_budget_for_level(reasoning_effort, options.thinking_budgets.as_ref()),
-        ceiling,
+        thinking_budget_for_model_level(model, reasoning_effort, options.thinking_budgets.as_ref()),
+        clamp_max_tokens_to_context(model, context, ceiling),
     );
     (budget > 0).then_some(budget)
 }
@@ -1285,7 +1247,7 @@ fn build_params(
 
     // 预算字段名与预算值是两个独立来源：名字由 compat 决定，值由上一步的夹取结果决定。
     let thinking_token_budget_field = resolve_thinking_token_budget_field(compat);
-    let thinking_budget = resolve_clamped_thinking_budget(model, options, &params);
+    let thinking_budget = resolve_clamped_thinking_budget(model, context, options, &params);
     let reasoning_effort = options.reasoning_effort;
     let supports_reasoning_effort = compat.supports_reasoning_effort;
     let model_reasoning = model.reasoning == Some(true);
@@ -1847,30 +1809,23 @@ pub fn convert_messages(
                     } else {
                         // 正文作为字符串写回。思考文本的字段名取自「首个非空思考块的签名」，
                         // 仅接受 reasoning / reasoning_content / reasoning_text 三个白名单
-                        // 值；多块用换行拼接。opencode-go 的 "reasoning" 需要改写为
-                        // "reasoning_content"（该 provider 的回放字段不同）。
+                        // 值；多块用换行拼接。
                         if !assistant_text.is_empty() {
                             assistant_msg
                                 .insert("content".into(), Value::String(assistant_text.clone()));
                         }
                         if preserved_reasoning_details.is_none() {
-                            let mut signature =
-                                non_empty_thinking_blocks[0].thinking_signature.clone();
-                            if model.provider == "opencode-go"
-                                && signature.as_deref() == Some("reasoning")
+                            let signature =
+                                non_empty_thinking_blocks[0].thinking_signature.as_deref();
+                            if let Some(signature) = signature
+                                .filter(|field| is_openai_completions_reasoning_field(field))
                             {
-                                signature = Some("reasoning_content".to_string());
-                            }
-                            if let Some(signature) = signature.filter(|signature| {
-                                !signature.is_empty()
-                                    && is_openai_completions_reasoning_field(signature)
-                            }) {
                                 let thinking = non_empty_thinking_blocks
                                     .iter()
                                     .map(|block| block.thinking.clone())
                                     .collect::<Vec<_>>()
                                     .join("\n");
-                                assistant_msg.insert(signature, Value::String(thinking));
+                                assistant_msg.insert(signature.to_owned(), Value::String(thinking));
                             }
                         }
                     }
@@ -2326,29 +2281,6 @@ fn build_headers(
     }
     set_header(&mut table, "Content-Type", "application/json");
     table.into_values().collect()
-}
-
-/// 默认 `HttpClient`（`options.fetch` 缺省时）。
-///
-/// 传入 `fetch` 时原样使用（测试与上层注入点）。否则进程内复用同一个
-/// `reqwest::Client`（它内部持有连接池与 TLS 配置），用函数级 `OnceLock` 缓存。
-/// `ReqwestHttpClient::new()` 失败（如 TLS 后端初始化失败）时退回 `default()`；
-/// 但 `default()` 由 `#[derive(Default)]` 展开为 `reqwest::Client::default()`（即
-/// `Client::new()`），同一 TLS 初始化失败场景同样会 panic，而且它不关闭内建解压。
-/// 因此本函数不能承诺「总能拿到一个可用的 fetch」。
-fn http_client(options: &StreamOptions) -> SharedHttpClient {
-    if let Some(fetch) = &options.fetch {
-        return fetch.clone();
-    }
-    static DEFAULT: OnceLock<SharedHttpClient> = OnceLock::new();
-    DEFAULT
-        .get_or_init(
-            || match crate::http::reqwest_client::ReqwestHttpClient::new() {
-                Ok(client) => client.shared(),
-                Err(_) => Arc::new(crate::http::reqwest_client::ReqwestHttpClient::default()),
-            },
-        )
-        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -2831,11 +2763,7 @@ async fn run_completions_inner(
 ) -> Result<(), CompletionsRunError> {
     // 阶段 1：鉴权。`Authorization`/`cf-aig-authorization` 已由调用方给出时用占位 key
     // "unused"；两者都没有才返回 `No API key for provider: <provider>`。
-    let api_key = get_client_api_key(
-        &model.provider,
-        options.base.api_key.as_deref(),
-        options.base.headers.as_ref(),
-    )?;
+    let api_key = openai_client_api_key(&model.provider, &options.base)?;
     let compat = get_compat(model);
     // 阶段 2：从「已声明工具」推导 grammar 映射；provider 不支持 grammar 时映射为空，
     // 所有工具都按 function 形态发送。
@@ -2852,7 +2780,6 @@ async fn run_completions_inner(
     } else {
         options.base.session_id.clone()
     };
-    // 阶段 3：header 与请求体。两者都依赖同一个 resolved compat。
     let headers = build_headers(
         model,
         context,
@@ -2869,29 +2796,34 @@ async fn run_completions_inner(
         cache_retention,
         &grammar_tool_input_properties,
     )?;
-    // `on_payload` 返回 `Some` 时**整体替换**请求体（不会自动回填 `stream: true` 等字段）；
-    // 返回 `None` 或未注册回调时保持原样。
-    if let Some(next_params) = options.base.apply_on_payload(params.clone(), model).await {
+    let owns_cache = compat.cache_control_format.as_deref() == Some("anthropic");
+    if let Some(next_params) = crate::request_policy::cache::apply_payload(
+        &options.base,
+        params.clone(),
+        model,
+        owns_cache,
+    )
+    .await
+    {
         params = next_params;
     }
-    // URL 由 `base_url` + `/chat/completions` 交给 `build_url` 拼接、解析并规范化；
-    // 解析失败会以 `AiError` 返回（在发请求之前）。
+    let (url, client) = openai_stream_route(&model.base_url, "/chat/completions", &options.base)?;
     let request = HttpRequest {
         method: "POST".to_string(),
-        url: build_url(&model.base_url, "/chat/completions", &[])?,
+        url,
         headers,
         body: Some(json_body(&params)),
         timeout_ms: options.base.timeout_ms,
     };
-    let client = http_client(&options.base);
     // 阶段 4：带重试发送。即使最终失败也返回 `last_failure`，让错误文本能带上
     // provider 的 status 与响应体。
     let (response, last_failure) = request_with_retry(
         client,
         request,
         options.base.signal.clone(),
-        options.base.max_retries,
+        super::upstream_gateway::provider_retry_limit(&options.base),
         options.base.max_retry_delay_ms,
+        options.base.upstream_gateway.is_none(),
     )
     .await;
     let response = response.map_err(|error| CompletionsRunError {
@@ -3011,13 +2943,7 @@ async fn run_completions_inner(
             }
         }
         if let Some((field_name, value)) = found_reasoning {
-            let thinking_signature = if model.provider == "opencode-go" && field_name == "reasoning"
-            {
-                "reasoning_content"
-            } else {
-                field_name
-            };
-            let index = state.ensure_thinking_block(thinking_signature);
+            let index = state.ensure_thinking_block(field_name);
             if let Some(AssistantContentBlock::Thinking(block)) =
                 state.output.content.get_mut(index)
             {
@@ -3299,11 +3225,7 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
-    get_client_api_key(
-        &model.provider,
-        options.base.api_key.as_deref(),
-        options.base.headers.as_ref(),
-    )?;
+    openai_client_api_key(&model.provider, &options.base)?;
     let base = build_base_options(
         model,
         context,
@@ -3384,7 +3306,7 @@ pub fn openai_completions_api() -> Arc<dyn ProviderStreams> {
 
 #[cfg(test)]
 mod golden {
-    //! 与 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）逐字节对照的转换黄金测试。
+    //! Chat Completions 请求转换的快照测试。
     //!
     //! 两个 fixture 是 TS 输出快照：`conversions.json` 锁定 `convert_messages`，
     //! `request_bodies.json` 锁定 `build_params`（含 thinking、缓存、采样字段）。

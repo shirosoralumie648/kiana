@@ -1,9 +1,12 @@
+//! Classifies tool effects and records their execution outcomes for recovery.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::{EvidenceLocator, json_string};
 
+/// Tool effect classification used to decide whether retrying can reproduce side effects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectClass {
@@ -16,6 +19,7 @@ pub enum EffectClass {
 }
 
 impl EffectClass {
+    /// Reports whether this effect class permits automatic retry.
     pub fn is_safe_to_auto_retry(self) -> bool {
         self == Self::PureRead
     }
@@ -33,22 +37,26 @@ impl EffectClass {
     }
 }
 
+/// Untrusted effect metadata advertised by an MCP tool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct McpEffectHints {
     pub read_only: bool,
     pub idempotent: bool,
 }
 
+/// Registered tool effect classes and fallbacks used during recovery.
 #[derive(Debug, Clone, Default)]
 pub struct EffectRegistry {
     registered: BTreeMap<String, EffectClass>,
 }
 
 impl EffectRegistry {
+    /// Registers an explicit effect classification for the named tool.
     pub fn register(&mut self, tool: String, effect: EffectClass) {
         self.registered.insert(tool, effect);
     }
 
+    /// Uses known built-in effects before falling back to the registered classification.
     pub fn classify_builtin(&self, tool: &str) -> EffectClass {
         match tool {
             "read" | "grep" | "ls" | "find" => EffectClass::PureRead,
@@ -59,15 +67,18 @@ impl EffectRegistry {
         }
     }
 
+    /// Returns the effect classification for an extension tool.
     pub fn classify_extension(&self, tool: &str) -> EffectClass {
         self.registered.get(tool).copied().unwrap_or_default()
     }
 
+    /// Classifies the qualified MCP tool using local policy; remote hints cannot grant retry safety.
     pub fn classify_mcp(&self, qualified_tool: &str, _hints: McpEffectHints) -> EffectClass {
         self.classify_extension(qualified_tool)
     }
 }
 
+/// Identifies a tool execution across persisted run and recovery records.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExecutionKey {
     pub work_uid: String,
@@ -78,6 +89,7 @@ pub struct ExecutionKey {
 }
 
 impl ExecutionKey {
+    /// Reports whether the execution key contains all required identifiers.
     pub fn is_complete(&self) -> bool {
         [
             &self.work_uid,
@@ -91,6 +103,7 @@ impl ExecutionKey {
     }
 }
 
+/// What is known about a tool execution's side effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectStatus {
@@ -99,6 +112,7 @@ pub enum EffectStatus {
     Unknown,
 }
 
+/// Why recovery cannot establish whether a tool effect occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
@@ -108,6 +122,7 @@ pub enum UnknownReason {
     UnrecordedResult,
 }
 
+/// Outcome and evidence of a recorded tool execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionResult {
     pub status: EffectStatus,
@@ -115,6 +130,7 @@ pub struct ExecutionResult {
     pub result_ref: Option<String>,
 }
 
+/// Persisted phase of an execution tracked by the recovery ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "phase")]
 pub enum ExecutionPhase {
@@ -132,6 +148,7 @@ pub enum ExecutionPhase {
     DispatchWriteFailed,
 }
 
+/// Records an execution identity and phase for recovery reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionFact {
     pub key: ExecutionKey,
@@ -141,6 +158,7 @@ pub struct ExecutionFact {
 }
 
 impl ExecutionFact {
+    /// Serializes this execution record for storage or transfer.
     pub fn to_json_string(&self) -> String {
         json_string(self)
     }

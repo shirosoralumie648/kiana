@@ -38,36 +38,6 @@ fn model(provider: &str, id: &str) -> Model {
     get_model(provider, id).unwrap_or_else(|| panic!("model {provider}/{id} not found"))
 }
 
-/// 与 TS 的对象展开等价：复制所有字段（回调/令牌是 `Arc`/`Clone`）。
-fn clone_options(options: &StreamOptions) -> StreamOptions {
-    StreamOptions {
-        api_key: options.api_key.clone(),
-        env: options.env.clone(),
-        headers: options.headers.clone(),
-        identity: options.identity.clone(),
-        timeout_ms: options.timeout_ms,
-        max_retries: options.max_retries,
-        max_retry_delay_ms: options.max_retry_delay_ms,
-        temperature: options.temperature,
-        sampling_params: options.sampling_params.clone(),
-        max_tokens: options.max_tokens,
-        transport: options.transport,
-        cache_retention: options.cache_retention,
-        session_id: options.session_id.clone(),
-        websocket_connect_timeout_ms: options.websocket_connect_timeout_ms,
-        metadata: options.metadata.clone(),
-        extra: options.extra.clone(),
-        signal: options.signal.clone(),
-        on_payload: options.on_payload.clone(),
-
-        on_payload_async: options.on_payload_async.clone(),
-        on_response: options.on_response.clone(),
-        on_provider_stream_event: options.on_provider_stream_event.clone(),
-        fetch: options.fetch.clone(),
-        telemetry: options.telemetry.clone(),
-    }
-}
-
 /// `{ apiKey?, ...extras }`。
 fn opts(api_key: Option<String>, extras: &[(&str, Value)]) -> StreamOptions {
     let mut options = StreamOptions {
@@ -149,7 +119,7 @@ async fn basic_text_generation(model: &Model, options: &StreamOptions) {
         messages: vec![user("Reply with exactly: 'Hello test successful'")],
         tools: None,
     };
-    let response = complete(model, &context, clone_options(options)).await;
+    let response = complete(model, &context, options.duplicate()).await;
 
     assert_eq!(response.role, AssistantRole::Assistant);
     assert!(!response.content.is_empty());
@@ -172,7 +142,7 @@ async fn basic_text_generation(model: &Model, options: &StreamOptions) {
         .messages
         .push(user("Now say 'Goodbye test successful'"));
 
-    let second_response = complete(model, &context, clone_options(options)).await;
+    let second_response = complete(model, &context, options.duplicate()).await;
 
     assert_eq!(second_response.role, AssistantRole::Assistant);
     assert!(!second_response.content.is_empty());
@@ -198,7 +168,7 @@ async fn handle_tool_call(model: &Model, options: &StreamOptions) {
         tools: Some(vec![calculator_tool()]),
     };
 
-    let s = stream(model, &context, clone_options(options));
+    let s = stream(model, &context, options.duplicate());
     let mut has_tool_start = false;
     let mut has_tool_delta = false;
     let mut has_tool_end = false;
@@ -301,7 +271,7 @@ async fn handle_streaming(model: &Model, options: &StreamOptions) {
         messages: vec![user("Count from 1 to 3")],
         tools: None,
     };
-    let s = stream(model, &context, clone_options(options));
+    let s = stream(model, &context, options.duplicate());
     let mut text_started = false;
     let mut text_chunks = String::new();
     let mut text_completed = false;
@@ -337,7 +307,7 @@ async fn handle_thinking(model: &Model, options: &StreamOptions) {
         ))],
         tools: None,
     };
-    let s = stream(model, &context, clone_options(options));
+    let s = stream(model, &context, options.duplicate());
     let mut thinking_started = false;
     let mut thinking_chunks = String::new();
     let mut thinking_completed = false;
@@ -395,7 +365,7 @@ async fn handle_image(model: &Model, options: &StreamOptions) {
         tools: None,
     };
 
-    let response = complete(model, &context, clone_options(options)).await;
+    let response = complete(model, &context, options.duplicate()).await;
     assert!(!response.content.is_empty());
     let text = response
         .content
@@ -427,7 +397,7 @@ async fn multi_turn(model: &Model, options: &StreamOptions) {
     let max_turns = 5;
 
     for _turn in 0..max_turns {
-        let response = complete(model, &context, clone_options(options)).await;
+        let response = complete(model, &context, options.duplicate()).await;
         context.messages.push(Message::Assistant(response.clone()));
 
         let mut results: Vec<ToolResultMessage> = Vec::new();
@@ -470,7 +440,7 @@ async fn multi_turn(model: &Model, options: &StreamOptions) {
                         tool_name: tool_call.name.clone(),
                         content: vec![UserContentBlock::Text(TextContent {
                             kind_text: TextKind::Text,
-                            text: format_js_number(result),
+                            text: kiana_json::js_num::format_js_number(result),
                             text_signature: None,
                         })],
                         details: None,
@@ -502,11 +472,6 @@ async fn multi_turn(model: &Model, options: &StreamOptions) {
     assert!(!all_text_content.is_empty());
     assert!(all_text_content.contains("714"), "{all_text_content}");
     assert!(all_text_content.contains("887"), "{all_text_content}");
-}
-
-/// JS `String(number)`（`42 + 17` 的乘积是整数，避免 `714.0`）。
-fn format_js_number(value: f64) -> String {
-    kiana_json::js_num::format_js_number(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +762,7 @@ group!(
             )),
         );
         options.headers = Some(headers);
-        let mut thinking_options = clone_options(&options);
+        let mut thinking_options = options.duplicate();
         thinking_options
             .extra
             .insert("thinkingEnabled".into(), json!(true));
@@ -833,7 +798,7 @@ group!(
             )),
         );
         options.headers = Some(headers);
-        let mut thinking_options = clone_options(&options);
+        let mut thinking_options = options.duplicate();
         thinking_options
             .extra
             .insert("thinkingEnabled".into(), json!(true));
@@ -1190,7 +1155,7 @@ group!(
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
         handle_streaming(&llm, &options).await;
-        let mut thinking = clone_options(&options);
+        let mut thinking = options.duplicate();
         thinking.extra.insert("thinkingEnabled".into(), json!(true));
         handle_thinking(&llm, &thinking).await;
         multi_turn(&llm, &thinking).await;
@@ -1210,11 +1175,11 @@ group!(
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
         handle_streaming(&llm, &options).await;
-        let mut high = clone_options(&options);
+        let mut high = options.duplicate();
         high.extra.insert("thinkingEnabled".into(), json!(true));
         high.extra.insert("effort".into(), json!("high"));
         handle_thinking(&llm, &high).await;
-        let mut medium = clone_options(&options);
+        let mut medium = options.duplicate();
         medium.extra.insert("thinkingEnabled".into(), json!(true));
         medium.extra.insert("effort".into(), json!("medium"));
         handle_thinking(&llm, &medium).await;
@@ -1235,7 +1200,7 @@ group!(
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
         handle_streaming(&llm, &options).await;
-        let mut thinking = clone_options(&options);
+        let mut thinking = options.duplicate();
         thinking
             .extra
             .insert("reasoningEffort".into(), json!("high"));
@@ -1257,7 +1222,7 @@ group!(
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
         handle_streaming(&llm, &options).await;
-        let mut thinking = clone_options(&options);
+        let mut thinking = options.duplicate();
         thinking.extra.insert("thinkingEnabled".into(), json!(true));
         handle_thinking(&llm, &thinking).await;
         multi_turn(&llm, &thinking).await;
@@ -1277,7 +1242,7 @@ group!(
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
         handle_streaming(&llm, &options).await;
-        let mut thinking = clone_options(&options);
+        let mut thinking = options.duplicate();
         thinking
             .extra
             .insert("reasoningEffort".into(), json!("xhigh"));
@@ -1300,7 +1265,7 @@ group!(
         basic_text_generation(&llm, &options).await;
         handle_tool_call(&llm, &options).await;
         handle_streaming(&llm, &options).await;
-        let mut thinking = clone_options(&options);
+        let mut thinking = options.duplicate();
         thinking
             .extra
             .insert("reasoningEffort".into(), json!("xhigh"));

@@ -16,6 +16,7 @@
 //! `AgentSession::prepare_subagent()` / `AgentSession::resume_subagent()`。
 
 pub mod canonical_tool;
+pub mod claims;
 pub mod isolation;
 pub mod nested_scope;
 pub mod permissions;
@@ -38,8 +39,8 @@ pub use canonical_tool::{
 pub use isolation::{
     BaselineFile, BaselineSkip, IsolatedWorkspace, IsolationBackend, IsolationCapabilities,
     IsolationError, IsolationMode, IsolationOptions, NestedBaseline, NestedDelta, RepoBaseline,
-    SweepReport, WorkspaceBaseline, WorkspaceDelta, WorkspaceOwnership, apply_delta,
-    capture_baseline, capture_delta, create_workspace, list_ownership_records,
+    SweepReport, WorkspaceBaseline, WorkspaceDelta, WorkspaceDeltaSummary, WorkspaceOwnership,
+    apply_delta, capture_baseline, capture_delta, create_workspace, list_ownership_records,
     ownership_record_path, repository_root, sweep_ownership_records,
     sweep_ownership_records_with_keep, workspace_has_changes, workspace_has_ownership_record,
 };

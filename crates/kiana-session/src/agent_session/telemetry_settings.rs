@@ -4,15 +4,19 @@ use kiana_config::settings::schema::Settings;
 use kiana_telemetry::otel::{OtlpSignalConfig, TelemetrySettings};
 use serde_json::Value;
 
-/// Map the merged settings. The exporter resolves environment overrides separately.
+/// Map the merged settings and the in-process offline override. The exporter resolves environment
+/// overrides separately.
 pub fn from_settings(settings: &Settings) -> TelemetrySettings {
-    let mut resolved = TelemetrySettings::default();
+    let mut resolved = TelemetrySettings {
+        offline: kiana_core::config::offline_override_enabled(),
+        ..TelemetrySettings::default()
+    };
     let Some(input) = &settings.telemetry else {
         return resolved;
     };
 
     // These three keys are preserved by the config schema in the merged raw fields.
-    resolved.offline = input
+    resolved.offline |= input
         .extra
         .get("offline")
         .and_then(Value::as_bool)

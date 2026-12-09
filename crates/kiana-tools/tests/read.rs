@@ -35,9 +35,9 @@ fn golden() -> JsonValue {
     serde_json::from_str(&fs::read_to_string(path).expect("read golden")).expect("parse golden")
 }
 
-/// base64 解码（测试用；`kiana_tui` 暴露了 Node 兼容解码器）。
+/// base64 解码（测试用；复用 Node 兼容解码器）。
 fn base64_decode(value: &str) -> Vec<u8> {
-    kiana_tui::terminal_image::base64_decode(value)
+    kiana_core::base64_decode(value)
 }
 
 #[tokio::test]
@@ -52,6 +52,7 @@ async fn read_matches_the_reference_goldens() {
         Some(ReadToolOptions {
             // Keep exercising legacy byte truncation on the >100000-byte fixture.
             text: ReadTextSettings {
+                line_numbers: false,
                 max_output_tokens: Some(50_000),
                 ..options.text
             },

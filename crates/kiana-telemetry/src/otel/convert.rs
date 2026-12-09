@@ -27,7 +27,7 @@ use super::settings::OtlpSignal;
 use super::types::{
     AggregationTemporality, AnyValue, ArrayValue, Event as OtlpEvent, ExportLogsServiceRequest,
     ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge, Histogram as OtlpHistogram,
-    HistogramDataPoint, InstrumentationScope, KeyValue, KvlistValue, LogRecord, Metric,
+    HistogramDataPoint, InstrumentationScope, KeyValue, KvlistValue, Link, LogRecord, Metric,
     NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
     ScopeMetrics, ScopeSpans, SeverityNumber, Span, SpanKind, Status, StatusCode,
 };
@@ -255,7 +255,19 @@ pub fn span(stored: &StoredSpan) -> Span {
                 attributes: attributes(&event.attributes),
             })
             .collect(),
+        links: stored
+            .links
+            .iter()
+            .map(|link| Link {
+                trace_id: derive_trace_id(&link.trace_id),
+                span_id: derive_span_id(&link.span_id),
+                trace_state: None,
+                attributes: link.attributes.as_ref().map(attributes).unwrap_or_default(),
+                flags: None,
+            })
+            .collect(),
         status: status(stored),
+        flags: None,
     }
 }
 
@@ -308,6 +320,7 @@ fn histogram_point(measurement: &RecordedTelemetryMeasurement) -> HistogramDataP
         .position(|boundary| measurement.value <= *boundary)
         .unwrap_or(boundaries.len());
     bucket_counts[bucket] = "1".to_string();
+    let extreme = measurement.value.is_finite().then_some(measurement.value);
     HistogramDataPoint {
         attributes: attributes(&measurement.attributes),
         start_time_unix_nano: nanos.clone(),
@@ -316,6 +329,8 @@ fn histogram_point(measurement: &RecordedTelemetryMeasurement) -> HistogramDataP
         sum: Some(measurement.value),
         explicit_bounds: boundaries,
         bucket_counts,
+        min: extreme,
+        max: extreme,
     }
 }
 
@@ -647,6 +662,8 @@ mod tests {
         assert_eq!(point.count, "1");
         assert_eq!(point.explicit_bounds, vec![10.0, 100.0]);
         assert_eq!(point.bucket_counts, vec!["0", "1", "0"]);
+        assert_eq!(point.min, Some(50.0));
+        assert_eq!(point.max, Some(50.0));
         let tokens = metrics
             .iter()
             .find(|metric| metric.name == "kiana.tokens")

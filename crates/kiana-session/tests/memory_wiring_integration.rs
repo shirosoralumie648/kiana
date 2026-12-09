@@ -186,7 +186,7 @@ async fn memory_index_and_recall_are_wired_into_the_session() {
         assert!(memory_messages[0].contains("deploy-rule"));
 
         // 召回消息是 per-turn 参考数据，不能写进会话文件。
-        let entries = serde_json::to_string(&harness.session_entries()).expect("entries json");
+        let entries = common::json_text(&harness.session_entries()).expect("entries json");
         assert!(
             !entries.contains("memory-context"),
             "memory context leaked into the persisted transcript"

@@ -1,5 +1,0 @@
----
-source: crates/kiana-hooks/tests/hooks_input_v2.rs
-expression: output
----
-{"session_id":"sess-1","transcript_path":"/tmp/transcript.jsonl","cwd":"/project","hook_event_name":"PreToolUse","permission_mode":"default","agent_id":"a1","agent_type":"general","tool_name":"bash","tool_use_id":"call_1","tool_input":{"command":"git status"}}

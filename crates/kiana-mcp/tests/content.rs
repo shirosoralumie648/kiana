@@ -7,7 +7,8 @@
 
 use kiana_mcp::protocol_types::{
     CallToolResult, ContentAnnotations, ContentBlock, ImageContent, LlmContent, ResourceContents,
-    ResourceLinkContent, TextContent, to_llm_content,
+    ResourceLinkContent, TextContent, ToLlmContentOptions, to_annotated_llm_content,
+    to_llm_content, to_llm_content_with_options, try_to_llm_content, try_to_llm_content_from_value,
 };
 use serde_json::{Value, json};
 
@@ -80,11 +81,11 @@ fn passes_text_and_images_through_and_replaces_other_blocks_with_text() {
         json!([
             {"type": "text", "text": "hello"},
             {"type": "image", "data": "aW1n", "mimeType": "image/png"},
-            {"type": "text", "text": "[audio audio/wav omitted]"},
+            {"type": "text", "text": "[audio audio/wav (3 B) omitted]"},
             {"type": "text", "text": "a.txt: file:///a.txt"},
             {"type": "text", "text": "inline"},
             {"type": "image", "data": "Yw==", "mimeType": "image/png"},
-            {"type": "text", "text": "[binary resource file:///d.bin (unknown type) omitted]"},
+            {"type": "text", "text": "[binary resource file:///d.bin (unknown type, 1 B) omitted]"},
         ])
     );
 }
@@ -133,6 +134,44 @@ fn structured_content_undefined_never_falls_back() {
     assert_eq!(
         to_llm_content(&CallToolResult::default()),
         Vec::<LlmContent>::new()
+    );
+}
+
+#[test]
+fn user_only_blocks_do_not_expose_their_structured_result_as_a_fallback() {
+    let raw = json!({
+        "content": [{
+            "type": "text", "text": "User-only output", "annotations": {"audience": ["user"]}
+        }],
+        "structuredContent": {"result": "User-only output"}
+    });
+    let result: CallToolResult = serde_json::from_value(raw.clone()).unwrap();
+    assert!(to_llm_content(&result).is_empty());
+    assert!(try_to_llm_content(&result).unwrap().is_empty());
+    assert!(try_to_llm_content_from_value(&raw).unwrap().is_empty());
+    assert!(to_annotated_llm_content(&result, &ToLlmContentOptions::default()).is_empty());
+}
+
+#[test]
+fn raw_resource_links_keep_annotation_extensions_in_the_annotated_view() {
+    let link = json!({
+        "type": "resource_link",
+        "uri": "file:///data.csv",
+        "name": "data.csv",
+        "description": "Exported rows",
+        "annotations": {"audience": ["assistant"], "priority": 0.6, "display": {"group": "exports"}}
+    });
+    let result = CallToolResult::new(vec![ContentBlock::Other(link)]);
+    let annotated = to_annotated_llm_content(&result, &ToLlmContentOptions::default());
+    assert_eq!(
+        annotated[0].content,
+        LlmContent::text(
+            "data.csv: file:///data.csv (audience assistant, priority 0.6) — Exported rows"
+        )
+    );
+    assert_eq!(
+        annotated[0].annotations.as_ref().unwrap().extra["display"]["group"],
+        "exports"
     );
 }
 
@@ -246,7 +285,7 @@ fn unknown_and_malformed_blocks_use_the_ts_placeholder_values() {
 /// `content.ts` 生成（381 个去重输入，其中 52 个落在下面的 `excluded` 里）。
 ///
 /// 比较对象是 `JSON.stringify(toLlmContent(...))` 的**文本**，因此键序、`mimeType` 拼写与
-/// 占位字符串逐字一致。
+/// 占位字符串逐字一致。此用例关闭 MCP 元数据展示和受众筛选，以与 TS 输出比较。
 ///
 /// fixture 的 `excluded` 记录了被排除的 52 个输入：TS 的输出里某个字段的运行时值是
 /// `undefined`（例如 `{type:"image"}` 没有 `data`，序列化后整个 `data` 键消失），而
@@ -256,6 +295,10 @@ fn matches_the_typescript_reference_on_generated_corpus() {
     let raw = include_str!("fixtures/content_golden.json");
     let fixture: Value = serde_json::from_str(raw).expect("fixture is valid JSON");
     let cases = fixture["cases"].as_array().expect("cases array");
+    let options = ToLlmContentOptions {
+        filter_audience: false,
+        include_rich_metadata: false,
+    };
     let mut checked = 0usize;
     for case in cases {
         let input = &case["input"];
@@ -266,7 +309,7 @@ fn matches_the_typescript_reference_on_generated_corpus() {
         let result: CallToolResult = serde_json::from_value(input.clone())
             .unwrap_or_else(|error| panic!("fixture input must parse: {error}\n{input}"));
         let actual = kiana_json::js_object::stringify(
-            &serde_json::to_value(to_llm_content(&result)).unwrap(),
+            &serde_json::to_value(to_llm_content_with_options(&result, &options)).unwrap(),
         );
         assert_eq!(actual, expected, "input: {input}");
         checked += 1;
@@ -475,14 +518,9 @@ fn blob_resources_with_a_non_string_blob_round_trip_verbatim() {
     }
 }
 
-/// 评审 finding #4（major）：`resource.mimeType` 存在但不是字符串时，TS 抛
-/// `TypeError: resource.mimeType?.startsWith is not a function`（可选链只放行 `null`/缺失）。
-///
-/// [`to_llm_content`] 的签名冻结为 `-> Vec<LlmContent>`，不能抛；这里断言两件事：
-/// 1. [`try_to_llm_content`] 给出的 `TypeError` 信封文本是当前稳定契约（改动需同步测试）；
-/// 2. [`to_llm_content`] 降级成模板字面量的占位文本（而不是伪造一个 `(5)` 之类的 mime）。
+/// 严格入口指出无效的 MIME 字段，宽松入口仍返回占位文本。
 #[test]
-fn non_string_resource_mime_type_throws_like_typescript() {
+fn non_string_resource_mime_type_reports_the_invalid_field() {
     for mime in [json!(5), json!({}), json!([]), json!(true)] {
         let block =
             json!({"type": "resource", "resource": {"uri": "u", "mimeType": mime, "blob": "b"}});
@@ -496,7 +534,7 @@ fn non_string_resource_mime_type_throws_like_typescript() {
         assert_eq!(error.name(), "TypeError");
         assert_eq!(
             error.to_string(),
-            "resource.mimeType?.startsWith is not a function"
+            "The MCP server returned an invalid MIME type. The embedded resource mimeType field must be a string. Ask the server maintainer to return a valid media type or omit the field."
         );
 
         // 宽松版不抛：按 `String(mimeType)` 渲染占位文本。
@@ -516,7 +554,7 @@ fn non_string_resource_mime_type_throws_like_typescript() {
 /// `TypeError: (result.content ?? []).map is not a function`。
 ///
 /// `CallToolResult::from_value` 现在拒绝这种形状（`serde_json::from_value` 报错），
-/// [`try_to_llm_content_from_value`] 给出逐字的 TypeError。之前 `from_value` 把它读成空数组，
+/// [`try_to_llm_content_from_value`] 返回指出无效字段的 TypeError。之前 `from_value` 把它读成空数组，
 /// `to_llm_content` 于是返回 `structuredContent` 回退文本——对畸形服务器输出编造了另一个结果。
 #[test]
 fn non_array_content_is_rejected_instead_of_invented() {
@@ -534,7 +572,7 @@ fn non_array_content_is_rejected_instead_of_invented() {
         assert_eq!(error.name(), "TypeError");
         assert_eq!(
             error.to_string(),
-            "(result.content ?? []).map is not a function"
+            "The MCP server returned an invalid tool result. The content field must be an array of content blocks. Ask the server maintainer to return the blocks in an array."
         );
     }
     // `content: null` 与字段缺失仍然读成空数组（§30.12）。
@@ -572,12 +610,12 @@ fn assert_matches_ts_json(case: &Value) {
 }
 
 /// `toLlmContent` 抛错路径的完整差分测试：`tests/fixtures/content_edges.json` 的 `cases`
-/// （正常返回）与 `throws`（TypeError 逐字）两半都对照 TS 参考实现。
+/// （正常返回）对照 TS 参考实现，`throws` 比对当前诊断和原有 TypeError 类型。
 ///
 /// `try_to_llm_content_from_value` 是 `toLlmContent(result: Pick<…>)` 的对应物
 /// （接受**任意** JSON 值，因此 `content` 非数组、`result` 为 `null` 都能复刻）。
 #[test]
-fn raw_json_conversion_matches_the_typescript_throw_paths() {
+fn raw_json_conversion_preserves_values_and_reports_invalid_content() {
     let fixture = content_edges();
     let mut checked = 0usize;
 
@@ -654,7 +692,7 @@ fn mistyped_known_fields_round_trip_verbatim() {
                            "execution": 7, "outputSchema": "x", "_meta": 1}], "_meta": 1}),
     ];
     for raw in cases {
-        let text = serde_json::to_string(&raw).expect("input serializes");
+        let text = kiana_json::js_object::stringify(&raw);
         assert_round_trips_as::<kiana_mcp::protocol_types::ReadResourceResult>(&raw, &text);
         assert_round_trips_as::<kiana_mcp::protocol_types::ListResourcesResult>(&raw, &text);
         assert_round_trips_as::<kiana_mcp::protocol_types::ListResourceTemplatesResult>(
@@ -681,7 +719,9 @@ where
     assert_leaves_preserved(raw, &back, source);
     // `serde(flatten)` 在「类型化字段 + `extra` 同名键」时会写出**重复键**；`to_value` 会把它们
     // 静默合并，因此这里在逐字文本里按对象深度统计键名。
-    assert_no_duplicate_keys(&serde_json::to_string(&parsed).expect("serializes"), source);
+    let bytes = serde_json::to_vec(&parsed).expect("serializes");
+    let text = std::str::from_utf8(&bytes).expect("JSON serialization is UTF-8");
+    assert_no_duplicate_keys(text, source);
 }
 
 /// 逐字 JSON 文本里的重复对象键检测（每个对象内，每个键最多出现一次）。

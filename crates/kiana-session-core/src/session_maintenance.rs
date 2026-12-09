@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::session_manager::{FileEntry, SessionEntry, js_trim, parse_session_entries};
 use crate::session_retention::SessionRetentionSettings;
-use crate::session_writer_lease::lease_key;
+use crate::session_writer_lease::{
+    SessionFileLock, coordination_path_for, lease_key, lock_path_for,
+};
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
 const MANIFEST: &str = "manifest.json";
@@ -53,7 +55,7 @@ pub(crate) fn session_json_depth_supported(content: &str) -> bool {
     }
     true
 }
-
+/// Session discovery, planning, or retention errors.
 #[derive(Debug, thiserror::Error)]
 pub enum MaintenanceError {
     #[error("session maintenance is busy: {0}")]
@@ -75,7 +77,7 @@ pub enum MaintenanceError {
         rollback: Box<MaintenanceError>,
     },
 }
-
+/// Session file selected as a possible target of retention.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetentionCandidate {
     /// Path relative to the sessions directory, including the project directory when present.
@@ -83,13 +85,13 @@ pub struct RetentionCandidate {
     pub session_id: String,
     stamp: FileStamp,
 }
-
+/// Session retention actions calculated from policy and observed file metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetentionPlan {
     pub disabled: bool,
     pub candidates: Vec<RetentionCandidate>,
 }
-
+/// Retention outcome with planned, removed, and skipped counts, and the trash directory if used.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetentionSummary {
     pub planned: usize,
@@ -163,7 +165,6 @@ pub(crate) fn system_time_ms(time: SystemTime) -> i64 {
         Err(error) => -i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX),
     }
 }
-
 /// Enumerate the flat and one-level project layouts used by SessionManager.
 /// Hidden maintenance directories and links are excluded.
 pub(crate) fn session_files(
@@ -205,7 +206,7 @@ pub(crate) fn session_files(
     files.sort_unstable();
     Ok(files)
 }
-
+/// Computes session retention actions for the supplied policy and time.
 pub fn plan_session_retention(
     sessions_dir: impl AsRef<Path>,
     settings: &SessionRetentionSettings,
@@ -214,7 +215,7 @@ pub fn plan_session_retention(
 ) -> Result<RetentionPlan, MaintenanceError> {
     plan_session_retention_with_cancel(sessions_dir, settings, now_ms, active_session_ids, || false)
 }
-
+/// Computes a retention plan while checking for cancellation.
 pub fn plan_session_retention_with_cancel(
     sessions_dir: impl AsRef<Path>,
     settings: &SessionRetentionSettings,
@@ -336,6 +337,7 @@ fn has_protected_name(entries: &[FileEntry], keep_named: &[String]) -> bool {
     false
 }
 
+/// Applies the planned retention actions to eligible session files.
 pub fn apply_session_retention(
     sessions_dir: impl AsRef<Path>,
     plan: &RetentionPlan,
@@ -525,19 +527,17 @@ fn try_lock(path: &Path) -> Result<Option<FileLock>, MaintenanceError> {
 fn exclusive_writer_lock(
     root: &Path,
     relative: &Path,
-) -> Result<Option<FileLock>, MaintenanceError> {
-    // SessionWriterLease::acquire joins an existing in-process writer. Use a
-    // separate file description on its canonical sidecar to contend with all writers.
+) -> Result<Option<SessionFileLock>, MaintenanceError> {
     let path = root.join(relative);
     let expected = at(root, fs::canonicalize(root))?.join(relative);
     let key = lease_key(&expected);
     if key != expected {
         return Err(MaintenanceError::UnsafePath(path));
     }
-    let mut filename = std::ffi::OsString::from(".");
-    filename.push(key.file_name().unwrap_or_default());
-    filename.push(".lock");
-    try_lock(&key.with_file_name(filename))
+    check_regular_or_missing(&coordination_path_for(&key))?;
+    let lock_path = lock_path_for(&key);
+    check_regular_or_missing(&lock_path)?;
+    at(&lock_path, SessionFileLock::try_acquire(&key))
 }
 
 fn prepare_trash(root: &Path, files: Vec<TrashFile>) -> Result<PathBuf, MaintenanceError> {

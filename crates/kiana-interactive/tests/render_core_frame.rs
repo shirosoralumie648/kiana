@@ -217,11 +217,7 @@ fn alt_screen_golden_and_history_is_never_acked() {
             .bytes
             .starts_with(&format!("{ENTER_ALT_SCREEN}{BEGIN_SYNCHRONIZED_OUTPUT}"))
     );
-    assert!(
-        output
-            .bytes
-            .ends_with(&format!("{END_SYNCHRONIZED_OUTPUT}"))
-    );
+    assert!(output.bytes.ends_with(END_SYNCHRONIZED_OUTPUT));
     assert!(output.bytes.contains("row1"));
     assert_eq!(output.history_rows_written, 0);
     assert!(provider.acks.is_empty(), "备用屏不接受 history");
@@ -371,7 +367,7 @@ fn ten_thousand_line_transcript_survives_resize_cycles() {
         if output.history_rows_written == 0 {
             break;
         }
-        if frames % 7 == 0 {
+        if frames.is_multiple_of(7) {
             writer
                 .render(
                     &mut provider,

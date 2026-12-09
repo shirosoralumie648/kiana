@@ -23,7 +23,7 @@ use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use serde_json::json;
 use support::*;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 fn memory_auth() -> Arc<AuthStorage> {
     Arc::new(AuthStorage::in_memory(auth_data_from_value(json!({}))))
@@ -231,7 +231,7 @@ async fn registration_outside_a_tokio_runtime_still_reloads_models_json() {
     let models_path = dir.path().join("models.json");
     std::fs::write(
         &models_path,
-        serde_json::to_string(&json!({"providers": {}})).unwrap(),
+        kiana_json::stringify(&json!({"providers": {}})),
     )
     .expect("write models.json");
     let runtime = Arc::new(
@@ -249,7 +249,7 @@ async fn registration_outside_a_tokio_runtime_still_reloads_models_json() {
 
     std::fs::write(
         &models_path,
-        serde_json::to_string(&json!({
+        kiana_json::stringify(&json!({
             "providers": {
                 "background": {
                     "baseUrl": "https://background.test/v1",
@@ -262,8 +262,7 @@ async fn registration_outside_a_tokio_runtime_still_reloads_models_json() {
                     }]
                 }
             }
-        }))
-        .unwrap(),
+        })),
     )
     .expect("rewrite models.json");
 
@@ -293,13 +292,15 @@ async fn registration_outside_a_tokio_runtime_still_reloads_models_json() {
 fn publishing_provider(
     provider_id: &str,
     model: kiana_ai::types::Model,
+    published: Arc<Notify>,
 ) -> Arc<dyn kiana_ai::models::Provider> {
     TestProvider::dynamic(provider_id, always_configured_auth())
         .with_refresh_models(Arc::new(move |context: RefreshModelsContext| {
             let model = model.clone();
             let publish = context.publish;
+            let published = Arc::clone(&published);
             Box::pin(async move {
-                publish(ModelsPublication {
+                if publish(ModelsPublication {
                     persist: ModelsPublicationPersist::Entry(ModelsStoreEntry {
                         models: vec![AnyModel::Chat(model)],
                         raw_models: None,
@@ -310,8 +311,11 @@ fn publishing_provider(
                     }),
                     update: None,
                 })
-                .await
-                .map(|_| ())
+                .await?
+                {
+                    published.notify_one();
+                }
+                Ok(())
             })
         }))
         .into_provider()
@@ -334,10 +338,12 @@ async fn refresh_with_models_path(
         .await
         .expect("runtime"),
     );
+    let published = Arc::new(Notify::new());
     runtime
         .register_native_provider(publishing_provider(
             "store-probe",
             chat_model("store-probe", "published"),
+            Arc::clone(&published),
         ))
         .expect("register provider");
     runtime
@@ -348,6 +354,10 @@ async fn refresh_with_models_path(
         })
         .await
         .expect("refresh");
+    // Provider registration schedules a background refresh that can replace the explicit one.
+    tokio::time::timeout(Duration::from_secs(5), published.notified())
+        .await
+        .expect("at least one refresh publishes the catalog");
     runtime
 }
 

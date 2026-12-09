@@ -1,7 +1,9 @@
+//! Stable v3 protocol errors and the UI-facing recovery suggestions they carry.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-wire_enum!(ErrorCode {
+wire_enum!("Stable wire codes for failures in the v3 control protocol.", ErrorCode {
     AlreadyInitialized => "E_ALREADY_INITIALIZED",
     Backpressure => "E_BACKPRESSURE",
     Busy => "E_BUSY",
@@ -42,6 +44,7 @@ impl std::fmt::Display for ErrorCode {
 
 impl std::error::Error for ErrorCode {}
 
+/// Protocol failure with a stable code and optional structured details.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProtocolError {
     pub code: ErrorCode,
@@ -53,6 +56,7 @@ pub struct ProtocolError {
 }
 
 impl ProtocolError {
+    /// Constructs an error with the default fields associated with its code.
     pub fn new(code: ErrorCode) -> Self {
         Self {
             code,
@@ -69,6 +73,7 @@ impl ProtocolError {
         }
     }
 
+    /// Constructs a coded error with extra structured data for the client.
     pub fn with_data(code: ErrorCode, data: Value) -> Self {
         Self {
             data: Some(Box::new(data)),
@@ -77,7 +82,7 @@ impl ProtocolError {
     }
 }
 
-wire_enum!(UiState {
+wire_enum!("Stable display state associated with a v3 response.", UiState {
     Empty => "empty",
     Error => "error",
     Offline => "offline",
@@ -85,7 +90,7 @@ wire_enum!(UiState {
     Conflict => "conflict",
 });
 
-wire_enum!(EmptyReason {
+wire_enum!("Reason a requested projection contains no data.", EmptyReason {
     NoWork => "no_work",
     WorkDisabled => "work_disabled",
     NoPermission => "no_permission",
@@ -93,12 +98,14 @@ wire_enum!(EmptyReason {
     FilteredEmpty => "filtered_empty",
 });
 
+/// Action hint included when the client has a way to respond to an error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuggestedAction {
     pub command: String,
     pub label_key: String,
 }
 
+/// Display projection of a protocol error, including its trace and localized message data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiError {
     pub state: UiState,
@@ -111,6 +118,7 @@ pub struct UiError {
     pub suggested_action: Option<SuggestedAction>,
 }
 
+/// Typed argument used when rendering a localized protocol message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MessageArg {
@@ -121,6 +129,7 @@ pub enum MessageArg {
 }
 
 impl EmptyReason {
+    /// Converts the protocol error to a client display projection with a trace ID.
     pub fn ui_error(self, trace_id: String) -> UiError {
         let (command, label_key) = match self {
             Self::NoWork => ("work.open", "action.open_work"),

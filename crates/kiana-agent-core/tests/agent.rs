@@ -15,11 +15,15 @@ use kiana_agent_core::agent::{
     Agent, AgentInitialState, AgentListener, AgentOptions, AgentPrepareNextTurnFn,
     AgentPrepareNextTurnWithContextFn, Subscription,
 };
+use kiana_agent_core::loop_guard::{
+    DetectorThreshold, LoopDetectorKind, LoopGuard, LoopGuardConfig,
+};
+use kiana_agent_core::run_collector::AgentRunCollector;
 use kiana_agent_core::stream_fn::{clear_default_stream_fn, set_default_stream_fn};
 use kiana_agent_core::types::{
     AgentEvent, AgentMessage, AgentTool, AgentToolError, AgentToolExecute, AgentToolResult,
-    AgentToolUpdateCallback, AgentTurnContext, AgentTurnDecision, BoxFuture, FinishTurnFn,
-    JsonObject, JsonValue, QueueMode, StreamFn, ThinkingLevel,
+    AgentToolUpdateCallback, AgentTurnContext, AgentTurnDecision, BoxFuture, ConcurrencySafety,
+    FinishTurnFn, JsonObject, JsonValue, QueueMode, StreamFn, ThinkingLevel,
 };
 use kiana_ai::error::{AiError, AiErrorKind};
 use kiana_ai::event_stream::{AssistantMessageEventStream, create_assistant_message_event_stream};
@@ -460,7 +464,7 @@ async fn rejects_construction_when_no_default_stream_fn_is_configured() {
         .expect("must fail");
     assert_eq!(
         error.to_string(),
-        "No default stream function configured. Pass streamFn explicitly or call setDefaultStreamFn()."
+        "No default stream function configured. Set AgentOptions::stream_fn or call set_default_stream_fn()."
     );
 }
 
@@ -968,6 +972,183 @@ async fn emits_full_lifecycle_events_for_thrown_run_failures() {
     assert_eq!(agent.error_message().as_deref(), Some("provider exploded"));
 }
 
+#[tokio::test]
+async fn loop_guard_assistant_hard_stop_preserves_terminal_lifecycle_and_usage() {
+    assert_loop_guard_hard_stop(LoopDetectorKind::ConsecutiveToolCalls).await;
+}
+
+#[tokio::test]
+async fn loop_guard_tool_result_hard_stop_preserves_terminal_lifecycle_and_usage() {
+    assert_loop_guard_hard_stop(LoopDetectorKind::ExecutionFailureRepeat).await;
+}
+
+async fn assert_loop_guard_hard_stop(detector: LoopDetectorKind) {
+    let guard = Arc::new(Mutex::new(LoopGuard::new(
+        LoopGuardConfig::default().with_threshold(detector, DetectorThreshold::new(2, 2)),
+    )));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let stream_fn = stream_fn_with({
+        let requests = Arc::clone(&requests);
+        move |_model, _context, _options| {
+            let turn = requests.fetch_add(1, Ordering::SeqCst);
+            if turn >= 2 {
+                return done_stream(create_assistant_message("unexpected extra request"));
+            }
+            let mut message =
+                create_assistant_tool_use_message(vec![tool_call(&format!("call-{turn}"), "echo")]);
+            message.usage.input = 10 + turn as u64;
+            message.usage.output = 2;
+            message.usage.total_tokens = message.usage.input + message.usage.output;
+            message.usage.cost.total = if turn == 0 { 0.25 } else { 0.5 };
+            done_stream_with_reason(message, DoneReason::ToolUse)
+        }
+    });
+    let tool = if detector == LoopDetectorKind::ExecutionFailureRepeat {
+        agent_tool_with(
+            "echo",
+            "Return a tool failure",
+            Arc::new(|_id, _params, _signal, _on_update| {
+                Box::pin(async {
+                    Err(AgentToolError {
+                        message: "failed".into(),
+                        name: None,
+                        stack: None,
+                    })
+                })
+            }),
+        )
+    } else {
+        create_tool("echo")
+    };
+    let lifecycle = Arc::new(Mutex::new(Vec::new()));
+    let finished_turns = Arc::clone(&lifecycle);
+    let agent = Agent::new(AgentOptions {
+        initial_state: Some(AgentInitialState {
+            tools: Some(vec![tool]),
+            ..Default::default()
+        }),
+        stream_fn: Some(stream_fn),
+        finish_turn: Some(Arc::new(move |_turn, _signal| {
+            finished_turns.lock().unwrap().push("finish_turn");
+            Box::pin(async { None })
+        })),
+        loop_guard: Some(guard.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let collector = Arc::new(AgentRunCollector::new());
+    let observed = Arc::clone(&collector);
+    let observed_lifecycle = Arc::clone(&lifecycle);
+    let _subscription = agent.subscribe(listener(move |event, _signal| {
+        observed.observe_event(&event);
+        if matches!(
+            event,
+            AgentEvent::TurnEnd { .. } | AgentEvent::AgentEnd { .. }
+        ) {
+            observed_lifecycle.lock().unwrap().push(event.kind());
+        }
+        Box::pin(async {})
+    }));
+
+    tokio::time::timeout(Duration::from_secs(2), agent.prompt_text("run echo"))
+        .await
+        .expect("loop guard must finish the run")
+        .unwrap();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(guard.lock().unwrap().stopped().unwrap().kind, detector);
+    assert_eq!(
+        *lifecycle.lock().unwrap(),
+        [
+            "finish_turn",
+            "turn_end",
+            "finish_turn",
+            "turn_end",
+            "agent_end"
+        ]
+    );
+    assert!(collector.run_ended());
+    let summary = collector.summary();
+    assert_eq!(summary.chats.total, 2);
+    assert_eq!(summary.usage.total_tokens, 25);
+    assert_eq!(summary.cost.estimated_usd, 0.75);
+    let messages = agent.messages();
+    let assistants: Vec<_> = messages.iter().filter_map(assistant_of).collect();
+    assert_eq!(assistants.len(), 2);
+    let last = assistants.last().unwrap();
+    assert_eq!(last.usage.total_tokens, 13);
+    assert_eq!(last.usage.cost.total, 0.5);
+    assert_eq!(last.raw_stop_reason.as_deref(), Some("loopDetected"));
+    assert!(!agent.state().is_streaming);
+}
+
+#[tokio::test]
+async fn post_edit_reminder_is_request_only_and_agent_can_disable_it_after_reset() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let stream_fn = stream_fn_with(move |_model, context, _options| {
+        let mut requests = captured.lock().unwrap();
+        let index = requests.len();
+        requests.push(context);
+        if index % 2 == 0 {
+            done_stream_with_reason(
+                create_assistant_tool_use_message(vec![tool_call("edit-call", "write")]),
+                DoneReason::ToolUse,
+            )
+        } else {
+            done_stream(create_assistant_message("done"))
+        }
+    });
+    let agent = Agent::new(AgentOptions {
+        initial_state: Some(AgentInitialState {
+            system_prompt: Some("Stable system prompt".into()),
+            tools: Some(vec![create_tool("write")]),
+            ..Default::default()
+        }),
+        stream_fn: Some(stream_fn),
+        ..Default::default()
+    })
+    .unwrap();
+    agent.set_post_edit_reminder_threshold(Some(1));
+    agent.prompt_text("edit once").await.unwrap();
+    assert!(!agent.messages().iter().any(|message| {
+        matches!(message.as_standard(), Some(Message::User(user))
+            if matches!(&user.content, UserContent::Text(text) if text.contains("<post-edit-verification>")))
+    }));
+
+    agent.reset().unwrap();
+    assert_eq!(agent.system_prompt(), "Stable system prompt");
+    assert_eq!(roles(&agent.messages()), ["system"]);
+    agent.set_post_edit_reminder_threshold(None);
+    agent.prompt_text("edit again").await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let prefix = |request: &TranscriptContext| {
+        let first = request.as_context().messages.first().unwrap();
+        assert!(matches!(first, Message::System(_)));
+        serde_json::to_vec(first).unwrap()
+    };
+    let first_prefix = prefix(&requests[0]);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(prefix(request), first_prefix);
+        let reminders: Vec<_> = user_texts(request)
+            .into_iter()
+            .filter(|text| text.contains("<post-edit-verification>"))
+            .collect();
+        if index == 1 {
+            assert_eq!(reminders.len(), 1);
+            let Some(Message::User(tail)) = request.as_context().messages.last() else {
+                panic!("expected request-only user reminder at the end");
+            };
+            assert_eq!(tail.content, UserContent::Text(reminders[0].clone()));
+            assert!(reminders[0].starts_with("<system-reminder>"));
+        } else {
+            assert!(reminders.is_empty());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 11. should await async subscribers before prompt resolves
 // ---------------------------------------------------------------------------
@@ -1251,7 +1432,8 @@ async fn should_ignore_a_settled_parallel_tool_update_while_another_tool_is_stil
                 })
             })
         })
-    });
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
     let slow_tool = agent_tool_with("slow_tool", "Keeps the agent run active", {
         let slow_started = slow_started.clone();
         let release_slow = release_slow.clone();
@@ -1271,7 +1453,8 @@ async fn should_ignore_a_settled_parallel_tool_update_while_another_tool_is_stil
                 })
             })
         })
-    });
+    })
+    .with_concurrency_safety(|_| ConcurrencySafety::Shared);
     let stream_fn = done_stream_fn(create_assistant_tool_use_message(vec![
         tool_call("call-1", "settled_tool"),
         tool_call("call-2", "slow_tool"),
@@ -1522,7 +1705,7 @@ async fn should_throw_when_prompt_called_while_streaming() {
         .expect_err("second prompt must reject");
     assert_eq!(
         error.to_string(),
-        "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion."
+        "Agent is already processing a prompt. Use steer() or follow_up() to queue messages, or wait for completion."
     );
 
     // 清理：abort 停止流。

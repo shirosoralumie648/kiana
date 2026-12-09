@@ -22,7 +22,7 @@
 //!    `parseColor` 对非法输入的表现一致（TS 抛错，调用方按"无效颜色"处理）。
 //! 2. TS 的 `styleTextWithAnsi(text, fgAnsi, bgAnsi, options)` 收**已格式化的** ANSI 片段；
 //!    冻结签名是 `(text, options, mode)`，因此这里重新从 `options.fg`/`options.bg` 生成片段。
-//!    单元格检查（`kiana-theme` 的缓存色）走 [`style_text_with_parts`]，它保留 TS 的四参数形态。
+//!    单元格检查（[`crate::theme`] 的缓存色）走 [`style_text_with_parts`]，它保留 TS 的四参数形态。
 //!
 //! ## 数据流
 //!
@@ -293,7 +293,7 @@ pub fn parse_color(value: &str) -> Option<Color> {
 /// 256 色的 16 个基色。
 ///
 /// 固定查表，不查询终端实际调色板：同一个索引在任何终端上都映射到这里的 sRGB 值。
-const BASIC_COLORS: [RgbColor; 16] = [
+pub(crate) const BASIC_COLORS: [RgbColor; 16] = [
     RgbColor { r: 0, g: 0, b: 0 },
     RgbColor { r: 128, g: 0, b: 0 },
     RgbColor { r: 0, g: 128, b: 0 },
@@ -371,7 +371,7 @@ fn gray_values() -> &'static [f64; 24] {
 /// 3. `232..256`：24 级灰阶，灰度 `8 + (index - 232) * 10`（8, 18, …, 238）。
 ///
 /// 三段互不重叠，`u8` 索引保证不会越界。
-fn indexed_to_rgb(index: u8) -> RgbColor {
+pub(crate) fn indexed_to_rgb(index: u8) -> RgbColor {
     if index < 16 {
         return BASIC_COLORS[usize::from(index)];
     }
@@ -569,7 +569,7 @@ fn find_closest(values: &[f64], target: f64) -> usize {
 }
 
 /// `colorDistance(first, second)`；通道可以是分数（TS 的 `RgbColor` 是 number）。
-fn color_distance(first: [f64; 3], second: [f64; 3]) -> f64 {
+pub(crate) fn color_distance(first: [f64; 3], second: [f64; 3]) -> f64 {
     let dr = first[0] - second[0];
     let dg = first[1] - second[1];
     let db = first[2] - second[2];
@@ -577,7 +577,7 @@ fn color_distance(first: [f64; 3], second: [f64; 3]) -> f64 {
 }
 
 /// `rgbToAnsi256(color)`；`color` 是 0-255 的（可能带小数的）通道三元组。
-fn rgb_to_ansi256(color: [f64; 3]) -> u16 {
+pub(crate) fn rgb_to_ansi256(color: [f64; 3]) -> u16 {
     let (r, g, b) = (color[0], color[1], color[2]);
     // 1. 每个通道在 6 档色立方里找最近档位，得到候选的立方色。
     let r_index = find_closest(&CUBE_VALUES, r);
@@ -712,7 +712,7 @@ pub fn style_text_with_ansi(text: &str, options: &TextStyle, mode: TerminalColor
 
 /// 数字格式化（错误消息与调试输出用）。
 ///
-/// `kiana-theme` 的主题校验错误文案用它拼数字（见 `crates/kiana-theme/src/theme.rs`）。
+/// [`crate::theme`] 的主题校验错误文案用它拼数字。
 /// 委托给 `kiana_json::format_js_number`：有限值按 ECMAScript 的数字格式输出，但
 /// `NaN`/`±Infinity` 写成 `null`（`JSON.stringify` 语义），不是 `Number#toString` 的
 /// `NaN`/`Infinity`；`-0` 也写成 `0`。

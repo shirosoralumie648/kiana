@@ -392,9 +392,12 @@ fn describe_extension_uses_redacted_source_and_origin_literals() {
         ),
         handlers: Default::default(),
         tools: Default::default(),
+        #[cfg(feature = "tui")]
         message_renderers: Default::default(),
+        #[cfg(feature = "tui")]
         tool_renderers: None,
         markdown_transformer: None,
+        #[cfg(feature = "tui")]
         entry_renderers: None,
         commands: Default::default(),
         flags: Default::default(),
@@ -1161,7 +1164,7 @@ fn session_entry_data_serializes_in_ts_field_order() {
         path: None,
     };
     assert_eq!(
-        serde_json::to_string(&data).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&data).expect("serialize")),
         r#"{"id":"r1","createdAt":"2026-01-01T00:00:00.000Z","hint":null,"sessionIncluded":true,"summaryIncluded":false,"delivery":"upload"}"#
     );
 
@@ -1172,7 +1175,7 @@ fn session_entry_data_serializes_in_ts_field_order() {
         ..data
     };
     assert_eq!(
-        serde_json::to_string(&zipped).expect("serialize"),
+        kiana_json::stringify(&serde_json::to_value(&zipped).expect("serialize")),
         r#"{"id":"r1","createdAt":"2026-01-01T00:00:00.000Z","hint":"crash","sessionIncluded":true,"summaryIncluded":false,"delivery":"zip","path":"/tmp/report.zip"}"#
     );
 }

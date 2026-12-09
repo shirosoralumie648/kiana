@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use kiana_sandbox::{
-    SandboxBackend, SandboxDegradation, SandboxError, SandboxLaunchConfig, SandboxManager,
-    SandboxPlatform, SandboxPolicy, SandboxProbe, SandboxType, SpawnOptions,
+    NetworkPolicy, SandboxBackend, SandboxDegradation, SandboxError, SandboxLaunchConfig,
+    SandboxManager, SandboxPlatform, SandboxPolicy, SandboxProbe, SandboxReadScope, SandboxType,
+    SpawnOptions,
 };
 
 const WORKSPACE: &str = "/workspace";
@@ -66,6 +67,81 @@ fn auto_falls_back_to_landlock_with_degradation() {
             unprotected_subpaths: vec![workspace.join(".git"), workspace.join(".kiana")],
         }),
     );
+}
+
+#[test]
+fn summaries_show_read_write_denials_network_and_the_effective_backend() {
+    let denied = PathBuf::from(WORKSPACE).join("private-config");
+    let policy =
+        SandboxPolicy::workspace_write(WORKSPACE).with_unreadable_paths(vec![denied.clone()]);
+    let configured = policy.summary();
+    assert_eq!(configured.backend, None);
+    assert_eq!(configured.available, None);
+    assert_eq!(configured.read_scope, SandboxReadScope::Policy);
+    assert_eq!(configured.writable_roots, [PathBuf::from(WORKSPACE)]);
+    assert!(configured.unreadable_paths.contains(&denied));
+    assert_eq!(configured.network, Some(NetworkPolicy::Disabled));
+    let text = configured.to_string();
+    for part in [
+        "workspace-write",
+        "backend not selected",
+        "Read",
+        "Writable roots",
+        "Unreadable paths",
+        "private-config",
+        "Network — disabled",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    let degraded = manager(SandboxBackend::Auto, linux_probe(false, true)).summary();
+    assert!(degraded.degraded);
+    assert!(
+        degraded
+            .landlock_degradation_warning
+            .as_deref()
+            .unwrap()
+            .contains("/workspace/.git")
+    );
+    assert_eq!(degraded.backend, Some(SandboxType::LinuxLandlock));
+    assert_eq!(degraded.available, Some(true));
+    assert_eq!(degraded.read_scope, SandboxReadScope::LandlockAllowlist);
+    assert_eq!(degraded.protects_read_only_subpaths, Some(false));
+    assert!(degraded.private_temp);
+    let text = degraded.to_string();
+    for part in [
+        "linux-landlock",
+        "degraded",
+        "cannot enforce",
+        ".git",
+        "private and writable",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn summaries_distinguish_explicit_disabling_from_unavailable_backends() {
+    let disabled =
+        SandboxManager::with_type(SandboxType::None, SandboxPolicy::read_only(), WORKSPACE)
+            .unwrap()
+            .summary();
+    assert_eq!(disabled.available, Some(true));
+    assert_eq!(disabled.read_scope, SandboxReadScope::Unrestricted);
+    assert!(disabled.application_path_guards_only);
+    assert!(!disabled.unreadable_paths.is_empty());
+    assert!(disabled.landlock_degradation_warning.is_none());
+    assert_eq!(disabled.network, Some(NetworkPolicy::FullAccess));
+    assert!(disabled.to_string().contains("Write — unrestricted"));
+    assert!(disabled.to_string().contains("File tool path guards"));
+
+    let fail_closed = manager(SandboxBackend::Auto, linux_probe(false, false)).summary();
+    assert_eq!(fail_closed.available, Some(false));
+    assert_eq!(fail_closed.read_scope, SandboxReadScope::NoExecution);
+    assert_eq!(fail_closed.network, None);
+    let text = fail_closed.to_string();
+    assert!(text.contains("commands blocked"), "{text}");
+    assert!(text.contains("Network — blocked"), "{text}");
 }
 
 #[test]

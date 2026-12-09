@@ -1,20 +1,14 @@
-//! `utils/estimate.ts`——上下文 token 估算。
+//! 上下文 token 估算。
 //!
-//! TS: `packages/ai/src/utils/estimate.ts`。
-//!
-//! 全部是纯函数：字符数按 **UTF-16 code unit** 计（`ARCHITECTURE.md` §4.6，TS 的 `string.length`
-//! 语义），token 数按 `ceil(chars / 3.5)`；图片按 4800 字符估算。
-//!
-//! 使用方见 `spec/ai-core.md` §2.2 的上下文窗口管理：`estimateContextTokens()` 优先用最近一次
-//! 适用 assistant 消息的 `usage`，再叠加其后的消息。
+//! 优先用最近一次适用的 assistant 消息的 `usage`，再叠加其后的消息。估算文本时按 Unicode
+//! 码位加权，图片仍使用固定预算。
 //!
 //! # 为什么需要估算
 //!
 //! 真实 token 数只有 provider 返回的 `usage` 才知道；但在**发请求之前**就要决定还能留多少输出
 //! 预算（`api::simple_options::clamp_max_tokens_to_context` 用
-//! `contextWindow - estimate.tokens - 4096`），只能按字符数估算。3.5 字符/token 与图片 4800
-//! 字符都是 TS 侧固定的启发式常数，**不是分词器**：结果只用于预算夹取与压缩阈值，
-//! 不应作为面向用户的精确计量。
+//! `contextWindow - estimate.tokens - 4096`）。权重采用保守的启发式，只用于预算夹取与压缩
+//! 阈值，精确计量以服务端分词为准。
 //!
 //! # 两种数据来源
 //!
@@ -25,9 +19,6 @@
 //! # 调用方
 //!
 //! - `api::simple_options::clamp_max_tokens_to_context`：用 `tokens` 夹取输出预算。
-//! - `kiana-durable` 的压缩流程：用 `estimate_message_tokens` 计算保留区 token 数。
-//! - `tests/context_estimate.rs` 逐值复刻 TS 测试 `packages/ai/test/context-estimate.test.ts`
-//!   的期望值（含 3.5 字符/token 与 4096 安全余量）。
 //!
 //! 「适用」的判定见 [`estimate_context_tokens_for_messages`] 与内部
 //! `get_last_assistant_usage_info`：timestamp 不早于它之前的任何消息、`stop_reason` 不是
@@ -36,8 +27,6 @@
 //!
 //! # 重要约束
 //!
-//! - 所有长度都是 **UTF-16 code unit**（`encode_utf16().count()`），与 TS 的 `string.length`
-//!   一致：一个 emoji 计 2，不能改用 `chars().count()` 或字节数。
 //! - 只有**已归一化**的 [`TranscriptContext`] 才保证 system prompt 与 tools 已并入首条
 //!   system 消息。按 [`Context`] 重载的 [`estimate_context_tokens_for_context`] 只读
 //!   `messages`，未归一化的 `system_prompt`/`tools` 会被漏计；调用前先走
@@ -51,6 +40,7 @@ use crate::types::{
     UserContentBlock,
 };
 use crate::utils::text::{TextBlock, get_system_message_text};
+use kiana_json::js_object::stringify;
 
 /// `ContextUsageEstimate`。
 ///
@@ -68,12 +58,14 @@ pub struct ContextUsageEstimate {
     pub last_usage_index: Option<usize>,
 }
 
-/// 每个 token 的字符数（TS: `CHARS_PER_TOKEN = 3.5`）。
-///
-/// 这是启发式平均值，不是任何模型的真实分词比例；改动会同时影响
-/// `clamp_max_tokens_to_context` 的预算与压缩阈值，并改变多个测试的期望值。
-pub const CHARS_PER_TOKEN: f64 = 3.5;
-/// 图片的等效字符数（TS: `ESTIMATED_IMAGE_CHARS = 4800`）。
+// Fixed-point units keep the ASCII baseline exact and allow one rounding step per message.
+const TOKEN_UNITS: u64 = 70;
+const ASCII_TEXT_UNITS: u64 = 20;
+const HALF_TOKEN_UNITS: u64 = TOKEN_UNITS / 2;
+
+/// 每个 token 的普通 ASCII 字符数，供预算作保守估算。
+pub const CHARS_PER_TOKEN: f64 = TOKEN_UNITS as f64 / ASCII_TEXT_UNITS as f64;
+/// 图片对应的普通 ASCII 字符数。
 ///
 /// 图片块不读取实际内容（尺寸、格式、编码都不看），统一按 4800 字符折算。
 pub const ESTIMATED_IMAGE_CHARS: usize = 4800;
@@ -91,54 +83,60 @@ pub fn calculate_context_tokens(usage: &Usage) -> u64 {
     usage.input + usage.output + usage.cache_read + usage.cache_write
 }
 
-/// TS 的 `string.length`：UTF-16 code unit 数。
-///
-/// `encode_utf16().count()` 每次都会重新遍历并编码字符串（线性成本）；本模块的调用点都是
-/// 一次性估算，没有做缓存。
-fn js_length(text: &str) -> usize {
-    text.encode_utf16().count()
+fn text_token_units(text: &str) -> u64 {
+    text.chars()
+        .map(|character| match character {
+            // Word characters and whitespace keep the existing prose estimate. Dense code and
+            // JSON punctuation cost about one token per two characters.
+            _ if character.is_ascii_punctuation() => HALF_TOKEN_UNITS,
+            _ if character.is_ascii() => ASCII_TEXT_UNITS,
+            // Han ideographs average around 1.6 tokens each in the conservative budget.
+            '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => 112,
+            // Rare Han ideographs in the supplementary planes are more expensive to tokenize.
+            '\u{20000}'..='\u{2ee5f}' | '\u{2f800}'..='\u{2fa1f}' | '\u{30000}'..='\u{33fff}' => {
+                140
+            }
+            // Hiragana, katakana (including small and halfwidth forms), and CJK punctuation.
+            '\u{3000}'..='\u{30ff}'
+            | '\u{31f0}'..='\u{31ff}'
+            | '\u{ff01}'..='\u{ff9f}'
+            | '\u{1aff0}'..='\u{1b16f}' => TOKEN_UNITS,
+            // Hangul syllables and jamo, including compatibility and halfwidth forms.
+            '\u{1100}'..='\u{11ff}'
+            | '\u{3130}'..='\u{318f}'
+            | '\u{a960}'..='\u{a97f}'
+            | '\u{ac00}'..='\u{d7ff}'
+            | '\u{ffa0}'..='\u{ffdc}' => 84,
+            // Emoji symbols can span multiple tokens. Keep a separate budget for joiners and
+            // presentation selectors since an emoji sequence can be split by the tokenizer.
+            '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}' => 140,
+            '\u{200d}' | '\u{fe0e}'..='\u{fe0f}' => TOKEN_UNITS,
+            _ => HALF_TOKEN_UNITS * character.len_utf8() as u64,
+        })
+        .sum()
 }
 
-/// `safeJsonStringify(value)`：`JSON.stringify`，异常时为 `"[unserializable]"`。
-///
-/// `serde_json::Value` 不能表示 `undefined`，也不会因循环引用抛错，因此只需走
-/// [`kiana_json::js_object::stringify`]（与 JS 的键序/数字格式一致）。TS 的
-/// `JSON.stringify(value) ?? "undefined"` 与 `catch -> "[unserializable]"` 两条回退分支在
-/// Rust 侧不可达。
-fn safe_json_stringify(value: &serde_json::Value) -> String {
-    kiana_json::js_object::stringify(value)
+fn user_block_token_units(blocks: &[UserContentBlock]) -> u64 {
+    blocks
+        .iter()
+        .map(|block| match block {
+            UserContentBlock::Text(text) => text_token_units(&text.text),
+            UserContentBlock::Image(_) => ESTIMATED_IMAGE_CHARS as u64 * ASCII_TEXT_UNITS,
+        })
+        .sum()
 }
 
-/// `estimateTextAndImageContentChars(content)`。
-///
-/// 字符串内容直接取长度；块数组里 text 块取文本长度、image 块固定按
-/// [`ESTIMATED_IMAGE_CHARS`] 计。块数组**不**序列化成 JSON，因此 `type` 等字段不计入。
-fn estimate_text_and_image_content_chars(content: &UserContent) -> usize {
-    match content {
-        UserContent::Text(text) => js_length(text),
-        UserContent::Blocks(blocks) => blocks
-            .iter()
-            .map(|block| match block {
-                UserContentBlock::Text(text) => js_length(&text.text),
-                UserContentBlock::Image(_) => ESTIMATED_IMAGE_CHARS,
-            })
-            .sum(),
-    }
-}
-
-/// `estimateTextTokens(text)`：`Math.ceil(text.length / 3.5)`。
-///
-/// 空串得到 0；结果按 UTF-16 长度向上取整，不使用任何模型分词器。
+/// 按 Unicode 码位加权估算文本的 token 数，结果向上取整。空串得到 0。
 pub fn estimate_text_tokens(text: &str) -> u64 {
-    (js_length(text) as f64 / CHARS_PER_TOKEN).ceil() as u64
+    text_token_units(text).div_ceil(TOKEN_UNITS)
 }
 
-/// `estimateTextAndImageContentTokens(content)`。
-///
-/// 先把所有块的字符数**求和再取整**（与 `ceil(total / 3.5)` 一致），不是逐块 `ceil` 后相加，
-/// 否则每块都会向上取整、总量被放大。
+/// 估算文本及图片内容，求和后统一取整，避免短文本块反复取整而抬高总量。
 pub fn estimate_text_and_image_content_tokens(content: &UserContent) -> u64 {
-    (estimate_text_and_image_content_chars(content) as f64 / CHARS_PER_TOKEN).ceil() as u64
+    match content {
+        UserContent::Text(text) => estimate_text_tokens(text),
+        UserContent::Blocks(blocks) => user_block_token_units(blocks).div_ceil(TOKEN_UNITS),
+    }
 }
 
 /// `estimateToolsTokens(tools)`。
@@ -150,7 +148,7 @@ fn estimate_tools_tokens(tools: &serde_json::Value) -> u64 {
     match tools {
         serde_json::Value::Array(items) if items.is_empty() => 0,
         serde_json::Value::Null => 0,
-        other => estimate_text_tokens(&safe_json_stringify(other)),
+        other => estimate_text_tokens(&stringify(other)),
     }
 }
 
@@ -175,11 +173,8 @@ fn estimate_system_tools(message: &SystemMessage) -> u64 {
 ///
 /// - `system`：`estimateTextTokens(getSystemMessageText(m))` 加上 `toolsAdded`/`toolsRemoved`
 ///   的 JSON 估算；system prompt 的 sections 已由 `get_system_message_text` 拼接在内。
-/// - `user` / `toolResult`：文本 + 图片的字符估算；`toolResult` 把内容块克隆成
-///   `UserContent::Blocks` 后复用同一路径（这是每次调用的一次深拷贝）。
-/// - `assistant`：text 计 `text.length`、thinking 计 `thinking.length`、toolCall 计
-///   `name.length + JSON.stringify(arguments).length`，最后**整体**取一次
-///   `ceil(chars / 3.5)`（不是每块各自取整）。
+/// - `user` / `toolResult`：加总文本及图片的估算权重后向上取整。
+/// - `assistant`：加总 text、thinking、toolCall 名称及其参数 JSON 的估算权重后向上取整。
 ///
 /// `assistant.usage` 不参与本函数：usage 的处理在
 /// [`estimate_context_tokens_for_messages`] 里，避免同一份用量被重复计入。
@@ -190,26 +185,25 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
         }
         Message::User(user) => estimate_text_and_image_content_tokens(&user.content),
         Message::ToolResult(result) => {
-            estimate_text_and_image_content_tokens(&UserContent::Blocks(result.content.clone()))
+            user_block_token_units(&result.content).div_ceil(TOKEN_UNITS)
         }
         Message::Assistant(assistant) => {
-            let mut chars = 0usize;
-            // 每个块只累加字符数，最后统一向上取整（与 TS 的 Math.ceil 位置一致）。
-            for block in &assistant.content {
-                match block {
-                    AssistantContentBlock::Text(text) => chars += js_length(&text.text),
+            let units: u64 = assistant
+                .content
+                .iter()
+                .map(|block| match block {
+                    AssistantContentBlock::Text(text) => text_token_units(&text.text),
                     AssistantContentBlock::Thinking(thinking) => {
-                        chars += js_length(&thinking.thinking)
+                        text_token_units(&thinking.thinking)
                     }
                     AssistantContentBlock::ToolCall(call) => {
-                        chars += js_length(&call.name);
-                        chars += js_length(&safe_json_stringify(&serde_json::Value::Object(
-                            call.arguments.clone().into_iter().collect(),
-                        )));
+                        let arguments =
+                            serde_json::Value::Object(call.arguments.clone().into_iter().collect());
+                        text_token_units(&call.name) + text_token_units(&stringify(&arguments))
                     }
-                }
-            }
-            (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+                })
+                .sum();
+            units.div_ceil(TOKEN_UNITS)
         }
     }
 }
@@ -323,28 +317,86 @@ pub fn estimate_context_tokens_for_context(context: &Context) -> ContextUsageEst
 
 /// 供其他模块复用的 `TextBlock` 适配（`text.rs` 已有的联合视图）。
 ///
-/// 只累加 [`TextBlock::Text`](crate::utils::text::TextBlock) 的文本长度，`Other`
-/// （image/thinking/toolCall）一律忽略；结果同样按 `ceil(chars / 3.5)` 取整。
+/// 只估算 [`TextBlock::Text`](crate::utils::text::TextBlock) 的文本，忽略 `Other`
+/// （image/thinking/toolCall）。
 pub fn estimate_text_blocks(blocks: &[TextBlock<'_>]) -> u64 {
-    let mut chars = 0usize;
-    for block in blocks {
-        if let TextBlock::Text(text) = block {
-            chars += js_length(text);
-        }
-    }
-    (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+    let units: u64 = blocks
+        .iter()
+        .map(|block| match block {
+            TextBlock::Text(text) => text_token_units(text),
+            TextBlock::Other => 0,
+        })
+        .sum();
+    units.div_ceil(TOKEN_UNITS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{AssistantMessage, ImageContent, TextContent, ThinkingContent, ToolCall};
 
     #[test]
-    fn counts_utf16_code_units_like_js_string_length() {
-        // "😀" 在 JS 里 length 是 2。
-        assert_eq!(estimate_text_tokens("😀"), 1);
-        assert_eq!(js_length("😀"), 2);
-        assert_eq!(js_length("abc"), 3);
-        assert_eq!(estimate_text_tokens(&"a".repeat(7)), 2);
+    fn estimates_english_and_mixed_chinese_text() {
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert_eq!(estimate_text_tokens("OpenAI tokenizer test"), 6);
+        assert_eq!(estimate_text_tokens("调用 API，然后检查结果。"), 16);
+    }
+
+    #[test]
+    fn weights_kana_hangul_supplementary_han_and_emoji() {
+        assert_eq!(estimate_text_tokens("普通中文"), 7);
+        assert_eq!(estimate_text_tokens("かなカナ"), 4);
+        assert_eq!(estimate_text_tokens("한글"), 3);
+        assert_eq!(estimate_text_tokens("𠀀𠀁"), 4);
+        assert_eq!(estimate_text_tokens("😀🧑‍💻"), 7);
+    }
+
+    #[test]
+    fn estimates_punctuation_heavy_code_and_assistant_tool_arguments() {
+        let code = r#"{"x":[1,2],"ok":true}"#;
+        assert!(estimate_text_tokens(code) > estimate_text_tokens(&"a".repeat(code.len())));
+
+        let assistant = Message::Assistant(AssistantMessage {
+            content: vec![
+                AssistantContentBlock::Text(TextContent {
+                    text: "中".into(),
+                    ..Default::default()
+                }),
+                AssistantContentBlock::Thinking(ThinkingContent {
+                    thinking: "文".into(),
+                    ..Default::default()
+                }),
+                AssistantContentBlock::ToolCall(ToolCall {
+                    name: "find".into(),
+                    arguments: [("q".into(), serde_json::Value::String("路径".into()))].into(),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(estimate_message_tokens(&assistant), 12);
+    }
+
+    #[test]
+    fn rounds_text_blocks_together_and_keeps_the_image_budget() {
+        let text = [
+            TextBlock::Text("a"),
+            TextBlock::Other,
+            TextBlock::Text("中文"),
+        ];
+        assert_eq!(estimate_text_blocks(&text), estimate_text_tokens("a中文"));
+
+        let content = UserContent::Blocks(vec![
+            UserContentBlock::Text(TextContent {
+                text: "中".into(),
+                ..Default::default()
+            }),
+            UserContentBlock::Image(ImageContent::default()),
+            UserContentBlock::Text(TextContent {
+                text: "a".into(),
+                ..Default::default()
+            }),
+        ]);
+        assert_eq!(estimate_text_and_image_content_tokens(&content), 1374);
     }
 }

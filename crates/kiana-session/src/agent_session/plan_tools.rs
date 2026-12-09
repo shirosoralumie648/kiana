@@ -10,7 +10,7 @@ use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
 use kiana_config::settings::{PlanMode, PlanTracking, PlanningSettings};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
@@ -344,6 +344,7 @@ impl Core {
             prompt_snippet: None,
             prompt_guidelines: None,
             constrained_sampling: None,
+            #[cfg(feature = "tui")]
             render_shell: None,
             prepare_arguments: None,
             output_schema: None,
@@ -358,7 +359,9 @@ impl Core {
                 core: lock(&self.self_ref).clone(),
                 tool,
             }),
+            #[cfg(feature = "tui")]
             render_call: None,
+            #[cfg(feature = "tui")]
             render_result: None,
         }
     }

@@ -19,6 +19,7 @@ pub struct DirectoryKeyring {
     reads: AtomicUsize,
     writes: AtomicUsize,
     unavailable: AtomicBool,
+    pub locked: AtomicBool,
     corrupt_next_write: AtomicBool,
 }
 
@@ -31,6 +32,7 @@ impl DirectoryKeyring {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             unavailable: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
             corrupt_next_write: AtomicBool::new(false),
         }
     }
@@ -71,6 +73,9 @@ impl DirectoryKeyring {
     }
 
     fn ensure_available(&self) -> Result<(), KeyringError> {
+        if self.locked.load(Ordering::Relaxed) {
+            return Err(KeyringError::Locked);
+        }
         if self.unavailable.load(Ordering::Relaxed) {
             return Err(KeyringError::Unavailable("backend offline".into()));
         }

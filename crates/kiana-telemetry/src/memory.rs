@@ -7,12 +7,12 @@
 //!
 //! - **身份注册表**：TS 用模块级 `WeakMap<TelemetryContext, TelemetryCarrier>`，跨实例可见。
 //!   Rust 不能把 trait object 作为 map 键，且冻结的 [`TelemetryContext`] 没有 `identity()`，
-//!   因此这里用**进程级** `LazyLock<Mutex<HashMap<(trace, span), TelemetryCarrier>>>`，
+//!   因此这里用**进程级** `LazyLock<Mutex<IndexMap<(trace, span), TelemetryCarrier>>>`，
 //!   键取自 [`TelemetryContext::span_context_id`] 的 `trace_id` + `span_id`。
 //!   注册发生在 span 创建与 `extract` 时；`inject` / link / exemplar 只解析已注册的上下文。
 //!   根上下文、惰性 span 与 no-op span 返回哨兵标识（空字符串），永不注册。
-//! - **不变量**：已结算 span 仍留在注册表里（迟到的 `addLink` / `inject` 仍有效）；注册表
-//!   进程内增长（TS 的 WeakMap 会被 GC），可接受并在此声明。
+//! - **不变量**：carrier 在 span 结算后保留至被淘汰，在此期间仍可供迟到的 `addLink` / `inject`
+//!   查询。注册表最多保留 4096 条，超出时按 FIFO 淘汰最早登记的条目。
 //! - **时钟**：`Date.now()` / `performance.now()` 通过 [`Clock`] 注入，测试可替换。
 //! - **`Number(span)`**：`extract` 的本地父 id 用 JS `Number()` 语义（见 `jsval` 模块）。
 //! - **字符串序**：`storedSpans` / `findTraces` 的 id 平局判定用 JS 的 UTF-16 code unit 比较
@@ -27,15 +27,9 @@
 //!   Rust 的 `slice::sort_by` 会 **panic**（"user-provided comparison function does not
 //!   correctly implement a total order"），而 `sort_unstable_by`/稳定排序的顺序也与 V8 不同。
 //!   移植 TimSort 后两侧逐元素一致（含 104 个黄金向量与 4000 组随机用例的对照）。
-//! - **取消（与 TS 的 `finally` 对齐）**：TS 的 `startInMemorySpan` 只在 `try` 块的 `await
-//!   callback(span)` **完成**时执行 `finally` 结算；若调用方丢弃 promise 且被 await 的 inner
-//!   work 永不完成，`finally` 永不运行，该 span 永久保持 `settled = false`，因此被 `storedSpans`
-//!   （`findTraces` / `getTrace`）的 `settled` 过滤排除，只有 `getSpans()` 还能看到它。
-//!   Rust 侧丢弃 `start_span(...)` 返回的 future 时回调 future 一并被 drop、`await` 永远不会
-//!   「完成」，因此**不结算**（`settled = false`）—— 与 TS 的「abandoned promise」同一可观察
-//!   结果。不要在 `Drop` 里补结算：那会让被取消/超时的调用以 `ok` 截断 span 的形态出现在 store
-//!   里，而 TS 不会。需要「保证结算」的调用方应让 future 跑完（必要时用后台任务 +
-//!   `CancellationToken` 取消回调内部的工作，而不是丢弃 outer future）。
+//! - **取消**：丢弃 `start_span(...)` 返回的 future 会取消回调。与 TS 的 `finally` 一致，
+//!   仅完成的回调会结算并出现在 `findTraces` / `getTrace` 中。绑定导出器后，取消的 span
+//!   立即移除；仅在内存中保留时，`getSpans()` 仍可查询取消的 span，直到它按创建顺序被淘汰。
 //! - **cursor 的错误**：TS 侧两类失败的**错误名**是契约的一部分，这里逐一对齐：
 //!   非法 cursor 由 `JSON.parse` 抛 `SyntaxError`（[`TelemetryError::with_name`] 记 `"SyntaxError"`）；
 //!   `limit` 使 `slice(0, limit)` 得到空页后读 `traces.at(-1).spans` 抛 `TypeError`
@@ -74,8 +68,8 @@
 //! - `Inner` 强引用 `RecorderIdentity`，`RecorderIdentity` 只弱引用 `Inner`，避免
 //!   `Arc` 环。`metrics()` / `propagation()` 返回的能力句柄与 `extract` 的根共用同一个
 //!   `Arc<RecorderIdentity>`（对应 TS 里的 `this`，可用 `Arc::ptr_eq` 验证）。
-//! - 进程级 `CONTEXT_CARRIERS` 只做“标识 → carrier”查询，不参与传播语义，也没有淘汰；
-//!   它的生命周期与 TS 的 `WeakMap` 不同，这一点已在上文“不变量”中声明。
+//! - 进程级 `CONTEXT_CARRIERS` 只做“标识 → carrier”查询，不参与传播语义。上限为 4096 条，
+//!   超出时按 FIFO 淘汰最早登记的条目。
 //! - 时间有两套来源：`startedMs` 用墙钟（`Clock::now_ms`），时长与事件相对时间用单调钟
 //!   （`Clock::now_monotonic_ms`），因此墙钟回拨不会产生负时长。
 //!
@@ -87,7 +81,7 @@
 //!
 //! TS: `packages/telemetry/src/memory.ts`
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,6 +104,9 @@ use crate::metrics::{
 use crate::noop::noop_telemetry_context;
 use crate::otel::settings::DEFAULT_MAX_QUEUED_PER_SIGNAL;
 use crate::otel::{LogRecord, OtlpExporter, OtlpSignal};
+
+mod span_lifecycle;
+use span_lifecycle::start_in_memory_span;
 
 // ---------------------------------------------------------------------------
 // 公开的 recorded 类型
@@ -259,17 +256,16 @@ type ContextKey = (String, String);
 /// - 写入点只有 `register_context`（span 创建与 `extract` 时）；读取点是 `inject`、link
 ///   解析、histogram exemplar 以及所有 `span_context_id` 的查询方。
 /// - 键包含 trace 与 `scope:span`，所以不同 trace 下的同名 span id 不会互相覆盖。
-/// - 没有删除路径：进程内只增不减，与 TS 的 `WeakMap`（随对象回收）不同；模块文档已把
-///   这一差异声明为可接受。
+/// - 最多保留 4096 条，超出时按 FIFO 淘汰最早登记的条目。更新既有键不改变登记顺序。
 /// - 值存的是 carrier 克隆；调用方拿到的是分离副本，修改它不会影响注册表。
-static CONTEXT_CARRIERS: LazyLock<Mutex<HashMap<ContextKey, TelemetryCarrier>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CONTEXT_CARRIERS: LazyLock<Mutex<IndexMap<ContextKey, TelemetryCarrier>>> =
+    LazyLock::new(|| Mutex::new(IndexMap::new()));
 
 /// 获取注册表锁；mutex 中毒时取回内部数据继续使用。
 ///
 /// 注册表只存纯数据（字符串 map），一次持锁线程 panic 不会留下半更新的结构，因此忽略中毒
 /// 标记比把失败传播给每个 span 创建点更符合“诊断不应中断业务”的定位。
-fn registry() -> MutexGuard<'static, HashMap<ContextKey, TelemetryCarrier>> {
+fn registry() -> MutexGuard<'static, IndexMap<ContextKey, TelemetryCarrier>> {
     CONTEXT_CARRIERS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -306,8 +302,27 @@ fn carrier_trace(carrier: &TelemetryCarrier) -> Option<&str> {
 fn register_context(carrier: &TelemetryCarrier) {
     if let Some(trace) = carrier_trace(carrier) {
         let key = (trace.to_string(), carrier_id(carrier));
-        registry().insert(key, carrier.clone());
+        let mut carriers = registry();
+        carriers.insert(key, carrier.clone());
+        if carriers.len() > 4096 {
+            carriers.shift_remove_index(0);
+        }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn context_registry_evicts_oldest_carriers() {
+    for span in 0..4097 {
+        let mut carrier = TelemetryCarrier::new();
+        carrier.insert("kiana-memory-trace".into(), "bounded-test".into());
+        carrier.insert("kiana-memory-span".into(), span.to_string());
+        register_context(&carrier);
+    }
+    let contexts = registry();
+    assert!(contexts.len() <= 4096);
+    assert!(!contexts.contains_key(&("bounded-test".into(), ":0".into())));
+    assert!(contexts.contains_key(&("bounded-test".into(), ":4096".into())));
 }
 
 /// 按 `span_context_id()` 解析已注册的 carrier（分离副本）。
@@ -450,11 +465,13 @@ struct MeasurementRow {
 struct MemState {
     /// 按创建顺序排列；未结算的 span 也在其中（`get_spans` 会看到）。
     spans: BTreeMap<usize, MutableRecordedSpan>,
+    /// 已结算或取消的记录，可为新 span 腾出空间。
+    inactive_spans: BTreeSet<usize>,
     settled_spans: usize,
-    logs: Vec<LogRecord>,
+    logs: VecDeque<LogRecord>,
     exporter: Option<Arc<OtlpExporter>>,
     /// 按记录顺序排列的原始测量（不聚合）。
-    measurements: Vec<MeasurementRow>,
+    measurements: VecDeque<MeasurementRow>,
     /// 下一个 span 数字 id，从 1.0 开始按 1 递增。
     next_span_id: usize,
     /// 下一个结算序号，从 1.0 开始按 1 递增。
@@ -462,8 +479,8 @@ struct MemState {
 }
 
 impl MemState {
-    fn admit(&self, signal: OtlpSignal, len: usize) -> bool {
-        if let Some(exporter) = &self.exporter {
+    fn admit(exporter: Option<&OtlpExporter>, signal: OtlpSignal, len: usize) -> bool {
+        if let Some(exporter) = exporter {
             let config = exporter.signal_config(signal);
             if !config.enabled {
                 return false;
@@ -472,6 +489,38 @@ impl MemState {
                 exporter.note_dropped(signal, DropReason::QueueFull, 1);
                 return false;
             }
+        }
+        true
+    }
+
+    fn buffer<T>(
+        exporter: Option<&OtlpExporter>,
+        signal: OtlpSignal,
+        queue: &mut VecDeque<T>,
+        value: T,
+    ) {
+        if !Self::admit(exporter, signal, queue.len()) {
+            return;
+        }
+        if exporter.is_none() && queue.len() >= DEFAULT_MAX_QUEUED_PER_SIGNAL {
+            queue.pop_front();
+        }
+        queue.push_back(value);
+    }
+
+    fn has_open_span(&self, index: usize) -> bool {
+        self.spans.contains_key(&index) && !self.inactive_spans.contains(&index)
+    }
+
+    fn make_room_for_span(&mut self) -> bool {
+        if self.exporter.is_some() || self.spans.len() < DEFAULT_MAX_QUEUED_PER_SIGNAL {
+            return true;
+        }
+        let Some(oldest) = self.inactive_spans.pop_first() else {
+            return false;
+        };
+        if self.spans.remove(&oldest).is_some_and(|span| span.settled) {
+            self.settled_spans -= 1;
         }
         true
     }
@@ -545,10 +594,11 @@ impl Inner {
         let inner = Arc::new(Inner {
             state: Mutex::new(MemState {
                 spans: BTreeMap::new(),
+                inactive_spans: BTreeSet::new(),
                 settled_spans: 0,
-                logs: Vec::new(),
+                logs: VecDeque::new(),
                 exporter: None,
-                measurements: Vec::new(),
+                measurements: VecDeque::new(),
                 next_span_id: 1,
                 next_end_sequence: 1.0,
             }),
@@ -571,6 +621,7 @@ impl Inner {
 /// `InMemoryTelemetryContext`：进程内记录 span 的后端无关参考实现。
 ///
 /// `Clone` 共享同一份记录状态（对应 TS 的对象引用）。
+/// 未绑定导出器时每种信号最多保留 `DEFAULT_MAX_QUEUED_PER_SIGNAL` 条记录。
 ///
 /// TS: `packages/telemetry/src/memory.ts#InMemoryTelemetryContext`
 #[derive(Clone)]
@@ -613,8 +664,7 @@ impl InMemoryTelemetryContext {
     /// - “启动顺序”是**创建顺序**（`state.spans` 的追加顺序），不是 `startedMs` 排序结果；
     ///   测试钉住时钟时两者可能相同，但并发/时钟回拨下不保证。
     /// - 快照会复制属性、link、事件、context 与状态，调用方修改返回值不会影响 recorder。
-    /// - 未结算的 span 也会出现（`settled = false`）；公开 API 里只有这里能看到“被丢弃的
-    ///   future”遗留的 span。
+    /// - 未结算的 span 也会出现（`settled = false`），包括仅在内存中保留且尚未被淘汰的取消记录。
     pub fn get_spans(&self) -> Vec<RecordedTelemetrySpan> {
         let state = self.inner.state();
         state
@@ -675,11 +725,17 @@ impl InMemoryTelemetryContext {
     /// Remove and return settled spans. Open spans remain available for later drains.
     pub fn drain_spans(&self) -> Vec<StoredSpan> {
         let settled: Vec<_> = {
-            let mut state = self.inner.state();
+            let state = &mut *self.inner.state();
             state.settled_spans = 0;
+            let inactive = &mut state.inactive_spans;
             state
                 .spans
-                .extract_if(.., |_, span| span.settled)
+                .extract_if(.., |index, span| {
+                    if span.settled {
+                        inactive.remove(index);
+                    }
+                    span.settled
+                })
                 .map(|(_, span)| span)
                 .collect()
         };
@@ -696,23 +752,23 @@ impl InMemoryTelemetryContext {
 
     /// Remove and return pending log records in recording order.
     pub fn drain_logs(&self) -> Vec<LogRecord> {
-        std::mem::take(&mut self.inner.state().logs)
+        std::mem::take(&mut self.inner.state().logs).into()
     }
 
     /// Snapshot the currently buffered log records.
     pub fn get_logs(&self) -> Vec<LogRecord> {
-        self.inner.state().logs.clone()
+        self.inner.state().logs.iter().cloned().collect()
     }
 
     /// Buffer a log record for a subsequent drain.
     pub fn record_log(&self, log: LogRecord) {
-        let mut state = self.inner.state();
-        if state.exporter.is_none() && state.logs.len() >= DEFAULT_MAX_QUEUED_PER_SIGNAL {
-            return;
-        }
-        if state.admit(OtlpSignal::Logs, state.logs.len()) {
-            state.logs.push(log);
-        }
+        let state = &mut *self.inner.state();
+        MemState::buffer(
+            state.exporter.as_deref(),
+            OtlpSignal::Logs,
+            &mut state.logs,
+            log,
+        );
     }
 
     /// Apply queue limits to records staged by a session before each export tick.
@@ -895,7 +951,10 @@ impl InMemorySpan {
     ///
     /// 锁只覆盖 `f` 的执行；`f` 内不得调用 `inner.state()`（不可重入）或执行 `.await`。
     fn with_record(&self, f: impl FnOnce(&mut MutableRecordedSpan)) {
-        if let Some(span) = self.inner.state().spans.get_mut(&self.index) {
+        let mut state = self.inner.state();
+        if !state.inactive_spans.contains(&self.index)
+            && let Some(span) = state.spans.get_mut(&self.index)
+        {
             f(span);
         }
     }
@@ -939,7 +998,7 @@ impl TelemetryContext for InMemorySpan {
     }
 }
 
-// 四个写入方法都以 `settled` 为门：结算后的迟到调用是 no-op（不报错），因为句柄可能在
+// 四个写入方法都以活动记录为门：结算后的迟到调用是 no-op（不报错），因为句柄可能在
 // 回调结束后仍被外部持有。所有写入都先复制输入，再在锁内合并，避免调用方与内部状态共享。
 impl TelemetrySpan for InMemorySpan {
     /// link 指向的上下文必须已在进程级注册表里；否则静默丢弃（对应 TS `copyLink` 的
@@ -949,9 +1008,6 @@ impl TelemetrySpan for InMemorySpan {
             return;
         };
         self.with_record(|span| {
-            if span.settled {
-                return;
-            }
             span.links.push(copy);
         });
     }
@@ -963,9 +1019,6 @@ impl TelemetrySpan for InMemorySpan {
         let time_ms = self.inner.clock.now_monotonic_ms();
         let attributes = copy_attributes(attributes.as_ref());
         self.with_record(|span| {
-            if span.settled {
-                return;
-            }
             span.events.push(MutableEvent {
                 time_ms: time_ms - span.clock,
                 name: name.to_string(),
@@ -979,9 +1032,6 @@ impl TelemetrySpan for InMemorySpan {
     fn set_attributes(&self, attributes: SpanAttributes) {
         let incoming = copy_attributes(Some(&attributes));
         self.with_record(|span| {
-            if span.settled {
-                return;
-            }
             let mut merged = span.attributes.clone();
             for (key, value) in incoming {
                 merged.insert(key, value);
@@ -994,9 +1044,6 @@ impl TelemetrySpan for InMemorySpan {
     /// 标记 `explicit_status`：结算时若回调返回 `Err`，显式状态优先，不会被自动错误覆盖。
     fn set_status(&self, status: SpanStatus) {
         self.with_record(|span| {
-            if span.settled {
-                return;
-            }
             span.status = copy_status(&status);
             span.explicit_status = true;
         });
@@ -1085,10 +1132,10 @@ impl TelemetryContext for InertSpan {
 
     fn start_span<'a>(
         &'a self,
-        options: SpanOptions,
+        _options: SpanOptions,
         callback: SpanCallback<'a>,
     ) -> BoxFuture<'a, Result<ErasedValue, TelemetryError>> {
-        start_inert_span(self.inner.clone(), options, callback)
+        start_inert_span(self.inner.clone(), callback)
     }
 
     /// 哨兵：惰性 span 不会被 `inject`（它从未登记）。
@@ -1133,176 +1180,13 @@ fn new_carrier(scope: &str, id: f64, trace: String) -> TelemetryCarrier {
     carrier
 }
 
-/// 在 `state.spans` 里追加一条记录并登记 carrier，返回 `(下标, carrier)`。
-///
-/// 执行阶段：
-/// 1. 在加锁之前读取墙钟与单调钟（`Clock` 的调用位于锁外）；
-/// 2. 解析并复制 link，未注册的上下文被静默丢弃；
-/// 3. 加锁分配数字 id；trace 优先继承父 carrier 的 `kiana-memory-trace`，没有父级时用
-///    `scope:id` 开一条新 trace；
-/// 4. 写入记录行后释放 state 锁，再登记进程级注册表。
-///
-/// 两把全局锁（state 与 registry）从不嵌套持有，因此不存在二者之间的死锁环。返回的下标
-/// Span keys are monotonic and never reused.
-fn create_span(
-    inner: &Arc<Inner>,
-    parent: Option<&InMemoryParent>,
-    options: SpanOptions,
-) -> (usize, TelemetryCarrier) {
-    let started_ms = inner.clock.now_ms();
-    let clock = inner.clock.now_monotonic_ms();
-    let mut links = Vec::new();
-    for link in options.links.iter().flatten() {
-        if let Some(copy) = copy_link(link) {
-            links.push(copy);
-        }
-    }
-    let mut state = inner.state();
-    let index = state.next_span_id;
-    state.next_span_id += 1;
-    let id = index as f64;
-    let trace = match parent.and_then(|p| carrier_trace(&p.context)) {
-        Some(trace) => trace.to_string(),
-        None => format!("{}:{}", inner.scope, jsval::js_number_text(id)),
-    };
-    let context = new_carrier(&inner.scope, id, trace);
-    let span = MutableRecordedSpan {
-        started_ms,
-        clock,
-        ended_ms: None,
-        id,
-        parent_id: parent.and_then(|p| p.local_id),
-        context: context.clone(),
-        parent_context: parent.map(|p| p.context.clone()),
-        links,
-        name: options.name,
-        attributes: copy_attributes(options.attributes.as_ref()),
-        events: Vec::new(),
-        status: SpanStatus::Ok,
-        explicit_status: false,
-        settled: false,
-        end_sequence: None,
-    };
-    state.spans.insert(index, span);
-    drop(state);
-    register_context(&context);
-    (index, context)
-}
-
-/// 结算 span：标记 `settled`、写入 `endedMs` 与结算序号。
-///
-/// 时长 = `now_monotonic - span.clock`，再加上创建时的墙钟 `started_ms`；`endedMs` 仍是墙钟
-/// 时间，但时长本身不受墙钟调整影响。调用方保证每个 span 只结算一次；这里没有幂等检查，
-/// 重复调用会重新分配序号并覆盖结束时间。
-///
-/// `next_end_sequence` 与 `next_span_id` 都只在锁内自增，因此序号严格递增且无重复。
-fn settle_span(inner: &Inner, index: usize) {
-    let monotonic_now = inner.clock.now_monotonic_ms();
-    let mut state = inner.state();
-    let sequence = state.next_end_sequence;
-    state.next_end_sequence += 1.0;
-    if !state.admit(OtlpSignal::Traces, state.settled_spans) {
-        state.spans.remove(&index);
-        return;
-    }
-    state.settled_spans += 1;
-    // Open spans stay in the recorder until their callback settles.
-    let span = state.spans.get_mut(&index).expect("open span");
-    span.settled = true;
-    span.ended_ms = Some(span.started_ms + monotonic_now - span.clock);
-    span.end_sequence = Some(sequence);
-}
-
-// ---------------------------------------------------------------------------
-// startInMemorySpan / startInertSpan
-// ---------------------------------------------------------------------------
-
-/// `startInMemorySpan`：与 TS 的 `try { return await callback(span) } catch … finally …` 同构。
-///
-/// 结算（TS 的 `finally`）只在回调 future **就绪**之后执行：调用方丢弃本 future 时控制流什么
-/// 都不会走，span 保持 `settled = false`。这与 TS 里「被丢弃的 promise，其 inner work 永不完成」
-/// 的可观察结果一致 —— `storedSpans()` 的 `settled` 过滤把它排除在 `findTraces` / `getTrace`
-/// 之外，只有 `getSpans()` 快照还能看到它（见模块文档的「取消」一节）。
-fn start_in_memory_span<'a>(
-    inner: Arc<Inner>,
-    parent: Option<InMemoryParent>,
-    options: SpanOptions,
-    callback: SpanCallback<'a>,
-) -> BoxFuture<'a, Result<ErasedValue, TelemetryError>> {
-    Box::pin(async move {
-        // 阶段 0：父 span 已结算 → 惰性 span（不记录，但仍执行回调）。查 settled 的 guard
-        // 在 match 语句结束时就释放，不会跨越后面的 await。
-        let parent_settled = match parent.as_ref().and_then(|p| p.span_index) {
-            Some(index) => inner
-                .state()
-                .spans
-                .get(&index)
-                .is_none_or(|span| span.settled),
-            None => false,
-        };
-        if parent_settled {
-            return start_inert_span(Some(inner), options, callback).await;
-        }
-
-        // 阶段 1：创建记录行并登记 carrier。此后 span 已经能被 inject / link 解析。
-        let (index, carrier) = create_span(&inner, parent.as_ref(), options);
-        let span: Arc<dyn TelemetrySpan> = Arc::new(InMemorySpan {
-            inner: Arc::clone(&inner),
-            index,
-            carrier,
-            parent_id: parent.as_ref().map(|parent| carrier_id(&parent.context)),
-        });
-
-        // 阶段 2：在锁外执行回调。调用方丢弃本 future 时这一行之后的结算代码不会运行，
-        // span 永久保持 settled = false（模块文档的「取消」一节解释了为何不补 Drop 结算）。
-        let result = callback(span).await;
-        match result {
-            // 阶段 3a：正常完成 —— 对应 TS finally 的结算。
-            Ok(value) => {
-                settle_span(&inner, index);
-                Ok(value)
-            }
-            // 阶段 3b：回调报错 —— 先按“是否显式设过状态”决定是否写入错误状态，再结算，
-            // 最后把错误原样返回。读 explicit_status 与写 status 分两次加锁，不是原子操作；
-            // 在 TS 的单线程模型里不可观察，只有跨线程同时改同一个 span 时才有窗口。
-            Err(error) => {
-                let explicit = inner.state().spans[&index].explicit_status;
-                if !explicit {
-                    // TS: `error instanceof Error ? { status: "error", error: { name: error.name,
-                    // message: error.message } } : { status: "error" }`。
-                    // Rust 的 rejection 通道是 `TelemetryError`：`name: Some(..)` 表示 Error 实例
-                    // （复制其 name/message），`name: None` 表示非 Error 的 rejection 值（裸 error）。
-                    let status = match error.name() {
-                        Some(name) => SpanStatus::Error {
-                            error: Some(StatusError {
-                                name: name.to_string(),
-                                message: error.message.clone(),
-                            }),
-                        },
-                        None => SpanStatus::Error { error: None },
-                    };
-                    inner
-                        .state()
-                        .spans
-                        .get_mut(&index)
-                        .expect("open span")
-                        .status = status;
-                }
-                settle_span(&inner, index);
-                Err(error)
-            }
-        }
-    })
-}
-
 /// 执行一次“惰性” span：构造 [`InertSpan`] 并把它交给回调。
 ///
-/// 不分配 id、不写状态、不登记注册表，也不做任何结算；`_options` 被完全忽略。
+/// 不分配 id、不写状态、不登记注册表，也不做任何结算。
 /// 与 TS 的差别只在身份：TS 每次都创建一个新的 no-op 包装对象，Rust 同样每次新建
 /// `InertSpan`，而不是复用 `noop_telemetry_context` 单例。
 fn start_inert_span<'a>(
     inner: Option<Arc<Inner>>,
-    _options: SpanOptions,
     callback: SpanCallback<'a>,
 ) -> BoxFuture<'a, Result<ErasedValue, TelemetryError>> {
     Box::pin(async move {
@@ -1398,13 +1282,16 @@ impl Recorder {
             attributes: copy_attributes(attributes),
             context: carrier,
         };
-        let mut state = self.inner.state();
-        if state.admit(OtlpSignal::Metrics, state.measurements.len()) {
-            state.measurements.push(MeasurementRow {
+        let state = &mut *self.inner.state();
+        MemState::buffer(
+            state.exporter.as_deref(),
+            OtlpSignal::Metrics,
+            &mut state.measurements,
+            MeasurementRow {
                 interval_ms,
                 measurement,
-            });
-        }
+            },
+        );
     }
 }
 
@@ -1612,7 +1499,7 @@ impl TelemetryContext for RecorderIdentity {
     ) -> BoxFuture<'a, Result<ErasedValue, TelemetryError>> {
         match self.inner.upgrade() {
             Some(inner) => start_in_memory_span(inner, None, options, callback),
-            None => start_inert_span(None, options, callback),
+            None => start_inert_span(None, callback),
         }
     }
 
@@ -2055,7 +1942,7 @@ fn find_traces_impl(
         let Some(last) = page.last() else {
             return Err(TelemetryError::with_name(
                 "TypeError",
-                "Cannot read properties of undefined (reading 'spans')",
+                include_str!("compat/empty_trace_page.txt").trim_end(),
             ));
         };
         let first = last

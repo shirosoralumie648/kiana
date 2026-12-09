@@ -16,6 +16,7 @@ use crate::session_maintenance::{
 };
 use crate::session_manager::{FileEntry, SessionEntry, js_trim, parse_session_entries};
 
+/// Workspace and time scope for calculating session activity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatsFilter {
     /// Rolling window ending at `now_ms`, intersected with the explicit range.
@@ -31,6 +32,7 @@ pub struct StatsFilter {
     pub no_cache: bool,
 }
 
+/// Session read, filter, or cancellation failure during statistics collection.
 #[derive(Debug, thiserror::Error)]
 pub enum StatsError {
     #[error("invalid stats date range")]
@@ -47,6 +49,7 @@ pub enum StatsError {
 }
 
 impl StatsError {
+    /// Returns a stable machine-readable identifier for the statistics failure.
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRange => "invalid_range",
@@ -66,6 +69,7 @@ impl From<MaintenanceError> for StatsError {
     }
 }
 
+/// Aggregated session and usage statistics for the requested scope.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsReport {
@@ -82,6 +86,7 @@ pub struct StatsReport {
     pub cache_warnings: Vec<&'static str>,
 }
 
+/// Session activity attributed to one calendar day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyActivity {
@@ -89,6 +94,7 @@ pub struct DailyActivity {
     pub messages: u64,
 }
 
+/// The longest observed session and its measured duration.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LongestSession {
@@ -98,6 +104,7 @@ pub struct LongestSession {
     pub messages: u64,
 }
 
+/// Consecutive days with recorded session activity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityStreak {
@@ -105,6 +112,7 @@ pub struct ActivityStreak {
     pub longest_days: u64,
 }
 
+/// Serializes the statistics report with optional indentation.
 pub fn report_to_json(report: &StatsReport, pretty: bool) -> String {
     let value = serde_json::to_value(report).expect("stats report contains only JSON values");
     if pretty {
@@ -114,6 +122,7 @@ pub fn report_to_json(report: &StatsReport, pretty: bool) -> String {
     }
 }
 
+/// Scans persisted sessions and aggregates activity within the filters.
 pub fn scan_sessions_stats(
     sessions_dir: impl AsRef<Path>,
     filter: &StatsFilter,
@@ -325,10 +334,12 @@ struct ModelUsage {
 mod cache_tokens {
     use serde::{Deserialize, Deserializer, Serializer};
 
+    /// Writes token totals as decimal strings so cache storage preserves exact integers.
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(value)
     }
 
+    /// Parses an exact unsigned token total from the cache's decimal representation.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse().map_err(serde::de::Error::custom)

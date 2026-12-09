@@ -1,0 +1,5397 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kiana Local Daemon IDE and Agent protocol v1",
+  "description": "Local HTTP and WebSocket wire contracts for the Kiana IDE and Agent APIs. The root validates the startup ReadyFrame. Select the operation-specific request, response, or event under $defs for all other payloads. HTTP query schemas describe decoded values. The daemon applies loopback, Origin, authentication, trust, and authorization rules in addition to payload validation.",
+  "$ref": "#/$defs/ReadyFrame",
+  "$defs": {
+    "ReadyFrame": {
+      "type": "object",
+      "description": "First stdout JSONL record after the local HTTP daemon has bound its listener. Both URLs use the same bound port. The launcher supplies credentials separately.",
+      "properties": {
+        "ok": {
+          "const": true,
+          "description": "The operation completed successfully."
+        },
+        "protocol": {
+          "const": "kiana-local-http-v1",
+          "description": "Local HTTP transport identifier."
+        },
+        "base_url": {
+          "type": "string",
+          "description": "HTTP origin of the loopback listener.",
+          "format": "uri",
+          "pattern": "^http://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$(?![\\s\\S])"
+        },
+        "ws_url": {
+          "type": "string",
+          "description": "WebSocket origin of the same loopback listener.",
+          "format": "uri",
+          "pattern": "^ws://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$(?![\\s\\S])"
+        },
+        "pid": {
+          "type": "integer",
+          "description": "Operating-system process identifier of the daemon.",
+          "minimum": 1
+        },
+        "protocol_schema": {
+          "const": 3,
+          "description": "Version of the existing control RPC schema served by the daemon."
+        },
+        "capabilities": {
+          "type": "array",
+          "description": "Capabilities available from this daemon.",
+          "items": {
+            "type": "string",
+            "description": "Local daemon capability.",
+            "enum": [
+              "rpc_v3",
+              "workspace_fs",
+              "lsp_bridge",
+              "git_ops",
+              "pty_terminal",
+              "models",
+              "fleet",
+              "workflows",
+              "charters"
+            ]
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "ok",
+        "protocol",
+        "base_url",
+        "ws_url",
+        "pid",
+        "protocol_schema",
+        "capabilities"
+      ],
+      "additionalProperties": false,
+      "examples": [
+        {
+          "ok": true,
+          "protocol": "kiana-local-http-v1",
+          "base_url": "http://127.0.0.1:49213",
+          "ws_url": "ws://127.0.0.1:49213",
+          "pid": 28419,
+          "protocol_schema": 3,
+          "capabilities": [
+            "rpc_v3",
+            "workspace_fs",
+            "lsp_bridge",
+            "git_ops",
+            "pty_terminal",
+            "models",
+            "fleet",
+            "workflows",
+            "charters"
+          ]
+        }
+      ]
+    },
+    "SpaceInfo": {
+      "type": "object",
+      "description": "Registered workspace returned by the Spaces endpoints.",
+      "properties": {
+        "space_id": {
+          "type": "string",
+          "description": "Stable Space identifier.",
+          "minLength": 1
+        },
+        "root_path": {
+          "type": "string",
+          "description": "Absolute native filesystem path of the Space root.",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the Space.",
+          "minLength": 1
+        },
+        "git_branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Git branch, or null when there is no attached branch.",
+          "minLength": 1
+        },
+        "is_worktree": {
+          "type": "boolean",
+          "description": "Whether the Space is a Git worktree created or opened separately."
+        },
+        "trusted": {
+          "type": "boolean",
+          "description": "Whether WorkspaceTrust authorizes workspace-provided execution."
+        },
+        "active_work_uid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Current Work identifier, or null if none is active.",
+          "minLength": 1
+        },
+        "lsp_statuses": {
+          "type": "object",
+          "description": "Language identifiers mapped to LSP server status labels.",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "description": "LSP server status for the language.",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "space_id",
+        "root_path",
+        "name",
+        "git_branch",
+        "is_worktree",
+        "trusted",
+        "active_work_uid",
+        "lsp_statuses"
+      ],
+      "additionalProperties": false
+    },
+    "SpaceListResponse": {
+      "type": "array",
+      "description": "Response body for GET /api/v1/spaces.",
+      "items": {
+        "$ref": "#/$defs/SpaceInfo"
+      }
+    },
+    "OpenSpaceRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/open. Returns the new or existing SpaceInfo.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Native workspace path selected by the user.",
+          "minLength": 1
+        },
+        "create_worktree": {
+          "type": "object",
+          "description": "Optional Git worktree creation settings.",
+          "properties": {
+            "base_ref": {
+              "type": "string",
+              "description": "Git revision from which to start the new worktree.",
+              "minLength": 1
+            },
+            "branch": {
+              "type": "string",
+              "description": "Branch for the new worktree.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "base_ref",
+            "branch"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "SpaceTrustRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/{space_id}/trust. An empty body or omitted trusted field defaults to true. Returns the updated SpaceInfo.",
+      "properties": {
+        "trusted": {
+          "type": "boolean",
+          "description": "Whether WorkspaceTrust authorizes workspace-provided execution for this Space.",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "FileTreeQuery": {
+      "type": "object",
+      "description": "Decoded query parameters for GET /api/v1/spaces/:id/tree.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative directory, with an empty string selecting the Space root.",
+          "default": ""
+        },
+        "depth": {
+          "type": "integer",
+          "description": "Maximum traversal depth below the requested directory.",
+          "minimum": 0,
+          "default": 2
+        },
+        "include_ignored": {
+          "type": "boolean",
+          "description": "Include paths ignored by Git.",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "FileTreeNode": {
+      "type": "object",
+      "description": "File or directory in the workspace tree, optionally containing already loaded children.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative directory, with an empty string selecting the Space root."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Filesystem entry kind.",
+          "enum": [
+            "file",
+            "directory",
+            "symlink"
+          ]
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "File size in bytes where applicable.",
+          "minimum": 0
+        },
+        "git_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Git status label, or null when there is no status.",
+          "minLength": 1
+        },
+        "agent_touch": {
+          "description": "Latest agent footprint, or null when untouched.",
+          "enum": [
+            "read",
+            "modified",
+            "conflict",
+            "verified",
+            null
+          ]
+        },
+        "children": {
+          "type": "array",
+          "description": "Child entries loaded for this directory.",
+          "items": {
+            "$ref": "#/$defs/FileTreeNode"
+          }
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "size",
+        "git_status",
+        "agent_touch"
+      ],
+      "additionalProperties": false,
+      "dependentSchemas": {
+        "children": {
+          "properties": {
+            "kind": {
+              "const": "directory"
+            }
+          }
+        }
+      }
+    },
+    "FileTreeResponse": {
+      "type": "array",
+      "description": "Response body for GET /api/v1/spaces/:id/tree.",
+      "items": {
+        "$ref": "#/$defs/FileTreeNode"
+      }
+    },
+    "FilePathQuery": {
+      "type": "object",
+      "description": "Decoded path query for GET /file or GET /git/blame within a Space.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "FileReadResponse": {
+      "type": "object",
+      "description": "Response body for GET /api/v1/spaces/:id/file.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "description": "File content decoded using the reported encoding."
+        },
+        "encoding": {
+          "type": "string",
+          "description": "Name of the encoding used to decode the file.",
+          "minLength": 1
+        },
+        "eol": {
+          "type": "string",
+          "description": "Line-ending convention for editing and saving.",
+          "enum": [
+            "lf",
+            "crlf"
+          ]
+        },
+        "etag": {
+          "type": "string",
+          "description": "Opaque revision of the content read.",
+          "minLength": 1
+        },
+        "language_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Editor language identifier, or null if unknown.",
+          "minLength": 1
+        },
+        "size_bytes": {
+          "type": "integer",
+          "description": "Size in bytes of the file on disk.",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "Whether the response omits part of the file content."
+        },
+        "agent_hunks": {
+          "type": "array",
+          "description": "Line ranges affected by agent activity.",
+          "items": {
+            "$ref": "#/$defs/AgentFileHunk"
+          }
+        }
+      },
+      "required": [
+        "path",
+        "content",
+        "encoding",
+        "eol",
+        "etag",
+        "language_id",
+        "size_bytes",
+        "truncated",
+        "agent_hunks"
+      ],
+      "additionalProperties": false
+    },
+    "FileWriteRequest": {
+      "type": "object",
+      "description": "Request body for PUT /api/v1/spaces/:id/file. Writes are atomic and require the matching disk revision.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "description": "Complete replacement content. An empty string writes an empty file."
+        },
+        "expected_etag": {
+          "type": "string",
+          "description": "Opaque ETag from the base content used to prepare the write.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "path",
+        "content",
+        "expected_etag"
+      ],
+      "additionalProperties": false
+    },
+    "FileWriteResponse": {
+      "type": "object",
+      "description": "Successful response body for PUT /api/v1/spaces/:id/file.",
+      "properties": {
+        "etag": {
+          "type": "string",
+          "description": "New opaque revision of the written content.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "etag"
+      ],
+      "additionalProperties": false
+    },
+    "EtagConflictResponse": {
+      "type": "object",
+      "description": "HTTP 409 body on an ETag mismatch. The current disk version supports a three-way merge.",
+      "properties": {
+        "code": {
+          "const": "E_ETAG_CONFLICT",
+          "description": "Conflict error code."
+        },
+        "disk_content": {
+          "type": "string",
+          "description": "Current content on disk."
+        },
+        "disk_etag": {
+          "type": "string",
+          "description": "Opaque ETag of the current disk content.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "code",
+        "disk_content",
+        "disk_etag"
+      ],
+      "additionalProperties": false
+    },
+    "WorkspacePathError": {
+      "type": "object",
+      "description": "HTTP 403 body when a canonicalized path crosses the registered Space boundary.",
+      "properties": {
+        "code": {
+          "const": "E_PATH_OUTSIDE_WORKSPACE",
+          "description": "Workspace containment error code."
+        },
+        "message": {
+          "type": "string",
+          "description": "Safe explanation of the rejected path.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "FileOpRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/:id/file-ops. A successful mutation emits workspace.fs_changed.",
+      "properties": {
+        "op": {
+          "type": "string",
+          "description": "Filesystem operation.",
+          "enum": [
+            "mkdir",
+            "create",
+            "rename",
+            "delete"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "to_path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "op",
+        "path"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "op": {
+            "const": "rename"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "to_path"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "to_path"
+          ]
+        }
+      }
+    },
+    "OperationAck": {
+      "type": "object",
+      "description": "Acknowledgment for file operations, Git undo, provider or agent deletion, and fleet message and lifecycle operations without a separate result payload.",
+      "properties": {
+        "ok": {
+          "const": true,
+          "description": "The operation completed successfully."
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "additionalProperties": false
+    },
+    "WorkspaceFsChangedEvent": {
+      "type": "object",
+      "description": "Workspace mutation on the shared event stream. Consumers can refresh file contents and compare ETags.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "workspace.fs_changed",
+          "description": "Event discriminator."
+        },
+        "space_id": {
+          "type": "string",
+          "description": "Space whose filesystem changed.",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "op": {
+          "type": "string",
+          "description": "Observed workspace change.",
+          "enum": [
+            "mkdir",
+            "create",
+            "rename",
+            "delete",
+            "write"
+          ]
+        },
+        "to_path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "etag": {
+          "type": "string",
+          "description": "Current opaque ETag where file contents are present.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "space_id",
+        "path",
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "SearchQuery": {
+      "type": "object",
+      "description": "Decoded query parameters for GET /api/v1/spaces/:id/search.",
+      "properties": {
+        "q": {
+          "type": "string",
+          "description": "Search string or regular expression.",
+          "minLength": 1
+        },
+        "regex": {
+          "type": "boolean",
+          "description": "Interpret q as a regular expression.",
+          "default": false
+        },
+        "case": {
+          "type": "boolean",
+          "description": "Use case-sensitive matching.",
+          "default": false
+        },
+        "glob": {
+          "type": "string",
+          "description": "Optional include glob, with an empty string selecting all searchable paths.",
+          "default": ""
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum number of matches returned.",
+          "minimum": 1,
+          "default": 500
+        }
+      },
+      "required": [
+        "q"
+      ],
+      "additionalProperties": false
+    },
+    "SearchResponse": {
+      "type": "array",
+      "description": "Response body for GET /api/v1/spaces/:id/search, grouped by workspace path.",
+      "items": {
+        "type": "object",
+        "description": "Search matches for one file.",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+            "minLength": 1
+          },
+          "matches": {
+            "type": "array",
+            "description": "Matching lines with highlight offsets.",
+            "items": {
+              "type": "object",
+              "description": "One matching source line.",
+              "properties": {
+                "line": {
+                  "type": "integer",
+                  "description": "One-based source line.",
+                  "minimum": 1
+                },
+                "col": {
+                  "type": "integer",
+                  "description": "One-based column in the corresponding source line.",
+                  "minimum": 1
+                },
+                "preview": {
+                  "type": "string",
+                  "description": "Matching line preview."
+                },
+                "submatches": {
+                  "type": "array",
+                  "description": "Byte ranges within the UTF-8 preview, as reported by ripgrep.",
+                  "items": {
+                    "type": "object",
+                    "description": "A zero-based, half-open submatch.",
+                    "properties": {
+                      "start": {
+                        "type": "integer",
+                        "description": "First byte of the match in the preview.",
+                        "minimum": 0
+                      },
+                      "end": {
+                        "type": "integer",
+                        "description": "First byte following the match in the preview.",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "start",
+                      "end"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "line",
+                "col",
+                "preview",
+                "submatches"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "path",
+          "matches"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "ReplaceRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/:id/replace. All affected files are checked before an atomic write.",
+      "properties": {
+        "q": {
+          "type": "string",
+          "description": "Query to match.",
+          "minLength": 1
+        },
+        "replacement": {
+          "type": "string",
+          "description": "Replacement text. An empty string removes the matches."
+        },
+        "files": {
+          "type": "array",
+          "description": "Optional workspace paths restricting the operation.",
+          "items": {
+            "type": "string",
+            "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "expected_etags": {
+          "type": "object",
+          "description": "Workspace-relative path to expected opaque ETag for each file to be modified.",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "description": "Expected disk ETag.",
+            "minLength": 1
+          }
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "Preview proposed changes without writing files."
+        }
+      },
+      "required": [
+        "q",
+        "replacement",
+        "expected_etags",
+        "dry_run"
+      ],
+      "additionalProperties": false
+    },
+    "ReplaceResponse": {
+      "type": "object",
+      "description": "Response body for POST /api/v1/spaces/:id/replace, with an undo token for a committed change.",
+      "properties": {
+        "dry_run": {
+          "type": "boolean",
+          "description": "Whether the result is a preview."
+        },
+        "replacements": {
+          "type": "integer",
+          "description": "Total number of replacements previewed or committed.",
+          "minimum": 0
+        },
+        "files": {
+          "type": "array",
+          "description": "Per-file replacement results.",
+          "items": {
+            "type": "object",
+            "description": "Replacement result for one file.",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+                "minLength": 1
+              },
+              "replacements": {
+                "type": "integer",
+                "description": "Number of replacements in this file.",
+                "minimum": 0
+              },
+              "etag": {
+                "type": "string",
+                "description": "New disk ETag when the file was changed.",
+                "minLength": 1
+              },
+              "patch": {
+                "type": "string",
+                "description": "Unified patch for the preview or committed edit."
+              }
+            },
+            "required": [
+              "path",
+              "replacements"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "undo_token": {
+          "type": "string",
+          "description": "Opaque token for rolling back the whole committed replacement.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "dry_run",
+        "replacements",
+        "files"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "dry_run": {
+            "const": false
+          },
+          "replacements": {
+            "minimum": 1
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "undo_token"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "undo_token"
+          ]
+        }
+      }
+    },
+    "GitStatusResponse": {
+      "type": "object",
+      "description": "Response body for GET /api/v1/spaces/:id/git/status.",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Attached branch, or null for a detached HEAD.",
+          "minLength": 1
+        },
+        "ahead": {
+          "type": "integer",
+          "description": "Commits ahead of the tracked upstream.",
+          "minimum": 0
+        },
+        "behind": {
+          "type": "integer",
+          "description": "Commits behind the tracked upstream.",
+          "minimum": 0
+        },
+        "changelists": {
+          "type": "array",
+          "description": "Git changes grouped into named changelists.",
+          "items": {
+            "type": "object",
+            "description": "One changelist.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Stable changelist identifier.",
+                "minLength": 1
+              },
+              "label": {
+                "type": "string",
+                "description": "Display label for the changelist.",
+                "minLength": 1
+              },
+              "work_uid": {
+                "type": "string",
+                "description": "Work associated with this changelist when available.",
+                "minLength": 1
+              },
+              "files": {
+                "type": "array",
+                "description": "Files included in this changelist.",
+                "items": {
+                  "$ref": "#/$defs/GitStatusFile"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "files"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "branch",
+        "ahead",
+        "behind",
+        "changelists"
+      ],
+      "additionalProperties": false
+    },
+    "GitStatusFile": {
+      "type": "object",
+      "description": "A changed path in a Git changelist.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "old_path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "description": "Git status of this path.",
+          "minLength": 1
+        },
+        "staged": {
+          "type": "boolean",
+          "description": "Whether a change to the path is present in the index."
+        }
+      },
+      "required": [
+        "path",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "GitDiffQuery": {
+      "type": "object",
+      "description": "Decoded query parameters for GET /api/v1/spaces/:id/git/diff.",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "description": "Compare the working tree, the index, or changes linked to a Work UID.",
+          "pattern": "^(?:worktree|staged|work:[^\\s]+)$(?![\\s\\S])",
+          "default": "worktree"
+        },
+        "group": {
+          "type": "string",
+          "description": "Group changes by logical module or path tree.",
+          "enum": [
+            "logical",
+            "tree"
+          ],
+          "default": "logical"
+        }
+      },
+      "additionalProperties": false
+    },
+    "GitDiffResponse": {
+      "type": "object",
+      "description": "Response body for GET /api/v1/spaces/:id/git/diff.",
+      "properties": {
+        "groups": {
+          "type": "array",
+          "description": "Change groups in presentation order.",
+          "items": {
+            "type": "object",
+            "description": "One logical or directory-based group.",
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "Display title of the change group.",
+                "minLength": 1
+              },
+              "summary": {
+                "type": "string",
+                "description": "Summary of the changes in this group."
+              },
+              "files": {
+                "type": "array",
+                "description": "Files in the group.",
+                "items": {
+                  "$ref": "#/$defs/GitDiffFile"
+                }
+              }
+            },
+            "required": [
+              "title",
+              "summary",
+              "files"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "groups"
+      ],
+      "additionalProperties": false
+    },
+    "GitDiffFile": {
+      "type": "object",
+      "description": "Patch and verification metadata for one path.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "old_path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "description": "Git status of this path.",
+          "minLength": 1
+        },
+        "additions": {
+          "type": "integer",
+          "description": "Number of added lines.",
+          "minimum": 0
+        },
+        "deletions": {
+          "type": "integer",
+          "description": "Number of deleted lines.",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "string",
+          "description": "Unified diff for this file."
+        },
+        "hunks": {
+          "type": "array",
+          "description": "Addressable hunks of this patch.",
+          "items": {
+            "$ref": "#/$defs/GitDiffHunk"
+          }
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether this change is covered by an independently verified snapshot."
+        }
+      },
+      "required": [
+        "path",
+        "status",
+        "additions",
+        "deletions",
+        "patch",
+        "hunks",
+        "verified"
+      ],
+      "additionalProperties": false
+    },
+    "GitDiffHunk": {
+      "type": "object",
+      "description": "A hunk addressable by a review or staging action.",
+      "properties": {
+        "hunk_id": {
+          "type": "string",
+          "description": "Opaque hunk identifier for the current diff.",
+          "minLength": 1
+        },
+        "old_start": {
+          "type": "integer",
+          "description": "Starting line in the original file, with zero allowed for an empty range at the beginning.",
+          "minimum": 0
+        },
+        "old_lines": {
+          "type": "integer",
+          "description": "Line count on the original side.",
+          "minimum": 0
+        },
+        "new_start": {
+          "type": "integer",
+          "description": "Starting line in the modified file, with zero allowed for an empty range at the beginning.",
+          "minimum": 0
+        },
+        "new_lines": {
+          "type": "integer",
+          "description": "Line count on the modified side.",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "string",
+          "description": "Unified patch text for the hunk."
+        }
+      },
+      "required": [
+        "hunk_id",
+        "old_start",
+        "old_lines",
+        "new_start",
+        "new_lines",
+        "patch"
+      ],
+      "additionalProperties": false
+    },
+    "GitHunkActionRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/:id/git/hunk.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "hunk_id": {
+          "type": "string",
+          "description": "Opaque hunk identifier from the current diff.",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "description": "Requested hunk operation.",
+          "enum": [
+            "accept",
+            "revert",
+            "stage",
+            "unstage"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "hunk_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "GitHunkActionResponse": {
+      "type": "object",
+      "description": "Successful hunk action result with a reversible snapshot.",
+      "properties": {
+        "ok": {
+          "const": true,
+          "description": "The operation completed successfully."
+        },
+        "undo_id": {
+          "type": "string",
+          "description": "Opaque identifier accepted by the Git undo endpoint.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "ok",
+        "undo_id"
+      ],
+      "additionalProperties": false
+    },
+    "GitUndoRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/:id/git/undo.",
+      "properties": {
+        "undo_id": {
+          "type": "string",
+          "description": "Opaque identifier from a prior hunk action.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "undo_id"
+      ],
+      "additionalProperties": false
+    },
+    "GitBlameEntry": {
+      "type": "object",
+      "description": "Attribution for an inclusive range of source lines.",
+      "properties": {
+        "start_line": {
+          "type": "integer",
+          "description": "One-based source line.",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "description": "One-based source line.",
+          "minimum": 1
+        },
+        "sha": {
+          "type": "string",
+          "description": "Commit object identifier.",
+          "minLength": 1
+        },
+        "author": {
+          "type": "string",
+          "description": "Author display name.",
+          "minLength": 1
+        },
+        "timestamp": {
+          "type": "string",
+          "description": "Commit timestamp as an RFC 3339 date-time.",
+          "format": "date-time"
+        },
+        "summary": {
+          "type": "string",
+          "description": "Commit subject."
+        }
+      },
+      "required": [
+        "start_line",
+        "end_line",
+        "sha",
+        "author",
+        "timestamp",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "GitBlameResponse": {
+      "type": "array",
+      "description": "Response body for GET /api/v1/spaces/:id/git/blame.",
+      "items": {
+        "$ref": "#/$defs/GitBlameEntry"
+      }
+    },
+    "GitCommitRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/:id/git/commit. The daemon checks selected paths and runs Secret Shield before committing.",
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "Commit message.",
+          "minLength": 1
+        },
+        "files": {
+          "type": "array",
+          "description": "Workspace paths included in the commit.",
+          "items": {
+            "type": "string",
+            "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "run_secret_shield": {
+          "const": true,
+          "description": "Required Secret Shield scan flag."
+        }
+      },
+      "required": [
+        "message",
+        "files",
+        "run_secret_shield"
+      ],
+      "additionalProperties": false
+    },
+    "GitCommitResponse": {
+      "type": "object",
+      "description": "Successful response body for POST /api/v1/spaces/:id/git/commit.",
+      "properties": {
+        "ok": {
+          "const": true,
+          "description": "The operation completed successfully."
+        },
+        "sha": {
+          "type": "string",
+          "description": "Object identifier of the resulting commit.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "ok",
+        "sha"
+      ],
+      "additionalProperties": false
+    },
+    "SecretDetectedResponse": {
+      "type": "object",
+      "description": "HTTP 422 body when Secret Shield blocks a commit. Locations identify matches without echoing secret values.",
+      "properties": {
+        "code": {
+          "const": "E_SECRET_DETECTED",
+          "description": "Secret Shield rejection code."
+        },
+        "locations": {
+          "type": "array",
+          "description": "Locations flagged by the scan.",
+          "items": {
+            "type": "object",
+            "description": "Location of one flagged match.",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+                "minLength": 1
+              },
+              "line": {
+                "type": "integer",
+                "description": "One-based source line.",
+                "minimum": 1
+              },
+              "col": {
+                "type": "integer",
+                "description": "One-based column in the corresponding source line.",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "path",
+              "line"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "code",
+        "locations"
+      ],
+      "additionalProperties": false
+    },
+    "TerminalCreateRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/spaces/:id/terminals. A shell is sandboxed and a background task stream is read-only.",
+      "properties": {
+        "cwd": {
+          "type": "string",
+          "description": "Workspace-relative directory, with an empty string selecting the Space root."
+        },
+        "cols": {
+          "type": "integer",
+          "description": "Initial terminal width in character cells.",
+          "minimum": 1
+        },
+        "rows": {
+          "type": "integer",
+          "description": "Initial terminal height in character cells.",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string",
+          "description": "Interactive shell or read-only background task attachment.",
+          "enum": [
+            "shell",
+            "bg_task"
+          ]
+        },
+        "task_id": {
+          "type": "string",
+          "description": "Task to attach when kind is bg_task.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "cols",
+        "rows",
+        "kind"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "bg_task"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "task_id"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "task_id"
+          ]
+        }
+      }
+    },
+    "TerminalCreateResponse": {
+      "type": "object",
+      "description": "Successful response body for creating a terminal.",
+      "properties": {
+        "terminal_id": {
+          "type": "string",
+          "description": "Identifier for the /api/v1/spaces/:id/terminals/:tid WebSocket.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "terminal_id"
+      ],
+      "additionalProperties": false
+    },
+    "TerminalWsFrame": {
+      "description": "JSON text frames for the terminal WebSocket. Binary WebSocket messages also carry raw PTY I/O. A background task attachment cannot send shell input or interrupts.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Client-to-daemon UTF-8 terminal input.",
+          "properties": {
+            "type": {
+              "const": "input",
+              "description": "Frame discriminator."
+            },
+            "data": {
+              "type": "string",
+              "description": "Terminal input text."
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Daemon-to-client UTF-8 terminal output.",
+          "properties": {
+            "type": {
+              "const": "output",
+              "description": "Frame discriminator."
+            },
+            "data": {
+              "type": "string",
+              "description": "Terminal output text."
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Client-to-daemon terminal resize.",
+          "properties": {
+            "type": {
+              "const": "resize",
+              "description": "Frame discriminator."
+            },
+            "cols": {
+              "type": "integer",
+              "description": "Terminal width in character cells.",
+              "minimum": 1
+            },
+            "rows": {
+              "type": "integer",
+              "description": "Terminal height in character cells.",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "type",
+            "cols",
+            "rows"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Client-to-daemon request to interrupt the current shell command with SIGINT.",
+          "properties": {
+            "type": {
+              "const": "interrupt",
+              "description": "Frame discriminator."
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Daemon-to-client terminal exit status.",
+          "properties": {
+            "type": {
+              "const": "exit",
+              "description": "Frame discriminator."
+            },
+            "code": {
+              "type": "integer",
+              "description": "Terminal process exit code."
+            }
+          },
+          "required": [
+            "type",
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LspBridgeHandshake": {
+      "type": "object",
+      "description": "First frame of WS /api/v1/spaces/:id/lsp. Subsequent frames are standard LSP JSON-RPC 2.0 messages forwarded to the shared LspManager.",
+      "properties": {
+        "language_id": {
+          "type": "string",
+          "description": "Explicit LSP language route. The daemon can derive it from the URI when absent.",
+          "minLength": 1
+        },
+        "uri": {
+          "type": "string",
+          "description": "Document URI used to select the authorized workspace and infer a language route when needed.",
+          "format": "uri",
+          "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "CockpitExecCellEvent": {
+      "type": "object",
+      "description": "Semantic phase and tool aggregation update. Read-only calls may be folded. Writes, commands with side effects, and approvals remain visible.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "cockpit.exec_cell",
+          "description": "Event discriminator."
+        },
+        "space_id": {
+          "type": "string",
+          "description": "Space owning the tool activity.",
+          "minLength": 1
+        },
+        "work_uid": {
+          "type": "string",
+          "description": "Work associated with this activity, when available.",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Run owning the tool activity.",
+          "minLength": 1
+        },
+        "phase_id": {
+          "type": "string",
+          "description": "Stable identifier of the semantic phase.",
+          "minLength": 1
+        },
+        "phase_title": {
+          "type": "string",
+          "description": "Display title of the phase.",
+          "minLength": 1
+        },
+        "cell_id": {
+          "type": "string",
+          "description": "Stable identifier of the tool cell.",
+          "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "description": "Activity category.",
+          "enum": [
+            "explore",
+            "read",
+            "search",
+            "write",
+            "exec",
+            "verify",
+            "approval"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "description": "Current state of the cell.",
+          "enum": [
+            "running",
+            "ok",
+            "failed",
+            "cancelled",
+            "waiting_approval"
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "description": "Aggregated read-only tool counts.",
+          "properties": {
+            "files_read": {
+              "type": "integer",
+              "description": "Number of files read.",
+              "minimum": 0
+            },
+            "searches": {
+              "type": "integer",
+              "description": "Number of searches run.",
+              "minimum": 0
+            },
+            "lsp_queries": {
+              "type": "integer",
+              "description": "Number of LSP requests.",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "files_read",
+            "searches",
+            "lsp_queries"
+          ],
+          "additionalProperties": false
+        },
+        "current_target": {
+          "type": "string",
+          "description": "Current file, symbol, command, or tool target when available.",
+          "minLength": 1
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "description": "Time elapsed for this cell in milliseconds.",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "description": "Tool entries displayed when this cell is expanded.",
+          "items": {
+            "type": "object",
+            "description": "One tool invocation in a cell.",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "description": "Tool name.",
+                "minLength": 1
+              },
+              "target": {
+                "type": "string",
+                "description": "Human-readable invocation target.",
+                "minLength": 1
+              },
+              "status": {
+                "type": "string",
+                "description": "Invocation state.",
+                "enum": [
+                  "running",
+                  "ok",
+                  "failed",
+                  "cancelled",
+                  "waiting_approval"
+                ]
+              },
+              "ms": {
+                "type": "integer",
+                "description": "Time elapsed for the tool in milliseconds.",
+                "minimum": 0
+              },
+              "summary": {
+                "type": "string",
+                "description": "Safe summary of the tool output."
+              },
+              "exit_code": {
+                "type": "integer",
+                "description": "Exit code for a command tool, when available."
+              }
+            },
+            "required": [
+              "tool",
+              "status",
+              "ms"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "space_id",
+        "run_id",
+        "phase_id",
+        "phase_title",
+        "cell_id",
+        "category",
+        "status",
+        "counts",
+        "elapsed_ms",
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "CockpitDecisionEvent": {
+      "type": "object",
+      "description": "Structured decision card with evidence and optional reason for pivoting.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "cockpit.decision",
+          "description": "Event discriminator."
+        },
+        "decision_id": {
+          "type": "string",
+          "description": "Identifier for this decision and for steering anchors.",
+          "minLength": 1
+        },
+        "work_uid": {
+          "type": "string",
+          "description": "Work associated with this decision, when available.",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Run in which the decision was made.",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "description": "Short user-facing conclusion.",
+          "minLength": 1
+        },
+        "rejected_alternatives": {
+          "type": "array",
+          "description": "Rejected alternatives and reasons for setting them aside.",
+          "items": {
+            "type": "string",
+            "description": "Alternative and reason.",
+            "minLength": 1
+          }
+        },
+        "evidence_refs": {
+          "type": "array",
+          "description": "Versioned evidence citations.",
+          "items": {
+            "type": "object",
+            "description": "Source citation with freshness information.",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+                "minLength": 1
+              },
+              "start_line": {
+                "type": "integer",
+                "description": "One-based source line.",
+                "minimum": 1
+              },
+              "end_line": {
+                "type": "integer",
+                "description": "One-based source line.",
+                "minimum": 1
+              },
+              "file_rev": {
+                "type": "string",
+                "description": "Revision of the cited file at the time of the decision.",
+                "minLength": 1
+              },
+              "stale": {
+                "type": "boolean",
+                "description": "Whether the cited file revision has changed."
+              }
+            },
+            "required": [
+              "path",
+              "start_line",
+              "end_line",
+              "file_rev",
+              "stale"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "pivot": {
+          "type": "object",
+          "description": "Explanation for changing course after a failed attempt.",
+          "properties": {
+            "attempt": {
+              "type": "integer",
+              "description": "One-based number of the current attempt.",
+              "minimum": 1
+            },
+            "previous_failed_because": {
+              "type": "string",
+              "description": "Evidence or explanation that invalidated the preceding attempt.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "attempt",
+            "previous_failed_because"
+          ],
+          "additionalProperties": false
+        },
+        "steerable": {
+          "type": "boolean",
+          "description": "Whether the client may anchor steering to this decision."
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "decision_id",
+        "run_id",
+        "summary",
+        "evidence_refs",
+        "steerable"
+      ],
+      "additionalProperties": false
+    },
+    "CockpitFileTouchEvent": {
+      "type": "object",
+      "description": "File footprint update for the tree and editor gutter.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "cockpit.file_touch",
+          "description": "Event discriminator."
+        },
+        "space_id": {
+          "type": "string",
+          "description": "Space containing the touched file.",
+          "minLength": 1
+        },
+        "work_uid": {
+          "type": "string",
+          "description": "Work associated with the touch, when available.",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "touch": {
+          "type": "string",
+          "description": "Latest agent footprint for the path.",
+          "enum": [
+            "read",
+            "modified",
+            "conflict",
+            "verified"
+          ]
+        },
+        "hunks": {
+          "type": "array",
+          "description": "Current agent hunk annotations for this path.",
+          "items": {
+            "$ref": "#/$defs/AgentFileHunk"
+          }
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "space_id",
+        "path",
+        "touch",
+        "hunks"
+      ],
+      "additionalProperties": false
+    },
+    "AgentFileHunk": {
+      "type": "object",
+      "description": "Line-level ownership and explanation of an agent edit.",
+      "properties": {
+        "start_line": {
+          "type": "integer",
+          "description": "One-based source line.",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "description": "One-based source line.",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string",
+          "description": "Change kind used for gutter decoration.",
+          "enum": [
+            "add",
+            "modify",
+            "delete"
+          ]
+        },
+        "worker": {
+          "type": "string",
+          "description": "Worker label shown with the edit.",
+          "minLength": 1
+        },
+        "step_label": {
+          "type": "string",
+          "description": "Associated plan step display label.",
+          "minLength": 1
+        },
+        "decision_id": {
+          "type": "string",
+          "description": "Related decision identifier, when there is one.",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "description": "User-facing reason for the change.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "start_line",
+        "end_line",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "CockpitContextXRayEvent": {
+      "type": "object",
+      "description": "Current context window usage and the items that can be inspected or acted on.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "cockpit.context_xray",
+          "description": "Event discriminator."
+        },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
+        "space_id": {
+          "type": "string",
+          "description": "Space associated with this compiled context snapshot.",
+          "minLength": 1
+        },
+        "context_revision": {
+          "type": "integer",
+          "description": "Revision of the compiled context snapshot.",
+          "minimum": 0
+        },
+        "window_limit": {
+          "type": "integer",
+          "description": "Total context capacity in tokens.",
+          "minimum": 1
+        },
+        "total_tokens": {
+          "type": "integer",
+          "description": "Total number of tokens currently in context.",
+          "minimum": 0
+        },
+        "cache_hit_ratio": {
+          "type": "number",
+          "description": "Fraction of tokens served from cache.",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "buckets": {
+          "type": "array",
+          "description": "Token and content attribution by context bucket.",
+          "items": {
+            "type": "object",
+            "description": "Context input category and its contribution.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "Category of context input.",
+                "enum": [
+                  "rules",
+                  "plan",
+                  "memory",
+                  "files",
+                  "history"
+                ]
+              },
+              "tokens": {
+                "type": "integer",
+                "description": "Number of tokens attributed to the bucket.",
+                "minimum": 0
+              },
+              "items": {
+                "type": "array",
+                "description": "Inspectable items in this bucket.",
+                "items": {
+                  "$ref": "#/$defs/ContextXRayItem"
+                }
+              }
+            },
+            "required": [
+              "kind",
+              "tokens",
+              "items"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "system_prompt_layers": {
+          "type": "array",
+          "description": "Seven-layer system prompt attribution with cache tier classification and optional rendered prompt text.",
+          "items": {
+            "$ref": "#/$defs/ContextPromptLayer"
+          },
+          "minItems": 7,
+          "maxItems": 7
+        },
+        "cache_ledger": {
+          "$ref": "#/$defs/CacheLedgerSnapshot"
+        },
+        "output_language": {
+          "type": "object",
+          "description": "Token attribution for the active output language directive when present.",
+          "properties": {
+            "tokens": {
+              "type": "integer",
+              "description": "Estimated tokens used by the output language directive.",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "tokens"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "context_revision",
+        "window_limit",
+        "total_tokens",
+        "cache_hit_ratio",
+        "buckets"
+      ],
+      "additionalProperties": false
+    },
+    "ContextPromptLayer": {
+      "type": "object",
+      "description": "One layer of the seven-layer system prompt attribution.",
+      "properties": {
+        "layer": {
+          "type": "integer",
+          "description": "One-based prompt layer index (1 through 7).",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "cache": {
+          "type": "string",
+          "description": "Cache partition for this system prompt layer.",
+          "enum": [
+            "CACHED_PREFIX",
+            "DYNAMIC_SUFFIX"
+          ]
+        },
+        "tokens": {
+          "type": "integer",
+          "description": "Estimated tokens attributed to this prompt layer.",
+          "minimum": 0
+        },
+        "sections": {
+          "type": "array",
+          "description": "Named prompt sections included in this layer.",
+          "items": {
+            "type": "string",
+            "description": "Prompt section identifier.",
+            "minLength": 1
+          }
+        },
+        "raw_prompt": {
+          "type": "string",
+          "description": "Final rendered text contributed by this layer when non-empty."
+        }
+      },
+      "required": [
+        "layer",
+        "cache",
+        "tokens",
+        "sections"
+      ],
+      "additionalProperties": false
+    },
+    "CacheMissReason": {
+      "type": "string",
+      "description": "Primary cause attributed to a provider-observed uncached input request.",
+      "enum": [
+        "normal_suffix_growth",
+        "compaction_repay",
+        "upstream_ttl_expired",
+        "model_or_prefix_changed"
+      ]
+    },
+    "CacheMissCount": {
+      "type": "object",
+      "description": "Cumulative request and uncached token totals for one cache miss category.",
+      "properties": {
+        "requests": {
+          "type": "integer",
+          "description": "Number of requests attributed to this cache miss cause.",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "integer",
+          "description": "Total uncached input and cache-write tokens attributed to this cause.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "requests",
+        "tokens"
+      ],
+      "additionalProperties": false
+    },
+    "CacheLedgerSnapshot": {
+      "type": "object",
+      "description": "Cumulative four-category prompt cache miss ledger for the bound agent session.",
+      "properties": {
+        "latest_reason": {
+          "$ref": "#/$defs/CacheMissReason"
+        },
+        "normal_suffix_growth": {
+          "$ref": "#/$defs/CacheMissCount"
+        },
+        "compaction_repay": {
+          "$ref": "#/$defs/CacheMissCount"
+        },
+        "upstream_ttl_expired": {
+          "$ref": "#/$defs/CacheMissCount"
+        },
+        "model_or_prefix_changed": {
+          "$ref": "#/$defs/CacheMissCount"
+        }
+      },
+      "required": [
+        "normal_suffix_growth",
+        "compaction_repay",
+        "upstream_ttl_expired",
+        "model_or_prefix_changed"
+      ],
+      "additionalProperties": false
+    },
+    "ContextXRayItem": {
+      "type": "object",
+      "description": "Inspectable context item identified by an ID or a workspace path.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Context item identifier.",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+          "minLength": 1
+        },
+        "tokens": {
+          "type": "integer",
+          "description": "Number of tokens attributed to this item, if measured.",
+          "minimum": 0
+        },
+        "scope": {
+          "type": "string",
+          "description": "Memory visibility scope.",
+          "enum": [
+            "UserGlobal",
+            "ProjectShared",
+            "DeviceLocal"
+          ]
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "Whether the item refers to a stale version."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the item is retained in the current context."
+        },
+        "excludable": {
+          "type": "boolean",
+          "description": "Whether the client can exclude this item from the current context."
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "id"
+          ]
+        },
+        {
+          "required": [
+            "path"
+          ]
+        }
+      ]
+    },
+    "SteerWithAnchorsParams": {
+      "type": "object",
+      "description": "Params for the steer control RPC. Anchors attach feedback to context applied at the next eligible batch boundary.",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "Session receiving the steering instruction.",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "description": "User steering instruction.",
+          "minLength": 1
+        },
+        "anchors": {
+          "type": "array",
+          "description": "Optional structured references for the instruction.",
+          "items": {
+            "$ref": "#/$defs/SteerAnchor"
+          }
+        }
+      },
+      "required": [
+        "session_id",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "SteerAnchor": {
+      "description": "Target of an inline steering instruction or review annotation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "A cockpit decision.",
+          "properties": {
+            "kind": {
+              "const": "decision",
+              "description": "Anchor discriminator."
+            },
+            "decision_id": {
+              "type": "string",
+              "description": "Decision identifier.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "decision_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A plan step.",
+          "properties": {
+            "kind": {
+              "const": "plan_step",
+              "description": "Anchor discriminator."
+            },
+            "step_id": {
+              "type": "string",
+              "description": "Plan step identifier.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "step_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A hunk from the current diff.",
+          "properties": {
+            "kind": {
+              "const": "diff_hunk",
+              "description": "Anchor discriminator."
+            },
+            "path": {
+              "type": "string",
+              "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+              "minLength": 1
+            },
+            "hunk_id": {
+              "type": "string",
+              "description": "Diff hunk identifier.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "hunk_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "An inclusive source line range.",
+          "properties": {
+            "kind": {
+              "const": "file_range",
+              "description": "Anchor discriminator."
+            },
+            "path": {
+              "type": "string",
+              "description": "Workspace-relative path. The daemon canonicalizes it and enforces containment in the authorized Space.",
+              "minLength": 1
+            },
+            "start_line": {
+              "type": "integer",
+              "description": "One-based source line.",
+              "minimum": 1
+            },
+            "end_line": {
+              "type": "integer",
+              "description": "One-based source line.",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "start_line",
+            "end_line"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "EffectiveThinkingLevel": {
+      "type": "string",
+      "description": "Canonical effort level selected for the model request.",
+      "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "RequestedThinkingLevel": {
+      "type": "string",
+      "description": "Requested thinking level. Agent Ultra selects the highest available level. Work-level orchestration is configured separately.",
+      "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    },
+    "ProviderConfigPatch": {
+      "type": "object",
+      "description": "Incremental provider configuration for POST or PUT /api/v1/providers/:id. The route supplies the provider ID. Omitted values inherit. Workspace Trust governs overrides of endpoints and headers. Extension keys are preserved.",
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "Provider display label.",
+          "minLength": 1
+        },
+        "api": {
+          "type": "string",
+          "description": "Provider wire adapter.",
+          "enum": [
+            "anthropic-messages",
+            "openai-responses",
+            "openai-completions",
+            "google-genai",
+            "bedrock",
+            "custom"
+          ]
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "Base URI for the provider or model endpoint.",
+          "format": "uri",
+          "pattern": "^https?://[^/]"
+        },
+        "auth": {
+          "type": "object",
+          "description": "Credential source descriptor. The source reference identifies where the daemon finds credentials.",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "description": "Credential source kind.",
+              "enum": [
+                "env",
+                "keychain",
+                "oauth",
+                "none"
+              ]
+            },
+            "var": {
+              "type": "string",
+              "description": "Environment variable name for env authentication.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false,
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "env"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "var"
+            ]
+          }
+        },
+        "headers": {
+          "type": "object",
+          "description": "Supplemental request headers. Workspace Trust controls project-level changes.",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "description": "HTTP header value."
+          }
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "description": "Provider request timeout in milliseconds.",
+          "minimum": 1
+        },
+        "retry": {
+          "type": "object",
+          "description": "Incremental provider retry policy.",
+          "properties": {
+            "maxAttempts": {
+              "type": "integer",
+              "description": "Maximum number of attempts including the initial attempt.",
+              "minimum": 1
+            },
+            "respectRetryAfter": {
+              "type": "boolean",
+              "description": "Honor the upstream Retry-After header."
+            }
+          },
+          "additionalProperties": true
+        },
+        "discoverModels": {
+          "type": "boolean",
+          "description": "Whether this provider supports dynamic discovery."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether this entry is available for use."
+        },
+        "models": {
+          "type": "object",
+          "description": "Model IDs mapped to incremental overrides or definitions.",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelOverridePatch"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "ModelOverridePatch": {
+      "type": "object",
+      "description": "Incremental model entry. Unknown extensions are preserved. A custom definition needs an effective id, api, and baseUrl, with the ID supplied by the containing key and provider settings supplying defaults when present.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Model ID when carried explicitly.",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "description": "Override a discovered or seeded model, or define a new model.",
+          "enum": [
+            "override",
+            "define"
+          ]
+        },
+        "api": {
+          "type": "string",
+          "description": "Provider wire adapter.",
+          "enum": [
+            "anthropic-messages",
+            "openai-responses",
+            "openai-completions",
+            "google-genai",
+            "bedrock",
+            "custom"
+          ]
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "Base URI for the provider or model endpoint.",
+          "format": "uri",
+          "pattern": "^https?://[^/]"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown when selecting a model.",
+          "minLength": 1
+        },
+        "contextWindow": {
+          "type": "integer",
+          "description": "Total context capacity in tokens.",
+          "minimum": 1
+        },
+        "maxOutputTokens": {
+          "type": "integer",
+          "description": "Maximum generated tokens for this model.",
+          "minimum": 1
+        },
+        "capabilities": {
+          "type": "object",
+          "description": "Incremental flags for model capabilities.",
+          "properties": {
+            "tools": {
+              "type": "boolean",
+              "description": "Supports tool calls."
+            },
+            "vision": {
+              "type": "boolean",
+              "description": "Supports image inputs."
+            },
+            "promptCache": {
+              "type": "boolean",
+              "description": "Supports prompt caching."
+            },
+            "reasoning": {
+              "type": "boolean",
+              "description": "Supports configurable model reasoning."
+            }
+          },
+          "additionalProperties": true
+        },
+        "costPerMillion": {
+          "type": "object",
+          "description": "Incremental prices in USD per million tokens for each billing category.",
+          "properties": {
+            "input": {
+              "type": "number",
+              "description": "Amount in US dollars.",
+              "minimum": 0
+            },
+            "output": {
+              "type": "number",
+              "description": "Amount in US dollars.",
+              "minimum": 0
+            },
+            "cacheRead": {
+              "type": "number",
+              "description": "Amount in US dollars.",
+              "minimum": 0
+            },
+            "cacheWrite": {
+              "type": "number",
+              "description": "Amount in US dollars.",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": true
+        },
+        "thinking": {
+          "$ref": "#/$defs/ThinkingConfig"
+        },
+        "compat": {
+          "type": "object",
+          "description": "Incremental provider-specific request and response options.",
+          "properties": {
+            "roleDeveloper": {
+              "type": "boolean",
+              "description": "Supports the developer message role."
+            },
+            "maxTokensField": {
+              "type": "string",
+              "description": "Name of the wire field for the maximum output token count.",
+              "minLength": 1
+            },
+            "streamIncludeUsage": {
+              "type": "boolean",
+              "description": "Request usage statistics in streamed responses."
+            },
+            "extraBody": {
+              "type": "object",
+              "description": "Provider-specific body fields passed through to the adapter.",
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether this entry is available for use."
+        }
+      },
+      "additionalProperties": true
+    },
+    "ThinkingConfig": {
+      "type": "object",
+      "description": "Incremental model thinking configuration. An adapter applies the configured mapping after resolving the effective level. The runtime caps the budget by output and context limits.",
+      "properties": {
+        "supportedLevels": {
+          "type": "array",
+          "description": "Canonical levels supported by this model.",
+          "items": {
+            "$ref": "#/$defs/EffectiveThinkingLevel"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "budgets": {
+          "type": "object",
+          "description": "Configured token budgets by thinking level. No budget is sent for off.",
+          "properties": {
+            "minimal": {
+              "type": "integer",
+              "description": "Thinking token budget at this level.",
+              "minimum": 1
+            },
+            "low": {
+              "type": "integer",
+              "description": "Thinking token budget at this level.",
+              "minimum": 1
+            },
+            "medium": {
+              "type": "integer",
+              "description": "Thinking token budget at this level.",
+              "minimum": 1
+            },
+            "high": {
+              "type": "integer",
+              "description": "Thinking token budget at this level.",
+              "minimum": 1
+            },
+            "xhigh": {
+              "type": "integer",
+              "description": "Thinking token budget at this level.",
+              "minimum": 1
+            },
+            "max": {
+              "type": "integer",
+              "description": "Thinking token budget at this level.",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "wireMapping": {
+          "type": "object",
+          "description": "Controls how the adapter writes the effective level and budget to the upstream API.",
+          "properties": {
+            "style": {
+              "type": "string",
+              "description": "Upstream wire mapping mode.",
+              "enum": [
+                "effort",
+                "budget_tokens",
+                "google_thinking",
+                "custom_body",
+                "effort_and_budget"
+              ]
+            },
+            "levelValues": {
+              "type": "object",
+              "description": "Canonical level mapped to the provider's accepted wire value.",
+              "properties": {
+                "off": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                },
+                "minimal": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                },
+                "low": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                },
+                "medium": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                },
+                "high": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                },
+                "xhigh": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                },
+                "max": {
+                  "type": "string",
+                  "description": "Upstream value for this canonical level.",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    "ModelListResponse": {
+      "type": "object",
+      "description": "Response body for GET /api/v1/models, with effective models and per-field provenance.",
+      "properties": {
+        "models": {
+          "type": "array",
+          "description": "Resolved model catalog entries.",
+          "items": {
+            "type": "object",
+            "description": "Resolved model and the source of its fields.",
+            "properties": {
+              "provider_id": {
+                "type": "string",
+                "description": "Identifier of the provider that serves this model.",
+                "minLength": 1
+              },
+              "model_id": {
+                "type": "string",
+                "description": "Identifier of the model within its provider.",
+                "minLength": 1
+              },
+              "config": {
+                "$ref": "#/$defs/ModelOverridePatch"
+              },
+              "sources": {
+                "type": "object",
+                "description": "Model field names or paths mapped to their winning catalog layer.",
+                "propertyNames": {
+                  "minLength": 1
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "description": "Source of an effective value.",
+                  "enum": [
+                    "seed",
+                    "discovery",
+                    "user_global",
+                    "user_fragment",
+                    "project"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "provider_id",
+              "model_id",
+              "config",
+              "sources"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "models"
+      ],
+      "additionalProperties": false
+    },
+    "ActiveModelRequest": {
+      "type": "object",
+      "description": "Request body for PUT /api/v1/models/active. Persists the default chat model and applies it to active daemon sessions. Accepts provider or provider_id, and model_id or model.",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Canonical provider identifier.",
+          "minLength": 1
+        },
+        "provider_id": {
+          "type": "string",
+          "description": "Alias for provider.",
+          "minLength": 1
+        },
+        "model_id": {
+          "type": "string",
+          "description": "Canonical chat model identifier within the provider.",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "description": "Alias for model_id.",
+          "minLength": 1
+        },
+        "thinking_level": {
+          "description": "Optional requested thinking level. Omitted or null keeps the persisted default.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/EffectiveThinkingLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "required": [
+                "provider"
+              ]
+            },
+            {
+              "required": [
+                "provider_id"
+              ]
+            }
+          ]
+        },
+        {
+          "oneOf": [
+            {
+              "required": [
+                "model_id"
+              ]
+            },
+            {
+              "required": [
+                "model"
+              ]
+            }
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "ActiveModelResponse": {
+      "type": "object",
+      "description": "Response body for GET /api/v1/models/active and PUT /api/v1/models/active.",
+      "properties": {
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Active provider identifier, or null when no default model is configured.",
+          "minLength": 1
+        },
+        "model_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Active chat model identifier, or null when no default model is configured.",
+          "minLength": 1
+        },
+        "thinking_level": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "effective_thinking": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "clamped": {
+          "type": "boolean",
+          "description": "Whether effective_thinking was clamped relative to thinking_level."
+        },
+        "budget_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Effective thinking token budget, or null when not applicable.",
+          "minimum": 0
+        },
+        "configured": {
+          "type": "boolean",
+          "description": "Whether a default provider and model selection is configured."
+        },
+        "available": {
+          "type": "boolean",
+          "description": "Whether the selected chat model exists in the catalog with usable credentials."
+        },
+        "supported_thinking_levels": {
+          "type": "array",
+          "description": "Canonical thinking levels supported by the active model.",
+          "items": {
+            "$ref": "#/$defs/EffectiveThinkingLevel"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "provider",
+        "model_id",
+        "thinking_level",
+        "effective_thinking",
+        "clamped",
+        "budget_tokens",
+        "configured",
+        "available",
+        "supported_thinking_levels"
+      ],
+      "additionalProperties": false
+    },
+    "DetectedLocalProvider": {
+      "type": "object",
+      "description": "Local OpenAI-compatible runtime detected on loopback during POST /api/v1/models/detect-local.",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Registered local provider identifier (for example ollama or lmstudio).",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable name of the detected local runtime.",
+          "minLength": 1
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "Loopback OpenAI-compatible base URL probed for the runtime.",
+          "format": "uri",
+          "pattern": "^https?://[^/]"
+        },
+        "models": {
+          "type": "array",
+          "description": "Model identifiers reported by the local runtime.",
+          "items": {
+            "type": "string",
+            "description": "Model identifier.",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "provider",
+        "label",
+        "baseUrl",
+        "models"
+      ],
+      "additionalProperties": false
+    },
+    "ModelCatalogView": {
+      "type": "object",
+      "description": "Redacted live model catalog snapshot returned by GET /api/v1/models and embedded in POST /api/v1/models/detect-local.",
+      "properties": {
+        "providers": {
+          "type": "array",
+          "description": "Configured and built-in providers visible to the daemon.",
+          "items": {
+            "type": "object",
+            "description": "Public summary of one provider.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Provider identifier.",
+                "minLength": 1
+              },
+              "label": {
+                "type": "string",
+                "description": "Display label for the provider.",
+                "minLength": 1
+              },
+              "baseUrl": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Sanitized provider endpoint URL without embedded credentials or query strings, or null."
+              },
+              "api": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Provider wire adapter identifier, or null."
+              },
+              "configured": {
+                "type": "boolean",
+                "description": "Whether the provider has an entry in the user models.json overlay."
+              },
+              "hasCredential": {
+                "type": "boolean",
+                "description": "Whether usable authentication metadata is configured for this provider."
+              },
+              "discoverModels": {
+                "type": "boolean",
+                "description": "Whether dynamic model discovery is enabled for this provider."
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "baseUrl",
+              "api",
+              "configured",
+              "hasCredential",
+              "discoverModels"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "models": {
+          "type": "array",
+          "description": "Resolved catalog models across all registered providers.",
+          "items": {
+            "type": "object",
+            "description": "Public summary of one resolved catalog model.",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "description": "Owning provider identifier.",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "description": "Model identifier within the provider.",
+                "minLength": 1
+              },
+              "displayName": {
+                "type": "string",
+                "description": "Display name for the model."
+              },
+              "api": {
+                "type": "string",
+                "description": "Wire adapter identifier."
+              },
+              "source": {
+                "type": "string",
+                "description": "Highest-priority catalog source that produced this model.",
+                "enum": [
+                  "seed",
+                  "discovered",
+                  "override",
+                  "define"
+                ]
+              },
+              "configured": {
+                "type": "boolean",
+                "description": "Whether this model is explicitly configured in the user models.json overlay."
+              },
+              "modelType": {
+                "type": "string",
+                "description": "Model modality category (for example chat, image, or embedding).",
+                "minLength": 1
+              },
+              "contextWindow": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Maximum context window in tokens, or null if unknown.",
+                "minimum": 0
+              },
+              "maxOutputTokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Maximum output tokens, or null if unknown.",
+                "minimum": 0
+              },
+              "reasoning": {
+                "type": "boolean",
+                "description": "Whether the model supports configurable reasoning."
+              },
+              "thinking": {
+                "type": "object",
+                "description": "Configured and effective thinking token budgets for this model.",
+                "properties": {
+                  "budgets": {
+                    "type": "object",
+                    "description": "Configured raw token budgets keyed by thinking level.",
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "effectiveBudgets": {
+                    "type": "object",
+                    "description": "Effective clamped token budgets keyed by extended thinking level.",
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                },
+                "required": [
+                  "budgets",
+                  "effectiveBudgets"
+                ],
+                "additionalProperties": false
+              },
+              "costPerMillion": {
+                "type": "object",
+                "description": "Model pricing in USD per million tokens.",
+                "additionalProperties": true
+              },
+              "extraBody": {
+                "type": "object",
+                "description": "Redacted model sampling parameters forwarded in requests.",
+                "additionalProperties": true
+              }
+            },
+            "required": [
+              "provider",
+              "id",
+              "displayName",
+              "api",
+              "source",
+              "configured",
+              "modelType",
+              "contextWindow",
+              "maxOutputTokens",
+              "reasoning",
+              "thinking",
+              "costPerMillion",
+              "extraBody"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "diagnostics": {
+          "type": "array",
+          "description": "Configuration diagnostics encountered while loading model definitions.",
+          "items": {
+            "type": "object",
+            "description": "One sanitized model configuration diagnostic.",
+            "properties": {
+              "file": {
+                "type": "string",
+                "description": "Source configuration file path."
+              },
+              "provider_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Related provider identifier, or null."
+              },
+              "model_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Related model identifier, or null."
+              },
+              "location": {
+                "type": "string",
+                "description": "Diagnostic location category."
+              },
+              "message": {
+                "type": "string",
+                "description": "Sanitized diagnostic explanation."
+              }
+            },
+            "required": [
+              "file",
+              "provider_id",
+              "model_id",
+              "location",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "providers",
+        "models",
+        "diagnostics"
+      ],
+      "additionalProperties": false
+    },
+    "DetectLocalModelsResponse": {
+      "type": "object",
+      "description": "Response body for POST /api/v1/models/detect-local. Probes loopback local runtimes (Ollama and LM Studio), registers newly detected providers, refreshes discovery, and returns the updated catalog.",
+      "properties": {
+        "detected": {
+          "type": "array",
+          "description": "Local OpenAI-compatible runtimes discovered on loopback.",
+          "items": {
+            "$ref": "#/$defs/DetectedLocalProvider"
+          }
+        },
+        "catalog": {
+          "$ref": "#/$defs/ModelCatalogView"
+        }
+      },
+      "required": [
+        "detected",
+        "catalog"
+      ],
+      "additionalProperties": false
+    },
+    "ProviderDiscoveryResponse": {
+      "type": "object",
+      "description": "Result of POST /api/v1/providers/:id/discover.",
+      "properties": {
+        "models": {
+          "type": "object",
+          "description": "Discovered model IDs mapped to discovered metadata.",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelOverridePatch"
+          }
+        },
+        "etag": {
+          "type": "string",
+          "description": "Upstream catalog ETag, when returned by the provider.",
+          "minLength": 1
+        },
+        "cached": {
+          "type": "boolean",
+          "description": "Whether discovery used the last usable catalog from the cache."
+        }
+      },
+      "required": [
+        "models",
+        "cached"
+      ],
+      "additionalProperties": false
+    },
+    "PreflightRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/models/preflight.",
+      "properties": {
+        "provider_id": {
+          "type": "string",
+          "description": "Provider to probe.",
+          "minLength": 1
+        },
+        "model_id": {
+          "type": "string",
+          "description": "Model to probe.",
+          "minLength": 1
+        },
+        "requested": {
+          "$ref": "#/$defs/RequestedThinkingLevel"
+        }
+      },
+      "required": [
+        "provider_id",
+        "model_id"
+      ],
+      "additionalProperties": false
+    },
+    "PreflightResult": {
+      "type": "object",
+      "description": "Result of a real model probe. Failed or skipped checks include a diagnostic reason when available.",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "description": "Whether all required checks for this probe passed."
+        },
+        "checks": {
+          "type": "array",
+          "description": "Outcomes for the stages exercised by the probe.",
+          "items": {
+            "type": "object",
+            "description": "Outcome of one probe stage.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "Preflight probe category.",
+                "enum": [
+                  "connectivity",
+                  "tls",
+                  "proxy",
+                  "streaming",
+                  "tool_calling",
+                  "thinking"
+                ]
+              },
+              "status": {
+                "type": "string",
+                "description": "Observed outcome of this check.",
+                "enum": [
+                  "passed",
+                  "failed",
+                  "skipped"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Safe diagnostic summary with credentials removed.",
+                "minLength": 1
+              },
+              "elapsed_ms": {
+                "type": "integer",
+                "description": "Observed time for this check in milliseconds.",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "kind",
+              "status"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "requested": {
+          "$ref": "#/$defs/RequestedThinkingLevel"
+        },
+        "effective": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the requested level could not be used, if known.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "ok",
+        "checks"
+      ],
+      "additionalProperties": false
+    },
+    "EffortAppliedEvent": {
+      "type": "object",
+      "description": "Effective thinking settings sent to the provider. The daemon exposes clamping and its reason, with the configured lowest-supported fallback when no lower non-off level remains.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "model.effort_applied",
+          "description": "Event discriminator."
+        },
+        "requested": {
+          "$ref": "#/$defs/RequestedThinkingLevel"
+        },
+        "effective": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "clamped": {
+          "type": "boolean",
+          "description": "Whether the effective level needed a compatibility adjustment."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Compatibility explanation, or null when no explanation applies.",
+          "minLength": 1
+        },
+        "provider_id": {
+          "type": "string",
+          "description": "Provider serving this request.",
+          "minLength": 1
+        },
+        "model_id": {
+          "type": "string",
+          "description": "Upstream model identifier.",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "description": "Session associated with the request.",
+          "minLength": 1
+        },
+        "work_uid": {
+          "type": "string",
+          "description": "Associated Work when available.",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Run associated with the request.",
+          "minLength": 1
+        },
+        "budget_tokens": {
+          "type": "integer",
+          "description": "Thinking token budget sent upstream when the adapter uses one.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "requested",
+        "effective",
+        "clamped",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "AgentDefinitionSpec": {
+      "type": "object",
+      "description": "Agent role definition for GET or PUT /api/v1/agents/:id. Project role files are subject to Workspace Trust and edits affect future dispatches or supported idle agents.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable role template identifier.",
+          "minLength": 1
+        },
+        "display_name": {
+          "type": "string",
+          "description": "Human-readable name of the role.",
+          "minLength": 1
+        },
+        "harness": {
+          "type": "string",
+          "description": "Agent harness. ACP is reserved for external agents.",
+          "enum": [
+            "kiana",
+            "acp"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "description": "Provider/model identifier, or inherit to use the parent configuration.",
+          "minLength": 1
+        },
+        "thinking": {
+          "$ref": "#/$defs/RequestedThinkingLevel"
+        },
+        "isolation": {
+          "type": "string",
+          "description": "Execution isolation.",
+          "enum": [
+            "shared",
+            "worktree"
+          ]
+        },
+        "permission_mode": {
+          "type": "string",
+          "description": "Requested permission envelope, subject to its parent's authorization.",
+          "enum": [
+            "read_only",
+            "workspace",
+            "managed"
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "description": "Allowed tools within the parent envelope.",
+          "items": {
+            "type": "string",
+            "description": "Tool name.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "disallowed_tools": {
+          "type": "array",
+          "description": "Tools explicitly denied to the agent.",
+          "items": {
+            "type": "string",
+            "description": "Tool name.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "write_scope": {
+          "type": "array",
+          "description": "Workspace-relative write scope authorized for the agent.",
+          "items": {
+            "type": "string",
+            "description": "Path or pattern.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "max_turns": {
+          "type": "integer",
+          "description": "Maximum number of agent turns.",
+          "minimum": 1
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "description": "Amount in US dollars.",
+          "minimum": 0
+        },
+        "skills": {
+          "type": "array",
+          "description": "Skills loaded for this role.",
+          "items": {
+            "type": "string",
+            "description": "Skill identifier.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Role instructions corresponding to the body of the Markdown definition.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "display_name",
+        "harness",
+        "model",
+        "thinking",
+        "isolation",
+        "permission_mode",
+        "tools"
+      ],
+      "additionalProperties": false
+    },
+    "AgentOverrides": {
+      "type": "object",
+      "description": "Optional dispatch overrides. The daemon checks that effective permissions and budgets are subsets of the parent envelope and inherits mandatory hooks.",
+      "properties": {
+        "model": {
+          "type": "string",
+          "description": "Provider/model identifier, or inherit to use the parent configuration.",
+          "minLength": 1
+        },
+        "thinking": {
+          "$ref": "#/$defs/RequestedThinkingLevel"
+        },
+        "permission_mode": {
+          "type": "string",
+          "description": "Requested permission envelope, subject to its parent's authorization.",
+          "enum": [
+            "read_only",
+            "workspace",
+            "managed"
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "description": "Allowed tools within the parent envelope.",
+          "items": {
+            "type": "string",
+            "description": "Tool name.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "disallowed_tools": {
+          "type": "array",
+          "description": "Tools explicitly denied to the agent.",
+          "items": {
+            "type": "string",
+            "description": "Tool name.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "write_scope": {
+          "type": "array",
+          "description": "Workspace-relative write scope authorized for the agent.",
+          "items": {
+            "type": "string",
+            "description": "Path or pattern.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "max_turns": {
+          "type": "integer",
+          "description": "Maximum number of agent turns.",
+          "minimum": 1
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "description": "Amount in US dollars.",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "FleetSpawnSpec": {
+      "type": "object",
+      "description": "Dispatch one agent from a role template, optionally with temporary overrides or a PM-issued charter.",
+      "properties": {
+        "role": {
+          "type": "string",
+          "description": "Role template to launch.",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string",
+          "description": "Task instruction for the agent.",
+          "minLength": 1
+        },
+        "isolation": {
+          "type": "string",
+          "description": "Execution isolation.",
+          "enum": [
+            "shared",
+            "worktree"
+          ]
+        },
+        "overrides": {
+          "$ref": "#/$defs/AgentOverrides"
+        },
+        "role_charter": {
+          "$ref": "#/$defs/RoleCharter"
+        }
+      },
+      "required": [
+        "role",
+        "task"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "overrides",
+          "role_charter"
+        ]
+      }
+    },
+    "FleetSpawnRequest": {
+      "description": "Request body for POST /api/v1/fleet/spawn. The daemon checks authorization and forces worktree isolation when shared write scopes would collide.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/FleetSpawnSpec"
+        },
+        {
+          "type": "object",
+          "description": "Fan-out dispatch in caller-visible order.",
+          "properties": {
+            "fan_out": {
+              "type": "array",
+              "description": "Agent launches to dispatch in parallel.",
+              "items": {
+                "$ref": "#/$defs/FleetSpawnSpec"
+              },
+              "minItems": 1
+            }
+          },
+          "required": [
+            "fan_out"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "FleetSpawnResponse": {
+      "type": "object",
+      "description": "Result of dispatching one or more agents.",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "description": "Initial state of the launched agents.",
+          "items": {
+            "$ref": "#/$defs/FleetTreeNode"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "additionalProperties": false
+    },
+    "FleetTreeNode": {
+      "type": "object",
+      "description": "One agent in the fleet tree with effective configuration, execution status, usage and approval state.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Parent agent identifier, or null for a fleet root.",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "description": "Role template in use by this agent.",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "description": "Effective model identifier for the agent.",
+          "minLength": 1
+        },
+        "effective_thinking": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Native worktree path when isolated, or null for shared execution.",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "description": "Current lifecycle status of the agent.",
+          "minLength": 1
+        },
+        "current_tool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Tool currently executing, or null while idle.",
+          "minLength": 1
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "description": "Elapsed execution time in milliseconds.",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "integer",
+          "description": "Total token usage for the agent.",
+          "minimum": 0
+        },
+        "cost_usd": {
+          "type": "number",
+          "description": "Amount in US dollars.",
+          "minimum": 0
+        },
+        "needs_approval": {
+          "type": "boolean",
+          "description": "Whether the agent is blocked on approval."
+        },
+        "children": {
+          "type": "array",
+          "description": "Child nodes in the fleet tree.",
+          "items": {
+            "$ref": "#/$defs/FleetTreeNode"
+          }
+        }
+      },
+      "required": [
+        "agent_id",
+        "parent_id",
+        "role",
+        "model",
+        "effective_thinking",
+        "worktree",
+        "status",
+        "current_tool",
+        "elapsed_ms",
+        "tokens",
+        "cost_usd",
+        "needs_approval"
+      ],
+      "additionalProperties": false
+    },
+    "FleetTreeResponse": {
+      "type": "array",
+      "description": "Root nodes returned by GET /api/v1/fleet/tree.",
+      "items": {
+        "$ref": "#/$defs/FleetTreeNode"
+      }
+    },
+    "FleetSendRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/fleet/send. Messages and steering are audited and subject to the fleet hop limit.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "description": "Message or mid-turn steering instruction.",
+          "minLength": 1
+        },
+        "anchors": {
+          "type": "array",
+          "description": "Optional structured references for the instruction.",
+          "items": {
+            "$ref": "#/$defs/SteerAnchor"
+          }
+        }
+      },
+      "required": [
+        "agent_id",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "FleetAgentRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/fleet/pause or /resume.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "additionalProperties": false
+    },
+    "FleetCancelRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/fleet/cancel.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "retain_worktree": {
+          "type": "boolean",
+          "description": "Retain the agent's worktree where the daemon policy permits it."
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "additionalProperties": false
+    },
+    "FleetPatchRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/fleet/patch. Permission expansion requires human approval and remains within the parent envelope.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "expected_agent_revision": {
+          "type": "integer",
+          "description": "Agent configuration revision the client expects to update.",
+          "minimum": 0
+        },
+        "patch": {
+          "type": "object",
+          "description": "Incremental changes to the running agent.",
+          "properties": {
+            "model": {
+              "type": "string",
+              "description": "Provider/model identifier, or inherit to use the parent configuration.",
+              "minLength": 1
+            },
+            "thinking": {
+              "$ref": "#/$defs/RequestedThinkingLevel"
+            },
+            "permission_mode": {
+              "type": "string",
+              "description": "Requested permission envelope, subject to its parent's authorization.",
+              "enum": [
+                "read_only",
+                "workspace",
+                "managed"
+              ]
+            },
+            "tools": {
+              "type": "array",
+              "description": "Allowed tools within the parent envelope.",
+              "items": {
+                "type": "string",
+                "description": "Tool name.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "disallowed_tools": {
+              "type": "array",
+              "description": "Tools explicitly denied to the agent.",
+              "items": {
+                "type": "string",
+                "description": "Tool name.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "write_scope": {
+              "type": "array",
+              "description": "Workspace-relative write scope authorized for the agent.",
+              "items": {
+                "type": "string",
+                "description": "Path or pattern.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "max_turns": {
+              "type": "integer",
+              "description": "Maximum number of agent turns.",
+              "minimum": 1
+            },
+            "max_budget_usd": {
+              "type": "number",
+              "description": "Amount in US dollars.",
+              "minimum": 0
+            },
+            "temporary_instructions": {
+              "type": "string",
+              "description": "Instructions appended for the current agent instance.",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "agent_id",
+        "patch"
+      ],
+      "additionalProperties": false
+    },
+    "FleetPatchResponse": {
+      "type": "object",
+      "description": "Successful fleet patch result.",
+      "properties": {
+        "agent_revision": {
+          "type": "integer",
+          "description": "New revision of the agent configuration.",
+          "minimum": 0
+        },
+        "agent": {
+          "$ref": "#/$defs/FleetTreeNode"
+        }
+      },
+      "required": [
+        "agent_revision"
+      ],
+      "additionalProperties": false
+    },
+    "FleetHandoffRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/fleet/handoff. The daemon transfers the worktree, unfinished changes, and a versioned context snapshot.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "target_role": {
+          "type": "string",
+          "description": "Role that should receive the handoff.",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "description": "Optional explanation passed to the receiving role.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "agent_id",
+        "target_role"
+      ],
+      "additionalProperties": false
+    },
+    "FleetHandoffResponse": {
+      "type": "object",
+      "description": "Result of transferring an agent's work to a new role.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "snapshot_id": {
+          "type": "string",
+          "description": "Reference to the durable handoff snapshot.",
+          "minLength": 1
+        },
+        "file_versions": {
+          "type": "object",
+          "description": "Workspace paths to version stamps captured in the handoff.",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "description": "Version stamp.",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "agent_id",
+        "snapshot_id",
+        "file_versions"
+      ],
+      "additionalProperties": false
+    },
+    "FleetTask": {
+      "type": "object",
+      "description": "Task board entry returned by a task mutation or in the task list. Dependencies and claims are checked atomically by the daemon.",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "Task identifier.",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "description": "Task display title.",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "description": "Task board lifecycle state.",
+          "enum": [
+            "pending",
+            "claimed",
+            "completed"
+          ]
+        },
+        "depends_on": {
+          "type": "array",
+          "description": "Task identifiers that must be satisfied first.",
+          "items": {
+            "type": "string",
+            "description": "Task identifier.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "write_scope": {
+          "type": "array",
+          "description": "Workspace-relative write scope authorized for the agent.",
+          "items": {
+            "type": "string",
+            "description": "Path or pattern.",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "task_id",
+        "title",
+        "status",
+        "depends_on"
+      ],
+      "additionalProperties": false
+    },
+    "TaskListResponse": {
+      "type": "array",
+      "description": "Response body for GET /api/v1/tasks.",
+      "items": {
+        "$ref": "#/$defs/FleetTask"
+      }
+    },
+    "TaskMutationRequest": {
+      "description": "Request body for POST /api/v1/tasks.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Create a shared task.",
+          "properties": {
+            "type": {
+              "const": "create",
+              "description": "Payload discriminator."
+            },
+            "title": {
+              "type": "string",
+              "description": "Task display title.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Task identifiers that must be satisfied first.",
+              "items": {
+                "type": "string",
+                "description": "Task identifier.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "write_scope": {
+              "type": "array",
+              "description": "Workspace-relative write scope authorized for the agent.",
+              "items": {
+                "type": "string",
+                "description": "Path or pattern.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "type",
+            "title"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Atomically claim a task for an agent.",
+          "properties": {
+            "type": {
+              "const": "claim",
+              "description": "Payload discriminator."
+            },
+            "task_id": {
+              "type": "string",
+              "description": "Task identifier.",
+              "minLength": 1
+            },
+            "agent_id": {
+              "type": "string",
+              "description": "Identifier of the agent instance.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "agent_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Update the task's metadata.",
+          "properties": {
+            "type": {
+              "const": "update",
+              "description": "Payload discriminator."
+            },
+            "task_id": {
+              "type": "string",
+              "description": "Task identifier.",
+              "minLength": 1
+            },
+            "patch": {
+              "type": "object",
+              "description": "Fields changed in this task.",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "description": "Task display title.",
+                  "minLength": 1
+                },
+                "depends_on": {
+                  "type": "array",
+                  "description": "Task identifiers that must be satisfied first.",
+                  "items": {
+                    "type": "string",
+                    "description": "Task identifier.",
+                    "minLength": 1
+                  },
+                  "uniqueItems": true
+                },
+                "write_scope": {
+                  "type": "array",
+                  "description": "Workspace-relative write scope authorized for the agent.",
+                  "items": {
+                    "type": "string",
+                    "description": "Path or pattern.",
+                    "minLength": 1
+                  },
+                  "uniqueItems": true
+                }
+              },
+              "additionalProperties": false,
+              "minProperties": 1
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "patch"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Complete a claimed task.",
+          "properties": {
+            "type": {
+              "const": "complete",
+              "description": "Payload discriminator."
+            },
+            "task_id": {
+              "type": "string",
+              "description": "Task identifier.",
+              "minLength": 1
+            },
+            "agent_id": {
+              "type": "string",
+              "description": "Identifier of the agent instance.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "agent_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "FleetTreeUpdatedEvent": {
+      "type": "object",
+      "description": "Updated fleet topology from the shared event stream.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "fleet.tree_updated",
+          "description": "Event discriminator."
+        },
+        "tree": {
+          "$ref": "#/$defs/FleetTreeResponse"
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "tree"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowDagSpec": {
+      "type": "object",
+      "description": "Versioned editable workflow read or replaced at GET or PUT /api/v1/workflows/:id. The daemon validates node IDs, dependencies and acyclicity outside bounded loop nodes.",
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "description": "Workflow document version."
+        },
+        "id": {
+          "type": "string",
+          "description": "Stable workflow definition identifier.",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "description": "Workflow display name.",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "description": "Purpose of the workflow."
+        },
+        "graph_revision": {
+          "type": "integer",
+          "description": "Current graph revision, when a persisted revision is available.",
+          "minimum": 0
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Nodes in the workflow.",
+          "items": {
+            "$ref": "#/$defs/WorkflowNode"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "id",
+        "nodes"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowNode": {
+      "description": "Supported workflow node types.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Run a task using one agent role.",
+          "properties": {
+            "type": {
+              "const": "agent",
+              "description": "Payload discriminator."
+            },
+            "id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "label": {
+              "type": "string",
+              "description": "Display label for this node.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Predecessor node identifiers.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a predecessor.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "role": {
+              "type": "string",
+              "description": "Role template to execute the node.",
+              "minLength": 1
+            },
+            "input_template": {
+              "type": "string",
+              "description": "Template for the task input.",
+              "minLength": 1
+            },
+            "output_schema": {
+              "type": [
+                "object",
+                "boolean"
+              ],
+              "description": "JSON Schema for structured output produced by the node."
+            },
+            "model": {
+              "type": "string",
+              "description": "Provider/model identifier, or inherit to use the parent configuration.",
+              "minLength": 1
+            },
+            "thinking": {
+              "$ref": "#/$defs/RequestedThinkingLevel"
+            },
+            "prompt": {
+              "type": "string",
+              "description": "Node-specific instructions.",
+              "minLength": 1
+            },
+            "write_scope": {
+              "type": "array",
+              "description": "Workspace-relative write scope authorized for the agent.",
+              "items": {
+                "type": "string",
+                "description": "Path or pattern.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "description": "Execution timeout in milliseconds.",
+              "minimum": 1
+            },
+            "retry": {
+              "type": "object",
+              "description": "Retry policy for the node.",
+              "properties": {
+                "max_attempts": {
+                  "type": "integer",
+                  "description": "Maximum number of attempts including the initial attempt.",
+                  "minimum": 1
+                },
+                "backoff_ms": {
+                  "type": "integer",
+                  "description": "Delay between attempts in milliseconds.",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "role",
+            "input_template"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Run several agents concurrently and aggregate their results.",
+          "properties": {
+            "type": {
+              "const": "fleet",
+              "description": "Payload discriminator."
+            },
+            "id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "label": {
+              "type": "string",
+              "description": "Display label for this node.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Predecessor node identifiers.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a predecessor.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "fan_out": {
+              "type": "array",
+              "description": "Agent launches to dispatch in parallel.",
+              "items": {
+                "$ref": "#/$defs/FleetSpawnSpec"
+              },
+              "minItems": 1
+            },
+            "aggregate": {
+              "type": "string",
+              "description": "Result collection strategy.",
+              "enum": [
+                "all",
+                "first_pass",
+                "synthesizer_agent"
+              ]
+            },
+            "synthesizer_agent": {
+              "type": "string",
+              "description": "Role responsible for synthesizing the fleet's results.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "fan_out",
+            "aggregate"
+          ],
+          "additionalProperties": false,
+          "if": {
+            "properties": {
+              "aggregate": {
+                "const": "synthesizer_agent"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "synthesizer_agent"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "description": "Run a deterministic local command under the daemon execution policy.",
+          "properties": {
+            "type": {
+              "const": "command",
+              "description": "Payload discriminator."
+            },
+            "id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "label": {
+              "type": "string",
+              "description": "Display label for this node.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Predecessor node identifiers.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a predecessor.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "command": {
+              "type": "array",
+              "description": "Command argv in execution order.",
+              "items": {
+                "type": "string",
+                "description": "Command argument.",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "description": "Execution timeout in milliseconds.",
+              "minimum": 1
+            },
+            "retry": {
+              "type": "object",
+              "description": "Retry policy for the node.",
+              "properties": {
+                "max_attempts": {
+                  "type": "integer",
+                  "description": "Maximum number of attempts including the initial attempt.",
+                  "minimum": 1
+                },
+                "backoff_ms": {
+                  "type": "integer",
+                  "description": "Delay between attempts in milliseconds.",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Route by a deterministic expression or a configured classifier.",
+          "properties": {
+            "type": {
+              "const": "router",
+              "description": "Payload discriminator."
+            },
+            "id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "label": {
+              "type": "string",
+              "description": "Display label for this node.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Predecessor node identifiers.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a predecessor.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "condition": {
+              "type": "string",
+              "description": "Expression evaluated against upstream results.",
+              "minLength": 1
+            },
+            "classifier": {
+              "type": "string",
+              "description": "Classifier used to evaluate upstream results.",
+              "minLength": 1
+            },
+            "branches": {
+              "type": "object",
+              "description": "Router outcome labels mapped to destination node IDs.",
+              "propertyNames": {
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "string",
+                "description": "Identifier of a node in this DAG.",
+                "minLength": 1
+              }
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "branches"
+          ],
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": [
+                "condition"
+              ]
+            },
+            {
+              "required": [
+                "classifier"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "description": "Pause for human approval or revision.",
+          "properties": {
+            "type": {
+              "const": "human_gate",
+              "description": "Payload discriminator."
+            },
+            "id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "label": {
+              "type": "string",
+              "description": "Display label for this node.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Predecessor node identifiers.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a predecessor.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "prompt": {
+              "type": "string",
+              "description": "Question presented to the reviewer.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "prompt"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Repeat a bounded subgraph until the assertion succeeds or the iteration allowance is exhausted.",
+          "properties": {
+            "type": {
+              "const": "loop",
+              "description": "Payload discriminator."
+            },
+            "id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "label": {
+              "type": "string",
+              "description": "Display label for this node.",
+              "minLength": 1
+            },
+            "depends_on": {
+              "type": "array",
+              "description": "Predecessor node identifiers.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a predecessor.",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
+            "body": {
+              "type": "array",
+              "description": "Member node identifiers for the bounded loop.",
+              "items": {
+                "type": "string",
+                "description": "Identifier of a loop member node.",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "max_iterations": {
+              "type": "integer",
+              "description": "Hard upper bound on iterations.",
+              "minimum": 1
+            },
+            "exit_assertion": {
+              "type": "string",
+              "description": "Assertion evaluated after each iteration to determine whether to leave the loop.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "body",
+            "max_iterations",
+            "exit_assertion"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WorkflowRunRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/workflows/:id/run.",
+      "properties": {
+        "inputs": {
+          "type": "object",
+          "description": "Named inputs made available to node templates.",
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorkflowRunResponse": {
+      "type": "object",
+      "description": "Response for starting or replaying a workflow run.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "Identifier of the workflow execution.",
+          "minLength": 1
+        },
+        "graph_revision": {
+          "type": "integer",
+          "description": "Revision of the graph used by the workflow execution.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "run_id",
+        "graph_revision"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowPatchLiveRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/workflows/:id/patch_live. The expected revision is checked atomically and applied edits advance graph_revision.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "Identifier of the workflow execution.",
+          "minLength": 1
+        },
+        "expected_graph_revision": {
+          "type": "integer",
+          "description": "Graph revision the edits were prepared against.",
+          "minimum": 0
+        },
+        "operations": {
+          "type": "array",
+          "description": "Ordered edits applied together to the live graph.",
+          "items": {
+            "$ref": "#/$defs/WorkflowPatchOperation"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "run_id",
+        "expected_graph_revision",
+        "operations"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowPatchLiveResponse": {
+      "description": "Successful live edit response with the run ID and updated graph revision.",
+      "$ref": "#/$defs/WorkflowRunResponse"
+    },
+    "WorkflowPatchOperation": {
+      "description": "Live workflow edit or checkpoint operation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Let active work settle and pause downstream nodes.",
+          "properties": {
+            "type": {
+              "const": "pause_downstream",
+              "description": "Payload discriminator."
+            },
+            "node_id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "node_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Insert a node into the live graph.",
+          "properties": {
+            "type": {
+              "const": "insert_node",
+              "description": "Payload discriminator."
+            },
+            "node": {
+              "$ref": "#/$defs/WorkflowNode"
+            }
+          },
+          "required": [
+            "type",
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Delete a node from the live graph.",
+          "properties": {
+            "type": {
+              "const": "delete_node",
+              "description": "Payload discriminator."
+            },
+            "node_id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "node_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Update an existing node. The resulting node must satisfy its node schema.",
+          "properties": {
+            "type": {
+              "const": "update_node",
+              "description": "Payload discriminator."
+            },
+            "node_id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            },
+            "patch": {
+              "type": "object",
+              "description": "Incremental changes to the node's configuration.",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "description": "Display label for this node.",
+                  "minLength": 1
+                },
+                "depends_on": {
+                  "type": "array",
+                  "description": "Predecessor node identifiers.",
+                  "items": {
+                    "type": "string",
+                    "description": "Identifier of a predecessor.",
+                    "minLength": 1
+                  },
+                  "uniqueItems": true
+                },
+                "role": {
+                  "type": "string",
+                  "description": "New role for an agent node.",
+                  "minLength": 1
+                },
+                "input_template": {
+                  "type": "string",
+                  "description": "New task input template.",
+                  "minLength": 1
+                },
+                "output_schema": {
+                  "type": [
+                    "object",
+                    "boolean"
+                  ],
+                  "description": "New output schema."
+                },
+                "model": {
+                  "type": "string",
+                  "description": "Provider/model identifier, or inherit to use the parent configuration.",
+                  "minLength": 1
+                },
+                "thinking": {
+                  "$ref": "#/$defs/RequestedThinkingLevel"
+                },
+                "prompt": {
+                  "type": "string",
+                  "description": "Node-specific instructions.",
+                  "minLength": 1
+                },
+                "write_scope": {
+                  "type": "array",
+                  "description": "Workspace-relative write scope authorized for the agent.",
+                  "items": {
+                    "type": "string",
+                    "description": "Path or pattern.",
+                    "minLength": 1
+                  },
+                  "uniqueItems": true
+                },
+                "timeout_ms": {
+                  "type": "integer",
+                  "description": "Execution timeout in milliseconds.",
+                  "minimum": 1
+                },
+                "retry": {
+                  "type": "object",
+                  "description": "Retry policy for the node.",
+                  "properties": {
+                    "max_attempts": {
+                      "type": "integer",
+                      "description": "Maximum number of attempts including the initial attempt.",
+                      "minimum": 1
+                    },
+                    "backoff_ms": {
+                      "type": "integer",
+                      "description": "Delay between attempts in milliseconds.",
+                      "minimum": 0
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "fan_out": {
+                  "type": "array",
+                  "description": "Agent launches to dispatch in parallel.",
+                  "items": {
+                    "$ref": "#/$defs/FleetSpawnSpec"
+                  },
+                  "minItems": 1
+                },
+                "aggregate": {
+                  "type": "string",
+                  "description": "Result collection strategy.",
+                  "enum": [
+                    "all",
+                    "first_pass",
+                    "synthesizer_agent"
+                  ]
+                },
+                "synthesizer_agent": {
+                  "type": "string",
+                  "description": "Role responsible for synthesizing the fleet's results.",
+                  "minLength": 1
+                },
+                "command": {
+                  "type": "array",
+                  "description": "Command argv in execution order.",
+                  "items": {
+                    "type": "string",
+                    "description": "Command argument.",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "condition": {
+                  "type": "string",
+                  "description": "New routing expression.",
+                  "minLength": 1
+                },
+                "classifier": {
+                  "type": "string",
+                  "description": "New routing classifier.",
+                  "minLength": 1
+                },
+                "branches": {
+                  "type": "object",
+                  "description": "Router outcome labels mapped to destination node IDs.",
+                  "propertyNames": {
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "type": "string",
+                    "description": "Identifier of a node in this DAG.",
+                    "minLength": 1
+                  }
+                },
+                "body": {
+                  "type": "array",
+                  "description": "Member node identifiers for the bounded loop.",
+                  "items": {
+                    "type": "string",
+                    "description": "Identifier of a loop member node.",
+                    "minLength": 1
+                  },
+                  "minItems": 1,
+                  "uniqueItems": true
+                },
+                "max_iterations": {
+                  "type": "integer",
+                  "description": "New iteration limit.",
+                  "minimum": 1
+                },
+                "exit_assertion": {
+                  "type": "string",
+                  "description": "Assertion evaluated after each iteration to determine whether to leave the loop.",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false,
+              "minProperties": 1
+            }
+          },
+          "required": [
+            "type",
+            "node_id",
+            "patch"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Replay a node from its checkpoint and rerun the affected downstream subgraph.",
+          "properties": {
+            "type": {
+              "const": "replay_node",
+              "description": "Payload discriminator."
+            },
+            "node_id": {
+              "type": "string",
+              "description": "Identifier of a node in this DAG.",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "node_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "WorkflowReplayNodeRequest": {
+      "type": "object",
+      "description": "Request body for POST /api/v1/workflows/:id/replay_node. Passed upstream checkpoints can be reused.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "Identifier of the workflow execution.",
+          "minLength": 1
+        },
+        "node_id": {
+          "type": "string",
+          "description": "Identifier of a node in this DAG.",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "run_id",
+        "node_id"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowNodeUpdatedEvent": {
+      "type": "object",
+      "description": "Updated state of a node in a running workflow.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "workflow.node_updated",
+          "description": "Event discriminator."
+        },
+        "workflow_id": {
+          "type": "string",
+          "description": "Workflow definition identifier.",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "description": "Identifier of the workflow execution.",
+          "minLength": 1
+        },
+        "node_id": {
+          "type": "string",
+          "description": "Identifier of a node in this DAG.",
+          "minLength": 1
+        },
+        "graph_revision": {
+          "type": "integer",
+          "description": "Revision that produced this node state.",
+          "minimum": 0
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of a workflow node.",
+          "enum": [
+            "pending",
+            "running",
+            "waiting_approval",
+            "paused",
+            "succeeded",
+            "failed",
+            "skipped",
+            "cancelled"
+          ]
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "workflow_id",
+        "run_id",
+        "node_id",
+        "graph_revision",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "RoleCharter": {
+      "type": "object",
+      "description": "Work-issued role charter. The six prompt fields from domain_expertise through deliverable_and_checks share a hard 400-token budget measured by the host tokenizer before dispatch. The host checks scope and budget narrowing and preserves all locked instructions and verifier criteria.",
+      "properties": {
+        "charter_id": {
+          "type": "string",
+          "description": "Stable identifier of the issued charter.",
+          "minLength": 1
+        },
+        "issued_by": {
+          "type": "string",
+          "description": "Authorized Master PM or Sub-PM that issued the charter.",
+          "minLength": 1
+        },
+        "base_template": {
+          "type": "string",
+          "description": "Agent role template receiving the charter.",
+          "minLength": 1
+        },
+        "domain_expertise": {
+          "type": "string",
+          "description": "Domain expertise needed for this work package.",
+          "minLength": 1
+        },
+        "mission": {
+          "type": "string",
+          "description": "Specific objective of the work package.",
+          "minLength": 1
+        },
+        "project_standards": {
+          "type": "array",
+          "description": "Project standards to follow.",
+          "items": {
+            "type": "string",
+            "description": "A project standard.",
+            "minLength": 1
+          }
+        },
+        "watch_outs": {
+          "type": "array",
+          "description": "Relevant risks and known pitfalls.",
+          "items": {
+            "type": "string",
+            "description": "A risk, pitfall, or constraint.",
+            "minLength": 1
+          }
+        },
+        "frozen_interfaces": {
+          "type": "array",
+          "description": "Interfaces and contracts that require change approval.",
+          "items": {
+            "type": "string",
+            "description": "Frozen interface or explicit constraint.",
+            "minLength": 1
+          }
+        },
+        "deliverable_and_checks": {
+          "type": "object",
+          "description": "Deliverables and required checks for the work package.",
+          "properties": {
+            "artifacts": {
+              "type": "array",
+              "description": "Expected artifacts.",
+              "items": {
+                "type": "string",
+                "description": "Artifact path or identifier.",
+                "minLength": 1
+              }
+            },
+            "required_checks": {
+              "type": "array",
+              "description": "Checks the worker must run or provide evidence for.",
+              "items": {
+                "type": "string",
+                "description": "Required check.",
+                "minLength": 1
+              }
+            }
+          },
+          "required": [
+            "artifacts",
+            "required_checks"
+          ],
+          "additionalProperties": false
+        },
+        "overrides": {
+          "$ref": "#/$defs/AgentOverrides"
+        }
+      },
+      "required": [
+        "charter_id",
+        "issued_by",
+        "base_template",
+        "domain_expertise",
+        "mission",
+        "project_standards",
+        "watch_outs",
+        "frozen_interfaces",
+        "deliverable_and_checks"
+      ],
+      "additionalProperties": false,
+      "x-kiana-max-tokens": 400
+    },
+    "CharterIssuedEvent": {
+      "type": "object",
+      "description": "A newly issued charter for the role card and audit stream.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic event sequence used to resume the shared stream.",
+          "minimum": 0
+        },
+        "type": {
+          "const": "charter.issued",
+          "description": "Event discriminator."
+        },
+        "charter": {
+          "$ref": "#/$defs/RoleCharter"
+        }
+      },
+      "required": [
+        "seq",
+        "type",
+        "charter"
+      ],
+      "additionalProperties": false
+    },
+    "ChangeRequest": {
+      "type": "object",
+      "description": "PMP request to change a frozen interface or authorized scope. Work on the affected boundary awaits approval. Goal or budget changes require user approval. An approved request advances the plan revision and triggers revalidation of affected dependencies and evidence.",
+      "properties": {
+        "change_request_id": {
+          "type": "string",
+          "description": "Stable identifier for tracking the change.",
+          "minLength": 1
+        },
+        "work_uid": {
+          "type": "string",
+          "description": "Work whose plan is affected.",
+          "minLength": 1
+        },
+        "requested_by": {
+          "type": "string",
+          "description": "Sub-PM or agent raising the change.",
+          "minLength": 1
+        },
+        "plan_revision": {
+          "type": "integer",
+          "description": "Plan revision containing the current scope or frozen interface.",
+          "minimum": 0
+        },
+        "scope": {
+          "type": "string",
+          "description": "Boundary affected by the requested change.",
+          "enum": [
+            "interface",
+            "scope",
+            "goal",
+            "budget"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "description": "Specific frozen interface, scope, goal, or budget that would change.",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why the existing boundary is infeasible or needs revision.",
+          "minLength": 1
+        },
+        "proposed_change": {
+          "type": "string",
+          "description": "Exact change proposed for approval.",
+          "minLength": 1
+        },
+        "evidence_refs": {
+          "type": "array",
+          "description": "Concrete evidence supporting the request.",
+          "items": {
+            "type": "string",
+            "description": "Pointer to concrete evidence such as a file and line, test result, or recorded artifact.",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "impact": {
+          "type": "string",
+          "description": "Expected effect on scope, schedule, budget, or quality.",
+          "minLength": 1
+        },
+        "affected_dependencies": {
+          "type": "array",
+          "description": "Dependent work or interfaces requiring revalidation.",
+          "items": {
+            "type": "string",
+            "description": "Affected dependency.",
+            "minLength": 1
+          }
+        },
+        "status": {
+          "type": "string",
+          "description": "Change control decision state.",
+          "enum": [
+            "pending",
+            "approved",
+            "rejected"
+          ]
+        },
+        "approved_plan_revision": {
+          "type": "integer",
+          "description": "New revision issued after approval.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "change_request_id",
+        "work_uid",
+        "requested_by",
+        "plan_revision",
+        "scope",
+        "target",
+        "reason",
+        "proposed_change",
+        "evidence_refs"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "const": "approved"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "approved_plan_revision"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "approved_plan_revision"
+          ]
+        }
+      }
+    },
+    "LocalIdeAgentEvent": {
+      "description": "Event payloads added by this protocol on /events. Sequence and replay use the existing shared event stream.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/WorkspaceFsChangedEvent"
+        },
+        {
+          "$ref": "#/$defs/CockpitExecCellEvent"
+        },
+        {
+          "$ref": "#/$defs/CockpitDecisionEvent"
+        },
+        {
+          "$ref": "#/$defs/CockpitFileTouchEvent"
+        },
+        {
+          "$ref": "#/$defs/CockpitContextXRayEvent"
+        },
+        {
+          "$ref": "#/$defs/EffortAppliedEvent"
+        },
+        {
+          "$ref": "#/$defs/FleetTreeUpdatedEvent"
+        },
+        {
+          "$ref": "#/$defs/WorkflowNodeUpdatedEvent"
+        },
+        {
+          "$ref": "#/$defs/CharterIssuedEvent"
+        }
+      ]
+    }
+  }
+}

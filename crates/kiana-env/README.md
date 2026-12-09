@@ -1,66 +1,26 @@
-# @earendil-works/kiana-env
+# kiana-env
 
-Remote execution environments for [Kiana Durable](../durable): an agent's tools run on another machine, usually over SSH,
-while the Durable worker, its storage and credentials stay local.
+`kiana-env` is Kiana's remote execution environment daemon. With `kiana --remote`, the Kiana process manages the session, credentials, and model requests locally. Workspace file and shell tools such as `read`, `write`, `edit`, `ls`, `find`, `grep`, and `bash` run on the SSH target through the daemon.
 
-- `kiana-env` (`daemon/`): a small Rust program that runs on the remote machine. It speaks a framed protocol on stdin and
-  stdout ([docs/protocol.md](docs/protocol.md)) and performs file operations and commands there.
-- `RemoteExecutionEnv`: a Durable `ExecutionEnv` that talks to the daemon through a `Connection`. Its results match
-  `NodeExecutionEnv` running on the remote machine; only error messages may differ
-  ([docs/semantics.md](docs/semantics.md)).
-
-```ts
-import { acceptHostKey, connectSsh, RemoteExecutionEnv, scanHostKey, sshConnection } from "@earendil-works/kiana-env";
-
-const target = { host: "gpu-box", knownHostsFile: "/data/ssh/known_hosts", hostKeyAlias: "kiana-env-gpu" };
-// Once: show the host's key fingerprint to the owner, who compares it out of band and accepts it.
-const { lines, fingerprints } = await scanHostKey(target);
-await acceptHostKey(target, lines);
-
-// Detects the remote system, deploys the daemon if missing (named by its SHA-256 and verified before every start),
-// and returns a connection that starts it over ssh.
-const { connection } = await connectSsh(target);
-const env = new RemoteExecutionEnv({ connection, id: "kiana-env:gpu", cwd: "/home/me/project" });
-
-// Or lazily: nothing happens until the first operation, which detects, deploys and connects. A failure (no network,
-// untrusted host key) is that operation's error, and the next operation tries again.
-const lazy = sshConnection(target);
-const lazyEnv = new RemoteExecutionEnv({ connection: lazy.connection, id: "kiana-env:gpu", cwd: "/home/me/project" });
+```sh
+kiana --remote ssh://user@build-host:2222/srv/project
+kiana --remote user@build-host:/srv/project
+kiana --remote ssh://user@build-host --remote-cwd /srv/project
 ```
 
-The package ships the daemon for every supported remote system in `bin/`. `ssh` runs with `BatchMode`, strict host-key
-checking against the application's own known-hosts file under a fixed alias, no forwarding of any kind, no shared
-connections or configured commands, and without forwarding the local locale. On Windows, detection and deployment go
-through PowerShell, and the daemon starts through the server's default shell (cmd.exe or PowerShell).
+The SSH client in `kiana-tools::remote` uses strict host-key verification against `~/.ssh/known_hosts` and noninteractive authentication. It detects the target platform, checks the daemon's SHA-256, uploads it when needed, and starts it over SSH. Use `KIANA_ENV_DAEMON` to supply a binary built for the remote target. Without an override, packaged binaries live beside `kiana` under `bin/kiana-env-<platform>-<arch>/kiana-env` (with `.exe` on Windows). A same-platform build can also use a sibling `kiana-env` executable.
 
-`env.listFiles(path, options, context)` lists the tree below a directory in the daemon, as `fd --hidden --exclude .git`
-does without following symbolic links: files, directories and links as relative `/` paths, skipping what git ignores
-inside work trees, bounded by `maxEntries`, `maxBytes` and `timeoutMs` with a `truncated` flag, and stopped by aborting
-the context. It is Durable's optional `ExecutionEnv.listFiles`. A daemon released before it reports `not_supported`
-(`hello.features` lacks `listFiles`), and callers fall back to their own walk. For local sessions,
-`LocalExecutionEnv` is `NodeExecutionEnv` plus `listFiles` through a daemon on the same machine:
+The daemon speaks length-prefixed frames over stdin and stdout. It uses `kiana-json` for the JSON header and carries file and command bytes as raw payload. In addition to workspace tool operations, the frame protocol supports file watches, PTYs, cancellation, and output flow control. See the [wire protocol](docs/protocol.md), [execution semantics](docs/semantics.md), and [Rust tool integration](../kiana-tools/src/remote/tool_operations.rs).
 
-```ts
-const local = new Connection({ command: [localDaemon()] }); // owned by the caller; close() it at shutdown
-const env = new LocalExecutionEnv({ cwd: "/home/me/project", connection: local });
-const listing = await env.listFiles(".", { exclude: ["node_modules"] }, context);
-// { ok: true, value: { entries: [{ path: "src", kind: "directory" }, { path: "src/a.ts", kind: "file" }], truncated } }
+## Diagnostics and development
+
+Run `kiana-env doctor` on the target to report the platform, default shells, PTY and file-watch capability, handle limit, and temporary directory access as JSON. A completed report exits with status 0 even when individual checks fail. Run `kiana-env --help` or `kiana-env --version` to identify the deployed executable.
+
+The client starts `kiana-env serve --token <hex>` and checks the echoed handshake before sending frames. On Unix, a custom protocol client may use `--detach` and later `--resume-session` to replay missed frames within the retention window. See [liveness and reconnection](docs/protocol.md#liveness).
+
+```sh
+cargo build --locked -p kiana-coding-agent -p kiana-env
+cargo test --locked -p kiana-env
 ```
 
-`nodePlatform(await connection.info())` gives the remote system in Node's names (`win32`, `darwin`, `x64`, `arm64`),
-as `process.platform` and `process.arch` spell them.
-
-`openTerminal(connection, options)` runs a program, by default the user's login shell, in a pseudo-terminal of the
-daemon: raw output, input, resizing and its exit code, for interactive terminals. `localDaemon()` is the daemon for this
-machine, for terminals without SSH (`new Connection({ command: [localDaemon()] })`). Terminals are not supported on
-Windows yet.
-
-Supported remote systems: Linux, macOS, Android (Termux) and Windows, on x86-64 and arm64. On Windows, string commands
-run through Git Bash as `NodeExecutionEnv` runs them there; argv commands run directly.
-
-## Development
-
-`npm run build:daemon` builds the daemon with Cargo; the tests talk to `daemon/target/debug/kiana-env` over a pipe, or to
-the binary named by `KIANA_ENV_DAEMON` (CI tests the release builds this way). They run Durable's env conformance suite
-against `RemoteExecutionEnv` and compare random operation sequences and Durable's tools against `NodeExecutionEnv` on
-the same machine. `test/ssh-external.test.ts` runs the suite over a real SSH server when `KIANA_ENV_SSH_HOST` is set.
+Rust callers can use `kiana_env::bash_session::BashSession` to run multiple commands in a single Bash process. Its PTY transport preserves shell state such as the working directory and environment between commands.

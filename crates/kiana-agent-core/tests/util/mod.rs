@@ -11,7 +11,7 @@
 //! `@earendil-works/kiana-codemode`。`ARCHITECTURE.md` §2.2 规定 `kiana-agent-core` 唯一的出边是
 //! `kiana-ai`（示例也同样不例外），所以 Rust 侧不提供可编译的该示例：`createMcpTools` /
 //! `createCodemodeTool` 需要 `McpClient` 与 `CodemodeSandbox`，属于
-//! `kiana-builtin-extensions`/`kiana-mcp` 的示例表面。本模块只保留 `kiana-agent-core` 自己能拥有的
+//! `kiana-extensions::builtins`/`kiana-mcp` 的示例表面。本模块只保留 `kiana-agent-core` 自己能拥有的
 //! 部分：逐字的 codemode 工具描述（`spec/agent-codemode.md` §3.7）、`toToolName`，以及
 //! [`create_nested_tool_runner`]（`runToolCall` 走 agent 自己的工具管线）。
 

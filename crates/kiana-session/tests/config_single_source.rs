@@ -11,7 +11,7 @@ use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, LayerLoadMo
 use kiana_config::settings::{
     ConfigLayersError, ConfigPaths, Settings, SettingsManager, SettingsManagerCreateOptions,
 };
-use kiana_permissions::PermissionMode;
+use kiana_policy::PermissionMode;
 use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
 use kiana_session::agent_session::session_config_diagnostics;
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};

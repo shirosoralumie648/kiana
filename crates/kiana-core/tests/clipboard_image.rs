@@ -14,7 +14,7 @@ use kiana_core::image_process::{
     ClipboardImage, ReadClipboardImageOptions, extension_for_image_mime_type, is_wayland_session,
     read_clipboard_image, read_clipboard_image_with,
 };
-use kiana_tui::native::{ClipboardError, ClipboardFuture, ClipboardValue, NativeClipboard};
+use kiana_core::native::{ClipboardError, ClipboardFuture, ClipboardValue, NativeClipboard};
 
 /// 14 字节的 PNG 头（ISPNG + IHDR chunk 头）。
 fn png() -> Vec<u8> {

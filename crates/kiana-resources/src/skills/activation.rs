@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use kiana_permissions::{
+use kiana_policy::{
     PermissionDecision, PermissionEngine, PermissionRequest, PermissionRule, RuleDecision,
     parse_rule_spec,
 };

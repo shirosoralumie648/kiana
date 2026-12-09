@@ -66,6 +66,7 @@ pub mod provider_retry;
 pub mod retry;
 pub mod sanitize_unicode;
 pub mod sleep;
+pub(crate) mod sse;
 pub mod streaming_json;
 pub mod text;
 pub mod transcript;

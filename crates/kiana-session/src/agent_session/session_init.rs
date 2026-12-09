@@ -11,7 +11,7 @@ use nested_host::{
     RegisterNativeProviderAction,
 };
 use provider_config::provider_config_to_input;
-use session_thread::{bridge_local, register_loader, unregister_loader};
+use session_thread::{register_loader, unregister_loader};
 use tool_bridge::SessionTaskDelegator;
 
 impl AgentSession {
@@ -24,17 +24,16 @@ impl AgentSession {
         if let Some(schema) = &config.structured_output_schema {
             validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self::new_with_env(config, None, false).unwrap_or_else(|error| panic!("{error}"))
+        Self::new_with_env(config, None, false, None).unwrap_or_else(|error| panic!("{error}"))
     }
 
     pub(crate) fn new_with_env(
         mut config: AgentSessionConfig,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
+        remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
     ) -> Result<Self, ConfigLayersError> {
-        // 在宿主线程的 `LocalSet` 上下文里安装扩展派发桥（ARCHITECTURE §4.2）。构造期
-        // 安装失败（调用方没有 `LocalSet`）时桥退化为同步轮询。
-        let _ = bridge_local();
+        let thread_bridge = SessionThreadBridge::bind();
         if let Some(excluded) = &mut config.excluded_tool_names
             && helpers::create_owned_tool_matcher(excluded.clone())(TASK_TOOL_NAME)
         {
@@ -47,6 +46,7 @@ impl AgentSession {
             resource_loader_id,
             effective_env,
             warn_prebuilt_runtime,
+            remote_tools,
         ) {
             Ok(core) => Arc::new(core),
             Err(error) => {
@@ -68,12 +68,12 @@ impl AgentSession {
         if let Err(error) = recovery_protocol::RecoveryEngine::new(&session).initialize_chat() {
             session.record_continuity_diagnostic(error.to_string());
         }
-        // task 工具的执行桥：持有 Core 的 Weak，避免 Core → delegator → AgentSession
-        // 的循环引用；真正的执行在 `run_on_session_thread` 上驱动。
+        // 用 Weak 避免 Core 与 TaskDelegator 形成引用环。
         *lock(&core.task_delegator) = Some(Arc::new(SessionTaskDelegator {
             core: Arc::downgrade(&core),
             resource_loader_id,
             events: Arc::default(),
+            thread_bridge,
         }));
         if let Some(warmer) = &core.cache_warmer {
             let weak = Arc::downgrade(&core);
@@ -92,15 +92,6 @@ impl AgentSession {
         }
         core.start_config_watch();
         Ok(session)
-    }
-
-    pub(super) fn loader(&self) -> Arc<dyn ResourceLoader> {
-        lookup_loader(self.resource_loader_id).expect("resource loader is registered")
-    }
-
-    /// 采集资源加载器里扩展命令/prompt/技能所需的数据（转调 [`Core`]）。
-    pub(super) fn refresh_command_sources(&self) {
-        self.core.refresh_command_sources_from_loader();
     }
 
     /// `_buildRuntime`：组装一轮扩展运行时 —— 重建内建（或 override）工具定义，用快照
@@ -138,7 +129,9 @@ impl AgentSession {
                         .into_iter()
                         .map(|(name, definition)| (name.as_str().to_string(), definition))
                         .collect();
-                    definitions.extend(self.core.task_tool_definitions());
+                    if self.core.remote_tools.is_none() {
+                        definitions.extend(self.core.task_tool_definitions());
+                    }
                     definitions
                 }
             };
@@ -185,6 +178,7 @@ impl AgentSession {
             })
         })));
         self.bind_extension_core(&runner);
+        self.bind_mcp_sampling(&runner);
         self.apply_extension_bindings(&runner);
 
         let default_active_tool_names: Vec<String> = match &self.core.base_tools_override {
@@ -585,7 +579,7 @@ impl AgentSession {
                         },
                     ))
                     .await
-                    .unwrap_or_else(|| AgentToolCallOutcome {
+                    .unwrap_or_else(|_| AgentToolCallOutcome {
                         tool_call: AgentToolCall {
                             kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
                             id: String::new(),

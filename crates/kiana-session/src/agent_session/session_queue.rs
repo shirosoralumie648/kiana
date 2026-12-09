@@ -267,7 +267,7 @@ mod tests {
                 assert_eq!(follow_up.len(), 1);
                 assert_eq!(steering[0].id, format!("{:?}", pending_steering[0].id));
                 assert_eq!(steering[0].text, text);
-                assert_eq!(steering[0].images, [image.clone()]);
+                assert_eq!(steering[0].images.as_slice(), std::slice::from_ref(&image));
                 assert_eq!(steering[0].mode, QueuedDeliveryMode::Steering);
                 assert_eq!(steering[1].text, "Second");
                 assert!(steering[1].images.is_empty());

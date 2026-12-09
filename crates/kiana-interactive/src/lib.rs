@@ -30,9 +30,9 @@
 //! `src/cli/` 的启动界面、会话选择器与配置选择器直接使用本 crate 的具体组件；
 //! `src/sdk_exports.rs` 把本 crate 的公开面再次转出成 SDK 入口。
 //!
-//! 下游（本 crate 依赖的层）：`kiana-tui` / `kiana-ui-kit`（组件框架与共用小件）、
+//! 下游（本 crate 依赖的层）：`kiana-tui`（组件框架、共用小件与主题）、
 //! `kiana-session` / `kiana-session-core`（会话运行时）、`kiana-ai` / `kiana-agent-core`
-//! （模型调用）、`kiana-config` / `kiana-theme` / `kiana-core` 等支撑层。完整清单见
+//! （模型调用）、`kiana-config` / `kiana-core` 等支撑层。完整清单见
 //! `ARCHITECTURE.md` §2：本 crate 位于 L12，只被 L13 的 `kiana-coding-agent` 依赖。
 //!
 //! # 一次典型调用
@@ -43,9 +43,8 @@
 //!      —— options 携带启动告警、初始消息/图片、tui_mode 等启动上下文；
 //!   2. interactive_mode.run()
 //!      —— 先 init()（构造渲染器、挂载组件），再进入
-//!         get_user_input() -> session.prompt() 的循环（无退出分支）；
-//!   3. 退出不由 run() 返回：关停/崩溃路径经 lifecycle 的 shutdown() 调
-//!      std::process::exit 直接结束进程。
+//!         get_user_input() -> session.prompt() 的循环；
+//!   3. run() 在关停后返回，调用方可从 last_exit() 读取结构化退出原因。
 //! ```
 //!
 //! `create_interactive_tui` / `create_interactive_tui_reference`（`tui_renderer` 模块）
@@ -54,9 +53,7 @@
 //!
 //! # 边界与失败模式
 //!
-//! - 进程退出模型：本 crate 的关停路径直接调用 `std::process::exit`（见
-//!   `interactive_mode/lifecycle.rs` 的模块文档），不展开栈、不运行 `Drop`；因此
-//!   `InteractiveMode` 不能指望析构函数做清理，终端恢复由显式路径完成。
+//! - 关停会恢复终端并交还控制权，由宿主清理资源和决定进程退出码。
 //! - 渲染器代理：`InteractiveTuiReference::children()` 是文档化的不可用路径（会
 //!   panic），需要取出子项时改用 `take_children`，原因见 `tui_renderer.rs` 模块文档。
 //! - 离线环境：`KIANA_OFFLINE` 下模型目录刷新与包更新检查被跳过
@@ -71,13 +68,14 @@
 //! 5. `components/`（按需查阅单个组件；多数文件头标注了对应的 TS 源文件）。
 
 // --- 子模块 ---
-pub mod assets;
 pub mod bug_report;
 pub mod chat_viewport;
+mod cockpit;
 pub mod components;
 mod display_text;
 pub mod external_editor;
 pub mod index;
+pub mod install_telemetry;
 pub mod interactive_mode;
 pub mod model_catalog_refresh;
 pub mod model_search;
@@ -88,7 +86,7 @@ pub mod tui_renderer;
 pub mod workbench;
 
 // --- 公开面 ---
-// `components/index.ts` 的全量再导出（含 kiana-ui-kit 的 9 个共用小件）。
+// `components/index.ts` 的全量再导出（含 kiana-tui::ui_kit 的 9 个共用小件）。
 pub use components::index::*;
 // `modes/index.ts` 的交互侧。glob 里的两个名字与下面的显式再导出是同一项（显式优先），
 // glob 本身因此不引入任何新名字；保留它是为了与 TS 的再导出面逐名对应，并让本模块
@@ -96,7 +94,8 @@ pub use components::index::*;
 #[allow(unused_imports)]
 pub use index::*;
 pub use interactive_mode::{
-    InteractiveMode, InteractiveModeOptions, format_crash_extension_hint, format_resume_command,
+    ExitReason, InteractiveExit, InteractiveMode, InteractiveModeOptions,
+    format_crash_extension_hint, format_resume_command,
 };
 pub use tui_renderer::{
     InteractiveRenderer, InteractiveTuiOptions, InteractiveTuiReference, create_interactive_tui,

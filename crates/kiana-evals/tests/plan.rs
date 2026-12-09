@@ -109,12 +109,12 @@ fn documentation_variants_have_a_fixed_order() {
 fn serializes_cases_and_tasks_with_typescript_key_order() {
     let cases = parse_discovered_cases(&discovered()).unwrap();
     assert_eq!(
-        serde_json::to_string(&cases).unwrap(),
+        kiana_json::stringify(&serde_json::to_value(&cases).unwrap()),
         r#"[{"file":"evals/models.docs.eval.ts","fullName":"Add model > adds the model","evalSet":"Add model","caseId":"adds the model"}]"#
     );
     let tasks = create_task_plan(&cases, "fixture/model", 1.0).unwrap();
     assert_eq!(
-        serde_json::to_string(&tasks).unwrap(),
+        kiana_json::stringify(&serde_json::to_value(&tasks).unwrap()),
         r#"[{"file":"evals/models.docs.eval.ts","fullName":"Add model > adds the model","evalSet":"Add model","caseId":"adds the model","variant":"without_docs","model":"fixture/model","runNumber":1},{"file":"evals/models.docs.eval.ts","fullName":"Add model > adds the model","evalSet":"Add model","caseId":"adds the model","variant":"with_docs","model":"fixture/model","runNumber":1}]"#
     );
 }

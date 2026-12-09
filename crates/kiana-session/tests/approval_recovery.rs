@@ -153,7 +153,7 @@ async fn dispatch_without_result_becomes_manual_reconciliation_after_restart() {
             WorkLifecycle::NeedsManualReconciliation,
             "{header:?}"
         );
-        let text = serde_json::to_string(&harness.session.session_manager().get_entries())
+        let text = common::json_text(&harness.session.session_manager().get_entries())
             .expect("entries json");
         assert!(text.contains("outcome_unknown"), "{text}");
         // 恢复不得自动批准/自动重放：没有第二个 Run 被创建。

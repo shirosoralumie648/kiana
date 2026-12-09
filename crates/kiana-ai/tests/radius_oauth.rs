@@ -370,7 +370,7 @@ async fn reports_the_raw_null_body_as_the_error_detail() {
 
 /// 回归：2xx + JSON `null` 会让 TS 在 `data.access_token` 上抛 TypeError（无字段校验）。
 #[tokio::test]
-async fn rejects_a_json_null_token_response_with_a_type_error() {
+async fn rejects_a_json_null_token_response_with_an_actionable_error() {
     let fetch = MockFetch::new(|request: OAuthFetchRequest| {
         assert_eq!(request.url, format!("{GATEWAY}/v1/oauth/token"));
         Box::pin(async { Ok(OAuthFetchResponse::text_response(200, "null")) })
@@ -383,10 +383,10 @@ async fn rejects_a_json_null_token_response_with_a_type_error() {
         )
         .await
         .expect_err("null token response");
-    assert_eq!(error.name, "TypeError");
+    assert_eq!(error.name, "Error");
     assert_eq!(
         error.message,
-        "Cannot read properties of null (reading 'access_token')"
+        "The Radius OAuth token endpoint returned null instead of an object with access_token. Run `kiana-ai login radius` to sign in again."
     );
 }
 
@@ -463,7 +463,7 @@ async fn forwards_truthy_non_string_device_authorization_fields() {
 
 /// 回归：设备授权体为 JSON `null` 时 TS 在 `data.device_code` 上抛 TypeError。
 #[tokio::test(start_paused = true)]
-async fn rejects_a_json_null_device_authorization_with_a_type_error() {
+async fn rejects_a_json_null_device_authorization_with_an_actionable_error() {
     let fetch = MockFetch::new(|_request: OAuthFetchRequest| {
         Box::pin(async { Ok(OAuthFetchResponse::text_response(200, "null")) })
     });
@@ -474,10 +474,10 @@ async fn rejects_a_json_null_device_authorization_with_a_type_error() {
         .login(interaction.as_ref(), &Default::default())
         .await
         .expect_err("null device authorization");
-    assert_eq!(error.name, "TypeError");
+    assert_eq!(error.name, "Error");
     assert_eq!(
         error.message,
-        "Cannot read properties of null (reading 'device_code')"
+        "The Radius OAuth device endpoint returned null instead of an object with device_code. Run `kiana-ai login radius` and try browser login."
     );
 }
 

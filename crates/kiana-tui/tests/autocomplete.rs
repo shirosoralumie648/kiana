@@ -825,6 +825,7 @@ async fn includes_hidden_paths_but_excludes_git() {
 }
 
 /// `follows symlinked directories for fuzzy @ search`
+#[cfg(unix)]
 #[tokio::test]
 async fn follows_symlinked_directories_for_fuzzy_at_search() {
     let Some(fixture) = FdFixture::new("follows symlinked directories for fuzzy @ search") else {
@@ -852,6 +853,7 @@ async fn follows_symlinked_directories_for_fuzzy_at_search() {
 }
 
 /// `returns symlinked directories when matching their name`
+#[cfg(unix)]
 #[tokio::test]
 async fn returns_symlinked_directories_when_matching_their_name() {
     let Some(fixture) = FdFixture::new("returns symlinked directories when matching their name")
@@ -881,6 +883,7 @@ async fn returns_symlinked_directories_when_matching_their_name() {
 }
 
 /// `returns symlinked files without requiring type l`
+#[cfg(unix)]
 #[tokio::test]
 async fn returns_symlinked_files_without_requiring_type_l() {
     let Some(fixture) = FdFixture::new("returns symlinked files without requiring type l") else {

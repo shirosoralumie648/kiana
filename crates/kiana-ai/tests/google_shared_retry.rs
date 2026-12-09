@@ -118,8 +118,7 @@ async fn does_not_retry_a_non_retryable_status() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn does_not_retry_transport_errors_without_a_status() {
-    // TS: `isProviderError` 要求 `"status" in error`；fetch 的 TypeError 不满足，直接返回。
+async fn does_not_retry_a_permanent_dns_lookup_failure() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_inner = Arc::clone(&calls);
     let error = retry_google_request(

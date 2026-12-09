@@ -47,7 +47,7 @@ pub struct OpsPaths {
 }
 
 pub(crate) fn offline_from_env() -> bool {
-    std::env::var_os("KIANA_OFFLINE").is_some_and(|value| !value.is_empty())
+    kiana_core::config::is_offline_mode_nonempty()
 }
 
 impl OpsStatusSnapshot {

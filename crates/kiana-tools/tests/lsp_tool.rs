@@ -9,6 +9,7 @@ use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::UserContentBlock;
 use kiana_ai::utils::validation::check_json_schema;
 use kiana_lsp::{LspConfig, LspServerConfig, LspServerManager, jsonrpc};
+use kiana_tools::lsp::{Position, Range};
 use kiana_tools::{
     LspToolOptions, MAX_LSP_FILE_SIZE_BYTES, ToolsOptions, create_lsp_tool,
     create_lsp_tool_definition, create_tool,
@@ -19,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 const SCENARIO: &str = "KIANA_TOOLS_FAKE_LSP_SCENARIO";
 const LOG: &str = "KIANA_TOOLS_FAKE_LSP_LOG";
+const CHANGED_SOURCE: &str = "fn changed() {}\n";
 
 struct Fixture {
     root: TempDir,
@@ -371,7 +373,12 @@ async fn request_timeout_is_forwarded_and_a_timed_out_request_is_cancelled() {
     .unwrap()
     .unwrap_err();
     assert_eq!(error.name.as_deref(), Some("LspTimeout"));
-    assert!(error.message.contains("textDocument/hover"));
+    assert!(
+        error
+            .message
+            .contains("The request to show symbol information timed out after 50 ms."),
+        "{error:?}"
+    );
     fixture.wait_for_method("$/cancelRequest").await;
 }
 
@@ -413,6 +420,176 @@ async fn injected_manager_answers_workspace_search_on_its_local_set() {
         .await;
 }
 
+#[tokio::test]
+async fn shared_bridge_and_model_tool_use_one_server_for_raw_requests() {
+    let fixture = Fixture::new();
+    let mut options = LspToolOptions {
+        servers: vec![fixture.config("bridge")],
+        ..Default::default()
+    };
+    let bridge = options.shared_bridge(&fixture.cwd()).unwrap();
+    let tool = create_lsp_tool(fixture.cwd(), Some(options));
+    let result = execute(&tool, position("hover"), None).await.unwrap();
+    assert!(text(&result).contains("Fake hover"));
+
+    let cancel = CancellationToken::new();
+    let document = bridge
+        .route_file(Path::new("src/main.rs"), &cancel)
+        .await
+        .unwrap();
+    let position = Position {
+        line: 1,
+        character: 3,
+    };
+    let completion = document
+        .completion(position, Some(json!({"triggerKind": 1})), &cancel)
+        .await
+        .unwrap();
+    let item = &completion["items"][0];
+    assert_eq!(item["data"], json!({"opaque": ["server", 7]}));
+    let resolved = document
+        .resolve_completion_item(item.clone(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(resolved["detail"], "resolved on the same server");
+    assert_eq!(resolved["data"], item["data"]);
+
+    let hover = document.hover(position, &cancel).await.unwrap();
+    assert_eq!(hover["contents"]["kind"], "markdown");
+    let definition = document.definition(position, &cancel).await.unwrap();
+    assert_eq!(definition[0]["targetUri"], document.uri());
+    let type_definition = document.type_definition(position, &cancel).await.unwrap();
+    assert_eq!(type_definition["uri"], document.uri());
+    let implementation = document.implementation(position, &cancel).await.unwrap();
+    assert_eq!(implementation["uri"], document.uri());
+    let references = document.references(position, false, &cancel).await.unwrap();
+    assert_eq!(references[0]["uri"], document.uri());
+    let symbols = document.document_symbols(&cancel).await.unwrap();
+    assert_eq!(symbols[0]["name"], "main");
+    let symbols = bridge
+        .workspace_symbols(None, "main", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(symbols[0]["location"]["uri"], document.uri());
+
+    let preparation = document.prepare_rename(position, &cancel).await.unwrap();
+    assert_eq!(preparation["placeholder"], "main");
+    let rename = document.rename(position, "renamed", &cancel).await.unwrap();
+    let change = &rename["documentChanges"][0];
+    assert_eq!(change["textDocument"]["uri"], document.uri());
+    assert_eq!(
+        change["textDocument"]["version"],
+        document.document_version().unwrap()
+    );
+    assert_eq!(change["edits"][0]["newText"], "renamed");
+    let actions = document
+        .code_actions(
+            Range {
+                start: position,
+                end: position,
+            },
+            json!({"diagnostics": [], "only": ["quickfix"]}),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(actions[0]["kind"], "quickfix");
+    assert_eq!(actions[0]["data"], json!({"action": 2}));
+
+    assert_eq!(
+        fixture.methods(),
+        [
+            "initialize",
+            "initialized",
+            "textDocument/didOpen",
+            "textDocument/hover",
+            "textDocument/completion",
+            "completionItem/resolve",
+            "textDocument/hover",
+            "textDocument/definition",
+            "textDocument/typeDefinition",
+            "textDocument/implementation",
+            "textDocument/references",
+            "textDocument/documentSymbol",
+            "workspace/symbol",
+            "textDocument/prepareRename",
+            "textDocument/rename",
+            "textDocument/codeAction",
+        ]
+    );
+    bridge.manager().shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_bridge_synchronizes_disk_versions_and_reports_diagnostics() {
+    let fixture = Fixture::new();
+    let bridge = LspToolOptions {
+        servers: vec![fixture.config("bridge")],
+        ..Default::default()
+    }
+    .shared_bridge(&fixture.cwd())
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let path = Path::new("src/main.rs");
+    let document = bridge.route_file(path, &cancel).await.unwrap();
+    let mut subscription = document.subscribe_diagnostics();
+    let timeout = Duration::from_secs(5);
+    assert_eq!(document.document_version(), None);
+    document.did_open(&cancel).await.unwrap();
+    let opened = document.document_version().unwrap();
+    let report = tokio::time::timeout(timeout, subscription.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.uri, document.uri());
+    assert_eq!(report.version, Some(opened));
+    assert_eq!(report.diagnostics[0]["message"], "open report");
+
+    fs::write(fixture.root.path().join(path), CHANGED_SOURCE).unwrap();
+    document.did_change(&cancel).await.unwrap();
+    let changed = document.document_version().unwrap();
+    assert!(changed > opened);
+    let report = tokio::time::timeout(timeout, subscription.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.version, Some(changed));
+    assert_eq!(report.diagnostics[0]["message"], "change report");
+    assert_eq!(document.current_diagnostics(), report.diagnostics);
+
+    document.did_save(&cancel).await.unwrap();
+    assert_eq!(document.document_version(), Some(changed));
+    let stable = document
+        .wait_for_diagnostics_stable(Duration::from_millis(10), timeout, &cancel)
+        .await
+        .unwrap();
+    assert!(stable.from_push);
+    assert_eq!(stable.uri, document.uri());
+    assert_eq!(stable.version, Some(changed));
+    assert_eq!(stable.diagnostics[0].message, "save report");
+    document.did_close(&cancel).await.unwrap();
+    assert_eq!(document.document_version(), None);
+    assert!(document.current_diagnostics().is_empty());
+
+    document.did_open(&cancel).await.unwrap();
+    assert!(document.document_version().unwrap() > changed);
+    bridge.manager().shutdown_all().await.unwrap();
+    assert_eq!(
+        fixture.methods(),
+        [
+            "initialize",
+            "initialized",
+            "textDocument/didOpen",
+            "textDocument/didChange",
+            "textDocument/didSave",
+            "textDocument/didClose",
+            "textDocument/didOpen",
+            "shutdown",
+            "exit",
+        ]
+    );
+}
+
 // The client spawns this same test binary with an environment guard and --exact.
 #[test]
 fn fake_lsp_server_entry() {
@@ -428,6 +605,7 @@ fn fake_lsp_server_entry() {
     let mut output = io::stdout().lock();
     let mut root = String::new();
     let mut opened = false;
+    let mut version = 0;
     let mut cancelled_id = None;
     while let Some(message) = read_frame(&mut input) {
         let method = message["method"].as_str().unwrap();
@@ -447,10 +625,30 @@ fn fake_lsp_server_entry() {
                 format!("{root}/src/keep.rs"),
             ]);
         }
-        if method.starts_with("textDocument/") && method != "textDocument/didOpen" {
+        if method.starts_with("textDocument/did") {
+            assert!(
+                message.get("id").is_none(),
+                "{method} must be a notification"
+            );
+            assert_eq!(params["textDocument"]["uri"], uri);
+            synchronize_document(
+                method,
+                params,
+                &mut version,
+                &mut opened,
+                &uri,
+                &range,
+                (scenario == "bridge").then_some(&mut output),
+            );
+            continue;
+        }
+        if method.starts_with("textDocument/") {
             assert!(opened, "{method} before didOpen");
             assert_eq!(params["textDocument"]["uri"], uri);
-            if method != "textDocument/documentSymbol" {
+            if !matches!(
+                method,
+                "textDocument/documentSymbol" | "textDocument/codeAction"
+            ) {
                 assert_eq!(params["position"], json!({"line": 1, "character": 3}));
             }
         }
@@ -462,15 +660,15 @@ fn fake_lsp_server_entry() {
                         .unwrap()
                         .trim_end_matches('/')
                         .to_owned();
-                    json!({"capabilities": {}})
+                    if scenario == "bridge" {
+                        json!({"capabilities": {"textDocumentSync": {
+                            "openClose": true, "change": 1, "save": {"includeText": true},
+                        }}})
+                    } else {
+                        json!({"capabilities": {}})
+                    }
                 }
                 "initialized" => continue,
-                "textDocument/didOpen" => {
-                    assert!(!opened, "didOpen sent twice");
-                    assert_eq!(params["textDocument"]["uri"], uri);
-                    opened = true;
-                    continue;
-                }
                 "textDocument/definition" => {
                     json!(targets.iter().map(|uri| json!({
                 "targetUri": uri, "targetRange": range, "targetSelectionRange": range,
@@ -500,7 +698,7 @@ fn fake_lsp_server_entry() {
                             .collect::<Vec<_>>()
                     )
                 }
-                "textDocument/implementation" => target(&uri),
+                "textDocument/implementation" | "textDocument/typeDefinition" => target(&uri),
                 "textDocument/prepareCallHierarchy" => {
                     json!(targets.iter().map(|uri| symbol(uri)).collect::<Vec<_>>())
                 }
@@ -524,13 +722,124 @@ fn fake_lsp_server_entry() {
                 }
                 "shutdown" => Value::Null,
                 "exit" => return,
+                "completionItem/resolve" => {
+                    assert!(opened);
+                    bridge_response(method, params, &uri, version, &range)
+                }
+                _ if scenario == "bridge" => bridge_response(method, params, &uri, version, &range),
                 _ => panic!("unexpected method {method}"),
             };
-        let frame =
-            jsonrpc::encode(&json!({"jsonrpc": "2.0", "id": id, "result": response})).unwrap();
-        output.write_all(&frame).unwrap();
-        output.flush().unwrap();
+        write_frame(
+            &mut output,
+            json!({"jsonrpc": "2.0", "id": id, "result": response}),
+        );
     }
+}
+
+fn synchronize_document(
+    method: &str,
+    params: &Value,
+    version: &mut i64,
+    opened: &mut bool,
+    uri: &str,
+    range: &Value,
+    diagnostics: Option<&mut impl Write>,
+) {
+    let incoming_version = || params["textDocument"]["version"].as_i64().unwrap();
+    match method {
+        "textDocument/didOpen" => {
+            assert!(!*opened, "didOpen sent twice");
+            let opened_version = incoming_version();
+            assert!(opened_version > *version);
+            *version = opened_version;
+            *opened = true;
+            if let Some(output) = diagnostics {
+                publish_diagnostics(output, uri, *version, "open report", range);
+            }
+        }
+        "textDocument/didChange" => {
+            assert!(*opened);
+            assert_eq!(params["contentChanges"], json!([{"text": CHANGED_SOURCE}]));
+            let changed_version = incoming_version();
+            assert!(changed_version > *version);
+            if let Some(output) = diagnostics {
+                let sibling = uri.strip_suffix("main.rs").unwrap().to_owned() + "other.rs";
+                publish_diagnostics(output, &sibling, changed_version, "unrelated report", range);
+                publish_diagnostics(output, uri, *version, "stale report", range);
+                publish_diagnostics(output, uri, changed_version, "change report", range);
+            }
+            *version = changed_version;
+        }
+        "textDocument/didSave" => {
+            assert!(*opened);
+            assert_eq!(params["text"], CHANGED_SOURCE);
+            if let Some(output) = diagnostics {
+                publish_diagnostics(output, uri, *version, "save report", range);
+            }
+        }
+        "textDocument/didClose" => {
+            assert!(*opened);
+            *opened = false;
+        }
+        _ => panic!("unexpected notification {method}"),
+    }
+}
+
+fn bridge_response(method: &str, params: &Value, uri: &str, version: i64, range: &Value) -> Value {
+    match method {
+        "textDocument/completion" => {
+            assert_eq!(params["context"], json!({"triggerKind": 1}));
+            json!({"isIncomplete": false, "items": [{
+                "label": "main", "data": {"opaque": ["server", 7]},
+            }]})
+        }
+        "completionItem/resolve" => {
+            assert_eq!(
+                params,
+                &json!({"label": "main", "data": {"opaque": ["server", 7]}})
+            );
+            let mut item = params.clone();
+            item["detail"] = json!("resolved on the same server");
+            item
+        }
+        "textDocument/prepareRename" => json!({"range": range, "placeholder": "main"}),
+        "textDocument/rename" => json!({"documentChanges": [{
+            "textDocument": {"uri": uri, "version": version},
+            "edits": [{"range": range, "newText": params["newName"]}],
+        }]}),
+        "textDocument/codeAction" => {
+            assert_eq!(
+                params["context"],
+                json!({"diagnostics": [], "only": ["quickfix"]})
+            );
+            json!([{"title": "Fake fix", "kind": "quickfix", "data": {"action": 2}}])
+        }
+        _ => panic!("unexpected method {method}"),
+    }
+}
+
+fn publish_diagnostics(
+    output: &mut impl Write,
+    uri: &str,
+    version: i64,
+    message: &str,
+    range: &Value,
+) {
+    write_frame(
+        output,
+        json!({
+            "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+                "uri": uri, "version": version,
+                "diagnostics": [{"range": range, "message": message}],
+            },
+        }),
+    );
+}
+
+fn write_frame(output: &mut impl Write, message: Value) {
+    let frame = jsonrpc::encode(&message).unwrap();
+    output.write_all(&frame).unwrap();
+    output.flush().unwrap();
 }
 
 fn read_frame(input: &mut impl BufRead) -> Option<Value> {

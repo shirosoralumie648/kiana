@@ -16,7 +16,7 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::{Message, StopReason};
 use kiana_config::settings::schema::Settings;
 use kiana_config::settings::{ConfigPaths, SettingsManager};
-use kiana_permissions::{
+use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRequest, PermissionRule,
     RuleDecision,
 };
@@ -489,10 +489,7 @@ async fn project_always_allow_fails_closed_when_project_settings_are_corrupt() {
         std::fs::write(&project_path, "{ not valid json").expect("corrupt project settings");
         std::fs::write(
             agent.path().join("settings.json"),
-            serde_json::to_string_pretty(&json!({
-                "permissions": {"mode": "default"}
-            }))
-            .expect("serialize global settings"),
+            kiana_json::stringify_pretty(&json!({"permissions": {"mode": "default"}}), 2),
         )
         .expect("global settings");
 

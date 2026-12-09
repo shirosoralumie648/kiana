@@ -15,7 +15,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use kiana_coding_agent::cli::args::parse_args;
-use kiana_permissions::{
+use kiana_policy::{
     PermissionDecision, PermissionEngine, PermissionFlags, PermissionMode, PermissionRequest,
     RuleDecision,
 };
@@ -182,8 +182,8 @@ fn runtime_rule_decisions_still_respect_deny() {
     )
     .expect("engine");
     engine.add_rules(vec![
-        kiana_permissions::PermissionRule::tool("bash", RuleDecision::Allow),
-        kiana_permissions::PermissionRule::tool("bash", RuleDecision::Deny),
+        kiana_policy::PermissionRule::tool("bash", RuleDecision::Allow),
+        kiana_policy::PermissionRule::tool("bash", RuleDecision::Deny),
     ]);
     let request = PermissionRequest::from_tool_call("bash", &json!({"command": "echo hi"}), &cwd);
     assert!(engine.evaluate(&request).is_deny());

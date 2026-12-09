@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use kiana_agent_core::types::AgentToolError;
-use kiana_permissions::PermissionRequest;
+use kiana_policy::PermissionRequest;
 use serde_json::{Value, json};
 
 use super::super::{AgentSession, Core, SessionPlanState, lock, setup::workspace_paths};

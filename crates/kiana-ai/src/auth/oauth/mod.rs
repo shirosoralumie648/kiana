@@ -310,16 +310,6 @@ where
     }
 }
 
-/// 进程级默认 HTTP 客户端（reqwest）。构造失败时把原因保留为 `String`，在 fetch 时转成错误。
-///
-/// `LazyLock` 只求值一次，`Err` 也会被缓存：TLS 后端初始化失败后，本进程之后每次 fetch
-/// 都返回同一个 `TypeError`，直到进程重启（没有重试构造的路径）。
-static DEFAULT_HTTP_CLIENT: LazyLock<Result<Arc<dyn HttpClient>, String>> = LazyLock::new(|| {
-    crate::http::reqwest_client::ReqwestHttpClient::new()
-        .map(|client| client.shared())
-        .map_err(|error| error.message)
-});
-
 /// 测试注入的进程级 `fetch`（对应 TS 的 `vi.stubGlobal("fetch", ...)`）。
 ///
 /// 全局可变状态：同一测试二进制里的用例并行运行时共享它，替换方应在结束时还原。
@@ -348,7 +338,7 @@ pub fn set_default_oauth_fetch_for_tests(fetch: Option<Arc<dyn OAuthFetch>>) {
 /// `AbortError`/`TimeoutError`（文案与 Node 一致）。
 ///
 /// 先看进程级测试替身，没有才返回无状态的 `DefaultOAuthFetch`。真正的客户端由
-/// `DEFAULT_HTTP_CLIENT` 惰性构造并复用，因此连续多次登录不会重复建连接池。
+/// 默认传输使用惰性构造的进程级连接池。
 pub fn default_oauth_fetch() -> Arc<dyn OAuthFetch> {
     if let Some(fetch) = DEFAULT_OAUTH_FETCH_OVERRIDE
         .lock()
@@ -398,13 +388,13 @@ fn aborted_error(signal: &AbortScope) -> AuthError {
 /// legacy `code` 分别是 23（`TIMEOUT_ERR`）与 20（`ABORT_ERR`），`formatErrorDetails`
 /// 会把它写进 `code=`。
 ///
-/// 这里按消息文本识别超时/取消：`HttpClient` 的错误契约只有 `message` 与 `status`，
-/// 没有结构化的错误种类（见 `http/mod.rs` 的 `HttpError`）。
 fn http_error(error: crate::http::HttpError) -> AuthError {
-    if error.message == crate::http::reqwest_client::TIMEOUT_MESSAGE {
+    if error.is_timeout() {
         AuthError::with_name("TimeoutError", error.message).with_error_code("23")
-    } else if error.message == crate::http::reqwest_client::ABORTED_MESSAGE {
+    } else if error.is_aborted() {
         AuthError::with_name("AbortError", error.message).with_error_code("20")
+    } else if error.kind().is_some() {
+        AuthError::new(error.message)
     } else {
         AuthError::with_name("TypeError", error.message)
     }
@@ -459,11 +449,8 @@ async fn execute_default_fetch(
     if request.signal.is_aborted() {
         return Err(aborted_error(&request.signal));
     }
-    // 客户端只构造一次；Err 会被缓存，见 DEFAULT_HTTP_CLIENT 的文档。
-    let client = match &*DEFAULT_HTTP_CLIENT {
-        Ok(client) => Arc::clone(client),
-        Err(message) => return Err(AuthError::with_name("TypeError", message.clone())),
-    };
+    let client = crate::http::reqwest_client::try_default_reqwest_client()
+        .map_err(|error| AuthError::with_name("TypeError", error.message))?;
     let http_request = HttpRequest {
         method: request.method,
         url: request.url,

@@ -24,7 +24,48 @@ fn handshake_then_hello_reports_the_machine() {
     assert!(info["cwd"].is_string());
     assert!(info["driveCwds"].is_object());
     assert!(info["pid"].as_u64().unwrap() > 0);
-    assert_eq!(info["features"], json!(["listFiles"]));
+    let features = info["features"].as_array().unwrap();
+    for feature in [
+        "listFiles",
+        "status",
+        "ptyReplay",
+        "loginShell",
+        "execStdin",
+    ] {
+        assert!(features.contains(&json!(feature)), "{features:?}");
+    }
+    assert_eq!(info["resumeSession"], serde_json::Value::Null);
+    assert_eq!(info["silenceTimeoutMs"], 30_000);
+}
+
+#[test]
+fn busy_errors_distinguish_duplicate_ids_from_capacity() {
+    let dir = TempDir::new("busy-requests");
+    let mut daemon = Daemon::start(&[]);
+    daemon.handshake();
+    let watch = json!({ "targets": [{ "path": dir.str() }], "mode": "polling" });
+    for id in 1..=64 {
+        daemon.request(id, "watch", watch.clone());
+    }
+
+    let duplicate = daemon.call_error(1, "hello", json!({}));
+    assert_eq!(duplicate["code"], "EBUSY");
+    let message = duplicate["message"].as_str().unwrap();
+    assert!(
+        message.contains("Duplicate active request id 1"),
+        "{message}"
+    );
+    assert!(message.contains("Use a new id"), "{message}");
+
+    let capacity = daemon.call_error(65, "hello", json!({}));
+    assert_eq!(capacity["code"], "EBUSY");
+    let message = capacity["message"].as_str().unwrap();
+    assert!(message.contains("active limit: 64"), "{message}");
+    assert!(message.contains("before retrying"), "{message}");
+
+    daemon.cancel(1, false);
+    assert_eq!(daemon.reply(1).kind, RESULT);
+    assert_eq!(daemon.call(65, "hello", json!({}))["protocol"], 1);
 }
 
 #[test]
@@ -723,7 +764,7 @@ fn ignores_unsolicited_cancels_and_other_frame_types() {
 #[test]
 fn exits_after_thirty_seconds_without_stdin_bytes() {
     // The daemon sends a ping every 5 s and exits with 0 after 30 s without receiving any bytes,
-    // killing the process groups it started. Started processes are stopped before the check.
+    // reporting the shutdown separately from the protocol frames.
     let mut daemon = Daemon::start(&[]);
     daemon.handshake();
     let started = std::time::Instant::now();
@@ -733,7 +774,7 @@ fn exits_after_thirty_seconds_without_stdin_bytes() {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match daemon.recv(remaining) {
             Some(frame) if frame.kind == common::PING => pings += 1,
-            Some(_) => {}
+            Some(frame) => panic!("expected only ping frames, got {frame:?}"),
             None => break,
         }
     }
@@ -749,6 +790,14 @@ fn exits_after_thirty_seconds_without_stdin_bytes() {
         "exited after {elapsed:?}"
     );
     assert!(pings >= 5, "pings {pings}");
+    let stderr = daemon.stderr_text();
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    let shutdown: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(shutdown["event"], "shutdown");
+    assert_eq!(shutdown["reason"], "heartbeat_timeout");
+    assert_eq!(shutdown["limit_ms"], 30_000);
+    assert!(shutdown["elapsed_ms"].as_u64().unwrap() >= 30_000);
+    assert_eq!(shutdown["active_process_groups"], 0);
 }
 
 #[test]

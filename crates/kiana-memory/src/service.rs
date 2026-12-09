@@ -5,9 +5,9 @@
 //!
 //! 1. **不绕过权限**：每次 apply/forget/approve 先调用 [`MemoryWriteGate`]。默认没有
 //!    「静默放行」——[`TrustedGate`] 是显式的测试/已审批入口，wire 层应实现基于
-//!    `kiana-permissions` 的 gate（见 `docs/history/porting/handoffs/phase-10.md`）。
+//!    `kiana-policy` 的 gate（见 `docs/history/porting/handoffs/phase-10.md`）。
 //! 2. **不绕过脱敏**：写入前对 name/description/body/source_key 以及 forget 原因执行
-//!    [`crate::redact::redact_secrets`]，命中次数写进审计（不回显原文）。
+//!    [`crate::redact::redact_secrets`]，命中次数写进审计和结果（不回显原文）。
 //! 3. **每次操作一条审计**：`audit.jsonl` 每行一条 JSON；批次里每个 add/replace/remove/
 //!    patch 各一条，被拒绝的批次也逐操作记录 `outcome=rejected`。
 //!
@@ -21,6 +21,7 @@
 //! [`MemoryService::approve`] 只按 pinned 字节应用。审批期间条目被其他写入修改时返回
 //! [`MemoryError::PinnedEntryChanged`]，不会用旧 `old_text` 去命中新内容（TOCTOU-safe）。
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,13 +33,23 @@ use serde::{Deserialize, Serialize};
 use crate::config::{MemoryConfig, MemoryScope};
 use crate::entry::{MemoryEntryDraft, content_digest};
 use crate::error::{MemoryError, MemoryResult, io_error};
-use crate::index::IndexEntry;
 use crate::lock::FileLock;
-use crate::redact::redact_secrets;
+use crate::redact::{RedactionSummary, redact_secrets};
 use crate::store::{
-    ForgetReport, MemoryStore, StoreRebuildOutcome, StoreSnapshot, WriteBatch, WriteOpKind,
-    WriteOperation, WriteReport,
+    ForgetReport, MemoryStore, ScanError, StoreSnapshot, WriteBatch, WriteOpKind, WriteOperation,
+    WriteReport,
 };
+
+mod lifecycle;
+mod management;
+mod policy;
+mod snapshot;
+mod sync;
+pub use management::{
+    PendingApproval, RememberOptions, RememberOutcome, WriteReceiptCapsule, WriteReceiptItem,
+};
+pub use policy::open_project_service_for_workspace;
+pub use snapshot::{MemorySession, MemorySnapshot, SnapshotChange};
 
 /// 审计格式版本。
 pub const AUDIT_FORMAT_VERSION: u32 = 1;
@@ -52,6 +63,8 @@ pub struct RebuildReport {
     pub changed: bool,
     /// 被替换的索引的备份。
     pub backup: Option<PathBuf>,
+    /// 索引重建时隔离的损坏条目。
+    pub scan_errors: Vec<ScanError>,
 }
 
 /// 写入来源。
@@ -66,6 +79,8 @@ pub enum WriteSource {
     User,
     /// 审批后应用 pinned 字节。
     Approval,
+    /// 经同步策略验证的远端更新。
+    Sync,
     /// 测试。
     Test,
 }
@@ -78,6 +93,7 @@ impl WriteSource {
             Self::Extraction => "extraction",
             Self::User => "user",
             Self::Approval => "approval",
+            Self::Sync => "sync",
             Self::Test => "test",
         }
     }
@@ -113,7 +129,7 @@ pub trait MemoryWriteGate: Send + Sync {
 
 /// 显式信任的 gate（测试、以及已经走完审批流程的 approve 路径）。
 ///
-/// 生产环境不要默认使用它；wire 层应把 [`WriteRequest`] 映射成 `kiana-permissions` 的
+/// 生产环境不要默认使用它；wire 层应把 [`WriteRequest`] 映射成 `kiana-policy` 的
 /// `PermissionRequest` 并处理 `Ask`。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrustedGate;
@@ -186,12 +202,17 @@ pub struct AuditRecord {
 pub struct MemoryService {
     store: MemoryStore,
     gate: Arc<dyn MemoryWriteGate>,
+    receipts: Arc<std::sync::Mutex<management::ManagementState>>,
 }
 
 impl MemoryService {
     /// 使用显式 gate 构造。
     pub fn new(store: MemoryStore, gate: Arc<dyn MemoryWriteGate>) -> Self {
-        Self { store, gate }
+        Self {
+            store,
+            gate,
+            receipts: Default::default(),
+        }
     }
 
     /// 使用 [`TrustedGate`]（测试/已审批入口）。
@@ -213,23 +234,60 @@ impl MemoryService {
         request_for_batch(&self.store, &redacted, source)
     }
 
+    /// 预览写入参数中将被脱敏的内容，只返回计数和规则类别。
+    /// Patch 拼接后才出现的敏感值会在锁内检测，并计入最终写入报告。
+    pub fn preview_redaction(&self, batch: &WriteBatch) -> RedactionSummary {
+        let (_, summary) = redact_batch(batch.clone());
+        summary
+    }
+
     /// 应用一批写入。
     pub fn apply(&self, batch: WriteBatch, source: WriteSource) -> MemoryResult<WriteReport> {
+        self.apply_with_metadata(batch, source, &BTreeMap::new())
+    }
+
+    pub(crate) fn apply_with_metadata(
+        &self,
+        batch: WriteBatch,
+        source: WriteSource,
+        metadata: &BTreeMap<usize, crate::entry::EntryMetadataChange>,
+    ) -> MemoryResult<WriteReport> {
+        self.apply_with_redactions(batch, source, metadata, RedactionSummary::default())
+    }
+
+    fn apply_with_redactions(
+        &self,
+        batch: WriteBatch,
+        source: WriteSource,
+        metadata: &BTreeMap<usize, crate::entry::EntryMetadataChange>,
+        mut redaction_summary: RedactionSummary,
+    ) -> MemoryResult<WriteReport> {
+        self.ensure_writes()?;
         // 先脱敏再交给权限层：gate 看到的是真正会落盘的内容，不会把 secret 带进
         // 权限事件/诊断。
-        let (redacted_batch, redactions) = redact_batch(batch);
+        let (redacted_batch, current_redactions) = redact_batch(batch);
+        redaction_summary.merge(current_redactions);
         let request = request_for_batch(&self.store, &redacted_batch, source);
-        if let Err(denied) = self.gate.authorize(&request) {
+        if let Err(denied) = self.authorize_write(&request) {
             // 审计是写入契约的一部分：拒绝也必须留下 rejected 记录；审计失败时
             // 优先把审计错误返回给调用方（它说明治理链本身不可用）。
             self.audit_rejected(&redacted_batch, source, &denied)?;
             return Err(denied);
         }
 
-        match self.store.apply_batch(&redacted_batch) {
+        let result = if metadata.is_empty() {
+            self.store.apply_batch(&redacted_batch)
+        } else {
+            self.store
+                .apply_batch_with_metadata(&redacted_batch, metadata)
+        };
+        match result {
             Ok(mut report) => {
-                report.redactions = redactions;
+                redaction_summary.merge(report.redaction_summary);
+                report.redactions = redaction_summary.replacements;
+                report.redaction_summary = redaction_summary;
                 self.audit_applied(&report, source)?;
+                self.decorate_write_report(&mut report);
                 Ok(report)
             }
             Err(error @ MemoryError::LockTimeout { .. }) => Err(error),
@@ -248,6 +306,18 @@ impl MemoryService {
         now_ms: u64,
         source: WriteSource,
     ) -> MemoryResult<ForgetReport> {
+        self.forget_entry(id, reason, now_ms, source, None)
+    }
+
+    fn forget_entry(
+        &self,
+        id: &str,
+        reason: &str,
+        now_ms: u64,
+        source: WriteSource,
+        expected_digest: Option<&str>,
+    ) -> MemoryResult<ForgetReport> {
+        self.ensure_writes()?;
         let request = WriteRequest {
             scope: self.store.paths().scope,
             source,
@@ -257,24 +327,13 @@ impl MemoryService {
                 name: None,
             }],
         };
-        if let Err(denied) = self.gate.authorize(&request) {
-            self.audit_record(AuditRecord {
-                version: AUDIT_FORMAT_VERSION,
-                ts_ms: now_ms,
-                scope: self.store.paths().scope.as_str().to_string(),
-                source: source.as_str().to_string(),
-                op: "forget".into(),
-                entry: Some(id.to_string()),
-                name: None,
-                outcome: "rejected".into(),
-                reason: Some(redact(&denied.to_string())),
-                revision: None,
-                redactions: 0,
-            })?;
-            return Err(denied);
-        }
-        let redacted_reason = redact(reason);
-        let report = match self.store.forget(id, &redacted_reason, now_ms) {
+        let mut redaction_summary = RedactionSummary::default();
+        let redacted_reason = redaction_summary.record(redact_secrets(reason));
+        let outcome = self.authorize_write(&request).and_then(|()| {
+            self.store
+                .forget(id, &redacted_reason, now_ms, expected_digest)
+        });
+        let mut report = match outcome {
             Ok(report) => report,
             Err(error) => {
                 self.audit_record(AuditRecord {
@@ -293,22 +352,45 @@ impl MemoryService {
                 return Err(error);
             }
         };
+        self.audit_forget(
+            &report,
+            Some(id),
+            source,
+            now_ms,
+            redaction_summary.replacements,
+        )?;
+        report.redaction_summary = redaction_summary;
+        Ok(report)
+    }
+
+    fn audit_forget(
+        &self,
+        report: &ForgetReport,
+        root_id: Option<&str>,
+        source: WriteSource,
+        now_ms: u64,
+        redactions: usize,
+    ) -> MemoryResult<()> {
         for removed in &report.removed {
             self.audit_record(AuditRecord {
                 version: AUDIT_FORMAT_VERSION,
                 ts_ms: now_ms,
                 scope: self.store.paths().scope.as_str().to_string(),
                 source: source.as_str().to_string(),
-                op: "forget".into(),
+                op: if root_id.is_some() { "forget" } else { "clear" }.into(),
                 entry: Some(removed.id.clone()),
                 name: Some(redact(&removed.name)),
                 outcome: "applied".into(),
                 reason: Some(redact(&removed.reason)),
                 revision: Some(report.revision),
-                redactions: 0,
+                redactions: if root_id.is_none_or(|id| removed.id == id) {
+                    redactions
+                } else {
+                    0
+                },
             })?;
         }
-        Ok(report)
+        Ok(())
     }
 
     /// 审批前把 `old_text` 解析成完整条目并 pin 规范字节。
@@ -323,6 +405,7 @@ impl MemoryService {
         now_ms: u64,
         source: WriteSource,
     ) -> MemoryResult<StagedWrite> {
+        self.ensure_writes()?;
         // 只读取并记录审批对象，不写盘；真正的授权在 `approve -> apply` 时执行，
         // 这样交互式 gate 可以在 stage 之后询问用户，而不是在 stage 阶段被同步拒绝。
         new_entry.validate()?;
@@ -385,7 +468,7 @@ impl MemoryService {
         text: &str,
         source: WriteSource,
         now_ms: u64,
-    ) -> MemoryResult<()> {
+    ) -> MemoryResult<RedactionSummary> {
         let request = WriteRequest {
             scope: self.store.paths().scope,
             source,
@@ -395,12 +478,14 @@ impl MemoryService {
                 name: Some("memory_summary.md".into()),
             }],
         };
-        if let Err(denied) = self.gate.authorize(&request) {
+        self.ensure_writes()?;
+        if let Err(denied) = self.authorize_write(&request) {
             self.audit_rejected_request(&request, now_ms, &denied)?;
             return Err(denied);
         }
-        let redaction = redact_secrets(text);
-        if let Err(error) = self.store.write_summary(&redaction.text) {
+        let mut redaction = RedactionSummary::default();
+        let text = redaction.record(redact_secrets(text));
+        if let Err(error) = self.store.write_summary(&text) {
             self.audit_rejected_request(&request, now_ms, &error)?;
             return Err(error);
         }
@@ -417,73 +502,21 @@ impl MemoryService {
             revision: None,
             redactions: redaction.replacements,
         })?;
-        Ok(())
-    }
-
-    /// 维护入口：重建索引（同样经过权限 gate 与审计）。
-    pub fn rebuild_index(&self, now_ms: u64) -> MemoryResult<StoreSnapshot> {
-        self.rebuild_index_with(now_ms, false)
-            .map(|report| report.snapshot)
-    }
-
-    /// 重建索引。仅在 `force` 为 true 时允许替换不支持的索引版本。
-    pub fn rebuild_index_with(&self, now_ms: u64, force: bool) -> MemoryResult<RebuildReport> {
-        self.store.require_existing_scope()?;
-        let request = WriteRequest {
-            scope: self.store.paths().scope,
-            source: WriteSource::User,
-            intents: vec![WriteIntent {
-                kind: WriteOpKind::Add,
-                id: None,
-                name: Some("MEMORY.md".into()),
-            }],
-        };
-        if let Err(denied) = self.gate.authorize(&request) {
-            self.audit_rejected_request(&request, now_ms, &denied)?;
-            return Err(denied);
-        }
-        let StoreRebuildOutcome {
-            snapshot,
-            changed,
-            backup,
-        } = match self.store.rebuild_index_with(force) {
-            Ok(outcome) => outcome,
-            Err(error @ MemoryError::LockTimeout { .. }) => return Err(error),
-            Err(error) => {
-                self.audit_rejected_request(&request, now_ms, &error)?;
-                return Err(error);
-            }
-        };
-        if changed {
-            self.audit_record(AuditRecord {
-                version: AUDIT_FORMAT_VERSION,
-                ts_ms: now_ms,
-                scope: self.store.paths().scope.as_str().to_string(),
-                source: WriteSource::User.as_str().to_string(),
-                op: "rebuild_index".into(),
-                entry: None,
-                name: Some("MEMORY.md".into()),
-                outcome: "applied".into(),
-                reason: None,
-                revision: Some(snapshot.revision),
-                redactions: 0,
-            })?;
-        }
-        Ok(RebuildReport {
-            snapshot,
-            changed,
-            backup,
-        })
+        Ok(redaction)
     }
 
     /// 加载 system prompt 快照。
     pub fn snapshot(&self) -> MemoryResult<MemorySnapshot> {
-        let snapshot = self.store.load_snapshot()?;
-        Ok(MemorySnapshot::from_store(snapshot, now_millis()))
+        self.ensure_enabled()?;
+        let now = now_millis();
+        let snapshot = self.store.load_prompt_snapshot(now)?;
+        let summary = self.store.read_summary()?;
+        Ok(MemorySnapshot::from_store(snapshot, summary, now))
     }
 
     /// 底层存储快照（不做额外包装）。
     pub fn store_snapshot(&self) -> MemoryResult<StoreSnapshot> {
+        self.ensure_enabled()?;
         self.store.load_snapshot()
     }
 
@@ -575,6 +608,7 @@ impl MemoryService {
 
     /// 追加一条审计；同一进程/跨进程的审计写入由独立 flock 串行化，失败向上传播。
     fn audit_record(&self, record: AuditRecord) -> MemoryResult<()> {
+        self.ensure_writes()?;
         append_audit(
             &self.store.paths().audit_path,
             &self.store.paths().audit_lock_path,
@@ -601,105 +635,6 @@ pub struct StagedWrite {
     pub source: WriteSource,
     /// 创建时间。
     pub created_at_ms: u64,
-}
-
-/// load-time system prompt 快照。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemorySnapshot {
-    /// scope。
-    pub scope: MemoryScope,
-    /// revision。
-    pub revision: u64,
-    /// 已截断的索引内容。
-    pub index: String,
-    /// 索引条目。
-    pub entries: Vec<IndexEntry>,
-    /// 截断警告。
-    pub warnings: Vec<String>,
-    /// 是否截断。
-    pub truncated: bool,
-    /// 加载时间（Unix 毫秒）。
-    pub loaded_at_ms: u64,
-}
-
-impl MemorySnapshot {
-    fn from_store(snapshot: StoreSnapshot, loaded_at_ms: u64) -> Self {
-        Self {
-            scope: snapshot.scope,
-            revision: snapshot.revision,
-            index: snapshot.index,
-            entries: snapshot.entries,
-            warnings: snapshot.warnings,
-            truncated: snapshot.truncated,
-            loaded_at_ms,
-        }
-    }
-
-    /// system prompt 里应注入的索引字节。
-    pub fn prompt_index(&self) -> &str {
-        &self.index
-    }
-}
-
-/// 压缩后重新加载的结果。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SnapshotChange {
-    /// 压缩前 revision。
-    pub previous_revision: u64,
-    /// 压缩后 revision。
-    pub new_revision: u64,
-    /// 内容是否变化。
-    pub changed: bool,
-}
-
-/// 会话级记忆句柄：持有 load-time 快照。
-#[derive(Clone)]
-pub struct MemorySession {
-    service: MemoryService,
-    snapshot: MemorySnapshot,
-}
-
-impl MemorySession {
-    /// 加载快照。
-    pub fn load(service: MemoryService) -> MemoryResult<Self> {
-        let snapshot = service.snapshot()?;
-        Ok(Self { service, snapshot })
-    }
-
-    /// 当前快照。
-    pub fn snapshot(&self) -> &MemorySnapshot {
-        &self.snapshot
-    }
-
-    /// 当前 turn 的 system prompt 索引字节（中途写入不会改变它）。
-    pub fn system_prompt_index(&self) -> &str {
-        self.snapshot.prompt_index()
-    }
-
-    /// 服务引用（只读）。
-    pub fn service(&self) -> &MemoryService {
-        &self.service
-    }
-
-    /// 会话中途写入：磁盘会更新，但快照保持不变。
-    pub fn apply(&mut self, batch: WriteBatch, source: WriteSource) -> MemoryResult<WriteReport> {
-        self.service.apply(batch, source)
-    }
-
-    /// 压缩后重新加载快照；这是 mid-session 写入生效的唯一时机。
-    pub fn after_compaction(&mut self) -> MemoryResult<SnapshotChange> {
-        let previous_revision = self.snapshot.revision;
-        let previous_index = self.snapshot.index.clone();
-        let snapshot = self.service.snapshot()?;
-        let changed = snapshot.revision != previous_revision || snapshot.index != previous_index;
-        let new_revision = snapshot.revision;
-        self.snapshot = snapshot;
-        Ok(SnapshotChange {
-            previous_revision,
-            new_revision,
-            changed,
-        })
-    }
 }
 
 fn request_for_batch(store: &MemoryStore, batch: &WriteBatch, source: WriteSource) -> WriteRequest {
@@ -741,89 +676,70 @@ fn request_for_batch(store: &MemoryStore, batch: &WriteBatch, source: WriteSourc
     }
 }
 
-fn redact_draft(draft: MemoryEntryDraft) -> (MemoryEntryDraft, usize) {
-    let name = redact_secrets(&draft.name);
-    let description = redact_secrets(&draft.description);
-    let body = redact_secrets(&draft.body);
-    let source_key = draft.source_key.as_deref().map(redact_secrets);
-    let mut replacements = name.replacements
-        + description.replacements
-        + body.replacements
-        + source_key
-            .as_ref()
-            .map(|report| report.replacements)
-            .unwrap_or(0);
+fn redact_draft(draft: MemoryEntryDraft, summary: &mut RedactionSummary) -> MemoryEntryDraft {
+    let name = summary.record(redact_secrets(&draft.name));
+    let description = summary.record(redact_secrets(&draft.description));
+    let body = summary.record(redact_secrets(&draft.body));
+    let source_key = draft
+        .source_key
+        .as_deref()
+        .map(|value| summary.record(redact_secrets(value)));
     // 与 Phase 1 的 `redact_draft` 一致：derived_from 也是模型产物，逐项脱敏。
     let derived_from: Vec<String> = draft
         .derived_from
         .into_iter()
         .map(|value| {
             let report = redact_secrets(&value);
-            replacements += report.replacements;
-            if report.replacements > 0 {
+            let redacted = report.redacted();
+            let value = summary.record(report);
+            if redacted {
                 // `derived_from` 必须是合法 entry id；`[REDACTED]` 不是。
                 "redacted".to_string()
             } else {
-                report.text
+                value
             }
         })
         .collect();
-    (
-        MemoryEntryDraft {
-            name: name.text,
-            description: description.text,
-            mtype: draft.mtype,
-            body: body.text,
-            derived_from,
-            source_key: source_key.map(|report| report.text),
-        },
-        replacements,
-    )
+    MemoryEntryDraft {
+        name,
+        description,
+        mtype: draft.mtype,
+        body,
+        derived_from,
+        source_key,
+    }
 }
 
-fn redact_batch(batch: WriteBatch) -> (WriteBatch, usize) {
-    let mut replacements = 0usize;
+fn redact_batch(batch: WriteBatch) -> (WriteBatch, RedactionSummary) {
+    let mut summary = RedactionSummary::default();
     let operations = batch
         .operations
         .into_iter()
         .map(|operation| match operation {
-            WriteOperation::Add(draft) => {
-                let (draft, count) = redact_draft(draft);
-                replacements += count;
-                WriteOperation::Add(draft)
-            }
-            WriteOperation::Replace { id, entry } => {
-                let (entry, count) = redact_draft(entry);
-                replacements += count;
-                WriteOperation::Replace { id, entry }
-            }
+            WriteOperation::Add(draft) => WriteOperation::Add(redact_draft(draft, &mut summary)),
+            WriteOperation::Replace { id, entry } => WriteOperation::Replace {
+                id,
+                entry: redact_draft(entry, &mut summary),
+            },
             WriteOperation::ReplaceIfUnchanged {
                 id,
                 expected_entry_digest,
                 entry,
-            } => {
-                let (entry, count) = redact_draft(entry);
-                replacements += count;
-                WriteOperation::ReplaceIfUnchanged {
-                    id,
-                    expected_entry_digest,
-                    entry,
-                }
-            }
+            } => WriteOperation::ReplaceIfUnchanged {
+                id,
+                expected_entry_digest,
+                entry: redact_draft(entry, &mut summary),
+            },
             WriteOperation::Remove { id } => WriteOperation::Remove { id },
             WriteOperation::Patch {
                 id,
                 old_text,
                 new_text,
-            } => {
-                let new_text = redact_secrets(&new_text);
-                replacements += new_text.replacements;
-                WriteOperation::Patch {
-                    id,
-                    old_text,
-                    new_text: new_text.text,
-                }
-            }
+            } => WriteOperation::Patch {
+                id,
+                old_text,
+                new_text: summary.record(redact_secrets(&new_text)),
+            },
         })
         .collect();
     (
@@ -831,7 +747,7 @@ fn redact_batch(batch: WriteBatch) -> (WriteBatch, usize) {
             expected_revision: batch.expected_revision,
             operations,
         },
-        replacements,
+        summary,
     )
 }
 
@@ -879,7 +795,7 @@ fn append_audit(
         .append(true)
         .open(path)
         .map_err(|error| io_error(path, error))?;
-    let mut line = serde_json::to_vec(record)?;
+    let mut line = kiana_json::stringify(&serde_json::to_value(record)?).into_bytes();
     line.push(b'\n');
     file.write_all(&line)
         .and_then(|()| file.sync_data())
@@ -895,7 +811,7 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 便捷构造：project scope + 默认配置 + trusted gate。
+/// Open the project service after the caller has established workspace trust.
 pub fn open_project_service(cwd: impl AsRef<Path>) -> MemoryResult<MemoryService> {
     Ok(MemoryService::trusted(MemoryStore::open_project(
         cwd,

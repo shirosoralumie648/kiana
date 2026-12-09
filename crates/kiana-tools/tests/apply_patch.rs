@@ -455,7 +455,7 @@ async fn moving_over_an_existing_file_reports_the_overwritten_content() {
     )
     .await
     .expect("move overwrites");
-    let details = serde_json::to_string(&result.details).expect("details");
+    let details = kiana_json::stringify(&result.details);
     assert!(
         details.contains("-old destination line"),
         "overwritten destination content must be visible: {details}"
@@ -717,4 +717,73 @@ fn all_tool_set_keeps_order_when_routing_apply_patch() {
             "lsp"
         ]
     );
+}
+
+#[tokio::test]
+async fn queued_patch_honors_cancellation_before_first_write() {
+    use kiana_tools::file_mutation_queue::with_file_mutation_queue;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("queued");
+    let token = tokio_util::sync::CancellationToken::new();
+    let tool = definition(dir.path(), None);
+    let ctx = TestContext::new(dir.path());
+    let mut patch = Box::pin(file_tools_test_support::execute_with_signal(
+        &tool,
+        json!({"patch":"*** Begin Patch\n*** Add File: queued\n+data\n*** End Patch"}),
+        &token,
+        &ctx,
+    ));
+    with_file_mutation_queue(&path, || async {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut patch)
+                .await
+                .is_err()
+        );
+        token.cancel();
+    })
+    .await
+    .unwrap();
+    assert!(patch.await.unwrap_err().message.contains("aborted"));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn executable_mode_survives_move_and_rollback() {
+    use std::os::unix::fs::PermissionsExt;
+    for fail in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("old");
+        let dest = dir.path().join("new");
+        fs::write(&source, "initial\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::write(&dest, "prior\n").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+        let later = if fail {
+            "*** Add File: block\n+blocking-file\n*** Add File: block/nested\n+later\n"
+        } else {
+            ""
+        };
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: old\n*** Move to: new\n@@\n-initial\n+updated\n{later}*** End Patch"
+        );
+        let result = execute(
+            &definition(dir.path(), None),
+            json!({"patch":patch}),
+            &TestContext::new(dir.path()),
+        )
+        .await;
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            if fail { 0o600 } else { 0o751 }
+        );
+        if fail {
+            assert_eq!(
+                fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+                0o751
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"prior\n");
+        }
+    }
 }

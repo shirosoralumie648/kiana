@@ -22,7 +22,7 @@
 //! ## 调用方与用途
 //!
 //! 本文件只提供通用构件，不含任何具体设置项；两个类型都由
-//! `crate::components::settings_selector` 使用：
+//! `crate::cockpit::settings` 使用：
 //!
 //! * [`SelectSubmenu`] 由主题面板使用：单模式菜单整体就是一个 `SelectSubmenu`
 //!   （`theme_show_single_menu`），自动模式下 Light/Dark 两个条目各自也是
@@ -68,7 +68,7 @@ use std::rc::Rc;
 
 use crate::render_core::i18n::Translator;
 use indexmap::IndexMap;
-use kiana_theme::get_select_list_theme;
+use kiana_tui::theme::get_select_list_theme;
 use kiana_tui::{
     Component, Input, SelectItem, SelectList, SelectListLayoutOptions, Spacer, Text, fuzzy_filter,
     get_keybindings,
@@ -85,25 +85,25 @@ fn submenu_select_list_layout() -> SelectListLayoutOptions {
 
 /// TS `theme.bold(theme.fg("accent", text))`（SelectSubmenu 标题的顺序）。
 fn bold_accent(text: &str) -> String {
-    let accent = kiana_theme::THEME
-        .fg(kiana_theme::ThemeColor::Accent, text)
+    let accent = kiana_tui::theme::THEME
+        .fg(kiana_tui::theme::ThemeColor::Accent, text)
         .expect("theme must be initialized before rendering (TS throws here)");
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .bold(&accent)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 /// TS `theme.fg("muted", text)`。
 fn muted(text: &str) -> String {
-    kiana_theme::THEME
-        .fg(kiana_theme::ThemeColor::Muted, text)
+    kiana_tui::theme::THEME
+        .fg(kiana_tui::theme::ThemeColor::Muted, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
 /// TS `theme.fg("dim", text)`。
 fn dim(text: &str) -> String {
-    kiana_theme::THEME
-        .fg(kiana_theme::ThemeColor::Dim, text)
+    kiana_tui::theme::THEME
+        .fg(kiana_tui::theme::ThemeColor::Dim, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
@@ -904,7 +904,7 @@ mod tests {
 
     fn init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| kiana_theme::init_theme(Some("dark"), false));
+        ONCE.call_once(|| kiana_tui::theme::init_theme(Some("dark"), false));
     }
 
     fn item(value: &str, label: &str) -> SelectItem {

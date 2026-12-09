@@ -378,8 +378,8 @@ async fn matches_the_ts_golden_samples() {
             "{name}"
         );
         assert_eq!(
-            serde_json::to_string(&snapshot.truncation).expect("serialize"),
-            serde_json::to_string(&case["truncation"]).expect("serialize"),
+            kiana_json::stringify(&serde_json::to_value(&snapshot.truncation).expect("serialize")),
+            kiana_json::stringify(&case["truncation"]),
             "{name} truncation"
         );
         assert_eq!(

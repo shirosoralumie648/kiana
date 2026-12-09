@@ -10,7 +10,7 @@
 //! 整个 body 读进内存。
 //!
 //! 安全约束（与 `resolve_public_host` 的预检配合）：
-//! - client 使用 [`GuardedWebDnsResolver`]，在**连接时**重新解析并拒绝私网/元数据地址，
+//! - client 使用 `GuardedWebDnsResolver`，在**连接时**重新解析并拒绝私网/元数据地址，
 //!   关闭“预检拿到公网 IP、连接时 rebinding 到内网”的窗口；
 //! - client 关闭环境变量代理（[`reqwest::ClientBuilder::no_proxy`]），否则代理会在代理端
 //!   解析目标域名，绕过本进程的 DNS 校验。
@@ -185,7 +185,7 @@ pub trait WebTransport: Send + Sync {
 /// 下一跳请求；被禁地址（metadata/loopback/私网）在**发送前**就被拒绝，请求字节不会
 /// 发出。相对 `Location` 按当前 URL 解析，最多 [`MAX_REDIRECTS`] 跳。
 ///
-/// 实际发送使用进程级共享的**受保护 client**：[`guarded_web_client`]。它的 DNS resolver
+/// 实际发送使用进程级共享的**受保护 client**：`guarded_web_client`。它的 DNS resolver
 /// 在 connect 时再次校验解析结果（防 rebinding），并显式禁用环境变量代理（防代理端解析
 /// 绕过校验）。
 #[derive(Debug, Clone)]

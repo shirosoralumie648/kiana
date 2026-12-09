@@ -84,7 +84,7 @@ async fn decision(call: JoinHandle<Result<PlanApprovalChoice, String>>) -> PlanA
 #[tokio::test]
 async fn plan_approval_menu_queues_and_fails_closed() {
     common::run_local(async {
-        kiana_theme::init_theme(Some("dark"), false);
+        kiana_tui::theme::init_theme(Some("dark"), false);
         let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
         let mut mode = InteractiveMode::new(
             host.runtime,
@@ -144,12 +144,6 @@ async fn plan_approval_menu_queues_and_fails_closed() {
         assert_eq!(decision(queued).await, KeepPlanning);
         common::wait_until(|| mode.test_plan_approval_request_count() == 2).await;
 
-        mode.test_send_to_top_dialog("\r");
-        assert_eq!(
-            question.await.unwrap().unwrap()[0].selected_indices,
-            vec![0]
-        );
-        common::wait_until(|| mode.test_dialog_count() == 1).await;
         assert!(
             mode.test_dialog_render(0)
                 .contains("Yes, auto-accept edits")
@@ -169,6 +163,16 @@ async fn plan_approval_menu_queues_and_fails_closed() {
         );
         mode.test_ui_handle_input("\x03");
         assert_eq!(decision(second).await, KeepPlanning);
+        common::wait_until(|| mode.test_dialog_count() == 1).await;
+        assert!(!question.is_finished());
+        assert!(mode.test_dialog_render(0).contains("Existing question"));
+        mode.test_send_to_top_dialog("\r");
+        let answers = tokio::time::timeout(Duration::from_secs(1), question)
+            .await
+            .expect("the suspended question should resume after approvals")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answers[0].selected_indices, vec![0]);
         common::wait_until(|| mode.test_dialog_count() == 0).await;
 
         let timed_out = approve(

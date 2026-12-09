@@ -244,8 +244,7 @@ fn paste_key(content: &str) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let blocks = content.as_bytes().chunks_exact(64);
-    let remainder = blocks.remainder();
+    let (blocks, remainder) = content.as_bytes().as_chunks::<64>();
     let mut tail = [0; 128];
     let tail_len = if remainder.len() < 56 { 64 } else { 128 };
     tail[..remainder.len()].copy_from_slice(remainder);
@@ -253,10 +252,12 @@ fn paste_key(content: &str) -> String {
     tail[tail_len - 8..tail_len]
         .copy_from_slice(&(content.len() as u64).wrapping_mul(8).to_be_bytes());
 
-    for block in blocks.chain(tail[..tail_len].chunks_exact(64)) {
+    let (tail_blocks, _) = tail[..tail_len].as_chunks::<64>();
+    for block in blocks.iter().chain(tail_blocks) {
         let mut words = [0u32; 64];
-        for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes(bytes.try_into().expect("four-byte SHA-256 word"));
+        let (block_words, _) = block.as_chunks::<4>();
+        for (word, bytes) in words.iter_mut().zip(block_words) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..64 {
             let x = words[i - 15];

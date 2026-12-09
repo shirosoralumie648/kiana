@@ -22,7 +22,7 @@ use kiana_session_core::recovery::{
     RecoveryClass, RecoveryContinuation, RequestViewRepair, ToolCallRef, classify_recovery,
     plan_recovery, repair_request_view, synthetic_failed_tool_result,
 };
-use kiana_session_core::session_manager::SessionManager;
+use kiana_session_core::{messages::convert_to_llm, session_manager::SessionManager};
 
 fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> AssistantContentBlock {
     AssistantContentBlock::ToolCall(ToolCall {
@@ -381,6 +381,44 @@ fn repair_request_view_keeps_real_results_and_synthesizes_only_missing_ones() {
     assert_eq!(result_ids.len(), 2);
     assert!(result_ids.contains(&"call_a".to_string()));
     assert!(result_ids.contains(&"call_b".to_string()));
+}
+
+#[test]
+fn duplicate_tool_results_keep_the_first_answer_in_the_request() {
+    let first = tool_result_message("call_a", "bash", "first answer", 3);
+    let mut raw = serde_json::to_value(&first).expect("tool result JSON");
+    raw["providerField"] = serde_json::json!({"kept": true});
+    let first_with_extra_field = AgentMessage::Custom(Box::new(
+        raw.as_object().unwrap().clone().into_iter().collect(),
+    ));
+    let manager = manager_with(vec![
+        user_message("run both", 1),
+        assistant_with_calls(&[("call_a", "bash"), ("call_b", "write")], 2),
+        first_with_extra_field.clone(),
+        tool_result_message("call_a", "bash", "duplicate answer", 4),
+    ]);
+    let canonical = manager.get_branch(None);
+    let plan = plan_recovery(&canonical);
+    assert!(plan.classification.degraded.iter().any(|issue| {
+        issue.kind == DegradedIssueKind::DuplicateToolResult && issue.tool_call_id == "call_a"
+    }));
+
+    let projection = manager.build_session_projection();
+    let repaired = repair_request_view(&projection.messages, &plan);
+    assert!(repaired.messages.contains(&first_with_extra_field));
+    let answers: Vec<_> = convert_to_llm(&repaired.messages)
+        .into_iter()
+        .filter(|message| {
+            matches!(
+                message,
+                Message::ToolResult(result) if result.tool_call_id == "call_a"
+            )
+        })
+        .collect();
+    assert_eq!(answers, vec![first.as_standard().unwrap().clone()]);
+    assert_eq!(repaired.removed_orphan_results, ["call_a"]);
+    assert_eq!(repaired.synthesized_tool_results, ["call_b"]);
+    assert_eq!(manager.get_branch(None), canonical);
 }
 
 #[test]

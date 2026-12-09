@@ -167,7 +167,6 @@
 (allow file-read* (regex "^/dev/fd/(0|1|2)$"))
 (allow file-write* (regex "^/dev/fd/(1|2)$"))
 (allow file-read* file-write* (literal "/dev/null"))
-(allow file-read* file-write* (literal "/dev/tty"))
 (allow file-read-metadata (literal "/dev"))
 (allow file-read-metadata (regex "^/dev/.*$"))
 (allow file-read-metadata (literal "/dev/stdin"))
@@ -175,9 +174,6 @@
 (allow file-read-metadata (literal "/dev/stderr"))
 (allow file-read-metadata (regex "^/dev/tty[^/]*$"))
 (allow file-read-metadata (regex "^/dev/pty[^/]*$"))
-(allow file-read* file-write* (regex "^/dev/ttys[0-9]+$"))
-(allow file-read* file-write* (literal "/dev/ptmx"))
-(allow file-ioctl (regex "^/dev/ttys[0-9]+$"))
 
 ; Allow metadata traversal for firmlink parents.
 (allow file-read-metadata (literal "/System/Volumes") (vnode-type DIRECTORY))

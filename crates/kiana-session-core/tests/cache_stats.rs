@@ -5,11 +5,12 @@ mod common;
 use common::*;
 use kiana_agent_core::AgentMessage;
 use kiana_ai::types::{
-    AssistantContentBlock, AssistantMessage, AssistantRole, StopReason, Usage, UsageCost,
+    AssistantContentBlock, AssistantMessage, AssistantRole, ModelCostRates, StopReason, Usage,
+    UsageCost,
 };
 use kiana_session_core::cache_stats::{
     CacheMiss, ModelPriceInfo, ModelPriceSource, collect_cache_misses, compute_cache_waste,
-    detect_cache_miss,
+    compute_perfect_cache_attribution, detect_cache_miss,
 };
 use kiana_session_core::session_manager::{
     FileEntry, SessionEntry, SessionMessageEntry, SessionMessageType, UsageEntry, UsageEntryType,
@@ -149,6 +150,99 @@ fn close_to(actual: f64, expected: f64, digits: i32) {
         (actual - expected).abs() < tolerance,
         "expected {actual} to be close to {expected} (tolerance {tolerance})"
     );
+}
+
+#[test]
+fn perfect_cache_attribution_prices_cold_growth_equal_and_shrinking_prompts() {
+    let request = |input, cache_read, cache_write| {
+        assistant_entry(&assistant(Options {
+            input,
+            cache_read,
+            cache_write,
+            ..Default::default()
+        }))
+    };
+    let mut failed = assistant(Options::default());
+    failed.stop_reason = StopReason::Error;
+    failed.usage.output = 0;
+    let entries = [
+        request(80, 0, 20),
+        assistant_entry(&failed),
+        usage_entry("cache_warm", 1),
+        request(20, 100, 40),
+        request(160, 0, 0),
+        request(60, 30, 0),
+    ];
+    let mut priced_prompts = Vec::new();
+    let totals = compute_perfect_cache_attribution(&entries, |provider, model, prompt| {
+        assert_eq!((provider, model), ("test", "test-model"));
+        priced_prompts.push(prompt);
+        Some(ModelCostRates {
+            input: if prompt >= 150 { 3.0 } else { 2.0 },
+            cache_read: 0.5,
+            output: 4.0,
+            cache_write: 100.0,
+        })
+    });
+    assert_eq!(priced_prompts, [100, 160, 160, 90]);
+    assert_eq!(totals.cache_read_tokens, 260);
+    assert_eq!(totals.re_prefill_tokens, 250);
+    assert_eq!(totals.output_tokens, 40);
+    close_to(totals.cache_read_cost_usd.unwrap(), 0.00013, 12);
+    close_to(totals.re_prefill_cost_usd.unwrap(), 0.00056, 12);
+    close_to(totals.output_cost_usd.unwrap(), 0.00016, 12);
+    close_to(totals.cache_hit_rate.unwrap(), 260.0 / 510.0, 12);
+}
+
+#[test]
+fn perfect_cache_attribution_retains_tokens_when_pricing_is_unavailable() {
+    let entries = [assistant_entry(&turn1()), assistant_entry(&turn2())];
+    let totals = compute_perfect_cache_attribution(&entries, |_, _, _| None);
+    assert_eq!(totals.cache_read_tokens, 100_000);
+    assert_eq!(totals.re_prefill_tokens, 105_000);
+    assert_eq!(totals.output_tokens, 20);
+    assert_eq!(totals.cache_read_cost_usd, None);
+    assert_eq!(totals.re_prefill_cost_usd, None);
+    assert_eq!(totals.output_cost_usd, None);
+    let empty = compute_perfect_cache_attribution(&[], |_, _, _| None);
+    assert_eq!(empty.cache_hit_rate, None);
+    assert_eq!(empty.cache_read_cost_usd, Some(0.0));
+}
+
+#[test]
+fn perfect_cache_attribution_reads_legacy_usage_and_breaks_on_missing_counts() {
+    let mut legacy = assistant_entry(&turn1());
+    let SessionEntry::Message(entry) = &mut legacy else {
+        unreachable!();
+    };
+    let raw = serde_json::json!({
+        "role": "assistant",
+        "provider": "legacy",
+        "model": "test-model",
+        "content": null,
+        "usage": {"input": 5, "cacheRead": 15, "cacheWrite": 10, "output": 4}
+    });
+    entry.message = AgentMessage::Custom(Box::new(
+        raw.as_object().unwrap().clone().into_iter().collect(),
+    ));
+    let mut incomplete = legacy.clone();
+    let SessionEntry::Message(entry) = &mut incomplete else {
+        unreachable!();
+    };
+    let AgentMessage::Custom(object) = &mut entry.message else {
+        unreachable!();
+    };
+    object.shift_remove("usage");
+
+    let entries = [legacy.clone(), legacy.clone(), incomplete, legacy];
+    let totals = compute_perfect_cache_attribution(&entries, |provider, model, prompt| {
+        assert_eq!((provider, model, prompt), ("legacy", "test-model", 30));
+        Some(ModelCostRates::default())
+    });
+    assert_eq!(totals.cache_read_tokens, 30);
+    assert_eq!(totals.re_prefill_tokens, 60);
+    assert_eq!(totals.output_tokens, 12);
+    assert_eq!(totals.re_prefill_cost_usd, Some(0.0));
 }
 
 mod compute_cache_waste {

@@ -11,9 +11,9 @@
 //! export type { RpcCommand, ... } from "./rpc/rpc-types.ts";
 //! ```
 //!
-//! 其中只有前两个属于本 crate；其余 13 个（print/json/rpc）属 `kiana-rpc-print`
+//! 其中只有前两个属于本 crate；其余 13 个（print/json/rpc）属 `kiana-server`
 //! （见该 crate 的 `index.rs`，Rust 侧按 crate 拆分，避免把整个 TUI 子树拖进 RPC 二进制）。
-//! 因此本模块**只**再导出交互侧的两个名字，与 TS 的 `modes/index.ts` 逐名对应。
+//! 本模块再导出交互侧入口、构造选项与结构化退出状态。
 //!
 //! `createInteractiveTui` / `createInteractiveTuiReference` 在 TS 里由
 //! `interactive-mode.ts` 从 `tui-renderer.ts` 再导出（`interactive-mode.ts:206`），
@@ -23,5 +23,6 @@
 //! `interactive-mode.ts` 的其余公开符号（`format_crash_extension_hint`、
 //! `format_resume_command`）不是 `modes/index.ts` 的成员，由 crate 根直接再导出。
 
-/// 交互模式入口类型（`InteractiveMode` 与其构造选项）。
-pub use crate::interactive_mode::{InteractiveMode, InteractiveModeOptions};
+pub use crate::interactive_mode::{
+    ExitReason, InteractiveExit, InteractiveMode, InteractiveModeOptions,
+};

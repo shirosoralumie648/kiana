@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use harness::{MockHttpClient, MockResponse, context};
 use kiana_ai::api::anthropic_messages::stream_simple;
 use kiana_ai::types::{Model, SimpleStreamOptions, ThinkingLevel, UserMessage, UserRole};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn catalog_model(provider: &str, id: &str) -> Model {
     let value = kiana_ai::providers::catalog::get_model(provider, id).expect("catalog model");
@@ -102,6 +102,50 @@ async fn uses_adaptive_thinking_for_opus_4_8_sonnet_5_and_xhigh_mapping() {
         payload["output_config"],
         serde_json::json!({ "effort": "xhigh" })
     );
+}
+
+#[tokio::test]
+async fn sends_distinct_adaptive_efforts() {
+    let model = catalog_model("anthropic", "claude-opus-4-8");
+    for (level, effort) in [
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+    ] {
+        let payload = capture_payload(&model, Some(level)).await;
+        assert_eq!(payload["thinking"]["type"], "adaptive");
+        assert_eq!(payload["output_config"]["effort"], effort);
+        assert!(payload["thinking"].get("budget_tokens").is_none());
+    }
+}
+
+#[tokio::test]
+async fn sends_distinct_manual_budgets_without_a_native_effort_map() {
+    let mut model = catalog_model("anthropic", "claude-sonnet-4-5");
+    model.max_tokens = Some(96_000);
+    for (level, budget) in [
+        (ThinkingLevel::High, 16_384),
+        (ThinkingLevel::Xhigh, 32_768),
+        (ThinkingLevel::Max, 65_536),
+    ] {
+        let payload = capture_payload(&model, Some(level)).await;
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["thinking"]["budget_tokens"], budget);
+    }
+}
+
+#[tokio::test]
+async fn clamps_manual_budgets_to_context_and_disables_when_below_wire_minimum() {
+    let mut model = catalog_model("anthropic", "claude-sonnet-4-5");
+    model.context_window = Some(8192);
+    let payload = capture_payload(&model, Some(ThinkingLevel::Max)).await;
+    let ceiling = payload["max_tokens"].as_u64().expect("output ceiling");
+    assert!(ceiling < 8192);
+    assert_eq!(payload["thinking"]["budget_tokens"], ceiling - 1024);
+
+    model.context_window = Some(4600);
+    let payload = capture_payload(&model, Some(ThinkingLevel::Max)).await;
+    assert_eq!(payload["thinking"], json!({"type": "disabled"}));
 }
 
 #[tokio::test]

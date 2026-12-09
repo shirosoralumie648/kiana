@@ -295,20 +295,19 @@ pub fn collapse_system_messages(context: &TranscriptContext) -> TranscriptContex
     })
 }
 
-/// `resolveTranscript(context, supportsMidConvoSystemMessages)`。
-///
-/// `Some(true)` 表示 provider 能在对话中途表达 system 消息：原样返回输入（克隆，不修改）。
-/// `None` / `Some(false)` 都走 [`collapse_system_messages`]。该开关来自 provider 兼容配置的
-/// `supportsMidConvoSystemMessages`，缺省为 `false`。
+/// Prepare system messages for the provider and sort each tool declaration batch.
+/// Keep incremental batches when supported, or fold them into one system message.
 pub fn resolve_transcript(
     context: &TranscriptContext,
     supports_mid_convo_system_messages: Option<bool>,
 ) -> TranscriptContext {
-    if supports_mid_convo_system_messages == Some(true) {
+    let mut resolved = if supports_mid_convo_system_messages == Some(true) {
         context.clone()
     } else {
         collapse_system_messages(context)
-    }
+    };
+    crate::cache_engineering::sort_transcript_tools(&mut resolved.0.messages);
+    resolved
 }
 
 /// `toToolDeclaration(tool)`：去掉可执行与仅显示的字段，供比较或持久化。
@@ -537,7 +536,7 @@ pub fn resolve_transcript_tools(
     match support {
         // 协议只有顶层列表：发当前完整工具集，system 消息不再单独表达工具变更。
         TranscriptToolSupport::None => TranscriptTools {
-            request_tools: get_current_tools(messages),
+            request_tools: crate::cache_engineering::tools_for_request(messages),
             folded_system_messages: systems.len(),
         },
         // 每个工具就近声明：顶层为空，没有需要折叠的消息。
@@ -560,7 +559,7 @@ pub fn resolve_transcript_tools(
                 .map(|message| Message::System((*message).clone()))
                 .collect();
             TranscriptTools {
-                request_tools: get_current_tools(&head),
+                request_tools: crate::cache_engineering::tools_for_request(&head),
                 folded_system_messages: folded,
             }
         }

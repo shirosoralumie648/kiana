@@ -1306,9 +1306,7 @@ fn js_to_json<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> EngineResult<serde_jso
 /// 用 `JSON.parse` 而不是逐键 `Object::set` 物化：`"__proto__"` 会作为自有属性写入、数字按
 /// JSON 语法解析、键序保持插入序（与引擎的 `HostValue::Json` 物化同一策略）。
 fn json_to_js<'js>(ctx: &Ctx<'js>, value: &serde_json::Value) -> EngineResult<Value<'js>> {
-    let text = serde_json::to_string(value)
-        .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
-    ctx.json_parse(text)
+    ctx.json_parse(kiana_json::js_object::stringify(value))
 }
 
 /// 可选参数 → `Option<JSON>`（`undefined`/缺失 → `None`；`null` 保留为 `Some(Null)`）。
@@ -2261,8 +2259,8 @@ fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
         return Ok(());
     };
     let tool = entry.tool;
-    let nested_scope = crate::runner::current_nested_tool_scope().or_else(|| entry.nested_scope);
-    let cwd_override = crate::runner::current_cwd_override().or_else(|| entry.cwd_override);
+    let nested_scope = crate::runner::current_nested_tool_scope().or(entry.nested_scope);
+    let cwd_override = crate::runner::current_cwd_override().or(entry.cwd_override);
     // `HostCallback` 是 `!Send`，而 `AgentToolUpdateCallback` 要求 `Send + Sync`：更新通过
     // tokio 通道交给同一线程上的转发任务（两者都在 LocalSet 上协作调度）。
     let (update_sender, mut update_receiver) = if callback.is_some() {

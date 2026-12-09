@@ -2,9 +2,9 @@
 
 use kiana_session::agent_session::{PlanStep, PlanStepStatus};
 use kiana_session::panel_commands::{NO_SESSION_PLAN, plan_step_counts, sanitize_status_text};
-use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::keybindings::get_keybindings;
 use kiana_tui::text::truncate_to_width;
+use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::Component;
 
 pub struct TodoPanel {

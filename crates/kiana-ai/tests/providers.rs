@@ -37,6 +37,7 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxDeferredOptions, FauxResponseStep,
     RegisterFauxProviderOptions, faux_assistant_message, faux_provider, faux_provider_with,
 };
+use kiana_ai::providers::google::google_provider;
 use kiana_ai::providers::google_vertex::google_vertex_provider;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessageEvent, Context, DeferredFetchOptions, DeferredHandle,
@@ -334,16 +335,6 @@ fn uses_models_dev_effort_levels_for_google_thinking_models() {
     }
     assert_eq!(
         get_supported_thinking_levels(
-            &get_builtin_model("opencode", "gemini-3.8-flash").expect("opencode 3.8")
-        ),
-        vec![
-            ModelThinkingLevel::Low,
-            ModelThinkingLevel::Medium,
-            ModelThinkingLevel::High
-        ]
-    );
-    assert_eq!(
-        get_supported_thinking_levels(
             &get_builtin_model("google", "gemma-4-31b-it").expect("gemma")
         ),
         vec![ModelThinkingLevel::Minimal, ModelThinkingLevel::High]
@@ -369,13 +360,6 @@ fn enables_mid_conversation_system_messages_only_for_verified_models() {
         ("openai", "gpt-6-astra"),
         ("openai-codex", "gpt-5.6-sol"),
         ("anthropic", "claude-opus-5"),
-        ("opencode", "gpt-5.4"),
-        ("opencode", "gpt-5.6-terra"),
-        ("opencode-go", "gpt-5.6-luna"),
-        ("opencode", "claude-opus-4-8"),
-        ("opencode", "claude-opus-5"),
-        ("opencode", "kimi-k3"),
-        ("opencode-go", "kimi-k3"),
         ("github-copilot", "gpt-5.6-terra"),
         ("github-copilot", "claude-opus-5"),
         ("github-copilot", "claude-opus-4.8"),
@@ -392,8 +376,6 @@ fn enables_mid_conversation_system_messages_only_for_verified_models() {
         ("openai", "gpt-5.2"),
         ("anthropic", "claude-sonnet-4-5"),
         ("google", "gemini-2.5-pro"),
-        ("opencode", "gpt-5.2"),
-        ("opencode", "claude-sonnet-4-5"),
         ("github-copilot", "claude-sonnet-4.6"),
         ("deepseek", "deepseek-flash"),
         ("openrouter", "anthropic/claude-opus-5"),
@@ -424,28 +406,25 @@ fn enables_mid_conversation_system_messages_only_for_verified_models() {
 #[test]
 fn routes_proxied_tool_changes_through_verified_transports_only() {
     let models = builtin_models(None);
-    for (provider, model_id) in [
-        ("opencode", "gpt-5.6-terra"),
-        ("github-copilot", "gpt-5.6-terra"),
-    ] {
-        let model = models.get_model(provider, model_id).expect("gpt model");
-        assert_eq!(
-            compat_bool(&model, "supportsAdditionalTools"),
-            Some(true),
-            "{provider}/{model_id}"
-        );
-        assert!(
-            !compat_has(&model, "supportsToolSearch"),
-            "{provider}/{model_id}"
-        );
-    }
-    for provider in ["opencode", "github-copilot"] {
-        let model = models.get_model(provider, "claude-opus-5").expect("opus");
-        assert!(
-            !compat_has(&model, "supportsMidConvoToolChanges"),
-            "{provider}"
-        );
-    }
+    let gpt = models
+        .get_model("github-copilot", "gpt-5.6-terra")
+        .expect("gpt model");
+    assert_eq!(
+        compat_bool(&gpt, "supportsAdditionalTools"),
+        Some(true),
+        "github-copilot/gpt-5.6-terra"
+    );
+    assert!(
+        !compat_has(&gpt, "supportsToolSearch"),
+        "github-copilot/gpt-5.6-terra"
+    );
+    let copilot_opus = models
+        .get_model("github-copilot", "claude-opus-5")
+        .expect("opus");
+    assert!(
+        !compat_has(&copilot_opus, "supportsMidConvoToolChanges"),
+        "github-copilot"
+    );
     assert_eq!(
         compat_bool(
             &models
@@ -455,7 +434,7 @@ fn routes_proxied_tool_changes_through_verified_transports_only() {
         ),
         Some(true)
     );
-    for provider in ["moonshotai", "moonshotai-cn", "opencode", "opencode-go"] {
+    for provider in ["moonshotai", "moonshotai-cn"] {
         let model = models.get_model(provider, "kimi-k3").expect("kimi-k3");
         assert_eq!(
             compat_bool(&model, "supportsMidConvoToolAdditions"),
@@ -946,6 +925,52 @@ async fn requires_cloudflare_ai_gateway_account_and_gateway_config_and_returns_s
 }
 
 #[tokio::test]
+async fn gemini_provider_reports_the_selected_key_variable() {
+    let provider = google_provider();
+    let auth = provider
+        .auth()
+        .api_key
+        .as_ref()
+        .expect("Gemini API key auth");
+    let signal = stub_signal();
+    for (variables, expected) in [
+        (
+            [("GEMINI_API_KEY", ""), ("GOOGLE_API_KEY", "alias")],
+            ("GOOGLE_API_KEY", "alias"),
+        ),
+        (
+            [("GEMINI_API_KEY", "primary"), ("GOOGLE_API_KEY", "alias")],
+            ("GEMINI_API_KEY", "primary"),
+        ),
+    ] {
+        let context = fake_auth_context(&variables, &[]);
+        let resolved = auth
+            .resolve(ApiKeyAuthInput {
+                ctx: context.as_ref(),
+                credential: None,
+                signal: &signal,
+            })
+            .await
+            .expect("resolve")
+            .expect("configured");
+        assert_eq!(resolved.source.as_deref(), Some(expected.0));
+        assert_eq!(resolved.auth.api_key.as_deref(), Some(expected.1));
+    }
+}
+
+#[cfg(windows)]
+const VERTEX_TEST_ADC: &str =
+    r"C:\User\AppData\Roaming\gcloud\application_default_credentials.json";
+#[cfg(not(windows))]
+const VERTEX_TEST_ADC: &str = "~/.config/gcloud/application_default_credentials.json";
+
+fn fake_vertex_adc_context(env: &[(&str, &str)]) -> Arc<FakeAuthContext> {
+    let mut env = env.to_vec();
+    env.push(("APPDATA", r"C:\User\AppData\Roaming"));
+    fake_auth_context(&env, &[VERTEX_TEST_ADC])
+}
+
+#[tokio::test]
 async fn runs_provider_owned_vertex_api_key_and_adc_login_flows() {
     let auth = google_vertex_provider()
         .auth()
@@ -989,8 +1014,7 @@ async fn runs_provider_owned_vertex_api_key_and_adc_login_flows() {
         }
     }
 
-    let adc_path = "~/.config/gcloud/application_default_credentials.json";
-    let ctx = fake_auth_context(&[], &[adc_path]);
+    let ctx = fake_vertex_adc_context(&[]);
     let signal = stub_signal();
     let stored = ApiKeyCredential {
         env: Some(
@@ -1021,15 +1045,11 @@ async fn runs_provider_owned_vertex_api_key_and_adc_login_flows() {
 
 #[tokio::test]
 async fn resolves_vertex_via_adc_file_plus_project_and_location() {
-    let adc = "~/.config/gcloud/application_default_credentials.json";
     let configured = create_models(CreateModelsOptions {
-        auth_context: Some(fake_auth_context(
-            &[
-                ("GOOGLE_CLOUD_PROJECT", "proj"),
-                ("GOOGLE_CLOUD_LOCATION", "us-central1"),
-            ],
-            &[adc],
-        )),
+        auth_context: Some(fake_vertex_adc_context(&[
+            ("GOOGLE_CLOUD_PROJECT", "proj"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+        ])),
         ..Default::default()
     });
     configured.set_provider(google_vertex_provider());
@@ -1054,10 +1074,7 @@ async fn resolves_vertex_via_adc_file_plus_project_and_location() {
 
     // ADC without project/location is not configured
     let partial = create_models(CreateModelsOptions {
-        auth_context: Some(fake_auth_context(
-            &[("GOOGLE_CLOUD_PROJECT", "proj")],
-            &[adc],
-        )),
+        auth_context: Some(fake_vertex_adc_context(&[("GOOGLE_CLOUD_PROJECT", "proj")])),
         ..Default::default()
     });
     partial.set_provider(google_vertex_provider());

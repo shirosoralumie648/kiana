@@ -80,6 +80,8 @@ const INJECTED_NAMES: &[&str] = &[
     "KIANA_SESSION_ID",
 ];
 
+const NON_ENV_MARKERS: &[&str] = &["KIANA_SYSTEM_PROMPT_DYNAMIC_BOUNDARY"];
+
 #[test]
 fn every_kiana_env_literal_is_registered() {
     let specs = env_registry();
@@ -102,6 +104,7 @@ fn every_kiana_env_literal_is_registered() {
         .into_iter()
         .filter(|name| {
             !INJECTED_NAMES.contains(&name.as_str())
+                && !NON_ENV_MARKERS.contains(&name.as_str())
                 && !name.starts_with("KIANA_TEST_")
                 && !name.starts_with("KIANA_E2E_")
                 && env_internal_family(name).is_none()

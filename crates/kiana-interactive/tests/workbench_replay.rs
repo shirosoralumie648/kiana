@@ -53,7 +53,8 @@ fn workbench(fixture: &[u8], store: WorkbenchStore) -> Workbench {
 async fn replay_all_recorded_streams() {
     use ConnectionState::{AwaitingSnapshot, Current, ResyncRequired};
     use ErrorCode::{InvalidParams, LineTooLong, ResyncRequired as Resync};
-    let scenarios: &[(&str, &[u8], ConnectionState, u64, &[ErrorCode])] = &[
+    type Scenario<'a> = (&'a str, &'a [u8], ConnectionState, u64, &'a [ErrorCode]);
+    let scenarios: &[Scenario<'_>] = &[
         ("normal", fixture!("normal"), Current, 5, &[]),
         ("out_of_order", fixture!("out_of_order"), Current, 5, &[]),
         ("unknown", fixture!("unknown"), Current, 2, &[]),

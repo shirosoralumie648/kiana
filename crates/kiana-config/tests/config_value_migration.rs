@@ -51,13 +51,15 @@ async fn leaves_uppercase_auth_json_api_key_values_unchanged() {
     let auth_path = temp_dir.path().join("auth.json");
     let original = format!(
         "{}\n",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "anthropic": {"type": "api_key", "key": "ANTHROPIC_API_KEY"},
-            "openai": {"type": "api_key", "key": "$OPENAI_API_KEY"},
-            "opencode": {"type": "api_key", "key": "public"},
-            "github": {"type": "oauth", "access": "ACCESS_TOKEN", "refresh": "REFRESH_TOKEN", "expires": 1}
-        }))
-        .unwrap()
+        kiana_json::stringify_native_pretty(
+            &serde_json::json!({
+                "anthropic": {"type": "api_key", "key": "ANTHROPIC_API_KEY"},
+                "openai": {"type": "api_key", "key": "$OPENAI_API_KEY"},
+                "opencode": {"type": "api_key", "key": "public"},
+                "github": {"type": "oauth", "access": "ACCESS_TOKEN", "refresh": "REFRESH_TOKEN", "expires": 1}
+            }),
+            2
+        )
     );
     fs::write(&auth_path, &original).unwrap();
     // SAFETY: 串行持有 ENV_LOCK；变量名仅本测试使用。
@@ -183,29 +185,31 @@ fn leaves_uppercase_models_json_api_key_and_header_values_unchanged() {
     let models_path = temp_dir.path().join("models.json");
     let content = format!(
         "{}\n",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "providers": {
-                "custom-provider": {
-                    "baseUrl": "https://example.com/v1",
-                    "apiKey": "CUSTOM_API_KEY",
-                    "api": "openai-completions",
-                    "headers": {
-                        "x-api-key": "HEADER_API_KEY",
-                        "x-literal": "literal"
-                    },
-                    "models": [
-                        {
-                            "id": "model-a",
-                            "headers": {"x-model-key": "MODEL_API_KEY"}
+        kiana_json::stringify_native_pretty(
+            &serde_json::json!({
+                "providers": {
+                    "custom-provider": {
+                        "baseUrl": "https://example.com/v1",
+                        "apiKey": "CUSTOM_API_KEY",
+                        "api": "openai-completions",
+                        "headers": {
+                            "x-api-key": "HEADER_API_KEY",
+                            "x-literal": "literal"
+                        },
+                        "models": [
+                            {
+                                "id": "model-a",
+                                "headers": {"x-model-key": "MODEL_API_KEY"}
+                            }
+                        ],
+                        "modelOverrides": {
+                            "model-b": {"headers": {"x-override-key": "OVERRIDE_API_KEY"}}
                         }
-                    ],
-                    "modelOverrides": {
-                        "model-b": {"headers": {"x-override-key": "OVERRIDE_API_KEY"}}
                     }
                 }
-            }
-        }))
-        .unwrap()
+            }),
+            2
+        )
     );
     fs::write(&models_path, &content).unwrap();
     let env_keys = [

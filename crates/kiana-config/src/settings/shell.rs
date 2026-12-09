@@ -7,6 +7,7 @@ use kiana_json::is_js_integer;
 use serde_json::Value;
 
 use super::diagnostics::{DiagnosticKind, SettingsDiagnostic};
+use super::strict::FieldSchema;
 
 // 默认值与上限取自 ClaudeCode 的 utils/timeouts.ts 与 utils/shell/outputLimits.ts。
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -19,6 +20,26 @@ const MIN_OUTPUT_CHARS: u64 = 1_000;
 const SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
 const MIN_SNAPSHOT_TIMEOUT_MS: u64 = 100;
 const MAX_SNAPSHOT_TIMEOUT_MS: u64 = 60_000;
+
+pub(super) fn shell_schema() -> FieldSchema {
+    FieldSchema::object_open([
+        ("path", FieldSchema::string()),
+        ("commandPrefix", FieldSchema::string()),
+        ("login", FieldSchema::boolean()),
+        ("persistCwd", FieldSchema::boolean()),
+        ("defaultTimeoutMs", FieldSchema::number()),
+        ("maxTimeoutMs", FieldSchema::number()),
+        ("maxOutputChars", FieldSchema::number()),
+        (
+            "snapshot",
+            FieldSchema::object_open([
+                ("enabled", FieldSchema::boolean()),
+                ("dir", FieldSchema::string()),
+                ("timeoutMs", FieldSchema::number()),
+            ]),
+        ),
+    ])
+}
 
 /// 生效的 `shell.*` 设置；非法字段已逐个回落为默认值。
 #[derive(Debug, Clone, PartialEq, Eq)]

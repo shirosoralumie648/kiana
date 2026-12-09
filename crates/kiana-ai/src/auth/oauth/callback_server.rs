@@ -43,9 +43,9 @@
 //!
 //! TS: `src/auth/oauth/callback-server.ts`
 
-use std::ffi::CString;
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -394,6 +394,12 @@ async fn route<T: Send + 'static>(
     if let Some(error) = query_param(&url, "error")
         && !error.is_empty()
     {
+        if shared.claimed.swap(true, Ordering::SeqCst) || shared.settled.load(Ordering::SeqCst) {
+            return Reply::page(
+                409,
+                oauth_error_html("This sign-in has already been handled.", None),
+            );
+        }
         let description = query_param(&url, "error_description").unwrap_or_else(|| error.clone());
         return Reply {
             status: 400,
@@ -448,14 +454,17 @@ async fn handle_connection<T: Send + 'static>(
     options: Arc<ServerOptions<T>>,
     shared: Arc<CallbackShared<T>>,
 ) {
-    let Some(raw) = read_request(&mut stream).await else {
+    let timeout = Duration::from_secs(10);
+    let Ok(Some(raw)) = tokio::time::timeout(timeout, read_request(&mut stream)).await else {
         return;
     };
     let reply = route(&raw, &options, &shared).await;
     let bytes = http_response(reply.status, &reply.body);
-    let _ = stream.write_all(&bytes).await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(timeout, async {
+        stream.write_all(&bytes).await?;
+        stream.shutdown().await
+    })
+    .await;
     if let Some(finish) = reply.finish {
         shared.finish(finish);
     }
@@ -473,58 +482,65 @@ fn set_timeout_duration(ms: u64) -> Duration {
     }
 }
 
-/// `errno` → Node 的 `{ code, reason }`（libuv `uv_err_name` / `uv_strerror` 的常用条目）。
-///
-/// 只覆盖常见的 socket/地址错误；未列出的统一映射为 `("EUNKNOWN", "unknown error")`。
-/// 文本与 code 都参与测试断言（`EADDRINUSE`、`EADDRNOTAVAIL`）。
-fn errno_details(errno: i32) -> (&'static str, &'static str) {
-    match errno {
-        libc::EACCES => ("EACCES", "permission denied"),
-        libc::EADDRINUSE => ("EADDRINUSE", "address already in use"),
-        libc::EADDRNOTAVAIL => ("EADDRNOTAVAIL", "address not available"),
+/// Translate standard socket error kinds to the Node diagnostic used by OAuth callers.
+fn socket_error_details(error: &io::Error) -> Option<(&'static str, &'static str)> {
+    if let Some(details) = platform_socket_error(error) {
+        return Some(details);
+    }
+    Some(match error.kind() {
+        ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
+        ErrorKind::AddrInUse => ("EADDRINUSE", "address already in use"),
+        ErrorKind::AddrNotAvailable => ("EADDRNOTAVAIL", "address not available"),
+        ErrorKind::WouldBlock => ("EAGAIN", "resource temporarily unavailable"),
+        ErrorKind::ConnectionAborted => ("ECONNABORTED", "software caused connection abort"),
+        ErrorKind::ConnectionRefused => ("ECONNREFUSED", "connection refused"),
+        ErrorKind::Interrupted => ("EINTR", "interrupted system call"),
+        ErrorKind::InvalidInput => ("EINVAL", "invalid argument"),
+        ErrorKind::NetworkDown => ("ENETDOWN", "network is down"),
+        ErrorKind::NetworkUnreachable => ("ENETUNREACH", "network is unreachable"),
+        ErrorKind::OutOfMemory => ("ENOMEM", "out of memory"),
+        ErrorKind::NotConnected => ("ENOTCONN", "socket is not connected"),
+        ErrorKind::Unsupported => ("EOPNOTSUPP", "operation not supported on socket"),
+        ErrorKind::BrokenPipe => ("EPIPE", "broken pipe"),
+        ErrorKind::TimedOut => ("ETIMEDOUT", "connection timed out"),
+        _ => return None,
+    })
+}
+
+#[cfg(unix)]
+fn platform_socket_error(error: &io::Error) -> Option<(&'static str, &'static str)> {
+    Some(match error.raw_os_error()? {
         libc::EAFNOSUPPORT => ("EAFNOSUPPORT", "address family not supported"),
-        libc::EAGAIN => ("EAGAIN", "resource temporarily unavailable"),
         libc::EBADF => ("EBADF", "bad file descriptor"),
-        libc::ECONNABORTED => ("ECONNABORTED", "software caused connection abort"),
-        libc::ECONNREFUSED => ("ECONNREFUSED", "connection refused"),
         libc::EFAULT => ("EFAULT", "bad address"),
-        libc::EINTR => ("EINTR", "interrupted system call"),
-        libc::EINVAL => ("EINVAL", "invalid argument"),
         libc::EIO => ("EIO", "i/o error"),
         libc::EISCONN => ("EISCONN", "socket is already connected"),
         libc::EMFILE => ("EMFILE", "too many open files"),
         libc::EMSGSIZE => ("EMSGSIZE", "message too long"),
-        libc::ENETDOWN => ("ENETDOWN", "network is down"),
-        libc::ENETUNREACH => ("ENETUNREACH", "network is unreachable"),
         libc::ENFILE => ("ENFILE", "file table overflow"),
         libc::ENOBUFS => ("ENOBUFS", "no buffer space available"),
-        libc::ENOMEM => ("ENOMEM", "out of memory"),
-        libc::ENOTCONN => ("ENOTCONN", "socket is not connected"),
         libc::ENOTSOCK => ("ENOTSOCK", "socket operation on non-socket"),
-        libc::EOPNOTSUPP => ("EOPNOTSUPP", "operation not supported on socket"),
         libc::EPERM => ("EPERM", "operation not permitted"),
-        libc::EPIPE => ("EPIPE", "broken pipe"),
         libc::EPROTONOSUPPORT => ("EPROTONOSUPPORT", "protocol not supported"),
         libc::EPROTOTYPE => ("EPROTOTYPE", "protocol wrong type for socket"),
-        libc::ETIMEDOUT => ("ETIMEDOUT", "connection timed out"),
-        _ => ("EUNKNOWN", "unknown error"),
-    }
+        _ => return None,
+    })
 }
 
-/// Node 形状的 socket 错误：`<syscall> <CODE>: <reason>`，并带上 `error.code`。
-///
-/// 没有 OS errno 时退化为 `<syscall> <io::Error 文本>`，且不设置 `error_code`（调用方只
-/// 关心失败本身，测试关心有 errno 时的文案与 code）。
-fn node_socket_error(syscall: &str, error: &std::io::Error) -> AuthError {
-    match error.raw_os_error() {
-        Some(errno) => {
-            let (code, reason) = errno_details(errno);
-            let mut error = AuthError::new(format!("{syscall} {code}: {reason}"));
-            error.error_code = Some(code.to_string());
-            error
-        }
-        None => AuthError::new(format!("{syscall} {error}")),
+#[cfg(not(unix))]
+fn platform_socket_error(_: &io::Error) -> Option<(&'static str, &'static str)> {
+    None
+}
+
+/// Node socket error with a stable code when the operating system reported one.
+fn node_socket_error(syscall: &str, error: &io::Error) -> AuthError {
+    if error.raw_os_error().is_none() {
+        return AuthError::new(format!("{syscall} {error}"));
     }
+    let (code, reason) = socket_error_details(error).unwrap_or(("EUNKNOWN", "unknown error"));
+    let mut error = AuthError::new(format!("{syscall} {code}: {reason}"));
+    error.error_code = Some(code.to_string());
+    error
 }
 
 /// `listen` 失败：`listen <CODE>: <reason> <addr>[:<port>]`（Node `UVExceptionWithHostPort`
@@ -540,104 +556,32 @@ fn listen_error(error: &std::io::Error, address: &SocketAddr) -> AuthError {
     error
 }
 
-/// `sockaddr*` → [`SocketAddr`]。
-///
-/// 只处理 `AF_INET`/`AF_INET6`；其他地址族或空指针返回 `None`（上游翻译成
-/// “did not bind to TCP”）。端口需要从网络字节序转换，IPv4 地址按大端整数解释。
-fn sockaddr_to_socket_addr(address: *const libc::sockaddr) -> Option<SocketAddr> {
-    if address.is_null() {
-        return None;
-    }
-    // SAFETY: 调用方保证 `address` 指向 `getaddrinfo` 返回链表中的有效 `sockaddr`，
-    // 且 `sa_family` 决定后续 cast 的目标类型。
-    unsafe {
-        match (*address).sa_family as i32 {
-            libc::AF_INET => {
-                let address = &*address.cast::<libc::sockaddr_in>();
-                Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
-                    u16::from_be(address.sin_port),
-                )))
-            }
-            libc::AF_INET6 => {
-                let address = &*address.cast::<libc::sockaddr_in6>();
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(address.sin6_addr.s6_addr),
-                    u16::from_be(address.sin6_port),
-                    address.sin6_flowinfo,
-                    address.sin6_scope_id,
-                )))
-            }
-            _ => None,
-        }
+/// Standard socket resolution exposes DNS failures as I/O errors without a portable EAI code.
+pub(super) fn dns_error_code(error: &io::Error) -> &'static str {
+    if error.kind() == ErrorKind::WouldBlock
+        || error
+            .to_string()
+            .contains("Temporary failure in name resolution")
+    {
+        "EAI_AGAIN"
+    } else {
+        "ENOTFOUND"
     }
 }
 
-/// `getaddrinfo` 失败 → Node 形状的错误：`getaddrinfo <CODE> <host>`（系统错误带 reason）。
-///
-/// `EAI_SYSTEM` 表示错误码在 `errno` 里（用 `last_os_error()` 取）；`EAI_NONAME` 映射成
-/// Node/libuv 的 `ENOTFOUND`，其余未知状态统一 `EAI_FAIL`。
-fn gai_error(host: &str, status: i32) -> AuthError {
-    if status == libc::EAI_SYSTEM {
-        let mut error = node_socket_error("getaddrinfo", &std::io::Error::last_os_error());
-        error.message.push_str(&format!(" {host}"));
-        return error;
-    }
-    let code = match status {
-        libc::EAI_AGAIN => "EAI_AGAIN",
-        libc::EAI_BADFLAGS => "EAI_BADFLAGS",
-        libc::EAI_FAIL => "EAI_FAIL",
-        libc::EAI_FAMILY => "EAI_FAMILY",
-        libc::EAI_MEMORY => "EAI_MEMORY",
-        libc::EAI_NODATA => "EAI_NODATA",
-        // libuv 把 `UV_EAI_NONAME` 映射为 Node 的 `ENOTFOUND`。
-        libc::EAI_NONAME => "ENOTFOUND",
-        libc::EAI_SERVICE => "EAI_SERVICE",
-        libc::EAI_SOCKTYPE => "EAI_SOCKTYPE",
-        _ => "EAI_FAIL",
-    };
-    let mut error = AuthError::new(format!("getaddrinfo {code} {host}"));
-    error.error_code = Some(code.to_string());
-    error
-}
-
-/// `dns.lookup(host)` 的**首个**地址。
-///
-/// Node 的 `server.listen(port, host)` 只解析一次并 bind 第一个地址；tokio 的
-/// `TcpListener::bind((host, port))` 会遍历全部解析结果，端口占用时静默换地址，
-/// 既不符合 TS 的 `EADDRINUSE` 回退判断，也破坏「绝不换端口」的不变量。这里用与
-/// libuv 相同的 hints（`AF_UNSPEC` + `SOCK_STREAM`）调用 `getaddrinfo`，只取首个结果。
-///
-/// 调用本身是阻塞的，`start_oauth_callback_server` 用 `spawn_blocking` 包起来；返回链表
-/// 在读完首个 `ai_addr` 后立即 `freeaddrinfo`。
-fn resolve_first_address(host: &str, port: u16) -> Result<SocketAddr, AuthError> {
-    let Ok(host_c) = CString::new(host) else {
-        let mut error = AuthError::new(format!("getaddrinfo ENOTFOUND {host}"));
-        error.error_code = Some("ENOTFOUND".into());
-        return Err(error);
-    };
-    let service = CString::new(port.to_string()).expect("port digits contain no NUL");
-    // SAFETY: `libc::addrinfo` 是 POD；全零表示各字段取默认值，随后显式写入 family/socktype。
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_family = libc::AF_UNSPEC;
-    hints.ai_socktype = libc::SOCK_STREAM;
-    let mut result: *mut libc::addrinfo = std::ptr::null_mut();
-    // SAFETY: `host_c`/`service` 是有效的 NUL 结尾字符串，`hints` 已清零并填好字段；
-    // 成功时 `result` 由 getaddrinfo 分配，下面用 freeaddrinfo 释放。
-    let status =
-        unsafe { libc::getaddrinfo(host_c.as_ptr(), service.as_ptr(), &hints, &mut result) };
-    if status != 0 {
-        return Err(gai_error(host, status));
-    }
-    // SAFETY: `result` 由成功的 `getaddrinfo` 返回，`ai_addr`/`ai_addrlen` 有效。
-    let address = unsafe {
-        result
-            .as_ref()
-            .and_then(|first| sockaddr_to_socket_addr(first.ai_addr))
-    };
-    // SAFETY: `result` 来自成功的 `getaddrinfo`（可能为 null，freeaddrinfo(null) 无害）。
-    unsafe { libc::freeaddrinfo(result) };
-    address.ok_or_else(|| AuthError::new("OAuth callback server did not bind to TCP"))
+/// The callback binds the first address only, so a busy port is reported to the caller.
+async fn resolve_first_address(host: &str, port: u16) -> Result<SocketAddr, AuthError> {
+    let mut addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| {
+            let code = dns_error_code(&error);
+            let mut error = AuthError::new(format!("getaddrinfo {code} {host}"));
+            error.error_code = Some(code.into());
+            error
+        })?;
+    addresses
+        .next()
+        .ok_or_else(|| AuthError::new("OAuth callback server did not bind to TCP"))
 }
 
 /// Start the loopback callback server。
@@ -666,15 +610,21 @@ pub async fn start_oauth_callback_server<T: Send + 'static>(
 
     // TS 的 `server.listen(port, host)` 只解析一次并 bind 第一个地址（见
     // `resolve_first_address`）；绑定失败时绝不换端口，调用方据此回退。
-    // spawn_blocking：getaddrinfo 是阻塞调用，不能占住异步运行时的工作线程。
-    let host = options.host.clone();
-    let port = options.port;
-    let requested = tokio::task::spawn_blocking(move || resolve_first_address(&host, port))
-        .await
-        .map_err(|error| AuthError::new(error.to_string()))??;
-    let listener = match TcpListener::bind(requested).await {
-        Ok(listener) => listener,
-        Err(error) => return Err(listen_error(&error, &requested)),
+    let startup_cancel = options
+        .signal
+        .as_ref()
+        .map(|signal| signal.token())
+        .unwrap_or_default();
+    let startup = async {
+        let requested = resolve_first_address(&options.host, options.port).await?;
+        TcpListener::bind(requested)
+            .await
+            .map_err(|error| listen_error(&error, &requested))
+    };
+    let listener = tokio::select! {
+        biased;
+        _ = startup_cancel.cancelled() => return Err(AuthError::new("Login cancelled")),
+        result = startup => result?,
     };
     let address = match listener.local_addr() {
         Ok(address) => address,
@@ -701,11 +651,18 @@ pub async fn start_oauth_callback_server<T: Send + 'static>(
                 _ = accept_shutdown.cancelled() => return,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _peer)) => {
-                        tokio::spawn(handle_connection(
+                        let handler = handle_connection(
                             stream,
                             Arc::clone(&accept_options),
                             Arc::clone(&accept_shared),
-                        ));
+                        );
+                        let closed = accept_shutdown.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = closed.cancelled() => {}
+                                _ = handler => {}
+                            }
+                        });
                     }
                     // 绑定成功后的 server 级错误在 Node 里是 `server.on("error")` →
                     // `finish({ error })`：等待方必须被拒绝，而不是无限重试。
@@ -720,18 +677,27 @@ pub async fn start_oauth_callback_server<T: Send + 'static>(
     });
 
     // 运行中 abort → 让 wait() 以 "Login cancelled" 失败；finish 会移除这个监听。
-    // 注意 AbortScope 不向“已中止”的 scope 补发事件：入口预检查在 bind 之前，若恰好在
-    // bind 期间 abort，注册时 scope 已中止、监听器永远不会被调用，wait() 不会因此 settle
-    // （极窄窗口）。
+    // Register before rechecking the token to cover cancellation during startup.
     if let Some(signal) = &options.signal {
         let abort_shared = Arc::clone(&shared);
         let listener = signal.add_abort_listener(Arc::new(move || {
             abort_shared.finish(Err(AuthError::new("Login cancelled")));
         }));
-        *shared
-            .abort_listener
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(listener);
+        {
+            let mut slot = shared
+                .abort_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.settled.load(Ordering::SeqCst) {
+                drop(slot);
+                listener.remove();
+            } else {
+                *slot = Some(listener);
+            }
+        }
+        if signal.is_aborted() {
+            shared.finish(Err(AuthError::new("Login cancelled")));
+        }
     }
 
     // 超时任务与 finish 竞速：提前 settle 会 cancel `timer_cancel`，任务随之退出；
@@ -903,4 +869,20 @@ async fn wait_for_callback_or_manual_input_inner<T: Clone + Send + 'static>(
         Some(result) => result.map(CallbackOrManualInput::Manual),
         None => manual.await.map(CallbackOrManualInput::Manual),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn provider_error_claims_callback_before_response_is_written() {
+    let shared = CallbackShared::<()>::new();
+    let options = ServerOptions {
+        provider_name: "test".into(),
+        path: "/callback".into(),
+        state: None,
+        complete: Arc::new(|_| Box::pin(async { panic!("callback already claimed") })),
+    };
+    let failure = route("GET /callback?error=denied HTTP/1.1", &options, &shared).await;
+    assert_eq!(failure.status, 400);
+    let duplicate = route("GET /callback?code=late HTTP/1.1", &options, &shared).await;
+    assert_eq!(duplicate.status, 409);
 }

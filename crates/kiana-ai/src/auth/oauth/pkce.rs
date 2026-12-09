@@ -41,7 +41,7 @@
 //!   Anthropic，它把 `verifier` 同时用作 `state` 放进授权 URL（spec/ai-auth.md §2.10）。
 //! - 本模块不检查 verifier 的字符集（值由本模块自己生成），也不提供 RFC 7636 的 `plain`
 //!   方法——服务端与客户端都固定使用 S256。
-//! - [`base64url_encode`] 还是本 crate 外唯一被使用的函数：`kiana-builtin-extensions` 的
+//! - [`base64url_encode`] 还是本 crate 外唯一被使用的函数：`kiana-extensions::builtins` 的
 //!   MCP OAuth 用它对 SHA-256 摘要的前 9 字节编码，得到 12 字符的回调标识。
 
 use sha2::{Digest, Sha256};
@@ -75,7 +75,7 @@ pub struct Pkce {
 /// `btoa(...).replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"")` 逐步对齐；
 /// 直接使用 base64url 字母表在结果上等价。
 ///
-/// 除 PKCE 外，`kiana-builtin-extensions` 的 MCP OAuth 也用它把 SHA-256 摘要的前 9 字节
+/// 除 PKCE 外，`kiana-extensions::builtins` 的 MCP OAuth 也用它把 SHA-256 摘要的前 9 字节
 /// 编码成 12 字符的回调标识，因此本函数是本模块唯一被 crate 外使用的项。
 ///
 /// TS: `src/auth/oauth/pkce.ts#base64urlEncode`

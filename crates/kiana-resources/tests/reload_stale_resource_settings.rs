@@ -42,8 +42,7 @@ async fn applies_updated_top_level_prompt_settings_on_reload_after_startup() {
         "settings.json",
         &format!(
             "{}\n",
-            serde_json::to_string(&serde_json::json!({ "prompts": ["-prompts/test.md"] }))
-                .expect("serialize settings")
+            kiana_json::stringify(&serde_json::json!({ "prompts": ["-prompts/test.md"] }))
         ),
     );
 

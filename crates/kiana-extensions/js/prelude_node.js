@@ -1099,7 +1099,7 @@
     return processObject;
   }
 
-  var envObject = {};
+  var envObject = Object.create(null);
   try {
     var parsedEnv = JSON.parse(host.env());
     for (var envKey in parsedEnv) {
@@ -1205,6 +1205,11 @@
         pidError.code = "ERR_INVALID_ARG_TYPE";
         throw pidError;
       }
+      if (!Number.isInteger(pid) || pid < 2 || pid > 2147483647) {
+        var rangeError = new RangeError("pid must be an integer between 2 and 2147483647");
+        rangeError.code = "ERR_OUT_OF_RANGE";
+        throw rangeError;
+      }
       if (signal !== undefined && signal !== null) {
         var text = String(signal);
         if (!/^\d+$/.test(text) && !VALID_SIGNAL_NAMES[text]) {
@@ -1278,7 +1283,6 @@
     enumerable: false,
     configurable: true,
   });
-  globalThis.__kiana.ExitSignal = ExitSignal;
   Object.defineProperty(globalThis, "global", {
     value: globalThis,
     writable: true,

@@ -16,7 +16,7 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
 use kiana_ext_api::tool_types::ToolDefinitionExecute;
 use kiana_ext_api::types::ExtensionToolContextApi;
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_policy::{PermissionRule, RuleDecision};
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::subagent::{SubagentRuntimeOptions, ToolPattern, ToolSelection, WorkOptions};
 use serde_json::json;
@@ -134,7 +134,7 @@ async fn a_subagent_cannot_use_ctx_execute_tool_to_escape_its_toolset() {
             )
             .await
             .expect("subagent run");
-        let text = serde_json::to_string(&outcome.outcome.messages).expect("messages");
+        let text = common::json_text(&outcome.outcome.messages).expect("messages");
         assert!(
             text.contains("do not allow") || text.contains("Permission denied"),
             "nested echo must be denied by the subagent scope: {text}"
@@ -192,7 +192,7 @@ async fn an_allowed_nested_tool_still_executes() {
             )
             .await
             .expect("subagent run");
-        let text = serde_json::to_string(&outcome.outcome.messages).expect("messages");
+        let text = common::json_text(&outcome.outcome.messages).expect("messages");
         assert!(
             text.contains("nested: echo-executed"),
             "allowed nested tool must run through the subagent scope: {text}"

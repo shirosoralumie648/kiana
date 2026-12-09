@@ -1,5 +1,6 @@
 //! 提问 API 的默认失败语义与 wire 字段。
 
+#[cfg(feature = "tui")]
 use std::any::Any;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
@@ -8,12 +9,17 @@ use std::time::{Duration, Instant};
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::ui::{
-    AskUserPromptAnswer, AskUserRequest, AutocompleteProviderFactory, CustomFactory, CustomOptions,
-    EditorFactory, ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions,
-    FooterFactory, HeaderFactory, NotifyKind, TerminalInputHandler, ThemeInfo, ThemeOrName,
-    ThemeResult, WidgetContent, WorkingIndicatorOptions,
+    AskUserPromptAnswer, AskUserRequest, ExtensionUIDialogOptions, ExtensionUiContext,
+    ExtensionWidgetOptions, NotifyKind, TerminalInputHandler, WidgetContent,
+    WorkingIndicatorOptions,
 };
-use kiana_theme::theme::Theme;
+#[cfg(feature = "tui")]
+use kiana_ext_api::ui::{
+    AutocompleteProviderFactory, CustomFactory, CustomOptions, EditorFactory, FooterFactory,
+    HeaderFactory, ThemeInfo, ThemeOrName, ThemeResult,
+};
+#[cfg(feature = "tui")]
+use kiana_tui::theme::theme::Theme;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -40,14 +46,20 @@ impl ExtensionUiContext for HeadlessUi {
         fn set_working_indicator(&self, _options: Option<WorkingIndicatorOptions>);
         fn set_hidden_thinking_label(&self, _label: Option<&str>);
         fn set_widget(&self, _key: &str, _content: Option<WidgetContent>, _options: Option<ExtensionWidgetOptions>);
-        fn set_footer(&self, _factory: Option<FooterFactory>);
-        fn set_header(&self, _factory: Option<HeaderFactory>);
         fn set_title(&self, _title: &str);
-        fn custom(&self, _factory: CustomFactory, _opts: Option<CustomOptions>) -> LocalBoxFuture<'_, Box<dyn Any + Send>>;
         fn paste_to_editor(&self, _text: &str);
         fn set_editor_text(&self, _text: &str);
         fn get_editor_text(&self) -> String;
         fn editor(&self, _title: &str, _prefill: Option<&str>) -> LocalBoxFuture<'_, Option<String>>;
+        fn get_tools_expanded(&self) -> bool;
+        fn set_tools_expanded(&self, _expanded: bool);
+    }
+
+    #[cfg(feature = "tui")]
+    unused_methods! {
+        fn set_footer(&self, _factory: Option<FooterFactory>);
+        fn set_header(&self, _factory: Option<HeaderFactory>);
+        fn custom(&self, _factory: CustomFactory, _opts: Option<CustomOptions>) -> LocalBoxFuture<'_, Box<dyn Any + Send>>;
         fn add_autocomplete_provider(&self, _factory: AutocompleteProviderFactory);
         fn set_editor_component(&self, _factory: Option<EditorFactory>);
         fn get_editor_component(&self) -> Option<EditorFactory>;
@@ -55,8 +67,6 @@ impl ExtensionUiContext for HeadlessUi {
         fn get_all_themes(&self) -> Vec<ThemeInfo>;
         fn get_theme(&self, _name: &str) -> Option<Theme>;
         fn set_theme(&self, _theme: ThemeOrName) -> ThemeResult;
-        fn get_tools_expanded(&self) -> bool;
-        fn set_tools_expanded(&self, _expanded: bool);
     }
 }
 

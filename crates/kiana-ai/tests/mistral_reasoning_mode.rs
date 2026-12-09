@@ -148,7 +148,7 @@ async fn assert_effort_model(model_id: &str, map: ThinkingLevelMap) {
         reasoning_options(Some(ThinkingLevel::Low)),
     )
     .await;
-    assert_eq!(payload["reasoningEffort"], serde_json::json!("high"));
+    assert_eq!(payload["reasoningEffort"], serde_json::json!("none"));
 
     let payload = capture_payload(
         &make_model(model_id, true, Some(map)),
@@ -164,6 +164,17 @@ async fn uses_reasoning_effort_for_models_with_a_map() {
     assert_effort_model("mistral-small-2603", none_high_levels()).await;
     assert_effort_model("mistral-medium-latest", none_high_levels()).await;
     assert_effort_model("zai-glm-5-2", glm_5_2_levels()).await;
+}
+
+#[tokio::test]
+async fn partial_effort_map_keeps_the_selected_level() {
+    let map = ThinkingLevelMap::from([(ModelThinkingLevel::Max, Some("max".into()))]);
+    let payload = capture_payload(
+        &make_model("custom-gateway", true, Some(map)),
+        reasoning_options(Some(ThinkingLevel::Low)),
+    )
+    .await;
+    assert_eq!(payload["reasoningEffort"], serde_json::json!("low"));
 }
 
 #[tokio::test]
@@ -198,7 +209,7 @@ async fn sends_reasoning_effort_levels_for_glm_5_3() {
         reasoning_options(Some(ThinkingLevel::Medium)),
     )
     .await;
-    assert_eq!(payload["reasoningEffort"], serde_json::json!("high"));
+    assert_eq!(payload["reasoningEffort"], serde_json::json!("low"));
 }
 
 #[tokio::test]

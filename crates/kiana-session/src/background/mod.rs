@@ -13,13 +13,13 @@
 //!    计数 attempt，有 resumer 就恢复，否则 terminalize；已终态但通知未发出的记录
 //!    会用同一 `(task_id, terminal_seq)` 重发。
 //!
-//! # 与 kiana-durable 的关系
+//! # 并发与持久化
 //!
 //! W-03 起 `start` / `start_local` 共享**进程级**并发上限：拿到许可的任务写
 //! `Running`，其余先写 `Queued` 并在 tokio `Semaphore` 的 FIFO 队列里等待；许可
 //! 释放后由等待任务自己把记录改成 `Running`。持久化与通知分别通过
-//! [`BackgroundTaskJournal`] / [`BackgroundTaskNotifier`] 注入，生产实现应落在
-//! `kiana-durable` 的 inbox/scheduler 上。内存实现只用于测试与嵌入参考。
+//! [`BackgroundTaskJournal`] / [`BackgroundTaskNotifier`] 注入，生产实现通过
+//! `kiana_core::storage` 持久化。内存实现用于测试与嵌入。
 //!
 //! # 参考设计
 //!
@@ -36,6 +36,7 @@ pub mod limits;
 pub mod output;
 pub mod retention;
 pub mod tool;
+pub(crate) mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -47,6 +48,8 @@ use std::sync::OnceLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+use crate::process_identity::{current_process_start_token, process_is_alive};
 
 pub use durable::DurableTaskJournal;
 pub use journal::{
@@ -112,9 +115,9 @@ pub struct BackgroundTaskOptions {
     pub max_output_bytes: u64,
     /// sweep 恢复尝试上限；超过后 terminalize。
     pub max_resume_attempts: u32,
-    /// 持久化 journal（kiana-durable 适配）。
+    /// 持久化 journal。
     pub journal: Arc<dyn BackgroundTaskJournal>,
-    /// terminal 通知出口（kiana-durable inbox 适配）。
+    /// terminal 通知出口。
     pub notifier: Arc<dyn BackgroundTaskNotifier>,
     /// 可选的恢复器；没有时运行中记录在 sweep 时直接 terminalize。
     pub resumer: Option<Arc<dyn BackgroundTaskResumer>>,
@@ -337,28 +340,6 @@ pub struct SweepReport {
     pub skipped_work_backed: Vec<String>,
 }
 
-/// 进程是否仍存活（`kill(pid, 0)` 只做存在性与权限检查，不发送信号）。
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    // `libc::pid_t` 是 i32；直接 `as` 会让越界 pid 回绕成负数，而 `kill(-n, 0)`
-    // 检查的是进程组 n。无法表示的 pid 不能安全探测，按“不存活”处理。
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: 传 0 信号不会实际投递；全部参数都是标量。
-    let result = unsafe { libc::kill(pid, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// 非 unix 平台无法廉价验证存活：按“不确定”处理，维持原有 sweep 行为。
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    false
-}
-
 /// 本进程内在跑的后台任务 id。
 ///
 /// durable journal 可以被同一进程里的多个会话共享（`/new`、`/resume` 都会按同一个
@@ -373,12 +354,13 @@ fn live_tasks() -> &'static Mutex<HashSet<String>> {
 
 /// 记录对应的任务是否仍在本进程/其它进程里运行。
 ///
-/// 同进程的多个会话共享 pid，必须查全局活任务登记表；`kill(pid, 0)` 只用于其它
-/// 进程。
+/// 同进程的多个会话共享 pid，须同时检查全局活任务登记表。
 pub(crate) fn record_is_live(record: &BackgroundTaskRecord) -> bool {
     match record.pid {
-        Some(pid) if pid == std::process::id() => live_task_is_running(&record.task_id),
-        Some(pid) => process_is_alive(pid),
+        Some(pid) => {
+            (pid != std::process::id() || live_task_is_running(&record.task_id))
+                && process_is_alive(pid, record.process_start_token.as_deref())
+        }
         None => false,
     }
 }
@@ -707,6 +689,7 @@ impl BackgroundTaskManager {
         record.status = BackgroundTaskStatus::Running;
         record.updated_at_ms = now_millis();
         record.pid = Some(std::process::id());
+        record.process_start_token = current_process_start_token();
         self.inner.options.journal.save(record).await
     }
 
@@ -757,6 +740,7 @@ impl BackgroundTaskManager {
             created_at_ms: now,
             updated_at_ms: now,
             pid: Some(std::process::id()),
+            process_start_token: current_process_start_token(),
             work_backed: spec.work_backed,
             work_id: spec.work_id,
             run_id: spec.run_id,
@@ -968,7 +952,7 @@ impl BackgroundTaskManager {
 
     /// 按父会话列出全部任务记录（运行中与终态，按 `created_at_ms` 升序）。
     ///
-    /// 委托 journal 的 [`super::journal::BackgroundTaskJournal::list_for_session`]；
+    /// 委托 journal 的 [`journal::BackgroundTaskJournal::list_for_session`]；
     /// 不暴露内部 `tasks` 表，也不跨会话返回记录。
     pub async fn list(
         &self,

@@ -24,8 +24,9 @@ use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolExposure};
 use kiana_ext_api::{BoxFuture, ExtensionToolContextApi};
 
+use crate::prompts::{args::parse_command_args, substitute::substitute_placeholders};
 use crate::skills::activation::{SkillActivation, SkillActivationSet, now_utc};
-use crate::skills::definition::{SkillDefinition, list_skill_directory};
+use crate::skills::definition::{SkillArgument, SkillDefinition, list_skill_directory};
 use crate::skills::prompt::escape_xml;
 
 /// 工具名。
@@ -121,7 +122,7 @@ impl SkillTool {
         name: &str,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<SkillToolOutcome, String> {
-        self.invoke_inner(name, arguments, InvocationSource::Model)
+        self.invoke_inner(name, InvocationSource::Model(arguments))
     }
 
     /// 用户路径（`/skill:<name>`）：校验 `user-invocable` 与 `arguments` 后登记激活。
@@ -136,46 +137,55 @@ impl SkillTool {
         name: &str,
         raw_arguments: &str,
     ) -> Result<SkillActivation, String> {
-        let outcome = self.invoke_inner(
-            name,
-            Some(&parse_user_arguments(
-                name,
-                raw_arguments,
-                &self.definitions(),
-            )?),
-            InvocationSource::User,
-        )?;
-        Ok(outcome.activation)
+        Ok(self.invoke_user(name, raw_arguments)?.activation)
+    }
+
+    /// 激活用户调用的技能并返回已展开的正文及激活信息。
+    pub fn invoke_user(&self, name: &str, raw_arguments: &str) -> Result<SkillToolOutcome, String> {
+        self.invoke_inner(name, InvocationSource::User(raw_arguments))
     }
 
     fn invoke_inner(
         &self,
         name: &str,
-        arguments: Option<&Map<String, Value>>,
-        source: InvocationSource,
+        source: InvocationSource<'_>,
     ) -> Result<SkillToolOutcome, String> {
         let definitions = self.definitions();
         let definition = definitions
             .iter()
             .find(|definition| definition.name() == name)
             .ok_or_else(|| format!("Unknown skill: {name}"))?;
-        match source {
-            InvocationSource::Model => {
+        let spec = &definition.metadata.arguments;
+        let (values, all_args) = match source {
+            InvocationSource::Model(arguments) => {
                 if definition.metadata.disable_model_invocation {
                     return Err(format!(
                         "Skill {name} cannot be used with the {SKILL_TOOL_NAME} tool due to disable-model-invocation"
                     ));
                 }
+                let empty = Map::new();
+                let values = validate_and_render_arguments(spec, arguments.unwrap_or(&empty))?;
+                let all_args = values.join(" ");
+                (values, all_args)
             }
-            InvocationSource::User => {
+            InvocationSource::User(raw) => {
                 if !definition.metadata.user_invocable {
                     return Err(format!("Skill {name} is not user-invocable"));
                 }
+                let tokens = parse_command_args(raw);
+                if spec.is_empty() {
+                    (tokens, raw.to_string())
+                } else {
+                    let arguments = parse_user_arguments(spec, tokens)?;
+                    let values = validate_and_render_arguments(spec, &arguments)?;
+                    let all_args = values.join(" ");
+                    (values, all_args)
+                }
             }
-        }
-        let arguments = arguments.cloned().unwrap_or_default();
-        let rendered_args = validate_and_render_arguments(definition, &arguments)?;
-        let body = substitute_arguments(&definition.content, &rendered_args);
+        };
+        let body = substitute_placeholders(&definition.content, |candidate| {
+            match_skill_argument(candidate, spec, &values, &all_args)
+        });
         let files = list_skill_directory(Path::new(definition.base_dir()));
         let mut content = format!(
             "<skill name=\"{}\" location=\"{}\">",
@@ -213,38 +223,22 @@ impl SkillTool {
 }
 
 /// 调用来源：模型 `skill` 工具或用户 `/skill:<name>`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InvocationSource {
-    Model,
-    User,
+enum InvocationSource<'a> {
+    Model(Option<&'a Map<String, Value>>),
+    User(&'a str),
 }
 
 /// 把 `/skill:<name> ...` 的原始参数解析成声明的命名参数。
 ///
-/// 支持 `key=value`、`--key=value`、`--key value` 与按声明顺序的位置参数。技能没有声明
-/// `arguments` 时返回空 map（兼容既有的自由文本参数，正文替换仍由调用方保留）。
+/// 支持 `key=value`、`--key=value`、`--key value` 与按声明顺序的位置参数。
 fn parse_user_arguments(
-    name: &str,
-    raw: &str,
-    definitions: &[SkillDefinition],
+    spec: &[SkillArgument],
+    tokens: Vec<String>,
 ) -> Result<Map<String, Value>, String> {
-    let Some(definition) = definitions
-        .iter()
-        .find(|definition| definition.name() == name)
-    else {
-        return Ok(Map::new());
-    };
-    let spec = &definition.metadata.arguments;
-    if spec.is_empty() {
-        return Ok(Map::new());
-    }
     let mut values: Map<String, Value> = Map::new();
     let mut positional: Vec<String> = Vec::new();
-    let mut tokens = raw.split_whitespace();
+    let mut tokens = tokens.into_iter();
     while let Some(token) = tokens.next() {
-        if token.is_empty() {
-            continue;
-        }
         if let Some(rest) = token.strip_prefix("--") {
             if let Some((key, value)) = rest.split_once('=') {
                 insert_named_argument(spec, &mut values, key, value.to_string())?;
@@ -252,12 +246,12 @@ fn parse_user_arguments(
                 let value = tokens
                     .next()
                     .ok_or_else(|| format!("Missing value for argument \"{rest}\""))?;
-                insert_named_argument(spec, &mut values, rest, value.to_string())?;
+                insert_named_argument(spec, &mut values, rest, value)?;
             }
         } else if let Some((key, value)) = token.split_once('=') {
             insert_named_argument(spec, &mut values, key, value.to_string())?;
         } else {
-            positional.push(token.to_string());
+            positional.push(token);
         }
     }
     for value in positional {
@@ -273,7 +267,7 @@ fn parse_user_arguments(
 }
 
 fn insert_named_argument(
-    spec: &[crate::skills::definition::SkillArgument],
+    spec: &[SkillArgument],
     values: &mut Map<String, Value>,
     key: &str,
     value: String,
@@ -287,10 +281,9 @@ fn insert_named_argument(
 
 /// 校验参数并按声明顺序拼成 `$ARGUMENTS` 的文本。
 fn validate_and_render_arguments(
-    definition: &SkillDefinition,
+    spec: &[SkillArgument],
     arguments: &Map<String, Value>,
 ) -> Result<Vec<String>, String> {
-    let spec = &definition.metadata.arguments;
     for key in arguments.keys() {
         if !spec.iter().any(|argument| &argument.name == key) {
             return Err(format!("Unknown argument \"{key}\""));
@@ -337,17 +330,39 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// 替换正文里的参数占位符。
-///
-/// 先替换 `$ARGUMENTS`（全部参数按声明顺序空格连接），再替换 `${name}`/`$name`/`$N`。
-/// 替换是纯文本的；调用方随后对整段正文做 XML 转义。
-fn substitute_arguments(body: &str, values: &[String]) -> String {
-    let mut rendered = body.replace("$ARGUMENTS", &values.join(" "));
-    // `$1`..`$N`：先替换多位数，避免 `$1` 命中 `$10` 的前缀。
-    for (index, value) in values.iter().enumerate().rev() {
-        rendered = rendered.replace(&format!("${}", index + 1), value);
+fn match_skill_argument<'a>(
+    candidate: &str,
+    spec: &[SkillArgument],
+    values: &'a [String],
+    all_args: &'a str,
+) -> Option<(&'a str, usize)> {
+    let after_dollar = candidate.strip_prefix('$')?;
+    let (name, consumed) = if let Some(braced) = after_dollar.strip_prefix('{') {
+        let end = braced.find(['}', '{', '$'])?;
+        (braced.as_bytes()[end] == b'}').then_some((&braced[..end], end + 3))?
+    } else {
+        let end = if after_dollar.starts_with(|character: char| character.is_ascii_digit()) {
+            after_dollar.find(|character: char| !character.is_ascii_digit())
+        } else {
+            after_dollar.find(|character: char| {
+                !(character.is_alphanumeric() || matches!(character, '_' | '-'))
+            })
+        }
+        .unwrap_or(after_dollar.len());
+        (&after_dollar[..end], end + 1)
+    };
+    if name.is_empty() {
+        return None;
     }
-    rendered
+    if name == "ARGUMENTS" {
+        return Some((all_args, consumed));
+    }
+    let index = if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        name.parse::<usize>().ok()?.checked_sub(1)?
+    } else {
+        spec.iter().position(|argument| argument.name == name)?
+    };
+    Some((values.get(index)?.as_str(), consumed))
 }
 
 /// 工具描述。
@@ -392,6 +407,7 @@ pub fn create_skill_tool_definition(tool: Arc<SkillTool>) -> ToolDefinition {
         prompt_guidelines: None,
         parameters: skill_parameters(),
         constrained_sampling: None,
+        #[cfg(feature = "tui")]
         render_shell: None,
         prepare_arguments: None,
         output_schema: None,
@@ -403,7 +419,9 @@ pub fn create_skill_tool_definition(tool: Arc<SkillTool>) -> ToolDefinition {
         prepare_loadout: None,
         execution_mode: None,
         execute: Arc::new(SkillToolExecutable { tool }),
+        #[cfg(feature = "tui")]
         render_call: None,
+        #[cfg(feature = "tui")]
         render_result: None,
     }
 }

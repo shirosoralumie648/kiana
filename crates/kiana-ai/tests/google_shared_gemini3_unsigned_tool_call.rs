@@ -170,11 +170,7 @@ fn does_not_add_skip_thought_signature_validator_for_unsigned_calls() {
     assert_eq!(function_calls.len(), 2);
     assert!(function_calls[0].get("thoughtSignature").is_none());
     assert!(function_calls[1].get("thoughtSignature").is_none());
-    assert!(
-        !serde_json::to_string(&turn)
-            .unwrap()
-            .contains("skip_thought_signature_validator")
-    );
+    assert!(!kiana_json::js_object::stringify(&turn).contains("skip_thought_signature_validator"));
     let texts: Vec<&Value> = parts
         .iter()
         .filter(|part| part.get("text").is_some())

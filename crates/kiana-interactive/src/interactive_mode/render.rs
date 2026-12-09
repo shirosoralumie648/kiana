@@ -56,10 +56,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::types::{
-    AssistantContentBlock, JsonValue, Message, StopReason, TextContent, TextKind, UserContent,
-    UserContentBlock,
-};
+use kiana_ai::types::{JsonValue, Message, StopReason, UserContent, UserContentBlock};
 use kiana_core::changelog::LatestKianaRelease;
 use kiana_core::tools_manager::{ToolStatus, ToolStatusKind};
 use kiana_session::agent_session::{PromptOptions, parse_skill_block};
@@ -73,15 +70,15 @@ use kiana_session_core::messages::{
 use kiana_session_core::session_manager::{
     SessionEntry, UsageEntry, session_entry_to_context_messages,
 };
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tools::truncate::TruncationResult;
 use kiana_tui::components::markdown::Markdown;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::truncated_text::TruncatedText;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
-use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::key_display_text;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::dynamic_border::DynamicBorder;
+use kiana_tui::ui_kit::keybinding_hints::key_display_text;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use crate::components::assistant_message::AssistantMessageComponent;
 use crate::components::bash_execution::BashExecutionComponent;
@@ -99,23 +96,11 @@ use crate::render_core::i18n::Translator;
 
 use super::InteractiveMode;
 
-/// `theme.fg(color, text)`（主题必须已初始化，否则 `expect` panic）。
-///
-/// 失败模式：全局主题未初始化时 `expect` panic；这是调用顺序错误，不是可恢复错误。
+/// 主题尚未初始化时显示纯文本，包括启动期间的错误诊断。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
-        .expect("theme must be initialized before rendering (TS throws here)")
-}
-
-/// `new Date().toISOString()`。
-///
-/// 固定 UTC、毫秒三位，输出形如 `2026-01-01T00:00:00.000Z`。当前文件内没有调用点
-/// （`events` 子模块另有一份同名实现）；保留它是拆分协议的一部分。
-fn iso_now() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+        .unwrap_or_else(|_| text.to_owned())
 }
 
 /// 容器子项若是对 [`SharedComponentProxy`](crate::tui_renderer::SharedComponentProxy)
@@ -183,7 +168,7 @@ impl Component for EmptySessionState {
         if super::screen_reader() {
             return vec![truncate_to_width(&message, width, "…", false)];
         }
-        let title = kiana_theme::THEME
+        let title = kiana_tui::theme::THEME
             .bold(&message)
             .unwrap_or_else(|_| message.clone());
         let rows = self.terminal.try_borrow().map_or(0, |term| term.rows());
@@ -352,23 +337,10 @@ pub(crate) fn json_object_value(object: &kiana_ai::types::JsonObject) -> JsonVal
     )
 }
 
-/// 文本消息内容块（错误提示用）。
-///
-/// 用于把“操作被中止 / 出错”合成一条工具结果：`text_signature` 恒为 `None`，
-/// 因为这是本地生成的提示，不是模型返回的签名文本。
-fn text_block(text: &str) -> UserContentBlock {
-    UserContentBlock::Text(TextContent {
-        kind_text: TextKind::Text,
-        text: text.to_string(),
-        text_signature: None,
-    })
-}
-
 impl InteractiveMode {
     /// `this.ui.requestRender()`。
     ///
-    /// 只标记“需要重绘”，实际绘制发生在渲染器下一次 `pump_events`；`false` 参数表示
-    /// 不强制同步刷新。所有追加/修改组件的路径最后都应调用它。
+    /// 标记“需要重绘”，并唤醒负责绘制的事件循环。
     pub(crate) fn request_render(&mut self) {
         self.inner.borrow_mut().ui.request_render(false);
     }
@@ -379,12 +351,15 @@ impl InteractiveMode {
     /// `InteractiveMode` 更安全：组件通常又被 `inner` 持有，强引用会形成
     /// `Rc` 循环、导致关停后内存不释放。
     pub(crate) fn request_render_callback(&self) -> Rc<dyn Fn()> {
-        let renderer = Rc::downgrade(&self.inner.borrow().renderer);
+        let inner = self.inner.borrow();
+        let renderer = Rc::downgrade(&inner.renderer);
+        let wake = inner.ui.render_notification();
         Rc::new(move || {
             if let Some(renderer) = renderer.upgrade()
                 && let Ok(mut renderer) = renderer.try_borrow_mut()
             {
                 renderer.request_render(false);
+                wake.notify_one();
             }
         })
     }
@@ -604,6 +579,7 @@ impl InteractiveMode {
         options: RenderOptions,
     ) {
         let show_empty_state = items.is_empty();
+        self.prepare_cockpit_replay();
         {
             let mut inner = self.inner.borrow_mut();
             inner.pending_tools.clear();
@@ -642,6 +618,7 @@ impl InteractiveMode {
         for item in items {
             match item {
                 RenderSessionItem::Entry(entry) => {
+                    self.project_cockpit_entry(&entry);
                     if entry.kind() == "custom" {
                         if let SessionEntry::Custom(custom) = &entry {
                             self.add_custom_entry_to_chat(custom);
@@ -669,60 +646,9 @@ impl InteractiveMode {
                         );
                         let stop_reason =
                             assistant_of(&message).map(|assistant| assistant.stop_reason);
-                        let retry_attempt = self.session().retry_attempt();
                         if let Some(assistant) = assistant_of(&message) {
-                            // 每个 toolCall 都建一个组件；错误/中止的轮次没有后续
-                            // toolResult，所以在这里合成一条错误结果，否则组件会永远
-                            // 停在“运行中”。正常轮次则先挂起，等 toolResult 回填。
-                            for content in &assistant.content {
-                                let AssistantContentBlock::ToolCall(call) = content else {
-                                    continue;
-                                };
-                                let component = self.create_tool_component(
-                                    &call.name,
-                                    &call.id,
-                                    json_object_value(&call.arguments),
-                                );
-                                self.add_tool_component_to_chat(&component);
-                                match stop_reason {
-                                    Some(StopReason::Aborted) => {
-                                        let error_message = if retry_attempt > 0 {
-                                            format!(
-                                                "Aborted after {retry_attempt} retry attempt{}",
-                                                if retry_attempt > 1 { "s" } else { "" }
-                                            )
-                                        } else {
-                                            "Operation aborted".to_string()
-                                        };
-                                        component.borrow_mut().update_result(
-                                            ToolExecutionResult::new(
-                                                vec![text_block(&error_message)],
-                                                JsonValue::Null,
-                                                true,
-                                            ),
-                                            false,
-                                        );
-                                    }
-                                    Some(StopReason::Error) => {
-                                        let error_message = assistant
-                                            .error_message
-                                            .clone()
-                                            .filter(|message| !message.is_empty())
-                                            .unwrap_or_else(|| "Error".to_string());
-                                        component.borrow_mut().update_result(
-                                            ToolExecutionResult::new(
-                                                vec![text_block(&error_message)],
-                                                JsonValue::Null,
-                                                true,
-                                            ),
-                                            false,
-                                        );
-                                    }
-                                    _ => {
-                                        rendered_pending.insert(call.id.clone(), component);
-                                    }
-                                }
-                            }
+                            self.cockpit_timeline_boundary();
+                            self.replay_cockpit_tools(assistant, &mut rendered_pending);
                         }
                         // 失败轮次的 cache miss 没有参考意义，不提示。
                         let is_error_or_aborted = matches!(
@@ -740,6 +666,7 @@ impl InteractiveMode {
                     // 只消费一次；找不到对应 toolCall（例如历史被裁剪过）时不渲染。
                     } else if message.role() == "toolResult"
                         && let Some(Message::ToolResult(result)) = message.as_standard()
+                        && !self.finish_cockpit_history_tool(result)
                         && let Some(component) = rendered_pending.shift_remove(&result.tool_call_id)
                     {
                         let execution_result = ToolExecutionResult::new(
@@ -752,6 +679,10 @@ impl InteractiveMode {
                             .borrow_mut()
                             .update_result(execution_result, false);
                     } else if message.role() != "toolResult" {
+                        self.cockpit_timeline_boundary();
+                        if message.role() == "user" {
+                            self.remember_cockpit_goal(&message);
+                        }
                         self.add_message_to_chat(
                             &message,
                             AddMessageOptions {
@@ -1593,13 +1524,13 @@ impl InteractiveMode {
     pub(crate) fn update_editor_border_color(&mut self) {
         let is_bash_mode = self.inner.borrow().is_bash_mode;
         let color: kiana_tui::components::text_component::StyleFn = if is_bash_mode {
-            let theme = kiana_theme::THEME
+            let theme = kiana_tui::theme::THEME
                 .current()
                 .expect("theme must be initialized before rendering (TS throws here)");
             theme.get_bash_mode_border_color().into()
         } else {
             let level = super::thinking_level_literal(self.session().thinking_level());
-            let theme = kiana_theme::THEME
+            let theme = kiana_tui::theme::THEME
                 .current()
                 .expect("theme must be initialized before rendering (TS throws here)");
             theme.get_thinking_border_color(level).into()

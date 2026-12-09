@@ -1,0 +1,27 @@
+%YAML 1.2
+---
+name: C-style comments and literals
+scope: source.kiana-c-style
+hidden: true
+contexts:
+  main:
+    - match: '//[^\n]*'
+      scope: comment.line.double-slash
+    - match: '/\*'
+      push:
+        - meta_scope: comment.block
+        - match: '\*/'
+          pop: true
+    - match: '"""'
+      push:
+        - meta_scope: string.quoted.triple
+        - match: '"""'
+          pop: true
+    - match: '"(?:\\.|[^"\\\n])*"'
+      scope: string.quoted.double
+    - match: "'(?:\\\\.|[^'\\\\\\n])*'"
+      scope: string.quoted.single
+    - match: '\b(?:true|false|null|nil)\b'
+      scope: constant.language
+    - match: '\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?)\b'
+      scope: constant.numeric

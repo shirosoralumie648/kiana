@@ -23,7 +23,7 @@ struct Fixture {
 impl Fixture {
     async fn new(supports_fast_mode: bool) -> Self {
         static THEME: Once = Once::new();
-        THEME.call_once(|| kiana_theme::init_theme(Some("dark"), false));
+        THEME.call_once(|| kiana_tui::theme::init_theme(Some("dark"), false));
         let host = common::runtime_host(common::RuntimeHostOptions {
             agent_settings: Some(json!({
                 "fastMode": true,

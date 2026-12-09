@@ -63,11 +63,11 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use kiana_core::diagnostics::{DiagnosticKind, ResourceDiagnostic};
 use kiana_core::source_info::{SourceInfo, SourceScope};
-use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::components::spacer::Spacer;
+use kiana_tui::theme::theme_tokens::ThemeColor;
 use kiana_tui::tui::Component;
-use kiana_ui_kit::themed_text::ThemedText;
+use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use super::{ExpandableText, InteractiveMode};
 
@@ -138,7 +138,7 @@ struct ScopeGroup {
 /// 读的是**当前**全局主题，因此只有在渲染闭包里调用才能跟随主题切换；主题未初始化时
 /// `THEME.fg` 返回错误，这里 `expect` panic（与 TS 在同样位置直接抛错一致）。
 fn fg(color: ThemeColor, text: &str) -> String {
-    kiana_theme::THEME
+    kiana_tui::theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
 }
