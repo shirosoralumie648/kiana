@@ -31,7 +31,6 @@
 //!   当前模型（`model_for_message`）时触发一次恢复：`stop_reason == Stop` 的静默溢出只做
 //!   压缩、不重试，其它溢出做一次压缩后重试；`overflow_recovery_attempted` 阻止第二次尝试。
 //!   [`is_recoverable_length`] 用于 `length` 提前结束时的同类有界压缩重试。
-//! - `kiana-durable::harness::generation`：错误消息命中溢出且策略允许时进入压缩流程。
 //!
 //! # 约束
 //!

@@ -33,9 +33,11 @@ __pycache__/
 /docs/plans/logs/three-way-*.md
 /docs/plans/scratch/
 
-# 注释审计生成的中间 CSV 与分片工作单（保留 README 与 reports，生成物不入库）
+# 注释审计生成的报告、CSV 与分片工作单
 /docs/internal/comment-audit/scan*.csv
+/docs/internal/comment-audit/report.md
 /docs/internal/comment-audit/work/
+/docs/archive/comment-audit/local-snapshots/
 
 # 本机 Kiana 个人设置与锁文件（项目级 agents/skills/workflows 正常入库）
 /.kiana/settings.local.json*

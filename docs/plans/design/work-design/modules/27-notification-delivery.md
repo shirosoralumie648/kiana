@@ -1381,9 +1381,9 @@ pub struct NotificationRetry {
 
 [R58] Kiana 工程约束：`kiana-json`、LocalSet、`CancellationToken`、依赖 pin、comment-only 规则。locator: `/home/ctyun/code/kiana/CLAUDE.md`；`/home/ctyun/code/kiana/ARCHITECTURE.md` §4.3、§5、附录 A。核查状态：已核实（本机文档）。
 
-[R59] Kiana Work 设计想法总览（用户想法）。locator: `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md:14,18,40,48,49,50,51`。核查状态：已核实（本机文档）。要点：对话体验不变、事实版本化、显式焦点、独立验收、真实入口。
+[R59] Kiana Work 设计想法总览（用户想法）。locator: `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md:14,18,40,48,49,50,51`。核查状态：已核实（本机文档）。要点：对话体验不变、事实版本化、显式焦点、独立验收、真实入口。
 
-[R60] Kiana Work 对话记录（用户原话/历史讨论）。locator: `/home/ctyun/code/kiana/Kiana_Work_对话记录.md:230,325,1167,1179,2562`。核查状态：已核实（本机文档）。要点：:230 工作完成后按通知策略主动告知；:325 通知携带 workId/runId；:1167 后台任务通知主要限于当前进程；:1179 跨进程后台任务、通知、恢复和终态对账；:2562 只有需要用户拍板时才打断他。
+[R60] Kiana Work 对话记录（用户原话/历史讨论）。locator: `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md:230,325,1167,1179,2562`。核查状态：已核实（本机文档）。要点：:230 工作完成后按通知策略主动告知；:325 通知携带 workId/runId；:1167 后台任务通知主要限于当前进程；:1179 跨进程后台任务、通知、恢复和终态对账；:2562 只有需要用户拍板时才打断他。
 
 ### 附录：未核实项（不支撑决策）
 

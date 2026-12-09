@@ -485,21 +485,13 @@ owner 全文再扫一遍；同样地 `spec/ca-tools-compaction-export.md` §8.1 
 
 ## G5 版本常量与包装配（需决策）
 
-### G5.1 产品 `VERSION` 与独立 `KIANA_AI_VERSION` / `KIANA_ENV_VERSION`
+### G5.1 产品和组件构建版本
 
-- 历史 TS 规范把 `VERSION` 与 `KIANA_AI_VERSION` 都定义为 `"1.4.0"`；ADR-015 后不再要求产品版本对齐 TS。
-- 根 `Cargo.toml` 的 `[workspace.package] version = "0.1.0"` 是 Kiana 产品版本的唯一来源。
-- `spec/ai-api-other.md` 的 `KIANA_AI_VERSION = "1.4.0"`（`utils/version.ts`）仍是独立 AI 客户端契约。
-
-影响：`kiana --version`、changelog 产品版本标题与安装遥测使用 `VERSION`；AI detailed User-Agent
-使用 `KIANA_AI_VERSION`；daemon/hello 的版本对齐使用 `KIANA_ENV_VERSION`。三者不能全局替换或强行相等。
-
-**结论（已修订，ARCH §8 第 24 条）**：`kiana_core::config::VERSION = env!("CARGO_PKG_VERSION")`，
-编译期读取 workspace 产品版本，不新增构建期注入变量，也不再对齐 `packages/coding-agent/package.json`。
-`kiana_ai::KIANA_AI_VERSION`（`crates/kiana-ai/src/utils/version.rs`）保持独立字面量 `1.4.0`，由 CI 对齐
-`packages/ai/package.json`。`kiana-env` 的 `KIANA_ENV_VERSION` 保持既有构建期注入（daemon 独立二进制，
-已有 build.rs）；注入点未设置时回退 `packages/env/package.json#version` 的字面量 `1.4.0`，不回退
-`CARGO_PKG_VERSION`，并继续由 `tests/version.rs::env_version_matches_npm_package` 校验。
+`kiana_core::config::VERSION` 和 `kiana_ai::KIANA_AI_VERSION` 读取 workspace 包版本。
+`kiana-env` 默认报告同一版本，也接受构建时设置的 `KIANA_ENV_VERSION`。
+v1.0.0 的默认版本为 `1.0.0`。`kiana --version` 和安装遥测使用产品版本，
+AI detailed User-Agent 使用 AI 客户端版本，daemon 的 `--version` 和 `hello.version` 使用构建版本。
+daemon 的 `hello.protocol` 继续使用协议版本 `1`。
 
 ### G5.2 npm 包是否继续发布
 
@@ -588,10 +580,8 @@ G2.3/G3.4 在阶段 8 的发布章节单独决策。
 27. **ARCH §4.5/§4.9/§5/附录 A**：`http.rs` 改 `http/`、新增 `native/**`、`env/path/**`、
     `images/*` 的行；§4.9 契约表补 `NativeClipboard`/`ToolCallArgumentsStream`/`stream_proxy`/
     `node:path` 四行；附录 A 更新 pin 数与新增 pin 的说明。
-28. **`kiana-env` 的 `build.rs` 回退值**（阶段 2，`crates/kiana-env/build.rs`）：未注入 `KIANA_ENV_VERSION` 时回退
-    `NPM_VERSION = "1.4.0"`（= `packages/env/package.json#version`）而不是 `CARGO_PKG_VERSION`，理由见
-    G5.1 的结论段；`ARCHITECTURE.md` §4.5/§8 第 7 条与 `spec/env-evals-durable-testing.md` §2.2.1 已同步，
-    `tests/version.rs::env_version_matches_npm_package` 对比 `--version` 输出与 `hello.version`。
+28. `kiana-env` 的 `build.rs` 使用 G5.1 的构建版本规则。
+    `tests/version.rs::env_reports_the_build_version` 检查 `--version`、`hello.version` 和 `hello.protocol`。
 29. **线协议 JSON 的键序**（已记录，不是缺陷）：本工作区按 §6.1/`ARCHITECTURE.md` §4.3 开启
     `serde_json` 的 `preserve_order`，回复按插入序（`hello`：protocol、version、os、…；`lstat`/`info`：
     name、kind、size、mtimeSec、mtimeNsec、dev、ino；错误：code、message、syscall、path）。参照 daemon 的

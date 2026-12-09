@@ -1,3 +1,5 @@
+//! Validation of SDK options before starting a child process.
+
 use std::collections::HashSet;
 
 use crate::SdkError;

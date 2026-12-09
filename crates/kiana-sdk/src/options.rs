@@ -1,3 +1,5 @@
+//! Launch options and policy controls for a Kiana SDK session.
+
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -299,11 +301,13 @@ impl KianaOptions {
         self
     }
 
+    /// Sets the path or name of the Kiana executable.
     pub fn executable(mut self, executable: impl Into<PathBuf>) -> Self {
         self.executable = executable.into();
         self
     }
 
+    /// Sets the working directory of the Kiana child process.
     pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
         self
@@ -315,16 +319,19 @@ impl KianaOptions {
         self
     }
 
+    /// Selects the model provider for the session.
     pub fn provider(mut self, provider: impl Into<String>) -> Self {
         self.provider = Some(provider.into());
         self
     }
 
+    /// Selects the model for the session.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
     }
 
+    /// Sets the default schema for structured output.
     pub fn json_schema(mut self, schema: Value) -> Self {
         self.json_schema = Some(schema);
         self
@@ -414,31 +421,37 @@ impl KianaOptions {
         )
     }
 
+    /// Selects how the child process opens or creates a session.
     pub fn session(mut self, session: SessionMode) -> Self {
         self.session = Some(session);
         self
     }
 
+    /// Sets the identifier passed to the child process.
     pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
         self
     }
 
+    /// Sets the directory used for persistent session data.
     pub fn session_dir(mut self, session_dir: impl Into<PathBuf>) -> Self {
         self.session_dir = Some(session_dir.into());
         self
     }
 
+    /// Sets the maximum number of turns for the run.
     pub fn max_turns(mut self, max_turns: u64) -> Self {
         self.max_turns = Some(max_turns);
         self
     }
 
+    /// Sets the token budget for the run.
     pub fn max_tokens(mut self, max_tokens: u64) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
+    /// Sets the run cost limit in US dollars.
     pub fn max_cost_usd(mut self, max_cost_usd: f64) -> Self {
         self.max_cost_usd = Some(max_cost_usd);
         self
@@ -451,26 +464,31 @@ impl KianaOptions {
         self
     }
 
+    /// Selects the child process sandbox preset.
     pub fn sandbox(mut self, sandbox: SandboxMode) -> Self {
         self.sandbox = Some(sandbox);
         self
     }
 
+    /// Selects the default tool approval policy.
     pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
         self.permission_mode = Some(mode);
         self
     }
 
+    /// Adds a rule allowing matching tool calls.
     pub fn allow(mut self, rule: impl Into<String>) -> Self {
         self.permission_allow.push(rule.into());
         self
     }
 
+    /// Adds a rule denying matching tool calls.
     pub fn deny(mut self, rule: impl Into<String>) -> Self {
         self.permission_deny.push(rule.into());
         self
     }
 
+    /// Adds a rule requesting approval for matching tool calls.
     pub fn ask(mut self, rule: impl Into<String>) -> Self {
         self.permission_ask.push(rule.into());
         self
@@ -494,46 +512,55 @@ impl KianaOptions {
         self
     }
 
+    /// Replaces the list of enabled built-in tools.
     pub fn tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.tools = Some(tools.into_iter().map(Into::into).collect());
         self
     }
 
+    /// Replaces the list of built-in tools to hide.
     pub fn exclude_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.exclude_tools = Some(tools.into_iter().map(Into::into).collect());
         self
     }
 
+    /// Controls whether the child process disables built-in tools.
     pub fn no_tools(mut self, disabled: bool) -> Self {
         self.no_tools = disabled;
         self
     }
 
+    /// Controls whether the child process disables MCP.
     pub fn no_mcp(mut self, disabled: bool) -> Self {
         self.no_mcp = disabled;
         self
     }
 
+    /// Controls whether the child process disables extensions.
     pub fn no_extensions(mut self, disabled: bool) -> Self {
         self.no_extensions = disabled;
         self
     }
 
+    /// Supplies replacement text for the default system prompt.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
         self
     }
 
+    /// Adds text after the effective system prompt.
     pub fn append_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.append_system_prompt.push(prompt.into());
         self
     }
 
+    /// Sets the requested reasoning effort.
     pub fn thinking(mut self, level: ThinkingLevel) -> Self {
         self.thinking = Some(level);
         self
     }
 
+    /// Enables or disables the CLI offline option.
     pub fn offline(mut self, enabled: bool) -> Self {
         self.offline = enabled;
         self
@@ -545,16 +572,19 @@ impl KianaOptions {
         self
     }
 
+    /// Sets how long to wait for the process initialization handshake.
     pub fn startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
         self
     }
 
+    /// Sets how long to wait for the process to exit after graceful shutdown begins.
     pub fn graceful_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.graceful_shutdown_timeout = timeout;
         self
     }
 
+    /// Sets the deadline for reaping the process after termination.
     pub fn termination_timeout(mut self, timeout: Duration) -> Self {
         self.termination_timeout = timeout;
         self

@@ -157,9 +157,8 @@ fn empty_context() -> Context {
 }
 
 #[test]
-fn keeps_the_version_constant_in_sync_with_package_json() {
-    // TS 读 `../package.json`；Rust 侧版本是字面量（ARCHITECTURE §8 第 24 条）。
-    assert_eq!(KIANA_AI_VERSION, "1.4.0");
+fn ai_client_identity_uses_the_workspace_version() {
+    assert_eq!(KIANA_AI_VERSION, env!("CARGO_PKG_VERSION"));
 }
 
 #[test]

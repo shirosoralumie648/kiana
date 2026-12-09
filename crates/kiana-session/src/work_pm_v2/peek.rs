@@ -8,10 +8,13 @@ use thiserror::Error;
 
 use crate::subagent::result::sha256_hex;
 
+/// Maximum number of artifact excerpts allowed in one turn.
 pub const MAX_PEEKS_PER_TURN: usize = 2;
+/// Maximum number of bytes returned by one artifact peek.
 pub const MAX_PEEK_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_ID_BYTES: usize = 256;
 
+/// Artifact peek rejected by path, size, or turn scope rules.
 #[derive(Debug, Error)]
 pub enum PeekError {
     #[error("peek requires a file path confined to the workspace: {0}")]
@@ -28,6 +31,7 @@ pub enum PeekError {
     Io(#[from] io::Error),
 }
 
+/// Bounded artifact excerpt and its evidence receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactPeek {
     pub bytes: Vec<u8>,
@@ -36,6 +40,7 @@ pub struct ArtifactPeek {
     pub truncated: bool,
 }
 
+/// Source path and range metadata for an artifact peek.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeekReceipt {
     pub artifact_id: String,
@@ -47,6 +52,7 @@ pub struct PeekReceipt {
 }
 
 impl PeekReceipt {
+    /// Computes an evidence digest for the supplied excerpt bytes.
     pub fn digest(&self, bytes: &[u8]) -> String {
         let mut input = b"kiana.pm-v2.peek-artifact.v1\0".to_vec();
         for field in [

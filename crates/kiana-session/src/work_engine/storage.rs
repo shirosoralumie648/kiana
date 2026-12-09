@@ -1,3 +1,5 @@
+//! Filesystem paths, writer locks, and durable records shared by Work operations.
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;

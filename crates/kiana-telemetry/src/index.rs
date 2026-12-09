@@ -8,8 +8,8 @@
 //! 本 crate 的 context / span / store / propagation 契约集中在这里：遥测适配器（telemetry
 //! adapter，把 span / 指标写到某个后端的实现）主要实现本文件的 trait；指标契约
 //! （`TelemetryMetrics`、`TypedMetrics`、`TelemetryMetricDefinition` 等）定义在 `metrics.rs`，
-//! 由 `lib.rs` 根再导出。上层（`kiana-chord`、`kiana-durable` 等）通过这些 trait 与数据
-//! 类型使用遥测，不依赖具体后端。这里的 span 是“一次操作的记录单元”（名称、起止时间、
+//! 由 `lib.rs` 根再导出。应用通过这些 trait 与数据类型接入可替换的遥测后端。
+//! span 记录单次操作（名称、起止时间、
 //! 属性、事件），有父子关系的 span 组成一条 trace。
 //!
 //! 因此 `index.rs` 的公开签名属于冻结契约（见仓库根目录 `ARCHITECTURE.md` §4.9），改动前

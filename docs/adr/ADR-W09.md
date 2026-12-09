@@ -1,5 +1,7 @@
 # ADR-W09 沙箱受管 Loopback Proxy
 
+> 当前模块归属。权限路径使用 `kiana-policy`，受管代理与 OS 约束位于 `kiana-sandbox`，HTTP 分发由 `kiana-core` 提供。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 Master PRD §8.3、§10.1、§12 `SEC-03` 与 §14.2。[Master PRD](../specs/KIANA_MASTER_PRD_v2.md)

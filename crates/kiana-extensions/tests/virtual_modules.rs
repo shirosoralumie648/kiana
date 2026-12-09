@@ -1458,7 +1458,10 @@ fn js_overflow_and_diagnostic_helpers_match_the_typescript_reference() {
     );
     assert_eq!(
         diagnostics["versions"],
-        expected_identity["getClientVersion"]
+        json!([
+            kiana_ai::KIANA_AI_VERSION,
+            expected_identity["getClientVersion"][1]
+        ])
     );
     assert_eq!(
         diagnostics["attribution"],

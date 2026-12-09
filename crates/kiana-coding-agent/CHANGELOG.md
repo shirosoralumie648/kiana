@@ -1,5 +1,9 @@
 # Kiana changelog
 
+## 1.0.0
+
+发布变更见 [Kiana 1.0.0](../../CHANGELOG.md#100---2026-12-07)。
+
 ## 0.1.0
 
 - Manage saved sessions with `kiana sessions list`, `doctor`, `repair`, and `purge`.

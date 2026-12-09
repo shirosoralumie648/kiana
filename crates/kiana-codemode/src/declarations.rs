@@ -79,8 +79,6 @@
 //!   [`render_tool_sample`] 生成 code mode 目录里每个工具的声明段、用
 //!   [`render_tool_output_type`] 概括一次调用解析成什么；`codemode/execute.rs` 用
 //!   [`render_tool_sample`] 生成 `ALL_TOOLS` 的样例（作为沙箱工具的 `description`）。
-//! - `kiana-durable` 的 `codemode/describe.rs`：`sample_of` 用 [`render_tool_sample`] 生成
-//!   code mode 提示段里的工具样例。
 //! - [`render_declarations`] 生成整块声明；在本仓库的 Rust 生产代码里目前没有调用点，
 //!   由 `tests/declarations.rs` 的黄金样例逐字节校验。
 //!

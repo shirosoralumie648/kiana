@@ -1,7 +1,13 @@
-//! Kiana 桌面端核心库（`Send`，不依赖 `tauri`）。
+//! Platform-neutral services for Kiana desktop clients.
 //!
-//! 承载 HTTP sidecar 监管、`desktop.json` 持久化、
-//! 协议快照/增量回放、结构化 `UiError`、深链 5 态校验以及 R8/R9 更新验签与回滚。
+//! [`sidecar`] supervises the local HTTP host. [`protocol`] projects host snapshots
+//! and deltas into foreground state, while [`mesh_bridge`] and [`sync_status`]
+//! support desktop synchronization.
+//!
+//! [`desktop_state`] persists window and layout preferences. [`deep_link`] validates
+//! incoming links, [`update_policy`] validates staged updates, and [`mod@redact`] provides
+//! display-safe diagnostic helpers. The shared services are `Send` and have no
+//! Tauri dependency. The desktop shell owns native windows and command registration.
 
 pub mod deep_link;
 pub mod desktop_state;

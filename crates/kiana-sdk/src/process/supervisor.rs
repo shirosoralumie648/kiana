@@ -1,3 +1,5 @@
+//! Lifecycle state and termination of the supervised Kiana child process.
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;

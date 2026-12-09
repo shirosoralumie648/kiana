@@ -16,12 +16,9 @@
 //! - 宿主错误物化成**抛出**的 JS 异常；Node 暴露的 `code`/`errno`/`syscall`/`path` 属性逐条
 //!   附上，消息文本对齐 Node（`ENOENT: no such file or directory, open '/x'`）。
 //!
-//! # node:path 的重复实现（已知偏差）
+//! # 扩展的 `node:path` 实现
 //!
-//! `ARCHITECTURE.md` §2.2 不允许本 crate 依赖 `kiana-durable`，所以 `GAPS.md` G4.3 的
-//! “`node:path` 唯一实现在 `kiana-durable::env::path`” 在这里无法复用。本单元在
-//! `js/node/path.js` 里独立实现 POSIX 与 win32 两套语义（默认按 `process.platform` 选择）。
-//! 该重复已上报架构者/评审（见交付说明）。
+//! `js/node/path.js` 为扩展提供 POSIX 和 win32 路径语义，默认按 `process.platform` 选择。
 //!
 //! # 这个文件的边界：JS 语义与宿主能力
 //!

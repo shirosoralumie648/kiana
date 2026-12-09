@@ -1,3 +1,5 @@
+//! Role file decoding, inheritance inputs, and role authority defaults.
+
 use std::path::Path;
 
 use kiana_policy::PermissionMode;
@@ -21,6 +23,7 @@ const VERIFIER_TOOLS: &[&str] = &[
 ];
 const VERIFIER_BODY: &str = "`Submitted ≠ Accepted`. Independently assess the designated read-only candidate against the frozen `GoalContract` and acceptance clauses. Inspect it directly and use `run_verification` when the host provides it. Verify command receipts, exit codes, and artifact pointers against the same candidate and intent revisions. Treat Builder summaries as claims.\n\nReturn a `VerificationOutcome` and use `record_verdict` when the host provides it. Return `Passed` only when every required check is evidenced, `Failed` for demonstrated defects, or `Unverifiable` for missing or stale evidence. If a test contradicts a frozen clause, return `SpecTestConflict` with exact clause and test references plus reproduction evidence. Leave the candidate and tests unchanged.";
 
+/// Executor family selected by a Fleet role definition.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoleHarness {

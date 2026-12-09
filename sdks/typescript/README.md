@@ -19,7 +19,7 @@ console.log(ok.session_id, answer.text);
 ```ts
 import { KianaClient, denyPermission, allowPermission } from "@kiana/sdk";
 
-await using session = await KianaClient.connect({
+const session = await KianaClient.connect({
   cwd: process.cwd(),
   capabilities: { writeWorkspace: true, execute: true },
   onPermission: async (req) =>
@@ -27,13 +27,17 @@ await using session = await KianaClient.connect({
   onStderrLine: (line) => console.error("[kiana stderr]", line),
 });
 
-console.log("Session ID:", session.sessionId);
+try {
+  console.log("Session ID:", session.sessionId);
 
-const query = await session.query("Explain src/index.ts");
-for await (const delta of query.textDeltas()) {
-  process.stdout.write(delta);
+  const query = await session.query("Explain src/index.ts");
+  for await (const delta of query.textDeltas()) {
+    process.stdout.write(delta);
+  }
+  await query.result();
+} finally {
+  await session.close();
 }
-const result = await query.result();
 ```
 
 ## Structured Output, Multimodal Blocks & Custom Tools

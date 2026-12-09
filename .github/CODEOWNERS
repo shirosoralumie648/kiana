@@ -1,73 +1,71 @@
-# Review routing template. Replace every @example-org/<team> placeholder with an
-# actual GitHub organization team before enabling code-owner review. Each team
-# must be visible and have explicit write access to this repository.
+# Review routing for the repository maintainer.
 # GitHub uses the last matching pattern. Keep specific overrides below defaults.
 
-*                                             @example-org/maintainers
+*                                             @shirosoralumie648
 
 # Core Rust runtime and workspace contracts
-/crates/                                      @example-org/rust-runtime
-/Cargo.toml                                   @example-org/rust-runtime
-/Cargo.lock                                   @example-org/rust-runtime
-/rust-toolchain.toml                          @example-org/rust-runtime
-/ARCHITECTURE.md                              @example-org/rust-runtime @example-org/docs
+/crates/                                      @shirosoralumie648
+/Cargo.toml                                   @shirosoralumie648
+/Cargo.lock                                   @shirosoralumie648
+/rust-toolchain.toml                          @shirosoralumie648
+/ARCHITECTURE.md                              @shirosoralumie648
 
 # Models, agents, and workflows
-/crates/kiana-ai/                             @example-org/models
-/crates/kiana-config/src/models/              @example-org/models
-/crates/kiana-agent-core/                     @example-org/workflows
-/crates/kiana-session/                        @example-org/workflows
-/crates/kiana-session-core/                   @example-org/workflows
-/crates/kiana-coding-agent/src/work_cli.rs     @example-org/workflows
-/crates/kiana-coding-agent/src/worktree_cli.rs @example-org/workflows @example-org/security
+/crates/kiana-ai/                             @shirosoralumie648
+/crates/kiana-config/src/models/              @shirosoralumie648
+/crates/kiana-agent-core/                     @shirosoralumie648
+/crates/kiana-session/                        @shirosoralumie648
+/crates/kiana-session-core/                   @shirosoralumie648
+/crates/kiana-coding-agent/src/work_cli.rs     @shirosoralumie648
+/crates/kiana-coding-agent/src/worktree_cli.rs @shirosoralumie648
 
 # Terminal UI
-/crates/kiana-interactive/                    @example-org/tui
-/crates/kiana-tui/                            @example-org/tui
+/crates/kiana-interactive/                    @shirosoralumie648
+/crates/kiana-tui/                            @shirosoralumie648
 
 # Desktop IDE frontend and Tauri shell
-/desktop/                                     @example-org/desktop-shell
-/desktop/ui/                                  @example-org/desktop-ui
-/desktop/src-tauri/                           @example-org/desktop-shell
-/crates/kiana-desktop-core/                   @example-org/desktop-shell
+/desktop/                                     @shirosoralumie648
+/desktop/ui/                                  @shirosoralumie648
+/desktop/src-tauri/                           @shirosoralumie648
+/crates/kiana-desktop-core/                   @shirosoralumie648
 
 # SDKs, protocol, and schema contracts
-/sdks/                                        @example-org/sdk
-/crates/kiana-sdk/                            @example-org/sdk
-/protocol/                                    @example-org/protocol
-/schemas/                                     @example-org/protocol
-/crates/kiana-protocol/                        @example-org/protocol @example-org/sdk
-/crates/kiana-server/                          @example-org/protocol
-/crates/kiana-host/                            @example-org/protocol @example-org/desktop-shell
+/sdks/                                        @shirosoralumie648
+/crates/kiana-sdk/                            @shirosoralumie648
+/protocol/                                    @shirosoralumie648
+/schemas/                                     @shirosoralumie648
+/crates/kiana-protocol/                        @shirosoralumie648
+/crates/kiana-server/                          @shirosoralumie648
+/crates/kiana-host/                            @shirosoralumie648
 
 # CI, release engineering, and documentation
-/.github/                                    @example-org/release
-/.github/workflows/                          @example-org/release
-/.github/CODEOWNERS                           @example-org/maintainers @example-org/release
-/.config/                                    @example-org/release
-/scripts/                                    @example-org/release
-/desktop/scripts/                            @example-org/desktop-shell @example-org/release
-/CHANGELOG.md                                 @example-org/release @example-org/docs
-/CONTRIBUTING.md                              @example-org/docs
-/README.md                                    @example-org/docs
-/docs/                                        @example-org/docs
-/docs/release/                                @example-org/release @example-org/docs
-/docs/protocol.md                             @example-org/protocol @example-org/docs
+/.github/                                    @shirosoralumie648
+/.github/workflows/                          @shirosoralumie648
+/.github/CODEOWNERS                           @shirosoralumie648
+/.config/                                    @shirosoralumie648
+/scripts/                                    @shirosoralumie648
+/desktop/scripts/                            @shirosoralumie648
+/CHANGELOG.md                                 @shirosoralumie648
+/CONTRIBUTING.md                              @shirosoralumie648
+/README.md                                    @shirosoralumie648
+/docs/                                        @shirosoralumie648
+/docs/release/                                @shirosoralumie648
+/docs/protocol.md                             @shirosoralumie648
 
 # Security policy, sandboxing, permissions, and sensitive overrides
-/SECURITY.md                                  @example-org/security
-/crates/kiana-policy/                         @example-org/security
-/crates/kiana-sandbox/                        @example-org/security
-/crates/kiana-codemode/                       @example-org/security
-/crates/kiana-env/                            @example-org/security @example-org/rust-runtime
-/crates/kiana-tools/src/remote/                @example-org/security @example-org/rust-runtime
-/crates/kiana-config/src/auth/                @example-org/security
-/crates/kiana-config/src/trust/               @example-org/security
-/crates/kiana-ai/src/auth/                    @example-org/security @example-org/models
-/crates/kiana-coding-agent/src/self_update/   @example-org/security @example-org/release
-/desktop/src-tauri/capabilities/              @example-org/security @example-org/desktop-shell
-/desktop/src-tauri/permissions/               @example-org/security @example-org/desktop-shell
-/desktop/src-tauri/src/security.rs            @example-org/security @example-org/desktop-shell
-/desktop/src-tauri/tauri.conf.json            @example-org/security @example-org/desktop-shell
-/scripts/install.sh                          @example-org/security @example-org/release
-/scripts/install.ps1                          @example-org/security @example-org/release
+/SECURITY.md                                  @shirosoralumie648
+/crates/kiana-policy/                         @shirosoralumie648
+/crates/kiana-sandbox/                        @shirosoralumie648
+/crates/kiana-codemode/                       @shirosoralumie648
+/crates/kiana-env/                            @shirosoralumie648
+/crates/kiana-tools/src/remote/                @shirosoralumie648
+/crates/kiana-config/src/auth/                @shirosoralumie648
+/crates/kiana-config/src/trust/               @shirosoralumie648
+/crates/kiana-ai/src/auth/                    @shirosoralumie648
+/crates/kiana-coding-agent/src/self_update/   @shirosoralumie648
+/desktop/src-tauri/capabilities/              @shirosoralumie648
+/desktop/src-tauri/permissions/               @shirosoralumie648
+/desktop/src-tauri/src/security.rs            @shirosoralumie648
+/desktop/src-tauri/tauri.conf.json            @shirosoralumie648
+/scripts/install.sh                          @shirosoralumie648
+/scripts/install.ps1                          @shirosoralumie648

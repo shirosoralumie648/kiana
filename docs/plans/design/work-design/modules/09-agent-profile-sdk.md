@@ -1374,7 +1374,7 @@ pub mod kiana_sdk {
 67. [R67] `/tmp/kplan/work-design/modules/06-plan-task-graph.md` D1–D11 — PlanRevision、Task/Attempt/Run、四类边、影响集、Accepted 只由验收 gate 写、并行准入、无进展检测。已核实（设计文档）。
 68. [R68] `/tmp/kplan/work-design/modules/12-context-compiler.md` D1/D3/D4/D8/D9 — 单一编译路径、per-request attestation、L0–L3、结构化 checkpoint、证据句柄、revision/digest。已核实（设计文档）。
 69. [R69] `/tmp/kplan/work-design/modules/08-worker-runtime.md` D3/D4/D6/D11 — 机械 Profile、Run 内冻结、默认收紧/停止委派、salvage pipeline。已核实（设计文档）。
-70. [R70] `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md` §1/§4/§6（及《Kiana_Work_对话记录.md》2026-11-08 原话） — 异构集群、模块化 SDK、PM/Worker、动态用人、三臂评测。已核实（用户文档）。
+70. [R70] `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md` §1/§4/§6（及《Kiana_Work_对话记录.md》2026-11-08 原话） — 异构集群、模块化 SDK、PM/Worker、动态用人、三臂评测。已核实（用户文档）。
 
 ### 未采用为决策依据的论断（含修正）
 

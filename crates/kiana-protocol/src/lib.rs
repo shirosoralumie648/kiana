@@ -1,13 +1,15 @@
-//! Kiana headless CLI 与 SDK 共享的轻量协议层。
+//! Wire types and framing shared by the Kiana headless CLI and SDK.
 //!
-//! CLI 和 SDK 共享 stdin 请求、stdout 事件与终止结果的字段定义。输入先按 JSONL
-//! 分帧，再解码为带类型的消息；输出通过统一的 JSON 写出规则保留线上字段表示。
-//! 协议字段不合法时返回 `ProtocolError`，供调用方区分语法和字段校验失败。
+//! [`jsonl`] frames stdin and stdout records. [`stream_input`] and [`control`]
+//! define input messages and control exchanges. [`event`] and [`result`] define
+//! streamed events and terminal outcomes. [`permission`] and [`mesh_sync`]
+//! provide payload types shared with permission and synchronization clients.
 //!
-//! 从 `stream_input`、`control` 和 `event` 查看消息方向与载荷，再从 `result`
-//! 查看终止结果。版本化 Schema 和 TypeScript 声明可由 `schema` 导出。
+//! [`schema`] exports versioned JSON Schema and TypeScript declarations.
+//! [`ProtocolError`] reports invalid protocol fields after JSON decoding.
 //!
-//! 本 crate 的内部依赖仅有 `kiana-json`。
+//! This crate defines data and encoding only. The CLI and SDK own transport
+//! lifecycles, session execution, and permission decisions.
 
 pub mod control;
 mod control_schema;

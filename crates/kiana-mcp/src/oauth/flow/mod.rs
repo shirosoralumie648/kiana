@@ -67,7 +67,7 @@ TS 源：`packages/mcp/src/oauth/flow.ts`
 # 执行流程（[`run_flow`]）
 
 两条入口最终都落到 [`run_flow`]：[`authorize_mcp`] 供嵌入方直接调用
-（`kiana-builtin-extensions` 的 MCP OAuth 登录/刷新路径）；[`adapt_oauth_provider`] 把
+（`kiana-extensions::builtins` 的 MCP OAuth 登录和刷新路径）。[`adapt_oauth_provider`] 把
 provider 适配成传输层的 [`AuthProvider`]（`streamable_http` 在 401 或
 `insufficient_scope` 403 时调用 `on_unauthorized`）。`run_flow` 的阶段：
 
@@ -108,7 +108,7 @@ provider 适配成传输层的 [`AuthProvider`]（`streamable_http` 在 401 或
 公开名字/路径受 `tests/api_surface.rs` 的编译期 `use` 清单约束（`OAuthFlowOptions` 等 13 个
 在 `oauth` 的再导出面，`run_flow`/`token_request` 等按 `oauth::flow` 路径导入）。行为测试在
 `tests/oauth.rs` 与本文件的 `tests` 子模块。仓库内走 OAuth 流程的生产实现是
-`kiana-builtin-extensions` 的 `McpAuthProvider`（由 `create_mcp_auth_provider` 构造，
+`kiana-extensions::builtins` 的 `McpAuthProvider`（由 `create_mcp_auth_provider` 构造，
 其刷新直接调用 [`authorize_mcp`]）；`streamable_http` 只依赖 [`AuthProvider`] trait。
 [`adapt_oauth_provider`] 是公开适配器，本仓库目前只有测试使用（如 `tests/oauth.rs`）。
 

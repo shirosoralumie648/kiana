@@ -6,7 +6,7 @@
 > **与 Code Review 协同边界**：仓库 `reports/crate-gap-audit/`（342 项工程缺陷）由当前 Code Review 修复线并行推进；本文档在吸收安全/耐久硬底线的基础上，**完整覆盖全部 37 Crates × 389 项 PM 体验评审条目**（`135 Must-Have + 123 Quick-Win + 94 Should-Have + 37 Nice-to-Have`）、17 款全球竞品对标能力，以及云端唯一主 PM、多设备 P2P 协同与 Kiana Hub 应用市场完整规格。  
 > **适用范围**：Kiana Rust Workspace 全量 37 Crates（L0–L15）+ `desktop/`（Tauri 2 + React）+ `web/`（PWA/Web 控制台）+ `cloud/kiana-worker/`（云端/自托管执行面）+ `protocol/`（控制面协议 v3 & ACP v1/v2）  
 > **权威输入源**：  
-> 1. 创始产品构想：[Kiana_Work_设计想法总览.md](../../Kiana_Work_设计想法总览.md)（2026-11-26）  
+> 1. 创始产品构想：[Kiana_Work_设计想法总览.md](../archive/Kiana_Work_设计想法总览.md)（2026-11-26）
 > 2. 既有 v1.0 架构规格：[01_KIANA_PRODUCT_SPEC.md](./01_KIANA_PRODUCT_SPEC.md)（2026-11-10）  
 > 3. 架构分层与跨切面约束：[ARCHITECTURE_OVERVIEW.md](../ARCHITECTURE_OVERVIEW.md)、[protocol.md](../protocol.md)、[SANDBOX.md](../SANDBOX.md)  
 > 4. 37 Crate 源码级代码审计与体验审计：`reports/crate-gap-audit/00-summary.md`（342 项工程缺陷）、`reports/crate-pm-audit/00-pm-summary.md`（389 项 PM/UX 改进，当前全仓均分 5.26/10）  
@@ -302,7 +302,7 @@ sequenceDiagram
 # 第 5 章 模块 2：Work-Centric 异构代理编排、持久化与独立验收闭环
 
 > **核心责任 Crates**：`kiana-agent-core`、`kiana-session`、`kiana-session-core`、`kiana-durable`、`kiana-chord`、`kiana-builtin-extensions`、`kiana-evals`  
-> **设计源流**：严格承接 [Kiana_Work_设计想法总览.md](../../Kiana_Work_设计想法总览.md) 与 [01_KIANA_PRODUCT_SPEC.md](./01_KIANA_PRODUCT_SPEC.md)，并深度吸收 Factory Missions（`validation-contract.md` + 独立双层验证）、Devin（置信度预评估）、Kiro（EARS + PBT）、Google Jules（Planning Critic）与 Trae（Lakeview 摘要 + Test-Time Scaling 剪枝）。
+> **设计源流**：严格承接 [Kiana_Work_设计想法总览.md](../archive/Kiana_Work_设计想法总览.md) 与 [01_KIANA_PRODUCT_SPEC.md](./01_KIANA_PRODUCT_SPEC.md)，并深度吸收 Factory Missions（`validation-contract.md` + 独立双层验证）、Devin（置信度预评估）、Kiro（EARS + PBT）、Google Jules（Planning Critic）与 Trae（Lakeview 摘要 + Test-Time Scaling 剪枝）。
 
 ## 5.1 核心领域对象与严格职责边界
 
@@ -822,7 +822,7 @@ stateDiagram-v2
 
 ## 12.3 Work-Centric 核心价值的科学证伪实验设计
 
-严格执行 [Kiana_Work_设计想法总览.md](../../Kiana_Work_设计想法总览.md) §6 的实证精神——**绝不凭感觉或只看“PM 上下文变短了多少”宣布胜利**，在 `kiana-evals` 接入真实模型后必须跑通以下对照实验：
+严格执行 [Kiana_Work_设计想法总览.md](../archive/Kiana_Work_设计想法总览.md) §6 的实证精神——**绝不凭感觉或只看“PM 上下文变短了多少”宣布胜利**，在 `kiana-evals` 接入真实模型后必须跑通以下对照实验：
 
 - **控制变量**：同一国产主力模型（如 DeepSeek 最新版）× 同一中等规模多模块真实仓库快照 × 同一组带多任务切换（A→B→A）与长程重构的基准题集 × 完全一致的外部独立机器验收套件。
 - **三组对照实验**：

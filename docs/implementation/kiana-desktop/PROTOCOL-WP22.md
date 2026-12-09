@@ -2,26 +2,27 @@
 
 本文是 WP21 v3 的 **consumer specification**。传输版本为 `v = 1`，语义版本为 `schema_version = 3`。[protocol/manifest.json](../../../protocol/manifest.json) 和 [protocol/fixtures/operation_map.json](../../../protocol/fixtures/operation_map.json) 是 wire 契约及操作映射的唯一权威。宿主 `--print-schema` 从 manifest 导出 schema。桌面生成类型时使用该导出。见 [schema.rs](../../../crates/kiana-host/src/schema.rs)。
 
-## stdio 与握手
+## 回环 HTTP 与握手
 
-主进程通过 stdin/stdout 与 sidecar 交换 UTF-8 JSONL，每行一个紧凑 JSON，LF 结尾，单行 JSON 上限 8 MiB。用 `kiana-json` 规范化序列化。stdout 专用于协议，脱敏诊断写 stderr 或日志。见 [framing.rs](../../../crates/kiana-session-core/src/work_protocol/framing.rs)和[宿主生命周期](../../../crates/kiana-host/src/lifecycle.rs)。
+原生壳为每个 sidecar 生成 32 随机字节的 bearer，经子进程环境变量 `KIANA_HOST_TOKEN` 注入 `kiana-host --protocol http --listen 127.0.0.1:0 --print-ready-json`。壳从 stdout 读取就绪帧，核对 PID、回环地址及 v3 schema。宿主 stderr 由壳收集诊断。 [sidecar 监管](../../../crates/kiana-desktop-core/src/sidecar/http.rs) · [宿主参数](../../../crates/kiana-host/src/cli.rs)
 
-主进程每次启动生成 32 随机字节的 token，经子进程环境变量 `KIANA_HOST_TOKEN` 注入宿主。宿主 CLI 的 `--token-env <VAR>` 选择变量名。token 只经内存、该环境变量和握手传递，禁止放进 argv、日志或 WebView。第一条命令为 `hello`，在 `params.protocol` 请求 `{min:1,max:1}`，在 `params.protocol_schema` 请求 `{min:3,max:3}`，以 `client.purpose` 标识 `desktop` 并在 `params.token` 提交同值。确认协商版本、capabilities 和 features 后才开放相应交互。错误 token 对应 `E_TOKEN_INVALID`，版本不兼容对应 `E_PROTOCOL_VERSION`，重复握手对应 `E_ALREADY_INITIALIZED`。桌面工作流要求 v3，legacy 投影留给兼容路径。见 [cli.rs](../../../crates/kiana-host/src/cli.rs)和 [manifest](../../../protocol/manifest.json)。
+受限主 WebView 通过 `get_daemon_endpoint` 获取 loopback HTTP、WebSocket 地址和内存中的 bearer。前端向 daemon 发 HTTP 请求，在 `Authorization` 请求头携带 bearer。JavaScript 仅向相同 loopback origin 发送请求。打开事件或终端 WebSocket 前，前端以 bearer 请求 `POST /events/ticket`，再将一次性票据放进 `?ticket=`。壳的其他原生命令可查询宿主状态、重启、读取日志、选择目录、报告同步状态和验证更新。 [WebView 客户端](../../../desktop/ui/src/api/kianaClient.ts) · [Tauri 命令](../../../desktop/src-tauri/src/commands.rs) · [窗口 CSP](../../../desktop/src-tauri/tauri.conf.json)
+
+WP21 请求走 `POST /rpc`。客户端先发送 `hello`，在参数中请求传输版本 1 和 schema 3，使用 `client.purpose = "daemon-rpc"`。`kiana-host` 的独立 stdio 入口仍以 JSONL 嵌入其他消费者。 [宿主 HTTP 路由](../../../crates/kiana-server/src/daemon/local_http.rs) · [WP21 manifest](../../../protocol/manifest.json)
 
 ## 前台同步与断线
 
-- 用 `ForegroundSnapshot` 建立基线，将 `watermark_seq` 作为 `last_seq`。快照包含 `schema_version`、`session_id`、`watermark_seq`、`focus`、`candidates`、`inbox_counts`、`work_views` 和 `incomplete`。无焦点使用 `{"resolution":"none"}`。
-- `ForegroundDelta` 含 `from_seq`、`to_seq` 和 `events`。五类事件为 `focus_changed`、`entry_appended`、`inbox_added`、`inbox_read`、`receipt_status_changed`。审批、验收及事实变更经 `entry_appended` 引用，再按需 `detail.read`。
-- 只有 `from_seq == last_seq` 才应用增量，再推进至 `to_seq`。重复事件按序号去重。遇到序号缺口、单批超过 500 个事件或 1 MiB、无法安全跳过的未知事件时，整批弃用并重取 `foreground.snapshot`。可安全跳过的事件保留水位推进。
-- 断线及重同步期间保留最后有效视图，显示水位并禁用写动作。恢复后以宿主新快照重建。命令提交用 schema 定义的幂等键及对应 CAS，回显以宿主结果为准。见 [WP22 v2](../../plans/plan/v2/WP22-desktop-mvp.v2.md)和 [WP23 v2](../../plans/plan/v2/WP23-desktop-v1.v2.md)。
+- IDE 事件通过带票据的 `GET /events` WebSocket 接收。客户端单独记录其 durable 水位。遇到缺口时，先从 `GET /events/latest` 恢复，再用该页的水位重新订阅。
+- WP21 会话事件通过 `POST /rpc?stream=1` 调用 `sessions.subscribe`，并以 SSE 接收结果。切换会话或重建基线时请求 `foreground.snapshot`，以 `watermark_seq` 初始化会话水位。
+- 两条流各自续传和重同步。Work 变更提交使用对应协议的幂等键及 CAS，回显以宿主响应为准。 [事件订阅与恢复](../../../desktop/ui/src/api/kianaClient.ts)
 
 ## 操作映射
 
-每行按 `operation_id` 查表，读取 `wire_command`、`tauri_invoke` 和 `v1_status`。相同 wire 方法可承载不同操作，`work.command` 还须校验 `command` 闭集。当前 fixture 有 34 条 `in`、8 条 `out`，无 `na` 行。
+每行按 `operation_id` 查表，读取 `wire_command` 和 `v1_status`。相同 wire 方法可承载不同操作，`work.command` 还须校验 `command` 闭集。当前 fixture 有 34 条 `in`、8 条 `out`，无 `na` 行。
 
 | `v1_status` | 消费方式 |
 |---|---|
-| `in` | 属于 v1 范围，使用登记映射及协商能力。空 `tauri_invoke` 表示该行没有登记直接调用。 |
+| `in` | 属于 v1 范围，按登记的 wire 方法及协商能力调用宿主。 |
 | `out` | 延后，展示只读或未接入状态。 |
 | `na` | 纯本地行为，无 wire 调用。计划中本地等待语义与映射表的 `Wait` 操作须各自按原条目理解。 |
 

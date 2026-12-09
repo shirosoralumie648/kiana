@@ -5,4 +5,8 @@ max-struct-bools = 4
 disallowed-methods = [
     { path = "serde_json::to_string", reason = "Use kiana-json for stable JSON serialization (CLAUDE.md, hard constraint #3)." },
     { path = "serde_json::to_string_pretty", reason = "Use kiana-json for stable JSON serialization (CLAUDE.md, hard constraint #3)." },
+    { path = "serde_json::to_vec", reason = "Use kiana-json for stable JSON serialization (CLAUDE.md, hard constraint #3)." },
+    { path = "serde_json::to_vec_pretty", reason = "Use kiana-json for stable JSON serialization (CLAUDE.md, hard constraint #3)." },
+    { path = "serde_json::to_writer", reason = "Use kiana-json for stable JSON serialization (CLAUDE.md, hard constraint #3)." },
+    { path = "serde_json::to_writer_pretty", reason = "Use kiana-json for stable JSON serialization (CLAUDE.md, hard constraint #3)." },
 ]

@@ -25,6 +25,7 @@ pub struct LocalPolicyCeiling {
     write_tools: BTreeSet<String>,
 }
 
+/// Invalid local workspace root in a mesh access policy.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MeshPolicyError {
     #[error("invalid resolved local workspace root: {0:?}")]
@@ -126,14 +127,17 @@ impl LocalPolicyCeiling {
 }
 
 impl EffectiveTaskAccess {
+    /// Returns the permissions granted within the target device’s ceiling.
     pub fn permissions(&self) -> &BTreeSet<MeshPermission> {
         &self.permissions
     }
 
+    /// Returns the workspace roots eligible for remote access.
     pub fn workspace_roots(&self) -> &BTreeSet<PathBuf> {
         &self.workspace_roots
     }
 
+    /// Returns the tool names eligible for remote write requests.
     pub fn write_tools(&self) -> &BTreeSet<String> {
         &self.write_tools
     }
@@ -214,6 +218,7 @@ pub struct E2eeReplayWindow {
 }
 
 impl E2eeReplayWindow {
+    /// Returns the most recent accepted sequence number, if any.
     pub fn last_accepted(&self) -> Option<u64> {
         self.last_accepted
     }

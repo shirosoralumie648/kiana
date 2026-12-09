@@ -5,7 +5,7 @@ export LC_ALL=C
 usage() {
     cat <<'HELP'
 Usage: install.sh [--version TAG] [--dry-run] [--help]
-Installs Kiana from the latest release or the requested tag.
+Installs kiana, kiana-rpc and kiana-host from a release archive.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
@@ -134,17 +134,19 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/kiana-install.XXXXXXXX")
 stage=''
 switch_dir=''
 new_release=''
-new_bin=false
+new_bins=()
 activated=false
 lock_dir=''
 target=''
 cleanup() {
-    local status=$?
+    local status=$? binary
     trap - EXIT
     set +e
     # If interrupted just after the rename, the published link owns the release.
     if ! $activated && [[ -n $target && $(readlink "$root/current" 2>/dev/null) != "$target" ]]; then
-        if $new_bin; then rm -f -- "$root/bin/kiana"; fi
+        for binary in ${new_bins[@]+"${new_bins[@]}"}; do
+            rm -f -- "$root/bin/$binary"
+        done
         if [[ -n $new_release ]]; then rm -rf -- "$new_release"; fi
     fi
     if [[ -n $switch_dir ]]; then rm -rf -- "$switch_dir"; fi
@@ -225,6 +227,13 @@ tar -xzf "$scratch/$archive" -C "$scratch/unpacked"
 payload=$scratch/unpacked
 if [[ -d $payload/${archive%.tar.gz} ]]; then payload=$payload/${archive%.tar.gz}; fi
 [[ -f $payload/kiana && -x $payload/kiana ]] || die "$archive does not contain an executable kiana"
+binaries=(kiana)
+for binary in kiana-rpc kiana-host; do
+    if [[ -f $payload/$binary ]]; then
+        [[ -x $payload/$binary ]] || die "$archive does not contain an executable $binary"
+        binaries+=("$binary")
+    fi
+done
 
 mkdir -p -- "$root"
 if command -v flock >/dev/null 2>&1; then
@@ -243,22 +252,28 @@ version=${asset_tag#v}
 target=releases/$version
 release=$root/$target
 [[ ! -e $root/current || -L $root/current ]] || die "expected a symlink: $root/current"
-if [[ -e $root/bin/kiana || -L $root/bin/kiana ]]; then
-    [[ -L $root/bin/kiana && $(readlink "$root/bin/kiana") == ../current/bin/kiana ]] ||
-        die "already exists: $root/bin/kiana"
-fi
+for binary in "${binaries[@]}"; do
+    if [[ -e $root/bin/$binary || -L $root/bin/$binary ]]; then
+        [[ -L $root/bin/$binary && $(readlink "$root/bin/$binary") == "../current/bin/$binary" ]] ||
+            die "already exists: $root/bin/$binary"
+    fi
+done
 
 stage=$(mktemp -d "$root/releases/.install.XXXXXXXX")
 if [[ -e $release || -L $release ]]; then
-    [[ ! -L $release && -f $release/bin/kiana && -x $release/bin/kiana && -f $release/.archive-sha256 ]] &&
+    [[ ! -L $release && -f $release/.archive-sha256 ]] &&
         [[ $(cat "$release/.archive-sha256") == "$expected" ]] ||
         die "existing release differs from $archive: $release"
+    for binary in "${binaries[@]}"; do
+        [[ -f $release/bin/$binary && -x $release/bin/$binary ]] ||
+            die "existing release differs from $archive: $release/bin/$binary"
+    done
 else
     mkdir -p "$stage/release/bin"
     chmod 755 "$stage/release" "$stage/release/bin"
-    cp -p -- "$payload/kiana" "$stage/release/bin/kiana"
-    if [[ -f $payload/kiana-rpc ]]; then cp -p -- "$payload/kiana-rpc" "$stage/release/bin/"; fi
-    if [[ -f $payload/kiana-host ]]; then cp -p -- "$payload/kiana-host" "$stage/release/bin/"; fi
+    for binary in "${binaries[@]}"; do
+        cp -p -- "$payload/$binary" "$stage/release/bin/"
+    done
     for meta in CHANGELOG.md LICENSE NOTICE; do
         if [[ -f $payload/$meta ]]; then cp -- "$payload/$meta" "$stage/release/bin/"; fi
     done
@@ -267,11 +282,13 @@ else
     mv -- "$stage/release" "$release"
 fi
 
-# The bin symlink is stable across upgrades, so one rename activates the release.
-if [[ ! -L $root/bin/kiana ]]; then
-    new_bin=true
-    ln -s ../current/bin/kiana "$root/bin/kiana"
-fi
+# Stable launchers share the current release pointer, so one rename activates the release.
+for binary in "${binaries[@]}"; do
+    if [[ ! -L $root/bin/$binary ]]; then
+        ln -s "../current/bin/$binary" "$root/bin/$binary"
+        new_bins+=("$binary")
+    fi
+done
 if [[ $(readlink "$root/current" 2>/dev/null || :) != "$target" ]]; then
     switch_dir=$(mktemp -d "$root/.activate.XXXXXXXX")
     ln -s "$target" "$switch_dir/current"

@@ -1,14 +1,12 @@
 # Hooks（钩子）
 
-本页讲什么：如何用 settings 里的 `hooks` 对象，在工具调用前后、权限拒绝、prompt 提交、会话开始/结束、回合结束和上下文压缩前后执行本地命令或 HTTP 请求；以及事件、matcher、退出码、JSON 输出契约、超时与排查方法。
-
-版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
+Kiana 1.0.0 通过 `kiana-policy` 在会话、模型、工具、审批和子代理的生命周期中执行钩子。可运行本地命令、发起 HTTP 请求，或调用模型评估一条结构化决策。 [钩子模块](../../crates/kiana-policy/src/hooks/mod.rs)
 
 ## 快速开始
 
 ### 最小配置
 
-把下面的 JSON 写进用户全局 settings（默认 `~/.kiana/agent/settings.json`），或项目里的 `.kiana/settings.json`（项目需已受信）：
+把下面的 JSON 写入用户 settings（默认 `~/.kiana/agent/settings.json`）或受信项目的 `.kiana/settings.json`。
 
 ```json
 {
@@ -29,7 +27,7 @@
 }
 ```
 
-保存后需要重新启动会话才会生效（`/reload` 当前不会重载 hooks，见“限制与排查”）。
+保存后重新启动 Kiana，以便重新读取配置并构建 hook runner。
 
 ### 一个可以阻断工具的 hook
 
@@ -109,9 +107,9 @@ echo "exit=$?"
 | User | `<agentDir>/settings.json`，默认 `~/.kiana/agent/settings.json` | 总是加载；`KIANA_CODING_AGENT_DIR` 可改 agent 目录 |
 | Project | `<cwd>/.kiana/settings.json` | 仅项目受信时加载 |
 | Local | `<cwd>/.kiana/settings.local.json` | 仅项目受信时加载；会话的 Local 配置层会读取其中的 `hooks` |
-| System / Managed / Enterprise | `/etc/kiana/*.json` | **当前实现不执行这里的 hooks**（`kiana-hooks` 没有 Managed 来源） |
+| System / Managed / Enterprise | 系统配置根下的 `settings.json`、`managed-settings.json`、`enterprise-settings.json`，Unix 为 `/etc/kiana`，Windows 为 `%ProgramData%\kiana` | 以 `Managed` 加载。 `Policy` 是保留的管理员来源名，与 `Managed` 同级 |
 
-`allowManagedHooksOnly`（顶层或 `permissions` 内，camelCase/snake_case 均可）为真时，当前实现会停用**全部** hooks，并写一条诊断；原因是还没有 managed hook 来源。这是当前的安全折衷，不是“只允许管理员 hook”。
+生效的 `allowManagedHooksOnly: true` 只保留管理员来源。策略层设置 `disableAllHooks: true` 时停用全部 Hooks。用户层停用设置保留管理员 Hooks。项目与 Local 来源还须通过工作区信任及适用的钩子内容审批。 [配置分层](../../crates/kiana-config/src/settings/layers.rs) · [会话注册](../../crates/kiana-session/src/agent_session/setup.rs)
 
 ### 顶层结构
 
@@ -140,7 +138,7 @@ echo "exit=$?"
 
 ### handler
 
-`type` 缺省为 `command`；当前只支持 `command` 和 `http` 两种。
+`type` 支持 `command`、`http` 和 `prompt`，缺省为 `command`。
 
 Command handler：
 
@@ -170,9 +168,19 @@ HTTP hook 的全局策略来自合并后的有效 settings（顶层键优先，�
 | `allowedHttpHookUrls` | string[] | URL 白名单；`*` 匹配任意字符、大小写不敏感、必须整串匹配。缺省不限制；`[]` 表示全部拒绝 |
 | `httpHookAllowedEnvVars` | string[] | 全局变量白名单；存在时与每个 hook 的 `allowedEnvVars` 取交集；缺省不额外限制 |
 
+Prompt handler 用模型评估本次事件。 `prompt` 是必填指令，`$ARGUMENTS` 展开为输入 JSON。未写占位符时会把输入追加到指令末尾。 `model` 缺省选用当前会话模型，可指定其他可用模型。模型须返回含布尔值 `ok` 的 JSON，可用字符串 `reason` 解释拒绝。 `timeout` 默认 30 秒，`statusMessage` 可设置运行期间的提示。配置前请确认输入数据适合发送给该模型。 [模型执行契约](../../crates/kiana-policy/src/hooks/prompt.rs)
+
+```json
+{
+  "type": "prompt",
+  "prompt": "Evaluate the submission according to the repository policy. Respond with a JSON object containing a boolean ok and an optional reason. Input: $ARGUMENTS",
+  "timeout": 30
+}
+```
+
 ## 事件类型
 
-当前实现有 10 个事件（`crates/kiana-hooks/src/event.rs`）：
+当前实现有 15 个事件。 [事件元数据](../../crates/kiana-policy/src/hooks/event.rs)
 
 | 事件 | 触发时机 | matcher 字段 | 退出码 2 的行为 | 纯文本 stdout 的去向 |
 | --- | --- | --- | --- | --- |
@@ -186,12 +194,17 @@ HTTP hook 的全局策略来自合并后的有效 settings（顶层键优先，�
 | `Stop` | 模型准备结束回合时 | 无 | 拒绝结束回合，让模型继续工作 | 忽略 |
 | `PreCompact` | 上下文压缩前 | `trigger`（`manual` / `auto`） | 手动压缩取消，自动压缩跳过 | `additionalContext`，追加到压缩指令 |
 | `PostCompact` | 上下文压缩成功后 | `trigger` | 忽略（只记警告） | `additionalContext`，进入下一次请求的 hidden context |
+| `ConfigChange` | 外部配置热加载应用前 | `source` | 阻止应用此次变更 | 忽略 |
+| `SubagentStart` | 子代理第一次模型请求前 | `agent_type` | 记录警告 | 追加到子代理上下文 |
+| `SubagentStop` | 子代理即将结束 | `agent_type` | 请求子代理继续 | 忽略 |
+| `PermissionRequest` | 工具审批卡弹出前 | `tool_name` | 拒绝工具请求 | 忽略 |
+| `Notification` | 向用户发出审批、空闲或后台任务提醒 | `notification_type` | 记录警告 | 忽略 |
 
-没有 matcher 字段的事件（`UserPromptSubmit`、`Stop`）对任何 matcher 都视为匹配。
+`UserPromptSubmit` 与 `Stop` 没有 matcher 字段，始终匹配。
 
 ### matcher 规则
 
-匹配对象是事件对应的字段值（工具名、`source`、`reason` 或 `trigger`）：
+匹配对象取自事件表所列的 matcher 字段。
 
 | matcher | 语义 |
 | --- | --- |
@@ -228,10 +241,16 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 | `tool_response` | `PostToolUse` | 形如 `{"content": …, "details": …, "isError": false}` |
 | `error` | `PostToolUseFailure` | 工具错误文本 |
 | `prompt` | `UserPromptSubmit` | 用户提交的 prompt（技能/模板展开后） |
-| `source` | `SessionStart` | `startup` / `reload` / `new` / `resume` / `fork` |
+| `source` | `SessionStart`、`ConfigChange` | 会话开始原因或配置来源 |
+| `file_path` | `ConfigChange` | 变更的配置文件 |
 | `reason` | `SessionEnd`、`PermissionDenied` | 结束或拒绝原因 |
 | `trigger` | `PreCompact`、`PostCompact` | `manual` / `auto` |
 | `custom_instructions` | `PreCompact`、`PostCompact` | 压缩自定义指令（若提供） |
+| `agent_id`、`agent_type` | `SubagentStart`、`SubagentStop` | 子代理 ID 和类型 |
+| `agent_transcript_path` | `SubagentStop` | 子代理记录路径 |
+| `stop_hook_active`、`last_assistant_message` | `Stop`、`SubagentStop` | 是否正因上一次钩子继续运行，以及最后的助手消息 |
+| `permission_suggestions` | `PermissionRequest` | 适用的权限建议 |
+| `message`、`notification_type` | `Notification` | 通知内容和类型 |
 
 工具事件缺少非空 `tool_name` 时，hook 执行返回错误；`PreToolUse` 对该错误 fail-closed（阻断工具调用）。
 
@@ -242,13 +261,13 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 | 退出码 | 效果 |
 | --- | --- |
 | `0` | 解析 stdout：空 → 无动作；`{` 开头 → 按 JSON 契约解析；其它 → 纯文本（仅部分事件作为 `additionalContext`） |
-| `2` | 对 `PreToolUse` / `UserPromptSubmit` / `Stop` / `PreCompact` 表示阻断；对 `PostToolUse` / `PostToolUseFailure` / `PermissionDenied` 把 stderr 作为模型反馈；其它事件只记警告 |
+| `2` | 对事件表中的可阻断事件表示阻断；对 `PostToolUse` / `PostToolUseFailure` / `PermissionDenied` 把 stderr 作为模型反馈；其它事件只记警告 |
 | 其它数字 | 警告，决策保持原样 |
 | 被信号终止 | 警告 |
 | 超时 | 警告；kill 整个进程组（Unix） |
 | 启动失败 | 警告 |
 
-退出码 2 时，stdout 里如果还有 JSON，其中的 `systemMessage`、`updatedInput`、`additionalContext` 等**非决策**字段仍会应用；对会产生阻断的事件（`PreToolUse` / `UserPromptSubmit` / `Stop` / `PreCompact`），最终决策固定为 deny，避免同一个 hook 的 deny 被计数两次。
+退出码 2 时，stdout 里如果还有 JSON，其中的 `systemMessage`、`updatedInput`、`additionalContext` 等**非决策**字段仍会应用；对会产生阻断的事件，最终决策固定为 deny，避免同一个 hook 的 deny 被计数两次。
 
 ### JSON 输出
 
@@ -291,10 +310,10 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语
 ### 决策合并与顺序
 
 - 多个 hook 的决策按 `deny > ask > allow > passthrough` 合并；`deny` 原因按执行顺序用换行拼接。
-- 同一事件的 hook 串行执行：来源顺序为 `local > project > user`，同一来源保持声明顺序。
+- 同一事件的 hook 串行执行，顺序为 `local` → `project` → `user` → 管理员来源，同一来源保持声明顺序。
 - `updatedInput` 是**整体替换**而非 merge，并顺序传给下一个 hook 的 stdin；最终参数会先经过扩展 `tool_call` 改写，再进入权限判断。最终决策为 deny 时工具不会执行，改写参数也不会被使用。
 - `permissionDecision: allow` 只能跳过权限层的 `Ask`，不能覆盖 deny 规则、灾难性命令检查或只读模式。
-- 每轮（turn）有 8 次 deny 上限：第 9 次起 deny 降级为 `ask` 并产生警告。`Stop` 的 `ask` 不会继续回合（否则 hook 可以无限拖住回合）。
+- 适用上限的拒绝每轮从第 9 次起降级为 `ask` 并产生警告。强制阻断和管理员拒绝按来源与执行策略保留。`Stop` 的 `ask` 不会继续回合（否则 hook 可以无限拖住回合）。
 - 递归深度上限为 5：hook 子进程的 `KIANA_HOOK_DEPTH` 是当前深度 +1，超过上限返回错误；`PreToolUse` 对该错误 fail-closed。
 - `continue: false` 的消费点因事件而异：`PreToolUse` 阻断并终止 run；`UserPromptSubmit` 报错不发送；`Stop` 结束回合；`PreCompact` 取消/跳过压缩；`PostCompact` 终止当前 run（压缩已提交）；`PostToolUse` 把 `stopReason` 追加到结果并终止；`SessionStart` / `SessionEnd` / `PermissionDenied` 只记录，不改变控制流。
 
@@ -311,7 +330,7 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语
 | --- | --- |
 | `KIANA_PROJECT_DIR` | 项目根 |
 | `KIANA_HOOK_EVENT` | 事件名 |
-| `KIANA_HOOK_SOURCE` | `local` / `project` / `user` |
+| `KIANA_HOOK_SOURCE` | `local` / `project` / `user` / `managed` / `policy` |
 | `KIANA_HOOK_DEPTH` | 当前深度 + 1 |
 
 - 输出：stdout/stderr 各自最多保留 64 KiB（保留前 64 KiB 并追加截断标记）；超时先杀进程组（Unix），再兜底杀直接子进程。
@@ -336,17 +355,17 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语
 
 ### 审计记录
 
-会话保留最近 256 条 hook 运行记录（内存环形缓冲），包含事件、来源、handler 类型、命令/URL 摘要、结果、退出码、HTTP 状态、耗时、是否 async 与警告。当前通过会话 API `hook_audit_records()` 读取（SDK/嵌入使用），**TUI 没有 `/hooks` 命令或审计面板**。
+会话保留最近 256 条 hook 运行记录（内存环形缓冲），包含事件、来源、handler 类型、命令/URL 摘要、结果、退出码、HTTP 状态、耗时、是否 async 与警告。嵌入宿主可通过会话 API `hook_audit_records()` 读取。TUI 输入 `/hooks` 可查看按事件分组的配置、来源、启用状态及最近一次运行结果，并跳转到相应事件。 [TUI 钩子面板](../../crates/kiana-interactive/src/components/hooks_dialog.rs)
 
 ### 配置诊断
 
-hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler、非法 timeout、被拒绝的 URL、未受信来源被丢弃等）保存在会话的配置诊断里，可通过 `settings_config_diagnostics()` 读取。当前 TUI 没有专门的 hooks 诊断面板。
+hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler、非法 timeout、被拒绝的 URL、未受信来源被丢弃等）保存在会话的配置诊断里，可通过 `settings_config_diagnostics()` 读取。排查时可结合 `/hooks` 的配置来源和策略状态。
 
 ### 常见问题排查
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
-| hook 完全不执行 | 事件名拼错；matcher 不匹配；项目未受信；`allowManagedHooksOnly: true`；改完 settings 没有重启 | 修正事件名/matcher；`--approve` 或信任项目；重启会话 |
+| hook 完全不执行 | 事件名拼错、matcher 不匹配、项目未受信、策略只允许管理员来源，或修改后尚未重启 | 修正事件名/matcher；`--approve` 或信任项目；重启会话 |
 | 决策没有生效 | stdout 不是以 `{` 开头的合法 JSON；字段类型不对；`hookEventName` 与当前事件不一致；在非 `PreToolUse` 事件上设置 `permissionDecision` / `updatedInput` | 用上面的“手动验证”命令检查 stdout；对照 JSON 契约 |
 | 工具被意外阻断 | 某个 matcher 组以退出码 2 结束；stderr 就是原因 | 检查所有匹配的 hook；临时把 matcher 收窄 |
 | 出现 `timed out` 警告 | `timeout` 太小或脚本卡住 | 调大 `timeout`（最大 3600 秒）；确认脚本不等待交互输入 |
@@ -355,7 +374,6 @@ hook 配置的宽松解析诊断（未知事件、非法 matcher、坏 handler�
 
 ## 限制与排查
 
-- **没有 managed/system hooks**：`HookSource` 只有 `Local` / `Project` / `User`；`allowManagedHooksOnly: true` 会停用全部 hooks，而不是只允许管理员 hooks。
 - **配置变更需要重启**：hook runner 在会话创建时构建，`/reload` 只重载 keybindings、extensions、skills、prompts、themes 和上下文文件，不会重载 hooks。
 - **async 仅 command**：`{"async": true}` 的 command hook 立即返回，结果只进审计，不参与本轮决策；没有全局并发上限；进程立刻退出时最后一条审计可能丢失。运行时返回 `{"async":true}` 再转后台的协议没有实现。
 - **HTTP 代理**：为保证 SSRF 校验可靠，HTTP hook 显式禁用环境代理，企业代理环境下不可用。

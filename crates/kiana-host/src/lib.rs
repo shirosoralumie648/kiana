@@ -7,9 +7,13 @@
 //! selects a transport from its command-line arguments, builds services for the
 //! selected workspace, and supervises the session until shutdown.
 //!
-//! Read `run` for command dispatch and the `lifecycle` module for startup and
-//! shutdown. Startup failures go to diagnostics on stderr, while protocol
-//! records are written through the selected transport.
+//! [`run`] dispatches commands parsed by `cli`. The `lifecycle` and `runtime`
+//! modules own transport startup and shutdown. `http` serves desktop clients,
+//! `ide` handles IDE integration, and `wp21` serves the control-plane protocol.
+//! The `sessions` module supplies session construction and attachment.
+//!
+//! Startup failures go to diagnostics on stderr. Each transport owns its
+//! protocol output, and session behavior lives in the session and server crates.
 
 mod cli;
 #[cfg(unix)]
@@ -28,7 +32,9 @@ use std::fmt;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-/// Parses the process arguments and runs the requested host mode; invalid arguments return exit code 2.
+/// Parses the process arguments and runs the requested host mode.
+///
+/// Invalid arguments return exit code 2.
 pub fn run() -> ExitCode {
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,

@@ -1,3 +1,5 @@
+//! Replay transport for sessions backed by recorded stream-JSON events.
+
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -71,11 +73,13 @@ impl ReplayTransport {
         Self::from_jsonl(content)
     }
 
+    /// Overrides the capabilities advertised by the replay session.
     pub fn capabilities(mut self, capabilities: ProtocolCapabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
 
+    /// Supplies the SDK options to use for replay.
     pub fn with_options(mut self, options: KianaOptions) -> Self {
         self.options = options;
         self

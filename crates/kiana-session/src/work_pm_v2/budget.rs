@@ -9,6 +9,7 @@ use super::{WorkProject, WorkProjectError};
 
 const WARNING_RATIO: f64 = 0.8;
 
+/// Current spending, reservations, limit, and warning state for governed Work.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorkBudgetStatus {
     pub limit_usd: f64,
@@ -147,6 +148,7 @@ impl Charge {
 }
 
 impl WorkProject {
+    /// Returns the budget after refreshing usage from Fleet workers.
     pub fn budget(&self) -> Result<WorkBudgetStatus, WorkProjectError> {
         let mut state = self.0.state.borrow_mut();
         state.budget.refresh(&self.0.fleet)?;

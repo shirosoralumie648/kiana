@@ -1,5 +1,7 @@
 # ADR-W05 Work、Run 与 AgentProfile 的版本绑定
 
+> 当前模块归属。持久化原语由 `kiana-core::storage` 提供，Work、Run 和 AgentProfile 的会话侧身份与恢复入口仍由 `kiana-session` 承载。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。现有 Work 请求和恢复路径已有 `profile_hash` 与绑定检查。跨版本稳定的哈希输入格式和无绑定旧记录的统一迁移政策在本 ADR 定义。

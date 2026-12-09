@@ -2,7 +2,7 @@
 
 本页讲什么：如何用 Markdown 技能（skills）、prompt 模板、主题（themes），以及如何安装、启用、禁用和排查扩展（extensions）与包（packages）。包是扩展、技能、prompt 模板和主题的分发单位；`kiana install` 把包写进 settings。
 
-版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自 `CARGO_PKG_VERSION`。
+版本说明：`kiana --version` 输出 workspace 包版本（当前 `1.0.0`），该值在编译期取自 `CARGO_PKG_VERSION`。
 
 ## 快速开始
 

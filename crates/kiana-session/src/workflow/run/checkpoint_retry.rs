@@ -1,3 +1,5 @@
+//! Retry policy for checkpoint I/O under transient contention.
+
 use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until};

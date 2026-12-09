@@ -16,6 +16,7 @@ pub struct WorkflowDefinition {
 }
 
 impl WorkflowDefinition {
+    /// Reads a UTF-8 workflow definition in YAML or JSON.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, WorkflowError> {
         Self::from_yaml(&std::fs::read_to_string(path)?)
     }
@@ -34,6 +35,7 @@ impl WorkflowDefinition {
         Ok(workflow)
     }
 
+    /// Parses YAML and validates the resulting workflow graph.
     pub fn from_yaml(yaml: &str) -> Result<Self, WorkflowError> {
         let yaml = kiana_json::strip_utf8_bom(yaml);
         if let Ok(value) = kiana_json::parse_native(yaml) {
@@ -42,11 +44,13 @@ impl WorkflowDefinition {
         Self::from_value(parse_workflow_yaml(yaml)?)
     }
 
+    /// Parses JSON and validates the resulting workflow graph.
     pub fn from_json(json: &str) -> Result<Self, WorkflowError> {
         let value = kiana_json::parse_native(json).map_err(|error| invalid(error.to_string()))?;
         Self::from_value(value)
     }
 
+    /// Validates a decoded workflow document and retains its source value.
     pub fn from_value(source: Value) -> Result<Self, WorkflowError> {
         let document: Document =
             serde_json::from_value(source.clone()).map_err(|error| invalid(error.to_string()))?;
@@ -54,14 +58,17 @@ impl WorkflowDefinition {
         Ok(Self { source, document })
     }
 
+    /// Returns the identifier declared in the workflow document.
     pub fn id(&self) -> &str {
         &self.document.id
     }
 
+    /// Borrows the source document used for validation and serialization.
     pub fn as_value(&self) -> &Value {
         &self.source
     }
 
+    /// Serializes the retained workflow document to JSON.
     pub fn to_json(&self) -> String {
         kiana_json::stringify_native_pretty(&self.source, 2)
     }
@@ -126,6 +133,7 @@ pub(super) struct Document {
     pub nodes: Vec<Node>,
 }
 
+/// Workflow outcome used to choose the next transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {

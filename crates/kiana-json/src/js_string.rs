@@ -1,7 +1,6 @@
 //! JS 的 `String(v)`、truthiness 与 typeof。
 //!
-//! 被 `kiana-mcp` 的 `toError`（`String(v)` 语义）、`kiana-chord` 的错误消息、`kiana-durable` 的
-//! 日志与 `kiana-tools` 的参数回显共同使用。实现必须逐字符对齐 JS：
+//! `kiana-mcp` 的 `toError` 和 `kiana-tools` 的参数回显使用这些 JS 转换规则。
 //!
 //! | 值 | `String(v)` |
 //! |---|---|

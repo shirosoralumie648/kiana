@@ -68,6 +68,15 @@ class CheckCpoRedlinesTests(unittest.TestCase):
         )
         self.assertTrue(all(finding["line"] == 1 for finding in report["violations"]))
 
+    def test_desktop_shell_sources_follow_strict_and_baseline_rules(self):
+        path = "desktop/src-tauri/src/nested/report.rs"
+        self.write(path, 'fn report() -> String { format!("schema is false") }\n')
+
+        self.run_guard("--init-baseline")
+        self.run_guard("--check")
+        report = json.loads(self.run_guard("--strict", "--json", expected_status=1))
+        self.assertEqual([finding["path"] for finding in report["violations"]], [path])
+
     def test_escaped_and_raw_literals_use_rust_string_semantics(self):
         self.write(LIBRARY, r'''
             const ROOT: &str = env!("CARGO_MANIFEST_DIR");

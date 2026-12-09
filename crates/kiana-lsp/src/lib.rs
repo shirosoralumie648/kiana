@@ -6,6 +6,12 @@
 //! work progress. Callers can normalize responses and preview workspace edits
 //! before applying them. Startup errors and unexpected process exits include
 //! diagnostics where available.
+//!
+//! [`config`] defines server discovery and configuration. [`manager`] owns server
+//! selection and lifecycle, [`client`] owns document state and requests, and
+//! [`jsonrpc`] handles message framing. [`normalize`] prepares responses for callers,
+//! and [`workspace_edit`] builds and applies edit plans. Callers choose when to
+//! apply edits and provide the surrounding workspace and permission policy.
 
 pub mod client;
 pub mod config;

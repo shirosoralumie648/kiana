@@ -3,7 +3,7 @@
 
 输出：
 - docs/internal/comment-audit/scan.csv：逐行清单（UTF-8 BOM，便于表格软件打开）
-- docs/internal/comment-audit/README.md：汇总、分类说明与高优先级样本
+- docs/internal/comment-audit/report.md：汇总、分类说明与高优先级样本
 
 分类：
 - A 约束型：把“与 TS 一致/逐字一致/保真”当作硬约束，最需要改写或删除。
@@ -13,21 +13,32 @@
 
 注意：这是启发式扫描，不做完整 Rust 词法分析；字符串里的 `//`、URL、
 代码块中的示例可能造成少量误报，A 类仍建议逐条人工确认。
+
+`--check` 检查 crates/*/src 中的 Rust 注释是否引用已删除的 crate。
+发现引用时返回 1，检查过程中不生成报告。
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import re
+import sys
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+
+# Keep the read-only check from creating an import cache beside the script.
+sys.dont_write_bytecode = True
+
+from check_architecture import RUST_LITERAL_OR_COMMENT, STRING_DELIMITER, block_comment_end
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_CSV = ROOT / "docs" / "internal" / "comment-audit" / "scan.csv"
 OUT_A_CSV = ROOT / "docs" / "internal" / "comment-audit" / "scan-A.csv"
 OUT_D_CSV = ROOT / "docs" / "internal" / "comment-audit" / "scan-D.csv"
-OUT_MD = ROOT / "docs" / "internal" / "comment-audit" / "README.md"
+OUT_MD = ROOT / "docs" / "internal" / "comment-audit" / "report.md"
 
 SKIP_DIRS = {
     "reference_project",
@@ -37,21 +48,17 @@ SKIP_DIRS = {
     ".cargo",
     "audit-work",
     "internal",
-}
-SKIP_FILES = {
-    # 由工作流 journal 汇总生成，内容不是代码注释，且会淹没真正的清单。
-    "docs/archive/UNVERIFIED.md",
-    # 本次审计自身的输出。
-    "docs/internal/comment-audit/scan.csv",
-    "docs/internal/comment-audit/scan-A.csv",
-    "docs/internal/comment-audit/scan-D.csv",
-    "docs/internal/comment-audit/README.md",
-    "docs/internal/comment-audit/reports/cleanup.md",
-    "docs/internal/comment-audit/unexpected-code.patch",
+    "archive",
 }
 
 # 只扫这些后缀；Rust 注释 + 文档 + Cargo 注释。
 SUFFIXES = {".rs", ".md", ".toml"}
+
+REMOVED_CRATE = re.compile(
+    r"(?<![A-Za-z0-9_-])kiana[-_](?:durable|chord|theme|permissions|hooks|rpc[-_]print|"
+    r"env[-_]client|headless[-_]protocol|compaction|export|ui[-_]kit|builtin[-_]extensions)"
+    r"(?![A-Za-z0-9_-])"
+)
 
 CONSTRAINT_PATTERNS = [
     ("必须与TS", re.compile(r"必须(与|和|同)\s*ts(?![A-Za-z])", re.I)),
@@ -209,9 +216,45 @@ def iter_files():
         rel = path.relative_to(ROOT).as_posix()
         if any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts):
             continue
-        if rel in SKIP_FILES:
-            continue
         yield path, rel
+
+
+def rust_comment_spans(source: str):
+    """Yield Rust comment spans while skipping quoted literals."""
+    position = 0
+    while match := RUST_LITERAL_OR_COMMENT.search(source, position):
+        start, end = match.span()
+        if match["line"]:
+            yield start, end
+        elif match["block"]:
+            end = block_comment_end(source, end)
+            yield start, end
+        elif match["hashes"] is not None:
+            delimiter = '"' + match["hashes"]
+            closing = source.find(delimiter, end)
+            end = len(source) if closing == -1 else closing + len(delimiter)
+        elif match["string"]:
+            end = next(
+                (token.end() for token in STRING_DELIMITER.finditer(source, end) if token[0] == '"'),
+                len(source),
+            )
+        position = end
+
+
+def check_removed_crates() -> int:
+    findings = 0
+    for path in sorted(ROOT.glob("crates/*/src/**/*.rs")):
+        source = path.read_text(encoding="utf-8")
+        if REMOVED_CRATE.search(source) is None:
+            continue
+        newline_offsets = [match.start() for match in re.finditer("\n", source)]
+        for start, end in rust_comment_spans(source):
+            for match in REMOVED_CRATE.finditer(source, start, end):
+                line = bisect_right(newline_offsets, match.start()) + 1
+                print(f"{path.relative_to(ROOT)}:{line}: removed crate reference {match[0]}")
+                findings += 1
+    print(f"removed_crate_references={findings}")
+    return int(findings > 0)
 
 
 def scan() -> list[Finding]:
@@ -406,7 +449,16 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     OUT_MD.write_text("\n".join(lines), encoding="utf-8")
 
 
-def main() -> None:
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="检查 Rust 注释对已删除 crate 的引用，不写入报告",
+    )
+    if parser.parse_args().check:
+        return check_removed_crates()
+
     files_scanned = sum(1 for _ in iter_files())
     findings = scan()
     write_csv(findings, OUT_CSV)
@@ -423,7 +475,8 @@ def main() -> None:
     print(f"csv_A={OUT_A_CSV.relative_to(ROOT)}")
     print(f"csv_D={OUT_D_CSV.relative_to(ROOT)}")
     print(f"markdown={OUT_MD.relative_to(ROOT)}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

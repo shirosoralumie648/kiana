@@ -422,43 +422,20 @@ kiana --export session.jsonl output.html
 
 ## daemon
 
-| Flag | 取值 | 说明 |
-| --- | --- | --- |
-| `--serve` | 无 | 运行 daemon 事件服务（SSE/WebSocket/REST），收到 SIGINT 后退出 |
-| `--serve-addr <host:port>` | 地址 | 默认 `127.0.0.1:0`（系统分配端口） |
-| `--serve-token <token>` | 字符串 | 覆盖自动生成的 bearer token；空串视为未提供 |
-| `--serve-control` | 无 | 启用配对的桌面宿主控制通道（Enable paired desktop host control） |
-
-启动：
-
-```bash
-kiana --serve --serve-token my-token
-```
-
-stderr 会打印监听地址、token 和端点列表。端点：
-
-| 端点 | 说明 |
+| 参数 | 作用 |
 | --- | --- |
-| `GET /events` | SSE；带 `Upgrade: websocket` 时为 WebSocket |
-| `GET /events/latest?limit=N` | 最新一页事件，`since` 可作为续传游标 |
-| `GET /healthz` | 健康检查，免鉴权，返回 `ok` |
-
-`/events` 与 `/events/latest` 需要 `Authorization: Bearer <token>`，或浏览器
-`EventSource`/WebSocket 使用的 `?token=<token>`。`/healthz` 有意免鉴权。
+| `--serve` | 启动会话事件服务，提供 SSE、WebSocket 和 HTTP 最新事件页 |
+| `--serve-addr <host:port>` | 只接受数字 loopback 地址，默认 `127.0.0.1:0` |
+| `--serve-token <token>` | 指定 bearer，省略或传空串时由系统随机源生成 |
+| `--serve-control` | 启用配对控制和 WP21 v3 RPC |
 
 ```bash
-ADDR=http://127.0.0.1:41365
-curl -s "$ADDR/healthz"                                  # ok
-curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
+kiana --serve --serve-addr 127.0.0.1:8787
 ```
 
-限制：
+从 stderr 读取实际监听地址和 bearer。 `GET /healthz` 可检查监听器。 `GET /events/latest` 使用 bearer 请求头，`GET /events` 也支持一次性票据。浏览器以 bearer 向 `POST /events/ticket` 申请票据，再用 `?ticket=` 连接事件流。使用 `?token=` 会被拒绝。
 
-- `--serve` 在非交互路径上会先做“必须有可用模型”的检查；没有模型时会在进入 daemon 分支前退出
-  `1`（服务管理器或重定向 stdin/stdout 启动属于这一类）。
-- token 只打印到 stderr，没有轮换或持久化；默认只监听 loopback。
-- 控制面仅允许回环绑定，拒绝非回环监听地址。详见 [安全边界](../../SECURITY.md#daemon-与-host)。
-- 事件 replay 有界（4096），长时间断线可能出现 gap。
+`--serve-control` 开启 `POST /pair` 和 `POST /rpc`。可以在无 TTY 或尚未配置模型时启动事件服务。模型请求需要可用模型和凭据。 [Daemon 端点与示例](daemon.md) · [安全边界](../../SECURITY.md#daemon-与-host)
 
 ### `kiana-host --protocol http`（Desktop IDE 本地宿主）
 
@@ -1083,7 +1060,7 @@ OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telem
 | `--allow` / `--deny` / `--ask` 报 `Invalid ... rule` | 检查括号闭合、glob 动作和模式、域名格式。已有诊断 code 时，按 [规则诊断](permissions.md#规则诊断) 定位 |
 | 没有配置权限却期望审批 | 默认 `workspace`：工作区内自动放行，区外/不可分析调用才询问；需要逐次询问请显式 `--permission-mode default` |
 | `--fork` / `--session-id` 报冲突 | 按“会话”一节的互斥规则去掉冲突项 |
-| `--serve` 启动失败 | 先确认有可用模型；再检查 `--serve-addr` 是否是合法的 `host:port` |
+| `--serve` 启动失败 | 检查 `--serve-addr` 是否为可绑定的数字 loopback 地址 |
 | daemon 的默认监听地址 | `127.0.0.1:0`，由系统分配端口。控制面与 `kiana-host --protocol http` 仅支持回环访问 |
 | `--export` 默认文件名不确定 | 本页不固化默认命名；需要稳定文件名时显式传第二个位置参数 |
 | `kiana doctor --bundle` 报目标已存在 | `--bundle` 只写入新路径，避免覆盖现有文件；请换用新文件名，或先用 `--bundle-preview` 预览 |

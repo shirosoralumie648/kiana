@@ -1,12 +1,14 @@
 # ADR-W11 双向 ACP 与 Protocol v3 的统一控制面
 
+> 当前模块归属。RPC、ACP 与 v3 控制实现位于 `kiana-server`。桌面使用 `kiana-desktop-core` 的 HTTP sidecar 监管连接本机宿主。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 Master PRD §3.1、§9.1、§12 `ACP-01` / `DESK-01` 与 §14.2。[Master PRD](../specs/KIANA_MASTER_PRD_v2.md)
 
 ## 背景与约束
 
-CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-rpc-print::acp::run_acp_stdio`。当前服务端协商 ACP v1 与 v2 基线，支持 `session/new`、`session/prompt`、`session/cancel`、流式更新和 `session/request_permission`，v2 还支持同连接的 `session/list`、`session/resume`、`session/close` 与内存中的重复 prompt 合并。ACP 的 `Session` 仍有 `active_turn`、等待队列、内存 history 和 `inserted` 映射，Protocol v3 `LiveTurns` 也有自己的执行预留。持久化重连幂等、完整 v1/v2 双向能力和外部 ACP Agent 纳管是本 ADR 的实施目标。[ACP stdio](../../crates/kiana-rpc-print/src/acp/mod.rs) · [当前 ACP 生命周期](../../crates/kiana-rpc-print/src/acp/session.rs) · [ACP 线格式](../../crates/kiana-rpc-print/src/acp/wire.rs) · [v3 轮次](../../crates/kiana-rpc-print/src/v3_control/turns.rs)
+CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-server::acp::run_acp_stdio`。当前服务端协商 ACP v1 与 v2 基线，支持 `session/new`、`session/prompt`、`session/cancel`、流式更新和 `session/request_permission`，v2 还支持同连接的 `session/list`、`session/resume`、`session/close` 与内存中的重复 prompt 合并。ACP 的 `Session` 仍有 `active_turn`、等待队列、内存 history 和 `inserted` 映射，Protocol v3 `LiveTurns` 也有自己的执行预留。持久化重连幂等、完整 v1/v2 双向能力和外部 ACP Agent 纳管是本 ADR 的实施目标。[ACP stdio](../../crates/kiana-server/src/acp/mod.rs) · [当前 ACP 生命周期](../../crates/kiana-server/src/acp/session.rs) · [ACP 线格式](../../crates/kiana-server/src/acp/wire.rs) · [v3 轮次](../../crates/kiana-server/src/v3_control/turns.rs)
 
 ## 架构决策
 
@@ -20,7 +22,7 @@ CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-rpc-print::acp:
    | `Turn` | `session/prompt`，v1 返回终态 `stopReason`，v2 返回稳定 `messageId`，随后投递状态和更新；`session/cancel` 取消本轮。 | 翻译为 `SessionPrompt` / `session.prompt` 和 `PromptAccepted.turn_id`，在该 Thread 下建立 v2 `messageId → turn_id`。`SessionInterrupt` / `session.interrupt` 绑定当前轮次；Run 与 attempt 的关联归 Owner，焦点改变后的旧写请求拒绝。 |
    | `Item` | agent 文本/思考增量、工具调用与结果、diff、plan、terminal、compact、可用命令及审批事件按协商能力投影为 `session/update` 或对应 RPC。 | 用 Turn、消息 ID、`tool_call_id` 或审批 ID 挂接已有事件，附 `seq`、`owner_epoch` 与脱敏证据引用。复用 `EventEnvelope` 的工作修订及序列水位。`tool_call/cancel`、`terminal/cancel` 和 `$/cancel_request` 分别指向已有 item、终端或请求，禁止扩大取消范围。 |
 
-   前台 Turn 可以 idle，后台 Work 由 `kiana-durable` 生命周期继续。ACP v2 的 Background Work 展示由真实 Work/Run 状态产生。连接 EOF 释放本连接订阅并结算其前台请求。已有后台 Worker 继续由耐久监管和租约处理。`session/load`、`session/delete`、认证、文件、终端与 `elicitation/create` 等新增能力先落 Owner，再对支持客户端开启。`locations: [{path,line}]` 从可公开的、规范化的受控路径构造，校验真实操作位置；Follow Mode 的元数据和代理 `title` 均无读写授权效力。[ADR-W07](ADR-W07.md) · [事件信封](../../crates/kiana-session-core/src/work_protocol/envelope.rs)
+   前台 Turn 可以 idle，后台 Work 由 `kiana-core::storage` 生命周期继续。ACP v2 的 Background Work 展示由真实 Work/Run 状态产生。连接 EOF 释放本连接订阅并结算其前台请求。已有后台 Worker 继续由耐久监管和租约处理。`session/load`、`session/delete`、认证、文件、终端与 `elicitation/create` 等新增能力先落 Owner，再对支持客户端开启。`locations: [{path,line}]` 从可公开的、规范化的受控路径构造，校验真实操作位置；Follow Mode 的元数据和代理 `title` 均无读写授权效力。[ADR-W07](ADR-W07.md) · [事件信封](../../crates/kiana-session-core/src/work_protocol/envelope.rs)
 
 3. ACP v2 `idempotencyKey` 绑定授权客户端身份、已验证 Thread、操作和规范化请求摘要，转入 v3 幂等入口，使用当前 Focus 校验。Owner 在首次模型或工具副作用前记录请求锚点和稳定 `turn_id` / `messageId`。同身份、同键、同内容返回原结果或进行中状态，内容变化返回幂等冲突。重连先复验身份、Owner 与工作区绑定，再按 epoch/水位补发。历史不可用时走 v3 Resync，提供当前快照，再从确认水位继续。旧键过期或无法证明曾否执行时返回显式冲突或过期并要求重新确认，禁止盲重放；v1 无可用重试键时仅用连接级请求相关性，断线后通过状态对账。重复投影 Delta 或事件按宿主 ID/序列去重。
 
@@ -38,12 +40,12 @@ CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-rpc-print::acp:
 
 | 现有落位 | 实施职责 |
 | --- | --- |
-| `kiana-rpc-print::acp::{run_acp_stdio, session, turn, projection, wire}` | 保留入口与 SDK 线格式，`Session` 的活跃轮次、队列和重放数据迁移为单一运行时许可及投影。`Publisher` 的权限回调接入同一个本地审批来源。可复用 SDK 连接层实现出站 ACP Client，版本兼容收敛在这一层。 |
-| `kiana-rpc-print::v3_control::{dispatcher, turns, live_adapter}`，`kiana-session-core::work_protocol::{commands, envelope, errors}` | `LiveTurns` 与 `LiveAdapter` 是现有 session prompt/interrupt 入口；将准入、关联、重放及 CAS 统一交给 Owner。使用 `ProtocolError` / `UiError` 的结构化诊断映射到 ACP，并保留 `EventEnvelope` 水位、原 source 与错误类别。 |
+| `kiana-server::acp::{run_acp_stdio, session, turn, projection, wire}` | 保留入口与 SDK 线格式，`Session` 的活跃轮次、队列和重放数据迁移为单一运行时许可及投影。`Publisher` 的权限回调接入同一个本地审批来源。可复用 SDK 连接层实现出站 ACP Client，版本兼容收敛在这一层。 |
+| `kiana-server::v3_control::{dispatcher, turns, live_adapter}`，`kiana-session-core::work_protocol::{commands, envelope, errors}` | `LiveTurns` 与 `LiveAdapter` 是现有 session prompt/interrupt 入口；将准入、关联、重放及 CAS 统一交给 Owner。使用 `ProtocolError` / `UiError` 的结构化诊断映射到 ACP，并保留 `EventEnvelope` 水位、原 source 与错误类别。 |
 | `kiana-session::agent_session::AgentSession`，`kiana-session::subagent::{runtime, permissions, runner}` | 复用原生会话、Context Compiler、Approval Broker 和 Work/Run 权威。外部 Harness 通过上层注入的执行接口返回结果，`kiana-session` 和 `kiana-agent-core` 不反向依赖 RPC 或桌面。 |
-| `kiana-coding-agent/src/app/acp_runtime.rs`、`kiana-host::lifecycle`、`kiana-desktop-core::host_link::HostLink` / `sidecar` | CLI、host 与桌面入口共用传输适配和受信 runtime 构造。Desktop 断线隐去写入，保留只读与序列水位，重接后 Resync。 |
+| `kiana-coding-agent/src/app/acp_runtime.rs`、`kiana-host::lifecycle`、`kiana-desktop-core::sidecar::HostLink` / `sidecar` | CLI、host 与桌面入口共用传输适配和受信 runtime 构造。Desktop 断线隐去写入，保留只读与序列水位，重接后 Resync。 |
 
-[CLI ACP 接线](../../crates/kiana-coding-agent/src/app/acp_runtime.rs) · [Host 生命周期](../../crates/kiana-host/src/lifecycle.rs) · [v3 Live 适配器](../../crates/kiana-rpc-print/src/v3_control/live_adapter.rs) · [HostLink](../../crates/kiana-desktop-core/src/host_link.rs) · [架构分层](../../ARCHITECTURE.md)
+[CLI ACP 接线](../../crates/kiana-coding-agent/src/app/acp_runtime.rs) · [Host 生命周期](../../crates/kiana-host/src/lifecycle.rs) · [v3 Live 适配器](../../crates/kiana-server/src/v3_control/live_adapter.rs) · [HostLink](../../crates/kiana-desktop-core/src/sidecar/http.rs) · [架构分层](../../ARCHITECTURE.md)
 
 ## 兼容性与回滚
 
@@ -55,11 +57,11 @@ CLI `run_acp_mode` 与 `kiana-host` `serve_acp` 已共享 `kiana-rpc-print::acp:
 当前仓库回归入口分别覆盖 v1/v2 stdio、真实 `kiana-host` 初始化、v3 调度、CAS 及旧控制面兼容。
 
 ```bash
-cargo test -p kiana-rpc-print --test acp_stdio
+cargo test -p kiana-server --test acp_stdio
 cargo test -p kiana-host --test host_acp
-cargo test -p kiana-rpc-print --test protocol_v3_dispatch
-cargo test -p kiana-rpc-print --test protocol_v3_leases_and_cas
-cargo test -p kiana-rpc-print --test protocol_v3_legacy_compat
+cargo test -p kiana-server --test protocol_v3_dispatch
+cargo test -p kiana-server --test protocol_v3_leases_and_cas
+cargo test -p kiana-server --test protocol_v3_legacy_compat
 ```
 
 发布 `ACP-01` 须使用真实 `kiana --acp` 与标准 v1/v2 客户端测试，并在 Zed、JetBrains、Neovim、VS Code 的已声明组合实机验证。跨重连重放同一 v2 prompt、旧键与冲突键、审批等待期间按粒度取消、跨端并发 Focus CAS、子会话权限边界、终端/文件回调、Follow `locations` 和真实外部 Agent Worktree 执行逐项检查。`DESK-01` 在同一宿主验证 Sidecar 断连后的只读与按水位恢复，同时从 ACP 观察同一 Turn 与 Work 的投影。记录真实二进制、客户端版本、运行命令、退出码及无密钥事件轨迹。本切片验收为文档检查，这组产品门禁为 `UNVERIFIED`。

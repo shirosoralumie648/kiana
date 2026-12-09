@@ -1,3 +1,5 @@
+//! Live Work run controls and the execution state behind them.
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};

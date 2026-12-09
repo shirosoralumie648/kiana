@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     @'
 Usage: install.ps1 [-Version TAG] [-DryRun] [-Help]
-Installs Kiana from the latest release or the requested tag.
+Installs kiana, kiana-rpc and kiana-host from a release archive.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
@@ -127,7 +127,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ("kiana-install." + [Guid]::NewG
 $stage = $null
 $lock = $null
 $newRelease = $null
-$newLauncher = $null
+$newLaunchers = @()
 $activated = $false
 try {
     [IO.Directory]::CreateDirectory($scratch) | Out-Null
@@ -197,6 +197,9 @@ try {
     if (-not [IO.Directory]::Exists($payload)) { $payload = $unpacked }
     $executable = Join-Path $payload 'kiana.exe'
     if (-not [IO.File]::Exists($executable)) { throw "$archiveName does not contain kiana.exe" }
+    $binaries = @('kiana', 'kiana-rpc', 'kiana-host') | Where-Object {
+        [IO.File]::Exists((Join-Path $payload "$_.exe"))
+    }
 
     [IO.Directory]::CreateDirectory($root) | Out-Null
     $lock = [IO.File]::Open(
@@ -206,25 +209,31 @@ try {
     $releases = Join-Path $root 'releases'
     $bin = Join-Path $root 'bin'
     $current = Join-Path $root 'current'
-    $launcher = Join-Path $bin 'kiana.cmd'
     $releaseVersion = $assetTag -creplace '\Av', ''
     $release = Join-Path $releases $releaseVersion
     [IO.Directory]::CreateDirectory($releases) | Out-Null
     [IO.Directory]::CreateDirectory($bin) | Out-Null
 
-    # A stable command launcher reads the current release pointer on each invocation.
-    $launcherText = @'
+    # Stable launchers share the current release pointer.
+    $launcherTemplate = @'
 @echo off
 setlocal
 set "kiana_version="
 set /p "kiana_version=" < "%~dp0..\current"
 if not defined kiana_version exit /b 1
-"%~dp0..\releases\%kiana_version%\bin\kiana.exe" %*
+"%~dp0..\releases\%kiana_version%\bin\@BIN@.exe" %*
 exit /b %errorlevel%
 '@
-    $launcherText = ($launcherText -replace '\r?\n', "`r`n") + "`r`n"
-    if ([IO.File]::Exists($launcher) -and [IO.File]::ReadAllText($launcher) -cne $launcherText) {
-        throw "Already exists: $launcher"
+    $launcherTemplate = ($launcherTemplate -replace '\r?\n', "`r`n") + "`r`n"
+    $launchers = [ordered]@{}
+    foreach ($binary in $binaries) {
+        $launcher = Join-Path $bin "$binary.cmd"
+        $launcherText = $launcherTemplate.Replace('@BIN@', $binary)
+        if ([IO.Directory]::Exists($launcher) -or
+            ([IO.File]::Exists($launcher) -and [IO.File]::ReadAllText($launcher) -cne $launcherText)) {
+            throw "Already exists: $launcher"
+        }
+        $launchers[$launcher] = $launcherText
     }
     if ([IO.Directory]::Exists($current)) { throw "Expected a release pointer file: $current" }
 
@@ -232,16 +241,24 @@ exit /b %errorlevel%
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     if ([IO.Directory]::Exists($release)) {
         $marker = Join-Path $release '.archive-sha256'
-        if (-not [IO.File]::Exists((Join-Path $release 'bin\kiana.exe')) -or
-            -not [IO.File]::Exists($marker) -or [IO.File]::ReadAllText($marker).Trim() -cne $expected) {
+        if (-not [IO.File]::Exists($marker) -or [IO.File]::ReadAllText($marker).Trim() -cne $expected) {
             throw "Existing release differs from ${archiveName}: $release"
+        }
+        foreach ($binary in $binaries) {
+            $installed = Join-Path $release "bin\$binary.exe"
+            if (-not [IO.File]::Exists($installed)) {
+                throw "Existing release differs from ${archiveName}: $installed"
+            }
         }
     } else {
         $stagedRelease = Join-Path $stage 'release'
         $stagedBin = Join-Path $stagedRelease 'bin'
         [IO.Directory]::CreateDirectory($stagedBin) | Out-Null
-        [IO.File]::Copy($executable, (Join-Path $stagedBin 'kiana.exe'))
-        foreach ($name in @('kiana-rpc.exe', 'kiana-host.exe', 'CHANGELOG.md', 'LICENSE', 'NOTICE')) {
+        foreach ($binary in $binaries) {
+            $name = "$binary.exe"
+            [IO.File]::Copy((Join-Path $payload $name), (Join-Path $stagedBin $name))
+        }
+        foreach ($name in @('CHANGELOG.md', 'LICENSE', 'NOTICE')) {
             $source = Join-Path $payload $name
             if ([IO.File]::Exists($source)) {
                 [IO.File]::Copy($source, (Join-Path $stagedBin $name))
@@ -252,12 +269,13 @@ exit /b %errorlevel%
         $newRelease = $release
     }
 
-    if (-not [IO.File]::Exists($launcher)) {
+    foreach ($launcher in $launchers.Keys) {
+        if ([IO.File]::Exists($launcher)) { continue }
         $stagedLauncher = Join-Path $bin ('.kiana.' + [Guid]::NewGuid() + '.tmp')
         try {
-            [IO.File]::WriteAllText($stagedLauncher, $launcherText, [Text.Encoding]::ASCII)
+            [IO.File]::WriteAllText($stagedLauncher, $launchers[$launcher], [Text.Encoding]::ASCII)
             [IO.File]::Move($stagedLauncher, $launcher)
-            $newLauncher = $launcher
+            $newLaunchers += $launcher
         } finally {
             [IO.File]::Delete($stagedLauncher)
         }
@@ -278,10 +296,12 @@ exit /b %errorlevel%
         }
     }
     $activated = $true
-    "Installed Kiana $releaseVersion at $launcher"
+    "Installed Kiana $releaseVersion at $(Join-Path $bin 'kiana.cmd')"
 } finally {
     if (-not $activated) {
-        if ($newLauncher) { Remove-Item -LiteralPath $newLauncher -Force -ErrorAction SilentlyContinue }
+        foreach ($launcher in $newLaunchers) {
+            Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue
+        }
         if ($newRelease) { Remove-Item -LiteralPath $newRelease -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }

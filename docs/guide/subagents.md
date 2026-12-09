@@ -1,12 +1,20 @@
 # 子代理
 
-## 本页讲什么
+## 定义与委派
 
 子代理（subagent）是由父会话派生出的独立代理实例：它有自己的 system prompt、工具集合、transcript、turn/token 预算和终态，运行结束后把结构化结果交回调用方。本页说明 Kiana 当前版本中子代理的定义方式、创建与恢复协议、权限收窄、结果格式、工作区隔离和后台任务边界。
 
 > **当前状态（先读这一节）**：`kiana-session` 已实现子代理运行时（`crates/kiana-session/src/subagent/`）、定义加载器和 opt-in 的 `task` 工具。普通文件操作工具默认激活，但 `task` 默认不激活；在 CLI/TUI 中通过 `--tools +task` 或 settings 的 `defaultTools` 加上 `task` 后，模型可按任务委派子代理。没有独立的子代理 CLI 子命令。下面的“快速开始”先介绍通用宿主 API；只使用 CLI/TUI 时，启用 `task` 即可使用内置或自定义定义。
 
-版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
+版本说明：`kiana --version` 输出 workspace 包版本（当前 `1.0.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
+
+## Work 中的 Fleet、RoleCharter 与工作流
+
+需要围绕同一个 Work 分派多个角色时，可用 Fleet 从 WorkEngine 查看代理树、派发任务和接收回执。子代理仍各有运行身份、记录和结束状态。TUI 用 `/fleet` 检查代理树，用 `/workflow list`、`/workflow start <definition>` 和 `/workflow status <id>` 操作工作流。Desktop 的 Fleet 区域还提供角色授权书及工作流编辑。 [Fleet 实现](../../crates/kiana-session/src/fleet/mod.rs) · [TUI 命令](../../crates/kiana-interactive/src/interactive_mode/commands/panels/work_engine.rs)
+
+`RoleCharter` 是为单次委派提供的角色授权书。它记录签发者、基础角色模板、专业领域、任务、项目规范、风险、冻结接口及交付和验收要求。可选覆盖项收窄工具、写入范围、权限模式和预算，也可在授权范围内选择模型及思考级别。接收方先验证授权上限和验收 ID，再把通过验证的指令加入子代理的动态上下文。正文有 400 token 估算上限。 [授权书](../../crates/kiana-session/src/role_charter.rs) · [Fleet 授权边界](../../crates/kiana-session/src/fleet/authority.rs)
+
+DAG 工作流将节点依赖、代理任务与人工门编排在同一份定义中。命名定义位于 `.kiana/workflows/<id>.yaml`，启动前会校验节点及图结构。运行时记录状态与检查点，支持查询、等待人工决定、取消和恢复。 [工作流定义](../../crates/kiana-session/src/workflow/definition.rs) · [依赖图校验](../../crates/kiana-session/src/workflow/graph.rs)
 
 ## 快速开始（宿主 API）
 
@@ -170,7 +178,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 | `read` | 原始名精确匹配；内建 `read` |
 | `builtin:*` | 全部内建工具 |
 | `mcp:github:*` | 某个 MCP server 的全部工具 |
-| `mcp__github__*` | 同上，兼容 `kiana-permissions` 的规则写法 |
+| `mcp__github__*` | 同上，兼容 `kiana-policy` 的规则写法 |
 | `plugin:ci:*` | 某个插件的全部工具 |
 
 规则：

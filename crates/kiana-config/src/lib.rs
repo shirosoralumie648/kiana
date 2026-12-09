@@ -55,9 +55,9 @@
 //!
 //! # 核心模块与类型
 //!
-//! - `settings`：`SettingsManager` 持有 global（`<agent-dir>/settings.json`）与 project
-//!   （`<cwd>/.kiana/settings.json`）两个作用域的内存快照，getter 同步读，setter 进入
-//!   异步串行写队列；`schema` 定义 `Settings` 与宽松解析，`storage` 负责文件锁与读写，
+//! - `settings` 的 `SettingsManager` 合并管理员、用户、项目和本地设置层。getter 同步读取
+//!   有效快照，setter 同步写回可编辑的用户层或项目层。
+//!   `schema` 定义 `Settings` 与宽松解析，`storage` 负责文件锁与读写。
 //!   `migrations` 负责旧格式迁移，`diagnostics` 汇总加载问题，`tools` 与 `compaction`
 //!   是派生设置。
 //! - `models`：`runtime::ModelRuntime` 是组合层（内置 provider + models.json + 扩展注册 +
@@ -97,19 +97,15 @@
 //!    `AuthStorage::create_default()`——此外加载 models.json、选择 `ModelsStore`，
 //!    并为内置 provider 包装远端目录（radius 保持原样，OpenRouter 走个性化目录）；
 //!    随后 `resolver` 根据 CLI 参数与设置里的默认模型选出模型。
-//! 5. 运行期：设置 getter 同步读快照；setter 同步更新内存快照并标记本会话修改过的
-//!    字段后入队持久化——在 tokio 运行时内由后台 worker 串行写盘，没有运行时的同步
-//!    上下文则由调用线程就地排空队列完成同步写盘（见 `settings::storage` 的 `//!`）；
+//! 5. 运行期设置 getter 读取有效快照。setter 在状态锁内组装候选设置，比较磁盘指纹，
+//!    再原子写回修改过的字段。写回成功后发布新快照，冲突或写入失败时保留原快照。
 //!    模型目录刷新与凭据操作经 `ModelRuntime` 暴露；`CacheWarmer` 由
 //!    `kiana-session::sdk` 装配并在请求路径上调用 `start`（见 `cache` 模块文档）。
 //!
 //! # 边界与失败模式
 //!
-//! - **设置写盘不向调用方抛错**：加载与写盘失败进入错误队列，由
-//!   `SettingsManager::drain_errors` 取走；`reload` 失败时保留该作用域上一次的值。
-//!   同步返回 `Result` 的是非法设置值（getter / 嵌套 setter 的 `SettingsValueError`）
-//!   与项目未受信时写项目设置（`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`）；文件 I/O 与解析
-//!   失败不走同步返回。
+//! - 设置加载错误可通过 `SettingsManager::drain_errors` 获取，`reload` 失败时保留对应层
+//!   上一次的值。返回 `Result` 的 setter 同步报告写入错误，其余 setter 将错误放入队列。
 //! - **models.json 损坏不阻断启动**：首次刷新失败会让 `ModelRuntime::create` 返回
 //!   `Err`，但 models.json 的读取/解析错误不会；它保存在 `ModelConfig` 中，由
 //!   `ModelRuntime::get_error` 暴露。

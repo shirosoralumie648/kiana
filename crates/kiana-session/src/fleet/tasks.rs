@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::scope::{overlaps, validate_scope, within};
 use super::{AgentId, Fleet, FleetError, FleetInner};
 
+/// Task definition with dependencies and a bounded write scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub id: String,
@@ -17,6 +18,7 @@ pub struct TaskSpec {
     pub write_scope: Vec<String>,
 }
 
+/// Task board entry with ownership and outcome state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetTask {
     pub spec: TaskSpec,
@@ -26,6 +28,7 @@ pub struct FleetTask {
     pub note: Option<String>,
 }
 
+/// Shared task state used to coordinate agent ownership and dependencies.
 #[derive(Debug, Clone, Default)]
 pub struct TaskBoard(
     Rc<RefCell<BTreeMap<String, FleetTask>>>,
@@ -33,6 +36,7 @@ pub struct TaskBoard(
 );
 
 impl TaskBoard {
+    /// Registers a task after validating its identity, dependencies, and scope.
     pub fn create(&self, spec: TaskSpec) -> Result<(), FleetError> {
         let mut board = self.0.borrow_mut();
         if spec.id.trim().is_empty()
@@ -140,10 +144,12 @@ impl TaskBoard {
         Ok(())
     }
 
+    /// Updates the task note as the agent that owns the task.
     pub fn update_note(&self, id: &str, agent: AgentId, note: String) -> Result<(), FleetError> {
         self.with_owned(id, agent, |task| task.note = Some(note))
     }
 
+    /// Marks the task complete as the agent that owns it.
     pub fn complete(&self, id: &str, agent: AgentId, note: String) -> Result<(), FleetError> {
         self.with_owned(id, agent, |task| {
             task.completed = true;
@@ -151,6 +157,7 @@ impl TaskBoard {
         })
     }
 
+    /// Returns a snapshot of tasks currently on the board.
     pub fn list(&self) -> Vec<FleetTask> {
         self.0.borrow().values().cloned().collect()
     }

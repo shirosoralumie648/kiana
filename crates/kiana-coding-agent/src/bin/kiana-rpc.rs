@@ -1,4 +1,9 @@
-//! Process entry point for `kiana-rpc`. Its default mode is RPC over stdio.
+//! Process entry point for `kiana-rpc`, which selects stdio RPC by default.
+//!
+//! Handles standalone help and version flags, configures the process, and calls
+//! `kiana_coding_agent::main` on a current-thread runtime. The library supplies
+//! the RPC dispatcher and session services. This wrapper flushes process output
+//! before returning, and tracing writes to stderr to preserve stdout framing.
 
 use std::process::ExitCode;
 

@@ -206,8 +206,7 @@ fn replays_the_reference_daemon_session() {
             }
             let mut wanted = expected["result"].clone();
             if op == "hello" {
-                // The version is the npm package version (`KIANA_ENV_VERSION` when injected, else the
-                // `NPM_VERSION` literal in build.rs; tests/version.rs pins it to package.json).
+                // The build version varies by release. tests/version.rs checks the daemon's value.
                 assert!(actual["version"].is_string());
                 assert_eq!(actual["protocol"], wanted["protocol"]);
                 for key in ["os", "arch", "separator", "driveCwds"] {

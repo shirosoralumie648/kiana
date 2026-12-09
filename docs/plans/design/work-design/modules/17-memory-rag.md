@@ -783,7 +783,7 @@ pub struct Grant {
 
 | 编号 | 来源 | locator | 状态 | 备注 |
 |---|---|---|---|---|
-| [1] | 用户设计想法总览 | `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md:14,27,42,44,49` | 已核实（本地文档） | 用户原话与边界 |
+| [1] | 用户设计想法总览 | `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md:14,27,42,44,49` | 已核实（本地文档） | 用户原话与边界 |
 | [2] | Kiana 记忆/会话现状基线 | `crates/kiana-memory/src/entry.rs:197-214`；`recall.rs:36-51,411-467`；`config.rs:43-47`；`memory_wiring.rs:326-330,437-440,930-999,1010-1013,1236-1306`；`tool_loadout.rs:417-424`；`run.rs:336-372`；`request.rs:336-359,466-507`；`extract.rs:131-171,972,1038-1097`；`store.rs:538-539,766`；`service.rs:231,369-401`；`work_context.rs:717-747`；`WORK-DOMAIN-MODEL.md`；`CONTEXT-INVARIANTS.md` I6/I7 | 已核实（本地代码逐行） | 现状差距表 G1–G13 |
 
 ### 开源实现（本地 reference_project）

@@ -1205,9 +1205,9 @@ pub enum AcceptanceEvent {
 
 [53] Kiana 本地代码：`crates/kiana-session/src/agent_session/work_api.rs:115-141,153-182,337,357-428,431-456`；`crates/kiana-session/src/agent_session/work_lifecycle.rs:628-650`；`crates/kiana-session/src/acceptance.rs:551-640`；`crates/kiana-session/src/subagent/verify.rs:111-131`；`crates/kiana-session/src/subagent/work_store.rs:413-470,960-962,980-1025,1723-1743`；`crates/kiana-session/src/subagent/work.rs:116-140`；`crates/kiana-session/src/subagent/result.rs:546-549`；`crates/kiana-session/src/work_context.rs:881-922`；`crates/kiana-rpc-print/src/rpc_mode.rs:333,1501`；`crates/kiana-session/src/panel_commands.rs:284`；`crates/kiana-sandbox/src/policy.rs`（`SandboxPolicy`/`read_only_subpaths`）；`crates/kiana-evals`（harness/native/docker/report）. 已核实（本文写作时抽查）.
 
-[54] Kiana_Work_设计想法总览.md. locator: `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`（用户原话：提交≠接受；测试绑定受检产物/运行身份/环境；旧 Run 晚到作为历史；组合版本验收；独立可为受控测试+可信回执；事实三态；三臂评测指标）. 已核实.
+[54] Kiana_Work_设计想法总览.md. locator: `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`（用户原话：提交≠接受；测试绑定受检产物/运行身份/环境；旧 Run 晚到作为历史；组合版本验收；独立可为受控测试+可信回执；事实三态；三臂评测指标）. 已核实.
 
-[55] Kiana_Work_对话记录.md. locator: `/home/ctyun/code/kiana/Kiana_Work_对话记录.md`（用户原话：验收治理、Work Agent 作为 judge 的风险“最大风险不是上下文太短，而是汇报把关键事实压没了”、三臂评测）. 已核实.
+[55] Kiana_Work_对话记录.md. locator: `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md`（用户原话：验收治理、Work Agent 作为 judge 的风险“最大风险不是上下文太短，而是汇报把关键事实压没了”、三臂评测）. 已核实.
 
 ### 7.4 附录：未核实来源（不支撑任何决策，仅列出调研缺口）
 

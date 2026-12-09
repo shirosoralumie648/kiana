@@ -2,11 +2,7 @@
 
 以下命令从仓库根目录运行。根 Cargo 工作区包含 `kiana-host` 与 `kiana-desktop-core`，通过 `exclude = ["desktop"]` 隔离 Tauri 2。产品窗口渲染 `desktop/ui` 的 SolidJS `<LiveWorkbench />`，由 `desktop/src-tauri` 的壳监管本地宿主。Rust 工具链和各平台 WebView 依赖见 [根清单](../../../Cargo.toml)与[发布工作流](../../../.github/workflows/release.yml)。
 
-在本仓库的构建环境中，先设置统一的 Cargo 产物目录。后续 Cargo、门禁和打包命令沿用同一组环境变量。
-
-```bash
-export CARGO_TARGET_DIR=/data/cargo-target CARGO_INCREMENTAL=0
-```
+可以设置 `CARGO_TARGET_DIR` 复用已有 Cargo 构建产物。以下显式宿主路径使用 `${CARGO_TARGET_DIR:-target}`。跨工作区共用产物时可指定绝对路径。
 
 ## 前端构建与检查
 
@@ -30,7 +26,7 @@ cargo test --locked -p kiana-host -p kiana-desktop-core
 cargo test --locked --manifest-path desktop/Cargo.toml
 cargo run --locked -p kiana-host -- --print-schema
 cargo run --locked --manifest-path desktop/Cargo.toml -p kiana-desktop-shell -- \
-  --smoke --host-bin "$CARGO_TARGET_DIR/debug/kiana-host"
+  --smoke --host-bin "${CARGO_TARGET_DIR:-target}/debug/kiana-host"
 ```
 
 默认桌面 Rust 测试无需 WebView。无窗口 `--smoke` 验证内嵌 schema、CSP、七个原生命令和窗口权限。传入 `--host-bin` 时还调用该二进制的 `--print-schema` 比对。根工作区 Tauri 隔离检查由 `desktop/scripts/check-root-workspace.sh` 提供，完整门禁涵盖协议生成、审批和 i18n。
@@ -42,7 +38,7 @@ Linux 需要 WebKitGTK 4.1 开发包和 Tauri 依赖，macOS 需要 Xcode 工具
 ```bash
 bash desktop/scripts/stage-host-sidecar.sh release
 cargo run --locked --manifest-path desktop/Cargo.toml -p kiana-desktop-shell \
-  --features tauri-runtime -- --host-bin "$CARGO_TARGET_DIR/debug/kiana-host" --workspace "$PWD"
+  --features tauri-runtime -- --host-bin "${CARGO_TARGET_DIR:-target}/debug/kiana-host" --workspace "$PWD"
 ```
 
 `--host-bin` 与 `KIANA_DESKTOP_HOST_BIN` 可指定宿主。未覆盖时，依次搜索应用同目录、应用资源目录和 `PATH`。`--workspace` 优先于 `KIANA_DESKTOP_WORKSPACE`，随后使用当前目录。打包脚本将 `kiana-host-<target-triple>`（Windows 含 `.exe`）放入 `desktop/src-tauri/binaries`，由 Tauri 的 `bundle.externalBin` 取用。

@@ -22,6 +22,7 @@ use super::{
     run_state::{Artifact, PassedStep, State, decode_artifact, state_error},
 };
 
+/// Inputs and prompt presented when a workflow requires a human decision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GateRequest {
     pub node_id: String,
@@ -30,6 +31,7 @@ pub struct GateRequest {
     pub incoming: Value,
 }
 
+/// Approve a human gate, return to a previous node, or edit the graph and approve.
 #[derive(Debug, Clone)]
 pub enum GateDecision {
     Approve {
@@ -45,6 +47,7 @@ pub enum GateDecision {
     },
 }
 
+/// Current state of a workflow execution cursor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkflowStatus {
     Ready,
@@ -81,6 +84,7 @@ struct Runtime {
 }
 
 impl WorkflowRun {
+    /// Opens a run at revision one and restores newer checkpoints when they exist.
     pub fn new(
         definition: WorkflowDefinition,
         run_id: impl Into<String>,
@@ -149,6 +153,7 @@ impl WorkflowRun {
         })))
     }
 
+    /// Returns the stable run identifier used to key persisted checkpoints.
     pub fn id(&self) -> &str {
         &self.0.run_id
     }
@@ -180,26 +185,32 @@ impl WorkflowRun {
         Ok(state.status())
     }
 
+    /// Returns the current graph definition, including accepted live edits.
     pub fn definition(&self) -> WorkflowDefinition {
         self.0.state.borrow().definition.clone()
     }
 
+    /// Returns the revision of the current graph.
     pub fn graph_revision(&self) -> u64 {
         self.0.state.borrow().revision
     }
 
+    /// Returns the workflow state without running any nodes.
     pub fn status(&self) -> WorkflowStatus {
         self.0.state.borrow().status()
     }
 
+    /// Loads the saved checkpoint for one node in this run.
     pub fn checkpoint(&self, node_id: &str) -> Result<Option<WorkflowCheckpoint>, WorkflowError> {
         Ok(self.0.store.load(&self.0.run_id, node_id)?)
     }
 
+    /// Prevents downstream execution at the next scheduling boundary.
     pub fn pause_downstream(&self) {
         self.0.state.borrow_mut().paused = true;
     }
 
+    /// Allows downstream execution to continue after a pause.
     pub fn resume_downstream(&self) {
         self.0.state.borrow_mut().paused = false;
     }
@@ -214,6 +225,7 @@ impl WorkflowRun {
         self.0.cancel.clone()
     }
 
+    /// Validates and persists graph edits and returns the new revision.
     pub fn patch_live(&self, edits: &[GraphEdit]) -> Result<u64, WorkflowError> {
         self.ensure_not_cancelled()?;
         let mut state = self.0.state.borrow_mut();
@@ -230,6 +242,7 @@ impl WorkflowRun {
         Ok(revision)
     }
 
+    /// Records a human decision for the current gate and updates the run cursor.
     pub fn decide_gate(&self, decision: GateDecision) -> Result<(), WorkflowError> {
         self.ensure_not_cancelled()?;
         let mut state = self.0.state.borrow_mut();
@@ -292,6 +305,7 @@ impl WorkflowRun {
         Ok(())
     }
 
+    /// Executes until pausing, reaching a human gate, or finishing the run.
     pub async fn run_until_blocked(&self) -> Result<WorkflowStatus, WorkflowError> {
         self.run_until_blocked_with_cancel(&CancellationToken::new())
             .await

@@ -41,7 +41,12 @@ INSTALLERS = {
     "macos-x86_64.dmg": "x86_64-apple-darwin",
     "windows-x86_64.msi": "x86_64-pc-windows-msvc",
 }
-SBOMS = ("sbom-rust.cdx.json", "sbom-desktop-rust.cdx.json", "sbom-desktop-ui.cdx.json")
+SBOMS = (
+    "sbom-rust.cdx.json",
+    "sbom-desktop-rust.cdx.json",
+    "sbom-desktop-ui.cdx.json",
+    "sbom-sdk-typescript.cdx.json",
+)
 RELEASE_METADATA = {"CHANGELOG.md", "LICENSE", "NOTICE"}
 CHECKSUM_EXCLUSIONS = {"SHA256SUMS", "manifest.json", "manifest.json.sig"}
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")

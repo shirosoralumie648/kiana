@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::MAX_SAFE_JSON_INTEGER;
 
+/// Gateway API variants with distinct quota endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpstreamGatewayKind {
@@ -30,6 +31,7 @@ impl UpstreamGatewayKind {
     }
 }
 
+/// Upstream routing, timeout, and credential-reference configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamGatewayConfig {
     pub kind: UpstreamGatewayKind,
@@ -109,6 +111,7 @@ impl fmt::Debug for GatewayRequestHeaders {
     }
 }
 
+/// Invalid route, credential, or query payload for an upstream request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayRequestError {
     #[error("invalid upstream base URL at route index {index}")]
@@ -119,6 +122,7 @@ pub enum GatewayRequestError {
     ExpectedQueryObject,
 }
 
+/// Quota and rate-limit measurements captured at a specific time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaSnapshot {
     pub remaining_quota: f64,
@@ -142,10 +146,12 @@ impl QuotaSnapshot {
     }
 }
 
+/// The snapshot contains a quota amount or timestamp that cannot be encoded safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("quota amounts must be finite and checked_at_ms must be a safe JSON integer")]
 pub struct InvalidQuotaSnapshot;
 
+/// The chosen endpoint or the time when an endpoint becomes eligible again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayRouteDecision {
     Primary { base_url: String },
@@ -153,6 +159,7 @@ pub enum GatewayRouteDecision {
     Unavailable { retry_at_ms: u64 },
 }
 
+/// Invalid static gateway options detected before routing begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayConfigError {
     #[error("upstream API key reference is empty")]
@@ -175,6 +182,7 @@ pub struct UpstreamGatewayRouter {
 }
 
 impl UpstreamGatewayRouter {
+    /// Validates endpoint URLs and starts with every endpoint available.
     pub fn new(
         mut config: UpstreamGatewayConfig,
         cooldown_ms: u64,
@@ -205,6 +213,7 @@ impl UpstreamGatewayRouter {
         })
     }
 
+    /// Returns the validated routing configuration.
     pub fn config(&self) -> &UpstreamGatewayConfig {
         &self.config
     }

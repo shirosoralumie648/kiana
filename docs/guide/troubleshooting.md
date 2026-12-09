@@ -2,7 +2,7 @@
 
 本页讲什么：按“现象 → 原因 → 处理”整理 Kiana 启动、权限、沙箱、MCP、daemon、IDE 与磁盘/日志相关问题，并给出可直接运行的诊断命令。
 
-先说明一个常见误解：`--verbose` 不是日志级别开关，它只影响交互式启动页是否展开；日志级别由 `KIANA_LOG` 控制（见[磁盘与日志位置](#磁盘与日志位置)）。真正的诊断入口见下面的命令表。
+`--verbose` 控制交互式启动信息的详略。`KIANA_LOG` 控制进程 tracing 级别。 [磁盘与日志位置](#磁盘与日志位置)
 
 ## 快速诊断
 
@@ -74,7 +74,7 @@ kiana list
 | 交互模式启动但没有模型 | 同上；设置里的默认模型失效 | `/model`、`/login`、`settings.json` |
 | 请求时出现 `No API key found for <provider>.` | 模型已选中，但该 provider 没有凭据 | `kiana auth check --provider <p>`；`/login <provider>` |
 | 请求时出现 `Authentication failed for "<provider>". ...` | OAuth 凭据过期、刷新失败或网络不可达 | `/login <provider>`；检查网络 |
-| 启动退出 1，`Failed to load extension "<path>": ...` + `Hint: ... "kiana -ne"` | 扩展解析/执行失败 | `kiana -ne` 隔离；`kiana list`；`kiana config` |
+| 启动退出 1，`Failed to load extension "<path>": ...` + `Hint: ... "kiana -ne"` | 扩展解析/执行失败 | `kiana -ne` 隔离；`kiana list`；`kiana packages` |
 | `Warning: Invalid settings file <path>: ...` | settings JSON 语法/类型错误 | 修复或删除对应键 |
 | `Error: Invalid httpIdleTimeoutMs setting: ...` 且退出 1 | `httpIdleTimeoutMs` 值非法 | 修正 settings 后重启 |
 | `Error: failed to start daemon on <addr>: ...` | `--serve` 端口被占用/地址非法 | 更换 `--serve-addr` |
@@ -212,19 +212,8 @@ kiana uninstall <source>
 
 ### `--serve` 无法启动
 
-现象：
+`Error: invalid --serve-addr` 表示地址格式无效。`Error: failed to start daemon` 常见于端口占用或使用了非回环地址。先用 `kiana --serve --serve-addr 127.0.0.1:0` 让系统分配端口，再从 stderr 读取实际地址。无 TTY 时可以启动事件服务。控制客户端提交模型请求时需要可用模型与凭据。 [Daemon 参数和端点](daemon.md)
 
-- 非 TTY 环境（systemd、容器、管道）下运行 `kiana --serve`，可能在 daemon 启动前退出 1，并打印 `No models available...`。
-- `Error: failed to start daemon on <addr>: <error>`：地址非法或被占用。
-- `Error: invalid --serve-addr "<value>": <error>`：`--serve-addr` 不是合法的 `host:port`。
-
-原因：daemon 分支位于非交互模式的模型检查之后；没有 TTY 时会被当作打印模式，从而要求可用模型。端口被占用或地址格式错误则无法绑定。
-
-处理：
-
-- 先确保 `kiana --list-models` 能找到模型并完成 `/login`。
-- 换一个端口：`kiana --serve --serve-addr 127.0.0.1:8787`。
-- daemon 相关问题继续看下面的 [Daemon 返回 401](#daemon-返回-401)。
 
 ## 沙箱后端不可用
 
@@ -361,52 +350,24 @@ kiana --allow '<rule>'
 
 - `accept-edits` 只自动允许工作区内的写；写 `.git` / `.kiana`、写工作区外仍会询问（非交互模式下即失败）。
 - `.git` / `.kiana` 的安全确认不提供“总是允许”，每次都需要确认。
-- 非交互模式没有 `--yes` 自动批准；必须通过权限模式或规则预先放行。
+- `-p` 与 `--mode json` 可用 `--yes`（`-y`）把 `Ask` 处理为当次允许。显式拒绝规则和灾难性命令检查仍然生效。
 - 权限规则的完整语法、作用域与合并顺序见 [权限与审批](permissions.md)。
 
 ## Daemon 返回 401
 
-现象：`curl` 或其他客户端访问 `--serve` 的端点时收到：
-
-```text
-HTTP/1.1 401 Unauthorized
-content-type: text/plain; charset=utf-8
-
-unauthorized
-```
-
-原因：
-
-1. 请求没有携带 token。
-2. token 拼错，或用了上一次运行的 token（没有显式 `--serve-token` 时，每次启动都会重新生成）。
-3. 用了 `Authorization` 头以外的形式但没有加 `?token=`。
-4. 反向代理剥掉了 `Authorization` 头。
-
-处理：
+先确认请求指向 stderr 中本次启动的地址，并使用本次启动的 bearer。 `/healthz` 可以检查监听器。请求 `/events/latest` 用 `Authorization: Bearer <token>`。
 
 ```bash
-# 启动 daemon：token 会打印到 stderr
-kiana --serve --serve-addr 127.0.0.1:8787 --serve-token 'my-token'
-
-# 请求头方式
-curl -sS -H 'Authorization: Bearer my-token' \
-  'http://127.0.0.1:8787/events/latest?limit=5'
-
-# EventSource / WebSocket 无法设置请求头时，用 query 参数
-curl -sS 'http://127.0.0.1:8787/events/latest?limit=5&token=my-token'
-
-# /healthz 不需要鉴权
-curl -sS http://127.0.0.1:8787/healthz
+ADDR=http://127.0.0.1:8787
+read -rsp 'Daemon bearer: ' KIANA_DAEMON_BEARER
+printf '
+'
+curl -fsS "$ADDR/healthz"
+curl -fsS -H "Authorization: Bearer $KIANA_DAEMON_BEARER" "$ADDR/events/latest?limit=5"
 ```
 
-说明：
+浏览器连接 `/events` 时，先向 `POST /events/ticket` 提交 bearer 并获取一次性票据，再用 `?ticket=` 连接。使用 `?token=` 会被拒绝。票据过期、已使用或来源变化时重新签发。控制接口还需 `--serve-control`、已配对会话及有效的 loopback Origin。 [Daemon 端点与配对](daemon.md)
 
-- 启动时 stderr 会打印 `Daemon listening on http://<addr>`、`Bearer token: <token>` 和端点列表；token 没有持久化，也不会轮换。丢失后只能重启进程。
-- `--serve-token` 为空串时按“未提供”处理，仍会自动生成 token。
-- 只有 GET 被接受；其他方法返回 405 `method not allowed`。
-- 默认只监听 `127.0.0.1:0`（随机端口）。绑定非 loopback 地址时，需要自行在反向代理层提供 TLS 与额外认证。
-- 事件 replay 有界（4096 条），客户端落后太多会出现 gap；可用 `/events/latest?limit=N` 重新拉取最新页。
-- 没有模型的非 TTY 环境会在 daemon 启动前退出 1，见上文“`--serve` 无法启动”。
 
 ## IDE 未发现
 
@@ -548,7 +509,7 @@ println!("{:?} dropped={} kept={}", outcome.strategy, outcome.dropped_lines, out
 | `kiana doctor --bundle <path>` | 将脱敏诊断写入新的 ZIP 文件 | 归档成功退出 0，健康检查状态在归档中 |
 | `kiana --help` | 列出公开 flag、子命令与 provider 环境变量 | 退出 0 |
 | `kiana <command> --help` | 子命令帮助（`auth`、`mcp`、`doctor`、`install`、`update` 等） | 退出 0 |
-| `kiana --version` | 版本号 | 输出 workspace 包版本（当前 `0.1.0`） |
+| `kiana --version` | 版本号 | 输出 workspace 包版本（当前 `1.0.0`） |
 | `kiana --list-models [search]` | 列出可用模型，可用搜索串过滤 | 无模型时打印 `No models available...`，仍退出 0 |
 | `kiana auth check --provider <p> --json` | 检查 provider 凭据 | `ready`/`not_ready`/`invalid`；退出 0/1/2 |
 | `kiana auth check --model <provider/model> --json` | 通过模型反推 provider 后检查 | 同上；建议用 `provider/model` 精确写法 |

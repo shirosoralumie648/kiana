@@ -1,5 +1,7 @@
 # ADR-W03：强制 ContextCompiler 与请求级 Ephemeral 隔离
 
+> 当前模块归属。当前会话上下文在 `kiana-session`。Work D2 编译器的评测实现及专用测试在 `kiana-evals`。CLI RPC、ACP 和 WP21 的入口由 `kiana-server` 提供，PTL 位于 `kiana-session-core::compaction`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。会话主路径已有 Work 投影、临时覆盖与请求 attestation，D2 已有编译接口和检验夹具。所有入口和请求用途收敛至同一编译器、校验最终 Provider 载荷属于发布门禁。[Master PRD §3.1、§5.1、§6.1–6.4、§12.2、§14.2](../specs/KIANA_MASTER_PRD_v2.md) · [Work 编排 ADR](work-orchestration.md) · [仓库架构](../../ARCHITECTURE.md)
@@ -27,14 +29,14 @@
 
 | 入口或职责 | 当前符号与强制插桩位置 |
 | --- | --- |
-| CLI Interactive、Print、JSON | `kiana-interactive::interactive_mode::main_loop` 的提交与 `kiana-rpc-print::print_mode::run_print_mode` 的 Print/JSON 调用都归入 `AgentSession::prompt`。复用 `kiana-session::agent_session` 的准备链，CLI 命令只提供输入来源和用途元数据。 [TUI](../../crates/kiana-interactive/src/interactive_mode/main_loop.rs) · [Print/JSON](../../crates/kiana-rpc-print/src/print_mode.rs) |
-| Legacy RPC、Protocol v3 RPC | Legacy `rpc_mode::server::commands::prompt` 调用 `session.prompt`；v3 `LiveAdapter::session_command_with_events` 将 `session.prompt` 交给 `v3_control::turns::drive_prompt`，再进入 `AgentSession::prompt`。RPC 不自行编译或绕过焦点 epoch。 [Legacy prompt](../../crates/kiana-rpc-print/src/rpc_mode/server/commands/prompt.rs) · [V3 入口](../../crates/kiana-rpc-print/src/v3_control/live_adapter.rs) · [V3 turn](../../crates/kiana-rpc-print/src/v3_control/turns.rs) |
-| ACP、Desktop | `kiana-rpc-print::acp::turn::drive_turn` 调用 `AgentSession::prompt`。桌面 `live_backend` 通过 `kiana-host::wp21::serve` 的 `run_rpc_mode_with_io` 使用同一会话门，不在 Tauri/React 组装模型请求。ACP 子会话需用自己的有效 Work/Run 与继承授权。 [ACP](../../crates/kiana-rpc-print/src/acp/turn.rs) · [Desktop Sidecar](../../desktop/src-tauri/src/live_backend.rs) · [Host](../../crates/kiana-host/src/wp21.rs) · [ADR-W11](ADR-W11.md) |
+| CLI Interactive、Print、JSON | `kiana-interactive::interactive_mode::main_loop` 的提交与 `kiana-server::print_mode::run_print_mode` 的 Print/JSON 调用都归入 `AgentSession::prompt`。复用 `kiana-session::agent_session` 的准备链，CLI 命令只提供输入来源和用途元数据。 [TUI](../../crates/kiana-interactive/src/interactive_mode/main_loop.rs) · [Print/JSON](../../crates/kiana-server/src/print_mode.rs) |
+| Legacy RPC、Protocol v3 RPC | Legacy `rpc_mode::server::commands::prompt` 调用 `session.prompt`；v3 `LiveAdapter::session_command_with_events` 将 `session.prompt` 交给 `v3_control::turns::drive_prompt`，再进入 `AgentSession::prompt`。RPC 不自行编译或绕过焦点 epoch。 [Legacy prompt](../../crates/kiana-server/src/rpc_mode/server/commands/prompt.rs) · [V3 入口](../../crates/kiana-server/src/v3_control/live_adapter.rs) · [V3 turn](../../crates/kiana-server/src/v3_control/turns.rs) |
+| ACP、Desktop | `kiana-server::acp::turn::drive_turn` 调用 `AgentSession::prompt`。桌面 `live_backend` 通过 `kiana-host::wp21::serve` 的 `run_rpc_mode_with_io` 使用同一会话门，不在 Tauri/React 组装模型请求。ACP 子会话需用自己的有效 Work/Run 与继承授权。 [ACP](../../crates/kiana-server/src/acp/turn.rs) · [Desktop Sidecar](../../desktop/src-tauri/src/live_backend.rs) · [Host](../../crates/kiana-host/src/wp21.rs) · [ADR-W11](ADR-W11.md) |
 | Rust SDK 与嵌入 SDK | `kiana-sdk::client::KianaSession::query` 把输入交给子进程行协议，子进程仍进入会话编译边界。嵌入 `AgentSession` 时，`core_init` 的流包装对默认和自定义流函数都生效。生产自定义流只能传送经校验的编译结果。 [SDK](../../crates/kiana-sdk/src/client.rs) · [嵌入包装](../../crates/kiana-session/src/agent_session/core_init.rs) |
 | Subagent、Worker、Reviewer | `agent_session/subagent.rs` 将 `Core::attested_subagent_stream_fn` 交给子代理，`subagent::runner::request::resilient_stream` 可重整并重发子上下文。目标是从子代理自己的上下文取材，并在每个实际重试的 send 之前完成同一编译与校验。`verification::critic::ModelCritic::review` 当前可以调用默认流，亦需统一接入，无父会话时使用独立只读编译输入。 [子会话](../../crates/kiana-session/src/agent_session/subagent.rs) · [子请求](../../crates/kiana-session/src/subagent/runner/request.rs) · [独立 Critic](../../crates/kiana-session/src/verification/critic.rs) |
-| 单一编译边界 | `work_d0::extensions::ContextCompiler` 与 `work_d2::compiler::{compile, ContextCompilerAdapter, verify_send_attestation}` 已定义编译与发送 attestation 能力。接入点为 `Core::prepare_request_with_model` 的作用域、模型与最终请求准备，和 `kiana-agent-core::agent_loop::request::stream_assistant_response` 的 transform、LLM 转换后、流发送前。现行包装 `verify_dispatch_attestation` 主要核对消息摘要。收敛实现要同时涵盖最终编码、工具选择、请求用途和策略绑定。 [编译契约](../../crates/kiana-session/src/work_d0/extensions.rs) · [D2 编译器](../../crates/kiana-session/src/work_d2/compiler.rs) · [会话请求](../../crates/kiana-session/src/agent_session/request.rs) · [发送包装](../../crates/kiana-session/src/agent_session/setup.rs) · [模型分发](../../crates/kiana-agent-core/src/agent_loop/request.rs) |
-| Durable Harness 与 Provider | `kiana-durable::harness::generation::stream_response` 当前通过 runtime `models().stream_simple` 发送。在其生产集成路径由宿主注入受同一编译器约束的模型分发能力，缺失能力时拒发。现有 `GenerationHooks::before_request` 可供前置整理输入，最终校验必须位于最后一次转换与实际发送之间。沿用现有依赖方向并保留已冻结的 `StreamFn` 和 `HttpClient` 公共签名。 [Generation](../../crates/kiana-durable/src/harness/generation.rs) · [Hooks 契约](../../crates/kiana-durable/src/harness/types.rs) · [冻结契约 §4.9](../../ARCHITECTURE.md#49-骨架中已固定的跨-crate-契约实现者直接编码不要改签名) |
-| Work 投影、摘要和 PTL | `kiana-session::work_context` 负责现有作用域与 `ContextRevision`；`Core::attach_pending_memory_overlays` 在重建后装配临时材料。`Core::attested_stream_fn` 现为压缩、分支摘要等单独签发消息摘要，将它们各自的有效投影交给同一编译器。`kiana-compaction::ptl::plan_ptl_retries` 定义带配对的紧缩顺序，压缩后的模型请求要重新编译。 [Work 投影](../../crates/kiana-session/src/work_context.rs) · [装配与摘要](../../crates/kiana-session/src/agent_session/core_init.rs) · [压缩](../../crates/kiana-session/src/agent_session/compaction.rs) · [PTL](../../crates/kiana-compaction/src/ptl.rs) |
+| 单一编译边界 | `work_d0::extensions::ContextCompiler` 与 `work_d2::compiler::{compile, ContextCompilerAdapter, verify_send_attestation}` 已定义编译与发送 attestation 能力。接入点为 `Core::prepare_request_with_model` 的作用域、模型与最终请求准备，和 `kiana-agent-core::agent_loop::request::stream_assistant_response` 的 transform、LLM 转换后、流发送前。现行包装 `verify_dispatch_attestation` 主要核对消息摘要。收敛实现要同时涵盖最终编码、工具选择、请求用途和策略绑定。 [编译契约](../../crates/kiana-session/src/work_d0/extensions.rs) · [D2 编译器](../../crates/kiana-evals/src/work_d2/compiler.rs) · [会话请求](../../crates/kiana-session/src/agent_session/request.rs) · [发送包装](../../crates/kiana-session/src/agent_session/setup.rs) · [模型分发](../../crates/kiana-agent-core/src/agent_loop/request.rs) |
+| Durable Harness 与 Provider | `kiana-session::workflow::generation::stream_response` 当前通过 runtime `models().stream_simple` 发送。在其生产集成路径由宿主注入受同一编译器约束的模型分发能力，缺失能力时拒发。现有 `GenerationHooks::before_request` 可供前置整理输入，最终校验必须位于最后一次转换与实际发送之间。沿用现有依赖方向并保留已冻结的 `StreamFn` 和 `HttpClient` 公共签名。 [Generation](../../crates/kiana-session/src/workflow/run.rs) · [Hooks 契约](../../crates/kiana-session/src/workflow/definition.rs) · [冻结契约 §4.9](../../ARCHITECTURE.md#49-骨架中已固定的跨-crate-契约实现者直接编码不要改签名) |
+| Work 投影、摘要和 PTL | `kiana-session::work_context` 负责现有作用域与 `ContextRevision`；`Core::attach_pending_memory_overlays` 在重建后装配临时材料。`Core::attested_stream_fn` 现为压缩、分支摘要等单独签发消息摘要，将它们各自的有效投影交给同一编译器。`kiana-session-core::compaction::ptl::plan_ptl_retries` 定义带配对的紧缩顺序，压缩后的模型请求要重新编译。 [Work 投影](../../crates/kiana-session/src/work_context.rs) · [装配与摘要](../../crates/kiana-session/src/agent_session/core_init.rs) · [压缩](../../crates/kiana-session/src/agent_session/compaction.rs) · [PTL](../../crates/kiana-session-core/src/compaction/ptl.rs) |
 
 ## 兼容性与回滚
 
@@ -45,9 +47,9 @@
 当前可执行的回归验证编译一致性、失效、A→B→A、请求覆盖和主要传输入口。
 
 ```bash
-cargo test -p kiana-session --test work_d2_compiler_concord --test work_d2_invalidation_strategies
+cargo test -p kiana-evals --test work_d2_compiler_concord --test work_d2_invalidation_strategies
 cargo test -p kiana-session --test work_context_projection --test memory_wiring_integration --test context_invariants
-cargo test -p kiana-rpc-print --test acp_stdio --test daemon_prompt_lifecycle
+cargo test -p kiana-server --test acp_stdio --test daemon_prompt_lifecycle
 cargo test -p kiana-sdk --test lifecycle
 ```
 

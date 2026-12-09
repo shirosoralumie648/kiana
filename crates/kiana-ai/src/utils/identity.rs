@@ -36,7 +36,7 @@
 //!
 //! 仓库内主要使用方：`kiana-ai` 的 `models::apply_auth` 与各 `api/*` 适配器、`kiana-config`
 //! （客户端身份配置与 OpenCode 会话头）、`kiana-agent-core`（会话级 identity 合并）、
-//! `kiana-durable`（harness 的 `with_client_identity` 包装）、`kiana-core` / `kiana-resources`
+//! `kiana-core` / `kiana-resources`
 //! （UA 与运行时描述）。
 //!
 //! # 重要约束与失败模式
@@ -80,7 +80,7 @@ use crate::types::{
 };
 use crate::utils::version::KIANA_AI_VERSION;
 
-/// kiana 的 attribution（`kiana-agent-core`、`kiana-durable`、coding agent 使用）。
+/// Identifies Kiana to providers that support client attribution.
 ///
 /// 用 [`LazyLock`] 是为了首次访问时构造一次，之后全进程共享同一份只读值；底层构造函数
 /// [`crate::types::kiana_attribution`] 每次返回新副本，需要修改 attribution 的调用方应

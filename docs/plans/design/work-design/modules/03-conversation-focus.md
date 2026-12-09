@@ -496,8 +496,8 @@ pub trait FocusRouter {
 
 | 编号 | 文献/代码 | Locator | 核查状态 |
 |---|---|---|---|
-| [1] | Kiana Work 设计想法总览（本地） | `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md` §1–§6 | 已核实 |
-| [2] | Kiana Work 对话记录（本地） | `/home/ctyun/code/kiana/Kiana_Work_对话记录.md` 04:29/04:36/04:38/04:45 段，L1018–1367 | 已核实 |
+| [1] | Kiana Work 设计想法总览（本地） | `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md` §1–§6 | 已核实 |
+| [2] | Kiana Work 对话记录（本地） | `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md` 04:29/04:36/04:38/04:45 段，L1018–1367 | 已核实 |
 | [3] | Kiana Work 领域模型 | `docs/implementation/kiana-v1/WORK-DOMAIN-MODEL.md` §7（W1–W6）、§11 实现状态 | 已核实 |
 | [4] | Kiana Context 编译不变量 | `docs/implementation/kiana-v1/CONTEXT-INVARIANTS.md` I1–I12、§3、§4、§9 | 已核实 |
 | [5] | Kiana V1.1 规格增量 | `docs/implementation/kiana-v1/SPEC-V1.1-DELTA.md` §8.1、§9、J2 | 已核实 |

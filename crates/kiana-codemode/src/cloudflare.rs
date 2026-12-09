@@ -9,8 +9,7 @@
 //! 3. `RemoteCodemodeSandbox` 依赖 Durable Object 的 `script_name` 绑定（跨 Worker 隔离区调用）。
 //!
 //! Rust 侧没有 `wasm32-unknown-unknown` 的 M1 目标，也没有 DO 绑定层。本模块是
-//! **占位**（`ARCHITECTURE.md` §8 第 3 条）：「编译通过、调用即明确报错」。模块无条件编译
-//! （与骨架及 `kiana-durable`/`kiana-chord` 的同批占位一致），调用即返回逐字的 not supported 错误。
+//! 占位模块在默认 feature 下编译，构造入口返回不受支持的错误。
 //! `cloudflare` feature 名保留为空开关，是为了阶段 8 之后若引入 wasm32 目标**只需替换实现**，
 //! 下游的 `use` 与 feature 组合不用改。
 //!

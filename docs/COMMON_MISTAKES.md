@@ -96,42 +96,30 @@ TS 的 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同�
 
 ---
 
-## 9. “错误加一层 `anyhow` 上下文不是更好调试吗？”
+## 9. 跨 crate 传递错误
 
-本仓库**禁止在库代码使用 `anyhow`**。公开错误的 `Display` 必须逐字等于 TS 的
-`error.message`，而 `anyhow` 的上下文包装会改变文本。跨 crate 错误转换写在错误定义
-所在的 crate（`impl From<X> for Y`），不要在调用方拼字符串。
-证据：仓库根 `ARCHITECTURE.md` §4.1。
+库代码使用具体错误类型。公开错误的分类、结构和错误码由 Kiana 当前接口决定，跨进程错误须遵守已发布协议。
+跨 crate 的错误转换写在错误定义所在的 crate（`impl From<X> for Y`），由边界统一映射成协议字段或 UI 文案。 [架构 §4.1](../ARCHITECTURE.md#41-错误类型策略)
 
 ---
 
-## 10. “IndexedDB / Cloudflare 的模块是没写完的 TODO 吧？”
+## 10. 浏览器存储与原生存储
 
-不是。它们是有意的**产品边界**：
-
-- IndexedDB 后端构造即返回 `StorageBackendUnsupported::IndexedDb`；
-- Cloudflare Workers/Durable Object 适配保留 feature，但调用即返回明确的
-  “not supported in the Rust build” 错误。
-
-这些行为有测试锁定，不要用 sqlite 去“顺便实现”它们。证据：仓库根 `ARCHITECTURE.md` §8 第 2、3 条，
-`kiana-durable/src/storage/indexeddb.rs` 等占位模块的文档。
+根工作区的文档与事务存储在 `kiana-core::storage`，包含 JSONL、记录存储和工作流检查点。
+IndexedDB 与 Cloudflare Durable Objects 是移植阶段的浏览器和云运行时边界。 [当前存储模块](../crates/kiana-core/src/storage/mod.rs)
 
 ---
 
-## 11. “关闭 feature 只是减小体积，功能应该差不多吧？”
+## 11. Cargo feature 改变可用接口
 
-不完全是。`kiana-extensions` 关闭 `runtime` 后会退化为 `kiana-ext-api` 的再导出面，
-扩展加载器/JS 宿主整体消失；`kiana-codemode` 关闭 `wasm` 会失去默认执行后端；
-`kiana-durable` 的 `sqlite` 关闭后对应后端不可用。条件编译改变的是**公开面**，
-不只是体积。证据：各 crate `Cargo.toml` 的 `[features]` 注释。
+关闭 `kiana-extensions` 的 `runtime` 后，只保留由 `kiana-ext-api` 再导出的接口。关闭 `kiana-codemode` 的 `wasm` 会移除默认执行后端。
+评估 feature 变更时，先核对目标 crate 的 `[features]` 和消费方的显式依赖。 [扩展清单](../crates/kiana-extensions/Cargo.toml) · [Code Mode 清单](../crates/kiana-codemode/Cargo.toml)
 
 ---
 
 ## 12. “测试失败了就重新生成黄金文件吧？”
 
-不要。黄金测试（`crates/*/tests/golden/`、`*.snap`、fixture）用参照实现的真实输出锁定行为；
-在 CI 里运行 Node 重新生成会掩盖回归。正确流程：先判断是代码错了还是预期变了；
-预期变更必须同时更新 `spec` 与 `COMMENT_PROGRESS.md` 的说明。
+不要。黄金测试（`crates/*/tests/golden/`、`*.snap`、fixture）记录可核对的产品行为。先确认失败对应的协议、格式或交互契约，再评估是否更新预期。涉及持久化或公开协议时一同核对迁移及兼容性。
 证据：仓库根 `ARCHITECTURE.md` §4.8。
 
 ---

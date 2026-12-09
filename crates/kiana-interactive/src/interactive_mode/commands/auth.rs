@@ -1137,8 +1137,8 @@ impl InteractiveMode {
     /// `showAmbientAuthDialog(providerOption, onBack?)`。
     ///
     /// 用于凭据来自进程外部（环境变量、AWS 配置等）且没有交互式 login 的 provider：只显示
-    /// 说明对话框，不发起认证。标题是 “<provider> setup”，正文是
-    /// “<method name 或 Authentication> is configured outside <APP_NAME>.”，带关闭提示。
+    /// 说明对话框，不发起认证。标题用 `<provider> setup`，正文用
+    /// `<method name 或 Authentication> is configured outside <APP_NAME>.`，并带关闭提示。
     /// 用户按 Esc 关闭时对话框触发 `on_complete`，恢复编辑器后再执行 `on_back` 返回上一层。
     fn show_ambient_auth_dialog(
         &mut self,

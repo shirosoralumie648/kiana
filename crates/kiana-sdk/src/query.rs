@@ -1,3 +1,5 @@
+//! Query event streams, completion results, and cancellation.
+
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};

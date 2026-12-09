@@ -128,18 +128,22 @@ impl EphemeralSessionPolicy {
         }
     }
 
+    /// Returns whether the ephemeral policy prohibits all disk writes.
     pub const fn zero_disk_writes(&self) -> bool {
         self.zero_disk_writes
     }
 
+    /// Returns whether authentication tokens must stay in memory.
     pub const fn ram_only_tokens(&self) -> bool {
         self.ram_only_tokens
     }
 
+    /// Returns whether remote writes require additional approval.
     pub const fn require_step_up_for_remote_write(&self) -> bool {
         self.require_step_up_for_remote_write
     }
 
+    /// Returns the guest session lifetime in seconds.
     pub const fn ttl_secs(&self) -> u64 {
         self.ttl_secs
     }
@@ -254,22 +258,27 @@ impl StepUpApprovalChallenge {
         })
     }
 
+    /// Returns the bound device that must approve or deny this action.
     pub fn approval_device_id(&self) -> &str {
         &self.approval_device_id
     }
 
+    /// Returns the digest of the action being authorized.
     pub fn action_digest(&self) -> &str {
         &self.action_digest
     }
 
+    /// Returns the unique value that binds a reply to this challenge.
     pub fn nonce(&self) -> &str {
         &self.nonce
     }
 
+    /// Returns the challenge issuance time in milliseconds.
     pub const fn issued_at_ms(&self) -> u64 {
         self.issued_at_ms
     }
 
+    /// Returns the first millisecond at which the challenge is expired.
     pub const fn expires_at_ms(&self) -> u64 {
         self.expires_at_ms
     }

@@ -1,3 +1,5 @@
+//! Session authority, run discovery, and lifecycle controls for Work workflows.
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -51,12 +53,14 @@ struct SavedGovernance {
 }
 
 impl WorkEngine {
+    /// Opens the checkpoint store used by workflows in this workspace.
     pub fn workflow_checkpoints(&self) -> io::Result<WorkflowCheckpointStore> {
         Ok(WorkflowCheckpointStore::new(
             self.storage()?.join("workflows"),
         ))
     }
 
+    /// Lists workflow definition identifiers available in this workspace.
     pub fn workflow_ids(&self) -> Result<Vec<String>, WorkEngineError> {
         let directory = match self.workflow_directory() {
             Ok(directory) => directory,
@@ -68,6 +72,7 @@ impl WorkEngine {
         Ok(ids)
     }
 
+    /// Loads a workflow definition from the workspace’s `.kiana/workflows` directory.
     pub fn workflow_definition(&self, id: &str) -> Result<WorkflowDefinition, WorkEngineError> {
         check_id(id)?;
         let path = self.workflow_directory()?.join(format!("{id}.yaml"));
@@ -81,12 +86,14 @@ impl WorkEngine {
         Ok(definition)
     }
 
+    /// Lists workflow run identifiers visible to this session.
     pub fn workflow_runs(&self) -> Result<Vec<String>, WorkEngineError> {
         let mut ids = storage::list(&self.run_directory()?, ".json")?;
         ids.retain(|id| valid_id(id));
         Ok(ids)
     }
 
+    /// Starts a workflow with the session Fleet as its execution host.
     pub fn start_workflow(
         &self,
         fleet: &Fleet,
@@ -109,6 +116,7 @@ impl WorkEngine {
         )
     }
 
+    /// Starts a workflow that dispatches through governed Work.
     pub fn start_governed_workflow(
         &self,
         project: &WorkProject,
@@ -191,6 +199,7 @@ impl WorkEngine {
         Ok(run)
     }
 
+    /// Reads the status of a live or recorded workflow run.
     pub fn workflow_status(&self, id: &str) -> Result<WorkflowStatus, WorkEngineError> {
         let (id, saved) = self.find_run(id)?;
         if saved.cancelled {
@@ -206,10 +215,12 @@ impl WorkEngine {
         Ok(run.inspect_status()?)
     }
 
+    /// Returns the governed Work identifier attached to the run, when present.
     pub fn workflow_work_uid(&self, id: &str) -> Result<Option<WorkUid>, WorkEngineError> {
         self.find_run(id).map(|(_, saved)| saved.work_uid)
     }
 
+    /// Opens a workflow run from persisted state or reuses its live handle.
     pub fn resume_workflow(&self, fleet: &Fleet, id: &str) -> Result<WorkflowRun, WorkEngineError> {
         self.ensure_execution()?;
         let (id, saved) = self.find_run(id)?;
@@ -398,6 +409,7 @@ impl WorkEngine {
         Ok(())
     }
 
+    /// Drives a workflow until it blocks or reaches a terminal state.
     pub async fn advance_workflow(
         &self,
         run: &WorkflowRun,

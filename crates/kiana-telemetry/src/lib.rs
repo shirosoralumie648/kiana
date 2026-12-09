@@ -26,13 +26,9 @@
 //!
 //! # 在系统中的位置
 //!
-//! 依赖方向：本 crate 位于依赖图最底层（L0），在工作区内只依赖共享叶子 `kiana-json`（JS 语义
-//! 的数字与字符串输出），不依赖任何业务 crate；`kiana-chord/tests/boundary.rs` 用测试固定了
-//! 这条边界（其余依赖是 serde/tokio 等外部 crate）。
-//! 主要调用方：
-//! - `kiana-ai`：模型请求过程的 span 与指标；
-//! - `kiana-chord`：会话上下文的遥测传递；
-//! - `kiana-durable`：harness 任务、工具调用与 compaction 的追踪。
+//! 唯一的工作区依赖是 `kiana-json`，提供 JS 语义的数字与字符串输出。
+//! `kiana-ai` 记录模型请求的 span 与指标，`kiana-agent-core` 和
+//! `kiana-session` 在代理及会话内传递遥测上下文。
 //!
 //! # 核心概念与类型
 //!
@@ -75,8 +71,7 @@
 //! - 内存实现的进程级身份注册表最多保留 4096 条 carrier，超出时按 FIFO 淘汰最早登记的条目。
 //! - 上面“安全与可移植性”的持久化禁令是核心约束：除 carrier 作为可选的关联诊断数据外，
 //!   context/span/backend 原生 trace 对象都不得落盘。
-//! - 公开签名在仓库根 `ARCHITECTURE.md` §4.9 中列为冻结契约：不要直接改签名；这些类型同时被
-//!   kiana-ai、kiana-chord、kiana-durable 引用，改动会波及三个上层 crate。
+//! - 模型、代理和会话共用这些公开类型，接口改动要验证各调用方。
 //! - 输出保真：进入文本/JSON 的浮点与键序按 JS 语义处理（`kiana-json` 与私有
 //!   `jsval`/`jsjson`/`timsort`），不要换成 Rust 默认的格式化或 `slice::sort_by`。
 //!

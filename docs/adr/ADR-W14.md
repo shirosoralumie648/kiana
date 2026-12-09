@@ -1,5 +1,7 @@
 # ADR-W14 本地审计、用量留存与脱敏
 
+> 当前模块归属。无头输出及 RPC 审批由 `kiana-server` 承载，文档事务归 `kiana-core::storage`。D4 审批对照实现与测试在 `kiana-evals`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 PRD §6.1、§8.2、§10.4、§11.3、§14.2。Work 状态提交、Context Compiler、人工验收特批和云侧导出边界见 [ADR-W01](ADR-W01.md)、[ADR-W03](ADR-W03.md)、[ADR-W08](ADR-W08.md)、[ADR-W13](ADR-W13.md)。[Master PRD v2.2](../specs/KIANA_MASTER_PRD_v2.md)
@@ -28,9 +30,9 @@
 
 | 所有者 | 现有落位和实施责任 |
 | --- | --- |
-| `kiana-session` | `work_context::ContextRevision` 与 `last_context_revision` 提供编译元数据，`work_d4::approval_v3::{ApprovalStoreV3,DecisionReceipt}` 提供批准及消费 CAS，`permission_audit::append` 保留历史拒绝日志的兼容入口。统一投影由这些带类型的来源接线，批准令牌始终留在宿主。 [上下文](../../crates/kiana-session/src/work_context.rs) · [审批](../../crates/kiana-session/src/work_d4/approval_v3.rs) |
-| `kiana-session`、`kiana-durable`、`kiana-core` | `receipt::{ToolReceipt,sign_tool_receipt,verify_tool_receipt}` 是 Ed25519 签名边界，`subagent::result::ToolReceipt` 是独立的执行证据类型。查询流只使用批准摘要与签名元数据，禁止拷入证据类型的 `arguments` / `output`。用 durable 提交水位补投并复用 `kiana-core` 现有脱敏和锁原语。 [签名](../../crates/kiana-session/src/receipt.rs) · [执行证据](../../crates/kiana-session/src/subagent/result.rs) · [Durable ADR](durable.md) · [脱敏原语](../../crates/kiana-core/src/artifact_store.rs) |
-| `kiana-coding-agent`、`kiana-rpc-print`、`kiana-agent-core`、`kiana-ai` | 从 `cli::args` 向 `print_mode::PrintModeOptions` 与同一 Headless 宿主传递目标选项。`kiana-agent-core::session_telemetry::SessionTelemetry` 与 `kiana-ai::types::{Usage,UsageCost}` 是来源，输出在审计旁路完成，保留 stdout 的 JSONL framing。 [CLI](../../crates/kiana-coding-agent/src/cli/args.rs) · [Print](../../crates/kiana-rpc-print/src/print_mode.rs) · [用量](../../crates/kiana-ai/src/types.rs) |
+| `kiana-session` | `work_context::ContextRevision` 与 `last_context_revision` 提供编译元数据，`work_d4::approval_v3::{ApprovalStoreV3,DecisionReceipt}` 提供批准及消费 CAS，`permission_audit::append` 保留历史拒绝日志的兼容入口。统一投影由这些带类型的来源接线，批准令牌始终留在宿主。 [上下文](../../crates/kiana-session/src/work_context.rs) · [审批](../../crates/kiana-evals/src/work_d4/approval_v3.rs) |
+| `kiana-session`、`kiana-core::storage`、`kiana-core` | `receipt::{ToolReceipt,sign_tool_receipt,verify_tool_receipt}` 是 Ed25519 签名边界，`subagent::result::ToolReceipt` 是独立的执行证据类型。查询流只使用批准摘要与签名元数据，禁止拷入证据类型的 `arguments` / `output`。用 durable 提交水位补投并复用 `kiana-core` 现有脱敏和锁原语。 [签名](../../crates/kiana-session/src/receipt.rs) · [执行证据](../../crates/kiana-session/src/subagent/result.rs) · [Durable ADR](durable.md) · [脱敏原语](../../crates/kiana-core/src/artifact_store.rs) |
+| `kiana-coding-agent`、`kiana-server`、`kiana-agent-core`、`kiana-ai` | 从 `cli::args` 向 `print_mode::PrintModeOptions` 与同一 Headless 宿主传递目标选项。`kiana-agent-core::session_telemetry::SessionTelemetry` 与 `kiana-ai::types::{Usage,UsageCost}` 是来源，输出在审计旁路完成，保留 stdout 的 JSONL framing。 [CLI](../../crates/kiana-coding-agent/src/cli/args.rs) · [Print](../../crates/kiana-server/src/print_mode.rs) · [用量](../../crates/kiana-ai/src/types.rs) |
 | `kiana-telemetry`、独立云 Worker | `privacy_pipelines::{PrivacyRedactor,TelemetryPipeline}` 和 OTLP exporter 的隐私过滤是导出边界，`telemetry_ingest.ts` 对准入和字段进行服务端复检。保持本地 ACL、导出权限和企业上限，即便档位为 `Full` 仍执行红线脱敏。 [隐私管道](../../crates/kiana-telemetry/src/privacy_pipelines.rs) · [OTLP 隐私](../../crates/kiana-telemetry/src/otel/exporter/privacy.rs) · [云端接收](../../../kiana-cloud/worker/src/telemetry_ingest.ts) |
 
 导出、崩溃报告、诊断重试、索引重建和本地轮转共用同一套准入字段，脱敏操作先于持久化和任何跨设备动作。权威审计保留必要访问控制，签名标识和时间字段不会被遥测开关赋予自动出网权限。
@@ -45,8 +47,9 @@
 
 ```bash
 cargo test --locked -p kiana-telemetry --test privacy_pipelines --test otlp_privacy --test memory_bounds
-cargo test --locked -p kiana-session --test signed_tool_receipt --test work_context_projection --test work_d4_trust_approval
-cargo test --locked -p kiana-rpc-print --test work_d4_rpc_approval --test stdout_cleanliness
+cargo test --locked -p kiana-session --test signed_tool_receipt --test work_context_projection
+cargo test --locked -p kiana-evals --test work_d4_trust_approval
+cargo test --locked -p kiana-server --test work_d4_rpc_approval --test stdout_cleanliness
 ```
 
 目标入口接通后，从 Print/JSON/RPC 各执行一次同一受控 Provider fixture，比较使用与不使用 `--log-prompt-usage` 的 stdout，断言协议结构一致且只有显式开启产生本地记录。对成功、重复流、失败重试、取消及无 usage 返回验证每个尝试最多一次、缺数据标记未知，并按不重复的尝试记录核对本地摘要。以缩小配额和控制时钟触发轮转与清理，以注入磁盘满及重启验证读者仅见已封段或完整尾段、投影可回补、没有权威记录的敏感动作无法执行。捕获本地文件、诊断包、OTLP 和云接收器，用经授权的测试秘密标记检查原文出现次数为零。验证锁竞争、乱序重放、签名篡改、跨 Work 查询与临时访客均有预期拒绝或缺口结果。上述产品验证留待功能实施执行。

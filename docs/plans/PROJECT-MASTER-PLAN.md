@@ -39,7 +39,7 @@
 
 ### 推荐阅读顺序
 
-1. 恢复产品意图：[原始设计想法](../../Kiana_Work_设计想法总览.md)。
+1. 恢复产品意图：[原始设计想法](../archive/Kiana_Work_设计想法总览.md)。
 2. 接着执行：本文 §7–9 → [版本发布切分与工程治理](../release/RELEASE_ROADMAP_AND_GOVERNANCE.md) → [v1.0 可直接派工切片总表](plan/2026-12-04-V1-UIUX-AND-RELEASE-EXECUTION-PLAN.md) + [UI/UX 与 IDE/TUI 规格](../specs/KIANA_UIUX_IDE_TUI_SPEC.md) + [Phase IV 切片规格](plan/2026-12-03-PRD-V2-MASTER-EXECUTION-PLAN.md) → 对应任务/结果/代码。
 3. 查已有成果：[12-02 总账 §六、七](plan/2026-12-02-EXECUTION-PLAN.md) → [Phase III 总账 §四](plan/2026-12-02-AUDIT-REMEDIATION-PLAN.md)。
 4. 查具体条目：[审计需求台账](PROJECT-REQUIREMENTS-LEDGER.md) → 原始审计与 AC → [切片证据台账](PROJECT-EXECUTION-LEDGER.md)。
@@ -128,7 +128,7 @@
 | Phase IV / W20–W27 | [12-03 施工计划](plan/2026-12-03-PRD-V2-MASTER-EXECUTION-PLAN.md) + [PRD v2.2](../specs/KIANA_MASTER_PRD_v2.md) | 389 项 PM/UX、产品闭环、双向 ACP、桌面、Work 双层验收、远端、云主 PM、P2P、Hub。 | 当前施工主线；跨波提前并行，既不能说“做到 W26 所以前面已全完成”，也不能只看 W20。 |
 | 独立对照评测 | [三方计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md)、[结果摘要](logs/three-way-summary.md)、[评测报告目录](../../reports/evaluations/) | 900 席三方、Work 贡献与成本对照，另有内部消融登记。 | 独立工作流，不能用功能代码或 Grand Gate 替代实验结论。 |
 
-根目录[原始对话记录](../../Kiana_Work_对话记录.md)是补充历史材料；最终决策须回到已确认规格和 ADR，不把对话里的探索建议都当成必做项。
+归档的[原始对话记录](../archive/Kiana_Work_对话记录.md)是补充历史材料；最终决策须回到已确认规格和 ADR，不把对话里的探索建议都当成必做项。
 
 <a id="原24个工作包的归档与续接"></a>
 ## 5. 原24个工作包的归档与续接

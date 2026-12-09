@@ -1,5 +1,7 @@
 # ADR-W08 严格验收、组合版本与人工特批
 
+> 当前模块归属。产品验收入口在 `kiana-session`，D3 incumbent composite 与角色对照实现及测试在 `kiana-evals`，WP21 LiveAdapter 在 `kiana-server`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 Master PRD §5.2–5.5、§12 `WORK-01` / `VER-01` 与 §14.2。[Master PRD](../specs/KIANA_MASTER_PRD_v2.md)
@@ -26,9 +28,9 @@ Worker 回执证明某次执行作了哪些尝试。验收须由独立验证者�
 
 3. 每份证据绑定 Protocol v3 `AcceptanceKey` 及相应的当前域修订。`head` 承载 Git HEAD 锚点，`artifact_digest` 覆盖准确受检制品及相关的 dirty 内容，包括影响构建或验收的未跟踪输入，`env` 固定工具链、依赖及验证环境指纹。`base`、`criteria_version` / `criteria_hash`、`test_source_hash`、`hash_scheme`、`policy_version`、`work_uid`、`run_id`、`submission_seq`、`epoch`、`runner_id` 及适用的 `verifier_id` 一并比对。验证结束后须重新查当前候选，提交时由 `expected_revision`、`expected_owner_epoch`、`acceptance_key` 和幂等键共同围住并发写入。过期证据、旧 attempt 或重复投递均不得覆盖现有决定。[v3 写入契约](../../crates/kiana-session-core/src/work_protocol/commands.rs)
 
-4. 并行 Worker 通过各自 Worktree 的结果只作为整合输入。集成树生成独立组合候选，身份绑定 Work、按计划固定顺序排列的 component revisions、合并树、基线、意图和规格锚点。组合版本使用独立验证请求、精确制品与 `AcceptanceKey`。合并无文本冲突仍须重验，合并排列、集成树、基线或验证环境变化均需重新绑定。失败回执与晚到成分回执保留在各自历史中。父 Work 不从已通过的子 Work、自动合并、无人值守模式或人工接收继承 `Accepted`。[组合裁决](../../crates/kiana-session/src/work_d3/composite.rs) · [Sub-PM 组合检查](../../crates/kiana-session/src/work_pm_v2/sub_pm.rs)
+4. 并行 Worker 通过各自 Worktree 的结果只作为整合输入。集成树生成独立组合候选，身份绑定 Work、按计划固定顺序排列的 component revisions、合并树、基线、意图和规格锚点。组合版本使用独立验证请求、精确制品与 `AcceptanceKey`。合并无文本冲突仍须重验，合并排列、集成树、基线或验证环境变化均需重新绑定。失败回执与晚到成分回执保留在各自历史中。父 Work 不从已通过的子 Work、自动合并、无人值守模式或人工接收继承 `Accepted`。[组合裁决](../../crates/kiana-evals/src/work_d3/composite.rs) · [Sub-PM 组合检查](../../crates/kiana-evals/src/work_pm_v2/sub_pm.rs)
 
-5. 人工特批是显式接收风险的独立审计动作。仅当本地政策允许、经认证的用户有权接收当前交付、当前结果为可特批的 `Unverified` 且已展示原因和未完成断言时，允许在 `AcceptanceAcceptUnverified` 携带 `confirm: true`、非空理由、准确 `AcceptanceKey` 和当前 CAS。特批投影 `UserAcceptedUnverified`，在 UI、导出和指标中按未验证交付记账。审计包含 decision ID、操作者与授权来源、时间、Work/Run、精确候选与 key、未验证或跳过清单、理由、证据指针及适用政策，随同 Owner 提交持久化。机器硬失败、规格冲突、企业强制门禁、安全红线及过期版本不允许使用本例外。撤销以追加决定记录，新版本不给旧特批续期。[人工确认账本](../../crates/kiana-session/src/work_d3/profiles.rs) · [ADR-W14](ADR-W14.md)
+5. 人工特批是显式接收风险的独立审计动作。仅当本地政策允许、经认证的用户有权接收当前交付、当前结果为可特批的 `Unverified` 且已展示原因和未完成断言时，允许在 `AcceptanceAcceptUnverified` 携带 `confirm: true`、非空理由、准确 `AcceptanceKey` 和当前 CAS。特批投影 `UserAcceptedUnverified`，在 UI、导出和指标中按未验证交付记账。审计包含 decision ID、操作者与授权来源、时间、Work/Run、精确候选与 key、未验证或跳过清单、理由、证据指针及适用政策，随同 Owner 提交持久化。机器硬失败、规格冲突、企业强制门禁、安全红线及过期版本不允许使用本例外。撤销以追加决定记录，新版本不给旧特批续期。[人工确认账本](../../crates/kiana-evals/src/work_d3/profiles.rs) · [ADR-W14](ADR-W14.md)
 
 ## 备选方案与权衡
 
@@ -42,9 +44,9 @@ Worker 回执证明某次执行作了哪些尝试。验收须由独立验证者�
 | --- | --- |
 | `kiana-session::agent_session::work_api` 的 `AgentSession::verify_work`、`force_accept_work` 和 `subagent::verify::WorkVerdict` | 现有执行与审计基线。严格流程复用证据校验，并由 Owner 持久化 `NeedsRepair` / `Blocked` 分类和理由。旧 `force_accept_work` 的兼容入口也须走同一授权校验。 |
 | `kiana-session::work_d0::verification::evaluate_acceptance_transition`、`work_d3::composite::CompositeAcceptanceEngine`、`work_d3::profiles::ManualConfirmationLedger` | 分别承接裁决写入来源、组合候选 CAS 与人工接收审计。`verification::critic::ModelCritic` 产出审查材料，验证成功仍需独立机器证据。 |
-| `kiana-session-core::work_protocol::{commands, partitions}`、`kiana-rpc-print::v3_control::live_adapter` | `check_acceptance_key`、`AcceptanceSnapshot`、`LiveAdapter` 的验收命令分派复用同一 Owner。线格式保存读兼容，透出实际原因与证据位置。CLI、RPC、桌面和云投影均以同一结果为准。 |
+| `kiana-session-core::work_protocol::{commands, partitions}`、`kiana-server::v3_control::live_adapter` | `check_acceptance_key`、`AcceptanceSnapshot`、`LiveAdapter` 的验收命令分派复用同一 Owner。线格式保存读兼容，透出实际原因与证据位置。CLI、RPC、桌面和云投影均以同一结果为准。 |
 
-[旧验证入口](../../crates/kiana-session/src/agent_session/work_api.rs) · [独立审查](../../crates/kiana-session/src/verification/critic.rs) · [v3 Live 适配器](../../crates/kiana-rpc-print/src/v3_control/live_adapter.rs) · [Work 编排 ADR](work-orchestration.md) · [耐久层 ADR](durable.md)
+[旧验证入口](../../crates/kiana-session/src/agent_session/work_api.rs) · [独立审查](../../crates/kiana-session/src/verification/critic.rs) · [v3 Live 适配器](../../crates/kiana-server/src/v3_control/live_adapter.rs) · [Work 编排 ADR](work-orchestration.md) · [耐久层 ADR](durable.md)
 
 ## 兼容性与回滚
 
@@ -58,9 +60,9 @@ Worker 回执证明某次执行作了哪些尝试。验收须由独立验证者�
 ```bash
 cargo test -p kiana-session --test verify_gate
 cargo test -p kiana-session --test work_d0_verification
-cargo test -p kiana-session --test work_d3_incumbent_composite
+cargo test -p kiana-evals --test work_d3_incumbent_composite
 cargo test -p kiana-session-core --test work_protocol_contract
-cargo test -p kiana-rpc-print --test protocol_v3_leases_and_cas
+cargo test -p kiana-server --test protocol_v3_leases_and_cas
 ```
 
 发布 `WORK-01` / `VER-01` 须在真实 CLI/Protocol v3 和独立验证进程上，以三个隔离 Worktree 构造各自通过、无冲突合并后断言失败的组合，提交通过的修复组合并重验。另走缺环境、主动跳过、证据补齐、晚到旧回执、CAS 冲突、同键重试、合规特批与政策拒绝场景。逐次检查 `work.command` 响应、`acceptance` 读视图和持久化事件，断言仅当前组合机器证据全绿可到 `Accepted`，修复与外部阻塞投影和表格一致，特批与撤销有完整审计。发布证据保留实际命令、退出码、环境和脱敏记录指针。本切片验收为文档检查，这组产品门禁为 `UNVERIFIED`。

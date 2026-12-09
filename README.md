@@ -16,11 +16,14 @@ Kiana v1.0 编程代理的原生 Rust 实现，提供终端 CLI/TUI 透明驾驶
 |---|---|
 | TypeScript 扩展 | `kiana-extensions` 在 QuickJS 中加载 TS/JS 扩展，可注册工具、命令和事件。 |
 | WASM 编程式工具调用（PTC） | `kiana-codemode` 在 WASM 中运行 QuickJS 脚本，经受控宿主桥批量调用工具。 |
-| 三语言无头 SDK | 同一 `stream-json` 协议支持宿主以 `initialize.host_tools` 注册工具并接收 `call_host_tool` 回调。见 [Rust](crates/kiana-sdk/README.md)、[TypeScript](sdks/typescript/README.md) 和 [Python](sdks/python/README.md)。 |
+| 三语言无头 SDK | Rust、TypeScript 和 Python SDK 均随源码维护并在 CI 运行真实 `kiana` 二进制端到端测试。同一 `stream-json` 协议支持 `initialize.host_tools` 与 `call_host_tool`。v1.1 计划分别发布到 crates.io、npm 和 PyPI。见 [Rust](crates/kiana-sdk/README.md)、[TypeScript](sdks/typescript/README.md) 和 [Python](sdks/python/README.md)。 |
 | ACP | 编辑器可用 Agent Client Protocol 接入 `kiana --acp` 或 `kiana-host --protocol acp`。 |
-| SSH 远端工具 | `kiana --remote ssh://user@host/path` 通过 SSH 启动 `kiana-env`，在目标工作区执行文件和 shell 操作。见 [远端守护进程](crates/kiana-env/README.md)。 |
-| Cloud Mesh Sync | `kiana-protocol::mesh_sync` 定义配置同步策略、连接帧和状态契约，CLI、SDK 与桌面桥接层复用这些类型。 |
-| 工具授权与上游网关 | `kiana-policy` 提供由 `permissions.authorization` 配置的 Cedar / OAP 工具调用判定。模型请求可通过 `kiana-ai::api::upstream_gateway::UpstreamGatewayPool` 选择网关端点并按策略回退。 |
+| SSH 远端工具（源码预览） | `kiana --remote ssh://user@host/path` 通过 SSH 启动 `kiana-env`，在目标工作区执行文件和 shell 操作。v1.1 计划提供 `kiana-env` 独立发行包。见 [远端守护进程](crates/kiana-env/README.md)。 |
+| Cloud Mesh（预览） | CLI 提供 `kiana connect` 与 `kiana sync` 预览入口。`kiana-protocol::mesh_sync` 提供配置同步策略、连接帧和状态契约。 |
+| 记忆 | 四层记忆架构在 v1.0.0 启用 `User` 和 `Project` 两个持久层。`DeviceLocal`、`EphemeralMemory` 与 `MemorySyncEngine` 是面向 v1.1 的库预览 API。 |
+| 原生 WASM 插件（v1.1 预览） | `kiana-extensions::wasm_host` 提供原生 `.wasm` 插件发现和运行时。 |
+| 工具授权 | `kiana-policy` 提供由 `permissions.authorization` 配置的 Cedar / OAP 工具调用判定。 |
+| 上游网关（Rust 库） | `kiana-ai::api::upstream_gateway::UpstreamGatewayPool` 提供端点选择和策略回退。支持 `openai-completions`、`openai-responses`、`anthropic-messages` 和 `google-generative-ai`。其余六个适配器在使用网关时立即报错。 |
 
 ## 文档
 
@@ -30,6 +33,8 @@ Kiana v1.0 编程代理的原生 Rust 实现，提供终端 CLI/TUI 透明驾驶
 - 项目总计划与进度总账：[docs/plans/PROJECT-MASTER-PLAN.md](docs/plans/PROJECT-MASTER-PLAN.md)
 
 ## 构建
+
+v1.0.0 平台归档包含 `kiana`、`kiana-rpc` 和 `kiana-host`。安装脚本把三个命令放到同一安装目录的 `bin` 下。见 [安装与首跑](docs/guide/getting-started.md)。
 
 需要 Rust 工具链（edition 2024，MSRV 1.97）。在仓库根目录：
 
@@ -113,15 +118,19 @@ cargo build -p kiana-env
 COLORTERM=truecolor cargo test --workspace
 ```
 
-三语言 SDK 测试：
+三语言 SDK 的源码测试和真实二进制验收命令见 [SDK CI 的 `sdk-real-binary` 任务](.github/workflows/gate-check.yml)。本地运行真实二进制测试：
 
 ```bash
-cargo test -p kiana-sdk
+cargo build --locked -p kiana-coding-agent --bin kiana
+export KIANA_BIN="$PWD/target/debug/kiana"
+cargo test --locked -p kiana-coding-agent --test sdk_real_binary_e2e
+npm --prefix sdks/typescript ci
+npm --prefix sdks/typescript run build
 npm --prefix sdks/typescript test
 python3 -m unittest discover -s sdks/python/tests -v
 ```
 
-若通过 Cargo 配置将构建产物放在自定义目录，可把 `KIANA_ENV_DAEMON` 设为该目录下 `debug/kiana-env` 的绝对路径。
+若通过 Cargo 配置将构建产物放在自定义目录，请将 `KIANA_ENV_DAEMON` 和 `KIANA_BIN` 分别设为该目录下 `debug/kiana-env` 与 `debug/kiana` 的绝对路径。
 
 ## License & Acknowledgements
 

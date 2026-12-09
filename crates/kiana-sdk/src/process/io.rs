@@ -1,3 +1,5 @@
+//! Framed writes, bounded stderr collection, and stderr callbacks for the child transport.
+
 use std::io;
 use std::sync::{Arc, Mutex};
 

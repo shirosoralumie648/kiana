@@ -23,6 +23,7 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
+    /// Defines a host tool with a name, description, and input schema.
     pub fn new(
         name: impl Into<String>,
         description: impl Into<String>,
@@ -178,6 +179,7 @@ type ToolFn = dyn Fn(ToolCallRequest, CancellationToken) -> ToolFuture + Send + 
 pub struct ToolCallback(Box<ToolFn>);
 
 impl ToolCallback {
+    /// Wraps a synchronous callback as a host tool handler.
     pub fn from_fn<F>(callback: F) -> Self
     where
         F: Fn(ToolCallRequest, CancellationToken) -> Result<ToolCallOutput, ToolCallError>
@@ -188,6 +190,7 @@ impl ToolCallback {
         Self::from_async_fn(move |request, cancel| std::future::ready(callback(request, cancel)))
     }
 
+    /// Wraps an asynchronous callback as a host tool handler.
     pub fn from_async_fn<F, Fut>(callback: F) -> Self
     where
         F: Fn(ToolCallRequest, CancellationToken) -> Fut + Send + Sync + 'static,
@@ -217,6 +220,7 @@ pub struct RegisteredTool {
 }
 
 impl RegisteredTool {
+    /// Pairs a wire tool definition with the handler that executes it.
     pub fn new(definition: ToolDefinition, handler: Arc<dyn ToolHandler>) -> Self {
         Self {
             definition,

@@ -100,6 +100,7 @@ impl Fleet {
         result
     }
 
+    /// Returns the most recent checkpoint write failure, if present.
     pub fn checkpoint_error(&self) -> Option<String> {
         self.0
             .durability

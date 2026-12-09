@@ -40,6 +40,7 @@ pub struct FleetWorkflowHost {
 }
 
 impl FleetWorkflowHost {
+    /// Binds a workflow host to a Fleet and a command authorization callback.
     pub fn new(
         fleet: Fleet,
         parent: Option<AgentId>,

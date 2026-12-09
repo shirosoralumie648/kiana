@@ -151,6 +151,23 @@ class GateRecordTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertIn("G0    PASS", stdout)
 
+    def test_require_certified_reads_downloaded_ci_evidence(self):
+        record = self.record()
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory)
+            evidence = artifact / self.evidence
+            evidence.parent.mkdir(parents=True)
+            (checker.BASE / self.evidence).rename(evidence)
+            downloaded_record = artifact / "gate-records" / "G0" / record.name
+            downloaded_record.parent.mkdir(parents=True)
+            record.rename(downloaded_record)
+            code, stdout, stderr = self.check(
+                "--require-certified", "G0", "--base", str(artifact),
+                "--records-dir", str(artifact / "gate-records"),
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("G0    PASS", stdout)
+
     def test_require_certified_rejects_downgraded_pass(self):
         cases = [
             ("STALE", {"commit": "c" * 40}, False),

@@ -2,7 +2,7 @@
 
 本页介绍 Kiana 内置工具的用途、默认激活条件，以及如何选择工具和配置审批。
 
-> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），在编译期取自 `CARGO_PKG_VERSION`。本地产物目录 `dist/v0.1.0-alpha/` 只是目录名。
+> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `1.0.0`），在编译期取自 `CARGO_PKG_VERSION`。
 
 ## 快速开始
 

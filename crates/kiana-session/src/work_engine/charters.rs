@@ -1,3 +1,5 @@
+//! Session-scoped validation, storage, and selection of role charters.
+
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -15,6 +17,7 @@ use super::{WorkEngine, WorkEngineError, storage};
 
 const ACTIVE_CHARTER: &str = "kiana.work.active_charter";
 
+/// Validated role charter and its estimated prompt token cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkCharter {
     pub charter: RoleCharter,
@@ -22,6 +25,7 @@ pub struct WorkCharter {
 }
 
 impl WorkEngine {
+    /// Checks the charter against current session authority and the role registry.
     pub fn validate_charter(&self, charter: RoleCharter) -> Result<WorkCharter, WorkEngineError> {
         validate_id(&charter.charter_id)?;
         let role = self
@@ -35,6 +39,7 @@ impl WorkEngine {
         })
     }
 
+    /// Lists the identifiers of saved role charters.
     pub fn charter_ids(&self) -> Result<Vec<String>, WorkEngineError> {
         let directory = self.charter_directory()?;
         let mut ids = Vec::new();
@@ -48,6 +53,7 @@ impl WorkEngine {
         Ok(ids)
     }
 
+    /// Loads a saved charter by identifier.
     pub fn charter(&self, id: &str) -> Result<WorkCharter, WorkEngineError> {
         validate_id(id)?;
         let path = self
@@ -70,6 +76,7 @@ impl WorkEngine {
         Ok(charter)
     }
 
+    /// Validates and saves a charter under a key derived from its identifier.
     pub fn set_charter(&self, charter: RoleCharter) -> Result<WorkCharter, WorkEngineError> {
         self.ensure_execution()?;
         let view = self.validate_charter(charter)?;
@@ -93,6 +100,7 @@ impl WorkEngine {
         Ok(view)
     }
 
+    /// Loads the charter selected for this session, if one is set.
     pub fn active_charter(&self) -> Result<Option<WorkCharter>, WorkEngineError> {
         let branch = self.session.session_manager().get_branch(None);
         let id = branch.iter().rev().find_map(|entry| {

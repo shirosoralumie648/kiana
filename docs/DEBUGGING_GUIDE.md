@@ -31,7 +31,7 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 | 现象 | 优先检查 | 代码入口 |
 |---|---|---|
 | 编译失败 | 工具链版本、feature、C 工具链、build.rs | `Cargo.toml`、各 crate `build.rs` |
-| 启动即退出 | 参数诊断、认证、模型、信任、端点 | `app.rs` 的 `run_main` |
+| 启动即退出 | 参数诊断、认证、模型、信任、端点 | `app/mod.rs` 入口与 `app/bootstrap.rs` 的 `run_main` |
 | 模型请求失败 | 代理、TLS、认证、SSE、超时 | `kiana-ai/src/http/`、`src/api/` |
 | 工具行为异常 | 路径解析、权限/信任、输出截断、沙箱 | `kiana-tools`、`kiana-extensions::builtins` |
 | TUI 花屏/输入异常 | 终端能力、备用屏、resize、转义序列 | `kiana-tui`、`kiana-interactive` |
@@ -77,7 +77,7 @@ cargo check -p kiana-coding-agent --no-default-features
 
 ## 4. 启动问题
 
-`run_main`（`crates/kiana-coding-agent/src/app.rs`）按编号步骤执行。常见失败：
+启动从 `app/mod.rs` 进入 `app/bootstrap.rs` 的 `run_main`，源码注释标注各阶段。
 
 | 错误/现象 | 原因 | 处理 |
 |---|---|---|
@@ -100,8 +100,7 @@ cargo check -p kiana-coding-agent --no-default-features
 - 发出去了但失败：HTTP 状态、SSE 分块、JSON 解析、事件映射、取消。
 
 `kiana-ai` 的 provider 适配器把厂商响应翻译成统一的 `AssistantMessageEvent`；
-错误文本必须与 TS 的 `error.message` 一致。若错误文本“看起来像 reqwest 的”，
-说明该路径错误映射没做对，属于 bug 而非环境问题。
+按当前 provider 的错误类型、HTTP 状态、错误码和取消分支定位，再核对适配层对用户呈现的文案。协议字段以当前测试为准。
 
 ### 5.2 代理
 
@@ -138,7 +137,7 @@ cargo test -p kiana-ai --test <相关测试> -- --nocapture
 - **非 TTY**：print/json/rpc 模式不初始化 TUI；若在管道里跑 interactive 会异常。
 - **终端能力**：颜色、超链接、图片协议、剪贴板都有环境变量覆盖
   （见仓库根 `ARCHITECTURE.md` §4.5 的终端行为变量）。
-- **备用屏**：`alt_screen.rs`；异常退出后终端未恢复时，用 `reset` 或重新登录。
+- 默认在主屏渲染。`--tui-mode fullscreen` 使用 `alt_screen.rs` 的备用屏。异常退出后终端未恢复时运行 `reset`。
 - **panic**：交互模式安装了自己的 panic 钩子（`interactive_mode/lifecycle.rs`），
   会尽量恢复终端并写崩溃日志。
 - **崩溃日志**：`~/.kiana/agent/crashes.json`（`kiana_resources::crash_log::crash_log_path`），

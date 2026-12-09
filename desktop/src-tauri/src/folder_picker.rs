@@ -1,3 +1,5 @@
+//! Native folder and update-package pickers used by the desktop shell.
+
 use std::{
     io,
     path::PathBuf,

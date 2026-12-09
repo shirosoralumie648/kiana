@@ -1,3 +1,5 @@
+//! Child process transport and shutdown tests.
+
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};

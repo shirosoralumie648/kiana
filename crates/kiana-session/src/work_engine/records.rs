@@ -1,3 +1,5 @@
+//! Work records and control history projected for the current session.
+
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader};
 use crate::work_d0::control::WorkControlChange;
 use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerEvent, WorkLedgerV3};
@@ -16,6 +18,7 @@ pub struct WorkEngineRecord {
 }
 
 impl WorkEngineRecord {
+    /// Checks whether this resolved Work record can be changed from the session.
     pub fn is_writable_by(&self, session_id: &str) -> bool {
         if let Some(current) = &self.current {
             return current.owner.0 == session_id && !current.detached;
@@ -51,10 +54,12 @@ impl WorkEngine {
             .collect())
     }
 
+    /// Lists the project Work records visible to the current session.
     pub async fn list_records(&self) -> Result<Vec<WorkEngineRecord>, WorkEngineError> {
         read_records(self.ledger()?.as_ref(), &self.session.session_id()).await
     }
 
+    /// Loads the visible Work record for a stable Work identifier.
     pub async fn status_uid(&self, uid: &WorkUid) -> Result<WorkEngineRecord, WorkEngineError> {
         self.list_records()
             .await?

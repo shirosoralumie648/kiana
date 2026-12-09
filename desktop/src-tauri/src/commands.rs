@@ -1,3 +1,5 @@
+//! Desktop IPC command registry, parameter decoding, and backend dispatch.
+
 use std::path::PathBuf;
 
 use kiana_session_core::work_protocol::errors::{ErrorCode, ProtocolError};
@@ -8,16 +10,20 @@ use crate::security::UpdateVerifier;
 
 macro_rules! registry {
     ($( $variant:ident($args:ty) => $invoke:ident; )+) => {
+        /// A registered desktop IPC operation name.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum CommandName { $( $variant, )+ }
 
         impl CommandName {
+            /// Every operation registered with the desktop shell.
             pub const ALL: &[Self] = &[$(Self::$variant,)+];
 
+            /// Returns the command name sent by the webview.
             pub const fn invoke(self) -> &'static str {
                 match self { $(Self::$variant => stringify!($invoke),)+ }
             }
 
+            /// Decodes a webview JSON payload as this command’s typed arguments.
             pub fn decode(self, args: Value) -> Result<ShellCommand, ErrorCode> {
                 self.decode_ref(&args)
             }
@@ -29,11 +35,14 @@ macro_rules! registry {
             }
         }
 
+        /// A decoded desktop IPC operation ready to dispatch.
         #[derive(Debug)]
         pub enum ShellCommand { $( $variant($args), )+ }
 
         #[cfg(feature = "tauri-runtime")]
         pub mod runtime {
+            //! Tauri window validation and native IPC command registration.
+
             use super::*;
             use crate::security::validate_window;
 
@@ -61,6 +70,7 @@ macro_rules! registry {
                 }
             )+
 
+            /// Runs the Tauri shell and shuts down the backend when it exits.
             pub fn run(backend: Box<dyn Backend + Send + Sync>) -> tauri::Result<()> {
                 use tauri::{Manager, RunEvent};
 
@@ -91,16 +101,19 @@ registry! {
     PickFolder(NoParams) => pick_folder;
 }
 
+/// Arguments for requesting the most recent host log lines.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogsTail {
     pub limit: u32,
 }
 
+/// Empty object required for a command without arguments.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
+/// Optional refresh argument accepted by the host status command.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusParams {
@@ -116,6 +129,7 @@ fn decode_args<T: DeserializeOwned>(args: &Value) -> Result<T, ErrorCode> {
 }
 
 impl ShellCommand {
+    /// Runs the decoded operation through the shell or its backend.
     pub fn dispatch(&self, backend: &dyn Backend) -> Result<Value, ProtocolError> {
         match self {
             Self::HostStatus(_) => backend.host_status(),
@@ -135,6 +149,7 @@ impl ShellCommand {
     }
 }
 
+/// Host lifecycle, diagnostics, and update services exposed to desktop commands.
 pub trait Backend {
     fn shutdown(&self) {}
 

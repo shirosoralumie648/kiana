@@ -526,7 +526,7 @@ RPC 供编辑器插件和长生命周期脚本使用。进程保持运行，stdi
 
 | 项 | `kiana --mode rpc` | `kiana-rpc` |
 | --- | --- | --- |
-| 入口 | 主二进制 | 独立二进制（`dist/v0.1.0-alpha/kiana-rpc`） |
+| 入口 | 主二进制 | 独立二进制 `kiana-rpc`（随 1.0.0 CLI 发布包分发） |
 | 参数处理 | 按你给的参数 | 在用户参数前自动追加 `--mode rpc` |
 | 进程标题 | `kiana` | `kiana-rpc`（Linux 写在 `/proc/self/comm`） |
 | `--help` / `--version` | 正常 | 与 `kiana` 相同 |

@@ -32,8 +32,8 @@
 //! （Codex 的 WebSocket 传输）、`zstd`（Codex 请求体压缩）、`hmac`+`crc32fast`（Bedrock
 //! 手写 SigV4 签名与 event-stream 校验，不引入 AWS SDK）。
 //!
-//! 下游（依赖本 crate 的共 18 个 crate）：`kiana-agent-core`、`kiana-core`、
-//! `kiana-session-core`、`kiana-config`、`kiana-durable`、`kiana-extensions`、
+//! 下游包括 `kiana-agent-core`、`kiana-core`、
+//! `kiana-session-core`、`kiana-config`、`kiana-session`、`kiana-extensions`、
 //! `kiana-interactive`、`kiana-coding-agent`、`kiana-tools` 等。几乎所有需要「调用模型」的
 //! 上层都经由本 crate，因此本 crate 的公开签名属于关键契约，改动前必须确认下游编译与行为。
 //!

@@ -1,3 +1,5 @@
+//! Workspace snapshots and file-version evidence for Fleet isolation and handoff.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;

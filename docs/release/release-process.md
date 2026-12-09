@@ -1,6 +1,6 @@
 # 发布流程
 
-[release.yml](../../.github/workflows/release.yml) 从版本 tag 构建 CLI、RPC、Host 与 Desktop，汇总签名、SBOM 和校验清单，再执行发布工件门禁。v1.0 的放行依据见 [发布治理规范 §7](RELEASE_ROADMAP_AND_GOVERNANCE.md#7-go--no-go-发版放行总检查表) 和 [REL-S4 验收记录](../plans/slices/REL-S4_result.md)。
+[release.yml](../../.github/workflows/release.yml) 先验证版本 tag 和构建门禁，再构建 CLI、RPC、Host 与 Desktop，汇总签名、SBOM 和校验清单并检查发布工件。v1.0 的放行依据见 [发布治理规范 §7](RELEASE_ROADMAP_AND_GOVERNANCE.md#7-go--no-go-发版放行总检查表) 和 [REL-S4 验收记录](../plans/slices/REL-S4_result.md)。
 
 ## 1. 触发与预演
 
@@ -9,12 +9,12 @@
 | push `v*` tag | 解析已推送 tag 的提交，流水线通过后申请发布 |
 | `workflow_dispatch` | 提供已存在的 tag。`publish` 默认为 `false`，以构建和校验工件完成预演。设为 `true` 时申请发布 |
 
-同一个 tag 共用 `release-<tag>` 并发组，进行中的发布会继续执行。build 和发布门禁都检出解析到的同一个提交。实际发布经过受保护的 Actions `release` 环境审批。手动预演前，如推送 tag 已发起发布，先在发布审批中拒绝该预演 tag 的发布，并等该运行结束，再以 `publish: false` 触发。安装和回滚预演使用隔离的用户数据。
+同一个 tag 共用 `release-<tag>` 并发组，进行中的运行会继续执行。构建和检查统一检出 tag 解析得到的提交。`gates` 通过后才开始构建平台矩阵。推送 `v*` tag 或手动选择 `publish: true` 时，`gates` 还会下载同一提交最近一次成功的 `gate-check` push 运行中的 `verify-evidence`，校验 G0 记录的提交、树和证据摘要。`publish: false` 预演仍运行源码门禁。实际发布经过受保护的 Actions `release` 环境审批。手动预演前，如推送 tag 已发起发布，先在发布审批中拒绝该预演 tag 的发布，并等该运行结束，再以 `publish: false` 触发。安装和回滚预演使用隔离的用户数据。
 
 ## 2. 发布前准备
 
-1. 在待发提交上维护根更新日志中与 tag 对应的确切版本节，记录面向用户的变更与适用的组件兼容性。将该文件和 `desktop/ui/package-lock.json` 纳入候选提交。tag 的数值版本须与 workspace、Tauri 配置及已声明版本的 UI 包一致。Desktop Rust 包须与 tag 的完整版本一致（去掉 `v`），已安装的 RC 才能验证同基准的后续 RC 和 Stable。当前基准为 `0.1.0`，发起 `v1.0.x` 预演前需晋级版本并补齐日志条目。[根 CHANGELOG.md](../../CHANGELOG.md)
-2. 确认该提交按 [gate-check.yml](../../.github/workflows/gate-check.yml) 和发布治理要求留存通过证据。先完成预演中的原生构建、签名、安装、更新和回滚，再进入 Stable 放行评审。
+1. 在候选提交中维护根更新日志里与 tag 对应的确切版本节，记录面向用户的变更与组件兼容性，并纳入四个锁文件。tag 的数值版本须与根工作区、Tauri 配置、Desktop UI 和 TypeScript SDK 的包及锁文件、Python SDK 的 `pyproject.toml` 一致。Desktop Rust 包须与 tag 的完整版本一致（去掉 `v`），已安装的 RC 才能验证同基准的后续 RC 和 Stable。[根 CHANGELOG.md](../../CHANGELOG.md)
+2. 在推送正式 tag 前，确认同一提交的 [gate-check.yml](../../.github/workflows/gate-check.yml) push 运行成功且 `verify-evidence` 工件仍可下载。先完成预演中的原生构建、签名、安装、更新和回滚，再进入 Stable 放行评审。
 3. 在仓库端保护版本 tag，启用发行版的不可变设置，配置受保护的 `release` 环境及其审批人。核对签名凭证与可信更新源。发布负责人在证据中记录 tag 与 commit SHA、签名身份和密钥 ID、各目标平台的校验结论及流水线链接。
 
 ## 3. 平台矩阵
@@ -30,8 +30,8 @@ Linux 从 bubblewrap 降级至 Landlock 后，可写工作区内的受保护子�
 
 ## 4. 构建与签名
 
-- 四个构建目标使用 Rust stable 和 `Cargo.lock`（`--locked`）构建 `kiana`、`kiana-rpc` 和 `kiana-host`。Unix 构建的文件标记为可执行。各 CLI 归档同时包含许可证、归属声明和根更新日志的当版摘录。
-- Desktop 通过 `npm ci` 按 `desktop/ui/package-lock.json` 安装依赖，再用 `npm run build` 生成 WebView 资源。Tauri 以 `tauri-runtime` 功能构建，打包同一目标的 `kiana-host` 作为 sidecar。Linux runner 需要 GTK、WebKitGTK 和 Tauri 打包工具，AppImage 打包需要运行环境支持。
+- 四个构建目标使用 Rust stable 和 `Cargo.lock`（`--locked`）构建 `kiana`、`kiana-rpc` 和 `kiana-host`。Unix 构建的文件标记为可执行。各 CLI 归档同时包含许可证、归属声明和根更新日志的当版摘录。`kiana-env` 可从源码构建用于 SSH 远端预览，随包发布计划在 v1.1。Rust、TypeScript 和 Python SDK 随源码提供，在 CI 运行真实 CLI 二进制 E2E，公开注册表发包计划在 v1.1。
+- Desktop 使用 Node.js 22，通过 `npm ci` 按 `desktop/ui/package-lock.json` 安装依赖，再用 `npm run build` 生成 WebView 资源。Tauri 以 `tauri-runtime` 功能构建，打包同一目标的 `kiana-host` 作为 sidecar。Linux runner 需要 GTK、WebKitGTK 和 Tauri 打包工具，AppImage 打包需要运行环境支持。
 - **macOS** 使用 Developer ID Application 身份签署独立二进制、sidecar、应用和 DMG。公证通过后装订应用和 DMG，保留公证请求 ID。在原生 Runner 或测试机使用 `codesign --verify --strict` 验证代码签名，用 `xcrun stapler validate` 检查装订，并通过 Gatekeeper 打开下载的 DMG 和应用。
 - **Windows** 在归档和打包前对独立二进制及 Host sidecar 做 Authenticode 签名，并签署最终 MSI。验证 SHA-256 代码签名、可信签名者与 RFC 3161 时间戳。在 Windows Runner 或测试机执行 `signtool verify /pa /all /tw <文件>`，检查解包后的 EXE 和下载的 MSI。
 - **Linux** 发布的 AppImage 和 deb 通过签名的发布元数据及 `SHA256SUMS` 验证。验证通过后以 `chmod +x` 赋予下载的 AppImage 执行权限，或安装 deb。
@@ -46,13 +46,14 @@ Linux 从 bubblewrap 降级至 Landlock 后，可写工作区内的受保护子�
 
 ## 5. 工件与发布门禁
 
-GitHub Release 提供每个平台的 `kiana-<tag>-<platform>.tar.gz` 或 `.zip`，以及 `kiana-desktop-<tag>-<platform>` 加上 §3 所列扩展名的安装器。每个安装器配套一个 `<安装器文件名>.update.json`。发布还包含当版 `CHANGELOG.md`、`NOTICE`、`LICENSE`、`SHA256SUMS`、`manifest.json` 及其签名 `manifest.json.sig`。Syft 使用三个锁文件生成 CycloneDX JSON SBOM。
+GitHub Release 提供每个平台的 `kiana-<tag>-<platform>.tar.gz` 或 `.zip`，以及 `kiana-desktop-<tag>-<platform>` 加上 §3 所列扩展名的安装器。每个安装器配套一个 `<安装器文件名>.update.json`。发布还包含当版 `CHANGELOG.md`、`NOTICE`、`LICENSE`、`SHA256SUMS`、`manifest.json` 及其签名 `manifest.json.sig`。Syft 使用四个锁文件生成 CycloneDX JSON SBOM。
 
 | SBOM | 锁文件 |
 | --- | --- |
 | `sbom-rust.cdx.json` | `Cargo.lock` |
 | `sbom-desktop-rust.cdx.json` | `desktop/Cargo.lock` |
 | `sbom-desktop-ui.cdx.json` | `desktop/ui/package-lock.json` |
+| `sbom-sdk-typescript.cdx.json` | `sdks/typescript/package-lock.json`（含开发依赖） |
 
 在组装候选工件后、发布前，流水线运行下列硬门禁。用下载到本地的同一组候选工件复核时，在 Linux 上准备 `7zip`、`msitools`、`squashfs-tools` 和 `dpkg-deb` 以检查安装器内容。
 
@@ -73,7 +74,7 @@ python3 scripts/check_release_artifacts.py --dir dist
 
 ### CLI 原生安装与更新
 
-Linux/macOS 使用 `install.sh`，Windows 使用 `install.ps1`。发布的 `manifest.json` 沿用 CLI v1 schema（`schemaVersion`、`version`、`artifacts`），并与同目录的 `SHA256SUMS` 一起用于校验平台归档。正式分发前由发布门禁和操作者使用受信任的 Ed25519 公钥验证发布元数据。CLI 与安装脚本内置 SHA-256 校验以确认内容完整性。[install.sh](../../scripts/install.sh) · [install.ps1](../../scripts/install.ps1)
+Linux/macOS 使用 `install.sh`，Windows 使用 `install.ps1`。安装脚本用 `SHA256SUMS` 校验归档，并在安装根目录 `bin` 下为 `kiana`、`kiana-rpc` 和 `kiana-host` 创建 Unix 符号链接或 Windows `.cmd` 启动器。首次安装可从可信渠道取得 Ed25519 公钥，并设为 `KIANA_RELEASE_PUBLIC_KEY`（64 个十六进制字符），以同时验证 `manifest.json.sig` 并对照签名清单中的归档摘要。发布门禁和 CLI 自更新要求 Ed25519 验签。发布清单沿用 CLI v1 schema（`schemaVersion`、`version`、`artifacts`）。[install.sh](../../scripts/install.sh) · [install.ps1](../../scripts/install.ps1)
 
 用 OpenSSL 3 和从可信渠道取得的公钥 PEM 验证下载的清单原始字节。`manifest.json.sig` 是 64 字节的 Ed25519 分离签名。
 
@@ -98,7 +99,7 @@ kiana update --self [--check] [--yes] [--dry-run] [--json]
 | `--install-root` | 覆盖从当前安装推断的根目录 |
 | `--manifest` | 选择显式清单路径或 URL，适用于已验证的本地工件或可信镜像 |
 
-检查无更新或安装成功退出 `0`，下载、校验或替换失败退出 `1`。安装命令要求 manifest 和 `SHA256SUMS` 的目标归档摘要一致，并在解包前重算摘要。更新锁保护版本暂存与切换。Unix 原生安装用 `current` 符号链接激活版本，Windows 脚本用 `current` 文件及 `bin/kiana.cmd`。受管包管理器安装仍走各自的更新路径。
+检查无更新或安装成功退出 `0`，下载、校验或替换失败退出 `1`。自更新要求签名清单和 `SHA256SUMS` 的目标归档摘要一致，并在解包前重算摘要。更新锁保护版本暂存与切换。Unix 使用 `current` 符号链接，Windows 使用 `current` 文件，三个稳定入口共用同一个版本指针。受管包管理器安装仍走各自的更新路径。
 
 ### Desktop Ed25519 验证
 

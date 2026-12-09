@@ -478,8 +478,6 @@ pub fn load_skills(options: LoadSkillsOptions) -> LoadSkillsResult {
 // TS 的 skills.ts / prompt-templates.ts 直接用 `node:path` 的 join/basename/dirname/relative。
 // Rust 的 `std::path` 语义不同（不折叠 `.`/`..`、`file_name(".")` 为 None、尾随分隔符等），
 // 因此这里逐字复制 `kiana-core::paths` 的 node:path 词法实现（posix + win32）。
-// ARCHITECTURE §8 第 23 条把唯一实现位置定在 `kiana-durable::env::path`，但 `kiana-resources`
-// 不在其依赖图中（§2.2），无法复用；这是本 crate 内的一份最小副本。
 //
 // 这些函数只做字符串层面的规范化，不访问文件系统：不解析符号链接、不检查存在性。
 // 需要真实文件的调用方（`discover`）另行使用 `fs::read_dir` / `fs::metadata`。

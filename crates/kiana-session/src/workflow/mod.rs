@@ -20,6 +20,7 @@ pub use patch::{GraphEdit, NodePatch};
 pub(crate) use run::WeakWorkflowRun;
 pub use run::{GateDecision, GateRequest, WorkflowRun, WorkflowStatus};
 
+/// Invalid definitions, execution or state failures, and persistence errors.
 #[derive(Debug, Error)]
 pub enum WorkflowError {
     #[error("invalid workflow: {0}")]

@@ -59,7 +59,7 @@ kiana doctor
 | --- | --- |
 | [权限与审批](permissions.md) | 权限模式、工具动作分类、规则语法、审批交互、规则持久化与项目信任；回答“这次调用允不允许”。 |
 | [沙箱与执行隔离](sandbox.md) | 沙箱策略与后端（bubblewrap / Landlock / seatbelt）、`workspace-write` / `read-only`、网络限制与 fail-closed 行为；回答“允许之后在什么环境里执行”。 |
-| [Hooks（钩子）](hooks.md) | 如何用 settings 的 `hooks` 在工具调用前后、权限拒绝、prompt 提交、会话与压缩事件上执行本地命令或 HTTP 请求，以及 matcher、退出码和 JSON 输出契约。 |
+| [Hooks（钩子）](hooks.md) | 如何用 settings 的 `hooks` 配置 15 类生命周期事件的命令、HTTP 或 Prompt handler，并在 TUI 的 `/hooks` 查看执行情况。 |
 
 ### 能力
 

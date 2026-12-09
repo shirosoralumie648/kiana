@@ -14,8 +14,9 @@ schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# Keep both pins minimal for WASM portability. Workspace features enable
+# native Tokio facilities and UUID generation.
 tokio = { version = "=1.54.1", features = ["io-util"] }
-# UUID wire values need serde, without the workspace's native random generators.
 uuid = { version = "=1.29.0", features = ["serde"] }
 
 [dev-dependencies]

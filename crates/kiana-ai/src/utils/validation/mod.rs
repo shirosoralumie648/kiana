@@ -13,8 +13,8 @@
 //! - [`value_convert`] 复刻 `Value.Convert` 的 `FromType`（Number/Integer/Boolean/String/
 //!   Null/Array/Tuple/Object/Record/Union/Literal/Enum/Intersect 及其 `Try*` 规则）。TypeBox
 //!   的 `~kind` 用 `Object.defineProperty`（`enumerable: false`）挂载，`JSON.stringify` 会丢弃；
-//!   Rust 侧用**显式 `"~kind"` 键**表示“活 TypeBox 节点”（与 `kiana-chord::schema` 的
-//!   `mark_live_schema` 约定一致），**没有 `~kind` 的节点是普通 JSON schema，`Value.Convert`
+//!   Rust 侧用**显式 `"~kind"` 键**表示“活 TypeBox 节点”。
+//!   **没有 `~kind` 的节点是普通 JSON schema，`Value.Convert`
 //!   对它是空操作**（与 TS 里 `JSON.parse` 得到的 schema 行为相同，如 MCP 的 `inputSchema`）；
 //! - TS 的 `Object.getOwnPropertySymbols(...)` 永远看不到字符串 `~kind`，所以 `Value.Convert`
 //!   之后**总是**再走 [`coerce_with_json_schema`]；Rust 侧两步都做，顺序与 TS 相同；
@@ -26,7 +26,7 @@
 //! 与 TS 的已知差异（均写在各函数文档里）：
 //! - 活 schema 的 `~kind` 需要调用方用显式键标记（JSON 没有不可枚举属性）。未标记的 TypeBox
 //!   构造物在 Rust 侧按普通 schema 处理，`Value.Convert` 为空操作（TS 里它们是活的）；
-//! - 手写的 `~kind` 子 schema 与 TypeBox 构造的活节点字节相同，无法区分（同 kiana-chord）；
+//! - 只要子 schema 有显式 `~kind`，手写节点和 TypeBox 生成的节点便使用相同规则。
 //! - `key in value` 的**原型链**语义：JS 里 `"toString" in {}` 为真，Rust 只认自有键；
 //! - 正则（`pattern`/`patternProperties`/`format` 之外的内置正则）用 `regress`（ECMAScript
 //!   引擎）复刻 JS `RegExp`；非法 `pattern` 在 TS 里 `Compile` 时抛 `SyntaxError`，这里在
@@ -53,8 +53,7 @@
 //! - `kiana-agent-core` 的 agent loop：对象参数走 [`validate_tool_arguments`]；非对象参数
 //!   在本地按 `normalize_optional_nulls` → [`value_convert`] → [`coerce_with_json_schema`]
 //!   → [`check_json_schema`] 的顺序组合，先后顺序与本模块相同；
-//! - `kiana-durable` 的工具 harness：参数走 [`validate_tool_arguments`]，工具返回的
-//!   `structuredOutput` 用 [`check_json_schema`] / [`collect_json_schema_errors`] 校验；
+//! - `kiana-session` 通过 [`validate_tool_arguments`] 验证结构化输出。
 //! - `kiana-extensions` 的虚拟模块：直接调用 [`validate_tool_arguments`]，把错误文本抛给
 //!   JS 调用方；
 //! - 其他只需要“判定”或“错误目录”的调用方直接用 [`check_json_schema`] /

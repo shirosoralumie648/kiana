@@ -10,6 +10,7 @@ use crate::role_charter::{
 };
 use crate::subagent::{CanonicalToolId, ToolPermissionSet, stricter_mode};
 
+/// Built-in roles for governed Work with role-specific tool allowlists.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WorkerRole {
     Scout,
@@ -18,6 +19,7 @@ pub enum WorkerRole {
 }
 
 impl WorkerRole {
+    /// Returns the tools that this role may request.
     pub const fn tools(self) -> &'static [&'static str] {
         match self {
             Self::Scout => &["read", "grep", "find", "ls", "bash"],

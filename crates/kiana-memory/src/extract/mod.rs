@@ -23,9 +23,8 @@
 //! - 每日预算（运行次数 + 写入字节）在 claim 内检查并持久化；
 //! - 抽取产物在写入前全部脱敏，summary 同样脱敏。
 //!
-//! 本模块**不**依赖 `kiana-durable`：lease 与会话进度被抽象成
-//! [`FileExtractionStore`]，wire 层可以将其替换为 durable 的 task/lease 后端（见
-//! `docs/history/porting/handoffs/phase-10.md`），本模块的过滤器与幂等逻辑保持不变。
+//! [`ExtractionStateStore`] 管理 lease 与会话进度。`FileExtractionStore` 提供文件后端，
+//! 宿主可用自己的存储实现此接口，继续共用抽取的过滤与幂等逻辑。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -359,9 +358,8 @@ pub struct StateCommit {
 
 /// lease/watermark 状态存储契约。
 ///
-/// [`FileExtractionStore`] 是独立运行/测试用的实现；wire 层可以实现一个由
-/// `kiana-durable` 的任务记录（或等价的 lease 表）支撑的适配器，[`ExtractionJob`] 的
-/// 过滤、两阶段、幂等与预算逻辑保持不变。
+/// [`FileExtractionStore`] 是独立运行和测试用的实现。宿主可接入任务记录或 lease 表，
+/// 并复用 [`ExtractionJob`] 的过滤、两阶段提交、幂等与预算逻辑。
 pub trait ExtractionStateStore: Send + Sync {
     /// 读取状态。
     fn load(&self) -> MemoryResult<ExtractionState>;

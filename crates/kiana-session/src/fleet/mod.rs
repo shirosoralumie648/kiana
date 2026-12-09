@@ -1,4 +1,4 @@
-//! LocalSet fleet orchestration and its role and task APIs.
+//! Fleet runs local agents with scoped authority, isolated workspaces, and a shared task board.
 
 mod authority;
 mod context;
@@ -37,7 +37,7 @@ use self::scope::overlaps;
 const MAX_AGENT_DEPTH: usize = 8;
 const MAX_FAN_OUT: usize = 32;
 const CANCEL_DRAIN: Duration = Duration::from_secs(5);
-
+/// Shared handle for managing a Fleet on its owning Tokio `LocalSet`.
 #[derive(Clone)]
 pub struct Fleet(Rc<FleetInner>);
 
@@ -158,7 +158,7 @@ impl Fleet {
     pub fn tasks(&self) -> TaskBoard {
         self.0.tasks.clone()
     }
-
+    /// Claims a task for an active agent whose write scope covers it.
     pub fn claim_task(&self, task: &str, agent: AgentId) -> Result<(), FleetError> {
         let entry = self.entry(agent)?;
         let state = entry.state.borrow();
@@ -180,7 +180,7 @@ impl Fleet {
     pub fn set_workspace_trusted(&self, trusted: bool) {
         self.0.registry.borrow_mut().set_workspace_trusted(trusted);
     }
-
+    /// Admits one agent using the same scope and authority checks as batch dispatch.
     pub async fn spawn(&self, request: SpawnRequest) -> Result<AgentId, FleetError> {
         Ok(self.spawn_many(vec![request]).await?.remove(0))
     }
@@ -272,7 +272,7 @@ impl Fleet {
         }
         tree(None, &mut groups)
     }
-
+    /// Returns the current status, configuration revision, and usage for one agent.
     pub fn inspect(&self, agent: AgentId) -> Result<AgentSnapshot, FleetError> {
         Ok(self.entry(agent)?.snapshot())
     }

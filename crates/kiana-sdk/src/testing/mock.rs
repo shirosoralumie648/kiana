@@ -1,3 +1,5 @@
+//! Deterministic in-process sessions built from scripted turns and control exchanges.
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +46,7 @@ impl Default for MockTurn {
 }
 
 impl MockTurn {
+    /// Creates a scripted turn with no events or terminal result configured yet.
     pub fn new() -> Self {
         Self {
             steps: Vec::new(),
@@ -160,6 +163,7 @@ impl Default for MockTransport {
 }
 
 impl MockTransport {
+    /// Creates a mock session builder with default startup state.
     pub fn new() -> Self {
         Self {
             session_id: "mock-session".into(),
@@ -178,16 +182,19 @@ impl MockTransport {
         }
     }
 
+    /// Sets the session identifier returned during mock startup.
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
         self.session_id = id.into();
         self
     }
 
+    /// Overrides the capabilities announced by the mock process.
     pub fn capabilities(mut self, capabilities: ProtocolCapabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
 
+    /// Supplies diagnostic stderr available during mock startup.
     pub fn startup_stderr(mut self, text: impl Into<String>) -> Self {
         self.startup_stderr = Some(text.into());
         self
@@ -199,11 +206,13 @@ impl MockTransport {
         self
     }
 
+    /// Queues a scripted turn after those already configured.
     pub fn push_turn(mut self, turn: MockTurn) -> Self {
         self.turns.push_back(turn);
         self
     }
 
+    /// Supplies the SDK options to use for the mock session.
     pub fn with_options(mut self, options: KianaOptions) -> Self {
         self.options = options;
         self

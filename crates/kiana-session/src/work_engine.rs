@@ -37,6 +37,7 @@ thread_local! {
     static FLEETS: RefCell<BTreeMap<(PathBuf, String), WeakFleet>> = RefCell::default();
 }
 
+/// Failures from session authority, Work records, or execution and storage services.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkEngineError {
     #[error("Work ledger is not enabled for this session.")]
@@ -78,6 +79,7 @@ pub struct WorkEngine {
 }
 
 impl AgentSession {
+    /// Returns a handle that shares this session’s Work state and authority.
     pub fn work_engine(&self) -> WorkEngine {
         WorkEngine {
             session: self.clone(),
@@ -86,6 +88,7 @@ impl AgentSession {
 }
 
 impl WorkEngine {
+    /// Creates a Work record with an objective and acceptance criteria.
     pub async fn create(
         &self,
         objective: impl Into<String>,
@@ -99,6 +102,7 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Lists Work headers associated with the current session.
     pub async fn list(&self) -> Result<Vec<WorkHeader>, WorkEngineError> {
         Ok(self
             .ledger()?
@@ -106,6 +110,7 @@ impl WorkEngine {
             .await?)
     }
 
+    /// Loads a Work header by its session-scoped numeric ID.
     pub async fn status(&self, work_id: WorkId) -> Result<WorkHeader, WorkEngineError> {
         self.ledger()?
             .load_work(&self.session.session_id(), work_id)
@@ -113,6 +118,7 @@ impl WorkEngine {
             .ok_or(WorkEngineError::WorkNotFound(work_id))
     }
 
+    /// Lists persisted execution attempts for a Work item.
     pub async fn runs(&self, work_id: WorkId) -> Result<Vec<WorkRecord>, WorkEngineError> {
         Ok(self
             .ledger()?
@@ -120,6 +126,7 @@ impl WorkEngine {
             .await?)
     }
 
+    /// Submits the Work for acceptance.
     pub async fn submit(&self, work_id: WorkId) -> Result<WorkHeader, WorkEngineError> {
         self.ensure_execution()?;
         self.session
@@ -128,6 +135,7 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Evaluates the submitted Work against its recorded acceptance criteria.
     pub async fn verify(&self, work_id: WorkId) -> Result<WorkAcceptanceDecision, WorkEngineError> {
         self.ensure_execution()?;
         self.session
@@ -136,6 +144,7 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Returns the Work to rework and records the supplied reason, if any.
     pub async fn rework(
         &self,
         work_id: WorkId,
@@ -148,6 +157,7 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Closes the Work and optionally archives it.
     pub async fn close(
         &self,
         work_id: WorkId,
@@ -160,6 +170,7 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Creates a new Work item from the specified source item.
     pub async fn fork(&self, work_id: WorkId) -> Result<WorkHeader, WorkEngineError> {
         self.ensure_execution()?;
         self.session
@@ -168,10 +179,12 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Returns the numeric ID of the Work currently focused in this session.
     pub fn active_work(&self) -> Option<WorkId> {
         self.session.active_work()
     }
 
+    /// Resolves the focused Work to its stable ID, including older focus records.
     pub async fn active_work_uid(&self) -> Result<Option<WorkUid>, WorkEngineError> {
         let entries = self.session.session_manager().get_branch(None);
         if let Some(uid) = active_work_uid_from_entries(&entries) {
@@ -183,12 +196,14 @@ impl WorkEngine {
         Ok(Some(self.status_id(id).await?.uid))
     }
 
+    /// Focuses a writable Work by numeric ID between turns.
     pub async fn focus(&self, work_id: WorkId) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let session_id = self.session.session_id();
         self.focus_record(self.status_id(work_id).await?, &session_id)
     }
 
+    /// Focuses a writable Work by stable ID between turns.
     pub async fn focus_uid(&self, uid: &WorkUid) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let session_id = self.session.session_id();
@@ -212,6 +227,7 @@ impl WorkEngine {
         self.write_focus(session_id, work_id, Some(&record.uid))
     }
 
+    /// Clears Work focus for subsequent turns.
     pub fn unfocus(&self) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let session_id = self.session.session_id();
@@ -245,10 +261,12 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
+    /// Returns the prompt mode of the owning session.
     pub fn prompt_mode(&self) -> PromptMode {
         self.session.prompt_mode()
     }
 
+    /// Derives the Fleet authority ceiling from the owning session.
     pub fn authority(&self) -> FleetAuthority {
         session_authority(&self.session, "master-pm".into())
     }
@@ -271,6 +289,7 @@ impl WorkEngine {
         })
     }
 
+    /// Lists Fleet roles available in this workspace.
     pub fn roles(&self) -> Vec<RoleEntry> {
         self.role_registry().list()
     }

@@ -47,7 +47,7 @@ reqwest = { workspace = true }
 # 响应体解压按 `fetch`（undici）的语义做，而不是 reqwest 内建的 `Decompression`：
 # undici 按 `content-encoding` 显式解压并**保留**该响应头，reqwest 的 feature 会删掉
 # content-encoding/content-length，且把 accept-encoding 改成 `gzip,deflate,br`。见 `http/reqwest_client.rs`。
-async-compression = { version = "=0.4.51", default-features = false, features = ["tokio", "gzip", "deflate", "zlib", "brotli", "zstd"] }
+async-compression = { workspace = true }
 
 # Bedrock：手写 SigV4（sha2 + hmac）+ 手写 AWS event-stream 解码，不引入 AWS SDK
 # （ARCHITECTURE.md §8 第 6 条）。

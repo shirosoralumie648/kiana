@@ -11,6 +11,7 @@ use super::{
     graph::{self, find_node},
 };
 
+/// Atomic graph edit submitted to a live workflow.
 #[derive(Debug, Clone)]
 pub enum GraphEdit {
     /// Splice a node into the ordinary successor edge of `after`.
@@ -23,6 +24,7 @@ pub enum GraphEdit {
     Update { node_id: String, patch: NodePatch },
 }
 
+/// Optional agent configuration updates applied by a live graph edit.
 #[derive(Debug, Clone, Default)]
 pub struct NodePatch {
     pub model: Option<String>,

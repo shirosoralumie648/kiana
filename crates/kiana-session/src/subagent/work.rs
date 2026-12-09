@@ -99,7 +99,7 @@ pub enum WorkApproval {
     /// 无交互 UI：`Ask` → `Deny`（默认）。
     #[default]
     Headless,
-    /// 交互式审批；Phase 0 在提交阶段拒绝。
+    /// 审批请求进入会话审批队列，等待用户决定。
     Interactive,
 }
 
@@ -110,7 +110,7 @@ pub enum WorkRecovery {
     /// 失败即终止，不重放有副作用的工具（默认）。
     #[default]
     Fail,
-    /// 显式恢复；Phase 1 才接线。
+    /// 允许通过持久化 Work 账本和子会话记录显式恢复。
     Resume,
 }
 
@@ -189,7 +189,7 @@ pub struct WorkRequest {
     /// 超时（秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
-    /// 工具调用上限（Phase 2 才执行）。
+    /// 声明的工具调用上限。请求校验要求正值，执行层目前只保存此字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_calls: Option<u64>,
     /// 是否只读。

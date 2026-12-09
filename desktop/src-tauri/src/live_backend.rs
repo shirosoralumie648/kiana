@@ -1,3 +1,5 @@
+//! Desktop command backend backed by a supervised local HTTP host.
+
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -18,19 +20,23 @@ use crate::commands::Backend;
 mod sync_status;
 pub use sync_status::sync_status_from_local_settings;
 
+/// Environment override for the desktop sidecar executable path.
 pub const HOST_BIN_ENV: &str = "KIANA_DESKTOP_HOST_BIN";
+/// Environment override for the workspace opened by the desktop sidecar.
 pub const WORKSPACE_PATH_ENV: &str = "KIANA_DESKTOP_WORKSPACE";
 
 const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_READY_WAIT: Duration = Duration::from_secs(5);
 const MAX_LOG_LINES: usize = 1000;
 
+/// Explicit overrides for the host executable and workspace.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HostLaunchOptions {
     pub host_bin: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
 }
 
+/// Resolves the host executable from an override, the app bundle, or PATH.
 pub fn resolve_host_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
         return existing_file(path)
@@ -75,6 +81,7 @@ pub fn resolve_host_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
+/// Resolves the workspace path from an override or the current directory.
 pub fn resolve_workspace_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit
         .filter(|path| !path.as_os_str().is_empty())
@@ -99,6 +106,7 @@ fn existing_file(path: &Path) -> Option<PathBuf> {
     path.is_file().then(|| path.to_path_buf())
 }
 
+/// Owns the workspace and local host supervisor used by desktop commands.
 pub struct LiveHostBackend {
     runtime: Runtime,
     config: SidecarConfig,
@@ -107,6 +115,7 @@ pub struct LiveHostBackend {
 }
 
 impl LiveHostBackend {
+    /// Validates the workspace and starts the host sidecar.
     pub fn start_with_daemon(options: HostLaunchOptions) -> Result<Self, String> {
         let binary = resolve_host_binary(options.host_bin.as_deref())?;
         let workspace = resolve_workspace_path(options.workspace.as_deref())?

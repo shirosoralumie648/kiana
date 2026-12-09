@@ -3,8 +3,7 @@
 根 Cargo 工作区由 28 个 crate 组成，以 `Cargo.toml` 的 `workspace.members` 为准。
 本文记录原生 Rust 架构的依赖方向、共享约定和所有权边界，并保留早期 TypeScript 移植时的模块映射与验收记录。
 
-- 目标：**以参考项目的最佳设计和实际效果为准**——对齐公开 API 语义、错误消息、事件顺序、
-  线格式、落盘格式、默认值与超时、确定性指纹；历史 TS 移植只作参考，参考行为不是最佳设计时以当前设计为准。
+- Kiana 的公开 API、事件和格式遵循原生产品契约。已发布的协议和持久化格式按版本及迁移规则演进。 [ADR-015](docs/implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md) · [ADR-016](docs/implementation/kiana-v1/ADR-016-PORT-COMPLETE-OWN-PRODUCT.md)
 - 每个单元的详细移植规范在 `spec/*.md`（28 份单元规范，含 1 份运行时设计定稿；另有 `spec/GAPS.md`
   记录阶段 1 审计出的未决项）；本文只做**跨单元**决策：
   crate 划分、依赖方向、共享约定、模块树、二进制、实施顺序与所有权边界。
@@ -92,8 +91,8 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 
 ```text
 L0   kiana-json  kiana-sandbox
-L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-memory  kiana-protocol  kiana-telemetry
-L2   kiana-ai  kiana-sdk
+L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
+L2   kiana-ai  kiana-memory  kiana-sdk
 L3   kiana-agent-core
 L4   kiana-core
 L5   kiana-policy  kiana-session-core  kiana-tui
@@ -119,7 +118,7 @@ kiana-codemode         -> kiana-json
 kiana-env              -> kiana-json
 kiana-lsp              -> kiana-json
 kiana-mcp              -> kiana-json, kiana-sandbox
-kiana-memory           -> kiana-json
+kiana-memory           -> kiana-json, kiana-protocol
 kiana-protocol         -> kiana-json
 kiana-telemetry        -> kiana-json
 kiana-ai               -> kiana-json, kiana-telemetry
@@ -129,9 +128,9 @@ kiana-core             -> kiana-agent-core, kiana-ai, kiana-json
 kiana-policy           -> kiana-core, kiana-json, kiana-sandbox
 kiana-session-core     -> kiana-agent-core, kiana-ai, kiana-core, kiana-json
 kiana-tui              -> kiana-core, kiana-json
-kiana-config           -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-policy, kiana-sandbox,
-                          kiana-session-core
-kiana-desktop-core     -> kiana-config, kiana-core, kiana-json, kiana-session-core
+kiana-config           -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-policy, kiana-protocol,
+                          kiana-sandbox, kiana-session-core
+kiana-desktop-core     -> kiana-config, kiana-core, kiana-json, kiana-protocol, kiana-session-core
 kiana-ext-api          -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-json,
                           kiana-session-core, kiana-tui
 kiana-tools            -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-json,
@@ -182,18 +181,7 @@ evals        -> ai, coding-agent        #   packages/env/package.json 声明的�
 coding-agent -> agent, ai, codemode, mcp, tui
 ```
 
-以下结论记录原移植设计的依赖取舍。当前 crate 和依赖以 §2.1、§2.2 为准。
-
-1. **方向不变**：Rust 图里的每条跨包边都能在 TS 图里找到 PATH（例如 `kiana-core -> kiana-ai` 来自
-   coding-agent → ai；`kiana-tui -> kiana-json` 是新增的“语义层”边，见 §3.2）。
-2. **新增的边只有一类**：向上抽出的共享层（`kiana-json`：JS 数字/键序/字符串语义；`kiana-tui ->
-   kiana-json`；`kiana-tui::ui_kit`：9 个共用渲染组件；`kiana-ext-api`：`types.ts` 的类型面；
-   `kiana-session-core`：会话数据层）。除此之外**没有**任何 TS 图之外的依赖：`kiana-durable` 曾一度
-   被写成依赖 `kiana-agent-core`（因为 `harness/generation.ts` 的注释提到 agent loop，但该文件没有
-   任何 import），骨架里已删除，与 TS 的 `package.json` 一致。
-3. **TS 侧 coding-agent 是“巨石”**：它依赖 5 个包，但内部还有 25 个以上互相引用的
-   `core/*.ts`。原移植方案将 `packages/coding-agent` 拆成 16 个 crate 并排成 L3–L13，是为了让并行实现者互不改文件；
-   SCC 证据见 §3.1。
+这份 TS 图记录移植前的依赖关系。当前 Rust 依赖以 §2.1 和 §2.2 为准。共享层包括 `kiana-json`、`kiana-ext-api` 和 `kiana-session-core`。原 `packages/coding-agent` 的强连通分量是早期拆分依据，详见 §3.0。
 
 ---
 
@@ -246,7 +234,7 @@ coding-agent -> agent, ai, codemode, mcp, tui
   （同一 `kiana-extensions::builtins` 模块）、`agent-session-runtime/services/sdk`（同 crate）。
 - **durable 运行时 SCC（5 文件）**：`harness/{compaction,generation,live,submissions,tool}.ts`
   ——同 crate，不拆。27 文件类型 SCC 横跨 `documents/entries/tasks/timers/session/**/harness/**`，
-  说明 `kiana-durable` 也必须是单 crate。
+  说明原移植方案需要在同一边界内处理这些依赖。当前持久化模块由 `kiana-core::storage` 承担。
 - **chord 运行时 SCC（3 文件）**：`delta/{diff,index,tracker}.ts`——同 crate。4 文件类型 SCC
   `{cluster,connection,host,reload}.ts` 也同 crate。
 
@@ -283,7 +271,7 @@ TS 里“JSON 数字/键序/字符串语义”散落在 `ai/src/utils/{json-pars
 
 `kiana-json` 已交付（约 2,300 行源码 + 74 条测试），零 `kiana-*` 依赖（`serde`/`serde_json`/`ryu`/
 `indexmap`/`thiserror`/`num-bigint`/`num-traits`），是 L0，任何 crate 都能用。
-`kiana-tui`/`kiana-mcp`/`kiana-codemode`/`kiana-ai`/`kiana-chord` 的 `Cargo.toml` 里已经引用它。
+`kiana-tui`、`kiana-mcp`、`kiana-codemode`、`kiana-ai` 的 `Cargo.toml` 里已经引用它。
 
 ### 3.3 `kiana-config` 承接 `core/{defaults,experimental,radius,telemetry}.ts`（从 `kiana-core` 移出）
 
@@ -383,29 +371,11 @@ TS 里“JSON 数字/键序/字符串语义”散落在 `ai/src/utils/{json-pars
 
 ### 4.1 错误类型策略
 
-| 层 | 类型 | 规则 |
-|---|---|---|
-| 叶子 crate 的**内部**错误 | `thiserror` 枚举 | 只在 crate 内使用；`#[error("...")]` 的文案必须是 TS 中对应的英文消息（逐字） |
-| 跨 crate 的**公开**错误 | 手写 `enum`/`struct` + 手写 `Display` | 见下；不用 `thiserror` 的字段展开，因为 `Display` 必须**逐字**等于 TS 的 `error.message` |
-| 任意错误的**透传** | `Box<dyn std::error::Error + Send + Sync>` | 仅在任务边界（后台任务、扩展回调）使用；不允许进入 JSON 或 UI 文案 |
-| `anyhow` | **禁止** | 工作区已 pin 但不允许在库代码使用（会丢失字面消息） |
+库使用具体错误类型及适用的 `std::error::Error::source`。叶子 crate 可用 `thiserror`，任务边界可用 `Box<dyn std::error::Error + Send + Sync>` 透传错误。
+跨 crate 转换由错误类型所在 crate 实现，协议或 UI 适配层负责映射错误码及用户可见文案。
 
-各 crate 已有的公开错误契约（骨架中已定义，**不得改名**）：
-
-- `kiana_ai::AiError { kind, message, name, detail }`：`Display` == TS `error.message`；
-  `name` 保留 `"Error"`/`"AbortError"`/`"ModelsError"`。`AiErrorKind` 用于分支。
-  `kiana_ai::ModelsError { code, message, cause_detail }`：`ModelsErrorCode` 6 个变体。
-- `kiana_mcp::McpError::{JsonRpc, ConnectionClosed, Timeout, Aborted}`：`name()` 返回
-  `"McpError"`/`"McpConnectionClosedError"`/`"McpTimeoutError"`/`"AbortError"`（注意 abort 的 name
-  就是 `AbortError`，上层按名字判断取消）；`connection_closed()` 的消息逐字
-  `"MCP connection closed"`；`Timeout` 的 `Display` 逐字 `"MCP request timed out after {n}ms"`。
-- `kiana_telemetry::{TelemetryError, TypedMetricsError, StatusError}`：`TelemetryError` 保留
-  `message` 与可选 `cause` 文本。
-- `kiana_json::ParseError { message, position }`。
-- 其余 crate（`kiana-core`、`kiana-config` 等）在实现阶段各自定义，但必须满足
-  「公开错误 `Display` == TS `error.message`」这条规则。
-
-跨 crate 的错误转换统一写在**错误定义所在的 crate**（`impl From<X> for Y`），不要在调用方写。
+`AiError` 用类别表达模型错误，`McpError` 提供传输、超时和取消分支。公开 JSON 字段遵循已发布协议。
+原移植文案可作历史资料。 [ADR-015](docs/implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md) · [ADR-016](docs/implementation/kiana-v1/ADR-016-PORT-COMPLETE-OWN-PRODUCT.md)
 
 ### 4.2 异步运行时
 
@@ -455,15 +425,11 @@ JSONL 复用 `kiana_protocol::jsonl::serialize_json_line`，SDK 传给 `--json-s
 
 ### 4.4 日志
 
-- 统一 `tracing`（`=0.1.44`）+ `tracing-subscriber`（`=0.3.20`）。**不引入** `log` 门面。
-- TS 的 `console.warn`/`console.error` 在库代码里是**用户可见输出**（例如
-  `[kiana] Failed to load extension ...`），是用户可见的输出契约，需逐字保留；实现方式：
-  - 启动期（`kiana-coding-agent`）安装 subscriber，`stderr` 输出；
-  - 库代码里凡是 TS 用 `console.*` 的地方，先写 `tracing::warn!`/`error!`，并在消息文本里
-    保留 TS 原文字面量（不加前缀）。
-- 交互模式（TUI 已接管屏幕）下 `console.*` 的输出在 TS 里被重定向到日志文件；Rust 侧由
-  `kiana-interactive` 安装的 subscriber 写入同一路径。
-- `RUST_LOG` 与 `KIANA_DEBUG` 不作为公开配置面；调试开关只认 `KIANA_TIMING`（见 §4.5），避免多套日志开关导致行为分叉。
+`kiana`、`kiana-rpc` 和 `kiana-host` 在二进制入口调用 `kiana_core::tracing_init::init_stderr_tracing`。
+该实现默认关闭 tracing，读取 `KIANA_LOG`，在该变量不可用时读取 `RUST_LOG`。它只接受单个全局级别，例如 `warn` 或 `debug`。
+启用后，自定义 `tracing::Subscriber` 将级别、目标和事件字段写到 stderr。协议输出仍由 stdout 承载。 [stderr tracing](crates/kiana-core/src/tracing_init.rs)
+
+桌面壳初始化自身的脱敏诊断和滚动日志。启动耗时通过独立的 `KIANA_TIMING` 开关输出。 [桌面诊断](desktop/src-tauri/src/main.rs)
 
 ### 4.5 环境变量（用户可见契约，名称与取值稳定）
 
@@ -497,12 +463,7 @@ Kiana 自建服务不内置上游域名。`KIANA_API_BASE_URL` 未配置时：�
 `KIANA_SESSION_ID`、`KIANA_SESSION_FILE`、`KIANA_PROVIDER`、`KIANA_MODEL`、`KIANA_REASONING_LEVEL`（仅注入
 `bash`/`powershell` 工具，`!`/`!!` 命令不注入）。
 
-构建期：`KIANA_ENV_VERSION`（`kiana-env` 的 `build.rs` 读取，未设置时回退 `packages/env/package.json` 的
-`version` 字面量 `1.4.0`，与参照 daemon 读 `../package.json` 的结果一致；见 §8 第 7 条）；
-`KIANA_MODEL_DATA_DIR`（`kiana-ai` 的 `build.rs` 读取模型目录 JSON；**未设置时回退仓库内
-`crates/kiana-ai/data/`**，所以普通 `cargo build` 不需要 Node，见 §8 第 21 条与
-`crates/kiana-ai/data/README.md`）。版本常量 `KIANA_AI_VERSION`/`VERSION` **不是**环境变量，是字面量
-（§8 第 24 条）。
+构建期的 `KIANA_ENV_VERSION` 可覆盖远端 daemon 的工作区包版本，默认 `1.0.0`。 `KIANA_MODEL_DATA_DIR` 可为 `kiana-ai` 指定模型目录，缺省读取仓库中的 `crates/kiana-ai/data/`。版本常量 `KIANA_AI_VERSION` 与 `VERSION` 从各自 crate 的包版本编译得来。 [Env 构建](crates/kiana-env/build.rs) · [模型目录](crates/kiana-ai/data/README.md)
 
 测试期：`KIANA_ENV_DAEMON`（`packages/env/test/daemon.ts` 的等价物）、`KIANA_TEST_*` 只在测试里使用。
 
@@ -547,20 +508,20 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
    `create_storage_conformance`/store-conformance 六条，所有 store 实现（memory、sqlite、
    indexeddb、durable 的 JSONL）都要跑。
 5. **属性测试**：`proptest`（`=1.12.0`）用于 `kiana-json` 的数字格式化（与 JS 的 `Number::toString`
-   对照表）、`kiana-chord` 的 delta 应用（`apply(apply(x, ops))` 幂等性）、`kiana-tui` 的宽度/截断。
+   对照表）、`kiana-core::storage` 的记录 delta、`kiana-tui` 的宽度/截断。
 6. **HTTP**：`wiremock`（`=0.6.5`）替代 TS 的 `fetch` 假实现；provider 适配器的 SSE 分块回复
    用 `wiremock` 的 `ResponseTemplate` 拼接，断言与 TS 相同的消息序列。
 7. **CLI 端到端**：`kiana-coding-agent/tests/cli_*.rs` 用 `assert_cmd` 风格（直接 `std::process::Command`
    调用 `target/debug/kiana`），断言退出码、stdout/stderr 逐字、落盘文件。
 8. **测试禁止**：真实网络、真实 provider key、真实 `~/.kiana`（用 `tempfile` + `KIANA_CODING_AGENT_DIR`）；
    时间相关断言不得依赖墙钟。
-9. **覆盖率门槛**：每个 crate 的公开 API 至少被一个测试触达；`kiana-json`/`kiana-chord`/`kiana-mcp` 的
+9. **覆盖率门槛**：每个 crate 的公开 API 至少被一个测试触达；`kiana-json`/`kiana-core::storage`/`kiana-mcp` 的
    逐字消息要求 100% 分支覆盖（骨架已有 20 条测试打底）。
 
 ### 4.9 骨架中已固定的跨 crate 契约（实现者直接编码，不要改签名）
 
 > 2026-10-26 架构者补充了 4 行（`kiana-ai` 的 `http/` 与 `streaming_json.rs`、`kiana-agent-core` 的
-> `proxy.rs`、`kiana-tui` 的 `native/**`、`kiana-durable` 的 `env/path/**`），并把 §8 的未决条目
+> `proxy.rs`、`kiana-tui` 的 `native/**`、`kiana-tools` 的 `remote/env/**`），并把 §8 的未决条目
 > 全部标成「已决 / decided」。冻结规则不变：这些文件的公开签名只有架构者能改。
 
 | crate | 文件 | 内容 |
@@ -602,7 +563,7 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 ### 4.12 Hook 内容审批
 
 `hookTrust` 是 user settings 的新增顶层键，保存小写十六进制 SHA-256 哈希数组。
-哈希输入版本由 `TrustHasher::HASH_VERSION` 固定为 v1。旧设置无需迁移，缺省值为空信任集合。
+`TrustHasher::HASH_VERSION` 为 `2`。信任存储仍可读取既有 v1 批准的兼容形式，缺省为空信任集合。
 配置与规范输入字段见 [Hooks](docs/hooks.md)。
 
 ### 4.13 凭据存储 / TLS / 每请求模型参数透传（extra）/ fallback 与 fast mode
@@ -1869,9 +1830,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 
 ### 7.1 原移植阶段与 owner
 
-本表记录原移植工程的 crate 名称、分层与所有权。当前工作区依赖见 §2。
-
-下表记录原移植阶段的分工与依赖。当前 workspace 的依赖图见 §2。
+本表记录原移植工程的 crate 名称、分层与所有权。当前工作区依赖见 §2，整合后的模块索引见 [ADR 目录](docs/adr/README.md#整合后的源码索引)。
 
 | 阶段 | crate | owner | 依赖（可开工的前提） | 主要交付 |
 |---|---|---|---|---|
@@ -1886,7 +1845,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | 1 | `kiana-durable` | durable-team | `kiana-ai`、`kiana-chord`、`kiana-codemode`、`kiana-telemetry`、`kiana-json` | 84 文件 / 27,695 行；storage 4 后端 + harness |
 | 1 | `kiana-env` | env-team | 无（独立 bin） | 16 个 `.rs` / 4,998 行；帧协议与 docs 对齐 |
 | 2 | `kiana-env-client` | env-team | `kiana-chord`、`kiana-durable` | 8 文件 / 2,346 行；SSH 部署、`RemoteExecutionEnv` |
-| 2 | `kiana-core` | ca-core-team | `kiana-ai`、`kiana-agent-core`、`kiana-tui` | 47 文件 / 5,360 行（`utils/**` + `config.ts` + 10 个 core 模块；含 `syntax_highlight`/`fs_watch`） |
+| 2 | `kiana-core` | ca-core-team | `kiana-ai`、`kiana-agent-core` | 47 文件 / 5,360 行（`utils/**` + `config.ts` + 10 个 core 模块；含 `syntax_highlight`/`fs_watch`） |
 | 2 | `kiana-session-core` | ca-session-team | `kiana-core`、`kiana-ai`、`kiana-agent-core` | 8 文件 / 3,092 行（session-manager 2,018 行是重点） |
 | 3 | `kiana-config` | ca-config-team | `kiana-core`、`kiana-session-core`、`kiana-ai`、`kiana-tui`、`kiana-json`、`kiana-permissions` | 26 文件 / 7,465 行 |
 | 3 | `kiana-theme` | tui-team | `kiana-config`、`kiana-core`、`kiana-tui` | 5 文件 / 2,261 行（`theme.ts` 的 `highlightCode` 在此；highlight.js 21 种语言的等价实现在 `kiana-core::syntax_highlight`，阶段 2 交付） |
@@ -1928,6 +1887,8 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `coding-agent/src/core/extensions/types.ts` | 2,308 行 | `kiana-ext-api/src/{types,tool_types,tool_result,events,system_prompt,ui,index}.rs`（已拆） |
 
 ### 7.3 里程碑
+
+以下是原移植期的验证记录，命令、crate 名称及结果均按当时快照保留。
 
 - **M1（阶段 0–1 完成）**：`kiana-json`/`kiana-telemetry`/`kiana-ai`/`kiana-mcp`/`kiana-tui`/`kiana-codemode`/
   `kiana-agent-core`/`kiana-chord`/`kiana-durable`/`kiana-env` 全部通过各自 spec 的验收清单；
@@ -2168,28 +2129,9 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 
 ## 8. 未决事项与风险
 
-1. **`kiana-durable` 与 `packages/agent` 的关系已澄清**：TS 的 durable 不 import agent（只有一处注释），
-   骨架里曾误加 `kiana-agent-core` 依赖，已删除。若实现阶段发现 `harness` 需要 `AgentTool` 形状，
-   应上移到 `kiana-durable::types` 而不是反向依赖。
-2. **IndexedDB 后端**（`durable/src/storage/indexeddb.ts`，1,211 行）：**已决 / decided — (b) 不移植**。
-   IndexedDB 是浏览器 API，M1 没有 `wasm32-unknown-unknown` 目标，也没有可以承载它的运行时。
-   落点：`kiana-durable/src/storage/indexeddb.rs` 保留模块与类型（`IndexedDbStorageOptions` /
-   `IndexedDbStorage`），构造入口 `IndexedDbStorage::open()` **永远**返回
-   `StorageBackendUnsupported::IndexedDb`，`Display` 逐字
-   `"IndexedDB storage is not supported in the Rust build"`；模块文档写明原因与“不要用 sqlite 模拟”。
-   `storage-conformance` 把这个后端记为“不适用”，不是失败。
-3. **Cloudflare Workers 适配**（`durable/storage/sqlite/cloudflare.ts`、`durable/images/cloudflare.ts`、
-   `chord/sqlite/cloudflare.ts`、`codemode/cloudflare.ts`）：**已决 / decided — M1 不移植**。
-   Rust 侧没有 `DurableObjectStorage` / `cloudflare:workers` / Wrangler `CompiledWasm` 的等价物。
-   落点（feature 门控的占位，编译通过、调用即明确报错）：
-   `kiana-durable::storage::sqlite::cloudflare`、`kiana-durable::images::cloudflare`、
-   `kiana-chord::sqlite::cloudflare`、`kiana-codemode::cloudflare`。错误文案逐字：
-   `"Cloudflare Durable Object storage is not supported in the Rust build"`（storage/images）、
-   `"Cloudflare Durable Object SQLite is not supported in the Rust build"`（chord）、
-   `"Cloudflare image processing is not supported in the Rust build"`（images）、
-   `"Cloudflare Workers codemode is not supported in the Rust build"`（codemode）。
-   feature 名保留（`cloudflare`、`sqlite-cloudflare`），以便阶段 8 之后若引入 wasm32 目标只需替换实现。
-   `kiana-codemode::portable` 的 `RemoteCodemodeSandbox` 客户端侧与平台无关，仍然可用。
+1. **会话与 Work 的存储**。文档事务、文件替换与检查点在 `kiana-core::storage`，Work 持久化生命周期在 `kiana-session`。
+2. **IndexedDB**。该浏览器后端留在历史移植记录中。根工作区使用原生文档存储。 [存储模块](crates/kiana-core/src/storage/mod.rs)
+3. **Cloudflare Workers**。云端平台适配由独立云服务承担。根工作区以本地 Rust 执行、远端 `kiana-env` 和公开协议为运行边界。
 4. **扩展运行时的 `runtime` feature**：骨架 `default = []`，阶段 5 末要改成
    `default = ["runtime", "locale-data"]`。这会引入 rquickjs/oxc/ICU（约 5 MB），需要 CI 有
    C 编译器与较长构建时间；`webassembly`（wasmtime，doom 示例）保持可选。
@@ -2210,13 +2152,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
    - 凭据链、region 解析、`BedrockRuntime` 错误映射按 spec 手写。
    理由：`aws-sdk-rust` 的 Smithy 中间件与 TS 的错误文本/重试语义无法一一对齐，且会引入
    ~40 个传递依赖与 tokio 版本约束。
-7. **`kiana-env` 的 `KIANA_ENV_VERSION`**：TS 的 daemon `build.rs` 直接读 `../package.json`，因此参照实现
-   的上报值永远是 npm 包版本（`1.4.0`），不可能是 crate 版本。Rust 工作区不再位于 npm 包内，
-   改为 CI 注入环境变量；未设置时回退 `packages/env/package.json#version` 的字面量 `1.4.0`
-   （**不是** `CARGO_PKG_VERSION`，workspace 产品版本与 npm 包无关，上报它会让 `hello.version`
-   与 `kiana-env --version` 偏离参照实现）。发布脚本仍应设置它，且 npm 包版本变化时要同步
-   `crates/kiana-env/build.rs` 的 `NPM_VERSION`；`tests/version.rs` 的 `env_version_matches_npm_package`
-   在能找到 `packages/env/package.json` 时对比该文件，否则对比 `RECORDED_NPM_VERSION`。
+7. **`kiana-env` 的构建版本**取自 workspace 包版本 `1.0.0`。特定构建可用 `KIANA_ENV_VERSION` 覆盖。该值用于 `hello.version` 和 `kiana-env --version`。帧协议版本由各自的协议字段协商。 [构建脚本](crates/kiana-env/build.rs) · [帧协议](crates/kiana-env/docs/protocol.md)
 8. **`kiana-rpc` 的 `RpcClient` 默认 `cliPath`**：TS 是 `dist/cli.js` + `node`；Rust 改为
    `current_exe()`（§6）。若外部调用方依赖 `RpcClientOptions.cliPath` 的默认值，需要在
    `kiana-server` 的文档里注明这一处差异。
@@ -2242,7 +2178,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     `coding-agent/src/utils/highlight-js.d.ts`、`coding-agent/src/bun/quickjs-wasm.d.ts` 都是纯类型声明，
     其行为由对应的 Rust 类型/builder 承担；§5 的“一 TS 文件一 `.rs`”规则不适用于它们。
 15. **阶段 1 完整性审计的未决项集中在 `spec/GAPS.md`**：G1 依赖缺失（`kiana-core`/`kiana-ai`/`kiana-agent-core`/
-    `kiana-env-client`/内置扩展的 HTTP、图片、ZIP、base64；`kiana-tui` 原生层无 pin）、G2 构建期产物
+    远端客户端与内置扩展的 HTTP、图片、ZIP、base64；`kiana-tui` 原生层无 pin）、G2 构建期产物
     （`kiana-ai`/`kiana-codemode` 的 `build.rs`、prelude、打包资源）、G3 未分配单元（examples/docs/7 个测试文件/
     `scripts/` 与 CI）、G4 规范矛盾（`kiana-config`/`kiana-session`/`kiana-ext-api` 的落点）、G5 版本常量与 npm 发布。
     每条都给出涉及文件与建议 owner；在开工前由架构者逐条决策（尤其 G1.1、G5.1 会阻塞阶段 2）。
@@ -2260,8 +2196,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     `NativeModifiers` 的 trait 与三态语义进 §4.9 契约表；平台依赖按 `#[cfg]` + 可选 feature：
     `x11 = ["dep:x11rb"]`（Linux）、`darwin = [objc2, objc2-foundation, objc2-app-kit]`（macOS）、
     `win32 = [windows-sys]`（Windows）、`native` 聚合。**默认 `default = []`**：无后端时
-    `get_native_clipboard()` 返回 `Unavailable`，不 panic。`kiana-core`/`kiana-interactive` 只依赖
-    `kiana-tui` 的公开 trait（依赖方向 `kiana-core -> kiana-tui` 已在 §2 允许）。
+    `get_native_clipboard()` 返回 `Unavailable`。整合后的平台实现位于 `kiana-core::native`，由 `kiana-tui` 使用。依赖方向见 §2.2。
 18. **G1.2 `kiana-agent-core` 的 `streamProxy`**（已决 / decided — 方案 (a)）：`kiana-agent-core` 直接加
     `reqwest`，`stream_proxy` 保持 TS 的**直连**形状（`POST ${proxyUrl}/api/stream`，不经过
     `kiana_ai::http::HttpClient` 注入点，因为 TS 的 `proxy.ts` 就是用全局 `fetch`，与 provider 的
@@ -2271,8 +2206,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     `src/http/{mod.rs,reqwest_client.rs}`（模块树见 §5，§4.9 的 `HttpClient` 契约**不改名**）。
     `mod.rs` 由架构者冻结（`HttpRequest`/`HttpResponse`/`HttpError`/`ByteStream`/`SharedHttpClient`），
     `reqwest_client.rs` 由 ai-team 实现。`fetch` 注入点保证 provider 适配层不直接依赖 reqwest；
-    `HttpError::message` 是用户可见契约，使用 `error.message` 的逐字文本（reqwest 的错误文本要转写，
-    不要把 `reqwest::Error` 的 Display 直接透出）。不自动重试：重试在 provider 层。
+    `HttpError::message` 提供经适配的用户可见诊断。重试由 provider 层处理。
 20. **G2.4 Photon 等价物**（已决 / decided — 原生 `photon-rs`，接受末位舍入）：TS 的
     `@silvia-odwyer/photon` 0.3.3 / `photon-node` 0.3.4 都是 wasm；Rust 用同一份 Photon 源码的
     `photon-rs = "=0.3.3"` **原生**编译（内部就是 `image 0.24` 的 `imageops::resize`）。
@@ -2281,7 +2215,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     编码层（`image 0.25` 的 PNG 编码器）与 photon-rs 逐字节相同。结论：**不引入 wasm 运行时**、
     不手写 Lanczos3；`image-process`/`image-resize-*`/`tool-result-images` 的黄金测试只比对
     尺寸/格式/base64 限额，PNG 的字节比对放宽（差异记入各 spec 的诚实清单）。落点：
-    `kiana-durable::images::{node,exif,cloudflare}`（feature `images`）与 `kiana-core::image_process`。
+    `kiana-core::image_process`。
 21. **G2.1 模型目录的 `build.rs` 契约**（已决 / decided）：数据已 vendored（第 5 条）。`build.rs`
     的目录选择顺序是 **`KIANA_MODEL_DATA_DIR`（若设置）→ 仓库内 `crates/kiana-ai/data/`**；两者都缺
     才 `panic!`（等价 TS 的 `check:model-data` 门禁），**不要**生成空表静默通过。必须：
@@ -2296,19 +2230,8 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     prelude 已从 `spec/agent-codemode.md` 附录 A 逐字导出为 `crates/kiana-codemode/js/prelude.js`
     （17,233 字节，FNV-1a `8c6c9242`），由 `runtime/prelude_source.rs` 用 `include_str!` 引用；
     测试断言字节数与哈希。
-23. **G4.3 `node:path` 的唯一实现位置**（已决 / decided）：`kiana-durable::env::path::{posix,win32}`
-    （`kiana-durable/src/env/path/**`）。`kiana-env-client` 通过
-    `pub use kiana_durable::env::path::posix as node_path;` 复用，**不得**出现第二份实现；
-    `kiana-core::paths` 是 coding-agent 的 `utils/paths.ts`，不是 `node:path`，不参与。
-    同时 `kiana-durable` 已加 `encoding_rs`（`env/decode.rs` 的 `StreamDecoder`），`kiana-env-client`
-    直接复用 `kiana_durable::env::decode`，不自己再加一份解码器。
-24. **G5.1 版本常量**（已修订 / ADR-015 后产品版本与 TS/AI/daemon 版本分离）：
-    `kiana_core::config::VERSION = env!("CARGO_PKG_VERSION")`，是 `kiana --version`、版本检查与安装遥测
-    使用的产品版本；其值继承自 `[workspace.package] version`，无需额外的注入变量。
-    `kiana_ai::KIANA_AI_VERSION = "1.4.0"` 仍是独立 AI 客户端常量，供 detailed User-Agent 与虚拟模块使用，
-    由 CI 对齐 `packages/ai/package.json`，不要求等于产品版本。`PACKAGE_NAME`、
-    `APP_NAME = "kiana"`、`APP_TITLE = "Kiana"`、`CONFIG_DIR_NAME = ".kiana"` 保持既有定义。
-    `kiana-env` 的 `KIANA_ENV_VERSION` 保持第 7 条构建期注入（daemon 独立二进制、需要与 npm 包对齐）。
+23. **远端文件系统路径与解码**集中在 `kiana-tools::remote::env`。远端传输及 SSH 启动使用同一 crate 内的共享适配。 [远端执行模块](crates/kiana-tools/src/remote/mod.rs)
+24. **工作区版本**。 `kiana_core::config::VERSION` 和 `kiana_ai::KIANA_AI_VERSION` 从各自的 `CARGO_PKG_VERSION` 取值，继承 workspace 包版本 `1.0.0`。前者用于 CLI 版本与安装相关功能，后者用于 AI 客户端身份。`kiana-env` 的构建版本见第 7 条。
 25. **G5.2 npm 分发**（已决 / decided — M1 不做）：Rust 版只发二进制（5 个 `[[bin]]`），
     **不**继续发 npm 包（不引入 napi/postinstall 下载器）。因此 `spec/ca-cli.md` 的
     `package-distribution.test.ts` 属于“不移植”，替代为 `cargo build --release` 的产物布局断言
@@ -2326,7 +2249,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     阶段 5 末随第 4 条一起进 default（`default = ["runtime","locale-data"]`），届时开启 20 个
     locale 的对照表；不带该 feature 的构建必须继续只走 en-US 路径并保持测试绿（`--no-default-features`
     回归）。`localeCompare` 在 feature 关闭时回退字节序；已知差异按 §7.4 的诚实清单记录。
-28. **G1.4 `kiana-env-client` 的依赖已补齐**（已决 / decided）：`sha2`（上传校验）、`base64`
+28. **远端执行依赖**（已决 / decided）：`sha2`（上传校验）、`base64`
     （`utf16le` → base64 的 `-EncodedCommand` 与 76 列分块）、`hex`、`getrandom`（serve token）、
     `url`（`fileURLToPath`）。`utf16le` 编码手写（`base64` crate 不含），写进 `ssh.rs` 的注释。
 29. **G1.6 其余 crate 的 HTTP/crypto**（已决 / decided — 不加新 pin，按阶段补 `workspace = true`）：
@@ -2334,12 +2257,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
     `getrandom`）。`kiana-extensions`、`kiana-resources`、`kiana-config`、`kiana-interactive` 各自的
     owner 在自己的阶段开工时把依赖写进 `Cargo.toml`（`{ workspace = true }`），**不需要**再找架构者。
     共享同一个 `reqwest::Client`（由 `kiana-core::http_dispatcher` 构造）以免代理/超时行为不一致。
-30. **`kiana-mcp` / `kiana-tui` / `kiana-durable` / `kiana-env-client` 的依赖已补齐**（已决 / decided）：
-    `kiana-mcp`：`sha2`（PKCE S256）、`getrandom`、`uuid`、`futures-core`（SSE）；
-    `kiana-tui`：`tokio`/`tokio-util`/`async-trait`/`futures-core` + 第 17 条的平台依赖；
-    `kiana-durable`：`encoding_rs`/`uuid`/`sha2`/`dirs`/`url` + feature `images` 的 `photon-rs`；
-    `kiana-env-client`：第 28 条。**没有任何 crate 允许直接写版本号**（§7.0 规则 2）。
-
+30. **依赖归属**。`kiana-mcp`、`kiana-tui`、`kiana-core::storage` 与 `kiana-tools::remote` 的版本和特性以各成员及根工作区清单为准。 [工作区 pin](Cargo.toml)
 31. **`kiana-json::js_parse::parse` 的孤立代理项 → U+FFFD**（已决 / decided — 被迫偏差）：
     V8 的 `JSON.parse` 接受 `"\uD800"` 并产生孤立代理项（`JSON.stringify` 会写回 `"\ud800"`）；
     Rust 的 `String` 不能表示孤立代理项。`parse` **接受**该输入（接受度必须与 V8 一致，否则
@@ -2367,115 +2285,110 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 
 ## 附录 A：workspace pin 表
 
-`Cargo.toml` 的 `[workspace.dependencies]` 是依赖版本真源，第三方依赖使用精确 pin（`=x.y.z`）。
-下表记录骨架期基线和后续工作包涉及的 pin。
-- WP05（shell runtime）无新增依赖；下方 pin 表无变化。
-- WP08 / WP11 / WP16 / WP18 的运行期第三方新增 pin 数为零。WP16 复用 workspace 的 `ignore` 和 `filetime`，PDF 渲染使用外部运行时 Poppler（`pdfinfo`、`pdftoppm`）。WP18 的 TLS 测试复用 workspace 与 `Cargo.lock` 已固定的 `tokio-rustls`。
-- WP10 项目指令复用已固定的 `globset`、`dirs` 和 `url`，无需增加第三方 pin。
-- WP13 的 `kiana-protocol` 和 `kiana-sdk` 新增第三方 crate 数为零。两者复用现有 workspace pin，包括异步 I/O 的 `tokio` 与 SDK 在 Unix 上使用的 `libc`。
-- WP17 MCP 治理复用 `kiana-sandbox` 的环境白名单。§2.2 列有 `kiana-mcp` 和 `kiana-config` 到 `kiana-sandbox` 的内部依赖边，第三方 pin 表无变化。
-- WP14/WP19 的测试新增 dev-only `insta = { workspace = true }` 依赖边，使用方为
-  `kiana-telemetry`、`kiana-session-core`、`kiana-interactive`。`kiana-core` 的
-  `tempfile = { workspace = true }` 也是 dev-only，使用 workspace pin `=3.27.0`。
-- `kiana-coding-agent` 直接依赖 `sha2 = { workspace = true }`，用于发布工件 SHA256 校验，
-  复用 pin `=0.11.1`。WP19 的外部版本升级、新增第三方 crate 和新增 tar/zip crate 数均为零。
-- WP21 新增内部 workspace 成员 `kiana-host`。当前直接内部依赖见 §2.2。其第三方运行依赖
-  `libc`、`serde`、`serde_json`、`thiserror`、
-  `tokio`、`tokio-util` 及开发依赖 `tempfile` 均复用根 workspace 的 pin。
-  WP21 的外部版本升级、新增第三方 crate 和根 workspace 的 `tauri` 依赖数均为零。
+第三方依赖的精确版本和工作区特性以 [Cargo.toml 的 `[workspace.dependencies]`](Cargo.toml) 为准。成员 crate 可在自己的清单中追加特性。
 
-| crate | 版本 | 特性 |
+| crate | 版本 | 工作区设置 |
 |---|---|---|
-| serde | 1.0.229 | derive, rc |
-| serde_json | 1.0.154 | preserve_order, raw_value |
-| indexmap | 2.14.2 | serde |
-| ryu | 1.0.20 | — |
-| num-bigint | 0.4.6 | — |
-| num-traits | 0.2.19 | — |
-| unicode-width | 0.2.2 | — |
-| unicode-segmentation | 1.13.3 | — |
-| unicode-normalization | 0.1.26 | — |
-| encoding_rs | 0.8.42 | — |
-| percent-encoding | 2.3.2 | — |
-| url | 2.5.8 | — |
-| base64 | 0.23.1 | — |
-| hex | 0.4.3 | — |
-| mime | 0.3.17 | — |
-| sha2 | 0.11.1 | — |
-| hmac | 0.13.0 | —（Bedrock 手写 SigV4，§8 第 6 条） |
-| uuid | 1.29.0 | v4, v7 |
-| getrandom | 0.4.3 | — |
-| rand | 0.9.2 | — |
-| regex | 1.13.1 | — |
-| fancy-regex | 0.16.2 | — |
-| glob | 0.3.3 | — |
-| globset | 0.4.20 | — |
-| ignore | 0.4.33 | LSP 工具的 gitignore 过滤复用 |
-| filetime | 0.2.29 | `kiana-tools` mtime 相关测试复用 |
-| semver | 1.0.27 | — |
-| tokio | 1.54.1 | rt, rt-multi-thread, macros, sync, time, process, io-util, fs, net, signal |
-| tokio-util | 0.7.20 | — |
-| tokio-rustls | 0.26.6 | default-features=false，`kiana-core` TLS 测试依赖 |
-| futures | 0.3.34 | — |
-| futures-core | 0.3.34 | — |
-| async-trait | 0.1.89 | — |
-| libc | 0.2.190 | — |
-| thiserror | 2.0.21 | — |
-| anyhow | 1.0.100 | —（禁止在库代码使用） |
-| tracing | 0.1.44 | — |
-| tracing-subscriber | 0.3.20 | — |
-| notify | 8.2.1 | — |
-| tempfile | 3.27.0 | — |
-| dirs | 6.0.0 | — |
-| chrono | 0.4.42 | — |
-| nix | 0.30.1 | signal, process |
-| x11rb | 0.14.0 | —（`kiana-tui` feature `x11` 的原生剪贴板/修饰键） |
-| objc2 | 0.6.5 | —（`kiana-tui` feature `darwin`） |
-| objc2-foundation | 0.3.2 | — |
-| objc2-app-kit | 0.3.2 | — |
-| socket2 | 0.6.0 | — |
-| windows-sys | 0.61.2 | Win32_Foundation, Win32_Security, Win32_Storage_FileSystem, Win32_System_Console, Win32_System_DataExchange, Win32_System_IO, Win32_System_JobObjects, Win32_System_LibraryLoader, Win32_System_Memory, Win32_System_Ole, Win32_System_Threading, Win32_UI_Input_KeyboardAndMouse, Win32_UI_WindowsAndMessaging（§8 第 17、26 条） |
-| reqwest | 0.13.5 | default-features=false; rustls, stream, json, gzip, deflate, brotli |
-| http | 1.5.0 | — |
-| http-body-util | 0.1.5 | — |
-| hyper | 1.12.0 | — |
-| hyper-util | 0.1.21 | — |
-| tokio-tungstenite | 0.30.0 | rustls-tls-native-roots（Codex WebSocket；`kiana-chord` feature `ws`） |
-| flate2 | 1.1.10 | — |
-| crc32fast | 1.5.0 | — |
-| zstd | 0.14.3 | —（Codex 请求体压缩） |
-| rusqlite | 0.41.0 | — |
-| image | 0.25.10 | — |
-| kamadak-exif | 0.6.1 | — |
-| photon-rs | 0.3.3 | default-features=false（Photon 等价物，§8 第 20 条） |
-| rquickjs | 0.14.0 | default-features=false; std, loader, macro |
-| oxc_allocator / oxc_ast / oxc_parser / oxc_semantic / oxc_transformer / oxc_codegen / oxc_span | 0.155.0 | — |
-| oxc_resolver | 11.24.3 | — |
-| wasmtime | 50.0.0 | — |
-| icu_decimal | 2.4.0 | default-features=false; compiled_data, alloc |
-| icu_datetime | 2.4.0 | default-features=false; compiled_data |
-| icu_time | 2.4.0 | default-features=false; compiled_data |
-| icu_locale | 2.4.0 | — |
-| insta | 1.43.2 | — |
-| wiremock | 0.6.5 | — |
-| proptest | 1.12.0 | — |
-| similar | 3.2.1 | — |
-
-说明：
-
-- `reqwest` 0.13 的特性名是 **`rustls`**（不是旧版的 `rustls-tls`）；`default-features = false`
-  以避免拉起 `native-tls`。
-- `rquickjs` 的 `default-features = false` + `std`/`loader`/`macro` 已由原型实测足够
-  （`spec/design-extension-runtime.md` §1.2、附录 A 的 `/tmp/minfeat`）。
-- `globset = 0.4.20` 是为与 `ignore 0.4.33` 的内部依赖对齐（更高版本会被 Cargo 解析成两份）。
-- `edition = "2024"`、`rust-version = "1.97"` 来自 oxc 0.155 的 MSRV；工具链实测
-  `cargo/clippy 0.1.99 (rustc 1.99.1)`。
-- 2026-10-26 架构者新增的 7 个 pin（`hmac`、`x11rb`、`objc2`、`objc2-foundation`、`objc2-app-kit`、
-  `zstd`、`photon-rs`）全部用 `cargo info name@x.y.z` 校验存在，并由 `cargo check --workspace`
-  实际解析过；`photon-rs 0.3.3` 内部依赖 `image 0.24.9`，与 pin 的 `image 0.25.10` 并存
-  （两份 `image` 是**刻意**的：0.25 用于新代码，0.24 只被 photon-rs 拉入，见 §8 第 20 条）。
+| `serde` | 1.0.229 | `derive`, `rc` |
+| `serde_json` | 1.0.154 | `preserve_order`, `raw_value` |
+| `indexmap` | 2.14.2 | `serde` |
+| `ryu` | 1.0.20 | — |
+| `num-bigint` | 0.4.6 | — |
+| `num-traits` | 0.2.19 | — |
+| `unicode-width` | 0.2.2 | — |
+| `unicode-segmentation` | 1.13.3 | — |
+| `unicode-normalization` | 0.1.26 | — |
+| `encoding_rs` | 0.8.42 | — |
+| `percent-encoding` | 2.3.2 | — |
+| `url` | 2.5.8 | — |
+| `base64` | 0.23.1 | — |
+| `hex` | 0.4.3 | — |
+| `mime` | 0.3.17 | — |
+| `sha2` | 0.11.1 | — |
+| `hmac` | 0.13.0 | — |
+| `ed25519-dalek` | 3.0.0 | `zeroize` |
+| `uuid` | 1.29.0 | `v4`, `v7` |
+| `getrandom` | 0.4.3 | — |
+| `regex` | 1.13.1 | — |
+| `fancy-regex` | 0.16.2 | — |
+| `pulldown-cmark` | 0.13.5 | `default-features = false` |
+| `regress` | 0.10.4 | — |
+| `glob` | 0.3.3 | — |
+| `globset` | 0.4.20 | — |
+| `ignore` | 0.4.33 | — |
+| `semver` | 1.0.28 | — |
+| `schemars` | 1.2.3 | `derive`, `preserve_order` |
+| `syntect` | 5.3.0 | `default-features = false`, `default-fancy` |
+| `cedar-policy` | 4.15.0 | — |
+| `agent-client-protocol` | 5.6.1 | `stdio` |
+| `agent-client-protocol-schema` | 1.22.0 | `default`, `schemars` |
+| `seccompiler` | 0.5.0 | — |
+| `tree-sitter` | 0.26.13 | — |
+| `tree-sitter-rust` | 0.24.2 | — |
+| `tree-sitter-typescript` | 0.23.2 | — |
+| `tree-sitter-python` | 0.25.0 | — |
+| `tokio` | 1.54.1 | `rt`, `rt-multi-thread`, `macros`, `sync`, `time`, `process`, `io-util`, `fs`, `net`, `signal` |
+| `tokio-util` | 0.7.20 | — |
+| `futures` | 0.3.34 | — |
+| `futures-core` | 0.3.34 | — |
+| `async-trait` | 0.1.89 | — |
+| `libc` | 0.2.190 | — |
+| `thiserror` | 2.0.21 | — |
+| `tracing` | 0.1.44 | — |
+| `notify` | 8.2.1 | — |
+| `tempfile` | 3.27.0 | — |
+| `filetime` | 0.2.29 | — |
+| `dirs` | 6.0.0 | — |
+| `chrono` | 0.4.45 | — |
+| `chrono-tz` | 0.10.4 | — |
+| `errno` | 0.3.14 | — |
+| `rustix` | 1.1.5 | — |
+| `x11rb` | 0.14.0 | — |
+| `objc2` | 0.6.5 | — |
+| `objc2-foundation` | 0.3.2 | — |
+| `objc2-app-kit` | 0.3.2 | — |
+| `windows-sys` | 0.61.2 | `Win32_Foundation`, `Win32_Security`, `Win32_Security_Credentials`, `Win32_Storage_FileSystem`, `Win32_System_Console`, `Win32_System_DataExchange`, `Win32_System_IO`, `Win32_System_JobObjects`, `Win32_System_LibraryLoader`, `Win32_System_Memory`, `Win32_System_Ole`, `Win32_System_Registry`, `Win32_System_SystemInformation`, `Win32_System_Threading`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_WindowsAndMessaging` |
+| `reqwest` | 0.13.5 | `default-features = false`, `rustls`, `stream`, `json`, `gzip`, `deflate`, `brotli`, `http2`, `system-proxy`, `socks` |
+| `async-compression` | 0.4.51 | `default-features = false`, `tokio`, `gzip`, `deflate`, `zlib`, `brotli`, `zstd` |
+| `http` | 1.5.0 | — |
+| `http-body-util` | 0.1.5 | — |
+| `hyper` | 1.12.0 | — |
+| `hyper-util` | 0.1.21 | — |
+| `tokio-tungstenite` | 0.30.0 | `rustls-tls-native-roots` |
+| `flate2` | 1.1.10 | — |
+| `crc32fast` | 1.5.0 | — |
+| `zstd` | 0.14.3 | — |
+| `image` | 0.25.10 | — |
+| `kamadak-exif` | 0.6.1 | — |
+| `photon-rs` | 0.3.3 | `default-features = false` |
+| `rquickjs` | 0.14.0 | `default-features = false`, `std`, `loader`, `macro` |
+| `oxc_allocator` | 0.155.0 | — |
+| `oxc_ast` | 0.155.0 | — |
+| `oxc_parser` | 0.155.0 | — |
+| `oxc_semantic` | 0.155.0 | — |
+| `oxc_transformer` | 0.155.0 | — |
+| `oxc_codegen` | 0.155.0 | — |
+| `oxc_span` | 0.155.0 | — |
+| `oxc_resolver` | 11.24.3 | — |
+| `wasmtime` | 50.0.0 | — |
+| `icu_decimal` | 2.4.0 | `default-features = false`, `compiled_data`, `alloc` |
+| `icu_datetime` | 2.4.0 | `default-features = false`, `compiled_data` |
+| `icu_time` | 2.4.0 | `default-features = false`, `compiled_data` |
+| `icu_locale` | 2.4.0 | — |
+| `writeable` | 0.6.4 | — |
+| `icu_collator` | 2.4.0 | `default-features = false`, `compiled_data` |
+| `icu_segmenter` | 2.4.0 | `default-features = false`, `compiled_data` |
+| `libm` | 0.2.16 | `default-features = false`, `arch` |
+| `insta` | 1.43.2 | — |
+| `wiremock` | 0.6.5 | — |
+| `proptest` | 1.12.0 | — |
+| `rustls` | 0.23.46 | `default-features = false` |
+| `rustls-pki-types` | 1.15.1 | — |
+| `tokio-rustls` | 0.26.6 | `default-features = false` |
 
 ## 附录 B：骨架自检
+
+以下命令与 crate 名属于 2026-10-26 的移植骨架记录。当前构建入口和 crate 见 §2 及贡献指南。 [贡献指南](CONTRIBUTING.md)
 
 ```
 cargo check --workspace --all-targets                      # 0 warning

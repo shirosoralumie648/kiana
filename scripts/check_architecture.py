@@ -937,7 +937,8 @@ def main() -> int:
     selected = set(args.checks or (() if args.mode else names))
     if args.mode:
         selected.add("ratchet")
-    src = rust_files(root, ("crates/*/src/**/*.rs",)) if selected & {"hygiene", "ratchet", "serde"} else []
+    source_patterns = ("crates/*/src/**/*.rs", "desktop/src-tauri/src/**/*.rs")
+    src = rust_files(root, source_patterns) if selected & {"hygiene", "ratchet", "serde"} else []
     checks = {
         "ratchet": lambda: check_ratchet(root, src, args.mode),
         "dag": lambda: check_dag(root, rust_files(root, (

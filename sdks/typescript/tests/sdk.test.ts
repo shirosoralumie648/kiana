@@ -248,8 +248,9 @@ test("host tool handlers must be declared during initialization", () => {
   }
 });
 
-test("a pre-aborted query never writes a user frame", async () => {
-  await using session = await KianaClient.connect(fakeKianaOptions("count_turns"));
+test("a pre-aborted query never writes a user frame", async (t) => {
+  const session = await KianaClient.connect(fakeKianaOptions("count_turns"));
+  t.after(() => session[Symbol.asyncDispose]());
   await assert.rejects(
     session.query("skip", { signal: AbortSignal.abort() }),
     KianaCancelledError,
@@ -265,8 +266,9 @@ test("a pre-aborted query never writes a user frame", async () => {
   assert.equal((await session.prompt("send")).text, "Turn 1");
 });
 
-test("serialization cannot overwrite a query it starts synchronously", async () => {
-  await using session = await KianaClient.connect(fakeKianaOptions("count_turns"));
+test("serialization cannot overwrite a query it starts synchronously", async (t) => {
+  const session = await KianaClient.connect(fakeKianaOptions("count_turns"));
+  t.after(() => session[Symbol.asyncDispose]());
   let nested: ReturnType<typeof session.query> | undefined;
   const outer = session.query([{
     type: "text",
@@ -281,8 +283,9 @@ test("serialization cannot overwrite a query it starts synchronously", async () 
   assert.equal((await session.prompt("next")).text, "Turn 2");
 });
 
-test("a queued query aborts without interrupting the preceding turn's drain", async () => {
-  await using session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+test("a queued query aborts without interrupting the preceding turn's drain", async (t) => {
+  const session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+  t.after(() => session[Symbol.asyncDispose]());
   const firstController = new AbortController();
   const first = await session.query("first", { signal: firstController.signal });
   firstController.abort();
@@ -301,8 +304,9 @@ test("a queued query aborts without interrupting the preceding turn's drain", as
 });
 
 for (const method of ["cancel", "timeout"]) {
-  test(`an abandoned query drains its late result after ${method}`, async () => {
-    await using session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+  test(`an abandoned query drains its late result after ${method}`, async (t) => {
+    const session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+    t.after(() => session[Symbol.asyncDispose]());
     const controller = new AbortController();
     const first = await session.query("first", { signal: controller.signal });
     if (method === "cancel") {
@@ -324,10 +328,11 @@ for (const method of ["cancel", "timeout"]) {
   });
 }
 
-test("a stalled abandoned query closes the subprocess before another turn can run", async () => {
-  await using session = await KianaClient.connect(
+test("a stalled abandoned query closes the subprocess before another turn can run", async (t) => {
+  const session = await KianaClient.connect(
     fakeKianaOptions("stalled_interrupt", { gracefulShutdownTimeoutMs: 100 }),
   );
+  t.after(() => session[Symbol.asyncDispose]());
   const first = await session.query("wait");
   await assert.rejects(first.result(10), KianaTimeoutError);
   await assert.rejects(session.query("must not run"), /did not finish the interrupted query/);

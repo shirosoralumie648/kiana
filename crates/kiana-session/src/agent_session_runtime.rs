@@ -37,7 +37,7 @@
 //! kiana-interactive 通过两者挂接 UI（前者在旧会话 dispose 前**同步**调用，宿主在此
 //! 拆除旧 UI 状态）；kiana-server 只注册 `set_rebind_session`。后者在每次替换完成
 //! 后带上新会话被 await（重新绑定订阅、设置等）。一次完整替换的回调顺序为
-//! `session_shutdown → before_session_invalidate → …工厂重建… → rebind_session → with_session`。
+//! `工厂建好候选会话 → session_shutdown → before_session_invalidate → 提交 → rebind_session → with_session`。
 //!
 //! # 边界与失败模式
 //!
@@ -632,17 +632,11 @@ impl AgentSessionRuntime {
     ///
     /// TS: `agent-session-runtime.ts#switchSession`
     ///
-    /// 恢复一个已存在的会话文件。流程：`before_switch("resume", sessionPath)`（可取消）
-    /// → `SessionManager::open` 打开文件 → `assert_session_cwd` 校验会话记录的 cwd 仍
-    /// 存在（失败即 [`AgentSessionRuntimeError::MissingSessionCwd`]，旧会话不受影响）→
-    /// teardown 旧会话 → 用工厂以 `reason: "resume"` 重建 → `apply` + 替换回调。
+    /// 恢复已有的会话文件。扩展可在 `session_before_switch` 事件中取消切换。
+    /// runtime 打开目标会话、取得写租约并校验工作目录，再由工厂构建候选会话。
+    /// 上述步骤失败时仍保留当前会话。候选会话就绪后才清理旧会话、提交并执行替换回调。
     ///
-    /// 新会话的 cwd 来自会话文件（或 `cwd_override`），而非 runtime 当前的 `cwd`：
-    /// 跨目录切换后 [`Self::cwd`] 跟随新会话（测试
-    /// `updates_the_runtime_session_cwd_on_cross_cwd_session_replacement` 锁定）。
-    ///
-    /// 失败点集中在 teardown 之前（open/cwd 校验）或工厂内；一旦 teardown 开始就没有
-    /// 回滚。
+    /// 目标工作目录来自会话文件或 `cwd_override`。替换成功后 [`Self::cwd`] 跟随新会话。
     pub async fn switch_session(
         &self,
         session_path: &str,
@@ -705,15 +699,11 @@ impl AgentSessionRuntime {
     ///
     /// 开启一个空会话。新 `SessionManager` 的持久化与否跟随**旧**会话（`is_persisted`）：
     /// 持久化时在旧会话的 session 目录里 `create`，内存态则 `in_memory`；`parent_session`
-    /// 提供时在新管理器上记录父子关系（空串按 TS falsy 语义忽略）。其余步骤同替换骨架：
-    /// `before_switch("new")`（可取消）→ teardown（`reason: "new"`）→ 工厂重建 → apply
-    /// → setup → 回调。
+    /// 为非空值时记录父子关系。扩展可在准备前取消。工厂先构建候选会话，随后清理旧会话、
+    /// 提交新会话、执行 `setup`，最后运行替换回调。
     ///
-    /// `setup` 是扩展 API `newSession({ setup })` 的回调，在工厂重建**之后**、
-    /// `refresh_context()` 之前执行，且拿到的是 `Arc<Mutex<SessionManager>>` 句柄——
-    /// 因此这里先把管理器从会话里换出（放入占位符避免双重可变借用），await setup 完成
-    /// 后再换回并 `refresh_context()`。TS 没有所有权限制，直接调用即可；这是 Rust 移植
-    /// 的必要变形（占位符换出/换回的做法与 in-memory fork 一致）。
+    /// 扩展的 `setup` 回调通过 `Arc<Mutex<SessionManager>>` 修改会话。runtime 等待回调
+    /// 完成后应用管理器更新，然后调用 `refresh_context()`。
     pub async fn new_session(
         &self,
         options: Option<NewSessionOptionsInput>,

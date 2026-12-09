@@ -194,7 +194,7 @@ def validate_record(
         if not rel or not expected:
             problems.append("evidence entries need path and sha256")
             continue
-        actual = file_sha256(BASE / rel)
+        actual = file_sha256((BASE if base is None else base) / rel)
         if actual != expected:
             problems.append(f"evidence hash mismatch: {rel}")
         else:
@@ -400,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--identity-digest", help="expected current stack identity SHA-256")
     parser.add_argument("--record", type=Path, help="verify a single record against HEAD")
-    parser.add_argument("--base", type=Path, help="v2 evidence base (defaults to the v1 evidence base)")
+    parser.add_argument("--base", type=Path, help="evidence base (defaults to the v1 evidence base)")
     parser.add_argument("--records-dir", type=Path, help="read graph records from this directory")
     args = parser.parse_args(argv)
     if args.identity_digest is not None and not hex_digest(args.identity_digest):

@@ -52,6 +52,7 @@ pub struct RoleDiagnostic {
     pub message: String,
 }
 
+/// Role configuration or storage errors returned by the registry.
 #[derive(Debug, thiserror::Error)]
 pub enum RoleRegistryError {
     #[error("workspace trust is required to edit project roles")]
@@ -145,6 +146,7 @@ impl RoleRegistry {
         self
     }
 
+    /// Updates whether project-defined roles can participate in discovery.
     pub fn set_workspace_trusted(&mut self, trusted: bool) {
         self.workspace_trusted = trusted;
         self.reload();
@@ -184,10 +186,12 @@ impl RoleRegistry {
         }
     }
 
+    /// Resolves a role identifier to its effective definition.
     pub fn get(&mut self, id: &str) -> Option<RoleDefinition> {
         self.resolve(id).map(|entry| entry.role)
     }
 
+    /// Resolves a role identifier together with its source.
     pub fn resolve(&mut self, id: &str) -> Option<RoleEntry> {
         self.reload();
         self.layers
@@ -206,6 +210,7 @@ impl RoleRegistry {
         roles.into_values().cloned().collect()
     }
 
+    /// Returns diagnostics from the latest role discovery pass.
     pub fn diagnostics(&self) -> &[RoleDiagnostic] {
         &self.diagnostics
     }

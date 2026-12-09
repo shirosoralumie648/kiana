@@ -1,14 +1,14 @@
 # Kiana 用户文档事实底座（_inventory）
 
-> 本页索引用户文档的源码依据。原始 Linux x86_64 快照日期为 2026-11-08，当时核对产物为 `dist/v0.1.0-alpha/kiana`。当前条目以所引源码和测试为准。
+> 本页索引 Kiana 1.0.0 用户文档的源码依据。移植期间实测记录以各自标注的历史版本为准。
 
 ## 0. 快照、版本与标记
 
 | 项 | 值 | 来源 |
 | --- | --- | --- |
-| `kiana --version` | 当前源码构建输出 `0.1.0`；2026-11-08 快照二进制输出 `1.4.0` | 当前 `VERSION`；旧值来自当时运行的 `dist/v0.1.0-alpha/kiana --version` |
-| workspace 包版本 | `0.1.0` | `Cargo.toml` `[workspace.package].version` |
-| 发布目录名 | `v0.1.0-alpha` | 目录名，仅本地产物标识 |
+| `kiana --version` | 从当前工作区构建输出 `1.0.0` | `kiana_core::config::VERSION` |
+| workspace 包版本 | `1.0.0` | `Cargo.toml` `[workspace.package].version` |
+| 发布 tag | `v1.0.0` | 工作区版本 |
 | 当前版本来源 | `--version` 输出 workspace 包版本；旧快照的 `1.4.0` 是历史 TS 兼容常量 | `crates/kiana-core/src/config.rs`；`docs/release/v0.1.0-alpha.md` §1（历史） |
 
 状态标记：
@@ -48,11 +48,10 @@
 补充（实测/源码）：
 
 - `kiana install` 无参数时输出 `Missing install source.` 与用法，退出码 1。
-- `kiana-rpc` 是独立二进制（`dist/v0.1.0-alpha/kiana-rpc`）；它等价于在用户参数前强制加
+- `kiana-rpc` 是独立二进制，随 1.0.0 CLI 归档分发；它等价于在用户参数前强制加
   `--mode rpc`，用户显式 `--mode` 仍可覆盖（`crates/kiana-coding-agent/src/bin/kiana-rpc.rs:111-120`；
   `crates/kiana-coding-agent/src/cli/args.rs:151-154`）。`--help` 输出与 `kiana` 相同（实测）。
-- `--serve` 模式提供 daemon 端点：`GET /events`（SSE 或 WebSocket）、`GET /events/latest?limit=N`、
-  `GET /healthz`；默认只监听 loopback（见 §2、§8）。
+- `--serve` 模式提供 loopback 事件接口和 `POST /events/ticket`。加 `--serve-control` 可启用 `POST /pair` 与 `POST /rpc`。 [Daemon](daemon.md)
 
 ### 1.1 `kiana auth` 子命令
 
@@ -162,7 +161,7 @@
 的 `=` 形式也被接受（`args.rs:460-541`）。`--permission-mode` 的取值在代码里还接受别名
 `readonly`/`plan`/`ro`、`ask`、`acceptedits`/`accept`/`workspace-write`/`workspace`、
 `bypass-permissions`/`bypasspermissions`/`danger-full-access`/`danger`/`full-access`
-（`crates/kiana-permissions/src/mode.rs:32-43`）；这些别名未写进 `--help`。
+（`crates/kiana-policy/src/mode.rs:32-43`）；这些别名未写进 `--help`。
 
 ### 2.2 `--help` 未列出、但代码接受的选项
 
@@ -390,8 +389,8 @@
 | `KIANA_EXPERIMENTAL` | 实验特性开关；只认字符串 `"1"`（`"0"`/`""`/`"true"` 均为 false，大小写敏感） | `[INTERNAL]` | `crates/kiana-config/src/defaults.rs:75-80` |
 | `KIANA_MEMORY` | 合并设置缺少 `memory` 键时，`1`/`true`/`yes`/`on` 启用记忆（去掉首尾空白，忽略大小写）。默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_config.rs` |
 | `KIANA_MEMORY_AUTO_EXTRACT` | 合并设置缺少 `memory` 键时，使用相同真值规则开启自动抽取。默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_config.rs` |
-| `KIANA_PERMISSIONS` | 权限模式：`read-only`/`default`/`accept-edits`/`bypass`/`off`；空值按未设置；未知值按 `default`（fail-closed） | `[VERIFIED]` | `crates/kiana-permissions/src/policy.rs:899-930`；`crates/kiana-permissions/src/lib.rs:66` |
-| `KIANA_PERMISSION_MODE` | `KIANA_PERMISSIONS` 的别名；两者都设置时按数组顺序先命中者优先 | `[VERIFIED]` | `crates/kiana-permissions/src/policy.rs:899-910` |
+| `KIANA_PERMISSIONS` | 权限模式：`read-only`/`default`/`accept-edits`/`bypass`/`off`；空值按未设置；未知值按 `default`（fail-closed） | `[VERIFIED]` | `crates/kiana-policy/src/policy/mod.rs:899-930`；`crates/kiana-policy/src/lib.rs:66` |
+| `KIANA_PERMISSION_MODE` | `KIANA_PERMISSIONS` 的别名；两者都设置时按数组顺序先命中者优先 | `[VERIFIED]` | `crates/kiana-policy/src/policy/mod.rs:899-910` |
 | `KIANA_IDE` | IDE 集成开关；默认启用；`0`/`false`/`no`/`off` 关闭 | `[VERIFIED]` | `crates/kiana-coding-agent/src/app.rs:2752-2760` |
 | `KIANA_IDE_DIR` | IDE lockfile 目录覆盖；默认 `~/.kiana/ide` | `[VERIFIED]` | `crates/kiana-coding-agent/src/ide/startup.rs:75-85` |
 | `KIANA_CRON` | cron 开关；settings 显式配置时以 settings 为准；否则 `1`/`true`/`yes`/`on` 启用，默认目录 `<agentDir>/cron`、30s tick | `[VERIFIED]` | `crates/kiana-coding-agent/src/app.rs:2588-2630` |
@@ -600,7 +599,7 @@
 | 键 | 形状 / 用途 | 来源 |
 | --- | --- | --- |
 | `instructions.*` | `instructions` 对象控制分层发现、信任、排除、预算、导入、转义与子目录加载。[完整键表与默认值](project-instructions.md#设置与默认值) | `crates/kiana-resources/src/loader/instructions.rs` |
-| `permissions` | 权限对象；字段见 §5.5 | `crates/kiana-permissions/src/policy.rs:758-800`；`crates/kiana-coding-agent/src/app.rs:2443` |
+| `permissions` | 权限对象；字段见 §5.5 | `crates/kiana-policy/src/policy/mod.rs:758-800`；`crates/kiana-coding-agent/src/app.rs:2443` |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`；见 hooks 文档 | `crates/kiana-hooks/src/lib.rs:36-90`；`crates/kiana-session/src/agent_session/setup.rs:287-305` |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | `crates/kiana-coding-agent/src/app.rs:2588-2630` |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | `crates/kiana-session/src/continuity.rs:117-148` |
@@ -611,7 +610,7 @@
 
 ### 5.5 `permissions` 对象字段（schema 外）
 
-来源：`crates/kiana-permissions/src/policy.rs:758-800`、`crates/kiana-config/src/settings/strict.rs:240-315`。
+来源：`crates/kiana-policy/src/policy/mod.rs:758-800`、`crates/kiana-config/src/settings/strict.rs:240-315`。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -694,7 +693,7 @@ settings 的 `hooks` 键（§5.4）。
 | 交互式 TUI、编辑器、自动补全 | `crates/kiana-interactive`、`kiana-tui` | `spec/ca-interactive-mode.md`、`spec/ca-interactive-components.md`、`spec/tui-core.md`、`spec/tui-components.md`、`spec/tui-text.md` | `phase-12a` |
 | 主题 | `crates/kiana-tui/src/theme`、`kiana-interactive` | `spec/tui-*`；主题资源在 `crates/kiana-tui/src/theme/assets.rs` | — |
 | 会话保存/恢复/fork/tree | `crates/kiana-session-core`、`crates/kiana-session` | `spec/ca-session.md` | `phase-11b` |
-| 权限与审批 | `crates/kiana-permissions` | `spec/ca-session.md`；`docs/SANDBOX.md` 相关章节 | `phase-01`、`fix-passes/pass-1-cross-cutting.md` |
+| 权限与审批 | `crates/kiana-policy` | `spec/ca-session.md`；`docs/SANDBOX.md` 相关章节 | `phase-01`、`fix-passes/pass-1-cross-cutting.md` |
 | 沙箱与统一执行策略 | `crates/kiana-sandbox`、`crates/kiana-tools` | `docs/SANDBOX.md`；`spec/ca-tools-compaction-export.md` | `phase-02`、`fix-passes/pass-2-phases-02-03.md` |
 | 配置分层与 settings | `crates/kiana-config` | `spec/ca-config-models.md` | `phase-03`、`fix-passes/pass-2-phases-02-03.md` |
 | Hooks | `crates/kiana-hooks`、`crates/kiana-session` 接线 | `spec/ca-session.md` 相关章节 | `phase-04`、`fix-passes/pass-3-phases-04-08.md` |
@@ -831,10 +830,7 @@ settings 的 `hooks` 键（§5.4）。
   来源：`integration-audit.md` §7.1；同文件 §14.1“残余”。
 - `[PARTIAL]` W3：配置层来源未展示在 UI；`SettingsManager::apply_overrides` 的 permissions
   覆盖不进入分层。来源：`integration-audit.md` §4 表格的 W3 行。
-- `[PARTIAL]` W4：`HookSource` 没有 `Managed` 变体，`allowManagedHooksOnly=true` 会停用所有
-  hooks（安全但功能缺失）；hook audit 只在内存环形缓冲；SessionStart `additionalContext`
-  只审计；async hook 无全局并发上限；HTTP hook 不支持企业代理。
-  来源：`integration-audit.md` §7.2。
+- `[VERIFIED]` W4 当前支持 Managed 来源、管理员专属策略和 TUI `/hooks`。 [Hooks](hooks.md)
 - `[NOT IMPLEMENTED]` W5：技能 `context: fork` 未执行；技能激活 hooks、`agent_scope`、`model`、
   `effort` 未实现；`/mcp` 结构化状态未进管理器详情页。
   来源：`integration-audit.md` §7.3。
@@ -850,11 +846,7 @@ settings 的 `hooks` 键（§5.4）。
 
 ### 8.6 W12b：daemon / IDE / cron / web 的剩余风险
 
-- `[PARTIAL]` daemon token 只打印到 stderr，没有轮换/持久化；默认只绑定 loopback，
-  非 loopback 部署仍需反向代理提供 TLS 与额外认证。
-  来源：`phase-12b-completion.md` §4；`docs/release/v0.1.0-alpha.md` §6.3。
-- `[PARTIAL]` `--serve` 仍要求会话有可用模型；没有模型时会在进入 daemon 分支前退出 1。
-  来源：`phase-12b-completion.md` §4；`docs/release/v0.1.0-alpha.md` §6.3。
+- `[VERIFIED]` `--serve` 只接受 loopback 地址。事件访问用 bearer 请求头或一次性票据，可选的控制入口使用配对会话。启动事件服务无需先选模型。 [Daemon](daemon.md)
 - `[PARTIAL]` IDE 连接只在启动时建立一次；没有持续编辑器事件推送；`openDiff` 有 broker 与
   通知路由，但没有工具调用点。来源：`phase-12b-completion.md` §4。
 - `[PARTIAL]` cron 受管脚本沿用 `KIANA_SANDBOX_POLICY`，没有独立 cron 策略配置项。
@@ -879,7 +871,7 @@ settings 的 `hooks` 键（§5.4）。
   来源：`docs/release/v0.1.0-alpha.md` §6.4；`integration-audit.md` §14.5。
 - `[UNVERIFIED]` 真实模型 provider / 真实网络路径未做冒烟；只有 mock 与单元/集成测试。
   来源：`docs/release/v0.1.0-alpha.md` §6.4；`integration-audit.md` §14.5。
-- `[VERIFIED]` 当前源码的产品版本：`kiana --version` 与 workspace `0.1.0` 一致；`VERSION`
+- `[VERIFIED]` 当前源码的产品版本：`kiana --version` 与 workspace `1.0.0` 一致；`VERSION`
   在编译期读取 `CARGO_PKG_VERSION`。2026-11-08 快照二进制中的 `1.4.0` 仅是历史行为。
   来源：`crates/kiana-core/src/config.rs`；`docs/release/v0.1.0-alpha.md` §1（历史）。
 
@@ -923,17 +915,17 @@ settings 的 `hooks` 键（§5.4）。
 
 ```bash
 # 顶层与子命令帮助
-dist/v0.1.0-alpha/kiana --help
-dist/v0.1.0-alpha/kiana auth --help
-dist/v0.1.0-alpha/kiana mcp --help
-dist/v0.1.0-alpha/kiana install --help
-dist/v0.1.0-alpha/kiana remove --help
-dist/v0.1.0-alpha/kiana update --help
-dist/v0.1.0-alpha/kiana list --help
-dist/v0.1.0-alpha/kiana config --help
+kiana --help
+kiana auth --help
+kiana mcp --help
+kiana install --help
+kiana remove --help
+kiana update --help
+kiana list --help
+kiana config --help
 
 # 版本
-dist/v0.1.0-alpha/kiana --version
+kiana --version
 
 # 关键源码
 sed -n '729,932p' crates/kiana-coding-agent/src/cli/args.rs

@@ -1045,7 +1045,7 @@ pub enum LinkResolution {
 4. `/tmp/kplan/wf-ui/audit-protocol.md`：§2 替换项、§3 弱点（空态、结构化错误、断线、离线、限额、能力协商）。`[opened-source]`
 5. `/tmp/kplan/wf-ui/code-tui-host.md`：真实路径与行号（event_feed、rpc_mode、rpc_types、work_store、verify、approval_broker）。`[opened-source]`
 6. `/tmp/kplan/work-design/modules/30-tui-work-interaction.md`：D1–D12 与 §4 论文转引。`[opened-source]`
-7. `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`：L7、L13、L14、L16–L19、L24、L51。`[opened-source]`
+7. `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`：L7、L13、L14、L16–L19、L24、L51。`[opened-source]`
 
 ### 14.2 参考项目源码（本地 `reference_project/`）
 

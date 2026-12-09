@@ -390,7 +390,8 @@ def scan_source(root: Path, source: RustSource) -> list[Finding]:
 
 
 def scan_repository(root: Path) -> tuple[int, list[Finding]]:
-    paths = sorted(path for path in root.glob("crates/*/src/**/*.rs") if path.is_file())
+    source_patterns = ("crates/*/src/**/*.rs", "desktop/src-tauri/src/**/*.rs")
+    paths = sorted(path for pattern in source_patterns for path in root.glob(pattern) if path.is_file())
     sources = [RustSource.read(root, path) for path in paths]
     active_refs: dict[Path, set[Path]] = {}
     test_modules: set[Path] = set()
@@ -436,7 +437,10 @@ def read_baseline(path: Path) -> dict[str, dict[str, int]]:
     entries = data["files"]
     for name, counts in entries.items():
         parts = PurePosixPath(name).parts
-        if (len(parts) < 4 or parts[0] != "crates" or parts[2] != "src" or not name.endswith(".rs")
+        source_path = len(parts) >= 4 and (
+            (parts[0] == "crates" and parts[2] == "src") or parts[:3] == ("desktop", "src-tauri", "src")
+        )
+        if (not source_path or not name.endswith(".rs")
                 or ".." in parts or PurePosixPath(name).as_posix() != name
                 or not isinstance(counts, dict) or not counts
                 or any(not FINGERPRINT.fullmatch(key) or type(count) is not int or count <= 0

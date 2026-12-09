@@ -13,6 +13,7 @@ use super::peek::{MAX_PEEK_BYTES, PeekTurn};
 use super::project::{blocked, invalid};
 use super::{PlanRevision, WorkActor, WorkPackage, WorkProject, WorkProjectError};
 
+/// Execution strategy selected when a governed Work is initiated.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkStrategy {
@@ -21,6 +22,7 @@ pub enum WorkStrategy {
     UltraWork,
 }
 
+/// A competing hypothesis, falsification criterion, and associated Work package.
 #[derive(Debug, Clone)]
 pub struct Exploration {
     pub hypothesis: String,
@@ -29,6 +31,7 @@ pub struct Exploration {
 }
 
 impl Exploration {
+    /// Returns the package used to dispatch this candidate exploration.
     pub fn work_package(&self) -> WorkPackage {
         let mut package = self.package.clone();
         package.task.push_str(&format!(
@@ -39,6 +42,7 @@ impl Exploration {
     }
 }
 
+/// Evidence collected from one candidate execution.
 #[derive(Debug)]
 pub struct ExplorationEvidence {
     pub hypothesis: String,
@@ -48,6 +52,7 @@ pub struct ExplorationEvidence {
     pub output: Option<serde_json::Value>,
 }
 
+/// Reviewer conclusion, rationale, and falsified hypotheses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionCard {
@@ -57,6 +62,7 @@ pub struct DecisionCard {
     pub falsified_hypotheses: Vec<String>,
 }
 
+/// Candidate evidence and the reviewer’s decision at one plan revision.
 #[derive(Debug)]
 pub struct ReviewedExplorations {
     pub revision: PlanRevision,
@@ -66,6 +72,7 @@ pub struct ReviewedExplorations {
 }
 
 impl WorkProject {
+    /// Dispatches competing candidates and collects a read-only reviewer’s comparison.
     #[doc(hidden)]
     pub async fn compare_explorations(
         &self,

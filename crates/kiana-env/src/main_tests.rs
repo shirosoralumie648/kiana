@@ -245,8 +245,7 @@ fn a_cancelled_control_stops_the_scan() {
 
 #[test]
 fn the_version_comes_from_the_build_script() {
-    // build.rs sets KIANA_ENV_VERSION from the environment or falls back to the npm package version
-    // (see crates/kiana-env/build.rs), as the reference build.rs reads packages/env/package.json.
+    // build.rs defaults to the workspace package version and accepts a release override.
     assert_eq!(VERSION, env!("KIANA_ENV_VERSION"));
     assert!(!VERSION.is_empty());
 }

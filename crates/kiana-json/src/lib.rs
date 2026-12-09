@@ -19,8 +19,8 @@
 //! 依赖是单向的：本 crate 只依赖 `serde` / `serde_json` / `ryu` / `indexmap` /
 //! `thiserror` / `num-bigint` / `num-traits`，不依赖任何其他 `kiana-*` crate，因此位于
 //! 工作区依赖图的最底层，任何层都可以引用它而不会形成循环依赖。反向看，工作区中的
-//! 大多数 crate 直接依赖它：例如 `kiana-durable` 的 JSONL/SQLite 持久化用它写出每条
-//! 记录、`kiana-ai` 用它解析模型响应与工具参数、`kiana-tools` 用它格式化工具输出里的
+//! 大多数 crate 直接依赖它。`kiana-session-core` 用它写出持久化记录，
+//! `kiana-ai` 用它解析模型响应与工具参数，`kiana-tools` 用它格式化工具输出里的
 //! 数字与字符串。
 //!
 //! 本 crate 只处理 `serde_json::Value`（工作区统一的 JSON 值类型，不在本 crate 定义）：

@@ -1,3 +1,5 @@
+//! Child process transport for stream-JSON requests, events, and control replies.
+
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};

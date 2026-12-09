@@ -1,3 +1,5 @@
+//! Desktop process entry point for native UI startup and shell smoke checks.
+
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use kiana_desktop_shell::live_backend::HostLaunchOptions;

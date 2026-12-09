@@ -1,3 +1,5 @@
+//! Permission requests and host callbacks for pending tool execution.
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -19,6 +21,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct PermissionError(pub String);
 
 impl PermissionError {
+    /// Creates an error from the message returned by the host permission handler.
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }

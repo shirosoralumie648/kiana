@@ -1,3 +1,5 @@
+//! Desktop shell smoke checks for capabilities, content security policy, and the host schema.
+
 use std::{
     collections::BTreeSet,
     io::Read,
@@ -28,6 +30,7 @@ struct Capability {
     permissions: Vec<String>,
 }
 
+/// Checks that the desktop command registry matches the allowed window capabilities.
 pub fn validate_capabilities() -> Result<(), &'static str> {
     let config: Value = serde_json::from_str(TAURI_CONFIG).map_err(|_| "invalid Tauri config")?;
     if config.pointer("/app/security/capabilities") != Some(&json!(["main"])) {
@@ -75,6 +78,7 @@ struct Operation {
     v1_status: String,
 }
 
+/// Checks the bundled host schema against the expected operation map.
 pub fn validate_operation_map() -> Result<(), &'static str> {
     let schema = serde_json::from_str(SCHEMA).map_err(|_| "invalid bundled host schema")?;
     validate_schema(&schema)
@@ -105,6 +109,7 @@ fn validate_schema(schema: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Checks the bundled desktop configuration and probes a host binary when supplied.
 pub fn run(host_bin: Option<&Path>) -> Result<Value, &'static str> {
     validate_csp(TAURI_CONFIG)?;
     validate_capabilities()?;

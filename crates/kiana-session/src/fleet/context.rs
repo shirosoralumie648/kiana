@@ -1,3 +1,5 @@
+//! Execution context and host callbacks for one Fleet agent.
+
 use std::path::PathBuf;
 use std::rc::Weak;
 
@@ -22,6 +24,7 @@ pub trait FleetExecutor {
     }
 }
 
+/// Changes reported by an agent executor since its last progress update.
 #[derive(Debug, Clone, Default)]
 pub struct FleetProgress {
     pub current_tool: Option<String>,
@@ -42,26 +45,32 @@ pub struct FleetContext {
 }
 
 impl FleetContext {
+    /// Returns the stable identifier of this agent.
     pub fn agent_id(&self) -> AgentId {
         self.entry.state.borrow().id
     }
 
+    /// Returns the current effective agent configuration.
     pub fn configuration(&self) -> AgentConfiguration {
         self.entry.state.borrow().prepared.config.clone()
     }
 
+    /// Returns the current configuration revision for this agent.
     pub fn revision(&self) -> u64 {
         self.entry.state.borrow().revision
     }
 
+    /// Returns the task assigned at launch or handoff.
     pub fn task(&self) -> String {
         self.entry.state.borrow().request.task.clone()
     }
 
+    /// Returns the working directory for tool execution.
     pub fn cwd(&self) -> PathBuf {
         self.entry.state.borrow().cwd.clone()
     }
 
+    /// Returns the isolated worktree root if this agent was given one.
     pub fn worktree(&self) -> Option<PathBuf> {
         self.entry
             .state
@@ -71,23 +80,28 @@ impl FleetContext {
             .map(|worktree| IsolatedWorkspace::repo_root(worktree).to_owned())
     }
 
+    /// Checks whether the current execution is draining for a pause.
     pub fn is_pausing(&self) -> bool {
         self.entry.state.borrow().status == AgentStatus::Pausing
     }
 
+    /// Returns cumulative tokens and cost in US dollars.
     pub fn usage(&self) -> (u64, f64) {
         let state = self.entry.state.borrow();
         (state.tokens, state.cost)
     }
 
+    /// Returns the cancellation token for this execution generation.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
 
+    /// Returns predecessor context when this agent continues a handoff.
     pub fn handoff(&self) -> Option<HandoffSnapshot> {
         self.entry.state.borrow().handoff.clone()
     }
 
+    /// Waits until configuration changes or this execution is cancelled.
     pub async fn revision_changed(&self, revision: u64) {
         loop {
             let changed = self.entry.changed.notified();
@@ -101,6 +115,7 @@ impl FleetContext {
         }
     }
 
+    /// Waits for the next queued message or for the execution to stop.
     pub async fn next_message(&self) -> Option<FleetMessage> {
         loop {
             let changed = self.entry.changed.notified();
@@ -128,6 +143,7 @@ impl FleetContext {
         }
     }
 
+    /// Records progress for the current execution generation.
     pub fn report(&self, progress: FleetProgress) -> Result<(), FleetError> {
         let mut state = self.entry.state.borrow_mut();
         let cost = state.cost + progress.added_cost_usd;

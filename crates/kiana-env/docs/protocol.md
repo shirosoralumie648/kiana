@@ -97,7 +97,8 @@ completion. Confirm file-operation results separately if the relay closes before
 ## Operations
 
 `hello { protocol }` → `{ protocol, version, os, arch, home, tmpdir, cwd, driveCwds, pid, features }`. The first
-request. `version` is the npm package version the daemon shipped with; `os` and `arch` are Rust's `std::env::consts`
+request. `protocol` is the relay protocol version (1). `version` identifies the daemon build and defaults
+to the workspace package version (1.0.0 for this release). `os` and `arch` are Rust's `std::env::consts`
 values (`linux`, `android`, `macos`, `windows`; `x86_64`, `aarch64`), which the client's `nodePlatform` maps to Node's
 names; `tmpdir` follows the remote Node's `os.tmpdir()` rules; `cwd` and `driveCwds` (Windows' `=C:` variables) are
 what Node's `path.resolve` falls back to for drive-relative paths. `shell` reports the detected default command shell

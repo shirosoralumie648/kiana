@@ -73,6 +73,7 @@ impl AgentSession {
 }
 
 impl SessionFleetExecutor {
+    /// Binds native Fleet execution to an originating session and its services.
     pub fn new(session: AgentSession) -> Self {
         let models = session.model_runtime().clone();
         let stream: StreamFn = Arc::new(move |model, context, options| {

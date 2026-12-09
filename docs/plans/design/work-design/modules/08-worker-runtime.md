@@ -681,8 +681,8 @@ pub fn compute_profile_hash(p: &ResolvedProfile) -> ProfileHash {
 
 | 编号 | 材料 | locator | 核查状态 | 用途 |
 |---|---|---|---|---|
-| [1] | 用户设计想法总览 | `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md` 行 15–18、37、42、48–51、63、68、70 | 已核实（本会话通读） | 用户意图、评测口径、参考工作 |
-| [2] | 用户对话记录（事实保鲜/回执/迟到） | `/home/ctyun/code/kiana/Kiana_Work_对话记录.md` 行 2613–2651 | 已核实（本会话抽取） | Q1/D8/D11 |
+| [1] | 用户设计想法总览 | `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md` 行 15–18、37、42、48–51、63、68、70 | 已核实（本会话通读） | 用户意图、评测口径、参考工作 |
+| [2] | 用户对话记录（事实保鲜/回执/迟到） | `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md` 行 2613–2651 | 已核实（本会话抽取） | Q1/D8/D11 |
 | [3] | Kiana Agent 循环 | `crates/kiana-agent-core/src/agent_loop.rs`（`run_agent_loop`/`run_agent_loop_continue`/`run_tool_call`） | 已核实 | D1 |
 | [4] | Kiana 子代理编排 | `crates/kiana-session/src/subagent/runner.rs:184-434`（`run_subagent`） | 已核实 | D1/D9/D11 |
 | [5] | Kiana 子代理运行时 | `crates/kiana-session/src/subagent/runtime.rs`（`SubagentRuntimeOptions`/`SubagentParentContext`/`TokenBudget`） | 已核实 | D1/D6 |

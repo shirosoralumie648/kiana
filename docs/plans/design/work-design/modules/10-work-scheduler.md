@@ -1586,8 +1586,8 @@ crates/kiana-scheduler/src/
 57. [已核实] Kiana Work timeout。`crates/kiana-session/src/agent_session/work_lifecycle.rs:335-370`（`sleep_until`、`apply_work_timeout`、无 queue/admission）。
 58. [已核实] Kiana Work 上下文投影。`crates/kiana-session/src/work_context.rs:1-25, ...`（`kiana.work.focus`、checkpoint、无调度逻辑）。
 59. [已核实] Kiana 子 agent 隔离现状。`crates/kiana-session/src/subagent/`（工作区隔离，但无 cgroup/内存/浏览器池；与 [61] 的共享工作区问题一致）。
-60. [已核实] 《Kiana Work 设计想法总览》。`/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md` §1、§3、§4、§6（用户方向与历史建议分开；本文只把 §1/§4 的用户明确项当作用户要求）。
-61. [已核实] 《Kiana Work 对话记录》。`/home/ctyun/code/kiana/Kiana_Work_对话记录.md:530-531,1155-1170,2423,2540-2565`（后台继续、切换上下文、共享工作区/panic 残留、暂停/接管）。
+60. [已核实] 《Kiana Work 设计想法总览》。`/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md` §1、§3、§4、§6（用户方向与历史建议分开；本文只把 §1/§4 的用户明确项当作用户要求）。
+61. [已核实] 《Kiana Work 对话记录》。`/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md:530-531,1155-1170,2423,2540-2565`（后台继续、切换上下文、共享工作区/panic 残留、暂停/接管）。
 
 ## 附录：未核实与检索空白（不支撑决策）
 

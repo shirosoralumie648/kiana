@@ -1,6 +1,6 @@
 //! types.ts：内容块、消息、模型、usage、请求上下文与流事件。
 //!
-//! 跨 crate 契约（`kiana-agent-core`、`kiana-session-core`、`kiana-config`、`kiana-durable` 都直接使用）。
+//! `kiana-agent-core`、`kiana-session-core`、`kiana-config` 和 `kiana-session` 共享这些类型。
 //! 字段名按 TS 的 JSON 形状序列化（camelCase），字段顺序按 `types.ts` 的接口声明顺序，
 //! 这样 `serde_json` + `preserve_order` 的输出字节顺序与 `JSON.stringify` 一致。
 //!
@@ -258,8 +258,8 @@ pub struct ModelCost {
 
 /// `ModelImageResizeOptions`。
 ///
-/// 图片预处理目标。实际缩放/重编码由上层在发送前完成（`kiana-session` 的工具结果图片处理、
-/// `kiana-tools` / `kiana-durable` 的 read 工具会读取这里的配置）；本 crate 只承载数据。
+/// 图片预处理目标。`kiana-session` 的工具结果处理和 `kiana-tools` 的读取工具使用
+/// 这些设置来缩放或重新编码图片。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelImageResizeOptions {
@@ -869,9 +869,6 @@ impl Serialize for AnyModel {
 ///
 /// 字段声明顺序决定 serde 的 JSON 键序，按 `ARCHITECTURE.md` §4.3.3 与 TS
 /// `interface SystemMessage` 的声明顺序一致（`toolsAdded` 在 `toolsRemoved` 之前）。
-/// durable 的 `harness/prompt.ts#systemEntry` 构造序是 `toolsRemoved` 在 `toolsAdded`
-/// 之前（`kiana.system` 条目会逐字节持久化），该差异由
-/// `kiana-durable::types::persisted_message_json()` 在写出时显式重排，不依赖本结构体的字段序。
 ///
 /// `sections` 是增量补丁：值为 `Some(text)` 表示设置/替换该命名段（新名字追加到末尾），
 /// 值为 `None`（JSON null）表示删除前面 system 消息定义的同名段。回放逻辑在

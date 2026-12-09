@@ -1,3 +1,5 @@
+//! Messaging, configuration changes, and lifecycle controls for Fleet agents.
+
 use super::authority::{PreparedRole, prepare_role, widens};
 use super::registry::RoleDefinition;
 use super::scope::validate_scope;
@@ -16,6 +18,7 @@ pub(super) struct PendingPatch {
 }
 
 impl Fleet {
+    /// Queues a message for an agent and records it in the Fleet audit trail.
     pub fn send(
         &self,
         from: Option<AgentId>,
@@ -26,6 +29,7 @@ impl Fleet {
         self.enqueue(from, to, MessageKind::Send, text.into(), anchors)
     }
 
+    /// Queues a steering message for an agent and records it in the Fleet audit trail.
     pub fn steer(
         &self,
         from: Option<AgentId>,
@@ -297,6 +301,7 @@ impl Fleet {
         Ok(revision)
     }
 
+    /// Requests a pause and waits for the current execution to become idle.
     pub async fn pause(&self, agent: AgentId) -> Result<(), FleetError> {
         let entry = self.entry(agent)?;
         {
@@ -321,6 +326,7 @@ impl Fleet {
         Ok(())
     }
 
+    /// Starts another execution generation for a paused agent.
     pub fn resume(&self, agent: AgentId) -> Result<(), FleetError> {
         let entry = self.entry(agent)?;
         if entry.state.borrow().status != AgentStatus::Paused {
@@ -353,6 +359,7 @@ impl Fleet {
         Ok(())
     }
 
+    /// Stops the agent and applies the requested workspace retention policy.
     pub async fn cancel(&self, agent: AgentId, policy: CancelPolicy) -> Result<(), FleetError> {
         self.request_cancel(agent, policy)?;
         let entry = self.entry(agent)?;
@@ -395,6 +402,7 @@ impl Fleet {
         self.flush_checkpoint()
     }
 
+    /// Transfers the task and captured state to another Fleet role.
     pub async fn handoff(
         &self,
         agent: AgentId,

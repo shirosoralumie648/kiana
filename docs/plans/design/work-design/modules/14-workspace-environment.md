@@ -997,9 +997,9 @@ fn revision_digest(r: &WorkspaceRevision) -> WorkspaceRevisionId {
 
 ### A. 用户材料与 Kiana 当前实现（本地，已核实）
 
-[1] `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`，L15–L20、L42、L48–L51、L63–L70（2026-11-26 整理）。状态：已核实（本次读过全文）。
+[1] `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`，L15–L20、L42、L48–L51、L63–L70（2026-11-26 整理）。状态：已核实（本次读过全文）。
 
-[2] `/home/ctyun/code/kiana/Kiana_Work_对话记录.md`，L333、L375、L393、L475、L494、L531、L619、L625、L650、L652、L684。状态：已核实（本次 grep/抽读）。
+[2] `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md`，L333、L375、L393、L475、L494、L531、L619、L625、L650、L652、L684。状态：已核实（本次 grep/抽读）。
 
 [3] `/home/ctyun/code/kiana/crates/kiana-session/src/agent_session/work_lifecycle.rs:626-653`（`git_workspace_revision`：`rev-parse HEAD` + `status --porcelain` → `git:<sha>[+dirty]`）。状态：已核实（读原文）。
 

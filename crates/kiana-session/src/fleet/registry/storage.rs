@@ -1,3 +1,5 @@
+//! Role definition persistence and workspace trust checks.
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};

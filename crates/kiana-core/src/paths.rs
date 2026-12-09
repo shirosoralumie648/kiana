@@ -28,10 +28,8 @@
 //!
 //! ## node:path 的实现位置
 //!
-//! `ARCHITECTURE.md` §8 第 23 条规定 `node:path` 的唯一实现是
-//! `kiana_durable::env::path::{posix,win32}`，但 `kiana-core` 是 L3、不能依赖 `kiana-durable`，
-//! 且本文件只需要 `normalize`/`join`/`resolve`/`relative`/`dirname`/`basename` 的
-//! 词法部分。这里自带一份最小实现（`node_path_*`，私有），仅供本 crate 使用。
+//! 私有 `node_path_*` 辅助函数实现路径的词法操作，包括 `normalize`、`join`、
+//! `resolve`、`relative`、`dirname` 和 `basename`。
 //!
 //! ## 平台分支
 //!

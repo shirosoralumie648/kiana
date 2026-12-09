@@ -116,7 +116,6 @@ function generate(schema, operations) {
     `export const OPERATION_MAP = ${JSON.stringify(operations, null, 2)} as const;`,
     `export const IN_WIRE_COMMANDS = ${json(select("in", "wire_command"))} as const;`,
     `export const OUT_WIRE_COMMANDS = ${json(select("out", "wire_command"))} as const;`,
-    `export const IN_TAURI_INVOKES = ${json(select("in", "tauri_invoke"))} as const;`,
     `export const V1_WORK_COMMANDS = ${json(workCommands)} as const satisfies readonly WorkCommand[];`,
     `export const WIRE_EVENT_TYPES = ${json(eventNames)} as const;`,
   );

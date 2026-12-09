@@ -1,3 +1,5 @@
+//! Translation of validated SDK options into a child process launch.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

@@ -28,9 +28,6 @@
 //!   创建，用 [`declarations`] 的渲染函数把工具 schema 变成模型可见的声明；模型返回脚本后，
 //!   才把 code 交给 [`parse_codemode_source`]，再选择一个 sandbox 执行
 //!   （`crates/kiana-extensions/src/builtins/codemode/{tool,execute}.rs`）。
-//! - `kiana-durable` 的 codemode 执行路径：通过 [`CodemodeSandboxBase`] 的 `start()` 做确定性
-//!   重放，把每次工具结果先写入 journal 再投递给 VM
-//!   （`crates/kiana-durable/src/codemode/codemode.rs`）。
 //!
 //! 上游（本 crate 依赖的东西）：仓库内只有 `kiana-json`（见 `Cargo.toml` 与 ARCHITECTURE.md
 //! 的依赖表）。默认 feature `wasm` 打开 `wasmtime`，用来嵌入与 TS 侧同一份 `quickjs.wasm`；
@@ -152,11 +149,8 @@
 //! 7. [`wasm`]：`quickjs.wasm` 的加载；[`index`]、[`portable`]、[`cloudflare`] 收尾。
 
 // --- 子模块 ---
-// `cloudflare.ts` 是 not supported 占位（ARCHITECTURE.md §8 第 3 条：「feature 门控的占位，
-// 编译通过、调用即明确报错」）。与骨架及同批的三个占位（`kiana-durable` 的 storage/sqlite 与
-// images、`kiana-chord` 的 sqlite）一致，**模块本身无条件编译**：`kiana_codemode::cloudflare`
-// 在默认 feature 下就存在，常量可用、构造入口返回逐字的 not supported 错误。占位不引入任何
-// Workers 依赖，所以不需要 feature 门控；`cloudflare` feature 保留在原位，供阶段 8 之后
+// `kiana_codemode::cloudflare` 在默认 feature 下就存在，常量可用，构造入口返回不受支持的错误。
+// 占位不引入 Workers 依赖。`cloudflare` feature 保留在原位，供阶段 8 之后
 // 引入 wasm32 目标时替换实现（届时开门控即可），下游的 `use` 与 feature 组合不用改。
 pub mod cloudflare;
 pub mod declarations;

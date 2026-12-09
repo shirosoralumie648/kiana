@@ -17,12 +17,14 @@ use super::budget::BudgetLedger;
 use super::change_control::ChangeRecord;
 use super::{PlanRevision, WorkStrategy};
 
+/// An acceptance criterion identified and tracked with the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EarsAcceptance {
     pub id: ClauseId,
     pub statement: String,
 }
 
+/// Approved interface signature and paths reserved from ordinary Work package writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenInterface {
     pub signature: String,
@@ -30,12 +32,14 @@ pub struct FrozenInterface {
     pub protected_paths: Vec<String>,
 }
 
+/// Approved role interfaces tied to a specific plan revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenPlan {
     pub revision: PlanRevision,
     pub interfaces: BTreeMap<String, FrozenInterface>,
 }
 
+/// Goal, acceptance criteria, budget, and strategy for starting governed Work.
 pub struct WorkInitiation {
     pub work: WorkUid,
     pub goal: GoalContract,
@@ -44,6 +48,7 @@ pub struct WorkInitiation {
     pub strategy: WorkStrategy,
 }
 
+/// Governance phase that controls which Work operations are available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkPhase {
     Initiated,
@@ -52,6 +57,7 @@ pub enum WorkPhase {
     ChangeControl,
 }
 
+/// Work governance, authority, budget, or execution error.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkProjectError {
     #[error("invalid Work: {0}")]
@@ -76,6 +82,7 @@ pub enum WorkActor {
     MasterPm,
 }
 
+/// Shared state for governing a Work project and its Fleet.
 #[derive(Clone)]
 pub struct WorkProject(pub(super) Rc<Project>);
 
@@ -163,30 +170,37 @@ impl WorkProject {
         &self.0.work
     }
 
+    /// Returns the Fleet used to execute Work packages.
     pub fn fleet(&self) -> Fleet {
         self.0.fleet.clone()
     }
 
+    /// Returns the chosen execution strategy for the Work.
     pub fn strategy(&self) -> WorkStrategy {
         self.0.strategy
     }
 
+    /// Returns the current phase of the Work.
     pub fn phase(&self) -> WorkPhase {
         self.0.state.borrow().phase
     }
 
+    /// Returns the current goal contract.
     pub fn goal(&self) -> GoalContract {
         self.0.state.borrow().goal.clone()
     }
 
+    /// Returns the acceptance criteria for the current plan.
     pub fn acceptance(&self) -> Vec<EarsAcceptance> {
         self.0.state.borrow().acceptance.clone()
     }
 
+    /// Returns the frozen plan, when one is in effect.
     pub fn plan(&self) -> Option<FrozenPlan> {
         self.0.state.borrow().plan.clone()
     }
 
+    /// Validates the proposed role interfaces and freezes them as a new plan revision.
     pub fn freeze_plan(
         &self,
         interfaces: BTreeMap<String, FrozenInterface>,
@@ -212,6 +226,7 @@ impl WorkProject {
         Ok(plan)
     }
 
+    /// Returns the role charters bound to dispatched Fleet agents.
     pub fn agent_charters(&self) -> Vec<(AgentId, RoleCharter)> {
         self.0
             .state

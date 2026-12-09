@@ -1,4 +1,10 @@
 //! Process entry point for `kiana`.
+//!
+//! Handles the standalone help and version flags. For a full run it configures
+//! the process, starts the current-thread runtime, and dispatches through
+//! `kiana_coding_agent::main`. The library chooses the interface and assembles the
+//! session. This entry point keeps thread-local services on the owning thread
+//! and flushes output before returning the process status.
 
 use std::process::ExitCode;
 

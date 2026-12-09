@@ -34,7 +34,7 @@ main()
 
 ## 2. 启动编排：`run_main`
 
-文件：`crates/kiana-coding-agent/src/app/bootstrap.rs`，函数 `run_main`。
+库入口在 [app/mod.rs](../crates/kiana-coding-agent/src/app/mod.rs)，启动编排在 [app/bootstrap.rs 的 `run_main`](../crates/kiana-coding-agent/src/app/bootstrap.rs)。
 源码用编号注释标出了 43 个步骤，可以按阶段理解：
 
 ### 2.1 早期短路（步骤 1–10）
@@ -66,7 +66,7 @@ main()
 ### 2.3 会话选择（步骤 21–24）
 
 `sessionDir` 优先级：`--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > 设置。
-然后 `create_session_manager`（`app.rs` 的 `create_session_manager`）打开或新建会话文件：
+随后 [app/session_selection.rs](../crates/kiana-coding-agent/src/app/session_selection.rs) 的 `create_session_manager` 打开或新建会话文件。
 
 - `--continue`/`--resume`/选择器决定打开哪个 JSONL；
 - 会话记录的 cwd 已不存在时，交互模式弹窗让用户重选，非交互模式报错退出；
@@ -90,7 +90,7 @@ main()
 | `AppMode` | 调用 | 说明 |
 |---|---|---|
 | `Rpc` | `run_rpc_mode(runtime, global_raw_stdout())` | 行协议 JSON-RPC |
-| `Interactive` | `InteractiveMode::new(...).run()` | 全屏 TUI |
+| `Interactive` | `InteractiveMode::new(...).run()` | 主屏 TUI，可用 `--tui-mode fullscreen` 切到备用屏 |
 | `Print` / `Json` | `run_print_mode(...)` | 单次执行 / 逐行 JSON |
 
 RPC 模式在分发前还会后台刷新模型目录（15 秒超时），不阻塞启动。
@@ -129,7 +129,7 @@ RPC 模式在分发前还会后台刷新模型目录（15 秒超时），不阻�
 - `tokio::spawn` 一个任务运行 `run_agent_loop`；
 - 循环正常结束时 `stream.end(messages)`；
 - 循环失败（provider 报错、`convertToLlm` panic 等）时任务直接退出，
-  **不 `end()`、不合成错误事件**——与 TS 没有 `catch` 的行为一致。
+  调用方须按失败或取消路径处理，事件流保持 pending。
   调用方若只等 `result()`，会永远 pending；必须同时处理失败/取消路径。
 
 `agent_loop_continue` 在创建流之前做两项校验：上下文不能为空、最后一条不能是
@@ -195,7 +195,7 @@ run_agent_loop
 2. 所有真正要执行的调用**并发启动**；
 3. 结果按**源顺序**收集，但 `tool_execution_end` 事件按**完成顺序**发出。
 
-这是 TS 的精确语义（`spec/agent-codemode.md` §8.2 第 5 点），不要“顺手”改成统一顺序。
+执行完成顺序与消息提交顺序各有消费方，变更时核对代理循环的测试。
 
 `stop_reason == Length` 时，消息被 token 上限截断，工具参数可能不完整，
 因此整批按失败处理，而不是执行可能损坏的调用。
@@ -205,7 +205,7 @@ run_agent_loop
 - **steering**：用户在代理运行期间输入的消息。`poll_steering` 按配置的
   `QueueMode`（一次一条 / 一次全部）取；
 - **follow-up**：代理本应停止时检查的后续消息；有则继续外层循环；
-- 这两条路径保证“用户可以在任务中途插话”，且消息顺序与 TS 一致。
+- 这两条队列保留任务进行中提交的输入，并在各自的消费点进入上下文。
 
 ---
 
@@ -227,7 +227,7 @@ run_agent_loop
 
 `stream_fn` 的默认实现由 `kiana-agent-core/src/stream_fn.rs` 提供，最终进入
 `kiana-ai` 的 provider 适配器。provider 负责把各自的 SSE/JSON 流翻译成统一的
-`AssistantMessageEvent`；错误文本与事件顺序必须与 TS 对齐。
+`AssistantMessageEvent`。改动时核对当前 provider 测试约定的事件顺序、错误分类和取消行为。
 
 ---
 
@@ -296,4 +296,4 @@ kiana -p "统计 crates 目录下每个 crate 的源码行数"
 10. print 前端输出最终文本，进程以 0 退出。
 
 如果中途 Ctrl-C：取消信号沿 `stream_fn`、工具执行、会话写入传播；工具批次停止，
-循环以 `Aborted` 结束，前端按 TS 的退出码与消息处理。
+循环以 `Aborted` 结束，前端按该模式的取消契约提交结果。

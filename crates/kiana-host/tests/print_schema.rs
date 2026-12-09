@@ -81,11 +81,9 @@ fn operation_map_is_the_exact_registered_manifest_projection() {
                 );
             }
             assert!(matches!(row["v1_status"].as_str(), Some("in" | "out")));
-            assert!(row["tauri_invoke"].is_null() || row["tauri_invoke"].is_string());
             json!({
                 "operation_id": id,
                 "wire_command": method,
-                "tauri_invoke": row["tauri_invoke"],
                 "v1_status": row["v1_status"],
             })
         })

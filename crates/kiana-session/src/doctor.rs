@@ -12,7 +12,7 @@
 //!
 //! - 设置与模型检查沿用运行期的加载语义（`SettingsManager` + `InMemorySettingsStorage`、
 //!   `ModelConfig::load`），不加文件锁、不写回；
-//! - 配置层级视图用 [`ConfigLayerView`] 从只读文件句柄加载原始配置，用于计算层级指纹
+//! - [`ConfigLayerView`](kiana_config::settings::ConfigLayerView) 从只读文件句柄加载原始配置，用于计算层级指纹
 //!   与报告严格诊断；
 //! - 会话目录与日志目录的可写性用 `access(2)` 判断，不创建探针文件；
 //! - 磁盘余量用 `statvfs(2)` 读取；

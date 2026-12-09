@@ -41,12 +41,9 @@ publish = false
 repository = "https://github.com/shirosoralumie648/kiana"
 
 # ---------------------------------------------------------------------------
-# Exact pins. Every entry below was checked with `cargo info <name>@<version>`
-# on 2026-10-26; the entries referenced by a crate are also resolved by the
-# real `cargo check --workspace` that gates this skeleton. Entries not yet
-# referenced are inert (Cargo does not resolve unused workspace dependencies)
-# and exist so later stages never invent a version. ARCHITECTURE.md §4 carries
-# the same table together with the rationale and the feature sets.
+# Exact pins for shared dependencies. Validate the resolved workspace with
+# `cargo check --locked --workspace`. See ARCHITECTURE.md Appendix A for the
+# dependency table and feature sets.
 # ---------------------------------------------------------------------------
 [workspace.dependencies]
 # workspace crates ----------------------------------------------------------
@@ -70,9 +67,6 @@ kiana-extensions = { path = "crates/kiana-extensions", default-features = false,
 kiana-interactive = { path = "crates/kiana-interactive" }
 kiana-server = { path = "crates/kiana-server", default-features = false }
 kiana-coding-agent = { path = "crates/kiana-coding-agent" }
-kiana-host = { path = "crates/kiana-host" }
-kiana-desktop-core = { path = "crates/kiana-desktop-core" }
-kiana-evals = { path = "crates/kiana-evals" }
 kiana-memory = { path = "crates/kiana-memory" }
 kiana-lsp = { path = "crates/kiana-lsp" }
 kiana-protocol = { path = "crates/kiana-protocol" }
@@ -103,7 +97,6 @@ hmac = "=0.13.0"
 ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
 uuid = { version = "=1.29.0", features = ["v4", "v7"] }
 getrandom = "=0.4.3"
-rand = "=0.9.2"
 
 # patterns / globbing -------------------------------------------------------
 regex = "=1.13.1"
@@ -138,9 +131,7 @@ libc = "=0.2.190"
 
 # errors / logging ----------------------------------------------------------
 thiserror = "=2.0.21"
-anyhow = "=1.0.100"
 tracing = "=0.1.44"
-tracing-subscriber = "=0.3.20"
 
 # filesystem / platform -----------------------------------------------------
 notify = "=8.2.1"
@@ -150,13 +141,13 @@ filetime = "=0.2.29"
 dirs = "=6.0.0"
 chrono = "=0.4.45"
 chrono-tz = "=0.10.4"
-nix = { version = "=0.30.1", features = ["signal", "process"] }
-# kiana-core native clipboard/modifier layer and kiana-tui clipboard tests (ARCHITECTURE.md §8.17)
+errno = "=0.3.14"
+rustix = "=1.1.5"
+# Native clipboard and modifier-key support.
 x11rb = "=0.14.0"
 objc2 = "=0.6.5"
 objc2-foundation = "=0.3.2"
 objc2-app-kit = "=0.3.2"
-socket2 = "=0.6.0"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # http / websocket ----------------------------------------------------------
@@ -176,21 +167,13 @@ flate2 = "=1.1.10"
 crc32fast = "=1.5.0"
 zstd = "=0.14.3"
 
-# sqlite --------------------------------------------------------------------
-rusqlite = "=0.41.0"
-
 # images --------------------------------------------------------------------
 image = "=0.25.10"
-# photon-rs 0.3.3 解码用的 image 版本。
-image024 = { package = "image", version = "=0.24.9", default-features = false }
-# image 0.24（photon-rs）的 JPEG 解码器。TS 的 photon wasm 用 0.3.1 的**平台无关**路径构建
-# （wasm32 没有 x86 SSE2 的 IDCT/YCbCr 快速路径）；0.3.2 或原生 SIMD 路径会改变解码像素。
-jpeg-decoder = { version = "=0.3.1", default-features = false }
 kamadak-exif = "=0.6.1"
-# Same Photon source as the TS build, compiled natively instead of to wasm (ARCHITECTURE.md §8.20).
+# Native Photon processing for the host's image tools.
 photon-rs = { version = "=0.3.3", default-features = false }
 
-# extension runtime (optional features, see ARCHITECTURE.md §9) -------------
+# extension runtime (see kiana-extensions in ARCHITECTURE.md §5) -----------
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "loader", "macro"] }
 oxc_allocator = "=0.155.0"
 oxc_ast = "=0.155.0"
@@ -219,7 +202,6 @@ libm = { version = "=0.2.16", default-features = false, features = ["arch"] }
 insta = "=1.43.2"
 wiremock = "=0.6.5"
 proptest = "=1.12.0"
-similar = "=3.2.1"
 rustls = { version = "=0.23.46", default-features = false }
 rustls-pki-types = "=1.15.1"
 tokio-rustls = { version = "=0.26.6", default-features = false }

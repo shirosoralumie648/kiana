@@ -31,7 +31,7 @@
 
 ## 2 用户原始想法与扩展
 
-来源：`/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`（2026-11-26，用户直接表述整理）。
+来源：`/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`（2026-11-26，用户直接表述整理）。
 
 > 第 7 行：“用户感觉一直在和同一个助手说话；系统实际围绕可持续的 Work 组织执行。Work Agent 像 PM，只负责思考和指挥，按需组队；子 Agent 干活、拿证据，上下文构建器只给 PM 当前决策需要且仍然有效的信息。”
 
@@ -1241,7 +1241,7 @@ pub enum AckKindView { Seen, Dismissed, Acted }                 // wire：seen|d
 10. `/tmp/kplan/work-design/modules/24-identity-continuity.md`：D7 client 注册、短期 token。[已核实]
 11. `/tmp/kplan/work-design/modules/27-notification-delivery.md`：D6 升级表、TUI 标题/正文限制、脱敏、Seen/Dismissed。[已核实]
 12. `/tmp/kplan/work-design/modules/28-work-portfolio.md`：D11 PortfolioSnapshot、pin 与 focus 分离。[已核实]
-13. `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`：第 7/16/17/19/51 行原话。[已核实]
+13. `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`：第 7/16/17/19/51 行原话。[已核实]
 
 ### 14.2 本机代码（本次打开）
 

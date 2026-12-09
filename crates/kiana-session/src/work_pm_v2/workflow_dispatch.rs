@@ -19,6 +19,7 @@ use super::project::{blocked, invalid};
 use super::ultra_work::Exploration;
 use super::{PlanRevision, WorkActor, WorkPackage, WorkProject, WorkProjectError, WorkStrategy};
 
+/// Workflow graph, inputs, checkpoints, and approved packages for governed execution.
 pub struct WorkWorkflowRequest {
     pub definition: WorkflowDefinition,
     pub run_id: String,
@@ -28,6 +29,7 @@ pub struct WorkWorkflowRequest {
     pub packages: Vec<WorkPackage>,
 }
 
+/// Workflow host that enforces the governed Work plan and worker packages.
 #[doc(hidden)]
 pub struct WorkWorkflowHost {
     work: WorkProject,
@@ -37,6 +39,7 @@ pub struct WorkWorkflowHost {
 }
 
 impl WorkProject {
+    /// Creates a workflow run bound to the current Work plan revision.
     pub fn start_workflow(
         &self,
         actor: WorkActor,
@@ -53,6 +56,7 @@ impl WorkProject {
         )?)
     }
 
+    /// Validates approved packages and builds the host for a governed workflow.
     #[doc(hidden)]
     pub fn prepare_workflow_host(
         &self,
@@ -88,6 +92,7 @@ impl WorkWorkflowHost {
         self
     }
 
+    /// Checks that the Work plan revision still matches the one approved for this workflow.
     #[doc(hidden)]
     pub fn check_revision(&self) -> Result<(), WorkProjectError> {
         if self.work.dispatch_revision()? != self.revision {

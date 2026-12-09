@@ -1,3 +1,5 @@
+//! Opens update packages and exposes the manifest and artifact for verification.
+
 use std::{
     io::{self, BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},

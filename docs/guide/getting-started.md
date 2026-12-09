@@ -12,7 +12,7 @@
 ## 1. 安装
 
 发布产物由 `.github/workflows/release.yml` 构建并附带 `SHA256SUMS` 与 SBOM 清单。也可以直接
-[从源码构建](#14-从源码构建备选)。
+[从源码构建](#13-从源码构建备选)。
 
 | 平台 | CLI 归档 | Desktop 安装包 | 沙箱说明 |
 | --- | --- | --- | --- |
@@ -52,10 +52,11 @@ kiana --version
 | 设置 | 作用 |
 | --- | --- |
 | `KIANA_INSTALL_ROOT` | 安装根目录，默认 `~/.kiana` |
+| `KIANA_RELEASE_PUBLIC_KEY` | 可选，由可信渠道提供的 32 字节 Ed25519 公钥，编码为 64 个十六进制字符。设置后脚本验证 `manifest.json.sig` |
 | `KIANA_INSTALL_BASE_URL` | 包含平台归档与 `SHA256SUMS` 的 HTTPS 或绝对 `file://` 目录，覆盖默认地址 |
 | `--version TAG` / `-Version TAG` | 选择具体版本，例如 `v1.0.0`，实际 tag 以发布页为准 |
 
-脚本会先校验 `SHA256SUMS`，再将发布版本装入 `releases/<version>` 并切换 `current` 软链。
+脚本默认使用 `SHA256SUMS` 验证下载归档的 SHA-256。配置 `KIANA_RELEASE_PUBLIC_KEY` 后，脚本用 `manifest.json.sig` 验证 `manifest.json` 的 Ed25519 签名，并核对归档摘要与签名清单及 `SHA256SUMS` 一致。请通过独立可信渠道取得公钥。版本文件位于 `releases/<version>`，入口位于安装根目录下的 `bin`。
 
 ### 1.1 手动下载与校验 SHA256
 
@@ -114,7 +115,7 @@ $env:Path = "$dir;$env:Path"
 kiana.exe --version
 ```
 
-### 1.4 从源码构建（备选）
+### 1.3 从源码构建（备选）
 
 需要 Rust stable（edition 2024，MSRV 1.97）：
 

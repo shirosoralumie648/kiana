@@ -1,3 +1,5 @@
+//! Desktop synchronization status read from host settings and local mesh state.
+
 use std::path::{Path, PathBuf};
 
 use kiana_desktop_core::sync_status::{ConfigSyncState, DevicePairingApproval, MeshStatusSnapshot};

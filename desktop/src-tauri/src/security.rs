@@ -1,3 +1,5 @@
+//! Desktop IPC restrictions and verification of candidate update packages.
+
 use std::{io, path::Path, sync::OnceLock};
 
 use kiana_desktop_core::update_policy::{Ed25519SignatureVerifier, UpdateError, UpdatePolicy};
@@ -6,10 +8,13 @@ use serde_json::{Value, json};
 
 mod update_file;
 
+/// Content security policy expected in the bundled application configuration.
 pub const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:* data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// Bundled Tauri configuration used by desktop smoke checks.
 pub const TAURI_CONFIG: &str = include_str!("../tauri.conf.json");
 const UPDATE_COMPONENT: &str = env!("CARGO_PKG_NAME");
 
+/// Display metadata from a package that passed update policy verification.
 pub struct VerifiedUpdate {
     version: String,
     target_triple: String,
@@ -18,6 +23,7 @@ pub struct VerifiedUpdate {
 }
 
 impl VerifiedUpdate {
+    /// Returns the verified package metadata as a desktop command reply.
     pub fn into_value(self) -> Value {
         json!({
             "state": "verified",
@@ -38,6 +44,7 @@ pub struct UpdateVerifier {
 }
 
 impl UpdateVerifier {
+    /// Loads and caches the verifier from release build configuration.
     pub fn application() -> Result<&'static Self, ProtocolError> {
         static VERIFIER: OnceLock<Result<UpdateVerifier, ProtocolError>> = OnceLock::new();
         VERIFIER
@@ -99,6 +106,7 @@ impl UpdateVerifier {
         })
     }
 
+    /// Checks a selected package against signature and update policy requirements.
     pub fn verify_file(&self, path: &Path) -> Result<VerifiedUpdate, ProtocolError> {
         let (manifest, artifact) =
             update_file::read(path).map_err(|error| update_failure(error.into()))?;
@@ -169,6 +177,7 @@ fn update_rejection(code: ErrorCode, reason: &str) -> ProtocolError {
     ProtocolError::with_data(code, json!({ "update_error": reason }))
 }
 
+/// Checks that a Tauri configuration uses the expected content security policy.
 pub fn validate_csp(config: &str) -> Result<(), &'static str> {
     let config: Value = serde_json::from_str(config).map_err(|_| "invalid Tauri config")?;
     if config.pointer("/app/security/csp").and_then(Value::as_str) == Some(CSP) {
@@ -178,6 +187,7 @@ pub fn validate_csp(config: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Checks that the calling window has the desktop command capability.
 pub fn validate_window(label: &str) -> Result<(), ErrorCode> {
     if label == "main" {
         Ok(())

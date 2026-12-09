@@ -20,8 +20,8 @@ pub fn normalize_release_version(version: &str) -> Result<&str, &'static str> {
     }
 }
 
-/// The running executable may already have resolved the launcher symlink through
-/// current to releases/<version>/bin. Accept both paths for the same install.
+/// Resolve the install root from a launcher path or its target under
+/// `releases/<version>/bin`.
 pub fn standalone_root(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .find_map(|ancestor| {

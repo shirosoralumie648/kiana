@@ -1,3 +1,5 @@
+//! Role preparation and authority checks for agent launch and updates.
+
 use kiana_policy::PermissionMode;
 use kiana_resources::system_prompt::PromptMode;
 

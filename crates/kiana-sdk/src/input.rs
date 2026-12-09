@@ -29,10 +29,12 @@ pub enum InputBlock {
 }
 
 impl InputBlock {
+    /// Creates a plain-text content block.
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text(text.into())
     }
 
+    /// Creates an image block from an existing Base64 payload and MIME type.
     pub fn image_base64(media_type: impl Into<String>, base64_data: impl Into<String>) -> Self {
         Self::Image {
             media_type: media_type.into(),
@@ -57,6 +59,7 @@ impl InputBlock {
         }
     }
 
+    /// Creates a file attachment using the supplied MIME type for classification.
     pub fn attachment_with_media_type(
         path: impl Into<PathBuf>,
         media_type: impl Into<String>,
@@ -170,16 +173,19 @@ pub struct QueryInput {
 }
 
 impl QueryInput {
+    /// Creates a query containing one plain-text content block.
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             blocks: vec![InputBlock::Text(text.into())],
         }
     }
 
+    /// Creates a query from content blocks in the order they will be sent.
     pub fn blocks(blocks: Vec<InputBlock>) -> Self {
         Self { blocks }
     }
 
+    /// Appends a content block after all existing query input.
     pub fn push(mut self, block: impl Into<InputBlock>) -> Self {
         self.blocks.push(block.into());
         self
@@ -271,20 +277,24 @@ pub struct QueryOptions {
 }
 
 impl QueryOptions {
+    /// Creates per-query options with every override unset.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Sets the caller-provided identifier used to correlate query events.
     pub fn query_id(mut self, query_id: impl Into<String>) -> Self {
         self.query_id = Some(query_id.into());
         self
     }
 
+    /// Sets the structured-output schema for this query.
     pub fn json_schema(mut self, schema: Value) -> Self {
         self.json_schema = Some(schema);
         self
     }
 
+    /// Attaches a cancellation token that sends an interrupt when triggered.
     pub fn cancel(mut self, token: CancellationToken) -> Self {
         self.cancel = Some(token);
         self

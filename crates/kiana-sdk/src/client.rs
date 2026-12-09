@@ -1,3 +1,5 @@
+//! Client entry points for one-shot prompts and persistent child-process sessions.
+
 use std::fmt;
 use std::time::Duration;
 
@@ -178,18 +180,22 @@ pub struct ConfiguredKianaClient {
 }
 
 impl ConfiguredKianaClient {
+    /// Returns the defaults shared by this client’s prompt and connection methods.
     pub fn options(&self) -> &KianaOptions {
         &self.options
     }
 
+    /// Starts a session with this client’s default options.
     pub async fn connect(&self) -> Result<KianaSession, SdkError> {
         KianaClient::connect(self.options.clone()).await
     }
 
+    /// Runs one prompt with the shared defaults and closes the child process.
     pub async fn prompt(&self, prompt: impl Into<QueryInput>) -> Result<PromptResult, SdkError> {
         KianaClient::prompt(self.options.clone(), prompt).await
     }
 
+    /// Runs one prompt and decodes its structured result into the requested type.
     pub async fn prompt_structured<T: DeserializeOwned>(
         &self,
         prompt: impl Into<QueryInput>,

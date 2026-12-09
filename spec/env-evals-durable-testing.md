@@ -586,22 +586,9 @@ RemoteWatcher, type RemoteWatchOptions                    ← ./watch.ts
 - `[profile.release] lto = true, codegen-units = 1, strip = true`。
 - `daemon/Cargo.lock` 已签入（`version = 4`，约 12.3 KB、55 个 `[[package]]`），`npm run build:daemon` 用 `--locked`。Rust 工作区不复制这份 lock（`crates/kiana-env` 是 workspace 成员，共用根 `Cargo.lock`）；pin 以 workspace 为准，见上一条。`ignore`/`notify` 的版本差异（0.4.33 两者相同、notify 8.2.0→8.2.1）不得改变 `listFiles` 的枚举顺序与 watch 快照，验收用 `packages/env/test` 的同名用例对拍。
 - toolchain：TS 的 `daemon/rust-toolchain.toml` 是 `channel = "1.96.0"`；进入工作区后**不设** per-crate toolchain，统一用根 `Cargo.toml` 的 `rust-version = "1.97"`、`edition = "2024"`（`oxc 0.155` 的 MSRV，`ARCHITECTURE.md` §4.10）。`kiana-env` 的代码必须同时满足 1.96 语法（若单独抽回 npm 包），因此**不要**使用 1.97 才稳定的新特性。
-- `build.rs`（**已定稿，不要读 `../package.json`**）：
-  ```rust
-  const NPM_VERSION: &str = "1.4.0";                     // packages/env/package.json#version
-  println!("cargo:rerun-if-env-changed=KIANA_ENV_VERSION");
-  let version = std::env::var("KIANA_ENV_VERSION").ok().filter(|v| !v.trim().is_empty())
-      .unwrap_or_else(|| NPM_VERSION.to_string());
-  println!("cargo:rustc-env=KIANA_ENV_VERSION={version}");
-  ```
-  TS 的 daemon `build.rs` 直接读 `../package.json`，因此参照实现上报的**永远**是 npm 包版本（`1.4.0`），
-  不可能是 crate 版本。Rust 工作区不再位于 npm 包内，改为**构建期注入**：
-  发布/CI 脚本应把 `KIANA_ENV_VERSION` 设为 `packages/env/package.json` 的 `version`（`1.4.0`）；
-  未设置时回退 `NPM_VERSION` 字面量（`packages/env/package.json#version`，当前 `1.4.0`），
-  **不回退 `CARGO_PKG_VERSION`**——workspace 的 `0.1.0` 与 npm 包无关，上报它会偏离参照实现。
-  npm 包版本变化时同步 `NPM_VERSION`；`env_version_matches_npm_package` 测试在能找到
-  `packages/env/package.json` 时对比该文件，否则对比 `RECORDED_NPM_VERSION`。
-  文件头注释见 `crates/kiana-env/build.rs`，风险条目见 `ARCHITECTURE.md` §8 第 7 条（`KIANA_ENV_VERSION` 保持构建期注入；`VERSION`/`KIANA_AI_VERSION` 不同，见第 24 条）。
+- `build.rs` 默认使用 `CARGO_PKG_VERSION`（v1.0.0 为 `1.0.0`），接受构建时提供的非空
+  `KIANA_ENV_VERSION`。二进制通过 `--version` 和 `hello.version` 报告此构建版本。
+  `tests/version.rs::env_reports_the_build_version` 检查两个入口和协议版本 `1`。
 
 #### 2.2.2 `src/main.rs`（551 行）
 

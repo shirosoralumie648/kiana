@@ -10,7 +10,7 @@
 
 ## [Unreleased]
 
-- 后续 `v1.1` 路线聚焦开放生态与远端能力，包括 PTC 盘缓存、原生分层增量折叠引擎、双向 ACP、SSH 远端部署与 Docker 守护支持，以及三语言 SDK 的公开分发。详见 [发布路线图与治理规范](docs/release/RELEASE_ROADMAP_AND_GOVERNANCE.md)。
+- `v1.1` 计划提供 SSH 远端守护进程 `kiana-env` 的独立发行包，在 crates.io、npm 和 PyPI 发布三语言 SDK，并推进 PTC 盘缓存、原生分层增量折叠引擎、双向 ACP、Docker 守护支持、分层记忆和原生 WASM 插件。详见 [发布路线图与治理规范](docs/release/RELEASE_ROADMAP_AND_GOVERNANCE.md)。
 
 ## [1.0.0] - 2026-12-07
 
@@ -29,14 +29,15 @@ Kiana v1.0 首个稳定版本涵盖动态模型与推理强度、Agent 集群与
   - Tauri Desktop 壳运行 SolidJS `LiveWorkbench`，由本地 `kiana-host --protocol http` 驱动。工作台集成目录信任与模型检测、Monaco Editor 和共享 `kiana-lsp` 诊断与跳转、全局搜索、`@pierre/diffs` 逐块 Accept/Revert 与撤销、`ghostty-web` 嵌入式终端，以及 Glass-Box Cockpit 四层视图。
   - TUI 默认在终端主屏（`regular`）运行并保留滚动历史，按需切入全屏叠加层。`Alt+B` 打开 Inspector Drawer（Plan / Changes / Acceptance / Context X-Ray），`Alt+W` 切换抽屉焦点，`Alt+K` 打开 Command Palette，`Alt+O` 展开 ExecCell，`Alt+S` 纠偏。首启提供统一向导，`/hotkeys` 显示当前键位。
 - **远端执行、MCP 与项目维护**
-  - `kiana --remote ssh://user@host/path` 通过 SSH 启动 `kiana-env`，在远端工作区运行文件和 shell 工具。
+  - SSH 远端执行提供源码预览。`kiana --remote ssh://user@host/path` 通过 SSH 启动 `kiana-env`，在远端工作区运行文件和 shell 工具。v1.1 计划提供守护进程的独立发行包。
   - MCP Elicitation 支持服务端向用户收集输入，MCP Sampling 支持用户批准后由当前模型执行服务端发起的推理请求。
   - `edit`、`write` 和 `apply_patch` 在本地写入成功后附上可用的 LSP 错误和警告。
-  - 启用持久记忆后，可用 TUI `/dream` 整理已保存的记忆。
+  - 四层记忆架构启用 `User` 和 `Project` 两个持久层，可用 TUI `/dream` 整理已保存的记忆。`DeviceLocal`、`EphemeralMemory`、`MemorySyncEngine` 以及 `wasm_host` 原生 `.wasm` 插件发现是面向 v1.1 的库预览 API。
 - **诊断、配置 CLI 与三语言 SDK（REL）**：
   - CLI 提供 `kiana doctor --bundle <path.zip>` 与 `--bundle-preview` 脱敏诊断归档导出，Desktop 提供等价导出入口。
-  - CLI 提供 `kiana config get|set|unset|explain|validate|schema|backups|rollback` 设置管理子命令，以及 `kiana connect`、`kiana sync` 与 `--ephemeral` 零落盘运行模式。
-  - 发布产物包含 `kiana`、`kiana-rpc`、`kiana-host` 三核心二进制，以及 Rust（`kiana-sdk`）、TypeScript（`@kiana/sdk`，含编译后 ESM `dist/` 与 `.d.ts`）和 Python（`kiana-sdk`）三语言官方 SDK。
+  - CLI 提供 `kiana config get|set|unset|explain|validate|schema|backups|rollback` 与 `--ephemeral` 零落盘运行模式。Cloud Mesh 预览通过 `kiana connect` 和 `kiana sync` 使用。
+  - v1.0.0 平台归档包含 `kiana`、`kiana-rpc`、`kiana-host`。Unix 和 Windows 安装脚本为三个程序提供命令入口。
+  - 仓库内的 Rust（`crates/kiana-sdk`）、TypeScript（`sdks/typescript`）和 Python（`sdks/python`）SDK 已接入真实 CLI 二进制端到端测试。v1.1 计划分别发布到 crates.io、npm 和 PyPI。
   - 三种无头 SDK 均可在 `initialize.host_tools` 注册宿主工具，并通过 `call_host_tool` 回调处理模型发起的工具调用。
 
 ### Changed
@@ -44,8 +45,8 @@ Kiana v1.0 首个稳定版本涵盖动态模型与推理强度、Agent 集群与
 - Rust 实现整合到一个工作区，28 个 crate 统一继承 `1.0.0`。独立的 Desktop 壳、UI 和三语言 SDK 也统一使用 `1.0.0` 的包版本。
 - Desktop 与 TUI 统一采用 Glass-Box Cockpit 语义：可折叠工具执行单元（ExecCell）、内联审批卡、上下文 X-Ray 与四层验收状态条保持同构。
 - 交互式 TUI 在未显式配置 `tuiMode` 时默认采用 `regular` 主屏模式，仅在打开侧栏抽屉或命令面板时无缝切换备用屏并保持草稿与焦点。
-- `kiana`、`kiana-host` 与 Desktop 对齐 `protocol_schema = 3` 与 IDE Daemon HTTP API `v1`；CLI 与 SDK 对齐 `kiana-headless-protocol` `1.x`。
-- 模型请求可通过 `UpstreamGatewayPool` 选择上游网关端点并按策略回退。
+- `kiana`、`kiana-host` 与 Desktop 对齐 `protocol_schema = 3` 与 IDE Daemon HTTP API `v1`。CLI 与 SDK 使用 `kiana-protocol` 中的无头协议 `1.x`。
+- `kiana-ai` 库通过 `UpstreamGatewayPool` 为四个模型适配器提供网关端点选择与策略回退。其余六个适配器收到网关配置时立即报错。
 
 ### Fixed
 

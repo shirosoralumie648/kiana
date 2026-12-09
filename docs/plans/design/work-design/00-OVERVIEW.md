@@ -642,8 +642,8 @@
 
 ### E. 本地规格、代码与计划
 
-- `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md` `[本地]`
-- `/home/ctyun/code/kiana/Kiana_Work_对话记录.md` `[本地]`
+- `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md` `[本地]`
+- `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md` `[本地]`
 - `/home/ctyun/code/kiana/docs/implementation/kiana-v1/WORK-DOMAIN-MODEL.md` `[本地]`
 - `/home/ctyun/code/kiana/docs/implementation/kiana-v1/CONTEXT-INVARIANTS.md` `[本地]`
 - `/home/ctyun/code/kiana/docs/implementation/kiana-v1/SPEC-V1.1-DELTA.md` `[本地]`

@@ -1,3 +1,5 @@
+//! SDK errors for launch, configuration, protocol, and query failures.
+
 use std::io;
 use std::path::PathBuf;
 

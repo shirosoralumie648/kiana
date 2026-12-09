@@ -1,3 +1,5 @@
+//! Fleet request, status, message, and audit types.
+
 use std::path::PathBuf;
 
 use kiana_policy::PermissionMode;
@@ -9,6 +11,7 @@ use crate::subagent::IsolationMode;
 
 use super::registry::RoleHarness;
 
+/// Stable identifier for a Fleet agent.
 pub type AgentId = uuid::Uuid;
 
 /// Host-authorized ceiling. The executor inherits the originating session's hooks.
@@ -20,6 +23,7 @@ pub struct FleetAuthority {
     pub rules: RoleCharterAuthority,
 }
 
+/// Requested changes to a running or prospective agent’s configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPatch {
@@ -30,6 +34,7 @@ pub struct AgentPatch {
     pub additional_constraints: Vec<String>,
 }
 
+/// Inputs and requested authority for a Fleet agent launch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnRequest {
     #[serde(default, with = "uuid_wire::optional")]
@@ -42,6 +47,7 @@ pub struct SpawnRequest {
 }
 
 impl SpawnRequest {
+    /// Creates a root launch request with defaults from the chosen role.
     pub fn new(role: impl Into<String>, task: impl Into<String>) -> Self {
         Self {
             parent_id: None,
@@ -54,6 +60,7 @@ impl SpawnRequest {
     }
 }
 
+/// Effective role configuration after authority and overrides are applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentConfiguration {
     pub role: String,
@@ -72,6 +79,7 @@ pub struct AgentConfiguration {
     pub additional_constraints: Vec<String>,
 }
 
+/// Execution state of a Fleet agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -87,6 +95,7 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
+    /// Returns whether the agent has finished, failed, been cancelled, or handed off.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -95,6 +104,7 @@ impl AgentStatus {
     }
 }
 
+/// Observable status, usage, and configuration revision for an agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
     #[serde(with = "uuid_wire")]
@@ -114,6 +124,7 @@ pub struct AgentSnapshot {
     pub agent_revision: u64,
 }
 
+/// Agent snapshot and nested child agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTree {
     #[serde(flatten)]
@@ -130,6 +141,7 @@ pub struct FleetReceipt {
     pub unknowns_and_risks: Vec<String>,
 }
 
+/// Summary and exit status of the latest reported tool execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecCell {
     pub tool: String,
@@ -137,6 +149,7 @@ pub struct ExecCell {
     pub exit_code: Option<i32>,
 }
 
+/// Selected agent output and receipts exposed through the Fleet read API.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FleetRead {
     pub receipt: Option<FleetReceipt>,
@@ -146,12 +159,14 @@ pub struct FleetRead {
     pub output: Option<Value>,
 }
 
+/// Repository path and line attached to a Fleet message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageAnchor {
     pub path: String,
     pub line: u32,
 }
 
+/// Ordinary message or a request to steer execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageKind {
@@ -159,6 +174,7 @@ pub enum MessageKind {
     Steer,
 }
 
+/// Directed agent message with optional source anchors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetMessage {
     #[serde(with = "uuid_wire")]
@@ -173,6 +189,7 @@ pub struct FleetMessage {
     pub hop: u8,
 }
 
+/// Fleet operation recorded in the audit trail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditKind {
@@ -188,6 +205,7 @@ pub enum AuditKind {
     Handoff,
 }
 
+/// Audited operation at a specific agent revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetAuditEvent {
     #[serde(with = "uuid_wire")]
@@ -197,12 +215,14 @@ pub struct FleetAuditEvent {
     pub message: Option<FleetMessage>,
 }
 
+/// Applied revision or the approval required for a proposed change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchOutcome {
     Applied(u64),
     NeedsApproval(uuid::Uuid),
 }
 
+/// Whether cancellation retains or cleans the agent workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelPolicy {
@@ -210,6 +230,7 @@ pub enum CancelPolicy {
     Cleanup,
 }
 
+/// Predecessor task, output, and workspace evidence for a handoff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandoffSnapshot {
     #[serde(with = "uuid_wire")]
@@ -220,6 +241,7 @@ pub struct HandoffSnapshot {
     pub file_versions: std::collections::BTreeMap<String, String>,
 }
 
+/// Fleet execution, admission, messaging, or persistence failure.
 #[derive(Debug, thiserror::Error)]
 pub enum FleetError {
     #[error("unknown fleet agent {0}")]

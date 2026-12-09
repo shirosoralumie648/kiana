@@ -12,6 +12,7 @@ use super::{
     FrozenInterface, FrozenPlan, PlanRevision, WorkActor, WorkPhase, WorkProject, WorkProjectError,
 };
 
+/// Requested change to a frozen interface, goal, or Work budget.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ChangeProposal {
@@ -27,6 +28,7 @@ pub enum ChangeProposal {
     },
 }
 
+/// Proposed change and evidence submitted for governance review.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRequest {
@@ -37,12 +39,14 @@ pub struct ChangeRequest {
     pub proposal: ChangeProposal,
 }
 
+/// Source of a proposed change to governed Work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeOrigin {
     MasterPm,
     Worker(#[serde(with = "crate::fleet::uuid_wire")] AgentId),
 }
 
+/// Decision state of a governed Work change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeStatus {
     PendingMaster,
@@ -58,6 +62,7 @@ impl ChangeStatus {
     }
 }
 
+/// Persisted request and decision history for a proposed Work change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangeRecord {
     pub request: ChangeRequest,
@@ -73,6 +78,7 @@ pub enum ChangeApproval {
 }
 
 impl WorkProject {
+    /// Records a proposal against the current plan revision.
     pub fn request_change(
         &self,
         actor: WorkActor,
@@ -138,6 +144,7 @@ impl WorkProject {
         Ok(record)
     }
 
+    /// Lists requests still awaiting a decision.
     pub fn pending_changes(&self) -> Vec<ChangeRecord> {
         self.0
             .state
@@ -149,6 +156,7 @@ impl WorkProject {
             .collect()
     }
 
+    /// Approves a pending proposal with the required authority and updates the plan.
     pub fn approve_change(
         &self,
         id: &str,
@@ -185,6 +193,7 @@ impl WorkProject {
         Ok(record)
     }
 
+    /// Records the rejection of a pending proposal.
     pub fn reject_change(
         &self,
         id: &str,

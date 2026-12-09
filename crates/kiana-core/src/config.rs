@@ -1697,7 +1697,7 @@ mod tests {
     #[test]
     fn version_is_the_workspace_package_version() {
         // 产品版本只有一个来源：编译期 workspace 版本。防止 `--version`、版本检查与
-        // 安装遥测再次漂移到手工维护的字面量；AI User-Agent 使用独立的 KIANA_AI_VERSION。
+        // 安装遥测再次漂移到手工维护的字面量。
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!VERSION.is_empty());
     }

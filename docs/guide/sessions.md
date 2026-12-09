@@ -4,7 +4,7 @@
 `/clone`、`/compact`、`/export`、`/import`、`/share` 各自做什么，以及 compaction、自动重试、
 continuity（执行所有权、checkpoint、后台任务）的当前实现和限制。
 
-> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自
+> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `1.0.0`），该值在编译期取自
 > `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证；macOS/Windows 行为未实测。
 
 ## 快速开始

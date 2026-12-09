@@ -2,7 +2,7 @@
 
 本页讲什么：Kiana 会访问哪些外部服务、安装遥测与匿名用量开关分别控制什么、`/share` 的查看器链接如何生成，以及如何用离线模式关闭启动期网络操作。
 
-> 版本说明：`kiana --version` 与安装遥测上报使用 workspace 包版本（当前 `0.1.0`），在编译期取自 `CARGO_PKG_VERSION`。`kiana-ai` 的 detailed User-Agent 仍使用独立的 `KIANA_AI_VERSION = "1.4.0"`，不是产品版本。
+> 版本说明：`kiana --version` 与安装遥测上报使用 workspace 包版本（当前 `1.0.0`），在编译期取自 `CARGO_PKG_VERSION`。`kiana-ai` 的 detailed User-Agent 使用从 crate 包版本取得的 `KIANA_AI_VERSION`，在 1.0.0 中同为 `1.0.0`。
 
 ## 快速开始
 

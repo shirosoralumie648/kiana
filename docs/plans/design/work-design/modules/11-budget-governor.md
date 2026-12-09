@@ -1032,7 +1032,7 @@ PM/Worker
 
 **本地用户文档 / Kiana 代码**
 
-1. [已核实] 用户《Kiana_Work_设计想法总览.md》，`/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`；locator：§1（PM/Worker、动态用人）、§4（单 PM 单 Worker、预算与权限受控、独立验收）、§6（三臂实验、独立验收率/误判完成率/token/耗时）。
+1. [已核实] 用户《Kiana_Work_设计想法总览.md》，`/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`；locator：§1（PM/Worker、动态用人）、§4（单 PM 单 Worker、预算与权限受控、独立验收）、§6（三臂实验、独立验收率/误判完成率/token/耗时）。
 2. [已核实] `docs/implementation/kiana-v1/WORK-DOMAIN-MODEL.md`；locator：§1 身份、§2 存储布局（header 权威）、§7 W1–W6、§11 实现状态。
 3. [已核实] `crates/kiana-agent-core/src/budget.rs`；locator：`BudgetKind` 40-64、`BudgetConfig` 115-135、`record_usage` 390-405、`begin_turn` 408-455、`finalize` 507+、`model_cost_known` 620+。
 4. [已核实] `crates/kiana-agent-core/src/agent_loop.rs`；locator：649-676（`begin_turn`/`force_final`）、786-807（`stream_assistant_response` 与 `record_usage`）。

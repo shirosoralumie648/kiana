@@ -1,3 +1,5 @@
+//! Presets and overrides for workspace, execution, and network capabilities.
+
 use super::{PermissionMode, SandboxMode};
 
 /// 显式声明 Kiana 会话的能力集。
@@ -53,16 +55,19 @@ impl CapabilitiesConfig {
         }
     }
 
+    /// Sets whether the session may write workspace files.
     pub const fn with_write_workspace(mut self, enabled: bool) -> Self {
         self.write_workspace = enabled;
         self
     }
 
+    /// Sets whether the session may execute local commands.
     pub const fn with_execute(mut self, enabled: bool) -> Self {
         self.execute = enabled;
         self
     }
 
+    /// Sets whether the session may use network tools.
     pub const fn with_network(mut self, enabled: bool) -> Self {
         self.network = enabled;
         self

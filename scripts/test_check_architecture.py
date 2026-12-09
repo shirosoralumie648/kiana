@@ -83,6 +83,12 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertIn(path, errors)
         self.assertIn("prod_lines", errors)
 
+    def test_desktop_shell_sources_are_checked_for_serde(self):
+        path = "desktop/src-tauri/src/nested/serializer.rs"
+        self.write(path, "fn encode() { serde_json::to_vec(&0).unwrap(); }\n")
+
+        self.assertIn(path, self.check("serde", violations=True))
+
     def test_new_function_over_limit(self):
         path = "crates/example/src/lib.rs"
         self.write(path, "fn long() {\n" + "    let _ = 0;\n" * 119 + "}\n")

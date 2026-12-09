@@ -1,3 +1,5 @@
+//! Workflow lease contention coverage for a single run identifier.
+
 use super::{tests::TestHost, *};
 
 #[tokio::test(flavor = "current_thread")]

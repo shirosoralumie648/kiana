@@ -26,10 +26,8 @@
 //!
 //! # 调用方
 //!
-//! - `kiana-durable` 的 codemode 执行路径先调用 [`parse_codemode_source`] 拆出脚本与
-//!   `max_output_tokens`/`timeout_ms`，并把 [`CODEMODE_SOURCE_GRAMMAR`] 作为语法约束交给
-//!   provider；
-//! - `kiana-extensions::builtins` 的 codemode 工具把用户传入的 `code` 交给同一个解析器；
+//! - `kiana-extensions::builtins` 的 codemode 工具把用户传入的 `code` 交给
+//!   [`parse_codemode_source`]，从脚本中提取 `max_output_tokens` 和 `timeout_ms`。
 //! - 本 crate 的 `index` 再导出解析器与两个公开常量；`portable` 不导出 source 面
 //!   （见 `portable` 模块文档的差异清单）。
 //!

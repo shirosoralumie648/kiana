@@ -9,8 +9,8 @@
 //!
 //! # JSON 文本保真（`ARCHITECTURE.md` §4.3 第 3、4 条）
 //!
-//! 这些类型是 `kiana-durable` 的 journal（`JournalEntry.global.outcome` 等）与 worker/remote
-//! 协议的线上形状，写出的字节是稳定契约，必须与 JS `JSON.stringify` 的输出一致：
+//! 这些类型用于记录 Codemode 工具调用及其结果。序列化字节遵循协议的
+//! JS `JSON.stringify` 规则。
 //!
 //! - **浮点**：每个 `f64` 字段都 `serialize_with = "serialize_js_number"`，走
 //!   [`kiana_json::js_num::format_js_number`]。serde 的默认实现写 `3.0`/`1e-6`/`-0.0`，

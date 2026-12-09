@@ -1,12 +1,14 @@
 # ADR-W10 Wasm PTC 编译缓存、资源配额与宿主审批
 
+> 当前模块归属。Code Mode 的内建扩展与 admission 接线归 `kiana-extensions::builtins`，VM、缓存和预算运行时在 `kiana-codemode`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 Master PRD §7.1、§8.2、§11.1、§12 `PTC-01` 与 §14.2。[Master PRD](../specs/KIANA_MASTER_PRD_v2.md)
 
 ## 背景与约束
 
-`kiana-codemode` 默认使用 Wasmtime/Cranelift 和仓库嵌入的 QuickJS-WASI。`load_quickjs_wasm` 已在进程内按路径合并并发编译，分别生成 default 与 inline 两种引擎配置的模块，当前尚无 Cranelift 盘缓存。产品入口 `execute_codemode` 当前把 worker 准入、初始化及脚本执行计入同一超时，冷编译仍可能侵占脚本实际执行预算。PTC 的宿主工具使用现有 `ExtensionToolContextApi::execute_tool`，须承接完整的权限、Hooks、沙箱和审批链。[Wasm 加载](../../crates/kiana-codemode/src/wasm.rs) · [产品入口](../../crates/kiana-builtin-extensions/src/codemode/execute.rs) · [扩展宿主上下文](../../crates/kiana-extensions/src/runner/context.rs)
+`kiana-codemode` 默认使用 Wasmtime/Cranelift 和仓库嵌入的 QuickJS-WASI。`load_quickjs_wasm` 已在进程内按路径合并并发编译，分别生成 default 与 inline 两种引擎配置的模块，当前尚无 Cranelift 盘缓存。产品入口 `execute_codemode` 当前把 worker 准入、初始化及脚本执行计入同一超时，冷编译仍可能侵占脚本实际执行预算。PTC 的宿主工具使用现有 `ExtensionToolContextApi::execute_tool`，须承接完整的权限、Hooks、沙箱和审批链。[Wasm 加载](../../crates/kiana-codemode/src/wasm.rs) · [产品入口](../../crates/kiana-extensions/src/builtins/codemode/execute.rs) · [扩展宿主上下文](../../crates/kiana-extensions/src/runner/context.rs)
 
 ## 架构决策
 
@@ -18,7 +20,7 @@
 
    单进程合并 in-flight 编译；跨进程填充按键序列化、在同目录新建临时文件并写完同步后原子发布，避免读取半写条目。缓存由宿主独占写权，拒绝链接及不安全 ACL。对损坏或失配条目只记录原因、隔离并重编译。宿主按总字节和条目数执行有界清理。后台低优先级预热向 UI 反馈 `预热沙箱引擎…`；冷编译进入有界独立准备预算，从排队阶段及脚本 `timeout_ms` 中分开计时。脚本执行时限从 VM 真正可执行时开始，另有 Work 总墙钟上限和取消负责约束整次调用。
 
-3. 产品默认每 VM Wasmtime 线性内存硬上限 256 MiB，QuickJS heap 与栈独立限制，采用更小的用户或企业限额；每会话与进程汇总限制同时存活的 VM 和内存。现有 `CodemodeToolCallLimits` 默认最多 32 并发等待和总计 1024 宿主调用，内置 `NestedToolBudget` 可继续收紧。由宿主配置每次执行固定的 Wasmtime fuel/QuickJS 中断和单调墙钟上限，epoch 驱动取消及及时停止运行。限制内存还须约束桥接 payload、待审批队列、全局函数、最终结果与代码缓存大小。等待审批时当前 VM 不自旋，占用的 worker、执行总时限、审批 TTL 均有界。超限产生明确 `budget_exhausted` 或既有细分错误，清除 pending、释放 worker；已经完成的写副作用按回执对账。 [VM 限制](../../crates/kiana-codemode/src/runtime/vm/host.rs) · [调用预算](../../crates/kiana-codemode/src/runtime/execution/admission.rs) · [产品 Worker 准入](../../crates/kiana-builtin-extensions/src/codemode/execute/admission.rs)
+3. 产品默认每 VM Wasmtime 线性内存硬上限 256 MiB，QuickJS heap 与栈独立限制，采用更小的用户或企业限额；每会话与进程汇总限制同时存活的 VM 和内存。现有 `CodemodeToolCallLimits` 默认最多 32 并发等待和总计 1024 宿主调用，内置 `NestedToolBudget` 可继续收紧。由宿主配置每次执行固定的 Wasmtime fuel/QuickJS 中断和单调墙钟上限，epoch 驱动取消及及时停止运行。限制内存还须约束桥接 payload、待审批队列、全局函数、最终结果与代码缓存大小。等待审批时当前 VM 不自旋，占用的 worker、执行总时限、审批 TTL 均有界。超限产生明确 `budget_exhausted` 或既有细分错误，清除 pending、释放 worker；已经完成的写副作用按回执对账。 [VM 限制](../../crates/kiana-codemode/src/runtime/vm/host.rs) · [调用预算](../../crates/kiana-codemode/src/runtime/execution/admission.rs) · [产品 Worker 准入](../../crates/kiana-extensions/src/builtins/codemode/execute/admission.rs)
 
 4. Wasm import 的同步调用只复制有界参数、登记 `(work_id, run_id, attempt, outer_tool_call_id, nested_call_id)` 并提交异步工作，立即返回已排队状态给 JS Promise；VM 以结果回调继续，等待线程不持有 `Store`、同步锁、审批 broker flow 或许可证之外的宿主临界资源。`Execution::receive` / `handle_call` 对重复 ID、未注册目标、已取消 attempt 和超限请求失败关闭。`build_sandbox_tools` 通过会话 `execute_tool` 在宿主异步执行 `PreToolUse`、结构化权限求值、沙箱检查及批准。若须人审，等待带 `decision_seq` 的一次性结果，批准绑定实际工具和参数摘要，Hook 改写或策略改变后复核。拒绝、超时、断线、取消或终态之后的晚到决定不启动工具。回调只向同一 call ID `deliver` 一次，终态收敛；模型输出与脚本对象无法伪造许可。[宿主桥](../../crates/kiana-codemode/src/runtime/execution/bridge.rs) · [异步投递](../../crates/kiana-codemode/src/runtime/execution/calls.rs) · [宿主权限](../../crates/kiana-session/src/agent_session/tool_policy.rs) · [ADR-W04](ADR-W04.md)
 
@@ -36,8 +38,8 @@
 | --- | --- |
 | `kiana-codemode::wasm::{load_quickjs_wasm, compile_quickjs_wasm, shared_engine}`、`runtime::vm::{session, host, imports}` | 编译、引擎档位与缓存，以及 VM 的 WASI imports、heap、fuel/epoch 和硬内存边界。叶子 VM 保持对会话/权限实现无依赖，认证与哈希沿用 workspace 的 `hmac`、`sha2` pin。 |
 | `kiana-codemode::runtime::execution::{bridge, calls, admission}`、`CodemodeSandbox::execute` | 管理有界消息与取消，按身份递交宿主结果及更新执行生命周期。 |
-| `kiana-builtin-extensions::codemode::execute::{execute_codemode, build_sandbox_tools}`、`kiana-ext-api::types` 的 `ExtensionToolContextApi` | 产品编排、预热可见状态、降级计数、工具代理和限量结果投影。 |
-| `kiana-extensions::runner::context::ExtensionContext`、`kiana-session::agent_session::{tool_policy, hooks}` 与 `kiana-permissions`、`kiana-hooks`、`kiana-sandbox` | 解析已注册目标，按会话策略求值与执行；所有实际调用均产生可关联回执。 |
+| `kiana-extensions::builtins::codemode::execute::{execute_codemode, build_sandbox_tools}`、`kiana-ext-api::types` 的 `ExtensionToolContextApi` | 产品编排、预热可见状态、降级计数、工具代理和限量结果投影。 |
+| `kiana-extensions::runner::context::ExtensionContext`、`kiana-session::agent_session::{tool_policy, hooks}` 与 `kiana-policy`、`kiana-policy::hooks`、`kiana-sandbox` | 解析已注册目标，按会话策略求值与执行；所有实际调用均产生可关联回执。 |
 
 [Wasm VM](../../crates/kiana-codemode/src/runtime/vm/session.rs) · [扩展 API](../../crates/kiana-ext-api/src/types.rs) · [审批契约](../../crates/kiana-session-core/src/work_protocol/commands.rs) · [架构分层](../../ARCHITECTURE.md) · [ADR-W09](ADR-W09.md) · [ADR-W14](ADR-W14.md)
 
@@ -55,7 +57,7 @@
 cargo test -p kiana-codemode --lib wasm::cache_tests
 cargo test -p kiana-codemode --test vm
 cargo test -p kiana-codemode --test execution
-cargo test -p kiana-builtin-extensions --test codemode_worker_admission
+cargo test -p kiana-extensions --test codemode_worker_admission
 ```
 
 发布 `PTC-01` 通过真实 CLI/Provider 记录比较同一任务的 20 次以上读/搜聚合与原子工具调用，PRD 门槛为输入 token 至少减少 50%，典型批处理规格目标为 70%。另验证冷启动独立计时、跨进程命中小于 50 ms、双档指纹、文件篡改和并发原子填充、OS 边界拒绝、真实 `PreToolUse` 与交互审批等待/取消、旧审批拒绝、连续两次有效脚本错误后降级，以及内存、CPU 和回调次数上限。检查最终 Provider 载荷仅含允许的有界输出，记录命令、真实环境、退出码和脱敏审计。文档验收不计为产品通过，这组产品门禁为 `UNVERIFIED`。

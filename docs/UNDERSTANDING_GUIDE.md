@@ -50,7 +50,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
   → `fs.rs`/`list.rs` → `exec.rs`/`pty.rs` → `watch.rs` → `sys/`。
 - **读完应能回答**：一帧的字节布局？为什么 stdout 只有单写线程？control 与 bulk 的优先级？
 - **接口**：二进制处理远端帧。库入口 `lib.rs` 暴露共享的 `BashSession`。
-  协议文档由 `crates/kiana-env/tests/docs.rs` 校验。
+  [帧协议文档](../crates/kiana-env/docs/protocol.md)由 `crates/kiana-env/tests/docs.rs` 校验。
 
 ---
 
@@ -66,7 +66,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
   → 需要时再看具体 provider/API 文件。
 - **读完应能回答**：`AssistantMessageEvent` 有哪些阶段？为什么适配器不能返回 `Err`？
   `lazy_stream` 的同步首 poll 为什么是语义的一部分？
-- **坑**：所有出网/落盘 JSON 走 `kiana_json`；错误文本是契约；`stream_simple` 才返回
+- **坑**：所有出网/落盘 JSON 走 `kiana_json`；错误类别和协议字段以当前适配层契约为准；`stream_simple` 才返回
   `Result`，`*_api()` 包装成 lazy 错误流。
 
 ### `kiana-mcp`
@@ -75,7 +75,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
 - **顺序**：`lib.rs` → `jsonrpc.rs` → `protocol_types.rs` → `transports.rs`
   → `transports/in_memory.rs` → `oauth/flow.rs`。
 - **读完应能回答**：请求/通知/响应的判别顺序？连接关闭与超时如何映射成 `McpError`？
-- **坑**：这是逐字行为移植，不是通用 SDK；不要“修正”看似奇怪的空白/正则/键序行为。
+- **坑**：修改空白、正则或键序时，核对 JSON-RPC 协议和本 crate 的回归测试。
 
 ### `kiana-codemode`
 
@@ -162,7 +162,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
 
 ### `kiana-session-core::export`
 
-- **职责**：把会话快照导出成与 TS 原版逐字节一致的单文件自包含 HTML（模板/CSS/JS 内嵌）。
+- **职责**：把会话快照导出成单文件自包含 HTML，内嵌模板、CSS 和 JavaScript。
 - **顺序**：`export/mod.rs` → `index/mod.rs`（`SessionData` 组装与手写 JS 语义 JSON）→
   `ansi_to_html.rs` → `assets.rs`（`include_str!` 的内嵌资产）。TUI 渲染由 `kiana-session::export_adapter` 提供。
 - **读完应能回答**：为什么 `SessionData` 有 serde 却仍手写 JSON？工具渲染结果如何进入
@@ -250,7 +250,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
 ### `kiana-coding-agent`
 
 - **职责**：CLI、启动编排、迁移、SDK 导出、包管理命令。
-- **顺序**：`main.rs` → `app.rs` 的 `run_main` → `cli/args.rs` → `cli/setup.rs`
+- **顺序**：`main.rs` → `app/mod.rs` → `app/bootstrap.rs` 的 `run_main` → `cli/args.rs` 与 `cli/setup.rs`
   → `cli/project_trust.rs` → `migrations.rs` → `sdk_exports.rs`。
 - **读完应能回答**：43 步启动顺序？退出码如何统一？信任在何时决定？
 
@@ -296,7 +296,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
 
 ## 8. 怎么读一个很大的文件
 
-1. 先读文件头 `//!`：它应该告诉你文件职责、TS 来源、关键差异；
+1. 先读文件头 `//!`：它通常记录文件职责和适用的运行时契约；
 2. 用 `grep -n '^pub \|^impl \|^fn \|^struct \|^enum '` 列出骨架；
 3. 从公开入口函数开始，顺着调用往下读；跳过纯数据/表格；
 4. 每读一个阶段，回到文件头确认你理解的是“为什么”而不只是“做了什么”；
@@ -319,7 +319,7 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.
 | `kiana-resources` | `reload` 的 27 步顺序固定，且不是事务 | 优先级/诊断顺序改变；失败留下部分状态 |
 | `kiana-tui` | 宿主必须循环驱动 `poll_input`/`poll_timers`/`poll_resize` | 动画/输入/渲染不前进 |
 | `kiana-tools` | `create_coding_*` 与 `create_all_*` 的工具集合刻意不同 | 默认工具集与 TS 不一致 |
-| `kiana-env` | 帧协议与 `docs/protocol.md` 被测试逐字锁定 | 改文档字面量会让测试失败 |
+| `kiana-env` | 帧协议与 [crate 内的协议文档](../crates/kiana-env/docs/protocol.md)由测试校验 | 改文档字面量会让测试失败 |
 
 ---
 

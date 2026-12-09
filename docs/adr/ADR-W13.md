@@ -1,5 +1,7 @@
 # ADR-W13 独立云主 PM、组合计费与多设备 Mesh
 
+> 当前模块归属。Mesh 客户端在 `kiana-server::mesh_client`，公共线类型归 `kiana-protocol`。D4 egress 评测实现在 `kiana-evals`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 PRD §9.3–9.5、§11.3、§13.1、§14.2 及独立云仓架构规格。Work 所有权、进程监管、记忆同步和审计分别遵循 [ADR-W01](ADR-W01.md)、[ADR-W07](ADR-W07.md)、[ADR-W12](ADR-W12.md) 与 [ADR-W14](ADR-W14.md)。[Master PRD v2.2](../specs/KIANA_MASTER_PRD_v2.md) · [独立云架构](../../../kiana-cloud/docs/ARCHITECTURE_AND_PRD.md)
@@ -11,7 +13,7 @@ PRD 的 `cloud/kiana-worker` 指历史部署路径，当前独立服务位于相
 ## 架构决策
 
 1. **每账号一个可写云主 PM。** Cloudflare 形态以账号级 Durable Object 持有主 PM 与协议状态，单容器形态用 Node 服务及持久卷 SQLite 提供等价的事务、重放与重启语义。两形态共用业务契约和主 PM 逻辑，单一账号只在一种部署中持有有效写入纪元。Work/会话等对象可形成独立分区，统一由账号 Owner 提交并分配单调 `seq`。Protocol v3 客户端以水位续流，快照与后续事件在同一提交水位衔接。离线本机模式用独立暂存分支，重连时经确认并带当前修订提交，避免本地形成第二个云 Owner。
-2. **云 PM 编译目标为 `wasm32-unknown-unknown`。** 优先从现有领域与编译纯逻辑中形成受 `cfg` 和 feature 约束的构建面。保持 37 crate DAG 和 `kiana-durable` 的现有平台边界。纯模块接受结构化 Work 状态、上下文输入和设备能力投影，返回转移与派单建议。时钟、随机、外部调用、持久化和签发由对应 Worker/Node 宿主注入。两形态都以宿主的标准 WebAssembly 实例化运行，以相同 fixture 验证本地 Rust、两种云宿主的决定和编码一致。新逻辑启用前，既有 TypeScript 会话 Worker 作为迁移基线。
+2. **云 PM 编译目标为 `wasm32-unknown-unknown`。** 优先从现有领域与编译纯逻辑中形成受 `cfg` 和 feature 约束的构建面。保持 37 crate DAG 和 `kiana-core::storage` 的现有平台边界。纯模块接受结构化 Work 状态、上下文输入和设备能力投影，返回转移与派单建议。时钟、随机、外部调用、持久化和签发由对应 Worker/Node 宿主注入。两形态都以宿主的标准 WebAssembly 实例化运行，以相同 fixture 验证本地 Rust、两种云宿主的决定和编码一致。新逻辑启用前，既有 TypeScript 会话 Worker 作为迁移基线。
 3. **原版 `new-api` 独立按账号计费。** 云账号经认证后绑定其专属 `new-api` User Token，以加密存储保存，查询与转发均从当前账号的绑定解析。全局转发密钥限既有受控兼容路径，已纳入独立计费的账号缺绑定时显式中止且不消耗共享余额。原版 `new-api` 处理聚合、支付、扣费、渠道限流和余额，云端按 Work 的预估区间、80% 提示、100% 体面暂停收紧预算，同时支持经明确选择的 BYOK 和本机模型。网关鉴权材料只在服务端解析，不进入模型、设备同步或审计正文。
 4. **443 出站 WSS 负责控制和中继。** 设备使用 RFC 8628 配对流程建立带账号、设备、权限和有效期的绑定，再凭短期设备授权从内网向配置的服务发起 WSS。对话、审批、Work 状态与移动端走云端权威控制面，`decision_seq` 用于审批 CAS。设备派单、回执及中继数据使用已登记端点密钥的 X25519 + ChaCha20-Poly1305 信封，校验目标、有效期、关联工作标识、`aad_seq` 和动作摘要。云 PM 处理用户授权提交的对话和结构化状态，Mesh 中继仅传输端到端密文。设备沿用 `device_hello.heartbeatIntervalMs` 通告的 20 秒心跳，断线以退避和抖动重连，更新授权并从上次确认水位续传。幂等记录以 `(owner, device, task_id, attempt)` 为唯一键，在同一事务中保存并比较不可变的 `action_digest`。键与摘要相同的重试返回既有结果或运行态，同键不同摘要和旧写入纪元均拒绝。即使设备睡眠或服务重启，重复送达也不能重复触发副作用。
 5. **EasyTier 是可选的本地托管侧车。** 绑定设备经本机授权才启动 `--no-tun` 用户态模式，支持 `smoltcp` 并只向受管客户端暴露最小端口转发或受限代理接口。侧车无需 root，保持系统路由表和 VPN 配置，局部使用仓库批准的对端发现和连接能力。大型 Diff、PTY 流、`WIP Patch Bundle` 和协作产物可走已认证的 P2P 数据通道。侧车缺失、关闭、超时、严格对称 NAT 或策略拒绝时，可在同一 ACL 与加密规则下使用 443 WSS 中继。启用直连需符合部署的出站策略，要求仅 443 出站的企业部署关闭直连并使用受管中继。P2P 或中继均不改变快照身份、数据接收方、权限及预算。
@@ -25,15 +27,15 @@ PRD 的 `cloud/kiana-worker` 指历史部署路径，当前独立服务位于相
 | 每台设备独立运行云主 PM，再合并状态 | 可离线写入，但无法对已执行的审批或派单消除冲突。采用账号唯一 Owner，离线以显式分支合并。 |
 | 自建计费或长期共享 `new-api` Token | 前者承担重复支付和账务运维，后者会混淆账单与权限。使用原版网关和独立凭据，兼容路径不得隐式替代绑定。 |
 | 只用云中继或强制 TUN | 前者增加大文件中继延迟和支出，后者要求系统网络变更。保留 443 WSS，并在允许的设备上托管可停用的无 TUN 侧车。 |
-| 把宿主会话或 `kiana-durable` 整体移植到 Worker | 会引入 OS/文件依赖和第二份运行语义。仅将无宿主依赖的决策逻辑编译成 Wasm，明确 IO 接口。 |
+| 把宿主会话或 `kiana-core::storage` 整体移植到 Worker | 会引入 OS/文件依赖和第二份运行语义。仅将无宿主依赖的决策逻辑编译成 Wasm，明确 IO 接口。 |
 
 ## 代码落位与不变量
 
 | 位置 | 现有基线与实施责任 |
 | --- | --- |
 | `kiana-cloud/worker` | 延续 `durable_session.ts::KianaSessionBrain`、`mesh_hub.ts::DeviceMeshHub`、`mesh_protocol.ts::{parseEnvelope,parseTask}` 和 `device_auth_hub.ts::DeviceAuthHub` 的会话、Mesh 和鉴权边界。DO 与目标 Node/SQLite 的适配必须执行相同作用域、序列、配额、水位和去重契约。云端 `scopedGatewayFromEnv` 与 `UpstreamQuotaGateway` 是专属 Token 接线处。 [会话](../../../kiana-cloud/worker/src/durable_session.ts) · [Mesh](../../../kiana-cloud/worker/src/mesh_hub.ts) · [鉴权](../../../kiana-cloud/worker/src/device_auth_hub.ts) · [网关](../../../kiana-cloud/worker/src/upstream_gateway.ts) |
-| `kiana-sdk`、`kiana-rpc-print`、`kiana-host` | 现有 `kiana-sdk::mesh::{E2eeEnvelope,E2eeReplayWindow,LocalPolicyCeiling}` 和 `kiana-sdk::gateway::UpstreamGatewayRouter` 提供 Rust 线契约。`mesh_client::run_mesh_live_session`、`mesh_client/policy.rs` 和 `kiana-host` 负责终端接入与会话调度。持久水位和可选 `MeshTransport` 数据路径在宿主适配层接入。 [SDK Mesh](../../crates/kiana-sdk/src/mesh.rs) · [Rust 接入](../../crates/kiana-rpc-print/src/mesh_client/live_loop.rs) · [本机策略](../../crates/kiana-rpc-print/src/mesh_client/policy.rs) · [Host](../../crates/kiana-host/src/runtime.rs) |
-| `kiana-session`、`kiana-config`、`kiana-permissions`、`kiana-sandbox` 与 `kiana-env` | 以 `work_pm_v2`、`work_context`、`work_d4::egress::EgressGate` 为纯逻辑候选及边界参考。收到 `task_dispatch` 后先认证解密并绑定请求摘要，再以目标设备 Workspace Trust、父委派额度、`kiana-permissions`、`kiana-sandbox` 和出站政策重求值，之后才交给监督入口。`kiana-env` 保持零 workspace 依赖，环境契约经 `kiana-env-client` 通信。 [PM 逻辑](../../crates/kiana-session/src/work_pm_v2/mod.rs) · [出站门禁](../../crates/kiana-session/src/work_d4/egress.rs) · [依赖纪律](../../ARCHITECTURE.md) |
+| `kiana-sdk`、`kiana-server`、`kiana-host` | 现有 `kiana-sdk::mesh::{E2eeEnvelope,E2eeReplayWindow,LocalPolicyCeiling}` 和 `kiana-sdk::gateway::UpstreamGatewayRouter` 提供 Rust 线契约。`mesh_client::run_mesh_live_session`、`mesh_client/policy.rs` 和 `kiana-host` 负责终端接入与会话调度。持久水位和可选 `MeshTransport` 数据路径在宿主适配层接入。 [SDK Mesh](../../crates/kiana-sdk/src/mesh.rs) · [Rust 接入](../../crates/kiana-server/src/mesh_client/live_loop.rs) · [本机策略](../../crates/kiana-server/src/mesh_client/policy.rs) · [Host](../../crates/kiana-host/src/runtime.rs) |
+| `kiana-session`、`kiana-config`、`kiana-policy`、`kiana-sandbox` 与 `kiana-env` | 以 `work_pm_v2`、`work_context`、`work_d4::egress::EgressGate` 为纯逻辑候选及边界参考。收到 `task_dispatch` 后先认证解密并绑定请求摘要，再以目标设备 Workspace Trust、父委派额度、`kiana-policy`、`kiana-sandbox` 和出站政策重求值，之后才交给监督入口。`kiana-env` 保持零 workspace 依赖，环境契约经 `kiana-tools::remote` 通信。 [PM 逻辑](../../crates/kiana-session/src/work_pm_v2/mod.rs) · [出站门禁](../../crates/kiana-evals/src/work_d4/egress.rs) · [依赖纪律](../../ARCHITECTURE.md) |
 
 设备认证、端到端加密和云端审批只证明消息的来源与意图。能否执行始终取决于目标设备当前策略。云端、设备和侧车的网络及密钥配置各有自己的最小权限，始终服从企业零数据出网策略。
 
@@ -47,7 +49,7 @@ PRD 的 `cloud/kiana-worker` 指历史部署路径，当前独立服务位于相
 
 ```bash
 cargo test --locked -p kiana-sdk --test cloud_mesh_contracts
-cargo test --locked -p kiana-rpc-print --test mesh_client --test mesh_live_e2e
+cargo test --locked -p kiana-server --test mesh_client --test mesh_live_e2e
 (cd ../kiana-cloud && npm run test:worker)
 ```
 

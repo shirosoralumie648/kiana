@@ -10,6 +10,7 @@ use super::project::{blocked, invalid};
 use super::roles::WorkerRole;
 use super::{ChangeRequest, PlanRevision, WorkActor, WorkProject, WorkProjectError};
 
+/// A chartered worker task with a budget and optional isolation choice.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkPackage {
     pub charter: RoleCharter,
@@ -25,6 +26,7 @@ pub struct ActiveFleetAgents {
 }
 
 impl ActiveFleetAgents {
+    /// Tracks Fleet workers for cancellation if the governing operation is dropped.
     pub fn new(fleet: Fleet, ids: Vec<AgentId>) -> Self {
         Self { fleet, ids }
     }
@@ -45,10 +47,12 @@ impl Drop for ActiveFleetAgents {
 }
 
 impl WorkProject {
+    /// Checks whether the handle tracks the specified Fleet worker.
     pub fn owns_agent(&self, id: AgentId) -> bool {
         self.0.state.borrow().budget.owns(id)
     }
 
+    /// Reserves budget and starts a worker within the frozen plan and charter.
     pub async fn dispatch(
         &self,
         actor: WorkActor,

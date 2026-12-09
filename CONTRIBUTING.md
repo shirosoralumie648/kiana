@@ -5,7 +5,7 @@
 ## 开发环境
 
 - Rust 1.97+。使用仓库 `rust-toolchain.toml` 选定的 stable 工具链，安装 `rustfmt`、`clippy` 和 `cargo-nextest`。
-- Node.js 22+。Desktop 前端构建至少需要 22.12，构建指南使用 Node 26 运行 TypeScript 测试。Tauri 原生构建的系统依赖也列在该指南中。 [Desktop 构建指南](docs/implementation/kiana-desktop/BUILD.md)
+- Node.js 22。Desktop 前端构建至少需要 22.12。Tauri 原生构建的系统依赖也列在该指南中。 [Desktop 构建指南](docs/implementation/kiana-desktop/BUILD.md)
 - Python 3.10+。用于仓库门禁脚本和 Python SDK。
 
 ## 分支与提交
@@ -17,7 +17,7 @@
 
 ## 工程约束
 
-- 保持根工作区 37 个 crate 的依赖图无环。新增依赖边前核对分层及接口归属，新增依赖同步架构文档。
+- 保持根工作区 28 个 crate 的依赖图无环。新增依赖边前核对分层及接口归属，新增依赖同步架构文档。
 - 写入磁盘、发送给模型或进入协议流的 JSON 使用 `kiana-json` 的规范序列化，保持键序、数字和转义的字节稳定性。涉及既有数据的格式变动须有版本化迁移。
 - 主程序的事件循环使用 `tokio::task::LocalSet`。保留 rquickjs 和会话状态的 `!Send` 边界，使用 `spawn_local` 调度本地任务，沿调用链显式传递 `CancellationToken`。
 - `desktop/` 保持独立 Cargo 工作区，Tauri 依赖留在该工作区内。根工作区的清单、锁文件和依赖图须与 Tauri 隔离。

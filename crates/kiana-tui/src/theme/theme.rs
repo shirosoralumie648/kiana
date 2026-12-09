@@ -76,7 +76,7 @@
 //! 同时持有多个终端颜色快照的进程（例如测试）每切换一次快照都会让缓存重算（每个
 //! [`Theme`] 只保留最近一次快照对应的解析结果）。
 //!
-//! 热重载在后台线程 `kiana-theme-watcher` 上运行：watcher 回调 → mpsc → 100 ms 去抖 →
+//! 热重载由主题监视线程处理。watcher 回调发送到 mpsc 队列，经 100 ms 去抖后
 //! 重新读文件并调用主题变化回调。因此 [`on_theme_change`] 注册的闭包可能在非主线程执行
 //! （签名要求 `Send + Sync`）；[`stop_theme_watcher`] 只递增代号并丢弃 watcher，**不 join**
 //! 去抖线程（见 `ThemeWatcher::drop` 的说明），线程在下一次 `recv` 返回时退出。

@@ -1,3 +1,5 @@
+//! Tests for SDK launch arguments, configuration validation, and safe defaults.
+
 use super::*;
 use crate::permission::PermissionPromptOutcomeExt;
 use crate::{CiExitCode, SdkError, ToolCallOutput};

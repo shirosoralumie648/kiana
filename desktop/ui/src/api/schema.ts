@@ -1517,253 +1517,211 @@ export const OPERATION_MAP = [
   {
     "operation_id": "切换焦点 `/work use`",
     "wire_command": "focus.use",
-    "tauri_invoke": "focus_use",
     "v1_status": "in"
   },
   {
     "operation_id": "清除焦点 `/work clear`",
     "wire_command": "focus.release",
-    "tauri_invoke": null,
     "v1_status": "in"
   },
   {
     "operation_id": "收件箱读",
     "wire_command": "inbox.read",
-    "tauri_invoke": "inbox_read",
     "v1_status": "in"
   },
   {
     "operation_id": "收件箱 ack",
     "wire_command": "inbox.ack",
-    "tauri_invoke": "inbox_ack",
     "v1_status": "in"
   },
   {
     "operation_id": "认领注意力",
     "wire_command": "attention.claim",
-    "tauri_invoke": "attention_claim",
     "v1_status": "in"
   },
   {
     "operation_id": "回答注意力",
     "wire_command": "attention.response",
-    "tauri_invoke": "attention_response",
     "v1_status": "in"
   },
   {
     "operation_id": "稍后",
     "wire_command": "attention.timeout",
-    "tauri_invoke": null,
     "v1_status": "out"
   },
   {
     "operation_id": "静默",
     "wire_command": "attention.timeout",
-    "tauri_invoke": null,
     "v1_status": "out"
   },
   {
     "operation_id": "子计划下钻",
     "wire_command": "detail.read",
-    "tauri_invoke": "detail_read",
     "v1_status": "in"
   },
   {
     "operation_id": "查看修订 diff",
     "wire_command": "detail.read",
-    "tauri_invoke": "detail_read",
     "v1_status": "in"
   },
   {
     "operation_id": "证据读取",
     "wire_command": "detail.read",
-    "tauri_invoke": "detail_read",
     "v1_status": "in"
   },
   {
     "operation_id": "approve",
     "wire_command": "approval.decide",
-    "tauri_invoke": "approval_decide",
     "v1_status": "in"
   },
   {
     "operation_id": "deny",
     "wire_command": "approval.decide",
-    "tauri_invoke": "approval_decide",
     "v1_status": "in"
   },
   {
     "operation_id": "remember",
     "wire_command": "approval.decide",
-    "tauri_invoke": "approval_decide",
     "v1_status": "in"
   },
   {
     "operation_id": "revoke grant",
     "wire_command": "approval.revoke_grant",
-    "tauri_invoke": null,
     "v1_status": "out"
   },
   {
     "operation_id": "portfolio 查看",
     "wire_command": "portfolio.list",
-    "tauri_invoke": null,
     "v1_status": "out"
   },
   {
     "operation_id": "通知 ack Seen",
     "wire_command": "notify.ack",
-    "tauri_invoke": "notify_ack",
     "v1_status": "in"
   },
   {
     "operation_id": "通知 ack Dismissed",
     "wire_command": "notify.ack",
-    "tauri_invoke": "notify_ack",
     "v1_status": "in"
   },
   {
     "operation_id": "通知 ack Acted",
     "wire_command": "notify.ack",
-    "tauri_invoke": "notify_ack",
     "v1_status": "in"
   },
   {
     "operation_id": "批准计划",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "拒绝计划",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "改目标",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "force-accept",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "pause",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "resume",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "提交验收",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "证明",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "补充证据",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "重规划",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "关闭",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "人工对账",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "用户接受未验证",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "TopUpTemporary",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "TopUpPermanent",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "AcceptPartial",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "Wait",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "context_expand",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "out"
   },
   {
     "operation_id": "重新编译上下文",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "out"
   },
   {
     "operation_id": "事实纠正",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "out"
   },
   {
     "operation_id": "事实标记",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "out"
   },
   {
     "operation_id": "提案批准（记忆）",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   },
   {
     "operation_id": "suppress 候选（记忆）",
     "wire_command": "work.command",
-    "tauri_invoke": "work_command",
     "v1_status": "in"
   }
 ] as const;
@@ -1771,8 +1729,6 @@ export const OPERATION_MAP = [
 export const IN_WIRE_COMMANDS = ["focus.use","focus.release","inbox.read","inbox.ack","attention.claim","attention.response","detail.read","approval.decide","notify.ack","work.command"] as const;
 
 export const OUT_WIRE_COMMANDS = ["attention.timeout","approval.revoke_grant","portfolio.list","work.command"] as const;
-
-export const IN_TAURI_INVOKES = ["focus_use","inbox_read","inbox_ack","attention_claim","attention_response","detail_read","approval_decide","notify_ack","work_command"] as const;
 
 export const V1_WORK_COMMANDS = ["plan.approve","plan.reject","plan.change_goal","plan.force_accept","run.pause","run.resume","acceptance.submit","acceptance.prove","acceptance.replan","acceptance.close_or_reconcile","acceptance.accept_unverified","budget.topup_temporary","budget.topup_permanent","budget.accept_partial","budget.wait","memory.candidate.promote","memory.candidate.discard"] as const satisfies readonly WorkCommand[];
 

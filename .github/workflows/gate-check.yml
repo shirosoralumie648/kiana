@@ -30,6 +30,8 @@ jobs:
         run: python3 scripts/check_work_structured_errors.py
       - name: Check the Work governance matrix
         run: python3 scripts/check_work_entry_matrix.py --plan wp15 --governance
+      - name: Check that shell commands stay outside approval handling
+        run: python3 scripts/check_no_approve_in_shell.py
       # Release/tag certification requires check_gate_records.py --require-certified G0.
       - name: Validate gate records against HEAD
         run: python3 scripts/check_gate_records.py
@@ -84,6 +86,10 @@ jobs:
           set -o pipefail
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/rustdoc.log
+      - name: Test workspace Rust documentation examples
+        run: |
+          set -o pipefail
+          cargo test --doc --workspace 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/doctest.log
       - name: Build kiana-env daemon
         run: |
           set -o pipefail
@@ -131,6 +137,7 @@ jobs:
             cargo clippy --workspace --lib --bins --no-deps -- -D warnings &&
             cargo check --workspace --all-targets &&
             RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps &&
+            cargo test --doc --workspace &&
             cargo build -p kiana-env &&
             export KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env" &&
             unset NO_COLOR &&
@@ -154,6 +161,7 @@ jobs:
             --evidence evidence/CI/clippy.log \
             --evidence evidence/CI/check.log \
             --evidence evidence/CI/rustdoc.log \
+            --evidence evidence/CI/doctest.log \
             --evidence evidence/CI/env-build.log \
             --evidence evidence/CI/nextest-lib.log \
             --evidence evidence/CI/nextest.log \
@@ -210,6 +218,11 @@ jobs:
       - name: Build and test the desktop UI
         working-directory: desktop/ui
         run: npm ci && npm run build && npm test
+      - name: Check generated Desktop types and build branding
+        working-directory: desktop/ui
+        run: |
+          node ../scripts/gen-types.mjs --check
+          npm run check:branding
       - name: Lint the Tauri shell
         run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Build kiana-host for desktop shell tests
@@ -270,10 +283,10 @@ jobs:
         id: rust-audit-tools
         with:
           tool: cargo-deny,cargo-audit
-      - name: Check Rust advisories, licenses, and bans
+      - name: Check Rust advisories, licenses, bans, and dependency sources
         run: |
-          cargo deny check advisories licenses bans
-          cargo deny --manifest-path desktop/Cargo.toml check advisories licenses bans
+          cargo deny check advisories licenses bans sources
+          cargo deny --manifest-path desktop/Cargo.toml check advisories licenses bans sources
       - name: Audit the Rust lockfiles
         if: ${{ !cancelled() && steps.rust-audit-tools.outcome == 'success' }}
         run: |
@@ -288,3 +301,6 @@ jobs:
           else
             echo '::notice::Skipping desktop npm audit because the checkout has no npm lockfile.'
           fi
+      - name: Audit the TypeScript SDK production dependencies
+        if: ${{ !cancelled() && steps.audit-node.outcome == 'success' }}
+        run: npm --prefix sdks/typescript audit --omit=dev

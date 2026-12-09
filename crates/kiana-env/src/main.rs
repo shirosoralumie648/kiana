@@ -101,11 +101,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// The npm package version this daemon ships with (build.rs).
-///
-/// `build.rs` 把 `KIANA_ENV_VERSION`（发布脚本从 `packages/env/package.json` 注入）编进来；
-/// 未注入时回退到移植时记录的 npm 版本字面量，**不**回退 `CARGO_PKG_VERSION`。因此
-/// `kiana-env --version` 与 `hello.version` 报告的是 npm 包版本，而不是 workspace 的 crate 版本。
+/// Daemon build version reported by `kiana-env --version` and `hello.version`.
 const VERSION: &str = env!("KIANA_ENV_VERSION");
 
 /// 一个已打开文件的句柄。

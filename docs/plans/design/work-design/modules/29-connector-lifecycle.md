@@ -1358,8 +1358,8 @@ crates/kiana-connectors/
 
 ### 本地用户材料与 Kiana 代码/设计
 
-1. `/home/ctyun/code/kiana/Kiana_Work_设计想法总览.md`，行 7、15–18、39、42、49–50、58、63。**已核实（本次通读）**。
-2. `/home/ctyun/code/kiana/Kiana_Work_对话记录.md:382,483`（凭据拦截黑名单只拦 `auth.json`；`mcp-auth.json` 未拦；bypass 关闭拦截）。**已核实（本次抽查）**。
+1. `/home/ctyun/code/kiana/docs/archive/Kiana_Work_设计想法总览.md`，行 7、15–18、39、42、49–50、58、63。**已核实（本次通读）**。
+2. `/home/ctyun/code/kiana/docs/archive/Kiana_Work_对话记录.md:382,483`（凭据拦截黑名单只拦 `auth.json`；`mcp-auth.json` 未拦；bypass 关闭拦截）。**已核实（本次抽查）**。
 3. `/home/ctyun/code/kiana/docs/implementation/kiana-v1/WORK-DOMAIN-MODEL.md`，Work 身份/所有权/状态（`work_uid`、`work_id`、`run_id`、`conversation_id`、W1–W6、状态机）。**已核实（本次通读）**。
 4. `crates/kiana-session/src/work_context.rs:26,110,232,283,294,370`（`ACTIVE_WORK_CUSTOM_TYPE`、`WorkContextCheckpoint`、`ScopedProjection`、`ScopeStatus`、`ContextScopeError`、`scope_projection`）。**已核实（本次抽查）**。
 5. `crates/kiana-session/src/subagent/work_store.rs:765,980`（`WorkRecord`、`WorkHeader` 字段；未见 `facts`/`connector_grants`）。**已核实（本次抽查）**。

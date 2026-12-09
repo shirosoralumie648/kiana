@@ -1,5 +1,7 @@
 # ADR-W06 Worker 委派授权与 Worktree 构建缓存
 
+> 当前模块归属。委派的会话入口在 `kiana-session`，权限、Hooks 与子代理作用域使用 `kiana-policy`，WP21 分发在 `kiana-server`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。会话内 `task` 家族、Worker 权限交集、Worktree 所有权与分支清理已有实现。显式 `/delegate` 移交、统一 `/work` 写控制、跨信任边界缓存策略和全部入口的发布门禁按本 ADR 接入。
@@ -26,7 +28,7 @@
 | 责任层 | 当前源码锚点与实施不变量 |
 | --- | --- |
 | 模型入口与权限 | `kiana-session::subagent::task_tool::{TaskDelegator, TaskControl, is_delegation_tool_name}`、`run_delegation_with_options` 和 `AgentSession::subagent_parent_context` 处理工具与父能力。`SubagentPermissionContext`、`stricter_mode`、`NestedToolScope`、`SubagentRuntime::prepare` 复用父权限、Hooks 与隔离。实施时同样校验后台及恢复。 [工具](../../crates/kiana-session/src/subagent/task_tool.rs) · [调度](../../crates/kiana-session/src/subagent/task_tool/delegation.rs) · [能力](../../crates/kiana-session/src/subagent/permissions.rs) · [嵌套执行](../../crates/kiana-session/src/subagent/nested_scope.rs) · [运行时](../../crates/kiana-session/src/subagent/runtime.rs) |
-| 显式入口 | `kiana-coding-agent::work_cli` 与 `kiana-session::work_ops` 有既有管理/投影入口，TUI 经 `kiana-interactive`，远端桥经 `kiana-rpc-print` 的 v3 分发器和 `kiana-host`，SSH 执行由 `kiana-env-client` 适配。路由声明统一到 `kiana-session-core::work_protocol::WorkCommandRequest` 与唯一 Owner，目标设备继续用本地规则。 [CLI](../../crates/kiana-coding-agent/src/work_cli.rs) · [投影](../../crates/kiana-session/src/work_ops.rs) · [协议](../../crates/kiana-session-core/src/work_protocol/commands.rs) · [分发](../../crates/kiana-rpc-print/src/v3_control/dispatcher.rs) |
+| 显式入口 | `kiana-coding-agent::work_cli` 与 `kiana-session::work_ops` 有既有管理/投影入口，TUI 经 `kiana-interactive`，远端桥经 `kiana-server` 的 v3 分发器和 `kiana-host`，SSH 执行由 `kiana-tools::remote` 适配。路由声明统一到 `kiana-session-core::work_protocol::WorkCommandRequest` 与唯一 Owner，目标设备继续用本地规则。 [CLI](../../crates/kiana-coding-agent/src/work_cli.rs) · [投影](../../crates/kiana-session/src/work_ops.rs) · [协议](../../crates/kiana-session-core/src/work_protocol/commands.rs) · [分发](../../crates/kiana-server/src/v3_control/dispatcher.rs) |
 | 文件与缓存 | `WorkspaceOwnership`、`IsolatedWorkspace`、`create_workspace` 管 Worker 执行落位，`ManagedWorktrees` 具工作树租约与 sweep 路径。分配和回收共享构建目录由宿主在这层衔接，`kiana-sandbox::SandboxManager` 只向当前 Run 暴露必要目录权限，`kiana-tools` 的 Bash 启动只消费受控环境。 [隔离](../../crates/kiana-session/src/subagent/isolation.rs) · [工作树](../../crates/kiana-session/src/integrations/worktree.rs) · [沙箱启动](../../crates/kiana-sandbox/src/spawn.rs) |
 
 威胁与不变量包括伪造任务控制 ID、项目自授权、嵌套工具提升能力、用户控制的路径重定向、跨 Worker Git 元数据写入、共享缓存投毒及资源耗尽。对应验收分别断言父域/Run 绑定、可信工作区门控、物理写范围、关键路径被保护、风险域隔离及配额/并发限制。进程无法证明这些能力时，该动作停在受限、只读或审批状态。

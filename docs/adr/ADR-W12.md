@@ -1,5 +1,7 @@
 # ADR-W12 四层记忆、代码引用核验与写入审批
 
+> 当前模块归属。记忆、会话和客户端实现由 `kiana-memory`、`kiana-session` 和 `kiana-sdk` 承载。跨端 Mesh 线类型在 `kiana-protocol`。
+
 ## 状态
 
 已决策（PRD v2.2 强制前置，实施状态见正文）。对应 PRD §6.1、§6.4、§9.3、§12.2 `CTX-01` / `CJK-01` 和 §14.2。同步设备与云端的信任边界见 [ADR-W13](ADR-W13.md)，注入与审计契约见 [ADR-W03](ADR-W03.md)、[ADR-W14](ADR-W14.md)。[Master PRD v2.2](../specs/KIANA_MASTER_PRD_v2.md)

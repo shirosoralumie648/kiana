@@ -14,6 +14,7 @@ use crate::subagent::IsolationMode;
 pub(super) const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 pub(super) const CANCELLED_MESSAGE: &str = "execution cancelled";
 
+/// Resolved configuration and inputs for an agent node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentInvocation {
     pub role: String,
@@ -28,6 +29,7 @@ pub struct AgentInvocation {
     pub retries: u32,
 }
 
+/// Resolved command arguments, snapshot input, and time limit for a command node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandInvocation {
     pub argv: Vec<String>,
@@ -35,6 +37,7 @@ pub struct CommandInvocation {
     pub timeout_ms: Option<u64>,
 }
 
+/// Host command result with output streams, exit status, and execution receipt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandOutput {
     pub snapshot: Option<Value>,

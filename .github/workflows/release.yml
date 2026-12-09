@@ -144,9 +144,79 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  gates:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Find certified CI evidence for the release commit
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish
+        id: gate-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/gate-check.yml/runs" \
+            -f head_sha="$RELEASE_SHA" -f status=success -f event=push -F per_page=1 \
+            --jq '.workflow_runs[0].id // empty')
+          if [[ -z "$run_id" ]]; then
+            echo "::error::No successful gate-check push run found for $RELEASE_SHA"
+            exit 1
+          fi
+          printf 'run-id=%s\n' "$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.gate-run.outputs.run-id != ''
+        with:
+          name: verify-evidence
+          path: ${{ runner.temp }}/release-gate-evidence
+          run-id: ${{ steps.gate-run.outputs.run-id }}
+          github-token: ${{ github.token }}
+      - name: Require certified G0
+        if: steps.gate-run.outputs.run-id != ''
+        run: |
+          python3 scripts/check_gate_records.py --require-certified G0 \
+            --base "$RUNNER_TEMP/release-gate-evidence" \
+            --records-dir "$RUNNER_TEMP/release-gate-evidence/gate-records"
+      - name: Test the gate scripts
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check architecture, portability, and product contracts
+        run: |
+          python3 scripts/check_architecture.py
+          python3 scripts/check_cpo_redlines.py --strict
+          python3 scripts/check_wasm_portability.py --strict-all
+          python3 scripts/check_desktop_isolation.py
+          python3 scripts/check_i18n_catalog.py
+          python3 scripts/check_work_command_map.py
+          python3 scripts/check_work_structured_errors.py
+          python3 scripts/check_work_entry_matrix.py --plan wp15 --governance
+          python3 scripts/check_no_approve_in_shell.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kiana-ci
+      - name: Check Rust formatting and lint workspace libraries and binaries
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --lib --bins --no-deps -- -D warnings
+
   build:
     name: build (${{ matrix.platform }})
-    needs: prepare
+    needs: [prepare, gates]
     strategy:
       fail-fast: false
       matrix:
@@ -197,7 +267,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          node-version: "22"
           cache: npm
           cache-dependency-path: desktop/ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
@@ -479,21 +549,25 @@ jobs:
         id: syft
         with:
           syft-version: v1.57.2
-      - name: Generate three CycloneDX JSON SBOMs from locked inputs
+      - name: Generate CycloneDX JSON SBOMs from the four lockfiles
         env:
           SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
           set -euo pipefail
           inputs=$(mktemp -d)
           trap 'rm -rf "$inputs"' EXIT
-          mkdir "$inputs/rust" "$inputs/desktop-rust" "$inputs/desktop-ui"
+          mkdir "$inputs/rust" "$inputs/desktop-rust" "$inputs/desktop-ui" "$inputs/sdk-typescript"
           cp Cargo.lock "$inputs/rust/"
           cp desktop/Cargo.lock "$inputs/desktop-rust/"
           cp desktop/ui/package.json desktop/ui/package-lock.json "$inputs/desktop-ui/"
+          cp sdks/typescript/package.json sdks/typescript/package-lock.json "$inputs/sdk-typescript/"
           for inventory in rust desktop-rust desktop-ui; do
             "$SYFT" scan "dir:$inputs/$inventory" --source-name "kiana-$inventory" --source-version "$TAG" \
               -o "cyclonedx-json=dist/sbom-$inventory.cdx.json"
           done
+          SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES=true "$SYFT" scan "dir:$inputs/sdk-typescript" \
+            --source-name kiana-sdk-typescript --source-version "$TAG" \
+            -o cyclonedx-json=dist/sbom-sdk-typescript.cdx.json
       - name: Sign and verify the release and Desktop update manifests
         env:
           PRIVATE_KEY: ${{ secrets.KIANA_RELEASE_ED25519_PRIVATE_KEY }}

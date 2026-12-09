@@ -27,15 +27,21 @@
 
 | 版本 | 核心定位 | 包含队列 | 明确不阻塞本版的延期项 | 交付产物 |
 |---|---|---|---|---|
-| **v1.0**<br>（单机主力版） | **开发者每天愿意拿来当主力用的 Agent 原生 IDE + 同构透明 TUI** | `R0` + `R1` + **`M0`**（动态模型+真 Ultra）+ `R2` + **`AF`**（Agent 动态集群/工作流 + Work 调用统一 + 7 层提示词/输出语言/摘要与缓存归因快赢 `AF-S1..S4`）+ **`U1` + `U2` + `U3`** + **`R4a`** + `U4`/`REL` | 双向 ACP、Desktop 可视化工作流拖拽画布、模型驱动分层增量折叠内核（`R3a-Fold`）、SSH/Docker 远端、TS/Py SDK 正式发包、PTC 盘缓存、云主 PM、计费、P2P、移动 PWA/IM、Kiana Hub | `kiana` / `kiana-rpc` / `kiana-host` 二进制 + Desktop 三平台签名安装包（`.dmg` / `.msi` / `.AppImage`·`.deb`）+ `SHA256SUMS` + `CHANGELOG.md` |
-| **v1.1**<br>（开放生态与远端版） | **打通 IDE/CI/远端服务器/企业自动化生态** | `R3a`（PTC 盘缓存、四层本地 Memory、Hooks 2.0、MCP 现代原语 & Toolbox、扩展生态 + **`R3a-Fold` 原生 Rust 模型驱动分层增量折叠内核**，参考 `billion-context` 并经 `kiana-evals` 消融晋升）+ `R3b`（双向 ACP v1/v2、外部代理纳管）+ `R4b`（SSH/Docker 断线保活、`kiana-env` 随包发布、Rust/TS/Python 三语言官方 SDK、OTLP 观测） | 云主 PM、独立 `new-api` 计费、EasyTier P2P、移动 PWA/IM、Kiana Hub | v1.0 全套 + `kiana-env` + `@kiana/sdk`（npm）+ `kiana-sdk`（PyPI）+ `kiana-sdk`（crates.io）+ ACP 集成包 |
+| **v1.0**<br>（单机主力版） | **开发者每天愿意拿来当主力用的 Agent 原生 IDE + 同构透明 TUI** | `R0` + `R1` + **`M0`**（动态模型+真 Ultra）+ `R2` + **`AF`**（Agent 动态集群/工作流 + Work 调用统一 + 7 层提示词/输出语言/摘要与缓存归因快赢 `AF-S1..S4`）+ **`U1` + `U2` + `U3`** + **`R4a`** + `U4`/`REL` | 双向 ACP、Desktop 可视化工作流拖拽画布、模型驱动分层增量折叠内核（`R3a-Fold`）、SSH/Docker 随包交付、三语言 SDK 公开发包、PTC 盘缓存、云主 PM、计费、P2P、移动 PWA/IM、Kiana Hub | 含 `kiana` / `kiana-rpc` / `kiana-host` 的平台归档 + Desktop 三平台安装包（`.dmg` / `.msi` / `.AppImage`·`.deb`）+ 签名清单 + `SHA256SUMS` + `CHANGELOG.md` |
+| **v1.1**<br>（开放生态与远端版） | **打通 IDE/CI/远端服务器/企业自动化生态** | `R3a`（PTC 盘缓存、四层本地记忆、原生 WASM 插件、Hooks 2.0、MCP 现代原语 & Toolbox、扩展生态 + **`R3a-Fold` 原生 Rust 模型驱动分层增量折叠内核**，参考 `billion-context` 并经 `kiana-evals` 消融晋升）+ `R3b`（双向 ACP v1/v2、外部代理纳管）+ `R4b`（SSH/Docker 断线保活、`kiana-env` 独立打包发布、Rust/TS/Python SDK 公开发包、OTLP 观测） | 云主 PM、独立 `new-api` 计费、EasyTier P2P、移动 PWA/IM、Kiana Hub | v1.0 全套 + `kiana-env` + `@kiana/sdk`（npm）+ `kiana-sdk`（PyPI）+ `kiana-sdk`（crates.io）+ ACP 集成包 |
 | **v2.0**<br>（云主 PM 与多端平台版） | **跨设备、离座监工、团队与插件生态完整体** | `R5a`（唯一常驻云主 PM 双模部署、独立 `new-api` 计费、四层记忆云同步）+ `R5b`（EasyTier 无 TUN P2P 侧车、4 大多设备边缘兜底、基于同套 OpenCode 响应式壳的 `../kiana-cloud/web` PWA、企微/飞书/钉钉 IM、Kiana Hub 六类资源与应用市场）+ `R6`（Grand Gate IV 全量终验 + 389 PM 复评 + PRD §12.3 三臂证伪报告） | D5 条件收益扩展与 D7 四个企业平台模块（仍按原条件门禁单列决策） | v1.1 全套 + Cloudflare Worker / Docker 自托管云包 + EasyTier 托管侧车 + 移动端 PWA + Kiana Hub |
+
+v1.0.0 平台归档包含 `kiana`、`kiana-rpc` 和 `kiana-host`。SSH 守护进程 `kiana-env` 可从源码构建以预览 `kiana --remote`，独立发行包计划在 v1.1 提供。Cloud Mesh 可通过 `kiana connect` 和 `kiana sync` 预览。
+
+四层记忆架构在 v1.0.0 启用 `User` 和 `Project` 两个持久层。`DeviceLocal`、`EphemeralMemory`、`MemorySyncEngine` 和 `wasm_host` 原生 `.wasm` 插件发现是面向 v1.1 的库预览 API。`kiana-ai` Rust 库的 `UpstreamGatewayPool` 支持四个模型适配器，其余六个在使用网关时立即报错。
+
+仓库内的 Rust（`crates/kiana-sdk`）、TypeScript（`sdks/typescript`）和 Python（`sdks/python`）SDK 由 CI 使用真实 `kiana` 二进制进行端到端验证。v1.1 计划分别发布到 crates.io、npm 和 PyPI。
 
 ### 1.1 各版本不可妥协的核心放行线
 
-- **v1.0 放行线**：`G0`（`SEC-01..03`, `DUR-01..03`）+ `G1`（`UX-01..03`, `CJK-01`）+ `G2`（`SDK-01`, `ORCH-01`, `CTX-01..03`）+ `WORK-01`/`VER-01` + `DESK-01` + **`UI-01..12`** + **`MAW-01..12`** + 三平台真机冒烟 + 代码签名/脱敏诊断包。
-- **v1.1 放行线**：v1.0 全回归 + `PTC-01` + `ACP-01` + `REM-01` + `COMP-01` + 三语言 SDK 真实二进制互通矩阵。
-- **v2.0 放行线**：v1.1 全回归 + **Gate 26**（云/P2P/PWA/IM/Hub 实测场景表）+ **Grand Gate IV**（37 crate 复评均分 ≥ 8.2 且无 crate < 7.0 + §12.3 科学证伪报告）。
+- **v1.0 放行线**：`G0`（`SEC-01..03`, `DUR-01..03`）+ `G1`（`UX-01..03`, `CJK-01`）+ `G2`（`SDK-01`, `ORCH-01`, `CTX-01..03`）+ `WORK-01`/`VER-01` + `DESK-01` + **`UI-01..12`** + **`MAW-01..12`** + 三平台真机冒烟 + 三语言 SDK 真实二进制测试 + 代码签名/脱敏诊断包。
+- **v1.1 放行线**：v1.0 全回归 + `PTC-01` + `ACP-01` + `REM-01` + `COMP-01` + 三语言 SDK 注册表发布包互通。
+- **v2.0 放行线**：v1.1 全回归 + **Gate 26**（云/P2P/PWA/IM/Hub 实测场景表）+ **Grand Gate IV**（工作区 crate 复评均分 ≥ 8.2 且无 crate < 7.0 + §12.3 科学证伪报告）。
 
 > **优先级铁律**：在 `v1.0` 达到可日常 Dogfooding 之前，**禁止为 `v1.1` / `v2.0` 抢占 `v1.0` 关键路径资源**；`../kiana-cloud` 已有成果保留封存，不回退也不提前阻塞主仓 v1.0。
 
@@ -91,18 +97,17 @@
 <a id="4-ci-与-qa-质量保障体系升级清单"></a>
 ## 4. CI 与 QA 质量保障体系升级清单
 
-### 4.1 对照现有 `.github/workflows/gate-check.yml` 的 6 项实盘补洞
+### 4.1 CI 与发布流水线
 
-核查现有 [gate-check.yml](../../.github/workflows/gate-check.yml) 与 [release.yml](../../.github/workflows/release.yml) 后，必须在 `v1.0` 发版前补齐以下真实缺口：
+质量门禁见 [gate-check.yml](../../.github/workflows/gate-check.yml) 和 [release.yml](../../.github/workflows/release.yml)。
 
-| 序号 | 现状缺口 | 升级动作 | 归属流水线 |
-|---|---|---|---|
-| 1 | `gate-check.yml` 未运行 `check_desktop_isolation.py` 与 `check_i18n_catalog.py` | 纳入 `gate-contract` 必跑项 | PR 必跑 |
-| 2 | `verify` 仅对 13 个 crate 跑 Clippy，且未显式设置 `COLORTERM=truecolor` | 升级为全工作区 37 crate `cargo clippy --workspace --lib --bins -- -D warnings` 与 `COLORTERM=truecolor` | PR / 主干必跑 |
-| 3 | `desktop/ui`、`desktop/src-tauri` 与 `sdks/{ts,py}` 均未接入 CI | 新增 `desktop-ui`（`typecheck` + 单元测 + `vite build` + Playwright E2E）、`desktop-tauri`（三平台 `cargo check/test --manifest-path desktop/src-tauri/Cargo.toml`）与 `sdks`（TS/Python 真实二进制测试） | PR 必跑（路径触发 + 主干全跑） |
-| 4 | 缺少依赖漏洞与许可证自动门禁 | 接入 `cargo-audit`、`cargo-deny`（阻断 CVE 与不兼容许可证）与 `npm audit --audit-level=high` | PR + Nightly |
-| 5 | `release.yml` 仅打包 `kiana`/`kiana-rpc` 且尚未在真实 Actions 跑过 | 补齐 `kiana-host`（v1.0）、`kiana-env`（v1.1）、Tauri 三平台 Desktop 安装包、根 `CHANGELOG.md`；在 `v1.0.0-alpha.1` 之前先在真实 GitHub Actions 跑通一次预演验证 | Release 必跑 |
-| 6 | [release-process.md §3](release-process.md#3-平台矩阵) 仍写“非 Linux 平台沙箱不可用”，而 `gate-check.yml` 已在 `macos-14` 跑 `seatbelt_live` | 同步修订 `release-process.md` 与各平台真实能力矩阵（明确 Linux bwrap/Landlock、macOS Seatbelt、Windows WSL2/降级护栏的实测口径） | v1.0 前同步 |
+| 任务 | 验证内容 | 触发 |
+|---|---|---|
+| `gate-contract` | Python 守卫测试、架构、CPO、WASM、桌面隔离、i18n、Work 合同与 shell 审批边界 | PR / push |
+| `verify` | 工作区格式、库和二进制 Clippy、全目标编译和测试、真实二进制冒烟和认证 G0 记录。TUI 快照显式使用 `COLORTERM=truecolor` | PR / push |
+| `desktop`、`sdk-real-binary` | Desktop UI 构建、测试和品牌扫描，生成类型漂移检查，Tauri 壳测试，以及 Rust、TypeScript、Python SDK 真实二进制端到端测试 | PR / push |
+| `supply-chain-audit` | `cargo-audit`、`cargo-deny` 的漏洞、许可证和依赖来源规则，以及 Desktop 和 TypeScript SDK 的 npm 审计 | PR / push |
+| `gates`、`build`、`verify` | 构建前门禁，发布时绑定 tag 提交的 G0 认证，打包并验证三个 CLI 及 Desktop 安装器、签名元数据与四份 SBOM。Stable 前使用真实 GitHub Actions 完成预演 | Release |
 
 ### 4.2 四层公司级 QA 验证矩阵
 
@@ -120,7 +125,7 @@
 
 1. **三平台代码签名与公证（v1.0 Stable 硬前置）**：
    - **macOS**：Apple Developer ID Application 签名 + `notarytool` 公证 + `stapler` 装订（覆盖 CLI 二进制与 `.app`/`.dmg`）；
-   - **Windows**：Authenticode 代码签名（覆盖 `kiana.exe`、`kiana-host.exe` 与 `.msi`/安装器）；
+   - **Windows**：Authenticode 代码签名覆盖 `kiana.exe`、`kiana-rpc.exe`、`kiana-host.exe` 与 `.msi` 安装器；
    - **自更新验签**：发布清单附 Ed25519 签名与 `SHA256SUMS`，任何验签或哈希失败严格 fail-closed 拒绝安装。
 2. **Tauri CSP 与本地 Daemon 安全评审（U1 必审）**：
    - 当前 [tauri.conf.json](../../desktop/src-tauri/tauri.conf.json) 的 CSP 为 `connect-src ipc: http://ipc.localhost https://ipc.localhost`。切换为直连本地 `kiana-host` HTTP+WS 时：
@@ -129,7 +134,7 @@
      - CSP 仅增量放行本地回环 `http://127.0.0.1:* ws://127.0.0.1:*`，继续禁止任意外网 `connect-src`、`eval` 与内联不受控脚本；
      - 所有 IDE 端点（`workspace.*` / `lsp.*` / `git.*` / `terminal.*`）强制规范化路径、禁止越出已授权 Space 根目录与 `.git/hooks` 篡改。
 3. **SBOM、依赖与许可合规**：
-   - 每次 Release 产物附带 **SBOM（CycloneDX / SPDX JSON）**，覆盖 Rust `Cargo.lock` 与前端 `desktop/ui` 锁文件；
+   - 每次 Release 附带 CycloneDX JSON SBOM，覆盖根工作区与 Desktop Rust 锁文件、Desktop UI 与 TypeScript SDK 的 npm 锁文件；
    - 仓库根 [NOTICE](../../NOTICE) 在 `U1` 搬运启动时同步补齐 **OpenCode（MIT）**、**Monaco Editor（MIT）**、`@pierre/diffs`、`ghostty-web` 与 **Codex TUI（Apache-2.0，如移植）** 归属声明；v1.1 若直接移植/复用 **`billion-context` / `acp-kernel`（MIT + 附加产品出处标注条款）**代码，须在 `NOTICE` 及用户可见的首页/文档/关于页显著标明出处与 GitHub 链接（独立 Rust 借鉴实现亦在 `NOTICE` 规范致谢）；
    - 自动化校验确认 `desktop/ui/` 与发布二进制 **0 处 OpenCode 品牌/遥测/外链残留**，且 `reference_project/` 绝不打入任何发布压缩包或源码发行包。
 4. **隐私与安全披露**：
@@ -163,7 +168,7 @@
 | 检查项 | 归属 | v1.0 | v1.1 | v2.0 | 证据要求 |
 |---|---|:---:|:---:|:---:|---|
 | 干净 Git 基线、主干受保护、无未核对脏改动 | SCM | **必过** | **必过** | **必过** | Tag SHA + 完整 `CHANGELOG.md` |
-| `gate-check` 全绿（含 37-crate Clippy、架构 5/5、WASM 7/7、CPO strict、桌面隔离、i18n） | CI | **必过** | **必过** | **必过** | GitHub Actions 认证记录 |
+| `gate-check` 全绿（含工作区 Clippy、架构 5/5、WASM 7/7、CPO strict、桌面隔离、i18n） | CI | **必过** | **必过** | **必过** | 与发布 tag 提交匹配的 GitHub Actions 认证 G0 记录 |
 | `cargo-audit` / `cargo-deny` / `npm audit` 零高危漏洞、零违规许可证 | 安全 | **必过** | **必过** | **必过** | CI 报告 + SBOM 工件 |
 | `NOTICE` 归属齐全、0 上游品牌/遥测残留、`reference_project/` 零混入 | 合规 | **必过** | **必过** | **必过** | 自动扫描日志 + 工件检查报告 |
 | G0（安全/耐久）+ G1（冷启/审批/CJK）+ G2（Work/Context）真实二进制 PASS | 产品 | **必过** | **必过** | **必过** | 对应 Gate Evidence 包 |
@@ -172,5 +177,6 @@
 | 大仓性能压测（10 万文件 / 500 轮长会话 / 冷启 / 内存）达标 | QA | **必过** | **必过** | **必过** | 基准对比报告 |
 | macOS 签名+公证、Windows 签名、Ed25519 自更新验签与回滚实测 | 发布 | **必过** | **必过** | **必过** | 真机安装/升级/回滚录证 |
 | 一键脱敏诊断包（`doctor --bundle` & Desktop 导出）验证无秘钥泄漏 | 运维 | **必过** | **必过** | **必过** | 脱敏校验测试报告 |
-| `PTC-01`、`ACP-01`、`REM-01`、`COMP-01` 与三语言 SDK 真实二进制互通 | 生态 | 延后 | **必过** | **必过** | 跨语言 E2E 与真机报告 |
+| 仓库内三语言 SDK 真实二进制互通 | SDK | **必过** | **必过** | **必过** | `sdk-real-binary` CI 报告 |
+| `PTC-01`、`ACP-01`、`REM-01`、`COMP-01` 与三语言 SDK 注册表发布包互通 | 生态 | 延后 | **必过** | **必过** | 发布包 E2E 与真机报告 |
 | Gate 26（云主 PM / 计费 / EasyTier P2P / PWA / IM / Hub）与 Grand Gate IV + 389 复评 ≥ 8.2 + §12.3 证伪报告 | 平台 | 延后 | 延后 | **必过** | 双仓版本绑定证据包 |

@@ -109,11 +109,9 @@ L0   kiana-json  kiana-sandbox
 
 ### 3.3 错误模型
 
-- 公开错误类型（如 `AiError`、`McpError`）的 `Display` 文案与 TS 的
-  `error.message` **逐字一致**；实现方式不统一（`AiError` 手写 `Display`，
-  `McpError` 用 `thiserror::Error` 的 `#[error("{message}")]`），但输出契约相同；
-- 叶子 crate 内部可用 `thiserror`，但不允许 `anyhow` 进入库代码；
-- 任何跨进程/进入 JSON 的错误都必须保持字段形状与文本；
+- `AiError`、`McpError` 等公开错误用类型、类别或错误码表达分支。
+- 跨进程和 JSON 错误遵循公开协议及测试中的字段契约。用户可见文案随产品需求演进。
+- 库代码优先使用具体错误类型，内部错误可用 `thiserror`。
 - 取消不是普通错误：多数层用专门的 `Abort` 分支或 `CancellationToken`，
   上层按错误名字/类型判断。
 
@@ -129,7 +127,7 @@ L0   kiana-json  kiana-sandbox
 
 消息内容由 **content block** 组成：文本、图片、思考块、工具调用、工具结果等。
 工具调用与结果通过 `toolCallId` 关联；并行工具调用时，事件结束顺序与消息顺序可能不同，
-这是刻意保持的 TS 语义。
+事件与消息各自的顺序由当前代理循环及其测试约定。
 
 ### 4.2 工具
 
@@ -147,7 +145,7 @@ tool-search 与普通工具在代理层看起来一致。
 
 `AgentSession`（`kiana-session`）是业务门面；`SessionManager`（`kiana-session-core`）
 负责把消息与元数据写成 JSONL。写入必须遵守 JS 的键序与数字格式（见 §6.1）。
-读取时按记录类型恢复；损坏/缺失的记录按 TS 的容错行为处理。
+读取时按记录类型恢复，并通过会话格式版本和迁移链处理旧数据。
 
 上下文过长时，`kiana-session-core::compaction` 生成摘要并替换旧消息；分支会话用分支摘要保留语义。
 导出（`kiana-session-core::export`）把会话渲染为 HTML，包含 ANSI 转 HTML 与工具结果渲染。
@@ -171,7 +169,7 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 四种模式共享同一套会话/代理，只在“输入从哪来、事件到哪去”上不同：
 
-- **interactive**：`kiana-interactive`，全屏 TUI，订阅事件并渲染；
+- **interactive**：`kiana-interactive`，订阅并渲染会话事件。默认在终端主屏运行，可用 `--tui-mode fullscreen` 切换到备用屏。
 - **print**：`kiana-server`，单次执行，最终文本写 stdout；
 - **json**：`kiana-server`，逐行 JSON 事件写 stdout；
 - **rpc**：`kiana-server`，行协议 JSON-RPC 风格，供外部程序驱动。
@@ -182,7 +180,7 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 ### 6.1 JavaScript 语义
 
-目标是与 TS 可观察行为一致，因此：
+这些序列化和文本规则保证持久化、协议及用户扩展的行为稳定。
 
 - **数字**：一律用 `kiana_json::format_js_number`（`1e+21`、`1e-7`、`-0`→`"0"`、
   `NaN`/`Infinity`→`null`）；
@@ -215,13 +213,12 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 ## 7. 关键设计决策（以及为什么）
 
-1. **一个 TS 包一个 crate，唯一例外是 `coding-agent` 拆成 16 个**：按依赖 SCC 拆分，
-   避免 25 个实现者改同一批文件。
+1. **按运行时依赖划分 crate**。根工作区包含 28 个 crate，层级及边以 [架构 §2](../ARCHITECTURE.md#2-crate-依赖图) 为准。
 2. **新增 `kiana-json`**：把 JS 语义集中到一处，避免每个 crate 各写一份数字/键序逻辑。
 3. **扩展运行时用 rquickjs + 手写 Promise 协议**：单线程、显式 Drop 关闭，避免
    `!Send` 与线程亲和问题（设计定稿见 `spec/design-extension-runtime.md`）。
-4. **durable 不依赖 agent**：两者是不同层次的可恢复执行模型，共享形状应上移。
-5. **不用 AWS SDK**：手写 SigV4 与 event-stream 解码，才能与 TS 的错误文本/重试语义对齐。
+4. **存储与执行分层**。`kiana-core::storage` 提供文档事务及工作流检查点，`kiana-session` 承担 Work 生命周期。
+5. **Bedrock** 使用原生 SigV4 签名和 event-stream 解码，并通过模型适配层提供流事件。
 6. **Photon 用原生 `photon-rs`**：与 TS 的 wasm 构建同源，JPEG 逐字节一致、PNG 允许末位差异。
 7. **模型目录数据 vendored**：构建不依赖 Node；`KIANA_MODEL_DATA_DIR` 仍可覆盖。
 8. **不内置上游域名**：所有自建服务由 `KIANA_API_BASE_URL` 配置，未配置时相关功能
@@ -233,7 +230,7 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 | 想做的事 | 先看 | 注意 |
 |---|---|---|
-| 改模型协议/新增 provider | `kiana-ai/src/api/`、`providers/catalog.rs` | 事件顺序、错误文本、JSON 键序 |
+| 改模型协议/新增 provider | `kiana-ai/src/api/`、`providers/catalog.rs` | 事件顺序、错误码、JSON 键序 |
 | 改代理循环/工具执行 | `kiana-agent-core/src/agent_loop.rs` | 事件顺序、并行批次语义、取消 |
 | 改会话落盘 | `kiana-session-core/src/session_manager.rs` | JSONL 键序、原子写入、兼容旧文件 |
 | 改系统提示/技能 | `kiana-resources` | 资源发现顺序、模板变量 |
@@ -245,12 +242,7 @@ Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务�
 
 ---
 
-## 9. 与 TypeScript 参照实现的关系
+## 9. 原生产品契约与移植历史
 
-- `spec/*.md` 是逐单元移植规范，包含 TS 源路径、行为差异与验收清单；
-- 仓库根 `ARCHITECTURE.md` §8 记录所有已决差异（例如 IndexedDB 不移植、RPC 默认
-  `cliPath` 改为 `current_exe()`）；
-- 源码里的 `TS 源：...` 注释是保真溯源，不是过时信息；修改行为前先查对应 spec 与测试。
-
-一个实用判断：**如果 Rust 代码看起来“多此一举”地复刻了某个 JS 细节（键序、UTF-16、
-错误文本、事件顺序），先假设它是保真要求，再找测试确认。**
+Kiana 的行为以原生产品规格、公开协议、持久化升级规则和当前测试为准。
+旧移植规范与 `TS 源` 注释可以帮助追溯实现来源。研究数据格式变更时，先核对版本、迁移和回滚路径。 [ADR-015](implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md) · [ADR-016](implementation/kiana-v1/ADR-016-PORT-COMPLETE-OWN-PRODUCT.md)
