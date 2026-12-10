@@ -19,10 +19,9 @@ fn no_existing_id_overwritten() {
         legacy.keys().filter(|id| id.starts_with("tui.")).count(),
         49
     );
-    // HEAD also includes the F3 session preview added after the WP15 inventory.
     assert_eq!(
         legacy.keys().filter(|id| id.starts_with("app.")).count(),
-        45
+        46
     );
     for (id, definition) in legacy {
         let value = &definition["defaultKeys"];

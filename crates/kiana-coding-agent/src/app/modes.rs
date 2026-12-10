@@ -438,6 +438,12 @@ async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     if !startup_benchmark {
         collect_startup_doctor_checks(agent_dir, session_cwd);
     }
+    let sessions_root = super::resolve_session_dir(
+        parsed.session_dir.as_deref(),
+        &runtime.services().settings_manager,
+    )
+    .filter(|dir| !dir.is_empty())
+    .map(std::path::PathBuf::from);
     let mut interactive_mode = InteractiveMode::new(
         runtime,
         InteractiveModeOptions {
@@ -454,6 +460,7 @@ async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
             verbose: Some(parsed.verbose),
             tui_mode: parsed.tui_mode,
             initial_theme_setting: parsed.use_theme.clone(),
+            sessions_root,
             terminal: None,
         },
     );
@@ -466,7 +473,7 @@ async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
         stop_theme_watcher();
         print_timings();
         output.flush().await;
-        flush_stdio();
+        super::support::flush_stdio();
         return Ok(0);
     }
     print_timings();
@@ -586,13 +593,6 @@ pub(super) fn to_print_output_mode(parsed: &Args, app_mode: AppMode) -> PrintOut
         None if app_mode == AppMode::Json => PrintOutputMode::Json,
         None => PrintOutputMode::Text,
     }
-}
-
-/// 尽力冲刷进程的 stdout/stderr（TS 的 `writableLength` 等待在 Rust 没有对应物）。
-fn flush_stdio() {
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
 }
 
 /// `EXTENSION_LOAD_FAILURE_HINT`。

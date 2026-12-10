@@ -1,5 +1,8 @@
 //! WP09 S2 的参数解析、配置优先级与真实启动回归。
 
+#[path = "support/settings_probe.rs"]
+mod settings_probe;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -41,12 +44,16 @@ impl Workspace {
         .unwrap();
     }
 
-    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+    fn run(&self, args: &[&str], env: &[(&str, &str)], observe_settings: bool) -> Output {
         let root = self.root.path();
         let stdout = root.join("stdout");
         let stderr = root.join("stderr");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kiana"))
-            .args(args)
+        let mut command = if observe_settings {
+            settings_probe::command()
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_kiana"))
+        };
+        command
             .current_dir(root.join("project"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -60,7 +67,13 @@ impl Workspace {
             .env("KIANA_SKIP_VERSION_CHECK", "1")
             .env("FORCE_COLOR", "0")
             .env("TERM", "dumb")
-            .envs(env.iter().copied())
+            .envs(env.iter().copied());
+        if observe_settings {
+            settings_probe::set_args(&mut command, args);
+        } else {
+            command.args(args);
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).unwrap())
             .stderr(fs::File::create(&stderr).unwrap())
@@ -81,11 +94,15 @@ impl Workspace {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        Output {
+        let mut output = Output {
             status,
             stdout: fs::read(stdout).unwrap(),
             stderr: fs::read(stderr).unwrap(),
+        };
+        if observe_settings {
+            settings_probe::strip_harness_output(&mut output);
         }
+        output
     }
 
     fn start(&self, args: &[&str], env: &[(&str, &str)]) -> (Value, String, String) {
@@ -109,10 +126,14 @@ impl Workspace {
             r#"import { writeFileSync } from "node:fs";
 export default function (kiana) {
   kiana.on("session_start", () => {
-    writeFileSync("observed-settings.json", JSON.stringify(kiana.getSettings()));
+    writeFileSync(__OBSERVED_SETTINGS_PATH__, JSON.stringify(kiana.getSettings()));
   });
 }
-"#,
+"#
+            .replace(
+                "__OBSERVED_SETTINGS_PATH__",
+                &kiana_json::js_quote(probe.to_str().unwrap()),
+            ),
         )
         .unwrap();
         let mut startup_args = vec![
@@ -125,7 +146,7 @@ export default function (kiana) {
         ];
         startup_args.extend_from_slice(args);
         startup_args.extend_from_slice(&["--print", "/permissions"]);
-        let output = self.run(&startup_args, env);
+        let output = self.run(&startup_args, env, true);
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         let settings = fs::read(&probe).unwrap_or_else(|error| {
@@ -145,7 +166,7 @@ fn assert_usage_error(args: &[&str], message: &str) {
     assert!(parsed.diagnostics.iter().any(|diagnostic| {
         diagnostic.kind == DiagnosticKind::Error && diagnostic.message == message
     }));
-    let output = Workspace::new().run(args, &[]);
+    let output = Workspace::new().run(args, &[], false);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(message),

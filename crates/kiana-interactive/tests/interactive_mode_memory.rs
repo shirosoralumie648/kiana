@@ -44,6 +44,7 @@ impl Fixture {
         let user = ScopePaths::user_at(workspace.path().join("home"));
         let host = common::runtime_host(common::RuntimeHostOptions {
             cwd: Some(workspace.path().to_str().unwrap().into()),
+            project_trusted: true,
             agent_settings: Some(json!({
                 "memory": {
                     "enabled": enabled,

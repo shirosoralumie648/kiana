@@ -270,6 +270,8 @@ pub struct InteractiveModeOptions {
     pub tui_mode: Option<kiana_config::settings::TuiMode>,
     /// 本次调用的初始主题设置。
     pub initial_theme_setting: Option<String>,
+    /// Session storage root selected by the host's startup configuration.
+    pub sessions_root: Option<std::path::PathBuf>,
     /// 终端实现（缺省为进程终端）。
     pub terminal: Option<Box<dyn Terminal>>,
 }

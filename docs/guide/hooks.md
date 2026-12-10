@@ -118,9 +118,9 @@ echo "exit=$?"
 ```json
 {
   "hooks": {
-    "<EventName>": [
+    "PreToolUse": [
       {
-        "matcher": "bash|write",
+        "matcher": "Edit|Write",
         "hooks": [
           { "type": "command", "command": "sh guard.sh", "timeout": 30, "async": false }
         ]

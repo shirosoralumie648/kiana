@@ -18,7 +18,7 @@
 //! - `/import` 遇到会话 cwd 缺失：额外弹一次确认框，用户同意后带 `cwd_override` 重试。
 //! - `/import` 的其它错误：走 `handle_fatal_runtime_error`（打印错误、记录崩溃、退出
 //!   进程）。
-//! - `/share`、`/bug`：显示错误并继续会话。
+//! - `/share` 显示错误并继续会话，`/bug` 通过 `uncaught_crash` 处理 `report_bug` 返回的 `Err`。
 //! - `/share` 仅在交互 TUI 路径上传前弹确认框（目的地、条目数/字节数、内容与风险提示），
 //!   默认焦点在取消；print/json/RPC 无头路径没有确认步骤，行为不变。
 //!
@@ -279,10 +279,10 @@ impl InteractiveMode {
         &mut self,
         result: Result<(), kiana_session_core::session_manager::SessionManagerError>,
     ) {
-        if let Err(error) = result {
-            self.show_error(&format!("Bug report failed: {error}"));
+        match result {
+            Ok(()) => self.restore_editor_into_slot(),
+            Err(error) => self.uncaught_crash(&error, None),
         }
-        self.restore_editor_into_slot();
     }
 
     /// `handleCopyCommand(options?)`。

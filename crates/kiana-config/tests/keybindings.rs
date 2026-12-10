@@ -4,7 +4,7 @@
 //! 每个测试的 `TS:` 注释保留原测试标题逐字。
 //!
 //! 另外用四份 golden fixture（`tests/fixtures/keybindings_defaults_*.json`）
-//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的 94 项默认表
+//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的 95 项默认表
 //! （`KEYBINDINGS` 是模块级常量，TS 测试只能覆盖当前平台；这里把全部分支都钉住）。
 
 use std::fs;
@@ -250,7 +250,7 @@ fn keybindings_is_tui_defaults_then_overrides_then_app_keybindings() {
     assert_eq!(tui.len(), 49);
     assert_eq!(
         app_ids.len(),
-        45 + work_keybinding_slash_equivalents().len() + cockpit_keybindings().len()
+        46 + work_keybinding_slash_equivalents().len() + cockpit_keybindings().len()
     );
     assert_eq!(actual.len(), tui.len() + app_ids.len());
 }
@@ -280,9 +280,13 @@ fn app_keybindings_keep_existing_actions_before_work_actions() {
         app.get_index(44).map(|(id, _)| id.as_str()),
         Some("app.tree.filter.cycleBackward")
     );
+    assert_eq!(
+        app.get_index(45).map(|(id, _)| id.as_str()),
+        Some("app.model.scope")
+    );
     assert!(
         app.keys()
-            .skip(45)
+            .skip(46)
             .all(|id| id.starts_with("app.work.") || id.starts_with("app.cockpit."))
     );
 }

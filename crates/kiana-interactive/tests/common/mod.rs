@@ -1158,9 +1158,9 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
     });
 
     let session_manager = options.session_manager.unwrap_or_else(|| {
-        let session_dir = temp_dir.path().join("sessions");
-        SessionManager::create(&cwd, Some(session_dir.to_string_lossy().as_ref()), None)
-            .expect("session manager")
+        let session_dir =
+            kiana_session_core::session_manager::get_default_session_dir_path(&cwd, &agent_dir);
+        SessionManager::create(&cwd, Some(&session_dir), None).expect("session manager")
     });
     let runtime = create_agent_session_runtime(
         factory,

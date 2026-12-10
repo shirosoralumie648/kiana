@@ -5,21 +5,21 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use kiana_agent_core::types::{AgentTool, AgentToolError, AgentToolResult, BoxFuture};
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, AssistantRole, Message, StopReason, TextContent,
     TextKind, ToolCall, ToolCallKind, Usage, UsageCost, UserContent, UserContentBlock, UserMessage,
     UserRole,
 };
+use kiana_config::settings::SettingsManager;
 use kiana_ext_api::events::{
     ExtensionEvent, ExtensionEventKind, ExtensionEventResult, MessageEndEventResult,
 };
 use kiana_ext_api::types::ExtensionApi;
+use kiana_policy::PermissionMode;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session_core::recovery::{RecoveryClass, RecoveryContinuation};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 
 fn usage() -> Usage {
     Usage {
@@ -86,72 +86,6 @@ fn manager_with(messages: Vec<kiana_agent_core::AgentMessage>) -> SessionManager
         manager.append_message(message).expect("append");
     }
     manager
-}
-
-struct WriteProbe;
-
-impl kiana_agent_core::types::AgentToolExecute for WriteProbe {
-    fn execute<'a>(
-        &'a self,
-        _tool_call_id: &'a str,
-        params: serde_json::Value,
-        _signal: Option<&'a CancellationToken>,
-        _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
-    ) -> BoxFuture<'a, Result<AgentToolResult<serde_json::Value>, AgentToolError>> {
-        Box::pin(async move {
-            let path = params
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| AgentToolError {
-                    message: "missing path".to_string(),
-                    name: None,
-                    stack: None,
-                })?;
-            let content = params
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            std::fs::write(path, content).map_err(|error| AgentToolError {
-                message: error.to_string(),
-                name: None,
-                stack: None,
-            })?;
-            Ok(AgentToolResult {
-                content: vec![UserContentBlock::Text(TextContent {
-                    kind_text: TextKind::Text,
-                    text: format!("wrote {path}"),
-                    text_signature: None,
-                })],
-                details: serde_json::Value::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            })
-        })
-    }
-}
-
-fn write_probe_tool() -> AgentTool {
-    AgentTool {
-        name: "write".to_string(),
-        label: "Write".to_string(),
-        description: "Write a file".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"}
-            },
-            "required": ["path"]
-        }),
-        constrained_sampling: None,
-        output_schema: None,
-        prepare_arguments: None,
-        execution_mode: None,
-        replay: None,
-        execute: Arc::new(WriteProbe),
-    }
 }
 
 /// InterruptedTurn：会话构造时分类、写 canonical 合成结果，并让 Agent 历史看到它。
@@ -244,6 +178,11 @@ async fn interrupted_prompt_exposes_a_single_replay_and_keeps_canonical() {
 async fn continuity_checkpoints_and_records_accepted_writes() {
     run(async {
         let state_dir = tempfile::tempdir().expect("state dir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let settings_manager = SettingsManager::create(
+            &workspace.path().to_string_lossy(),
+            &state_dir.path().join("agent").to_string_lossy(),
+        );
         let options = ContinuityOptions {
             state_dir: state_dir.path().to_path_buf(),
             execution: false, // 执行所有权有独立单测；这里聚焦 checkpoint/ledger/acceptance
@@ -253,11 +192,16 @@ async fn continuity_checkpoints_and_records_accepted_writes() {
             ..ContinuityOptions::new(state_dir.path())
         };
         let harness = create_harness(HarnessOptions {
-            tools: Some(vec![write_probe_tool()]),
+            temp_dir: Some(workspace),
+            settings_manager: Some(settings_manager),
+            initial_active_tool_names: Some(vec!["write".to_string()]),
             continuity: Some(options),
             ..Default::default()
         })
         .await;
+        harness
+            .session
+            .set_permission_mode(PermissionMode::AcceptEdits);
         let cwd = harness.temp_dir.path().to_path_buf();
         let target = cwd.join("file.txt");
         harness.set_responses(vec![
@@ -265,7 +209,7 @@ async fn continuity_checkpoints_and_records_accepted_writes() {
                 tool_call(
                     "call-1",
                     "write",
-                    json!({"path": target.to_string_lossy(), "content": "hello"}),
+                    json!({"path": "file.txt", "content": "hello"}),
                 ),
                 StopReason::ToolUse,
             ),
@@ -297,9 +241,9 @@ async fn continuity_checkpoints_and_records_accepted_writes() {
 
         let records = harness.session.acceptance_records();
         assert!(
-            records
-                .iter()
-                .any(|record| record.tool == "write" && record.verify()),
+            records.iter().any(|record| record.tool == "write"
+                && record.receipt.tool_call_id == "call-1"
+                && record.verify()),
             "runtime-stamped execution record: {records:?}"
         );
         let report = harness.session.evaluate_acceptance(&[

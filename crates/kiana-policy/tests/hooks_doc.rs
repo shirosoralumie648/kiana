@@ -1,24 +1,20 @@
 use std::collections::BTreeSet;
 
 use kiana_policy::hooks::{HookEvent, HooksConfig};
-use serde_json::Value;
 
-const GUIDE: &str = include_str!("../../../docs/hooks.md");
+const GUIDE: &str = include_str!("../../../docs/guide/hooks.md");
 
 #[test]
 fn docs_event_matrix_matches_hook_event_all() {
     let table = GUIDE
-        .split_once("## 事件矩阵\n")
+        .split_once("## 事件类型\n")
         .expect("hooks event matrix heading")
-        .1
-        .split("\n## ")
-        .next()
-        .expect("hooks event matrix section");
-    let mut first_columns = table.lines().filter_map(|line| {
-        line.strip_prefix('|')?
-            .split_once('|')
-            .map(|(column, _)| column.trim())
-    });
+        .1;
+    let mut first_columns = table
+        .lines()
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| line.split('|').nth(1).expect("first table column").trim());
     assert_eq!(first_columns.next(), Some("事件"));
     assert_eq!(first_columns.next(), Some("---"));
     let mut documented = BTreeSet::new();
@@ -40,18 +36,34 @@ fn docs_configuration_examples_parse_and_quick_start_matches_real_tool_names() {
         .skip(1)
         .map(|section| {
             let (json, _) = section.split_once("\n```").expect("complete JSON fence");
-            let settings: Value = kiana_json::parse(json).expect("valid example JSON");
-            let hooks = settings.get("hooks").expect("example has a hooks object");
-            HooksConfig::from_value_strict(hooks).expect("valid hooks configuration")
+            kiana_json::parse(json).expect("valid example JSON")
+        })
+        .filter_map(|example| {
+            example.get("hooks").map(|hooks| {
+                HooksConfig::from_value_strict(hooks).expect("valid hooks configuration")
+            })
         })
         .collect();
-    let quick_start = examples.first().expect("quick-start example");
-    let group = quick_start
+    let [quick_start, remaining @ ..] = examples.as_slice() else {
+        panic!("missing quick-start example");
+    };
+    let quick_start_matcher = quick_start
         .event_groups(HookEvent::PreToolUse)
         .first()
-        .expect("quick-start PreToolUse group");
-    let matcher = group.matcher.as_ref().expect("quick-start matcher");
-    assert!(matcher.matches(Some("edit")));
-    assert!(matcher.matches(Some("write")));
-    assert!(!matcher.matches(Some("read")));
+        .expect("quick-start PreToolUse group")
+        .matcher
+        .as_ref()
+        .expect("quick-start matcher");
+    assert!(quick_start_matcher.matches(Some("bash")));
+    assert!(!quick_start_matcher.matches(Some("read")));
+    assert!(
+        remaining
+            .iter()
+            .flat_map(|config| config.event_groups(HookEvent::PreToolUse))
+            .filter_map(|group| group.matcher.as_ref())
+            .any(|matcher| matcher.matches(Some("edit"))
+                && matcher.matches(Some("write"))
+                && !matcher.matches(Some("read"))),
+        "missing an Edit|Write matcher example"
+    );
 }

@@ -18,14 +18,19 @@ fn ci_sandbox_gate_workflow_runs_sandbox_tests() {
         .split_once("VERIFY_COMMAND:")
         .expect("recorded Linux verification command");
 
-    let live = "cargo nextest run -p kiana-sandbox --test seatbelt_live";
+    let nextest = "cargo nextest run --locked";
+    let live = format!("{nextest} -p kiana-sandbox --test seatbelt_live");
     let linux_live = format!("{live} --no-tests=pass");
     let crates = "-p kiana-sandbox -p kiana-config";
     for (section, name) in [
         (linux_steps, "Linux steps"),
         (verify_record, "VERIFY_COMMAND"),
     ] {
-        assert!(section.contains(crates), "{name} must test both crates");
+        let (_, packages) = section
+            .split_once(&format!("{nextest} --tests "))
+            .unwrap_or_else(|| panic!("{name} must run the locked integration tests"));
+        let (packages, _) = packages.split_once("--profile").expect("nextest profile");
+        assert!(packages.contains(crates), "{name} must test both crates");
         assert!(
             section.contains(&linux_live),
             "{name} must allow zero live tests"
@@ -34,7 +39,7 @@ fn ci_sandbox_gate_workflow_runs_sandbox_tests() {
     for expected in [
         "runs-on: macos-15",
         &format!("run: {live}"),
-        &format!("run: cargo nextest run {crates}"),
+        &format!("run: {nextest} {crates}"),
     ] {
         assert!(
             macos.lines().any(|line| line.trim() == expected),

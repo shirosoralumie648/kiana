@@ -357,6 +357,7 @@ async fn context_drawer_actions_change_the_next_provider_request_and_reset() {
             agent_settings: Some(serde_json::json!({
                 "memory": {"enabled": true, "autoExtract": false, "scopes": {"user": false}},
             })),
+            project_trusted: true,
             ..Default::default()
         })
         .await;

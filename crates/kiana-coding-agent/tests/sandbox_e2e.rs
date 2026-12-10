@@ -2,12 +2,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::process::Command;
+
+#[path = "support/settings_probe.rs"]
+mod settings_probe;
 
 const PROBE_EXTENSION: &str = r#"
 import { appendFileSync, writeFileSync } from "node:fs";
@@ -27,16 +29,18 @@ export default function (kiana) {
       maxTokens: 1024,
     }],
     streamSimple() {
-      appendFileSync("model-requests.log", "request\n");
+      appendFileSync(modelRequestsPath, "request\n");
       throw new Error("Unexpected model request in sandbox CLI test");
     },
   });
-  kiana.on("session_start", (_event, ctx) => {
-    writeFileSync("observed-session.json", JSON.stringify({
-      model: ctx.model && `${ctx.model.provider}/${ctx.model.id}`,
-      sandbox: kiana.getSettings().sandbox,
-    }));
-  });
+  if (observeSettings) {
+    kiana.on("session_start", (_event, ctx) => {
+      writeFileSync(observedSessionPath, JSON.stringify({
+        model: ctx.model && `${ctx.model.provider}/${ctx.model.id}`,
+        sandbox: kiana.getSettings().sandbox,
+      }));
+    });
+  }
 }
 "#;
 
@@ -49,7 +53,6 @@ impl Workspace {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("agent")).unwrap();
         fs::create_dir(root.path().join("project")).unwrap();
-        fs::write(root.path().join("probe.js"), PROBE_EXTENSION).unwrap();
         Self { root }
     }
 
@@ -58,14 +61,39 @@ impl Workspace {
     }
 
     async fn run(&self, args: &[&str]) -> Output {
+        self.run_cli(args, false).await
+    }
+
+    async fn run_cli(&self, args: &[&str], settings_access: bool) -> Output {
         let root = self.root.path();
         let project = root.join("project");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
+        let extension = root.join("probe.js");
+        let model_requests = project.join("model-requests.log");
+        let observed_session = project.join("observed-session.json");
+        fs::write(
+            &extension,
+            format!(
+                "const observeSettings = {settings_access};\nconst modelRequestsPath = {};\nconst observedSessionPath = {};\n{PROBE_EXTENSION}",
+                kiana_json::js_quote(model_requests.to_str().unwrap()),
+                kiana_json::js_quote(observed_session.to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        let mut command = if settings_access {
+            settings_probe::command()
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_kiana"))
+        };
+        let mut cli_args = vec![
+            "--no-session",
+            "--no-mcp",
+            "--extension",
+            extension.to_str().unwrap(),
+            "--model",
+            "sandbox-e2e/probe",
+        ];
+        cli_args.extend_from_slice(args);
         command
-            .args(["--no-session", "--no-mcp", "--extension"])
-            .arg(root.join("probe.js"))
-            .args(["--model", "sandbox-e2e/probe"])
-            .args(args)
             .current_dir(&project)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -79,13 +107,22 @@ impl Workspace {
             .env("KIANA_SKIP_VERSION_CHECK", "1")
             .env("FORCE_COLOR", "0")
             .env("TERM", "dumb")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
+            .stdin(Stdio::null());
+        if settings_access {
+            settings_probe::set_args(&mut command, &cli_args);
+        } else {
+            command.args(cli_args);
+        }
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
 
-        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+        let mut output = tokio::time::timeout(Duration::from_secs(20), command.output())
             .await
             .unwrap_or_else(|_| panic!("kiana {args:?} did not exit within 20s"))
             .expect("run kiana");
+        if settings_access {
+            settings_probe::strip_harness_output(&mut output);
+        }
         assert!(
             !project.join("model-requests.log").exists(),
             "kiana {args:?} invoked the mock provider: {output:?}"
@@ -104,7 +141,7 @@ impl Workspace {
     async fn observed_sandbox(&self, args: &[&str]) -> Value {
         let mut args = args.to_vec();
         args.extend(["--print", "/permissions"]);
-        let output = self.run(&args).await;
+        let output = self.run_cli(&args, true).await;
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.starts_with("Permissions\n"), "{stdout:?}");

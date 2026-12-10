@@ -436,5 +436,9 @@
   "app.tree.filter.cycleBackward": {
     "defaultKeys": "shift+ctrl+o",
     "description": "Tree filter: cycle backward"
+  },
+  "app.model.scope": {
+    "defaultKeys": "alt+s",
+    "description": "Switch model scope"
   }
 }

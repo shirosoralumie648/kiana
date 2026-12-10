@@ -12,6 +12,7 @@
 //!
 //! - E2E-E：`sigkill_after_nested_injection_recovers` 验证 SIGKILL 后的会话恢复。
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const INIT_PROMPT_PREFIX: &str = "Please analyze this codebase and draft an AGENTS.md file";
+const NESTED_PROBE_ARGS: &[&str] = &[
+    "--print",
+    "--model",
+    "e2e/e2e-model",
+    "--tools",
+    "+task",
+    "E2E-NESTED",
+];
 
 /// 本地 mock provider：按请求顺序返回固定文本，并保留完整请求体。
 #[derive(Default)]
@@ -431,11 +440,17 @@ impl Workspace {
 
     /// 真实二进制的公共启动环境（`kiana` 与 `kiana-rpc` 共用）。
     fn command_for(&self, binary: &str, args: &[&str]) -> Command {
-        let mut command = Command::new(binary);
+        let mut command = self.isolated_command(binary);
         command
             .arg("--session")
             .arg(self.root.path().join("session.jsonl"))
-            .args(args)
+            .args(args);
+        command
+    }
+
+    fn isolated_command(&self, executable: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(executable);
+        command
             .current_dir(self.project())
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -455,18 +470,24 @@ impl Workspace {
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
-        let mut command = self.command_for(env!("CARGO_BIN_EXE_kiana"), args);
+        Self::spawn_with_pipes(self.command_for(env!("CARGO_BIN_EXE_kiana"), args))
+    }
+
+    fn spawn_with_pipes(mut command: Command) -> Child {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn kiana")
+            .expect("spawn CLI probe")
     }
 
     fn run(&self, args: &[&str]) -> ChildResult {
+        Self::wait_for_child(self.spawn(args), format!("kiana {}", args.join(" ")))
+    }
+
+    fn wait_for_child(mut child: Child, command: String) -> ChildResult {
         // E2E 不能挂死 CI：子进程超过 30s 一律杀掉并按失败样本返回输出。
-        let mut child = self.spawn(args);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match child.try_wait().expect("wait kiana") {
@@ -483,7 +504,7 @@ impl Workspace {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            command: format!("kiana {}", args.join(" ")),
+            command,
         }
     }
 
@@ -562,7 +583,7 @@ export default function (kiana) {
 name: restricted
 description: only the nested probe
 tools: [nested_probe]
-disallowedTools: [write]
+disallowedTools: [bash, write]
 ---
 You are a restricted test agent.
 ",
@@ -575,6 +596,7 @@ You are a restricted test agent.
             r#"{"permissions":{"rules":[{"tool":"task","decision":"allow"},{"tool":"nested_probe","decision":"allow"}]}}"#,
         )
         .expect("settings");
+        std::fs::write(self.project().join("artifact.txt"), "ok").expect("artifact");
     }
 
     /// RPC 审批 E2E 使用的默认权限模式（bash 在 default 模式下必须 Ask）。
@@ -1242,13 +1264,40 @@ fn e2e_default_permissions_allow_inside_and_deny_escape_paths() {
 
 #[test]
 fn e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope() {
+    const EMBEDDED_CHILD: &str = "KIANA_NESTED_PROBE_EMBEDDED_CHILD";
+    if let Some(root) = std::env::var_os(EMBEDDED_CHILD) {
+        run_nested_probe_with_shell_capability(Path::new(&root));
+        return;
+    }
+
+    let default_host = Workspace::new();
+    default_host.install_nested_probe();
+    let default_result = default_host.run(NESTED_PROBE_ARGS);
+    default_result.assert_success();
+    let default_text = default_host.session_text();
+    assert!(
+        default_text.contains("direct: extension capability denied: shell_exec")
+            && !default_host.project().join("direct-out.txt").exists(),
+        "the default CLI host must deny the extension shell capability: {default_text}\n{}",
+        default_result.stderr,
+    );
+
+    // Use an isolated embedding host to get past the capability check and reach
+    // the real subagent dispatcher. The fixture's agent still disallows bash.
     let workspace = Workspace::new();
     workspace.install_nested_probe();
-    std::fs::write(workspace.project().join("artifact.txt"), "ok").expect("artifact");
-    let result = workspace.run(&session_args(
-        "e2e-nested",
-        &["--model", "e2e/e2e-model", "--tools", "+task", "E2E-NESTED"],
-    ));
+    let mut command = workspace.isolated_command(std::env::current_exe().expect("test executable"));
+    command
+        .args([
+            "--exact",
+            "e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope",
+            "--nocapture",
+        ])
+        .env(EMBEDDED_CHILD, workspace.root.path());
+    let result = Workspace::wait_for_child(
+        Workspace::spawn_with_pipes(command),
+        format!("embedded kiana {}", NESTED_PROBE_ARGS.join(" ")),
+    );
     result.assert_success();
     let text = workspace.session_text();
     assert!(
@@ -1280,6 +1329,37 @@ fn e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope() {
         result.code,
         session_digest(&workspace),
     );
+}
+
+fn run_nested_probe_with_shell_capability(root: &Path) {
+    use kiana_extensions::host_runtime::{
+        default_js_host_config, host_handle, initialize_with_config,
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("embedded CLI runtime");
+    let local = tokio::task::LocalSet::new();
+    let code = local.block_on(&runtime, async {
+        let host = host_handle();
+        let mut config =
+            default_js_host_config(Some(&root.join("project")), Some(&root.join("agent")));
+        config.capabilities.shell_exec = true;
+        initialize_with_config(&mut host.borrow_mut(), config).expect("embedded extension runtime");
+
+        let session_path = root.join("session.jsonl");
+        let mut args = vec![
+            "--session".to_owned(),
+            session_path.to_str().unwrap().to_owned(),
+        ];
+        args.extend(NESTED_PROBE_ARGS.iter().map(|arg| (*arg).to_owned()));
+        let code = kiana_coding_agent::main(args, None).await;
+        kiana_coding_agent::Output::process().flush().await;
+        code
+    });
+    runtime.shutdown_background();
+    assert_eq!(code, 0, "embedded CLI exit code");
 }
 
 /// `kiana-rpc` 子进程：逐行 JSON 协议（stdin 命令 / stdout 记录）。

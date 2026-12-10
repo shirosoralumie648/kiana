@@ -960,20 +960,49 @@ impl InteractiveMode {
             trash_first: configured.trash_first,
             keep_named: configured.keep_named,
         };
-        let session_manager = self.session_manager();
-        let sessions_dir = Some(session_manager.get_session_dir().to_owned())
-            .filter(|dir| !dir.is_empty())
-            .or_else(|| settings.get_session_dir().filter(|dir| !dir.is_empty()))
-            .map_or_else(
-                || settings.agent_dir().join("sessions"),
-                std::path::PathBuf::from,
-            );
+        let sessions_dir = self.session_retention_root(&settings);
         let weak = self.downgrade();
         tokio::task::spawn_local(async move {
             if let Some(inner) = weak.upgrade() {
                 InteractiveMode { inner }.run_sessions_purge(&sessions_dir, &retention);
             }
         });
+    }
+
+    fn session_retention_root(
+        &self,
+        settings: &kiana_config::settings::SettingsManager,
+    ) -> std::path::PathBuf {
+        use kiana_session_core::session_manager::get_default_session_dir_path;
+        use std::path::{Path, PathBuf};
+
+        if let Some(root) = self.inner.borrow().options.sessions_root.clone() {
+            return root;
+        }
+        let manager = self.session_manager();
+        let active = manager.get_session_dir();
+        let agent_dir = settings.agent_dir();
+        if !active.is_empty() {
+            let local_default =
+                get_default_session_dir_path(manager.get_cwd(), &agent_dir.to_string_lossy());
+            let path = Path::new(active);
+            if (active == local_default
+                || self
+                    .session()
+                    .with_session_manager_mut(|manager| manager.uses_default_session_dir()))
+                && let Some(root) = path.parent()
+            {
+                return root.to_owned();
+            }
+            return path.to_owned();
+        }
+
+        std::env::var(kiana_core::config::ENV_SESSION_DIR)
+            .ok()
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| kiana_core::config::expand_tilde_path(&dir))
+            .or_else(|| settings.get_session_dir().filter(|dir| !dir.is_empty()))
+            .map_or_else(|| agent_dir.join("sessions"), PathBuf::from)
     }
 
     fn run_sessions_purge(

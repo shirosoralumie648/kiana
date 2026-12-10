@@ -327,7 +327,6 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         "Cycle to previous model",
     );
     add("app.model.select", one("ctrl+l"), "Open model selector");
-    add("app.model.scope", one("alt+s"), "Switch model scope");
     add("app.tools.expand", one("ctrl+o"), "Toggle tool output");
     add(
         "app.thinking.toggle",
@@ -471,6 +470,7 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         one("shift+ctrl+o"),
         "Tree filter: cycle backward",
     );
+    add("app.model.scope", one("alt+s"), "Switch model scope");
     cockpit::append_work_and_cockpit_keybindings(&mut table);
 
     table

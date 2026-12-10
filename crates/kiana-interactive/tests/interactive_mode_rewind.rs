@@ -183,8 +183,9 @@ async fn purge_defaults_to_dry_run_and_apply_moves_to_trash() {
     common::run_local(async {
         let host = common::runtime_host(Default::default()).await;
         let sessions = std::path::Path::new(&host.agent_dir).join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        let expired = sessions.join("expired.jsonl");
+        let other_project = sessions.join("--project--");
+        std::fs::create_dir_all(&other_project).unwrap();
+        let expired = other_project.join("expired.jsonl");
         std::fs::write(&expired, r#"{"type":"session","id":"expired","cwd":"/project","timestamp":"2025-01-01T00:00:00Z"}"#).unwrap();
         std::fs::File::options().write(true).open(&expired).unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
@@ -209,7 +210,7 @@ async fn purge_defaults_to_dry_run_and_apply_moves_to_trash() {
         tokio::task::yield_now().await;
         assert!(!expired.exists());
         assert!(std::fs::read_dir(sessions.join(".trash")).unwrap().any(|run| {
-            run.unwrap().path().join("expired.jsonl").is_file()
+            run.unwrap().path().join("--project--/expired.jsonl").is_file()
         }));
         assert!(mode.chat_render_text().contains("Moved 1 of 1 candidate(s)"));
     }).await;

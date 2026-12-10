@@ -84,6 +84,7 @@ async fn fixture() -> Fixture {
     } = common::runtime_host(common::RuntimeHostOptions {
         cwd: Some(cwd.to_string_lossy().into_owned()),
         agent_settings: Some(json!({"theme": "dark"})),
+        project_trusted: true,
         ..common::RuntimeHostOptions::new()
     })
     .await;
