@@ -12,7 +12,7 @@ use super::defaults::SettingsDefaults;
 use super::schema::{MAX_SAFE_INTEGER, Settings, SettingsInput};
 use super::strict::{
     FieldConstraint, FieldKind, FieldSchema, PERMISSION_MODES, SettingsRecord, continuity_schema,
-    cron_schema, permission_rule_schema, permissions_schema, strict_permissions_schema,
+    cron_schema, strict_permissions_schema,
 };
 
 #[path = "schema_meta/policy.rs"]
@@ -100,7 +100,6 @@ impl SchemaFieldMeta {
         match self.kind {
             SchemaFieldKind::Typed => SettingsInput::field_schema(self.key)
                 .expect("published setting must have an input field schema"),
-            SchemaFieldKind::Permissions => permissions_schema(permission_rule_schema()),
             _ => self.strict_schema(),
         }
     }
@@ -334,6 +333,10 @@ fn json_field(schema: &FieldSchema, default: Option<&Value>) -> Value {
         FieldKind::NumberLiterals(values) => json!({ "type": "number", "enum": values }),
         FieldKind::BoolLiteral(value) => json!({ "type": "boolean", "const": value }),
     };
+    if let Some(FieldConstraint::IntegerRange(min, max)) = schema.constraint {
+        property["minimum"] = json!(min);
+        property["maximum"] = json!(max);
+    }
     if let Some(default) = default {
         property["default"] = default.clone();
     }

@@ -691,16 +691,11 @@ fn system_time_millis(time: SystemTime) -> u64 {
 /// 单个 scope 的运行时：service + 冻结快照 + 权限 gate。
 pub(crate) struct ScopeMemory {
     pub(crate) service: MemoryService,
-    prompt: Mutex<ScopePromptSnapshot>,
+    prompt: Mutex<MemorySession>,
     paths: ScopePaths,
     /// 权限 gate 的动态槽位。`Core::new` 时权限层可能还没启用（CLI
     /// `--permission-mode` 稍后才创建引擎），因此不能把 `None` 固化成 `DenyAllGate`。
     gate: Arc<PermissionGateSlot>,
-}
-
-struct ScopePromptSnapshot {
-    session: MemorySession,
-    summary: Option<String>,
 }
 
 /// 可在运行期注入 `SessionMemoryGate` 的 gate 包装。
@@ -766,10 +761,9 @@ impl ScopeMemory {
         });
         let service = MemoryService::new(store, Arc::clone(&gate) as Arc<dyn MemoryWriteGate>);
         let session = MemorySession::load(service.clone())?;
-        let summary = service.store().read_summary()?;
         let scope = Self {
             service,
-            prompt: Mutex::new(ScopePromptSnapshot { session, summary }),
+            prompt: Mutex::new(session),
             paths,
             gate,
         };
@@ -809,7 +803,7 @@ impl ScopeMemory {
 
     fn prompt_section(&self) -> Option<String> {
         let prompt = lock(&self.prompt);
-        let snapshot = prompt.session.snapshot();
+        let snapshot = prompt.snapshot();
         if snapshot.entries.is_empty() {
             return None;
         }
@@ -817,12 +811,7 @@ impl ScopeMemory {
     }
 
     fn after_compaction(&self) -> MemoryResult<SnapshotChange> {
-        let mut prompt = lock(&self.prompt);
-        let summary = self.service.store().read_summary()?;
-        let mut change = prompt.session.after_compaction()?;
-        change.changed |= prompt.summary != summary;
-        prompt.summary = summary;
-        Ok(change)
+        lock(&self.prompt).after_compaction()
     }
 }
 
@@ -993,7 +982,7 @@ impl SessionMemory {
         Ok(Some(Arc::new(Self {
             project,
             user,
-            recall: Mutex::new(RecallSession::new()),
+            recall: Mutex::new(RecallSession::new().with_workspace(cwd)),
             config: config.clone(),
             writes: writes.clone(),
             cwd: cwd.to_string(),
@@ -1102,7 +1091,7 @@ impl SessionMemory {
     pub(crate) async fn recall(&self, query: &str) -> Option<String> {
         let mut sections = Vec::new();
         for scope in self.project.iter().chain(self.user.iter()) {
-            if let Some(summary) = lock(&scope.prompt).summary.as_ref() {
+            if let Some(summary) = lock(&scope.prompt).snapshot().summary.as_ref() {
                 let escaped = summary
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
@@ -1908,6 +1897,10 @@ fn text_result(text: impl Into<String>) -> AgentToolResult<JsonValue> {
 }
 
 #[cfg(test)]
+#[path = "memory_wiring_tests/recall.rs"]
+mod recall_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use kiana_memory::WriteOpKind;
@@ -2176,21 +2169,6 @@ mod tests {
             let response = self.response.clone();
             Box::pin(async move { response })
         }
-    }
-
-    #[test]
-    fn disabled_options_do_not_create_a_store() {
-        let dir = tempdir().unwrap();
-        let memory = SessionMemory::new(
-            &MemoryWiringOptions::default(),
-            dir.path().to_str().unwrap(),
-            Some(bypass_engine(dir.path())),
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(memory.is_none());
-        assert!(!dir.path().join(".kiana").exists());
     }
 
     #[tokio::test]

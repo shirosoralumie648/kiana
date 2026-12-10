@@ -2,6 +2,9 @@
 
 mod aliases;
 mod collation;
+mod output_language;
+
+pub use output_language::{OutputLanguage, output_language_system_rule};
 
 use aliases::{LANGUAGE_ALIASES, REGION_ALIASES};
 pub use collation::{

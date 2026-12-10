@@ -24,49 +24,58 @@ pub struct FileLock {
 impl FileLock {
     /// 获取独占锁，最多等待 `timeout`。
     pub fn acquire(path: impl AsRef<Path>, timeout: Duration) -> MemoryResult<Self> {
-        let path = path.as_ref().to_path_buf();
+        let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
         }
+        Self::acquire_file(path, timeout, false)
+    }
+
+    /// Acquire a shared lock on an existing store lock file.
+    pub(crate) fn acquire_shared(path: &Path, timeout: Duration) -> MemoryResult<Self> {
+        Self::acquire_file(path, timeout, true)
+    }
+
+    fn acquire_file(path: &Path, timeout: Duration, shared: bool) -> MemoryResult<Self> {
+        let file = if shared {
+            File::open(path)
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        }
+        .map_err(|error| io_error(path, error))?;
         let started = Instant::now();
         loop {
-            match Self::try_acquire(&path) {
-                Ok(Some(lock)) => return Ok(lock),
-                Ok(None) => {}
-                Err(error) => return Err(error),
+            let result = if shared {
+                file.try_lock_shared()
+            } else {
+                file.try_lock()
+            };
+            match result {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: path.into(),
+                        _file: file,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error))
+                    if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(io_error(path, error)),
             }
             let elapsed = started.elapsed();
             if elapsed >= timeout {
                 return Err(MemoryError::LockTimeout {
-                    path,
+                    path: path.into(),
                     waited_ms: duration_millis(elapsed),
                 });
             }
             let remaining = timeout.saturating_sub(elapsed);
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
-        }
-    }
-
-    fn try_acquire(path: &Path) -> MemoryResult<Option<Self>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|error| io_error(path, error))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self {
-                path: path.to_path_buf(),
-                _file: file,
-            })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error))
-                if error.kind() == io::ErrorKind::Interrupted =>
-            {
-                Ok(None)
-            }
-            Err(std::fs::TryLockError::Error(error)) => Err(io_error(path, error)),
         }
     }
 

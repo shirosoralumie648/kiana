@@ -1,6 +1,8 @@
 //! 为 Core 安装 Agent 钩子，处理 Agent 事件、上下文刷新与恢复重放。
 //! 会话运行和恢复入口通过这些方法同步消息、运行状态与遥测。
 
+use kiana_ai::types::AssistantMessageEvent;
+
 use super::*;
 use session_thread::log_bridge_error;
 
@@ -238,31 +240,37 @@ impl Core {
                     *lock(&self.turn_span) = Some(span);
                 }
             }
+            AgentEvent::MessageUpdate {
+                assistant_message_event,
+                ..
+            } => {
+                let meaningful = match assistant_message_event {
+                    AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                        !delta.trim().is_empty()
+                    }
+                    AssistantMessageEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
+                        false
+                    }
+                    AssistantMessageEvent::ToolCallDelta { delta, .. } if !delta.is_empty() => true,
+                    _ => return,
+                };
+                if let Some(tracker) = lock(&self.turn_tracker).as_mut() {
+                    tracker.record_token(meaningful);
+                }
+            }
             AgentEvent::TurnEnd { message, .. } => {
                 let tracker = lock(&self.turn_tracker).take();
-                // 先取出 span，避免 `if let` 的临时 MutexGuard 活到 `finish().await`
-                // 期间（同一 LocalSet 上的其它任务可能在 await 点阻塞拿锁）。
                 let turn_span = lock(&self.turn_span).take();
-                if let Some(span) = turn_span {
-                    let mut attributes = kiana_telemetry::SpanAttributes::new();
-                    if let Some(tracker) = &tracker {
-                        attributes.insert(
-                            "kiana.turn.duration_ms".into(),
-                            kiana_telemetry::AttributeValue::Number(tracker.elapsed_ms()),
-                        );
-                    }
-                    if let AgentMessage::Standard(Message::Assistant(assistant)) = message {
-                        attributes.insert(
-                            "kiana.turn.stop_reason".into(),
-                            kiana_telemetry::AttributeValue::String(stop_reason_label(
-                                assistant.stop_reason,
-                            )),
-                        );
-                    }
-                    span.span().set_attributes(attributes);
-                    span.finish().await;
+                if let Some(tracker) = tracker {
+                    let stop_reason = message
+                        .as_assistant()
+                        .map(|assistant| stop_reason_label(assistant.stop_reason));
+                    self.telemetry
+                        .finish_turn(turn_span, &tracker, stop_reason.as_deref())
+                        .await;
+                } else {
+                    self.telemetry.end_turn();
                 }
-                self.telemetry.end_turn();
             }
             AgentEvent::MessageEnd {
                 message: AgentMessage::Standard(Message::Assistant(assistant)),
@@ -280,6 +288,10 @@ impl Core {
                     }
                     None => (assistant.usage.clone(), None),
                 };
+                let (ttft_ms, ttfm_ms) = lock(&self.turn_tracker)
+                    .as_ref()
+                    .map(|tracker| (tracker.ttft_ms(), tracker.ttfm_ms()))
+                    .unwrap_or_default();
                 let _ = self
                     .telemetry
                     .record_api_call(&ApiCallRecord {
@@ -287,8 +299,8 @@ impl Core {
                         model: assistant.model.clone(),
                         response_model: assistant.response_model.clone(),
                         duration_ms: assistant.duration_ms.unwrap_or(0.0),
-                        ttft_ms: None,
-                        ttfm_ms: None,
+                        ttft_ms,
+                        ttfm_ms,
                         usage,
                         cost_source,
                         stop_reason: Some(stop_reason_label(assistant.stop_reason).to_string()),

@@ -35,6 +35,54 @@ fn accepts(value: Value) -> bool {
     schema::settings_schema_accepts(&value)
 }
 
+#[test]
+fn published_settings_include_memory_bounds_and_permission_aliases() {
+    let source = include_str!("../../../schemas/settings.schema.json");
+    assert_eq!(
+        source,
+        kiana_config::settings::schema_meta::settings_schema_json()
+    );
+    let published: Value = serde_json::from_str(source).unwrap();
+
+    let memory = &published["properties"]["memory"]["anyOf"][1]["properties"];
+    for (path, min, max) in [
+        ("/lockTimeoutMs", 100, 60_000),
+        ("/limits/properties/maxIndexLines", 1, 2_000),
+        ("/limits/properties/maxIndexBytes", 1_024, 1_000_000),
+        ("/limits/properties/maxTotalBytes", 1, 100_000_000),
+        ("/recall/properties/maxSelected", 1, 20),
+        ("/recall/properties/tokenBudget", 200, 32_000),
+        ("/extraction/properties/minSessionAgeMs", 0, 604_800_000),
+        ("/extraction/properties/maxRunsPerDay", 1, 144),
+        (
+            "/extraction/properties/maxBytesPerDay",
+            1_024,
+            1_000_000_000,
+        ),
+    ] {
+        let field = memory.pointer(path).expect(path);
+        assert_eq!(field["type"], "integer", "{path}");
+        assert_eq!(field["minimum"], min, "{path}");
+        assert_eq!(field["maximum"], max, "{path}");
+    }
+    let permissions = &published["properties"]["permissions"]["properties"];
+    assert_eq!(permissions["enableAllProjectMcpServers"]["type"], "boolean");
+    for key in [
+        "blockReadsOutsideWorkingDirectories",
+        "block_reads_outside_working_directories",
+        "blockWritesOutsideWorkingDirectories",
+        "block_writes_outside_working_directories",
+        "denyInsteadOfPrompting",
+        "deny_instead_of_prompting",
+    ] {
+        assert_eq!(
+            permissions[key]["type"],
+            json!(["string", "boolean"]),
+            "{key}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TS: it.each([...]) "validates representative $name documents"（settings.json 行）
 // ---------------------------------------------------------------------------

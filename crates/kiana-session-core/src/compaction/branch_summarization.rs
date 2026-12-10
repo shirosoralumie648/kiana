@@ -46,7 +46,7 @@
 //! 同步更新测试。条目到消息的转换还需按当前约定处理畸形历史数据（空摘要仍生成消息、
 //! 非法时间戳的兜底等），细节见各函数的文档注释。
 
-use crate::messages::{convert_to_llm, create_branch_summary_message};
+use crate::messages::create_branch_summary_message;
 use crate::session_manager::{
     ReadonlySessionManager, SessionEntry, session_entry_to_context_messages,
 };
@@ -59,15 +59,20 @@ use kiana_ai::utils::abort::AbortScope;
 use kiana_ai::utils::retry::{RetryCallbacks, RetryPolicy};
 use kiana_ai::utils::text::content_text_assistant;
 
+use crate::compaction::structured_summary::language::{chinese_was_lost, summary_requires_chinese};
 use crate::compaction::utils::{
     FileOperations, FileValue, compute_file_lists, create_file_ops, escape_boundary_tags,
-    extract_file_ops_from_message, format_file_operations, serialize_conversation,
+    extract_file_ops_from_message, format_file_operations,
 };
 use crate::compaction::{
     CompactionError, build_summarization_context, complete_summarization,
     context_messages_for_entry, entry_from_hook_truthy, estimate_tokens_f64,
     get_summarization_failure,
 };
+
+mod prompt;
+
+use prompt::{BRANCH_SUMMARY_PREAMBLE, render_branch_summary_prompt};
 
 // ============================================================================
 // Types
@@ -133,6 +138,7 @@ pub struct CollectEntriesResult {
 /// `generateBranchSummary` 的参数。
 ///
 /// TS: `branch-summarization.ts#GenerateBranchSummaryOptions`（`signal` 在 TS 里必填）。
+#[derive(Default)]
 pub struct GenerateBranchSummaryOptions {
     /// 用于摘要的模型。
     pub model: Model,
@@ -146,6 +152,8 @@ pub struct GenerateBranchSummaryOptions {
     pub signal: AbortScope,
     /// 可选的自定义摘要指令（空串按缺省处理，与 TS 的真值判断一致）。
     pub custom_instructions: Option<String>,
+    /// Optional output language setting for summary prose.
+    pub output_language: Option<String>,
     /// 为 true 时 `custom_instructions` 替换默认 prompt，而不是追加；自定义指令为空或
     /// 缺失时仍使用默认 prompt。
     pub replace_instructions: Option<bool>,
@@ -485,46 +493,6 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: i64) -> Br
 // Summary Generation
 // ============================================================================
 
-/// 分支摘要前缀（结尾有一个空行）。
-///
-/// TS: `branch-summarization.ts#BRANCH_SUMMARY_PREAMBLE`（UTF-16 长度 103）
-const BRANCH_SUMMARY_PREAMBLE: &str = r#"The user explored a different conversation branch before returning here.
-Summary of that exploration:
-
-"#;
-
-/// 分支摘要 prompt（逐字）。
-///
-/// TS: `branch-summarization.ts#BRANCH_SUMMARY_PROMPT`（UTF-16 长度 689）
-const BRANCH_SUMMARY_PROMPT: &str = r#"Create a structured summary of this conversation branch for context when returning later.
-
-Use this EXACT format:
-
-## Goal
-[What was the user trying to accomplish in this branch?]
-
-## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned]
-- [Or "(none)" if none were mentioned]
-
-## Progress
-### Done
-- [x] [Completed tasks/changes]
-
-### In Progress
-- [ ] [Work that was started but not finished]
-
-### Blocked
-- [Issues preventing progress, if any]
-
-## Key Decisions
-- **[Decision]**: [Brief rationale]
-
-## Next Steps
-1. [What should happen next to continue this work]
-
-Keep each section concise. Preserve exact file paths, function names, and error messages."#;
-
 /// 生成被放弃分支的摘要。
 ///
 /// 中止返回 `{ aborted: true }`，软失败/工具调用返回 `{ error }`；硬失败（与 TS 的 Promise
@@ -555,28 +523,9 @@ pub async fn generate_branch_summary(
         });
     }
 
-    // 先转成 LLM 消息再序列化，避免模型把它当成要继续的对话。
-    let llm_messages = convert_to_llm(&preparation.messages);
-    let conversation = serialize_conversation(&llm_messages);
-
-    // 空串按缺省处理，非空自定义指令可替换或追加。
-    let custom_instructions = options
-        .custom_instructions
-        .as_deref()
-        .filter(|instructions| !instructions.is_empty());
-    let instructions =
-        if options.replace_instructions == Some(true) && custom_instructions.is_some() {
-            custom_instructions.unwrap_or_default().to_string()
-        } else if let Some(custom_instructions) = custom_instructions {
-            format!("{BRANCH_SUMMARY_PROMPT}\n\nAdditional focus: {custom_instructions}")
-        } else {
-            BRANCH_SUMMARY_PROMPT.to_string()
-        };
-    let prompt_text = format!(
-        "<conversation>\n{}\n</conversation>\n\n{}",
-        escape_boundary_tags(&conversation),
-        escape_boundary_tags(&instructions)
-    );
+    let require_chinese =
+        summary_requires_chinese(&preparation.messages, options.output_language.as_deref());
+    let prompt_text = render_branch_summary_prompt(&preparation.messages, options, require_chinese);
 
     // complete_summarization 会设置不缓存并分配新的 session id。
     let request_options = SimpleStreamOptions {
@@ -631,6 +580,17 @@ pub async fn generate_branch_summary(
     }
 
     let summary = content_text_assistant(&response.content, "\n");
+    if require_chinese && chinese_was_lost(&summary) {
+        return Ok(BranchSummaryResult {
+            error: Some(
+                CompactionError::SummaryLanguageChanged {
+                    label: "Branch summarization".to_owned(),
+                }
+                .to_string(),
+            ),
+            ..BranchSummaryResult::default()
+        });
+    }
     let mut summary = format!(
         "{BRANCH_SUMMARY_PREAMBLE}{}",
         escape_boundary_tags(&summary)
@@ -651,31 +611,4 @@ pub async fn generate_branch_summary(
         aborted: None,
         error: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn units(text: &str) -> usize {
-        text.encode_utf16().count()
-    }
-
-    #[test]
-    fn branch_summary_preamble_is_byte_exact() {
-        assert_eq!(units(BRANCH_SUMMARY_PREAMBLE), 103);
-        assert_eq!(BRANCH_SUMMARY_PREAMBLE.len(), 103);
-        assert!(BRANCH_SUMMARY_PREAMBLE.ends_with("\n\n"));
-    }
-
-    #[test]
-    fn branch_summary_prompt_is_byte_exact() {
-        assert_eq!(units(BRANCH_SUMMARY_PROMPT), 689);
-        assert_eq!(BRANCH_SUMMARY_PROMPT.len(), 689);
-        assert!(
-            BRANCH_SUMMARY_PROMPT
-                .starts_with("Create a structured summary of this conversation branch")
-        );
-        assert!(BRANCH_SUMMARY_PROMPT.ends_with("error messages."));
-    }
 }

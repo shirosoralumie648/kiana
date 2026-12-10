@@ -509,8 +509,7 @@ impl MemoryService {
     pub fn snapshot(&self) -> MemoryResult<MemorySnapshot> {
         self.ensure_enabled()?;
         let now = now_millis();
-        let snapshot = self.store.load_prompt_snapshot(now)?;
-        let summary = self.store.read_summary()?;
+        let (snapshot, summary) = self.store.load_prompt_snapshot(now)?;
         Ok(MemorySnapshot::from_store(snapshot, summary, now))
     }
 

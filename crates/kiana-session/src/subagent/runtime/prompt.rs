@@ -1,3 +1,5 @@
+use kiana_resources::system_prompt::{DYNAMIC_BOUNDARY, OutputLanguage};
+
 use super::*;
 
 impl SubagentParentContext {
@@ -60,11 +62,15 @@ impl SubagentRuntime {
         outcome.blocking_error().map(str::to_owned)
     }
 
+    pub(in crate::subagent) fn output_language(&self) -> Option<&str> {
+        self.parent.output_language.as_deref()
+    }
+
     /// 依次拼接定义提示词、预加载技能和允许继承的项目指令。
     pub fn system_prompt(&self) -> String {
         let mut prompt = self.definition.prompt.clone();
-        if let Some(language) = &self.parent.output_language {
-            crate::work_pm_v2::roles::bind_output_language(&self.definition, &mut prompt, language);
+        if let Some(language) = self.output_language() {
+            bind_output_language(&mut prompt, OutputLanguage::from(language));
         }
         for name in &self.definition.skills {
             if let Some(skill) = self.parent.skills.iter().find(|skill| skill.name() == name)
@@ -85,4 +91,32 @@ impl SubagentRuntime {
         }
         prompt
     }
+}
+
+/// A layered definition already has an output-language slot beside its role charter.
+fn bind_output_language(prompt: &mut String, language: OutputLanguage<'_>) {
+    let rule = language.system_rule();
+    let boundary = prompt.find(DYNAMIC_BOUNDARY).unwrap_or(0);
+    let open = "<output_language>\n";
+    let top_level_open = "\n<output_language>\n";
+    let close = "\n</output_language>";
+    let start = if prompt[boundary..].starts_with(open) {
+        Some(boundary + open.len())
+    } else {
+        prompt[boundary..]
+            .find(top_level_open)
+            .map(|offset| boundary + offset + top_level_open.len())
+    };
+    if let Some(start) = start
+        && let Some(end) = prompt[start..].find(close)
+    {
+        prompt.replace_range(start..start + end, &rule);
+        return;
+    }
+    if !prompt.is_empty() {
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(open);
+    prompt.push_str(&rule);
+    prompt.push_str(close);
 }

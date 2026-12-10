@@ -18,7 +18,7 @@ use crate::compaction::pruning::tool_result_text;
 use crate::compaction::ptl::{MAX_PTL_RETRIES, paired_message_boundaries, retry_head_start};
 use crate::compaction::structured_summary::evidence::{media_handles, message_anchor};
 use crate::compaction::structured_summary::finalize_summary;
-use crate::compaction::structured_summary::language::{chinese_was_lost, clearly_chinese};
+use crate::compaction::structured_summary::language::{chinese_was_lost, summary_requires_chinese};
 use crate::compaction::utils::{
     SUMMARIZATION_SYSTEM_PROMPT, escape_boundary_tags, prefix_within_tokens, serialize_conversation,
 };
@@ -46,6 +46,7 @@ pub(crate) struct SummaryRequest<'a> {
     pub callbacks: Option<RetryCallbacks>,
     pub label: &'static str,
     pub structured: bool,
+    pub output_language: Option<&'a str>,
 }
 
 struct WindowHistory<'a> {
@@ -317,7 +318,8 @@ pub(crate) async fn fold_summary(
     render_prompt: impl Fn(&str, Option<&str>) -> String,
 ) -> Result<SummaryWithUsage, CompactionError> {
     let history = WindowHistory::new(messages, request.structured);
-    let chinese_input = request.structured && clearly_chinese(messages);
+    let chinese_input =
+        request.structured && summary_requires_chinese(messages, request.output_language);
     let mut carry = previous
         .filter(|summary| !summary.trim().is_empty())
         .map(|text| escape_boundary_tags(text).into_owned());
@@ -361,7 +363,8 @@ pub(crate) async fn fold_summary(
                 let text = content_text_assistant(&response.content, "\n");
                 if chinese_input
                     && response.stop_reason != StopReason::Aborted
-                    && chinese_was_lost(&messages[cursor..end], &text)
+                    && chinese_was_lost(&text)
+                    && summary_requires_chinese(&messages[cursor..end], request.output_language)
                 {
                     return Err(CompactionError::SummaryLanguageChanged {
                         label: request.label.to_owned(),

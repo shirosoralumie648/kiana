@@ -23,36 +23,50 @@ impl MemoryStore {
 
     /// Read the active view as of the supplied time, retaining archived topics for management.
     pub fn load_snapshot_at(&self, now_ms: u64) -> MemoryResult<StoreSnapshot> {
-        self.snapshot_at(now_ms, false)
+        self.with_read_lock(|back_up_corrupt| self.snapshot_at(now_ms, false, back_up_corrupt))
     }
 
-    pub(crate) fn load_prompt_snapshot(&self, now_ms: u64) -> MemoryResult<StoreSnapshot> {
-        self.snapshot_at(now_ms, true)
+    pub(crate) fn load_prompt_snapshot(
+        &self,
+        now_ms: u64,
+    ) -> MemoryResult<(StoreSnapshot, Option<String>)> {
+        self.with_read_lock(|back_up_corrupt| {
+            let snapshot = self.snapshot_at(now_ms, true, back_up_corrupt)?;
+            Ok((snapshot, self.read_summary_locked()?))
+        })
     }
 
-    fn snapshot_at(&self, now_ms: u64, for_prompt: bool) -> MemoryResult<StoreSnapshot> {
-        self.verify_disk_binding(false)?;
+    fn snapshot_at(
+        &self,
+        now_ms: u64,
+        for_prompt: bool,
+        back_up_corrupt: bool,
+    ) -> MemoryResult<StoreSnapshot> {
         let ParsedIndex {
             revision,
             mut entries,
             warnings,
-        } = self.read_index_optional()?.unwrap_or_else(|| ParsedIndex {
-            revision: 0,
-            entries: Vec::new(),
-            warnings: Vec::new(),
-        });
-        entries.retain(|item| match self.read_entry(&item.id) {
-            Ok(entry) => {
-                self.indexable_at(&entry, now_ms)
-                    && (!for_prompt
-                        || (entry.is_active_at(now_ms)
-                            && entry.references.is_empty()
-                            && entry.state_anchors.is_none()
-                            && entry.volatility == MemoryVolatility::Static))
+        } = self
+            .read_index_optional(back_up_corrupt)?
+            .unwrap_or_else(|| ParsedIndex {
+                revision: 0,
+                entries: Vec::new(),
+                warnings: Vec::new(),
+            });
+        entries.retain(|item| {
+            match self.read_entry_with_backup(&item.id, back_up_corrupt) {
+                Ok(entry) => {
+                    self.indexable_at(&entry, now_ms)
+                        && (!for_prompt
+                            || (entry.is_active_at(now_ms)
+                                && entry.references.is_empty()
+                                && entry.state_anchors.is_none()
+                                && entry.volatility == MemoryVolatility::Static))
+                }
+                // Preserve compatibility with index-only files in the management view.
+                Err(MemoryError::EntryNotFound(_)) => !for_prompt,
+                Err(_) => false,
             }
-            // Preserve compatibility with index-only files in the management view.
-            Err(MemoryError::EntryNotFound(_)) => !for_prompt,
-            Err(_) => false,
         });
         let rendered = render_index_with_warning(
             &entries,
@@ -103,7 +117,7 @@ impl MemoryStore {
                 Err(error) => return Err(error),
             },
         };
-        let loaded = self.load_entries()?;
+        let loaded = self.load_entries_locked()?;
         let scan_errors = loaded.scan_errors(self);
         let mut index_entries = self.index_entries_at(loaded.entries, now_ms);
         let mut rendered = render_index(&index_entries, revision, &self.config.limits);
@@ -139,7 +153,7 @@ impl MemoryStore {
         })
     }
 
-    fn read_index_optional(&self) -> MemoryResult<Option<ParsedIndex>> {
+    fn read_index_optional(&self, back_up_corrupt: bool) -> MemoryResult<Option<ParsedIndex>> {
         let path = &self.paths.index_path;
         let Some(bytes) = read_optional(path)? else {
             return Ok(None);
@@ -148,7 +162,7 @@ impl MemoryStore {
             .map(Some)
             .map_err(|mut error| {
                 if let MemoryError::CorruptIndex { backup, .. } = &mut error
-                    && self.config.writes_enabled()
+                    && back_up_corrupt
                 {
                     *backup = backup_file(path);
                 }
@@ -157,7 +171,7 @@ impl MemoryStore {
     }
 
     pub(super) fn read_index_for_write(&self) -> MemoryResult<Option<ParsedIndex>> {
-        self.read_index_optional()
+        self.read_index_optional(self.config.writes_enabled())
     }
 
     /// Rank before truncation using explicit activity time or the persisted topic's mtime.

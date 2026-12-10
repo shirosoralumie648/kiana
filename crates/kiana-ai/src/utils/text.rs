@@ -30,6 +30,80 @@ use crate::types::{
     AssistantContentBlock, SystemContent, SystemMessage, UserContent, UserContentBlock,
 };
 
+/// Separates reusable host instructions from per-turn content in the system prompt.
+pub const DYNAMIC_BOUNDARY: &str = "<!-- KIANA_SYSTEM_PROMPT_DYNAMIC_BOUNDARY -->";
+
+/// 系统提示段的稳定性层级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTier {
+    /// 全局前缀中的内置契约、`preamble` 和 `docs`。
+    GlobalStatic,
+    /// 会话配置中的 `tools` 和 `rules`。
+    SessionStatic,
+    /// 工作区上下文、机器路径以及其他动态段。
+    Dynamic,
+}
+
+impl CacheTier {
+    /// 根据段名查询层级。独立的边界标记没有层级。
+    pub fn for_section(name: &str) -> Option<Self> {
+        match name {
+            "preamble" | "mode_contract" | "truth_and_cockpit" | "docs" => Some(Self::GlobalStatic),
+            "tools" | "rules" => Some(Self::SessionStatic),
+            DYNAMIC_BOUNDARY => None,
+            _ => Some(Self::Dynamic),
+        }
+    }
+}
+
+const LAYERED_PROMPT_ORDER: &[(&str, u8)] = &[
+    ("mode_contract", 1),
+    ("truth_and_cockpit", 2),
+    ("tools", 3),
+    ("rules", 3),
+    ("docs", 3),
+    (DYNAMIC_BOUNDARY, 0),
+    ("role_template", 4),
+    ("role_charter", 4),
+    ("workflow_node", 4),
+    ("addendum", 4),
+    ("output_language", 4),
+    ("project_context", 5),
+    ("skills", 6),
+    ("cwd", 7),
+    ("git_status", 7),
+    ("memory", 7),
+    ("planning", 7),
+    ("docs_paths", 7),
+];
+
+fn layered_prompt_section_index(name: &str) -> usize {
+    LAYERED_PROMPT_ORDER
+        .iter()
+        .position(|(section, _)| *section == name)
+        .unwrap_or(LAYERED_PROMPT_ORDER.len())
+}
+
+/// The display layer for a compiled system prompt section.
+pub fn layered_prompt_section_layer(name: &str) -> u8 {
+    LAYERED_PROMPT_ORDER
+        .get(layered_prompt_section_index(name))
+        .map_or(7, |(_, layer)| *layer)
+}
+
+/// Orders a layered section map for rendering and for individual transcript updates.
+pub fn order_layered_prompt_sections<T>(sections: &mut indexmap::IndexMap<String, T>) {
+    sections.sort_by_key(|name, _| layered_prompt_section_index(name));
+}
+
+/// Remove the boundary and the separator beside it. An unmarked prompt is all static.
+pub(crate) fn split_system_prompt(text: &str) -> (&str, &str) {
+    text.split_once(DYNAMIC_BOUNDARY)
+        .map_or((text, ""), |(prefix, suffix)| {
+            (prefix.trim_end(), suffix.trim_start())
+        })
+}
+
 /// 内容块中参与文本提取的两种来源。
 ///
 /// 这是一个借用视图：调用方把不同内容类型的块映射成 `Text(&str)` 或 `Other`，再由
@@ -189,7 +263,18 @@ fn js_array_index(key: &str) -> Option<u64> {
 pub fn get_system_message_text(message: &SystemMessage) -> String {
     let mut parts = vec![content_text_system(&message.content, "\n")];
     if let Some(sections) = &message.sections {
-        for name in js_object_ordered_keys(sections.keys().map(String::as_str)) {
+        let mut names = js_object_ordered_keys(sections.keys().map(String::as_str));
+        if sections.contains_key("mode_contract") && sections.contains_key(DYNAMIC_BOUNDARY) {
+            // Replay inserts new sections at the end. Render them in their declared
+            // order without changing the first system message or extension-visible updates.
+            names.sort_by_key(|name| {
+                (
+                    name.as_str() != "preamble",
+                    layered_prompt_section_index(name),
+                )
+            });
+        }
+        for name in names {
             if let Some(Some(text)) = sections.get(&name) {
                 parts.push(text.clone());
             }

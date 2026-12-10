@@ -39,8 +39,10 @@ impl LspServerManager {
         path: &Path,
         cancellation: &CancellationToken,
     ) -> Vec<ServerResult<Arc<LspClient>>> {
-        self.for_file_all(path, cancellation, None, |client| async move { Ok(client) })
-            .await
+        self.for_file_all(path, cancellation, None, true, |client| async move {
+            Ok(client)
+        })
+        .await
     }
 
     /// Sends a document request to every matching server and preserves each server's outcome.
@@ -53,7 +55,7 @@ impl LspServerManager {
     ) -> Vec<ServerResult<Value>> {
         let (path_for_request, method, token) =
             (path.to_owned(), method.to_owned(), cancellation.clone());
-        self.for_file_all(path, cancellation, None, move |client| {
+        self.for_file_all(path, cancellation, None, true, move |client| {
             let (path, method, params, token) = (
                 path_for_request.clone(),
                 method.clone(),
@@ -87,19 +89,19 @@ impl LspServerManager {
                     .await
             }
         };
-        if self.config.servers.is_empty() {
-            self.for_file_all(path, cancellation, Some(timeout), run)
-                .await
-        } else {
-            self.run_for_file(
-                path,
-                self.configured_servers_for_file(path),
-                cancellation,
-                Some(timeout),
-                run,
-            )
-            .await
-        }
+        let discover_unconfigured = self
+            .config
+            .servers
+            .values()
+            .all(|server| server.command.trim().is_empty());
+        self.for_file_all(
+            path,
+            cancellation,
+            Some(timeout),
+            discover_unconfigured,
+            run,
+        )
+        .await
     }
 
     fn configured_servers_for_file(&self, path: &Path) -> Vec<(String, Launch)> {
@@ -117,6 +119,7 @@ impl LspServerManager {
         path: &Path,
         cancellation: &CancellationToken,
         timeout: Option<Duration>,
+        discover_unconfigured: bool,
         run: impl Fn(Arc<LspClient>) -> F + Send + Sync + Clone + 'static,
     ) -> Vec<ServerResult<T>> {
         let mut configs = self.configured_servers_for_file(path);
@@ -124,8 +127,9 @@ impl LspServerManager {
             path,
             &self.workspace_root,
             self.discovery_policy,
+            &self.config,
             |name| {
-                self.config.servers.contains_key(name)
+                (!discover_unconfigured && !self.config.servers.contains_key(name))
                     || self
                         .config
                         .servers
@@ -137,7 +141,13 @@ impl LspServerManager {
         configs.extend(discovered.into_iter().map(|(name, config)| {
             (
                 name.to_owned(),
-                Launch::discovered(config, name, path, self.discovery_policy),
+                Launch::discovered(
+                    config,
+                    name,
+                    path,
+                    self.discovery_policy,
+                    Arc::clone(&self.config),
+                ),
             )
         }));
         self.run_for_file(path, configs, cancellation, timeout, run)
@@ -204,7 +214,10 @@ impl LspServerManager {
             .map(|(id, active)| (id.clone(), active.launch.clone()))
             .collect();
         for (name, config) in &self.config.servers {
-            if !config.disabled && !configs.iter().any(|(id, _)| &id.name == name) {
+            if !config.disabled
+                && !config.command.trim().is_empty()
+                && !configs.iter().any(|(id, _)| &id.name == name)
+            {
                 configs.push((
                     ServerId {
                         name: name.clone(),

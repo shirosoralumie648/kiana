@@ -15,6 +15,7 @@ use crate::subagent::task_tool::{
 };
 use crate::subagent::work_store::WorkHeader;
 use crate::subagent::{RunId, WorkEvent, WorkEventKind, WorkEventSink, WorkId, WorkOptions};
+use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::types::{AgentToolError, BoxFuture};
 use tokio::sync::{mpsc, watch};
 
@@ -39,6 +40,10 @@ struct SessionThreadToolExecute {
 }
 
 impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.inner.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,

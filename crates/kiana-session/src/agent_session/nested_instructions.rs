@@ -61,7 +61,7 @@ impl Core {
         let Some(path) = state.pending_read_paths.remove(tool_call_id) else {
             return;
         };
-        if is_error {
+        if is_error || self.remote_tools.is_some() {
             return;
         }
         let Some(loader) = self.resource_loader_id.and_then(lookup_loader) else {

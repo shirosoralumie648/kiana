@@ -257,7 +257,7 @@ pub(super) async fn reconnect(
     let result = connection.reconnect().await;
     let _ = ready_sender.send(true);
     if attempt.is_some_and(|attempt| start_is_current(state, name, attempt)) {
-        register_tools_if_ready(&local.kiana, state);
+        register_tools_if_ready(&local.api(), state);
     }
     result.err().map(|error| error.to_string())
 }
@@ -336,7 +336,7 @@ pub(super) fn set_enabled(
             }
             None => None,
         };
-        register_tools(&local.kiana, &state);
+        register_tools(&local.api(), &state);
         emit_change(&local);
         let Some((closing_id, closing_receiver)) = closing else {
             return Box::pin(async { None });
@@ -396,7 +396,7 @@ pub(super) fn set_exposure(
     if failed.is_some() {
         return failed;
     }
-    register_tools(&local.kiana, state);
+    register_tools(&local.api(), state);
     emit_change(local);
     None
 }

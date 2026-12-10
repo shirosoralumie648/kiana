@@ -31,7 +31,7 @@ pub(super) fn install_prompt_updates(
     state: SharedState,
     startup_wait_ms: u64,
 ) {
-    let kiana = Arc::clone(&local.kiana);
+    let kiana = local.api();
     let _ = kiana.on(
         ExtensionEventKind::BeforeAgentStart,
         standard_handler(move |_, ctx| {
@@ -39,7 +39,10 @@ pub(super) fn install_prompt_updates(
             let state = Arc::clone(&state);
             async move {
                 wait_for_direct_servers(&local, &state, ctx.as_ref(), startup_wait_ms).await;
-                sort_registered_mcp_declarations(&local.kiana, &state);
+                let Some(api) = local.live_api() else {
+                    return Ok(None);
+                };
+                sort_registered_mcp_declarations(&api, &state);
                 let (listings, instructions) = prompt_snapshot(&state);
                 let message = instruction_update(
                     &mut local.announced_instructions.borrow_mut(),

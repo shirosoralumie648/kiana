@@ -2,6 +2,7 @@ use serde_json::{Map, Value, json};
 
 use super::CacheSemantics;
 use crate::types::{CacheRetention, Model, StreamOptions};
+use crate::utils::text::{DYNAMIC_BOUNDARY, split_system_prompt};
 
 tokio::task_local! {
     static SUPPRESS_POLICY_BREAKPOINTS: ();
@@ -52,6 +53,26 @@ pub(crate) fn count_cache_breakpoints(value: &Value) -> usize {
     count
 }
 
+/// Emit the stable prefix as a single cacheable block and leave the turn-local suffix unmarked.
+pub(crate) fn explicit_cache_system_blocks(
+    text: &str,
+    cache_control: Option<&Value>,
+) -> Vec<Value> {
+    let (prefix, suffix) = split_system_prompt(text);
+    let mut blocks = Vec::with_capacity(2);
+    if !prefix.is_empty() {
+        let mut block = json!({ "type": "text", "text": prefix });
+        if let Some(cache_control) = cache_control {
+            block["cache_control"] = cache_control.clone();
+        }
+        blocks.push(block);
+    }
+    if !suffix.is_empty() {
+        blocks.push(json!({ "type": "text", "text": suffix }));
+    }
+    blocks
+}
+
 /// Add fallback breakpoints to a payload whose adapter does not own placement.
 ///
 /// Existing markers consume the budget and retain all fields. Requests with adapter-managed
@@ -96,23 +117,50 @@ const LOOKBACK_BLOCKS: usize = 20;
 fn mark_messages(messages: &mut [Value], budget: usize) -> usize {
     let mut added = 0;
     let offsets = cumulative_block_offsets(messages);
-    if let Some(primary) = messages.iter().rposition(has_cacheable_content) {
+    let conversation_block = |message: &Value| {
+        !matches!(
+            message.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) && has_cacheable_content(message)
+    };
+    if let Some(primary) = messages.iter().rposition(conversation_block) {
         added += usize::from(mark_last_content_block(&mut messages[primary]));
         let target = offsets[primary].saturating_sub(LOOKBACK_BLOCKS);
         if added < budget
             && let Some(secondary) = (0..primary)
                 .rev()
-                .find(|&index| offsets[index] <= target && has_cacheable_content(&messages[index]))
+                .find(|&index| offsets[index] <= target && conversation_block(&messages[index]))
         {
             added += usize::from(mark_last_content_block(&mut messages[secondary]));
         }
     }
     if added < budget
-        && let Some(system) = messages
-            .iter_mut()
-            .find(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+        && let Some(system) = messages.iter_mut().find(|message| {
+            matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("system" | "developer")
+            )
+        })
     {
-        added += usize::from(mark_last_content_block(system));
+        if let Some(text) = system
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|text| text.contains(DYNAMIC_BOUNDARY))
+        {
+            let cache_control = json!({ "type": "ephemeral" });
+            let blocks = explicit_cache_system_blocks(text, Some(&cache_control));
+            added += usize::from(
+                blocks
+                    .first()
+                    .is_some_and(|block| has_marker(block.as_object())),
+            );
+            system["content"] = Value::Array(blocks);
+        } else if system
+            .get("content")
+            .is_none_or(|content| count_cache_breakpoints(content) == 0)
+        {
+            added += usize::from(mark_last_content_block(system));
+        }
     }
     added
 }

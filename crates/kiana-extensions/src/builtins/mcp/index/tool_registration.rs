@@ -322,7 +322,7 @@ pub(super) fn ensure_discovery_active(
     if !needs_codemode && !needs_tool_search {
         return;
     }
-    let kiana = &local.kiana;
+    let kiana = &local.api();
     let tools = kiana.get_all_tools();
     let has_reaching_tool = |name: &str| {
         tools

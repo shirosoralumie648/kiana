@@ -1,6 +1,9 @@
 //! Durable state owned by the Work command reducer and shared by both ledger formats.
 
+mod acceptance_proof;
 mod payload;
+
+pub use acceptance_proof::WorkAcceptanceProof;
 
 use std::collections::BTreeMap;
 
@@ -113,6 +116,8 @@ pub struct WorkAcceptance {
     pub override_reason: Option<String>,
     #[serde(default)]
     pub superseded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<WorkAcceptanceProof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

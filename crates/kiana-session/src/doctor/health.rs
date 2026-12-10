@@ -26,7 +26,12 @@ pub(super) fn lsp_health(layers: &ConfigLayers, cwd: &Path) -> LspHealth {
         .unwrap_or_default();
     let mut configured = 0;
     let mut available = 0;
-    for server in options.servers.iter().filter(|server| !server.disabled) {
+    for server in options
+        .named_servers
+        .values()
+        .chain(&options.servers)
+        .filter(|server| !server.disabled && !server.command.trim().is_empty())
+    {
         configured += 1;
         let inherited_path = std::env::var_os("PATH");
         let path = server

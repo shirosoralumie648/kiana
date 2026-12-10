@@ -153,6 +153,40 @@ async fn assert_completed(outcome: &SubagentRunOutcome) {
 }
 
 #[tokio::test]
+async fn child_startup_sets_the_shared_budget_model_before_requesting() {
+    use kiana_agent_core::budget::{BudgetConfig, budget_handle};
+
+    common::run(async {
+        let harness = common::create_harness(common::HarnessOptions::default()).await;
+        let mut model = harness.agent.model();
+        model.cost.input = 1.0;
+        let budget = budget_handle(
+            BudgetConfig::new().with_max_cost_usd(1.0),
+            &Model::default(),
+        );
+        harness.agent.set_budget(Some(Arc::clone(&budget)));
+        assert!(budget.lock().unwrap().cost_unknown());
+
+        harness.set_responses(vec![FauxResponseStep::message_factory(move |_| {
+            assert!(!budget.lock().unwrap().cost_unknown());
+            std::future::ready(faux_assistant_message("done", Default::default()))
+        })]);
+        let runtime = Arc::new(
+            harness
+                .session
+                .prepare_subagent(general_purpose(), SubagentRuntimeOptions::default())
+                .unwrap(),
+        );
+        let outcome = run_subagent(runtime, run_options(model, "answer"))
+            .await
+            .unwrap();
+        assert_completed(&outcome).await;
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn runner_drives_the_model_loop_and_collects_terminal_usage_receipts() {
     let (faux, model) = registration();
     faux.set_responses(vec![

@@ -106,7 +106,7 @@ use crate::utils::openrouter_cost::{
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::streaming_json::ToolCallArgumentsStream;
-use crate::utils::text::{get_system_message_text, render_system_message_update};
+use crate::utils::text::{DYNAMIC_BOUNDARY, get_system_message_text, render_system_message_update};
 use crate::utils::transcript::{
     TranscriptToolSupport, get_declared_tools, resolve_transcript, resolve_transcript_tools,
 };
@@ -1003,7 +1003,7 @@ fn add_cache_control_to_message(message: &mut Map<String, Value>, cache_control:
 /// `applyAnthropicCacheControl(messages, tools, cacheControl)`。
 ///
 /// 固定放置三个断点，分别对应 prompt 的稳定前缀与会话尾部：
-/// 1. 第一条 system/developer 消息的最后一个 text 片段；
+/// 1. 第一条 system/developer 消息的稳定文本前缀；
 /// 2. 最后一个工具定义（在工具对象上直接加 `cache_control` 字段）；
 /// 3. 从后往前第一条能挂上断点的 user/assistant/tool 消息。
 ///
@@ -1023,7 +1023,19 @@ fn apply_anthropic_cache_control(
             message.get("role").and_then(Value::as_str),
             Some("system") | Some("developer")
         ) {
-            add_cache_control_to_text_content(message, cache_control);
+            if let Some(text) = message
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| text.contains(DYNAMIC_BOUNDARY))
+            {
+                let blocks = crate::request_policy::cache::explicit_cache_system_blocks(
+                    text,
+                    Some(cache_control),
+                );
+                message.insert("content".into(), Value::Array(blocks));
+            } else {
+                add_cache_control_to_text_content(message, cache_control);
+            }
             break;
         }
     }

@@ -31,6 +31,8 @@
 //! `flush()` 把内部记录（若有内存 store）转交给可选的 [`OtlpExporter`] 并导出；导出失败
 //! 只体现在 [`ExportOutcome`] 里，不影响调用方。
 
+mod turn;
+
 use std::sync::{Arc, Mutex};
 
 use kiana_ai::types::Usage;
@@ -602,37 +604,8 @@ impl SessionTelemetry {
         stop_reason: &str,
     ) -> Result<(), TelemetryError> {
         let turn = self.begin_turn(turn_index, "").await?;
-        turn.span().set_attributes({
-            let mut attributes = SpanAttributes::new();
-            attributes.insert(
-                "kiana.turn.stop_reason".into(),
-                AttributeValue::String(stop_reason.to_string()),
-            );
-            attributes.insert(
-                "kiana.turn.duration_ms".into(),
-                AttributeValue::Number(tracker.elapsed_ms()),
-            );
-            attributes
-        });
-        if let Some(ttft) = tracker.ttft_ms() {
-            turn.span().set_attributes({
-                let mut attributes = SpanAttributes::new();
-                attributes.insert("kiana.turn.ttft_ms".into(), AttributeValue::Number(ttft));
-                attributes
-            });
-            self.record_histogram(names::TURN_TTFT_MS, "ms", ttft, SpanAttributes::new());
-        }
-        if let Some(ttfm) = tracker.ttfm_ms() {
-            turn.span().set_attributes({
-                let mut attributes = SpanAttributes::new();
-                attributes.insert("kiana.turn.ttfm_ms".into(), AttributeValue::Number(ttfm));
-                attributes
-            });
-            self.record_histogram(names::TURN_TTFM_MS, "ms", ttfm, SpanAttributes::new());
-        }
-        self.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
-        turn.finish().await;
-        self.end_turn();
+        self.finish_turn(Some(turn), tracker, Some(stop_reason))
+            .await;
         Ok(())
     }
 

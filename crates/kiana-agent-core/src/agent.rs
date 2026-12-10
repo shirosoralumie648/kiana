@@ -903,6 +903,9 @@ impl Agent {
 
     /// `state.model = model`。
     pub fn set_model(&self, model: Model) {
+        if let Some(budget) = self.budget() {
+            lock(&budget).on_model_changed(&model);
+        }
         lock(&self.inner.state).model = Some(model);
     }
 

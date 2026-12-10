@@ -579,7 +579,9 @@ impl Core {
             let mut base = lock(&self.base_tool_definitions);
             base.clear();
             base.extend(definitions);
-            base.extend(self.task_tool_definitions());
+            if self.remote_tools.is_none() {
+                base.extend(self.task_tool_definitions());
+            }
         }
         if self.is_agent_run_active.load(Ordering::SeqCst) {
             self.pending_tool_refresh.store(true, Ordering::SeqCst);

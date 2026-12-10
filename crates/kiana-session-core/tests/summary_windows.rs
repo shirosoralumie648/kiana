@@ -236,3 +236,34 @@ async fn existing_session_summary_entry_falls_back_after_hard_provider_overflow(
     assert!(result.summary.contains("Keep the primary task"));
     assert!(result.summary.contains("Preserve task state"));
 }
+
+#[tokio::test]
+async fn structured_summary_uses_the_locked_language_instead_of_the_source() {
+    let (stream, requests) = mock(0, false);
+    let preparation = CompactionPreparation {
+        first_kept_entry_id: "kept".into(),
+        messages_to_summarize: vec![user("整理此前讨论的工程决策。".into())],
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 100,
+        previous_summary: None,
+        file_ops: Default::default(),
+        settings: Default::default(),
+    };
+    let result = compact_with_structured_template(
+        &preparation,
+        &CompactModelOptions {
+            model: bounded_model(),
+            stream_fn: Some(stream),
+            output_language: Some("en".into()),
+            ..CompactModelOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let recorded = requests.lock().unwrap();
+    let language_rule = kiana_core::locale::OutputLanguage::from("en").system_rule();
+    assert!(recorded[0].prompt.contains(&language_rule));
+    assert!(result.summary.contains("checkpoint-1"));
+    assert!(result.usage.is_some());
+}

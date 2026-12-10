@@ -228,6 +228,7 @@ impl Core {
             api_key: request.api_key.clone(),
             headers: request.headers.clone(),
             custom_instructions,
+            output_language: Some(self.output_language()),
             signal: Some(abort_scope_from_token(&signal)),
             thinking_level: Some(request.thinking_level),
             stream_fn: Some(

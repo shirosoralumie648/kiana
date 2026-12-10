@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::agent::{Agent, AgentInitialState, AgentOptions};
 use kiana_agent_core::types::{
     AgentMessage, AgentTool, AgentToolError, AgentToolExecute, AgentToolResult,
@@ -125,11 +126,16 @@ pub struct SubagentIsolationOutcome {
 /// 直接克隆 `AgentTool` 会让 agent loop 绕过子代理的 allow/deny 与权限引擎；包一层后
 /// schema / `prepareArguments` 不变，执行统一走运行时。
 struct SubagentToolExecute {
+    inner: Arc<dyn AgentToolExecute>,
     runtime: Arc<SubagentRuntime>,
     tool_name: String,
 }
 
 impl AgentToolExecute for SubagentToolExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.inner.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -153,6 +159,7 @@ impl AgentToolExecute for SubagentToolExecute {
 fn wrap_tool(tool: &AgentTool, runtime: &Arc<SubagentRuntime>) -> AgentTool {
     let mut wrapped = tool.clone();
     wrapped.execute = Arc::new(SubagentToolExecute {
+        inner: Arc::clone(&tool.execute),
         runtime: Arc::clone(runtime),
         tool_name: tool.name.clone(),
     });
@@ -292,10 +299,20 @@ pub async fn run_subagent(
         .map_err(|error| SubagentError::Agent {
             message: error.to_string(),
         })?;
+    let shared_budget = runtime.parent().shared_budget.clone();
+    if let Some(budget) = &shared_budget {
+        budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .on_model_changed(&options.model);
+    }
     let agent = Agent::new(AgentOptions {
         initial_state: Some(state),
-        stream_fn: Some(request::resilient_stream(stream)),
-        budget: runtime.parent().shared_budget.clone(),
+        stream_fn: Some(request::resilient_stream(
+            stream,
+            runtime.output_language().map(str::to_owned),
+        )),
+        budget: shared_budget,
         // 子 Agent 是独立实例：父会话的凭据解析器（轮换/过期 token）必须一并继承。
         get_api_key: runtime.parent().get_api_key.clone(),
         session_id: Some(

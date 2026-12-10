@@ -32,7 +32,7 @@
 use std::sync::Arc;
 
 use kiana_agent_core::{
-    AgentToolError, AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode,
+    AgentToolError, AgentToolResult, AgentToolUpdateCallback, ConcurrencySafety, ToolExecutionMode,
 };
 use kiana_ai::types::{ConstrainedSampling, JsonValue};
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,11 @@ pub type PrepareArgumentsFn = Arc<dyn Fn(&mut JsonValue) -> Option<JsonValue> + 
 ///
 /// 返回 [`BoxFuture`]（`Send`）：工具执行会跨进 `kiana-tools`/`kiana-session` 的 async 管线。
 pub trait ToolDefinitionExecute: Send + Sync {
+    /// Classifies a tool call for concurrent execution, when known from its arguments.
+    fn concurrency_safety(&self, _params: &JsonValue) -> Option<ConcurrencySafety> {
+        None
+    }
+
     /// 执行工具。
     ///
     /// - `tool_call_id`：本次调用的稳定 id，用于日志/UI 关联；

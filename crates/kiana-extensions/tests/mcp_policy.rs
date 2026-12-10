@@ -33,6 +33,7 @@ use kiana_mcp::LATEST_PROTOCOL_VERSION;
 use kiana_mcp::testing::create_in_memory_transport_pair;
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio::task::LocalSet;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
@@ -87,6 +88,7 @@ async fn cli(root: &Path, paths: &McpGovernancePaths, args: &[&str]) -> (i32, St
 struct Requests {
     initialize: AtomicUsize,
     tool_calls: AtomicUsize,
+    closed: Notify,
 }
 
 async fn mock_transports(names: &[&str]) -> (McpTransportFactory, HashMap<String, Arc<Requests>>) {
@@ -95,6 +97,11 @@ async fn mock_transports(names: &[&str]) -> (McpTransportFactory, HashMap<String
     for &name in names {
         let (client, server) = create_in_memory_transport_pair().into_parts();
         let counts = Arc::new(Requests::default());
+        let closed = Arc::clone(&counts);
+        let _ = client.on_close(move || {
+            closed.closed.notify_one();
+            Ok(())
+        });
         let recorded = Arc::clone(&counts);
         let responder = server.clone();
         server.on_message(move |message| {
@@ -278,6 +285,41 @@ async fn policy_blocks_at_load() {
     assert_eq!(report["servers"][0]["policy"], "denied");
     assert_eq!(report["servers"][0]["blockedBy"], "evil");
     assert_eq!(report["servers"][1]["policy"], "unspecified");
+}
+
+#[tokio::test]
+async fn runtime_invalidation_closes_an_installed_server() {
+    LocalSet::new()
+        .run_until(async {
+            let _generation = Generation::new().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let paths = policy_paths(root.path());
+            write_json(
+                &root.path().join("mcp.json"),
+                json!({"mcpServers": {"worker": {"command": "mock", "exposure": "direct"}}}),
+            );
+            let (transport, requests) = mock_transports(&["worker"]).await;
+            let runner = start_session(
+                root.path(),
+                McpExtensionOptions {
+                    create_transport: Some(transport),
+                    policy: Some(Arc::new(
+                        McpGovernance::load_with_paths(root.path(), &paths).unwrap(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .await;
+            wait_for_tool(&runner, "mcp__worker__direct").await;
+            assert_eq!(requests["worker"].initialize.load(Ordering::SeqCst), 1);
+
+            runner.invalidate(None);
+
+            tokio::time::timeout(Duration::from_secs(2), requests["worker"].closed.notified())
+                .await
+                .expect("invalidating the runtime closes its MCP transport");
+        })
+        .await;
 }
 
 #[tokio::test]

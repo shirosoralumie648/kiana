@@ -2,9 +2,11 @@
 
 mod charters;
 pub(crate) mod control;
+mod memory;
 mod read_projection;
 pub(crate) mod records;
 pub(crate) mod storage;
+mod verification;
 mod workflows;
 
 use std::cell::RefCell;

@@ -1160,6 +1160,30 @@
             }
           }
         },
+        "blockReadsOutsideWorkingDirectories": {
+          "type": [
+            "string",
+            "boolean"
+          ]
+        },
+        "blockWritesOutsideWorkingDirectories": {
+          "type": [
+            "string",
+            "boolean"
+          ]
+        },
+        "block_reads_outside_working_directories": {
+          "type": [
+            "string",
+            "boolean"
+          ]
+        },
+        "block_writes_outside_working_directories": {
+          "type": [
+            "string",
+            "boolean"
+          ]
+        },
         "defaultMode": {
           "type": "string",
           "enum": [
@@ -1181,6 +1205,18 @@
         "deny": {
           "type": "array",
           "items": {}
+        },
+        "denyInsteadOfPrompting": {
+          "type": [
+            "string",
+            "boolean"
+          ]
+        },
+        "deny_instead_of_prompting": {
+          "type": [
+            "string",
+            "boolean"
+          ]
         },
         "disableBypassPermissionsMode": {
           "anyOf": [
@@ -1215,6 +1251,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "enableAllProjectMcpServers": {
+          "type": "boolean"
         },
         "enabledMcpjsonServers": {
           "type": "array",
@@ -1422,15 +1461,18 @@
               "properties": {
                 "maxBytesPerDay": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 1024,
+                  "maximum": 1000000000
                 },
                 "maxRunsPerDay": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 1,
+                  "maximum": 144
                 },
                 "minSessionAgeMs": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 0,
+                  "maximum": 604800000
                 }
               }
             },
@@ -1440,21 +1482,25 @@
               "properties": {
                 "maxIndexBytes": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 1024,
+                  "maximum": 1000000
                 },
                 "maxIndexLines": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 1,
+                  "maximum": 2000
                 },
                 "maxTotalBytes": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 1,
+                  "maximum": 100000000
                 }
               }
             },
             "lockTimeoutMs": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 100,
+              "maximum": 60000
             },
             "recall": {
               "type": "object",
@@ -1462,11 +1508,13 @@
               "properties": {
                 "maxSelected": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 1,
+                  "maximum": 20
                 },
                 "tokenBudget": {
                   "type": "integer",
-                  "minimum": 0
+                  "minimum": 200,
+                  "maximum": 32000
                 }
               }
             },

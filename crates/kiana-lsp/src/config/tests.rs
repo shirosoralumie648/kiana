@@ -70,6 +70,18 @@ fn disabled_entries_are_skipped_and_can_omit_the_command() {
 }
 
 #[test]
+fn builtin_override_can_inherit_its_command_during_discovery() {
+    let config =
+        LspConfig::from_json(br#"{"rust-analyzer":{"env":{"RA_LOG":"rust_analyzer=debug"}}}"#)
+            .unwrap();
+    let override_config = &config.servers["rust-analyzer"];
+    assert!(override_config.command.is_empty());
+    assert_eq!(override_config.env["RA_LOG"], "rust_analyzer=debug");
+    assert!(override_config.supports_path(Path::new("main.rs")));
+    assert!(config.server_for_file(Path::new("main.rs")).is_none());
+}
+
+#[test]
 fn validates_custom_file_types_and_uses_builtin_defaults() {
     assert!(matches!(
         LspConfig::from_json(br#"{"custom": {"command": "custom-server"}}"#),

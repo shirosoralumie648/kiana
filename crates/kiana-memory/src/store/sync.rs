@@ -29,8 +29,18 @@ impl MemoryStore {
         device_id: &str,
     ) -> MemoryResult<Vec<MemorySyncEnvelope>> {
         self.verify_sync_scope(scope)?;
+        self.with_read_lock(|back_up_corrupt| {
+            self.sync_snapshot_locked(scope, device_id, back_up_corrupt)
+        })
+    }
+
+    fn sync_snapshot_locked(
+        &self,
+        scope: &SyncScope,
+        device_id: &str,
+        back_up_corrupt: bool,
+    ) -> MemoryResult<Vec<MemorySyncEnvelope>> {
         let (layer, project_id) = scope.layer_and_project();
-        let _lock = self.lock()?;
         let mut by_id = BTreeMap::new();
         for record in read_tombstones(&self.paths.tombstone_path)? {
             let envelope = MemorySyncEnvelope {
@@ -46,7 +56,7 @@ impl MemoryStore {
             };
             by_id.insert(envelope.entry_id.clone(), envelope);
         }
-        for entry in self.load_entries()?.entries {
+        for entry in self.load_entries_with_backups(back_up_corrupt)?.entries {
             if by_id.contains_key(&entry.id) {
                 continue;
             }
@@ -98,7 +108,7 @@ impl MemoryStore {
         let tombstoned = read_tombstones(&self.paths.tombstone_path)?
             .iter()
             .any(|record| record.entry_id == *id);
-        let loaded = self.load_entries()?;
+        let loaded = self.load_entries_locked()?;
         if loaded.blocked.contains_key(id) || !topic_path_is_writable(&path)? {
             return Ok(SyncApplyOutcome::Conflict);
         }
@@ -143,7 +153,7 @@ impl MemoryStore {
             by_id.insert(entry.id.clone(), entry);
             check_total_bytes(&by_id, self.config.limits.max_total_bytes)?;
             let revision = current_revision.saturating_add(1);
-            commit_topics(BTreeMap::from([(path, Some(bytes))]), || {
+            commit_topics(&self.paths, BTreeMap::from([(path, Some(bytes))]), || {
                 let entries = self.index_entries(by_id.into_values());
                 let index = render_index(&entries, revision, &self.config.limits);
                 atomic_write(&self.paths.index_path, index.content.as_bytes())

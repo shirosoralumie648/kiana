@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::types::{
     AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback,
     BoxFuture,
@@ -81,6 +82,10 @@ struct BashBackgroundExecute {
 }
 
 impl AgentToolExecute for BashBackgroundExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.inner.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,

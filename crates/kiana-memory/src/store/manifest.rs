@@ -16,7 +16,10 @@ impl MemoryStore {
 
     /// 用给定时间扫描（测试可注入）。
     pub fn scan_manifest_at(&self, now: SystemTime) -> MemoryResult<Manifest> {
-        self.verify_disk_binding(false)?;
+        self.with_read_lock(|_| self.scan_manifest_locked(now))
+    }
+
+    fn scan_manifest_locked(&self, now: SystemTime) -> MemoryResult<Manifest> {
         let mut files = Vec::new();
         collect_markdown_files(&self.paths.root, &mut files)?;
         files.sort();

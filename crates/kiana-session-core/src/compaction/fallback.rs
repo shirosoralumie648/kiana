@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::JsonValue;
+use kiana_core::locale::OutputLanguage;
 use serde_json::json;
 
 use crate::compaction::pruning::{is_tool_result, typed_user_text};
@@ -195,6 +196,15 @@ pub fn build_fallback_result(
     preparation: &CompactionPreparation,
     config: &FallbackConfig,
 ) -> Option<FallbackSummary> {
+    build_fallback_result_with_language(preparation, config, None)
+}
+
+/// Use the configured language for deterministic fallback text when a translation is available.
+pub fn build_fallback_result_with_language(
+    preparation: &CompactionPreparation,
+    config: &FallbackConfig,
+    output_language: Option<&str>,
+) -> Option<FallbackSummary> {
     if preparation.messages_to_summarize.is_empty() && preparation.turn_prefix_messages.is_empty() {
         return None;
     }
@@ -209,13 +219,19 @@ pub fn build_fallback_result(
     );
     let prior = retain_previous(previous, config);
     let mut carried = prior.open_objectives.len();
-    let chinese = messages
-        .clone()
-        .rev()
-        .filter_map(typed_user_text)
-        .find(|text| !text.trim().is_empty())
-        .as_deref()
-        .map_or_else(|| chinese_prose(&prior.objective), chinese_prose);
+    let chinese = match output_language
+        .map(OutputLanguage::from)
+        .unwrap_or_default()
+    {
+        OutputLanguage::Auto => messages
+            .clone()
+            .rev()
+            .filter_map(typed_user_text)
+            .find(|text| !text.trim().is_empty())
+            .as_deref()
+            .map_or_else(|| chinese_prose(&prior.objective), chinese_prose),
+        language => language.is_chinese(),
+    };
     let mut structured = summarize_activity(messages, prior, config, chinese);
     cap_structured_carry(&mut structured, &mut carried);
     let lists = compute_file_lists(&preparation.file_ops);

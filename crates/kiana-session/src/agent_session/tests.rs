@@ -1,6 +1,8 @@
 //! AgentSession 的模块内测试。
 //! 直接调用会话内部辅助函数，验证配置、上下文与执行策略等行为。
 
+mod workspace_tools;
+
 use super::plan_artifacts::provider_status_from_message;
 use super::*;
 

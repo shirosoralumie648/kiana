@@ -10,10 +10,10 @@
 //! 对外的函数入口只有 [`create_codemode_extension`]：它返回一个 [`ExtensionFactory`]（`Arc`
 //! 包装的异步闭包）。扩展 loader 在加载阶段调用该闭包，闭包内依次：
 //!
-//! 1. 分配 token，把 `Arc<dyn ExtensionApi>` 登记到当前线程的 `API_REGISTRY`；
-//! 2. 构造 `codemode` 工具的 `ToolDefinition`，把「读设置、读工具表、持久化 `store()`」
+//! 1. 构造 `codemode` 工具的 `ToolDefinition`，把「读设置、读工具表、持久化 `store()`」
 //!    全部实现为回调（优先级见 [`create_codemode_extension`]）；
-//! 3. 把 `default_active` 设为 `false`，再调用 `register_tool`。
+//! 2. 把 `default_active` 设为 `false`，再调用 `register_tool`；
+//! 3. 启动写入桥，并在当前线程的 `API_REGISTRY` 中登记 API 的弱引用。
 //!
 //! 在 loader 里，工厂执行时通常尚未 `bind_core`，`RuntimeShared.actions` 还没有绑定；
 //! `register_tool` 这类注册方法可用，但 `get_settings` / `append_entry` / `get_all_tools`
@@ -30,20 +30,18 @@
 //! / `execute` 回调都要求 `Send + Sync`。本模块用两种方式桥接：
 //!
 //! 1. **同步读**（settings、工具 namespace/guideline）：工厂在 `LocalSet` 线程上把
-//!    `Arc<dyn ExtensionApi>` 登记到线程本地表，回调按 token 查找。TS 的 `prepare_loadout`
+//!    API 的弱引用登记到线程本地表，回调按 token 查找。TS 的 `prepare_loadout`
 //!    也在会话的同一线程上运行；从其它线程调用时查不到 API，此时 `get_mode` 回退到
 //!    `CodemodeExtensionOptions::mode` 或 `SETTINGS_DEFAULTS.codemode.mode`，
 //!    `get_inline_budget` 回退到选项值或 `None`，工具 namespace 为 `None`、guideline 为空表。
 //! 2. **异步写**（`appendEntry`）：工厂 `spawn_local` 一个转发任务持有 API，回调通过
 //!    `tokio::sync::mpsc` 发送请求并等待完成，从而保持 TS 的写入顺序。
 //!
-//! 线程本地表与 TS 的扩展闭包一样在扩展生命周期内保持 API 句柄存活（不额外释放）；更准确
-//! 地说，表只追加、从不删除，条目会一直留到线程退出。token 由进程级 `AtomicU64` 单调分配，
-//! 因此不同扩展实例之间不会串线。
+//! 会话关闭或运行时失效时，写入桥退出并删除对应的 API 注册。
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use kiana_config::settings::defaults::SETTINGS_DEFAULTS;
 use kiana_config::settings::{CodemodeMode, Settings};
@@ -52,6 +50,7 @@ use kiana_ext_api::events::{
 };
 use kiana_ext_api::types::{ExtensionApi, ExtensionFactory};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::builtins::codemode::tool::{
     AppendEntryFn, CODEMODE_TOOL_NAME, CodemodeStoreEntryData, CodemodeToolOptions,
@@ -61,30 +60,39 @@ use crate::builtins::codemode::tool::{
 
 thread_local! {
     /// 工厂注册的扩展 API，按 token 查找。只保存本线程（`LocalSet`）的句柄。
-    static API_REGISTRY: RefCell<Vec<(u64, Arc<dyn ExtensionApi>)>> = const { RefCell::new(Vec::new()) };
+    static API_REGISTRY: RefCell<Vec<(u64, Weak<dyn ExtensionApi>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 下一个注册 token。
 static NEXT_API_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn register_api(token: u64, api: Arc<dyn ExtensionApi>) {
-    API_REGISTRY.with(|registry| registry.borrow_mut().push((token, api)));
+struct ApiRegistration(u64);
+
+impl ApiRegistration {
+    fn new(token: u64, api: &Arc<dyn ExtensionApi>) -> Self {
+        API_REGISTRY.with(|registry| registry.borrow_mut().push((token, Arc::downgrade(api))));
+        Self(token)
+    }
 }
 
-/// 在本线程的表里查找 API 并执行 `f`；不在注册线程上时返回 `None`。
-///
-/// 表只追加，查找是从后往前的线性扫描；token 唯一，所以扫描顺序不影响命中结果。
-/// `f` 在持有 `RefCell` 不可变借用期间执行：如果 `f` 里再次调用 [`register_api`]，
-/// 会因借用冲突 panic，因此注册只能发生在工厂体内、查找之外。
+impl Drop for ApiRegistration {
+    fn drop(&mut self) {
+        let _ = API_REGISTRY.try_with(|registry| {
+            registry.borrow_mut().retain(|(token, _)| *token != self.0);
+        });
+    }
+}
+
+/// Consult the live API on the current extension thread.
 fn with_api<R>(token: u64, f: impl FnOnce(&Arc<dyn ExtensionApi>) -> R) -> Option<R> {
-    API_REGISTRY.with(|registry| {
-        let registry = registry.borrow();
+    let api = API_REGISTRY.with(|registry| {
         registry
+            .borrow()
             .iter()
-            .rev()
             .find(|(registered, _)| *registered == token)
-            .map(|(_, api)| f(api))
-    })
+            .and_then(|(_, api)| api.upgrade())
+    })?;
+    Some(f(&api))
 }
 
 /// `readMode(kiana)`：`codemode.mode === "only"` 之外一律用默认值（`on`）。
@@ -155,20 +163,29 @@ enum EntryRequest {
 /// 失败路径：通道关闭（`LocalSet` 销毁或任务结束）时 `send` 返回错误，闭包直接完成，
 /// 写入被静默丢弃（`ExtensionApi::append_entry` 没有错误返回）；若任务内的
 /// `append_entry` panic，任务随之结束，之后的写入同样静默丢弃。
-fn start_append_entry_bridge(kiana: Arc<dyn ExtensionApi>) -> AppendEntryFn {
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+fn start_append_entry_bridge(
+    kiana: Arc<dyn ExtensionApi>,
+    token: u64,
+    stop: CancellationToken,
+    mut receiver: mpsc::UnboundedReceiver<EntryRequest>,
+) {
+    let registration = ApiRegistration::new(token, &kiana);
     tokio::task::spawn_local(async move {
+        let _registration = registration;
         while let Some(EntryRequest::Append {
             custom_type,
             data,
             reply,
-        }) = receiver.recv().await
+        }) = super::super::receive_bridge_request(&stop, &mut receiver).await
         {
             let value = serde_json::to_value(&data).unwrap_or(serde_json::Value::Null);
             kiana.append_entry(&custom_type, Some(value));
             let _ = reply.send(());
         }
     });
+}
+
+fn append_entry_sender(sender: mpsc::UnboundedSender<EntryRequest>) -> AppendEntryFn {
     Arc::new(move |custom_type, data| {
         let sender = sender.clone();
         Box::pin(async move {
@@ -215,9 +232,8 @@ pub fn create_codemode_extension(options: CodemodeExtensionOptions) -> Extension
         let options = options.clone();
         Box::pin(async move {
             let token = NEXT_API_TOKEN.fetch_add(1, Ordering::SeqCst);
-            // TS 在 `getMode`/`getInlineBudget` 里惰性读取 `kiana.getSettings()`；工厂执行时仍处于
-            // 扩展加载阶段，kiana-extensions 禁止任何运行时动作（早读会 panic 并被记成加载错误）。
-            register_api(token, Arc::clone(&kiana));
+            let stop = crate::builtins::bridge_lifetime(kiana.as_ref());
+            let (entry_sender, entry_receiver) = mpsc::unbounded_channel();
 
             let mode_override = options.mode;
             let get_mode: GetModeFn = Arc::new(move || {
@@ -257,7 +273,7 @@ pub fn create_codemode_extension(options: CodemodeExtensionOptions) -> Extension
                 get_tool_namespace: Some(get_tool_namespace),
                 get_tool_guidelines: Some(get_tool_guidelines),
                 models: Some(options.models.unwrap_or(true)),
-                append_entry: Some(start_append_entry_bridge(Arc::clone(&kiana))),
+                append_entry: Some(append_entry_sender(entry_sender)),
                 get_mode: Some(get_mode),
                 get_inline_budget: Some(get_inline_budget),
             };
@@ -276,6 +292,7 @@ pub fn create_codemode_extension(options: CodemodeExtensionOptions) -> Extension
             // 声明给模型；MCP 扩展在工具只能经脚本触达时会主动激活（`mcp/index.rs`）。
             definition.default_active = Some(false);
             kiana.register_tool(definition);
+            start_append_entry_bridge(kiana, token, stop, entry_receiver);
         })
     })
 }
@@ -311,4 +328,44 @@ fn install_codemode_section(
             })
         })),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::{
+        create_extension_runtime, load_extension_from_factory, runtime_invalidate,
+    };
+    use kiana_core::event_bus::create_event_bus;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn invalidating_repeated_runtimes_removes_codemode_api_registrations() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registrations = || API_REGISTRY.with(|registry| registry.borrow().len());
+                let baseline = registrations();
+                for _ in 0..4 {
+                    let runtime = create_extension_runtime();
+                    let _loaded = load_extension_from_factory(
+                        create_codemode_extension(CodemodeExtensionOptions::default()),
+                        ".",
+                        create_event_bus(),
+                        runtime.clone(),
+                        Some("builtin:codemode"),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(registrations(), baseline + 1);
+                    runtime_invalidate(&runtime, None);
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while registrations() != baseline {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the append-entry bridge released its API registration");
+                }
+            })
+            .await;
+    }
 }

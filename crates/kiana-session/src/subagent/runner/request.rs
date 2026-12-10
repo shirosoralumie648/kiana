@@ -14,16 +14,18 @@ use kiana_ai::types::{
     StopReason, TextContent, TextKind, TranscriptContext, Usage, UserContent, UserContentBlock,
 };
 use kiana_ai::{AiError, AiErrorKind};
+use kiana_core::locale::OutputLanguage;
 use kiana_session_core::compaction::estimate_tokens;
 use tokio_util::sync::CancellationToken;
 
 const RETRY_LIMIT: u32 = 2;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 
-pub(super) fn resilient_stream(inner: StreamFn) -> StreamFn {
+pub(super) fn resilient_stream(inner: StreamFn, output_language: Option<String>) -> StreamFn {
     std::sync::Arc::new(move |model, context, options| {
         let inner = inner.clone();
-        Box::pin(send(inner, model, context, options))
+        let output_language = output_language.clone();
+        Box::pin(send(inner, model, context, options, output_language))
     })
 }
 
@@ -33,6 +35,7 @@ async fn send(
     model: Model,
     mut context: TranscriptContext,
     options: Option<SimpleStreamOptions>,
+    output_language: Option<String>,
 ) -> Result<AssistantMessageEventStream, AiError> {
     let cancel = options
         .as_ref()
@@ -50,7 +53,7 @@ async fn send(
         window.saturating_sub(reserve.min(window / 4)).max(1)
     });
     if let Some(target) = target
-        && let Some(compacted) = compact(&context, target)
+        && let Some(compacted) = compact(&context, target, output_language.as_deref())
     {
         context = compacted;
     }
@@ -68,7 +71,8 @@ async fn send(
         match class {
             ProviderErrorClass::ContextWindow => {
                 let target = target.map_or_else(|| tokens(&context.0) / 2, |target| target / 2);
-                let Some(compacted) = compact(&context, target.max(1)) else {
+                let Some(compacted) = compact(&context, target.max(1), output_language.as_deref())
+                else {
                     return response;
                 };
                 context = compacted;
@@ -184,11 +188,32 @@ fn tokens(context: &Context) -> u64 {
 /// Compact wire history without changing the durable transcript. The current
 /// user instruction, system/tool declarations and remaining call/result links
 /// are preserved. Tool output can be re-read if the reduced view is insufficient.
-fn compact(context: &TranscriptContext, target: u64) -> Option<TranscriptContext> {
+fn compact(
+    context: &TranscriptContext,
+    target: u64,
+    output_language: Option<&str>,
+) -> Option<TranscriptContext> {
     let original = tokens(&context.0);
     if original <= target {
         return None;
     }
+    let (user_label, tool_label) = match output_language.map(OutputLanguage::from) {
+        None => (
+            "Earlier user instructions (extract):",
+            "Earlier tool output shortened. Re-read if needed.",
+        ),
+        Some(language) if language.is_traditional_chinese() => (
+            "先前使用者指令摘錄：",
+            "先前的工具輸出已縮短。如有需要，請重新讀取。",
+        ),
+        Some(language) if language.is_chinese() => (
+            "先前用户指令摘录：",
+            "先前的工具输出已缩短。如有需要，请重新读取。",
+        ),
+        // The excerpts preserve their source text. A neutral truncation marker works
+        // even when the requested language has no localized deterministic label.
+        Some(_) => ("[…]", "[…]"),
+    };
     let mut projected = context.0.clone();
     if let Some(latest_user) = projected
         .messages
@@ -201,7 +226,7 @@ fn compact(context: &TranscriptContext, target: u64) -> Option<TranscriptContext
             .filter(|message| matches!(message, Message::System(_)))
             .cloned()
             .collect::<Vec<_>>();
-        let mut summary = String::from("Earlier user instructions (extract):");
+        let mut summary = String::from(user_label);
         let excerpts = history
             .iter()
             .rev()
@@ -213,7 +238,7 @@ fn compact(context: &TranscriptContext, target: u64) -> Option<TranscriptContext
             summary.push_str(&message);
         }
         if let Message::User(user) = &current[0]
-            && !summary.ends_with("instructions (extract):")
+            && summary.len() > user_label.len()
         {
             let mut summary_message = user.clone();
             summary_message.content = UserContent::Text(summary);
@@ -253,7 +278,7 @@ fn compact(context: &TranscriptContext, target: u64) -> Option<TranscriptContext
         result.content = vec![UserContentBlock::Text(TextContent {
             kind_text: TextKind::Text,
             text: format!(
-                "Earlier tool output shortened. Re-read if needed.\n{}",
+                "{tool_label}\n{}",
                 preview.chars().take(80).collect::<String>()
             ),
             text_signature: None,
@@ -305,4 +330,44 @@ fn has_cross_boundary_tool_results(history: &[Message], current: &[Message]) -> 
             Message::ToolResult(result) if earlier_calls.contains(result.tool_call_id.as_str())
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_ai::types::{AssistantMessage, UserMessage};
+
+    #[test]
+    fn compaction_labels_preserved_user_excerpts_in_the_configured_language() {
+        let user = |text: &str| {
+            Message::User(UserMessage {
+                role: Default::default(),
+                content: UserContent::Text(text.to_owned()),
+                timestamp: 0,
+            })
+        };
+        let context = TranscriptContext::from_normalized(Context {
+            messages: vec![
+                user("Inspect the original report."),
+                Message::Assistant(AssistantMessage {
+                    content: vec![AssistantContentBlock::Text(TextContent {
+                        text: "Further details. ".repeat(300),
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                }),
+                user("Now send the result."),
+            ],
+            ..Default::default()
+        });
+        let compacted = compact(&context, 100, Some("zh-CN")).expect("reduce history");
+        assert_eq!(
+            user_excerpt(&compacted.0.messages[0]).as_deref(),
+            Some("先前用户指令摘录：\nInspect the original report.")
+        );
+        assert_eq!(
+            user_excerpt(&compacted.0.messages[1]).as_deref(),
+            Some("Now send the result.")
+        );
+    }
 }

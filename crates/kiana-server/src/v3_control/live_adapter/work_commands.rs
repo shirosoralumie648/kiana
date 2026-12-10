@@ -40,25 +40,10 @@ impl LiveAdapter {
                 .reconcile_legacy(&session, work, command, context)
                 .await;
         }
-        if command.command == AcceptanceProve
-            && command.payload["evidence_refs"].is_null()
-            && let Some(legacy) = work.legacy.as_ref().filter(|_| work.current.is_none())
-        {
-            check_cancelled(context.cancellation)?;
-            let result = session
-                .work_engine()
-                .verify(legacy.work_id)
-                .await
-                .map_err(|_| wire_error(ErrorCode::Conflict))?;
-            let latest = self
-                .work(&session, &work.uid, &CancellationToken::new())
-                .await?;
-            let mut mutation = committed(context, "acceptance.verdict", latest.header());
-            mutation.result["verdict"] = json!(result.verdict.as_str());
-            mutation.result["reasons"] = json!(result.reasons);
-            let decision = latest.acceptance(&session.session_manager().get_branch(None));
-            mutation.fact.as_mut().expect("committed fact").payload = value(decision)?;
-            return Ok(mutation);
+        if command.command == AcceptanceProve {
+            return self
+                .prove_acceptance(&session, work, &command.payload, context)
+                .await;
         }
 
         let mut change = WorkControlChange::from_request(
@@ -70,15 +55,43 @@ impl LiveAdapter {
         if command.command == AcceptanceSubmit {
             change.submission = Some(work.submission_key(&command.payload)?);
         }
-        if command.command == AcceptanceProve && work.legacy.is_some() {
-            check_evidence(&work, &command.payload)?;
-        }
         let mut updated = self.apply_control(&session, work, change, context).await?;
         if command.command.is_live_acceptance() {
             self.clear_acceptance_projection(&session, &updated.uid);
             updated.projection.acceptance = None;
         }
         work_mutation(command.command, updated, &entries, context)
+    }
+
+    async fn prove_acceptance(
+        &self,
+        session: &AgentSession,
+        work: LiveWork,
+        payload: &Value,
+        context: &RequestContext<'_>,
+    ) -> ProtocolResult<Mutation<Value>> {
+        let references = evidence_refs(payload)?;
+        check_cancelled(context.cancellation)?;
+        let observed = WorkEngineRecord {
+            uid: WorkUid(work.uid.clone()),
+            current: work.current,
+            legacy: work.legacy,
+        };
+        let proof = session
+            .work_engine()
+            .verify_record(&observed, &references, context.now_ms)
+            .await
+            .map_err(commit_error)?;
+        self.clear_acceptance_projection(session, &work.uid);
+        let latest = self
+            .work(session, &work.uid, &CancellationToken::new())
+            .await?;
+        let mut mutation = committed(context, "acceptance.verdict", latest.header());
+        mutation.result["verdict"] = json!(proof.verdict.as_str());
+        mutation.result["reasons"] = json!(proof.reasons);
+        let decision = latest.acceptance(&session.session_manager().get_branch(None));
+        mutation.fact.as_mut().expect("committed fact").payload = value(decision)?;
+        Ok(mutation)
     }
 
     async fn apply_control(
@@ -405,17 +418,24 @@ fn check_acceptance(
     Ok(())
 }
 
-fn check_evidence(work: &LiveWork, payload: &Value) -> ProtocolResult<()> {
-    if let Some(refs) = payload["evidence_refs"].as_array() {
-        for reference in refs {
-            let id = reference
-                .as_str()
-                .ok_or_else(|| wire_error(ErrorCode::InvalidParams))?;
-            work.evidence(id)
-                .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
-        }
+fn evidence_refs(payload: &Value) -> ProtocolResult<Vec<&str>> {
+    if !payload.is_null() && !payload.is_object() {
+        return Err(wire_error(ErrorCode::InvalidParams));
     }
-    Ok(())
+    if payload["evidence_refs"].is_null() {
+        return Ok(Vec::new());
+    }
+    payload["evidence_refs"]
+        .as_array()
+        .ok_or_else(|| wire_error(ErrorCode::InvalidParams))?
+        .iter()
+        .map(|reference| {
+            reference
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| wire_error(ErrorCode::InvalidParams))
+        })
+        .collect()
 }
 
 fn work_mutation(

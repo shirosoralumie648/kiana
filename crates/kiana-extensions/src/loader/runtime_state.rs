@@ -11,6 +11,7 @@ use kiana_ext_api::types::{
     RefreshToolsHandler,
 };
 use kiana_session_core::virtual_models::VirtualModelDefinition;
+use tokio_util::sync::CancellationToken;
 
 use super::loader_messages::{DEFAULT_STALE_MESSAGE, NOT_INITIALIZED_MESSAGE, lock};
 
@@ -34,6 +35,7 @@ pub struct RuntimeShared {
     pub(super) pending_native_provider_registrations: Mutex<Vec<PendingNativeProviderRegistration>>,
     pub(super) pending_virtual_model_registrations: Mutex<Vec<PendingVirtualModelRegistration>>,
     stale: Mutex<Option<String>>,
+    pub(super) lifetime: CancellationToken,
     /// 事件总线订阅（`trackEventBusSubscription` 的集合；id → 退订）。
     event_bus_unsubscribers: Mutex<HashMap<u64, Unsubscribe>>,
     next_subscription_id: AtomicU64,
@@ -134,6 +136,7 @@ impl RuntimeShared {
             pending_native_provider_registrations: Mutex::new(Vec::new()),
             pending_virtual_model_registrations: Mutex::new(Vec::new()),
             stale: Mutex::new(None),
+            lifetime: CancellationToken::new(),
             event_bus_unsubscribers: Mutex::new(HashMap::new()),
             next_subscription_id: AtomicU64::new(0),
             actions: Mutex::new(None),
@@ -231,12 +234,18 @@ impl RuntimeShared {
     /// TS `if (state.staleMessage) return;` 同样按 truthiness 判断：已经存了空串时再来一次
     /// `invalidate()` 会继续执行（清理已空的订阅集合是 no-op）。
     pub(super) fn invalidate(&self, message: Option<String>) {
-        {
+        let is_stale = {
             let mut stale = lock(&self.stale);
             if stale.as_deref().is_some_and(|current| !current.is_empty()) {
                 return;
             }
-            *stale = Some(message.unwrap_or_else(|| DEFAULT_STALE_MESSAGE.to_string()));
+            let message = message.unwrap_or_else(|| DEFAULT_STALE_MESSAGE.to_string());
+            let is_stale = !message.is_empty();
+            *stale = Some(message);
+            is_stale
+        };
+        if is_stale {
+            self.lifetime.cancel();
         }
         let unsubscribers: Vec<Unsubscribe> = {
             let mut map = lock(&self.event_bus_unsubscribers);
@@ -423,6 +432,12 @@ pub fn runtime_stale_message(runtime: &Arc<ExtensionRuntime>) -> Option<String> 
 /// `runtime.invalidate(message?)` 的便捷入口（与 runtime 快照里的闭包同一语义）。
 pub fn runtime_invalidate(runtime: &Arc<ExtensionRuntime>, message: Option<&str>) {
     shared_of(runtime).invalidate(message.map(str::to_string));
+}
+
+pub(crate) fn cancel_runtime_bridges(runtime: &Arc<ExtensionRuntime>) {
+    if let Some(shared) = shared_for(runtime) {
+        shared.lifetime.cancel();
+    }
 }
 
 /// 绑定动作（TS `bindCore` 的“替换 runtime 方法”部分）。

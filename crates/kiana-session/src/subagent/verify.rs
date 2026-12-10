@@ -90,7 +90,8 @@ impl WorkVerification {
 }
 
 /// 统一 Verification Gate 的三态结论。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkVerdict {
     /// 证据、冻结规则与 workspace revision 全部通过。
     Accepted,

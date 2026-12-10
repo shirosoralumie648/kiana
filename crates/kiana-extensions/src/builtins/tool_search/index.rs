@@ -51,6 +51,7 @@ use std::sync::Arc;
 
 use kiana_ext_api::types::{ExtensionApi, ExtensionFactory, ToolInfo};
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::builtins::tool_search::tool::{
     ToolSearchToolOptions, ToolSearchTools, create_tool_search_tool_definition,
@@ -124,19 +125,22 @@ impl ToolSearchTools for ExtensionApiTools {
 
 /// 启动同线程转发任务；必须在 `LocalSet` 上调用（扩展工厂的既定运行方式）。
 ///
-/// 任务持有 `kiana` 的 `Arc`，只要还有工具定义持有发送端就不会释放；所有发送端被丢弃后
-/// `recv` 返回 `None`，任务结束。每次调用本函数都会新建独立的通道与任务（不共享状态）。
+/// The API is retained until the session shuts down, the runtime is invalidated,
+/// or all senders are dropped.
 ///
 /// 注意：同步 API 方法可能 panic（扩展 entry 失效时 `kiana-extensions` 的 `ensure_active`
 /// 会 panic）；panic 结束该任务，后续请求的 `request` 返回 `None`。
-fn start_extension_api_tools(kiana: Arc<dyn ExtensionApi>) -> Arc<dyn ToolSearchTools> {
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+fn start_extension_api_tools(
+    kiana: Arc<dyn ExtensionApi>,
+    stop: CancellationToken,
+    mut receiver: mpsc::UnboundedReceiver<ToolsRequest>,
+) {
     tokio::task::spawn_local(async move {
-        // 发送端全部丢弃后循环自然结束。
-        while let Some(request) = receiver.recv().await {
+        while let Some(request) =
+            crate::builtins::receive_bridge_request(&stop, &mut receiver).await
+        {
             match request {
                 ToolsRequest::All { reply } => {
-                    // 执行方可能已经离开（oneshot 被丢弃），忽略发送失败。
                     let _ = reply.send(kiana.get_all_tools());
                 }
                 ToolsRequest::Active { reply } => {
@@ -149,7 +153,6 @@ fn start_extension_api_tools(kiana: Arc<dyn ExtensionApi>) -> Arc<dyn ToolSearch
             }
         }
     });
-    Arc::new(ExtensionApiTools { sender })
 }
 
 /// `createToolSearchExtension()`。
@@ -168,11 +171,14 @@ fn start_extension_api_tools(kiana: Arc<dyn ExtensionApi>) -> Arc<dyn ToolSearch
 pub fn create_tool_search_extension() -> ExtensionFactory {
     Arc::new(move |kiana: Arc<dyn ExtensionApi>| {
         Box::pin(async move {
-            let tools = start_extension_api_tools(Arc::clone(&kiana));
+            let stop = crate::builtins::bridge_lifetime(kiana.as_ref());
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let tools = Arc::new(ExtensionApiTools { sender });
             let mut definition =
                 create_tool_search_tool_definition(ToolSearchToolOptions { tools: Some(tools) });
             definition.default_active = Some(false);
             kiana.register_tool(definition);
+            start_extension_api_tools(kiana, stop, receiver);
         })
     })
 }

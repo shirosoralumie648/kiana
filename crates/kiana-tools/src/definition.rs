@@ -55,6 +55,7 @@ use std::sync::{Arc, LazyLock};
 use kiana_agent_core::types::BoxFuture;
 use kiana_agent_core::{
     AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback,
+    ConcurrencySafety,
 };
 use kiana_ai::types::JsonValue;
 use kiana_core::event_bus::Unsubscribe;
@@ -178,6 +179,10 @@ struct WrappedDefinitionExecute {
 }
 
 impl AgentToolExecute for WrappedDefinitionExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.execute.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -236,6 +241,10 @@ tokio::task_local! {
 }
 
 impl AgentToolExecute for BudgetedExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.inner.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -316,6 +325,10 @@ struct AgentToolDefinitionExecute {
 }
 
 impl ToolDefinitionExecute for AgentToolDefinitionExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.execute.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,

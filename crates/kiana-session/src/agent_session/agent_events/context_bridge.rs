@@ -1,5 +1,7 @@
 //! Runs both context projections on the session thread and preserves input on dispatch failure.
 
+use kiana_resources::system_prompt::DYNAMIC_BOUNDARY;
+
 use super::*;
 use std::future::Future;
 
@@ -87,33 +89,23 @@ impl Core {
 }
 
 fn order_request_sections(messages: &mut [AgentMessage]) {
-    let system: Vec<_> = messages
-        .iter()
-        .filter_map(|message| match message {
-            AgentMessage::Standard(message @ Message::System(_)) => Some(message.clone()),
-            _ => None,
-        })
-        .collect();
-    let Some(sections) = get_current_system_message(&system).and_then(|message| message.sections)
-    else {
+    let mut systems = messages.iter_mut().filter_map(|message| match message {
+        AgentMessage::Standard(Message::System(system)) => Some(system),
+        _ => None,
+    });
+    let Some(head) = systems.next() else {
         return;
     };
-    if !sections.contains_key("mode_contract") {
+    if !head.sections.as_ref().is_some_and(|sections| {
+        sections.contains_key("mode_contract") && sections.contains_key(DYNAMIC_BOUNDARY)
+    }) {
         return;
     }
-    let mut ordered = sections.clone();
-    order_layered_prompt_sections(&mut ordered);
-    if ordered.keys().eq(sections.keys()) {
-        return;
-    }
-    // Transcript patches append new slots. Reorder before extensions run, preserving their
-    // freedom to add separate system messages and preserving the transcript's tool deltas.
-    let mut ordered = Some(ordered);
-    for message in messages {
-        if let AgentMessage::Standard(Message::System(system)) = message
-            && system.sections.is_some()
-        {
-            system.sections = ordered.take();
+    // Keep the original prompt and tool declarations in place. Existing turn-local
+    // updates retain their positions so context hooks see the same transcript shape.
+    for system in systems {
+        if let Some(sections) = &mut system.sections {
+            order_layered_prompt_sections(sections);
         }
     }
 }
@@ -157,6 +149,69 @@ mod tests {
                 timestamp: 12,
             },
         ))]
+    }
+
+    #[test]
+    fn projects_turn_local_sections_without_rewriting_the_static_message() {
+        let head = SystemMessage {
+            role: SystemRole::System,
+            content: SystemContent::Text(String::new()),
+            sections: Some(
+                [
+                    ("mode_contract", "Host contract"),
+                    ("docs", "Static docs"),
+                    (DYNAMIC_BOUNDARY, DYNAMIC_BOUNDARY),
+                    ("output_language", "initial language"),
+                    ("project_context", "project instructions"),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), Some(value.to_owned())))
+                .collect(),
+            ),
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 1,
+        };
+        let mut initial = vec![AgentMessage::Standard(Message::System(head.clone()))];
+        initial.extend(input());
+        let mut updated = initial.clone();
+        let mut turn = head;
+        turn.timestamp = 2;
+        turn.sections = Some(
+            [
+                ("output_language".to_owned(), Some("中文".into())),
+                ("project_context".to_owned(), None),
+                ("addendum".to_owned(), Some("new addendum".into())),
+                ("tools".to_owned(), Some("new tools".into())),
+            ]
+            .into(),
+        );
+        updated.push(AgentMessage::Standard(Message::System(turn)));
+
+        order_request_sections(&mut initial);
+        order_request_sections(&mut updated);
+        let serialized =
+            |message: &AgentMessage| kiana_json::stringify(&serde_json::to_value(message).unwrap());
+        assert_eq!(serialized(&initial[0]), serialized(&updated[0]));
+        assert_eq!(initial.len(), 2);
+        assert_eq!(updated.len(), 3);
+        assert_eq!(updated[1], initial[1]);
+        let AgentMessage::Standard(Message::System(dynamic)) = &updated[2] else {
+            panic!("ordered turn-local sections must remain in their original message");
+        };
+        let sections = dynamic.sections.as_ref().unwrap();
+        assert_eq!(
+            sections.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["tools", "addendum", "output_language", "project_context"]
+        );
+        let system =
+            kiana_ai::utils::transcript::get_current_system_prompt(&convert_to_llm(&updated));
+        assert_eq!(
+            system,
+            format!(
+                "Host contract\n\nnew tools\n\nStatic docs\n\n{DYNAMIC_BOUNDARY}\n\nnew addendum\n\n中文"
+            )
+        );
     }
 
     #[tokio::test]

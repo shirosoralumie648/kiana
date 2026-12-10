@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use super::templates::PRESERVE_OUTPUT_LITERALS;
+const PRESERVE_OUTPUT_LITERALS: &str = "\
+Keep code, file paths, commands, and the protocol tokens `Submitted`, `Accepted`, `Passed`, `SpecTestConflict`, and `GoalContract` verbatim.";
 
 /// Model output language, independent of the UI locale.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,19 @@ impl<'a> From<&'a str> for OutputLanguage<'a> {
 }
 
 impl OutputLanguage<'_> {
+    /// Whether this setting explicitly requests Chinese prose.
+    pub fn is_chinese(self) -> bool {
+        matches!(self, Self::Locked(language) if matches!(
+            language_name(language).as_ref(),
+            "Chinese (简体中文)" | "Traditional Chinese (繁體中文)"
+        ))
+    }
+
+    /// Whether this setting explicitly requests Traditional Chinese prose.
+    pub fn is_traditional_chinese(self) -> bool {
+        matches!(self, Self::Locked(language) if language_name(language) == "Traditional Chinese (繁體中文)")
+    }
+
     /// Returns the unwrapped language rule for the dynamic `output_language` section.
     pub fn system_rule(self) -> String {
         let rule = match self {

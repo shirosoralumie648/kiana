@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use kiana_ai::api::openai_completions::OpenAICompletionsOptions;
 use kiana_ai::types::{CacheRetention, Context, Model, ModelInputModality, StreamOptions, Tool};
+use kiana_ai::utils::text::DYNAMIC_BOUNDARY;
 use serde_json::{Value, json};
 
 fn custom_model() -> Model {
@@ -43,6 +44,15 @@ async fn capture(
     messages: Vec<kiana_ai::types::Message>,
     cache_retention: Option<CacheRetention>,
 ) -> (Value, mock_http::MockHttp) {
+    capture_with_prompt(model, messages, cache_retention, "System prompt").await
+}
+
+async fn capture_with_prompt(
+    model: &Model,
+    messages: Vec<kiana_ai::types::Message>,
+    cache_retention: Option<CacheRetention>,
+    prompt: &str,
+) -> (Value, mock_http::MockHttp) {
     let mock = mock_http::MockHttp::single(mock_http::MockResponse::sse(&[json!({
         "id": "chatcmpl-test",
         "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
@@ -54,7 +64,7 @@ async fn capture(
         },
     })]));
     let context = mock_http::context_with(&Context {
-        system_prompt: Some("System prompt".into()),
+        system_prompt: Some(prompt.into()),
         messages,
         tools: Some(vec![read_tool()]),
     });
@@ -69,6 +79,25 @@ async fn capture(
     };
     let _ = mock_http::run_completions(model, &context, options).await;
     (mock.last_body(), mock)
+}
+
+#[tokio::test]
+async fn caches_only_the_stable_system_block_in_anthropic_compat_mode() {
+    let prompt = format!("Stable instructions\n\n{DYNAMIC_BOUNDARY}\n\nDynamic language rule");
+    let (payload, _) = capture_with_prompt(
+        &custom_model(),
+        vec![mock_http::user("Hello")],
+        Some(CacheRetention::Short),
+        &prompt,
+    )
+    .await;
+    assert_eq!(
+        payload["messages"][0]["content"],
+        json!([
+            {"type": "text", "text": "Stable instructions", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Dynamic language rule"}
+        ])
+    );
 }
 
 fn expect_anthropic_cache_markers(params: &Value) {

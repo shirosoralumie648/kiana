@@ -1,3 +1,4 @@
+use kiana_ai::models::calculate_cost;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, Model, StopReason, ToolResultMessage,
 };
@@ -11,7 +12,7 @@ use super::{
     is_aborted, lock, model_level_to_ai, now_unix_ms, poll_steering, reasoning_or_off,
     sync_assistant_message,
 };
-use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction};
+use crate::budget::{BudgetStopReason, BudgetWarning, final_turn_instruction, usage_token_count};
 use crate::loop_guard::{LoopDetection, LoopGuardOutcome, tool_result_text};
 use crate::types::{
     AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentToolCall, AgentTurnContext,
@@ -125,7 +126,11 @@ impl Run<'_> {
         )
         .await?;
         if let Some(budget) = &self.config.budget {
-            lock(budget).record_usage(&message.usage);
+            let mut usage = message.usage.clone();
+            if usage.cost.total == 0.0 && usage_token_count(&usage) > 0 {
+                calculate_cost(&self.config.model, &mut usage);
+            }
+            lock(budget).record_usage(&usage);
         }
         self.new_messages
             .push(AgentMessage::Standard(Message::Assistant(message.clone())));

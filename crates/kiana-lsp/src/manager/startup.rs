@@ -8,14 +8,22 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::ProgressTracker;
-use crate::{DiscoveryPolicy, LspClient, LspError, LspServerConfig, discovery};
+use crate::{DiscoveryPolicy, LspClient, LspConfig, LspError, LspServerConfig, discovery};
 
 use super::Phase;
 
 #[derive(Clone)]
 pub(super) struct Launch {
     pub(super) config: LspServerConfig,
-    discovery: Option<(String, PathBuf, DiscoveryPolicy)>,
+    discovery: Option<DiscoveryRoute>,
+}
+
+#[derive(Clone)]
+struct DiscoveryRoute {
+    name: String,
+    path: PathBuf,
+    policy: DiscoveryPolicy,
+    overrides: Arc<LspConfig>,
 }
 
 impl Launch {
@@ -31,10 +39,16 @@ impl Launch {
         name: &str,
         path: &Path,
         policy: DiscoveryPolicy,
+        overrides: Arc<LspConfig>,
     ) -> Self {
         Self {
             config,
-            discovery: Some((name.to_owned(), path.to_owned(), policy)),
+            discovery: Some(DiscoveryRoute {
+                name: name.to_owned(),
+                path: path.to_owned(),
+                policy,
+                overrides,
+            }),
         }
     }
 
@@ -43,15 +57,26 @@ impl Launch {
         project_root: &Path,
         workspace_root: &Path,
     ) -> Result<LspServerConfig, LspError> {
-        let Some((name, path, policy)) = self.discovery else {
+        let Some(DiscoveryRoute {
+            name,
+            path,
+            policy,
+            overrides,
+        }) = self.discovery
+        else {
             return Ok(self.config);
         };
         // Discovery precedes possible cooldown and shutdown waits. Recheck before launching.
-        if let Some((_, config)) =
-            discovery::discover_for_file(&path, workspace_root, policy, |candidate| {
-                candidate != name
-            })
-            .await
+        if let Some((_, config)) = discovery::discover_all_for_file(
+            &path,
+            workspace_root,
+            policy,
+            &overrides,
+            |candidate| candidate != name,
+        )
+        .await
+        .into_iter()
+        .next()
             && config.resolve_project_root(&path, workspace_root).await == project_root
         {
             return Ok(config);

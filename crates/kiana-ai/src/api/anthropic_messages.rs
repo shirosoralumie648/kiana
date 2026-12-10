@@ -3779,42 +3779,20 @@ fn build_params(
         );
     }
 
+    let mut system = Vec::new();
     if is_oauth_token {
-        let mut identity_block = Map::new();
-        identity_block.insert("type".into(), Value::String("text".into()));
-        identity_block.insert("text".into(), Value::String(CLAUDE_CODE_IDENTITY.into()));
+        let mut identity_block = json!({ "type": "text", "text": CLAUDE_CODE_IDENTITY });
         if let Some(cache_control) = cache_control {
-            identity_block.insert("cache_control".into(), cache_control.clone());
+            identity_block["cache_control"] = cache_control.clone();
         }
-        let mut system = vec![Value::Object(identity_block)];
-        if !initial_system_text.is_empty() {
-            let mut block = Map::new();
-            block.insert("type".into(), Value::String("text".into()));
-            block.insert(
-                "text".into(),
-                Value::String(sanitize_surrogates(&initial_system_text)),
-            );
-            if let Some(cache_control) = cache_control {
-                block.insert("cache_control".into(), cache_control.clone());
-            }
-            system.push(Value::Object(block));
-        }
+        system.push(identity_block);
+    }
+    system.extend(crate::request_policy::cache::explicit_cache_system_blocks(
+        &sanitize_surrogates(&initial_system_text),
+        cache_control,
+    ));
+    if !system.is_empty() {
         push(&mut params, "system", Value::Array(system));
-    } else if !initial_system_text.is_empty() {
-        let mut block = Map::new();
-        block.insert("type".into(), Value::String("text".into()));
-        block.insert(
-            "text".into(),
-            Value::String(sanitize_surrogates(&initial_system_text)),
-        );
-        if let Some(cache_control) = cache_control {
-            block.insert("cache_control".into(), cache_control.clone());
-        }
-        push(
-            &mut params,
-            "system",
-            Value::Array(vec![Value::Object(block)]),
-        );
     }
 
     if let Some(temperature) = options.base.temperature

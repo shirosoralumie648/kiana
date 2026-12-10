@@ -1,9 +1,8 @@
-//! Built-in worker restrictions and output language for governed Work.
+//! Built-in worker restrictions for governed Work.
 
 use kiana_policy::PermissionMode;
-use kiana_resources::system_prompt::{DYNAMIC_BOUNDARY, OutputLanguage, PromptMode};
+use kiana_resources::system_prompt::PromptMode;
 
-use crate::agent_definition::{AgentDefinition, AgentDefinitionSource};
 use crate::role_charter::{
     RoleCharter, RoleCharterAuthority, RoleCharterError, ValidatedRoleCharter,
     tool_within_charter_mode, validate_role_charter,
@@ -87,35 +86,4 @@ pub fn restrict_role_tools(
     );
     ceiling.tools = parent.tools.intersect(&role_tools);
     ceiling
-}
-
-/// PM definitions may be constructed before the parent session is known. Bind the inherited
-/// language when the runtime renders a built-in Work role for the model.
-pub(crate) fn bind_output_language(
-    definition: &AgentDefinition,
-    prompt: &mut String,
-    language: &str,
-) {
-    if definition.source != AgentDefinitionSource::Builtin
-        || !matches!(definition.name.as_str(), "master-pm" | "sub-pm")
-    {
-        return;
-    }
-    let Some(boundary) = prompt.find(DYNAMIC_BOUNDARY) else {
-        return;
-    };
-    let open = "\n<output_language>\n";
-    let close = "\n</output_language>";
-    let Some(start) = prompt[boundary..]
-        .find(open)
-        .map(|offset| boundary + offset + open.len())
-    else {
-        return;
-    };
-    if let Some(end) = prompt[start..].find(close) {
-        prompt.replace_range(
-            start..start + end,
-            &OutputLanguage::from(language).system_rule(),
-        );
-    }
 }

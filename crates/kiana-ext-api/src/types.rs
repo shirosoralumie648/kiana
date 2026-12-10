@@ -564,6 +564,11 @@ pub trait ExtensionApi {
     /// [`ExtensionEventKind`] 表达，处理器用 [`ExtensionHandler`] 区分标准/项目信任两种形态。
     fn on(&self, kind: ExtensionEventKind, handler: ExtensionHandler) -> Unsubscribe;
 
+    /// Token for tasks that must stop when the host invalidates this extension runtime.
+    fn runtime_lifetime(&self) -> tokio_util::sync::CancellationToken {
+        tokio_util::sync::CancellationToken::new()
+    }
+
     // --- 工具注册 -----------------------------------------------------------
 
     /// 注册一个 LLM 可调用的工具。TS: `registerTool<TParams,TDetails,TState>(tool)`。

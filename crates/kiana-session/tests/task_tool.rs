@@ -2,11 +2,15 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::*;
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{JsonObject, StopReason};
+use kiana_ai::utils::transcript::get_current_system_prompt;
+use kiana_resources::system_prompt::OutputLanguage;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::subagent::WorkStore;
@@ -126,8 +130,19 @@ async fn task_tool_advertises_builtin_subagent_types_and_keeps_custom_names() {
 #[tokio::test]
 async fn custom_agent_definition_is_a_legal_subagent_type() {
     run(async {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&prompts);
+        let stream = kiana_session::agent_session::stream_simple_stream_fn();
         let harness = create_harness(HarnessOptions {
             initial_active_tool_names: Some(vec!["task".to_string(), "read".to_string()]),
+            settings: Some(settings_from_json(json!({"output_language": "ja"}))),
+            stream_fn: Some(Arc::new(move |model, context, options| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(get_current_system_prompt(&context.0.messages));
+                stream(model, context, options)
+            })),
             ..Default::default()
         })
         .await;
@@ -167,6 +182,14 @@ async fn custom_agent_definition_is_a_legal_subagent_type() {
         let details = result.details.expect("task details");
         assert_eq!(details["agent"], "helper");
         assert_eq!(details["status"], "success");
+        let prompts = prompts.lock().unwrap();
+        let child_prompt = prompts
+            .iter()
+            .find(|prompt| prompt.contains("You are a custom helper."))
+            .expect("custom task system prompt");
+        assert_eq!(child_prompt.matches("You are a custom helper.").count(), 1);
+        assert_eq!(child_prompt.matches("<output_language>").count(), 1);
+        assert!(child_prompt.contains(&OutputLanguage::from("ja").system_rule()));
         harness.cleanup();
     })
     .await;

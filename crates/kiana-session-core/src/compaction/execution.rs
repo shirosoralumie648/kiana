@@ -238,6 +238,7 @@ async fn generate_turn_prefix_summary(
             callbacks,
             label: "Turn prefix summarization",
             structured: false,
+            output_language: None,
         },
         |conversation, previous| {
             let mut prompt = format!(

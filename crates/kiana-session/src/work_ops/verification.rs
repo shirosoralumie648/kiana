@@ -13,6 +13,9 @@ use crate::subagent::verify::{
     EvidenceVerdict, WorkReceiptExpectation, WorkVerification, verify_persisted_work,
 };
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle, WorkRecord};
+use crate::work_d0::ledger::{RunTerminalOutcome, WorkLifecycleV3};
+use crate::work_d0::types::canonical_json_digest;
+use crate::work_engine::WorkEngineRecord;
 
 use super::{WorkOpsError, find};
 
@@ -63,6 +66,8 @@ pub struct CheckWorkReport {
     pub evidence: Option<WorkVerification>,
     #[serde(skip)]
     pub workdir: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) workspace_revision: Option<String>,
 }
 
 impl CheckWorkReport {
@@ -129,7 +134,91 @@ fn empty_check_report() -> CheckWorkReport {
         failures: Vec::new(),
         evidence: None,
         workdir: None,
+        workspace_revision: None,
     }
+}
+
+/// Public evidence identifier shared by the control plane and the receipt verifier.
+pub fn work_evidence_id(run_id: &str, seq: u64) -> String {
+    canonical_json_digest(&json!([run_id, seq])).0
+}
+
+/// Verify the terminal Run selected by the authoritative ledger, using archived receipt
+/// originals when they belong to that Run. A terminal projection alone proves no receipt.
+pub fn verify_work_record(
+    record: &WorkEngineRecord,
+    workdir: Option<&Path>,
+    cwd: Option<&Path>,
+    agent_dir: &Path,
+) -> CheckWorkReport {
+    let mut report = empty_check_report();
+    report.work_uid = Some(record.uid.0.clone());
+    report.work_id = record.legacy.as_ref().map(|work| work.work_id.0);
+    let Some(current) = &record.current else {
+        if let Some(legacy) = &record.legacy {
+            return verify_work_header(legacy, workdir, cwd, agent_dir, true);
+        }
+        return report;
+    };
+    if let Some(code) = match current.lifecycle {
+        WorkLifecycleV3::AwaitingApproval => Some("awaiting_approval"),
+        WorkLifecycleV3::NeedsManualReconciliation => Some("needs_manual_reconciliation"),
+        _ if current.detached => Some("detached"),
+        _ => None,
+    } {
+        report.finish(CheckWorkOutcome::Blocked, CheckExitCode::Unverifiable);
+        report
+            .failures
+            .push(json!({"code": code, "detail": "Work requires manual intervention"}));
+        return report;
+    }
+    let Some(terminal) = current
+        .run_terminal
+        .as_ref()
+        .filter(|_| current.active_run.is_none())
+    else {
+        report
+            .failures
+            .push(json!({"code": "not_terminal", "detail": "Work has no terminal run to check"}));
+        return report;
+    };
+    if terminal.outcome == RunTerminalOutcome::Suspended {
+        report.finish(CheckWorkOutcome::Blocked, CheckExitCode::Unverifiable);
+        report
+            .failures
+            .push(json!({"code": "blocked", "detail": "Work requires recovery"}));
+        return report;
+    }
+    if let Some(legacy) = record.legacy.as_ref().filter(|legacy| {
+        legacy.control.intent_revision == current.control.intent_revision
+            && legacy.control.graph_revision == current.control.graph_revision
+            && legacy.tip_run().is_some_and(|run| {
+                run.run_id == terminal.run_id
+                    && run
+                        .terminal_result()
+                        .is_some_and(|result| result.terminal.status() == terminal.outcome.as_str())
+            })
+    }) {
+        let mut header = legacy.clone();
+        header.state = WorkLifecycle::parse(current.lifecycle.as_str())
+            .expect("v2 and v3 lifecycle names agree");
+        header.detached = current.detached;
+        header.active_run_id = None;
+        return verify_work_header(&header, workdir, cwd, agent_dir, true);
+    }
+    if terminal.outcome == RunTerminalOutcome::Success {
+        report.failures.push(json!({
+            "code": "no_evidence",
+            "detail": "The terminal Run has no persisted receipt originals",
+        }));
+    } else {
+        report.finish(CheckWorkOutcome::Fail, CheckExitCode::VerificationFailed);
+        report.failures.push(json!({
+            "code": "run_not_succeeded",
+            "detail": "The latest terminal Run did not succeed",
+        }));
+    }
+    report
 }
 
 /// Evaluate frozen criteria against the latest durable run and the host's trusted receipt key.
@@ -192,6 +281,7 @@ pub fn verify_work_header(
         workspace_revision: receipt_root.and_then(crate::receipt::workspace_head),
     };
     let (verification, executions) = verify_persisted_work(result, agent_dir, Some(&expected));
+    report.workspace_revision = expected.workspace_revision;
     if verification.mismatches > 0 {
         hard_failed = true;
         report.failures.push(json!({

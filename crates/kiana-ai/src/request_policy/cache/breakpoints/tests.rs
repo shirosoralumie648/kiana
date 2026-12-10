@@ -36,6 +36,27 @@ fn fallback_counts_existing_markers_and_keeps_ttl_and_scope() {
     assert_eq!(payload["tools"][0]["function"]["cache_control"], marker);
 }
 
+#[test]
+fn generic_fallback_keeps_turn_local_system_content_uncached() {
+    let prompt = format!("Stable\n\n{DYNAMIC_BOUNDARY}\n\nDynamic");
+    let mut payload = json!({
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": "hello"}
+        ],
+    });
+    let semantics = CacheSemantics::ExplicitBreakpoints { max_breakpoints: 4 };
+    assert_eq!(apply_cache_breakpoints(&mut payload, semantics), 2);
+    assert_eq!(apply_cache_breakpoints(&mut payload, semantics), 0);
+    assert_eq!(
+        payload["messages"][0]["content"],
+        json!([
+            {"type": "text", "text": "Stable", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Dynamic"}
+        ])
+    );
+}
+
 #[derive(Default)]
 struct CaptureRequest(Mutex<Option<Value>>);
 

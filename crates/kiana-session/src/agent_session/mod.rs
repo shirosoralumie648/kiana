@@ -181,7 +181,9 @@ use kiana_resources::system_prompt::{
     order_layered_prompt_sections,
 };
 use kiana_sandbox::{ExecutionPolicy, SandboxManager};
-use kiana_session_core::compaction::fallback::{FallbackConfig, build_fallback_result};
+use kiana_session_core::compaction::fallback::{
+    FallbackConfig, build_fallback_result_with_language,
+};
 use kiana_session_core::compaction::gate::{AttemptOutcome, CompactionGate};
 use kiana_session_core::compaction::pipeline::{
     CompactModelOptions, HistorySnapshot as CompactionHistorySnapshot,
@@ -826,6 +828,7 @@ mod tool_policy;
 mod work_api;
 mod work_control;
 mod work_lifecycle;
+mod work_memory;
 use work_lifecycle::{
     apply_work_timeout, attach_work_store_error, filter_snapshots_to_entries,
     scoped_recovery_entries, work_finish_store_error,

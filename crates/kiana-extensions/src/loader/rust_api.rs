@@ -48,6 +48,10 @@ impl LoaderExtensionApi {
 }
 
 impl ExtensionApi for LoaderExtensionApi {
+    fn runtime_lifetime(&self) -> tokio_util::sync::CancellationToken {
+        self.entry.shared.lifetime.child_token()
+    }
+
     fn on(&self, kind: ExtensionEventKind, handler: ExtensionHandler) -> Unsubscribe {
         self.entry.ensure_active();
         let event = kind.as_str().to_string();

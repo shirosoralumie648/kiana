@@ -58,12 +58,16 @@ fn message_entry(id: &str, parent_id: Option<&str>, message: AgentMessage) -> Se
 }
 
 fn branch_entries() -> Vec<SessionEntry> {
+    branch_with_user("Abandoned request")
+}
+
+fn branch_with_user(text: &str) -> Vec<SessionEntry> {
     vec![message_entry(
         "branch-user",
         None,
         AgentMessage::Standard(Message::User(UserMessage {
             role: UserRole::User,
-            content: UserContent::Text("Abandoned request".to_string()),
+            content: UserContent::Text(text.to_owned()),
             timestamp: 1,
         })),
     )]
@@ -182,6 +186,7 @@ fn options(stream_fn: StreamFn) -> GenerateBranchSummaryOptions {
         env: None,
         signal: AbortScope::new(),
         custom_instructions: None,
+        output_language: None,
         replace_instructions: None,
         reserve_tokens: None,
         stream_fn: Some(stream_fn),
@@ -274,6 +279,57 @@ async fn aborted_branch_summaries_report_aborted() {
     assert!(result.error.is_none());
     assert!(result.usage.is_none());
     assert!(result.read_files.is_none());
+}
+
+#[tokio::test]
+async fn branch_summary_applies_af_s4_to_source_and_configured_language() {
+    for (source, language, model_summary, lost_chinese) in [
+        ("请记录该分支的工作进度。", None, "Recorded progress.", true),
+        (
+            "Record the branch progress.",
+            Some("zh-CN"),
+            "Recorded progress.",
+            true,
+        ),
+        (
+            "Record the branch progress.",
+            Some("zh"),
+            "已记录分支进度。",
+            false,
+        ),
+        (
+            "请记录该分支的工作进度。",
+            Some("en"),
+            "Recorded progress.",
+            false,
+        ),
+    ] {
+        let (stream_fn, recorder) = recording_stream_fn(response(text_content(model_summary)));
+        let mut options = options(stream_fn);
+        options.output_language = language.map(str::to_owned);
+        let result = generate_branch_summary(&branch_with_user(source), &options)
+            .await
+            .unwrap();
+        let (_, prompt) = recorded_prompts(&recorder);
+        match language {
+            Some(language) => {
+                let instruction = kiana_core::locale::OutputLanguage::from(language).system_rule();
+                assert!(prompt.contains(&instruction), "{prompt}");
+            }
+            None => assert!(prompt.contains("Keep Chinese conversations in Chinese.")),
+        }
+        if lost_chinese {
+            let expected = CompactionError::SummaryLanguageChanged {
+                label: "Branch summarization".into(),
+            }
+            .to_string();
+            assert_eq!(result.error.as_deref(), Some(expected.as_str()));
+            assert!(result.summary.is_none());
+        } else {
+            assert!(result.error.is_none());
+            assert!(result.summary.unwrap().contains(model_summary));
+        }
+    }
 }
 
 /// A provider error leaves the conversation in place and explains how to switch branches.

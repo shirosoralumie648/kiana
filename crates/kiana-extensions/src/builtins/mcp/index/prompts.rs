@@ -333,7 +333,10 @@ async fn handle_prompt_command(
     {
         Ok(result) => {
             // 持久化来源信息（不发给 LLM），供审计/恢复排查。
-            local.kiana.append_entry(
+            let Some(api) = local.live_api() else {
+                return;
+            };
+            api.append_entry(
                 "mcp_prompt",
                 Some(serde_json::json!({
                     "server": server,
@@ -344,9 +347,7 @@ async fn handle_prompt_command(
             let content = build_mcp_prompt_content(server, prompt_name, &result);
             // 命令上下文没有 `sendUserMessage`；用注册期 API 的 fire-and-forget 通道，
             // 它会把消息作为用户回合注入（与 TS 的 `sendUserMessage` 等价）。
-            local
-                .kiana
-                .send_user_message(UserContent::Text(content), None);
+            api.send_user_message(UserContent::Text(content), None);
         }
         Err(error) => {
             ctx.ui().notify(

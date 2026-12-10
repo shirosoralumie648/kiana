@@ -105,9 +105,12 @@ fn create_connection(
         });
     let sender_change = local.sender.clone();
     let server_change = server_name.to_string();
-    let state_for_change = Arc::clone(state);
+    let state_for_change = Arc::downgrade(state);
     let on_change: crate::builtins::mcp::runtime::McpConnectionCallback =
         Arc::new(move |connection: &McpServerConnection| {
+            let Some(state_for_change) = state_for_change.upgrade() else {
+                return;
+            };
             // 与 TS 的 `isCurrent()` 一样：仅当前连接写入快照并重绘，迟到的变化只清理快照。
             if start_is_current(&state_for_change, &server_change, attempt) {
                 apply_connection_change(&state_for_change, connection, attempt);
@@ -158,8 +161,9 @@ pub(super) fn start_connection(
 ) -> LocalBoxFuture<'static, ()> {
     let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::SeqCst);
     let (ready_id, ready_sender, ready_receiver) = new_ready();
-    {
+    let signal = {
         let mut guard = lock(state);
+        let signal = guard.session.clone();
         let Some(server) = guard
             .servers
             .iter_mut()
@@ -169,14 +173,19 @@ pub(super) fn start_connection(
         };
         server.attempt = Some(attempt);
         server.ready = Some((ready_id, ready_receiver));
-    }
+        signal
+    };
     let local = Rc::clone(local);
     let state = Arc::clone(state);
     let options = options.clone();
     Box::pin(async move {
         async {
             if let Some(receiver) = after {
-                wait_ready(&receiver).await;
+                tokio::select! {
+                    biased;
+                    () = signal.cancelled() => return,
+                    () = wait_ready(&receiver) => {}
+                }
             }
             if !start_is_current(&state, &server_name, attempt) {
                 return;
@@ -205,7 +214,11 @@ pub(super) fn start_connection(
         }
         .await;
         let _ = ready_sender.send(true);
-        register_tools_if_ready(&local.kiana, &state);
+        if !signal.is_cancelled()
+            && let Some(api) = local.live_api()
+        {
+            register_tools_if_ready(&api, &state);
+        }
     })
 }
 
@@ -216,9 +229,9 @@ pub(super) async fn wait_for_direct_servers(
     ctx: &dyn ExtensionContextApi,
     startup_wait_ms: u64,
 ) {
-    let ready: Vec<watch::Receiver<bool>> = {
+    let (ready, signal) = {
         let mut guard = lock(state);
-        if guard.waited_for_startup {
+        if guard.waited_for_startup || guard.session.is_cancelled() {
             return;
         }
         guard.waited_for_startup = true;
@@ -235,11 +248,12 @@ pub(super) async fn wait_for_direct_servers(
         else {
             return;
         };
-        available
+        let ready: Vec<_> = available
             .into_iter()
             .take(last_direct + 1)
             .filter_map(|server| server.ready.map(|(_, receiver)| receiver))
-            .collect()
+            .collect();
+        (ready, guard.session.clone())
     };
     if ready.is_empty() {
         return;
@@ -249,16 +263,21 @@ pub(super) async fn wait_for_direct_servers(
             .into_iter()
             .map(|receiver| async move { wait_ready(&receiver).await }),
     );
-    if tokio::time::timeout(std::time::Duration::from_millis(startup_wait_ms), waits)
-        .await
-        .is_err()
-    {
+    let wait = tokio::time::timeout(std::time::Duration::from_millis(startup_wait_ms), waits);
+    let timed_out = tokio::select! {
+        biased;
+        () = signal.cancelled() => return,
+        result = wait => result.is_err(),
+    };
+    if timed_out {
         ctx.ui().notify(
             "MCP servers are still connecting; their tools become available once connected.",
             Some(NotifyKind::Info),
         );
     }
-    register_tools(&local.kiana, state);
+    if let Some(api) = local.live_api() {
+        register_tools(&api, state);
+    }
 }
 
 /// 等待最新连接尝试（包括等待期间被替换的），或取消。

@@ -592,20 +592,21 @@ fn truncate_uses_utf16_units_and_js_trim_end() {
 use super::test_support::FakeExtensionApi;
 use kiana_config::auth::storage::{AuthStorageBackend, FileAuthStorageBackend};
 
-// `ExtensionApi` 本来就是 `!Send`（只在 LocalSet 上使用），测试里不需要 `Rc`
-// （`LocalOnly.kiana` 的类型就是 `Arc<dyn ExtensionApi>`）。
 #[allow(clippy::arc_with_non_send_sync)]
-fn test_local() -> Rc<LocalOnly> {
+fn test_local() -> (Rc<LocalOnly>, Arc<dyn ExtensionApi>) {
     let (sender, _receiver) = mpsc::unbounded_channel();
-    Rc::new(LocalOnly {
+    let api: Arc<dyn ExtensionApi> = Arc::new(FakeExtensionApi::new());
+    let local = Rc::new(LocalOnly {
         announced_instructions: RefCell::default(),
         token: 0,
-        kiana: Arc::new(FakeExtensionApi::new()),
+        kiana: Arc::downgrade(&api),
+        lifetime: tokio_util::sync::CancellationToken::new(),
         sender,
         listeners: RefCell::new(Vec::new()),
         pending: RefCell::new(None),
         background_actions: RefCell::new(Vec::new()),
-    })
+    });
+    (local, api)
 }
 
 fn noop_options() -> Arc<McpExtensionOptions> {
@@ -711,7 +712,7 @@ fn enable_applies_the_sync_prefix_before_returning_the_future() {
                 None,
             ));
         }
-        let local = test_local();
+        let (local, _api) = test_local();
         let operation = set_enabled(
             Rc::clone(&local),
             Arc::clone(&shared),
@@ -751,7 +752,7 @@ fn disable_starts_close_without_waiting_for_ready() {
             entry.ready = Some((ready_id, ready_receiver));
             guard.servers.push(entry);
         }
-        let local = test_local();
+        let (local, _api) = test_local();
         let operation = set_enabled(
             Rc::clone(&local),
             Arc::clone(&shared),

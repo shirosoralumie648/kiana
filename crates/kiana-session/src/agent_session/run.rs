@@ -1061,11 +1061,13 @@ impl Core {
                     .await
                 {
                     Ok(compaction) => compaction,
-                    Err(error) => match build_fallback_result(&preparation, &FallbackConfig::default())
-                    {
-                        Some(fallback) => fallback.result,
-                        None => return Err(error),
-                    },
+                    Err(error) => build_fallback_result_with_language(
+                        &preparation,
+                        &FallbackConfig::default(),
+                        Some(&self.output_language()),
+                    )
+                    .map(|fallback| fallback.result)
+                    .ok_or(error)?,
                 },
             };
             if token.is_cancelled() {

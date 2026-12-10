@@ -22,6 +22,7 @@ use crate::durable_store::DurableSessionStore;
 use crate::subagent::work::RunId;
 use reducer::{authorize, reduce};
 
+use super::control::WorkAcceptanceProof;
 pub use super::control::{WorkControl, WorkControlChange};
 use super::types::{CommitError, CommitReceipt};
 use super::types::{
@@ -133,6 +134,19 @@ pub enum RunTerminalOutcome {
     Skipped,
 }
 
+impl RunTerminalOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Suspended => "suspended",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTerminalProjection {
@@ -195,6 +209,10 @@ pub enum LedgerChange {
         request: LedgerRequest,
         change: Box<WorkControlChange>,
     },
+    RecordAcceptanceProof {
+        request: LedgerRequest,
+        proof: WorkAcceptanceProof,
+    },
     RecordAuditEvent {
         request: LedgerRequest,
         event: String,
@@ -210,6 +228,7 @@ impl LedgerChange {
             | Self::UpdateLifecycle { request, .. }
             | Self::ProposeMemoryCandidate { request, .. }
             | Self::ApplyControl { request, .. }
+            | Self::RecordAcceptanceProof { request, .. }
             | Self::RecordAuditEvent { request, .. } => request,
         }
     }
@@ -469,6 +488,9 @@ enum Backend {
     InProcess(SessionImpl),
 }
 
+pub(crate) type BeforeWorkPublish<'a> =
+    dyn Fn(&WorkControl) -> Result<(), CommitError> + Send + Sync + 'a;
+
 /// 一个会话槽位的 v3 账本。所有句柄共享该槽位的 durable 变更线。
 #[derive(Clone)]
 pub struct DurableWorkLedgerV3 {
@@ -518,15 +540,28 @@ impl DurableWorkLedgerV3 {
         expected: WorkRevision,
         change: LedgerChange,
     ) -> Result<CommitReceipt, CommitError> {
+        self.commit_with(expected, change, None).await
+    }
+
+    pub(crate) async fn commit_with(
+        &self,
+        expected: WorkRevision,
+        change: LedgerChange,
+        before_publish: Option<&BeforeWorkPublish<'_>>,
+    ) -> Result<CommitReceipt, CommitError> {
         change.preflight()?;
         if !matches!(change, LedgerChange::CreateWork { .. })
             && self.read_doc(&ledger_target()).await?.is_none()
         {
             return Err(CommitError::InvalidTransition("work does not exist".into()));
         }
-        self.transact(&CommitLedger { expected, change })
-            .await
-            .map_err(commit_rejection)
+        self.transact(&CommitLedger {
+            expected,
+            change,
+            before_publish,
+        })
+        .await
+        .map_err(commit_rejection)
     }
 
     pub(super) async fn read_doc(
@@ -627,14 +662,14 @@ pub(crate) fn commit_rejection(error: BoxError) -> CommitError {
     }
 }
 
-#[derive(Debug)]
-struct CommitLedger {
+struct CommitLedger<'a> {
     expected: WorkRevision,
     change: LedgerChange,
+    before_publish: Option<&'a BeforeWorkPublish<'a>>,
 }
 
 #[async_trait]
-impl SessionChange for CommitLedger {
+impl SessionChange for CommitLedger<'_> {
     async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn Any + Send>, BoxError> {
         let mut ledger = tx.doc(&ledger_target()).await?;
         let initializing = ledger.value().is_empty();
@@ -654,6 +689,9 @@ impl SessionChange for CommitLedger {
             *legacy.value_mut() = legacy_cutover_marker();
         }
         *ledger.value_mut() = encode_doc(&snapshot)?;
+        if let Some(before_publish) = self.before_publish {
+            before_publish(&snapshot.works[&receipt.work_uid].control)?;
+        }
         Ok(Box::new(receipt))
     }
 }

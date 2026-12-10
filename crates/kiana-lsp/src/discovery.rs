@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use crate::config::{DiscoveryPolicy, matches_file_type};
 use crate::{LspConfig, LspServerConfig};
 
+mod for_file;
+
+pub(crate) use for_file::discover_all_for_file;
+
 const TYPESCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const TYPESCRIPT_MARKERS: &[&str] = &["tsconfig.json", "jsconfig.json", "package.json"];
 const PYTHON_EXTENSIONS: &[&str] = &["py", "pyi", "pyw"];
@@ -237,11 +241,24 @@ impl Preset {
             .any(|candidate| matches_file_type(candidate, path))
     }
 
-    async fn resolve(&self, search: &SearchPath, file: Option<&Path>) -> Option<LspServerConfig> {
-        let mut config = LspServerConfig::new(self.name);
-        config.args = self.args.iter().map(ToString::to_string).collect();
-        config.file_extensions = self.extensions.iter().map(ToString::to_string).collect();
-        config.root_markers = self.root_markers.iter().map(ToString::to_string).collect();
+    async fn resolve(
+        &self,
+        search: &SearchPath,
+        file: Option<&Path>,
+        override_config: Option<&LspServerConfig>,
+    ) -> Option<LspServerConfig> {
+        let mut config = override_config
+            .cloned()
+            .unwrap_or_else(|| LspServerConfig::new(self.name));
+        if config.args.is_empty() {
+            config.args = self.args.iter().map(ToString::to_string).collect();
+        }
+        if config.file_extensions.is_empty() && config.extension_to_language.is_empty() {
+            config.file_extensions = self.extensions.iter().map(ToString::to_string).collect();
+        }
+        if config.root_markers.is_empty() {
+            config.root_markers = self.root_markers.iter().map(ToString::to_string).collect();
+        }
         config.command = search.executable(self, &config, file).await?;
         Some(config)
     }
@@ -285,72 +302,12 @@ pub(crate) async fn discover(workspace_root: &Path, policy: DiscoveryPolicy) -> 
     let path = env::var_os("PATH").unwrap_or_default();
     if let Some(search) = SearchPath::new(workspace_root, &path, policy).await {
         for preset in PRESETS {
-            if let Some(server) = preset.resolve(&search, None).await {
+            if let Some(server) = preset.resolve(&search, None, None).await {
                 config.servers.insert(preset.name.to_owned(), server);
             }
         }
     }
     config
-}
-
-pub(crate) async fn discover_for_file(
-    path: &Path,
-    workspace_root: &Path,
-    policy: DiscoveryPolicy,
-    excluded: impl Fn(&str) -> bool + Send,
-) -> Option<(&'static str, LspServerConfig)> {
-    discover_all_for_file(path, workspace_root, policy, excluded)
-        .await
-        .into_iter()
-        .next()
-}
-
-pub(crate) async fn discover_all_for_file(
-    path: &Path,
-    workspace_root: &Path,
-    policy: DiscoveryPolicy,
-    excluded: impl Fn(&str) -> bool + Send,
-) -> Vec<(&'static str, LspServerConfig)> {
-    discover_for_file_on_path(
-        path,
-        workspace_root,
-        &env::var_os("PATH").unwrap_or_default(),
-        policy,
-        excluded,
-    )
-    .await
-}
-
-async fn discover_for_file_on_path(
-    path: &Path,
-    workspace_root: &Path,
-    search_path: &OsStr,
-    policy: DiscoveryPolicy,
-    excluded: impl Fn(&str) -> bool + Send,
-) -> Vec<(&'static str, LspServerConfig)> {
-    let presets: Vec<_> = PRESETS
-        .iter()
-        .filter(|preset| !excluded(preset.name) && preset.supports_path(path))
-        .collect();
-    if presets.is_empty() {
-        return Vec::new();
-    }
-    let Some(search) = SearchPath::new(workspace_root, search_path, policy).await else {
-        return Vec::new();
-    };
-    let mut discovered = Vec::new();
-    for preset in presets {
-        if let Some(config) = preset.resolve(&search, Some(path)).await {
-            discovered.push((preset.name, config));
-        }
-    }
-    discovered.sort_by_key(|(name, config)| {
-        (
-            matches!(*name, "ruff" | "biome"),
-            !Path::new(&config.command).starts_with(&search.workspace),
-        )
-    });
-    discovered
 }
 
 struct SearchPath {

@@ -132,6 +132,116 @@ fn ledger_files(root: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
 }
 
 #[tokio::test]
+async fn work_cli_projects_native_v3_and_verifies_adopted_receipts_offline() {
+    use kiana_session::work_d0::ledger::{
+        DurableWorkLedgerV3, LedgerChange, LedgerRequest, RunTerminalOutcome, RunTerminalProjection,
+    };
+    use kiana_session::work_d0::migration::adopt_v2_to_v3;
+    use kiana_session::work_d0::{ConversationId, WorkRevision, WorkUid};
+
+    let workspace = Workspace::new();
+    let root = workspace.root().join("continuity/work");
+    let store = DurableWorkStore::new(&root);
+    fs::write(workspace.cwd.join("report.md"), "report").unwrap();
+    let legacy = record(&store, &workspace, "file:report.md", true, None).await;
+    let ledger = DurableWorkLedgerV3::new(&root, SESSION);
+    adopt_v2_to_v3(
+        &ledger,
+        &workspace.root().join("backup"),
+        "offline-adoption",
+        |_| false,
+    )
+    .await
+    .unwrap();
+    let uid = WorkUid("native-v3-work".into());
+    let owner = ConversationId(SESSION.into());
+    let request = |revision| LedgerRequest {
+        work_uid: uid.clone(),
+        caller: owner.clone(),
+        expected: WorkRevision(revision),
+    };
+    let run_id = RunId::new("native-v3-run");
+    for (revision, change) in [
+        (
+            0,
+            LedgerChange::CreateWork {
+                request: request(0),
+                owner: owner.clone(),
+                detached: false,
+            },
+        ),
+        (
+            1,
+            LedgerChange::BeginTopLevelRun {
+                request: request(1),
+                run_id: run_id.clone(),
+            },
+        ),
+        (
+            2,
+            LedgerChange::FinishTopLevelRun {
+                request: request(2),
+                terminal: RunTerminalProjection {
+                    run_id,
+                    outcome: RunTerminalOutcome::Success,
+                },
+            },
+        ),
+    ] {
+        ledger
+            .commit_async(WorkRevision(revision), change)
+            .await
+            .unwrap();
+    }
+    drop(ledger);
+    drop(store);
+    let before = ledger_files(&root);
+    let list = invoke(
+        &workspace,
+        &[
+            "work",
+            "list",
+            "--session",
+            SESSION,
+            "--state",
+            "submitted",
+            "--json",
+        ],
+    );
+    code(&list, 0);
+    let works = json_output(&list);
+    assert_eq!(works["works"].as_array().unwrap().len(), 2);
+    assert_eq!(works["works"][0]["workId"], legacy);
+    assert_eq!(works["works"][1]["workUid"], uid.0);
+    let shown = invoke(
+        &workspace,
+        &["work", "show", &uid.0, "--session", SESSION, "--json"],
+    );
+    code(&shown, 0);
+    let shown = json_output(&shown);
+    assert!(shown["workId"].is_null());
+    assert_eq!(shown["runs"][0]["runId"], "native-v3-run");
+    assert_eq!(shown["runs"][0]["result"]["status"], "success");
+    let check = |id| {
+        invoke(
+            &workspace,
+            &["work", "check", id, "--session", SESSION, "--ci"],
+        )
+    };
+    let legacy_id = legacy.to_string();
+    let verified = check(&legacy_id);
+    code(&verified, 0);
+    assert_eq!(json_output(&verified)["verification"]["verified"], true);
+    let unverified = check(&uid.0);
+    code(&unverified, 2);
+    assert_eq!(
+        json_output(&unverified)["failures"][0]["code"],
+        "no_evidence"
+    );
+    assert_eq!(ledger_files(&root), before);
+}
+
+#[tokio::test]
 async fn work_reads_checks_and_audits_an_actual_ledger() {
     let workspace = Workspace::new();
     let help = invoke(&workspace, &["work", "--help"]);

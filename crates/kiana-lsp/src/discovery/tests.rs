@@ -3,6 +3,24 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 
+async fn discover_for_file_on_path(
+    path: &Path,
+    workspace: &Path,
+    search: &OsStr,
+    policy: DiscoveryPolicy,
+    excluded: impl Fn(&str) -> bool + Send,
+) -> Vec<(&'static str, LspServerConfig)> {
+    for_file::discover_for_file_on_path(
+        path,
+        workspace,
+        search,
+        policy,
+        &LspConfig::default(),
+        excluded,
+    )
+    .await
+}
+
 fn executable(path: &Path) {
     fs::write(path, "").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();

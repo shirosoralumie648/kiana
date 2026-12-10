@@ -144,3 +144,32 @@ pub use self::mcp::runtime::{default_mcp_sandbox, install_default_mcp_sandbox};
 #[cfg(feature = "tui")]
 pub use self::mcp::tools::create_mcp_tool_renderers;
 pub use self::mcp::tools::{MCP_OUTPUT_MAX_BYTES, create_mcp_tool_name};
+
+fn bridge_lifetime(
+    api: &dyn kiana_ext_api::types::ExtensionApi,
+) -> tokio_util::sync::CancellationToken {
+    use kiana_ext_api::events::{ExtensionEventKind, ExtensionHandler};
+    use std::sync::Arc;
+
+    let stop = api.runtime_lifetime();
+    let on_shutdown = stop.clone();
+    let _ = api.on(
+        ExtensionEventKind::SessionShutdown,
+        ExtensionHandler::Standard(Arc::new(move |_, _| {
+            on_shutdown.cancel();
+            Box::pin(async { Ok(None) })
+        })),
+    );
+    stop
+}
+
+async fn receive_bridge_request<T>(
+    stop: &tokio_util::sync::CancellationToken,
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        request = receiver.recv() => request,
+    }
+}

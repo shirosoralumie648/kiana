@@ -59,3 +59,19 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> MemoryResult<()> {
     }
     result
 }
+
+/// Synchronize the directory entry after a batch changes or deletes a file.
+#[cfg(unix)]
+pub(super) fn sync_parent(path: &Path) -> MemoryResult<()> {
+    if let Some(parent) = path.parent() {
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| io_error(parent, error))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn sync_parent(_path: &Path) -> MemoryResult<()> {
+    Ok(())
+}

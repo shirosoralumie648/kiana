@@ -9,50 +9,25 @@ use kiana_ai::utils::text::get_system_message_text;
 use kiana_ext_api::system_prompt::{
     BuildSystemPromptOptions, ContextFile, NormalizedBuildSystemPromptOptions,
 };
+use regex::{Captures, Regex};
 
 use crate::{
     loader::instructions::InstructionEscape,
     skills::prompt::{SkillReader, format_skills_for_prompt},
 };
 
-mod language;
 mod layered;
 mod templates;
 
-pub use language::{OutputLanguage, output_language_system_rule};
+pub use kiana_ai::utils::text::{CacheTier, DYNAMIC_BOUNDARY, order_layered_prompt_sections};
+pub use kiana_core::locale::{OutputLanguage, output_language_system_rule};
 pub use layered::{
     LayeredSystemPrompt, PromptMode, PromptSectionEstimate, build_delegated_system_prompt,
-    build_layered_system_prompt, order_layered_prompt_sections,
+    build_layered_system_prompt,
 };
 
 /// 有序的系统提示段，可用 [`CacheTier::for_section`] 查询每段的缓存层级。
 pub type SystemPromptSections = IndexMap<String, String>;
-
-/// 结构化提示中的边界键及其渲染值。该键不会与自定义段名冲突。
-pub const DYNAMIC_BOUNDARY: &str = "<!-- KIANA_SYSTEM_PROMPT_DYNAMIC_BOUNDARY -->";
-
-/// 系统提示段的稳定性层级。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheTier {
-    /// 全局前缀中的内置契约、`preamble` 和 `docs`。
-    GlobalStatic,
-    /// 会话配置中的 `tools` 和 `rules`。
-    SessionStatic,
-    /// 工作区上下文、机器路径以及其他动态段。
-    Dynamic,
-}
-
-impl CacheTier {
-    /// 根据段名查询层级。独立的边界标记没有层级。
-    pub fn for_section(name: &str) -> Option<Self> {
-        match name {
-            "preamble" | "mode_contract" | "truth_and_cockpit" | "docs" => Some(Self::GlobalStatic),
-            "tools" | "rules" => Some(Self::SessionStatic),
-            DYNAMIC_BOUNDARY => None,
-            _ => Some(Self::Dynamic),
-        }
-    }
-}
 
 /// section 名校验错误。`Display` 逐字等于 TS 的
 /// `Invalid system prompt section name: ${name}`。
@@ -337,7 +312,15 @@ pub fn build_system_prompt_sections(
     );
     sections.insert(DYNAMIC_BOUNDARY.into(), DYNAMIC_BOUNDARY.into());
     sections.sort_by_key(|name, _| section_order(name));
-    wrap_sections(&mut sections);
+    let trusted = if sections
+        .get("docs")
+        .is_some_and(|text| text == DEFAULT_DOCS)
+    {
+        ["docs"].as_slice()
+    } else {
+        &[]
+    };
+    wrap_sections(&mut sections, &[], trusted);
     Ok(sections)
 }
 
@@ -446,11 +429,42 @@ fn insert_dynamic_sections(
     sections.insert("cwd".into(), options.cwd.replace('\\', "/"));
 }
 
-fn wrap_sections(sections: &mut SystemPromptSections) {
+fn wrap_sections(sections: &mut SystemPromptSections, reserved: &[&str], trusted: &[&str]) {
+    let active_tags: Vec<_> = sections.keys().cloned().collect();
     for (name, content) in sections {
+        if name != DYNAMIC_BOUNDARY && !trusted.contains(&name.as_str()) {
+            escape_reserved_markers(content, &active_tags, reserved);
+        }
         if name != "preamble" && name != DYNAMIC_BOUNDARY {
             *content = format!("<{name}>\n{content}\n</{name}>");
         }
+    }
+}
+
+fn escape_reserved_markers(text: &mut String, active: &[String], reserved: &[&str]) {
+    static SECTION_TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u:</?([a-z][a-z0-9_-]*)[\t\r\n />])").expect("system prompt tag")
+    });
+    if text.contains(DYNAMIC_BOUNDARY) {
+        *text = text.replace(DYNAMIC_BOUNDARY, &format!("&lt;{}", &DYNAMIC_BOUNDARY[1..]));
+    }
+    if let std::borrow::Cow::Owned(escaped) = SECTION_TAG.replace_all(text, |tag: &Captures<'_>| {
+        let name = &tag[1];
+        let names = active
+            .iter()
+            .map(String::as_str)
+            .chain(reserved.iter().copied())
+            .chain(["memory", "output_language"]);
+        if names
+            .into_iter()
+            .any(|section| section.eq_ignore_ascii_case(name))
+        {
+            format!("&lt;{}", &tag[0][1..])
+        } else {
+            tag[0].to_owned()
+        }
+    }) {
+        *text = escaped;
     }
 }
 

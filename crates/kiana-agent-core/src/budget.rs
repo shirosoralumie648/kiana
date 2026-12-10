@@ -425,7 +425,6 @@ impl BudgetController {
                 cost_unknown: self.cost_unknown,
             };
         }
-        self.turns = self.turns.saturating_add(1);
         let mut decision = BudgetDecision {
             cost_unknown: self.cost_unknown,
             ..BudgetDecision::default()
@@ -433,7 +432,7 @@ impl BudgetController {
 
         // 先检查 turn / wall-clock：这两类没有「final turn」，直接停。
         if let Some(limit) = self.config.max_turns
-            && self.turns > limit
+            && self.turns >= limit
         {
             self.stop_reason = Some(BudgetStopReason::TurnCapped);
             decision.stop = Some(BudgetStopReason::TurnCapped);
@@ -447,6 +446,8 @@ impl BudgetController {
             decision.stop = Some(BudgetStopReason::TimeCapped);
             return decision;
         }
+
+        self.turns = self.turns.saturating_add(1);
 
         // token / cost：越过 100% 时进入 final turn（只进入一次）。
         if let Some(reason) = self.forced_final {

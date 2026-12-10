@@ -462,6 +462,35 @@ impl MemoryStore {
         Ok(lock)
     }
 
+    fn read_lock(&self) -> MemoryResult<Option<FileLock>> {
+        self.verify_disk_binding(false)?;
+        match FileLock::acquire_shared(&self.paths.lock_path, self.config.lock_timeout) {
+            Ok(lock) => {
+                self.verify_disk_binding(false)?;
+                Ok(Some(lock))
+            }
+            Err(MemoryError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn with_read_lock<T>(&self, read: impl Fn(bool) -> MemoryResult<T>) -> MemoryResult<T> {
+        if let Some(_lock) = self.read_lock()? {
+            return read(self.config.writes_enabled());
+        }
+        // An uninitialized or legacy read-only store may have no lock file yet.
+        // Writers keep the lock file in place, so retry if one appeared during the read.
+        let result = read(false);
+        if let Some(_lock) = self.read_lock()? {
+            return read(self.config.writes_enabled());
+        }
+        result
+    }
+
     fn verify_disk_binding(&self, initialize: bool) -> MemoryResult<()> {
         let root = &self.paths.root;
         self.paths

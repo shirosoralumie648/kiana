@@ -2,8 +2,8 @@ use kiana_core::storage::{BoxError, SessionChange, Tx};
 
 use crate::work_d0::{
     CommitError, ConversationId, WorkRevision, WorkUid,
-    control::WorkControlChange,
-    ledger::{WorkLifecycleV3, commit_capturing_rejection, commit_rejection},
+    control::{WorkAcceptanceProof, WorkControlChange},
+    ledger::{BeforeWorkPublish, WorkLifecycleV3, commit_capturing_rejection, commit_rejection},
 };
 
 use super::{
@@ -17,7 +17,16 @@ struct ControlTransaction<'a> {
     work_uid: &'a str,
     expected: WorkRevision,
     owner_epoch: u64,
-    change: WorkControlChange,
+    operation: ControlOperation,
+    before_publish: Option<&'a BeforeWorkPublish<'a>>,
+}
+
+enum ControlOperation {
+    Change(Box<WorkControlChange>),
+    Verify {
+        proof: WorkAcceptanceProof,
+        at_ms: u64,
+    },
 }
 
 #[async_trait::async_trait]
@@ -53,11 +62,28 @@ impl SessionChange for ControlTransaction<'_> {
         if header.owner_epoch != self.owner_epoch {
             return Err(CommitError::InvalidTransition("owner epoch changed".into()).into());
         }
-        let active_run = header.active_run().map(|run| run.run_id.0.clone());
         let mut lifecycle = to_v3(header.state);
-        header
-            .control
-            .apply(&mut lifecycle, active_run.as_deref(), &self.change)?;
+        let at_ms = match &self.operation {
+            ControlOperation::Change(change) => {
+                let active_run = header.active_run().map(|run| run.run_id.0.clone());
+                header
+                    .control
+                    .apply(&mut lifecycle, active_run.as_deref(), change)?;
+                change.at_ms
+            }
+            ControlOperation::Verify { proof, at_ms } => {
+                let run = header
+                    .tip_run()
+                    .filter(|run| run.is_terminal())
+                    .map(|run| run.run_id.0.clone());
+                header.control.record_acceptance_proof(
+                    &mut lifecycle,
+                    run.as_deref(),
+                    proof.clone(),
+                )?;
+                *at_ms
+            }
+        };
         header.state = to_v2(lifecycle);
         if let Some(objective) = &header.control.objective {
             header.objective.clone_from(objective);
@@ -66,8 +92,11 @@ impl SessionChange for ControlTransaction<'_> {
             .next()
             .ok_or_else(|| CommitError::InvalidTransition("work revision exhausted".into()))?
             .0;
-        header.updated_at_ms = self.change.at_ms;
+        header.updated_at_ms = at_ms;
         works_mut(value)?.insert(key, encode_header(&header)?);
+        if let Some(before_publish) = self.before_publish {
+            before_publish(&header.control)?;
+        }
         Ok(Box::new(header))
     }
 }
@@ -78,6 +107,39 @@ impl DurableWorkStore {
         owner: &str,
         header: &WorkHeader,
         change: WorkControlChange,
+        before_publish: Option<&BeforeWorkPublish<'_>>,
+    ) -> Result<WorkHeader, CommitError> {
+        self.commit_control(
+            owner,
+            header,
+            ControlOperation::Change(Box::new(change)),
+            before_publish,
+        )
+        .await
+    }
+
+    pub(crate) async fn record_acceptance_proof(
+        &self,
+        owner: &str,
+        header: &WorkHeader,
+        proof: WorkAcceptanceProof,
+        at_ms: u64,
+    ) -> Result<WorkHeader, CommitError> {
+        self.commit_control(
+            owner,
+            header,
+            ControlOperation::Verify { proof, at_ms },
+            None,
+        )
+        .await
+    }
+
+    async fn commit_control(
+        &self,
+        owner: &str,
+        header: &WorkHeader,
+        operation: ControlOperation,
+        before_publish: Option<&BeforeWorkPublish<'_>>,
     ) -> Result<WorkHeader, CommitError> {
         let transaction = ControlTransaction {
             owner,
@@ -85,7 +147,8 @@ impl DurableWorkStore {
             work_uid: &header.work_uid,
             expected: WorkRevision(header.revision),
             owner_epoch: header.owner_epoch,
-            change,
+            operation,
+            before_publish,
         };
         let written = commit_capturing_rejection(&self.store, owner, &transaction)
             .await

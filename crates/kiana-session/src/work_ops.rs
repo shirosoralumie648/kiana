@@ -17,7 +17,7 @@ mod verification;
 
 pub use verification::{
     CheckCriterion, CheckExitCode, CheckWorkOutcome, CheckWorkReport, check_work,
-    verify_work_header,
+    verify_work_header, verify_work_record, work_evidence_id,
 };
 
 pub const AUDIT_SCAN_LIMIT: usize = 8 * 1024 * 1024;
@@ -497,6 +497,18 @@ fn transcript_records(
     let mut approvals = BTreeMap::new();
     let mut decisions = Vec::new();
     let mut verification = Vec::new();
+    if let Some(proof) = &work.control.acceptance.proof {
+        verification.push(json!({
+            "runId": proof.run_id,
+            "verdict": proof.verdict,
+            "criteriaHash": proof.criteria_hash,
+            "workspaceRevision": proof.workspace_revision,
+            "evidenceVerified": proof.evidence_refs.len(),
+            "evidenceMismatches": proof.evidence_mismatches,
+            "evidenceUnverifiable": proof.evidence_unverifiable,
+            "decidedAtMs": proof.decided_at_ms,
+        }));
+    }
     let mut user_acceptance = Vec::new();
     let mut skipped = 0;
     let mut truncated = false;

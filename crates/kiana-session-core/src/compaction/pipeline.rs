@@ -28,13 +28,15 @@ use kiana_agent_core::types::{AgentMessage, StreamFn, ThinkingLevel};
 use kiana_ai::types::{JsonValue, Model, ProviderEnv, ProviderHeaders};
 use kiana_ai::utils::abort::AbortScope;
 use kiana_ai::utils::retry::{RetryCallbacks, RetryPolicy};
+use kiana_core::locale::OutputLanguage;
 use thiserror::Error;
 
-use crate::compaction::fallback::{FallbackConfig, build_fallback_result};
+use crate::compaction::fallback::{FallbackConfig, build_fallback_result_with_language};
 use crate::compaction::pruning::{
     PairingViolation, PruneConfig, PruneOutcome, messages_pairing_violations, prune_tool_outputs,
     tool_pairing_violations,
 };
+use crate::compaction::structured_summary::language::summary_language_instruction;
 use crate::compaction::structured_summary::{
     replace_summary_file_section, structured_summary_prompt,
 };
@@ -111,6 +113,8 @@ pub struct CompactModelOptions {
     pub headers: Option<ProviderHeaders>,
     /// 额外关注点。
     pub custom_instructions: Option<String>,
+    /// Optional output language setting for summary prose.
+    pub output_language: Option<String>,
     /// 取消信号。
     pub signal: Option<AbortScope>,
     /// thinking level。
@@ -231,6 +235,11 @@ async fn generate_structured_summary(
         .as_deref()
         .filter(|text| !text.is_empty())
         .map(escape_boundary_tags);
+    let language_instruction = options
+        .output_language
+        .as_deref()
+        .filter(|language| OutputLanguage::from(*language) != OutputLanguage::Auto)
+        .map(summary_language_instruction);
     let completion_options = create_summarization_options(
         &options.model,
         options.api_key.clone(),
@@ -251,12 +260,17 @@ async fn generate_structured_summary(
             callbacks: options.callbacks.clone(),
             label: "Summarization",
             structured: true,
+            output_language: options.output_language.as_deref(),
         },
         |conversation, previous| {
             let mut prompt = format!("<conversation>\n{conversation}\n</conversation>\n\n");
             prompt.push_str(&structured_summary_prompt(previous));
             if let Some(instructions) = &instructions {
                 prompt.push_str(&format!("\n\nAdditional focus: {instructions}"));
+            }
+            if let Some(language_instruction) = &language_instruction {
+                prompt.push_str("\n\n");
+                prompt.push_str(language_instruction);
             }
             prompt
         },
@@ -418,7 +432,9 @@ async fn run_prepared_pipeline(
         )
         .then_some(&default_fallback)
     });
-    if let Some(fallback) = fallback.and_then(|config| build_fallback_result(preparation, config)) {
+    if let Some(fallback) = fallback.and_then(|config| {
+        build_fallback_result_with_language(preparation, config, options.output_language.as_deref())
+    }) {
         return PreparedOutcome::Fallback(fallback.result, error);
     }
     PreparedOutcome::Failed(error)

@@ -9,9 +9,15 @@ use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
 use kiana_session_core::work_protocol::commands::WorkCommand;
 use tokio_util::sync::CancellationToken;
 
-use crate::subagent::{RunId, WorkId, work_store::WorkHeader};
-use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerRequest};
-use crate::work_d0::{CommitError, ConversationId, WorkUid, control::WorkControlChange};
+use crate::subagent::{
+    RunId, WorkId,
+    work_store::{DurableWorkStore, WorkHeader},
+};
+use crate::work_d0::ledger::{BeforeWorkPublish, DurableWorkLedgerV3, LedgerChange, LedgerRequest};
+use crate::work_d0::{
+    CommitError, ConversationId, WorkUid,
+    control::{WorkControl, WorkControlChange},
+};
 
 use super::{WorkEngine, WorkEngineError, WorkEngineRecord};
 
@@ -213,6 +219,11 @@ impl WorkEngine {
         self.ensure_execution()
             .map_err(|error| CommitError::InvalidTransition(error.to_string()))?;
         let command = change.command;
+        if command == WorkCommand::AcceptanceProve {
+            return Err(CommitError::InvalidChange(
+                "use independent Work verification for acceptance proof".into(),
+            ));
+        }
         let store = self
             .ledger()
             .map_err(|error| CommitError::Storage(error.to_string()))?;
@@ -256,29 +267,9 @@ impl WorkEngine {
                     .map(str::to_owned)
             })
             .flatten();
-        let written = if let Some(current) = &work.current {
-            let ledger = DurableWorkLedgerV3::new(store.root(), &session_id);
-            ledger
-                .commit_async(
-                    current.revision,
-                    LedgerChange::ApplyControl {
-                        request: LedgerRequest {
-                            work_uid: work.uid.clone(),
-                            caller: ConversationId(session_id),
-                            expected: current.revision,
-                        },
-                        change: Box::new(change),
-                    },
-                )
-                .await?;
-            None
-        } else {
-            let legacy = work
-                .legacy
-                .as_ref()
-                .ok_or_else(|| CommitError::InvalidChange("missing Work header".into()))?;
-            Some(store.apply_control(&session_id, legacy, change).await?)
-        };
+        let written = self
+            .commit_control_record(&store, &session_id, work, change)
+            .await?;
         self.session.invalidate_work_control_scope();
         if let Some(runtime) = runtime {
             if command == WorkCommand::RunCancel {
@@ -312,5 +303,60 @@ impl WorkEngine {
                 WorkEngineError::Commit(error) => error,
                 error => CommitError::Storage(error.to_string()),
             })
+    }
+
+    async fn commit_control_record(
+        &self,
+        store: &DurableWorkStore,
+        session_id: &str,
+        work: &WorkEngineRecord,
+        change: WorkControlChange,
+    ) -> Result<Option<WorkHeader>, CommitError> {
+        let candidate_id = if change.command == WorkCommand::MemoryCandidatePromote {
+            Some(
+                change.payload["candidate_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| CommitError::InvalidChange("candidate ID is required".into()))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let write_memory = |control: &WorkControl| {
+            let candidate = candidate_id
+                .as_ref()
+                .and_then(|id| control.candidates.get(id))
+                .ok_or_else(|| CommitError::InvalidChange("unknown memory candidate".into()))?;
+            self.persist_reviewed_candidate(work, candidate)
+        };
+        let before_publish: Option<&BeforeWorkPublish<'_>> =
+            candidate_id.as_ref().map(|_| &write_memory as _);
+        if let Some(current) = &work.current {
+            DurableWorkLedgerV3::new(store.root(), session_id)
+                .commit_with(
+                    current.revision,
+                    LedgerChange::ApplyControl {
+                        request: LedgerRequest {
+                            work_uid: work.uid.clone(),
+                            caller: ConversationId(session_id.into()),
+                            expected: current.revision,
+                        },
+                        change: Box::new(change),
+                    },
+                    before_publish,
+                )
+                .await?;
+            Ok(None)
+        } else {
+            let legacy = work
+                .legacy
+                .as_ref()
+                .ok_or_else(|| CommitError::InvalidChange("missing Work header".into()))?;
+            store
+                .apply_control(session_id, legacy, change, before_publish)
+                .await
+                .map(Some)
+        }
     }
 }

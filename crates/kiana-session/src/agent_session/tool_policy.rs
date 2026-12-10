@@ -6,6 +6,7 @@ mod direct;
 mod prompt;
 
 use super::*;
+use kiana_agent_core::ConcurrencySafety;
 use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
@@ -1036,6 +1037,10 @@ struct DirectToolHookExecute {
 }
 
 impl AgentToolExecute for DirectToolHookExecute {
+    fn concurrency_safety(&self, params: &JsonValue) -> Option<ConcurrencySafety> {
+        self.inner.concurrency_safety(params)
+    }
+
     fn execute<'a>(
         &'a self,
         tool_call_id: &'a str,

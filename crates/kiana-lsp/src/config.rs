@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_RESTARTS: u8 = 3;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LspServerConfig {
-    /// Enabled servers must specify a nonempty executable name or path.
+    /// Executable name or path. Named built-in overrides can inherit the discovered executable.
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -81,6 +81,17 @@ impl LspServerConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
+    }
+
+    /// Fills missing file selectors for a named built-in and reports whether the name is built in.
+    pub fn inherit_file_selectors(&mut self, name: &str) -> bool {
+        let Some(extensions) = crate::discovery::extensions_for_name(name) else {
+            return false;
+        };
+        if self.file_extensions.is_empty() && self.extension_to_language.is_empty() {
+            self.file_extensions = extensions.iter().map(ToString::to_string).collect();
+        }
+        true
     }
 
     /// Checks whether the server's configured file selectors accept this path.
@@ -235,35 +246,35 @@ impl LspConfig {
     pub fn from_json(bytes: &[u8]) -> Result<Self, LspConfigError> {
         let mut config: Self = serde_json::from_slice(bytes)?;
         for (name, server) in &mut config.servers {
+            let builtin = server.inherit_file_selectors(name);
             if server.disabled {
                 continue;
             }
-            if server.command.trim().is_empty() {
+            if !builtin && server.command.trim().is_empty() {
                 return Err(LspConfigError::EmptyCommand { name: name.clone() });
             }
             if server.file_extensions.is_empty() && server.extension_to_language.is_empty() {
-                let Some(extensions) = crate::discovery::extensions_for_name(name) else {
-                    return Err(LspConfigError::MissingFileExtensions { name: name.clone() });
-                };
-                server.file_extensions = extensions.iter().map(ToString::to_string).collect();
+                return Err(LspConfigError::MissingFileExtensions { name: name.clone() });
             }
         }
         Ok(config)
     }
 
-    /// The first enabled server matching the extension or basename wins.
+    /// The first enabled explicit command matching the extension or basename wins.
     pub fn server_for_file(&self, path: &Path) -> Option<(&str, &LspServerConfig)> {
         self.servers_for_file(path).next()
     }
 
-    /// Lists matching enabled servers in configuration order.
+    /// Lists matching enabled explicit commands in configuration order.
     pub fn servers_for_file<'config, 'path>(
         &'config self,
         path: &'path Path,
     ) -> impl Iterator<Item = (&'config str, &'config LspServerConfig)> + use<'config, 'path> {
         self.servers
             .iter()
-            .filter(move |(_, server)| server.supports_path(path))
+            .filter(move |(_, server)| {
+                !server.command.trim().is_empty() && server.supports_path(path)
+            })
             .map(|(name, server)| (name.as_str(), server))
     }
 }

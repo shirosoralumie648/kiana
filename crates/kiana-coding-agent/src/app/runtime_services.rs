@@ -244,11 +244,39 @@ fn runtime_extensions(
         prepare_mcp_extension(&mut extension_factories);
     }
     let ide_runtime = Arc::new(OnceLock::new());
-    extension_factories.extend([
+    if let Some(factories) = workspace_tool_factories(
+        &captures.parsed,
+        cwd,
+        runtime_settings_manager,
+        &captures.ide_runtimes,
+        &ide_runtime,
+    ) {
+        extension_factories.extend(factories);
+    }
+    (
+        extension_factories,
+        RuntimeIntegrations {
+            redirect_evaluator,
+            ide_runtime,
+        },
+    )
+}
+
+fn workspace_tool_factories(
+    args: &Args,
+    cwd: &str,
+    runtime_settings_manager: &SettingsManager,
+    ide_runtimes: &IdeRuntimes,
+    ide_runtime: &Arc<OnceLock<Arc<crate::ide::IdeRuntime>>>,
+) -> Option<[InlineExtension; 2]> {
+    if args.remote.is_some() {
+        return None;
+    }
+    Some([
         integration_tool_factory("ide-tools", {
             let settings_manager = runtime_settings_manager.clone();
-            let runtimes = Arc::clone(&captures.ide_runtimes);
-            let ide_runtime = Arc::clone(&ide_runtime);
+            let runtimes = Arc::clone(ide_runtimes);
+            let ide_runtime = Arc::clone(ide_runtime);
             let cwd = cwd.to_owned();
             move || {
                 let settings = settings_manager.get_ide_settings();
@@ -271,14 +299,7 @@ fn runtime_extensions(
                 )
             }
         }),
-    ]);
-    (
-        extension_factories,
-        RuntimeIntegrations {
-            redirect_evaluator,
-            ide_runtime,
-        },
-    )
+    ])
 }
 
 fn mcp_factory(args: Args, settings: SettingsManager, cwd: String) -> ExtensionFactory {
@@ -346,5 +367,30 @@ fn integration_tool_factory(
         hidden: Some(true),
         replaceable: None,
         builtin: Some(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_runtime_omits_local_git_and_ide_extensions() {
+        let settings = SettingsManager::in_memory(Default::default());
+        let runtimes = IdeRuntimes::default();
+        let ide_runtime = Arc::new(OnceLock::new());
+        let mut args = Args::default();
+        let local = workspace_tool_factories(&args, ".", &settings, &runtimes, &ide_runtime)
+            .expect("local workspace tools");
+        assert_eq!(
+            local.map(|extension| match extension {
+                InlineExtension::Named { name, .. } => name,
+                _ => panic!("expected a named workspace extension"),
+            }),
+            ["ide-tools", "git-tools"]
+        );
+
+        args.remote = Some("test-host:/workspace".into());
+        assert!(workspace_tool_factories(&args, ".", &settings, &runtimes, &ide_runtime).is_none());
     }
 }

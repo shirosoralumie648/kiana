@@ -34,7 +34,7 @@ use super::lifecycle::{
 };
 use super::prompt_updates::install_prompt_updates;
 use super::prompts::register_prompts;
-use super::state_helpers::{emit_change, start_is_current};
+use super::state_helpers::{emit_change, start_is_current, take_session_connections};
 use super::tool_registration::register_tools_if_ready;
 use super::{
     ConnectionEvent, LocalOnly, McpExtensionOptions, SharedState, State, lock, lookup_local,
@@ -65,10 +65,12 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
     let (sender, mut receiver) = mpsc::unbounded_channel::<ConnectionEvent>();
     let state: SharedState = Arc::new(Mutex::new(State::from_options(&options)));
     let token = NEXT_LOCAL_ID.fetch_add(1, Ordering::SeqCst);
+    let stop = kiana.runtime_lifetime();
     let local = Rc::new(LocalOnly {
         announced_instructions: RefCell::default(),
         token,
-        kiana: Arc::clone(&kiana),
+        kiana: Arc::downgrade(&kiana),
+        lifetime: stop.clone(),
         sender: sender.clone(),
         listeners: RefCell::new(Vec::new()),
         pending: RefCell::new(None),
@@ -85,29 +87,6 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
         });
         next().or(fallback)
     }));
-
-    // `on_tools`/`on_change` 是 `Send + Sync`，而 `kiana` 只在扩展线程可用：转发到本地桥任务。
-    {
-        let local = Rc::clone(&local);
-        let state = Arc::clone(&state);
-        tokio::task::spawn_local(async move {
-            while let Some(event) = receiver.recv().await {
-                match event {
-                    ConnectionEvent::Tools {
-                        connection,
-                        attempt,
-                        server,
-                    } => {
-                        if start_is_current(&state, &server, attempt) {
-                            register_tools_if_ready(&local.kiana, &state);
-                            register_prompts(&local.kiana, &state, &connection, local.token);
-                        }
-                    }
-                    ConnectionEvent::Change => emit_change(&local),
-                }
-            }
-        });
-    }
 
     let _ = kiana.on(
         ExtensionEventKind::SessionStart,
@@ -194,11 +173,14 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
         standard_handler({
             let local = Rc::clone(&local);
             let state = Arc::clone(&state);
+            let stop = stop.clone();
             move |_event, _ctx| {
                 let local = Rc::clone(&local);
                 let state = Arc::clone(&state);
+                let stop = stop.clone();
                 async move {
                     session_shutdown(&local, &state).await;
+                    stop.cancel();
                     no_result()
                 }
             }
@@ -239,6 +221,40 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
             handler,
         },
     );
+
+    // Connection callbacks can outlive the extension. Keep the API live while
+    // the bridge runs and use weak references for the state that owns senders.
+    let local = Rc::downgrade(&local);
+    let state = Arc::downgrade(&state);
+    tokio::task::spawn_local(async move {
+        while let Some(event) = crate::builtins::receive_bridge_request(&stop, &mut receiver).await
+        {
+            let (Some(local), Some(state)) = (local.upgrade(), state.upgrade()) else {
+                break;
+            };
+            match event {
+                ConnectionEvent::Tools {
+                    connection,
+                    attempt,
+                    server,
+                } => {
+                    if start_is_current(&state, &server, attempt) {
+                        register_tools_if_ready(&kiana, &state);
+                        register_prompts(&kiana, &state, &connection, local.token);
+                    }
+                }
+                ConnectionEvent::Change => emit_change(&local),
+            }
+        }
+        // Direct invalidation and runner drop bypass the SessionShutdown handler.
+        // Stop receiving connection clones before closing the session's transports.
+        drop(receiver);
+        let closing = state
+            .upgrade()
+            .map_or_else(Vec::new, |state| take_session_connections(&state));
+        drop(kiana);
+        futures::future::join_all(closing.iter().map(|connection| connection.close())).await;
+    });
 }
 
 /// `createMcpExtension(options = {})`。

@@ -1,5 +1,7 @@
 //! 持久化工作账本的只读 CLI。
 
+mod current;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
@@ -13,8 +15,9 @@ use kiana_json::js_object::{stringify, stringify_pretty};
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::subagent::result::sha256_hex;
 use kiana_session::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle};
+use kiana_session::work_engine::WorkEngineRecord;
 use kiana_session::work_ops::{
-    WorkOpsError, canonical_lexical_json, export_work_audit, verify_work_header,
+    WorkOpsError, canonical_lexical_json, export_work_audit, verify_work_record,
     write_audit_bundle_atomic,
 };
 use kiana_session_core::session_manager::get_default_session_dir_path;
@@ -371,7 +374,7 @@ fn lock_ledger(directory: &Path) -> Result<Option<File>, CliError> {
     }
 }
 
-async fn headers(root: &Path, session: &Session) -> Result<Vec<WorkHeader>, CliError> {
+async fn records(root: &Path, session: &Session) -> Result<Vec<WorkEngineRecord>, CliError> {
     let name = ledger_name(&session.id);
     let source = root.join(&name);
     match fs::symlink_metadata(&source) {
@@ -406,8 +409,7 @@ async fn headers(root: &Path, session: &Session) -> Result<Vec<WorkHeader>, CliE
         ));
     }
     drop(lock);
-    DurableWorkStore::new(&scratch.0)
-        .list_work_headers(&session.id)
+    WorkEngineRecord::read_all(&DurableWorkStore::new(&scratch.0), &session.id)
         .await
         .map_err(storage)
 }
@@ -451,15 +453,14 @@ fn show(header: &WorkHeader) -> Value {
     data
 }
 
-fn check(header: &WorkHeader, options: &Options<'_>, cwd: &Path, agent_dir: &Path) -> (Value, i32) {
-    let report = verify_work_header(
-        header,
-        options.workdir.map(Path::new),
-        Some(cwd),
-        agent_dir,
-        true,
-    );
-    let mut data = summary(header);
+fn check(
+    record: &WorkEngineRecord,
+    options: &Options<'_>,
+    cwd: &Path,
+    agent_dir: &Path,
+) -> (Value, i32) {
+    let report = verify_work_record(record, options.workdir.map(Path::new), Some(cwd), agent_dir);
+    let mut data = current::summarize(record);
     data["schemaVersion"] = json!(report.schema_version);
     data["ok"] = json!(report.ok);
     data["status"] = json!(report.status);
@@ -545,8 +546,8 @@ async fn execute(
         let mut listed = Vec::new();
         let mut skipped = Vec::new();
         for session in &sessions {
-            match headers(&root, session).await {
-                Ok(headers) => listed.push(json!({"sessionId": session.id, "works": summaries(headers, options.state)})),
+            match records(&root, session).await {
+                Ok(records) => listed.push(json!({"sessionId": session.id, "works": summaries(&records, options.state)})),
                 Err((code, _)) => skipped.push(json!({"sessionId": session.id, "reason": if code == 3 { "live" } else { "corrupt" }})),
             }
         }
@@ -561,27 +562,36 @@ async fn execute(
         }
         return Err((4, "Session not found; use kiana sessions list".to_owned()));
     };
-    let headers = headers(&root, session).await?;
+    let records = records(&root, session).await?;
     if options.command == "list" {
         return Ok((
-            json!({"schemaVersion": 1, "works": summaries(headers, options.state)}),
+            json!({"schemaVersion": 1, "works": summaries(&records, options.state)}),
             0,
         ));
     }
     let id = options.id.unwrap_or_default();
-    let header = headers
+    let record = records
         .iter()
-        .find(|header| header.work_uid == id || id.parse::<i64>() == Ok(header.work_id.0))
+        .find(|record| record.uid.0 == id)
+        .or_else(|| {
+            let numeric = id.parse::<i64>().ok()?;
+            records.iter().find(|record| {
+                record
+                    .legacy
+                    .as_ref()
+                    .is_some_and(|work| work.work_id.0 == numeric)
+            })
+        })
         .ok_or_else(|| (4, "Work not found".to_owned()))?;
     match options.command {
-        "show" => Ok((show(header), 0)),
-        "check" => Ok(check(header, options, &cwd, &agent)),
+        "show" => Ok((current::show_record(record), 0)),
+        "check" => Ok(check(record, options, &cwd, &agent)),
         "audit" => {
             let store = DurableWorkStore::new(&root);
             let raw = export_work_audit(
                 &store,
                 &session.id,
-                &header.work_uid,
+                &record.uid.0,
                 session.transcript.as_deref(),
             )
             .await
@@ -609,12 +619,19 @@ async fn execute(
     }
 }
 
-fn summaries(headers: Vec<WorkHeader>, state: Option<WorkLifecycle>) -> Vec<Value> {
-    headers
+fn summaries(records: &[WorkEngineRecord], state: Option<WorkLifecycle>) -> Vec<Value> {
+    records
         .iter()
-        .filter(|header| state.is_none_or(|state| header.state == state))
-        .map(summary)
+        .filter(|record| state.is_none_or(|state| current::state(record) == state.as_str()))
+        .map(current::summarize)
         .collect()
+}
+
+fn display_id(value: &Value) -> String {
+    value["workId"].as_i64().map_or_else(
+        || value["workUid"].as_str().unwrap_or_default().to_owned(),
+        |id| id.to_string(),
+    )
 }
 
 pub(crate) async fn run(
@@ -663,14 +680,14 @@ pub(crate) async fn run(
                         .collect();
                     output.write_line_stdout(&format!(
                         "{}  {}  {objective}",
-                        work["workId"],
+                        display_id(work),
                         work["state"].as_str().unwrap_or_default()
                     ));
                 }
             } else if options.command == "show" {
                 output.write_line_stdout(&format!(
                     "Work {} ({})",
-                    value["workId"],
+                    display_id(&value),
                     value["state"].as_str().unwrap_or_default()
                 ));
                 output.write_line_stdout(value["objective"].as_str().unwrap_or_default());
@@ -682,7 +699,7 @@ pub(crate) async fn run(
             } else if options.command == "check" {
                 output.write_line_stdout(&format!(
                     "Work {}: {}",
-                    value["workId"],
+                    display_id(&value),
                     value["status"].as_str().unwrap_or_default()
                 ));
                 for failure in value["failures"].as_array().into_iter().flatten() {

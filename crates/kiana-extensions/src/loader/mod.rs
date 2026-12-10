@@ -225,6 +225,7 @@ pub use loader_messages::{
     DEFAULT_STALE_MESSAGE, NOT_INITIALIZED_MESSAGE, SET_MODEL_NOT_INITIALIZED_MESSAGE,
 };
 pub use runtime_snapshot::{create_extension_runtime, create_extension_runtime_shared};
+pub(crate) use runtime_state::cancel_runtime_bridges;
 pub use runtime_state::{
     PendingProviderConfigError, ProviderRuntimeActions, RuntimeCreateContextFn, RuntimeShared,
     bind_runtime_actions, bind_runtime_create_context, bind_runtime_provider_actions,

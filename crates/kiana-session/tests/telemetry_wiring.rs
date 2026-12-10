@@ -12,6 +12,7 @@ use kiana_ai::providers::faux::{FauxAssistantMessageOptions, FauxResponseStep, f
 use kiana_ai::types::StopReason;
 use kiana_session::agent_session::PromptOptions;
 use kiana_telemetry::metrics::DropReason;
+use kiana_telemetry::names::{SESSION_TURNS, TURN_TTFM_MS, TURN_TTFT_MS};
 use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol, OtlpSignal};
 use serde_json::json;
 
@@ -75,6 +76,32 @@ async fn session_spans_have_a_root_and_nested_children() {
             Some(turn.id),
             "chat span must be a child of the turn"
         );
+        let turns: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name.starts_with("kiana.session.turn"))
+            .collect();
+        assert_eq!(turns.len(), 2);
+        for turn in turns {
+            let [
+                Some(kiana_telemetry::AttributeValue::Number(ttft)),
+                Some(kiana_telemetry::AttributeValue::Number(ttfm)),
+            ] = [
+                turn.attributes.get("kiana.turn.ttft_ms"),
+                turn.attributes.get("kiana.turn.ttfm_ms"),
+            ]
+            else {
+                panic!("missing stream timings in {:?}", turn.attributes);
+            };
+            assert!(*ttft >= 0.0 && ttft <= ttfm);
+        }
+        let metrics = memory.get_metrics();
+        for name in [SESSION_TURNS, TURN_TTFT_MS, TURN_TTFM_MS] {
+            assert_eq!(
+                metrics.iter().filter(|metric| metric.name == name).count(),
+                2,
+                "{name}"
+            );
+        }
         let tool = spans
             .iter()
             .find(|span| span.name.starts_with("execute_tool"))

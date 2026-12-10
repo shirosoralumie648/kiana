@@ -277,9 +277,10 @@ impl State {
         &mut self,
         context: &Arc<dyn ExtensionContextApi>,
         options: &McpExtensionOptions,
+        lifetime: &CancellationToken,
     ) {
         self.session.cancel();
-        self.session = CancellationToken::new();
+        self.session = lifetime.child_token();
         self.requests = McpRequests::start(
             context,
             context.has_ui(),
@@ -373,7 +374,8 @@ struct LocalOnly {
     /// 线程本地表里的标识（[`show_mcp_manager`] 的 `Send` 闭包用它取回本值）。
     token: u64,
     /// 扩展 API；`!Send`，因此只能在本线程使用。
-    kiana: Arc<dyn ExtensionApi>,
+    kiana: std::sync::Weak<dyn ExtensionApi>,
+    lifetime: CancellationToken,
     /// 连接回调（可能在其它线程或任务上，不保证是扩展的 `LocalSet` 线程）向本地桥任务
     /// 发送的事件队列。
     sender: mpsc::UnboundedSender<ConnectionEvent>,
@@ -384,6 +386,31 @@ struct LocalOnly {
     pending: RefCell<Option<SharedLocal<()>>>,
     /// `track` 登记的后台动作；`session_shutdown` 会等它们全部完成再清空。
     background_actions: RefCell<Vec<SharedLocal<()>>>,
+}
+
+impl LocalOnly {
+    fn api(&self) -> Arc<dyn ExtensionApi> {
+        self.kiana
+            .upgrade()
+            .expect("MCP extension runtime is active")
+    }
+
+    fn live_api(&self) -> Option<Arc<dyn ExtensionApi>> {
+        if self.lifetime.is_cancelled() {
+            return None;
+        }
+        self.kiana.upgrade()
+    }
+}
+
+impl Drop for LocalOnly {
+    fn drop(&mut self) {
+        let _ = LOCAL_REGISTRY.try_with(|registry| {
+            registry
+                .borrow_mut()
+                .retain(|(token, _)| *token != self.token);
+        });
+    }
 }
 
 thread_local! {

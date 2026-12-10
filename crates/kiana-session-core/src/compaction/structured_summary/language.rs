@@ -1,6 +1,7 @@
 //! Detect clear Chinese input without requiring a locale or a platform language library.
 
 use kiana_agent_core::types::AgentMessage;
+use kiana_core::locale::OutputLanguage;
 
 use crate::compaction::pruning::typed_user_text;
 
@@ -15,12 +16,38 @@ pub(crate) fn chinese_prose(text: &str) -> bool {
     count_prose_scripts(text).is_some_and(|(han, latin)| han > 0 && han * 2 >= latin)
 }
 
-/// Check only clear Chinese user prose and wholly non-Han summaries.
-pub(crate) fn chinese_was_lost(messages: &[AgentMessage], summary: &str) -> bool {
-    !summary.contains(han_character) && clearly_chinese(messages)
+/// Explicit language settings take precedence over the conversation's language.
+pub(crate) fn summary_requires_chinese(
+    messages: &[AgentMessage],
+    output_language: Option<&str>,
+) -> bool {
+    match output_language
+        .map(OutputLanguage::from)
+        .unwrap_or_default()
+    {
+        OutputLanguage::Auto => clearly_chinese(messages),
+        language => language.is_chinese(),
+    }
 }
 
-pub(crate) fn clearly_chinese(messages: &[AgentMessage]) -> bool {
+/// AF-S4 detects wholly non-Han summaries when Chinese prose is required.
+pub(crate) fn chinese_was_lost(summary: &str) -> bool {
+    !summary.contains(han_character)
+}
+
+pub(crate) fn summary_language_instruction(output_language: &str) -> String {
+    match OutputLanguage::from(output_language) {
+        OutputLanguage::Auto => String::from(
+            "Write the summary prose in the source conversation's language. Keep Chinese conversations in Chinese.",
+        ),
+        language => format!(
+            "Apply this output language to the summary prose even if instructions above default to the source language. {} Keep the requested headings and literal markers verbatim.",
+            language.system_rule()
+        ),
+    }
+}
+
+fn clearly_chinese(messages: &[AgentMessage]) -> bool {
     let mut total_han = 0usize;
     let mut total_latin = 0usize;
     for text in messages.iter().filter_map(typed_user_text) {

@@ -143,6 +143,13 @@ fn apply_change(state: &mut WorkLedgerV3, change: &LedgerChange) -> Result<(), C
                 state.lifecycle = WorkLifecycleV3::Submitted;
             }
         }
+        LedgerChange::RecordAcceptanceProof { proof, .. } => {
+            state.control.record_acceptance_proof(
+                &mut state.lifecycle,
+                state.run_terminal.as_ref().map(|run| run.run_id.0.as_str()),
+                proof.clone(),
+            )?;
+        }
         LedgerChange::RecordAuditEvent { event, .. } => {
             if event.trim().is_empty() {
                 return Err(CommitError::InvalidChange(

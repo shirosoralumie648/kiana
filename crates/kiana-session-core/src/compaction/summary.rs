@@ -500,6 +500,7 @@ pub async fn generate_summary_with_usage(
             callbacks,
             label: "Summarization",
             structured: false,
+            output_language: None,
         },
         |conversation, previous| {
             let mut prompt = format!("<conversation>\n{conversation}\n</conversation>\n\n");

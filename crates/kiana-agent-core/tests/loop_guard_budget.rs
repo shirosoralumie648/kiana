@@ -599,6 +599,7 @@ async fn max_turns_three_produces_exactly_three_assistant_turns_then_turn_capped
     // turn cap 在第 3 个 assistant turn 之后、下一请求之前停止；此时没有新的
     // assistant 消息可写 stop_reason，精确 cap 由控制器快照给出。
     let budget = budget.lock().unwrap();
+    assert_eq!(budget.turns(), 3);
     assert_eq!(budget.stop_reason(), Some(BudgetStopReason::TurnCapped));
     assert_eq!(
         budget.snapshot().status,
@@ -635,10 +636,55 @@ async fn budget_stop_before_first_request_closes_the_open_turn() {
         [AgentEvent::AgentStart, AgentEvent::TurnStart, AgentEvent::TurnEnd { message, tool_results }, AgentEvent::AgentEnd { .. }]
             if tool_results.is_empty() && message.as_assistant().is_some_and(|m| m.stop_reason == StopReason::TimeCapped)
     ));
-    assert_eq!(
-        budget.lock().unwrap().stop_reason(),
-        Some(BudgetStopReason::TimeCapped)
-    );
+    let budget = budget.lock().unwrap();
+    assert_eq!(budget.turns(), 0);
+    assert_eq!(budget.stop_reason(), Some(BudgetStopReason::TimeCapped));
+}
+
+#[tokio::test]
+async fn budget_prices_assistant_tokens_without_provider_cost() {
+    let mut config = base_config();
+    config.model.cost.input = 2.0;
+    let budget = Arc::new(Mutex::new(BudgetController::new(
+        BudgetConfig::new().with_max_cost_usd(0.000001),
+        &config.model,
+    )));
+    config.budget = Some(Arc::clone(&budget));
+    let mut first = assistant(Vec::new(), StopReason::Stop, 10);
+    first.usage.total_tokens = 0;
+    let script = Arc::new(Mutex::new(VecDeque::from([first])));
+    let (result, _) = run(
+        AgentContext::default(),
+        config,
+        scripted_stream(script, Requests::default()),
+    )
+    .await;
+    assert!(result.is_ok());
+    let budget = budget.lock().unwrap();
+    assert_eq!(budget.tokens(), 10);
+    assert!((budget.cost_usd() - 0.00002).abs() < f64::EPSILON);
+}
+
+#[test]
+fn agent_model_changes_refresh_the_attached_budget_price() {
+    use kiana_agent_core::agent::{Agent, AgentOptions};
+
+    let budget = budget_handle(BudgetConfig::new().with_max_cost_usd(1.0));
+    let agent = Agent::new(AgentOptions {
+        budget: Some(Arc::clone(&budget)),
+        stream_fn: Some(scripted_stream(Script::default(), Requests::default())),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(budget.lock().unwrap().cost_unknown());
+
+    let mut priced = model();
+    priced.cost.output = 1.0;
+    agent.set_model(priced);
+    assert!(!budget.lock().unwrap().cost_unknown());
+
+    agent.set_model(model());
+    assert!(budget.lock().unwrap().cost_unknown());
 }
 
 #[tokio::test]

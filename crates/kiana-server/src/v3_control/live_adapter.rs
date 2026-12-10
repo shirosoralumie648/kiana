@@ -14,6 +14,7 @@ use kiana_session::{
     agent_session::{AgentSession, AgentSessionUnsubscribe},
     approval_broker::{ApprovalStatus, fold_approvals},
     subagent::{
+        WorkVerdict,
         work::{WorkEvidence, WorkResult, WorkTerminal},
         work_store::{WorkHeader as StoredHeader, WorkLifecycle as StoredLifecycle},
     },
@@ -24,6 +25,7 @@ use kiana_session::{
         routing_types::{ContextStrategy, RoutingDecision, Topology},
         verification::{VerificationOutcome, VerificationRecord},
     },
+    work_ops::work_evidence_id as evidence_id,
 };
 use kiana_session_core::{
     recovery::RecoveryTrigger,
@@ -432,6 +434,29 @@ impl LiveWork {
         }
         let mut snapshot = empty_acceptance();
         snapshot.acceptance_key = self.acceptance_key();
+        if let Some(proof) = &self.control().acceptance.proof
+            && let Some((verdict, outcome)) = match (proof.verdict, self.lifecycle()) {
+                (WorkVerdict::Accepted, WorkLifecycle::Accepted) => {
+                    Some((Verdict::Passed, GateOutcome::Accept))
+                }
+                (WorkVerdict::Rejected, WorkLifecycle::Rejected) => {
+                    Some((Verdict::Failed, GateOutcome::Reject))
+                }
+                (WorkVerdict::Unverified, WorkLifecycle::Submitted) => {
+                    Some((Verdict::Unverified, GateOutcome::StaySubmitted))
+                }
+                _ => None,
+            }
+        {
+            snapshot.acceptance.verdict = Some(verdict.into());
+            snapshot.acceptance.gate_outcome = Some(outcome.into());
+            snapshot.tested_sha.clone_from(&proof.workspace_revision);
+            if verdict == Verdict::Passed {
+                snapshot.accepted_sha.clone_from(&proof.workspace_revision);
+            }
+            snapshot.decider = Some(AcceptanceDecider::Gate.into());
+            return snapshot;
+        }
         let historical = entries
             .iter()
             .rev()
@@ -500,12 +525,13 @@ impl LiveWork {
             return None;
         }
         if let Some(state) = &self.current {
-            return matches!(
-                state.lifecycle,
-                WorkLifecycleV3::Submitted
-                    | WorkLifecycleV3::Rejected
-                    | WorkLifecycleV3::NeedsManualReconciliation
-            )
+            return (control.acceptance.proof.is_some()
+                || matches!(
+                    state.lifecycle,
+                    WorkLifecycleV3::Submitted
+                        | WorkLifecycleV3::Rejected
+                        | WorkLifecycleV3::NeedsManualReconciliation
+                ))
             .then(|| work_commands::ledger_acceptance_key(self, state));
         }
         let legacy = self.legacy.as_ref()?;
@@ -714,10 +740,6 @@ impl LiveWork {
             failure_event: self.projection.failure.clone(),
         }
     }
-}
-
-fn evidence_id(run_id: &str, seq: u64) -> String {
-    digest(&json!([run_id, seq]))
 }
 
 fn empty_acceptance() -> AcceptanceSnapshot {

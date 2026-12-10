@@ -1260,6 +1260,7 @@ impl Drop for ExtensionRunner {
         if !self.owns_table {
             return;
         }
+        loader::cancel_runtime_bridges(self.core.runtime());
         // TS 不清除 MCP change listener：旧 runner 的监听器会被新 runner 的 bindCore 覆盖。
         // 这里同样保留（表已注销时监听器/延迟派发通过 `try_with` 静默跳过）。
         self.table.unregister();

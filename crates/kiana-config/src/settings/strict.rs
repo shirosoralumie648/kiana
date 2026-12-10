@@ -605,7 +605,7 @@ pub(super) const PERMISSION_MODES: [PermissionMode; 5] = [
     PermissionMode::BypassPermissions,
 ];
 
-/// 管理员策略的严格校验需要识别工作区边界键，同时保持发布 schema 的字节稳定。
+/// 严格校验与发布 schema 共享的权限规则和工作区边界设置。
 pub(super) fn strict_permissions_schema() -> FieldSchema {
     let mut schema = permissions_schema(permission_rule_schema());
     schema.fields.insert(

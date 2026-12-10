@@ -225,7 +225,13 @@ impl LspServerManager {
         };
         let launch = match config {
             Cow::Borrowed(config) => Launch::configured(config.clone()),
-            Cow::Owned(config) => Launch::discovered(config, name, path, self.discovery_policy),
+            Cow::Owned(config) => Launch::discovered(
+                config,
+                name,
+                path,
+                self.discovery_policy,
+                Arc::clone(&self.config),
+            ),
         };
         self.ensure_server(key, launch).await
     }
@@ -269,13 +275,20 @@ impl LspServerManager {
         if let Some((name, config)) = self.config.server_for_file(path) {
             return Some((name, Cow::Borrowed(config)));
         }
-        discovery::discover_for_file(path, &self.workspace_root, self.discovery_policy, |name| {
-            self.config.servers.contains_key(name)
-                || self.config.servers.values().any(|server| {
+        discovery::discover_all_for_file(
+            path,
+            &self.workspace_root,
+            self.discovery_policy,
+            &self.config,
+            |name| {
+                self.config.servers.values().any(|server| {
                     server.disabled && discovery::command_matches_name(&server.command, name)
                 })
-        })
+            },
+        )
         .await
+        .into_iter()
+        .next()
         .map(|(name, config)| (name, Cow::Owned(config)))
     }
 }

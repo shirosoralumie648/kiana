@@ -8,7 +8,8 @@ use helpers::ai_thinking_level;
 use kiana_ai::types::Usage;
 use kiana_ext_api::events::{SessionTreeEvent, SessionTreeEventType};
 use kiana_session_core::compaction::branch_summarization::{
-    GenerateBranchSummaryOptions, collect_entries_for_branch_summary, generate_branch_summary,
+    BranchSummaryResult, GenerateBranchSummaryOptions, collect_entries_for_branch_summary,
+    generate_branch_summary,
 };
 use kiana_session_core::session_export::export_session_to_jsonl;
 use replaced_context::SessionReplacedContext;
@@ -118,37 +119,14 @@ impl AgentSession {
                 && !collected.entries.is_empty()
                 && extension_summary.is_none()
             {
-                let Some(model) = self.core.current_model() else {
-                    return Err(AgentSessionError::NoModelForSummarization);
-                };
-                let auth = self
-                    .core
-                    .summarization_request_auth(model, Some(token.clone()))
-                    .await?;
-                let branch_settings = self.core.settings_manager.get_branch_summary_settings();
-                let result = generate_branch_summary(
-                    &collected.entries,
-                    &GenerateBranchSummaryOptions {
-                        model: auth.model.clone(),
-                        api_key: auth.api_key.clone(),
-                        headers: auth.headers.clone(),
-                        env: auth.env.clone(),
-                        signal: abort_scope_from_token(&token),
-                        custom_instructions: custom_instructions.clone(),
+                let result = self
+                    .summarize_branch(
+                        &collected.entries,
+                        custom_instructions,
                         replace_instructions,
-                        reserve_tokens: Some(branch_settings.reserve_tokens as u64),
-                        stream_fn: Some(self.core.attested_stream_fn(
-                            crate::work_context::RequestPurpose::BranchSummary,
-                        )),
-                        retry: Some(self.core.retry_policy()),
-                        callbacks: Some(self.core.summarization_retry_callbacks(
-                            SummarizationRetrySource::BranchSummary,
-                            None,
-                        )),
-                    },
-                )
-                .await
-                .map_err(|error| AgentSessionError::other(error.to_string()))?;
+                        &token,
+                    )
+                    .await?;
                 if result.aborted == Some(true) {
                     return Ok(TreeNavigationResult {
                         cancelled: true,
@@ -262,6 +240,51 @@ impl AgentSession {
         *lock(&self.core.branch_summary_abort) = None;
         self.core.resolve_idle_wait_if_idle();
         outcome
+    }
+
+    async fn summarize_branch(
+        &self,
+        entries: &[SessionEntry],
+        custom_instructions: Option<String>,
+        replace_instructions: Option<bool>,
+        token: &CancellationToken,
+    ) -> Result<BranchSummaryResult, AgentSessionError> {
+        let model = self
+            .core
+            .current_model()
+            .ok_or(AgentSessionError::NoModelForSummarization)?;
+        let auth = self
+            .core
+            .summarization_request_auth(model, Some(token.clone()))
+            .await?;
+        let branch_settings = self.core.settings_manager.get_branch_summary_settings();
+        generate_branch_summary(
+            entries,
+            &GenerateBranchSummaryOptions {
+                model: auth.model,
+                api_key: auth.api_key,
+                headers: auth.headers,
+                env: auth.env,
+                signal: abort_scope_from_token(token),
+                custom_instructions,
+                output_language: Some(self.core.output_language()),
+                replace_instructions,
+                reserve_tokens: Some(branch_settings.reserve_tokens as u64),
+                stream_fn: Some(
+                    self.core
+                        .attested_stream_fn(crate::work_context::RequestPurpose::BranchSummary),
+                ),
+                retry: Some(self.core.retry_policy()),
+                callbacks: Some(
+                    self.core.summarization_retry_callbacks(
+                        SummarizationRetrySource::BranchSummary,
+                        None,
+                    ),
+                ),
+            },
+        )
+        .await
+        .map_err(|error| AgentSessionError::other(error.to_string()))
     }
 
     /// `getUserMessagesForForking()`。

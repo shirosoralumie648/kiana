@@ -47,7 +47,6 @@ fn add_entry() -> WriteBatch {
 fn write_lock_timeout_does_not_touch_disk() {
     let dir = tempfile::tempdir().unwrap();
     let paths = ScopePaths::at_root(MemoryScope::Project, dir.path());
-    let held = FileLock::acquire(&paths.lock_path, Duration::from_secs(5)).unwrap();
     let config = MemoryConfig {
         lock_timeout: Duration::from_millis(100),
         ..Default::default()
@@ -56,6 +55,7 @@ fn write_lock_timeout_does_not_touch_disk() {
     let empty_index = service.store_snapshot().unwrap().index;
     fs::write(&paths.index_path, empty_index).unwrap();
     fs::write(paths.state_dir.join("sentinel"), b"existing state").unwrap();
+    let held = FileLock::acquire(&paths.lock_path, Duration::from_secs(5)).unwrap();
     let before = business_files(&paths);
     let display = regex::Regex::new(r"^memory lock timed out after \d+ ms at ").unwrap();
 

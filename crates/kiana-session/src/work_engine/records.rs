@@ -18,6 +18,15 @@ pub struct WorkEngineRecord {
 }
 
 impl WorkEngineRecord {
+    /// Resolve both ledger formats through the same authoritative projection.
+    /// Use a private copy of the store when the original must remain read-only.
+    pub async fn read_all(
+        store: &DurableWorkStore,
+        session_id: &str,
+    ) -> Result<Vec<Self>, WorkEngineError> {
+        read_records(store, session_id).await
+    }
+
     /// Checks whether this resolved Work record can be changed from the session.
     pub fn is_writable_by(&self, session_id: &str) -> bool {
         if let Some(current) = &self.current {

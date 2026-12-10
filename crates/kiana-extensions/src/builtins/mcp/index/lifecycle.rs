@@ -30,7 +30,7 @@ use crate::builtins::mcp::write_stderr_line;
 use super::connection::{report_problems, start_connection, wait_for_servers};
 use super::manager::approve_project_servers;
 use super::resource_registration::is_resource_tool;
-use super::state_helpers::{collect_connections, emit_change, find_server, track};
+use super::state_helpers::{emit_change, find_server, take_session_connections, track};
 use super::tool_catalog::discovery_wait_set;
 use super::tool_registration::{ensure_discovery_active, register_tools};
 use super::{
@@ -180,10 +180,10 @@ pub(super) async fn session_start(
         guard.session_cwd = ctx.cwd().to_path_buf();
         guard.settings_env = settings_env;
         guard.model_registry = Some(ctx.model_registry().clone());
-        guard.reset_request_session(&ctx, options);
+        guard.reset_request_session(&ctx, options, &local.lifetime);
         guard.configured_entries = loaded.servers.clone();
     }
-    let (registered, overridden_notes) = registered_servers(&local.kiana, state);
+    let (registered, overridden_notes) = registered_servers(&local.api(), state);
     servers.extend(registered);
     let policy = match (&options.policy_provider, &options.policy) {
         (Some(provider), _) => Ok(Some(provider())),
@@ -268,7 +268,7 @@ pub(super) async fn session_start(
         }
     }
     // Codemode/tool_search 从配置激活：首个 prompt 不等非 direct 服务器。
-    register_tools(&local.kiana, state);
+    register_tools(&local.api(), state);
     ensure_discovery_active(local, state, ctx.as_ref());
     let enabled: Vec<String> = lock(state)
         .servers
@@ -333,7 +333,7 @@ pub(super) async fn on_tool_call(
         _ => Value::Null,
     };
     let Some(tool) = local
-        .kiana
+        .api()
         .get_all_tools()
         .into_iter()
         .find(|tool| tool.name == tool_name)
@@ -376,8 +376,11 @@ pub(super) async fn on_tool_call(
     if !waiting.is_empty() {
         let signal = ctx.signal();
         wait_for_servers(state, &waiting, signal.as_ref()).await;
-        if !signal.is_some_and(|signal| signal.is_cancelled()) && tool.reaches_tools.is_some() {
-            register_tools(&local.kiana, state);
+        if !signal.is_some_and(|signal| signal.is_cancelled())
+            && tool.reaches_tools.is_some()
+            && let Some(api) = local.live_api()
+        {
+            register_tools(&api, state);
         }
     }
 }
@@ -403,7 +406,7 @@ pub(super) async fn mcp_servers_change(
     if signal.is_cancelled() {
         return;
     }
-    let (registered, overridden_notes) = registered_servers(&local.kiana, state);
+    let (registered, overridden_notes) = registered_servers(&local.api(), state);
     let policy = current_policy(state);
     let mut removed: Vec<McpServer> = Vec::new();
     let mut added_names: Vec<String> = Vec::new();
@@ -440,7 +443,7 @@ pub(super) async fn mcp_servers_change(
         }
     }
     if !removed.is_empty() {
-        register_tools(&local.kiana, state);
+        register_tools(&local.api(), state);
     }
     emit_change(local);
     ensure_discovery_active(local, state, ctx.as_ref());
@@ -488,10 +491,7 @@ pub(super) async fn mcp_servers_change(
 /// （UI 立刻看不到旧状态）；然后把后台动作与所有连接关闭放进同一个 `join_all` 里轮转等待
 /// （不是串行逐个 await）。最后清空动作列表。
 pub(super) async fn session_shutdown(local: &Rc<LocalOnly>, state: &SharedState) {
-    let session = lock(state).session.clone();
-    session.cancel();
-    let closing = collect_connections(state);
-    lock(state).servers.clear();
+    let closing = take_session_connections(state);
     emit_change(local);
     let actions: Vec<SharedLocal<()>> = local.background_actions.borrow().clone();
     let mut waits: Vec<LocalBoxFuture<'static, ()>> = Vec::new();

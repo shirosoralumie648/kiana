@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 
 mod breakpoints;
 pub use breakpoints::apply_cache_breakpoints;
-pub(crate) use breakpoints::{apply_payload, count_cache_breakpoints, count_payload_breakpoints};
+pub(crate) use breakpoints::{
+    apply_payload, count_cache_breakpoints, count_payload_breakpoints, explicit_cache_system_blocks,
+};
 
 pub(crate) const ANTHROPIC_MAX_CACHE_BREAKPOINTS: usize = 4;
 

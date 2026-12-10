@@ -4,10 +4,24 @@
 // 假 `ExtensionApi` 是单线程的（`ExtensionApi` 本身 `!Send`），`Arc` 只用于工厂签名。
 #![allow(clippy::arc_with_non_send_sync)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use kiana_ext_api::types::{ExtensionApi, InlineExtension};
+use kiana_config::models::registry::ModelRegistry;
+use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
+use kiana_core::event_bus::create_event_bus;
+use kiana_ext_api::events::{
+    ExtensionEvent, SessionEvent, SessionShutdownEvent, SessionShutdownEventType,
+    SessionShutdownReason,
+};
+use kiana_ext_api::types::{ExtensionApi, ExtensionFactory, InlineExtension};
+use kiana_extensions::Generation;
 use kiana_extensions::builtins::builtin_extensions;
+use kiana_extensions::loader::{create_extension_runtime, load_extension_from_factory};
+use kiana_extensions::runner::ExtensionRunner;
+use kiana_session_core::session_manager::SessionManager;
 
 #[path = "mcp_extension_support/mod.rs"]
 mod mcp_extension_support;
@@ -77,4 +91,100 @@ fn every_factory_can_be_invoked_with_a_fake_extension_api() {
             }
         }
     }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn builtin_bridges_release_the_api_after_each_session_teardown() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _generation = Generation::new().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_str().unwrap();
+            let models = ModelRuntime::create(CreateModelRuntimeOptions {
+                auth_path: Some(dir.path().join("auth.json").to_str().unwrap().to_owned()),
+                models_path: ModelsPathOption::Disabled,
+                refresh_on_create: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let models = Arc::new(ModelRegistry::new(Arc::new(models)));
+
+            for stage in 0..3 {
+                let runtime = create_extension_runtime();
+                let observed = Rc::new(RefCell::new(Vec::new()));
+                let mut extensions = Vec::new();
+                for builtin in builtin_extensions() {
+                    let InlineExtension::Named { name, factory, .. } = builtin else {
+                        panic!("expected named builtin");
+                    };
+                    if name == "llama.cpp" {
+                        continue;
+                    }
+                    let probe = observed.clone();
+                    let factory: ExtensionFactory = Arc::new(move |api| {
+                        probe.borrow_mut().push(Arc::downgrade(&api));
+                        factory(api)
+                    });
+                    extensions.push(
+                        load_extension_from_factory(
+                            factory,
+                            cwd,
+                            create_event_bus(),
+                            runtime.clone(),
+                            Some(&name),
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                }
+                let runner = ExtensionRunner::new(
+                    extensions.clone(),
+                    runtime,
+                    dir.path().to_owned(),
+                    Arc::new(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    models.clone(),
+                );
+                let apis = observed.take();
+                assert_eq!(apis.len(), 3);
+                assert!(apis.iter().all(|api| api.strong_count() > 0));
+
+                match stage {
+                    0 => {
+                        runner
+                            .emit(ExtensionEvent::Session(SessionEvent::Shutdown(
+                                SessionShutdownEvent {
+                                    event_type: SessionShutdownEventType::SessionShutdown,
+                                    reason: SessionShutdownReason::Quit,
+                                    target_session_file: None,
+                                },
+                            )))
+                            .await
+                            .unwrap();
+                        wait_until_released(&apis).await;
+                    }
+                    1 => {
+                        runner.invalidate(None);
+                        wait_until_released(&apis).await;
+                    }
+                    _ => {
+                        drop(runner);
+                        wait_until_released(&apis).await;
+                    }
+                }
+                // Tool definitions and event handlers can outlive their session.
+                assert_eq!(extensions.len(), 3);
+            }
+        })
+        .await;
+}
+
+async fn wait_until_released(apis: &[std::sync::Weak<dyn ExtensionApi>]) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while apis.iter().any(|api| api.strong_count() > 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all builtin APIs are dropped");
 }

@@ -31,7 +31,7 @@ impl MemoryStore {
         let _lock = self.lock()?;
         let parsed = self.read_index_for_write()?;
         let current_revision = parsed.as_ref().map(|parsed| parsed.revision).unwrap_or(0);
-        let mut loaded = self.load_entries()?;
+        let mut loaded = self.load_entries_locked()?;
         if let Some(error) = loaded.blocked.remove(id) {
             return Err(error);
         }
@@ -60,7 +60,7 @@ impl MemoryStore {
         let _lock = self.lock()?;
         let parsed = self.read_index_for_write()?;
         let revision = parsed.map_or(0, |index| index.revision);
-        let loaded = self.load_entries()?;
+        let loaded = self.load_entries_locked()?;
         if let Some(error) = loaded.blocked.into_values().next() {
             return Err(error);
         }
@@ -172,7 +172,7 @@ impl MemoryStore {
             let path = &self.paths.tombstone_path;
             changes.insert(path.clone(), Some(tombstone_bytes(path, &tombstones)?));
         }
-        commit_topics(changes, || {
+        commit_topics(&self.paths, changes, || {
             atomic_write(&self.paths.index_path, rendered.content.as_bytes())
         })?;
 

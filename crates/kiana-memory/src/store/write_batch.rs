@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::ScopePaths;
 use crate::entry::{
     EntryMetadataChange, MemoryEntry, MemoryEntryDraft, MemoryVolatility, content_digest, slugify,
 };
@@ -13,6 +14,7 @@ use crate::redact::{RedactionSummary, redact_secrets};
 use crate::service::now_millis;
 
 use super::forget::{tombstone_bytes, tombstone_record};
+use super::persistence::sync_parent;
 use super::{
     AppliedOperation, MemoryStore, WriteBatch, WriteOpKind, WriteOperation, WriteReport,
     atomic_write, read_tombstones,
@@ -64,7 +66,7 @@ impl MemoryStore {
             });
         }
 
-        let mut loaded = self.load_entries()?;
+        let mut loaded = self.load_entries_locked()?;
         let by_id: BTreeMap<String, MemoryEntry> = loaded
             .entries
             .into_iter()
@@ -127,7 +129,7 @@ impl MemoryStore {
         }
 
         let revision = current_revision.saturating_add(1);
-        let rendered = commit_topics(changes, || {
+        let rendered = commit_topics(&self.paths, changes, || {
             let index_entries = self.index_entries(by_id.into_values());
             let rendered = render_index(&index_entries, revision, &self.config.limits);
             write_index(&self.paths.index_path, rendered.content.as_bytes())?;
@@ -466,43 +468,69 @@ pub(super) fn check_total_bytes(
     Ok(used)
 }
 
-/// Publish the index after changed topics have their final mtimes, retaining rollback on error.
+/// Publish topic changes, the index, and tombstones in that order. Restore all
+/// changed files if a phase fails while the store still holds its write lock.
 pub(super) fn commit_topics<T>(
-    changes: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    paths: &ScopePaths,
+    mut changes: BTreeMap<PathBuf, Option<Vec<u8>>>,
     write_index: impl FnOnce() -> MemoryResult<T>,
 ) -> MemoryResult<T> {
+    let tombstones = changes.remove(&paths.tombstone_path);
     let mut backups = Vec::new();
     let commit = (|| {
         for (path, change) in changes {
-            let previous = match fs::read(&path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(io_error(path, error)),
-            };
-            write_or_remove(&path, change.as_deref())?;
-            backups.push((path, previous));
+            apply_file_change(&path, change.as_deref(), &mut backups)?;
         }
-        write_index()
+        backups.push((paths.index_path.clone(), file_contents(&paths.index_path)?));
+        let index = write_index()?;
+        sync_parent(&paths.index_path)?;
+        if let Some(tombstones) = tombstones {
+            apply_file_change(&paths.tombstone_path, tombstones.as_deref(), &mut backups)?;
+        }
+        Ok(index)
     })();
     match commit {
         Ok(index) => Ok(index),
         Err(error) => {
             let mut rollback = Ok(());
             for (path, previous) in backups.into_iter().rev() {
-                rollback = write_or_remove(&path, previous.as_deref()).and(rollback);
+                rollback = write_or_remove(&path, previous.as_deref())
+                    .and_then(|changed| if changed { sync_parent(&path) } else { Ok(()) })
+                    .and(rollback);
             }
             rollback.and(Err(error))
         }
     }
 }
 
-fn write_or_remove(path: &Path, bytes: Option<&[u8]>) -> MemoryResult<()> {
+fn file_contents(path: &Path) -> MemoryResult<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+fn apply_file_change(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    backups: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> MemoryResult<()> {
+    let previous = file_contents(path)?;
+    if write_or_remove(path, bytes)? {
+        backups.push((path.to_owned(), previous));
+        sync_parent(path)?;
+    }
+    Ok(())
+}
+
+fn write_or_remove(path: &Path, bytes: Option<&[u8]>) -> MemoryResult<bool> {
     if let Some(bytes) = bytes {
-        return atomic_write(path, bytes);
+        return atomic_write(path, bytes).map(|()| true);
     }
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_error(path, error)),
     }
 }

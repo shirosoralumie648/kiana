@@ -39,12 +39,14 @@ pub(super) fn find_server(state: &SharedState, name: &str) -> Option<McpServer> 
         .cloned()
 }
 
-/// 当前持有的连接。
-pub(super) fn collect_connections(state: &SharedState) -> Vec<Arc<McpServerConnection>> {
-    lock(state)
-        .servers
-        .iter()
-        .filter_map(|server| server.connection.clone())
+/// Cancel the current MCP session and take ownership of its connections for closing.
+pub(super) fn take_session_connections(state: &SharedState) -> Vec<Arc<McpServerConnection>> {
+    let mut guard = lock(state);
+    guard.session.cancel();
+    guard.tokens_at_sign_in.clear();
+    std::mem::take(&mut guard.servers)
+        .into_iter()
+        .filter_map(|server| server.connection)
         .collect()
 }
 

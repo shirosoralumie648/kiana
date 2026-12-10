@@ -1,37 +1,13 @@
-use std::sync::LazyLock;
-
-use indexmap::IndexMap;
 use kiana_ai::utils::estimate::estimate_text_tokens;
+use kiana_ai::utils::text::layered_prompt_section_layer;
 use kiana_ext_api::system_prompt::{BuildSystemPromptOptions, NormalizedBuildSystemPromptOptions};
-use regex::{Captures, Regex};
 
 use super::{
     CacheTier, DEFAULT_DOCS, DOCS_PATHS, DYNAMIC_BOUNDARY, InvalidSystemPromptSectionName,
     OutputLanguage, SystemPromptSections, declared_tools, insert_dynamic_sections,
-    insert_tool_sections, normalize_build_system_prompt_options, render_prompt, templates,
-    validate_custom_sections, wrap_sections,
+    insert_tool_sections, normalize_build_system_prompt_options, order_layered_prompt_sections,
+    render_prompt, templates, validate_custom_sections, wrap_sections,
 };
-
-const SECTION_ORDER: &[(&str, u8)] = &[
-    ("mode_contract", 1),
-    ("truth_and_cockpit", 2),
-    ("tools", 3),
-    ("rules", 3),
-    ("docs", 3),
-    (DYNAMIC_BOUNDARY, 0),
-    ("role_template", 4),
-    ("role_charter", 4),
-    ("workflow_node", 4),
-    ("addendum", 4),
-    ("output_language", 4),
-    ("project_context", 5),
-    ("skills", 6),
-    ("cwd", 7),
-    ("git_status", 7),
-    ("memory", 7),
-    ("planning", 7),
-    ("docs_paths", 7),
-];
 
 const RESERVED_SECTIONS: &[&str] = &[
     "preamble",
@@ -159,23 +135,20 @@ fn build_layered(
         };
     }
 
-    for (name, text) in &mut sections {
-        if name != "mode_contract" && name != "truth_and_cockpit" {
-            escape_reserved_markers(text);
-        }
-    }
     sections.insert(DYNAMIC_BOUNDARY.into(), DYNAMIC_BOUNDARY.into());
     order_layered_prompt_sections(&mut sections);
-    wrap_sections(&mut sections);
+    wrap_sections(
+        &mut sections,
+        RESERVED_SECTIONS,
+        &["mode_contract", "truth_and_cockpit", "docs"],
+    );
 
     let section_estimates = sections
         .iter()
         .filter_map(|(name, text)| {
             Some(PromptSectionEstimate {
                 name: name.clone(),
-                layer: SECTION_ORDER
-                    .get(section_index(name))
-                    .map_or(7, |(_, layer)| *layer),
+                layer: layered_prompt_section_layer(name),
                 cache_tier: CacheTier::for_section(name)?,
                 estimated_tokens: estimate_text_tokens(text),
             })
@@ -187,36 +160,6 @@ fn build_layered(
         sections,
         section_estimates,
     })
-}
-
-/// Orders a layered section map for rendering, including after merging saved section updates.
-pub fn order_layered_prompt_sections<T>(sections: &mut IndexMap<String, T>) {
-    sections.sort_by_key(|name, _| section_index(name));
-}
-
-fn section_index(name: &str) -> usize {
-    SECTION_ORDER
-        .iter()
-        .position(|(section, _)| *section == name)
-        .unwrap_or(SECTION_ORDER.len())
-}
-
-fn escape_reserved_markers(text: &mut String) {
-    static LOCKED_TAG: LazyLock<Regex> = LazyLock::new(|| {
-        let names = [RESERVED_SECTIONS, &["output_language"]].concat().join("|");
-        Regex::new(&format!(r"(?i)</?(?:{names})[\t\r\n />]")).expect("locked tags regex")
-    });
-    if text.contains(DYNAMIC_BOUNDARY) {
-        *text = text.replace(
-            DYNAMIC_BOUNDARY,
-            "&lt;!-- KIANA_SYSTEM_PROMPT_DYNAMIC_BOUNDARY -->",
-        );
-    }
-    if let std::borrow::Cow::Owned(escaped) =
-        LOCKED_TAG.replace_all(text, |tags: &Captures<'_>| format!("&lt;{}", &tags[0][1..]))
-    {
-        *text = escaped;
-    }
 }
 
 fn filter_tool_references(options: &mut NormalizedBuildSystemPromptOptions) {

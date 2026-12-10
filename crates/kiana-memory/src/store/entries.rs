@@ -27,11 +27,14 @@ impl LoadedEntries {
 impl MemoryStore {
     /// 读取单个条目；`id` 必须是合法 slug。
     pub fn read_entry(&self, id: &str) -> MemoryResult<MemoryEntry> {
-        self.verify_disk_binding(false)?;
-        self.read_entry_with_backup(id, self.config.writes_enabled())
+        self.with_read_lock(|back_up_corrupt| self.read_entry_with_backup(id, back_up_corrupt))
     }
 
-    fn read_entry_with_backup(&self, id: &str, back_up_corrupt: bool) -> MemoryResult<MemoryEntry> {
+    pub(super) fn read_entry_with_backup(
+        &self,
+        id: &str,
+        back_up_corrupt: bool,
+    ) -> MemoryResult<MemoryEntry> {
         if !is_valid_id(id) {
             return Err(MemoryError::InvalidArgument(format!(
                 "invalid entry id `{id}`"
@@ -77,26 +80,32 @@ impl MemoryStore {
 
     /// 读取可用条目（按 id 排序）。单个坏条目不会中断扫描。
     pub fn list_entries(&self) -> MemoryResult<Vec<MemoryEntry>> {
-        let mut entries = self.load_entries()?.entries;
-        entries.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(entries)
+        self.with_read_lock(|back_up_corrupt| {
+            let mut entries = self.load_entries_with_backups(back_up_corrupt)?.entries;
+            entries.sort_by(|left, right| left.id.cmp(&right.id));
+            Ok(entries)
+        })
     }
 
-    pub(super) fn load_entries(&self) -> MemoryResult<LoadedEntries> {
+    pub(super) fn load_entries_locked(&self) -> MemoryResult<LoadedEntries> {
         self.load_entries_with_backups(self.config.writes_enabled())
     }
 
     pub(crate) fn inspect_entries(&self) -> MemoryResult<(Vec<MemoryEntry>, Vec<ScanError>)> {
-        let mut loaded = self.load_entries_with_backups(false)?;
-        let errors = loaded.scan_errors(self);
-        loaded
-            .entries
-            .sort_unstable_by(|left, right| left.id.cmp(&right.id));
-        Ok((loaded.entries, errors))
+        self.with_read_lock(|_| {
+            let mut loaded = self.load_entries_with_backups(false)?;
+            let errors = loaded.scan_errors(self);
+            loaded
+                .entries
+                .sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            Ok((loaded.entries, errors))
+        })
     }
 
-    fn load_entries_with_backups(&self, back_up_corrupt: bool) -> MemoryResult<LoadedEntries> {
-        self.verify_disk_binding(false)?;
+    pub(super) fn load_entries_with_backups(
+        &self,
+        back_up_corrupt: bool,
+    ) -> MemoryResult<LoadedEntries> {
         let entries = match fs::read_dir(&self.paths.topics_dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use indexmap::IndexMap;
 use kiana_agent_core::types::{
     AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
@@ -56,6 +57,8 @@ const OPERATIONS: [LspOperation; 9] = [
 pub struct LspToolOptions {
     /// The first compatible server is used for a workspace search without a file hint.
     pub servers: Vec<LspServerConfig>,
+    /// Named settings entries retain their identity for built-in discovery and overrides.
+    pub named_servers: IndexMap<String, LspServerConfig>,
     /// Supply a shared manager for the server lifecycle.
     pub manager: Option<Arc<LspServerManager>>,
     /// Overrides owned-server timeouts and can shorten an injected manager's deadline.
@@ -68,21 +71,27 @@ impl LspToolOptions {
     /// 从合并后的 `tools` 配置对象解析 `tools.lsp.servers`。
     pub fn from_tools_value(tools: &JsonValue) -> Option<Self> {
         let servers_value = tools.get("lsp")?.get("servers")?;
-        let servers: Vec<LspServerConfig> = match servers_value {
-            JsonValue::Object(map) => map
-                .values()
-                .filter_map(|entry| serde_json::from_value::<LspServerConfig>(entry.clone()).ok())
-                .filter(|server| !server.command.trim().is_empty())
-                .collect(),
-            JsonValue::Array(items) => items
-                .iter()
-                .filter_map(|entry| serde_json::from_value::<LspServerConfig>(entry.clone()).ok())
-                .filter(|server| !server.command.trim().is_empty())
-                .collect(),
-            _ => Vec::new(),
-        };
-        (!servers.is_empty()).then_some(Self {
+        let named_servers: IndexMap<_, _> = servers_value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, entry)| {
+                let mut server = LspServerConfig::deserialize(entry).ok()?;
+                let builtin = server.inherit_file_selectors(name);
+                (builtin || server.disabled || !server.command.trim().is_empty())
+                    .then(|| (name.clone(), server))
+            })
+            .collect();
+        let servers: Vec<_> = servers_value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| LspServerConfig::deserialize(entry).ok())
+            .filter(|server| !server.command.trim().is_empty())
+            .collect();
+        (!named_servers.is_empty() || !servers.is_empty()).then_some(Self {
             servers,
+            named_servers,
             ..Default::default()
         })
     }
@@ -90,33 +99,43 @@ impl LspToolOptions {
     /// Creates the bridge and retains its pool for subsequent tool construction.
     /// Pass these same options to the tool factory after obtaining the bridge.
     pub fn shared_bridge(&mut self, cwd: &str) -> Option<SharedLspBridge> {
-        if self.manager.is_none() && self.servers.is_empty() {
+        if self.manager.is_none() && self.servers.is_empty() && self.named_servers.is_empty() {
             return None;
         }
         let workspace_root = resolve_to_cwd(".", cwd);
-        let workspace_route = self.servers.iter().find_map(|server| {
-            server
-                .file_extensions
-                .iter()
-                .chain(server.extension_to_language.keys())
-                .find_map(|extension| {
-                    let extension = extension.strip_prefix('.').unwrap_or(extension);
-                    let path = PathBuf::from(format!("workspace.{extension}"));
-                    server.supports_path(&path).then_some(path)
-                })
-        });
+        let workspace_route = self
+            .named_servers
+            .values()
+            .chain(&self.servers)
+            .find_map(|server| {
+                server
+                    .file_extensions
+                    .iter()
+                    .chain(server.extension_to_language.keys())
+                    .find_map(|extension| {
+                        let extension = extension.strip_prefix('.').unwrap_or(extension);
+                        let path = PathBuf::from(format!("workspace.{extension}"));
+                        server.supports_path(&path).then_some(path)
+                    })
+            });
         let manager = self.manager.get_or_insert_with(|| {
             let config = LspConfig {
                 servers: self
-                    .servers
+                    .named_servers
                     .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, mut server)| {
+                    .map(|(name, server)| (name.clone(), server.clone()))
+                    .chain(
+                        self.servers
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(index, server)| (index.to_string(), server)),
+                    )
+                    .map(|(name, mut server)| {
                         if let Some(timeout) = self.request_timeout {
                             server.request_timeout = timeout;
                         }
-                        (index.to_string(), server)
+                        (name, server)
                     })
                     .collect(),
             };

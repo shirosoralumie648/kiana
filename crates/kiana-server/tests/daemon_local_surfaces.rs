@@ -892,6 +892,171 @@ async fn live_read_partitions_project_committed_v3_outcomes_and_decisions() {
                 foreground["result"]["work_views"][0]["last_receipt_status"], "Completed",
                 "{foreground}"
             );
+            let proof =
+                prove_work(&host, &uid.0, json!(["made-up-evidence"]), "forged-proof").await;
+            assert_eq!(proof["error"]["code"], "E_CONFLICT", "{proof}");
+            let proof = prove_work(&host, &uid.0, Value::Null, "missing-proof").await;
+            assert_eq!(proof["result"]["verdict"], "unverified", "{proof}");
+            let snapshot = ledger.snapshot().await.unwrap().unwrap();
+            assert_eq!(snapshot.works[&uid].lifecycle.as_str(), "submitted");
+            assert!(
+                snapshot.works[&uid]
+                    .control
+                    .acceptance
+                    .evidence_refs
+                    .is_empty()
+            );
+        })
+        .await;
+}
+
+async fn prove_work(host: &Host, uid: &str, refs: Value, key: &str) -> Value {
+    let acceptance = host.v3("acceptance.get", json!({"work_uid": uid})).await;
+    let binding = &acceptance["result"]["view"]["acceptance_key"];
+    assert!(binding.is_object(), "{acceptance}");
+    host.v3(
+        "work.command",
+        json!({
+            "work_uid": uid,
+            "command": "acceptance.prove",
+            "acceptance_key": binding,
+            "idempotency_key": key,
+            "payload": {"evidence_refs": refs},
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn live_v3_acceptance_checks_adopted_signatures_and_rejects_unsigned_references() {
+    use kiana_session::receipt::{ReceiptContext, ReceiptSigner, WorkReceiptScope};
+    use kiana_session::subagent::result::sha256_json;
+    use kiana_session::subagent::work::{
+        RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkMode,
+        WorkRecovery, WorkRequest, WorkResult, WorkStore, WorkTerminal,
+    };
+    use kiana_session::subagent::work_store::WorkRecord;
+    use kiana_session::work_d0::WorkUid;
+    use kiana_session::work_d0::ledger::DurableWorkLedgerV3;
+    use kiana_session::work_d0::migration::adopt_v2_to_v3;
+    use kiana_session::work_ops::work_evidence_id;
+
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let cwd = scratch.workspace();
+            for args in [
+                vec!["init", "-q"],
+                vec![
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "fixture",
+                ],
+            ] {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(&cwd)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            fs::write(cwd.join("report.md"), "report").unwrap();
+            let host = Host::start(&scratch, &cwd).await;
+            let store = host.session.durable_work_store().unwrap();
+            let slot = host.session.session_id();
+            let work_id = store.allocate_work_id(&slot).await.unwrap();
+            let run_id = RunId::new("signed-adopted-run");
+            let request = WorkRequest {
+                protocol: WORK_PROTOCOL_VERSION,
+                work_id,
+                run_id: run_id.clone(),
+                plan_id: None,
+                profile: "general-purpose".into(),
+                prompt: "Write a report".into(),
+                mode: WorkMode::Task,
+                approval: WorkApproval::Headless,
+                recovery: WorkRecovery::Fail,
+                acceptance_policy: WorkAcceptancePolicy::ReportOnly,
+                acceptance_criteria: vec!["file:report.md".into()],
+                workdir: Some(cwd.display().to_string()),
+                isolation: None,
+                depth: 1,
+                max_turns: None,
+                token_budget: None,
+                timeout_seconds: None,
+                max_calls: None,
+                read_only: false,
+                resumable: false,
+                profile_hash: None,
+            };
+            store
+                .begin(WorkRecord::new(request.clone(), &slot, None, None, 100))
+                .await
+                .unwrap();
+            let uid = store.work_uid(&slot, work_id).await.unwrap();
+            let mut result = WorkResult::failure(&request, "fixture", 100, 200);
+            result.terminal = WorkTerminal::Success { output: None };
+            let signer =
+                ReceiptSigner::load_or_create(&host.session.settings_manager().agent_dir())
+                    .unwrap();
+            let mut context = ReceiptContext::for_session(&slot, "worker-session", &cwd);
+            context.bind_work(&uid, work_id.0, &run_id.0);
+            for seq in 1..=2 {
+                let args = json!({"path": "report.md"});
+                let output = json!("report");
+                let mut item = WorkEvidence {
+                    seq,
+                    tool: "read".into(),
+                    tool_call_id: Some(format!("call-{seq}")),
+                    args_sha256: sha256_json(&args),
+                    output_sha256: sha256_json(&output),
+                    arguments: Some(args),
+                    output: Some(output),
+                    status: "succeeded".into(),
+                    host_builtin: Some(true),
+                    signed_receipt: None,
+                };
+                if seq == 1 {
+                    item.signed_receipt = Some(signer.sign(&item.binding(&context)));
+                }
+                result.evidence.push(item);
+            }
+            result.receipt_scopes.push(WorkReceiptScope {
+                first_seq: 1,
+                last_seq: 2,
+                context,
+            });
+            store.finish(&slot, &result).await.unwrap();
+            let ledger = DurableWorkLedgerV3::new(store.root(), &slot);
+            adopt_v2_to_v3(&ledger, &scratch.0.join("backup"), "live-adoption", |_| {
+                false
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                host.v3("hello", v3_hello()).await["result"]["schema_version"],
+                3
+            );
+            let unsigned = work_evidence_id(&run_id.0, 2);
+            let proof = prove_work(&host, &uid, json!([unsigned]), "unsigned-proof").await;
+            assert_eq!(proof["error"]["code"], "E_CONFLICT", "{proof}");
+            let signed = work_evidence_id(&run_id.0, 1);
+            let proof = prove_work(&host, &uid, json!([signed]), "verified-proof").await;
+            assert_eq!(proof["result"]["verdict"], "accepted", "{proof}");
+            let snapshot = ledger.snapshot().await.unwrap().unwrap();
+            let committed = &snapshot.works[&WorkUid(uid)];
+            assert_eq!(committed.lifecycle.as_str(), "accepted");
+            assert_eq!(
+                committed.control.acceptance.evidence_refs.as_slice(),
+                &[signed]
+            );
         })
         .await;
 }

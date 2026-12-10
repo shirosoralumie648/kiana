@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::config::{MemoryConfig, MemoryScope, ScopePaths};
 use crate::entry::{MemoryEntryDraft, MemoryType};
@@ -45,6 +47,8 @@ fn failed_index_switch_restores_every_topic() {
     store
         .apply_batch_with_index_writer(&batch, |path, _| {
             assert_ne!(fs::read(store.paths.entry_path("old")).unwrap(), old);
+            assert!(!store.paths.entry_path("deleted").exists());
+            assert!(!store.paths.tombstone_path.exists());
             Err(io_error(
                 path,
                 std::io::Error::other("injected index failure"),
@@ -61,6 +65,85 @@ fn failed_index_switch_restores_every_topic() {
     );
     assert!(!reopened.paths.entry_path("new").exists());
     assert!(!reopened.paths.tombstone_path.exists());
+}
+
+#[test]
+fn readers_wait_until_topics_index_and_tombstones_are_committed() {
+    let (_dir, store) = temp_store();
+    let draft = |id| MemoryEntryDraft::new(id, "description", MemoryType::User, "body");
+    store
+        .apply_batch(&WriteBatch::new().add(draft("old")))
+        .unwrap();
+    let batch = WriteBatch::new().remove("old").add(draft("new"));
+    let (topics_written, wait_for_topics) = mpsc::channel();
+    let (continue_commit, wait_for_commit) = mpsc::channel();
+    let (reader_done, wait_for_reader) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let store = &store;
+        let writer = scope.spawn(move || {
+            store.apply_batch_with_index_writer(&batch, move |path, bytes| {
+                assert!(!store.paths.entry_path("old").exists());
+                assert!(store.paths.entry_path("new").is_file());
+                assert!(!store.paths.tombstone_path.exists());
+                topics_written.send(()).unwrap();
+                wait_for_commit.recv().unwrap();
+                atomic_write(path, bytes)?;
+                assert!(!store.paths.tombstone_path.exists());
+                Ok(())
+            })
+        });
+        wait_for_topics.recv().unwrap();
+        let reader = scope.spawn(move || {
+            let single = store.read_entry("new").unwrap();
+            let listed = store.list_entries().unwrap();
+            let snapshot = store.load_snapshot().unwrap();
+            let tombstones = fs::read_to_string(&store.paths.tombstone_path).unwrap();
+            reader_done
+                .send((single, listed, snapshot, tombstones))
+                .unwrap();
+        });
+        let during_commit = wait_for_reader.recv_timeout(Duration::from_millis(50));
+        continue_commit.send(()).unwrap();
+        assert!(matches!(
+            during_commit,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(writer.join().unwrap().unwrap().revision, 2);
+        reader.join().unwrap();
+        let (single, listed, snapshot, tombstones) = wait_for_reader.recv().unwrap();
+        assert_eq!(single.id, "new");
+        assert_eq!(listed, [single]);
+        assert_eq!(snapshot.revision, 2);
+        assert!(tombstones.contains("\"entry_id\":\"old\""));
+    });
+}
+
+#[test]
+fn a_legacy_read_only_store_is_read_without_creating_a_lock_file() {
+    let (_dir, writable) = temp_store();
+    let paths = writable.paths().clone();
+    writable
+        .apply_batch(&WriteBatch::new().add(MemoryEntryDraft::new(
+            "original",
+            "description",
+            MemoryType::User,
+            "body",
+        )))
+        .unwrap();
+    fs::remove_file(&paths.lock_path).unwrap();
+    let read_only = MemoryStore::open_existing(
+        paths.clone(),
+        MemoryConfig {
+            read_only: true,
+            ..MemoryConfig::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(read_only.list_entries().unwrap().len(), 1);
+    assert_eq!(read_only.read_entry("original").unwrap().body, "body");
+    assert_eq!(read_only.load_snapshot().unwrap().revision, 1);
+    assert!(!paths.lock_path.exists());
 }
 
 #[test]

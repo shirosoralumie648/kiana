@@ -9,7 +9,10 @@ const MAX_SUMMARY_CHARS: usize = 4_000;
 impl MemoryStore {
     /// 读取摘要正文，兼容纯文本摘要和带版本头的摘要。
     pub fn read_summary(&self) -> MemoryResult<Option<String>> {
-        self.verify_disk_binding(false)?;
+        self.with_read_lock(|_| self.read_summary_locked())
+    }
+
+    pub(super) fn read_summary_locked(&self) -> MemoryResult<Option<String>> {
         let path = &self.paths.summary_path;
         let text = match fs::read_to_string(path) {
             Ok(text) => text,

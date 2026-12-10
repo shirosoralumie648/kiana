@@ -9,8 +9,10 @@ use harness::{MockHttpClient, MockResponse};
 use kiana_ai::api::anthropic_messages::{AnthropicOptions, stream};
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, CacheRetention, Message, Model, StopReason,
-    TextContent, Tool, ToolCall, ToolResultMessage, UserContent, UserContentBlock, UserMessage,
+    SystemContent, SystemMessage, TextContent, Tool, ToolCall, ToolResultMessage, UserContent,
+    UserContentBlock, UserMessage,
 };
+use kiana_ai::utils::text::DYNAMIC_BOUNDARY;
 use kiana_json::js_object::stringify;
 use serde_json::{Value, json};
 
@@ -122,6 +124,95 @@ async fn capture_request(
     let bytes = requests.pop().unwrap().body.expect("HTTP request body");
     let payload = serde_json::from_slice(&bytes).expect("JSON request body");
     (bytes, payload)
+}
+
+#[tokio::test]
+async fn places_the_system_breakpoint_before_turn_local_sections() {
+    let mut first_static = None;
+    for suffix in ["English", "中文", ""] {
+        let prompt = format!("Stable system prompt\n\n{DYNAMIC_BOUNDARY}\n\n{suffix}");
+        let (bytes, payload) = capture_request(
+            &model(),
+            &[user("Request")],
+            Some(&prompt),
+            false,
+            API_KEY,
+            CacheRetention::Short,
+        )
+        .await;
+        assert!(!String::from_utf8(bytes).unwrap().contains(DYNAMIC_BOUNDARY));
+        let system = payload["system"].as_array().unwrap();
+        assert_eq!(
+            system[0],
+            json!({"type": "text", "text": "Stable system prompt", "cache_control": {"type": "ephemeral"}})
+        );
+        assert_eq!(
+            &system[0],
+            first_static.get_or_insert_with(|| system[0].clone())
+        );
+        if suffix.is_empty() {
+            assert_eq!(system.len(), 1);
+        } else {
+            assert_eq!(system.len(), 2);
+            assert_eq!(system[1], json!({"type": "text", "text": suffix}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_system_updates_preserve_later_turn_context_as_an_update() {
+    let system_message = |sections: &[(&str, &str)]| {
+        Message::System(SystemMessage {
+            role: Default::default(),
+            content: SystemContent::Text(String::new()),
+            sections: Some(
+                sections
+                    .iter()
+                    .map(|(name, text)| ((*name).to_owned(), Some((*text).to_owned())))
+                    .collect(),
+            ),
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 0,
+        })
+    };
+    let mut model = model();
+    model.compat = Some(json!({"supportsMidConvoSystemMessages": true}));
+    let (_, payload) = capture_request(
+        &model,
+        &[
+            system_message(&[
+                ("mode_contract", "Stable instructions"),
+                (DYNAMIC_BOUNDARY, DYNAMIC_BOUNDARY),
+                ("output_language", "Initial language rule"),
+            ]),
+            user("Request"),
+            system_message(&[("output_language", "New language rule")]),
+        ],
+        None,
+        false,
+        API_KEY,
+        CacheRetention::Short,
+    )
+    .await;
+
+    assert_eq!(
+        payload["system"],
+        json!([
+            {"type": "text", "text": "Stable instructions", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Initial language rule"}
+        ])
+    );
+    let update = payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .expect("native system update");
+    assert_eq!(
+        update["content"][0]["text"],
+        "Updated system prompt section \"output_language\":\n\nNew language rule"
+    );
 }
 
 fn message_markers(payload: &Value) -> Vec<(usize, usize)> {
