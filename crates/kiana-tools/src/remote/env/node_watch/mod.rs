@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::remote::env::node::{node_io_message, to_file_error_io};
+use crate::remote::env::node::{file_error_code_for, node_io_message, to_file_error_io};
 use crate::remote::env::path::{posix, win32};
 use crate::remote::env::{
     FileError, FileErrorCode, FileWatcher, WatchCallback, WatchChange, WatchMode, WatchTarget,

@@ -1289,8 +1289,10 @@ pub fn create_env_conformance(options: &EnvConformanceOptions) -> Vec<EnvConform
                 watching(env.as_ref(), &targets, |session| {
                     Box::pin(async move {
                         let env = session.env;
+                        // A snapshot can report only the disappearance of x.md when
+                        // the old and new directories have the same recorded identity.
                         session
-                            .expect_change("skills/a", async {
+                            .expect_change("skills/a/x.md", async {
                                 ok_file(env.rename_file("skills/a", "skills-old", context()).await);
                                 ok_file(env.create_dir("skills/a", None, context()).await);
                             })

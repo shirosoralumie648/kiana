@@ -112,7 +112,7 @@ pub(super) fn node_errno(_error: &std::io::Error) -> Option<(&'static str, &'sta
 
 /// `toFileError` 的错误码映射：只识别 ENOENT/EACCES/EPERM/ENOTDIR/EISDIR/EINVAL，
 /// 其余 errno（包括 ENOSYS、ENOTSUP、ELOOP）都落到 `unknown`。
-fn file_error_code_for(error: &std::io::Error) -> FileErrorCode {
+pub(in crate::remote) fn file_error_code_for(error: &std::io::Error) -> FileErrorCode {
     match node_errno(error).map(|(code, _)| code) {
         Some("ENOENT") => FileErrorCode::NotFound,
         Some("EACCES" | "EPERM") => FileErrorCode::PermissionDenied,

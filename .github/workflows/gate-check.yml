@@ -57,6 +57,10 @@ jobs:
       TERM: xterm-256color
       COLORTERM: truecolor
     steps:
+      - name: Reclaim runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h .
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -121,6 +125,11 @@ jobs:
             -p kiana-ai -p kiana-codemode -p kiana-ext-api -p kiana-json -p kiana-resources -p kiana-telemetry \
             --profile ci --test-threads 4 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/nextest.log
+      - name: Prune workspace test executables
+        run: |
+          find target/debug/deps -maxdepth 1 -type f -executable \
+            ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' -delete
+          df -h .
       - name: Check the non-macOS Seatbelt test gate
         run: |
           set -o pipefail

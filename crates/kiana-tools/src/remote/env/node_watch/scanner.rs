@@ -175,15 +175,9 @@ pub(super) fn excluded(target: &ResolvedTarget, name: &str) -> bool {
     (target.hidden && name.starts_with('.')) || target.names.contains(name)
 }
 
-/// 拒绝访问：`ErrorKind::PermissionDenied`，或原始错误码为 1 / 13。
-///
-/// 测试用 EACCES=13 锁定后者（`flush_errors_use_node_messages_without_a_path_field`）。
-/// 目录列举中的拒绝被当作"跳过"；target 根上的拒绝会让扫描失败，并在
-/// `scan_error_for_open` / `scan_error_for_flush` 中映射为 `permission_denied`
-/// （`scan_errors_keep_the_failing_target_path` 锁定 open 阶段）。
+/// Use the same platform-specific permission mapping as the Node file operations.
 fn is_denied(error: &std::io::Error) -> bool {
-    matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
-        || matches!(error.raw_os_error(), Some(1) | Some(13))
+    file_error_code_for(error) == FileErrorCode::PermissionDenied
 }
 
 /// `[...changed].sort()`：`Array.prototype.sort` 的默认比较是 UTF-16 码元顺序，不是 UTF-8

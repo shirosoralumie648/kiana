@@ -63,7 +63,7 @@ use io::{
     panic_message, path_exists, resolve_timeout_ms, spawn_error_message, symlink_refused,
     to_file_error_io_between, to_file_error_io_fd,
 };
-pub(in crate::remote) use io::{node_io_message, to_file_error_io};
+pub(in crate::remote) use io::{file_error_code_for, node_io_message, to_file_error_io};
 use paths::{
     platform_basename, platform_dirname, platform_join, platform_resolve, process_cwd,
     resolve_path, temp_dir,
