@@ -3,6 +3,10 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiana_ai::http::{
+    BoxFuture, HttpClient, HttpError, HttpRequest, HttpResponse, SharedHttpClient,
+    reqwest_client::ReqwestHttpClient,
+};
 use kiana_ext_api::{ExtensionCapabilities, ExtensionCapability, check_capability};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
@@ -151,11 +155,18 @@ pub(crate) fn client_builder(
     capabilities: Arc<ExtensionCapabilities>,
     trusted_compatibility: bool,
 ) -> reqwest::ClientBuilder {
+    policy_client_builder(capabilities, trusted_compatibility)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+}
+
+fn policy_client_builder(
+    capabilities: Arc<ExtensionCapabilities>,
+    trusted_compatibility: bool,
+) -> reqwest::ClientBuilder {
     let redirect_capabilities = Arc::clone(&capabilities);
     reqwest::Client::builder()
         .no_proxy()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
         .dns_resolver(Arc::new(CheckedResolver {
             capabilities,
             trusted_compatibility,
@@ -171,9 +182,72 @@ pub(crate) fn client_builder(
         }))
 }
 
+/// Provider endpoints can change after the model's URL has been checked.
+pub(crate) fn provider_client(
+    capabilities: Arc<ExtensionCapabilities>,
+    trusted_compatibility: bool,
+) -> Result<SharedHttpClient, reqwest::Error> {
+    let client = policy_client_builder(Arc::clone(&capabilities), trusted_compatibility)
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .no_zstd()
+        .build()?;
+    Ok(Arc::new(ProviderHttpClient {
+        capabilities,
+        trusted_compatibility,
+        client: ReqwestHttpClient::from_client(client),
+    }))
+}
+
+struct ProviderHttpClient {
+    capabilities: Arc<ExtensionCapabilities>,
+    trusted_compatibility: bool,
+    client: ReqwestHttpClient,
+}
+
+impl HttpClient for ProviderHttpClient {
+    fn execute<'a>(
+        &'a self,
+        request: HttpRequest,
+        signal: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let url = url::Url::parse(&request.url)
+                .map_err(|_| HttpError::new("invalid provider request URL"))?;
+            check_url(&self.capabilities, self.trusted_compatibility, &url)
+                .map_err(|error| HttpError::new(error.to_string()))?;
+            self.client.execute(request, signal).await
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provider_transport_checks_the_actual_request_url() {
+        let capabilities = Arc::new(ExtensionCapabilities {
+            allowed_hosts: vec!["allowed.example".to_owned()],
+            ..ExtensionCapabilities::default()
+        });
+        let client = provider_client(capabilities, false).unwrap();
+        let result = client
+            .execute(
+                HttpRequest {
+                    method: "GET".to_owned(),
+                    url: "https://ungranted.example/status".to_owned(),
+                    ..HttpRequest::default()
+                },
+                None,
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("the provider transport accepted an ungranted destination");
+        };
+        assert_eq!(error.message, "extension network destination denied");
+    }
 
     #[test]
     fn implicit_dns_targets_exclude_private_and_transition_addresses() {

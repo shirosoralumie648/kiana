@@ -110,6 +110,9 @@ fn aws_profile_values(
 /// 当前 profile 没有 region 时沿 `source_profile` 链向上找；最多 8 层，防止循环
 /// 或病态配置导致无限递归。找不到返回 `None`。
 pub(super) fn profile_region(profile: Option<&str>, env: Option<&ProviderEnv>) -> Option<String> {
+    if !crate::utils::provider_env::allows_process_env(env) {
+        return None;
+    }
     let mut name = profile.unwrap_or("default").to_string();
     for _ in 0..8 {
         let values = aws_profile_values(&name, env);

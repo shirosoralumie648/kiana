@@ -262,6 +262,13 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("disableAllHooks", true, disable_all_hooks),
         key_case!("hooksRequireApproval", true, hooks_require_approval),
         key_case!(
+            "allowedHttpHookUrls",
+            ["https://hooks.example/*"],
+            allowed_http_hook_urls
+        ),
+        key_case!("httpHookAllowedEnvVars", ["CI"], http_hook_allowed_env_vars),
+        key_case!("security", {"httpHookAllowedEnvVars": ["CI"]}, security),
+        key_case!(
             "hookTrust",
             ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
             hook_trust

@@ -114,7 +114,9 @@ pub fn resolve_client_config(model: &Model, options: &BedrockOptions) -> Bedrock
         .clone()
         .or_else(|| get_provider_env_value("AWS_PROFILE", options.base.env.as_ref()));
     let configured_region = get_configured_bedrock_region(options);
-    let has_ambient_configured_profile = get_provider_env_value("AWS_PROFILE", None).is_some();
+    let has_ambient_configured_profile =
+        crate::utils::provider_env::allows_process_env(options.base.env.as_ref())
+            && get_provider_env_value("AWS_PROFILE", None).is_some();
     let endpoint_region = get_standard_bedrock_endpoint_region(&model.base_url);
     let use_explicit_endpoint = should_use_explicit_bedrock_endpoint(
         &model.base_url,

@@ -3,13 +3,17 @@ use std::path::PathBuf;
 
 use kiana_config::settings::diagnostics::{DiagnosticKind, SettingsDiagnostic};
 use kiana_config::settings::{
-    BackgroundSettings, Settings, SettingsManager, ShellSettings, ShellSnapshotSettings,
-    validate_shell_settings,
+    BackgroundSettings, Settings, SettingsManager, SettingsManagerCreateOptions, ShellSettings,
+    ShellSnapshotSettings, validate_shell_settings,
 };
 use kiana_core::shell::{Platform, shell_config_with};
 use kiana_json::js_object::stringify;
 use kiana_json::js_parse::parse;
 use serde_json::{Value, json};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
 
 const LEGACY_SETTINGS: &str = r#"{
   "theme": "dark",
@@ -56,9 +60,10 @@ impl TestSettings {
     }
 
     fn manager(&self) -> SettingsManager {
-        SettingsManager::create(
+        SettingsManager::create_with_options(
             self.cwd.to_str().expect("utf-8 cwd"),
             self.agent_dir.to_str().expect("utf-8 agent dir"),
+            TRUSTED_PROJECT,
         )
     }
 

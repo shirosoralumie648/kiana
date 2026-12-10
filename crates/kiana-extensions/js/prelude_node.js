@@ -1448,7 +1448,7 @@
       return host.randomUuid();
     },
     randomBytes: function (size, callback) {
-      var bytes = Buffer.from(base64Decode(host.randomBytes(size | 0)));
+      var bytes = Buffer.from(base64Decode(host.randomBytes(size)));
       if (typeof callback === "function") {
         queueMicrotask(function () { callback(null, bytes); });
         return undefined;

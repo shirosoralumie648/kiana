@@ -4,9 +4,6 @@ use crate::cli::setup::Output;
 use crate::package_manager_cli::PackageCommandRuntimeOptions;
 use crate::package_manager_cli::handle_config_command;
 use crate::package_manager_cli::handle_package_command;
-use kiana_config::settings::SettingsManager;
-use kiana_config::settings::SettingsManagerCreateOptions;
-use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_core::config::get_agent_dir;
 use kiana_ext_api::types::InlineExtension;
 use std::sync::Arc;
@@ -146,15 +143,7 @@ pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Opti
         Some("sessions") => {
             let cwd = process_cwd();
             let agent_dir = get_agent_dir();
-            let settings = SettingsManager::create_with_policy_and_options(
-                &cwd,
-                &agent_dir.to_string_lossy(),
-                SettingsLoadPolicy {
-                    read_only: true,
-                    ..SettingsLoadPolicy::default()
-                },
-                SettingsManagerCreateOptions::default(),
-            );
+            let settings = crate::sessions_cli::read_only_settings(&cwd, &agent_dir);
             Some(crate::sessions_cli::purge(
                 &args[2..],
                 &agent_dir,

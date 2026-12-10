@@ -37,6 +37,20 @@ use std::sync::Mutex;
 
 use crate::types::ProviderEnv;
 
+// NUL cannot occur in a process environment key. Keep the scope marker separate
+// from all real keys while retaining ProviderEnv's map representation.
+const SCOPED_ENV_MARKER: &str = "\0kiana_scoped_provider_env";
+
+/// Prevent provider lookups from inheriting the process environment.
+pub fn scoped_provider_env(mut env: ProviderEnv) -> ProviderEnv {
+    env.insert(SCOPED_ENV_MARKER.to_owned(), String::new());
+    env
+}
+
+pub(crate) fn allows_process_env(env: Option<&ProviderEnv>) -> bool {
+    !env.is_some_and(|env| env.contains_key(SCOPED_ENV_MARKER))
+}
+
 /// 缓存：`None` 表示尚未读取；`Some(map)` 是 `/proc/self/environ` 的解析结果（可能为空）。
 ///
 /// 只在 `get_bun_sandbox_env_value` 里读写，且整段临界区都是同步代码（读文件 + 解析），
@@ -103,6 +117,9 @@ pub fn get_provider_env_value(name: &str, env: Option<&ProviderEnv>) -> Option<S
     {
         return Some(value.clone());
     }
+    if !allows_process_env(env) {
+        return None;
+    }
     if let Ok(value) = std::env::var(name)
         && !value.is_empty()
     {
@@ -154,6 +171,8 @@ mod tests {
         );
         provider_env.insert(KEY.into(), String::new());
         assert_eq!(get_provider_env_value(KEY, Some(&provider_env)), expected);
+        let scoped = scoped_provider_env(provider_env);
+        assert_eq!(get_provider_env_value(KEY, Some(&scoped)), None);
     }
 
     #[test]

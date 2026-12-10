@@ -82,7 +82,13 @@ async fn real_loader(cwd: &Path) -> (Arc<DefaultResourceLoader>, SettingsManager
     std::fs::create_dir_all(&agent_dir).unwrap();
     let cwd = cwd.to_string_lossy().into_owned();
     let agent_dir = agent_dir.to_string_lossy().into_owned();
-    let settings = SettingsManager::create(&cwd, &agent_dir);
+    let settings = SettingsManager::create_with_options(
+        &cwd,
+        &agent_dir,
+        kiana_config::settings::SettingsManagerCreateOptions {
+            project_trusted: Some(true),
+        },
+    );
     let loader = Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
         cwd,
         agent_dir,

@@ -15,6 +15,7 @@ const HOME_CREDENTIALS: &[&str] = &[
     ".kiana/auth.json",
     ".kiana/agent/auth.json",
     ".kiana/keys",
+    ".cache/kiana/codemode",
     ".kiana/agent/keys",
     ".git-credentials",
     ".netrc",

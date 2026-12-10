@@ -18,7 +18,16 @@ impl PermissionEngine {
     /// `permissions.denyInsteadOfPrompting` 开启时，任何 `Ask` 都会在返回前改写成
     /// `Deny`：调用方没有可弹出的审批，`approval_can_persist` 也一并拒绝持久化。
     pub fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        self.enforce_prompt_policy(self.evaluate_with_boundaries(request))
+        self.evaluate_with_extra_allow_rules(request, &[])
+    }
+
+    /// Evaluates temporary allow rules at the same priority as configured allow rules.
+    pub fn evaluate_with_extra_allow_rules(
+        &self,
+        request: &PermissionRequest,
+        extra: &[(&str, &[PermissionRule])],
+    ) -> PermissionDecision {
+        self.enforce_prompt_policy(self.evaluate_with_boundaries(request, extra))
     }
 
     /// Returns a veto from the host-configured OAP and Cedar gates.
@@ -49,7 +58,11 @@ impl PermissionEngine {
         }
     }
 
-    fn evaluate_with_boundaries(&self, request: &PermissionRequest) -> PermissionDecision {
+    fn evaluate_with_boundaries(
+        &self,
+        request: &PermissionRequest,
+        extra: &[(&str, &[PermissionRule])],
+    ) -> PermissionDecision {
         let policy = self
             .policy
             .read()
@@ -106,7 +119,7 @@ impl PermissionEngine {
             };
         }
 
-        if let Some(decision) = self.rules_and_approval_decision(&policy, mode, request) {
+        if let Some(decision) = self.rules_and_approval_decision(&policy, mode, request, extra) {
             return decision;
         }
 
@@ -187,6 +200,7 @@ impl PermissionEngine {
         policy: &PermissionPolicy,
         mode: PermissionMode,
         request: &PermissionRequest,
+        extra: &[(&str, &[PermissionRule])],
     ) -> Option<PermissionDecision> {
         // 用户显式「总是允许」生成的规则先于 Ask 规则与 shell 分析检查，但**晚于**
         // Deny/灾难性命令与 .git/.kiana 安全检查：后者每次都必须重新确认。没有这一步，
@@ -274,12 +288,13 @@ impl PermissionEngine {
             });
         }
 
-        if let Some(rule) = policy.rules.iter().find(|rule| {
+        let matches_allow = |rule: &PermissionRule| {
             rule.decision() == RuleDecision::Allow
                 // 完整复合命令可通过上面的显式审批放行。普通精确 Allow 只适用简单命令。
                 && (request.simple_command || !matches!(rule, PermissionRule::ExactCommand { .. }))
                 && rule.matches(request)
-        }) {
+        };
+        if let Some(rule) = policy.rules.iter().find(|rule| matches_allow(rule)) {
             return Some(PermissionDecision::Allow {
                 reason: rule.reason().map_or_else(
                     || {
@@ -293,7 +308,12 @@ impl PermissionEngine {
                 ),
             });
         }
-        None
+        extra
+            .iter()
+            .find(|(_, rules)| rules.iter().any(matches_allow))
+            .map(|(label, _)| PermissionDecision::Allow {
+                reason: format!("Allowed by active skill \"{label}\"."),
+            })
     }
 
     fn boundary_denial(

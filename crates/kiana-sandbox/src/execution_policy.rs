@@ -320,6 +320,14 @@ impl ExecutionPolicy {
         &self.cwd
     }
 
+    /// Rebinds resolved policy and cwd while preserving any configuration rejection.
+    pub fn rebind(&self, policy: SandboxPolicy, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            invalid_reason: self.invalid_reason.clone(),
+            ..Self::new(policy, cwd)
+        }
+    }
+
     /// 追加可写根（`--add-dir` / 多根 workspace）。非 `WorkspaceWrite` 策略保持不变。
     pub fn with_additional_writable_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.policy.add_writable_roots(roots);

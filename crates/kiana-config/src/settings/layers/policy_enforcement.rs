@@ -14,7 +14,63 @@ use super::{
 };
 use crate::settings::diagnostics::PLANNING_MANAGED_LOCKED;
 use crate::settings::planning::PlanMode;
-use crate::settings::schema::FieldTypeSchema;
+use crate::settings::schema::{FieldTypeSchema, HTTP_HOOK_ALLOWLIST_KEYS, http_hook_allowlist};
+
+pub(super) fn apply_http_hook_allowlists(
+    value: &mut Value,
+    origins: &mut BTreeMap<String, ConfigLayerSource>,
+    ordered_layers: &[&ConfigLayer],
+) {
+    for key in HTTP_HOOK_ALLOWLIST_KEYS {
+        // A rejected policy layer can still restrict HTTP hooks. Inspect its raw
+        // values so that a malformed allowlist cannot relax earlier restrictions.
+        let mut lists = ordered_layers
+            .iter()
+            .filter(|layer| layer.source.is_policy_source())
+            .filter_map(|layer| Some((http_hook_allowlist(&layer.value, key)?, layer.source)));
+        if let Some((mut allowed, mut source)) = lists.next() {
+            for (list, layer_source) in lists {
+                allowed.retain(|item| list.contains(item));
+                source = layer_source;
+            }
+            force_http_hook_allowlist(value, origins, key, allowed, source);
+        }
+    }
+}
+
+fn force_http_hook_allowlist(
+    value: &mut Value,
+    origins: &mut BTreeMap<String, ConfigLayerSource>,
+    key: &str,
+    allowed: Vec<String>,
+    source: ConfigLayerSource,
+) {
+    if let Some(security) = value.get_mut("security") {
+        // Preserve the fail-closed effect of a malformed namespace on any
+        // unlocked list while removing its effect on the locked list below.
+        if !security.is_object() {
+            let origin = origins.get("security").copied();
+            clear_descendant_origins(origins, "security");
+            let fields = HTTP_HOOK_ALLOWLIST_KEYS.map(|key| {
+                if let Some(origin) = origin {
+                    origins.insert(format!("security.{key}"), origin);
+                }
+                (key.to_owned(), Value::Array(Vec::new()))
+            });
+            *security = Value::Object(fields.into_iter().collect());
+        }
+        security
+            .as_object_mut()
+            .expect("security object")
+            .shift_remove(key);
+        clear_descendant_origins(origins, &format!("security.{key}"));
+    }
+    let allowed = Value::Array(allowed.into_iter().map(Value::String).collect());
+    clear_descendant_origins(origins, key);
+    record_tree_origins(origins, key, &allowed, source);
+    origins.insert(key.to_owned(), source);
+    value[key] = allowed;
+}
 
 pub(super) fn resolve_tool_authorization(
     value: &mut Value,
@@ -440,4 +496,7 @@ pub(super) fn apply_mdm_failure(
         false,
     );
     *origins = merge.origins;
+    for key in HTTP_HOOK_ALLOWLIST_KEYS {
+        force_http_hook_allowlist(value, origins, key, Vec::new(), ConfigLayerSource::Managed);
+    }
 }

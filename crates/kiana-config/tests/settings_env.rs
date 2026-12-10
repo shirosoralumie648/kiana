@@ -11,10 +11,15 @@ use kiana_config::settings::profiles::ProfileSelector;
 use kiana_config::settings::schema::{Settings, SettingsInput};
 use kiana_config::settings::strict::{Severity, StrictDiagnostic};
 use kiana_config::settings::{
-    InMemorySettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
+    InMemorySettingsStorage, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
+    SettingsStorage,
 };
 use kiana_json::{parse, stringify};
 use serde_json::{Value, json};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
 
 fn assert_snapshot(name: &str, body: &str) {
     let snapshot = format!(
@@ -63,8 +68,8 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 92),
-        (Settings::known_keys(), 90),
+        (SettingsInput::known_keys(), 95),
+        (Settings::known_keys(), 93),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
@@ -72,7 +77,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
         assert_eq!(keys[http - 1], "httpIdleTimeoutMs");
         assert_eq!(keys[http + 1], "credentials");
         assert_eq!(
-            &keys[expected_len - 26..],
+            &keys[expected_len - 29..],
             [
                 "env",
                 "profiles",
@@ -80,6 +85,9 @@ fn env_and_profiles_keep_their_typed_key_order() {
                 "disableAllHooks",
                 "hooksRequireApproval",
                 "hookTrust",
+                "allowedHttpHookUrls",
+                "httpHookAllowedEnvVars",
+                "security",
                 "sandbox",
                 "memory",
                 "fallbackModels",
@@ -428,7 +436,7 @@ fn effective_with_profile(
             .with_lock(scope, &mut |_| Ok(Some(stringify(settings))))
             .unwrap();
     }
-    let manager = SettingsManager::from_storage(storage);
+    let manager = SettingsManager::from_storage_with_options(storage, TRUSTED_PROJECT);
     manager.set_cli_overrides(cli);
     manager.set_profile_selector(ProfileSelector::from_inputs(Some(name.to_owned()), None));
     let (overrides, active) = manager.session_overrides_with_profile();

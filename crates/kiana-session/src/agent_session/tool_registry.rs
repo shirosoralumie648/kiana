@@ -6,6 +6,20 @@ use kiana_resources::system_prompt::OutputLanguage;
 use super::*;
 
 impl Core {
+    pub(super) fn tool_output_budget_options(&self) -> Option<OutputBudgetOptions> {
+        let store = self.artifact_store()?;
+        let shell_max_output_chars = self
+            .settings_manager
+            .get_shell_settings()
+            .max_output_chars
+            .try_into()
+            .ok();
+        Some(OutputBudgetOptions {
+            store,
+            shell_max_output_chars,
+        })
+    }
+
     pub(super) fn output_language(&self) -> String {
         output_language_from(
             self.output_language_override.clone(),
@@ -228,16 +242,7 @@ impl Core {
             return;
         };
         // 重建注册表时读取 shell 输出上限，转换溢出时使用工具的默认预算。
-        let shell_max_output_chars = self
-            .settings_manager
-            .get_shell_settings()
-            .max_output_chars
-            .try_into()
-            .ok();
-        let budget = self.artifact_store().map(|store| OutputBudgetOptions {
-            store,
-            shell_max_output_chars,
-        });
+        let budget = self.tool_output_budget_options();
         let apply_output_budget = |tool: AgentTool| match &budget {
             Some(budget) => wrap_agent_tool_with_output_budget(tool, budget.clone()),
             None => tool,

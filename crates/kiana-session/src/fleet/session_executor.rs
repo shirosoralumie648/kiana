@@ -192,7 +192,7 @@ impl SessionFleetExecutor {
         let root = std::fs::canonicalize(root)?;
         parent.thinking_level = Some(requested);
         if let Some(policy) = &mut parent.permission_policy {
-            tools::bind_permission_root(policy, &source_root, &root);
+            crate::subagent::runtime::bind_permission_root(policy, &source_root, &root);
         }
         parent.tools = tools::scoped_pool(
             &parent,
@@ -202,6 +202,8 @@ impl SessionFleetExecutor {
             configuration,
         )
         .await;
+        // Fleet tools already carry a narrower execution boundary and write scope.
+        parent.sandbox_snapshot = None;
         let definition = definition(
             configuration,
             history.turns,

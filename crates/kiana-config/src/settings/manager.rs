@@ -44,7 +44,7 @@ impl std::fmt::Debug for SettingsManager {
 impl SettingsManager {
     // -- 构造 ---------------------------------------------------------------
 
-    /// `SettingsManager.create(cwd, agentDir)`：从文件加载（默认信任项目）。
+    /// `SettingsManager.create(cwd, agentDir)`：从文件加载，项目默认未受信。
     pub fn create(cwd: &str, agent_dir: &str) -> Self {
         Self::create_with_options(cwd, agent_dir, SettingsManagerCreateOptions::default())
     }
@@ -193,7 +193,7 @@ impl SettingsManager {
         )
     }
 
-    /// `SettingsManager.fromStorage(storage)`：任意后端，默认信任项目。
+    /// `SettingsManager.fromStorage(storage)`：任意后端，项目默认未受信。
     pub fn from_storage(storage: Arc<dyn SettingsStorage>) -> Self {
         Self::from_storage_with_options(storage, SettingsManagerCreateOptions::default())
     }
@@ -227,7 +227,7 @@ impl SettingsManager {
         audit_actor: Option<&'static str>,
         watch_source: Option<SettingsWatchSource>,
     ) -> Self {
-        let project_trusted = options.project_trusted.unwrap_or(true);
+        let project_trusted = options.project_trusted.unwrap_or(false);
         let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
         let project = ProjectLayersLoad::read(
             &*storage,
@@ -302,7 +302,12 @@ impl SettingsManager {
         storage
             .with_lock(SettingsScope::Global, &mut |_| Ok(Some(text.clone())))
             .expect("in-memory storage cannot fail");
-        Self::from_storage_with_options(storage, options)
+        Self::from_storage_with_options(
+            storage,
+            SettingsManagerCreateOptions {
+                project_trusted: Some(options.project_trusted.unwrap_or(true)),
+            },
+        )
     }
 
     /// 设置管理器自己的 agent dir（配置审计与 watcher 心跳所在目录）。

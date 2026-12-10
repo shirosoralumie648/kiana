@@ -8,13 +8,18 @@ use std::sync::Arc;
 
 use kiana_config::settings::permissions::append_permission_rule;
 use kiana_config::settings::{
-    FileSettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
+    FileSettingsStorage, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
+    SettingsStorage,
 };
 use kiana_json::js_object::stringify_pretty;
 use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionRule, RuleDecision, parse_rule_spec,
 };
 use serde_json::{Value, json};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
 
 /// 项目 settings 文件加载失败（损坏 JSON）时，写回必须失败而不是「报告成功但没写」。
 #[tokio::test]
@@ -31,7 +36,7 @@ async fn project_permission_writeback_fails_when_the_project_file_cannot_be_load
         &project.to_string_lossy(),
         &agent_dir.to_string_lossy(),
     ));
-    let manager = SettingsManager::from_storage(storage.clone());
+    let manager = SettingsManager::from_storage_with_options(storage.clone(), TRUSTED_PROJECT);
 
     let error = manager
         .update_project_permissions(|current| {
@@ -58,7 +63,7 @@ async fn project_permission_writeback_fails_when_the_project_file_cannot_be_load
     assert!(manager.project_permissions().is_none());
 
     // 模拟重启：规则不存在，仍然需要重新批准。
-    let restarted = SettingsManager::from_storage(storage);
+    let restarted = SettingsManager::from_storage_with_options(storage, TRUSTED_PROJECT);
     assert!(restarted.project_permissions().is_none());
     assert!(!restarted.drain_errors().is_empty());
 }
@@ -88,7 +93,7 @@ async fn project_permission_writeback_preserves_other_fields_and_key_order() {
         &project.to_string_lossy(),
         &agent_dir.to_string_lossy(),
     ));
-    let manager = SettingsManager::from_storage(storage);
+    let manager = SettingsManager::from_storage_with_options(storage, TRUSTED_PROJECT);
     manager
         .update_project_permissions(|current| {
             let mut permissions = current.cloned().unwrap_or_else(|| json!({}));

@@ -85,6 +85,9 @@ impl Core {
             request
         });
         let candidate = rewritten.as_ref().unwrap_or(request);
+        if let Some(reason) = self.outer_tool_confinement_refusal(candidate) {
+            return Some(reason);
+        }
         if let Some(reason) = self.safety_floor_refusal(candidate).await {
             return Some(reason);
         }

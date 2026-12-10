@@ -1131,23 +1131,30 @@ async fn overflow_compaction_keeps_hook_and_recovery_context_in_the_request() {
 /// HTTP hook 白名单从 settings 读取：不在白名单内的 URL 在 I/O 前被拒绝。
 #[tokio::test]
 async fn http_hook_url_allowlist_is_read_from_settings() {
+    assert_http_hook_url_is_blocked(json!({
+        "allowedHttpHookUrls": ["https://allowed.example/*"]
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_top_level_http_hook_url_allowlist_denies_the_entire_list() {
+    assert_http_hook_url_is_blocked(
+        kiana_json::js_parse::parse(include_str!("fixtures/http_hook_malformed_allowlist.json"))
+            .expect("allowlist fixture"),
+    )
+    .await;
+}
+
+async fn assert_http_hook_url_is_blocked(mut settings: Value) {
     run(async {
-        let harness = create_session(
-            json!({
-                "hooks": {
-                    "PreToolUse": [{
-                        "matcher": "bash",
-                        "hooks": [{
-                            "type": "http",
-                            "url": "https://blocked.example/hook"
-                        }]
-                    }]
-                },
-                "allowedHttpHookUrls": ["https://allowed.example/*"]
-            }),
-            &[],
-        )
-        .await;
+        settings["hooks"] = json!({
+            "PreToolUse": [{
+                "matcher": "bash",
+                "hooks": [{"type": "http", "url": "https://blocked.example/hook"}]
+            }]
+        });
+        let harness = create_session(settings, &[]).await;
         harness.set_responses(vec![tool_call_step("echo hello"), text_step("done")]);
 
         harness

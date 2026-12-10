@@ -8,6 +8,7 @@
 mod virtual_support;
 
 use kiana_extensions::engine::JsEngine;
+use kiana_extensions::loader::js_host::JsHostConfig;
 use kiana_extensions::virtual_modules;
 use serde_json::{Value, json};
 use virtual_support::VirtualHarness;
@@ -1530,7 +1531,7 @@ fn canonical_module_names_are_hidden_aliases_for_the_cjs_loader() {
 
 #[test]
 fn tool_factories_return_the_typescript_agent_tool_shape() {
-    let harness = VirtualHarness::new();
+    let harness = VirtualHarness::with_host_config(&JsHostConfig::trusted_compatibility());
     let expected = tool_fixture();
     let actual = harness.eval_json(
         r#"(() => {
@@ -1635,8 +1636,19 @@ fn tool_factories_return_the_typescript_agent_tool_shape() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn tool_execute_runs_the_rust_tool_through_the_host_bridge() {
-    let harness = VirtualHarness::new();
     let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = JsHostConfig::default();
+    let root = dir.path().canonicalize().unwrap();
+    config.capabilities.fs_read_roots.push(root.clone());
+    let harness = VirtualHarness::with_host_config(&config);
+    harness
+        .engine
+        .set_tool_permission_check(Some(std::rc::Rc::new(move |name, args, cwd| {
+            assert_eq!(name, "read");
+            assert_eq!(cwd.as_deref(), Some(root.as_path()));
+            assert_eq!(args["path"], root.join("a.txt").to_str().unwrap());
+            Box::pin(async { None })
+        })));
     std::fs::write(dir.path().join("a.txt"), "line1\nline2\n").expect("write file");
     let cwd = dir.path().to_string_lossy().into_owned();
 
@@ -2113,4 +2125,206 @@ fn js_images_registry_and_session_cleanup_match_the_typescript_reference() {
     let actual: Value = serde_json::from_str(&text).expect("images JSON");
     assert_eq!(actual["imagesCases"], expected["imagesCases"]);
     assert_eq!(actual["cleanupCases"], expected["cleanupCases"]);
+}
+
+#[test]
+fn virtual_env_helpers_keep_process_credentials_out_of_extension_scope() {
+    const CHILD_CASE: &str = "KIANA_TEST_VIRTUAL_ENV_SCOPE";
+    if std::env::var_os(CHILD_CASE).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "virtual_env_helpers_keep_process_credentials_out_of_extension_scope",
+            ])
+            .env(CHILD_CASE, "1")
+            .env("OPENAI_API_KEY", "test-process-value")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let mut config = JsHostConfig::trusted_compatibility();
+    config.allowed_env_keys.push("OPENAI_API_KEY".to_owned());
+    let harness = VirtualHarness::with_host_config(&config);
+    assert!(harness.eval::<bool>(
+        r#"(() => {
+            const ai = __kiana_virtual["@earendil-works/kiana-ai"];
+            for (const env of [undefined, {}, { OPENAI_API_KEY: "" }]) {
+                if (ai.findEnvKeys("openai", env) !== undefined) return false;
+                if (ai.getEnvApiKey("openai", env) !== undefined) return false;
+            }
+            const env = { OPENAI_API_KEY: "test-scoped-value" };
+            return ai.findEnvKeys("openai", env).join() === "OPENAI_API_KEY"
+                && ai.getEnvApiKey("openai", env) === "test-scoped-value";
+        })()"#,
+    ));
+}
+
+#[test]
+fn virtual_tool_factories_respect_generation_grants_and_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut config = JsHostConfig::default();
+    config
+        .capabilities
+        .fs_read_roots
+        .push(root.path().canonicalize().unwrap());
+    let generation = kiana_extensions::Generation::with_js_host_config(
+        kiana_extensions::EngineConfig::default(),
+        config,
+    )
+    .unwrap();
+    let root = root.path().to_str().unwrap();
+    let outside = outside.path().to_str().unwrap();
+    let engine = generation.engine();
+    let probe = format!(
+        r#"(() => {{
+            const ca = __kiana_virtual["@earendil-works/kiana-coding-agent"];
+            const denied = (name, cwd, capability) => {{
+                try {{
+                    ca[name](cwd);
+                    return false;
+                }} catch (error) {{
+                    return error.message.includes(capability);
+                }}
+            }};
+            return ca.createReadTool({root:?}).name === "read"
+                && ca.createReadToolDefinition({root:?}).name === "read"
+                && denied("createReadTool", {outside:?}, "fs_read_roots")
+                && denied("createLsToolDefinition", {outside:?}, "fs_read_roots")
+                && denied("createWriteTool", {root:?}, "fs_write_roots")
+                && denied("createEditToolDefinition", {root:?}, "fs_write_roots")
+                && denied("createBashTool", {root:?}, "shell_exec")
+                && denied("createBashToolDefinition", {root:?}, "shell_exec");
+        }})()"#,
+    );
+    assert!(
+        engine
+            .eval_script_error::<bool>(&probe, "<tool-grants>")
+            .unwrap()
+    );
+}
+
+#[test]
+fn virtual_bash_requires_an_approved_working_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mut config = JsHostConfig::default();
+    config.capabilities.shell_exec = true;
+    config
+        .capabilities
+        .fs_read_roots
+        .push(root.path().canonicalize().unwrap());
+    let harness = VirtualHarness::with_host_config(&config);
+    let root = root.path().to_str().unwrap();
+    let outside = outside.path().to_str().unwrap();
+    assert!(harness.eval::<bool>(&format!(
+        r#"(() => {{
+            const ca = __kiana_virtual["@earendil-works/kiana-coding-agent"];
+            for (const factory of [ca.createBashTool, ca.createBashToolDefinition]) {{
+                if (factory({root:?}).name !== "bash") return false;
+                try {{
+                    factory({outside:?});
+                    return false;
+                }} catch (error) {{
+                    if (!error.message.includes("fs_write_roots")) return false;
+                }}
+            }}
+            return true;
+        }})()"#,
+    )));
+}
+
+#[test]
+fn virtual_tool_denies_execution_without_its_engine_session_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = JsHostConfig::default();
+    config
+        .capabilities
+        .fs_read_roots
+        .push(root.path().canonicalize().unwrap());
+    let active = VirtualHarness::with_host_config(&config);
+    active
+        .engine
+        .set_tool_permission_check(Some(std::rc::Rc::new(|_, _, _| {
+            panic!("tool hook from another engine was used")
+        })));
+    let inactive = VirtualHarness::with_host_config(&config);
+    let cwd = root.path().to_str().unwrap();
+    inactive.eval::<()>(&format!(
+        r#"
+        const ca = __kiana_virtual["@earendil-works/kiana-coding-agent"];
+        ca.createReadTool({cwd:?}).execute("call", {{path: "test.txt"}})
+            .then(() => {{ globalThis.result = "allowed"; }},
+                  error => {{ globalThis.result = error.message; }});
+        "#,
+    ));
+    inactive.engine.try_drain_completions();
+    inactive.engine.pump_jobs();
+    assert_eq!(
+        inactive.eval::<String>("result"),
+        "permission context unavailable: tools cannot execute outside an active session",
+    );
+}
+
+#[test]
+fn virtual_tool_denies_paths_outside_its_filesystem_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let mut config = JsHostConfig::default();
+    config
+        .capabilities
+        .fs_read_roots
+        .push(root.path().canonicalize().unwrap());
+    let harness = VirtualHarness::with_host_config(&config);
+    harness
+        .engine
+        .set_tool_permission_check(Some(std::rc::Rc::new(|_, _, _| {
+            panic!("host filesystem checks must precede session permission")
+        })));
+    let cwd = root.path().to_str().unwrap();
+    let file = outside.path().to_str().unwrap();
+    let (_, message) = harness
+        .try_eval::<()>(&format!(
+            r#"__kiana_virtual["@earendil-works/kiana-coding-agent"]
+            .createReadTool({cwd:?}).execute("call", {{ path: {file:?} }});"#,
+        ))
+        .unwrap_err();
+    assert!(message.contains("fs_read_roots"), "{message}");
+}
+
+#[test]
+fn virtual_provider_stream_enforces_capability_and_endpoint_policy() {
+    let source = |endpoint: &str| {
+        format!(
+            r#"__kiana.promise("kiana-ai.provider-stream", {{
+                api: "openai-responses", model: {{baseUrl: {endpoint:?}}}
+            }})"#,
+        )
+    };
+    let default = VirtualHarness::new();
+    let (_, denial) = default
+        .try_eval::<()>(&source("https://example.com"))
+        .unwrap_err();
+    assert!(denial.contains("provider_intercept"), "{denial}");
+
+    let mut restricted = JsHostConfig::default();
+    restricted.capabilities.provider_intercept = true;
+    let restricted = VirtualHarness::with_host_config(&restricted);
+    let (_, denial) = restricted
+        .try_eval::<()>(&source("https://example.com"))
+        .unwrap_err();
+    assert_eq!(denial, "extension network destination denied");
+
+    let trusted = VirtualHarness::with_host_config(&JsHostConfig::trusted_compatibility());
+    let (_, denial) = trusted
+        .try_eval::<()>(&source("http://metadata.google.internal"))
+        .unwrap_err();
+    assert_eq!(denial, "extension network destination denied");
 }

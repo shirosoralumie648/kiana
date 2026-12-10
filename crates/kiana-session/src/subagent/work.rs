@@ -26,14 +26,16 @@ use kiana_ai::types::JsonValue;
 use crate::acceptance::{AcceptanceReport, AcceptanceStatus};
 use crate::agent_definition::AgentDefinition;
 use crate::subagent::isolation::IsolationMode;
-use crate::subagent::result::{SubagentTerminal, SubagentUsage, ToolReceipt};
+use crate::subagent::result::{SubagentTerminal, SubagentUsage};
 use crate::subagent::runner::SubagentRunOutcome;
 use crate::subagent::runtime::SubagentRuntimeOptions;
 use crate::subagent::stages::ReviewGateSummary;
 use crate::subagent::work_store::{WorkBegin, WorkFinish, WorkRecord, WorkState};
 
+mod evidence;
 mod isolation;
 
+pub use evidence::WorkEvidence;
 pub use isolation::WorkIsolation;
 
 /// Work 协议版本。
@@ -47,6 +49,10 @@ static NEXT_WORK_ID: AtomicI64 = AtomicI64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WorkId(pub i64);
+
+pub(crate) fn legacy_work_uid(parent_session_id: &str, work_id: WorkId) -> String {
+    format!("legacy:{parent_session_id}:{}", work_id.0)
+}
 
 impl WorkId {
     /// 构造。
@@ -373,59 +379,6 @@ impl WorkUsage {
     }
 }
 
-/// 一条可审计的工具执行证据。
-///
-/// `tool_call_id` + [`WorkResult::session_file`] 是原始结果的定位引用；`arguments`
-/// 与 `output` 在不超过 [`crate::subagent::result::EVIDENCE_RAW_CAP_BYTES`] 时保留
-/// 原始 JSON，供 `verify_work` 重算哈希。字段都带 serde default，旧账本可直接读回。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkEvidence {
-    /// 稳定序号。
-    pub seq: u64,
-    /// 工具名。
-    pub tool: String,
-    /// 工具调用 id（子会话 transcript 的 `toolCallId`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    /// 参数 JSON 的 sha256。
-    pub args_sha256: String,
-    /// 输出 JSON 的 sha256。
-    pub output_sha256: String,
-    /// 原始参数（有界；超过上限时为 `None`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<JsonValue>,
-    /// 原始输出（有界；超过上限或流里没有结果时为 `None`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<JsonValue>,
-    /// 执行状态。
-    pub status: String,
-    /// 宿主签发的执行来源：`Some(true)` 为宿主内建工具，`Some(false)` 为扩展/非内建工具，
-    /// `None` 为旧账本缺省记录（离线校验 `tests_passed:` 时不得推定为内建 shell）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_builtin: Option<bool>,
-    /// Signed proof from the host tool dispatcher, when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signed_receipt: Option<crate::receipt::ToolReceipt>,
-}
-
-impl From<&ToolReceipt> for WorkEvidence {
-    fn from(receipt: &ToolReceipt) -> Self {
-        Self {
-            seq: receipt.seq,
-            tool: receipt.tool.clone(),
-            tool_call_id: (!receipt.tool_call_id.is_empty()).then(|| receipt.tool_call_id.clone()),
-            args_sha256: receipt.args_sha256.clone(),
-            output_sha256: receipt.output_sha256.clone(),
-            arguments: receipt.arguments.clone(),
-            output: receipt.output.clone(),
-            status: receipt.status.as_str().to_string(),
-            host_builtin: receipt.host_builtin,
-            signed_receipt: receipt.signed_receipt.clone(),
-        }
-    }
-}
-
 /// 验收结果与策略。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -457,6 +410,9 @@ pub struct WorkResult {
     /// 工具证据。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<WorkEvidence>,
+    /// Host-recorded session and workspace for each signed evidence range.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_scopes: Vec<crate::receipt::WorkReceiptScope>,
     /// 持久化会话文件（内存会话为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_file: Option<String>,
@@ -512,6 +468,7 @@ impl WorkResult {
                 report,
             }),
             evidence: outcome.receipts.iter().map(WorkEvidence::from).collect(),
+            receipt_scopes: outcome.receipt_scopes.clone(),
             session_file: outcome.session_file.clone(),
             isolation: outcome.isolation.as_ref().map(WorkIsolation::from),
             review_gate: outcome.review_gate.clone(),
@@ -538,6 +495,7 @@ impl WorkResult {
             usage: WorkUsage::default(),
             acceptance: None,
             evidence: Vec::new(),
+            receipt_scopes: Vec::new(),
             session_file: None,
             isolation: None,
             review_gate: None,
@@ -568,6 +526,7 @@ impl WorkResult {
             usage: WorkUsage::default(),
             acceptance: None,
             evidence: Vec::new(),
+            receipt_scopes: Vec::new(),
             session_file,
             isolation: None,
             review_gate: None,
@@ -672,6 +631,15 @@ pub trait WorkStore: Send + Sync {
 
     /// 写入 Running 记录；同 WorkId 已存在时返回 `Existing`，不覆盖。
     async fn begin(&self, record: WorkRecord) -> Result<WorkBegin, WorkStoreError>;
+
+    /// Resolve the stable Work identity after admitting a Run.
+    async fn work_uid(
+        &self,
+        parent_session_id: &str,
+        work_id: WorkId,
+    ) -> Result<String, WorkStoreError> {
+        Ok(legacy_work_uid(parent_session_id, work_id))
+    }
 
     /// 在运行前补齐子代理持久会话文件。
     async fn attach_session(
@@ -1352,6 +1320,7 @@ mod tests {
                 signed_receipt: None,
                 seq: 1,
             }],
+            receipt_scopes: Vec::new(),
             output: Some(json!({"answer": 42})),
             acceptance: None,
             session_file: None,
@@ -1585,6 +1554,7 @@ mod tests {
             usage: WorkUsage::default(),
             acceptance: None,
             evidence: Vec::new(),
+            receipt_scopes: Vec::new(),
             session_file: None,
             isolation: None,
             review_gate: None,

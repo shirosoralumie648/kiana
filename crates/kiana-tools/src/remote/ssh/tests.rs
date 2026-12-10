@@ -424,6 +424,30 @@ async fn forget_host_key_uses_javascript_whitespace() {
 }
 
 #[tokio::test]
+async fn accept_host_key_rejects_multiline_entries_and_writes_canonical_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("known_hosts");
+    let mut target = target();
+    target.known_hosts_file = file.to_string_lossy().into_owned();
+    let entry = "kiana-env-gpu ssh-ed25519 AAAA";
+    for separator in ['\n', '\r', '\u{2028}', '\u{2029}', '\0', '\u{7f}'] {
+        assert!(
+            accept_host_key(&target, &[format!("{entry}{separator}@cert-authority *")])
+                .await
+                .is_err()
+        );
+        assert!(!file.exists());
+    }
+    accept_host_key(
+        &target,
+        &[" \u{feff}kiana-env-gpu\tssh-ed25519   AAAA comment \t".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), format!("{entry}\n"));
+}
+
+#[tokio::test]
 async fn accept_host_key_finds_a_changed_key_behind_a_javascript_space() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let file = directory.path().join("known_hosts");

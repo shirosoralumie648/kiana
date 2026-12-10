@@ -9,15 +9,15 @@ use std::path::Path;
 
 use common::*;
 use kiana_config::settings::{ConfigPaths, SettingsManager};
-use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::continuity::ContinuityOptions;
+use kiana_session::receipt::{ReceiptContext, ReceiptSigner, WorkReceiptScope};
 use kiana_session::subagent::WorkStore as _;
 use kiana_session::subagent::result::sha256_json;
 use kiana_session::subagent::work_store::WorkLifecycle;
 use kiana_session::subagent::{
-    IsolationMode, RunId, SubagentRuntimeOptions, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy,
-    WorkApproval, WorkEvidence, WorkId, WorkMode, WorkRecord, WorkRecovery, WorkRequest,
-    WorkResult, WorkTerminal, WorkUsage, WorkVerdict,
+    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkId,
+    WorkMode, WorkRecord, WorkRecovery, WorkRequest, WorkResult, WorkTerminal, WorkUsage,
+    WorkVerdict,
 };
 
 fn work_continuity(state_dir: &Path) -> ContinuityOptions {
@@ -27,6 +27,21 @@ fn work_continuity(state_dir: &Path) -> ContinuityOptions {
         background: false,
         ..ContinuityOptions::new(state_dir)
     }
+}
+
+fn work_settings(state: &Path, cwd: &Path) -> SettingsManager {
+    let agent_dir = state.join("agent");
+    SettingsManager::create_with_config_paths(
+        &cwd.to_string_lossy(),
+        &agent_dir.to_string_lossy(),
+        Default::default(),
+        &ConfigPaths {
+            system_dir: state.join("system"),
+            managed_settings: state.join("managed.json"),
+            enterprise_settings: state.join("enterprise.json"),
+            user_settings: agent_dir.join("settings.json"),
+        },
+    )
 }
 
 fn request(work_id: WorkId, workdir: &Path) -> WorkRequest {
@@ -64,6 +79,7 @@ fn success_result(request: &WorkRequest, evidence: Vec<WorkEvidence>) -> WorkRes
         usage: WorkUsage::default(),
         acceptance: None,
         evidence,
+        receipt_scopes: Vec::new(),
         session_file: None,
         isolation: None,
         review_gate: None,
@@ -87,6 +103,28 @@ fn verified_evidence(path: &str) -> WorkEvidence {
         host_builtin: Some(true),
         signed_receipt: None,
     }
+}
+
+fn sign_result(harness: &Harness, result: &mut WorkResult, uid: &str, workdir: &Path) {
+    let Some(last_seq) = result.evidence.last().map(|receipt| receipt.seq) else {
+        return;
+    };
+    let signer = ReceiptSigner::load_or_create(&harness.settings_manager.agent_dir())
+        .expect("receipt signer");
+    let mut context = ReceiptContext::for_session(&harness.session.session_id(), "child", workdir);
+    context.bind_work(
+        uid,
+        result.work_id.0,
+        &result.run_id.as_ref().expect("run").0,
+    );
+    for evidence in &mut result.evidence {
+        evidence.signed_receipt = Some(signer.sign(&evidence.binding(&context)));
+    }
+    result.receipt_scopes.push(WorkReceiptScope {
+        first_seq: 1,
+        last_seq,
+        context,
+    });
 }
 
 fn init_git_repo(path: &Path, file: &str) {
@@ -120,21 +158,13 @@ async fn submitted_work(harness: &Harness, workdir: &Path, evidence: Vec<WorkEvi
         .expect("create work");
     let store = harness.session.durable_work_store().expect("store");
     let request = request(header.work_id, workdir);
+    let mut run = WorkRecord::new(request.clone(), harness.session.session_id(), None, None, 1);
+    run.worker_session_ids = vec!["child".into()];
+    store.begin_run(run).await.expect("begin");
+    let mut result = success_result(&request, evidence);
+    sign_result(harness, &mut result, &header.work_uid, workdir);
     store
-        .begin_run(WorkRecord::new(
-            request.clone(),
-            harness.session.session_id(),
-            None,
-            None,
-            1,
-        ))
-        .await
-        .expect("begin");
-    store
-        .finish(
-            &harness.session.session_id(),
-            &success_result(&request, evidence),
-        )
+        .finish(&harness.session.session_id(), &result)
         .await
         .expect("finish");
     header.work_id
@@ -178,6 +208,7 @@ async fn a_rechecked_success_claim_is_accepted_and_bound_to_the_git_revision() {
         init_git_repo(workdir.path(), "artifact.txt");
         let harness = create_harness(HarnessOptions {
             continuity: Some(work_continuity(&state.path().join("continuity"))),
+            settings_manager: Some(work_settings(state.path(), workdir.path())),
             ..Default::default()
         })
         .await;
@@ -254,6 +285,7 @@ async fn persisted_agent_tool_result_verifies_in_worktree_with_capped_unrelated_
 
         let harness = create_harness(HarnessOptions {
             continuity: Some(work_continuity(&state.path().join("continuity"))),
+            settings_manager: Some(work_settings(state.path(), &checkout)),
             ..Default::default()
         }).await;
         let criteria = vec!["file:isolated.txt exists".to_owned(), "tests_passed:cargo test".to_owned()];
@@ -294,6 +326,7 @@ async fn persisted_agent_tool_result_verifies_in_worktree_with_capped_unrelated_
             delta: None,
             delta_error: None,
         });
+        sign_result(&harness, &mut result, &created.work_uid, &worktree);
         store.finish(&session_id, &result).await.unwrap();
 
         let decision = harness.session.verify_work(created.work_id).await.unwrap();
@@ -311,67 +344,202 @@ async fn modified_signed_receipts_are_rejected_even_when_the_raw_digests_match()
         let state = tempfile::tempdir().expect("state");
         let workdir = tempfile::tempdir().expect("workdir");
         init_git_repo(workdir.path(), "artifact.txt");
-        let agent_dir = state.path().join("agent");
-        let paths = ConfigPaths {
-            system_dir: state.path().join("system"),
-            managed_settings: state.path().join("managed.json"),
-            enterprise_settings: state.path().join("enterprise.json"),
-            user_settings: agent_dir.join("settings.json"),
-        };
-        let settings = SettingsManager::create_with_config_paths(
-            workdir.path().to_str().unwrap(),
-            agent_dir.to_str().unwrap(),
-            Default::default(),
-            &paths,
-        );
         let harness = create_harness(HarnessOptions {
+            settings_manager: Some(work_settings(state.path(), workdir.path())),
             temp_dir: Some(workdir),
             continuity: Some(work_continuity(&state.path().join("continuity"))),
-            settings_manager: Some(settings),
             ..Default::default()
         })
         .await;
-        let definition = builtin_agent_definitions()
-            .into_iter()
-            .find(|definition| definition.name == "general-purpose")
-            .unwrap();
-        let runtime = harness
+        let cwd = harness.temp_dir.path();
+        let created = harness
             .session
-            .prepare_subagent(
-                definition,
-                SubagentRuntimeOptions {
-                    isolation: Some(IsolationMode::Shared),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        runtime
-            .dispatch_tool(
-                "read-1",
-                "read",
-                serde_json::json!({"path": "artifact.txt"}),
-            )
+            .create_work("inspect artifact", vec!["file:artifact.txt exists".into()])
             .await
             .unwrap();
-        let mut evidence = WorkEvidence::from(&runtime.receipts()[0]);
-        let signed = evidence
-            .signed_receipt
-            .as_ref()
-            .expect("dispatch signature");
-        assert_eq!(signed.receipt_id, "read-1");
-
-        let cwd = harness.temp_dir.path();
-        let work_id = submitted_work(&harness, cwd, vec![evidence.clone()]).await;
-        let decision = harness.session.verify_work(work_id).await.unwrap();
-        assert_eq!(decision.verdict, WorkVerdict::Accepted, "{decision:?}");
-
+        let request = request(created.work_id, cwd);
+        let store = harness.session.durable_work_store().unwrap();
+        let session_id = harness.session.session_id();
+        store
+            .begin_run(WorkRecord::new(request.clone(), &session_id, None, None, 1))
+            .await
+            .unwrap();
+        let mut result = success_result(&request, vec![verified_evidence("artifact.txt")]);
+        sign_result(&harness, &mut result, &created.work_uid, cwd);
         let rewritten_output = serde_json::json!("forged content");
-        evidence.output_sha256 = sha256_json(&rewritten_output);
-        evidence.output = Some(rewritten_output);
-        let work_id = submitted_work(&harness, cwd, vec![evidence]).await;
-        let decision = harness.session.verify_work(work_id).await.unwrap();
+        result.evidence[0].output_sha256 = sha256_json(&rewritten_output);
+        result.evidence[0].output = Some(rewritten_output);
+        store.finish(&session_id, &result).await.unwrap();
+        let decision = harness.session.verify_work(created.work_id).await.unwrap();
         assert_eq!(decision.verdict, WorkVerdict::Rejected, "{decision:?}");
         assert_eq!(decision.evidence_mismatches, 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn receipts_cannot_be_replayed_across_work_repository_and_session() {
+    use kiana_session::subagent::WorkState;
+    use kiana_session::work_ops::{CheckWorkOutcome, verify_work_header};
+
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        init_git_repo(checkout.path(), "artifact.txt");
+        init_git_repo(other.path(), "artifact.txt");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            settings_manager: Some(work_settings(state.path(), checkout.path())),
+            ..Default::default()
+        })
+        .await;
+        let work_id = submitted_work(
+            &harness,
+            checkout.path(),
+            vec![verified_evidence("artifact.txt")],
+        )
+        .await;
+        let store = harness.session.durable_work_store().unwrap();
+        let session_id = harness.session.session_id();
+        let header = store
+            .load_work(&session_id, work_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let agent_dir = harness.settings_manager.agent_dir();
+        let check = |header, cwd| verify_work_header(header, Some(cwd), None, &agent_dir, true);
+        assert_eq!(
+            check(&header, checkout.path()).status,
+            CheckWorkOutcome::Pass
+        );
+        assert_eq!(check(&header, other.path()).status, CheckWorkOutcome::Fail);
+
+        let mut other_work = header.clone();
+        other_work.work_uid = "different-work-uid".into();
+        assert_eq!(
+            check(&other_work, checkout.path()).status,
+            CheckWorkOutcome::Fail
+        );
+
+        let mut other_session = header.clone();
+        let run = other_session.runs.values_mut().next().unwrap();
+        run.parent_session_id = "different-parent".into();
+        assert_eq!(
+            check(&other_session, checkout.path()).status,
+            CheckWorkOutcome::Fail
+        );
+
+        let mut other_child = header.clone();
+        let run = other_child.runs.values_mut().next().unwrap();
+        let WorkState::Terminal { result, .. } = &mut run.state else {
+            panic!("terminal run")
+        };
+        let context = &mut result.receipt_scopes[0].context;
+        context.child_session_id = "different-child".into();
+        let signer = ReceiptSigner::load_or_create(&agent_dir).unwrap();
+        let item = &mut result.evidence[0];
+        item.signed_receipt = Some(signer.sign(&item.binding(context)));
+        assert!(
+            kiana_session::subagent::verify::verify_work_at_agent_dir(result, &agent_dir).verified
+        );
+        assert_eq!(
+            check(&other_child, checkout.path()).status,
+            CheckWorkOutcome::Fail
+        );
+
+        let missing_checkout = state.path().join("missing-checkout");
+        let report = check(&header, &missing_checkout);
+        assert_eq!(
+            report.evidence.unwrap().evidence[0].detail,
+            "Work receipt workspace is unavailable"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn authenticated_failure_supersedes_a_pass_when_its_output_exceeds_the_cap() {
+    use kiana_session::subagent::result::{
+        EVIDENCE_RAW_CAP_BYTES, ReceiptAccumulator, ReceiptStatus, SubagentStreamChunk,
+    };
+    use kiana_session::work_ops::{CheckWorkOutcome, verify_work_header};
+    use serde_json::json;
+
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(state.path())),
+            settings_manager: Some(work_settings(state.path(), state.path())),
+            ..Default::default()
+        })
+        .await;
+        let criteria = vec!["tests_passed:cargo test".to_owned()];
+        let created = harness
+            .session
+            .create_work("run tests", criteria.clone())
+            .await
+            .unwrap();
+        let cwd = harness.temp_dir.path();
+        let mut request = request(created.work_id, cwd);
+        request.acceptance_criteria = criteria;
+        let store = harness.session.durable_work_store().unwrap();
+        let session_id = harness.session.session_id();
+        store
+            .begin_run(WorkRecord::new(request.clone(), &session_id, None, None, 1))
+            .await
+            .unwrap();
+        let mut receipts = ReceiptAccumulator::new();
+        for (id, output, status) in [
+            (
+                "pass",
+                "test result: ok. 1 passed; 0 failed".to_owned(),
+                ReceiptStatus::Succeeded,
+            ),
+            (
+                "fail",
+                "x".repeat(EVIDENCE_RAW_CAP_BYTES + 1),
+                ReceiptStatus::Failed,
+            ),
+        ] {
+            receipts.observe_tool_started_with_origin(
+                id.into(),
+                "bash".into(),
+                &json!({"command": "cargo test"}),
+                true,
+            );
+            receipts.observe(&SubagentStreamChunk::ToolCallFinished {
+                tool_call_id: id.into(),
+                output: json!(output),
+                status,
+            });
+        }
+        let mut result = success_result(
+            &request,
+            receipts.receipts().iter().map(WorkEvidence::from).collect(),
+        );
+        assert!(result.evidence[1].output.is_none());
+        sign_result(&harness, &mut result, &created.work_uid, cwd);
+        store.finish(&session_id, &result).await.unwrap();
+
+        let header = store
+            .load_work(&session_id, created.work_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let proof = verify_work_header(
+            &header,
+            Some(cwd),
+            None,
+            &harness.settings_manager.agent_dir(),
+            true,
+        );
+        assert_eq!(proof.status, CheckWorkOutcome::Fail);
+        assert_eq!(proof.criteria[0].code, "recorded_tests_failed");
+        assert!(proof.criteria[0].detail.contains("status=failed"));
+        assert_eq!(proof.evidence.unwrap().unverifiable, 1);
         harness.cleanup();
     })
     .await;

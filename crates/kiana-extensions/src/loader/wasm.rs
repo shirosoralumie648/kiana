@@ -1,7 +1,7 @@
 //! QuickJS 的 `WebAssembly` 绑定。通过 `webassembly` 特性安装在 Node 兼容层。
 //!
-//! Wasmtime 负责编译、链接、实例化、值转换和执行。JS 助手通过真正的 class 提供
-//! `Module`、`Instance` 等接口，并包装导出的函数、内存、表和全局变量。
+//! Wasmtime 负责编译、链接、实例化、值转换和执行。原生 class 提供 `Module` 与
+//! `Instance`，私有 JS 助手包装导出的内存、表和全局变量。
 //! `compile` / `instantiate` 通过 Promise 返回结果与错误。
 //!
 //! 每个实例有独立的 store。导出值共享 `Rc<InstanceData>`，只能在创建实例的
@@ -13,21 +13,23 @@
 //! `HEAPU8` 的写入不会写回 Wasm。独立的 `Memory` 构造、`customSections`、
 //! `Global` / `Table` 构造器及引用类型尚未支持。
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::sync::LazyLock;
 use std::time::Instant;
 
 use kiana_ext_api::ExtensionCapabilities;
 use rquickjs::class::Trace;
-use rquickjs::function::{Opt, Rest};
-use rquickjs::{ArrayBuffer, Class, Ctx, Function, JsLifetime, Object, Value};
+use rquickjs::function::{Constructor, Opt, Rest};
+use rquickjs::{
+    ArrayBuffer, Class, Ctx, Exception, Function, JsLifetime, Object, Persistent, TypedArray, Value,
+};
 use wasmtime::{
     Engine, Extern, ExternType, Func, FuncType, Global, Instance, Memory, Module, Ref, Store,
     Table, Val, ValType,
 };
 
-use crate::engine::{EngineResult, JsEngine, JsErrorKind, take_exception};
+use crate::engine::{EngineResult, EngineShared, JsEngine, JsErrorKind, take_exception};
 mod budget;
 use budget::{WasmBudget, WasmStore, start_call};
 
@@ -48,81 +50,76 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
     Engine::new(&config).expect("configured WebAssembly engine")
 });
 
-/// JS 侧辅助函数（全局 `__kiana_wasm`）。
-///
-/// 需要 JS 这一层的原因：Rust 闭包不能充当 JS constructor；访问器属性（`buffer`、
-/// `value`）、Promise 与多返回值数组用 JS 表达最直接。成员：
-///
-/// - `bytes`：`ArrayBuffer` / `ArrayBufferView` → 普通数组（Rust 侧再收成 `Vec<u8>`）；
-/// - `promisify`：为 `compile` / `instantiate` 把结果和异常转换成 Promise；
-/// - `memory` / `global`：用 Rust 闭包拼出导出对象；`table`：只接收长度快照（数字），
-///   返回占位对象；
-/// - `error`：按名字构造 `Error`（见 `throw_wasm_error`）；
-/// - `Instance` / `Memory`：`WebAssembly.Instance` / `WebAssembly.Memory` 的 JS class；
-/// - `instance`：`Instance` 构造器调用的 Rust 实例化入口（由 `install_in_ctx` 填充）；
-/// - `makeInstance`：用 `Object.create` 造出 `instanceof Instance` 的实例（给
-///   `WebAssembly.instantiate` 用，不经过构造器）。
-///
-/// `Memory` 的构造器总是抛 `LinkError`（独立内存不支持）；`table()` 返回占位对象：
-/// `get` 恒 `undefined`、`set` 空操作、`grow` 返回创建时的长度。
-const HELPERS_JS: &str = r#"
-globalThis.__kiana_wasm = {
-    bytes(value) {
-        if (value instanceof ArrayBuffer) {
-            return Array.from(new Uint8Array(value));
+const MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIVE_INSTANCES: usize = 32;
+const MAX_STORE_MEMORIES: usize = 1;
+const MAX_STORE_TABLES: usize = 8;
+const HELPERS_SLOT: &str = "kiana.webassembly.helpers";
+
+/// Private format conversions and JS wrappers retained by the Rust host.
+const HELPERS_JS: &str = include_str!("../../js/wasm_helpers.js");
+
+#[derive(Clone)]
+struct WasmHost {
+    engine: Weak<EngineShared>,
+    live_instances: Rc<Cell<usize>>,
+    budget: WasmBudget,
+}
+
+impl WasmHost {
+    fn new<'js>(
+        engine: &JsEngine,
+        ctx: &Ctx<'js>,
+        helpers: &Object<'js>,
+        budget: WasmBudget,
+    ) -> Self {
+        // The engine releases its slots before destroying the QuickJS runtime.
+        // Native function closures must hold only a weak lookup of the helper.
+        engine.put_persistent(HELPERS_SLOT, Persistent::save(ctx, helpers.clone()));
+        Self {
+            engine: engine.weak_shared(),
+            live_instances: Rc::new(Cell::new(0)),
+            budget,
         }
-        if (ArrayBuffer.isView(value)) {
-            return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    }
+
+    fn helpers<'js>(&self, ctx: &Ctx<'js>) -> EngineResult<Object<'js>> {
+        let helpers = self.engine.upgrade().and_then(|engine| {
+            engine
+                .persistents
+                .borrow()
+                .get(HELPERS_SLOT)?
+                .downcast_ref::<Persistent<Object<'static>>>()
+                .cloned()
+        });
+        helpers
+            .ok_or_else(|| Exception::throw_message(ctx, "WebAssembly host is no longer active"))?
+            .restore(ctx)
+    }
+}
+
+struct InstancePermit(Rc<Cell<usize>>);
+
+impl InstancePermit {
+    fn acquire(ctx: &Ctx<'_>, live_instances: &Rc<Cell<usize>>) -> EngineResult<Self> {
+        let count = live_instances.get();
+        if count >= MAX_LIVE_INSTANCES {
+            return Err(throw_wasm_error(
+                ctx,
+                "LinkError",
+                "WebAssembly live instance limit exceeded",
+            ));
         }
-        throw new TypeError("WebAssembly: Argument 0 must be a BufferSource");
-    },
-    promisify(operation) {
-        return async (...args) => operation(...args);
-    },
-    memory(getBuffer, grow) {
-        return {
-            get buffer() { return getBuffer(); },
-            grow,
-        };
-    },
-    global(getValue, setValue) {
-        return {
-            get value() { return getValue(); },
-            set value(v) { setValue(v); },
-        };
-    },
-    table(length) {
-        return {
-            length,
-            get() { return undefined; },
-            set() {},
-            grow() { return length; },
-        };
-    },
-    error(name, message) {
-        const error = new Error(message);
-        error.name = name;
-        return error;
-    },
-    Instance: class Instance {
-        constructor(module, imports) {
-            this.exports = globalThis.__kiana_wasm.instance(module, imports);
-        }
-    },
-    makeInstance(exports) {
-        const instance = Object.create(globalThis.__kiana_wasm.Instance.prototype);
-        instance.exports = exports;
-        return instance;
-    },
-    Memory: class Memory {
-        constructor(_descriptor) {
-            const error = new Error("WebAssembly.Memory: standalone memories are not supported");
-            error.name = "LinkError";
-            throw error;
-        }
-    },
-};
-"#;
+        live_instances.set(count + 1);
+        Ok(Self(Rc::clone(live_instances)))
+    }
+}
+
+impl Drop for InstancePermit {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
 
 /// 可数值化的 wasm 值类型（引用类型不支持）。
 ///
@@ -177,77 +174,54 @@ fn kind_name(ty: &ExternType) -> &'static str {
     }
 }
 
-/// 构造一个带名字的 JS 错误并作为异常抛出（`CompileError` / `LinkError` / `RuntimeError`）。
-///
-/// 名字由 `__kiana_wasm.error(name, message)` 设到 `Error.name` 上，因此 JS 侧
-/// `error instanceof Error` 成立、`error.name` 可区分；helper 不可用时退回
-/// `Exception::throw_message`（只剩 message）。调用点还使用 `TypeError`（参数类型错误，
-/// 见 `module_from_value`）。
-///
-/// 返回 `rquickjs::Error::Exception`（成功路径上 `ctx.throw` 已调用 `JS_Throw`）；
-/// 调用方用 `?` 返回它，rquickjs 再把它变成抛给 JS 的异常。
 fn throw_wasm_error<'js>(
     ctx: &Ctx<'js>,
     name: &str,
     message: impl Into<String>,
 ) -> rquickjs::Error {
     let message = message.into();
-    let make = ctx
-        .globals()
-        .get::<_, Object>("__kiana_wasm")
-        .and_then(|helpers| helpers.get::<_, Function>("error"));
-    let Ok(make) = make else {
-        return rquickjs::Exception::throw_message(ctx, &message);
-    };
-    match make.call::<_, Value>((name, message)) {
-        Ok(value) => ctx.throw(value),
+    let error = Exception::from_message(ctx.clone(), &message).and_then(|error| {
+        error.as_object().set("name", name)?;
+        Ok(error)
+    });
+    match error {
+        Ok(error) => error.throw(),
         Err(error) => error,
     }
 }
 
-/// 把 JS 的 BufferSource 转成 wasm 字节。
-///
-/// 转换在 JS 里做（`__kiana_wasm.bytes`）：`ArrayBuffer` 取整体，`ArrayBufferView` 按
-/// `byteOffset` / `byteLength` 取视图，其它值抛 `TypeError`。返回的 JS 数组在这里被收成
-/// `Vec<u8>`；helper 抛出的异常沿返回值上抛给调用方。
-fn wasm_module_bytes<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> EngineResult<Vec<u8>> {
-    let helpers: Object<'js> = ctx.globals().get("__kiana_wasm")?;
+fn wasm_module_bytes<'js>(
+    ctx: &Ctx<'js>,
+    helpers: &Object<'js>,
+    value: Value<'js>,
+) -> EngineResult<Vec<u8>> {
     let convert: Function<'js> = helpers.get("bytes")?;
-    convert.call((value,))
+    let view: TypedArray<'js, u8> = convert.call((value, MAX_MODULE_BYTES))?;
+    // No JavaScript runs while the engine's bytes are borrowed.
+    let bytes = unsafe { view.as_bytes() }
+        .ok_or_else(|| Exception::throw_type(ctx, "WebAssembly bytecode buffer is detached"))?;
+    if bytes.len() > MAX_MODULE_BYTES {
+        return Err(Exception::throw_range(
+            ctx,
+            "WebAssembly bytecode exceeds 16 MiB",
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
-/// `WebAssembly.Module` 的 JS 类。
-///
-/// 每个实例只是编译产物的一个句柄：字段 `Rc<Module>` 让多个 JS 包装对象可以指向同一份
-/// wasmtime 模块。`Trace` 派生负责告诉 GC 哪些字段是 JS 值，`#[qjs(skip_trace)]` 表明
-/// `module` 不是（它是 Rust 侧的 `Rc`，生命周期跟着这个对象走）。
-///
-/// Rust 侧公开面只有构造器；`exports` / `imports` 两个静态方法是在 `install_in_ctx`
-/// 里以函数属性挂到构造器上的，不是 Rust 方法。
+/// Compiled module shared by its JavaScript handles.
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class(rename = "Module")]
 pub struct JsWasmModule {
-    /// 编译产物（wasmtime `Module` 的共享句柄）；GC 不追踪，随本对象存活。
     #[qjs(skip_trace)]
     module: Rc<Module>,
 }
 
-#[rquickjs::methods]
-impl JsWasmModule {
-    /// `new WebAssembly.Module(bufferSource)`。
-    ///
-    /// 参数是任意 BufferSource；先经 `wasm_module_bytes` 取字节，再编译到进程级 `ENGINE`。
-    /// 编译失败抛 `CompileError`，message 用 wasmtime 的 `{error:#}`（带错误链）。构造是
-    /// 同步的，不返回 Promise。
-    #[qjs(constructor)]
-    fn new<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> EngineResult<Self> {
-        let bytes = wasm_module_bytes(&ctx, bytes)?;
-        let module = Module::new(&ENGINE, &bytes)
-            .map_err(|error| throw_wasm_error(&ctx, "CompileError", format!("{error:#}")))?;
-        Ok(JsWasmModule {
-            module: Rc::new(module),
-        })
-    }
+#[derive(Trace, JsLifetime)]
+#[rquickjs::class(rename = "Instance")]
+struct JsWasmInstance {
+    #[qjs(skip_trace)]
+    _data: Rc<InstanceData>,
 }
 
 /// 从 JS 值取回 `WebAssembly.Module` 背后的 wasmtime 模块。
@@ -282,6 +256,7 @@ fn module_from_value<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> EngineResult<Rc
 struct InstanceData {
     store: RefCell<Store<WasmStore>>,
     instance: Instance,
+    _permit: InstancePermit,
 }
 
 /// 把 wasmtime 值转成 JS 值。
@@ -529,7 +504,7 @@ fn export_func<'js>(
 
 /// 导出内存 → JS 对象（`buffer` 读取当前内存的拷贝；`grow` 增长页数）。
 ///
-/// `__kiana_wasm.memory` 生成带 `buffer` 访问器的对象。每次读 `buffer` 都把
+/// JS helper 生成带 `buffer` 访问器的对象。每次读 `buffer` 都把
 /// `memory.data(&store)` 的当前内容 `to_vec()` 进新的 `ArrayBuffer`，因此：
 ///
 /// - 写 `buffer` 不回写 wasm 内存（即模块文档的“内存不共享”）；
@@ -543,8 +518,8 @@ fn export_memory<'js>(
     ctx: &Ctx<'js>,
     data: &Rc<InstanceData>,
     memory: Memory,
+    helpers: &Object<'js>,
 ) -> EngineResult<Object<'js>> {
-    let helpers: Object<'js> = ctx.globals().get("__kiana_wasm")?;
     let make: Function<'js> = helpers.get("memory")?;
     let get_buffer = {
         let data = Rc::clone(data);
@@ -584,13 +559,14 @@ fn export_memory<'js>(
 /// 导出全局变量 → JS 对象（`value` getter/setter）。
 ///
 /// 先读声明的内容类型；非数值类型在包装期就抛 `LinkError`（不会等到读值）。getter /
-/// setter 由 `__kiana_wasm.global` 挂成访问器，每次进出 store；setter 按声明类型
+/// setter 由 JS helper 挂成访问器，每次进出 store；setter 按声明类型
 /// `js_to_val`，设置失败抛 `RuntimeError`。借用冲突时抛
 /// `RuntimeError: WebAssembly instance is busy`。
 fn export_global<'js>(
     ctx: &Ctx<'js>,
     data: &Rc<InstanceData>,
     global: Global,
+    helpers: &Object<'js>,
 ) -> EngineResult<Value<'js>> {
     let content = {
         let store = data.store.borrow();
@@ -603,7 +579,6 @@ fn export_global<'js>(
             "unsupported WebAssembly global type",
         ));
     };
-    let helpers: Object<'js> = ctx.globals().get("__kiana_wasm")?;
     let make: Function<'js> = helpers.get("global")?;
     let getter = {
         let data = Rc::clone(data);
@@ -655,10 +630,35 @@ fn instantiate<'js>(
     ctx: &Ctx<'js>,
     module: &Module,
     imports: Option<&Object<'js>>,
-    budget: WasmBudget,
-) -> EngineResult<(Rc<InstanceData>, Object<'js>)> {
+    host: &WasmHost,
+) -> EngineResult<Class<'js, JsWasmInstance>> {
+    let permit = InstancePermit::acquire(ctx, &host.live_instances)?;
+    // StoreLimits counts declared resources, while we also allocate each import.
+    let required = module.resources_required();
+    let mut memories = required.num_memories as usize;
+    let mut tables = required.num_tables as usize;
+    for import in module.imports() {
+        match import.ty() {
+            ExternType::Memory(_) => memories += 1,
+            ExternType::Table(_) => tables += 1,
+            _ => {}
+        }
+    }
+    if memories > MAX_STORE_MEMORIES || tables > MAX_STORE_TABLES {
+        return Err(throw_wasm_error(
+            ctx,
+            "LinkError",
+            "WebAssembly store resource limit exceeded",
+        ));
+    }
+    let helpers = host.helpers(ctx)?;
+    let budget = host.budget;
     let limits = wasmtime::StoreLimitsBuilder::new()
+        .instances(1)
+        .memories(MAX_STORE_MEMORIES)
         .memory_size(budget.memory_size)
+        .tables(MAX_STORE_TABLES)
+        .table_elements(65_536)
         .build();
     let mut store = Store::new(
         &ENGINE,
@@ -687,6 +687,7 @@ fn instantiate<'js>(
     let data = Rc::new(InstanceData {
         store: RefCell::new(store),
         instance,
+        _permit: permit,
     });
 
     let exports = Object::new(ctx.clone())?;
@@ -708,11 +709,10 @@ fn instantiate<'js>(
                 };
                 export_func(ctx, &data, func, signature)?.into_value()
             }
-            Extern::Memory(memory) => export_memory(ctx, &data, memory)?.into_value(),
-            Extern::Global(global) => export_global(ctx, &data, global)?,
+            Extern::Memory(memory) => export_memory(ctx, &data, memory, &helpers)?.into_value(),
+            Extern::Global(global) => export_global(ctx, &data, global, &helpers)?,
             Extern::Table(table) => {
                 // 导出的表只暴露长度快照；get/set/grow 是占位实现（见 HELPERS_JS.table）。
-                let helpers: Object<'js> = ctx.globals().get("__kiana_wasm")?;
                 let make: Function<'js> = helpers.get("table")?;
                 let store = data.store.borrow();
                 let length = table.size(&*store) as f64;
@@ -722,7 +722,9 @@ fn instantiate<'js>(
         };
         exports.set(name, value)?;
     }
-    Ok((data, exports))
+    let instance = Class::instance(ctx.clone(), JsWasmInstance { _data: data })?;
+    instance.set("exports", exports)?;
+    Ok(instance)
 }
 
 fn instance_imports<'js>(
@@ -843,7 +845,7 @@ fn module_class_value<'js>(ctx: &Ctx<'js>, module: &Module) -> EngineResult<Valu
 ///
 /// 由 `loader::js_host::install` 在 Node shim 安装完成后调用（装配顺序第 4 步 /
 /// §9.2 第 5 步）。此时 `prelude_core` 已求值，但本模块不依赖 `__kiana`，只用自己
-/// 求值的 `__kiana_wasm`。
+/// 求值的私有 JS 助手。
 ///
 /// 幂等：全局 `WebAssembly` 已有定义（不是 `undefined` / `null`）时直接返回，不重复
 /// 求值 `HELPERS_JS`。否则在一个 `with_js` 事务里完成 `install_in_ctx` 的全部安装。
@@ -858,179 +860,161 @@ pub(super) fn install_with_capabilities(
     engine: &JsEngine,
     capabilities: &ExtensionCapabilities,
 ) -> EngineResult<()> {
-    engine.with_js(|ctx| install_in_ctx(&ctx, capabilities.into()))
+    engine.with_js(|ctx| install_in_ctx(engine, &ctx, capabilities.into()))
 }
 
-/// 在一个 JS 事务里安装 `WebAssembly`（[`install`] 的 `'js` 具体化版本）。
-///
-/// 安装顺序（全部同步）：
-///
-/// 1. 幂等检查；
-/// 2. 求值 `HELPERS_JS`，建立全局 `__kiana_wasm`；
-/// 3. 建 `WebAssembly` 对象挂到全局，并用 `Class::<JsWasmModule>::define` 定义
-///    `Module` 类（属性名来自 `#[rquickjs::class(rename = "Module")]`）；
-/// 4. 给 `Module` 构造器挂静态 `exports` / `imports`：分别返回 `{name, kind}` 与
-///    `{module, name, kind}` 数组；
-/// 5. 挂 `validate`（同步 bool）、`compile` / `instantiate`（返回已完成的 Promise）；
-/// 6. 把 `__kiana_wasm` 里的 JS class `Instance` / `Memory` 原样挂到 `WebAssembly` 上。
-///
-/// 构造器运行时按名字查 `__kiana_wasm.instance`；两步都在安装事务内同步完成，这里先
-/// 注册只是与构造器的查找目标保持一致（防御性顺序，不产生可观察差异）。
-fn install_in_ctx<'js>(ctx: &Ctx<'js>, budget: WasmBudget) -> EngineResult<()> {
+fn install_in_ctx<'js>(engine: &JsEngine, ctx: &Ctx<'js>, budget: WasmBudget) -> EngineResult<()> {
+    if ctx
+        .globals()
+        .get::<_, Option<Value>>("WebAssembly")?
+        .is_some()
     {
-        if ctx
-            .globals()
-            .get::<_, Option<Value>>("WebAssembly")?
-            .is_some_and(|value| !value.is_undefined())
-        {
-            return Ok(());
-        }
-        // 建立全局 `__kiana_wasm`；下面所有桥接函数都按名字从这里取。
-        ctx.eval::<(), _>(HELPERS_JS)?;
+        return Ok(());
+    }
+    let helpers: Object<'js> = ctx.eval(HELPERS_JS)?;
+    let host = WasmHost::new(engine, ctx, &helpers, budget);
+    let wasm = Object::new(ctx.clone())?;
+    install_module_constructor(ctx, &wasm, &host)?;
 
-        // 先挂全局对象，再把类与静态方法写进它（`Class::define` 的属性名来自 rename）。
-        let wasm = Object::new(ctx.clone())?;
-        ctx.globals().set("WebAssembly", wasm.clone())?;
-        Class::<JsWasmModule>::define(&wasm)?;
-        let module_constructor: Function<'js> = wasm.get("Module")?;
-        // `WebAssembly.Module.exports(module)`：条目形状 `{ name, kind }`。
-        module_constructor.set(
-            "exports",
-            Function::new(
-                ctx.clone(),
-                |ctx: Ctx<'js>, module: Value<'js>| -> EngineResult<Value<'js>> {
-                    let module = module_from_value(&ctx, &module)?;
-                    let array = rquickjs::Array::new(ctx.clone())?;
-                    for (index, export) in module.exports().enumerate() {
-                        let entry = Object::new(ctx.clone())?;
-                        entry.set("name", export.name().to_owned())?;
-                        entry.set("kind", kind_name(&export.ty()))?;
-                        array.set(index, entry)?;
-                    }
-                    Ok(array.into_value())
-                },
-            )?,
-        )?;
-        module_constructor.set(
-            "imports",
-            Function::new(
-                ctx.clone(),
-                |ctx: Ctx<'js>, module: Value<'js>| -> EngineResult<Value<'js>> {
-                    let module = module_from_value(&ctx, &module)?;
-                    let array = rquickjs::Array::new(ctx.clone())?;
-                    for (index, import) in module.imports().enumerate() {
-                        let entry = Object::new(ctx.clone())?;
-                        entry.set("module", import.module().to_owned())?;
-                        entry.set("name", import.name().to_owned())?;
-                        entry.set("kind", kind_name(&import.ty()))?;
-                        array.set(index, entry)?;
-                    }
-                    Ok(array.into_value())
-                },
-            )?,
-        )?;
-
-        // `WebAssembly.validate(bytes)`。
-        // 只回答“能否编译”，不抛错：连参数不是 BufferSource 的 TypeError 也被
-        // `ctx.catch()` 取走清空并返回 false，调用方拿不到失败原因。
-        wasm.set(
-            "validate",
-            Function::new(ctx.clone(), |ctx: Ctx<'js>, bytes: Value<'js>| -> bool {
-                match wasm_module_bytes(&ctx, bytes) {
+    let validate_host = host.clone();
+    wasm.set(
+        "validate",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, bytes: Value<'js>| -> bool {
+                let result = validate_host
+                    .helpers(&ctx)
+                    .and_then(|helpers| wasm_module_bytes(&ctx, &helpers, bytes));
+                match result {
                     Ok(bytes) => Module::validate(&ENGINE, &bytes).is_ok(),
                     Err(_) => {
                         let _ = ctx.catch();
                         false
                     }
                 }
-            })?,
-        )?;
+            },
+        )?,
+    )?;
 
-        let helpers: Object<'js> = ctx.globals().get("__kiana_wasm")?;
-        install_async_methods(ctx, &wasm, &helpers, budget)?;
+    let instance_host = host.clone();
+    let instance = Constructor::new_class::<JsWasmInstance, _, _>(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, module: Value<'js>, imports: Opt<Value<'js>>| {
+            let module = module_from_value(&ctx, &module)?;
+            let imports = imports.0.and_then(Value::into_object);
+            instantiate(&ctx, &module, imports.as_ref(), &instance_host)
+        },
+    )?;
+    wasm.set("Instance", instance)?;
+    wasm.set("Memory", helpers.get::<_, Function>("Memory")?)?;
+    install_async_methods(ctx, &wasm, &helpers, host)?;
+    ctx.globals().set("WebAssembly", wasm)
+}
 
-        // `Instance` / `Memory` 由 HELPERS_JS 的真实 JS class 提供（Rust 闭包不是
-        // constructor，`new WebAssembly.Instance(...)` 会抛 "not a constructor"）。
-        // 先注册 `__kiana_wasm.instance`（构造器运行时按名字查它），再暴露两个 class。
-        helpers.set(
-            "instance",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      module: Value<'js>,
-                      imports: Opt<Value<'js>>|
-                      -> EngineResult<Object<'js>> {
-                    let module = module_from_value(&ctx, &module)?;
-                    let imports = imports.0.and_then(|value| value.as_object().cloned());
-                    let (_, exports) = instantiate(&ctx, &module, imports.as_ref(), budget)?;
-                    Ok(exports)
-                },
-            )?,
-        )?;
-        wasm.set("Instance", helpers.get::<_, Function>("Instance")?)?;
-        wasm.set("Memory", helpers.get::<_, Function>("Memory")?)?;
-        Ok(())
-    }
+fn install_module_constructor<'js>(
+    ctx: &Ctx<'js>,
+    wasm: &Object<'js>,
+    host: &WasmHost,
+) -> EngineResult<()> {
+    let module_host = host.clone();
+    let constructor = Constructor::new_class::<JsWasmModule, _, _>(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, source: Value<'js>| {
+            let helpers = module_host.helpers(&ctx)?;
+            let module = compile_module(&ctx, &helpers, source)?;
+            module_class_value(&ctx, &module)
+        },
+    )?;
+    constructor.set(
+        "exports",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, module: Value<'js>| -> EngineResult<Value<'js>> {
+                let module = module_from_value(&ctx, &module)?;
+                let array = rquickjs::Array::new(ctx.clone())?;
+                for (index, export) in module.exports().enumerate() {
+                    let entry = Object::new(ctx.clone())?;
+                    entry.set("name", export.name().to_owned())?;
+                    entry.set("kind", kind_name(&export.ty()))?;
+                    array.set(index, entry)?;
+                }
+                Ok(array.into_value())
+            },
+        )?,
+    )?;
+    constructor.set(
+        "imports",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, module: Value<'js>| -> EngineResult<Value<'js>> {
+                let module = module_from_value(&ctx, &module)?;
+                let array = rquickjs::Array::new(ctx.clone())?;
+                for (index, import) in module.imports().enumerate() {
+                    let entry = Object::new(ctx.clone())?;
+                    entry.set("module", import.module().to_owned())?;
+                    entry.set("name", import.name().to_owned())?;
+                    entry.set("kind", kind_name(&import.ty()))?;
+                    array.set(index, entry)?;
+                }
+                Ok(array.into_value())
+            },
+        )?,
+    )?;
+    wasm.set("Module", constructor)
+}
+
+fn compile_module<'js>(
+    ctx: &Ctx<'js>,
+    helpers: &Object<'js>,
+    source: Value<'js>,
+) -> EngineResult<Module> {
+    let bytes = wasm_module_bytes(ctx, helpers, source)?;
+    Module::new(&ENGINE, &bytes)
+        .map_err(|error| throw_wasm_error(ctx, "CompileError", format!("{error:#}")))
 }
 
 fn install_async_methods<'js>(
     ctx: &Ctx<'js>,
     wasm: &Object<'js>,
     helpers: &Object<'js>,
-    budget: WasmBudget,
+    host: WasmHost,
 ) -> EngineResult<()> {
     let promisify: Function<'js> = helpers.get("promisify")?;
+    let compile_host = host.clone();
     let compile = Function::new(
         ctx.clone(),
-        |ctx: Ctx<'js>, bytes: Value<'js>| -> EngineResult<Value<'js>> {
-            let bytes = wasm_module_bytes(&ctx, bytes)?;
-            let module = Module::new(&ENGINE, &bytes)
-                .map_err(|error| throw_wasm_error(&ctx, "CompileError", format!("{error:#}")))?;
+        move |ctx: Ctx<'js>, bytes: Value<'js>| -> EngineResult<Value<'js>> {
+            let helpers = compile_host.helpers(&ctx)?;
+            let module = compile_module(&ctx, &helpers, bytes)?;
             module_class_value(&ctx, &module)
         },
     )?;
     wasm.set("compile", promisify.call::<_, Function>((compile,))?)?;
-    // `WebAssembly.instantiate(source, imports)`：source 是 `WebAssembly.Module`
-    // 实例时复用它，否则按字节编译。返回形状按规范：Module → Instance 对象，字节 →
-    // `{ module, instance }`。链接或实例化失败时拒绝 Promise。
     let instantiate_async = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
               source: Value<'js>,
               imports: Opt<Value<'js>>|
               -> EngineResult<Value<'js>> {
-            let imports = imports.0.and_then(|value| value.as_object().cloned());
-            // 判定只看“能否取回 JsWasmModule 实例”；其它任何值都当字节处理。
-            let from_bytes = Class::<JsWasmModule>::from_value(&source).is_err();
-            let module = if from_bytes {
-                let bytes = wasm_module_bytes(&ctx, source)?;
-                Module::new(&ENGINE, &bytes)
-                    .map_err(|error| throw_wasm_error(&ctx, "CompileError", error.to_string()))?
-            } else {
-                (*module_from_value(&ctx, &source)?).clone()
-            };
-            // Rust 侧只保留 exports：实例（含 store）由导出值里的 Rc 闭包续命。
-            let (_, exports) = instantiate(&ctx, &module, imports.as_ref(), budget)?;
-            let helpers: Object<'js> = ctx.globals().get("__kiana_wasm")?;
-            let make: Function<'js> = helpers.get("makeInstance")?;
-            let instance: Object<'js> = make.call((exports,))?;
-            let result = if from_bytes {
-                let wrapper = Object::new(ctx.clone())?;
-                wrapper.set("module", module_class_value(&ctx, &module)?)?;
-                wrapper.set("instance", instance)?;
-                wrapper.into_value()
-            } else {
-                instance.into_value()
-            };
-            Ok(result)
+            let imports = imports.0.and_then(Value::into_object);
+            if let Ok(module) = Class::<JsWasmModule>::from_value(&source) {
+                let module = Rc::clone(&module.borrow().module);
+                return Ok(instantiate(&ctx, &module, imports.as_ref(), &host)?.into_value());
+            }
+
+            let helpers = host.helpers(&ctx)?;
+            let module = compile_module(&ctx, &helpers, source)?;
+            let instance = instantiate(&ctx, &module, imports.as_ref(), &host)?;
+            let wrapper = Object::new(ctx.clone())?;
+            wrapper.set("module", module_class_value(&ctx, &module)?)?;
+            wrapper.set("instance", instance)?;
+            Ok(wrapper.into_value())
         },
     )?;
     wasm.set(
         "instantiate",
         promisify.call::<_, Function>((instantiate_async,))?,
-    )?;
-
-    Ok(())
+    )
 }
 
 #[cfg(test)]

@@ -2858,7 +2858,10 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
     let args_sha256 = sha256_bytes(kiana_json::stringify(&arguments).as_bytes());
     let output_sha256 = sha256_bytes(kiana_json::stringify(&original_output).as_bytes());
     work_d1_e2e_runtime().block_on(async {
+        use kiana_session::receipt::{ReceiptContext, ReceiptSigner, WorkReceiptScope};
         let store = work_d1_e2e_store(&workspace);
+        let signer = ReceiptSigner::load_or_create(&workspace.root.path().join("agent"))
+            .expect("verification fixture signer");
         for (id, output) in [
             (1, Some(original_output)),
             (2, Some(json!("altered fixture output"))),
@@ -2875,7 +2878,7 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     ..Default::default()
                 },
             );
-            let result = WorkResult {
+            let mut result = WorkResult {
                 protocol: request.protocol,
                 work_id: request.work_id,
                 run_id: Some(request.run_id.clone()),
@@ -2894,6 +2897,7 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     host_builtin: Some(true),
                     signed_receipt: None,
                 }],
+                receipt_scopes: Vec::new(),
                 session_file: None,
                 isolation: None,
                 review_gate: None,
@@ -2901,9 +2905,32 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                 finished_at_ms: 2,
             };
             store
-                .begin(WorkRecord::new(request, WORK_D1_E2E_SESSION, None, None, 1))
+                .begin(WorkRecord::new(
+                    request.clone(),
+                    WORK_D1_E2E_SESSION,
+                    None,
+                    None,
+                    1,
+                ))
                 .await
                 .expect("persist verification fixture Run");
+            let uid = store
+                .work_uid(WORK_D1_E2E_SESSION, request.work_id)
+                .await
+                .unwrap();
+            let mut context = ReceiptContext::for_session(
+                WORK_D1_E2E_SESSION,
+                "verify-worker",
+                &workspace.project(),
+            );
+            context.bind_work(&uid, request.work_id.0, &request.run_id.0);
+            let evidence = &mut result.evidence[0];
+            evidence.signed_receipt = Some(signer.sign(&evidence.binding(&context)));
+            result.receipt_scopes.push(WorkReceiptScope {
+                first_seq: 1,
+                last_seq: 1,
+                context,
+            });
             assert!(matches!(
                 store
                     .finish(WORK_D1_E2E_SESSION, &result)

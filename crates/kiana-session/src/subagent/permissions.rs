@@ -13,6 +13,7 @@
 //! 是否弹审批卡；本模块绝不把 `Ask` 当允许。
 
 mod authorization;
+mod safety;
 mod standing_grant;
 
 use std::collections::BTreeMap;
@@ -24,6 +25,8 @@ use kiana_policy::{
     PermissionRequest, RuleDecision,
 };
 use kiana_resources::mcp_annotations::apply_mcp_annotations;
+
+use crate::workspace_confinement::WorkspaceConfinement;
 
 use super::canonical_tool::{CanonicalToolId, ToolPattern, ToolPermissionSet};
 
@@ -93,6 +96,7 @@ pub struct SubagentPermissionContext {
     mode: PermissionMode,
     approval: SubagentApprovalMode,
     workspace_root: PathBuf,
+    confinement: Option<WorkspaceConfinement>,
     /// 父会话快照的 MCP 工具 annotations：destructive/openWorld 必须强制 Ask，
     /// readOnly 只在 read-only 模式放宽。子代理不能因为绕开父会话的请求管线而丢失
     /// 这层收紧。
@@ -139,6 +143,7 @@ impl SubagentPermissionContext {
             mode,
             approval,
             workspace_root,
+            confinement: None,
             mcp_annotations: BTreeMap::new(),
         }
     }
@@ -192,15 +197,8 @@ impl SubagentPermissionContext {
                 ),
             };
         }
-        // ADR-005 Stage 1：凭据路径地板不依赖权限引擎；只有显式 bypass 才跳过。
-        if !self.mode.is_bypass()
-            && let Some(reason) = kiana_policy::request_floor_denial(
-                request,
-                std::slice::from_ref(&self.workspace_root),
-                false,
-            )
-        {
-            return SubagentPermissionDecision::Deny { reason };
+        if let Some(refusal) = self.boundary_refusal(request) {
+            return refusal;
         }
         let Some(engine) = &self.engine else {
             return SubagentPermissionDecision::Allow {

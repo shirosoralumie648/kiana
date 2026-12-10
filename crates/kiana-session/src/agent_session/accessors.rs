@@ -451,6 +451,12 @@ impl AgentSession {
         if self.core.side_active() {
             return Err(AgentSessionError::other(side::SIDE_TOOLS_DENIED));
         }
+        if let Some(reason) = self
+            .core
+            .workspace_tool_confinement_refusal(name, args.clone())
+        {
+            return Err(AgentSessionError::other(reason));
+        }
         let definition = self
             .get_tool_definition(name)
             .ok_or_else(|| AgentSessionError::Other(format!("Tool not found: {name}")))?;

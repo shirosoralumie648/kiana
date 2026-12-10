@@ -34,6 +34,7 @@ const HOME_DENY_PREFIXES: &[&str] = &[
     ".gnupg",
     ".kube",
     ".kiana/keys",
+    ".cache/kiana/codemode",
     ".kiana/agent/keys",
     ".config/gh",
     ".config/gcloud",
@@ -281,6 +282,8 @@ mod tests {
             "/Users/Alice/.AWS/Credentials",
             "/Users/Alice/.Config/Kiana/auth.json",
             "/users/alice/.KIANA/agent/AUTH.JSON",
+            "/Users/Alice/.cache/kiana/codemode/v1/fixture.cwasm",
+            "/Users/Alice/.kiana/keys/codemode-cache.key",
             "/Users/Alice/Other/.ENV",
             "/Users/Alice/Other/.Env.Production",
         ] {

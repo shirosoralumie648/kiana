@@ -8,8 +8,7 @@ use kiana_agent_core::types::{
     BoxFuture, ConcurrencySafety,
 };
 use kiana_policy::{
-    PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest,
-    PermissionRule, RuleDecision, sensitive_path_reason,
+    PermissionDecision, PermissionEngine, PermissionMode, PermissionRequest, sensitive_path_reason,
 };
 use kiana_sandbox::{
     ExecutionPolicy, SandboxManager, SandboxPolicy, ToolInput, default_protected_subpaths,
@@ -28,49 +27,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::fleet::{AgentConfiguration, scope};
+use crate::subagent::runtime::remap_unreadable_path;
 use crate::subagent::{SubagentParentContext, ToolPool};
-
-pub(super) fn bind_permission_root(policy: &mut PermissionPolicy, source: &Path, root: &Path) {
-    policy.workspace_roots = vec![root.into()];
-    if source == root {
-        return;
-    }
-    let canonical_source = std::fs::canonicalize(source).ok();
-    let rules = policy
-        .rules
-        .iter()
-        .filter_map(|rule| {
-            let PermissionRule::PathPrefix {
-                prefix,
-                actions,
-                decision,
-                reason,
-            } = rule
-            else {
-                return None;
-            };
-            if *decision == RuleDecision::Allow {
-                return None;
-            }
-            let relative = [Some(source), canonical_source.as_deref()]
-                .into_iter()
-                .flatten()
-                .find_map(|base| {
-                    prefix
-                        .strip_prefix(base)
-                        .ok()
-                        .or_else(|| base.starts_with(prefix).then_some(Path::new("")))
-                })?;
-            Some(PermissionRule::PathPrefix {
-                prefix: root.join(relative),
-                actions: actions.clone(),
-                decision: *decision,
-                reason: reason.clone(),
-            })
-        })
-        .collect::<Vec<_>>();
-    policy.rules.extend(rules);
-}
 
 pub(super) async fn scoped_pool(
     parent: &SubagentParentContext,
@@ -362,34 +320,6 @@ fn scoped_policy(
     inherit_unreadable(
         SandboxPolicy::workspace_write_with_roots(writable).with_read_only_subpaths(protected),
     )
-}
-
-fn remap_unreadable_path(
-    path: &Path,
-    cwd: &Path,
-    source: &Path,
-    canonical_source: Option<&Path>,
-    root: &Path,
-) -> Vec<PathBuf> {
-    if source == root {
-        return Vec::new();
-    }
-    let mut remapped = Vec::new();
-    let absolute = cwd.join(path);
-    let canonical_path = std::fs::canonicalize(&absolute).ok();
-    for candidate in [Some(&absolute), canonical_path.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        for base in [Some(source), canonical_source].into_iter().flatten() {
-            if let Ok(relative) = candidate.strip_prefix(base) {
-                remapped.push(root.join(relative));
-            } else if base.starts_with(candidate) {
-                remapped.push(root.to_path_buf());
-            }
-        }
-    }
-    remapped
 }
 
 fn intersect_writable_roots(

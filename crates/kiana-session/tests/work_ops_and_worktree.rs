@@ -172,7 +172,11 @@ async fn projections_and_checks_are_offline_and_read_only() {
                     CheckExitCode::Unverifiable,
                     Some("path_outside_workdir"),
                 ),
-                ("4", CheckExitCode::Verified, None),
+                (
+                    "4",
+                    CheckExitCode::Unverifiable,
+                    Some("test_evidence_unverifiable"),
+                ),
                 (
                     "5",
                     CheckExitCode::Unverifiable,
@@ -180,8 +184,8 @@ async fn projections_and_checks_are_offline_and_read_only() {
                 ),
                 (
                     "6",
-                    CheckExitCode::VerificationFailed,
-                    Some("evidence_digest_mismatch"),
+                    CheckExitCode::Unverifiable,
+                    Some("test_evidence_unverifiable"),
                 ),
                 ("7", CheckExitCode::Unverifiable, Some("not_terminal")),
                 (

@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::setup::Output;
 
+mod settings;
+pub(crate) use settings::read_only_settings;
+
 const HELP: &str = "Usage: kiana sessions <command>
 
   list [--all] [--json]                 List sessions for this project or all projects
@@ -83,15 +86,7 @@ pub(crate) fn run_read_only(args: &[String], cwd: &str, agent_dir: &Path, output
         Ok(options) => options,
         Err(error) => return usage_error(&error, output),
     };
-    let settings = SettingsManager::create_with_policy_and_options(
-        cwd,
-        &agent_dir.to_string_lossy(),
-        kiana_config::settings::load_policy::SettingsLoadPolicy {
-            read_only: true,
-            ..Default::default()
-        },
-        Default::default(),
-    );
+    let settings = read_only_settings(cwd, agent_dir);
     let default_dir = match crate::app::resolve_session_dir(None, &settings) {
         Some(custom) => {
             options.all = false;

@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::types::ProviderEnv;
-use crate::utils::provider_env::get_provider_env_value;
+use crate::utils::provider_env::{allows_process_env, get_provider_env_value};
 
 // 三个基础凭据变量。顺序即发现顺序：AUTH_TOKEN 参与发现/状态，但 `get_env_api_key`
 // 会跳过它——适配器要用 `Authorization: Bearer` 而不是 `x-api-key` 发送它
@@ -118,6 +118,9 @@ pub fn reset_vertex_adc_credentials_cache() {
 /// 空字符串路径按“未给出”处理（`filter(|path| !path.is_empty())`），与模块文档的 `||`
 /// 语义一致。缓存锁中毒时取回内部值继续，不会因为别的线程 panic 而永久失败。
 fn has_vertex_adc_credentials(env: Option<&ProviderEnv>) -> bool {
+    if !allows_process_env(env) {
+        return false;
+    }
     let candidate = || {
         get_provider_env_value("GOOGLE_APPLICATION_CREDENTIALS", env)
             .map(PathBuf::from)

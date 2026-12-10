@@ -16,7 +16,8 @@ use kiana_config::settings::schema::{
     Settings, SteeringMode, TransportSetting, settings_schema_accepts, validate_settings_schema,
 };
 use kiana_config::settings::{
-    InMemorySettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
+    InMemorySettingsStorage, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
+    SettingsStorage,
 };
 use kiana_json::js_parse::parse;
 use serde_json::{Value, json};
@@ -396,9 +397,12 @@ async fn shell_migration_backup_and_rollback() {
     let old_bytes = b"{\n  \"shellPath\":\"/opt/bash\", \"shellCommandPrefix\": \"set -x\"\n}\n";
     fs::write(&settings_path, old_bytes).expect("write original settings");
     let open = || {
-        SettingsManager::create(
+        SettingsManager::create_with_options(
             project_dir.to_str().expect("utf-8 project dir"),
             agent_dir.to_str().expect("utf-8 agent dir"),
+            SettingsManagerCreateOptions {
+                project_trusted: Some(true),
+            },
         )
     };
 

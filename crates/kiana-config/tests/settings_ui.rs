@@ -6,10 +6,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kiana_config::settings::SettingsManager;
 use kiana_config::settings::schema::Settings;
 use kiana_config::settings::strict::{parse_strict_settings, strict_settings_schema};
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use serde_json::{Value, json};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
 
 fn settings_from(value: Value) -> Settings {
     serde_json::from_value(value).expect("settings parse")
@@ -49,9 +53,10 @@ impl TestDirs {
     }
 
     fn manager(&self) -> SettingsManager {
-        SettingsManager::create(
+        SettingsManager::create_with_options(
             self.project_dir.to_str().expect("utf-8 path"),
             self.agent_dir.to_str().expect("utf-8 path"),
+            TRUSTED_PROJECT,
         )
     }
 }

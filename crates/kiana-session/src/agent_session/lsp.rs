@@ -3,13 +3,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use kiana_config::settings::SettingsManager;
-use kiana_tools::lsp::{LspConfig, LspServerManager, LspToolOptions, SharedLspBridge};
+use kiana_tools::lsp::{
+    DiscoveryPolicy, LspConfig, LspServerManager, LspToolOptions, SharedLspBridge,
+};
 use kiana_tools::path_utils::resolve_to_cwd;
 use sha2::{Digest, Sha256};
 
 use super::{AgentSession, Core, lock};
 
-type WorkspacePools = HashMap<(PathBuf, [u8; 32]), Weak<LspServerManager>>;
+type WorkspacePools = HashMap<(PathBuf, [u8; 32], bool), Weak<LspServerManager>>;
 
 static WORKSPACE_POOLS: OnceLock<Mutex<WorkspacePools>> = OnceLock::new();
 
@@ -61,6 +63,13 @@ fn workspace_lsp_options(
         LspToolOptions::default()
     };
     let cwd = workspace.to_str()?;
+    let trusted = settings.is_project_trusted();
+    let discovery_policy = if trusted {
+        DiscoveryPolicy::TrustedWorkspace
+    } else {
+        DiscoveryPolicy::SystemOnly
+    };
+    options.discovery_policy = discovery_policy;
     let root = resolve_to_cwd(".", cwd);
     let root = root.canonicalize().unwrap_or(root);
     // The order of server definitions matters when several servers handle the same file.
@@ -69,6 +78,7 @@ fn workspace_lsp_options(
         servers.map_or([0; 32], |servers| {
             Sha256::digest(kiana_json::stringify_native(servers)).into()
         }),
+        trusted,
     );
 
     let mut pools = lock(WORKSPACE_POOLS.get_or_init(Mutex::default));
@@ -76,10 +86,10 @@ fn workspace_lsp_options(
     options.manager = pools.get(&key).and_then(Weak::upgrade);
     if options.manager.is_none() {
         if servers.is_none() {
-            options.manager = Some(Arc::new(LspServerManager::new(
-                LspConfig::default(),
-                &key.0,
-            )));
+            options.manager = Some(Arc::new(
+                LspServerManager::new(LspConfig::default(), &key.0)
+                    .with_discovery_policy(discovery_policy),
+            ));
         }
         let bridge = options.shared_bridge(key.0.to_str().unwrap_or(cwd))?;
         pools.insert(key, Arc::downgrade(bridge.manager()));
@@ -156,6 +166,21 @@ mod tests {
         let first = AgentSession::lsp_bridge_for_workspace(workspace.path(), &settings).unwrap();
         let second = AgentSession::lsp_bridge_for_workspace(workspace.path(), &settings).unwrap();
         assert!(Arc::ptr_eq(first.manager(), second.manager()));
+    }
+
+    #[test]
+    fn workspace_pool_is_separate_for_trusted_and_untrusted_discovery() {
+        let workspace = tempfile::tempdir().unwrap();
+        let settings = SettingsManager::in_memory(Default::default());
+        let (trusted, first) = workspace_lsp_options(workspace.path(), &settings).unwrap();
+        assert_eq!(trusted.discovery_policy, DiscoveryPolicy::TrustedWorkspace);
+        settings.set_project_trusted(false);
+        let (untrusted, second) = workspace_lsp_options(workspace.path(), &settings).unwrap();
+        assert_eq!(untrusted.discovery_policy, DiscoveryPolicy::SystemOnly);
+        assert!(!Arc::ptr_eq(first.manager(), second.manager()));
+        settings.set_project_trusted(true);
+        let (_, restored) = workspace_lsp_options(workspace.path(), &settings).unwrap();
+        assert!(Arc::ptr_eq(first.manager(), restored.manager()));
     }
 
     #[test]

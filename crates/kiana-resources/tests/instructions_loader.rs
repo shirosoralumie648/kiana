@@ -961,9 +961,9 @@ async fn workspace_settings_cannot_assign_managed_instructions() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_user_profile_cannot_inherit_managed_file_from_project_profile() {
-    use kiana_config::settings::SettingsManager;
     use kiana_config::settings::layers::ConfigLayerSource;
     use kiana_config::settings::profiles::ProfileSelector;
+    use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 
     let dirs = TestDirs::new();
     let trusted = write_file(dirs.temp.path(), "managed/MANAGED.md", "user file");
@@ -990,7 +990,13 @@ async fn a_user_profile_cannot_inherit_managed_file_from_project_profile() {
     )
     .expect("configure inherited project profile");
 
-    let manager = SettingsManager::create(&path_string(&dirs.cwd), &path_string(&dirs.agent_dir));
+    let manager = SettingsManager::create_with_options(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        SettingsManagerCreateOptions {
+            project_trusted: Some(true),
+        },
+    );
     manager.set_profile_selector(ProfileSelector::from_inputs(
         Some("active".to_owned()),
         None,

@@ -10,6 +10,9 @@ use kiana_policy::hooks::HookTrust;
 #[cfg(test)]
 use kiana_sandbox::{SandboxDecision, SandboxPolicy, ToolInput};
 
+mod http_hooks;
+use http_hooks::http_hook_policy_from_settings;
+
 // ============================================================================
 // 配置层与执行策略接线
 // ============================================================================
@@ -437,46 +440,6 @@ pub(super) fn build_hook_runner(
             diagnostics.push(format!("failed to initialize hooks: {error}"));
             (None, diagnostics)
         }
-    }
-}
-
-/// 从合并后的 settings JSON 读取 HTTP hook 白名单。
-///
-/// - `allowedHttpHookUrls`：glob 数组；缺省表示不限制，`[]` 表示全部拒绝（与
-///   `allowedMcpServers` 的语义一致）。
-/// - `httpHookAllowedEnvVars`：全局环境变量白名单，与每个 hook 自己的
-///   `allowedEnvVars` 取交集。
-///
-/// 顶层键优先，其次 `security.*`。类型不符时忽略该键（settings 层的严格诊断负责
-/// 报告），但 `allowedHttpHookUrls: []` 是有效的“全部拒绝”。
-fn http_hook_policy_from_settings(settings: &JsonValue) -> HttpHookPolicy {
-    let security = settings.get("security");
-    let lookup = |name: &str| {
-        settings
-            .get(name)
-            .or_else(|| security.and_then(|security| security.get(name)))
-    };
-    let string_list = |value: Option<&JsonValue>| {
-        value.and_then(JsonValue::as_array).map(|items| {
-            items
-                .iter()
-                .filter_map(JsonValue::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-    };
-    let allowed_url_patterns = match string_list(lookup("allowedHttpHookUrls")) {
-        // 键缺省：不限制（`HttpHookPolicy` 的既有契约：空列表 = 允许所有）。
-        None => Vec::new(),
-        // 显式 `[]`：拒绝所有。`HttpHookPolicy` 没有单独的“已配置”布尔，用一个不可能
-        // 匹配任何 URL 的空模式表达 deny-all（参考实现同样把 `[]` 视为全部拒绝）。
-        Some(patterns) if patterns.is_empty() => vec![String::new()],
-        Some(patterns) => patterns,
-    };
-    let allowed_env_vars = string_list(lookup("httpHookAllowedEnvVars"));
-    HttpHookPolicy {
-        allowed_url_patterns,
-        allowed_env_vars,
     }
 }
 

@@ -251,6 +251,12 @@ impl Core {
             let Some(core) = core.upgrade() else {
                 return false;
             };
+            if lock(&core.workspace_confinement)
+                .as_ref()
+                .is_some_and(|confinement| !confinement.contains(path))
+            {
+                return false;
+            }
             let engine = lock(&core.permissions).clone();
             let allow_bypass = engine
                 .as_ref()
@@ -276,7 +282,7 @@ impl Core {
 
     /// 内建工具的构造选项：read/write/edit 共用会话读记录表，write/edit/bash 共用
     /// 同一份执行策略。
-    fn builtin_tool_options(&self, lsp: Option<LspToolOptions>) -> ToolsOptions {
+    pub(super) fn builtin_tool_options(&self, lsp: Option<LspToolOptions>) -> ToolsOptions {
         let diagnostics_on_edit = lsp.as_ref().and_then(|_| self.edit_diagnostics_bridge());
         let read_state = Arc::clone(&self.read_state);
         let (execution_policy, sandbox) = {
@@ -384,7 +390,7 @@ impl Core {
     /// `tools` 原始值读取（未知键保存在 `extra`，跨层合并按对象递归）。线格式与
     /// `ApplyPatchSettings::from_config` 完全一致（`tools.applyPatch.models` /
     /// `tools.apply_patch.models`）。
-    fn apply_patch_settings(&self) -> ApplyPatchSettings {
+    pub(super) fn apply_patch_settings(&self) -> ApplyPatchSettings {
         self.settings_manager
             .get_settings()
             .raw("tools")

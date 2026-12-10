@@ -61,6 +61,7 @@ pub mod work_engine;
 pub mod work_ops;
 pub mod work_pm_v2;
 pub mod workflow;
+mod workspace_confinement;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;

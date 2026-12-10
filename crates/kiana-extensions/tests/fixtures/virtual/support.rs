@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use kiana_extensions::engine::{self, JsEngine};
+use kiana_extensions::loader::js_host::JsHostConfig;
 use kiana_extensions::loader::resolver::{ModuleResolver, ResolverOptions};
 use kiana_extensions::virtual_modules;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -119,7 +120,7 @@ pub struct VirtualHarness {
 impl VirtualHarness {
     /// 建引擎并安装虚拟模块（permissive test resolver）。
     pub fn new() -> Self {
-        Self::build(false)
+        Self::build(false, &JsHostConfig::default())
     }
 
     /// 用**真实**的 [`ModuleResolver`] + `VirtualFs` 建引擎（与 loader-runtime 的装配一致）。
@@ -128,10 +129,14 @@ impl VirtualHarness {
     /// 宿主的 normalize 回调，所以安装期内部使用的 `kiana-virtual/helpers/*.js` 也必须是
     /// `VirtualFs` 里的条目（`Module::declare` 的模块缓存查找发生在规范化之后）。
     pub fn new_with_real_resolver() -> Self {
-        Self::build(true)
+        Self::build(true, &JsHostConfig::default())
     }
 
-    fn build(real_resolver: bool) -> Self {
+    pub fn with_host_config(config: &JsHostConfig) -> Self {
+        Self::build(false, config)
+    }
+
+    fn build(real_resolver: bool, config: &JsHostConfig) -> Self {
         let engine = JsEngine::new().expect("create engine");
         engine::install(&engine).expect("install prelude_core");
         // node-globals 单元在真实装配里先于虚拟模块安装（§9.2）；typebox 的 hashing 模块在顶层
@@ -152,7 +157,7 @@ impl VirtualHarness {
         } else {
             engine.set_loader(VirtualResolver, SourceLoader { sources });
         }
-        if let Err(error) = virtual_modules::install(&engine) {
+        if let Err(error) = virtual_modules::install_with_host_config(&engine, config) {
             let caught =
                 engine.with_js(|ctx| engine::take_exception(&ctx, engine::JsErrorKind::Host));
             panic!(

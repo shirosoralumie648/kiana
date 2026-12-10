@@ -2301,32 +2301,25 @@ fn register_provider_fallback(
 /// （不经过 `ctx.executeTool` / 嵌套调用管线）前的权限检查；返回 `Some(reason)` 表示拒绝。
 ///
 /// 闭包捕获 `Weak<Core>` 等非 `Send` 状态，因此只能在扩展 JS 所在的线程上使用：宿主在
-/// 绑定扩展运行时时安装，未安装（没有权限层）时这些路径保持原有行为。
+/// 绑定扩展运行时时安装。虚拟模块工具在未安装权限检查时拒绝执行。
 pub type ToolPermissionCheck =
-    Rc<dyn Fn(String, JsonValue) -> LocalBoxFuture<'static, Option<String>>>;
+    Rc<dyn Fn(String, JsonValue, Option<PathBuf>) -> LocalBoxFuture<'static, Option<String>>>;
 
-thread_local! {
-    static TOOL_PERMISSION_CHECK: RefCell<Option<ToolPermissionCheck>> = const { RefCell::new(None) };
-}
-
-/// 安装/清除权限钩子。必须在扩展 JS 运行的线程上调用。
+/// Update the permission hook on the currently installed extension engine.
 pub fn set_tool_permission_check(check: Option<ToolPermissionCheck>) {
-    let _ = TOOL_PERMISSION_CHECK.try_with(|slot| *slot.borrow_mut() = check);
+    if let Some(engine) = dispatch::current_engine() {
+        engine.set_tool_permission_check(check);
+    }
 }
 
-/// 运行权限钩子；未安装时返回 `None`（放行）。
+/// Return the permission check future when the calling engine has a hook.
 pub(crate) fn check_tool_permission(
+    check: Option<&ToolPermissionCheck>,
     name: &str,
     args: &JsonValue,
+    cwd: Option<PathBuf>,
 ) -> Option<LocalBoxFuture<'static, Option<String>>> {
-    TOOL_PERMISSION_CHECK
-        .try_with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|check| check(name.to_owned(), args.clone()))
-        })
-        .ok()
-        .flatten()
+    check.map(|check| check(name.to_owned(), args.clone(), cwd))
 }
 
 // ============================================================================
@@ -2839,34 +2832,4 @@ mod cwd_override_tests {
 }
 
 #[cfg(test)]
-mod permission_hook_tests {
-    use std::rc::Rc;
-
-    use super::*;
-
-    /// S0-E：扩展直连执行（`ctx.tools[i].execute`）在调用工具前必须运行会话安装的
-    /// 权限钩子；钩子返回原因时执行被拒绝。线程局部存储保证并行测试互不影响。
-    #[tokio::test(flavor = "current_thread")]
-    async fn tool_permission_hook_denies_before_execution() {
-        set_tool_permission_check(Some(Rc::new(|name: String, args: serde_json::Value| {
-            Box::pin(async move {
-                (name == "bash").then(|| {
-                    format!(
-                        "Permission denied: {}",
-                        args.get("command")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default()
-                    )
-                })
-            })
-        })));
-        let denied = check_tool_permission("bash", &serde_json::json!({"command": "rm -rf /"}))
-            .expect("hook installed");
-        assert_eq!(denied.await.as_deref(), Some("Permission denied: rm -rf /"));
-        let allowed = check_tool_permission("read", &serde_json::json!({"path": "x"}))
-            .expect("hook installed");
-        assert!(allowed.await.is_none(), "other tools are not denied");
-        set_tool_permission_check(None);
-        assert!(check_tool_permission("bash", &serde_json::json!({})).is_none());
-    }
-}
+mod permission_hook_tests;

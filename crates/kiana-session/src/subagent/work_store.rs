@@ -851,6 +851,9 @@ pub struct WorkRecord {
     pub run_id: RunId,
     /// 父会话 id。
     pub parent_session_id: String,
+    /// Worker sessions selected by the host when admitting this Run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_session_ids: Vec<String>,
     /// 父 turn id（当前没有稳定的 turn 身份时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn_id: Option<String>,
@@ -912,6 +915,7 @@ impl WorkRecord {
             work_id: request.work_id,
             run_id: request.run_id.clone(),
             parent_session_id: parent_session_id.into(),
+            worker_session_ids: Vec::new(),
             parent_turn_id,
             resumed_from: None,
             continuation_of: None,
@@ -1180,7 +1184,7 @@ impl WorkHeader {
             control: WorkControl::default(),
             // v1 没有 uid；用会话 + workId 生成确定性占位符，保证迁移前后读到的
             // uid 一致（迁移时不需要额外写入才能稳定）。
-            work_uid: format!("legacy:{}:{}", record.parent_session_id, record.work_id.0),
+            work_uid: super::work::legacy_work_uid(&record.parent_session_id, record.work_id),
             work_id: record.work_id,
             conversation_id: record.parent_session_id.clone(),
             owner_conversation_id: record.parent_session_id.clone(),
@@ -2410,6 +2414,17 @@ impl WorkStore for DurableWorkStore {
             .commit(&session_id, WorkOp::Begin(Box::new(record)))
             .await?;
         downcast::<WorkBegin>(value)
+    }
+
+    async fn work_uid(
+        &self,
+        parent_session_id: &str,
+        work_id: WorkId,
+    ) -> Result<String, WorkStoreError> {
+        self.load_work(parent_session_id, work_id)
+            .await?
+            .map(|header| header.work_uid)
+            .ok_or_else(|| WorkStoreError::new(format!("work {} does not exist", work_id.0)))
     }
 
     async fn attach_session(

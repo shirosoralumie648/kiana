@@ -103,7 +103,7 @@ pub struct SetOutcome {
 /// `SettingsManagerCreateOptions`。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettingsManagerCreateOptions {
-    /// `projectTrusted`（缺省 `true`）。
+    /// `projectTrusted`（文件与自定义存储缺省 `false`，内存构造器缺省 `true`）。
     pub project_trusted: Option<bool>,
 }
 

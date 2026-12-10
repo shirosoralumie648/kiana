@@ -74,7 +74,10 @@ use crate::settings::managed_mdm::{self, MdmPolicyReader, PlatformMdmPolicyReade
 use crate::settings::migrate_scope_value;
 use crate::settings::planning::resolve_plans_directory;
 use crate::settings::profiles::ProfileError;
-use crate::settings::schema::{CredentialsSettings, HttpSettings, Settings, normalized_hook_trust};
+use crate::settings::schema::{
+    CredentialsSettings, HTTP_HOOK_ALLOWLIST_KEYS, HttpHookSecuritySettings, HttpSettings,
+    Settings, normalized_hook_trust,
+};
 use crate::settings::strict::{
     APPLY_PATCH_FREEFORM_UNSUPPORTED, FieldSchema, SettingsRecord, Severity, StrictDiagnostic,
     StrictDiagnosticKind, TextPosition, TextRange, is_hook_trust_path, is_settings_record_path,
@@ -1444,6 +1447,7 @@ impl ConfigLayers {
             mut origins,
             default_tools_start_from_empty,
         } = merge;
+        policy_enforcement::apply_http_hook_allowlists(&mut value, &mut origins, &ordered);
 
         let policy_layers: Vec<_> = restrictions.iter().map(Cow::as_ref).collect();
         let rejected: Vec<_> = restrictions
@@ -1861,13 +1865,18 @@ fn merge_value_into(
         let known_fields = match path.as_str() {
             "http" => Some(HttpSettings::known_keys()),
             "credentials" => Some(CredentialsSettings::known_keys()),
+            "security" => Some(HttpHookSecuritySettings::known_keys()),
             _ => None,
         };
         let preserve_null = preserve_explicit_fields
             || path
                 .strip_prefix("http.")
                 .is_some_and(|key| HttpSettings::known_keys().contains(&key))
-            || path == "credentials.store";
+            || path == "credentials.store"
+            || is_http_hook_policy_key(&path)
+            || path
+                .strip_prefix("security.")
+                .is_some_and(|key| HTTP_HOOK_ALLOWLIST_KEYS.contains(&key));
         if overlay.is_null() && !preserve_null {
             if preserve_raw {
                 *base = Value::Null;
@@ -1911,7 +1920,9 @@ fn merge_value_into(
                         depth == 0 && !value.is_object() && SettingsRecord::from_key(key).is_some();
                     if preserve_raw
                         || preserve_explicit_fields
-                        || (depth == 0 && matches!(key.as_str(), "planning" | "sandbox"))
+                        || (depth == 0
+                            && (matches!(key.as_str(), "planning" | "sandbox")
+                                || is_http_hook_policy_key(key)))
                         || known_fields.is_some_and(|fields| fields.contains(&key.as_str()))
                         || (!value.is_null() && !is_metadata && !invalid_record)
                     {
@@ -1963,6 +1974,10 @@ fn merge_value_into(
             }
         }
     }
+}
+
+fn is_http_hook_policy_key(key: &str) -> bool {
+    key == "security" || HTTP_HOOK_ALLOWLIST_KEYS.contains(&key)
 }
 
 fn is_planning_path(path: &str) -> bool {

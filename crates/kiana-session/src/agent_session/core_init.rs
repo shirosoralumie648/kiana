@@ -433,6 +433,7 @@ impl Core {
             extension_runner: Mutex::new(None),
             extension_ui_context: Mutex::new(None),
             permissions: Mutex::new(permissions),
+            workspace_confinement: Mutex::new(None),
             permissions_disabled,
             auto_approve_ask: AtomicBool::new(false),
             external_permission_handler: Mutex::new(None),

@@ -1,9 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use kiana_config::settings::{
-    SettingsManager, SettingsManagerCreateOptions, load_policy::SettingsLoadPolicy,
-};
-
 use kiana_session_core::stats::{StatsError, StatsFilter, report_to_json};
 use kiana_session_core::stats_cache::StatsCache;
 use serde_json::json;
@@ -34,16 +30,11 @@ pub fn run(
         }
         Err(None) => return report_error(StatsError::InvalidRange, output),
     };
-    let settings = SettingsManager::create_with_policy_and_options(
+    let settings = crate::sessions_cli::read_only_settings(
         &std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .to_string_lossy(),
-        &agent_dir.to_string_lossy(),
-        SettingsLoadPolicy {
-            read_only: true,
-            ..SettingsLoadPolicy::default()
-        },
-        SettingsManagerCreateOptions::default(),
+        agent_dir,
     );
     let root = crate::app::all_sessions_root(agent_dir, &settings);
     let report = match StatsCache::new(agent_dir.join("stats-cache.json")).scan_with_cancel(

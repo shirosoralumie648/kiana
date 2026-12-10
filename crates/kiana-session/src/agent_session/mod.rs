@@ -160,7 +160,7 @@ use kiana_extensions::{
 };
 use kiana_policy::hooks::{
     HookAuditRecord, HookAuditSink, HookEvent, HookInput, HookOutcome, HookRegistry, HookRunner,
-    HookRunnerConfig, HookSource, HookTurnState, HooksConfig, HttpHookPolicy,
+    HookRunnerConfig, HookSource, HookTurnState, HooksConfig,
 };
 use kiana_policy::{
     ApprovalDecision, ApprovalScope, PERMISSION_PATHS_ARG, PermissionDecision, PermissionEngine,
@@ -438,6 +438,7 @@ pub(crate) struct Core {
     extension_ui_context: Mutex<Option<Arc<dyn ExtensionUiContext>>>,
     /// 权限引擎。`None` 表示未启用（默认；设置 `KIANA_PERMISSIONS` 后在构造时启用）。
     permissions: Mutex<Option<Arc<PermissionEngine>>>,
+    workspace_confinement: Mutex<Option<crate::workspace_confinement::WorkspaceConfinement>>,
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
     memory: Option<Arc<SessionMemory>>,

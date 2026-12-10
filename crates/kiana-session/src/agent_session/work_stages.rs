@@ -7,6 +7,12 @@ use super::*;
 
 use super::work_lifecycle::terminal_keeps_resume_anchor;
 
+#[derive(Default)]
+struct StagedReceipts {
+    entries: Vec<crate::subagent::ToolReceipt>,
+    scopes: Vec<crate::receipt::WorkReceiptScope>,
+}
+
 impl AgentSession {
     /// 顺序执行声明式 stage 流水线。
     ///
@@ -21,6 +27,8 @@ impl AgentSession {
     pub(super) async fn run_staged_work(
         &self,
         request: &crate::subagent::WorkRequest,
+        work_uid: &str,
+        worker_session_ids: &[String],
         definition: crate::agent_definition::AgentDefinition,
         runtime_options: crate::subagent::SubagentRuntimeOptions,
         prompt: String,
@@ -45,7 +53,7 @@ impl AgentSession {
         let mut artifacts: std::collections::BTreeMap<StageArtifact, kiana_ai::types::JsonValue> =
             std::collections::BTreeMap::new();
         let mut usage = SubagentUsage::default();
-        let mut receipts: Vec<crate::subagent::ToolReceipt> = Vec::new();
+        let mut receipts = StagedReceipts::default();
         let mut executions: Vec<crate::acceptance::ExecutionRecord> = Vec::new();
         // 工具派发时使用跨 stage 的序号，保留已签名序号及验收的执行顺序。
         let mut next_execution_seq = 1u64;
@@ -58,7 +66,8 @@ impl AgentSession {
         // staged review 的严重度门禁（ADR-009）：跨 stage 累积，收尾时统一应用。
         let mut review_gate = crate::subagent::stages::ReviewGateSummary::default();
 
-        for (index, stage) in stages.iter().enumerate() {
+        for (index, (stage, worker_session_id)) in stages.iter().zip(worker_session_ids).enumerate()
+        {
             // 取消/超时后不再为后续 stage 解析 owner、准备运行时。准备失败会被合成
             // 为 Failed，把已经发生的取消/超时改写成失败终态；这里直接按取消收尾，
             // 由 `finish_work_outcome` 决定最终是 Cancelled 还是 TimedOut。
@@ -149,7 +158,7 @@ impl AgentSession {
             };
             let mut options = runtime_options.clone();
             // 每个 stage 独立会话；调用方固定的 id 会在 stage 之间冲突。
-            options.session_id = None;
+            options.session_id = Some(worker_session_id.clone());
             options.sidechain_id = None;
             // stage 共享父 cwd（owner 的隔离声明已在上方校验为 shared）。
             options.isolation = Some(crate::subagent::IsolationMode::Shared);
@@ -161,7 +170,10 @@ impl AgentSession {
             options.acceptance_criteria = stage.exit_criteria.clone();
             options.yield_contract = Some(crate::subagent::stages::stage_yield_contract(stage));
             let runtime = match self.prepare_subagent(owner, options) {
-                Ok(runtime) => std::sync::Arc::new(runtime),
+                Ok(mut runtime) => {
+                    runtime.bind_work_receipts(work_uid, request);
+                    std::sync::Arc::new(runtime)
+                }
                 Err(error) => {
                     let terminal = SubagentTerminalState::failed(
                         Self::stage_run_error(&stage.name, error).to_string(),
@@ -229,7 +241,8 @@ impl AgentSession {
             if let Some(last) = outcome.receipts.last() {
                 next_receipt_seq = last.seq.saturating_add(1);
             }
-            receipts.extend(outcome.receipts.iter().cloned());
+            receipts.entries.append(&mut outcome.receipts);
+            receipts.scopes.append(&mut outcome.receipt_scopes);
             let stage_executions = execution_runtime.execution_records();
             if let Some(last) = stage_executions.last() {
                 next_execution_seq = last.receipt.seq.saturating_add(1);
@@ -450,7 +463,7 @@ impl AgentSession {
         outcome: Option<crate::subagent::SubagentRunOutcome>,
         terminal: Option<crate::subagent::SubagentTerminalState>,
         usage: crate::subagent::SubagentUsage,
-        receipts: Vec<crate::subagent::ToolReceipt>,
+        receipts: StagedReceipts,
         executions: &[crate::acceptance::ExecutionRecord],
         session_file: Option<String>,
         review_gate: &crate::subagent::stages::ReviewGateSummary,
@@ -467,6 +480,7 @@ impl AgentSession {
             messages: Vec::new(),
             usage,
             receipts: Vec::new(),
+            receipt_scopes: Vec::new(),
             output: None,
             acceptance: None,
             session_file: None,
@@ -485,7 +499,8 @@ impl AgentSession {
             None => outcome.terminal.usage = usage,
         }
         outcome.usage = usage;
-        outcome.receipts = receipts;
+        outcome.receipts = receipts.entries;
+        outcome.receipt_scopes = receipts.scopes;
         outcome.acceptance = Some(acceptance);
         outcome.session_file = session_file;
         outcome.review_gate = (!review_gate.is_empty()).then(|| review_gate.clone());

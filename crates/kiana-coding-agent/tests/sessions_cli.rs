@@ -175,6 +175,75 @@ fn sessions_commands_skip_invalid_settings_and_migration() {
 }
 
 #[test]
+fn session_commands_ignore_paths_and_retention_from_untrusted_projects() {
+    use kiana_config::trust::manager::ProjectTrustStore;
+
+    let workspace = Workspace::new();
+    let local = workspace.project_sessions().join("local.jsonl");
+    let old = old_session(&workspace, "old");
+    let old_bytes = fs::read(&old).unwrap();
+    let victim = workspace.root().join("victim").join("victim.jsonl");
+    for (path, id) in [(&local, "local"), (&victim, "victim")] {
+        let mut bytes = session(path, id, DATE, 3);
+        bytes.extend(b"{\n");
+        fs::write(path, bytes).unwrap();
+    }
+    let victim_bytes = fs::read(&victim).unwrap();
+    let project_config = workspace.cwd.join(".kiana/settings.json");
+    fs::create_dir(project_config.parent().unwrap()).unwrap();
+    fs::write(
+        project_config,
+        kiana_json::stringify(&serde_json::json!({
+            "sessionDir": victim.parent().unwrap(),
+            "sessionRetention": {"cleanupPeriodDays": 0, "trashFirst": false},
+        })),
+    )
+    .unwrap();
+
+    let list = || json_output(&workspace.run(&["sessions", "list", "--json"]));
+    assert_eq!(list().as_array().unwrap().len(), 2);
+    let store = ProjectTrustStore::new(workspace.agent.to_str().unwrap());
+    store
+        .set(workspace.cwd.to_str().unwrap(), Some(true))
+        .unwrap();
+    assert_eq!(list()[0]["path"], victim.to_str().unwrap());
+    fs::write(store.trust_path(), "invalid trust record").unwrap();
+
+    assert_eq!(list().as_array().unwrap().len(), 2);
+    let doctor = workspace.run(&["sessions", "doctor"]);
+    code(&doctor, 0);
+    let doctor_output = String::from_utf8(doctor.stdout).unwrap();
+    assert!(doctor_output.contains(local.to_str().unwrap()));
+    assert!(!doctor_output.contains(victim.to_str().unwrap()));
+    let repair = workspace.run(&["sessions", "repair", "--apply"]);
+    code(&repair, 0);
+    assert!(
+        String::from_utf8(repair.stdout)
+            .unwrap()
+            .contains(local.to_str().unwrap())
+    );
+    assert!(!fs::read(&local).unwrap().ends_with(b"{\n"));
+    let stats = workspace.run(&["stats", "--no-cache", "--json"]);
+    code(&stats, 0);
+    assert_eq!(json_output(&stats)["sessions"], 2);
+    let purge = workspace.run(&["sessions", "purge", "--apply"]);
+    code(&purge, 0);
+    let root = workspace.agent.join("sessions");
+    let archive = fs::read_dir(root.join(".trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!old.exists());
+    assert_eq!(
+        fs::read(archive.join(old.strip_prefix(root).unwrap())).unwrap(),
+        old_bytes
+    );
+    assert_eq!(fs::read(victim).unwrap(), victim_bytes);
+}
+
+#[test]
 fn sessions_subcommand_help() {
     let w = Workspace::new();
     let output = w.run(&["sessions", "--help"]);

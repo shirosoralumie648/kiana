@@ -7,6 +7,22 @@ use crate::{ExecutionPolicy, SandboxPolicy, SandboxToml, ToolInput};
 
 struct LockedDirectory(PathBuf);
 
+#[test]
+fn native_codemode_cache_and_keys_are_unreadable_by_default() {
+    let home = std::env::home_dir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let policy = ExecutionPolicy::new(SandboxPolicy::read_only(), workspace.path());
+    for path in [
+        home.join(".cache/kiana/codemode/v1/fixture.cwasm"),
+        home.join(".kiana/keys/codemode-cache.key"),
+    ] {
+        assert_eq!(
+            policy.resolve("read", &read(&path)).denial().unwrap().code,
+            "UNREADABLE_PATH"
+        );
+    }
+}
+
 impl Drop for LockedDirectory {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.0, Permissions::from_mode(0o700));

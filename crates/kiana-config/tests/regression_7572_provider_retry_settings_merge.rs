@@ -7,8 +7,12 @@
 use std::sync::Arc;
 
 use kiana_config::settings::{
-    InMemorySettingsStorage, ResolvedProviderRetrySettings, SettingsManager, SettingsScope,
-    SettingsStorage,
+    InMemorySettingsStorage, ResolvedProviderRetrySettings, SettingsManager,
+    SettingsManagerCreateOptions, SettingsScope, SettingsStorage,
+};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
 };
 
 // TS: "preserves global provider settings not overridden by the project"
@@ -30,8 +34,10 @@ fn preserves_global_provider_settings_not_overridden_by_the_project() {
         })
         .expect("seed project");
 
-    let settings_manager =
-        SettingsManager::from_storage(Arc::new(storage) as Arc<dyn SettingsStorage>);
+    let settings_manager = SettingsManager::from_storage_with_options(
+        Arc::new(storage) as Arc<dyn SettingsStorage>,
+        TRUSTED_PROJECT,
+    );
 
     assert_eq!(
         settings_manager.get_provider_retry_settings(),

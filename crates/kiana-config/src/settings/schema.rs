@@ -80,8 +80,14 @@ use super::strict::{
     validate_closed_schema, validate_known_schema,
 };
 
+mod http_hooks;
 mod memory;
 
+use http_hooks::validate_http_hook_security;
+pub(super) use http_hooks::{
+    HOOK_TRUST_HASH_PATTERN, HTTP_HOOK_ALLOWLIST_KEYS, is_hook_trust_hash, normalized_hook_trust,
+};
+pub use http_hooks::{HttpHookSecuritySettings, http_hook_allowlist};
 use memory::memory_schema;
 pub use memory::{
     MemoryExtractionSettings, MemoryLimitsSettings, MemoryRecallSettings, MemoryScopesSettings,
@@ -1332,27 +1338,6 @@ fn parse_profiles(value: Value) -> Option<IndexMap<String, Value>> {
     Some(entries.into_iter().collect())
 }
 
-pub(super) const HOOK_TRUST_HASH_PATTERN: &str = "^[0-9a-f]{64}$";
-
-pub(super) fn is_hook_trust_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-pub(super) fn normalized_hook_trust(value: &Value) -> Option<Value> {
-    let mut hashes: Vec<_> = value
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|hash| is_hook_trust_hash(hash))
-        .collect();
-    hashes.sort_unstable();
-    hashes.dedup();
-    Some(serde_json::json!(hashes))
-}
-
 settings_object! {
     @object
     /// User-supplied session retention overrides.
@@ -1554,6 +1539,9 @@ settings_object! {
         disable_all_hooks: bool = "disableAllHooks",
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
+        allowed_http_hook_urls: Vec<String> = "allowedHttpHookUrls",
+        http_hook_allowed_env_vars: Vec<String> = "httpHookAllowedEnvVars",
+        security: HttpHookSecuritySettings = "security" => closed_object::<HttpHookSecuritySettings>(),
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
@@ -1657,6 +1645,9 @@ settings_object! {
         disable_all_hooks: bool = "disableAllHooks",
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
+        allowed_http_hook_urls: Vec<String> = "allowedHttpHookUrls",
+        http_hook_allowed_env_vars: Vec<String> = "httpHookAllowedEnvVars",
+        security: HttpHookSecuritySettings = "security" => closed_object::<HttpHookSecuritySettings>(),
         sandbox: SandboxSettings = "sandbox",
         memory: MemorySettings = "memory" => memory_schema(),
         fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
@@ -1739,6 +1730,9 @@ pub fn settings_schema_accepts(value: &Value) -> bool {
 pub fn validate_settings_schema(value: &Value) -> Result<(), SettingsSchemaError> {
     validate_known_schema(value, &SettingsInput::schema())
         .map_err(|(path, message)| SettingsSchemaError::new(path, message))?;
+    if let Some(security) = value.get("security") {
+        validate_http_hook_security(security)?;
+    }
     if let Some(retention) = value.get("sessionRetention") {
         validate_session_retention(retention)?;
     }

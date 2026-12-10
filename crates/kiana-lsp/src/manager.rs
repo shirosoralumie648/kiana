@@ -92,7 +92,7 @@ impl LspServerManager {
         Self {
             config: Arc::new(config),
             workspace_root: std::path::absolute(&workspace_root).unwrap_or(workspace_root),
-            discovery_policy: DiscoveryPolicy::TrustedWorkspace,
+            discovery_policy: DiscoveryPolicy::SystemOnly,
             policy: ServerLifecyclePolicy::default(),
             servers: Arc::new(Mutex::new(IndexMap::new())),
             lifecycle: Arc::new(RwLock::new(())),

@@ -14,7 +14,10 @@ fn instances_start_with_bounded_fuel_and_memory() {
     });
     assert_eq!(budget.timeout, Duration::from_secs(5));
     engine.with_js(|ctx| {
-        let (instance, _) = instantiate(&ctx, &empty, None, budget).unwrap();
+        let host = test_host(&engine, &ctx, budget);
+        let wrapper = instantiate(&ctx, &empty, None, &host).unwrap();
+        let wrapper = wrapper.borrow();
+        let instance = &wrapper._data;
         let mut store = instance.store.borrow_mut();
         assert_eq!(store.get_fuel().unwrap(), 50_000_000);
         let memory =
@@ -43,7 +46,10 @@ fn restricted_configuration_caps_memory_fuel_and_execution_time() {
     )
     .unwrap();
     engine.with_js(|ctx| {
-        let (instance, _) = instantiate(&ctx, &module, None, budget).unwrap();
+        let host = test_host(&engine, &ctx, budget);
+        let wrapper = instantiate(&ctx, &module, None, &host).unwrap();
+        let wrapper = wrapper.borrow();
+        let instance = &wrapper._data;
         let mut store = instance.store.borrow_mut();
         let memory = instance.instance.get_memory(&mut *store, "memory").unwrap();
         assert!(memory.grow(&mut *store, 1).is_err());
@@ -65,4 +71,34 @@ fn restricted_configuration_caps_memory_fuel_and_execution_time() {
         let error = run.call(&mut *store, ()).unwrap_err();
         assert!(format!("{error:#}").contains("WebAssembly execution timed out"));
     });
+}
+
+#[test]
+fn store_counts_imported_and_declared_tables_and_caps_table_size() {
+    let engine = JsEngine::new().unwrap();
+    let budget = WasmBudget::from(&ExtensionCapabilities {
+        fuel: 1000,
+        timeout_ms: 100,
+        ..Default::default()
+    });
+    engine.with_js(|ctx| {
+        let host = test_host(&engine, &ctx, budget);
+        let imports: Object = ctx.eval("({m: {t: {}}})").unwrap();
+        let declarations = "(table 1 funcref) ".repeat(8);
+        let mixed = format!(r#"(module (import "m" "t" (table 1 funcref)) {declarations})"#);
+        let large = "(module (table 65537 funcref))";
+        for source in [&mixed, large] {
+            let module = Module::new(&ENGINE, source).unwrap();
+            assert!(instantiate(&ctx, &module, Some(&imports), &host).is_err());
+            let error = take_exception(&ctx, JsErrorKind::Host);
+            assert_eq!(error.name, "LinkError");
+            assert_eq!(host.live_instances.get(), 0);
+        }
+        let eight = Module::new(&ENGINE, format!("(module {declarations})")).unwrap();
+        assert!(instantiate(&ctx, &eight, None, &host).is_ok());
+    });
+}
+
+fn test_host(engine: &JsEngine, ctx: &Ctx<'_>, budget: WasmBudget) -> WasmHost {
+    WasmHost::new(engine, ctx, &ctx.eval(HELPERS_JS).unwrap(), budget)
 }

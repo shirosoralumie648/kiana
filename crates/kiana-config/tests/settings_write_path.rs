@@ -15,6 +15,10 @@ use kiana_config::settings::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
+
 const BEFORE_RENAME_FAILURE: &str = "injected failure before settings rename";
 
 struct TestFiles {
@@ -64,7 +68,7 @@ impl TestFiles {
         SettingsManager::create_with_config_paths(
             &self.project.to_string_lossy(),
             &self.agent.to_string_lossy(),
-            SettingsManagerCreateOptions::default(),
+            TRUSTED_PROJECT,
             &self.config_paths,
         )
     }
@@ -134,7 +138,7 @@ impl SettingsStorage for RecordingStorage {
 async fn write_setters_and_permissions_only_use_atomic_lock() {
     let files = TestFiles::new();
     let storage = Arc::new(RecordingStorage::new(&files, false));
-    let manager = SettingsManager::from_storage(storage.clone());
+    let manager = SettingsManager::from_storage_with_options(storage.clone(), TRUSTED_PROJECT);
     let reads_at_load = storage.read_calls.load(Ordering::Relaxed);
     assert!(reads_at_load > 0);
     assert_eq!(storage.atomic_calls.load(Ordering::Relaxed), 0);

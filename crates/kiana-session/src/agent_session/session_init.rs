@@ -1,6 +1,8 @@
 //! 构造 AgentSession，并装配运行时、扩展核心和工具状态。
 //! 会话构造入口与扩展绑定、重载流程使用这里的装配方法。
 
+mod tool_permission;
+
 use super::*;
 use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};
 use futures::FutureExt;
@@ -163,19 +165,7 @@ impl AgentSession {
             *lock(runner_ref) = Some(Arc::clone(&runner));
         }
         self.core.refresh_runner_shell_cwd();
-        // 扩展直接执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）绕过
-        // `before_tool_call`；把权限检查装到扩展 JS 所在的线程上。闭包只持有 `Weak`，
-        // 会话销毁后自然失效（此时扩展也不应再执行）。
-        let permission_core = Arc::downgrade(&self.core);
-        kiana_extensions::runner::set_tool_permission_check(Some(Rc::new(move |name, args| {
-            let core = permission_core.clone();
-            Box::pin(async move {
-                match core.upgrade() {
-                    Some(core) => core.tool_permission_refusal(name, args).await,
-                    None => Some("permission context is no longer available".to_string()),
-                }
-            })
-        })));
+        tool_permission::bind(&self.core);
         self.bind_extension_core(&runner);
         self.bind_mcp_sampling(&runner);
         self.apply_extension_bindings(&runner);

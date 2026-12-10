@@ -12,6 +12,113 @@ fn layer(source: ConfigLayerSource, value: serde_json::Value) -> ConfigLayer {
     ConfigLayer::new(source, value)
 }
 
+#[test]
+fn http_hook_policy_intersects_admin_lists_and_ignores_lower_trust_aliases() {
+    use ConfigLayerSource::{Enterprise, Local, Managed, Project, Session, System, User};
+
+    let layers = ConfigLayers::new()
+        .with_layer(layer(
+            System,
+            json!({
+                "security": {"allowedHttpHookUrls": ["system-only", "shared"]},
+                "httpHookAllowedEnvVars": ["KEEP", "DROP"],
+            }),
+        ))
+        .with_layer(layer(
+            Managed,
+            json!({
+                "allowedHttpHookUrls": ["managed-only", "shared"],
+                "security": {"httpHookAllowedEnvVars": []},
+            }),
+        ))
+        .with_layer(layer(
+            Enterprise,
+            json!({
+                "allowedHttpHookUrls": ["shared", "enterprise-only"],
+                "httpHookAllowedEnvVars": ["KEEP"],
+            }),
+        ));
+    for source in [User, Project, Local, Session] {
+        for security in [
+            json!({"allowedHttpHookUrls": [], "httpHookAllowedEnvVars": ["UNTRUSTED"]}),
+            json!(null),
+        ] {
+            let merged = layers
+                .clone()
+                .with_layer(layer(
+                    source,
+                    json!({
+                        "allowedHttpHookUrls": ["untrusted"],
+                        "httpHookAllowedEnvVars": ["UNTRUSTED"],
+                        "security": security,
+                    }),
+                ))
+                .resolve()
+                .unwrap();
+            assert_eq!(merged.value()["allowedHttpHookUrls"], json!(["shared"]));
+            assert_eq!(merged.value()["httpHookAllowedEnvVars"], json!([]));
+            assert_eq!(merged.origin("allowedHttpHookUrls"), Some(Enterprise));
+            assert!(
+                merged
+                    .value()
+                    .pointer("/security/allowedHttpHookUrls")
+                    .is_none()
+            );
+            assert!(
+                merged
+                    .value()
+                    .pointer("/security/httpHookAllowedEnvVars")
+                    .is_none()
+            );
+        }
+    }
+    let system_only = ConfigLayers::new()
+        .with_layer(layer(
+            System,
+            json!({"security": {"allowedHttpHookUrls": ["system"]}}),
+        ))
+        .with_layer(layer(User, json!({"allowedHttpHookUrls": ["user"]})))
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        system_only.value()["allowedHttpHookUrls"],
+        json!(["system"])
+    );
+    assert_eq!(system_only.origin("allowedHttpHookUrls"), Some(System));
+}
+
+#[test]
+fn malformed_policy_http_hook_allowlist_blocks_even_if_the_layer_is_rejected() {
+    use ConfigLayerSource::{Enterprise, Managed, System, User};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    for (policy, env) in [
+        (r#"{"allowedHttpHookUrls":"*"}"#, json!(["SAFE"])),
+        (r#"{"allowedHttpHookUrls":["shared", 1]}"#, json!(["SAFE"])),
+        (r#"{"allowedHttpHookUrls":null}"#, json!(["SAFE"])),
+        (r#"{"security":null}"#, json!([])),
+    ] {
+        std::fs::write(&path, policy).unwrap();
+        let managed = ConfigLayer::load_file(Managed, &path, LayerLoadMode::Strict)
+            .unwrap()
+            .unwrap();
+        assert!(managed.is_rejected(), "{policy}");
+        let merged = ConfigLayers::new()
+            .with_layer(layer(System, json!({"allowedHttpHookUrls": ["shared"]})))
+            .with_layer(managed)
+            .with_layer(layer(
+                Enterprise,
+                json!({"allowedHttpHookUrls": ["shared"]}),
+            ))
+            .with_layer(layer(User, json!({"httpHookAllowedEnvVars": ["SAFE"]})))
+            .resolve()
+            .unwrap();
+        assert_eq!(merged.value()["allowedHttpHookUrls"], json!([]), "{policy}");
+        assert_eq!(merged.value()["httpHookAllowedEnvVars"], env, "{policy}");
+    }
+}
+
 fn baseline_layers() -> ConfigLayers {
     use ConfigLayerSource::{
         Builtin, CliFlag, Enterprise, Local, Managed, Project, Session, System, User,

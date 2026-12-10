@@ -61,6 +61,12 @@ pub(super) async fn resolve_bedrock_credentials(
     if let Some(credentials) = &config.credentials {
         return Ok(credentials.clone());
     }
+    if !crate::utils::provider_env::allows_process_env(options.base.env.as_ref()) {
+        return Err(BedrockFailure::named(
+            "Error",
+            "Scoped provider requests require explicit Bedrock credentials",
+        ));
+    }
     let resolve = async {
         let resolved = resolve_credential_chain(config, options).await?;
         let lifetime = resolved.remaining_lifetime()?;

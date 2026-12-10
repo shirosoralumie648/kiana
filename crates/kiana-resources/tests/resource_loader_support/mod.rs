@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_extensions::engine::{self, JsEngine};
 use kiana_extensions::loader;
 use kiana_extensions::loader::js_host;
@@ -178,5 +179,14 @@ pub fn new_loader(
         ..Default::default()
     };
     mutate(&mut options);
+    options.settings_manager.get_or_insert_with(|| {
+        SettingsManager::create_with_options(
+            &options.cwd,
+            &options.agent_dir,
+            SettingsManagerCreateOptions {
+                project_trusted: Some(true),
+            },
+        )
+    });
     kiana_resources::loader::DefaultResourceLoader::new(options)
 }

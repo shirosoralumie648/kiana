@@ -9,7 +9,7 @@
   var webcrypto = globalThis.crypto;
 
   function randomBytes(size, callback) {
-    var bytes = Buffer.from(I.base64Decode(host.randomBytes(size | 0)));
+    var bytes = Buffer.from(I.base64Decode(host.randomBytes(size)));
     if (typeof callback === "function") {
       queueMicrotask(function () { callback(null, bytes); });
       return undefined;

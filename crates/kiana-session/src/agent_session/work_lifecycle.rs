@@ -2,6 +2,7 @@
 //! 子代理会话入口和分阶段执行使用这里的运行逻辑和辅助函数。
 
 mod background;
+mod receipt_identity;
 
 use super::*;
 
@@ -227,11 +228,9 @@ impl AgentSession {
         prompt: String,
         cancel: Option<tokio_util::sync::CancellationToken>,
         work_options: crate::subagent::WorkOptions,
-        launch: WorkLaunch,
+        mut launch: WorkLaunch,
     ) -> Result<crate::subagent::WorkRunOutcome, crate::subagent::SubagentError> {
         use crate::subagent::work::{SystemWorkClock, WorkClock, WorkEventKind, emit_work_event};
-        use crate::subagent::work_store::WorkBegin;
-
         let parent_session_id = record.parent_session_id.clone();
         let started_at_ms = record.created_at_ms;
         let clock: std::sync::Arc<dyn WorkClock> = work_options
@@ -249,28 +248,8 @@ impl AgentSession {
         );
         record.recovery_binding = Some(self.work_resume_binding(launch.definition()));
         let resumed_from = record.resumed_from;
-        if let Some(store) = &work_options.store {
-            match store
-                .begin(record)
-                .await
-                .map_err(work_store_subagent_error)?
-            {
-                WorkBegin::Started(_) => {}
-                WorkBegin::Existing(existing) => {
-                    return Err(crate::subagent::SubagentError::WorkAlreadyExists {
-                        work_id: existing.work_id.0,
-                        status: existing.status().to_string(),
-                        run_id: existing.run_id.0.clone(),
-                    });
-                }
-                WorkBegin::AlreadyResumed(existing) => {
-                    return Err(crate::subagent::SubagentError::WorkAlreadyResumed {
-                        resumed_from: resumed_from.map(|work_id| work_id.0).unwrap_or_default(),
-                        existing_work_id: existing.work_id.0,
-                    });
-                }
-            }
-        }
+        let worker_session_ids = launch.reserve_worker_sessions(&mut record);
+        begin_work(&work_options, record).await?;
 
         emit_work_event(
             &work_options.event_sink,
@@ -288,6 +267,29 @@ impl AgentSession {
                 profile: request.profile.clone(),
             },
         );
+
+        let work_uid = match &work_options.store {
+            Some(store) => match store.work_uid(&parent_session_id, request.work_id).await {
+                Ok(uid) => uid,
+                Err(error) => {
+                    return Self::finish_work_outcome(
+                        &work_options,
+                        &request,
+                        &parent_session_id,
+                        started_at_ms,
+                        &clock,
+                        &mut seq,
+                        Err(work_store_subagent_error(error)),
+                        &std::sync::atomic::AtomicBool::new(false),
+                        cancel.as_ref(),
+                        launch.resume_file(),
+                        resumed_from,
+                    )
+                    .await;
+                }
+            },
+            None => crate::subagent::work::legacy_work_uid(&parent_session_id, request.work_id),
+        };
 
         // Timeout cancels the worker token and leaves the lifecycle to record its terminal state.
         let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -316,6 +318,8 @@ impl AgentSession {
             let run = self
                 .run_staged_work(
                     &request,
+                    &work_uid,
+                    &worker_session_ids,
                     definition,
                     runtime_options,
                     prompt,
@@ -348,27 +352,18 @@ impl AgentSession {
         }
 
         let resume_file = launch.resume_file();
-        let model = match self.resolve_subagent_model(launch.definition()) {
-            Ok(model) => model,
-            Err(error) => {
-                return Self::finish_work_outcome(
-                    &work_options,
-                    &request,
-                    &parent_session_id,
-                    started_at_ms,
-                    &clock,
-                    &mut seq,
-                    Err(error),
-                    &timed_out,
-                    cancel.as_ref(),
-                    resume_file,
-                    resumed_from,
-                )
-                .await;
+        let prepared = self
+            .resolve_subagent_model(launch.definition())
+            .and_then(|model| {
+                launch
+                    .prepare(self, worker_session_ids.first().map(String::as_str))
+                    .map(|runtime| (model, runtime))
+            });
+        let (model, runtime) = match prepared {
+            Ok((model, mut runtime)) => {
+                runtime.bind_work_receipts(&work_uid, &request);
+                (model, std::sync::Arc::new(runtime))
             }
-        };
-        let runtime = match launch.prepare(self) {
-            Ok(runtime) => std::sync::Arc::new(runtime),
             Err(error) => {
                 return Self::finish_work_outcome(
                     &work_options,
@@ -454,6 +449,36 @@ impl AgentSession {
     }
 }
 
+async fn begin_work(
+    options: &crate::subagent::WorkOptions,
+    record: crate::subagent::WorkRecord,
+) -> Result<(), crate::subagent::SubagentError> {
+    use crate::subagent::work_store::WorkBegin;
+
+    let Some(store) = &options.store else {
+        return Ok(());
+    };
+    let resumed_from = record.resumed_from;
+    match store
+        .begin(record)
+        .await
+        .map_err(work_store_subagent_error)?
+    {
+        WorkBegin::Started(_) => Ok(()),
+        WorkBegin::Existing(existing) => Err(crate::subagent::SubagentError::WorkAlreadyExists {
+            work_id: existing.work_id.0,
+            status: existing.status().to_string(),
+            run_id: existing.run_id.0.clone(),
+        }),
+        WorkBegin::AlreadyResumed(existing) => {
+            Err(crate::subagent::SubagentError::WorkAlreadyResumed {
+                resumed_from: resumed_from.map(|work_id| work_id.0).unwrap_or_default(),
+                existing_work_id: existing.work_id.0,
+            })
+        }
+    }
+}
+
 /// 一次 Work 运行如何得到运行时：全新准备，或复用已有 transcript。
 /// `spawn_subagent_with_work` 与后台入口共用的预检结果。
 pub(super) struct PreparedWork {
@@ -503,8 +528,9 @@ impl WorkLaunch {
     fn prepare(
         self,
         session: &AgentSession,
+        expected_worker: Option<&str>,
     ) -> Result<crate::subagent::SubagentRuntime, crate::subagent::SubagentError> {
-        match self {
+        let runtime = match self {
             WorkLaunch::Fresh {
                 definition,
                 runtime_options,
@@ -524,7 +550,15 @@ impl WorkLaunch {
             WorkLaunch::Stages { .. } => Err(crate::subagent::SubagentError::Agent {
                 message: "staged work cannot prepare a single runtime".to_string(),
             }),
+        }?;
+        if expected_worker
+            .is_some_and(|expected| runtime.transcript_link().child_session_id != expected)
+        {
+            return Err(crate::subagent::SubagentError::ResumeMismatch {
+                message: "worker session does not match the admitted Work Run".into(),
+            });
         }
+        Ok(runtime)
     }
 }
 
@@ -728,11 +762,15 @@ pub(super) fn apply_work_timeout(
 
 #[test]
 fn evidence_as_execution_requires_host_builtin_shell_provenance() {
+    use crate::receipt::{ReceiptContext, ReceiptSigner};
     use crate::subagent::verify::evidence_as_execution;
+    let keys = tempfile::tempdir().expect("signing directory");
+    let signer = ReceiptSigner::load_or_create(keys.path()).expect("signer");
+    let context = ReceiptContext::for_session("parent", "child", keys.path());
     let make = |tool: &str, host_builtin: Option<bool>| {
         let arguments = serde_json::json!({ "command": "cargo test" });
         let output = serde_json::json!("test result: ok. 1 passed; 0 failed");
-        crate::subagent::WorkEvidence {
+        let mut evidence = crate::subagent::WorkEvidence {
             seq: 1,
             tool: tool.to_string(),
             tool_call_id: Some("call-1".to_string()),
@@ -743,13 +781,16 @@ fn evidence_as_execution_requires_host_builtin_shell_provenance() {
             status: "succeeded".to_string(),
             host_builtin,
             signed_receipt: None,
-        }
+        };
+        evidence.signed_receipt = Some(signer.sign(&evidence.binding(&context)));
+        evidence
     };
+    let convert = |evidence| evidence_as_execution(&evidence, &context, &signer.verifying_key());
 
-    assert!(evidence_as_execution(&make("bash", None)).is_none());
-    assert!(evidence_as_execution(&make("bash", Some(false))).is_none());
-    assert!(evidence_as_execution(&make("read", Some(true))).is_none());
-    let record = evidence_as_execution(&make("bash", Some(true)))
+    assert!(convert(make("bash", None)).is_none());
+    assert!(convert(make("bash", Some(false))).is_none());
+    assert!(convert(make("read", Some(true))).is_none());
+    let record = convert(make("bash", Some(true)))
         .expect("host built-in bash evidence must produce an execution record");
     assert!(record.verify());
     assert_eq!(record.tool, "bash");

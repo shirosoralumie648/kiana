@@ -127,17 +127,20 @@ async fn finds_local_venvs_and_in_tree_npm_links_without_path() {
         assert_eq!(commands, expected, "{source}");
     }
 
-    assert!(
-        discover_for_file_on_path(
-            Path::new("main.py"),
-            &workspace,
-            OsStr::new(""),
-            DiscoveryPolicy::SystemOnly,
-            |_| false,
-        )
-        .await
-        .is_empty()
-    );
+    for source in ["main.py", "packages/python/main.py", "main.ts"] {
+        assert!(
+            discover_for_file_on_path(
+                Path::new(source),
+                &workspace,
+                OsStr::new(""),
+                DiscoveryPolicy::default(),
+                |_| false,
+            )
+            .await
+            .is_empty(),
+            "{source}"
+        );
+    }
 }
 
 #[tokio::test]

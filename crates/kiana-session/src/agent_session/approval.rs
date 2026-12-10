@@ -518,6 +518,7 @@ impl Core {
                 usage: crate::subagent::WorkUsage::default(),
                 acceptance: None,
                 evidence: Vec::new(),
+                receipt_scopes: Vec::new(),
                 session_file: run.session_file().map(str::to_owned),
                 isolation: AgentSession::record_workspace_ownership(run)
                     .map(crate::subagent::WorkIsolation::from_workspace),

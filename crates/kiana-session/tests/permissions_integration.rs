@@ -15,7 +15,7 @@ use kiana_ai::providers::faux::{
 };
 use kiana_ai::types::{Message, StopReason};
 use kiana_config::settings::schema::Settings;
-use kiana_config::settings::{ConfigPaths, SettingsManager};
+use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions};
 use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRequest, PermissionRule,
     RuleDecision,
@@ -51,7 +51,14 @@ async fn create_local_approval_harness(
     .expect("write user settings");
 
     let cwd = project.path().to_string_lossy();
-    let manager = SettingsManager::create_with_config_paths(&cwd, &cwd, Default::default(), &paths);
+    let manager = SettingsManager::create_with_config_paths(
+        &cwd,
+        &cwd,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(true),
+        },
+        &paths,
+    );
     let harness = create_harness(HarnessOptions {
         settings_manager: Some(manager),
         ..Default::default()
@@ -498,7 +505,13 @@ async fn project_always_allow_fails_closed_when_project_settings_are_corrupt() {
                 &project.path().to_string_lossy(),
                 &agent.path().to_string_lossy(),
             ));
-        let manager = kiana_config::settings::SettingsManager::from_storage(Arc::clone(&storage));
+        let trusted = SettingsManagerCreateOptions {
+            project_trusted: Some(true),
+        };
+        let manager = kiana_config::settings::SettingsManager::from_storage_with_options(
+            Arc::clone(&storage),
+            trusted,
+        );
         let harness = create_harness(HarnessOptions {
             settings_manager: Some(manager),
             ..Default::default()
@@ -541,7 +554,8 @@ async fn project_always_allow_fails_closed_when_project_settings_are_corrupt() {
         );
 
         // 重启后规则不存在：新的 manager 仍然看不到 permissions，引擎重新询问。
-        let restarted = kiana_config::settings::SettingsManager::from_storage(storage);
+        let restarted =
+            kiana_config::settings::SettingsManager::from_storage_with_options(storage, trusted);
         assert!(restarted.project_permissions().is_none());
         let engine = PermissionEngine::from_settings_and_flags(
             project.path(),

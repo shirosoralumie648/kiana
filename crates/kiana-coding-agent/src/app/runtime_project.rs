@@ -89,10 +89,8 @@ pub(super) async fn prepare_runtime_project(
     if !should_resolve_project_trust && let Some(error) = runtime_settings_manager.profile_error() {
         return Err(AgentSessionRuntimeError::Other(error.to_string()));
     }
-    // 进程级默认 MCP 沙箱必须在真正加载扩展之前安装，但必须用**信任结论已知**的
-    // manager：启动期 `SettingsManager::create` 默认信任项目，会把未受信仓库里的
-    // `permissions.mode: bypass` 应用到所有 stdio MCP 子进程。这里 `project_trusted`
-    // 为 false 时项目层被忽略，且 managed/企业层照常生效（fail-closed）。
+    // 进程级默认 MCP 沙箱在加载扩展前从当前受信设置初始化。项目未受信时，
+    // 项目层不参与，管理员与企业策略照常生效。
     let runtime_settings_manager = if captures.parsed.ephemeral {
         if let Some(error @ ConfigLayersError::PolicyVersionTooNew { .. }) =
             runtime_settings_manager.resolve_error()

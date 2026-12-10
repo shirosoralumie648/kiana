@@ -7,7 +7,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use kiana_config::settings::SettingsManager;
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
 
 // TS: "loads frontmatter and settings with a leading BOM"（SettingsManager 部分）
 #[tokio::test]
@@ -30,9 +34,10 @@ async fn loads_settings_with_a_leading_bom_and_writes_without_bom() {
     )
     .expect("write project settings");
 
-    let settings = SettingsManager::create(
+    let settings = SettingsManager::create_with_options(
         project_dir.to_str().expect("utf-8"),
         agent_dir.to_str().expect("utf-8"),
+        TRUSTED_PROJECT,
     );
     assert_eq!(
         settings.get_default_model(),

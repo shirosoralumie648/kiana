@@ -203,14 +203,14 @@ pub struct LspConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryPolicy {
     /// Also search approved workspace installations where Unix permissions can be checked.
-    #[default]
     TrustedWorkspace,
     /// Search the system PATH for a workspace whose local executables are not trusted.
+    #[default]
     SystemOnly,
 }
 
 impl LspConfig {
-    /// Finds built-in servers in a trusted workspace and on the system PATH.
+    /// Finds built-in servers on the system PATH.
     pub async fn discover(workspace_root: &Path) -> Self {
         Self::discover_with_policy(workspace_root, DiscoveryPolicy::default()).await
     }

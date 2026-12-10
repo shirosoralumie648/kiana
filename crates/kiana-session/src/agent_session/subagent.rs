@@ -7,6 +7,35 @@ use super::*;
 
 use super::work_lifecycle::{WorkLaunch, work_store_subagent_error};
 
+impl Core {
+    fn subagent_sandbox_snapshot(&self) -> Option<crate::subagent::runtime::SandboxSnapshot> {
+        if self.remote_tools.is_some() {
+            return None;
+        }
+        let resolution = lock(&self.sandbox_resolution).clone();
+        let shell_blocked = !resolution.manager.is_available()
+            || (resolution.manager.explicitly_disabled() && resolution.policy.requires_sandbox());
+        let execution = resolution.execution_policy;
+        let parent_source_cwd = execution.cwd().to_path_buf();
+        let apply_patch = kiana_tools::apply_patch::ApplyPatchToolOptions::default()
+            .with_settings(&self.apply_patch_settings());
+        Some(crate::subagent::runtime::SandboxSnapshot {
+            execution,
+            launch: resolution.launch,
+            shell_blocked,
+            parent_source_cwd,
+            tools: self.builtin_tool_options(None),
+            apply_patch,
+            output_budget: self.tool_output_budget_options(),
+            background_manager: self
+                .continuity
+                .as_ref()
+                .and_then(|continuity| continuity.background_manager())
+                .cloned(),
+        })
+    }
+}
+
 /// 第 11 周：子代理运行时入口。
 ///
 /// 这些方法只做**快照**，不启动模型循环：调用方拿到 [`crate::subagent::SubagentRuntime`] 后自己驱动
@@ -90,6 +119,8 @@ impl AgentSession {
         context.permission_policy = policy;
         context.parent_permission_engine = permission_engine;
         context.receipt_agent_dir = Some(self.settings_manager().agent_dir());
+        context.sandbox_snapshot = self.core.subagent_sandbox_snapshot();
+        context.confinement = lock(&self.core.workspace_confinement).clone();
         context.permission_mode = permission_mode;
         context.model = Some(self.core.agent.model());
         context.thinking_level = Some(self.thinking_level());
@@ -750,6 +781,7 @@ impl AgentSession {
         record.attempts = original.attempts.saturating_add(1);
         record.continuation_of = Some(original.run_id.clone());
         record.isolation_state_dir = original.isolation_state_dir.clone();
+        record.worker_session_ids = original.worker_session_ids.clone();
 
         let session_path = std::path::PathBuf::from(&session_file);
         Self::validate_continuation_transcript(&original, &session_path)?;

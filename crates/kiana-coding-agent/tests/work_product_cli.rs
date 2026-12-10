@@ -6,6 +6,7 @@ use std::process::Output;
 
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_json::js_object::stringify;
+use kiana_session::receipt::{ReceiptContext, ReceiptSigner, WorkReceiptScope};
 use kiana_session::subagent::result::{sha256_hex, sha256_json};
 use kiana_session::subagent::work::{
     RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkMode,
@@ -20,7 +21,7 @@ const SESSION: &str = "slot-3-session";
 
 async fn record(
     store: &DurableWorkStore,
-    directory: &Path,
+    workspace: &Workspace,
     criterion: &str,
     evidence: bool,
     state: Option<WorkLifecycle>,
@@ -38,7 +39,7 @@ async fn record(
         recovery: WorkRecovery::Fail,
         acceptance_policy: WorkAcceptancePolicy::ReportOnly,
         acceptance_criteria: vec![criterion.to_owned()],
-        workdir: Some(directory.display().to_string()),
+        workdir: Some(workspace.cwd.display().to_string()),
         isolation: None,
         depth: 1,
         max_turns: None,
@@ -61,7 +62,7 @@ async fn record(
         result.evidence.push(WorkEvidence {
             seq: 1,
             tool: "bash".to_owned(),
-            tool_call_id: None,
+            tool_call_id: Some("call-1".into()),
             args_sha256: sha256_json(&arguments),
             output_sha256: sha256_json(&output),
             arguments: Some(arguments),
@@ -70,6 +71,9 @@ async fn record(
             host_builtin: Some(true),
             signed_receipt: None,
         });
+        let signer = ReceiptSigner::load_or_create(&workspace.agent).unwrap();
+        let context = receipt_context(store, &request, &workspace.cwd).await;
+        sign_evidence(&mut result, &signer, context);
     }
     store.finish(SESSION, &result).await.unwrap();
     if let Some(state) = state {
@@ -79,6 +83,27 @@ async fn record(
             .unwrap();
     }
     work_id.0
+}
+
+async fn receipt_context(
+    store: &DurableWorkStore,
+    request: &WorkRequest,
+    workdir: &Path,
+) -> ReceiptContext {
+    let uid = store.work_uid(SESSION, request.work_id).await.unwrap();
+    let mut context = ReceiptContext::for_session(SESSION, "worker-session", workdir);
+    context.bind_work(&uid, request.work_id.0, &request.run_id.0);
+    context
+}
+
+fn sign_evidence(result: &mut WorkResult, signer: &ReceiptSigner, context: ReceiptContext) {
+    let evidence = &mut result.evidence[0];
+    evidence.signed_receipt = Some(signer.sign(&evidence.binding(&context)));
+    result.receipt_scopes.push(WorkReceiptScope {
+        first_seq: 1,
+        last_seq: 1,
+        context,
+    });
 }
 
 fn invoke(workspace: &Workspace, args: &[&str]) -> Output {
@@ -116,26 +141,19 @@ async fn work_reads_checks_and_audits_an_actual_ledger() {
     let store = DurableWorkStore::new(&directory);
     fs::write(workspace.cwd.join("report.md"), "report").unwrap();
     let ids = [
-        record(&store, &workspace.cwd, "file:report.md", true, None).await,
-        record(&store, &workspace.cwd, "file:report.md", false, None).await,
-        record(&store, &workspace.cwd, "file:missing.md", true, None).await,
-        record(&store, &workspace.cwd, "file:../escape", true, None).await,
+        record(&store, &workspace, "file:report.md", true, None).await,
+        record(&store, &workspace, "file:report.md", false, None).await,
+        record(&store, &workspace, "file:missing.md", true, None).await,
+        record(&store, &workspace, "file:../escape", true, None).await,
         record(
             &store,
-            &workspace.cwd,
+            &workspace,
             "file:report.md",
             true,
             Some(WorkLifecycle::NeedsManualReconciliation),
         )
         .await,
-        record(
-            &store,
-            &workspace.cwd,
-            "tests_passed:cargo test",
-            true,
-            None,
-        )
-        .await,
+        record(&store, &workspace, "tests_passed:cargo test", true, None).await,
     ];
     drop(store);
     let before = ledger_files(&directory);
@@ -571,8 +589,14 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
     let workspace = Workspace::new();
     let directory = workspace.root().join("continuity/work");
     let store = DurableWorkStore::new(&directory);
+    let signer = ReceiptSigner::load_or_create(&workspace.agent).unwrap();
     let mut ids = Vec::new();
-    for host_builtin in [Some(true), Some(false), None] {
+    for (host_builtin, keep_signature) in [
+        (Some(true), true),
+        (Some(true), false),
+        (Some(false), true),
+        (None, false),
+    ] {
         let work_id = store.allocate_work_id(SESSION).await.unwrap();
         let request = WorkRequest {
             protocol: WORK_PROTOCOL_VERSION,
@@ -614,6 +638,10 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             1,
         );
         execution.receipt.host_builtin = host_builtin;
+        let context = receipt_context(&store, &request, &workspace.cwd).await;
+        if keep_signature {
+            execution.sign(&signer, &context, "call-1");
+        }
         let live = evaluate_acceptance(
             &request.acceptance_criteria,
             &AcceptanceContext::new(&workspace.cwd, &[execution]),
@@ -630,21 +658,35 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             host_builtin,
             signed_receipt: None,
         });
+        sign_evidence(&mut result, &signer, context);
+        if !keep_signature {
+            result.evidence[0].signed_receipt = None;
+        }
+        let should_pass = host_builtin == Some(true) && keep_signature;
+        assert_eq!(live.all_hold(), should_pass);
         store.finish(SESSION, &result).await.unwrap();
-        ids.push((work_id.0, host_builtin, live.all_hold()));
+        ids.push((work_id, host_builtin, should_pass));
     }
     drop(store);
+    fs::remove_file(workspace.agent.join("keys/work-receipt.key")).unwrap();
 
     let reader = DurableWorkStore::new(&directory);
-    for (id, host_builtin, live_passed) in ids {
-        let expected_exit = if host_builtin == Some(true) { 0 } else { 2 };
-        let ops_report = kiana_session::work_ops::check_work(
-            &reader,
-            SESSION,
-            &id.to_string(),
+    let headers = reader.list_work_headers(SESSION).await.unwrap();
+    drop(reader);
+    for (work_id, host_builtin, live_passed) in ids {
+        let id = work_id.0;
+        let expected_exit = if live_passed { 0 } else { 2 };
+        let header = headers
+            .iter()
+            .find(|header| header.work_id == work_id)
+            .unwrap();
+        let ops_report = kiana_session::work_ops::verify_work_header(
+            header,
             Some(&workspace.cwd),
-        )
-        .await;
+            None,
+            &workspace.agent,
+            true,
+        );
         assert_eq!(
             ops_report.exit_code as i32,
             expected_exit,

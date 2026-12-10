@@ -1,11 +1,22 @@
 //! Metadata for administrator policy keys and their alternate spellings.
 
 use super::{
-    SchemaFieldKind::{PolicyFlag, PolicyServers},
+    SchemaFieldKind::{PolicyFlag, PolicyServers, Typed},
     SchemaFieldMeta,
 };
 
-pub(super) const POLICY_FIELDS: [SchemaFieldMeta; 10] = [
+pub(super) const POLICY_FIELDS: [SchemaFieldMeta; 13] = [
+    SchemaFieldMeta::specialized(
+        "allowedHttpHookUrls",
+        Typed,
+        "允许 HTTP hook 请求的 URL glob 列表，空列表禁止所有请求。",
+    ),
+    SchemaFieldMeta::specialized(
+        "httpHookAllowedEnvVars",
+        Typed,
+        "允许 HTTP hook 使用的环境变量名称列表。",
+    ),
+    SchemaFieldMeta::specialized("security", Typed, "HTTP hook 白名单的兼容命名空间。"),
     SchemaFieldMeta::specialized(
         "allowManagedPermissionRulesOnly",
         PolicyFlag,

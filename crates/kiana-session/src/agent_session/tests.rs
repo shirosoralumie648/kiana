@@ -1103,3 +1103,122 @@ async fn asynchronous_hook_reminders_are_deduplicated_bounded_and_session_local(
         })
         .await;
 }
+
+#[tokio::test]
+async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_calls() {
+    use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
+    use crate::workspace_confinement::SPACE_PATH_DENIAL;
+    use kiana_ai::types::Message;
+    use serde_json::json;
+
+    let space = tempfile::tempdir().unwrap();
+    let root = space.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("fixture.txt");
+    let args = json!({"path": target, "content": "fixture"});
+    let cwd = root.to_str().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for mode in ["off", "bypass"] {
+                let settings = SettingsManager::in_memory(
+                    serde_json::from_value(json!({"permissions": {"mode": mode}})).unwrap(),
+                );
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.into()),
+                    agent_dir: Some(cwd.into()),
+                    settings_manager: Some(settings),
+                    session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    tools: Some(vec!["write".into(), "read".into(), "bash".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                session.confine_tools_to_root(root.clone());
+
+                let host_error = session
+                    .execute_tool_for_host("write", args.clone(), None)
+                    .await
+                    .unwrap_err();
+                assert!(host_error.to_string().contains(SPACE_PATH_DENIAL));
+                assert_eq!(
+                    session
+                        .core
+                        .tool_permission_refusal("write".into(), args.clone(), None)
+                        .await
+                        .as_deref(),
+                    Some(SPACE_PATH_DENIAL),
+                );
+                assert_eq!(
+                    session
+                        .core
+                        .tool_permission_refusal(
+                            "read".into(),
+                            json!({"path": "fixture.txt"}),
+                            Some(outside.path().into()),
+                        )
+                        .await
+                        .as_deref(),
+                    Some(SPACE_PATH_DENIAL),
+                );
+                for command in [
+                    format!("cat '{}'", target.display()),
+                    "cat \"$FIXTURE_PATH\"".into(),
+                ] {
+                    assert_eq!(
+                        session.bash_permission_refusal(&command).await.as_deref(),
+                        Some(SPACE_PATH_DENIAL),
+                        "{command}",
+                    );
+                }
+
+                let call = AgentToolCall {
+                    id: "write-call".into(),
+                    name: "write".into(),
+                    arguments: serde_json::from_value(args.clone()).unwrap(),
+                    ..Default::default()
+                };
+                session
+                    .agent()
+                    .set_messages(vec![AgentMessage::Standard(Message::Assistant(
+                        AssistantMessage::default(),
+                    ))]);
+                let nested = SessionNestedHost {
+                    core: Arc::downgrade(&session.core),
+                };
+                let outcome = nested
+                    .run_tool_call(call, "execute-code-call", None, |_| Box::pin(async {}))
+                    .await;
+                assert!(outcome.is_error);
+                assert!(tool_result_text(&outcome.result.content).contains(SPACE_PATH_DENIAL));
+
+                let definition = crate::agent_definition::parse_markdown_definition(
+                    "---\ndescription: space test\n---\nfixture",
+                    "space-test",
+                    crate::agent_definition::AgentDefinitionSource::Project,
+                    None,
+                )
+                .unwrap();
+                let runtime = session
+                    .prepare_subagent(definition, Default::default())
+                    .unwrap();
+                let error = runtime
+                    .dispatch_tool("child-call", "write", args.clone())
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains(SPACE_PATH_DENIAL));
+                let request = PermissionRequest::from_tool_call("write", &args, &root);
+                assert_eq!(
+                    runtime
+                        .permission_context()
+                        .snapshot()
+                        .evaluate(&request)
+                        .reason(),
+                    SPACE_PATH_DENIAL
+                );
+                assert!(!target.exists());
+                session.dispose();
+            }
+        })
+        .await;
+}

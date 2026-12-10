@@ -310,6 +310,7 @@ pub struct SandboxResolution {
     pub policy_conflicts: Vec<SandboxPolicyConflict>,
     pub diagnostics: Vec<SettingsDiagnostic>,
     pub explicit_config: bool,
+    pub(super) launch: SandboxLaunchConfig,
     unavailable_backend_override: bool,
     pub(super) degradation_events: Arc<Mutex<SandboxDegradationEvents>>,
 }
@@ -732,6 +733,7 @@ fn resolve(
         policy_conflicts,
         diagnostics,
         explicit_config,
+        launch,
         unavailable_backend_override,
         degradation_events: Arc::default(),
     }

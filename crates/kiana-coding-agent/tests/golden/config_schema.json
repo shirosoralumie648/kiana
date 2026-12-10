@@ -1518,6 +1518,39 @@
       ],
       "description": "持久记忆的开关、路径、限额与写入策略。"
     },
+    "allowedHttpHookUrls": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "允许 HTTP hook 请求的 URL glob 列表，空列表禁止所有请求。"
+    },
+    "httpHookAllowedEnvVars": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "允许 HTTP hook 使用的环境变量名称列表。"
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowedHttpHookUrls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "httpHookAllowedEnvVars": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "HTTP hook 白名单的兼容命名空间。"
+    },
     "allowManagedPermissionRulesOnly": {
       "anyOf": [
         {

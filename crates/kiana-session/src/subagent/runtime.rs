@@ -22,10 +22,13 @@
 //! [`SubagentError::Isolation`]，绝不静默回退到共享目录。
 
 mod prompt;
+mod receipts;
 mod resume_workspace;
+mod sandbox;
 mod tool_scope;
 
 use resume_workspace::resume_workspace;
+pub(crate) use sandbox::{SandboxSnapshot, bind_permission_root, remap_unreadable_path};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,6 +89,8 @@ pub struct SubagentParentContext {
     /// 父会话权限策略；`None` 表示父会话没有启用权限层。
     pub permission_policy: Option<PermissionPolicy>,
     pub(crate) parent_permission_engine: Option<Arc<PermissionEngine>>,
+    pub(crate) sandbox_snapshot: Option<SandboxSnapshot>,
+    pub(crate) confinement: Option<crate::workspace_confinement::WorkspaceConfinement>,
     pub(crate) receipt_agent_dir: Option<PathBuf>,
     /// 父会话有效权限模式。
     pub permission_mode: PermissionMode,
@@ -170,6 +175,8 @@ impl SubagentParentContext {
             allowed_tools: ToolPermissionSet::all(),
             permission_policy: None,
             parent_permission_engine: None,
+            sandbox_snapshot: None,
+            confinement: None,
             receipt_agent_dir: None,
             permission_mode: PermissionMode::Default,
             model: None,
@@ -418,7 +425,10 @@ pub struct SubagentRuntime {
     terminal: TerminalCell,
     usage: Mutex<UsageAccumulator>,
     receipts: Mutex<ReceiptAccumulator>,
-    receipt_signer: Option<(crate::receipt::ReceiptSigner, String)>,
+    receipt_signer: Option<(
+        crate::receipt::ReceiptSigner,
+        crate::receipt::ReceiptContext,
+    )>,
     /// 供 acceptance 判定的运行时执行记录（只保留 shell 类工具）。
     executions: Mutex<Vec<ExecutionRecord>>,
     next_execution_seq: AtomicU64,
@@ -464,6 +474,7 @@ impl SubagentRuntime {
         options: SubagentRuntimeOptions,
     ) -> Result<Self, SubagentError> {
         reject_staged_definition(&definition)?;
+        parent.validate_confinement()?;
         let receipt_signer = parent.receipt_signer()?;
         // 先建立隔离工作区，再创建子会话：session header 必须记录子代理真实 cwd，
         // 否则 resume 会把 cwd 恢复成父目录。创建 transcript 失败时清理刚建好的
@@ -535,6 +546,7 @@ impl SubagentRuntime {
         expected_workspace: Option<&Path>,
     ) -> Result<Self, SubagentError> {
         reject_staged_definition(&definition)?;
+        parent.validate_confinement()?;
         let path = session_path.to_string_lossy().to_string();
         // 先不带 override 打开：`SessionManager::open` 在给了 override 时会跳过会话头，
         // 直接采用 override。传父 cwd 会让下面永远读不到上次记录的隔离工作区。
@@ -619,15 +631,40 @@ impl SubagentRuntime {
         );
         let denied = definition.disallowed_tools.clone();
         let tool_pool = parent.tools.filter(&effective, &denied);
+        let remapped = isolation.is_some() || map_workspace_roots;
         // 隔离工作区的 cwd 已在 prepare 中写入 parent；隔离时（新建或恢复上次的
         // 工作区）把权限根映射到子代理工作区。真正的 Shared 必须保留父策略的
         // addDirs/workspaceRoots，否则相对写入会按父 checkout 的根解析。
         let mut policy = parent.permission_policy.clone();
-        if (isolation.is_some() || map_workspace_roots)
-            && let Some(policy) = &mut policy
-        {
-            policy.workspace_roots = vec![parent.cwd.clone()];
+        if remapped && let Some(policy) = &mut policy {
+            let source = parent
+                .sandbox_snapshot
+                .as_ref()
+                .map_or_else(
+                    || {
+                        parent.confinement.as_ref().map_or_else(
+                            || {
+                                policy
+                                    .workspace_roots
+                                    .first()
+                                    .map(PathBuf::as_path)
+                                    .unwrap_or(&parent.cwd)
+                            },
+                            crate::workspace_confinement::WorkspaceConfinement::root,
+                        )
+                    },
+                    |snapshot| snapshot.parent_source_cwd.as_path(),
+                )
+                .to_path_buf();
+            bind_permission_root(policy, &source, &parent.cwd);
         }
+        let confinement = parent.confinement.as_ref().map(|bound| {
+            if remapped {
+                crate::workspace_confinement::WorkspaceConfinement::new(parent.cwd.clone())
+            } else {
+                bound.clone()
+            }
+        });
         let permissions = SubagentPermissionContext::new(
             policy.as_ref(),
             parent.permission_mode,
@@ -637,11 +674,22 @@ impl SubagentRuntime {
             denied,
             options.approval,
         )
+        .with_confinement(confinement.clone())
         .with_mcp_annotations(parent.mcp_annotations.clone())
         .with_tool_authorization(
             parent.parent_permission_engine.as_deref(),
             transcript.child_session_id(),
         );
+        let effective_mode = permissions.mode();
+        let tool_pool = if let Some(snapshot) = &parent.sandbox_snapshot
+            && (remapped
+                || effective_mode == PermissionMode::ReadOnly
+                || effective_mode != parent.permission_mode)
+        {
+            snapshot.rebuild_tools(&parent, tool_pool, &permissions, confinement, remapped)
+        } else {
+            tool_pool
+        };
         let tool_hooks = parent.run_hook.clone().map(|run| {
             let agent_id = transcript.child_session_id();
             let agent_id = if agent_id.is_empty() || agent_id == parent.parent_session_id {
@@ -666,8 +714,14 @@ impl SubagentRuntime {
             "subagent:{}",
             transcript.child_session_id()
         ));
-        let receipt_signer =
-            receipt_signer.map(|signer| (signer, transcript.child_session_id().to_owned()));
+        let receipt_signer = receipt_signer.map(|signer| {
+            let context = crate::receipt::ReceiptContext::for_session(
+                &parent.parent_session_id,
+                transcript.child_session_id(),
+                &parent.cwd,
+            );
+            (signer, context)
+        });
         Self {
             definition,
             parent,
@@ -1022,16 +1076,10 @@ impl SubagentRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let seq = self.next_execution_seq.fetch_add(1, Ordering::SeqCst);
         let mut record = ExecutionRecord::record(call.name, args.clone(), output, status, seq);
-        if let Some((signer, session_id)) = self.receipt_signing() {
-            record.sign(signer, session_id, call.id);
+        if let Some((signer, context)) = self.receipt_signing() {
+            record.sign(signer, context, call.id);
         }
         executions.push(record);
-    }
-
-    fn receipt_signing(&self) -> Option<(&crate::receipt::ReceiptSigner, &str)> {
-        self.receipt_signer
-            .as_ref()
-            .map(|(signer, session_id)| (signer, session_id.as_str()))
     }
 
     /// 尝试写入终态（超时/完成竞争只有一个赢家）。
@@ -2847,12 +2895,11 @@ mod tests {
 
     #[tokio::test]
     async fn shell_execution_record_supports_tests_passed_acceptance() {
-        let runtime = SubagentRuntime::prepare(
-            definition(Some("*")),
-            parent(vec![shell_tool()]),
-            SubagentRuntimeOptions::default(),
-        )
-        .expect("prepare");
+        let keys = tempfile::tempdir().expect("signing directory");
+        let mut context = parent(vec![shell_tool()]);
+        context.receipt_agent_dir = Some(keys.path().to_path_buf());
+        let runtime = SubagentRuntime::prepare(definition(Some("*")), context, Default::default())
+            .expect("prepare");
         runtime
             .dispatch_tool_with(
                 "call-1",

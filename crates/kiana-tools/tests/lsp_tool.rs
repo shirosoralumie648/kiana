@@ -364,7 +364,7 @@ async fn request_timeout_is_forwarded_and_a_timed_out_request_is_cancelled() {
         Some(LspToolOptions {
             servers: vec![fixture.config("silent")],
             request_timeout: Some(Duration::from_millis(50)),
-            manager: None,
+            ..Default::default()
         }),
     );
     let error = tokio::time::timeout(

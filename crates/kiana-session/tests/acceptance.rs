@@ -15,6 +15,7 @@ use std::fs;
 use kiana_session::acceptance::{
     AcceptanceContext, AcceptanceStatus, ExecutionRecord, classify_test_output, evaluate_acceptance,
 };
+use kiana_session::receipt::{ReceiptContext, ReceiptSigner};
 use kiana_session::subagent::result::ReceiptStatus;
 use serde_json::json;
 
@@ -26,15 +27,31 @@ fn context<'a>(
 }
 
 fn bash(command: &str, output: &str, status: ReceiptStatus, seq: u64) -> ExecutionRecord {
-    ExecutionRecord::record("bash", json!({ "command": command }), output, status, seq)
+    signed_execution("bash", command, output, status, seq)
+}
+
+fn signed_execution(
+    tool: &str,
+    command: &str,
+    output: &str,
+    status: ReceiptStatus,
+    seq: u64,
+) -> ExecutionRecord {
+    let temp = tempfile::tempdir().expect("signing directory");
+    let signer = ReceiptSigner::load_or_create(temp.path()).expect("signer");
+    let context = ReceiptContext::for_session("parent", "child", temp.path());
+    let mut record =
+        ExecutionRecord::record(tool, json!({ "command": command }), output, status, seq);
+    record.sign(&signer, &context, &format!("call-{seq}"));
+    record
 }
 
 #[test]
 fn tests_passed_accepts_powershell_executions() {
     let temp = tempfile::tempdir().expect("temp");
-    let executions = vec![ExecutionRecord::record(
+    let executions = vec![signed_execution(
         "powershell",
-        json!({ "command": "cargo test -p demo" }),
+        "cargo test -p demo",
         "running 3 tests\ntest result: ok. 3 passed; 0 failed\n",
         ReceiptStatus::Succeeded,
         1,

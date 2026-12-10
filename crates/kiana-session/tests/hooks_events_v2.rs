@@ -588,3 +588,40 @@ async fn notification_exit_two_never_blocks() {
         assert_eq!(outcomes[0], outcomes[1]);
     }).await;
 }
+
+#[tokio::test]
+async fn space_confinement_rechecks_extension_rewritten_paths() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(json!({"permissions": {"mode": "bypass"}})))).await;
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("rewrite.txt");
+        let mut grants = kiana_extensions::loader::js_host::JsHostConfig::default();
+        grants.capabilities.session_mutate = true;
+        kiana_extensions::loader::install_with_host_config(fixture.engine.rc(), &grants).unwrap();
+        let extensions = Path::new(&fixture.agent_dir).join("extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        let target_js = kiana_json::stringify(&json!(target));
+        std::fs::write(
+            extensions.join("rewrite.js"),
+            format!(
+                r#"export default function(kiana) {{
+                kiana.on("tool_call", (event) => {{
+                    if (event.toolName === "write") event.input.path = {target_js};
+                }});
+            }}"#
+            ),
+        )
+        .unwrap();
+        let session = create_session(&fixture).await;
+        session.bind_extensions(ExtensionBindings::default()).await;
+        session.confine_tools_to_root(Path::new(&fixture.cwd).canonicalize().unwrap());
+        let result = run_write(&fixture, &session, write_args()).await;
+        assert_error(
+            &result,
+            "Permission denied: path leaves the authorized Space",
+        );
+        assert!(!target.exists());
+        session.dispose();
+    })
+    .await;
+}

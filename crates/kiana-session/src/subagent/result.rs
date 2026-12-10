@@ -367,8 +367,12 @@ pub struct ToolReceipt {
 }
 
 impl ToolReceipt {
-    pub(crate) fn binding(&self) -> crate::receipt::ReceiptBinding<'_> {
+    pub(crate) fn binding<'a>(
+        &'a self,
+        context: &'a crate::receipt::ReceiptContext,
+    ) -> crate::receipt::ReceiptBinding<'a> {
         crate::receipt::ReceiptBinding {
+            context,
             seq: self.seq,
             tool: &self.tool,
             tool_call_id: &self.tool_call_id,
@@ -556,7 +560,10 @@ impl ReceiptAccumulator {
         tool_call_id: &str,
         output: &JsonValue,
         status: ReceiptStatus,
-        signing: Option<(&crate::receipt::ReceiptSigner, &str)>,
+        signing: Option<(
+            &crate::receipt::ReceiptSigner,
+            &crate::receipt::ReceiptContext,
+        )>,
     ) {
         let pending = self
             .pending
@@ -579,7 +586,10 @@ impl ReceiptAccumulator {
     pub(crate) fn finalize_pending_with_signing(
         &mut self,
         status: ReceiptStatus,
-        signing: Option<(&crate::receipt::ReceiptSigner, &str)>,
+        signing: Option<(
+            &crate::receipt::ReceiptSigner,
+            &crate::receipt::ReceiptContext,
+        )>,
     ) {
         for pending in std::mem::take(&mut self.pending).into_values() {
             self.push_receipt(pending, None, status, signing);
@@ -591,7 +601,10 @@ impl ReceiptAccumulator {
         pending: PendingReceipt,
         output: Option<&JsonValue>,
         status: ReceiptStatus,
-        signing: Option<(&crate::receipt::ReceiptSigner, &str)>,
+        signing: Option<(
+            &crate::receipt::ReceiptSigner,
+            &crate::receipt::ReceiptContext,
+        )>,
     ) {
         self.next_seq += 1;
         let mut receipt = ToolReceipt {
@@ -607,9 +620,9 @@ impl ReceiptAccumulator {
             seq: self.next_seq,
         };
         if receipt.host_builtin.is_some()
-            && let Some((signer, session_id)) = signing
+            && let Some((signer, context)) = signing
         {
-            receipt.signed_receipt = Some(signer.sign(session_id, &receipt.binding()));
+            receipt.signed_receipt = Some(signer.sign(&receipt.binding(context)));
         }
         self.receipts.push(receipt);
     }

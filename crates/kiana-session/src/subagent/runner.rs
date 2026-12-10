@@ -77,6 +77,8 @@ pub struct SubagentRunOutcome {
     pub usage: SubagentUsage,
     /// 工具执行凭证。
     pub receipts: Vec<ToolReceipt>,
+    /// Host-recorded contexts for signed Work receipt ranges.
+    pub receipt_scopes: Vec<crate::receipt::WorkReceiptScope>,
     /// yield 契约存在时的装配输出。
     pub output: Option<JsonValue>,
     /// 终态验收报告（criteria 为空时是显式 `Unverified`）。
@@ -445,11 +447,13 @@ pub async fn run_subagent(
         ),
     );
     let isolation = isolation_outcome::finish(&runtime, isolation_baseline).await;
+    let receipt_scopes = runtime.work_receipt_scope(&receipts).into_iter().collect();
     Ok(SubagentRunOutcome {
         terminal,
         messages,
         usage,
         receipts,
+        receipt_scopes,
         output,
         acceptance: Some(acceptance),
         session_file: runtime.session_file(),

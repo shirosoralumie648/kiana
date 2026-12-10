@@ -72,12 +72,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use rquickjs::function::Opt;
-use rquickjs::{Ctx, Function, Object, Value};
+use rquickjs::{Ctx, Exception, Function, Object, Value};
 
 use crate::engine::{EngineResult, HostCall, HostValue, JsEngine};
 
 pub(crate) mod network;
-mod policy;
+pub(crate) mod policy;
 
 pub use policy::JsHostConfig;
 use policy::{Access, HostPolicy, principal};
@@ -436,23 +436,26 @@ fn install_sync_primitives(
                 .map(|duration| duration.as_secs_f64() * 1000.0)
                 .unwrap_or(0.0)
         });
-        set_fn!("randomBytes", |count: f64| -> String {
-            let mut bytes = vec![0u8; count.max(0.0) as usize];
-            if getrandom::fill(&mut bytes).is_err() {
-                // getrandom 不可用时退回时间/计数器（与 Node 的 `randomFillSync` 不同，
-                // 但这里只在系统 RNG 完全不可用时发生）。
-                let mut seed = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_nanos() as u64)
-                    .unwrap_or(1);
-                for byte in &mut bytes {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    *byte = seed as u8;
-                }
+        set_fn!("randomBytes", |ctx: Ctx<'_>,
+                                count: f64|
+         -> Result<String, rquickjs::Error> {
+            const MAX_RANDOM_BYTES: f64 = 16.0 * 1024.0 * 1024.0;
+            if !count.is_finite() || count < 0.0 || count.fract() != 0.0 || count > MAX_RANDOM_BYTES
+            {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "randomBytes size must be an integer between 0 and 16 MiB",
+                ));
             }
-            b64_encode(&bytes)
+            let count = count as usize;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(count)
+                .map_err(|_| Exception::throw_range(&ctx, "could not allocate random bytes"))?;
+            bytes.resize(count, 0);
+            getrandom::fill(&mut bytes)
+                .map_err(|_| Exception::throw_message(&ctx, "system randomness unavailable"))?;
+            Ok(b64_encode(&bytes))
         });
         set_fn!("randomUuid", || -> String {
             uuid::Uuid::new_v4().to_string()

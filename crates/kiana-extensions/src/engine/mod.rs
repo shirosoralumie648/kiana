@@ -155,6 +155,7 @@ pub(crate) struct EngineShared {
     pub(crate) retained_callbacks: RefCell<HashMap<u64, Persistent<Function<'static>>>>,
     /// host kind → handler（`__kiana.promise(kind, payload)` 的分发表）。
     pub(crate) host_kinds: RefCell<HashMap<String, Rc<dyn HostKindHandler>>>,
+    tool_permission_check: RefCell<Option<crate::runner::ToolPermissionCheck>>,
     /// 宿主完成队列（单线程；接收端在 `JsEngine` 里）。
     ///
     /// 这个发送端**不带** runtime 锚：它被宿主函数闭包（JS 对象）间接持有，
@@ -235,6 +236,7 @@ pub struct HostCall<'js> {
     payload: Value<'js>,
     completions: HostCompletionSender,
     shutdown: CancellationToken,
+    pub(crate) tool_permission_check: Option<crate::runner::ToolPermissionCheck>,
 }
 
 impl<'js> HostCall<'js> {
@@ -314,6 +316,16 @@ impl JsEngine {
         self.ctx.as_raw().as_ptr() as usize
     }
 
+    #[cfg(feature = "webassembly")]
+    pub(crate) fn weak_shared(&self) -> std::rc::Weak<EngineShared> {
+        Rc::downgrade(&self.shared)
+    }
+
+    /// Set the active session's direct tool permission check for this engine.
+    pub fn set_tool_permission_check(&self, check: Option<crate::runner::ToolPermissionCheck>) {
+        *self.shared.tool_permission_check.borrow_mut() = check;
+    }
+
     /// 默认配置创建引擎，并注入 `__kiana_host` 原语。
     ///
     /// 不安装 prelude（intl 必须先于 prelude 安装，见设计文档 §9.2）；调用 [`install`]
@@ -352,6 +364,7 @@ impl JsEngine {
             persistents: RefCell::new(HashMap::new()),
             retained_callbacks: RefCell::new(HashMap::new()),
             host_kinds: RefCell::new(HashMap::new()),
+            tool_permission_check: RefCell::new(None),
             completions: HostCompletionSender::from_sender(tx, activity.clone()),
             activity,
             shutdown_token: CancellationToken::new(),

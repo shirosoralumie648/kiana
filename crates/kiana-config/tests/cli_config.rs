@@ -16,6 +16,10 @@ use kiana_config::settings::{
 use kiana_json::{parse, stringify};
 use sha2::{Digest, Sha256};
 
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
+
 fn config(raw: &str) -> CliConfigInput {
     CliConfigSource::Config { raw: raw.into() }.into()
 }
@@ -347,8 +351,9 @@ fn no_config_skips_user_project_local() {
     }
     let project = project.to_str().unwrap();
     let agent = agent.to_str().unwrap();
-    let baseline = SettingsManager::create(project, agent).resolved();
-    let manager = SettingsManager::create_with_policy(project, agent, NO_CONFIG);
+    let baseline = SettingsManager::create_with_options(project, agent, TRUSTED_PROJECT).resolved();
+    let manager =
+        SettingsManager::create_with_policy_and_options(project, agent, NO_CONFIG, TRUSTED_PROJECT);
     let resolved = manager.resolved();
     for source in [
         ConfigLayerSource::User,
@@ -551,7 +556,11 @@ fn local_permission_write_appends() {
         "permissions": {"mode": "default", "rules": [{"tool": "read", "decision": "allow"}]},
     });
     fs::write(&path, stringify(&original)).unwrap();
-    let manager = SettingsManager::create(root.path().to_str().unwrap(), agent.to_str().unwrap());
+    let manager = SettingsManager::create_with_options(
+        root.path().to_str().unwrap(),
+        agent.to_str().unwrap(),
+        TRUSTED_PROJECT,
+    );
     let before = manager.resolved();
     let rule = serde_json::json!({"tool": "bash", "decision": "deny"});
     let append = || {

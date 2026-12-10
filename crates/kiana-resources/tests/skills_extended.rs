@@ -511,3 +511,62 @@ fn skill_tool_rejects_disable_model_invocation_and_builds_a_definition() {
         serde_json::json!(["name"])
     );
 }
+
+#[test]
+fn skill_allow_rules_respect_host_checks_and_work_without_prompting() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().canonicalize().unwrap();
+    let now = Utc::now();
+    let request = |tool, args| PermissionRequest::from_tool_call(tool, &args, &cwd);
+    let write = |path| request("write", serde_json::json!({"path": path}));
+    let bash = |command| request("bash", serde_json::json!({"command": command}));
+    let make_activation = |rules| SkillActivation {
+        skill_name: "fixture".into(),
+        permission_rules: rules,
+        allowed_tools: Vec::new(),
+        invalid_allowed_tools: Vec::new(),
+        hooks: None,
+        agent_scope: None,
+        expires_at: None,
+        context: SkillContext::Inline,
+        model: None,
+        effort: None,
+    };
+    let engine = PermissionEngine::from_settings_and_flags(
+        &cwd,
+        Some(&serde_json::json!({
+            "mode": "default", "ask": ["Write(reviewed.txt)", "Read(reviewed.txt)"],
+            "denyInsteadOfPrompting": true
+        })),
+        &Default::default(),
+    )
+    .unwrap();
+    let active = SkillActivationSet::new();
+    active.activate(make_activation(
+        parse_allowed_tools(&["Write", "Bash"].map(String::from)).rules,
+    ));
+    for call in [
+        write(".git/fixture"),
+        write(".kiana/fixture"),
+        write("reviewed.txt"),
+        bash("echo test > .kiana/fixture"),
+        bash("cat reviewed.txt"),
+        bash("echo 'unfinished"),
+    ] {
+        let decision = evaluate_with_activations(&engine, &active, &call, now);
+        assert!(decision.is_deny(), "{call:?}: {decision:?}");
+    }
+    for call in [write("new.txt"), bash("printf fixture")] {
+        let decision = evaluate_with_activations(&engine, &active, &call, now);
+        assert!(decision.is_allow(), "{call:?}: {decision:?}");
+    }
+
+    let compound = bash("printf first && printf second");
+    assert!(!compound.simple_command);
+    active.activate(make_activation(vec![PermissionRule::exact_command(
+        compound.command.as_deref().unwrap(),
+        RuleDecision::Allow,
+    )]));
+    assert!(active.allows(&engine, &compound, now).is_none());
+    assert!(evaluate_with_activations(&engine, &active, &compound, now).is_deny());
+}

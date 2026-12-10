@@ -118,9 +118,8 @@
 //!   已经处于宿主函数（`HostCall`）内部时**不能**再调用（`with_js` 会因 `RefCell` 二次借用
 //!   失败），需要推进微任务时用引擎提供的 `pump_jobs_with`。纯表查询与源登记
 //!   （[`virtual_fs`]、[`namespace_spec`]、[`register_module_sources`] 等）不进入 JS。
-//! - `TOOL_REGISTRY` / `BUILTIN_MODELS` 是进程级 `static`：工具 id 在进程内递增，注册表没有
-//!   删除路径（`Arc<AgentTool>` 保留到进程结束）；`BUILTIN_MODELS` 首次使用时构造一次，被
-//!   同一进程内所有引擎共享。
+//! - 原生工具句柄随 JS 工具对象释放。`BUILTIN_MODELS` 首次使用时构造一次，由同一进程内
+//!   所有引擎共享。
 //! - 工具执行与 provider 流在 `tokio::task::spawn_local` 上运行，依赖引擎的单线程 `LocalSet`
 //!   模型（测试用 `LocalSet::run_until` 驱动，见 `tests/virtual_modules.rs`）；JS 回调经
 //!   `HostCompletionSender::capture` 跨 `await` 持有。
@@ -130,21 +129,26 @@
 
 #![cfg(feature = "runtime")]
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::str::from_utf8;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use kiana_agent_core::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use kiana_ai::types::{
-    Context, JsonValue, Model, ModelType, SimpleStreamOptions, StreamOptions, ToolChoice,
+    Context, Model, ModelType, ProviderEnv, SimpleStreamOptions, StreamOptions, ToolChoice,
+    Transport,
 };
+use kiana_ai::utils::provider_env::scoped_provider_env;
+use kiana_ext_api::{ExtensionCapability, check_capability};
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Exception, Function, Module, Object, Value};
 
 use crate::engine::{EngineResult, HostCall, HostValue, JsEngine};
+use crate::loader::js_host::{JsHostConfig, network};
 use crate::loader::resolver::{VIRTUAL_MODULE_KEYS, VirtualAlias, VirtualFile, VirtualFs};
+
+mod tools;
 
 // build.rs 生成的表：`VIRTUAL_FILES`（691 个 typebox `.mjs` + 7 个 `js/virtual` shim +
 // 4 个安装期 helper）与 `VIRTUAL_ALIASES`（22 个公开键 → 规范模块名）。`VirtualFile` /
@@ -852,10 +856,16 @@ pub fn virtual_aliases() -> &'static [VirtualAlias] {
 /// 整个安装在一个显式的 JS 事务 deadline 内执行（`INSTALL_DEADLINE` = 30 秒），用于覆盖
 /// debug 构建下链接/求值 691 个 typebox 模块的耗时；它不改引擎的全局看门狗。
 pub fn install(engine: &JsEngine) -> EngineResult<()> {
+    install_with_host_config(engine, &JsHostConfig::default())
+}
+
+/// Install the virtual module bridges using host-approved grants.
+pub fn install_with_host_config(engine: &JsEngine, config: &JsHostConfig) -> EngineResult<()> {
     if is_installed(engine) {
         return Ok(());
     }
-    engine.with_js_deadline(INSTALL_DEADLINE, |ctx| install_inner(engine, &ctx))
+    let config = Arc::new(config.clone());
+    engine.with_js_deadline(INSTALL_DEADLINE, |ctx| install_inner(engine, &ctx, config))
 }
 
 /// 是否已经安装（`__kiana_virtual` 存在）。供组装器与测试判断。
@@ -974,7 +984,7 @@ pub fn register_module_sources(engine: &JsEngine) -> EngineResult<()> {
     Ok(())
 }
 
-fn install_inner(engine: &JsEngine, ctx: &Ctx<'_>) -> EngineResult<()> {
+fn install_inner(engine: &JsEngine, ctx: &Ctx<'_>, config: Arc<JsHostConfig>) -> EngineResult<()> {
     // 各步都不回滚：已登记的模块源/已求值的模块留在引擎状态里（重复执行无害）；
     // `__kiana_virtual` 在倒数第二步才写，所以中途失败后可以整体重试。
     // 1. 模块源登记（loader 只需一次 `module_source` 查询）。
@@ -1060,7 +1070,7 @@ fn install_inner(engine: &JsEngine, ctx: &Ctx<'_>) -> EngineResult<()> {
     //    其它单元（ui-adapter）之后可以覆盖同名成员。
     let bridge = Object::new(ctx.clone())?;
     ctx.globals().set(NATIVE_BRIDGE_GLOBAL, bridge.clone())?;
-    install_native_bridge(engine, ctx, &bridge)?;
+    install_native_bridge(engine, ctx, &bridge, config)?;
 
     Ok(())
 }
@@ -1215,31 +1225,12 @@ fn typebox_fallback_source(module: &str) -> Option<&'static str> {
 // 异步成员（provider 流、工具 execute）走 `__kiana.promise` 宿主协议：JS helper 建
 // `AssistantMessageEventStream` / Promise，Rust host kind 任务把结果或事件投回主循环。
 
-/// 创建工具时分配的 id（execute 通过宿主 promise 协议回调到这里）。
-static TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
-/// `id -> AgentTool`；工具对象在 JS 侧持有 id，Rust 侧持有实现。
-/// 原生工具注册项：工具本体 + 创建时的子代理执行作用域/cwd 覆盖。
-///
-/// JS 可以保存工具对象并在定时器里延迟执行；执行时 task-local 已经消失，
-/// 创建点捕获的值用来保持子代理的能力隔离。
-#[derive(Clone)]
-struct RegisteredNativeTool {
-    tool: Arc<AgentTool>,
-    nested_scope: Option<crate::runner::NestedToolScopeValue>,
-    cwd_override: Option<std::path::PathBuf>,
-}
-
-static TOOL_REGISTRY: LazyLock<Mutex<HashMap<u64, RegisteredNativeTool>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// `compatModels` 的等价物（`builtinModels()` 只构造一次）。
 static BUILTIN_MODELS: LazyLock<Arc<dyn kiana_ai::models::MutableModels>> =
     LazyLock::new(|| kiana_ai::providers::all::builtin_models(None));
 
 /// 宿主 kind：创建 provider 流。payload：`{api, mode, model, context, options, onEvent}`。
 const PROVIDER_STREAM_KIND: &str = "kiana-ai.provider-stream";
-/// 宿主 kind：执行工具。payload：`{toolId, toolCallId, params, signal?, onUpdate?}`。
-const TOOL_EXECUTE_KIND: &str = "kiana.codex.tool-execute";
 
 /// 把本单元负责的 Rust 成员写进 `__kiana_native` 的四个分区，并注册两个 host kind。
 ///
@@ -1253,6 +1244,7 @@ fn install_native_bridge<'js>(
     engine: &JsEngine,
     ctx: &Ctx<'js>,
     bridge: &Object<'js>,
+    config: Arc<JsHostConfig>,
 ) -> EngineResult<()> {
     let models = ensure_object_property(ctx, bridge, "kiana-ai/models")?;
     let ai = ensure_object_property(ctx, bridge, "kiana-ai")?;
@@ -1261,11 +1253,17 @@ fn install_native_bridge<'js>(
 
     install_models_bridge(ctx, &models)?;
     install_providers_bridge(ctx, &providers)?;
-    install_ai_bridge(ctx, &ai)?;
-    install_coding_agent_bridge(ctx, &coding)?;
+    install_ai_bridge(ctx, &ai, &config)?;
+    install_coding_agent_bridge(ctx, &coding, &config)?;
 
-    engine.register_host_kind(PROVIDER_STREAM_KIND, start_provider_stream);
-    engine.register_host_kind(TOOL_EXECUTE_KIND, start_tool_execute);
+    let provider_config = Arc::clone(&config);
+    let client = OnceCell::new();
+    engine.register_host_kind(PROVIDER_STREAM_KIND, move |call: HostCall<'_>| {
+        start_provider_stream(call, &provider_config, &client)
+    });
+    engine.register_host_kind(tools::TOOL_EXECUTE_KIND, move |call: HostCall<'_>| {
+        tools::start_tool_execute(call, &config)
+    });
     Ok(())
 }
 
@@ -1425,19 +1423,26 @@ fn any_model_from_json(value: &serde_json::Value) -> kiana_ai::types::AnyModel {
 
 /// JS 的 env 对象（`Record<string, string>`）→ `ProviderEnv`。
 ///
-/// 只收字符串值，非字符串条目被丢弃；输入缺失或不是对象时返回 `None`（没有覆盖表，键查找会
-/// 回落到进程环境）。空对象返回 `Some(空 map)`，而不是 `None`。
-fn provider_env_from_json(
-    value: Option<&serde_json::Value>,
-) -> Option<kiana_ai::types::ProviderEnv> {
-    let object = value?.as_object()?;
-    let mut env = kiana_ai::types::ProviderEnv::new();
-    for (key, value) in object {
-        if let Some(text) = value.as_str() {
-            env.insert(key.clone(), text.to_owned());
-        }
-    }
-    Some(env)
+/// An explicit environment is a complete input. An omitted environment uses
+/// only the process keys approved by the host.
+fn provider_env(value: Option<&serde_json::Value>, config: &JsHostConfig) -> ProviderEnv {
+    let env = match value {
+        Some(value) => value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+            .collect(),
+        None => std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let key = key.into_string().ok()?;
+                config
+                    .allows_env_key(&key)
+                    .then(|| (key, value.to_string_lossy().into_owned()))
+            })
+            .collect(),
+    };
+    scoped_provider_env(env)
 }
 
 /// 安装 `kiana-ai/models` 分区的 7 个成员。
@@ -1719,7 +1724,12 @@ fn install_providers_bridge<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> Engine
 /// `findEnvKeys` / `getEnvApiKey` 无结果时返回 `undefined`（不是空数组或空串）。两个校验函数
 /// 失败时抛 JS Error，文案来自 Rust 错误的 `to_string()`；`validateToolCall` 还要求第一个参数
 /// 是数组，否则抛 `tools must be an array`。
-fn install_ai_bridge<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> EngineResult<()> {
+fn install_ai_bridge<'js>(
+    ctx: &Ctx<'js>,
+    target: &Object<'js>,
+    config: &Arc<JsHostConfig>,
+) -> EngineResult<()> {
+    let find_env_config = Arc::clone(config);
     install_function(
         ctx,
         target,
@@ -1733,9 +1743,9 @@ fn install_ai_bridge<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> EngineResult<
         ctx,
         target,
         "findEnvKeys",
-        |ctx: Ctx<'js>, provider: String, env: Opt<Value<'js>>| -> EngineResult<Value<'js>> {
-            let env = provider_env_from_json(opt_js_to_json(&ctx, &env.0)?.as_ref());
-            match kiana_ai::env_api_keys::find_env_keys(&provider, env.as_ref()) {
+        move |ctx: Ctx<'js>, provider: String, env: Opt<Value<'js>>| -> EngineResult<Value<'js>> {
+            let env = provider_env(opt_js_to_json(&ctx, &env.0)?.as_ref(), &find_env_config);
+            match kiana_ai::env_api_keys::find_env_keys(&provider, Some(&env)) {
                 Some(keys) => {
                     let values: Vec<serde_json::Value> = keys
                         .into_iter()
@@ -1747,13 +1757,14 @@ fn install_ai_bridge<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> EngineResult<
             }
         },
     )?;
+    let get_env_config = Arc::clone(config);
     install_function(
         ctx,
         target,
         "getEnvApiKey",
-        |ctx: Ctx<'js>, provider: String, env: Opt<Value<'js>>| -> EngineResult<Value<'js>> {
-            let env = provider_env_from_json(opt_js_to_json(&ctx, &env.0)?.as_ref());
-            match kiana_ai::env_api_keys::get_env_api_key(&provider, env.as_ref()) {
+        move |ctx: Ctx<'js>, provider: String, env: Opt<Value<'js>>| -> EngineResult<Value<'js>> {
+            let env = provider_env(opt_js_to_json(&ctx, &env.0)?.as_ref(), &get_env_config);
+            match kiana_ai::env_api_keys::get_env_api_key(&provider, Some(&env)) {
                 Some(key) => json_to_js(&ctx, &serde_json::Value::String(key)),
                 None => Ok(Value::new_undefined(ctx.clone())),
             }
@@ -1896,7 +1907,11 @@ fn kiana_tool_call_from_js<'js>(
 /// 可放进 JS 字符串。`parseFrontmatter` / `convertToLlm` 的输入不合法时抛 JS Error；
 /// `truncateHead` 对非法选项静默忽略（`maxLines`/`maxBytes` 只接受 JSON number，负值夹到 0）。
 /// 工具工厂只接受一个 `cwd` 字符串，其余选项固定传 `None`。
-fn install_coding_agent_bridge<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> EngineResult<()> {
+fn install_coding_agent_bridge<'js>(
+    ctx: &Ctx<'js>,
+    target: &Object<'js>,
+    config: &Arc<JsHostConfig>,
+) -> EngineResult<()> {
     install_function(
         ctx,
         target,
@@ -1984,369 +1999,7 @@ fn install_coding_agent_bridge<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> Eng
         },
     )?;
 
-    // 工具工厂。`create*Tool` 返回 TS 的 AgentTool 形状；`create*ToolDefinition` 返回
-    // ToolDefinition 形状（含 promptSnippet/promptGuidelines，渲染器在 Rust 侧无法暴露，写成
-    // undefined）。`createBashTool` 与 TS 一样额外带 promptSnippet/promptGuidelines。
-    macro_rules! tool_factory {
-        ($name:literal, $create:path) => {
-            install_function(
-                ctx,
-                target,
-                $name,
-                |ctx: Ctx<'js>, cwd: String| -> EngineResult<Value<'js>> {
-                    let tool = $create(cwd, None);
-                    agent_tool_to_js(&ctx, tool, None)
-                },
-            )?;
-        };
-    }
-    macro_rules! tool_definition_factory {
-        ($name:literal, $definition:path) => {
-            install_function(
-                ctx,
-                target,
-                $name,
-                |ctx: Ctx<'js>, cwd: String| -> EngineResult<Value<'js>> {
-                    let definition = $definition(cwd, None);
-                    tool_definition_to_js(&ctx, definition)
-                },
-            )?;
-        };
-    }
-    install_function(
-        ctx,
-        target,
-        "createBashTool",
-        |ctx: Ctx<'js>, cwd: String| -> EngineResult<Value<'js>> {
-            let tool = kiana_tools::bash::create_bash_tool(cwd.clone(), None);
-            let definition = kiana_tools::bash::create_bash_tool_definition(cwd, None);
-            agent_tool_to_js(
-                &ctx,
-                tool,
-                Some((definition.prompt_snippet, definition.prompt_guidelines)),
-            )
-        },
-    )?;
-    tool_definition_factory!(
-        "createBashToolDefinition",
-        kiana_tools::bash::create_bash_tool_definition
-    );
-    tool_factory!("createEditTool", kiana_tools::edit::create_edit_tool);
-    tool_definition_factory!(
-        "createEditToolDefinition",
-        kiana_tools::edit::create_edit_tool_definition
-    );
-    tool_factory!("createFindTool", kiana_tools::find::create_find_tool);
-    tool_definition_factory!(
-        "createFindToolDefinition",
-        kiana_tools::find::create_find_tool_definition
-    );
-    tool_factory!("createGrepTool", kiana_tools::grep::create_grep_tool);
-    tool_definition_factory!(
-        "createGrepToolDefinition",
-        kiana_tools::grep::create_grep_tool_definition
-    );
-    tool_factory!("createLsTool", kiana_tools::ls::create_ls_tool);
-    tool_definition_factory!(
-        "createLsToolDefinition",
-        kiana_tools::ls::create_ls_tool_definition
-    );
-    tool_factory!("createReadTool", kiana_tools::read::create_read_tool);
-    tool_definition_factory!(
-        "createReadToolDefinition",
-        kiana_tools::read::create_read_tool_definition
-    );
-    tool_factory!("createWriteTool", kiana_tools::write::create_write_tool);
-    tool_definition_factory!(
-        "createWriteToolDefinition",
-        kiana_tools::write::create_write_tool_definition
-    );
-    Ok(())
-}
-
-/// 把一个 `AgentTool` 暴露成 TS 的 AgentTool 对象（字段顺序同 `wrapToolDefinition`）。
-///
-/// `prompt` 是 TS `createBashTool` 的 `Object.assign(tool, {promptSnippet, promptGuidelines})`。
-///
-/// # 注册表与 execute
-///
-/// 每次调用分配一个进程内唯一 id（从 1 开始，`Relaxed` 递增），并把 `Arc<AgentTool>` 存进
-/// `TOOL_REGISTRY`；JS 对象只持有这个数字 id，`execute` 被调用时把 id 与参数打包成 host
-/// payload，交给 [`TOOL_EXECUTE_KIND`] 的处理器。注册表没有删除路径，因此创建过的工具会一直
-/// 驻留到进程结束。
-///
-/// `prepareArguments` 是包装函数：参数先转成 JSON、调用 Rust 回调，再把回调改写后的值（或
-/// 原值）转回 JS；对象身份与 TS 不同（见该闭包内的注释）。`signal` 会放进 payload，但当前
-/// 执行器不把它传给工具实现。
-fn agent_tool_to_js<'js>(
-    ctx: &Ctx<'js>,
-    tool: AgentTool,
-    prompt: Option<(Option<String>, Option<Vec<String>>)>,
-) -> EngineResult<Value<'js>> {
-    let tool = Arc::new(tool);
-    // id 从 1 开始；JS 侧只拿数字，执行时再查回 Arc（跨语言不能持有指针）。
-    let id = TOOL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    TOOL_REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            id,
-            RegisteredNativeTool {
-                tool: Arc::clone(&tool),
-                nested_scope: crate::runner::current_nested_tool_scope(),
-                cwd_override: crate::runner::current_cwd_override(),
-            },
-        );
-
-    let object = Object::new(ctx.clone())?;
-    object.set("name", tool.name.clone())?;
-    object.set("label", tool.label.clone())?;
-    object.set("description", tool.description.clone())?;
-    object.set("parameters", json_to_js(ctx, &tool.parameters)?)?;
-    set_opt_json(ctx, &object, "outputSchema", tool.output_schema.as_ref())?;
-    let constrained = tool
-        .constrained_sampling
-        .as_ref()
-        .and_then(|value| serde_json::to_value(value).ok());
-    set_opt_json(ctx, &object, "constrainedSampling", constrained.as_ref())?;
-    match tool.prepare_arguments.clone() {
-        Some(prepare) => {
-            object.set(
-                "prepareArguments",
-                Function::new(
-                    ctx.clone(),
-                    move |ctx: Ctx<'js>, arguments: Value<'js>| -> EngineResult<Value<'js>> {
-                        let mut json = js_to_json(&ctx, &arguments)?;
-                        match prepare(&mut json) {
-                            Some(prepared) => json_to_js(&ctx, &prepared),
-                            // TS 的闭包通常原地改写并返回同一个对象；Rust 的值语义把改写后的
-                            // 副本返回给 JS（内容一致，只有对象身份不同）。
-                            None => json_to_js(&ctx, &json),
-                        }
-                    },
-                )?,
-            )?;
-        }
-        None => object.set("prepareArguments", Value::new_undefined(ctx.clone()))?,
-    }
-    let execution_mode = tool
-        .execution_mode
-        .as_ref()
-        .and_then(|value| serde_json::to_value(value).ok());
-    set_opt_json(ctx, &object, "executionMode", execution_mode.as_ref())?;
-
-    let execute = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>,
-              tool_call_id: String,
-              params: Value<'js>,
-              signal: Opt<Value<'js>>,
-              on_update: Opt<Function<'js>>|
-              -> EngineResult<Value<'js>> {
-            let payload = Object::new(ctx.clone())?;
-            payload.set("toolId", id as f64)?;
-            payload.set("toolCallId", tool_call_id)?;
-            payload.set("params", params)?;
-            if let Some(signal) = signal.0
-                && !signal.is_undefined()
-            {
-                payload.set("signal", signal)?;
-            }
-            if let Some(on_update) = on_update.0
-                && !on_update.is_undefined()
-            {
-                payload.set("onUpdate", on_update)?;
-            }
-            let kiana: Object = ctx.globals().get("__kiana")?;
-            let promise: Function = kiana.get("promise")?;
-            promise.call((
-                rquickjs::function::This(kiana.clone()),
-                TOOL_EXECUTE_KIND,
-                payload,
-            ))
-        },
-    )?;
-    object.set("execute", execute)?;
-    if let Some((snippet, guidelines)) = prompt {
-        set_opt_json(
-            ctx,
-            &object,
-            "promptSnippet",
-            snippet
-                .as_ref()
-                .map(|value| serde_json::Value::String(value.clone()))
-                .as_ref(),
-        )?;
-        let guidelines = guidelines
-            .as_ref()
-            .and_then(|lines| serde_json::to_value(lines).ok());
-        set_opt_json(ctx, &object, "promptGuidelines", guidelines.as_ref())?;
-    }
-
-    Ok(object.into_value())
-}
-
-/// 把一个 `ToolDefinition` 暴露成 TS 的 ToolDefinition 对象（AgentTool 字段 + prompt 元数据）。
-///
-/// 渲染器（`renderCall`/`renderResult`）是 Rust 回调，TS 扩展无法调用，写成 `undefined`。
-/// prompt 元数据在 `wrap_tool_definition` 消耗 `definition` 之前克隆出来，随后交给
-/// [`agent_tool_to_js`] 附加。
-fn tool_definition_to_js<'js>(
-    ctx: &Ctx<'js>,
-    definition: kiana_ext_api::tool_types::ToolDefinition,
-) -> EngineResult<Value<'js>> {
-    let prompt = (
-        definition.prompt_snippet.clone(),
-        definition.prompt_guidelines.clone(),
-    );
-    let tool = kiana_tools::definition::wrap_tool_definition(definition, None);
-    let value = agent_tool_to_js(ctx, tool, Some(prompt))?;
-    let object = value
-        .clone()
-        .into_object()
-        .ok_or_else(|| Exception::throw_message(ctx, "tool definition is not an object"))?;
-    object.set("renderCall", Value::new_undefined(ctx.clone()))?;
-    object.set("renderResult", Value::new_undefined(ctx.clone()))?;
-    Ok(value)
-}
-
-/// `kiana.codex.tool-execute` 的宿主处理器：JS 的 `tool.execute(...)` 经 `__kiana.promise`
-/// 回调到这里。
-///
-/// payload：`{toolId, toolCallId, params, signal?, onUpdate?}`。两个前置错误直接 reject 并返回
-/// `Ok(())`（payload 不是对象；`toolId` 在注册表里查不到）；`params` 转 JSON 失败时错误返回，
-/// 宿主协议会把它变成对 `__kiana.promise` 调用方的同步异常。成功时在 `spawn_local` 里执行
-/// `AgentTool::execute`，完成时 resolve 结果的 JSON，失败时 reject `{name, message}`
-/// （`name` 缺省为 `"Error"`）。
-///
-/// `onUpdate` 的处理分两段：`HostCallback` 是 `!Send`，而 `AgentToolUpdateCallback` 要求
-/// `Send + Sync`，所以先建一条 tokio 通道，由同线程的转发任务把每条更新 `invoke` 回 JS。每次
-/// 更新单独序列化为 JSON；序列化失败退化为 `null`。
-///
-/// 注意：payload 里的 `signal` 没有被读取，传给 `execute` 的取消令牌固定是 `None`。
-fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
-    let ctx = call.ctx();
-    let payload = call.payload();
-    let Some(payload) = payload.as_object() else {
-        call.completion_sender()
-            .reject_message(call.id(), "kiana: invalid tool execute payload");
-        return Ok(());
-    };
-    let tool_id = payload
-        .get::<_, f64>("toolId")
-        .map(|value| value as u64)
-        .unwrap_or(0);
-    let tool_call_id = payload.get::<_, String>("toolCallId").unwrap_or_default();
-    let params = match payload.get::<_, Value>("params") {
-        Ok(value) if !value.is_undefined() => js_to_json(ctx, &value)?,
-        _ => serde_json::Value::Null,
-    };
-    let on_update = payload
-        .get::<_, Option<Function>>("onUpdate")
-        .ok()
-        .flatten();
-    let callback = on_update.map(|function| call.completion_sender().capture(function));
-    let Some(entry) = TOOL_REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&tool_id)
-        .cloned()
-    else {
-        call.completion_sender().reject_message(
-            call.id(),
-            format!("kiana: unknown native tool id {tool_id}"),
-        );
-        return Ok(());
-    };
-    let tool = entry.tool;
-    let nested_scope = crate::runner::current_nested_tool_scope().or(entry.nested_scope);
-    let cwd_override = crate::runner::current_cwd_override().or(entry.cwd_override);
-    // `HostCallback` 是 `!Send`，而 `AgentToolUpdateCallback` 要求 `Send + Sync`：更新通过
-    // tokio 通道交给同一线程上的转发任务（两者都在 LocalSet 上协作调度）。
-    let (update_sender, mut update_receiver) = if callback.is_some() {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-        (Some(sender), Some(receiver))
-    } else {
-        (None, None)
-    };
-    let update: Option<AgentToolUpdateCallback> = update_sender.map(|sender| {
-        Arc::new(move |result: AgentToolResult<JsonValue>| {
-            let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
-            let _ = sender.send(json);
-        }) as AgentToolUpdateCallback
-    });
-    if let (Some(callback), Some(mut receiver)) = (callback, update_receiver.take()) {
-        tokio::task::spawn_local(async move {
-            while let Some(json) = receiver.recv().await {
-                callback.invoke(vec![HostValue::Json(json)]);
-            }
-        });
-    }
-    let sender = call.completion_sender();
-    let promise_id = call.id();
-    // 子代理作用域：`create*Tool()` 造出的工具实例绕过子代理工具池，直接执行会让
-    // `disallowedTools` 失效。作用域存在时按工具名交给发起者的 dispatcher（同一套
-    // tools/disallowedTools 与权限上下文）；不存在时保持原宿主行为。
-    let scope_for_run = nested_scope.clone();
-    // `create*Tool().execute(...)` 同样是直接调用 `AgentTool::execute`，补上权限检查。
-    let permission = crate::runner::check_tool_permission(&tool.name, &params);
-    tokio::task::spawn_local(async move {
-        let run = async move {
-            if let Some(scope) = scope_for_run {
-                match scope
-                    .dispatcher
-                    .execute(&tool_call_id, &tool.name, params, None, update)
-                    .await
-                {
-                    Ok(result) => {
-                        let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
-                        sender.resolve(promise_id, HostValue::Json(json));
-                    }
-                    Err(error) => {
-                        sender.reject(
-                            promise_id,
-                            HostValue::Error {
-                                name: error.name.unwrap_or_else(|| "Error".to_owned()),
-                                message: error.message,
-                            },
-                        );
-                    }
-                }
-                return;
-            }
-            if let Some(check) = permission
-                && let Some(reason) = check.await
-            {
-                sender.reject_message(promise_id, reason);
-                return;
-            }
-            match tool
-                .execute
-                .execute(&tool_call_id, params, None, update)
-                .await
-            {
-                Ok(result) => {
-                    let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
-                    sender.resolve(promise_id, HostValue::Json(json));
-                }
-                Err(error) => {
-                    sender.reject(
-                        promise_id,
-                        HostValue::Error {
-                            name: error.name.unwrap_or_else(|| "Error".to_owned()),
-                            message: error.message,
-                        },
-                    );
-                }
-            }
-        };
-        let run = crate::runner::with_optional_nested_tool_scope(nested_scope, run);
-        match cwd_override {
-            Some(cwd) => crate::runner::with_cwd_override(cwd, run).await,
-            None => run.await,
-        }
-    });
-    Ok(())
+    tools::install(ctx, target, config)
 }
 
 /// `kiana-ai.provider-stream` 的宿主处理器：JS 侧 compat 的 `stream` / `streamSimple` 打到这里。
@@ -2362,8 +2015,16 @@ fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
 /// [`simple_stream_options_from_json`] 解析。事件流由 `take_receiver` 取出后 `spawn_local`
 /// 逐条 `invoke(onEvent)`，通道关闭后 resolve `undefined`；没有异步接收端时 reject
 /// `kiana: provider stream requires the async runtime`。
-fn start_provider_stream(call: HostCall<'_>) -> EngineResult<()> {
+fn start_provider_stream(
+    call: HostCall<'_>,
+    config: &JsHostConfig,
+    client: &OnceCell<Result<kiana_ai::http::SharedHttpClient, reqwest::Error>>,
+) -> EngineResult<()> {
     let ctx = call.ctx();
+    if !config.is_trusted_compatibility() {
+        check_capability(&config.capabilities, ExtensionCapability::ProviderIntercept)
+            .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
+    }
     let payload = call.payload();
     let Some(payload) = payload.as_object() else {
         call.completion_sender()
@@ -2382,6 +2043,14 @@ fn start_provider_stream(call: HostCall<'_>) -> EngineResult<()> {
         Ok(value) => model_from_json(&js_to_json(ctx, &value)?),
         Err(_) => Model::default(),
     };
+    let url = url::Url::parse(&model.base_url)
+        .map_err(|_| Exception::throw_type(ctx, "invalid provider base URL"))?;
+    network::check_url(
+        &config.capabilities,
+        config.is_trusted_compatibility(),
+        &url,
+    )
+    .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
     let context = match payload.get::<_, Value>("context") {
         Ok(value) => {
             serde_json::from_value::<Context>(js_to_json(ctx, &value)?).unwrap_or_default()
@@ -2392,6 +2061,21 @@ fn start_provider_stream(call: HostCall<'_>) -> EngineResult<()> {
         Ok(value) if !value.is_undefined() => js_to_json(ctx, &value)?,
         _ => serde_json::Value::Null,
     };
+    let fetch = client.get_or_init(|| {
+        network::provider_client(
+            Arc::new(config.capabilities.clone()),
+            config.is_trusted_compatibility(),
+        )
+    });
+    let mut options = simple_stream_options_from_json(&options_json, config);
+    options.base.fetch = Some(
+        fetch
+            .as_ref()
+            .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?
+            .clone(),
+    );
+    // Codex's WebSocket path bypasses the checked HTTP transport.
+    options.base.transport = Some(Transport::Sse);
     let on_event = payload.get::<_, Option<Function>>("onEvent").ok().flatten();
     let callback = on_event.map(|function| call.completion_sender().capture(function));
     let sender = call.completion_sender();
@@ -2409,26 +2093,18 @@ fn start_provider_stream(call: HostCall<'_>) -> EngineResult<()> {
             ));
         };
         if mode == "streamSimple" {
-            provider.stream_simple(
-                &model,
-                &transcript,
-                simple_stream_options_from_json(&options_json),
-            )
+            provider.stream_simple(&model, &transcript, options)
         } else {
-            provider.stream(&model, &transcript, stream_options_from_json(&options_json))
+            provider.stream(&model, &transcript, options.base)
         }
     } else {
         let provider = kiana_ai::compat::get_api_provider(&api).ok_or_else(|| {
             Exception::throw_message(ctx, &format!("No API provider registered for api: {api}"))
         })?;
         if mode == "streamSimple" {
-            provider.stream_simple(
-                &model,
-                &transcript,
-                simple_stream_options_from_json(&options_json),
-            )
+            provider.stream_simple(&model, &transcript, options)
         } else {
-            provider.stream(&model, &transcript, stream_options_from_json(&options_json))
+            provider.stream(&model, &transcript, options.base)
         }
     };
 
@@ -2455,15 +2131,18 @@ fn start_provider_stream(call: HostCall<'_>) -> EngineResult<()> {
 /// 已知键按 TS 的 camelCase 名映射；`env`/`headers`/`identity`/`samplingParams` 等结构体字段
 /// 用 `serde` 解析，失败时置 `None`（不报错）。数字字段用 `as_u64`/`as_f64`：字符串或 `null`
 /// 会被静默忽略。其余键原样进 `extra`。
-fn stream_options_from_json(value: &serde_json::Value) -> StreamOptions {
-    let mut options = StreamOptions::default();
+fn stream_options_from_json(value: &serde_json::Value, config: &JsHostConfig) -> StreamOptions {
+    let mut options = StreamOptions {
+        env: Some(provider_env(value.get("env"), config)),
+        ..StreamOptions::default()
+    };
     let Some(object) = value.as_object() else {
         return options;
     };
     for (key, value) in object {
         match key.as_str() {
             "apiKey" => options.api_key = value.as_str().map(str::to_owned),
-            "env" => options.env = serde_json::from_value(value.clone()).ok(),
+            "env" | "transport" => {}
             "headers" => options.headers = serde_json::from_value(value.clone()).ok(),
             "identity" => options.identity = serde_json::from_value(value.clone()).ok(),
             "timeoutMs" => options.timeout_ms = value.as_u64(),
@@ -2474,7 +2153,6 @@ fn stream_options_from_json(value: &serde_json::Value) -> StreamOptions {
                 options.sampling_params = serde_json::from_value(value.clone()).ok()
             }
             "maxTokens" => options.max_tokens = value.as_u64(),
-            "transport" => options.transport = serde_json::from_value(value.clone()).ok(),
             "cacheRetention" => {
                 options.cache_retention = serde_json::from_value(value.clone()).ok()
             }
@@ -2495,8 +2173,11 @@ fn stream_options_from_json(value: &serde_json::Value) -> StreamOptions {
 /// `reasoning`、`deferred`、`thinkingBudgets`）；每个字段解析失败时保持 `None`。这 4 个键对
 /// `StreamOptions` 是未知键，因此也留在 `base.extra` 里；下游 `build_base_options` 只用专用
 /// 字段重建 base（`extra` 被丢弃），生效的是这里的专用字段。
-fn simple_stream_options_from_json(value: &serde_json::Value) -> SimpleStreamOptions {
-    let base = stream_options_from_json(value);
+fn simple_stream_options_from_json(
+    value: &serde_json::Value,
+    config: &JsHostConfig,
+) -> SimpleStreamOptions {
+    let base = stream_options_from_json(value, config);
     let mut options = SimpleStreamOptions {
         base,
         ..SimpleStreamOptions::default()

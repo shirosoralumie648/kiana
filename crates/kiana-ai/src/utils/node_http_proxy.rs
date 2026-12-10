@@ -78,8 +78,11 @@ fn get_proxy_env(key: &str, env: Option<&ProviderEnv>) -> String {
             .filter(|value| !value.is_empty())
             .cloned()
     };
-    from_env(&lowercase_key)
-        .or_else(|| from_env(&uppercase_key))
+    let scoped = from_env(&lowercase_key).or_else(|| from_env(&uppercase_key));
+    if !super::provider_env::allows_process_env(env) {
+        return scoped.unwrap_or_default();
+    }
+    scoped
         .or_else(|| get_provider_env_value(&lowercase_key, None))
         .or_else(|| get_provider_env_value(&uppercase_key, None))
         .unwrap_or_default()

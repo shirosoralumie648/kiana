@@ -1,6 +1,8 @@
 //! 处理工具调用前后的 hook、扩展回调、权限判定与审计。
 
 mod authorization;
+mod confinement;
+mod direct;
 
 use super::*;
 use kiana_agent_core::types::{
@@ -65,6 +67,11 @@ impl Core {
         if let Some(result) = self.permission_before_tool_call(&context, hook_allow).await {
             return Some(result);
         }
+        if let Some(reason) =
+            self.workspace_tool_confinement_refusal(&context.tool_call.name, context.args.get())
+        {
+            return Some(blocked_tool_result(reason));
+        }
 
         // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
         // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
@@ -78,6 +85,9 @@ impl Core {
         context: &BeforeToolCallContext,
     ) -> Result<bool, BeforeToolCallResult> {
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
+        if let Some(reason) = self.outer_tool_confinement_refusal(&request) {
+            return Err(blocked_tool_result(reason));
+        }
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             self.record_touched_paths(&request);
             return Err(blocked_tool_result(reason));
@@ -135,17 +145,36 @@ impl Core {
             return;
         };
         let output = tool_result_text(&context.result.content);
-        continuity.record_execution(
+        let workdir = self.bash_cwd_for_spawn();
+        continuity.record_execution_with_receipt(
             &context.tool_call.name,
             context.args.clone(),
             output,
             receipt_status(context.is_error),
+            |record| {
+                if self.tool_is_builtin(&context.tool_call.name) {
+                    match crate::receipt::ReceiptSigner::load_or_create(
+                        &self.settings_manager.agent_dir(),
+                    ) {
+                        Ok(signer) => {
+                            let session_id = self.session_id();
+                            let receipt_context = crate::receipt::ReceiptContext::for_session(
+                                &session_id,
+                                &session_id,
+                                &workdir,
+                            );
+                            record.sign(&signer, &receipt_context, &context.tool_call.id);
+                        }
+                        Err(error) => continuity
+                            .push_diagnostic(format!("tool receipt signing failed: {error}")),
+                    }
+                }
+            },
         );
         if context.is_error {
             return;
         }
         // 只对能枚举路径的文件工具记 ledger；bash 的任意写入无法枚举。
-        let workdir = self.bash_cwd_for_spawn();
         for relative in written_paths_from_args(&context.tool_call.name, &context.args) {
             let path = if Path::new(&relative).is_absolute() {
                 PathBuf::from(&relative)
@@ -280,7 +309,11 @@ impl Core {
     }
 
     /// 按实际工具启动目录解析权限请求中的相对路径。
-    fn tool_permission_request(&self, tool_name: &str, args: JsonValue) -> PermissionRequest {
+    pub(super) fn tool_permission_request(
+        &self,
+        tool_name: &str,
+        args: JsonValue,
+    ) -> PermissionRequest {
         let builtin = self.tool_is_builtin(tool_name);
         let shell_prefix = (builtin && tool_name == "bash")
             .then(|| self.settings_manager.get_shell_command_prefix())
@@ -315,6 +348,9 @@ impl Core {
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         // `paths` 技能可见性也使用钩子改写后的权限请求，即使会话未启用权限引擎。
         self.record_touched_paths(&request);
+        if let Some(reason) = self.outer_tool_confinement_refusal(&request) {
+            return Some(blocked_tool_result(reason));
+        }
         // ADR-005 Stage 1：凭据路径地板先于权限引擎，也先于“没有引擎”的早退。
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(blocked_tool_result(reason));
@@ -328,77 +364,6 @@ impl Core {
         )
         .await
         .map(blocked_tool_result)
-    }
-
-    /// 扩展**直接**执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）时的权限
-    /// 检查。这两条路径不经过 `before_tool_call`，必须由扩展宿主回调到这里。
-    pub(super) async fn tool_permission_refusal(
-        &self,
-        tool_name: String,
-        args: JsonValue,
-    ) -> Option<String> {
-        let reason = self
-            .direct_tool_permission_refusal(&tool_name, args.clone(), false)
-            .await;
-        if reason.is_none()
-            && self.hook_runtime.has_tool_hooks()
-            && lock(&self.tool_registry).contains_key(&tool_name)
-            && let Some(task) = tokio::task::try_id()
-        {
-            // 扩展权限回调不含调用 ID。宿主在同一个 LocalSet 任务内立即进入工具包装，
-            // 由包装取走这次许可并使用实际执行 ID。独立工具实例没有会话包装。
-            let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
-            DIRECT_TOOL_PERMISSION.with(|slot| {
-                slot.replace(Some(DirectToolPermission {
-                    task,
-                    core_id,
-                    tool_name,
-                    args,
-                }));
-            });
-            tokio::task::spawn_local(async move {
-                DIRECT_TOOL_PERMISSION.with(|slot| {
-                    if slot
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|permit| permit.task == task)
-                    {
-                        slot.take();
-                    }
-                });
-            });
-        }
-        reason
-    }
-
-    async fn direct_tool_permission_refusal(
-        &self,
-        tool_name: &str,
-        args: JsonValue,
-        hook_allowed: bool,
-    ) -> Option<String> {
-        if self.side_active() {
-            return Some(side::SIDE_TOOLS_DENIED.to_string());
-        }
-        let mut request = self.tool_permission_request(tool_name, args);
-        if request.builtin && request.cwd != Path::new(&self.cwd) {
-            // 扩展直调可能执行会话工具或同名的独立工具，两种执行目录的路径都需检查。
-            let from_startup =
-                PermissionRequest::from_tool_call(tool_name, &request.args, self.cwd.as_str());
-            request.paths.extend(from_startup.paths);
-            request.paths.sort();
-            request.paths.dedup();
-            request.read_paths.extend(from_startup.read_paths);
-            request.read_paths.sort();
-            request.read_paths.dedup();
-        }
-        self.record_touched_paths(&request);
-        if let Some(reason) = self.safety_floor_refusal(&request).await {
-            return Some(reason);
-        }
-        let engine = lock(&self.permissions).clone()?;
-        self.refusal_for(&engine, &request, hook_allowed, None)
-            .await
     }
 
     /// 运行期切换权限模式。
@@ -595,6 +560,11 @@ impl Core {
         if self.side_active() {
             return Some(side::SIDE_TOOLS_DENIED.to_string());
         }
+        let args = serde_json::json!({"command": command});
+        let request = PermissionRequest::from_tool_call("bash", &args, cwd);
+        if let Some(reason) = self.confinement_refusal(&request) {
+            return Some(reason);
+        }
         if self.remote_tools.is_none()
             && self
                 .sandbox_manager()
@@ -603,8 +573,6 @@ impl Core {
         {
             return Some(super::setup::SHELL_SANDBOX_DISABLED.to_string());
         }
-        let args = serde_json::json!({"command": command});
-        let request = PermissionRequest::from_tool_call("bash", &args, cwd);
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
         }
@@ -725,8 +693,7 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
     ) -> PermissionDecision {
-        // 顺序：引擎（deny 永远优先）→ 技能激活只把 `Ask` 放行 → MCP annotations
-        // 只对 MCP 工具做额外收紧/read-only 放宽。任何一层都不会把 deny 改成 allow。
+        // 活动技能的规则在权限引擎内评估，MCP annotations 再应用工具提示。
         let decision = match lock(&self.skill_tool).as_ref() {
             Some(tool) => {
                 let now = now_utc();
@@ -1301,9 +1268,12 @@ impl Core {
         let args = args.get();
         if args != params
             && let Some(reason) = self
-                .direct_tool_permission_refusal(tool_name, args.clone(), allow)
+                .direct_tool_permission_refusal(tool_name, args.clone(), allow, None)
                 .await
         {
+            return Err(direct_tool_error(reason));
+        }
+        if let Some(reason) = self.workspace_tool_confinement_refusal(tool_name, args.clone()) {
             return Err(direct_tool_error(reason));
         }
         if signal.is_some_and(CancellationToken::is_cancelled) {

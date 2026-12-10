@@ -8,8 +8,7 @@
 //!
 //! # 安全边界
 //!
-//! - 激活只产生 **Allow** 规则；[`evaluate_with_activations`] 先跑权限引擎，`Deny` 原样
-//!   返回，因此 hint/技能授权永远不会覆盖显式 deny、灾难性命令检查或 read-only 模式。
+//! - 激活只产生 **Allow** 规则。权限引擎在安全门控和显式 Ask 之后评估这些规则。
 //! - 规则只在激活存活期间有效：`revoke` / `clear`（会话结束）/ `prune_expired` 之后同一
 //!   请求重新回到 `Ask`。
 //! - 不写持久授权：规则只存在于 [`SkillActivationSet`] 的内存里；调用方不得把它们写进
@@ -203,11 +202,12 @@ impl SkillActivationSet {
             .filter(|activation| activation.is_active_at(now))
         {
             engine.compile_rule_globs(&mut activation.permission_rules);
-            if activation
-                .permission_rules
-                .iter()
-                .any(|rule| rule.decision() == RuleDecision::Allow && rule.matches(request))
-            {
+            if activation.permission_rules.iter().any(|rule| {
+                rule.decision() == RuleDecision::Allow
+                    && (request.simple_command
+                        || !matches!(rule, PermissionRule::ExactCommand { .. }))
+                    && rule.matches(request)
+            }) {
                 return Some(activation.skill_name.clone());
             }
         }
@@ -222,28 +222,22 @@ impl SkillActivationSet {
 }
 
 /// 带技能激活的权限判定。
-///
-/// 顺序：
-/// 1. `engine.evaluate`（含灾难性命令、Deny 规则、会话批准、Ask/Allow 规则与模式默认）；
-/// 2. 结果不是 `Ask` 时原样返回（`Deny` 永远赢）；
-/// 3. 否则若某个有效激活的 Allow 规则命中请求，返回 `Allow`（reason 指明技能名）；
-/// 4. 没有命中则保留 `Ask`。
 pub fn evaluate_with_activations(
     engine: &PermissionEngine,
     activations: &SkillActivationSet,
     request: &PermissionRequest,
     now: DateTime<Utc>,
 ) -> PermissionDecision {
-    let decision = engine.evaluate(request);
-    if !decision.is_ask() {
-        return decision;
+    let mut active = activations.lock();
+    let mut extra = Vec::new();
+    for activation in active.iter_mut().filter(|entry| entry.is_active_at(now)) {
+        engine.compile_rule_globs(&mut activation.permission_rules);
+        extra.push((
+            activation.skill_name.as_str(),
+            activation.permission_rules.as_slice(),
+        ));
     }
-    match activations.allows(engine, request, now) {
-        Some(skill) => PermissionDecision::Allow {
-            reason: format!("Allowed by active skill \"{skill}\"."),
-        },
-        None => decision,
-    }
+    engine.evaluate_with_extra_allow_rules(request, &extra)
 }
 
 /// 当前时间（测试可注入固定值，生产用）。

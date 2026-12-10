@@ -171,17 +171,26 @@ pub(super) fn environment_key_allowed(config: &JsHostConfig, key: &str) -> bool 
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
 
-pub(super) struct FsAccess {
+pub(crate) struct FsAccess {
     pub(super) config: Arc<JsHostConfig>,
     pub(super) cwd: PathBuf,
 }
 
 impl FsAccess {
+    pub(crate) fn for_tools(config: &Arc<JsHostConfig>, cwd: Option<PathBuf>) -> Self {
+        Self {
+            config: Arc::clone(config),
+            cwd: cwd
+                .or_else(|| config.virtual_cwd.clone())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
+        }
+    }
+
     fn check(&self, path: &Path, access: Access) -> io::Result<()> {
         let capability = match access {
             Access::Read => ExtensionCapability::FsRead(path),
@@ -212,7 +221,7 @@ impl FsAccess {
         Ok(resolved)
     }
 
-    pub(super) fn checked_path_text(
+    pub(crate) fn checked_path_text(
         &self,
         path: &str,
         access: Access,

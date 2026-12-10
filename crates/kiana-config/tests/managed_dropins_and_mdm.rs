@@ -519,6 +519,11 @@ fn assert_mdm_failure_policy(config: &MergedConfig) {
     assert_eq!(config.value()["permissions"]["mode"], "read-only");
     assert_eq!(config.value()["disableAllHooks"], true);
     assert_eq!(config.value()["allowed_mcp_servers"], json!([]));
+    for key in ["allowedHttpHookUrls", "httpHookAllowedEnvVars"] {
+        assert_eq!(config.value()[key], json!([]));
+        assert_eq!(config.origin(key), Some(ConfigLayerSource::Managed));
+        assert!(config.value()["security"].get(key).is_none());
+    }
     assert_eq!(config.value()["sandbox"]["network"]["enabled"], false);
     assert!(config.policy().disable_bypass_permissions_mode);
     assert_eq!(
@@ -531,6 +536,46 @@ fn assert_mdm_failure_policy(config: &MergedConfig) {
             .unwrap()
             .contains(&json!("*"))
     );
+}
+
+#[test]
+fn managed_mdm_http_hook_allowlists_are_validated_and_fail_closed() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "user/settings.json",
+        r#"{"allowedHttpHookUrls":["*"],"security":{"httpHookAllowedEnvVars":["SECRET"]}}"#,
+    );
+    let source = MdmSourceKind::WindowsHklm;
+    let load = |payload| {
+        fixture.load(&FakeReader {
+            primary: vec![source.clone()],
+            payloads: vec![(source.clone(), payload)],
+            ..FakeReader::default()
+        })
+    };
+    let valid = load(
+        r#"{"allowedHttpHookUrls":["https://safe.example/*"],"security":{"httpHookAllowedEnvVars":["SAFE"]}}"#,
+    );
+    assert!(valid.diagnostics().is_empty(), "{:?}", valid.diagnostics());
+    assert_eq!(
+        valid.value()["allowedHttpHookUrls"],
+        json!(["https://safe.example/*"])
+    );
+    assert_eq!(valid.value()["httpHookAllowedEnvVars"], json!(["SAFE"]));
+    for payload in [
+        r#"{"allowedHttpHookUrls":["*",false]}"#,
+        r#"{"security":{"httpHookAllowedEnvVars":"SECRET"}}"#,
+        r#"{"security":{"unknown":true}}"#,
+    ] {
+        let invalid = load(payload);
+        assert_mdm_failure_policy(&invalid);
+        assert!(
+            invalid
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.code == "invalid_mdm_payload")
+        );
+    }
 }
 
 #[test]

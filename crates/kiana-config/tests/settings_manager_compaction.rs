@@ -9,9 +9,13 @@ use indexmap::IndexMap;
 use kiana_config::settings::schema::{CompactionModelOverride, CompactionSettings, Settings};
 use kiana_config::settings::{
     CompactionModelRef, InMemorySettingsStorage, ResolvedCompactionSettings, SettingsManager,
-    SettingsScope, SettingsStorage,
+    SettingsManagerCreateOptions, SettingsScope, SettingsStorage,
 };
 use serde_json::{Value, json};
+
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
 
 const MODEL: CompactionModelRef<'static> = CompactionModelRef {
     provider: "provider",
@@ -257,7 +261,7 @@ async fn merges_project_model_overrides_per_field_before_resolving_fallbacks() {
             ]),
         )]),
     );
-    let manager = SettingsManager::from_storage(storage);
+    let manager = SettingsManager::from_storage_with_options(storage, TRUSTED_PROJECT);
     assert_eq!(
         manager.get_compaction_settings(Some(MODEL)).expect("valid"),
         ResolvedCompactionSettings {

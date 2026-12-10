@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::acceptance::{AcceptanceContext, ExecutionRecord, evaluate_acceptance};
 use crate::subagent::WorkResult;
 use crate::subagent::verify::{
-    EvidenceVerdict, WorkVerification, evidence_as_execution, verify_work_at_agent_dir,
+    EvidenceVerdict, WorkReceiptExpectation, WorkVerification, verify_persisted_work,
 };
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle, WorkRecord};
 
@@ -156,9 +156,10 @@ pub fn verify_work_header(
             .push(json!({"code": code, "detail": "Work requires manual intervention"}));
         return report;
     }
-    let run = work.tip_run();
-    let result = run.and_then(WorkRecord::terminal_result);
-    let Some(result) = result else {
+    let Some((run, result)) = work
+        .tip_run()
+        .and_then(|run| Some((run, run.terminal_result()?)))
+    else {
         report
             .failures
             .push(json!({"code": "not_terminal", "detail": "Work has no terminal run to check"}));
@@ -179,7 +180,18 @@ pub fn verify_work_header(
             "detail": format!("Latest terminal run ended with status `{}`", result.terminal.status()),
         }));
     }
-    let verification = verify_work_at_agent_dir(result, agent_dir);
+    let root = verification_workdir(workdir, result, Some(run), cwd);
+    let receipt_root = root.filter(|path| path.is_dir());
+    let expected = WorkReceiptExpectation {
+        work_uid: &work.work_uid,
+        work_id: work.work_id,
+        run_id: &run.run_id.0,
+        parent_session_id: &run.parent_session_id,
+        worker_session_ids: &run.worker_session_ids,
+        workdir: receipt_root.map(crate::receipt::canonical_workdir),
+        workspace_revision: receipt_root.and_then(crate::receipt::workspace_head),
+    };
+    let (verification, executions) = verify_persisted_work(result, agent_dir, Some(&expected));
     if verification.mismatches > 0 {
         hard_failed = true;
         report.failures.push(json!({
@@ -188,23 +200,17 @@ pub fn verify_work_header(
         }));
     }
     record_provenance_failure(&mut report, result);
-    let unidentified_execution = result
+    let unattested_shell = result
         .evidence
         .iter()
-        .any(|item| crate::acceptance::is_shell_tool(&item.tool) && item.arguments.is_none());
-    let executions: Vec<_> = result
-        .evidence
-        .iter()
-        .zip(&verification.evidence)
-        .filter(|(_, receipt)| receipt.verdict != EvidenceVerdict::Mismatch)
-        .filter_map(|(item, _)| evidence_as_execution(item))
-        .collect();
+        .zip(&executions)
+        .any(|(item, record)| crate::acceptance::is_shell_tool(&item.tool) && record.is_none());
+    let executions: Vec<_> = executions.into_iter().flatten().collect();
     let has_verified_evidence = verification
         .evidence
         .iter()
         .any(|item| item.verdict == EvidenceVerdict::Verified);
     report.evidence = Some(verification);
-    let root = verification_workdir(workdir, result, run, cwd);
     report.workdir = root.map(Path::to_path_buf);
     for criterion in work
         .acceptance_criteria
@@ -212,12 +218,13 @@ pub fn verify_work_header(
         .filter(|criterion| !criterion.trim().is_empty())
     {
         let (status, code, detail) =
-            if unidentified_execution && criterion.trim().starts_with("tests_passed:") {
+            if unattested_shell && criterion.trim().starts_with("tests_passed:") {
                 (
-                    "unchecked",
-                    "test_evidence_unverifiable",
-                    "A recorded shell receipt has no command arguments".into(),
-                )
+                "unchecked",
+                "test_evidence_unverifiable",
+                "A recorded shell execution could not be authenticated with its command arguments"
+                    .into(),
+            )
             } else {
                 evaluate_criterion(criterion, root, &executions)
             };

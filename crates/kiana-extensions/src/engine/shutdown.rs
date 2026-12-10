@@ -34,6 +34,7 @@ impl JsEngine {
         self.shared.shutting_down.set(true);
         self.shared.timers.borrow_mut().clear();
         self.completions.borrow_mut().take();
+        self.set_tool_permission_check(None);
         self.shared.signal_activity();
     }
 

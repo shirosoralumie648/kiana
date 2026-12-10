@@ -35,6 +35,7 @@ impl SubagentPermissionContext {
             mode: self.mode,
             approval: self.approval,
             workspace_root: self.workspace_root.clone(),
+            confinement: self.confinement.clone(),
             mcp_annotations: self.mcp_annotations.clone(),
         }
     }

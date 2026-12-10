@@ -648,7 +648,7 @@ impl DefaultResourceLoader {
     /// 结果。
     ///
     /// 注意：`options.settings_manager` 为 `None` 时，缺省创建的 `SettingsManager::create`
-    /// 会读取磁盘上的 global / project settings.json（`FileSettingsStorage::with_lock` →
+    /// 会读取磁盘上的全局设置（`FileSettingsStorage::with_lock` →
     /// `read_utf8_lossy`），这是本函数里唯一的真实 IO；除此之外不做任何资源加载。
     ///
     /// `extension_factories` 中只有 `builtin: true` 的具名项被移入内置表（同名后者覆盖前者）；

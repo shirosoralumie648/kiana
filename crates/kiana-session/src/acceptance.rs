@@ -2,9 +2,8 @@
 //!
 //! 关键约束：
 //!
-//! - **runtime-stamped receipt**：每条执行记录由 [`ExecutionRecord::record`] 在运行时
-//!   计算 `args_sha256` / `output_sha256` / `seq`；判定前用 [`ExecutionRecord::verify`]
-//!   重新计算并比对，防止“后来补写的凭证”被当作执行证据。
+//! - **runtime-stamped receipt**：宿主工具派发时计算 `args_sha256`、`output_sha256`、`seq`
+//!   并签发凭证；验收复核签名和原始数据后才使用执行证据。
 //! - `tests_passed:<command>` 必须锚定到**真实执行**：存在匹配的 shell 执行记录、
 //!   receipt 校验通过、命令结构匹配（`&&`/`;`/`||` 分段后按 token 比较可执行文件与
 //!   参数；`echo` 里提到命令不算；额外 flag 必须可证明不改变测试选择）、且输出包含
@@ -490,7 +489,7 @@ fn evaluate_tests_passed(
     // UNVERIFIED，而不是让旧证据继续生效。
     let mut latest: Option<(CommandMatch, &ExecutionRecord)> = None;
     for execution in context.executions {
-        if !is_shell_tool(&execution.tool) || !execution.verify() {
+        if !is_shell_tool(&execution.tool) || !execution.verify_status() {
             continue;
         }
         let Some(executed) = execution.command() else {
@@ -527,6 +526,10 @@ fn evaluate_tests_passed(
             );
             return;
         }
+    }
+    if !execution.has_output() {
+        leaf.detail = "matching execution output was not persisted".to_string();
+        return;
     }
     // 记录的输出尾巴必须属于匹配段：末段重定向或前面有非静默段时，通过/失败
     // 形状都可能来自别处，不能作为测试证据。

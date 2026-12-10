@@ -4,9 +4,9 @@
 //! 的原始参数/输出是运行时打戳时写入的有界副本（
 //! [`crate::subagent::result::EVIDENCE_RAW_CAP_BYTES`]）。逐条重算 sha256：
 //!
-//! - 原始值可用且哈希一致 → [`EvidenceVerdict::Verified`]；
+//! - 签名有效、上下文匹配，且原始值可用、哈希一致 → [`EvidenceVerdict::Verified`]；
 //! - 签名或哈希不一致、或凭证字段本身畸形 → [`EvidenceVerdict::Mismatch`]；
-//! - 原始值缺失（超过上限、旧账本或流里没有结果）→
+//! - 签名、验证密钥、上下文或原始值缺失（例如超过上限或来自旧账本）→
 //!   [`EvidenceVerdict::Unverifiable`]。
 //!
 //! 只有 hash 的条目**不会**被当作“已复核”；[`WorkVerification::verified`] 要求至少
@@ -18,18 +18,21 @@ use std::path::Path;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
-use super::result::matches_json_digest;
+use crate::acceptance::ExecutionRecord;
+use crate::receipt::ReceiptContext;
+
+use super::result::{ReceiptStatus, ToolReceipt, matches_json_digest};
 use super::work::{WorkEvidence, WorkId, WorkResult};
 
 /// 单条证据的复核结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceVerdict {
-    /// 原始参数与输出都在，且重算哈希一致。
+    /// 签名和上下文匹配，原始参数和输出的哈希均可复核。
     Verified,
     /// 凭证畸形，或重算哈希与记录不一致。
     Mismatch,
-    /// 原始值缺失，无法复核（只有 hash 不算通过）。
+    /// 缺少验证所需的签名、密钥、上下文、来源或原始值。
     Unverifiable,
 }
 
@@ -143,17 +146,57 @@ pub fn verify_work(result: &WorkResult) -> WorkVerification {
 
 /// Verify persisted receipts using the host key from the configured agent directory.
 pub fn verify_work_at_agent_dir(result: &WorkResult, agent_dir: &Path) -> WorkVerification {
+    verify_persisted_work(result, agent_dir, None).0
+}
+
+/// Expected identity from the Work header and its selected workspace.
+pub(crate) struct WorkReceiptExpectation<'a> {
+    pub(crate) work_uid: &'a str,
+    pub(crate) work_id: WorkId,
+    pub(crate) run_id: &'a str,
+    pub(crate) parent_session_id: &'a str,
+    pub(crate) worker_session_ids: &'a [String],
+    pub(crate) workdir: Option<String>,
+    pub(crate) workspace_revision: Option<String>,
+}
+
+pub(crate) fn verify_persisted_work(
+    result: &WorkResult,
+    agent_dir: &Path,
+    expected: Option<&WorkReceiptExpectation<'_>>,
+) -> (WorkVerification, Vec<Option<ExecutionRecord>>) {
     let key = result
         .evidence
         .iter()
         .any(|evidence| evidence.signed_receipt.is_some())
         .then(|| crate::receipt::load_receipt_verifying_key(agent_dir).ok())
         .flatten();
-    let evidence: Vec<EvidenceVerification> = result
-        .evidence
-        .iter()
-        .map(|evidence| verify_evidence(evidence, key.as_ref()))
-        .collect();
+    let mut evidence = Vec::new();
+    let mut executions = Vec::new();
+    for item in &result.evidence {
+        let (proof, execution) = match authenticate_evidence(item, result, key.as_ref(), expected) {
+            Ok((context, key)) => {
+                let proof = verify_complete_evidence(item);
+                let execution = expected.and_then(|_| {
+                    if proof.verdict == EvidenceVerdict::Verified {
+                        evidence_as_execution(item, context, key)
+                    } else if item.output.is_none() {
+                        // The authenticated command and status still supersede a previous match.
+                        // This execution carries no output and cannot prove that tests passed.
+                        signed_shell_execution(item, context, key)
+                    } else {
+                        None
+                    }
+                });
+                (proof, execution)
+            }
+            Err(proof) => (proof, None),
+        };
+        evidence.push(proof);
+        if expected.is_some() {
+            executions.push(execution);
+        }
+    }
     let mismatches = evidence
         .iter()
         .filter(|item| item.verdict == EvidenceVerdict::Mismatch)
@@ -163,7 +206,7 @@ pub fn verify_work_at_agent_dir(result: &WorkResult, agent_dir: &Path) -> WorkVe
         .filter(|item| item.verdict == EvidenceVerdict::Unverifiable)
         .count();
     let verified = !evidence.is_empty() && mismatches == 0 && unverifiable == 0;
-    WorkVerification {
+    let verification = WorkVerification {
         work_id: result.work_id,
         run_id: result.run_id.as_ref().map(|run| run.0.clone()),
         terminal: result.terminal.status().to_string(),
@@ -171,41 +214,43 @@ pub fn verify_work_at_agent_dir(result: &WorkResult, agent_dir: &Path) -> WorkVe
         verified,
         mismatches,
         unverifiable,
-    }
+    };
+    (verification, executions)
 }
 
-fn verify_evidence(evidence: &WorkEvidence, key: Option<&VerifyingKey>) -> EvidenceVerification {
+fn authenticate_evidence<'a>(
+    evidence: &WorkEvidence,
+    result: &'a WorkResult,
+    key: Option<&'a VerifyingKey>,
+    expected: Option<&WorkReceiptExpectation<'_>>,
+) -> Result<(&'a ReceiptContext, &'a VerifyingKey), EvidenceVerification> {
+    let Some(receipt) = &evidence.signed_receipt else {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Unverifiable,
+            "receipt lacks cryptographic signature",
+        ));
+    };
+    let Some(key) = key else {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Unverifiable,
+            "Work receipt verifying key is unavailable",
+        ));
+    };
     if evidence.seq == 0 || evidence.tool.is_empty() {
-        return verdict(
+        return Err(verdict(
             evidence,
             EvidenceVerdict::Mismatch,
             "receipt is missing its seq or tool name",
-        );
+        ));
     }
     if !is_sha256(&evidence.args_sha256) || !is_sha256(&evidence.output_sha256) {
-        return verdict(
+        return Err(verdict(
             evidence,
             EvidenceVerdict::Mismatch,
             "receipt contains a malformed digest",
-        );
-    }
-    if let Some(receipt) = &evidence.signed_receipt {
-        let binding = crate::receipt::ReceiptBinding {
-            seq: evidence.seq,
-            tool: &evidence.tool,
-            tool_call_id: evidence.tool_call_id.as_deref().unwrap_or_default(),
-            args_sha256: &evidence.args_sha256,
-            output_sha256: &evidence.output_sha256,
-            status: &evidence.status,
-            host_builtin: evidence.host_builtin,
-        };
-        if !key.is_some_and(|key| binding.verify(receipt, key)) {
-            return verdict(
-                evidence,
-                EvidenceVerdict::Mismatch,
-                "receipt signature does not match the evidence and trusted Work receipt key",
-            );
-        }
+        ));
     }
     for (raw, digest, label) in [
         (&evidence.arguments, &evidence.args_sha256, "argument"),
@@ -215,13 +260,68 @@ fn verify_evidence(evidence: &WorkEvidence, key: Option<&VerifyingKey>) -> Evide
             .as_ref()
             .is_some_and(|value| !matches_json_digest(value, digest))
         {
-            return verdict(
+            return Err(verdict(
                 evidence,
                 EvidenceVerdict::Mismatch,
                 format!("{label} digest does not match the recorded {label}"),
-            );
+            ));
         }
     }
+    let mut scopes = result
+        .receipt_scopes
+        .iter()
+        .filter(|scope| (scope.first_seq..=scope.last_seq).contains(&evidence.seq));
+    let Some(scope) = scopes.next() else {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Unverifiable,
+            "receipt lacks its recorded Work execution context",
+        ));
+    };
+    if expected.is_some_and(|expected| expected.workdir.is_none()) {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Unverifiable,
+            "Work receipt workspace is unavailable",
+        ));
+    }
+    let context = &scope.context;
+    if scopes.next().is_some()
+        || context.work_id != Some(result.work_id.0)
+        || context.run_id.as_deref() != result.run_id.as_ref().map(|run| run.0.as_str())
+        || expected.is_some_and(|expected| !expected.matches(context))
+    {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Mismatch,
+            "receipt context does not match this Work, Run, session or workspace",
+        ));
+    }
+    if !evidence.binding(context).verify(receipt, key) {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Mismatch,
+            "receipt signature does not match the evidence and trusted Work receipt key",
+        ));
+    }
+    Ok((context, key))
+}
+
+impl WorkReceiptExpectation<'_> {
+    fn matches(&self, context: &ReceiptContext) -> bool {
+        context.work_uid.as_deref() == Some(self.work_uid)
+            && context.work_id == Some(self.work_id.0)
+            && context.run_id.as_deref() == Some(self.run_id)
+            && context.parent_session_id == self.parent_session_id
+            && (self.worker_session_ids.is_empty()
+                || self.worker_session_ids.contains(&context.child_session_id))
+            && self.workdir.as_ref().is_some_and(|workdir| {
+                context.workdir == *workdir && context.workspace_revision == self.workspace_revision
+            })
+    }
+}
+
+fn verify_complete_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
     if evidence.host_builtin != Some(true) {
         return verdict(
             evidence,
@@ -244,7 +344,7 @@ fn verify_evidence(evidence: &WorkEvidence, key: Option<&VerifyingKey>) -> Evide
     verdict(
         evidence,
         EvidenceVerdict::Verified,
-        "arguments and output match their recorded digests",
+        "signature, arguments and output match the recorded Work execution",
     )
 }
 
@@ -265,41 +365,43 @@ fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Reconstruct a shell execution after validating the receipt's signature and available digests.
-/// A matching command with a capped output supersedes older executions but cannot prove success.
+/// Reconstruct fully verified shell evidence as an execution without replacing the signature.
 pub(crate) fn evidence_as_execution(
     evidence: &WorkEvidence,
-) -> Option<crate::acceptance::ExecutionRecord> {
-    use super::result::ReceiptStatus;
+    context: &ReceiptContext,
+    key: &VerifyingKey,
+) -> Option<ExecutionRecord> {
+    evidence.output.as_ref()?;
+    signed_shell_execution(evidence, context, key)
+}
 
+fn signed_shell_execution(
+    evidence: &WorkEvidence,
+    context: &ReceiptContext,
+    key: &VerifyingKey,
+) -> Option<ExecutionRecord> {
     if evidence.host_builtin != Some(true) || !crate::acceptance::is_shell_tool(&evidence.tool) {
         return None;
     }
-    let arguments = evidence.arguments.clone()?;
-    let output_text = evidence.output.as_ref().map_or_else(String::new, |output| {
-        if let Some(content) = output.get("content").and_then(serde_json::Value::as_array) {
-            return content
-                .iter()
-                .filter_map(|block| block.get("text")?.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        output
-            .as_str()
-            .or_else(|| output.get("text")?.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    });
-    let status = if evidence.status == "succeeded" || evidence.output.is_none() {
-        ReceiptStatus::Succeeded
-    } else {
-        ReceiptStatus::Failed
+    let status = match evidence.status.as_str() {
+        "succeeded" => ReceiptStatus::Succeeded,
+        "failed" => ReceiptStatus::Failed,
+        "cancelled" => ReceiptStatus::Cancelled,
+        "timed_out" => ReceiptStatus::TimedOut,
+        "unknown" => ReceiptStatus::Unknown,
+        _ => return None,
     };
-    Some(crate::acceptance::ExecutionRecord::record(
-        &evidence.tool,
-        arguments,
-        output_text,
+    let receipt = ToolReceipt {
+        tool: evidence.tool.clone(),
+        tool_call_id: evidence.tool_call_id.clone()?,
+        args_sha256: evidence.args_sha256.clone(),
+        output_sha256: evidence.output_sha256.clone(),
+        arguments: evidence.arguments.clone(),
+        output: evidence.output.clone(),
         status,
-        evidence.seq,
-    ))
+        host_builtin: evidence.host_builtin,
+        signed_receipt: Some(evidence.signed_receipt.clone()?),
+        seq: evidence.seq,
+    };
+    ExecutionRecord::from_persisted_receipt(receipt, context, key)
 }

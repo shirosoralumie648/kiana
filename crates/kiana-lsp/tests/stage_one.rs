@@ -265,7 +265,8 @@ async fn restart_revalidates_a_local_install_and_watchers_match_the_project_root
         std::fs::write(&command, format!("#!/bin/sh\nKIANA_LSP_STAGE_ONE_SCENARIO={label} exec '{fixture}' --exact stage_one_server\n")).unwrap();
         std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let manager = LspServerManager::new(LspConfig::default(), root.path());
+    let manager = LspServerManager::new(LspConfig::default(), root.path())
+        .with_discovery_policy(DiscoveryPolicy::TrustedWorkspace);
     let token = CancellationToken::new();
     let client = manager.client_for_file_shared(&path, &token).await.unwrap();
     client

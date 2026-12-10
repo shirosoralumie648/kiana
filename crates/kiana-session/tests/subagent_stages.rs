@@ -982,6 +982,24 @@ async fn execution_sequences_stay_monotonic_across_stages() {
             &harness.session.settings_manager().agent_dir(),
         );
         assert!(proof.verified, "{proof:?}");
+        let header = harness
+            .session
+            .durable_work_store()
+            .expect("store")
+            .load_work(&harness.session.session_id(), WorkId(21))
+            .await
+            .expect("load Work")
+            .expect("Work header");
+        let worker_session_ids = &header.tip_run().expect("terminal Run").worker_session_ids;
+        assert_eq!(worker_session_ids.len(), 2);
+        assert_eq!(
+            work.result
+                .receipt_scopes
+                .iter()
+                .map(|scope| &scope.context.child_session_id)
+                .collect::<Vec<_>>(),
+            worker_session_ids.iter().collect::<Vec<_>>()
+        );
 
         harness.cleanup();
     })

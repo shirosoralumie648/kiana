@@ -60,6 +60,8 @@ pub struct LspToolOptions {
     pub manager: Option<Arc<LspServerManager>>,
     /// Overrides owned-server timeouts and can shorten an injected manager's deadline.
     pub request_timeout: Option<Duration>,
+    /// Controls discovery of workspace executables.
+    pub discovery_policy: DiscoveryPolicy,
 }
 
 impl LspToolOptions {
@@ -118,7 +120,10 @@ impl LspToolOptions {
                     })
                     .collect(),
             };
-            Arc::new(LspServerManager::new(config, &workspace_root))
+            Arc::new(
+                LspServerManager::new(config, &workspace_root)
+                    .with_discovery_policy(self.discovery_policy),
+            )
         });
         Some(
             SharedLspBridge::new(Arc::clone(manager), workspace_root)

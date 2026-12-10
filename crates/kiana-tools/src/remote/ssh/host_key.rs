@@ -163,6 +163,12 @@ pub async fn scan_host_key(target: &SshTarget) -> Result<(Vec<String>, Vec<Strin
 /// [`valid_key_base64`]；因此 `@cert-authority` 这类以 marker 开头的行会因为第一个字段不是
 /// 别名而被拒绝。返回 `(key_type, key)`，注释字段被忽略。
 pub(super) fn parse_host_key_line(alias: &str, line: &str) -> Result<(String, String), SshFailure> {
+    if line
+        .chars()
+        .any(|ch| matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_ascii_control() && ch != '\t'))
+    {
+        return Err(invalid_host_key_line());
+    }
     let fields = js_whitespace_fields(line);
     match (fields.first(), fields.get(1), fields.get(2)) {
         (Some(host), Some(key_type), Some(key))
@@ -170,10 +176,14 @@ pub(super) fn parse_host_key_line(alias: &str, line: &str) -> Result<(String, St
         {
             Ok(((*key_type).to_owned(), (*key).to_owned()))
         }
-        _ => Err(SshFailure::Other(
-            "The host key entry is invalid for the configured alias.\nWhile checking a known-hosts entry.\nCheck the entry's fingerprint with `ssh-keygen -lf` and the path to the known-hosts file.".to_owned(),
-        )),
+        _ => Err(invalid_host_key_line()),
     }
+}
+
+fn invalid_host_key_line() -> SshFailure {
+    SshFailure::Other(
+        "The host key entry is invalid for the configured alias.\nWhile checking a known-hosts entry.\nCheck the entry's fingerprint with `ssh-keygen -lf` and the path to the known-hosts file.".to_owned(),
+    )
 }
 
 /// known-hosts 的 key 类型：`ssh-*` / `ecdsa-sha2-*` 的后缀只允许小写字母、数字与 `-`，
@@ -398,7 +408,7 @@ pub async fn accept_host_key(target: &SshTarget, lines: &[String]) -> Result<(),
     let mut accepted: Vec<(String, String, String)> = Vec::with_capacity(lines.len());
     for line in lines {
         let (key_type, key) = parse_host_key_line(&alias, line)?;
-        accepted.push((js_trim(line).to_owned(), key_type, key));
+        accepted.push((format!("{alias} {key_type} {key}"), key_type, key));
     }
     let changed_message = ssh_operation_message(
         target,

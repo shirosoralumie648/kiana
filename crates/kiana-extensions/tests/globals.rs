@@ -965,3 +965,83 @@ async fn child_signals_require_the_owning_module_graph() {
     })
     .await;
 }
+
+#[test]
+fn native_random_bytes_rejects_invalid_and_oversized_lengths() {
+    let harness = node_harness();
+    assert!(harness.eval::<bool>(
+        r#"(() => {
+            const nodeCrypto = __kiana_node_shims["node:crypto"];
+            const invalid = [NaN, Infinity, -Infinity, -1, 1.25, 16 * 1024 * 1024 + 1, 2 ** 32 + 1];
+            for (const randomBytes of [__kiana_host.randomBytes, nodeCrypto.randomBytes]) {
+                for (const size of invalid) {
+                    try {
+                        randomBytes(size);
+                        return false;
+                    } catch (error) {
+                        if (!(error instanceof RangeError)) return false;
+                    }
+                }
+            }
+            return __kiana_host.randomBytes(0) === ""
+                && nodeCrypto.randomBytes(8).length === 8;
+        })()"#,
+    ));
+}
+
+#[cfg(feature = "webassembly")]
+#[test]
+fn wasm_bytecode_is_bounded_and_helpers_are_private() {
+    let harness = node_harness();
+    assert!(harness.eval::<bool>(
+        r#"(() => {
+            if (typeof globalThis.__kiana_wasm !== "undefined") return false;
+            globalThis.__kiana_wasm = { bytes() { throw new Error("unexpected global lookup"); } };
+            const bytes = new Uint8Array([99, 0,97,115,109,1,0,0,0, 99]);
+            const view = new DataView(bytes.buffer, 1, 8);
+            if (!WebAssembly.validate(view)) return false;
+            const large = new ArrayBuffer(16 * 1024 * 1024 + 1);
+            Object.defineProperty(large, "byteLength", { value: 8 });
+            if (WebAssembly.validate(large)) return false;
+            try {
+                new WebAssembly.Module(large);
+                return false;
+            } catch (error) {
+                if (!(error instanceof RangeError)) return false;
+            }
+            return new WebAssembly.Module(view) instanceof WebAssembly.Module;
+        })()"#,
+    ));
+}
+
+#[cfg(feature = "webassembly")]
+#[test]
+fn wasm_live_instance_limit_is_per_engine_and_released_with_the_instance() {
+    let harness = node_harness();
+    assert!(harness.eval::<bool>(
+        r#"(() => {
+            const bytes = new Uint8Array([0,97,115,109,1,0,0,0]);
+            globalThis.module = new WebAssembly.Module(bytes);
+            globalThis.instances = Array.from({length: 32}, () => new WebAssembly.Instance(module));
+            try {
+                new WebAssembly.Instance(module);
+                return false;
+            } catch (error) {
+                return error.name === "LinkError" && error.message.includes("live instance limit");
+            }
+        })()"#,
+    ));
+
+    let another = node_harness();
+    assert!(another.eval::<bool>(
+        r#"new WebAssembly.Instance(
+            new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))
+        ) instanceof WebAssembly.Instance"#,
+    ));
+
+    harness.eval::<()>("instances.pop();");
+    harness.engine.run_gc();
+    assert!(
+        harness.eval::<bool>("new WebAssembly.Instance(module) instanceof WebAssembly.Instance")
+    );
+}

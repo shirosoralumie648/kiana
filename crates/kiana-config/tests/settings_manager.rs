@@ -32,6 +32,10 @@ use kiana_json::js_object::{sort_js_keys, stringify};
 use kiana_json::js_parse::parse;
 use serde_json::{Value, json};
 
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
+
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn serial_env() -> MutexGuard<'static, ()> {
@@ -78,7 +82,7 @@ impl TestDirs {
     }
 
     fn manager(&self) -> SettingsManager {
-        SettingsManager::create(self.project(), self.agent())
+        SettingsManager::create_with_options(self.project(), self.agent(), TRUSTED_PROJECT)
     }
 
     fn manager_with_options(&self, options: SettingsManagerCreateOptions) -> SettingsManager {
@@ -561,13 +565,16 @@ fn should_skip_project_settings_when_project_is_not_trusted() {
         &json!({ "theme": "project" }),
     );
 
-    let manager = dirs.manager_with_options(SettingsManagerCreateOptions {
+    let explicit = dirs.manager_with_options(SettingsManagerCreateOptions {
         project_trusted: Some(false),
     });
-
-    assert!(!manager.is_project_trusted());
-    assert_eq!(manager.get_theme(), Some("global".to_string()));
-    assert_eq!(manager.get_project_settings(), Settings::default());
+    let default = SettingsManager::create(dirs.project(), dirs.agent());
+    for manager in [explicit, default] {
+        assert!(!manager.is_project_trusted());
+        assert_eq!(manager.get_theme(), Some("global".to_string()));
+        assert_eq!(manager.get_project_settings(), Settings::default());
+    }
+    assert!(SettingsManager::in_memory(Settings::default()).is_project_trusted());
 }
 
 // TS: "should reload project settings after trust changes to true"
@@ -1515,7 +1522,7 @@ fn deep_merges_nested_objects_records_and_unknown_keys() {
             ))
         })
         .expect("seed project");
-    let manager = SettingsManager::from_storage(storage);
+    let manager = SettingsManager::from_storage_with_options(storage, TRUSTED_PROJECT);
 
     assert_eq!(
         manager.get_settings().raw("extensionSetting"),
@@ -2298,7 +2305,7 @@ async fn concurrent_project_setters_are_never_dropped_from_the_write_queue() {
 
     for block in 0..BLOCKS {
         let storage = Arc::new(RecordingStorage::default());
-        let manager = SettingsManager::from_storage(storage.clone());
+        let manager = SettingsManager::from_storage_with_options(storage.clone(), TRUSTED_PROJECT);
         let mut handles = Vec::new();
         for task in 0..TASKS {
             let manager = manager.clone();

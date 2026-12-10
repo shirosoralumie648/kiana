@@ -17,6 +17,10 @@ use kiana_config::settings::schema::{MermaidRenderingMode, PackageSource};
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use serde_json::Value;
 
+const TRUSTED_PROJECT: SettingsManagerCreateOptions = SettingsManagerCreateOptions {
+    project_trusted: Some(true),
+};
+
 struct TestDirs {
     _temp: tempfile::TempDir,
     agent_dir: PathBuf,
@@ -161,7 +165,8 @@ async fn should_preserve_external_project_settings_changes_when_updating_unrelat
         })),
     );
 
-    let manager = SettingsManager::create(dirs.project(), dirs.agent());
+    let manager =
+        SettingsManager::create_with_options(dirs.project(), dirs.agent(), TRUSTED_PROJECT);
 
     let mut current = read_json(&project_settings_path);
     current["prompts"] = serde_json::json!(["./new-prompt.md"]);
@@ -201,7 +206,8 @@ async fn should_let_in_memory_project_changes_override_external_changes_for_the_
         })),
     );
 
-    let manager = SettingsManager::create(dirs.project(), dirs.agent());
+    let manager =
+        SettingsManager::create_with_options(dirs.project(), dirs.agent(), TRUSTED_PROJECT);
 
     let mut current = read_json(&project_settings_path);
     current["extensions"] = serde_json::json!(["./external-extension.ts"]);

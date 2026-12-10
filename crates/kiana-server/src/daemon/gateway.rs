@@ -263,7 +263,7 @@ impl LocalSession {
             feed.clone(),
             shutdown.child_token(),
         )?;
-        tool_paths::confine_file_tools(&session);
+        tool_paths::confine_file_tools(&session, root);
         let ui_shutdown = shutdown.child_token();
         session.set_extension_ui(
             Arc::new(HttpExtensionUiContext::new(

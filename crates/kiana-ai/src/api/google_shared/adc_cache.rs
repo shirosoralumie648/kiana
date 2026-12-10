@@ -64,6 +64,9 @@ pub(super) async fn vertex_access_token(
     options: &StreamOptions,
 ) -> Result<String, GoogleFailure> {
     let env = options.env.as_ref();
+    if !crate::utils::provider_env::allows_process_env(env) {
+        return Err(GoogleFailure::new(NO_ADC_FOUND));
+    }
     let key_filename = client
         .google_auth_key_filename
         .clone()

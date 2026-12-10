@@ -22,12 +22,14 @@ const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 32;
 const MAX_RECORD: usize = HEADER_LEN + MAX_METADATA + MAX_PAYLOAD + 32;
+const SECRET_FILE: &str = "codemode-cache.key";
 const NATIVE_ABI: u16 = 1;
 // Keep the native cache key aligned with the Cranelift release resolved in Cargo.lock.
 const CRANELIFT_VERSION: &str = "0.137.0";
 
 pub(super) struct DiskCache {
     path: PathBuf,
+    key_dir: PathBuf,
     uid: u32,
     descriptor: Value,
     key: String,
@@ -35,19 +37,30 @@ pub(super) struct DiskCache {
 
 impl DiskCache {
     pub(super) fn open(engine: &Engine, profile: &str, wasm: &[u8]) -> Option<Self> {
-        let base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
+        let home = std::env::home_dir()?;
+        let base = home.join(".cache");
         if std::env::var_os("CARGO_TARGET_DIR").is_some_and(|path| base.starts_with(path))
             || base.ancestors().any(is_project_directory)
         {
             return None;
         }
-        Self::at(base.join("kiana/codemode/v1"), engine, profile, wasm).ok()
+        Self::at(
+            base.join("kiana/codemode/v1"),
+            home.join(".kiana/keys"),
+            engine,
+            profile,
+            wasm,
+        )
+        .ok()
     }
 
-    fn at(path: PathBuf, engine: &Engine, profile: &str, wasm: &[u8]) -> io::Result<Self> {
+    fn at(
+        path: PathBuf,
+        key_dir: PathBuf,
+        engine: &Engine,
+        profile: &str,
+        wasm: &[u8],
+    ) -> io::Result<Self> {
         let descriptor = json!({
             "wasm_sha256": hex(&sha256(&[wasm])?),
             "prelude_sha256": hex(&sha256(&[include_bytes!("../../js/prelude.js")])?),
@@ -67,8 +80,10 @@ impl DiskCache {
         // SAFETY: geteuid has no pointer arguments or preconditions.
         let uid = unsafe { libc::geteuid() };
         prepare_private_directory(&path, uid)?;
+        prepare_private_directory(&key_dir, uid)?;
         Ok(Self {
             path,
+            key_dir,
             uid,
             descriptor,
             key,
@@ -129,6 +144,9 @@ impl DiskCache {
             return Err(invalid_record());
         }
         let metadata = self.metadata(&payload)?;
+        if metadata.len() > MAX_METADATA {
+            return Err(invalid_record());
+        }
         let mut header = [0; HEADER_LEN];
         header[..8].copy_from_slice(MAGIC);
         header[8..10].copy_from_slice(&FORMAT.to_be_bytes());
@@ -152,20 +170,31 @@ impl DiskCache {
     }
 
     fn read_secret(&self) -> io::Result<Digest> {
-        let mut file = open_private(&self.path.join("key"), self.uid)?;
+        let mut file = open_private(&self.key_dir.join(SECRET_FILE), self.uid)?;
         let mut key = [0; 32];
         if file.metadata()?.len() != key.len() as u64 {
             return Err(invalid_record());
         }
-        file.read_exact(&mut key)?;
+        file.read_exact(&mut key).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                invalid_record()
+            } else {
+                error
+            }
+        })?;
         Ok(key)
     }
 
     fn secret(&self) -> io::Result<Digest> {
         match self.read_secret() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
                 let key = random_bytes()?;
-                self.atomic_write(&self.path.join("key"), &[&key])?;
+                self.atomic_write(&self.key_dir.join(SECRET_FILE), &[&key])?;
                 Ok(key)
             }
             result => result,
@@ -173,9 +202,8 @@ impl DiskCache {
     }
 
     fn atomic_write(&self, destination: &Path, parts: &[&[u8]]) -> io::Result<()> {
-        let temporary = self
-            .path
-            .join(format!(".{}.tmp", hex(&random_bytes::<16>()?)));
+        let directory = destination.parent().ok_or_else(invalid_record)?;
+        let temporary = directory.join(format!(".{}.tmp", hex(&random_bytes::<16>()?)));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -187,7 +215,7 @@ impl DiskCache {
             }
             file.sync_all()?;
             fs::rename(&temporary, destination)?;
-            File::open(&self.path)?.sync_all()
+            File::open(directory)?.sync_all()
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -307,10 +335,9 @@ fn prepare_private_directory(path: &Path, uid: u32) -> io::Result<()> {
         };
         let owner = metadata.uid();
         let mode = metadata.mode();
-        let trusted_system_owner = owner == 0 || is_unmapped_overflow_uid(owner);
-        let safe_parent = mode & 0o022 == 0 || (trusted_system_owner && mode & libc::S_ISVTX != 0);
+        let safe_parent = mode & 0o022 == 0 || (owner == 0 && mode & libc::S_ISVTX != 0);
         if !metadata.is_dir()
-            || (!trusted_system_owner && owner != uid)
+            || !trusted_owner(owner, uid)
             || !safe_parent
             || (ancestor == path && (owner != uid || mode & 0o077 != 0))
         {
@@ -320,35 +347,8 @@ fn prepare_private_directory(path: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn uid_map_contains(uid_map: &str, uid: u32) -> bool {
-    let target = u64::from(uid);
-    uid_map.lines().any(|line| {
-        let mut parts = line.split_whitespace();
-        let Some(start) = parts.next().and_then(|value| value.parse::<u64>().ok()) else {
-            return false;
-        };
-        let Some(_) = parts.next().and_then(|value| value.parse::<u64>().ok()) else {
-            return false;
-        };
-        let Some(count) = parts.next().and_then(|value| value.parse::<u64>().ok()) else {
-            return false;
-        };
-        target >= start && target < start.saturating_add(count)
-    })
-}
-
-fn is_unmapped_overflow_uid(owner: u32) -> bool {
-    let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-        .unwrap_or(65_534);
-    if owner != overflow {
-        return false;
-    }
-    let Ok(uid_map) = fs::read_to_string("/proc/self/uid_map") else {
-        return false;
-    };
-    !uid_map.trim().is_empty() && !uid_map_contains(&uid_map, owner)
+fn trusted_owner(owner: u32, uid: u32) -> bool {
+    owner == 0 || owner == uid
 }
 
 fn invalid_record() -> io::Error {

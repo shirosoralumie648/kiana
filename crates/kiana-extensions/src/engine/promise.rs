@@ -860,6 +860,7 @@ fn host_start<'js>(
         // 宿主任务会克隆这个发送端并跨 `await` 持有 JS 回调，所以带 runtime 锚。
         completions: shared.anchored_sender(),
         shutdown: shared.shutdown_token.clone(),
+        tool_permission_check: shared.tool_permission_check.borrow().clone(),
     };
     match handler.start(call) {
         Ok(()) => Ok(()),

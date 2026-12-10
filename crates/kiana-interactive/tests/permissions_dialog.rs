@@ -1364,9 +1364,12 @@ fn collect_settings_layers_reads_global_project_and_local() {
     )
     .expect("local");
 
-    let manager = SettingsManager::create(
+    let manager = SettingsManager::create_with_options(
         &cwd.path().to_string_lossy(),
         &agent.path().to_string_lossy(),
+        kiana_config::settings::SettingsManagerCreateOptions {
+            project_trusted: Some(true),
+        },
     );
     let (layers, errors) = collect_settings_layers(&manager, cwd.path());
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");

@@ -546,7 +546,7 @@ mod assembly {
             engine::install(&engine)?;
             loader::js_host::install_with_config(&engine, js_host.clone())?;
             let module_loader = loader::prepare_install(&engine, &js_host)?;
-            virtual_modules::install(&engine)?;
+            virtual_modules::install_with_host_config(&engine, &js_host)?;
             runner::context::install(&engine)?;
             runner::dispatch::prepare_install(&engine)?;
             ui::prepare_install(&engine)?;

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kiana_config::settings::{SettingsManager, ShellSettings};
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions, ShellSettings};
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations};
 use kiana_ext_api::tool_types::ToolDefinition;
@@ -44,9 +44,12 @@ impl PolicyFixture {
             kiana_json::js_object::stringify(&json!({ "shell": shell })),
         )
         .expect("write project settings");
-        let manager = SettingsManager::create(
+        let manager = SettingsManager::create_with_options(
             cwd.to_str().expect("utf-8 cwd"),
             agent_dir.to_str().expect("utf-8 agent dir"),
+            SettingsManagerCreateOptions {
+                project_trusted: Some(true),
+            },
         );
         let settings = manager.get_shell_settings();
         let policy = TimeoutPolicy::from_shell_settings(&settings);

@@ -1,5 +1,6 @@
 use kiana_ai::types::JsonValue;
 
+use crate::receipt::{ReceiptContext, ReceiptSigner};
 use crate::subagent::result::{
     ReceiptStatus, ToolReceipt, matches_json_digest, sha256_hex, sha256_json,
 };
@@ -18,7 +19,14 @@ pub struct ExecutionRecord {
     pub output: String,
     /// 运行时凭证。
     pub receipt: ToolReceipt,
-    receipt_key: Option<ed25519_dalek::VerifyingKey>,
+    proof: Option<ExecutionProof>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ExecutionProof {
+    key: ed25519_dalek::VerifyingKey,
+    context: ReceiptContext,
+    persisted: bool,
 }
 
 impl ExecutionRecord {
@@ -49,23 +57,54 @@ impl ExecutionRecord {
             arguments,
             output,
             receipt,
-            receipt_key: None,
+            proof: None,
         }
     }
 
-    pub(crate) fn sign(
-        &mut self,
-        signer: &crate::receipt::ReceiptSigner,
-        session_id: &str,
-        call_id: &str,
-    ) {
+    /// Sign an execution captured by the host tool dispatcher.
+    pub fn sign(&mut self, signer: &ReceiptSigner, context: &ReceiptContext, call_id: &str) {
         self.receipt.tool_call_id = call_id.to_owned();
-        self.receipt.signed_receipt = Some(signer.sign(session_id, &self.receipt.binding()));
-        self.receipt_key = Some(signer.verifying_key());
+        self.receipt.signed_receipt = Some(signer.sign(&self.receipt.binding(context)));
+        self.proof = Some(ExecutionProof {
+            key: signer.verifying_key(),
+            context: context.clone(),
+            persisted: false,
+        });
     }
 
-    /// 重新计算并比对凭证（防止持久化后被改写）。
+    pub(crate) fn from_persisted_receipt(
+        receipt: ToolReceipt,
+        context: &ReceiptContext,
+        key: &ed25519_dalek::VerifyingKey,
+    ) -> Option<Self> {
+        let record = Self {
+            tool: receipt.tool.clone(),
+            arguments: receipt.arguments.clone()?,
+            output: receipt
+                .output
+                .as_ref()
+                .map_or_else(String::new, evidence_text),
+            receipt,
+            proof: Some(ExecutionProof {
+                key: *key,
+                context: context.clone(),
+                persisted: true,
+            }),
+        };
+        record.verify_status().then_some(record)
+    }
+
+    pub(crate) fn has_output(&self) -> bool {
+        self.proof.as_ref().is_some_and(|proof| !proof.persisted) || self.receipt.output.is_some()
+    }
+
+    /// Verify the signed execution and re-check both its arguments and output.
     pub fn verify(&self) -> bool {
+        self.has_output() && self.verify_status()
+    }
+
+    /// Verify the signed status and available data so capped output can still carry a failure.
+    pub(super) fn verify_status(&self) -> bool {
         if self.receipt.host_builtin != Some(true)
             || self.receipt.tool != self.tool
             || self.receipt.seq == 0
@@ -76,13 +115,27 @@ impl ExecutionRecord {
         if !is_sha256(&self.receipt.args_sha256) || !is_sha256(&self.receipt.output_sha256) {
             return false;
         }
-        match (&self.receipt.signed_receipt, &self.receipt_key) {
-            (Some(receipt), Some(key)) if self.receipt.binding().verify(receipt, key) => {}
-            (None, None) => {}
-            _ => return false,
+        let (Some(receipt), Some(proof)) = (&self.receipt.signed_receipt, &self.proof) else {
+            return false;
+        };
+        if !self
+            .receipt
+            .binding(&proof.context)
+            .verify(receipt, &proof.key)
+            || !matches_json_digest(&self.arguments, &self.receipt.args_sha256)
+        {
+            return false;
         }
-        matches_json_digest(&self.arguments, &self.receipt.args_sha256)
-            && self.receipt.output_sha256 == sha256_hex(self.output.as_bytes())
+        if proof.persisted {
+            return self.receipt.output.as_ref().map_or_else(
+                || self.output.is_empty(),
+                |output| {
+                    matches_json_digest(output, &self.receipt.output_sha256)
+                        && evidence_text(output) == self.output
+                },
+            );
+        }
+        self.receipt.output_sha256 == sha256_hex(self.output.as_bytes())
     }
 
     /// 从参数里取命令字符串。
@@ -105,6 +158,21 @@ impl ExecutionRecord {
     }
 }
 
+fn evidence_text(output: &JsonValue) -> String {
+    if let Some(content) = output.get("content").and_then(JsonValue::as_array) {
+        return content
+            .iter()
+            .filter_map(|block| block.get("text")?.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    output
+        .as_str()
+        .or_else(|| output.get("text")?.as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -125,7 +193,9 @@ mod tests {
             ReceiptStatus::Succeeded,
             1,
         );
-        record.sign(&signer, "session-1", "call-1");
+        assert!(!record.verify());
+        let context = ReceiptContext::for_session("parent-1", "session-1", keys.path());
+        record.sign(&signer, &context, "call-1");
         assert!(record.verify());
 
         let mut modified = record.clone();
