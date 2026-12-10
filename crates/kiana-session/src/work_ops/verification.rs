@@ -133,7 +133,7 @@ fn empty_check_report() -> CheckWorkReport {
 }
 
 /// Evaluate frozen criteria against the latest durable run and the host's trusted receipt key.
-/// Auditing a file can stand on its own. Work acceptance and the CLI require a tool receipt.
+/// Auditing a file can stand on its own. Work acceptance requires re-checkable tool evidence.
 pub fn verify_work_header(
     work: &WorkHeader,
     workdir: Option<&Path>,
@@ -199,6 +199,10 @@ pub fn verify_work_header(
         .filter(|(_, receipt)| receipt.verdict != EvidenceVerdict::Mismatch)
         .filter_map(|(item, _)| evidence_as_execution(item))
         .collect();
+    let has_verified_evidence = verification
+        .evidence
+        .iter()
+        .any(|item| item.verdict == EvidenceVerdict::Verified);
     report.evidence = Some(verification);
     let root = verification_workdir(workdir, result, run, cwd);
     report.workdir = root.map(Path::to_path_buf);
@@ -234,6 +238,21 @@ pub fn verify_work_header(
             .failures
             .push(json!({"code": "no_criteria", "detail": "Work has no acceptance criteria"}));
     }
+    finish_verification(
+        &mut report,
+        hard_failed,
+        require_receipt,
+        has_verified_evidence,
+    );
+    report
+}
+
+fn finish_verification(
+    report: &mut CheckWorkReport,
+    hard_failed: bool,
+    require_receipt: bool,
+    has_verified_evidence: bool,
+) {
     if hard_failed || report.criteria.iter().any(|item| item.status == "failed") {
         report.finish(CheckWorkOutcome::Fail, CheckExitCode::VerificationFailed);
     } else if report
@@ -243,15 +262,24 @@ pub fn verify_work_header(
     {
         report.finish(CheckWorkOutcome::Unavailable, CheckExitCode::Unavailable);
     } else if report.failures.is_empty() {
-        if require_receipt && result.evidence.is_empty() {
-            report
-                .failures
-                .push(json!({"code": "no_evidence", "detail": "No recorded tool evidence"}));
+        if require_receipt && !has_verified_evidence {
+            let detail = if report
+                .evidence
+                .as_ref()
+                .is_none_or(|proof| proof.evidence.is_empty())
+            {
+                "No recorded tool evidence"
+            } else {
+                "There is no complete, re-checkable tool evidence"
+            };
+            report.failures.push(json!({
+                "code": "no_evidence",
+                "detail": detail,
+            }));
         } else {
             report.finish(CheckWorkOutcome::Pass, CheckExitCode::Verified);
         }
     }
-    report
 }
 
 fn verification_workdir<'a>(

@@ -12,6 +12,7 @@ use kiana_core::output_budget::ToolOutputPolicy;
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
+use kiana_sandbox::{SandboxManager, SandboxPolicy};
 use kiana_tools::bash::{BashToolOptions, create_bash_tool_definition};
 use kiana_tools::definition::{
     OutputBudgetOptions, create_tool_definition_from_agent_tool,
@@ -28,6 +29,10 @@ fn bash_definition(project: &Path) -> ToolDefinition {
     create_bash_tool_definition(
         project.to_str().unwrap(),
         Some(BashToolOptions {
+            sandbox: Some(Arc::new(SandboxManager::new(
+                SandboxPolicy::danger_full_access(),
+                project,
+            ))),
             expose_session_environment: false,
             ..BashToolOptions::default()
         }),

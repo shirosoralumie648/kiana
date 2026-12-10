@@ -6,15 +6,21 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use filetime::{FileTime, set_file_mtime};
+#[cfg(unix)]
+use kiana_tools::find::parse_find_sort;
 use kiana_tools::find::{
     FindGlobOptions, FindOperations, FindSortOrder, FindToolOptions, create_find_tool_definition,
-    parse_find_sort,
 };
 use kiana_tools::read::ToolOperationError;
-use search_shell_test_support::{TestContext, execute, text_output, with_fake_tool};
-use serde_json::{Value, json};
+#[cfg(unix)]
+use search_shell_test_support::with_fake_tool;
+use search_shell_test_support::{TestContext, execute, text_output};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 
+#[cfg(unix)]
 const FAKE_FD: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > "$FIND_SORT_ARGV"
 limit=3
@@ -46,6 +52,7 @@ fn files() -> TempDir {
     temp
 }
 
+#[cfg(unix)]
 async fn find_with_fd(
     options: FindToolOptions,
     params: Value,
@@ -81,6 +88,7 @@ async fn find_with_fd(
     (text, argv)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn find_sort_defaults_to_mtime_with_path_tiebreak_and_stable_bytes() {
     let (text, _) = find_with_fd(
@@ -92,6 +100,7 @@ async fn find_sort_defaults_to_mtime_with_path_tiebreak_and_stable_bytes() {
     assert_eq!(text, "b-new.txt\nz-new.txt\na-old.txt");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn find_sort_mtime_sorts_before_limit_and_omits_fd_max_results() {
     let (text, argv) = find_with_fd(
@@ -107,6 +116,7 @@ async fn find_sort_mtime_sorts_before_limit_and_omits_fd_max_results() {
     assert!(!argv.iter().any(|arg| arg == "--max-results"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn find_sort_path_uses_lexical_order_and_passes_fd_max_results() {
     let (sort, diagnostic) = parse_find_sort(Some("path"));
@@ -128,6 +138,7 @@ async fn find_sort_path_uses_lexical_order_and_passes_fd_max_results() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn find_sort_scan_overflow_uses_path_order_and_one_diagnostic() {
     let (text, argv) = find_with_fd(
@@ -144,6 +155,7 @@ async fn find_sort_scan_overflow_uses_path_order_and_one_diagnostic() {
     assert!(!argv.iter().any(|arg| arg == "--max-results"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn find_sort_invalid_value_reports_one_diagnostic_and_falls_back_to_mtime() {
     assert_eq!(parse_find_sort(None), (FindSortOrder::Mtime, None));

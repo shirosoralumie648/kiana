@@ -492,16 +492,17 @@ mod tests {
 
     #[test]
     fn js_relative_matches_node() {
-        assert_eq!(js_relative(Path::new("/a/b"), Path::new("/a/b")), "");
-        assert_eq!(
-            js_relative(Path::new("/a/b"), Path::new("/a/c/d")),
-            "../c/d"
-        );
-        assert_eq!(
-            js_relative(Path::new("/a/b"), Path::new("/x/y")),
-            "../../x/y"
-        );
-        assert_eq!(js_relative(Path::new("/a"), Path::new("/a/b/c")), "b/c");
+        for (from, to, expected) in [
+            ("/a/b", "/a/b", ""),
+            ("/a/b", "/a/c/d", "../c/d"),
+            ("/a/b", "/x/y", "../../x/y"),
+            ("/a", "/a/b/c", "b/c"),
+        ] {
+            assert_eq!(
+                js_relative(Path::new(from), Path::new(to)),
+                expected.replace('/', std::path::MAIN_SEPARATOR_STR)
+            );
+        }
     }
 
     #[test]

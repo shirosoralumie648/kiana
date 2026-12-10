@@ -479,7 +479,6 @@ fn date_time_format_honors_options_and_defaults_like_node() {
             "{year: 'numeric', month: 'long', day: '2-digit'}",
             "02. Januar 2024",
         ),
-        ("'en-US'", "{timeZone: 'UTC'}", "1/1/2024"),
     ];
     for (locales, options, expected) in cases {
         assert_eq!(
@@ -488,6 +487,12 @@ fn date_time_format_honors_options_and_defaults_like_node() {
             "DateTimeFormat({locales}, {options})"
         );
     }
+    assert_eq!(
+        harness.eval::<String>(
+            "new Intl.DateTimeFormat('en-US', {timeZone: 'UTC'}).format(new Date('2024-01-02T03:04:05+08:00'))"
+        ),
+        "1/1/2024"
+    );
 }
 
 #[test]

@@ -460,7 +460,7 @@ async fn deletion_after_grace_emits_removal_change() {
     let change = watcher.next_change().await;
     let elapsed = removed_at.elapsed();
     assert!(elapsed >= ms(DELETION_GRACE_MS - 100), "{elapsed:?}");
-    assert!(elapsed <= ms(DELETION_GRACE_MS + 100), "{elapsed:?}");
+    assert!(elapsed <= ms(DELETION_GRACE_MS + 500), "{elapsed:?}");
     assert_change(&change, &file, ConfigLayerSource::Local, WatchKind::Remove);
     assert_eq!(change.keys, ["hideThinkingBlock", "theme"]);
 

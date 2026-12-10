@@ -81,11 +81,7 @@ async fn transfers_only_about_a_window_of_output_a_caller_keeps_with_exact_count
         let result = tokio::time::timeout(
             Duration::from_secs(60),
             env.exec(
-                ShellCommand::Argv(vec![
-                    "sh".to_owned(),
-                    "-c".to_owned(),
-                    format!("yes 0123456789abcdef | head -c {total}"),
-                ]),
+                ShellCommand::Shell(format!("yes 0123456789abcdef | head -c {total}")),
                 Some(&options),
                 remote_common::context(),
             ),
@@ -123,7 +119,7 @@ async fn aborts_commands_cancelled_right_after_they_are_sent() {
             let env = Arc::clone(&env);
             let running = tokio::spawn(async move {
                 env.exec(
-                    ShellCommand::Argv(vec!["sleep".to_owned(), "5".to_owned()]),
+                    ShellCommand::Shell("sleep 5".to_owned()),
                     None,
                     context.as_ref(),
                 )
@@ -308,7 +304,7 @@ async fn times_out_a_command_that_produces_no_output() {
         };
         let result = env
             .exec(
-                ShellCommand::Argv(vec!["sleep".to_owned(), "5".to_owned()]),
+                ShellCommand::Shell("sleep 5".to_owned()),
                 Some(&options),
                 remote_common::context(),
             )
@@ -424,7 +420,7 @@ async fn computes_the_command_at_each_start_and_retries_a_start_that_failed() {
         }
         let command = env
             .exec(
-                ShellCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()]),
+                ShellCommand::Shell("exit 0".to_owned()),
                 None,
                 remote_common::context(),
             )

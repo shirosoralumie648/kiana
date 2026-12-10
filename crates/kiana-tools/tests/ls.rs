@@ -61,8 +61,9 @@ async fn ls_path_filter_hides_denied_directories() {
     );
 }
 
-/// 重建生成黄金文件时的目录树，返回（golden 根目录, 本地根目录）。
-fn build_fixture_tree(temp: &Path) -> (String, String) {
+/// Returns the golden's original root and whether the filesystem permits both
+/// spellings of Apple.
+fn build_fixture_tree(temp: &Path) -> (String, bool) {
     let golden = golden();
     let basic = golden["lsBasicDirName"].as_str().expect("lsBasicDirName");
     let original_case = golden["ls"]
@@ -82,7 +83,6 @@ fn build_fixture_tree(temp: &Path) -> (String, String) {
     for name in [
         ".hidden-file",
         "Apple",
-        "apple",
         "Banana",
         "zeta",
         "0num",
@@ -91,6 +91,15 @@ fn build_fixture_tree(temp: &Path) -> (String, String) {
     ] {
         fs::write(basic_dir.join(name), "x").expect("write fixture file");
     }
+    let has_lowercase_apple = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(basic_dir.join("apple"))
+    {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => panic!("create apple fixture: {error}"),
+    };
     for name in [".hidden-dir", "subdir", "Zdir"] {
         fs::create_dir(basic_dir.join(name)).expect("mkdir fixture dir");
     }
@@ -104,7 +113,7 @@ fn build_fixture_tree(temp: &Path) -> (String, String) {
         )
         .expect("write big entry");
     }
-    (original_root, temp.to_string_lossy().into_owned())
+    (original_root, has_lowercase_apple)
 }
 
 #[tokio::test]
@@ -113,12 +122,17 @@ async fn ls_matches_the_reference_goldens() {
     let cases = golden["ls"].as_array().expect("ls cases");
     assert_eq!(cases.len(), 7);
     let temp = TempDir::new().expect("temp");
-    let (original_root, local_root) = build_fixture_tree(temp.path());
+    let (original_root, has_lowercase_apple) = build_fixture_tree(temp.path());
 
     for case in cases {
         let name = case["name"].as_str().expect("name");
         let original_path = case["path"].as_str().expect("path");
-        let local_path = original_path.replacen(&original_root, &local_root, 1);
+        let mut local_path = temp.path().to_path_buf();
+        let relative = original_path
+            .strip_prefix(&original_root)
+            .expect("path under golden root")
+            .trim_start_matches('/');
+        local_path.extend(relative.split('/'));
         let mut params = json!({ "path": local_path });
         if let Some(limit) = case["limit"].as_f64() {
             params["limit"] = json!(limit);
@@ -130,18 +144,20 @@ async fn ls_matches_the_reference_goldens() {
             let error = result.expect_err(name);
             assert_eq!(
                 error.message,
-                expected.replacen(&original_root, &local_root, 1),
+                expected.replace(original_path, &local_path.to_string_lossy()),
                 "error mismatch for {name}"
             );
             continue;
         }
 
         let result = result.unwrap_or_else(|error| panic!("{name}: {}", error.message));
-        assert_eq!(
-            text_output(&result),
-            case["text"].as_str().expect("text"),
-            "text mismatch for {name}"
-        );
+        let expected = case["text"].as_str().expect("text");
+        let expected = if name == "basic" && !has_lowercase_apple {
+            expected.replace("\napple\n", "\n")
+        } else {
+            expected.to_owned()
+        };
+        assert_eq!(text_output(&result), expected, "text mismatch for {name}");
         assert_eq!(
             result.details, case["details"],
             "details mismatch for {name}"
@@ -166,7 +182,7 @@ async fn lists_dotfiles_and_directories() {
 #[tokio::test]
 async fn sorts_case_insensitively_and_appends_directory_slashes() {
     let temp = TempDir::new().expect("temp");
-    for name in ["b", "A", "c", "a"] {
+    for name in ["b-file", "A", "c", "a-file"] {
         fs::write(temp.path().join(name), "x").expect("write");
     }
     fs::create_dir(temp.path().join("B")).expect("mkdir");
@@ -174,7 +190,7 @@ async fn sorts_case_insensitively_and_appends_directory_slashes() {
     let result = execute(&definition, json!({}), &TestContext::new(temp.path()))
         .await
         .expect("ls");
-    assert_eq!(text_output(&result), "A\na\nB/\nb\nc");
+    assert_eq!(text_output(&result), "A\na-file\nB/\nb-file\nc");
     assert_eq!(result.details, JsonValue::Null);
 }
 

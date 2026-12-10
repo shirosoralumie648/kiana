@@ -176,10 +176,7 @@
     "description": "Cancel selection"
   },
   "tui.altScreen.pageUp": {
-    "defaultKeys": [
-      "pageUp",
-      "alt+u"
-    ],
+    "defaultKeys": "pageUp",
     "description": "Scroll viewport up one page"
   },
   "tui.altScreen.pageDown": {

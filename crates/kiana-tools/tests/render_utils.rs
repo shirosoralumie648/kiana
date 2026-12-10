@@ -294,18 +294,24 @@ fn link_path_encodes_urls_like_node_path_to_file_url() {
         hyperlinks: true,
         ..kiana_tui::terminal_image::TerminalCapabilities::default()
     });
-    let cases = [
-        ("/tmp/a~b", "file:///tmp/a%7Eb"),
-        ("/tmp/a[b]", "file:///tmp/a%5Bb%5D"),
-        ("/tmp/a|b", "file:///tmp/a%7Cb"),
-        ("/tmp/a^b", "file:///tmp/a%5Eb"),
-        ("/tmp/a b", "file:///tmp/a%20b"),
-        ("/tmp/a#b", "file:///tmp/a%23b"),
-        ("/tmp/a?b", "file:///tmp/a%3Fb"),
-        ("/tmp/a%b", "file:///tmp/a%25b"),
-    ];
-    for (path, url) in cases {
-        let linked = link_path("text", path, "/");
+    let root = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+    for (name, encoded) in [
+        ("a~b", "a%7Eb"),
+        ("a[b]", "a%5Bb%5D"),
+        ("a|b", "a%7Cb"),
+        ("a^b", "a%5Eb"),
+        ("a b", "a%20b"),
+        ("a#b", "a%23b"),
+        ("a?b", "a%3Fb"),
+        ("a%b", "a%25b"),
+    ] {
+        let path = format!("{root}/{name}");
+        let url = if cfg!(windows) {
+            format!("file:///{root}/{encoded}")
+        } else {
+            format!("file://{root}/{encoded}")
+        };
+        let linked = link_path("text", &path, root);
         let expected = format!("\u{1b}]8;;{url}\u{1b}\\text\u{1b}]8;;\u{1b}\\");
         assert_eq!(linked, expected, "{path}");
     }

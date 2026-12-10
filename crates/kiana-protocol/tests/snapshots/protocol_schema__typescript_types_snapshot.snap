@@ -79,6 +79,7 @@ export type CondensationPhase = (
 /** Compaction failed or timed out. */
 "failed");
 
+/** A client request to cancel a pending control operation by request ID. */
 export type ControlCancelRequest = ({
   "type": "control_cancel_request";
 } & ({
@@ -86,6 +87,7 @@ export type ControlCancelRequest = ({
   "request_id": string;
 } | RequestIdAliasWire));
 
+/** A headless control request with an ID that correlates its reply or cancellation. */
 export type ControlRequest = ({
   /** Operation and arguments for this control request. */
   "request": ControlRequestPayload;
@@ -95,8 +97,10 @@ export type ControlRequest = ({
   "request_id": string;
 } | RequestIdAliasWire));
 
+/** Supported control operations and their operation-specific inputs. */
 export type ControlRequestPayload = (KnownControlRequestWire | FutureControlRequestWire);
 
+/** A success or failure correlated with the original control request ID. */
 export type ControlResponse = {
   /** The outcome and request identifier for this control response. */
   "response": ControlResponseBodyWire;
@@ -1244,7 +1248,7 @@ export type ResultErrorCategory = (("usage_or_config_error" | "auth_error" | "pe
 /** An execution failure without a more specific CI status. */
 "execution_error");
 
-/** Terminal result for a single headless invocation. */
+/** Terminal headless result with status, usage, output, and structured diagnostics. */
 export type ResultObject = {
   /** Limit and usage when a budget was exhausted. Omitted for other outcomes. */
   "budget"?: ResultBudget;
@@ -1321,6 +1325,7 @@ export type StreamEvent = (KnownStreamEvent |
 /** Input decoder preserving query IDs, multimodal blocks, and structured control errors. Hosts can keep using `StreamInputMessage` for the legacy text-only API. */
 export type StreamInputFrame = (KeepAliveWire | UserInputFrame | ControlRequest | ControlResponseFrame | ControlCancelRequest | FutureStreamInputWire);
 
+/** Supported stdin messages for a headless JSONL stream. */
 export type StreamInputMessage = (StreamMessageWire | ControlRequest | ControlResponse | ControlCancelRequest | FutureStreamInputWire);
 
 export type StreamMessageWire = (
@@ -1340,8 +1345,10 @@ export type SummarizationRetrySource = (
 /** Compaction of the session context. */
 "compaction");
 
+/** Legacy input content represented as plain text or JSON blocks. */
 export type UserContent = (string | Array<UserTextBlockWire>);
 
+/** A typed user input block carried by a headless stream. */
 export type UserInputBlock = ({
   /** Text carried by this block. */
   "text": string;
@@ -1354,6 +1361,7 @@ export type UserInputBlock = ({
   "type": "image";
 });
 
+/** User input as a string or a list of typed text and attachment blocks. */
 export type UserInputContent = (string | Array<UserInputBlock>);
 
 /** User input and its optional correlation ID. */

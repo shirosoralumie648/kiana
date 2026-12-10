@@ -305,7 +305,7 @@ impl SubagentTranscript {
     }
 }
 
-/// 在父会话里记录一次 spawn。
+/// Record a spawn on the active branch, or return the existing entry for this link.
 pub fn record_spawn_in_parent(
     parent: &mut SessionManager,
     link: &SubagentLink,
@@ -313,6 +313,15 @@ pub fn record_spawn_in_parent(
     let data = serde_json::to_value(link).map_err(|error| TranscriptError::InvalidLink {
         message: error.to_string(),
     })?;
+    if let Some(id) = parent.get_branch(None).into_iter().rev().find_map(|entry| {
+        let SessionEntry::Custom(custom) = entry else {
+            return None;
+        };
+        (custom.custom_type == SUBAGENT_SPAWNED_CUSTOM_TYPE && custom.data.as_ref() == Some(&data))
+            .then_some(custom.id)
+    }) {
+        return Ok(id);
+    }
     Ok(parent.append_custom_entry(SUBAGENT_SPAWNED_CUSTOM_TYPE, Some(data))?)
 }
 

@@ -116,8 +116,11 @@ impl ToolDefinitionExecute for SessionBashExecute {
         let replacement = self.core.upgrade().and_then(|core| {
             // 同一批次可能在 EnterPlanMode 后执行 bash，此时工具注册表仍持有旧定义。
             (!Arc::ptr_eq(&self.policy, &core.execution_policy())).then(|| {
-                create_bash_tool_definition(core.cwd.clone(), core.builtin_tool_options(None).bash)
-                    .execute
+                create_bash_tool_definition(
+                    core.workspace_execution_cwd(),
+                    core.builtin_tool_options(None).bash,
+                )
+                .execute
             })
         });
         Box::pin(async move {
@@ -418,7 +421,7 @@ impl Core {
         }
         .with_settings(&apply_patch_settings);
         let definitions = create_all_tool_definitions_for_model(
-            self.cwd.clone(),
+            self.workspace_execution_cwd(),
             Some(options),
             model_id.as_deref(),
             &apply_patch_settings,

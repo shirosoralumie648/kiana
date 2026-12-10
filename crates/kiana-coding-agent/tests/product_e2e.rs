@@ -1747,17 +1747,11 @@ impl PlanTerminal {
     }
 
     fn wait_for_since(&mut self, expected: &str, offset: usize) {
-        self.wait_for_output(expected, offset, |output| {
-            kiana_tui::text::strip_terminal_sequences(output).contains(expected)
-        });
-    }
-
-    fn wait_for_output(&mut self, expected: &str, offset: usize, ready: impl Fn(&str) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut bytes = [0; 4096];
         while Instant::now() < deadline {
             let output = String::from_utf8_lossy(&self.output[offset..]);
-            if ready(&output) {
+            if kiana_tui::text::strip_terminal_sequences(&output).contains(expected) {
                 return;
             }
             match self.master.read(&mut bytes) {
@@ -1823,9 +1817,6 @@ impl Drop for PlanTerminal {
 #[cfg(unix)]
 #[test]
 fn resume_after_kill_during_plan_approval() {
-    use kiana_interactive::render_core::frame::{
-        BEGIN_SYNCHRONIZED_OUTPUT, END_SYNCHRONIZED_OUTPUT,
-    };
     use serde_json::json;
 
     // Seed a real transcript at the boundary before approval. The TUI commands below
@@ -1913,27 +1904,34 @@ fn resume_after_kill_during_plan_approval() {
 
     let mut expired = PlanTerminal::spawn(&workspace, &["--resume", "--model", "e2e/e2e-model"]);
     expired.wait_for("e2e-model");
-    for _ in 0..2 {
-        expired.output.clear();
-        expired.submit("/plan approve");
-        let after_echo = expired.output.len();
-        // A redraw can repeat the previous rejection while the new command is still in the editor.
-        expired.wait_for_output("plan rejection after submission", after_echo, |output| {
-            output
-                .split(BEGIN_SYNCHRONIZED_OUTPUT)
-                .skip(1)
-                .filter_map(|tail| tail.split_once(END_SYNCHRONIZED_OUTPUT))
-                .map(|(frame, _)| kiana_tui::text::strip_terminal_sequences(frame))
-                .skip_while(|frame| !frame.contains("Type a message"))
-                .any(|frame| frame.contains("Plan rejected; still in plan mode"))
-        });
-        assert!(!String::from_utf8_lossy(&expired.output).contains("Approve this plan?"));
-    }
+    expired.submit("/plan approve");
+    expired.wait_for("Approve this plan?");
+    expired.wait_for("› No, keep planning");
+    let after_prompt = expired.output.len();
+    expired.master.write_all(b"\r").unwrap();
+    expired.wait_for_since("Plan rejected; still in plan mode", after_prompt);
     expired.quit();
+
     let entries = read_main_session(&workspace);
     assert_eq!(plan_facts(&entries, PLAN_STATE).next_back(), Some(before));
-    assert_eq!(plan_facts(&entries, PLAN_REQUESTED).count(), 1);
-    assert_eq!(plan_facts(&entries, PLAN_RESOLVED).count(), 0);
+    let requests: Vec<_> = plan_facts(&entries, PLAN_REQUESTED).collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["approvalId"], pending[0]["approvalId"]);
+    assert_eq!(requests[0]["atMs"], 1);
+    assert_ne!(requests[1]["approvalId"], requests[0]["approvalId"]);
+    assert_eq!(requests[1]["planRevision"], before["revision"]);
+    let resolutions: Vec<_> = plan_facts(&entries, PLAN_RESOLVED).collect();
+    assert_eq!(resolutions.len(), 1);
+    assert_eq!(resolutions[0]["approvalId"], requests[1]["approvalId"]);
+    assert_eq!(resolutions[0]["decision"], "keep_planning");
+
+    let mut rejected = PlanTerminal::spawn(&workspace, &["--resume", "--model", "e2e/e2e-model"]);
+    rejected.wait_for("e2e-model");
+    rejected.submit("/plan status");
+    rejected.wait_for("planId: crash-plan");
+    rejected.wait_for("revision: 2");
+    rejected.wait_for("approved: false");
+    rejected.quit();
 }
 
 const WORK_D1_E2E_SESSION: &str = "e2e-session";

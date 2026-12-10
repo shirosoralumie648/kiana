@@ -2121,7 +2121,7 @@ fn intl_number_and_date_node_edge_cases() {
     let script = r#"
     (function () {
       function n(locale, options, value) { return new Intl.NumberFormat(locale, options).format(value); }
-      var date = new Date(2024, 0, 2, 3, 4, 5, 0);
+      var date = new Date("2024-01-02T03:04:05.000+08:00");
       function d(locale, options) { return new Intl.DateTimeFormat(locale, options).format(date); }
       var result = {
         jpyUs: n("en-US", { style: "currency", currency: "JPY" }, 1234.5),

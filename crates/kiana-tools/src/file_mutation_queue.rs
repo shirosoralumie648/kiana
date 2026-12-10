@@ -43,8 +43,8 @@
 //! # 失败与边界
 //!
 //! - key 计算错误只影响本次调用：`function` 不执行，返回 [`ToolOperationError`]；
-//! - 路径不存在时 `canonicalize` 返回 ENOENT/ENOTDIR，key 退化为**词法**绝对路径
-//!   （父目录的符号链接不会被展开，因此同一未来文件的两种拼写可能分到不同队列）；
+//! - 路径不存在时，Unix 回退到词法绝对路径，Windows 继续解析存在的父路径，
+//!   使同一新文件的普通路径和已有父目录的短路径（8.3）共享队列；
 //! - `resolve_absolute` 用 `to_string_lossy`：非 UTF-8 文件名会变成 U+FFFD，不同字节序列
 //!   可能得到同一个 key（后果是多串行，不会放松互斥）；
 //! - `Gate` 用 `Notify` + `AtomicBool`：`notify_waiters` 不保存许可，所以 `wait()` 先
@@ -345,8 +345,8 @@ where
 /// `getMutationQueueKey` 的严格版本：`ENOENT`/`ENOTDIR` 以外的 `realpath` 错误原样返回。
 ///
 /// 顺序与 Node 一致：先 `validatePath`（NUL 检查），再 `realpath`。`canonicalize` 会解析
-/// 符号链接并要求整条路径存在；只有「路径尚不存在」的错误回退到 `resolve_absolute` 的词法
-/// 结果，其它错误（`EACCES`/`ELOOP`/`ENAMETOOLONG` 等）转成带 Node 文案的
+/// 符号链接并要求整条路径存在；只有「路径尚不存在」的错误进入回退路径解析。
+/// 其它错误（`EACCES`/`ELOOP`/`ENAMETOOLONG` 等）转成带 Node 文案的
 /// [`ToolOperationError`]（`realpath '<abs>'`）。
 async fn mutation_key_checked(file_path: &Path) -> Result<PathBuf, ToolOperationError> {
     let resolved = resolve_absolute(file_path);
@@ -356,9 +356,33 @@ async fn mutation_key_checked(file_path: &Path) -> Result<PathBuf, ToolOperation
     }
     match tokio::fs::canonicalize(&resolved).await {
         Ok(canonical) => Ok(strip_verbatim_prefix(canonical)),
-        Err(error) if is_missing_path_error(&error) => Ok(resolved),
+        Err(error) if is_missing_path_error(&error) => {
+            #[cfg(windows)]
+            return mutation_key_for_missing_windows_path(resolved).await;
+            #[cfg(not(windows))]
+            Ok(resolved)
+        }
         Err(error) => Err(ToolOperationError::from_io("realpath", &resolved, error)),
     }
+}
+
+#[cfg(windows)]
+async fn mutation_key_for_missing_windows_path(
+    resolved: PathBuf,
+) -> Result<PathBuf, ToolOperationError> {
+    // The sandbox resolves existing parents of a write target. Use the same
+    // spelling here when a caller supplies a short or verbatim path to a new file.
+    for ancestor in resolved.ancestors().skip(1) {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(canonical) => {
+                let suffix = resolved.strip_prefix(ancestor).expect("ancestor prefix");
+                return Ok(strip_verbatim_prefix(canonical).join(suffix));
+            }
+            Err(error) if is_missing_path_error(&error) => {}
+            Err(error) => return Err(ToolOperationError::from_io("realpath", &resolved, error)),
+        }
+    }
+    Ok(strip_verbatim_prefix(resolved))
 }
 
 /// TS 的 `isMissingPathError`：`ENOENT` / `ENOTDIR` 视为「路径尚不存在」。

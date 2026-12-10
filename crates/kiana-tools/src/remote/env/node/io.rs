@@ -3,7 +3,7 @@ use super::*;
 /// libuv 的 errno → `(code, description)`。Node 的 fs 错误消息是
 /// `"<CODE>: <description>, <syscall> '<path>'"`（双路径 syscall 是
 /// `'<path>' -> '<dest>'`；已打开句柄上的 syscall 没有路径）。描述逐字来自 libuv
-/// 的 `uv_strerror` 表。非 Unix 平台的 `raw_os_error` 是 Windows 错误码，不做映射。
+/// 的 `uv_strerror` 表。
 #[cfg(unix)]
 pub(super) fn node_errno(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
     let code = error.raw_os_error()?;
@@ -56,30 +56,71 @@ pub(super) fn node_errno(error: &std::io::Error) -> Option<(&'static str, &'stat
     })
 }
 
-#[cfg(not(unix))]
+/// Translate Win32 filesystem and process errors to the names and messages used by libuv.
+#[cfg(windows)]
+pub(super) fn node_errno(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_EXE_FORMAT, ERROR_BAD_PATHNAME,
+        ERROR_CANT_ACCESS_FILE, ERROR_CANT_RESOLVE_FILENAME, ERROR_CRC, ERROR_DIR_NOT_EMPTY,
+        ERROR_DIRECTORY, ERROR_DISK_FULL, ERROR_ELEVATION_REQUIRED, ERROR_FILE_EXISTS,
+        ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE,
+        ERROR_HANDLE_DISK_FULL, ERROR_INVALID_DATA, ERROR_INVALID_DRIVE, ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_HANDLE, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_IO_DEVICE,
+        ERROR_LOCK_VIOLATION, ERROR_NO_DATA, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
+        ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION,
+        ERROR_TOO_MANY_OPEN_FILES, ERROR_WRITE_PROTECT,
+    };
+
+    let Some(code) = error.raw_os_error() else {
+        return match error.kind() {
+            std::io::ErrorKind::IsADirectory => {
+                Some(("EISDIR", "illegal operation on a directory"))
+            }
+            std::io::ErrorKind::NotADirectory => Some(("ENOTDIR", "not a directory")),
+            _ => None,
+        };
+    };
+    Some(match u32::try_from(code).ok()? {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_INVALID_DRIVE | ERROR_BAD_PATHNAME
+        | ERROR_INVALID_NAME | ERROR_DIRECTORY => ("ENOENT", "no such file or directory"),
+        ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD => ("EPERM", "operation not permitted"),
+        ERROR_ELEVATION_REQUIRED | ERROR_CANT_ACCESS_FILE => ("EACCES", "permission denied"),
+        ERROR_INVALID_DATA | ERROR_INVALID_PARAMETER => ("EINVAL", "invalid argument"),
+        ERROR_INVALID_FUNCTION => ("EISDIR", "illegal operation on a directory"),
+        ERROR_INVALID_HANDLE => ("EBADF", "bad file descriptor"),
+        ERROR_CRC | ERROR_GEN_FAILURE | ERROR_IO_DEVICE => ("EIO", "i/o error"),
+        ERROR_TOO_MANY_OPEN_FILES => ("EMFILE", "too many open files"),
+        ERROR_NO_DATA => ("EAGAIN", "resource temporarily unavailable"),
+        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => ("EEXIST", "file already exists"),
+        ERROR_DIR_NOT_EMPTY => ("ENOTEMPTY", "directory not empty"),
+        ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL => ("ENOSPC", "no space left on device"),
+        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION => ("EBUSY", "resource busy or locked"),
+        ERROR_NOT_SAME_DEVICE => ("EXDEV", "cross-device link not permitted"),
+        ERROR_WRITE_PROTECT => ("EROFS", "read-only file system"),
+        ERROR_FILENAME_EXCED_RANGE => ("ENAMETOOLONG", "name too long"),
+        ERROR_CANT_RESOLVE_FILENAME => ("ELOOP", "too many symbolic links encountered"),
+        ERROR_NOT_SUPPORTED => ("ENOTSUP", "operation not supported on socket"),
+        ERROR_BAD_EXE_FORMAT => ("EFTYPE", "inappropriate file type or format"),
+        _ => return None,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(super) fn node_errno(_error: &std::io::Error) -> Option<(&'static str, &'static str)> {
     None
 }
 
 /// `toFileError` 的错误码映射：只识别 ENOENT/EACCES/EPERM/ENOTDIR/EISDIR/EINVAL，
 /// 其余 errno（包括 ENOSYS、ENOTSUP、ELOOP）都落到 `unknown`。
-#[cfg(unix)]
 fn file_error_code_for(error: &std::io::Error) -> FileErrorCode {
-    match error.raw_os_error() {
-        Some(code) if code == libc::ENOENT => FileErrorCode::NotFound,
-        Some(code) if code == libc::EACCES || code == libc::EPERM => {
-            FileErrorCode::PermissionDenied
-        }
-        Some(code) if code == libc::ENOTDIR => FileErrorCode::NotDirectory,
-        Some(code) if code == libc::EISDIR => FileErrorCode::IsDirectory,
-        Some(code) if code == libc::EINVAL => FileErrorCode::Invalid,
+    match node_errno(error).map(|(code, _)| code) {
+        Some("ENOENT") => FileErrorCode::NotFound,
+        Some("EACCES" | "EPERM") => FileErrorCode::PermissionDenied,
+        Some("ENOTDIR") => FileErrorCode::NotDirectory,
+        Some("EISDIR") => FileErrorCode::IsDirectory,
+        Some("EINVAL") => FileErrorCode::Invalid,
         _ => file_error_code_for_kind(error),
     }
-}
-
-#[cfg(not(unix))]
-fn file_error_code_for(error: &std::io::Error) -> FileErrorCode {
-    file_error_code_for_kind(error)
 }
 
 fn file_error_code_for_kind(error: &std::io::Error) -> FileErrorCode {
@@ -130,23 +171,7 @@ pub(super) fn spawn_error_message(program: &str, error: &std::io::Error) -> Stri
     let Some((code, _)) = node_errno(error) else {
         return error.to_string();
     };
-    #[cfg(unix)]
-    let async_error = matches!(
-        error.raw_os_error(),
-        Some(raw) if raw == libc::EACCES
-            || raw == libc::EAGAIN
-            || raw == libc::EMFILE
-            || raw == libc::ENFILE
-            || raw == libc::ENOENT
-    );
-    #[cfg(not(unix))]
-    let async_error = matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound
-            | std::io::ErrorKind::PermissionDenied
-            | std::io::ErrorKind::WouldBlock
-    );
-    if async_error {
+    if matches!(code, "EACCES" | "EAGAIN" | "EMFILE" | "ENFILE" | "ENOENT") {
         format!("spawn {program} {code}")
     } else {
         format!("spawn {code}")

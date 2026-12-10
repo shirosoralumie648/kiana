@@ -744,7 +744,10 @@ async fn refresh_on_permission_mode_change() {
         session.set_permission_mode(ReadOnly);
         assert_eq!(
             session.execution_policy().policy(),
-            &SandboxPolicy::read_only_with_network()
+            &SandboxPolicy::read_only_with_network().with_unreadable_paths(vec![
+                dir.path().join("agent/auth.json"),
+                dir.path().join("agent/keys"),
+            ])
         );
         assert_eq!(session.sandbox_status().mode, "read-only");
         assert!(before.policy().writable_roots().contains(&dir.path().join("workspace")));
@@ -881,7 +884,10 @@ async fn panel_mode_roundtrip() {
         assert_eq!(session.sandbox_status(), status);
         assert_eq!(
             session.execution_policy().policy(),
-            &SandboxPolicy::read_only()
+            &SandboxPolicy::read_only().with_unreadable_paths(vec![
+                dir.path().join("agent/auth.json"),
+                dir.path().join("agent/keys"),
+            ])
         );
         let incompatible = if SandboxPlatform::current() == SandboxPlatform::Macos {
             (SandboxBackend::Landlock, "landlock")

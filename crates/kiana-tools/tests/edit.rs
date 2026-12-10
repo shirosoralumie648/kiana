@@ -641,8 +641,8 @@ async fn whitespace_only_old_text_is_rejected_or_counted() {
     );
 }
 
-/// Node 的 `fs.access(R_OK|W_OK)` 对可写目录成功；失败发生在 `readFile` 的 read 阶段，
-/// 错误原样抛出（不套 `Could not edit file`）。
+/// Directory access succeeds. The subsequent file read reports the native
+/// open or read error without wrapping it in `Could not edit file`.
 #[tokio::test]
 async fn editing_a_directory_reports_the_readfile_stage_error() {
     let temp = TempDir::new().expect("temp");
@@ -651,13 +651,21 @@ async fn editing_a_directory_reports_the_readfile_stage_error() {
     let error = edit(temp.path(), &directory, vec![replace("a", "b")])
         .await
         .expect_err("directory");
-    assert_eq!(
-        error.message,
+    let expected = if cfg!(windows) {
+        format!(
+            "EACCES: permission denied, open '{}'",
+            directory
+                .canonicalize()
+                .expect("canonical directory")
+                .display()
+        )
+    } else {
         format!(
             "EISDIR: illegal operation on a directory, read '{}'",
             directory.display()
         )
-    );
+    };
+    assert_eq!(error.message, expected);
 }
 
 #[tokio::test]
@@ -672,13 +680,14 @@ async fn edit_preview_of_a_directory_reports_the_read_stage_error() {
     )
     .await
     .expect_err("directory preview");
-    // TS 的 access(R_OK) 对目录成功，readFile 抛 `EISDIR ..., read '<abs path>'`。
+    let stage_error = if cfg!(windows) {
+        "EACCES: permission denied, open"
+    } else {
+        "EISDIR: illegal operation on a directory, read"
+    };
     assert_eq!(
         result.error,
-        format!(
-            "EISDIR: illegal operation on a directory, read '{}'",
-            directory.display()
-        )
+        format!("{stage_error} '{}'", directory.display())
     );
 }
 

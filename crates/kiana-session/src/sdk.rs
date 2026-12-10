@@ -330,7 +330,8 @@ impl From<kiana_session_core::session_manager::SessionManagerError> for CreateAg
 pub async fn create_agent_session(
     options: CreateAgentSessionOptions,
 ) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
-    create_agent_session_with_env(options, None).await
+    // Keep the session assembly future off the caller's stack.
+    Box::pin(create_agent_session_with_env(options, None)).await
 }
 
 pub(crate) async fn create_agent_session_with_env(

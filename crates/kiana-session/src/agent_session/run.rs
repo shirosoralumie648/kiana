@@ -57,7 +57,8 @@ impl Core {
         text: String,
         options: PromptOptions,
     ) -> Result<(), AgentSessionError> {
-        self.prompt_with_replay_session(text, options, None).await
+        // Callers may race prompt execution with a cancellation future.
+        Box::pin(self.prompt_with_replay_session(text, options, None)).await
     }
 
     pub(super) async fn prompt_with_replay_session(

@@ -1376,7 +1376,7 @@ async fn structured_cockpit_decision_projects_evidence_and_marks_it_stale_after_
         })).expect("decision entry");
         fixture.mode.test_handle_event(&AgentSessionEvent::EntryAppended { entry }).await;
         let before = chat_text(&fixture.mode);
-        for text in ["Use a focused adapter", "Replace the public interface", "src/app.rs:40", "Attempt 2", "[s]"] {
+        for text in ["Use a focused adapter", "Replace the public interface", "src/app.rs:40", "Attempt 2", "[Alt+S] Steer"] {
             assert!(before.contains(text), "{before}");
         }
         assert!(!before.contains("[STALE]"));

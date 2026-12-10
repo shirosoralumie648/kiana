@@ -1427,20 +1427,16 @@ fn restores_the_previous_generated_catalog_after_a_late_write_error() {
         std::fs::read_to_string(providers_dir.join("custom.models.ts")).expect("custom"),
         "// custom shard\n"
     );
-    let remaining: Vec<String> = std::fs::read_dir(&providers_dir)
+    let mut remaining: Vec<String> = std::fs::read_dir(&providers_dir)
         .expect("read providers")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".models.ts"))
         .collect();
-    assert_eq!(
-        remaining,
-        vec![
-            "stale.models.ts".to_string(),
-            "custom.models.ts".to_string()
-        ],
-        "generated shards must be rolled back"
-    );
+    let mut expected = ["stale.models.ts", "custom.models.ts"];
+    remaining.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(remaining, expected, "generated shards must be rolled back");
     assert_eq!(
         std::fs::read_to_string(&aggregator_path).expect("aggregator"),
         "ORIGINAL AGGREGATOR\n"

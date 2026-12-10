@@ -61,6 +61,14 @@ fn colors_enabled() -> bool {
     AccessibilityCapabilities::detect().color_policy != ColorPolicy::Disabled
 }
 
+fn assert_highlighted(output: &str, text: &str) {
+    assert!(
+        output.contains(&format!("\x1b[7m{text}\x1b[27m"))
+            || output.contains(&format!("\x1b[27;48;5;60m{text}\x1b[49m")),
+        "expected {text:?} to be highlighted in {output:?}"
+    );
+}
+
 fn alt_with(
     columns: usize,
     rows: usize,
@@ -2698,7 +2706,10 @@ fn leaves_selections_visible_without_copying_when_copy_on_select_is_disabled() {
 
     assert!(copied.borrow().is_empty());
     assert!(tui.has_active_selection());
-    assert!(output.borrow().contains("\x1b[7m"));
+    assert!({
+        let output = output.borrow();
+        output.contains("\x1b[7malpha") || output.contains("\x1b[27;48;5;60malpha")
+    });
     assert!(
         !padded_screen(&tui)
             .iter()
@@ -2934,7 +2945,7 @@ fn does_not_append_whitespace_to_double_click_word_highlighting() {
     tui.handle_terminal_input("\x1b[<0;3;1M");
     tui.render_now(false);
 
-    assert!(output.borrow().contains("foo\x1b[27m"));
+    assert_highlighted(&output.borrow(), "foo");
     stop(&mut tui);
 }
 
@@ -2994,7 +3005,7 @@ fn highlights_a_complete_whitespace_segment_during_a_word_drag() {
     tui.handle_terminal_input("\x1b[<32;4;1M");
     tui.render_now(false);
 
-    assert!(output.borrow().contains("foo  \x1b[27m"));
+    assert_highlighted(&output.borrow(), "foo  ");
     stop(&mut tui);
 }
 

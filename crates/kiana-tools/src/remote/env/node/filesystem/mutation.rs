@@ -144,7 +144,7 @@ async fn remove_tree(root: &str) -> Result<(), FileError> {
 ///
 /// POSIX 用同步的 `std::fs::OpenOptions` 打开再转成 `tokio::fs::File`：这样能直接传
 /// `O_NONBLOCK`/`O_NOFOLLOW`；`O_NONBLOCK` 保证打开 FIFO 不会等待写端。Windows 没有
-/// 这两个标志，走 `tokio::fs::File::open`，`no_follow` 退化为打开前的 `lstat` 检查。
+/// 这两个标志，`no_follow` 退化为打开前的 `lstat` 检查。
 pub(super) async fn open_binary_file(
     path: &str,
     no_follow: bool,
@@ -189,11 +189,93 @@ pub(super) async fn open_binary_file(
                 Err(error) => return Err(to_file_error_io(&error, "lstat", Some(path))),
             }
         }
-        match tokio::fs::File::open(path).await {
+        match node_open_options().read(true).open(path).await {
             Ok(file) => Ok(file),
             Err(error) => Err(to_file_error_io(&error, "open", Some(path))),
         }
     }
+}
+
+pub(super) async fn open_for_read(path: &str) -> std::io::Result<tokio::fs::File> {
+    node_open_options().read(true).open(path).await
+}
+
+pub(super) async fn open_for_write(path: &str) -> io::Result<tokio::fs::File> {
+    let result = node_open_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .await;
+    if cfg!(windows)
+        && result.is_err()
+        && tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    result
+}
+
+pub(super) async fn mkdir_recursive(path: &str) -> io::Result<()> {
+    let result = tokio::fs::create_dir_all(path).await;
+    if cfg!(windows)
+        && result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
+        && tokio::fs::metadata(path).await.is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        })
+    {
+        // Recursive creation can surface the existing ancestor's error.
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    result
+}
+
+pub(super) async fn read_directory(path: &str) -> std::io::Result<tokio::fs::ReadDir> {
+    if cfg!(windows)
+        && tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| !metadata.is_dir())
+    {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    tokio::fs::read_dir(path).await
+}
+
+pub(super) async fn node_canonical_path(path: &str) -> io::Result<String> {
+    let canonical = tokio::fs::canonicalize(path).await?;
+    let path = canonical.to_string_lossy();
+    #[cfg(windows)]
+    {
+        // Node's realpath returns a Win32 drive or UNC path.
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            return Ok(rest.to_owned());
+        }
+    }
+    Ok(path.into_owned())
+}
+
+pub(super) fn node_open_options() -> tokio::fs::OpenOptions {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        // libuv includes this flag so callers can inspect directories after opening them.
+        let mut options = tokio::fs::OpenOptions::new();
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        options
+    }
+    #[cfg(not(windows))]
+    tokio::fs::OpenOptions::new()
 }
 
 use std::io;

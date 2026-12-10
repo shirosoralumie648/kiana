@@ -218,9 +218,17 @@ fn signal_endpoint(
 
 /// Reports whether settings and process overrides allow OTLP exports.
 pub fn export_enabled(settings: &TelemetrySettings, env: &impl Fn(&str) -> Option<String>) -> bool {
-    settings.enabled
+    recording_enabled(settings, env)
         && !settings.offline
         && !env("KIANA_OFFLINE").is_some_and(|value| parse_env_bool(&value) == Some(true))
+}
+
+/// Reports whether the session may record telemetry, including local logs in offline mode.
+pub fn recording_enabled(
+    settings: &TelemetrySettings,
+    env: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    settings.enabled
         && !env("OTEL_SDK_DISABLED").is_some_and(|value| parse_env_bool(&value) == Some(true))
         // Treat every explicit value outside the true set as an opt-out.
         && env("KIANA_TELEMETRY").is_none_or(|value| parse_env_bool(&value) == Some(true))
@@ -385,6 +393,28 @@ pub(super) fn diagnostic_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_recording_honors_telemetry_opt_outs() {
+        let mut settings = TelemetrySettings {
+            offline: true,
+            ..Default::default()
+        };
+        assert!(recording_enabled(&settings, &|_| None));
+        assert!(!export_enabled(&settings, &|_| None));
+        settings.offline = false;
+        let offline = |name: &str| (name == "KIANA_OFFLINE").then(|| "1".to_owned());
+        assert!(recording_enabled(&settings, &offline));
+        assert!(!export_enabled(&settings, &offline));
+
+        for (name, value) in [("OTEL_SDK_DISABLED", "1"), ("KIANA_TELEMETRY", "0")] {
+            assert!(!recording_enabled(&settings, &|key| {
+                (key == name).then(|| value.to_owned())
+            }));
+        }
+        settings.enabled = false;
+        assert!(!recording_enabled(&settings, &|_| None));
+    }
 
     #[test]
     fn protocol_error_reports_the_invalid_value_source_and_supported_protocols() {

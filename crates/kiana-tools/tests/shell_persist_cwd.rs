@@ -25,6 +25,8 @@ use tempfile::TempDir;
 
 use search_shell_test_support::{TestContext, execute, text_output};
 
+const PWD_COMMAND: &str = if cfg!(windows) { "pwd -W" } else { "pwd -P" };
+
 struct Fixture {
     temp: TempDir,
     project: PathBuf,
@@ -87,7 +89,13 @@ impl Fixture {
 
 fn assert_pwd(result: &AgentToolResult<Value>, path: &Path) {
     assert_eq!(result.is_error, None);
-    assert_eq!(text_output(result), format!("{}\n", path.display()));
+    assert_reported_path(&text_output(result), path);
+}
+
+fn assert_reported_path(output: &str, path: &Path) {
+    let line = output.strip_suffix('\n').expect("pwd ends with a newline");
+    let reported = Path::new(line).canonicalize().expect("working directory");
+    assert_eq!(reported, path.canonicalize().expect("expected directory"));
 }
 
 fn assert_exit_code(result: &AgentToolResult<Value>, code: i32) {
@@ -105,13 +113,16 @@ async fn cwd_captured_and_reused_as_spawn_cwd() {
     let fixture = Fixture::new();
     let definition = fixture.definition();
     let first = fixture
-        .run(&definition, "mkdir -p sub && cd sub && pwd")
+        .run(
+            &definition,
+            &format!("mkdir -p sub && cd sub && {PWD_COMMAND}"),
+        )
         .await;
     let sub = fixture.project.join("sub").canonicalize().expect("sub");
     assert_pwd(&first, &sub);
     assert_eq!(fixture.state.current(), sub);
 
-    let second = fixture.run(&definition, "pwd").await;
+    let second = fixture.run(&definition, PWD_COMMAND).await;
     assert_pwd(&second, &sub);
     assert!(
         std::fs::read_dir(&fixture.captures)
@@ -134,7 +145,7 @@ async fn failed_command_still_captures_cwd() {
     let sub = fixture.project.join("sub").canonicalize().expect("sub");
     assert_eq!(fixture.state.current(), sub);
 
-    let after = fixture.run(&definition, "pwd").await;
+    let after = fixture.run(&definition, PWD_COMMAND).await;
     assert_pwd(&after, &sub);
 }
 
@@ -224,7 +235,7 @@ async fn stdin_transport_captures_cwd() {
     let first = fixture.run(&definition, "mkdir -p sub && cd sub").await;
     assert_eq!(first.is_error, None);
     let sub = fixture.project.join("sub").canonicalize().expect("sub");
-    let second = fixture.run(&definition, "pwd").await;
+    let second = fixture.run(&definition, PWD_COMMAND).await;
     assert_pwd(&second, &sub);
 }
 
@@ -247,7 +258,7 @@ async fn relative_paths_follow_persisted_cwd() {
 async fn outside_cwd_resets_with_message() {
     let fixture = Fixture::new();
     let definition = fixture.definition();
-    let outside = fixture.run(&definition, "cd /tmp && pwd").await;
+    let outside = fixture.run(&definition, "cd .. && pwd").await;
     assert_eq!(outside.is_error, None);
     assert!(text_output(&outside).ends_with(&format!("\n{}", fixture.reset_message())));
     assert_eq!(fixture.state.current(), fixture.project);
@@ -262,7 +273,7 @@ async fn outside_cwd_resets_with_message() {
         std::fs::read_to_string(fixture.project.join(&file_name)).expect("file in project"),
         "x"
     );
-    assert!(!Path::new("/tmp").join(file_name).exists());
+    assert!(!fixture.temp.path().join(file_name).exists());
 }
 
 #[tokio::test]
@@ -310,23 +321,25 @@ async fn deleted_cwd_resets_without_error() {
         fixture.project.join("sub").canonicalize().expect("sub")
     );
 
-    let failed = fixture.run(&definition, "rm -rf ../sub && cd ../sub").await;
-    assert_eq!(failed.is_error, Some(true));
-    assert_exit_code(&failed, 1);
-    let text = text_output(&failed);
-    assert!(text.contains("Command exited with code 1"));
-    assert!(!text.contains("Working directory does not exist"));
+    #[cfg(windows)]
+    std::fs::remove_dir(fixture.project.join("sub")).expect("remove the saved cwd");
+    #[cfg(not(windows))]
+    {
+        let failed = fixture.run(&definition, "rm -rf ../sub && cd ../sub").await;
+        assert_eq!(failed.is_error, Some(true));
+        assert_exit_code(&failed, 1);
+        let text = text_output(&failed);
+        assert!(text.contains("Command exited with code 1"));
+        assert!(!text.contains("Working directory does not exist"));
+    }
 
-    let after = fixture.run(&definition, "pwd").await;
+    let after = fixture.run(&definition, PWD_COMMAND).await;
     assert_eq!(after.is_error, None);
-    assert_eq!(
-        text_output(&after),
-        format!(
-            "{}\n\n{}",
-            fixture.project.canonicalize().expect("project").display(),
-            fixture.reset_message()
-        )
-    );
+    let output = text_output(&after);
+    let pwd = output
+        .strip_suffix(&format!("\n{}", fixture.reset_message()))
+        .expect("cwd reset notice");
+    assert_reported_path(pwd, &fixture.project);
 }
 
 /// 记录实际送往执行器的脚本，再交给本地 shell 执行。
@@ -366,11 +379,11 @@ async fn persist_cwd_disabled_has_no_footer() {
     let first = fixture.run(&definition, "mkdir -p sub && cd sub").await;
     assert_eq!(first.is_error, None);
     assert!(!text_output(&first).contains("Shell cwd was reset"));
-    let second = fixture.run(&definition, "pwd").await;
+    let second = fixture.run(&definition, PWD_COMMAND).await;
     assert_pwd(&second, &fixture.project.canonicalize().expect("project"));
     assert_eq!(
         *recorded.commands.lock().expect("recorded commands"),
-        ["mkdir -p sub && cd sub", "pwd"]
+        ["mkdir -p sub && cd sub", PWD_COMMAND]
     );
 }
 

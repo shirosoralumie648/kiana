@@ -113,9 +113,10 @@ async fn unrestored_paths_are_rejected_by_read_gate() {
 
     // 模拟压缩：read state 丢失，只恢复预算内的 a.txt。
     let restored_registry = Arc::new(ReadStateRegistry::new());
+    let canonical_a = a.canonicalize().expect("canonical a.txt");
     let restored = snapshots
         .iter()
-        .find(|snapshot| snapshot.path == a)
+        .find(|snapshot| snapshot.path == canonical_a)
         .and_then(|snapshot| {
             (restored_registry.restore_snapshot(snapshot) == RestoreOutcome::Restored)
                 .then_some(snapshot)

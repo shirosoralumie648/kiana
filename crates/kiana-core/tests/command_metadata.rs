@@ -35,7 +35,7 @@ fn ids_unique_and_aliases_do_not_conflict() {
 #[test]
 fn every_command_has_policy_and_surface() {
     let builtins = builtin_slash_commands();
-    assert_eq!(builtins.len(), 49);
+    assert_eq!(builtins.len(), 50);
     let panels = BTreeSet::from([
         "agents",
         "charter",
@@ -62,8 +62,8 @@ fn every_command_has_policy_and_surface() {
     assert_eq!(actual, expected);
     for entry in metadata {
         let (policy, surface) = match entry.name {
-            "skills" | "hooks" | "theme" | "queue" | "rewind" | "undo" | "charter" | "fleet"
-            | "workflow" => (HeadlessPolicy::Unsupported, CommandSurface::Tui),
+            "skills" | "hooks" | "theme" | "queue" | "rewind" | "undo" | "dream" | "charter"
+            | "fleet" | "workflow" => (HeadlessPolicy::Unsupported, CommandSurface::Tui),
             "doctor" => (HeadlessPolicy::Host, CommandSurface::Both),
             "help" | "status" | "cost" | "usage" | "autocompact" => {
                 (HeadlessPolicy::Text, CommandSurface::Both)

@@ -9,17 +9,11 @@
 
 mod common;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use common::*;
-use kiana_agent_core::types::{
-    AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, BoxFuture,
-};
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
-use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
+use kiana_ai::types::{JsonObject, StopReason};
 use kiana_session::acceptance::AcceptanceStatus;
 use kiana_session::agent_definition::{
     AgentDefinition, AgentStage, AgentStageBudget, StageArtifact, builtin_agent_definitions,
@@ -909,70 +903,22 @@ async fn a_stage_preparation_failure_keeps_earlier_stage_results() {
     .await;
 }
 
-/// 按调用序号切换输出的 shell 工具：前两次通过，之后失败。
-struct ScriptedShellExecute {
-    calls: Arc<AtomicUsize>,
-}
-
-impl AgentToolExecute for ScriptedShellExecute {
-    fn execute<'a>(
-        &'a self,
-        _tool_call_id: &'a str,
-        _params: JsonValue,
-        _signal: Option<&'a tokio_util::sync::CancellationToken>,
-        _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
-    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
-        Box::pin(async move {
-            let text = if self.calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                "test result: ok. 1 passed; 0 failed; 0 ignored"
-            } else {
-                "test result: FAILED. 0 passed; 1 failed; 0 ignored"
-            };
-            Ok(AgentToolResult {
-                content: vec![UserContentBlock::Text(TextContent {
-                    kind_text: TextKind::Text,
-                    text: text.to_string(),
-                    text_signature: None,
-                })],
-                details: JsonValue::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            })
-        })
-    }
-}
-
-fn scripted_shell_tool(calls: Arc<AtomicUsize>) -> AgentTool {
-    AgentTool {
-        name: "bash".to_string(),
-        label: "Bash".to_string(),
-        description: "run a shell command".to_string(),
-        parameters: json!({"type": "object"}),
-        constrained_sampling: None,
-        output_schema: None,
-        prepare_arguments: None,
-        execution_mode: None,
-        replay: None,
-        execute: Arc::new(ScriptedShellExecute { calls }),
-    }
-}
-
 #[tokio::test]
 async fn execution_sequences_stay_monotonic_across_stages() {
     run(async {
         let state = tempfile::tempdir().expect("state");
         let harness = create_harness(HarnessOptions {
             continuity: Some(work_continuity(&state.path().join("continuity"))),
-            tools: Some(vec![scripted_shell_tool(Arc::new(AtomicUsize::new(0)))]),
             ..Default::default()
         })
         .await;
+        std::fs::write(
+            harness.temp_dir.path().join("fixture.txt"),
+            "first\nsecond\n",
+        )
+        .unwrap();
         let store = harness.session.durable_work_store().expect("work store");
         let mut definition = general_purpose();
-        // 本用例要验证跨 stage 的执行序号重编号，verify 必须能跑 bash：显式把
-        // owner 指回声明者（缺省 reviewer 是只读的，不会执行 bash）。
         let mut verify = stage("verify", &[], &[StageArtifact::ReviewFindings]);
         verify.owner = Some("general-purpose".to_string());
         definition.stages = Some(vec![
@@ -980,13 +926,11 @@ async fn execution_sequences_stay_monotonic_across_stages() {
             verify,
         ]);
         harness.set_responses(vec![
-            // implement：两次通过的测试执行（seq 1、2）。
-            tool_call_message("bash", json!({"command": "cargo test"})),
-            tool_call_message("bash", json!({"command": "cargo test"})),
+            tool_call_message("read", json!({"path": "fixture.txt", "offset": 1})),
+            tool_call_message("read", json!({"path": "fixture.txt", "offset": 2})),
             tool_call_message("yield", json!({"changed_files": ["src/lib.rs"]})),
             text_message("implemented"),
-            // verify：一次失败的测试执行，必须重新编号为 seq 3。
-            tool_call_message("bash", json!({"command": "cargo test"})),
+            tool_call_message("read", json!({"path": "fixture.txt"})),
             tool_call_message("yield", json!({"review_findings": []})),
             text_message("verified"),
         ]);
@@ -997,8 +941,6 @@ async fn execution_sequences_stay_monotonic_across_stages() {
                 definition,
                 SubagentRuntimeOptions {
                     session_dir: Some(state.path().join("subagent-sessions")),
-                    // override 的 fake bash 不再算内建 shell 证据；用确定失败的文件
-                    // criterion 保留“验收 Failed”的终态断言，执行序号仍来自 receipts。
                     acceptance_criteria: vec!["file:never-written.txt exists".to_string()],
                     ..Default::default()
                 },
@@ -1015,16 +957,13 @@ async fn execution_sequences_stay_monotonic_across_stages() {
             .expect("staged work");
 
         assert_eq!(work.result.terminal.status(), "success");
-        // 如果不跨 stage 重新编号，verify 的 seq 会回落到 1；下面的 receipts 断言
-        // 锁定 [1,2,3] 的跨 stage 单调性。验收本身用确定失败的文件 criterion。
         let acceptance = work.result.acceptance.as_ref().expect("acceptance");
         assert_eq!(
             acceptance.report.status,
             AcceptanceStatus::Failed,
             "{acceptance:?}"
         );
-        // evidence 与 execution 是两套视图：receipt.seq 同样必须跨 stage 单调，
-        // 不能出现 [1, 1, 2] 之类的重复序号。
+        // The first receipt from the verify stage must continue the implement stage's sequence.
         let evidence_seq = work
             .result
             .evidence
@@ -1036,7 +975,7 @@ async fn execution_sequences_stay_monotonic_across_stages() {
             work.result
                 .evidence
                 .iter()
-                .all(|item| item.signed_receipt.is_some())
+                .all(|item| item.host_builtin == Some(true) && item.signed_receipt.is_some())
         );
         let proof = kiana_session::subagent::verify::verify_work_at_agent_dir(
             &work.result,

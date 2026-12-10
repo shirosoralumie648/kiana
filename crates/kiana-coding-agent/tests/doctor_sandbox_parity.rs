@@ -127,7 +127,7 @@ fn doctor_session_parity() {
 
 #[test]
 fn doctor_uses_one_sandbox_resolver() {
-    let source = include_str!("../src/doctor.rs");
+    let source = include_str!("../../kiana-session/src/doctor/system_checks.rs");
     assert!(source.contains("resolve_sandbox("));
     for duplicate in [
         "SandboxPolicyMode",

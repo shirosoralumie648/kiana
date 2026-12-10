@@ -1,14 +1,14 @@
 //! 锁定当前线协议、执行语义和随 crate 保留的发布文档。
-//! 有意更新文档时同步字节数、FNV-1a 64 指纹和行数。`CHANGELOG.md` 保留上游快照。
+//! 有意更新文档时同步字节数、FNV-1a 64 指纹和行数。
 
 /// 路径、内容、字节数、FNV-1a 64 指纹、行数。
 const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
         "docs/protocol.md",
         include_str!("../docs/protocol.md"),
-        17_608,
-        0x86027be00e28cfdf,
-        227,
+        17_702,
+        0x4430403f10134ce5,
+        228,
     ),
     (
         "docs/semantics.md",
@@ -27,9 +27,9 @@ const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
         "CHANGELOG.md",
         include_str!("../CHANGELOG.md"),
-        2_383,
-        0x7472541b25f2e9f7,
-        26,
+        2_464,
+        0x4dc2090f93630ea1,
+        30,
     ),
 ];
 

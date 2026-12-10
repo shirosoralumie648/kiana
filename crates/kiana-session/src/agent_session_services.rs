@@ -692,7 +692,11 @@ pub async fn create_agent_session_from_services_with_continuity_default(
         continuity_default,
         ..Default::default()
     };
-    create_agent_session_with_env(session_options, options.services.effective_env).await
+    Box::pin(create_agent_session_with_env(
+        session_options,
+        options.services.effective_env,
+    ))
+    .await
 }
 
 fn budget_config_from_settings(

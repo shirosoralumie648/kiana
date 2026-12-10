@@ -180,7 +180,7 @@ async fn missing_file_reports_a_node_style_enoent_error() {
 }
 
 #[tokio::test]
-async fn reading_a_directory_reports_the_file_handle_read_error_without_a_path() {
+async fn reading_a_directory_reports_the_native_file_error() {
     let temp = TempDir::new().expect("temp");
     let directory = temp.path().join("dir");
     fs::create_dir(&directory).expect("mkdir");
@@ -192,11 +192,13 @@ async fn reading_a_directory_reports_the_file_handle_read_error_without_a_path()
     )
     .await
     .expect_err("directory");
-    // `detectSupportedImageMimeTypeFromFile` 用 FileHandle.read：syscall 是 read 且不带 path。
-    assert_eq!(
-        error.message,
-        "EISDIR: illegal operation on a directory, read"
-    );
+    let expected = if cfg!(windows) {
+        format!("EACCES: permission denied, open '{}'", directory.display())
+    } else {
+        // FileHandle.read errors omit the path.
+        "EISDIR: illegal operation on a directory, read".to_owned()
+    };
+    assert_eq!(error.message, expected);
 }
 
 #[cfg(unix)]

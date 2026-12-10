@@ -38,7 +38,14 @@ fn child_reports_scrubbed_env() {
         Some("visible"),
         "ordinary variables must survive"
     );
-    assert!(env.contains_key("PATH"), "PATH must survive");
+    assert!(
+        env.keys().any(|key| if cfg!(windows) {
+            key.eq_ignore_ascii_case("PATH")
+        } else {
+            key == "PATH"
+        }),
+        "PATH must survive"
+    );
     assert_eq!(env["HTTP_PROXY"], "http://proxy.example:3128");
     assert_eq!(
         env.get("https_proxy")

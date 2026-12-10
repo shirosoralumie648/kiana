@@ -2,31 +2,38 @@
 //!
 //! TS 参考：`test/tools.test.ts` 的 "grep tool" 段（单文件文件名、context+limit、
 //! RIPGREP_CONFIG_PATH、flag-like pattern）与 "tool cwd resolution" 的 grep 用例。
-//! 外部 `rg` 由 [`with_fake_tool`] 放进 `KIANA_CODING_AGENT_DIR/bin`；黄金文件由 TS
+//! Unix 上的外部 `rg` 由 `with_fake_tool` 放进 `KIANA_CODING_AGENT_DIR/bin`；黄金文件由 TS
 //! 参考生成（`tests/fixtures/search-shell/behavior.golden.json`）。
 
 mod search_shell_test_support;
 
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use async_trait::async_trait;
+#[cfg(unix)]
 use kiana_ai::types::JsonValue;
-use kiana_ext_api::tool_types::{GrepToolDetails, ToolDefinition};
+#[cfg(unix)]
+use kiana_ext_api::tool_types::GrepToolDetails;
+use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_tools::grep::{
     GrepOperations, GrepToolOptions, LocalGrepOperations, create_grep_tool_definition,
     grep_tool_system_prompt_contribution,
 };
+#[cfg(unix)]
 use kiana_tools::read::ToolOperationError;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use search_shell_test_support::{
-    TestContext, execute, execute_with_signal, golden, text_output, with_fake_tool,
-};
+use search_shell_test_support::{TestContext, execute_with_signal};
+#[cfg(unix)]
+use search_shell_test_support::{execute, golden, text_output, with_fake_tool};
 
 /// 假的 `rg`：`$last` 是工具传入的搜索路径（argv 以 `-- PATTERN PATH` 结尾）。
+#[cfg(unix)]
 const FAKE_RG: &str = r#"#!/bin/sh
 for last; do :; done
 if [ -n "$FAKE_RG_ARGV_FILE" ]; then
@@ -107,10 +114,12 @@ fn grep_definition(
     )
 }
 
+#[cfg(unix)]
 fn details(result: &kiana_agent_core::AgentToolResult<JsonValue>) -> JsonValue {
     result.details.clone()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn grep_path_filter_hides_contents_and_preserves_the_match_limit() {
     let temp = TempDir::new().unwrap();
@@ -161,6 +170,7 @@ async fn grep_path_filter_hides_contents_and_preserves_the_match_limit() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn should_include_filename_when_searching_a_single_file() {
     let temp = TempDir::new().expect("temp");
@@ -187,6 +197,7 @@ async fn should_include_filename_when_searching_a_single_file() {
     assert_eq!(details(&result), expected["details"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn should_respect_global_limit_and_include_context_lines() {
     let temp = TempDir::new().expect("temp");
@@ -231,6 +242,7 @@ async fn should_respect_global_limit_and_include_context_lines() {
     assert!(!text_output(&result).contains("match two"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn no_matches_is_a_successful_empty_result() {
     let temp = TempDir::new().expect("temp");
@@ -258,6 +270,7 @@ async fn no_matches_is_a_successful_empty_result() {
     assert_eq!(result.is_error, None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn truncates_long_lines_and_reports_it() {
     let temp = TempDir::new().expect("temp");
@@ -284,6 +297,7 @@ async fn truncates_long_lines_and_reports_it() {
     assert_eq!(details(&result), expected["details"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stops_at_the_match_limit_without_reading_the_rest() {
     let temp = TempDir::new().expect("temp");
@@ -310,6 +324,7 @@ async fn stops_at_the_match_limit_without_reading_the_rest() {
     assert_eq!(details(&result), expected["details"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn passes_no_config_and_a_double_dash_before_the_pattern() {
     let temp = TempDir::new().expect("temp");
@@ -367,6 +382,7 @@ async fn passes_no_config_and_a_double_dash_before_the_pattern() {
     assert_eq!(argv[separator + 2], file.to_string_lossy());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn passes_ignore_case_fixed_strings_and_glob() {
     let temp = TempDir::new().expect("temp");
@@ -407,6 +423,7 @@ async fn passes_ignore_case_fixed_strings_and_glob() {
     assert!(argv.contains("--glob\n*.txt\n"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reports_path_not_found_before_spawning_rg() {
     let temp = TempDir::new().expect("temp");
@@ -428,6 +445,7 @@ async fn reports_path_not_found_before_spawning_rg() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn surfaces_rg_stderr_and_exit_code_errors() {
     let temp = TempDir::new().expect("temp");
@@ -470,6 +488,7 @@ async fn surfaces_rg_stderr_and_exit_code_errors() {
     assert_eq!(error.message, "ripgrep exited with code 2");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reports_the_50kb_limit_and_uses_max_safe_integer_for_max_lines() {
     let temp = TempDir::new().expect("temp");
@@ -505,6 +524,7 @@ async fn reports_the_50kb_limit_and_uses_max_safe_integer_for_max_lines() {
     assert_eq!(details.match_limit_reached, None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn uses_ctx_cwd_when_provided() {
     let temp = TempDir::new().expect("temp");
@@ -536,6 +556,7 @@ async fn uses_ctx_cwd_when_provided() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn formats_directory_results_as_relative_paths() {
     let temp = TempDir::new().expect("temp");
@@ -565,11 +586,13 @@ async fn formats_directory_results_as_relative_paths() {
     assert_eq!(text_output(&result), "sub/file.txt:2: match line");
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
 struct FixedOps {
     is_directory: bool,
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl GrepOperations for FixedOps {
     async fn is_directory(&self, _absolute_path: &Path) -> Result<bool, ToolOperationError> {
@@ -584,6 +607,7 @@ impl GrepOperations for FixedOps {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn custom_operations_supply_directory_and_filesystem_reads() {
     let temp = TempDir::new().expect("temp");
@@ -641,10 +665,12 @@ async fn aborted_signal_fails_before_spawning() {
 }
 
 /// 在 `isDirectory()`（spawn 之前）里取消 token 的操作。
+#[cfg(unix)]
 struct CancellingOps {
     signal: CancellationToken,
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl GrepOperations for CancellingOps {
     async fn is_directory(&self, _absolute_path: &Path) -> Result<bool, ToolOperationError> {
@@ -660,6 +686,7 @@ impl GrepOperations for CancellingOps {
 /// 回归：TS 只在 spawn 之后注册 abort 监听器（`grep.ts:194`），而 `addEventListener`
 /// 在已经 aborted 的 signal 上不会触发。因此在 `ensureTool` / `isDirectory` 期间到达
 /// 的取消被忽略，rg 跑完并正常返回匹配结果（而不是 "Operation aborted"）。
+#[cfg(unix)]
 #[tokio::test]
 async fn abort_before_the_child_is_spawned_is_ignored_like_ts() {
     let temp = TempDir::new().expect("temp");
@@ -695,6 +722,7 @@ async fn abort_before_the_child_is_spawned_is_ignored_like_ts() {
 
 /// 回归：`rg` 对非 UTF-8 文件名输出 `path.bytes`（没有 `text`）。TS 先 `matchCount++`，
 /// 再把不可格式化的匹配跳过；只要计数 > 0 就不返回 "No matches found"。
+#[cfg(unix)]
 #[tokio::test]
 async fn match_events_without_utf8_path_text_are_counted_but_not_formatted() {
     let temp = TempDir::new().expect("temp");
@@ -740,6 +768,7 @@ async fn match_events_without_utf8_path_text_are_counted_but_not_formatted() {
 }
 
 /// 回归：无法格式化的匹配也占用 limit（TS 的 `matchCount++` 在检查 path 之前）。
+#[cfg(unix)]
 #[tokio::test]
 async fn unformattable_matches_still_consume_the_limit() {
     let temp = TempDir::new().expect("temp");
@@ -774,6 +803,7 @@ async fn unformattable_matches_still_consume_the_limit() {
 
 /// 回归：rg 的 stdout 出现非法 UTF-8 时不能终止读取（`BufReader::lines()` 会返回错误）。
 /// Node 的 readline 用 `StringDecoder` 替换为 U+FFFD 后继续，后续事件仍要解析。
+#[cfg(unix)]
 #[tokio::test]
 async fn invalid_utf8_on_rg_stdout_does_not_stop_the_event_stream() {
     let temp = TempDir::new().expect("temp");
@@ -802,6 +832,7 @@ async fn invalid_utf8_on_rg_stdout_does_not_stop_the_event_stream() {
 }
 
 /// 回归：`if (glob)` 的假值判断——空字符串不追加 `--glob`。
+#[cfg(unix)]
 #[tokio::test]
 async fn empty_glob_is_not_forwarded_to_rg() {
     let temp = TempDir::new().expect("temp");
@@ -840,6 +871,7 @@ async fn empty_glob_is_not_forwarded_to_rg() {
 
 /// 回归：`context` 是未取整的 number。TS 用小数做循环变量，`lines[current - 1]` 因此是
 /// `undefined`（`?? ""`），匹配行本身也不会出现。用真实 rg 跑 TS 参考得到的输出逐字对比。
+#[cfg(unix)]
 #[tokio::test]
 async fn fractional_context_keeps_ts_number_semantics() {
     let temp = TempDir::new().expect("temp");
@@ -875,6 +907,7 @@ async fn fractional_context_keeps_ts_number_semantics() {
 
 /// 回归：details 的键序须与 TS 的赋值顺序一致（matchLimitReached → truncation →
 /// linesTruncated），而不是 `GrepToolDetails` 的结构体字段序。
+#[cfg(unix)]
 #[tokio::test]
 async fn details_key_order_matches_ts_for_all_three_notices() {
     let temp = TempDir::new().expect("temp");

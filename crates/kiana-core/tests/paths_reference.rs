@@ -10,6 +10,11 @@
 //! - 非法 `file://` URL（编码过的 `/`、非法百分号转义、非 localhost 主机）在 TS 抛错，
 //!   Rust 原样返回输入；
 //! - 相对 baseDir 的解析按各自进程的 cwd（TS 默认 `process.cwd()`），语义相同但目录不同。
+//!
+//! `$HOME` in expected paths represents the home directory used for default tilde expansion.
+//! `$HOME_FROM_ROOT` represents the same directory relative to `/`.
+
+use std::borrow::Cow;
 
 use kiana_core::paths::{
     PathInputOptions, format_path_relative_to_cwd_or_absolute, get_cwd_relative_path,
@@ -22,6 +27,28 @@ fn fixture() -> serde_json::Value {
         "/tests/fixtures/paths_reference.json"
     );
     serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+fn expected_path(path: &str) -> Cow<'_, str> {
+    let (suffix, relative_to_root) = if let Some(suffix) = path.strip_prefix("$HOME_FROM_ROOT") {
+        (suffix, true)
+    } else if let Some(suffix) = path.strip_prefix("$HOME") {
+        (suffix, false)
+    } else {
+        return Cow::Borrowed(path);
+    };
+    let home = dirs::home_dir().expect("home directory for tilde expansion");
+    let mut home = if relative_to_root {
+        home.strip_prefix("/")
+            .expect("absolute home directory")
+            .to_path_buf()
+    } else {
+        home
+    };
+    if let Some(relative) = suffix.strip_prefix('/') {
+        home.push(relative);
+    }
+    Cow::Owned(home.to_string_lossy().into_owned())
 }
 
 fn opts_from(value: &serde_json::Value) -> PathInputOptions {
@@ -57,6 +84,7 @@ fn normalize_matches_ts() {
         let actual = normalize_path(input, &options);
         match e.get("output").and_then(|v| v.as_str()) {
             Some(expected) => {
+                let expected = expected_path(expected);
                 if actual != expected {
                     bad.push(format!(
                         "normalize({input:?}, {:?}) => {actual:?} != {expected:?}",
@@ -97,6 +125,7 @@ fn resolve_relative_format_match_ts() {
         let actual = resolve_path(input, base, &PathInputOptions::default());
         match e.get("output").and_then(|v| v.as_str()) {
             Some(expected) => {
+                let expected = expected_path(expected);
                 if actual != expected {
                     bad.push(format!(
                         "resolve({input:?}, {base:?}) => {actual:?} != {expected:?}"
@@ -119,8 +148,8 @@ fn resolve_relative_format_match_ts() {
             continue; // TS 抛错（非法 file URL），Rust 原样返回：文档化偏差。
         }
         let actual = get_cwd_relative_path(file, cwd);
-        let expected = e.get("output").and_then(|v| v.as_str());
-        if actual.as_deref() != expected {
+        let expected = e.get("output").and_then(|v| v.as_str()).map(expected_path);
+        if actual.as_deref() != expected.as_deref() {
             bad.push(format!(
                 "relative({file:?}, {cwd:?}) => {actual:?} != {expected:?}"
             ));
@@ -133,7 +162,7 @@ fn resolve_relative_format_match_ts() {
             continue;
         }
         let actual = format_path_relative_to_cwd_or_absolute(file, cwd);
-        if let Some(expected) = e.get("output").and_then(|v| v.as_str())
+        if let Some(expected) = e.get("output").and_then(|v| v.as_str()).map(expected_path)
             && actual != expected
         {
             bad.push(format!(

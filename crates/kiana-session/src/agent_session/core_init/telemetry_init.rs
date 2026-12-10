@@ -62,7 +62,8 @@ pub(super) fn create(
             ),
         }
     };
-    let log_sink = (telemetry_enabled && telemetry_settings::log_bridge_enabled(settings))
-        .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
+    let log_sink = (telemetry_settings::log_bridge_enabled(settings)
+        && kiana_telemetry::otel::settings::recording_enabled(&otlp_settings, &lookup_env))
+    .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
     (telemetry, export_enabled, log_sink)
 }

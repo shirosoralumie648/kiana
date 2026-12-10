@@ -1,5 +1,10 @@
 * text=auto
+crates/**/tests/golden/** text=auto eol=lf
+crates/**/tests/fixtures/** text=auto eol=lf
+protocol/** text=auto eol=lf
+schemas/** text=auto eol=lf
 crates/kiana-ai/data/*.json text eol=lf
 crates/kiana-ai/data/.manifest.json text eol=lf
 *.sh text eol=lf
 *.snap text eol=lf
+*.ipynb text eol=lf

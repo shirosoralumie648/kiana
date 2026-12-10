@@ -111,10 +111,7 @@ fn leaves_dedicated_prompt_history_navigation_unbound_by_default() {
 #[test]
 fn binds_unmodified_terminal_viewport_shortcuts_to_alternate_screen_navigation() {
     let keybindings = KeybindingsManager::with_defaults();
-    assert_eq!(
-        keybindings.get_keys("tui.altScreen.pageUp"),
-        vec!["pageUp", "alt+u"]
-    );
+    assert_eq!(keybindings.get_keys("tui.altScreen.pageUp"), vec!["pageUp"]);
     assert_eq!(
         keybindings.get_keys("tui.altScreen.pageDown"),
         vec!["pageDown", "alt+i"]

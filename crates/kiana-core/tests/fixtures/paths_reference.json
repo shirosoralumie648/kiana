@@ -46,15 +46,15 @@
     },
     {
       "input": "~/x",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~user/x",
@@ -812,14 +812,14 @@
     {
       "input": "~/x",
       "opts": {},
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
       "opts": {
         "trim": true
       },
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
@@ -833,14 +833,14 @@
       "opts": {
         "stripAtPrefix": true
       },
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
       "opts": {
         "normalizeUnicodeSpaces": true
       },
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
@@ -849,7 +849,7 @@
         "stripAtPrefix": true,
         "normalizeUnicodeSpaces": true
       },
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
@@ -869,14 +869,14 @@
     {
       "input": "~",
       "opts": {},
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
       "opts": {
         "trim": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
@@ -890,14 +890,14 @@
       "opts": {
         "stripAtPrefix": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
       "opts": {
         "normalizeUnicodeSpaces": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
@@ -906,7 +906,7 @@
         "stripAtPrefix": true,
         "normalizeUnicodeSpaces": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
@@ -926,14 +926,14 @@
     {
       "input": "~/",
       "opts": {},
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "opts": {
         "trim": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
@@ -947,14 +947,14 @@
       "opts": {
         "stripAtPrefix": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "opts": {
         "normalizeUnicodeSpaces": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
@@ -963,7 +963,7 @@
         "stripAtPrefix": true,
         "normalizeUnicodeSpaces": true
       },
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
@@ -3027,77 +3027,77 @@
     {
       "input": "~/x",
       "base": "/tmp/base",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
       "base": "/tmp/base/sub",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
       "base": "/",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
       "base": "/tmp/base/../other",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~/x",
       "base": "relative/base",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "input": "~",
       "base": "/tmp/base",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
       "base": "/tmp/base/sub",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
       "base": "/",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
       "base": "/tmp/base/../other",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~",
       "base": "relative/base",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "base": "/tmp/base",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "base": "/tmp/base/sub",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "base": "/",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "base": "/tmp/base/../other",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~/",
       "base": "relative/base",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "input": "~user/x",
@@ -4049,7 +4049,7 @@
     {
       "filePath": "~/x",
       "cwd": "/",
-      "output": "home/ctyun/x"
+      "output": "$HOME_FROM_ROOT/x"
     },
     {
       "filePath": "~/x",
@@ -4064,7 +4064,7 @@
     {
       "filePath": "~",
       "cwd": "/",
-      "output": "home/ctyun"
+      "output": "$HOME_FROM_ROOT"
     },
     {
       "filePath": "~",
@@ -4079,7 +4079,7 @@
     {
       "filePath": "~/",
       "cwd": "/",
-      "output": "home/ctyun"
+      "output": "$HOME_FROM_ROOT"
     },
     {
       "filePath": "~/",
@@ -4721,47 +4721,47 @@
     {
       "filePath": "~/x",
       "cwd": "/tmp/base",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "filePath": "~/x",
       "cwd": "/",
-      "output": "home/ctyun/x"
+      "output": "$HOME_FROM_ROOT/x"
     },
     {
       "filePath": "~/x",
       "cwd": "/tmp/base/sub",
-      "output": "/home/ctyun/x"
+      "output": "$HOME/x"
     },
     {
       "filePath": "~",
       "cwd": "/tmp/base",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "filePath": "~",
       "cwd": "/",
-      "output": "home/ctyun"
+      "output": "$HOME_FROM_ROOT"
     },
     {
       "filePath": "~",
       "cwd": "/tmp/base/sub",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "filePath": "~/",
       "cwd": "/tmp/base",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "filePath": "~/",
       "cwd": "/",
-      "output": "home/ctyun"
+      "output": "$HOME_FROM_ROOT"
     },
     {
       "filePath": "~/",
       "cwd": "/tmp/base/sub",
-      "output": "/home/ctyun"
+      "output": "$HOME"
     },
     {
       "filePath": "~user/x",

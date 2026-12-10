@@ -116,7 +116,7 @@ fn tmpdir_follows_libuvs_environment_order() {
     };
     assert_eq!(
         resolve(&[("TMPDIR", "/a"), ("TMP", "/b"), ("TEMP", "/c")]),
-        "/a"
+        if cfg!(windows) { "/b" } else { "/a" }
     );
     assert_eq!(resolve(&[("TMP", "/b"), ("TEMP", "/c")]), "/b");
     assert_eq!(resolve(&[("TEMP", "/c")]), "/c");
@@ -141,7 +141,12 @@ fn tmpdir_follows_libuvs_environment_order() {
 /// Node 的 fs 错误消息：`<CODE>: <description>, <syscall> '<path>'`。
 #[test]
 fn formats_io_errors_like_node() {
+    #[cfg(unix)]
     let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
+    #[cfg(windows)]
+    let missing = std::io::Error::from_raw_os_error(
+        windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32,
+    );
     assert_eq!(
         node_io_message(&missing, "lstat", Some("/x"), None),
         "ENOENT: no such file or directory, lstat '/x'"
@@ -160,7 +165,11 @@ fn formats_io_errors_like_node() {
 /// 因此 code 是 `unknown`，消息是 Node 的文本（句柄上的 syscall 不带路径）。
 #[test]
 fn maps_a_flush_failure_like_node() {
+    #[cfg(unix)]
     let error = std::io::Error::from_raw_os_error(libc::EIO);
+    #[cfg(windows)]
+    let error =
+        std::io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_GEN_FAILURE as i32);
     let file_error = to_file_error_io_fd(&error, "fsync", Some("/tmp/file.txt"));
     assert_eq!(file_error.code, FileErrorCode::Unknown);
     assert_eq!(file_error.message, "EIO: i/o error, fsync");
@@ -171,6 +180,7 @@ fn maps_a_flush_failure_like_node() {
 /// <CODE>`）；其余错误（如 cwd 不是目录时的 ENOTDIR）同步抛出 `spawn <CODE>`。
 #[test]
 fn formats_spawn_errors_like_node() {
+    #[cfg(unix)]
     let async_codes = [
         libc::EACCES,
         libc::EAGAIN,
@@ -178,6 +188,17 @@ fn formats_spawn_errors_like_node() {
         libc::ENFILE,
         libc::ENOENT,
     ];
+    #[cfg(windows)]
+    let async_codes = {
+        use windows_sys::Win32::Foundation::*;
+        [
+            ERROR_ELEVATION_REQUIRED,
+            ERROR_NO_DATA,
+            ERROR_TOO_MANY_OPEN_FILES,
+            ERROR_PATH_NOT_FOUND,
+        ]
+        .map(|code| code as i32)
+    };
     for raw in async_codes {
         let error = std::io::Error::from_raw_os_error(raw);
         let (code, _) = node_errno(&error).expect("async code is a libuv code");
@@ -186,7 +207,10 @@ fn formats_spawn_errors_like_node() {
             format!("spawn /bin/bash {code}")
         );
     }
+    #[cfg(unix)]
     let sync_error = std::io::Error::from_raw_os_error(libc::ENOTDIR);
+    #[cfg(windows)]
+    let sync_error = std::io::Error::from(std::io::ErrorKind::NotADirectory);
     assert_eq!(
         spawn_error_message("/bin/bash", &sync_error),
         "spawn ENOTDIR"
@@ -198,17 +222,19 @@ fn formats_spawn_errors_like_node() {
 #[test]
 fn resolves_a_relative_cwd_against_the_process_cwd() {
     let process_cwd = std::env::current_dir().expect("process cwd");
-    let process_cwd = process_cwd.to_string_lossy().into_owned();
+    let path = std::path::PathBuf::from(resolve_path("relative/dir", "x.txt"));
+    assert_eq!(path, process_cwd.join("relative").join("dir").join("x.txt"));
+    let path = std::path::PathBuf::from(resolve_path(".", "x.txt"));
+    assert_eq!(path, process_cwd.join("x.txt"));
     assert_eq!(
-        resolve_path("relative/dir", "x.txt"),
-        format!("{process_cwd}/relative/dir/x.txt")
+        std::path::PathBuf::from(resolve_path(".", ".")),
+        process_cwd
     );
-    assert_eq!(resolve_path(".", "x.txt"), format!("{process_cwd}/x.txt"));
-    assert_eq!(resolve_path(".", "."), process_cwd);
 }
 
 /// TS 的 `fileURLToPath` 失败时 `catch` 保留原字符串，于是它作为**相对路径**解析：
 /// 编码的 `/`、非法百分号转义、非法 UTF-8 与非法宿主都必须保留原串。
+#[cfg(not(windows))]
 #[test]
 fn keeps_file_urls_that_node_rejects_as_relative_paths() {
     for (raw, expected) in [
@@ -233,6 +259,24 @@ fn keeps_file_urls_that_node_rejects_as_relative_paths() {
     assert_eq!(resolve_path("/base", "file://"), "/");
     assert_eq!(resolve_path("/base", "file:///"), "/");
     assert_eq!(resolve_path("/base", "file:////x"), "/x");
+}
+
+#[cfg(windows)]
+#[test]
+fn resolves_windows_file_urls_and_keeps_rejected_urls_as_relative_paths() {
+    let base = r"D:\base";
+    for (raw, expected) in [
+        ("file:///C:/tmp/a%20b", r"C:\tmp\a b"),
+        ("file://localhost/C:/tmp/%C3%A9", r"C:\tmp\é"),
+        ("file://server/share/a%20b", r"\\server\share\a b"),
+        ("file:///tmp/a%2Fb", r"D:\base\file:\tmp\a%2Fb"),
+        ("file:///tmp/a%5Cb", r"D:\base\file:\tmp\a%5Cb"),
+        ("file:///tmp/%FF", r"D:\base\file:\tmp\%FF"),
+        ("file:///tmp/%zz", r"D:\base\file:\tmp\%zz"),
+        ("file:///tmp/plain", r"D:\base\file:\tmp\plain"),
+    ] {
+        assert_eq!(resolve_path(base, raw), expected, "raw: {raw}");
+    }
 }
 
 /// Node 是 `mkdtemp(join(base, prefix))`：随机字符追加到 `join` 的结果上，而不是新路径段。
@@ -275,16 +319,17 @@ fn mkdtemp_appends_random_characters_to_the_joined_prefix() {
 /// 字面 `XXXXXX`），与 Node 一致。
 #[test]
 fn mkdtemp_errors_report_the_candidate_path() {
-    let missing = format!(
-        "/nonexistent-kiana-env-parent-{}-{}",
+    let missing = std::env::temp_dir().join(format!(
+        "nonexistent-kiana-env-parent-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
-    );
-    let error = create_temp_dir_in(&missing, "tmp-").expect_err("missing parent must fail");
-    let prefix = format!("{missing}/tmp-");
+    ));
+    let missing = missing.to_str().expect("UTF-8 fixture path");
+    let error = create_temp_dir_in(missing, "tmp-").expect_err("missing parent must fail");
+    let prefix = platform_join(&[missing, "tmp-"]);
     let path = error.path.expect("candidate path");
     assert_eq!(error.code, FileErrorCode::NotFound);
     assert_eq!(

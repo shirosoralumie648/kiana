@@ -31,7 +31,8 @@ use kiana_session_core::{
     work_protocol::{
         SCHEMA_VERSION, WireState,
         commands::{
-            AcceptanceKey, SessionCompact, SessionHandoff, SessionPrompt, WorkCommandRequest,
+            AcceptanceKey, SessionCompact, SessionHandoff, SessionHandoffResult, SessionPrompt,
+            WorkCommandRequest,
         },
         envelope::Request,
         errors::{ErrorCode, ProtocolError},
@@ -1339,7 +1340,7 @@ impl WorkCommandSink for LiveAdapter {
                         context.cancellation,
                     )
                     .await?;
-                Ok(Mutation::unchanged(json!({"handoff": handoff})))
+                Ok(Mutation::unchanged(json!(SessionHandoffResult { handoff })))
             }
             "shutdown" => {
                 self.stop_turns();

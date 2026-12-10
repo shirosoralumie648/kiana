@@ -3,7 +3,10 @@ use super::*;
 mod mutation;
 
 pub(super) use mutation::create_temp_dir_in;
-use mutation::{open_binary_file, remove_path, rename};
+use mutation::{
+    mkdir_recursive, node_canonical_path, node_open_options, open_binary_file, open_for_read,
+    open_for_write, read_directory, remove_path, rename,
+};
 
 #[async_trait]
 impl FileSystem for NodeExecutionEnv {
@@ -49,7 +52,7 @@ impl FileSystem for NodeExecutionEnv {
         // `readFile(path, {encoding, signal})`：打开失败带 `open '<path>'`，读取失败带
         // `read '<path>'`（Node 对目录的 EISDIR 就是后者）。
         let read = async {
-            let mut file = tokio::fs::File::open(&resolved)
+            let mut file = open_for_read(&resolved)
                 .await
                 .map_err(|error| to_file_error_io(&error, "open", Some(&resolved)))?;
             let mut bytes = Vec::new();
@@ -72,7 +75,7 @@ impl FileSystem for NodeExecutionEnv {
         if let Some(result) = abort_result::<Arc<dyn TextLineReader>>(&signal, Some(&resolved)) {
             return result;
         }
-        match tokio::fs::File::open(&resolved).await {
+        match open_for_read(&resolved).await {
             Ok(file) => {
                 // 打开期间被取消：先显式释放句柄，再返回 aborted，不能把已打开的文件
                 // 交给调用方。
@@ -132,7 +135,7 @@ impl FileSystem for NodeExecutionEnv {
             return result;
         }
         let read = async {
-            let mut file = tokio::fs::File::open(&resolved)
+            let mut file = open_for_read(&resolved)
                 .await
                 .map_err(|error| to_file_error_io(&error, "open", Some(&resolved)))?;
             let mut bytes = Vec::new();
@@ -202,7 +205,7 @@ impl FileSystem for NodeExecutionEnv {
         }
         // 与 TS 一样，写入前递归补建父目录。
         let parent = platform_dirname(&resolved);
-        if let Err(error) = tokio::fs::create_dir_all(&parent).await {
+        if let Err(error) = mkdir_recursive(&parent).await {
             return Err(to_file_error_io(&error, "mkdir", Some(&parent)));
         }
         if let Some(result) = abort_result::<()>(&signal, Some(&resolved)) {
@@ -214,11 +217,7 @@ impl FileSystem for NodeExecutionEnv {
         };
         // `writeFile` 完成时数据已可见。flush 等待同一句柄上尚未完成的 Tokio 写入。
         let write = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&resolved)
+            let mut file = open_for_write(&resolved)
                 .await
                 .map_err(|error| to_file_error_io(&error, "open", Some(&resolved)))?;
             file.write_all(&bytes)
@@ -243,7 +242,7 @@ impl FileSystem for NodeExecutionEnv {
             return result;
         }
         let parent = platform_dirname(&resolved);
-        if let Err(error) = tokio::fs::create_dir_all(&parent).await {
+        if let Err(error) = mkdir_recursive(&parent).await {
             return Err(to_file_error_io(&error, "mkdir", Some(&parent)));
         }
         if let Some(result) = abort_result::<()>(&signal, Some(&resolved)) {
@@ -253,7 +252,7 @@ impl FileSystem for NodeExecutionEnv {
             FileContent::Text(text) => text.into_bytes(),
             FileContent::Bytes(bytes) => bytes,
         };
-        let opened = tokio::fs::OpenOptions::new()
+        let opened = node_open_options()
             .append(true)
             .create(true)
             .open(&resolved)
@@ -296,7 +295,7 @@ impl FileSystem for NodeExecutionEnv {
             )
             .with_path(&resolved));
         }
-        let file = tokio::fs::OpenOptions::new()
+        let file = node_open_options()
             .read(true)
             .write(true)
             .open(&resolved)
@@ -323,7 +322,7 @@ impl FileSystem for NodeExecutionEnv {
         if let Some(result) = abort_result::<()>(&signal, Some(&resolved)) {
             return result;
         }
-        let file = tokio::fs::OpenOptions::new()
+        let file = node_open_options()
             .read(true)
             .write(true)
             .open(&resolved)
@@ -398,7 +397,7 @@ impl FileSystem for NodeExecutionEnv {
         }
         // 与 `NodeDirReader::next` 的差异：这里任何一条 `lstat` 失败（包括枚举与
         // lstat 之间被删的 ENOENT）都会让整个列表失败；不支持的条目类型仍被跳过。
-        let mut directory = match tokio::fs::read_dir(&resolved).await {
+        let mut directory = match read_directory(&resolved).await {
             Ok(directory) => directory,
             Err(error) => return Err(to_file_error_io(&error, "scandir", Some(&resolved))),
         };
@@ -439,7 +438,7 @@ impl FileSystem for NodeExecutionEnv {
         if let Some(result) = abort_result::<Arc<dyn DirReader>>(&signal, Some(&resolved)) {
             return result;
         }
-        match tokio::fs::read_dir(&resolved).await {
+        match read_directory(&resolved).await {
             Ok(directory) => {
                 if let Some(result) = abort_result::<Arc<dyn DirReader>>(&signal, Some(&resolved)) {
                     drop(directory);
@@ -483,10 +482,9 @@ impl FileSystem for NodeExecutionEnv {
         if let Some(result) = abort_result::<String>(&signal, Some(&resolved)) {
             return result;
         }
-        match tokio::fs::canonicalize(&resolved).await {
-            Ok(path) => Ok(path.to_string_lossy().into_owned()),
-            Err(error) => Err(to_file_error_io(&error, "realpath", Some(&resolved))),
-        }
+        node_canonical_path(&resolved)
+            .await
+            .map_err(|error| to_file_error_io(&error, "realpath", Some(&resolved)))
     }
 
     async fn exists(&self, path: &str, context: &dyn Context) -> Result<bool, FileError> {
@@ -516,7 +514,7 @@ impl FileSystem for NodeExecutionEnv {
             .and_then(|options| options.recursive)
             .unwrap_or(true);
         let outcome = if recursive {
-            tokio::fs::create_dir_all(&resolved).await
+            mkdir_recursive(&resolved).await
         } else {
             tokio::fs::create_dir(&resolved).await
         };

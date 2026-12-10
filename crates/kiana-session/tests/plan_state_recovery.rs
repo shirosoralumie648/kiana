@@ -299,6 +299,7 @@ async fn plan_state_crash_recovery_and_forward_compat() {
     use kiana_ext_api::ui::PlanApprovalChoice;
     use kiana_session::approval_broker::args_digest;
     use kiana_session_core::session_manager::diagnose_session_file;
+    use tokio_util::sync::CancellationToken;
 
     const REQUESTED: &str = "kiana.plan.approval.requested";
     const RESOLVED: &str = "kiana.plan.approval.resolved";
@@ -405,7 +406,10 @@ async fn plan_state_crash_recovery_and_forward_compat() {
                 }
                 let approvals = session.plan_approvals();
                 assert!(approvals.warnings.is_empty(), "{:?}", approvals.warnings);
-                assert_eq!(approvals.approvals.len(), 1);
+                assert_eq!(
+                    approvals.approvals.len(),
+                    1 + usize::from(expired && attempt == 1)
+                );
                 let approval = &approvals.approvals["crash-pending"];
                 assert_eq!(approval.resolution.is_some(), already_approved);
                 if !already_approved {
@@ -415,8 +419,20 @@ async fn plan_state_crash_recovery_and_forward_compat() {
                         Some(PlanApprovalChoice::KeepPlanning),
                     );
                 }
-                let result = session.exit_plan_mode(None).await;
-                if expired {
+                if expired && attempt == 1 {
+                    let (rejected_id, rejected) = approvals.approvals.last().unwrap();
+                    assert_ne!(rejected_id, "crash-pending");
+                    assert_eq!(rejected.status_at(now + TTL_MS).as_str(), "rejected");
+                }
+                // A fresh request after expiry can be rejected without changing the recovered plan.
+                let cancel_retry = expired && attempt == 0;
+                let signal = cancel_retry.then(|| {
+                    let signal = CancellationToken::new();
+                    signal.cancel();
+                    signal
+                });
+                let result = session.exit_plan_mode(signal).await;
+                if cancel_retry {
                     assert_eq!(result.unwrap(), "Plan rejected; still in plan mode");
                     assert_eq!(session.plan_state(), plan);
                 } else if already_approved {
@@ -424,7 +440,9 @@ async fn plan_state_crash_recovery_and_forward_compat() {
                 } else {
                     assert_eq!(result.unwrap(), "Exited plan mode");
                 }
-                for (kind, count) in [(REQUESTED, 1), (RESOLVED, usize::from(!expired))] {
+                let resolutions = if expired { attempt + 1 } else { 1 };
+                let requests = resolutions + usize::from(expired);
+                for (kind, count) in [(REQUESTED, requests), (RESOLVED, resolutions)] {
                     assert_eq!(
                         harness
                             .session_entries()

@@ -282,8 +282,9 @@ impl ApplyPatchOperations for FailingOperations {
 #[tokio::test]
 async fn failed_write_rolls_back_earlier_files() {
     let temp = TempDir::new().expect("temp");
-    let a = temp.path().join("a.txt");
-    let b = temp.path().join("b.txt");
+    let root = temp.path().canonicalize().expect("canonical temp");
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
     let mut files = BTreeMap::new();
     files.insert(a.clone(), "a\n".to_string());
     files.insert(b.clone(), "b\n".to_string());
@@ -324,8 +325,9 @@ async fn failed_write_rolls_back_earlier_files() {
 #[tokio::test]
 async fn rollback_failures_are_reported_instead_of_claiming_atomicity() {
     let temp = TempDir::new().expect("temp");
-    let a = temp.path().join("a.txt");
-    let b = temp.path().join("b.txt");
+    let root = temp.path().canonicalize().expect("canonical temp");
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
     let mut files = BTreeMap::new();
     files.insert(a.clone(), "a\n".to_string());
     files.insert(b, "b\n".to_string());
@@ -368,8 +370,9 @@ async fn rollback_failures_are_reported_instead_of_claiming_atomicity() {
 #[tokio::test]
 async fn failed_directory_creation_rolls_back_earlier_files() {
     let temp = TempDir::new().expect("temp");
-    let a = temp.path().join("a.txt");
-    let nested = temp.path().join("new-dir");
+    let root = temp.path().canonicalize().expect("canonical temp");
+    let a = root.join("a.txt");
+    let nested = root.join("new-dir");
     let b = nested.join("b.txt");
     let mut files = BTreeMap::new();
     files.insert(a.clone(), "a\n".to_string());

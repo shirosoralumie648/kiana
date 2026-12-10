@@ -107,6 +107,7 @@ async fn uses_the_same_queue_for_symlink_aliases() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn file_urls_are_resolved_literally_like_node_path_resolve() {
     // 回归（TS `getMutationQueueKey` 的 `path.resolve`）：`file:///…` 是普通相对路径，
@@ -136,7 +137,9 @@ async fn file_urls_are_resolved_literally_like_node_path_resolve() {
                 .expect("first operation");
         })
     };
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first operation must enter the queue");
 
     let second = {
         let queue = Arc::clone(&queue);
@@ -169,6 +172,7 @@ async fn file_urls_are_resolved_literally_like_node_path_resolve() {
     second.await.expect("second operation");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn file_url_spellings_normalize_to_the_same_key() {
     // `path.resolve(cwd, "file:///x")` 与 `path.resolve(cwd, "./file:///x")` 在 Node 里
@@ -198,7 +202,9 @@ async fn file_url_spellings_normalize_to_the_same_key() {
                 .expect("first operation");
         })
     };
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first operation must enter the queue");
 
     let second = {
         let queue = Arc::clone(&queue);

@@ -194,7 +194,8 @@ async fn all_operations_use_the_expected_lsp_requests() {
         assert_eq!(result.details["operation"], params["operation"]);
         assert_eq!(result.details["resultCount"], 1);
         assert_eq!(result.details["result"]["kind"], kind);
-        assert!(text(&result).contains(expected), "{}", text(&result));
+        let expected = expected.replace('/', std::path::MAIN_SEPARATOR_STR);
+        assert!(text(&result).contains(&expected), "{}", text(&result));
     }
     assert_eq!(
         fixture.methods(),
@@ -269,8 +270,9 @@ async fn gitignored_locations_are_removed_from_text_and_details() {
     ] {
         let result = execute(&tool, params, None).await.unwrap();
         assert_eq!(result.details["resultCount"], 2);
+        let display_text = text(&result).replace(std::path::MAIN_SEPARATOR, "/");
         let details = kiana_json::stringify(&result.details);
-        for output in [text(&result), &details] {
+        for output in [&display_text, &details] {
             assert!(output.contains("src/main.rs"), "{output}");
             assert!(output.contains("src/keep.rs"), "{output}");
             assert!(!output.contains("generated"), "{output}");

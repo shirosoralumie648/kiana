@@ -71,11 +71,10 @@ fn uses_process_local_execution_policy_bypass() {
 
 #[tokio::test]
 async fn local_operations_parse_to_the_execution_policy_args() {
-    // TS 的 `getPowerShellConfig()`（Windows 分支）args 等于 POWERSHELL_ARGS；
-    // 这里验证本地操作在非 Windows 上以配置错误失败，并且不会先做别的事。
     let operations = create_local_power_shell_operations();
-    let on_data = |_: &[u8]| {};
-    let error = operations
+    let output = Mutex::new(Vec::new());
+    let on_data = |data: &[u8]| output.lock().unwrap().extend_from_slice(data);
+    let result = operations
         .exec(
             "Write-Output hi",
             ".",
@@ -87,15 +86,24 @@ async fn local_operations_parse_to_the_execution_policy_args() {
                 login: false,
             },
         )
-        .await
-        .expect_err("non-Windows must fail");
+        .await;
     if cfg!(windows) {
-        panic!("unexpected error on Windows: {error}");
+        assert_eq!(
+            result.expect("PowerShell runs on Windows").exit_code,
+            Some(0)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.lock().unwrap()).trim(),
+            "hi"
+        );
+    } else {
+        assert_eq!(
+            result
+                .expect_err("non-Windows must report an error")
+                .to_string(),
+            "The powershell tool is only available on Windows."
+        );
     }
-    assert_eq!(
-        error.to_string(),
-        "The powershell tool is only available on Windows."
-    );
 }
 
 #[tokio::test]

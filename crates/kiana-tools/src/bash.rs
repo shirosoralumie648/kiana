@@ -1519,9 +1519,16 @@ static CWD_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// 保存用户命令的退出码，再用 `pwd -P` 写文件。显式 `exit` 会跳过收尾。
 fn append_cwd_capture(command: &str, path: &Path) -> String {
     let quoted = shell_quote(&path.to_string_lossy());
-    format!(
-        "{command}\nkiana_shell_exit=$?\ncommand pwd -P 2>/dev/null > {quoted} || true\nexit $kiana_shell_exit\n"
-    )
+    // Git Bash can print a Win32 path directly. Cygwin can convert its physical cwd with cygpath.
+    #[cfg(windows)]
+    let capture = format!(
+        "if ! command pwd -P -W 2>/dev/null > {quoted}; then\n\
+         kiana_shell_cwd=$(command pwd -P) && command cygpath -aw -- \"$kiana_shell_cwd\" 2>/dev/null > {quoted} || true\n\
+         fi"
+    );
+    #[cfg(not(windows))]
+    let capture = format!("command pwd -P 2>/dev/null > {quoted} || true");
+    format!("{command}\nkiana_shell_exit=$?\n{capture}\nexit $kiana_shell_exit\n")
 }
 
 /// 保存 cwd 采集文件的路径，覆盖正常返回和错误中的清理。
@@ -1592,6 +1599,8 @@ impl CwdCapture {
     fn read(&self) -> Option<PathBuf> {
         let output = std::fs::read_to_string(&self.path).ok()?;
         let cwd = output.strip_suffix('\n')?;
+        #[cfg(windows)]
+        let cwd = cwd.strip_suffix('\r').unwrap_or(cwd);
         (!cwd.is_empty()).then(|| PathBuf::from(cwd))
     }
 }

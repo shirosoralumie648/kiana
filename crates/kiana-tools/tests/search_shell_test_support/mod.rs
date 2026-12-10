@@ -5,7 +5,7 @@
 //! [`ToolDefinition`] 的便捷函数，以及把假的 `rg`/`fd` 放进 `KIANA_CODING_AGENT_DIR/bin`
 //! 的环境守卫（`ensure_tool` 优先读取该目录）。
 //!
-//! 环境变量是进程级的：所有会改 env 的测试必须通过 [`with_fake_tool`] 串行化。
+//! Unix 假工具测试通过 `with_fake_tool` 串行化进程级环境变量的修改。
 
 #![allow(dead_code)]
 
@@ -261,10 +261,12 @@ pub fn golden() -> JsonValue {
 }
 
 /// 环境变量守卫（进程级；调用方必须持有 [`ENV_LOCK`]）。
+#[cfg(unix)]
 struct EnvGuard {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
+#[cfg(unix)]
 impl EnvGuard {
     fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
         let previous = std::env::var_os(key);
@@ -295,7 +297,7 @@ impl EnvGuard {
     fn prepend_path(&mut self, dir: &Path) {
         let previous = std::env::var_os("PATH");
         let mut value = dir.as_os_str().to_os_string();
-        value.push(if cfg!(windows) { ";" } else { ":" });
+        value.push(":");
         if let Some(previous) = &previous {
             value.push(previous);
         }
@@ -305,6 +307,7 @@ impl EnvGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (key, previous) in self.saved.drain(..) {
@@ -320,10 +323,12 @@ impl Drop for EnvGuard {
 }
 
 /// 环境变量互斥量：所有伪造 `rg`/`fd` 的测试都通过 [`with_fake_tool`] 串行执行。
+#[cfg(unix)]
 pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 把名为 `tool` 的假可执行脚本放进新的 `KIANA_CODING_AGENT_DIR/bin`，设置 `KIANA_OFFLINE=1`
 /// 与额外环境变量后运行 `run`，结束后恢复原环境。
+#[cfg(unix)]
 pub async fn with_fake_tool<F, Fut, T>(
     tool: &str,
     script: &str,
@@ -351,17 +356,11 @@ where
     run().await
 }
 
-/// 给脚本加可执行位（Unix；其它平台依赖扩展名解析）。
+/// 给脚本加可执行位。
+#[cfg(unix)]
 fn set_executable(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod");
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).expect("chmod");
 }

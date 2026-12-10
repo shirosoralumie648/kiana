@@ -14,8 +14,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::ToolDefinition;
+#[cfg(unix)]
+use kiana_tools::find::FindSortOrder;
 use kiana_tools::find::{
-    FindGlobOptions, FindOperations, FindSortOrder, FindToolOptions, POSIX_PATH, WINDOWS_PATH,
+    FindGlobOptions, FindOperations, FindToolOptions, POSIX_PATH, WINDOWS_PATH,
     create_find_tool_definition, find_tool_system_prompt_contribution, relativize_find_result_path,
 };
 use kiana_tools::read::ToolOperationError;
@@ -23,11 +25,12 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use search_shell_test_support::{
-    TestContext, execute, execute_with_signal, golden, text_output, with_fake_tool,
-};
+#[cfg(unix)]
+use search_shell_test_support::with_fake_tool;
+use search_shell_test_support::{TestContext, execute, execute_with_signal, golden, text_output};
 
 /// 假的 `fd`：`$last` 是工具传入的搜索目录。
+#[cfg(unix)]
 const FAKE_FD: &str = r#"#!/bin/sh
 for last; do :; done
 if [ -n "$FAKE_FD_ARGV_FILE" ]; then
@@ -83,6 +86,7 @@ fn details(result: &kiana_agent_core::AgentToolResult<JsonValue>) -> JsonValue {
     result.details.clone()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn find_path_filter_hides_denied_paths_before_the_result_limit() {
     let temp = TempDir::new().unwrap();
@@ -125,6 +129,7 @@ async fn find_path_filter_hides_denied_paths_before_the_result_limit() {
     .await;
 }
 
+#[cfg(unix)]
 fn argv(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .expect("argv file")
@@ -349,6 +354,7 @@ async fn custom_operations_reject_abort_at_each_checkpoint() {
     assert_eq!(error.message, "Operation aborted");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_branch_relativizes_absolute_output() {
     let temp = TempDir::new().expect("temp");
@@ -381,6 +387,7 @@ async fn fd_branch_relativizes_absolute_output() {
     assert_eq!(details(&result), expected["details"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_branch_reports_the_limit_with_a_hint() {
     let temp = TempDir::new().expect("temp");
@@ -414,6 +421,7 @@ async fn fd_branch_reports_the_limit_with_a_hint() {
     assert_eq!(details(&result), json!({ "resultLimitReached": 2 }));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_argv_uses_full_path_and_double_star_for_slash_patterns() {
     let temp = TempDir::new().expect("temp");
@@ -455,6 +463,7 @@ async fn fd_argv_uses_full_path_and_double_star_for_slash_patterns() {
     assert_eq!(argv(&argv_file), expected);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_argv_skips_full_path_for_basename_patterns() {
     let temp = TempDir::new().expect("temp");
@@ -501,6 +510,7 @@ async fn fd_argv_skips_full_path_for_basename_patterns() {
     assert_eq!(argv(&argv_file), expected);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_argv_drops_no_require_git_inside_a_git_repository() {
     let temp = TempDir::new().expect("temp");
@@ -531,6 +541,7 @@ async fn fd_argv_drops_no_require_git_inside_a_git_repository() {
     assert_eq!(&argv[..3], ["--glob", "--color=never", "--hidden"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_error_without_output_is_an_error() {
     let temp = TempDir::new().expect("temp");
@@ -553,6 +564,7 @@ async fn fd_error_without_output_is_an_error() {
     assert_eq!(error.message, "fake fd failure");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_error_with_output_keeps_the_results() {
     let temp = TempDir::new().expect("temp");
@@ -578,6 +590,7 @@ async fn fd_error_with_output_keeps_the_results() {
 /// 回归：`fd` 会原样打印非 UTF-8 文件名（Linux 上合法）。TS 的 readline 用 `StringDecoder`
 /// 把非法字节替换为 U+FFFD 后继续；`BufReader::lines()` 会在第一行直接报错，若据此停止读取，
 /// 后续结果丢失，且 `fd` 写满管道后 `child.wait()` 永久阻塞。
+#[cfg(unix)]
 #[tokio::test]
 async fn fd_output_with_invalid_utf8_is_decoded_lossily_and_fully_read() {
     let temp = TempDir::new().expect("temp");
@@ -619,6 +632,7 @@ async fn fd_output_with_invalid_utf8_is_decoded_lossily_and_fully_read() {
 
 /// 回归：details 的键序须与 TS 的赋值顺序一致（`resultLimitReached` → `truncation`），
 /// 而不是 `FindToolDetails` 的结构体字段序。
+#[cfg(unix)]
 #[tokio::test]
 async fn details_key_order_matches_ts_when_limit_and_truncation_both_hit() {
     let temp = TempDir::new().expect("temp");
@@ -694,6 +708,7 @@ async fn abort_interrupts_pending_custom_operations() {
     assert_eq!(error.message, "Operation aborted");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn uses_ctx_cwd_when_provided() {
     let temp = TempDir::new().expect("temp");

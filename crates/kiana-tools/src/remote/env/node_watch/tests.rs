@@ -194,8 +194,12 @@ fn scan_errors_keep_the_failing_target_path() {
 
 #[test]
 fn flush_errors_use_node_messages_without_a_path_field() {
+    #[cfg(unix)]
+    let raw = libc::EACCES;
+    #[cfg(windows)]
+    let raw = windows_sys::Win32::Foundation::ERROR_ELEVATION_REQUIRED as i32;
     let error = ScanError::io(
-        std::io::Error::from_raw_os_error(libc::EACCES),
+        std::io::Error::from_raw_os_error(raw),
         "scandir",
         "/watched",
     );

@@ -20,6 +20,7 @@ use kiana_core::shell::{CommandTransport, ShellConfig};
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations};
 use kiana_ext_api::tool_types::ToolDefinition;
+use kiana_sandbox::{SandboxManager, SandboxPolicy};
 use kiana_session_core::session_manager::SessionManager;
 use kiana_tools::bash::{
     BashSpawnContext, BashToolOptions, ShellToolConfig, create_bash_tool_definition,
@@ -100,40 +101,39 @@ fn bash_definition(cwd: &std::path::Path, operations: Arc<dyn BashOperations>) -
     )
 }
 
-fn real_bash_definition(cwd: &std::path::Path) -> ToolDefinition {
-    create_bash_tool_definition(
-        cwd.to_string_lossy().into_owned(),
-        Some(BashToolOptions {
-            expose_session_environment: false,
-            ..BashToolOptions::default()
-        }),
-    )
+fn real_bash_options(cwd: &std::path::Path) -> BashToolOptions {
+    BashToolOptions {
+        sandbox: Some(Arc::new(SandboxManager::new(
+            SandboxPolicy::danger_full_access(),
+            cwd,
+        ))),
+        expose_session_environment: false,
+        ..BashToolOptions::default()
+    }
 }
 
-/// 把临时文件名归一为 `kiana-bash-<hex>.log`（黄金文件里的占位符）。
+fn real_bash_definition(cwd: &std::path::Path) -> ToolDefinition {
+    create_bash_tool_definition(cwd.to_string_lossy(), Some(real_bash_options(cwd)))
+}
+
 fn normalize_temp_paths(text: &str) -> String {
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some(position) = rest.find("kiana-bash-") {
-        output.push_str(&rest[..position]);
-        let after = &rest[position + "kiana-bash-".len()..];
-        if let Some(dot) = after.find(".log") {
-            let candidate = &after[..dot];
-            if candidate.len() == 16
-                && candidate
-                    .chars()
-                    .all(|character| character.is_ascii_hexdigit())
-            {
-                output.push_str("kiana-bash-<hex>.log");
-                rest = &after[dot + ".log".len()..];
-                continue;
-            }
-        }
-        output.push_str("kiana-bash-");
-        rest = after;
+    let Some((before, rest)) = text.rsplit_once("Full output: ") else {
+        return text.to_owned();
+    };
+    let Some((path, after)) = rest.rsplit_once(']') else {
+        return text.to_owned();
+    };
+    let valid_name = std::path::Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|name| name.strip_prefix("kiana-bash-"))
+        .and_then(|name| name.strip_suffix(".log"))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if valid_name {
+        format!("{before}Full output: /tmp/kiana-bash-<hex>.log]{after}")
+    } else {
+        text.to_owned()
     }
-    output.push_str(rest);
-    output
 }
 
 /// 把黄金文件里被裁剪过的 details 还原成可比形状（内容/路径换成占位符）。
@@ -557,8 +557,7 @@ async fn should_prepend_command_prefix_when_configured() {
         temp.path().to_string_lossy().into_owned(),
         Some(BashToolOptions {
             command_prefix: Some("export TEST_VAR=hello".to_string()),
-            expose_session_environment: false,
-            ..BashToolOptions::default()
+            ..real_bash_options(temp.path())
         }),
     );
     let result = execute(&definition, json!({ "command": "echo $TEST_VAR" }), &ctx)
@@ -570,8 +569,7 @@ async fn should_prepend_command_prefix_when_configured() {
         temp.path().to_string_lossy().into_owned(),
         Some(BashToolOptions {
             command_prefix: Some("echo prefix-output".to_string()),
-            expose_session_environment: false,
-            ..BashToolOptions::default()
+            ..real_bash_options(temp.path())
         }),
     );
     let result = execute(
@@ -586,8 +584,7 @@ async fn should_prepend_command_prefix_when_configured() {
     let definition = create_bash_tool_definition(
         temp.path().to_string_lossy().into_owned(),
         Some(BashToolOptions {
-            expose_session_environment: false,
-            ..BashToolOptions::default()
+            ..real_bash_options(temp.path())
         }),
     );
     let result = execute(&definition, json!({ "command": "echo no-prefix" }), &ctx)
@@ -1073,15 +1070,18 @@ async fn bash_uses_ctx_cwd_when_provided() {
     let override_cwd = temp.path().join("context");
     std::fs::create_dir(&override_cwd).expect("context directory");
     let definition = real_bash_definition(temp.path());
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd -P" };
     let result = execute(
         &definition,
-        json!({ "command": "pwd" }),
+        json!({ "command": pwd }),
         &TestContext::new(&override_cwd),
     )
     .await
     .expect("execute");
-    let canonical = override_cwd.canonicalize().expect("canonical");
-    assert_eq!(text_output(&result).trim(), canonical.to_string_lossy());
+    let actual = std::path::Path::new(text_output(&result).trim())
+        .canonicalize()
+        .expect("reported working directory");
+    assert_eq!(actual, override_cwd.canonicalize().expect("canonical"));
 }
 
 #[tokio::test]
@@ -1361,7 +1361,7 @@ async fn bash_tool_resolves_after_the_shell_exits_even_if_inherited_stdio_handle
         std::time::Duration::from_secs(3),
         execute(
             &definition,
-            json!({ "command": "echo child-exiting" }),
+            json!({ "command": "sleep 5 & echo child-exiting" }),
             &TestContext::new(temp.path()),
         ),
     )

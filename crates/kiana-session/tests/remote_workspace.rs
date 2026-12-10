@@ -57,7 +57,11 @@ async fn session_workspace_tools_use_real_daemon_over_stdio() {
         let fixture = session_support::sdk_fixture(None).await;
         let workspace = tempfile::tempdir().expect("remote workspace");
         let workspace_path = workspace.path().to_str().unwrap();
-        let connection = Arc::new(Connection::new(vec![daemon.to_string_lossy().into_owned()]));
+        let connection = Arc::new(Connection::new(vec![
+            "env".to_owned(),
+            "KIANA_REMOTE_TEST_WORKSPACE=daemon".to_owned(),
+            daemon.to_string_lossy().into_owned(),
+        ]));
         let remote = Arc::new(
             RemoteToolOperations::connect(connection.clone(), Some(workspace_path))
                 .await
@@ -114,9 +118,15 @@ async fn session_workspace_tools_use_real_daemon_over_stdio() {
             .await
             .contains("Successfully")
         );
-        let output = call(&session, "bash", json!({"command":"pwd; cat notes.txt"})).await;
+        let output = call(
+            &session,
+            "bash",
+            json!({"command":r#"pwd; cat notes.txt; printf 'workspace=%s\n' "$KIANA_REMOTE_TEST_WORKSPACE""#}),
+        )
+        .await;
         assert!(output.contains(remote.cwd()), "{output}");
         assert!(output.contains("beta"), "{output}");
+        assert!(output.contains("workspace=daemon"), "{output}");
         assert!(call(&session, "ls", json!({})).await.contains("notes.txt"));
         assert!(
             call(&session, "find", json!({"pattern":"*.txt"}))

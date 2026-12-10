@@ -238,6 +238,9 @@ pub fn raw_name(_name: &OsStr) -> Option<Vec<u8>> {
 /// 是文件”应按 libuv 的 `scandir`/`opendir` 报 `ENOTDIR`；所以这里只在这一个调用点改写，
 /// 其他错误原样交给 `main.rs` 包装。
 pub fn read_dir(path: &str) -> io::Result<std::fs::ReadDir> {
+    if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
+        return Err(synthetic("ENOTDIR"));
+    }
     std::fs::read_dir(path).map_err(|error| {
         if error.raw_os_error() == Some(267) {
             synthetic("ENOTDIR")

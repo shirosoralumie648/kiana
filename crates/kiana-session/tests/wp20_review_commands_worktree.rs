@@ -766,6 +766,9 @@ async fn worktree_create_list_remove_and_ownership_bytes() {
         let bytes = fs::read_to_string(&filename).unwrap();
         let value: Value = serde_json::from_str(&bytes).unwrap();
         assert!(value.get("version").is_none());
+        let pid = std::process::id();
+        let process_start_token = kiana_core::process::process_start_time(pid)
+            .map(|time| time.to_string());
         assert_eq!(
             bytes,
             format!(
@@ -773,14 +776,15 @@ async fn worktree_create_list_remove_and_ownership_bytes() {
                     "{{\"id\":\"feature-x\",\"mode\":\"worktree\",\"backend\":\"git-worktree\",",
                     "\"originalRoot\":{root},\"workspaceRoot\":{path},\"worktreePath\":{path},",
                     "\"stateDir\":{state},\"gitRoot\":{root},\"branch\":\"kiana/feature-x\",",
-                    "\"head\":\"{head}\",\"nestedRepos\":[],\"createdAtMs\":{clock},\"pid\":{pid},\"retained\":true}}"
+                    "\"head\":\"{head}\",\"nestedRepos\":[],\"createdAtMs\":{clock},\"pid\":{pid},\"processStartToken\":{token},\"retained\":true}}"
                 ),
                 root = kiana_json::js_quote(cwd.to_str().unwrap()),
                 path = kiana_json::js_quote(path.to_str().unwrap()),
                 state = kiana_json::js_quote(directory.to_str().unwrap()),
                 head = HEAD,
                 clock = CLOCK,
-                pid = std::process::id()
+                pid = pid,
+                token = kiana_json::stringify(&json!(process_start_token))
             )
         );
         assert_eq!(text(command("/worktree create feature-x").await, 1), "worktree already exists: feature-x");

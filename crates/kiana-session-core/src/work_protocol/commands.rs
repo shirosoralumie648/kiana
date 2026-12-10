@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::errors::{ErrorCode, ProtocolError};
 use super::foreground::FocusSlot;
+use super::partitions::HandoffPacket;
 
 mod approval;
 
@@ -218,9 +219,11 @@ pub struct PromptAccepted {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCompact {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub expected_focus_epoch: u64,
     pub idempotency_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
 }
 
@@ -229,6 +232,7 @@ pub struct SessionCompact {
 pub struct SessionCompacted {
     pub summary: String,
     pub tokens_before: u64,
+    #[serde(deserialize_with = "super::required_option")]
     pub estimated_tokens_after: Option<u64>,
 }
 
@@ -236,10 +240,18 @@ pub struct SessionCompacted {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionHandoff {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub expected_focus_epoch: u64,
     pub idempotency_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub work_uid: Option<String>,
+}
+
+/// Result of preparing a session handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHandoffResult {
+    pub handoff: HandoffPacket,
 }
 
 /// Request to interrupt the specified active session turn.

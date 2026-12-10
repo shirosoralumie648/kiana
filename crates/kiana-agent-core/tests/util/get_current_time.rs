@@ -138,7 +138,20 @@ fn format_local_time_at_with(utc_millis: i64, tz: Option<&str>) -> String {
     match resolve_local_zone(tz) {
         LocalZone::Iana(name) => {
             let parsed = zone_parser().parse(&name);
-            let Some(zone) = load_zone(parsed.canonical) else {
+            let Some(zone) = load_zone(parsed.canonical)
+                .or_else(|| load_zone(&name))
+                .or_else(|| {
+                    // Some distributions split the old US zone names into a legacy package.
+                    // Use the equivalent offset rules while keeping the original ICU display ID.
+                    load_zone(match parsed.canonical {
+                        "EST5EDT" => "America/New_York",
+                        "CST6CDT" => "America/Chicago",
+                        "MST7MDT" => "America/Denver",
+                        "PST8PDT" => "America/Los_Angeles",
+                        _ => return None,
+                    })
+                })
+            else {
                 return format_with_zone(utc_millis, 0, parsed.time_zone, parsed.canonical);
             };
             let offset = local_offset(&zone, utc_millis.div_euclid(1000));
@@ -213,17 +226,19 @@ fn resolve_local_zone(tz: Option<&str>) -> LocalZone {
         // 不跟随 America/New_York 的 DST。
         return LocalZone::Fixed(-5 * 3600);
     }
+    // ICU identifies aliases even when the OS installs only the canonical TZif file.
+    // Its parser is case-insensitive, but Node's TZ lookup requires the exact spelling.
+    let parsed = zone_parser().parse(tz);
+    if parsed.time_zone != TimeZone::UNKNOWN {
+        return if parsed.normalized == tz {
+            LocalZone::Iana(tz.to_string())
+        } else {
+            LocalZone::Unknown
+        };
+    }
     if let Some(path) = zone_path(tz)
         && path.is_file()
     {
-        // 文件查找是大小写敏感的（Node：TZ=utc / TZ=asia/shanghai → Etc/Unknown），
-        // 而 ICU4X 的解析器大小写不敏感，因此要求拼写与归一化结果严格相等。
-        let parsed = zone_parser().parse(tz);
-        if parsed.time_zone != TimeZone::UNKNOWN
-            && (parsed.normalized == tz || parsed.canonical == tz)
-        {
-            return LocalZone::Iana(tz.to_string());
-        }
         return LocalZone::OffsetOnly(path);
     }
     match classify_posix_tz(tz) {
