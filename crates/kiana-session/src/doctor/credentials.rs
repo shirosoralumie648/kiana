@@ -1,9 +1,12 @@
 //! Reads credential values solely for masking diagnostics output.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
+use kiana_config::resolve_config_value::get_config_value_env_var_names;
+use kiana_core::redact::{has_credential_format, is_literal_secret};
 use serde_json::Value;
 
 use super::logs::open_regular;
@@ -20,6 +23,7 @@ pub(super) struct Credentials {
 impl Credentials {
     pub(super) fn collect<'a>(
         agent_dir: &Path,
+        cwd: &Path,
         settings_paths: impl Iterator<Item = &'a Path>,
     ) -> Self {
         let mut credentials = Self::default();
@@ -27,22 +31,57 @@ impl Credentials {
             agent_dir.join("auth.json"),
             agent_dir.join("mcp-auth.json"),
             agent_dir.join("models.json"),
+            agent_dir.join("mcp.json"),
+            cwd.join(".kiana/mcp.json"),
+            cwd.join(".mcp.json"),
         ];
         for path in paths
             .into_iter()
             .chain(settings_paths.map(Path::to_path_buf))
         {
-            match read(&path) {
-                Ok(Some(value)) => collect_values(&value, &mut credentials.values),
-                Ok(None) => {}
-                Err(_) => credentials.unavailable += 1,
-            }
+            credentials.collect_file(&path);
+        }
+        if credentials
+            .collect_model_overlays(&agent_dir.join("models.d"))
+            .is_err()
+        {
+            credentials.unavailable += 1;
         }
         if credentials.values.len() > MAX_SECRETS {
             credentials.values.clear();
             credentials.unavailable += 1;
         }
         credentials
+    }
+
+    fn collect_file(&mut self, path: &Path) {
+        match read(path) {
+            Ok(Some(value)) => collect_values(&value, &mut self.values),
+            Ok(None) => {}
+            Err(_) => self.unavailable += 1,
+        }
+    }
+
+    fn collect_model_overlays(&mut self, directory: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid models.d directory",
+                ));
+            }
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "json") && !entry.file_type()?.is_dir() {
+                self.collect_file(&path);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -65,12 +104,8 @@ fn read(path: &Path) -> io::Result<Option<Value>> {
         return Ok(None);
     }
     let text = kiana_core::text::strip_bom(&text);
-    let text = if path.file_name().is_some_and(|name| name == "models.json") {
-        kiana_core::json::strip_json_comments(&text)
-    } else {
-        text
-    };
     kiana_json::parse(&text)
+        .or_else(|_| kiana_json::parse(&kiana_core::json::strip_json_comments(&text)))
         .map(Some)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "credential source is invalid"))
 }
@@ -88,8 +123,12 @@ fn collect_values(value: &Value, found: &mut BTreeSet<String>) {
                 match key.as_str() {
                     "env" | "headers" => {
                         if let Some(fields) = value.as_object() {
-                            for value in fields.values() {
-                                collect_secret(value, found);
+                            for (key, value) in fields {
+                                if is_sensitive_key(key)
+                                    || value.as_str().is_some_and(has_credential_format)
+                                {
+                                    collect_secret(value, found);
+                                }
                             }
                         }
                     }
@@ -106,19 +145,39 @@ fn collect_values(value: &Value, found: &mut BTreeSet<String>) {
     }
 }
 
+fn is_sensitive_key(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "secret",
+        "pass",
+        "auth",
+        "cookie",
+        "credential",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
 fn collect_secret(value: &Value, found: &mut BTreeSet<String>) {
     if let Some(text) = value
         .as_str()
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        found.insert(text.to_owned());
+        if is_literal_secret(text) {
+            found.insert(text.to_owned());
+        }
         collect_env(text.strip_prefix('$').unwrap_or(text), found);
+        for name in get_config_value_env_var_names(text) {
+            collect_env(&name, found);
+        }
         if let Some((scheme, token)) = text.split_once(' ')
             && ["Bearer", "Basic"]
                 .iter()
                 .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
-            && !token.trim().is_empty()
+            && is_literal_secret(token.trim())
         {
             found.insert(token.trim().to_owned());
         }
@@ -132,8 +191,10 @@ fn collect_env(name: &str, found: &mut BTreeSet<String>) {
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         && let Some(value) = std::env::var_os(name)
-        && !value.is_empty()
     {
-        found.insert(value.to_string_lossy().into_owned());
+        let value = value.to_string_lossy();
+        if is_literal_secret(&value) {
+            found.insert(value.into_owned());
+        }
     }
 }

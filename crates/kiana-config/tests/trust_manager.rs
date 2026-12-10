@@ -273,6 +273,30 @@ fn trust_gate_detects_each_local_settings_memory_and_legacy_commands_resource() 
 }
 
 #[test]
+fn detects_claude_agents_in_the_project_directory() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp_dir = TempDir::new().unwrap();
+    let _home = HomeGuard::set(&path_string(temp_dir.path()));
+    let project = temp_dir.path().join("project");
+    let agents = project.join(".claude/agents");
+    let child = project.join("child");
+    fs::create_dir_all(&child).unwrap();
+    assert!(!has_trust_requiring_project_resources(&path_string(
+        &project
+    )));
+
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("example.md"), "# Example agent").unwrap();
+
+    assert!(has_trust_requiring_project_resources(&path_string(
+        &project
+    )));
+    assert!(!has_trust_requiring_project_resources(&path_string(&child)));
+}
+
+#[test]
 fn detects_project_instruction_files_as_trust_requiring() {
     let _env = ENV_LOCK
         .lock()

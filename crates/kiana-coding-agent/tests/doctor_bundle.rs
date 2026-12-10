@@ -19,6 +19,15 @@ const ARCHIVE_ENTRIES: [&str; 4] = [
 
 const TRUNCATED_LEADING_VALUE: &str = "bundle-partial-leading-key-suffix";
 const TRUNCATED_TRAILING_VALUE: &str = "bundle-unterminated-entry-value";
+const BENIGN_LOG_JSON: &str =
+    r#"{"DEBUG":"1","LANG":"utf-8","CI":"true","LOCALE":"en","MODE":"development"}"#;
+const EXTRA_CONFIG_MARKERS: &[&str] = &[
+    "global-mcp-fixture-value",
+    "project-mcp-fixture-value",
+    "root-mcp-fixture-value",
+    "models-overlay-fixture-value",
+    "opaque-header-fixture-value",
+];
 
 const SYNTHETIC_LOG: &str = r#"support-fixture: captured recent log
 OpenAI sk-BUNDLEOpenAIFixture0123456789
@@ -71,7 +80,7 @@ const PLAINTEXT_MARKERS: &[&str] = &[
 ];
 
 fn assert_no_plaintext(text: &str, source: &str) {
-    for &marker in PLAINTEXT_MARKERS {
+    for &marker in PLAINTEXT_MARKERS.iter().chain(EXTRA_CONFIG_MARKERS) {
         assert!(!text.contains(marker), "{source} leaked marker {marker}");
     }
 }
@@ -100,8 +109,9 @@ fn seed_sensitive_inputs(workspace: &Workspace) -> String {
     fs::create_dir_all(active_log.parent().unwrap()).unwrap();
     // Put the byte seek inside a synthetic key and leave the final entry incomplete.
     let raw_log = format!(
-        "OpenAI sk-{}{TRUNCATED_LEADING_VALUE}\n{SYNTHETIC_LOG}{TRUNCATED_TRAILING_VALUE}",
-        "x".repeat(300 * 1024)
+        "OpenAI sk-{}{TRUNCATED_LEADING_VALUE}\n{SYNTHETIC_LOG}{BENIGN_LOG_JSON}\n{}\n{TRUNCATED_TRAILING_VALUE}",
+        "x".repeat(300 * 1024),
+        EXTRA_CONFIG_MARKERS.join(" "),
     );
     fs::write(active_log, &raw_log).unwrap();
     for (file, contents) in [
@@ -114,6 +124,17 @@ fn seed_sensitive_inputs(workspace: &Workspace) -> String {
             r#"{"providers":{"anthropic":{"apiKey":"raw-model-config-fixture-value"}}}"#,
         ),
         (
+            "mcp.json",
+            r#"{"mcpServers":{"fixture":{"command":"fixture","env":{"API_AUTH":"global-mcp-fixture-value","DEBUG":"1","LANG":"utf-8","CI":"true","CI_TOKEN":"true","LOCALE":"en","MODE":"development"}}}}"#,
+        ),
+        (
+            "models.d/fixture.json",
+            r#"{
+                // Model overlays use JSONC.
+                "providers":{"anthropic":{"apiKey":"models-overlay-fixture-value"}},
+            }"#,
+        ),
+        (
             "settings.json",
             r#"{
                 "mcpServers":{"fixture":{"command":"fixture","env":{"TOKEN":"raw-settings-fixture-value"}}},
@@ -121,8 +142,21 @@ fn seed_sensitive_inputs(workspace: &Workspace) -> String {
             }"#,
         ),
     ] {
-        fs::write(workspace.agent.join(file), contents).unwrap();
+        let path = workspace.agent.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
     }
+    fs::create_dir(workspace.cwd.join(".kiana")).unwrap();
+    fs::write(
+        workspace.cwd.join(".kiana/mcp.json"),
+        r#"{"mcpServers":{"fixture":{"url":"https://example.test","headers":{"X-Service-Auth":"project-mcp-fixture-value","X-Identity":"Bearer ${BUNDLE_FIXTURE_BEARER}"}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"fixture":{"command":"fixture","env":{"DB_PASS":"root-mcp-fixture-value"}}}}"#,
+    )
+    .unwrap();
     raw_log
 }
 
@@ -131,6 +165,7 @@ fn logged_workspace_command(workspace: &Workspace) -> Command {
     command
         .env("KIANA_HOST_TOKEN", "bundle-host-env-value")
         .env("KIANA_MCP_CUSTOM_TOKEN", "bundle-mcp-env-value")
+        .env("BUNDLE_FIXTURE_BEARER", "opaque-header-fixture-value")
         .args(["doctor", "--offline"]);
     command
 }
@@ -187,6 +222,7 @@ fn doctor_bundle_redacts_every_decompressed_file() {
     assert!(log.contains("support-fixture: completed"));
     assert!(log.contains("~/project"));
     assert!(log.contains("proxy.example:1080"));
+    assert!(log.lines().any(|line| line == BENIGN_LOG_JSON));
     let manifest: Value = serde_json::from_str(&files["manifest.json"]).unwrap();
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest["os"], std::env::consts::OS);

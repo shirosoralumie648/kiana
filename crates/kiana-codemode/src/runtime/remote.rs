@@ -92,18 +92,21 @@
 
 mod channel;
 mod lifecycle;
+mod serve_dispatch;
+#[cfg(all(test, feature = "wasm"))]
+mod tests;
 
 pub use lifecycle::{CodemodeRemote, CodemodeRemoteLifecycle};
 
 use channel::RemoteChannel;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::runtime::execution::{
     CodemodeSandboxBase, CodemodeToolCallLimits, StartError, VmChannel, VmEvents, VmLauncher,
@@ -390,7 +393,7 @@ pub async fn serve_codemode_remote(
     exchange: CodemodeRemoteExchange,
     options: CodemodeServeOptions,
 ) {
-    serve_remote(request, exchange, options, None).await;
+    serve_remote(request, exchange, options, None, inline_launcher).await;
 }
 
 /// Serve a remote adapter that can relay readiness and stream requested events.
@@ -400,7 +403,7 @@ pub async fn serve_codemode_remote_with_lifecycle(
     options: CodemodeServeOptions,
     lifecycle: CodemodeRemoteLifecycle,
 ) {
-    serve_remote(request, exchange, options, Some(lifecycle)).await;
+    serve_remote(request, exchange, options, Some(lifecycle), inline_launcher).await;
 }
 
 async fn serve_remote(
@@ -408,6 +411,7 @@ async fn serve_remote(
     exchange: CodemodeRemoteExchange,
     options: CodemodeServeOptions,
     lifecycle: Option<CodemodeRemoteLifecycle>,
+    launcher: impl FnOnce(CodemodeWasmModule, u32) -> VmLauncher,
 ) {
     let CodemodeRemoteRequest {
         data,
@@ -434,9 +438,11 @@ async fn serve_remote(
             .is_some_and(CodemodeRemoteLifecycle::wants_live_events);
 
     let (resolved_tx, resolved_rx) = oneshot::channel::<()>();
-    let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel::<DispatchItem>();
+    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel::<DispatchItem>();
     let state = Arc::new(ServeState {
         exchange,
+        runtime: tokio::runtime::Handle::current(),
+        cancelled: CancellationToken::new(),
         dispatch: dispatch_tx,
         channel: Mutex::new(None),
         ended: AtomicBool::new(false),
@@ -446,67 +452,19 @@ async fn serve_remote(
         unsent: Mutex::new(Vec::new()),
         resolved: Mutex::new(Some(resolved_tx)),
     });
+    let mut cancel_on_drop = CancelServeOnDrop(Some(Arc::clone(&state)));
 
-    // exchange 的分发器：按 FIFO 逐批启动 exchange，并且**只有**当上一批的 exchange future
-    // 被轮询过一次（也就是消息已经交给宿主）之后才启动下一批。TS 里 `exchange(batch)` 的同步
-    // 前缀就是这个时刻，同一 stub 上的调用按序到达；Rust 的 future 在被轮询之前什么都不做，
-    // 所以需要这个握手，否则终态批次可能超车先前的输出批次（宿主结算后就会丢掉迟到的输出）。
-    //
-    // 分发器只持弱引用：`ServeState` 释放（serve 结束）后队列里剩余批次不再启动；已在途
-    // 批次的内层任务各持一个强引用，会跑完并安全地把回答交给可能已经 `ended` 的 state。
-    {
-        let weak = Arc::downgrade(&state);
-        tokio::spawn(async move {
-            while let Some(item) = dispatch_rx.recv().await {
-                let Some(state) = weak.upgrade() else {
-                    break;
-                };
-                let DispatchItem {
-                    messages,
-                    delivered,
-                } = item;
-                let future = (state.exchange)(messages);
-                let (polled_tx, polled_rx) = oneshot::channel::<()>();
-                let task_state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let mut future = CatchUnwind::new(future);
-                    let mut polled_tx = Some(polled_tx);
-                    let mut first = true;
-                    let outcome = std::future::poll_fn(move |context| {
-                        let poll = std::pin::Pin::new(&mut future).poll(context);
-                        if first {
-                            first = false;
-                            if let Some(polled_tx) = polled_tx.take() {
-                                let _ = polled_tx.send(());
-                            }
-                        }
-                        poll
-                    })
-                    .await;
-                    // `end()` 的 `delivered`：exchange future 结算（TS 里 Promise settle）。
-                    if let Some(delivered) = delivered {
-                        let _ = delivered.send(());
-                    }
-                    match outcome {
-                        Ok(reply) => task_state.reply(reply),
-                        // exchange 拒绝 → `end(undefined)`。
-                        Err(_) => task_state.end(None),
-                    }
-                });
-                let _ = polled_rx.await;
-            }
-        });
-    }
+    serve_dispatch::spawn_dispatcher(&state, dispatch_rx);
 
     let events: Arc<dyn VmEvents> = Arc::new(ServeEvents {
         state: Arc::clone(&state),
         lifecycle,
     });
-    let launch = inline_launcher(options.wasm, budget);
-    match CatchUnwind::new(launch(data, events)).await {
+    let launch = async move { launcher(options.wasm, budget)(data, events).await };
+    match CatchUnwind::new(launch).await {
         Ok(Ok(channel)) => {
             if !state.install_channel(&channel) {
-                let _ = CatchUnwind::new(channel.stop()).await;
+                let _ = CatchUnwind::new(async move { channel.stop().await }).await;
             }
         }
         // 拒绝（launcher 的 `Err` 与 panic 都按 Promise 拒绝语义处理）：`end({type:"failure",
@@ -522,6 +480,18 @@ async fn serve_remote(
     // 等 `end()` 的完成信号：它在终态批次结算（或客户端 stop）并停掉 channel 之后发出。
     // `ServeState` 在本函数里一直存活，正常路径不会走到 RecvError；忽略它以保持“永不拒绝”。
     let _ = resolved_rx.await;
+    cancel_on_drop.0 = None;
+}
+
+struct CancelServeOnDrop(Option<Arc<ServeState>>);
+
+impl Drop for CancelServeOnDrop {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.cancelled.cancel();
+            state.end(None);
+        }
+    }
 }
 
 /// 一批要经 `exchange` 发出的消息（下发队列的一项）。
@@ -534,6 +504,8 @@ struct DispatchItem {
 /// `serveCodemodeRemote` 的共享状态（TS 里是 Promise 执行器里的闭包变量）。
 struct ServeState {
     exchange: CodemodeRemoteExchange,
+    runtime: tokio::runtime::Handle,
+    cancelled: CancellationToken,
     /// 分批下发的队列（见 `serve_codemode_remote` 里的分发器）。
     dispatch: tokio::sync::mpsc::UnboundedSender<DispatchItem>,
     /// launcher 返回的 channel；`end()` 在回调执行时读取它（TS 的 `channel?.stop()`）。
@@ -606,7 +578,7 @@ impl ServeState {
             }
         };
         let state = Arc::clone(self);
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             if let Some(delivered) = delivered_rx {
                 // TS: `.catch(() => null)`——exchange 拒绝也继续走停止/完成。
                 let _ = delivered.await;
@@ -615,7 +587,7 @@ impl ServeState {
             let channel = state.channel.lock().expect("channel mutex").clone();
             if let Some(channel) = channel {
                 // `.catch(() => undefined)`
-                let _ = CatchUnwind::new(channel.stop()).await;
+                let _ = CatchUnwind::new(async move { channel.stop().await }).await;
             }
             let resolved = state.resolved.lock().expect("resolved mutex").take();
             if let Some(resolved) = resolved {
@@ -769,25 +741,18 @@ fn remote_launcher(
     Arc::new(move |data: VmStartData, events: Arc<dyn VmEvents>| {
         let remote = Arc::clone(&remote);
         Box::pin(async move {
-            let stopped = Arc::new(AtomicBool::new(false));
+            let channel = Arc::new(RemoteChannel::default());
             let settled = Arc::new(AtomicBool::new(false));
-            let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<CodemodeRemoteReply>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
 
             let exchange: CodemodeRemoteExchange = {
                 let events = Arc::clone(&events);
-                let stopped = Arc::clone(&stopped);
+                let channel = Arc::clone(&channel);
                 let settled = Arc::clone(&settled);
-                let waiting = Arc::clone(&waiting);
                 Arc::new(move |messages: Vec<CodemodeRemoteMessage>| {
                     let events = Arc::clone(&events);
-                    let stopped = Arc::clone(&stopped);
+                    let channel = Arc::clone(&channel);
                     let settled = Arc::clone(&settled);
-                    let waiting = Arc::clone(&waiting);
                     Box::pin(async move {
-                        if stopped.load(Ordering::SeqCst) {
-                            return CodemodeRemoteReply::Stop;
-                        }
                         // 先登记 waiter：宿主可能同步回答一个调用（例如工具在返回 promise
                         // 之前就抛错）。
                         let call = messages.iter().find_map(|message| match message {
@@ -796,11 +761,10 @@ fn remote_launcher(
                             }) => Some(*id),
                             _ => None,
                         });
-                        let receiver = call.map(|id| {
-                            let (sender, receiver) = oneshot::channel();
-                            waiting.lock().expect("waiting mutex").insert(id, sender);
-                            receiver
-                        });
+                        let receiver = match channel.register(call) {
+                            Ok(receiver) => receiver,
+                            Err(reply) => return reply,
+                        };
                         for message in &messages {
                             match message {
                                 CodemodeRemoteMessage::Failure { error } => {
@@ -851,11 +815,11 @@ fn remote_launcher(
                 request,
                 exchange,
                 events,
-                Arc::clone(&stopped),
+                Arc::clone(&channel),
                 settled,
             ));
 
-            Ok(Arc::new(RemoteChannel { stopped, waiting }) as Arc<dyn VmChannel>)
+            Ok(channel as Arc<dyn VmChannel>)
         })
     })
 }
@@ -865,7 +829,7 @@ async fn run_remote(
     request: CodemodeRemoteRequest,
     exchange: CodemodeRemoteExchange,
     events: Arc<dyn VmEvents>,
-    stopped: Arc<AtomicBool>,
+    channel: Arc<RemoteChannel>,
     settled: Arc<AtomicBool>,
 ) {
     let lifecycle = CodemodeRemoteLifecycle {
@@ -881,7 +845,7 @@ async fn run_remote(
         },
         Err(payload) => Err(panic_message(payload)),
     };
-    if stopped.load(Ordering::SeqCst) {
+    if channel.is_stopped() {
         return;
     }
     let message = match outcome {

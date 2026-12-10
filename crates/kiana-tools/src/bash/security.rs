@@ -6,6 +6,7 @@ use kiana_core::shell::{
     CommandTransport, ShellConfig, get_shell_env, kill_process_tree, track_detached_child_pid,
     untrack_detached_child_pid,
 };
+use kiana_sandbox::env_policy::redact_proxy_credentials;
 use kiana_sandbox::{ExecutionStatus, RelayedChild};
 use tokio::process::Child;
 use tokio::runtime::Handle;
@@ -117,61 +118,7 @@ impl Drop for ChildCleanupGuard {
     }
 }
 
-/// Match inherited credential names case-insensitively.
-pub fn is_sensitive_subprocess_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.starts_with("KIANA_MCP_")
-        || [
-            "_KEY",
-            "_TOKEN",
-            "_SECRET",
-            "_PASSWORD",
-            "_CREDENTIAL",
-            "_PRIVATE",
-        ]
-        .iter()
-        .any(|part| upper.contains(part))
-        || ["_PASS", "_AUTH", "_PROXY_USER", "_PROXY_USERNAME"]
-            .iter()
-            .any(|suffix| upper.ends_with(suffix))
-        || matches!(
-            upper.as_str(),
-            "KEY"
-                | "API_KEY"
-                | "TOKEN"
-                | "SECRET"
-                | "PASS"
-                | "PASSWORD"
-                | "AUTH"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "PGPASSWORD"
-                | "MYSQL_PWD"
-                | "DATABASE_URL"
-                | "REDIS_URL"
-                | "MONGODB_URI"
-                | "DOCKER_AUTH_CONFIG"
-                | "PROXY_USER"
-                | "PROXY_USERNAME"
-        )
-}
-
-/// Proxy URLs may include userinfo even when their environment variable names are safe.
-fn redact_proxy_credentials(name: &str, value: &str) -> Option<String> {
-    let upper = name.to_ascii_uppercase();
-    if upper != "PROXY" && (!upper.ends_with("_PROXY") || upper == "NO_PROXY") {
-        return None;
-    }
-    let authority_start = value.find("://").map_or(0, |index| index + 3);
-    let rest = &value[authority_start..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let userinfo_end = rest[..authority_end].rfind('@')?;
-    Some(format!(
-        "{}{}",
-        &value[..authority_start],
-        &rest[userinfo_end + 1..]
-    ))
-}
+pub use kiana_sandbox::env_policy::is_sensitive_env_name as is_sensitive_subprocess_env_name;
 
 /// Filter inherited credentials without changing the order of the surviving variables.
 pub fn scrub_sensitive_env(env: &mut IndexMap<String, String>) {

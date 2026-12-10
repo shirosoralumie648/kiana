@@ -7,7 +7,7 @@ use kiana_ai::env_api_keys::{find_env_keys, get_api_key_env_vars};
 use kiana_ai::providers::catalog::provider_ids;
 use kiana_config::settings::ConfigLayerView;
 use kiana_config::settings::env_registry::{env_internal_family, env_registry};
-use kiana_core::redact::{RedactionSummary, redact, redact_with_homes};
+use kiana_core::redact::{RedactionSummary, is_literal_secret, redact, redact_with_homes};
 use kiana_core::zip::{ZipEntry, create_zip_archive, write_zip_archive};
 use serde_json::{Value, json};
 
@@ -48,6 +48,7 @@ impl Bundle {
         let layers = collect_bundle_layers(agent_dir, cwd);
         let stored = Credentials::collect(
             agent_dir,
+            cwd,
             layers
                 .layers()
                 .iter()
@@ -55,16 +56,16 @@ impl Bundle {
         );
         let sensitive = environment
             .iter()
-            .filter(|(name, value)| {
-                !value.is_empty()
-                    && (provider_credentials.contains(name)
-                        || name.starts_with("KIANA_MCP_")
-                        || env_internal_family(name).is_some_and(|family| family.secret)
-                        || env_registry().iter().any(|spec| {
-                            spec.secret && (spec.name == *name || spec.aliases.contains(name))
-                        }))
+            .filter(|(name, _)| {
+                provider_credentials.contains(name)
+                    || name.starts_with("KIANA_MCP_")
+                    || env_internal_family(name).is_some_and(|family| family.secret)
+                    || env_registry().iter().any(|spec| {
+                        spec.secret && (spec.name == *name || spec.aliases.contains(name))
+                    })
             })
             .map(|(_, value)| value)
+            .filter(|secret| is_literal_secret(secret))
             .chain(secrets.iter().copied().filter(|secret| !secret.is_empty()))
             .chain(stored.values.iter().map(String::as_str))
             .collect::<BTreeSet<_>>()

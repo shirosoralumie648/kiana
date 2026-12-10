@@ -502,7 +502,7 @@ fn with_trust_file_lock<T>(
 
 /// 检查 `cwd` 是否有触发项目信任判定的资源。
 ///
-/// - `.kiana` 资源只检查 `cwd` 这一层，条目存在即触发（`Path::exists()`）。
+/// - `.kiana` 资源和 `.claude/agents` 只检查 `cwd` 这一层，条目存在即触发（`Path::exists()`）。
 /// - `.agents/skills` 从 `cwd` 逐级查到根，条目存在即触发（`Path::exists()`），但排除用户级的
 ///   `$HOME/.agents/skills`。`$HOME` 未设置或为空时回退到 `dirs::home_dir()`。
 /// - 指令文件从 `cwd` 逐级查到根，候选名对应普通文件才触发（`Path::is_file()`）。
@@ -525,6 +525,7 @@ pub fn has_trust_requiring_project_resources(cwd: &str) -> bool {
     if TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES
         .iter()
         .any(|entry| Path::new(&join_path(&[&config_dir, entry])).exists())
+        || Path::new(&join_path(&[&current_dir, ".claude", "agents"])).exists()
     {
         return true;
     }

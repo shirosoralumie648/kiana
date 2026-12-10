@@ -85,12 +85,8 @@ fn sorts_names_with_locale_compare() {
     set_registered_themes(Vec::new()).expect("registered themes reset");
 }
 
-/// 评审 finding（major）：TS 的 `getCustomThemeInfos()` 不捕获 `fs.readdirSync()` 的错误，
-/// `getAvailableThemesWithPaths()` 会把 Node 的异常原样抛给调用方（ENOTDIR / EACCES）。
-/// Rust 的公开签名（spec §5.2）返回 `Vec<ThemeInfo>`，无法返回错误：这里用 panic 承载
-/// 与 Node `error.message` 相同的文案（当前稳定契约，改动需同步测试）。
 #[test]
-fn readdir_errors_surface_like_node() {
+fn readdir_errors_keep_builtin_themes_available() {
     let _lock = lock();
     reset_theme_state();
     let root = tempfile::tempdir().expect("temp dir");
@@ -99,19 +95,12 @@ fn readdir_errors_surface_like_node() {
     let _env = EnvGuard::set("KIANA_CODING_AGENT_DIR", &agent_dir);
     set_registered_themes(Vec::new()).expect("registered themes reset");
 
-    // `themes` 是普通文件：Node `fs.readdirSync()` → ENOTDIR: not a directory, scandir '<p>'。
     let themes_dir = agent_dir.join("themes");
+    let builtins = get_available_themes_with_paths();
+    assert!(builtins.iter().any(|theme| theme.name == "dark"));
     std::fs::write(&themes_dir, "x").expect("themes file");
-    assert_eq!(
-        panic_message(get_available_themes_with_paths),
-        format!(
-            "ENOTDIR: not a directory, scandir '{}'",
-            themes_dir.display()
-        )
-    );
+    assert_eq!(get_available_themes_with_paths(), builtins);
 
-    // `themes` 是不可读目录：Node → EACCES: permission denied, scandir '<p>'。
-    // root 等不执行权限检查的环境读得到，此时 TS 也不会抛，跳过该断言。
     std::fs::remove_file(&themes_dir).expect("remove themes file");
     std::fs::create_dir_all(&themes_dir).expect("themes dir");
     #[cfg(unix)]
@@ -119,36 +108,10 @@ fn readdir_errors_surface_like_node() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&themes_dir, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
-        let denied = std::fs::read_dir(&themes_dir).is_err();
-        if denied {
-            assert_eq!(
-                panic_message(get_available_themes_with_paths),
-                format!(
-                    "EACCES: permission denied, scandir '{}'",
-                    themes_dir.display()
-                )
-            );
-        }
+        assert_eq!(get_available_themes_with_paths(), builtins);
         std::fs::set_permissions(&themes_dir, std::fs::Permissions::from_mode(0o700))
             .expect("chmod 700");
     }
 
     set_registered_themes(Vec::new()).expect("registered themes reset");
-}
-
-/// 调用必须 panic，并返回 panic 载荷里的消息（`panic!("{error}")` 的 String 载荷）。
-fn panic_message<T>(call: impl FnOnce() -> T) -> String {
-    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
-        Ok(_) => panic!("expected the call to panic"),
-        Err(payload) => payload,
-    };
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| {
-            payload
-                .downcast_ref::<&str>()
-                .map(|text| (*text).to_string())
-        })
-        .expect("panic payload is a string")
 }

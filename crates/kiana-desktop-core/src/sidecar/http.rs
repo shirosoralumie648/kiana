@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     net::SocketAddrV4,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -124,7 +124,10 @@ impl HttpSidecarSupervisor {
 
     /// Returns the bounded and sanitized host stderr captured so far.
     pub fn stderr_tail(&self) -> String {
-        self.diagnostics.lock().expect("stderr tail lock").clone()
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Requests shutdown and waits for the supervised process to finish cleanup.
@@ -366,6 +369,36 @@ mod tests {
     use super::*;
 
     const FRAME: &str = r#"{"ok":true,"protocol":"kiana-local-http-v1","base_url":"http://127.0.0.1:12345","ws_url":"ws://127.0.0.1:12345","pid":456,"protocol_schema":3,"capabilities":["rpc_v3","workspace_fs","lsp_bridge","git_ops","pty_terminal","models","fleet","workflows","charters"]}"#;
+
+    #[tokio::test]
+    async fn poisoned_stderr_tail_still_collects_redacted_diagnostics() {
+        let (_, observed) = watch::channel(Observation::pending(SidecarState::Stopped, 0, None));
+        let diagnostics = Arc::new(Mutex::new(String::new()));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _tail = diagnostics.lock().unwrap();
+                panic!("poison stderr tail");
+            })
+            .is_err()
+        );
+        let supervisor = HttpSidecarSupervisor {
+            observed,
+            diagnostics: diagnostics.clone(),
+            stopping: CancellationToken::new(),
+            task: None,
+        };
+        collect_stderr(
+            b"Daemon pairing code (valid for 60 seconds): sample-code\n".as_slice(),
+            diagnostics,
+            Vec::new(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            supervisor.stderr_tail(),
+            "Daemon pairing code (valid for 60 seconds): [redacted]\n"
+        );
+    }
 
     #[test]
     fn endpoint_is_bound_to_the_child_and_canonical_loopback_origin() {

@@ -6,6 +6,7 @@ mod tool_permission;
 use super::*;
 use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};
 use futures::FutureExt;
+use kiana_agent_core::agent_loop::ToolExecutionScope;
 use kiana_core::slash_commands::{SlashCommandInfo, SlashCommandSource};
 use kiana_tools::definition::create_tool_definition_from_agent_tool;
 use nested_host::{
@@ -528,17 +529,16 @@ impl AgentSession {
                         ..Default::default()
                     })
             }));
-        let execute_id = session_id;
         let execute_tool: Option<ExecuteToolAction> =
             Some(Arc::new(move |caller_id, name, args, options| {
-                // SEC-01-06：dispatch_local 会 spawn_local，任务局部作用域不会自动
-                // 传播；在派生点捕获并在子任务里恢复，嵌套执行仍使用发起者作用域。
+                // SEC-01-06：跨任务恢复发起者的权限与预算作用域。
                 let nested_scope = kiana_extensions::runner::current_nested_tool_scope();
+                let tool_scope = ToolExecutionScope::current();
                 Box::pin(async move {
-                    dispatch_local(kiana_extensions::with_optional_nested_tool_scope(
+                    let execution = kiana_extensions::with_optional_nested_tool_scope(
                         nested_scope,
                         async move {
-                            match lookup_core(execute_id) {
+                            match lookup_core(session_id) {
                                 Some(core) => {
                                     core.execute_nested_tool_call(caller_id, name, args, options)
                                         .await
@@ -566,29 +566,30 @@ impl AgentSession {
                                 },
                             }
                         },
-                    ))
-                    .await
-                    .unwrap_or_else(|_| AgentToolCallOutcome {
-                        tool_call: AgentToolCall {
-                            kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
-                            id: String::new(),
-                            name: String::new(),
-                            arguments: Default::default(),
-                            thought_signature: None,
-                            namespace: None,
-                            arguments_error: None,
-                        },
-                        result: kiana_agent_core::AgentToolResult {
-                            content: vec![text_content("Session is disposed")],
-                            details: serde_json::Value::Null,
-                            structured_content: None,
-                            usage: None,
-                            is_error: None,
-                            terminate: None,
-                        },
-                        is_error: true,
-                        duration_ms: None,
-                    })
+                    );
+                    dispatch_local(ToolExecutionScope::run(tool_scope, execution))
+                        .await
+                        .unwrap_or_else(|_| AgentToolCallOutcome {
+                            tool_call: AgentToolCall {
+                                kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
+                                id: String::new(),
+                                name: String::new(),
+                                arguments: Default::default(),
+                                thought_signature: None,
+                                namespace: None,
+                                arguments_error: None,
+                            },
+                            result: kiana_agent_core::AgentToolResult {
+                                content: vec![text_content("Session is disposed")],
+                                details: serde_json::Value::Null,
+                                structured_content: None,
+                                usage: None,
+                                is_error: None,
+                                terminate: None,
+                            },
+                            is_error: true,
+                            duration_ms: None,
+                        })
                 })
             }));
         let callable_id = session_id;

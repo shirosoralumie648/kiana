@@ -15,6 +15,7 @@ impl Core {
         request: &PermissionRequest,
         hook_allowed: bool,
         tool_call: Option<(&str, &ToolArguments)>,
+        signal: Option<&CancellationToken>,
     ) -> Option<String> {
         let decision = self.tool_permission_decision(engine, request);
         let requires_approval = decision.is_ask();
@@ -57,7 +58,7 @@ impl Core {
             }
         }
         let refusal = self
-            .permission_refusal_inner(engine, request, decision, tool_call)
+            .permission_refusal_inner(engine, request, decision, tool_call, signal)
             .await;
         if refusal.is_some() || !requires_approval {
             return refusal;
@@ -67,7 +68,7 @@ impl Core {
             tool_call.map(|(_, args)| self.tool_permission_request(&request.tool_name, args.get()));
         let final_request = final_request.as_ref().unwrap_or(request);
         let veto = engine.authorization_denial(final_request)?;
-        self.permission_refusal_inner(engine, final_request, veto, tool_call)
+        self.permission_refusal_inner(engine, final_request, veto, tool_call, signal)
             .await
     }
 
@@ -130,6 +131,7 @@ mod tests {
     use kiana_policy::oap_passport::{
         OAP_TOOL_AUDIENCE, OapClaims, OapPassport, OapScope, PassportStatus,
     };
+    use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
     use tokio_util::sync::CancellationToken;
 
     struct ApprovalWithArgumentChange {
@@ -218,7 +220,7 @@ mod tests {
 
                 let rejection = session
                     .core
-                    .refusal_for(&engine, &request, false, Some(("write-1", &args)))
+                    .refusal_for(&engine, &request, false, Some(("write-1", &args)), None)
                     .await
                     .expect("the recheck must veto the rewritten request");
                 assert!(rejection.contains("OAP") && rejection.contains("expired"), "{rejection}");

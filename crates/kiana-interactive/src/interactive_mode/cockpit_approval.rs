@@ -83,6 +83,20 @@ impl ApprovalQueueComponent {
         );
     }
 
+    pub(super) fn cancel(&mut self, token: u64) {
+        let Some(position) = self.tokens.iter().position(|candidate| *candidate == token) else {
+            return;
+        };
+        let _ = self.tokens.remove(position);
+        self.arbiter.remove_approval_at(position);
+        if position == 0 {
+            self.reason = None;
+        }
+        if self.tokens.is_empty() {
+            (self.on_drained)();
+        }
+    }
+
     /// 完成队首卡片。调用方保证 `token` 是当前活动卡片对应的 token。
     fn resolve(&mut self, token: u64, decision: ApprovalDecision) {
         let resolved = self.tokens.pop_front();

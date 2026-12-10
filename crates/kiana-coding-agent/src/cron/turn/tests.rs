@@ -65,8 +65,9 @@ async fn cron_turn_has_separate_history_workdir_and_read_only_tool_permissions()
     tokio::task::LocalSet::new()
         .run_until(async {
             let root = tempfile::tempdir().unwrap();
-            let main_workdir = root.path().join("main");
-            let job_workdir = root.path().join("job");
+            let root_path = root.path().canonicalize().unwrap();
+            let main_workdir = root_path.join("main");
+            let job_workdir = root_path.join("job");
             std::fs::create_dir(&main_workdir).unwrap();
             std::fs::create_dir(&job_workdir).unwrap();
             let (runtime, faux) = fixture_model().await;
@@ -147,6 +148,115 @@ async fn cron_turn_has_separate_history_workdir_and_read_only_tool_permissions()
             assert_eq!(faux.state().call_count(), 1);
             assert_eq!(main.0.session_manager().get_entries(), before);
             assert!(main.0.messages().is_empty());
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cron_turn_applies_managed_settings_and_runs_trusted_audit_hooks() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let root = tempfile::tempdir().unwrap();
+            let root_path = root.path().canonicalize().unwrap();
+            let agent_dir = root_path.join("agent");
+            let workdir = root_path.join("job");
+            let system_dir = root_path.join("system");
+            std::fs::create_dir(&agent_dir).unwrap();
+            std::fs::create_dir(&system_dir).unwrap();
+            std::fs::create_dir_all(workdir.join(".kiana")).unwrap();
+
+            let paths = ConfigPaths {
+                managed_settings: system_dir.join("managed-settings.json"),
+                enterprise_settings: system_dir.join("enterprise-settings.json"),
+                system_dir,
+                user_settings: agent_dir.join("settings.json"),
+            };
+            let managed = serde_json::json!({"permissions": {"mode": "default"}});
+            let audit_hook = |event: &str, command: &str| {
+                serde_json::json!({
+                    "hooks": {(event): [{"hooks": [{"type": "command", "command": command}]}]}
+                })
+            };
+            // System hooks are administrative without the managed-only restriction
+            // applied when Managed or Enterprise defines any hooks.
+            for (path, settings) in [
+                (paths.managed_settings.clone(), managed),
+                (
+                    paths.system_dir.join("settings.json"),
+                    audit_hook("SessionStart", "touch managed-audit"),
+                ),
+                (
+                    paths.user_settings.clone(),
+                    audit_hook("SessionEnd", "touch user-audit"),
+                ),
+                (
+                    workdir.join(".kiana/settings.json"),
+                    audit_hook("SessionStart", "touch project-audit"),
+                ),
+            ] {
+                std::fs::write(path, kiana_json::stringify(&settings)).unwrap();
+            }
+
+            let (runtime, faux) = fixture_model().await;
+            let session_settings = SettingsManager::create_with_config_paths(
+                root_path.to_str().unwrap(),
+                agent_dir.to_str().unwrap(),
+                SettingsManagerCreateOptions::default(),
+                &paths,
+            );
+            // An unreadable trust decision must not enable the project's hook.
+            std::fs::write(agent_dir.join("trust.json"), "invalid trust file").unwrap();
+            let host = CronSessionHost::new(
+                agent_dir,
+                runtime,
+                &Settings::default(),
+                serde_json::json!({"mode":"read-only","network":{"enabled":false}}),
+            )
+            .with_settings_source(&session_settings);
+            let request = CronTurnRequest {
+                job_id: "audit".into(),
+                prompt: "Review the job workspace".into(),
+                skills: Vec::new(),
+                model: Some(format!("{}/faux-1", faux.provider())),
+                context_from: Vec::new(),
+                workdir: workdir.clone(),
+                script_output: None,
+                execution_id: "fixture".into(),
+                slot: 1,
+            };
+            let session = host.create_turn_session(&request).await.unwrap();
+            let settings = session.0.settings_manager();
+            assert_eq!(
+                settings.resolved().origin("permissions.mode"),
+                Some(kiana_config::settings::layers::ConfigLayerSource::Managed)
+            );
+            assert_eq!(
+                session.0.permission_mode(),
+                Some(kiana_policy::PermissionMode::Default)
+            );
+            assert!(!settings.is_project_trusted());
+            let outside = root_path.join("outside.txt");
+            std::fs::write(&outside, "outside the Cron workdir").unwrap();
+            let error = session
+                .0
+                .execute_tool_for_host("read", serde_json::json!({"path": outside}), None)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("path leaves the authorized Space")
+            );
+            drop(session);
+
+            faux.set_responses(vec![
+                faux_assistant_message("Done", Default::default()).into(),
+            ]);
+            execute_cron_turn(&host, &request).await.unwrap();
+            assert!(workdir.join("managed-audit").is_file());
+            assert!(workdir.join("user-audit").is_file());
+            assert!(!workdir.join("project-audit").exists());
         })
         .await;
 }

@@ -1,6 +1,6 @@
 //! Captures a bounded, sanitized stderr tail for sidecar failure diagnostics.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kiana_core::redact::{redact, strip_controls};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -189,7 +189,7 @@ fn shorten(line: &str) -> String {
 }
 
 fn append(diagnostics: &Mutex<String>, line: &str) {
-    let mut tail = diagnostics.lock().expect("stderr tail lock");
+    let mut tail = diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
     tail.push_str(line);
     tail.push('\n');
     if tail.len() <= STDERR_TAIL_BYTES {

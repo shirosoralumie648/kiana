@@ -86,8 +86,8 @@ pub async fn register_client(
         None => new_url_relative(&source, "/register")?,
     };
     let url = secure_endpoint(url.as_str())?;
-    crate::auth_provider::validate_remote_target(&source, &url)
-        .map_err(OAuthFailure::type_error)?;
+    let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
+    fetch.validate_target(&source, &url).await?;
     let mut body = options.client_metadata.fields().clone();
     // `application_type ?? applicationType(redirect_uris)`：`??` 只跳过 null/undefined。
     let application_type = match body.get("application_type") {
@@ -115,7 +115,6 @@ pub async fn register_client(
         ("Accept", "application/json"),
         ("content-type", "application/json"),
     ])?;
-    let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
     let init = FetchInit::with_method(Method::POST)
         .with_headers(headers)
         .with_body(FetchBody::Text(json))

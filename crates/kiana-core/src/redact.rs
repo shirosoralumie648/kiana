@@ -125,6 +125,20 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     redact_text(text, secrets, &[], false).0
 }
 
+/// Whether a value is long enough to redact as a literal substring in diagnostics.
+pub fn is_literal_secret(text: &str) -> bool {
+    text.chars().take(8).count() == 8
+}
+
+/// Whether a value starts with a recognizable credential format.
+pub fn has_credential_format(text: &str) -> bool {
+    let text = text.trim();
+    private_key_len(text).is_some()
+        || api_key_len(text).is_some()
+        || bearer_len(text).is_some()
+        || strip_ascii_prefix(text, "ksh:").is_some_and(|tail| !tail.is_empty())
+}
+
 /// Redact diagnostic text while retaining line breaks, and count the replacements.
 pub fn redact_with_summary(text: &str, secrets: &[&str]) -> (String, RedactionSummary) {
     redact_with_homes(text, secrets, &[])
@@ -234,7 +248,10 @@ fn custom_home_patterns(homes: &[&str]) -> Vec<(String, bool)> {
 fn known_secrets(secrets: &[&str]) -> Vec<(String, Kind)> {
     let mut known: Vec<_> = std::env::vars_os()
         .filter(|(name, _)| name.to_str().is_some_and(is_kiana_environment_name))
-        .filter_map(|(_, value)| Some((value.into_string().ok()?, Kind::Environment)))
+        .filter_map(|(_, value)| {
+            let value = value.into_string().ok()?;
+            is_literal_secret(&value).then_some((value, Kind::Environment))
+        })
         .chain(
             secrets
                 .iter()
@@ -286,7 +303,32 @@ fn credential_replacement(text: &str, multiline: bool) -> Option<Replacement> {
         .map(|len| Replacement::whole(Kind::Other, len))
         .or_else(|| api_key_len(text).map(|len| Replacement::whole(Kind::ApiKey, len)))
         .or_else(|| bearer_len(text).map(|len| Replacement::whole(Kind::Bearer, len)))
+        .or_else(|| pairing_code_replacement(text))
         .or_else(|| keyed_replacement(text, multiline))
+}
+
+fn pairing_code_replacement(text: &str) -> Option<Replacement> {
+    let rest = strip_ascii_prefix(text, "pairing code")?;
+    let line = rest.split(['\r', '\n']).next()?;
+    let label = trim_inline_space(line);
+    let tail = match label.strip_prefix('(') {
+        Some(qualifier) => trim_inline_space(qualifier.split_once(')')?.1),
+        None => label,
+    };
+    let code = trim_inline_space(tail.strip_prefix(':')?);
+    if code.starts_with(REDACTED) {
+        return None;
+    }
+    let len = code
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count();
+    let start = text.len() - rest.len() + line.len() - code.len();
+    (len > 0).then_some(Replacement {
+        kind: Kind::Other,
+        start,
+        end: start + len,
+    })
 }
 
 fn private_key_len(text: &str) -> Option<usize> {
@@ -556,6 +598,21 @@ fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_pairing_codes_in_diagnostic_lines() {
+        let raw =
+            "Daemon pairing code (valid for 60 seconds): sample-code\npairing code: 123456\nready";
+        let expected = "Daemon pairing code (valid for 60 seconds): [redacted]\npairing code: [redacted]\nready";
+        let (redacted, summary) = redact_with_summary(raw, &[]);
+        assert_eq!(redacted, expected);
+        assert_eq!(summary.other_credentials, 2);
+        assert_eq!(redact_with_summary(expected, &[]).0, expected);
+        assert_eq!(
+            redact("pairing code: 123456", &[]),
+            "pairing code: [redacted]"
+        );
+    }
 
     #[test]
     fn removes_refresh_credentials_and_secret_handles() {

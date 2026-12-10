@@ -22,6 +22,8 @@ impl AddressClass {
                 let [first, second, _, _] = ip.octets();
                 if ip.is_loopback() {
                     Self::Loopback
+                } else if ip.octets() == [100, 100, 100, 200] {
+                    Self::Blocked
                 } else if ip.is_private() || (first == 100 && (64..=127).contains(&second)) {
                     Self::Private
                 } else if ip.is_link_local()
@@ -76,7 +78,12 @@ impl AddressClass {
         }
         match host.as_str() {
             "localhost" => Self::Loopback,
-            "metadata" | "metadata.google.internal" | "metadata.azure.internal" => Self::Blocked,
+            "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.azure.internal"
+            | "instance-data"
+            | "instance-data.ec2.internal" => Self::Blocked,
             _ if host.ends_with(".localhost") => Self::Loopback,
             _ => Self::Public,
         }
@@ -101,6 +108,14 @@ fn normalize_host(host: &str) -> String {
 }
 
 pub(crate) fn validate_remote_target(source: &Url, target: &Url) -> Result<(), &'static str> {
+    validate_endpoint(source, target)?;
+    if !AddressClass::of_url(source).allows(AddressClass::of_url(target)) {
+        return Err("remote endpoint targets a restricted address");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_endpoint(source: &Url, target: &Url) -> Result<(), &'static str> {
     if !matches!(target.scheme(), "http" | "https") {
         return Err("remote endpoint must use HTTP or HTTPS");
     }
@@ -110,7 +125,9 @@ pub(crate) fn validate_remote_target(source: &Url, target: &Url) -> Result<(), &
     if !target.username().is_empty() || target.password().is_some() {
         return Err("remote endpoint must not include URL credentials");
     }
-    if !AddressClass::of_url(source).allows(AddressClass::of_url(target)) {
+    if AddressClass::of_url(source) == AddressClass::Blocked
+        || AddressClass::of_url(target) == AddressClass::Blocked
+    {
         return Err("remote endpoint targets a restricted address");
     }
     Ok(())
@@ -155,28 +172,55 @@ pub(super) async fn classify_target(
     source: Option<&Url>,
     target: &Url,
 ) -> Result<AddressClass, McpTransportError> {
-    validate_remote_target(source.unwrap_or(target), target).map_err(McpTransportError::network)?;
-    let lexical = AddressClass::of_url(target);
-    let Some(Host::Domain(host)) = target.host() else {
+    classify_target_with(source, target, &lookup).await
+}
+
+async fn classify_target_with(
+    source: Option<&Url>,
+    target: &Url,
+    resolve: &impl AsyncFn(&str) -> io::Result<Vec<SocketAddr>>,
+) -> Result<AddressClass, McpTransportError> {
+    validate_endpoint(source.unwrap_or(target), target).map_err(McpTransportError::network)?;
+    let target_class = resolve_class(target, source.is_none(), resolve).await?;
+    if let Some(source) = source {
+        let source_class = if source.host() == target.host() {
+            target_class
+        } else {
+            resolve_class(source, true, resolve).await?
+        };
+        if !source_class.allows(target_class) {
+            return Err(McpTransportError::network(
+                "remote endpoint targets a restricted address",
+            ));
+        }
+    }
+    Ok(target_class)
+}
+
+async fn resolve_class(
+    url: &Url,
+    allow_proxy_resolution: bool,
+    resolve: &impl AsyncFn(&str) -> io::Result<Vec<SocketAddr>>,
+) -> Result<AddressClass, McpTransportError> {
+    let lexical = AddressClass::of_url(url);
+    let Some(Host::Domain(host)) = url.host() else {
         return Ok(lexical);
     };
     if lexical == AddressClass::Loopback {
         return Ok(lexical);
     }
-    let addresses = match lookup(host).await {
+    let addresses = match resolve(host).await {
         Ok(addresses) => addresses,
         // An explicitly configured endpoint can be resolved by an environment proxy.
-        Err(_) if source.is_none() => return Ok(AddressClass::Public),
+        Err(_) if allow_proxy_resolution => return Ok(AddressClass::Public),
         Err(error) => return Err(McpTransportError::network(error.to_string())),
     };
     let class = address_class(&addresses).map_err(McpTransportError::network)?;
-    let allowed = match source {
-        Some(source) => AddressClass::of_url(source).allows(class),
-        None => matches!(class, AddressClass::Public | AddressClass::Private),
-    };
-    allowed.then_some(class).ok_or_else(|| {
-        McpTransportError::network("remote endpoint targets a restricted DNS address")
-    })
+    matches!(class, AddressClass::Public | AddressClass::Private)
+        .then_some(class)
+        .ok_or_else(|| {
+            McpTransportError::network("remote endpoint targets a restricted DNS address")
+        })
 }
 
 fn address_class(addresses: &[SocketAddr]) -> Result<AddressClass, &'static str> {

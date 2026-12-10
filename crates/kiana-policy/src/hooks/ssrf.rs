@@ -133,11 +133,11 @@ pub(crate) fn validate_url(raw: &str) -> Result<Url, UrlError> {
     Ok(url)
 }
 
-/// 是否是云元数据 IP（`169.254.169.254`、阿里云 `100.100.100.200` 及其 IPv4 映射形式）。
+/// Whether an address reaches a known cloud metadata endpoint, including embedded IPv4 forms.
 pub fn is_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_metadata_v4(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(is_metadata_v4).unwrap_or(false),
+        IpAddr::V6(v6) => embedded_ipv4(v6).is_some_and(is_metadata_v4),
     }
 }
 
@@ -155,7 +155,12 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 }
 
 fn blocked_dns_answer(ip: IpAddr, block_loopback: bool) -> bool {
-    is_blocked_ip(ip) || (block_loopback && ip.to_canonical().is_loopback())
+    is_metadata_ip(ip) || is_blocked_ip(ip) || (block_loopback && is_loopback_ip(ip))
+}
+
+pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || matches!(ip, IpAddr::V6(v6) if embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback()))
 }
 
 fn is_blocked_v4(ip: Ipv4Addr) -> bool {
@@ -207,18 +212,14 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
     if ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
-    // IPv4-mapped（::ffff:a.b.c.d）与 IPv4-compatible（::a.b.c.d）。
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_v4(v4);
+    let segments = ip.segments();
+    // Local-use NAT64 may use a more specific translation prefix. Teredo also carries a relay address.
+    if segments[..3] == [0x0064, 0xff9b, 1] || segments[..2] == [0x2001, 0] {
+        return true;
     }
-    if let Some(v4) = ip.to_ipv4() {
-        return is_blocked_v4(v4);
-    }
-    // NAT64 / 6to4 把 IPv4 嵌在中间，`to_ipv4()` 看不到；不检查就会被翻译器带去内网。
     if let Some(v4) = embedded_ipv4(ip) {
         return is_blocked_v4(v4);
     }
-    let segments = ip.segments();
     // fc00::/7，unique local。
     if (segments[0] & 0xfe00) == 0xfc00 {
         return true;
@@ -227,29 +228,19 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
     (segments[0] & 0xffc0) == 0xfe80
 }
 
-/// 从 NAT64（`64:ff9b::/96`）或 6to4（`2002::/16`）地址里取出被嵌入的 IPv4。
 fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let segments = ip.segments();
-    if segments[0] == 0x0064
-        && segments[1] == 0xff9b
-        && segments[2..6].iter().all(|segment| *segment == 0)
-    {
-        return Some(Ipv4Addr::new(
-            (segments[6] >> 8) as u8,
-            segments[6] as u8,
-            (segments[7] >> 8) as u8,
-            segments[7] as u8,
-        ));
-    }
-    if segments[0] == 0x2002 {
-        return Some(Ipv4Addr::new(
-            (segments[1] >> 8) as u8,
-            segments[1] as u8,
-            (segments[2] >> 8) as u8,
-            segments[2] as u8,
-        ));
-    }
-    None
+    let octets = match ip.octets() {
+        // Well-known NAT64 prefix and the 6to4 prefix.
+        [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d]
+        | [0x20, 0x02, a, b, c, d, ..] => [a, b, c, d],
+        // RFC 6052 /48 mapping skips the reserved octet at offset 8.
+        [0, 0x64, 0xff, 0x9b, 0, 1, a, b, 0, c, d, ..] => [a, b, c, d],
+        // RFC 4380 Teredo stores the client's IPv4 in one's complement.
+        [0x20, 0x01, 0, 0, .., a, b, c, d] => [!a, !b, !c, !d],
+        // IPv4-mapped and IPv4-compatible forms.
+        _ => return ip.to_ipv4(),
+    };
+    Some(Ipv4Addr::from(octets))
 }
 
 /// 在 connect 时校验 DNS 结果的 resolver。
@@ -291,7 +282,14 @@ mod tests {
 
     #[test]
     fn redirect_dns_answers_cannot_alias_loopback() {
-        for address in ["127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+        for address in [
+            "127.0.0.2",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:1::",
+        ] {
             let ip = address.parse().unwrap();
             assert!(blocked_dns_answer(ip, true));
             assert!(!blocked_dns_answer(ip, false));
@@ -336,17 +334,34 @@ mod tests {
     }
 
     #[test]
-    fn metadata_ip_detection_covers_mapped_forms() {
+    fn metadata_ip_detection_covers_embedded_forms() {
         for metadata in [
             "169.254.169.254",
             "100.100.100.200",
             "::ffff:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "2002:a9fe:a9fe::",
+            "2001:0:c000:201:0:0:5601:5601",
         ] {
             let ip: IpAddr = metadata.parse().unwrap();
             assert!(is_metadata_ip(ip), "{metadata} should be metadata");
         }
         let normal: IpAddr = "8.8.8.8".parse().unwrap();
         assert!(!is_metadata_ip(normal));
+    }
+
+    #[test]
+    fn local_translation_and_teredo_are_blocked_even_with_public_ipv4() {
+        for address in ["64:ff9b:1:c000:2:a00::", "2001:0:c000:201:0:0:3fff:fdf5"] {
+            let ip = address.parse().unwrap();
+            assert!(!is_metadata_ip(ip));
+            assert!(is_blocked_ip(ip));
+            assert!(blocked_dns_answer(ip, false));
+        }
+        let well_known_nat64 = "64:ff9b::192.0.2.10".parse().unwrap();
+        assert!(!is_blocked_ip(well_known_nat64));
     }
 
     #[test]

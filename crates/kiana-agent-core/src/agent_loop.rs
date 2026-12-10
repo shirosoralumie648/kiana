@@ -46,8 +46,11 @@ use crate::types::{
 };
 
 mod tool_scheduler;
+mod tool_scope;
 mod tool_suggestions;
-use tool_scheduler::{execute_tool_calls, wait_or_cancel};
+use tool_scheduler::{execute_tool_calls, wait_or_cancel, wait_or_cancel_with_grace};
+use tool_scope::PrepaidToolUsage;
+pub use tool_scope::ToolExecutionScope;
 use tool_suggestions::unknown_tool_message;
 
 // ---------------------------------------------------------------------------
@@ -889,6 +892,7 @@ fn with_tool_changes(message: &AgentMessage, changes: &ToolStateChanges) -> Agen
 struct ExecutedToolCallBatch {
     /// 按源顺序排列的工具结果消息，与 assistant 消息里 toolCall 的顺序一致。
     messages: Vec<ToolResultMessage>,
+    prepaid: Vec<PrepaidToolUsage>,
     /// Whether every tool requested an early return.
     terminate: bool,
     /// Steering received between execution groups.
@@ -1051,8 +1055,19 @@ pub async fn run_tool_call(
                 tool,
                 args,
             };
-            let executed =
-                execute_prepared_tool_call(&prepared, options.signal.clone(), &on_update).await;
+            let parent_scope = ToolExecutionScope::current();
+            let scope = ToolExecutionScope::new(
+                prepared.tool_call().id.clone(),
+                Arc::new(assistant_message.clone()),
+                Arc::new(options.context.clone()),
+                hooks.clone(),
+                parent_scope.as_ref().and_then(ToolExecutionScope::budget),
+            );
+            let executed = ToolExecutionScope::run(
+                Some(scope.clone()),
+                execute_prepared_tool_call(&prepared, options.signal.clone(), &on_update),
+            )
+            .await;
             let finalized = finalize_executed_tool_call(
                 &options.context,
                 &assistant_message,
@@ -1062,6 +1077,11 @@ pub async fn run_tool_call(
                 options.signal.clone(),
             )
             .await;
+            if let Some(parent) = parent_scope
+                && let Some(usage) = finalized.result.usage.as_ref()
+            {
+                parent.credit_forwarded_usage(usage, scope.prepaid(Some(usage)));
+            }
             AgentToolCallOutcome {
                 tool_call: finalized.tool_call,
                 result: finalized.result,
@@ -1110,6 +1130,7 @@ async fn fail_tool_calls_from_truncated_message(
     }
     ExecutedToolCallBatch {
         messages,
+        prepaid: Vec::new(),
         terminate: false,
         steering_messages: Vec::new(),
         skipped_by_steering_from: None,
@@ -1555,7 +1576,7 @@ async fn execute_prepared_tool_call(
                 .await
         })
         .catch_unwind();
-        let result = match wait_or_cancel(execution, signal.as_ref()).await {
+        let result = match wait_or_cancel_with_grace(execution, signal.as_ref()).await {
             Some(Ok(result)) => result.map_err(|error| error.message),
             Some(Err(_)) => Err("Tool execution panicked".to_owned()),
             None => Err("Operation aborted".to_owned()),
@@ -1573,8 +1594,10 @@ async fn execute_prepared_tool_call(
     };
     // 执行与更新派发并发推进：更新在工具运行期间送达，而不是 settle 后集中补发。
     let drain = AssertUnwindSafe(drain_tool_updates(updates.clone())).catch_unwind();
-    let ((result, duration_ms), drained) =
-        tokio::join!(executor_future, wait_or_cancel(drain, signal.as_ref()));
+    let ((result, duration_ms), drained) = tokio::join!(
+        executor_future,
+        wait_or_cancel_with_grace(drain, signal.as_ref())
+    );
     if matches!(drained, Some(Err(_))) {
         tracing::warn!(tool = %tool_call.name, "Tool update sink panicked");
     }

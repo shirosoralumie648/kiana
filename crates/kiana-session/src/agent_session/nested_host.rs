@@ -281,52 +281,12 @@ impl NestedToolCallHost for SessionNestedHost {
                 tools: Some(state.tools),
             };
 
-            // before/after 钩子与模型发起的调用共享同一实现（带 `parentToolCallId`）。
-            let before_core = self.core.clone();
-            let before_parent = parent.clone();
-            let before_tool_call: Option<kiana_agent_core::types::BeforeToolCallFn> = Some(
-                Arc::new(move |context, _signal| {
-                    let core = before_core.clone();
-                    let parent = before_parent.clone();
-                    Box::pin(async move {
-                        match dispatch_local(async move {
-                            match core.upgrade() {
-                                Some(core) => core.before_tool_call(context, Some(parent)).await,
-                                None => None,
-                            }
-                        })
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Some(kiana_agent_core::types::BeforeToolCallResult {
-                                block: Some(true),
-                                reason: Some(
-                                    "permission context unavailable: session runtime dispatch failed or is not running"
-                                        .to_string(),
-                                ),
-                                terminate: Some(false),
-                            }),
-                        }
-                    })
-                }),
+            let weak = self.core.clone();
+            let hooks = tool_call_hooks::session_tool_hooks(
+                SessionThreadBridge::bind(),
+                move || weak.upgrade(),
+                Some(parent.clone()),
             );
-            let after_core = self.core.clone();
-            let after_parent = parent.clone();
-            let after_tool_call: Option<kiana_agent_core::types::AfterToolCallFn> =
-                Some(Arc::new(move |context, _signal| {
-                    let core = after_core.clone();
-                    let parent = after_parent.clone();
-                    Box::pin(async move {
-                        dispatch_local(async move {
-                            match core.upgrade() {
-                                Some(core) => core.after_tool_call(context, Some(parent)).await,
-                                None => None,
-                            }
-                        })
-                        .await
-                        .unwrap_or_default()
-                    })
-                }));
 
             let (updates, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let on_update_sink: kiana_agent_core::agent_loop::ToolUpdateSink =
@@ -346,8 +306,8 @@ impl NestedToolCallHost for SessionNestedHost {
                     tools,
                     assistant_message,
                     context,
-                    before_tool_call,
-                    after_tool_call,
+                    before_tool_call: hooks.before_tool_call,
+                    after_tool_call: hooks.after_tool_call,
                     signal,
                     on_update: Some(on_update_sink),
                 },

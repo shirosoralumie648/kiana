@@ -945,6 +945,10 @@ fn parses_nc_shorthand() {
 #[test]
 fn parses_approve() {
     assert_eq!(parse(&["--approve"]).project_trust_override, Some(true));
+    assert_eq!(
+        parse(&["--trust-project"]).project_trust_override,
+        Some(true)
+    );
 }
 
 #[test]
@@ -955,6 +959,10 @@ fn parses_a_shorthand() {
 #[test]
 fn parses_no_approve() {
     assert_eq!(parse(&["--no-approve"]).project_trust_override, Some(false));
+    assert_eq!(
+        parse(&["--no-trust-project"]).project_trust_override,
+        Some(false)
+    );
 }
 
 #[test]

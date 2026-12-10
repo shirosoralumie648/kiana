@@ -68,8 +68,7 @@ use kiana_config::auth::storage::{AuthStorageBackend, FileAuthStorageBackend, Lo
 use kiana_core::config::{APP_NAME, get_agent_dir};
 use kiana_core::mcp_servers::{McpClientRegistration, mcp_namespace};
 use kiana_mcp::auth_provider::{
-    AuthProvider, FetchInit, FetchResponse, McpFetch, McpTransportError, ReqwestFetch,
-    UnauthorizedContext,
+    AuthProvider, McpFetch, McpTransportError, ReqwestFetch, UnauthorizedContext,
 };
 use kiana_mcp::oauth::errors::OAuthFailure;
 use kiana_mcp::oauth::{
@@ -1052,39 +1051,6 @@ impl McpOAuthStateStore for McpOAuthServerStore {
             }
         })
     }
-}
-
-/// `fetch` 加上每次请求 [`OAUTH_REQUEST_TIMEOUT_MS`] 的上限（叠加调用方自己的 signal）。
-///
-/// 超时取 `init.timeout` 与 15 s 的较小值：调用方更紧的预算不被放宽，缺失时补上 15 s。
-/// `init` 里的 `signal` 原样透传，两者在传输层叠加生效。
-struct TimedFetch {
-    inner: Arc<dyn McpFetch>,
-    timeout: Duration,
-}
-
-#[async_trait]
-impl McpFetch for TimedFetch {
-    async fn fetch(
-        &self,
-        url: &Url,
-        mut init: FetchInit,
-    ) -> Result<FetchResponse, McpTransportError> {
-        // 只收紧、不放宽：已有超时更短就保留，没有则用本模块的 15 s 预算。
-        init.timeout = Some(match init.timeout {
-            Some(existing) => existing.min(self.timeout),
-            None => self.timeout,
-        });
-        self.inner.fetch(url, init).await
-    }
-}
-
-/// `timedFetch(fetch = globalThis.fetch)`。
-fn timed_fetch(inner: Arc<dyn McpFetch>) -> Arc<dyn McpFetch> {
-    Arc::new(TimedFetch {
-        inner,
-        timeout: Duration::from_millis(OAUTH_REQUEST_TIMEOUT_MS),
-    })
 }
 
 /// `globalThis.fetch` 的等价物（共享的 reqwest 客户端）。
@@ -2098,6 +2064,9 @@ fn delete_state_key(state: &mut McpOAuthState, key: &str) {
     state.null_keys.retain(|existing| existing != key);
     state.key_order.retain(|existing| existing != key);
 }
+
+mod timed_fetch;
+use timed_fetch::timed_fetch;
 
 #[cfg(test)]
 mod tests;

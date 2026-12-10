@@ -449,6 +449,15 @@ impl Run<'_> {
                 ))
                 .await
         };
+        if let Some(budget) = &self.config.budget {
+            let mut budget = lock(budget);
+            for (index, result) in batch.messages.iter().enumerate() {
+                if let Some(usage) = &result.usage {
+                    let prepaid = batch.prepaid.get(index).copied().unwrap_or_default();
+                    budget.record_usage(&prepaid.deduct(usage));
+                }
+            }
+        }
         let stopped = self.observe_results(calls, &batch.messages, batch.skipped_by_steering_from);
         if timed_out {
             self.mark_time_capped();

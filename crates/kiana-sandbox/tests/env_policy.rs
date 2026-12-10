@@ -57,6 +57,42 @@ fn env_policy_extra_allow_excludes_sensitive_names() {
 }
 
 #[test]
+fn env_policy_removes_proxy_userinfo_and_preserves_explicit_values() {
+    let parent = pairs(&[
+        ("HTTP_PROXY", "http://user:pass@proxy.example:80"),
+        ("https_proxy", "https://user@proxy.example"),
+        ("all_proxy", "socks5://user:p%40ss@[::1]:1080"),
+        ("ALL_PROXY", "user:pass@proxy.example/path://segment"),
+        ("NO_PROXY", "local.example"),
+    ]);
+    let explicit = BTreeMap::from_iter(pairs(&[(
+        "HTTP_PROXY",
+        "http://chosen:credentials@proxy.example:80",
+    )]));
+    let policy = StdioEnvPolicy::default();
+    assert_eq!(
+        sanitized_env(parent.clone(), [], &policy),
+        pairs(&[
+            ("HTTP_PROXY", "http://proxy.example:80"),
+            ("https_proxy", "https://proxy.example"),
+            ("all_proxy", "socks5://[::1]:1080"),
+            ("ALL_PROXY", "proxy.example/path://segment"),
+            ("NO_PROXY", "local.example"),
+        ])
+    );
+    assert_eq!(
+        sanitized_env(parent, &explicit, &policy),
+        pairs(&[
+            ("https_proxy", "https://proxy.example"),
+            ("all_proxy", "socks5://[::1]:1080"),
+            ("ALL_PROXY", "proxy.example/path://segment"),
+            ("NO_PROXY", "local.example"),
+            ("HTTP_PROXY", "http://chosen:credentials@proxy.example:80"),
+        ])
+    );
+}
+
+#[test]
 fn env_policy_keeps_platform_startup_and_enterprise_network_settings() {
     let allowed = [
         "SYSTEMROOT",
@@ -95,6 +131,18 @@ fn env_policy_keeps_platform_startup_and_enterprise_network_settings() {
         "WINDOWS_CREDENTIALS",
         "KIANA_MCP_CUSTOM",
         "PASSWORD",
+        "pgpassword",
+        "MYSQL_PWD",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "MONGODB_URI",
+        "DOCKER_AUTH_CONFIG",
+        "SERVICE_PASS",
+        "SERVICE_AUTH",
+        "SERVICE_PRIVATE",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
     ];
     let mut parent = pairs(&allowed.map(|name| (name, "configured")));
     parent.extend(pairs(&sensitive.map(|name| (name, "secret"))));

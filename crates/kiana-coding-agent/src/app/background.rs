@@ -261,7 +261,8 @@ async fn start_cron_background(
         services.model_runtime.clone(),
         &services.settings_manager.get_global_settings(),
         sandbox,
-    );
+    )
+    .with_settings_source(&services.settings_manager);
 
     let (runner, receiver) = cron_turn_channel();
     let dispatcher = Arc::new(

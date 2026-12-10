@@ -1,6 +1,7 @@
 //! 实现 QuickJS 的 env 与 WASI 导入，并按照原顺序注册到 linker。
 //! 通过 bridge 在 prelude 与宿主之间转发调用、输出和完成消息。
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,8 @@ pub(super) const BRIDGE_NAME: &str = "bridge";
 const ERRNO_SUCCESS: i32 = 0;
 /// WASI 的 `ERRNO_BADF`。
 const ERRNO_BADF: i32 = 8;
+/// WASI 的 `ERRNO_FAULT`。
+const ERRNO_FAULT: i32 = 21;
 /// WASI 的 `ERRNO_NOSYS`。
 const ERRNO_NOSYS: i32 = 52;
 
@@ -372,27 +375,25 @@ fn random_get_import(mut caller: Caller<'_, VmState>, buf_ptr: i32, buf_len: i32
     let Some(memory) = host_memory(&mut caller) else {
         return ERRNO_BADF;
     };
-    let len = buf_len.max(0) as u32;
-    let mut bytes = vec![0u8; len as usize];
-    if let Some(random) = caller.data_mut().random.as_mut() {
+    let Some(range) = random_buffer_range(buf_ptr, buf_len, memory.data_size(&caller)) else {
+        return ERRNO_FAULT;
+    };
+    let (data, state) = memory.data_and_store_mut(&mut caller);
+    let bytes = &mut data[range];
+    if let Some(random) = state.random.as_mut() {
         // 每 4 字节取一个 u32，按小端铺开；最后一组按剩余长度截断。字节序是确定性的
         // 一部分：同样的种子必须给 QuickJS 同样的字节流。
-        let mut index = 0usize;
-        while index < bytes.len() {
-            let value = random.next_u32();
-            for byte in 0..4 {
-                if index + byte >= bytes.len() {
-                    break;
-                }
-                bytes[index + byte] = (value >> (byte * 8)) as u8;
-            }
-            index += 4;
-        }
+        fill_random(bytes, random);
     } else {
-        os_random(&mut bytes);
+        os_random(bytes);
     }
-    let _ = memory.write(&mut caller, wasm_addr(buf_ptr), &bytes);
     ERRNO_SUCCESS
+}
+
+fn random_buffer_range(ptr: i32, len: i32, memory_size: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(ptr).ok()?;
+    let end = start.checked_add(usize::try_from(len).ok()?)?;
+    (end <= memory_size).then_some(start..end)
 }
 
 /// 宿主随机源：unix 读 `/dev/urandom`，其余平台用时钟 + 计数器的 PRNG。
@@ -427,11 +428,13 @@ fn fallback_random(bytes: &mut [u8]) {
         .unwrap_or(0x9e37_79b9_7f4a_7c15);
     let tick = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
     let mut random = Prng::new((nanos ^ tick) as u32);
+    fill_random(bytes, &mut random);
+}
+
+fn fill_random(bytes: &mut [u8], random: &mut Prng) {
     for slot in bytes.chunks_mut(4) {
-        let value = random.next_u32();
-        for (byte, out) in slot.iter_mut().enumerate() {
-            *out = (value >> (byte * 8)) as u8;
-        }
+        let value = random.next_u32().to_le_bytes();
+        slot.copy_from_slice(&value[..slot.len()]);
     }
 }
 
@@ -553,4 +556,20 @@ pub(super) fn install_imports(linker: &mut Linker<VmState>) -> Result<(), StartV
         .func_wrap("wasi_snapshot_preview1", "random_get", random_get_import)
         .map_err(wrap_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random_buffer_range;
+
+    #[test]
+    fn random_buffer_range_stays_within_guest_memory() {
+        assert_eq!(random_buffer_range(8, 4, 12), Some(8..12));
+        assert_eq!(random_buffer_range(12, 0, 12), Some(12..12));
+        assert_eq!(random_buffer_range(-1, 0, 12), None);
+        assert_eq!(random_buffer_range(0, -1, 12), None);
+        assert_eq!(random_buffer_range(13, 0, 12), None);
+        assert_eq!(random_buffer_range(8, 5, 12), None);
+        assert_eq!(random_buffer_range(0, i32::MAX, 12), None);
+    }
 }

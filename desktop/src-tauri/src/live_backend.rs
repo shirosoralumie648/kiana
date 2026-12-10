@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Condvar, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -111,7 +111,14 @@ pub struct LiveHostBackend {
     runtime: Runtime,
     config: SidecarConfig,
     workspace: PathBuf,
-    daemon: Mutex<Option<HttpSidecarSupervisor>>,
+    daemon: Mutex<DaemonState>,
+    daemon_idle: Condvar,
+}
+
+struct DaemonState {
+    supervisor: Option<HttpSidecarSupervisor>,
+    shutdown: bool,
+    stopping: bool,
 }
 
 impl LiveHostBackend {
@@ -137,15 +144,55 @@ impl LiveHostBackend {
             runtime,
             config,
             workspace,
-            daemon: Mutex::new(Some(daemon)),
+            daemon: Mutex::new(DaemonState {
+                supervisor: Some(daemon),
+                shutdown: false,
+                stopping: false,
+            }),
+            daemon_idle: Condvar::new(),
         })
+    }
+
+    fn restart_or_shutdown(&self, shutdown: bool) -> Result<(), ProtocolError> {
+        let old = {
+            let mut daemon = self.daemon.lock().unwrap_or_else(PoisonError::into_inner);
+            daemon.shutdown |= shutdown;
+            let mut daemon = self
+                .daemon_idle
+                .wait_while(daemon, |daemon| daemon.stopping)
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(old) = daemon.supervisor.take() else {
+                return if shutdown {
+                    Ok(())
+                } else {
+                    Err(ProtocolError::new(ErrorCode::NotInitialized))
+                };
+            };
+            daemon.stopping = true;
+            old
+        };
+        self.runtime.block_on(old.stop());
+
+        let mut daemon = self.daemon.lock().unwrap_or_else(PoisonError::into_inner);
+        daemon.stopping = false;
+        self.daemon_idle.notify_all();
+        if !daemon.shutdown {
+            daemon.supervisor = Some(HttpSidecarSupervisor::start(
+                self.runtime.handle(),
+                self.config.clone(),
+            ));
+        } else if !shutdown {
+            return Err(ProtocolError::new(ErrorCode::NotInitialized));
+        }
+        Ok(())
     }
 
     fn daemon_endpoint(&self, timeout: Duration) -> Result<Value, ProtocolError> {
         let ready = self
             .daemon
             .lock()
-            .expect("daemon lock")
+            .unwrap_or_else(PoisonError::into_inner)
+            .supervisor
             .as_ref()
             .ok_or_else(|| ProtocolError::new(ErrorCode::NotInitialized))?
             .endpoint();
@@ -168,17 +215,15 @@ impl LiveHostBackend {
 
 impl Backend for LiveHostBackend {
     fn shutdown(&self) {
-        let mut daemon = self.daemon.lock().expect("daemon lock");
-        if let Some(old) = daemon.take() {
-            self.runtime.block_on(old.stop());
-        }
+        let _ = self.restart_or_shutdown(true);
     }
 
     fn host_status(&self) -> Result<Value, ProtocolError> {
         let status = self
             .daemon
             .lock()
-            .expect("daemon lock")
+            .unwrap_or_else(PoisonError::into_inner)
+            .supervisor
             .as_ref()
             .map(HttpSidecarSupervisor::status);
         let binary = self
@@ -204,17 +249,7 @@ impl Backend for LiveHostBackend {
     }
 
     fn host_restart(&self) -> Result<Value, ProtocolError> {
-        {
-            let mut daemon = self.daemon.lock().expect("daemon lock");
-            let old = daemon
-                .take()
-                .ok_or_else(|| ProtocolError::new(ErrorCode::NotInitialized))?;
-            self.runtime.block_on(old.stop());
-            *daemon = Some(HttpSidecarSupervisor::start(
-                self.runtime.handle(),
-                self.config.clone(),
-            ));
-        }
+        self.restart_or_shutdown(false)?;
         let _ = self.daemon_endpoint(RESTART_READY_WAIT);
         self.host_status()
     }
@@ -223,7 +258,8 @@ impl Backend for LiveHostBackend {
         let tail = self
             .daemon
             .lock()
-            .expect("daemon lock")
+            .unwrap_or_else(PoisonError::into_inner)
+            .supervisor
             .as_ref()
             .map(HttpSidecarSupervisor::stderr_tail)
             .unwrap_or_default();
@@ -250,5 +286,36 @@ impl Backend for LiveHostBackend {
 
     fn get_daemon_endpoint(&self) -> Result<Value, ProtocolError> {
         self.daemon_endpoint(READY_WAIT_TIMEOUT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_recover_from_a_poisoned_daemon_lock() {
+        let backend = LiveHostBackend {
+            runtime: RuntimeBuilder::new_current_thread().build().unwrap(),
+            config: SidecarConfig::new(PathBuf::from("kiana-host")),
+            workspace: PathBuf::new(),
+            daemon: Mutex::new(DaemonState {
+                supervisor: None,
+                shutdown: true,
+                stopping: false,
+            }),
+            daemon_idle: Condvar::new(),
+        };
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _daemon = backend.daemon.lock().unwrap();
+                panic!("poison daemon lock");
+            }))
+            .is_err()
+        );
+        assert_eq!(backend.host_status().unwrap()["state"], "stopped");
+        assert_eq!(backend.logs_tail(1).unwrap()["lines"], json!([]));
+        assert!(backend.host_restart().is_err());
+        backend.shutdown();
     }
 }

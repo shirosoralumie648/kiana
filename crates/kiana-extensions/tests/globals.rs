@@ -768,6 +768,15 @@ fn native_default_denies_process_authority_and_freezes_bridges() {
     );
 }
 
+#[test]
+fn embedding_host_denies_environment_reads_by_default() {
+    let config = kiana_extensions::host_runtime::default_js_host_config(None, None);
+    assert!(!config.capabilities.env_read);
+    let harness = node_harness_with_config(config);
+    assert!(harness.eval::<bool>("process.env.PATH === undefined"));
+    assert_eq!(harness.eval::<i32>("Object.keys(process.env).length"), 0);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn filesystem_checks_cover_sync_and_async_paths_and_virtual_cwd() {
     run_local(async {

@@ -320,7 +320,7 @@ pub struct Args {
     pub tui_mode: Option<TuiMode>,
     /// `--verbose`。
     pub verbose: bool,
-    /// `--approve` / `--no-approve`。
+    /// `--trust-project` / `--no-trust-project` (also `--approve` / `--no-approve`).
     pub project_trust_override: Option<bool>,
     /// `--serve`：启动 daemon 事件服务（SSE / WebSocket / REST），不进入交互/打印模式。
     pub serve: bool,
@@ -1044,9 +1044,9 @@ pub fn parse_args(args: &[String]) -> Args {
             result.serve_token = Some(args[i].clone());
         } else if arg == "--verbose" {
             result.verbose = true;
-        } else if arg == "--approve" || arg == "-a" {
+        } else if matches!(arg, "--trust-project" | "--approve" | "-a") {
             result.project_trust_override = Some(true);
-        } else if arg == "--no-approve" || arg == "-na" {
+        } else if matches!(arg, "--no-trust-project" | "--no-approve" | "-na") {
             result.project_trust_override = Some(false);
         } else if arg == "--offline" {
             result.offline = true;

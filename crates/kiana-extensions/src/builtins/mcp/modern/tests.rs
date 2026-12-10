@@ -181,7 +181,8 @@ struct Wire {
 }
 
 impl Wire {
-    async fn connect(requests: McpRequests) -> Self {
+    async fn connect(requests: Option<McpRequests>) -> Self {
+        let has_ui = requests.is_some();
         let (client, server) = create_in_memory_transport_pair().into_parts();
         let client = Arc::new(client);
         let responder = server.clone();
@@ -224,18 +225,21 @@ impl Wire {
                 on_change: None,
                 log: None,
             },
-            Some(requests),
+            requests,
         );
         tokio::time::timeout(Duration::from_secs(2), connection.get_client())
             .await
             .unwrap()
             .unwrap();
         let initialize = replies.recv().await.unwrap();
-        assert_eq!(
-            initialize["params"]["capabilities"]["elicitation"],
-            json(r#"{"form":{}}"#)
-        );
-        assert_eq!(initialize["params"]["capabilities"]["sampling"], json("{}"));
+        let capabilities = &initialize["params"]["capabilities"];
+        if has_ui {
+            assert_eq!(capabilities["elicitation"], json(r#"{"form":{}}"#));
+            assert_eq!(capabilities["sampling"], json("{}"));
+        } else {
+            assert!(capabilities.get("elicitation").is_none());
+            assert!(capabilities.get("sampling").is_none());
+        }
         Self {
             connection,
             replies,
@@ -266,6 +270,30 @@ impl Wire {
 }
 
 #[tokio::test]
+async fn headless_clients_omit_user_mediated_capabilities() {
+    let requests = McpRequests::start_with(
+        false,
+        || panic!("headless session joined the UI"),
+        || panic!("headless session requested a model"),
+        || panic!("headless session requested a sampler"),
+        CancellationToken::new(),
+    );
+    assert!(requests.is_none());
+    let mut wire = Wire::connect(requests).await;
+    for (method, params) in [
+        ("elicitation/create", FORM),
+        ("sampling/createMessage", SAMPLE),
+    ] {
+        let response = wire.call(method, params).await;
+        assert_eq!(
+            response["error"]["code"],
+            JsonRpcErrorCodes::METHOD_NOT_FOUND
+        );
+    }
+    wire.connection.close().await;
+}
+
+#[tokio::test]
 async fn elicitation_forms_round_trip_and_url_requests_are_declined_without_ui() {
     LocalSet::new()
         .run_until(async {
@@ -289,6 +317,7 @@ async fn elicitation_forms_round_trip_and_url_requests_are_declined_without_ui()
             });
             let for_prompt = ui.clone();
             let requests = McpRequests::start_with(
+                true,
                 move || Some(for_prompt.clone()),
                 || None,
                 || None,
@@ -367,6 +396,7 @@ async fn sampling_round_trip_requires_ui_model_and_user_approval() {
         let ui_for_requests = active_ui.clone();
         let model_for_requests = active_model.clone();
         let requests = McpRequests::start_with(
+            true,
             move || ui_for_requests.lock().unwrap().clone().map(|ui| ui as Arc<dyn ExtensionUiContext>),
             move || model_for_requests.lock().unwrap().clone(),
             move || Some(sampler.clone()),

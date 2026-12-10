@@ -272,6 +272,55 @@ async fn concurrent_permission_cards_share_one_queued_dialog() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn dropped_permission_card_futures_remove_only_their_own_cards() {
+    let _theme = theme();
+    common::run_local(async {
+        let fixture = fixture().await;
+        let ui = context(&fixture.mode);
+        let spawn_card = |command: &'static str| {
+            let ui = Arc::clone(&ui);
+            tokio::task::spawn_local(
+                async move { ui.permission_card(bash_card(command, false)).await },
+            )
+        };
+        let rendered = || fixture.mode.borrow().test_dialog_render(0);
+
+        let active = spawn_card("echo active");
+        common::wait_until(|| rendered().contains("echo active")).await;
+        let queued = spawn_card("echo queued");
+        common::wait_until(|| rendered().contains("Approval 1/2")).await;
+        let next = spawn_card("echo next");
+        common::wait_until(|| rendered().contains("Approval 1/3")).await;
+
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        common::wait_until(|| rendered().contains("Approval 1/2")).await;
+        assert!(rendered().contains("echo active"));
+        assert!(!active.is_finished());
+
+        fixture.mode.borrow_mut().test_send_to_top_dialog("\t");
+        assert!(rendered().contains("Enter to send"));
+        active.abort();
+        assert!(active.await.unwrap_err().is_cancelled());
+        common::wait_until(|| rendered().contains("echo next")).await;
+        assert!(rendered().contains("Approval 1/1"));
+        assert!(!rendered().contains("Enter to send"));
+        assert!(!next.is_finished());
+        fixture.mode.borrow_mut().test_send_to_top_dialog("\r");
+        assert_eq!(next.await.unwrap(), Some(PermissionCardChoice::AllowOnce));
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 0).await;
+
+        let last = spawn_card("echo last");
+        common::wait_until(|| rendered().contains("echo last")).await;
+        last.abort();
+        assert!(last.await.unwrap_err().is_cancelled());
+        common::wait_until(|| fixture.mode.borrow().test_dialog_count() == 0).await;
+        assert_eq!(fixture.mode.borrow().test_editor_slot_child_count(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn escape_rejects_the_card_and_closes_the_dialog() {
     let _theme = theme();
     common::run_local(async {

@@ -53,22 +53,71 @@ pub const DEFAULT_ENV_ALLOWLIST: &[&str] = &[
     "CARGO_HTTP_CAINFO",
 ];
 
-/// 名字是否命中默认敏感模式：`*_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` /
-/// `*_CREDENTIAL*`。
-///
-/// 比较前统一转大写，因此 `openai_api_key` 也会被剥离。这些变量即便匹配了白名单
-/// （理论上不会，白名单里没有敏感名）也不继承，显式配置的 `env` 是唯一覆盖方式。
+/// Match inherited credential names case-insensitively, including variables in the allowlist.
 pub fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "KEY" | "TOKEN" | "SECRET" | "PASSWORD" | "CREDENTIAL" | "CREDENTIALS"
-    ) || upper.starts_with("KIANA_MCP_")
-        || upper.contains("_KEY")
-        || upper.contains("_TOKEN")
-        || upper.contains("_SECRET")
-        || upper.contains("_PASSWORD")
-        || upper.contains("_CREDENTIAL")
+    upper.starts_with("KIANA_MCP_")
+        || [
+            "_KEY",
+            "_TOKEN",
+            "_SECRET",
+            "_PASSWORD",
+            "_CREDENTIAL",
+            "_PRIVATE",
+        ]
+        .iter()
+        .any(|part| upper.contains(part))
+        || ["_PASS", "_AUTH", "_PROXY_USER", "_PROXY_USERNAME"]
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+        || matches!(
+            upper.as_str(),
+            "KEY"
+                | "API_KEY"
+                | "TOKEN"
+                | "SECRET"
+                | "PASS"
+                | "PASSWORD"
+                | "AUTH"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "PGPASSWORD"
+                | "MYSQL_PWD"
+                | "DATABASE_URL"
+                | "REDIS_URL"
+                | "MONGODB_URI"
+                | "DOCKER_AUTH_CONFIG"
+                | "PROXY_USER"
+                | "PROXY_USERNAME"
+        )
+}
+
+/// Remove userinfo from an inherited proxy value while preserving its endpoint.
+pub fn redact_proxy_credentials(name: &str, value: &str) -> Option<String> {
+    let upper = name.to_ascii_uppercase();
+    if upper != "PROXY" && (!upper.ends_with("_PROXY") || upper == "NO_PROXY") {
+        return None;
+    }
+    let authority_start = value
+        .find("://")
+        .filter(|index| {
+            let scheme = value[..*index].trim_start();
+            scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        })
+        .map_or(0, |index| index + 3);
+    let rest = &value[authority_start..];
+    let authority = rest.trim_start_matches(['/', '\\']);
+    let authority_end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let userinfo_end = authority[..authority_end].rfind('@')?;
+    let prefix_end = value.len() - authority.len();
+    Some(format!(
+        "{}{}",
+        &value[..prefix_end],
+        &authority[userinfo_end + 1..]
+    ))
 }
 
 /// 名字是否属于默认白名单（`LC_*` 按前缀、其余精确匹配）。
@@ -121,11 +170,18 @@ pub fn sanitized_env<'a>(
     policy: &StdioEnvPolicy,
 ) -> Vec<(String, String)> {
     let explicit: Vec<_> = explicit.into_iter().collect();
-    let inherited = parent.into_iter().filter(|(key, _)| {
-        policy.allows(key)
-            && !is_sensitive_env_name(key)
-            && !explicit.iter().any(|(name, _)| env_names_match(name, key))
-    });
+    let inherited = parent
+        .into_iter()
+        .filter(|(key, _)| {
+            policy.allows(key)
+                && !is_sensitive_env_name(key)
+                && !crate::hardening::is_injection_env(key.as_ref())
+                && !explicit.iter().any(|(name, _)| env_names_match(name, key))
+        })
+        .map(|(key, value)| {
+            let value = redact_proxy_credentials(&key, &value).unwrap_or(value);
+            (key, value)
+        });
     inherited
         .chain(
             explicit

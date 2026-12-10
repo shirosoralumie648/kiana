@@ -14,7 +14,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 from urllib.parse import urlencode, urlsplit
 
 
@@ -271,19 +270,8 @@ def main(binary):
                 assert line == (json.dumps(expected, separators=(",", ":")) + "\n").encode(), line
                 print("PASS exact real-process handshake and non-loopback bind rejection")
                 client = Client(ready, token)
-                pairing = None
-                deadline = time.monotonic() + 5
-                while pairing is None and time.monotonic() < deadline:
-                    log_head = os.pread(diagnostics.fileno(), 65536, 0)
-                    pairing = re.search(rb"Daemon pairing code \(valid for 60 seconds\): ([a-f0-9]+)", log_head)
-                    if pairing is None:
-                        time.sleep(0.01)
-                assert pairing, "daemon did not offer a pairing code"
-                credential = {"code": pairing[1].decode()}
-                assert client.request("POST", "/pair", 200, credential, auth=False,
-                                      Origin=ready["base_url"])["result"]["client_id"]
-                client.request("POST", "/pair", 403, credential, auth=False, Origin=ready["base_url"])
-                print("PASS local pairing and single-use code")
+                client.request("POST", "/pair", 403, {"code": "invalid"}, auth=False,
+                               Origin=ready["base_url"])
                 space = check_workspace(client, root, temp)
                 check_control(client, space)
                 check_streams_and_git(client, repo)
@@ -298,7 +286,9 @@ def main(binary):
                         process.wait()
                         raise
                 diagnostics.seek(0)
-                assert token.encode() not in diagnostics.read()
+                stderr = diagnostics.read()
+                assert token.encode() not in stderr
+                assert b"pairing code" not in stderr.lower()
                 assert process.stdout.read() == b""
 
 

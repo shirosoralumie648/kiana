@@ -115,8 +115,9 @@
   --serve-addr <host:port>       Daemon listen address (default 127.0.0.1:0)
   --serve-token <token>          Override the auto-generated daemon bearer token
   --serve-control                Enable paired desktop host control
-  --approve, -a                  Trust project-local files for this run
-  --no-approve, -na              Ignore project-local files for this run
+  --trust-project, --approve, -a Trust files in the starting project
+  --no-trust-project, --no-approve, -na
+                                 Ignore files in the starting project
   --offline                      Disable startup network operations (same as KIANA_OFFLINE=1)
   --                             End option parsing; treat remaining arguments as messages/files
   --help, -h                     Show this help

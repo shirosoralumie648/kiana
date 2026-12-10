@@ -666,6 +666,9 @@ enum UiRequest {
         token: u64,
         request: PermissionCardRequest,
     },
+    CancelPermissionCard {
+        token: u64,
+    },
     /// 提问的响应端与请求一起移交 UI 线程。
     AskUser {
         token: u64,
@@ -1045,11 +1048,18 @@ impl ExtensionUiContext for InteractiveUiContext {
             // `agent_session::run_on_session_thread` 进入 UI 线程）。
             let (tx, rx) = tokio::sync::oneshot::channel();
             let token = next_token();
-            let _ = sender.send(UiMessage::Dialog(
-                token,
-                Responder::PermissionCard(tx),
-                UiRequest::PermissionCard { token, request },
-            ));
+            sender
+                .send(UiMessage::Dialog(
+                    token,
+                    Responder::PermissionCard(tx),
+                    UiRequest::PermissionCard { token, request },
+                ))
+                .ok()?;
+            let _close = super::lifecycle::Cleanup::new(move || {
+                let _ = sender.send(UiMessage::Request(UiRequest::CancelPermissionCard {
+                    token,
+                }));
+            });
             rx.await.unwrap_or(None)
         })
     }
@@ -1700,6 +1710,18 @@ impl InteractiveMode {
                 message: translator.t("approval.title", &[]),
             }),
         );
+    }
+
+    fn cancel_permission_card(&mut self, token: u64) {
+        let queue = UI_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.responders.shift_remove(&token)?;
+            state.approval_queue.clone()
+        });
+        if let Some(queue) = queue {
+            queue.borrow_mut().cancel(token);
+            self.request_render();
+        }
     }
 
     fn ask_user_queue(&self) -> Option<SharedComponent> {
@@ -2718,6 +2740,9 @@ async fn run_ui_loop(
 ) {
     while let Some(message) = receiver.recv().await {
         let message = match message {
+            UiMessage::Dialog(_, Responder::PermissionCard(reply), _) if reply.is_closed() => {
+                continue;
+            }
             UiMessage::Dialog(token, responder, request) => {
                 store_responder(token, responder);
                 UiMessage::Request(request)
@@ -2832,7 +2857,8 @@ fn respond_request_default(request: UiRequest) {
         | UiRequest::Input { token, .. }
         | UiRequest::Editor { token, .. }
         | UiRequest::CustomStart { token, .. }
-        | UiRequest::PermissionCard { token, .. } => {
+        | UiRequest::PermissionCard { token, .. }
+        | UiRequest::CancelPermissionCard { token } => {
             let responder =
                 UI_STATE.with(|state| state.borrow_mut().responders.shift_remove(&token));
             if let Some(responder) = responder {
@@ -3017,9 +3043,8 @@ fn process_request(
                 let _ = sender_for_ready.send(UiMessage::Event(UiEvent::CustomReady));
             });
         }
-        UiRequest::PermissionCard { token, request } => {
-            mode.begin_permission_card(token, request);
-        }
+        UiRequest::PermissionCard { token, request } => mode.begin_permission_card(token, request),
+        UiRequest::CancelPermissionCard { token } => mode.cancel_permission_card(token),
         UiRequest::AskUser {
             token,
             request,

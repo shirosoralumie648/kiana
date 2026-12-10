@@ -1362,7 +1362,7 @@ impl AvailableThemes {
 
 /// TS: `getAvailableThemes()`。
 ///
-/// 等价于 [`get_available_themes_with_paths`] 的 name 列（包括同样的 panic 行为）。
+/// 等价于 [`get_available_themes_with_paths`] 的 name 列。
 pub fn get_available_themes() -> Vec<String> {
     get_available_themes_with_paths()
         .into_iter()
@@ -1380,11 +1380,7 @@ pub fn get_available_themes() -> Vec<String> {
 /// `get_themes_dir()` 下的 `<name>.json`，不做存在性检查；`system` 的 `path` 是 `None`。
 /// 自定义文件的文件名只用于筛 `.json`，显示名取主题内容里的 `name`（空名跳过）。
 ///
-/// # Panics
-///
-/// 自定义主题目录存在但无法读取时（TS 的 `fs.readdirSync()` 抛 `ENOTDIR` / `EACCES`）。
-/// 返回类型冻结为 `Vec<ThemeInfo>`，无法返回错误，panic 载荷消息与 Node 的
-/// `error.message` 逐字相同，这条文案是当前稳定契约，改动需同步测试。
+/// 自定义主题目录无法读取时，仍返回系统、内置和已注册的主题。
 pub fn get_available_themes_with_paths() -> Vec<ThemeInfo> {
     let themes_dir = get_themes_dir();
     let mut result: Vec<ThemeInfo> = Vec::new();
@@ -1408,10 +1404,7 @@ pub fn get_available_themes_with_paths() -> Vec<ThemeInfo> {
             },
         );
     }
-    // TS: `getCustomThemeInfos()` 让 `readdirSync` 的错误直接抛出（调用方、例如主题选择器
-    // 会看到异常）。公开签名返回 Vec，无法返回错误：用 panic 承载同一条 Node 错误消息。
-    let custom_themes = get_custom_theme_infos().unwrap_or_else(|error| panic!("{error}"));
-    for info in custom_themes {
+    for info in get_custom_theme_infos().unwrap_or_default() {
         add_theme_info(&mut result, &mut seen, info);
     }
     for (name, theme) in lock(&REGISTERED_THEMES).iter() {
@@ -1452,11 +1445,7 @@ fn add_theme_info(result: &mut Vec<ThemeInfo>, seen: &mut HashSet<String>, info:
 /// 文件名只用于 `ends_with(".json")` 过滤（区分大小写）；条目名来自主题内容里的 `name`
 /// （缺失或空串的条目跳过），`load_theme_from_path()` 失败的条目也跳过。
 ///
-/// TS 的 `fs.readdirSync()` 在目录存在但不可读（EACCES，或路径是文件时的 ENOTDIR）时抛出，
-/// `getAvailableThemesWithPaths()` 把错误原样传给调用方。公开签名（spec §5.2）返回
-/// `Vec<ThemeInfo>`，无法表达错误，因此由 [`get_available_themes_with_paths`] 用 panic 复刻
-/// 这次抛出，panic 消息逐字等于 Node 的 `error.message`（`Error.message` 即
-/// `ENOTDIR: not a directory, scandir '<path>'`）。目录不存在时与 TS 一样直接返回空。
+/// 目录不可读时返回文件系统错误，目录不存在时返回空列表。
 fn get_custom_theme_infos() -> Result<Vec<ThemeInfo>, ThemeError> {
     let custom_themes_dir = get_custom_themes_dir();
     let mut result = Vec::new();

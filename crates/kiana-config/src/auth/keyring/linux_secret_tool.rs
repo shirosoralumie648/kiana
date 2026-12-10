@@ -28,11 +28,33 @@ fn lookup_result(output: Output) -> Result<Option<String>, KeyringError> {
     if missing(&output) {
         return Ok(None);
     }
-    Err(KeyringError::exit_failure(&output))
+    Err(exit_failure(&output))
 }
 
 fn missing(output: &Output) -> bool {
     output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty()
+}
+
+fn exit_failure(output: &Output) -> KeyringError {
+    // A live but locked service may still hold credentials. Keep this distinct from
+    // an unavailable service so auto storage cannot report a successful deletion.
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    let locked = stderr.lines().any(|line| {
+        let words = || line.split(|c: char| !c.is_ascii_alphabetic());
+        line.contains("org.freedesktop.secret.error.islocked")
+            || line.contains("cannot unlock")
+            || line.contains("failed to unlock")
+            || line.contains("unable to unlock")
+            || (words().any(|word| matches!(word, "collection" | "keyring" | "prompt"))
+                && words().any(|word| word == "locked"))
+            || (words().any(|word| word == "prompt")
+                && words().any(|word| matches!(word, "dismissed" | "cancelled" | "canceled")))
+    });
+    if locked {
+        KeyringError::Locked
+    } else {
+        KeyringError::exit_failure(output)
+    }
 }
 
 #[async_trait]
@@ -61,7 +83,7 @@ impl KeyringBackend for LinuxSecretTool {
         if output.status.success() {
             Ok(())
         } else {
-            Err(KeyringError::exit_failure(&output))
+            Err(exit_failure(&output))
         }
     }
 
@@ -76,7 +98,7 @@ impl KeyringBackend for LinuxSecretTool {
         if output.status.success() || missing(&output) {
             Ok(())
         } else {
-            Err(KeyringError::exit_failure(&output))
+            Err(exit_failure(&output))
         }
     }
 }
@@ -102,20 +124,83 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn lookup_distinguishes_a_missing_entry_from_a_dbus_failure() {
+    fn failed_output(stderr: &str) -> Output {
         use std::os::unix::process::ExitStatusExt;
 
-        let mut output = Output {
+        Output {
             status: std::process::ExitStatus::from_raw(1 << 8),
             stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
-        assert_eq!(lookup_result(output.clone()), Ok(None));
-        output.stderr = b"secret-tool: Cannot connect to D-Bus".to_vec();
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_distinguishes_missing_unavailable_and_locked() {
+        assert_eq!(lookup_result(failed_output("")), Ok(None));
         assert_eq!(
-            lookup_result(output).unwrap_err().code(),
+            lookup_result(failed_output("secret-tool: Cannot connect to D-Bus"))
+                .unwrap_err()
+                .code(),
             "keyring_unavailable"
         );
+        for stderr in [
+            "secret-tool: The collection is locked",
+            "secret-tool: Cannot search a locked keyring",
+            "GDBus.Error:org.freedesktop.Secret.Error.IsLocked: error",
+            "secret-tool: Cannot unlock the login collection",
+            "secret-tool: The unlock prompt was dismissed",
+            "secret-tool: The keyring prompt is locked",
+        ] {
+            let output = failed_output(stderr);
+            assert_eq!(exit_failure(&output), KeyringError::Locked, "{stderr}");
+            assert_eq!(lookup_result(output), Err(KeyringError::Locked), "{stderr}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn locked_secret_tool_prevents_auto_delete_from_changing_plaintext() {
+        use std::sync::Arc;
+
+        use kiana_ai::auth::types::CredentialStore;
+
+        struct LockedSecretTool;
+
+        #[async_trait]
+        impl KeyringBackend for LockedSecretTool {
+            fn name(&self) -> &str {
+                "secret-tool"
+            }
+
+            async fn get(&self, _: &KeyringKey) -> Result<Option<String>, KeyringError> {
+                lookup_result(failed_output(
+                    "secret-tool: The unlock prompt was dismissed",
+                ))
+            }
+
+            async fn set(&self, _: &KeyringKey, _: &str) -> Result<(), KeyringError> {
+                panic!("the locked snapshot must stop deletion before a write")
+            }
+
+            async fn delete(&self, _: &KeyringKey) -> Result<(), KeyringError> {
+                panic!("the locked snapshot must stop deletion before a clear")
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("auth.json");
+        let original = r#"{"test-provider":{"type":"api_key","key":"fixture"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let storage =
+            super::super::AutoAuthStorage::new(path.to_str().unwrap(), Arc::new(LockedSecretTool));
+
+        let error = storage
+            .delete("test-provider", Default::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.error_code.as_deref(), Some("keyring_locked"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 }

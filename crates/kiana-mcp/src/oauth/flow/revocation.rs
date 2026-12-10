@@ -8,9 +8,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::auth_provider::{
-    FetchBody, FetchInit, JsHeaders, MAX_HTTP_ERROR_BODY_BYTES, McpFetch, validate_remote_target,
-};
+use crate::auth_provider::{FetchBody, FetchInit, JsHeaders, MAX_HTTP_ERROR_BODY_BYTES, McpFetch};
 use crate::jsonrpc::is_object;
 use crate::oauth::discovery::{
     DiscoverAuthorizationServerOptions, DiscoverOAuthServerInfoOptions,
@@ -94,7 +92,8 @@ pub async fn revoke_token(
         .or_else(|| metadata.and_then(|meta| meta.revocation_endpoint()))
         .ok_or_else(missing_revocation_endpoint)?;
     let url = secure_endpoint(new_url(endpoint, "revocation_endpoint")?.as_str())?;
-    validate_remote_target(&source, &url).map_err(OAuthFailure::type_error)?;
+    let fetch = options.token.fetch.clone().unwrap_or_else(default_fetch);
+    fetch.validate_target(&source, &url).await?;
 
     let mut headers = JsHeaders::from_pairs([
         ("Accept", "application/json"),
@@ -123,7 +122,6 @@ pub async fn revoke_token(
         }
     }
 
-    let fetch = options.token.fetch.clone().unwrap_or_else(default_fetch);
     let init = FetchInit::with_method(Method::POST)
         .with_headers(headers)
         .with_body(FetchBody::Form(params))
@@ -324,8 +322,9 @@ async fn resolve_revocation_server_info(
             .await?
             .filter(|state| !state.authorization_server_url.is_empty())
     {
-        validate_remote_target(source, &secure_endpoint(&cached.authorization_server_url)?)
-            .map_err(OAuthFailure::type_error)?;
+        fetch
+            .validate_target(source, &secure_endpoint(&cached.authorization_server_url)?)
+            .await?;
         let metadata = match cached.authorization_server_metadata {
             Some(metadata) => Some(metadata),
             None => {

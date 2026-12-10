@@ -356,13 +356,13 @@ pub(super) async fn prepare_worktree(
         )
         .await
         {
-            Ok((path, trusted, lease)) => {
+            Ok((path, inherited_trust, lease)) => {
                 if let Err(error) = std::env::set_current_dir(&path) {
                     output.write_line_stderr(&format!("Error: could not enter worktree: {error}"));
                     return Err(CliExit::new(1));
                 }
                 parsed.project_trust_override =
-                    Some(trusted && parsed.project_trust_override != Some(false));
+                    Some(inherited_trust && parsed.project_trust_override != Some(false));
                 (
                     path.to_string_lossy().into_owned(),
                     Some(crate::worktree_cli::RestoreDirectory(

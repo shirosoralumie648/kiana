@@ -18,49 +18,13 @@ impl Core {
         self.registry_id.store(session_id as u64, Ordering::SeqCst);
         let bridge = SessionThreadBridge::bind();
 
-        let before_bridge = bridge.clone();
-        self.agent
-            .set_before_tool_call(Some(Arc::new(move |context, _signal| {
-                let bridge = before_bridge.clone();
-                Box::pin(async move {
-                    // The authorization hook records its own denial when the run is cancelled.
-                    match bridge
-                        .dispatch_detached(move || async move {
-                            match lookup_core(session_id) {
-                                Some(core) => core.before_tool_call(context, None).await,
-                                None => None,
-                            }
-                        })
-                        .await
-                    {
-                        // 授权链路的桥不可用时必须 fail-closed；`None` 在 agent loop 里
-                        // 表示“没有 block”，不能用来表达执行环境失败。
-                        Ok(result) => result,
-                        Err(error) => Some(kiana_agent_core::types::BeforeToolCallResult {
-                            block: Some(true),
-                            reason: Some(format!("permission context unavailable: {error}")),
-                            terminate: Some(false),
-                        }),
-                    }
-                })
-            })));
-        let after_bridge = bridge.clone();
-        self.agent
-            .set_after_tool_call(Some(Arc::new(move |context, _signal| {
-                let bridge = after_bridge.clone();
-                Box::pin(async move {
-                    bridge
-                        .dispatch_detached(move || async move {
-                            match lookup_core(session_id) {
-                                Some(core) => core.after_tool_call(context, None).await,
-                                None => None,
-                            }
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                })
-            })));
+        let hooks = tool_call_hooks::session_tool_hooks(
+            bridge.clone(),
+            move || lookup_core(session_id),
+            None,
+        );
+        self.agent.set_before_tool_call(hooks.before_tool_call);
+        self.agent.set_after_tool_call(hooks.after_tool_call);
 
         // finishTurn：turn_end 边界。
         let previous_finish_turn = self.agent.finish_turn();

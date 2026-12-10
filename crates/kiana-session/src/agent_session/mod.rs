@@ -820,6 +820,7 @@ mod startup_recovery;
 mod subagent;
 pub mod telemetry_settings;
 mod tool_bridge;
+mod tool_call_hooks;
 mod tool_loadout;
 mod tool_policy;
 mod work_api;

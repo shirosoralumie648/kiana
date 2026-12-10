@@ -2185,6 +2185,55 @@ async fn run_flow_discovers_registers_and_redirects() {
 }
 
 #[tokio::test]
+async fn oauth_flow_accepts_private_endpoints_when_the_configured_source_allows_them() {
+    struct PrivateEndpointFetch(Arc<MockFetch>);
+
+    #[async_trait]
+    impl McpFetch for PrivateEndpointFetch {
+        async fn fetch(
+            &self,
+            url: &Url,
+            init: FetchInit,
+        ) -> Result<FetchResponse, McpTransportError> {
+            self.0.fetch(url, init).await
+        }
+
+        async fn validate_target(
+            &self,
+            source: &Url,
+            target: &Url,
+        ) -> Result<(), McpTransportError> {
+            assert_eq!(source.host_str(), Some("mcp.internal.example"));
+            assert!(matches!(
+                target.host_str(),
+                Some("mcp.internal.example" | "10.0.0.2")
+            ));
+            Ok(())
+        }
+    }
+
+    let server = "https://mcp.internal.example/mcp";
+    let origin = "https://10.0.0.2";
+    let fetch = MockFetch::new(oauth_routes(origin, server));
+    let provider = TestProvider::new();
+    provider.update(|state| state.can_save_client = true);
+    let options = OAuthFlowOptions {
+        server_url: server.to_owned(),
+        fetch: Some(Arc::new(PrivateEndpointFetch(fetch.clone()))),
+        ..OAuthFlowOptions::default()
+    };
+    assert_eq!(
+        run_flow(&provider, &options).await.unwrap(),
+        OAuthFlowResult::Redirect
+    );
+    assert_eq!(
+        provider.authorization_url().unwrap().host_str(),
+        Some("10.0.0.2")
+    );
+    assert_eq!(fetch.requests().len(), 3);
+}
+
+#[tokio::test]
 async fn run_flow_uses_a_configured_metadata_document_without_caching_discovery() {
     let server = "https://mcp.example/mcp";
     let fetch = MockFetch::new(|request| match request.path().as_str() {

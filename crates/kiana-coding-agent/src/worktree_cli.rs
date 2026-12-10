@@ -17,7 +17,7 @@ use kiana_session::integrations::{
     },
     worktree::{
         CreateWorktreeOptions, ManagedWorktrees, SweepEntry, SweepOptions, SweepReason,
-        WorktreeStatus, lease, validate_worktree_name,
+        WorktreeStatus, inherit_project_trust, lease, validate_worktree_name,
     },
 };
 use kiana_session::subagent::isolation::WorkspaceOwnership;
@@ -82,7 +82,7 @@ fn configuration(
     repo: &RepositoryIdentity,
     agent_dir: &Path,
     no_config: bool,
-) -> Result<(GitWorktreeSettings, bool), String> {
+) -> Result<GitWorktreeSettings, String> {
     let root = repo.primary_root.to_string_lossy();
     let agent_dir = agent_dir.to_string_lossy();
     let trusted = !no_config
@@ -111,7 +111,7 @@ fn configuration(
     {
         worktree.branch_prefix = "kiana-worktree-".to_owned();
     }
-    Ok((worktree, trusted))
+    Ok(worktree)
 }
 
 pub(crate) async fn prepare_startup(
@@ -121,7 +121,7 @@ pub(crate) async fn prepare_startup(
     no_config: bool,
 ) -> Result<(PathBuf, bool, File), String> {
     let repo = repository(cwd)?;
-    let (settings, trusted) = configuration(&repo, agent_dir, no_config)?;
+    let settings = configuration(&repo, agent_dir, no_config)?;
     let git = SystemGitRunner::default();
     let cancel = CancellationToken::new();
     let trees = ManagedWorktrees::open(cwd, &git, &settings)?;
@@ -129,6 +129,12 @@ pub(crate) async fn prepare_startup(
         create_or_select(&trees, (!name.is_empty()).then_some(name), false, &cancel).await?;
     let lease = lease(&entry, false)?;
     update_sidecar(&entry, now_ms())?;
+    let store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
+    let trusted = !no_config
+        && matches!(
+            inherit_project_trust(&store, &repo.primary_root, &entry.workspace_root),
+            Ok(true)
+        );
     Ok((entry.workspace_root, trusted, lease))
 }
 
@@ -421,7 +427,7 @@ async fn execute(args: &[String]) -> Result<(Value, bool), (i32, String)> {
     }
     let cwd = std::env::current_dir().map_err(|error| runtime(error.to_string()))?;
     let repo = repository(&cwd).map_err(runtime)?;
-    let (settings, _) = configuration(&repo, &get_agent_dir(), false).map_err(runtime)?;
+    let settings = configuration(&repo, &get_agent_dir(), false).map_err(runtime)?;
     let git = SystemGitRunner::default();
     let trees = ManagedWorktrees::open(&cwd, &git, &settings).map_err(runtime)?;
     let cancel = CancellationToken::new();

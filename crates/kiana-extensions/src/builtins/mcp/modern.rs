@@ -64,11 +64,13 @@ enum Prompt {
 impl McpRequests {
     pub(super) fn start(
         context: &Arc<dyn ExtensionContextApi>,
+        has_ui: bool,
         override_sampler: Option<McpSamplingFn>,
         session: CancellationToken,
-    ) -> Self {
+    ) -> Option<Self> {
         let host = McpSession::from_context(context);
         Self::start_with(
+            has_ui,
             {
                 let host = host.clone();
                 move || host.as_ref().and_then(McpSession::ui)
@@ -89,11 +91,15 @@ impl McpRequests {
     }
 
     fn start_with(
+        has_ui: bool,
         active_ui: impl Fn() -> Option<Arc<dyn ExtensionUiContext>> + 'static,
         active_model: impl Fn() -> Option<Model> + 'static,
         active_sampler: impl Fn() -> Option<McpSamplingFn> + 'static,
         session: CancellationToken,
-    ) -> Self {
+    ) -> Option<Self> {
+        if !has_ui {
+            return None;
+        }
         let (prompts, mut receiver) = mpsc::channel(16);
         let cancelled = session.clone();
         // Dialog futures are local. Process approvals in arrival order and resolve UI at request time.
@@ -139,7 +145,7 @@ impl McpRequests {
                 }
             }
         });
-        Self { prompts, session }
+        Some(Self { prompts, session })
     }
 
     pub(super) fn attach(&self, server: &str, client: &McpClient) {

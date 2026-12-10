@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use kiana_codemode::runtime::inline::{InlineCodemodeSandbox, InlineCodemodeSandboxOptions};
-use kiana_codemode::runtime::protocol::VmStartData;
+use kiana_codemode::runtime::protocol::{VmStartData, VmToolInfo};
 use kiana_codemode::runtime::remote::{
     CodemodeRemote, CodemodeRemoteExchange, CodemodeRemoteMessage, CodemodeRemoteReply,
     CodemodeRemoteRequest, CodemodeServeOptions, RemoteCodemodeSandbox,
@@ -569,4 +569,82 @@ async fn defers_remote_exchanges_until_the_script_yields() {
         !exchanges.lock().expect("exchanges").is_empty(),
         "the buffered output and the terminal message must be exchanged once the VM yields"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synchronous_exchange_panic_stops_a_waiting_remote() {
+    let wasm = wasm().await;
+    let exchange: CodemodeRemoteExchange = Arc::new(|_| panic!("exchange fixture"));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        serve_codemode_remote(
+            awaiting_remote_request(),
+            exchange,
+            CodemodeServeOptions {
+                wasm,
+                max_interrupt_budget: None,
+                max_memory_limit_bytes: None,
+            },
+        ),
+    )
+    .await
+    .expect("exchange failure must stop a VM that is awaiting a reply");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_serve_cancels_its_pending_exchange() {
+    struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let ended = Arc::new(tokio::sync::Notify::new());
+    let exchange: CodemodeRemoteExchange = {
+        let started = Arc::clone(&started);
+        let ended = Arc::clone(&ended);
+        Arc::new(move |_| {
+            let started = Arc::clone(&started);
+            let ended = Arc::clone(&ended);
+            Box::pin(async move {
+                let _guard = NotifyOnDrop(ended);
+                started.notify_one();
+                std::future::pending().await
+            })
+        })
+    };
+    let serve = tokio::spawn(serve_codemode_remote(
+        awaiting_remote_request(),
+        exchange,
+        CodemodeServeOptions {
+            wasm: wasm().await,
+            max_interrupt_budget: None,
+            max_memory_limit_bytes: None,
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        started.notified().await;
+        serve.abort();
+        assert!(serve.await.unwrap_err().is_cancelled());
+        ended.notified().await;
+    })
+    .await
+    .expect("dropping serve must dismiss a pending exchange");
+}
+
+fn awaiting_remote_request() -> CodemodeRemoteRequest {
+    CodemodeRemoteRequest {
+        data: VmStartData {
+            code: "return await tools.echo({ value: 1 });".to_string(),
+            tools: vec![VmToolInfo::new("echo", "Mock echo")],
+            globals: Vec::new(),
+            memory_limit_bytes: None,
+            store: IndexMap::new(),
+            deterministic: None,
+        },
+        interrupt_budget: None,
+    }
 }

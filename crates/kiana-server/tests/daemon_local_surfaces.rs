@@ -255,6 +255,41 @@ async fn ws_event(socket: &mut WebSocketStream<TcpStream>, kind: &str) -> Value 
 }
 
 #[tokio::test]
+async fn local_http_does_not_print_a_pairing_code_with_a_bearer() {
+    const CHILD: &str = "KIANA_TEST_LOCAL_HTTP_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        LocalSet::new()
+            .run_until(async {
+                let scratch = Scratch::new();
+                let host = Host::start(&scratch, &scratch.workspace()).await;
+                host.task.abort();
+            })
+            .await;
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "local_http_does_not_print_a_pairing_code_with_a_bearer",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr)
+            .to_ascii_lowercase()
+            .contains("pairing code")
+    );
+}
+
+#[tokio::test]
 async fn file_watcher_delivers_external_edits_over_both_transports() {
     LocalSet::new()
         .run_until(async {

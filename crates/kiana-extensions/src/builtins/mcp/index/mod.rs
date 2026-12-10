@@ -280,11 +280,12 @@ impl State {
     ) {
         self.session.cancel();
         self.session = CancellationToken::new();
-        self.requests = Some(McpRequests::start(
+        self.requests = McpRequests::start(
             context,
+            context.has_ui(),
             options.sampling.clone(),
             self.session.clone(),
-        ));
+        );
     }
 
     /// 空状态：`session` 一开始就是已取消的（TS 的 `new AbortController(); session.abort()`），

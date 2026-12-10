@@ -18,6 +18,7 @@ fn address_classes_cover_local_and_public_ranges() {
         ("100.64.0.1", AddressClass::Private),
         ("[fd00::1]", AddressClass::Private),
         ("169.254.169.254", AddressClass::Blocked),
+        ("100.100.100.200", AddressClass::Blocked),
         ("[fd00:ec2::254]", AddressClass::Blocked),
         ("metadata.google.internal.", AddressClass::Blocked),
     ] {
@@ -27,6 +28,73 @@ fn address_classes_cover_local_and_public_ranges() {
             "{host}"
         );
     }
+}
+
+#[tokio::test]
+async fn oauth_address_policy_classifies_both_source_and_target_dns() {
+    let resolve = async |host: &str| {
+        let ip = match host {
+            "mcp.internal.example" => "10.0.0.1:0",
+            "login.internal.example" => "10.0.0.2:0",
+            "blocked.internal.example" => "169.254.1.1:0",
+            "mixed.internal.example" => {
+                return Ok(vec![
+                    "192.0.2.1:0".parse().unwrap(),
+                    "10.0.0.1:0".parse().unwrap(),
+                ]);
+            }
+            "mcp.public.example" => "192.0.2.1:0",
+            _ => panic!("unexpected lookup for {host}"),
+        };
+        Ok(vec![ip.parse().unwrap()])
+    };
+    let private = url("https://mcp.internal.example/api");
+    let public = url("https://mcp.public.example/api");
+
+    for target in [
+        "https://mcp.internal.example/.well-known/configuration",
+        "https://login.internal.example/",
+        "https://10.0.0.2/",
+    ] {
+        let target = url(target);
+        assert_eq!(
+            classify_target_with(Some(&private), &target, &resolve)
+                .await
+                .unwrap(),
+            AddressClass::Private,
+        );
+        assert!(
+            classify_target_with(Some(&public), &target, &resolve)
+                .await
+                .is_err()
+        );
+    }
+
+    for target in [
+        "https://blocked.internal.example/",
+        "https://localhost/",
+        "https://100.100.100.200/",
+    ] {
+        assert!(
+            classify_target_with(Some(&private), &url(target), &resolve)
+                .await
+                .is_err()
+        );
+        assert!(
+            classify_target_with(Some(&public), &url(target), &resolve)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        classify_target_with(
+            Some(&url("https://mixed.internal.example/")),
+            &private,
+            &resolve,
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[test]

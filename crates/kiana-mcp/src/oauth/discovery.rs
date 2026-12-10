@@ -104,7 +104,6 @@ use url::Url;
 
 use crate::auth_provider::{
     FetchInit, FetchResponse, JsHeaders, MAX_OAUTH_RESPONSE_BODY_BYTES, McpFetch, ReqwestFetch,
-    validate_remote_target,
 };
 use crate::oauth::errors::{OAuthFailure, OAuthIssuerMismatchError};
 use crate::oauth::flow::secure_endpoint;
@@ -809,8 +808,9 @@ pub async fn discover_oauth_server_info(
         .and_then(OAuthProtectedResourceMetadata::first_authorization_server)
     {
         Some(url) => {
-            validate_remote_target(&source, &secure_endpoint(url)?)
-                .map_err(OAuthFailure::type_error)?;
+            fetch
+                .validate_target(&source, &secure_endpoint(url)?)
+                .await?;
             url.to_owned()
         }
         // `String(new URL("/", serverUrl))`：带尾斜杠的 origin（含 userinfo/端口，`file:` 例外）。
@@ -864,8 +864,9 @@ async fn load_explicit_authorization_server_metadata(
         .await?;
     let metadata = parse_authorization_server_metadata(&value)?;
     let authorization_server_url = metadata.issuer().unwrap_or_default().to_owned();
-    validate_remote_target(source, &secure_endpoint(&authorization_server_url)?)
-        .map_err(OAuthFailure::type_error)?;
+    fetch
+        .validate_target(source, &secure_endpoint(&authorization_server_url)?)
+        .await?;
     Ok(OAuthServerInfo {
         authorization_server_url,
         authorization_server_metadata: Some(metadata),

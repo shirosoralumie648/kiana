@@ -5,7 +5,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kiana_agent_core::budget::BudgetConfig;
 use kiana_config::models::runtime::ModelRuntime;
+use kiana_config::settings::layers::ConfigPaths;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::{Settings, SettingsManager, SettingsManagerCreateOptions};
+use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_core::source_info::{PathMetadata, SourceOrigin, SourceScope};
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceExtensionPath,
@@ -30,10 +33,12 @@ pub struct CronSessionHost {
     model_runtime: ModelRuntime,
     session_defaults: Settings,
     sandbox_settings: serde_json::Value,
+    settings_policy: SettingsLoadPolicy,
+    config_paths: Option<ConfigPaths>,
 }
 
 impl CronSessionHost {
-    /// Capture only model selection defaults, model services, and sandbox settings.
+    /// Capture fallback model defaults, model services, and sandbox settings.
     pub fn new(
         agent_dir: PathBuf,
         model_runtime: ModelRuntime,
@@ -47,24 +52,40 @@ impl CronSessionHost {
                 default_provider: defaults.default_provider.clone(),
                 default_model: defaults.default_model.clone(),
                 default_thinking_level: defaults.default_thinking_level,
-                disable_all_hooks: Some(true),
                 ..Settings::default()
             },
             sandbox_settings,
+            settings_policy: SettingsLoadPolicy {
+                read_only: true,
+                ..SettingsLoadPolicy::default()
+            },
+            config_paths: None,
         }
     }
 
+    pub(crate) fn with_settings_source(mut self, settings: &SettingsManager) -> Self {
+        self.settings_policy.skip_user_project_local =
+            settings.load_policy().skip_user_project_local;
+        self.config_paths = settings.watch_source().map(|source| source.paths);
+        self
+    }
+
     async fn create_turn_session(&self, request: &CronTurnRequest) -> Result<CronSession, String> {
-        let workdir = request
+        if !request.workdir.is_absolute() {
+            return Err("Cron turn requires an absolute UTF-8 workdir".to_owned());
+        }
+        let workspace_root = request
             .workdir
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve Cron workdir: {error}"))?;
+        let workdir = workspace_root
             .to_str()
-            .filter(|_| request.workdir.is_absolute())
             .ok_or("Cron turn requires an absolute UTF-8 workdir")?;
         let agent_dir = self
             .agent_dir
             .to_str()
             .ok_or("Cron agent directory must be UTF-8")?;
-        let settings = self.turn_settings();
+        let settings = self.turn_settings(workdir, agent_dir);
         let session_manager = SessionManager::in_memory(workdir, None, None)
             .map_err(|error| format!("cannot create Cron session ledger: {error}"))?;
         #[allow(clippy::arc_with_non_send_sync)]
@@ -113,6 +134,9 @@ impl CronSessionHost {
         })
         .await
         .map_err(|error| format!("cannot create isolated Cron session: {error}"))?;
+        // The tool allowlist and workspace boundary still apply if managed policy
+        // selects a different permission mode for this session.
+        result.session.confine_tools_to_root(workspace_root);
         Ok(CronSession(result.session))
     }
 
@@ -130,20 +154,46 @@ impl CronSessionHost {
             .ok_or_else(|| format!("unknown Cron model {name:?}"))
     }
 
-    fn turn_settings(&self) -> SettingsManager {
-        let settings = SettingsManager::in_memory_with_options(
-            self.session_defaults.clone(),
-            SettingsManagerCreateOptions {
-                project_trusted: Some(false),
-            },
-        );
-        settings.set_cli_overrides(serde_json::json!({
+    fn turn_settings(&self, cwd: &str, agent_dir: &str) -> SettingsManager {
+        let project_trusted = !self.settings_policy.skip_user_project_local
+            && matches!(ProjectTrustStore::new(agent_dir).get(cwd), Ok(Some(true)));
+        let options = SettingsManagerCreateOptions {
+            project_trusted: Some(project_trusted),
+        };
+        let settings = match self.config_paths.as_ref() {
+            Some(paths) => SettingsManager::create_with_config_paths_and_policy(
+                cwd,
+                agent_dir,
+                options,
+                paths,
+                self.settings_policy,
+            ),
+            None => SettingsManager::create_with_policy_and_options(
+                cwd,
+                agent_dir,
+                self.settings_policy,
+                options,
+            ),
+        };
+        let mut overrides = serde_json::json!({
             "permissions": { "mode": "read-only" },
             "sandbox": self.sandbox_settings,
             "continuity": false,
             "cacheWarming": "off",
             "telemetry": { "enabled": false }
-        }));
+        });
+        let resolved = settings.resolved();
+        let defaults = serde_json::json!({
+            "defaultProvider": self.session_defaults.default_provider,
+            "defaultModel": self.session_defaults.default_model,
+            "defaultThinkingLevel": self.session_defaults.default_thinking_level,
+        });
+        for (key, value) in defaults.as_object().into_iter().flatten() {
+            if !value.is_null() && resolved.value().get(key).is_none() {
+                overrides[key] = value.clone();
+            }
+        }
+        settings.set_cli_overrides(overrides);
         settings
     }
 }
@@ -179,7 +229,8 @@ pub async fn execute_cron_turn(
                 .activate_skill(skill)
                 .map_err(|error| format!("cannot activate Cron skill {skill:?}: {error}"))?;
         }
-        session
+        session.0.run_session_start_hook("startup").await;
+        let result = session
             .0
             .prompt(
                 render_prompt(request, &context),
@@ -190,7 +241,9 @@ pub async fn execute_cron_turn(
                 },
             )
             .await
-            .map_err(|error| format!("Cron turn failed: {error}"))
+            .map_err(|error| format!("Cron turn failed: {error}"));
+        session.0.run_session_end_hook("shutdown").await;
+        result
     })
     .await
     .map_err(|_| {

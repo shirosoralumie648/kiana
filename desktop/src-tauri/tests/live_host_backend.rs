@@ -116,6 +116,7 @@ fn live_http_sidecar_restarts_and_restricts_origins() {
     backend.shutdown();
     assert_eq!(backend.host_status().unwrap()["state"], "stopped");
     assert!(backend.get_daemon_endpoint().is_err());
+    assert!(backend.host_restart().is_err());
     assert!(
         std::net::TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_secs(1))
             .is_err()

@@ -137,8 +137,8 @@ pub async fn token_request(
         Some(endpoint) => secure_endpoint(new_url_from_js(endpoint, "token_endpoint")?.as_str())?,
         None => secure_endpoint(new_url_relative(&source, "/token")?.as_str())?,
     };
-    crate::auth_provider::validate_remote_target(&source, &url)
-        .map_err(OAuthFailure::type_error)?;
+    let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
+    fetch.validate_target(&source, &url).await?;
     let mut headers = JsHeaders::from_pairs([
         ("Accept", "application/json"),
         ("content-type", "application/x-www-form-urlencoded"),
@@ -173,7 +173,6 @@ pub async fn token_request(
             )?;
         }
     }
-    let fetch = options.fetch.clone().unwrap_or_else(default_fetch);
     let init = FetchInit::with_method(Method::POST)
         .with_headers(headers)
         .with_body(FetchBody::Form(params))

@@ -137,7 +137,6 @@ impl DaemonServer {
         let control = ControlPlane::local_http(options, clock, gateway, local);
         control.register_bearer(ClientPurpose::DaemonRpc, token, None);
         self.control = Some(Arc::new(control));
-        self.print_pairing_code();
         Ok(self)
     }
 

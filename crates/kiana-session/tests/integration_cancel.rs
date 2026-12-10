@@ -256,6 +256,62 @@ async fn session_abort_cancels_open_diff_in_a_model_requested_edit() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn session_abort_preserves_output_and_diagnostics_from_a_running_bash_tool() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let session = &harness.session;
+        session.set_permission_mode(PermissionMode::BypassPermissions);
+        let ready = harness.temp_dir.path().join("bash-running");
+        harness.set_responses(vec![faux_tool_response(
+            faux_tool_call(
+                "bash",
+                [(
+                    "command".into(),
+                    json!(
+                        "printf 'output before cancellation\\n'; touch bash-running; exec sleep 30"
+                    ),
+                )]
+                .into(),
+            ),
+            StopReason::ToolUse,
+        )]);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                session.prompt(
+                    "Run the cancellation fixture".into(),
+                    PromptOptions::default()
+                ),
+                async {
+                    while !ready.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    session.abort().await;
+                }
+            )
+        })
+        .await
+        .expect("Running bash tool did not settle after cancellation");
+        result.unwrap();
+        let result = common::get_tool_result(&harness, "bash");
+        let text = result
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                kiana_ai::types::UserContentBlock::Text(block) => Some(block.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(result.is_error);
+        assert!(text.contains("output before cancellation"), "{text}");
+        assert!(text.contains("Command aborted"), "{text}");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn cancelling_git_runner_reaps_the_started_process() {
     use kiana_session::integrations::git::SystemGitRunner;
     use std::os::unix::fs::PermissionsExt;

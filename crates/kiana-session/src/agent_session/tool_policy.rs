@@ -3,13 +3,13 @@
 mod authorization;
 mod confinement;
 mod direct;
+mod prompt;
 
 use super::*;
 use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
 };
-use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 use kiana_protocol::result::PermissionDenial;
 
 impl AgentSession {
@@ -38,6 +38,7 @@ impl Core {
         &self,
         context: BeforeToolCallContext,
         parent_tool_call_id: Option<String>,
+        signal: Option<&CancellationToken>,
     ) -> Option<BeforeToolCallResult> {
         if self.side_active() {
             return Some(blocked_tool_result(side::SIDE_TOOLS_DENIED.to_string()));
@@ -64,7 +65,10 @@ impl Core {
             }
         }
 
-        if let Some(result) = self.permission_before_tool_call(&context, hook_allow).await {
+        if let Some(result) = self
+            .permission_before_tool_call(&context, hook_allow, signal)
+            .await
+        {
             return Some(result);
         }
         if let Some(reason) =
@@ -344,6 +348,7 @@ impl Core {
         &self,
         context: &BeforeToolCallContext,
         hook_allowed: bool,
+        signal: Option<&CancellationToken>,
     ) -> Option<BeforeToolCallResult> {
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         // `paths` 技能可见性也使用钩子改写后的权限请求，即使会话未启用权限引擎。
@@ -361,6 +366,7 @@ impl Core {
             &request,
             hook_allowed,
             Some((&context.tool_call.id, &context.args)),
+            signal,
         )
         .await
         .map(blocked_tool_result)
@@ -577,7 +583,7 @@ impl Core {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
-        self.refusal_for(&engine, &request, false, None).await
+        self.refusal_for(&engine, &request, false, None, None).await
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
@@ -642,6 +648,16 @@ impl Core {
         reason: &str,
         target: Option<String>,
     ) {
+        self.record_permission_denial_event(request, reason, target);
+        self.record_permission_audit(request, source, reason).await;
+    }
+
+    fn record_permission_denial_event(
+        &self,
+        request: &PermissionRequest,
+        reason: &str,
+        target: Option<String>,
+    ) {
         {
             let denial = PermissionDenial {
                 tool_name: request.tool_name.clone(),
@@ -658,7 +674,6 @@ impl Core {
             reason: reason.to_owned(),
             target: target.unwrap_or_else(|| request.target_summary()),
         });
-        self.record_permission_audit(request, source, reason).await;
     }
 
     /// 追加一条结构化权限审计记录（best effort；失败只写诊断）。
@@ -724,6 +739,7 @@ impl Core {
         request: &PermissionRequest,
         decision: PermissionDecision,
         tool_call: Option<(&str, &ToolArguments)>,
+        signal: Option<&CancellationToken>,
     ) -> Option<String> {
         let refusal = match decision {
             PermissionDecision::Allow { .. } => None,
@@ -733,177 +749,12 @@ impl Core {
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
-                let target = request.target_summary();
-                self.emit(AgentSessionEvent::PermissionRequested {
-                    tool_name: request.tool_name.clone(),
-                    action: request.action.as_str().to_string(),
-                    summary: request.redacted_args_summary(),
-                    target: target.clone(),
-                    reason: reason.clone(),
-                    approval_id: None,
-                });
-                let handler = lock(&self.external_permission_handler).clone();
-                if let Some(handler) = handler {
-                    return self
-                        .external_permission_refusal(
-                            handler.as_ref(),
-                            engine,
-                            request,
-                            reason,
-                            tool_call,
-                        )
-                        .await;
-                }
-                let ui_context = lock(&self.extension_ui_context).clone();
-                let Some(ui_context) = ui_context else {
-                    // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
-                    if self.auto_approve_ask.load(Ordering::SeqCst) {
-                        self.emit(AgentSessionEvent::PermissionDecided {
-                            tool_name: request.tool_name.clone(),
-                            decision: ApprovalDecision::AllowOnce.as_str().to_string(),
-                            scope: None,
-                            reason: Some(AUTO_APPROVE_REASON.to_string()),
-                            target,
-                            approval_id: None,
-                        });
-                        return None;
-                    }
-                    let message = format!(
-                        "{prompt}\n\nNo interactive UI is available to approve this action."
-                    );
-                    // 工具收到完整提示；结果对象记录决策原因，目标留空。
-                    self.report_permission_denial_with_target(
-                        request,
-                        "no-interactive-ui",
-                        &format!("{reason} No interactive UI is available to approve this action."),
-                        None,
-                    )
+                return self
+                    .ask_tool_permission(engine, request, prompt, reason, tool_call, signal)
                     .await;
-                    return Some(self.permission_denied_message(request, message).await);
-                };
-                // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
-                // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
-                // 不进入 `PermissionRequested` 事件。
-                // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的
-                // 规则一致；其余工具提供三个持久作用域。`.git`/`.kiana` 安全确认属于
-                // “必须每次重新询问”的类别（引擎会先于任何批准返回 Ask），因此不提供
-                // 「总是允许」——否则用户会以为规则已记住，但重启/下一次仍然询问。
-                let annotations = self.tool_annotations(&request.tool_name);
-                let always_scopes = if allows_persistent_approval(annotations.as_ref())
-                    && engine.approval_can_persist(request)
-                {
-                    vec![
-                        PermissionScopeKind::Session,
-                        PermissionScopeKind::Project,
-                        PermissionScopeKind::Local,
-                    ]
-                } else {
-                    Vec::new()
-                };
-                let card_request =
-                    build_permission_card_request(request, reason.clone(), always_scopes);
-                self.permission_prompt_notification(&request.tool_name)
-                    .await;
-                let decision =
-                    dispatch_local(async move { ui_context.permission_card(card_request).await })
-                        .await
-                        .unwrap_or_default()
-                        .map(permission_card_choice_to_decision)
-                        .unwrap_or_else(|| ApprovalDecision::Reject {
-                            reason: Some("Approval was cancelled.".to_string()),
-                        });
-                self.emit(AgentSessionEvent::PermissionDecided {
-                    tool_name: request.tool_name.clone(),
-                    decision: decision.as_str().to_string(),
-                    scope: decision.scope().map(|scope| scope.as_str().to_string()),
-                    reason: decision.reject_reason().map(str::to_string),
-                    target: target.clone(),
-                    approval_id: None,
-                });
-                match decision {
-                    ApprovalDecision::AllowOnce => None,
-                    ApprovalDecision::AllowAlways { scope } => {
-                        match self.persist_approval(engine, request, scope) {
-                            Ok(()) => None,
-                            Err(error) => {
-                                self.report_permission_denial(request, "persist-approval", &error)
-                                    .await;
-                                Some(error)
-                            }
-                        }
-                    }
-                    ApprovalDecision::Reject { reason } => {
-                        let message = match reason.as_deref().map(str::trim) {
-                            Some(reason) if !reason.is_empty() => {
-                                format!("Permission denied by the user: {reason}")
-                            }
-                            _ => "Permission denied by the user.".to_string(),
-                        };
-                        self.report_permission_denial(request, "user-reject", &message)
-                            .await;
-                        Some(message)
-                    }
-                }
             }
         }?;
         Some(self.permission_denied_message(request, refusal).await)
-    }
-
-    async fn external_permission_refusal(
-        &self,
-        handler: &dyn ExternalPermissionHandler,
-        engine: &PermissionEngine,
-        request: &PermissionRequest,
-        reason: String,
-        tool_call: Option<(&str, &ToolArguments)>,
-    ) -> Option<String> {
-        let prompt_request = PermissionPromptRequest {
-            tool_name: request.tool_name.clone(),
-            input: tool_call.map_or_else(|| request.args.clone(), |(_, args)| args.get()),
-            tool_use_id: tool_call.map(|(id, _)| id.to_string()),
-            permission_suggestions: Vec::new(),
-            blocked_path: request.paths.first().map(|path| path.display().to_string()),
-            decision_reason: Some(reason),
-            title: None,
-            display_name: None,
-            description: None,
-        };
-        let parent = self.agent.signal();
-        let signal = parent.as_ref().unwrap_or(&self.config_watch_cancel);
-        let child_cancel = signal.child_token();
-        let _cancel_on_drop = child_cancel.clone().drop_guard();
-        let outcome = tokio::select! {
-            biased;
-            _ = signal.cancelled() => Err(ExternalPermissionError::Aborted),
-            outcome = handler.decide(prompt_request, child_cancel.clone()) => outcome,
-        };
-        let (reason, interrupt) = match outcome {
-            Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
-                let updated_input = updated_input?;
-                if let Some((_, args)) = tool_call {
-                    // The external approver explicitly approves the input in its response.
-                    return self
-                        .apply_approved_input(engine, request, args, Some(updated_input), true)
-                        .await;
-                }
-                (
-                    "Tool permission request failed: updated input cannot be applied to this tool call."
-                        .to_string(),
-                    false,
-                )
-            }
-            Ok(PermissionPromptOutcome::Deny {
-                message, interrupt, ..
-            }) => (message, interrupt),
-            Err(error) => (error.to_string(), false),
-        };
-        self.report_permission_denial(request, "external-permission", &reason)
-            .await;
-        if interrupt {
-            lock(&self.invocation).permission_interrupted = true;
-            self.request_abort();
-        }
-        Some(self.permission_denied_message(request, reason).await)
     }
 
     /// 扩展层的 `tool_call` 钩子。

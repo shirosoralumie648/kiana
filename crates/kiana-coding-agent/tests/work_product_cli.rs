@@ -519,12 +519,13 @@ fn worktree_lifecycle_carries_dirty_and_inherits_only_parent_trust() {
     )
     .unwrap();
 
-    let command = |trusted: bool| {
+    let command = |trusted: bool, trust_flag: Option<&str>| {
         let input = workspace.root().join("requests.jsonl");
         fs::write(&input, "{\"id\":\"state\",\"type\":\"get_state\"}\n").unwrap();
         let output = run(workspace
             .command()
             .args(["--worktree=bad-name", "--mode", "rpc", "--no-mcp"])
+            .args(trust_flag)
             .stdin(fs::File::open(input).unwrap()));
         code(&output, 0);
         let response = String::from_utf8(output.stdout)
@@ -538,13 +539,14 @@ fn worktree_lifecycle_carries_dirty_and_inherits_only_parent_trust() {
             "{response}"
         );
     };
-    command(false);
+    command(false, Some("--trust-project"));
     let store = ProjectTrustStore::new(workspace.agent.to_str().unwrap());
     store
         .set(workspace.cwd.to_str().unwrap(), Some(true))
         .unwrap();
     let prior = fs::read(store.trust_path()).unwrap();
-    command(true);
+    command(true, None);
+    command(false, Some("--no-trust-project"));
     assert_eq!(fs::read(store.trust_path()).unwrap(), prior);
     assert_eq!(
         store
@@ -554,6 +556,10 @@ fn worktree_lifecycle_carries_dirty_and_inherits_only_parent_trust() {
             .path,
         workspace.cwd.to_str().unwrap()
     );
+    store.set(path.to_str().unwrap(), Some(false)).unwrap();
+    let prior = fs::read(store.trust_path()).unwrap();
+    command(false, Some("--trust-project"));
+    assert_eq!(fs::read(store.trust_path()).unwrap(), prior);
     code(&workspace.run(&["--worktree=forbidden", "--resume"]), 5);
     assert!(!workspace.cwd.join(".kiana/worktrees/forbidden").exists());
     code(&workspace.run(&["--worktree=help-only", "--help"]), 0);

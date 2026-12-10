@@ -5,7 +5,7 @@ use super::session_runtime::{CreateRuntimeCaptures, IdeRuntimes, create_runtime_
 use super::session_selection::report_session_error;
 use super::support::{clone_inline_extensions, settings_diagnostics_to_runtime};
 use super::{create_session_manager, resolve_session_dir};
-use crate::cli::args::{Args, Mode, normalize_session_name};
+use crate::cli::args::{Args, normalize_session_name};
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use crate::cli::startup_ui::{StartupSelectorOption, show_startup_selector};
 use crate::migrations::{
@@ -318,7 +318,11 @@ pub(super) async fn build_startup_runtime(
 ) -> CliResult<StartupRuntime> {
     let session_cwd = session_manager.get_cwd().to_string();
     let auto_trust_on_reload_cwd = crate::cli::project_trust::auto_trust_candidate(
-        options.parsed.project_trust_override,
+        scoped_project_trust(
+            options.parsed.project_trust_override,
+            Path::new(options.cwd).canonicalize().ok().as_deref(),
+            &session_cwd,
+        ),
         &session_cwd,
     );
     let agent_dir = options.agent_dir;
@@ -375,10 +379,9 @@ pub(super) fn create_startup_factory(
     let resolved_theme_paths = resolve_cli_paths(cwd, parsed.themes.as_deref());
 
     // 28. `createRuntime` 工厂。
-    let acp_trusted_cwd = (parsed.mode == Some(Mode::Acp)
-        && parsed.project_trust_override == Some(true))
-    .then(|| Path::new(cwd).canonicalize().ok())
-    .flatten();
+    let trust_override_cwd = parsed
+        .project_trust_override
+        .and_then(|_| Path::new(cwd).canonicalize().ok());
     time("createRuntime", TimingLabel::Main);
     let captures = CreateRuntimeCaptures {
         parsed: parsed.clone(),
@@ -404,12 +407,23 @@ pub(super) fn create_startup_factory(
         mcp_permission_session,
         ide_runtimes,
     };
-    startup_runtime_factory(captures, acp_trusted_cwd)
+    startup_runtime_factory(captures, trust_override_cwd)
+}
+
+fn scoped_project_trust(
+    trust_override: Option<bool>,
+    trust_override_cwd: Option<&Path>,
+    cwd: &str,
+) -> Option<bool> {
+    let trust_override = trust_override?;
+    let trust_override_cwd = trust_override_cwd?;
+    let cwd = Path::new(cwd).canonicalize().ok()?;
+    (cwd == trust_override_cwd).then_some(trust_override)
 }
 
 fn startup_runtime_factory(
     captures: CreateRuntimeCaptures,
-    acp_trusted_cwd: Option<PathBuf>,
+    trust_override_cwd: Option<PathBuf>,
 ) -> CreateAgentSessionRuntimeFactory {
     // 工厂闭包捕获扩展工厂（`Arc<dyn Fn(...) -> LocalBoxFuture>`，没有 Send/Sync 超trait）；
     // 与 TS 一样只在同一个 LocalSet 线程上调用，`Arc` 只是 `CreateAgentSessionRuntimeFactory`
@@ -420,14 +434,13 @@ fn startup_runtime_factory(
     )]
     Arc::new(move |options: CreateAgentSessionRuntimeFactoryOptions| {
         let mut parsed = captures.parsed.clone();
-        // ACP peers choose a workspace per session. A launch-time trust grant belongs to the
-        // caller's starting directory, so other workspaces resolve their own trust normally.
-        if parsed.mode == Some(Mode::Acp)
-            && parsed.project_trust_override == Some(true)
-            && acp_trusted_cwd.as_deref() != Some(Path::new(&options.cwd))
-        {
-            parsed.project_trust_override = None;
-        }
+        // Resume, runtime switches, and protocol clients can select a different workspace.
+        // The launch-time decision belongs only to the workspace where it was given.
+        parsed.project_trust_override = scoped_project_trust(
+            parsed.project_trust_override,
+            trust_override_cwd.as_deref(),
+            &options.cwd,
+        );
         Box::pin(create_runtime_factory(
             options,
             CreateRuntimeCaptures {

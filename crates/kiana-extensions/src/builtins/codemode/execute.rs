@@ -66,6 +66,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
+use kiana_agent_core::agent_loop::ToolExecutionScope;
 use kiana_agent_core::{
     AgentTool, AgentToolCallOutcome, AgentToolError, AgentToolResult, AgentToolUpdateCallback,
 };
@@ -103,11 +104,13 @@ use crate::builtins::tool_search::tool::{
 
 mod admission;
 mod limits;
+mod model_operation;
 mod output;
 
 pub use admission::active_codemode_workers;
 use admission::{AdmissionFailure, max_codemode_workers};
 use limits::{NestedToolBudget, ScriptLimits, parse_source};
+use model_operation::{ModelOperation, ModelOperationHost};
 use output::{cap_output, truncate_output};
 
 /// 嵌套调用参数预览的最大字符数。
@@ -567,6 +570,7 @@ impl ModelCallLimiter {
             .expect("model call limiter is never closed")
     }
 
+    #[cfg(test)]
     async fn run<T>(&self, run: impl std::future::Future<Output = T>) -> T {
         let permit = self.acquire().await;
         let output = run.await;
@@ -1065,6 +1069,23 @@ fn publish_update(
     });
 }
 
+struct ScriptCancellation {
+    signal: CancellationToken,
+    terminate: Mutex<Option<bool>>,
+}
+
+impl ScriptCancellation {
+    fn observe(&self, outcome: &AgentToolCallOutcome) {
+        if let Some(terminate) = outcome.result.terminate {
+            self.terminate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert(terminate);
+            self.signal.cancel();
+        }
+    }
+}
+
 fn build_sandbox_tools(
     callable: &[AgentTool],
     samples: &IndexMap<String, String>,
@@ -1072,11 +1093,13 @@ fn build_sandbox_tools(
     publish: &Arc<dyn Fn() + Send + Sync>,
     ctx: &Option<Arc<dyn ExtensionToolContextApi>>,
     tool_call_id: &str,
+    cancellation: &Arc<ScriptCancellation>,
 ) -> Vec<CodemodeTool> {
     // 每个可调用工具包成 `CodemodeTool`：脚本调用时先追加一条 Running 记录并 publish，再转给
     // 会话的 `execute_tool`（与直接调用走同一条工具管线），完成后回写状态/耗时/错误预览，
     // 最后按 `to_script_value` 决定脚本看到的值。
     let budget = Arc::new(NestedToolBudget::new());
+    let tool_scope = ToolExecutionScope::current();
     callable
         .iter()
         .map(|tool| {
@@ -1088,6 +1111,8 @@ fn build_sandbox_tools(
             let ctx = ctx.clone();
             let tool_call_id = tool_call_id.to_owned();
             let budget = Arc::clone(&budget);
+            let cancellation = Arc::clone(cancellation);
+            let tool_scope = tool_scope.clone();
             CodemodeTool {
                 name: tool.name.clone(),
                 description: Some(sample),
@@ -1103,6 +1128,8 @@ fn build_sandbox_tools(
                     let ctx = ctx.clone();
                     let tool_call_id = tool_call_id.clone();
                     let budget = Arc::clone(&budget);
+                    let cancellation = Arc::clone(&cancellation);
+                    let tool_scope = tool_scope.clone();
                     Box::pin(async move {
                         let _permit = budget.acquire(&context.signal).await?;
                         let record = CodemodeNestedCall {
@@ -1136,6 +1163,11 @@ fn build_sandbox_tools(
                                 }),
                             )
                             .await;
+                        if let Some(usage) = &outcome.result.usage
+                            && let Some(scope) = &tool_scope
+                        {
+                            scope.record_nested_tool_usage(usage);
+                        }
                         let duration = call_started.elapsed().as_secs_f64() * 1000.0;
                         let error_text = if outcome.is_error {
                             let text = text_of(&outcome.result);
@@ -1167,6 +1199,7 @@ fn build_sandbox_tools(
                                 record.error = error_text;
                             }
                         }
+                        cancellation.observe(&outcome);
                         publish();
                         to_script_value(&tool_for_value, &outcome)
                     })
@@ -1199,7 +1232,7 @@ fn build_sandbox_tools(
 /// 其后是按文件头固定顺序整形的输出；失败脚本在脚本输出之后附 `Script error:` 段，若有未
 /// 展示图片，其后还会追加提示，图片标签也在之后插入。`details` 是
 /// [`CodemodeToolDetails`]（嵌套调用快照与全文落盘路径），`usage` 只汇总脚本内 `models.*`
-/// 调用（嵌套工具调用的 usage 由会话侧统计）。
+/// 调用。会话在记录消息时合并嵌套工具用量。两类用量都及时计入运行预算。
 ///
 /// # 错误与失败模式
 ///
@@ -1243,6 +1276,13 @@ pub async fn execute_codemode(
     let model_usage: Arc<Mutex<Option<Usage>>> = Arc::new(Mutex::new(None));
     // `models.generateImages()` 返回的图片数，用于发现脚本从未展示的图片。
     let generated_images = Arc::new(AtomicUsize::new(0));
+    let cancellation = Arc::new(ScriptCancellation {
+        signal: signal
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default(),
+        terminate: Mutex::new(None),
+    });
 
     let publish: Arc<dyn Fn() + Send + Sync> = {
         let calls = Arc::clone(&calls);
@@ -1333,8 +1373,15 @@ pub async fn execute_codemode(
         samples.insert(tool.name.clone(), render_tool_sample(&declaration, None));
     }
     let samples = Arc::new(samples);
-    let sandbox_tools =
-        build_sandbox_tools(&callable, &samples, &calls, &publish, &ctx, &tool_call_id);
+    let sandbox_tools = build_sandbox_tools(
+        &callable,
+        &samples,
+        &calls,
+        &publish,
+        &ctx,
+        &tool_call_id,
+        &cancellation,
+    );
 
     let mut globals = create_discovery_globals(&callable, Arc::clone(&samples), &options);
     if options.models == Some(true)
@@ -1358,13 +1405,28 @@ pub async fn execute_codemode(
                 generated_images.fetch_add(count, Ordering::SeqCst);
             }
         };
+        let scope = ToolExecutionScope::current();
+        // A budgeted call must account for its usage before the next call checks the budget.
+        let parallelism = if scope
+            .as_ref()
+            .is_some_and(ToolExecutionScope::has_active_budget)
+        {
+            1
+        } else {
+            MAX_CONCURRENT_MODEL_CALLS
+        };
         globals.extend(create_model_globals(
-            Arc::clone(ctx),
+            ModelOperationHost {
+                ctx: Arc::clone(ctx),
+                scope,
+                limiter: ModelCallLimiter::new(parallelism),
+                add_usage: Arc::new(add_usage),
+                add_generated_images: Arc::new(add_generated_images),
+                cancellation: Arc::clone(&cancellation),
+            },
             tool_call_id.clone(),
             Arc::clone(&calls),
             Arc::clone(&publish),
-            Arc::new(add_usage),
-            Arc::new(add_generated_images),
         ));
     }
 
@@ -1401,7 +1463,7 @@ pub async fn execute_codemode(
             .execute(
                 &parsed.code,
                 CodemodeExecuteOptions {
-                    signal: signal.clone(),
+                    signal: Some(cancellation.signal.clone()),
                     timeout_ms: Some(remaining.as_secs_f64() * 1000.0),
                     store,
                 },
@@ -1535,7 +1597,10 @@ pub async fn execute_codemode(
         structured_content: None,
         usage,
         is_error: (!ok).then_some(true),
-        terminate: None,
+        terminate: *cancellation
+            .terminate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
     })
 }
 
@@ -1784,17 +1849,14 @@ fn create_discovery_globals(
 ///
 /// 模型信息交给脚本前由 [`to_model_info`] 去掉 `headers`（可能含凭据）。`classify` /
 /// `generateImages` 的返回值是 provider 结果序列化后的 JSON，错误通过结果里的
-/// `stop_reason`/`error_message` 表达，而不是 `Err`；模型解析失败（未知 provider/id 或类型
-/// 不匹配）与参数形状错误才返回 `Err`。
+/// `stop_reason`/`error_message` 表达。权限拒绝、预算耗尽、模型解析失败与参数形状错误返回 `Err`。
 fn create_model_globals(
-    ctx: Arc<dyn ExtensionToolContextApi>,
+    host: ModelOperationHost,
     tool_call_id: String,
     calls: Arc<Mutex<Vec<CodemodeNestedCall>>>,
     publish: Arc<dyn Fn() + Send + Sync>,
-    add_usage: Arc<dyn Fn(Usage) + Send + Sync>,
-    add_generated_images: Arc<dyn Fn(usize) + Send + Sync>,
 ) -> Vec<CodemodeTool> {
-    let limiter = ModelCallLimiter::new(MAX_CONCURRENT_MODEL_CALLS);
+    let ctx = &host.ctx;
     let call_count = Arc::new(AtomicUsize::new(0));
 
     // 每次模型调用先追加一条 Running 记录（id 为 `<tool_call_id>/<name>/<count>`），完成时由
@@ -1804,10 +1866,11 @@ fn create_model_globals(
         let publish = Arc::clone(&publish);
         let tool_call_id = tool_call_id.clone();
         let call_count = Arc::clone(&call_count);
-        move |name: &str, args: String| -> usize {
+        move |name: &str, args: String| -> (usize, String) {
             let count = call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let id = format!("{tool_call_id}/{name}/{count}");
             let record = CodemodeNestedCall {
-                id: format!("{tool_call_id}/{name}/{count}"),
+                id: id.clone(),
                 name: name.to_string(),
                 args,
                 status: CodemodeNestedCallStatus::Running,
@@ -1823,73 +1886,9 @@ fn create_model_globals(
                 calls.len() - 1
             };
             publish();
-            index
+            (index, id)
         }
     };
-
-    /// 解析脚本给的模型（只按 provider + id），解析失败时的错误文本。
-    ///
-    /// 第一个参数是模型信息对象（通常来自 `models.getModelOfType`）；这里只读 `provider` 与
-    /// `id`，忽略对象里的其它字段。解析不到时区分两种文案：该 provider/id 存在但类型不同
-    /// （“是 X 模型，不是 Y 模型”），或完全未知（附 `getAvailableOfType` 提示）。传 `undefined`
-    /// 时额外提示 `getModelOfType()` 对未知 provider/id 返回 undefined。
-    fn resolve_model(
-        name: &str,
-        model_type: ModelType,
-        args: &[JsonValue],
-        ctx: &Arc<dyn ExtensionToolContextApi>,
-    ) -> Result<Model, String> {
-        let type_name = model_type_str(model_type);
-        let list_hint = format!(
-            "List the {type_name} models you can use with models.getAvailableOfType(\"{type_name}\")."
-        );
-        let model = args.first();
-        let given = model.and_then(JsonValue::as_object);
-        let provider = given
-            .and_then(|given| given.get("provider"))
-            .and_then(JsonValue::as_str);
-        let id = given
-            .and_then(|given| given.get("id"))
-            .and_then(JsonValue::as_str);
-        let (Some(provider), Some(id)) = (provider, id) else {
-            let undefined_hint = if matches!(model, None | Some(JsonValue::Null)) {
-                " models.getModelOfType() returns undefined for an unknown provider or id."
-            } else {
-                ""
-            };
-            return Err(format!(
-                "{name}() expects {} model as its first argument, got {}.{undefined_hint} {list_hint}",
-                with_article(type_name),
-                describe_value(model)
-            ));
-        };
-        let reference = format!("{provider}/{id}");
-        let models = ctx.model_registry();
-        if let Some(resolved) = models.get_model_of_type(model_type, provider, id) {
-            return Ok(resolved);
-        }
-        let actual_type = [ModelType::Chat, ModelType::Image, ModelType::Classifier]
-            .into_iter()
-            .find(|other| {
-                *other != model_type && models.get_model_of_type(*other, provider, id).is_some()
-            });
-        Err(match actual_type {
-            Some(actual) => format!(
-                "\"{reference}\" is {} model, not {} model. {list_hint}",
-                with_article(model_type_str(actual)),
-                with_article(type_name)
-            ),
-            None => format!("Unknown {type_name} model \"{reference}\". {list_hint}"),
-        })
-    }
-
-    fn model_type_str(model_type: ModelType) -> &'static str {
-        match model_type {
-            ModelType::Chat => "chat",
-            ModelType::Image => "image",
-            ModelType::Classifier => "classifier",
-        }
-    }
 
     // 收尾函数由 classify/generateImages 共用：stop reason 映射为 Ok/Cancelled/Error，只有
     // 非空 error_message 才写 error（截到 500 字符）；usage 存在时记录单次 cost 并汇总到
@@ -1897,7 +1896,6 @@ fn create_model_globals(
     let finish_record = {
         let calls = Arc::clone(&calls);
         let publish = Arc::clone(&publish);
-        let add_usage = Arc::clone(&add_usage);
         move |index: usize, started: Instant, result: ModelCallResult| {
             {
                 let mut calls = calls
@@ -1919,26 +1917,17 @@ fn create_model_globals(
                     }
                     if let Some(usage) = &result.usage {
                         record.cost = Some(usage.cost.total);
-                        add_usage(usage.clone());
                     }
                 }
             }
             publish();
         }
     };
-    let ctx_for_models = Arc::clone(&ctx);
-    let ctx_for_available = Arc::clone(&ctx);
-    let ctx_for_get_model = Arc::clone(&ctx);
-    let ctx_for_classify = Arc::clone(&ctx);
-    let ctx_for_images = Arc::clone(&ctx);
-    let push_for_classify = push_record.clone();
-    let push_for_images = push_record.clone();
-    let finish_for_classify = finish_record.clone();
-    let finish_for_images = finish_record.clone();
-    let limiter_for_classify = Arc::clone(&limiter);
-    let limiter_for_images = Arc::clone(&limiter);
+    let ctx_for_models = Arc::clone(ctx);
+    let ctx_for_available = Arc::clone(ctx);
+    let ctx_for_get_model = Arc::clone(ctx);
 
-    vec![
+    let mut globals = vec![
         CodemodeTool {
             name: "models.getModelsOfType".to_string(),
             description: None,
@@ -2034,115 +2023,40 @@ fn create_model_globals(
                 })
             }),
         },
-        CodemodeTool {
-            name: "models.classify".to_string(),
-            description: None,
-            input_schema: None,
-            output_schema: None,
-            spread: Some(true),
-            signature: None,
-            execute: Arc::new(move |args: JsonValue, context: CodemodeToolContext| {
-                let ctx = Arc::clone(&ctx_for_classify);
-                let push_record = push_for_classify.clone();
-                let finish_record = finish_for_classify.clone();
-                let limiter = Arc::clone(&limiter_for_classify);
-                Box::pin(async move {
-                    let arguments = args.as_array().cloned().unwrap_or_default();
-                    let resolved =
-                        resolve_model("models.classify", ModelType::Classifier, &arguments, &ctx)?;
-                    let checked = check_classifier_context(arguments.get(1))?;
-                    let index = push_record(
-                        "models.classify",
-                        format!("{}/{}", resolved.provider, resolved.id),
-                    );
-                    let started = Instant::now();
-                    let models = ctx.model_registry();
-                    let result = limiter
-                        .run(models.classify(
-                            &resolved,
-                            &checked,
-                            ModelsClassifierOptions {
-                                base: ClassifierOptions {
-                                    signal: Some(context.signal.clone()),
-                                    ..Default::default()
-                                },
-                                transforms: Default::default(),
-                                signal_reason: None,
-                            },
-                        ))
-                        .await;
-                    finish_record(
-                        index,
-                        started,
-                        ModelCallResult {
-                            stop_reason: result.stop_reason.into(),
-                            error_message: result.error_message.clone(),
-                            usage: result.usage.clone(),
-                        },
-                    );
-                    Ok(serde_json::to_value(&result).unwrap_or(JsonValue::Null))
-                })
-            }),
-        },
-        CodemodeTool {
-            name: "models.generateImages".to_string(),
-            description: None,
-            input_schema: None,
-            output_schema: None,
-            spread: Some(true),
-            signature: None,
-            execute: Arc::new(move |args: JsonValue, context: CodemodeToolContext| {
-                let ctx = Arc::clone(&ctx_for_images);
-                let push_record = push_for_images.clone();
-                let finish_record = finish_for_images.clone();
-                let limiter = Arc::clone(&limiter_for_images);
-                let add_generated_images = Arc::clone(&add_generated_images);
-                Box::pin(async move {
-                    let arguments = args.as_array().cloned().unwrap_or_default();
-                    let resolved =
-                        resolve_model("models.generateImages", ModelType::Image, &arguments, &ctx)?;
-                    let checked = check_images_context(arguments.get(1))?;
-                    let index = push_record(
-                        "models.generateImages",
-                        format!("{}/{}", resolved.provider, resolved.id),
-                    );
-                    let started = Instant::now();
-                    let models = ctx.model_registry();
-                    let result = limiter
-                        .run(models.generate_images(
-                            &resolved,
-                            &checked,
-                            ModelsImagesOptions {
-                                base: ImagesOptions {
-                                    signal: Some(context.signal.clone()),
-                                    ..Default::default()
-                                },
-                                transforms: Default::default(),
-                                signal_reason: None,
-                            },
-                        ))
-                        .await;
-                    add_generated_images(
-                        result
-                            .output
-                            .iter()
-                            .filter(|block| matches!(block, UserContentBlock::Image(_)))
-                            .count(),
-                    );
-                    finish_record(
-                        index,
-                        started,
-                        ModelCallResult {
-                            stop_reason: result.stop_reason.into(),
-                            error_message: result.error_message.clone(),
-                            usage: result.usage.clone(),
-                        },
-                    );
-                    Ok(serde_json::to_value(&result).unwrap_or(JsonValue::Null))
-                })
-            }),
-        },
-    ]
+    ];
+    globals.extend(
+        [ModelOperation::Classify, ModelOperation::GenerateImages].map(|operation| {
+            let host = host.clone();
+            let push_record = push_record.clone();
+            let finish_record = finish_record.clone();
+            CodemodeTool {
+                name: operation.name().to_owned(),
+                description: None,
+                input_schema: None,
+                output_schema: None,
+                spread: Some(true),
+                signature: None,
+                execute: Arc::new(move |args, context| {
+                    let host = host.clone();
+                    let push_record = push_record.clone();
+                    let finish_record = finish_record.clone();
+                    Box::pin(async move {
+                        let arguments = args.as_array().map(Vec::as_slice).unwrap_or_default();
+                        let model = arguments.first().cloned().unwrap_or_default();
+                        let model_context = arguments.get(1).cloned().unwrap_or_default();
+                        let (index, id) = push_record(operation.name(), preview_args(&model));
+                        let started = Instant::now();
+                        let (outcome, result) = host
+                            .run(operation, id, model, model_context, context.signal)
+                            .await;
+                        finish_record(index, started, result);
+                        outcome
+                    })
+                }),
+            }
+        }),
+    );
+    globals
 }
 
 #[cfg(test)]

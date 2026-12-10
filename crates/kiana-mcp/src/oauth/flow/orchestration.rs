@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::auth_provider::{McpFetch, validate_remote_target};
+use crate::auth_provider::McpFetch;
 use crate::oauth::discovery::{
     DiscoverAuthorizationServerOptions, DiscoverOAuthServerInfoOptions,
     discover_authorization_server_metadata, discover_oauth_server_info, select_resource,
@@ -43,8 +43,9 @@ async fn load_server_info(
     };
     match cached.filter(|state| !state.authorization_server_url.is_empty()) {
         Some(cached) => {
-            validate_remote_target(source, &secure_endpoint(&cached.authorization_server_url)?)
-                .map_err(OAuthFailure::type_error)?;
+            fetch
+                .validate_target(source, &secure_endpoint(&cached.authorization_server_url)?)
+                .await?;
             let metadata = match cached.authorization_server_metadata {
                 Some(metadata) => Some(metadata),
                 None => {
@@ -105,14 +106,15 @@ pub async fn run_flow(
     });
     let discovered =
         load_server_info(provider, options, &source, &fetch, metadata_url.as_ref()).await?;
-    validate_remote_target(
-        &source,
-        &new_url(
-            &discovered.authorization_server_url,
-            "authorization server URL",
-        )?,
-    )
-    .map_err(OAuthFailure::type_error)?;
+    fetch
+        .validate_target(
+            &source,
+            &new_url(
+                &discovered.authorization_server_url,
+                "authorization server URL",
+            )?,
+        )
+        .await?;
     if let Some(metadata) = &discovered.authorization_server_metadata {
         for endpoint in [
             metadata.token_endpoint(),
@@ -122,8 +124,9 @@ pub async fn run_flow(
         .into_iter()
         .flatten()
         {
-            validate_remote_target(&source, &secure_endpoint(endpoint)?)
-                .map_err(OAuthFailure::type_error)?;
+            fetch
+                .validate_target(&source, &secure_endpoint(endpoint)?)
+                .await?;
         }
     }
     if metadata_url.is_none() {

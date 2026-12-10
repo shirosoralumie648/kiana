@@ -7,7 +7,9 @@ use kiana_json::js_string::js_string;
 use serde_json::Value;
 use url::Url;
 
-use crate::auth_provider::{FetchInit, FetchResponse, McpFetch, McpTransportError, ReqwestFetch};
+use crate::auth_provider::{
+    FetchInit, FetchResponse, McpFetch, McpTransportError, ReqwestFetch, validate_endpoint,
+};
 use crate::oauth::discovery::{invalid_url, js_url};
 use crate::oauth::errors::{OAuthFailure, OAuthInsecureEndpointError};
 
@@ -31,10 +33,36 @@ pub(super) struct SourceScopedFetch {
     pub(super) inner: Arc<dyn McpFetch>,
 }
 
+impl SourceScopedFetch {
+    async fn validate_hop(&self, source: &Url, target: &Url) -> Result<(), McpTransportError> {
+        validate_endpoint(source, target).map_err(McpTransportError::network)?;
+        let source_origin = source.origin();
+        if source_origin != self.source.origin() && source_origin != target.origin() {
+            self.inner.validate_target(source, target).await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl McpFetch for SourceScopedFetch {
     async fn fetch(&self, url: &Url, init: FetchInit) -> Result<FetchResponse, McpTransportError> {
         self.inner.fetch_with_source(&self.source, url, init).await
+    }
+
+    async fn validate_target(&self, source: &Url, target: &Url) -> Result<(), McpTransportError> {
+        self.validate_hop(source, target).await?;
+        self.inner.validate_target(&self.source, target).await
+    }
+
+    async fn fetch_with_source(
+        &self,
+        source: &Url,
+        target: &Url,
+        init: FetchInit,
+    ) -> Result<FetchResponse, McpTransportError> {
+        self.validate_hop(source, target).await?;
+        self.fetch(target, init).await
     }
 }
 

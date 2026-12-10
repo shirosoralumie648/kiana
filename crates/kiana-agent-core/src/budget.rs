@@ -246,6 +246,18 @@ pub struct BudgetSnapshot {
 /// 共享句柄。
 pub type BudgetHandle = Arc<Mutex<BudgetController>>;
 
+pub(crate) fn usage_token_count(usage: &Usage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
+    }
+}
+
 /// 墙钟来源（测试可注入）。
 pub type BudgetClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -359,13 +371,9 @@ impl BudgetController {
         self.cost_unknown = !self.cost_known && self.config.max_cost_usd.is_some();
     }
 
-    /// 记录一次 assistant 用量。
+    /// Record model usage reported by an assistant or a tool.
     pub fn record_usage(&mut self, usage: &Usage) {
-        let tokens = if usage.total_tokens > 0 {
-            usage.total_tokens
-        } else {
-            usage.input + usage.output + usage.cache_read + usage.cache_write
-        };
+        let tokens = usage_token_count(usage);
         self.tokens = self.tokens.saturating_add(tokens);
         if self.cost_known {
             self.cost_usd += usage.cost.total;
@@ -374,6 +382,36 @@ impl BudgetController {
             self.cost_usd += usage.cost.total;
             self.cost_known = true;
             self.cost_unknown = false;
+        }
+    }
+
+    /// Check whether another model call may start within an already-running turn.
+    pub(crate) fn additional_call_stop_reason(&self) -> Option<BudgetStopReason> {
+        self.stop_reason
+            .or(self.forced_final)
+            .or_else(|| {
+                self.remaining_wall_clock()
+                    .is_some_and(|remaining| remaining.is_zero())
+                    .then_some(BudgetStopReason::TimeCapped)
+            })
+            .or_else(|| self.usage_stop_reason())
+    }
+
+    fn usage_stop_reason(&self) -> Option<BudgetStopReason> {
+        if self
+            .config
+            .max_tokens
+            .is_some_and(|limit| self.tokens >= limit)
+        {
+            Some(BudgetStopReason::TokenCapped)
+        } else if self
+            .config
+            .max_cost_usd
+            .is_some_and(|limit| self.cost_usd >= limit && (self.cost_known || self.cost_usd > 0.0))
+        {
+            Some(BudgetStopReason::CostCapped)
+        } else {
+            None
         }
     }
 
@@ -411,21 +449,11 @@ impl BudgetController {
         }
 
         // token / cost：越过 100% 时进入 final turn（只进入一次）。
-        let token_capped = self
-            .config
-            .max_tokens
-            .is_some_and(|limit| self.tokens >= limit);
-        let cost_capped = self.config.max_cost_usd.is_some_and(|limit| {
-            self.cost_usd >= limit && (self.cost_known || self.cost_usd > 0.0)
-        });
         if let Some(reason) = self.forced_final {
             decision.force_final = Some(reason);
-        } else if token_capped {
-            self.forced_final = Some(BudgetStopReason::TokenCapped);
-            decision.force_final = Some(BudgetStopReason::TokenCapped);
-        } else if cost_capped {
-            self.forced_final = Some(BudgetStopReason::CostCapped);
-            decision.force_final = Some(BudgetStopReason::CostCapped);
+        } else if let Some(reason) = self.usage_stop_reason() {
+            self.forced_final = Some(reason);
+            decision.force_final = Some(reason);
         }
 
         // 50% / 80% 提醒：turn、token、cost、wall-clock 各自只发一次。

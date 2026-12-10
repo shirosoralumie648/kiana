@@ -1,16 +1,19 @@
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::join_all;
 
 use super::{
     AgentContext, AgentEvent, AgentEventSink, AgentLoopConfig, AgentTool, AssistantMessage,
-    CancellationToken, ExecutedToolCallBatch, FinalizedToolCallOutcome, PreparedToolCall,
-    ToolCallHooks, arguments_to_json, create_error_tool_result, create_tool_result_message,
-    emit_skipped_tool_result, emit_tool_execution_end, emit_tool_execution_update,
-    emit_tool_result_message, execute_prepared_tool_call, finalize_executed_tool_call, is_aborted,
-    poll_steering, prepare_tool_call, tool_call_at, tool_call_content_indices,
+    CancellationToken, ExecutedToolCallBatch, FinalizedToolCallOutcome, PrepaidToolUsage,
+    PreparedToolCall, ToolCallHooks, ToolExecutionScope, arguments_to_json,
+    create_error_tool_result, create_tool_result_message, emit_skipped_tool_result,
+    emit_tool_execution_end, emit_tool_execution_update, emit_tool_result_message,
+    execute_prepared_tool_call, finalize_executed_tool_call, is_aborted, poll_steering,
+    prepare_tool_call, tool_call_at, tool_call_content_indices,
 };
 use crate::types::{ConcurrencySafety, JsonValue, ToolExecutionMode};
 
@@ -28,6 +31,8 @@ pub(super) async fn execute_tool_calls(
         emit,
         sequential: config.tool_execution == Some(ToolExecutionMode::Sequential),
         limit: config.max_tool_concurrency.max(1),
+        budget: config.budget.clone(),
+        tool_context: Arc::new(context.clone()),
     };
     scheduler.run(assistant, config).await
 }
@@ -39,6 +44,8 @@ struct ToolScheduler<'a> {
     emit: &'a AgentEventSink,
     sequential: bool,
     limit: usize,
+    budget: Option<crate::budget::BudgetHandle>,
+    tool_context: Arc<AgentContext>,
 }
 
 impl ToolScheduler<'_> {
@@ -50,6 +57,7 @@ impl ToolScheduler<'_> {
         let indices = tool_call_content_indices(assistant);
         let mut batch = ExecutedToolCallBatch {
             messages: Vec::with_capacity(indices.len()),
+            prepaid: Vec::with_capacity(indices.len()),
             terminate: !indices.is_empty(),
             steering_messages: Vec::new(),
             skipped_by_steering_from: None,
@@ -76,7 +84,8 @@ impl ToolScheduler<'_> {
                 if let Some(prepared) = deferred {
                     let outcome = unexecuted(prepared, reason);
                     emit_tool_execution_end(&outcome, self.emit).await;
-                    self.append_outcome(&mut batch, outcome).await;
+                    self.append_outcome(&mut batch, outcome, PrepaidToolUsage::default())
+                        .await;
                 }
                 for &index in &indices[next..] {
                     let message = emit_skipped_tool_result(
@@ -96,10 +105,11 @@ impl ToolScheduler<'_> {
                 .await;
             // The group is bounded before polling, and every future settles before the next group.
             // Ends are sent on completion and `join_all` keeps transcript results in source order.
+            let assistant = Arc::new(assistant.clone());
             let results =
-                join_all(group.into_iter().map(|call| self.settle(assistant, call))).await;
-            for result in results {
-                self.append_outcome(&mut batch, result).await;
+                join_all(group.into_iter().map(|call| self.settle(&assistant, call))).await;
+            for (result, prepaid) in results {
+                self.append_outcome(&mut batch, result, prepaid).await;
             }
         }
         batch
@@ -191,15 +201,25 @@ impl ToolScheduler<'_> {
 
     async fn settle(
         &self,
-        assistant: &AssistantMessage,
+        assistant: &Arc<AssistantMessage>,
         prepared: PreparedToolCall,
-    ) -> FinalizedToolCallOutcome {
-        let finalized = match &prepared {
+    ) -> (FinalizedToolCallOutcome, PrepaidToolUsage) {
+        let (finalized, prepaid) = match &prepared {
             PreparedToolCall::Prepared { .. } if !is_aborted(&self.signal) => {
                 let on_update = emit_tool_execution_update(prepared.tool_call(), self.emit);
-                let executed =
-                    execute_prepared_tool_call(&prepared, self.signal.clone(), &on_update).await;
-                finalize_executed_tool_call(
+                let scope = ToolExecutionScope::new(
+                    prepared.tool_call().id.clone(),
+                    assistant.clone(),
+                    self.tool_context.clone(),
+                    self.hooks.clone(),
+                    self.budget.clone(),
+                );
+                let executed = ToolExecutionScope::run(
+                    Some(scope.clone()),
+                    execute_prepared_tool_call(&prepared, self.signal.clone(), &on_update),
+                )
+                .await;
+                let finalized = finalize_executed_tool_call(
                     self.context,
                     assistant,
                     &prepared,
@@ -207,23 +227,30 @@ impl ToolScheduler<'_> {
                     &self.hooks,
                     self.signal.clone(),
                 )
-                .await
+                .await;
+                let prepaid = scope.prepaid(finalized.result.usage.as_ref());
+                (finalized, prepaid)
             }
-            _ => unexecuted(prepared, "Operation aborted"),
+            _ => (
+                unexecuted(prepared, "Operation aborted"),
+                PrepaidToolUsage::default(),
+            ),
         };
         emit_tool_execution_end(&finalized, self.emit).await;
-        finalized
+        (finalized, prepaid)
     }
 
     async fn append_outcome(
         &self,
         batch: &mut ExecutedToolCallBatch,
         outcome: FinalizedToolCallOutcome,
+        prepaid: PrepaidToolUsage,
     ) {
         batch.terminate &= outcome.result.terminate == Some(true);
         let message = create_tool_result_message(&outcome);
         emit_tool_result_message(&message, self.emit).await;
         batch.messages.push(message);
+        batch.prepaid.push(prepaid);
     }
 }
 
@@ -260,5 +287,19 @@ pub(super) async fn wait_or_cancel<F: Future>(
             () = signal.cancelled() => None,
         },
         None => Some(future.await),
+    }
+}
+
+/// Let a running executor or its update sink complete cooperative cleanup after cancellation.
+pub(super) async fn wait_or_cancel_with_grace<F: Future>(
+    future: F,
+    signal: Option<&CancellationToken>,
+) -> Option<F::Output> {
+    const CANCELLATION_GRACE: Duration = Duration::from_millis(500);
+
+    tokio::pin!(future);
+    match wait_or_cancel(future.as_mut(), signal).await {
+        Some(result) => Some(result),
+        None => tokio::time::timeout(CANCELLATION_GRACE, future).await.ok(),
     }
 }

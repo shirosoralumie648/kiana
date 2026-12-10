@@ -96,7 +96,7 @@ use crate::jsonrpc::McpError;
 mod address_policy;
 mod reqwest_fetch;
 
-pub(crate) use address_policy::validate_remote_target;
+pub(crate) use address_policy::{validate_endpoint, validate_remote_target};
 pub use reqwest_fetch::{DEFAULT_MAX_REDIRECTS, ReqwestFetch};
 
 tokio::task_local! {

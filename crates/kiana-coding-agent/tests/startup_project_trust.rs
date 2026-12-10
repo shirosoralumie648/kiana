@@ -108,6 +108,42 @@ fn startup_trust_blocks_project_session_dir_until_explicit_approval() {
 }
 
 #[test]
+fn startup_trust_override_stays_with_the_launch_directory_when_resuming() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let other = root.path().join("other");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(other.join(".kiana")).unwrap();
+    fs::write(
+        other.join(".kiana/settings.json"),
+        r#"{"compaction":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let session = root.path().join("existing.jsonl");
+    let header = json!({
+        "type": "session",
+        "version": 3,
+        "id": "existing-session",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "cwd": other,
+    });
+    fs::write(&session, format!("{}\n", kiana_json::stringify(&header))).unwrap();
+    let session = session.to_str().unwrap();
+    let agent = root.path().join("agent");
+    let trust = ProjectTrustStore::new(agent.to_str().unwrap());
+    trust.set(other.to_str().unwrap(), Some(false)).unwrap();
+
+    let (state, stderr) = run_headless(root.path(), &["--trust-project", "--session", session]);
+    assert!(stderr.contains("This project is not trusted"), "{stderr}");
+    assert_eq!(state["autoCompactionEnabled"], true);
+
+    trust.set(other.to_str().unwrap(), Some(true)).unwrap();
+    let (state, stderr) = run_headless(root.path(), &["--no-trust-project", "--session", session]);
+    assert!(!stderr.contains("This project is not trusted"), "{stderr}");
+    assert_eq!(state["autoCompactionEnabled"], false);
+}
+
+#[test]
 fn startup_migration_waits_for_project_trust_and_keeps_global_migration() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");

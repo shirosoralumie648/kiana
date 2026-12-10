@@ -62,6 +62,7 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
             // 就会退回父会话工具表。
             let cwd = kiana_extensions::current_cwd_override();
             let nested_scope = kiana_extensions::current_nested_tool_scope();
+            let tool_scope = kiana_agent_core::agent_loop::ToolExecutionScope::current();
             let cancel = signal.clone();
             let dispatch = move || async move {
                 // `execute()` 必须在作用域内**构造并轮询**：部分实现会在返回 future
@@ -72,6 +73,7 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
                         .await
                 };
                 let run = kiana_extensions::with_optional_nested_tool_scope(nested_scope, run);
+                let run = kiana_agent_core::agent_loop::ToolExecutionScope::run(tool_scope, run);
                 match cwd {
                     Some(cwd) => kiana_extensions::with_cwd_override(cwd, run).await,
                     None => run.await,

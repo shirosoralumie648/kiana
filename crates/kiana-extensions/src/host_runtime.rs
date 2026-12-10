@@ -98,7 +98,7 @@ pub fn default_js_host_config(cwd: Option<&Path>, agent_dir: Option<&Path>) -> J
         mcp_register: false,
         terminal_raw_input: false,
         session_mutate: true,
-        env_read: true,
+        env_read: false,
         memory_max_pages: 1024,
         fuel: 50_000_000,
         timeout_ms: 30_000,

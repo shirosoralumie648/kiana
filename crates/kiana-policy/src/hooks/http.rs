@@ -298,9 +298,7 @@ async fn execute(
 fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => {
-            ip.is_loopback() || ip.to_ipv4().is_some_and(|ip| ip.is_loopback())
-        }
+        Some(url::Host::Ipv6(ip)) => ssrf::is_loopback_ip(ip.into()),
         Some(url::Host::Domain(host)) => {
             let host = host.trim_end_matches('.');
             host.eq_ignore_ascii_case("localhost")
@@ -511,6 +509,9 @@ mod tests {
             "http://127.0.2.1/hook",
             "http://[::1]/hook",
             "http://[::ffff:127.0.0.1]/hook",
+            "http://[::127.0.0.1]/hook",
+            "http://[64:ff9b::127.0.0.1]/hook",
+            "http://[2002:7f00:1::]/hook",
             "http://localhost/hook",
             "http://sub.localhost/hook",
         ] {

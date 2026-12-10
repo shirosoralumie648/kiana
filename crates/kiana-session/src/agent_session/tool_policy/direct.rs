@@ -85,7 +85,7 @@ impl Core {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
-        self.refusal_for(&engine, &request, hook_allowed, None)
+        self.refusal_for(&engine, &request, hook_allowed, None, None)
             .await
     }
 }

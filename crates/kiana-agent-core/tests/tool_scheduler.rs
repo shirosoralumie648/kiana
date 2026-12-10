@@ -261,3 +261,84 @@ async fn a_panicking_tool_does_not_drop_shared_siblings_or_the_next_group() {
         3
     );
 }
+
+#[tokio::test]
+async fn cancelled_tool_keeps_the_error_from_cooperative_cleanup() {
+    let signal = CancellationToken::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let tool = test_tool("cleanup", {
+        let started = Arc::clone(&started);
+        let signal = signal.clone();
+        move |_, _| {
+            let started = Arc::clone(&started);
+            let signal = signal.clone();
+            Box::pin(async move {
+                started.notify_one();
+                signal.cancelled().await;
+                tokio::task::yield_now().await;
+                Err(AgentToolError {
+                    message: "saved cleanup output".to_owned(),
+                    name: None,
+                    stack: None,
+                })
+            })
+        }
+    });
+    let (results, _) = tokio::join!(
+        run_tools(
+            tool,
+            &["call"],
+            AgentLoopConfig::default(),
+            Some(signal.clone())
+        ),
+        async {
+            started.notified().await;
+            signal.cancel();
+        },
+    )
+    .0;
+    assert!(results[0].is_error);
+    assert_eq!(
+        kiana_agent_core::loop_guard::tool_result_text(&results[0]),
+        "saved cleanup output"
+    );
+}
+
+#[tokio::test]
+async fn tool_usage_counts_in_the_run_budget_once() {
+    use kiana_agent_core::agent_loop::ToolExecutionScope;
+    use kiana_agent_core::budget::{BudgetConfig, BudgetStopReason, budget_handle, with_budget};
+    use kiana_ai::types::{Model, Usage};
+
+    let budget = budget_handle(BudgetConfig::new().with_max_tokens(10), &Model::default());
+    let tool = test_tool("accounting", |id, _| {
+        Box::pin(async move {
+            let usage = Usage {
+                total_tokens: 6,
+                ..Default::default()
+            };
+            if id == "prepaid" {
+                let scope = ToolExecutionScope::current().expect("agent tool scope");
+                assert_eq!(scope.additional_model_call_stop_reason(), None);
+                scope.record_model_usage(&usage);
+            }
+            Ok(AgentToolResult {
+                usage: Some(usage),
+                ..successful_tool()
+            })
+        })
+    });
+    let (results, _) = run_tools(
+        tool,
+        &["prepaid", "reported"],
+        AgentLoopConfig::default().with_budget(budget.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(with_budget(&budget, |budget| budget.tokens()), 12);
+    assert_eq!(
+        with_budget(&budget, |budget| budget.forced_final()),
+        Some(BudgetStopReason::TokenCapped)
+    );
+}

@@ -23,6 +23,8 @@
 //! ask-user 的 `Other` 常驻语义参考 ClaudeCode `AskUserQuestionTool/prompt.ts`
 //! （"Users will always be able to select Other"）。实现按 Kiana 的纯同步状态机重写。
 
+mod queue;
+
 use std::collections::VecDeque;
 
 use crate::render_core::approval::{
@@ -703,20 +705,6 @@ impl ModalArbiter {
     pub fn enqueue_ask_user(&mut self, dialog: AskUserDialog) {
         self.ask_users.push_back(dialog);
         self.promote_if_idle();
-    }
-
-    /// 按队列位置取消 ask-user，位置从当前活动的问题对话框开始计算。
-    pub(crate) fn remove_ask_user_at(&mut self, position: usize) {
-        if self.active_kind() == Some(ModalKind::AskUser) {
-            if position == 0 {
-                self.active = None;
-                self.promote_if_idle();
-            } else {
-                let _ = self.ask_users.remove(position - 1);
-            }
-        } else {
-            let _ = self.ask_users.remove(position);
-        }
     }
 
     /// 打开设置 modal（抢占当前 modal，但不丢队列）。
