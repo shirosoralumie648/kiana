@@ -15,16 +15,17 @@ impl AgentSession {
             return Err(tool_error("task_resume_requires_work_store"));
         }
         let continuation = cancel.child_token();
-        let outcome = self
-            .resume_work_for_run(
-                handle.work_id,
-                Some(&handle.run_id),
-                prompt,
-                Some(continuation.clone()),
-                WorkOptions::default().with_event_sink(events.sink(session_id, continuation)),
-            )
-            .await
-            .map_err(|error| tool_error(format!("task_resume_rejected: {error}")))?;
+        // 恢复 future 内嵌 Work 生命周期的状态。会话线程桥上还有多层轮询和
+        // 取消处理，将这段状态放在堆上，为同栈解码 Work 账本留出空间。
+        let outcome = Box::pin(self.resume_work_for_run(
+            handle.work_id,
+            Some(&handle.run_id),
+            prompt,
+            Some(continuation.clone()),
+            WorkOptions::default().with_event_sink(events.sink(session_id, continuation)),
+        ))
+        .await
+        .map_err(|error| tool_error(format!("task_resume_rejected: {error}")))?;
         let details = serde_json::json!({
             "workId": outcome.request.work_id,
             "runId": outcome.request.run_id,

@@ -435,8 +435,7 @@ cat ~/.kiana/ide/<port>.lock
 
 磁盘处理：
 
-- 会话文件只追加，当前没有自动清理磁盘文件的机制，也没有内置的会话清理命令；`compaction` 只影响上下文，不会删除历史 `.jsonl` 条目。
-- 需要释放空间时，可以在确认没有会话正在使用后，手动删除旧的会话文件；删除后对应会话无法恢复。
+- 用 `kiana sessions list --all` 查看会话。用 `kiana sessions purge` 预览保留策略将清理的文件，确认后用 `kiana sessions purge --apply` 执行。`compaction` 只压缩模型上下文，历史 `.jsonl` 条目仍保留。
 - 不需要保存会话时用 `--no-session`。
 - 把会话移到大磁盘：`kiana --session-dir /path/to/sessions`，或设置 `KIANA_CODING_AGENT_SESSION_DIR`。
 - 磁盘满时通常会看到 Node 风格的 `ENOSPC: no space left on device, ...`。清理会话/缓存或更换 agent 目录后重试。
@@ -449,6 +448,18 @@ cat ~/.kiana/ide/<port>.lock
 
 ## 会话文件损坏
 
+用 `kiana sessions list` 定位会话，`kiana sessions doctor` 诊断文件，`kiana sessions repair` 预览修复，或用 `kiana sessions purge` 预览按保留策略清理的文件。确认修复或清理计划后，用对应命令的 `--apply` 执行。
+
+```bash
+kiana sessions list
+kiana sessions doctor /path/to/session.jsonl
+kiana sessions repair /path/to/session.jsonl --dry-run
+kiana sessions repair /path/to/session.jsonl --apply
+kiana sessions purge
+```
+
+`kiana sessions doctor --all` 可体检所有项目的会话，`kiana sessions repair` 可预览当前项目的修复计划。 [会话命令](sessions.md)
+
 症状与判定：
 
 - 打开会话时报 `Session file is not a valid kiana session: <path>`：文件非空，但首个能解析的行不是
@@ -459,7 +470,7 @@ cat ~/.kiana/ide/<port>.lock
 - 迁移（v1/v2 → v3）覆盖原文件前会自动备份为同目录 `<会话文件名>.bak-<UTC 时间戳>`，失败则中止
   迁移；每个会话只保留最近 5 个备份。细节见 [会话管理](sessions.md#会话存放在哪里)。
 
-体检与修复入口（当前为库 API，CLI 子命令尚未接线）：
+嵌入宿主也可以调用体检与修复 API。
 
 ```rust
 use kiana_session_core::session_manager::{

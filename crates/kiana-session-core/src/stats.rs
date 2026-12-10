@@ -1,4 +1,4 @@
-//! Bounded, read-only aggregation over the flat and project session layouts.
+//! WP19-S14 跨会话统计，在扫描上限内只读遍历平铺和按项目存放的会话文件并聚合结果。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

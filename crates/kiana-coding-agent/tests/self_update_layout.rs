@@ -31,6 +31,17 @@ fn layout_and_current() {
         fs::read_link(w.root().join("current")).unwrap(),
         std::path::Path::new("releases/1.0.1")
     );
+    for binary in ["kiana", "kiana-rpc", "kiana-host"] {
+        let launcher = w.root().join("bin").join(binary);
+        assert_eq!(
+            fs::read_link(&launcher).unwrap(),
+            std::path::Path::new("../current/bin").join(binary),
+        );
+        assert_eq!(
+            fs::read(&launcher).unwrap(),
+            fs::read(w.root().join("releases/1.0.1/bin").join(binary)).unwrap(),
+        );
+    }
     assert!(w.root().join("releases/1.0.0/bin/kiana").is_file());
     assert!(w.root().join("current/bin/CHANGELOG.md").is_file());
     assert!(!w.root().join(".self-update-staging").exists());

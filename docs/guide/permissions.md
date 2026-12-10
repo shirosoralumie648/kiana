@@ -54,7 +54,7 @@ kiana --permission-mode default \
 | 配置来源 | 说明 |
 | --- | --- |
 | 无 `permissions` 配置 | 安装 `workspace` 默认引擎（安全基线） |
-| `permissions` 对象中的 `mode`/`rules`/`allow`/`deny`/`ask`/`addDirs`/`workspaceRoots`/`additionalDirectories` 或[工作区边界键](#工作区边界键) | 按配置构造；没有写 `mode` 时按 `default` |
+| `permissions` 对象中的 `mode`/`rules`/`allow`/`deny`/`ask`/`addDirs`/`workspaceRoots`/`additionalDirectories` 或[工作区边界键](#工作区边界键) | 按配置构造。省略权限模式时使用 `workspace` |
 | `--permission-mode <mode>` | 覆盖 settings 的模式 |
 | `--allow <rule>` / `--deny <rule>` / `--ask <rule>` / `--add-dir <dir>` | 追加规则/可写根；不会关闭引擎 |
 | `KIANA_PERMISSIONS` 或 `KIANA_PERMISSION_MODE` | settings 没有有效 `permissions` 配置时作为回退 |
@@ -69,15 +69,14 @@ kiana --permission-mode default \
 | 模式 | 读 | 写 | 执行 shell | MCP / 其它工具 |
 | --- | --- | --- | --- | --- |
 | `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外/`.git`/`.kiana` 询问 | 区内且可静态分析时允许；区外/网络/危险命令/解释器脚本询问 | MCP 询问；内建非文件工具允许；扩展工具与网络工具（`web_fetch`/`web_search`）询问 |
-| `read-only` | 工作区内允许，区外拒绝 | 拒绝 | 内建 Bash 通过只读分类后允许 | 内建搜索和抓取可用。MCP 和其它工具默认拒绝 |
+| `read-only` | 工作区内允许，区外拒绝 | 拒绝 | 内建 Bash 通过只读分类后允许 | MCP 拒绝。网络查询的例外及其它工具的规则见下文 |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许；区外与 `.git`/`.kiana` 询问 | 询问 | 询问 |
 | `bypass` | 允许 | 允许 | 允许 | 允许 |
 
 `workspace` 是产品默认：它把“允许”限制在可静态证明位于工作区内的操作，并把
 不可分析的命令（未闭合引号、变量重定向、`python -c` 等内联脚本）降级为询问。
-`workspace-write` 沙箱限制**写入与网络**；它不提供读隔离（全盘可读），读边界
-完全由权限层的静态分析执行。解释器/包装器漏报与 TOCTOU 属已知残余风险，见
+`workspace-write` 沙箱限制写入与网络，并保护默认凭据和守护进程套接字等读取路径。工作区外的其他读取由权限层的静态分析判断。解释器/包装器漏报与 TOCTOU 属已知残余风险，见
 `docs/implementation/kiana-v1/THREAT-MODEL.md`。
 
 表中的「允许/询问/拒绝」是模式给出的默认结论，不是最终结论：
@@ -88,7 +87,7 @@ kiana --permission-mode default \
 - 写入 `.git` / `.kiana` 是安全确认：在 `default` / `accept-edits` 下即使有 `allow` 规则也会每次询问；`read-only` 直接拒绝；`bypass` 跳过确认。
 - `bypass` 可以被 `disableBypassPermissionsMode` 强制降级为 `default`（管理员层常用它做强制限制）。
 
-`workspace` / `accept-edits` 的「工作区内」按会话工作目录与 `addDirs` 计算；符号链接会先解析真实路径再判断。`workspace` 会同时安装 `workspace-write` 沙箱；`accept-edits` 只影响审批，不会自动启用沙箱。
+`workspace` / `accept-edits` 的「工作区内」按会话工作目录与 `addDirs` 计算。符号链接会先解析真实路径再判断。两种模式默认使用 `workspace-write` 沙箱。
 
 命令行仍接受 `workspace-write` 和 `danger-full-access` / `bypass-permissions` 作为兼容别名，分别对应 `accept-edits` 和 `bypass`。`--permission-mode plan` 已弃用，现等同于 `--plan`。
 
@@ -96,9 +95,9 @@ kiana --permission-mode default \
 
 进入计划模式会保存进入前的权限，并启用 `read-only`。批准后恢复进入前的权限。`approval` 中选择自动接受编辑则切换到 `accept-edits`，原权限已是 `read-only` 时继续保持只读。继续规划及审批超时均保留只读权限。
 
-只读门控在显式 Deny 和工作区边界之后、已有批准与 Allow 之前检查。门控适用于读写、执行和网络动作。只读模式仍允许内建的会话规划工具、提问和内建 Web 查询。
+只读门控在显式 Deny 和工作区边界之后、已有批准与 Allow 之前检查。工作区外的 `Read` 以及被门控拒绝的 `Write`、`Execute`、`Network` 和 `MCP` 无法通过 Allow 或已有批准解禁。内建 Bash 需通过只读分类。内建 `web_fetch` 和 `web_search` 可用，同名扩展走普通网络审批。内建规划与提问工具仍可用。被门控默认拒绝的 `Other` 可继续匹配显式规则或批准。
 
-`planning.readOnlyShell.enabled` 默认为 `true`。设为 `false` 后，只读权限中的内建 Bash 全部被分类器拒绝。前缀按字面 argv 单词匹配，并逐段检查命令。每段都要命中 allow 且避开 deny。动态展开、命令替换、写重定向与写入型参数会被额外拒绝，执行时仍受沙箱约束。
+`planning.readOnlyShell.enabled` 默认为 `true`。设为 `false` 后，只读权限中的内建 Bash 全部被分类器拒绝。`planning.readOnlyShell.allow` 与 `planning.readOnlyShell.deny` 按字面 argv 前缀逐段匹配。每段都要命中 allow 且避开 deny。动态展开、命令替换、写重定向与写入型参数会被额外拒绝，执行时仍受沙箱约束。
 
 - 默认 allow 包括 `git status`、`git diff`、`git log`、`git show`、`git branch`、`git rev-parse`、`ls`、`pwd`、`cat`、`head`、`tail`、`rg`、`grep`、`find`、`sed -n`、`wc`、`file`、`stat`、`date`。
 - 默认 deny 包括 `rm`、`rmdir`、`mv`、`cp`、`dd`、`tee`、`truncate`、`chmod`、`chown`、`kill`、`pkill`、`git push`、`git checkout`、`git reset`、`git clean`、`git stash`、`npm`、`pnpm`、`yarn`、`cargo build`、`cargo run`、`cargo install`。其余未命中 allow 的命令也会被拒绝。
@@ -361,7 +360,7 @@ S6 统一解析后，`Bash(git status)` 是精确命令。旧版 skills 曾把�
 | 2 | `deny` 规则 | 拒绝 |
 | 3 | shell 等价操作的 `deny` 规则（`cat`、`ls`、`curl`、重定向等） | 拒绝 |
 | 4 | 工作区读写边界键 | 拒绝；当前在 `bypass` 下仍生效，待产品确认 |
-| 4a | 只读门控 | 在 `read-only` 模式检查读写、执行和网络动作 |
+| 4a | 只读门控 | 在 `read-only` 模式检查读、写、执行、网络及 MCP，门控拒绝优先于批准和 Allow。`Other` 保留匹配规则与审批的机会 |
 | 5 | 写入受保护目录 `.git` / `.kiana` | 询问；`read-only` 与 `bypass` 不走此分支 |
 | 6 | 「总是允许」生成的 `approved` 规则 | 允许 |
 | 7 | 本会话的批准记录 | 允许 |
@@ -441,7 +440,7 @@ API 可通过 `PermissionEngine::rule_diagnostics()` 读取诊断。`kiana docto
 | --- | --- |
 | `disableBypassPermissionsMode` | 禁止进入 `bypass`；settings、`--permission-mode` 与运行期切换都会被降级为 `default` |
 | `allowManagedPermissionRulesOnly` | `allow` / `ask` 规则只采信管理员层；其它层的 `deny` 仍然合并 |
-| `allowedMcpServers` / `deniedMcpServers` | 当前只参与配置解析与合并，运行期未发现 MCP 服务器过滤调用（见「限制与排查」） |
+| `allowedMcpServers` / `deniedMcpServers` | 在连接和工具调用时过滤 MCP 服务器，拒绝规则优先。 [MCP 管理员策略](mcp.md#管理员策略) |
 
 ### settings、环境变量与命令行的优先级
 
@@ -486,7 +485,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 
 | 目标 | 配置 |
 | --- | --- |
-| 完全只读，但允许 `git status` | `--permission-mode read-only --allow "command:git status"` |
+| 在只读模式下将 Bash 的允许前缀限定为 `git status` | `{"permissions":{"mode":"read-only"},"planning":{"readOnlyShell":{"allow":["git status"]}}}` |
 | 默认询问，但完全禁止 `rm` | `--permission-mode default --deny "command:rm"` |
 | 允许读，禁止读取 `~/.ssh` | `{"permissions": {"mode": "default", "deny": ["path:~/.ssh"]}}` |
 | 接受工作区内编辑，并额外允许 `../shared` | `{"permissions": {"mode": "accept-edits", "addDirs": ["../shared"]}}` |
@@ -495,13 +494,13 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 | 只放行一条审查过的命令，其它同程序调用仍询问 | `{"permissions": {"mode": "default", "rules": [{"argv": ["python3", "script.py"], "decision": "allow"}]}}` |
 | 禁止 MCP 工具，但保留内建工具 | `--deny "tool:mcp__*"` |
 | 放行 `web_fetch` 访问 `docs.example.com` | `--allow 'domain:docs.example.com'` |
-| 在只读模式下按 glob 额外放行 `~/shared` 子树的读取 | `--permission-mode read-only --allow 'glob:actions=read:~/shared/**'` |
+| 把共享目录加入只读会话的读取范围 | `--permission-mode read-only --add-dir /path/to/shared` |
 | 拒绝读取工作区外的路径 | `{"permissions": {"blockReadsOutsideWorkingDirectories": true}}` |
 
 ## 限制与排查
 
 - **默认启用**：没有 `permissions`、权限 flag 或环境变量时使用 `workspace` 模式，并安装 `workspace-write` 沙箱；工作区外与不可分析的调用会询问（无 UI 时拒绝）。只有显式 `mode: "off"` / `KIANA_PERMISSIONS=off` 才关闭权限层。
-- **`read-only` 不是不可覆盖的硬拒绝**：显式 `allow` 规则（包括之前「总是允许」写下的 `approved` 规则）仍可放行匹配的调用。要强制阻止某类操作，请写 `deny` 规则。
+- **`read-only` 优先执行类别门控**。门控对读取、写入、执行、网络和 MCP 的拒绝先于 `allow` 和已有批准。内建 Bash 的允许前缀由 `planning.readOnlyShell.allow` 配置。只有 `Other` 类工具可借助规则或已有批准覆盖默认只读拒绝。 [计划模式与只读命令](#计划模式与只读命令)
 - **`bypass` 下的拒绝**：显式 `deny` 规则仍然生效。当前读写边界键在 `bypass` 下仍会拒绝，是否保留该行为待产品确认。`disableBypassPermissionsMode` 为真时，`bypass` 会被降级为 `default`。
 - **非交互模式默认不自动批准**：`--print`、`--mode json` 没有审批通道时，「询问」一律转为拒绝。可以显式加 `--yes` / `-y` 把这种 `Ask` 当作 Allow once（每次都有 `permission_decided` 审计事件），或用 `--allow` / `--permission-mode` 预先放行。`--yes` 不是 bypass，`Deny` 仍然优先；RPC 有自己的审批通道，不受影响。
 - **「总是允许」有边界**：`.git` / `.kiana` 写入、`destructiveHint` / `openWorldHint` 的 MCP 工具只能逐次批准；`Project` / `Local` 作用域要求项目受信任。
@@ -519,7 +518,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **Bash 括号语法区分精确和前缀**。`Bash(git status)` 是精确命令，需要前缀时用 `Bash(git status:*)`。
 - **`/permissions` 面板**　在 TUI 中可查看和编辑规则、切换模式、管理工作区目录；`--print` 模式输出权限文本。在 Workspace 页选中仅由一份可编辑设置授予的目录，按 `d` 或 `Delete`，再按 `y` 确认。保存后，本次会话的权限检查与后续工具执行立即采用更新后的目录，重启也会读取新配置。工作目录、CLI 或托管策略授予的目录，以及由多份配置同时授予的目录会标为只读。项目和本地设置需要项目信任，可用 `/trust` 管理。
 - **`apply_patch` 的权限分类**：与 `edit`/`write` 同为「写」，`workspace` / `accept-edits` 对工作区内目标自动放行；目标路径来自补丁解析，客户端自报的路径会被忽略。
-- **MCP 服务器开关尚未接线**：`permissions.enabledMcpjsonServers`、`disabledMcpjsonServers`、`allowedMcpServers`、`deniedMcpServers` 目前只参与配置解析与合并，未发现运行期的 MCP 服务器过滤调用；不要依赖它们做访问控制。
+- **MCP 服务器过滤**。`permissions.enabledMcpjsonServers` 和 `disabledMcpjsonServers` 管理共享项目服务器的批准。`allowedMcpServers` 和 `deniedMcpServers` 限制可连接和调用的服务器。 [MCP 项目服务器批准](mcp.md#项目服务器批准) · [MCP 管理员策略](mcp.md#管理员策略)
 
 排查建议：
 

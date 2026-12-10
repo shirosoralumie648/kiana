@@ -1,3 +1,8 @@
+//! CLI 创建会话后，按参数和输入选择交互、RPC、无界面或守护进程模式。
+//! `run_modes` 先合并诊断并处理元信息请求，再准备 stdin、初始消息和扩展运行时。
+//! 守护进程可与 Cron 共存，退出后释放会话运行时。作用域退出时由守卫取消 IDE 连接任务。
+//! 启动校验用 `CliExit` 返回失败。模式处理器返回退出码，无界面及守护进程路径负责恢复 stdout。
+
 use super::background::{
     collect_startup_doctor_checks, connect_startup_ide, maybe_start_cron,
     recover_interrupted_prompt, refresh_rpc_catalog, run_daemon_mode,

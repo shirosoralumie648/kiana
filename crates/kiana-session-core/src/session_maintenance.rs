@@ -1,4 +1,4 @@
-//! Read-only retention planning and lease-aware session cleanup.
+//! WP14-S7 会话留存。只读扫描生成计划，清理时检查写入租约，可移入 `.trash` 后清除。
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;

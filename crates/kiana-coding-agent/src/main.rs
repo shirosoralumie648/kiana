@@ -1,10 +1,26 @@
-//! Process entry point for `kiana`.
+//! `kiana` 命令行的进程入口。
 //!
-//! Handles the standalone help and version flags. For a full run it configures
-//! the process, starts the current-thread runtime, and dispatches through
-//! `kiana_coding_agent::main`. The library chooses the interface and assembles the
-//! session. This entry point keeps thread-local services on the owning thread
-//! and flushes output before returning the process status.
+//! # 这个 crate 解决什么问题
+//! 统一初始化进程环境、运行时和输出，使应用层可以在同一个入口选择交互或无界面运行。
+//!
+//! # 在系统中的位置
+//! Shell 启动此进程。`kiana_coding_agent::main` 负责选择应用模式和创建会话，
+//! [`Output`] 负责进程输出的冲刷。
+//!
+//! # 核心概念与类型
+//! 参数从 `OsString` 转为 `Vec<String>`。单线程 Tokio 运行时和 `LocalSet` 让会话与
+//! JS 扩展服务留在所属线程。最终以 `ExitCode` 向启动方报告执行结果。
+//!
+//! # 一次典型调用
+//! 初始化 stderr tracing 并读取参数。单独的帮助、版本参数直接返回。完整启动先设置
+//! CLI 与进程策略，再进入 `LocalSet` 执行应用，等待输出冲刷后关闭运行时。
+//!
+//! # 边界与失败模式
+//! CLI 仅在启动运行时前修改进程环境。运行时构建失败会 panic，应用退出值转为 `u8`。
+//! 协议客户端取消后可能仍持有 stdin，运行时使用后台关闭来避免等待阻塞读操作。
+//!
+//! # 阅读顺序
+//! 先看 `main` 的启动顺序，再跟到 `kiana_coding_agent::main` 和库内的 `app/modes.rs`。
 
 use std::process::ExitCode;
 

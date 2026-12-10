@@ -68,7 +68,7 @@ BLOCKED。
   "tree": "<40 hex>",
   "branch": "v1.1-baseline",
   "toolchain": {"rustc":"1.99.1","cargo":"1.99.1","nextest":"0.9.151"},
-  "environment": {"os":"linux","cpu":"16","ramGiB":32,"cwd":"/home/ctyun/code/kiana"},
+  "environment": {"os":"linux","cpu":"16","ramGiB":32,"cwd":"/path/to/kiana"},
   "command": "cargo nextest run ...",
   "exit_code": 0,
   "counts": {"passed":0,"failed":0,"skipped":0,"flaky":0},

@@ -2,6 +2,7 @@
 param(
     [string]$Version,
     [switch]$DryRun,
+    [switch]$Uninstall,
     [Alias('h')][switch]$Help
 )
 
@@ -9,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     @'
 Usage: install.ps1 [-Version TAG] [-DryRun] [-Help]
+       install.ps1 -Uninstall [-DryRun]
 Installs kiana, kiana-rpc and kiana-host from a release archive.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
@@ -25,6 +27,98 @@ if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotmatch $versionP
 
 $root = if ($env:KIANA_INSTALL_ROOT) { $env:KIANA_INSTALL_ROOT } else { Join-Path $HOME '.kiana' }
 $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($root)
+$managedBinaries = @('kiana', 'kiana-rpc', 'kiana-host')
+
+function Open-InstallLock {
+    [IO.File]::Open(
+        (Join-Path $root 'install.lock'), [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None
+    )
+}
+
+function Get-LauncherText([string]$Binary) {
+    $template = @'
+@echo off
+setlocal
+set "kiana_version="
+set /p "kiana_version=" < "%~dp0..\current"
+if not defined kiana_version exit /b 1
+"%~dp0..\releases\%kiana_version%\bin\@BIN@.exe" %*
+exit /b %errorlevel%
+'@
+    ($template.Replace('@BIN@', $Binary) -replace '\r?\n', "`r`n") + "`r`n"
+}
+
+if ($Uninstall) {
+    if ($PSBoundParameters.ContainsKey('Version')) { throw '-Uninstall cannot be combined with -Version' }
+    if ($DryRun) {
+        "Would uninstall Kiana from $root"
+        return
+    }
+    if ([IO.Directory]::Exists($root)) {
+        $lock = Open-InstallLock
+        try {
+            $bin = Join-Path $root 'bin'
+            $releases = Join-Path $root 'releases'
+            if ([IO.Directory]::Exists($bin) -and
+                ([IO.File]::GetAttributes($bin) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a directory: $bin"
+            }
+            $current = Join-Path $root 'current'
+            $currentItem = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+            $releaseBin = $null
+            if ($currentItem) {
+                if ($currentItem.PSIsContainer) {
+                    if (-not ($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        throw "Expected a release pointer: $current"
+                    }
+                    $releaseBin = Join-Path $current 'bin'
+                } else {
+                    $releaseVersion = [IO.File]::ReadAllText($current).Trim()
+                    if ($releaseVersion -cnotmatch $versionPattern) {
+                        throw "Unexpected release pointer: $current"
+                    }
+                    $releaseBin = Join-Path (Join-Path $releases $releaseVersion) 'bin'
+                }
+            }
+            $managedLaunchers = @()
+            foreach ($binary in $managedBinaries) {
+                $executable = Join-Path $bin "$binary.exe"
+                if ([IO.File]::Exists($executable)) {
+                    $installed = if ($releaseBin) { Join-Path $releaseBin "$binary.exe" }
+                    if (-not $installed -or -not [IO.File]::Exists($installed) -or
+                        (Get-FileHash -LiteralPath $executable).Hash -cne (Get-FileHash -LiteralPath $installed).Hash) {
+                        throw "Unexpected launcher: $executable"
+                    }
+                    $managedLaunchers += @($executable, "$executable.old", "$executable.new")
+                }
+                $launcher = Join-Path $bin "$binary.cmd"
+                if ([IO.File]::Exists($launcher)) {
+                    if ([IO.File]::ReadAllText($launcher) -cne (Get-LauncherText $binary)) {
+                        throw "Unexpected launcher: $launcher"
+                    }
+                    $managedLaunchers += $launcher
+                }
+            }
+            foreach ($launcher in $managedLaunchers) { [IO.File]::Delete($launcher) }
+            if ($currentItem) {
+                if ($currentItem.PSIsContainer) { [IO.Directory]::Delete($current) }
+                else { [IO.File]::Delete($current) }
+            }
+            foreach ($directory in @('releases', '.self-update-staging')) {
+                $path = Join-Path $root $directory
+                if ([IO.Directory]::Exists($path)) {
+                    [IO.Directory]::Delete($path, $true)
+                }
+            }
+        } finally {
+            $lock.Dispose()
+        }
+    }
+    "Uninstalled Kiana from $root"
+    return
+}
+
 $base = $env:KIANA_INSTALL_BASE_URL
 if (-not $base) {
     $base = 'https://github.com/shirosoralumie648/kiana/releases'
@@ -197,15 +291,12 @@ try {
     if (-not [IO.Directory]::Exists($payload)) { $payload = $unpacked }
     $executable = Join-Path $payload 'kiana.exe'
     if (-not [IO.File]::Exists($executable)) { throw "$archiveName does not contain kiana.exe" }
-    $binaries = @('kiana', 'kiana-rpc', 'kiana-host') | Where-Object {
+    $binaries = $managedBinaries | Where-Object {
         [IO.File]::Exists((Join-Path $payload "$_.exe"))
     }
 
     [IO.Directory]::CreateDirectory($root) | Out-Null
-    $lock = [IO.File]::Open(
-        (Join-Path $root 'install.lock'), [IO.FileMode]::OpenOrCreate,
-        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None
-    )
+    $lock = Open-InstallLock
     $releases = Join-Path $root 'releases'
     $bin = Join-Path $root 'bin'
     $current = Join-Path $root 'current'
@@ -215,20 +306,10 @@ try {
     [IO.Directory]::CreateDirectory($bin) | Out-Null
 
     # Stable launchers share the current release pointer.
-    $launcherTemplate = @'
-@echo off
-setlocal
-set "kiana_version="
-set /p "kiana_version=" < "%~dp0..\current"
-if not defined kiana_version exit /b 1
-"%~dp0..\releases\%kiana_version%\bin\@BIN@.exe" %*
-exit /b %errorlevel%
-'@
-    $launcherTemplate = ($launcherTemplate -replace '\r?\n', "`r`n") + "`r`n"
     $launchers = [ordered]@{}
     foreach ($binary in $binaries) {
         $launcher = Join-Path $bin "$binary.cmd"
-        $launcherText = $launcherTemplate.Replace('@BIN@', $binary)
+        $launcherText = Get-LauncherText $binary
         if ([IO.Directory]::Exists($launcher) -or
             ([IO.File]::Exists($launcher) -and [IO.File]::ReadAllText($launcher) -cne $launcherText)) {
             throw "Already exists: $launcher"

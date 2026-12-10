@@ -42,9 +42,9 @@ curl -fsS -X POST -H "Authorization: Bearer $KIANA_DAEMON_BEARER" "$ADDR/events/
 
 ## 配对与控制
 
-以 `kiana --serve --serve-control --serve-addr 127.0.0.1:8787` 启动，读取 stderr 中的配对码。客户端向同一个 loopback 地址的 `POST /pair` 发送 `Content-Type: application/json` 和 `{"code":"<pairing-code>"}`，并保留响应设置的会话 cookie。事件订阅使用独立的 bearer 或票据。
+以 `kiana --serve --serve-control --serve-addr 127.0.0.1:8787` 启动，读取 stderr 中的配对码。向同一个 loopback 地址的 `POST /pair` 发送 `Content-Type: application/json`、同源 `Origin` 和 `{"code":"<pairing-code>"}`。保存响应 JSON 中的 `client_id` 和响应设置的会话 cookie。事件订阅使用独立的 bearer 或票据。
 
-控制请求必须携带有效的 loopback `Origin`。向 `POST /rpc` 提交 cookie 及 JSON 请求，协商 `v = 1` 与 `schema_version = 3`。先完成 `hello` 再调用声明的控制方法。配对码有效期为 60 秒且使用一次即失效。初始控制会话有效期为 15 分钟。 [控制协议实现](../../crates/kiana-server/src/daemon/control.rs) · [WP21 方法及握手定义](../../protocol/manifest.json)
+向 `POST /rpc` 发送 JSON 请求时，携带配对获得的会话 cookie、以 `client_id` 为值的 `X-Kiana-Client` 头部，以及与 daemon 同源的 loopback `Origin`。先用 `hello` 协商 `v = 1` 与 `schema_version = 3`，再调用声明的控制方法。配对码有效期为 60 秒且使用一次即失效。初始控制会话有效期为 15 分钟。 [控制协议实现](../../crates/kiana-server/src/daemon/control.rs) · [WP21 方法及握手定义](../../protocol/manifest.json)
 
 ## 事件、续传与落盘
 

@@ -286,9 +286,7 @@
 - `!<command>`：执行 bash 命令。
 - `!!<command>`：执行 bash 命令，并把该命令排除出上下文（`exclude_from_context`）。
   来源：`commands/mod.rs:1150-1180`。
-- 没有发现 `/help` 斜杠命令的实现：内建表与分派表都没有 `help`。因此不要写“在 TUI 输入
-  `/help` 查看帮助”。CLI 帮助请使用 `kiana --help` 或 `kiana <command> --help`。
-  （依据：`crates/kiana-core/src/slash_commands.rs:114-168`、`commands/mod.rs:887-1140` 中没有 `/help` 分支。）
+- 在 TUI 中用 `/help` 查看交互帮助。CLI 启动参数和子命令帮助使用 `kiana --help` 或 `kiana <command> --help`。
 
 ---
 
@@ -444,7 +442,7 @@
 | `KIANA_PROVIDER` | 同上；当前模型存在时 | `crates/kiana-tools/src/bash.rs:1015-1045` |
 | `KIANA_MODEL` | 同上；当前模型 ID | `crates/kiana-tools/src/bash.rs:1015-1045` |
 | `KIANA_REASONING_LEVEL` | 同上；当前 thinking level 存在时 | `crates/kiana-tools/src/bash.rs:1015-1045` |
-| `KIANA_PROJECT_DIR` | 注入 command hook 子进程 | `crates/kiana-hooks/src/command.rs:145-165`；`crates/kiana-hooks/src/lib.rs:105-110` |
+| `KIANA_PROJECT_DIR` | 注入 command hook 子进程 | `crates/kiana-policy/src/hooks/command/env.rs` |
 | `KIANA_HOOK_EVENT` | 注入 command hook 子进程 | 同上 |
 | `KIANA_HOOK_SOURCE` | 注入 command hook 子进程 | 同上 |
 | `KIANA_HOOK_DEPTH` | 注入 command hook 子进程（当前深度 + 1） | 同上 |
@@ -600,7 +598,7 @@
 | --- | --- | --- |
 | `instructions.*` | `instructions` 对象控制分层发现、信任、排除、预算、导入、转义与子目录加载。[完整键表与默认值](project-instructions.md#设置与默认值) | `crates/kiana-resources/src/loader/instructions.rs` |
 | `permissions` | 权限对象；字段见 §5.5 | `crates/kiana-policy/src/policy/mod.rs:758-800`；`crates/kiana-coding-agent/src/app.rs:2443` |
-| `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`；见 hooks 文档 | `crates/kiana-hooks/src/lib.rs:36-90`；`crates/kiana-session/src/agent_session/setup.rs:287-305` |
+| `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`，见 Hooks 用户指南 | `crates/kiana-policy/src/hooks/mod.rs`、`crates/kiana-session/src/agent_session/setup.rs` |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | `crates/kiana-coding-agent/src/app.rs:2588-2630` |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | `crates/kiana-session/src/continuity.rs:117-148` |
 | `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | `crates/kiana-session/src/agent_session_services.rs:493-580` |
@@ -696,10 +694,10 @@ settings 的 `hooks` 键（§5.4）。
 | 权限与审批 | `crates/kiana-policy` | `spec/ca-session.md`；`docs/SANDBOX.md` 相关章节 | `phase-01`、`fix-passes/pass-1-cross-cutting.md` |
 | 沙箱与统一执行策略 | `crates/kiana-sandbox`、`crates/kiana-tools` | `docs/SANDBOX.md`；`spec/ca-tools-compaction-export.md` | `phase-02`、`fix-passes/pass-2-phases-02-03.md` |
 | 配置分层与 settings | `crates/kiana-config` | `spec/ca-config-models.md` | `phase-03`、`fix-passes/pass-2-phases-02-03.md` |
-| Hooks | `crates/kiana-hooks`、`crates/kiana-session` 接线 | `spec/ca-session.md` 相关章节 | `phase-04`、`fix-passes/pass-3-phases-04-08.md` |
+| Hooks | `kiana-policy::hooks`、`kiana-session` 接线 | `spec/ca-session.md` 相关章节 | `phase-04`、`fix-passes/pass-3-phases-04-08.md` |
 | MCP | `crates/kiana-mcp`、`crates/kiana-extensions/src/builtins/mcp` | `spec/telemetry-mcp.md`、`spec/ca-builtin-extensions.md` | `phase-05`、`fix-passes/pass-4-phases-05-06-09.md` |
 | Skills | `crates/kiana-resources/src/skills` | `spec/ca-resources.md` | `phase-05`、`fix-passes/pass-4-phases-05-06-09.md` |
-| 上下文压缩与工具输出预算 | `crates/kiana-compaction`、`crates/kiana-tools` | `spec/ca-tools-compaction-export.md` | `phase-06` |
+| 上下文压缩与工具输出预算 | `kiana-session-core::compaction`、`crates/kiana-tools` | `spec/ca-tools-compaction-export.md` | `phase-06` |
 | 编辑体验（multi_edit / apply_patch） | `crates/kiana-tools/src/multi_edit.rs`、`edit.rs`、`apply_patch` 相关模块 | `spec/ca-tools-compaction-export.md` | `phase-07`、`fix-passes/pass-3-phases-04-08.md` |
 | 评测、loop guard、turn/token/cost 预算 | `crates/kiana-evals`、`crates/kiana-agent-core`、`crates/kiana-session` | `spec/env-evals-durable-testing.md` | `phase-08`、`fix-passes/pass-3-phases-04-08.md` |
 | Provider 请求策略、能力矩阵、OTel | `crates/kiana-ai/src/request_policy`、`crates/kiana-telemetry` | `spec/ai-core.md`、`spec/telemetry-mcp.md` | `phase-09`、`fix-passes/pass-4-phases-05-06-09.md` |
@@ -709,7 +707,7 @@ settings 的 `hooks` 键（§5.4）。
 | 下一代替换渲染核心（render_core） | `crates/kiana-interactive/src/render_core/` | — | `phase-12a`、`fix-passes/pass-5-phase-12.md` |
 | Daemon / IDE / cron / web 工具 | `crates/kiana-coding-agent/src/{web,ide,cron}`、`crates/kiana-server/src/daemon.rs` | `spec/ca-rpc-print.md` | `phase-12b`、`fix-passes/pass-6-phases-11b-12b.md` |
 | Web 抓取与搜索 | `crates/kiana-coding-agent/src/web` | [Web 抓取与搜索](web.md) | WP16 |
-| HTML 导出 | `crates/kiana-export` | `spec/ca-tools-compaction-export.md` | — |
+| HTML 导出 | `kiana-session-core::export` | `spec/ca-tools-compaction-export.md` | — |
 | 扩展运行时 | `crates/kiana-extensions`（含 `builtins`）、`kiana-ext-api` | `spec/ca-extensions.md`、`spec/design-extension-runtime*.md` | `phase-05` 等 |
 | codemode | `crates/kiana-codemode`、`crates/kiana-extensions/src/builtins/codemode` | `spec/agent-codemode.md` | — |
 
@@ -805,7 +803,7 @@ settings 的 `hooks` 键（§5.4）。
 - `[NOT IMPLEMENTED]` `BackgroundTaskResumer` 未实现；进程崩溃后 `sweep` 把 Running 记录
   terminalize 为 `interrupted/process_lost`，不收养/重跑子进程。
   来源：`pass-6-phases-11b-12b.md` §四.2；`integration-audit.md` §7.9。
-- `[PARTIAL]` `ExecutionStore` 仍使用 `FileExecutionStore`，claim 文件不是 kiana-durable 事务存储。
+- `[PARTIAL]` `ExecutionStore` 的历史验收记录使用 `FileExecutionStore`。当前持久化原语位于 `kiana-core::storage`。
   来源：`pass-6-phases-11b-12b.md` §四.3；`integration-audit.md` §7.9。
 - `[NOT IMPLEMENTED]` 后台通知的跨进程投递未接；通知进入当前进程队列，父会话必须在同一进程
   后续 run 中消费。来源：`pass-6-phases-11b-12b.md` §四.6；`integration-audit.md` §7.9。
@@ -880,7 +878,6 @@ settings 的 `hooks` 键（§5.4）。
 - 不要写“下一代替换渲染核心已默认启用”或“`FrameWriter` 已在生产使用”。
 - 不要写“风险解释 sideQuery 已接入模型”。
 - 不要写“内置支持 9 种 UI 语言”；内置只有 en、zh，其他语言需要用户语言包或会回退英文。
-- 不要写“`/help` 是斜杠命令”；本仓库没有该实现。
 - 不要写“`--max-turns` / `--max-tokens` / `--max-cost-usd` / `--max-wall-clock-ms` /
   `--no-loop-guard` / `--loop-guard-stop` 是 `--help` 中的公开选项”（它们是代码接受但
   未列出的内部选项）。
@@ -899,7 +896,7 @@ settings 的 `hooks` 键（§5.4）。
 | --- | --- | --- |
 | 各 provider 的 API key 优先级、OAuth 细节 | 本清单只核对 `--help` 名称与粗粒度说明 | 写 provider 专章前读 `spec/ai-auth.md` 与对应 `kiana-ai/src/auth` 代码 |
 | `--models` 的 glob/fuzzy 具体算法 | `--help` 只说明“支持 glob 与模糊匹配” | 不写具体匹配规则；只给示例 |
-| `--export` 未指定输出路径时的默认文件名 | 代码为 `kiana-session-<fallback_base>.html`，`fallback_base` 的取值未完整核对 | 需要时写“默认文件名由导出模块生成”，或先核对 `kiana-export/src/index.rs` |
+| `--export` 未指定输出路径时的默认文件名 | 代码为 `kiana-session-<fallback_base>.html`，`fallback_base` 的取值未完整核对 | 需要时写“默认文件名由导出模块生成”，或先核对 `crates/kiana-session-core/src/export/index/` |
 | `builtin:<name>` 的可用名称全集 | 代码中内建扩展有 `llama.cpp`、`codemode`、`tool-search`、`mcp`，但 CLI 字符串是否支持这些名字未逐项实测 | 只写 `builtin:<name>` 形式；具体名单标 UNVERIFIED |
 | `/share` 的 Radius vs gist 行为细节 | 本清单只核对命令描述与代码入口 | 写 `/share` 前读 `session_share.rs` 与 `spec` |
 | `--min-expiry` 大写单位 | 正则大小写不敏感，但单位比较大小写敏感，`30M` 会按小时处理 | 文档只推荐小写 `ms/s/m/h`；不要提大写 |

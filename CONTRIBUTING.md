@@ -30,7 +30,7 @@
 
 ```bash
 python3 scripts/check_architecture.py
-python3 scripts/check_cpo_redlines.py --check
+python3 scripts/check_cpo_redlines.py --strict
 python3 scripts/check_wasm_portability.py --strict-all
 python3 scripts/check_desktop_isolation.py
 python3 scripts/check_i18n_catalog.py

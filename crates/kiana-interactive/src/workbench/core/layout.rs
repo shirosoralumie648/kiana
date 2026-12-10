@@ -1,3 +1,7 @@
+//! Workbench 看板从共享前台投影按终端列宽生成单栏、双栏或三栏视图，Inbox 独占整栏。
+//! # 看板状态和渲染
+//! F2/F4 进入备用屏时，宿主响应 `EnterAltScreen` 挂载看板。已打开时只重绘，Tab 和方向键导航，Esc 退出。
+//! 渲染同步借用 `Rc<RefCell<_>>`。验收冲突会保留，窄屏的协议状态名先按大小写边界折行，再拆分过长词段。
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -162,7 +166,6 @@ impl BoardContent {
     }
 }
 
-/// Mount this component in the host's alternate-screen renderer when it receives EnterAltScreen.
 pub struct WorkbenchBoard {
     pub store: SharedWorkbenchStore,
     pub state: BoardState,
@@ -640,7 +643,6 @@ pub fn completion_strip(
         } else {
             "Unverified"
         };
-        // Keep contradictory gate/lifecycle data visible without presenting it as verified.
         if work.acceptance.gate_outcome == Some(GateOutcome::Accept.into()) {
             values[2] = format!("{prefix} · Gate conflict");
         }
@@ -778,8 +780,6 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut line = String::new();
     let mut columns = 0;
     for word in text.split_whitespace() {
-        // Keep wire names intact at wider sizes. At narrower sizes wrap long
-        // compound states at their uppercase boundaries before splitting letters.
         let words = if display_width(word) > width && word.is_ascii() {
             let mut start = 0;
             let mut parts = Vec::new();

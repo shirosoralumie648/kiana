@@ -1,7 +1,7 @@
 # Kiana 项目总计划与进度总账
 
-> 更新日期：2026-12-06。定位：**覆盖全历史、以今后执行为主的统一计划入口**。  
-> 盘点对象：`integration-hardening` 工作树，HEAD `f2831ea`（2026-11-30），以及同级独立项目 `kiana-cloud` 的现存文档与交付报告。  
+> 基线更新：2026-12-10。Kiana v1.0.0 根工作区包含 28 个 crate，以根 `Cargo.toml` 的 `workspace.members` 为准。主仓代码基线为 `53062bea`，此前的工作树数字与云端记录只作为历史证据。
+>
 > 2026-12-04 新增并接管 **[UI/UX、全功能 IDE 与 TUI 同构规格（U0–U4）](../specs/KIANA_UIUX_IDE_TUI_SPEC.md)**、**[动态模型、真 Ultra、Agent 集群工作流与分层提示词规格（M0 / AF）](../specs/KIANA_MODELS_AGENTS_WORKFLOW_PROMPT_SPEC.md)** 及 **[版本发布切分与专业工程治理规范（v1.0 / v1.1 / v2.0）](../release/RELEASE_ROADMAP_AND_GOVERNANCE.md)**；2026-12-06 增量补充 `AF-S4`（主会话 7 层 Prompt 正式切换、输出语言 `auto`/透传与展示层 i18n、参考 `billion-context` 的摘要工艺快赢与 Context X-Ray 缓存归因）及 v1.1 `R3a-Fold`（原生模型驱动分层增量折叠引擎，经 `kiana-evals` 消融晋升）。文中历史通过数字均为原报告记录，不是当前版本认证。
 
 ## 目录
@@ -35,7 +35,7 @@
 | 当前能确认多少执行记录 | `slices/` 有 201 份任务书、176 份结果报告、55 份基线文件，合并为 227 个切片身份；其中 W20–W27 有 60 份任务、33 份结果，27 份任务暂缺结果。 |
 | 是否已经产品全绿 | **未建立当前同一版本的全量产品验收结论**。库级完成、前端测试、模拟云桥、历史 Grand Gate 与产品发布 PASS 分开记录。 |
 | 云端在哪里 | 实际位置为同级 `../kiana-cloud/{worker,web,deploy,docs}`；主仓保留 Rust 客户端、协议和本地安全执行端。 |
-| 是否能只看 Git 日志 | 不能。本次开始时有 2,117 个状态条目（1,114 修改、72 删除、931 未跟踪），日期化计划、PRD 和大量 12 月成果尚未纳入 HEAD。 |
+| 如何固定验收版本 | 每次验收记录提交 SHA、树摘要和本地改动状态。源码、桌面、SDK 与发布凭证都按对应版本保存。 |
 
 ### 推荐阅读顺序
 
@@ -43,7 +43,7 @@
 2. 接着执行：本文 §7–9 → [版本发布切分与工程治理](../release/RELEASE_ROADMAP_AND_GOVERNANCE.md) → [v1.0 可直接派工切片总表](plan/2026-12-04-V1-UIUX-AND-RELEASE-EXECUTION-PLAN.md) + [UI/UX 与 IDE/TUI 规格](../specs/KIANA_UIUX_IDE_TUI_SPEC.md) + [Phase IV 切片规格](plan/2026-12-03-PRD-V2-MASTER-EXECUTION-PLAN.md) → 对应任务/结果/代码。
 3. 查已有成果：[12-02 总账 §六、七](plan/2026-12-02-EXECUTION-PLAN.md) → [Phase III 总账 §四](plan/2026-12-02-AUDIT-REMEDIATION-PLAN.md)。
 4. 查具体条目：[审计需求台账](PROJECT-REQUIREMENTS-LEDGER.md) → 原始审计与 AC → [切片证据台账](PROJECT-EXECUTION-LEDGER.md)。
-5. 查产品成效：[三方评测计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md) → [滚动结果摘要](logs/three-way-summary.md)。
+5. 查产品成效：[三方评测计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md) → [三方执行记录](logs/2026-12-01-three-way-eval.md)。
 
 <a id="产品目标与交付范围"></a>
 ## 2. 产品目标与交付范围
@@ -62,10 +62,10 @@
 | 形态 | 位置 / Owner | 最终要交付的闭环 |
 |---|---|---|
 | 本地 CLI / TUI | `kiana-coding-agent`、`kiana-interactive`、`kiana-session` | 首跑认证、中文编码、工具/PTY/LSP、Plan、Work、恢复、审批、记忆、透明成本，以及 OpenCode+Codex 同构透明 TUI（U3）。 |
-| 无头 / RPC / SDK | `kiana-headless-protocol`、`kiana-rpc-print`、`kiana-sdk`、`sdks/` | 稳定 JSONL、版本协商、结构化输出、权限回调、取消、语义退出码、真实二进制互通。 |
+| 无头 / RPC / SDK | `kiana-protocol`、`kiana-server`、`kiana-sdk`、`sdks/` | 稳定 JSONL、版本协商、结构化输出、权限回调、取消、语义退出码、真实二进制互通。 |
 | 桌面全功能 IDE 与指挥台 | `desktop/`、`kiana-desktop-core`、`kiana-host` | 基于 OpenCode（MIT）+ Monaco + 共享 `kiana-lsp` + `@pierre/diffs` + `ghostty-web` 的 JetBrains Islands 风格全功能 IDE，内置四层透明驾驶舱、统一 HTTP+WS/SSE 协议、真实留拒/撤销与断连 Resync（U1–U2）。 |
-| ACP 双向生态 | `kiana-rpc-print` / `kiana-host` 对外；`kiana-session` 编排外部执行器 | 接入 IDE；反向纳管外部代理；统一 v3 状态与本机授权，不另立一套状态机。 |
-| SSH / 容器执行 | `kiana-env`、`kiana-env-client` 和 CLI | known_hosts / 跳板 / 2FA、远端保活续传、Docker/DevContainer、补丁拉回与本地再验收。 |
+| ACP 双向生态 | `kiana-server` 的 ACP 会话、`kiana-host` 的宿主入口、`kiana-session` 的外部执行器编排 | 接入 IDE；反向纳管外部代理；统一 v3 状态与本机授权，不另立一套状态机。 |
+| SSH / 容器执行 | `kiana-env`、`kiana-tools::remote` 和 CLI | known_hosts / 跳板 / 2FA、远端保活续传、Docker/DevContainer、补丁拉回与本地再验收。 |
 | 云主 PM / 移动端 / IM | [独立云仓](../../../kiana-cloud/README.md) | 唯一在线主 PM、共享时间线、四层同步、按用户计费、移动审阅与急停、IM 审批。 |
 | 多设备 / P2P | 云控制面 + 主仓设备端 + 可选 EasyTier Sidecar | 控制面 443 出站、数据面直连与中继回落、设备端二次授权、离线与换机接力。 |
 | Hub / 扩展生态 | `kiana-resources`、`kiana-extensions`、独立云仓 | 六类资源与 Bundles、SHA 锁定、三级信任、懒加载、发布/安装/同步/本机确认。 |
@@ -77,7 +77,7 @@
 
 以 [CLAUDE.md](../../CLAUDE.md)、[ARCHITECTURE.md](../../ARCHITECTURE.md) 和现行 ADR 为准：
 
-1. 根工作区 37 crate，既有依赖 DAG 单向演进；`desktop/` 是独立 Tauri 工作区，不把 Tauri 拉入根工作区。
+1. 根工作区包含 28 个 crate，既有依赖 DAG 单向演进；`desktop/` 作为独立的 Tauri 工作区构建。
 2. 不因为设计稿出现 `kiana-pm-core` / `kiana-work-core` 名称就另建 crate；先核实根清单与已有 `work_pm_v2` 模块。
 3. 发模型、落盘和协议 JSON 统一使用 `kiana-json`；持久格式变化须版本化、迁移、备份和可回滚。
 4. 保持 `LocalSet` / `!Send` 主循环；取消沿调用链传递 `CancellationToken`，不以轮询或超时冒充取消。
@@ -126,7 +126,7 @@
 | Phase II / W9–W13 | [12-02 计划 §七](plan/2026-12-02-EXECUTION-PLAN.md) | 四层同步、设备身份、实时 Mesh、connect/sync、PM M2a/b/c/M3 与消融框架。 | 总账记录 Grand Gate II；现存 21 份结果。框架测试与模型实证分开。 |
 | Phase III / W14–W19 | [全仓整改计划 §四](plan/2026-12-02-AUDIT-REMEDIATION-PLAN.md) | 342 项工程审计输入，安全、耐久、工具、ACP、Windows 与桌面更新加固。 | 后补总账记录 38/38、Grand Gate III；这是比 Phase IV 开头“32/38”更新的历史结论。 |
 | Phase IV / W20–W27 | [12-03 施工计划](plan/2026-12-03-PRD-V2-MASTER-EXECUTION-PLAN.md) + [PRD v2.2](../specs/KIANA_MASTER_PRD_v2.md) | 389 项 PM/UX、产品闭环、双向 ACP、桌面、Work 双层验收、远端、云主 PM、P2P、Hub。 | 当前施工主线；跨波提前并行，既不能说“做到 W26 所以前面已全完成”，也不能只看 W20。 |
-| 独立对照评测 | [三方计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md)、[结果摘要](logs/three-way-summary.md)、[评测报告目录](../../reports/evaluations/) | 900 席三方、Work 贡献与成本对照，另有内部消融登记。 | 独立工作流，不能用功能代码或 Grand Gate 替代实验结论。 |
+| 独立对照评测 | [三方计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md)、[三方执行记录](logs/2026-12-01-three-way-eval.md)、评测报告目录（`reports/evaluations`） | 900 席三方、Work 贡献与成本对照，另有内部消融登记。 | 独立工作流，不能用功能代码或 Grand Gate 替代实验结论。 |
 
 归档的[原始对话记录](../archive/Kiana_Work_对话记录.md)是补充历史材料；最终决策须回到已确认规格和 ADR，不把对话里的探索建议都当成必做项。
 
@@ -284,13 +284,13 @@ Phase IV 分波：W20 **30/22**、W21 **15/0**、W22 **3/3**、W23 **4/1**、W24
 
 这是**验收和晋升依赖**，不是要求全部开发串行。可以提前做接口已冻结、文件不重叠的叶子能力；不得绕过前置门宣布完整产品就绪。R0–R6 与 U0–U4 是本文的统筹里程碑，不重用 `W*` 切片身份，也不是已完成声明。
 
-> **旧 UI 补丁切片接管规则（2026-12-04）**：暂停在旧裸壳上继续做零碎补丁——原 `W21-S4`、`W21-S11`、`W22-S13`、`W24-S7` 改为按 [UI/UX 与 IDE/TUI 规格](../specs/KIANA_UIUX_IDE_TUI_SPEC.md) 在 `U1–U3` 整体重构；保留已产出的底层底座资产（`W22-S2` 终端剪贴板/选字/IME、`W22-S3` LSP、`kiana-theme` 高亮与无障碍内核、`W24-S2`/`W24-S6` 宿主与多 Space 能力）。
+> **旧 UI 补丁切片接管规则（2026-12-04）**：暂停在旧裸壳上继续做零碎补丁——原 `W21-S4`、`W21-S11`、`W22-S13`、`W24-S7` 改为按 [UI/UX 与 IDE/TUI 规格](../specs/KIANA_UIUX_IDE_TUI_SPEC.md) 在 `U1–U3` 整体重构；保留已产出的底层底座资产（`W22-S2` 终端剪贴板/选字/IME、`W22-S3` LSP、`kiana-tui::theme` 高亮与无障碍内核、`W24-S2`/`W24-S6` 宿主与多 Space 能力）。
 
 ### 8.2 可直接续接的工作队列
 
 | 队列 / 优先级 | 范围与已有依据 | 进入条件 | 可判定出口 |
 |---|---|---|---|
-| **R0 / 最高：固定真实基线** | 对账 27 个缺报告任务（优先盘点任务后有大量源码改动的 3 个在途 crate：`W20-S15` `kiana-durable` 45 文件、`W20-S16a` `kiana-core` 14 文件、`W23-S3` `kiana-mcp` 52 文件与 10 处 ratchet 违规）、33 个 Phase IV 结果、731 个审计条目与实际代码；确认双仓修订与阶段性 commit 切点策略。 | 只读清单与工作树保护快照。 | 每项有实现/测试/接线/验收状态；明确 3 个在途 crate 处置；记录 HEAD+dirty 摘要、工具链、锁文件与二进制摘要；向用户确认双仓里程碑切点方案。 |
+| **R0 / 最高：固定真实基线** | 按切片对照缺报告任务、Phase IV 结果、731 个审计条目与当前代码。`W20-S15` 的持久化原语归 `kiana-core::storage`，其余重点范围包括 `W20-S16a` 的核心边界和 `W23-S3` 的 MCP。 | 只读清单与工作树保护快照。 | 每项有实现、测试、接线与验收状态，记录提交和本地改动摘要、工具链、锁文件及二进制摘要。独立交付时记录双仓切点。 |
 | **R1a / 最高：编译恢复与接口冻结** | 解 `W24-S1` 新增 `ResultObject` 字段导致的宿主 `E0063` 编译断裂；冻结 `W20-S9` / `W24-S1` wire 兼容与 Local Daemon IDE+Agent 协议契约。 | R0 完成在途 crate 盘点。 | 当前全目标恢复编译通过；旧 golden/旧客户端继续可读；不在此阶段绑死后期 `initialize`/`call_host_tool`/顶层数组全量宿主改造（归 `R3b`/`R4b`）。 |
 | **R1b / 最高：Stage 0止血** | W20 剩余 8 片、W21 非 UI 重构子片（旧 `W21-S4`/`S11` UI 壳修补转交 `U3`）；并核对先行报告的下游兼容。 | R0 明确已做范围、写入所有权和依赖。 | fsync/Safe 重放、Hook matcher、危险审批/总是允许、未知斜杠命令、Work 空壳、flag/中文/报错收口；CPO strict 与运行异常路径均零违规。 |
 | **R1c / 最高：安全与耐久底线** | SEC/DUR、W22-S1、W23-S9、W25-S3、ADR-W01/02/04/07/09。 | 有权限实跑的宿主、测试凭据和故障夹具。 | Trust/denyRead/出网/MCP密钥隔离、Busy零写、SIGKILL/ENOSPC、幂等和副作用对账逐场景通过；不支持的后端明确失败/降级，不能冒充满血。 |
@@ -299,14 +299,14 @@ Phase IV 分波：W20 **30/22**、W21 **15/0**、W22 **3/3**、W23 **4/1**、W24
 | **AF / 高：Agent 动态集群/工作流与 7 层提示词** | 按 [规格 §3–5](../specs/KIANA_MODELS_AGENTS_WORKFLOW_PROMPT_SPEC.md) 落地 Codex+ClaudeCode+Orca 风格动态角色/Worktree 集群/运行期热编辑 DAG、Work 统一调用 Agent、PMP 双层锁 `RoleCharter` 与 7 层 `DYNAMIC_BOUNDARY` 提示词（`AF-S1..S3`），并在 `AF-S4` 收口主会话 7 层切换、`output_language`（`auto`+动态区全角色透传）、展示层 i18n 及吸收 `billion-context` 的摘要防复燃/源语保持与 Context X-Ray 缓存归因快赢。 | M0-S1 就绪，U1 透明事件流可用。 | Agent 精确执行与 Work 创造力+Ultra-Work 严格隔离；单执行底座无平行子代理；`DYNAMIC_BOUNDARY` 前缀稳定命中缓存（切语言不破前缀）；`MAW-04..12` 全绿。 |
 | **R2 / 高：编码与上下文** | W22 非旧 UI 补丁项，重点 S3↔S10 LSP、S7↔S12 handoff、S2 底层终端能力。 | R1基线、工具与配置接口稳定。 | 默认入口可用的后台/PTY、大文件分页、编辑诊断、自救；企业CA与取消；满窗PTL、可编辑handoff；Gate 22。 |
 | **U2 / 高：Desktop JetBrains 全功能 IDE** | Monaco Editor 集成 + 共享 `kiana-lsp` 桥接 + `Shift×2` Search Everywhere + 全仓 `rg` 查找替换 + Agent Gutter 足迹 + 真实 Hunk 留拒/Undo + Context X-Ray + 四层验收面板。 | U1 联调通过、`kiana-host` 暴露 IDE/LSP/Git/PTY 端点。 | 真实 Rust/TS 仓库完成编码-语义跳转/重命名-Problems/Structure-Agent 协同审查-验收全闭环（`UI-04/05/07`、`DESK-01`）。 |
-| **U3 / 高：TUI 同构换壳与减负** | `kiana-theme` 落地 JetBrains Islands + OpenCode 主题集；重构 `kiana-interactive`（Top Pulse + `ExecCell` + 思路卡 + `Ctrl+B` 右侧栏 + 统一 `BottomPane` + `Ctrl+K`），下线旧巨石 selector 与遗留彩蛋。 | R1 止血与 `W22-S2` 底层能力就绪，思路/ExecCell 事件投影冻结。 | 7 类终端矩阵、`UX-01..03`、`CJK-01`、`UI-09/10` 实机通过；旧 100KB+ 巨石弹窗退场。 |
-| **R3a / 高：PTC、记忆生态与增量折叠（v1.1）** | W23-S1/S2/S3、S5–S10 与宿主；新增 `R3a-Fold`（参考 `billion-context` 在 `kiana-compaction` 原生 Rust 实现的模型驱动分层增量折叠内核：`mNNNNN` 引用、Tier 1–3 谱系、增量步长 Nudge、`decompress-to-file` 结合 `artifact://` 与完整 Fold Economics）。 | R1安全穿透，R2请求路径和工具能力稳定。 | 盘缓存性能、冷编译预算、脚本失败降级；Memory默认/回执/管理/TTL/JIT/同步防漏；Hooks/MCP/扩展的真实注册和热重载；增量折叠经 `kiana-evals` 同预算消融验证后再晋升默认。 |
+| **U3 / 高：TUI 同构换壳与减负** | `kiana-tui::theme` 落地 JetBrains Islands + OpenCode 主题集；重构 `kiana-interactive`（Top Pulse + `ExecCell` + 思路卡 + `Ctrl+B` 右侧栏 + 统一 `BottomPane` + `Ctrl+K`），下线旧巨石 selector 与遗留彩蛋。 | R1 止血与 `W22-S2` 底层能力就绪，思路/ExecCell 事件投影冻结。 | 7 类终端矩阵、`UX-01..03`、`CJK-01`、`UI-09/10` 实机通过；旧 100KB+ 巨石弹窗退场。 |
+| **R3a / 高：PTC、记忆生态与增量折叠（v1.1）** | W23-S1/S2/S3、S5–S10 与宿主；新增 `R3a-Fold`（参考 `billion-context` 在 `kiana-session` 的压缩路径中 原生 Rust 实现的模型驱动分层增量折叠内核：`mNNNNN` 引用、Tier 1–3 谱系、增量步长 Nudge、`decompress-to-file` 结合 `artifact://` 与完整 Fold Economics）。 | R1安全穿透，R2请求路径和工具能力稳定。 | 盘缓存性能、冷编译预算、脚本失败降级；Memory默认/回执/管理/TTL/JIT/同步防漏；Hooks/MCP/扩展的真实注册和热重载；增量折叠经 `kiana-evals` 同预算消融验证后再晋升默认。 |
 | **R3b / 高：双向 ACP 与宿主多 Space** | W24-S1–S6（ACP 双向、headless `initialize`/`call_host_tool`、多 Space `kiana-host` 与 Sidecar 监管），与 `U1`/`U2` 汇合。 | R1a 协议兼容、唯一状态Owner和v3映射冻结。 | ACP双向真实客户端、子会话权限；多Space实时数据、完整SuggestedAction、Sidecar监管与崩溃Resync；Gate 24。 |
 | **R4a / 高：Work完整体** | W25-S6，复用D0–D4、D6、work_pm_v2、既有task与验收。 | Context编译、隔离、权限/Hook、协议和恢复契约可用。 | 置信度澄清→契约→Worktree派工→进度/审批→四段回执→独立双层/组合验收→修复/取消/恢复全链；缺证据永不Accepted。 |
-| **R4b / 高：远端、完整 SDK 与观测** | W25-S1–S5/S7/S8，尤其env→env-client→CLI 与真实 CLI+三语言 SDK 全量矩阵。 | 协议和取消稳定，具备SSH/容器/OTLP测试环境。 | >60s断线保活续传、客户端重连、真实ssh/docker/remote pull、恢复预演、真实 CLI+Rust/TS/Python SDK 握手/自定义工具/顶层数组/退出码矩阵、telemetry test；Gate 25。 |
+| **R4b / 高：远端、完整 SDK 与观测** | W25-S1–S5/S7/S8，尤其 `kiana-env` → `kiana-tools` → CLI 与真实 CLI+三语言 SDK 全量矩阵。 | 协议和取消稳定，具备SSH/容器/OTLP测试环境。 | >60s断线保活续传、客户端重连、真实ssh/docker/remote pull、恢复预演、真实 CLI+Rust/TS/Python SDK 握手/自定义工具/顶层数组/退出码矩阵、telemetry test；Gate 25。 |
 | **R5a / 后续：云内核与账务** | W20-C1/C2/C6、W26-C1/C3，映射W26-S1/S2/S3。 | 本地Work/权限契约稳定、云接口冻结和部署资源就绪。 | 完整Rust Wasm PM而非最小字节码桥；双模部署、多端seq一致；独立new-api开户/Token/扣费/充值/预算；DeviceLocal原件零出站。 |
 | **R5b / 后续：设备与移动生态（含 U4 PWA 复用）** | W20-C3/C4/C5、W26-C2/C3，映射W26-S4/S5与W27-S1/S2/S3；复用 `U1` OpenCode 响应式壳至 `../kiana-cloud/web`。 | R5a与本地执行端可交互，P2P/IM/移动真机资源就绪。 | EasyTier直连+中继回落、换机WIP应用、离线合并、审批CAS、执行端急停/回滚；真实IM/语音/触屏；Hub发布→安装→信任→本机执行；Gate 26。 |
-| **R6 / 最终：Grand Gate IV（含 U4 收口）** | W27-S4、37crate复评、所有未验场景（G0–G5 + `UI-01..12`）和证伪报告。 | R1–R5、U1–U4 出口、评测和版本证据齐全；有未通过项不得写全绿。 | 本文§9全套发布包，389逐条处置、PM均分≥8.2且无crate<7.0，兼容/迁移/回滚/安装矩阵与实际门禁记录。 |
+| **R6 / 最终：Grand Gate IV（含 U4 收口）** | W27-S4、工作区 28 个 crate 复评、所有未验场景（G0–G5 + `UI-01..12`）和证伪报告。 | R1–R5、U1–U4 出口、评测和版本证据齐全；有未通过项不得写全绿。 | 本文§9全套发布包，389逐条处置、PM均分≥8.2且无crate<7.0，兼容/迁移/回滚/安装矩阵与实际门禁记录。 |
 
 ### 8.3 依赖与安全并行
 
@@ -359,7 +359,7 @@ Phase IV 分波：W20 **30/22**、W21 **15/0**、W22 **3/3**、W23 **4/1**、W24
 - Rust全目标与Clippy、架构5项、严格WASM7项、桌面隔离/i18n、各语言SDK、独立云仓测试及部署；当前例外和跳过必须逐项披露。
 - 动态模型、集群工作流与提示词门禁（`MAW-01..12`，见 [规格 §7](../specs/KIANA_MODELS_AGENTS_WORKFLOW_PROMPT_SPEC.md#7-可判定验收标准maw-01--maw-12)）：增量 Patch 逐条容错、动态发现与 Preflight、`high`/`xhigh`/`max` 线缆递增无塌陷、Agent 精确执行与 Work 创造力/Ultra-Work 隔离、Worktree 异构集群与运行期热编辑 DAG、双层锁 `RoleCharter` 与 `DYNAMIC_BOUNDARY` 前缀缓存稳定性。
 - UI/UX 与全功能 IDE 门禁（`UI-01..12`，见 [UI/UX 规格 §9](../specs/KIANA_UIUX_IDE_TUI_SPEC.md#9-可判定验收标准ui-01--ui-12)）：首屏零摩擦可用、透明三问 10 秒可读、Monaco+`kiana-lsp` 真实语义跳转与重构、`@pierre/diffs` 真实文件留拒与 Undo、`ghostty-web` 终端、TUI `ExecCell`+`BottomPane` 与原生复制、MIT/Apache-2.0 归属与零上游品牌残留。
-- 公司级发布治理与 Go/No-Go 放行清单（见 [版本发布切分与工程治理规范](../release/RELEASE_ROADMAP_AND_GOVERNANCE.md)）：涵盖主干分支保护与 `CHANGELOG.md`、Design System Component Lab 与 Dogfooding 闭环、`gate-check.yml` 补全（桌面隔离/i18n/37-crate Clippy/Desktop/SDK/`cargo-audit`·`cargo-deny`）、三平台真机与大仓性能压测、macOS 公证/Windows 签名/CSP 评审/SBOM/许可扫描、以及 `kiana doctor --bundle` 一键脱敏诊断包。
+- 公司级发布治理与 Go/No-Go 放行清单（见 [版本发布切分与工程治理规范](../release/RELEASE_ROADMAP_AND_GOVERNANCE.md)）：涵盖主干分支保护与 `CHANGELOG.md`、Design System Component Lab 与 Dogfooding 闭环、`gate-check.yml`（桌面隔离/i18n/工作区 Clippy/Desktop/SDK/`cargo-audit`·`cargo-deny`）、三平台真机与大仓性能压测、macOS 公证/Windows 签名/CSP 评审/SBOM/许可扫描、以及 `kiana doctor --bundle` 一键脱敏诊断包。
 - 云/P2P/PWA/IM/Hub须另有产品场景表：真实设备直连/回落、本机二次授权、跨端审批、WIP、离线合并、账务、多端时间线、真实急停耗时、发布/安装/信任。它们不是22项之外可以遗漏的“可选演示”。
 
 ### 9.3 每项最小证据包
@@ -411,7 +411,7 @@ python3 -m unittest discover -s sdks/python/tests -v
 
 ### 10.1 三方评测：历史成果与剩余工作
 
-[三方执行计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md)独立于Phase IV。2026-12-04T03:38:10Z [摘要快照](logs/three-way-summary.md)记录：
+[三方执行计划](plan/KIANA-CODEX-CLAUDE-CODE-EVAL.md)独立于Phase IV。2026-12-04T03:38:10Z 的历史摘要快照记录了以下数字。该快照未随仓库分发，早期执行细节见 [三方执行记录](logs/2026-12-01-three-way-eval.md)。
 
 - 正式900席中711终态、189待终结；681可判、523按时通过、30结果不可判。
 - 任务切换432席、大型工程108席已封存；仓库修复仍需逐身份对账。切换阶段/用量表各有独立采样时间，不能强拼为同时点。
@@ -438,14 +438,14 @@ OQ-01（PM是否优于单Agent）、OQ-02（确定性/模型抽象边界）、OQ
 | 项目 | 当前处理 |
 |---|---|
 | 动态模型、真 Ultra 与 Work→Agent 集群架构 | 2026-12-04 明确修订：① 静态模型目录降级为离线种子，全面开放增量 Patch 逐条容错、动态发现与可视化 CRUD，彻底修复 `Xhigh`/`Max` 塌陷；② Agent 模式承载 Codex+ClaudeCode+Orca（MIT）动态可编辑子代理集群与工作流（精确执行，Ultra=纯模型最高档）；③ Work 模式统一调用 Agent 模式执行（PMP 治理 + 创造力 + 专属 Ultra-Work 复合策略 + 双层锁 `RoleCharter`）并采用 7 层 KV-Cache 友好 System Prompt；详见 [动态模型、集群工作流与提示词规格](../specs/KIANA_MODELS_AGENTS_WORKFLOW_PROMPT_SPEC.md)。 |
-| 系统提示词语言策略与 `billion-context` 上下文折叠借鉴 | 2026-12-06 明确修订：① 系统提示词正文保持**英文单一真源**（不翻译多套正文，防协议枚举走样与缓存前缀击穿），通过位于 `DYNAMIC_BOUNDARY` 之下的 `<output_language>`（含默认 `auto` 跟随用户输入语言，透传至主会话/Work PM/Fleet）控制回答语言，并在 Context X-Ray 展示层做 `en`/`zh-CN` i18n；② v1.0（`AF-S4`）先行吸收 `billion-context` 摘要工艺快赢（防旧指令复燃、`Open objectives` 跨代透传、丢弃项功能摘要、源语言保持）与 4 类 Cache Miss 归因；③ v1.1（`R3a-Fold`）在 `kiana-compaction` 原生 Rust 实现模型驱动分层增量折叠内核（含 `decompress-to-file` 与 Fold Economics，**不搬**外挂 MITM 代理，**不替代** `WorkStore`/`Facts` 权威账本与精确代码检索），经 `kiana-evals` 同预算消融打赢后再晋升默认；若直接复用/移植 `billion-context`（MIT + 附加产品出处标注条款）代码，须在首页/文档/关于页显著署名。 |
+| 系统提示词语言策略与 `billion-context` 上下文折叠借鉴 | 2026-12-06 明确修订：① 系统提示词正文保持**英文单一真源**（不翻译多套正文，防协议枚举走样与缓存前缀击穿），通过位于 `DYNAMIC_BOUNDARY` 之下的 `<output_language>`（含默认 `auto` 跟随用户输入语言，透传至主会话/Work PM/Fleet）控制回答语言，并在 Context X-Ray 展示层做 `en`/`zh-CN` i18n；② v1.0（`AF-S4`）先行吸收 `billion-context` 摘要工艺快赢（防旧指令复燃、`Open objectives` 跨代透传、丢弃项功能摘要、源语言保持）与 4 类 Cache Miss 归因；③ v1.1（`R3a-Fold`）在 `kiana-session` 的压缩路径中 原生 Rust 实现模型驱动分层增量折叠内核（含 `decompress-to-file` 与 Fold Economics，**不搬**外挂 MITM 代理，**不替代** `WorkStore`/`Facts` 权威账本与精确代码检索），经 `kiana-evals` 同预算消融打赢后再晋升默认；若直接复用/移植 `billion-context`（MIT + 附加产品出处标注条款）代码，须在首页/文档/关于页显著署名。 |
 | 桌面 IDE 边界与 UI/UX 换壳 | 2026-12-04 明确修订原 PRD“不做 IDE”的非目标：仍不做重型 Electron IDE、不自研语言引擎，但将 Desktop 升级为基于 OpenCode（MIT）+ Monaco + 共享 `kiana-lsp` + `@pierre/diffs` + `ghostty-web` 的 JetBrains Islands 风格全功能 IDE，与 TUI 共用四层透明驾驶舱；详见 [UI/UX 与 IDE/TUI 规格](../specs/KIANA_UIUX_IDE_TUI_SPEC.md)。 |
 | 云仓位置 / EasyTier形态 | Phase IV已记录独立云仓与可选托管无TUN Sidecar；不继续按旧主仓`cloud/kiana-worker/`施工。 |
 | 本地主PM、云唯一PM与离线模式 | PM v2本地常驻设计和云账号唯一权威须明确适用模式、epoch/fencing、离线分支合并；不能同时有两个可写主脑。 |
 | 四区D2与两区CLM | 两区是新的PM工作台组织；继续复用版本/授权/预算/验收不变量，逐入口证明唯一最终编译，不按文件名称判定替代完成。 |
 | 遥测默认态 | Phase I曾记录Essential默认；PRD要求默认关闭且显式同意后开启。新产品目标按PRD执行，须有迁移/设置/UI证据，不从旧总账推断已改。 |
 | 配置层/CLI/退出码 | 九层到11+1、实际目录变量、`-c`/`-o`历史语义、`0/2/3/4/5/130`与旧work/auth例外须做兼容矩阵；不能直接复制PRD示例覆盖现行契约。 |
-| 同名审计ID漂移 | 例如[W20-S15任务](slices/W20-S15_task.md)将`PM-DUR-04`指向fsync、`06`指向文案，而[原PM审计](../../reports/crate-pm-audit/kiana-durable.md)/PRD对应为`04`文案、`06`fsync。R0按原需求含义对齐，记录映射修正，不按任务标签直接销账。 |
+| 同名审计ID漂移 | 例如 [W20-S15 任务](slices/W20-S15_task.md)的 `PM-DUR-04` 和 `06` 与原审计需求的编号顺序相反。按原需求含义对齐并记录映射。 [审计需求台账](PROJECT-REQUIREMENTS-LEDGER.md) |
 | 旧R6–R15决策 | [原总计划§7](plan/00-MASTER-PLAN.md)、[11-28决策](../implementation/kiana-v1/PHASE-A-DECISIONS-2026-11-28.md)、[11-29决策](../implementation/kiana-v1/STAGE-B-DECISIONS-2026-11-29.md)保留；先查已决记录，再仅问尚未定/确需变更项。 |
 | 发布外部资源 | macOS/Windows真机、签名/公证、更新源、SDK发布身份、Cloudflare/Docker、IM账号、new-api计费和企业代理环境需登记Owner与可用时间。 |
 | 证据时效 | 旧Gate认证、Phase I–III Grand Gate、最新局部报告均绑定各自版本；统一当前快照后才可联合声明。 |

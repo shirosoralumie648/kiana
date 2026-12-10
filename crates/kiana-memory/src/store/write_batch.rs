@@ -1,3 +1,12 @@
+//! 在 Memory 存储中校验并提交一批条目变更。
+//!
+//! `MemoryStore` 在同一把写锁下读取当前版本，检查预期修订号，按批次顺序在内存中应用操作，
+//! 脱敏并核算容量。提交完成后返回修订号、条目结果和索引用量。
+//!
+//! # 提交与回滚
+//! 先写条目，再写索引和删除记录。每个路径保留原内容，提交失败时尝试按逆序恢复。
+//! 多个文件的替换无法作为单个文件系统操作提交。进程中断或回滚本身失败时可能留下部分结果。
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -468,8 +477,7 @@ pub(super) fn check_total_bytes(
     Ok(used)
 }
 
-/// Publish topic changes, the index, and tombstones in that order. Restore all
-/// changed files if a phase fails while the store still holds its write lock.
+/// 由持有写锁的调用方执行。提交错误时依次尝试恢复全部备份，优先返回回滚中的错误。
 pub(super) fn commit_topics<T>(
     paths: &ScopePaths,
     mut changes: BTreeMap<PathBuf, Option<Vec<u8>>>,

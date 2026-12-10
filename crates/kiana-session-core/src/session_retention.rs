@@ -1,4 +1,4 @@
-//! Configuration for age- and count-based session retention.
+//! WP14-S1 会话留存配置，定义并校验会话留存天数、项目数量上限和清理选项。
 
 use serde_json::Value;
 

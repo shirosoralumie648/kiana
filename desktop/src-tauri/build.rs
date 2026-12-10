@@ -14,6 +14,7 @@ fn main() {
             "logs_tail",
             "get_sync_status",
             "verify_update_package",
+            "save_diagnostics_bundle",
         ];
         tauri_build::try_build(
             tauri_build::Attributes::new()

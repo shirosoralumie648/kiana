@@ -109,7 +109,9 @@ echo "exit=$?"
 | Local | `<cwd>/.kiana/settings.local.json` | 仅项目受信时加载；会话的 Local 配置层会读取其中的 `hooks` |
 | System / Managed / Enterprise | 系统配置根下的 `settings.json`、`managed-settings.json`、`enterprise-settings.json`，Unix 为 `/etc/kiana`，Windows 为 `%ProgramData%\kiana` | 以 `Managed` 加载。 `Policy` 是保留的管理员来源名，与 `Managed` 同级 |
 
-生效的 `allowManagedHooksOnly: true` 只保留管理员来源。策略层设置 `disableAllHooks: true` 时停用全部 Hooks。用户层停用设置保留管理员 Hooks。项目与 Local 来源还须通过工作区信任及适用的钩子内容审批。 [配置分层](../../crates/kiana-config/src/settings/layers.rs) · [会话注册](../../crates/kiana-session/src/agent_session/setup.rs)
+`allowManagedHooksOnly: true` 只保留管理员来源。普通层的 `disableAllHooks` 按 User、Project、Local 的递增优先级解析，生效时停用这三层的 hooks。策略层启用 `disableAllHooks` 时也停用管理员 hooks。项目与 Local 来源须先通过工作区信任。
+
+`hooksRequireApproval: true` 为受信来源的普通 hook 启用逐条内容审批，默认值为 `false`。未批准的 hook 标记为 `pendingApproval`，会话跳过该 hook 后继续。管理员 hook 免内容审批。批准记录写到 User 层 settings 顶层的 `hookTrust`，其值为小写十六进制 SHA-256 哈希数组。v2 哈希覆盖事件、matcher、处理器类型、`if`、命令、URL 或 prompt，以及超时、失败策略、HTTP 请求头和环境变量白名单等执行选项。修改这些配置或沿用 v1 批准记录时需要重新批准。 [配置分层](../../crates/kiana-config/src/settings/layers.rs) · [信任哈希](../../crates/kiana-policy/src/hooks/trust.rs)
 
 ### 顶层结构
 
@@ -140,6 +142,14 @@ echo "exit=$?"
 
 `type` 支持 `command`、`http` 和 `prompt`，缺省为 `command`。
 
+| 通用字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `if` | string | 在 `PreToolUse`、`PostToolUse`、`PostToolUseFailure` 和 `PermissionRequest` 的 matcher 之后进一步匹配。使用 `ToolName` 或 `ToolName(content)`，在内容中用 `\(`、`\)` 转义括号。Bash 和 PowerShell 支持 `:*` 前缀与 `*` 通配，文件工具支持规范化路径 glob |
+| `once` | bool | `true` 时，当前会话首次成功运行后停止执行该 handler。已批准的信任哈希仍可供后续会话使用 |
+| `statusMessage` | string | 运行时可显示的 TUI 状态文案 |
+| `enforcement` | string | `advisory`（默认）或 `enforcing`。`enforcing` 在执行或解析响应出错时阻断当前操作 |
+| `onFailure` / `on_failure` | string | `warn`（默认）或 `block`。`block` 在执行或解析响应出错时阻断当前操作。两种拼写同时存在时值须一致 |
+
 Command handler：
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
@@ -148,6 +158,9 @@ Command handler：
 | `command` | string | 是 | — | 交给 `/bin/sh -c`（Windows 为 `cmd /C`）执行，cwd 固定为项目根 |
 | `timeout` | number | 否 | `30` | 秒，可为小数；必须 `> 0` 且 `<= 3600` |
 | `async` | bool | 否 | `false` | 为 `true` 时立即返回，结果只进审计，不参与本轮决策；仅 command 支持 |
+| `asyncRewake` | bool | 否 | `false` | 隐含 `async: true`。退出码 `2` 时唤醒会话。待唤醒提醒最多 100 项，按事件、`tool_use_id` 和 hook 身份去重 |
+
+要求在失败时阻断的命令同步执行。
 
 HTTP handler：
 
@@ -159,7 +172,7 @@ HTTP handler：
 | `allowedEnvVars` | string[] | 否 | `[]` | 允许在 header 值中插值的环境变量；也接受 `allowed_env_vars` |
 | `timeout` | number | 否 | `30` | 秒，可为小数；必须 `> 0` 且 `<= 3600`；覆盖整条重定向链 |
 
-HTTP handler 不读取 `async` 字段。
+HTTP handler 同步执行，有 `if` 时先检查条件。`if`、`statusMessage` 必须是字符串，`once` 必须是布尔值。可省略这些字段，显式 `null` 会导致处理器被跳过。如果配置了 `async` 或 `asyncRewake`，即使值为 `false` 或 `null`，也会产生 `hook_config_unsupported_field`（`UNSUPPORTED_FIELD`）诊断并跳过该处理器。
 
 HTTP hook 的全局策略来自合并后的有效 settings（顶层键优先，其次 `security.*`）：
 
@@ -167,6 +180,8 @@ HTTP hook 的全局策略来自合并后的有效 settings（顶层键优先，�
 | --- | --- | --- |
 | `allowedHttpHookUrls` | string[] | URL 白名单；`*` 匹配任意字符、大小写不敏感、必须整串匹配。缺省不限制；`[]` 表示全部拒绝 |
 | `httpHookAllowedEnvVars` | string[] | 全局变量白名单；存在时与每个 hook 的 `allowedEnvVars` 取交集；缺省不额外限制 |
+
+可在 `security.allowedHttpHookUrls` 和 `security.httpHookAllowedEnvVars` 设置同名回退值。URL 白名单匹配失败时跳过请求，变量白名单仅控制请求头插值。
 
 Prompt handler 用模型评估本次事件。 `prompt` 是必填指令，`$ARGUMENTS` 展开为输入 JSON。未写占位符时会把输入追加到指令末尾。 `model` 缺省选用当前会话模型，可指定其他可用模型。模型须返回含布尔值 `ok` 的 JSON，可用字符串 `reason` 解释拒绝。 `timeout` 默认 30 秒，`statusMessage` 可设置运行期间的提示。配置前请确认输入数据适合发送给该模型。 [模型执行契约](../../crates/kiana-policy/src/hooks/prompt.rs)
 
@@ -200,7 +215,7 @@ Prompt handler 用模型评估本次事件。 `prompt` 是必填指令，`$ARGUM
 | `PermissionRequest` | 工具审批卡弹出前 | `tool_name` | 拒绝工具请求 | 忽略 |
 | `Notification` | 向用户发出审批、空闲或后台任务提醒 | `notification_type` | 记录警告 | 忽略 |
 
-`UserPromptSubmit` 与 `Stop` 没有 matcher 字段，始终匹配。
+`UserPromptSubmit` 与 `Stop` 没有 matcher 字段，始终匹配。`SubagentStop` 可携带阻断反馈让子代理重跑，最多三次，重跑期间 `stop_hook_active` 防止重入。Headless 会话的 `Notification` 结果只用于审计和诊断。
 
 ### matcher 规则
 
@@ -212,6 +227,8 @@ Prompt handler 用模型评估本次事件。 `prompt` 是必填指令，`$ARGUM
 | 只含字母、数字、空格、`_`、`-`、`.`、`:` 或竖线 | 精确名匹配；竖线分隔多个名字（例如 bash 和 write）；`.` 是字面量，`mcp.foo` 不会匹配 `mcpXfoo` |
 | 其它形式 | Rust `regex` 正则，例如 `^mcp__.*` |
 | 非法正则 | 加载期诊断，整个 matcher 组被跳过 |
+
+工具事件的精确名和正则默认不区分大小写，也支持 `Glob`（`find`）、`ApplyPatch`（`apply_patch`）、`WebFetch`（`web_fetch`）、`MultiEdit`（`multi_edit`）和 `NotebookEdit`（`notebook_edit`）等别名。非工具字段默认区分大小写。
 
 ## hook 输入
 
@@ -225,6 +242,7 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
   "hook_event_name": "PreToolUse",
   "permission_mode": "default",
   "tool_name": "bash",
+  "tool_use_id": "call_123",
   "tool_input": { "command": "ls" }
 }
 ```
@@ -237,6 +255,7 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 | `hook_event_name` | 全部 | 事件名 |
 | `permission_mode` | 权限引擎存在时 | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` |
 | `tool_name` | 工具事件 | 工具名 |
+| `tool_use_id` | 工具事件，调用 ID 可用时 | 模型发出的工具调用 ID，用于关联同一次调用的事件 |
 | `tool_input` | 工具事件 | 工具参数；`updatedInput` 会沿 hook 顺序更新这个字段 |
 | `tool_response` | `PostToolUse` | 形如 `{"content": …, "details": …, "isError": false}` |
 | `error` | `PostToolUseFailure` | 工具错误文本 |
@@ -246,11 +265,11 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 | `reason` | `SessionEnd`、`PermissionDenied` | 结束或拒绝原因 |
 | `trigger` | `PreCompact`、`PostCompact` | `manual` / `auto` |
 | `custom_instructions` | `PreCompact`、`PostCompact` | 压缩自定义指令（若提供） |
-| `agent_id`、`agent_type` | `SubagentStart`、`SubagentStop` | 子代理 ID 和类型 |
+| `agent_id`、`agent_type` | 子代理事件及子代理的工具事件 | 子代理 ID 和类型 |
 | `agent_transcript_path` | `SubagentStop` | 子代理记录路径 |
 | `stop_hook_active`、`last_assistant_message` | `Stop`、`SubagentStop` | 是否正因上一次钩子继续运行，以及最后的助手消息 |
 | `permission_suggestions` | `PermissionRequest` | 适用的权限建议 |
-| `message`、`notification_type` | `Notification` | 通知内容和类型 |
+| `message`、`title`、`notification_type` | `Notification` | 通知正文、标题和类型。类型包括 `permission_prompt`、`idle_prompt` 和 `background_task_completed` |
 
 工具事件缺少非空 `tool_name` 时，hook 执行返回错误；`PreToolUse` 对该错误 fail-closed（阻断工具调用）。
 
@@ -271,7 +290,7 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 
 ### JSON 输出
 
-stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语法错误或字段类型不符只记警告并忽略。
+stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析。语法错误、字段类型错误、非成功响应和超时默认记录警告，失败策略配置为阻断时则拒绝当前操作。
 
 ```json
 {
@@ -303,7 +322,8 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语
 | `hookSpecificOutput.hookEventName` | string | 必须与当前事件一致，否则该 `hookSpecificOutput` 的事件专属字段被忽略并告警 |
 | `hookSpecificOutput.permissionDecision` | string | `allow` / `ask` / `deny`，仅 `PreToolUse` 使用 |
 | `hookSpecificOutput.permissionDecisionReason` | string | 权限决策原因 |
-| `hookSpecificOutput.updatedInput` | object | 整体替换工具参数，仅 `PreToolUse`；必须是对象，否则告警并忽略 |
+| `hookSpecificOutput.updatedInput` | object | 整体替换工具参数，支持 `PreToolUse` 或 `PermissionRequest` 的 `allow` 简写决策。其它类型的值会被忽略并告警 |
+| `hookSpecificOutput.decision` | string 或 object | 仅 `PermissionRequest` 使用。可返回 `"allow"` 或 `"deny"` 简写，也可返回含 `behavior` 和可选 `updatedInput`、`message` 的对象 |
 | `hookSpecificOutput.additionalContext` | string | 注入上下文；仅部分事件接受（见事件表） |
 | `hookSpecificOutput.retry` | bool | 仅 `PermissionDenied` 使用；`true` 时在拒绝原因后追加“可以重试一次”的提示 |
 
@@ -313,6 +333,7 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语
 - 同一事件的 hook 串行执行，顺序为 `local` → `project` → `user` → 管理员来源，同一来源保持声明顺序。
 - `updatedInput` 是**整体替换**而非 merge，并顺序传给下一个 hook 的 stdin；最终参数会先经过扩展 `tool_call` 改写，再进入权限判断。最终决策为 deny 时工具不会执行，改写参数也不会被使用。
 - `permissionDecision: allow` 只能跳过权限层的 `Ask`，不能覆盖 deny 规则、灾难性命令检查或只读模式。
+- `PermissionRequest` 的 `allow` 可批准当前请求并附带参数替换。`deny` 可拒绝请求并附带理由。改写结果仍受权限与沙箱约束。
 - 适用上限的拒绝每轮从第 9 次起降级为 `ask` 并产生警告。强制阻断和管理员拒绝按来源与执行策略保留。`Stop` 的 `ask` 不会继续回合（否则 hook 可以无限拖住回合）。
 - 递归深度上限为 5：hook 子进程的 `KIANA_HOOK_DEPTH` 是当前深度 +1，超过上限返回错误；`PreToolUse` 对该错误 fail-closed。
 - `continue: false` 的消费点因事件而异：`PreToolUse` 阻断并终止 run；`UserPromptSubmit` 报错不发送；`Stop` 结束回合；`PreCompact` 取消/跳过压缩；`PostCompact` 终止当前 run（压缩已提交）；`PostToolUse` 把 `stopReason` 追加到结果并终止；`SessionStart` / `SessionEnd` / `PermissionDenied` 只记录，不改变控制流。
@@ -334,6 +355,7 @@ stdout（HTTP 为响应 body）trim 后以 `{` 开头才会按 JSON 解析；语
 | `KIANA_HOOK_DEPTH` | 当前深度 + 1 |
 
 - 输出：stdout/stderr 各自最多保留 64 KiB（保留前 64 KiB 并追加截断标记）；超时先杀进程组（Unix），再兜底杀直接子进程。
+- 取消或正常关闭时尝试清理进程组。Kiana 被 `SIGKILL` 强制退出时，派生的孤儿进程可能继续运行。
 - hook 本身**不在沙箱内**运行；项目/本地 hook 的项目信任是唯一供应链边界，不要在没有审查的情况下批准不受信项目。
 
 ### HTTP hook

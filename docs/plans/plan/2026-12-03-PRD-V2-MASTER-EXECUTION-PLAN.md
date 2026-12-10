@@ -193,7 +193,7 @@ flowchart LR
 ### Wave 26–27：PRD Stage 3B/3C — 唯一常驻云端主 PM、`new-api` 独立计费、EasyTier P2P 多机协同、移动 PWA/IM 与 Kiana Hub（12 切片，动态 8 并发）→ Grand Gate IV
 
 > **⚠️ 架构位置核查说明（已获用户拍板 · 2026-12-03）**：
-> 1. 云端控制面与移动端 PWA 位于独立兄弟仓库 **`/home/ctyun/code/kiana-cloud`**（`worker/`、`web/`、`deploy/`、`docs/`，零 npm 依赖，`npm test` 独立验收），与 `/home/ctyun/code/kiana` 零 Cargo 锁冲突，可直接与 Rust 切片跨仓并发填满 8 并发槽位！
+> 1. 云端控制面与移动端 PWA 位于独立的同级仓库 `../kiana-cloud`（`worker/`、`web/`、`deploy/`、`docs/`），通过 `npm test` 独立验收，可与 Kiana 的 Rust 切片并行执行。
 > 2. **EasyTier（`--no-tun --use-smoltcp`）** 采用**可选托管侧车二进制**形态（由 `kiana-host` / `kiana-rpc-print` 生命周期监管），绝不膨胀主二进制体积或破坏 7/7 WASM 严格可移植环。
 > 3. **执行节奏**：已获确认直接按 8 并发连续推进 **Wave 20 → Wave 27 + Grand Gate IV**，每片独立审核 + 宿主机实跑验收。
 

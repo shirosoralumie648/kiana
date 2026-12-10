@@ -19,8 +19,8 @@ TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote`
 `kiana-protocol` 的 Cloud Mesh Sync，以及 Cedar / OAP 与 `UpstreamGatewayPool` 的源码入口见
 [七项原生能力](docs/ARCHITECTURE_OVERVIEW.md#七项原生能力)。
 
-阅读顺序建议：先 §1–§2（谁依赖谁），再 §3（为什么这样拆），实现时查 §4（约定）与 §5（自己 crate
-的模块树 + 每文件对应的 TS 源），最后 §7（阶段与文件所有权）。
+当前依赖见 §2，共享约定见 §4，构建目标见 §6。§1、§3 和 §5 保留移植决策与模块来源，
+§7 和 §8 记录当时的实施阶段与风险。
 
 ---
 
@@ -348,14 +348,14 @@ TS 里“JSON 数字/键序/字符串语义”散落在 `ai/src/utils/{json-pars
 | `tui-core.md`/`tui-text.md`/`tui-components.md`：`kiana-tui-{core,text,components}` | 合成单 crate `kiana-tui` | tui 包 0 个 SCC，但三份规范共享 `Component`/`Terminal`/颜色类型，拆开只会引入循环或重复类型 |
 | `durable-rest.md` §8.1：两个 crate（核心 + 存储） | 提取生产调用的存储与执行环境 | `kiana-core::storage`、`kiana-tools::remote::env` |
 | `env-evals-durable-testing.md`：env 的 daemon 与 client | `kiana-env`（bin）+ `kiana-tools::remote`（模块） | daemon 是独立 Rust 二进制，通过帧协议与 client 通信 |
-| `ca-extensions.md` + 4 份设计文档：`kiana-extensions` | 采纳单 crate，但**运行时全部 feature 门控** | `rquickjs`+`oxc`+`wasmtime`+`icu` 是重依赖；骨架 `default = []`，阶段 5 起把 `runtime` 加进 default（设计文档 §1.2） |
+| `ca-extensions.md` + 4 份设计文档：`kiana-extensions` | 将扩展运行时放入一个 crate，通过 feature 选择能力 | 根工作区依赖启用 `runtime`、`locale-data` 和 `webassembly` |
 | `ai-api-other.md` §8.1：`kiana-ai-types`/`kiana-ai-utils` | 拒绝（§3.1） | 42 文件运行时 SCC |
 | 无 | 共用组件归 `kiana-tui::ui_kit` | `components/` 里 9 个文件（共 536 行）由 `kiana-tools` 的渲染器与 `kiana-interactive` 共用 |
 | 无 | 新增 `kiana-session-core`（L4） | 见上 |
 | 无 | 新增 `kiana-ext-api`（L7） | 见 §3.4 |
 | 无 | 新增 `kiana-json`（L0） | 见 §3.2 |
 
-### 3.8 与 spec 里“建议布局”不一致时的仲裁规则
+### 3.8 移植阶段的布局仲裁规则
 
 1. **依赖 DIRECTION 优先**：任何 spec 里“建议单 crate”但会引入环的，一律按本文拆分。
 2. **文件总数不变**：拆分只改变 crate 边界，不改变“一个 TS 文件一个 `.rs` 文件”的映射（§5 规则 1）。
@@ -518,7 +518,7 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 9. **覆盖率门槛**：每个 crate 的公开 API 至少被一个测试触达；`kiana-json`/`kiana-core::storage`/`kiana-mcp` 的
    逐字消息要求 100% 分支覆盖（骨架已有 20 条测试打底）。
 
-### 4.9 骨架中已固定的跨 crate 契约（实现者直接编码，不要改签名）
+### 4.9 早期骨架的跨 crate 契约（历史记录）
 
 > 2026-10-26 架构者补充了 4 行（`kiana-ai` 的 `http/` 与 `streaming_json.rs`、`kiana-agent-core` 的
 > `proxy.rs`、`kiana-tui` 的 `native/**`、`kiana-tools` 的 `remote/env/**`），并把 §8 的未决条目
@@ -1806,14 +1806,14 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 - `kiana-ai` 的 `auth.json`（当前目录）与 `kiana-coding-agent` 的 `~/.kiana/agent/auth.json` 是**不同**文件，
   两者都要保留。
 
-构建核心目标使用 `cargo build --release --bin kiana --bin kiana-rpc --bin kiana-host --bin kiana-env --bin kiana-ai --bin kiana-evals`。
-`[profile.release]` 已设 `lto = true`、`codegen-units = 1`、`strip = true`。体积目标：
-`kiana` 单二进制 ≤ 5.2 MB（含 rquickjs + oxc + ICU4X 的估算，见 `spec/design-extension-runtime.md`
-§1.3；当前骨架未启用这些重依赖）。
+构建核心目标使用 `cargo build --locked --release --bin kiana --bin kiana-rpc --bin kiana-host --bin kiana-env --bin kiana-ai --bin kiana-evals`。
+根清单的 `[profile.release]` 启用 LTO，设定一个 codegen 单元，并去除符号。
 
 ---
 
 ## 7. 实施阶段、所有者与文件所有权边界
+
+本节为 TypeScript 移植阶段归档。阶段、旧 crate 名与验收命令按历史记录保留。当前 28 个工作区 crate 及依赖以 §2 和根 `Cargo.toml` 为准。
 
 ### 7.0 并行规则（所有阶段适用）
 
@@ -2128,6 +2128,8 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 ---
 
 ## 8. 未决事项与风险
+
+本节记录 TypeScript 移植阶段的历史风险。当前发布验收与待验证项见 [v1.0 发布检查清单](docs/release/checklist.md)。
 
 1. **会话与 Work 的存储**。文档事务、文件替换与检查点在 `kiana-core::storage`，Work 持久化生命周期在 `kiana-session`。
 2. **IndexedDB**。该浏览器后端留在历史移植记录中。根工作区使用原生文档存储。 [存储模块](crates/kiana-core/src/storage/mod.rs)

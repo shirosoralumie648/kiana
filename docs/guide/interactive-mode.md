@@ -84,7 +84,7 @@ Kiana v1.0 的 TUI 与 Desktop IDE 共享同一套 Glass-Box Cockpit 交互模�
   - **焦点隔离保证**：抽屉打开后默认**不劫持输入框打字**，按键继续输入到 Composer；按 `Alt+W` 将焦点切入抽屉后，`←`/`→` 切换视图、`↑`/`↓`/`PageUp`/`PageDown` 滚动内容，按 `Esc` 或再次按 `Alt+W` 立即把焦点还给输入框。
 - **Command Palette（`Alt+K`）**：模糊搜索并直达命令、模型管理、主题预览、权限面板、后台任务、设置、差异视图与发布说明。
 - **实时纠偏（`Alt+S`）**：在执行流或决策卡期间快速发起纠偏（Steer）指令。
-- **统一模型管理器（`/model` / `Ctrl+L`）**：在面板内直接用 `Tab` 切换请求思考档位（`off` 到 `max` / True Ultra，并提示保守收窄后的生效档位），按 `Ctrl+D` 调用 `/v1/models` 动态发现本机或自定义网关模型，按 `Ctrl+P` 执行实时 Preflight 预检，按 `Enter` 应用到本会话或 `Ctrl+S` 存为默认。
+- **统一模型管理器（`/model` / `Ctrl+L`）**：在面板内直接用 `Tab` 切换请求思考档位（`off` 到 `max`，并提示保守收窄后的生效档位），按 `Ctrl+D` 调用 `/v1/models` 动态发现本机或自定义网关模型，按 `Ctrl+P` 执行实时 Preflight 预检，按 `Enter` 应用到本会话或 `Ctrl+S` 存为默认。
 - **真实快捷键表（`/hotkeys`）**：直接读取运行期键位解析表，如实显示 Glass-Box Cockpit 快捷键、用户自定义重绑、冲突提示与 `Unbound` 状态。
 - **输出语言（`output_language`）**：系统提示词正文保持英文单一真源，回答语言由 `output_language`（默认 `auto`，自动跟随用户输入语言，亦可在 `/settings`、`settings.json` 或环境变量 `KIANA_OUTPUT_LANGUAGE` 中指定如 `zh-CN` / `en`）注入到 `DYNAMIC_BOUNDARY` 之下，既保证跨轮/切语言零前缀缓存失效，又自动透传给 Work Master PM / Sub-PM 与 Fleet 子代理。
 

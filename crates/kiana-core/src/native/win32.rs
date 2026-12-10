@@ -173,6 +173,10 @@ impl NativeClipboard for Win32Clipboard {
 ///
 /// C 版对 `OpenClipboard` 失败做 10×5 ms 的重试（见 `spec/tui-core.md` §2.16.5），这里保持
 /// 一致。`Sleep` 是阻塞的，因此**必须在工作线程上调用**，不能放到 TUI 事件循环线程。
+///
+/// # Safety
+/// `owner` 必须是有效窗口句柄，或在无需设置剪贴板所有者时传入空指针。返回 `true` 后，
+/// 调用方必须在同一线程使用剪贴板并配对调用 `CloseClipboard`。
 unsafe fn open_clipboard(owner: HWND) -> bool {
     for _ in 0..OPEN_CLIPBOARD_ATTEMPTS {
         // SAFETY: 调用方保证窗口句柄有效（或为 0）。
@@ -257,7 +261,7 @@ fn dib_pixel_offset(dib: &[u8]) -> usize {
     if offset <= size { offset } else { 0 }
 }
 
-/// `read_clipboard_image(job)`：读 PNG 或 DIB，统一返回可直接当文件使用的字节。
+/// 读 PNG 或 DIB，统一返回可直接当文件使用的字节。
 ///
 /// 格式优先级与 C 一致：注册格式 `"PNG"` → `CF_DIBV5` → `CF_DIB`。PNG 原样返回；DIB 由
 /// `dib_pixel_offset` 补充 14 字节 `BITMAPFILEHEADER`（`BM`、总大小、像素偏移）。
@@ -266,8 +270,12 @@ fn dib_pixel_offset(dib: &[u8]) -> usize {
 /// `Err("Clipboard does not contain an image")`；偏移不可算（返回 0）或 `size + 14` 超出
 /// `u32` → `Err("Could not create clipboard image buffer")`。非空的锁定内存在每条返回路径上
 /// 都会 `GlobalUnlock`。
+///
+/// # Safety
+/// 调用线程须已成功打开剪贴板，并保持打开直至本函数返回。切片依赖剪贴板提供符合
+/// 格式约定的已初始化全局内存，且分配的字节数须满足 Rust 切片的 `isize::MAX` 上限。
 unsafe fn read_clipboard_image() -> Result<ClipboardValue<Vec<u8>>, ClipboardError> {
-    // SAFETY: 调用方已打开剪贴板。
+    // SAFETY: 调用线程保持剪贴板打开，PNG 格式名是以 NUL 结尾的静态宽字符串。
     unsafe {
         let png_format = RegisterClipboardFormatW(windows_sys::w!("PNG"));
         if (png_format == 0 || IsClipboardFormatAvailable(png_format) == 0)
@@ -293,11 +301,13 @@ unsafe fn read_clipboard_image() -> Result<ClipboardValue<Vec<u8>>, ClipboardErr
         let source = if handle.is_null() {
             null_mut()
         } else {
+            // SAFETY: 非空句柄来自仍打开的剪贴板，所请求的格式通过全局内存交付。
             GlobalLock(handle)
         };
         let size = if handle.is_null() {
             0
         } else {
+            // SAFETY: 查询同一全局内存句柄的分配大小，单位为字节。零值在下方被拒绝。
             GlobalSize(handle)
         };
         if source.is_null() || size == 0 {
@@ -306,6 +316,8 @@ unsafe fn read_clipboard_image() -> Result<ClipboardValue<Vec<u8>>, ClipboardErr
             }
             return Err(ClipboardError::new("Clipboard does not contain an image"));
         }
+        // SAFETY: 锁定成功后只读取该分配内的 size 个字节。u8 的对齐要求为 1，切片只在
+        // GlobalUnlock 前使用。这里依赖内存内容已初始化且大小满足 # Safety 的前提。
         let bytes = std::slice::from_raw_parts(source.cast::<u8>(), size);
         if is_png {
             let result = ClipboardValue::Value(bytes.to_vec());
@@ -337,8 +349,12 @@ unsafe fn read_clipboard_image() -> Result<ClipboardValue<Vec<u8>>, ClipboardErr
 /// 没有 `CF_UNICODETEXT` → `Empty`；`GlobalLock` 失败 → `Err("Clipboard does not contain text")`。
 /// 长度按 `GlobalSize(handle)/2` 个 UTF-16 code unit 计，遇到 NUL 截断（C 的 `length` 语义是
 /// code unit 数，不是字节数）。
+///
+/// # Safety
+/// 调用线程须已成功打开剪贴板，并保持打开直至本函数返回。`CF_UNICODETEXT` 数据须是
+/// 适合读取 `u16` 的全局内存，扫描范围内的文本须已初始化，且字节偏移须能由 `isize` 表示。
 unsafe fn read_clipboard_text() -> Result<ClipboardValue<String>, ClipboardError> {
-    // SAFETY: 调用方已打开剪贴板。
+    // SAFETY: 调用线程保持剪贴板打开直到复制完成。
     unsafe {
         if IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) == 0 {
             return Ok(ClipboardValue::Empty);
@@ -347,17 +363,23 @@ unsafe fn read_clipboard_text() -> Result<ClipboardValue<String>, ClipboardError
         let text = if handle.is_null() {
             null_mut()
         } else {
+            // SAFETY: 非空 CF_UNICODETEXT 句柄来自仍打开的剪贴板，所请求的格式使用全局内存。
             GlobalLock(handle)
         };
         if text.is_null() {
             return Err(ClipboardError::new("Clipboard does not contain text"));
         }
+        // SAFETY: 锁定和查询使用同一句柄。字节数向下除以 2，忽略末尾不完整的 UTF-16 单元。
         let capacity = GlobalSize(handle) / 2;
         let units = text.cast::<u16>();
         let mut length = 0usize;
+        // SAFETY: 短路判断保证 length 小于分配可容纳的单元数，随后才计算偏移并读取。
+        // 指针对齐、已初始化范围及 isize 偏移上限依赖 # Safety 的前提。
         while length < capacity && *units.add(length) != 0 {
             length += 1;
         }
+        // SAFETY: 扫描长度不超过同一分配内的完整单元数，指针非空并依赖格式约定对齐。
+        // 切片只用来复制为 String，复制结束后才解锁全局内存。
         let slice = std::slice::from_raw_parts(units, length);
         // JS 字符串可以保存**未配对**的代理项；Rust 的 `String` 只能存合法的 Unicode 标量。
         // 配对代理项（全部正常文本）逐字保留，未配对的孤立代理项只能替换为 U+FFFD
@@ -429,10 +451,12 @@ fn write_text(text: &str) -> Result<ClipboardValue<()>, ClipboardError> {
         let target = if handle.is_null() {
             null_mut()
         } else {
+            // SAFETY: 非空句柄来自本函数的 GlobalAlloc，内存尚未转交给剪贴板。
             GlobalLock(handle)
         };
         let mut success = false;
         if !target.is_null() {
+            // SAFETY: 已初始化的 units 与锁定的目标是独立分配，二者至少各有 size 字节。
             std::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), target.cast::<u8>(), size);
             GlobalUnlock(handle);
             success = EmptyClipboard() != 0

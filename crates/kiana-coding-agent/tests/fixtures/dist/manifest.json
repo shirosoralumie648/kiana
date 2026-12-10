@@ -3,9 +3,9 @@
   "version": "v1.0.1",
   "keyId": "kiana-test-release",
   "artifacts": {
-    "kiana-v1.0.1-linux-x86_64.tar.gz": "bf6a97cc33dfc6e5198411691ab6bec19d0ee5d6afa3b064e3b9d198979e2b8f",
-    "kiana-v1.0.1-macos-aarch64.tar.gz": "d86ad8d8d5ef5ffac3c3e5da049f395979b6ed34858749345a1d37fbb38de46f",
-    "kiana-v1.0.1-macos-x86_64.tar.gz": "f47fb85233b075b8ce6bd3f3497b4dd7d31ee19ded4f37c6336a0b56a365a1f0",
-    "kiana-v1.0.1-windows-x86_64.zip": "0fb1734e11b89b8f27d33b70fdce26ad053021d28396d50059d6da99f3814981"
+    "kiana-v1.0.1-linux-x86_64.tar.gz": "de6035e2bcdb4aeb319b9d956e92c8362f0f56e2c6c5ead3eb22bff31f6dce9c",
+    "kiana-v1.0.1-macos-aarch64.tar.gz": "0bcddd8e48d1a8f2ee5b1df0559bce5a96294209b0f1aff892dbb5945cc17f0d",
+    "kiana-v1.0.1-macos-x86_64.tar.gz": "f1d33abadde518f2f5dea8902222345a84720b89143120b003a6eded6b672ac3",
+    "kiana-v1.0.1-windows-x86_64.zip": "7131901d0a8e4977a44e53f0aa992c38075dba099435304c1b7e924bfcdbb43b"
   }
 }

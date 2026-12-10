@@ -191,11 +191,7 @@ cargo test -p kiana-ai --test <相关测试> -- --nocapture
 
 ### 10.4 看不到 `tracing` 日志
 
-库代码使用 `tracing::warn!` 等，但 **2026-11-05 审计时 workspace 源码中没有找到任何
-`tracing_subscriber` 安装点**（全仓 0 处引用）。没有 subscriber 时 tracing 事件会被丢弃，
-因此默认情况下这些日志不输出；若日志不出现，先确认是否有依赖偷偷安装了 subscriber，
-不要把“没有日志”当成“没有发生”。（这项已确认并保留在 `COMMENT_PROGRESS.md` 的待核实清单中：
-是否应安装 subscriber 属于产品决策，本次注释改造不修改代码。）
+设置 `KIANA_LOG=debug` 可让 `kiana`、`kiana-rpc` 或 `kiana-host` 将 tracing 事件写到 stderr。未设置 `KIANA_LOG` 时读取 `RUST_LOG`。两者都接受一个全局级别 `error`、`warn`、`info`、`debug`、`trace` 或 `off`。未配置、无法解析或设置为 `off` 时不安装 stderr subscriber。CLI 的滚动日志另见[故障排查](guide/troubleshooting.md#磁盘与日志位置)。 [Tracing 初始化](../crates/kiana-core/src/tracing_init.rs)
 
 ---
 

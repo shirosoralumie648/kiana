@@ -52,13 +52,13 @@ L6   kiana-config
 L5   kiana-policy  kiana-session-core  kiana-tui
 L4   kiana-core
 L3   kiana-agent-core
-L2   kiana-ai  kiana-sdk
-L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-memory  kiana-protocol  kiana-telemetry
+L2   kiana-ai  kiana-memory  kiana-sdk
+L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-protocol  kiana-telemetry
 L0   kiana-json  kiana-sandbox
 ```
 
 上图按当前 `Cargo.toml` 中常规的 workspace 依赖最长路径分层。依赖只能向下。
-每一条边都有实际用途，不允许“顺手加依赖”。完整的边表见仓库根 `ARCHITECTURE.md` §2.2。
+`kiana-memory` 依赖 L0 的 `kiana-json` 与 L1 的 `kiana-protocol`。完整的边表见仓库根 `ARCHITECTURE.md` §2.2。
 
 > 2026-11-07 历史校验记录：扫描当时 32 个 crate 的 `Cargo.toml` 依赖键，按当时分层检查
 > **没有**一条边指向更高的层。该统计包含 dev/build 依赖，因此比运行期依赖图更严格。
@@ -72,7 +72,7 @@ L0   kiana-json  kiana-sandbox
 - **`kiana-core::storage`** 提供会话和 Work 使用的文档事务、工作流检查点，以及 cron 的 JSON 记录存储。
 - **`kiana-env` 是独立二进制**，通过 `kiana-json` 编码帧，可以被单独部署到远端机器。
 - **`kiana-policy` 与 `kiana-memory`** 分别负责权限审批和 hooks 派发，以及跨会话记忆的存储、
-  召回和整合。`kiana-memory` 的常规 workspace 依赖是 `kiana-json`，由 `kiana-session` 调用。
+  召回和整合。`kiana-memory` 依赖 `kiana-json` 和 `kiana-protocol`，由 `kiana-session` 调用。
   两者都没有 TS 侧的独立包，模块规范见 `docs/history/porting/plan.md` §五。
 - **`kiana-desktop-core`** 提供 HTTP sidecar 监管、兼容的 stdio 控制面客户端和桌面状态持久化。
   `kiana-host` 支持本地 HTTP、WP21 v3 stdio 与 ACP，依赖闭包不包含 `kiana-tui`、

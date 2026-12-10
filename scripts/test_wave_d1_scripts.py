@@ -93,7 +93,10 @@ class WorkspaceCoverageTests(unittest.TestCase):
         packages = [Path(member).name for member in re.findall(r'"([^"]+)"', members[1])]
         for run in integration_nextest_runs:
             self.assertCountEqual(re.findall(r"-p\s+([\w-]+)", run), packages)
-        self.assertEqual(workflow.count('RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps'), 2)
+        self.assertEqual(
+            workflow.count('RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps'),
+            2,
+        )
         self.assertIn("--evidence evidence/CI/rustdoc.log", workflow)
         self.assertIn("python3 scripts/check_cpo_redlines.py --strict", workflow)
         self.assertIn(

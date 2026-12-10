@@ -1,3 +1,8 @@
+//! Workbench 将前台源的快照和增量投影为共享状态。先查增量原始载荷以免遗漏新增字段，并忽略已回放的旧增量。
+//! # 连接状态和写入
+//! `AwaitingSnapshot` 安装快照后进入 `Current`。断线或回放缺口进入 `Disconnected` 或 `ResyncRequired`，取消写入。
+//! 重连须安装合格快照，重载失败时保留触发重同步的错误。状态由宿主 `LocalSet` 上的 `Rc<RefCell<_>>` 持有。
+//! 写请求先保留幂等键再释放借用。取消时结果未确认，已有结果的同键同参请求复用结果，同键异参被拒绝。
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -282,11 +287,8 @@ impl WorkbenchStore {
             return self.resync(watermark);
         }
         let is_delta = event.event_type == "foreground.delta";
-        if self.connection == ConnectionState::Current && is_delta {
-            // Check the original payload before typed decoding discards additive fields.
-            if !self.check_delta(raw)? {
-                return Ok(ReplayEffect::Ignored);
-            }
+        if self.connection == ConnectionState::Current && is_delta && !self.check_delta(raw)? {
+            return Ok(ReplayEffect::Ignored);
         }
         let changes = if self.connection == ConnectionState::Current && is_delta {
             let delta: ForegroundDelta = match event.decode_payload() {
@@ -328,7 +330,6 @@ impl WorkbenchStore {
         if from_seq > to_seq || events.len() > event_limit || stringify(wire).len() > byte_limit {
             return self.resync(to_seq);
         }
-        // Mirror `ForegroundReplay::apply_delta`: ignore already-applied duplicate/stale deltas.
         if to_seq < last_seq || (to_seq == last_seq && from_seq < last_seq) {
             return Ok(false);
         }
@@ -415,7 +416,6 @@ impl WorkbenchStore {
     }
 }
 
-/// Owns the source and the view projection. Run on the host's LocalSet.
 pub struct Workbench {
     pub store: SharedWorkbenchStore,
     source: Rc<dyn ForegroundSource>,
@@ -446,7 +446,6 @@ impl Workbench {
     }
 
     pub async fn reconnect(&self) -> Result<(), ProtocolError> {
-        // Stay read-only until the source actually returns and installs a snapshot.
         self.reload_snapshot().await
     }
 
@@ -476,7 +475,6 @@ impl Workbench {
         if matches!(&result, Err(error) if error.code == ErrorCode::ResyncRequired)
             && self.store.borrow().connection() == ConnectionState::ResyncRequired
         {
-            // Preserve the triggering error when the source has no new snapshot yet.
             let _ = self.reload_snapshot().await;
         }
         result

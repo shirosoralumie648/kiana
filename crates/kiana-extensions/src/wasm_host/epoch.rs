@@ -1,3 +1,13 @@
+//! 为 Wasm 宿主在执行期间推进 Wasmtime 的 epoch 计数，供运行时检查中断条件。
+//!
+//! 调用方进入 `Store` 执行前取得 `ActiveStore`，退出时由守卫减少活动计数。第一个守卫
+//! 唤醒计时线程，线程在有活动执行时周期性增加 epoch。空闲时在条件变量上等待。
+//!
+//! # 状态和线程生命周期
+//! `Mutex<Activity>` 保护活动计数与关停标志，线程在持锁时检查状态并推进 epoch，等待
+//! 条件变量期间释放锁。`EpochClock` 销毁时设置关停标志、唤醒线程，再在锁外回收线程。
+//! 守卫借用时钟，生命周期受时钟限制。线程创建失败由构造函数以 I/O 错误返回。
+
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;

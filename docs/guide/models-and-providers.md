@@ -1,6 +1,6 @@
 # 模型与 provider
 
-本页讲什么：Kiana v1.0 的 M0 三层动态模型配置（内置目录、`/v1/models` 动态发现与 `models.json` / `models.d/*.json` 叠加）、6 档思考强度与 True Ultra（含保守能力收窄）、内置 42 个 provider 及环境变量、CLI/TUI/Desktop 模型管理与预检，以及 `kiana auth` 子命令。
+本页讲什么：Kiana v1.0 的 M0 三层动态模型配置（内置目录、`/v1/models` 动态发现与 `models.json` / `models.d/*.json` 叠加）、七档思考强度及按模型能力收窄、内置 42 个 provider 及环境变量、CLI/TUI/Desktop 模型管理与预检，以及 `kiana auth` 子命令。
 
 > 版本与平台口径见 [快速开始](getting-started.md#版本说明)。
 
@@ -309,11 +309,11 @@ kiana --model anthropic/claude-sonnet-4-6 \
 支持关闭思考的模型默认使用 `off`。必需推理的模型使用其最低支持档位。显式思考等级、已有会话的选择
 和正数 `thinkingBudgets` 仍按各自的优先级生效。[设置键参考](settings.md#模型与思考)
 
-## Thinking 等级与预算（6 档推理 + True Ultra）
+## 思考等级与预算
 
 ### 等级与保守收窄
 
-`--thinking`、`--model ...:<level>`、`/thinking` 与 `/model` 共用关闭态 `off` 加 6 档正向推理等级（共 7 个值）：
+`--thinking`、`--model ...:<level>`、`/thinking` 与 `/model` 共用关闭态 `off` 加 6 档正向推理等级（共 7 个值）。Fleet 的 `ultra` 根据当前模型选择可用的最高档位。
 
 | 等级 | 含义 | 说明 |
 | --- | --- | --- |
@@ -323,7 +323,7 @@ kiana --model anthropic/claude-sonnet-4-6 \
 | `medium` | 第 3 档（中，内置默认） | 日常编码默认平衡点 |
 | `high` | 第 4 档（高） | 复杂问题深度分析 |
 | `xhigh` | 第 5 档（超高） | 原生支持超高推理的模型不再被压成 `high` |
-| `max` | 第 6 档（True Ultra） | 触发模型支持的最高推理档位或最大预算 |
+| `max` | 第 6 档（最高） | 触发模型支持的最高推理档位或最大预算 |
 
 保守收窄规则（Conservative Clamping）：
 

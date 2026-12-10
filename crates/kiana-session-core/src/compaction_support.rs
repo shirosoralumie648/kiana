@@ -1,4 +1,4 @@
-//! 压缩提交事务（第 6 周）。
+//! 用字节级历史快照和内存回滚实现压缩提交事务。
 //!
 //! # 解决什么问题
 //!
@@ -6,8 +6,8 @@
 //! 再写盘；写盘失败时内存已经变了。第 6 周要求“摘要失败时历史逐字节不变”，
 //! 同时提交边界也不能留下半替换历史。本模块提供：
 //!
-//! - [`HistorySnapshot`](crate::compaction_support::HistorySnapshot)：提交前的字节级历史快照（每条一行 JSON）；
-//! - [`append_compaction_transactional`](crate::compaction_support::append_compaction_transactional)：先校验历史未被并发修改，再追加压缩条目；
+//! - [`HistorySnapshot`]：提交前的字节级历史快照（每条一行 JSON）；
+//! - [`append_compaction_transactional`]：先校验历史未被并发修改，再追加压缩条目；
 //!   追加失败时回滚内存状态并返回原始错误。
 //!
 //! # 边界

@@ -1,3 +1,14 @@
+//! 在一次代理运行中推进模型轮次，并按顺序提交消息、工具结果与事件。
+//!
+//! `agent_loop` 把上下文、流函数、取消令牌和事件接收器交给 `run_loop`。每轮准备上下文、
+//! 读取模型响应并记录用量，之后执行工具或为未执行的调用生成结果。后续轮次优先处理工具
+//! 结果和插入的 steering 输入，暂时无事可做时再消费 follow-up 输入或接受显式继续。
+//!
+//! # 终止与取消
+//! 预算、取消、模型错误或循环检测可阻止工具执行。`RunControl` 为模型和工具阶段提供
+//! 取消信号。预算锁只在读取和更新用量等同步操作期间持有。正常结束时等待事件接收器，
+//! 最后发出 `AgentEnd`，底层循环失败则用 `AgentLoopError` 返回给上层运行入口。
+
 use kiana_ai::models::calculate_cost;
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, Model, StopReason, ToolResultMessage,

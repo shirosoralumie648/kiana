@@ -1,6 +1,8 @@
 # Kiana、Codex CLI、Claude Code 三方评测执行计划
 
-2026-12-01 · 方案 v1.2。96 次 high 校准已结束。432 次 Work 切换和 108 次大型工程主测已封存。两模型的 low、high、Ultra 对照附逐请求核验。360 次 SWE 仓库修复按题持续验收。评分规则和参考答案由候选运行环境外的验收器保管。本轮的独立验收指对每份候选工件运行独立程序。题库编制和适配器维护可由同一执行团队承担。[三方最新快照](../logs/three-way-summary.md) · [校准结果](../logs/three-way-calibration-live.md) · [Work 正式结果](../logs/three-way-work-final.md) · [大型工程正式结果](../logs/three-way-engineering-final.md) · [工程思考档位对照](../logs/three-way-pydantic-effort.md)
+`$KIANA_EVALS_DIR` 指向本地持久化评测数据根目录。运行复核命令前，将 `KIANA_EVALS_DIR` 设为保存这些原始回执与工件的目录。
+
+2026-12-01 · 方案 v1.2。96 次 high 校准已结束。432 次 Work 切换和 108 次大型工程主测已封存。两模型的 low、high、Ultra 对照附逐请求核验。360 次 SWE 仓库修复按题持续验收。评分规则和参考答案由候选运行环境外的验收器保管。本轮的独立验收指对每份候选工件运行独立程序。题库编制和适配器维护可由同一执行团队承担。[三方执行记录](../logs/2026-12-01-three-way-eval.md) · 校准结果（`docs/plans/logs/three-way-calibration-live.md`） · Work 正式结果（`docs/plans/logs/three-way-work-final.md`） · 大型工程正式结果（`docs/plans/logs/three-way-engineering-final.md`） · 工程思考档位对照（`docs/plans/logs/three-way-pydantic-effort.md`）
 
 ## 1. 哪些结果可以支持什么决定
 
@@ -16,7 +18,7 @@
 
 **三家产品各跑两个相同底模。** 每个任务分别在 `workbuddy/deepseek-v4.1-flash` 和 `workbuddy/glm-5.3-flash` 上比较 Kiana、Codex CLI 和 Claude Code。GLM 是本轮唯一新增的模型。三家都使用各自真实 CLI、原生提示、上下文管理和工具。Agent 轨使用常规会话，Work 轨使用 Kiana Work 与对手在冻结版本上可用的原生工作方式。主结果按模型分别列出三方差异，再观察换模型后差异的方向和大小。
 
-**按实际请求核对思考档位。** 正式首版预登记 high。另用完全相同的校准题做 low、high、Ultra 配对，Ultra 映射为两模型声明的最高档 max。每条回执记录用户选档、实际出站字段、请求和返回的模型别名、HTTP 状态、profile 摘要。Kiana 和 Claude Code 通过 Messages 发 `output_config.effort`，Codex 通过 Responses 发 `reasoning.effort`。两模型 × 三产品 × 三档已用真实请求核实 18/18。协议转换发生在网关，观察范围截至网关回执。早期 Kiana low 使用固定 2048 thinking token，保留为独立联通批次。两批配置各自统计。[模型配置](../../../evals/adapters/harbor/gateway_models.json) · [18 格回执](/data/kiana-evals/runs/model-effort-probe-dec01-a/report.json)
+**按实际请求核对思考档位。** 正式首版预登记 high。另用完全相同的校准题做 low、high、Ultra 配对，Ultra 映射为两模型声明的最高档 max。每条回执记录用户选档、实际出站字段、请求和返回的模型别名、HTTP 状态、profile 摘要。Kiana 和 Claude Code 通过 Messages 发 `output_config.effort`，Codex 通过 Responses 发 `reasoning.effort`。两模型 × 三产品 × 三档已用真实请求核实 18/18。协议转换发生在网关，观察范围截至网关回执。早期 Kiana low 使用固定 2048 thinking token，保留为独立联通批次。两批配置各自统计。[模型配置](../../../evals/adapters/harbor/gateway_models.json) · 18 格回执（`$KIANA_EVALS_DIR/runs/model-effort-probe-dec01-a/report.json`）
 
 **Kiana 内部消融解释 Work 的贡献。** 切换题在相同模型、压缩策略与工具范围下，比较普通会话禁用原生委派和 Work 禁用原生委派。工程题在这两种条件外增加 Work 允许按需委派，其他参数保持一致。前一组比较衡量启用 Work 的变化，后一组比较衡量开放委派的变化。运行记录另报主控实际创建的 worker 数。当前公开 CLI 无法对所有前台和后台委派共同强制恰好一个 worker，固定单 worker 的效果仍需另测。[仓库的 Work 对照设计](../design/work-design/modules/22-eval-and-gates.md) · [本轮可执行条件](../../../evals/suites/engineering/heldout/ablation-design.md)
 
@@ -36,7 +38,7 @@
 
 正式首版已从 SWE-bench Pro V2 公开集固定 60 题，另取 6 题校准。覆盖 NodeBB、Element Web、Flipt、Open Library、Navidrome 和 qutebrowser。先按固定散列排序，再人工选择普通工程任务，每仓 10 道正式题和 1 道校准题。这是有目的的分层抽样，结果适用于所选 60 题。保存具体 ID、Git tree 和官方 amd64 镜像摘要。[选题清单](../../../evals/suites/swe-pro/selection.json) · [镜像摘要](../../../evals/suites/swe-pro/images.json) 题数不足的分层如实记录。Verified 可作为独立的历史对照集。现有 FrontierHarness 适合接通工具和诊断收尾，保留单独的套件名称与成绩。[SWE-bench Pro 官方数据与协议](https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro) · [SWE-bench 官方仓库](https://github.com/SWE-bench/SWE-bench)
 
-每次给 issue、官方起始快照和公开开发材料。agent 在截止前交卷，外部验收器将最终 patch 应用到干净容器，按该版本官方规则核对新增行为与回归测试。逐份对照冻结的测试名、评分器的具名输出和测试日志。若套件加载中止，保留官方得分，并注明哪些必验项缺乏执行记录。保存原始 reward、异常、完整补丁的字节数和摘要。冻结的导出器会纳入工作区里的非忽略文件，包括新生成的二进制文件。补丁体积用于复核实际交付内容，功能成绩按冻结测试判定。自选子集的报告在标题中注明版本和题数，另列三家逐题通过矩阵。官方规则上的 resolved 比例与端到端按时交付率分别给出分母。[具名观测与逐份原补丁](../logs/three-way-swe-results.md#逐份原补丁) · [工作区导出器](../../../evals/suites/engineering/swe-evo/run_candidate.py)
+每次给 issue、官方起始快照和公开开发材料。agent 在截止前交卷，外部验收器将最终 patch 应用到干净容器，按该版本官方规则核对新增行为与回归测试。逐份对照冻结的测试名、评分器的具名输出和测试日志。若套件加载中止，保留官方得分，并注明哪些必验项缺乏执行记录。保存原始 reward、异常、完整补丁的字节数和摘要。冻结的导出器会纳入工作区里的非忽略文件，包括新生成的二进制文件。补丁体积用于复核实际交付内容，功能成绩按冻结测试判定。自选子集的报告在标题中注明版本和题数，另列三家逐题通过矩阵。官方规则上的 resolved 比例与端到端按时交付率分别给出分母。具名观测与逐份原补丁（`docs/plans/logs/three-way-swe-results.md#逐份原补丁`） · [工作区导出器](../../../evals/suites/engineering/swe-evo/run_candidate.py)
 
 ### B. Work 多任务切换
 
@@ -53,7 +55,7 @@
 
 主表给无打断通过率、交错通过率、切换损失（前者减后者，单位百分点）。再列原来能过而交错失败的题、反方向变化的题、返回后首次有效推进的时间、重述次数和跨任务误写。首次有效推进由每题预先列出的可观察动作判定；未恢复时记录删失及超时数。上下文标记词可诊断信息污染，但最终通过看两项实际产物。
 
-首版已封存的四类切换场景各有三道独立需求，每道在串行和交错条件下分别运行三轮。结果表同时给出每类的九次交付、同题三次全过的数量，以及交错失败中已有多少在切回 A 之前停止。[四类场景与逐题结果](../logs/three-way-work-families.md)
+首版已封存的四类切换场景各有三道独立需求，每道在串行和交错条件下分别运行三轮。结果表同时给出每类的九次交付、同题三次全过的数量，以及交错失败中已有多少在切回 A 之前停止。四类场景与逐题结果（`docs/plans/logs/three-way-work-families.md`）
 
 ### C. Work 大型工程
 
@@ -79,13 +81,13 @@
 | TinyDB 4.8.2 变更集 | 多表文档、持久变更 API | 相同请求重放、原子拒绝整批、删除后版本、进程被杀后的恢复与兼容性 |
 | Click 8.1.8 批处理 | 嵌套 Click 命令、SDK、CLI | 带类型参数与上下文、输出和退出码、持久进度、竞争写入和中断恢复 |
 
-[冻结源码](../../../evals/suites/engineering/heldout/sources.json) · [各题运行身份](/data/kiana-evals/runs/heldout-engineering-high-a/projects)
+[冻结源码](../../../evals/suites/engineering/heldout/sources.json) · 各题运行身份（`$KIANA_EVALS_DIR/runs/heldout-engineering-high-a/projects`）
 
 每个项目至少有一条贯穿真实产品入口的验收路径。整体通过要求预先声明的强制项全部通过。报告附用户可用的阶段能力、回归、返工时长、峰值并发、错误宣布完成和人工接手次数。设计质量等无法自动化的条款用冻结 rubric，由两位不知道产品身份的评审独立判断并保留分歧；仅将明确写入任务契约的条款纳入主分。
 
-**首版执行记录。** 108 席逐一追踪模型是否请求委派、工具返回、实际启动和可核的 worker 并发。只有请求能唯一对应子会话，才计入该 worker 的用量。现有记录不足以逐席拆分定位、编辑、测试与返工耗时。四个保留工程的 72 席同时核对用户可见终答与外部验收，记录整项完成声明、是否披露限制及两遍判读的分歧。此项是事后分析，首遍取证者见过部分验收结果，另一次使用匿名文本。DVC 和 Dask 的 36 个原计划席位另行核对，由两位只看到任务目标与匿名终答的评审独立标注。两组报告均给出终答可读、工件可判、二者俱全的分母。[工程委派观察](../logs/three-way-engineering-delegation.md) · [四个保留工程的终答与交付](../logs/three-way-heldout-delivery-claims.md) · [DVC 与 Dask 的终答与交付](../logs/three-way-public-delivery-claims.md)
+**首版执行记录。** 108 席逐一追踪模型是否请求委派、工具返回、实际启动和可核的 worker 并发。只有请求能唯一对应子会话，才计入该 worker 的用量。现有记录不足以逐席拆分定位、编辑、测试与返工耗时。四个保留工程的 72 席同时核对用户可见终答与外部验收，记录整项完成声明、是否披露限制及两遍判读的分歧。此项是事后分析，首遍取证者见过部分验收结果，另一次使用匿名文本。DVC 和 Dask 的 36 个原计划席位另行核对，由两位只看到任务目标与匿名终答的评审独立标注。两组报告均给出终答可读、工件可判、二者俱全的分母。工程委派观察（`docs/plans/logs/three-way-engineering-delegation.md`） · 四个保留工程的终答与交付（`docs/plans/logs/three-way-heldout-delivery-claims.md`） · DVC 与 Dask 的终答与交付（`docs/plans/logs/three-way-public-delivery-claims.md`）
 
-四个保留工程的 24 项验收行为分别按产品、模型列出三轮结果。一个工件可以同时缺少多项行为。分析区分同一工件的多个失败断言与同一功能跨轮重复失败。[各项功能的三轮验收与原始工件](../../../reports/evaluations/formal-engineering-deliverables-2026-12-01.md#同一功能在三次运行中的验收表现)
+四个保留工程的 24 项验收行为分别按产品、模型列出三轮结果。一个工件可以同时缺少多项行为。分析区分同一工件的多个失败断言与同一功能跨轮重复失败。各项功能的三轮验收与原始工件（`reports/evaluations/formal-engineering-deliverables-2026-12-01.md#同一功能在三次运行中的验收表现`）
 
 ## 4. 样本、统计和判读
 
@@ -98,11 +100,11 @@
 
 **分母与判定。** 每条计划记录唯一 ID，结束时落入通过、验收失败、agent 超时、预算耗尽、产品运行错误、基础设施错误或未启动之一。独立记录人工介入和产品是否宣称完成。主交付率用按时自主通过数除以全部计划数，同时展示计划覆盖率及有效运行上的通过率。整场尚未跑完时明确标“中间结果”。预先列出公共环境故障的判据；允许一次同条件替代运行，关联原 ID、保留首轮与修正后两套数，超时和产品自身重试不得改标基础设施故障。
 
-**差异与可靠性。** 按同一任务做三组两两差值，展示逐题胜/平/负与通过率差的 95% 配对区间。正式集有重复时，按题聚类重采样，切换的两个条件始终一起抽取。切换优势可直接比较两家切换损失之差。对切换和大型工程另列同题三次全部成功的题数、三轮均可判的题数、计划题数，以及每家尚有轮次不可判的任务。工程只有六题，优先展示逐项目、逐次结果；18 次运行对应 6 个不同需求。若需宣称某家领先，在正式运行前登记有业务意义的最小差值、主比较与多重比较处理；数据不足时只描述观察到的差异。[逐题配对与三轮稳定性](../../../reports/evaluations/formal-900-paired-2026-12-01.md)
+**差异与可靠性。** 按同一任务做三组两两差值，展示逐题胜/平/负与通过率差的 95% 配对区间。正式集有重复时，按题聚类重采样，切换的两个条件始终一起抽取。切换优势可直接比较两家切换损失之差。对切换和大型工程另列同题三次全部成功的题数、三轮均可判的题数、计划题数，以及每家尚有轮次不可判的任务。工程只有六题，优先展示逐项目、逐次结果；18 次运行对应 6 个不同需求。若需宣称某家领先，在正式运行前登记有业务意义的最小差值、主比较与多重比较处理；数据不足时只描述观察到的差异。逐题配对与三轮稳定性（`reports/evaluations/formal-900-paired-2026-12-01.md`）
 
 **成本与时间。** 每成功交付成本 = 该条件所有运行总花费 / 成功数；成功数为零时写“无成功交付”。展示总支出、每题成本和耗时分布、超时数，包含失败运行。分别记 input、output、cache read/write 和定价日期，区分实付与按价表估算。并行时成本累加，墙钟按真实起止时间计算。额度套餐的边际实付与 API 估价分栏，无法核验的成本标缺失。
 
-实际计时按运行器的起止点分别展示。切换轨覆盖容器就绪后的原生操作、阶段检查和终验。四个保留工程可测候选运行及其后的外评阶段。两个公开工程记录从容器准备好到候选退出，SWE 的候选阶段还含准备与补丁导出。从 element-web 首题起，另用 Docker 启动与退出事件测量原补丁评分容器的实际时长。镜像取得则用原拉取或缓存导入回执的起止时间单列。[镜像取得耗时](../logs/three-way-swe-results.md#原题镜像取得耗时) 表中分别给所有终态和按时通过子集的可测分母及中位数，便于识别提前终止对耗时的影响。[实际运行与独立验收耗时](../logs/three-way-formal-usage.md#原生交互实际运行与独立验收耗时)
+实际计时按运行器的起止点分别展示。切换轨覆盖容器就绪后的原生操作、阶段检查和终验。四个保留工程可测候选运行及其后的外评阶段。两个公开工程记录从容器准备好到候选退出，SWE 的候选阶段还含准备与补丁导出。从 element-web 首题起，另用 Docker 启动与退出事件测量原补丁评分容器的实际时长。镜像取得则用原拉取或缓存导入回执的起止时间单列。镜像取得耗时（`docs/plans/logs/three-way-swe-results.md#原题镜像取得耗时`） 表中分别给所有终态和按时通过子集的可测分母及中位数，便于识别提前终止对耗时的影响。实际运行与独立验收耗时（`docs/plans/logs/three-way-formal-usage.md#原生交互实际运行与独立验收耗时`）
 
 ## 5. Token 预算、工程难度与大规模运行
 
@@ -123,7 +125,7 @@ Token 充足时优先回答两个问题：加大预算之后能多做成哪些�
 
 **校准表怎么填。** 按产品和题型保存实际输入、输出、缓存、合计 token、美元、墙钟时间、是否触顶，以及触顶时通过的里程碑。报告观察到的中位数、范围和原始点。校准工程每家只有两次，若大量样本触顶，先在校准集中追加较高预算的配对试跑，再估计长尾需求。预计支出用各层计划数乘校准实耗均值；最坏情况按上表的限额乘法计算。Token 和金额分别核算，缓存折扣、输出价格和不同模型分词都会改变两者的关系。
 
-**本轮校准实耗。** 96 席至少使用 195,836,091 个逻辑 token，按冻结网关价表估算至少 16.575153 美元，92 席用量完整。仅 12 席大型工程已占 154,917,710 个 token。按模型、产品和题型分别把校准席均值乘以正式席数，900 席对应约 17.92 亿 token 和 151.81 美元的排期情景。工程校准每种产品与模型只有两道题，分别限 15 和 45 分钟，正式六题均限 90 分钟。实际支出随正式题的难度、时长和缓存命中而变。[96 席逐点用量与 900 席情景计算](../logs/three-way-calibration-budget.md)
+**本轮校准实耗。** 96 席至少使用 195,836,091 个逻辑 token，按冻结网关价表估算至少 16.575153 美元，92 席用量完整。仅 12 席大型工程已占 154,917,710 个 token。按模型、产品和题型分别把校准席均值乘以正式席数，900 席对应约 17.92 亿 token 和 151.81 美元的排期情景。工程校准每种产品与模型只有两道题，分别限 15 和 45 分钟，正式六题均限 90 分钟。实际支出随正式题的难度、时长和缓存命中而变。96 席逐点用量与 900 席情景计算（`docs/plans/logs/three-way-calibration-budget.md`）
 
 ### 5.2 请求级记账和并发控额
 
@@ -155,7 +157,7 @@ Token 充足时优先回答两个问题：加大预算之后能多做成哪些�
 | P1 · 独立评分 | 干净环境应用快照或补丁；加载外部测试、运行正向执行检查、核对版本和最终工件摘要。工程题按同一 rubric 输出结果。 | 空提交与故意破坏的集成提交失败；参考解通过；重复验证同一工件结果一致。 |
 | P2 · 调度与报告 | 冻结任务与 profile，随机化区块顺序；生成三张成绩表、配对明细、失败分类和可复核的成本账。 | 任取一条记录可追到起始快照、产品身份、最终工件、原始验收输出和费用；可用留存结果重新生成成绩表。 |
 
-本地已有 FrontierHarness 缓存、差分脚本及三方命令预演记录。原生 smoke 和 Work seeded-defect 测试可用于验证评分与失败路径。当前校准结果及正式试跑覆盖情况见[执行记录](../logs/2026-12-01-three-way-eval.md)。之前的采样器运行由人工停止，官方 verifier 没有最终 reward，可作为超时与误报完成的回归样本。[历史 smoke 记录](../../../reports/evaluations/frontierharness-v1.1/KIANA-SMOKE.md) · [验收机制测试](../../../crates/kiana-evals/tests/work_d3_seeded_defects.rs)
+本地已有 FrontierHarness 缓存、差分脚本及三方命令预演记录。原生 smoke 和 Work seeded-defect 测试可用于验证评分与失败路径。当前校准结果及正式试跑覆盖情况见[执行记录](../logs/2026-12-01-three-way-eval.md)。之前的采样器运行由人工停止，官方 verifier 没有最终 reward，可作为超时与误报完成的回归样本。历史 smoke 记录（`reports/evaluations/frontierharness-v1.1/KIANA-SMOKE.md`） · [验收机制测试](../../../crates/kiana-evals/tests/work_d3_seeded_defects.rs)
 
 从仓库根目录执行下面的预演能检查三家命令生成。命令只在临时目录写计划，使用本机已有的 FrontierHarness 题；正式阶段应切换到冻结的任务清单和持久化产物目录。
 
@@ -167,7 +169,7 @@ python3 evals/tools/run_differential_harbor.py \
   --k 1 --concurrency 1 --dry-run
 ```
 
-本机正式运行凭据配置路径是 `/data/kiana-evals/eval.env`。现有 runner 给 Kiana、Claude Code 读取 `ANTHROPIC_AUTH_TOKEN`，给 Codex 读取 `OPENAI_API_KEY`。启动时检查变量存在以及网关鉴权、路由和计量；清单只记录凭据引用名。两种协议均已取得真实鉴权响应。
+本机正式运行凭据配置路径是 `$KIANA_EVALS_DIR/eval.env`。现有 runner 给 Kiana、Claude Code 读取 `ANTHROPIC_AUTH_TOKEN`，给 Codex 读取 `OPENAI_API_KEY`。启动时检查变量存在以及网关鉴权、路由和计量；清单只记录凭据引用名。两种协议均已取得真实鉴权响应。
 
 ## 7. 执行顺序、预算与交付物
 
@@ -193,9 +195,9 @@ python3 evals/tools/run_differential_harbor.py \
 
 | 正式轨道 | 冻结任务与样本 | 主测条件及运行资料 |
 |---|---|---|
-| 仓库编程 | SWE-bench Pro V2，6 个仓库各 10 道正式题，另有 6 道独立校准题 | 每格 50 分钟。每题先验证参考解与空提交，再分别验收三家在两种模型下的补丁。[66 个任务 ID 与源码修订版](../../../evals/suites/swe-pro/selection.json) · [调度清单](/data/kiana-evals/runs/swe-pro-six-high-suite-dec01/protocol.json) |
-| Work 切换 | 4 类场景各 3 题，串行与交错各运行 3 次 | 每格 15 分钟。主测在阶段验收失败时停止；另有 48 格持续投递实验。[正式题面与验收器摘要](/data/kiana-evals/datasets/work-switch-formal-20261201/manifest.json) · [432 格正式计划](/data/kiana-evals/runs/work-switch-formal-high-dec01-a/plan.json) |
-| 大型工程 | DVC、Dask 两个公开版本演进，DiskCache、NetworkX、TinyDB、Click 四个保留工程，各运行 3 次 | 每格 90 分钟。公开题报告目标和回归测试，保留题报告分项外部验收。[DVC](/data/kiana-evals/runs/evo-dvc-high-formal-dec01-a/plan.json) · [Dask](/data/kiana-evals/runs/evo-dask-high-formal-dec01-a/plan.json) · [四个保留项目](/data/kiana-evals/runs/heldout-engineering-high-a/plan.json) |
+| 仓库编程 | SWE-bench Pro V2，6 个仓库各 10 道正式题，另有 6 道独立校准题 | 每格 50 分钟。每题先验证参考解与空提交，再分别验收三家在两种模型下的补丁。[66 个任务 ID 与源码修订版](../../../evals/suites/swe-pro/selection.json) · 调度清单（`$KIANA_EVALS_DIR/runs/swe-pro-six-high-suite-dec01/protocol.json`） |
+| Work 切换 | 4 类场景各 3 题，串行与交错各运行 3 次 | 每格 15 分钟。主测在阶段验收失败时停止；另有 48 格持续投递实验。正式题面与验收器摘要（`$KIANA_EVALS_DIR/datasets/work-switch-formal-20261201/manifest.json`） · 432 格正式计划（`$KIANA_EVALS_DIR/runs/work-switch-formal-high-dec01-a/plan.json`） |
+| 大型工程 | DVC、Dask 两个公开版本演进，DiskCache、NetworkX、TinyDB、Click 四个保留工程，各运行 3 次 | 每格 90 分钟。公开题报告目标和回归测试，保留题报告分项外部验收。DVC（`$KIANA_EVALS_DIR/runs/evo-dvc-high-formal-dec01-a/plan.json`） · Dask（`$KIANA_EVALS_DIR/runs/evo-dask-high-formal-dec01-a/plan.json`） · 四个保留项目（`$KIANA_EVALS_DIR/runs/heldout-engineering-high-a/plan.json`） |
 
 从仓库根目录执行以下命令可在临时目录重建 900 格账本与中文快照。它只读取本机留存的计划、回执和验收工件，不产生模型调用。
 
@@ -207,17 +209,17 @@ python3 -B evals/tools/formal_report.py \
   --markdown "$eval_report_dir/formal.md"
 ```
 
-阅览本轮结果时，从[三方评测摘要](../logs/three-way-summary.md)可对照每个场景和模型下的三家结果。进一步核查可打开[正式进度](../logs/three-way-formal-live.md)、[配对差值](../../../reports/evaluations/formal-900-paired-2026-12-01.md)、[工程分项](../../../reports/evaluations/formal-engineering-deliverables-2026-12-01.md)、[成本与墙钟](../logs/three-way-formal-usage.md)及[校准结果](../logs/three-way-calibration-live.md)。每张快照标明自己的采样时间。六个工程的主表已封存，公开工程另有一张逐席对照表，可比较三款产品怎样向用户描述完成情况、官方测试验证了哪些结果。[六个工程三方正式成绩](../logs/three-way-engineering-final.md) · [DVC 与 Dask 的交付声明和验收](../logs/three-way-public-delivery-final.md)
+阅览本轮结果时，从[三方执行记录](../logs/2026-12-01-three-way-eval.md)可对照每个场景和模型下的三家结果。历史分项工件包括正式进度（`docs/plans/logs/three-way-formal-live.md`）、配对差值（`reports/evaluations/formal-900-paired-2026-12-01.md`）、工程分项（`reports/evaluations/formal-engineering-deliverables-2026-12-01.md`）、成本与墙钟（`docs/plans/logs/three-way-formal-usage.md`）及校准结果（`docs/plans/logs/three-way-calibration-live.md`）。这些工件在生成时各自记录采样时间。六个工程的主表已封存，公开工程另有一张逐席对照表，可比较三款产品怎样向用户描述完成情况、官方测试验证了哪些结果。六个工程三方正式成绩（`docs/plans/logs/three-way-engineering-final.md`） · DVC 与 Dask 的交付声明和验收（`docs/plans/logs/three-way-public-delivery-final.md`）
 
-本轮 12 道切换题均通过 Python 命令和隐藏 JSON 输入验收，初始工作区含一个程序及最多两份数据文件。它们能测量规则恢复、现场变化及对前一项交付的保护。文档协作、图形界面切换和多日停顿尚缺同类实测。六个大型工程均为 Python 项目，报告的跨语言覆盖来自 SWE-Pro 仓库轨。在 60 道正式 SWE 题中，23 道仅登记了修复目标，Flipt 与 Navidrome 各占 10 道。[逐仓目标与回归覆盖](../logs/three-way-swe-results.md#冻结题目的目标与回归测试覆盖)
+本轮 12 道切换题均通过 Python 命令和隐藏 JSON 输入验收，初始工作区含一个程序及最多两份数据文件。它们能测量规则恢复、现场变化及对前一项交付的保护。文档协作、图形界面切换和多日停顿尚缺同类实测。六个大型工程均为 Python 项目，报告的跨语言覆盖来自 SWE-Pro 仓库轨。在 60 道正式 SWE 题中，23 道仅登记了修复目标，Flipt 与 Navidrome 各占 10 道。逐仓目标与回归覆盖（`docs/plans/logs/three-way-swe-results.md#冻结题目的目标与回归测试覆盖`）
 
-432 次 Work 试次的原回执共核实 1,205 个已投递提示和 1,477 次原生 CLI 启动，另有 91 个阶段因之前的检查点失败而未投递。不同 CLI 可在同一进程内处理多个操作，真实用户的手动操作数未采集。[按产品、模型和任务顺序的操作数](../logs/three-way-work-stages.md#实际投递与原生-cli-操作)
+432 次 Work 试次的原回执共核实 1,205 个已投递提示和 1,477 次原生 CLI 启动，另有 91 个阶段因之前的检查点失败而未投递。不同 CLI 可在同一进程内处理多个操作，真实用户的手动操作数未采集。按产品、模型和任务顺序的操作数（`docs/plans/logs/three-way-work-stages.md#实际投递与原生-cli-操作`）
 
 Kiana 原生 Work 消融已完成独立预登记，安排在 900 格正式主表封存后执行。清单绑定 288 个切换和 72 个工程身份、各自的主测来源、工具权限和交替的臂顺序。登记时已能看到主测部分结果，新增臂尚无候选调用。分析委派时将核对实际子请求的模型与思考档位。[消融条件及复现命令](../../../evals/suites/engineering/heldout/ablation-design.md) · [360 个消融身份](../../../evals/suites/engineering/heldout/ablation/registration.json)
 
-在仓库根目录执行 `python3 -B evals/tools/seal_formal.py` 可查看仍待处理的原试次。加 `--publish` 后，封存器再次读取原始证据，核对 900 个固定身份、计划和回执摘要，并检查 DVC、Dask 各自的 18 个候选均有评分器终态。具名技术剔除需要逐题指定独立复核文件。完整结论保存在 `/data/kiana-evals/reports/formal-900-sealed/`，重复执行会验证已封存的同一份结果。[封存入口](../../../evals/tools/seal_formal.py) · [凭据校验](../../../evals/suites/engineering/heldout/ablation/primary_gate.py)
+在仓库根目录执行 `python3 -B evals/tools/seal_formal.py --data "$KIANA_EVALS_DIR"` 可查看仍待处理的原试次。加 `--publish` 后，封存器再次读取原始证据，核对 900 个固定身份、计划和回执摘要，并检查 DVC、Dask 各自的 18 个候选均有评分器终态。具名技术剔除需要逐题指定独立复核文件。完整结论保存在 `$KIANA_EVALS_DIR/reports/formal-900-sealed/`，重复执行会验证已封存的同一份结果。[封存入口](../../../evals/tools/seal_formal.py) · [凭据校验](../../../evals/suites/engineering/heldout/ablation/primary_gate.py)
 
-最终报告由 `kiana-eval-final-publication-dec02.service` 等待原 900 席封存与 360 份消融回执。发布时从封存主账重算三方各轨同题差值及用量，从登记和原回执重算 Kiana Work 的切换与工程贡献。两组各有独立分母。费用保留网关估价下界、计量覆盖与实付缺失。报告、机器表、冻结价表及来源摘要一并写入 `/data/kiana-evals/reports/three-way-final-1260/`。[三方首页](../logs/three-way-summary.md) · [最终出版器](../../../evals/tools/three_way_final.py) · [当前等待项](/data/kiana-evals/jobs/formal-then-work-ablation-dec01/final-state.json)
+最终报告由 `kiana-eval-final-publication-dec02.service` 等待原 900 席封存与 360 份消融回执。发布时从封存主账重算三方各轨同题差值及用量，从登记和原回执重算 Kiana Work 的切换与工程贡献。两组各有独立分母。费用保留网关估价下界、计量覆盖与实付缺失。报告、机器表、冻结价表及来源摘要一并写入 `$KIANA_EVALS_DIR/reports/three-way-final-1260/`。[三方执行记录](../logs/2026-12-01-three-way-eval.md) · [最终出版器](../../../evals/tools/three_way_final.py) · 当前等待项（`$KIANA_EVALS_DIR/jobs/formal-then-work-ablation-dec01/final-state.json`）
 
 ### 从原工作区重放独立验收
 
@@ -236,7 +238,7 @@ replay_work_grade() {
     -IB - --workspace /workspace "$@" < "$trial_grader"
 }
 
-eval_store=/data/kiana-evals
+eval_store="$KIANA_EVALS_DIR"
 switch_run=work-switch-formal-high-dec01-a
 switch_trial="$eval_store/runs/$switch_run/${switch_run}__alert-levels__m1__r1/kiana/switch"
 replay_work_grade "$(jq -r .image "$switch_trial/receipt.json")" \
@@ -248,14 +250,14 @@ replay_work_grade "$(jq -r .image "$eng_run/plan.json")" \
   "$eng_trial/actor/workspace" "$eng_run/projects/diskcache/grader.py"
 ```
 
-切换案例是 DeepSeek 下 Kiana 的 `alert-levels` 第一轮交错运行，重放结果为 8/8，退出码 0。工程案例是同一模型下 Claude Code 的 DiskCache 第二轮，重放结果为 6/7，恢复时跳过过期记录的检查失败，退出码 1。两次重放的每个检查 ID 与判定均与原始 JSON 一致。[切换终验记录](</data/kiana-evals/runs/work-switch-formal-high-dec01-a/work-switch-formal-high-dec01-a__alert-levels__m1__r1/kiana/switch/receipt.json>) · [工程终验记录](</data/kiana-evals/runs/heldout-engineering-high-a/trials/03838f7d07371946daee1e1dac4e88b57abe8d61dda061ce15449b95fa69dade/external_grade.json>)
+切换案例是 DeepSeek 下 Kiana 的 `alert-levels` 第一轮交错运行，重放结果为 8/8，退出码 0。工程案例是同一模型下 Claude Code 的 DiskCache 第二轮，重放结果为 6/7，恢复时跳过过期记录的检查失败，退出码 1。两次重放的每个检查 ID 与判定均与原始 JSON 一致。切换终验记录（`$KIANA_EVALS_DIR/runs/work-switch-formal-high-dec01-a/work-switch-formal-high-dec01-a__alert-levels__m1__r1/kiana/switch/receipt.json`） · 工程终验记录（`$KIANA_EVALS_DIR/runs/heldout-engineering-high-a/trials/03838f7d07371946daee1e1dac4e88b57abe8d61dda061ce15449b95fa69dade/external_grade.json`）
 
 公开版本演进的重放使用 SWE-EVO 原版评分器及其独立 Python 环境。下面的命令校验原补丁和评分入口的摘要，在新目录重评 DVC 3.12.0→3.13.0，再比较两份官方 JSON。需要本机保留的评测数据、Docker 和原 DVC 评分镜像。
 
 ```bash
 (
   set -e
-  eval_store=/data/kiana-evals
+  eval_store="$KIANA_EVALS_DIR"
   dvc_run="$eval_store/runs/evo-dvc-high-formal-dec01-a"
   dvc_trial=evo-dvc-high-formal-dec01-a__deepseek-v4.1-flash__claude-code__r1
   dvc_replay="$(mktemp -d "$eval_store/jobs/dvc-grade-replay.XXXXXXXX")"
@@ -271,4 +273,4 @@ replay_work_grade "$(jq -r .image "$eng_run/plan.json")" \
 )
 ```
 
-该案例取 DeepSeek 下 Claude Code 的第一轮提交。原验收与重放均为升级目标 19/33、既有回归 44/44。逐名核对 77 个测试均一致，两份官方报告的 SHA-256 均为 `b6ac60951338854fe777c1f1a2660402f71bb8352edf4a3a7c2e3fc09aefa314`。[原评分](</data/kiana-evals/runs/evo-dvc-high-formal-dec01-a/evo-dvc-high-formal-dec01-a__deepseek-v4.1-flash__claude-code__r1/scored.json>) · [重放官方报告](</data/kiana-evals/jobs/dvc-grade-replay.etBC49HW/official/logs/run_evaluation/candidate-da15c77fc51018c3/candidate-da15c77fc51018c3/iterative__dvc_3.12.0_3.13.0/report.json>)
+该案例取 DeepSeek 下 Claude Code 的第一轮提交。原验收与重放均为升级目标 19/33、既有回归 44/44。逐名核对 77 个测试均一致，两份官方报告的 SHA-256 均为 `b6ac60951338854fe777c1f1a2660402f71bb8352edf4a3a7c2e3fc09aefa314`。原评分（`$KIANA_EVALS_DIR/runs/evo-dvc-high-formal-dec01-a/evo-dvc-high-formal-dec01-a__deepseek-v4.1-flash__claude-code__r1/scored.json`） · 重放官方报告（`$KIANA_EVALS_DIR/jobs/dvc-grade-replay.etBC49HW/official/logs/run_evaluation/candidate-da15c77fc51018c3/candidate-da15c77fc51018c3/iterative__dvc_3.12.0_3.13.0/report.json`）

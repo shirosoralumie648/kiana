@@ -1,4 +1,4 @@
-//! WP21 control-plane wire contracts and transport-independent reconciliation.
+//! WP21 控制面协议 v3，定义与传输无关的线格式、信封、状态机及前台投影规则。
 
 macro_rules! wire_enum {
     ($doc:literal, $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {

@@ -50,14 +50,14 @@ env -u NO_COLOR COLORTERM=truecolor TERM=xterm-256color cargo nextest run --offl
 - **队列与复制**　在 42 列与 125 列的 CLI 伪终端里，模型工作时连续排入两条相同文本，用 `/queue` 删除选中项，再从回复中复制代码。另在 80 列终端通过独立 X11 剪贴板读取实际结果，逐字节核对了缩进、空行和 CRLF。缺少模型密钥的回归用例还验证了压缩后的两条消息均可取回，普通新请求不会消费它们，恢复配置后按原顺序各投递一次。[会话队列测试](../../crates/kiana-session/tests/agent_session_queue.rs) · [压缩重放测试](../../crates/kiana-interactive/tests/interactive_mode_events.rs) · [复制测试](../../crates/kiana-interactive/src/interactive_mode/commands/copy_code.rs)
 - **会话预览**　用两份包含不同尾部消息的 JSONL 启动 `kiana --resume`，展开预览后用方向键切换，终端显示各自的尾部消息。组件测试借助可控的慢读取验证旧结果和关闭后的结果会被忽略。[预览实现与并发测试](../../crates/kiana-interactive/src/components/session_selector.rs) · [选择器测试](../../crates/kiana-interactive/tests/components_session_selector.rs)
 - **读屏审批**　在 Linux 的 VTE 终端中启用 `KIANA_SCREEN_READER=1`，让本地模拟模型请求运行 `printf reader-check`。Orca 的语音输出日志记录了请求和选项，向下移动后读出第二项。按 Esc 拒绝后能在输入框继续写草稿。测试使用英文界面和虚拟音频输出。[审批呈现与测试](../../crates/kiana-interactive/src/render_core/approval.rs) · [静态工作提示测试](../../crates/kiana-interactive/src/components/status_indicator.rs)
-- **MCP 管理**　在常规和全屏 CLI 中连接仓库自带的 Node stdio 服务。两种模式都能看到已连接的服务与 `echo` 工具，每按一次 Enter 就显示对应页面。停用和重新启用后分别核对了 `mcp.json`，按 Esc 退回编辑器后可提交 `/session`。验收中还修复了弹窗事件在错误线程派发导致的退出，以及异步翻页后必须再按一次键才能刷新的问题。[stdio 测试服务](../../crates/kiana-builtin-extensions/tests/fixtures/mcp_cli/stdio-server.mjs) · [管理面板回归](../../crates/kiana-interactive/tests/interactive_mode_panels.rs)
+- **MCP 管理**　在常规和全屏 CLI 中连接仓库自带的 Node stdio 服务。两种模式都能看到已连接的服务与 `echo` 工具，每按一次 Enter 就显示对应页面。停用和重新启用后分别核对了 `mcp.json`，按 Esc 退回编辑器后可提交 `/session`。验收中还修复了弹窗事件在错误线程派发导致的退出，以及异步翻页后必须再按一次键才能刷新的问题。[stdio 测试服务](../../crates/kiana-extensions/tests/fixtures/mcp_cli/stdio-server.mjs) · [管理面板回归](../../crates/kiana-interactive/tests/interactive_mode_panels.rs)
 
-2026-11-24 使用锁定依赖离线构建 CLI。以下命令覆盖本轮涉及的六个 crate，4,836 项通过，11 项跳过。MCP 登录命令验证了不存在的服务器会返回扩展提示；真实账号的 OAuth 授权流程未验证。
+2026-11-24 使用锁定依赖离线构建 CLI。当时六个 crate 的验收共 4,836 项通过、11 项跳过。下方命令使用现有 crate 名复核，同一命令涵盖已并入 `kiana-extensions` 的内建扩展。MCP 登录命令验证了不存在的服务器会返回扩展提示；真实账号的 OAuth 授权流程未验证。
 
 ```sh
 env -u NO_COLOR COLORTERM=truecolor TERM=xterm-256color cargo nextest run --locked --offline \
   --profile ci --test-threads 6 -p kiana-agent-core -p kiana-session -p kiana-tui \
-  -p kiana-interactive -p kiana-extensions -p kiana-builtin-extensions
+  -p kiana-interactive -p kiana-extensions
 ```
 
 ## 第三轮计划
@@ -90,5 +90,5 @@ Sol 在这份帮助中按界面标明操作，读取本机实际键位。验收�
 
 ```sh
 env -u NO_COLOR COLORTERM=truecolor TERM=xterm-256color cargo nextest run --locked --offline \
-  --profile ci --test-threads 6 -p kiana-config -p kiana-permissions -p kiana-session -p kiana-interactive
+  --profile ci --test-threads 6 -p kiana-config -p kiana-policy -p kiana-session -p kiana-interactive
 ```

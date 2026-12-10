@@ -1,6 +1,8 @@
 # Kiana 版本发布切分与专业工程治理规范（v1.0 / v1.1 / v2.0）
 
 > **编制日期**：2026-12-04（2026-12-06 增量修订：同步 `AF-S4` 主会话 7 层 Prompt/输出语言/摘要工艺快赢与 v1.1 原生增量折叠引擎及 `billion-context` 许可边界）  
+> **当前基线**：2026-12-10，Kiana v1.0.0，根工作区 28 个 crate，代码基线 `53062bea`。Desktop 通过独立的 `desktop/` 工作区构建。
+>
 > **定位**：面向正式发货的**版本边界切分、研发流程治理、CI/QA 升级、安全合规与发布放行（Go/No-Go）规范**。  
 > **配套文档**：[项目总计划与进度总账](../plans/PROJECT-MASTER-PLAN.md) · [v1.0 施工切片总表](../plans/plan/2026-12-04-V1-UIUX-AND-RELEASE-EXECUTION-PLAN.md) · [UI/UX 与全功能 IDE/TUI 规格](../specs/KIANA_UIUX_IDE_TUI_SPEC.md) · [动态模型、集群工作流与提示词规格](../specs/KIANA_MODELS_AGENTS_WORKFLOW_PROMPT_SPEC.md) · [发布操作手册](release-process.md) · [安全模型](../../SECURITY.md)。
 
@@ -50,14 +52,14 @@ v1.0.0 平台归档包含 `kiana`、`kiana-rpc` 和 `kiana-host`。SSH 守护进
 <a id="2-源码管理分支保护与多仓协同版本策略"></a>
 ## 2. 源码管理、分支保护与多仓协同版本策略
 
-### 2.1 清理 2,120 条未提交脏工作树的标准收口流程
+### 2.1 固定候选版本与合并门禁
 
-当前仓库 `HEAD` 停在 2026-11-30（`f2831ea`），Phase I–IV 合计 2,120 条状态条目堆在未提交工作树中，无法做单切片 `git diff`、无法安全回滚、也无法产出可认证 CI 记录。收口步骤固定如下：
+2026-11-30 的未提交工作树盘点属于历史记录。候选发布按以下步骤固定基线与证据：
 
-1. **R0 盘点**：核对 3 个在途脏 crate（`W20-S15` `kiana-durable`、`W20-S16a` `kiana-core`、`W23-S3` `kiana-mcp` 及其 10 处 ratchet 违规）与其他 24 项缺结果任务。
-2. **R1a 恢复编译**：解 `W24-S1` `ResultObject` 引起的宿主 `E0063` 编译断裂，验证全目标可编译与核心守卫状态。
-3. **经用户显式授权切基线**：将 Phase I–III + 已核对 Phase IV 产物按逻辑分组（或单一清晰里程碑 commit）固化到集成分支并打内部快照 tag（同时记录 `../kiana-cloud` 对应 commit SHA）。
-4. **切点之后实行严格 PR 纪律**：
+1. **R0 盘点**：按切片核对源码、任务报告与验收状态。记录提交 SHA、树摘要、锁文件和工具链版本。
+2. **R1a 验证编译**：验证当前工作区全目标、宿主接口兼容性与核心守卫状态。
+3. **固定候选提交**：记录 tag 所指的提交与同一 SHA 的成功门禁。涉及云端的发布另记录 `../kiana-cloud` 对应提交 SHA。
+4. **PR 合并门禁**：
    - `main` 开启分支保护：**禁止直接 push**、必须通过 `gate-check` 全绿、至少 1 份独立审阅（人审或独立代理审查记录）；
    - 每个切片（`W*` / `U*`）在独立短生命周期分支开发，提交原子清晰，合并后即清理；
    - 任何 PR 破坏 `main` 编译或核心测试，15 分钟内优先 `git revert`，不在红灯主干上叠补丁。
@@ -71,7 +73,7 @@ v1.0.0 平台归档包含 `kiana`、`kiana-rpc` 和 `kiana-host`。SSH 守护进
   - `Stable`（通过全套 Go/No-Go 门禁后正式签名发布，支持 10 秒安全回退至上一 Stable）。
 - **多工件兼容矩阵（每次发版在 `CHANGELOG.md` 与 `manifest.json` 显式声明）**：
   - `kiana` / `kiana-host` ↔ `desktop`：绑定 `protocol_schema = 3` 与 IDE Daemon API `v1`，握手不兼容时明确提示升级哪一端，绝不静默降级或误报 `TokenInvalid`；
-  - `kiana` ↔ `sdks/{rust,ts,python}`：绑定 `kiana-headless-protocol` 版本 `1.x`；
+  - `kiana` ↔ Rust、TypeScript、Python SDK：按 `kiana-protocol` 与 `kiana-server` 的 `stream-json` v1 契约验证；
   - `kiana` ↔ `../kiana-cloud`：双仓发布单同时记录双方 Git SHA、WASM 内核协议版本与四层记忆同步 Schema 版本。
 - **`CHANGELOG.md`**：在仓库根新建并维护（遵循 Keep a Changelog，中英双语或清晰用户可读中文），按 [发布操作手册 §7](release-process.md#7-自更新闭环) 随所有平台归档打包。
 

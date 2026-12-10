@@ -187,7 +187,7 @@ PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdf
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `command` | string，必填 | 要执行的命令 |
-| `timeout` | number | 超时秒数；可选，默认不设超时 |
+| `timeout` | number | 可选的超时秒数。省略时使用 `shell.defaultTimeoutMs`（默认 120 秒），上限由 `shell.maxTimeoutMs` 设置（默认 600 秒） |
 | `background` | boolean | 仅当 continuity 启用时出现在 schema 中 |
 
 输出截断与结果：
@@ -387,9 +387,7 @@ Anthropic 的 Claude Code 兼容通路使用表中的五个规范工具名，接
 
 ### 默认状态
 
-如果既没有配置 `permissions`，也没有设置 `KIANA_PERMISSIONS` / `KIANA_PERMISSION_MODE`，也没有使用 `--permission-mode`、`--allow`、`--deny`、`--add-dir`，那么权限引擎不会启用，不会有审批提示。
-
-同样，在未启用 `read-only` 权限模式、也未设置 `KIANA_SANDBOX_POLICY` 时，shell 与文件工具不会启用沙箱；`bash`/`powershell` 直接 spawn，并将结果标记为 `unsandboxed`。
+标准会话默认启用 `workspace` 权限模式与 `workspace-write` 沙箱。权限层检查工作区内外的访问，执行层限制 shell 和文件工具的写入，并对 shell 应用网络隔离。
 
 ### 启用审批
 
@@ -426,17 +424,17 @@ Anthropic 的 Claude Code 兼容通路使用表中的五个规范工具名，接
 
 | 变量 | 取值 | 作用 |
 | --- | --- | --- |
-| `KIANA_SANDBOX_POLICY` | `read-only`、`workspace-write`、`danger-full-access` | 选择策略；未设置或空串表示不启用；无法识别的值 fail-closed |
+| `KIANA_SANDBOX_POLICY` | `read-only`、`workspace-write`、`danger-full-access` | 无类型化配置时覆盖默认策略。空串视为未设置，无法识别的值会拒绝执行 |
 | `KIANA_SANDBOX` | `bwrap`（别名 `bubblewrap`）/ `landlock` / `none`（及 `off`、`disabled`、`false`） | 选择后端；`none` 及同义值显式关闭沙箱 |
 
-不设置 `KIANA_SANDBOX` 时按 bubblewrap → Landlock → fail-closed 的顺序自动探测。`workspace-write` 含受保护子路径（`.git`/`.kiana`）时，自动选择不会退回 Landlock，而是 fail-closed；只有显式设置 `KIANA_SANDBOX=landlock` 才接受这层较弱隔离。后端不可用时命令直接失败，不会回退到无沙箱执行。
+Linux 自动选择优先使用 bubblewrap，不可用时选择 `Backend::Landlock`。`SandboxDegradation` 会在 stderr 发出降级警告，列出失去只读保护的子路径，例如 `.git` 和 `.kiana`。两种后端都不可用时拒绝执行。
 
 权限模式与默认沙箱的对应关系：
 
 | 权限模式 | 默认执行策略 |
 | --- | --- |
 | `read-only` | `read-only` 沙箱 |
-| `default` / `accept-edits` | 读取 `KIANA_SANDBOX_POLICY`；未设置或为 `danger-full-access` 时不启用 |
+| `workspace` / `default` / `accept-edits` | `workspace-write`，可用显式沙箱配置覆盖 |
 | `bypass` | `danger-full-access`，不使用沙箱 |
 
 文件工具（`write`/`edit`）与 shell 共用同一份执行策略：在 `workspace-write` 下，工作区外的写入和 `.git`/`.kiana` 内的写入会被执行策略直接拒绝，不会因为审批通过而放行；可写根由当前工作区、`--add-dir` 与权限层的 `permissions.addDirs`/`workspaceRoots` 决定。

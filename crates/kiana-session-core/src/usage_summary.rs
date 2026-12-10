@@ -1,4 +1,4 @@
-//! Stable JSON summary for session usage and cache waste.
+//! WP19-S7 单会话用量汇总，输出用量和缓存浪费的稳定 JSON 形状。
 
 use serde::Serialize;
 

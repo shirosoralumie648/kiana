@@ -1,25 +1,33 @@
-//! Session orchestration for Kiana hosts, the CLI, and interactive clients.
+//! 编排 CLI、主机进程与交互界面共用的会话运行时。
 //!
-//! [`AgentSession`] drives prompts and tool calls, dispatches extension events,
-//! and coordinates persistence, compaction, and retries. [`AgentSessionRuntime`]
-//! creates, replaces, forks, and imports active sessions. [`sdk`] builds sessions
-//! from the workspace-bound services in [`agent_session_services`].
+//! # 这个 crate 解决什么问题
+//! 一次提示词运行会同时产生模型消息、工具调用、审批和会话记录。本 crate 在同一会话中
+//! 协调这些操作与扩展事件、历史压缩和重试，让各入口共用会话生命周期。
 //!
-//! [`work_engine::WorkEngine`] exposes session-scoped Work operations, including
-//! ledger access, Work focus, and delegation. [`fleet`] executes delegated roles
-//! with scoped authority and shared task state. [`workflow`] runs declarative
-//! graphs with checkpoints and human gates. [`work_pm_v2`] adds planning,
-//! budgets, change control, and recovery state for governed Work.
+//! # 在系统中的位置
+//! CLI、TUI 与 `kiana-host` 提供用户入口和传输。`kiana-agent-core` 驱动模型和工具循环，
+//! `kiana-session-core` 提供 JSONL 格式、历史投影及写入租约。
 //!
-//! [`memory_wiring`] connects session activity to Memory and [`memory_admin`]
-//! supplies administrative operations. [`approval_broker`] records approval
-//! requests and decisions and connects them to waiting tool calls.
-//! [`verification`] supports independent verification of completed changes.
-//! [`doctor`] reports runtime, configuration, and environment diagnostics.
+//! # 核心概念与类型
+//! - [`AgentSession`] 处理会话输入并把代理事件接入持久化、扩展和 Memory。
+//! - [`AgentSessionRuntime`] 管理活动会话的创建、替换、分支和导入。
+//! - [`work_engine::WorkEngine`] 提供 Work 台账、焦点和委派入口。[`fleet`] 按角色权限
+//!   执行委派，[`workflow`] 执行带检查点和人工关口的声明式图，[`work_pm_v2`] 管理计划、
+//!   预算、变更与恢复状态。
 //!
-//! The agent core provides the model and tool loop. The session core owns the
-//! storage format and writer leases. Hosts supply presentation and transport.
-//! Extension loading and local orchestration use a Tokio `LocalSet`.
+//! # 一次典型调用
+//! 入口使用 [`sdk`] 和 [`agent_session_services`] 准备工作区服务并建立会话。收到用户提示
+//! 后，会话组装模型输入并运行代理，订阅者随后接收消息和工具事件，历史写入会话存储。
+//! 等待审批的工具调用由 [`approval_broker`] 接收决定后恢复执行或拒绝。
+//!
+//! # 边界与失败模式
+//! 扩展加载与本地编排依赖 Tokio `LocalSet`。启动可能因配置、文件 I/O 或写入租约冲突而
+//! 失败。运行中的取消、错误及重试由会话处理，前端可以订阅事件来更新呈现。
+//! [`doctor`] 用于诊断配置、环境和运行时问题。
+//!
+//! # 阅读顺序
+//! 从 [`sdk`] 和 [`agent_session_runtime`] 跟到 [`agent_session`]，再按需看 Work、
+//! [`memory_wiring`]、[`memory_admin`] 与 [`verification`]。
 pub mod acceptance;
 pub mod agent_definition;
 pub mod agent_session;

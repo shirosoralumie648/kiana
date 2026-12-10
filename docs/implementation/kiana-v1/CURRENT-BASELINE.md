@@ -8,7 +8,7 @@
 
 | 项 | 观测值 | 命令 |
 |---|---|---|
-| 仓库 | `/home/ctyun/code/kiana` | `git rev-parse --show-toplevel` |
+| 仓库 | `仓库根目录` | `git rev-parse --show-toplevel` |
 | 分支 | `master` | `git branch --show-current` |
 | HEAD | `912471064eb65f99c6391d63cd0e09578148f8d3` | `git rev-parse HEAD` |
 | 与审计基线 | **一致**（审计冻结 HEAD 同为 `9124710`） | 对比 `reports/architecture-audit/.audit-data/freeze-manifest.json` |
@@ -70,7 +70,6 @@
 ## 6. 复现命令
 
 ```bash
-cd /home/ctyun/code/kiana
 git rev-parse HEAD
 git status --porcelain=v1 -uall
 sha256sum --quiet -c reports/architecture-audit/.audit-data/source-baseline.sha256

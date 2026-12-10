@@ -26,11 +26,9 @@ WP21 MVP 按 R11 仅绑定 loopback，拒绝通配地址和非回环地址，传
 `Origin == Host`，即 Origin 对应 daemon 的同源地址。凭据比较使用常量时间比较，
 CORS 禁用通配 Origin。
 
-本地 `kiana-host` 默认从 `--token-env`（默认 `KIANA_HOST_TOKEN`）读取令牌，未设置时每次启动新生成 32 字节随机 token。token 仅供宿主连接认证，
-stdout 仅承载协议，stderr 与滚动文件诊断均脱敏，token 不进入渲染器和日志。
+本地 `kiana-host --protocol http` 要求 `KIANA_HOST_TOKEN` 为非空值，也可用 `--token-env <VAR>` 指定另一个非空的环境变量。只有 WP21 stdio 在未配置令牌时生成 32 字节随机令牌。令牌仅供宿主连接认证，stdout 仅承载协议，stderr 与滚动文件诊断均脱敏，令牌不进入渲染器和日志。
 
-`--serve` 控制面 daemon 绑定阶段强制校验 loopback 地址（拒绝 `0.0.0.0` 等非回环监听），`POST /pair` 与 `POST /rpc`
-要求同源 `Origin == Host`、端口绑定 `HttpOnly; SameSite=Strict` cookie 与 `X-Kiana-Client` 头部；只读 GET/SSE/WS 路由保持兼容。
+`--serve` 控制面 daemon 仅监听回环地址。`POST /pair` 要求同源 `Origin == Host`，成功后返回 `client_id` 并设置端口绑定的 cookie。`POST /rpc` 要求同源 Origin、会话 cookie，以及以 `client_id` 为值的 `X-Kiana-Client` 头部。
 
 ## 安装与更新验证
 
@@ -38,10 +36,7 @@ stdout 仅承载协议，stderr 与滚动文件诊断均脱敏，token 不进入
 原生更新沿用同一强校验契约。缺失清单、缺少条目或摘要不一致时中止，旧版本仍可使用。
 安装将新版本先暂存到版本化目录，校验完成后切换 `current`，失败时保留或恢复旧入口。
 
-R8/R9 将可信发布源、签名验证与回滚作为正式更新前置。macOS 需要代码签名与公证，
-Windows 需要代码签名，签名校验失败时应拒绝安装。SHA256 只证明归档与所取清单一致。
-当前工作流产物未签名，macOS 未公证。
-[发布流程](docs/release/release-process.md#7-自更新闭环)
+配置了签名密钥与证书的标签发布由 CI 对发布清单生成 Ed25519 签名，在 macOS 使用 Developer ID 签名并提交 Apple 公证，在 Windows 使用 Authenticode 签名。进入 Stable 前仍需完成一次真实的签名发布演练。本地源码构建产物未签名。SHA256 验证归档与所取清单一致，Ed25519 验签则验证清单来源。 [CI 发布流水线](.github/workflows/release.yml) · [发布流程](docs/release/release-process.md#7-自更新闭环)
 
 ## 漏洞报告与协调披露
 

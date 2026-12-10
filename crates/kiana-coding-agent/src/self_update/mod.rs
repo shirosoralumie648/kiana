@@ -1,4 +1,13 @@
+//! CLI 独立版更新入口。解析已安装版本和发布来源，验证清单签名及归档摘要，
+//! 再通过安装模块准备并切换发布目录。
+//!
+//! # 并发与状态
+//! 检查和预览只读。写入持有与安装脚本共用的 `install.lock`，覆盖中断恢复、
+//! 验证、发布切换和清理。竞争时直接返回 `in_progress`。验证或暂存失败时保留
+//! 原发布。切换中断由 `activation` 模块在下一次持锁更新时恢复。
+
 pub mod action;
+mod activation;
 pub mod install;
 mod manifest_signature;
 
@@ -18,7 +27,7 @@ use crate::cli::setup::Output;
 use crate::install_context::{active_release, process_install_root};
 
 use self::action::normalize_version;
-use self::install::{BINARY, STAGING_DIR};
+use self::install::STAGING_DIR;
 use self::manifest_signature::{SIGNATURE_LENGTH, TrustedUpdateKeys};
 
 const DEFAULT_MANIFEST: &str =
@@ -247,6 +256,11 @@ async fn perform(
         None
     } else {
         let path = root.join("install.lock");
+        #[cfg(unix)]
+        if root.join("install.lock.d").is_dir() {
+            report.status = "in_progress";
+            return Ok(0);
+        }
         #[cfg(not(unix))]
         install::clean_stale_exclusive(
             &path,
@@ -260,11 +274,7 @@ async fn perform(
             report.status = "in_progress";
             return Ok(0);
         }
-        #[cfg(windows)]
-        install::recover_current(root).map_err(|error| format!("{}: {error}", root.display()))?;
-        install::recover_binary(&root.join("bin").join(BINARY))
-            .and_then(|()| install::recover_binary(&root.join("current/bin").join(BINARY)))
-            .map_err(|error| format!("{}: {error}", root.display()))?;
+        activation::recover(root).map_err(|error| format!("{}: {error}", root.display()))?;
         report.current = installed_version(root);
         lock
     };
@@ -409,6 +419,7 @@ fn install_verified(root: &Path, version: &str, name: &str, bytes: &[u8]) -> io:
         Err(error) => return Err(error),
     }
     fs::create_dir(&staging)?;
+    let mut keep_staging = false;
     let result = (|| {
         let archive = staging.join(name);
         fs::write(&archive, bytes)?;
@@ -428,19 +439,19 @@ fn install_verified(root: &Path, version: &str, name: &str, bytes: &[u8]) -> io:
             if !metadata.is_dir() {
                 return Err(io::Error::other("release path must be a directory"));
             }
-            let installed_digest = fs::read_to_string(release.join(".archive-sha256"))?;
-            if installed_digest.trim() != digest || !release.join("bin").join(BINARY).is_file() {
-                return Err(io::Error::other(format!(
-                    "{} contains a different or incomplete build",
-                    release.display()
-                )));
-            }
+            install::validate_release(&release, &staged_release, &digest)?;
             false
         } else {
             fs::rename(&staged_release, &release)?;
             true
         };
-        if let Err(error) = install::activate(root, version, &staging) {
+        if let Err(error) = activation::activate(root, version, &staging) {
+            if let Err(restore) = activation::rollback(root, &staging) {
+                keep_staging = true;
+                return Err(io::Error::other(format!(
+                    "activation failed ({error}); recovery failed ({restore})"
+                )));
+            }
             if created {
                 let _ = fs::remove_dir_all(&release);
             }
@@ -448,7 +459,9 @@ fn install_verified(root: &Path, version: &str, name: &str, bytes: &[u8]) -> io:
         }
         Ok(())
     })();
-    let _ = fs::remove_dir_all(staging);
+    if !keep_staging {
+        let _ = fs::remove_dir_all(staging);
+    }
     result
 }
 

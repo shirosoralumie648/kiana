@@ -1,4 +1,4 @@
-kiana - AI coding assistant with read, bash, edit, write tools
+kiana - AI coding assistant
 
 Usage:
   kiana [options] [--] [@files...] [messages...]
@@ -122,6 +122,12 @@ Options:
   --                             End option parsing; treat remaining arguments as messages/files
   --help, -h                     Show this help
   --version, -v                  Show version number
+
+Built-in Tools:
+  Default tools: read, bash, edit, write, grep, find, ls
+  notebook_edit is also enabled with the default tool set
+  apply_patch replaces edit for selected models
+  lsp is off by default
 
 Extensions can register additional flags.
 

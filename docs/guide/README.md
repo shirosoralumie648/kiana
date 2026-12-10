@@ -2,7 +2,7 @@
 
 本页讲什么：整套 Kiana 用户文档的总索引。按“入门 / 配置 / 安全与权限 / 能力 / 运行方式 / 运维”分组列出全部页面，给出 5 分钟阅读路径，并说明主题重叠时应该先看哪一页。
 
-> **当前状态：Kiana v1.0**。覆盖终端 CLI/TUI 透明驾驶舱（Glass-Box Cockpit）、由 `kiana-host --protocol http` 驱动的本地 Agent-native Desktop IDE、M0 动态模型与 True Ultra 推理、Agent 集群与实时工作流、`kiana doctor --bundle` 脱敏诊断导出，以及 Rust / TypeScript / Python 三语言官方 SDK。命令行细节与选项以当前二进制的 `kiana --help` 为准。
+> **当前状态：Kiana v1.0**。覆盖终端 CLI/TUI 透明驾驶舱（Glass-Box Cockpit）、由 `kiana-host --protocol http` 驱动的本地 Agent-native Desktop IDE、M0 动态模型与思考档位、Agent 集群与实时工作流、`kiana doctor --bundle` 脱敏诊断导出，以及 Rust / TypeScript / Python 三语言官方 SDK。命令行细节与选项以当前二进制的 `kiana --help` 为准。
 >
 > **国际化与回答语言**：界面语言通过 `ui.locale`（English / 简体中文）在 `/settings` 或 Desktop 设置中即时切换；模型回答语言由动态区 `output_language`（默认 `auto`，跟随用户输入语言并透传至 Work PM 与 Fleet 子代理）控制，不破坏系统提示词前缀缓存。完整说明见 [国际化（i18n）](i18n.md)。
 
@@ -50,7 +50,7 @@ kiana doctor
 | 页面 | 这页讲什么 |
 | --- | --- |
 | [设置（settings）](settings.md) | settings 文件放在哪里、多层配置如何叠加、`kiana config` 与 `/settings` 面板能改什么，以及顶层/嵌套设置键与运行期读取键的参考。 |
-| [模型与 provider](models-and-providers.md) | M0 三层动态模型配置（内置目录、`/v1/models` 动态发现 Ollama/LM Studio/vLLM/OpenAI 兼容网关、`models.json` 与 `models.d/*.json` 叠加）、6 档思考级别（`off`..`max` / True Ultra）与保守收窄、以及 `kiana auth`。 |
+| [模型与 provider](models-and-providers.md) | M0 三层动态模型配置（内置目录、`/v1/models` 动态发现 Ollama/LM Studio/vLLM/OpenAI 兼容网关、`models.json` 与 `models.d/*.json` 叠加）、七档思考级别（`off` 至 `max`）与保守收窄、以及 `kiana auth`。 |
 | [国际化（i18n）](i18n.md) | `ui.locale` 展示层语言与动态区 `output_language` 模型回答语言两套机制，以及内置与自定义语言包的加载和回退。 |
 
 ### 安全与权限
@@ -60,6 +60,7 @@ kiana doctor
 | [权限与审批](permissions.md) | 权限模式、工具动作分类、规则语法、审批交互、规则持久化与项目信任；回答“这次调用允不允许”。 |
 | [沙箱与执行隔离](sandbox.md) | 沙箱策略与后端（bubblewrap / Landlock / seatbelt）、`workspace-write` / `read-only`、网络限制与 fail-closed 行为；回答“允许之后在什么环境里执行”。 |
 | [Hooks（钩子）](hooks.md) | 如何用 settings 的 `hooks` 配置 15 类生命周期事件的命令、HTTP 或 Prompt handler，并在 TUI 的 `/hooks` 查看执行情况。 |
+| [凭据与执行安全](security.md) | 配置凭据存储、HTTP TLS 和执行保护，了解各平台的安全边界。 |
 
 ### 能力
 
@@ -69,6 +70,7 @@ kiana doctor
 | [MCP 服务器](mcp.md) | 用 `kiana mcp` 管理 MCP 服务器、`mcp.json` 的字段与作用域、stdio 与 Streamable HTTP 两种传输、OAuth 登录，以及 MCP 子进程的沙箱与环境变量规则。 |
 | [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
 | [子代理](subagents.md) | 子代理集群、可编辑 `RoleCharter`、Git Worktree 隔离、运行期热编辑 DAG 工作流与后台任务权限收窄边界。 |
+| [IDE、Git 与审查集成](integrations.md) | 配置外部 IDE、Git 状态和审查，使用相关命令处理差异与诊断。 |
 | [项目指令](project-instructions.md) | `AGENTS.md` / `CLAUDE.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context` 与 Context X-Ray。 |
 | [持久记忆](memory.md) | 作用域、召回与写入审批。用 `memory.enabled` 或 `--memory` 启用，用 `/memory` 或 `kiana memory` 管理已有条目。 |
 | [Web 抓取与搜索](web.md) | `web_fetch` 和 `web_search` 的用法、搜索凭据与权限规则。 |
@@ -101,7 +103,7 @@ Kiana v1.0 核心能力的当前交付状态如下：
 | --- | --- | --- |
 | CLI、TUI 透明驾驶舱、无头模式、RPC | v1.0 已交付（默认 `regular` 主屏 + 全屏抽屉/面板） | [CLI 参考](cli.md)、[交互模式](interactive-mode.md)、[无头模式](headless.md) |
 | Desktop Agent-native IDE（`kiana-host --protocol http`） | v1.0 已交付（Monaco + `kiana-lsp`、`@pierre/diffs`、`ghostty-web`、Trust Folder） | [IDE 与 Desktop](ide.md) |
-| 动态模型与 True Ultra 推理（M0） | v1.0 已交付（3 层配置、`/v1/models` 发现、`models.d/*.json`、6 档保守收窄） | [模型与 provider](models-and-providers.md) |
+| 动态模型与思考档位（M0） | v1.0 已交付（3 层配置、`/v1/models` 发现、`models.d/*.json`、七档及按模型能力收窄） | [模型与 provider](models-and-providers.md) |
 | Agent 集群、DAG 工作流与 7 层提示词（AF） | v1.0 已交付（`RoleCharter`、Worktree 隔离、Context X-Ray、4 类 Cache Miss 归因） | [子代理](subagents.md)、[交互模式](interactive-mode.md) |
 | 诊断与脱敏导出（`kiana doctor --bundle`） | v1.0 已交付（CLI 与 Desktop 均支持预览与脱敏 ZIP 导出） | [CLI 参考](cli.md#诊断)、[快速开始](getting-started.md) |
 | 官方无头 SDK（Rust / TypeScript / Python） | v1.0 已交付（`kiana-sdk`、`@kiana/sdk`、`kiana-sdk` Python） | [无头模式](headless.md)、[仓库 README](../../README.md) |

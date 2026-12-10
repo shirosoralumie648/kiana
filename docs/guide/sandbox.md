@@ -102,8 +102,8 @@ kiana --permission-mode read-only
 
 | 策略 | 读 | 写 | 网络 | 说明 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 全盘可读 | bubblewrap：私有 `/tmp`，Seatbelt：共享 scratch，Landlock：无 | 禁止 | bubblewrap 的 tmpfs 随沙箱退出清理 |
-| `workspace-write` | 全盘可读 | 仅可写根；`.git` / `.kiana` 在 bubblewrap 和 Seatbelt 下保持只读 | 禁止 | 可写根默认包含会话 cwd；可由 `--add-dir` 或 `permissions.addDirs` 扩展 |
+| `read-only` | 可读取未受保护的宿主路径 | bubblewrap 的私有 `/tmp` 或 Seatbelt、Landlock 的会话临时目录 | 禁止 | bubblewrap 的 tmpfs 随沙箱退出清理 |
+| `workspace-write` | 可读取未受保护的宿主路径 | 可写根和沙箱临时目录。`.git` / `.kiana` 在 bubblewrap 和 Seatbelt 下保持只读 | 禁止 | 可写根默认包含会话 cwd，可由 `--add-dir` 或 `permissions.addDirs` 扩展 |
 | `danger-full-access` | 全盘 | 全盘 | 允许 | 不做任何隔离 |
 
 ### 设置与兼容环境变量
@@ -130,7 +130,7 @@ kiana --permission-mode read-only
 | 平台 | 自动后端 | 显式后端与不可用场景 |
 | --- | --- | --- |
 | Linux | bubblewrap → Landlock | 显式后端不可用时拒绝执行 |
-| macOS | `macos-seatbelt` | 使用固定的 `/usr/bin/sandbox-exec`。共享 `/private/tmp` 和 `/private/var/tmp`，这些目录内的文件可以跨进程访问并在退出后保留 |
+| macOS | `macos-seatbelt` | 使用固定的 `/usr/bin/sandbox-exec`，沙箱管理器使用 `/private/tmp/.kiana-sandbox-XXXXXX` 下的会话临时目录 |
 | Windows / 其他 | 需要沙箱时拒绝执行 | Windows 用户可以通过 WSL2 使用 Linux 后端 |
 
 ### 自动降级到 Landlock
@@ -150,8 +150,8 @@ kiana --permission-mode read-only
 降级的实际含义：
 
 - `workspace-write`：可写根之外的写仍然被拒绝，但可写根内的 `.git` / `.kiana` **不再只读**。需要这层保护时应安装 bubblewrap。
-- `read-only`：Landlock 没有可写根，也不提供 bubblewrap 的私有 tmpfs `/tmp`；`/tmp` 同样只读。
-- 网络：Landlock 只处理 TCP bind/connect，UDP、ICMP 与 Unix socket 不在覆盖范围内。
+- `read-only`：Landlock 仅开放会话临时目录写入，其他宿主路径保持只读或不可访问。
+- 网络：Landlock 的网络规则覆盖 TCP bind/connect，禁网策略还使用 seccomp 限制创建 socket。
 
 降级只发生在自动选择上：
 
@@ -165,7 +165,7 @@ kiana --permission-mode read-only
 - 内核支持时，`--sandbox-backend landlock` 显式选择较弱的写隔离。
 - `--no-sandbox` 移除 OS 级文件系统与网络隔离。
 
-bubblewrap 探针最多阻塞 500ms；成功结果在进程内永久缓存，失败结果 30 秒后重试。
+bubblewrap 探针最多阻塞 500 毫秒。成功结果在进程内缓存，失败结果 2 秒后可重试。
 
 ### bubblewrap 后端
 
@@ -179,20 +179,20 @@ bubblewrap 通过挂载命名空间构造环境，参数顺序大致为：
 - `--unshare-user`、`--unshare-pid`、`--unshare-ipc`；禁止网络时追加 `--unshare-net`。
 - `--new-session`、`--die-with-parent`、`--cap-drop ALL`、`--chdir <cwd>`。
 
-bubblewrap 仍然全盘可读；它只限制写与网络。宿主上的 Unix socket（例如容器运行时 socket）不会被文件只读限制阻止 `connect(2)`。
+bubblewrap 遮蔽 `HOME_CREDENTIALS` 与 `DAEMON_PATHS` 中的默认路径，包括 `~/.kiana/keys`、`~/.cache/kiana/codemode`、Docker、Podman 和 containerd 的套接字，以及从环境变量定位的凭据与套接字。其他宿主路径仍可读取。 [默认不可读路径](../../crates/kiana-sandbox/src/unreadable.rs)
 
 ### Landlock 后端
 
-Landlock 是 Linux 的 unprivileged LSM，只处理写类文件系统访问与部分 TCP 网络操作：
+Landlock 是 Linux 的 unprivileged LSM，使用路径白名单限制敏感文件读取与写入：
 
-- 全盘可读，白名单可写；没有可写根之外的写权限。
+- 默认排除凭据与守护进程套接字等受保护路径，白名单中的根和会话临时目录可写。
 - ruleset 在每次 `spawn` 时按当下策略重建，构造 manager 之后才创建或替换的可写根仍然可写。
 - 写掩码包含设备节点创建位，但可写根不授予它们，因此可写根内也不能 `mknod`。
 - 要求 ABI 3 及以上（ABI 3 才有 `TRUNCATE`）；策略禁止网络时要求 ABI 4 及以上（ABI 4 才有 TCP bind/connect 位）。不满足时拒绝启用。
 - ABI 5 及以上处理 `IOCTL_DEV`，只对标准设备放行 ioctl。
-- 不覆盖 UDP、ICMP、Unix socket；需要完整网络隔离时使用 bubblewrap。
+- Landlock 的网络规则处理 TCP bind/connect，禁网策略还使用 seccomp 限制创建 socket。
 - 没有减法规则，`.git` / `.kiana` 的只读保护在 bubblewrap 和 Seatbelt 下生效。
-- `read-only` 策略下没有任何可写根，`/tmp` 也是只读的（Landlock 不能挂 tmpfs）。
+- `TMPDIR`、`TMP`、`TEMP` 指向 `/tmp/.kiana-landlock-<uid>/session-XXXXXX` 下的同一会话临时目录。`read-only` 策略也为这个目录保留写权限。沙箱管理器释放时尝试清理该目录。
 
 ### 权限模式与沙箱的映射
 
@@ -341,7 +341,7 @@ cat /sys/kernel/security/lsm 2>/dev/null
 - **没有 bubblewrap 时的 MCP 行为**：`default` / `accept-edits` 的 MCP 默认策略是 `workspace-write`，带 `.git` / `.kiana` 保护。bwrap 不可用时自动选择会降级到 Landlock：stdio 服务器仍能启动，但 `.git` / `.kiana` 不再只读，stderr 有一次性降级警告。需要完整保护时安装 bubblewrap；`KIANA_SANDBOX=bwrap` 则直接失败而不是降级；`KIANA_SANDBOX=none` 会完全关闭沙箱（有风险）。
 - **MCP 默认不看 local 层**：MCP 的进程级默认沙箱按启动期 `SettingsManager` 的全局/受信项目 `permissions` 与 CLI flag 计算，不读取 `settings.local.json` 里的 `permissions.mode`；项目未受信任时项目层也不参与。
 - **cron 没有审批**：cron 只按环境变量（`KIANA_SANDBOX_POLICY` 与 `KIANA_SANDBOX`）隔离，不读取权限模式；未设置策略时脚本直接在宿主机运行。
-- **bwrap 探针缓存**：成功结果永久缓存，失败结果 30 秒后重试；如果启动时探针失败，后续命令在一段时间内仍会报后端不可用。
+- **bwrap 探针缓存**。成功结果保留到进程退出或显式清理缓存，失败结果在 2 秒内复用。
 
 ## 相关页面
 

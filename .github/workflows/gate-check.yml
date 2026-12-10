@@ -14,6 +14,10 @@ jobs:
           python-version: "3.x"
       - name: Test the gate record scripts
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check source comment governance
+        run: python3 scripts/comment_audit.py --check
+      - name: Check the Unix installer syntax
+        run: bash -n scripts/install.sh
       - name: Check architecture boundaries and size limits (5/5 full suite)
         run: python3 scripts/check_architecture.py
       - name: Check CPO release redlines
@@ -82,41 +86,41 @@ jobs:
         run: |
           mkdir -p docs/implementation/kiana-v1/evidence/CI
           set -o pipefail
-          cargo fmt --all --check 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/format.log
+          cargo --locked fmt --all --check 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/format.log
       - name: Clippy check (workspace libraries and binaries)
         run: |
           set -o pipefail
-          cargo clippy --workspace --lib --bins --no-deps -- -D warnings 2>&1 \
+          cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/clippy.log
       - name: Compile the workspace and all test targets
         run: |
           set -o pipefail
-          cargo check --workspace --all-targets 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/check.log
+          cargo check --locked --workspace --all-targets 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/check.log
       - name: Build workspace Rust documentation with warnings denied
         run: |
           set -o pipefail
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps 2>&1 \
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/rustdoc.log
       - name: Test workspace Rust documentation examples
         run: |
           set -o pipefail
-          cargo test --doc --workspace 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/doctest.log
+          cargo test --locked --doc --workspace 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/doctest.log
       - name: Build kiana-env daemon
         run: |
           set -o pipefail
-          cargo build -p kiana-env 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/env-build.log
+          cargo build --locked -p kiana-env 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
       - name: Workspace unit tests (all 28 crates)
         run: |
           set -o pipefail
           unset NO_COLOR
-          cargo nextest run --workspace --lib --profile ci --test-threads 4 2>&1 \
+          cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/nextest-lib.log
       - name: Workspace integration tests (all 28 crates)
         run: |
           set -o pipefail
           unset NO_COLOR
-          cargo nextest run --tests -p kiana-core -p kiana-policy -p kiana-agent-core \
+          cargo nextest run --locked --tests -p kiana-core -p kiana-policy -p kiana-agent-core \
             -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-extensions -p kiana-server \
             -p kiana-session -p kiana-session-core -p kiana-memory -p kiana-lsp -p kiana-mcp \
             -p kiana-protocol -p kiana-sdk -p kiana-env \
@@ -127,20 +131,22 @@ jobs:
             | tee docs/implementation/kiana-v1/evidence/CI/nextest.log
       - name: Prune workspace test executables
         run: |
-          find target/debug/deps -maxdepth 1 -type f -executable \
-            ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' -delete
+          if [ -d target/debug/deps ]; then
+            find target/debug/deps -maxdepth 1 -type f -executable \
+              ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' -delete
+          fi
           df -h .
       - name: Check the non-macOS Seatbelt test gate
         run: |
           set -o pipefail
           unset NO_COLOR
-          cargo nextest run -p kiana-sandbox --test seatbelt_live --no-tests=pass 2>&1 \
+          cargo nextest run --locked -p kiana-sandbox --test seatbelt_live --no-tests=pass 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/seatbelt-gate.log
       - name: Product smoke E2E (real binary + local mock provider)
         run: |
           set -o pipefail
           unset NO_COLOR
-          cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
+          cargo test --locked -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/product-e2e.log
       - name: Write a CI-bound gate record (G0)
         env:
@@ -149,16 +155,16 @@ jobs:
             {"id":"github-actions-verify","context_id":${{ toJSON(format('github-actions:{0}#{1}', github.workflow, github.run_id)) }},"independent":true,"verdict":"PASS"}
           VERIFY_COMMAND: >-
             export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 TERM=xterm-256color COLORTERM=truecolor &&
-            cargo fmt --all --check &&
-            cargo clippy --workspace --lib --bins --no-deps -- -D warnings &&
-            cargo check --workspace --all-targets &&
-            RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps &&
-            cargo test --doc --workspace &&
-            cargo build -p kiana-env &&
+            cargo --locked fmt --all --check &&
+            cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings &&
+            cargo check --locked --workspace --all-targets &&
+            RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps &&
+            cargo test --locked --doc --workspace &&
+            cargo build --locked -p kiana-env &&
             export KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env" &&
             unset NO_COLOR &&
-            cargo nextest run --workspace --lib --profile ci --test-threads 4 &&
-            cargo nextest run --tests -p kiana-core -p kiana-policy -p kiana-agent-core
+            cargo nextest run --locked --workspace --lib --profile ci --test-threads 4 &&
+            cargo nextest run --locked --tests -p kiana-core -p kiana-policy -p kiana-agent-core
             -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-extensions -p kiana-server
             -p kiana-session -p kiana-session-core -p kiana-memory -p kiana-lsp -p kiana-mcp
             -p kiana-protocol -p kiana-sdk -p kiana-env
@@ -166,8 +172,11 @@ jobs:
             -p kiana-evals -p kiana-desktop-core -p kiana-host
             -p kiana-ai -p kiana-codemode -p kiana-ext-api -p kiana-json -p kiana-resources -p kiana-telemetry
             --profile ci --test-threads 4 &&
-            cargo nextest run -p kiana-sandbox --test seatbelt_live --no-tests=pass &&
-            cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2
+            if [ -d target/debug/deps ]; then find target/debug/deps -maxdepth 1 -type f -executable
+            ! -name '*.so' ! -name '*.rlib' ! -name '*.rmeta' -delete; fi &&
+            df -h . &&
+            cargo nextest run --locked -p kiana-sandbox --test seatbelt_live --no-tests=pass &&
+            cargo test --locked -p kiana-coding-agent --test product_e2e -- --test-threads=2
         run: |
           python3 scripts/write_gate_record.py \
             --gate G0 --status PASS \
@@ -214,7 +223,7 @@ jobs:
           $daemon = Join-Path $env:GITHUB_WORKSPACE "target/debug/kiana-env.exe"
           "KIANA_ENV_DAEMON=$daemon" >> $env:GITHUB_ENV
       - name: Run tools, memory, and sandbox tests
-        run: cargo nextest run -p kiana-tools -p kiana-memory -p kiana-sandbox --profile ci
+        run: cargo nextest run --locked -p kiana-tools -p kiana-memory -p kiana-sandbox --profile ci
 
   verify-seatbelt-macos:
     runs-on: macos-15
@@ -222,10 +231,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
+      - name: Check the Unix installer syntax
+        run: bash -n scripts/install.sh
       - name: Run live Seatbelt tests
-        run: cargo nextest run -p kiana-sandbox --test seatbelt_live
+        run: cargo nextest run --locked -p kiana-sandbox --test seatbelt_live
       - name: Run sandbox and configuration tests
-        run: cargo nextest run -p kiana-sandbox -p kiana-config
+        run: cargo nextest run --locked -p kiana-sandbox -p kiana-config
+      - name: Test the Unix installer with offline fixtures
+        run: cargo nextest run --locked -p kiana-coding-agent --test install_scripts
 
   desktop:
     runs-on: ubuntu-latest
@@ -253,6 +266,16 @@ jobs:
         run: |
           cargo build --locked -p kiana-host --bin kiana-host
           printf 'KIANA_HOST_BIN=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-host" >> "$GITHUB_ENV"
+      - name: Install Tauri Linux development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Check the native Tauri runtime
+        run: |
+          host_target=$(rustc -vV | sed -n 's/^host: //p')
+          test -n "$host_target"
+          install -m 755 "$KIANA_HOST_BIN" "desktop/src-tauri/binaries/kiana-host-$host_target"
+          cargo check --manifest-path desktop/src-tauri/Cargo.toml --locked --features tauri-runtime
       - name: Test the Tauri shell
         run: |
           cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib

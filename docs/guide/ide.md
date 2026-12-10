@@ -14,7 +14,7 @@ Kiana 提供两类 IDE 体验：
 Desktop 桌面应用在启动时拉起本地 `kiana-host` 进程（也可手动运行用于开发或调试）：
 
 ```bash
-kiana-host --protocol http \
+KIANA_HOST_TOKEN='<secret>' kiana-host --protocol http \
   --listen 127.0.0.1:0 \
   --token-env KIANA_HOST_TOKEN \
   --print-ready-json \
@@ -24,7 +24,7 @@ kiana-host --protocol http \
 安全边界：
 
 - **仅回环监听**：`kiana-host --protocol http` 拒绝绑定非回环地址，仅监听本机 `127.0.0.1`。
-- **Origin 与令牌校验**：所有控制与数据端点均校验请求 `Origin` 与会话 Bearer Token（来自 `--token-env` 或自动生成令牌），防止本地网页跨站访问。
+- **Origin 与令牌校验**：HTTP 宿主要求 `KIANA_HOST_TOKEN` 非空，也可用 `--token-env <VAR>` 指定其他非空环境变量。将示例里的 `<secret>` 换成实际令牌。受保护的端点校验 `Origin` 与 Bearer Token。只有 WP21 stdio 在未配置令牌时生成 32 字节随机令牌。
 - **工作区信任（Workspace Trust）**：文件读取、写入、LSP、搜索与终端操作均受限于当前已授权工作区根路径；打开未受信文件夹时，顶部横幅提示 **Trust Folder**，用户确认前自动隔离项目本地配置、Hooks 与 MCP。
 
 ### 核心工作台组件
@@ -34,7 +34,7 @@ kiana-host --protocol http \
 | 代码编辑与语言智能 | **Monaco Editor** + 共享 **`kiana-lsp`** | 多标签页编辑、语法高亮、定义跳转、悬停提示、实时错误诊断、全局 Search Everywhere；检测到磁盘并发修改时弹出冲突提示，保护未保存草稿 |
 | Git 差异与逐块审查 | **`@pierre/diffs`** + 文件树 | 查看工作区暂存/未暂存改动与文件增删统计，支持对单个 hunk 执行 **Accept（保留）**、**Revert（回退）** 以及 **Undo（撤销）** |
 | 嵌入式终端 | **`ghostty-web`** | 内置 GPU/WASM 级终端仿真器，自动落在当前工作区目录，可直接运行构建与测试命令 |
-| 模型与预检 | 统一模型设置页 | 支持三层模型目录、一键探测本机 Ollama（`http://127.0.0.1:11434/v1`）/ LM Studio / vLLM `/v1/models`、Preflight 实时预检与 6 档思考强度（含 True Ultra） |
+| 模型与预检 | 统一模型设置页 | 支持三层模型目录、一键探测本机 Ollama（`http://127.0.0.1:11434/v1`）/ LM Studio / vLLM `/v1/models`、Preflight 实时预检与七档思考强度（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）。Fleet 的 `ultra` 是当前模型可用最高档位的别名。 |
 | 脱敏诊断导出 | Doctor Bundle 导出器 | 导出前预览打包文件与脱敏计数，一键生成与 `kiana doctor --bundle` 等价的脱敏 ZIP |
 
 ### Glass-Box Cockpit 四层透明驾驶舱

@@ -1,5 +1,11 @@
+//! 组装并检查独立发布包，由自更新入口在校验归档签名和摘要后调用。
+//!
+//! # 文件替换与恢复
+//! 旧版单文件替换先把现有程序移到 `.old`，把写入完成的 `.new` 改名到启动路径。
+//! 重进时恢复缺失程序或清理遗留副本。新版三个启动入口的切换由同级 `activation` 模块协调。
+
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -15,6 +21,7 @@ const HOST_BINARY: &str = if cfg!(windows) {
 } else {
     "kiana-host"
 };
+pub(super) const BINARIES: [&str; 3] = [BINARY, RPC_BINARY, HOST_BINARY];
 pub(super) const STAGING_DIR: &str = ".self-update-staging";
 
 pub fn is_stale_exclusive(modified: SystemTime, now: SystemTime, threshold: Duration) -> bool {
@@ -48,17 +55,25 @@ fn with_suffix(binary: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn remove_if_exists(path: &Path) -> io::Result<()> {
+pub(super) fn remove_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
 }
 
+pub(super) fn has_entry(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn recover_binary(binary: &Path) -> io::Result<()> {
     let old = with_suffix(binary, ".old");
-    if old.try_exists()? {
-        if binary.try_exists()? {
+    if has_entry(&old)? {
+        if has_entry(binary)? {
             fs::remove_file(old)?;
         } else {
             fs::rename(old, binary)?;
@@ -82,22 +97,10 @@ pub fn replace_binary_with_hook(
     dst: &Path,
     before_copy: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    replace_binary(src, dst, before_copy, false)
-}
-
-fn replace_binary(
-    src: &Path,
-    dst: &Path,
-    before_copy: impl FnOnce() -> io::Result<()>,
-    keep_backup: bool,
-) -> io::Result<()> {
     recover_binary(dst)?;
     let old = with_suffix(dst, ".old");
     let staged = with_suffix(dst, ".new");
-    let has_old = dst.try_exists()?;
-    if has_old {
-        fs::rename(dst, &old)?;
-    }
+    let has_old = has_entry(dst)?;
     let result = (|| {
         before_copy()?;
         let mut input = fs::File::open(src)?;
@@ -106,11 +109,13 @@ fn replace_binary(
         make_executable(&staged)?;
         output.sync_all()?;
         drop(output);
-        fs::rename(&staged, dst)
+        replace_binary(&staged, dst, has_old.then_some(old.as_path()))
     })();
     if let Err(error) = result {
         let _ = remove_if_exists(&staged);
-        if has_old && let Err(restore) = fs::rename(&old, dst) {
+        if has_entry(&old)?
+            && let Err(restore) = fs::rename(&old, dst)
+        {
             return Err(io::Error::other(format!(
                 "replacement failed ({error}); restoring {} failed ({restore})",
                 old.display()
@@ -118,11 +123,22 @@ fn replace_binary(
         }
         return Err(error);
     }
-    if has_old && !keep_backup {
+    if has_old {
         // A running Windows image can hold the backup open until the next invocation.
         let _ = fs::remove_file(old);
     }
     Ok(())
+}
+
+pub(super) fn replace_binary(
+    staged: &Path,
+    destination: &Path,
+    backup: Option<&Path>,
+) -> io::Result<()> {
+    if let Some(backup) = backup {
+        fs::rename(destination, backup)?;
+    }
+    fs::rename(staged, destination)
 }
 
 pub fn extract_archive(archive: &Path, destination: &Path) -> io::Result<()> {
@@ -188,15 +204,14 @@ pub(super) fn stage_release(
     };
     let bin = staged_release.join("bin");
     fs::create_dir_all(&bin)?;
-    fs::copy(source.join(BINARY), bin.join(BINARY))?;
-    make_executable(&bin.join(BINARY))?;
-    if source.join(RPC_BINARY).is_file() {
-        fs::copy(source.join(RPC_BINARY), bin.join(RPC_BINARY))?;
-        make_executable(&bin.join(RPC_BINARY))?;
-    }
-    if source.join(HOST_BINARY).is_file() {
-        fs::copy(source.join(HOST_BINARY), bin.join(HOST_BINARY))?;
-        make_executable(&bin.join(HOST_BINARY))?;
+    for binary in BINARIES {
+        let source = source.join(binary);
+        if !source.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(io::Error::other(format!("release archive lacks {binary}")));
+        }
+        let destination = bin.join(binary);
+        fs::copy(source, &destination)?;
+        make_executable(&destination)?;
     }
     for metadata in ["CHANGELOG.md", "LICENSE", "NOTICE"] {
         if source.join(metadata).is_file() {
@@ -207,145 +222,60 @@ pub(super) fn stage_release(
     Ok(())
 }
 
-#[cfg(unix)]
-pub(super) fn activate(root: &Path, version: &str, staging: &Path) -> io::Result<()> {
-    use std::os::unix::fs::symlink;
-    let current = root.join("current");
-    if current
-        .symlink_metadata()
-        .is_ok_and(|meta| !meta.file_type().is_symlink())
-    {
-        return Err(io::Error::other("current must be a symlink"));
+/// Verify every executable before reusing a release directory from an earlier attempt.
+pub(super) fn validate_release(
+    release: &Path,
+    staged_release: &Path,
+    digest: &str,
+) -> io::Result<()> {
+    let installed_digest = fs::read_to_string(release.join(".archive-sha256"))?;
+    let bin = release.join("bin");
+    if installed_digest.trim() != digest || !bin.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} contains a different or incomplete build",
+            release.display()
+        )));
     }
-    let next = staging.join("current");
-    symlink(Path::new("releases").join(version), &next)?;
-    let bin = root.join("bin");
-    fs::create_dir_all(&bin)?;
-    let launcher = bin.join(BINARY);
-    let launcher_target = Path::new("../current/bin").join(BINARY);
-    let regular_launcher = match launcher.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => true,
-        Ok(metadata)
-            if metadata.file_type().is_symlink()
-                && fs::read_link(&launcher)? == launcher_target =>
-        {
-            false
+    for binary in BINARIES {
+        let installed = bin.join(binary);
+        let metadata = installed.symlink_metadata();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let is_executable = metadata.is_ok_and(|meta| {
+            #[cfg(unix)]
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+            meta.is_file()
+        });
+        if !is_executable || !same_contents(&installed, &staged_release.join("bin").join(binary))? {
+            return Err(io::Error::other(format!(
+                "{} contains a different or incomplete build",
+                installed.display()
+            )));
         }
-        Ok(_) => return Err(io::Error::other("unexpected bin/kiana launcher")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    let created = launcher.symlink_metadata().is_err() && !regular_launcher;
-    if created {
-        symlink(&launcher_target, &launcher)?;
-    }
-    let previous = staging.join("previous-current");
-    let next_launcher = staging.join("launcher");
-    if regular_launcher {
-        symlink(&launcher_target, &next_launcher)?;
-        if let Ok(target) = fs::read_link(&current) {
-            symlink(target, &previous)?;
-        }
-    }
-    if let Err(error) = fs::rename(next, &current) {
-        if created {
-            let _ = fs::remove_file(launcher);
-        }
-        return Err(error);
-    }
-    if regular_launcher && let Err(error) = fs::rename(next_launcher, launcher) {
-        if previous.symlink_metadata().is_ok() {
-            fs::rename(previous, current)?;
-        } else {
-            fs::remove_file(current)?;
-        }
-        return Err(error);
     }
     Ok(())
 }
 
-#[cfg(windows)]
-pub(super) fn recover_current(root: &Path) -> io::Result<()> {
-    let current = root.join("current");
-    let old = root.join(STAGING_DIR).join("previous-current");
-    if !current.try_exists()? && old.try_exists()? {
-        fs::rename(old, current)?;
+fn same_contents(installed: &Path, staged: &Path) -> io::Result<bool> {
+    let mut installed = fs::File::open(installed)?;
+    let mut staged = fs::File::open(staged)?;
+    if installed.metadata()?.len() != staged.metadata()?.len() {
+        return Ok(false);
     }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(super) fn activate(root: &Path, version: &str, staging: &Path) -> io::Result<()> {
-    let current = root.join("current");
-    let release = root.join("releases").join(version);
-    let next = staging.join("current");
-    let previous = staging.join("previous-current");
-    let source = release.join("bin").join(BINARY);
-    let bin = root.join("bin");
-    fs::create_dir_all(&bin)?;
-
-    let old = current.symlink_metadata();
-    if old.as_ref().is_ok_and(|meta| meta.is_file()) {
-        // The PowerShell installer uses a version file and a stable .cmd launcher.
-        let old_version = fs::read_to_string(&current)?;
-        super::action::normalize_version(&old_version).map_err(io::Error::other)?;
-        return switch_version_file(&next, &current, version);
-    }
-    if old.as_ref().is_ok_and(|meta| {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-    }) {
-        return Err(io::Error::other(
-            "current must be a junction, symlink, or version file",
-        ));
-    }
-
-    let release_path = release.canonicalize()?;
-    let junction = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:UPDATE_LINK -Target $env:UPDATE_TARGET | Out-Null"])
-        .env("UPDATE_LINK", &next)
-        .env("UPDATE_TARGET", release_path)
-        .output();
-    let has_current = old.is_ok();
-    let can_switch = junction.is_ok_and(|out| out.status.success());
-    if has_current {
-        fs::rename(&current, &previous)?;
-    }
-    let switched = if can_switch {
-        fs::rename(&next, &current)
-    } else {
-        switch_version_file(&next, &current, version)
-    };
-    if let Err(error) = switched {
-        if has_current {
-            fs::rename(&previous, &current)?;
+    let mut expected = [0; 8192];
+    let mut actual = [0; 8192];
+    loop {
+        let read = staged.read(&mut expected)?;
+        if read == 0 {
+            return Ok(installed.read(&mut actual)? == 0);
         }
-        return Err(error);
-    }
-
-    if let Err(error) = replace_binary(&source, &bin.join(BINARY), || Ok(()), !can_switch) {
-        if can_switch {
-            fs::remove_dir(&current)?;
-        } else {
-            fs::remove_file(&current)?;
+        installed.read_exact(&mut actual[..read])?;
+        if actual[..read] != expected[..read] {
+            return Ok(false);
         }
-        if has_current {
-            fs::rename(previous, current)?;
-        }
-        return Err(error);
     }
-    if has_current {
-        let _ = fs::remove_dir(previous);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn switch_version_file(staged: &Path, current: &Path, version: &str) -> io::Result<()> {
-    fs::write(staged, format!("{version}\r\n"))?;
-    fs::rename(staged, current)
 }
 
 #[doc(hidden)]
@@ -396,4 +326,46 @@ pub fn prune_releases_with_hook(
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_and_validates_every_binary_in_the_verified_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("extracted");
+        let staged = temp.path().join("staged");
+        let release = temp.path().join("release");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir_all(release.join("bin")).unwrap();
+        fs::write(release.join(".archive-sha256"), "digest").unwrap();
+        for name in BINARIES {
+            fs::write(source.join(name), name).unwrap();
+        }
+        for name in BINARIES {
+            fs::remove_file(source.join(name)).unwrap();
+            assert!(
+                stage_release(&source, "test.zip", &staged).is_err(),
+                "{name}"
+            );
+            fs::write(source.join(name), name).unwrap();
+        }
+        stage_release(&source, "test.zip", &staged).unwrap();
+        for name in BINARIES {
+            let installed = release.join("bin").join(name);
+            fs::copy(staged.join("bin").join(name), &installed).unwrap();
+        }
+        validate_release(&release, &staged, "digest").unwrap();
+        for name in BINARIES {
+            let installed = release.join("bin").join(name);
+            let mut corrupt = name.as_bytes().to_vec();
+            corrupt[0] ^= 1;
+            fs::write(&installed, corrupt).unwrap();
+            let error = validate_release(&release, &staged, "digest").unwrap_err();
+            assert!(error.to_string().contains(name), "{error}");
+            fs::copy(staged.join("bin").join(name), installed).unwrap();
+        }
+    }
 }

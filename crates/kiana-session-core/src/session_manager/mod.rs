@@ -24,6 +24,7 @@
 //!   （迁移、`fork_from`、`create_branched_session`、导出）都优先逐字回放它；没有 `raw`
 //!   的条目（append API 新建、`new_session` 生成的 header）才走 serde，再经
 //!   `kiana_agent_core::wire_keys` 还原 TS 对象字面量的键序。
+//!
 //! 保留 `raw` 让未知字段和原有字段顺序继续出现在重写后的会话文件中。
 //!
 //! # 一次典型的读路径

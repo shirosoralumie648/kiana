@@ -1,4 +1,4 @@
-//! Versioned, incremental session stats cache with non-blocking writes.
+//! WP19-S14 跨会话统计缓存，按版本读取并增量更新，写入使用非阻塞文件锁。
 
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata, OpenOptions};

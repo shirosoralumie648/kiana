@@ -247,7 +247,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 
 | 面板项 | 设置键 | 可选值 |
 | --- | --- | --- |
-| Shell path | `shellPath` | 新会话中 Bash 工具的可执行文件路径，留空恢复默认 |
+| Shell path | `shell.path` | 新会话中 Bash 工具的可执行文件路径，留空恢复默认 |
 | Bash command prefix | `shellCommandPrefix` | 新会话的 Bash 命令前缀，留空清除 |
 | External editor | `externalEditor` | `Ctrl+G` 调用的编辑器命令，留空恢复默认 |
 | Cache miss notices | `showCacheMissNotices` | `true` / `false` |
@@ -296,7 +296,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `retry` | object | 见下表 | 请求重试与 provider 超时 |
 | `sessionDir` | string | — | 会话存储目录；优先级 `--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > `sessionDir` > 默认目录 |
 | `sessionRetention` | object | 见下表 | 会话文件清理策略 |
-| `cacheWarming` | `off` / `streaming` / `idle` | `streaming` | 缓存预热策略 |
+| `cacheWarming` | `off` / `streaming` / `idle` | `off` | 缓存预热策略 |
 | `httpProxy` | string | — | HTTP/HTTPS 代理地址；启动时从全局设置读取 |
 | `httpIdleTimeoutMs` | number 或 `"disabled"` | `300000`（5 分钟） | 等待响应头/响应体的最大空闲间隔；`disabled` 表示不限制 |
 | `websocketConnectTimeoutMs` | number 或 `"disabled"` | — | WebSocket 连接超时；`disabled` 表示不限制 |
@@ -341,8 +341,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `externalEditor` | string | — | `Ctrl+G` 使用的外部编辑器命令；空时依次回退 `VISUAL`、`EDITOR`、`nano`（Windows 为 `notepad`） |
-| `shellPath` | string | — | bash 工具使用的 shell 路径；非空值会展开 `~` |
-| `shellCommandPrefix` | string | — | 每条 shell 命令前追加的字符串 |
+| `shell` | object | 见说明 | Shell 路径、命令前缀、login 模式、跨命令 cwd、超时、输出上限与快照 |
+| `background` | object | `maxConcurrency: 8`，`retentionMs: 604800000` | 后台任务并发上限及终态保留时间（毫秒）。`retentionMs: 0` 表示不保留 |
 | `npmCommand` | string[] | — | 包管理使用的 npm 命令 argv 覆盖 |
 | `defaultProjectTrust` | `ask` / `always` / `never` | `ask` | 没有扩展或已保存决定时的项目信任策略 |
 | `enableInstallTelemetry` | bool | `false` | 安装或更新后的匿名版本上报，可由 `KIANA_TELEMETRY` 覆盖 |
@@ -350,6 +350,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `trackingId` | string | — | 统计 ID |
 | `deviceId` | string | — | 设备 ID；需要时自动生成 |
 | `lastChangelogVersion` | string | — | 上次已读的 changelog 版本，用于判断新条目 |
+
+`shell.path` 非空时展开 `~`。默认启用 `shell.persistCwd` 与 `shell.snapshot.enabled`，`shell.login` 默认关闭。`shell.defaultTimeoutMs` 为 `120000`，`shell.maxTimeoutMs` 为 `600000`，`shell.maxOutputChars` 为 `30000`。快照默认存放在 `<agentDir>/shell-snapshots`，`shell.snapshot.timeoutMs` 为 `10000`。 [Shell 运行时](../shell-runtime.md)
 
 ### 资源、工具与 codemode
 
@@ -479,6 +481,27 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 这些设置通过 `resolve_tls_options` 与 `configure_http_dispatcher_with_tls` 生效。CLI 构建须接入这两个入口。
 [凭据与执行安全](security.md)
 
+### Hooks、IDE、Git 与管理员策略
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `disableAllHooks` | bool | `false` | 暂停普通 hooks，策略层可暂停全部 hooks |
+| `hooksRequireApproval` | bool | `false` | 启用普通 hook 的逐条内容审批 |
+| `hookTrust` | string[] | `[]` | User 层保存的已批准 hook 内容哈希 |
+| `allowedHttpHookUrls` | string[] | 未设置 | HTTP hook 的全局 URL allowlist，空数组拒绝全部请求 |
+| `httpHookAllowedEnvVars` | string[] | 未设置 | HTTP hook 请求头插值的全局环境变量 allowlist |
+| `security` | object | 未设置 | HTTP hook allowlist 的兼容命名空间，支持相同的 `allowedHttpHookUrls` 与 `httpHookAllowedEnvVars` 键，顶层键优先 |
+| `ide` | object | 见集成指南 | 外部 IDE 的发现和运行配置 |
+| `git` | object | 见集成指南 | Git 交互与快照配置 |
+| `review` | object | 见集成指南 | 审查来源及执行配置 |
+| `allowManagedPermissionRulesOnly` / `allow_managed_permission_rules_only` | bool | `false` | Allow 和 Ask 仅采信管理员层，Deny 跨层合并 |
+| `allowManagedHooksOnly` / `allow_managed_hooks_only` | bool | `false` | 只采用管理员 hooks |
+| `disableBypassPermissionsMode` / `disable_bypass_permissions_mode` | bool | `false` | 禁止进入 `bypass` 权限模式 |
+| `allowedMcpServers` / `allowed_mcp_servers` | array | 未设置 | 管理员允许的 MCP 服务器匹配列表，空列表阻止所有服务器 |
+| `deniedMcpServers` / `denied_mcp_servers` | array | 未设置 | MCP 服务器拒绝列表，优先于允许列表 |
+
+[Hooks](hooks.md) · [IDE、Git 与审查集成](integrations.md) · [权限](permissions.md#管理员策略) · [MCP 管理员策略](mcp.md#管理员策略)
+
 ### 其他
 
 | 键 | 类型 | 已知默认 | 说明 |
@@ -508,12 +531,14 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 
 ### 弃用键
 
-严格校验读取迁移前的配置文本，用 `deprecated-key` 警告标出旧键的位置，并建议使用下表中的现行键。策略层中的弃用诊断同样是警告，字段类型仍按原有规则校验。`shellPath` 仍是现行键。
+严格校验读取迁移前的配置文本，用 `deprecated-key` 警告标出旧键的位置，并建议使用下表中的现行键。策略层中的弃用诊断同样是警告，字段类型仍按原有规则校验。
 
 | 弃用键 | 现行键 | 迁移规则 |
 | --- | --- | --- |
 | `queueMode` | `steeringMode` | `steeringMode` 缺失时移动旧值。两键并存时保留 `steeringMode` 和旧键。 |
 | `websockets` | `transport` | `transport` 缺失时将 `true` 转为 `websocket`、`false` 转为 `sse`，并删除旧键。已有 `transport` 时保留两键。 |
+| `shellPath` | `shell.path` | 写入设置时迁入 `shell.path`，已有目标值优先。 |
+| `shellCommandPrefix` | `shell.commandPrefix` | 写入设置时迁入 `shell.commandPrefix`，已有目标值优先。 |
 | `retry.maxDelayMs` | `retry.provider.maxRetryDelayMs` | 目标缺失或为 `null` 时迁移旧键的数值。已有非 `null` 的目标值优先，旧键总会移除。 |
 | `skills`（对象形式） | `skills`（数组形式） | 非空的 `customDirectories` 数组替换 `skills`，否则移除旧对象。`enableSkillCommands`、`activationTtlSeconds` 和 `activationTtl` 分别填入缺失的顶层 `enableSkillCommands`、`skillActivationTtlSeconds` 和 `skillActivationTtl`。 |
 

@@ -192,6 +192,8 @@ jobs:
             --records-dir "$RUNNER_TEMP/release-gate-evidence/gate-records"
       - name: Test the gate scripts
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check source comment governance
+        run: python3 scripts/comment_audit.py --check
       - name: Check architecture, portability, and product contracts
         run: |
           python3 scripts/check_architecture.py

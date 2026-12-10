@@ -21,7 +21,7 @@ kiana sync status --json                # 检查配置与记忆同步边界
 kiana auth check --provider anthropic --no-refresh
 kiana --list-models
 kiana mcp list
-kiana-host --protocol http --listen 127.0.0.1:0 --print-ready-json
+KIANA_HOST_TOKEN='<secret>' kiana-host --protocol http --listen 127.0.0.1:0 --print-ready-json
 ```
 
 主程序用法：
@@ -168,7 +168,7 @@ kiana --list-models sonnet
 | `--exclude-tools`, `-xt <tools>` | 逗号分隔的 denylist / pattern | 禁用匹配的工具；作用于所有工具，包括 MCP |
 | `--no-mcp` | 无 | 关闭内建 MCP 支持：不连接服务器，也不暴露 MCP 工具 |
 
-内建工具名（`kiana --help` 的 Built-in Tool Names）：
+`kiana --help` 的 Built-in Tools 一节列出默认基础工具。新建本地会话也会按会话设置装配规划、委派等工具。 [工具总览](tools.md) · [子代理委派](subagents.md)
 
 | 名称 | 作用 | 默认 |
 | --- | --- | --- |
@@ -177,9 +177,12 @@ kiana --list-models sonnet
 | `powershell` | 执行 PowerShell 命令（Windows） | Windows 工具；默认集合不含，需显式启用 |
 | `edit` | 查找/替换编辑 | 启用 |
 | `write` | 写文件（创建/覆盖） | 启用 |
-| `grep` | 搜索文件内容 | 只读，默认不启用 |
-| `find` | 按 glob 查找文件 | 只读，默认不启用 |
-| `ls` | 列出目录 | 只读，默认不启用 |
+| `grep` | 搜索文件内容 | 启用 |
+| `find` | 按 glob 查找文件 | 启用 |
+| `ls` | 列出目录 | 启用 |
+| `notebook_edit` | 修改 Jupyter Notebook 单元格 | 随默认工具集启用。显式设置 `defaultTools` 时按名单选择 |
+| `apply_patch` | 用补丁修改文件 | 当前模型命中配置时替换 `edit` |
+| `lsp` | 查询语言服务器 | 不启用 |
 
 说明：
 
@@ -453,13 +456,13 @@ kiana-host --print-schema
 | --- | --- |
 | `--protocol http` | 启动本地回环 HTTP / SSE / WebSocket 宿主（IDE Daemon API `v1`），仅允许绑定回环地址 |
 | `--listen <host:port>` | 回环监听地址，默认 `127.0.0.1:0`（仅 `--protocol http`） |
-| `--token-env <VAR>` | 读取会话鉴权 Bearer Token 的环境变量名（默认 `KIANA_HOST_TOKEN`） |
+| `--token-env <VAR>` | 从指定环境变量读取非空 Bearer Token。默认读取 `KIANA_HOST_TOKEN` |
 | `--print-ready-json` | 监听就绪后向 stdout 打印单行 JSON 就绪握手信息（监听端口等，供 Desktop 进程采集） |
 | `--cwd <path>` | 指定工作区根目录，强制限制文件、LSP 与终端边界 |
 | `--protocol acp` | 以 Agent Client Protocol（ACP）stdio 模式运行 |
 | `--print-schema` | 输出宿主控制面 JSON Schema 并退出 `0` |
 
-所有 HTTP 请求均校验 Origin 与会话 Bearer Token，并结合工作区信任（Workspace Trust）隔离未受信仓库。详见 [Desktop IDE 与外部 IDE 集成](ide.md)。
+HTTP 宿主需要在启动前配置令牌。受保护的请求校验 Origin 与 Bearer Token，并由工作区信任（Workspace Trust）隔离未受信仓库。 [Desktop IDE 与外部 IDE 集成](ide.md)
 
 ## 诊断
 

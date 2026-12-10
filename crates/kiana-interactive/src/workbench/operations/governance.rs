@@ -1,3 +1,10 @@
+//! Workbench 治理入口表，把治理对象、开放操作和展示位置对应到前台界面。
+//!
+//! 调用方从 `GOVERNANCE_REGISTRY` 读取入口，按能力生成审计详情、撤销授权或组合视图请求。
+//! `Unconnected` 提供计划阶段与文档位置，无协议方法。入口矩阵和阶段对照表记录终端与桌面的对应关系。
+//! 审计只展示选定的元数据。撤销要求调用方已确认，且传入授权标识与幂等键。请求构造阶段
+//! 通过 `ErrorCode` 报告参数或能力错误，实际执行和权限判定仍由控制面完成。
+
 use kiana_session_core::work_protocol::{
     commands::ApprovalRevokeGrant,
     envelope::Request,

@@ -5,11 +5,12 @@ export LC_ALL=C
 usage() {
     cat <<'HELP'
 Usage: install.sh [--version TAG] [--dry-run] [--help]
+       install.sh --uninstall [--dry-run]
 Installs kiana, kiana-rpc and kiana-host from a release archive.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
-hex Ed25519 public key (requires OpenSSL with Ed25519 support and Python 3).
+hex Ed25519 public key (requires Python 3 and OpenSSL 3, cryptography or PyNaCl).
 HELP
 }
 
@@ -21,6 +22,7 @@ die() {
 version_pattern='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 tag=''
 dry_run=false
+uninstall=false
 while (( $# )); do
     case "$1" in
         --version)
@@ -30,10 +32,103 @@ while (( $# )); do
             shift 2
             ;;
         --dry-run) dry_run=true; shift ;;
+        --uninstall) uninstall=true; shift ;;
         --help|-h) usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
+
+root=${KIANA_INSTALL_ROOT:-"${HOME:?set HOME or KIANA_INSTALL_ROOT}/.kiana"}
+case "$root" in
+    /*) ;;
+    *) root=$PWD/$root ;;
+esac
+managed_binaries=(kiana kiana-rpc kiana-host)
+scratch=''
+stage=''
+switch_dir=''
+new_release=''
+new_bins=()
+activated=false
+lock_dir=''
+target=''
+cleanup() {
+    local status=$? binary
+    trap - EXIT
+    set +e
+    # If interrupted just after the rename, the published link owns the release.
+    if ! $activated && [[ -n $target && $(readlink "$root/current" 2>/dev/null) != "$target" ]]; then
+        for binary in ${new_bins[@]+"${new_bins[@]}"}; do
+            rm -f -- "$root/bin/$binary"
+        done
+        if [[ -n $new_release ]]; then rm -rf -- "$new_release"; fi
+    fi
+    if [[ -n $switch_dir ]]; then rm -rf -- "$switch_dir"; fi
+    if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+    if [[ -n $lock_dir ]]; then rmdir -- "$lock_dir"; fi
+    if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+lock_installation() {
+    mkdir -p -- "$root"
+    [[ ! -d $root/install.lock.d ]] || die "another installation is in progress at $root"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$root/install.lock"
+        flock -n 9 || die "could not acquire installation lock at $root"
+    elif command -v python3 >/dev/null 2>&1; then
+        exec 9>>"$root/install.lock"
+        # The parent shell keeps the same open file description after Python exits.
+        python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' ||
+            die "could not acquire installation lock at $root"
+    else
+        mkdir -- "$root/install.lock.d" || die "could not acquire installation lock at $root"
+        lock_dir=$root/install.lock.d
+    fi
+}
+
+if $uninstall; then
+    [[ -z $tag ]] || die '--uninstall cannot be combined with --version'
+    if $dry_run; then
+        printf 'Would uninstall Kiana from %s\n' "$root"
+        exit 0
+    fi
+    if [[ -e $root ]]; then
+        lock_installation
+        [[ ! -L $root/bin ]] || die "expected a directory: $root/bin"
+        [[ ! -e $root/current || -L $root/current ]] || die "expected a symlink: $root/current"
+        if [[ -L $root/current ]]; then
+            active=$(readlink "$root/current")
+            [[ $active == releases/* && ${active#releases/} =~ $version_pattern ]] ||
+                die "unexpected release pointer: $root/current"
+        fi
+        remove_bins=()
+        for binary in "${managed_binaries[@]}"; do
+            launcher=$root/bin/$binary
+            if [[ -L $launcher ]]; then
+                [[ $(readlink "$launcher") == "../current/bin/$binary" ]] ||
+                    die "unexpected launcher: $launcher"
+            elif [[ -e $launcher ]]; then
+                [[ -f $launcher && -f $root/current/bin/$binary ]] &&
+                    cmp -s "$launcher" "$root/current/bin/$binary" ||
+                    die "unexpected launcher: $launcher"
+            else
+                continue
+            fi
+            remove_bins+=("$launcher")
+        done
+        for launcher in ${remove_bins[@]+"${remove_bins[@]}"}; do
+            rm -f -- "$launcher" "$launcher.old" "$launcher.new"
+        done
+        rm -f -- "$root/current"
+        rm -rf -- "$root/releases" "$root/.self-update-staging"
+    fi
+    printf 'Uninstalled Kiana from %s\n' "$root"
+    exit 0
+fi
 
 os=$(uname -s)
 arch=$(uname -m)
@@ -45,11 +140,6 @@ case "$os:$arch" in
     *) die "unsupported platform: $os $arch" ;;
 esac
 
-root=${KIANA_INSTALL_ROOT:-"${HOME:?set HOME or KIANA_INSTALL_ROOT}/.kiana"}
-case "$root" in
-    /*) ;;
-    *) root=$PWD/$root ;;
-esac
 base=${KIANA_INSTALL_BASE_URL:-}
 if [[ -z $base ]]; then
     base=https://github.com/shirosoralumie648/kiana/releases
@@ -84,12 +174,40 @@ download() {
     fi
 }
 
+openssl_with_rawin() {
+    local brew_prefix='' candidate
+    if [[ $(openssl pkeyutl -help 2>&1 || :) == *-rawin* ]]; then
+        printf '%s\n' openssl
+        return
+    fi
+    if [[ $os == Darwin ]]; then
+        if command -v brew >/dev/null 2>&1; then
+            brew_prefix=$(brew --prefix openssl@3 2>/dev/null || :)
+        fi
+        for candidate in "${brew_prefix:+$brew_prefix/bin/openssl}" \
+            /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+            if [[ -x $candidate && $("$candidate" pkeyutl -help 2>&1 || :) == *-rawin* ]]; then
+                printf '%s\n' "$candidate"
+                return
+            fi
+        done
+    fi
+    return 1
+}
+
+hex_to_der() {
+    local hex=$1 offset byte
+    for ((offset = 0; offset < ${#hex}; offset += 2)); do
+        printf -v byte '\\0%03o' "$((16#${hex:offset:2}))"
+        printf '%b' "$byte"
+    done
+}
+
 verify_release_manifest() {
     local public_key=$1 archive_name=$2 checksum=$3 version=$4
     local manifest=$scratch/manifest.json signature=$scratch/manifest.json.sig
-    local der=$scratch/release-public-key.der
+    local der=$scratch/release-public-key.der openssl_bin=''
     [[ $public_key =~ ^[[:xdigit:]]{64}$ ]] || die 'KIANA_RELEASE_PUBLIC_KEY must be a 64-character hex Ed25519 public key'
-    command -v openssl >/dev/null 2>&1 || die 'OpenSSL is required to verify the release manifest'
     command -v python3 >/dev/null 2>&1 || die 'Python 3 is required to read the signed release manifest'
 
     download manifest.json "$manifest" || die 'could not download manifest.json'
@@ -97,18 +215,50 @@ verify_release_manifest() {
     [[ $(wc -c < "$signature") -eq 64 ]] || die 'manifest.json.sig must be a raw 64-byte Ed25519 signature'
 
     # RFC 8410 SubjectPublicKeyInfo header followed by the 32-byte public key.
-    local key_hex=302a300506032b6570032100$public_key offset
-    for ((offset = 0; offset < ${#key_hex}; offset += 2)); do
-        printf '%b' "\\x${key_hex:offset:2}"
-    done > "$der"
-    openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$der" \
-        -in "$manifest" -sigfile "$signature" >/dev/null || die 'release manifest signature verification failed'
+    if openssl_bin=$(openssl_with_rawin); then
+        hex_to_der "302a300506032b6570032100$public_key" > "$der"
+        "$openssl_bin" pkeyutl -verify -rawin -pubin -keyform DER -inkey "$der" \
+            -in "$manifest" -sigfile "$signature" >/dev/null || die 'release manifest signature verification failed'
+        public_key=''
+    fi
 
-    python3 - "$manifest" "$archive_name" "$checksum" "$version" <<'PY'
+    python3 - "$manifest" "$signature" "$public_key" "$archive_name" "$checksum" "$version" <<'PY'
 import json
+from pathlib import Path
 import sys
 
-path, archive, checksum, version = sys.argv[1:]
+path, signature_path, public_key, archive, checksum, version = sys.argv[1:]
+if public_key:
+    key = bytes.fromhex(public_key)
+    signature = Path(signature_path).read_bytes()
+    message = Path(path).read_bytes()
+    try:
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        pass
+    else:
+        try:
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            public_key = ""
+        except (InvalidSignature, ValueError):
+            sys.exit("install.sh: release manifest signature verification failed")
+        except UnsupportedAlgorithm:
+            pass
+    if public_key:
+        try:
+            from nacl.exceptions import BadSignatureError
+            from nacl.signing import VerifyKey
+        except ImportError:
+            sys.exit(
+                "install.sh: Ed25519 verification requires OpenSSL pkeyutl -rawin "
+                "(on macOS: brew install openssl@3) or Python cryptography/PyNaCl"
+            )
+        try:
+            VerifyKey(key).verify(message, signature)
+        except BadSignatureError:
+            sys.exit("install.sh: release manifest signature verification failed")
+
 try:
     with open(path, encoding="utf-8") as source:
         manifest = json.load(source)
@@ -131,33 +281,6 @@ PY
 }
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/kiana-install.XXXXXXXX")
-stage=''
-switch_dir=''
-new_release=''
-new_bins=()
-activated=false
-lock_dir=''
-target=''
-cleanup() {
-    local status=$? binary
-    trap - EXIT
-    set +e
-    # If interrupted just after the rename, the published link owns the release.
-    if ! $activated && [[ -n $target && $(readlink "$root/current" 2>/dev/null) != "$target" ]]; then
-        for binary in ${new_bins[@]+"${new_bins[@]}"}; do
-            rm -f -- "$root/bin/$binary"
-        done
-        if [[ -n $new_release ]]; then rm -rf -- "$new_release"; fi
-    fi
-    if [[ -n $switch_dir ]]; then rm -rf -- "$switch_dir"; fi
-    if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
-    if [[ -n $lock_dir ]]; then rmdir -- "$lock_dir"; fi
-    rm -rf -- "$scratch"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 download SHA256SUMS "$scratch/SHA256SUMS" || die 'could not download SHA256SUMS'
 sum_pattern='^([[:xdigit:]]{64})[[:blank:]]+\*?([A-Za-z0-9._+-]+)$'
@@ -235,14 +358,7 @@ for binary in kiana-rpc kiana-host; do
     fi
 done
 
-mkdir -p -- "$root"
-if command -v flock >/dev/null 2>&1; then
-    exec 9>>"$root/install.lock"
-    flock -n 9 || die "another installation is in progress at $root"
-else
-    mkdir -- "$root/install.lock.d" || die "could not lock installation at $root"
-    lock_dir=$root/install.lock.d
-fi
+lock_installation
 for directory in "$root/releases" "$root/bin"; do
     [[ ! -L $directory ]] || die "expected a directory: $directory"
     mkdir -p -- "$directory"

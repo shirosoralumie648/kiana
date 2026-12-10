@@ -12,7 +12,7 @@
 - [ ] 使用 nextest 验证受影响的 crate。`cargo nextest run -p <crate> --profile ci`
 - [ ] 全工作区库与二进制目标通过 Clippy。`cargo clippy --workspace --lib --bins --no-deps -- -D warnings`
 - [ ] 架构检查 5/5 通过（代码规模、依赖 DAG、JSON 序列化、文档、仓库卫生）。`python3 scripts/check_architecture.py`
-- [ ] CPO 红线检查通过。`python3 scripts/check_cpo_redlines.py --check`
+- [ ] CPO 红线检查通过。`python3 scripts/check_cpo_redlines.py --strict`
 - [ ] Desktop 与根 workspace 的隔离检查通过。`python3 scripts/check_desktop_isolation.py`
 - [ ] 中英文 i18n 目录检查通过。`python3 scripts/check_i18n_catalog.py`
 - [ ] 已在 `CHANGELOG.md` 的 `[Unreleased]` 记录用户可见变更，或在变更说明中注明此次无需更新的原因。

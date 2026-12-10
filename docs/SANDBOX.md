@@ -7,8 +7,8 @@
 
 | 策略 | 读 | 写 | 网络 |
 |---|---|---|---|
-| `SandboxPolicy::read_only()` | 全盘可读 | bubblewrap：私有 `/tmp`，Seatbelt：共享临时目录，Landlock：无 | 禁止 |
-| `SandboxPolicy::workspace_write(root)` | 全盘可读 | 配置的可写根。bubblewrap 与 Seatbelt 强制保护只读子路径 | 禁止 |
+| `SandboxPolicy::read_only()` | 可读取未受保护的宿主路径 | bubblewrap 的私有 `/tmp` 或 Seatbelt、Landlock 的会话临时目录 | 禁止 |
+| `SandboxPolicy::workspace_write(root)` | 可读取未受保护的宿主路径 | 配置的可写根和沙箱临时目录。bubblewrap 与 Seatbelt 强制保护只读子路径 | 禁止 |
 | `SandboxPolicy::danger_full_access()` | 全盘 | 全盘 | 允许 |
 
 `read_only_with_network()` 与 `.with_network_access(true)` 可以打开网络。
@@ -55,6 +55,8 @@ Linux 自动选用 Landlock 时，进程向 stderr 打印一次降级警告。�
 
 ### bubblewrap
 
+bubblewrap 探针最多阻塞 500 毫秒。成功结果在进程内缓存，失败结果 2 秒后可重试。
+
 - `--ro-bind / /` 让整个文件系统只读；
 - `--bind <root> <root>` 逐层打开可写根；
 - `--ro-bind <subpath> <subpath>` 重新保护 `.git` / `.kiana`；
@@ -63,24 +65,24 @@ Linux 自动选用 Landlock 时，进程向 stderr 打印一次降级警告。�
 - `--new-session` 让命令脱离调用方终端（防止终端转义/TIOCSTI 注入）；
 - `--cap-drop ALL`。
 
+挂载命名空间遮蔽 `HOME_CREDENTIALS` 与 `DAEMON_PATHS` 中的默认路径，包括 `~/.kiana/keys`、`~/.cache/kiana/codemode`、Docker、Podman 和 containerd 的套接字，以及从环境变量定位的凭据与套接字。 [默认不可读路径](../crates/kiana-sandbox/src/unreadable.rs)
+
 ### Landlock
 
-- 只处理写类文件系统访问：全盘可读，白名单可写；
+- 按路径白名单限制读取与写入，默认排除凭据与守护进程套接字等受保护路径；
 - ruleset 在**每次 `spawn`** 时按当时的策略重建，构造 manager 之后才创建/替换的
   可写根仍然可写；
 - 写掩码包含 `MAKE_CHAR` / `MAKE_BLOCK`，但可写根的 path rule 不授予它们，
   因此可写根内也不能 `mknod` 设备节点；
 - ABI 5+ 还处理 `IOCTL_DEV`：只有标准设备（`/dev/null` 等）显式放行 ioctl；
-- `read_only` 策略下没有可写根，`/tmp` 也是只读的（Landlock 不能挂 tmpfs）；
+- `TMPDIR`、`TMP`、`TEMP` 指向 `/tmp/.kiana-landlock-<uid>/session-XXXXXX` 下的同一会话临时目录。`read_only` 策略也为这个目录保留写权限，沙箱管理器释放时尝试清理；
 - ABI 4+ 处理 `BIND_TCP` / `CONNECT_TCP`，策略禁止网络时不添加网络规则；
 - ABI < 4 且策略禁止网络时拒绝启用（fail-closed）；
-- 不覆盖 UDP、ICMP、Unix socket；需要完整网络隔离时用 bubblewrap。
+- Landlock 的网络规则处理 TCP bind/connect，禁网策略还使用 seccomp 限制创建 socket。
 
 ### macOS Seatbelt
 
-Seatbelt 强制执行指定的可写根与只读子路径，并使用共享的 `/private/tmp` 和
-`/private/var/tmp` 作为 scratch。其他进程仍能访问这些共享目录，进程退出也不会清理
-其中的内容。bubblewrap 提供独立的 tmpfs。平台取舍见
+Seatbelt 强制执行指定的可写根与只读子路径。沙箱管理器创建 `/private/tmp/.kiana-sandbox-XXXXXX` 下的会话临时目录，设置 `TMPDIR`、`TMP`、`TEMP` 并在释放时尝试清理。平台取舍见
 [ADR-017](implementation/kiana-v1/ADR-017-SANDBOX-PLATFORM.md)。
 
 ## 使用
@@ -112,11 +114,7 @@ let definition = create_bash_tool_definition(
 
 ## 已知边界
 
-- `read_only` / `workspace_write` 仍然是**全盘可读**；bubblewrap 只限制写与网络，
-  不限制读取与执行。
-  如果要把读取也限制在工作区，需要后续扩展挂载策略（`--tmpfs /` + 按需 `--ro-bind`）。
-- bubblewrap 不隐藏宿主 Unix socket（例如 `/var/run/docker.sock`）：文件本身只读，但
-  `connect(2)` 不受文件只读限制。后续可在策略里列出要 mask 的 socket 目录。
+- `read_only` / `workspace_write` 允许读取工作区外未受保护的宿主路径。已知敏感路径由后端按默认遮蔽或不可读规则排除。
 - `.git` / `.kiana` 的保护在 bubblewrap 每次 `spawn` 构造参数时检查存在性；Landlock
   不支持减法规则，不会施加这层保护。
 - **Landlock 不支持减法规则**：它只能「允许写某些根」，不能在允许写整个根之后再把

@@ -1,4 +1,26 @@
-//! Desktop process entry point for native UI startup and shell smoke checks.
+//! 桌面进程入口，启动原生界面或运行配置和主机冒烟检查。
+//!
+//! # 这个 crate 解决什么问题
+//! 客户端启动和无窗口检查共享同一个二进制，打包后可以用相同入口定位和检查主机。
+//!
+//! # 在系统中的位置
+//! 用户从桌面系统或终端启动此进程，界面走 `kiana_desktop_shell` 的 Tauri 运行时。
+//! `--smoke` 交给 `kiana_desktop_shell::smoke` 校验内置配置，并可探测指定主机二进制。
+//!
+//! # 核心概念与类型
+//! `Mode::Desktop` 持有 `HostLaunchOptions`，接受主机路径和工作区覆盖。`Mode::Smoke`
+//! 只接收可选主机路径，结果以 JSON 和 `ExitCode` 交给调用方。
+//!
+//! # 一次典型调用
+//! `main` 初始化 stderr tracing 并解析原生参数。界面模式启动后端子进程并进入 Tauri
+//! 事件循环。冒烟模式运行检查，将结果写入 stdout 后退出。
+//!
+//! # 边界与失败模式
+//! 重复、缺值或不受支持的参数导致退出码 2。界面模式缺少 `tauri-runtime` 特性或
+//! 初始化失败时返回失败。冒烟失败同样返回失败，并输出带错误的 JSON。
+//!
+//! # 阅读顺序
+//! 先读 `parse_args` 和 `main`，再按模式看 `launch_desktop` 或 `kiana_desktop_shell::smoke`。
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 

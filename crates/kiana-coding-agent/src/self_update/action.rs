@@ -1,3 +1,7 @@
+//! 为更新提示和命令入口生成独立版或包管理器操作。
+//! 先按发布版本规则规范化输入，再根据安装方式返回程序和独立参数，
+//! 无法识别时提供发布页。展示给用户的命令字符串由同一组参数生成。
+
 use kiana_core::config::PACKAGE_NAME;
 
 use crate::install_context::InstallMethod;

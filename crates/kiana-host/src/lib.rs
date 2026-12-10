@@ -1,19 +1,29 @@
 #![deny(clippy::print_stdout)]
 
-//! The stdio control-plane and local HTTP host.
+//! 为桌面、IDE 与命令行客户端提供本地会话主机。
 //!
-//! The desktop starts the local HTTP host as a sidecar. IDE and command-line
-//! clients can also use the host's stdio control and ACP modes. The process
-//! selects a transport from its command-line arguments, builds services for the
-//! selected workspace, and supervises the session until shutdown.
+//! # 这个 crate 解决什么问题
+//! 将会话服务接到本地 HTTP 或标准输入输出，并集中处理初始化、信号和关停。桌面可以把
+//! 主机作为随应用启动的子进程使用，IDE 则可通过标准输入输出接入 ACP。
 //!
-//! [`run`] dispatches commands parsed by `cli`. The `lifecycle` and `runtime`
-//! modules own transport startup and shutdown. `http` serves desktop clients,
-//! `ide` handles IDE integration, and `wp21` serves the control-plane protocol.
-//! The `sessions` module supplies session construction and attachment.
+//! # 在系统中的位置
+//! 二进制入口初始化 stderr 日志后调用 [`run`]。`kiana-session` 组装和持有会话，
+//! `kiana-server` 提供协议服务。`http`、`ide` 与 `wp21` 对接各客户端。
 //!
-//! Startup failures go to diagnostics on stderr. Each transport owns its
-//! protocol output, and session behavior lives in the session and server crates.
+//! # 核心概念与类型
+//! `cli` 的 `Command` 区分服务、帮助、版本、协议描述和调试 fixture，`Options` 携带
+//! 传输选项、工作区及令牌环境变量名。`sessions` 负责创建或附着会话。
+//!
+//! # 一次典型调用
+//! [`run`] 读取进程参数。服务命令进入 `lifecycle`，建立诊断和进程隔离，在单线程
+//! Tokio 运行时的 `LocalSet` 上启动所选传输，收到退出信号或传输返回后清理子进程。
+//!
+//! # 边界与失败模式
+//! 参数错误返回退出码 2。HTTP 启动需要从指定环境变量取得令牌，启动错误经 stderr
+//! 诊断并返回失败。服务模式下 stdout 留给所选传输写协议输出。
+//!
+//! # 阅读顺序
+//! 从 [`run`] 和 `cli` 看模式选择，沿 `lifecycle`、`sessions`、`runtime` 跟到选定传输。
 
 mod cli;
 #[cfg(unix)]

@@ -76,11 +76,6 @@ pub mod rpc_types;
 pub mod stdio_control;
 pub mod v3_control;
 
-/// 进程信号接缝（`process.on`/`process.off` 的 `sigaction` + self-pipe 实现）。
-///
-/// print 与 RPC 模式共用；非 Unix 平台没有 `sigaction`，两种模式都不注册处理器。
-/// 模块文档解释了为什么不能直接用 `tokio::signal::unix`（tokio 注册的 libc 处理器永不注销，
-/// 复刻不了 `process.off` 的可观察语义）。
 #[cfg(unix)]
 mod signal;
 

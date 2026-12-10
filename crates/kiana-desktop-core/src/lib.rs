@@ -1,13 +1,28 @@
-//! Platform-neutral services for Kiana desktop clients.
+//! 提供桌面客户端共用的主机管理、状态同步和本地配置。
 //!
-//! [`sidecar`] supervises the local HTTP host. [`protocol`] projects host snapshots
-//! and deltas into foreground state, while [`mesh_bridge`] and [`sync_status`]
-//! support desktop synchronization.
+//! # 这个 crate 解决什么问题
+//! 桌面界面需要跟踪本地主机、重放服务端事件及恢复窗口偏好。这里实现可脱离窗口系统
+//! 使用的服务，使进程生命周期和状态投影可独立检查。
 //!
-//! [`desktop_state`] persists window and layout preferences. [`deep_link`] validates
-//! incoming links, [`update_policy`] validates staged updates, and [`mod@redact`] provides
-//! display-safe diagnostic helpers. The shared services are `Send` and have no
-//! Tauri dependency. The desktop shell owns native windows and command registration.
+//! # 在系统中的位置
+//! 桌面外壳负责 Tauri 窗口和命令注册。这里启动 `kiana-host`，并使用 Work 控制面的
+//! 协议类型解释快照和增量。共享服务无需 Tauri 依赖。
+//!
+//! # 核心概念与类型
+//! [`HttpSidecarSupervisor`] 管理本地主机子进程，[`ForegroundStateEngine`] 把主机事件
+//! 投影为界面状态，[`DesktopStateV1`] 保存窗口和布局偏好。
+//!
+//! # 一次典型调用
+//! 桌面用 [`SidecarConfig`] 配置主机，等待可连接的端点，再把读取到的快照与事件交给
+//! [`ForegroundStateEngine`]。保存窗口偏好时，外壳把路径提供给 `DesktopStateV1::save`。
+//!
+//! # 边界与失败模式
+//! 主机启动和就绪失败用 [`SidecarFailure`] 报告。事件序号或投影契约不匹配时，同步层
+//! 可要求重新获取快照或让相关 Work 进入只读状态。窗口偏好的读写错误由 [`DesktopStateError`] 表示。
+//!
+//! # 阅读顺序
+//! 先看 [`sidecar`]、[`protocol`] 与 [`sync_status`]，再按需查看 [`mesh_bridge`]、
+//! [`desktop_state`]、[`deep_link`]、[`update_policy`] 和 [`mod@redact`]。
 
 pub mod deep_link;
 pub mod desktop_state;

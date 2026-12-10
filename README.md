@@ -60,8 +60,8 @@ cargo build --release -p kiana-coding-agent -p kiana-host
 ./target/release/kiana doctor
 ./target/release/kiana doctor --bundle /tmp/kiana-diag.zip
 
-# 启动本地 Desktop IDE 宿主（仅回环监听）
-./target/release/kiana-host --protocol http --listen 127.0.0.1:0 --print-ready-json
+# 启动本地 Desktop IDE 宿主（仅回环监听，将 <secret> 换成实际令牌）
+KIANA_HOST_TOKEN='<secret>' ./target/release/kiana-host --protocol http --listen 127.0.0.1:0 --print-ready-json
 ```
 
 配置文件默认位于 `~/.kiana/agent`，会话位于 `~/.kiana/agent/sessions`。可以用环境变量覆盖：

@@ -1,15 +1,31 @@
-//! Wire types and framing shared by the Kiana headless CLI and SDK.
+//! 定义无界面 CLI 与 SDK 共用的线协议数据和编解码。
 //!
-//! [`jsonl`] frames stdin and stdout records. [`stream_input`] and [`control`]
-//! define input messages and control exchanges. [`event`] and [`result`] define
-//! streamed events and terminal outcomes. [`permission`] and [`mesh_sync`]
-//! provide payload types shared with permission and synchronization clients.
+//! # 这个 crate 解决什么问题
+//! JSON Lines（JSONL）让客户端按行收发请求和事件。共享消息类型与协议描述可使程序两端
+//! 对事件标签、字段形状和终局结果使用同一套约定。
 //!
-//! [`schema`] exports versioned JSON Schema and TypeScript declarations.
-//! [`ProtocolError`] reports invalid protocol fields after JSON decoding.
+//! # 在系统中的位置
+//! headless CLI 和 SDK 使用这里的类型接入 stdin/stdout。传输生命周期、会话执行及
+//! 权限决策由调用方负责。[`schema`] 可导出带版本的 JSON Schema 与 TypeScript 类型。
 //!
-//! This crate defines data and encoding only. The CLI and SDK own transport
-//! lifecycles, session execution, and permission decisions.
+//! # 核心概念与类型
+//! [`jsonl`] 切分字节流。[`stream_input`] 与 [`control`] 定义用户输入和控制交互。
+//! [`event`] 与 [`result`] 定义流事件和终局。[`permission`] 与 [`mesh_sync`] 提供
+//! 权限交互及同步客户端所需的载荷。
+//!
+//! # 一次典型调用
+//! 使用 `jsonl::JsonlLineReader` 将 stdin 字节切成行，交给
+//! `stream_input::parse_stream_input_line` 得到用户输入或控制消息。会话事件经调用方
+//! 投影成 [`StreamEvent`]，再编码为 stdout 上的独立 JSON 记录。
+//!
+//! # 边界与失败模式
+//! 行超出字节上限时，读取器会丢弃该行并可返回行错误。JSON 语法和协议字段分别校验，
+//! [`ProtocolError`] 表示解析后的协议对象或字段不符合约定。改动形状需同时考虑现有
+//! 客户端与 [`SCHEMA_VERSION`] 对应的导出描述。
+//!
+//! # 阅读顺序
+//! 从 [`jsonl`] 看行边界，沿 [`stream_input`] 和 [`control`] 看输入，再读 [`event`]、
+//! [`result`] 和 [`schema`]。
 
 pub mod control;
 mod control_schema;

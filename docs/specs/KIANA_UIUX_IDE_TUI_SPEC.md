@@ -547,9 +547,9 @@
 }
 ```
 
-### 10.2 Rust 侧 `kiana-theme` 零破坏兼容扩展约束
+### 10.2 Rust 侧主题 token 的兼容扩展约束
 
-核查 [crates/kiana-theme/src/theme_tokens.rs](../../crates/kiana-theme/src/theme_tokens.rs) 确认：现有 56 个 `ThemeToken::ALL` 声明顺序已冻结为 Schema 下标基准。U3 落地透明驾驶舱与 Islands 主题时必须遵守：
+核查 [crates/kiana-tui/src/theme/theme_tokens.rs](../../crates/kiana-tui/src/theme/theme_tokens.rs) 确认：原有 56 个 `ThemeToken::ALL` 声明顺序已冻结为 Schema 下标基准。U3 落地透明驾驶舱与 Islands 主题时必须遵守：
 
 1. **严禁重排或删除既有 56 个 token**；
 2. 仅在数组末尾追加**可选增量 token**（全部自带同 Slot 的必填 `fallback`，保证 100% 既有用户主题 JSON 零报错加载）：

@@ -287,7 +287,7 @@ kiana --thinking xhigh
 kiana --models claude-sonnet,claude-haiku,gpt-4o
 ```
 
-思考档位共 7 级：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`（True Ultra）。超出所选模型支持上限时会自动保守收窄，并在界面如实标出请求档位与生效档位。
+思考档位共 7 级：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。超出所选模型支持上限时会自动保守收窄，并在界面如实标出请求档位与生效档位。
 
 ## 5. 环境诊断与脱敏诊断包（`kiana doctor`）
 
@@ -358,7 +358,7 @@ kiana doctor --bundle /tmp/kiana-diagnostics.zip
 
 - [交互模式（TUI）](interactive-mode.md)：Glass-Box Cockpit 快捷键、抽屉与斜杠命令
 - [Desktop IDE 与外部 IDE 集成](ide.md)：本地 Agent-native IDE、Monaco + `kiana-lsp`、`@pierre/diffs` 与 `ghostty-web`
-- [模型与 provider](models-and-providers.md)：M0 三层模型配置、`/v1/models` 发现与 True Ultra 思考档位
+- [模型与 provider](models-and-providers.md)：M0 三层模型配置、`/v1/models` 发现与思考档位
 - [CLI 参考](cli.md)：完整 flag、子命令、`kiana-host --protocol http` 与退出码
 - [权限与审批](permissions.md)：审批作用域、规则语法与持久化
 - [故障排查](troubleshooting.md)：按现象排查启动、权限、沙箱与宿主问题

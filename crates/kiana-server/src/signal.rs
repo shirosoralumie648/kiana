@@ -1,10 +1,10 @@
-//! Restorable Unix shutdown signal handlers backed by a nonblocking self-pipe.
+//! 为 print 与 RPC 模式处理 Unix 关停信号，使用 `sigaction` 和进程内非阻塞管道唤醒异步任务。
 //!
-//! Each signal has one active registration. Registration publishes a process-lifetime pipe
-//! descriptor before installing the handler. Restoration clears that slot before restoring
-//! the previous disposition, so subsequent signals reach the original handler or default action.
-//! The signal handler preserves `errno` and attempts a single async-signal-safe write. A pending
-//! byte is sufficient to wake the async task, so a full pipe can coalesce repeated notifications.
+//! 每个信号只允许一次活动注册。安装处理器前先发布写端文件描述符，该描述符保持到进程结束。
+//! 注销时先清空槽位，再恢复原处理器或默认动作。这一恢复行为对应 `process.off` 的兼容要求。
+//! `tokio::signal::unix` 注册的底层处理器会在订阅结束后保留，因此这里需要自己恢复 `sigaction`。
+//! 处理器保存 `errno`，只尝试一次可在信号处理器内调用的单字节写入。管道满时已有字节足以唤醒
+//! 异步任务，重复信号可合并。非 Unix 平台的两种模式均略过这类信号处理器的注册。
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 

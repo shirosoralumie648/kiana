@@ -1,9 +1,26 @@
-//! Process entry point for `kiana-rpc`, which selects stdio RPC by default.
+//! `kiana-rpc` 进程入口，默认选择标准输入输出上的 RPC 模式。
 //!
-//! Handles standalone help and version flags, configures the process, and calls
-//! `kiana_coding_agent::main` on a current-thread runtime. The library supplies
-//! the RPC dispatcher and session services. This wrapper flushes process output
-//! before returning, and tracing writes to stderr to preserve stdout framing.
+//! # 这个 crate 解决什么问题
+//! 客户端可直接启动此二进制获得 RPC 会话。入口复用 CLI 的应用初始化和会话组装。
+//!
+//! # 在系统中的位置
+//! RPC 客户端启动此进程。入口为 `kiana_coding_agent::main` 准备参数，应用层把会话
+//! 交给 `kiana-server` 的 RPC 分发器。日志经 stderr 输出，保留 stdout 的协议行边界。
+//!
+//! # 核心概念与类型
+//! 入口在参数前放入 `--mode rpc`。Tokio 单线程运行时与 `LocalSet` 驱动会话，
+//! [`Output`] 冲刷进程输出，`ExitCode` 报告终局。
+//!
+//! # 一次典型调用
+//! 先处理单独的帮助或版本参数。完整运行时设置进程标题和启动策略，再调用应用分派，
+//! 等待输出冲刷后关闭运行时并返回退出码。
+//!
+//! # 边界与失败模式
+//! Linux 写入 `/proc/self/comm` 失败时会继续启动，其他平台略过该步骤。运行时构建失败
+//! 会 panic，应用返回的退出值会转换成 `u8`。后台关闭允许在客户端仍打开 stdin 时退出。
+//!
+//! # 阅读顺序
+//! 从 `main` 跟到 `kiana_coding_agent::main`，再看应用模式分派和 `kiana-server` 的 `rpc_mode`。
 
 use std::process::ExitCode;
 

@@ -105,6 +105,8 @@ fn powershell_tokens() {
         "0|[1-9][0-9]*",
         PUBLIC_KEY_ENV,
         "pkeyutl -verify -rawin",
+        "-Uninstall",
+        "Get-LauncherText",
     ] {
         assert!(POWERSHELL.contains(token), "missing {token}");
     }
@@ -157,26 +159,108 @@ fn powershell_verifies_signed_manifest() {
     });
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires PowerShell"]
+fn powershell_uninstalls_managed_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dist");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1");
+    let mut install = Command::new("pwsh");
+    install
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(&script);
+    assert_success(run_installer(install, &assets, root, None));
+    fs::write(root.join("settings.json"), "{}").unwrap();
+    for binary in ["kiana", "kiana-rpc", "kiana-host"] {
+        fs::copy(
+            root.join(format!("releases/1.0.1/bin/{binary}.exe")),
+            root.join(format!("bin/{binary}.exe")),
+        )
+        .unwrap();
+    }
+    assert_success(
+        Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(script)
+            .arg("-Uninstall")
+            .env("KIANA_INSTALL_ROOT", root)
+            .output()
+            .unwrap(),
+    );
+    assert!(fs::read_dir(root.join("bin")).unwrap().next().is_none());
+    assert!(!root.join("releases").exists());
+    assert!(!root.join("current").exists());
+    assert!(root.join("settings.json").is_file());
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod bash {
     use super::*;
+    use kiana_core::file_lock::FileLock;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
-    fn local_assets() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/install")
+    fn archive_name() -> String {
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("macos", "x86_64") => "darwin-x64",
+            ("macos", "aarch64") => "darwin-arm64",
+            _ => unreachable!(),
+        };
+        format!("kiana-0.0.1-{platform}.tar.gz")
+    }
+
+    fn local_assets() -> tempfile::TempDir {
+        make_assets(&archive_name())
+    }
+
+    fn make_assets(name: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("payload");
+        fs::create_dir(&payload).unwrap();
+        for binary in ["kiana", "kiana-rpc", "kiana-host"] {
+            let path = payload.join(binary);
+            fs::write(&path, "#!/bin/sh\nprintf '0.0.1\\n'\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(payload.join("CHANGELOG.md"), "# Kiana 0.0.1\n").unwrap();
+        let archive = dir.path().join(name);
+        assert_success(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(payload)
+                .args(["kiana", "kiana-rpc", "kiana-host", "CHANGELOG.md"])
+                .env("COPYFILE_DISABLE", "1")
+                .output()
+                .unwrap(),
+        );
+        let digest = hex::encode(Sha256::digest(fs::read(archive).unwrap()));
+        fs::write(dir.path().join("SHA256SUMS"), format!("{digest}  {name}\n")).unwrap();
+        dir
+    }
+
+    fn installer() -> Command {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut command = Command::new("/bin/bash");
+        command.arg(repo.join("scripts/install.sh"));
+        command
     }
 
     fn install_from(assets: &Path, root: &Path, version: &str, key: Option<&str>) -> Output {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut command = Command::new("bash");
-        command
-            .arg(repo.join("scripts/install.sh"))
-            .args(["--version", version]);
+        let mut command = installer();
+        command.args(["--version", version]);
         run_installer(command, assets, root, key)
     }
 
     fn install(root: &Path, version: &str) -> Output {
-        install_from(&local_assets(), root, version, None)
+        install_from(local_assets().path(), root, version, None)
     }
 
     fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -236,13 +320,165 @@ mod bash {
 
     #[test]
     fn install_sh_verifies_signed_manifest() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_assets();
         let assets = dir.path();
-        let archive = "kiana-0.0.1-linux-x64.tar.gz";
-        fs::copy(local_assets().join(archive), assets.join(archive)).unwrap();
-        install_with_signature_checks(assets, archive, |root, key| {
+        install_with_signature_checks(assets, &archive_name(), |root, key| {
             install_from(assets, root, "0.0.1", Some(key))
         });
+    }
+
+    #[test]
+    fn install_sh_uninstalls_only_managed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        check_install(root);
+        fs::write(root.join("bin/other"), b"other").unwrap();
+        fs::write(root.join("settings.json"), b"{}").unwrap();
+        let uninstall = || {
+            let mut script = installer();
+            script
+                .arg("--uninstall")
+                .env("KIANA_INSTALL_ROOT", root)
+                .env("KIANA_INSTALL_BASE_URL", "invalid")
+                .env(PUBLIC_KEY_ENV, "invalid");
+            script
+        };
+        let original = tree(root);
+        assert_success(uninstall().arg("--dry-run").output().unwrap());
+        assert_eq!(tree(root), original);
+        assert_success(uninstall().output().unwrap());
+        assert_success(uninstall().output().unwrap());
+        assert_eq!(fs::read(root.join("bin/other")).unwrap(), b"other");
+        assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"{}");
+        assert!(!root.join("releases").exists());
+        assert!(root.join("current").symlink_metadata().is_err());
+        for name in ["kiana", "kiana-rpc", "kiana-host"] {
+            assert!(root.join("bin").join(name).symlink_metadata().is_err());
+        }
+    }
+
+    #[test]
+    fn install_sh_uninstall_preserves_conflicting_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        check_install(root);
+        let conflicting = root.join("bin/kiana-host");
+        fs::remove_file(&conflicting).unwrap();
+        fs::write(&conflicting, "unmanaged").unwrap();
+        let before = tree(root);
+        let output = installer()
+            .arg("--uninstall")
+            .env("KIANA_INSTALL_ROOT", root)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected launcher"));
+        assert_eq!(tree(root), before);
+    }
+
+    fn command_path(name: &str) -> PathBuf {
+        let output = Command::new("/bin/bash")
+            .args(["-c", "command -v \"$1\"", "test", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "missing {name}");
+        PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    }
+
+    #[test]
+    fn install_sh_libressl_fallback_writes_octal_der_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("commands");
+        let brew = dir.path().join("brew keg");
+        fs::create_dir(&commands).unwrap();
+        fs::create_dir_all(brew.join("bin")).unwrap();
+        for (path, lines) in [
+            (
+                commands.join("uname"),
+                "if [ \"$1\" = -s ]; then echo Darwin; else echo x86_64; fi",
+            ),
+            (
+                commands.join("openssl"),
+                "echo 'LibreSSL pkeyutl options: -verify -pubin' >&2",
+            ),
+            (
+                commands.join("brew"),
+                "printf '%s\\n' \"$TEST_BREW_PREFIX\"",
+            ),
+            (
+                brew.join("bin/openssl"),
+                "if [ \"$2\" = -help ]; then echo -rawin; else cp \"$8\" \"$TEST_DER\"; fi",
+            ),
+        ] {
+            fs::write(&path, format!("#!/bin/sh\n{lines}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let archive = "kiana-0.0.1-darwin-x64.tar.gz";
+        let assets = make_assets(archive);
+        let digest = hex::encode(Sha256::digest(
+            fs::read(assets.path().join(archive)).unwrap(),
+        ));
+        let manifest = kiana_json::stringify_native(&serde_json::json!({
+            "schemaVersion": 1, "version": "0.0.1", "artifacts": { (archive): digest },
+        }));
+        fs::write(assets.path().join("manifest.json"), manifest).unwrap();
+        fs::write(assets.path().join("manifest.json.sig"), [0; 64]).unwrap();
+        fs::write(assets.path().join(archive), "checksum mismatch fixture").unwrap();
+        let der = dir.path().join("public.der");
+        let public_key = hex::encode((0..32).map(|byte| byte * 8).collect::<Vec<u8>>());
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths([commands].into_iter().chain(std::env::split_paths(&path)))
+            .unwrap();
+        let mut command = installer();
+        command
+            .env("PATH", path)
+            .env("TEST_BREW_PREFIX", brew)
+            .env("TEST_DER", &der);
+        let output = run_installer(
+            command,
+            assets.path(),
+            &dir.path().join("root"),
+            Some(&public_key),
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("SHA256 mismatch"));
+        assert_eq!(
+            fs::read(der).unwrap(),
+            hex::decode(format!("302a300506032b6570032100{public_key}")).unwrap()
+        );
+    }
+
+    #[test]
+    fn install_sh_python_lock_contends_with_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("installation");
+        check_install(&root);
+        let path = dir.path().join("path-without-flock");
+        fs::create_dir(&path).unwrap();
+        for name in ["mkdir", "rm", "readlink", "python3"] {
+            symlink(command_path(name), path.join(name)).unwrap();
+        }
+        let uninstall = || {
+            installer()
+                .arg("--uninstall")
+                .env("KIANA_INSTALL_ROOT", &root)
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        let lock = FileLock::try_acquire_exclusive(root.join("install.lock"))
+            .unwrap()
+            .unwrap();
+        let blocked = uninstall();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("installation lock"));
+        assert!(root.join("releases").is_dir());
+        assert!(!root.join("install.lock.d").exists());
+        drop(lock);
+        assert_success(uninstall());
+        assert!(!root.join("releases").exists());
+        assert!(root.join("install.lock").exists());
     }
 
     #[test]

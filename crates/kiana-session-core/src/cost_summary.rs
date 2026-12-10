@@ -1,4 +1,4 @@
-//! Session costs, elapsed time and line counts backed by persisted tool evidence.
+//! WP19-S6 会话统计契约，根据持久化会话条目计算成本、耗时和工具改动的增删行数。
 
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::model_catalog::js_date_parse;
