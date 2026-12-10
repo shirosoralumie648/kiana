@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::subagent::work_store::WorkHeader;
 use crate::work_d0::canonical_json_digest;
 use crate::work_d0::ledger::{RunTerminalOutcome, WorkLedgerV3};
+use crate::work_d0::migration::terminal_outcome;
 
 /// Projects receipts from a Work record in completion order, including adopted evidence.
 pub fn project_record_receipts(
@@ -13,8 +14,11 @@ pub fn project_record_receipts(
     legacy: Option<&WorkHeader>,
     objective: &str,
 ) -> Vec<Receipt> {
-    let mut receipts = legacy.map_or_else(Vec::new, |work| project_work_receipts(work, objective));
-    if let Some(receipt) = current.and_then(|work| project_terminal_receipt(work, objective))
+    let terminal = current.and_then(|work| project_terminal_receipt(work, objective));
+    let mut receipts = legacy.map_or_else(Vec::new, |work| {
+        project_work_receipts(work, objective, terminal.as_ref())
+    });
+    if let Some(receipt) = terminal
         && !receipts.iter().any(|item| item.run_id == receipt.run_id)
     {
         receipts.push(receipt);
@@ -22,13 +26,35 @@ pub fn project_record_receipts(
     receipts
 }
 
-/// Reads genuine tool execution records retained in the Work ledger, in completion order.
-fn project_work_receipts(work: &WorkHeader, objective: &str) -> Vec<Receipt> {
+/// Reads receipts retained in the Work ledger, in completion order.
+fn project_work_receipts(
+    work: &WorkHeader,
+    objective: &str,
+    current_terminal: Option<&Receipt>,
+) -> Vec<Receipt> {
     let mut receipts = Vec::new();
     for (run_id, run) in &work.runs {
         let Some(result) = run.terminal_result() else {
             continue;
         };
+        if result.evidence.is_empty() && current_terminal.is_none_or(|r| r.run_id != *run_id) {
+            let mut receipt = terminal_receipt(
+                &work.work_uid,
+                run_id,
+                objective,
+                terminal_outcome(&result.terminal),
+                false,
+            );
+            receipt.started_at_ms = result.started_at_ms;
+            receipt.finished_at_ms = result.finished_at_ms;
+            receipts.push((
+                result.finished_at_ms,
+                result.finished_at_ms,
+                run_id,
+                0,
+                receipt,
+            ));
+        }
         for evidence in &result.evidence {
             let status = match evidence.status.as_str() {
                 "succeeded" => ReceiptStatus::Completed,
@@ -99,8 +125,26 @@ fn project_work_receipts(work: &WorkHeader, objective: &str) -> Vec<Receipt> {
 /// Projects a committed v3 terminal outcome, which can exist without legacy tool receipts.
 fn project_terminal_receipt(work: &WorkLedgerV3, objective: &str) -> Option<Receipt> {
     let terminal = work.run_terminal.as_ref()?;
-    let (status, summary) = match terminal.outcome {
-        RunTerminalOutcome::Success if work.control.budget.accepted_partial => {
+    let mut receipt = terminal_receipt(
+        &work.work_uid.0,
+        &terminal.run_id.0,
+        objective,
+        terminal.outcome,
+        work.control.budget.accepted_partial,
+    );
+    receipt.unknowns = vec!["The v3 terminal record has no execution timestamps.".into()];
+    Some(receipt)
+}
+
+fn terminal_receipt(
+    work_uid: &str,
+    run_id: &str,
+    objective: &str,
+    outcome: RunTerminalOutcome,
+    accepted_partial: bool,
+) -> Receipt {
+    let (status, summary) = match outcome {
+        RunTerminalOutcome::Success if accepted_partial => {
             (ReceiptStatus::Partial, "Partial work was accepted.")
         }
         RunTerminalOutcome::Success => (ReceiptStatus::Completed, "The run completed."),
@@ -110,21 +154,66 @@ fn project_terminal_receipt(work: &WorkLedgerV3, objective: &str) -> Option<Rece
         RunTerminalOutcome::TimedOut => (ReceiptStatus::Interrupted, "The run timed out."),
         RunTerminalOutcome::Skipped => (ReceiptStatus::Interrupted, "The run was skipped."),
     };
-    let identity = canonical_json_digest(&json!([work.work_uid, terminal.run_id]));
-    Some(Receipt {
+    let identity = canonical_json_digest(&json!([work_uid, run_id]));
+    Receipt {
         receipt_id: format!("terminal:{}", identity.as_str()),
-        work_uid: work.work_uid.0.clone(),
-        run_id: terminal.run_id.0.clone(),
+        work_uid: work_uid.into(),
+        run_id: run_id.into(),
         status: status.into(),
         objective: objective.into(),
         summary: summary.into(),
         artifact_refs: Vec::new(),
         evidence_refs: Vec::new(),
-        unknowns: vec!["The v3 terminal record has no execution timestamps.".into()],
+        unknowns: Vec::new(),
         limitations: vec![
             "This receipt records the run outcome, without per-tool attestations.".into(),
         ],
         started_at_ms: 0,
         finished_at_ms: 0,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subagent::work::{WorkRequest, WorkResult, WorkTerminal};
+    use crate::subagent::work_store::{WorkRecord, WorkState};
+
+    #[test]
+    fn completed_legacy_run_without_tool_evidence_has_a_receipt() {
+        let request: WorkRequest = serde_json::from_value(json!({
+            "protocol": 1, "workId": 1, "runId": "run-1", "profile": "worker",
+            "prompt": "summarize", "mode": "task", "approval": "headless", "recovery": "fail",
+            "acceptancePolicy": "report_only", "depth": 1, "readOnly": true, "resumable": false
+        }))
+        .unwrap();
+        let mut run = WorkRecord::new(request, "conversation", None, None, 10);
+        run.state = WorkState::Terminal {
+            result: Box::new(WorkResult {
+                protocol: run.protocol,
+                work_id: run.work_id,
+                run_id: Some(run.run_id.clone()),
+                terminal: WorkTerminal::Success { output: None },
+                usage: Default::default(),
+                acceptance: None,
+                evidence: Vec::new(),
+                receipt_scopes: Vec::new(),
+                session_file: None,
+                isolation: None,
+                review_gate: None,
+                started_at_ms: 10,
+                finished_at_ms: 20,
+            }),
+            terminal_seq: 1,
+        };
+        let work = WorkHeader::from_legacy(&run);
+        let receipts = project_record_receipts(None, Some(&work), "summarize");
+        assert_eq!(receipts.len(), 1);
+        let receipt = &receipts[0];
+        assert_eq!(receipt.run_id, "run-1");
+        assert_eq!(receipt.status, ReceiptStatus::Completed.into());
+        assert_eq!((receipt.started_at_ms, receipt.finished_at_ms), (10, 20));
+        assert!(receipt.evidence_refs.is_empty());
+        assert!(receipt.limitations[0].contains("without per-tool attestations"));
+    }
 }

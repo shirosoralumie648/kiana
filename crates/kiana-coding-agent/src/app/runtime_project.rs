@@ -1,9 +1,7 @@
-use super::permissions::install_default_mcp_sandbox_for_permissions;
 use super::session_runtime::CreateRuntimeCaptures;
 use super::support::lock_diagnostics;
 use super::support::lock_map;
 use super::support::lock_option;
-use crate::cli::args::Mode;
 use crate::cli::project_trust::ProjectTrustAdapter;
 use crate::cli::project_trust::ProjectTrustEmitterAdapter;
 use crate::cli::project_trust::ProjectTrustOptions;
@@ -89,8 +87,6 @@ pub(super) async fn prepare_runtime_project(
     if !should_resolve_project_trust && let Some(error) = runtime_settings_manager.profile_error() {
         return Err(AgentSessionRuntimeError::Other(error.to_string()));
     }
-    // 进程级默认 MCP 沙箱在加载扩展前从当前受信设置初始化。项目未受信时，
-    // 项目层不参与，管理员与企业策略照常生效。
     let runtime_settings_manager = if captures.parsed.ephemeral {
         if let Some(error @ ConfigLayersError::PolicyVersionTooNew { .. }) =
             runtime_settings_manager.resolve_error()
@@ -102,18 +98,6 @@ pub(super) async fn prepare_runtime_project(
             .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
         crate::ephemeral::EphemeralPolicy::runtime_settings(&runtime_settings_manager)
     } else {
-        if captures.parsed.mode != Some(Mode::Acp) {
-            let args = captures.parsed.clone();
-            let settings = runtime_settings_manager.clone();
-            let cwd = cwd.to_owned();
-            tokio::task::spawn_blocking(move || {
-                install_default_mcp_sandbox_for_permissions(&args, &settings, &cwd);
-            })
-            .await
-            .map_err(|error| {
-                AgentSessionRuntimeError::Other(format!("cannot probe the MCP sandbox: {error}"))
-            })?;
-        }
         runtime_settings_manager
     };
     // 需要询问的情况下 `project_trusted` 为 `false`：本次加载不应用项目设置。确认结果

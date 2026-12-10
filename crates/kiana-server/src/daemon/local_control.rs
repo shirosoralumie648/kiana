@@ -5,7 +5,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kiana_session::agent_session::{AgentSession, AgentSessionEvent, AgentSessionUnsubscribe};
 use kiana_session_core::work_protocol::{
-    commands::{ApprovalCas, ApprovalDecide, ApprovalDecision, SessionPrompt, WorkCommandRequest},
+    commands::{
+        ApprovalCas, ApprovalDecide, ApprovalDecision, ApprovalRevokeGrant, GrantRevoked,
+        SessionPrompt, WorkCommandRequest,
+    },
     envelope::{Frame, Request},
     errors::ErrorCode,
     foreground::ForegroundSnapshot,
@@ -182,6 +185,10 @@ impl LocalControl {
         );
     }
 
+    pub(super) async fn tick(&self, cancel: &CancellationToken) -> ProtocolResult<()> {
+        self.dispatcher.tick(cancel).await
+    }
+
     pub(in crate::daemon) async fn dispatch(
         &self,
         client: &Connection,
@@ -347,6 +354,14 @@ impl WorkCommandSink for LocalAdapter {
 
 #[async_trait(?Send)]
 impl ApprovalSink for LocalAdapter {
+    async fn revoke_grant(
+        &self,
+        request: &ApprovalRevokeGrant,
+        context: &RequestContext<'_>,
+    ) -> ProtocolResult<Mutation<GrantRevoked>> {
+        self.live.revoke_grant(request, context).await
+    }
+
     async fn decide(
         &self,
         request: &ApprovalDecide,

@@ -2,16 +2,17 @@ use crate::cli::args::{Args, planning_mode_from_env};
 use kiana_config::settings::diagnostics::DiagnosticKind;
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource};
 use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
-use kiana_config::settings::{
-    PlanMode, SandboxBackendSetting, SandboxModeSetting, SettingsManager,
-};
+use kiana_config::settings::{PlanMode, SettingsManager};
 use kiana_policy::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRule, RuleDecision,
     RuleDiagnostic, RuleDisposition, RuleSeverity, parse_rule_spec,
 };
-use kiana_sandbox::{SandboxBackend, SandboxLaunchConfig, SandboxManager, SandboxPolicy};
+use kiana_sandbox::SandboxManager;
+use kiana_session::agent_session::sandbox_config::{
+    SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs, resolve_host_sandbox,
+};
 use kiana_session::agent_session_services::AgentSessionRuntimeDiagnostic;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(super) const HEADLESS_PLAN_WARNING: &str =
@@ -162,59 +163,6 @@ pub(super) fn apply_cli_permission_overrides(
     diagnostics
 }
 
-/// 权限模式 → MCP stdio 子进程的沙箱策略。
-///
-/// - `read-only`：`SandboxPolicy::read_only()`；
-/// - `bypass`：`SandboxPolicy::danger_full_access()`（权限层已放行，沙箱不再额外限制）；
-/// - `workspace` / `default` / `accept-edits`：工作区可写，`--add-dir` 追加为可写根。
-pub(super) fn mcp_sandbox_policy_for_mode(
-    mode: PermissionMode,
-    cwd: &Path,
-    add_dirs: &[PathBuf],
-) -> SandboxPolicy {
-    match mode {
-        PermissionMode::ReadOnly => SandboxPolicy::read_only(),
-        PermissionMode::BypassPermissions => SandboxPolicy::danger_full_access(),
-        PermissionMode::Workspace | PermissionMode::Default | PermissionMode::AcceptEdits => {
-            let mut roots = Vec::with_capacity(add_dirs.len() + 1);
-            roots.push(cwd.to_path_buf());
-            for dir in add_dirs {
-                if !roots.contains(dir) {
-                    roots.push(dir.clone());
-                }
-            }
-            SandboxPolicy::workspace_write_with_roots(roots)
-        }
-    }
-}
-
-/// 按有效权限模式解析进程级默认 MCP 沙箱策略；`None` 表示不安装。
-///
-/// 用户显式设置的 `KIANA_SANDBOX_POLICY`（trim 后非空）优先于权限模式；`KIANA_SANDBOX`
-/// 显式关闭沙箱（`none` 及同义拼写）时同样不安装，保持 `SandboxManager::from_env` 的
-/// 既有语义。两个 env 值由调用方传入，便于单测覆盖而不修改进程环境。
-pub(super) fn resolve_mcp_sandbox_policy(
-    mode: PermissionMode,
-    cwd: &Path,
-    add_dirs: &[PathBuf],
-    sandbox_policy_env: Option<&str>,
-    sandbox_env: Option<&str>,
-) -> Option<SandboxPolicy> {
-    if sandbox_policy_env.is_some_and(|value| !value.trim().is_empty()) {
-        return None;
-    }
-    let disabled = sandbox_env.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "none" | "off" | "disabled" | "false"
-        )
-    });
-    if disabled {
-        return None;
-    }
-    Some(mcp_sandbox_policy_for_mode(mode, cwd, add_dirs))
-}
-
 /// 把 CLI 权限参数转换成权限引擎的覆盖项（与 `apply_cli_permission_overrides` 同一来源）。
 fn permission_flags_from_args(args: &Args) -> PermissionFlags {
     PermissionFlags {
@@ -224,42 +172,6 @@ fn permission_flags_from_args(args: &Args) -> PermissionFlags {
         ask: args.permission_ask.clone(),
         add_dirs: args.add_dirs.iter().map(PathBuf::from).collect(),
     }
-}
-
-/// 在创建会话运行时之前安装进程级默认 MCP 沙箱。
-///
-/// MCP 内置扩展用 `McpExtensionOptions::default()` 构造，拿不到会话级 manager；这里按
-/// 启动期有效权限模式（settings 的 `permissions` + CLI flags，复用
-/// `PermissionEngine::from_settings_and_flags`）安装默认值，供
-/// `create_default_transport` 在显式 manager 之后、`KIANA_SANDBOX_POLICY` 之前使用。
-///
-/// `OnceLock` 只接受第一次安装：同一进程多次 `run_main` 时沿用第一次的 manager。
-pub(super) fn install_default_mcp_sandbox_for_permissions(
-    args: &Args,
-    settings_manager: &SettingsManager,
-    cwd: &str,
-) {
-    if kiana_extensions::builtins::default_mcp_sandbox().is_some() {
-        return;
-    }
-    let (mode, add_dirs) = mcp_permissions(args, settings_manager, cwd);
-    let sandbox_policy_env =
-        std::env::var_os("KIANA_SANDBOX_POLICY").map(|value| value.to_string_lossy().into_owned());
-    let sandbox_env =
-        std::env::var_os("KIANA_SANDBOX").map(|value| value.to_string_lossy().into_owned());
-    let Some(policy) = resolve_mcp_sandbox_policy(
-        mode,
-        Path::new(cwd),
-        &add_dirs,
-        sandbox_policy_env.as_deref(),
-        sandbox_env.as_deref(),
-    ) else {
-        return;
-    };
-    let policy = policy.with_agent_credentials_unreadable(&settings_manager.agent_dir());
-    kiana_extensions::builtins::install_default_mcp_sandbox(Arc::new(SandboxManager::new(
-        policy, cwd,
-    )));
 }
 
 fn mcp_permissions(
@@ -282,36 +194,33 @@ fn mcp_permissions(
     (mode, flags.add_dirs)
 }
 
-pub(super) fn acp_mcp_sandbox(
+pub(super) fn mcp_sandbox(
     args: &Args,
     settings_manager: &SettingsManager,
     cwd: &str,
+    env: SandboxEnvSnapshot,
 ) -> Arc<SandboxManager> {
-    let (mode, add_dirs) = mcp_permissions(args, settings_manager, cwd);
-    let sandbox = settings_manager.get_sandbox_settings();
-    let restricted_mode =
-        if mode == PermissionMode::ReadOnly || sandbox.mode == SandboxModeSetting::ReadOnly {
-            PermissionMode::ReadOnly
-        } else {
-            PermissionMode::Workspace
-        };
-    let requested_backend = match sandbox.backend {
-        SandboxBackendSetting::Bubblewrap => SandboxBackend::Bubblewrap,
-        SandboxBackendSetting::Landlock => SandboxBackend::Landlock,
-        SandboxBackendSetting::Seatbelt => SandboxBackend::Seatbelt,
-        SandboxBackendSetting::Auto | SandboxBackendSetting::None => SandboxBackend::Auto,
+    let (mode, additional_roots) = mcp_permissions(args, settings_manager, cwd);
+    let mode = match mode {
+        PermissionMode::Default | PermissionMode::BypassPermissions => PermissionMode::Workspace,
+        mode => mode,
     };
-    // A single ACP client can open several workspaces in one process. Apply the current
-    // workspace's restrictions even when another session installed a different default.
-    let policy = mcp_sandbox_policy_for_mode(restricted_mode, Path::new(cwd), &add_dirs)
-        .with_network_access(sandbox.network.enabled);
-    Arc::new(SandboxManager::from_config(
-        policy.with_agent_credentials_unreadable(&settings_manager.agent_dir()),
-        PathBuf::from(cwd),
-        SandboxLaunchConfig {
-            requested_backend,
-            bwrap_path: sandbox.bwrap_path,
-            ..Default::default()
-        },
-    ))
+    let cwd = PathBuf::from(cwd);
+    let inputs = SandboxResolveInputs {
+        workspace_roots: vec![cwd.clone()],
+        cwd,
+        additional_roots,
+        session_override: Default::default(),
+        env,
+        platform: SandboxPlatform::current(),
+        probe: SandboxProbe::default(),
+    };
+    resolve_host_sandbox(
+        &settings_manager.config_layers(),
+        mode,
+        &inputs,
+        &settings_manager.agent_dir(),
+    )
+    .manager
+    .shared_native_manager()
 }

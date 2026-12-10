@@ -1,6 +1,7 @@
 import { createResource, createSignal, For, Show } from "solid-js";
 import type { FleetAction, FleetAgent } from "../api/fleet.ts";
 import type { KianaDaemonClient } from "../api/kianaClient.ts";
+import { record } from "../api/kianaWire.ts";
 import { Button } from "../kit/index.ts";
 import { ActionFailure, usdFormat } from "./fleet/controls.tsx";
 import { count, Panel, translator } from "./shared.tsx";
@@ -65,9 +66,11 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
   const [handoffCharter, setHandoffCharter] = createSignal("");
   const [handoffBudget, setHandoffBudget] = createSignal("");
   const [pending, setPending] = createSignal(false);
+  const [patchApproval, setPatchApproval] = createSignal<string>();
   const [error, setError] = createSignal<unknown>();
   const status = () => props.agent.status;
   const active = () => (props.panel.availability ?? "ready") === "ready" && !pending();
+  const editing = () => active() && !patchApproval();
   const cost = () => usdFormat(props.panel.locale).format(props.agent.cost_usd);
   const duration = () => new Intl.NumberFormat(props.panel.locale, {
     style: "unit", unit: "second", maximumFractionDigits: 1,
@@ -87,8 +90,14 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
     setPending(true);
     setError(undefined);
     try {
-      await props.panel.client.controlFleet(props.panel.spaceId, action);
-      setEditor(undefined);
+      if (action.action === "patch") {
+        const response = await props.panel.client.controlFleet(props.panel.spaceId, action);
+        const approvalId = record(response)?.approval_id;
+        setPatchApproval(typeof approvalId === "string" && approvalId ? approvalId : undefined);
+      } else {
+        await props.panel.client.controlFleet(props.panel.spaceId, action);
+      }
+      if (!patchApproval()) setEditor(undefined);
       void props.refresh();
     } catch (failure) {
       setError(failure);
@@ -102,7 +111,7 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
   function submit(action: RowAction) {
     const value = primary().trim();
     const agent_id = props.agent.agent_id;
-    if (!value || !allowForm(action)) return;
+    if (!editing() || !value || !allowForm(action)) return;
     switch (action) {
       case "send": return execute({ action, agent_id, kind: "steer", text: value });
       case "patch": return execute({ action, agent_id, patch: { model: value, thinking: detail() || undefined } });
@@ -128,7 +137,7 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
       <span class="cockpit-secondary">{t()("cockpit.fleet.tokens", { count: count(props.agent.tokens, props.panel.locale) })} · {cost()}</span>
       <Show when={props.agent.needs_approval}><span class="cockpit-marker" data-tone="warning">{t()("cockpit.fleet.approval")}</span></Show>
       <For each={["send", "patch", "handoff"] as const}>{action =>
-        <Button size="sm" variant="ghost" aria-expanded={editor() === action} disabled={!active() || !allowForm(action)}
+        <Button size="sm" variant="ghost" aria-expanded={editor() === action} disabled={!editing() || !allowForm(action)}
           onClick={() => toggle(action)}>{t()(`cockpit.fleet.action.${action}`)}</Button>}
       </For>
       <For each={[(status() === "paused" ? "resume" : "pause") as "resume" | "pause", "cancel" as const]}>{action =>
@@ -146,10 +155,10 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
       void submit(action());
     }}>
       <label>{t()(`cockpit.fleet.field.${action()}`)}
-        <input required value={primary()} disabled={!active()} onInput={event => setPrimary(event.currentTarget.value)} />
+        <input required value={primary()} disabled={!editing()} onInput={event => setPrimary(event.currentTarget.value)} />
       </label>
       <Show when={action() === "patch"}>
-        <label>{t()("cockpit.fleet.thinking")}<select value={detail()} disabled={!active()}
+        <label>{t()("cockpit.fleet.thinking")}<select value={detail()} disabled={!editing()}
           onChange={event => setDetail(event.currentTarget.value)}>
           <option value="">{t()("cockpit.fleet.keep_current")}</option>
           <For each={efforts}>{effort => <option value={effort}>{effort}</option>}</For>
@@ -163,10 +172,18 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
         <label>{t()("cockpit.fleet.handoff_budget")}<input type="number" step="any" min="0" value={handoffBudget()} disabled={!active()}
           onInput={event => setHandoffBudget(event.currentTarget.value)} /></label>
       </Show>
-      <div class="cockpit-button-row">
+      <Show when={patchApproval()} fallback={<div class="cockpit-button-row">
         <Button type="submit" size="sm" variant="secondary" disabled={!active() || !allowForm(action())}>{t()("cockpit.fleet.apply")}</Button>
-        <Button type="button" size="sm" variant="ghost" onClick={() => setEditor(undefined)}>{t()("cockpit.cancel")}</Button>
-      </div>
+        <Button type="button" size="sm" variant="ghost" disabled={pending()} onClick={() => setEditor(undefined)}>{t()("cockpit.cancel")}</Button>
+      </div>}>{approvalId => <>
+        <p role="status">{t()("cockpit.fleet.patch_approval")}</p>
+        <div class="cockpit-button-row">
+          <For each={[true, false]}>{approved => <Button type="button" size="sm" variant={approved ? "secondary" : "ghost"} disabled={!active()}
+            onClick={() => void execute({ action: "patch", agent_id: props.agent.agent_id, approval_id: approvalId(), approved })}>
+            {t()(approved ? "cockpit.approve" : "cockpit.deny")}
+          </Button>}</For>
+        </div>
+      </>}</Show>
     </form>}</Show>
   </>;
 }

@@ -425,7 +425,11 @@ mod tests {
         context.prepare(view);
         context.publish_prepared(&[], space_id, &feed);
         let events = feed.latest_page(10).events;
-        let frame = |index: usize| super::super::super::local_event(&events[index]).unwrap();
+        let frame = |index: usize| {
+            let frame = super::super::super::local_event(&events[index]).unwrap();
+            crate::daemon::assert_local_ide_event_contract(&frame);
+            frame
+        };
         assert_eq!(frame(0)["type"], "workspace.fs_changed");
         let touch = frame(1);
         assert_eq!(touch["type"], "cockpit.file_touch");

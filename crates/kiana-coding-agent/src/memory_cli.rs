@@ -1,6 +1,7 @@
 //! Standalone commands for inspecting and maintaining persistent memory.
 
 use kiana_config::settings::SettingsManager;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_interactive::external_editor::{
     ExternalEditorOptions, ExternalEditorResult, edit_in_external_editor,
 };
@@ -106,6 +107,14 @@ pub async fn handle_memory_command(
     args: Vec<String>,
     options: PackageCommandRuntimeOptions,
 ) -> PackageCommandOutcome {
+    handle_memory_command_with_policy(args, options, SettingsLoadPolicy::default()).await
+}
+
+pub(crate) async fn handle_memory_command_with_policy(
+    args: Vec<String>,
+    options: PackageCommandRuntimeOptions,
+    policy: SettingsLoadPolicy,
+) -> PackageCommandOutcome {
     let output = options.output;
     let Some((command, json)) = Command::parse(&args) else {
         output.write_line_stderr(USAGE);
@@ -127,6 +136,7 @@ pub async fn handle_memory_command(
             extension_factories: options.extension_factories,
         },
         &output,
+        policy,
     )
     .await
     {

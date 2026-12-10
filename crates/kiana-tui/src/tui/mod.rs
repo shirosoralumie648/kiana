@@ -400,7 +400,18 @@ impl TuiBase {
         show_hardware_cursor: Option<bool>,
         log_directory: Option<String>,
     ) -> Self {
-        let terminal = Rc::new(RefCell::new(terminal));
+        Self::with_shared_terminal(
+            Rc::new(RefCell::new(terminal)),
+            show_hardware_cursor,
+            log_directory,
+        )
+    }
+
+    pub(crate) fn with_shared_terminal(
+        terminal: Rc<RefCell<Box<dyn Terminal>>>,
+        show_hardware_cursor: Option<bool>,
+        log_directory: Option<String>,
+    ) -> Self {
         // `isOverlayVisible` 每次都读**实时**终端尺寸（TS `this.terminal.columns/rows`）。
         let terminal_size: Rc<dyn Fn() -> (usize, usize)> = {
             let terminal = Rc::clone(&terminal);

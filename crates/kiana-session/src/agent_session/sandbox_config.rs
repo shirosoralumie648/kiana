@@ -444,6 +444,18 @@ impl ResolvedSandboxManager {
             .map_or_else(|| Ok(self.native.as_ref().clone()), Err)
     }
 
+    /// Share the native handle, including an unavailable backend that rejects launches.
+    pub fn shared_native_manager(&self) -> Arc<SandboxManager> {
+        if self.rejection.is_some() {
+            return Arc::new(fail_closed_manager(
+                &SandboxPolicy::read_only(),
+                self.cwd(),
+                &SandboxLaunchConfig::default(),
+            ));
+        }
+        Arc::clone(&self.native)
+    }
+
     pub fn wrap_command(
         &self,
         program: &str,

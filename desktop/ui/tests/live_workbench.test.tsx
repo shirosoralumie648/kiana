@@ -1,7 +1,7 @@
 import { createRoot, createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { CharterDocument, FleetAgent, WorkflowDocument, WorkflowRun } from "../src/api/fleet.ts";
+import type { CharterDocument, FleetAgent, WorkflowDefinition, WorkflowDocument, WorkflowRun } from "../src/api/fleet.ts";
 
 let createRootWarnings: string[] = [];
 let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
@@ -70,10 +70,11 @@ const reviewCharter: CharterDocument = { token_limit: 400, estimated_tokens: 164
   mission: "Keep the count accurate", project_standards: ["Preserve types"], watch_outs: [], frozen_interfaces: [],
   deliverable_and_checks: { artifacts: [path], required_checks: ["npm test"] }, overrides: {},
 } };
-const workflowDefinition = { id: "review-count", schema_version: 1, entry: "collect", nodes: [
+const workflowDefinition: WorkflowDefinition = { id: "review-count", schema_version: 1, entry: "collect", nodes: [
   { id: "collect", type: "agent", role: "scout", next: "review" }, { id: "review", type: "human_gate", end: "passed" },
 ] };
 const workflowRun: WorkflowRun = { run_id: "run-fixture", graph_revision: 1, status: "awaiting_human", node_id: "review",
+  work_uid: null, message: null, outcome: null, pause_requested: false, budget: null,
   nodes: [{ id: "collect", status: "passed" }, { id: "review", status: "awaiting_human" }] };
 
 const cleanups: (() => void)[] = [];
@@ -119,6 +120,7 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
     if (method === "host_status" || method === "host_restart") return { state: "ready", attempt: 1 };
     if (method === "logs_tail") return { lines: ["Host daemon ready"], truncated: false };
     if (method === "get_sync_status") return { health: "unavailable" };
+    if (method === "save_diagnostics_bundle") return "/home/test/Downloads/kiana-diagnostics.zip";
     if (method === "verify_update_package") return { state: "verified", version: "4.5.6", key_id: "release",
       target_triple: "x86_64-unknown-linux-gnu", component: "kiana-desktop-shell" };
     throw new Error(`Unexpected native call ${method}`);
@@ -145,9 +147,12 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
     supported_thinking_levels: [] as string[],
   };
   let seq = 0;
+  let latest = { since: 0, events: [] as object[] };
+  let messages: object[] = [];
   let fleetTree = [lead];
   let charter = reviewCharter;
-  let workflow: WorkflowDocument = { id: "review-count", yaml: JSON.stringify(workflowDefinition), definition: workflowDefinition, run: workflowRun };
+  let workflow: WorkflowDocument = { id: "review-count", yaml: JSON.stringify(workflowDefinition),
+    definition: workflowDefinition, run: workflowRun, run_definition: workflowDefinition };
   let file: FileReadResponse = { path, content: initialContent, encoding: "utf-8", eol: "lf", etag: "original",
     language_id: "typescript", size_bytes: initialContent.length, truncated: false, agent_hunks: [] };
   let filePaths = [path];
@@ -167,7 +172,7 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
         if (body.method === "hello") return reply({ protocol: 1 });
         if (body.method === "foreground.snapshot") return reply({ session_id: "fixture-session", watermark_seq: 0,
           schema_version: 3, focus: {}, work_views: [submittedWork] });
-        if (body.method === "sessions.messages") return reply({ items: [], next_cursor: null, as_of_seq: 0 });
+        if (body.method === "sessions.messages") return reply({ items: messages, next_cursor: null, as_of_seq: 0 });
         if (body.method === "steer") return reply({ accepted: true, queued: true });
         if (body.method === "session.prompt") return reply({ accepted: true, turn_id: "turn-cmd" });
         if (body.method === "session.compact") return reply({ summary: "Context is smaller.", tokens_before: 900, estimated_tokens_after: 300 });
@@ -212,7 +217,7 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
         }), { headers: { "Content-Type": "text/event-stream" } });
         break;
       }
-      case "/events/latest": return Response.json({ since: 0, events: [] });
+      case "/events/latest": return Response.json(latest);
       case "/events/ticket": return Response.json({ ticket: "fixture-ticket" });
       case "/work": {
         if (init.method === "POST") {
@@ -265,6 +270,8 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
         return Response.json(activeModel);
       case "/api/v1/fleet/tree": return Response.json({ tree: fleetTree });
       case "/api/v1/fleet/send": return Response.json({ ok: true });
+      case "/api/v1/fleet/patch": return Response.json(body.patch ? { approval_id: "patch-approval" }
+        : { agent_revision: body.approved ? 4 : null });
       case "/api/v1/fleet/handoff": return Response.json({ ok: true });
       case "/api/v1/charters": return Response.json({ ids: [charter.charter.charter_id] });
       case "/api/v1/charters/charter-fixture":
@@ -353,8 +360,18 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
       file = { ...file, content, etag: "external", size_bytes: content.length, agent_hunks };
     },
     sessionEvent(type: string, payload: Record<string, unknown>) {
-      const frame = JSON.stringify({ event: { type, seq: ++seq, payload: { session_id: "fixture-session", ...payload } } });
+      ++seq;
+      const frame = JSON.stringify({ kind: "event", v: 1, type, seq, watermark: seq, work_uid: "",
+        payload: { session_id: "fixture-session", ...payload } });
       sessionStream?.enqueue(new TextEncoder().encode(`data: ${frame}\n\n`));
+    },
+    async resnapshot(events: object[], history: object[]) {
+      const oldSocket = sockets.get("/events")!;
+      latest = { since: seq, events: events.map(event => ({ ...event, seq })) };
+      messages = history;
+      this.event("overflow", { data: { resnapshot_required: true } });
+      await vi.waitFor(() => expect(sockets.get("/events")).not.toBe(oldSocket));
+      sockets.get("/events")!.deliver({ type: "server.connected", seq });
     },
   };
 }
@@ -433,6 +450,56 @@ it("hydrates the fleet and keeps a steer draft across live tree updates, then op
   expect(panel.textContent).toContain("kernel locks safety");
   fill(field<HTMLTextAreaElement>("Mission", panel), "中".repeat(400));
   expect(button(panel, "Save").disabled).toBe(true);
+});
+
+it.each([true, false])("keeps a fleet model patch open until the approval decision %s is sent", async approved => {
+  const live = mountWorkbench();
+  await live.open();
+  button(live.host, "Works & Fleet").click();
+  const worker = await vi.waitFor(() => node('[data-agent-id="builder-id"]', live.host));
+  const route = `/api/v1/fleet/patch?space_id=${space.space_id}`;
+  button(worker, "Patch model").click();
+  fill(field<HTMLInputElement>("Model ID", worker), "second-model");
+  button(worker, "Apply").click();
+  await vi.waitFor(() => expect(worker.textContent).toContain("The model change requires approval."));
+  expect(live.requests).toContainEqual({ route, method: "POST", body: {
+    agent_id: "builder-id", patch: { model: "second-model" },
+  } });
+  expect(field<HTMLInputElement>("Model ID", worker).value).toBe("second-model");
+  button(worker, approved ? "Approve this request" : "Deny").click();
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route, method: "POST", body: {
+    agent_id: "builder-id", approval_id: "patch-approval", approved,
+  } }));
+  await vi.waitFor(() => expect(worker.querySelector("form")).toBeNull());
+});
+
+it("clears stale live state on an IDE resnapshot with the same foreground session", async () => {
+  const live = mountWorkbench();
+  await live.open();
+  const cell = { phase_id: "edit-phase", space_id: space.space_id, category: "write", status: "running",
+    items: [{ tool: "edit", target: path }] };
+  live.event("cockpit.exec_cell", { ...cell, cell_id: "old-cell", phase_title: "Stale execution phase" });
+  live.event("cockpit.decision", { decision_id: "old-decision", space_id: space.space_id, summary: "Stale decision" });
+  live.event("extension.ui.request", { request_id: "old-extension", session_id: "fixture-session", space_id: space.space_id,
+    method: "set_status", key: "lint", text: "Stale extension status" });
+  fill(field<HTMLTextAreaElement>("Message", live.host), "Provisional prompt before reconnect");
+  button(live.host, "Send message").click();
+  live.sessionEvent("run.accepted", { turn_id: "old-run" });
+  live.sessionEvent("message.delta", { role: "assistant", update: "text_delta", delta: "Stale assistant draft" });
+  const staleText = ["Stale execution phase", "Stale decision", "Stale assistant draft", "Stale extension status",
+    "Provisional prompt before reconnect"];
+  await vi.waitFor(() => {
+    for (const text of staleText) expect(live.host.textContent).toContain(text);
+  });
+
+  await live.resnapshot([
+    { ...cell, type: "cockpit.exec_cell", cell_id: "current-cell", phase_title: "Recovered execution phase" },
+  ], [{ entry_id: "history-1", message: { role: "assistant", content: "Authoritative history after reconnect" } }]);
+  await vi.waitFor(() => {
+    for (const text of staleText) expect(live.host.textContent).not.toContain(text);
+    expect(live.host.textContent).toContain("Recovered execution phase");
+    expect(live.host.textContent).toContain("Authoritative history after reconnect");
+  });
 });
 
 it("updates workflow node state over the socket and sends pause, hot insertion and targeted replay", async () => {
@@ -549,9 +616,28 @@ it("loads Work from the daemon and creates, focuses, prompts, and unfocuses with
   expect(focus.value).toBe("");
 });
 
-it("previews and downloads the authenticated redacted diagnostic bundle", async () => {
+it("previews the redacted diagnostics and saves the archive through native IPC", async () => {
   const live = mountWorkbench();
   await live.open();
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  button(live.host, "Desktop maintenance").click();
+  const dialog = node('[role="dialog"]');
+  button(dialog, "Preview bundle").click();
+  await vi.waitFor(() => expect(dialog.textContent).toContain("Redactions in the bundle: 2"));
+  expect(dialog.textContent).toContain("redaction-report.json");
+  button(dialog, "Export ZIP").click();
+  await vi.waitFor(() => expect(dialog.textContent).toContain("Diagnostic ZIP saved to /home/test/Downloads/kiana-diagnostics.zip"));
+  expect(live.nativeCalls).toContainEqual({ method: "save_diagnostics_bundle",
+    args: { archive: Array.from(new TextEncoder().encode("archive bytes")) } });
+  expect(download).not.toHaveBeenCalled();
+  expect(live.requests).toContainEqual({ route: "/api/v1/diagnostics/bundle/preview", method: "GET", body: undefined });
+  expect(live.requests).toContainEqual({ route: "/api/v1/diagnostics/bundle/export", method: "POST", body: undefined });
+});
+
+it("downloads the diagnostic ZIP through the browser when native IPC is unavailable", async () => {
+  const live = mountWorkbench();
+  await live.open();
+  vi.stubGlobal("__TAURI_INTERNALS__", undefined);
   const archiveUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fixture-diagnostics");
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
     expect(this.download).toBe("kiana-diagnostics.zip");
@@ -559,14 +645,10 @@ it("previews and downloads the authenticated redacted diagnostic bundle", async 
   });
   button(live.host, "Desktop maintenance").click();
   const dialog = node('[role="dialog"]');
-  button(dialog, "Preview bundle").click();
-  await vi.waitFor(() => expect(dialog.textContent).toContain("Redactions in the bundle: 2"));
-  expect(dialog.textContent).toContain("redaction-report.json");
   button(dialog, "Export ZIP").click();
   await vi.waitFor(() => expect(dialog.textContent).toContain("Diagnostic ZIP downloaded."));
   expect((archiveUrl.mock.calls[0][0] as Blob).type).toBe("application/zip");
   expect(download).toHaveBeenCalledOnce();
-  expect(live.requests).toContainEqual({ route: "/api/v1/diagnostics/bundle/preview", method: "GET", body: undefined });
   expect(live.requests).toContainEqual({ route: "/api/v1/diagnostics/bundle/export", method: "POST", body: undefined });
 });
 
@@ -623,7 +705,16 @@ it("passes the current Work revision to pause, resume, submit, verify, rework, a
   await vi.waitFor(() => expect(panel.textContent).toContain("The Work action failed (E_CONFLICT)."));
   await command(panel, "Request rework", "acceptance.replan", 3, bound);
   await command(live.host, "Submit Work", "acceptance.submit", 4);
-  await command(panel, "Accept without verification", "acceptance.accept_unverified", 5, { ...bound, payload: { confirm: true } });
+  await vi.waitFor(() => expect(button(panel, "Accept without verification").disabled).toBe(false));
+  button(panel, "Accept without verification").click();
+  const reason = field<HTMLInputElement>("Reason for accepting without verification", panel);
+  expect(button(panel, "Accept without verification").disabled).toBe(true);
+  fill(reason, "   ");
+  expect(button(panel, "Accept without verification").disabled).toBe(true);
+  fill(reason, "  Checked on the staging machine  ");
+  await command(panel, "Accept without verification", "acceptance.accept_unverified", 5, {
+    ...bound, payload: { confirm: true, reason_code: "Checked on the staging machine" },
+  });
   await command(panel, "Close Work", "acceptance.close_or_reconcile", 6, { ...bound, payload: { confirm: true } });
   await vi.waitFor(() => expect(panel.textContent).not.toContain("Close Work"));
 });

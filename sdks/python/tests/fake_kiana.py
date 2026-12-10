@@ -164,7 +164,9 @@ def main() -> int:
             send(delayed_interrupt_ack)
             delayed_interrupt_ack = None
 
-        if mode == "delta_stream":
+        if mode == "malformed_result":
+            send(ok_result("bad usage", usage={"input": "not a number"}))
+        elif mode == "delta_stream":
             sys.stderr.write("warning: project not trusted\n")
             sys.stderr.flush()
             send({"type": "text_delta", "delta": "Hello, "})

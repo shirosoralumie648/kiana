@@ -19,13 +19,13 @@ use super::startup_session::load_startup_settings;
 use super::startup_session::open_startup_session;
 use super::startup_session::run_startup_migrations;
 use super::stdin::reset_prompt_stdin;
-use super::subcommands::dispatch_resource_commands;
+use super::subcommands::{GlobalFlags, dispatch_resource_commands};
 use super::support::process_cwd;
 use crate::cli::args::Mode;
 use crate::cli::config_cli::ConfigCommandOutcome;
-use crate::cli::config_cli::handle_settings_config_command;
+use crate::cli::config_cli::handle_settings_config_command_with_policy;
 use crate::cli::settings_command::SettingsCommandOutcome;
-use crate::cli::settings_command::handle_settings_subcommand;
+use crate::cli::settings_command::handle_settings_subcommand_with_policy;
 use crate::cli::setup::CliExit;
 use crate::cli::setup::CliResult;
 use crate::cli::setup::Output;
@@ -46,6 +46,8 @@ use kiana_tui::theme::validate_theme_json;
 
 pub(super) async fn run_main(
     mut args: ProcessArgs,
+    command_offset: usize,
+    flags: GlobalFlags,
     options: Option<MainOptions>,
 ) -> CliResult<i32> {
     let output = Output::process();
@@ -58,7 +60,7 @@ pub(super) async fn run_main(
         settings_policy,
         offline_mode,
         extension_factories,
-    } = initialize(&args, options, &output).await?;
+    } = initialize(&args[command_offset..], flags, options, &output).await?;
     let StartupArgs {
         mut parsed,
         cli_layer,
@@ -165,6 +167,7 @@ struct Bootstrap {
 
 async fn initialize(
     args: &[String],
+    mut flags: GlobalFlags,
     options: Option<MainOptions>,
     output: &Output,
 ) -> CliResult<Bootstrap> {
@@ -178,22 +181,22 @@ async fn initialize(
 
     // 单键设置命令自行解析参数，避免全局开关将设置值误认成启动选项。
     if args.first().is_some_and(|arg| arg == "config")
-        && let SettingsCommandOutcome::Handled { exit_code } = handle_settings_subcommand(
-            args,
-            &PackageCommandRuntimeOptions {
-                output: output.clone(),
-                ..PackageCommandRuntimeOptions::default()
-            },
-        )
+        && let SettingsCommandOutcome::Handled { exit_code } =
+            handle_settings_subcommand_with_policy(
+                args,
+                &PackageCommandRuntimeOptions {
+                    output: output.clone(),
+                    ..PackageCommandRuntimeOptions::default()
+                },
+                flags.settings_policy(),
+            )
     {
         return Err(CliExit::new(exit_code));
     }
 
-    let no_config = no_config_flag(args, output)?;
-    let settings_policy = SettingsLoadPolicy {
-        skip_user_project_local: no_config || ephemeral,
-        read_only: no_config || ephemeral,
-    };
+    flags.no_config |= no_config_flag(args, output)?;
+    let no_config = flags.no_config;
+    let settings_policy = flags.settings_policy();
 
     // 2. `extensionFactories = [...builtInExtensions, ...options?.extensionFactories]`。
     let extension_factories = if ephemeral {
@@ -220,7 +223,7 @@ async fn initialize(
     }
 
     // 4. auth 子命令短路。
-    if let Some(code) = run_auth_command(args, output, settings_policy).await? {
+    if let Some(code) = run_auth_command(args, output, settings_policy, flags.ephemeral).await? {
         return Err(CliExit::new(code));
     }
 
@@ -236,7 +239,7 @@ async fn initialize(
     let cwd = process_cwd();
     let agent_dir = get_agent_dir().to_string_lossy().into_owned();
     // 设置文件子命令结束后直接退出，避免启动流程重新迁移刚恢复的文件。
-    if let ConfigCommandOutcome::Handled { exit_code } = handle_settings_config_command(
+    if let ConfigCommandOutcome::Handled { exit_code } = handle_settings_config_command_with_policy(
         args,
         &PackageCommandRuntimeOptions {
             cwd: cwd.clone(),
@@ -244,12 +247,20 @@ async fn initialize(
             extension_factories: Vec::new(),
             output: output.clone(),
         },
+        settings_policy,
     ) {
         return Err(CliExit::new(exit_code));
     }
     if !ephemeral
-        && let Some(code) =
-            dispatch_resource_commands(args, &cwd, &agent_dir, &extension_factories, output).await
+        && let Some(code) = dispatch_resource_commands(
+            args,
+            &cwd,
+            &agent_dir,
+            &extension_factories,
+            settings_policy,
+            output,
+        )
+        .await
     {
         return Err(CliExit::new(code));
     }

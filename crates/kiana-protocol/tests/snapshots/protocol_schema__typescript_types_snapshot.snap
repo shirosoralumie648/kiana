@@ -1366,6 +1366,8 @@ export type UserInputContent = (string | Array<UserInputBlock>);
 
 /** User input and its optional correlation ID. */
 export type UserInputFrame = {
+  /** JSON Schema requested for the response to this turn. */
+  "json_schema"?: JsonValue;
   "message": RichUserMessageWire;
   /** Client-defined ID for this input. Input alias: `queryId`. */
   "query_id"?: (string | null);

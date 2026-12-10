@@ -48,7 +48,9 @@ alt+m, ctrl+up  Jump to previous user prompt
 alt+n, ctrl+down  Jump to next user prompt
 ctrl+\  Toggle app mouse capture and native terminal selection
 Model selector shortcuts
+Tab / Shift+Tab  Cycle effort forward or backward
 Alt+U  Toggle Ultra effort when supported
+Alt+S  Switch between all and scoped models in /model
 Ctrl+D  Discover provider models
 Ctrl+P  Run preflight for the selected model
 Run /hotkeys for editor and extension shortcuts.

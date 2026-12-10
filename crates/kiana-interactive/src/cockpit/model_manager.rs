@@ -2,7 +2,10 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use kiana_ai::models::thinking::{EXTENDED_THINKING_LEVELS, clamp_thinking_level_with_info};
+use kiana_ai::models::thinking::{
+    EXTENDED_THINKING_LEVELS, clamp_thinking_level, clamp_thinking_level_with_info,
+    get_supported_thinking_levels,
+};
 use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_config::models::remote_catalog::{effective_thinking_budget, preflight_model};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
@@ -14,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::command_palette::{Action, Entry};
 use super::{fit_line, paint_fg};
-use crate::components::model_selector::ModelSelectorComponent;
+use crate::components::model_selector::{EffortChange, ModelSelectorComponent, ThinkingDraft};
 use crate::workbench::operations::i18n::Locale;
 
 struct StagedHost {
@@ -64,7 +67,7 @@ impl Drop for Pending {
 
 pub(crate) struct ModelManager {
     locale: Locale,
-    requested: ModelThinkingLevel,
+    effort: ThinkingDraft,
     runtime: Option<ModelRuntime>,
     pending: Option<Pending>,
     status: Option<String>,
@@ -78,7 +81,10 @@ impl ModelManager {
         }
         let mut manager = Self {
             locale,
-            requested: ModelThinkingLevel::default(),
+            effort: ThinkingDraft {
+                level: ModelThinkingLevel::default(),
+                before_ultra: None,
+            },
             runtime: None,
             pending: None,
             status: None,
@@ -108,7 +114,10 @@ impl ModelManager {
     ) -> Self {
         Self {
             locale,
-            requested,
+            effort: ThinkingDraft {
+                level: requested,
+                before_ultra: None,
+            },
             runtime: Some(runtime),
             pending: None,
             status: None,
@@ -174,8 +183,15 @@ impl ModelManager {
         selected: Option<&Action>,
         query: &str,
     ) -> bool {
-        if matches_key(input, "tab") {
-            self.requested = next_thinking(self.requested);
+        if let Some(change) = EffortChange::from_key(input) {
+            let model = model_reference(selected)
+                .and_then(|(provider, id)| self.runtime.as_ref()?.get_model(provider, id));
+            if let Some(model) = model {
+                self.effort.level = clamp_thinking_level(&model, self.effort.level);
+                change.apply(&mut self.effort, &get_supported_thinking_levels(&model));
+            } else {
+                change.apply(&mut self.effort, &EXTENDED_THINKING_LEVELS);
+            }
             return true;
         }
         let discover = matches_key(input, "ctrl+d");
@@ -264,7 +280,7 @@ impl ModelManager {
     fn preflight(&mut self, runtime: ModelRuntime, model: Model) {
         let success = self.text("Preflight passed", "预检通过");
         let failed = self.text("Preflight failed", "预检失败");
-        let requested = self.requested;
+        let requested = self.effort.level;
         self.start(async move {
             let result = preflight_model(&runtime, &model, requested, false).await;
             let effort = format_effort(
@@ -298,14 +314,14 @@ impl ModelManager {
         let model = model_reference(selected)
             .and_then(|(provider, id)| self.runtime.as_ref()?.get_model(provider, id));
         if let Some(model) = model {
-            let effective = clamp_thinking_level_with_info(&model, self.requested).effective;
-            let budget = effective_thinking_budget(&model, self.requested);
-            format_effort(self.requested, effective, budget)
+            let effective = clamp_thinking_level_with_info(&model, self.effort.level).effective;
+            let budget = effective_thinking_budget(&model, self.effort.level);
+            format_effort(self.effort.level, effective, budget)
         } else {
             format!(
                 "{} {}",
                 self.text("Requested effort", "请求的思考档位"),
-                effort_name(self.requested)
+                effort_name(self.effort.level)
             )
         }
     }
@@ -319,13 +335,13 @@ impl ModelManager {
     }
 
     pub(crate) fn requested_effort(&self) -> ModelThinkingLevel {
-        self.requested
+        self.effort.level
     }
 
     pub(crate) fn help(&self) -> &str {
         self.text(
-            "Tab effort · Ctrl+D discover · Ctrl+P preflight",
-            "Tab 思考档位 · Ctrl+D 发现 · Ctrl+P 预检",
+            "Tab/Shift+Tab effort · Alt+U Ultra · Ctrl+D discover · Ctrl+P preflight",
+            "Tab/Shift+Tab 思考档位 · Alt+U Ultra · Ctrl+D 发现 · Ctrl+P 预检",
         )
     }
 
@@ -375,7 +391,7 @@ impl CockpitModelSelector {
         let model = self.selector.selected_model()?;
         let thinking = self.selector.selected_thinking_level();
         if let Some(level) = thinking {
-            self.manager.requested = level;
+            self.manager.effort.level = level;
         }
         Some(Action::SelectModel {
             reference: format!("{}/{}", model.provider, model.id),
@@ -494,14 +510,6 @@ fn update_status(status: String) -> Update {
     }
 }
 
-fn next_thinking(requested: ModelThinkingLevel) -> ModelThinkingLevel {
-    EXTENDED_THINKING_LEVELS
-        .iter()
-        .copied()
-        .find(|level| *level > requested)
-        .unwrap_or_default()
-}
-
 fn effort_name(level: ModelThinkingLevel) -> &'static str {
     match level {
         ModelThinkingLevel::Off => "off",
@@ -557,14 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_all_effort_levels_and_displays_the_applied_budget() {
-        for levels in EXTENDED_THINKING_LEVELS.windows(2) {
-            assert_eq!(next_thinking(levels[0]), levels[1]);
-        }
-        assert_eq!(
-            next_thinking(ModelThinkingLevel::Max),
-            ModelThinkingLevel::Off
-        );
+    fn displays_the_applied_effort_and_budget() {
         assert_eq!(
             format_effort(
                 ModelThinkingLevel::Max,
@@ -593,7 +594,7 @@ mod tests {
                     manager.runtime.as_ref().map(ModelRuntime::identity),
                     Some(runtime.identity())
                 );
-                assert_eq!(manager.requested, ModelThinkingLevel::High);
+                assert_eq!(manager.requested_effort(), ModelThinkingLevel::High);
 
                 manager.start(async { update_status("Preflight passed · high → high".into()) });
                 assert_eq!(manager.status(), Some("Working…"));

@@ -60,7 +60,7 @@ it("creates a provider, discovers a model, edits an incremental patch, and shows
     }
     if (path === `${providerRoute}/discover`) {
       catalog = { ...catalog, models: [model] };
-      return Response.json({ fetched_at: 0, offline: false, warnings: [] });
+      return Response.json({ fetched_at: 0, etag: null, offline: false, warnings: [] });
     }
     if (method === "PUT" && path === providerRoute) {
       const change = patch?.models?.[model.id];
@@ -70,7 +70,7 @@ it("creates a provider, discovers a model, edits an incremental patch, and shows
       return Response.json(catalog);
     }
     if (path === "/api/v1/models/preflight") return Response.json({ ok: true, latency_ms: 18, requested_thinking: "max",
-      effective_thinking: "high", clamped: true, budget_tokens: 900, warnings: ["Gateway limited effort"] });
+      effective_thinking: "high", clamped: true, budget_tokens: 900, warnings: ["Gateway limited effort"], error: null });
     if (method === "DELETE" && path === providerRoute) {
       catalog = { providers: [], models: [], diagnostics: [] };
       return Response.json(catalog);

@@ -316,6 +316,23 @@ mod tests {
         assert!(rendered.contains("Requested effort minimal"));
         assert!(rendered.contains("Ctrl+D discover"));
         assert!(!rendered.contains("openai/seed"));
+        for (key, expected) in [
+            ("\x1b[Z", "off"),
+            ("\x1bu", "max"),
+            ("\x1bu", "off"),
+            ("\t", "minimal"),
+        ] {
+            assert_eq!(
+                palette.handle_input(key),
+                InputEffect::Preview(Some(selected.clone()))
+            );
+            assert!(
+                palette
+                    .render(80)
+                    .join("\n")
+                    .contains(&format!("Requested effort {expected}"))
+            );
+        }
         assert_eq!(
             palette.handle_input("\r"),
             InputEffect::Run(Action::SelectModel {

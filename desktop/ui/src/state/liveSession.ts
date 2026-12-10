@@ -61,6 +61,8 @@ export function createLiveSession(
 
   async function refreshMessages(id: string, replaceProvisional = false) {
     const generation = ++historyVersion;
+    const previousStreaming = streaming();
+    const previousProvisional = provisional();
     try {
       const entries: unknown[] = [];
       let page: SessionMessages | undefined;
@@ -75,8 +77,8 @@ export function createLiveSession(
       const messages = projectMessages(entries, id);
       setHistory(current => [...current.filter(message => message.sessionId !== id), ...messages]);
       if (replaceProvisional) {
-        setStreaming(undefined);
-        setProvisional(undefined);
+        if (streaming() === previousStreaming) setStreaming(undefined);
+        if (provisional() === previousProvisional) setProvisional(undefined);
       } else {
         const last = messages.at(-1);
         if (last?.role === "assistant" && last.text === streaming()?.text) setStreaming(undefined);
@@ -126,16 +128,17 @@ export function createLiveSession(
     void refreshApproval(id, sequence);
   }
 
-  function acceptSnapshot(next: DaemonSnapshot, resuming: boolean, selectedSpace?: string) {
+  function acceptSnapshot(next: DaemonSnapshot, resuming: boolean, selectedSpace?: string, resnapshot = false) {
     const previous = sessionId();
     const id = next.session_id;
     const switched = spaceId !== selectedSpace;
     spaceId = selectedSpace;
-    if (previous && (previous !== id || switched)) {
-      setHistory(current => [...current, ...[provisional(), streaming()].filter((item): item is ChatMessage => Boolean(item))]);
+    if (resnapshot || (previous && (previous !== id || switched))) {
+      ++snapshotVersion;
+      if (!resnapshot) setHistory(current => [...current, ...[provisional(), streaming()].filter((item): item is ChatMessage => Boolean(item))]);
       setProvisional(undefined);
       setStreaming(undefined);
-      if (!switched) {
+      if (!switched || resnapshot) {
         setCells(new Map());
         setDecisions(new Map());
         setPlanComments(new Map());
@@ -166,7 +169,7 @@ export function createLiveSession(
     setReviews(current => new Map([...current].map(([id, review]) => [id, !pending.has(id) && review.card.status === "pending"
       ? { ...review, card: { ...review.card, status: "decided", actions: [] } } : review])));
     for (const id of pending) void refreshApproval(id);
-    if (resuming || previous !== id) void refreshMessages(id);
+    if (resuming || previous !== id || resnapshot) void refreshMessages(id, resnapshot);
   }
 
   async function refreshSnapshot() {

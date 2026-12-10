@@ -500,7 +500,10 @@ fn sanitize(value: &mut Value) {
     sanitize_display(value, &secrets);
 }
 
-async fn execute(options: &Options<'_>) -> Result<(Value, i32), CliError> {
+async fn execute(
+    options: &Options<'_>,
+    settings_policy: SettingsLoadPolicy,
+) -> Result<(Value, i32), CliError> {
     let cwd = std::env::current_dir().map_err(|error| (1, error.to_string()))?;
     let agent = get_agent_dir();
     let settings = SettingsManager::create_with_policy_and_options(
@@ -508,7 +511,7 @@ async fn execute(options: &Options<'_>) -> Result<(Value, i32), CliError> {
         &agent.to_string_lossy(),
         SettingsLoadPolicy {
             read_only: true,
-            ..Default::default()
+            ..settings_policy
         },
         SettingsManagerCreateOptions {
             project_trusted: Some(false),
@@ -614,7 +617,11 @@ fn summaries(headers: Vec<WorkHeader>, state: Option<WorkLifecycle>) -> Vec<Valu
         .collect()
 }
 
-pub(crate) async fn run(args: &[String], output: &Output) -> i32 {
+pub(crate) async fn run(
+    args: &[String],
+    settings_policy: SettingsLoadPolicy,
+    output: &Output,
+) -> i32 {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -629,7 +636,7 @@ pub(crate) async fn run(args: &[String], output: &Output) -> i32 {
             return code;
         }
     };
-    match execute(&options).await {
+    match execute(&options, settings_policy).await {
         Ok((mut value, code)) => {
             if options.command != "audit" {
                 sanitize(&mut value);

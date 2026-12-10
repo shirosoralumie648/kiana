@@ -227,30 +227,30 @@ pub struct TuiAltScreen {
 }
 
 impl TuiAltScreen {
-    /// `constructor(terminal, showHardwareCursor?, logDirectory?, options = {})`。
-    ///
-    /// `show_hardware_cursor` / `log_directory` 原样交给 [`TuiBase::new`]；`options` 的缺省值在
-    /// 构造时求值一次，之后修改原选项对象不影响本实例。
-    ///
-    /// 构造会建立：
-    /// - 隐式子文档与包住它的主滚动视图（`follow: End`、`primary: true`）：未调用
-    ///   [`ViewportTui::set_layout_root`] 时，布局、滚动、搜索都走这条兜底链路；
-    /// - 共享的 `renderRequested` 句柄与 flash 容器：内部组件（滚动视图、flash）请求重绘时
-    ///   同时置 `pending_render`（帧内合并）与 `TuiBase.renderRequested`（宿主唤醒）；
-    /// - `AltScreenHooks`：在 `TuiBase::stop` 的 `beforeTerminalStop` 阶段写退出清理序列；
-    /// - `base.images_capability`：查询 cell size 时读 [`get_capabilities`] 的 `images` 字段。
-    ///
-    /// 选项缺省值：滚轮固定 1 行、鼠标捕获开启、复制选中开启、搜索高亮使用默认 SGR 样式
-    /// （见 [`TuiAltScreenOptions`] 各字段）。构造没有错误返回：内部
-    /// [`ScrollView::from_shared`] 使用固定的合法选项（垂直轴），只有内部不变量被破坏时才会
-    /// panic。
+    /// Build a fullscreen renderer with its own terminal and viewport options.
+    /// The renderer uses an implicit document until a layout root is mounted.
     pub fn new(
         terminal: Box<dyn crate::terminal_colors::Terminal>,
         show_hardware_cursor: Option<bool>,
         log_directory: Option<String>,
         options: TuiAltScreenOptions,
     ) -> Self {
-        let mut base = TuiBase::new(terminal, show_hardware_cursor, log_directory);
+        Self::with_shared_terminal(
+            Rc::new(RefCell::new(terminal)),
+            show_hardware_cursor,
+            log_directory,
+            options,
+        )
+    }
+
+    /// Build a fullscreen renderer using an existing terminal handle.
+    pub fn with_shared_terminal(
+        terminal: Rc<RefCell<Box<dyn crate::terminal_colors::Terminal>>>,
+        show_hardware_cursor: Option<bool>,
+        log_directory: Option<String>,
+        options: TuiAltScreenOptions,
+    ) -> Self {
+        let mut base = TuiBase::with_shared_terminal(terminal, show_hardware_cursor, log_directory);
 
         // TS 的 `ScrollView` / `AltScreenFlashContainer` / `renderLayoutFrame` 回调都调用
         // `this.requestRender()`。Rust 的 `'static` 闭包不能借用宿主，因此把

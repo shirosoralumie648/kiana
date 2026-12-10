@@ -506,14 +506,18 @@ async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
         )
         .await
     } else {
+        let doctor_policy = kiana_config::settings::load_policy::SettingsLoadPolicy {
+            skip_user_project_local: parsed.no_config,
+            read_only: true,
+        };
         let doctor_hook = (!parsed.ephemeral).then(|| -> kiana_server::DoctorReportHook {
-            Arc::new(|doctor_args: String| {
+            Arc::new(move |doctor_args: String| {
                 Box::pin(async move {
                     let argv = doctor_args
                         .split_whitespace()
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
-                    crate::doctor::run_doctor_for_headless(&argv).await
+                    crate::doctor::render_headless_doctor_with_policy(&argv, doctor_policy).await
                 })
             })
         });

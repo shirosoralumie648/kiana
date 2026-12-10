@@ -436,6 +436,54 @@ fn init_test_theme() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn repeated_tui_mode_switches_share_one_terminal_handle() {
+    init_test_theme();
+    common::run_local(async {
+        let mut test = create_test_mode().await;
+        test.mode.init().await;
+        let terminal = test.mode.inner.borrow().renderer.borrow().terminal();
+        for _ in 0..24 {
+            for mode in [TuiMode::Fullscreen, TuiMode::Regular] {
+                assert!(test.mode.switch_tui_mode(mode, false, false));
+                let inner = test.mode.inner.borrow();
+                assert!(Rc::ptr_eq(&terminal, &inner.renderer.borrow().terminal()));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn share_failure_keeps_the_editor_usable() {
+    init_test_theme();
+    common::run_local(async {
+        let mut test = create_test_mode().await;
+        test.mode.init().await;
+        let mut input = InteractiveMode {
+            inner: Rc::clone(&test.mode.inner),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                test.mode.handle_share_command_with(|_| async {
+                    Err(kiana_ai::auth::types::AuthError::new("fixture share error"))
+                }),
+                async {
+                    common::yield_tasks(10).await;
+                    input.test_ui_handle_input("\x1b[B");
+                    input.test_ui_handle_input("\r");
+                }
+            );
+        })
+        .await
+        .expect("share confirmation did not complete");
+        assert!(test.mode.chat_render_text().contains("fixture share error"));
+        test.mode.test_ui_handle_input("still editing");
+        assert_eq!(test.mode.test_editor_text(), "still editing");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn changing_locale_updates_the_main_tui_in_place() {
     init_test_theme();
     common::run_local(async {

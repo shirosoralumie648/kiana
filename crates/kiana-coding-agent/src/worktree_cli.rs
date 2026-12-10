@@ -348,7 +348,7 @@ fn relative_path(entry: &WorkspaceOwnership) -> String {
     relative_to_root(&entry.original_root, &entry.workspace_root)
 }
 
-pub(crate) async fn run(args: &[String], output: &Output) -> i32 {
+pub(crate) async fn run(args: &[String], no_config: bool, output: &Output) -> i32 {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -356,7 +356,7 @@ pub(crate) async fn run(args: &[String], output: &Output) -> i32 {
         output.write_line_stdout(HELP);
         return 0;
     }
-    match execute(args).await {
+    match execute(args, no_config).await {
         Ok((result, json_output)) => {
             if json_output {
                 output.write_line_stdout(&kiana_json::js_object::stringify(&result));
@@ -395,7 +395,7 @@ pub(crate) async fn run(args: &[String], output: &Output) -> i32 {
     }
 }
 
-async fn execute(args: &[String]) -> Result<(Value, bool), (i32, String)> {
+async fn execute(args: &[String], no_config: bool) -> Result<(Value, bool), (i32, String)> {
     let usage = |message: &str| (5, message.to_owned());
     let runtime = |message| (1, message);
     let (command, args) = args
@@ -427,7 +427,7 @@ async fn execute(args: &[String]) -> Result<(Value, bool), (i32, String)> {
     }
     let cwd = std::env::current_dir().map_err(|error| runtime(error.to_string()))?;
     let repo = repository(&cwd).map_err(runtime)?;
-    let settings = configuration(&repo, &get_agent_dir(), false).map_err(runtime)?;
+    let settings = configuration(&repo, &get_agent_dir(), no_config).map_err(runtime)?;
     let git = SystemGitRunner::default();
     let trees = ManagedWorktrees::open(&cwd, &git, &settings).map_err(runtime)?;
     let cancel = CancellationToken::new();

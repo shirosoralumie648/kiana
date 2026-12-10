@@ -148,13 +148,16 @@ export function LiveWorkbench() {
     }
     return actions;
   });
-  async function mutateWork(work: LiveWorkHeader, command: WorkCommand) {
+  async function mutateWork(work: LiveWorkHeader, command: WorkCommand, reasonCode?: string) {
+    const reason = reasonCode?.trim();
+    if (command === "acceptance.accept_unverified" && !reason) return;
     const target = spaceId();
     const view = workViews().find(item => item.work_uid === work.workUid);
     const success = await works.command(work, command, {
       repairGeneration: number(record(view?.local_repair).generation),
       acceptanceKey: command.startsWith("acceptance.") && command !== "acceptance.submit" ? acceptance().key : undefined,
-      payload: command === "acceptance.accept_unverified" || command === "acceptance.close_or_reconcile" ? { confirm: true } : {},
+      payload: command === "acceptance.accept_unverified" ? { confirm: true, reason_code: reason }
+        : command === "acceptance.close_or_reconcile" ? { confirm: true } : {},
     });
     if (success && target === spaceId() && currentSpaceHasSession()) await session.refreshSnapshot();
   }
@@ -164,9 +167,10 @@ export function LiveWorkbench() {
   };
   const renderAcceptance = () => <FourLayerAcceptance data={acceptance().data} readError={acceptance().error}
     commandError={acceptanceCommandError()} actions={acceptanceActions()} actionsDisabled={!canManageWorks() || works.pending()}
-    availability={availability()} locale={locale()} onOpenFile={sessionOpenFile()} onCommand={command => {
+    acceptanceScope={JSON.stringify([spaceId(), acceptance().key])}
+    availability={availability()} locale={locale()} onOpenFile={sessionOpenFile()} onCommand={(command, reasonCode) => {
       const work = works.active();
-      if (work) void mutateWork(work, command);
+      if (work) void mutateWork(work, command, reasonCode);
     }} />;
 
   const workspace = createLiveWorkspace({ client, space, connected: usable, spaceConnected, revision, mode: theme.mode, t,
@@ -256,9 +260,10 @@ export function LiveWorkbench() {
           }, () => { /* Active model endpoint may not be hydrated yet. */ });
         }
       },
-      onSnapshot(snapshot, selectedSpace, daemonSessionId = snapshot.session_id) {
-        if (observedSession && observedSession !== daemonSessionId) {
-          setStartupSpace(undefined);
+      onSnapshot(snapshot, selectedSpace, daemonSessionId = snapshot.session_id, resnapshot = false) {
+        const daemonChanged = observedSession !== undefined && observedSession !== daemonSessionId;
+        if (daemonChanged) setStartupSpace(undefined);
+        if (daemonChanged || resnapshot) {
           liveCockpit.reset();
           liveFleet.reset();
           works.reset();
@@ -268,7 +273,7 @@ export function LiveWorkbench() {
         }
         observedSession = daemonSessionId;
         setSessionSpace(selectedSpace);
-        session.acceptSnapshot(snapshot, true, selectedSpace);
+        session.acceptSnapshot(snapshot, true, selectedSpace, resnapshot);
       },
       onSessionUnavailable(spaceId) {
         setUnavailableSessionSpace(spaceId);

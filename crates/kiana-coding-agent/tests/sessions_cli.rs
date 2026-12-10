@@ -433,12 +433,11 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
         .expect("serve mode must default to continuity");
     assert!(serve.work && serve.acceptance);
 
-    let mut kiana = w.command();
-    kiana.args(["--no-session"]);
+    let kiana = w.command();
     let mut pty = std::process::Command::new("script");
     pty.args(["-q", "-e", "-c"])
         .arg(format!(
-            "'{}' --no-session",
+            "'{}' --no-session --trust-project",
             env!("CARGO_BIN_EXE_kiana").replace('\'', "'\\''")
         ))
         .arg("/dev/null")

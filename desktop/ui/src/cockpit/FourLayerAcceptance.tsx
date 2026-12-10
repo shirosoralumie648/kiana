@@ -1,4 +1,4 @@
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import type { SpecTestConflict, WorkCommand } from "../api/schema.ts";
 import type { MessageKey } from "../i18n/index.ts";
 import { Button } from "../kit/index.ts";
@@ -28,7 +28,8 @@ export function FourLayerAcceptance(props: CockpitProps & {
   commandError?: string;
   actions?: readonly { command: WorkCommand; label: MessageKey }[];
   actionsDisabled?: boolean;
-  onCommand?: (command: WorkCommand) => void;
+  acceptanceScope?: string;
+  onCommand?: (command: WorkCommand, reasonCode?: string) => void;
 }) {
   const t = () => translator(props.locale);
   const projected = createMemo(() => {
@@ -89,11 +90,46 @@ export function FourLayerAcceptance(props: CockpitProps & {
     <Evidence title={t()("cockpit.verification_evidence")} items={projected().currentEvidence ? props.data?.evidence : undefined} locale={props.locale} onOpenFile={props.onOpenFile} />
     <Show when={props.readError}>{message => <p role="alert">{message()}</p>}</Show>
     <Show when={props.actions?.length}>
-      <div class="cockpit-card-line"><For each={props.actions}>{action => <Button type="button" variant="secondary" size="sm"
-        disabled={props.actionsDisabled} onClick={() => props.onCommand?.(action.command)}>{t()(action.label)}</Button>}</For></div>
+      <div class="cockpit-card-line"><For each={props.actions}>{action =>
+        action.command === "acceptance.accept_unverified"
+          ? <Show when={props.acceptanceScope} keyed>{_scope =>
+            <AcceptUnverified locale={props.locale} label={action.label} disabled={props.actionsDisabled}
+              onAccept={reason => props.onCommand?.(action.command, reason)} />
+          }</Show>
+          : <Button type="button" variant="secondary" size="sm" disabled={props.actionsDisabled}
+            onClick={() => props.onCommand?.(action.command)}>{t()(action.label)}</Button>
+      }</For></div>
     </Show>
     <Show when={props.commandError}>{message => <p role="alert">{message()}</p>}</Show>
   </Panel>;
+}
+
+function AcceptUnverified(props: Pick<CockpitProps, "locale"> & {
+  label: MessageKey;
+  disabled?: boolean;
+  onAccept: (reasonCode: string) => void;
+}) {
+  const t = () => translator(props.locale);
+  const [reason, setReason] = createSignal("");
+  const [confirming, setConfirming] = createSignal(false);
+  return <Show when={confirming()} fallback={<Button type="button" variant="secondary" size="sm"
+    disabled={props.disabled} onClick={() => setConfirming(true)}>{t()(props.label)}</Button>}>
+    <form class="fleet-fields" onSubmit={event => {
+      event.preventDefault();
+      if (reason().trim() && !props.disabled) props.onAccept(reason().trim());
+    }}>
+      <p>{t()("acceptance.accept_unverified_confirm")}</p>
+      <label>{t()("acceptance.accept_unverified_reason")}<input required disabled={props.disabled}
+        value={reason()} onInput={event => setReason(event.currentTarget.value)} /></label>
+      <div class="cockpit-button-row">
+        <Button type="submit" variant="secondary" size="sm" disabled={props.disabled || !reason().trim()}>{t()(props.label)}</Button>
+        <Button type="button" variant="ghost" size="sm" disabled={props.disabled} onClick={() => {
+          setReason("");
+          setConfirming(false);
+        }}>{t()("cockpit.cancel")}</Button>
+      </div>
+    </form>
+  </Show>;
 }
 
 function ConflictRefs(props: { refs?: readonly string[]; fallback: string }) {

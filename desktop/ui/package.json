@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "gen-types": "node ../scripts/gen-types.mjs",
     "test": "npm run test:node && npm run test:components",
     "test:node": "node --test tests/*.test.ts",
     "test:components": "vitest run",

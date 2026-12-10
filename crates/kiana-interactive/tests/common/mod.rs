@@ -964,6 +964,8 @@ pub struct RuntimeHostOptions {
     pub session_manager: Option<SessionManager>,
     /// 临时 agent 目录下预置的 `settings.json` 内容。
     pub agent_settings: Option<serde_json::Value>,
+    /// Load trusted project and local settings from the test workspace.
+    pub project_trusted: bool,
     /// 是否以 faux 模型启动（缺省 true）。
     pub bootstrap_model: bool,
 }
@@ -975,6 +977,7 @@ impl Default for RuntimeHostOptions {
             cwd: None,
             session_manager: None,
             agent_settings: None,
+            project_trusted: false,
             bootstrap_model: true,
         }
     }
@@ -1085,6 +1088,7 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
     let provider_factory = faux_provider_factory(&faux);
     let user_factory = options.extension_factory.clone();
     let factory_agent_dir = agent_dir.clone();
+    let project_trusted = options.project_trusted;
     let factory: CreateAgentSessionRuntimeFactory = Arc::new(move |input| {
         let provider_factory = Arc::clone(&provider_factory);
         let user_factory = user_factory.clone();
@@ -1098,9 +1102,19 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
             if let Some(user_factory) = user_factory {
                 factories.push(kiana_ext_api::types::InlineExtension::Factory(user_factory));
             }
+            let settings_manager = project_trusted.then(|| {
+                SettingsManager::create_with_options(
+                    &input.cwd,
+                    &agent_dir,
+                    kiana_config::settings::SettingsManagerCreateOptions {
+                        project_trusted: Some(true),
+                    },
+                )
+            });
             let services = create_agent_session_services(CreateAgentSessionServicesOptions {
                 cwd: input.cwd.clone(),
                 agent_dir: Some(agent_dir),
+                settings_manager,
                 resource_loader_options: Some(DefaultResourceLoaderOptions {
                     extension_factories: factories,
                     no_skills: true,

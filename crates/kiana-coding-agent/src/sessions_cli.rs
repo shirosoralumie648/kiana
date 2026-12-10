@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_ai::types::{Message, UserContent, UserContentBlock};
 use kiana_config::settings::SettingsManager;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_json::js_object::{sort_js_keys, stringify};
 use kiana_session_core::session_maintenance::{
     MaintenanceError, apply_session_retention_with_cancel, plan_session_retention_with_cancel,
@@ -67,7 +68,13 @@ fn parse<'a>(command: &str, args: &'a [String]) -> Result<Options<'a>, String> {
     Ok(options)
 }
 
-pub(crate) fn run_read_only(args: &[String], cwd: &str, agent_dir: &Path, output: &Output) -> i32 {
+pub(crate) fn run_read_only(
+    args: &[String],
+    cwd: &str,
+    agent_dir: &Path,
+    settings_policy: SettingsLoadPolicy,
+    output: &Output,
+) -> i32 {
     let Some((command, args)) = args.split_first() else {
         return usage_error("a sessions subcommand is required", output);
     };
@@ -86,7 +93,7 @@ pub(crate) fn run_read_only(args: &[String], cwd: &str, agent_dir: &Path, output
         Ok(options) => options,
         Err(error) => return usage_error(&error, output),
     };
-    let settings = read_only_settings(cwd, agent_dir);
+    let settings = read_only_settings(cwd, agent_dir, settings_policy);
     let default_dir = match crate::app::resolve_session_dir(None, &settings) {
         Some(custom) => {
             options.all = false;
@@ -473,21 +480,17 @@ pub(crate) fn purge(
                 .map(|candidate| &candidate.path)
                 .collect::<Vec<_>>(),
         );
-        // The core checks cancellation after preparing the batch and between moves.
-        // Delay observation until it has finished checking candidates and acquiring leases.
         let checks = Cell::new(0);
         let progress = || {
             checks.set(checks.get() + 1);
             let mut pending = pending.borrow_mut();
             if checks.get() == plan.candidates.len() + 3 {
-                // Before the first move, discard files that disappeared since planning.
                 pending.retain(|path| !source_gone(&root.join(path)));
             } else if checks.get() > plan.candidates.len() + 3
                 && let Some(index) = pending
                     .iter()
                     .position(|path| source_gone(&root.join(path)))
             {
-                // The core moves candidates in order. Earlier paths that remain were skipped.
                 let path = pending[index];
                 let action = if settings.trash_first {
                     "Moved"

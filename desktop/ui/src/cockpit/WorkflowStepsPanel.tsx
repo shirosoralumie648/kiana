@@ -49,8 +49,8 @@ const nodeTypes = ["agent", "fleet", "command", "router", "human_gate", "loop"] 
 const enumMember = <T extends string>(allowed: readonly T[], value: string): value is T => (allowed as readonly string[]).includes(value);
 
 function initialDefinition(id: string): WorkflowDocument {
-  const definition = { id, schema_version: 1, entry: "review", nodes: [{ id: "review", type: "human_gate", end: "passed" }] };
-  return { id, definition, yaml: JSON.stringify(definition, null, 2) + "\n" };
+  const definition: WorkflowDefinition = { id, schema_version: 1, entry: "review", nodes: [{ id: "review", type: "human_gate", end: "passed" }] };
+  return { id, definition, yaml: JSON.stringify(definition, null, 2) + "\n", run: null, run_definition: null };
 }
 
 function destinations(node: WorkflowNode) {

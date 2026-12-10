@@ -6,20 +6,20 @@ export type FleetAgentStatus = "queued" | "running" | "pausing" | "paused" | "ca
 /** An agent and its child agents in the fleet tree. */
 export interface FleetAgent {
   readonly agent_id: string;
-  readonly parent_id?: string | null;
+  readonly parent_id: string | null;
   readonly role: string;
   readonly model: string;
-  readonly requested_thinking?: string | null;
+  readonly requested_thinking: string | null;
   readonly effective_thinking: string;
-  readonly worktree?: string | null;
+  readonly worktree: string | null;
   readonly status: FleetAgentStatus;
-  readonly current_tool?: string | null;
+  readonly current_tool: string | null;
   readonly elapsed_ms: number;
   readonly tokens: number;
   readonly cost_usd: number;
   readonly needs_approval: boolean;
   readonly agent_revision: number;
-  readonly charter_id?: string | null;
+  readonly charter_id: string | null;
   readonly children: readonly FleetAgent[];
 }
 
@@ -29,10 +29,18 @@ export interface FleetTree { readonly tree: readonly FleetAgent[] }
 /** Control request targeting an agent or fleet run. */
 export type FleetAction =
   | { action: "send"; agent_id: string; kind: "steer"; text: string }
-  | { action: "patch"; agent_id: string; patch: { model: string; thinking?: string } }
+  | FleetPatchAction
   | { action: "handoff"; agent_id: string; request: { role: string; task: string; charter_id?: string;
       overrides?: { max_budget_usd: number } } }
   | { action: "pause" | "resume" | "cancel"; agent_id: string };
+
+/** Requests a configuration patch, or decides an approval for one. */
+export type FleetPatchAction =
+  | { action: "patch"; agent_id: string; patch: { model: string; thinking?: string } }
+  | { action: "patch"; agent_id: string; approval_id: string; approved: boolean };
+
+/** A pending approval or the agent revision from a completed patch request. */
+export type FleetPatchResponse = { readonly approval_id: string } | { readonly agent_revision: number | null };
 
 /** Configuration for a reusable agent role. */
 export interface RoleCharter {
@@ -69,6 +77,7 @@ export interface WorkflowNode {
 
 /** Serializable workflow definition and its nodes. */
 export interface WorkflowDefinition {
+  readonly schema_version: 1;
   readonly id: string;
   readonly entry: string;
   readonly nodes: readonly WorkflowNode[];
@@ -78,13 +87,14 @@ export interface WorkflowDefinition {
 /** Execution state for a workflow and its nodes. */
 export interface WorkflowRun {
   readonly run_id: string;
-  readonly work_uid?: string | null;
+  readonly work_uid: string | null;
   readonly graph_revision: number;
   readonly status: string;
-  readonly node_id?: string | null;
-  readonly message?: string | null;
-  readonly pause_requested?: boolean;
-  readonly budget?: {
+  readonly node_id: string | null;
+  readonly message: string | null;
+  readonly outcome: "passed" | "failed" | null;
+  readonly pause_requested: boolean;
+  readonly budget: {
     readonly limit_usd: number;
     readonly spent_usd: number;
     readonly reserved_usd: number;
@@ -98,8 +108,8 @@ export interface WorkflowDocument {
   readonly id: string;
   readonly yaml: string;
   readonly definition: WorkflowDefinition;
-  readonly run?: WorkflowRun | null;
-  readonly run_definition?: WorkflowDefinition | null;
+  readonly run: WorkflowRun | null;
+  readonly run_definition: WorkflowDefinition | null;
 }
 
 /** Request to control a run, edit it live, or replay a node. */

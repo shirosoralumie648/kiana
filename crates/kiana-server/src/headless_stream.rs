@@ -216,9 +216,12 @@ impl StreamInput<'_> {
             let parsed = parse_input_line(&line, self.initialized)?;
             match parsed {
                 Some(StreamInputFrame::User(user)) => {
-                    let json_schema = extract_user_json_schema(&line)?;
+                    if let Some(schema) = &user.json_schema {
+                        validate_structured_output_schema(schema)
+                            .map_err(|error| format!("Error: {error}"))?;
+                    }
                     self.started_turn = true;
-                    return Ok(Some(InputAction::User(decode_user_turn(user, json_schema))));
+                    return Ok(Some(InputAction::User(decode_user_turn(user))));
                 }
                 Some(StreamInputFrame::ControlResponse(frame)) => {
                     self.control.handle_response(frame.response().clone());
@@ -282,7 +285,7 @@ fn parse_input_line(line: &str, initialized: bool) -> Result<Option<StreamInputF
     }
 }
 
-fn decode_user_turn(user: UserInputFrame, json_schema: Option<Value>) -> UserTurn {
+fn decode_user_turn(user: UserInputFrame) -> UserTurn {
     let (text, images) = match user.content {
         UserInputContent::Text(text) => (text, None),
         UserInputContent::Blocks(blocks) => {
@@ -305,20 +308,7 @@ fn decode_user_turn(user: UserInputFrame, json_schema: Option<Value>) -> UserTur
         text,
         images,
         query_id: user.query_id,
-        json_schema,
-    }
-}
-
-fn extract_user_json_schema(line: &str) -> Result<Option<Value>, String> {
-    let Ok(value) = kiana_json::js_parse::parse(line) else {
-        return Ok(None);
-    };
-    match value.get("json_schema") {
-        None | Some(Value::Null) => Ok(None),
-        Some(schema) => {
-            validate_structured_output_schema(schema).map_err(|error| format!("Error: {error}"))?;
-            Ok(Some(schema.clone()))
-        }
+        json_schema: user.json_schema,
     }
 }
 

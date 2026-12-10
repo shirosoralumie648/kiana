@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_session_core::stats::{StatsError, StatsFilter, report_to_json};
 use kiana_session_core::stats_cache::StatsCache;
 use serde_json::json;
@@ -12,6 +13,22 @@ const USAGE: &str = "Usage: kiana stats [--days N] [--since DATE] [--until DATE]
 pub fn run(
     args: &[String],
     agent_dir: &Path,
+    output: &Output,
+    cancel: &CancellationToken,
+) -> CliResult<i32> {
+    run_with_policy(
+        args,
+        agent_dir,
+        SettingsLoadPolicy::default(),
+        output,
+        cancel,
+    )
+}
+
+pub(crate) fn run_with_policy(
+    args: &[String],
+    agent_dir: &Path,
+    settings_policy: SettingsLoadPolicy,
     output: &Output,
     cancel: &CancellationToken,
 ) -> CliResult<i32> {
@@ -35,6 +52,7 @@ pub fn run(
             .unwrap_or_else(|_| PathBuf::from("."))
             .to_string_lossy(),
         agent_dir,
+        settings_policy,
     );
     let root = crate::app::all_sessions_root(agent_dir, &settings);
     let report = match StatsCache::new(agent_dir.join("stats-cache.json")).scan_with_cancel(

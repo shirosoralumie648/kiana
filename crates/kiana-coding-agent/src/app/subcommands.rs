@@ -2,8 +2,9 @@ use super::support::clone_inline_extensions;
 use super::support::process_cwd;
 use crate::cli::setup::Output;
 use crate::package_manager_cli::PackageCommandRuntimeOptions;
-use crate::package_manager_cli::handle_config_command;
-use crate::package_manager_cli::handle_package_command;
+use crate::package_manager_cli::handle_config_command_with_policy;
+use crate::package_manager_cli::handle_package_command_with_policy;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_core::config::get_agent_dir;
 use kiana_ext_api::types::InlineExtension;
 use std::sync::Arc;
@@ -36,23 +37,34 @@ fn blocked_in_ephemeral(command: &str) -> bool {
     )
 }
 
-pub(super) fn normalize_global_flags(args: &mut [String]) {
-    let prefix = args
-        .iter()
-        .take_while(|arg| matches!(arg.as_str(), "--ephemeral" | "--offline" | "--no-config"))
-        .count();
-    if prefix == 0 {
-        return;
+#[derive(Clone, Copy, Default)]
+pub(super) struct GlobalFlags {
+    pub(super) ephemeral: bool,
+    pub(super) offline: bool,
+    pub(super) no_config: bool,
+}
+
+impl GlobalFlags {
+    pub(super) fn parse(mut args: &[String]) -> (Self, &[String]) {
+        let mut flags = Self::default();
+        while let Some((arg, rest)) = args.split_first() {
+            match arg.as_str() {
+                "--ephemeral" => flags.ephemeral = true,
+                "--offline" => flags.offline = true,
+                "--no-config" => flags.no_config = true,
+                _ => break,
+            }
+            args = rest;
+        }
+        (flags, args)
     }
-    let rest = &args[prefix..];
-    let command_len = match rest.first().map(String::as_str) {
-        Some("sync" | "connect") => 1,
-        Some("login") if device_code_flag(&rest[1..]).is_some() => 1,
-        Some("auth") => rest.len().min(2),
-        Some(command) if blocked_in_ephemeral(command) => 1,
-        _ => return,
-    };
-    args[..prefix + command_len].rotate_left(prefix);
+
+    pub(super) fn settings_policy(self) -> SettingsLoadPolicy {
+        SettingsLoadPolicy {
+            skip_user_project_local: self.no_config || self.ephemeral,
+            read_only: self.no_config || self.ephemeral,
+        }
+    }
 }
 
 fn parse_headless_doctor_args(args: &[String]) -> Option<Vec<String>> {
@@ -92,11 +104,11 @@ fn parse_headless_doctor_args(args: &[String]) -> Option<Vec<String>> {
     )
 }
 
-pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Option<i32> {
+pub(super) async fn dispatch_top_level(args: &[String], flags: GlobalFlags) -> Option<i32> {
     let output = Output::process();
     let command = args.first().map(String::as_str);
     if let Some("connect") = command {
-        return Some(crate::connect_cli::run(&args[1..], ephemeral, &output).await);
+        return Some(crate::connect_cli::run(&args[1..], flags.ephemeral, &output).await);
     }
     if command == Some("auth") && args.get(1).is_some_and(|arg| arg == "device-code") {
         return Some(crate::device_auth_cli::run(&args[2..], true, &output).await);
@@ -106,18 +118,24 @@ pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Opti
     {
         let mut options = args[1..].to_vec();
         options.remove(flag);
-        return Some(crate::device_auth_cli::run(&options, ephemeral, &output).await);
+        return Some(crate::device_auth_cli::run(&options, flags.ephemeral, &output).await);
     }
-    if ephemeral && command.is_some_and(blocked_in_ephemeral) {
+    let print_doctor = parse_headless_doctor_args(args);
+    if flags.ephemeral && (command.is_some_and(blocked_in_ephemeral) || print_doctor.is_some()) {
         output.write_line_stderr("Error: this subcommand is unavailable with --ephemeral");
         return Some(1);
     }
     // Doctor 在加载配置和初始化日志前返回。
-    let print_doctor = parse_headless_doctor_args(args);
     if crate::doctor::is_doctor_command(args) || print_doctor.is_some() {
         let doctor_args = print_doctor.as_deref().unwrap_or(args);
         return Some(
-            match crate::doctor::run_doctor_command(doctor_args, &Output::process()).await {
+            match crate::doctor::run_doctor_command_with_policy(
+                doctor_args,
+                flags.settings_policy(),
+                &output,
+            )
+            .await
+            {
                 Ok(code) => code,
                 Err(exit) => exit.code,
             },
@@ -126,24 +144,30 @@ pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Opti
     match command {
         Some("sync") => Some(crate::sync_cli::run(
             &args[1..],
-            ephemeral,
+            flags.ephemeral,
             &get_agent_dir(),
             &output,
         )),
-        Some("work") => Some(crate::work_cli::run(&args[1..], &output).await),
-        Some("worktree") => Some(crate::worktree_cli::run(&args[1..], &output).await),
+        Some("work") => {
+            Some(crate::work_cli::run(&args[1..], flags.settings_policy(), &output).await)
+        }
+        Some("worktree") => {
+            Some(crate::worktree_cli::run(&args[1..], flags.no_config, &output).await)
+        }
         Some("sessions") if args.get(1).is_none_or(|arg| arg != "purge") => {
             Some(crate::sessions_cli::run_read_only(
                 &args[1..],
                 &process_cwd(),
                 &get_agent_dir(),
+                flags.settings_policy(),
                 &output,
             ))
         }
         Some("sessions") => {
             let cwd = process_cwd();
             let agent_dir = get_agent_dir();
-            let settings = crate::sessions_cli::read_only_settings(&cwd, &agent_dir);
+            let settings =
+                crate::sessions_cli::read_only_settings(&cwd, &agent_dir, flags.settings_policy());
             Some(crate::sessions_cli::purge(
                 &args[2..],
                 &agent_dir,
@@ -153,9 +177,10 @@ pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Opti
             ))
         }
         Some("stats") => Some(
-            match crate::stats_cli::run(
+            match crate::stats_cli::run_with_policy(
                 &args[1..],
                 &get_agent_dir(),
+                flags.settings_policy(),
                 &output,
                 &CancellationToken::new(),
             ) {
@@ -169,7 +194,7 @@ pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Opti
             &output,
         )),
         Some("update") if crate::package_manager_cli::is_native_update(args) => Some(
-            handle_package_command(
+            handle_package_command_with_policy(
                 args,
                 PackageCommandRuntimeOptions {
                     cwd: process_cwd(),
@@ -177,6 +202,7 @@ pub(super) async fn dispatch_top_level(args: &[String], ephemeral: bool) -> Opti
                     extension_factories: Vec::new(),
                     output,
                 },
+                flags.settings_policy(),
             )
             .await
             .exit_code,
@@ -190,10 +216,11 @@ pub(super) async fn dispatch_resource_commands(
     cwd: &str,
     agent_dir: &str,
     extension_factories: &[InlineExtension],
+    policy: SettingsLoadPolicy,
     output: &Output,
 ) -> Option<i32> {
     // 8. package 命令。
-    let package_outcome = handle_package_command(
+    let package_outcome = handle_package_command_with_policy(
         args,
         PackageCommandRuntimeOptions {
             cwd: cwd.to_owned(),
@@ -201,6 +228,7 @@ pub(super) async fn dispatch_resource_commands(
             extension_factories: clone_inline_extensions(extension_factories),
             output: output.clone(),
         },
+        policy,
     )
     .await;
     if package_outcome.handled {
@@ -209,7 +237,7 @@ pub(super) async fn dispatch_resource_commands(
     }
 
     // 9. 资源配置入口：`packages` 为正式名，`config` 为弃用别名。
-    let config_outcome = handle_config_command(
+    let config_outcome = handle_config_command_with_policy(
         args,
         PackageCommandRuntimeOptions {
             cwd: cwd.to_owned(),
@@ -217,6 +245,7 @@ pub(super) async fn dispatch_resource_commands(
             extension_factories: clone_inline_extensions(extension_factories),
             output: output.clone(),
         },
+        policy,
     )
     .await;
     if config_outcome.handled {
@@ -248,7 +277,12 @@ pub(super) async fn dispatch_resource_commands(
             extension_factories: clone_inline_extensions(extension_factories),
             output: output.clone(),
         };
-        let outcome = crate::memory_cli::handle_memory_command(args[1..].to_vec(), options).await;
+        let outcome = crate::memory_cli::handle_memory_command_with_policy(
+            args[1..].to_vec(),
+            options,
+            policy,
+        )
+        .await;
         return Some(outcome.exit_code);
     }
     None

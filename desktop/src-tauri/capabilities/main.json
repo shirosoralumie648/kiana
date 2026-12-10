@@ -11,6 +11,7 @@
     "allow-host-restart",
     "allow-logs-tail",
     "allow-get-sync-status",
-    "allow-verify-update-package"
+    "allow-verify-update-package",
+    "allow-save-diagnostics-bundle"
   ]
 }

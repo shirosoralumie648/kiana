@@ -344,7 +344,7 @@ impl EventStream {
             self.connected = true;
             return Some(StreamFrame::Feed(event, self.local));
         }
-        if self.local && self.subscription.is_failed() {
+        if self.subscription.is_failed() {
             return Some(self.overflow(self.last_seq.saturating_add(1)));
         }
         None
@@ -470,5 +470,31 @@ async fn local_replay_preserves_cursors_after_heartbeats_and_reports_overflow() 
     assert_eq!(overflow["seq"], 2);
     assert_eq!(overflow["data"]["dropped_from_seq"], 3);
     assert_eq!(overflow["data"]["resnapshot_required"], true);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn standard_stream_reports_overflow_before_closing() {
+    let feed = EventFeed::with_limits(2, 10);
+    let mut stream = EventStream::new(&feed, None, false);
+    assert!(
+        stream
+            .next()
+            .await
+            .unwrap()
+            .sse()
+            .contains("server.connected")
+    );
+    feed.publish(EventChannel::Durable, "first", &0).unwrap();
+    assert!(stream.next().await.unwrap().sse().starts_with("id: 1\n"));
+    for now in 0..3 {
+        feed.publish(EventChannel::Durable, "queued", &now).unwrap();
+    }
+
+    let overflow: serde_json::Value =
+        kiana_json::parse_native(&stream.next().await.unwrap().ws()).unwrap();
+    assert_eq!(overflow["type"], "overflow");
+    assert_eq!(overflow["seq"], 1);
+    assert_eq!(overflow["data"]["dropped_from_seq"], 2);
     assert!(stream.next().await.is_none());
 }

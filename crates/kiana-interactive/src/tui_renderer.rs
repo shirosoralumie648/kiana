@@ -839,11 +839,22 @@ fn copy_selection_to_clipboard(text: &str, done: CopySelectionDone) -> CopySelec
 /// `SelectedBg` 组合；跳到底部提示的快捷键文本来自
 /// `key_display_text("tui.altScreen.bottom")`，取不到时只显示文案。`copy_selection` 走
 /// 异步剪贴板（要求 `LocalSet`）。主屏分支只构造 `TuiMainScreen`，不注入这些回调。
-pub fn create_interactive_tui(options: InteractiveTuiOptions) -> Rc<RefCell<InteractiveRenderer>> {
+pub fn create_interactive_tui(
+    mut options: InteractiveTuiOptions,
+) -> Rc<RefCell<InteractiveRenderer>> {
     let terminal: Box<dyn Terminal> = options
         .terminal
+        .take()
         .unwrap_or_else(crate::interactive_mode::terminal_runtime::fallback_process_terminal);
-    let renderer = match options.tui_mode {
+    let renderer = create_renderer(Rc::new(RefCell::new(terminal)), options);
+    Rc::new(RefCell::new(renderer))
+}
+
+pub(crate) fn create_renderer(
+    terminal: Rc<RefCell<Box<dyn Terminal>>>,
+    options: InteractiveTuiOptions,
+) -> InteractiveRenderer {
+    match options.tui_mode {
         TuiMode::Fullscreen => {
             let style_search_match = |text: &str| {
                 bg(
@@ -875,7 +886,7 @@ pub fn create_interactive_tui(options: InteractiveTuiOptions) -> Rc<RefCell<Inte
             let open_url: OpenUrlFn = Rc::new(|url: &str| open_browser(url));
             let copy_selection: kiana_tui::alt_screen::CopySelectionFn =
                 Rc::new(copy_selection_to_clipboard);
-            InteractiveRenderer::Fullscreen(TuiAltScreen::new(
+            InteractiveRenderer::Fullscreen(TuiAltScreen::with_shared_terminal(
                 terminal,
                 Some(options.show_hardware_cursor),
                 Some(options.log_directory),
@@ -897,13 +908,12 @@ pub fn create_interactive_tui(options: InteractiveTuiOptions) -> Rc<RefCell<Inte
                 },
             ))
         }
-        TuiMode::Regular => InteractiveRenderer::Regular(TuiMainScreen::with_options(
+        TuiMode::Regular => InteractiveRenderer::Regular(TuiMainScreen::with_shared_terminal(
             terminal,
             Some(options.show_hardware_cursor),
             Some(options.log_directory),
         )),
-    };
-    Rc::new(RefCell::new(renderer))
+    }
 }
 
 /// `createInteractiveTuiReference(getTui)`：始终转发到当前渲染器的稳定 TUI 句柄。

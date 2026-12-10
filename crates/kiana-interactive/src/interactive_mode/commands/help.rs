@@ -48,7 +48,9 @@ pub(super) const FULLSCREEN_HOTKEYS: &[(&str, &str)] = &[
 ];
 
 pub(super) const MODEL_PICKER_HOTKEYS: &[(&str, &str)] = &[
+    ("Tab / Shift+Tab", "Cycle effort forward or backward"),
     ("Alt+U", "Toggle Ultra effort when supported"),
+    ("Alt+S", "Switch between all and scoped models in /model"),
     ("Ctrl+D", "Discover provider models"),
     ("Ctrl+P", "Run preflight for the selected model"),
 ];

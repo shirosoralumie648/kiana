@@ -6,12 +6,13 @@ use std::path::Path;
 
 use kiana_config::settings::audit::{self, ACTOR_CLI, AuditAction, AuditResult, ConfigAuditEntry};
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers, LayerLoadError};
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::schema_meta::{generate_settings_schema, settings_schema_json};
 use kiana_config::settings::strict::{
     Severity, StrictDiagnostic, StrictDiagnosticKind, suggest_nearest_key,
 };
 use kiana_config::settings::{
-    ConfigLayersError, ConfigPaths, FileSettingsStorage, FingerprintExpectation, KeyValueInfo,
+    ConfigLayersError, ConfigPaths, FileSettingsStorage, FingerprintExpectation,
     PROJECT_NOT_TRUSTED_WRITE_MESSAGE, SettingsManager, SettingsManagerCreateOptions,
     SettingsScope, SettingsValueError, split_settings_key_path,
 };
@@ -21,6 +22,9 @@ use serde_json::{Map, Value, json};
 
 use crate::cli::Output;
 use crate::package_manager_cli::PackageCommandRuntimeOptions;
+
+mod layers;
+use layers::{EXPLAIN_LAYERS, layer_visible, read_key};
 
 /// 未接管的参数继续交给备份、回滚和资源配置入口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +249,14 @@ pub fn handle_settings_subcommand(
     args: &[String],
     options: &PackageCommandRuntimeOptions,
 ) -> SettingsCommandOutcome {
+    handle_settings_subcommand_with_policy(args, options, SettingsLoadPolicy::default())
+}
+
+pub(crate) fn handle_settings_subcommand_with_policy(
+    args: &[String],
+    options: &PackageCommandRuntimeOptions,
+    policy: SettingsLoadPolicy,
+) -> SettingsCommandOutcome {
     let [config, command, args @ ..] = args else {
         return SettingsCommandOutcome::NotHandled;
     };
@@ -270,9 +282,15 @@ pub fn handle_settings_subcommand(
     let json_output = flags().any(|arg| arg == "--json");
     let result = if matches!(command, Command::Schema) {
         run_schema(args, options)
+    } else if command.is_write() && policy.read_only {
+        Err(CommandError::new(
+            1,
+            "read-only",
+            "settings are read-only (--no-config)",
+        ))
     } else {
         match parse_args(command, args) {
-            Ok(args) => run_command(args, options, json_output),
+            Ok(args) => run_command(args, options, json_output, policy),
             Err(error) => {
                 if command.is_write() {
                     let entry = ConfigAuditEntry::new(
@@ -385,17 +403,20 @@ fn run_command(
     args: CommandArgs<'_>,
     options: &PackageCommandRuntimeOptions,
     json_output: bool,
+    policy: SettingsLoadPolicy,
 ) -> Result<i32, CommandError> {
-    let project_trusted = args.approve
-        || ProjectTrustStore::new(&options.agent_dir)
-            .get(&options.cwd)
-            .map_err(|error| {
-                CommandError::new(1, "io", format!("无法读取项目信任记录：{error}"))
-            })?
-            == Some(true);
-    let settings = SettingsManager::create_with_options(
+    let project_trusted = !policy.skip_user_project_local
+        && (args.approve
+            || ProjectTrustStore::new(&options.agent_dir)
+                .get(&options.cwd)
+                .map_err(|error| {
+                    CommandError::new(1, "io", format!("无法读取项目信任记录：{error}"))
+                })?
+                == Some(true));
+    let settings = SettingsManager::create_with_policy_and_options(
         &options.cwd,
         &options.agent_dir,
+        policy,
         SettingsManagerCreateOptions {
             project_trusted: Some(project_trusted),
         },
@@ -544,37 +565,6 @@ fn print_explanation(result: &Value, output: &Output) {
     if let Some(link) = result["docLink"].as_str() {
         output.write_line_stdout(&format!("设置文档 {link}"));
     }
-}
-
-const EXPLAIN_LAYERS: [(ConfigLayerSource, SettingsScope); 9] = [
-    (ConfigLayerSource::Builtin, SettingsScope::Builtin),
-    (ConfigLayerSource::System, SettingsScope::System),
-    (ConfigLayerSource::Managed, SettingsScope::Managed),
-    (ConfigLayerSource::Enterprise, SettingsScope::Enterprise),
-    (ConfigLayerSource::User, SettingsScope::Global),
-    (ConfigLayerSource::Project, SettingsScope::Project),
-    (ConfigLayerSource::Local, SettingsScope::Local),
-    (ConfigLayerSource::CliFlag, SettingsScope::CliFlag),
-    (ConfigLayerSource::Session, SettingsScope::Session),
-];
-
-fn layer_visible(settings: &SettingsManager, scope: SettingsScope) -> bool {
-    settings.is_project_trusted() || !matches!(scope, SettingsScope::Project | SettingsScope::Local)
-}
-
-fn read_key(settings: &SettingsManager, key: &str, scope: Option<SettingsScope>) -> KeyValueInfo {
-    // 单层查询可以直接读文件，CLI 要先应用与合并查询相同的信任结论。
-    if scope.is_some_and(|scope| !layer_visible(settings, scope)) {
-        return KeyValueInfo {
-            key: key.to_owned(),
-            value: None,
-            origin: None,
-            scope,
-            file: None,
-            fingerprint: None,
-        };
-    }
-    settings.get_key_info(key, scope)
 }
 
 fn get(settings: &SettingsManager, key: &str, scope: Option<SettingsScope>) -> Value {

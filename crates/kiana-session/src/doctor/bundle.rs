@@ -7,6 +7,7 @@ use kiana_ai::env_api_keys::{find_env_keys, get_api_key_env_vars};
 use kiana_ai::providers::catalog::provider_ids;
 use kiana_config::settings::ConfigLayerView;
 use kiana_config::settings::env_registry::{env_internal_family, env_registry};
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_core::redact::{RedactionSummary, is_literal_secret, redact, redact_with_homes};
 use kiana_core::zip::{ZipEntry, create_zip_archive, write_zip_archive};
 use serde_json::{Value, json};
@@ -16,8 +17,8 @@ use super::error_codes::{IDE_LOCAL_CODES, doctor_codes, for_check, from_log_line
 use super::health::{LspHealth, lsp_health, sidecar_check};
 use super::logs::RecentLogs;
 use super::{
-    Check, CheckStatus, TerminalInfo, collect_bundle_layers, collect_checks_and_config,
-    collect_config_checks, diagnostic_env_snapshot, summarize,
+    Check, CheckStatus, TerminalInfo, collect_checks_and_config, collect_config_checks,
+    collect_config_layers_with_policy, diagnostic_env_snapshot, summarize,
 };
 
 const MANIFEST: &str = "manifest.json";
@@ -39,13 +40,22 @@ impl Bundle {
 
     /// Collect an offline bundle, also masking explicit runtime credentials.
     pub async fn collect_with_secrets(agent_dir: &Path, cwd: &Path, secrets: &[&str]) -> Self {
+        Self::collect_with_policy(agent_dir, cwd, secrets, SettingsLoadPolicy::default()).await
+    }
+
+    pub async fn collect_with_policy(
+        agent_dir: &Path,
+        cwd: &Path,
+        secrets: &[&str],
+        policy: SettingsLoadPolicy,
+    ) -> Self {
         let environment = diagnostic_env_snapshot();
         let provider_credentials: BTreeSet<_> = provider_ids()
             .iter()
             .filter_map(|provider| get_api_key_env_vars(provider))
             .flatten()
             .collect();
-        let layers = collect_bundle_layers(agent_dir, cwd);
+        let layers = collect_config_layers_with_policy(agent_dir, cwd, policy);
         let stored = Credentials::collect(
             agent_dir,
             cwd,
@@ -94,7 +104,7 @@ impl Bundle {
             .iter()
             .filter(|provider| find_env_keys(provider, None).is_some())
             .count();
-        let (mut checks, config) = collect_checks_and_config(agent_dir, cwd, true).await;
+        let (mut checks, config) = collect_checks_and_config(agent_dir, cwd, true, policy).await;
         if let Some(auth) = checks.iter_mut().find(|check| check.name == "auth")
             && auth.status == CheckStatus::Warn
             && environment_providers > 0

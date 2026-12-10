@@ -1,5 +1,4 @@
 use super::mcp_permissions::McpPermissionSession;
-use super::mcp_permissions::prepare_mcp_extension;
 use super::permissions::apply_planning_overrides;
 use super::support::js_truthy;
 use crate::cli::args::Args;
@@ -203,7 +202,7 @@ pub(super) struct StartupMode {
 pub(super) fn prepare_startup_mode(
     parsed: &Args,
     cli_layer: Option<&Arc<ConfigLayer>>,
-    mut extension_factories: Vec<InlineExtension>,
+    extension_factories: Vec<InlineExtension>,
     output: &Output,
 ) -> CliResult<StartupMode> {
     // 在创建会话之前校验结构化输出和审批参数，并绑定末条消息文件。
@@ -236,10 +235,7 @@ pub(super) fn prepare_startup_mode(
             output.write_line_stderr(&error.error_line());
             CliExit::new(1)
         })?;
-    let mcp_permission_session = mcp_permission_tool.map(|_| {
-        prepare_mcp_extension(&mut extension_factories);
-        Arc::new(Mutex::new(None))
-    });
+    let mcp_permission_session = mcp_permission_tool.map(|_| Arc::new(Mutex::new(None)));
 
     // 14. 模式判定与 stdout 接管。
     //

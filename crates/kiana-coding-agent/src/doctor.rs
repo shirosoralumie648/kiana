@@ -5,6 +5,7 @@ mod command;
 pub use command::{
     is_doctor_command, render_headless_doctor, run_doctor_command, run_doctor_for_headless,
 };
+pub(crate) use command::{render_headless_doctor_with_policy, run_doctor_command_with_policy};
 pub use kiana_session::doctor::{
     AuthState, Check, CheckStatus, ConfigFileState, CrashState, MIN_FREE_DISK_BYTES, ModelsState,
     PathInfo, SandboxCheck, SettingsProbe, Summary, TerminalInfo, UpdateProbe, Writability,

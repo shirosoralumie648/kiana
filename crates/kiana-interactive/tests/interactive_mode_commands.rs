@@ -1274,6 +1274,13 @@ async fn model_settings_preserve_drafts_and_apply_supported_ultra_effort() {
         let rendered = fixture.mode.test_selector_render_text();
         assert!(rendered.contains("模型设置"), "{rendered}");
         assert!(rendered.contains("不支持 Ultra"), "{rendered}");
+        assert!(rendered.contains("ultra-test-model"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1bs");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(!rendered.contains("ultra-test-model"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1bs");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("ultra-test-model"), "{rendered}");
         fixture.mode.test_ui_handle_input("\x1b[A");
         let rendered = fixture.mode.test_selector_render_text();
         assert!(rendered.contains("Ultra 已关闭"), "{rendered}");
@@ -1290,10 +1297,14 @@ async fn model_settings_preserve_drafts_and_apply_supported_ultra_effort() {
         assert!(rendered.contains("Ultra 已关闭"), "{rendered}");
         let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
         assert!(visible.contains("思考强度  高"), "{rendered}");
-        fixture.mode.test_ui_handle_input("\x1bt");
+        fixture.mode.test_ui_handle_input("\t");
         let rendered = fixture.mode.test_selector_render_text();
         let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
         assert!(visible.contains("思考强度  极高"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1b[Z");
+        let rendered = fixture.mode.test_selector_render_text();
+        let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
+        assert!(visible.contains("思考强度  高"), "{rendered}");
         fixture.mode.test_ui_handle_input("\x1bu");
         fixture.mode.test_ui_handle_input("\r");
         common::yield_tasks(40).await;
@@ -1326,6 +1337,58 @@ async fn model_settings_preserve_drafts_and_apply_supported_ultra_effort() {
             Some(Xhigh)
         );
         assert_eq!(settings.get_default_thinking_level(), Some(High));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sessions_purge_scans_the_active_custom_session_directory() {
+    use std::fs::{self, File};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use kiana_session_core::session_manager::SessionManager;
+
+    let _theme = theme();
+    common::run_local(async {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_string_lossy().into_owned();
+        let custom = workspace.path().join("custom-sessions");
+        let configured = workspace.path().join("inactive-settings-directory");
+        let manager = SessionManager::create(&cwd, custom.to_str(), None).unwrap();
+        let mut fixture = fixture_with(common::RuntimeHostOptions {
+            cwd: Some(cwd.clone()),
+            session_manager: Some(manager),
+            agent_settings: Some(serde_json::json!({"sessionDir": configured})),
+            ..Default::default()
+        })
+        .await;
+        fixture.mode.init().await;
+        let stale = custom.join("stale.jsonl");
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "stale",
+            "cwd": cwd,
+            "timestamp": "2020-01-01T00:00:00Z",
+        });
+        fs::write(&stale, format!("{}\n", kiana_json::stringify(&header))).unwrap();
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        fixture
+            .mode
+            .test_dispatch_submit("/sessions purge --dry-run");
+        common::yield_tasks(20).await;
+
+        let text = fixture.mode.chat_render_text();
+        assert!(
+            text.contains("Session purge dry run. 1 candidate(s)."),
+            "{text}"
+        );
+        assert!(stale.exists());
     })
     .await;
 }
@@ -1565,12 +1628,20 @@ async fn permissions_workspace_revokes_only_the_single_source_and_updates_the_se
         std::fs::write(&local, settings.to_string()).unwrap();
         let mut fixture = fixture_with(common::RuntimeHostOptions {
             cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            project_trusted: true,
             ..Default::default()
         })
         .await;
         fixture.mode.init().await;
         let session = fixture.mode.session();
         session.add_permission_directories([shared.path().to_path_buf()]);
+        assert!(
+            session
+                .permission_policy()
+                .unwrap()
+                .workspace_roots
+                .contains(&removable.path().to_path_buf())
+        );
 
         fixture.mode.test_dispatch_submit("/permissions");
         for key in ["\t", "\t", "\t", "\x1b[B", "\x1b[B", "\x1b[3~", "y"] {

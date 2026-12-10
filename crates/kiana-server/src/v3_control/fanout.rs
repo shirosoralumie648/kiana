@@ -18,6 +18,7 @@ use super::traits::{Fact, ProtocolResult, wire_error};
 
 const COALESCE_WINDOW_MS: u64 = 30_000;
 const COALESCE_MAX_ENTRIES: usize = 20;
+const SNAPSHOT_REF: &str = "foreground.snapshot";
 
 #[derive(Clone)]
 struct Queued {
@@ -52,7 +53,28 @@ struct Client {
 }
 
 impl Client {
-    fn push(&self, queued: Queued, snapshot_ref: &str) {
+    fn pause(&self, queue: &mut Queue, dropped_from_seq: u64, watermark: u64) {
+        queue.stats.dropped_delta_count += queue
+            .pending
+            .drain(..)
+            .filter(|event| event.delta)
+            .map(|event| event.entries as u64)
+            .sum::<u64>();
+        queue.stats.resync_count += 1;
+        queue.stats.paused = true;
+        queue.overflow = Some(Arc::new(session_event(
+            "overflow",
+            watermark,
+            json!(Overflow {
+                dropped_from_seq,
+                resnapshot_required: true,
+                snapshot_ref: SNAPSHOT_REF.into(),
+            }),
+        )));
+        self.notify.notify_one();
+    }
+
+    fn push(&self, queued: Queued) {
         let mut queue = crate::lock_unpoisoned(&self.queue);
         if queue.stats.paused {
             if queued.delta {
@@ -100,31 +122,13 @@ impl Client {
         if queue.pending.len() == self.capacity {
             if queued.delta {
                 queue.stats.dropped_delta_count += queued.entries as u64;
-                return;
             }
-            if let Some(index) = queue.pending.iter().position(|record| record.delta) {
-                let dropped = queue.pending.remove(index).expect("queued delta exists");
-                queue.stats.dropped_delta_count += dropped.entries as u64;
-            } else {
-                let dropped_from_seq = queue
-                    .pending
-                    .front()
-                    .map_or(queued.first_seq, |first| first.first_seq);
-                queue.pending.clear();
-                queue.stats.resync_count += 1;
-                queue.stats.paused = true;
-                queue.overflow = Some(Arc::new(session_event(
-                    "overflow",
-                    queued.event.seq,
-                    json!(Overflow {
-                        dropped_from_seq,
-                        resnapshot_required: true,
-                        snapshot_ref: snapshot_ref.into(),
-                    }),
-                )));
-                self.notify.notify_one();
-                return;
-            }
+            let dropped_from_seq = queue
+                .pending
+                .front()
+                .map_or(queued.first_seq, |first| first.first_seq);
+            self.pause(&mut queue, dropped_from_seq, queued.event.seq);
+            return;
         }
         queue.pending.push_back(queued);
         self.notify.notify_one();
@@ -177,6 +181,16 @@ struct State {
     clients: HashMap<String, std::sync::Weak<Client>>,
 }
 
+impl State {
+    fn has_gap(&self, since: u64) -> bool {
+        since < self.seq
+            && self
+                .history
+                .front()
+                .is_none_or(|event| since + 1 < event.first_seq)
+    }
+}
+
 /// Retains sequenced events and distributes them to bounded client queues.
 pub struct Fanout {
     state: Mutex<State>,
@@ -207,13 +221,7 @@ impl Fanout {
     ) -> ProtocolResult<Subscription> {
         let mut state = crate::lock_unpoisoned(&self.state);
         self.prune(&mut state, now_ms);
-        if since > state.seq
-            || (since < state.seq
-                && state
-                    .history
-                    .front()
-                    .is_none_or(|event| since + 1 < event.first_seq))
-        {
+        if since > state.seq || state.has_gap(since) {
             return Err(wire_error(ErrorCode::SeqGap));
         }
         let client = Arc::new(Client {
@@ -222,7 +230,7 @@ impl Fanout {
             notify: Notify::new(),
         });
         for queued in state.history.iter().filter(|event| event.event.seq > since) {
-            client.push(queued.clone(), "foreground.snapshot");
+            client.push(queued.clone());
         }
         state
             .clients
@@ -238,14 +246,19 @@ impl Fanout {
     }
 
     /// Resets delivery for a client after sending a snapshot at the supplied sequence.
-    pub fn resnapshot(&self, client_id: &str, seq: u64) {
-        let state = crate::lock_unpoisoned(&self.state);
+    pub fn resnapshot(&self, client_id: &str, seq: u64, now_ms: u64) {
+        let mut state = crate::lock_unpoisoned(&self.state);
+        self.prune(&mut state, now_ms);
         if let Some(client) = state
             .clients
             .get(client_id)
             .and_then(std::sync::Weak::upgrade)
         {
             let mut queue = crate::lock_unpoisoned(&client.queue);
+            if state.has_gap(seq) {
+                client.pause(&mut queue, seq + 1, state.seq);
+                return;
+            }
             let paused = queue.stats.paused;
             queue.pending.retain(|event| event.event.seq > seq);
             queue.overflow = None;
@@ -254,7 +267,7 @@ impl Fanout {
             // A paused client may have missed facts generated while its snapshot was building.
             if paused {
                 for queued in state.history.iter().filter(|event| event.event.seq > seq) {
-                    client.push(queued.clone(), "foreground.snapshot");
+                    client.push(queued.clone());
                 }
             }
         }
@@ -362,7 +375,7 @@ impl Fanout {
         self.prune(&mut state, now_ms);
         state.clients.retain(|_, weak| {
             if let Some(client) = weak.upgrade() {
-                client.push(queued.clone(), "foreground.snapshot");
+                client.push(queued.clone());
                 true
             } else {
                 false

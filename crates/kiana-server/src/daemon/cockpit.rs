@@ -452,6 +452,7 @@ mod tests {
         assert_eq!(page.events.len(), 3);
         for (event, status) in page.events.iter().take(2).zip(["running", "ok"]) {
             let data = super::super::local_event(event).unwrap();
+            crate::daemon::assert_local_ide_event_contract(&data);
             assert_eq!(data["type"], "cockpit.exec_cell");
             assert_eq!(data["cell_id"], "read-1");
             assert_eq!(data["run_id"], "run-1");
@@ -460,6 +461,7 @@ mod tests {
             assert!(!event.json().contains("secret"));
         }
         let decision = super::super::local_event(&page.events[2]).unwrap();
+        crate::daemon::assert_local_ide_event_contract(&decision);
         assert_eq!(decision["type"], "cockpit.decision");
         assert_eq!(decision["decision_id"], "decision-1");
         assert_eq!(decision["steerable"], true);

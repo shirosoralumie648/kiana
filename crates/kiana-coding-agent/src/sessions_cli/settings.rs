@@ -5,16 +5,19 @@ use kiana_config::settings::{
 };
 use kiana_config::trust::manager::ProjectTrustStore;
 
-pub(crate) fn read_only_settings(cwd: &str, agent_dir: &Path) -> SettingsManager {
+pub(crate) fn read_only_settings(
+    cwd: &str,
+    agent_dir: &Path,
+    mut policy: SettingsLoadPolicy,
+) -> SettingsManager {
     let agent_dir = agent_dir.to_string_lossy();
-    let project_trusted = matches!(ProjectTrustStore::new(&agent_dir).get(cwd), Ok(Some(true)));
+    let project_trusted = !policy.skip_user_project_local
+        && matches!(ProjectTrustStore::new(&agent_dir).get(cwd), Ok(Some(true)));
+    policy.read_only = true;
     SettingsManager::create_with_policy_and_options(
         cwd,
         &agent_dir,
-        SettingsLoadPolicy {
-            read_only: true,
-            ..SettingsLoadPolicy::default()
-        },
+        policy,
         SettingsManagerCreateOptions {
             project_trusted: Some(project_trusted),
         },

@@ -174,7 +174,7 @@ fn probe_settings_respects_trust() {
         if decision.is_some() {
             trust.set(cwd.to_str().unwrap(), decision).unwrap();
         }
-        let (probe, layers) = probe_settings_and_layers(&agent_dir, &cwd);
+        let (probe, layers) = probe_settings_and_layers(&agent_dir, &cwd, Default::default());
         let merged = layers.resolve().unwrap();
         assert_eq!(probe.project_trusted, decision == Some(true));
         assert_eq!(

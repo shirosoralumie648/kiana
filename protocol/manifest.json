@@ -1947,7 +1947,7 @@
     },
     "approval.decided": {
       "kind": "event",
-      "scope": "work",
+      "scope": "both",
       "category": "fact",
       "since": 3,
       "payload": "ApprovalDecided",
@@ -1955,7 +1955,7 @@
     },
     "approval.expired": {
       "kind": "event",
-      "scope": "work",
+      "scope": "both",
       "category": "fact",
       "since": 3,
       "payload": "ApprovalCas",
@@ -1963,7 +1963,7 @@
     },
     "approval.grant_revoked": {
       "kind": "event",
-      "scope": "work",
+      "scope": "both",
       "category": "fact",
       "since": 3,
       "payload": "ApprovalGrantRevoked",

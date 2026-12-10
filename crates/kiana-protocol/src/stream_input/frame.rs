@@ -26,6 +26,8 @@ pub enum StreamInputFrame {
 pub struct UserInputFrame {
     /// Client-defined ID to correlate this input with its events and result.
     pub query_id: Option<String>,
+    /// JSON Schema requested for the response to this turn.
+    pub json_schema: Option<Value>,
     /// Plain text or an ordered list of content blocks.
     pub content: UserInputContent,
 }
@@ -127,13 +129,24 @@ impl UserInputFrame {
                 .into());
             }
         };
-        Ok(Self { query_id, content })
+        let json_schema = value
+            .get("json_schema")
+            .filter(|schema| !schema.is_null())
+            .cloned();
+        Ok(Self {
+            query_id,
+            json_schema,
+            content,
+        })
     }
 
     fn to_json_value(&self) -> Value {
         let mut value = json!({ "type": "user" });
         if let Some(query_id) = &self.query_id {
             value["query_id"] = query_id.as_str().into();
+        }
+        if let Some(schema) = &self.json_schema {
+            value["json_schema"] = schema.clone();
         }
         value["message"] = json!({ "role": "user", "content": self.content });
         value

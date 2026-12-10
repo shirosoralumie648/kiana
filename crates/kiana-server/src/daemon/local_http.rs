@@ -439,10 +439,9 @@ impl DaemonServer {
             .iter()
             .filter_map(|event| local_event(event).or_else(|| event.payload().ok()))
             .collect();
-        let since = page.events.last().map_or(0, |event| event.seq());
         json_status(
             StatusCode::OK,
-            &json!({"events": events, "since": since, "has_more": page.has_more}),
+            &json!({"events": events, "since": page.since, "has_more": page.has_more}),
         )
     }
 }

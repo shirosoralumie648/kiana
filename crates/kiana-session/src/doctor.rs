@@ -61,7 +61,8 @@ mod system_checks;
 pub use bundle::{Bundle, export_error};
 pub use config_checks::{
     AuthState, ConfigFileState, ModelsState, SettingsProbe, collect_config_checks,
-    collect_config_layers, evaluate_auth, evaluate_config_file, evaluate_models, probe_settings,
+    collect_config_layers, collect_config_layers_with_policy, evaluate_auth, evaluate_config_file,
+    evaluate_models, probe_settings,
 };
 pub use environment::{
     TerminalInfo, diagnostic_env_snapshot, evaluate_terminal, render_environment, version_check,
@@ -78,8 +79,9 @@ pub use system_checks::{
     resolve_session_dir,
 };
 
-use config_checks::{collect_bundle_layers, probe_auth, probe_models, probe_settings_and_layers};
+use config_checks::{probe_auth, probe_models, probe_settings_and_layers};
 use environment::non_empty_env;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use protocol_fixture::probe_work_protocol_fixture;
 use system_checks::{free_bytes, probe_crashes, probe_sandbox};
 
@@ -96,29 +98,43 @@ pub async fn collect_checks_with_offline(
     cwd: &Path,
     offline: bool,
 ) -> Vec<Check> {
-    collect_checks_and_config(agent_dir, cwd, offline).await.0
+    collect_checks_with_policy(agent_dir, cwd, offline, SettingsLoadPolicy::default()).await
+}
+
+pub async fn collect_checks_with_policy(
+    agent_dir: &Path,
+    cwd: &Path,
+    offline: bool,
+    policy: SettingsLoadPolicy,
+) -> Vec<Check> {
+    collect_checks_and_config(agent_dir, cwd, offline, policy)
+        .await
+        .0
 }
 
 async fn collect_checks_and_config(
     agent_dir: &Path,
     cwd: &Path,
     offline: bool,
+    policy: SettingsLoadPolicy,
 ) -> (Vec<Check>, ConfigLayers) {
     let mut checks = Vec::new();
     checks.push(version_check());
     checks.push(evaluate_terminal(&TerminalInfo::detect()));
 
-    let (settings, config_layers) = probe_settings_and_layers(agent_dir, cwd);
-    checks.push(evaluate_config_file(
-        "settings.global",
-        &agent_dir.join("settings.json"),
-        &settings.global,
-    ));
-    checks.push(evaluate_config_file(
-        "settings.project",
-        &cwd.join(".kiana").join("settings.json"),
-        &settings.project,
-    ));
+    let (settings, config_layers) = probe_settings_and_layers(agent_dir, cwd, policy);
+    if !policy.skip_user_project_local {
+        checks.push(evaluate_config_file(
+            "settings.global",
+            &agent_dir.join("settings.json"),
+            &settings.global,
+        ));
+        checks.push(evaluate_config_file(
+            "settings.project",
+            &cwd.join(".kiana").join("settings.json"),
+            &settings.project,
+        ));
+    }
 
     let models_path = agent_dir.join("models.json");
     let models_state = probe_models(&models_path).await;

@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use kiana_core::config::get_agent_dir;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
+use kiana_core::config::{get_agent_dir, offline_override_enabled};
 
 use crate::cli::{CliResult, Output};
 
 use kiana_session::doctor::{
-    Bundle, CheckStatus, collect_checks_with_offline, collect_config_checks, collect_config_layers,
-    diagnostic_env_snapshot, exit_code, export_error, render_environment,
-    render_json_report_with_config, render_report,
+    Bundle, CheckStatus, collect_checks_with_policy, collect_config_checks,
+    collect_config_layers_with_policy, diagnostic_env_snapshot, exit_code, export_error,
+    render_environment, render_json_report_with_config, render_report,
 };
 
 const DOCTOR_USAGE: &str =
@@ -46,7 +47,21 @@ pub fn is_doctor_command(args: &[String]) -> bool {
 
 /// 执行 `kiana doctor`。调用方必须先用 [`is_doctor_command`] 判断。
 pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i32> {
-    match render_doctor(args.get(1..).unwrap_or_default(), is_doctor_command(args)).await {
+    run_doctor_command_with_policy(args, SettingsLoadPolicy::default(), output).await
+}
+
+pub(crate) async fn run_doctor_command_with_policy(
+    args: &[String],
+    policy: SettingsLoadPolicy,
+    output: &Output,
+) -> CliResult<i32> {
+    match render_doctor(
+        args.get(1..).unwrap_or_default(),
+        is_doctor_command(args),
+        policy,
+    )
+    .await
+    {
         Ok((report, code)) => {
             output.write_stdout(&report);
             Ok(code)
@@ -61,10 +76,21 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
 /// Render doctor with arguments after the command name. Success contains the exact stdout bytes
 /// and exit code (including failed health checks). Usage errors are returned for stderr.
 pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), String> {
-    render_doctor(rest, false).await
+    render_headless_doctor_with_policy(rest, SettingsLoadPolicy::default()).await
 }
 
-async fn render_doctor(rest: &[String], allow_export: bool) -> Result<(String, i32), String> {
+pub(crate) async fn render_headless_doctor_with_policy(
+    rest: &[String],
+    policy: SettingsLoadPolicy,
+) -> Result<(String, i32), String> {
+    render_doctor(rest, false, policy).await
+}
+
+async fn render_doctor(
+    rest: &[String],
+    allow_export: bool,
+    policy: SettingsLoadPolicy,
+) -> Result<(String, i32), String> {
     let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
     let show_environment = rest.iter().any(|arg| arg == "--env");
     if rest.iter().any(|arg| {
@@ -81,7 +107,7 @@ async fn render_doctor(rest: &[String], allow_export: bool) -> Result<(String, i
         }
         let agent_dir = get_agent_dir();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let bundle = Bundle::collect(&agent_dir, &cwd).await;
+        let bundle = Bundle::collect_with_policy(&agent_dir, &cwd, &[], policy).await;
         return match mode {
             BundleMode::Preview => Ok((
                 format!("{}\n", kiana_json::js_object::stringify(&bundle.preview())),
@@ -114,9 +140,9 @@ async fn render_doctor(rest: &[String], allow_export: bool) -> Result<(String, i
 
     let agent_dir = get_agent_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let offline = rest.iter().any(|arg| arg == "--offline");
-    let checks = collect_checks_with_offline(&agent_dir, &cwd, offline).await;
-    let layers = collect_config_layers(&cwd);
+    let offline = offline_override_enabled() || rest.iter().any(|arg| arg == "--offline");
+    let checks = collect_checks_with_policy(&agent_dir, &cwd, offline, policy).await;
+    let layers = collect_config_layers_with_policy(&agent_dir, &cwd, policy);
     let config_checks = collect_config_checks(&agent_dir);
     let strict_failure = rest.iter().any(|arg| arg == "--strict")
         && checks

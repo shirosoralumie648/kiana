@@ -8,6 +8,7 @@ import stat
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 import weakref
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +30,11 @@ from kiana_sdk import (  # noqa: E402
     KianaOptions,
     KianaPermissionError,
     KianaProcessExitError,
+    KianaProtocolError,
     KianaTimeoutError,
     KianaUnsupportedProtocolError,
     PermissionOutcome,
+    ResultObject,
     TextBlock,
     ToolCallOutput,
     VersionRange,
@@ -39,6 +42,7 @@ from kiana_sdk import (  # noqa: E402
     build_cli_args,
     validate_options,
 )
+from kiana_sdk.errors import to_ci_exit_code  # noqa: E402
 
 FAKE_SCRIPT = Path(__file__).resolve().parent / "fake_kiana.py"
 
@@ -57,6 +61,42 @@ def fixture_options(mode: str, **kwargs: object) -> KianaOptions:
 
 
 class KianaPythonSdkTests(unittest.TestCase):
+    def test_nonfinite_outbound_json_is_rejected_without_sending_a_turn(self) -> None:
+        with KianaClient.connect(fixture_options("structured")) as session:
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(KianaConfigError, "outbound JSON"):
+                        build_cli_args(KianaOptions(json_schema={"const": value}))
+                    with self.assertRaisesRegex(KianaConfigError, "outbound JSON"):
+                        session.query("invalid", json_schema={"const": value})
+            result = session.query("valid", json_schema={"type": "object"}).result(timeout=1.0)
+            self.assertFalse(result.is_error)
+
+    def test_inbound_frame_handler_error_fails_active_turn_and_session(self) -> None:
+        session = KianaClient.connect(fixture_options("malformed_result"))
+        query = session.query("malformed reply")
+        with self.assertRaisesRegex(KianaProtocolError, "Failed to process inbound frame"):
+            query.result(timeout=1.0)
+        with self.assertRaisesRegex(KianaProtocolError, "Failed to process inbound frame"):
+            session.close()
+
+    def test_control_decode_error_releases_the_pending_control(self) -> None:
+        options = fixture_options(
+            "structured",
+            initialize=InitializeRequest(protocol_version=VersionRange("9.0", "9.1")),
+            startup_timeout=2.0,
+        )
+        with patch("kiana_sdk.client.ErrorInfo.from_dict", side_effect=ValueError("invalid error")):
+            with self.assertRaisesRegex(KianaProtocolError, "Failed to process inbound frame"):
+                KianaClient.connect(options)
+
+    def test_boolean_exit_codes_are_not_integers(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.assertIsNone(ResultObject.from_dict({"exit_code": value}).exit_code)
+                self.assertIsNone(to_ci_exit_code(value))
+        self.assertEqual(ResultObject.from_dict({"exit_code": 0}).exit_code, CiExitCode.SUCCESS)
+
     def test_default_read_only_baseline_and_validation_conflicts(self) -> None:
         argv = build_cli_args(KianaOptions())
         self.assertEqual(

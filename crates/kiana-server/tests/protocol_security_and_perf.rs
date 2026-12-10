@@ -98,23 +98,62 @@ fn fanout_coalesces_one_lane_and_reports_fact_overflow() {
     assert_eq!(merged.payload["to_seq"], 20);
     bus.publish(delta(20), "srv", "trace", 20).unwrap();
     assert_eq!(fast.try_recv().unwrap().seq, 21);
-    assert_eq!(slow.stats().dropped_delta_count, 1);
+    assert_eq!(slow.stats().dropped_delta_count, 21);
+    let overflow = slow.try_recv().unwrap();
+    assert_eq!(overflow.event_type, "overflow");
+    assert_eq!(overflow.payload["dropped_from_seq"], 1);
+    assert_eq!(overflow.payload["resnapshot_required"], true);
+    assert!(slow.stats().paused);
     bus.publish(fact(), "srv", "trace", 21).unwrap();
     assert_eq!(fast.try_recv().unwrap().seq, 22);
     bus.publish(fact(), "srv", "trace", 22).unwrap();
     assert_eq!(fast.try_recv().unwrap().seq, 23);
-    let overflow = slow.try_recv().unwrap();
-    assert_eq!(overflow.event_type, "overflow");
-    assert_eq!(overflow.payload["dropped_from_seq"], 22);
-    assert_eq!(overflow.payload["resnapshot_required"], true);
-    assert!(slow.stats().paused);
+    assert!(slow.try_recv().is_none());
     let heartbeat = bus.heartbeat(15_000);
     assert_eq!(heartbeat.seq, bus.watermark());
     assert_eq!(heartbeat.payload["server_time_ms"], 15_000);
-    bus.resnapshot("slow", bus.watermark());
+    bus.resnapshot("slow", bus.watermark(), 23);
     bus.publish(fact(), "srv", "trace", 23).unwrap();
     assert_eq!(slow.try_recv().unwrap().seq, 24);
     assert!(!slow.stats().paused);
+}
+
+#[test]
+fn fanout_requires_resnapshot_before_delivering_a_fact_after_a_pending_delta() {
+    let bus = Fanout::new(Limits::default().event_retention);
+    let client = bus.subscribe("slow", 1, 0, 0).unwrap();
+    bus.publish(delta(0), "srv", "trace", 0).unwrap();
+    bus.publish(fact(), "srv", "trace", 1).unwrap();
+
+    let overflow = client.try_recv().unwrap();
+    assert_eq!(overflow.event_type, "overflow");
+    assert_eq!(overflow.payload["dropped_from_seq"], 1);
+    assert!(client.stats().paused);
+    bus.resnapshot("slow", 1, 1);
+    assert_eq!(client.try_recv().unwrap().seq, 2);
+    assert!(!client.stats().paused);
+}
+
+#[test]
+fn fanout_resnapshot_keeps_clients_paused_when_retained_history_has_a_gap() {
+    let mut retention = Limits::default().event_retention;
+    retention.max_age_ms = 2;
+    let bus = Fanout::new(retention);
+    let client = bus.subscribe("slow", 1, 0, 0).unwrap();
+    bus.publish(fact(), "srv", "trace", 0).unwrap();
+    bus.publish(fact(), "srv", "trace", 1).unwrap();
+    assert_eq!(client.try_recv().unwrap().event_type, "overflow");
+
+    bus.resnapshot("slow", 0, 3);
+    let overflow = client.try_recv().unwrap();
+    assert_eq!(overflow.event_type, "overflow");
+    assert_eq!(overflow.payload["dropped_from_seq"], 1);
+    assert!(client.stats().paused);
+
+    bus.resnapshot("slow", 2, 3);
+    bus.publish(fact(), "srv", "trace", 4).unwrap();
+    assert_eq!(client.try_recv().unwrap().seq, 3);
+    assert!(!client.stats().paused);
 }
 
 fn snapshot(works: usize) -> ForegroundSnapshot {

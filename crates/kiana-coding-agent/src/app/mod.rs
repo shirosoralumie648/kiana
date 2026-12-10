@@ -57,7 +57,7 @@
 //!   `kiana-config`、`kiana-resources` 实现。
 
 use self::bootstrap::run_main;
-use self::subcommands::dispatch_top_level;
+use self::subcommands::{GlobalFlags, dispatch_top_level};
 use crate::cli::args::parse_args;
 use crate::ephemeral::{EphemeralPolicy, EphemeralSessionGuard, ProcessArgs};
 use kiana_core::config::OfflineOverride;
@@ -107,7 +107,8 @@ fn offline_requested(args: &[String]) -> bool {
 /// an async runtime. On platforms where environment mutation is unsafe, no other thread may read
 /// or write the process environment during this call.
 pub unsafe fn configure_offline_process(args: &[String]) -> bool {
-    let offline = offline_requested(args);
+    let (flags, _) = GlobalFlags::parse(args);
+    let offline = flags.offline || offline_requested(args);
     if offline {
         // SAFETY: the caller guarantees exclusive access to the process environment.
         unsafe {
@@ -159,15 +160,17 @@ pub struct MainOptions {
 /// 同样的冲刷纪律（见 `kiana_core::output_guard` 的模块文档：raw stdout 队列不冲刷
 /// 就可能丢失未写出的字节）。
 pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
-    let mut args = ProcessArgs(args);
-    let _offline = offline_requested(&args).then(OfflineOverride::enable);
-    subcommands::normalize_global_flags(&mut args);
-    let ephemeral = EphemeralPolicy::requested(&args);
-    if let Some(code) = dispatch_top_level(&args, ephemeral).await {
+    let args = ProcessArgs(args);
+    let (mut flags, command_args) = GlobalFlags::parse(&args);
+    flags.offline |= offline_requested(&args);
+    flags.ephemeral |= EphemeralPolicy::requested(&args);
+    let _offline = flags.offline.then(OfflineOverride::enable);
+    if let Some(code) = dispatch_top_level(command_args, flags).await {
         return code;
     }
-    let run = Box::pin(run_main(args, options));
-    let result = if ephemeral {
+    let command_offset = args.len() - command_args.len();
+    let run = Box::pin(run_main(args, command_offset, flags, options));
+    let result = if flags.ephemeral {
         EphemeralSessionGuard::default().run(run).await
     } else {
         run.await
@@ -177,7 +180,7 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
         Err(exit) => exit.code,
     };
     // 退出码是排障最常用的一条元数据。
-    if !ephemeral {
+    if !flags.ephemeral {
         kiana_config::logging::log(
             kiana_config::logging::LogLevel::Info,
             "kiana::app",

@@ -19,6 +19,7 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
   const list = createMemo(() => lists().get(spaceId() ?? "") ?? empty);
   const active = createMemo(() => list().works.find(item => item.workId === list().active_work_id));
   let readVersion = 0;
+  let resetVersion = 0;
   let disposed = false;
   onCleanup(() => { disposed = true; });
 
@@ -47,6 +48,7 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
   async function mutate(key: string, run: (space: string, previous: LiveWorkList) => Promise<LiveWorkList>) {
     const space = spaceId();
     if (!space || !ready() || pending()) return false;
+    const version = resetVersion;
     ++readVersion;
     setLoading(undefined);
     setPending(space);
@@ -54,17 +56,18 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
     let success = false;
     try {
       const next = await run(space, list());
+      if (version !== resetVersion) return false;
       if (!disposed) setLists(current => new Map(current).set(space, next));
       success = !disposed && space === spaceId();
       return success;
     } catch (failure) {
       const args = key === "ide.works.command_failed" ? [failure instanceof DaemonError ? failure.code : "—"] : undefined;
-      if (!disposed) setError({ space, key, args });
+      if (!disposed && version === resetVersion) setError({ space, key, args });
       return false;
     } finally {
       if (!disposed) {
         setPending(undefined);
-        if (success) void refresh();
+        if (success || version !== resetVersion) void refresh();
       }
     }
   }
@@ -108,6 +111,7 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
     error: () => error()?.space === spaceId() ? error() : undefined,
     reset() {
       ++readVersion;
+      ++resetVersion;
       setLists(new Map());
       setLoading(undefined);
       setError(undefined);

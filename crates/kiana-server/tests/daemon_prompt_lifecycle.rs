@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{net::SocketAddr, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use kiana_ai::{
@@ -16,7 +17,10 @@ use kiana_config::{
 use kiana_server::{
     EventFeed,
     daemon::{DaemonConfig, DaemonControlOptions, DaemonServer},
-    v3_control::{LiveAdapter, traits::SystemClock},
+    v3_control::{
+        LiveAdapter,
+        traits::{Clock, SystemClock},
+    },
 };
 use kiana_session::{
     agent_session::AgentSession,
@@ -58,13 +62,17 @@ struct DaemonClient {
 
 impl DaemonClient {
     async fn new(session: &AgentSession) -> Self {
+        Self::with_clock(session, Arc::new(SystemClock)).await
+    }
+
+    async fn with_clock(session: &AgentSession, clock: Arc<dyn Clock + Send + Sync>) -> Self {
         let server = DaemonServer::new(EventFeed::new(), DaemonConfig::default())
             .with_live_control(
                 DaemonControlOptions {
                     serve_control: true,
                     ..Default::default()
                 },
-                Arc::new(SystemClock),
+                clock,
                 LiveAdapter::new(session.clone()),
             );
         let code = server.pairing_code().unwrap();
@@ -163,6 +171,15 @@ impl DaemonClient {
     }
 }
 
+#[derive(Default)]
+struct FakeClock(AtomicU64);
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 async fn event(stream: &mut BufReader<DuplexStream>) -> Value {
     let mut length = String::new();
     stream.read_line(&mut length).await.unwrap();
@@ -248,6 +265,44 @@ fn run_sequence(turn: &Value, event: &Value) -> u64 {
     assert_eq!(event["seq"], seq);
     assert_eq!(event["payload"]["turn_id"], turn["result"]["turn_id"]);
     seq
+}
+
+#[tokio::test]
+async fn idle_http_daemon_publishes_focus_expiry() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let session = session(&scratch).await;
+            let work = session
+                .create_work("Exercise idle focus expiry", Vec::new())
+                .await
+                .unwrap();
+            session.set_active_work(Some(work.work_id));
+            let clock = Arc::new(FakeClock::default());
+            let daemon = DaemonClient::with_clock(&session, clock.clone()).await;
+            let mut events = daemon.subscribe().await;
+            let focus = daemon
+                .rpc(
+                    "focus.use",
+                    json!({"work_uid": work.work_uid, "expected_focus_epoch": 0}),
+                )
+                .await;
+            let expiry = focus["result"]["lease_expires_at_ms"]
+                .as_u64()
+                .expect("acquired focus lease");
+            let applied = event_by_type(&mut events, "foreground.delta").await;
+            assert_eq!(applied["payload"]["events"][0]["type"], "focus_changed");
+
+            clock.0.store(expiry, Ordering::SeqCst);
+            let expired = event_by_type(&mut events, "foreground.delta").await;
+            assert_eq!(expired["payload"]["events"][0]["type"], "focus_changed");
+            assert_eq!(
+                expired["payload"]["events"][0]["payload"]["focus"]["resolution"],
+                "none"
+            );
+            session.dispose();
+        })
+        .await;
 }
 
 #[tokio::test]

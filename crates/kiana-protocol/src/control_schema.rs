@@ -3,7 +3,7 @@
 #![allow(dead_code)] // 这些类型仅用于 Schema 生成。
 
 use schemars::{JsonSchema, Schema};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::ErrorInfo;
 use crate::control::{
@@ -216,6 +216,8 @@ pub(super) enum UserInputFrameWire {
     User {
         /// Client-defined ID for this input. Input alias: `queryId`.
         query_id: Option<String>,
+        /// JSON Schema requested for the response to this turn.
+        json_schema: Option<Value>,
         message: RichUserMessageWire,
     },
 }

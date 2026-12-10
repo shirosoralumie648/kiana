@@ -99,6 +99,7 @@ registry! {
     VerifyUpdatePackage(NoParams) => verify_update_package;
     GetDaemonEndpoint(NoParams) => get_daemon_endpoint;
     PickFolder(NoParams) => pick_folder;
+    SaveDiagnosticsBundle(DiagnosticsBundle) => save_diagnostics_bundle;
 }
 
 /// Arguments for requesting the most recent host log lines.
@@ -106,6 +107,13 @@ registry! {
 #[serde(deny_unknown_fields)]
 pub struct LogsTail {
     pub limit: u32,
+}
+
+/// Bytes of the locally exported ZIP, without a client-selected destination.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticsBundle {
+    archive: Vec<u8>,
 }
 
 /// Empty object required for a command without arguments.
@@ -138,6 +146,9 @@ impl ShellCommand {
             Self::GetSyncStatus(_) => backend.get_sync_status(),
             Self::GetDaemonEndpoint(_) => backend.get_daemon_endpoint(),
             Self::PickFolder(_) => crate::folder_picker::pick_folder().map(|path| json!(path)),
+            Self::SaveDiagnosticsBundle(args) => {
+                crate::diagnostics::save(&args.archive).map(|path| json!(path.to_string_lossy()))
+            }
             Self::VerifyUpdatePackage(_) => {
                 let Some(path) = backend.pick_update_file()? else {
                     return Ok(Value::Null);

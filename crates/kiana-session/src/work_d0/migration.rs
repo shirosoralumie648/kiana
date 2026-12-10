@@ -640,7 +640,7 @@ fn adopted_state(
     }
 }
 
-fn terminal_outcome(terminal: &WorkTerminal) -> RunTerminalOutcome {
+pub(crate) fn terminal_outcome(terminal: &WorkTerminal) -> RunTerminalOutcome {
     match terminal {
         WorkTerminal::Success { .. } => RunTerminalOutcome::Success,
         WorkTerminal::Failed { .. } => RunTerminalOutcome::Failed,

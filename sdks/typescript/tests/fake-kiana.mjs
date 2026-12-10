@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import readline from "node:readline";
 
 const args = process.argv.slice(2);
@@ -51,6 +52,10 @@ if (mode === "startup_permission_crash") {
 if (mode === "startup_budget_crash") {
   process.stderr.write("budget limit exceeded\n");
   process.exit(5);
+}
+
+if (mode === "inherited_pipes_stubborn") {
+  process.on("SIGTERM", () => {});
 }
 
 const pmIdx = args.indexOf("--permission-mode");
@@ -130,7 +135,17 @@ async function handleCommonControl(msg) {
     return true;
   }
   if (subtype === "end_session") {
+    if (mode === "inherited_pipes" || mode === "inherited_pipes_stubborn") {
+      const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+      descendant.unref();
+      process.stderr.write(`descendant pid ${descendant.pid}\n`);
+    }
     send({ type: "control_response", response: { subtype: "success", request_id: reqId } });
+    if (mode === "inherited_pipes_stubborn") {
+      return true;
+    }
     process.exit(lastFailed ? 1 : 0);
   }
   return false;
@@ -155,7 +170,17 @@ while (true) {
     delayedInterruptAck = undefined;
   }
 
-  if (mode === "delta_stream") {
+  if (mode === "jsonl_unicode") {
+    const result = JSON.stringify(okResult("left\u2028middle\u2029right"));
+    const data = Buffer.from(`${result.replace(",", ",\r")}\r\n`);
+    const split = data.indexOf(Buffer.from("\u2028")) + 1;
+    process.stdout.write(data.subarray(0, split));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    process.stdout.write(data.subarray(split));
+  } else if (mode === "jsonl_oversized") {
+    // Overflow the negotiated byte limit before writing a line delimiter.
+    process.stdout.write('{"type":"text_delta","delta":"' + "é".repeat(600));
+  } else if (mode === "delta_stream") {
     process.stderr.write("warning: project not trusted\n");
     send({ type: "text_delta", delta: "Hello, " });
     send({

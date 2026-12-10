@@ -60,7 +60,7 @@ use kiana_tui::text::trim_js;
 use serde_json::{Map, Value, json};
 
 mod remote;
-pub(crate) use remote::RemoteLocation;
+pub(crate) use remote::{RemoteLocation, availability_error as remote_availability_error};
 mod help;
 
 pub(crate) use help::pad_end_utf16;
@@ -1265,9 +1265,16 @@ pub fn parse_args(args: &[String]) -> Args {
         }
         result.mode = Some(Mode::Acp);
     }
-    validate_api_key_flags(&mut result);
-    validate_headless_combinations(&mut result);
+    validate_combinations(&mut result);
     result
+}
+
+fn validate_combinations(args: &mut Args) {
+    validate_api_key_flags(args);
+    if let Some(error) = remote_availability_error(args) {
+        push_error(args, error);
+    }
+    validate_headless_combinations(args);
 }
 
 #[cfg(test)]

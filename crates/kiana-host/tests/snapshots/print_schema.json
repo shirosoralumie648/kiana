@@ -9987,7 +9987,7 @@
       "name": "approval.decided",
       "schema": {
         "kind": "event",
-        "scope": "work",
+        "scope": "both",
         "category": "fact",
         "since": 3,
         "payload": "ApprovalDecided",
@@ -9998,7 +9998,7 @@
       "name": "approval.expired",
       "schema": {
         "kind": "event",
-        "scope": "work",
+        "scope": "both",
         "category": "fact",
         "since": 3,
         "payload": "ApprovalCas",
@@ -10009,7 +10009,7 @@
       "name": "approval.grant_revoked",
       "schema": {
         "kind": "event",
-        "scope": "work",
+        "scope": "both",
         "category": "fact",
         "since": 3,
         "payload": "ApprovalGrantRevoked",

@@ -960,7 +960,14 @@ impl InteractiveMode {
             trash_first: configured.trash_first,
             keep_named: configured.keep_named,
         };
-        let sessions_dir = settings.agent_dir().join("sessions");
+        let session_manager = self.session_manager();
+        let sessions_dir = Some(session_manager.get_session_dir().to_owned())
+            .filter(|dir| !dir.is_empty())
+            .or_else(|| settings.get_session_dir().filter(|dir| !dir.is_empty()))
+            .map_or_else(
+                || settings.agent_dir().join("sessions"),
+                std::path::PathBuf::from,
+            );
         let weak = self.downgrade();
         tokio::task::spawn_local(async move {
             if let Some(inner) = weak.upgrade() {

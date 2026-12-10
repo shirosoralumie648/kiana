@@ -1,5 +1,16 @@
 use url::Url;
 
+pub(crate) fn availability_error(args: &super::Args) -> Option<&'static str> {
+    args.remote.as_ref()?;
+    if args.ephemeral {
+        Some("--remote is unavailable with --ephemeral")
+    } else if args.offline || kiana_core::config::is_offline_mode_enabled() {
+        Some("--remote is unavailable in offline mode")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RemoteLocation {
     pub(crate) user: String,

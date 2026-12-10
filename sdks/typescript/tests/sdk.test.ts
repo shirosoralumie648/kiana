@@ -18,6 +18,7 @@ import {
   KianaConfigError,
   KianaPermissionError,
   KianaProcessExitError,
+  KianaProtocolError,
   KianaTimeoutError,
   KianaUnsupportedProtocolError,
   validateOptions,
@@ -345,6 +346,51 @@ test("initialize timeout cleans up when no startup header was received", async (
     KianaTimeoutError,
   );
 });
+
+test("JSONL retains Unicode line separators and handles split UTF-8 and CRLF", async (t) => {
+  const session = await KianaClient.connect(fakeKianaOptions("jsonl_unicode"));
+  t.after(() => session[Symbol.asyncDispose]());
+  const query = await session.query("split output");
+  assert.equal((await query.result(1_000)).result, "left\u2028middle\u2029right");
+});
+
+test("JSONL rejects an unterminated line over the negotiated byte limit", async (t) => {
+  const session = await KianaClient.connect(
+    fakeKianaOptions("jsonl_oversized", { initialize: { max_line_bytes: 1024 } }),
+  );
+  t.after(() => session[Symbol.asyncDispose]());
+  const query = await session.query("oversized output");
+  await assert.rejects(query.result(1_000), {
+    name: KianaProtocolError.name,
+    message: /1024-byte limit/,
+  });
+  await assert.rejects(session.close(), KianaProtocolError);
+});
+
+for (const stubborn of [false, true]) {
+  const mode = stubborn ? "inherited_pipes_stubborn" : "inherited_pipes";
+  test(`close settles with ${mode}`, { timeout: 2_000 }, async (t) => {
+    let descendantPid: number | undefined;
+    const session = await KianaClient.connect(fakeKianaOptions(mode, {
+      gracefulShutdownTimeoutMs: 400,
+      terminationTimeoutMs: 100,
+      onStderrLine: (line) => {
+        const pid = /^descendant pid (\d+)$/.exec(line)?.[1];
+        if (pid) descendantPid = Number(pid);
+      },
+    }));
+    t.after(() => {
+      if (descendantPid) process.kill(descendantPid);
+    });
+    if (stubborn) {
+      await assert.rejects(session.close(), KianaProcessExitError);
+    } else {
+      await session.close();
+    }
+    assert.ok(descendantPid);
+    assert.doesNotThrow(() => process.kill(descendantPid!, 0));
+  });
+}
 
 test("oversized lines are bounded and following stderr lines still arrive", async () => {
   const lines: string[] = [];

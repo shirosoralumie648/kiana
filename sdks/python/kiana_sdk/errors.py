@@ -25,7 +25,7 @@ _KNOWN_CI_EXIT_CODES = {code.value: code for code in CiExitCode}
 
 def to_ci_exit_code(code: Optional[int]) -> Optional[CiExitCode]:
     """Return a recognized headless CI exit code, or None for other process statuses."""
-    if code is None:
+    if code is None or isinstance(code, bool):
         return None
     return _KNOWN_CI_EXIT_CODES.get(code)
 
@@ -266,7 +266,7 @@ def _format_headless_auth_detail(raw: str) -> str:
 def infer_result_ci_exit_code(result: ResultObject) -> Optional[CiExitCode]:
     """Infer a headless CI exit code from a result, or return None if unclassified."""
     if result.exit_code is not None:
-        mapped = to_ci_exit_code(int(result.exit_code))
+        mapped = to_ci_exit_code(result.exit_code)
         if mapped is not None:
             return mapped
     code_map = {

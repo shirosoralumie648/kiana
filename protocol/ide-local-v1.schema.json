@@ -558,6 +558,14 @@
           "const": "workspace.fs_changed",
           "description": "Event discriminator."
         },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
         "space_id": {
           "type": "string",
           "description": "Space whose filesystem changed.",
@@ -593,6 +601,7 @@
       "required": [
         "seq",
         "type",
+        "channel",
         "space_id",
         "path",
         "op"
@@ -1529,6 +1538,14 @@
           "const": "cockpit.exec_cell",
           "description": "Event discriminator."
         },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
         "space_id": {
           "type": "string",
           "description": "Space owning the tool activity.",
@@ -1674,6 +1691,7 @@
       "required": [
         "seq",
         "type",
+        "channel",
         "space_id",
         "run_id",
         "phase_id",
@@ -1699,6 +1717,14 @@
         "type": {
           "const": "cockpit.decision",
           "description": "Event discriminator."
+        },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
         },
         "decision_id": {
           "type": "string",
@@ -1731,10 +1757,10 @@
         },
         "evidence_refs": {
           "type": "array",
-          "description": "Versioned evidence citations.",
+          "description": "Source locations cited by the decision.",
           "items": {
             "type": "object",
-            "description": "Source citation with freshness information.",
+            "description": "Source location cited by the decision.",
             "properties": {
               "path": {
                 "type": "string",
@@ -1745,28 +1771,11 @@
                 "type": "integer",
                 "description": "One-based source line.",
                 "minimum": 1
-              },
-              "end_line": {
-                "type": "integer",
-                "description": "One-based source line.",
-                "minimum": 1
-              },
-              "file_rev": {
-                "type": "string",
-                "description": "Revision of the cited file at the time of the decision.",
-                "minLength": 1
-              },
-              "stale": {
-                "type": "boolean",
-                "description": "Whether the cited file revision has changed."
               }
             },
             "required": [
               "path",
-              "start_line",
-              "end_line",
-              "file_rev",
-              "stale"
+              "start_line"
             ],
             "additionalProperties": false
           }
@@ -1795,16 +1804,22 @@
         "steerable": {
           "type": "boolean",
           "description": "Whether the client may anchor steering to this decision."
+        },
+        "space_id": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [
         "seq",
         "type",
+        "channel",
         "decision_id",
         "run_id",
         "summary",
         "evidence_refs",
-        "steerable"
+        "steerable",
+        "space_id"
       ],
       "additionalProperties": false
     },
@@ -1820,6 +1835,14 @@
         "type": {
           "const": "cockpit.file_touch",
           "description": "Event discriminator."
+        },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
         },
         "space_id": {
           "type": "string",
@@ -1857,6 +1880,7 @@
       "required": [
         "seq",
         "type",
+        "channel",
         "space_id",
         "path",
         "touch",
@@ -2032,11 +2056,14 @@
       "required": [
         "seq",
         "type",
+        "channel",
+        "space_id",
         "context_revision",
         "window_limit",
         "total_tokens",
         "cache_hit_ratio",
-        "buckets"
+        "buckets",
+        "system_prompt_layers"
       ],
       "additionalProperties": false
     },
@@ -2722,64 +2749,6 @@
       },
       "additionalProperties": true
     },
-    "ModelListResponse": {
-      "type": "object",
-      "description": "Response body for GET /api/v1/models, with effective models and per-field provenance.",
-      "properties": {
-        "models": {
-          "type": "array",
-          "description": "Resolved model catalog entries.",
-          "items": {
-            "type": "object",
-            "description": "Resolved model and the source of its fields.",
-            "properties": {
-              "provider_id": {
-                "type": "string",
-                "description": "Identifier of the provider that serves this model.",
-                "minLength": 1
-              },
-              "model_id": {
-                "type": "string",
-                "description": "Identifier of the model within its provider.",
-                "minLength": 1
-              },
-              "config": {
-                "$ref": "#/$defs/ModelOverridePatch"
-              },
-              "sources": {
-                "type": "object",
-                "description": "Model field names or paths mapped to their winning catalog layer.",
-                "propertyNames": {
-                  "minLength": 1
-                },
-                "additionalProperties": {
-                  "type": "string",
-                  "description": "Source of an effective value.",
-                  "enum": [
-                    "seed",
-                    "discovery",
-                    "user_global",
-                    "user_fragment",
-                    "project"
-                  ]
-                }
-              }
-            },
-            "required": [
-              "provider_id",
-              "model_id",
-              "config",
-              "sources"
-            ],
-            "additionalProperties": false
-          }
-        }
-      },
-      "required": [
-        "models"
-      ],
-      "additionalProperties": false
-    },
     "ActiveModelRequest": {
       "type": "object",
       "description": "Request body for PUT /api/v1/models/active. Persists the default chat model and applies it to active daemon sessions. Accepts provider or provider_id, and model_id or model.",
@@ -3211,29 +3180,33 @@
       "type": "object",
       "description": "Result of POST /api/v1/providers/:id/discover.",
       "properties": {
-        "models": {
-          "type": "object",
-          "description": "Discovered model IDs mapped to discovered metadata.",
-          "propertyNames": {
-            "minLength": 1
-          },
-          "additionalProperties": {
-            "$ref": "#/$defs/ModelOverridePatch"
-          }
+        "fetched_at": {
+          "type": "integer",
+          "description": "Catalog timestamp in Unix milliseconds."
         },
         "etag": {
-          "type": "string",
-          "description": "Upstream catalog ETag, when returned by the provider.",
-          "minLength": 1
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "ETag returned by the provider, when available."
         },
-        "cached": {
+        "offline": {
           "type": "boolean",
-          "description": "Whether discovery used the last usable catalog from the cache."
+          "description": "Whether discovery returned its most recent cached listing."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
-        "models",
-        "cached"
+        "fetched_at",
+        "etag",
+        "offline",
+        "warnings"
       ],
       "additionalProperties": false
     },
@@ -3241,105 +3214,119 @@
       "type": "object",
       "description": "Request body for POST /api/v1/models/preflight.",
       "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
         "provider_id": {
           "type": "string",
-          "description": "Provider to probe.",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
           "minLength": 1
         },
         "model_id": {
           "type": "string",
-          "description": "Model to probe.",
           "minLength": 1
         },
-        "requested": {
-          "$ref": "#/$defs/RequestedThinkingLevel"
+        "requested_thinking": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "check_tools": {
+          "type": "boolean"
         }
       },
       "required": [
-        "provider_id",
-        "model_id"
+        "requested_thinking"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "required": [
+                "provider"
+              ]
+            },
+            {
+              "required": [
+                "provider_id"
+              ]
+            }
+          ]
+        },
+        {
+          "oneOf": [
+            {
+              "required": [
+                "model"
+              ]
+            },
+            {
+              "required": [
+                "model_id"
+              ]
+            }
+          ]
+        }
+      ]
     },
     "PreflightResult": {
       "type": "object",
-      "description": "Result of a real model probe. Failed or skipped checks include a diagnostic reason when available.",
+      "description": "Outcome, elapsed time, effective thinking configuration, and diagnostics for a model probe.",
       "properties": {
         "ok": {
-          "type": "boolean",
-          "description": "Whether all required checks for this probe passed."
+          "type": "boolean"
         },
-        "checks": {
-          "type": "array",
-          "description": "Outcomes for the stages exercised by the probe.",
-          "items": {
-            "type": "object",
-            "description": "Outcome of one probe stage.",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "description": "Preflight probe category.",
-                "enum": [
-                  "connectivity",
-                  "tls",
-                  "proxy",
-                  "streaming",
-                  "tool_calling",
-                  "thinking"
-                ]
-              },
-              "status": {
-                "type": "string",
-                "description": "Observed outcome of this check.",
-                "enum": [
-                  "passed",
-                  "failed",
-                  "skipped"
-                ]
-              },
-              "message": {
-                "type": "string",
-                "description": "Safe diagnostic summary with credentials removed.",
-                "minLength": 1
-              },
-              "elapsed_ms": {
-                "type": "integer",
-                "description": "Observed time for this check in milliseconds.",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "kind",
-              "status"
-            ],
-            "additionalProperties": false
-          },
-          "minItems": 1
+        "latency_ms": {
+          "type": "integer",
+          "minimum": 0
         },
-        "requested": {
-          "$ref": "#/$defs/RequestedThinkingLevel"
-        },
-        "effective": {
+        "requested_thinking": {
           "$ref": "#/$defs/EffectiveThinkingLevel"
         },
-        "reason": {
+        "effective_thinking": {
+          "$ref": "#/$defs/EffectiveThinkingLevel"
+        },
+        "clamped": {
+          "type": "boolean"
+        },
+        "budget_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
           "type": [
             "string",
             "null"
-          ],
-          "description": "Why the requested level could not be used, if known.",
-          "minLength": 1
+          ]
         }
       },
       "required": [
         "ok",
-        "checks"
+        "latency_ms",
+        "requested_thinking",
+        "effective_thinking",
+        "clamped",
+        "budget_tokens",
+        "warnings",
+        "error"
       ],
       "additionalProperties": false
     },
     "EffortAppliedEvent": {
       "type": "object",
-      "description": "Effective thinking settings sent to the provider. The daemon exposes clamping and its reason, with the configured lowest-supported fallback when no lower non-off level remains.",
+      "description": "Selected model and effective thinking configuration after an active model change or a successful preflight probe.",
       "properties": {
         "seq": {
           "type": "integer",
@@ -3350,62 +3337,49 @@
           "const": "model.effort_applied",
           "description": "Event discriminator."
         },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
         "requested": {
-          "$ref": "#/$defs/RequestedThinkingLevel"
+          "$ref": "#/$defs/EffectiveThinkingLevel"
         },
         "effective": {
           "$ref": "#/$defs/EffectiveThinkingLevel"
         },
         "clamped": {
-          "type": "boolean",
-          "description": "Whether the effective level needed a compatibility adjustment."
-        },
-        "reason": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Compatibility explanation, or null when no explanation applies.",
-          "minLength": 1
-        },
-        "provider_id": {
-          "type": "string",
-          "description": "Provider serving this request.",
-          "minLength": 1
-        },
-        "model_id": {
-          "type": "string",
-          "description": "Upstream model identifier.",
-          "minLength": 1
-        },
-        "session_id": {
-          "type": "string",
-          "description": "Session associated with the request.",
-          "minLength": 1
-        },
-        "work_uid": {
-          "type": "string",
-          "description": "Associated Work when available.",
-          "minLength": 1
-        },
-        "run_id": {
-          "type": "string",
-          "description": "Run associated with the request.",
-          "minLength": 1
+          "type": "boolean"
         },
         "budget_tokens": {
-          "type": "integer",
-          "description": "Thinking token budget sent upstream when the adapter uses one.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0
         }
       },
       "required": [
         "seq",
         "type",
+        "channel",
+        "provider",
+        "model",
         "requested",
         "effective",
         "clamped",
-        "reason"
+        "budget_tokens"
       ],
       "additionalProperties": false
     },
@@ -3524,66 +3498,46 @@
       ],
       "additionalProperties": false
     },
-    "AgentOverrides": {
+    "FleetOverrides": {
       "type": "object",
-      "description": "Optional dispatch overrides. The daemon checks that effective permissions and budgets are subsets of the parent envelope and inherits mandatory hooks.",
+      "description": "Optional Fleet dispatch and patch overrides.",
       "properties": {
         "model": {
-          "type": "string",
-          "description": "Provider/model identifier, or inherit to use the parent configuration.",
-          "minLength": 1
-        },
-        "thinking": {
-          "$ref": "#/$defs/RequestedThinkingLevel"
-        },
-        "permission_mode": {
-          "type": "string",
-          "description": "Requested permission envelope, subject to its parent's authorization.",
-          "enum": [
-            "read_only",
-            "workspace",
-            "managed"
+          "type": [
+            "string",
+            "null"
           ]
         },
-        "tools": {
-          "type": "array",
-          "description": "Allowed tools within the parent envelope.",
-          "items": {
-            "type": "string",
-            "description": "Tool name.",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        },
-        "disallowed_tools": {
-          "type": "array",
-          "description": "Tools explicitly denied to the agent.",
-          "items": {
-            "type": "string",
-            "description": "Tool name.",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        },
-        "write_scope": {
-          "type": "array",
-          "description": "Workspace-relative write scope authorized for the agent.",
-          "items": {
-            "type": "string",
-            "description": "Path or pattern.",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        },
-        "max_turns": {
-          "type": "integer",
-          "description": "Maximum number of agent turns.",
-          "minimum": 1
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "max_budget_usd": {
-          "type": "number",
-          "description": "Amount in US dollars.",
-          "minimum": 0
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "write_scope": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "additional_constraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -3592,29 +3546,53 @@
       "type": "object",
       "description": "Dispatch one agent from a role template, optionally with temporary overrides or a PM-issued charter.",
       "properties": {
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "role": {
           "type": "string",
-          "description": "Role template to launch.",
           "minLength": 1
         },
         "task": {
           "type": "string",
-          "description": "Task instruction for the agent.",
           "minLength": 1
         },
         "isolation": {
-          "type": "string",
-          "description": "Execution isolation.",
-          "enum": [
-            "shared",
-            "worktree"
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "shared",
+                "worktree",
+                "cow-clone"
+              ]
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "overrides": {
-          "$ref": "#/$defs/AgentOverrides"
+          "$ref": "#/$defs/FleetOverrides"
         },
-        "role_charter": {
-          "$ref": "#/$defs/RoleCharter"
+        "charter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleCharter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "charter_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3624,9 +3602,17 @@
       "additionalProperties": false,
       "not": {
         "required": [
-          "overrides",
-          "role_charter"
-        ]
+          "charter",
+          "charter_id"
+        ],
+        "properties": {
+          "charter": {
+            "type": "object"
+          },
+          "charter_id": {
+            "type": "string"
+          }
+        }
       }
     },
     "FleetSpawnRequest": {
@@ -3637,11 +3623,10 @@
         },
         {
           "type": "object",
-          "description": "Fan-out dispatch in caller-visible order.",
+          "description": "Batch dispatch in caller-visible order.",
           "properties": {
-            "fan_out": {
+            "requests": {
               "type": "array",
-              "description": "Agent launches to dispatch in parallel.",
               "items": {
                 "$ref": "#/$defs/FleetSpawnSpec"
               },
@@ -3649,7 +3634,7 @@
             }
           },
           "required": [
-            "fan_out"
+            "requests"
           ],
           "additionalProperties": false
         }
@@ -3659,17 +3644,124 @@
       "type": "object",
       "description": "Result of dispatching one or more agents.",
       "properties": {
-        "agents": {
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_ids": {
           "type": "array",
-          "description": "Initial state of the launched agents.",
           "items": {
-            "$ref": "#/$defs/FleetTreeNode"
-          },
-          "minItems": 1
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "required": [
-        "agents"
+        "agent_id",
+        "agent_ids"
+      ],
+      "additionalProperties": false
+    },
+    "FleetAgentSnapshot": {
+      "type": "object",
+      "description": "Current status and configuration revision for an agent.",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Identifier of the agent instance.",
+          "minLength": 1
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Parent agent identifier, or null for a fleet root.",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "description": "Role template in use by this agent.",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "description": "Effective model identifier for the agent.",
+          "minLength": 1
+        },
+        "effective_thinking": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Native worktree path when isolated, or null for shared execution.",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "pausing",
+            "paused",
+            "cancelling",
+            "completed",
+            "failed",
+            "cancelled",
+            "handed_off"
+          ]
+        },
+        "current_tool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Tool currently executing, or null while idle.",
+          "minLength": 1
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "description": "Elapsed execution time in milliseconds.",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "integer",
+          "description": "Total token usage for the agent.",
+          "minimum": 0
+        },
+        "cost_usd": {
+          "type": "number",
+          "description": "Amount in US dollars.",
+          "minimum": 0
+        },
+        "needs_approval": {
+          "type": "boolean",
+          "description": "Whether the agent is blocked on approval."
+        },
+        "agent_revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "agent_id",
+        "parent_id",
+        "role",
+        "model",
+        "effective_thinking",
+        "worktree",
+        "status",
+        "current_tool",
+        "elapsed_ms",
+        "tokens",
+        "cost_usd",
+        "needs_approval",
+        "agent_revision"
       ],
       "additionalProperties": false
     },
@@ -3701,7 +3793,7 @@
           "minLength": 1
         },
         "effective_thinking": {
-          "$ref": "#/$defs/EffectiveThinkingLevel"
+          "type": "string"
         },
         "worktree": {
           "type": [
@@ -3713,8 +3805,17 @@
         },
         "status": {
           "type": "string",
-          "description": "Current lifecycle status of the agent.",
-          "minLength": 1
+          "enum": [
+            "queued",
+            "running",
+            "pausing",
+            "paused",
+            "cancelling",
+            "completed",
+            "failed",
+            "cancelled",
+            "handed_off"
+          ]
         },
         "current_tool": {
           "type": [
@@ -3743,6 +3844,22 @@
           "type": "boolean",
           "description": "Whether the agent is blocked on approval."
         },
+        "agent_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requested_thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "charter_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "children": {
           "type": "array",
           "description": "Child nodes in the fleet tree.",
@@ -3763,16 +3880,29 @@
         "elapsed_ms",
         "tokens",
         "cost_usd",
-        "needs_approval"
+        "needs_approval",
+        "agent_revision",
+        "requested_thinking",
+        "charter_id",
+        "children"
       ],
       "additionalProperties": false
     },
     "FleetTreeResponse": {
-      "type": "array",
-      "description": "Root nodes returned by GET /api/v1/fleet/tree.",
-      "items": {
-        "$ref": "#/$defs/FleetTreeNode"
-      }
+      "type": "object",
+      "description": "Fleet roots returned by GET /api/v1/fleet/tree.",
+      "properties": {
+        "tree": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FleetTreeNode"
+          }
+        }
+      },
+      "required": [
+        "tree"
+      ],
+      "additionalProperties": false
     },
     "FleetSendRequest": {
       "type": "object",
@@ -3780,27 +3910,67 @@
       "properties": {
         "agent_id": {
           "type": "string",
-          "description": "Identifier of the agent instance.",
           "minLength": 1
         },
-        "text": {
+        "to": {
           "type": "string",
-          "description": "Message or mid-turn steering instruction.",
           "minLength": 1
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "send",
+                "steer"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
         },
         "anchors": {
           "type": "array",
-          "description": "Optional structured references for the instruction.",
           "items": {
-            "$ref": "#/$defs/SteerAnchor"
+            "type": "object",
+            "description": "Repository path and source line.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "path",
+              "line"
+            ],
+            "additionalProperties": false
           }
         }
       },
       "required": [
-        "agent_id",
         "text"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "agent_id"
+          ]
+        },
+        {
+          "required": [
+            "to"
+          ]
+        }
+      ]
     },
     "FleetAgentRequest": {
       "type": "object",
@@ -3808,8 +3978,21 @@
       "properties": {
         "agent_id": {
           "type": "string",
-          "description": "Identifier of the agent instance.",
           "minLength": 1
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "retain",
+                "cleanup"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3823,12 +4006,21 @@
       "properties": {
         "agent_id": {
           "type": "string",
-          "description": "Identifier of the agent instance.",
           "minLength": 1
         },
-        "retain_worktree": {
-          "type": "boolean",
-          "description": "Retain the agent's worktree where the daemon policy permits it."
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "retain",
+                "cleanup"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3836,114 +4028,109 @@
       ],
       "additionalProperties": false
     },
-    "FleetPatchRequest": {
+    "FleetCancelResponse": {
       "type": "object",
-      "description": "Request body for POST /api/v1/fleet/patch. Permission expansion requires human approval and remains within the parent envelope.",
+      "description": "Current agent after cancellation.",
       "properties": {
-        "agent_id": {
-          "type": "string",
-          "description": "Identifier of the agent instance.",
-          "minLength": 1
-        },
-        "expected_agent_revision": {
-          "type": "integer",
-          "description": "Agent configuration revision the client expects to update.",
-          "minimum": 0
-        },
-        "patch": {
-          "type": "object",
-          "description": "Incremental changes to the running agent.",
-          "properties": {
-            "model": {
-              "type": "string",
-              "description": "Provider/model identifier, or inherit to use the parent configuration.",
-              "minLength": 1
-            },
-            "thinking": {
-              "$ref": "#/$defs/RequestedThinkingLevel"
-            },
-            "permission_mode": {
-              "type": "string",
-              "description": "Requested permission envelope, subject to its parent's authorization.",
-              "enum": [
-                "read_only",
-                "workspace",
-                "managed"
-              ]
-            },
-            "tools": {
-              "type": "array",
-              "description": "Allowed tools within the parent envelope.",
-              "items": {
-                "type": "string",
-                "description": "Tool name.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            },
-            "disallowed_tools": {
-              "type": "array",
-              "description": "Tools explicitly denied to the agent.",
-              "items": {
-                "type": "string",
-                "description": "Tool name.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            },
-            "write_scope": {
-              "type": "array",
-              "description": "Workspace-relative write scope authorized for the agent.",
-              "items": {
-                "type": "string",
-                "description": "Path or pattern.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            },
-            "max_turns": {
-              "type": "integer",
-              "description": "Maximum number of agent turns.",
-              "minimum": 1
-            },
-            "max_budget_usd": {
-              "type": "number",
-              "description": "Amount in US dollars.",
-              "minimum": 0
-            },
-            "temporary_instructions": {
-              "type": "string",
-              "description": "Instructions appended for the current agent instance.",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false,
-          "minProperties": 1
+        "agent": {
+          "$ref": "#/$defs/FleetAgentSnapshot"
         }
       },
       "required": [
-        "agent_id",
-        "patch"
+        "agent"
       ],
       "additionalProperties": false
     },
-    "FleetPatchResponse": {
-      "type": "object",
-      "description": "Successful fleet patch result.",
-      "properties": {
-        "agent_revision": {
-          "type": "integer",
-          "description": "New revision of the agent configuration.",
-          "minimum": 0
+    "FleetPatchRequest": {
+      "description": "Request body for POST /api/v1/fleet/patch. Permission expansion requires human approval and remains within the parent envelope.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Apply an incremental patch.",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "patch": {
+              "$ref": "#/$defs/FleetOverrides"
+            },
+            "approval_id": {
+              "type": "null"
+            },
+            "approved": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "agent_id",
+            "patch"
+          ],
+          "additionalProperties": false
         },
-        "agent": {
-          "$ref": "#/$defs/FleetTreeNode"
+        {
+          "type": "object",
+          "description": "Resolve a pending patch approval.",
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "approval_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "approved": {
+              "type": "boolean"
+            },
+            "patch": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "agent_id",
+            "approval_id",
+            "approved"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "agent_revision"
-      ],
-      "additionalProperties": false
+      ]
+    },
+    "FleetPatchResponse": {
+      "description": "Applied revision, or an approval to resolve before applying the patch.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Patch outcome. A declined approval leaves the revision unchanged.",
+          "properties": {
+            "agent_revision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          },
+          "required": [
+            "agent_revision"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Patch requires approval.",
+          "properties": {
+            "approval_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "approval_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "FleetHandoffRequest": {
       "type": "object",
@@ -3951,57 +4138,61 @@
       "properties": {
         "agent_id": {
           "type": "string",
-          "description": "Identifier of the agent instance.",
           "minLength": 1
         },
-        "target_role": {
-          "type": "string",
-          "description": "Role that should receive the handoff.",
-          "minLength": 1
-        },
-        "reason": {
-          "type": "string",
-          "description": "Optional explanation passed to the receiving role.",
-          "minLength": 1
+        "request": {
+          "$ref": "#/$defs/FleetSpawnSpec"
         }
       },
       "required": [
         "agent_id",
-        "target_role"
+        "request"
       ],
       "additionalProperties": false
     },
     "FleetHandoffResponse": {
       "type": "object",
-      "description": "Result of transferring an agent's work to a new role.",
+      "description": "Identifier of the successor agent.",
       "properties": {
         "agent_id": {
           "type": "string",
-          "description": "Identifier of the agent instance.",
           "minLength": 1
-        },
-        "snapshot_id": {
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "additionalProperties": false
+    },
+    "FleetTaskSpec": {
+      "type": "object",
+      "description": "Task definition and its dependencies and write scope.",
+      "properties": {
+        "id": {
           "type": "string",
-          "description": "Reference to the durable handoff snapshot.",
           "minLength": 1
         },
-        "file_versions": {
-          "type": "object",
-          "description": "Workspace paths to version stamps captured in the handoff.",
-          "propertyNames": {
-            "minLength": 1
-          },
-          "additionalProperties": {
-            "type": "string",
-            "description": "Version stamp.",
-            "minLength": 1
+        "description": {
+          "type": "string"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       },
       "required": [
-        "agent_id",
-        "snapshot_id",
-        "file_versions"
+        "id",
+        "description",
+        "depends_on",
+        "write_scope"
       ],
       "additionalProperties": false
     },
@@ -4009,216 +4200,133 @@
       "type": "object",
       "description": "Task board entry returned by a task mutation or in the task list. Dependencies and claims are checked atomically by the daemon.",
       "properties": {
-        "task_id": {
-          "type": "string",
-          "description": "Task identifier.",
-          "minLength": 1
+        "spec": {
+          "$ref": "#/$defs/FleetTaskSpec"
         },
-        "title": {
-          "type": "string",
-          "description": "Task display title.",
-          "minLength": 1
-        },
-        "status": {
-          "type": "string",
-          "description": "Task board lifecycle state.",
-          "enum": [
-            "pending",
-            "claimed",
-            "completed"
+        "owner": {
+          "type": [
+            "string",
+            "null"
           ]
         },
-        "depends_on": {
-          "type": "array",
-          "description": "Task identifiers that must be satisfied first.",
-          "items": {
-            "type": "string",
-            "description": "Task identifier.",
-            "minLength": 1
-          },
-          "uniqueItems": true
+        "completed": {
+          "type": "boolean"
         },
-        "agent_id": {
-          "type": "string",
-          "description": "Identifier of the agent instance.",
-          "minLength": 1
-        },
-        "write_scope": {
-          "type": "array",
-          "description": "Workspace-relative write scope authorized for the agent.",
-          "items": {
-            "type": "string",
-            "description": "Path or pattern.",
-            "minLength": 1
-          },
-          "uniqueItems": true
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "task_id",
-        "title",
-        "status",
-        "depends_on"
+        "spec",
+        "owner",
+        "completed",
+        "note"
       ],
       "additionalProperties": false
     },
     "TaskListResponse": {
-      "type": "array",
-      "description": "Response body for GET /api/v1/tasks.",
-      "items": {
-        "$ref": "#/$defs/FleetTask"
-      }
+      "type": "object",
+      "description": "Task board returned by GET and POST /api/v1/tasks.",
+      "properties": {
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FleetTask"
+          }
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "additionalProperties": false
     },
     "TaskMutationRequest": {
+      "type": "object",
       "description": "Request body for POST /api/v1/tasks.",
-      "oneOf": [
-        {
-          "type": "object",
-          "description": "Create a shared task.",
-          "properties": {
-            "type": {
-              "const": "create",
-              "description": "Payload discriminator."
-            },
-            "title": {
-              "type": "string",
-              "description": "Task display title.",
-              "minLength": 1
-            },
-            "depends_on": {
-              "type": "array",
-              "description": "Task identifiers that must be satisfied first.",
-              "items": {
-                "type": "string",
-                "description": "Task identifier.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            },
-            "write_scope": {
-              "type": "array",
-              "description": "Workspace-relative write scope authorized for the agent.",
-              "items": {
-                "type": "string",
-                "description": "Path or pattern.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            }
-          },
-          "required": [
-            "type",
-            "title"
-          ],
-          "additionalProperties": false
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "update",
+            "claim",
+            "complete",
+            "note"
+          ]
         },
-        {
-          "type": "object",
-          "description": "Atomically claim a task for an agent.",
-          "properties": {
-            "type": {
-              "const": "claim",
-              "description": "Payload discriminator."
-            },
-            "task_id": {
-              "type": "string",
-              "description": "Task identifier.",
-              "minLength": 1
-            },
-            "agent_id": {
-              "type": "string",
-              "description": "Identifier of the agent instance.",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "agent_id"
-          ],
-          "additionalProperties": false
+        "id": {
+          "type": "string",
+          "minLength": 1
         },
-        {
-          "type": "object",
-          "description": "Update the task's metadata.",
-          "properties": {
-            "type": {
-              "const": "update",
-              "description": "Payload discriminator."
-            },
-            "task_id": {
-              "type": "string",
-              "description": "Task identifier.",
-              "minLength": 1
-            },
-            "patch": {
-              "type": "object",
-              "description": "Fields changed in this task.",
-              "properties": {
-                "title": {
-                  "type": "string",
-                  "description": "Task display title.",
-                  "minLength": 1
-                },
-                "depends_on": {
-                  "type": "array",
-                  "description": "Task identifiers that must be satisfied first.",
-                  "items": {
-                    "type": "string",
-                    "description": "Task identifier.",
-                    "minLength": 1
-                  },
-                  "uniqueItems": true
-                },
-                "write_scope": {
-                  "type": "array",
-                  "description": "Workspace-relative write scope authorized for the agent.",
-                  "items": {
-                    "type": "string",
-                    "description": "Path or pattern.",
-                    "minLength": 1
-                  },
-                  "uniqueItems": true
-                }
-              },
-              "additionalProperties": false,
-              "minProperties": 1
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "patch"
-          ],
-          "additionalProperties": false
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
-        {
-          "type": "object",
-          "description": "Complete a claimed task.",
-          "properties": {
-            "type": {
-              "const": "complete",
-              "description": "Payload discriminator."
-            },
-            "task_id": {
-              "type": "string",
-              "description": "Task identifier.",
-              "minLength": 1
-            },
-            "agent_id": {
-              "type": "string",
-              "description": "Identifier of the agent instance.",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "agent_id"
-          ],
-          "additionalProperties": false
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "write_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
-      ]
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "action": {
+            "enum": [
+              "create",
+              "update"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "agent_id"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     },
     "FleetTreeUpdatedEvent": {
       "type": "object",
@@ -4238,48 +4346,54 @@
           "const": "fleet.tree_updated",
           "description": "Event discriminator."
         },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
         "tree": {
-          "$ref": "#/$defs/FleetTreeResponse"
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FleetTreeNode"
+          }
         }
       },
       "required": [
         "seq",
         "space_id",
         "type",
+        "channel",
         "tree"
       ],
       "additionalProperties": false
     },
     "WorkflowDagSpec": {
       "type": "object",
-      "description": "Versioned editable workflow read or replaced at GET or PUT /api/v1/workflows/:id. The daemon validates node IDs, dependencies and acyclicity outside bounded loop nodes.",
+      "description": "Versioned workflow definition. Definitions and nodes preserve additional annotations.",
       "properties": {
         "schema_version": {
-          "const": 1,
-          "description": "Workflow document version."
+          "const": 1
         },
         "id": {
           "type": "string",
-          "description": "Stable workflow definition identifier.",
           "minLength": 1
         },
-        "name": {
+        "entry": {
           "type": "string",
-          "description": "Workflow display name.",
           "minLength": 1
         },
-        "description": {
-          "type": "string",
-          "description": "Purpose of the workflow."
-        },
-        "graph_revision": {
-          "type": "integer",
-          "description": "Current graph revision, when a persisted revision is available.",
-          "minimum": 0
+        "inputs": {
+          "type": [
+            "object",
+            "boolean",
+            "null"
+          ]
         },
         "nodes": {
           "type": "array",
-          "description": "Nodes in the workflow.",
           "items": {
             "$ref": "#/$defs/WorkflowNode"
           },
@@ -4289,151 +4403,298 @@
       "required": [
         "schema_version",
         "id",
+        "entry",
         "nodes"
       ],
-      "additionalProperties": false
+      "additionalProperties": true
+    },
+    "WorkflowAgentMember": {
+      "type": "object",
+      "description": "Agent in a workflow fan-out or synthesizer.",
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "isolation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "write_scope": {
+          "type": [
+            "array",
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inputs": {}
+      },
+      "required": [
+        "role"
+      ],
+      "additionalProperties": true
+    },
+    "WorkflowTransition": {
+      "type": "object",
+      "description": "Optional next node or terminal outcome.",
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "passed",
+                "failed"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": true
     },
     "WorkflowNode": {
-      "description": "Supported workflow node types.",
+      "description": "Supported workflow nodes. Additional annotations are preserved.",
       "oneOf": [
         {
           "type": "object",
-          "description": "Run a task using one agent role.",
+          "description": "Workflow agent node.",
           "properties": {
             "type": {
-              "const": "agent",
-              "description": "Payload discriminator."
+              "const": "agent"
             },
             "id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             },
-            "label": {
-              "type": "string",
-              "description": "Display label for this node.",
-              "minLength": 1
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "depends_on": {
-              "type": "array",
-              "description": "Predecessor node identifiers.",
-              "items": {
-                "type": "string",
-                "description": "Identifier of a predecessor.",
-                "minLength": 1
-              },
-              "uniqueItems": true
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
-            "role": {
-              "type": "string",
-              "description": "Role template to execute the node.",
-              "minLength": 1
-            },
-            "input_template": {
-              "type": "string",
-              "description": "Template for the task input.",
-              "minLength": 1
-            },
+            "inputs": {},
             "output_schema": {
               "type": [
                 "object",
-                "boolean"
-              ],
-              "description": "JSON Schema for structured output produced by the node."
+                "boolean",
+                "null"
+              ]
+            },
+            "role": {
+              "type": "string",
+              "minLength": 1
             },
             "model": {
-              "type": "string",
-              "description": "Provider/model identifier, or inherit to use the parent configuration.",
-              "minLength": 1
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "thinking": {
-              "$ref": "#/$defs/RequestedThinkingLevel"
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "prompt": {
-              "type": "string",
-              "description": "Node-specific instructions.",
-              "minLength": 1
+            "isolation": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "write_scope": {
-              "type": "array",
-              "description": "Workspace-relative write scope authorized for the agent.",
-              "items": {
-                "type": "string",
-                "description": "Path or pattern.",
-                "minLength": 1
-              },
-              "uniqueItems": true
+              "type": [
+                "array",
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": "string"
             },
             "timeout_ms": {
-              "type": "integer",
-              "description": "Execution timeout in milliseconds.",
+              "type": [
+                "integer",
+                "null"
+              ],
               "minimum": 1
             },
-            "retry": {
-              "type": "object",
-              "description": "Retry policy for the node.",
-              "properties": {
-                "max_attempts": {
-                  "type": "integer",
-                  "description": "Maximum number of attempts including the initial attempt.",
-                  "minimum": 1
-                },
-                "backoff_ms": {
-                  "type": "integer",
-                  "description": "Delay between attempts in milliseconds.",
-                  "minimum": 0
-                }
-              },
-              "additionalProperties": false
+            "retries": {
+              "type": "integer",
+              "minimum": 0
             }
           },
           "required": [
             "type",
             "id",
-            "role",
-            "input_template"
+            "role"
           ],
-          "additionalProperties": false
+          "additionalProperties": true
         },
         {
           "type": "object",
-          "description": "Run several agents concurrently and aggregate their results.",
+          "description": "Workflow fleet node.",
           "properties": {
             "type": {
-              "const": "fleet",
-              "description": "Payload discriminator."
+              "const": "fleet"
             },
             "id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             },
-            "label": {
-              "type": "string",
-              "description": "Display label for this node.",
-              "minLength": 1
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "depends_on": {
-              "type": "array",
-              "description": "Predecessor node identifiers.",
-              "items": {
-                "type": "string",
-                "description": "Identifier of a predecessor.",
-                "minLength": 1
-              },
-              "uniqueItems": true
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "inputs": {},
+            "output_schema": {
+              "type": [
+                "object",
+                "boolean",
+                "null"
+              ]
             },
             "fan_out": {
-              "type": "array",
-              "description": "Agent launches to dispatch in parallel.",
-              "items": {
-                "$ref": "#/$defs/FleetSpawnSpec"
-              },
-              "minItems": 1
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/WorkflowAgentMember"
+                  },
+                  "minItems": 1
+                },
+                {
+                  "type": "object",
+                  "description": "Fan-out generated from a templated list.",
+                  "properties": {
+                    "items": {},
+                    "as": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "role": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "model": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "thinking": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "isolation": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "write_scope": {
+                      "type": [
+                        "array",
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "prompt": {
+                      "type": "string"
+                    },
+                    "timeout_ms": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "retries": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "inputs": {}
+                  },
+                  "required": [
+                    "items",
+                    "as",
+                    "role"
+                  ],
+                  "additionalProperties": true
+                }
+              ]
             },
             "aggregate": {
               "type": "string",
-              "description": "Result collection strategy.",
               "enum": [
                 "all",
                 "first_pass",
@@ -4441,268 +4702,513 @@
               ]
             },
             "synthesizer_agent": {
-              "type": "string",
-              "description": "Role responsible for synthesizing the fleet's results.",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "type",
-            "id",
-            "fan_out",
-            "aggregate"
-          ],
-          "additionalProperties": false,
-          "if": {
-            "properties": {
-              "aggregate": {
-                "const": "synthesizer_agent"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "synthesizer_agent"
-            ]
-          }
-        },
-        {
-          "type": "object",
-          "description": "Run a deterministic local command under the daemon execution policy.",
-          "properties": {
-            "type": {
-              "const": "command",
-              "description": "Payload discriminator."
-            },
-            "id": {
-              "type": "string",
-              "description": "Identifier of a node in this DAG.",
-              "minLength": 1
-            },
-            "label": {
-              "type": "string",
-              "description": "Display label for this node.",
-              "minLength": 1
-            },
-            "depends_on": {
-              "type": "array",
-              "description": "Predecessor node identifiers.",
-              "items": {
-                "type": "string",
-                "description": "Identifier of a predecessor.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            },
-            "command": {
-              "type": "array",
-              "description": "Command argv in execution order.",
-              "items": {
-                "type": "string",
-                "description": "Command argument.",
-                "minLength": 1
-              },
-              "minItems": 1
-            },
-            "timeout_ms": {
-              "type": "integer",
-              "description": "Execution timeout in milliseconds.",
-              "minimum": 1
-            },
-            "retry": {
-              "type": "object",
-              "description": "Retry policy for the node.",
-              "properties": {
-                "max_attempts": {
-                  "type": "integer",
-                  "description": "Maximum number of attempts including the initial attempt.",
-                  "minimum": 1
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowAgentMember"
                 },
-                "backoff_ms": {
-                  "type": "integer",
-                  "description": "Delay between attempts in milliseconds.",
-                  "minimum": 0
+                {
+                  "type": "null"
                 }
-              },
-              "additionalProperties": false
+              ]
             }
           },
           "required": [
             "type",
             "id",
-            "command"
+            "fan_out"
           ],
-          "additionalProperties": false
+          "additionalProperties": true
         },
         {
           "type": "object",
-          "description": "Route by a deterministic expression or a configured classifier.",
+          "description": "Workflow command node.",
           "properties": {
             "type": {
-              "const": "router",
-              "description": "Payload discriminator."
+              "const": "command"
             },
             "id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             },
-            "label": {
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "inputs": {},
+            "output_schema": {
+              "type": [
+                "object",
+                "boolean",
+                "null"
+              ]
+            },
+            "argv": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "snapshot": {},
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "argv"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "description": "Workflow router node.",
+          "properties": {
+            "type": {
+              "const": "router"
+            },
+            "id": {
               "type": "string",
-              "description": "Display label for this node.",
               "minLength": 1
             },
-            "depends_on": {
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "inputs": {},
+            "output_schema": {
+              "type": [
+                "object",
+                "boolean",
+                "null"
+              ]
+            },
+            "cases": {
               "type": "array",
-              "description": "Predecessor node identifiers.",
               "items": {
-                "type": "string",
-                "description": "Identifier of a predecessor.",
-                "minLength": 1
-              },
-              "uniqueItems": true
-            },
-            "condition": {
-              "type": "string",
-              "description": "Expression evaluated against upstream results.",
-              "minLength": 1
-            },
-            "classifier": {
-              "type": "string",
-              "description": "Classifier used to evaluate upstream results.",
-              "minLength": 1
-            },
-            "branches": {
-              "type": "object",
-              "description": "Router outcome labels mapped to destination node IDs.",
-              "propertyNames": {
-                "minLength": 1
-              },
-              "additionalProperties": {
-                "type": "string",
-                "description": "Identifier of a node in this DAG.",
-                "minLength": 1
+                "type": "object",
+                "description": "Ordered router condition and transition.",
+                "properties": {
+                  "when": {
+                    "type": "string"
+                  },
+                  "next": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "end": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "passed",
+                          "failed"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "when"
+                ],
+                "additionalProperties": true
               }
+            },
+            "default": {
+              "$ref": "#/$defs/WorkflowTransition"
             }
           },
           "required": [
             "type",
             "id",
-            "branches"
+            "cases",
+            "default"
           ],
-          "additionalProperties": false,
-          "oneOf": [
-            {
-              "required": [
-                "condition"
-              ]
-            },
-            {
-              "required": [
-                "classifier"
-              ]
-            }
-          ]
+          "additionalProperties": true
         },
         {
           "type": "object",
-          "description": "Pause for human approval or revision.",
+          "description": "Workflow human gate node.",
           "properties": {
             "type": {
-              "const": "human_gate",
-              "description": "Payload discriminator."
+              "const": "human_gate"
             },
             "id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             },
-            "label": {
-              "type": "string",
-              "description": "Display label for this node.",
-              "minLength": 1
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "depends_on": {
-              "type": "array",
-              "description": "Predecessor node identifiers.",
-              "items": {
-                "type": "string",
-                "description": "Identifier of a predecessor.",
-                "minLength": 1
-              },
-              "uniqueItems": true
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "inputs": {},
+            "output_schema": {
+              "type": [
+                "object",
+                "boolean",
+                "null"
+              ]
             },
             "prompt": {
-              "type": "string",
-              "description": "Question presented to the reviewer.",
-              "minLength": 1
+              "type": "string"
             }
           },
           "required": [
             "type",
-            "id",
-            "prompt"
+            "id"
           ],
-          "additionalProperties": false
+          "additionalProperties": true
         },
         {
           "type": "object",
-          "description": "Repeat a bounded subgraph until the assertion succeeds or the iteration allowance is exhausted.",
+          "description": "Workflow loop node.",
           "properties": {
             "type": {
-              "const": "loop",
-              "description": "Payload discriminator."
+              "const": "loop"
             },
             "id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             },
-            "label": {
-              "type": "string",
-              "description": "Display label for this node.",
-              "minLength": 1
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
-            "depends_on": {
-              "type": "array",
-              "description": "Predecessor node identifiers.",
-              "items": {
-                "type": "string",
-                "description": "Identifier of a predecessor.",
-                "minLength": 1
-              },
-              "uniqueItems": true
+            "end": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
-            "body": {
-              "type": "array",
-              "description": "Member node identifiers for the bounded loop.",
-              "items": {
-                "type": "string",
-                "description": "Identifier of a loop member node.",
-                "minLength": 1
-              },
-              "minItems": 1,
-              "uniqueItems": true
+            "inputs": {},
+            "output_schema": {
+              "type": [
+                "object",
+                "boolean",
+                "null"
+              ]
             },
             "max_iterations": {
               "type": "integer",
-              "description": "Hard upper bound on iterations.",
               "minimum": 1
             },
-            "exit_assertion": {
-              "type": "string",
-              "description": "Assertion evaluated after each iteration to determine whether to leave the loop.",
-              "minLength": 1
+            "body": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WorkflowNode"
+              },
+              "minItems": 1
+            },
+            "entry": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "until": {
+              "type": "string"
+            },
+            "on_exhausted": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "failed"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
             "type",
             "id",
-            "body",
             "max_iterations",
-            "exit_assertion"
+            "body",
+            "until"
+          ],
+          "additionalProperties": true
+        }
+      ]
+    },
+    "WorkflowWorkStart": {
+      "type": "object",
+      "description": "Work governance options when starting a workflow.",
+      "properties": {
+        "work_uid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objective": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "goal": {
+          "type": "object"
+        },
+        "acceptance": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "Acceptance clause.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "statement": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "statement"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "max_budget_usd": {
+          "type": "number"
+        },
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "ultra_work"
+          ]
+        },
+        "frozen_interfaces": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "description": "Approved interface and reserved files.",
+            "properties": {
+              "signature": {
+                "type": "string"
+              },
+              "protected_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "signature",
+              "protected_paths"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "Worker package.",
+            "properties": {
+              "charter_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "task": {
+                "type": "string"
+              },
+              "max_budget_usd": {
+                "type": "number"
+              },
+              "isolation": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "shared",
+                      "worktree",
+                      "cow-clone"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "charter_id",
+              "task",
+              "max_budget_usd"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "goal",
+        "acceptance",
+        "max_budget_usd",
+        "frozen_interfaces",
+        "packages"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowDocumentResponse": {
+      "type": "object",
+      "description": "Saved workflow source and optional active run.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "yaml": {
+          "type": "string"
+        },
+        "definition": {
+          "$ref": "#/$defs/WorkflowDagSpec"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowRunView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_definition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowDagSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "yaml",
+        "definition",
+        "run",
+        "run_definition"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowDocumentRequest": {
+      "description": "Structured workflow definition or YAML source for the definition endpoint.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/WorkflowDagSpec"
+        },
+        {
+          "type": "object",
+          "description": "YAML source.",
+          "properties": {
+            "yaml": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "yaml"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Wrapped definition.",
+          "properties": {
+            "definition": {
+              "$ref": "#/$defs/WorkflowDagSpec"
+            }
+          },
+          "required": [
+            "definition"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "string"
         }
       ]
     },
@@ -4710,52 +5216,194 @@
       "type": "object",
       "description": "Request body for POST /api/v1/workflows/:id/run.",
       "properties": {
-        "inputs": {
-          "type": "object",
-          "description": "Named inputs made available to node templates.",
-          "additionalProperties": true
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "pause",
+            "resume",
+            "approve_gate"
+          ]
+        },
+        "inputs": {},
+        "output": {},
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowWorkStart"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
     },
-    "WorkflowRunResponse": {
+    "WorkflowRunView": {
       "type": "object",
-      "description": "Response for starting or replaying a workflow run.",
+      "description": "Live workflow execution as projected by the host.",
       "properties": {
         "run_id": {
           "type": "string",
-          "description": "Identifier of the workflow execution.",
           "minLength": 1
+        },
+        "work_uid": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "graph_revision": {
           "type": "integer",
-          "description": "Revision of the graph used by the workflow execution.",
           "minimum": 0
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "running",
+            "paused",
+            "awaiting_human",
+            "failed",
+            "finished"
+          ]
+        },
+        "node_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "passed",
+                "failed"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "Progress for one node.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "passed",
+                  "ready",
+                  "running",
+                  "paused",
+                  "awaiting_human",
+                  "failed",
+                  "finished"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "status"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "pause_requested": {
+          "type": "boolean"
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "type": "object",
+              "description": "Active Work budget.",
+              "properties": {
+                "limit_usd": {
+                  "type": "number"
+                },
+                "spent_usd": {
+                  "type": "number"
+                },
+                "reserved_usd": {
+                  "type": "number"
+                },
+                "warning": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "limit_usd",
+                "spent_usd",
+                "reserved_usd",
+                "warning"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "run_id",
-        "graph_revision"
+        "work_uid",
+        "graph_revision",
+        "status",
+        "node_id",
+        "message",
+        "outcome",
+        "nodes",
+        "pause_requested",
+        "budget"
+      ],
+      "additionalProperties": false
+    },
+    "WorkflowRunResponse": {
+      "type": "object",
+      "description": "Updated run and graph after a run, live edit, or replay request.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run": {
+          "$ref": "#/$defs/WorkflowRunView"
+        },
+        "run_definition": {
+          "$ref": "#/$defs/WorkflowDagSpec"
+        }
+      },
+      "required": [
+        "id",
+        "run",
+        "run_definition"
       ],
       "additionalProperties": false
     },
     "WorkflowPatchLiveRequest": {
       "type": "object",
-      "description": "Request body for POST /api/v1/workflows/:id/patch_live. The expected revision is checked atomically and applied edits advance graph_revision.",
+      "description": "Ordered live graph edits for POST /api/v1/workflows/:id/patch_live.",
       "properties": {
-        "run_id": {
-          "type": "string",
-          "description": "Identifier of the workflow execution.",
-          "minLength": 1
-        },
-        "expected_graph_revision": {
-          "type": "integer",
-          "description": "Graph revision the edits were prepared against.",
-          "minimum": 0
-        },
-        "operations": {
+        "edits": {
           "type": "array",
-          "description": "Ordered edits applied together to the live graph.",
           "items": {
             "$ref": "#/$defs/WorkflowPatchOperation"
           },
@@ -4763,275 +5411,136 @@
         }
       },
       "required": [
-        "run_id",
-        "expected_graph_revision",
-        "operations"
+        "edits"
       ],
       "additionalProperties": false
     },
     "WorkflowPatchLiveResponse": {
-      "description": "Successful live edit response with the run ID and updated graph revision.",
+      "description": "Updated run and graph after applying live edits.",
       "$ref": "#/$defs/WorkflowRunResponse"
     },
     "WorkflowPatchOperation": {
-      "description": "Live workflow edit or checkpoint operation.",
+      "description": "An edit to the live workflow graph.",
       "oneOf": [
         {
           "type": "object",
-          "description": "Let active work settle and pause downstream nodes.",
+          "description": "Workflow insert after edit.",
           "properties": {
-            "type": {
-              "const": "pause_downstream",
-              "description": "Payload discriminator."
+            "kind": {
+              "const": "insert_after"
             },
-            "node_id": {
+            "after": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
-            }
-          },
-          "required": [
-            "type",
-            "node_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "description": "Insert a node into the live graph.",
-          "properties": {
-            "type": {
-              "const": "insert_node",
-              "description": "Payload discriminator."
             },
             "node": {
               "$ref": "#/$defs/WorkflowNode"
             }
           },
           "required": [
-            "type",
+            "kind",
+            "after",
             "node"
           ],
           "additionalProperties": false
         },
         {
           "type": "object",
-          "description": "Delete a node from the live graph.",
+          "description": "Workflow remove edit.",
           "properties": {
-            "type": {
-              "const": "delete_node",
-              "description": "Payload discriminator."
+            "kind": {
+              "const": "remove"
             },
             "node_id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             }
           },
           "required": [
-            "type",
+            "kind",
             "node_id"
           ],
           "additionalProperties": false
         },
         {
           "type": "object",
-          "description": "Update an existing node. The resulting node must satisfy its node schema.",
+          "description": "Workflow replace graph edit.",
           "properties": {
-            "type": {
-              "const": "update_node",
-              "description": "Payload discriminator."
+            "kind": {
+              "const": "replace_graph"
+            },
+            "entry": {
+              "type": "string",
+              "minLength": 1
+            },
+            "nodes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WorkflowNode"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "entry",
+            "nodes"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Workflow update edit.",
+          "properties": {
+            "kind": {
+              "const": "update"
             },
             "node_id": {
               "type": "string",
-              "description": "Identifier of a node in this DAG.",
               "minLength": 1
             },
             "patch": {
               "type": "object",
-              "description": "Incremental changes to the node's configuration.",
+              "description": "Updatable node settings.",
               "properties": {
-                "label": {
-                  "type": "string",
-                  "description": "Display label for this node.",
-                  "minLength": 1
-                },
-                "depends_on": {
-                  "type": "array",
-                  "description": "Predecessor node identifiers.",
-                  "items": {
-                    "type": "string",
-                    "description": "Identifier of a predecessor.",
-                    "minLength": 1
-                  },
-                  "uniqueItems": true
-                },
-                "role": {
-                  "type": "string",
-                  "description": "New role for an agent node.",
-                  "minLength": 1
-                },
-                "input_template": {
-                  "type": "string",
-                  "description": "New task input template.",
-                  "minLength": 1
-                },
-                "output_schema": {
-                  "type": [
-                    "object",
-                    "boolean"
-                  ],
-                  "description": "New output schema."
-                },
                 "model": {
-                  "type": "string",
-                  "description": "Provider/model identifier, or inherit to use the parent configuration.",
-                  "minLength": 1
-                },
-                "thinking": {
-                  "$ref": "#/$defs/RequestedThinkingLevel"
-                },
-                "prompt": {
-                  "type": "string",
-                  "description": "Node-specific instructions.",
-                  "minLength": 1
-                },
-                "write_scope": {
-                  "type": "array",
-                  "description": "Workspace-relative write scope authorized for the agent.",
-                  "items": {
-                    "type": "string",
-                    "description": "Path or pattern.",
-                    "minLength": 1
-                  },
-                  "uniqueItems": true
-                },
-                "timeout_ms": {
-                  "type": "integer",
-                  "description": "Execution timeout in milliseconds.",
-                  "minimum": 1
-                },
-                "retry": {
-                  "type": "object",
-                  "description": "Retry policy for the node.",
-                  "properties": {
-                    "max_attempts": {
-                      "type": "integer",
-                      "description": "Maximum number of attempts including the initial attempt.",
-                      "minimum": 1
-                    },
-                    "backoff_ms": {
-                      "type": "integer",
-                      "description": "Delay between attempts in milliseconds.",
-                      "minimum": 0
-                    }
-                  },
-                  "additionalProperties": false
-                },
-                "fan_out": {
-                  "type": "array",
-                  "description": "Agent launches to dispatch in parallel.",
-                  "items": {
-                    "$ref": "#/$defs/FleetSpawnSpec"
-                  },
-                  "minItems": 1
-                },
-                "aggregate": {
-                  "type": "string",
-                  "description": "Result collection strategy.",
-                  "enum": [
-                    "all",
-                    "first_pass",
-                    "synthesizer_agent"
+                  "type": [
+                    "string",
+                    "null"
                   ]
                 },
-                "synthesizer_agent": {
-                  "type": "string",
-                  "description": "Role responsible for synthesizing the fleet's results.",
-                  "minLength": 1
+                "thinking": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
-                "command": {
-                  "type": "array",
-                  "description": "Command argv in execution order.",
-                  "items": {
-                    "type": "string",
-                    "description": "Command argument.",
-                    "minLength": 1
-                  },
-                  "minItems": 1
+                "prompt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
-                "condition": {
-                  "type": "string",
-                  "description": "New routing expression.",
-                  "minLength": 1
-                },
-                "classifier": {
-                  "type": "string",
-                  "description": "New routing classifier.",
-                  "minLength": 1
-                },
-                "branches": {
-                  "type": "object",
-                  "description": "Router outcome labels mapped to destination node IDs.",
-                  "propertyNames": {
-                    "minLength": 1
-                  },
-                  "additionalProperties": {
-                    "type": "string",
-                    "description": "Identifier of a node in this DAG.",
-                    "minLength": 1
-                  }
-                },
-                "body": {
-                  "type": "array",
-                  "description": "Member node identifiers for the bounded loop.",
-                  "items": {
-                    "type": "string",
-                    "description": "Identifier of a loop member node.",
-                    "minLength": 1
-                  },
-                  "minItems": 1,
-                  "uniqueItems": true
-                },
-                "max_iterations": {
-                  "type": "integer",
-                  "description": "New iteration limit.",
-                  "minimum": 1
-                },
-                "exit_assertion": {
-                  "type": "string",
-                  "description": "Assertion evaluated after each iteration to determine whether to leave the loop.",
-                  "minLength": 1
+                "write_scope": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
-              "additionalProperties": false,
-              "minProperties": 1
+              "additionalProperties": false
             }
           },
           "required": [
-            "type",
+            "kind",
             "node_id",
             "patch"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "description": "Replay a node from its checkpoint and rerun the affected downstream subgraph.",
-          "properties": {
-            "type": {
-              "const": "replay_node",
-              "description": "Payload discriminator."
-            },
-            "node_id": {
-              "type": "string",
-              "description": "Identifier of a node in this DAG.",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "type",
-            "node_id"
           ],
           "additionalProperties": false
         }
@@ -5039,21 +5548,14 @@
     },
     "WorkflowReplayNodeRequest": {
       "type": "object",
-      "description": "Request body for POST /api/v1/workflows/:id/replay_node. Passed upstream checkpoints can be reused.",
+      "description": "Request body for POST /api/v1/workflows/:id/replay_node.",
       "properties": {
-        "run_id": {
-          "type": "string",
-          "description": "Identifier of the workflow execution.",
-          "minLength": 1
-        },
         "node_id": {
           "type": "string",
-          "description": "Identifier of a node in this DAG.",
           "minLength": 1
         }
       },
       "required": [
-        "run_id",
         "node_id"
       ],
       "additionalProperties": false
@@ -5076,51 +5578,121 @@
           "const": "workflow.node_updated",
           "description": "Event discriminator."
         },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
         "workflow_id": {
           "type": "string",
           "description": "Workflow definition identifier.",
           "minLength": 1
         },
-        "run_id": {
-          "type": "string",
-          "description": "Identifier of the workflow execution.",
-          "minLength": 1
-        },
         "node_id": {
-          "type": "string",
-          "description": "Identifier of a node in this DAG.",
-          "minLength": 1
-        },
-        "graph_revision": {
-          "type": "integer",
-          "description": "Revision that produced this node state.",
-          "minimum": 0
-        },
-        "status": {
-          "type": "string",
-          "description": "Lifecycle status of a workflow node.",
-          "enum": [
-            "pending",
-            "running",
-            "waiting_approval",
-            "paused",
-            "succeeded",
-            "failed",
-            "skipped",
-            "cancelled"
+          "type": [
+            "string",
+            "null"
           ]
+        },
+        "run": {
+          "$ref": "#/$defs/WorkflowRunView"
         }
       },
       "required": [
         "seq",
         "space_id",
         "type",
+        "channel",
         "workflow_id",
-        "run_id",
         "node_id",
-        "graph_revision",
-        "status"
+        "run"
       ],
+      "additionalProperties": false
+    },
+    "RoleCharterOverrides": {
+      "type": "object",
+      "description": "Optional overrides within the authority of the charter issuer.",
+      "properties": {
+        "tools": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "write_scope": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permission_mode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "read-only",
+                "workspace",
+                "default",
+                "accept-edits",
+                "bypass",
+                "bypass-permissions"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_turns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_budget_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "additionalProperties": false
     },
     "RoleCharter": {
@@ -5209,7 +5781,7 @@
           "additionalProperties": false
         },
         "overrides": {
-          "$ref": "#/$defs/AgentOverrides"
+          "$ref": "#/$defs/RoleCharterOverrides"
         }
       },
       "required": [
@@ -5225,6 +5797,28 @@
       ],
       "additionalProperties": false,
       "x-kiana-max-tokens": 400
+    },
+    "CharterDocument": {
+      "type": "object",
+      "description": "Saved role charter and its host token estimate.",
+      "properties": {
+        "charter": {
+          "$ref": "#/$defs/RoleCharter"
+        },
+        "estimated_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token_limit": {
+          "const": 400
+        }
+      },
+      "required": [
+        "charter",
+        "estimated_tokens",
+        "token_limit"
+      ],
+      "additionalProperties": false
     },
     "CharterIssuedEvent": {
       "type": "object",
@@ -5244,15 +5838,38 @@
           "const": "charter.issued",
           "description": "Event discriminator."
         },
+        "channel": {
+          "type": "string",
+          "description": "Shared event stream persistence channel.",
+          "enum": [
+            "durable",
+            "volatile"
+          ]
+        },
         "charter": {
           "$ref": "#/$defs/RoleCharter"
+        },
+        "charter_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "estimated_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token_limit": {
+          "const": 400
         }
       },
       "required": [
         "seq",
         "space_id",
         "type",
-        "charter"
+        "channel",
+        "charter",
+        "charter_id",
+        "estimated_tokens",
+        "token_limit"
       ],
       "additionalProperties": false
     },

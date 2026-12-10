@@ -131,12 +131,13 @@ fn result_only_keeps_frames_required_to_complete_the_turn() {
 
 #[test]
 fn multimodal_user_frame_canonicalizes_query_id_without_exposing_data_in_errors() {
-    let alias = r#"{"type":"user","queryId":"turn-2","message":{"role":"user","content":[{"type":"text","text":"看看截图"},{"type":"image","media_type":"image/png","data":"aGVsbG8="}]}}"#;
+    let alias = r#"{"type":"user","queryId":"turn-2","json_schema":{"type":"object"},"message":{"role":"user","content":[{"type":"text","text":"看看截图"},{"type":"image","media_type":"image/png","data":"aGVsbG8="}]}}"#;
     let frame = parse_stream_input_frame(alias).unwrap().unwrap();
     assert_eq!(
         frame,
         StreamInputFrame::User(UserInputFrame {
             query_id: Some("turn-2".into()),
+            json_schema: Some(json!({"type": "object"})),
             content: UserInputContent::Blocks(vec![
                 UserInputBlock::Text {
                     text: "看看截图".into()

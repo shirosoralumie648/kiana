@@ -327,6 +327,7 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         "Cycle to previous model",
     );
     add("app.model.select", one("ctrl+l"), "Open model selector");
+    add("app.model.scope", one("alt+s"), "Switch model scope");
     add("app.tools.expand", one("ctrl+o"), "Toggle tool output");
     add(
         "app.thinking.toggle",

@@ -12,7 +12,7 @@ use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
 use kiana_tools::remote::tool_operations::RemoteToolOperations;
 use kiana_tools::remote::{SshConnectOptions, SshTarget, ssh_connection};
 
-use crate::cli::args::{Args, RemoteLocation};
+use crate::cli::args::{Args, RemoteLocation, remote_availability_error};
 use crate::cli::setup::Output;
 
 pub(super) async fn connect_remote_workspace(
@@ -22,6 +22,9 @@ pub(super) async fn connect_remote_workspace(
     let Some(location) = args.remote.as_ref() else {
         return Ok(None);
     };
+    if let Some(error) = remote_availability_error(args) {
+        return Err(AgentSessionRuntimeError::Other(error.to_owned()));
+    }
     if args.help || args.list_models.is_some() {
         return Ok(None);
     }

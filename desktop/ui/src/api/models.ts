@@ -87,7 +87,7 @@ export interface ProviderPatch {
 /** Catalog and status returned by provider model discovery. */
 export interface DiscoveryResult {
   readonly fetched_at: number;
-  readonly etag?: string | null;
+  readonly etag: string | null;
   readonly offline: boolean;
   readonly warnings: readonly string[];
 }
@@ -107,9 +107,9 @@ export interface PreflightResult {
   readonly requested_thinking: ThinkingLevel;
   readonly effective_thinking: ThinkingLevel;
   readonly clamped: boolean;
-  readonly budget_tokens?: number | null;
+  readonly budget_tokens: number | null;
   readonly warnings: readonly string[];
-  readonly error?: string | null;
+  readonly error: string | null;
 }
 
 /** Currently selected model and reasoning settings. */

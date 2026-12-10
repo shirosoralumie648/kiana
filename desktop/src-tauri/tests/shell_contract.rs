@@ -45,6 +45,7 @@ fn native_ipc_is_limited_to_the_live_workbench() {
             "verify_update_package",
             "get_daemon_endpoint",
             "pick_folder",
+            "save_diagnostics_bundle",
         ]
     );
     assert_eq!(validate_window("main"), Ok(()));
@@ -58,6 +59,17 @@ fn native_ipc_is_limited_to_the_live_workbench() {
             .is_ok()
     );
     assert!(CommandName::LogsTail.decode(json!({"limit": 25})).is_ok());
+    assert!(
+        CommandName::SaveDiagnosticsBundle
+            .decode(json!({"archive": [80, 75, 3, 4]}))
+            .is_ok()
+    );
+    assert_eq!(
+        CommandName::SaveDiagnosticsBundle
+            .decode(json!({"archive": [80, 75, 3, 4], "path": "elsewhere.zip"}))
+            .unwrap_err(),
+        ErrorCode::InvalidParams
+    );
     assert_eq!(
         CommandName::LogsTail
             .decode(json!({"limit": 25, "path": "foo"}))

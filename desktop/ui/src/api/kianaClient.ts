@@ -12,7 +12,10 @@ import type {
   ActiveModelState, DetectLocalModelsResult, DiscoveryResult, ModelsCatalog, PreflightRequest,
   PreflightResult, ProviderPatch, SetActiveModelRequest,
 } from "./models.ts";
-import type { CharterDocument, FleetAction, FleetTree, RoleCharter, WorkflowAction, WorkflowDefinition, WorkflowDocument } from "./fleet.ts";
+import type {
+  CharterDocument, FleetAction, FleetPatchAction, FleetPatchResponse, FleetTree, RoleCharter, WorkflowAction,
+  WorkflowDefinition, WorkflowDocument,
+} from "./fleet.ts";
 import { invokeNative, isNativeDesktop } from "./native.ts";
 import type { CommandAccepted, SessionCompact, SessionCompacted, SessionHandoff, SessionHandoffResult, WorkCommandRequest } from "./schema.ts";
 
@@ -26,7 +29,7 @@ export type DaemonStatus = "connecting" | "online" | "reconnecting" | "unconfigu
 export interface DaemonObserver {
   onStatus(status: DaemonStatus): void;
   onEvent(event: DaemonEvent): void;
-  onSnapshot(snapshot: DaemonSnapshot, spaceId?: string, daemonSessionId?: string): void;
+  onSnapshot(snapshot: DaemonSnapshot, spaceId?: string, daemonSessionId?: string, resnapshot?: boolean): void;
   onSessionUnavailable?(spaceId: string): void;
   onSequence?(seq: number): void;
   onSessionEvent?(event: DaemonSessionEvent): void;
@@ -401,6 +404,8 @@ export class KianaDaemonClient {
   }
 
   /** Sends a fleet action with its target and parameters. */
+  controlFleet(spaceId: string, request: FleetPatchAction): Promise<FleetPatchResponse>;
+  controlFleet(spaceId: string, request: FleetAction): Promise<unknown>;
   controlFleet(spaceId: string, { action, ...request }: FleetAction): Promise<unknown> {
     return this.#request("POST", query(`/api/v1/fleet/${action}`, { space_id: spaceId }), request);
   }
@@ -533,6 +538,7 @@ export class KianaDaemonClient {
   async #maintain(observer: DaemonObserver, signal: AbortSignal): Promise<void> {
     const cursors: Cursors = { ide: undefined, daemonSessionId: undefined, session: undefined, sessionId: undefined };
     let attempt = 0;
+    let resnapshot = false;
     while (!signal.aborted) {
       const connection = new AbortController();
       const active = AbortSignal.any([signal, connection.signal]);
@@ -551,8 +557,16 @@ export class KianaDaemonClient {
           cursors.session = undefined;
         }
         cursors.daemonSessionId = snapshot.session_id;
-        if (!observer.onSessionEvent) observer.onSnapshot(snapshot);
-        if (cursors.ide === undefined) await this.#recoverIde(observer, cursors, active);
+        let snapshotReady = () => {};
+        const waitForSnapshot = new Promise<void>(resolve => { snapshotReady = resolve; });
+        const publishSnapshot = async (next: DaemonSnapshot, space?: string) => {
+          // Let the observer discard stale state before any recovered IDE events arrive.
+          observer.onSnapshot(next, space, snapshot.session_id, resnapshot);
+          if (cursors.ide === undefined) await this.#recoverIde(observer, cursors, active);
+          resnapshot = false;
+          snapshotReady();
+        };
+        if (!observer.onSessionEvent) await publishSnapshot(snapshot);
         let ideReady = false;
         let sessionReady = !observer.onSessionEvent;
         const publishOnline = () => {
@@ -561,18 +575,21 @@ export class KianaDaemonClient {
           observer.onStatus("online");
         };
         await Promise.race([
-          this.#ideEvents(observer, cursors, active, () => {
+          waitForSnapshot.then(() => this.#ideEvents(observer, cursors, active, () => {
             ideReady = true;
             publishOnline();
-          }),
+          })),
           ...(observer.onSessionEvent ? [this.#followSessionSpace(observer, cursors, active, snapshot, () => {
             sessionReady = true;
             publishOnline();
-          })] : []),
+          }, publishSnapshot)] : []),
         ]);
       } catch (error) {
         if (signal.aborted) return;
-        if (error instanceof DaemonError && error.code === "E_DAEMON_IDE_RESNAPSHOT") cursors.ide = undefined;
+        if (error instanceof DaemonError && error.code === "E_DAEMON_IDE_RESNAPSHOT") {
+          cursors.ide = undefined;
+          resnapshot = true;
+        }
         if (error instanceof DaemonError && ["E_SEQ_GAP", "E_DAEMON_SESSION_RESNAPSHOT"].includes(error.code)) {
           cursors.session = undefined;
         }
@@ -589,6 +606,7 @@ export class KianaDaemonClient {
 
   async #followSessionSpace(
     observer: DaemonObserver, cursors: Cursors, signal: AbortSignal, initial: DaemonSnapshot, ready: () => void,
+    publishSnapshot: (snapshot: DaemonSnapshot, space?: string) => Promise<void>,
   ): Promise<void> {
     let first = true;
     while (!signal.aborted) {
@@ -605,7 +623,8 @@ export class KianaDaemonClient {
         if (cursors.sessionId !== snapshot.session_id) cursors.session = undefined;
         cursors.sessionId = snapshot.session_id;
         cursors.session ??= snapshot.watermark_seq;
-        observer.onSnapshot(snapshot, space, initial.session_id);
+        await publishSnapshot(snapshot, space);
+        selected.throwIfAborted();
         await this.#sessionEvents(observer, cursors, selected, ready, space);
       } catch (error) {
         if (signal.aborted) throw error;

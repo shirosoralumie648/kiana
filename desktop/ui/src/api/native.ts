@@ -4,7 +4,7 @@ import { DaemonError, record } from "./kianaWire.ts";
 import { readSyncStatus } from "./syncStatus.ts";
 
 type NativeCommand = "get_daemon_endpoint" | "pick_folder" | "host_status" | "host_restart"
-  | "logs_tail" | "get_sync_status" | "verify_update_package";
+  | "logs_tail" | "get_sync_status" | "verify_update_package" | "save_diagnostics_bundle";
 
 interface NativeRuntime {
   invoke(command: NativeCommand, args: Readonly<Record<string, unknown>>): Promise<unknown>;
@@ -71,4 +71,12 @@ export async function getHostLogs() {
 /** Fetches and parses the host synchronization status. */
 export async function getSyncStatus() {
   return readSyncStatus(await invokeNative("get_sync_status"));
+}
+
+/** Saves the exported diagnostic archive to a native destination and returns its path. */
+export async function saveDiagnosticsBundle(archive: Blob): Promise<string> {
+  const bytes = Array.from(new Uint8Array(await archive.arrayBuffer()));
+  const path = await invokeNative("save_diagnostics_bundle", { archive: bytes });
+  if (typeof path !== "string" || !path.trim()) throw new DaemonError("E_INVALID_DIAGNOSTIC_DESTINATION", 0);
+  return path;
 }

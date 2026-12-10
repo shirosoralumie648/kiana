@@ -4,6 +4,7 @@ use std::path::Path;
 
 use kiana_config::settings::FileSettingsStorage;
 use kiana_config::settings::layers::ConfigLayerSource;
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::permissions::local_settings_path;
 use kiana_config::settings::versioning::{RollbackError, list_backups, rollback_file};
 use kiana_core::config::APP_NAME;
@@ -84,6 +85,14 @@ pub fn handle_settings_config_command(
     args: &[String],
     options: &PackageCommandRuntimeOptions,
 ) -> ConfigCommandOutcome {
+    handle_settings_config_command_with_policy(args, options, SettingsLoadPolicy::default())
+}
+
+pub(crate) fn handle_settings_config_command_with_policy(
+    args: &[String],
+    options: &PackageCommandRuntimeOptions,
+    policy: SettingsLoadPolicy,
+) -> ConfigCommandOutcome {
     let [config, command, rest @ ..] = args else {
         return ConfigCommandOutcome::NotHandled;
     };
@@ -99,6 +108,10 @@ pub fn handle_settings_config_command(
     {
         output.write_line_stdout(&command.usage());
         return ConfigCommandOutcome::Handled { exit_code: 0 };
+    }
+    if matches!(command, ConfigCommand::Rollback) && policy.read_only {
+        output.write_line_stderr("settings are read-only (--no-config)");
+        return ConfigCommandOutcome::Handled { exit_code: 1 };
     }
     let args = match parse_config_args(command, rest) {
         Ok(args) => args,

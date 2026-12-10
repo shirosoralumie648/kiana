@@ -18,8 +18,7 @@
 //! - `/import` 遇到会话 cwd 缺失：额外弹一次确认框，用户同意后带 `cwd_override` 重试。
 //! - `/import` 的其它错误：走 `handle_fatal_runtime_error`（打印错误、记录崩溃、退出
 //!   进程）。
-//! - `/share`、`/bug` 的 `Err`：走 `uncaught_crash`。这不是遗漏——TS 里这些
-//!   `await` 的拒绝无人捕获，会被 `uncaughtException` 处理器转成崩溃；这里复刻同一条路径。
+//! - `/share`、`/bug`：显示错误并继续会话。
 //! - `/share` 仅在交互 TUI 路径上传前弹确认框（目的地、条目数/字节数、内容与风险提示），
 //!   默认焦点在取消；print/json/RPC 无头路径没有确认步骤，行为不变。
 //!
@@ -28,6 +27,7 @@
 //! - 本文件只做编排；实际导出/导入/分享/提交 bug 的行为与错误文案由被调用方决定。
 //! - `fg` 依赖全局主题已初始化，未初始化会 panic（与 TS 在此处抛错一致）。
 
+use std::future::Future;
 use std::rc::Rc;
 
 use kiana_json::js_trim;
@@ -175,11 +175,16 @@ impl InteractiveMode {
     ///
     /// 两个回调都只持有 `Weak`，分享期间模式被释放时静默丢弃提示。
     ///
-    /// 失败走 `uncaught_crash`（见模块文档：TS 侧是未捕获的 Promise 拒绝）。正常情况
-    /// 下该路径会直接退出进程，`uncaught_crash` 之后的代码不会执行；只有在测试接管了
-    /// 退出（`set_exit_hook_for_test`）它才返回，此时仍会调用 `restore_editor_into_slot`
-    /// 把编辑器放回槽位。
     pub(crate) async fn handle_share_command(&mut self) {
+        self.handle_share_command_with(share_session).await;
+    }
+
+    pub(in crate::interactive_mode) async fn handle_share_command_with<F>(
+        &mut self,
+        upload: impl FnOnce(SessionShareContext) -> F,
+    ) where
+        F: Future<Output = Result<(), kiana_ai::auth::types::AuthError>>,
+    {
         let session = self.session();
         let destination = session.settings_manager().get_session_share_destination();
         let summary = summarize_session_for_share(&session, destination);
@@ -217,11 +222,8 @@ impl InteractiveMode {
             show_status,
             show_error,
         };
-        if let Err(error) = share_session(context).await {
-            // TS：`handleShareCommand()` 的拒绝没有被捕获（`onSubmit` 调用它时不 await），
-            // 变成 unhandled rejection → `uncaughtException` → `uncaughtCrash`（退出 1、
-            // 记录崩溃）。这里直接走同一条崩溃路径，而不是静默吞掉错误。
-            self.uncaught_crash(&error, None);
+        if let Err(error) = upload(context).await {
+            self.show_error(&format!("Share failed: {error}"));
         }
         // `/share` 结束时由子系统恢复编辑器；刷新地址，避免后续焦点指向旧代理。
         self.restore_editor_into_slot();
@@ -273,20 +275,14 @@ impl InteractiveMode {
     }
 
     /// `/bug` 的结果处理。
-    ///
-    /// TS：`await reportBug(...)` 的拒绝没有被 `handleBugCommand` 捕获（编辑器在
-    /// `onSubmit` 里不 await 它），变成 unhandled rejection → `uncaughtException`
-    /// → `uncaughtCrash`（退出 1、记录崩溃）。必须走同一条崩溃路径，而不是静默吞掉；
-    /// 只有成功路径才恢复编辑器（TS 里 `reportBug` 内部已经恢复，这里是 Rust 的显式
-    /// 收尾，与之前的行为一致）。
     pub(crate) fn finish_bug_command(
         &mut self,
         result: Result<(), kiana_session_core::session_manager::SessionManagerError>,
     ) {
-        match result {
-            Ok(()) => self.restore_editor_into_slot(),
-            Err(error) => self.uncaught_crash(&error, None),
+        if let Err(error) = result {
+            self.show_error(&format!("Bug report failed: {error}"));
         }
+        self.restore_editor_into_slot();
     }
 
     /// `handleCopyCommand(options?)`。

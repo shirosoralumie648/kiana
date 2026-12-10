@@ -384,7 +384,20 @@ impl TuiMainScreen {
         show_hardware_cursor: Option<bool>,
         log_directory: Option<String>,
     ) -> Self {
-        let mut base = TuiBase::new(terminal, show_hardware_cursor, log_directory);
+        Self::with_shared_terminal(
+            Rc::new(RefCell::new(terminal)),
+            show_hardware_cursor,
+            log_directory,
+        )
+    }
+
+    /// Build a regular renderer using an existing terminal handle.
+    pub fn with_shared_terminal(
+        terminal: Rc<RefCell<Box<dyn Terminal>>>,
+        show_hardware_cursor: Option<bool>,
+        log_directory: Option<String>,
+    ) -> Self {
+        let mut base = TuiBase::with_shared_terminal(terminal, show_hardware_cursor, log_directory);
         let state = Rc::new(RefCell::new(RenderState::default()));
         base.set_lifecycle_hooks(Box::new(MainScreenHooks {
             state: Rc::clone(&state),

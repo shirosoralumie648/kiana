@@ -494,8 +494,10 @@ fn assemble_mode_inner(
     options: InteractiveModeOptions,
     auto_trust_on_reload_cwd: Option<String>,
 ) -> InteractiveModeInner {
+    let terminal = ui.renderer.borrow().terminal();
     InteractiveModeInner {
         runtime_host,
+        terminal,
         renderer: ui.renderer,
         ui: ui.ui,
         main_screen_render_state: None,

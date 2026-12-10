@@ -526,3 +526,17 @@ pub fn publish_json(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn assert_local_ide_event_contract(event: &serde_json::Value) {
+    use kiana_ai::utils::validation::{check_json_schema, collect_json_schema_errors};
+    let mut schema =
+        kiana_json::parse_native(include_str!("../../../protocol/ide-local-v1.schema.json"))
+            .unwrap();
+    schema["$ref"] = serde_json::json!("#/$defs/LocalIdeAgentEvent");
+    assert!(
+        check_json_schema(&schema, event),
+        "schema rejected {event}: {:?}",
+        collect_json_schema_errors(&schema, event)
+    );
+}

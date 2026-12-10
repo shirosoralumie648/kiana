@@ -133,7 +133,11 @@ class ResultObject:
             budget=ResultBudget.from_dict(raw_budget) if isinstance(raw_budget, dict) else None,
             error_code=data.get("error_code"),
             error_category=data.get("error_category"),
-            exit_code=to_ci_exit_code(raw_exit) if isinstance(raw_exit, int) else None,
+            exit_code=(
+                to_ci_exit_code(raw_exit)
+                if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+                else None
+            ),
             duration_ms=data.get("duration_ms"),
             query_id=data.get("query_id"),
         )

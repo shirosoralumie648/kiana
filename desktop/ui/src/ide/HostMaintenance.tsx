@@ -2,7 +2,7 @@
 
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import type { DiagnosticBundlePreview, KianaDaemonClient } from "../api/kianaClient.ts";
-import { getHostLogs, getHostStatus, getSyncStatus, restartHost } from "../api/native.ts";
+import { getHostLogs, getHostStatus, getSyncStatus, isNativeDesktop, restartHost, saveDiagnosticsBundle } from "../api/native.ts";
 import type { HostStatus } from "../api/native.ts";
 import type { SyncStatus } from "../api/syncStatus.ts";
 import { verifyUpdatePackage } from "../api/updateVerification.ts";
@@ -51,6 +51,7 @@ function Diagnostics(props: { client: HostMaintenanceProps["client"]; t: Transla
   const [preview, setPreview] = createSignal<DiagnosticBundlePreview>();
   const [pending, setPending] = createSignal(false);
   const [status, setStatus] = createSignal<"downloaded" | "failed">();
+  const [savedPath, setSavedPath] = createSignal<string>();
   let mounted = true;
   onCleanup(() => { mounted = false; });
 
@@ -58,6 +59,7 @@ function Diagnostics(props: { client: HostMaintenanceProps["client"]; t: Transla
     if (pending()) return;
     setPending(true);
     setStatus(undefined);
+    setSavedPath(undefined);
     try {
       if (action === "preview") {
         const result = await props.client.previewDiagnosticBundle();
@@ -65,6 +67,11 @@ function Diagnostics(props: { client: HostMaintenanceProps["client"]; t: Transla
       } else {
         const archive = await props.client.exportDiagnosticBundle();
         if (!mounted) return;
+        if (isNativeDesktop()) {
+          const path = await saveDiagnosticsBundle(archive);
+          if (mounted) setSavedPath(path);
+          return;
+        }
         const url = URL.createObjectURL(archive);
         try {
           const anchor = document.createElement("a");
@@ -95,6 +102,7 @@ function Diagnostics(props: { client: HostMaintenanceProps["client"]; t: Transla
       <Show when={result().redaction.log?.omitted}><p>{t("ide.maintenance.bundle_logs_omitted")}</p></Show>
       <ul><For each={result().entries}>{entry => <li><code>{entry}</code></li>}</For></ul>
     </>}</Show>
+    <Show when={savedPath()}>{path => <p role="status">{t("ide.maintenance.bundle_saved", [path()])}</p>}</Show>
     <Show when={status() === "downloaded"}><p role="status">{t("ide.maintenance.bundle_downloaded")}</p></Show>
     <Show when={status() === "failed"}><p role="alert">{t("ide.maintenance.bundle_failed")}</p></Show>
   </section>;

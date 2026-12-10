@@ -1,6 +1,7 @@
 use super::account_auth::account_auth_context;
 use super::extension_host::{ExtensionSources, HostedResources};
-use super::permissions::acp_mcp_sandbox;
+use super::mcp_permissions::prepare_mcp_extension;
+use super::permissions::mcp_sandbox;
 use super::runtime_project::RuntimeProject;
 use super::session_runtime::CreateRuntimeCaptures;
 use super::session_runtime::IdeRuntimes;
@@ -8,7 +9,7 @@ use super::support::abort_scope_with_timeout;
 use super::support::lock_map;
 use super::support::lock_option;
 use super::support::process_cwd;
-use crate::cli::args::{Args, Mode};
+use crate::cli::args::Args;
 use crate::cli::auth_status::read_auth_json;
 use kiana_config::auth::models_store::InMemoryCodingAgentModelsStore;
 use kiana_config::models::runtime::ModelRuntime;
@@ -18,6 +19,7 @@ use kiana_config::settings::SettingsManager;
 use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
 use kiana_extensions::builtins::{McpExtensionOptions, create_mcp_extension};
 use kiana_resources::loader::DefaultResourceLoaderOptions;
+use kiana_session::agent_session::sandbox_config::SandboxEnvSnapshot;
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
 use kiana_session::agent_session_services::AgentSessionServices;
 use kiana_session::agent_session_services::CreateAgentSessionServicesOptions;
@@ -220,8 +222,8 @@ fn runtime_extensions(
                     factory,
                     builtin: Some(true),
                     ..
-                } if name == "mcp" && captures.parsed.mode == Some(Mode::Acp) => {
-                    *factory = acp_mcp_factory(
+                } if name == "mcp" => {
+                    *factory = mcp_factory(
                         captures.parsed.clone(),
                         runtime_settings_manager.clone(),
                         cwd.to_owned(),
@@ -238,6 +240,9 @@ fn runtime_extensions(
                 _ => extension,
             })
             .collect();
+    if captures.mcp_permission_session.is_some() {
+        prepare_mcp_extension(&mut extension_factories);
+    }
     let ide_runtime = Arc::new(OnceLock::new());
     extension_factories.extend([
         integration_tool_factory("ide-tools", {
@@ -276,12 +281,15 @@ fn runtime_extensions(
     )
 }
 
-fn acp_mcp_factory(args: Args, settings: SettingsManager, cwd: String) -> ExtensionFactory {
+fn mcp_factory(args: Args, settings: SettingsManager, cwd: String) -> ExtensionFactory {
     // The final built-in factory runs after workspace trust has been decided.
     Arc::new(move |api| {
         let (args, settings, cwd) = (args.clone(), settings.clone(), cwd.clone());
         Box::pin(async move {
-            match tokio::task::spawn_blocking(move || acp_mcp_sandbox(&args, &settings, &cwd)).await
+            match tokio::task::spawn_blocking(move || {
+                mcp_sandbox(&args, &settings, &cwd, SandboxEnvSnapshot::from_env())
+            })
+            .await
             {
                 Ok(sandbox) => {
                     create_mcp_extension(McpExtensionOptions {

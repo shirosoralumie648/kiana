@@ -295,6 +295,7 @@ pub(crate) struct InteractiveModeInner {
     /// `Rc` 共享：`ProgramStatusReporter` 的会话名 getter 与主题/设置的读取闭包需要
     /// 在**不借 `inner`** 的情况下读取实时 `runtimeHost.session`（见构造器）。
     pub(crate) runtime_host: Rc<AgentSessionRuntime>,
+    pub(crate) terminal: Rc<RefCell<Box<dyn Terminal>>>,
     pub(crate) renderer: Rc<RefCell<InteractiveRenderer>>,
     pub(crate) ui: InteractiveTuiReference,
     pub(crate) main_screen_render_state: Option<TuiMainScreenRenderState>,

@@ -76,11 +76,14 @@ test("event replay resnapshots on overflow and a regressed watermark from the sa
   });
   const received: number[] = [];
   const statuses: string[] = [];
+  const resnapshots: { session?: string; resnapshot?: boolean; eventsSeen: number }[] = [];
   const client = new KianaDaemonClient({ endpoint });
   const stop = client.start({
     onStatus: status => statuses.push(status),
     onEvent: event => received.push(event.seq),
-    onSnapshot() {},
+    onSnapshot(_snapshot, _space, session, resnapshot) {
+      resnapshots.push({ session, resnapshot, eventsSeen: received.length });
+    },
   });
   t.after(stop);
   await once(arrival, "socket", { signal: AbortSignal.timeout(3_000) });
@@ -116,6 +119,13 @@ test("event replay resnapshots on overflow and a regressed watermark from the sa
   sockets[4].frame({ type: "server.connected", seq: 4, session_id: "test" });
   assert.equal(statuses.at(-1), "online");
   assert.deepEqual(received, [1, 2, 12, 4]);
+  assert.deepEqual(resnapshots, [
+    { session: "test", resnapshot: false, eventsSeen: 0 },
+    { session: "test", resnapshot: false, eventsSeen: 2 },
+    { session: "test", resnapshot: true, eventsSeen: 2 },
+    { session: "test", resnapshot: false, eventsSeen: 3 },
+    { session: "test", resnapshot: true, eventsSeen: 3 },
+  ]);
   assert.equal(pages, 3);
 });
 

@@ -11,35 +11,24 @@ use kiana_tui::layout_node::SharedComponent;
 use kiana_tui::terminal_colors::{ProgramStatus as TerminalProgramStatus, Terminal};
 use kiana_tui::tui::{Component, TuiMode, TuiStopOptions};
 
-use crate::tui_renderer::{InteractiveRenderer, InteractiveTuiOptions, SharedComponentProxy};
+use crate::tui_renderer::{
+    InteractiveRenderer, InteractiveTuiOptions, SharedComponentProxy, create_renderer,
+};
 
 use super::lifecycle::TerminalRecovery;
-use super::{
-    InteractiveMode, create_interactive_tui, path_basename, screen_reader, settings_tui_mode,
-    shared,
-};
+use super::{InteractiveMode, path_basename, screen_reader, settings_tui_mode, shared};
 
 #[path = "cockpit_overlay.rs"]
 mod cockpit_overlay;
 #[path = "cockpit_surfaces.rs"]
 pub(super) mod cockpit_surfaces;
 
-/// `Rc<RefCell<Box<dyn Terminal>>>` 的 `Terminal` 适配（转发全部调用）。
-struct SharedTerminal {
-    terminal: Rc<RefCell<Box<dyn Terminal>>>,
-    owns_process_terminal: bool,
+struct RecoverableProcessTerminal {
+    terminal: kiana_tui::terminal::ProcessTerminal,
     recovery: Option<TerminalRecovery>,
 }
 
-impl SharedTerminal {
-    fn shared(terminal: Rc<RefCell<Box<dyn Terminal>>>) -> Self {
-        Self {
-            terminal,
-            owns_process_terminal: false,
-            recovery: None,
-        }
-    }
-
+impl RecoverableProcessTerminal {
     fn disarm_recovery(&mut self) {
         if let Some(recovery) = self.recovery.take() {
             recovery.disarm();
@@ -48,43 +37,40 @@ impl SharedTerminal {
 }
 
 pub(crate) fn fallback_process_terminal() -> Box<dyn Terminal> {
-    Box::new(SharedTerminal {
-        terminal: Rc::new(RefCell::new(Box::new(
-            kiana_tui::terminal::ProcessTerminal::new(),
-        ))),
-        owns_process_terminal: true,
+    Box::new(RecoverableProcessTerminal {
+        terminal: kiana_tui::terminal::ProcessTerminal::new(),
         recovery: None,
     })
 }
 
-impl Terminal for SharedTerminal {
+impl Terminal for RecoverableProcessTerminal {
     fn start(&mut self, on_input: Box<dyn FnMut(&str)>, on_resize: Box<dyn FnMut()>) {
-        if self.owns_process_terminal && self.recovery.is_none() {
+        if self.recovery.is_none() {
             self.recovery = TerminalRecovery::arm();
         }
-        self.terminal.borrow_mut().start(on_input, on_resize);
+        self.terminal.start(on_input, on_resize);
     }
 
     fn stop(&mut self) {
-        self.terminal.borrow_mut().stop();
+        self.terminal.stop();
         self.disarm_recovery();
     }
 
     fn restore_on_exit(&mut self, before: &str, after: &str) {
-        self.terminal.borrow_mut().restore_on_exit(before, after);
+        self.terminal.restore_on_exit(before, after);
         self.disarm_recovery();
     }
 
     fn poll_input(&mut self) -> bool {
-        self.terminal.borrow_mut().poll_input()
+        self.terminal.poll_input()
     }
 
     fn poll_timers(&mut self, now: std::time::Instant) {
-        self.terminal.borrow_mut().poll_timers(now);
+        self.terminal.poll_timers(now);
     }
 
     fn poll_resize(&mut self) {
-        self.terminal.borrow_mut().poll_resize();
+        self.terminal.poll_resize();
     }
 
     fn drain_input(
@@ -92,63 +78,63 @@ impl Terminal for SharedTerminal {
         max_ms: u64,
         idle_ms: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + 'static>> {
-        self.terminal.borrow_mut().drain_input(max_ms, idle_ms)
+        self.terminal.drain_input(max_ms, idle_ms)
     }
 
     fn write(&mut self, data: &str) {
-        self.terminal.borrow_mut().write(data);
+        self.terminal.write(data);
     }
 
     fn columns(&self) -> usize {
-        self.terminal.borrow().columns()
+        self.terminal.columns()
     }
 
     fn rows(&self) -> usize {
-        self.terminal.borrow().rows()
+        self.terminal.rows()
     }
 
     fn kitty_protocol_active(&self) -> bool {
-        self.terminal.borrow().kitty_protocol_active()
+        self.terminal.kitty_protocol_active()
     }
 
     fn move_by(&mut self, lines: isize) {
-        self.terminal.borrow_mut().move_by(lines);
+        self.terminal.move_by(lines);
     }
 
     fn hide_cursor(&mut self) {
-        self.terminal.borrow_mut().hide_cursor();
+        self.terminal.hide_cursor();
     }
 
     fn show_cursor(&mut self) {
-        self.terminal.borrow_mut().show_cursor();
+        self.terminal.show_cursor();
     }
 
     fn clear_line(&mut self) {
-        self.terminal.borrow_mut().clear_line();
+        self.terminal.clear_line();
     }
 
     fn clear_from_cursor(&mut self) {
-        self.terminal.borrow_mut().clear_from_cursor();
+        self.terminal.clear_from_cursor();
     }
 
     fn clear_screen(&mut self) {
-        self.terminal.borrow_mut().clear_screen();
+        self.terminal.clear_screen();
     }
 
     fn set_title(&mut self, title: &str) {
-        self.terminal.borrow_mut().set_title(title);
+        self.terminal.set_title(title);
     }
 
     fn set_progress(&mut self, active: bool) {
-        self.terminal.borrow_mut().set_progress(active);
+        self.terminal.set_progress(active);
     }
 
     fn set_program_status(&mut self, status: &TerminalProgramStatus) {
-        self.terminal.borrow_mut().set_program_status(status);
+        self.terminal.set_program_status(status);
     }
 
     fn notify(&mut self, title: &str, body: &str) {
-        self.terminal.borrow_mut().notify(title, body);
+        self.terminal.notify(title, body);
     }
 }
 
@@ -270,10 +256,10 @@ impl InteractiveMode {
         }
 
         let settings_manager = self.settings_manager();
+        let terminal = Rc::clone(&self.inner.borrow().terminal);
         let (
             components,
             focus_address,
-            terminal,
             show_hardware_cursor,
             clear_on_shrink,
             on_debug,
@@ -291,7 +277,6 @@ impl InteractiveMode {
                 .focused_component_identity()
                 .map(|identity| identity.address);
             let components = previous.take_children();
-            let terminal = previous.terminal();
             let show_hardware_cursor = previous.get_show_hardware_cursor();
             let clear_on_shrink = previous.get_clear_on_shrink();
             let on_debug = previous.take_on_debug();
@@ -307,7 +292,6 @@ impl InteractiveMode {
             (
                 components,
                 focus_address,
-                terminal,
                 show_hardware_cursor,
                 clear_on_shrink,
                 on_debug,
@@ -322,24 +306,23 @@ impl InteractiveMode {
         // 全屏渲染器的 `captureRenderState()` 是 `undefined`，局部变量在回程方向为空）。
         let saved_main_state = self.inner.borrow().main_screen_render_state.clone();
 
-        let next = create_interactive_tui(InteractiveTuiOptions {
-            tui_mode: mode,
-            show_hardware_cursor,
-            log_directory: get_agent_dir().to_string_lossy().into_owned(),
-            terminal: Some(Box::new(SharedTerminal::shared(Rc::clone(&terminal)))),
-            on_right_click_paste: Some(Rc::clone(&self.inner.borrow().on_right_click_paste)),
-            fullscreen_copy_on_select: Some(settings_manager.get_fullscreen_copy_on_select()),
-            fullscreen_wheel_scroll_lines: Some(
-                settings_manager.get_fullscreen_wheel_scroll_lines(),
-            ),
-        });
-        let next_value = Rc::try_unwrap(next)
-            .ok()
-            .expect("new renderer is uniquely owned")
-            .into_inner();
+        let next = create_renderer(
+            Rc::clone(&terminal),
+            InteractiveTuiOptions {
+                tui_mode: mode,
+                show_hardware_cursor,
+                log_directory: get_agent_dir().to_string_lossy().into_owned(),
+                terminal: None,
+                on_right_click_paste: Some(Rc::clone(&self.inner.borrow().on_right_click_paste)),
+                fullscreen_copy_on_select: Some(settings_manager.get_fullscreen_copy_on_select()),
+                fullscreen_wheel_scroll_lines: Some(
+                    settings_manager.get_fullscreen_wheel_scroll_lines(),
+                ),
+            },
+        );
         {
             let mut slot = renderer.borrow_mut();
-            *slot = next_value;
+            *slot = next;
             slot.set_clear_on_shrink(clear_on_shrink);
             slot.set_on_debug(on_debug);
             // TS：`if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState)`。

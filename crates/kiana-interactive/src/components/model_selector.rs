@@ -30,7 +30,7 @@
 //!    刷新（总是刷新，与是否传入初始搜索词无关）。
 //! 2. 后台刷新：`refresh_model_catalogs` 与 15 秒定时器竞速；`Ok` 结果（即使带有逐 provider
 //!    错误）会重载快照并重新过滤，`Err`/超时只更新状态行/错误行，列表继续显示缓存内容。
-//! 3. 输入：Tab 切 scope、上下移动、确认/取消/保存默认都有独立分支；其余按键交给内部
+//! 3. 输入：Alt+S 切 scope、Tab / Shift+Tab 循环思考档位；其余按键交给内部
 //!    搜索框并重新过滤。需要触发宿主回调的分支只返回 `PendingAction`，由
 //!    [`ModelSelectorComponent::handle_input`] 在释放 `RefCell` 借用后统一派发。
 //!
@@ -58,6 +58,10 @@
 //!   （交互模式与测试都这样安排）。
 
 mod component;
+mod effort;
+
+use effort::ultra_effort;
+pub(crate) use effort::{EffortChange, ThinkingDraft};
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -75,7 +79,6 @@ use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::fuzzy::fuzzy_filter;
 use kiana_tui::keybindings::get_keybindings;
-use kiana_tui::keys::matches_key;
 use kiana_tui::text::trim_js;
 use kiana_tui::theme::{THEME, ThemeColor};
 use kiana_tui::tui::{
@@ -96,12 +99,6 @@ pub(crate) struct ModelSelectorSettings {
     pub terminal_rows: Box<dyn Fn() -> usize>,
 }
 
-#[derive(Clone, Copy)]
-struct ThinkingDraft {
-    level: ModelThinkingLevel,
-    before_ultra: Option<ModelThinkingLevel>,
-}
-
 pub(crate) fn thinking_level_key(level: ModelThinkingLevel) -> &'static str {
     match level {
         ModelThinkingLevel::Off => "model.level.off",
@@ -112,13 +109,6 @@ pub(crate) fn thinking_level_key(level: ModelThinkingLevel) -> &'static str {
         ModelThinkingLevel::Xhigh => "model.level.xhigh",
         ModelThinkingLevel::Max => "model.level.max",
     }
-}
-
-fn ultra_effort(levels: &[ModelThinkingLevel]) -> Option<ModelThinkingLevel> {
-    levels
-        .last()
-        .copied()
-        .filter(|level| matches!(level, ModelThinkingLevel::Max | ModelThinkingLevel::Xhigh))
 }
 
 /// 按全局主题着色（TS `theme.fg(token, str)`）。
@@ -566,9 +556,19 @@ impl ModelSelectorInner {
         )
     }
 
-    /// `getScopeHintText()`：Tab 键提示行（键名来自全局键位表）。
+    fn scope_binding(&self) -> &'static str {
+        if self.settings.is_some() {
+            "app.model.scope"
+        } else {
+            "tui.input.tab"
+        }
+    }
+
     fn get_scope_hint_text(&self) -> String {
-        key_hint("tui.input.tab", &self.translator.t("model.scope_hint", &[]))
+        key_hint(
+            self.scope_binding(),
+            &self.translator.t("model.scope_hint", &[]),
+        )
     }
 
     fn thinking_draft(&self, model: &Model) -> Option<ThinkingDraft> {
@@ -585,32 +585,14 @@ impl ModelSelectorInner {
         })
     }
 
-    fn change_thinking(&mut self, toggle_ultra: bool) {
+    fn change_thinking(&mut self, change: EffortChange) {
         let Some(item) = self.filtered_models.get(self.selected_index) else {
             return;
         };
         let Some(mut draft) = self.thinking_draft(&item.model) else {
             return;
         };
-        let levels = get_supported_thinking_levels(&item.model);
-        let ultra = ultra_effort(&levels);
-        if toggle_ultra {
-            let Some(ultra) = ultra else { return };
-            if draft.level == ultra {
-                draft.level = draft
-                    .before_ultra
-                    .filter(|level| *level != ultra && levels.contains(level))
-                    .or_else(|| levels.iter().rev().find(|level| **level != ultra).copied())
-                    .unwrap_or(ultra);
-                draft.before_ultra = None;
-            } else {
-                draft.before_ultra = Some(draft.level);
-                draft.level = ultra;
-            }
-        } else if let Some(index) = levels.iter().position(|level| *level == draft.level) {
-            draft.level = levels[(index + 1) % levels.len()];
-            draft.before_ultra = None;
-        }
+        change.apply(&mut draft, &get_supported_thinking_levels(&item.model));
         self.thinking_drafts
             .insert((item.provider.clone(), item.id.clone()), draft);
         self.update_list();
@@ -641,9 +623,9 @@ impl ModelSelectorInner {
         );
         let mut hints = Vec::new();
         if levels.len() > 1 {
-            hints.push(key_hint(
-                "app.thinking.cycle",
-                &self.translator.t("model.change_effort", &[]),
+            hints.push(format!(
+                "Tab/Shift+Tab {}",
+                self.translator.t("model.change_effort", &[])
             ));
         }
         if ultra.is_some() && levels.len() > 1 {
@@ -931,29 +913,21 @@ impl ModelSelectorInner {
 
     /// `handleInput(keyData)`（回调以 [`PendingAction`] 延后执行）。
     ///
-    /// 分支顺序固定：Tab → up → down → confirm → cancel → save → 其它。每个分支
-    /// 处理完即返回，因此同一按键被多个键位绑定时只有第一个匹配的分支生效。
-    ///
-    /// 选中/取消/存默认都会先 `dispose()`（与 TS 一样，按这些键即关闭选择器）；但只有
-    /// confirm/save 要求列表里有选中项——空列表时它们是 no-op，不会 dispose。Tab 只在
-    /// `scoped_model_items` 非空时切换 scope。
     fn handle_input(&mut self, key_data: &str) -> PendingAction {
         let kb = get_keybindings();
         if self.settings.is_some() {
             if self.closed {
                 return PendingAction::None;
             }
-            if kb.matches(key_data, "app.thinking.cycle") {
-                self.change_thinking(false);
-                return PendingAction::None;
-            }
-            if matches_key(key_data, "alt+u") {
-                self.change_thinking(true);
+            if let Some(change) = EffortChange::from_key(key_data).or_else(|| {
+                kb.matches(key_data, "app.thinking.cycle")
+                    .then_some(EffortChange::Next)
+            }) {
+                self.change_thinking(change);
                 return PendingAction::None;
             }
         }
-        if kb.matches(key_data, "tui.input.tab") {
-            // 没有 scoped 项时 Tab 什么也不做（界面上也不会有 scope 提示行）。
+        if kb.matches(key_data, self.scope_binding()) {
             if !self.scoped_model_items.is_empty() {
                 let next_scope = if self.scope == ModelScope::All {
                     ModelScope::Scoped

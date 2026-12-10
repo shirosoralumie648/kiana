@@ -702,7 +702,8 @@ where
         if let ReadData::Inbox(items) = self.domain.read(&request, seq, token).await? {
             snapshot.inbox_counts = self.inbox_items(items).1;
         }
-        self.fanout.resnapshot(connection.client_id(), seq);
+        self.fanout
+            .resnapshot(connection.client_id(), seq, self.clock.now_ms());
         Ok(snapshot)
     }
 

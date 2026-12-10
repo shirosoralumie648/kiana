@@ -47,6 +47,7 @@ pub(super) async fn run_auth_command(
     args: &[String],
     output: &Output,
     settings_policy: SettingsLoadPolicy,
+    ephemeral: bool,
 ) -> CliResult<Option<i32>> {
     let style = Style::detect();
     if is_auth_command_help(args) {
@@ -71,7 +72,8 @@ pub(super) async fn run_auth_command(
     if is_account_command(command.kind) {
         let parsed = parse_account_auth_args(&command);
         let code = match parsed {
-            Ok((parsed, options)) => {
+            Ok((mut parsed, options)) => {
+                parsed.ephemeral |= ephemeral;
                 run_account_auth_command(command.kind, parsed, options, output, settings_policy)
                     .await
             }
@@ -83,7 +85,8 @@ pub(super) async fn run_auth_command(
         return Ok(Some(code));
     }
 
-    let parsed = parse_args(&command.args);
+    let mut parsed = parse_args(&command.args);
+    parsed.ephemeral |= ephemeral;
     if let Some(option) = parsed.unknown_flags.keys().next() {
         output.write_line_stderr(&style.red(&format!(
             "Unknown option --{option} for \"{}\".",

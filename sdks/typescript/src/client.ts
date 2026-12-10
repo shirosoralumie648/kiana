@@ -1,7 +1,6 @@
 /** Launches Kiana CLI subprocesses and manages their stream-json sessions and turns. */
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import readline from "node:readline";
 
 import {
   assertResultOk,
@@ -211,6 +210,9 @@ const STDERR_LIMIT_BYTES = 64 * 1024;
 const DEFAULT_STARTUP_TIMEOUT_MS = 5_000;
 const DEFAULT_GRACEFUL_SHUTDOWN_MS = 5_000;
 const DEFAULT_TERMINATION_MS = 2_000;
+const DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024;
+const EXIT_STDIO_DRAIN_MS = 50;
+const KILL_TIMEOUT_MS = 1_000;
 const NO_HEADER_PROBE_MS = 50;
 
 interface ResolvedConfig {
@@ -817,6 +819,7 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
 interface PendingControlEntry {
   deferred: Deferred<JsonValue | undefined>;
   isEndSession: boolean;
+  isInitialize: boolean;
 }
 
 interface AbandonedQuery {
@@ -848,13 +851,15 @@ export class KianaSession {
   private readonly startupReady = createDeferred<void>();
   private startupSettled = false;
   private readonly exited = createDeferred<{ code: number | null; signal: NodeJS.Signals | null }>();
-  private readonly rl: readline.Interface;
+  private childExited = false;
+  private maxLineBytes = DEFAULT_MAX_LINE_BYTES;
+  private stdoutLine = Buffer.alloc(0);
+  private stdoutLineBytes = 0;
   private stderrLineRemainder = Buffer.alloc(0);
 
   private constructor(child: ChildProcessWithoutNullStreams, options: KianaOptions) {
     this.child = child;
     this.options = options;
-    this.rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     this.attachListeners();
   }
 
@@ -899,9 +904,8 @@ export class KianaSession {
     try {
       await session.verifyStartup();
     } catch (err) {
-      session.rl.close();
       session.forceKill();
-      await raceExit(session.exited.promise, 1_000);
+      await raceExit(session.exited.promise, KILL_TIMEOUT_MS);
       throw err;
     }
     return session;
@@ -1087,7 +1091,6 @@ export class KianaSession {
     }
 
     const exitOutcome = await this.waitForExitWithEscalation(gracefulMs, termMs);
-    this.rl.close();
 
     if (this.terminalError) {
       throw this.terminalError;
@@ -1142,13 +1145,13 @@ export class KianaSession {
           input_schema: tool.inputSchema,
         }));
       }
-      const response = await withTimeout(
+      await withTimeout(
         this.sendControl("initialize", payload, true),
         startupTimeoutMs,
         () => this.forceKill(),
       );
-      if (response && typeof response === "object" && !Array.isArray(response)) {
-        this._initializeResponse = response as unknown as InitializeResponse;
+      if (this.terminalError) {
+        throw this.terminalError;
       }
       return;
     }
@@ -1182,23 +1185,22 @@ export class KianaSession {
       }
     });
 
-    this.rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        return;
+    this.child.stdout.on("data", (chunk: Buffer) => this.readStdoutLines(chunk));
+    this.child.stdout.on("end", () => {
+      if (this.stdoutLineBytes > 0 && !this.terminalError) {
+        this.emitStdoutLine();
       }
-      let parsed: ProtocolEvent;
-      try {
-        parsed = JSON.parse(trimmed) as ProtocolEvent;
-      } catch (err) {
-        this.failSession(new KianaProtocolError(`Invalid JSONL message: ${(err as Error).message}`));
-        this.forceKill();
-        return;
-      }
-      this.handleInboundFrame(parsed);
     });
 
-    this.child.once("close", (code, signal) => {
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let finished = false;
+    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      clearTimeout(drainTimer);
+      this.destroyPipes();
       this.exited.resolve({ code, signal });
       this.closing = true;
       this.releaseAbandonedQuery();
@@ -1220,11 +1222,66 @@ export class KianaSession {
       } else {
         this.failSession(classifyExitError(code, signal, this.stderrTail.snapshot()));
       }
+    };
+    this.child.once("close", finish);
+    this.child.once("exit", (code, signal) => {
+      this.childExited = true;
+      // Drain replies already written by the child, even if a descendant keeps the pipes open.
+      drainTimer = setTimeout(() => finish(code, signal), EXIT_STDIO_DRAIN_MS);
+    });
+    this.child.on("error", (err) => {
+      this.failSession(new KianaProtocolError(`Kiana subprocess error: ${err.message}`));
     });
 
     this.child.stdin.on("error", () => {
       // BrokenPipe errors are reported via child close with exit code & stderr.
     });
+  }
+
+  private readStdoutLines(chunk: Buffer): void {
+    let start = 0;
+    while (start < chunk.length && !this.terminalError) {
+      const newline = chunk.indexOf(0x0a, start);
+      const end = newline === -1 ? chunk.length : newline;
+      const lineBytes = this.stdoutLineBytes + end - start;
+      const lastByte = end > start ? chunk[end - 1] : this.stdoutLine[this.stdoutLineBytes - 1];
+      if (lineBytes - Number(lastByte === 0x0d) > this.maxLineBytes) {
+        this.failSession(new KianaProtocolError(`JSONL line exceeds the ${this.maxLineBytes}-byte limit`));
+        this.forceKill();
+        return;
+      }
+      if (lineBytes > this.stdoutLine.length) {
+        const capacity = Math.min(this.maxLineBytes + 1, Math.max(1024, this.stdoutLine.length * 2, lineBytes));
+        const buffer = Buffer.allocUnsafe(capacity);
+        this.stdoutLine.copy(buffer, 0, 0, this.stdoutLineBytes);
+        this.stdoutLine = buffer;
+      }
+      chunk.copy(this.stdoutLine, this.stdoutLineBytes, start, end);
+      this.stdoutLineBytes = lineBytes;
+      if (newline !== -1) {
+        this.emitStdoutLine();
+      }
+      start = end + 1;
+    }
+  }
+
+  private emitStdoutLine(): void {
+    const end = this.stdoutLineBytes - Number(this.stdoutLine[this.stdoutLineBytes - 1] === 0x0d);
+    const line = this.stdoutLine.toString("utf8", 0, end);
+    this.stdoutLineBytes = 0;
+    if (!line.trim()) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(line) as ProtocolEvent;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Protocol frame must be a JSON object");
+      }
+      this.handleInboundFrame(parsed);
+    } catch (err) {
+      this.failSession(new KianaProtocolError(`Invalid JSONL message: ${(err as Error).message}`));
+      this.forceKill();
+    }
   }
 
   private readStderrLines(chunk: Buffer): void {
@@ -1342,10 +1399,16 @@ export class KianaSession {
       }
       return;
     }
-    this.pendingControls.delete(requestId);
     if (resp.subtype === "success") {
       if (entry.isEndSession) {
         this.endSessionAcked = true;
+      }
+      if (entry.isInitialize && resp.response && typeof resp.response === "object" && !Array.isArray(resp.response)) {
+        const response = resp.response as InitializeResponse;
+        this._initializeResponse = response;
+        if (Number.isSafeInteger(response.max_line_bytes) && response.max_line_bytes > 0) {
+          this.maxLineBytes = Math.min(response.max_line_bytes, DEFAULT_MAX_LINE_BYTES);
+        }
       }
       entry.deferred.resolve(resp.response as JsonValue | undefined);
     } else {
@@ -1355,6 +1418,7 @@ export class KianaSession {
         : new KianaProtocolError(String(resp.error ?? "Control request failed"));
       entry.deferred.reject(err);
     }
+    this.pendingControls.delete(requestId);
   }
 
   private handleControlRequest(frame: ProtocolEvent): void {
@@ -1467,7 +1531,11 @@ export class KianaSession {
       return Promise.resolve(undefined);
     }
     const deferred = createDeferred<JsonValue | undefined>();
-    this.pendingControls.set(requestId, { deferred, isEndSession: subtype === "end_session" });
+    this.pendingControls.set(requestId, {
+      deferred,
+      isEndSession: subtype === "end_session",
+      isInitialize: subtype === "initialize",
+    });
     this.writeLine(line);
     return deferred.promise;
   }
@@ -1532,8 +1600,8 @@ export class KianaSession {
     termMs: number,
   ): Promise<{ code: number | null; signal: NodeJS.Signals | null; escalated: boolean }> {
     const first = await raceExit(this.exited.promise, gracefulMs);
-    if (first) {
-      return { ...first, escalated: false };
+    if (first || this.childExited) {
+      return { ...(first ?? await this.exited.promise), escalated: false };
     }
     try {
       this.child.kill("SIGTERM");
@@ -1545,8 +1613,8 @@ export class KianaSession {
       return { ...second, escalated: true };
     }
     this.forceKill();
-    const finalExit = await this.exited.promise;
-    return { ...finalExit, escalated: true };
+    const finalExit = await raceExit(this.exited.promise, KILL_TIMEOUT_MS);
+    return { ...(finalExit ?? { code: null, signal: "SIGKILL" }), escalated: true };
   }
 
   private forceKill(): void {
@@ -1555,6 +1623,15 @@ export class KianaSession {
     } catch {
       // Ignore already exited child.
     }
+    this.destroyPipes();
+  }
+
+  private destroyPipes(): void {
+    this.stdoutLine = Buffer.alloc(0);
+    this.stdoutLineBytes = 0;
+    this.child.stdin.destroy();
+    this.child.stdout.destroy();
+    this.child.stderr.destroy();
   }
 }
 

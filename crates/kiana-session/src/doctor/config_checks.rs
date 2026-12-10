@@ -6,6 +6,7 @@ use std::sync::Arc;
 use kiana_config::models::config_file::{ModelConfig, read_models_json};
 use kiana_config::settings::audit::{self, AuditStatus};
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers, ConfigPaths};
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::storage::{
     InMemorySettingsStorage, SettingsStorage, SettingsStorageError,
 };
@@ -180,13 +181,34 @@ pub struct SettingsProbe {
 /// 内容预置进 [`InMemorySettingsStorage`]，再走 `from_storage_with_options`，从而复用
 /// `js_parse` → 迁移 → 宽松反序列化的真实语义，同时不写盘。
 pub fn probe_settings(agent_dir: &Path, cwd: &Path) -> SettingsProbe {
-    probe_settings_and_layers(agent_dir, cwd).0
+    probe_settings_and_layers(agent_dir, cwd, SettingsLoadPolicy::default()).0
 }
 
 pub(super) fn probe_settings_and_layers(
     agent_dir: &Path,
     cwd: &Path,
+    policy: SettingsLoadPolicy,
 ) -> (SettingsProbe, ConfigLayers) {
+    if policy.skip_user_project_local {
+        let (layers, _) =
+            ConfigLayers::load_standard_filtered(cwd, ConfigLayerSource::is_policy_source);
+        let session_dir = layers.resolve().ok().and_then(|settings| {
+            settings
+                .value()
+                .get("sessionDir")?
+                .as_str()
+                .map(kiana_core::config::expand_tilde_path)
+        });
+        return (
+            SettingsProbe {
+                global: ConfigFileState::Missing,
+                project: ConfigFileState::Missing,
+                project_trusted: false,
+                session_dir,
+            },
+            layers,
+        );
+    }
     let global_read = read_text_file(&agent_dir.join("settings.json"));
     let project_read = read_text_file(&cwd.join(".kiana").join("settings.json"));
     let trust_store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
@@ -457,12 +479,17 @@ pub fn collect_config_layers(cwd: &Path) -> ConfigLayerView {
     ConfigLayerView::collect(cwd)
 }
 
-pub(super) fn collect_bundle_layers(agent_dir: &Path, cwd: &Path) -> ConfigLayerView {
-    ConfigLayerView::collect_with_paths(
+pub fn collect_config_layers_with_policy(
+    agent_dir: &Path,
+    cwd: &Path,
+    policy: SettingsLoadPolicy,
+) -> ConfigLayerView {
+    ConfigLayerView::collect_with_policy(
         cwd,
         &ConfigPaths {
             user_settings: agent_dir.join("settings.json"),
             ..ConfigPaths::default()
         },
+        policy,
     )
 }

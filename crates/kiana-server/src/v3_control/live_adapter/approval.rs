@@ -5,8 +5,8 @@ use kiana_session::approval_broker::{
     APPROVAL_EXECUTION_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalView, fold_executions,
 };
 use kiana_session_core::work_protocol::commands::{
-    ApprovalBinding, ApprovalCas, ApprovalDecide, ApprovalDecision, ApprovalPayload,
-    ApprovalRequest, ApprovalState, GrantPreview, Reversibility,
+    ApprovalBinding, ApprovalCas, ApprovalDecide, ApprovalDecided, ApprovalDecision,
+    ApprovalPayload, ApprovalRequest, ApprovalState, GrantPreview, Reversibility,
 };
 
 fn approval_binding(view: &ApprovalView, session: &str) -> ApprovalBinding {
@@ -223,15 +223,15 @@ impl ApprovalSink for LiveAdapter {
             &request.grant_id,
             context.now_ms,
         )?;
-        let uid = view
-            .record
-            .work_uid
-            .as_deref()
-            .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
-        let work = self
-            .work(&session, uid, context.cancellation)
-            .await?
-            .header();
+        let work = if let Some(uid) = &view.record.work_uid {
+            Some(
+                self.work(&session, uid, context.cancellation)
+                    .await?
+                    .header(),
+            )
+        } else {
+            None
+        };
         check_cancelled(context.cancellation)?;
         let revoked = session
             .approval_broker()
@@ -252,7 +252,7 @@ impl ApprovalSink for LiveAdapter {
             result,
             fact: Some(Fact {
                 event_type: "approval.grant_revoked",
-                work: Some(work),
+                work,
                 payload: value(ApprovalGrantRevoked {
                     grant_id: request.grant_id.clone(),
                     effective_at_ms: revoked.effective_at_ms,
@@ -350,12 +350,20 @@ impl ApprovalSink for LiveAdapter {
                 json!({"current": current}),
             ));
         }
+        let payload = value(ApprovalDecided {
+            approval_id: request.approval_id.clone(),
+            decision: request.decision,
+            decision_seq: current.decision_seq,
+            decided_by: context.client_id.into(),
+            decided_at_ms: context.now_ms,
+        })?;
         Ok(Mutation {
-            result: current.clone(),
-            fact: work.map(|work| Fact { event_type: "approval.decided", work: Some(work), payload: json!({
-                "approval_id": request.approval_id, "decision": request.decision, "decision_seq": current.decision_seq,
-                "decided_by": context.client_id, "decided_at_ms": context.now_ms,
-            }) }),
+            result: current,
+            fact: Some(Fact {
+                event_type: "approval.decided",
+                work,
+                payload,
+            }),
         })
     }
 
@@ -373,22 +381,33 @@ impl ApprovalSink for LiveAdapter {
             if crate::lock_unpoisoned(&self.expired).contains(&key) {
                 continue;
             }
-            let Some(uid) = view.record.work_uid.as_deref() else {
-                continue;
-            };
-            let Ok(work) = self.work(&session, uid, context.cancellation).await else {
-                continue;
+            let work = if let Some(uid) = &view.record.work_uid {
+                let Ok(work) = self.work(&session, uid, context.cancellation).await else {
+                    continue;
+                };
+                Some(work.header())
+            } else {
+                None
             };
             check_cancelled(context.cancellation)?;
-            crate::lock_unpoisoned(&self.expired).insert(key);
-            facts.push(Fact {
-                event_type: "approval.expired",
-                work: Some(work.header()),
-                payload: json!({
-                    "approval_id": view.record.approval_id, "decision_seq": 1,
-                }),
-            });
+            facts.push((
+                key,
+                Fact {
+                    event_type: "approval.expired",
+                    work,
+                    payload: value(ApprovalCas {
+                        approval_id: view.record.approval_id,
+                        status: ApprovalState::Expired,
+                        decision_seq: 1,
+                    })?,
+                },
+            ));
         }
-        Ok(facts)
+        check_cancelled(context.cancellation)?;
+        let mut expired = crate::lock_unpoisoned(&self.expired);
+        Ok(facts
+            .into_iter()
+            .filter_map(|(key, fact)| expired.insert(key).then_some(fact))
+            .collect())
     }
 }

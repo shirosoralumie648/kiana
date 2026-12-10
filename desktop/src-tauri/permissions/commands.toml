@@ -25,3 +25,7 @@ commands.allow = ["get_sync_status"]
 [[permission]]
 identifier = "allow-verify-update-package"
 commands.allow = ["verify_update_package"]
+
+[[permission]]
+identifier = "allow-save-diagnostics-bundle"
+commands.allow = ["save_diagnostics_bundle"]

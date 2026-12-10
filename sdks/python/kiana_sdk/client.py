@@ -56,6 +56,16 @@ _STDERR_LIMIT_BYTES = 64 * 1024
 _NO_HEADER_PROBE_SECONDS = 0.05
 
 
+def _dump_json(payload: Any, *, config_field: Optional[str] = None) -> str:
+    try:
+        return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        message = f"Cannot encode outbound JSON: {exc}"
+        if config_field is not None:
+            raise KianaConfigError(config_field, message) from exc
+        raise KianaProtocolError(message) from exc
+
+
 @dataclass(frozen=True)
 class CapabilitiesConfig:
     """Derive CLI permission and sandbox settings from requested capabilities.
@@ -314,7 +324,7 @@ def build_cli_args(options: KianaOptions) -> list[str]:
     if options.model:
         argv.extend(["--model", options.model])
     if options.json_schema is not None:
-        argv.extend(["--json-schema", json.dumps(options.json_schema, separators=(",", ":"))])
+        argv.extend(["--json-schema", _dump_json(options.json_schema, config_field="json_schema")])
     if options.on_permission is not None:
         argv.extend(["--permission-prompt-tool", "stdio"])
     if options.session_mode == "continue":
@@ -739,7 +749,7 @@ class _SessionProcess:
                 raise KianaConfigError("json_schema", "per-turn json_schema must be a dict")
             envelope["json_schema"] = json_schema
 
-        line = json.dumps(envelope, separators=(",", ":"))
+        line = _dump_json(envelope, config_field="query")
         ev_queue: queue.Queue[Any] = queue.Queue()
         while True:
             with self._lock:
@@ -877,15 +887,17 @@ class _SessionProcess:
                     continue
                 try:
                     frame = json.loads(line)
+                    if isinstance(frame, dict):
+                        self._handle_inbound_frame(frame)
+                        continue
+                    error = KianaProtocolError("Protocol frame must be a JSON object")
                 except json.JSONDecodeError as exc:
-                    self._fail_session(KianaProtocolError(f"Invalid JSONL message: {exc}"))
-                    self._kill_only()
-                    return
-                if not isinstance(frame, dict):
-                    self._fail_session(KianaProtocolError("Protocol frame must be a JSON object"))
-                    self._kill_only()
-                    return
-                self._handle_inbound_frame(frame)
+                    error = KianaProtocolError(f"Invalid JSONL message: {exc}")
+                except Exception as exc:
+                    error = KianaProtocolError(f"Failed to process inbound frame: {exc}")
+                self._fail_session(error)
+                self._kill_only()
+                return
         except OSError as exc:
             self._fail_session(KianaSdkError(f"Error reading Kiana stdout: {exc}"))
 
@@ -1022,22 +1034,24 @@ class _SessionProcess:
         if not isinstance(request_id, str):
             return
         with self._lock:
-            pending = self._pending_controls.pop(request_id, None)
-            if pending is not None and pending.is_end_session and resp.get("subtype") == "success":
-                self._end_session_acked = True
+            pending = self._pending_controls.get(request_id)
+            if pending is not None:
+                if resp.get("subtype") == "success":
+                    pending.value = resp.get("response")
+                    if pending.is_end_session:
+                        self._end_session_acked = True
+                else:
+                    raw_info = resp.get("error_info")
+                    if isinstance(raw_info, dict):
+                        pending.error = classify_error_info(ErrorInfo.from_dict(raw_info))
+                    else:
+                        pending.error = KianaProtocolError(str(resp.get("error", "Control request failed")))
+                del self._pending_controls[request_id]
+                pending.event.set()
         if pending is None:
             if not request_id.startswith("sdk_cancel_"):
                 self._dispatch_event(frame)
             return
-        if resp.get("subtype") == "success":
-            pending.value = resp.get("response")
-        else:
-            raw_info = resp.get("error_info")
-            if isinstance(raw_info, dict):
-                pending.error = classify_error_info(ErrorInfo.from_dict(raw_info))
-            else:
-                pending.error = KianaProtocolError(str(resp.get("error", "Control request failed")))
-        pending.event.set()
 
     def _handle_control_request(self, frame: dict[str, Any]) -> None:
         request_id = frame.get("request_id") or frame.get("requestId")
@@ -1139,9 +1153,8 @@ class _SessionProcess:
         req_body: dict[str, Any] = {"subtype": subtype}
         if extra:
             req_body.update(extra)
-        line = json.dumps(
+        line = _dump_json(
             {"type": "control_request", "request_id": request_id, "request": req_body},
-            separators=(",", ":"),
         )
         entry = _PendingControl(is_end_session=(subtype == "end_session"))
         if track_reply:
@@ -1175,7 +1188,7 @@ class _SessionProcess:
 
     def _send_control_success(self, request_id: str, response: Any) -> None:
         self._write_line(
-            json.dumps(
+            _dump_json(
                 {
                     "type": "control_response",
                     "response": {
@@ -1184,13 +1197,12 @@ class _SessionProcess:
                         "response": response,
                     },
                 },
-                separators=(",", ":"),
             )
         )
 
     def _send_control_error(self, request_id: str, error: str) -> None:
         self._write_line(
-            json.dumps(
+            _dump_json(
                 {
                     "type": "control_response",
                     "response": {
@@ -1199,7 +1211,6 @@ class _SessionProcess:
                         "error": error,
                     },
                 },
-                separators=(",", ":"),
             )
         )
 

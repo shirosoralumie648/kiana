@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kiana_ext_api::types::ExtensionMode;
 use kiana_session::agent_session::{AgentSession, AgentSessionUnsubscribe, ExtensionBindings};
@@ -13,6 +14,7 @@ use kiana_session_core::work_protocol::{errors::ErrorCode, hello::Limits};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinSet, LocalSet};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::event_feed::EventFeed;
@@ -36,6 +38,7 @@ use local_control::LocalControl;
 
 const MAX_DISPATCHES: usize = 16;
 const MAX_QUEUED_REQUESTS: usize = 64;
+const CONTROL_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 type Dispatcher = V3Dispatcher<LiveAdapter, ControlClock>;
 
@@ -331,6 +334,18 @@ struct LocalSessions {
 }
 
 impl LocalSessions {
+    async fn tick(&self, cancel: &CancellationToken) {
+        let additional = self
+            .spaces
+            .lock()
+            .await
+            .values()
+            .map(|(session, _)| Rc::clone(session))
+            .collect::<Vec<_>>();
+        let sessions = std::iter::once(&self.initial).chain(additional.iter().map(Rc::as_ref));
+        futures::future::join_all(sessions.map(|session| session.control.tick(cancel))).await;
+    }
+
     async fn dispatch_work(
         &self,
         client: &Connection,
@@ -484,11 +499,14 @@ async fn dispatch_local(
     };
     let capacity = Arc::new(Semaphore::new(MAX_DISPATCHES));
     let mut tasks = JoinSet::new();
+    let ticking = tick_dispatchers(&dispatcher, &shutdown);
+    tokio::pin!(ticking);
 
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
+            () = &mut ticking => break,
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             admitted = async {
                 let permit = Arc::clone(&capacity).acquire_owned().await.ok()?;
@@ -530,5 +548,19 @@ async fn dispatch_local(
     match &*dispatcher {
         Dispatch::Standard(dispatcher) => dispatcher.stop_live_turns(),
         Dispatch::Local(sessions) => sessions.dispose().await,
+    }
+}
+
+async fn tick_dispatchers(dispatcher: &Dispatch, shutdown: &CancellationToken) {
+    let mut interval = tokio::time::interval(CONTROL_TICK_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    while !shutdown.is_cancelled() {
+        interval.tick().await;
+        match dispatcher {
+            Dispatch::Standard(dispatcher) => {
+                let _ = dispatcher.tick(shutdown).await;
+            }
+            Dispatch::Local(sessions) => sessions.tick(shutdown).await,
+        }
     }
 }

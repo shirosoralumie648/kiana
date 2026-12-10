@@ -14,6 +14,7 @@ use crate::settings::env::EnvSnapshot;
 use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, ConfigPaths, LayerLoadError, LayerLoadMode,
 };
+use crate::settings::load_policy::SettingsLoadPolicy;
 use crate::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 
 /// 单个配置来源的文件状态、应用状态与诊断。
@@ -44,7 +45,23 @@ impl ConfigLayerView {
 
     /// 使用显式路径收集配置层级。
     pub fn collect_with_paths(cwd: &Path, paths: &ConfigPaths) -> Self {
-        let (stack, _, aggregate) = ConfigLayers::load_for_validation(cwd, paths, |_| true);
+        Self::collect_with_policy(cwd, paths, SettingsLoadPolicy::default())
+    }
+
+    /// Read the configuration layers selected by the invocation.
+    pub fn collect_with_policy(
+        cwd: &Path,
+        paths: &ConfigPaths,
+        policy: SettingsLoadPolicy,
+    ) -> Self {
+        let includes = |source| {
+            !policy.skip_user_project_local
+                || !matches!(
+                    source,
+                    ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+                )
+        };
+        let (stack, _, aggregate) = ConfigLayers::load_for_validation(cwd, paths, includes);
         let stack = stack.with_env_defaults(&EnvSnapshot::from_process());
         let merged = stack.resolve().ok();
         let applied: HashMap<_, _> = merged
@@ -53,7 +70,10 @@ impl ConfigLayerView {
             .map(|layer| ((layer.source, layer.path.as_deref()), layer.applied))
             .collect();
         let mut layers = Vec::new();
-        for source in ConfigLayerSource::ALL {
+        for source in ConfigLayerSource::ALL
+            .into_iter()
+            .filter(|source| includes(*source))
+        {
             let path = source
                 .standard_path_with(paths, cwd)
                 .filter(|path| path.exists());

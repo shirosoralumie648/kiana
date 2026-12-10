@@ -54,6 +54,10 @@ struct Host {
 
 impl Host {
     async fn start(scratch: &Scratch, workspace: &Path) -> Self {
+        Self::start_with_feed(scratch, workspace, EventFeed::new()).await
+    }
+
+    async fn start_with_feed(scratch: &Scratch, workspace: &Path, feed: EventFeed) -> Self {
         let cwd = workspace.to_str().unwrap();
         let agent = scratch.0.join("agent");
         fs::create_dir_all(&agent).unwrap();
@@ -61,7 +65,10 @@ impl Host {
         continuity.background = false;
         continuity.checkpoints = false;
         let model_runtime = ModelRuntime::create(CreateModelRuntimeOptions {
-            models_path: ModelsPathOption::Disabled,
+            auth_path: Some(agent.join("auth.json").to_string_lossy().into_owned()),
+            models_path: ModelsPathOption::Path(
+                agent.join("models.json").to_string_lossy().into_owned(),
+            ),
             allow_model_network: false,
             refresh_on_create: Some(false),
             ..Default::default()
@@ -89,8 +96,9 @@ impl Host {
         .await
         .unwrap()
         .session;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = DaemonServer::new(
-            EventFeed::new(),
+            feed,
             DaemonConfig {
                 auth_token: Some(AUTH.into()),
                 ..DaemonConfig::default()
@@ -98,7 +106,6 @@ impl Host {
         )
         .with_local_http(workspace, session.clone())
         .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(server.serve(listener));
         Self {
@@ -177,7 +184,11 @@ impl Host {
     }
 
     async fn websocket(&self) -> WebSocketStream<TcpStream> {
-        let request = format!("ws://{}/events", self.address);
+        self.websocket_path("/events").await
+    }
+
+    async fn websocket_path(&self, path: &str) -> WebSocketStream<TcpStream> {
+        let request = format!("ws://{}{path}", self.address);
         let mut request = request.into_client_request().unwrap();
         request
             .headers_mut()
@@ -885,14 +896,61 @@ async fn live_read_partitions_project_committed_v3_outcomes_and_decisions() {
         .await;
 }
 
-#[tokio::test]
-async fn revoke_grant_appends_a_fact_and_replays_the_original_effective_time() {
-    use kiana_server::v3_control::{Connection, LiveAdapter, V3Dispatcher};
+fn record_approval(
+    session: &AgentSession,
+    id: &str,
+    work: Option<(String, i64)>,
+    expires_at_ms: u64,
+    standing_grant: bool,
+) {
     use kiana_session::approval_broker::{
-        APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_GRANT_REVOKED_CUSTOM_TYPE,
-        APPROVAL_REQUEST_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalDecisionRecord, ApprovalRecord,
-        decision_data, request_data,
+        APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_REQUEST_CUSTOM_TYPE, ApprovalDecisionKind,
+        ApprovalDecisionRecord, ApprovalRecord, decision_data, request_data,
     };
+
+    let (work_uid, work_id) = work.map_or((None, 0), |(uid, id)| (Some(uid), id));
+    let approval = ApprovalRecord {
+        approval_id: id.into(),
+        work_uid,
+        work_id,
+        run_id: "run-a".into(),
+        tool_call_id: "read-a".into(),
+        tool: "read".into(),
+        prompt: "Read a.txt".into(),
+        reason: "workspace policy".into(),
+        args_digest: "digest".into(),
+        resource_scope: json!({"paths": ["a.txt"]}),
+        policy_version: 1,
+        profile_hash: None,
+        permission_mode: "default".into(),
+        created_at_ms: 1,
+        expires_at_ms,
+    };
+    session.with_session_manager_mut(|manager| {
+        manager
+            .append_custom_entry(APPROVAL_REQUEST_CUSTOM_TYPE, Some(request_data(&approval)))
+            .unwrap();
+        if standing_grant {
+            let decision = ApprovalDecisionRecord {
+                approval_id: approval.approval_id,
+                decision: ApprovalDecisionKind::ApprovedAlways,
+                decided_by: "user".into(),
+                decided_at_ms: 1,
+                reason: None,
+            };
+            manager
+                .append_custom_entry(
+                    APPROVAL_DECISION_CUSTOM_TYPE,
+                    Some(decision_data(&decision)),
+                )
+                .unwrap();
+        }
+    });
+}
+
+#[tokio::test]
+async fn local_revoke_grants_emit_work_and_session_facts_and_replay_the_effective_time() {
+    use kiana_session::approval_broker::APPROVAL_GRANT_REVOKED_CUSTOM_TYPE;
 
     LocalSet::new()
         .run_until(async {
@@ -903,85 +961,212 @@ async fn revoke_grant_appends_a_fact_and_replays_the_original_effective_time() {
                 .create_work("Standing grant", Vec::new())
                 .await
                 .unwrap();
-            let approval = ApprovalRecord {
-                approval_id: "original-grant".into(),
-                work_uid: Some(work.work_uid),
-                work_id: work.work_id.0,
-                run_id: "run-a".into(),
-                tool_call_id: "read-a".into(),
-                tool: "read".into(),
-                prompt: "Read a.txt".into(),
-                reason: "workspace policy".into(),
-                args_digest: "digest".into(),
-                resource_scope: json!({"paths": ["a.txt"]}),
-                policy_version: 1,
-                profile_hash: None,
-                permission_mode: "default".into(),
-                created_at_ms: 1,
-                expires_at_ms: 2,
-            };
-            let decision = ApprovalDecisionRecord {
-                approval_id: approval.approval_id.clone(),
-                decision: ApprovalDecisionKind::ApprovedAlways,
-                decided_by: "user".into(),
-                decided_at_ms: 1,
-                reason: None,
-            };
-            host.session.with_session_manager_mut(|manager| {
-                manager
-                    .append_custom_entry(
-                        APPROVAL_REQUEST_CUSTOM_TYPE,
-                        Some(request_data(&approval)),
-                    )
-                    .unwrap();
-                manager
-                    .append_custom_entry(
-                        APPROVAL_DECISION_CUSTOM_TYPE,
-                        Some(decision_data(&decision)),
-                    )
-                    .unwrap();
-            });
-            let cancel = CancellationToken::new();
-            let client = Connection::stdio(cancel.clone());
-            let dispatcher = V3Dispatcher::new(LiveAdapter::new(host.session.clone()));
-            let rpc = |method: &str, params| {
-                dispatcher.dispatch(&client, json!({
-            "v": 1, "id": Uuid::new_v4().to_string(), "method": method, "params": params,
-        }), &cancel)
-            };
-            let hello = rpc("hello", v3_hello()).await;
+            let hello = host.v3("hello", v3_hello()).await;
             assert_eq!(hello["result"]["schema_version"], 3, "{hello}");
-            let events = dispatcher
-                .fanout()
-                .subscribe(client.client_id(), 16, dispatcher.fanout().watermark(), 0)
-                .unwrap();
-            let params = json!({"grant_id": approval.approval_id});
-            let first = rpc("approval.revoke_grant", params.clone()).await;
-            let effective = &first["result"]["effective_at_ms"];
-            assert!(effective.is_u64(), "{first}");
-            let second = rpc("approval.revoke_grant", params).await;
-            assert_eq!(second["result"], first["result"]);
-            let fact = events.try_recv().expect("standing grant revocation fact");
-            assert_eq!(fact.event_type, "approval.grant_revoked");
-            assert_eq!(
-                fact.payload,
-                json!({"grant_id": approval.approval_id, "effective_at_ms": effective})
-            );
-            assert!(events.try_recv().is_none());
-            let entries = host.session.session_manager().get_entries();
-            let persisted = entries
+            let mut events = host.session_events(&hello["result"]["session_id"]).await;
+            let work_uid = work.work_uid.clone();
+            for (grant, work, expected_uid) in [
+                (
+                    "work-grant",
+                    Some((work.work_uid, work.work_id.0)),
+                    work_uid.as_str(),
+                ),
+                ("session-grant", None, ""),
+            ] {
+                record_approval(&host.session, grant, work, 2, true);
+                let params = json!({"grant_id": grant});
+                let first = host.v3("approval.revoke_grant", params.clone()).await;
+                let effective = &first["result"]["effective_at_ms"];
+                assert!(effective.is_u64(), "{first}");
+                let fact = event(&mut events, "approval.grant_revoked").await;
+                assert_eq!(fact["work_uid"], expected_uid);
+                assert_eq!(
+                    fact["payload"],
+                    json!({"grant_id": grant, "effective_at_ms": effective})
+                );
+                let second = host.v3("approval.revoke_grant", params).await;
+                assert_eq!(second["result"], first["result"]);
+            }
+            let persisted = host
+                .session
+                .session_manager()
+                .get_entries()
                 .iter()
                 .filter(|entry| {
-                    matches!(entry,
-            kiana_session_core::session_manager::SessionEntry::Custom(entry)
-                if entry.custom_type == APPROVAL_GRANT_REVOKED_CUSTOM_TYPE)
+                    matches!(entry, kiana_session_core::session_manager::SessionEntry::Custom(entry)
+                    if entry.custom_type == APPROVAL_GRANT_REVOKED_CUSTOM_TYPE)
                 })
                 .count();
-            assert_eq!(persisted, 1);
+            assert_eq!(persisted, 2);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn local_daemon_emits_session_decision_and_idle_expiry_facts() {
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let hello = host.v3("hello", v3_hello()).await;
+            assert_eq!(hello["result"]["schema_version"], 3, "{hello}");
+            let mut events = host.session_events(&hello["result"]["session_id"]).await;
+            let deadline = kiana_session::approval_broker::now_ms() + 60_000;
+            record_approval(&host.session, "session-pending", None, deadline, false);
+            let decision = host
+                .v3(
+                    "approval.decide",
+                    json!({
+                        "approval_id": "session-pending", "decision_seq": 0, "decision": "deny",
+                    }),
+                )
+                .await;
+            assert_eq!(decision["result"]["status"], "Denied", "{decision}");
+            let decided = event(&mut events, "approval.decided").await;
+            assert_eq!(decided["work_uid"], "");
+            assert_eq!(decided["payload"]["approval_id"], "session-pending");
+            assert_eq!(decided["payload"]["decision"], "deny");
+
+            record_approval(&host.session, "session-expired", None, 2, false);
+            // The gateway may emit this while the HTTP client is idle.
+            let expired = event(&mut events, "approval.expired").await;
+            assert_eq!(expired["work_uid"], "");
+            assert_eq!(
+                expired["payload"],
+                json!({
+                    "approval_id": "session-expired", "status": "Expired", "decision_seq": 1,
+                })
+            );
         })
         .await;
 }
 
 fn v3_hello() -> Value {
     json!({"protocol":{"min":1,"max":1},"protocol_schema":{"min":3,"max":3},"client":{"purpose":"desktop"}})
+}
+
+#[tokio::test]
+async fn local_ide_schema_accepts_live_http_responses_and_flat_events() {
+    use kiana_ai::utils::validation::{check_json_schema, collect_json_schema_errors};
+
+    let schema: Value =
+        kiana_json::parse_native(include_str!("../../../protocol/ide-local-v1.schema.json"))
+            .unwrap();
+    let schema_for = |name: &str| {
+        let mut schema = schema.clone();
+        schema["$ref"] = json!(format!("#/$defs/{name}"));
+        assert!(schema["$defs"].get(name).is_some(), "unknown schema {name}");
+        schema
+    };
+    let validate = |name, body: &Value| {
+        let schema = schema_for(name);
+        assert!(
+            check_json_schema(&schema, body),
+            "{name} rejected {body}: {:?}",
+            collect_json_schema_errors(&schema, body)
+        );
+    };
+
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            host.session.settings_manager().set_project_trusted(true);
+
+            let preflight = json!({"provider": "openai", "model": "gpt-4o", "requested_thinking": "off"});
+            validate("PreflightRequest", &preflight);
+            let (status, result) = host.request("POST", "/api/v1/models/preflight", true, preflight).await;
+            assert_eq!(status, 200, "{result}");
+            validate("PreflightResult", &result);
+
+            host.session.model_runtime().set_runtime_api_key("openai", "fixture-only", Default::default()).await.unwrap();
+            let active = json!({"provider": "openai", "model_id": "gpt-4o", "thinking_level": "off"});
+            let (status, result) = host.request("PUT", "/api/v1/models/active", true, active).await;
+            assert_eq!(status, 200, "{result}");
+            let (status, page) = host.request("GET", "/events/latest", true, Value::Null).await;
+            assert_eq!(status, 200, "{page}");
+            let applied = page["events"].as_array().unwrap().iter()
+                .find(|event| event["type"] == "model.effort_applied").expect("live effort event");
+            validate("LocalIdeAgentEvent", applied);
+
+            let mut events = host.websocket_path("/events?since=0").await;
+
+            let (status, tree) = host.request("GET", "/api/v1/fleet/tree", true, Value::Null).await;
+            assert_eq!(status, 200, "{tree}");
+            validate("FleetTreeResponse", &tree);
+            let updated = ws_event(&mut events, "fleet.tree_updated").await;
+            validate("LocalIdeAgentEvent", &updated);
+            let mut no_channel = updated;
+            no_channel.as_object_mut().unwrap().remove("channel");
+            assert!(!check_json_schema(&schema_for("LocalIdeAgentEvent"), &no_channel));
+
+            let task = json!({"id": "review", "description": "Review the result"});
+            validate("TaskMutationRequest", &task);
+            let (status, tasks) = host.request("POST", "/api/v1/tasks", true, task).await;
+            assert_eq!(status, 200, "{tasks}");
+            validate("TaskListResponse", &tasks);
+
+            let charter = json!({
+                "charter_id": "ide-contract", "issued_by": "master-pm", "base_template": "builder",
+                "domain_expertise": "Rust", "mission": "Review the result", "project_standards": [],
+                "watch_outs": [], "frozen_interfaces": [],
+                "deliverable_and_checks": {"artifacts": [], "required_checks": []},
+            });
+            validate("RoleCharter", &charter);
+            let (status, result) = host.request("PUT", "/api/v1/charters/ide-contract", true, charter).await;
+            assert_eq!(status, 200, "{result}");
+            validate("CharterDocument", &result);
+            let issued = ws_event(&mut events, "charter.issued").await;
+            validate("LocalIdeAgentEvent", &issued);
+
+            let workflow = json!({"definition": {
+                "schema_version": 1, "id": "review", "entry": "approve",
+                "nodes": [{"id": "approve", "type": "human_gate", "end": "passed", "note": "Preserve annotations"}],
+            }});
+            validate("WorkflowDocumentRequest", &workflow);
+            let (status, document) = host.request("PUT", "/api/v1/workflows/review", true, workflow).await;
+            assert_eq!(status, 200, "{document}");
+            validate("WorkflowDocumentResponse", &document);
+            let (status, run) = host.request("POST", "/api/v1/workflows/review/run", true, json!({})).await;
+            assert_eq!(status, 200, "{run}");
+            validate("WorkflowRunResponse", &run);
+            let node = ws_event(&mut events, "workflow.node_updated").await;
+            validate("LocalIdeAgentEvent", &node);
+
+            let mut sse = host.sse().await;
+            let space = host.space_id().await;
+            let path = format!("/api/v1/spaces/{}/file-ops", space.as_str().unwrap());
+            let (status, result) = host.request("POST", &path, true, json!({"op": "mkdir", "path": "notes"})).await;
+            assert_eq!(status, 200, "{result}");
+            let changed = ws_event(&mut events, "workspace.fs_changed").await;
+            validate("LocalIdeAgentEvent", &changed);
+            let sse_changed = event(&mut sse, "workspace.fs_changed").await;
+            validate("LocalIdeAgentEvent", &sse_changed);
+            assert_eq!(sse_changed, changed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn local_events_latest_keeps_the_cursor_when_only_volatile_events_exist() {
+    let scratch = Scratch::new();
+    let feed = EventFeed::new();
+    let heartbeat = feed.publish_heartbeat(1).unwrap();
+    let local = LocalSet::new();
+    let host = local
+        .run_until(Host::start_with_feed(
+            &scratch,
+            &scratch.workspace(),
+            feed.clone(),
+        ))
+        .await;
+    // The HTTP listener can serve replay without driving the local Fleet publisher.
+    let (status, body) = host
+        .request("GET", "/events/latest", true, Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({"events": [], "since": heartbeat.seq(), "has_more": false})
+    );
 }
