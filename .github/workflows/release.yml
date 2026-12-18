@@ -205,6 +205,18 @@ jobs:
           persist-credentials: false
       - name: Verify the pinned client bytes before either Rust build
         run: python -B scripts/build_codex_ui.py --source codex-src --check-source
+      - name: Prepare the pinned V8 source for Cargo metadata
+        run: |
+          set -euo pipefail
+          # The upstream helper runs curl --retry 3, which normally excludes a
+          # refused connection. Only this transfer gets the extra retry policy.
+          # Keep checksum verification and extraction in the pinned helper.
+          curl_home="$RUNNER_TEMP/kiana-v8-curl"
+          mkdir "$curl_home"
+          printf '%s\n' 'retry-connrefused' 'retry-delay = 5' 'connect-timeout = 30' \
+            'retry-max-time = 180' 'max-time = 300' > "$curl_home/.curlrc"
+          CURL_HOME="$curl_home" GITHUB_WORKSPACE="$GITHUB_WORKSPACE/codex-src" \
+            python -B codex-src/.github/scripts/prebuilt_v8_source.py --metadata-only
       - name: Build Kiana binaries
         run: |
           set -euo pipefail
@@ -245,8 +257,6 @@ jobs:
           if [[ "$TARGET" == x86_64-pc-windows-msvc ]]; then
             export LIBSQLITE3_FLAGS=SQLITE_DISABLE_INTRINSIC
           fi
-          GITHUB_WORKSPACE="$GITHUB_WORKSPACE/codex-src" \
-            python -B codex-src/.github/scripts/prebuilt_v8_source.py --metadata-only
           python scripts/build_codex_ui.py --source codex-src --target "$TARGET" \
             --cargo-config "$RUNNER_TEMP/v8-metadata.toml" --target-dir "$RUNNER_TEMP/codex-target" \
             --output "target/$TARGET/release"

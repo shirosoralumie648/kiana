@@ -112,6 +112,7 @@
 | 现象 | 如何处理 |
 | --- | --- |
 | 找不到 G0 或记录已过期 | 核对 SHA、push 事件和 `verify-evidence`。在同一提交重跑 CI，确认整条 gate-check 成功后再重跑标签任务 |
+| 编译前获取 `rusty_v8` 失败 | 兼容客户端解析 Cargo 依赖时需要这份源码。遇到连接被拒绝时，下载器会间隔 5 秒重试，最多 3 次。网络恢复后可重跑失败的构建。若报 `source checksum mismatch`，核查上游固定提交的 `Cargo.lock` 和 `MODULE.bazel`，保留原校验值 |
 | 兼容客户端报 `Pinned Codex file differs` | 先比对 `third_party/codex/REVISION`、两边的 Git 对象和工作区字节。Windows 检出时保留该目录的 `-text` 规则。即使 `core.autocrlf=false`，其他 `text=auto` 文件仍受 `core.eol` 影响。不要绕过字节校验 |
 | 版本或清单不匹配 | 检查锁文件、更新日志标题、扩展版本和签名策略。不要在下载目录手改清单 |
 | GitHub 上传中断 | 重跑失败的任务。只有本工作流创建、说明和摘要均匹配的草稿可以补传。已公开版本、额外文件、同名异内容的文件都不会被覆盖 |
