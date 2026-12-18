@@ -18,7 +18,9 @@ permissions:
 
 concurrency:
   group: kiana-release-${{ github.ref }}
-  cancel-in-progress: false
+  # Only a newer candidate push should displace a build. Tag publication must
+  # finish its digest checks even if another run is requested during upload.
+  cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') }}
 
 defaults:
   run:
@@ -420,6 +422,30 @@ jobs:
           cp scripts/install.sh scripts/install.ps1 dist/
           python3 -B scripts/release.py seal --tag "$TAG" --commit "$RELEASE_SHA"
           python3 -B scripts/check_release_artifacts.py --dir dist --candidate
+      - name: Install the sealed Linux archive with its bundled installer
+        env:
+          KIANA_OFFLINE: "1"
+          KIANA_TELEMETRY: "0"
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d "$RUNNER_TEMP/install.XXXXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          export HOME="$stage/home" TMPDIR="$stage/tmp" KIANA_INSTALL_ROOT="$stage/Kiana CLI"
+          export KIANA_INSTALL_BASE_URL="file://$PWD/dist"
+          mkdir -p "$HOME" "$TMPDIR" "$KIANA_INSTALL_ROOT/agent"
+          printf 'keep me\n' > "$KIANA_INSTALL_ROOT/agent/check.txt"
+          bash dist/install.sh --version "$TAG"
+          version=${TAG#v}
+          bin="$KIANA_INSTALL_ROOT/bin"
+          for program in kiana kiana-rpc kiana-host; do
+            result=$("$bin/$program" --version 2>&1)
+            test "${result#kiana-host }" = "${version%%-*}"
+          done
+          "$bin/kiana-codex" --help > "$stage/help"
+          grep -q -- '--remote-auth-token-env' "$stage/help"
+          bash dist/install.sh --uninstall
+          test ! -L "$KIANA_INSTALL_ROOT/current"
+          test "$(cat "$KIANA_INSTALL_ROOT/agent/check.txt")" = "keep me"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidate

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,11 +52,23 @@ class MetadataTests(unittest.TestCase):
     def test_real_manifests_and_lockfiles(self):
         import tomllib
         current = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-        pin, notes = release.metadata(ROOT, "v" + current)
+        # An RC may be the only section for the new package version. The prepare
+        # step independently requires the exact tag selected for publication.
+        source = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        heading = re.search(r"^## \[v?(" + re.escape(current) + r"(?:-[0-9A-Za-z.-]+)?)\]", source, re.M)
+        self.assertIsNotNone(heading, f"Missing release notes for {current}")
+        pin, notes = release.metadata(ROOT, "v" + heading[1])
         self.assertRegex(pin, "^[0-9a-f]{40}$")
-        self.assertTrue(notes.startswith("## [" + current + "]"))
+        self.assertTrue(notes.startswith(heading[0]))
         with self.assertRaisesRegex(ValueError, "Cargo.toml version"):
             release.metadata(ROOT, "v9876.0.0")
+
+    def test_prerelease_needs_its_own_notes_but_not_a_final_release(self):
+        candidate = TAG + "-rc.2"
+        source = "## [v0.1.0-rc.2]\n\nCandidate only\n"
+        self.assertEqual(release.changelog(candidate, source), source)
+        with self.assertRaisesRegex(ValueError, "exactly one section"):
+            release.changelog(TAG, source)
 
     def test_signing_cannot_silently_fall_back(self):
         for env in ({}, {"SIGNING_POLICY": "github", "KEY_ID": "partial"},
