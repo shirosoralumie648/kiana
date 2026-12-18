@@ -38,6 +38,24 @@ class CodexBuildTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.source, text=True)
 
+    def test_native_crlf_checkout_preserves_the_pinned_bytes(self):
+        # text=auto alone can change LF to CRLF even if core.autocrlf is false.
+        shutil.copyfile(ui.ROOT / ".gitattributes", self.source / ".gitattributes")
+        names = ("third_party/codex/codex-rs/tui/assets/style.css",
+                 "third_party/codex/codex-rs/tui/src/example.snap",
+                 "third_party/codex/NOTICE")
+        original = b"first line\nsecond line\n"
+        for name in names:
+            file = self.source / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(original)
+        self.git("-c", "core.autocrlf=false", "add", ".gitattributes", *names)
+        dest = self.root / "windows"
+        self.git("-c", "core.autocrlf=false", "-c", "core.eol=crlf",
+                 "checkout-index", f"--prefix={dest.as_posix()}/", "--", *names)
+        for name in names:
+            self.assertEqual((dest / name).read_bytes(), original, name)
+
     def test_source_pins_revision_and_contents(self):
         ui.verify_source(self.source, self.vendor)
         with self.subTest("missing file"):

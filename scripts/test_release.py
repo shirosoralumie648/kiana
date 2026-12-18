@@ -22,6 +22,17 @@ REPO = "example/kiana"
 
 
 class MetadataTests(unittest.TestCase):
+    def test_external_actions_are_pinned_in_both_workflows(self):
+        # A named step starts with "- name:" and has its own indented "uses:" line.
+        for workflow in ("gate-check.yml", "release.yml"):
+            path = ROOT / ".github/workflows" / workflow
+            uses = [line.strip().removeprefix("- ") for line in path.read_text().splitlines()]
+            actions = [line.split()[1] for line in uses if line.startswith("uses: ")]
+            self.assertTrue(actions, workflow)
+            for action in actions:
+                if not action.startswith("./"):
+                    self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$", workflow)
+
     def test_tag_must_be_canonical_and_safe_as_a_path(self):
         self.assertEqual(release.version(TAG + "-rc.2"), "0.1.0")
         for version in ("0.1.0", "v01.1.0", TAG + ".1", TAG + "+build", TAG + "-rc.01",

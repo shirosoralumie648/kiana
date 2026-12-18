@@ -8,3 +8,7 @@ crates/kiana-ai/data/.manifest.json text eol=lf
 *.sh text eol=lf
 *.snap text eol=lf
 *.ipynb text eol=lf
+
+# The release builder checks these files byte-for-byte against the pinned Git blobs.
+# Preserve upstream line endings, including during native Windows checkouts.
+third_party/codex/** -text !eol
