@@ -35,11 +35,12 @@ test-group = 'oauth-fixed-port'
 filter = 'binary(openai_chatgpt_oauth) | binary(openai_codex_oauth) | binary(anthropic_oauth)'
 test-group = 'oauth-fixed-port'
 
-# `proxy` 的 16,000 delta 线性时间用例有 10s 墙钟断言，本地与 CI 都给它整个线程池。
+# 两项测试用墙钟时间检查线性增长。20,000 层和 200,000 层的解析若受到不同的
+# 并发负载，耗时比就会失真。和 16,000 次增量解析一样，独占默认测试线程池。
 [[profile.default.overrides]]
-filter = 'test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
+filter = 'test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block) | test(reads_deep_nesting_without_recursion_and_in_linear_time)'
 threads-required = 8
 
 [[profile.ci.overrides]]
-filter = 'test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
+filter = 'test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block) | test(reads_deep_nesting_without_recursion_and_in_linear_time)'
 threads-required = 8

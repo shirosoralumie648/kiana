@@ -8,7 +8,7 @@ kiana --remote user@build-host:/srv/project
 kiana --remote ssh://user@build-host --remote-cwd /srv/project
 ```
 
-The SSH client in `kiana-tools::remote` uses strict host-key verification against `~/.ssh/known_hosts` and noninteractive authentication. It detects the target platform, checks the daemon's SHA-256, uploads it when needed, and starts it over SSH. Use `KIANA_ENV_DAEMON` to supply a binary built for the remote target. Without an override, packaged binaries live beside `kiana` under `bin/kiana-env-<platform>-<arch>/kiana-env` (with `.exe` on Windows). A same-platform build can also use a sibling `kiana-env` executable.
+The SSH client in `kiana-tools::remote` uses strict host-key verification against `~/.ssh/known_hosts` and noninteractive authentication. It detects the target platform, checks the daemon's SHA-256, uploads it when needed, and starts it over SSH. Use `KIANA_ENV_DAEMON` to supply a binary built for the remote target. The v0.1.0 CLI archives omit this daemon. Build `kiana-env` for the target host with the matching source tag. A same-platform build can also use a sibling `kiana-env` executable. Custom distributions can provide `bin/kiana-env-<platform>-<arch>/kiana-env` (with `.exe` on Windows).
 
 The daemon speaks length-prefixed frames over stdin and stdout. It uses `kiana-json` for the JSON header and carries file and command bytes as raw payload. In addition to workspace tool operations, the frame protocol supports file watches, PTYs, cancellation, and output flow control. See the [wire protocol](protocol.md), [execution semantics](semantics.md), and [Rust tool integration](../../../../crates/kiana-tools/src/remote/tool_operations.rs).
 

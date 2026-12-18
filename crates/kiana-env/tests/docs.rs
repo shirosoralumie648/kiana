@@ -20,15 +20,15 @@ const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
         "README.md",
         include_str!("../../../docs/wiki/reference/kiana-env/README.md"),
-        2_426,
-        0x0486f2e866936ee1,
+        2_505,
+        0xb9ad9ea606e2b790,
         26,
     ),
     (
         "CHANGELOG.md",
         include_str!("../../../docs/wiki/reference/kiana-env/CHANGELOG.md"),
-        2_464,
-        0x4dc2090f93630ea1,
+        2_534,
+        0xec04bc261b11b5e8,
         30,
     ),
 ];

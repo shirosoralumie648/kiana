@@ -15,8 +15,9 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 struct MockRequest {
+    method: String,
+    path: String,
     headers: Vec<(String, String)>,
-    body: Value,
 }
 
 struct MockProvider {
@@ -87,6 +88,9 @@ async fn handle_connection(
     if reader.read_line(&mut line).await? == 0 {
         return Ok(());
     }
+    let mut fields = line.split_ascii_whitespace();
+    let method = fields.next().expect("HTTP method").to_owned();
+    let path = fields.next().expect("HTTP path").to_owned();
     let mut headers = Vec::new();
     loop {
         line.clear();
@@ -107,12 +111,24 @@ async fn handle_connection(
         .ok()
         .and_then(|body| parse(body).ok())
         .unwrap_or(Value::Null);
-    let request = MockRequest { headers, body };
-    let payload = response_for(&request.body, bash_command);
-    requests.lock().unwrap().push(request);
     read?;
+    let (content_type, payload) = match (method.as_str(), path.as_str()) {
+        ("GET", "/v1/models") => (
+            "application/json",
+            stringify(&json!({"data": [{"id": "e2e-model"}]})),
+        ),
+        ("POST", "/v1/chat/completions") => {
+            ("text/event-stream", response_for(&body, bash_command))
+        }
+        _ => panic!("unexpected request {method} {path}"),
+    };
+    requests.lock().unwrap().push(MockRequest {
+        method,
+        path,
+        headers,
+    });
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len(),
     );
     reader.get_mut().write_all(response.as_bytes()).await
@@ -363,10 +379,23 @@ async fn user_env_sets_provider_key() {
         &json!({"env": {"OPENAI_API_KEY": "sk-e2e-settings"}}),
     );
     assert_success(&workspace.run_cli().await);
-    assert_eq!(
-        workspace.provider.authorization_headers(),
-        ["Bearer sk-e2e-settings"],
-    );
+    // Discovery and generation use the same account. Check each endpoint so
+    // a second generation or a credential sent on the wrong route cannot pass.
+    let requests = workspace.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (request, expected) in requests
+        .iter()
+        .zip([("GET", "/v1/models"), ("POST", "/v1/chat/completions")])
+    {
+        assert_eq!((request.method.as_str(), request.path.as_str()), expected);
+        let credentials: Vec<_> = request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(credentials, ["Bearer sk-e2e-settings"]);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -403,6 +432,7 @@ fn doctor_env_lists_and_masks() {
             .env("KIANA_CODING_AGENT_DIR", &agent)
             .env("KIANA_OUTPUT_LANGUAGE", "fr")
             .env("OPENAI_API_KEY", &secret)
+            .env("KIANA_UI_TOKEN", &secret)
             .output()
             .expect("run kiana doctor")
     };
@@ -412,6 +442,7 @@ fn doctor_env_lists_and_masks() {
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 report");
     assert!(!stdout.contains(&secret));
     assert!(stdout.contains("OPENAI_API_KEY Credential process ***\n"));
+    assert!(stdout.contains("KIANA_UI_TOKEN B process ***\n"));
     assert!(stdout.contains("KIANA_OUTPUT_LANGUAGE A process fr\n"));
     assert!(output.stderr.is_empty());
     assert_eq!(fs::read_to_string(settings).unwrap(), "{broken");

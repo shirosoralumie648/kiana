@@ -1135,12 +1135,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         "home",
         json!({"command": "node", "args": ["~/server.mjs"], "cwd": "~/work"}),
     );
-    let opened = Arc::new(AtomicUsize::new(0));
-    let _ = &opened;
+    // 让工作区与 ~/work 不同，才能验证 cwd 覆盖。若直接用 /tmp，Landlock
+    // 会拒绝这个包含测试 HOME 的可写根目录，导致服务还没启动就退出。
+    let project = tempfile::tempdir().unwrap();
     let factory: McpTransportFactory = Arc::new(create_default_transport);
     let connection = McpServerConnection::new(McpServerConnectionOptions {
         entry,
-        cwd: std::env::temp_dir(),
+        cwd: project.path().to_path_buf(),
         create_transport: factory,
         credentials: credentials(),
         provider_token: None,

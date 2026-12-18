@@ -59,7 +59,15 @@ fn body_byte_identical() {
 
 #[test]
 fn golden_bodies() {
-    let [traces, metrics, logs] = bodies().map(|bytes| String::from_utf8(bytes).unwrap());
+    // Validate the live version before masking just that attribute. Every other
+    // byte, including the key order and any unrelated version, stays in the golden.
+    let attribute = r#""service.version","value":{"stringValue":""#;
+    let version = format!("{attribute}{}\"", env!("CARGO_PKG_VERSION"));
+    let [traces, metrics, logs] = bodies().map(|bytes| {
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.matches(&version).count(), 1);
+        text.replace(&version, &format!("{attribute}[VERSION]\""))
+    });
     insta::assert_snapshot!("traces", traces);
     insta::assert_snapshot!("metrics", metrics);
     insta::assert_snapshot!("logs", logs);

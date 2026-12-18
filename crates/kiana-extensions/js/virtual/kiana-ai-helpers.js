@@ -857,7 +857,7 @@ function setMember(members, key, value) {
 // module; `virtual_modules` tests compare them with the kiana-ai Rust constants).
 // ---------------------------------------------------------------------------
 
-export const KIANA_AI_VERSION = "1.0.0";
+// The embedded module gets its release version from Cargo in virtual_modules.rs.
 
 export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60000;
 

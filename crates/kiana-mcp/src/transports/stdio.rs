@@ -498,6 +498,11 @@ fn spawn_sandboxed_child(
                 .spawn("/bin/sh", &shell_args, &spawn_options)
                 .map_err(|error| (McpTransportError::new(error.to_string()), false))
         }
+        // A direct backend can report ENOENT at spawn. Keep the same actionable
+        // error and close event as stdio while preserving policy and backend failures.
+        Err(kiana_sandbox::SandboxError::Spawn(error)) => {
+            Err(spawn_error(&options.command, &error))
+        }
         Err(error) => Err((McpTransportError::new(error.to_string()), false)),
     }
 }

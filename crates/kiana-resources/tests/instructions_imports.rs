@@ -620,11 +620,8 @@ async fn imports_respect_budget_escape_and_global_dedup() {
     let root_body = "@./nested/AGENTS.md";
     let root = raw_path(&write_file(&dirs.cwd, "AGENTS.md", root_body));
     let cwd = dirs.project("nested");
-    let parent = raw_path(&write_file(
-        &cwd,
-        "AGENTS.md",
-        &format!("@../AGENTS.md\n{}\n@details&.md", "x".repeat(48)),
-    ));
+    let parent_body = format!("@../AGENTS.md\n{}\n@details&.md", "x".repeat(48));
+    let parent = raw_path(&write_file(&cwd, "AGENTS.md", &parent_body));
     let closer = "</project_instructions>";
     let body = format!("{closer}é and a longer payload");
     let imported = raw_path(&write_file(&cwd, "details&.md", &body));
@@ -654,10 +651,27 @@ async fn imports_respect_budget_escape_and_global_dedup() {
         assert_eq!(result.files[2].original_bytes, body.len());
         assert_eq!(result.files[2].bytes, closer.len());
         assert!(result.files[2].truncated);
-        assert_eq!(result.diagnostics.len(), 3);
+        // 先检查导入边界，再去重。已自动发现的上级文件也不能通过相对路径越界导入。
+        assert_eq!(result.diagnostics.len(), 4, "{:?}", result.diagnostics);
         assert_warning(
             &result,
-            2,
+            0,
+            &parent,
+            format!("Import ../AGENTS.md in {parent} rejected: outside allowed roots"),
+        );
+        for (index, path, bytes) in [(1, &parent, parent_body.len()), (2, &imported, body.len())] {
+            assert_warning(
+                &result,
+                index,
+                path,
+                format!(
+                    "Loaded only 40 of {bytes} bytes from {path} under the 40-byte per-file instruction budget"
+                ),
+            );
+        }
+        assert_warning(
+            &result,
+            3,
             &imported,
             format!(
                 "Loaded only {} of 40 bytes from {imported} under the {total}-byte project instruction budget",

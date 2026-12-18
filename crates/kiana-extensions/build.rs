@@ -92,7 +92,7 @@ const VIRTUAL_ALIASES: &[(&str, &str)] = &[
 /// Virtual shim files served from `js/virtual/` (module name, path relative to the crate).
 ///
 /// The `kiana-virtual/helpers/*.js` modules are installation-internal (they build the namespace
-/// seeds), but they must live in this table too: `virtual_modules::install` imports them through
+/// seeds), but they must live in the generated file table: `virtual_modules::install` imports them through
 /// the runtime's `Resolver`/`Loader`, exactly like any other module, and QuickJS normalizes every
 /// import specifier through the resolver before consulting the module cache (review fix: without
 /// these entries the real `ModuleResolver` rejects the helper names and `install()` fails).
@@ -121,10 +121,6 @@ const SHIM_FILES: &[(&str, &str)] = &[
     ),
     // Installation-internal namespace builders (not public virtual keys).
     ("kiana-virtual/helpers/bridge.js", "js/virtual/bridge.js"),
-    (
-        "kiana-virtual/helpers/kiana-ai.js",
-        "js/virtual/kiana-ai-helpers.js",
-    ),
     (
         "kiana-virtual/helpers/kiana-tui.js",
         "js/virtual/kiana-tui-helpers.js",
@@ -170,6 +166,9 @@ fn main() {
         );
         println!("cargo:rerun-if-changed={}", abs.display());
     }
+    // The AI helper includes the crate version. Share the full source with the
+    // namespace installer instead of embedding a second, unversioned JS file.
+    out.push_str("    VirtualFile { name: KIANA_AI_HELPERS_MODULE, source: KIANA_AI_HELPERS_SOURCE.as_bytes() },\n");
     out.push_str("];\n\n");
 
     out.push_str("pub static VIRTUAL_ALIASES: &[VirtualAlias] = &[\n");

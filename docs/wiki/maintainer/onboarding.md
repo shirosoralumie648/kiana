@@ -16,6 +16,10 @@ Work 的个人 PM 是普通 Agent 执行基础设施上的受约束角色。它�
 
 VS Code 扩展在集成终端中启动 Kiana。独立 Agent、项目 Work 和 `--classic` 使用 `agent_tui`，个人 PM 首页进入 `app/work_tui` 的团队工作台。两者共用 `terminal_ui`。参阅[终端界面](../09-terminal-ui.md)和[产品验收](../product/acceptance.md)。
 
+### 先核对执行环境
+
+在首次执行命令前运行 `kiana doctor`，在会话里用 `/sandbox status` 确认实际后端。Linux 可选 bubblewrap 或 Landlock，macOS 使用 Seatbelt。Windows 原生环境在需要隔离时会拒绝执行这类命令，可在 WSL2 内安装 Linux 版本。调试 MCP 或项目派工时，给每个工作区单独的项目目录。把整个系统临时目录设为可写根可能覆盖其他用户数据或凭据路径，导致后端拒绝启动。参阅[沙箱指南](../user/sandbox.md)。
+
 ## 先建立代码地图
 
 | 领域 | 主要所有者 | 适合从这里开始 |

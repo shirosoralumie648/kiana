@@ -166,7 +166,12 @@ pub const NATIVE_BRIDGE_GLOBAL: &str = "__kiana_native";
 const INSTALL_DEADLINE: Duration = Duration::from_secs(30);
 
 const BRIDGE_SOURCE: &str = include_str!("../js/virtual/bridge.js");
-const KIANA_AI_HELPERS_SOURCE: &str = include_str!("../js/virtual/kiana-ai-helpers.js");
+const KIANA_AI_HELPERS_SOURCE: &str = concat!(
+    "export const KIANA_AI_VERSION = '",
+    env!("CARGO_PKG_VERSION"),
+    "';\n",
+    include_str!("../js/virtual/kiana-ai-helpers.js")
+);
 const KIANA_TUI_HELPERS_SOURCE: &str = include_str!("../js/virtual/kiana-tui-helpers.js");
 const KIANA_CODING_AGENT_HELPERS_SOURCE: &str =
     include_str!("../js/virtual/kiana-coding-agent-helpers.js");
