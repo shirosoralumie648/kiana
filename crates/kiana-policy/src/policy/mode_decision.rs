@@ -44,7 +44,13 @@ fn is_plan_session_tool(request: &PermissionRequest) -> bool {
     request.builtin
         && matches!(
             request.tool_name.as_str(),
-            "update_plan" | "TodoWrite" | "EnterPlanMode" | "ExitPlanMode" | "AskUserQuestion"
+            "update_plan"
+                | "TodoWrite"
+                | "EnterPlanMode"
+                | "ExitPlanMode"
+                | "AskUserQuestion"
+                | "edit_workbench"
+                | "peek_artifact"
         )
 }
 

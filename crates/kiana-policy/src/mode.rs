@@ -8,7 +8,8 @@ use std::str::FromStr;
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
-    /// 只读：读允许；写、执行、网络、MCP/其它全部拒绝。
+    /// 只读模式允许工作区内读取、通过检查的内建只读 shell、内建网页查询和计划工具。
+    /// 禁止写入。同名扩展不能继承内建工具的授权。
     ReadOnly,
     /// 工作区（默认安全基线）：区内读写与可静态分析的执行允许；区外读/写/执行询问；
     /// 敏感路径由安全地板拒绝；无交互 UI 时询问一律转为拒绝。
@@ -60,7 +61,9 @@ impl PermissionMode {
     /// 给 UI/诊断用的一句话说明。
     pub fn description(self) -> &'static str {
         match self {
-            Self::ReadOnly => "read files only; no writes, commands, network, or MCP tools",
+            Self::ReadOnly => {
+                "allow workspace reads, approved read-only shell commands, built-in web queries and planning tools. No file edits"
+            }
             Self::Workspace => {
                 "allow reads, edits, and analyzed commands inside the workspace; ask outside; deny credentials"
             }

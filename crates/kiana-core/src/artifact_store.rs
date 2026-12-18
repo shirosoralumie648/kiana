@@ -235,6 +235,15 @@ impl ArtifactStore {
         let (safe_content, redacted) = redact_secrets(content);
         let (base, _guard) = base_lock(&self.base_dir, true)?.expect("created artifact base");
         let root = self.ensure_dir(&base)?;
+        match self.checked_path_for_id(id) {
+            Ok(_) => {
+                return Err(ArtifactError::Io(format!(
+                    "artifact ID already exists: {id}"
+                )));
+            }
+            Err(ArtifactError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
         let tool = sanitize_tool_name(tool_name);
         let file_name = format!("{id}.{tool}.{ARTIFACT_EXTENSION}");
         let path = ensure_within(&root, &root.join(&file_name))?;
@@ -263,34 +272,35 @@ impl ArtifactStore {
         let Some(root) = self.existing_root()? else {
             return Err(ArtifactError::NotFound(id.to_string()));
         };
-        let path = ensure_within(&root, &root.join(format!("{id}.{ARTIFACT_EXTENSION}")))?;
-        // 文件名可能带 tool 段；先按精确名查找，再扫描前缀。
-        if path_metadata(&path)?.is_some_and(|metadata| metadata.is_file()) {
-            return Ok(path);
-        }
         let numeric = id.parse::<u64>().ok();
+        let mut selected = None;
         for entry in fs::read_dir(&root).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
             let name = entry.file_name();
-            let Some((prefix, rest)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            let Some(stem) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(ARTIFACT_EXTENSION))
+                .and_then(|name| name.strip_suffix('.'))
+            else {
                 continue;
             };
+            // Tool names are sanitized and contain no dots. Legacy bare IDs
+            // and padded decimal names are still resolved under the same lock.
+            let prefix = stem.rsplit_once('.').map_or(stem, |(prefix, _)| prefix);
             let matches = match (numeric, prefix.parse::<u64>().ok()) {
                 (Some(expected), Some(actual)) => expected == actual,
-                _ => prefix == id,
+                _ => prefix == id || stem == id,
             };
-            if matches
-                && rest
-                    .strip_suffix(ARTIFACT_EXTENSION)
-                    .is_some_and(|rest| rest.ends_with('.'))
-            {
+            if matches {
                 let candidate = ensure_within(&root, &entry.path())?;
-                if path_metadata(&candidate)?.is_some_and(|metadata| metadata.is_file()) {
-                    return Ok(candidate);
+                if path_metadata(&candidate)?.is_some_and(|metadata| metadata.is_file())
+                    && selected.replace(candidate).is_some()
+                {
+                    return Err(ArtifactError::Io(format!("ambiguous artifact ID: {id}")));
                 }
             }
         }
-        Err(ArtifactError::NotFound(id.to_string()))
+        selected.ok_or_else(|| ArtifactError::NotFound(id.to_string()))
     }
 
     /// 解析 `artifact://<id>` 或裸 id。

@@ -67,6 +67,8 @@ async fn record(
             output_sha256: sha256_json(&output),
             arguments: Some(arguments),
             output: Some(output),
+            args_artifact: None,
+            output_artifact: None,
             status: "succeeded".to_owned(),
             host_builtin: Some(true),
             signed_receipt: None,
@@ -131,6 +133,34 @@ fn ledger_files(root: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
     files
 }
 
+fn signed_workspace() -> Workspace {
+    let workspace = Workspace::new();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "baseline",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&workspace.cwd)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    workspace
+}
+
 #[tokio::test]
 async fn work_cli_projects_native_v3_and_verifies_adopted_receipts_offline() {
     use kiana_session::work_d0::ledger::{
@@ -139,7 +169,7 @@ async fn work_cli_projects_native_v3_and_verifies_adopted_receipts_offline() {
     use kiana_session::work_d0::migration::adopt_v2_to_v3;
     use kiana_session::work_d0::{ConversationId, WorkRevision, WorkUid};
 
-    let workspace = Workspace::new();
+    let workspace = signed_workspace();
     let root = workspace.root().join("continuity/work");
     let store = DurableWorkStore::new(&root);
     fs::write(workspace.cwd.join("report.md"), "report").unwrap();
@@ -243,7 +273,7 @@ async fn work_cli_projects_native_v3_and_verifies_adopted_receipts_offline() {
 
 #[tokio::test]
 async fn work_reads_checks_and_audits_an_actual_ledger() {
-    let workspace = Workspace::new();
+    let workspace = signed_workspace();
     let help = invoke(&workspace, &["work", "--help"]);
     code(&help, 0);
     assert!(String::from_utf8_lossy(&help.stdout).contains("check <id-or-uid>"));
@@ -267,7 +297,7 @@ async fn work_reads_checks_and_audits_an_actual_ledger() {
     ];
     drop(store);
     let before = ledger_files(&directory);
-    let transcript = workspace.cwd.join("main.jsonl");
+    let transcript = workspace.root().join("main.jsonl");
     let entries = [
         json!({"type":"session","id":SESSION,"cwd":workspace.cwd}),
         json!({"type":"custom","customType":"kiana.approval.request","data":{
@@ -350,7 +380,7 @@ async fn work_reads_checks_and_audits_an_actual_ledger() {
         6,
     );
 
-    let output_path = workspace.cwd.join("bundle.json");
+    let output_path = workspace.root().join("bundle.json");
     let selector = transcript.to_str().unwrap();
     let persisted = invoke(
         &workspace,
@@ -702,7 +732,7 @@ fn worktree_lifecycle_carries_dirty_and_inherits_only_parent_trust() {
 
 #[tokio::test]
 async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() {
-    let workspace = Workspace::new();
+    let workspace = signed_workspace();
     let directory = workspace.root().join("continuity/work");
     let store = DurableWorkStore::new(&directory);
     let signer = ReceiptSigner::load_or_create(&workspace.agent).unwrap();
@@ -770,6 +800,8 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             output_sha256: sha256_json(&output),
             arguments: Some(arguments),
             output: Some(output),
+            args_artifact: None,
+            output_artifact: None,
             status: "succeeded".to_owned(),
             host_builtin,
             signed_receipt: None,
@@ -829,4 +861,151 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             assert_eq!(parsed["status"], "unverifiable");
         }
     }
+}
+
+#[tokio::test]
+async fn legacy_alias_conflicts_disable_work_without_blocking_chat() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let w = Workspace::new();
+    let other = w.root().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let local = w.project_sessions().join("local.jsonl");
+    let foreign = w.agent.join("sessions/--other--/other.jsonl");
+    let date = "2026-11-01T10:00:00.000Z";
+    ops_support::session_for_cwd(&local, SESSION, date, 3, &w.cwd);
+    ops_support::session_for_cwd(&foreign, SESSION, date, 3, &other);
+    let directory = w.root().join("continuity/work");
+    let store = DurableWorkStore::new(&directory);
+    record(&store, &w, "file:report.md", false, None).await;
+    drop(store);
+    let before = ledger_files(&directory);
+    for target in [SESSION, local.to_str().unwrap(), foreign.to_str().unwrap()] {
+        let output = invoke(&w, &["work", "list", "--session", target, "--json"]);
+        code(&output, 6);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Ambiguous legacy Work owner"));
+    }
+    let all = invoke(&w, &["work", "list", "--all", "--json"]);
+    code(&all, 0);
+    let all = json_output(&all);
+    assert_eq!(all["sessions"], json!([]));
+    assert_eq!(all["skipped"][0]["reason"], "ambiguous_legacy_owner");
+
+    let (mut child, stdout, stderr) = ops_support::launch(
+        w.command()
+            .env("KIANA_CONTINUITY_WORK", "1")
+            .env("KIANA_CONTINUITY_DIR", w.root().join("continuity"))
+            .args(["--continue", "--mode", "rpc"])
+            .stdin(Stdio::piped()),
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"type\":\"get_state\",\"id\":\"state\"}\n")
+        .unwrap();
+    let output = ops_support::finish(child, stdout, stderr);
+    code(&output, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(SESSION));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Ambiguous legacy Work owner"));
+    assert_eq!(ledger_files(&directory), before);
+
+    // A transcript with a dedicated storage ID no longer claims the legacy ledger.
+    let original = fs::read_to_string(&foreign).unwrap();
+    let (header, rest) = original.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    header["workStorageId"] = json!("independent");
+    fs::write(&foreign, format!("{header}\n{rest}")).unwrap();
+    let local = invoke(&w, &["work", "list", "--session", SESSION, "--json"]);
+    code(&local, 0);
+    assert_eq!(json_output(&local)["works"].as_array().unwrap().len(), 1);
+    let other = invoke(
+        &w,
+        &[
+            "work",
+            "list",
+            "--session",
+            foreign.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    code(&other, 0);
+    assert_eq!(json_output(&other)["works"], json!([]));
+}
+
+#[test]
+fn default_work_home_reopens_the_same_workspace_without_a_session_selector() {
+    use kiana_session::workspace_home::{directory, root};
+    let workspace = Workspace::new();
+    let home = directory(&root(&workspace.agent, None), &workspace.cwd).unwrap();
+    code(&invoke(&workspace, &["--app", "work", "--help"]), 0);
+    assert!(!home.exists());
+    let in_home = |prompt| {
+        invoke(
+            &workspace,
+            &[
+                "--offline",
+                "--no-extensions",
+                "--no-mcp",
+                "--trust-project",
+                "--app",
+                "work",
+                "-p",
+                prompt,
+            ],
+        )
+    };
+    code(
+        &in_home("/work create Review parser --accept file:parser.rs exists"),
+        0,
+    );
+    let id = fs::read_to_string(home.join("session-id")).unwrap();
+    let active = in_home("/work focus");
+    code(&active, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&active.stdout).trim(),
+        "Active work: 1"
+    );
+    let devices = in_home("/work timeline");
+    code(&devices, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&devices.stdout).trim(),
+        "PM Home · Disabled"
+    );
+    code(&in_home("/work home"), 0);
+    let unfocused = in_home("/work focus");
+    code(&unfocused, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&unfocused.stdout).trim(),
+        "Active work: (none)"
+    );
+    let reopened = in_home("/work list");
+    code(&reopened, 0);
+    assert!(String::from_utf8_lossy(&reopened.stdout).contains("Review parser"));
+    assert_eq!(fs::read_to_string(home.join("session-id")).unwrap(), id);
+    let listing = invoke(&workspace, &["work", "list", "--json"]);
+    code(&listing, 0);
+    let listing = json_output(&listing);
+    assert_eq!(listing["works"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["works"][0]["objective"], "Review parser");
+    let explicit = invoke(
+        &workspace,
+        &[
+            "--no-extensions",
+            "--no-mcp",
+            "--trust-project",
+            "--app",
+            "work",
+            "--session-id",
+            "d019ec66-ae0a-49d7-aadb-8016de575b28",
+            "-p",
+            "/work list",
+        ],
+    );
+    code(&explicit, 0);
+    assert!(!String::from_utf8_lossy(&explicit.stdout).contains("Review parser"));
+    let same = in_home("/work list");
+    code(&same, 0);
+    assert!(String::from_utf8_lossy(&same.stdout).contains("Review parser"));
 }

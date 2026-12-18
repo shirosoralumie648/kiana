@@ -245,7 +245,7 @@ fn multiply(m: &Matrix, v: Vector) -> Vector {
 /// Oklab 明度 → OKHSL 明度。
 ///
 /// 输入是 Oklab 的 `L`（常规范围 0-1），输出 OKHSL 的 `l`。端点固定为 0→0、1→1，
-/// `0.5` 映射到 `0.42114056260896976`（实测值见 `spec/tui-text.md`）。`NaN` 输入得到 `NaN`。
+/// `0.5` 映射到 `0.42114056260896976`（实测值见 `docs/wiki/reference/spec/tui-text.md`）。`NaN` 输入得到 `NaN`。
 pub fn oklab_to_okhsl_lightness(x: f64) -> f64 {
     let k3x = K3 * x;
     0.5 * (k3x - K1 + ((k3x - K1) * (k3x - K1) + 4.0 * K2 * K3 * x).sqrt())

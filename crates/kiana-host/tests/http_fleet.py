@@ -161,7 +161,12 @@ nodes:
     assert response["code"] == "E_NOT_FOUND", response
     started = client.request("POST", f"{WORKFLOW}/run", 200, {"inputs": {}})["run"]
     run_id = started["run_id"]
-    wait_event(reader, "workflow.node_updated", lambda event: event["run"]["status"] == "awaiting_human")
+    event = wait_event(reader, "workflow.node_updated", lambda event: event["run"]["status"] == "awaiting_human")
+    assert event["run"]["message"] is None and "activity" not in event["run"]
+    assert "Inspect the fixture." not in json.dumps(event)
+    detail = client.request("GET", WORKFLOW, 200)["run"]
+    assert detail["message"] == "Inspect the fixture."
+    assert detail["activity"] == {"total": 0, "workers": []}
     client.request("POST", f"{WORKFLOW}/run", 200, {"action": "pause"})
     edited = client.request("POST", f"{WORKFLOW}/patch_live", 200, {"edits": [
         {"kind": "insert_after", "after": "inspect", "node": {

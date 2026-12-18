@@ -1,7 +1,7 @@
 //! 事务性扩展 API 与 §3.5 逐字错误文案。
 //!
 //! 移植自 `8423-extension-factory-failure.test.ts`（两个用例）与
-//! `spec/ca-extensions.md` §3.5 的错误清单。Rust 定义的扩展走 `kiana-ext-api::ExtensionApi`
+//! `docs/wiki/reference/spec/ca-extensions.md` §3.5 的错误清单。Rust 定义的扩展走 `kiana-ext-api::ExtensionApi`
 //! 的同一套事务实现；JS 定义的扩展经 `js/api.js` 的宿主原语，两边必须给出同一套文案，避免同一错误因扩展语言不同而不同。
 #![cfg(feature = "runtime")]
 // 同 `event_bus_lifecycle.rs`：`Arc<dyn ExtensionApi>` 是冻结签名，不是并发共享。

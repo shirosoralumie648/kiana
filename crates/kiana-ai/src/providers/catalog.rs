@@ -1,25 +1,10 @@
-//! `providers/<id>.models.ts`（40 个分片）+ `providers/data/<id>.json` + `models.generated.ts` 的编译期产物。
+//! 访问编译时随程序打包的模型目录。各渠道的对话、图片和分类查询共享一次解析结果。
 //!
-//! TS 侧每个分片只有 14 行模板：从 `./data/<provider>.json` 摊平出 chat/image/classifier 三张表。
-//! Rust 侧不手写 40 份重复代码，而是由 `build.rs` 读取同一批 JSON，生成
-//! `MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS` 三张 `IndexMap`，键顺序固定为
-//! `spec/ai-core.md` §2.3.1 列出的 40 个 provider 顺序。
+//! 数据来自 `build.rs` 选择的目录。非空的 `KIANA_MODEL_DATA_DIR` 会替代包内的 `data/`，
+//! 校验失败会中断构建。`PROVIDER_ORDER` 决定展示顺序，清单中的键按另一套顺序排列。
+//! `get_builtin_model_data_generated_at` 读取快照生成时间，不能据此判断本机缓存何时刷新。
 //!
-//! ## 数据来源（决策：`ARCHITECTURE.md` §8 第 5、21 条）
-//!
-//! TS 的 `packages/ai/src/providers/data/` 是 git-ignored 的 hydrate 产物
-//! （`npm run hydrate-model-data` = `node scripts/generate-models.ts --strict --data-only`）。
-//! 该目录已于 2026-10-26 生成并 **vendored** 到 `crates/kiana-ai/data/`（40 个 provider JSON +
-//! `.manifest.json`，1.0 MiB，sha256 逐个对过 manifest；见该目录的 `README.md`）。
-//!
-//! `build.rs` 的目录选择顺序：
-//!
-//! 1. `KIANA_MODEL_DATA_DIR`（若设置）——指向另一份同结构目录；
-//! 2. 仓库内 `crates/kiana-ai/data/`（默认路径，普通 `cargo build` 不需要 Node）；
-//! 3. 两者都缺 → `panic!`（等价 TS 的 `check:model-data` 门禁；**不要**生成空表静默通过）。
-//!
-//! `build.rs` 还负责：对每个 JSON 发 `cargo:rerun-if-changed=`、按 `.manifest.json` 校验 sha256、
-//! 校验 `structureHash`，并把 manifest 的 `generatedAt` 解析成 [`get_builtin_model_data_generated_at`] 的值。
+//! 维护步骤见 `docs/wiki/reference/model-catalog-data.md`。
 //!
 //! ## 静态表的形状
 //!
@@ -27,7 +12,7 @@
 //! （`LazyLock`）。`serde_json` 开启 `preserve_order`，JSON 的键序 == `IndexMap` 的键序，
 //! 因此三层键序都稳定：
 //!
-//! - 外层 provider 键序 == `spec/ai-core.md` §2.3.1（`build.rs` 的 `PROVIDER_ORDER`；注意
+//! - 外层 provider 键序 == `docs/wiki/reference/spec/ai-core.md` §2.3.1（`build.rs` 的 `PROVIDER_ORDER`；注意
 //!   `.manifest.json` 的 `files` 是**码元序**，与 §2.3.1 不同）；
 //! - 内层模型键序 == `flatten*Catalog()` 的 `Object.fromEntries` 结果；
 //! - 模型对象内部的键序 == 生成器构造该对象时的字面量顺序（`JSON.stringify` 同序）。
@@ -111,29 +96,33 @@ static CATALOG: LazyLock<GeneratedCatalog> = LazyLock::new(|| {
         .remove("generatedAt")
         .expect("model catalog carries a generation timestamp")
         .as_i64();
-    let providers = object
-        .remove("providers")
-        .and_then(|value| value.as_array().cloned())
-        .expect("model catalog carries the provider order")
+    let Some(Value::Array(providers)) = object.remove("providers") else {
+        panic!("model catalog carries the provider order");
+    };
+    let providers = providers
         .into_iter()
-        .filter_map(|value| value.as_str().map(str::to_owned))
+        .filter_map(|value| match value {
+            Value::String(id) => Some(id),
+            _ => None,
+        })
         .collect();
 
     // 阶段 3：把三张表搬成 `ModelTable`。缺失的表或非对象 provider 值都按构建产物损坏
     // panic；键序原样保留（serde_json 的 preserve_order）。
     let take_table = |object: &mut serde_json::Map<String, Value>, key: &str| -> ModelTable {
-        let table = object
-            .remove(key)
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_else(|| panic!("model catalog is missing the {key} table"));
+        // Move both map levels. Cloning either one copies the entire model
+        // payload, including every capability and price, before the first frame.
+        let Some(Value::Object(table)) = object.remove(key) else {
+            panic!("model catalog is missing the {key} table");
+        };
         table
             .into_iter()
             .map(|(provider, models)| {
                 // 每个 provider 的值必须是「模型 id -> 模型对象」的对象；否则数据形状与
                 // 生成器约定不符，按不变量 panic。
-                let models = models.as_object().cloned().unwrap_or_else(|| {
+                let Value::Object(models) = models else {
                     panic!("model catalog table {key}.{provider} is not an object")
-                });
+                };
                 (provider, models.into_iter().collect())
             })
             .collect()
@@ -175,7 +164,7 @@ pub static MODELS: LazyLock<&'static ModelTable> = LazyLock::new(|| &CATALOG.mod
 /// `IMAGE_MODELS`。
 ///
 /// image 模型表；未知 provider 的查询由 `get_image_models` 返回空 `Vec`，表本身仍包含
-/// 全部 40 个 provider 键（即使某个 provider 没有 image 模型）。
+/// 全部内置渠道的键（即使某个 provider 没有 image 模型）。
 ///
 /// TS: `models.generated.ts#IMAGE_MODELS`
 pub static IMAGE_MODELS: LazyLock<&'static ModelTable> = LazyLock::new(|| &CATALOG.image_models);
@@ -190,7 +179,7 @@ pub static CLASSIFIER_MODELS: LazyLock<&'static ModelTable> =
 
 /// provider id 的顺序（`Object.keys(MODELS)`）。
 ///
-/// 等于 `build.rs` 的 `PROVIDER_ORDER`（`spec/ai-core.md` §2.3.1），不是 manifest 的
+/// 等于 `build.rs` 的 `PROVIDER_ORDER`（`docs/wiki/reference/spec/ai-core.md` §2.3.1），不是 manifest 的
 /// 码元序。返回切片由 `CATALOG` 持有，进程内稳定。
 ///
 /// TS: `providers/all.ts#getBuiltinProviders`
@@ -277,7 +266,7 @@ pub fn get_all_models(provider: &str) -> Vec<&'static Value> {
     all
 }
 
-// 测试锁定三类不变量：provider 顺序与 spec/ai-core.md §2.3.1 完全一致且三张表各有 40 个
+// 测试锁定三类不变量：provider 顺序与 docs/wiki/reference/spec/ai-core.md §2.3.1 完全一致且三张表各有 40 个
 // provider 键；未知 provider 的所有查询返回空；vendored manifest 的 generatedAt 能解析成
 // 预期毫秒值。`known_models_are_present` 额外确认几种模型类型确实来自对应分片。
 #[cfg(test)]

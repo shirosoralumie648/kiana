@@ -1,8 +1,7 @@
-//! core/agent-session.ts（4458 行）：门面、钩子、队列、重试、压缩、bash、模型切换、工具注册表。
+//! 会话入口，协调资源、权限、工作范围、工具调用、压缩和流式响应。
 //!
-//! TS 源：`packages/coding-agent/src/core/agent-session.ts`。实现按 TS 的成员顺序组织：
-//! 解析辅助 → 公开类型 → 私有状态 → 构造与钩子安装 → 事件流 → prompt/队列 → 模型/thinking
-//! → 压缩 → 扩展 → 重试 → bash → 树导航 → 统计/导出。
+//! 每次请求从当前范围重新组装上下文。Home、项目执行者和普通 Agent 共用
+//! 运行时，各自按工具权限和会话归属获取数据。运行顺序见 docs/wiki/04-runtime-flow.md。
 //!
 //! # 并发形态
 //!
@@ -307,47 +306,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// checkpoint 的新 covered 集合 = 旧 covered ∪ 作用域视图里切点之前（不含切点）的条目。
-fn checkpoint_covered_ids(
-    included_entry_ids: &[String],
-    first_kept_entry_id: &str,
-    prior_covered: &[String],
-) -> Vec<String> {
-    let mut covered = prior_covered.to_vec();
-    for entry_id in included_entry_ids {
-        if entry_id == first_kept_entry_id {
-            break;
-        }
-        covered.push(entry_id.clone());
-    }
-    covered.sort();
-    covered.dedup();
-    covered
-}
-
-/// Work-scoped 压缩的扩展事件用快照条目（未持久化；持久化形态是 checkpoint custom entry）。
-fn checkpoint_event_entry(
-    entry_id: &str,
-    compaction: &CompactionResult,
-    from_extension: bool,
-) -> kiana_session_core::session_manager::CompactionEntry {
-    kiana_session_core::session_manager::CompactionEntry {
-        kind: kiana_session_core::session_manager::CompactionType::Marker,
-        id: entry_id.to_string(),
-        parent_id: None,
-        timestamp: kiana_ai::model_catalog::js_date_to_iso_string(now_ms()),
-        summary: compaction.summary.clone(),
-        first_kept_entry_id: compaction.first_kept_entry_id.clone(),
-        tokens_before: compaction.tokens_before as f64,
-        details: compaction.details.clone(),
-        usage: compaction.usage.clone(),
-        from_hook: Some(from_extension),
-        system_message: None,
-        first_kept_entry_index: None,
-        raw_entry: None,
-    }
-}
-
 // ============================================================================
 // Session snapshot（供 ExtensionRunner 的 ReadonlySessionManager）
 // ============================================================================
@@ -398,6 +356,14 @@ struct ConfigSnapshot {
 }
 
 pub(crate) struct Core {
+    provenance_sink: Mutex<Option<tool_policy::ProvenanceSink>>,
+    orchestration: Mutex<
+        Option<(
+            String,
+            tokio::sync::broadcast::Sender<crate::work_engine::OrchestrationEvent>,
+        )>,
+    >,
+
     agent: Agent,
     session_manager: Mutex<SessionManager>,
     /// `newSession({ setup })` 期间的会话管理器覆盖。
@@ -732,10 +698,18 @@ pub(crate) struct Core {
     last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
     /// P3：审批等待者（approvalId → oneshot）；决定持久化后由 `decide_approval` 唤醒。
     approval_waiters: crate::approval_broker::ApprovalWaiters,
+    worker_approval_transport: Mutex<Option<WorkerApprovalTransport>>,
     /// 审批默认 TTL（毫秒；测试可调）。
     approval_ttl_ms: AtomicU64,
     /// 每次 run 起始刷新的 Work 作用域快照（账本 header + 读错误）。
     work_scope: Mutex<WorkScopeSnapshot>,
+    /// Shared across every assistant/tool loop in one PM request.
+    pm_inspection: Mutex<pm_tools::InspectionTurn>,
+    pm_sync: Mutex<pm_sync::SyncProjection>,
+    pm_recall: Mutex<Option<personal_pm::Recall>>,
+    pm_brief: Mutex<Option<personal_pm::Draft>>,
+    /// 本会话已观测到的 `(session_id, WorkId) -> workUid` 缓存，供同步焦点切换写出完整元数据。
+    known_work_uids: Mutex<HashMap<(String, crate::subagent::WorkId), String>>,
     /// 调用方显式允许 Degraded 回退（用户确认后设置）。
     allow_degraded_scope: std::sync::atomic::AtomicBool,
     /// 运行期会话持久化失败（TS 的 `SessionManager.append*` 直接抛出的 fs 异常）。
@@ -767,6 +741,9 @@ use setup::{
 
 mod accessors;
 mod agent_events;
+mod background_events;
+mod checkpoint;
+use checkpoint::{checkpoint_covered_ids, checkpoint_event_entry};
 mod approval;
 mod ask_user;
 pub use approval::AUTO_APPROVE_REASON;
@@ -801,6 +778,7 @@ mod permissions_api;
 mod plan_artifacts;
 mod plan_state;
 mod plan_tools;
+mod pm_tools;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
     stop_reason_label, transcript_for_context,
@@ -815,6 +793,10 @@ pub mod side;
 pub(crate) use request::set_fast_mode_request_option;
 mod run;
 mod session_admin;
+use session_admin::WorkerApprovalTransport;
+mod personal_pm;
+mod pm_sync;
+pub use pm_sync::{DeviceInbox, PmTimeline, PmTimelineEntry, SyncState};
 mod session_controls;
 mod session_init;
 mod session_queue;
@@ -849,13 +831,7 @@ pub struct AgentSession {
     resource_loader_id: usize,
 }
 
-impl AgentSession {
-    /// Override the configured fallback models for subsequent runs in this session.
-    /// An empty list disables fallback. `None` uses the current settings.
-    pub fn set_fallback_models_override(&self, fallback_models_override: Option<Vec<String>>) {
-        *lock(&self.core.fallback_models_override) = fallback_models_override;
-    }
-}
+mod live;
 
 #[cfg(test)]
 mod tests;

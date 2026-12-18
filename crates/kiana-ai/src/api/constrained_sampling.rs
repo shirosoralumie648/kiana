@@ -62,7 +62,7 @@
 //!   `definitions`/`oneOf`/`patternProperties` 等其余 13 个黑名单键的报错文本没有任何
 //!   fixture 或测试断言（布尔根用例走的是 `root schema must have type object`）；
 //!   空参数对象的诊断在 `tests/constrained_sampling.rs`
-//!   中断言，不在 fixture 里。完整逐字文本以 `spec/ai-api-anthropic-openai.md`
+//!   中断言，不在 fixture 里。完整逐字文本以 `docs/wiki/reference/spec/ai-api-anthropic-openai.md`
 //!   §2.7.4/§2.7.10 为准。
 //! - **错误 kind 统一为 [`crate::error::AiErrorKind::Request`]**：这些错误表示「请求参数
 //!   不可用」，不是传输/解析失败；适配器用 `?` 传播，最终变成同步 `Err` 或流里的错误事件。
@@ -77,7 +77,7 @@
 //!   `kiana_json`（`sort_js_keys`、`js_trim`、`js_object::stringify`）；真值由本文件的
 //!   `js_truthy` 复刻（规则与 `kiana_json::js_string::is_truthy` 相同，但没有调用它）。
 //!   不能用 `HashMap`、`str::trim`、`serde_json::to_string` 之类的近似物。
-//! - 逐条协议细节（每条错误消息的触发条件与顺序）见 `spec/ai-api-anthropic-openai.md` §2.7。
+//! - 逐条协议细节（每条错误消息的触发条件与顺序）见 `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.7。
 
 use std::collections::HashSet;
 
@@ -468,7 +468,7 @@ fn make_json_schema_node_strict(
 /// 均为 [`crate::error::AiErrorKind::Request`]，`message` 逐字等于 TS：例如
 /// `root schema must have type object`、`boolean schemas are unsupported`、
 /// `$ref schemas are unsupported`。触发顺序见 `make_json_schema_node_strict` 的文档。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn make_strict_json_schema(
     schema: &Value,
@@ -502,7 +502,7 @@ pub fn make_strict_json_schema(
 /// 只有 strict 分支会失败，转换错误原样向上传播。本函数**不**处理
 /// `strict: "prefer" | "require"` 的回退——那由 [`resolve_json_schema_strict_sampling`]
 /// 决定；走到这里时 `Some(true)` 是调用方明确要求 strict，schema 仍可能不可转换。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn get_json_schema_tool_parameters(
     tool: &Tool,
@@ -597,7 +597,7 @@ pub struct GrammarToolInputJsonBuffer {
 ///
 /// 用途：消息转换时把历史工具调用重新编码成 provider 的 custom tool 结构（见
 /// `api::openai_completions` / `api::openai_responses_shared`）。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn get_grammar_tool_input(
     tool_name: &str,
@@ -647,7 +647,7 @@ fn grammar_tool_input_json_start(
 /// JSON 字符串转义是逐字符映射，没有跨字符上下文；`&str` 的块边界一定落在字符边界上，
 /// 所以逐块转义后拼接与整段一次转义逐字节相同。历史内容从不重新序列化，这就是
 /// 「复杂度只与 delta 线性相关」的原因。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn append_grammar_tool_input_json_delta(
     buffer: &mut GrammarToolInputJsonBuffer,
@@ -683,7 +683,7 @@ pub fn append_grammar_tool_input_json_delta(
 ///
 /// 空 buffer 直接 close 会一次产出完整的 `{"prop":""}`。返回前 `buffer.input` 已更新为最终
 /// 文本，调用方可以直接读取。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn close_grammar_tool_input_json(
     buffer: &mut GrammarToolInputJsonBuffer,
@@ -728,11 +728,11 @@ pub fn close_grammar_tool_input_json(
 /// 4. 该属性的 `type == "string"`。
 ///
 /// 任一条不满足就返回 `AiError`（kind Request），message 见
-/// `spec/ai-api-anthropic-openai.md` §2.7.10；调用方
+/// `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.7.10；调用方
 /// [`resolve_grammar_constrained_sampling`] 会把 message 包进更长的错误文本。
 ///
 /// A null `parameters` value has a separate diagnostic from other non-object values.
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 fn infer_grammar_input_property(tool: &Tool) -> Result<String, crate::error::AiError> {
     let Some(schema) = tool.parameters.as_object() else {
@@ -869,7 +869,7 @@ fn grammar_variants_of(
 ///    `prefer` 回落。
 ///
 /// 同一工具稍后会由 [`get_json_schema_tool_parameters`] 再转换一次（不做缓存）。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn resolve_json_schema_strict_sampling(
     tool: &Tool,
@@ -941,7 +941,7 @@ pub fn resolve_json_schema_strict_sampling(
 ///    `...no supported grammar variant was provided.`；
 /// 5. 推断输入属性，错误被包成
 ///    `Tool "<name>" cannot use grammar constrained sampling: <原因>.`（注意外层追加的句点）。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn resolve_grammar_constrained_sampling(
     tool: &Tool,
@@ -1018,7 +1018,7 @@ pub fn resolve_grammar_constrained_sampling(
 ///
 /// 任一工具解析失败都会立刻返回错误（`?`），不会跳过坏工具：调用点在请求构建阶段，
 /// 错误应在发请求前暴露，而不是等到流式阶段。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn create_grammar_tool_input_properties(
     tools: Option<&[Tool]>,

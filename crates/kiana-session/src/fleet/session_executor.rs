@@ -63,12 +63,8 @@ impl AgentSession {
         let cwd = self.subagent_parent_context().cwd;
         let settings = self.settings_manager();
         let registry = RoleRegistry::for_workspace(&cwd, true).with_session_trust(settings);
-        Fleet::new(
-            registry,
-            cwd,
-            authority,
-            std::rc::Rc::new(SessionFleetExecutor::new(self.clone())),
-        )
+        let executor = std::rc::Rc::new(SessionFleetExecutor::new(self.clone()));
+        Fleet::new(registry, cwd, authority, executor)
     }
 }
 
@@ -146,13 +142,14 @@ impl SessionFleetExecutor {
                 continue;
             }
             let read = read_outcome(&outcome, latest.latest_exec, &context).await;
-            if outcome.terminal.terminal == SubagentTerminal::Completed || cancel.is_cancelled() {
+            let terminal = outcome.terminal;
+            context.note_stop(terminal.stop_reason);
+            if terminal.terminal == SubagentTerminal::Completed || cancel.is_cancelled() {
                 return Ok(read);
             }
-            let error = outcome
-                .terminal
+            let error = terminal
                 .error
-                .unwrap_or_else(|| outcome.terminal.terminal.as_str().into());
+                .unwrap_or_else(|| terminal.terminal.as_str().into());
             let _ = context.report(FleetProgress {
                 read: Some(read),
                 ..Default::default()
@@ -220,6 +217,7 @@ impl SessionFleetExecutor {
             .session
             .resolve_subagent_model(&definition)
             .map_err(executor_error)?;
+        context.note_model(&model);
         let thinking = clamp_thinking_level(&model, requested);
         parent.thinking_level = Some(thinking);
         let options = SubagentRuntimeOptions {

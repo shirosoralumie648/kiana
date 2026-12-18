@@ -58,7 +58,7 @@
 //!   发出的请求不会被取消，只有在块与块之间或请求前后才能观察到 abort。
 //! - `Handle` 在显式关闭或被丢弃时关闭原会话里的句柄；打开请求被取消后迟到的句柄也会被关闭。
 //! - 本模块的 JSON 字段名属于 daemon 协议（`mtimeSec`、`startLine`、`writeChunk` 等），改动会
-//!   破坏与已部署 daemon 的兼容性；帧与操作的完整定义见 `crates/kiana-env/docs/protocol.md`。
+//!   破坏与已部署 daemon 的兼容性；帧与操作的完整定义见 `crates/kiana-env/docs/wiki/reference/control-protocol-v3.md`。
 //! - 冻结的 `FileSystem::cwd()` 返回 `&str`，`set_cwd` 的旧值无法回收（每次泄漏一个小字符串）。
 //! - [`RemoteExecutionEnv`] 与 [`RemoteExecutionEnvOptions`] 在 `kiana_tools::remote` 再导出；修改公开字段或
 //!   方法签名属于公开 API 变化，会影响所有使用 `kiana_tools::remote` 的调用方。

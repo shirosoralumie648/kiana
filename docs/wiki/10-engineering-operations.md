@@ -1,0 +1,223 @@
+# 工程开发与运维
+
+> **页面范围** 本页说明 Kiana 的开发工作流、配置与数据边界、外部接口、测试、构建和发布职责。本文记录仓库当前实现与 CI 自动化，不把规划中的能力作为已交付功能。
+>
+> **维护责任** 平台工程负责人协调本页。配置、会话、遥测和外部接口由下表对应的代码领域负责人维护。变更相关源目录、协议或工作流时，提交该变更的领域负责人应更新事实与命令。
+>
+> **最后核验** 2026-12-14。核验依据包括当前工作树的 Cargo workspace、源码、GitHub Actions、安装脚本、SDK 清单，以及评测与注释审计工具的报告输出路径。命令列出的是仓库自动化或现行入口，本次文档核验没有执行这些命令。
+
+## 职责分区
+
+代码目录是行为的权威来源。Wiki 解释职责和跨目录关系，遇到冲突时以实现、协议 schema 和 CI 定义为准。
+
+| 代码目录 | 维护角色 | 负责内容 |
+| --- | --- | --- |
+| `crates/kiana-coding-agent/` | CLI 与产品入口负责人 | 参数解析、启动与模式分发、命令、安装和更新、会话创建、Agent 对话、Work 工作台及可选兼容桥接 |
+| `crates/kiana-config/`、`crates/kiana-core/src/config.rs` | 配置与模型目录负责人 | 设置 schema、分层与迁移、provider/model 目录、认证配置、项目可信度与配置诊断 |
+| `crates/kiana-session/`、`crates/kiana-session-core/` | 会话与工作流负责人 | `AgentSession`、会话运行时、工具调度接线、子 Agent、Work/PM、工作账本、会话文件、投影、恢复和导出 |
+| `crates/kiana-agent-core/`、`crates/kiana-ai/` | Agent 与模型运行时负责人 | Agent 循环、消息和请求格式、provider 传输、用量、缓存、重试、结构化输出和模型调用策略 |
+| `crates/kiana-tools/`、`crates/kiana-sandbox/`、`crates/kiana-policy/` | 工具安全负责人 | 内置工具、工具授权、执行策略、沙箱、审批和本地/远端执行适配器 |
+| `crates/kiana-memory/` | 持久记忆负责人 | 用户和项目记忆、召回、抽取、脱敏、审计、迁移、审批和跨设备同步协议 |
+| `crates/kiana-telemetry/` | 可观测性负责人 | 遥测契约、指标、trace context、隐私处理、OTLP 导出和关闭行为 |
+| `crates/kiana-server/`、`crates/kiana-protocol/`、`crates/kiana-sdk/` | 协议与集成负责人 | RPC、headless JSONL、daemon/ACP、控制面协议、schema 和 SDK 兼容性 |
+| `crates/kiana-mcp/`、`crates/kiana-lsp/`、`crates/kiana-env/`、`crates/kiana-host/` | 外部集成负责人 | MCP、LSP、远端执行 daemon、本地 HTTP/stdio/ACP 宿主及相关协议 |
+| `crates/kiana-tui/`、`crates/kiana-interactive/`、`third_party/codex/`、`desktop/` | 交互界面与桌面接入负责人 | Kiana TUI 组件、交互循环、终端输入与渲染、固定版本的兼容客户端、VS Code 启动扩展 |
+| `scripts/`、`.github/workflows/`、`sdks/` | 工程效率与发布负责人 | 架构门禁、生成检查、CI、安装、版本同步、发行包和 SDK 发行流程 |
+
+这里的角色是按代码责任划分的维护职责，不代表当前已配置的 GitHub 用户或 CODEOWNERS 名单。实际审查人以 `.github/CODEOWNERS` 和仓库权限配置为准。
+
+## 开发工作流
+
+### 工作区与工具链
+
+根 `Cargo.toml` 定义 edition 2024 的 28 crate workspace，并排除独立 VS Code 扩展目录 `desktop/`。Workspace 声明 `rust-version = "1.97"`。`rust-toolchain.toml` 选择 stable，并要求 `rustfmt`、`clippy` 和 `rust-analyzer`。
+
+在仓库根目录运行以下常用检查。
+
+```bash
+cargo check --locked -p <crate>
+cargo nextest run --locked -p <crate> --profile ci
+cargo test --locked --doc -p <crate>
+cargo fmt --all --check
+cargo clippy --locked --workspace --lib --bins --no-deps -- -D warnings
+```
+
+改动跨 crate 接口、序列化、配置 schema 或共享协议时，应至少执行 workspace 的 all-targets 编译和对应 crate 测试。整工作区测试会创建大量测试可执行文件。运行前检查磁盘空间，避免多个全量 Cargo 构建共用同一 target 目录。需要把构建结果放到单独盘时可设置 `CARGO_TARGET_DIR`，例如 `CARGO_TARGET_DIR=/data/cargo-target`。
+
+### 分别启动 Agent 与 Work
+
+交互式入口由 `--app` 选择。Agent 面向直接与编程 Agent 对话的工作区，Work 打开个人 PM 工作区。VS Code 扩展提供两个独立命令，并分别在集成终端启动 `--app agent` 与 `--app work`。`kiana work` 是查询和审计持久 Work 的 CLI 子命令，不会启动 Work 交互界面。
+
+在仓库根目录运行开发版本。
+
+```bash
+cargo run --locked -p kiana-coding-agent --bin kiana -- --app agent
+cargo run --locked -p kiana-coding-agent --bin kiana -- --app work
+```
+
+构建 `kiana` 后，运行 `kiana --app agent` 进入项目对话，或用 `kiana work` 打开私人管家。两种界面都在本机进程内运行。启动分发见 `crates/kiana-coding-agent/src/app/modes/interactive.rs`，原生界面见 `agent_tui/`、`app/work_tui/` 和 `terminal_ui/`。仅在验证旧客户端兼容性时为标准会话视图设置 `KIANA_TERMINAL_CLIENT=external`。此时依次查找 `KIANA_CODEX_BIN` 指定的文件、同目录 `kiana-codex` 和 PATH 中的 `codex`。团队工作台保持原生。
+
+### 调试与问题定位
+
+1. 确认实际入口、运行模式、当前项目目录和启动参数。CLI 参数与 mode 分发的权威实现位于 `crates/kiana-coding-agent/src/cli/` 和 `crates/kiana-coding-agent/src/app/`。
+2. 配置问题先检查层来源与诊断。使用 `kiana config explain` 查看配置来源，使用 `kiana config validate` 校验文件和 schema。模型问题另核对 `kiana --list-models`、模型配置、认证和 provider 运行时，不要把遥测端点当作模型目录。
+3. RPC/SDK 问题记录协议版本、输入 JSONL、输出 JSONL、stderr 和退出码。协议输出必须使用 `kiana-json` 的 JS 语义序列化路径。
+4. 远端执行问题区分客户端 `kiana-tools` 和 daemon `kiana-env`。确认 daemon 握手报告的协议版本与 features，再查看请求状态、远端路径和进程生命周期。
+5. Work 问题分别记录 Work 状态、Run 状态、审批决定和验收证据。不得将一次工具成功等同于整个 Work 已验收。
+
+## 配置与运行环境
+
+### 配置位置与优先级
+
+默认配置目录为 `~/.kiana/agent`，可由 `KIANA_CODING_AGENT_DIR` 覆盖。主要文件包括 `settings.json`、`models.json`、`auth.json`、`sessions/`、`tools/` 和 `prompts/`。
+
+项目配置默认位于 `<项目>/.kiana/settings.json`，项目本地配置位于 `<项目>/.kiana/settings.local.json`。项目层仅在项目已受信任时参加加载。管理员配置的文件名、分层目录和平台默认路径由 `crates/kiana-config/src/settings/layers.rs`、`crates/kiana-config/src/settings/managed_files.rs` 和 MDM 读取器定义，不应把 Linux 路径套用到其他平台。
+
+配置层从低优先级到高优先级排列如下。
+
+```text
+Builtin < EnvDefault < System < Managed < Enterprise
+        < User < Project < Local < Profile < CliFlag < Session
+```
+
+嵌套对象递归合并。普通数组由高优先级层整体替换，权限规则等特定字段使用自己的合并规则。命令行 flag 只影响本次运行，不写回设置文件。策略来源只允许由相应管理层控制。更新配置层或优先级时，应检查 `settings/layers.rs`、合并逻辑、schema 导出、迁移和 `scripts/check_architecture.py` 的文档门禁。
+
+### 模型、凭据和环境变量
+
+模型渠道和目录由 `crates/kiana-config/src/models/` 管理。具体目录与覆盖来源应查阅模型配置实现和 provider 适配器。凭据由 agent 配置目录下的 `auth.json` 等认证存储负责，不能写入源码、项目 Wiki、日志或验收产物。
+
+自建 Kiana 服务根地址由 `KIANA_API_BASE_URL` 提供。模型目录服务与遥测是两种独立接口。`--offline` 或取值为 `1`、`true`、`yes` 的 `KIANA_OFFLINE` 会关闭启动期网络操作和 OTLP 导出。设为 `0` 时，模型运行时和 OTLP 不会因此禁用网络，安装上报和自更新仍按非空值跳过。恢复在线行为时应移除该变量。详见[遥测与离线](user/telemetry-and-offline.md)。
+
+下表列出影响开发和验收的环境变量。
+
+| 变量 | 作用 | 权威实现 |
+| --- | --- | --- |
+| `KIANA_CODING_AGENT_DIR` | 改变用户数据与配置根目录 | `crates/kiana-core/src/config.rs` |
+| `KIANA_API_BASE_URL` | Kiana 服务根地址，供已实现的远程目录及其他 Kiana 服务功能派生端点 | `crates/kiana-config/`、`crates/kiana-coding-agent/` |
+| `KIANA_OFFLINE`、`--offline` | 跳过已实现的启动期网络操作并关闭 OTLP 导出 | `crates/kiana-coding-agent/src/app/mod.rs`、`crates/kiana-telemetry/src/otel/settings.rs` |
+| `KIANA_TELEMETRY` | 覆盖安装遥测/归因设置，并影响 OTLP 是否允许导出 | `crates/kiana-config/src/defaults.rs`、`crates/kiana-telemetry/src/otel/settings.rs` |
+| `KIANA_ENV_DAEMON` | 指定远端环境 daemon 二进制 | `crates/kiana-coding-agent/src/app/remote_workspace.rs` |
+| `KIANA_TERMINAL_CLIENT` | 标准会话视图默认内置，显式选 `external` 可验证旧客户端 | `crates/kiana-coding-agent/src/terminal_ui/rpc.rs` |
+| `KIANA_CODEX_BIN` | 显式选择外部客户端后指定可执行文件路径 | `crates/kiana-coding-agent/src/codex_ui/mod.rs` |
+
+OTLP traces、metrics、logs 的端点、协议、headers、timeout 和队列由 `crates/kiana-telemetry/src/otel/settings.rs` 与 exporter 解析。信号专用的 `OTEL_EXPORTER_OTLP_<SIGNAL>_*` 环境变量优先于通用 `OTEL_EXPORTER_OTLP_*`，再回落到配置和默认值。隐私相关设置默认不捕获消息正文，也默认不加入主机名。任何开启内容捕获的诊断实验都要限制访问和保留期限。
+
+## 持久化与恢复
+
+### 会话记录
+
+`kiana-session-core` 拥有会话文件格式、JSONL 解析、追加、分支、迁移、恢复和会话发现。默认数据根目录为 `<agentDir>/sessions/`。具体项目的默认会话目录会使用 cwd 编码成 `<agentDir>/sessions/--<cwd>--`。持久化文件为 append-only JSONL 树，条目通过 `id` 和 `parentId` 形成分支。会话 header 保存格式版本。
+
+会话首次落盘发生在对话内容写入后，或建立持久 Work 所有权时。仅创建无 Work 归属的会话或写入模型等 setup 条目不会产生持久文件。格式迁移前会备份原文件，未知条目和未知字段应保留往返能力。改变字段键序、JSON 数字格式、迁移规则、leaf/index 语义或文件路径时，需要版本迁移、兼容测试和备份恢复验证。
+
+不要把运行中的 session、线程级 trace context 或 provider 私有对象直接作为 durable 应用状态。产品 Work、运行和审批账本由 `kiana-session` 与其 work store 管理，与 JSONL 的 Agent 对话记录分开核对。
+
+### 跨会话记忆
+
+`kiana-memory` 按用户或项目 scope 保存索引、主题文件、审计记录、抽取状态和 tombstone。用户记忆默认位于 `~/.kiana/memory`。项目记忆按 repo key 存放在 `<metadata-root>/projects/<repo-key>/memory`。metadata root 依次尝试 `~/.kiana`、平台用户数据目录下的 `kiana` 和仓库上级目录中的 `.kiana`，目标必须位于 Git checkout 外部。具体路径由 `ScopePaths::project_at` 计算。`.kiana/memory` 是显式旧库迁移入口，不是当前默认项目库。写入要经过权限 gate、脱敏、审计和版本校验。记忆可被召回为上下文，召回内容被标记为参考资料，不能成为工具权限来源。
+
+涉及记忆格式的变更需要覆盖老格式读取、导入/导出、索引重建、写冲突、审批 pinning、脱敏、审计和用户明确删除路径。不能依赖从会话 transcript 重新抽取来恢复已被用户删除的记忆。
+
+## 对外接口与集成边界
+
+| 接口 | 模块 | 维护要点 |
+| --- | --- | --- |
+| CLI print / RPC / headless JSONL | `kiana-server`, `kiana-protocol`, `kiana-coding-agent` | JSON、RPC、ACP 等协议模式的 stdout 是机器协议通道，日志和诊断写入 stderr。协议行、事件字段顺序、退出码、取消和 flush 都属于兼容契约 |
+| Rust SDK | `crates/kiana-sdk/` | 通过 Kiana 子进程使用 JSONL，权限回调、错误和关闭语义与 CLI 一致 |
+| Python SDK | `sdks/python/` | Python 3.10+ 标准库客户端。包版本需跟随 Cargo workspace 版本 |
+| TypeScript SDK | `sdks/typescript/` | Node.js 22+，零运行时依赖。源、构建输出和 package lock 需一起维护 |
+| MCP | `crates/kiana-mcp/`, `crates/kiana-extensions/` | 支持的传输和 OAuth 能力由实现决定。新增工具需同时检查权限、环境继承和关闭行为 |
+| LSP | `crates/kiana-lsp/` | JSON-RPC over stdio，处理客户端生命周期、文档、符号和工作区修改 |
+| Remote Environment | `crates/kiana-tools/src/remote/`, `crates/kiana-env/` | 客户端启动/重连与 daemon 文件、shell、PTY、watch 协议必须一起维护。能力 feature 必须协商 |
+| Local Host | `crates/kiana-host/`, `crates/kiana-server/src/daemon/` | 本地 HTTP、stdio、ACP 与控制面接口。安全边界和 token 脱敏以 host/security 实现为准 |
+| VS Code | `desktop/` | 独立于根 Cargo workspace 的启动扩展。入口只负责选择项目并在集成终端启动 Agent 或 Work |
+| 可选 Codex 兼容桥接 | `crates/kiana-coding-agent/src/codex_ui/`, `third_party/codex/` | pinned 上游 revision 与适配构建流程是发行输入。变更桥接时同时检查 token、loopback socket、RPC 方法列表和当前 UI 行为 |
+
+所有持久 JSON、协议 JSON 和交给模型的 JSON 都要遵守 `kiana-json` 的序列化约定。不要直接使用 `serde_json::to_string` 产生兼容性敏感的 wire 字节。`kiana-protocol` schema 和 SDK 生成物出现变化时，应同步 schema、类型定义、构建输出和 SDK 测试。
+
+## 测试与质量门禁
+
+### 由变更范围选择验证
+
+| 变更范围 | 最小验证路径 |
+| --- | --- |
+| 单个 crate 行为 | `cargo check --locked -p <crate>`、`cargo nextest run --locked -p <crate> --profile ci` |
+| doctest/API 文档 | `cargo test --locked --doc -p <crate>`、必要时 `RUSTDOCFLAGS="-D warnings" cargo doc --locked -p <crate> --no-deps` |
+| 配置或模型 schema | `kiana-config` 测试、schema golden、`scripts/check_architecture.py` |
+| wire/protocol/SDK | `kiana-protocol` 和受影响 SDK 测试、真实二进制 E2E、schema 兼容检查 |
+| 外部进程、权限或沙箱 | 相关 crate 测试、`kiana-env` 构建和协议测试。按目标系统运行 live sandbox gate |
+| VS Code 扩展 | `npm --prefix desktop test`、VSIX 打包与检查 |
+| 发布/安装/升级 | 安装器脚本测试、发行物扫描、SBOM/校验和验证、跨平台 CI |
+
+### CI 中的门禁
+
+`.github/workflows/gate-check.yml` 是普通 push 和 pull request 的主要质量门禁。检查范围如下。
+
+- Python 工程脚本、离线评测工具和 gate record 自检。
+- 架构边界、代码规模、JSON 序列化、文档和仓库卫生检查。
+- CPO redline、WASM portability、Desktop 隔离、i18n catalog、Work command map、结构化错误、Work governance matrix 和 shell approval 边界。
+- CI 使用 Rust 1.99.1 做格式检查、workspace clippy、all-targets 编译、rustdoc、doctest。
+- 28 crate 的 library nextest 与 integration nextest，以及产品 mock-provider E2E。
+- Windows 编译和定向安全测试、macOS Seatbelt、安装脚本、VSIX、三种 SDK，以及通过回环服务驱动的真实终端测试。
+
+以下命令对应仓库质量门禁中的常用检查。
+
+```bash
+python3 scripts/check_architecture.py
+python3 scripts/check_cpo_redlines.py --check
+python3 scripts/check_wasm_portability.py --strict-all
+python3 scripts/check_desktop_isolation.py
+python3 scripts/check_i18n_catalog.py
+python3 scripts/check_work_command_map.py
+python3 scripts/check_work_structured_errors.py
+python3 scripts/check_work_entry_matrix.py --plan wp15 --governance
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -m unittest discover -s evals/tools -p 'test_*.py'
+```
+
+三方评测工具生成的汇总 Markdown 默认写入被 Git 忽略的 `target/kiana-eval-reports/`；支持 `--markdown` 的命令可以指定其他路径。运行清单、回执和 JSON 评测数据仍按对应命令的 `--data-root` 或输出参数保存。注释审计生成的 CSV、报告和分组工作单写入 `target/kiana-comment-audit/`。这些都是可重建的本地工作产物，不属于维护型 Wiki。
+
+`gate-check.yml` 写入 CI 运行日志和 gate evidence 到 `artifacts/gates/kiana-v1/evidence/CI/`。G0 认证依赖成功的受控 CI 结果，发布工作流需要找到与候选 commit 对应的成功 gate run。手工本机通过不能替代该认证。
+
+## 构建、发行和发布
+
+### 本机构建
+
+```bash
+cargo build --locked -p kiana-coding-agent
+cargo build --locked -p kiana-env
+npm --prefix desktop test
+npm --prefix sdks/typescript ci
+npm --prefix sdks/typescript run build
+python3 -m unittest discover -s sdks/python/tests -v
+```
+
+VS Code 扩展没有独立构建脚本。打包 VSIX 时，CI 使用 `@vscode/vsce@4.1.1` 执行 `vsce package --no-dependencies`，随后由 `scripts/check_release_artifacts.py` 检查发行物。
+
+原生交互终端只需 Kiana CLI。现有发布流程还附带 `kiana-codex` 兼容客户端，构建入口是 `scripts/build_codex_ui.py`。必须提供与 `third_party/codex/REVISION` 匹配的干净上游 checkout。脚本核对 TUI crate 文件和许可证，并只在临时 staged copy 中处理构建输入。不能直接编辑 reference checkout 来绕过 pin 验证。
+
+### 发行流程
+
+推送 `release/v*` 分支会构建候选包，推送同一提交的版本标签才会尝试发布。标签任务需要同一 SHA 的完整 CI 验证记录，逐项校验文件，生成 GitHub 构建证明并核对草稿的远端摘要。操作命令、签名选项、兼容性和回退步骤见[发布手册](13-release-and-compatibility.md)。更新版本时一并维护根 `CHANGELOG.md`、包元数据及锁文件。
+
+## 当前限制与文档维护
+
+- Wiki 描述的是仓库代码。服务端能力、生产环境、跨平台 UX 和第三方 provider 行为不能仅凭本地编译或 mock 服务验收推断。
+- Work 的 PM、审批、Run 和验收状态由 session/work 子系统维护。验收时要分别核对 Work 展示层和账本投影。CLI 查询能力只能证明数据可查询，不能证明 UI 已完整呈现。
+- 遥测契约、内存 recorder 和 OTLP exporter 不是同一种存储。遥测 context/span 不作为持久业务状态。安装遥测、归因、匿名 analytics 和 OTLP 导出有不同开关及行为。
+- Windows、macOS、Linux 的沙箱与进程语义不同。某平台的编译成功不等同于该平台的 live sandbox、PTY、输入法或桌面验证通过。
+- CI 当前仍引用规划和 evidence 目录。整理 Markdown 时要检查 `scripts/check_architecture.py`、`scripts/check_work_command_map.py`、`scripts/check_work_entry_matrix.py`、`scripts/comment_audit.py`、workflows、issue templates 和安装脚本。只删除旧文档而不更新这些消费方会破坏质量门禁或发布流程。
+- [架构参考](reference/ARCHITECTURE.md)仍被 manifest 和 Rust 源码注释按章节引用。修改章节或锚点时，先检查这些引用和 `Cargo.toml` 的说明，并同步 `scripts/check_architecture.py` 的文档检查规则。
+- `reference_project/`、`third_party/`、`schemas/`、SDK 生成输出、许可证、发行说明和测试 fixture 中的 Markdown 不自动属于 Kiana 开发 Wiki。清理文档时按构建依赖、法律义务、对外契约和测试语料分别核实。
+
+## 变更检查清单
+
+- [ ] 定位权威实现、所有调用方和当前协议/配置消费者。
+- [ ] 明确变更属于哪个责任目录，并由相应领域负责人审查。
+- [ ] 对文件格式、JSON 键序、schema、协议和 SDK 行为补充兼容性说明与版本策略。
+- [ ] 覆盖错误、取消、超时、重启恢复、权限拒绝和离线情况中受影响的分支。
+- [ ] 运行影响范围内的 cargo、nextest、doctest、脚本、SDK、扩展和平台门禁，并记录准确命令与结果。
+- [ ] 若变更用户可见行为，更新 `CHANGELOG.md`。若变更接口或配置，更新 schema 与对应 Wiki 页面。
+- [ ] 更新受影响的 Rustdoc、代码注释、CLI help、SDK 使用说明和 schema 描述，清除过期路径、配置项与接口行为。
+- [ ] 检查生成物、锁文件、发行物清单、许可证、CODEOWNERS、CI 和 release workflow。
+- [ ] 报告未验证的平台、真实模型服务、生产端点或桌面路径，不把 mock 结果写成生产验收。

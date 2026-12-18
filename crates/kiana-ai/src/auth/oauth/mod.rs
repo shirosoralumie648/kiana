@@ -16,7 +16,7 @@
 //! 中各复制一份，表单编码、`trim`、URL 解析直接调用 JS 运行时，`fetch` 由测试用
 //! `vi.stubGlobal` 全局替换。Rust 侧集中到本文件，原因有二：
 //!
-//! 1. 这些 JS 语义必须逐字节兼容（spec/ai-auth.md §6.2、§8.4），集中实现才能只维护一份
+//! 1. 这些 JS 语义必须逐字节兼容（docs/wiki/reference/spec/ai-auth.md §6.2、§8.4），集中实现才能只维护一份
 //!    差分用例，避免九个流程各自漂移；
 //! 2. Rust 没有全局可替换的 `fetch`，改用 `Arc<dyn OAuthFetch>` 注入 +
 //!    进程级测试替身（`set_default_oauth_fetch_for_tests`）。
@@ -276,7 +276,7 @@ pub type OAuthFetchFuture = Pin<
     Box<dyn std::future::Future<Output = Result<OAuthFetchResponse, AuthError>> + Send + 'static>,
 >;
 
-/// `fetch` 的 Rust 等价物（`ARCHITECTURE.md` §4.2：取消用 [`AbortScope`]）。
+/// `fetch` 的 Rust 等价物（`docs/wiki/reference/ARCHITECTURE.md` §4.2：取消用 [`AbortScope`]）。
 ///
 /// 默认实现见 [`default_oauth_fetch`]（基于 `http::HttpClient`）；测试注入脚本化实现，
 /// 对应 TS 测试里的 `vi.stubGlobal("fetch", ...)`。
@@ -546,7 +546,7 @@ pub fn split_js_whitespace(text: &str) -> Vec<&str> {
 /// `new URLSearchParams(fields).toString()`（`application/x-www-form-urlencoded` 序列化）。
 ///
 /// 与 `url::form_urlencoded` 的实现一致：`A-Za-z0-9*-._` 不编码、空格 → `+`、其余（含 `~`）
-/// 按 UTF-8 字节 `%XX` 大写十六进制。手写以固定语义（spec/ai-auth.md §6.2 #4）。
+/// 按 UTF-8 字节 `%XX` 大写十六进制。手写以固定语义（docs/wiki/reference/spec/ai-auth.md §6.2 #4）。
 ///
 /// 字段按传入顺序拼接、重复键保留；空切片返回空串（测试
 /// `form_urlencode_matches_url_search_params`）。这是**请求体**编码；`url_with_search`
@@ -634,7 +634,7 @@ pub(crate) fn invalid_url_error(_error: url::ParseError) -> AuthError {
     AuthError::with_name("TypeError", "Invalid URL")
 }
 
-/// `atob(data)`（Node 26 / simdutf 后端的严格标准 base64 规则，spec/ai-auth.md §8.4 #1）。
+/// `atob(data)`（Node 26 / simdutf 后端的严格标准 base64 规则，docs/wiki/reference/spec/ai-auth.md §8.4 #1）。
 ///
 /// 1. 去掉 ASCII 空白（`\t \n \f \r` 与空格；**不含** `\v`）；
 /// 2. 只接受 `A-Za-z0-9+/=`；填充只允许在末尾且补齐到 4 的倍数；
@@ -1122,7 +1122,7 @@ mod tests {
 
     #[test]
     fn atob_matches_node_samples() {
-        // spec/ai-auth.md §8.4 #1 的实测样本。
+        // docs/wiki/reference/spec/ai-auth.md §8.4 #1 的实测样本。
         assert_eq!(atob_standard("YQ").as_deref(), Some(&b"a"[..]));
         assert_eq!(atob_standard("YWI").as_deref(), Some(&b"ab"[..]));
         assert_eq!(atob_standard("YQ==").as_deref(), Some(&b"a"[..]));

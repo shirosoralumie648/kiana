@@ -2,7 +2,7 @@
 //!
 //! 这个文件只做组装：xAI 的 chat 走 `openai-responses` 协议，鉴权同时声明 API key 与
 //! 订阅制 OAuth。工厂由 [`crate::providers::all::builtin_providers`] 按
-//! `spec/ai-core.md` §2.3.1 的固定顺序调用。
+//! `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定顺序调用。
 //!
 //! # 两种鉴权
 //!

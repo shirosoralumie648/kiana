@@ -171,7 +171,7 @@ impl NativeClipboard for Win32Clipboard {
 
 /// `open_clipboard(owner)`：最多重试 10 次，每次间隔 5 ms。
 ///
-/// C 版对 `OpenClipboard` 失败做 10×5 ms 的重试（见 `spec/tui-core.md` §2.16.5），这里保持
+/// C 版对 `OpenClipboard` 失败做 10×5 ms 的重试（见 `docs/wiki/reference/spec/tui-core.md` §2.16.5），这里保持
 /// 一致。`Sleep` 是阻塞的，因此**必须在工作线程上调用**，不能放到 TUI 事件循环线程。
 ///
 /// # Safety

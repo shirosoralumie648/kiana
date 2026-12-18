@@ -193,7 +193,7 @@ fn read_bytes_at(
 ///
 /// quickjs-wasi 的 `decodeWtf8` 把孤立代理项（`0xED 0xA0..0xBF 0x80..0xBF`）解回 JS 字符串
 /// 里的**单个**代理项码元；Rust 的 `String` 不是 WTF-8，装不下代理项，所以按
-/// `kiana_json::js_parse` 同一条既定策略（ARCHITECTURE.md §8 第 31 条：孤立代理项 → U+FFFD）
+/// `kiana_json::js_parse` 同一条既定策略（docs/wiki/reference/ARCHITECTURE.md §8 第 31 条：孤立代理项 → U+FFFD）
 /// 把每个代理项换成**一个** U+FFFD。
 ///
 /// 不能直接用 `String::from_utf8_lossy`：它按非法**字节**替换，一个 3 字节的代理项会变成

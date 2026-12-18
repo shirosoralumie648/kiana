@@ -1,0 +1,534 @@
+//! The terminal is a local client of the same Work office as the browser.
+//! Keep navigation, drafts and selection local. The office owns every change.
+mod browser;
+mod composer;
+mod reply;
+use crate::terminal_ui::composer::{Action as ComposeAction, Queue};
+mod forms;
+mod keys;
+mod pages;
+mod palette;
+mod pointer;
+use crate::terminal_ui::mouse::{self, Hits, Input};
+use pointer::Target;
+mod projects;
+mod render;
+use crate::terminal_ui::{Editor, Screen, style::Theme};
+use crate::terminal_ui::{matches_key, model_catalog};
+use forms::Form;
+use kiana_session::{agent_session::AgentSession, personal_home::team::*, readonly_commands};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, String>;
+fn uid(prefix: &str) -> String {
+    format!("{prefix}-{}", Uuid::new_v4().simple())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Page {
+    Home,
+    Tasks,
+    Files,
+    Flows,
+    People,
+    Projects,
+    Teams,
+    Run(String),
+    Flow(String),
+    Thread(String),
+    Design(bool),
+    Staff(PlanningScope),
+    Owners(String),
+    Teach(String),
+    Document(String, String),
+    Site(Box<projects::Preview>),
+    Models,
+    Effort,
+    Help,
+    Browser,
+}
+
+const ROOTS: [Page; 7] = [
+    Page::Home,
+    Page::Tasks,
+    Page::Files,
+    Page::Flows,
+    Page::People,
+    Page::Projects,
+    Page::Teams,
+];
+const TITLES: [&str; 7] = [
+    "私人管家",
+    "任务总览",
+    "产物空间",
+    "工作流程",
+    "团队成员",
+    "项目进展",
+    "我的团队",
+];
+
+impl Page {
+    fn group(&self) -> usize {
+        match self {
+            Self::Run(_) | Self::Owners(_) | Self::Staff(PlanningScope::Checkpoint { .. }) => 1,
+            Self::Site(_) => 5,
+            Self::Flow(_) => 3,
+            Self::Thread(_) | Self::Teach(_) => 4,
+            Self::Design(_) | Self::Staff(PlanningScope::Create) => 6,
+            Self::Staff(_) => 3,
+            p => ROOTS.iter().position(|v| v == p).unwrap_or(0),
+        }
+    }
+    fn planning(&self) -> Option<&PlanningScope> {
+        if let Self::Staff(scope) = self {
+            Some(scope)
+        } else {
+            None
+        }
+    }
+    fn chat(&self) -> bool {
+        matches!(
+            self,
+            Self::Home | Self::Thread(_) | Self::Design(_) | Self::Teach(_) | Self::Staff(_)
+        )
+    }
+}
+
+#[derive(Default)]
+struct Item {
+    key: String,
+    title: String,
+    detail: String,
+    tag: String,
+}
+impl Item {
+    fn new(
+        key: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        tag: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            detail: detail.into(),
+            tag: tag.into(),
+        }
+    }
+}
+
+struct Ui {
+    hits: Hits<Target>,
+    session: AgentSession,
+    catalog: model_catalog::Refresh,
+    office: Office,
+    client: kiana_server::daemon::DeskClient,
+    chat_revision: u64,
+    browser: Option<browser::Browser>,
+    local: projects::Local,
+    board: Rc<Board>,
+    portfolio: Value,
+    team: String,
+    page: Page,
+    selected: String,
+    back: Vec<(Page, String)>,
+    offset: usize,
+    max_offset: usize,
+    chat_size: Option<(usize, usize, usize)>,
+    filter: usize,
+    form: Option<Form>,
+    cmd: Option<Editor>,
+    drafts: BTreeMap<String, Editor>,
+    message: String,
+    history: Vec<(String, String)>,
+    waiting: String,
+    pending: Option<reply::Reply>,
+    search: Option<composer::History>,
+    stashes: BTreeMap<String, Editor>,
+    wrap: Option<usize>,
+    queue: Queue,
+    retry: Option<String>,
+    theme: Theme,
+    pick: usize,
+    shortcut: Option<&'static str>,
+    find: Option<(Editor, String)>,
+    quit: bool,
+}
+
+impl Ui {
+    fn new(session: AgentSession, local: projects::Local) -> Result<Self> {
+        let client = kiana_server::daemon::DeskClient::new(session.clone())?;
+        let office = client.office();
+        let board = office.initial_board();
+        let team = board
+            .teams
+            .first()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let portfolio = session.desk_overview()?;
+        let (history, _) = client.snapshot();
+        Ok(Self {
+            session,
+            catalog: Default::default(),
+            office,
+            board,
+            team,
+            portfolio,
+            history,
+            chat_revision: client.revision(),
+            client,
+            browser: None,
+            local,
+            page: Page::Home,
+            selected: String::new(),
+            back: vec![],
+            offset: 0,
+            max_offset: usize::MAX,
+            chat_size: None,
+            filter: 0,
+            form: None,
+            cmd: None,
+            drafts: BTreeMap::new(),
+            message: String::new(),
+            waiting: String::new(),
+            pending: None,
+            search: None,
+            stashes: BTreeMap::new(),
+            wrap: None,
+            queue: Queue::default(),
+            retry: None,
+            theme: Theme::detect(),
+            hits: Hits::new(0, 0),
+            pick: 0,
+            shortcut: None,
+            find: None,
+            quit: false,
+        })
+    }
+
+    fn team(&self) -> Result<&Team> {
+        self.board.team(&self.team)
+    }
+    fn model(&self) -> Option<String> {
+        readonly_commands::selected_model_id(&self.session)
+    }
+    fn thread(&self) -> (String, String, bool) {
+        self.thread_for(&self.page)
+    }
+    fn thread_for(&self, page: &Page) -> (String, String, bool) {
+        match page {
+            Page::Teach(id) => (self.team.clone(), id.to_owned(), true),
+            Page::Thread(id) => (self.team.clone(), id.to_owned(), false),
+            Page::Staff(scope) => (
+                if *scope == PlanningScope::Create {
+                    String::new()
+                } else {
+                    self.team.clone()
+                },
+                "pm".into(),
+                true,
+            ),
+            Page::Design(new) => (
+                if *new {
+                    String::new()
+                } else {
+                    self.team.clone()
+                },
+                "pm".into(),
+                true,
+            ),
+            _ => Default::default(),
+        }
+    }
+
+    fn draft_for(&self, page: &Page) -> String {
+        let (team, role, design) = self.thread_for(page);
+        format!("{team}/{role}/{design}/{:?}", page.planning())
+    }
+    fn draft_key(&self) -> String {
+        self.draft_for(&self.page)
+    }
+    fn rejected_input(&self) -> bool {
+        if let Some((search, _)) = &self.find {
+            return search.rejected;
+        }
+        if let Some(cmd) = &self.cmd {
+            return cmd.rejected;
+        }
+        if let Some(form) = &self.form {
+            return form.fields.iter().any(|f| f.input.rejected);
+        }
+        self.page.chat()
+            && self
+                .drafts
+                .get(&self.draft_key())
+                .is_some_and(|e| e.rejected)
+    }
+
+    fn draft(&mut self) -> &mut Editor {
+        let key = self.draft_key();
+        self.drafts.entry(key).or_default()
+    }
+    fn active_turns(&self) -> Vec<&Turn> {
+        let (team, role, design) = self.thread();
+        self.board
+            .turns
+            .iter()
+            .filter(|t| {
+                t.team == team
+                    && t.role == role
+                    && t.configure == design
+                    && t.planning.as_ref() == self.page.planning()
+            })
+            .collect()
+    }
+    fn artifacts(&self) -> Vec<(&Run, usize, &Delivery)> {
+        let mut list = vec![];
+        for r in self
+            .board
+            .runs
+            .iter()
+            .rev()
+            .filter(|r| self.team.is_empty() || r.team == self.team)
+        {
+            for (i, s) in r.stages.iter().enumerate() {
+                for d in s.deliveries.iter().rev() {
+                    list.push((r, i, d));
+                }
+            }
+        }
+        list.sort_by_key(|(_, _, d)| std::cmp::Reverse(d.at));
+        list
+    }
+    fn choose_team(&mut self, id: String) {
+        self.team = id;
+        self.back.clear();
+        self.root(Page::Flows);
+    }
+    fn root(&mut self, p: Page) {
+        self.back.clear();
+        self.set(p, String::new());
+    }
+    fn go(&mut self, p: Page) {
+        if self.back.len() >= 12 {
+            self.back.remove(0);
+        }
+        self.back.push((self.page.clone(), self.selected.clone()));
+        self.set(p, String::new());
+    }
+    fn set(&mut self, page: Page, key: String) {
+        self.search = None;
+        if self.page == Page::Home && page != Page::Home {
+            self.queue.pause();
+        }
+        self.page = page;
+        self.chat_size = None;
+        self.selected = key;
+        self.offset = 0;
+        self.max_offset = usize::MAX;
+        self.form = None;
+        self.cmd = None;
+        self.pick = 0;
+        self.shortcut = None;
+        self.find = None;
+        self.sync_selection();
+    }
+    // Several keys can arrive between frames. Clamp each step to the
+    // last measured viewport so a key past the end never swallows the
+    // next key in the opposite direction.
+    fn measure_scroll(&mut self, total: usize, height: usize) {
+        self.max_offset = total.saturating_sub(height);
+        self.offset = self.offset.min(self.max_offset);
+    }
+    fn previous(&mut self) {
+        if let Some((p, key)) = self.back.pop() {
+            self.set(p, key);
+        } else {
+            self.root(Page::Home);
+        }
+    }
+    fn sync_selection(&mut self) {
+        let list = self.visible_items();
+        if !list.iter().any(|item| item.key == self.selected) {
+            self.selected = list.first().map(|i| i.key.clone()).unwrap_or_default();
+        }
+    }
+    fn sync_chat(&mut self) {
+        if self.chat_revision != self.client.revision() {
+            self.chat_revision = self.client.revision();
+            (self.history, self.waiting) = self.client.snapshot();
+            self.shortcut = None;
+        }
+    }
+    fn refresh(&mut self) -> Result<bool> {
+        self.sync_chat();
+        let board = self.office.board()?;
+        let portfolio = self.session.desk_overview()?;
+        if board.revision == self.board.revision && portfolio == self.portfolio {
+            return Ok(false);
+        }
+        self.board = board;
+        self.portfolio = portfolio;
+        if self.team().is_err() {
+            let old = std::mem::take(&mut self.team);
+            self.team = self
+                .board
+                .teams
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+            if !old.is_empty() {
+                self.root(Page::Teams);
+            }
+        }
+        self.sync_selection();
+        Ok(true)
+    }
+
+    async fn poll_updates(&mut self) -> bool {
+        let mut draw = false;
+        if self.pending.as_mut().is_some_and(reply::Reply::changed) && self.page == Page::Home {
+            draw = true;
+        }
+        if self.pending.as_ref().is_some_and(|j| j.job.is_finished()) {
+            self.completed().await;
+            draw = true;
+        }
+        draw |= self.dispatch();
+        if let Some(status) = self.catalog.poll().await
+            && self.page == Page::Models
+        {
+            self.sync_selection();
+            self.message = status;
+            draw = true;
+        }
+        match self.poll_project().await {
+            Ok(changed) => draw |= changed,
+            Err(e) => {
+                self.message = e;
+                draw = true;
+            }
+        }
+        draw
+    }
+
+    fn apply(&mut self, action: Action) -> Result<String> {
+        let id = self.office.apply(Change {
+            revision: self.board.revision,
+            command: action,
+        })?;
+        self.refresh()?;
+        Ok(id)
+    }
+}
+
+pub(super) async fn open(
+    session: AgentSession,
+    executor: Option<Rc<dyn kiana_server::daemon::DeskExecutor>>,
+    inline: bool,
+) -> Result<()> {
+    let mut ui = Ui::new(session.clone(), projects::Local::new(executor))?;
+    let office = ui.office.clone();
+    let stop = CancellationToken::new();
+    let _guard = stop.clone().drop_guard();
+    let engine = tokio::task::spawn_local(async move {
+        office.serve(stop).await;
+    });
+    let mut screen = Screen::open(inline);
+    let mut next = Instant::now();
+    let mut draw = true;
+    while !ui.quit {
+        let (resized, batch) = screen.poll();
+        draw |= resized;
+        let mut stale = draw;
+        for input in batch {
+            let result = match input {
+                Input::Pointer(p) => {
+                    if stale || draw && p.gesture == mouse::Gesture::Click {
+                        continue;
+                    }
+                    let Some((target, x)) = ui.hits.target(p) else {
+                        continue;
+                    };
+                    let target = target.clone();
+                    stale = p.gesture == mouse::Gesture::Click;
+                    ui.message.clear();
+                    if let Target::Key("\x1c") = target {
+                        ui.message = screen.select_text();
+                        Ok(())
+                    } else {
+                        Box::pin(ui.pointer(target, x, p.gesture)).await
+                    }
+                }
+                Input::Key(key) => {
+                    stale = true;
+                    ui.message.clear();
+                    Box::pin(ui.key(&key)).await
+                }
+                Input::Capture(on) => {
+                    stale = true;
+                    ui.message = mouse::notice(on).into();
+                    Ok(())
+                }
+            };
+            draw = true;
+            if let Err(e) = result {
+                ui.message = e;
+            }
+            if ui.quit {
+                break;
+            }
+        }
+        if screen.eof() {
+            break;
+        }
+        draw |= ui.poll_updates().await;
+        if Instant::now() >= next {
+            next = Instant::now() + Duration::from_millis(850);
+            if let Err(e) = ui.refresh() {
+                ui.message = e;
+            }
+            draw = true;
+        }
+        if draw && !ui.quit {
+            let (cols, rows) = screen.size();
+            let old = std::mem::replace(&mut ui.hits, Hits::new(0, 0));
+            if screen.show(ui.render(cols, rows, screen.mouse_enabled()))
+                && (old != ui.hits
+                    || ui.pending.is_none()
+                    || ui.page != Page::Home
+                    || ui.form.is_some()
+                    || ui.cmd.is_some()
+                    || ui.search.is_some())
+            {
+                screen.cancel_press();
+            }
+            draw = false;
+        }
+        tokio::time::sleep(Duration::from_millis(17)).await;
+    }
+    _guard.disarm().cancel();
+    ui.local.stop().await;
+    ui.close_web().await;
+    if let Some(reply) = ui.pending.take() {
+        let mut job = reply.job;
+        session.request_abort();
+        if tokio::time::timeout(Duration::from_secs(3), &mut job)
+            .await
+            .is_err()
+        {
+            job.abort();
+        }
+    }
+    let _ = engine.await;
+    screen.drain().await;
+    drop(screen);
+    Ok(())
+}

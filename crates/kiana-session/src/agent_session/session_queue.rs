@@ -201,6 +201,13 @@ impl AgentSession {
         text: String,
         options: PromptOptions,
     ) -> Result<(), AgentSessionError> {
+        // RPC scopes have already been bound to a specific lease. Extension
+        // text and queued messages must never change that binding.
+        if options.streaming_behavior.is_none()
+            && matches!(options.source, None | Some(InputSource::Interactive))
+        {
+            self.route_pm_navigation(&text).await?;
+        }
         self.core.prompt(text, options).await
     }
 

@@ -34,6 +34,10 @@ pub(super) struct Artifact {
     pub(super) previous: Option<String>,
     pub(super) inputs: Value,
     pub(super) output: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) reviews: Vec<super::FleetReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) checks: Vec<super::CommandProof>,
     pub(super) choice: Choice,
 }
 

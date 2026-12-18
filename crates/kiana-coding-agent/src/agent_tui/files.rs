@@ -1,0 +1,112 @@
+//! Pick a local project path. Directory navigation only lists names. The
+//! resulting reference is editable text, never an implicit file read.
+use super::*;
+use kiana_tui::autocomplete::CombinedAutocompleteProvider;
+use std::path::{Component, Path};
+
+#[derive(Default)]
+pub(super) struct FileMenu {
+    pub(super) dir: String,
+    pub(super) choices: Vec<Choice>,
+}
+
+fn list(cwd: &str, dir: &str) -> Result<Vec<Choice>, String> {
+    let root = Path::new(cwd);
+    if dir.starts_with(['~', '\\', '"'])
+        || Path::new(dir).components().any(|part| match part {
+            Component::Normal(piece) => piece == ".git",
+            Component::CurDir => false,
+            _ => true,
+        })
+    {
+        return Err("请选择当前项目内的目录。".into());
+    }
+    let base = root.canonicalize().map_err(|e| e.to_string())?;
+    let folder = root.join(dir).canonicalize().map_err(|e| e.to_string())?;
+    if !folder.starts_with(&base) {
+        return Err("此目录位于项目之外。".into());
+    }
+    let provider = CombinedAutocompleteProvider::new(vec![], cwd, None);
+    let entries = provider.get_file_suggestions(&format!("@{dir}"));
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            if crate::terminal_ui::clean(&entry.label) != entry.label
+                || entry.label.chars().any(char::is_control)
+                || entry.label.contains('"')
+                || entry.label == ".git/"
+            {
+                return None;
+            }
+            let is_dir = entry.label.ends_with('/');
+            let hint = if is_dir {
+                "进入目录"
+            } else {
+                "插入路径"
+            };
+            Some(Choice::new(entry.value, &entry.label, hint))
+        })
+        .collect())
+}
+
+impl Ui {
+    pub(super) async fn files(&mut self, dir: String, query: String) -> Result<(), String> {
+        let cwd = self.cwd.clone();
+        let next = dir.clone();
+        let choices = tokio::task::spawn_blocking(move || list(&cwd, &next))
+            .await
+            .map_err(|e| e.to_string())??;
+        self.files = FileMenu { dir, choices };
+        self.pick(Picker::Files);
+        self.query = Editor::new(query);
+        self.selected = 0;
+        Ok(())
+    }
+    pub(super) async fn start_files(&mut self) -> Result<(), String> {
+        let token = self.draft.reference().unwrap_or_default();
+        let (dir, query) = token
+            .rfind('/')
+            .map(|i| token.split_at(i + 1))
+            .unwrap_or(("", token));
+        self.files(dir.into(), query.into()).await
+    }
+    pub(super) async fn choose_path(&mut self, entry: &Choice) -> Result<(), String> {
+        if entry.label.ends_with('/') {
+            self.files(format!("{}{}", self.files.dir, entry.label), String::new())
+                .await?;
+        } else {
+            self.draft.insert_reference(&entry.id);
+            self.close_picker();
+            self.files = FileMenu::default();
+        }
+        Ok(())
+    }
+    pub(super) async fn file_parent(&mut self) -> Result<(), String> {
+        let here = self.files.dir.trim_end_matches('/');
+        let parent = here.rfind('/').map(|i| &here[..=i]).unwrap_or_default();
+        self.files(parent.into(), String::new()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn insert_at_cursor_keeps_surrounding_draft_and_handles_spaces() {
+        let mut editor = Editor::new("看看 @REA 吧");
+        editor.key("\x1b[D");
+        editor.key("\x1b[D");
+        assert_eq!(editor.reference(), Some("REA"));
+        editor.insert_reference("@\"READ ME\"");
+        assert_eq!(editor.text, "看看 @\"READ ME\" 吧");
+        let mut editor = Editor::new("dev@me");
+        assert_eq!(editor.reference(), None);
+        editor.insert_reference("@src/lib.rs");
+        assert_eq!(editor.text, "dev@me @src/lib.rs ");
+    }
+
+    #[test]
+    fn picker_rejects_parent_traversal() {
+        assert!(list(".", "../").is_err());
+    }
+}

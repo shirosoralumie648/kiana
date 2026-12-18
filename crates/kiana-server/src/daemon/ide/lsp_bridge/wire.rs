@@ -269,6 +269,15 @@ pub(super) fn wire_result(method: &str, mut result: Value) -> Result<Value, Brid
                     .collect::<Result<_, _>>()?,
             );
         }
+        "textDocument/prepareCallHierarchy"
+        | "callHierarchy/incomingCalls"
+        | "callHierarchy/outgoingCalls" => {
+            if result.is_null() {
+                result = Value::Array(Vec::new());
+            } else if !result.is_array() {
+                return Err(BridgeError::UNAVAILABLE);
+            }
+        }
         _ => {}
     }
     Ok(result)
@@ -366,6 +375,20 @@ mod tests {
             let error = validate_result(root, method, &edit).unwrap_err();
             assert_eq!(error.status, StatusCode::FORBIDDEN);
             assert_eq!(error.code, "E_PATH_OUTSIDE_WORKSPACE");
+        }
+    }
+
+    #[test]
+    fn call_hierarchy_wire_results_normalize_null_and_preserve_arrays() {
+        for method in [
+            "textDocument/prepareCallHierarchy",
+            "callHierarchy/incomingCalls",
+            "callHierarchy/outgoingCalls",
+        ] {
+            assert_eq!(wire_result(method, Value::Null).unwrap(), json!([]));
+            let payload = json!([{"name": "entry", "data": {"opaque": 7}}]);
+            assert_eq!(wire_result(method, payload.clone()).unwrap(), payload);
+            assert!(wire_result(method, json!({"not": "an array"})).is_err());
         }
     }
 }

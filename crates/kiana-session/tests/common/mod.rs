@@ -1189,8 +1189,8 @@ impl ExtensionUiContext for ScriptedUi {
         None
     }
 
-    fn theme(&self) -> &Theme {
-        self.theme.as_ref()
+    fn theme(&self) -> Arc<Theme> {
+        Arc::clone(&self.theme)
     }
 
     fn get_all_themes(&self) -> Vec<ThemeInfo> {

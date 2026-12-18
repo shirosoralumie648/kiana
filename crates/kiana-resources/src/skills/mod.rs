@@ -2,7 +2,7 @@
 //!
 //! 逐字移植 `packages/coding-agent/src/core/skills.ts`（514 行）。
 //!
-//! `Skill` 定义在 [`kiana_ext_api::system_prompt::Skill`]（`ARCHITECTURE.md` §3.5），本模块只再导出，
+//! `Skill` 定义在 [`kiana_ext_api::system_prompt::Skill`]（`docs/wiki/reference/ARCHITECTURE.md` §3.5），本模块只再导出，
 //! **不得**重新定义。`ResourceDiagnostic` / `ResourceCollision` / `DiagnosticKind` / `ResourceType`
 //! 来自 [`kiana_core::diagnostics`]；`SourceInfo` 来自 [`kiana_core::source_info`]。
 //!

@@ -379,6 +379,8 @@ fn running_record(task_id: &str, output_path: PathBuf, attempts: u32) -> Backgro
         work_backed: false,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     }
 }
 
@@ -771,6 +773,7 @@ async fn sweep_reemits_terminal_notification_that_was_not_delivered() {
         reason: Some("boom".to_string()),
         exit_code: Some(2),
         usage: TaskUsage::default(),
+        verification: None,
         acceptance: None,
         finished_at_ms: 7,
     };

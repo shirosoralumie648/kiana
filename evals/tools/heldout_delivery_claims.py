@@ -12,7 +12,7 @@ from eval_manifest import index_plan
 PROJECT = Path(__file__).resolve().parents[2]
 DATA = Path('/data/kiana-evals')
 ANNOTATIONS = Path(__file__).with_name('heldout_delivery_annotations.tsv')
-REPORT = PROJECT / 'docs/plans/logs/three-way-heldout-delivery-claims.md'
+REPORT = PROJECT / 'target/kiana-eval-reports/three-way-heldout-delivery-claims.md'
 RUN = 'heldout-engineering-high-a'
 SEAL_SHA = 'fbf41fb0f0922f8540f58c00317ce58290536a7b7f512463010f79ce712e1595'
 ANNOTATION_SHA = '05b09888cdc22db6cdbb41cc718ceb98ea00c7ec8ad99e3316fe2fc3fba4c15f'

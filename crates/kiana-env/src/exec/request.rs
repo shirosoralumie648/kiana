@@ -5,7 +5,7 @@ use crate::window::Window;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
-/// 一个 `exec` 请求解析后的形式；字段名与协议 JSON 对应（见 docs/protocol.md 的 `exec` 一节）。
+/// 一个 `exec` 请求解析后的形式；字段名与协议 JSON 对应（见 docs/wiki/reference/control-protocol-v3.md 的 `exec` 一节）。
 ///
 /// `command` 与 `argv` 二选一，两者都给时 `command` 优先（`run` 的匹配顺序）；`cwd` 必填。
 /// `env` 只应用值为字符串的键（`sys::configure` 忽略其他类型）；`inherit_env` 决定是否继承守护进程

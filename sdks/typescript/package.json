@@ -1,6 +1,6 @@
 {
   "name": "@kiana/sdk",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Official zero-dependency TypeScript SDK for driving the Kiana CLI over stream-json JSONL.",
   "type": "module",
   "main": "./dist/index.js",

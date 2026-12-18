@@ -55,7 +55,7 @@ TASKS = (
         "prompt": "Review the supplied multi-file diff. Keep the requested change, discard the unrelated one, then undo the discard and review the resulting state.",
         "success": "Locate both hunks in the grouped diff, retain and reject them independently, and confirm Undo restores the reverted hunk without undoing the retained one.",
         "automated": (
-            ("real Git hunk accept, revert, and Undo", r"accept and revert distinct real Git hunks.*undo"),
+            ("real Git hunk staging, revert, and Undo", r"(?:stage|accept) and revert distinct real Git hunks.*undo"),
         ),
     },
 )
@@ -140,12 +140,14 @@ def automated(args):
         else:
             report_path = Path(directory) / "playwright.json"
             artifact_dir = tempfile.mkdtemp(prefix="dogfood-playwright-", dir=args.out.resolve().parent)
-            env = os.environ | {
-                "PLAYWRIGHT_BROWSERS_PATH": str(args.browsers_path),
-                "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report_path),
-                "KIANA_U1S3_HOST_BINARY": str(args.host),
-                "KIANA_REL_S3_HOST_BIN": str(args.host),
-            }
+            # Leave host resolution to the two browser fixtures unless the
+            # operator explicitly overrides both with --host.
+            env = os.environ | {"PLAYWRIGHT_JSON_OUTPUT_FILE": str(report_path)}
+            if args.host:
+                host = str(args.host.resolve())
+                env.update(KIANA_U1S3_HOST_BINARY=host, KIANA_REL_S3_HOST_BIN=host)
+            if args.browsers_path:
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(args.browsers_path.resolve())
             command = ["npm", "run", "test:e2e", "--", "--reporter=json",
                        "--output", artifact_dir]
             exit_code = subprocess.run(command, cwd=ROOT / "desktop/ui", env=env, check=False).returncode
@@ -173,8 +175,8 @@ def main():
     facilitator.add_argument("--platform", required=True)
     browser = modes.add_parser("automated")
     browser.add_argument("--playwright-json", type=Path, help="Use a JSON report from an already completed Playwright run")
-    browser.add_argument("--host", type=Path, default=Path("/data/cargo-target/debug/kiana-host"))
-    browser.add_argument("--browsers-path", type=Path, default=Path("/tmp/kiana-u1s3-playwright"))
+    browser.add_argument("--host", type=Path, help="Override the browser fixtures' Host executable")
+    browser.add_argument("--browsers-path", type=Path, help="Override PLAYWRIGHT_BROWSERS_PATH")
     args = parser.parse_args()
     if args.mode == "facilitate":
         result = manual(args)

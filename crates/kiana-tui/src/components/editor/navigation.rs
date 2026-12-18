@@ -398,7 +398,7 @@ impl Editor {
     /// 上下移动跳回旧列；垂直移动另由 `move_to_visual_line` 维护 `snapped_from_cursor_col`。
     /// 但并非所有路径都经过它：`delete_yanked_text` 的多行分支直接写 `state.cursor_col`
     /// （TS 的 `deleteYankedText` 对应路径调用 `setCursorCol`，会清粘性列，见
-    /// `spec/tui-components.md`）；`undo` 与历史草稿恢复整体替换 `state`，其中 `undo` 只清
+    /// `docs/wiki/reference/spec/tui-components.md`）；`undo` 与历史草稿恢复整体替换 `state`，其中 `undo` 只清
     /// `preferred_visual_col`（与 TS 相同），历史草稿恢复两者都清。
     pub(super) fn set_cursor_col(&mut self, col: usize) {
         self.state.cursor_col = col;

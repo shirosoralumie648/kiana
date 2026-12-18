@@ -24,9 +24,12 @@ use reducer::{authorize, reduce};
 
 use super::control::WorkAcceptanceProof;
 pub use super::control::{WorkControl, WorkControlChange};
-use super::types::{CommitError, CommitReceipt};
 use super::types::{
-    ConversationId, Digest, JournalSeq, WorkRevision, WorkUid, canonical_json_string,
+    CandidateRevision, CommitError, CommitReceipt, ConversationId, Digest, IntentRevision,
+    JournalSeq, WorkRevision, WorkUid, canonical_json_string,
+};
+use super::verification::{
+    LifecycleProjection, VerificationRecord, WriteAuthoritySource, evaluate_acceptance_transition,
 };
 
 pub const WORK_LEDGER_V3_SCHEMA_VERSION: u32 = 3;
@@ -217,6 +220,12 @@ pub enum LedgerChange {
         request: LedgerRequest,
         event: String,
     },
+    RecordVerificationOutcome {
+        request: LedgerRequest,
+        candidate: CandidateRevision,
+        intent: IntentRevision,
+        record: Box<VerificationRecord>,
+    },
 }
 
 impl LedgerChange {
@@ -229,7 +238,8 @@ impl LedgerChange {
             | Self::ProposeMemoryCandidate { request, .. }
             | Self::ApplyControl { request, .. }
             | Self::RecordAcceptanceProof { request, .. }
-            | Self::RecordAuditEvent { request, .. } => request,
+            | Self::RecordAuditEvent { request, .. }
+            | Self::RecordVerificationOutcome { request, .. } => request,
         }
     }
 

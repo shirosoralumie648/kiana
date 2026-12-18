@@ -833,6 +833,8 @@ async fn startup_sweep_terminalizes_durable_records_from_a_crashed_process() {
                 work_backed: false,
                 work_id: None,
                 run_id: None,
+                scope_work_id: None,
+                scope_work_uid: None,
             })
             .await
             .expect("save");

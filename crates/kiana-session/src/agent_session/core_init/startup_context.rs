@@ -1,3 +1,5 @@
+//! 按本地或远端工作区选择读取状态，并依据开关、配置和会话头创建连续性运行时。
+
 use super::*;
 
 pub(super) fn read_registry(remote: bool) -> Arc<ReadStateRegistry> {
@@ -13,6 +15,7 @@ pub(super) fn startup_continuity(
     settings: &kiana_config::settings::schema::Settings,
     continuity_options: Option<ContinuityOptions>,
     continuity_disabled: bool,
+    header: &serde_json::Value,
 ) -> Option<Arc<ContinuityRuntime>> {
     let continuity_setting = settings.raw("continuity");
     let mut continuity_options = match continuity_options {
@@ -30,5 +33,5 @@ pub(super) fn startup_continuity(
         options.background_max_concurrency = Some(background.max_concurrency);
         options.background_retention_ms = Some(background.retention_ms);
     }
-    continuity_options.map(ContinuityRuntime::new)
+    continuity_options.map(|options| ContinuityRuntime::for_header(options, header))
 }

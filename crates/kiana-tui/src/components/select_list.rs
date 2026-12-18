@@ -111,7 +111,7 @@ impl SelectItem {
 #[derive(Clone)]
 pub struct SelectListTheme {
     /// 选中行前缀样式。**当前渲染不使用**：TS 类型里声明了 `selectedPrefix`，但
-    /// `spec/tui-components.md` §2.12 注明“声明但渲染中未使用”，本文件的 `render_item`
+    /// `docs/wiki/reference/spec/tui-components.md` §2.12 注明“声明但渲染中未使用”，本文件的 `render_item`
     /// 也直接写死 `"→ "`；字段保留是因为扩展 API 仍会读写它（见 `kiana-extensions` 的
     /// `SelectListTheme` 转换）。
     pub selected_prefix: StyleFn,

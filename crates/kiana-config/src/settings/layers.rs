@@ -1910,7 +1910,10 @@ fn merge_value_into(
             (Value::Object(base_object), Value::Object(overlay_object)) => {
                 // 先按高层键顺序追加新键，再借用子值放入遍历栈。
                 for (key, value) in overlay_object {
-                    if depth == 0 && key == "hookTrust" && source != ConfigLayerSource::User {
+                    if depth == 0
+                        && matches!(key.as_str(), "hookTrust" | "workEngagement")
+                        && source != ConfigLayerSource::User
+                    {
                         continue;
                     }
                     let is_metadata = depth == 0
@@ -1930,7 +1933,10 @@ fn merge_value_into(
                     }
                 }
                 pending.extend(base_object.iter_mut().filter_map(|(key, base_value)| {
-                    if depth == 0 && key == "hookTrust" && source != ConfigLayerSource::User {
+                    if depth == 0
+                        && matches!(key.as_str(), "hookTrust" | "workEngagement")
+                        && source != ConfigLayerSource::User
+                    {
                         return None;
                     }
                     let overlay_value = overlay_object.get(key)?;

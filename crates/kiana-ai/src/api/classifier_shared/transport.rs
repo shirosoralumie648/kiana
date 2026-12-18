@@ -1,3 +1,5 @@
+//! 从 HTTP 层保留的错误类别识别分类请求的传输失败，供上层决定是否重试。
+
 use tokio_util::sync::CancellationToken;
 
 use super::{

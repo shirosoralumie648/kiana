@@ -723,7 +723,7 @@ impl ExtensionUiContext for UiPromptContext {
     }
 
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &Theme {
+    fn theme(&self) -> Arc<Theme> {
         self.inner.theme()
     }
 

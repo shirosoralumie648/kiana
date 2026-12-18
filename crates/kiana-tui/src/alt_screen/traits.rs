@@ -86,7 +86,7 @@ impl TuiLifecycleHooks for AltScreenHooks {
 }
 
 impl TuiAltScreen {
-    /// `beforeTerminalStart()`（顺序见 `spec/tui-core.md` §2.13.4）。
+    /// `beforeTerminalStart()`（顺序见 `docs/wiki/reference/spec/tui-core.md` §2.13.4）。
     fn before_terminal_start_alt(&mut self) {
         {
             // 进入备用屏前清掉所有瞬态手势、计时器与 flash 条目，再标记活动状态并快照
@@ -365,7 +365,7 @@ impl Tui for TuiAltScreen {
         // TS 里这些状态变化来自**独立触发**的定时器回调（`setInterval(50ms)` 的选择自动滚动、
         // flash / 滚动条自动隐藏的 `setTimeout`），回调先改状态并 `requestRender()`，随后的
         // 调度帧再渲染。这里在清掉重绘标志**之前**结算：本次帧已经包含变化，重绘请求不应
-        // 再排第二帧（否则每次到期多写一次空帧，见 `spec/tui-core.md` §2.13.12）。
+        // 再排第二帧（否则每次到期多写一次空帧，见 `docs/wiki/reference/spec/tui-core.md` §2.13.12）。
         self.advance_selection_auto_scroll();
         self.state.borrow().flashes.borrow_mut().settle_expired();
         for scroll_view in self.layout_scroll_views() {

@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use regex::Regex;
 
+use crate::accessibility::is_ascii_only;
 use crate::keybindings::get_keybindings;
 use crate::keys::format_key_hint;
 use crate::stdin::PasteChunk;
@@ -110,14 +111,23 @@ impl Editor {
         if preview_width < 8 {
             return None;
         }
+        let ascii = is_ascii_only();
+        let ellipsis = if ascii { "..." } else { "…" };
         let first_line = self.pastes.get(&id)?.preview();
-        let preview = truncate_to_width(
-            first_line.as_deref().unwrap_or("Paste content unavailable"),
-            preview_width,
-            "…",
-            false,
-        );
-        let separator = if preview.is_empty() { "" } else { " · " };
+        let raw_preview = first_line.as_deref().unwrap_or("Paste content unavailable");
+        let sanitized_preview = if ascii && raw_preview.ends_with('…') {
+            Cow::Owned(format!("{}{ellipsis}", raw_preview.trim_end_matches('…')))
+        } else {
+            Cow::Borrowed(raw_preview)
+        };
+        let preview = truncate_to_width(&sanitized_preview, preview_width, ellipsis, false);
+        let separator = if preview.is_empty() {
+            ""
+        } else if ascii {
+            " | "
+        } else {
+            " · "
+        };
         Some(format!("{hint}{separator}{preview} "))
     }
 

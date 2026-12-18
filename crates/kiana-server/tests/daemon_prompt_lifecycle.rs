@@ -374,7 +374,23 @@ async fn http_prompt_survives_response_and_streams_failures_and_interrupts() {
             assert!(accepted["result"].is_object(), "{accepted}");
             let second_seq = run_sequence(&accepted, &event_by_type(&mut events, "run.accepted").await);
             let (_, signal) = wait_for_call(&mut calls, &mut events).await;
-            let interrupt = daemon.rpc("session.interrupt", json!({"session_id":session.session_id(),"idempotency_key":"stop"})).await;
+            let target = json!({"kind":"work", "work_uid":work.work_uid});
+            for (key, scope, turn) in [
+                ("previous", target.clone(), json!("stale-turn")),
+                ("other", json!({"kind":"pm_home"}), accepted["result"]["turn_id"].clone()),
+            ] {
+                let refused = daemon.rpc("session.interrupt", json!({
+                    "session_id":session.session_id(),"idempotency_key":key,
+                    "expected_turn_id":turn, "expected_scope":scope
+                })).await;
+                assert_eq!(refused["error"]["code"], "E_CONFLICT");
+                assert!(!signal.is_cancelled());
+            }
+            let interrupt = daemon.rpc("session.interrupt", json!({
+                "session_id":session.session_id(),"idempotency_key":"stop",
+                "expected_turn_id":accepted["result"]["turn_id"],"expected_scope":target
+            })).await;
+            assert!(interrupt["result"].is_object(), "{interrupt}");
             let interrupt_seq = interrupt["result"]["interrupt_seq"].as_u64().unwrap();
             assert!(first_seq < second_seq && second_seq < interrupt_seq);
             assert_eq!(event_by_type(&mut events, "run.interrupt_requested").await["seq"], interrupt_seq);

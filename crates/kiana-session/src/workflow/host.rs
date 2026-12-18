@@ -29,6 +29,40 @@ pub struct AgentInvocation {
     pub retries: u32,
 }
 
+/// A read-only comparison, captured separately from the node's typed outputs.
+/// Advisory text is never used to authorize a gate or select a transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetReview {
+    pub node_id: String,
+    pub reviewer: String,
+    pub preferred_agent: Option<String>,
+    pub preferred_hypothesis: Option<String>,
+    pub rationale: String,
+    pub falsified_hypotheses: Vec<String>,
+}
+
+/// Ordinary fleet hosts produce only outputs. A governed comparison can
+/// supply an independently validated review in the same checkpoint.
+pub struct FleetStep {
+    pub outputs: Vec<Value>,
+    pub review: Option<FleetReview>,
+}
+
+/// Host-only information is kept out of template variables and model output.
+/// Only the session's governed command runner can issue a Work receipt.
+pub struct CommandStep {
+    pub output: CommandOutput,
+    pub(crate) proof: Option<CommandProof>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CommandProof {
+    pub(crate) work_revision: u64,
+    pub(crate) evidence: crate::subagent::work::WorkEvidence,
+    pub(crate) context: crate::receipt::ReceiptContext,
+}
+
 /// Resolved command arguments, snapshot input, and time limit for a command node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandInvocation {
@@ -91,6 +125,13 @@ impl CommandInvocation {
 #[allow(clippy::double_must_use)] // async_trait adds must_use to the boxed future.
 #[async_trait::async_trait(?Send)]
 pub trait WorkflowHost {
+    /// An optional live authorization check for hosts governed by a mutable
+    /// ledger. The workflow must await this before committing a control
+    /// operation or dispatching the next node, including after a restart.
+    fn authorization(&self) -> Option<futures::future::LocalBoxFuture<'_, Result<(), String>>> {
+        None
+    }
+
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String>;
 
     async fn command(&self, invocation: CommandInvocation) -> Result<CommandOutput, String>;
@@ -140,6 +181,22 @@ pub trait WorkflowHost {
         with_cancel(cancel, self.command(invocation)).await
     }
 
+    /// The default host cannot attest a Work check. A governed host binds its
+    /// signed receipt to this execution and position on the active graph path.
+    async fn command_step(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        _seq: u64,
+        invocation: CommandInvocation,
+        cancel: &CancellationToken,
+    ) -> Result<CommandStep, String> {
+        Ok(CommandStep {
+            output: self.command_with_cancel(invocation, cancel).await?,
+            proof: None,
+        })
+    }
+
     /// Execute a fleet fan-out while propagating explicit cancellation.
     async fn fleet_with_cancel(
         &self,
@@ -148,6 +205,19 @@ pub trait WorkflowHost {
         cancel: &CancellationToken,
     ) -> Result<Vec<Value>, String> {
         with_cancel(cancel, self.fleet(members, first_pass)).await
+    }
+
+    async fn fleet_step(
+        &self,
+        _node_id: &str,
+        members: Vec<AgentInvocation>,
+        first_pass: bool,
+        cancel: &CancellationToken,
+    ) -> Result<FleetStep, String> {
+        Ok(FleetStep {
+            outputs: self.fleet_with_cancel(members, first_pass, cancel).await?,
+            review: None,
+        })
     }
 }
 
@@ -181,7 +251,7 @@ pub(super) async fn invoke_agent_with_cancel<H: WorkflowHost + ?Sized>(
     }
 }
 
-pub(super) async fn with_cancel<T>(
+pub(crate) async fn with_cancel<T>(
     cancel: &CancellationToken,
     future: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {

@@ -1,3 +1,5 @@
+//! 根据设置和 OTLP 环境准备会话遥测，将是否启用采集与是否配置导出端区分开。
+
 use super::*;
 use crate::logging_bridge::SessionLogBridge;
 use kiana_config::settings::schema::Settings;

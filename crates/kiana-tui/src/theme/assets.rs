@@ -38,6 +38,19 @@ pub const DARK_JSON: &str = include_str!("../../assets/dark.json");
 /// 与 [`DARK_JSON`] 相同：编译期嵌入、运行期无 IO；修改后需重新编译。
 pub const LIGHT_JSON: &str = include_str!("../../assets/light.json");
 
+/// `daylight.json` 的原始字节（UTF-8 文本），Kiana Radiance 浅色主题。
+///
+/// 与 [`DARK_JSON`] 相同：编译期嵌入、运行期无 IO；修改后需重新编译。
+pub const DAYLIGHT_JSON: &str = include_str!("../../assets/daylight.json");
+
+/// `aurora.json` 的原始字节（UTF-8 文本），Kiana Radiance 深色主题。
+///
+/// 与 [`DARK_JSON`] 相同：编译期嵌入、运行期无 IO；修改后需重新编译。
+pub const AURORA_JSON: &str = include_str!("../../assets/aurora.json");
+
+pub(crate) const RADIANCE_THEME_DOCUMENTS: &[(&str, &str)] =
+    &[("daylight", DAYLIGHT_JSON), ("aurora", AURORA_JSON)];
+
 pub(crate) const CURATED_THEME_DOCUMENTS: &[(&str, &str)] = &[
     (
         "islands-dark",
@@ -77,5 +90,13 @@ mod tests {
         // 与发布出去的 schema 引用一致。
         assert!(DARK_JSON.contains("\"appearance\": \"dark\""));
         assert!(LIGHT_JSON.contains("\"appearance\": \"light\""));
+        assert!(DAYLIGHT_JSON.starts_with(
+            "{\n\t\"$schema\": \"https://kiana.dev/schemas/theme.schema.json\",\n\t\"name\": \"daylight\","
+        ));
+        assert!(AURORA_JSON.starts_with(
+            "{\n\t\"$schema\": \"https://kiana.dev/schemas/theme.schema.json\",\n\t\"name\": \"aurora\","
+        ));
+        assert!(DAYLIGHT_JSON.contains("\"appearance\": \"light\""));
+        assert!(AURORA_JSON.contains("\"appearance\": \"dark\""));
     }
 }

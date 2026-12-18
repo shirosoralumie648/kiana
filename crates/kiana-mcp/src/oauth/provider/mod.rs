@@ -1,6 +1,6 @@
 //! `oauth/provider.ts`：`McpOAuthProvider`、`McpOAuthState` 与状态存储抽象。
 //!
-//! TS 源：`packages/mcp/src/oauth/provider.ts`（`spec/telemetry-mcp.md` §18.5、§20.4、§30.17、§30.18）。
+//! TS 源：`packages/mcp/src/oauth/provider.ts`（`docs/wiki/reference/spec/telemetry-mcp.md` §18.5、§20.4、§30.17、§30.18）。
 //!
 //! `mcp-auth.json` 的持久化形状就是 [`McpOAuthState`]（camelCase、`undefined` 字段省略）；
 //! 嵌入方（coding-agent）把它存成 `Record<string, McpOAuthState>`，本 crate **不**写文件。

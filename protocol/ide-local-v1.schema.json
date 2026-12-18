@@ -5240,6 +5240,69 @@
       },
       "additionalProperties": false
     },
+    "WorkflowActivity": {
+      "type": "object",
+      "description": "Dispatch evidence of this run only. Historical and retried workers keep their original node and graph revision. No prompts, outputs, tool arguments or workspace paths.",
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "workers": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "node_id": { "type": "string" },
+              "graph_revision": { "type": "integer", "minimum": 0 },
+              "agent_id": { "type": "string" },
+              "role": { "type": "string" },
+              "model": { "type": "string" },
+              "status": { "enum": ["queued", "running", "pausing", "paused", "cancelling", "completed", "failed", "cancelled", "handed_off"] },
+              "dispatched_at_ms": { "type": "integer", "minimum": 0 },
+              "elapsed_ms": { "type": "integer", "minimum": 0 },
+              "tokens": { "type": "integer", "minimum": 0 },
+              "cost_usd": { "type": "number", "minimum": 0 },
+              "limit_usd": { "type": ["number", "null"], "minimum": 0 },
+              "needs_approval": { "type": "boolean" },
+              "stop_reason": { "type": ["string", "null"], "description": "Host classification, never a provider error body." },
+              "requests": { "anyOf": [{ "$ref": "#/$defs/WorkflowRequestActivity" }, { "type": "null" }] }
+            },
+            "required": ["node_id", "graph_revision", "agent_id", "role", "model", "status", "dispatched_at_ms", "elapsed_ms", "tokens", "cost_usd", "limit_usd", "needs_approval", "stop_reason", "requests"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["total", "workers"],
+      "additionalProperties": false
+    },
+    "WorkflowRequestActivity": {
+      "type": "object",
+      "description": "Local request budget decisions. Admission does not prove a send. Missing usage stays reserved. Totals include attempts outside the recent window.",
+      "properties": {
+        "admitted": { "type": "integer", "minimum": 0 },
+        "declined": { "type": "integer", "minimum": 0 },
+        "settled": { "type": "integer", "minimum": 0 },
+        "committed_usd": { "type": "number", "minimum": 0 },
+        "recent": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "sequence": { "type": "integer", "minimum": 1 },
+              "at_ms": { "type": "integer", "minimum": 0 },
+              "estimate_usd": { "type": "number", "minimum": 0 },
+              "available_usd": { "type": "number", "minimum": 0 },
+              "state": { "enum": ["reserved", "declined", "settled"] },
+              "settled_usd": { "type": ["number", "null"], "minimum": 0 }
+            },
+            "required": ["sequence", "at_ms", "estimate_usd", "available_usd", "state", "settled_usd"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["admitted", "declined", "settled", "committed_usd", "recent"],
+      "additionalProperties": false
+    },
     "WorkflowRunView": {
       "type": "object",
       "description": "Live workflow execution as projected by the host.",
@@ -5328,6 +5391,35 @@
         },
         "pause_requested": {
           "type": "boolean"
+        },
+        "strategy": {
+          "description": "Execution strategy pinned to this Work run. Direct Agent runs have no Work strategy.",
+          "enum": ["standard", "ultra_work", null]
+        },
+        "activity": {
+          "description": "Owner-scoped GET only. Omitted in progress feeds. Null if checkpoint evidence is unavailable.",
+          "anyOf": [{ "$ref": "#/$defs/WorkflowActivity" }, { "type": "null" }]
+        },
+        "review_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reviews": {
+          "type": "array",
+          "description": "Advisory comparisons on the current execution path. Omitted from Space-wide progress events.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "node_id": { "type": "string" },
+              "reviewer": { "type": "string" },
+              "preferred_agent": { "type": ["string", "null"] },
+              "preferred_hypothesis": { "type": ["string", "null"] },
+              "rationale": { "type": "string" },
+              "falsified_hypotheses": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["node_id", "reviewer", "preferred_agent", "preferred_hypothesis", "rationale", "falsified_hypotheses"],
+            "additionalProperties": false
+          }
         },
         "budget": {
           "anyOf": [

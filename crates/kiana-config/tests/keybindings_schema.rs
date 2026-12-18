@@ -6,7 +6,7 @@
 //! - "accepts $schema in keybindings.json without treating it as an action"
 //!
 //! 另外用 `tests/fixtures/keybindings_schema.json`（基于 TS 参考实现，包含当前 TUI 键位）逐字节校验
-//! 属性集、顺序、描述与 §2.25 的正则模式（`spec/ca-config-models.md` §4.8）。
+//! 属性集、顺序、描述与 §2.25 的正则模式（`docs/wiki/reference/spec/ca-config-models.md` §4.8）。
 
 use std::fs;
 use std::path::PathBuf;

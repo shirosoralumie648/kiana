@@ -1,7 +1,7 @@
 //! `KIANA_TIMING` 启动计时的再导出面。
 //!
 //! 定义在 `kiana_core::timings`（`core/timings.ts`）。`kiana-extensions`（L9）的 `loader.ts` 也调用
-//! `time("extensions")`，因此不能由 L10 的 `kiana-resources` 持有（`ARCHITECTURE.md` §3.5）。
+//! `time("extensions")`，因此不能由 L10 的 `kiana-resources` 持有（`docs/wiki/reference/ARCHITECTURE.md` §3.5）。
 //!
 //! 与 TS 的唯一签名差别：`resetTimings(namespace = "main")` / `time(label, namespace = "main")`
 //! 的默认参数在 Rust 里不存在，调用方显式传 [`TimingLabel::Main`]（或 `Extensions`）。

@@ -278,6 +278,8 @@ async fn a_queued_record_from_a_dead_process_is_terminalized_once() {
         work_backed: false,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     };
     journal.save(record).await.expect("save queued record");
 

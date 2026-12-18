@@ -1,3 +1,5 @@
+//! 将预算种类、实际用量和上限组合为模型提醒。比例按原始单位计算，显示时再换算百分比或时长。
+
 use serde::{Deserialize, Serialize};
 
 use super::BudgetKind;

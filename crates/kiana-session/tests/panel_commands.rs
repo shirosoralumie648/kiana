@@ -41,6 +41,8 @@ fn record(
         work_backed: false,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     }
 }
 

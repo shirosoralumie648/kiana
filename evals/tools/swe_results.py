@@ -30,7 +30,7 @@ import review_nodebb_retained as retained
 from prepare import IMAGE_LOCK, REGISTRY, SELECTION, SOURCE, read_lock, verify_inputs
 
 REPORTS = Path("/data/kiana-evals/reports")
-LOGS = SUITE_DIR.parents[2] / "docs/plans/logs"
+LOGS = SUITE_DIR.parents[2] / "target/kiana-eval-reports"
 ERRORS = (KeyError, TypeError, ValueError, OSError, IndexError)
 READABLE = {"missing":"未见派发", "control_invalid":"对照无效", "control_review":"对照待复核",
             "awaiting_grade":"待评分", "started_unconfirmed":"已派发", "passed":"通过", "failed":"未过",

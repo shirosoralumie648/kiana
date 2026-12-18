@@ -177,6 +177,14 @@ async fn six_node_workflow_patches_at_gate_and_replays_from_cas() {
             WorkflowStatus::Failed { node_id, message } if node_id == "review" && message.contains("manufactured")
         ));
         assert!(run.checkpoint("review").unwrap().is_none());
+        let failed_status = run.status();
+        let definition = run.definition();
+        drop(run);
+        let run = WorkflowRun::restore(
+            definition, revision, "release-123", inputs(), scopes.clone(), store.clone(), host.clone(),
+        ).unwrap();
+        assert_eq!(run.status(), failed_status);
+        assert_eq!(run.run_until_blocked().await.unwrap(), failed_status);
         let upstream = ["scout", "implement", "command", "router", "gate"];
         let hashes: Vec<_> = upstream.iter().map(|id| run.checkpoint(id).unwrap().unwrap().artifact_sha256).collect();
         run.replay_node("review").unwrap();

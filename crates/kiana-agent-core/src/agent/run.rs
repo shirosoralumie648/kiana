@@ -1,3 +1,6 @@
+//! 驱动单次 Agent 运行，协调终态消息、错误事件和运行守卫。
+//! 预算和循环保护可能晚于模型结束事件生效，仅回填标识匹配的最后一条助手消息。
+
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, AssistantRole, Message, StopReason, TextContent,
     TextKind,
@@ -35,13 +38,8 @@ pub(super) fn sync_terminal_metadata(messages: &mut [AgentMessage], turn_end: &A
 }
 
 impl Agent {
-    /// `runWithLifecycle(executor)` 的异步后半段（在独立任务中执行）。
-    ///
-    /// `try { await executor(signal) } catch (e) { await handleRunFailure(e, signal.aborted) }
-    /// finally { finishRun() }` 的等价物：executor 失败时合成 assistant 失败消息并发出完整
-    /// 生命周期事件；无论成功、失败还是 panic，`finishRun()` 都会执行（run future 被 Drop 时
-    /// 由 [`RunGuard`] 兜底），因此即使调用方丢弃了返回的 future、或运行时在任务首次被 poll
-    /// 前就关闭，Agent 也不会卡在 processing 状态。
+    /// 在独立任务中执行已登记的运行。执行器失败且仍需发送终态时才合成失败消息。
+    /// 守卫和任务一起移动，即便任务在第一次轮询前就被丢弃，也能释放运行占用。
     pub(super) async fn execute_run(
         &self,
         signal: CancellationToken,

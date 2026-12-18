@@ -8,7 +8,7 @@
 //! - 时间戳是 Unix 毫秒整数（JS 的 `Date.now()`），用 `i64`，JSON 形状与 JS 完全相同。
 //! - token 计数是整数（provider 报告与累加都为整数），用 `u64`。
 //! - 价格是浮点，用 `f64`；写出到 JSON 时必须走 `kiana_json::js_object::stringify` / `kiana_json::js_num::format_js_number`
-//!   （见 `ARCHITECTURE.md` §4.3）。
+//!   （见 `docs/wiki/reference/ARCHITECTURE.md` §4.3）。
 //! - 任意 JSON 用 `JsonValue`（`serde_json::Value`，工作区开启 `preserve_order`）。
 //!
 //! # 这个文件为什么存在
@@ -48,7 +48,7 @@
 //! # 序列化契约（改字段前必读）
 //!
 //! - **字段声明顺序就是 JSON 键序**：工作区 `serde_json` 开启 `preserve_order`，结构体按
-//!   声明序写出，与 TS 接口声明序一致（`ARCHITECTURE.md` §4.3 第 3 条）。重排字段会改变
+//!   声明序写出，与 TS 接口声明序一致（`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 3 条）。重排字段会改变
 //!   会话文件/快照的字节。
 //! - 可选字段统一 `default` + `skip_serializing_if = "Option::is_none"`：省略表示 TS 的
 //!   `undefined`。显式 `null` 与省略不同，个别字段用自定义 `deserialize_with` 保留区别
@@ -657,7 +657,7 @@ pub struct DeferredHandle {
     pub api: String,
     /// Provider token, such as a response id or batch id plus row id.
     pub id: String,
-    /// 过期时间（Unix 毫秒时间戳，见 `spec/ai-core.md`）；faux provider 不填。
+    /// 过期时间（Unix 毫秒时间戳，见 `docs/wiki/reference/spec/ai-core.md`）；faux provider 不填。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<f64>,
     /// 建议的下次轮询延迟（毫秒，TS 的 `pollAfterMs`）；durable harness 用它计算
@@ -867,7 +867,7 @@ impl Serialize for AnyModel {
 
 /// `SystemMessage`。
 ///
-/// 字段声明顺序决定 serde 的 JSON 键序，按 `ARCHITECTURE.md` §4.3.3 与 TS
+/// 字段声明顺序决定 serde 的 JSON 键序，按 `docs/wiki/reference/ARCHITECTURE.md` §4.3.3 与 TS
 /// `interface SystemMessage` 的声明顺序一致（`toolsAdded` 在 `toolsRemoved` 之前）。
 ///
 /// `sections` 是增量补丁：值为 `Some(text)` 表示设置/替换该命名段（新名字追加到末尾），
@@ -1101,7 +1101,7 @@ pub enum ToolResultRole {
 /// 普通的角色判别联合体。serde 的 internally tagged 形式（`tag = "role"`）对“newtype 变体 + 自带同名
 /// 字段的结构体”是**不可用**的：序列化会输出两份 `role` 键，反序列化则在剥离 tag 后报
 /// `missing field \`role\``（已实测）。`untagged` + 每个变体各不相同的 `role` 枚举是等价且可往返的
-/// 表达，也符合 `ARCHITECTURE.md` §4.3 第 6 条（判别顺序与 TS 类型守卫一致时用 `untagged`）。
+/// 表达，也符合 `docs/wiki/reference/ARCHITECTURE.md` §4.3 第 6 条（判别顺序与 TS 类型守卫一致时用 `untagged`）。
 /// 公开类型与字段没有任何变化。
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1657,7 +1657,7 @@ pub struct StreamOptions {
     /// 单次 HTTP 请求超时（毫秒）。
     pub timeout_ms: Option<u64>,
     /// 重试次数上限（不含首次请求）；`None` 的默认值由适配器决定：SDK 风格默认 2，
-    /// 内部 retry helper 默认 0（见 `spec/ai-core.md` 与 `api::classifier_shared`）。
+    /// 内部 retry helper 默认 0（见 `docs/wiki/reference/spec/ai-core.md` 与 `api::classifier_shared`）。
     pub max_retries: Option<u32>,
     /// 服务端要求延迟（Retry-After）的上限（毫秒）；`Some(0)` 表示关闭上限。
     pub max_retry_delay_ms: Option<u64>,
@@ -1908,7 +1908,7 @@ pub enum ClassifierQuestion {
     Score {
         /// 给分类器的任务说明。
         instructions: String,
-        /// 评分档位标签，按从低到高排列（spec/ai-core.md 的 `ClassifierScoreQuestion`）。
+        /// 评分档位标签，按从低到高排列（docs/wiki/reference/spec/ai-core.md 的 `ClassifierScoreQuestion`）。
         criteria: Vec<String>,
     },
     /// 是/否判定，返回为真的概率。
@@ -1965,7 +1965,7 @@ pub enum ClassifierAnswer {
     },
     /// 分值回答。
     Score {
-        /// 期望档位下标（0..`criteria.len()-1`，见 `spec/ca-builtin-extensions.md`）。
+        /// 期望档位下标（0..`criteria.len()-1`，见 `docs/wiki/reference/spec/ca-builtin-extensions.md`）。
         score: f64,
         /// 置信度。
         confidence: f64,

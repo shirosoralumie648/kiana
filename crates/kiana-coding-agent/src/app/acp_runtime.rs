@@ -1,3 +1,5 @@
+//! ACP 会话按编辑器请求的工作区创建。协议输出单独转发，避免混入普通 CLI 提示。
+
 use crate::cli::setup::Output;
 use kiana_config::settings::diagnostics::DiagnosticKind;
 use kiana_core::output_guard;

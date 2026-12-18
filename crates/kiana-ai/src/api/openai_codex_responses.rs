@@ -130,7 +130,7 @@ use crate::utils::transcript::{
 
 // 与 TS `openai-codex-responses.ts` 的顶层常量一一对应，数值直接参与协议与重试行为
 // （例如 55 分钟的连接年龄上限、5 分钟的空闲回收、zstd level 3）。改动前对照
-// `spec/ai-api-anthropic-openai.md` §2.14.1。
+// `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.14.1。
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 const DEFAULT_MAX_RETRIES: u32 = 0;

@@ -1,4 +1,4 @@
-//! `rquickjs::Loader` 测试（`spec/design-extension-runtime.md` §3.1、§3.4、§3.5、§3.9）。
+//! `rquickjs::Loader` 测试（`docs/wiki/reference/spec/design-extension-runtime.md` §3.1、§3.4、§3.5、§3.9）。
 //!
 //! 覆盖：
 //! - TS/JS/CJS/JSON/虚拟模块/node shim 的完整流水线与 `import.meta`

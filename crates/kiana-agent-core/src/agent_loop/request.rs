@@ -1,3 +1,6 @@
+//! 把当前回合投影为模型请求，打开响应流并将增量转为 Agent 事件。
+//! 连接和读取期间均可中断，已接收的部分响应由中断消息保留。
+
 use futures::FutureExt;
 use kiana_ai::event_stream::AssistantMessageEventStream;
 use kiana_ai::types::{

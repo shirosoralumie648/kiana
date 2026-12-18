@@ -2,8 +2,8 @@
 """把注释审计的 A/D 类条目按 crate/子目录拆成工作单，并建立代码基线。
 
 输出：
-- docs/internal/comment-audit/work/<group>.md：每个并行 agent 的工作单
-- docs/internal/comment-audit/work/index.json：分组索引
+- target/kiana-comment-audit/work/<group>.md：每个并行 agent 的工作单
+- target/kiana-comment-audit/work/index.json：分组索引
 - /tmp/kiana-comment-baseline/<path>：编辑前文件副本，供“仅注释改动”检查使用
 
 本脚本只处理 `crates/` 下的代码注释，以及根目录文档；`spec/` 与 `docs/`
@@ -21,13 +21,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT_FILES = [
-    ROOT / "docs" / "internal" / "comment-audit" / "scan-A.csv",
-    ROOT / "docs" / "internal" / "comment-audit" / "scan-D.csv",
+    ROOT / "target" / "kiana-comment-audit" / "scan-A.csv",
+    ROOT / "target" / "kiana-comment-audit" / "scan-D.csv",
 ]
-WORK_DIR = ROOT / "docs" / "internal" / "comment-audit" / "work"
+WORK_DIR = ROOT / "target" / "kiana-comment-audit" / "work"
 BASELINE = Path("/tmp/kiana-comment-baseline")
 
-ROOT_DOCS = {"ARCHITECTURE.md", "README.md"}
+ROOT_DOCS = {"docs/wiki/reference/ARCHITECTURE.md", "README.md"}
 MAX_ROWS_PER_GROUP = 40
 
 
@@ -122,7 +122,7 @@ def render_work(group: str, rows: list[Row]) -> str:
     lines.append("5. D 类没有明确提到 TS：先判断是否仍有独立技术原因；有就保留并补技术原因，没有就删除。")
     lines.append("6. 不要重写无关注释，不要扩大 diff；一个文件尽量只动列出的行附近。")
     lines.append("7. 不要运行 `cargo fmt` / `cargo check` / 测试；统一由 verifier 执行。")
-    lines.append("8. 不要修改本工作单或 `docs/internal/comment-audit/scan*.csv`。")
+    lines.append("8. 不要修改本工作单或 `target/kiana-comment-audit/scan*.csv`。")
     lines.append("")
     lines.append("## 文件清单")
     lines.append("")

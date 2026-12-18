@@ -1,3 +1,5 @@
+//! 为 doctor 探测语言服务器和辅助程序的可用性，区分程序发现与实际会话状态。
+
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;

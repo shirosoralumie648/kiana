@@ -1,3 +1,5 @@
+//! 保存迁移前的源数据和备份清单，为恢复提供可核对的输入。
+
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;

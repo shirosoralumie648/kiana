@@ -20,7 +20,7 @@
 //!   resolve 的早期失败：TS 没有 try/catch，Node 以未捕获异常（含 stack）退出 1；Rust 打印
 //!   `Error: {message}` 并返回 exit code 1（栈没有对应物，与 `reportSettingsErrors` 的偏差同类）。
 //!
-//! TS 源：`packages/coding-agent/src/package-manager-cli.ts`、`spec/ca-cli.md` §2.9 / §4.1 /
+//! TS 源：`packages/coding-agent/src/package-manager-cli.ts`、`docs/wiki/reference/spec/ca-cli.md` §2.9 / §4.1 /
 //! §4.2 / §4.5 / §4.6。
 //!
 //! # 这个文件负责什么

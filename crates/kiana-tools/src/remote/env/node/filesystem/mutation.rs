@@ -9,7 +9,7 @@ use super::*;
 /// 只对 `AlreadyExists` 更换随机后缀重试，最多 100 次；其他错误立即返回。100 次都
 /// 冲突时返回 `unknown` 错误，消息里带最后一个候选路径（但该错误不设置 `path` 字段）。
 ///
-/// 注意：这里把候选路径同时填进 `FileError.path`；`spec/durable-rest.md` §2.23 把 TS 的
+/// 注意：这里把候选路径同时填进 `FileError.path`；`docs/wiki/reference/spec/durable-rest.md` §2.23 把 TS 的
 /// `createTempDir` 记为 `toFileError(error)`（不带 fallback path，spec 描述其无 path）。
 /// 依赖该字段做对齐的调用方需要留意这处可能的差异。
 pub(in crate::remote::env::node) fn create_temp_dir_in(

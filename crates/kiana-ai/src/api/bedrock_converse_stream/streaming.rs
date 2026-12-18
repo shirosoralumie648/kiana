@@ -1,3 +1,5 @@
+//! 协调 Bedrock 请求、事件解码和流结束。正常完成与出错都需要让下游收到终态。
+
 use super::client_config::resolve_client_config;
 use super::event_stream::{DecodedEventStreamItem, eventstream_message_to_item};
 use super::failure::{

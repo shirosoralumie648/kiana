@@ -33,6 +33,10 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::motion::{
+    AnimationHandle, AnimationKind, AnimationRepeat, AnimationSpec, MotionClock, MotionIntensity,
+    MotionRegion, MotionScheduler,
+};
 use crate::text::truncate_to_width;
 use crate::tui::Component;
 
@@ -42,12 +46,17 @@ const DEFAULT_DURATION_MS: f64 = 1000.0;
 /// 一条瞬时消息（TS `FlashEntry`：`{ id, message, timer }`）。
 struct FlashEntry {
     /// 条目 id：TS 用它在 `setTimeout` 回调里定位条目；惰性实现按截止时间结算，保留字段以对齐
-    /// TS 的数据结构（`spec/tui-core.md` §2.14）。
+    /// TS 的数据结构（`docs/wiki/reference/spec/tui-core.md` §2.14）。
     #[allow(dead_code, reason = "对齐 TS FlashEntry 结构；惰性结算不需要 id")]
     id: u64,
     message: String,
-    /// 到期时刻（`setTimeout` 的等价物）。
+    /// 到期时刻（`setTimeout` 的等价物，供未注入 `MotionClock` 时的兼容路径使用）。
     deadline: Instant,
+    /// 注入 `MotionClock` / `MotionScheduler` 时的单调毫秒截止点。
+    deadline_ms: Option<f64>,
+    /// 挂载 `MotionScheduler` 时的有限期 RAII 句柄（到期或 `dispose` 时自动注销）。
+    #[allow(dead_code, reason = "RAII handle cancels animation on drop/expiry")]
+    handle: Option<AnimationHandle>,
 }
 
 /// 瞬时消息容器（TS `AltScreenFlashContainer`）。
@@ -62,6 +71,12 @@ pub struct AltScreenFlashContainer {
     /// 入队后请求一帧的回调。`TuiAltScreen` 注入的是内部 `requestRender` 句柄：
     /// 同时置 `pending_render`（帧内合并）与 `TuiBase.renderRequested`（宿主唤醒）。
     request_render: Rc<dyn Fn()>,
+    /// 可选注入的单调时钟（例如测试用的 `FakeClock` 或来自 `MotionScheduler` 的共享时钟）。
+    clock: Option<Rc<dyn MotionClock>>,
+    /// 可选挂载的统一动效调度器。
+    scheduler: Option<MotionScheduler>,
+    /// 当前动效强度（`Static` 禁止为 flash 排程动效唤醒，仍保留正常消息展示与过期）。
+    motion_intensity: MotionIntensity,
 }
 
 impl AltScreenFlashContainer {
@@ -73,6 +88,62 @@ impl AltScreenFlashContainer {
             entries: Vec::new(),
             next_id: 0,
             request_render,
+            clock: None,
+            scheduler: None,
+            motion_intensity: MotionIntensity::Dynamic,
+        }
+    }
+
+    /// Construct a flash container driven by an injectable [`MotionClock`] (e.g. `FakeClock`).
+    pub fn with_clock(request_render: Rc<dyn Fn()>, clock: Rc<dyn MotionClock>) -> Self {
+        let mut container = Self::new(request_render);
+        container.clock = Some(clock);
+        container
+    }
+
+    /// Construct a flash container synchronized with a shared [`MotionScheduler`].
+    pub fn with_scheduler(request_render: Rc<dyn Fn()>, scheduler: MotionScheduler) -> Self {
+        let mut container = Self::new(request_render);
+        container.attach_motion_scheduler(scheduler);
+        container
+    }
+
+    /// Attach a shared [`MotionScheduler`] and adopt its [`MotionClock`].
+    pub fn attach_motion_scheduler(&mut self, scheduler: MotionScheduler) {
+        self.clock = Some(scheduler.clock());
+        self.scheduler = Some(scheduler);
+    }
+
+    /// Detach any attached [`MotionScheduler`] and cancel active entry handles.
+    pub fn detach_motion_scheduler(&mut self) {
+        for entry in &mut self.entries {
+            entry.handle = None;
+        }
+        self.scheduler = None;
+        self.clock = None;
+    }
+
+    /// Inject a standalone [`MotionClock`] without attaching a scheduler.
+    pub fn set_clock(&mut self, clock: Rc<dyn MotionClock>) {
+        self.clock = Some(clock);
+    }
+
+    /// Return the effective [`MotionIntensity`] governing this flash container.
+    pub fn motion_intensity(&self) -> MotionIntensity {
+        match &self.scheduler {
+            Some(scheduler) => self.motion_intensity.min(scheduler.effective_intensity()),
+            None => self.motion_intensity,
+        }
+    }
+
+    /// Update the container's [`MotionIntensity`]. Switching to `Static` cancels active scheduler
+    /// animation handles immediately while keeping flash messages visible until expiry.
+    pub fn set_motion_intensity(&mut self, intensity: MotionIntensity) {
+        self.motion_intensity = intensity;
+        if !self.motion_intensity().is_animated() {
+            for entry in &mut self.entries {
+                entry.handle = None;
+            }
         }
     }
 
@@ -97,15 +168,37 @@ impl AltScreenFlashContainer {
         };
         let id = self.next_id;
         self.next_id += 1;
+        let duration_u64 = millis as u64;
         let deadline = Instant::now()
-            .checked_add(Duration::from_millis(millis as u64))
+            .checked_add(Duration::from_millis(duration_u64))
             .unwrap_or_else(|| Instant::now() + Duration::from_millis(2_147_483_647));
+        let deadline_ms = self
+            .clock
+            .as_ref()
+            .map(|clock| clock.now_ms() + duration_u64 as f64);
+        let handle = if self.motion_intensity.is_animated() {
+            self.scheduler.as_ref().map(|scheduler| {
+                let spec = AnimationSpec {
+                    kind: AnimationKind::StateMorph,
+                    repeat: AnimationRepeat::Once {
+                        duration_ms: duration_u64,
+                    },
+                    min_intensity: MotionIntensity::Minimal,
+                    preferred_interval_ms: Some(duration_u64.max(1)),
+                };
+                scheduler.start_in_region(spec, MotionRegion::FlashBanner)
+            })
+        } else {
+            None
+        };
         // TS 顺序：先建 timer（unref），再 push，最后 requestRender。惰性实现里"建 timer"
         // 就是算好截止点，顺序不影响结果。
         self.entries.push(FlashEntry {
             id,
             message: message.to_string(),
             deadline,
+            deadline_ms,
+            handle,
         });
         (self.request_render)();
     }
@@ -130,6 +223,15 @@ impl AltScreenFlashContainer {
         self.entries.iter().map(|entry| entry.deadline).min()
     }
 
+    /// Earliest expiry timestamp in milliseconds on the injected [`MotionClock`], or `None` when
+    /// empty or no `MotionClock` is attached.
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.deadline_ms)
+            .reduce(f64::min)
+    }
+
     /// 是否为空。
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -146,9 +248,18 @@ impl AltScreenFlashContainer {
     /// 再请求一帧会多写一次空帧（TS 的定时器回调只排一帧）。宿主若绕过 `render_decision`
     /// 直接渲染，也在本方法所在的这一帧里得到同样的可见结果。
     pub fn settle_expired(&mut self) -> bool {
-        let now = Instant::now();
         let before = self.entries.len();
-        self.entries.retain(|entry| now < entry.deadline);
+        if let Some(clock) = &self.clock {
+            let now_ms = clock.now_ms();
+            self.entries.retain(|entry| {
+                entry
+                    .deadline_ms
+                    .map_or_else(|| Instant::now() < entry.deadline, |d| now_ms < d)
+            });
+        } else {
+            let now = Instant::now();
+            self.entries.retain(|entry| now < entry.deadline);
+        }
         before != self.entries.len()
     }
 }

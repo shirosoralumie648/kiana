@@ -1,4 +1,4 @@
-const GUIDE: &str = include_str!("../../../docs/guide/memory.md");
+const GUIDE: &str = include_str!("../../../docs/wiki/user/memory.md");
 
 #[test]
 fn memory_guide_matches_contract() {

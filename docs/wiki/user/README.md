@@ -1,0 +1,140 @@
+# Kiana 用户文档
+
+本页讲什么：整套 Kiana 用户文档的总索引。按“入门 / 配置 / 安全与权限 / 能力 / 运行方式 / 运维”分组列出全部页面，给出 5 分钟阅读路径，并说明主题重叠时应该先看哪一页。
+
+## 选一个入口
+
+| 你打算做什么 | 从哪里开始 |
+| --- | --- |
+| 不配置模型，先试用两个项目和一份待办 | 在构建过的源码仓库运行[临时工作台](personal-desk-web.md#先用临时档案体验) |
+| 直接让 Agent 修改、测试一个项目 | 在项目目录运行 [`kiana --app agent`](agent-and-work.md#直接让-agent-做事) |
+| 让个人管家跟进不同项目、安排私事 | 在任意目录运行 [`kiana work`](agent-and-work.md#从个人工作台管理不同项目) |
+| 组建团队、并行分工、返工和验收 | [Work 团队](work-teams.md)从 `F7` 创建团队开始，`F4` 看流程，`F2` 跟进任务，`F3` 复用产物 |
+| 在浏览器使用同一个本机管家 | 运行 [`kiana work --web`](personal-desk-web.md)。第一次可先查看项目、了解模型配置 |
+| 查看已经验收的委托实际回答了什么 | 在原项目运行 [`kiana work result <派工编号>`](agent-and-work.md#查看执行者答复)，或[从网页按需查看](personal-desk-web.md#查看执行者答复) |
+| 处理项目端的审批、执行和对账 | 在项目中运行 [`kiana --app work`](agent-and-work.md#让个人-pm-跟进一项目标) |
+
+[VS Code 扩展](ide.md)也可打开这些终端入口。命令行选项以当前二进制的 `kiana --help` 为准。
+
+Kiana 管理模型与会话。模型回答语言和终端界面语言相互独立，详见[国际化](i18n.md)。
+
+首次阅读前，可以先确认本机二进制和可用选项：
+
+```bash
+# 查看版本号
+kiana --version
+
+# 查看全部 flag、子命令与内建工具说明
+kiana --help
+
+# 运行只读环境自检
+kiana doctor
+```
+
+## 5 分钟阅读路径
+
+按下面的顺序熟悉安装、交互、权限与配置。
+
+| 顺序 | 页面 | 读完能做什么 |
+| --- | --- | --- |
+| 1 | [快速开始](getting-started.md) | 准备 Kiana，配置模型，运行 `kiana doctor --bundle` |
+| 2 | [交互模式（TUI）](interactive-mode.md) | 了解 Agent 的输入、工具审批和 Work 的任务导航 |
+| 3 | [VS Code 扩展与外部 IDE 集成](ide.md) | 通过命令面板分别打开 Agent 或 Work |
+| 4 | [CLI 参考](cli.md) | 查清所有 flag、`kiana config` / `doctor` / `connect` / `sync` 子命令、`kiana-host --protocol http` 与退出码 |
+| 5 | [权限与审批](permissions.md) | 弄清一次工具调用何时被放行、询问或拒绝，以及工作区信任边界 |
+
+## 全部页面
+
+下面按主题列出 `docs/wiki/user/` 下当前实际存在的全部 `.md` 文件（本索引 `README.md` 除外），顺序是推荐阅读顺序，不按字母排序。
+
+### 入门
+
+| 页面 | 这页讲什么 |
+| --- | --- |
+| [浏览器工作台](personal-desk-web.md) | 在同一个个人会话对话、查看章程和回执、确认一批本机委托 |
+| [Work 团队与交付](work-teams.md) | 原生终端、角色带教、可复用流程、项目交付和本机邀请 |
+| [Agent 与 Work](agent-and-work.md) | 两个入口、个人 PM、工作流比较、独立核验、项目记忆及可选的跨设备对话 |
+| [快速开始](getting-started.md) | 安装 CLI 和 VS Code 扩展，认证模型，检查运行环境。 |
+| [CLI 参考](cli.md) | `kiana` 命令行与 `kiana-host` 的完整参考：全部 flag、`config` / `doctor` / `connect` / `sync` / `auth` / `mcp` / `memory` / `sessions` / `packages` 子命令、`--ephemeral`、退出码与 stdin/stdout 约定。 |
+| [交互模式（TUI）](interactive-mode.md) | 使用 Kiana 的 Agent 会话和 Work 工作台。 |
+| [VS Code 扩展与外部 IDE 集成](ide.md) | 使用集成终端，了解可选的 MCP 集成。 |
+| [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/clone`、`/compact`、导入导出与分享。 |
+
+### 配置
+
+| 页面 | 这页讲什么 |
+| --- | --- |
+| [设置（settings）](settings.md) | settings 文件与配置层级、`kiana config` 的结构化编辑方式、交互会话的模型选择，以及顶层/嵌套键参考。 |
+| [模型与 provider](models-and-providers.md) | M0 三层动态模型配置（内置目录、`/v1/models` 动态发现 Ollama/LM Studio/vLLM/OpenAI 兼容网关、`models.json` 与 `models.d/*.json` 叠加）、关闭思考（`off`）与 6 档思考级别（`minimal` 至 `max`）、按模型能力收窄档位，以及 `kiana auth`。 |
+| [国际化（i18n）](i18n.md) | `ui.locale` 展示层语言与动态区 `output_language` 模型回答语言两套机制，以及内置与自定义语言包的加载和回退。 |
+
+### 安全与权限
+
+| 页面 | 这页讲什么 |
+| --- | --- |
+| [权限与审批](permissions.md) | 权限模式、工具动作分类、规则语法、审批交互、规则持久化与项目信任；回答“这次调用允不允许”。 |
+| [沙箱与执行隔离](sandbox.md) | 沙箱策略与后端（bubblewrap / Landlock / seatbelt）、`workspace-write` / `read-only`、网络限制与 fail-closed 行为；回答“允许之后在什么环境里执行”。 |
+| [Hooks（钩子）](hooks.md) | 用 settings 配置 15 类生命周期事件的命令、HTTP 或 Prompt handler，以及相关的权限、执行和排查方式。当前会话没有 `/hooks` 状态面板。 |
+
+### 能力
+
+| 页面 | 这页讲什么 |
+| --- | --- |
+| [内置工具](tools.md) | `read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls` 的行为与默认激活状态，工具选择和过滤规则，Web 工具，以及工具审批与沙箱的关系。 |
+| [MCP 服务器](mcp.md) | 用 `kiana mcp` 管理 MCP 服务器、`mcp.json` 的字段与作用域、stdio 与 Streamable HTTP 两种传输、OAuth 登录，以及 MCP 子进程的沙箱与环境变量规则。 |
+| [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
+| [子代理](subagents.md) | 子代理集群、可编辑 `RoleCharter`、Git Worktree 隔离、运行期热编辑 DAG 工作流与后台任务权限收窄边界。 |
+| [项目指令](project-instructions.md) | `AGENTS.md` / `CLAUDE.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context` 与 Context X-Ray。 |
+| [持久记忆](memory.md) | 作用域、召回与写入审批。用 `memory.enabled` 或 `--memory` 启用，用 `/memory` 或 `kiana memory` 管理已有条目。 |
+| [Web 抓取与搜索](web.md) | `web_fetch` 和 `web_search` 的用法、搜索凭据与权限规则。 |
+
+### 运行方式
+
+| 页面 | 这页讲什么 |
+| --- | --- |
+| [无头模式（`-p`、`--mode json`、RPC）](headless.md) | 在脚本、CI 和官方三语言 SDK（Rust / TypeScript / Python）中非交互运行：`-p` 文本输出、`stream-json` JSONL 协议、`--mode rpc`、结构化输出、权限回调与标准化 CI 退出码。 |
+| [Daemon 事件服务（`--serve`）](daemon.md) | 用 `kiana --serve` 或 `kiana-host --protocol http` 把会话事件暴露成本机回环服务：启动参数、Bearer Token、SSE/WebSocket/REST 端点与控制面安全边界。 |
+
+### 运维
+
+| 页面 | 这页讲什么 |
+| --- | --- |
+| [遥测、离线与外部服务](telemetry-and-offline.md) | Kiana 会访问哪些外部服务、安装遥测与 `enableAnalytics` 分别控制什么、`/share` 查看器链接如何生成，以及离线模式与 OpenTelemetry 导出。 |
+| [故障排查](troubleshooting.md) | 按“现象 → 原因 → 处理”整理启动、权限、沙箱、MCP、外部 Host、IDE 与磁盘/日志问题，以及 `kiana doctor --bundle` 诊断包流程。 |
+
+## 能力状态速览
+
+产品能力的当前状态和验收范围集中在[产品验收](../product/acceptance.md)。本页只负责用户操作入口，不重复维护另一份能力状态表。
+
+## 主题重叠与合并指引
+
+有些主题会跨多页出现。为避免重复维护，下表给出“先看哪页、再看哪页”的顺序；各页面仍然保留，不合并删除。
+
+| 你可能在找 | 先看（权威页） | 再看（细节或交叉主题） |
+| --- | --- | --- |
+| 所有 flag、子命令、退出码 | [CLI 参考](cli.md) | 各专题页只给常用示例，不重复完整清单 |
+| 设置键、文件优先级、项目信任 | [设置](settings.md) | [权限](permissions.md)、[Hooks](hooks.md)、[模型与 provider](models-and-providers.md) 只讲本主题键的语义 |
+| 权限规则与沙箱边界 | [权限与审批](permissions.md) | [沙箱与执行隔离](sandbox.md)；两者独立，推荐同时开启 |
+| 内置工具行为与工具审批 | [内置工具](tools.md) | [权限与审批](permissions.md) 负责动作分类与规则；[MCP](mcp.md) 负责 `mcp` 类工具 |
+| 终端与会话 | [交互模式](interactive-mode.md) | [会话、分支与恢复](sessions.md)介绍会话的存储与恢复 |
+| VS Code 和外部编辑器 | [IDE 集成](ide.md) | [MCP 服务器](mcp.md)提供通用 MCP 配置 |
+| 非交互运行、事件协议与 SDK | [无头模式](headless.md) | [Daemon 事件服务](daemon.md) 讲 `--serve` 的端点和通道；SDK 细则见各语言 README |
+| `/share` 的导出内容与会话行为 | [会话、分支与恢复](sessions.md) | [遥测、离线与外部服务](telemetry-and-offline.md) 讲查看器 URL 与外部服务端点 |
+| 上下文压缩 | [会话、分支与恢复](sessions.md) | [Hooks](hooks.md) 介绍压缩钩子 |
+| 遥测、离线与外部服务 | [遥测、离线与外部服务](telemetry-and-offline.md) | [设置](settings.md) 提供相关键的索引，[CLI 参考](cli.md) 提供 `--offline` 等 flag |
+| 出问题时的症状排查与诊断包 | [故障排查](troubleshooting.md) | [快速开始](getting-started.md) 与 [CLI 参考](cli.md#诊断) 讲 `kiana doctor --bundle` |
+
+## 限制与排查
+
+- **文档与程序不一致**：命令行 flag、settings key、环境变量和斜杠命令均以当前代码与 `kiana --help` 为准。
+- **沙箱平台差异**：Linux 使用 bubblewrap / Landlock，macOS 支持 seatbelt 后端验证路径，Windows 无原生 OS 沙箱后端时按 fail-closed 报告 `Unsupported`；详情见 [沙箱与执行隔离](sandbox.md)。
+- **离线与品牌隔离**：未配置 `KIANA_API_BASE_URL` 时不会访问任何外部托管域名；本地模型（如 Ollama / LM Studio / vLLM）可完全离线运行。
+
+## 相关页面
+
+- [快速开始](getting-started.md)
+- [交互模式（TUI）](interactive-mode.md)
+- [VS Code 扩展与外部 IDE 集成](ide.md)
+- [CLI 参考](cli.md)
+- [模型与 provider](models-and-providers.md)
+- [故障排查](troubleshooting.md)

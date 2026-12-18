@@ -2,14 +2,14 @@
 //!
 //! 另含 `ReadonlyFooterDataProvider` trait：TS 的 `types.ts` 从 `footer-data-provider.ts`
 //! （`kiana-resources`，L10）导入该只读接口，而本 crate 是 L7，无法反向依赖。接口上移到这里，
-//! `kiana-resources::FooterDataProvider` 实现它（`ARCHITECTURE.md` §3.5）。
+//! `kiana-resources::FooterDataProvider` 实现它（`docs/wiki/reference/ARCHITECTURE.md` §3.5）。
 //!
 //! # 同步性
 //!
-//! [`ExtensionUiContext`] 是 `Send + Sync`（`ARCHITECTURE.md` §5.2 冻结）。它的异步方法返回
+//! [`ExtensionUiContext`] 是 `Send + Sync`（`docs/wiki/reference/ARCHITECTURE.md` §5.2 冻结）。它的异步方法返回
 //! 非 `Send` 的 [`LocalBoxFuture`]：实现跑在 TUI 单线程上，返回值里可能含
 //! `!Send` 的 `Component`。传入的每个回调都带 `+ Send + Sync`，
-//! 因为实现（`kiana-interactive`/`kiana-server`）存储在 `Send + Sync` 的 trait 对象里。
+//! 因为实现存储在 `Send + Sync` 的 trait 对象里。
 //!
 //! # 这个文件负责什么
 //!
@@ -17,7 +17,7 @@
 //! **全部契约类型**：对话框/组件选项结构体、回调类型别名，以及 [`ExtensionUiContext`] 与
 //! [`ReadonlyFooterDataProvider`] 两个 trait。这里没有 UI 行为实现、I/O 或运行时状态；
 //! 仅有 `WidgetPlacement::as_str` 与四个固定调试输出的手写 `Debug` 实现。真正行为在
-//! `kiana-extensions`（no-op UI、`UiPromptContext` 包装与 JS 桥）、`kiana-interactive`（TUI）、
+//! `kiana-extensions`（no-op UI、`UiPromptContext` 包装与 JS 桥）、
 //! `kiana-server`（RPC）与 `kiana-tools`（无 UI 占位实现）中。
 //!
 //! # 文件结构
@@ -34,10 +34,7 @@
 //!
 //! # 一次调用经过哪里
 //!
-//! 交互式实现（`kiana-interactive` 的 `InteractiveUiContext`）把大多数同步 setter 变成
-//! `UiMessage::Request` 发给 TUI 线程后立即返回；异步对话框（select/confirm/input/editor/
-//! custom）额外登记一个 oneshot responder，在用户应答时解析（带 opts 的
-//! select/confirm/input 还响应 `signal` 取消与 `timeout` 到期），通道断开时退回默认值。
+//! Codex 终端客户端通过 Kiana 的 RPC 实现与扩展交互。
 //! RPC 实现把 select/confirm/input/editor 改写成 JSON 请求并等待对端响应；notify 与部分
 //! setter 只写出记录，custom、主题查询和其余 setter 直接返回默认值或 no-op。print/json 模式安装 `kiana-extensions`
 //! 的进程级 no-op 上下文，其返回值就是各方法文档中的“无 UI 时”结果。
@@ -48,8 +45,8 @@
 //!   `None`/`false` 表达失败。
 //! - 异步方法返回 `LocalBoxFuture`（非 `Send`），必须在单线程 `LocalSet` 上 poll；
 //!   不要把它交给 `tokio::spawn`（编译期即要求 `Send`）。
-//! - `ExtensionUiContext::theme` 返回借用 `&Theme` 而不是 `Arc<Theme>`：实现必须保证该
-//!   引用在借用期内有效。三个生产实现都把用到的 `Arc` 存入进程级历史表。
+//! - `ExtensionUiContext::theme` 返回共享所有权的 `Arc<Theme>`：每次读取当前全局主题，
+//!   主题切换/重载后旧 `Arc<Theme>` 随即按引用计数释放，无需进程级历史表缓存。
 //! - [`ReadonlyFooterDataProvider::get_extension_statuses`] 返回当前扩展状态的独立快照，
 //!   JS 的只读状态表在每次读取时取得新快照。
 //! - 这些类型被 `kiana-tools`/`kiana-extensions`/`kiana-interactive`/`kiana-server`/
@@ -332,7 +329,7 @@ pub enum WidgetPlacement {
 impl WidgetPlacement {
     /// TS 的字面量（`"aboveEditor"` / `"belowEditor"`）。
     ///
-    /// 本类型不在 serde 面上（[`ExtensionWidgetOptions`] 是 UI 选项，`ARCHITECTURE.md` §4.3
+    /// 本类型不在 serde 面上（[`ExtensionWidgetOptions`] 是 UI 选项，`docs/wiki/reference/ARCHITECTURE.md` §4.3
     /// 不为 UI 选项提供 serde），该方法给需要线上字面量的调用方（以及测试）使用。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -527,7 +524,7 @@ pub type HeaderFactory =
 /// `ExtensionUiContext::custom` 的 `done(result)` 回调。
 ///
 /// TS 的 `done: (result: T) => void`。`T` 被擦除为 `Box<dyn Any + Send>`，调用方
-/// `downcast`（`ARCHITECTURE.md` §5.2 记录的偏离：trait 方法不能有泛型参数）。
+/// `downcast`（`docs/wiki/reference/ARCHITECTURE.md` §5.2 记录的偏离：trait 方法不能有泛型参数）。
 ///
 /// 调用 `done` 是完成 `ExtensionUiContext::custom` 的正常途径；交互式实现按请求 token
 /// 取走 responder，重复调用 `done` 不会二次解析。宿主销毁（UI 模式已无法升级）时会以
@@ -608,7 +605,7 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 
 /// 扩展请求交互式 UI 的上下文。
 ///
-/// TS: `types.ts#ExtensionUIContext`。Rust 名按 `ARCHITECTURE.md` §5.2 冻结为
+/// TS: `types.ts#ExtensionUIContext`。Rust 名按 `docs/wiki/reference/ARCHITECTURE.md` §5.2 冻结为
 /// `ExtensionUiContext`（不是 `ExtensionUIContext`）。
 ///
 /// TS 的两个 `setWidget` 重载折叠为一个接收 [`WidgetContent`] 的方法（调用点的
@@ -814,11 +811,10 @@ pub trait ExtensionUiContext: Send + Sync {
 
     /// 当前用于样式化的主题。TS 的只读属性 `theme`。
     ///
-    /// 返回借用而不是 `Arc`：实现必须保证引用在 `&self` 借用期内有效。三个生产实现
-    /// （`kiana-extensions` 的 no-op、`kiana-interactive`、`kiana-server`）都把用到的
-    /// `Arc<Theme>` 保存在进程级历史表里，因此主题切换后旧引用也不会悬空。
+    /// 返回共享所有权的 `Arc<Theme>`：调用方可像 `&Theme` 一样通过 `Deref` 访问方法，
+    /// 主题切换/重载后被替换的旧主题不再被任何静态历史表滞留，随引用归零立即释放。
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &Theme;
+    fn theme(&self) -> Arc<Theme>;
 
     /// 所有可用主题的名字与路径。TS: `getAllThemes()`；无 UI 时空数组。
     #[cfg(feature = "tui")]

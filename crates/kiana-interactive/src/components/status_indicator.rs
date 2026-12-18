@@ -9,7 +9,7 @@
 //! TS 里 `StatusIndicator extends Loader`，四个子类是它的子类。Rust 没有继承，改为
 //! [`StatusIndicator`] trait + 共享 [`Loader`] 的四个具体类型。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - trait [`StatusIndicator`]（`kind` / `set_message` / `render_in_border` /
 //!   `render_spinner_in_border` / `dispose` / `set_indicator` / `set_timer` /
@@ -33,15 +33,11 @@
 //!
 //! # 生命周期与调用方
 //!
-//! 1. 交互模式在收到 Agent 事件（`interactive_mode/events.rs` 的 `AutoRetryStart`、
-//!    `SummarizationRetryScheduled` 等）或执行命令（`commands/session.rs` 的分支摘要）时
-//!    构造具体指示器，存进 `InteractiveModeInner::active_status_indicator`（类型固定为
-//!    `Box<dyn StatusIndicator>`）。
+//! 1. 宿主根据当前操作或重试事件构造 `Box<dyn StatusIndicator>`。
 //! 2. 编辑器启用 `embed_working_status` 时，`CustomEditor` 渲染顶边框会调用
 //!    [`StatusIndicator::render_in_border`]；空间不足时改用
 //!    [`StatusIndicator::render_spinner_in_border`]。更换编辑器时
-//!    `interactive_mode/extension_ui/widgets.rs` 通过共享单元格把**同一个实例**重新挂到
-//!    新编辑器或状态栏，两条路径操作的是同一对象。
+//!    宿主可将同一实例挂到新编辑器或状态栏。
 //! 3. 清除时调用 [`StatusIndicator::dispose`]：Loader 停止动画计时，Retry 还会 dispose
 //!    内部倒计时。
 //!
@@ -308,7 +304,7 @@ pub struct WorkingStatusIndicator {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkingMotion {
+pub enum WorkingMotion {
     Animated,
     Reduced,
     TextOnly,
@@ -359,7 +355,7 @@ impl WorkingStatusIndicator {
     }
 
     /// A fixed-width wave keeps the label still while work is in progress.
-    pub(crate) fn for_session(
+    pub fn for_session(
         request_render: RequestRenderCallback,
         message: &str,
         indicator: Option<&WorkingIndicatorOptions>,
@@ -724,7 +720,7 @@ impl CompactionStatusIndicator {
     /// `constructor(ui, reason, colorFn?)`。
     ///
     /// 三种 reason 对应三条逐字文案（manual/threshold/overflow；见模块文档与
-    /// `spec/ca-interactive-components.md` §2.24 的消息表），spinner/message 的着色规则
+    /// `docs/wiki/reference/spec/ca-interactive-components.md` §2.24 的消息表），spinner/message 的着色规则
     /// 与 [`WorkingStatusIndicator::new`] 相同：给了 `color_fn` 就两处都用，否则
     /// spinner `accent`、message `muted`。
     pub fn new(
@@ -898,9 +894,7 @@ impl Component for BranchSummaryStatusIndicator {
 /// `class IdleStatus implements Component`：两行满宽空格，保持编辑器高度。
 ///
 /// 不实现 [`StatusIndicator`]：它是"没有指示器"时的占位。清除一个**非内嵌**指示器时，
-/// 宿主在 regular 模式 + `clearOnShrink` 下会往状态容器里补一个 `IdleStatus`
-/// （见 `interactive_mode/extension_ui/widgets.rs` 的 `clear_status_indicator`），
-/// 用两行空格顶住高度，避免界面收缩产生跳变。
+/// 宿主可添加 `IdleStatus` 以两行空格保留高度。
 #[derive(Default)]
 pub struct IdleStatus;
 

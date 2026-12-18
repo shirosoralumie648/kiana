@@ -42,7 +42,7 @@ const DEFAULT_MAX_ENTRIES: u64 = 50_000;
 const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 
-/// `listFiles` 的可选参数；缺省值与 docs/protocol.md 的说明一致。
+/// `listFiles` 的可选参数；缺省值与 docs/wiki/reference/control-protocol-v3.md 的说明一致。
 ///
 /// 通常经 [`Options::from_json`] 构造：它把缺失字段填成默认值，并对计数/数组字段的类型错误返回 `EINVAL`。
 /// 字段本身不做范围校验，例如 `max_entries = 0` 会让遇到的第一个条目就触发 `truncated`。

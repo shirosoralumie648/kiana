@@ -5,7 +5,7 @@
 //! chunk size 1/2/3/7/random）。
 //!
 //! TS 按 UTF-16 码元切分且可能拆开代理对；Rust 的 `&str` 无法表示半个代理对
-//! （ARCHITECTURE.md §4.6），因此调用方按字符切分（切分点永远落在码点边界）。
+//! （docs/wiki/reference/ARCHITECTURE.md §4.6），因此调用方按字符切分（切分点永远落在码点边界）。
 
 use serde_json::{Map, Number, Value};
 

@@ -1,0 +1,139 @@
+//! A client can view its own desk and send literal conversation text. There
+//! is deliberately no command interpreter, focus change or project tool API.
+use super::*;
+use crate::personal_home::portfolio;
+
+impl AgentSession {
+    fn client_desk(&self) -> Result<std::path::PathBuf, String> {
+        if !self.on_pm_home() {
+            return Err("请先回到个人工作台首页。".into());
+        }
+        self.core
+            .with_session(portfolio::desk_root)
+            .ok_or_else(|| "工作台不可用。".into())
+    }
+
+    /// Only the local, persistent personal desk can run a team.
+    pub fn work_office(&self) -> Result<crate::personal_home::team::Office, String> {
+        Ok(crate::personal_home::team::Office::new(
+            self.clone(),
+            self.client_desk()?,
+        ))
+    }
+
+    /// The local client may show recent, successfully indexed desk replies.
+    /// This display list is independent of the much smaller provider context.
+    pub fn desk_conversation(&self) -> Result<Vec<(String, String)>, String> {
+        self.client_desk()?;
+        Ok(self.core.with_session(history::recent))
+    }
+
+    /// Snapshot limited to registered projects, current receipts and display
+    /// preferences. It never returns the profile, workspace or provider keys.
+    pub fn desk_overview(&self) -> Result<JsonValue, String> {
+        let root = self.client_desk()?;
+        portfolio::overview(&root)
+    }
+
+    /// A literal, local turn in the existing Personal PM Home. Bypass the
+    /// navigation layer so a client can never start a focused Work by number.
+    pub async fn prompt_at_desk(&self, text: String) -> Result<String, String> {
+        let before = self.client_desk()?;
+        if self.is_streaming() || self.is_compacting() {
+            return Err("工作台正忙。".into());
+        }
+        let text = text.trim();
+        if text.is_empty()
+            || text.len() > 16_384
+            || text.starts_with(['/', ':', '!'])
+            || text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Err("请输入普通文字。工作台网页不接受命令。".into());
+        }
+        let session = self.session_id();
+        let anchor = self
+            .core
+            .with_session(|m| m.get_leaf_id().map(str::to_owned));
+        self.core
+            .prompt(
+                text.into(),
+                PromptOptions {
+                    expand_prompt_templates: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| "本次请求未完成，请检查本机模型和会话。")?;
+        if session != self.session_id() || before != self.client_desk()? {
+            return Err("工作台已切换，请重新连接。".into());
+        }
+        self.core
+            .with_session(|m| history::final_text(m, anchor.as_deref()))
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| "没有收到完整答复，请核对当前派工和本机模型。".into())
+    }
+}
+
+impl AgentSession {
+    pub fn requests_agenda(text: &str) -> bool {
+        agenda::requested(text)
+    }
+
+    pub(crate) fn personal_agenda(&self, args: &[&str]) -> Result<String, String> {
+        agenda::command(&self.client_desk()?, args)
+    }
+
+    pub fn desk_agenda(&self, owner: &str) -> Result<JsonValue, String> {
+        agenda::editor(&self.client_desk()?, owner)
+    }
+
+    pub fn edit_desk_agenda(
+        &self,
+        owner: &str,
+        version: u32,
+        change: crate::personal_home::AgendaEdit,
+    ) -> Result<(), String> {
+        agenda::edit(&self.client_desk()?, change, Some((owner, version))).map(|_| ())
+    }
+
+    /// The optional local editor calls this only after an explicit user action.
+    pub fn desk_memory(&self, owner: &str) -> Result<JsonValue, String> {
+        crate::personal_home::memory::editor(&self.client_desk()?, owner)
+    }
+
+    /// Update exactly one local topic. A missing value is an explicit deletion.
+    pub fn edit_desk_memory(
+        &self,
+        owner: &str,
+        version: u64,
+        topic: &str,
+        value: Option<(&str, Option<u16>)>,
+    ) -> Result<(), String> {
+        let root = self.client_desk()?;
+        let days;
+        let args: &[&str] = match value {
+            None => &["forget", topic],
+            Some((text, None)) => &["set", topic, text],
+            Some((text, Some(ttl))) => {
+                days = ttl.to_string();
+                &["until", &days, topic, text]
+            }
+        };
+        crate::personal_home::memory::change(&root, args, Some((owner, version))).map(|_| ())
+    }
+
+    /// Apply the two bounded presentation choices to the reviewed local profile.
+    pub fn edit_desk_preferences(
+        &self,
+        owner: &str,
+        version: u64,
+        report: crate::personal_home::ReportStyle,
+        inbox: u8,
+    ) -> Result<(), String> {
+        crate::personal_home::apply_shared(&self.client_desk()?, owner, version, report, inbox)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}

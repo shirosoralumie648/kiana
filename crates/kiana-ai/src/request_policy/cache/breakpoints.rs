@@ -1,3 +1,5 @@
+//! 在请求发送前应用缓存断点策略，同时统计载荷中已有的断点，防止重复插入。
+
 use serde_json::{Map, Value, json};
 
 use super::CacheSemantics;

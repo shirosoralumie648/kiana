@@ -3,7 +3,7 @@
 //! MCP（Model Context Protocol）客户端扩展的全部实现；TS 目录
 //! `packages/coding-agent/src/extensions/mcp/`。各 TS `*.lazy.ts` 的动态 import 包装并入同名
 //! 模块（`runtime.lazy.ts`/`cli.lazy.ts` 的 `loadMcpRuntime`/`loadMcpCommand` 并入
-//! `runtime.rs`/`cli.rs`，见两文件头与 `spec/ca-builtin-extensions.md` §1.5）。
+//! `runtime.rs`/`cli.rs`，见两文件头与 `docs/wiki/reference/spec/ca-builtin-extensions.md` §1.5）。
 //!
 //! # 这个模块解决什么问题
 //!

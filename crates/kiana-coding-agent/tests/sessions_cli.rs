@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use filetime::{FileTime, set_file_mtime};
 use kiana_core::file_lock::FileLock;
-use ops_support::{Workspace, code, json_output, session};
+use ops_support::{Workspace, code, json_output, session, session_for_cwd};
 
 const DATE: &str = "2026-01-01T00:00:00.000Z";
 
@@ -43,7 +43,7 @@ fn sessions_list_uses_the_configured_directory_and_environment_override() {
 fn sessions_list_json_is_stable() {
     let workspace = Workspace::new();
     let path = workspace.project_sessions().join("session.jsonl");
-    session(&path, "s1", DATE, 1);
+    session_for_cwd(&path, "s1", DATE, 1, &workspace.cwd);
     set_file_mtime(&path, FileTime::from_unix_time(1_767_225_600, 0)).unwrap();
     let first = workspace.run(&["sessions", "list", "--json"]);
     let second = workspace.run(&["sessions", "list", "--json"]);
@@ -51,6 +51,11 @@ fn sessions_list_json_is_stable() {
     assert_eq!(first.stdout, second.stdout);
     let mut report = json_output(&first);
     report[0]["path"] = "$PROJECT/session.jsonl".into();
+    assert_eq!(report[0]["sizeBytes"], fs::metadata(&path).unwrap().len());
+    // Normalize only the per-run temp directory in the snapshot byte count.
+    let encoded = kiana_json::stringify(&serde_json::json!(&workspace.cwd));
+    report[0]["sizeBytes"] =
+        (fs::metadata(&path).unwrap().len() - encoded.len() as u64 + 16).into();
     insta::assert_snapshot!("list_json", kiana_json::js_object::stringify(&report));
 }
 
@@ -58,7 +63,7 @@ fn sessions_list_json_is_stable() {
 fn sessions_list_all_isolates_corrupt_and_unreadable_files() {
     let w = Workspace::new();
     let dir = w.project_sessions();
-    session(&dir.join("ok.jsonl"), "s1", DATE, 3);
+    session_for_cwd(&dir.join("ok.jsonl"), "s1", DATE, 3, &w.cwd);
     let second = w.agent.join("sessions/--secondary--");
     fs::create_dir_all(&second).unwrap();
     fs::write(second.join("bad.jsonl"), b"junk").unwrap();
@@ -164,7 +169,7 @@ fn sessions_repair_refuses_active_writer() {
 fn sessions_commands_skip_invalid_settings_and_migration() {
     let w = Workspace::new();
     let path = w.project_sessions().join("legacy.jsonl");
-    let original = session(&path, "old", DATE, 1);
+    let original = session_for_cwd(&path, "old", DATE, 1, &w.cwd);
     fs::write(w.agent.join("settings.json"), "{").unwrap();
     code(&w.run(&["sessions", "list"]), 0);
     code(&w.run(&["sessions", "doctor"]), 0);
@@ -184,7 +189,7 @@ fn session_commands_ignore_paths_and_retention_from_untrusted_projects() {
     let old_bytes = fs::read(&old).unwrap();
     let victim = workspace.root().join("victim").join("victim.jsonl");
     for (path, id) in [(&local, "local"), (&victim, "victim")] {
-        let mut bytes = session(path, id, DATE, 3);
+        let mut bytes = session_for_cwd(path, id, DATE, 3, &workspace.cwd);
         bytes.extend(b"{\n");
         fs::write(path, bytes).unwrap();
     }
@@ -255,7 +260,7 @@ fn sessions_subcommand_help() {
 
 fn old_session(workspace: &Workspace, name: &str) -> std::path::PathBuf {
     let path = workspace.project_sessions().join(format!("{name}.jsonl"));
-    session(&path, name, DATE, 3);
+    session_for_cwd(&path, name, DATE, 3, &workspace.cwd);
     set_file_mtime(&path, FileTime::from_unix_time(1_000, 0)).unwrap();
     path
 }
@@ -431,7 +436,10 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
     assert!(default_interactive_continuity(AppMode::Json, false, false, false, &w.agent).is_none());
     let serve = default_interactive_continuity(AppMode::Rpc, true, false, false, &w.agent)
         .expect("serve mode must default to continuity");
-    assert!(serve.work && serve.acceptance);
+    assert!(serve.work && serve.acceptance && serve.background);
+    let pm =
+        default_interactive_continuity(AppMode::Interactive, true, false, false, &w.agent).unwrap();
+    assert!(pm.work && pm.acceptance && pm.background && !pm.execution);
 
     let kiana = w.command();
     let mut pty = std::process::Command::new("script");
@@ -456,4 +464,34 @@ fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
     for dir in ["executions", "background", "work", "acceptance"] {
         assert!(!continuity.join(dir).exists());
     }
+}
+
+#[test]
+fn project_list_and_repairs_check_the_header_even_when_default_directories_collide() {
+    let w = Workspace::new();
+    let local = w.root().join("a-b");
+    let other = w.root().join("a/b");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let sessions = kiana_session_core::session_manager::get_default_session_dir_path(
+        local.to_str().unwrap(),
+        w.agent.to_str().unwrap(),
+    );
+    let local_file = std::path::Path::new(&sessions).join("local.jsonl");
+    let foreign_file = std::path::Path::new(&sessions).join("foreign.jsonl");
+    session_for_cwd(&local_file, "local", DATE, 3, &local);
+    let mut foreign = session_for_cwd(&foreign_file, "foreign", DATE, 3, &other);
+    foreign.extend(b"{\n");
+    fs::write(&foreign_file, &foreign).unwrap();
+    let invoke = |args: &[&str]| ops_support::run(w.command().current_dir(&local).args(args));
+    let list = json_output(&invoke(&["sessions", "list", "--json"]));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], "local");
+    let all = json_output(&invoke(&["sessions", "list", "--all", "--json"]));
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    let diagnosis = invoke(&["sessions", "doctor"]);
+    code(&diagnosis, 0);
+    assert!(!String::from_utf8_lossy(&diagnosis.stdout).contains("foreign.jsonl"));
+    code(&invoke(&["sessions", "repair", "--apply"]), 0);
+    assert_eq!(fs::read(foreign_file).unwrap(), foreign);
 }

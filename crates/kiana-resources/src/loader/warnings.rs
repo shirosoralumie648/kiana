@@ -6,7 +6,7 @@
 //! `collectPackageInstallWarnings` / `mergeExtensionWarnings` / `isBuiltinExtension` /
 //! `omitReplacedExtensions`。
 //!
-//! 两条「解析失败」语义在此**刻意不同**（`spec/ca-resources.md` §8.4 第 10 条）：
+//! 两条「解析失败」语义在此**刻意不同**（`docs/wiki/reference/spec/ca-resources.md` §8.4 第 10 条）：
 //! [`collect_extension_package_warnings`] 用 `JSON.parse` 等价物，坏 JSON **返回错误**；
 //! 包管理的 `read_kiana_manifest` 对同一文件返回 `None`。不要统一。
 //!

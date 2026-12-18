@@ -1,0 +1,79 @@
+{
+  "name": "kiana-vscode",
+  "displayName": "Kiana",
+  "description": "在集成终端里使用 Kiana Agent，或让 Work 的个人项目经理协调任务。",
+  "version": "0.1.0",
+  "publisher": "kiana",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shirosoralumie648/kiana.git",
+    "directory": "desktop"
+  },
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "main": "./extension.js",
+  "files": ["extension.js", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/extension.test.js",
+    "package": "vsce package --no-dependencies"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "kiana.openAgent",
+        "category": "Kiana",
+        "title": "打开 Agent",
+        "enablement": "isWorkspaceTrusted && workspaceFolderCount > 0"
+      },
+      {
+        "command": "kiana.openWork",
+        "category": "Kiana",
+        "title": "打开 Work（个人 PM）",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "kiana.openProjectWork",
+        "category": "Kiana",
+        "title": "打开项目 Work",
+        "enablement": "isWorkspaceTrusted && workspaceFolderCount > 0"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "kiana.openAgent",
+          "when": "view == workbench.explorer.fileView && isWorkspaceTrusted",
+          "group": "kiana@1"
+        },
+        {
+          "command": "kiana.openWork",
+          "when": "view == workbench.explorer.fileView && isWorkspaceTrusted",
+          "group": "kiana@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Kiana",
+      "properties": {
+        "kiana.executablePath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Kiana 可执行文件的绝对路径。留空时，从扩展宿主的 PATH 查找 kiana。"
+        },
+        "kiana.model": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "启动模型，格式为渠道/模型名，例如 opencode-go/glm-5.3。留空时沿用 Kiana 配置。"
+        }
+      }
+    }
+  }
+}

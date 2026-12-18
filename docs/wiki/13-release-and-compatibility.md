@@ -1,0 +1,137 @@
+# 发布、版本与兼容性
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
+| 负责维护者 | 发布负责人协调流程；CLI 与原生终端、Host、兼容客户端、VS Code 扩展和 SDK 维护者分别维护自己的版本及工件 |
+| 最后核对 | 2026-12-18 |
+| 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
+
+## 本版交付范围
+
+[下载 v0.1.0](https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0) · [安装与核验](user/getting-started.md#1-安装) · [变更记录](../../CHANGELOG.md)
+
+这次发行包括四个平台的 CLI、跨平台 VS Code 扩展、两份安装脚本、许可文件、版本摘要和三份 CycloneDX SBOM。Rust、Python 与 TypeScript SDK 以标签中的源码为准。此流程不会向 crates.io、PyPI、npm 或 VS Code Marketplace 推送包。
+
+| 系统与架构 | 文件 |
+| --- | --- |
+| Linux x86_64 | `kiana-v0.1.0-linux-x86_64.tar.gz` |
+| macOS Apple 芯片 | `kiana-v0.1.0-macos-aarch64.tar.gz` |
+| macOS Intel | `kiana-v0.1.0-macos-x86_64.tar.gz` |
+| Windows x86_64 | `kiana-v0.1.0-windows-x86_64.zip` |
+| VS Code | `kiana-vscode-0.1.0.vsix`，需要另装 CLI |
+
+平台归档中的 `kiana` 自带 Agent 和 Work。另有 `kiana-rpc`、`kiana-host`、显式兼容模式使用的 `kiana-codex`、两套许可说明、固定的兼容客户端源码版本与本版更新摘要。原生桌面原型不在本次发行范围。
+
+**v0.1.0 使用 GitHub 构建证明和 SHA256。** 本版没有长期 Ed25519 更新密钥、Apple Developer ID 公证或 Windows Authenticode 签名。私有镜像、源码构建或手动复制的程序有各自的信任来源。不要把本页的流程说明当作某次运行成功的凭据。
+
+## Personal PM 本地数据兼容
+
+普通工作台写入的项目组合继续使用 v5。首次写入团队派工单时升到 v6，增加可核对的 `assignment` 和成员工具上限。[团队文件](16-work-teams.md)单独维护 v1 和 v2。首次排入 `staff` 请求时写入限定范围的 `planning`，团队文件升到 v2。打开技能列表、手动建组和只读查看本地交接不触发迁移。旧程序不能处理 v2 团队请求，删除最后一轮也不会自动降级。只创建团队或运行纯文字流程不需要升级项目组合。升级前要备份用户的 `personal-pm` 和会话目录，同时停用旧客户端写入。新程序可读取项目组合 v1 到 v6，第一次成功修改才会迁移旧数据。已移出旧清单的远端提议编号无法补回。回退需使用升级前的副本，新增章程和变更后的派工不能直接降版。原始 Work 账本仍由项目管理。参见[数据边界与版本表](08-data-and-memory.md)。
+
+新版接单可以在项目会话中留下[本地答复记录](08-data-and-memory.md#work-数据)，该答复机制本身不改变项目组合版本。旧记录缺少答复时，`work result` 会拒绝读取。备份原项目会话时按含敏感数据的文件处理。网页启动选项 `--project-dir` 也会授权本次链接按需读取相应项目的已验收答复。
+
+`work report <别名>` 与网页的“核对项目版本”会写入本机项目组合。`siteCheck` 是带时间的版本对照，不能替代已有的验收或用于自动放行。命令行的模型登录引导使用 `kiana auth login`。旧客户端依赖的 SDK 错误文本和 RPC 响应格式继续保留。
+
+跨项目的 `--after` 接单要求能核对直接前置的确切 Git 版本。此前只依赖验收顺序的流程，应把缺席上游的路径作为本次命令的 `--source-dir`。旧回执缺少确切版本时，需要重新验收上游。目录不会写入项目组合。派工与批次的 JSON 输出新增 `sourceProjects` 别名列表，批次可能报告 `check_upstream`。用法见[跨项目复核](user/agent-and-work.md#让集成检查等待上游交付)。
+
+网关模型发现缓存使用 `gateway:v2` 身份。旧缓存不会按相同地址直接复用。可在联网时按当前身份重新发现。安装包无需单独部署浏览器资源，个人工作台网页随 CLI 编译。该界面不增加公网监听、远端控制能力或通用主机协议路由。
+
+## 版本一致性
+
+以根 `Cargo.toml` 的 `workspace.package.version` 为程序版本。所有成员必须以相同版本出现在 `Cargo.lock`。同步修改 `desktop/package.json`、`sdks/python/pyproject.toml`、`sdks/typescript/package.json` 和 TypeScript 锁文件的两处根版本。包版本和协议协商版本分别演进。
+
+[`release.py`](../../scripts/release.py) 以 `v主版本.次版本.补丁` 为标签，允许 `-rc.1` 等预发行后缀。后缀只进入标签、归档名和版本摘要。扩展与 CLI 继续报告三段式包版本。根 `CHANGELOG.md` 需要唯一、非空、与完整标签对应的二级标题。发布只提取这一节，避免把开发记录或旧版本说明带进压缩包。
+
+## 当前发布流程
+
+维护者在仓库根目录操作。下面使用 `v0.1.0` 演示命名，发布新版本时改用尚未占用的版本号。不要移动或重建已公开的标签。
+
+1. **检查提交。** 先合入要发行的功能，更新各包的版本、变更记录、当前安装示例和本页平台表。用 Python 3.11 以上版本检查。修正锁文件差异并提交，确保没有未跟踪的构建输入或未提交的修复。
+
+   ```bash
+   tag=v0.1.0
+   python3 -B scripts/release.py check --tag "$tag"
+   python3 -B -m unittest discover -s scripts -p 'test_release*.py' -v
+   python3 -B scripts/check_release_artifacts.py --self-test
+   cargo check --locked --workspace --all-targets
+   git status --short
+   git ls-remote origin "refs/tags/$tag"
+   ```
+
+2. **构建候选版。** 把选定提交推到同名候选分支。两个独立的工作流分别测试源码与构建文件，候选分支没有发布权限。
+
+   ```bash
+   sha=$(git rev-parse HEAD)
+   git push origin "$sha:refs/heads/release/$tag"
+   gh run list --commit "$sha"
+   ```
+
+   [gate-check.yml](../../.github/workflows/gate-check.yml) 负责静态检查、Rust 测试、平台沙箱、安装器、SDK、真实终端和依赖审计。Linux 验证任务在干净的检出中生成 G0 记录和证据。仓库只跟踪门禁依赖图与声明，程序输出的历史日志不能证明当前版本已通过。
+
+   [release.yml](../../.github/workflows/release.yml) 核对版本和上游源码，逐平台检查三个程序的版本、兼容客户端参数和归档内容。扩展独立运行测试并生成 VSIX。收齐文件后，脚本生成 `SHA256SUMS` 和 `manifest.json`，把候选文件保存为 `release-candidate`。候选文件不会自动出现在下载页。
+
+3. **核对两个工作流的结果。** 查看同一 SHA 的两条运行记录。修复问题时在原候选分支增加提交，重新选定 `sha`。本机检查、其他提交的绿灯或 PR 产生的工件都不能替代该提交的 push 验证。
+
+   ```bash
+   gh run view "$ci_run" --log-failed
+   gh run download "$candidate_run" -n release-candidate -D dist
+   python3 scripts/check_release_artifacts.py --dir dist --candidate
+   ```
+
+   上述两个运行编号取自上一步的列表。`dist` 应为新目录，避免混入旧包。若两项都成功，再标记刚才核对过的提交。
+
+4. **推送标签。** 把标签精确地指向已验证的 SHA。标签任务重新核对远端引用、仓库、工作流、G0 运行编号、提交与文件树。只复用同仓库、同 SHA、同名候选分支成功 push 产生的有效候选。缺少候选时重新构建，缺少通过的 G0 时停止。
+
+   ```bash
+   git tag -a "$tag" "$sha" -m "Kiana $tag"
+   git push origin "refs/tags/$tag"
+   gh run list --commit "$sha"
+   ```
+
+5. **确认发布结果。** 通过 `release` 环境后，工作流验证清单与全部摘要、按配置签名并为每个文件生成 GitHub 构建证明。只有最后的任务持有写入 Release 的权限。它先创建草稿，上传后读取 GitHub 返回的文件名和 SHA256，最后重新核对标签才公开。预发行不会标为 Latest。可用 `gh release view "$tag"` 查看公开状态，按[安装指南](user/getting-started.md)实际下载并检查版本。
+
+在 GitHub 上手动运行时选择 `release/v*` 分支或现有 `v*` 标签。默认只构建候选，勾选 `publish` 时必须从确切标签运行。若默认分支尚未包含工作流，直接使用分支和标签的 push 触发路径。
+
+## 构建证明、签名和自更新
+
+| 校验方式 | 能确认的内容 | 前提 |
+| --- | --- | --- |
+| `SHA256SUMS` | 压缩包、VSIX、脚本、摘要、许可证和 SBOM 的字节是否与清单一致 | 先核实清单来源。该文件不包含自身和 manifest 文件 |
+| GitHub 构建证明 | 指定仓库、标签、工作流为哪些文件的摘要生成了证明 | 逐文件运行 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)，限制仓库、工作流与源引用 |
+| Ed25519 | 独立公钥是否能验证原始 `manifest.json` 和其中的版本及文件摘要 | 仅在配置了独立签名密钥的版本上可用 |
+| 系统平台签名 | 对应平台的代码签名与公证状态 | 需要真实的平台证书与独立验证 |
+
+仓库变量 `KIANA_RELEASE_SIGNING_POLICY` 缺省为 `github`。启用签名更新时设为 `ed25519`，同时配置仓库变量 `KIANA_RELEASE_ED25519_KEY_ID` 和 `KIANA_RELEASE_ED25519_PUBLIC_KEY`（32 字节十六进制公钥）。只把 PEM 私钥放入受保护的 `release` 环境 secret `KIANA_RELEASE_ED25519_PRIVATE_KEY`，限制至受信任的版本标签。公私钥不配对或配置不完整都会停止发布。平台证书通过独立变量 `KIANA_PLATFORM_SIGNING=true` 启用，此时标签运行重新构建、签名，无法复用未签名的分支归档。启用前核对工作流内 Apple 和 Windows 所需 secret 的作用域。
+
+`kiana update --self` 会先读取受信任的公钥，再校验清单原始字节和 64 字节签名。没有可信公钥或签名时会拒绝更新。**v0.1.0 请通过发布页或指定版本的安装脚本更新。** 不要为绕过错误把下载包自带的任意密钥写入 `KIANA_RELEASE_UPDATE_KEYS`。旧开发构建可能报告更大的版本号，首次切换前备份个人档案与项目会话。
+
+## 版本故障的排查顺序
+
+| 现象 | 如何处理 |
+| --- | --- |
+| 找不到 G0 或记录已过期 | 核对 SHA、push 事件和 `verify-evidence`。在同一提交重跑 CI，确认整条 gate-check 成功后再重跑标签任务 |
+| 版本或清单不匹配 | 检查锁文件、更新日志标题、扩展版本和签名策略。不要在下载目录手改清单 |
+| GitHub 上传中断 | 重跑失败的任务。只有本工作流创建、说明和摘要均匹配的草稿可以补传。已公开版本、额外文件、同名异内容的文件都不会被覆盖 |
+| 下载后版本仍旧 | 检查 `command -v kiana` 或 `Get-Command kiana`，核对 PATH 与安装根目录。同一版本内容不同会拒绝覆盖，先保留副本再排查 |
+| 公开后发现缺陷 | 保留旧标签和原始文件，发补丁版本，明确迁移或回退条件。数据格式已升级时从备份恢复 |
+
+## 依赖维护
+
+`cargo audit` 独立检查全部锁定依赖。当前 [chrono](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) 与 [chrono-tz](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) 的停维护通知没有可直接升级的修复版本。[`deny.toml`](../../deny.toml) 仅对这两条通知设置到 2027-03-01 的例外。迁移前核对持久时间戳、定时任务与夏令时切换。漏洞公告和撤回版本照常阻止发布。审计仍可报告间接依赖的停维护或不健全性警告，随版本逐项评估。
+
+## 兼容性责任矩阵
+
+| 数据或接口 | 兼容性所有者 | 升级要求 |
+| --- | --- | --- |
+| Headless `stream-json` | `kiana-protocol`、`kiana-server` 与三个 SDK | 协商协议版本；同步 schema、生成类型、客户端解码和兼容测试 |
+| 本机 IDE/Work 协议 | `kiana-session`、`kiana-server`、`kiana-host` 与 IDE 客户端 | 核对 `protocol/manifest.json`、操作映射、schema 版本和能力协商 |
+| 用户设置 | `kiana-config` | 新字段要有默认、验证、迁移和诊断行为；检查 `schemas/settings.schema.json` |
+| 会话与 Work 持久化 | `kiana-session-core`、`kiana-session` | 识别读写两端、旧数据版本、迁移失败及崩溃恢复语义 |
+| 独立工作台数据 | `kiana-session` | 本机派工 v1 到 v4 在普通写入时迁至 v5，团队工单需要 v6。团队 v1 和 v2 独立存储，PMP 规划及模型简报使用 v2。降级前保留备份。会话的问答索引缺失只影响自动选取历史 |
+| 本机工作台网页 | `kiana-server`、`kiana-coding-agent` | 页面和 Host 随同一可执行文件更新。独立回环监听，临时链接，项目接单、个人设置分别在启动时授权。没有并入通用 daemon 或远程协议 |
+| SDK 公共 API | `crates/kiana-sdk/`、`sdks/python/`、`sdks/typescript/` | 三语言语义与错误类型保持可比，分别更新版本与发布说明 |
+| Codex TUI 上游 | `scripts/build_codex_ui.py` 与固定 `third_party/codex/REVISION` | 更新 pin 后重新核对构建补丁、协议边界、许可证和各平台产物 |
+| VS Code 扩展 | `desktop/` | 校验命令入口、受信工作区要求、配置项和 VSIX 内容 |
+
+Manifest 的当前兼容声明包括 IDE daemon API `v1`、headless `1.x` 和协议 schema `3`。代码支持的实际协议范围应以 schema、manifest 和版本协商逻辑为准；不要仅修改发布 manifest 来宣称兼容。

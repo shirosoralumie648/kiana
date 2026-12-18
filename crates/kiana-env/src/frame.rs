@@ -1,4 +1,4 @@
-//! Length-prefixed frames and byte accounting (docs/protocol.md).
+//! Length-prefixed frames and byte accounting (docs/wiki/reference/control-protocol-v3.md).
 
 use serde_json::Value;
 use std::io::{self, Read, Write};

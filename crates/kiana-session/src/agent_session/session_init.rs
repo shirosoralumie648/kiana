@@ -133,6 +133,7 @@ impl AgentSession {
                         .collect();
                     if self.core.remote_tools.is_none() {
                         definitions.extend(self.core.task_tool_definitions());
+                        definitions.extend(self.core.pm_tool_definitions());
                     }
                     definitions
                 }

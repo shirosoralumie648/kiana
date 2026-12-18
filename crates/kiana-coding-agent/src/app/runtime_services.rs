@@ -1,3 +1,5 @@
+//! 为当前项目组装资源加载器和工具工厂，将 MCP、IDE 和工作区能力交给会话服务。
+
 use super::account_auth::account_auth_context;
 use super::extension_host::{ExtensionSources, HostedResources};
 use super::mcp_permissions::prepare_mcp_extension;

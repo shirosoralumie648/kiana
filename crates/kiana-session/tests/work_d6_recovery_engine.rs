@@ -1235,6 +1235,8 @@ async fn f13_f14_background_recovery_distinguishes_queued_and_dispatched_attempt
                     work_backed: false,
                     work_id: None,
                     run_id: None,
+                    scope_work_id: None,
+                    scope_work_uid: None,
                 })
                 .await
                 .unwrap();

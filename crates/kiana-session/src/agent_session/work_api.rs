@@ -2,67 +2,17 @@
 //! 会话调用方通过这些方法操作 Work，启动恢复用它们终态化记录。
 
 use super::*;
+use crate::receipt::git_workspace_revision;
 use kiana_session_core::work_protocol::commands::WorkCommand;
-use work_lifecycle::git_workspace_revision;
+
+mod creation;
+mod verification;
 
 impl AgentSession {
-    /// 用户直接创建一个零 Run 的 Work（`/work create` 的编程入口）。
-    pub async fn create_work(
-        &self,
-        objective: impl Into<String>,
-        acceptance_criteria: Vec<String>,
-    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
-        use crate::subagent::work::WorkStore as _;
-        use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
-        let Some(store) = self.durable_work_store() else {
-            return Err("Work ledger is not enabled for this session.".to_string());
-        };
-        let objective = objective.into();
-        let objective = objective.trim();
-        if objective.is_empty() {
-            return Err("work objective must not be empty".to_string());
-        }
-        let session_id = self.session_id();
-        let work_id = store
-            .allocate_work_id(&session_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let now = crate::subagent::work::WorkClock::now_ms(&crate::subagent::work::SystemWorkClock);
-        let header = WorkHeader {
-            revision: 1,
-            owner_epoch: 1,
-            reconciliation: Vec::new(),
-            control: Default::default(),
-            work_uid: crate::subagent::work_store::new_work_uid(),
-            work_id,
-            conversation_id: session_id.clone(),
-            owner_conversation_id: session_id,
-            reference_only: false,
-            forked_from: None,
-            objective: objective.to_string(),
-            constraints: Vec::new(),
-            acceptance_criteria,
-            default_profile: "general-purpose".to_string(),
-            state: WorkLifecycle::Open,
-            active_run_id: None,
-            created_at_ms: now,
-            updated_at_ms: now,
-            created_by: "user".to_string(),
-            legacy_resumed_from: None,
-            detached: false,
-            runs: std::collections::BTreeMap::new(),
-        };
-        let (_, legacy_was_on) = self.core.work_focus_state();
-        let header = store
-            .create_work(header)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.core.invalidate_work_scope();
-        if legacy_was_on {
-            // 新建 Work 后确定性关闭 LegacyChat（D4：legacy 仅显式且不遮蔽新 Work）。
-            self.set_work_legacy(false);
-        }
-        Ok(header)
+    /// Returns the session-scoped [`kiana_core::artifact_store::ArtifactStore`] when the
+    /// session is persisted on disk (`None` for ephemeral / in-memory sessions).
+    pub fn artifact_store(&self) -> Option<Arc<kiana_core::artifact_store::ArtifactStore>> {
+        self.core.artifact_store()
     }
 
     /// Resolve an uncertain Run under the current revision and ownership generation.
@@ -98,11 +48,8 @@ impl AgentSession {
         &self,
         work_id: crate::subagent::WorkId,
     ) -> Result<Vec<crate::subagent::WorkRecord>, String> {
-        let Some(store) = self.durable_work_store() else {
-            return Err("Work ledger is not enabled for this session.".to_string());
-        };
-        store
-            .list_work_runs(&self.session_id(), work_id)
+        self.work_engine()
+            .runs(work_id)
             .await
             .map_err(|error| error.to_string())
     }
@@ -167,23 +114,34 @@ impl AgentSession {
         work_id: crate::subagent::WorkId,
         reason: Option<String>,
     ) -> Result<(), String> {
-        let store = self
-            .durable_work_store()
-            .ok_or_else(|| "Work ledger is not enabled for this session.".to_string())?;
+        let engine = self.work_engine();
         let session_id = self.session_id();
-        let header = store
-            .load_work(&session_id, work_id)
+        let record = engine
+            .status_id(work_id)
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
-        if header.reference_only || header.owner_conversation_id != session_id {
+            .map_err(|error| error.to_string())?;
+        if !record.is_writable_by(&session_id) {
             return Err(format!("Work {} is read-only in this session.", work_id.0));
         }
-
+        let change = crate::work_d0::control::WorkControlChange {
+            command: WorkCommand::ReviewRequestChange,
+            payload: reason.as_deref().map_or_else(
+                || serde_json::json!({}),
+                |value| serde_json::json!({"reason":value}),
+            ),
+            actor: "user".into(),
+            at_ms: crate::approval_broker::now_ms(),
+            command_id: uuid::Uuid::new_v4().to_string(),
+            submission: None,
+        };
+        engine
+            .apply_control_record(&record, change)
+            .await
+            .map_err(|error| error.to_string())?;
         let data = serde_json::json!({
             "command": WorkCommand::ReviewRequestChange.as_str(),
             "workId": work_id.0.to_string(),
-            "workUid": header.work_uid,
+            "workUid": record.uid.as_str(),
             "reason": reason,
             "requestedBy": "user",
         });
@@ -193,7 +151,7 @@ impl AgentSession {
             }
             let id = manager
                 .append_custom_entry("kiana.work.rework_requested", Some(data))
-                .map_err(|error| format!("failed to record Work rework request: {error}"))?;
+                .map_err(|error| format!("Work change request was committed but writing session history failed: {error}"))?;
             Ok(manager.get_entry(&id).cloned())
         })?;
         if let Some(entry) = entry {
@@ -217,89 +175,124 @@ impl AgentSession {
         &self,
         work_id: crate::subagent::WorkId,
     ) -> Result<crate::subagent::WorkAcceptanceDecision, String> {
-        use crate::subagent::work_store::WorkLifecycle;
-        use crate::subagent::{EvidenceVerdict, WorkAcceptanceDecision, WorkVerdict};
-        use crate::work_ops::{CheckWorkOutcome, verify_work_header};
+        self.verify_candidate(work_id, None).await
+    }
+
+    /// Verify only the exact terminal run signalled by the dispatcher.
+    pub async fn verify_work_run(
+        &self,
+        work_id: crate::subagent::WorkId,
+        run_id: &crate::subagent::RunId,
+    ) -> Result<crate::subagent::WorkAcceptanceDecision, String> {
+        self.verify_candidate(work_id, Some(run_id)).await
+    }
+
+    async fn verify_candidate(
+        &self,
+        work_id: crate::subagent::WorkId,
+        expected_run: Option<&crate::subagent::RunId>,
+    ) -> Result<crate::subagent::WorkAcceptanceDecision, String> {
+        use crate::subagent::WorkVerdict;
+        use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerRequest};
+        use crate::work_d0::types::{ConversationId, WorkUid};
 
         let Some(store) = self.durable_work_store() else {
             return Err("Work ledger is not enabled for this session.".to_string());
         };
         let session_id = self.session_id();
-        let Some(header) = store
-            .load_work(&session_id, work_id)
+        let v3_ledger = DurableWorkLedgerV3::new(store.root(), &session_id);
+        let v3_snapshot = v3_ledger
+            .snapshot()
             .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err(format!("Work {} was not found in this session.", work_id.0));
-        };
-        if header.state != WorkLifecycle::Submitted {
-            return Err(format!(
-                "Work {} is {}; verification requires submitted",
-                work_id.0,
-                header.state.as_str()
-            ));
-        }
-        let report = verify_work_header(
-            &header,
-            None,
-            Some(Path::new(&self.core.cwd)),
-            &self.settings_manager().agent_dir(),
-            true,
-        );
-        let workspace_revision = match report.workdir.as_deref() {
-            Some(workdir) => git_workspace_revision(workdir).await,
-            None => None,
-        };
-        let evidence_verified = report.evidence.as_ref().map_or(0, |proof| {
-            proof
-                .evidence
-                .iter()
-                .filter(|item| item.verdict == EvidenceVerdict::Verified)
-                .count()
-        });
-        let mut reasons: Vec<String> = report
-            .failures
-            .iter()
-            .filter_map(|failure| failure["detail"].as_str().map(str::to_owned))
-            .collect();
-        let verdict = match report.status {
-            CheckWorkOutcome::Fail => WorkVerdict::Rejected,
-            CheckWorkOutcome::Pass if workspace_revision.is_none() => {
-                reasons
-                    .push("the workspace revision is unknown; the result cannot be bound".into());
-                WorkVerdict::Unverified
+            .map_err(|error| error.to_string())?;
+        let (header, v3_state) = match store.load_work(&session_id, work_id).await {
+            Ok(Some(header)) => {
+                let uid = WorkUid(header.work_uid.clone());
+                let v3_state = v3_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.works.get(&uid).cloned());
+                (header, v3_state)
             }
-            CheckWorkOutcome::Pass => WorkVerdict::Accepted,
-            _ => WorkVerdict::Unverified,
+            Ok(None) => {
+                return Err(format!("Work {} was not found in this session.", work_id.0));
+            }
+            Err(_) if v3_snapshot.is_some() => {
+                let record = self
+                    .work_engine()
+                    .status_id(work_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let header = record.legacy.ok_or_else(|| {
+                    format!(
+                        "Work {} has no legacy run evidence available for offline verification.",
+                        work_id.0
+                    )
+                })?;
+                (header, record.current)
+            }
+            Err(error) => return Err(error.to_string()),
         };
-        let criteria = header.acceptance_criteria.clone();
-        let decision = WorkAcceptanceDecision {
-            work_id,
-            run_id: header.tip_run().map(|run| run.run_id.0.clone()),
-            verdict,
-            criteria_hash: crate::subagent::result::sha256_json(&serde_json::json!(criteria)),
-            criteria,
-            workspace_revision,
-            evidence_verified,
-            evidence_mismatches: report.evidence.as_ref().map_or(0, |proof| proof.mismatches),
-            evidence_unverifiable: report
-                .evidence
-                .as_ref()
-                .map_or(0, |proof| proof.unverifiable),
-            reasons,
-        };
+        verification::require_submitted(&header, v3_state.as_ref(), expected_run)?;
+        let (report, verification_record, decision) =
+            self.inspect_candidate(&header, v3_state.as_ref()).await;
         self.record_work_verification_audit(&header, &decision)?;
-        if verdict != WorkVerdict::Unverified {
-            let next = if verdict == WorkVerdict::Accepted {
-                WorkLifecycle::Accepted
+        if decision.verdict != WorkVerdict::Unverified {
+            let suggestion =
+                self.project_check_suggestion(&header, &decision, report.evidence.as_ref());
+            if let Some(state) = v3_state {
+                let settled = v3_ledger
+                    .commit_async(
+                        state.revision,
+                        LedgerChange::RecordVerificationOutcome {
+                            request: LedgerRequest {
+                                work_uid: verification_record.work.clone(),
+                                caller: ConversationId(session_id.clone()),
+                                expected: state.revision,
+                            },
+                            candidate: verification_record.candidate.clone(),
+                            intent: verification_record.intent,
+                            record: Box::new(verification_record),
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(candidate) = suggestion
+                    && !state
+                        .control
+                        .candidates
+                        .contains_key(&candidate.candidate_id)
+                    && let Err(error) = v3_ledger
+                        .commit_async(
+                            settled.revision,
+                            LedgerChange::ProposeMemoryCandidate {
+                                request: LedgerRequest {
+                                    work_uid: settled.work_uid,
+                                    caller: ConversationId(session_id.clone()),
+                                    expected: settled.revision,
+                                },
+                                candidate,
+                            },
+                        )
+                        .await
+                {
+                    self.record_continuity_diagnostic(format!(
+                        "Could not propose a project check: {error}"
+                    ));
+                }
             } else {
-                WorkLifecycle::Rejected
-            };
-            store
-                .set_work_state(&session_id, work_id, &[WorkLifecycle::Submitted], next)
-                .await
-                .map_err(|error| error.to_string())?;
+                store
+                    .settle_verified_run(&session_id, &header, &decision, suggestion)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             self.core.invalidate_work_scope();
+            if decision.verdict == WorkVerdict::Rejected {
+                self.retire_verified_hypotheses(
+                    &header,
+                    decision.run_id.as_deref(),
+                    decision.workspace_revision.as_deref(),
+                );
+            }
         }
         Ok(decision)
     }
@@ -468,6 +461,11 @@ impl AgentSession {
             .fork_work(&self.session_id(), work_id, None)
             .await
             .map_err(|error| error.to_string())?;
+        self.core.record_known_work_uid(
+            &header.owner_conversation_id,
+            header.work_id,
+            header.work_uid.clone(),
+        );
         self.core.invalidate_work_scope();
         Ok(header)
     }

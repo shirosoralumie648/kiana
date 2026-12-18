@@ -35,6 +35,58 @@ const EXIT_PLAN_MODE_NAME: &str = "ExitPlanMode";
 const ENTER_SUCCESS: &str = "Entered plan mode. Explore the workspace and design a plan.";
 const TODO_SUCCESS: &str = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable";
 
+/// Give the provider an explicit array schema. Some compatible endpoints
+/// infer a string from a description-only property and quote the whole plan.
+/// The executor retains its own strict parser so invalid inputs are never
+/// coerced into a plan or persisted before validation.
+pub(super) fn describe_steps(tools: &mut [kiana_ai::types::Tool]) {
+    for tool in tools {
+        let (key, label, required, statuses) = match tool.name.as_str() {
+            UPDATE_PLAN_NAME => (
+                "plan",
+                "step",
+                json!(["step", "status"]),
+                json!(["pending", "in_progress", "completed", "blocked"]),
+            ),
+            TODO_WRITE_NAME => (
+                "todos",
+                "content",
+                json!(["content", "status", "activeForm"]),
+                json!(["pending", "in_progress", "completed"]),
+            ),
+            _ => continue,
+        };
+        let Some(fields) = tool
+            .parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let Some(steps) = fields.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if steps.contains_key("type") {
+            continue;
+        }
+        steps.insert("type".into(), json!("array"));
+        steps.insert(
+            "items".into(),
+            json!({
+                "type": "object", "additionalProperties": false, "required": required,
+                "properties": {
+                    (label): {"type":"string","minLength":1},
+                    "status": {"type":"string", "enum":statuses},
+                    "activeForm": {"type":"string"}
+                }
+            }),
+        );
+        if let Some(explanation) = fields.get_mut("explanation").and_then(Value::as_object_mut) {
+            explanation.insert("type".into(), json!("string"));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PlanTool {
     UpdatePlan,

@@ -1,7 +1,7 @@
 //! `KianaManifest` / `read_kiana_manifest` 的再导出面。
 //!
 //! 定义在 `kiana_core::kiana_manifest`（`core/kiana-manifest.ts`）：`kiana-extensions`（L9）的
-//! `loader.ts` 与 `kiana-resources`（L10）的包管理都要读它。`ARCHITECTURE.md` §3.5 决定由
+//! `loader.ts` 与 `kiana-resources`（L10）的包管理都要读它。`docs/wiki/reference/ARCHITECTURE.md` §3.5 决定由
 //! `kiana-core` 持有唯一实现，本模块只保持 TS 的模块路径（`kiana_resources::manifest::read_kiana_manifest`）。
 //!
 //! TS: `packages/coding-agent/src/core/kiana-manifest.ts`。

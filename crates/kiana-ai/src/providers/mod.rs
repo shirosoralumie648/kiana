@@ -1,20 +1,20 @@
-//! providers 目录：40 个 builtin provider 工厂（顺序见 `spec/ai-core.md` §2.3.1）+ 目录级辅助模块。
+//! providers 目录：40 个 builtin provider 工厂（顺序见 `docs/wiki/reference/spec/ai-core.md` §2.3.1）+ 目录级辅助模块。
 //!
 //! `providers/<id>.models.ts`（40 个分片）与 `models.generated.ts` 不在源码里逐个展开：
 //! 它们的唯一内容是从 `providers/data/<id>.json` 摊平出的静态表。本 crate 用 `build.rs`
 //! （阶段 1 加入）在编译期读取同一批 JSON，生成 [`catalog`] 里的有序表；键顺序沿用
-//! `spec/ai-core.md` §2.3.1 的 provider 顺序（`IndexMap`）。理由见 `ARCHITECTURE.md` §3.2。
+//! `docs/wiki/reference/spec/ai-core.md` §2.3.1 的 provider 顺序（`IndexMap`）。理由见 `docs/wiki/reference/ARCHITECTURE.md` §3.2。
 //!
 //! # 为什么保留 40 个独立文件
 //!
 //! 多数 provider 文件是「固定参数 + `createProvider(...)`」的薄工厂；radius、azure、
 //! cloudflare-* 及带自定义鉴权/模型过滤的文件包含额外逻辑。Rust 保留同样的文件粒度，
-//! 是为了让模块边界与 TS 目录一一对应（`ARCHITECTURE.md` §3.1），每个 provider 的迁移
+//! 是为了让模块边界与 TS 目录一一对应（`docs/wiki/reference/ARCHITECTURE.md` §3.1），每个 provider 的迁移
 //! 差异都能逐文件对照 TS 源码；如果压成一张配置表，行号与结构的一一对应就会丢失。
 //!
 //! # 工厂如何被调用
 //!
-//! - [`all::builtin_providers`] 按 `spec/ai-core.md` §2.3.1 的固定顺序调用全部工厂，
+//! - [`all::builtin_providers`] 按 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定顺序调用全部工厂，
 //!   [`all::builtin_models`] 再把结果逐个 `set_provider` 注册进 `Models`；
 //! - 除 radius 手写 `Provider` 外，其余工厂返回 `Arc<dyn Provider>`，内部调用
 //!   `crate::models::create_provider`；参数里的 `models` 来自 [`catalog`] 的编译期静态表，
@@ -29,7 +29,7 @@
 //! [`catalog_chat_models`] 等函数对应 TS 的 `Object.values(<PROVIDER>_MODELS)`。静态表由
 //! `catalog::CATALOG`（`LazyLock`）解析一次并缓存；这些辅助函数每次调用只重新遍历对应
 //! 表，并把条目反序列化为 [`Model`]（结果不缓存）。返回顺序沿用生成表（`IndexMap` 插入序）。
-//! 模型数据的来源与修改禁忌见 `crates/kiana-ai/data/README.md`：数据由 TS 生成器产出并
+//! 模型数据的来源与修改禁忌见 `docs/wiki/reference/model-catalog-data.md`：数据由 TS 生成器产出并
 //! vendored，不能手改单个 JSON。
 
 // --- 子模块 ---

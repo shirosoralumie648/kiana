@@ -2,8 +2,8 @@
 """扫描全仓注释里与 TypeScript 参照实现相关的表述，生成分类审计清单。
 
 输出：
-- docs/internal/comment-audit/scan.csv：逐行清单（UTF-8 BOM，便于表格软件打开）
-- docs/internal/comment-audit/report.md：汇总、分类说明与高优先级样本
+- target/kiana-comment-audit/scan.csv：逐行清单（UTF-8 BOM，便于表格软件打开）
+- target/kiana-comment-audit/report.md：汇总、分类说明与高优先级样本
 
 分类：
 - A 约束型：把“与 TS 一致/逐字一致/保真”当作硬约束，最需要改写或删除。
@@ -35,10 +35,10 @@ sys.dont_write_bytecode = True
 from check_architecture import RUST_LITERAL_OR_COMMENT, STRING_DELIMITER, block_comment_end
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_CSV = ROOT / "docs" / "internal" / "comment-audit" / "scan.csv"
-OUT_A_CSV = ROOT / "docs" / "internal" / "comment-audit" / "scan-A.csv"
-OUT_D_CSV = ROOT / "docs" / "internal" / "comment-audit" / "scan-D.csv"
-OUT_MD = ROOT / "docs" / "internal" / "comment-audit" / "report.md"
+OUT_CSV = ROOT / "target" / "kiana-comment-audit" / "scan.csv"
+OUT_A_CSV = ROOT / "target" / "kiana-comment-audit" / "scan-A.csv"
+OUT_D_CSV = ROOT / "target" / "kiana-comment-audit" / "scan-D.csv"
+OUT_MD = ROOT / "target" / "kiana-comment-audit" / "report.md"
 
 SKIP_DIRS = {
     "reference_project",
@@ -398,7 +398,7 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     lines.append("## 建议清理批次")
     lines.append("")
     lines.append(
-        "1. **中央文档与规范**：`ARCHITECTURE.md`、`README.md`、`docs/START_HERE.md`、`docs/EXECUTION_FLOW.md`、`spec/*.md`。先把“行为完全一致”改成“历史移植目标，已废弃”。"
+        "1. **中央文档与规范**：`docs/wiki/reference/ARCHITECTURE.md`、`README.md`、`docs/wiki/maintainer/onboarding.md`、`docs/wiki/04-runtime-flow.md`、`docs/wiki/reference/spec/`。先区分当前实现事实与移植期历史目标。"
     )
     lines.append(
         "2. **正在改的 crate**：`kiana-policy`、`kiana-sandbox`、`kiana-session`、`kiana-tools`、`kiana-session-core::compaction`。随权限/沙箱/工具替换一起清理。"
@@ -410,7 +410,7 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
         "4. **测试与黄金文件**：`tests/`、`benches/` 里的 TS 断言先保留；等对应行为真正替换时，再改测试名和快照。"
     )
     lines.append(
-        "5. **历史来源**：C 类不删；统一标为“来源（历史，非约束）”，必要时迁移到 `docs/PROVENANCE.md`。"
+        "5. **历史来源**：C 类记录不作为当前行为依据；必要时保留在 `NOTICE` 或对应的 Wiki 历史参考页。"
     )
     lines.append("")
     lines.append("## A 类高优先级样本（前 40 条）")
@@ -433,11 +433,11 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
     lines.append("")
     lines.append("```bash")
     lines.append("# 只看 A 类")
-    lines.append("awk -F, 'NR==1 || $1==\"A\"' docs/internal/comment-audit/scan.csv")
+    lines.append("awk -F, 'NR==1 || $1==\"A\"' target/kiana-comment-audit/scan.csv")
     lines.append("# 只看某个 crate")
-    lines.append("awk -F, 'NR==1 || $4==\"kiana-tui\"' docs/internal/comment-audit/scan.csv")
+    lines.append("awk -F, 'NR==1 || $4==\"kiana-tui\"' target/kiana-comment-audit/scan.csv")
     lines.append("# 只看测试")
-    lines.append("awk -F, 'NR==1 || $8==\"yes\"' docs/internal/comment-audit/scan.csv")
+    lines.append("awk -F, 'NR==1 || $8==\"yes\"' target/kiana-comment-audit/scan.csv")
     lines.append("```")
     lines.append("")
     lines.append(

@@ -8,9 +8,14 @@ publish = false
 description = "对应 ca-cli：启动编排、参数解析、CLI 子命令、迁移、SDK 导出面；二进制 kiana 与 kiana-rpc。"
 
 [dependencies]
+futures.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
 getrandom.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
+ignore.workspace = true
 indexmap = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

@@ -1,11 +1,13 @@
 //! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/agents`、`/context`）。
 //!
-//! `docs/history/porting/tui-panels-design.md` §9.1 要求把面板命令的名字/描述与
+//! 将面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
 //!
 //! - TUI 侧（`crates/kiana-interactive`）只消费 [`PANEL_COMMANDS`] 做补全与分派；
 //! - print 文本模式（`crates/kiana-server`）在 `session.prompt` 之前调用
 //!   [`execute_headless`]，输出稳定文本而不触发模型请求。
+//!
+//! 当前终端入口和 headless 边界见 `docs/wiki/09-terminal-ui.md` 与 `docs/wiki/user/headless.md`。
 //!
 //! 注册表**不包含** `/mcp`：它由内建扩展注册（`kiana-extensions/src/builtins/mcp`），
 //! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。28 个内置命令同样不在表内
@@ -56,8 +58,13 @@
 //! - 所有来自任务记录的自由文本先经 [`sanitize_status_text`] 去 ANSI/控制字符并折叠成
 //!   单行，避免终端注入。
 
+mod work;
 mod work_format;
 
+pub use work::WORK_COMMAND_USAGE;
+use work::execute_work_read;
+
+pub use work_format::format_run_details;
 use work_format::{format_work_approvals, format_work_verification};
 
 use kiana_policy::{PermissionRule, RuleDecision};
@@ -114,9 +121,9 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
     },
     PanelCommandInfo {
         name: "work",
-        description: "Create, inspect, run, verify, close or switch Work",
+        description: "Open PM Home or create, track and verify a Work",
         argument_hint: Some(
-            "list | create <objective> [--accept <criterion>] | focus [id] | use <id> | status [id] | runs <id> | submit/verify/close/fork <id> | rework <id> [reason] | approvals [--all] | approve/deny <approvalId>",
+            "home | timeline | bench | list | memory | create <objective> [--accept <criterion>] | focus [id] | use <id> | status [id] | runs <id> | submit/verify/close/fork <id> | rework <id> [reason] | approvals [--all] | approve/deny <approvalId>",
         ),
         tui: false,
     },
@@ -166,9 +173,6 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 
 /// `/sandbox` 的用法错误文本。
 pub const SANDBOX_COMMAND_USAGE: &str = "Usage: /sandbox [status | mode <auto|read-only|workspace-write|danger-full-access> | backend <auto|bubblewrap|landlock|seatbelt|none> | reset]";
-
-/// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | focus [id] | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
 
 const WORK_ACCEPTANCE_GUIDANCE: &str =
     "Only AcceptanceGate decides acceptance. Use /work rework <id> [reason] to request changes.";
@@ -415,7 +419,8 @@ pub const PLAN_COMMAND_USAGE: &str = "Usage: /plan [prompt|status|edit|approve|o
 pub const NO_SESSION_PLAN: &str = "No plan for this session.";
 
 /// Parses `/plan` for the TUI and reports the same usage error in print mode.
-/// A bare word names a subcommand. Free-form prompts have multiple words.
+/// Preserve unknown ASCII subcommand errors, including spelling mistakes.
+/// Languages such as Chinese can express a complete instruction without spaces.
 pub fn parse_plan_command(text: &str) -> Option<Result<PlanCommand<'_>, &'static str>> {
     let text = kiana_json::js_trim(text);
     let (command, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -429,7 +434,9 @@ pub fn parse_plan_command(text: &str) -> Option<Result<PlanCommand<'_>, &'static
         "edit" | "open" => PlanCommand::Edit,
         "approve" => PlanCommand::Approve,
         "off" => PlanCommand::Off,
-        prompt if prompt.contains(char::is_whitespace) => PlanCommand::Prompt(prompt),
+        prompt if prompt.contains(char::is_whitespace) || !prompt.is_ascii() => {
+            PlanCommand::Prompt(prompt)
+        }
         _ => return Some(Err(PLAN_COMMAND_USAGE)),
     }))
 }
@@ -472,16 +479,23 @@ enum WorkDispatch {
 fn work_dispatch(subcommand: &str, has_args: bool) -> Option<WorkDispatch> {
     match subcommand {
         "focus" if has_args => Some(WorkDispatch::Write),
-        "list" | "status" | "runs" | "focus" | "approvals" => Some(WorkDispatch::Read),
+        "profile" | "memory" | "personal" | "agenda" | "team" | "incoming" | "outbox"
+            if !has_args =>
+        {
+            Some(WorkDispatch::Read)
+        }
+        "list" | "status" | "runs" | "focus" | "approvals" | "timeline" | "bench" | "portfolio" => {
+            Some(WorkDispatch::Read)
+        }
         "receipts" | "evidence" | "facts" | "budget" | "compile" | "subpm" | "handoff"
         | "inbox" | "return" | "decisions" => Some(WorkDispatch::ReadUnavailable),
-        "create" | "use" | "submit" | "verify" | "rework" | "acceptance" | "close" | "archive"
-        | "fork" | "plan" | "contract" | "pause" | "resume" | "run-now" | "accept" | "reject"
-        | "abandon" | "approve" | "deny" | "board" | "memory" | "pin" | "unpin" | "link"
-        | "schedule" | "profile" | "workspace" | "portfolio" | "grants" | "recovery"
-        | "connector" | "audit" | "model" | "integration" | "clear" | "legacy" => {
-            Some(WorkDispatch::Write)
-        }
+        "home" | "create" | "use" | "submit" | "verify" | "rework" | "acceptance" | "close"
+        | "archive" | "fork" | "plan" | "contract" | "pause" | "resume" | "run-now" | "accept"
+        | "reject" | "abandon" | "approve" | "deny" | "board" | "memory" | "pin" | "unpin"
+        | "team" | "link" | "brief" | "take" | "reconcile" | "result" | "decision" | "share"
+        | "offer" | "receive" | "share-result" | "personal" | "agenda" | "schedule" | "profile"
+        | "workspace" | "grants" | "recovery" | "connector" | "audit" | "model" | "integration"
+        | "clear" | "legacy" => Some(WorkDispatch::Write),
         _ => None,
     }
 }
@@ -548,55 +562,6 @@ pub async fn execute_work_headless(
     }
 }
 
-async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<String, String> {
-    let engine = session.work_engine();
-    match parts {
-        [] | ["status"] => format_work_status(session).await,
-        ["list"] => format_work_list(session).await,
-        ["status", raw] => {
-            if let Ok(work_id) = parse_work_id(raw) {
-                match engine.status_id(work_id).await {
-                    Ok(record) => return format_work_record_status(session, &record),
-                    Err(crate::work_engine::WorkEngineError::WorkNotFound(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            let record = engine
-                .status_uid(&crate::work_d0::WorkUid::new(*raw)?)
-                .await?;
-            format_work_record_status(session, &record)
-        }
-        ["runs", raw] => {
-            let work_id = parse_work_id(raw)?;
-            let runs = engine.runs(work_id).await?;
-            if runs.is_empty() {
-                return Ok(format!("Work {} has no runs.", work_id.0));
-            }
-            let mut lines = vec![format!("Runs for work {} ({}):", work_id.0, runs.len())];
-            for run in &runs {
-                lines.push(format!(
-                    "  {}  {}  attempts={}  {}",
-                    run.run_id.0,
-                    work_status(run),
-                    run.attempts,
-                    work_summary(run)
-                ));
-            }
-            Ok(lines.join("\n"))
-        }
-        ["focus"] => Ok(match engine.active_work() {
-            Some(id) => format!("Active work: {}", id.0),
-            None => engine.active_work_uid().await?.map_or_else(
-                || "Active work: (none)".to_string(),
-                |uid| format!("Active work: {uid}"),
-            ),
-        }),
-        ["approvals"] => format_work_approvals(session, false).await,
-        ["approvals", "--all"] => format_work_approvals(session, true).await,
-        _ => Err(WORK_COMMAND_USAGE.to_string()),
-    }
-}
-
 /// Interactive and legacy Work dispatch. The strict headless path only calls the read handler.
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
     let engine = session.work_engine();
@@ -607,18 +572,18 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
     ) {
         return execute_work_read(session, &parts).await;
     }
+    if let Some(result) = work::execute_desk_command(session, args, &parts).await {
+        return result;
+    }
     match parts.as_slice() {
-        ["create", rest @ ..] => {
-            let (objective, criteria) = parse_work_create(rest)?;
-            let header = engine.create(objective, criteria).await?;
-            Ok(format!(
-                "Created work {} ({})\n  uid: {}\n  state: {}",
-                header.work_id.0,
-                sanitize_status_text(&header.objective),
-                header.work_uid,
-                header.state.as_str()
-            ))
+        ["memory", operation @ ("approve" | "discard"), id, rest @ ..] => {
+            work::review_memory(&engine, operation, id, rest).await
         }
+        ["home"] => {
+            engine.open_pm_home()?;
+            Ok(format!("{} · Home", session.work_pm_label()))
+        }
+        ["create", rest @ ..] => work::create_and_focus(&engine, rest).await,
         ["use" | "focus", raw] => {
             if let Ok(work_id) = parse_work_id(raw) {
                 match engine.focus(work_id).await {
@@ -947,6 +912,23 @@ fn format_work_header_status(
     use kiana_session_core::recovery::ProposalState;
 
     let mut status = format_work_header(header, session.active_work());
+    if let Some(run) = header.tip_run() {
+        for check in run.workflow_checks().iter().rev().take(12).rev() {
+            let exit = check
+                .exit_code
+                .map_or_else(|| "unknown".into(), |code| code.to_string());
+            let result = if check.succeeded {
+                "completed"
+            } else {
+                "failed"
+            };
+            status.push_str(&format!(
+                "\n  {} · {} · {result} · exit={exit}",
+                sanitize_status_text(&run.run_id.0),
+                sanitize_status_text(&check.title)
+            ));
+        }
+    }
     let engine = crate::RecoveryEngine::new(session);
     let proposals = engine
         .proposals()

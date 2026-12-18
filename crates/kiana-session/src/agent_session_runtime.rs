@@ -1,7 +1,7 @@
 //! core/agent-session-runtime.ts：new/switch/fork/import/dispose。
 //!
 //! TS 源：`packages/coding-agent/src/core/agent-session-runtime.ts`（447 行）。规范：
-//! `spec/ca-session.md` §2.4.1-§2.4.8。
+//! `docs/wiki/reference/spec/ca-session.md` §2.4.1-§2.4.8。
 //!
 //! # 并发形态
 //!
@@ -227,7 +227,7 @@ impl SessionImportFileNotFoundError {
 
 /// 运行时替换/导入的错误。`Display` 逐字等于 TS 的 `error.message`。
 ///
-/// 变体与 TS 抛出点一一对应（见 `spec/ca-session.md` §2.4.3-§2.4.6 的伪代码）：
+/// 变体与 TS 抛出点一一对应（见 `docs/wiki/reference/spec/ca-session.md` §2.4.3-§2.4.6 的伪代码）：
 /// 文本是冻结契约：`tests/agent_session_runtime.rs` 用整串 `to_string()` 比较锁定
 /// （如 `#reports_why_an_unflushed_session_cannot_be_forked`），前端只按 `Display`
 /// 原样展示，不做整串判别。`Other` 变体专门用于透传 Node 风格的 `fs` 错误文本
@@ -567,7 +567,7 @@ impl AgentSessionRuntime {
 
     /// `teardownCurrent(reason, targetSessionFile?)`：顺序严格。
     ///
-    /// 按 `spec/ca-session.md` §2.4.2 的固定顺序结算旧会话，每一步都依赖前一步：
+    /// 按 `docs/wiki/reference/spec/ca-session.md` §2.4.2 的固定顺序结算旧会话，每一步都依赖前一步：
     ///
     /// 1. `session.abort()` —— 等待进行中的响应落地：被中断的工具调用留下持久化的
     ///    `toolResult` 条目而不是悬空（`tests/agent_session_runtime.rs`

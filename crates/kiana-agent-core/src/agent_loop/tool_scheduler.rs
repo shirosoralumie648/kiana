@@ -1,3 +1,6 @@
+//! 按助手消息中的顺序准备工具，只有相邻且能共享的调用才合并为一组。
+//! 组内完成事件可以交错，写入模型历史的结果和已计费用量须与原始调用位置对应。
+
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -63,8 +66,8 @@ impl ToolScheduler<'_> {
             skipped_by_steering_from: None,
         };
         let mut next = 0;
-        // Arguments can become exclusive during preparation after being tentatively classified
-        // as shared. Hold that call until the preceding group drains.
+        // 准备阶段可能改写参数，使共享调用变为独占。保留准备结果，
+        // 等前组结束后单独调度，避免同一调用再次触发审批或钩子。
         let mut deferred = None;
         while deferred.is_some() || next < indices.len() {
             if !batch.messages.is_empty() && !is_aborted(&self.signal) {
@@ -103,8 +106,8 @@ impl ToolScheduler<'_> {
             let group = self
                 .prepare_group(assistant, &indices, &mut next, &mut deferred)
                 .await;
-            // The group is bounded before polling, and every future settles before the next group.
-            // Ends are sent on completion and `join_all` keeps transcript results in source order.
+            // 组内结束事件随调用完成发出。join_all 按原顺序返回，
+            // 先把这一组的结果与用量一起写入批次，再检查新输入。
             let assistant = Arc::new(assistant.clone());
             let results =
                 join_all(group.into_iter().map(|call| self.settle(&assistant, call))).await;
@@ -174,6 +177,7 @@ impl ToolScheduler<'_> {
         call: crate::types::AgentToolCall,
         args: JsonValue,
     ) -> PreparedToolCall {
+        // Start 表示进入准备阶段。参数校验或授权仍可能阻止执行器运行。
         (self.emit)(AgentEvent::ToolExecutionStart {
             tool_call_id: call.id.clone(),
             tool_name: call.name.clone(),

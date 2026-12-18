@@ -7,7 +7,7 @@
 //! - `text_samples.json`：6 个样本在 `render(20)` / `truncateToWidth(18, "…")` /
 //!   `visibleWidth` 上的逐字结果（设计文档 §10.3 列出的同一组值）；
 //! - `ansi_layout.json`：`Text`/`Box`/`Container` 组合与 `Editor` 子类的 ANSI 字节；
-//! - `theme_dark.json`：dark 主题全部 54 个 foreground token 的 `getFgAnsi` 字节。
+//! - `theme_dark.json` 覆盖 dark 主题的 64 个前景色，包括 Radiance 兼容映射。
 //!   原有 49 项来自 Node 运行 TS 参考实现的 `getThemeByName("dark").getFgAnsi(token)`。
 //!   新增的 5 个驾驶舱 token 使用内置 dark 主题的 fallback 颜色字节。
 

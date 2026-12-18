@@ -2,7 +2,7 @@
 //!
 //! TS 没有与 `core/index.ts` 对应的统一 barrel：这些符号分别从
 //! `core/{settings-manager,model-runtime,model-resolver,auth-storage,cache-warmer,...}.ts`
-//! 直接 import。按 `ARCHITECTURE.md` §4.10「跨 crate 接口一律 `pub` 且在 `lib.rs` 再导出」，
+//! 直接 import。按 `docs/wiki/reference/ARCHITECTURE.md` §4.10「跨 crate 接口一律 `pub` 且在 `lib.rs` 再导出」，
 //! 本模块汇总 kiana-config 的公开面，由 `lib.rs` 以 `pub use index::*;` 再导出。
 //!
 //! **为什么按模块再导出而不是全部摊平**：本 crate 目前只对无同名冲突的叶子模块做

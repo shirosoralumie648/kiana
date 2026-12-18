@@ -1,5 +1,5 @@
 //! `oauth/discovery.ts`：`WWW-Authenticate`、well-known 发现与资源选择
-//! （`spec/telemetry-mcp.md` §18.3、§20.3、§27.5）。
+//! （`docs/wiki/reference/spec/telemetry-mcp.md` §18.3、§20.3、§27.5）。
 //!
 //! TS 源：`packages/mcp/src/oauth/discovery.ts`
 //! （改编自 `modelcontextprotocol/typescript-sdk` v1.29.0 `src/client/auth.ts`，MIT，见模块底部）。

@@ -7,7 +7,7 @@
 //! `models-dev-reasoning-options.ts`、`openrouter-reasoning-options.ts`）；仓库根的
 //! `scripts/model-catalog-protocol.ts` 是 kiana 与 kiana.dev 共享的目录分发协议。
 //!
-//! Rust 侧把它们收在本文件（`ARCHITECTURE.md` §5 的 `model_catalog.rs` 一行 + 本单元的
+//! Rust 侧把它们收在本文件（`docs/wiki/reference/ARCHITECTURE.md` §5 的 `model_catalog.rs` 一行 + 本单元的
 //! planner 约定），并保持稳定的错误文本与 JSON 字节（两者都是外部契约）：
 //!
 //! - [`flatten`]：`model-catalog.ts`。
@@ -20,7 +20,7 @@
 //! - [`protocol`]：`scripts/model-catalog-protocol.ts`（键、版本比较、请求解析、revision 选择）。
 //! - [`generator`]：`generate-models.ts` 的目录生成管线（严格校验 + 落盘/JSON 输出）。
 //!
-//! 关键约束见 `spec/ai-core.md` §2.4 与 §8：
+//! 关键约束见 `docs/wiki/reference/spec/ai-core.md` §2.4 与 §8：
 //! - JS 对象键序（`IndexMap` + 「已存在键原位替换、新键追加」的赋值语义）；
 //! - `JSON.stringify` 的数字格式化与键序（统一走 `kiana_json`）；
 //! - `localeCompare`（`generate-models.ts` 的 JSON 输出键序、协议里的 prerelease 比较）固定为
@@ -52,7 +52,7 @@
 //!    `openrouter_catalog`、`protocol`、`hydrate`、`check`、`generator`。仓库内目前的直接
 //!    调用方只有 `crates/kiana-ai/tests/*`；运行期的模型表由 `build.rs` 在编译期从
 //!    `crates/kiana-ai/data/` 生成（见 `src/providers/catalog.rs`）。两者是**两套独立实现**，
-//!    只共享数据文件格式与 `spec/ai-core.md` §2.4 的约定；改目录工具链不会自动改变运行期表
+//!    只共享数据文件格式与 `docs/wiki/reference/spec/ai-core.md` §2.4 的约定；改目录工具链不会自动改变运行期表
 //!    （第 1 类的 JS 助手除外，它们本来就是运行期代码）。
 //!
 //! # 生成管线（`generator::generate_models`）

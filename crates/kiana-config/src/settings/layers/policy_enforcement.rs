@@ -1,3 +1,5 @@
+//! 把受管策略施加到合并后的设置上，集中收紧 HTTP 钩子和工具授权等可配置范围。
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

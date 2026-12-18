@@ -1,10 +1,10 @@
-//! 公开面：`core/extensions/index.ts` 的 193 个名字逐一可用（`ARCHITECTURE.md` §8.8 A）。
+//! 公开面：`core/extensions/index.ts` 的 193 个名字逐一可用（`docs/wiki/reference/ARCHITECTURE.md` §8.8 A）。
 //!
 //! 这是一个**编译期**断言：`use kiana_extensions::{...}` 里列出的每个名字都必须从 crate 根
 //! 解析成功；缺一个名字本文件就编译失败。它等价于 §8.8 的“脚本比对名字集合”。
 //!
 //! 名单来自 `packages/coding-agent/src/core/extensions/index.ts` 的 193 个唯一导出，
-//! 按 `ARCHITECTURE.md` §5.2 的冻结命名映射（`ExtensionAPI` → `ExtensionApi`、
+//! 按 `docs/wiki/reference/ARCHITECTURE.md` §5.2 的冻结命名映射（`ExtensionAPI` → `ExtensionApi`、
 //! `ExtensionUIContext` → `ExtensionUiContext`、`ExtensionContext` → `ExtensionContextApi`
 //! 等；函数用 snake_case）。Rust-only 的装配期名字（`ExtensionHost`/`Generation`、
 //! engine/virtual_modules 类型、`load_extensions_cached`、`emit_project_trust_event`）
@@ -12,7 +12,7 @@
 //!
 //! 本文件按 `runtime` 门控：193 个名字里有 13 个是 loader/runner/wrapper 的运行期函数
 //! （`create_extension_runtime`、`ExtensionRunner`、`wrap_registered_tool` …），无运行时
-//! 特性时它们按 `ARCHITECTURE.md` §8 第 27 条不存在；`--no-default-features` 的验收是
+//! 特性时它们按 `docs/wiki/reference/ARCHITECTURE.md` §8 第 27 条不存在；`--no-default-features` 的验收是
 //! “空构建通过”（本测试退化为 0 个用例），types.ts 的 186 个名字仍由 `kiana_ext_api` 提供。
 #![cfg(feature = "runtime")]
 #![allow(unused_imports)]
@@ -84,7 +84,7 @@ fn every_ts_index_name_is_exported_from_the_crate_root() {
     assert_eq!(TS_INDEX_NAMES + RUST_ONLY_NAMES, 216);
 
     // `clearExtensionCache`（`ca-extensions.md` §5.2 / `ca-resources.md` §5）不在 TS
-    // index.ts 的再导出面里：按 `ARCHITECTURE.md` §5 的映射从 loader 的工厂缓存模块取。
+    // index.ts 的再导出面里：按 `docs/wiki/reference/ARCHITECTURE.md` §5 的映射从 loader 的工厂缓存模块取。
     let _: fn() = kiana_extensions::loader::factory_cache::clear_extension_cache;
 
     let _: fn() -> std::sync::Arc<kiana_ext_api::types::ExtensionRuntime> =
@@ -108,7 +108,7 @@ fn the_barrel_module_path_matches_the_crate_root() {
 }
 
 // ===========================================================================
-// 装配器（`ARCHITECTURE.md` §5、设计文档 §9.2）
+// 装配器（`docs/wiki/reference/ARCHITECTURE.md` §5、设计文档 §9.2）
 // ===========================================================================
 
 #[test]

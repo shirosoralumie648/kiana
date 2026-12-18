@@ -232,8 +232,8 @@ macro_rules! mock_ui_methods {
             self.editor_component.lock().unwrap().clone()
         }
 
-        fn theme(&self) -> &Theme {
-            &self.theme
+        fn theme(&self) -> Arc<Theme> {
+            Arc::clone(&self.theme)
         }
 
         fn get_all_themes(&self) -> Vec<ThemeInfo> {

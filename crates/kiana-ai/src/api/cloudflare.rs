@@ -7,7 +7,7 @@
 //! `fetch` 直通 `https://workers-binding.ai/ai-gateway/gateways/{gateway}/{provider}/...`，
 //! 请求原样透传（方法、headers、query、body 流都不改写），API 实现的行为在两种传输上一致。
 //!
-//! Rust 侧：TS 的 `FetchFunction` 就是 [`HttpClient`]（`ARCHITECTURE.md` §4.9 冻结的契约），
+//! Rust 侧：TS 的 `FetchFunction` 就是 [`HttpClient`]（`docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结的契约），
 //! 因此 [`create_ai_binding_fetch`] 返回一个把请求原样交给 binding 的 [`HttpClient`]。
 //!
 //! TS: `packages/ai/src/api/cloudflare.ts`、`cloudflare-ai-binding.ts`。
@@ -172,10 +172,10 @@ impl HttpClient for AiBindingHttpClient {
 /// `rejects_a_binding_with_no_fetch_at_construction_not_on_first_request` 锁定了消息
 /// 片段与 `name`。
 ///
-/// `spec/ai-api-other.md` §2.8 规定检查发生在构造时（**不是**首次请求时）。把失败提前到
+/// `docs/wiki/reference/spec/ai-api-other.md` §2.8 规定检查发生在构造时（**不是**首次请求时）。把失败提前到
 /// 配置阶段、避免错误出现在离配置很远的地方，是便于定位问题的设计推断：spec 未给出该
 /// 理由，`tests/cloudflare_ai_binding.rs` 的测试名与注释也只强调 early 与“点名原因”。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持原样。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持原样。
 #[allow(clippy::result_large_err)]
 pub fn create_ai_binding_fetch(binding: AiBinding) -> Result<Arc<dyn HttpClient>, AiError> {
     let Some(fetch) = binding.fetch else {

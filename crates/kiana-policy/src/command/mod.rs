@@ -21,8 +21,8 @@ pub(crate) use lexing::{
     command_is_simple, command_segments, scan_paren_end, shell_words, strip_shell_comments,
 };
 pub(crate) use matching::{
-    any_segment_matches_wildcard_kind, any_segment_starts_with_kind, command_starts_with_raw,
-    unsafe_leading_env,
+    ExactRestriction, any_segment_matches_exact_kind, any_segment_matches_wildcard_kind,
+    any_segment_starts_with_kind, command_starts_with_raw, unsafe_leading_env,
 };
 pub(crate) use network::{looks_like_network, network_targets};
 pub(crate) use paths::{extract_read_paths, extract_write_paths_with_completeness};

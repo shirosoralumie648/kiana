@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 
 const POWERSHELL: &str = include_str!("../../../scripts/install.ps1");
 const PUBLIC_KEY_ENV: &str = "KIANA_RELEASE_PUBLIC_KEY";
+const CODEX_METADATA: [&str; 3] = ["CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"];
 
 fn run_installer(mut command: Command, assets: &Path, root: &Path, key: Option<&str>) -> Output {
     let base = url::Url::from_directory_path(assets).unwrap();
@@ -26,6 +27,83 @@ fn assert_success(output: Output) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn write_checksums(assets: &Path, archive: &str) {
+    let digest = hex::encode(Sha256::digest(fs::read(assets.join(archive)).unwrap()));
+    fs::write(assets.join("SHA256SUMS"), format!("{digest}  {archive}\n")).unwrap();
+}
+
+fn check_codex_bundle(
+    assets: &Path,
+    payload: &Path,
+    installer: impl Fn() -> Command,
+    package: impl Fn(),
+    windows: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("installation");
+    let install = || run_installer(installer(), assets, &root, None);
+    let client = if windows {
+        "kiana-codex.exe"
+    } else {
+        "kiana-codex"
+    };
+    fs::copy(
+        payload.join(if windows { "kiana.exe" } else { "kiana" }),
+        payload.join(client),
+    )
+    .unwrap();
+    package();
+    let output = install();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CODEX-LICENSE"));
+    assert!(!root.exists());
+
+    for name in CODEX_METADATA {
+        fs::write(payload.join(name), name).unwrap();
+    }
+    package();
+    assert_success(install());
+    assert_success(install());
+    let bin = root.join("releases/0.0.1/bin");
+    for name in CODEX_METADATA.into_iter().chain([client]) {
+        assert_eq!(
+            fs::read(bin.join(name)).unwrap(),
+            fs::read(payload.join(name)).unwrap()
+        );
+    }
+    let launcher = root.join(if windows {
+        "bin/kiana-codex.cmd"
+    } else {
+        "bin/kiana-codex"
+    });
+    if windows {
+        assert!(
+            fs::read_to_string(&launcher)
+                .unwrap()
+                .contains("kiana-codex.exe")
+        );
+    } else {
+        assert_success(Command::new(&launcher).output().unwrap());
+    }
+    let old_assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dist");
+    if windows || cfg!(any(target_arch = "x86_64", target_os = "macos")) {
+        assert_success(run_installer(installer(), &old_assets, &root, None));
+        assert!(launcher.symlink_metadata().is_err());
+        assert!(bin.join(client).is_file());
+        assert_success(install());
+        assert!(launcher.is_file());
+    }
+    fs::write(bin.join("CODEX-NOTICE"), "modified").unwrap();
+    let output = install();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CODEX-NOTICE"));
+    let mut uninstall = installer();
+    uninstall.arg(if windows { "-Uninstall" } else { "--uninstall" });
+    assert_success(run_installer(uninstall, assets, &root, None));
+    assert!(launcher.symlink_metadata().is_err());
+    assert!(!bin.exists());
 }
 
 fn install_with_signature_checks(
@@ -107,6 +185,10 @@ fn powershell_tokens() {
         "pkeyutl -verify -rawin",
         "-Uninstall",
         "Get-LauncherText",
+        "kiana-codex",
+        "CODEX-LICENSE",
+        "CODEX-NOTICE",
+        "CODEX-REVISION",
     ] {
         assert!(POWERSHELL.contains(token), "missing {token}");
     }
@@ -157,6 +239,43 @@ fn powershell_verifies_signed_manifest() {
             .args(["-Version", "0.0.1"]);
         run_installer(command, assets, root, Some(key))
     });
+}
+
+#[test]
+#[ignore = "requires PowerShell"]
+fn powershell_installs_complete_codex_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = dir.path();
+    let archive = "kiana-v0.0.1-windows-x86_64.zip";
+    let payload = assets.join(archive.trim_end_matches(".zip"));
+    fs::create_dir(&payload).unwrap();
+    for binary in ["kiana.exe", "kiana-rpc.exe", "kiana-host.exe"] {
+        fs::write(payload.join(binary), binary).unwrap();
+    }
+    let installer = || {
+        let mut command = Command::new("pwsh");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1"));
+        command
+    };
+    let package = || {
+        assert_success(
+            Command::new("pwsh")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Compress-Archive -LiteralPath $env:KIANA_TEST_PAYLOAD -DestinationPath $env:KIANA_TEST_ARCHIVE -Force -ErrorAction Stop",
+                ])
+                .env("KIANA_TEST_PAYLOAD", &payload)
+                .env("KIANA_TEST_ARCHIVE", assets.join(archive))
+                .output()
+                .unwrap(),
+        );
+        write_checksums(assets, archive);
+    };
+    check_codex_bundle(assets, &payload, installer, package, true);
 }
 
 #[test]
@@ -229,21 +348,23 @@ mod bash {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(payload.join("CHANGELOG.md"), "# Kiana 0.0.1\n").unwrap();
-        let archive = dir.path().join(name);
+        package(dir.path(), name);
+        dir
+    }
+
+    fn package(assets: &Path, name: &str) {
         assert_success(
             Command::new("tar")
                 .arg("-czf")
-                .arg(&archive)
+                .arg(assets.join(name))
                 .arg("-C")
-                .arg(payload)
-                .args(["kiana", "kiana-rpc", "kiana-host", "CHANGELOG.md"])
+                .arg(assets.join("payload"))
+                .arg(".")
                 .env("COPYFILE_DISABLE", "1")
                 .output()
                 .unwrap(),
         );
-        let digest = hex::encode(Sha256::digest(fs::read(archive).unwrap()));
-        fs::write(dir.path().join("SHA256SUMS"), format!("{digest}  {name}\n")).unwrap();
-        dir
+        write_checksums(assets, name);
     }
 
     fn installer() -> Command {
@@ -300,6 +421,12 @@ mod bash {
     fn install_sh_local_manifest() {
         let dir = tempfile::tempdir().unwrap();
         check_install(dir.path());
+        assert!(
+            dir.path()
+                .join("bin/kiana-codex")
+                .symlink_metadata()
+                .is_err()
+        );
         assert!(dir.path().join("releases/0.0.1/bin/CHANGELOG.md").is_file());
         let result = Command::new(dir.path().join("current/bin/kiana"))
             .arg("--version")
@@ -310,12 +437,36 @@ mod bash {
     }
 
     #[test]
+    fn install_sh_installs_complete_codex_bundle() {
+        let dir = local_assets();
+        let assets = dir.path();
+        check_codex_bundle(
+            assets,
+            &assets.join("payload"),
+            installer,
+            || package(assets, &archive_name()),
+            false,
+        );
+    }
+
+    #[test]
     fn install_sh_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        check_install(dir.path());
+        // A second tar invocation can change timestamps. Reinstall the exact published
+        // bytes so this tests idempotence without bypassing the archive digest check.
+        let assets = local_assets();
+        let reinstall = || install_from(assets.path(), dir.path(), "0.0.1", None);
+        assert_success(reinstall());
         let before = tree(dir.path());
-        check_install(dir.path());
+        assert_success(reinstall());
         assert_eq!(tree(dir.path()), before);
+
+        let program = dir.path().join("releases/0.0.1/bin/kiana");
+        fs::write(&program, b"modified").unwrap();
+        let result = reinstall();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("existing release differs"));
+        assert_eq!(fs::read(&program).unwrap(), b"modified");
     }
 
     #[test]
@@ -354,6 +505,35 @@ mod bash {
         assert!(root.join("current").symlink_metadata().is_err());
         for name in ["kiana", "kiana-rpc", "kiana-host"] {
             assert!(root.join("bin").join(name).symlink_metadata().is_err());
+        }
+    }
+
+    #[test]
+    fn install_sh_uninstall_preserves_unmanaged_releases_and_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        check_install(root);
+        let foreign = [
+            "releases/1.0.0/bin/kiana",
+            "releases/notes/readme.txt",
+            "bin/kiana.old",
+            ".self-update-staging/other",
+        ];
+        for entry in foreign {
+            let entry = root.join(entry);
+            fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            fs::write(entry, "unrelated").unwrap();
+        }
+        assert_success(
+            installer()
+                .arg("--uninstall")
+                .env("KIANA_INSTALL_ROOT", root)
+                .output()
+                .unwrap(),
+        );
+        assert!(!root.join("releases/0.0.1").exists());
+        for entry in foreign {
+            assert_eq!(fs::read(root.join(entry)).unwrap(), b"unrelated");
         }
     }
 

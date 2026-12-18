@@ -96,6 +96,9 @@ pub struct BackgroundTaskTerminal {
     /// 终态验收报告（criteria 为空时是显式 `Unverified`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<crate::acceptance::AcceptanceReport>,
+    /// 宿主对本次交付的独立核验。未请求核验时不填写，不能据此推断检查通过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::subagent::WorkVerdict>,
     /// 结束时间（Unix 毫秒）。
     pub finished_at_ms: u64,
 }
@@ -162,6 +165,12 @@ pub struct BackgroundTaskRecord {
     /// 关联的 Work run id（用于区分同 id 的后续运行）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// 发起该任务时父会话的焦点 Work 数字 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_work_id: Option<i64>,
+    /// 发起该任务时父会话的焦点 Work 规范 uid。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_work_uid: Option<String>,
 }
 
 impl BackgroundTaskRecord {
@@ -208,101 +217,25 @@ pub struct BackgroundTaskNotification {
     /// 终态验收报告。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<crate::acceptance::AcceptanceReport>,
+    /// 宿主对本次交付的独立核验。未请求核验时不填写，不能据此推断检查通过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::subagent::WorkVerdict>,
     /// 关联 Work id（workBacked 任务；W-03 起随通知下发）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<i64>,
     /// 关联 Work run id。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// 发起该后台任务时父会话的焦点 Work 数字 id（用于跨 Work 通知隔离）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_work_id: Option<i64>,
+    /// 发起该后台任务时父会话的焦点 Work 规范 uid（用于跨 Work 通知隔离）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_work_uid: Option<String>,
 }
 
-/// 任务最终产出。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskOutcome {
-    /// 终态（不能是 Running）。
-    pub status: BackgroundTaskStatus,
-    /// 原因。
-    pub reason: Option<String>,
-    /// 退出码。
-    pub exit_code: Option<i32>,
-    /// 追加到输出文件的最终文本。
-    pub output: String,
-    /// 任务 usage。
-    pub usage: TaskUsage,
-    /// 终态验收报告。
-    pub acceptance: Option<crate::acceptance::AcceptanceReport>,
-}
-
-impl TaskOutcome {
-    /// 正常完成。
-    pub fn completed(output: impl Into<String>) -> Self {
-        Self {
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            output: output.into(),
-            usage: TaskUsage::default(),
-            acceptance: None,
-        }
-    }
-
-    /// 失败。
-    pub fn failed(reason: impl Into<String>) -> Self {
-        Self {
-            status: BackgroundTaskStatus::Failed,
-            reason: Some(reason.into()),
-            exit_code: None,
-            output: String::new(),
-            usage: TaskUsage::default(),
-            acceptance: None,
-        }
-    }
-
-    /// 取消。
-    pub fn cancelled() -> Self {
-        Self {
-            status: BackgroundTaskStatus::Cancelled,
-            reason: Some("cancelled".to_string()),
-            exit_code: None,
-            output: String::new(),
-            usage: TaskUsage::default(),
-            acceptance: None,
-        }
-    }
-
-    /// 超时。
-    pub fn timed_out(reason: impl Into<String>) -> Self {
-        Self {
-            status: BackgroundTaskStatus::TimedOut,
-            reason: Some(reason.into()),
-            exit_code: None,
-            output: String::new(),
-            usage: TaskUsage::default(),
-            acceptance: None,
-        }
-    }
-
-    /// 附加 usage（builder）。
-    pub fn with_usage(mut self, usage: TaskUsage) -> Self {
-        self.usage = usage;
-        self
-    }
-
-    /// 附加验收报告（builder）。
-    pub fn with_acceptance(
-        mut self,
-        acceptance: Option<crate::acceptance::AcceptanceReport>,
-    ) -> Self {
-        self.acceptance = acceptance;
-        self
-    }
-
-    /// 附加输出（builder）。
-    pub fn with_output(mut self, output: impl Into<String>) -> Self {
-        self.output = output.into();
-        self
-    }
-}
+mod outcome;
+pub use outcome::TaskOutcome;
 
 /// 后台任务错误。
 #[derive(Debug, thiserror::Error)]

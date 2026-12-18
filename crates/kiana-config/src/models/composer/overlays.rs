@@ -1,3 +1,5 @@
+//! 校验模型覆盖项，在同一渠道内按标识替换已有定义或追加新模型。
+
 use super::{
     AiError, AnyModel, Arc, ModelConfig, ModelsJsonModel, ModelsJsonProvider, Provider,
     find_model_defaults, get_all_provider_models, model_from_json,
@@ -32,7 +34,7 @@ pub(in crate::models) fn validate_overlay_definitions(
     provider_id: &str,
     base: Option<&Arc<dyn Provider>>,
     config: &ModelConfig,
-    discovered: &[AnyModel],
+    discovered: Option<&[AnyModel]>,
 ) -> (Option<ModelsJsonProvider>, Vec<ModelConfigDiagnostic>) {
     let Some(provider) = config.get_provider(provider_id) else {
         return (None, Vec::new());
@@ -40,8 +42,7 @@ pub(in crate::models) fn validate_overlay_definitions(
     let Some(definitions) = &provider.models else {
         return (None, Vec::new());
     };
-    let mut models =
-        crate::models::remote_catalog::merge_models(&get_all_provider_models(base), discovered);
+    let mut models = discovered.map_or_else(|| get_all_provider_models(base), <[_]>::to_vec);
     let mut diagnostics = Vec::new();
     let valid = definitions
         .iter()

@@ -1,6 +1,7 @@
 //! Work envelope v1：宿主驱动子代理运行的身份与结果契约。
 //!
-//! 本模块是 `docs/adr/work-orchestration.md` Phase 0 的实现：
+//! 本模块沿袭早期 `docs/wiki/decisions/work-orchestration.md` 的 Phase 0；
+//! 当前 Work 领域模型和职责见 `docs/wiki/06-work-pm-lifecycle.md`：
 //!
 //! - [`WorkRequest`] 只按名字引用 [`crate::agent_definition::AgentDefinition`]，不复制
 //!   profile 字段；真正的执行仍由 `AgentSession::spawn_subagent_with_work` 完成。
@@ -1315,6 +1316,8 @@ mod tests {
                 output_sha256: "b".repeat(64),
                 arguments: Some(json!({"command": "cargo test"})),
                 output: Some(json!({"content": []})),
+                args_artifact: None,
+                output_artifact: None,
                 status: ReceiptStatus::Succeeded,
                 host_builtin: Some(true),
                 signed_receipt: None,

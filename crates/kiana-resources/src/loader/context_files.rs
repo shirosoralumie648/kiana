@@ -3,7 +3,7 @@
 //! TS: `packages/coding-agent/src/core/resource-loader.ts` 的
 //! `loadContextFileFromDir` / `findShadowedContextFile` / `loadProjectContextFiles`。
 //!
-//! worktree 逻辑的三处比较都是**字符串**比较（`spec/ca-resources.md` §8.4 第 8 条）：
+//! worktree 逻辑的三处比较都是**字符串**比较（`docs/wiki/reference/spec/ca-resources.md` §8.4 第 8 条）：
 //! `worktreeRoot.startsWith(mainRepoRoot + sep)`、`canonicalizePath(join(mainRepoRoot, ".git"))
 //! !== commonGitDir`、`join(canonicalizePath(currentDir), basename(contextFile.path)) ===
 //! shadowedContextFile`。Rust 的 `Path::starts_with` 按路径分量匹配，**不**等价。
@@ -27,7 +27,7 @@
 //! - 去重键是**原始路径字符串**（`seen_paths`），不是 canonicalize 后的真实路径；同一个
 //!   文件经符号链接以不同字符串出现时可能重复收录。
 //! - 候选文件名与顺序由 `kiana-config` 定义，集成测试（`tests/resource_loader.rs`）覆盖加载优先级。
-//!   读取失败时的警告文案见 `spec/ca-resources.md` §2.8.4。
+//!   读取失败时的警告文案见 `docs/wiki/reference/spec/ca-resources.md` §2.8.4。
 
 use std::collections::HashSet;
 use std::path::Path;

@@ -1,12 +1,12 @@
 //! `index.ts`（498 行）：SDK 公共导出面（只 re-export，不含逻辑）。
 //!
 //! 本文件逐组对应 TS 的 `export { ... } from "<module>"`，把每个符号映射到 Rust 侧
-//! 的权威定义（`ARCHITECTURE.md` §3.5/§5 的落点）。规则：
+//! 的权威定义（`docs/wiki/reference/ARCHITECTURE.md` §3.5/§5 的落点）。规则：
 //!
 //! - **类型名保持**（`AgentSession`、`SessionManager`、`Theme` 等）；
 //! - **函数名用 snake_case**，并保留 TS 里的 camelCase 别名（Rust 的 `use` 重命名不受
 //!   `non_snake_case` 检查，与 `kiana-session::index` 的做法一致）；
-//! - 只做 `pub use`，不新增实现；依赖 crate 缺失的符号在 `spec/GAPS.md` 与最终报告里列出。
+//! - 只做 `pub use`，不新增实现；依赖 crate 缺失的符号在 `docs/wiki/reference/spec/GAPS.md` 与最终报告里列出。
 //!
 //! TS 源：`packages/coding-agent/src/index.ts`。
 //!
@@ -28,7 +28,7 @@
 //! 2. 用 `pub use` 导出 snake_case 本名，再按 TS 原名加一条 `as camelCase` 别名；两者指向
 //!    同一个条目，不会产生包装层或第二份实现；
 //! 3. 保持按 TS 源文件分组的花括号注释，方便与 `index.ts` 逐组对照；
-//! 4. 确实没有对应 Rust 实现的符号记录到 `spec/GAPS.md`，不要在这里造占位实现。
+//! 4. 确实没有对应 Rust 实现的符号记录到 `docs/wiki/reference/spec/GAPS.md`，不要在这里造占位实现。
 //!
 //! # 注意事项
 //!
@@ -446,7 +446,6 @@ pub use crate::app::{MainOptions, main};
 // modes/index.ts
 // ============================================================================
 
-pub use kiana_interactive::{InteractiveMode, InteractiveModeOptions};
 pub use kiana_server::run_print_mode as runPrintMode;
 pub use kiana_server::run_rpc_mode as runRpcMode;
 pub use kiana_server::{

@@ -1,8 +1,8 @@
 //! 对应 ca-resources：包管理、资源加载、skills、prompt 模板、系统提示。
 //!
 //! TS 源：packages/coding-agent/src/core/{package-manager,resource-loader,skills,prompt-templates,system-prompt,bug-report,bug-report-upload,crash-log,footer-data-provider}.ts。
-//! 包根 `package-manager-cli.ts` 不在这里：它依赖 `cli/config-selector.ts`，归属 `kiana-coding-agent`（`ARCHITECTURE.md` §3.6）。
-//! `mcp-servers.ts` 也不在这里：它是 `kiana_core::mcp_servers`（`ARCHITECTURE.md` §5 的 kiana-resources 文件表）。
+//! 包根 `package-manager-cli.ts` 不在这里：它依赖 `cli/config-selector.ts`，归属 `kiana-coding-agent`（`docs/wiki/reference/ARCHITECTURE.md` §3.6）。
+//! `mcp-servers.ts` 也不在这里：它是 `kiana_core::mcp_servers`（`docs/wiki/reference/ARCHITECTURE.md` §5 的 kiana-resources 文件表）。
 //!
 //! `source_info` / `diagnostics` / `timings` / `manifest` 是 `kiana-core` 定义的再导出（§3.5）。
 //!

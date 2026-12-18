@@ -42,7 +42,7 @@ dirs = { workspace = true }
 libm = { workspace = true }
 
 # HTTP 默认实现（src/http/reqwest_client.rs）。provider 适配层仍只依赖 `http::HttpClient`，
-# 这里只是让 crate 自带一个可用的实现；`fetch` 注入点保持不变（ARCHITECTURE.md §8 第 19 条）。
+# 这里只是让 crate 自带一个可用的实现；`fetch` 注入点保持不变（docs/wiki/reference/ARCHITECTURE.md §8 第 19 条）。
 reqwest = { workspace = true }
 # 响应体解压按 `fetch`（undici）的语义做，而不是 reqwest 内建的 `Decompression`：
 # undici 按 `content-encoding` 显式解压并**保留**该响应头，reqwest 的 feature 会删掉
@@ -50,7 +50,7 @@ reqwest = { workspace = true }
 async-compression = { workspace = true }
 
 # Bedrock：手写 SigV4（sha2 + hmac）+ 手写 AWS event-stream 解码，不引入 AWS SDK
-# （ARCHITECTURE.md §8 第 6 条）。
+# （docs/wiki/reference/ARCHITECTURE.md §8 第 6 条）。
 hmac = { workspace = true }
 # Bedrock 手写 `application/vnd.amazon.eventstream` 分帧的 prelude/message CRC32 校验。
 crc32fast = { workspace = true }
@@ -58,7 +58,7 @@ crc32fast = { workspace = true }
 # Codex 的 WebSocket 传输（api/openai_codex_responses.rs）。
 tokio-tungstenite = { workspace = true }
 
-# Codex 请求体的 zstd 压缩（spec/ai-api-anthropic-openai.md §2.14.4）。
+# Codex 请求体的 zstd 压缩（docs/wiki/reference/spec/ai-api-anthropic-openai.md §2.14.4）。
 zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -75,7 +75,7 @@ chrono = { workspace = true }
 [dev-dependencies]
 # `#[tokio::test(start_paused = true)]`（`auth/oauth/device-code.rs` 的假时钟测试）。
 tokio = { workspace = true, features = ["test-util"] }
-# 默认 `HttpClient` 的 e2e 测试（spec/ai-core.md §4.8 第 6 条）。
+# 默认 `HttpClient` 的 e2e 测试（docs/wiki/reference/spec/ai-core.md §4.8 第 6 条）。
 wiremock = { workspace = true }
 # `reqwest_client.rs` 的单测自己造 gzip/zlib 响应体（验证 fetch 式解压与响应头保留）。
 flate2 = { workspace = true }

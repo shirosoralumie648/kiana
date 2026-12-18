@@ -1,3 +1,5 @@
+//! 为远端工具建立 SSH 工作区连接。帮助和模型列表无需连接，连接错误交回运行时工厂。
+
 use std::path::Path;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;

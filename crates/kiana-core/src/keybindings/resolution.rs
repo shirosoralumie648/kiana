@@ -50,29 +50,14 @@ fn suggest_action(id: &str, definitions: &KeybindingDefinitions) -> Option<Strin
     definitions
         .keys()
         .filter(|candidate| candidate.chars().count().abs_diff(id.len()) <= 2)
-        .map(|candidate| (edit_distance(&id, candidate), candidate))
+        .map(|candidate| (crate::suggestions::edit_distance(&id, candidate), candidate))
         .min_by_key(|(distance, _)| *distance)
         .filter(|(distance, _)| *distance <= 2)
         .map(|(_, candidate)| candidate.clone())
 }
 
-fn edit_distance(id: &[char], candidate: &str) -> usize {
-    let mut distances: Vec<usize> = (0..=id.len()).collect();
-    for (row, ch) in candidate.chars().enumerate() {
-        let mut diagonal = distances[0];
-        distances[0] = row + 1;
-        for (column, from) in id.iter().enumerate() {
-            let above = distances[column + 1];
-            distances[column + 1] = (1 + above.min(distances[column]))
-                .min(diagonal + usize::from(*from != ch.to_ascii_lowercase()));
-            diagonal = above;
-        }
-    }
-    distances[id.len()]
-}
-
 impl KeybindingsManager {
-    /// `rebuild()`：**精确顺序**见 `spec/tui-core.md` §2.6.3。
+    /// `rebuild()`：**精确顺序**见 `docs/wiki/reference/spec/tui-core.md` §2.6.3。
     ///
     /// 全量重建 `keys_by_id` 与 `conflicts`（没有增量路径）；调用方负责在此之前写好
     /// `definitions` / `user_bindings`，入口是 [`KeybindingsManager::new`] 与

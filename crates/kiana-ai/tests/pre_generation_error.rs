@@ -9,7 +9,7 @@
 //!
 //! ## Rust 侧的等价语义（两个层次）
 //!
-//! **1. 直接适配器入口（TS 的同步抛错）。** `spec/ai-api-anthropic-openai.md` §1.3/§8.5 要求
+//! **1. 直接适配器入口（TS 的同步抛错）。** `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §1.3/§8.5 要求
 //! 适配器模块级入口保留这一语义：Rust 没有异常，等价物是
 //! `pub fn stream_simple(...) -> Result<AssistantMessageEventStream, AiError>`（panic-free 的
 //! `Err`）在创建流之前返回 `No API key for provider: <provider>`。这些函数的签名与实现属于

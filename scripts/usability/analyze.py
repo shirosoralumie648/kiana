@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize participant sessions. See run_protocol.md for the input format."""
+"""Summarize participant sessions from JSON or CSV input."""
 
 import argparse
 import csv

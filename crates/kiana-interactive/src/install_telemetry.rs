@@ -6,14 +6,13 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use kiana_config::defaults::is_install_telemetry_enabled;
+use kiana_config::defaults::install_report_endpoint;
 use kiana_config::settings::SettingsManager;
 use kiana_core::changelog::get_kiana_user_agent;
-use kiana_core::config::{get_api_url, is_offline_mode_nonempty};
 use kiana_core::file_lock::FileLock;
 use kiana_core::http_dispatcher::shared_http_client;
 
-use crate::interactive_mode::encode_uri_component;
+use kiana_config::models::catalog_http::encode_uri_component;
 
 pub const STAMP: &str = ".install-telemetry-sent";
 
@@ -24,22 +23,8 @@ pub async fn report_install(agent_dir: &Path, settings: &SettingsManager, versio
     }
 }
 
-pub(crate) fn spawn_report_install(settings: &SettingsManager, version: &str) {
-    let Some(url) = report_url(settings, version) else {
-        return;
-    };
-    let agent_dir = settings.agent_dir();
-    let version = version.to_owned();
-    tokio::task::spawn_local(async move {
-        send_report(&agent_dir, &version, url).await;
-    });
-}
-
 fn report_url(settings: &SettingsManager, version: &str) -> Option<String> {
-    if is_offline_mode_nonempty() || !is_install_telemetry_enabled(settings) {
-        return None;
-    }
-    let url = get_api_url("api/report-install")?;
+    let url = install_report_endpoint(settings).ok()?;
     Some(format!("{url}?version={}", encode_uri_component(version)))
 }
 

@@ -92,6 +92,7 @@ pub struct SubagentParentContext {
     pub(crate) sandbox_snapshot: Option<SandboxSnapshot>,
     pub(crate) confinement: Option<crate::workspace_confinement::WorkspaceConfinement>,
     pub(crate) receipt_agent_dir: Option<PathBuf>,
+    pub(crate) artifact_store: Option<Arc<kiana_core::artifact_store::ArtifactStore>>,
     /// 父会话有效权限模式。
     pub permission_mode: PermissionMode,
     /// 父会话模型（用于统计/后续模型选择）。
@@ -178,6 +179,7 @@ impl SubagentParentContext {
             sandbox_snapshot: None,
             confinement: None,
             receipt_agent_dir: None,
+            artifact_store: None,
             permission_mode: PermissionMode::Default,
             model: None,
             thinking_level: None,
@@ -233,6 +235,16 @@ impl SubagentParentContext {
         self.project_context = context;
         self
     }
+
+    /// 绑定会话级 [`kiana_core::artifact_store::ArtifactStore`]，供超限工具证据安全落盘。
+    /// Ephemeral/无盘会话保持 `None`，绝不写盘。
+    pub fn with_artifact_store(
+        mut self,
+        store: Arc<kiana_core::artifact_store::ArtifactStore>,
+    ) -> Self {
+        self.artifact_store = Some(store);
+        self
+    }
 }
 
 /// 创建子代理的选项。
@@ -262,6 +274,12 @@ pub struct SubagentRuntimeOptions {
     pub yield_contract: Option<YieldContract>,
     /// 子代理终态时要判定的 acceptance criteria（空列表仍生成 `Unverified` 报告）。
     pub acceptance_criteria: Vec<String>,
+    /// A personal PM owns the next decision when a worker cannot proceed.
+    /// A denial is terminal for this assignment, even in headless sessions.
+    pub pm_assignment: bool,
+    /// Only a PM may ask the background supervisor to verify this exact
+    /// attempt after its terminal record has been stored.
+    pub pm_verify_on_completion: bool,
     /// P3：审批 Broker 句柄；`None` 时 `Ask` 仍 fail-closed（Deny）。
     pub approval_broker: Option<crate::approval_broker::ApprovalBrokerHandle>,
     /// P3：审批绑定的 Work/Run 身份。
@@ -283,6 +301,8 @@ impl Default for SubagentRuntimeOptions {
             isolation_options: IsolationOptions::default(),
             yield_contract: None,
             acceptance_criteria: Vec::new(),
+            pm_assignment: false,
+            pm_verify_on_completion: false,
             approval_broker: None,
             approval_binding: None,
         }
@@ -449,6 +469,7 @@ pub struct SubagentRuntime {
     scope_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 子代理 `Agent` 创建后的回调（用于将弱句柄挂回 `WorkEventSink` 以支持 `task_send`）。
     on_agent_ready: Mutex<Option<AgentReadyCallback>>,
+    pub(crate) work_control: std::sync::OnceLock<Arc<crate::work_engine::control::RuntimeControl>>,
     pub(super) worker_tools: crate::background::worker::WorkerTools,
 }
 
@@ -722,6 +743,10 @@ impl SubagentRuntime {
             );
             (signer, context)
         });
+        let mut receipts = ReceiptAccumulator::new();
+        if let Some(store) = parent.artifact_store.clone() {
+            receipts.set_artifact_store(Some(store));
+        }
         Self {
             definition,
             parent,
@@ -731,7 +756,7 @@ impl SubagentRuntime {
             transcript: Mutex::new(transcript),
             terminal: TerminalCell::new(),
             usage: Mutex::new(UsageAccumulator::new()),
-            receipts: Mutex::new(ReceiptAccumulator::new()),
+            receipts: Mutex::new(receipts),
             receipt_signer,
             executions: Mutex::new(Vec::new()),
             next_execution_seq: AtomicU64::new(1),
@@ -744,6 +769,7 @@ impl SubagentRuntime {
             prompt_cache_sharing,
             scope_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             on_agent_ready: Mutex::new(None),
+            work_control: std::sync::OnceLock::new(),
             worker_tools,
         }
     }
@@ -1005,39 +1031,9 @@ impl SubagentRuntime {
             .snapshot()
     }
 
-    /// 已累积的 receipts。
-    pub fn receipts(&self) -> Vec<super::result::ToolReceipt> {
-        self.receipts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .receipts()
-            .to_vec()
-    }
-
-    /// Start a stage's evidence sequences before any of its tools are dispatched.
-    pub(crate) fn set_first_evidence_sequences(&self, receipt_seq: u64, execution_seq: u64) {
-        self.receipts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_first_sequence(receipt_seq);
-        self.next_execution_seq
-            .store(execution_seq, Ordering::SeqCst);
-    }
-
-    /// 收尾仍在执行的工具调用（取消/超时/截断路径），返回完整 receipts。
-    ///
-    /// 被中断的调用不会走到 [`Self::dispatch_tool_with`] 的完成分支；不在这里补
-    /// 一条凭证，它会从 Work 证据里消失，尽管它可能已经产生了副作用。
-    pub fn finalize_pending_receipts(
-        &self,
-        status: ReceiptStatus,
-    ) -> Vec<super::result::ToolReceipt> {
-        let mut receipts = self
-            .receipts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        receipts.finalize_pending_with_signing(status, self.receipt_signing());
-        receipts.receipts().to_vec()
+    /// 终态要判定的 acceptance criteria（见 [`SubagentRuntimeOptions::acceptance_criteria`]）。
+    pub fn acceptance_criteria(&self) -> &[String] {
+        &self.options.acceptance_criteria
     }
 
     /// 供 acceptance 判定的运行时执行记录（按完成顺序）。
@@ -1045,41 +1041,11 @@ impl SubagentRuntime {
     /// 只保留 shell 类工具：`tests_passed` 是唯一需要完整输出重建的 criterion，
     /// 文件类 criterion 直接读工作区。输出文本与主会话
     /// `record_tool_effects` 的口径一致。
-    /// 终态要判定的 acceptance criteria（见 [`SubagentRuntimeOptions::acceptance_criteria`]）。
-    pub fn acceptance_criteria(&self) -> &[String] {
-        &self.options.acceptance_criteria
-    }
-
     pub fn execution_records(&self) -> Vec<ExecutionRecord> {
         self.executions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    fn record_execution(
-        &self,
-        builtin: bool,
-        call: &SubagentToolCall<'_>,
-        args: &JsonValue,
-        output: String,
-        status: ReceiptStatus,
-    ) {
-        // 只看名字不够：扩展/SDK 工具可以遮蔽内建 `bash`，它的输出不是 shell 证据
-        // （与 `dispatch_tool_with` 的权限判定使用同一个 `builtin`）。
-        if !builtin || !is_shell_tool(call.name) {
-            return;
-        }
-        let mut executions = self
-            .executions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let seq = self.next_execution_seq.fetch_add(1, Ordering::SeqCst);
-        let mut record = ExecutionRecord::record(call.name, args.clone(), output, status, seq);
-        if let Some((signer, context)) = self.receipt_signing() {
-            record.sign(signer, context, call.id);
-        }
-        executions.push(record);
     }
 
     /// 尝试写入终态（超时/完成竞争只有一个赢家）。
@@ -1270,6 +1236,22 @@ impl SubagentRuntime {
         signal: Option<&CancellationToken>,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult<JsonValue>, SubagentError> {
+        if self.options.pm_assignment && self.is_terminal() {
+            return Err(SubagentError::ToolFailed {
+                tool: tool_name.to_string(),
+                message: "Work assignment has ended".into(),
+            });
+        }
+        let _permit = if let Some(control) = self.work_control.get() {
+            Some(control.wait_for_dispatch(signal).await.ok_or_else(|| {
+                SubagentError::ToolFailed {
+                    tool: tool_name.to_string(),
+                    message: "Work Run cancelled before tool dispatch".into(),
+                }
+            })?)
+        } else {
+            None
+        };
         let call = SubagentToolCall {
             hooks: self.tool_hooks.as_ref(),
             id: tool_call_id,
@@ -1281,6 +1263,11 @@ impl SubagentRuntime {
             Ok(hook_ask) => self.execute_tool(&call, &args, hook_ask, on_update).await,
             Err(error) => Err(error),
         };
+        if self.options.pm_assignment
+            && let Err(error @ SubagentError::PermissionDenied { .. }) = &result
+        {
+            self.fail_approval(error.to_string());
+        }
         call.after(&args, result.as_ref().map_err(ToString::to_string))
             .await;
         result
@@ -1353,9 +1340,7 @@ impl SubagentRuntime {
                     &request,
                     args,
                     (prompt, reason, policy_approval),
-                    |error| {
-                        self.fail(error);
-                    },
+                    |error| self.fail_approval(error),
                 )
                 .await?,
             ),
@@ -1365,7 +1350,7 @@ impl SubagentRuntime {
         if let Some(approved) = &approved_execution
             && let Err(error) = approved.record_dispatch(call)
         {
-            self.fail(error.clone());
+            self.fail_approval(error.clone());
             return Err(call.permission_denied(error));
         }
 
@@ -1390,6 +1375,15 @@ impl SubagentRuntime {
         // `ctx.executeTool` / `ctx.tools[i].execute` 发起的嵌套调用会捕获并恢复它，
         // 从而使用子代理自己的工具池、tools/disallowedTools 与权限上下文，而不是
         // 父会话的注册表。
+        let before = (builtin
+            && is_shell_tool(tool_name)
+            && self
+                .receipt_signing()
+                .is_some_and(|(_, ctx)| ctx.work_uid.is_some()))
+        .then(|| {
+            crate::receipt::workspace_fingerprint(&self.parent.cwd)
+                .unwrap_or_else(|| "unavailable".into())
+        });
         let execution = execute.execute(tool_call_id, args.clone(), signal, on_update);
         let result = self.execute_in_worker_scope(approval, execution).await;
         if let Some(approved) = approved_execution
@@ -1425,6 +1419,11 @@ impl SubagentRuntime {
                 terminate: Some(true),
             });
         }
+        let context = self.completion_context(before);
+        let signing = self
+            .receipt_signing()
+            .map(|(signer, _)| signer)
+            .zip(context.as_ref());
         match result {
             Ok(result) => {
                 let status = receipt_status(result.is_error == Some(true));
@@ -1434,12 +1433,13 @@ impl SubagentRuntime {
                     args,
                     tool_result_text(&result.content),
                     status,
+                    signing,
                 );
                 let output = serde_json::to_value(&result).unwrap_or(JsonValue::Null);
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish_tool(tool_call_id, &output, status, self.receipt_signing());
+                    .finish_tool(tool_call_id, &output, status, signing);
                 Ok(result)
             }
             Err(error) => {
@@ -1449,6 +1449,7 @@ impl SubagentRuntime {
                     args,
                     error.message.clone(),
                     ReceiptStatus::Failed,
+                    signing,
                 );
                 self.receipts
                     .lock()
@@ -1457,7 +1458,7 @@ impl SubagentRuntime {
                         tool_call_id,
                         &JsonValue::String(error.message.clone()),
                         ReceiptStatus::Failed,
-                        self.receipt_signing(),
+                        signing,
                     );
                 Err(SubagentError::ToolFailed {
                     tool: tool_name.to_string(),
@@ -1645,7 +1646,12 @@ impl SubagentToolCall<'_> {
         let tool_name = self.name;
         let can_grant = policy_approval && permissions.can_grant_exact_read(request);
         let (id, digest) = match broker
-            .request_with_grant(input, self.signal.cloned(), can_grant)
+            .request_with_grant(
+                input,
+                self.signal.cloned(),
+                can_grant,
+                Some(request.is_dangerous()),
+            )
             .await
         {
             ApprovalOutcome::Approved {

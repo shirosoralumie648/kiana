@@ -2,6 +2,8 @@
 
 mod body;
 mod control;
+mod desk;
+pub use desk::{DeskClient, DeskExecutor, serve_personal_desk};
 mod gateway;
 mod security;
 mod transport;

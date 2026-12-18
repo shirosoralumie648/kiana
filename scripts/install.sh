@@ -6,7 +6,7 @@ usage() {
     cat <<'HELP'
 Usage: install.sh [--version TAG] [--dry-run] [--help]
        install.sh --uninstall [--dry-run]
-Installs kiana, kiana-rpc and kiana-host from a release archive.
+Installs kiana, kiana-rpc, kiana-host and the bundled kiana-codex client when included.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
@@ -43,7 +43,8 @@ case "$root" in
     /*) ;;
     *) root=$PWD/$root ;;
 esac
-managed_binaries=(kiana kiana-rpc kiana-host)
+managed_binaries=(kiana kiana-rpc kiana-host kiana-codex)
+codex_metadata=(CODEX-LICENSE CODEX-NOTICE CODEX-REVISION)
 scratch=''
 stage=''
 switch_dir=''
@@ -99,6 +100,7 @@ if $uninstall; then
     if [[ -e $root ]]; then
         lock_installation
         [[ ! -L $root/bin ]] || die "expected a directory: $root/bin"
+        [[ ! -L $root/releases ]] || die "expected a directory: $root/releases"
         [[ ! -e $root/current || -L $root/current ]] || die "expected a symlink: $root/current"
         if [[ -L $root/current ]]; then
             active=$(readlink "$root/current")
@@ -121,10 +123,23 @@ if $uninstall; then
             remove_bins+=("$launcher")
         done
         for launcher in ${remove_bins[@]+"${remove_bins[@]}"}; do
-            rm -f -- "$launcher" "$launcher.old" "$launcher.new"
+            rm -f -- "$launcher"
         done
         rm -f -- "$root/current"
-        rm -rf -- "$root/releases" "$root/.self-update-staging"
+        # KIANA_INSTALL_ROOT may be shared. Only remove versions with a
+        # Kiana payload and the digest marker written by our installers.
+        for release in "$root/releases/"*; do
+            [[ ${release##*/} =~ $version_pattern && -d $release && ! -L $release &&
+                -f $release/bin/kiana && -f $release/.archive-sha256 &&
+                ! -L $release/.archive-sha256 ]] || continue
+            [[ $(<"$release/.archive-sha256") =~ ^[0-9a-fA-F]{64}$ ]] || continue
+            rm -rf -- "$release"
+        done
+        for directory in "$root/releases" "$root/.self-update-staging"; do
+            if [[ -d $directory && ! -L $directory ]]; then
+                rm -d -- "$directory" 2>/dev/null || :
+            fi
+        done
     fi
     printf 'Uninstalled Kiana from %s\n' "$root"
     exit 0
@@ -350,8 +365,15 @@ tar -xzf "$scratch/$archive" -C "$scratch/unpacked"
 payload=$scratch/unpacked
 if [[ -d $payload/${archive%.tar.gz} ]]; then payload=$payload/${archive%.tar.gz}; fi
 [[ -f $payload/kiana && -x $payload/kiana ]] || die "$archive does not contain an executable kiana"
+# Legacy archives contain none of these files. Never install a partial client bundle.
+for meta in "${codex_metadata[@]}"; do
+    if [[ -e $payload/kiana-codex || -e $payload/$meta ]]; then
+        [[ -f $payload/kiana-codex && -f $payload/$meta ]] ||
+            die "$archive must include kiana-codex and $meta together"
+    fi
+done
 binaries=(kiana)
-for binary in kiana-rpc kiana-host; do
+for binary in "${managed_binaries[@]:1}"; do
     if [[ -f $payload/$binary ]]; then
         [[ -x $payload/$binary ]] || die "$archive does not contain an executable $binary"
         binaries+=("$binary")
@@ -377,12 +399,25 @@ done
 
 stage=$(mktemp -d "$root/releases/.install.XXXXXXXX")
 if [[ -e $release || -L $release ]]; then
-    [[ ! -L $release && -f $release/.archive-sha256 ]] &&
+    # The marker identifies the original download. Compare the installed bytes too,
+    # since the marker can outlive a modified binary or a replaced bin directory.
+    [[ ! -L $release && ! -L $release/bin && -f $release/.archive-sha256 && ! -L $release/.archive-sha256 ]] &&
         [[ $(cat "$release/.archive-sha256") == "$expected" ]] ||
         die "existing release differs from $archive: $release"
     for binary in "${binaries[@]}"; do
-        [[ -f $release/bin/$binary && -x $release/bin/$binary ]] ||
+        [[ -f $release/bin/$binary && -x $release/bin/$binary && ! -L $release/bin/$binary ]] &&
+            cmp -s "$payload/$binary" "$release/bin/$binary" ||
             die "existing release differs from $archive: $release/bin/$binary"
+    done
+    if [[ ! -f $payload/kiana-codex && ( -e $release/bin/kiana-codex || -L $release/bin/kiana-codex ) ]]; then
+        die "existing release differs from $archive: $release/bin/kiana-codex"
+    fi
+    for name in "${codex_metadata[@]}"; do
+        if [[ -f $payload/$name || -e $release/bin/$name || -L $release/bin/$name ]]; then
+            [[ -f $payload/$name && -f $release/bin/$name && ! -L $release/bin/$name ]] &&
+                cmp -s "$payload/$name" "$release/bin/$name" ||
+                die "existing release differs from $archive: $release/bin/$name"
+        fi
     done
 else
     mkdir -p "$stage/release/bin"
@@ -390,7 +425,7 @@ else
     for binary in "${binaries[@]}"; do
         cp -p -- "$payload/$binary" "$stage/release/bin/"
     done
-    for meta in CHANGELOG.md LICENSE NOTICE; do
+    for meta in CHANGELOG.md LICENSE NOTICE "${codex_metadata[@]}"; do
         if [[ -f $payload/$meta ]]; then cp -- "$payload/$meta" "$stage/release/bin/"; fi
     done
     printf '%s\n' "$expected" > "$stage/release/.archive-sha256"
@@ -415,4 +450,9 @@ if [[ $(readlink "$root/current" 2>/dev/null || :) != "$target" ]]; then
     fi
 fi
 activated=true
+# A version selected explicitly may predate the bundled client.
+if [[ ! -f $payload/kiana-codex && -L $root/bin/kiana-codex &&
+      $(readlink "$root/bin/kiana-codex") == "../current/bin/kiana-codex" ]]; then
+    rm -f -- "$root/bin/kiana-codex"
+fi
 printf 'Installed Kiana %s at %s/bin/kiana\n' "$version" "$root"

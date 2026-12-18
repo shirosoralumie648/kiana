@@ -4,7 +4,7 @@
 //!
 //! TS 里这个文件定义 `EventStream<T, R>`、`AssistantMessageEventStream` 与工厂
 //! `createAssistantMessageEventStream()`。Rust 侧的 `EventStream` 语义已经冻结在
-//! [`crate::event_stream::AssistantMessageEventStream`]（`ARCHITECTURE.md` §4.9：它属于骨架
+//! [`crate::event_stream::AssistantMessageEventStream`]（`docs/wiki/reference/ARCHITECTURE.md` §4.9：它属于骨架
 //! 固定的跨 crate 契约，实现者不得改签名），因此本模块只做两件事：
 //!
 //! - 再导出冻结类型，让 `kiana_ai::utils::event_stream::AssistantMessageEventStream` 与 TS 的导入
@@ -38,7 +38,7 @@
 //!
 //! # 设计原因
 //!
-//! `AssistantMessageEventStream` 的实现属于 `ARCHITECTURE.md` §4.9 冻结的跨 crate 契约，
+//! `AssistantMessageEventStream` 的实现属于 `docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结的跨 crate 契约，
 //! 唯一实现放在 [`crate::event_stream`]。本文件若也定义一份 `EventStream`，会出现两个
 //! 不兼容的类型，且 `kiana_ai::event_stream::*` 与 `kiana_ai::utils::event_stream::*` 的
 //! 导入路径会指向不同对象。因此这里只做“按 TS 模块路径再导出 + 两个计时辅助函数”。
@@ -53,7 +53,7 @@
 //!   `event_stream` 模块文档）。
 //! - 除本文件的单元测试与 [`crate::index`] 的 `export *` 再导出外，这两个辅助函数在仓库内
 //!   没有调用方。它们是 TS 私有方法 `#time()` 在 Rust 侧的公开等价入口，不是 TS 导出面的
-//!   镜像；本模块的再导出只用于保持文件路径与 TS 模块一一对应（`spec/ai-core.md` §2.2.24：
+//!   镜像；本模块的再导出只用于保持文件路径与 TS 模块一一对应（`docs/wiki/reference/spec/ai-core.md` §2.2.24：
 //!   TS 该文件的导出只有 `EventStream`、`AssistantMessageEventStream` 与
 //!   `createAssistantMessageEventStream`）。
 

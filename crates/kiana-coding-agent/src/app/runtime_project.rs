@@ -1,3 +1,5 @@
+//! 按目标会话目录判定项目信任，构造该目录的设置与重新加载选项。切换目录时需要重新判定。
+
 use super::session_runtime::CreateRuntimeCaptures;
 use super::support::lock_diagnostics;
 use super::support::lock_map;

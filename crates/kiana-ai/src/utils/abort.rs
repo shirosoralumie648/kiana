@@ -1,6 +1,6 @@
 //! `utils/abort.ts`——可选中止信号与「中止即放弃等待」。
 //!
-//! TS 的 `AbortSignal` → [`CancellationToken`]（`ARCHITECTURE.md` §4.2）。`signal.reason` 用
+//! TS 的 `AbortSignal` → [`CancellationToken`]（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。`signal.reason` 用
 //! [`AbortScope`] 承载：一个 token + 可选的 reason（`Arc<Mutex<Option<AbortReason>>>`）。
 //!
 //! `utils/abort.ts` 的三个函数：
@@ -11,7 +11,7 @@
 //!   `name = "AbortError"`（只对没有 reason 的手工 signal 生效）。
 //!
 //! Node 的 `new AbortController().abort()` 把 reason 设为 DOMException，消息是
-//! **"This operation was aborted"**（spec/ai-auth.md §4.7）；两个缺省字符串分别由
+//! **"This operation was aborted"**（docs/wiki/reference/spec/ai-auth.md §4.7）；两个缺省字符串分别由
 //! [`AbortReason::default_abort_error`]（中止动作）与 [`AbortReason::fallback_abort_error`]
 //! （无 reason 的 signal）承载。
 //!
@@ -77,7 +77,7 @@ pub struct AbortReason {
 impl AbortReason {
     /// `AbortController.abort()` 的缺省 reason：DOMException `AbortError`。
     ///
-    /// Node 的 message 是 "This operation was aborted"（spec/ai-auth.md §4.7）。
+    /// Node 的 message 是 "This operation was aborted"（docs/wiki/reference/spec/ai-auth.md §4.7）。
     ///
     /// 与 [`AbortReason::fallback_abort_error`] 只差消息首词：`This` 才是真正的
     /// DOMException 文本，`The` 是 TS `abortReason()` 手工构造的 `Error` 文本，
@@ -363,7 +363,7 @@ pub fn operation_signal(signal: Option<AbortScope>) -> AbortScope {
 ///   文本为 "operation task was cancelled"。
 ///
 /// TS: `utils/abort.ts#raceWithAbortSignal`
-// `AiError` 由 `ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
+// `AiError` 由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`，字段不能装箱），签名因此保持原样并关闭该 lint。
 #[allow(clippy::result_large_err)]
 pub async fn race_with_abort_signal<T, F>(operation: F, scope: &AbortScope) -> Result<T, AiError>

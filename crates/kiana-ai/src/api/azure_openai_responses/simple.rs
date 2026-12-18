@@ -1,3 +1,5 @@
+//! 把简化的推理级别和输出预算转换为 Azure Responses 的完整流式选项。
+
 use super::*;
 use crate::api::simple_options::build_base_options;
 use crate::models::clamp_thinking_level;

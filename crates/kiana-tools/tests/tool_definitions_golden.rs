@@ -1,5 +1,5 @@
 //! 内置工具定义的黄金测试（最初八项由 TS 参考实现 `createAllToolDefinitions("/workspace")`
-//! 的 `JSON.stringify(defs, null, 2)` 直接产出，见 `spec/ca-tools-compaction-export.md` §8.4：
+//! 的 `JSON.stringify(defs, null, 2)` 直接产出，见 `docs/wiki/reference/spec/ca-tools-compaction-export.md` §8.4：
 //! 「8 个工具的 schema 与黄金 fixture 逐字节一致」「description/promptSnippet/promptGuidelines 逐字一致」）。
 //!
 //! 比较是**字节级**的：Rust 侧按 TS 的对象字面量键序重建同样的 JSON，再用

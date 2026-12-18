@@ -31,16 +31,18 @@ use super::{
 
 impl MemoryStore {
     /// 应用一批写入。
+    #[cfg(test)]
     pub(crate) fn apply_batch(&self, batch: &WriteBatch) -> MemoryResult<WriteReport> {
-        self.apply_batch_with_metadata(batch, &BTreeMap::new())
+        self.apply_batch_with_metadata(batch, &BTreeMap::new(), |_| Ok(()))
     }
 
     pub(crate) fn apply_batch_with_metadata(
         &self,
         batch: &WriteBatch,
         metadata: &BTreeMap<usize, EntryMetadataChange>,
+        audit: impl FnOnce(&WriteReport) -> MemoryResult<()>,
     ) -> MemoryResult<WriteReport> {
-        self.apply_batch_inner(batch, metadata, atomic_write)
+        self.apply_batch_inner(batch, metadata, atomic_write, audit)
     }
 
     #[cfg(test)]
@@ -49,7 +51,7 @@ impl MemoryStore {
         batch: &WriteBatch,
         write_index: impl FnOnce(&Path, &[u8]) -> MemoryResult<()>,
     ) -> MemoryResult<WriteReport> {
-        self.apply_batch_inner(batch, &BTreeMap::new(), write_index)
+        self.apply_batch_inner(batch, &BTreeMap::new(), write_index, |_| Ok(()))
     }
 
     fn apply_batch_inner(
@@ -57,6 +59,7 @@ impl MemoryStore {
         batch: &WriteBatch,
         metadata: &BTreeMap<usize, EntryMetadataChange>,
         write_index: impl FnOnce(&Path, &[u8]) -> MemoryResult<()>,
+        audit: impl FnOnce(&WriteReport) -> MemoryResult<()>,
     ) -> MemoryResult<WriteReport> {
         if batch.is_empty() {
             return Err(MemoryError::InvalidArgument(
@@ -134,34 +137,38 @@ impl MemoryStore {
             })
             .collect();
         if !tombstones.is_empty() {
+            changes.insert(self.paths.summary_path.clone(), None);
             changes.insert(path.clone(), Some(tombstone_bytes(path, &tombstones)?));
         }
 
         let revision = current_revision.saturating_add(1);
-        let rendered = commit_topics(&self.paths, changes, || {
-            let index_entries = self.index_entries(by_id.into_values());
-            let rendered = render_index(&index_entries, revision, &self.config.limits);
-            write_index(&self.paths.index_path, rendered.content.as_bytes())?;
-            Ok(rendered)
-        })?;
-
-        Ok(WriteReport {
-            revision,
-            applied,
-            total_bytes,
-            limit_bytes: self.config.limits.max_total_bytes,
-            usage_ratio: if self.config.limits.max_total_bytes == 0 {
-                0.0
-            } else {
-                (total_bytes as f64) / (self.config.limits.max_total_bytes as f64)
+        commit_topics_with_audit(
+            &self.paths,
+            changes,
+            || {
+                let index_entries = self.index_entries(by_id.into_values());
+                let rendered = render_index(&index_entries, revision, &self.config.limits);
+                write_index(&self.paths.index_path, rendered.content.as_bytes())?;
+                Ok(WriteReport {
+                    revision,
+                    applied,
+                    total_bytes,
+                    limit_bytes: self.config.limits.max_total_bytes,
+                    usage_ratio: if self.config.limits.max_total_bytes == 0 {
+                        0.0
+                    } else {
+                        (total_bytes as f64) / (self.config.limits.max_total_bytes as f64)
+                    },
+                    index_bytes: rendered.byte_count,
+                    index_lines: rendered.line_count,
+                    index_truncated: rendered.dropped > 0,
+                    redactions: redaction_summary.replacements,
+                    redaction_summary,
+                    receipt: None,
+                })
             },
-            index_bytes: rendered.byte_count,
-            index_lines: rendered.line_count,
-            index_truncated: rendered.dropped > 0,
-            redactions: redaction_summary.replacements,
-            redaction_summary,
-            receipt: None,
-        })
+            audit,
+        )
     }
 }
 
@@ -477,72 +484,8 @@ pub(super) fn check_total_bytes(
     Ok(used)
 }
 
-/// 由持有写锁的调用方执行。提交错误时依次尝试恢复全部备份，优先返回回滚中的错误。
-pub(super) fn commit_topics<T>(
-    paths: &ScopePaths,
-    mut changes: BTreeMap<PathBuf, Option<Vec<u8>>>,
-    write_index: impl FnOnce() -> MemoryResult<T>,
-) -> MemoryResult<T> {
-    let tombstones = changes.remove(&paths.tombstone_path);
-    let mut backups = Vec::new();
-    let commit = (|| {
-        for (path, change) in changes {
-            apply_file_change(&path, change.as_deref(), &mut backups)?;
-        }
-        backups.push((paths.index_path.clone(), file_contents(&paths.index_path)?));
-        let index = write_index()?;
-        sync_parent(&paths.index_path)?;
-        if let Some(tombstones) = tombstones {
-            apply_file_change(&paths.tombstone_path, tombstones.as_deref(), &mut backups)?;
-        }
-        Ok(index)
-    })();
-    match commit {
-        Ok(index) => Ok(index),
-        Err(error) => {
-            let mut rollback = Ok(());
-            for (path, previous) in backups.into_iter().rev() {
-                rollback = write_or_remove(&path, previous.as_deref())
-                    .and_then(|changed| if changed { sync_parent(&path) } else { Ok(()) })
-                    .and(rollback);
-            }
-            rollback.and(Err(error))
-        }
-    }
-}
-
-fn file_contents(path: &Path) -> MemoryResult<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(path, error)),
-    }
-}
-
-fn apply_file_change(
-    path: &Path,
-    bytes: Option<&[u8]>,
-    backups: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
-) -> MemoryResult<()> {
-    let previous = file_contents(path)?;
-    if write_or_remove(path, bytes)? {
-        backups.push((path.to_owned(), previous));
-        sync_parent(path)?;
-    }
-    Ok(())
-}
-
-fn write_or_remove(path: &Path, bytes: Option<&[u8]>) -> MemoryResult<bool> {
-    if let Some(bytes) = bytes {
-        return atomic_write(path, bytes).map(|()| true);
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io_error(path, error)),
-    }
-}
-
+mod commit;
+pub(super) use commit::commit_topics_with_audit;
 fn target_id(operation: &WriteOperation) -> Option<&str> {
     match operation {
         WriteOperation::Add(_) => None,

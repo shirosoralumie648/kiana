@@ -31,10 +31,10 @@ use kiana_codemode::wasm::load_quickjs_wasm;
 /// spec §7.8 的 `STARTED_AT`：`Date.UTC(2026, 0, 15, 10, 0, 0)`。
 const STARTED_AT: f64 = 1_768_471_200_000.0;
 
-/// spec/agent-codemode.md §2.2.8 的 `PINNED_SEED_ZERO`（seed 0 的前两个 `Math.random()`）。
+/// docs/wiki/reference/spec/agent-codemode.md §2.2.8 的 `PINNED_SEED_ZERO`（seed 0 的前两个 `Math.random()`）。
 const PINNED_SEED_ZERO: [f64; 2] = [0.671_137_253_026_676_4, 0.725_846_145_283_366_7];
 
-/// spec/agent-codemode.md §2.2.8 的 `PINNED_FIRST_RANDOM`（seed 1 的第一个 `Math.random()`）。
+/// docs/wiki/reference/spec/agent-codemode.md §2.2.8 的 `PINNED_FIRST_RANDOM`（seed 1 的第一个 `Math.random()`）。
 const PINNED_FIRST_RANDOM: f64 = 0.342_274_506_053_352_75;
 
 // ---------------------------------------------------------------------------

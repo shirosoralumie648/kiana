@@ -76,7 +76,7 @@
 //! [`provider_event_stream`] 与 [`process_responses_stream`] 了解响应如何变成消息；
 //! 传输层（HTTP / 错误 / header / URL）可以最后看，它只服务于适配器。
 
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
 use std::collections::HashMap;

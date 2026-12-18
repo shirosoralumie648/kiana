@@ -28,8 +28,13 @@ use kiana_ai::types::JsonValue;
 
 use crate::subagent::result::ReceiptStatus;
 
+mod criterion;
+use criterion::evaluate_leaf;
+pub(crate) use criterion::portable_criterion;
 mod execution_record;
+mod json;
 pub use execution_record::ExecutionRecord;
+pub(crate) use json::exact_spec as exact_json_spec;
 
 /// 文件检查的最大读取字节数。
 pub const ACCEPTANCE_READ_CAP_BYTES: u64 = 50_000;
@@ -47,6 +52,29 @@ pub enum AcceptanceStatus {
 }
 
 impl AcceptanceStatus {
+    /// 展示单项检查结果。交付是否验收仍由 Work 账本决定。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "通过",
+            Self::Failed => "未通过",
+            Self::Unverified => "尚未验证",
+        }
+    }
+
+    /// A failed check wins over any unknown result. Missing checks never pass.
+    pub(crate) fn combine(statuses: impl IntoIterator<Item = Self>) -> Self {
+        let mut result = None;
+        for status in statuses {
+            match status {
+                Self::Failed => return Self::Failed,
+                Self::Unverified => result = Some(Self::Unverified),
+                Self::Passed if result.is_none() => result = Some(Self::Passed),
+                Self::Passed => {}
+            }
+        }
+        result.unwrap_or(Self::Unverified)
+    }
+
     /// 稳定字符串。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -67,6 +95,8 @@ pub enum AcceptanceFamily {
     FileNonEmpty,
     /// `file:<path> json-valid`
     FileJsonValid,
+    /// `file:<path> json-exact:<JSON>`，忽略字符串外的 JSON 空白。
+    FileJsonExact,
     /// `file:<path> csv-columns:["id","name"]`
     FileCsvColumns,
     /// `file_written:<path>`
@@ -84,6 +114,7 @@ impl AcceptanceFamily {
             Self::FileExists => "file_exists",
             Self::FileNonEmpty => "file_non_empty",
             Self::FileJsonValid => "file_json_valid",
+            Self::FileJsonExact => "file_json_exact",
             Self::FileCsvColumns => "file_csv_columns",
             Self::FileWritten => "file_written",
             Self::TestsPassed => "tests_passed",
@@ -106,6 +137,16 @@ pub struct AcceptanceLeaf {
     pub holds: bool,
     /// 有界证据说明。
     pub detail: String,
+}
+
+impl AcceptanceLeaf {
+    pub(crate) fn status(&self) -> AcceptanceStatus {
+        match (self.checked, self.holds) {
+            (false, _) => AcceptanceStatus::Unverified,
+            (true, false) => AcceptanceStatus::Failed,
+            (true, true) => AcceptanceStatus::Passed,
+        }
+    }
 }
 
 /// 验收报告。
@@ -168,15 +209,7 @@ pub fn evaluate_acceptance(
         .filter(|leaf| !leaf.checked)
         .map(|leaf| leaf.criterion.clone())
         .collect();
-    let status = if leaves.is_empty() {
-        AcceptanceStatus::Unverified
-    } else if leaves.iter().any(|leaf| leaf.checked && !leaf.holds) {
-        AcceptanceStatus::Failed
-    } else if leaves.iter().any(|leaf| !leaf.checked) {
-        AcceptanceStatus::Unverified
-    } else {
-        AcceptanceStatus::Passed
-    };
+    let status = AcceptanceStatus::combine(leaves.iter().map(AcceptanceLeaf::status));
     let workdir = fs::canonicalize(&context.workdir)
         .unwrap_or_else(|_| context.workdir.clone())
         .to_string_lossy()
@@ -189,68 +222,11 @@ pub fn evaluate_acceptance(
     }
 }
 
-fn evaluate_leaf(criterion: &str, context: &AcceptanceContext<'_>) -> AcceptanceLeaf {
-    let bounded = bound_detail(criterion, 512);
-    let mut leaf = AcceptanceLeaf {
-        criterion: bounded,
-        family: AcceptanceFamily::Undecidable,
-        checked: false,
-        holds: false,
-        detail: String::new(),
-    };
-
-    if let Some(rest) = strip_prefix_ci(criterion, "file_written:") {
-        leaf.family = AcceptanceFamily::FileWritten;
-        evaluate_file(rest.trim(), FileMode::Written, context, &mut leaf);
-        return leaf;
-    }
-    if let Some(rest) = strip_prefix_ci(criterion, "file:") {
-        let rest = rest.trim();
-        if let Some(path) = strip_suffix_word_ci(rest, "exists") {
-            leaf.family = AcceptanceFamily::FileExists;
-            evaluate_file(path.trim(), FileMode::Exists, context, &mut leaf);
-            return leaf;
-        }
-        if let Some(path) = strip_suffix_word_ci(rest, "non-empty") {
-            leaf.family = AcceptanceFamily::FileNonEmpty;
-            evaluate_file(path.trim(), FileMode::NonEmpty, context, &mut leaf);
-            return leaf;
-        }
-        if let Some(path) = strip_suffix_word_ci(rest, "json-valid") {
-            leaf.family = AcceptanceFamily::FileJsonValid;
-            evaluate_file(path.trim(), FileMode::JsonValid, context, &mut leaf);
-            return leaf;
-        }
-        if let Some(index) = rest.to_ascii_lowercase().rfind(" csv-columns:") {
-            let path = rest[..index].trim();
-            let columns = &rest[index + " csv-columns:".len()..];
-            leaf.family = AcceptanceFamily::FileCsvColumns;
-            evaluate_file(
-                path,
-                FileMode::CsvColumns(columns.trim()),
-                context,
-                &mut leaf,
-            );
-            return leaf;
-        }
-        leaf.detail = "unrecognized file criterion".to_string();
-        return leaf;
-    }
-    if let Some(command) = strip_prefix_ci(criterion, "tests_passed:") {
-        leaf.family = AcceptanceFamily::TestsPassed;
-        evaluate_tests_passed(command.trim(), context, &mut leaf);
-        return leaf;
-    }
-    leaf.family = AcceptanceFamily::Undecidable;
-    leaf.detail = "no deterministic check for this criterion".to_string();
-    leaf
-}
-
 enum FileMode<'a> {
     Exists,
     NonEmpty,
     Written,
-    JsonValid,
+    Json(Option<&'a str>),
     CsvColumns(&'a str),
 }
 
@@ -331,51 +307,7 @@ fn evaluate_file(
                 }
             }
         }
-        FileMode::JsonValid => {
-            if size > ACCEPTANCE_READ_CAP_BYTES {
-                leaf.detail = format!(
-                    "file is {size} bytes, above the {} byte read cap",
-                    ACCEPTANCE_READ_CAP_BYTES
-                );
-                return;
-            }
-            let Some(bytes) = read_bounded(&mut file) else {
-                leaf.detail = "could not read file".to_string();
-                return;
-            };
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    leaf.checked = true;
-                    leaf.holds = false;
-                    leaf.detail = "invalid UTF-8 JSON syntax".to_string();
-                    return;
-                }
-            };
-            // kiana-json 复刻 V8 的接受范围（1e400、任意深度、孤立代理项）；但它的
-            // 文档级特例不是 JSON 文档，要显式拒绝。
-            if matches!(
-                text.trim(),
-                "undefined" | "Infinity" | "NaN" | "[object Object]"
-            ) {
-                leaf.checked = true;
-                leaf.holds = false;
-                leaf.detail = "invalid JSON syntax".to_string();
-                return;
-            }
-            leaf.checked = true;
-            match kiana_json::parse(&text) {
-                Ok(_) => {
-                    leaf.holds = true;
-                    leaf.detail = "valid JSON".to_string();
-                }
-                Err(error) => {
-                    leaf.holds = false;
-                    leaf.detail =
-                        format!("invalid JSON: {}", bound_detail(&error.to_string(), 160));
-                }
-            }
-        }
+        FileMode::Json(expected) => json::evaluate(&mut file, size, expected, leaf),
         FileMode::CsvColumns(spec) => {
             // 只验证第一条 CSV 记录：数据行里出现非法 UTF-8 与判定无关（参照实现用
             // surrogateescape 解码完整前缀，只对 header 做 UTF-8 校验）。因此不再

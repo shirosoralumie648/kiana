@@ -1,3 +1,5 @@
+//! 解析 doctor 的检查与导出选项，区分面向终端的诊断和无头输出。
+
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::load_policy::SettingsLoadPolicy;

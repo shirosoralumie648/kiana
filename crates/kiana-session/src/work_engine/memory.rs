@@ -79,3 +79,37 @@ impl WorkEngine {
             }))
     }
 }
+
+impl WorkEngineRecord {
+    /// A common terminal projection for the slash command and Work inspector.
+    /// Do not show raw tool output when asking the user to trust a reference.
+    pub fn memory_review_lines(&self) -> Vec<String> {
+        use crate::panel_commands::sanitize_status_text;
+        use kiana_session_core::work_protocol::partitions::MemoryCandidateState;
+        let control = self
+            .current
+            .as_ref()
+            .map(|v| &v.control)
+            .or_else(|| self.legacy.as_ref().map(|v| &v.control));
+        let mut notes = Vec::new();
+        for candidate in control
+            .into_iter()
+            .flat_map(|c| c.candidates.values())
+            .filter(|c| c.state == MemoryCandidateState::Proposed.into())
+        {
+            notes.push(sanitize_status_text(&format!(
+                "{} · {} · {}",
+                candidate.candidate_id,
+                candidate.trust_label,
+                kiana_memory::redact(&candidate.summary_ref)
+            )));
+        }
+        if notes.is_empty() {
+            notes.push("No project memory candidates awaiting review.".into());
+        } else {
+            notes.push("/work memory approve <candidate> confirm".into());
+            notes.push("/work memory discard <candidate>".into());
+        }
+        notes
+    }
+}

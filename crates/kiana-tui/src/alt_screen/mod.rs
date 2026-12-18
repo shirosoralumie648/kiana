@@ -122,6 +122,7 @@ use crate::wheel::{WheelScrollAccelerator, WheelScrollLines};
 
 mod input;
 mod kitty;
+mod motion;
 mod mouse;
 mod mouse_capture;
 mod mouse_dispatch;
@@ -136,9 +137,9 @@ mod types;
 
 use kitty::CachedKittyImage;
 use mouse::{
-    ScrollToEndIndicatorRect, ScrollbarDrag, SgrMouseEvent, is_mouse_sequence,
-    parse_sgr_mouse_event, parse_wheel_event, run_best_effort,
+    ScrollToEndIndicatorRect, ScrollbarDrag, is_mouse_sequence, parse_wheel_event, run_best_effort,
 };
+pub use mouse::{SgrMouseEvent, parse_sgr_mouse_event};
 use mouse_dispatch::{ComponentClick, MouseTarget};
 use proxies::{
     ComponentIdentity, DocumentComponent, SharedProxy, find_component_path, focus_path_from,
@@ -157,7 +158,7 @@ pub use types::{
 };
 
 // ---------------------------------------------------------------------------
-// 常量（**逐字**，`spec/tui-core.md` §2.13.1）
+// 常量（**逐字**，`docs/wiki/reference/spec/tui-core.md` §2.13.1）
 // ---------------------------------------------------------------------------
 
 const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";

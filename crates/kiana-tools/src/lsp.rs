@@ -32,6 +32,7 @@ pub use bridge::{
     DiagnosticsRecvError, DiagnosticsSubscription, LspDocument, PublishDiagnostics, SharedLspBridge,
 };
 pub use kiana_lsp::normalize::{Position, Range};
+pub use kiana_lsp::relations;
 pub use kiana_lsp::{
     DiagnosticReport, DiscoveryPolicy, LspClient, LspConfig, LspError, LspServerConfig,
     LspServerManager,

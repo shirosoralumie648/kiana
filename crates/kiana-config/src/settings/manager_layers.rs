@@ -1,3 +1,5 @@
+//! 把设置作用域映射到文件和存储后端，保留用于错误定位的实际配置路径。
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

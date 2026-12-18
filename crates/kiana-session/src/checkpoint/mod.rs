@@ -29,6 +29,7 @@
 //! 恢复在 ledger 层被标记为 unsupported（不跟随、不覆盖）。
 
 pub mod ledger;
+mod restore;
 
 use std::collections::HashSet;
 use std::fs;
@@ -52,8 +53,11 @@ pub use ledger::{
 /// （read/grep/glob/ls 等）不触发 checkpoint。
 pub const MUTATING_TOOL_NAMES: &[&str] = &[
     "write",
+    "write_file",
     "edit",
+    "multi_edit",
     "multiedit",
+    "notebook_edit",
     "apply_patch",
     "patch",
     "str_replace",
@@ -474,9 +478,28 @@ impl CheckpointManager {
         ))
     }
 
+    /// 打开 workdir 的持久化文件变更溯源账本（`!persisted` 或 `KIANA_EPHEMERAL` 时保持纯内存零落盘）。
+    pub fn provenance_ledger(
+        &self,
+        workdir: impl AsRef<Path>,
+        persisted: bool,
+    ) -> Result<crate::provenance::FileProvenanceLedger, CheckpointError> {
+        let workdir = canonical_workdir(workdir.as_ref())?;
+        let storage = crate::provenance::FileProvenanceLedger::default_storage_path(
+            &self.state_dir,
+            &workdir,
+        );
+        Ok(crate::provenance::FileProvenanceLedger::open(
+            &workdir,
+            storage,
+            persisted,
+            crate::provenance::ProvenanceOptions::default(),
+        ))
+    }
+
     /// 安全恢复。
     ///
-    /// 只还原“当前内容 == agent 最后一次写入”的文件；用户手改过的文件进入
+    /// 只还原仍匹配 agent 最后一次写入或显式删除记录的文件，用户手改过的文件进入
     /// `skipped_user_edits`。恢复前先做一次 `restore-transaction` checkpoint，并在内存
     /// 里保留每个目标文件的旧内容； [`RestoreReport::rollback`] 可撤销本次恢复。
     pub fn restore(
@@ -485,7 +508,34 @@ impl CheckpointManager {
         commit: Option<&str>,
         ledger: &AgentWriteLedger,
     ) -> Result<RestoreReport, CheckpointError> {
-        let workdir = canonical_workdir(workdir.as_ref())?;
+        self.restore_inner(workdir.as_ref(), commit, ledger, false)
+    }
+
+    /// Compute the same file classification as restore without creating a
+    /// rollback snapshot or touching any workspace file.
+    pub fn preview_restore(
+        &self,
+        workdir: impl AsRef<Path>,
+        commit: &str,
+        ledger: &AgentWriteLedger,
+    ) -> Result<RestorePreview, CheckpointError> {
+        let report = self.restore_inner(workdir.as_ref(), Some(commit), ledger, true)?;
+        Ok(RestorePreview {
+            affected_files: report.restored,
+            skipped_user_edits: report.skipped_user_edits,
+            skipped_no_ledger: report.skipped_no_ledger,
+            skipped_unsupported: report.skipped_unsupported,
+        })
+    }
+
+    fn restore_inner(
+        &self,
+        workdir: &Path,
+        commit: Option<&str>,
+        ledger: &AgentWriteLedger,
+        preview: bool,
+    ) -> Result<RestoreReport, CheckpointError> {
+        let workdir = canonical_workdir(workdir)?;
         if let Some(reason) = self.too_broad_reason(&workdir) {
             return Err(match reason {
                 CheckpointSkip::TooBroad { workdir } => CheckpointError::TooBroad(workdir),
@@ -506,6 +556,10 @@ impl CheckpointManager {
                 workdir.to_string_lossy()
             )));
         }
+        let index_guard = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths = self.project_paths(&workdir);
         let metadata = read_metadata(&paths.metadata)?
             .ok_or_else(|| CheckpointError::NoCheckpoint(workdir.to_string_lossy().into_owned()))?;
@@ -534,10 +588,18 @@ impl CheckpointManager {
 
         // 把当前工作树 stage 进私有 index，再与目标 commit 比对，得到变更集。
         git.stage_all()?;
-        let diff = git.run(&["diff", "--name-only", "-z", &commit, "--cached"])?;
+        let diff = git.run(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &commit,
+            "--cached",
+        ])?;
         let changed = split_nul(&diff.stdout);
         // index 回到 ref 指向的树，避免把“当前状态”留成下次 checkpoint 的基线。
-        let _ = git.run(&["read-tree", &metadata.commit]);
+        git.run(&["read-tree", &metadata.commit])?;
+        drop(index_guard);
 
         let current_nested = detect_current_nested_repos(&workdir, &changed);
         if !current_nested.is_empty() {
@@ -546,12 +608,16 @@ impl CheckpointManager {
             });
         }
 
-        // restore-transaction 快照：先给自己留后路。
-        let rollback_commit = match self.take(&workdir, "restore-transaction snapshot", true)? {
-            TakeOutcome::Created(metadata) | TakeOutcome::Unchanged(metadata) => {
-                Some(metadata.commit)
+        // Dry runs must not publish a rollback checkpoint.
+        let rollback_commit = if preview {
+            None
+        } else {
+            match self.take(&workdir, "restore-transaction snapshot", true)? {
+                TakeOutcome::Created(metadata) | TakeOutcome::Unchanged(metadata) => {
+                    Some(metadata.commit)
+                }
+                TakeOutcome::Skipped(_) => None,
             }
-            TakeOutcome::Skipped(_) => None,
         };
 
         let mut report = RestoreReport {
@@ -569,39 +635,10 @@ impl CheckpointManager {
             },
         };
 
-        // 分类：哪些文件可以安全还原。
-        let mut to_restore = Vec::new();
-        for relative in changed {
-            if !is_safe_relative(&relative) {
-                report.skipped_unsupported.push(relative);
-                continue;
-            }
-            let Some(entry) = ledger.entry_by_relative(&relative) else {
-                report.skipped_no_ledger.push(relative);
-                continue;
-            };
-            let absolute = workdir.join(&relative);
-            match fs::symlink_metadata(&absolute) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    report.skipped_unsupported.push(relative);
-                }
-                Ok(metadata) if metadata.is_dir() => {
-                    report.skipped_unsupported.push(relative);
-                }
-                Ok(_metadata) => {
-                    let bytes = fs::read(&absolute)?;
-                    if sha256_hex(&bytes) == entry.sha256 {
-                        to_restore.push(relative);
-                    } else {
-                        report.skipped_user_edits.push(relative);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // agent 写过后被用户删除：还原是安全的。
-                    to_restore.push(relative);
-                }
-                Err(error) => return Err(CheckpointError::Io(error)),
-            }
+        let to_restore = restore::classify(&workdir, ledger, changed, &mut report)?;
+        if preview {
+            report.restored = to_restore;
+            return Ok(report);
         }
 
         // 恢复前的内存快照。
@@ -622,6 +659,18 @@ impl CheckpointManager {
                 },
                 Err(error) => return Err(CheckpointError::Io(error)),
             };
+            let unchanged =
+                ledger
+                    .entry_by_relative(relative)
+                    .is_some_and(|entry| match &backup.bytes {
+                        Some(bytes) => !entry.deleted && sha256_hex(bytes) == entry.sha256,
+                        None => entry.deleted,
+                    });
+            if !unchanged {
+                return Err(CheckpointError::Metadata(format!(
+                    "file changed while preparing restore: {relative}"
+                )));
+            }
             report.transaction.backups.push(backup);
         }
 
@@ -763,53 +812,6 @@ impl CheckpointManager {
             }
         }
         Ok(report)
-    }
-
-    fn restore_one(
-        &self,
-        git: &GitRunner<'_>,
-        commit: &str,
-        workdir: &Path,
-        relative: &str,
-        report: &mut RestoreReport,
-    ) -> Result<(), CheckpointError> {
-        let in_commit = git.run_allow_status(
-            &["cat-file", "-e", &format!("{commit}:{relative}")],
-            &[0, 1, 128],
-        )?;
-        let absolute = workdir.join(relative);
-        if in_commit.status.success() {
-            let blob = git.run(&["cat-file", "blob", &format!("{commit}:{relative}")])?;
-            let mode = git.file_mode(commit, relative)?;
-            ensure_parent(&absolute, &mut report.transaction.created_dirs)?;
-            let temp = temp_path(&absolute);
-            fs::write(&temp, &blob.stdout)?;
-            if let Some(mode) = mode {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let permissions = if mode == 0o100755 {
-                        fs::Permissions::from_mode(0o755)
-                    } else {
-                        fs::Permissions::from_mode(0o644)
-                    };
-                    fs::set_permissions(&temp, permissions)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = mode;
-                }
-            }
-            fs::rename(&temp, &absolute)?;
-        } else {
-            // checkpoint 里没有这个文件：agent 在 checkpoint 之后创建了它，删除即恢复。
-            match fs::remove_file(&absolute) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(CheckpointError::Io(error)),
-            }
-        }
-        Ok(())
     }
 
     fn take(
@@ -1046,6 +1048,15 @@ pub struct PruneReport {
     pub removed_ledger_entries: usize,
     /// 回收的字节数。
     pub reclaimed_bytes: u64,
+}
+
+/// Paths classified by the same checkpoint and write ledger used for restore.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestorePreview {
+    pub affected_files: Vec<String>,
+    pub skipped_user_edits: Vec<String>,
+    pub skipped_no_ledger: Vec<String>,
+    pub skipped_unsupported: Vec<String>,
 }
 
 /// 恢复报告。
@@ -1365,40 +1376,8 @@ fn canonical_workdir(workdir: &Path) -> Result<PathBuf, CheckpointError> {
     Ok(canonical)
 }
 
-fn read_metadata(path: &Path) -> Result<Option<CheckpointMetadata>, CheckpointError> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| CheckpointError::Metadata(error.to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(CheckpointError::Io(error)),
-    }
-}
-
-fn write_metadata(path: &Path, metadata: &CheckpointMetadata) -> Result<(), CheckpointError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let value = serde_json::to_value(metadata)
-        .map_err(|error| CheckpointError::Metadata(error.to_string()))?;
-    let bytes = kiana_json::js_object::stringify_pretty(&value, 2);
-    let temp = temp_path(path);
-    fs::write(&temp, bytes)?;
-    fs::rename(&temp, path)?;
-    Ok(())
-}
-
-fn validate_commit(commit: &str) -> Result<String, CheckpointError> {
-    if commit.is_empty()
-        || commit.starts_with('-')
-        || commit.len() > 64
-        || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(CheckpointError::InvalidCommit(commit.to_string()));
-    }
-    Ok(commit.to_string())
-}
-
+mod metadata;
+use metadata::{read_metadata, validate_commit, write_metadata};
 fn nested_gitlinks(ls_tree: &[u8]) -> Vec<String> {
     let mut paths = Vec::new();
     for record in ls_tree.split(|byte| *byte == 0) {

@@ -2,7 +2,7 @@
 //!
 //! 黄金值来自 TS 源码的对象字面量/接口声明（`core/extensions/types.ts`、
 //! `core/cache-warmer.ts`、`core/tools/*.ts`）。测试比较**字符串**而不是 `Value`：
-//! `serde_json` 开启 `preserve_order`，字符串比较才能钉住键顺序（`ARCHITECTURE.md` §4.3）。
+//! `serde_json` 开启 `preserve_order`，字符串比较才能钉住键顺序（`docs/wiki/reference/ARCHITECTURE.md` §4.3）。
 
 use indexmap::IndexMap;
 use kiana_agent_core::{AgentMessage, AgentToolResult, AgentToolUpdateCallback};

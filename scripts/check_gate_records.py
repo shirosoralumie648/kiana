@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate Kiana gate records against the static gate graph (stdlib only).
 
-Rules (see docs/implementation/kiana-v1/GATE-CONTRACT.md):
+Rules (see docs/wiki/reference/implementation/GATE-CONTRACT.md):
 - A gate PASS requires: exit_code == 0, failed == 0, at least one evidence file
   whose sha256 matches, and an independent reviewer verdict PASS
   (reviewer.context_id != author_context_id).
@@ -32,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASE = ROOT / "docs" / "implementation" / "kiana-v1"
+BASE = ROOT / "artifacts" / "gates" / "kiana-v1"
 GRAPH = BASE / "gate-graph.json"
 CLAIMS = BASE / "gate-claims.json"
 RECORDS = BASE / "gate-records"
@@ -88,8 +88,8 @@ def git_output(*args: str) -> str:
 # gate record after the run; that must not make the certified tree "dirty".
 IGNORED_UNTRACKED = (
     "target/",
-    "docs/implementation/kiana-v1/gate-records/",
-    "docs/implementation/kiana-v1/evidence/",
+    "artifacts/gates/kiana-v1/gate-records/",
+    "artifacts/gates/kiana-v1/evidence/",
 )
 
 

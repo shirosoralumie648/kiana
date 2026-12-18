@@ -3,7 +3,7 @@
 //! TS 源：`packages/coding-agent/src/core/extensions/loader.ts` 的模块级
 //! `extensionCache` / `extensionCacheCwd` / `extensionCacheGeneration` 与
 //! `clearExtensionCache` / `useExtensionCacheCwd` / `isCurrentCacheToken`。
-//! 规范：`spec/ca-extensions.md` §2.2.2。
+//! 规范：`docs/wiki/reference/spec/ca-extensions.md` §2.2.2。
 //!
 //! # 语义
 //!
@@ -21,7 +21,7 @@
 //! # Rust 形态
 //!
 //! TS 的模块级状态在 JS 里是进程全局；`kiana-extensions` 必须跑在单线程 `LocalSet` 上
-//! （`ARCHITECTURE.md` §4.2），因此状态放在 `thread_local!`。这也让并行测试天然隔离。
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.2），因此状态放在 `thread_local!`。这也让并行测试天然隔离。
 //! 值用 `Rc<dyn Any>` 存（JS 工厂是 `rquickjs::Persistent<Function>`，`!Send`，不能进
 //! `static`）；调用方用 [`get_cached`] 的泛型参数取回具体类型。
 //!

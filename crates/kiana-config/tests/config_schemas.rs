@@ -11,7 +11,7 @@
 //! | [`rejects_non_positive_settings_token_limits`] | 无同名 TS 用例（settings 侧的非正整数限制） |
 //!
 //! 不在此文件的 TS 用例：4 个生成产物的逐字节比较、`describes legacy settings migrations
-//! accurately`（都依赖 `generate-schemas.ts` 产物，阶段 8，`ARCHITECTURE.md` §8.25）；
+//! accurately`（都依赖 `generate-schemas.ts` 产物，阶段 8，`docs/wiki/reference/ARCHITECTURE.md` §8.25）；
 //! models.json / keybindings.json / theme 的用例分别在 models-config、keybindings、kiana-tui::theme 单元。
 
 use std::path::Path;
@@ -912,6 +912,7 @@ fn settings_input_mirrors_the_known_top_level_properties() {
         "websockets",
         "shell",
         "background",
+        "workEngagement",
         "env",
         "profiles",
         "planning",

@@ -467,3 +467,409 @@ fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
         harness.cleanup();
     });
 }
+
+#[tokio::test]
+async fn work_focus_isolates_system_messages_and_prompt_deltas_across_works_and_agents() {
+    use kiana_ai::types::{Message, SystemContent, SystemMessage, SystemRole};
+    use kiana_ai::utils::transcript::get_current_system_message;
+    use kiana_resources::system_prompt::PromptMode;
+    use kiana_session_core::messages::convert_to_llm;
+
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        harness
+            .agent
+            .set_transform_context(Some(std::sync::Arc::new(move |messages, _signal| {
+                let sink = std::sync::Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(messages.clone());
+                    messages
+                })
+            })));
+
+        let session = &harness.session;
+        let engine = session.work_engine();
+        let work_a = engine
+            .create("Work A objective", vec!["check A".into()])
+            .await
+            .expect("create work A");
+        let work_b = engine
+            .create("Work B objective", vec!["check B".into()])
+            .await
+            .expect("create work B");
+
+        // Verify set_active_work(Some(...)) aligns with WorkEngine::focus metadata
+        // (writes engineFocus + workUid and overrides prior legacy=true).
+        session.set_work_legacy(true);
+        assert_eq!(session.prompt_mode(), PromptMode::AgentPrecision);
+        session.set_active_work(Some(work_a.work_id));
+        assert_eq!(session.prompt_mode(), PromptMode::WorkMasterPm);
+        assert_eq!(
+            engine
+                .active_work_uid()
+                .await
+                .expect("active uid")
+                .as_ref()
+                .map(|uid| uid.as_str()),
+            Some(work_a.work_uid.as_str())
+        );
+
+        harness.set_responses(vec![
+            text_message("A1 ok"),
+            text_message("B1 ok"),
+            text_message("Agents ok"),
+            text_message("A2 ok"),
+        ]);
+
+        // Turn 1: Work A prompt + inject a Work-A-owned SystemMessage canary.
+        session
+            .prompt("work-a-turn-1".into(), PromptOptions::default())
+            .await
+            .expect("work A turn 1");
+        session.with_session_manager_mut(|manager| {
+            manager
+                .append_message(kiana_agent_core::types::AgentMessage::Standard(
+                    Message::System(SystemMessage {
+                        role: SystemRole::System,
+                        content: SystemContent::Text("WORK_A_ONLY_SYSTEM_CANARY".into()),
+                        sections: None,
+                        tools_added: None,
+                        tools_removed: None,
+                        timestamp: 100,
+                    }),
+                ))
+                .expect("append Work A system canary");
+        });
+
+        // Turn 2: Switch to Work B -> must NOT see Work A's SystemMessage canary,
+        // and must still compile its own WorkMasterPm prompt cleanly.
+        engine.focus(work_b.work_id).await.expect("focus B");
+        assert_eq!(session.prompt_mode(), PromptMode::WorkMasterPm);
+        session
+            .prompt("work-b-turn-1".into(), PromptOptions::default())
+            .await
+            .expect("work B turn 1");
+        session.with_session_manager_mut(|manager| {
+            manager
+                .append_message(kiana_agent_core::types::AgentMessage::Standard(
+                    Message::System(SystemMessage {
+                        role: SystemRole::System,
+                        content: SystemContent::Text("WORK_B_ONLY_SYSTEM_CANARY".into()),
+                        sections: None,
+                        tools_added: None,
+                        tools_removed: None,
+                        timestamp: 200,
+                    }),
+                ))
+                .expect("append Work B system canary");
+        });
+
+        // Turn 3: Unfocus into Agents mode -> must NOT see Work A or Work B SystemMessages
+        // and must switch cleanly to AgentPrecision.
+        // Real mode switch must release both the Work and underlying legacy context.
+        session.set_work_legacy(true);
+        engine.switch_to_agents().expect("switch to Agents");
+        assert_eq!(session.prompt_mode(), PromptMode::AgentPrecision);
+        session
+            .prompt("agents-mode-turn-1".into(), PromptOptions::default())
+            .await
+            .expect("agents turn");
+        session.with_session_manager_mut(|manager| {
+            manager
+                .append_message(kiana_agent_core::types::AgentMessage::Standard(
+                    Message::System(SystemMessage {
+                        role: SystemRole::System,
+                        content: SystemContent::Text("AGENTS_ONLY_SYSTEM_CANARY".into()),
+                        sections: None,
+                        tools_added: None,
+                        tools_removed: None,
+                        timestamp: 300,
+                    }),
+                ))
+                .expect("append Agents system canary");
+        });
+
+        // Turn 4: Return to Work A (`A -> B -> Agents -> A`) -> must keep Work A's
+        // SystemMessage & WorkMasterPm mode, and exclude Work B + Agents SystemMessages.
+        engine.focus(work_a.work_id).await.expect("return to A");
+        assert_eq!(session.prompt_mode(), PromptMode::WorkMasterPm);
+        session
+            .prompt("work-a-turn-2".into(), PromptOptions::default())
+            .await
+            .expect("work A turn 2");
+
+        let timeline = engine.timeline_projection(None, 0).unwrap();
+        let user_turns = timeline
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == kiana_session::projections::TimelineEntryKind::UserTurn)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            user_turns
+                .iter()
+                .map(|entry| entry.identity.work_uid.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some(work_a.work_uid.as_str()),
+                Some(work_b.work_uid.as_str()),
+                None,
+                Some(work_a.work_uid.as_str()),
+            ]
+        );
+        assert!(!timeline.incomplete);
+        let branch = session.session_manager().get_branch(None);
+        let start_b = branch
+            .iter()
+            .position(|entry| entry.id() == user_turns[1].id)
+            .unwrap();
+        let window = engine
+            .timeline_projection(None, branch.len() - start_b)
+            .unwrap();
+        assert!(window.incomplete);
+        assert_eq!(
+            window.entries[0].identity.work_uid.as_deref(),
+            Some(work_b.work_uid.as_str())
+        );
+
+        let requests = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(requests.len(), 4);
+
+        let mode_contract = |messages: &[kiana_agent_core::types::AgentMessage]| -> String {
+            let llm = convert_to_llm(messages);
+            let mut sections = get_current_system_message(&llm)
+                .expect("system message must exist in request")
+                .sections
+                .expect("sections must exist");
+            sections
+                .shift_remove("mode_contract")
+                .flatten()
+                .expect("mode_contract must exist")
+        };
+
+        // Request 0: Work A turn 1
+        assert!(mode_contract(&requests[0]).contains("Work Mode (Master PM)"));
+
+        // Request 1: Work B turn 1 — zero leak of Work A's SystemMessage or history, valid WorkMasterPm
+        let req_b = captured_text(&requests[1]);
+        assert!(
+            !req_b.contains("WORK_A_ONLY_SYSTEM_CANARY"),
+            "Work A SystemMessage leaked into Work B: {req_b}"
+        );
+        assert!(
+            !req_b.contains("work-a-turn-1"),
+            "Work A message leaked into Work B: {req_b}"
+        );
+        assert!(mode_contract(&requests[1]).contains("Work Mode (Master PM)"));
+
+        // Request 2: Agents mode — zero leak of Work A or Work B SystemMessages, valid AgentPrecision
+        let req_agents = captured_text(&requests[2]);
+        assert!(
+            !req_agents.contains("WORK_A_ONLY_SYSTEM_CANARY"),
+            "Work A SystemMessage leaked into Agents mode: {req_agents}"
+        );
+        assert!(
+            !req_agents.contains("WORK_B_ONLY_SYSTEM_CANARY"),
+            "Work B SystemMessage leaked into Agents mode: {req_agents}"
+        );
+        assert!(mode_contract(&requests[2]).contains("Agent Mode (Precision Execution)"));
+
+        // Request 3: Return to Work A — keeps Work A SystemMessage & WorkMasterPm, zero leak from B/Agents
+        let req_a2 = captured_text(&requests[3]);
+        assert!(
+            req_a2.contains("WORK_A_ONLY_SYSTEM_CANARY"),
+            "Work A should retain its own SystemMessage: {req_a2}"
+        );
+        assert!(
+            !req_a2.contains("WORK_B_ONLY_SYSTEM_CANARY"),
+            "Work B SystemMessage leaked into Work A: {req_a2}"
+        );
+        assert!(
+            !req_a2.contains("AGENTS_ONLY_SYSTEM_CANARY"),
+            "Agents SystemMessage leaked into Work A: {req_a2}"
+        );
+        assert!(
+            !req_a2.contains("agents-mode-turn-1"),
+            "Agents turn leaked into Work A: {req_a2}"
+        );
+        assert!(mode_contract(&requests[3]).contains("Work Mode (Master PM)"));
+
+        drop(requests);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn background_task_notifications_do_not_leak_across_works_or_agents() {
+    use kiana_session::background::{BackgroundTaskSpec, TaskOutcome};
+
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(ContinuityOptions {
+                execution: false,
+                checkpoints: false,
+                background: true,
+                acceptance: false,
+                ..ContinuityOptions::new(&state.path().join("continuity"))
+            }),
+            ..Default::default()
+        })
+        .await;
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        harness
+            .agent
+            .set_transform_context(Some(std::sync::Arc::new(move |messages, _signal| {
+                let sink = std::sync::Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(messages.clone());
+                    messages
+                })
+            })));
+
+        let session = &harness.session;
+        let engine = session.work_engine();
+        let work_a = engine
+            .create("Work A bg", Vec::new())
+            .await
+            .expect("work A");
+        let work_b = engine
+            .create("Work B bg", Vec::new())
+            .await
+            .expect("work B");
+
+        // Start a background task while focused on Work A.
+        engine.focus(work_a.work_id).await.expect("focus A");
+        let task_a = session
+            .start_background_task(
+                BackgroundTaskSpec::new(session.session_id(), "turn-a", "bash")
+                    .with_description("work-a-job"),
+                |_ctx| async move { TaskOutcome::completed("done-from-work-a") },
+            )
+            .await
+            .expect("start task A");
+
+        for _ in 0..100 {
+            if session.pending_background_notifications() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.pending_background_notifications(), 1);
+
+        harness.set_responses(vec![
+            text_message("B reply"),
+            text_message("Agents reply 1"),
+            text_message("A reply"),
+            text_message("Agents reply 2"),
+        ]);
+
+        // Switch to Work B: task_a notification must NOT drain or leak into Work B.
+        engine.focus(work_b.work_id).await.expect("focus B");
+        session
+            .prompt("work B check".into(), PromptOptions::default())
+            .await
+            .expect("work B prompt");
+        assert_eq!(
+            session.pending_background_notifications(),
+            1,
+            "Work A notification must stay queued while Work B is focused"
+        );
+
+        // Switch to unfocused Agents mode: task_a notification must STILL stay queued.
+        engine.unfocus().expect("unfocus to Agents");
+        session
+            .prompt("agents check".into(), PromptOptions::default())
+            .await
+            .expect("agents prompt");
+        assert_eq!(
+            session.pending_background_notifications(),
+            1,
+            "Work A notification must stay queued while unfocused in Agents mode"
+        );
+
+        // Start an unscoped background task in Agents mode.
+        let task_agents = session
+            .start_background_task(
+                BackgroundTaskSpec::new(session.session_id(), "turn-agents", "bash")
+                    .with_description("agents-job"),
+                |_ctx| async move { TaskOutcome::completed("done-from-agents") },
+            )
+            .await
+            .expect("start agents task");
+
+        for _ in 0..100 {
+            if session.pending_background_notifications() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.pending_background_notifications(), 2);
+
+        // Return to Work A: ONLY task_a drains into Work A; task_agents remains queued!
+        engine.focus(work_a.work_id).await.expect("return to A");
+        session
+            .prompt("work A check".into(), PromptOptions::default())
+            .await
+            .expect("work A prompt");
+        assert_eq!(
+            session.pending_background_notifications(),
+            1,
+            "Agents notification must remain queued while Work A is focused"
+        );
+
+        // Return to Agents mode: task_agents now drains!
+        engine.unfocus().expect("unfocus to Agents again");
+        session
+            .prompt("agents check 2".into(), PromptOptions::default())
+            .await
+            .expect("agents prompt 2");
+        assert_eq!(session.pending_background_notifications(), 0);
+
+        let requests = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(requests.len(), 4);
+        assert!(
+            !captured_text(&requests[0]).contains(&task_a.task_id),
+            "Work A background notification leaked into Work B"
+        );
+        assert!(
+            !captured_text(&requests[1]).contains(&task_a.task_id),
+            "Work A background notification leaked into Agents mode"
+        );
+        let req_a = captured_text(&requests[2]);
+        assert!(
+            req_a.contains(&task_a.task_id),
+            "Work A must receive its own queued notification on refocus"
+        );
+        assert!(
+            !req_a.contains(&task_agents.task_id),
+            "Agents mode notification leaked into Work A"
+        );
+        assert!(
+            captured_text(&requests[3]).contains(&task_agents.task_id),
+            "Agents mode must receive its own queued notification on unfocus"
+        );
+
+        drop(requests);
+        harness.cleanup();
+    })
+    .await;
+}

@@ -1,7 +1,7 @@
 //! `requestCatalog` / `readCatalog` / `parseCatalog`（基于 reqwest）。
 //!
 //! TS 源：`packages/coding-agent/src/core/remote-catalog-provider.ts` 的辅助函数。
-//! 规范：`spec/ca-config-models.md` §2.24.2、§A.1.5（307 重定向契约）。
+//! 规范：`docs/wiki/reference/spec/ca-config-models.md` §2.24.2、§A.1.5（307 重定向契约）。
 //!
 //! - URL：`<catalogBaseUrl>/api/models/providers/<encodeURIComponent(id)>?types=chat%2Cimage%2Cclassifier`。
 //!   `encodeURIComponent` 的保留集是 `A-Za-z0-9-_.!~*'()`（**不是** form-urlencoded），

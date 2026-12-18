@@ -18,6 +18,22 @@ pub(super) struct TelemetryLifecycle {
 }
 
 impl AgentSession {
+    pub(crate) fn telemetry_status(&self) -> (Vec<&'static str>, bool, bool) {
+        let lifecycle = lock(&self.core.telemetry_lifecycle);
+        let signals = if lifecycle.as_ref().is_some_and(|state| state.export_enabled) {
+            self.core.telemetry.export_signals()
+        } else {
+            Vec::new()
+        };
+        (
+            signals,
+            self.core.telemetry.capture_content(),
+            lifecycle
+                .as_ref()
+                .is_some_and(|state| state.log_sink.is_some()),
+        )
+    }
+
     pub(crate) fn start_telemetry_export_loop(&self) {
         let mut lifecycle = lock(&self.core.telemetry_lifecycle);
         if let Some(lifecycle) = lifecycle.as_mut()
@@ -118,6 +134,7 @@ impl Core {
             &settings,
             continuity_options,
             continuity_disabled || remote_tools.is_some(),
+            &session_manager.get_header_json(),
         );
         // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
         // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
@@ -393,6 +410,8 @@ impl Core {
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         let resource_loader_id = session_thread::register_loader(&resource_loader);
         Ok(Core {
+            provenance_sink: Mutex::default(),
+            orchestration: Mutex::default(),
             agent,
             session_manager: Mutex::new(session_manager),
             session_override: Mutex::new(None),
@@ -563,7 +582,13 @@ impl Core {
             last_context_error,
             approval_waiters,
             approval_ttl_ms,
+            worker_approval_transport: Mutex::new(None),
             work_scope: Mutex::new(WorkScopeSnapshot::default()),
+            pm_inspection: Mutex::default(),
+            pm_sync: Mutex::new(Default::default()),
+            pm_recall: Mutex::default(),
+            pm_brief: Mutex::default(),
+            known_work_uids: Mutex::new(HashMap::new()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
         })
@@ -660,7 +685,7 @@ impl Core {
         let projection = self.projection();
         // 优先使用与门禁同一套 resolve_scope（含 work_uid/status/Degraded 元数据）；
         // 只有快照尚未刷新等异常情况下才退回纯历史过滤。
-        let scoped = match self.resolve_scope_sync(&projection) {
+        let mut scoped = match self.resolve_scope_sync(&projection) {
             Ok(scoped) => scoped,
             Err(_) => {
                 let branch = self.branch();
@@ -684,6 +709,7 @@ impl Core {
                 }
             }
         };
+        self.select_desk_history(&projection, &mut scoped);
         (projection, scoped)
     }
 
@@ -712,7 +738,73 @@ impl Core {
                 Err(error) => snapshot.ledger_error = Some(error.to_string()),
             }
         }
+        {
+            let mut known = lock(&self.known_work_uids);
+            for header in &snapshot.headers {
+                known.insert(
+                    (header.owner_conversation_id.clone(), header.work_id),
+                    header.work_uid.clone(),
+                );
+            }
+        }
         *lock(&self.work_scope) = snapshot;
+    }
+
+    /// 记录会话内已知的 `WorkId -> workUid` 映射，供 `set_active_work` 等同步路径补齐元数据。
+    pub(super) fn record_known_work_uid(
+        &self,
+        session_id: &str,
+        work_id: crate::subagent::WorkId,
+        work_uid: String,
+    ) {
+        if !work_uid.trim().is_empty() {
+            lock(&self.known_work_uids).insert((session_id.to_owned(), work_id), work_uid);
+        }
+    }
+
+    /// 解析当前会话中 `work_id` 已知的规范 `workUid`（快照 → 缓存 → 分支历史标记）。
+    pub(super) fn known_work_uid(&self, work_id: crate::subagent::WorkId) -> Option<String> {
+        let session_id = self.session_id();
+        {
+            let snapshot = lock(&self.work_scope);
+            if let Some(header) = snapshot.headers.iter().find(|header| {
+                header.work_id == work_id && header.owner_conversation_id == session_id
+            }) {
+                return Some(header.work_uid.clone());
+            }
+        }
+        if let Some(uid) = lock(&self.known_work_uids)
+            .get(&(session_id, work_id))
+            .cloned()
+        {
+            return Some(uid);
+        }
+        self.with_session(|manager| {
+            crate::work_context::work_branch_rev(manager).find_map(|entry| {
+                (crate::work_context::focus_work_id(entry) == Some(Some(work_id)))
+                    .then(|| crate::work_context::focus_work_uid(entry).map(str::to_owned))
+                    .flatten()
+            })
+        })
+    }
+
+    /// 返回当前焦点 Work 的活动 Run ID（仅在聚焦 Work 且账本记录存在活动 Run 时）。
+    pub(super) fn active_work_run_id(&self) -> Option<String> {
+        let (work_id, uid, legacy) = self.with_session(|manager| {
+            let (work_id, uid, legacy) =
+                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+            (work_id, uid.map(str::to_owned), legacy)
+        });
+        if legacy {
+            return None;
+        }
+        let uid = uid.or_else(|| work_id.and_then(|id| self.known_work_uid(id)))?;
+        let snapshot = lock(&self.work_scope);
+        snapshot
+            .current_works
+            .iter()
+            .find(|work| work.work_uid.as_str() == uid)
+            .and_then(|work| work.active_run.as_ref().map(|run| run.0.clone()))
     }
 
     /// 会话内 Work 变更后失效快照（下一次 run 重新读取账本）。
@@ -843,71 +935,6 @@ impl Core {
                 .find_map(crate::work_context::focus_work_id)
                 .flatten()
         })
-    }
-
-    /// 把 active Work 的状态/验收/证据摘要注入本次请求副本（W-02）。
-    ///
-    /// 只影响请求副本，不写会话；账本不可读时降级为“没有摘要”并留下诊断。
-    pub(super) async fn attach_active_work_context(
-        &self,
-        context: &mut AgentContext,
-        active_work: Option<crate::subagent::WorkId>,
-    ) {
-        use crate::subagent::work::WorkStore as _;
-
-        let Some(work_id) = active_work else {
-            return;
-        };
-        let Some(store) = self
-            .continuity
-            .as_ref()
-            .and_then(|continuity| continuity.work_store())
-            .cloned()
-        else {
-            return;
-        };
-        let session_id = self.session_id();
-        // CTX-01：header 是 Work 的权威业务定义，零 Run 时仍然必须注入。先读 header，
-        // 再尝试当前 Run；任一路径失败都只写诊断，不把请求变成无作用域。
-        let header = match store.load_work(&session_id, work_id).await {
-            Ok(header) => header,
-            Err(error) => {
-                if let Some(continuity) = &self.continuity {
-                    continuity.push_diagnostic(format!(
-                        "active work {} header is unavailable: {error}",
-                        work_id.0
-                    ));
-                }
-                None
-            }
-        };
-        let record = match store.load(&session_id, work_id).await {
-            Ok(record) => record,
-            Err(error) => {
-                if let Some(continuity) = &self.continuity {
-                    continuity.push_diagnostic(format!(
-                        "active work {} run context is unavailable: {error}",
-                        work_id.0
-                    ));
-                }
-                None
-            }
-        };
-        let text = match (record.as_ref(), header.as_ref()) {
-            (Some(record), header) => {
-                crate::work_context::work_context_attachment_with_header(record, header)
-            }
-            (None, Some(header)) => crate::work_context::work_header_attachment(header),
-            (None, None) => return,
-        };
-        // P2/D4：Work 内容是 user_data，不提升为 system。
-        context
-            .messages
-            .push(AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Text(text),
-                timestamp: now_ms(),
-            })));
     }
 
     /// 记录本次实际组装的请求副本摘要（W-02 可观测性）。

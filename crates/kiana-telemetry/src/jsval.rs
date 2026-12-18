@@ -98,7 +98,7 @@ pub(crate) fn sort_js_keys<V: Clone>(map: &IndexMap<String, V>) -> IndexMap<Stri
 ///
 /// Rust 的 `str`/`String` 的 `Ord` 是 UTF-8 字节序（等价于 Unicode 标量序），对 BMP 内的字符
 /// 与 UTF-16 一致，但排到代理对（U+10000 以上）时顺序不同：U+1F600（😀）在 UTF-16 里以
-/// U+D83D 开头，小于 U+FFFD，而按标量序却更大（ARCHITECTURE.md §4.6）。
+/// U+D83D 开头，小于 U+FFFD，而按标量序却更大（docs/wiki/reference/ARCHITECTURE.md §4.6）。
 ///
 /// 例：JS 中 `"😀" < "\u{FFFD}"` 为真（首单元 U+D83D < U+FFFD），Rust 的 `"😀" < "\u{FFFD}"`
 /// 为假（标量 U+1F600 > U+FFFD）。`encode_utf16()` 是迭代器，比较过程不分配临时字符串。

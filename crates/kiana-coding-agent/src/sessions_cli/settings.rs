@@ -1,3 +1,5 @@
+//! 为会话维护命令读取发现路径所需的设置，避免触发正常对话的初始化流程。
+
 use std::path::Path;
 
 use kiana_config::settings::{

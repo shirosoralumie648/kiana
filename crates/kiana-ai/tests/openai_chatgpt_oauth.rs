@@ -380,7 +380,7 @@ async fn refreshes_with_the_credentials_issued_client_id_and_stores_replacement_
 ///
 /// 只 `close()`（停止 accept）不够：旧 server 的 handler 仍阻塞在读取请求上，这条连接会
 /// 活到进程结束；下一次登录的回调可能沿它送达并被旧 state 拒绝，而新登录永远等不到
-/// result（spec/ai-auth.md §2.12）。
+/// result（docs/wiki/reference/spec/ai-auth.md §2.12）。
 #[tokio::test]
 async fn closes_preconnected_sockets_when_login_settles() {
     let _guard = SERIAL.lock().await;
@@ -466,7 +466,7 @@ async fn closes_preconnected_sockets_when_login_settles() {
 
 /// 回归：端口 1455 被占用时 `login` 必须抛 TS 的固定文案（不换端口、不吞掉错误）。
 ///
-/// 对应 spec/ai-auth.md §2.12：让回调用另一个端口会让浏览器的回调打到占用端口的
+/// 对应 docs/wiki/reference/spec/ai-auth.md §2.12：让回调用另一个端口会让浏览器的回调打到占用端口的
 /// 另一个登录 / Codex CLI 上，因此这里明确报错。
 #[tokio::test]
 async fn reports_the_fixed_port_when_it_is_in_use() {

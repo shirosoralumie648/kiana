@@ -332,7 +332,7 @@ def md(result, json_path, markdown_path=None):
         rest = '、'.join(f'{STATUS_LABELS.get(k,k)} {v}' for k,v in s['by_status'].items() if k not in common)
         lines.append(f"| {label} | {s['cells']} | {s['dispatched']} | {s['planned_only']} | {s['passed']} | "
                      f"{s['failed']} | {s['timeout']} | {s['awaiting_grade']} | {s['missing']} | {rest or '—'} |")
-    logs = EVALS.parent/'docs/plans/logs'
+    logs = EVALS.parent/'target/kiana-eval-reports'
     target_dir = Path(markdown_path).resolve().parent if markdown_path else logs
     inference = os.path.relpath(logs/'three-way-calibration-inference-review.md',target_dir)
     lines.extend(['', '“有派发证据”是累积数，要求单格运行目录、提交或原始回执。各状态列互斥。'

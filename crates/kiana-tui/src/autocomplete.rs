@@ -12,15 +12,15 @@
 //! ## 与 JS 对齐的细节
 //!
 //! - **UTF-16 索引**：`cursorCol`/`prefix.length`/`item.value.length` 全部是 UTF-16 码元数
-//!   （ARCHITECTURE.md §4.6），因此 `utf16_len` / `slice_prefix` / `slice_suffix` 是
+//!   （docs/wiki/reference/ARCHITECTURE.md §4.6），因此 `utf16_len` / `slice_prefix` / `slice_suffix` 是
 //!   本模块所有切片与长度计算的基础。
 //! - **`node:path` posix 语义**：`dirname`/`basename`/`join`/`normalize` 在本模块内按 Node
 //!   的实现逐行重写（`path_dirname` 等），以保持 `dirname("a/")` 与
 //!   `join("/a", "/b")` 等调用的行为。
 //! - **`localeCompare`**：见 [`locale_compare`]（ICU4X collation，locale 从 `LC_ALL`/
 //!   `LC_MESSAGES`/`LANG` 解析；`C`/`POSIX` → `en-US`，**空值** → `und`，都未设置 → `en-US`；
-//!   ARCHITECTURE.md §8 第 27 条）。
-//! - **`AbortSignal` → `CancellationToken`**（ARCHITECTURE.md §4.2）：每个 `await` 之后都要
+//!   docs/wiki/reference/ARCHITECTURE.md §8 第 27 条）。
+//! - **`AbortSignal` → `CancellationToken`**（docs/wiki/reference/ARCHITECTURE.md §4.2）：每个 `await` 之后都要
 //!   重新检查取消状态；`fd` 子进程被取消时以 SIGKILL 终止（`kill_on_drop`）。
 //!
 //! ## 在 crate 中的位置
@@ -73,7 +73,7 @@ use crate::fuzzy::fuzzy_filter;
 use crate::text::{is_autocomplete_separator, is_js_whitespace, trim_js};
 
 // ============================================================================
-// 公开类型（spec/tui-text.md §2.10.1，签名与 tui-components.md §5.1 一致）
+// 公开类型（docs/wiki/reference/spec/tui-text.md §2.10.1，签名与 tui-components.md §5.1 一致）
 // ============================================================================
 
 /// 一条补全候选。TS: `interface AutocompleteItem`。
@@ -125,7 +125,7 @@ pub type ArgumentCompletionsFuture<'a> =
 ///
 /// `getArgumentCompletions` 是可选成员；Rust 用 `Option<Box<dyn Fn>>` 保留“未提供”与
 /// “提供了但返回 `None`”的区别（TS 的 `"getArgumentCompletions" in command` 探测，见
-/// `spec/tui-components.md` §A.9 的同类约定）。
+/// `docs/wiki/reference/spec/tui-components.md` §A.9 的同类约定）。
 pub struct SlashCommand {
     /// 命令名，**不含**前导 `/`（补全时由调用方拼上）。
     pub name: String,
@@ -311,7 +311,7 @@ pub struct ApplyCompletionResult {
 
 /// 补全提供者。TS: `interface AutocompleteProvider`。
 ///
-/// 签名与 `spec/tui-components.md` §5.1 一致（`Editor` 消费的唯一契约）。
+/// 签名与 `docs/wiki/reference/spec/tui-components.md` §5.1 一致（`Editor` 消费的唯一契约）。
 /// trait 要求 `Send`：Editor 把 provider 装箱保存，并在异步补全请求里跨 `await` 持有它；
 /// 因此实现里的可变状态也必须能在请求期间被独占（`get_suggestions` 取 `&mut self`）。
 pub trait AutocompleteProvider: Send {
@@ -375,7 +375,7 @@ pub trait AutocompleteProvider: Send {
 }
 
 // ============================================================================
-// UTF-16 工具（ARCHITECTURE.md §4.6）
+// UTF-16 工具（docs/wiki/reference/ARCHITECTURE.md §4.6）
 // ============================================================================
 
 /// `string.length`（UTF-16 码元数）。

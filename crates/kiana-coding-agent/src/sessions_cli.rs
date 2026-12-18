@@ -1,3 +1,4 @@
+//! 管理磁盘上的会话记录。区分列表、诊断、修复与保留策略清理，写操作受显式参数控制。
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
@@ -23,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::setup::Output;
 
+pub(crate) mod headers;
+pub(crate) mod legacy_work;
 mod settings;
 pub(crate) use settings::read_only_settings;
 
@@ -94,6 +97,9 @@ pub(crate) fn run_read_only(
         Err(error) => return usage_error(&error, output),
     };
     let settings = read_only_settings(cwd, agent_dir, settings_policy);
+    // A configured flat directory changes where --all scans, not whether
+    // an implicit project request is allowed to inspect a foreign session.
+    let project_only = !options.all && options.path.is_none();
     let default_dir = match crate::app::resolve_session_dir(None, &settings) {
         Some(custom) => {
             options.all = false;
@@ -101,7 +107,7 @@ pub(crate) fn run_read_only(
         }
         None => get_default_session_dir_path(cwd, &agent_dir.to_string_lossy()),
     };
-    let paths = match targets(
+    let mut paths = match targets(
         &options,
         &agent_dir.join("sessions"),
         Path::new(&default_dir),
@@ -112,6 +118,12 @@ pub(crate) fn run_read_only(
             return 1;
         }
     };
+    if project_only {
+        paths.retain(|path| {
+            headers::read_header(path)
+                .is_ok_and(|header| headers::belongs_to(&header, Path::new(cwd)))
+        });
+    }
     match command.as_str() {
         "list" => {
             list(&paths, options.json, output);
@@ -127,67 +139,8 @@ fn usage_error(error: &str, output: &Output) -> i32 {
     1
 }
 
-fn directory_entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
-    let entries = fs::read_dir(path).and_then(Iterator::collect::<io::Result<Vec<_>>>);
-    match entries {
-        Ok(entries) => Ok(entries),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
-    }
-}
-
-fn targets(options: &Options<'_>, root: &Path, default_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut paths = Vec::new();
-    if let Some(path) = options.path {
-        let path = Path::new(path);
-        let metadata =
-            fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        if metadata.is_file() {
-            return Ok(vec![path.to_owned()]);
-        }
-        if !metadata.is_dir() {
-            return Err(format!(
-                "{}: expected a session file or directory",
-                path.display()
-            ));
-        }
-        collect_files(path, &mut paths)?;
-    } else if options.all {
-        for entry in directory_entries(root)? {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("--")
-                && name.ends_with("--")
-                && entry
-                    .file_type()
-                    .map_err(|error| format!("{}: {error}", entry.path().display()))?
-                    .is_dir()
-            {
-                collect_files(&entry.path(), &mut paths)?;
-            }
-        }
-    } else {
-        collect_files(default_dir, &mut paths)?;
-    }
-    paths.sort();
-    Ok(paths)
-}
-
-fn collect_files(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in directory_entries(dir)? {
-        let path = entry.path();
-        let kind = entry
-            .file_type()
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if path.extension().is_some_and(|ext| ext == "jsonl")
-            && (kind.is_file() || kind.is_symlink())
-        {
-            paths.push(path);
-        }
-    }
-    Ok(())
-}
-
+mod discovery;
+use discovery::targets;
 fn health_label(health: &SessionFileHealth) -> &'static str {
     match health {
         SessionFileHealth::Empty => "empty",

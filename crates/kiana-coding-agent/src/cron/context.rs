@@ -1,3 +1,5 @@
+//! 解析定时任务引用的会话上下文，在读取历史前限制来源数量和文件大小。
+
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};

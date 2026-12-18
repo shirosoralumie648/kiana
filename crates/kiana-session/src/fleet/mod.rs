@@ -1,5 +1,6 @@
 //! Fleet runs local agents with scoped authority, isolated workspaces, and a shared task board.
 
+mod activity;
 mod authority;
 mod context;
 mod control;
@@ -12,6 +13,10 @@ pub mod tasks;
 mod types;
 mod workspace;
 
+pub(crate) use activity::within_node;
+pub use activity::{
+    ProviderActivity, RequestActivity, RequestState, WorkerActivity, WorkflowActivity,
+};
 pub use context::{FleetContext, FleetExecutor, FleetProgress};
 pub use session_executor::*;
 pub use tasks::{FleetTask, TaskBoard, TaskSpec};
@@ -24,7 +29,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use crate::subagent::{IsolatedWorkspace, IsolationMode, IsolationOptions, create_workspace};
@@ -37,6 +42,9 @@ use self::scope::overlaps;
 const MAX_AGENT_DEPTH: usize = 8;
 const MAX_FAN_OUT: usize = 32;
 const CANCEL_DRAIN: Duration = Duration::from_secs(5);
+const FLEET_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+type FleetEventSink = Rc<dyn Fn(&FleetEvent)>;
 /// Shared handle for managing a Fleet on its owning Tokio `LocalSet`.
 #[derive(Clone)]
 pub struct Fleet(Rc<FleetInner>);
@@ -59,6 +67,8 @@ struct FleetInner {
     audit: RefCell<Vec<FleetAuditEvent>>,
     tasks: TaskBoard,
     durability: RefCell<Option<durability::Durability>>,
+    events: broadcast::Sender<FleetEvent>,
+    event_sinks: RefCell<Vec<FleetEventSink>>,
 }
 
 impl Drop for FleetInner {
@@ -92,6 +102,9 @@ struct AgentState {
     cancel: CancellationToken,
     stop: Option<StopRequest>,
     generation: u64,
+    restored: bool,
+    binding: Option<activity::Binding>,
+    on_terminal: Option<Box<dyn FnOnce()>>,
     revision: u64,
     mailbox: VecDeque<FleetMessage>,
     message_hop: u8,
@@ -150,9 +163,29 @@ impl Fleet {
             audit: RefCell::new(Vec::new()),
             tasks: TaskBoard::default(),
             durability: RefCell::new(None),
+            events: broadcast::channel(FLEET_EVENT_CHANNEL_CAPACITY).0,
+            event_sinks: RefCell::new(Vec::new()),
         }));
         fleet.0.tasks.bind(Rc::downgrade(&fleet.0));
         fleet
+    }
+
+    /// Subscribes to live [`FleetEvent`] transitions pushed immediately on state changes.
+    pub fn subscribe(&self) -> broadcast::Receiver<FleetEvent> {
+        self.0.events.subscribe()
+    }
+
+    pub(crate) fn on_event(&self, sink: FleetEventSink) {
+        self.0.event_sinks.borrow_mut().push(sink);
+    }
+
+    pub(super) fn emit(&self, event: FleetEvent) {
+        self.notify_terminal(&event);
+        let sinks = self.0.event_sinks.borrow().clone();
+        for sink in sinks {
+            sink(&event);
+        }
+        let _ = self.0.events.send(event);
     }
 
     pub fn tasks(&self) -> TaskBoard {
@@ -174,6 +207,12 @@ impl Fleet {
             self.0.tasks.restore_claim(task, previous);
             return Err(error);
         }
+        self.emit(FleetEvent::TaskUpdated {
+            task_id: task.to_owned(),
+            action: "claim".to_owned(),
+            owner: Some(agent),
+            completed: false,
+        });
         Ok(())
     }
 
@@ -218,7 +257,20 @@ impl Fleet {
             return Err(rollback(entries, error));
         }
         for entry in entries {
+            let (agent_id, role, parent_id) = {
+                let state = entry.state.borrow();
+                (
+                    state.id,
+                    state.prepared.config.role.clone(),
+                    state.request.parent_id,
+                )
+            };
             self.launch(entry);
+            self.emit(FleetEvent::Spawned {
+                agent_id,
+                role,
+                parent_id,
+            });
         }
         Ok(ids)
     }
@@ -298,6 +350,13 @@ impl Fleet {
     ) -> Result<(RoleDefinition, PreparedRole), FleetError> {
         if request.task.trim().is_empty() {
             return Err(FleetError::Invalid("agent task must not be empty".into()));
+        }
+        if let Some(parent) = request.parent_id
+            && self.entry(parent)?.state.borrow().request.work_uid != request.work_uid
+        {
+            return Err(FleetError::Permission(
+                "A child must belong to its parent's Work.".into(),
+            ));
         }
         let parent = self.parent_authority(request.parent_id, active_parent)?;
         let role = self
@@ -470,7 +529,21 @@ impl Fleet {
             };
             finalize(&entry, &tasks, outcome);
             if let Some(fleet) = fleet.upgrade() {
-                let _ = Fleet(fleet).flush_checkpoint();
+                let fleet = Fleet(fleet);
+                let _ = fleet.flush_checkpoint();
+                let (agent_id, status, agent_revision) = {
+                    let state = entry.state.borrow();
+                    (state.id, state.status, state.revision)
+                };
+                if status.is_terminal() {
+                    fleet.emit(FleetEvent::Completed { agent_id, status });
+                } else {
+                    fleet.emit(FleetEvent::StatusChanged {
+                        agent_id,
+                        status,
+                        agent_revision,
+                    });
+                }
             }
         });
     }
@@ -478,88 +551,7 @@ impl Fleet {
 
 type Admission = (SpawnRequest, RoleDefinition, PreparedRole, IsolationMode);
 
-impl AgentEntry {
-    fn new(
-        id: AgentId,
-        request: SpawnRequest,
-        role: RoleDefinition,
-        prepared: PreparedRole,
-        workspace: Option<IsolatedWorkspace>,
-        default_cwd: &std::path::Path,
-    ) -> Self {
-        let cwd = workspace
-            .as_ref()
-            .map_or(default_cwd, IsolatedWorkspace::root)
-            .to_owned();
-        let effective_thinking = prepared.config.thinking.clone();
-        Self {
-            state: Rc::new(RefCell::new(AgentState {
-                id,
-                request,
-                role,
-                prepared,
-                workspace,
-                cwd,
-                effective_thinking,
-                status: AgentStatus::Queued,
-                started: None,
-                elapsed: Duration::ZERO,
-                cancel: CancellationToken::new(),
-                stop: None,
-                revision: 1,
-                generation: 0,
-                mailbox: VecDeque::new(),
-                message_hop: 0,
-                pending_patch: None,
-                needs_approval: false,
-                current_tool: None,
-                cost: 0.0,
-                tokens: 0,
-                read: FleetRead::default(),
-                handoff: None,
-                cleanup_error: None,
-            })),
-            changed: Rc::new(Notify::new()),
-        }
-    }
-
-    fn snapshot(&self) -> AgentSnapshot {
-        let state = self.state.borrow();
-        let elapsed = state.elapsed
-            + state
-                .started
-                .map_or(Duration::ZERO, |started| started.elapsed());
-        AgentSnapshot {
-            agent_id: state.id,
-            parent_id: state.request.parent_id,
-            role: state.prepared.config.role.clone(),
-            model: state.prepared.config.model.clone(),
-            effective_thinking: state.effective_thinking.clone(),
-            worktree: state
-                .workspace
-                .as_ref()
-                .map(|worktree| worktree.root().to_owned()),
-            status: state.status,
-            current_tool: state.current_tool.clone(),
-            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            tokens: state.tokens,
-            cost_usd: state.cost,
-            needs_approval: state.needs_approval || state.pending_patch.is_some(),
-            agent_revision: state.revision,
-        }
-    }
-
-    async fn wait_idle(&self) -> AgentSnapshot {
-        loop {
-            let changed = self.changed.notified();
-            let snapshot = self.snapshot();
-            if snapshot.status.is_terminal() || snapshot.status == AgentStatus::Paused {
-                return snapshot;
-            }
-            changed.await;
-        }
-    }
-}
+mod entry;
 
 fn tree(
     parent: Option<AgentId>,

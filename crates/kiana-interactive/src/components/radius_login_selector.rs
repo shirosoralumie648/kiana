@@ -14,8 +14,7 @@
 //!
 //! ## 职责与调用方
 //!
-//! `/login` 命令构造登录方式列表时使用（调用方
-//! `interactive_mode::commands::auth`）：普通选项原样交给内层
+//! 普通选项原样交给内层
 //! [`ExtensionSelectorComponent`]，只有当 Radius 选项被高亮时才把该行重绘成四色微光。
 //! 微光状态完全封装在本组件内，内层选择器与其它选择器都看不到它。
 //!
@@ -43,9 +42,7 @@
 //!
 //! `AnimationState.timer` 初值是 `None`，所以 [`create_login_menu_selector`] 返回的组件
 //! **不会自己动**：只有宿主调用 [`RadiusLoginMenuComponent::set_timer`] 之后，`schedule` 才会
-//! 排下第一帧（每帧 `ANIMATION_FRAME_MS` = 50 ms）。当前仓库里唯一的调用方
-//! `interactive_mode::commands::auth` 只负责构造组件和在 `dispose` 回调里释放它，没有调用
-//! `set_timer`；注入定时器的路径只出现在集成测试
+//! 排下第一帧（每帧 `ANIMATION_FRAME_MS` = 50 ms）。参考测试用例
 //! `tests/components_small_selectors.rs::radius_login_selector_shimmers_the_selected_option`。
 //! 未注入时微光不会逐帧刷新，但每次 `render` 仍会按“构造以来的经过时间”算出当前相位，
 //! 因此宿主因其它原因重绘时画面依旧是正确的时刻。

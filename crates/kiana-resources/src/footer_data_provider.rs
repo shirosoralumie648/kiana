@@ -1,12 +1,12 @@
 //! `core/footer-data-provider.ts`：`FooterDataProvider` 与 `findGitPaths`。
 //!
 //! 逐字移植 `packages/coding-agent/src/core/footer-data-provider.ts`（388 行）。
-//! 实现 [`kiana_ext_api::ui::ReadonlyFooterDataProvider`]（接口上移的理由见 `ARCHITECTURE.md` §3.5）。
+//! 实现 [`kiana_ext_api::ui::ReadonlyFooterDataProvider`]（接口上移的理由见 `docs/wiki/reference/ARCHITECTURE.md` §3.5）。
 //!
 //! 并发模型：
 //! - `cached_branch` 用 `Option<Option<String>>` 表示 TS 的三态（`None` = 未解析）；
 //! - 去抖 500ms、`refreshInFlight` / `refreshPending` 合并、watcher 错误后 5s 重试都用
-//!   `tokio::spawn` + 代际计数复刻（`spec/ca-resources.md` §2.15、§8.4 第 13 条）；
+//!   `tokio::spawn` + 代际计数复刻（`docs/wiki/reference/spec/ca-resources.md` §2.15、§8.4 第 13 条）；
 //! - watcher 用 `notify`（`kiana_core::fs_watch`），WSL `/mnt/[a-z]` 走 1s 轮询（`watchFile` 等价物）。
 //!
 //! 扩展状态表由互斥锁保护。读操作在锁内按插入顺序复制状态，调用方持有独立快照。

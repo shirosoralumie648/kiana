@@ -140,8 +140,10 @@ fn sensitive_path_reason_with_case(
         }
     }
     if let Some(agent_dir) = agent_dir {
-        let auth = agent_dir.join("auth.json");
-        if path_matches_root(&resolved, &auth, case_insensitive) {
+        if ["auth.json", "pm-sync.json"]
+            .iter()
+            .any(|name| path_matches_root(&resolved, &agent_dir.join(name), case_insensitive))
+        {
             return Some(format!(
                 "Permission denied: '{}' stores Kiana API credentials.",
                 path.display()
@@ -243,11 +245,13 @@ mod tests {
     }
 
     #[test]
-    fn kiana_auth_json_is_rejected() {
+    fn model_and_pm_account_credentials_are_rejected() {
         let agent = tempfile::tempdir().expect("agent");
-        let auth = path_under(agent.path(), "auth.json");
-        let reason = sensitive_path_reason_with(&auth, None, Some(agent.path()), &[]);
-        assert!(reason.is_some());
+        for name in ["auth.json", "pm-sync.json"] {
+            let auth = path_under(agent.path(), name);
+            let reason = sensitive_path_reason_with(&auth, None, Some(agent.path()), &[]);
+            assert!(reason.is_some(), "{name}");
+        }
     }
 
     #[test]

@@ -10,14 +10,26 @@ use super::{
 };
 use crate::durable_store::try_lock_directory;
 
-pub(super) fn try_lock_ownership(state_dir: &Path) -> Result<Option<File>, IsolationError> {
+/// A worker starting concurrently may retain the open file description
+/// until exec. End the lock when this claim or sweep ends.
+pub(super) struct OwnershipLease(File);
+
+impl Drop for OwnershipLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn try_lock_ownership(
+    state_dir: &Path,
+) -> Result<Option<OwnershipLease>, IsolationError> {
     if let Some(parent) = state_dir.parent() {
         reject_symlink(parent)?;
     }
     reject_symlink(state_dir)?;
     let directory = state_dir.join("ownership");
     reject_symlink(&directory)?;
-    try_lock_directory(&directory).map_err(Into::into)
+    Ok(try_lock_directory(&directory)?.map(OwnershipLease))
 }
 
 impl IsolatedWorkspace {
@@ -56,4 +68,24 @@ fn claim_record(path: &Path, state_dir: &Path) -> Result<bool, IsolationError> {
     ownership.process_start_token = token;
     write_ownership_record(&ownership)?;
     Ok(true)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn releasing_a_claim_does_not_wait_for_an_inherited_descriptor_to_close() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir(state.path().join("ownership")).unwrap();
+    let first = try_lock_ownership(state.path()).unwrap().unwrap();
+    // Model the duplicate descriptor held by another concurrently starting
+    // worker between fork and exec, without racing an actual subprocess.
+    let inherited = first.0.try_clone().unwrap();
+    assert!(try_lock_ownership(state.path()).unwrap().is_none());
+    drop(first);
+    let next = try_lock_ownership(state.path()).unwrap();
+    assert!(
+        next.is_some(),
+        "immediate recovery must see the released claim"
+    );
+    drop(inherited);
+    assert!(try_lock_ownership(state.path()).unwrap().is_none());
 }

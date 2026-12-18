@@ -1,3 +1,5 @@
+//! Bedrock Converse 的专属选项，包括推理内容的展示方式和连接配置。
+
 use crate::types::{StreamOptions, ThinkingBudgets, ThinkingLevel};
 use indexmap::IndexMap;
 use serde_json::Value;

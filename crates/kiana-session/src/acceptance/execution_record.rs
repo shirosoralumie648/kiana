@@ -1,3 +1,5 @@
+//! 保存工具执行事实和验收证明。区分现场记录与从持久回执重建的记录，供验收时核对来源。
+
 use kiana_ai::types::JsonValue;
 
 use crate::receipt::{ReceiptContext, ReceiptSigner};
@@ -47,6 +49,8 @@ impl ExecutionRecord {
             output_sha256: sha256_hex(output.as_bytes()),
             arguments: Some(arguments.clone()),
             output: None,
+            args_artifact: None,
+            output_artifact: None,
             status,
             host_builtin: Some(true),
             signed_receipt: None,

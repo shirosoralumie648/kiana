@@ -8,6 +8,18 @@ use super::{
 };
 use crate::LocalBoxFuture;
 
+impl PermissionCardRequest {
+    /// Present this card through a UI's selection and input dialogs.
+    /// Hosts with an optional native card can retain the standard fallback.
+    pub fn present_via_select(
+        self,
+        ui: &(impl ExtensionUiContext + ?Sized),
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        show(ui, self, opts)
+    }
+}
+
 pub(super) fn show(
     ui: &(impl ExtensionUiContext + ?Sized),
     request: PermissionCardRequest,

@@ -1,3 +1,5 @@
+//! 在宿主平台上解析沙箱选项和后端可用性，向会话保留显式指定后端不可用的结果。
+
 use super::*;
 
 /// Resolve against the host while protecting the active agent directory's credentials.

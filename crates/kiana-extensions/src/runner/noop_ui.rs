@@ -20,14 +20,13 @@
 //! - `theme` → 当前全局主题（`kiana_tui::theme::theme::current_theme`，未初始化时回退内置 `dark`，
 //!   每次访问都重新读取，与 TS 的 `get theme() { return theme }` 一致）。
 //!   注意：TS 返回的是 theme.ts 的稳定 Proxy（未初始化时**属性访问抛**
-//!   `Theme not initialized. Call initTheme() first.`）；`ExtensionUiContext::theme` 的冻结签名
-//!   是 `&Theme`，无法表达该错误，也无法在主题切换后保持同一引用。JS 侧（`js/context.js` 的
-//!   `noopUi.theme`）实现的是 TS 的 Proxy 语义（见 `noop_theme_is_the_stable_ts_proxy`），
-//!   因此扩展代码在两条路径下拿到一致的默认行为。
+//!   `Theme not initialized. Call initTheme() first.`）；Rust 侧 `ExtensionUiContext::theme`
+//!   直接返回 `Arc<Theme>`（无法表达未初始化抛错，但切换主题后立即生效且旧 `Arc<Theme>` 随
+//!   引用归零自动释放，不保留进程级历史表）。JS 侧（`js/context.js` 的 `noopUi.theme`）实现
+//!   的是 TS 的 Proxy 语义（见 `noop_theme_is_the_stable_ts_proxy`），因此扩展代码在两条路径下
+//!   拿到一致的默认行为。
 //!
-//! `theme` 的 trait 签名是 `&Theme`，无法返回临时 `Arc` 的内部引用；实现里把每次用到的
-//! `Arc<Theme>` 追加到进程级历史表（主题切换次数有限），因此切换主题后立即生效，旧的
-//! `&Theme` 也不会悬空。JSON 侧“同一个 Theme 原生类实例”的身份由 `ui-adapter` 的 JS 桥保证。
+//! JSON 侧“同一个 Theme 原生类实例”的身份由 `ui-adapter` 的 JS 桥保证。
 //!
 //! # 调用点
 //!
@@ -47,10 +46,9 @@
 //! - 本上下文不做任何 I/O、不持有渲染状态；所有成员要么返回固定默认值，要么空操作。
 //!   `theme()` 是唯一按读时求值的成员，其余默认值在调用时现算。
 //! - 这里的方法可能在任意持有 `Arc<dyn ExtensionUiContext>` 的线程上被调用（trait 对象是
-//!   `Send + Sync`），因此状态全部放在进程级 `LazyLock`/`Mutex` 中，不使用线程本地量。
-//! - `global_theme` 的历史表只增不减：每个首次出现的主题 `Arc` 都会永久保留，以保证已经
-//!   返回的 `&Theme` 不悬空。主题切换通常很少；但主题文件被 watcher 反复重载时每次都会
-//!   产生新的 `Arc`，历史表会随重载次数增长。
+//!   `Send + Sync`），因此状态全部放在进程级 `LazyLock` 中，不使用线程本地量。
+//! - `global_theme` 直接返回当前活跃的 `Arc<Theme>`（未初始化时克隆内置 `FALLBACK_THEME`），
+//!   不保留历史表；主题切换或热重载时旧主题随引用计数归零立即释放。
 
 use std::sync::{Arc, LazyLock};
 
@@ -100,43 +98,16 @@ pub fn is_no_op_ui_context(ui: &Arc<dyn ExtensionUiContext>) -> bool {
 
 /// 当前全局主题（TS 的 `get theme()` 每次读取全局代理）。
 ///
-/// `ExtensionUiContext::theme` 的签名是 `&Theme`，无法返回临时 `Arc` 的内部引用；这里每次
-/// 访问都重新读取 [`kiana_tui::theme::theme::current_theme`]，并把用到的 `Arc` 追加到进程级历史表
-/// （主题切换次数有限；历史表保证旧引用不会悬空），从而与 TS 一样“切主题后立即生效”，
-/// 而不是首次访问的永久快照。
+/// 每次访问重新读取 [`kiana_tui::theme::theme::current_theme`]，未初始化时克隆内置
+/// `dark` 回退实例；不保留任何静态历史表，主题切换/热重载后旧 `Arc<Theme>` 立即释放。
 #[cfg(feature = "tui")]
-fn global_theme() -> &'static Theme {
+fn global_theme() -> Arc<Theme> {
     static FALLBACK_THEME: LazyLock<Arc<Theme>> = LazyLock::new(|| {
         kiana_tui::theme::theme::get_theme_by_name("dark")
             .expect("the builtin dark theme must always be available")
     });
-    static HISTORY: LazyLock<std::sync::Mutex<Vec<Arc<Theme>>>> =
-        LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-    static CURRENT: LazyLock<std::sync::Mutex<Option<Arc<Theme>>>> =
-        LazyLock::new(|| std::sync::Mutex::new(None));
 
-    let theme = match kiana_tui::theme::theme::current_theme() {
-        Some(theme) => theme,
-        // 未初始化时回退内置 dark；缓存同一份 Arc，未设置主题前引用身份稳定。
-        None => Arc::clone(&FALLBACK_THEME),
-    };
-    // `CURRENT` 只保存“最近一次返回的 Arc”（用于判断主题是否切换），`HISTORY` 追加保存
-    // 所有返回过的 Arc，保证已经交出去的 `&Theme` 在主题切换后仍然有效。两个锁都只做指针
-    // 读写，中毒时恢复内层数据不会破坏不变量。
-    let mut current = CURRENT.lock().unwrap_or_else(|error| error.into_inner());
-    let same = current
-        .as_ref()
-        .is_some_and(|existing| Arc::ptr_eq(existing, &theme));
-    if !same {
-        *current = Some(Arc::clone(&theme));
-        HISTORY
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(theme);
-    }
-    let pointer = Arc::as_ptr(current.as_ref().expect("theme just stored"));
-    // SAFETY: 该 Arc 同时保存在 HISTORY（进程级、从不清理）里，因此 `Theme` 活到进程结束。
-    unsafe { &*pointer }
+    kiana_tui::theme::theme::current_theme().unwrap_or_else(|| Arc::clone(&FALLBACK_THEME))
 }
 
 /// `noOpUIContext` 的实现。
@@ -236,7 +207,7 @@ impl ExtensionUiContext for NoOpUiContext {
     }
 
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &Theme {
+    fn theme(&self) -> Arc<Theme> {
         global_theme()
     }
 
@@ -263,4 +234,40 @@ impl ExtensionUiContext for NoOpUiContext {
     }
 
     fn set_tools_expanded(&self, _expanded: bool) {}
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod tests {
+    use std::sync::{Arc, Weak};
+
+    use kiana_tui::theme::theme::{Theme, get_theme_by_name, init_theme, set_theme_instance};
+
+    use super::no_op_ui_context;
+
+    #[test]
+    fn repeated_theme_replacements_drop_prior_theme_instances() {
+        let ui = no_op_ui_context();
+        let mut previous_themes: Vec<Weak<Theme>> = Vec::with_capacity(500);
+
+        for index in 0..500 {
+            let name = if index % 2 == 0 { "dark" } else { "light" };
+            let theme = get_theme_by_name(name).expect("builtin theme must load");
+            previous_themes.push(Arc::downgrade(&theme));
+            set_theme_instance(theme);
+            let active = ui.theme();
+            drop(active);
+        }
+
+        // Replace one final time so even the 500th theme is no longer held by THEME_STATE.
+        init_theme(Some("dark"), false);
+
+        let leaked = previous_themes
+            .iter()
+            .filter(|weak| weak.upgrade().is_some())
+            .count();
+        assert_eq!(
+            leaked, 0,
+            "all 500 replaced Arc<Theme> instances must be dropped cleanly"
+        );
+    }
 }

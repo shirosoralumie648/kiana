@@ -1,6 +1,10 @@
 //! Adapts the active agent session and Work projections to the v3 control interfaces.
 
 mod approval;
+mod checks;
+mod handoff;
+use handoff::session_handoff_packet;
+mod inbox;
 mod read_partitions;
 mod settings;
 mod work_commands;
@@ -33,8 +37,8 @@ use kiana_session_core::{
     work_protocol::{
         SCHEMA_VERSION, WireState,
         commands::{
-            AcceptanceKey, SessionCompact, SessionHandoff, SessionHandoffResult, SessionPrompt,
-            WorkCommandRequest,
+            AcceptanceKey, ConversationScope, SessionCompact, SessionHandoff, SessionHandoffResult,
+            SessionPrompt, WorkCommandRequest,
         },
         envelope::Request,
         errors::{ErrorCode, ProtocolError},
@@ -95,28 +99,7 @@ pub struct WorkProjections {
 impl WorkProjections {
     /// Updates the Work projection with its objective and goal state.
     pub fn set_goal(&mut self, objective: String, goal: &DomainGoal) {
-        let mut must_not = goal
-            .must_not()
-            .values()
-            .map(|clause| MustNotChange {
-                constraint_id: clause.id.0.clone(),
-                intent_revision: clause.introduced_at.0,
-                change: MustNotChangeKind::Active.into(),
-                constraint: Some(clause.text().to_owned()),
-            })
-            .collect::<Vec<_>>();
-        must_not.extend(goal.tombstones().values().map(|tombstone| MustNotChange {
-            constraint_id: tombstone.retired.0.clone(),
-            intent_revision: tombstone.at.0,
-            change: MustNotChangeKind::Tombstone.into(),
-            constraint: None,
-        }));
-        must_not.sort_by_key(|change| (change.intent_revision, change.constraint_id.clone()));
-        self.goal = Some(GoalContract {
-            objective,
-            intent_revision: goal.revision().0,
-            must_not,
-        });
+        self.goal = Some(project_goal_contract(objective, goal));
     }
 
     /// Projects the selected route into the active Work view.
@@ -162,6 +145,10 @@ impl WorkProjections {
 }
 
 impl LiveAdapter {
+    pub(crate) fn active_turn_id(&self) -> Option<String> {
+        self.turns.active_id()
+    }
+
     /// Adapts a fixed agent session to the v3 control dispatcher.
     pub fn new(session: AgentSession) -> Self {
         Self::dynamic(move || Some(session.clone()))
@@ -312,30 +299,6 @@ impl LiveAdapter {
             projection,
         })
     }
-
-    fn inbox(&self, session: &AgentSession) -> ProtocolResult<ReadData> {
-        let entries = session.session_manager().get_branch(None);
-        let items = fold_approvals(&entries, self.clock.now_ms())
-            .into_iter()
-            .filter(|view| view.status == ApprovalStatus::Pending)
-            .map(|view| {
-                let id = view.record.approval_id;
-                let item = InboxItem {
-                    id: id.clone(),
-                    work_uid: view.record.work_uid.unwrap_or_default(),
-                    kind: InboxKind::Approval.into(),
-                    dedup_key: id.clone(),
-                    message_key: message_key("ApprovalState", "Pending").into(),
-                    message_args: Vec::new(),
-                    read: false,
-                    acknowledged: false,
-                    detail_id: id.clone(),
-                };
-                Ok((id, value(item)?))
-            })
-            .collect::<ProtocolResult<Vec<_>>>()?;
-        Ok(ReadData::Inbox(items))
-    }
 }
 
 struct LiveWork {
@@ -351,6 +314,17 @@ impl LiveWork {
             .projection
             .goal
             .clone()
+            .or_else(|| {
+                self.control().goal_contract.as_ref().map(|contract| {
+                    let objective = self
+                        .control()
+                        .objective
+                        .clone()
+                        .or_else(|| self.legacy.as_ref().map(|work| work.objective.clone()))
+                        .unwrap_or_default();
+                    project_goal_contract(objective, contract)
+                })
+            })
             .unwrap_or_else(|| GoalContract {
                 objective: self
                     .legacy
@@ -358,12 +332,12 @@ impl LiveWork {
                     .map(|work| work.objective.clone())
                     .unwrap_or_default(),
                 intent_revision: 0,
-                // v2 stores generic constraints. They do not carry a must-not classification.
+                // v2 records created before GoalContract persistence do not carry must-not clauses.
                 must_not: Vec::new(),
             });
         if let Some(objective) = &self.control().objective {
             goal.objective.clone_from(objective);
-            goal.intent_revision = self.control().intent_revision;
+            goal.intent_revision = self.control().intent_revision.max(goal.intent_revision);
         }
         let revision = self
             .current
@@ -434,6 +408,7 @@ impl LiveWork {
         }
         let mut snapshot = empty_acceptance();
         snapshot.acceptance_key = self.acceptance_key();
+        self.add_workflow_findings(&mut snapshot);
         if let Some(proof) = &self.control().acceptance.proof
             && let Some((verdict, outcome)) = match (proof.verdict, self.lifecycle()) {
                 (WorkVerdict::Accepted, WorkLifecycle::Accepted) => {
@@ -598,6 +573,16 @@ impl LiveWork {
         view: Option<PreviewRequest>,
         paged: bool,
     ) -> ProtocolResult<EvidencePreview> {
+        self.evidence_preview_with_artifacts(id, view, paged, None)
+    }
+
+    fn evidence_preview_with_artifacts(
+        &self,
+        id: &str,
+        view: Option<PreviewRequest>,
+        paged: bool,
+        artifact_store: Option<&kiana_core::artifact_store::ArtifactStore>,
+    ) -> ProtocolResult<EvidencePreview> {
         if id.contains(['/', '\\', ':', '\0']) || id == ".." {
             return Err(wire_error(ErrorCode::NotFound));
         }
@@ -607,44 +592,121 @@ impl LiveWork {
         if let Some(view) = &view {
             view.validate(paged).map_err(wire_error)?;
         }
-        let verified = evidence.output.as_ref().is_some_and(|output| {
-            kiana_session::subagent::result::sha256_json(output) == evidence.output_sha256
-        });
-        let status = match (&evidence.output, verified) {
-            (None, _) => EvidenceStatus::Missing,
-            (Some(_), true) => EvidenceStatus::Available,
-            (Some(_), false) => EvidenceStatus::Stale,
-        };
-        let preview = match (evidence.output.as_ref().filter(|_| verified), view) {
-            (Some(output), Some(PreviewRequest::Text { max_bytes })) => {
-                let content = output
-                    .as_str()
-                    .map_or_else(|| kiana_json::js_object::stringify(output), str::to_owned);
-                let actual = content.len() as u64;
-                let limit = u64::from(max_bytes);
-                Some(if actual > limit {
-                    PreviewResponse::TooLarge { limit, actual }
-                } else {
-                    PreviewResponse::Text {
-                        content,
-                        truncated: false,
+        if let Some(output) = &evidence.output {
+            let verified =
+                kiana_session::subagent::result::sha256_json(output) == evidence.output_sha256;
+            let status = if verified {
+                EvidenceStatus::Available
+            } else {
+                EvidenceStatus::Stale
+            };
+            let preview = match (verified.then_some(output), view) {
+                (Some(output), Some(PreviewRequest::Text { max_bytes })) => {
+                    let content = output
+                        .as_str()
+                        .map_or_else(|| kiana_json::js_object::stringify(output), str::to_owned);
+                    let actual = content.len() as u64;
+                    let limit = u64::from(max_bytes);
+                    Some(if actual > limit {
+                        PreviewResponse::TooLarge { limit, actual }
+                    } else {
+                        PreviewResponse::Text {
+                            content,
+                            truncated: false,
+                        }
+                    })
+                }
+                (Some(_), Some(_)) => Some(PreviewResponse::Unsupported {
+                    reason: "preview_type_unavailable".into(),
+                }),
+                _ => None,
+            };
+            return Ok(EvidencePreview {
+                evidence: EvidenceHandle {
+                    evidence_id: id.to_owned(),
+                    status: status.into(),
+                    observed_version: evidence.output_sha256.clone(),
+                    source_version: evidence.output_sha256.clone(),
+                    verdict: EvidenceVerdict::Unverifiable.into(),
+                },
+                preview,
+            });
+        }
+        if let Some(artifact) = &evidence.output_artifact {
+            let artifact_id = artifact
+                .uri
+                .strip_prefix(kiana_core::artifact_store::ARTIFACT_SCHEME)
+                .unwrap_or(&artifact.uri);
+            let loaded = artifact_store.and_then(|store| store.read(artifact_id).ok());
+            let (status, verified_text) = match loaded {
+                Some(raw)
+                    if raw.len() as u64 == artifact.byte_len
+                        && kiana_session::subagent::result::sha256_hex(raw.as_bytes())
+                            == artifact.sha256
+                        && artifact.sha256 == evidence.output_sha256 =>
+                {
+                    (EvidenceStatus::Available, Some(raw))
+                }
+                Some(_) => (EvidenceStatus::Stale, None),
+                None if artifact.preview.is_some() => (EvidenceStatus::Available, None),
+                None => (EvidenceStatus::Missing, None),
+            };
+            let preview = match view {
+                Some(PreviewRequest::Text { max_bytes }) => {
+                    let limit = max_bytes as usize;
+                    if let Some(raw) = verified_text {
+                        let truncated = raw.len() > limit;
+                        let content = if truncated {
+                            truncate_utf8(&raw, limit)
+                        } else {
+                            raw
+                        };
+                        Some(PreviewResponse::Text { content, truncated })
+                    } else if let Some(head) = &artifact.preview {
+                        let truncated =
+                            head.len() > limit || (head.len() as u64) < artifact.byte_len;
+                        let content = if head.len() > limit {
+                            truncate_utf8(head, limit)
+                        } else {
+                            head.clone()
+                        };
+                        Some(PreviewResponse::Text { content, truncated })
+                    } else {
+                        None
                     }
-                })
-            }
-            (Some(_), Some(_)) => Some(PreviewResponse::Unsupported {
-                reason: "preview_type_unavailable".into(),
-            }),
-            _ => None,
-        };
+                }
+                Some(_) if status == EvidenceStatus::Available => {
+                    Some(PreviewResponse::Unsupported {
+                        reason: "preview_type_unavailable".into(),
+                    })
+                }
+                _ => None,
+            };
+            let verdict = if status == EvidenceStatus::Available && artifact_store.is_some() {
+                EvidenceVerdict::Verified
+            } else {
+                EvidenceVerdict::Unverifiable
+            };
+            return Ok(EvidencePreview {
+                evidence: EvidenceHandle {
+                    evidence_id: id.to_owned(),
+                    status: status.into(),
+                    observed_version: artifact.sha256.clone(),
+                    source_version: evidence.output_sha256.clone(),
+                    verdict: verdict.into(),
+                },
+                preview,
+            });
+        }
         Ok(EvidencePreview {
             evidence: EvidenceHandle {
                 evidence_id: id.to_owned(),
-                status: status.into(),
+                status: EvidenceStatus::Missing.into(),
                 observed_version: evidence.output_sha256.clone(),
                 source_version: evidence.output_sha256.clone(),
                 verdict: EvidenceVerdict::Unverifiable.into(),
             },
-            preview,
+            preview: None,
         })
     }
 
@@ -767,8 +829,16 @@ impl ForegroundSource for LiveAdapter {
         token: &CancellationToken,
     ) -> ProtocolResult<()> {
         let Some(session) = (self.session)() else {
+            snapshot["prompt_mode"] = json!("AgentPrecision");
             return Ok(());
         };
+        snapshot["prompt_mode"] = json!(format!("{:?}", session.prompt_mode()));
+        snapshot["pm_home"] = json!(session.on_pm_home());
+        snapshot["active_turn"] = self.active_turn_id().map_or(
+            Value::Null,
+            |id| json!({"turn_id":id,"conversation_scope":session.marked_conversation()}),
+        );
+        snapshot["active_work_id"] = json!(session.active_work().map(|id| id.0));
         let entries = session.session_manager().get_branch(None);
         snapshot["approvals"] = Value::Array(
             fold_approvals(&entries, self.clock.now_ms())
@@ -815,6 +885,7 @@ impl ForegroundSource for LiveAdapter {
                     commands.insert("acceptance.prove".into(), params.clone());
                     commands.insert("acceptance.replan".into(), params.clone());
                     let mut accept = params.clone();
+                    // Suggested reason only. A client must ask the user before supplying confirm=true.
                     accept["payload"] = json!({"reason_code":"user_accepted_unverified"});
                     commands.insert("acceptance.accept_unverified".into(), accept);
                 }
@@ -906,13 +977,15 @@ impl ForegroundSource for LiveAdapter {
             "config.get" => {
                 return self.read_config(session.as_ref(), params(request)?).await;
             }
-            "inbox.list" => {
-                return session.as_ref().map_or_else(
-                    || Ok(ReadData::Inbox(Vec::new())),
-                    |session| self.inbox(session),
-                );
+            "inbox.list" | "notifications.list" => {
+                return self
+                    .inbox(
+                        session.as_ref(),
+                        request.method == "notifications.list",
+                        token,
+                    )
+                    .await;
             }
-            "notifications.list" => return Ok(ReadData::Page(Vec::new())),
             "sessions.list" => {
                 let entries = session
                     .iter()
@@ -923,7 +996,6 @@ impl ForegroundSource for LiveAdapter {
             _ => {}
         }
         let session = session.ok_or_else(|| wire_error(ErrorCode::NotFound))?;
-        let entries = session.session_manager().get_branch(None);
         if matches!(
             request.method.as_str(),
             "sessions.get" | "sessions.messages"
@@ -936,31 +1008,61 @@ impl ForegroundSource for LiveAdapter {
             return if request.method == "sessions.get" {
                 Ok(ReadData::View(value(session_header(&session))?))
             } else {
-                let messages = entries
+                let visible = if let Some(scope) = request.params.get("scope") {
+                    let requested = serde_json::from_value::<ConversationScope>(scope.clone())
+                        .map_err(|_| wire_error(ErrorCode::InvalidParams))?;
+                    session
+                        .conversation_entries(&requested)
+                        .await
+                        .map_err(|_| wire_error(ErrorCode::NotFound))?
+                } else {
+                    session.foreground_entries()
+                };
+                let messages = visible
                     .iter()
                     .enumerate()
                     .filter_map(|(index, entry)| {
-                        let SessionEntry::Message(entry) = entry else {
-                            return None;
+                        // Only expose user-visible Work notifications. Never
+                        // include journal details, raw tool calls or file paths.
+                        let (entry_id, body) = match entry {
+                            SessionEntry::Message(entry) => (&entry.id, value(&entry.message)),
+                            SessionEntry::CustomMessage(entry)
+                                if entry.display
+                                    && entry.custom_type == "kiana.background-task" =>
+                            {
+                                let details = entry.details.as_ref()?;
+                                if details["pmReport"] != true {
+                                    return None;
+                                }
+                                details["workId"].as_i64()?;
+                                details["runId"].as_str()?;
+                                (
+                                    &entry.id,
+                                    Ok(json!({
+                                        "role": "background",
+                                        "content": entry.content.as_str()?,
+                                        "timestamp": details["deliveredAt"],
+                                    })),
+                                )
+                            }
+                            _ => return None,
                         };
                         Some(
-                            value(&entry.message)
-                                .and_then(|message| {
-                                    value(SessionMessage {
-                                        entry_id: entry.id.clone(),
-                                        timestamp_ms: message["timestamp"]
-                                            .as_u64()
-                                            .unwrap_or_default(),
-                                        message,
-                                    })
+                            body.and_then(|message| {
+                                value(SessionMessage {
+                                    entry_id: entry_id.clone(),
+                                    timestamp_ms: message["timestamp"].as_u64().unwrap_or_default(),
+                                    message,
                                 })
-                                .map(|message| (format!("{index:016}:{}", entry.id), message)),
+                            })
+                            .map(|message| (format!("{index:016}:{entry_id}"), message)),
                         )
                     })
                     .collect::<ProtocolResult<Vec<_>>>()?;
                 Ok(ReadData::Page(messages))
             };
         }
+        let entries = session.session_manager().get_branch(None);
         if request.method == "detail.read" {
             return self
                 .detail(&session, &entries, &params(request)?, token)
@@ -976,7 +1078,14 @@ impl ForegroundSource for LiveAdapter {
         } else {
             Vec::new()
         };
-        self.read_work(request, &work, &entries, &history)
+        let artifact_store = session.artifact_store();
+        self.read_work(
+            request,
+            &work,
+            &entries,
+            &history,
+            artifact_store.as_deref(),
+        )
     }
 }
 
@@ -987,6 +1096,7 @@ impl LiveAdapter {
         work: &LiveWork,
         entries: &[SessionEntry],
         history: &[kiana_session::work_d0::control::WorkControlChange],
+        artifact_store: Option<&kiana_core::artifact_store::ArtifactStore>,
     ) -> ProtocolResult<ReadData> {
         let view = match request.method.as_str() {
             "work.header" | "work.get" => value(work.header())?,
@@ -1004,10 +1114,11 @@ impl LiveAdapter {
             "compile.report" => value(compile_report(work, required(request, "run_id")?)?)?,
             "evidence.preview" => {
                 let request: EvidencePreviewParams = params(request)?;
-                value(work.evidence_preview(
+                value(work.evidence_preview_with_artifacts(
                     &request.evidence_id,
                     Some(request.view),
                     request.page.cursor.is_some(),
+                    artifact_store,
                 )?)?
             }
             "facts.list" => {
@@ -1074,15 +1185,22 @@ impl LiveAdapter {
                 for (run, result) in work.results() {
                     for evidence in &result.evidence {
                         let id = evidence_id(run, evidence.seq);
-                        let handle = work.evidence_preview(&id, None, false)?.evidence;
+                        let handle = work
+                            .evidence_preview_with_artifacts(&id, None, false, artifact_store)?
+                            .evidence;
                         items.push((id, value(handle)?));
                     }
                 }
                 return Ok(ReadData::Page(items));
             }
             "evidence.get" => value(
-                work.evidence_preview(required(request, "evidence_id")?, None, false)?
-                    .evidence,
+                work.evidence_preview_with_artifacts(
+                    required(request, "evidence_id")?,
+                    None,
+                    false,
+                    artifact_store,
+                )?
+                .evidence,
             )?,
             "handoff.get" => value(work.handoff()?)?,
             "plan.frontier" => value(work.plan_frontier())?,
@@ -1127,24 +1245,46 @@ impl LiveAdapter {
                 (data, work.header().revision.to_string())
             }
             DetailKind::Evidence | DetailKind::CompileReport => {
+                let artifact_store = session.artifact_store();
                 let mut result = None;
                 for work in self.works(session, token).await? {
                     if request.kind == DetailKind::Evidence && work.evidence(id).is_some() {
-                        let preview = work.evidence_preview(
+                        let preview = work.evidence_preview_with_artifacts(
                             id,
                             request.view.clone(),
                             request.page.cursor.is_some(),
+                            artifact_store.as_deref(),
                         )?;
                         let version = preview.evidence.source_version.clone();
                         let mut data = value(preview)?;
-                        if let Some(evidence) = work.evidence(id)
-                            && matches!(evidence.tool.as_str(), "read" | "write" | "edit")
-                            && let Some(args) = &evidence.arguments
-                            && kiana_session::subagent::result::sha256_json(args)
-                                == evidence.args_sha256
-                            && let Some(path) = args["path"].as_str()
-                        {
-                            data["relative_path"] = json!(path);
+                        if let Some(evidence) = work.evidence(id) {
+                            if matches!(evidence.tool.as_str(), "read" | "write" | "edit")
+                                && let Some(args) = &evidence.arguments
+                                && kiana_session::subagent::result::sha256_json(args)
+                                    == evidence.args_sha256
+                                && let Some(path) = args["path"].as_str()
+                            {
+                                data["relative_path"] = json!(path);
+                            }
+                            if let Some(artifact) = evidence
+                                .output_artifact
+                                .as_ref()
+                                .or(evidence.args_artifact.as_ref())
+                            {
+                                let truncated = data
+                                    .pointer("/preview/truncated")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or_else(|| {
+                                        artifact.preview.as_ref().is_some_and(|head| {
+                                            (head.len() as u64) < artifact.byte_len
+                                        })
+                                    });
+                                data["artifact_uri"] = json!(artifact.uri);
+                                data["artifact_sha256"] = json!(artifact.sha256);
+                                data["artifact_bytes"] = json!(artifact.byte_len);
+                                data["artifact_redacted"] = json!(artifact.redacted);
+                                data["truncated"] = json!(truncated);
+                            }
                         }
                         result = Some((data, version));
                         break;
@@ -1205,67 +1345,48 @@ impl LiveAdapter {
     }
 }
 
+fn project_goal_contract(objective: String, goal: &DomainGoal) -> GoalContract {
+    let mut must_not = goal
+        .must_not()
+        .values()
+        .map(|clause| MustNotChange {
+            constraint_id: clause.id.0.clone(),
+            intent_revision: clause.introduced_at.0,
+            change: MustNotChangeKind::Active.into(),
+            constraint: Some(clause.text().to_owned()),
+        })
+        .collect::<Vec<_>>();
+    must_not.extend(goal.tombstones().values().map(|tombstone| MustNotChange {
+        constraint_id: tombstone.retired.0.clone(),
+        intent_revision: tombstone.at.0,
+        change: MustNotChangeKind::Tombstone.into(),
+        constraint: None,
+    }));
+    must_not.sort_by_key(|change| (change.intent_revision, change.constraint_id.clone()));
+    GoalContract {
+        objective,
+        intent_revision: goal.revision().0,
+        must_not,
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 fn compile_report<'a>(work: &'a LiveWork, run: &str) -> ProtocolResult<&'a CompileReport> {
     work.projection
         .compile_reports
         .get(run)
         .filter(|report| report.work_uid == work.uid)
         .ok_or_else(|| wire_error(ErrorCode::NotFound))
-}
-
-fn session_handoff_packet(session: &AgentSession) -> HandoffPacket {
-    let manager = session.session_manager();
-    let branch = manager.get_branch(None);
-    let summary = branch.iter().rev().find_map(|entry| match entry {
-        SessionEntry::Compaction(entry) => handoff_text(&entry.summary),
-        SessionEntry::Message(entry) => match entry.message.as_standard()? {
-            Message::User(message) => match &message.content {
-                UserContent::Text(text) => handoff_text(text),
-                UserContent::Blocks(blocks) => blocks.iter().find_map(|block| match block {
-                    UserContentBlock::Text(text) => handoff_text(&text.text),
-                    UserContentBlock::Image(_) => None,
-                }),
-            },
-            _ => None,
-        },
-        _ => None,
-    });
-    let completed = branch.iter().rev().find_map(|entry| match entry {
-        SessionEntry::Message(entry) => {
-            entry
-                .message
-                .as_assistant()?
-                .content
-                .iter()
-                .find_map(|block| match block {
-                    AssistantContentBlock::Text(text) => handoff_text(&text.text),
-                    _ => None,
-                })
-        }
-        _ => None,
-    });
-    let source_version = digest(&json!([session.session_id(), manager.get_leaf_id()]));
-    HandoffPacket {
-        state: "session".into(),
-        severity: WireState::UnsupportedState("Unknown".into()),
-        summary: summary
-            .unwrap_or_else(|| "No conversation has been recorded in this session.".into()),
-        completed: completed.into_iter().collect(),
-        outstanding: Vec::new(),
-        risks: Vec::new(),
-        unknowns: Vec::new(),
-        next_steps: Vec::new(),
-        evidence: Vec::new(),
-        assumptions: Vec::new(),
-        do_nothing: None,
-        source_version,
-    }
-}
-
-fn handoff_text(text: &str) -> Option<String> {
-    let text = kiana_core::redact::redact(text.trim(), &[]);
-    let text = sanitize_text(&text, &[]);
-    (!text.is_empty()).then(|| text.chars().take(2_000).collect())
 }
 
 fn session_header(session: &AgentSession) -> SessionHeader {
@@ -1288,6 +1409,16 @@ fn required<'a>(request: &'a Request, key: &str) -> ProtocolResult<&'a str> {
 
 #[async_trait(?Send)]
 impl WorkCommandSink for LiveAdapter {
+    fn record_inbox_action(&self, ids: &[String], read: bool) -> ProtocolResult<()> {
+        self.session()?
+            .with_session_manager_mut(|manager| {
+                manager
+                    .append_custom_entry(inbox::MARKER, Some(json!({ "ids": ids, "read": read })))
+            })
+            .map(|_| ())
+            .map_err(|_| wire_error(ErrorCode::Invalid))
+    }
+
     fn session_features(&self) -> &[&'static str] {
         if self.session().is_err() {
             return &[];
@@ -1322,10 +1453,14 @@ impl WorkCommandSink for LiveAdapter {
         check_cancelled(context.cancellation)?;
         match request.method.as_str() {
             "config.set" => self.set_config(params(request)?, context),
-            "session.interrupt" => self.turns.interrupt(self.session()?, context, fanout),
+            "session.interrupt" => {
+                self.turns
+                    .interrupt(self.session()?, params(request)?, context, fanout)
+            }
             "session.prompt" => {
                 let session = self.session()?;
                 let prompt: SessionPrompt = params(request)?;
+                LiveTurns::validate_recipient(&session, &prompt).await?;
                 let handoff =
                     if let Some(PromptBuiltin::Handoff(uid)) = PromptBuiltin::parse(&prompt.text) {
                         if !prompt.attachments.is_empty() {

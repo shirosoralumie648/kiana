@@ -109,7 +109,7 @@ pub const TOOL_ARGUMENTS_NOT_OBJECT: &str = "Tool arguments must be a JSON objec
 
 /// `parseToolCallArguments(json)`：完整文本 → `{arguments, argumentsError}`。
 ///
-/// 规则（`spec/ai-core.md` §2.2.25）：
+/// 规则（`docs/wiki/reference/spec/ai-core.md` §2.2.25）：
 /// 1. `!json.trim()` → `{arguments:{}}`（**无** `argumentsError`）；
 /// 2. `parseJsonWithRepair`；结果必须是**非 null、非数组的 object**，否则抛
 ///    [`TOOL_ARGUMENTS_NOT_OBJECT`]；

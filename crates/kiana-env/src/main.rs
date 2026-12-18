@@ -1,6 +1,6 @@
 //! 对应 packages/env/daemon（原生 Rust 二进制 kiana-env）：远端执行守护进程。
 //!
-//! 以 `kiana-env serve --token <hex>` 启动（通常经 `ssh`），在 stdin/stdout 上按 docs/protocol.md 的帧协议
+//! 以 `kiana-env serve --token <hex>` 启动（通常经 `ssh`），在 stdin/stdout 上按 docs/wiki/reference/control-protocol-v3.md 的帧协议
 //! 为 Kiana 宿主提供本机的执行环境。
 //!
 //! TS 源：packages/env/daemon/src/main.rs（原 daemon 本身就是 Rust；逐字移植，签名不变）。
@@ -26,7 +26,7 @@
 //! `fs`/`list`/`scan`（文件操作）、`sys`（平台差异）。
 //! 对应 TS：packages/env/daemon（原 daemon 本身就是 Rust，本文件逐字移植、签名不变）。
 //!
-//! # 进程启动与握手（对应 docs/protocol.md 的 Sync 一节）
+//! # 进程启动与握手（对应 docs/wiki/reference/control-protocol-v3.md 的 Sync 一节）
 //! 1. `cli` 解析参数：`serve --token <hex>` 启动服务，`doctor` 打印自检结果，
 //!    `--help` 和 `--version` 分别打印帮助和版本。
 //! 2. `serve` 先向 stdout 打印一行 `KIANA-ENV <token>` 并 flush。SSH 登录脚本可能在它之前

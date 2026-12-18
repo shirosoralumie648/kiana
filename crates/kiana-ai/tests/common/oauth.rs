@@ -6,7 +6,7 @@
 //! - 读文件、解析 JSON（失败静默返回空，与 TS 的 `try/catch` 一致）；
 //! - `api_key` 直接返回 `key`；
 //! - `oauth` 返回 `access`/`accessToken` 字段（不刷新：刷新逻辑属于 `ai-auth` 单元，见
-//!   `spec/ai-auth.md`；测试里需要刷新时用真实 CLI 预置凭据）。
+//!   `docs/wiki/reference/spec/ai-auth.md`；测试里需要刷新时用真实 CLI 预置凭据）。
 //!
 //! 与 TS 的差异：不写回 `auth.json`（Rust 测试进程不应修改用户的凭据文件）。
 

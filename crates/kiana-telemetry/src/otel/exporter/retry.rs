@@ -1,3 +1,5 @@
+//! 按错误类别和服务端建议决定是否重发当前 OTLP 批次，同时限制尝试次数与单次等待。
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::BodyExt;

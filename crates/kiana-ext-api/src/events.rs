@@ -16,7 +16,7 @@
 //!
 //! `AbortSignal` 字段（[`SessionBeforeCompactEvent::signal`]、[`SessionBeforeTreeEvent::signal`]）
 //! 是 [`CancellationToken`]，不参与 serde：序列化时省略 `signal` 键，反序列化时新建一个未取消的
-//! token（`ARCHITECTURE.md` §4.2；这是与 TS `JSON.stringify(AbortSignal) === "{}"` 的已记录偏离）。
+//! token（`docs/wiki/reference/ARCHITECTURE.md` §4.2；这是与 TS `JSON.stringify(AbortSignal) === "{}"` 的已记录偏离）。
 //!
 //! # 这个文件负责什么
 //!
@@ -3577,7 +3577,7 @@ pub enum InputEventResult {
 /// TS: `types.ts#ExtensionHandler<E, R>` 的 Rust 擦除形态：
 /// `(event, ctx: ExtensionContext) => Promise<R | void> | R | void`。
 /// 返回 `Ok(None)` 表示没有结果（TS 的 `void`/`undefined`）；`Err` 是 handler 抛出的任意值
-/// （消息逐字保留，避免丢失 handler 抛出的原始错误上下文；`ARCHITECTURE.md` §4.1）。
+/// （消息逐字保留，避免丢失 handler 抛出的原始错误上下文；`docs/wiki/reference/ARCHITECTURE.md` §4.1）。
 ///
 /// 非 `Send`：kiana-extensions 在单线程 `LocalSet` 上调用，且回调可能持有 `!Send` 的
 /// rquickjs 句柄。

@@ -1,5 +1,6 @@
+//! 在子代理执行前检查读取路径和工作区范围，把越界原因交回工具管线。
+
 use super::*;
-use crate::workspace_confinement::SPACE_PATH_DENIAL;
 
 impl SubagentPermissionContext {
     pub(in crate::subagent) fn with_confinement(
@@ -30,13 +31,13 @@ impl SubagentPermissionContext {
         &self,
         request: &PermissionRequest,
     ) -> Option<SubagentPermissionDecision> {
-        if self
+        if let Some(reason) = self
             .confinement
             .as_ref()
-            .is_some_and(|confinement| !confinement.allows(request))
+            .and_then(|confinement| confinement.refusal(request))
         {
             return Some(SubagentPermissionDecision::Deny {
-                reason: SPACE_PATH_DENIAL.to_owned(),
+                reason: reason.to_owned(),
             });
         }
         // ADR-005 Stage 1：凭据路径地板不依赖权限引擎；只有显式 bypass 才跳过。

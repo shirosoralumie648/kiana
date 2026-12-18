@@ -130,7 +130,13 @@ impl Host {
             self.address, body.len(),
         ).as_bytes()).await.unwrap();
         let mut response = String::new();
-        tokio::time::timeout(EVENT_TIMEOUT, socket.read_to_string(&mut response))
+        // Model switch requests may intentionally wait for the five-second host ACK deadline.
+        let timeout = if path == "/api/v1/models/active" && method == "PUT" {
+            EVENT_TIMEOUT * 2
+        } else {
+            EVENT_TIMEOUT
+        };
+        tokio::time::timeout(timeout, socket.read_to_string(&mut response))
             .await
             .unwrap()
             .unwrap();
@@ -503,6 +509,18 @@ async fn work_http_uses_the_live_session_and_dispatcher() {
         let host = Host::start(&scratch, &scratch.workspace()).await;
         let mut events = host.sse().await;
         let space_id = host.space_id().await;
+        let (status, home) = host.request("POST", "/work/home", true, json!({"space_id":space_id})).await;
+        assert_eq!(status, 200, "{home}");
+        assert_eq!(home["pm_home"], true);
+        assert_eq!(home["prompt_mode"], "WorkMasterPm");
+        assert!(home["active_work_id"].is_null());
+        let (_, empty) = host.request("GET", "/work", true, Value::Null).await;
+        assert_eq!(empty["works"], json!([]));
+        assert_eq!(empty["pm_home"], true);
+        let (_, agent) = host.request("POST", "/work/unfocus", true, json!({})).await;
+        assert_eq!(agent["pm_home"], false);
+        assert_eq!(agent["prompt_mode"], "AgentPrecision");
+        assert_eq!(host.request("POST", "/work/home", true, json!({"work_id":1})).await.0, 400);
         let (status, result) = host.request("POST", "/work", true, json!({
             "space_id": space_id, "objective": "Ship the release", "acceptance_criteria": ["Tests pass"]
         })).await;
@@ -1019,6 +1037,8 @@ async fn live_v3_acceptance_checks_adopted_signatures_and_rejects_unsigned_refer
                     output_sha256: sha256_json(&output),
                     arguments: Some(args),
                     output: Some(output),
+                    args_artifact: None,
+                    output_artifact: None,
                     status: "succeeded".into(),
                     host_builtin: Some(true),
                     signed_receipt: None,
@@ -1211,6 +1231,52 @@ fn v3_hello() -> Value {
 }
 
 #[tokio::test]
+async fn rejected_or_unacknowledged_model_switch_never_writes_defaults_or_reports_applied() {
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let feed = EventFeed::new();
+            let host = Host::start_with_feed(&scratch, &scratch.workspace(), feed.clone()).await;
+            host.session.settings_manager().set_project_trusted(true);
+            host.session.model_runtime().set_runtime_api_key("openai", "fixture-only", Default::default()).await.unwrap();
+            let settings = scratch.0.join("agent/settings.json");
+            let before = fs::read(&settings).ok();
+            let subscription = feed.subscribe(None).subscription;
+            let active = json!({"provider":"openai", "model_id":"gpt-4o", "thinking_level":"off"});
+            let reject = async {
+                while let Some(event) = subscription.recv().await {
+                    if event.event_type() == "model.active_apply" {
+                        let envelope = event.payload().unwrap();
+                        feed.publish(kiana_server::event_feed::EventChannel::Volatile, "model.active_applied", &json!({
+                            "request_id": envelope["data"]["request_id"], "ok": false, "error": "space unavailable",
+                        })).unwrap();
+                        return;
+                    }
+                }
+            };
+            let ((status, result), rejected) = tokio::join!(
+                host.request("PUT", "/api/v1/models/active", true, active.clone()),
+                tokio::time::timeout(EVENT_TIMEOUT, reject)
+            );
+            rejected.unwrap();
+            assert_eq!(status, 400, "{result}");
+            assert_eq!(result["code"], "E_MODEL_APPLY", "{result}");
+            assert_eq!(fs::read(&settings).ok(), before);
+
+            // Keep the subscriber alive but silent. A missing ACK must not count as success.
+            let (status, result) = host.request("PUT", "/api/v1/models/active", true, active).await;
+            drop(subscription);
+            assert_eq!(status, 504, "{result}");
+            assert_eq!(result["code"], "E_MODEL_SYNC_TIMEOUT", "{result}");
+            assert_eq!(fs::read(&settings).ok(), before);
+            let (status, page) = host.request("GET", "/events/latest", true, Value::Null).await;
+            assert_eq!(status, 200, "{page}");
+            assert!(page["events"].as_array().unwrap().iter().all(|event| event["type"] != "model.effort_applied"));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn local_ide_schema_accepts_live_http_responses_and_flat_events() {
     use kiana_ai::utils::validation::{check_json_schema, collect_json_schema_errors};
 
@@ -1235,7 +1301,8 @@ async fn local_ide_schema_accepts_live_http_responses_and_flat_events() {
     LocalSet::new()
         .run_until(async {
             let scratch = Scratch::new();
-            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let feed = EventFeed::new();
+            let host = Host::start_with_feed(&scratch, &scratch.workspace(), feed.clone()).await;
             host.session.settings_manager().set_project_trusted(true);
 
             let preflight = json!({"provider": "openai", "model": "gpt-4o", "requested_thinking": "off"});
@@ -1246,8 +1313,27 @@ async fn local_ide_schema_accepts_live_http_responses_and_flat_events() {
 
             host.session.model_runtime().set_runtime_api_key("openai", "fixture-only", Default::default()).await.unwrap();
             let active = json!({"provider": "openai", "model_id": "gpt-4o", "thinking_level": "off"});
-            let (status, result) = host.request("PUT", "/api/v1/models/active", true, active).await;
+            let (status, result) = host.request("PUT", "/api/v1/models/active", true, active.clone()).await;
             assert_eq!(status, 200, "{result}");
+            assert_eq!(result["live_applied"], false);
+            let subscription = feed.subscribe(None).subscription;
+            let acknowledge = async {
+                while let Some(event) = subscription.recv().await {
+                    if event.event_type() == "model.active_apply" {
+                        let envelope = event.payload().unwrap();
+                        feed.publish(kiana_server::event_feed::EventChannel::Volatile, "model.active_applied", &json!({
+                            "request_id": envelope["data"]["request_id"], "ok": true, "effective_thinking": "off",
+                        })).unwrap();
+                        break;
+                    }
+                }
+            };
+            let ((status, result), _) = tokio::join!(
+                host.request("PUT", "/api/v1/models/active", true, active),
+                tokio::time::timeout(EVENT_TIMEOUT, acknowledge)
+            );
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["live_applied"], true);
             let (status, page) = host.request("GET", "/events/latest", true, Value::Null).await;
             assert_eq!(status, 200, "{page}");
             let applied = page["events"].as_array().unwrap().iter()

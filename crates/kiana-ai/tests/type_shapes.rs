@@ -45,7 +45,7 @@ fn tool_call() -> ToolCall {
 }
 
 /// finding 1：`AssistantMessageEvent` 的流式字段在线上必须是 `contentIndex` / `toolCall`
-/// （TS `types.ts:821-834`；`spec/ca-rpc-print.md:2477-2482`）。
+/// （TS `types.ts:821-834`；`docs/wiki/reference/spec/ca-rpc-print.md:2477-2482`）。
 #[test]
 fn assistant_message_events_use_the_typescript_field_names() {
     let partial = minimal_assistant();
@@ -270,7 +270,7 @@ fn user_agent_mode_and_attribution_keep_the_typescript_three_states() {
     );
 }
 
-/// finding 9：`require_chat` 的错误文本是当前稳定契约（`spec/ca-config-models.md:3765`，
+/// finding 9：`require_chat` 的错误文本是当前稳定契约（`docs/wiki/reference/spec/ca-config-models.md:3765`，
 /// 对应原 `assertChatModel` 的行为），改动需同步测试；并带 `ModelsError` 的 `name`/`code`。
 #[test]
 fn require_chat_matches_assert_chat_model() {

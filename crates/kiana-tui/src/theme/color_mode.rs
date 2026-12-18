@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::sync::LazyLock;
 
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     indexed_color,
 };
 
-/// Color depth used by theme formatting.
+/// Color depth used by theme formatting and terminal render filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalColorMode {
     /// Emit text attributes without foreground or background colors.
@@ -19,29 +19,207 @@ pub enum TerminalColorMode {
     Truecolor,
 }
 
-impl TerminalColorMode {
-    pub(crate) fn detect(capabilities: TuiColorMode) -> Self {
-        Self::from_environment(
-            capabilities,
-            std::env::var_os("NO_COLOR").as_deref(),
-            std::env::var("TERM").ok().as_deref(),
-        )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForceColorDirective {
+    Disabled,
+    Depth(TerminalColorMode),
+    AutoAtLeastAnsi16,
+}
+
+/// Canonical parser for `FORCE_COLOR`:
+/// - Unset or empty => `None` (fall through to `NO_COLOR` / `TERM` / auto-detection).
+/// - `"0"` or `"false"` (ASCII case-insensitive) => `Disabled` (`NoColor`).
+/// - `"1"` => `Ansi16`, `"2"` => `Palette256`, `"3"` => `Truecolor`.
+/// - Any other non-empty value => `AutoAtLeastAnsi16` (force color on, detect depth >= `Ansi16`).
+pub(crate) fn parse_force_color(value: Option<&OsStr>) -> Option<ForceColorDirective> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    if value == OsStr::new("0") || value.eq_ignore_ascii_case(OsStr::new("false")) {
+        return Some(ForceColorDirective::Disabled);
+    }
+    if value == OsStr::new("1") {
+        return Some(ForceColorDirective::Depth(TerminalColorMode::Ansi16));
+    }
+    if value == OsStr::new("2") {
+        return Some(ForceColorDirective::Depth(TerminalColorMode::Palette256));
+    }
+    if value == OsStr::new("3") {
+        return Some(ForceColorDirective::Depth(TerminalColorMode::Truecolor));
+    }
+    Some(ForceColorDirective::AutoAtLeastAnsi16)
+}
+
+/// Canonical color policy resolver shared by [`crate::accessibility::AccessibilityCapabilities`].
+pub(crate) fn resolve_color_policy_from_env(
+    mut read: impl FnMut(&str) -> Option<OsString>,
+) -> crate::accessibility::ColorPolicy {
+    if let Some(directive) = parse_force_color(read("FORCE_COLOR").as_deref()) {
+        return match directive {
+            ForceColorDirective::Disabled => crate::accessibility::ColorPolicy::Disabled,
+            ForceColorDirective::Depth(_) | ForceColorDirective::AutoAtLeastAnsi16 => {
+                crate::accessibility::ColorPolicy::Enabled
+            }
+        };
+    }
+    if read("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+        return crate::accessibility::ColorPolicy::Disabled;
+    }
+    if read("TERM").is_some_and(|term| term.to_string_lossy().eq_ignore_ascii_case("dumb")) {
+        return crate::accessibility::ColorPolicy::Disabled;
+    }
+    crate::accessibility::ColorPolicy::Auto
+}
+
+/// Detect terminal color depth (always at least `Ansi16`), applying multiplexer (`TMUX`/`screen`)
+/// and `Apple_Terminal` caps consistently.
+pub(crate) fn detect_depth_from_env(
+    mut read: impl FnMut(&str) -> Option<OsString>,
+) -> TerminalColorMode {
+    let term = read("TERM")
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    detect_depth_with_term(&term, &mut read)
+}
+
+fn detect_terminal_cap(
+    term: &str,
+    read: &mut impl FnMut(&str) -> Option<OsString>,
+) -> Option<TerminalColorMode> {
+    // A multiplexer can advertise fewer colors than the outer terminal.
+    if read("TMUX").is_some_and(|value| !value.is_empty())
+        || term.starts_with("tmux")
+        || term.starts_with("screen")
+    {
+        return Some(if term.contains("256color") || term.ends_with("-direct") {
+            TerminalColorMode::Palette256
+        } else {
+            TerminalColorMode::Ansi16
+        });
+    }
+    // Terminal.app supports 256 colors, even when direct colors are advertised
+    // by inherited environment variables.
+    let term_program = read("TERM_PROGRAM").unwrap_or_default();
+    if term_program.eq_ignore_ascii_case(OsStr::new("Apple_Terminal")) {
+        return Some(TerminalColorMode::Palette256);
+    }
+    if term.ends_with("-16color") {
+        return Some(TerminalColorMode::Ansi16);
+    }
+    None
+}
+
+fn detect_depth_with_term(
+    term: &str,
+    read: &mut impl FnMut(&str) -> Option<OsString>,
+) -> TerminalColorMode {
+    if let Some(capped) = detect_terminal_cap(term, read) {
+        return capped;
     }
 
-    fn from_environment(
-        capabilities: TuiColorMode,
-        no_color: Option<&OsStr>,
-        term: Option<&str>,
-    ) -> Self {
-        if no_color.is_some_and(|value| !value.is_empty()) || term == Some("dumb") {
+    let color_term = read("COLORTERM").unwrap_or_default();
+    let direct = color_term.eq_ignore_ascii_case(OsStr::new("truecolor"))
+        || color_term.eq_ignore_ascii_case(OsStr::new("24bit"))
+        || term.ends_with("-direct");
+
+    if term == "dumb"
+        || (!direct
+            && (term.starts_with("vt")
+                || matches!(
+                    term,
+                    "ansi" | "console" | "cygwin" | "linux" | "pcansi" | "rxvt" | "xterm"
+                )))
+    {
+        TerminalColorMode::Ansi16
+    } else if !direct && (term.ends_with("-256color") || term.contains("256color")) {
+        TerminalColorMode::Palette256
+    } else {
+        TerminalColorMode::Truecolor
+    }
+}
+
+impl TerminalColorMode {
+    /// Canonical terminal color depth detection from the current process environment.
+    ///
+    /// Precedence:
+    /// 1. `FORCE_COLOR`: `"0"` / `"false"` (case-insensitive) => [`Self::NoColor`];
+    ///    `"1"` => [`Self::Ansi16`], `"2"` => [`Self::Palette256`], `"3"` => [`Self::Truecolor`],
+    ///    other non-empty value => detected depth (at least [`Self::Ansi16`]), overriding `NO_COLOR`.
+    /// 2. `NO_COLOR`: any non-empty value (per no-color.org) => [`Self::NoColor`].
+    /// 3. `TERM=dumb` (case-insensitive) => [`Self::NoColor`].
+    /// 4. Terminal capability detection with `TMUX` / `screen` / `Apple_Terminal` caps.
+    pub fn from_environment() -> Self {
+        Self::from_env_reader(|name| std::env::var_os(name))
+    }
+
+    /// Returns `true` when this color mode permits emitting foreground/background colors.
+    pub const fn allows_color(self) -> bool {
+        !matches!(self, Self::NoColor)
+    }
+
+    pub(crate) fn from_env_reader(mut read: impl FnMut(&str) -> Option<OsString>) -> Self {
+        if let Some(directive) = parse_force_color(read("FORCE_COLOR").as_deref()) {
+            return match directive {
+                ForceColorDirective::Disabled => Self::NoColor,
+                ForceColorDirective::Depth(mode) => mode,
+                ForceColorDirective::AutoAtLeastAnsi16 => detect_depth_from_env(read),
+            };
+        }
+        if read("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             return Self::NoColor;
+        }
+        let term = read("TERM")
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if term == "dumb" {
+            return Self::NoColor;
+        }
+        detect_depth_with_term(&term, &mut read)
+    }
+
+    pub(crate) fn detect(capabilities: TuiColorMode) -> Self {
+        Self::detect_from_env(capabilities, |name| std::env::var_os(name))
+    }
+
+    fn detect_from_env(
+        capabilities: TuiColorMode,
+        mut read: impl FnMut(&str) -> Option<OsString>,
+    ) -> Self {
+        if let Some(directive) = parse_force_color(read("FORCE_COLOR").as_deref()) {
+            return match directive {
+                ForceColorDirective::Disabled => Self::NoColor,
+                ForceColorDirective::Depth(mode) => mode,
+                ForceColorDirective::AutoAtLeastAnsi16 => detect_depth_from_env(read),
+            };
+        }
+        if read("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            return Self::NoColor;
+        }
+        let term = read("TERM")
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if term == "dumb" {
+            return Self::NoColor;
+        }
+        if let Some(capped) = detect_terminal_cap(&term, &mut read) {
+            return match (capabilities, capped) {
+                (TuiColorMode::Palette256, Self::Truecolor) => Self::Palette256,
+                (_, mode) => mode,
+            };
         }
         match capabilities {
             TuiColorMode::Truecolor => Self::Truecolor,
-            TuiColorMode::Palette256 => match term {
-                Some(term) if !term.is_empty() && !term.contains("256color") => Self::Ansi16,
-                _ => Self::Palette256,
-            },
+            TuiColorMode::Palette256 => {
+                if !term.is_empty() && !term.contains("256color") && !term.ends_with("-direct") {
+                    Self::Ansi16
+                } else {
+                    Self::Palette256
+                }
+            }
         }
     }
 
@@ -114,3 +292,7 @@ fn nearest_ansi16(color: Color) -> u8 {
         .expect("ANSI palette has 16 colors");
     index as u8
 }
+
+#[cfg(test)]
+#[path = "color_mode/tests.rs"]
+mod tests;

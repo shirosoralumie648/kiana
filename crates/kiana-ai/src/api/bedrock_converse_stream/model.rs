@@ -1,3 +1,5 @@
+//! 从候选模型标识判断 Bedrock 的推理能力和所需参数，兼容推理配置文件包装的模型。
+
 use super::client_config::get_configured_bedrock_region;
 use super::options::BedrockOptions;
 use crate::api::simple_options::{

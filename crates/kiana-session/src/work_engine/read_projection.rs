@@ -84,8 +84,15 @@ fn project_work_receipts(
             if evidence.status == "unknown" {
                 unknowns.push("Tool execution outcome was not recorded.".to_string());
             }
+            let mut artifact_refs = Vec::new();
+            if let Some(artifact) = &evidence.args_artifact {
+                artifact_refs.push(artifact.uri.clone());
+            }
+            if let Some(artifact) = &evidence.output_artifact {
+                artifact_refs.push(artifact.uri.clone());
+            }
             let mut limitations = Vec::new();
-            if evidence.output.is_none() {
+            if evidence.output.is_none() && evidence.output_artifact.is_none() {
                 limitations.push("The tool output was not retained.".to_string());
             }
             if evidence.signed_receipt.is_none() {
@@ -103,7 +110,7 @@ fn project_work_receipts(
                     status: status.into(),
                     objective: objective.into(),
                     summary: evidence.tool.clone(),
-                    artifact_refs: Vec::new(),
+                    artifact_refs,
                     evidence_refs: vec![evidence_ref.0],
                     unknowns,
                     limitations,

@@ -16,7 +16,7 @@ use super::GitError;
 pub const GIT_OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SCRUBBED_ENV: &[&str] = &[
+pub(crate) const SCRUBBED_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_COMMON_DIR",
     "GIT_WORK_TREE",
@@ -29,7 +29,7 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 
-const FIXED_ENV: &[(&str, &str)] = &[
+pub(crate) const FIXED_ENV: &[(&str, &str)] = &[
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ASKPASS", "true"),

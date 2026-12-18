@@ -1,3 +1,5 @@
+//! 装配设置管理器并建立各作用域的初始快照。读取使用合并视图，写入仍需指定目标层。
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};

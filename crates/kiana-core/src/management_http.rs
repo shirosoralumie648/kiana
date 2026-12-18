@@ -15,7 +15,7 @@
 //!   `attemptTimeoutMs` 是**每次尝试**独立计时（每次尝试重新创建信号，超时只中止当前尝试）。
 //! - 父 signal 的取消优先于一切：预取消时一次请求都不发（TS 在循环顶端 `throwIfAborted()`）。
 //!
-//! ## 错误文案（`ARCHITECTURE.md` §4.1：公开错误 `Display` == TS `error.message`）
+//! ## 错误文案（`docs/wiki/reference/ARCHITECTURE.md` §4.1：公开错误 `Display` == TS `error.message`）
 //!
 //! - 总预算或单次尝试超时：`The operation was aborted due to timeout`
 //!   （`AbortSignal.timeout` 的 `DOMException.message`，[`TIMEOUT_MESSAGE`]）。
@@ -337,7 +337,7 @@ impl std::error::Error for FetchError {}
 /// `FetchRetryOptions`（TS: `management-http.ts#FetchRetryOptions`）。
 ///
 /// `signal` 对应 TS 的 `init.signal`（父 signal）；`tokio_util::sync::CancellationToken`
-/// 不携带 reason（`ARCHITECTURE.md` §4.2）。
+/// 不携带 reason（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 ///
 /// `Default::default()`（全部字段为 `None`）等价于“最多重试 2 次 + 状态码重试开启 +
 /// 无超时预算 + 无父取消”。

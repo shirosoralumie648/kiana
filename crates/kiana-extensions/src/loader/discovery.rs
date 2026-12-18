@@ -1,7 +1,7 @@
 //! `resolveExtensionEntries` / `discoverExtensionsInDir`（loader.ts 的发现规则）。
 //!
 //! TS 源：`packages/coding-agent/src/core/extensions/loader.ts`（`isExtensionFile`、
-//! `resolveExtensionEntries`、`discoverExtensionsInDir`）。规范：`spec/ca-extensions.md`
+//! `resolveExtensionEntries`、`discoverExtensionsInDir`）。规范：`docs/wiki/reference/spec/ca-extensions.md`
 //! §2.2.8、§4.1–§4.2。
 //!
 //! # 逐条对齐的语义
@@ -58,7 +58,7 @@ fn contained_entry(package: &Path, candidate: &Path) -> Option<String> {
 
 /// 解析一个目录的扩展入口。
 ///
-/// 顺序（`spec/ca-extensions.md` §2.2.8）：
+/// 顺序（`docs/wiki/reference/spec/ca-extensions.md` §2.2.8）：
 /// 1. `<dir>/package.json` 存在且 `kiana.extensions` 非空：返回其中规范化后仍处于
 ///    包目录内的现有条目。至少一条通过检查时即返回，否则继续。
 /// 2. `<dir>/index.ts`。
@@ -95,7 +95,7 @@ pub fn resolve_extension_entries(dir: &Path) -> Option<Vec<String>> {
 
 /// 在目录中发现扩展入口（**只一层**）。
 ///
-/// 规则（`spec/ca-extensions.md` §2.2.8）：
+/// 规则（`docs/wiki/reference/spec/ca-extensions.md` §2.2.8）：
 /// 1. 直接文件：`.ts`/`.js`（`isFile` **或** `isSymbolicLink`）→ 收集。
 /// 2. 子目录或符号链接 → [`resolve_extension_entries`]；有入口则展开。
 ///

@@ -197,7 +197,7 @@ async fn github_copilot_refresh_preserves_the_enterprise_domain() {
 
 /// 黄金 fixtures：`URLSearchParams` 序列化与 `atob` 样本由 Node 26 生成；凭证形状按
 /// **Rust 的固定序列化顺序**（`access`/`refresh`/`expires`/`extra`，见 `auth/types.rs` 与
-/// spec/ai-auth.md §4.1）。TS 的 anthropic/meta/github-copilot 以 `refresh` 开头，这是
+/// docs/wiki/reference/spec/ai-auth.md §4.1）。TS 的 anthropic/meta/github-copilot 以 `refresh` 开头，这是
 /// 冻结类型上有意选择的 spec-over-TS 顺序（fixture 里的 `github-copilot` 条目因此不是
 /// TS 的逐字节快照；见 `golden.json` 的 `note`）。
 #[test]

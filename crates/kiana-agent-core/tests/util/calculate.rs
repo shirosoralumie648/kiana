@@ -19,7 +19,7 @@
 //! 空表达式（或只有空白/注释）复刻 `new Function("return ")()`：求值结果是 `undefined`，
 //! 所以 `calculate("")` 的文本是 `" = undefined"`、`calculate(" ")` 是 `"  = undefined"`。
 //!
-//! 与 TS 的差异（`spec/agent-codemode.md` §2.1.7 明确允许「等价的小型求值器」）：
+//! 与 TS 的差异（`docs/wiki/reference/spec/agent-codemode.md` §2.1.7 明确允许「等价的小型求值器」）：
 //! - 不支持字符串/布尔/`null`/BigInt 字面量及其类型强制转换（`'a' + 'b'`、`true + 1`、
 //!   `1n` 等；TS 里 `calculate("1n")` 得到 `"1n = 1"`）。
 //! - 上述关键错误分支逐字复刻 V8 的 `SyntaxError` 消息；其余（如 `1..2`、`1e_3`）

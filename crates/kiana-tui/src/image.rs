@@ -1,14 +1,14 @@
 //! `native-platform.ts` / `native-module-path.ts` 相关符号的再导出面。
 //!
 //! `native-platform.ts` 与 `native-module-path.ts` 的实现落在 [`crate::native`]（`native/` 子模块，
-//! 见 `ARCHITECTURE.md` §8 第 17 条）；本文件只保留 TS 里 `native-platform.ts` /
+//! 见 `docs/wiki/reference/ARCHITECTURE.md` §8 第 17 条）；本文件只保留 TS 里 `native-platform.ts` /
 //! `native-module-path.ts` 的再导出面，避免出现第二份实现。
 //!
 //! `index.ts` 的 `native-platform:` 分组导出的是 `getNativeClipboard` / `NativeClipboard`。
 //! Rust 侧照此 `pub use`，并额外转出 `crate::native` 的其余公开符号（见下节）。
 //!
 //! 平台后端已实现（`crate::native::{linux_x11,darwin,win32}`，按 feature/cfg 选择），
-//! 语义见 `spec/tui-core.md` §2.16/§2.17。
+//! 语义见 `docs/wiki/reference/spec/tui-core.md` §2.16/§2.17。
 //!
 //! ## 为什么单独保留这个文件
 //!

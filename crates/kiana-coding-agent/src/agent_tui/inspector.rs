@@ -1,0 +1,74 @@
+//! Compact views over the active Kiana session. Detailed reports and JSON
+//! stay with the session command handlers.
+use super::*;
+use crate::terminal_ui::style::{Ink, Ink::*};
+use std::path::Path;
+
+impl Ui {
+    pub(super) fn permission(&self) -> (Ink, &'static str) {
+        match self.session.permission_mode().map(|mode| mode.as_str()) {
+            Some("read-only") => (Blue, "只读"),
+            Some("accept-edits") => (Peach, "自动编辑"),
+            Some("workspace") => (Hint, "工作区权限"),
+            Some("bypass") => (Red, "跳过权限检查"),
+            _ => (Hint, "默认权限"),
+        }
+    }
+
+    pub(super) fn session_summary(&self) -> String {
+        let stats = self.session.get_session_stats();
+        let settings = self.session.settings_manager();
+        let source = settings.watch_source();
+        let global = source
+            .as_ref()
+            .map(|s| s.paths.user_settings.clone())
+            .unwrap_or_else(|| settings.agent_dir().join("settings.json"));
+        let project = kiana_config::settings::permissions::project_settings_path(
+            source.as_ref().map_or(Path::new(&self.cwd), |s| &s.cwd),
+        );
+        let model = readonly_commands::selected_model_id(&self.session)
+            .and_then(|id| self.session.model().map(|m| format!("{}/{id}", m.provider)))
+            .unwrap_or_else(|| "未选模型   /model 选择".into());
+        let mut lines = vec![
+            format!("当前会话   ·   {}   ·   {}", self.permission().1, model),
+            format!(
+                "消息 {} 条   ·   工具调用 {} 次   ·   输入 {:.0}   输出 {:.0} tokens",
+                stats.total_messages, stats.tool_calls, stats.tokens.input, stats.tokens.output
+            ),
+            format!("工作目录   {}", self.cwd),
+            format!("全局配置   {}", global.display()),
+            format!("项目配置   {}", project.display()),
+            format!("会话编号   {}", stats.session_id),
+        ];
+        if let Some(path) = stats.session_file {
+            lines.push(format!("会话文件   {path}"));
+        }
+        lines.extend(self.feed.extension_lines());
+        lines.join("\n")
+    }
+
+    pub(super) fn request_summary(&self) -> Result<String, String> {
+        if self.session.is_streaming() || self.session.is_compacting() {
+            return Err("会话正在运行，请等本轮结束再查看请求估算。".to_owned());
+        }
+        if readonly_commands::selected_model_id(&self.session).is_none() {
+            return Err("请先用 /model 选择模型，再估算上下文。".into());
+        }
+        let report = self
+            .session
+            .context_report(Default::default())
+            .map_err(kiana_session::context_command::format_context_error)?;
+        let window = report.context_window.map_or_else(
+            || "窗口大小未知".into(),
+            |n| format!("{n} tokens   ·   {:.1}%", report.utilization * 100.0),
+        );
+        Ok(format!(
+            "下次请求估算   ·   {} / {window}\n消息 {}   ·   系统提示 {}   ·   本轮上下文 {}   ·   工具定义 {}\n底栏显示当前会话的占用估算。用 /context all 查看请求分段和指令来源。",
+            report.total_tokens,
+            report.segment_tokens,
+            report.prompt_tokens,
+            report.turn_context_tokens,
+            report.tool_tokens
+        ))
+    }
+}

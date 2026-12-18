@@ -1,4 +1,4 @@
-//! Ported from the TS side's jiti/Babel TS-strip behaviour (`spec/design-extension-runtime.md`
+//! Ported from the TS side's jiti/Babel TS-strip behaviour (`docs/wiki/reference/spec/design-extension-runtime.md`
 //! §3.2). There is no standalone TS test for the transpiler: jiti covers it inside
 //! `packages/coding-agent/test/extensions-discovery.test.ts`, so the fixtures here pin the oxc
 //! pipeline instead (inputs under `tests/fixtures/transpile/<case>/`).

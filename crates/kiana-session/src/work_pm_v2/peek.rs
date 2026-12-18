@@ -1,14 +1,18 @@
 //! Turn-scoped, read-only excerpts from the PM's workspace.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::subagent::result::sha256_hex;
 
-/// Maximum number of artifact excerpts allowed in one turn.
+pub const MAX_PEEK_SOURCE_LINES: usize = 100;
+/// Absolute read bound for locating source lines, including skipped lines.
+pub const MAX_PEEK_SOURCE_SCAN_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of source and artifact excerpts combined in one turn.
 pub const MAX_PEEKS_PER_TURN: usize = 2;
 /// Maximum number of bytes returned by one artifact peek.
 pub const MAX_PEEK_BYTES: usize = 4 * 1024;
@@ -21,6 +25,10 @@ pub enum PeekError {
     UnsafePath(PathBuf),
     #[error("peek requires a regular file: {0}")]
     NotRegularFile(PathBuf),
+    #[error("source lines must form a one-based inclusive range")]
+    InvalidLineRange,
+    #[error("source excerpt contains invalid UTF-8")]
+    NonUtf8Source,
     #[error("artifact ID must be nonblank, at most 256 bytes, and free of control characters")]
     InvalidArtifactId,
     #[error("artifact byte limit must be positive")]
@@ -29,6 +37,16 @@ pub enum PeekError {
     TurnLimitReached,
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePeek {
+    pub text: String,
+    pub start_line: usize,
+    /// Last line with returned bytes, or `None` for an empty excerpt.
+    pub end_line: Option<usize>,
+    /// The line range, excerpt size, or line scan hit a hard limit.
+    pub truncated: bool,
 }
 
 /// Bounded artifact excerpt and its evidence receipt.
@@ -80,6 +98,36 @@ impl PeekTurn {
         Ok(Self {
             root: WorkspaceRoot::open(workspace_root.as_ref())?,
             remaining: MAX_PEEKS_PER_TURN,
+        })
+    }
+
+    /// Return an excerpt from a one-based inclusive range in a UTF-8 source file.
+    pub fn peek_source(
+        &mut self,
+        path: impl AsRef<Path>,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<SourcePeek, PeekError> {
+        let call = self.begin_peek()?;
+        if start_line == 0 || start_line > end_line {
+            return Err(PeekError::InvalidLineRange);
+        }
+        let (_, file) = call.open_file(path.as_ref())?;
+        let last_line = end_line.min(start_line.saturating_add(MAX_PEEK_SOURCE_LINES - 1));
+        let (mut bytes, limited) = read_source(file, start_line, last_line)?;
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            if !limited || error.error_len().is_some() {
+                return Err(PeekError::NonUtf8Source);
+            }
+            bytes.truncate(error.valid_up_to());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| PeekError::NonUtf8Source)?;
+        let end = text.lines().count().checked_sub(1).map(|n| start_line + n);
+        Ok(SourcePeek {
+            text,
+            start_line,
+            end_line: end,
+            truncated: limited || last_line < end_line,
         })
     }
 
@@ -143,6 +191,39 @@ impl PeekCall<'_> {
     /// Open a regular workspace file using the same confinement as artifact peeks.
     pub fn open_file(self, path: &Path) -> Result<(PathBuf, File), PeekError> {
         self.0.open_file(path)
+    }
+}
+
+fn read_source(file: File, start: usize, end: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut reader = BufReader::new(file.take(MAX_PEEK_SOURCE_SCAN_BYTES as u64 + 1));
+    let mut output = Vec::new();
+    let mut line = 1;
+    let mut scanned = 0;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok((output, false));
+        }
+        let chunk_len = chunk.len().min(MAX_PEEK_SOURCE_SCAN_BYTES - scanned);
+        if chunk_len == 0 {
+            return Ok((output, true));
+        }
+        for &byte in &chunk[..chunk_len] {
+            if line >= start {
+                if output.len() == MAX_PEEK_BYTES {
+                    return Ok((output, true));
+                }
+                output.push(byte);
+            }
+            if byte == b'\n' {
+                if line == end {
+                    return Ok((output, false));
+                }
+                line += 1;
+            }
+        }
+        reader.consume(chunk_len);
+        scanned += chunk_len;
     }
 }
 

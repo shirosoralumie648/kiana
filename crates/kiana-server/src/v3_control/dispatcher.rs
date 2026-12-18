@@ -96,6 +96,20 @@ impl Connection {
         }
     }
 
+    /// Issue a distinct client ID for a second local window, retaining the
+    /// parent's principal and restrictions. A window nonce is not an identity.
+    pub(crate) fn local_window(&self) -> Self {
+        let mut identity = self.identity.clone();
+        identity.client_id = uuid::Uuid::new_v4().simple().to_string();
+        Self::new(
+            identity,
+            self.capabilities.clone(),
+            self.legacy_write,
+            self.cancellation.child_token(),
+        )
+        .restrict_control_to_legacy(self.legacy_control_only)
+    }
+
     /// Creates the local stdio identity and its default capabilities.
     pub fn stdio(cancellation: CancellationToken) -> Self {
         Self::new(
@@ -239,6 +253,10 @@ impl<D> V3Dispatcher<D> {
 }
 
 impl<D, C> V3Dispatcher<D, C> {
+    pub(crate) fn domain(&self) -> &D {
+        &self.domain
+    }
+
     /// Creates a dispatcher using the supplied clock and limit configuration.
     pub fn with_clock(domain: D, clock: C, limits: Limits) -> Self {
         let limits = Limits::default().negotiate(Default::default()).negotiate(
@@ -797,6 +815,17 @@ where
             if item["read"] != true {
                 counts.unread += 1;
                 match item["kind"].as_str() {
+                    Some("notification") if id.starts_with("receipt:") => {
+                        counts.receipt += 1;
+                        if item["message_key"]
+                            == kiana_session_core::work_protocol::sanitize::message_key(
+                                "ReceiptStatus",
+                                "Failed",
+                            )
+                        {
+                            counts.failure += 1;
+                        }
+                    }
                     Some("receipt") => counts.receipt += 1,
                     Some("failure") => counts.failure += 1,
                     Some("approval") => counts.approval += 1,
@@ -1165,9 +1194,22 @@ where
             return Err(wire_error(ErrorCode::NotFound));
         }
         check_cancelled(context.cancellation)?;
+        let read = request.method == "inbox.read";
+        let field = if read { "read" } else { "acknowledged" };
+        let ids = ids
+            .into_iter()
+            .filter(|id| {
+                items
+                    .iter()
+                    .any(|(known, item)| known == id && item[field] != true)
+            })
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            self.domain.record_inbox_action(&ids, read)?;
+        }
         let changed = {
             let mut state = crate::lock_unpoisoned(&self.state);
-            let set = if request.method == "inbox.read" {
+            let set = if read {
                 &mut state.inbox_read
             } else {
                 &mut state.inbox_ack

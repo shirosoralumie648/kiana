@@ -39,6 +39,17 @@ impl PromptMode {
         }
     }
 
+    /// Ordinary PM turns carry one core rule per skill. Detailed planning
+    /// procedures belong to the specific host-authorized management action.
+    fn instructions(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::WorkMasterPm | Self::WorkSubPm => {
+                format!("{}\n\n{}", self.contract(), super::pmp::role_rules()).into()
+            }
+            _ => self.contract().into(),
+        }
+    }
+
     /// Returns the locked, host-authored instructions for this mode.
     pub fn contract(self) -> &'static str {
         match self {
@@ -78,7 +89,7 @@ pub fn build_layered_system_prompt(
     input: &BuildSystemPromptOptions,
 ) -> Result<LayeredSystemPrompt, InvalidSystemPromptSectionName> {
     let include_docs = matches!(mode, PromptMode::AgentPrecision | PromptMode::WorkMasterPm);
-    build_layered(mode, input, include_docs)
+    build_layered(mode, input, include_docs, &mode.instructions())
 }
 
 /// Compiles a delegated prompt with the same locked contracts and without the main interaction docs.
@@ -86,13 +97,32 @@ pub fn build_delegated_system_prompt(
     mode: PromptMode,
     input: &BuildSystemPromptOptions,
 ) -> Result<LayeredSystemPrompt, InvalidSystemPromptSectionName> {
-    build_layered(mode, input, false)
+    build_layered(mode, input, false, &mode.instructions())
+}
+
+/// The cross-project desk has no execution tools or local project docs.
+/// Its contract is selected by the host, never by provider or user text.
+pub fn build_personal_desk_system_prompt(
+    input: &BuildSystemPromptOptions,
+    focused: bool,
+) -> Result<LayeredSystemPrompt, InvalidSystemPromptSectionName> {
+    build_layered(
+        PromptMode::WorkMasterPm,
+        input,
+        false,
+        if focused {
+            templates::PERSONAL_FOCUS
+        } else {
+            templates::PERSONAL_DESK
+        },
+    )
 }
 
 fn build_layered(
     mode: PromptMode,
     input: &BuildSystemPromptOptions,
     include_docs: bool,
+    contract: &str,
 ) -> Result<LayeredSystemPrompt, InvalidSystemPromptSectionName> {
     let mut options = normalize_build_system_prompt_options(input);
     validate_custom_sections(&options.sections, RESERVED_SECTIONS)?;
@@ -102,7 +132,7 @@ fn build_layered(
     filter_tool_references(&mut options);
     let declared_tools = declared_tools(&options);
     let mut sections = SystemPromptSections::new();
-    sections.insert("mode_contract".into(), mode.contract().into());
+    sections.insert("mode_contract".into(), contract.into());
     sections.insert(
         "truth_and_cockpit".into(),
         templates::TRUTH_AND_COCKPIT.into(),

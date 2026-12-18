@@ -85,7 +85,7 @@ impl ExtensionUiContext for TestUi {
         fn add_autocomplete_provider(&self, _factory: AutocompleteProviderFactory);
         fn set_editor_component(&self, _factory: Option<EditorFactory>);
         fn get_editor_component(&self) -> Option<EditorFactory>;
-        fn theme(&self) -> &Theme;
+        fn theme(&self) -> Arc<Theme>;
         fn get_all_themes(&self) -> Vec<ThemeInfo>;
         fn get_theme(&self, _name: &str) -> Option<Theme>;
         fn set_theme(&self, _theme: ThemeOrName) -> ThemeResult;

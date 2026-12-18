@@ -22,7 +22,7 @@
 //! 写出 JSON 时数字格式由 `kiana_json`（`JSON.stringify` 语义）负责，`60.0` 写成 `60`。
 //!
 //! 生成的 JSON Schema 产物（`packages/coding-agent/schemas/*.json`）属于阶段 8
-//! （`ARCHITECTURE.md` §8.25、GAPS G3.4）。字段类型由 `settings_object!` 同时用于
+//! （`docs/wiki/reference/ARCHITECTURE.md` §8.25、GAPS G3.4）。字段类型由 `settings_object!` 同时用于
 //! 宽松反序列化和 schema 生成，校验器共享字段表。
 //!
 //! # 为什么手写 serde，而不是 derive
@@ -79,6 +79,7 @@ use super::strict::{
     FieldSchema, SettingsRecord, checkpoint_retention_schema, credentials_schema, http_schema,
     validate_closed_schema, validate_known_schema,
 };
+use super::work_engagement::work_engagement_schema;
 
 mod http_hooks;
 mod memory;
@@ -1533,6 +1534,7 @@ settings_object! {
         websockets: bool = "websockets",
         shell: Value = "shell" => shell_schema(),
         background: Value = "background" => background_schema(),
+        work_engagement: Value = "workEngagement" => work_engagement_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
         planning: PlanningSettingsInput = "planning" => planning_schema(),
@@ -1639,6 +1641,7 @@ settings_object! {
         fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines = "fullscreenWheelScrollLines",
         shell: Value = "shell" => shell_schema(),
         background: Value = "background" => background_schema(),
+        work_engagement: Value = "workEngagement" => work_engagement_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
         planning: PlanningSettingsInput = "planning" => planning_schema(),

@@ -200,7 +200,7 @@ impl From<ProxyErrorReason> for ErrorReason {
 
 /// `processProxyEvent` 里 TS `throw new Error(...)` 的五种文案。
 ///
-/// `Display` 逐字等于 TS 的 `error.message`（ARCHITECTURE.md §4.1）；`stream_proxy` 把它们
+/// `Display` 逐字等于 TS 的 `error.message`（docs/wiki/reference/ARCHITECTURE.md §4.1）；`stream_proxy` 把它们
 /// 转成 `{type:"error", reason:"error", errorMessage}` 事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ProxyEventError {
@@ -275,7 +275,7 @@ pub struct ProxyStreamOptions {
     pub max_retry_delay_ms: Option<u64>,
 
     // --- ProxyStreamOptions 自有字段 ------------------------------------------
-    /// TS `signal?: AbortSignal` → `CancellationToken`（`ARCHITECTURE.md` §4.2）。
+    /// TS `signal?: AbortSignal` → `CancellationToken`（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
     ///
     /// 取消在三个等待点被 `select!` 观察：等响应头、读 2xx body、读非 2xx 错误 body；
     /// 读 2xx body 的每块之后还会再检查一次。产生的错误文案见模块文档“执行流程”。
@@ -827,7 +827,7 @@ fn normalize_usage(object: &mut serde_json::Map<String, serde_json::Value>) {
 /// 物化到 `partial.content` 的最高下标（含）。
 ///
 /// JS 的稀疏数组对任意下标都是 O(1)，空洞不占内存；Rust 的 `Vec<AssistantContentBlock>`
-/// （`ARCHITECTURE.md` §4.9 冻结）必须为空洞分配占位块。超过本阈值的下标改存
+/// （`docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结）必须为空洞分配占位块。超过本阈值的下标改存
 /// [`ProxyEventState::far_content`] 字典，避免一帧 `contentIndex: 100000000` 触发几十 GB 的
 /// 分配（以及每次事件快照的深拷贝）。
 const MAX_PADDED_CONTENT_INDEX: usize = 4096;

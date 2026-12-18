@@ -16,7 +16,7 @@ from evo_grade_review import TERMINAL_UNSCORED
 from formal_report import require
 
 ROOT = Path(__file__).resolve().parents[2]
-MARKDOWN = ROOT / 'docs/plans/logs/three-way-engineering-final.md'
+MARKDOWN = ROOT / 'target/kiana-eval-reports/three-way-engineering-final.md'
 PRIVATE_SEAL = 'formal-heldout-engineering-sealed-72.json'
 PRIVATE_SHA = 'fbf41fb0f0922f8540f58c00317ce58290536a7b7f512463010f79ce712e1595'
 HELDOUT = 'heldout-engineering-high-a'

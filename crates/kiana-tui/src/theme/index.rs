@@ -15,7 +15,7 @@
 // ---------------------------------------------------------------------------
 // assets.rs
 // ---------------------------------------------------------------------------
-pub use crate::theme::assets::{DARK_JSON, LIGHT_JSON};
+pub use crate::theme::assets::{AURORA_JSON, DARK_JSON, DAYLIGHT_JSON, LIGHT_JSON};
 pub use crate::theme::color_mode::TerminalColorMode;
 
 // ---------------------------------------------------------------------------
@@ -44,18 +44,18 @@ pub use crate::theme::theme_schema::{
 // theme.ts
 // ---------------------------------------------------------------------------
 pub use crate::theme::theme::{
-    AutoTheme, THEME, TerminalTheme, Theme, ThemeAppearance, ThemeBgValue, ThemeExportColors,
-    ThemeFg, ThemeInfo, ThemeJsonValidator, ThemeOptions, ThemeProxy, ThemeResult, ThemeStyle,
-    clear_theme_json_validator, current_theme, current_theme_name, detect_color_fg_bg_theme,
-    detect_color_fg_bg_theme_from, detect_terminal_theme, detect_terminal_theme_with_env,
-    get_available_themes, get_available_themes_with_paths, get_bash_mode_border_color,
-    get_editor_theme, get_language_from_path, get_markdown_theme, get_resolved_theme_colors,
-    get_select_list_theme, get_settings_list_theme, get_terminal_theme, get_theme_by_name,
-    get_theme_export_colors, highlight_code, init_theme, is_light_theme, load_theme_from_path,
-    mark_terminal_colors_pending, on_theme_change, parse_auto_theme_setting, resolve_theme_setting,
-    set_registered_themes, set_terminal_color_scheme, set_terminal_colors, set_theme,
-    set_theme_instance, set_theme_json_validator, stop_theme_watcher, terminal_color_scheme,
-    terminal_colors, terminal_colors_pending, theme,
+    AutoTheme, RADIANCE_PRISM_STOPS, THEME, TerminalTheme, Theme, ThemeAppearance, ThemeBgValue,
+    ThemeExportColors, ThemeFg, ThemeInfo, ThemeJsonValidator, ThemeOptions, ThemeProxy,
+    ThemeResult, ThemeStyle, clear_theme_json_validator, current_theme, current_theme_name,
+    detect_color_fg_bg_theme, detect_color_fg_bg_theme_from, detect_terminal_theme,
+    detect_terminal_theme_with_env, get_available_themes, get_available_themes_with_paths,
+    get_bash_mode_border_color, get_editor_theme, get_language_from_path, get_markdown_theme,
+    get_resolved_theme_colors, get_select_list_theme, get_settings_list_theme, get_terminal_theme,
+    get_theme_by_name, get_theme_export_colors, highlight_code, init_theme, is_light_theme,
+    load_theme_from_path, mark_terminal_colors_pending, on_theme_change, parse_auto_theme_setting,
+    resolve_theme_setting, set_registered_themes, set_terminal_color_scheme, set_terminal_colors,
+    set_theme, set_theme_instance, set_theme_json_validator, stop_theme_watcher,
+    terminal_color_scheme, terminal_colors, terminal_colors_pending, theme,
 };
 pub use crate::theme::theme::{
     AvailableTheme, AvailableThemes, ThemePathDiagnostic, ThemeSource, list_available_themes,

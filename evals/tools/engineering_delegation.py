@@ -325,7 +325,7 @@ def markdown(report,path):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--data-root',type=Path,default=Path('/data/kiana-evals'))
-    p.add_argument('--source',type=Path);p.add_argument('--json',type=Path);p.add_argument('--cache',type=Path);p.add_argument('--markdown',type=Path,default=ROOT/'docs/plans/logs/three-way-engineering-delegation.md');a=p.parse_args()
+    p.add_argument('--source',type=Path);p.add_argument('--json',type=Path);p.add_argument('--cache',type=Path);p.add_argument('--markdown',type=Path,default=ROOT/'target/kiana-eval-reports/three-way-engineering-delegation.md');a=p.parse_args()
     data=a.data_root.resolve();source=(a.source or data/'reports/formal-900-live.json').resolve();dest=(a.json or data/'reports/engineering-delegation-108.json').resolve();md=a.markdown.resolve()
     cached=(a.cache or data/'reports/engineering-delegation-cache.json').resolve()
     require(len({source,dest,md,cached})==4 and all(not x.is_relative_to(data/d) for x in (dest,md,cached) for d in ('runs','wiretap','datasets')),'report would overwrite evidence')

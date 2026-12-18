@@ -1,3 +1,5 @@
+//! 管理终端能力覆盖、图片展示及交互相关偏好，供终端界面读取。
+
 use kiana_core::{CapabilityOverrides, ImageProtocol, ScrollViewScrollbar, WheelScrollLines};
 
 use super::defaults::SETTINGS_DEFAULTS;

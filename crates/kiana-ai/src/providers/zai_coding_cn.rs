@@ -4,7 +4,7 @@
 //! （`/api/coding/paas/v4`），使用 OpenAI 兼容接口；模型目录来自
 //! `crates/kiana-ai/data/zai-coding-cn.json`（chat 表），鉴权为
 //! `ZAI_CODING_CN_API_KEY`。工厂由 [`crate::providers::all::builtin_providers`] 按
-//! `spec/ai-core.md` §2.3.1 的固定顺序调用。
+//! `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定顺序调用。
 //!
 //! # 与 zai 的关系
 //!

@@ -23,6 +23,8 @@ use super::{CommitError, ledger::WorkLifecycleV3};
 pub struct WorkControl {
     pub objective: Option<String>,
     pub intent_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_contract: Option<super::intent::GoalContract>,
     pub graph_revision: u64,
     pub plan: PlanDisposition,
     pub paused: bool,

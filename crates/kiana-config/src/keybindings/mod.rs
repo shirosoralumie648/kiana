@@ -5,7 +5,7 @@
 //! - `packages/coding-agent/src/core/keybindings-schema.ts`
 //! - `packages/coding-agent/src/core/key-id-schema.ts`（校验与 schema 值在 [`key_id`]）
 //!
-//! 规范：`spec/ca-config-models.md` §2.25–2.27、§3.8、§4.7、§4.8、§8.3 第 7 条。
+//! 规范：`docs/wiki/reference/spec/ca-config-models.md` §2.25–2.27、§3.8、§4.7、§4.8、§8.3 第 7 条。
 //!
 //! ## 结构
 //!
@@ -126,50 +126,24 @@ pub const ESCAPE_PRIORITY: [EscapeTarget; 3] = [
     EscapeTarget::AppInterrupt,
 ];
 
-/// A Workbench action and the slash command available for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkKeybinding {
-    pub id: AppKeybinding,
-    pub default_chord: &'static str,
-    pub slash_equivalent: &'static str,
-}
+mod work;
+pub use work::{WorkKeybinding, work_keybinding_slash_equivalents};
 
-impl WorkKeybinding {
-    const fn new(
-        id: AppKeybinding,
-        default_chord: &'static str,
-        slash_equivalent: &'static str,
-    ) -> Self {
-        Self {
-            id,
-            default_chord,
-            slash_equivalent,
-        }
-    }
-}
-
-const WORK_KEYBINDINGS: [WorkKeybinding; 17] = [
-    WorkKeybinding::new("app.work.board", "f2", "/work board"),
-    WorkKeybinding::new("app.work.inbox", "f4", "/work inbox"),
-    WorkKeybinding::new("app.work.approvals", "f5", "/work approvals"),
-    WorkKeybinding::new("app.work.receipts", "f6", "/work receipts"),
-    WorkKeybinding::new("app.work.evidence", "f7", "/work evidence"),
-    WorkKeybinding::new("app.work.budget", "f8", "/work budget"),
-    WorkKeybinding::new("app.work.decisions", "f9", "/work decisions"),
-    WorkKeybinding::new("app.work.memory", "f10", "/work memory"),
-    WorkKeybinding::new("app.work.focus.1", "alt+1", "/work use"),
-    WorkKeybinding::new("app.work.focus.2", "alt+2", "/work use"),
-    WorkKeybinding::new("app.work.focus.3", "alt+3", "/work use"),
-    WorkKeybinding::new("app.work.focus.4", "alt+4", "/work use"),
-    WorkKeybinding::new("app.work.focus.5", "alt+5", "/work use"),
-    WorkKeybinding::new("app.work.focus.6", "alt+6", "/work use"),
-    WorkKeybinding::new("app.work.focus.7", "alt+7", "/work use"),
-    WorkKeybinding::new("app.work.focus.8", "alt+8", "/work use"),
-    WorkKeybinding::new("app.work.focus.9", "alt+9", "/work use"),
-];
-
-pub fn work_keybinding_slash_equivalents() -> &'static [WorkKeybinding] {
-    &WORK_KEYBINDINGS
+/// Returns `true` when `id` is a modal/selector-scoped action (such as Session Selector's
+/// `app.session.preview` (`f3`) or `app.session.rename` (`ctrl+r`)) that only captures input
+/// while its owning modal holds focus, and therefore does not collide with global chords.
+pub fn is_scoped_modal_action(id: &str) -> bool {
+    matches!(
+        id,
+        "app.session.preview"
+            | "app.session.rename"
+            | "app.session.delete"
+            | "app.session.deleteNoninvasive"
+            | "app.session.togglePath"
+            | "app.session.toggleSort"
+            | "app.session.toggleNamedFilter"
+    ) || id.starts_with("app.tree.")
+        || id.starts_with("app.models.")
 }
 
 /// TS `AppKeybindings = { [K in AppKeybinding]: true }`。

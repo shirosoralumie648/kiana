@@ -12,7 +12,7 @@
 //!   [`ExtensionApi::send_message`] 接收 [`SendMessageOptions`]；`appendEntry<T>` →
 //!   [`ExtensionApi::append_entry`] 接收 [`JsonValue`]；
 //! - `registerProvider` 的两个重载折叠为**一个**方法名，参数是 [`ProviderRegistration`]；
-//! - `AbortSignal` 一律是 [`CancellationToken`]（`ARCHITECTURE.md` §4.2）。
+//! - `AbortSignal` 一律是 [`CancellationToken`]（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //!
 //! # 在系统中的位置
 //!
@@ -25,7 +25,7 @@
 //! [`InlineExtension`] / [`ExtensionFactory`] / [`ExtensionContextApi`]）、`kiana-resources`、
 //! `kiana-session`、`kiana-interactive`、`kiana-server`、`kiana-coding-agent`，都从本 crate
 //! 引入这些名字（crate 根经 `index.rs` 的 `pub use` 再导出；未再导出的项走 `types::` 路径），
-//! 不得复制第二份定义（`ARCHITECTURE.md` §3.4/§3.5/§4.9）。
+//! 不得复制第二份定义（`docs/wiki/reference/ARCHITECTURE.md` §3.4/§3.5/§4.9）。
 //!
 //! # 一次加载里各类型的协作顺序
 //!
@@ -697,7 +697,7 @@ pub trait ExtensionApi {
 
     /// 扩展间通信的共享事件总线。TS 的字段 `events: EventBus`。
     ///
-    /// Rust 用访问器方法表达属性（`ARCHITECTURE.md` §5.2 记录的偏离）。
+    /// Rust 用访问器方法表达属性（`docs/wiki/reference/ARCHITECTURE.md` §5.2 记录的偏离）。
     fn events(&self) -> Arc<dyn EventBus>;
 }
 
@@ -1592,7 +1592,7 @@ impl std::fmt::Debug for ExtensionCommandContextActions {
 /// 完整 runtime = 状态 + 动作。
 ///
 /// TS: `types.ts#ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions`。
-/// 按 `ARCHITECTURE.md` §4.3 的基类规则，这里**重复**两组字段（状态在前、动作在后），
+/// 按 `docs/wiki/reference/ARCHITECTURE.md` §4.3 的基类规则，这里**重复**两组字段（状态在前、动作在后），
 /// 不使用组合包装。
 ///
 /// # 快照语义（实现方约定）

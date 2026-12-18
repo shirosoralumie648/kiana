@@ -4,7 +4,7 @@
 //! `/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g`。
 //!
 //! **Rust 侧被迫偏差**：`String` 不允许孤立代理项，因此对合法 `&str` 输入本函数是恒等
-//! 变换（`ARCHITECTURE.md` §8 第 31 条已声明：孤立代理项在解码处按 U+FFFD 处理）。
+//! 变换（`docs/wiki/reference/ARCHITECTURE.md` §8 第 31 条已声明：孤立代理项在解码处按 U+FFFD 处理）。
 //! 为让需要逐码元处理的调用方仍能复刻 TS 的行为，这里同时提供工作在 `&[u16]` 上的
 //! [`sanitize_surrogate_units`]。
 //!

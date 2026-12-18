@@ -793,7 +793,7 @@ impl DefaultPackageManager {
 
     /// `dedupePackages(packages)`：按 identity 去重，project 覆盖 user。
     ///
-    /// 规则与 `spec/ca-resources.md` §2.10.13 一致：
+    /// 规则与 `docs/wiki/reference/spec/ca-resources.md` §2.10.13 一致：
     /// - 首次出现的 identity 直接追加，`seen` 记录它在 `result` 中的下标；
     /// - 旧条目是 project、新条目是 user，且旧项目条目是 `autoload:false` 的对象时，把
     ///   user 条目**追加**到末尾作为增量基底，两条都保留（项目条目在前）；

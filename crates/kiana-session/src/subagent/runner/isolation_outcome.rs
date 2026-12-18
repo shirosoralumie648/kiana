@@ -1,3 +1,5 @@
+//! 在运行前记录隔离工作区基线，结束时根据执行结果和工作区变化进行收尾。
+
 use std::sync::Arc;
 
 use super::SubagentIsolationOutcome;
@@ -38,9 +40,47 @@ pub(super) async fn finish(
                 &baseline,
                 capture_runtime.isolation_options(),
             )
-            .map(|delta| WorkspaceDeltaSummary {
-                base_head: baseline.repo.head,
-                changed_files: delta.changed_files,
+            .map(|delta| {
+                let file_deltas = delta.extract_file_deltas();
+                if !file_deltas.is_empty() {
+                    let link = capture_runtime.transcript_link();
+                    let ownership = capture_workspace.ownership();
+                    let context = crate::provenance::ProvenanceContext {
+                        session_id: Some(link.parent_session_id.clone()),
+                        run_id: Some(link.child_session_id.clone()),
+                        agent_id: Some(format!(
+                            "subagent:{}:{}",
+                            link.agent, link.child_session_id
+                        )),
+                        worktree_id: Some(ownership.id.clone()),
+                        ..Default::default()
+                    };
+                    let storage_path = (capture_runtime.session_file().is_some()
+                        && !crate::provenance::is_ephemeral_env())
+                    .then(|| {
+                        let base_dir = capture_runtime
+                            .parent()
+                            .receipt_agent_dir
+                            .as_deref()
+                            .map(|agent_dir| agent_dir.join("continuity"))
+                            .unwrap_or_else(|| ownership.state_dir.clone());
+                        crate::provenance::FileProvenanceLedger::default_storage_path(
+                            &base_dir,
+                            &ownership.original_root,
+                        )
+                    });
+                    let _ = delta.persist_provenance(
+                        &baseline,
+                        &ownership.original_root,
+                        storage_path.as_deref(),
+                        &context,
+                    );
+                }
+                WorkspaceDeltaSummary {
+                    base_head: baseline.repo.head,
+                    changed_files: delta.changed_files,
+                    file_deltas,
+                }
             })
             .map_err(|error| error.to_string())
         });

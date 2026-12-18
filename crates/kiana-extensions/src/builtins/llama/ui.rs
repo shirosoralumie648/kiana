@@ -2,7 +2,7 @@
 //!
 //! `/llama` 的 TUI：模型列表、通用选择、确认、连接错误、Hugging Face 富搜索、进度页与
 //! `runWithProgress` 的取消竞态。TS 的 Promise/Focusable 语义用 `oneshot` + `Rc<RefCell<_>>`
-//! 复刻；异步搜索用 `spawn_local`（扩展运行时是单线程 `LocalSet`，见 `ARCHITECTURE.md` §4.2）。
+//! 复刻；异步搜索用 `spawn_local`（扩展运行时是单线程 `LocalSet`，见 `docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //!
 //! 布局常量（spec §3.8）：主列表视口 `min(items, 12)`、主列宽 `36..56`；富搜索视口 10；
 //! 进度条 40 格（`█` 填充、`─` 空白）。

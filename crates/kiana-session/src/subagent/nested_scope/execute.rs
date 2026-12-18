@@ -1,3 +1,5 @@
+//! 在父调用所提供的上下文中执行嵌套工具，沿用执行作用域的权限和用量约束。
+
 use super::*;
 use kiana_config::logging::{LogLevel, log};
 

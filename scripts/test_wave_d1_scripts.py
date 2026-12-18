@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 import check_release_artifacts as release
@@ -59,10 +60,10 @@ class FixtureTests(unittest.TestCase):
 class WorkspaceCoverageTests(unittest.TestCase):
     def test_current_crate_counts_match_workspace_members(self):
         members = list((ROOT / "crates").glob("*/Cargo.toml"))
-        for document in ("README.md", "CLAUDE.md", "docs/START_HERE.md"):
+        for document in ("README.md", "CLAUDE.md", "docs/wiki/maintainer/onboarding.md"):
             text = (ROOT / document).read_text(encoding="utf-8")
             # The last START_HERE mention records historical annotation coverage.
-            if document == "docs/START_HERE.md":
+            if document == "docs/wiki/maintainer/onboarding.md":
                 text = text.split("**覆盖**")[0]
             counts = re.findall(r"(\d+) 个 crate", text)
             self.assertTrue(counts, document)
@@ -99,25 +100,60 @@ class WorkspaceCoverageTests(unittest.TestCase):
         )
         self.assertIn("--evidence evidence/CI/rustdoc.log", workflow)
         self.assertIn("python3 scripts/check_cpo_redlines.py --strict", workflow)
-        self.assertIn(
-            "cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings",
-            workflow,
-        )
-        self.assertIn("cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib", workflow)
-        self.assertIn(
-            "cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --test live_host_backend",
-            workflow,
-        )
-        self.assertIn("cargo deny --manifest-path desktop/Cargo.toml check advisories licenses bans", workflow)
-        self.assertIn("cargo audit --file desktop/Cargo.lock", workflow)
+        self.assertIn("cargo deny check advisories licenses bans sources", workflow)
+        self.assertIn("run: cargo audit", workflow)
+
+    def test_ci_and_release_verify_the_packaged_extension(self):
+        for file in ("gate-check.yml", "release.yml"):
+            with self.subTest(workflow=file):
+                workflow = (ROOT / ".github/workflows" / file).read_text()
+                self.assertIn("npm --prefix desktop test", workflow)
+                self.assertIn("vsce package --no-dependencies", workflow)
+                self.assertIn("check_release_artifacts.py --vsix kiana-vscode-*.vsix", workflow)
+                self.assertIn("path: desktop/kiana-vscode-*.vsix", workflow)
+                self.assertNotIn("desktop/src-tauri", workflow)
+                self.assertNotIn("desktop/ui/", workflow)
+        release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn("needs: [prepare, build, desktop]", release_workflow)
+        self.assertEqual(release_workflow.count("name: release-vscode"), 2)
+        self.assertIn("--write-vsix-sbom", release_workflow)
+        self.assertIn("check_release_artifacts.py --dir dist", release_workflow)
 
 
 class ReleaseTests(FixtureTests):
-    def test_archive_requires_both_executables(self):
+    def test_release_workflow_packages_native_clients(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn("scripts/release.py package", workflow)
+        script = ROOT / "scripts/release.py"
+        for platform in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
+            with self.subTest(platform=platform):
+                windows = platform.startswith("windows-")
+                archive = "zip" if windows else "tar.gz"
+                root = self.root / platform
+                output = root / "target/native/release"
+                output.mkdir(parents=True)
+                notes = root / "release-notes"
+                notes.mkdir()
+                for name in release.RELEASE_METADATA:
+                    (notes / name).write_text(name)
+                for name in ("LICENSE", "NOTICE", "REVISION"):
+                    shutil.copyfile(ROOT / "third_party/codex" / name, output / f"CODEX-{name}")
+                for name in release.BINARIES:
+                    program = output / (name + (".exe" if windows else ""))
+                    program.write_text(name)
+                    program.chmod(0o755)
+                subprocess.run([sys.executable, "-B", script, "package", "--tag", "v1.0.0",
+                                "--binaries", output, "--platform", platform], cwd=root, check=True)
+                release.check_archive_contents(root / "dist" / f"kiana-v1.0.0-{platform}.{archive}")
+
+    def test_archive_requires_all_executables(self):
+        metadata = ["CHANGELOG.md", "LICENSE", "NOTICE", "CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"]
+        binaries = ["kiana", "kiana-rpc", "kiana-host", "kiana-codex"]
         for windows in (False, True):
             archive = self.root / ("stage.zip" if windows else "stage.tar.gz")
-            for binaries, executable in ((0, True), (1, True), (2, True), (3, False), (3, True)):
-                names = ["CHANGELOG.md", "LICENSE", "NOTICE"] + ["kiana", "kiana-rpc", "kiana-host"][:binaries]
+            for missing, non_executable in ([(None, None)] + [(b, None) for b in binaries]
+                                             + [(None, b) for b in binaries]):
+                names = metadata + [b for b in binaries if b != missing]
                 if windows:
                     with zipfile.ZipFile(archive, "w") as out:
                         for name in names:
@@ -126,11 +162,11 @@ class ReleaseTests(FixtureTests):
                     with tarfile.open(archive, "w:gz") as out:
                         for name in names:
                             entry = tarfile.TarInfo("stage/" + name)
-                            entry.mode = 0o755 if (name.startswith("kiana") and executable) else 0o644
+                            entry.mode = 0o755 if name in binaries and name != non_executable else 0o644
                             entry.size = 1
                             out.addfile(entry, io.BytesIO(b"x"))
-                with self.subTest(windows=windows, binaries=binaries, executable=executable):
-                    if binaries == 3 and (windows or executable):
+                with self.subTest(windows=windows, missing=missing, non_executable=non_executable):
+                    if not missing and (windows or not non_executable):
                         release.check_archive_contents(archive)
                     else:
                         with self.assertRaises(ValueError):
@@ -184,22 +220,23 @@ class AuditTests(FixtureTests):
 
 
 class RepositoryVerifierTests(FixtureTests):
-    def test_tui_catalog_placeholders_duplicates_and_empty_values(self):
-        path = self.write(i18n.TUI, 'messages! {\n One => ("key", "{} {name}", "{name} {}"),\n}\n')
+    def test_cli_catalog_placeholders_duplicates_and_empty_values(self):
+        en = {"locale": "en", "strict": False, "strings": {"key": "{{number}} {{name}}", "other": "Other"}}
+        zh = {"locale": "zh", "strict": True, "strings": {"key": "{{name}} {{number}}", "other": "其他"}}
+        self.write_json(f"{i18n.LOCALES}/en.json", en)
+        path = self.write_json(f"{i18n.LOCALES}/zh.json", zh)
         self.assertEqual(i18n.check(self.root), [])
-        path.write_text('messages! {\n One => ("key", "{0} {0} {name}", "{name} {0}"),\n Two => ("blank", "", "非空"),\n}\n')
+        zh["strings"] = {"key": "{{name}} {{number}} {{number}}", "other": ""}
+        path.write_text(json.dumps(zh), encoding="utf-8")
         self.assertIn("placeholder mismatch", "\n".join(i18n.check(self.root)))
         self.assertIn("nonempty", "\n".join(i18n.check(self.root)))
-        path.write_text('messages! {\n One => ("key", "a", "甲"),\n Two => ("key", "b", "乙"),\n}\n')
+        path.write_text('{"locale":"zh","strict":true,"strings":{"key":"甲","key":"乙"}}', encoding="utf-8")
         self.assertEqual(self.call(i18n.main, "--root", self.root)[0], 1)
 
-    def test_desktop_catalog_key_and_placeholder_parity(self):
-        self.write(i18n.TUI, 'messages! {\n One => ("key", "a", "甲"),\n}\n')
-        self.write_json(f"{i18n.DESKTOP}/en.json", {"ui": {"line": "Line {0}", "other": "More"}})
-        self.write_json(f"{i18n.DESKTOP}/zh-CN.json", {"ui": {"line": "行 {1}"}})
-        errors = i18n.check(self.root)
-        self.assertTrue(any("missing from zh-CN" in error for error in errors))
-        self.assertTrue(any("placeholder mismatch" in error for error in errors))
+    def test_cli_catalog_key_parity(self):
+        self.write_json(f"{i18n.LOCALES}/en.json", {"locale": "en", "strict": False, "strings": {"one": "One"}})
+        self.write_json(f"{i18n.LOCALES}/zh.json", {"locale": "zh", "strict": True, "strings": {"two": "二"}})
+        self.assertEqual(i18n.check(self.root), ["one missing from zh", "two missing from en"])
 
     def test_error_contract_detects_manifest_and_rust_drift(self):
         source = (ROOT / structured.ERRORS).read_text(encoding="utf-8")
@@ -221,7 +258,7 @@ class RepositoryVerifierTests(FixtureTests):
         self.assertEqual(approvals.check(self.root), [])
         self.write("scripts/verify.sh", "#!/bin/bash\nkiana --auto-approve\n")
         self.write("protocol/tests/e2e/support.sh", "decision=allow_once\n")
-        self.write("desktop/src-tauri/src/main.rs", "finish_work_verification()")
+        self.write("desktop/extension.js", "finishWorkVerification()")
         self.write("desktop/scripts/check", "#!/bin/bash\nkiana --bypass-approvals")
         self.assertEqual(len(approvals.check(self.root)), 4)
 

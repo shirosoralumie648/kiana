@@ -1,3 +1,5 @@
+//! 在常规会话工具就绪前发现 MCP 权限工具。后续调用通过绑定的宿主执行，发现与授权分开。
+
 use kiana_ai::types::Model;
 use kiana_config::trust::project_trust::AppMode;
 use kiana_ext_api::events::{

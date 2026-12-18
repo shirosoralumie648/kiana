@@ -1,6 +1,6 @@
 //! 会话文件 writer lease：进程内共享、跨进程独占。
 //!
-//! 设计取舍（见 `docs/implementation/kiana-v1/ARCHITECTURE-ADR.md` ADR-002）：
+//! 设计取舍（见 `docs/wiki/reference/implementation/ARCHITECTURE-ADR.md` ADR-002）：
 //! - **跨进程**：每个会话文件一个锁文件，由 `kiana-core` 的 `FileLock` 非阻塞独占；
 //!   第二个进程得到 [`SessionWriterLeaseError::Busy`]，不写会话文件一个字节。
 //! - **进程内**：同一进程的多个 `SessionManager`（例如 TUI rename 打开第二个 manager）

@@ -448,7 +448,7 @@ pub fn get_radius_models(
 ///
 /// 长度按 UTF-16 码元计（JS 的 `string.length`），`owned_slice` 在切点落在代理对中间时
 /// 会把配对码元一并保留，因此极少数情况下结果会比 512 个码元多一个，但不会产生孤立
-/// 代理项（`ARCHITECTURE.md` §4.6）。
+/// 代理项（`docs/wiki/reference/ARCHITECTURE.md` §4.6）。
 fn truncate_http_body(body: &str) -> String {
     let trimmed = crate::auth::oauth::js_trim(body);
     if trimmed.encode_utf16().count() > 512 {

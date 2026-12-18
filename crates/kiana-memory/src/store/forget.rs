@@ -8,7 +8,7 @@ use crate::error::{MemoryError, MemoryResult, io_error};
 use crate::index::render_index;
 use crate::redact::redact;
 
-use super::write_batch::commit_topics;
+use super::write_batch::commit_topics_with_audit;
 use super::{
     ForgetReport, ForgottenEntry, MemoryStore, TOMBSTONE_FORMAT_VERSION, TombstoneRecord,
     atomic_write,
@@ -22,6 +22,7 @@ impl MemoryStore {
         reason: &str,
         now_ms: u64,
         expected_digest: Option<&str>,
+        audit: impl FnOnce(&ForgetReport) -> MemoryResult<()>,
     ) -> MemoryResult<ForgetReport> {
         if !is_valid_id(id) {
             return Err(MemoryError::InvalidArgument(format!(
@@ -47,7 +48,12 @@ impl MemoryStore {
         {
             return Err(MemoryError::PinnedEntryChanged { entry: id.into() });
         }
-        self.forget_loaded(id, reason, now_ms, current_revision, by_id, false)
+        // A local user can only forget an existing topic. Replication can
+        // legitimately deliver a tombstone before the corresponding topic.
+        if !by_id.contains_key(id) {
+            return Err(MemoryError::EntryNotFound(id.to_owned()));
+        }
+        self.forget_loaded(id, reason, now_ms, current_revision, by_id, audit)
     }
 
     pub(crate) fn clear_entries(
@@ -55,6 +61,7 @@ impl MemoryStore {
         approved_ids: &[String],
         reason: &str,
         now_ms: u64,
+        audit: impl FnOnce(&ForgetReport) -> MemoryResult<()>,
     ) -> MemoryResult<ForgetReport> {
         self.check_clear_paths()?;
         let _lock = self.lock()?;
@@ -79,7 +86,7 @@ impl MemoryStore {
             .into_iter()
             .map(|entry| (entry, reason.into()))
             .collect();
-        self.commit_forget(removed, tombstones, revision, BTreeMap::new(), true)
+        self.commit_forget(removed, tombstones, revision, BTreeMap::new(), audit)
     }
 
     pub(crate) fn check_clear_paths(&self) -> MemoryResult<()> {
@@ -103,12 +110,9 @@ impl MemoryStore {
         now_ms: u64,
         current_revision: u64,
         mut by_id: BTreeMap<String, MemoryEntry>,
-        allow_missing: bool,
+        audit: impl FnOnce(&ForgetReport) -> MemoryResult<()>,
     ) -> MemoryResult<ForgetReport> {
         let target = by_id.remove(id);
-        if target.is_none() && !allow_missing {
-            return Err(MemoryError::EntryNotFound(id.to_string()));
-        }
         let target_missing = target.is_none();
         let mut removed: Vec<_> = target
             .into_iter()
@@ -147,7 +151,7 @@ impl MemoryStore {
             ));
         }
 
-        self.commit_forget(removed, tombstones, current_revision, by_id, false)
+        self.commit_forget(removed, tombstones, current_revision, by_id, audit)
     }
 
     fn commit_forget(
@@ -156,7 +160,7 @@ impl MemoryStore {
         tombstones: Vec<TombstoneRecord>,
         current_revision: u64,
         remaining: BTreeMap<String, MemoryEntry>,
-        clear_summary: bool,
+        audit: impl FnOnce(&ForgetReport) -> MemoryResult<()>,
     ) -> MemoryResult<ForgetReport> {
         let entries = self.index_entries(remaining.into_values());
         let revision = current_revision.saturating_add(1);
@@ -165,33 +169,36 @@ impl MemoryStore {
             .iter()
             .map(|(entry, _)| (self.paths.entry_path(&entry.id), None))
             .collect();
-        if clear_summary {
-            changes.insert(self.paths.summary_path.clone(), None);
-        }
+        // A summary has no per-fact provenance. Retire it with the deleted topics.
+        changes.insert(self.paths.summary_path.clone(), None);
         if !tombstones.is_empty() {
             let path = &self.paths.tombstone_path;
             changes.insert(path.clone(), Some(tombstone_bytes(path, &tombstones)?));
         }
-        commit_topics(&self.paths, changes, || {
-            atomic_write(&self.paths.index_path, rendered.content.as_bytes())
-        })?;
-
-        Ok(ForgetReport {
-            removed: removed
-                .into_iter()
-                .map(|(entry, reason)| ForgottenEntry {
-                    id: entry.id,
-                    name: entry.name,
-                    reason,
+        commit_topics_with_audit(
+            &self.paths,
+            changes,
+            || {
+                atomic_write(&self.paths.index_path, rendered.content.as_bytes())?;
+                Ok(ForgetReport {
+                    removed: removed
+                        .into_iter()
+                        .map(|(entry, reason)| ForgottenEntry {
+                            id: entry.id,
+                            name: entry.name,
+                            reason,
+                        })
+                        .collect(),
+                    tombstone_ids: tombstones
+                        .into_iter()
+                        .map(|record| record.entry_id)
+                        .collect(),
+                    revision,
+                    redaction_summary: Default::default(),
                 })
-                .collect(),
-            tombstone_ids: tombstones
-                .into_iter()
-                .map(|record| record.entry_id)
-                .collect(),
-            revision,
-            redaction_summary: Default::default(),
-        })
+            },
+            audit,
+        )
     }
 }
 

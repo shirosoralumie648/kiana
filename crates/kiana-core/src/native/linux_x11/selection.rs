@@ -34,7 +34,7 @@ const XCB_NONE: Atom = 0;
 ///
 /// **顺序即优先级**：`preferred_target` 按此顺序挑第一个被 owner 提供的 target，因此
 /// `text/plain;charset=utf-8` 优先于 `UTF8_STRING`，`STRING` 最后。顺序必须与 C 源码一致
-/// （`spec/tui-core.md` §2.16.4 特意强调过这一点）。
+/// （`docs/wiki/reference/spec/tui-core.md` §2.16.4 特意强调过这一点）。
 const TEXT_TYPES: [&str; 5] = [
     "text/plain;charset=utf-8",
     "text/plain;charset=UTF-8",

@@ -1,3 +1,5 @@
+//! 将会话覆盖与选中的配置档合成有效设置，保留配置档选择失败的诊断。
+
 use serde_json::Value;
 
 use super::layers::{ConfigLayer, ConfigLayerSource, ConfigLayersError};

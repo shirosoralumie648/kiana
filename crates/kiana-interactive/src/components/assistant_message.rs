@@ -7,27 +7,21 @@
 //!
 //! ## 调用方
 //!
-//! 本组件有两个生产构造路径，对应 assistant 消息的生命周期：
-//! 1. **流式开始**：`interactive_mode/events.rs` 的 `MessageStart` 分支构造组件并挂进
+//! 组件支持两种调用方式。
+//! 1. 流式消息在 `MessageStart` 时由宿主构造组件并挂进
 //!    聊天区，记为「当前流式组件」；后续 `MessageUpdate` 就地调
 //!    [`AssistantMessageComponent::update_content_streaming`]，`MessageEnd` 以
 //!    `is_streaming = false` 做最终一次刷新（Aborted 时调用方会先把错误文案写进
 //!    `error_message`，本组件照原样渲染）。
-//! 2. **历史回放/一次性消息**：`interactive_mode/render.rs` 的 `add_message_to_chat`
-//!    `assistant` 分支，构造后即完整渲染，不再流式更新。
+//! 2. 历史回放或一次性消息在构造后即完整渲染。
 //!
-//! 两条路径构造后都会把句柄登记进扩展 API 的活动组件注册表
-//! （`interactive_mode/extension_ui/widgets.rs`，对应 TS 的
-//! `instanceof AssistantMessageComponent`）：`/thinking` 等命令改隐藏开关或折叠标签时，
-//! 经注册表对所有存活组件广播调用 `set_hide_thinking_block` /
-//! `set_hidden_thinking_label`。注册表不是第三条构造路径，只是两条生产构造路径的
-//! 共同副作用。
+//! 宿主可用 `set_hide_thinking_block` 与 `set_hidden_thinking_label` 调整思考块显示。
 //!
 //! `kiana-tui` 的备用屏（`alt_screen.rs` 的 `scroll_to_prompt`）与布局层
 //! （`layout.rs` 的 `strip_osc133_zone_prefix`）消费 [`Component::render`] 输出里的
 //! OSC 133 标记，用于「滚动到提示行」与剥掉行首标记后再绘制。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`AssistantMessageComponent::new`]（TS 8 参构造）/ `Default`
 //! - `update_content` / `update_content_streaming` / `set_hide_thinking_block`

@@ -1,3 +1,5 @@
+//! 为直接进入会话的工具调用执行权限判定，拒绝时返回原因供调用方生成工具结果。
+
 use super::*;
 
 impl Core {
@@ -53,6 +55,11 @@ impl Core {
     ) -> Option<String> {
         if self.side_active() {
             return Some(side::SIDE_TOOLS_DENIED.to_string());
+        }
+        // Extension calls bypass the main model tool hook (including its read
+        // cap). The personal PM has no direct extension execution authority.
+        if self.is_pm() {
+            return Some("PM role cannot invoke tools through an extension.".into());
         }
         let scoped = tool_cwd.is_some();
         let mut request = if let Some(cwd) = tool_cwd {

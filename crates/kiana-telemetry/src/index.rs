@@ -12,7 +12,7 @@
 //! span 记录单次操作（名称、起止时间、
 //! 属性、事件），有父子关系的 span 组成一条 trace。
 //!
-//! 因此 `index.rs` 的公开签名属于冻结契约（见仓库根目录 `ARCHITECTURE.md` §4.9），改动前
+//! 因此 `index.rs` 的公开签名属于冻结契约（见仓库根目录 `docs/wiki/reference/ARCHITECTURE.md` §4.9），改动前
 //! 必须确认下游编译与行为；本文件只描述数据形状与行为约定，**不含任何后端实现**（内存实现
 //! 见 `memory.rs`，no-op 实现见 `noop.rs`）。
 //!

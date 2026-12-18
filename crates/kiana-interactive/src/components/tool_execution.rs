@@ -16,7 +16,7 @@
 //!   的重绘通道才会请求重绘，否则只置位标志（下一次任意渲染应用）。
 //! - TS 的 `updateArgs` 只置 `argsPending`；这里保持一致（#9265：每个渲染帧最多跑一次渲染器）。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`ToolExecutionComponent::new`]（toolName, toolCallId, args, [`ToolExecutionOptions`],
 //!   `Option<ToolRenderers>`, requestRender, cwd）
@@ -27,9 +27,7 @@
 //!
 //! # 在系统中的位置
 //!
-//! 调用方是 `kiana-interactive` 的 `InteractiveMode`：`interactive_mode/events.rs` 在
-//! `ToolExecutionStart` / `ToolExecutionUpdate` / `ToolExecutionEnd` 以及流式消息
-//! 更新时驱动它，`interactive_mode/render.rs` 的历史重建也用它；
+//! 宿主可在工具开始、更新和结束时传入执行状态，也可以从历史消息重建组件。
 //! `components/index.rs` 只再导出 `ToolExecutionComponent` 与 `ToolExecutionOptions`。
 //! 本组件自己实现 [`Component`]，最终作为聊天容器的子项被渲染，所以它不负责滚动或
 //! 布局，只需要按给定宽度渲染若干行。
@@ -46,8 +44,7 @@
 //! 5. 最终结果：`update_result(..., false)` 立刻重建，并把 `duration_ms` 换算成整数毫秒。
 //!
 //! 注意第 4、5 步以及 `set_expanded` / `set_output_pad` / `set_show_images` /
-//! `set_image_width_cells` 都**只重建组件树、不调用重绘回调**；调用方（`InteractiveMode`
-//! 的事件处理）在此之后自行 `request_render`，测试则直接调用 `render`。
+//! `set_image_width_cells` 都只重建组件树。调用方负责请求重绘。
 //!
 //! # 布局与失败模式
 //!
@@ -123,7 +120,7 @@ fn bg(color: ThemeBg, text: &str) -> String {
 
 /// TS `ToolExecutionOptions`。
 ///
-/// 三个值在创建组件时由调用方从设置里取一次（见 `InteractiveMode::create_tool_component`），
+/// 三个值在创建组件时由调用方从设置里取一次，
 /// 之后可分别用 `set_show_images` / `set_image_width_cells` / `set_output_pad` 更新。
 /// [`Default`] 与 TS 的缺省参数一致：显示图片、60 列、内缩 1。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -745,9 +742,7 @@ impl ToolExecutionComponent {
 
     /// `setExpanded(expanded)`：设置展开状态并立即重建。
     ///
-    /// 只重建组件树，不请求重绘；调用方（鼠标点击路径由 `ResultRegion` /
-    /// `ContentTextRegion` 置 `dirty`，程序化调用在 `InteractiveMode` 里）负责让
-    /// 下一帧发生。
+    /// 只重建组件树，调用方负责请求重绘。
     pub fn set_expanded(&mut self, expanded: bool) {
         self.expanded.set(expanded);
         self.update_display();
@@ -1130,9 +1125,7 @@ impl Drop for ToolExecutionComponent {
 ///
 /// 三个字段**整体生效**，本函数不与内置工具的渲染器逐字段合并；「只覆盖一个槽位、
 /// 其余沿用内置」由 `kiana-tools` 的 `with_built_in_renderers` 在把 `ToolDefinition`
-/// 转成 `ToolRenderers` 交给组件之前完成（见 `interactive_mode/session.rs` 的
-/// `get_registered_tool_definition` 与测试
-/// `inherits_missing_built_in_result_renderer_slot_from_the_built_in_tool`）。
+/// 转成 `ToolRenderers` 交给组件之前完成。
 pub fn renderers_from_definition(
     definition: &kiana_ext_api::tool_types::ToolDefinition,
 ) -> ToolRenderers {

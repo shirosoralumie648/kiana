@@ -1,3 +1,5 @@
+//! 处理外部设置变更。先检查项目是否受信任，再重载可用层并返回各层诊断。
+
 use std::sync::Arc;
 
 use super::layers::ConfigLayerSource;

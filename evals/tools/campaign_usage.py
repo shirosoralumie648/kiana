@@ -562,7 +562,7 @@ def publish(args):
     for p in report_paths:
         require(p not in (data/'reports/formal-usage-cache.json',data/'reports/formal-900-live.json',
                            data/'reports/calibration-96-live.json',args.tariff.resolve()),'output overlaps campaign input')
-    protected=(data/'reports/formal-900-usage.json',Path(__file__).resolve().parents[2]/'docs/plans/logs/three-way-formal-usage.md')
+    protected=(data/'reports/formal-900-usage.json',Path(__file__).resolve().parents[2]/'target/kiana-eval-reports/three-way-formal-usage.md')
     require(not any(p in protected for p in report_paths),'output overlaps formal usage report')
     lock=args.cache.with_name(args.cache.name+'.lock')
     require(lock.resolve() not in report_paths,'output overlaps campaign lock')
@@ -588,7 +588,7 @@ def main():
     p.add_argument('--tariff',type=Path,default=DEFAULT_TARIFF)
     p.add_argument('--json',type=Path,default=Path('/data/kiana-evals/reports/campaign-usage.json'))
     p.add_argument('--cache',type=Path,default=Path('/data/kiana-evals/reports/campaign-usage-cache.json'))
-    p.add_argument('--markdown',type=Path,default=Path(__file__).resolve().parents[2]/'docs/plans/logs/three-way-campaign-usage.md')
+    p.add_argument('--markdown',type=Path,default=Path(__file__).resolve().parents[2]/'target/kiana-eval-reports/three-way-campaign-usage.md')
     p.add_argument('--watch-seconds',type=int,default=0,help='refresh until stopped; default produces one snapshot')
     args=p.parse_args()
     if args.watch_seconds<0:p.error('negative refresh interval')

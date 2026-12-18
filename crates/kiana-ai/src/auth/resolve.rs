@@ -5,7 +5,7 @@
 //! > A stored credential owns the provider: ambient/env is consulted only when nothing is stored.
 //! > No silent env fallback after a failed refresh or for a credential type without a matching handler.
 //!
-//! 两个关键语义（spec/ai-auth.md §2.5）：
+//! 两个关键语义（docs/wiki/reference/spec/ai-auth.md §2.5）：
 //! 1. [`resolve_provider_auth`] 的内部解析与调用方 signal **竞速**：调用方立即拿到 `AbortError`，
 //!    内部继续跑完（刷新会持久化轮换后的 token）。Rust 用 `tokio::spawn` 实现。
 //! 2. [`refresh_stored_oauth_credential`] 只在**等锁**期间响应取消；一旦进入 `modify` 回调，
@@ -236,7 +236,7 @@ pub async fn resolve_provider_auth(
 }
 
 /// `resolveProviderAuthWithSignal`：解析主体，按“显式 override > 存储凭证 > ambient”的
-/// 优先级选出唯一路径（完整顺序见模块文档与 spec/ai-auth.md §2.5）。
+/// 优先级选出唯一路径（完整顺序见模块文档与 docs/wiki/reference/spec/ai-auth.md §2.5）。
 ///
 /// 存储凭证类型与 handler 匹配时，本函数不进入 ambient-only 回退路径（类型不匹配则
 /// `Ok(None)`）；但 `ApiKeyAuth` handler 自身在存储 key 为空或缺失时仍会读取 ambient
@@ -608,7 +608,7 @@ pub async fn refresh_stored_oauth_credential(
     }))
 }
 
-// 本模块是 resolve.rs 语义的可执行规格：每个测试对应 spec/ai-auth.md §2.5 的一条不变量。
+// 本模块是 resolve.rs 语义的可执行规格：每个测试对应 docs/wiki/reference/spec/ai-auth.md §2.5 的一条不变量。
 // 依赖三个手工 fake：TestContext（内存 env）、FixedApiKey（可计数的 api-key handler）、
 // FakeOAuth（可脚本化 refresh 结果，并可注入 refresh 执行期间的回调）。
 // 测试分四组：

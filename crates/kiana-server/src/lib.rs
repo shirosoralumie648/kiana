@@ -8,7 +8,7 @@
 //! `index` 是后续单元实现的 `modes/index.ts` 再导出面；它的名字与叶子模块重名，
 //! 因此**不**做 `pub use index::*`。
 //!
-//! 写出纪律（`ARCHITECTURE.md` §4.3、spec §4.4.2）：任何写到 stdout 的 JSON 记录都必须经
+//! 写出纪律（`docs/wiki/reference/ARCHITECTURE.md` §4.3、spec §4.4.2）：任何写到 stdout 的 JSON 记录都必须经
 //! [`serialize_wire_line`] / [`serialize_event_line`] / [`serialize_json_line`]，不得直接
 //! `serde_json 的直接字符串序列化`。这三个函数在 [`json_event`] / [`jsonl`] 里实现。
 //!
@@ -110,6 +110,12 @@ use kiana_ext_api::BoxFuture;
 /// - [`take_over`](Self::take_over) 只影响“普通输出”的落点（改写 stderr）与 TUI 写钩子；
 ///   经 [`write_raw`](Self::write_raw) 的协议字节始终写真实 stdout（fd 1）。
 pub trait RawStdout: Send + Sync {
+    /// An in-process UI can opt into structured permission cards and questions.
+    /// Keep full arguments off ordinary stdout and external RPC transports.
+    fn structured_permissions(&self) -> bool {
+        false
+    }
+
     /// 写一段协议字节；空串直接丢弃，不进入写链。
     fn write_raw(&self, text: &str);
     /// 等到此前排队的写入都完成（TS: `waitForRawStdoutBackpressure`）。

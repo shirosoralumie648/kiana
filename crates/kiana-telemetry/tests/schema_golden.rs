@@ -1,6 +1,6 @@
 //! schema JSON 黄金向量：TS 的 `AI_TELEMETRY_SCHEMA` / `DURABLE_TELEMETRY_SCHEMA`。
 //!
-//! 冻结的 schema 结构体（`index.rs` / `metrics.rs`，ARCHITECTURE.md §4.9）用
+//! 冻结的 schema 结构体（`index.rs` / `metrics.rs`，docs/wiki/reference/ARCHITECTURE.md §4.9）用
 //! `#[serde(flatten)]` + `#[serde(tag)]` 建模，字段顺序固定为结构体分组的顺序。TS 的键序则来自
 //! 每个属性定义的**源码字面量**，同一个 schema 内并不统一：
 //!

@@ -2,7 +2,7 @@
 //!
 //! Azure OpenAI Responses 适配器：端点解析（`azure-openai-config.ts`）、`api-key` 鉴权、
 //! deployment 名替换与 Responses 协议转换。与 `openai-responses.ts` 的差异逐条见
-//! `spec/ai-api-anthropic-openai.md` §2.13。
+//! `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.13。
 //!
 //! # 这个文件负责什么
 //!
@@ -63,7 +63,7 @@
 //!   `max_output_tokens` 下限在该 fixture 中被显式 `true` 和较大的 `maxTokens`（1234）
 //!   绕过，并非由它锁定。
 
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
 use std::sync::Arc;

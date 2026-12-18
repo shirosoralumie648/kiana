@@ -1,3 +1,5 @@
+//! 在原 Work 下追加一次显式续跑。恢复前核对执行者定义与原请求的绑定，避免更换角色后误用历史。
+
 use super::*;
 
 impl AgentSession {

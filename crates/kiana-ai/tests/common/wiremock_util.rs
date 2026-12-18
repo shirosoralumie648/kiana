@@ -1,7 +1,7 @@
 //! `wiremock` 服务器的启动/收尾辅助（TS 测试里由 `vi.stubGlobal("fetch", ...)` 顶替的那一层）。
 //!
 //! TS 测试大多直接 mock `fetch`；Rust 侧用真实的本地 HTTP 服务器 + `ReqwestHttpClient`
-//! （`spec/ai-core.md` §4.8 第 6 条要求默认实现有 e2e 覆盖），因此需要一个统一入口。
+//! （`docs/wiki/reference/spec/ai-core.md` §4.8 第 6 条要求默认实现有 e2e 覆盖），因此需要一个统一入口。
 
 use std::time::Duration;
 

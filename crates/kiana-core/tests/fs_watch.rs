@@ -1,6 +1,6 @@
 //! `utils/fs-watch.ts` 的测试（TS 无对应测试文件）。
 //!
-//! 用 `tempfile` 目录，绝不触碰真实 `~`（`ARCHITECTURE.md` §4.8 第 8 条）。
+//! 用 `tempfile` 目录，绝不触碰真实 `~`（`docs/wiki/reference/ARCHITECTURE.md` §4.8 第 8 条）。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

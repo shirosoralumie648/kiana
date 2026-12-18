@@ -282,10 +282,8 @@ impl AgentSession {
             .core
             .current_model()
             .ok_or(AgentSessionError::NoModelSelected)?;
-        let context = AgentContext {
-            messages: self.core.projection().messages,
-            tools: Some(self.core.agent.tools()),
-        };
+        let (_, scoped) = self.core.scoped_request_projection();
+        let context = self.core.scoped_request_copy(&scoped);
         // 用 agent 的真实 `convert_to_llm`：会话会把 compactionSummary /
         // bashExecution 等自定义消息投影成 user 文本，缺省投影会漏算它们。
         let convert = self.core.agent.convert_to_llm();

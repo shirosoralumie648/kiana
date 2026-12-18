@@ -1,3 +1,5 @@
+//! 执行配置值中的命令替换。分别限制命令、输出及缓存容量，避免把敏感输出带入普通诊断。
+
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;

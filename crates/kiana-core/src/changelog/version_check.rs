@@ -273,7 +273,7 @@ pub fn is_newer_package_version(candidate_version: &str, current_version: &str) 
 /// （TS 抛错）。
 ///
 /// **与规划稿公开面的差异**：规划稿把返回类型写成 `Option<LatestKianaRelease>`；为保留 TS 的
-/// 抛错语义（`spec/ca-cli.md` 的自更新流程要求 `catch` 后调用
+/// 抛错语义（`docs/wiki/reference/spec/ca-cli.md` 的自更新流程要求 `catch` 后调用
 /// [`format_version_check_error`]），这里返回 `Result<Option<…>, FetchError>`。
 ///
 /// `current_version` 只用于构造 `User-Agent`，不参与“是否有新版本”的判断；调用方

@@ -1,0 +1,167 @@
+//! 打开历史时冻结候选项，避免新回复抵达后让同一行指向另一条消息。
+//! 首页使用管家的输入和可重试文本。成员会话只读取该成员的对话。
+//! 选中一条只替换草稿，发送消息和接受团队建议都需要用户另行操作。
+use super::*;
+use crate::terminal_ui::{
+    composer::{self, Action as ComposeAction},
+    menu::{self, Choice},
+};
+
+pub(super) struct History {
+    pub(super) query: Editor,
+    rows: Vec<String>,
+}
+
+impl History {
+    pub(super) fn choices(&self) -> Vec<Choice> {
+        menu::filter(
+            self.rows
+                .iter()
+                .enumerate()
+                .map(|(i, text)| Choice::new(i.to_string(), text, ""))
+                .collect(),
+            &self.query.text,
+        )
+    }
+}
+
+impl Ui {
+    pub(super) fn compose_action(&mut self, action: ComposeAction) -> Result<()> {
+        let key = self.draft_key();
+        match action {
+            ComposeAction::Toggle => return self.queue.toggle(),
+            ComposeAction::Swap => {
+                let draft = self.drafts.entry(key.clone()).or_default();
+                let mut saved = self.stashes.remove(&key);
+                let outcome = composer::swap(draft, &mut saved);
+                if let Some(text) = saved {
+                    self.stashes.insert(key, text);
+                }
+                outcome?;
+            }
+            ComposeAction::Take(id) => {
+                let draft = self.drafts.entry(key).or_default();
+                if self.page != Page::Home || !draft.text.is_empty() || draft.rejected {
+                    return Err(composer::OCCUPIED.into());
+                }
+                *draft = self.queue.take(id)?;
+            }
+        }
+        self.shortcut = None;
+        self.pick = 0;
+        self.offset = 0;
+        Ok(())
+    }
+
+    pub(super) fn open_history(&mut self, query: &str) -> Result<()> {
+        if !self.page.chat() {
+            return Err("请在管家或成员对话中打开输入历史。".into());
+        }
+        if self.rejected_input() {
+            return Err(Editor::TOO_LONG.into());
+        }
+        let mut rows: Vec<_> = if self.page == Page::Home {
+            self.retry
+                .iter()
+                .cloned()
+                .chain(self.history.iter().rev().map(|(text, _)| text.clone()))
+                .collect()
+        } else {
+            self.active_turns()
+                .into_iter()
+                .rev()
+                .take(100)
+                .map(|turn| turn.input.clone())
+                .collect()
+        };
+        rows.dedup();
+        if rows.is_empty() {
+            return Err("当前对话还没有输入历史。".into());
+        }
+        self.shortcut = None;
+        self.pick = 0;
+        self.search = Some(History {
+            rows,
+            query: Editor::new(query),
+        });
+        Ok(())
+    }
+
+    pub(super) fn history_key(&mut self, key: &str) -> Result<()> {
+        let is = |id| matches_key(key, id);
+        let Some(history) = &mut self.search else {
+            return Ok(());
+        };
+        if is("escape") || is("ctrl+c") || is("backspace") && history.query.text.is_empty() {
+            self.search = None;
+        } else if is("up") || is("down") || is("ctrl+r") {
+            self.pick = menu::cycle(self.pick, history.choices().len(), !is("up"));
+            return Ok(());
+        } else if is("enter") || is("tab") {
+            if history.query.rejected {
+                return Err(Editor::TOO_LONG.into());
+            }
+            let Some(row) = history
+                .choices()
+                .get(self.pick)
+                .and_then(|item| item.id.parse::<usize>().ok())
+                .and_then(|index| history.rows.get(index))
+                .cloned()
+            else {
+                return Ok(());
+            };
+            self.search = None;
+            self.draft().recall(&row);
+            self.offset = 0;
+        } else {
+            history.query.key(key);
+        }
+        self.pick = 0;
+        Ok(())
+    }
+
+    pub(super) fn chat_shortcut(&mut self, k: &str) -> Option<Result<()>> {
+        let is = |id| matches_key(k, id);
+        if is("ctrl+r") {
+            return Some(self.open_history(""));
+        }
+        if is("ctrl+s") {
+            return Some(self.compose_action(ComposeAction::Swap));
+        }
+        if self.page != Page::Home {
+            return None;
+        }
+        if is("ctrl+q") {
+            return Some(self.compose_action(ComposeAction::Toggle));
+        }
+        if is("up")
+            && self.draft().text.is_empty()
+            && let Some(item) = self.queue.last()
+        {
+            return Some(self.compose_action(item));
+        }
+        if is("escape") && self.pending.is_some() {
+            self.stop_reply();
+            return Some(Ok(()));
+        }
+        None
+    }
+
+    pub(super) fn edit_chat(&mut self, key: &str) {
+        let up = matches_key(key, "up");
+        let wrap = self.wrap;
+        if up || matches_key(key, "down") {
+            if self.draft().move_row(up, wrap) {
+                self.offset = 0;
+            } else if up {
+                self.offset = self.offset.saturating_add(1).min(self.max_offset);
+            } else {
+                self.offset = self.offset.saturating_sub(1);
+            }
+        } else {
+            self.pick = 0;
+            self.draft().key(key);
+            self.offset = 0;
+        }
+    }
+}

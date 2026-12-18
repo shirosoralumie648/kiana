@@ -15,7 +15,7 @@
 //! ```
 //!
 //! `start_paused` 让 tokio 的时钟可被 auto-advance（需要 dev-dependency 打开的
-//! `tokio/test-util`），因此定时器测试不依赖墙钟（`ARCHITECTURE.md` §4.8 第 8 条）。
+//! `tokio/test-util`），因此定时器测试不依赖墙钟（`docs/wiki/reference/ARCHITECTURE.md` §4.8 第 8 条）。
 
 #![allow(dead_code)]
 

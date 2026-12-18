@@ -124,7 +124,7 @@ pub struct ParsedCodemodeSource {
 
 /// `CodemodeSourceError extends Error`（`name` 为 `"CodemodeSourceError"`）。
 ///
-/// Rust 侧是手写错误类型（ARCHITECTURE.md §4.1）：`Display` 逐字等于 TS 的 `error.message`。
+/// Rust 侧是手写错误类型（docs/wiki/reference/ARCHITECTURE.md §4.1）：`Display` 逐字等于 TS 的 `error.message`。
 /// `Clone`/`Eq` 只比较 `message`；`name()` 恒为固定字符串，不参与比较。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodemodeSourceError {

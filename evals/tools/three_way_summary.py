@@ -16,7 +16,7 @@ from formal_report import CLOSED, DASK, DECIDED, DVC, LABELS, MODELS, PRODUCTS, 
 from seal_formal import primary_gate
 
 ROOT = Path(__file__).resolve().parents[2]
-LOGS = ROOT / 'docs/plans/logs'
+LOGS = ROOT / 'target/kiana-eval-reports'
 REPORTS = Path('/data/kiana-evals/reports')
 EVALS = ROOT / 'reports/evaluations'
 NAMES = {'kiana':'Kiana', 'codex':'Codex CLI', 'claude-code':'Claude Code'}

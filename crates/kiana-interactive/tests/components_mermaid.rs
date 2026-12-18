@@ -490,8 +490,9 @@ fn arrowless_links_keep_their_single_direction_glyph() {
 
 #[test]
 fn labels_are_measured_and_painted_per_grapheme_cluster() {
-    // goldens 由 TS 的 grok-mermaid@0.2.3 render() 生成。
-    let cases: [(&str, &[&str], usize); 5] = [
+    // 统一采用 `kiana_tui::text::{grapheme_width, visible_width}` 度量字素簇宽度
+    // （含 Indic 间距标记与 CJK 全角字符），保证框线宽度与 TUI 渲染列宽一致。
+    let cases: [(&str, &[&str], usize); 6] = [
         (
             "flowchart LR\n  A[e\u{301}] --> B",
             &["┌───┐    ┌───┐", "│ e\u{301} ├───▶│ B │", "└───┘    └───┘"],
@@ -509,8 +510,21 @@ fn labels_are_measured_and_painted_per_grapheme_cluster() {
         ),
         (
             "flowchart LR\n  A[हिन्दी] --> B",
-            &["┌────┐    ┌───┐", "│ हिन्दी ├───▶│ B │", "└────┘    └───┘"],
-            15,
+            &[
+                "┌───────┐    ┌───┐",
+                "│ हिन्दी ├───▶│ B │",
+                "└───────┘    └───┘",
+            ],
+            18,
+        ),
+        (
+            "flowchart LR\n  A[中文] --> B",
+            &[
+                "┌──────┐    ┌───┐",
+                "│ 中文 ├───▶│ B │",
+                "└──────┘    └───┘",
+            ],
+            17,
         ),
         (
             "flowchart LR\n  A[é] --> B",

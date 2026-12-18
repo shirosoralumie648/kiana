@@ -640,3 +640,597 @@ async fn delegation_appends_a_run_to_the_active_work() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn personal_pm_packages_retain_the_original_work_and_stop_at_escalation() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".into(), "read".into(), "write".into()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let engine = harness.session.work_engine();
+        let work = harness
+            .session
+            .create_work("review the fixture", vec!["file:fixture.txt exists".into()])
+            .await
+            .unwrap();
+        engine.focus(work.work_id).await.unwrap();
+        std::fs::write(harness.temp_dir.path().join("fixture.txt"), "ready").unwrap();
+        let assignment = || {
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"check one module", "subagent_type":"sub-pm",
+                    "sub_pm":{"worker":"explore","token_budget":100000},
+                    "prompt":"Inspect the fixture and report any open risks.",
+                    "acceptance_criteria":["file:fixture.txt exists"],
+                }),
+            )
+        };
+        harness.set_responses(vec![
+            assignment(),
+            text_message(r#"{"action":"dispatch","steps":["Inspect fixture","Report risks"]}"#),
+            text_message("worker report"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let details = result.details.unwrap();
+        assert_eq!(details["workId"], work.work_id.0);
+        assert_eq!(
+            details["engagement"]["recommendation"],
+            "project_governance"
+        );
+        assert_eq!(details["engagement"]["executionPath"], "sub_pm_then_worker");
+        assert!(details.get("projectPm").is_none());
+        let route = harness
+            .session
+            .foreground_entries()
+            .into_iter()
+            .find_map(|entry| match entry {
+                kiana_session_core::session_manager::SessionEntry::Custom(custom)
+                    if custom.custom_type == "kiana.work.engagement_route" =>
+                {
+                    custom.data
+                }
+                _ => None,
+            })
+            .expect("PM route event");
+        assert_eq!(route["event"], "planned");
+        assert_eq!(route["workId"], work.work_id.0);
+        assert_eq!(route["workUid"], work.work_uid);
+        assert_eq!(route["requiresProjectPm"], false);
+        assert_eq!(route["handoff"], "sub_pm_to_worker");
+        let receipt = &details["subPm"];
+        assert_eq!(receipt["workUid"], work.work_uid);
+        assert_eq!(receipt["worker"], "explore");
+        assert_eq!(receipt["milestones"], 2);
+        assert_ne!(receipt["workerSessionId"], receipt["leadSessionId"]);
+        let projection = engine.fleet_projection(None).unwrap();
+        assert!(projection.sub_pm_supported);
+        assert_eq!(
+            projection.sub_pm_children,
+            [receipt["leadSessionId"].as_str().unwrap()]
+        );
+        assert_eq!(
+            harness.session.work_runs(work.work_id).await.unwrap().len(),
+            1
+        );
+        harness.set_responses(vec![
+            assignment(),
+            text_message(r#"{"action":"escalate","reason":"API ownership needs a decision"}"#),
+            text_message("waiting for decision"),
+        ]);
+        harness
+            .session
+            .prompt("check the remaining risk".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            harness.session.work_runs(work.work_id).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            engine.fleet_projection(None).unwrap().sub_pm_children.len(),
+            2
+        );
+        engine.open_pm_home().unwrap();
+        assert!(
+            engine
+                .fleet_projection(None)
+                .unwrap()
+                .sub_pm_children
+                .is_empty()
+        );
+        engine.switch_to_agents().unwrap();
+        assert!(!engine.fleet_projection(None).unwrap().sub_pm_supported);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sub_pm_can_return_a_scoped_team_to_the_owner_without_launching_a_worker() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".into(), "read".into()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work = harness
+            .session
+            .create_work("Plan release", vec!["file:fixture.txt exists".into()])
+            .await
+            .unwrap();
+        harness.session.work_engine().focus(work.work_id).await.unwrap();
+        let team = json!({
+            "name":"Release","goal":"Prepare a release brief","lead":"Editor",
+            "packages":[
+                {"owner":"Editor","output":"Changes","check":"List by feature"},
+                {"owner":"QA","output":"Risks","check":"Show impact"}
+            ]
+        });
+        let decision = json!({
+            "action":"escalate","category":"scope","reason":"need two deliverables","team":team
+        });
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"package release work","subagent_type":"sub-pm",
+                    "sub_pm":{"worker":"explore","token_budget":100000},
+                    "prompt":"Review our release scope.",
+                    "acceptance_criteria":["file:fixture.txt exists"]
+                }),
+            ),
+            text_message(&decision.to_string()),
+            text_message("Waiting for owner review"),
+        ]);
+        harness
+            .session
+            .prompt("Review planning options".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let result = get_tool_result(&harness, "task");
+        assert!(result.is_error, "{result:?}");
+        let details = result.details.unwrap();
+        assert_eq!(details["status"], "escalated");
+        let receipt = &details["subPm"];
+        assert_eq!(receipt["teamProposal"], team);
+        assert_eq!(receipt["workUid"], work.work_uid);
+        assert!(receipt.get("workerSessionId").is_none());
+        assert!(harness.session.work_runs(work.work_id).await.unwrap().is_empty());
+        let recorded = harness.session.foreground_entries().into_iter().any(|entry| {
+            matches!(
+                entry, kiana_session_core::session_manager::SessionEntry::Custom(ref custom)
+                if custom.custom_type == "kiana.work.sub-pm.v1" && custom.data.as_ref() == Some(receipt)
+            )
+        });
+        assert!(recorded);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn complex_pm_work_inserts_a_bounded_project_pm_before_worker() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".into(), "read".into(), "write".into()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work = harness
+            .session
+            .create_work(
+                "long release migration",
+                vec!["file:fixture.txt exists".into()],
+            )
+            .await
+            .unwrap();
+        harness
+            .session
+            .work_engine()
+            .focus(work.work_id)
+            .await
+            .unwrap();
+        std::fs::write(harness.temp_dir.path().join("fixture.txt"), "ready").unwrap();
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"长期发布流程",
+                    "subagent_type":"explore",
+                    "prompt":"执行迁移方案并汇报第一阶段",
+                    "acceptance_criteria":["file:fixture.txt exists"],
+                }),
+            ),
+            text_message(r#"{"action":"dispatch","steps":["inventory","migration"]}"#),
+            text_message("worker report"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let details = result.details.expect("task details");
+        assert_eq!(
+            details["engagement"]["executionPath"],
+            "project_pm_then_worker"
+        );
+        assert_eq!(details["projectPm"]["role"], "project_pm");
+        assert_eq!(
+            details["projectPm"]["projectPmId"],
+            format!("project-pm:{}", work.work_uid)
+        );
+        assert_eq!(details["projectPm"]["phase"], 1);
+        assert_eq!(details["projectPm"]["milestones"], 2);
+        assert_ne!(
+            details["projectPm"]["leadSessionId"],
+            details["projectPm"]["workerSessionId"]
+        );
+        assert!(details.get("subPm").is_none());
+        assert_eq!(details["projectPm"]["workerSucceeded"], true);
+        assert_eq!(details["projectPm"]["verificationStatus"], "not_requested");
+        assert_eq!(details["projectPm"]["runId"], details["runId"]);
+        harness.session.work_engine().open_pm_home().unwrap();
+        assert_eq!(
+            harness.session.work_runs(work.work_id).await.unwrap().len(),
+            1
+        );
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"继续",
+                    "subagent_type":"explore",
+                    "prompt":"检查结果",
+                    "acceptance_criteria":["file:fixture.txt exists"],
+                }),
+            ),
+            FauxResponseStep::message_factory(|input| async move {
+                let text = common::json_text(&input.context).unwrap_or_default();
+                assert!(
+                    text.contains("nextPhase") && text.contains("workerStatus"),
+                    "{text}"
+                );
+                assert!(
+                    !text.contains("worker report"),
+                    "raw Worker message in planner"
+                );
+                faux_assistant_message(
+                    r#"{"action":"dispatch","steps":["review","handoff"]}"#,
+                    Default::default(),
+                )
+            }),
+            text_message("worker phase two"),
+            text_message("parent phase two"),
+        ]);
+        harness
+            .session
+            // The PM is on its Home. A bare continuation must resolve the
+            // sole resumable Project PM Work before the model sees the turn.
+            .prompt("继续".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(harness.session.active_work(), Some(work.work_id));
+        let second = get_tool_result(&harness, "task");
+        assert!(!second.is_error, "{second:?}");
+        let second_details = second.details.expect("second task details");
+        assert_eq!(
+            second_details["engagement"]["reasons"],
+            json!(["existing_work", "existing_project"])
+        );
+        assert_eq!(
+            second_details["engagement"]["effectiveRoute"],
+            "project_governance"
+        );
+        assert_eq!(second_details["projectPm"]["phase"], 2, "{second_details}");
+        assert!(tool_result_text(&harness, "task").contains("Project PM phase 2"));
+        assert_eq!(
+            second_details["projectPm"]["projectPmId"],
+            format!("project-pm:{}", work.work_uid)
+        );
+        assert_eq!(
+            harness.session.work_runs(work.work_id).await.unwrap().len(),
+            2
+        );
+        let timeline = harness
+            .session
+            .work_engine()
+            .timeline_projection(None, 50)
+            .unwrap();
+        let result = timeline
+            .entries
+            .iter()
+            .find(|item| {
+                item.status.as_deref() == Some("worker_result") && item.summary.contains("phase 2")
+            })
+            .expect("phase 2 receipt");
+        assert_eq!(
+            result.identity.run_id.as_deref(),
+            second_details["runId"].as_str()
+        );
+        assert!(result.summary.contains("acceptanceStatus=passed"));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn user_project_policy_routes_a_short_work_through_project_pm() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_from_json(json!({
+                "workEngagement": {
+                    "policy": "project",
+                    "projectPmBudget": 24000
+                }
+            }))),
+            initial_active_tool_names: Some(vec!["task".into(), "read".into(), "write".into()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work = harness
+            .session
+            .create_work(
+                "short fixture repair",
+                vec!["file:fixture.txt exists".into()],
+            )
+            .await
+            .unwrap();
+        harness
+            .session
+            .work_engine()
+            .focus(work.work_id)
+            .await
+            .unwrap();
+        std::fs::write(harness.temp_dir.path().join("fixture.txt"), "ready").unwrap();
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"修复一个测试",
+                    "subagent_type":"explore",
+                    "prompt":"检查 fixture 并汇报",
+                    "acceptance_criteria":["file:fixture.txt exists"],
+                }),
+            ),
+            text_message(r#"{"action":"dispatch","steps":["inspect"]}"#),
+            text_message("worker report"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate short task".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let details = result.details.expect("task details");
+        assert_eq!(details["engagement"]["recommendation"], "direct_worker");
+        assert_eq!(
+            details["engagement"]["effectiveRoute"],
+            "project_governance"
+        );
+        assert_eq!(details["engagement"]["policy"], "project");
+        assert_eq!(details["engagement"]["projectPmBudget"], 24000);
+        let timeline = harness
+            .session
+            .work_engine()
+            .timeline_projection(None, 50)
+            .unwrap();
+        assert!(
+            timeline.entries.iter().any(|item| item
+                .summary
+                .contains("project_governance (recommended direct_worker)")
+                && item.summary.contains("pending_project_pm")),
+            "{timeline:?}"
+        );
+        assert_eq!(
+            details["engagement"]["executionPath"],
+            "project_pm_then_worker"
+        );
+        assert_eq!(details["projectPm"]["workerSucceeded"], true);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_project_pm_plan_stops_before_worker_creation() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".into(), "read".into(), "write".into()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work = harness
+            .session
+            .create_work(
+                "long release migration",
+                vec!["file:fixture.txt exists".into()],
+            )
+            .await
+            .unwrap();
+        harness
+            .session
+            .work_engine()
+            .focus(work.work_id)
+            .await
+            .unwrap();
+        std::fs::write(harness.temp_dir.path().join("fixture.txt"), "ready").unwrap();
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"长期发布流程",
+                    "subagent_type":"explore",
+                    "prompt":"执行迁移方案并汇报第一阶段",
+                    "acceptance_criteria":["file:fixture.txt exists"],
+                }),
+            ),
+            text_message(r#"{"action":"dispatch","steps":[]}"#),
+            text_message("planner rejected"),
+        ]);
+        harness
+            .session
+            .prompt("delegate invalid plan".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        let result = get_tool_result(&harness, "task");
+        assert!(result.is_error, "{result:?}");
+        let error = tool_result_text(&harness, "task");
+        assert!(
+            error.contains("package decision is empty or too long")
+                && error.contains("No worker started"),
+            "invalid Project PM output must be rejected before dispatch: {error}"
+        );
+        assert_eq!(
+            harness.session.work_runs(work.work_id).await.unwrap().len(),
+            0,
+            "invalid Project PM planning must never start a Worker"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_pm_delivers_a_background_verdict_once_only_in_the_originating_home() {
+    run(async {
+        use kiana_session_core::session_manager::SessionEntry;
+        use std::time::Duration;
+        let state = tempfile::tempdir().unwrap();
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".into(), "read".into()]),
+            continuity: Some(ContinuityOptions {
+                background: true,
+                ..work_continuity(&state.path().join("continuity"))
+            }),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        let engine = session.work_engine();
+        engine.open_pm_home().unwrap();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = FauxResponseStep::message_factory({
+            let gate = Arc::clone(&gate);
+            let calls = Arc::clone(&calls);
+            move |input| {
+                let gate = Arc::clone(&gate);
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if common::json_text(&input.context)
+                        .unwrap_or_default()
+                        .contains("worker for a project PM assignment")
+                    {
+                        gate.notified().await;
+                        faux_assistant_message("missing fixture", Default::default())
+                    } else {
+                        faux_assistant_message("queued", Default::default())
+                    }
+                }
+            }
+        });
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description":"review missing fixture","prompt":"Check the fixture",
+                    "run_in_background":true,"final_submission":true,
+                    "acceptance_criteria":["file:missing.txt exists"]
+                }),
+            ),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch,
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            session.prompt(
+                "delegate in the background".into(),
+                PromptOptions::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let handle = get_tool_result(&harness, "task").details.unwrap();
+        assert_eq!(handle["background"], true, "{handle:?}");
+        let notifications = || {
+            session
+                .foreground_entries()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    SessionEntry::CustomMessage(message)
+                        if message.custom_type == "kiana.background-task" =>
+                    {
+                        Some(message)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        engine.switch_to_agents().unwrap();
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while session.pending_background_notifications() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(notifications().is_empty());
+        engine.open_pm_home().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while notifications().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let messages = notifications();
+        assert_eq!(messages.len(), 1);
+        let details = messages[0].details.as_ref().unwrap();
+        assert_eq!(details["runId"], handle["runId"]);
+        assert_eq!(details["taskId"], handle["taskId"]);
+        assert!(
+            details["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Host verification: rejected"),
+            "{details:?}"
+        );
+        assert_eq!(session.pending_background_notifications(), 0);
+        engine.switch_to_agents().unwrap();
+        assert!(notifications().is_empty());
+        engine.open_pm_home().unwrap();
+        assert_eq!(notifications().len(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        harness.cleanup();
+    })
+    .await;
+}

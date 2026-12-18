@@ -5,7 +5,7 @@
 //! `kiana_tools::remote` 通过 [`index`] 导出 `index.ts` 对应的公开类型和函数。
 //! 与 TS 的对应关系见各模块的文档注释。
 //!
-//! 与 TS 的差异（ARCHITECTURE.md §4.9 决定的错误/取消/JSON 模型带来的，逐条记录在模块里）：
+//! 与 TS 的差异（docs/wiki/reference/ARCHITECTURE.md §4.9 决定的错误/取消/JSON 模型带来的，逐条记录在模块里）：
 //! - TS 的 `Promise` → `async fn`；`AbortSignal` → [`crate::remote::context::AbortSignal`]。
 //! - TS 的 `Json`（`Record<string, unknown>`）→ [`connection::Json`]（`serde_json::Map`，键序保留）。
 //!

@@ -4,29 +4,29 @@
 /// 路径、内容、字节数、FNV-1a 64 指纹、行数。
 const FILES: [(&str, &str, usize, u64, usize); 4] = [
     (
-        "docs/protocol.md",
-        include_str!("../docs/protocol.md"),
+        "docs/wiki/reference/kiana-env/protocol.md",
+        include_str!("../../../docs/wiki/reference/kiana-env/protocol.md"),
         17_702,
         0x4430403f10134ce5,
         228,
     ),
     (
-        "docs/semantics.md",
-        include_str!("../docs/semantics.md"),
+        "docs/wiki/reference/kiana-env/semantics.md",
+        include_str!("../../../docs/wiki/reference/kiana-env/semantics.md"),
         6_250,
         0x3487f874c2700508,
         78,
     ),
     (
         "README.md",
-        include_str!("../README.md"),
+        include_str!("../../../docs/wiki/reference/kiana-env/README.md"),
         2_426,
         0x0486f2e866936ee1,
         26,
     ),
     (
         "CHANGELOG.md",
-        include_str!("../CHANGELOG.md"),
+        include_str!("../../../docs/wiki/reference/kiana-env/CHANGELOG.md"),
         2_464,
         0x4dc2090f93630ea1,
         30,
@@ -76,7 +76,7 @@ fn keeps_the_documented_line_counts() {
 
 #[test]
 fn documents_every_operation_the_daemon_dispatches() {
-    // The op table in docs/protocol.md is the contract kiana-tools::remote reads; every op it names must appear.
+    // The op table in docs/wiki/reference/control-protocol-v3.md is the contract kiana-tools::remote reads; every op it names must appear.
     let protocol = FILES[0].1;
     for op in [
         "hello",
@@ -119,7 +119,7 @@ fn documents_every_operation_the_daemon_dispatches() {
     ] {
         assert!(
             protocol.contains(op),
-            "docs/protocol.md does not mention {op}"
+            "docs/wiki/reference/control-protocol-v3.md does not mention {op}"
         );
     }
 }

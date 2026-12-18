@@ -20,7 +20,7 @@
 //!
 //! 节之间用一个空行（`"\n\n"`）分隔；没有 tools 也没有 globals 时输出空串。
 //!
-//! # JS 语义落点（ARCHITECTURE.md §6 / spec `agent-codemode.md` §6.1 第 1、2、9、10 条）
+//! # JS 语义落点（docs/wiki/reference/ARCHITECTURE.md §6 / spec `agent-codemode.md` §6.1 第 1、2、9、10 条）
 //!
 //! - **UTF-16 长度**：`maxChars` 预算与 `MAX_TAG_CHARS = 80` 都按 UTF-16 码元计（[`js_length`]），
 //!   不是 UTF-8 字节数。
@@ -48,7 +48,7 @@
 //!   （到数千层才抛），这里从第 128 层起是 `unknown`；≤127 层由黄金样例逐字节锁定，真实
 //!   工具 schema（黄金样例中最深 11 层）达不到。`$ref` 另有 32 次展开上限与环检测。
 //! - **非有限数字（`Infinity`）**：`JSON.parse("1e400")` 在 V8 里是 `Infinity`（`typeof` 为
-//!   `"number"`），而 `kiana_json::parse` 按 ARCHITECTURE.md §8 第 32 条把非有限数存成
+//!   `"number"`），而 `kiana_json::parse` 按 docs/wiki/reference/ARCHITECTURE.md §8 第 32 条把非有限数存成
 //!   `Value::Null`，且 `Null` 与真正的 JSON `null` 在 `Value` 里不可区分。两处 TS 分支依赖
 //!   「是不是 number / 是不是 null」，所以这里**都会**偏离：
 //!

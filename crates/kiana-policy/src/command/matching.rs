@@ -175,6 +175,66 @@ fn powershell_prefix_matches(words: &[String], prefix: &[String]) -> bool {
             .all(|(word, expected)| word.eq_ignore_ascii_case(expected))
 }
 
+/// Exact *restrictions* follow the invocation, including one inside a
+/// different shell. Never use this comparison to authorize a script.
+#[derive(Clone, Copy)]
+pub(crate) enum ExactRestriction<'a> {
+    Text(&'a str),
+    Argv(&'a [String]),
+}
+
+pub(crate) fn any_segment_matches_exact_kind(
+    command: &str,
+    restriction: ExactRestriction<'_>,
+    kind: ShellKind,
+) -> bool {
+    any_restriction_fragment(command, kind, |fragment| {
+        let parsed;
+        let expected = match restriction {
+            ExactRestriction::Argv(words) => words,
+            ExactRestriction::Text(text) => {
+                if fragment.text.trim() == text.trim() {
+                    return true;
+                }
+                parsed = match fragment.kind {
+                    ShellKind::Posix => command_segments(text),
+                    ShellKind::PowerShell => powershell_segments(text)
+                        .iter()
+                        .map(|part| powershell_words(part))
+                        .collect(),
+                };
+                // A literal multi-command restriction cannot be broadened to
+                // match each individual step of that restriction.
+                let [words] = parsed.as_slice() else {
+                    return false;
+                };
+                words
+            }
+        };
+        // Preserve argument boundaries. Joining with spaces would conflate
+        // a single quoted argument with several separate flags.
+        let matches = |words: &[String]| {
+            words.len() == expected.len()
+                && match fragment.kind {
+                    ShellKind::Posix => prefix_matches(words, expected),
+                    ShellKind::PowerShell => powershell_prefix_matches(words, expected),
+                }
+        };
+        match fragment.kind {
+            ShellKind::Posix => command_segments(&fragment.text).iter().any(|words| {
+                command_prefix_layers(words)
+                    .iter()
+                    .any(|layer| matches(layer))
+                    || matches(&analyze_words(words))
+            }),
+            ShellKind::PowerShell => powershell_segments(&fragment.text).iter().any(|part| {
+                let words = powershell_words(part);
+                matches(&words) || matches(&analyze_words(&words))
+            }),
+        }
+    })
+}
+
 /// 按每个片段的方言分词，再匹配限制型命令通配规则。
 pub(crate) fn any_segment_matches_wildcard_kind(
     command: &str,

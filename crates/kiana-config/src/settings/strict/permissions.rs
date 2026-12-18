@@ -1,3 +1,5 @@
+//! 声明权限与工具授权对象可接受的键和值，供严格配置校验使用。
+
 use super::{FieldKind, FieldSchema};
 
 pub(in crate::settings) fn permissions_schema(rule: FieldSchema) -> FieldSchema {

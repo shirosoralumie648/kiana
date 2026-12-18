@@ -332,7 +332,7 @@ pub trait Terminal {
     /// 退出前排空 stdin（Kitty 释放事件在慢速 SSH 上会漏到父 shell）。默认 1000 ms / 空闲 50 ms。
     ///
     /// `max_ms` 是最长等待时间，`idle_ms` 是连续无新数据的空闲窗口；`ProcessTerminal`
-    /// 在两者任一满足时结束。TS 的默认参数是 1000 / 50（`spec/tui-core.md` 的
+    /// 在两者任一满足时结束。TS 的默认参数是 1000 / 50（`docs/wiki/reference/spec/tui-core.md` 的
     /// `drainInput` 条目），Rust 签名没有默认值，由调用方显式传入（`kiana-interactive`
     /// 的退出路径传 1000 / 50）。
     fn drain_input(

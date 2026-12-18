@@ -312,7 +312,7 @@ fn worker_data_wraps_start_data() {
 }
 
 // ---------------------------------------------------------------------------
-// JSON 文本保真（`ARCHITECTURE.md` §4.3 第 3、4 条）：数字按 ECMAScript
+// JSON 文本保真（`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 3、4 条）：数字按 ECMAScript
 // `Number::toString`、`Record<string, unknown>` 按 JS 枚举序、`null` 与 `undefined` 分开。
 //
 // 黄金值由 Node 26 的 `JSON.stringify` 生成（脚本：

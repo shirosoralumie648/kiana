@@ -92,6 +92,8 @@ fn running_journal_record(
         work_backed: true,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     }
 }
 

@@ -1,6 +1,6 @@
 //! Shell 风险分析与规则匹配的端到端测试。
 //!
-//! 覆盖 `docs/history/porting/plan.md` 第 3 周的完成标准：
+//! 覆盖 `docs/wiki/07-safety-and-protocol.md` 中 shell 风险分析与 fail-closed 要求：
 //! - 复合命令不命中前缀 allow；
 //! - 重定向/命令替换/反引号/换行/未闭合引号不会被前缀 allow 放行；
 //! - `cat`/重定向的 virtual operations 受路径规则约束；

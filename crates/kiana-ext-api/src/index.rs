@@ -1,14 +1,14 @@
 //! 再导出面。
 //!
 //! TS: `core/extensions/types.ts` 的 186 个唯一导出名（175 个声明 + 11 个再导出，见
-//! `spec/ca-extensions.md` §2.4）。
+//! `docs/wiki/reference/spec/ca-extensions.md` §2.4）。
 //!
 //! 本模块是**纯 barrel**：逐项列出 TS 表面，不做 glob 再导出（模块里另有 Rust-only helper
 //! ——[`crate::ui::WidgetContent`]、[`crate::types::SendMessageOptions`] 等——它们不属于
 //! types.ts 的导出面，只能经模块路径访问）。
 //!
 //! 命名：Rust trait 使用 `*Api` 后缀（[`ExtensionContextApi`]、[`ExtensionApi`]……）与
-//! `ExtensionUiContext`（`ARCHITECTURE.md` §5.2 的冻结名）；函数用 snake_case。
+//! `ExtensionUiContext`（`docs/wiki/reference/ARCHITECTURE.md` §5.2 的冻结名）；函数用 snake_case。
 //! 其余名字与 TS 一一对应。
 //!
 //! # 为什么手写清单，而不是 glob

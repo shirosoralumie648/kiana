@@ -18,7 +18,18 @@ pub(crate) fn save(path: &Path, document: &impl Serialize) -> io::Result<()> {
     write_atomic(path, bytes.as_bytes(), AtomicWriteMode::Private)
 }
 
-pub(crate) fn try_lease(path: &Path) -> io::Result<File> {
+/// Explicitly release our advisory lock. Closing the file alone can leave
+/// the lock held briefly by an inherited descriptor during a concurrent
+/// fork/exec, spuriously blocking an immediate resume by the same Host.
+pub(crate) struct WorkLease(File);
+
+impl Drop for WorkLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn try_lease(path: &Path) -> io::Result<WorkLease> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -26,7 +37,7 @@ pub(crate) fn try_lease(path: &Path) -> io::Result<File> {
         .truncate(false)
         .open(path)?;
     file.try_lock()?;
-    Ok(file)
+    Ok(WorkLease(file))
 }
 
 pub(super) fn list(directory: &Path, extension: &str) -> io::Result<Vec<String>> {
@@ -85,4 +96,24 @@ fn open_regular(path: &Path) -> io::Result<File> {
         return Err(invalid());
     }
     Ok(file)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_descriptor_does_not_keep_the_logical_writer_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("writer.lease");
+        let writer = try_lease(&path).unwrap();
+        let inherited = writer.0.try_clone().unwrap();
+        assert!(try_lease(&path).is_err());
+        drop(writer);
+        let next = try_lease(&path).unwrap();
+        drop(inherited);
+        assert!(try_lease(&path).is_err());
+        drop(next);
+        assert!(try_lease(&path).is_ok());
+    }
 }

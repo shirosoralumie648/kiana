@@ -1,4 +1,4 @@
-//! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
+//! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `docs/wiki/reference/ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
 //! `tests/fixtures/builtin_slash_commands.json` 固定内置命令的名称、描述、参数提示与顺序，
 //! 包括 TS 参考实现的 24 项、`config`、`doctor`、`diff`、`plan`、`memory`、`fast`、四个 WP14/WP19 命令、六个 WP20 集成命令及新增的 WP15 内置命令（`agents`/`context` 归属面板表 `PANEL_COMMANDS`）。

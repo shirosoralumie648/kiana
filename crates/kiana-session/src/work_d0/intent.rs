@@ -148,6 +148,90 @@ pub struct GoalContract {
 }
 
 impl GoalContract {
+    /// Builds a structured, versioned [`GoalContract`] from standard Work creation inputs.
+    pub fn from_work_spec(
+        objective: &str,
+        acceptance_criteria: &[String],
+        constraints: &[String],
+        must_not: &[String],
+    ) -> Result<Self, IntentError> {
+        let objective = objective.trim();
+        validate_clause_text(objective)?;
+        let mut contract = Self::default();
+        let mut add = |id: String, text: String, is_must_not: bool, conf: String| {
+            let expected = contract.revision();
+            let clause_id = ClauseId::new(id).map_err(|_| IntentError::InvalidClauseId)?;
+            let confirmation =
+                ConfirmationRef::new(conf).map_err(|_| IntentError::MissingConfirmation)?;
+            let clause = if is_must_not {
+                VersionedClause::MustNot {
+                    id: clause_id,
+                    text,
+                }
+            } else {
+                VersionedClause::Clause {
+                    id: clause_id,
+                    text,
+                }
+            };
+            contract.apply_change(IntentChange {
+                expected,
+                confirmation,
+                edit: IntentEdit::Add { clause },
+            })?;
+            Ok::<_, IntentError>(())
+        };
+        add(
+            "objective".to_owned(),
+            objective.to_owned(),
+            false,
+            "host:work.create:objective".to_owned(),
+        )?;
+        for (idx, criterion) in acceptance_criteria
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .enumerate()
+        {
+            let n = idx + 1;
+            add(
+                format!("criterion-{n}"),
+                criterion.to_owned(),
+                false,
+                format!("host:work.create:criterion-{n}"),
+            )?;
+        }
+        for (idx, constraint) in constraints
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .enumerate()
+        {
+            let n = idx + 1;
+            add(
+                format!("constraint-{n}"),
+                constraint.to_owned(),
+                false,
+                format!("host:work.create:constraint-{n}"),
+            )?;
+        }
+        for (idx, clause) in must_not
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .enumerate()
+        {
+            let n = idx + 1;
+            add(
+                format!("must-not-{n}"),
+                clause.to_owned(),
+                true,
+                format!("host:work.create:must-not-{n}"),
+            )?;
+        }
+        Ok(contract)
+    }
+
     pub fn revision(&self) -> IntentRevision {
         self.revision
     }

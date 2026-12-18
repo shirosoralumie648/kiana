@@ -14,6 +14,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 from typing import Iterable, Iterator
+from urllib.parse import unquote
 
 
 MAX_NEW_PROD_LINES = 600
@@ -374,11 +375,11 @@ _FORMAT_JS_NUMBER_PATH = "crates/kiana-json/src/js_num.rs"
 _TOP_LEVEL_DOCS = (
     "CLAUDE.md",
     "README.md",
-    "ARCHITECTURE.md",
-    "docs/START_HERE.md",
-    "docs/ARCHITECTURE_OVERVIEW.md",
-    "docs/GLOSSARY.md",
-    "docs/UNDERSTANDING_GUIDE.md",
+    "docs/wiki/reference/ARCHITECTURE.md",
+    "docs/wiki/maintainer/onboarding.md",
+    "docs/wiki/reference/ARCHITECTURE_OVERVIEW.md",
+    "docs/wiki/14-glossary.md",
+    "docs/wiki/maintainer/code-reading-guide.md",
 )
 _AUXILIARY_BINARIES = frozenset({"kiana-settings-schema", "memory_test_helper"})
 _HISTORICAL_DOC_LINE = re.compile(r"骨架期|2026-1[01]-|统计时点|历史")
@@ -892,11 +893,61 @@ def _crate_subset(line: str, match: re.Match[str]) -> bool:
                 or re.match(r"\s*的\s*`src/\x60\s*中", line[match.end():]))
 
 
+def _layer_errors(root: Path, members: list[WorkspaceMember]) -> Iterator[str]:
+    graph = {member.name: member.regular_dependencies for member in members}
+    layers = {}
+    try:
+        for name in TopologicalSorter(graph).static_order():
+            layers[name] = max((layers[d] + 1 for d in graph[name]), default=0)
+    except CycleError:
+        yield "cannot verify documented layers of a cyclic workspace"
+        return
+    for relative in ("docs/wiki/reference/ARCHITECTURE.md", "docs/wiki/reference/ARCHITECTURE_OVERVIEW.md"):
+        path = root / relative
+        if not path.is_file():
+            continue
+        seen = set()
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            row = re.match(r"^L(\d+)\s+(kiana-.*)", line)
+            if not row:
+                continue
+            for name in re.findall(r"\bkiana-[\w-]+", row[2]):
+                if name in seen or layers.get(name) != int(row[1]):
+                    yield f"{relative}:{number}: {name} must appear once at layer {layers.get(name)}"
+                seen.add(name)
+        if seen:
+            for name in sorted(layers.keys() - seen):
+                yield f"{relative}: missing layer for {name}"
+
+
+def _guide_link_errors(root: Path) -> Iterator[str]:
+    """Check ordinary inline links without opening external URLs or interpreting anchors."""
+    paths = sorted((root / "docs/wiki").rglob("*.md"))
+    for path in paths:
+        if not path.is_file():
+            continue
+        fence = None
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if marker := re.match(r"^\s*(```+|~~~+)", line):
+                if fence is None:
+                    fence = marker[1]
+                elif marker[1].startswith(fence):
+                    fence = None
+                continue
+            if fence:
+                continue
+            for target in re.findall(r"\]\(([^\s)#?]+)", re.sub(r"`[^`]*`", "", line)):
+                if target.startswith("/") or ":" in target:
+                    continue
+                if not (path.parent / unquote(target)).exists():
+                    yield f"{path.relative_to(root)}:{number}: missing local link {target}"
+
+
 def check_docs(root: Path) -> list[str]:
     members = read_workspace(root)
     binary_count = sum(len(member.binaries) for member in members)
     core_binary_count = sum(len(member.binaries - _AUXILIARY_BINARIES) for member in members)
-    errors = []
+    errors = [*_layer_errors(root, members), *_guide_link_errors(root)]
     for relative in _TOP_LEVEL_DOCS:
         path = root / relative
         if not path.is_file():
@@ -937,12 +988,12 @@ def main() -> int:
     selected = set(args.checks or (() if args.mode else names))
     if args.mode:
         selected.add("ratchet")
-    source_patterns = ("crates/*/src/**/*.rs", "desktop/src-tauri/src/**/*.rs")
+    source_patterns = ("crates/*/src/**/*.rs", "desktop/**/src/**/*.rs")
     src = rust_files(root, source_patterns) if selected & {"hygiene", "ratchet", "serde"} else []
     checks = {
         "ratchet": lambda: check_ratchet(root, src, args.mode),
         "dag": lambda: check_dag(root, rust_files(root, (
-            "crates/*/**/*.rs", "desktop/src-tauri/**/*.rs",
+            "crates/*/**/*.rs", "desktop/**/*.rs",
         ))),
         "serde": lambda: result(check_serde(src), scanned_files=len(src)),
         "docs": lambda: result(check_docs(root)),

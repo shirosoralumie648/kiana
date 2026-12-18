@@ -1,7 +1,7 @@
 //! provider 四层合成（models.json → extension → OAuth modifyModels → modelOverrides）。
 //!
 //! TS 源：`packages/coding-agent/src/core/provider-composer.ts`（737 行）。
-//! 规范：`spec/ca-config-models.md` §2.19。本文件**不读凭据**（与 TS 的
+//! 规范：`docs/wiki/reference/spec/ca-config-models.md` §2.19。本文件**不读凭据**（与 TS 的
 //! "Compose built-in, models.json, and extension layers without reading credentials" 一致）。
 //!
 //! ## 层顺序
@@ -893,11 +893,7 @@ fn rebuild_any_model_with_keys(
 
 /// Apply a chat override to the original raw object as `{...model, ...changes}`.
 fn apply_model_override(model: &Model, override_: &ModelsJsonModelOverride) -> Model {
-    // 逐字段「override 有则用，否则沿用 model」；`cost` 的五个子字段、`samplingParams`
-    // 的键也是同样的语义。末尾的 `..model.clone()` 保留未覆盖的字段。
-    //
-    // `contextWindow`/`maxTokens` 走 `number_to_u64`：TS 允许 JSON number，Rust 的 Model
-    // 字段是整数；override 为 0 时写入 0，而不是回退到 base。
+    // 只覆盖显式字段。token 限制为 0 时保留 0。
     let cost = match &override_.cost {
         Some(override_cost) => ModelCost {
             input: override_cost.input.unwrap_or(model.cost.input),
@@ -913,6 +909,7 @@ fn apply_model_override(model: &Model, override_: &ModelsJsonModelOverride) -> M
     };
     Model {
         name: override_.name.clone().unwrap_or_else(|| model.name.clone()),
+        api: override_.api.clone().unwrap_or_else(|| model.api.clone()),
         base_url: override_
             .base_url
             .clone()
@@ -1254,21 +1251,19 @@ fn apply_models_json(
     base_models: &[AnyModel],
     config: Option<&ModelsJsonProvider>,
 ) -> Result<Vec<AnyModel>, AiError> {
-    apply_discovered_models_json(provider_id, base_models, &[], config)
+    apply_discovered_models_json(provider_id, base_models, None, config)
 }
 
 #[allow(clippy::result_large_err)]
 fn apply_discovered_models_json(
     provider_id: &str,
     base_models: &[AnyModel],
-    discovered: &[AnyModel],
+    discovered: Option<&[AnyModel]>,
     config: Option<&ModelsJsonProvider>,
 ) -> Result<Vec<AnyModel>, AiError> {
-    let base_models = if discovered.is_empty() {
-        base_models.to_vec()
-    } else {
-        super::remote_catalog::merge_models(base_models, discovered)
-    };
+    // An authenticated catalog is an allow-list, including an empty one.
+    // Matching seed metadata has already been applied during discovery.
+    let base_models = discovered.unwrap_or(base_models).to_vec();
     let Some(config) = config else {
         return Ok(base_models);
     };
@@ -1294,16 +1289,10 @@ fn apply_discovered_models_json(
     // 阶段 2：把 provider 级覆盖应用到每个 base 模型。radius OAuth 是唯一例外——它保留
     // 模型原有的 baseUrl，不让 models.json 的 baseUrl 覆盖它。
     let radius_oauth = config.oauth == Some(ModelsJsonOauth::Radius);
-    let discovered_keys: std::collections::HashSet<_> = discovered
-        .iter()
-        .map(|item| (item.model_type(), item.model().id.as_str()))
-        .collect();
     let mut models: Vec<AnyModel> = base_models
         .iter()
         .map(|model| {
-            let model_is_discovered =
-                discovered_keys.contains(&(model.model_type(), model.model().id.as_str()));
-            let base_url = if radius_oauth || model_is_discovered {
+            let base_url = if radius_oauth || discovered.is_some() {
                 model.model().base_url.clone()
             } else {
                 config
@@ -1523,6 +1512,38 @@ fn with_configured_auth(
 // ---------------------------------------------------------------------------
 // 配置来源辅助
 // ---------------------------------------------------------------------------
+
+/// Reconstruct only a locally configured gateway identity. Catalog restore
+/// runs during startup and must not start helpers, refresh OAuth or unlock a
+/// keychain. Unknown identities are cache misses until explicit discovery.
+pub(super) fn local_catalog_auth(
+    config: Option<&ModelsJsonProvider>,
+    extension: Option<&ProviderConfigInput>,
+    stored_key: Option<String>,
+    env_key: Option<String>,
+) -> Option<ModelAuth> {
+    use crate::resolve_config_value::resolve_config_value;
+    let api_key = if no_gateway_auth(config, extension) {
+        None
+    } else if let Some(key) = stored_key {
+        Some(key)
+    } else if let Some(template) = configured_api_key(config, extension) {
+        Some(resolve_config_value(&template, None).filter(|key| !key.is_empty())?)
+    } else {
+        Some(env_key?)
+    };
+    let headers = configured_headers(config, extension);
+    let resolved = resolve_headers_or_throw(headers.as_ref(), "catalog", None).ok()?;
+    with_configured_auth(
+        ModelAuth {
+            api_key,
+            ..Default::default()
+        },
+        resolved,
+        configured_auth_header(config, extension),
+    )
+    .ok()
+}
 
 /// Extension API-key configuration takes precedence.
 fn configured_api_key(
@@ -1967,7 +1988,7 @@ pub struct ComposedProvider {
     headers: Option<ProviderHeaders>,
     auth: ProviderAuth,
     base: Option<Arc<dyn Provider>>,
-    discovered: Arc<[AnyModel]>,
+    discovered: Option<Arc<[AnyModel]>>,
     config: Option<Arc<ModelsJsonProvider>>,
     extension: Option<Arc<ProviderConfigInput>>,
     extension_oauth_credential: Arc<Mutex<Option<OAuthCredential>>>,
@@ -2027,7 +2048,7 @@ impl ComposedProvider {
             &apply_discovered_models_json(
                 &self.provider_id,
                 &self.base_models(),
-                &self.discovered,
+                self.discovered.as_deref(),
                 config,
             )?,
             extension.as_ref(),
@@ -2100,6 +2121,9 @@ impl ComposedProvider {
                             }
                             if override_.cost.is_some() {
                                 changed.push("cost");
+                            }
+                            if override_.api.is_some() {
+                                changed.push("api");
                             }
                             if override_.base_url.is_some() {
                                 changed.push("baseUrl");
@@ -2345,7 +2369,7 @@ impl Provider for ComposedProvider {
         let validation_error_slot = Arc::clone(&validation_error);
         let provider_id = self.provider_id.clone();
         let base = self.base.clone();
-        let discovered = Arc::clone(&self.discovered);
+        let discovered = self.discovered.clone();
         let config = self.config.clone();
         let extension = self.extension.clone();
         let update: PublicationUpdateFn = Box::new(move || {
@@ -2358,7 +2382,7 @@ impl Provider for ComposedProvider {
                     let applied = match apply_discovered_models_json(
                         &provider_id,
                         &get_all_provider_models(base.as_ref()),
-                        &discovered,
+                        discovered.as_deref(),
                         config.as_deref(),
                     ) {
                         Ok(models) => apply_extension(&provider_id, &models, Some(&with_models)),
@@ -2606,13 +2630,7 @@ pub fn compose_model_provider(
     model_config: &ModelConfig,
     extension: Option<&ProviderConfigInput>,
 ) -> Result<Arc<dyn Provider>, AiError> {
-    compose_model_provider_with_discovered(
-        provider_id,
-        base,
-        model_config,
-        extension,
-        Arc::from([]),
-    )
+    compose_model_provider_with_discovered(provider_id, base, model_config, extension, None)
 }
 
 #[allow(clippy::result_large_err)]
@@ -2621,12 +2639,12 @@ pub(super) fn compose_model_provider_with_discovered(
     base: Option<Arc<dyn Provider>>,
     model_config: &ModelConfig,
     extension: Option<&ProviderConfigInput>,
-    discovered: Arc<[AnyModel]>,
+    discovered: Option<Arc<[AnyModel]>>,
 ) -> Result<Arc<dyn Provider>, AiError> {
     // 短路：没有覆盖层时原样返回同一个 `Arc`（调用方可用 `Arc::ptr_eq` 判断未包装）。
     // 这时不做任何校验，也不检查 base 的认证配置。
     let config = model_config.get_provider(provider_id);
-    if discovered.is_empty()
+    if discovered.is_none()
         && config.is_none()
         && extension.is_none()
         && let Some(base) = &base

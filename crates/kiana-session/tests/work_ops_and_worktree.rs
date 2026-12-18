@@ -71,6 +71,8 @@ fn receipt() -> WorkEvidence {
         output_sha256: sha256_json(&output),
         arguments: Some(args),
         output: Some(output),
+        args_artifact: None,
+        output_artifact: None,
         status: "succeeded".into(),
         host_builtin: Some(true),
         signed_receipt: None,

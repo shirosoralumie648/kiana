@@ -1,7 +1,7 @@
 //! 加载器门面（`loader.ts`）的端到端测试：模块导入、API 事务、错误文案。
 //!
 //! 移植自 TS 的 `extensions-discovery.test.ts` 中与加载/注册相关的用例，以及
-//! `spec/ca-extensions.md` §3.5 的逐字错误文案。
+//! `docs/wiki/reference/spec/ca-extensions.md` §3.5 的逐字错误文案。
 #![cfg(feature = "runtime")]
 
 #[path = "fixtures/extensions/support.rs"]

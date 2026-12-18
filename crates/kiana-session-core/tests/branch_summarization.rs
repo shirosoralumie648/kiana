@@ -4,7 +4,7 @@
 //! TS: `packages/coding-agent/test/branch-summarization.test.ts`
 //!
 //! 说明：TS 没有为 `collectEntriesForBranchSummary` 与 `prepareBranchEntries` 直接编写测试
-//! （它们只被 agent-session 的树导航测试间接覆盖），这里按 `spec/ca-tools-compaction-export.md`
+//! （它们只被 agent-session 的树导航测试间接覆盖），这里按 `docs/wiki/reference/spec/ca-tools-compaction-export.md`
 //! §2.21.2 / §2.21.4 的语义补充用例。
 
 use std::sync::atomic::{AtomicUsize, Ordering};

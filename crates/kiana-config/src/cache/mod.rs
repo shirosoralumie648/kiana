@@ -8,7 +8,7 @@
 //! 不存在，必须写完整的 `kiana_config::cache::warmer::CacheWarmer`。
 //!
 //! `core/cache-stats.ts` 不放在本 crate，而是 `kiana-session-core::cache_stats`：它按
-//! `SessionEntry` 顺序扫描会话，属于 `ARCHITECTURE.md` §3.7 所说的「会话数据层」；该层
+//! `SessionEntry` 顺序扫描会话，属于 `docs/wiki/reference/ARCHITECTURE.md` §3.7 所说的「会话数据层」；该层
 //! 因为 `kiana-config` 等 crate 在较低层级就要使用，被整体拆到 `kiana-session-core`。
 //!
 //! # 调用方与访问路径

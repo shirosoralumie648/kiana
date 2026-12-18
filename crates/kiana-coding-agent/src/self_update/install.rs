@@ -2,7 +2,7 @@
 //!
 //! # 文件替换与恢复
 //! 旧版单文件替换先把现有程序移到 `.old`，把写入完成的 `.new` 改名到启动路径。
-//! 重进时恢复缺失程序或清理遗留副本。新版三个启动入口的切换由同级 `activation` 模块协调。
+//! 重进时恢复缺失程序或清理遗留副本。新版启动入口的切换由同级 `activation` 模块协调。
 
 use std::fs;
 use std::io::{self, Read};
@@ -21,7 +21,13 @@ const HOST_BINARY: &str = if cfg!(windows) {
 } else {
     "kiana-host"
 };
-pub(super) const BINARIES: [&str; 3] = [BINARY, RPC_BINARY, HOST_BINARY];
+pub(super) const CODEX_BINARY: &str = if cfg!(windows) {
+    "kiana-codex.exe"
+} else {
+    "kiana-codex"
+};
+const CODEX_METADATA: [&str; 3] = ["CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"];
+pub(super) const BINARIES: [&str; 4] = [BINARY, RPC_BINARY, HOST_BINARY, CODEX_BINARY];
 pub(super) const STAGING_DIR: &str = ".self-update-staging";
 
 pub fn is_stale_exclusive(modified: SystemTime, now: SystemTime, threshold: Duration) -> bool {
@@ -204,7 +210,23 @@ pub(super) fn stage_release(
     };
     let bin = staged_release.join("bin");
     fs::create_dir_all(&bin)?;
+    // Older releases predate the bundled client. New releases ship all four files together.
+    let with_codex = has_entry(&source.join(CODEX_BINARY))?;
+    for name in CODEX_METADATA {
+        let file = source.join(name);
+        if has_entry(&file)? != with_codex || (with_codex && !file.symlink_metadata()?.is_file()) {
+            return Err(io::Error::other(format!(
+                "release archive must include {CODEX_BINARY} and {name} together"
+            )));
+        }
+        if with_codex {
+            fs::copy(file, bin.join(name))?;
+        }
+    }
     for binary in BINARIES {
+        if binary == CODEX_BINARY && !with_codex {
+            continue;
+        }
         let source = source.join(binary);
         if !source.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Err(io::Error::other(format!("release archive lacks {binary}")));
@@ -222,7 +244,7 @@ pub(super) fn stage_release(
     Ok(())
 }
 
-/// Verify every executable before reusing a release directory from an earlier attempt.
+/// Verify the executables and bundled client files before reusing an earlier release.
 pub(super) fn validate_release(
     release: &Path,
     staged_release: &Path,
@@ -236,19 +258,27 @@ pub(super) fn validate_release(
             release.display()
         )));
     }
-    for binary in BINARIES {
-        let installed = bin.join(binary);
+    let staged_bin = staged_release.join("bin");
+    for name in BINARIES.into_iter().chain(CODEX_METADATA) {
+        let installed = bin.join(name);
+        let staged = staged_bin.join(name);
+        if (name == CODEX_BINARY || CODEX_METADATA.contains(&name))
+            && !has_entry(&staged)?
+            && !has_entry(&installed)?
+        {
+            continue;
+        }
         let metadata = installed.symlink_metadata();
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
-        let is_executable = metadata.is_ok_and(|meta| {
+        let valid_file = metadata.is_ok_and(|meta| {
             #[cfg(unix)]
-            if meta.permissions().mode() & 0o111 == 0 {
+            if BINARIES.contains(&name) && meta.permissions().mode() & 0o111 == 0 {
                 return false;
             }
             meta.is_file()
         });
-        if !is_executable || !same_contents(&installed, &staged_release.join("bin").join(binary))? {
+        if !valid_file || !staged.is_file() || !same_contents(&installed, &staged)? {
             return Err(io::Error::other(format!(
                 "{} contains a different or incomplete build",
                 installed.display()
@@ -258,7 +288,7 @@ pub(super) fn validate_release(
     Ok(())
 }
 
-fn same_contents(installed: &Path, staged: &Path) -> io::Result<bool> {
+pub(super) fn same_contents(installed: &Path, staged: &Path) -> io::Result<bool> {
     let mut installed = fs::File::open(installed)?;
     let mut staged = fs::File::open(staged)?;
     if installed.metadata()?.len() != staged.metadata()?.len() {
@@ -333,33 +363,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requires_and_validates_every_binary_in_the_verified_release() {
+    fn requires_and_validates_every_file_in_the_bundled_release() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("extracted");
         let staged = temp.path().join("staged");
         let release = temp.path().join("release");
         fs::create_dir(&source).unwrap();
-        fs::create_dir_all(release.join("bin")).unwrap();
-        fs::write(release.join(".archive-sha256"), "digest").unwrap();
-        for name in BINARIES {
+        let files = || BINARIES.into_iter().chain(CODEX_METADATA);
+        for name in files() {
             fs::write(source.join(name), name).unwrap();
         }
-        for name in BINARIES {
+        for name in files() {
             fs::remove_file(source.join(name)).unwrap();
             assert!(
-                stage_release(&source, "test.zip", &staged).is_err(),
+                stage_release(&source, "test.zip", &temp.path().join("incomplete")).is_err(),
                 "{name}"
             );
             fs::write(source.join(name), name).unwrap();
         }
         stage_release(&source, "test.zip", &staged).unwrap();
-        for name in BINARIES {
-            let installed = release.join("bin").join(name);
-            fs::copy(staged.join("bin").join(name), &installed).unwrap();
-        }
+        stage_release(&source, "test.zip", &release).unwrap();
+        fs::write(release.join(".archive-sha256"), "digest").unwrap();
         validate_release(&release, &staged, "digest").unwrap();
-        for name in BINARIES {
+        for name in files() {
             let installed = release.join("bin").join(name);
+            assert_eq!(fs::read_to_string(&installed).unwrap(), name);
             let mut corrupt = name.as_bytes().to_vec();
             corrupt[0] ^= 1;
             fs::write(&installed, corrupt).unwrap();
@@ -367,5 +395,25 @@ mod tests {
             assert!(error.to_string().contains(name), "{error}");
             fs::copy(staged.join("bin").join(name), installed).unwrap();
         }
+    }
+
+    #[test]
+    fn legacy_release_requires_only_the_original_three_binaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("extracted/test");
+        fs::create_dir_all(&source).unwrap();
+        for name in [BINARY, RPC_BINARY, HOST_BINARY] {
+            fs::write(source.join(name), name).unwrap();
+        }
+        let staged = temp.path().join("staged");
+        let release = temp.path().join("release");
+        stage_release(source.parent().unwrap(), "test.zip", &staged).unwrap();
+        stage_release(source.parent().unwrap(), "test.zip", &release).unwrap();
+        fs::write(release.join(".archive-sha256"), "digest").unwrap();
+        validate_release(&release, &staged, "digest").unwrap();
+        let extra = release.join("bin").join(CODEX_BINARY);
+        fs::write(&extra, "unexpected").unwrap();
+        make_executable(&extra).unwrap();
+        assert!(validate_release(&release, &staged, "digest").is_err());
     }
 }

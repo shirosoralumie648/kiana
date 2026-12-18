@@ -8,7 +8,9 @@ use crate::subagent::{
 use crate::work_d0::control::WorkAcceptanceProof;
 use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerRequest, WorkLifecycleV3};
 use crate::work_d0::{CommitError, ConversationId, WorkRevision};
-use crate::work_ops::{CheckWorkOutcome, CheckWorkReport, verify_work_record, work_evidence_id};
+use crate::work_ops::{
+    CheckWorkOutcome, CheckWorkReport, verify_record_with_artifacts, work_evidence_id,
+};
 
 use super::{WorkEngine, WorkEngineRecord};
 
@@ -130,16 +132,30 @@ impl WorkEngine {
                 .await?;
         }
         self.session.invalidate_work_control_scope();
+        self.propagate_rejection(&record, &proof);
         Ok(proof)
+    }
+
+    fn propagate_rejection(&self, record: &WorkEngineRecord, proof: &WorkAcceptanceProof) {
+        if proof.verdict == WorkVerdict::Rejected
+            && let Some(header) = record.projected_header()
+        {
+            self.session.retire_verified_hypotheses(
+                &header,
+                proof.run_id.as_deref(),
+                proof.workspace_revision.as_deref(),
+            );
+        }
     }
 
     pub(super) fn check_record(&self, record: &WorkEngineRecord) -> CheckWorkReport {
         let manager = self.session.session_manager();
-        verify_work_record(
+        verify_record_with_artifacts(
             record,
             None,
             Some(Path::new(manager.get_cwd())),
             &self.session.settings_manager().agent_dir(),
+            self.session.artifact_store().as_deref(),
         )
     }
 }

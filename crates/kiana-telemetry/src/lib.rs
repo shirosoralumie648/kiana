@@ -1,27 +1,15 @@
-//! 对应 packages/telemetry：TelemetryContext/Span/Metrics/Store/Propagation 契约与内存实现。
+//! 遥测契约、进程内记录和 OTLP 导出。业务代码显式传递上下文，适配器决定如何采集和发送。
 //!
-//! TS 源：packages/telemetry/src/{index,memory,metrics,noop,render}.ts, testing/*
-//!
-//! 三种入口与 TS 的 package.json `exports` 对应：
-//! - crate 根 ≈ `@earendil-works/kiana-telemetry`（契约、no-op、内存适配器、schema/指标辅助）；
-//! - [`render`] 子模块 ≈ `./render`（`render_trace`，不在根再导出）；
-//! - [`testing`] 子模块 ≈ `./testing`（一致性套件，不在根再导出）。
-//!
-//! 共享约定见 `ARCHITECTURE.md` §4：本 crate 的公开错误是 [`TelemetryError`]（`Display` == `message`）；
-//! 任何进入文本/JSON 的浮点都走 `kiana_json`；`TelemetryCarrier` 是普通字符串 map（durable 会持久化它）。
-//!
-//! 安全与可移植性（README 的原文承诺）：遥测是诊断而非持久状态，**不得**持久化
-//! `TelemetryContext`/`TelemetrySpan`/backend-native trace 对象；`TelemetryCarrier` 可以跨传输或作为
-//! 可选的关联性诊断数据，但不是应用状态；本 crate 不提供 ambient current-span 状态。
-//! 进程级身份注册表（`memory.rs`）只做身份查询，不参与传播语义。
+//! 只有可序列化的 `TelemetryCarrier` 适合跨进程关联。不要把 span、上下文对象或导出状态
+//! 作为恢复任务的依据。`memory` 中的身份注册表仅用于本进程内查询。
 //!
 //! # 这个 crate 解决什么问题
 //!
 //! 它定义一套**与后端无关**的遥测（telemetry：追踪、指标与跨进程关联）契约：如何开启与结束
 //! 一个 span、如何记录指标、如何把当前调用的标识传给另一个进程，以及如何查询已经记录的数据。
-//! 上层的模型请求、chord 会话、durable 任务只依赖这里的契约面（trait、数据类型，以及
+//! 上层模型请求、Agent 循环与会话通过契约记录操作（trait、数据类型，以及
 //! `create_typed_metrics`/`create_typed_span_starter`/`start_span_try` 等辅助函数与 no-op 入口）。
-//! 数据最终写到哪里由调用方注入的适配器决定（本仓库内提供的是内存实现与 no-op 实现）。这样
+//! 调用方可禁用采集、在内存中查询记录，或通过 `otel` 导出。这样
 //! 业务代码不绑定某个可观测性厂商，测试也可以换成可断言的内存实现。
 //!
 //! # 在系统中的位置
@@ -79,6 +67,7 @@
 //!
 //! `index`（契约与数据类型）→ `memory`（参考实现，含结算/取消语义）→ `metrics`/`noop`
 //! → `render`/`json`（输出保真）→ `testing`/`store_conformance`（适配器一致性套件）。
+//! 查看跨进程传播与导出时，从 `w3c`、`otel` 进入，依次看采样、隐私和失败重试。
 //! 私有模块 `jsjson`/`jsval`/`timsort` 只在核对 JS 语义细节时阅读。
 
 pub mod capture;

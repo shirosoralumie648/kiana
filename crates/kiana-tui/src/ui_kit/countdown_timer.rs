@@ -42,6 +42,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::components::loader::RequestRenderCallback;
+use crate::motion::{
+    AnimationHandle, AnimationKind, AnimationRepeat, AnimationSpec, MotionClock, MotionIntensity,
+    MotionRegion, MotionScheduler,
+};
 use crate::tui::Timer;
 
 /// `onTick` 回调（TS `(seconds: number) => void`）。
@@ -60,6 +64,11 @@ struct Shared {
     disposed: Cell<bool>,
     generation: Cell<u64>,
     timer: RefCell<Option<Box<dyn Timer>>>,
+    motion_intensity: Cell<MotionIntensity>,
+    motion_scheduler: RefCell<Option<MotionScheduler>>,
+    motion_handle: RefCell<Option<AnimationHandle>>,
+    clock: RefCell<Option<Rc<dyn MotionClock>>>,
+    next_tick_at_ms: Cell<Option<f64>>,
     request_render: RefCell<Option<RequestRenderCallback>>,
     on_tick: RefCell<Option<TickCallback>>,
     on_expire: RefCell<Option<ExpireCallback>>,
@@ -75,8 +84,31 @@ impl Shared {
         }
         self.disposed.set(true);
         self.generation.set(self.generation.get() + 1);
+        self.next_tick_at_ms.set(None);
+        *self.motion_handle.borrow_mut() = None;
         if let Some(timer) = self.timer.borrow_mut().as_mut() {
             timer.cancel();
+        }
+    }
+
+    fn sync_motion_handle(&self) {
+        if self.disposed.get() || !self.motion_intensity.get().is_animated() {
+            *self.motion_handle.borrow_mut() = None;
+            return;
+        }
+        if self.motion_handle.borrow().is_some() {
+            return;
+        }
+        let scheduler = self.motion_scheduler.borrow().clone();
+        if let Some(scheduler) = scheduler {
+            let spec = AnimationSpec {
+                kind: AnimationKind::RadiantPulse,
+                repeat: AnimationRepeat::WhileAlive { period_ms: 1000 },
+                min_intensity: MotionIntensity::Minimal,
+                preferred_interval_ms: Some(1000),
+            };
+            *self.motion_handle.borrow_mut() =
+                Some(scheduler.start_in_region(spec, MotionRegion::StatusBadge));
         }
     }
 }
@@ -111,14 +143,7 @@ fn schedule(shared: &Rc<Shared>) {
 /// `ticks_each_second_and_expires_at_zero` 锁定了 `tick → render → expire` 这个尾部顺序。
 /// `on_tick`/`on_expire` 都是 `FnMut`，调用期间对应槽位被 `take()` 成 `None`，回调若间接
 /// 再次进入 `fire`，看到的是空槽位而不是已借用的 `RefCell`。
-fn fire(weak: Weak<Shared>, generation: u64) {
-    let Some(shared) = weak.upgrade() else {
-        return;
-    };
-    if shared.disposed.get() || shared.generation.get() != generation {
-        return;
-    }
-
+fn step_once(shared: &Rc<Shared>, rearm_timer: bool) {
     shared
         .remaining_seconds
         .set(shared.remaining_seconds.get() - 1.0);
@@ -143,9 +168,19 @@ fn fire(weak: Weak<Shared>, generation: u64) {
             expire();
             *shared.on_expire.borrow_mut() = Some(expire);
         }
-    } else {
-        schedule(&shared);
+    } else if rearm_timer {
+        schedule(shared);
     }
+}
+
+fn fire(weak: Weak<Shared>, generation: u64) {
+    let Some(shared) = weak.upgrade() else {
+        return;
+    };
+    if shared.disposed.get() || shared.generation.get() != generation {
+        return;
+    }
+    step_once(&shared, true);
 }
 
 /// 可在对话框里复用的倒计时器（TS `class CountdownTimer`）。
@@ -173,6 +208,11 @@ impl CountdownTimer {
             disposed: Cell::new(false),
             generation: Cell::new(0),
             timer: RefCell::new(None),
+            motion_intensity: Cell::new(MotionIntensity::Dynamic),
+            motion_scheduler: RefCell::new(None),
+            motion_handle: RefCell::new(None),
+            clock: RefCell::new(None),
+            next_tick_at_ms: Cell::new(None),
             request_render: RefCell::new(request_render),
             on_tick: RefCell::new(Some(on_tick)),
             on_expire: RefCell::new(Some(on_expire)),
@@ -222,5 +262,87 @@ impl CountdownTimer {
     /// 也不会重新开始倒计时。
     pub fn dispose(&mut self) {
         self.shared.dispose();
+    }
+
+    /// Return the effective [`MotionIntensity`] governing this countdown timer.
+    pub fn motion_intensity(&self) -> MotionIntensity {
+        let local = self.shared.motion_intensity.get();
+        match self.shared.motion_scheduler.borrow().as_ref() {
+            Some(scheduler) => local.min(scheduler.effective_intensity()),
+            None => local,
+        }
+    }
+
+    /// Update the timer's [`MotionIntensity`]. In `Static` mode, decorative scheduler wakeups are
+    /// suppressed while functional countdown/expiry remains intact.
+    pub fn set_motion_intensity(&mut self, intensity: MotionIntensity) {
+        self.shared.motion_intensity.set(intensity);
+        self.shared.sync_motion_handle();
+    }
+
+    /// Attach this countdown timer to a shared [`MotionScheduler`] and synchronize with its
+    /// [`MotionClock`]. Dropping or expiring immediately cancels the scheduler handle.
+    pub fn attach_motion_scheduler(&mut self, scheduler: MotionScheduler) {
+        let clock = scheduler.clock();
+        *self.shared.motion_scheduler.borrow_mut() = Some(scheduler);
+        *self.shared.clock.borrow_mut() = Some(Rc::clone(&clock));
+        if !self.shared.disposed.get() {
+            self.shared
+                .next_tick_at_ms
+                .set(Some(clock.now_ms() + 1000.0));
+            self.shared.sync_motion_handle();
+        }
+    }
+
+    /// Detach any attached [`MotionScheduler`] and cancel its active handle.
+    pub fn detach_motion_scheduler(&mut self) {
+        *self.shared.motion_handle.borrow_mut() = None;
+        *self.shared.motion_scheduler.borrow_mut() = None;
+        *self.shared.clock.borrow_mut() = None;
+        self.shared.next_tick_at_ms.set(None);
+    }
+
+    /// Inject a deterministic [`MotionClock`] (e.g. [`crate::motion::FakeClock`]) for polling ticks.
+    pub fn set_clock(&mut self, clock: Rc<dyn MotionClock>) {
+        if !self.shared.disposed.get() {
+            self.shared
+                .next_tick_at_ms
+                .set(Some(clock.now_ms() + 1000.0));
+        }
+        *self.shared.clock.borrow_mut() = Some(clock);
+    }
+
+    /// Next scheduled 1-second tick timestamp on the attached [`MotionClock`], or `None` if
+    /// disposed or no clock is attached.
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        if self.shared.disposed.get() {
+            return None;
+        }
+        self.shared.next_tick_at_ms.get()
+    }
+
+    /// Advance due 1-second ticks deterministically against the attached [`MotionClock`] /
+    /// [`MotionScheduler`]. Returns `true` if at least one tick fired.
+    pub fn poll_motion(&mut self) -> bool {
+        if self.shared.disposed.get() {
+            return false;
+        }
+        let Some(clock) = self.shared.clock.borrow().clone() else {
+            return false;
+        };
+        let now_ms = clock.now_ms();
+        let mut fired = false;
+        while !self.shared.disposed.get() {
+            let Some(next_at) = self.shared.next_tick_at_ms.get() else {
+                break;
+            };
+            if now_ms < next_at {
+                break;
+            }
+            self.shared.next_tick_at_ms.set(Some(next_at + 1000.0));
+            step_once(&self.shared, false);
+            fired = true;
+        }
+        fired
     }
 }

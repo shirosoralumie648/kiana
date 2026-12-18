@@ -36,7 +36,7 @@ static PASTE_MARKER_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
 /// 判断一个段是否是 paste marker（即被 `segmentWithMarkers` 合并过的整段）。
 ///
 /// 先要求 UTF-16 长度至少 10：最短的合法 marker `[paste #1]` 正好 10 个码元（TS 的
-/// `isPasteMarker` 同样先检查长度，见 `spec/tui-components.md` §2.15.2）。
+/// `isPasteMarker` 同样先检查长度，见 `docs/wiki/reference/spec/tui-components.md` §2.15.2）。
 pub(super) fn is_paste_marker(segment: &str) -> bool {
     utf16_len(segment) >= 10 && PASTE_MARKER_SINGLE.is_match(segment)
 }

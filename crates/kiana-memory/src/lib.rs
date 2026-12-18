@@ -41,7 +41,7 @@
 //! mtime 新鲜度）、qwen-code 的 managed memory（extract/dream 状态、索引预算、会话
 //! watermark、锁过期）、hermes-agent 的 memory tool（add/replace/remove/patch、flock、
 //! 冻结快照、审批 pin 字节、`<memory-context>` fence）。实现按 Kiana 的类型重写，未复制
-//! 参考代码。逐文件对照见 `docs/history/porting/phase-10-persistent-memory.md`。
+//! 参考代码。当前数据所有权与生命周期见 `docs/wiki/08-data-and-memory.md`。
 
 pub mod config;
 pub mod entry;

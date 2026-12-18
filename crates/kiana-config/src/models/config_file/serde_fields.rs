@@ -1,3 +1,5 @@
+//! 将配置文件中的输入限制、推理等级映射和提示缓存选项转换为内部字段。
+
 use super::{
     JsonPromptCache, JsonSamplingParamsByThinkingLevel, JsonThinkingLevelMap, ModelInputLimits,
     Value, input_limits_from_value,

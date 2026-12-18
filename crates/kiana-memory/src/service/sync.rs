@@ -61,9 +61,28 @@ impl MemoryService {
             revision: None,
             redactions: 0,
         };
-        let outcome = self
-            .authorize_write(&request)
-            .and_then(|()| self.store.apply_sync_envelope(expected, incoming, now_ms));
+        let outcome = self.authorize_write(&request).and_then(|()| {
+            self.store
+                .apply_sync_envelope(expected, incoming, now_ms, |revision, removed| {
+                    let applied = AuditRecord {
+                        outcome: "applied".into(),
+                        revision: Some(revision),
+                        ..record.clone()
+                    };
+                    let mut records = removed
+                        .iter()
+                        .filter(|entry| entry.id != incoming.entry_id)
+                        .map(|entry| AuditRecord {
+                            entry: Some(entry.id.clone()),
+                            name: Some(redact(&entry.name)),
+                            reason: Some(redact(&entry.reason)),
+                            ..applied.clone()
+                        })
+                        .collect::<Vec<_>>();
+                    records.push(applied);
+                    self.audit_records(&records)
+                })
+        });
         match outcome {
             Err(error) => {
                 record.reason = Some(redact(&error.to_string()));
@@ -75,21 +94,7 @@ impl MemoryService {
                 self.audit_record(record)?;
                 Ok(false)
             }
-            Ok(SyncApplyOutcome::Unchanged) => Ok(true),
-            Ok(SyncApplyOutcome::Written { revision, cascaded }) => {
-                record.outcome = "applied".into();
-                record.revision = Some(revision);
-                for entry in cascaded {
-                    self.audit_record(AuditRecord {
-                        entry: Some(entry.id),
-                        name: Some(redact(&entry.name)),
-                        reason: Some(redact(&entry.reason)),
-                        ..record.clone()
-                    })?;
-                }
-                self.audit_record(record)?;
-                Ok(true)
-            }
+            Ok(SyncApplyOutcome::Unchanged | SyncApplyOutcome::Written) => Ok(true),
         }
     }
 }

@@ -1,3 +1,5 @@
+//! 协调管道输入和交互确认对 stdin 的使用，区分没有管道、已消费和到达 EOF 的情况。
+
 use crate::cli::setup::Output;
 use std::io::{IsTerminal, Read};
 use std::sync::atomic::{AtomicBool, Ordering};

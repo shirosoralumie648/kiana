@@ -2,7 +2,8 @@
 //! 会话门面和会话内部事件处理通过这些方法驱动运行。
 
 use super::*;
-use kiana_agent_core::types::{PrepareRequestContext, PrepareRequestFn};
+
+mod condensation;
 
 use crate::integrations::ide::{IdeIntegrationError, IdeRuntimeHandle};
 
@@ -102,6 +103,15 @@ impl Core {
             return Err(AgentSessionError::CompactionInProgress);
         }
         let streaming = self.is_agent_run_active.load(Ordering::SeqCst);
+        // Only the original, unexpanded text of a manual Home turn is eligible.
+        let home_input = (!streaming
+            && replay_session_id.is_none()
+            && options.source != Some(InputSource::Extension)
+            && options.images.as_ref().is_none_or(Vec::is_empty)
+            && !text.trim_start().starts_with('/')
+            && lock(&self.replay_seed).is_none()
+            && self.on_pm_home())
+        .then(|| text.clone());
         let mut ide_cancel = (!streaming && self.turn_context_runtime().is_some())
             .then(|| IdeTurnCancellation::new(self));
         let Some((current_text, current_images)) = self
@@ -242,12 +252,15 @@ impl Core {
         let on_started: Option<Arc<dyn Fn() + Send + Sync>> = preflight.map(|preflight| {
             Arc::new(move || preflight(PromptDisposition::Started)) as Arc<dyn Fn() + Send + Sync>
         });
-        self.start_run(
+        let home_input = home_input
+            .filter(|text| text == &expanded && current_images.as_ref().is_none_or(Vec::is_empty));
+        self.start_run_with_input(
             BeforeAgentStartTrigger::User {
                 prompt: expanded,
                 images: current_images,
             },
             on_started,
+            home_input,
         )
         .await
     }
@@ -263,81 +276,6 @@ impl Core {
         } else {
             None
         }
-    }
-
-    fn bind_async_hook_dispatch(&self) {
-        self.bind_lifetime(&self.config_watch_cancel);
-        if self.config_watch_cancel.is_cancelled() || self.rewake_bound.get().is_some() {
-            return;
-        }
-        let Some(local) = session_local_set() else {
-            return;
-        };
-        if self.rewake_bound.set(()).is_err() {
-            return;
-        }
-
-        let previous = self.agent.prepare_request();
-        let runtime = Arc::downgrade(&self.hook_runtime);
-        let prepare: PrepareRequestFn = Arc::new(move |request: PrepareRequestContext, signal| {
-            let previous = previous.clone();
-            let runtime = runtime.clone();
-            Box::pin(async move {
-                let mut update = previous?(request, signal.clone()).await?;
-                if let Some(context) = &mut update.context
-                    && !signal.as_ref().is_some_and(CancellationToken::is_cancelled)
-                    && let Some(runtime) = runtime.upgrade()
-                {
-                    context.messages.extend(
-                        runtime
-                            .take_rewakes(usize::MAX)
-                            .into_iter()
-                            .map(|(_, message)| message.to_agent_message()),
-                    );
-                }
-                Some(update)
-            })
-        });
-        self.agent.set_prepare_request(Some(prepare));
-
-        let runtime = Arc::clone(&self.hook_runtime);
-        let weak = lock(&self.self_ref).clone();
-        let closed = self.config_watch_cancel.clone();
-        local.spawn_local(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = closed.cancelled() => {
-                        runtime.cancel_async_hooks();
-                        break;
-                    }
-                    () = runtime.rewake_ready.notified() => {}
-                }
-                let Some(core) = weak.upgrade() else { break };
-                if core.is_streaming_active()
-                    || core.is_emitting_agent_settled.load(Ordering::SeqCst)
-                    || core.rewake_pauses.load(Ordering::SeqCst) != 0
-                    || lock(&core.compaction_abort).is_some()
-                {
-                    continue;
-                }
-                let Some((event, message)) = runtime.take_rewakes(1).pop() else {
-                    continue;
-                };
-                if let Err(error) = core
-                    .start_run(BeforeAgentStartTrigger::Custom { message }, None)
-                    .await
-                    && !closed.is_cancelled()
-                {
-                    core.emit(AgentSessionEvent::HookNotification {
-                        message: format!("Async hook could not start a model request: {error}"),
-                        level: "warning".to_owned(),
-                        hook_event: event.as_str().to_owned(),
-                    });
-                }
-            }
-        });
-        self.rewake_ready.notify_one();
     }
 
     fn queue_streaming_prompt(
@@ -460,9 +398,9 @@ impl Core {
         &self,
         trigger: BeforeAgentStartTrigger,
     ) -> Result<Vec<AgentMessage>, AgentSessionError> {
-        let last_assistant = if self.work_focus_state().0 {
-            self.scoped_request_projection()
-                .1
+        let (_, scoped_for_compaction) = self.scoped_request_projection();
+        let last_assistant = if scoped_for_compaction.status.is_filtered() {
+            scoped_for_compaction
                 .messages
                 .iter()
                 .rev()
@@ -543,10 +481,11 @@ impl Core {
                 }
             }
         }
-        // 第 10 周：每轮最多一次召回，注入 0/1 条 `<memory-context>` user 消息。
+        // 自动召回属于当前项目。Home 只接收用户授权的个人偏好和受限的 Work 摘要。
         // 消息在 `handle_agent_event` 的 MessageEnd 分支被识别并跳过持久化；它只
         // 参与当前请求，不会变成用户真实输入。
-        if let Some(query) = &recall_query
+        if !self.on_pm_home()
+            && let Some(query) = &recall_query
             && let Some(memory) = &self.memory
             && let Some(content) = memory.recall(query).await
         {
@@ -584,9 +523,9 @@ impl Core {
             };
             messages.push(custom.to_agent_message());
         }
-        let current_messages = self.agent.messages();
+        let (_, scoped) = self.scoped_request_projection();
         let update_message =
-            self.prepare_prompt_and_tool_loadout(&result.system_prompt_options, &current_messages);
+            self.prepare_prompt_and_tool_loadout(&result.system_prompt_options, &scoped.messages);
         *lock(&self.run_system_prompt_options) = Some(result.system_prompt_options);
         if let Some(update_message) = update_message {
             messages.insert(0, AgentMessage::Standard(Message::System(update_message)));
@@ -600,6 +539,15 @@ impl Core {
         &self,
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), AgentSessionError> {
+        self.start_run_with_input(trigger, on_started, None).await
+    }
+
+    async fn start_run_with_input(
+        &self,
+        trigger: BeforeAgentStartTrigger,
+        on_started: Option<Arc<dyn Fn() + Send + Sync>>,
+        home_input: Option<String>,
     ) -> Result<(), AgentSessionError> {
         self.bind_async_hook_dispatch();
         if let Some(refusal) = &self.execution_refusal {
@@ -616,7 +564,7 @@ impl Core {
                 .begin_run(&self.session_id())
                 .map_err(AgentSessionError::other)?;
         }
-        let result = self.start_run_inner(trigger, on_started).await;
+        let result = self.start_run_inner(trigger, on_started, home_input).await;
         // 重放 seed 只对一次 run 有效；即使没有收到 MessageEnd（早退/取消）也不能泄漏到
         // 下一轮。
         lock(&self.replay_seed).take();
@@ -650,7 +598,11 @@ impl Core {
         &self,
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
+        home_input: Option<String>,
     ) -> Result<(), AgentSessionError> {
+        *lock(&self.pm_inspection) = Default::default();
+        lock(&self.pm_recall).take();
+        lock(&self.pm_brief).take();
         self.is_agent_run_active.store(true, Ordering::SeqCst);
         self.agent_run_abort_requested
             .store(false, Ordering::SeqCst);
@@ -702,7 +654,16 @@ impl Core {
             lock(&guard).reset_for_new_run();
         }
 
+        let share = if self.agent_run_abort_requested.load(Ordering::SeqCst)
+            || Box::pin(self.prepare_personal_recall(home_input.as_deref())).await
+        {
+            None
+        } else {
+            Box::pin(self.begin_pm_sync(home_input)).await
+        };
         let run = async {
+            // A cancelled manual input must still emit its terminal message.
+            // AgentStart handles that abort before any model request is sent.
             if rewake_trigger
                 && (self.config_watch_cancel.is_cancelled()
                     || self.agent_run_abort_requested.load(Ordering::SeqCst))
@@ -758,6 +719,10 @@ impl Core {
         self.flush_pending_bash_messages();
         self.flush_pending_custom_messages();
         let persistence_error = self.take_persistence_error();
+        self.finish_desk_recall(run.is_ok() && persistence_error.is_none());
+        if let Some(share) = share {
+            Box::pin(self.finish_pm_sync(share, run.is_ok() && persistence_error.is_none())).await;
+        }
         // TS 的 finally 里 `await _emitAgentSettled()` 抛错会覆盖原始结果。
         let settled = self.emit_agent_settled().await;
         match settled {
@@ -908,6 +873,7 @@ impl Core {
         // 基线必须在提交压缩前采集：压缩会把旧消息移出 projection，之后再取就只剩
         // 压缩后的值。`saved_tokens` 以同一估算器（`estimate_messages_tokens`）的差值
         // 为准，与 `context_tokens()` 暴露给调用方的数字一致。
+        self.refresh_work_scope().await;
         let baseline_tokens = self.estimate_messages_tokens();
         let compaction_started = std::time::Instant::now();
         let token = CancellationToken::new();
@@ -924,7 +890,6 @@ impl Core {
             let settings = self.compaction_settings(Some(&model));
             let path_entries = self.branch();
             // P2-A：与自动压缩相同的作用域判定；Applied 下只写 Work checkpoint。
-            self.refresh_work_scope().await;
             let applied_scope = match self.resolve_scope_sync(&self.projection()) {
                 Ok(scope) if scope.status.is_filtered() => Some(scope),
                 Ok(_) => None,
@@ -1235,6 +1200,7 @@ impl Core {
                 ..compaction
             };
             // 先登记观测令牌，确保清理压缩状态和派发结束事件期间也可取消。
+            let observed_run = self.run_sequence.load(Ordering::SeqCst);
             let observation_token = Arc::new(token.clone());
             *lock(&self.condensation_abort) = Some(Arc::clone(&observation_token));
             self.clear_manual_compaction_state();
@@ -1245,33 +1211,14 @@ impl Core {
                 will_retry: false,
                 error_message: None,
             });
-            // 提交后的收敛观测：token 已经下降且保持稳定才算成功；超时走 Failed。
-            // 事件在 `CompactionEnd` 之后发出，UI 可以先重建压缩后的聊天区，再显示
-            // 精确的 saved_tokens。
-            //
-            // 先做一次同步检查：压缩已提交且历史不会再变，若 token 没有下降（小会话的
-            // 摘要可能比原文更长），没有必要空等 90s 超时；直接报 Failed。
-            let after_tokens = self.estimate_messages_tokens();
-            let condensation = if after_tokens >= baseline_tokens && !observation_token.is_cancelled() {
-                CondensationEvent {
-                    phase: CondensationPhase::Failed,
-                    before_tokens: baseline_tokens,
-                    after_tokens,
-                    saved_tokens: 0,
-                    elapsed_ms: compaction_started.elapsed().as_millis() as u64,
-                    error: Some(format!(
-                        "compaction did not reduce context tokens ({baseline_tokens} -> {after_tokens})"
-                    )),
-                }
-            } else {
-                observe_condensation_with_signal(
-                    baseline_tokens,
-                    || async { Some(self.estimate_messages_tokens()) },
-                    condensation_config.unwrap_or_default(),
-                    Some(&observation_token),
-                )
-                .await
-            };
+            let condensation = self.observe_manual_commit(
+                observed_run,
+                baseline_tokens,
+                estimated_tokens_after,
+                compaction_started,
+                &observation_token,
+                condensation_config.unwrap_or_default(),
+            ).await;
             *lock(&self.last_condensation) = Some(condensation.clone());
             self.emit(AgentSessionEvent::Condensation { event: condensation });
             let mut slot = lock(&self.condensation_abort);

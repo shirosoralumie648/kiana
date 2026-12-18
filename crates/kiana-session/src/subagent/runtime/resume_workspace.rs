@@ -1,3 +1,5 @@
+//! 续跑时先核对原隔离目录归属。只有满足清理与恢复条件时才能创建替代目录。
+
 use super::*;
 
 /// Reuse an owned isolation, or create fresh isolation when an unchanged checkout was cleaned up.

@@ -1,3 +1,5 @@
+//! 给会话绑定工具可访问的工作区根目录，供后续工具请求核对边界。
+
 use super::*;
 use crate::workspace_confinement::{SPACE_PATH_DENIAL, WorkspaceConfinement};
 
@@ -23,7 +25,7 @@ impl Core {
 
     pub(super) fn confinement_refusal(&self, request: &PermissionRequest) -> Option<String> {
         let confinement = lock(&self.workspace_confinement).clone()?;
-        (!confinement.allows(request)).then(|| SPACE_PATH_DENIAL.to_owned())
+        confinement.refusal(request).map(str::to_owned)
     }
 
     pub(in crate::agent_session) fn outer_tool_confinement_refusal(
@@ -31,8 +33,8 @@ impl Core {
         request: &PermissionRequest,
     ) -> Option<String> {
         let confinement = lock(&self.workspace_confinement).clone()?;
-        if !confinement.allows(request) {
-            return Some(SPACE_PATH_DENIAL.to_owned());
+        if let Some(reason) = confinement.refusal(request) {
+            return Some(reason.to_owned());
         }
         // File tools use the original workspace or an active override. The shell can
         // also have a persisted cwd, which may resolve the same relative paths differently.

@@ -1,3 +1,5 @@
+//! 解析 Bedrock 凭据来源及到期时间。缓存命中时还要检查剩余有效期，避免在流开始前用到过期凭据。
+
 use super::client_config::{
     BedrockClientConfig, BedrockCredentials, get_configured_bedrock_region,
 };

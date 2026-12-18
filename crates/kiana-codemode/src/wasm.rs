@@ -444,7 +444,7 @@ fn compile(
 ///
 /// TS 抛的是 V8 的 `CompileError`，`message` 一行，形如
 /// `WebAssembly.compile(): expected magic word 00 61 73 6d, found 6e 6f 74 20 @+0`。Rust 侧
-/// 引擎是 wasmtime，文案不可能相同（ARCHITECTURE.md §8 的诚实清单允许引擎措辞不同），但
+/// 引擎是 wasmtime，文案不可能相同（docs/wiki/reference/ARCHITECTURE.md §8 的诚实清单允许引擎措辞不同），但
 /// **必须**保留“到底哪里坏了”：wasmtime 的 `Display` 只有顶层上下文
 /// （`failed to parse WebAssembly module`），原因在 `source()` 链里，`{:#}` 把它拼成
 /// `上下文: 原因`。TS 的 message 是单行，所以把换行与连续空白压成单个空格。

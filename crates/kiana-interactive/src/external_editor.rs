@@ -21,9 +21,9 @@
 //! 5. 返回时 `TempDir` drop，best-effort 删除临时目录。
 //!
 //! ## 被谁调用
-//! `interactive_mode` 的编辑器动作与 [`crate::components::extension_editor`] 都经由
-//! [`edit_in_external_editor`] 复用这条流程。`/memory edit` 通过
-//! `edit_in_external_editor_with_reason` 读取完整文件并获取失败原因。调用方负责停/启 TUI。
+//! [`crate::components::extension_editor`] 和独立的内存编辑命令均使用
+//! [`edit_in_external_editor`]。需要保留原始字节或失败原因时可调用
+//! [`edit_in_external_editor_with_reason`]。宿主负责暂停并恢复终端。
 //!
 //! ## 失败模式
 //! - 临时目录/文件 I/O 失败、读回失败：返回 [`std::io::Result`] 的 `Err`；
@@ -69,7 +69,8 @@ pub enum ExternalEditorResult {
     Failed,
 }
 
-pub(crate) enum ExternalEditorOutcome {
+/// Raw editor output or the reason the editor process could not finish.
+pub enum ExternalEditorOutcome {
     Complete(Vec<u8>),
     Failed(String),
 }
@@ -103,7 +104,7 @@ pub async fn edit_in_external_editor(
 }
 
 /// 返回编辑后的原始字节，并报告子进程失败原因。
-pub(crate) async fn edit_in_external_editor_with_reason(
+pub async fn edit_in_external_editor_with_reason(
     options: ExternalEditorOptions,
 ) -> std::io::Result<ExternalEditorOutcome> {
     // `mkdtempSync(join(tmpdir(), "kiana-editor-"))`：mkdtemp 固定创建 0700 目录（不受 umask 影响），

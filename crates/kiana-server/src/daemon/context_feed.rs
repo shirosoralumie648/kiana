@@ -10,8 +10,10 @@ use kiana_ai::utils::transcript::get_current_system_message;
 use kiana_session::cockpit_projection::{
     CacheLedgerSnapshot, ContextBucket, ContextControls, ContextXRay, SystemPromptLayer,
 };
+use kiana_session::projections::{ContextProjection, ExecutionIdentity, build_context_projection};
 use kiana_session_core::messages::convert_to_llm;
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::event_feed::{EventChannel, EventFeed};
 use crate::lock_unpoisoned;
@@ -126,6 +128,78 @@ impl ContextFeed {
             }
         }
     }
+
+    /// Returns the latest pre-flight `ContextXRay` combined with live [`ContextControls`]
+    /// so `GET /api/v1/spaces/:id/context` can render immediately on panel open without
+    /// waiting for the first model turn.
+    #[allow(dead_code)]
+    pub(super) fn snapshot(&self, space_id: &str, controls: &ContextControls) -> Value {
+        let selection = controls.selection();
+        let pinned_files: Vec<String> = selection.pins.into_iter().collect();
+        let excluded_memory: Vec<String> = selection.excluded_memory.into_iter().collect();
+        if let Some(latest) = &self.latest {
+            let mut value = serde_json::to_value(latest.scoped(space_id)).unwrap_or_else(|_| {
+                json!({
+                    "space_id": space_id,
+                    "context_revision": self.revision,
+                })
+            });
+            value["available"] = json!(true);
+            value["pinned_files"] = json!(pinned_files);
+            value["excluded_memory"] = json!(excluded_memory);
+            return value;
+        }
+        let buckets: Vec<Value> = ["rules", "plan", "memory", "files", "history"]
+            .into_iter()
+            .map(|kind| json!({"kind": kind, "tokens": 0, "items": []}))
+            .collect();
+        let layers: Vec<Value> = (0..7)
+            .map(|index| {
+                json!({
+                    "layer": index + 1,
+                    "cache": if index < 3 { "CACHED_PREFIX" } else { "DYNAMIC_SUFFIX" },
+                    "tokens": 0,
+                    "sections": [],
+                })
+            })
+            .collect();
+        json!({
+            "space_id": space_id,
+            "available": false,
+            "context_revision": self.revision,
+            "window_limit": 0,
+            "total_tokens": 0,
+            "cache_hit_ratio": 0.0,
+            "buckets": buckets,
+            "system_prompt_layers": layers,
+            "pinned_files": pinned_files,
+            "excluded_memory": excluded_memory,
+        })
+    }
+
+    /// Returns a canonical [`ContextProjection`] for the current space and controls.
+    #[allow(dead_code)]
+    pub(super) fn snapshot_projection(
+        &self,
+        space_id: &str,
+        session_id: Option<&str>,
+        controls: &ContextControls,
+    ) -> ContextProjection {
+        let mut identity = ExecutionIdentity::new().with_space_id(space_id);
+        if let Some(session_id) = session_id {
+            identity = identity.with_session_id(session_id);
+        }
+        let selection = controls.selection();
+        match &self.latest {
+            Some(latest) => build_context_projection(
+                identity,
+                Some(&latest.view),
+                Some(&latest.prompt),
+                &selection,
+            ),
+            None => build_context_projection(identity, None, None, &selection),
+        }
+    }
 }
 
 impl PublishedContext {
@@ -181,28 +255,32 @@ impl PublishedContext {
         }
     }
 
-    fn publish(&self, space_id: &str, feed: &EventFeed) {
+    fn scoped<'a>(&'a self, space_id: &'a str) -> ScopedContext<'a> {
         let view = &self.view;
+        ScopedContext {
+            space_id,
+            context_revision: view.context_revision,
+            window_limit: view.window_limit,
+            total_tokens: view.total_tokens,
+            cache_hit_ratio: view.cache_hit_ratio,
+            buckets: &view.buckets,
+            system_prompt_layers: std::array::from_fn(|index| {
+                let raw = self.prompt[index].as_str();
+                PromptLayer {
+                    layer: &view.system_prompt_layers[index],
+                    raw_prompt: (!raw.is_empty()).then_some(raw),
+                }
+            }),
+            cache_ledger: view.cache_ledger,
+            output_language: self.output_language.as_ref(),
+        }
+    }
+
+    fn publish(&self, space_id: &str, feed: &EventFeed) {
         let _ = feed.publish(
             EventChannel::Durable,
             "cockpit.context_xray",
-            &ScopedContext {
-                space_id,
-                context_revision: view.context_revision,
-                window_limit: view.window_limit,
-                total_tokens: view.total_tokens,
-                cache_hit_ratio: view.cache_hit_ratio,
-                buckets: &view.buckets,
-                system_prompt_layers: std::array::from_fn(|index| {
-                    let raw = self.prompt[index].as_str();
-                    PromptLayer {
-                        layer: &view.system_prompt_layers[index],
-                        raw_prompt: (!raw.is_empty()).then_some(raw),
-                    }
-                }),
-                cache_ledger: view.cache_ledger,
-                output_language: self.output_language.as_ref(),
-            },
+            &self.scoped(space_id),
         );
     }
 }
@@ -210,3 +288,54 @@ impl PublishedContext {
 #[cfg(test)]
 #[path = "context_feed/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_returns_controls_immediately_before_first_turn_and_xray_after() {
+        let controls = ContextControls::default();
+        controls.set_pin("README.md".into(), true).unwrap();
+        controls
+            .set_memory_excluded("mem-alpha-1".into(), true)
+            .unwrap();
+        let mut context = ContextFeed::default();
+
+        let initial = context.snapshot("space-1", &controls);
+        assert_eq!(initial["space_id"], "space-1");
+        assert_eq!(initial["available"], false);
+        assert_eq!(initial["pinned_files"], json!(["README.md"]));
+        assert_eq!(initial["excluded_memory"], json!(["mem-alpha-1"]));
+        assert_eq!(initial["buckets"].as_array().unwrap().len(), 5);
+        assert_eq!(initial["system_prompt_layers"].as_array().unwrap().len(), 7);
+
+        let initial_proj = context.snapshot_projection("space-1", Some("sess-1"), &controls);
+        assert!(!initial_proj.available);
+        assert_eq!(initial_proj.pinned_files, vec!["README.md"]);
+        assert_eq!(initial_proj.excluded_memory, vec!["mem-alpha-1"]);
+
+        let feed = EventFeed::new();
+        let view = ContextXRay::from_request(
+            &AgentContext {
+                messages: Vec::new(),
+                tools: None,
+            },
+            &Model::default(),
+        );
+        context.prepare(view);
+        context.publish_prepared(&[], "space-1", &feed);
+
+        let after = context.snapshot("space-1", &controls);
+        assert_eq!(after["available"], true);
+        assert_eq!(after["context_revision"], 1);
+        assert_eq!(after["pinned_files"], json!(["README.md"]));
+        assert_eq!(after["excluded_memory"], json!(["mem-alpha-1"]));
+
+        let after_proj = context.snapshot_projection("space-1", Some("sess-1"), &controls);
+        assert!(after_proj.available);
+        assert_eq!(after_proj.context_revision, 1);
+        assert_eq!(after_proj.identity.space_id.as_deref(), Some("space-1"));
+        assert_eq!(after_proj.identity.session_id.as_deref(), Some("sess-1"));
+    }
+}

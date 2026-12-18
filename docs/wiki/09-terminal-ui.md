@@ -1,0 +1,103 @@
+# Kiana 终端界面
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | Agent 会话、Work 个人工作台、共享终端组件和可选外部客户端 |
+| 负责维护者 | `kiana-coding-agent`、`kiana-tui`、`kiana-server`、`kiana-session` |
+| 最后核对 | 2026-12-18 |
+| 操作指南 | [Agent 与 Work](user/interactive-mode.md) · [团队交付](user/work-teams.md) |
+
+## 当前界面拓扑
+
+```text
+kiana work
+  └─ PM Home → app/work_tui → DeskClient + Office → 团队、工作包、交付和项目票据
+       └─ /web → 同进程的本机网页
+
+kiana / kiana --app agent
+kiana --app work / kiana work --classic / 已选中一项个人 Work
+  └─ agent_tui → terminal_ui::rpc → 进程内 Kiana RPC → AgentSessionRuntime
+                      └─ 会话事件、工具结果、交互请求与单次决定
+
+两种入口 → terminal_ui → kiana_tui::terminal::ProcessTerminal
+```
+
+[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)先创建相应的会话。在个人首页，未指定 `--classic`、未携带初始消息和图片的普通交互启动进入个人工作台。若已经选中工作，保留焦点并打开会话视图。此时显式执行 `/work home`，由原进程打开团队工作台。已有会话仍由进程内 RPC 持有，工作台通过 `DeskClient` 对话。镜像事件会被消费，额外的交互请求默认取消。工作台不继承项目执行授权。`--classic` 保持会话视图。项目 Work 使用项目自己的 PM 记录。打印模式、独立 RPC 与 ACP 保持原有入口。
+
+## 哪一层拥有什么
+
+| 入口或组件 | 职责和边界 |
+| --- | --- |
+| [agent_tui](../../crates/kiana-coding-agent/src/agent_tui/mod.rs) | 输入与历史、模型和强度选择、文件路径补全、Markdown、工具预览、计划编辑与请求队列 |
+| [app/work_tui](../../crates/kiana-coding-agent/src/app/work_tui/mod.rs) | 个人工作台。栏目、当前选中项、各对话草稿、提及、组队与交付表单只属于前端 |
+| [terminal_ui](../../crates/kiana-coding-agent/src/terminal_ui/mod.rs) | 原始模式、键盘、鼠标、窗口变化、光标、字形簇编辑、主题与色深、菜单、内容换行和终端恢复 |
+| [进程内 RPC](../../crates/kiana-coding-agent/src/terminal_ui/rpc.rs) | 复用 Kiana 的请求与事件契约。默认路径通过进程内管道传输，启动会话不需要外部客户端、监听端口或额外凭据 |
+| [会话命令](../../crates/kiana-session/src/panel_commands.rs) | Work 状态、权限和诊断等业务结果。模型、工具、信任、用量和落盘均由运行时决定 |
+| [团队和项目](16-work-teams.md) | Board、Office 与项目执行方持有实际状态。网页和终端共用本机 PM 进程，项目目录授权按各自入口传入 |
+
+## Agent 与 Work 的显示状态
+
+### 会话视图
+
+启动时先用 `get_commands` 获取运行时注册的扩展、模板和技能。内置命令保留自己的名称。命令面板检索和[文件补全](../../crates/kiana-coding-agent/src/agent_tui/paths.rs)只操作本地输入。文件名索引在后台按项目目录建立，遵守忽略规则，略过符号链接。只插入可编辑的路径文本，目录浏览仍可用 `Ctrl+T` 打开。
+
+[发送逻辑](../../crates/kiana-coding-agent/src/agent_tui/composer.rs)区分当前任务的补充和下一轮请求。新消息使用 `prompt`，运行中按 `Enter` 时附带 `streamingBehavior=steer`。如果消息抵达时旧任务已经结束，按服务返回的 `started` 开始跟踪新回合。最后一段正文到达后还可能有工具、重试和收尾工作。队列要等回合成功结束、追加请求得到响应、审批卡和交互面板关闭后再发送下一条。
+
+[会话选择](../../crates/kiana-coding-agent/src/agent_tui/sessions.rs)按当前项目列出会话，允许在任务运行时浏览。切换前重新核对本项目的会话编号，等待任务和审批结束。由 RPC 运行时创建、恢复或分支，然后重新读取会话句柄、命令、历史和模型目录。未发送的输入、暂存、图片和暂停的队列按会话编号及工作焦点分别留在内存中。分支从历史提问之前开始，待编辑的原问题不会自动发送，项目文件保持原状。
+
+[对话视图](../../crates/kiana-coding-agent/src/agent_tui/feed/viewport.rs)按记录和折行位置保留阅读进度。点工具标题只切换这一个结果，统一展开或收起时重置单项选择。
+
+[Git 差异面板](../../crates/kiana-coding-agent/src/agent_tui/diff.rs)仅在本地 Agent 可用。用户打开时按当前目录读取已跟踪文件，复用有输出上限、超时和取消能力的 Git 接口。切换范围或关闭面板时取消旧请求。审批对话框优先于面板，面板打开时后续消息留在队列。快照不会写入会话。
+
+[扩展注册](../../crates/kiana-config/src/models/runtime/registration.rs)在启动时合并为一批，本地刷新完成后再绑定临时密钥、读取指定渠道目录。运行时新增或移除单个渠道仍会触发后台刷新。
+
+底栏显示会话投影的估算值，回合结束、换模型或执行 Work 命令后重新计算。`/context` 估算下一次请求，包含工具定义等内容。`/context all` 展示完整报告。`/status` 汇总当前会话和配置文件路径，`/runtime` 读取脱敏的运行时报告。
+
+原生会话在读取命令目录和进入事件循环后都会接收扩展消息。`notify` 生成本地通知，`setStatus` 和 `setWidget` 分别按键更新或清除文本，在 `/status` 展开。它们不参与输入历史、回复复制和模型请求。
+
+[事件适配](../../crates/kiana-coding-agent/src/terminal_ui/events.rs)将工具调用、结果和请求关联到当前回合。[交互卡](../../crates/kiana-coding-agent/src/agent_tui/dialog.rs)一次只处理队首。命令呈现完整文本和工作目录，文件写入呈现目标和内容，长内容分页查看。编辑预览复用 `kiana_tui` 的词级差异计算。对照原文逐段核对后，只采用反色标记，保留终端主题的行色。内容不一致、禁用颜色或超出高亮预算时仍保留原文。审批默认拒绝，选择与提交分两次按键。拒绝理由仅绑定对应请求。未知、过期、重复或已撤销的请求不能得到额外授权。常规审批不提供永久放行。
+
+[计划编辑](../../crates/kiana-coding-agent/src/agent_tui/plan.rs)持有打开时的版本快照。保存前检测版本是否变化。计划审批走[专用请求](../../crates/kiana-server/src/rpc_mode/ui/plan.rs)，由会话核对版本和有效期。用户可继续规划或批准当前版本。普通审批允许显式选择自动编辑，严格模式和进入计划前只读的会话不提供该选项。预选项取自 `planning.approval.defaultChoice`，严格模式固定预选继续规划。普通 RPC 的交互格式不变。退出时取消未决请求、停止活跃回合、恢复终端并收束运行时。
+
+### 个人工作台
+
+首页可以直接与管家对话。空白首页的操作根据实际团队和待办生成。右栏显示当前团队与待处理交付，窗口变窄后折为单栏。`F1–F7` 分别是管家、任务、产物、流程、成员、项目和团队。`F8` 查看按键。`Ctrl+P` 或 `Alt+K` 打开命令面板，`Ctrl+F` 在列表检索。`Ctrl+G`、`F9` 或 `/next` 按当前分工定位需要处理的步骤。
+
+[回复预览](../../crates/kiana-coding-agent/src/app/work_tui/reply.rs)只在本终端持有管家对话的当前回合时订阅事件。预览使用助手公开的文本增量和操作阶段，完成后从工作台同步正式记录。失败或停止会暂停队列。原输入可以填回空输入框，已有草稿时通过 `Ctrl+R` 找回。离开首页会暂停待发消息，成员和组队对话不会接收这些消息。
+
+列表按稳定编号选择，显示与执行分开。`@` 候选可以明确团队和成员，补全不会发送。流程预览从步骤依赖计算可并行的分组。任务详情显示实际进度、当前版本、负责人、交接和验收标准。项目接单需要显式目录授权与二次核对。重新显示工单不会启动项目 Agent。计划、单聊、委派和验收的区别见[团队工作台](user/work-teams.md)。
+
+### 显示与输入
+
+`--tui-mode` 优先于显式 `tuiMode`。未设置时 Agent 使用普通屏幕，Work 使用全屏。主题根据当前明暗外观和终端色深选择，支持真彩色、256 色、16 色和无色。编辑器按字形簇和显示列处理中文、组合字符和多行粘贴。`Enter` 提交和 `Ctrl+J` 换行分开。屏幕渲染在右侧保留一列，避免终端自动折行滚屏。
+
+[本地队列](../../crates/kiana-coding-agent/src/terminal_ui/composer.rs)最多保留 16 条普通文字。Agent 用 `Tab` 加入，私人管家首页在回复时用 `Enter` 加入。队列保存目标会话、工作焦点、模型和计划模式，发送前复核。如果目标改变，先暂停并提示用户取回。队列内容不会当命令、审批决定或成员指令执行。暂存和撤销记录只跟随所在的草稿，退出终端时释放。
+
+[鼠标输入](../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs)复用 `kiana-tui` 的 SGR 解析。普通屏幕和全屏都启用按键跟踪与 SGR 坐标，退出时先关闭跟踪。`Ctrl+\` 切换终端选字。`TERM=dumb` 或 `KIANA_TUI_MOUSE=0` 启动时关闭跟踪。
+
+渲染时按终端显示列为可见控件登记操作和范围，子视图按自身尺寸裁剪，再平移到父视图。左右分栏分别处理滚轮。点击要求左键在同一格按下、松开。窗口尺寸变化会取消尚未完成的点击。[Agent](../../crates/kiana-coding-agent/src/agent_tui/pointer.rs) 打开审批卡时只登记卡片操作，选择和确认分别处理。[Work](../../crates/kiana-coding-agent/src/app/work_tui/pointer.rs) 通过条目编号定位成员、步骤和任务。消息、模型输出与粘贴内容不参与按钮识别。
+
+## Bridge 演进
+
+有兼容需求时可显式设置 `KIANA_TERMINAL_CLIENT=external`，仅会话视图才会调用 [codex_ui](../../crates/kiana-coding-agent/src/codex_ui/mod.rs)。此时按 `KIANA_CODEX_BIN`、同目录 `kiana-codex`、`PATH` 中的 `codex` 依次寻找兼容客户端，使用带短期凭据的本机 WebSocket。只设置程序路径不会切换默认界面。个人团队工作台的路由优先。默认安装和日常使用无需该客户端。
+
+兼容客户端的上游 revision 记录在 `third_party/codex/REVISION`，构建工具为 `scripts/build_codex_ui.py`。打包此组件时保留修订校验、补丁记录、许可证和 NOTICE。真实渠道名、模型标识与第三方版权归属保持原值。
+
+## 界面与动效检查点
+
+- [ ] 使用隔离档案打开 Agent 和 Work，检查目录、身份、模型以及无模型时的操作。默认路径不执行外部客户端。
+- [ ] 在宽屏、窄屏、无色、tmux 和 screen 中检查中文输入、粘贴、光标、缩放、停止和退出。
+- [ ] 检查左右分栏滚动、鼠标选字切换、按下后缩放、重复点选审批选项和退出后的终端恢复。
+- [ ] 逐项验证命令、文件、问题卡、计划版本与拒绝理由，检查实际文件和模型收到的工具结果。
+- [ ] 验证工作台切换保留各自草稿，定位和预览不触发运行或验收。核对团队状态、工单和下游结果。
+
+在构建主程序后，指定 `KIANA_TEST_BIN` 指向刚构建的 `kiana`，运行以下回归。Python 用例使用临时目录和本机模拟模型。Rust 终端用例在 Unix PTY 上运行。单独测量启动速度时使用 `--ignored --nocapture` 并注明构建类型。
+
+```bash
+cargo test -p kiana-coding-agent --test u3_terminal
+python3 scripts/test_agent_tui.py
+python3 scripts/test_interaction_tui.py
+python3 scripts/test_terminal_mouse.py
+python3 scripts/test_work_navigation_tui.py
+python3 scripts/test_work_team_tui.py
+```

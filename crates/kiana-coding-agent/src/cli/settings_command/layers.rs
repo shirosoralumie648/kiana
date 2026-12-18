@@ -1,3 +1,5 @@
+//! 让单层键查询沿用合并设置的可见性约束。不可见层同时隐藏值、来源文件和指纹。
+
 use kiana_config::settings::layers::ConfigLayerSource;
 use kiana_config::settings::{KeyValueInfo, SettingsManager, SettingsScope};
 

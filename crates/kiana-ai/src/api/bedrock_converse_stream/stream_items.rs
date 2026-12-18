@@ -1,3 +1,5 @@
+//! 按内容块索引拼接文本、推理和工具参数增量，把 Bedrock 停止原因映射为统一的消息状态。
+
 use super::failure::BedrockFailure;
 use crate::event_stream::AssistantMessageEventStream;
 use crate::models::calculate_cost;

@@ -1,0 +1,115 @@
+{
+  "modelSha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+  "serverSha256": "7fbed04a826c9c36a3513941e5caaa70641afa0cafb5c6a8aa541e08bc266f04",
+  "context": 24576,
+  "runs": {
+    "test19-answers": {
+      "kianaSha256": "9660352937eec495f319fcac18e90feacb738ed983c8249b3390cd247c791e8a",
+      "maxTurns": 12,
+      "logSha256": "e538d0386cb771c31f2265f4a288860fd8d1fe57a343775f1ca737b3378e5b10",
+      "probeSha256": "308347bde94d1a884e80d4e8a758c19ec9afa8884d0ad53e484a47f800f91e41",
+      "exactJson": false,
+      "cliRequests": 10,
+      "checks": 20,
+      "failed": [
+        "short.direct.1.answer",
+        "short.project.1.accepted",
+        "short.project.1.bound",
+        "short.project.1.answer"
+      ],
+      "cases": {
+        "short.direct.1": {
+          "exit": 0,
+          "requests": 3,
+          "observedTools": [
+            "ls",
+            "read"
+          ],
+          "elapsedMs": 104452,
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "fileSeen": true,
+            "bound": true,
+            "answer": false,
+            "private": true,
+            "noModel": true
+          },
+          "replyObservation": {
+            "code": 0,
+            "chars": 206,
+            "numberPresent": true
+          }
+        },
+        "short.project.1": {
+          "exit": 1,
+          "requests": 7,
+          "observedTools": [
+            "ls",
+            "read"
+          ],
+          "elapsedMs": 148690,
+          "plannerRequests": 1,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": false,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "fileSeen": true,
+            "bound": false,
+            "answer": false,
+            "private": true,
+            "noModel": true
+          },
+          "replyObservation": {
+            "code": 1,
+            "chars": 0,
+            "numberPresent": false
+          }
+        }
+      },
+      "receipts": {
+        "short.direct.1": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "workerStatus": "success",
+          "workerTokens": 7875,
+          "toolCalls": 2,
+          "checks": "passed",
+          "escalated": false,
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ]
+        },
+        "short.project.1": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 2,
+          "workerStatus": "failed",
+          "stopReason": "token_capped",
+          "leadTokens": 588,
+          "workerTokens": 16501,
+          "toolCalls": 6,
+          "checks": "passed",
+          "escalated": false,
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ]
+        }
+      },
+      "supplementaryRequests": 0,
+      "cliElapsedMs": 253142
+    }
+  }
+}

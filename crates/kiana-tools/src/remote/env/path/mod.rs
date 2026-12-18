@@ -43,7 +43,7 @@ impl PathFlavor {
 #[cfg(test)]
 mod golden {
     //! 与 Node 的对拍表：`tests/fixtures/path_corpus.json` 由 Node 26 生成
-    //! （`process.cwd` 被覆盖为 `/cwd`，见 `spec/env-evals-durable-testing.md` §6.2 第 1 条、§8.3 第 1 条）。
+    //! （`process.cwd` 被覆盖为 `/cwd`，见 `docs/wiki/reference/spec/env-evals-durable-testing.md` §6.2 第 1 条、§8.3 第 1 条）。
     //!
     //! fixture 结构：`{ "cwd": "/cwd", "cases": [ { "flavor": "posix"|"win32",
     //! "kind": "<函数名>", "cases": [ { "args": [...], "expected": ... } ] } ] }`。

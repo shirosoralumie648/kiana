@@ -1,6 +1,6 @@
 //! `kiana doctor` 的进程级行为：只读、退出码与隐私边界。
 //!
-//! TS 没有 `doctor` 子命令；这些用例固定 `docs/guide/troubleshooting.md` 里描述的契约：
+//! TS 没有 `doctor` 子命令；这些用例固定 `docs/wiki/user/troubleshooting.md` 里描述的契约：
 //! 全部 `OK`/`WARN` 退出 0、任一 `FAIL` 退出 1、运行时不创建日志/会话目录、任何凭据
 //! 值都不出现在输出里。
 

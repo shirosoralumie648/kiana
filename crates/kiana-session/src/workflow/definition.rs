@@ -68,6 +68,48 @@ impl WorkflowDefinition {
         &self.source
     }
 
+    /// Collect static roles from executable nodes only. Inputs and arbitrary
+    /// metadata are untrusted and must not cause a charter to be issued.
+    pub(crate) fn work_roles(&self, reviewed: bool) -> Result<Vec<&str>, String> {
+        fn collect<'a>(
+            nodes: &'a [Node],
+            roles: &mut Vec<&'a str>,
+            reviewed: bool,
+        ) -> Result<usize, String> {
+            let mut comparisons = 0;
+            for node in nodes {
+                match &node.kind {
+                    NodeKind::Agent(agent) => roles.push(&agent.role),
+                    NodeKind::Fleet(fleet) => {
+                        if reviewed {
+                            fleet.validate_comparison()?;
+                            // Reserve a reviewer share for each comparison. A
+                            // reviewer cannot inherit a builder's write scope.
+                            roles.push("reviewer");
+                            comparisons += 1;
+                        }
+                        match &fleet.fan_out {
+                            FanOut::Members(members) => roles
+                                .extend(members.iter().map(|member| member.agent.role.as_str())),
+                            FanOut::Template(template) => roles.push(&template.member.agent.role),
+                        }
+                        if let Some(synthesizer) = &fleet.synthesizer_agent {
+                            roles.push(&synthesizer.agent.role);
+                        }
+                    }
+                    NodeKind::Loop(spec) => comparisons += collect(&spec.body, roles, reviewed)?,
+                    _ => {}
+                }
+            }
+            Ok(comparisons)
+        }
+        let mut roles = Vec::new();
+        if collect(&self.document.nodes, &mut roles, reviewed)? == 0 && reviewed {
+            return Err("Ultra-Work needs a fleet node with competing hypotheses.".into());
+        }
+        Ok(roles)
+    }
+
     /// Serializes the retained workflow document to JSON.
     pub fn to_json(&self) -> String {
         kiana_json::stringify_native_pretty(&self.source, 2)
@@ -194,6 +236,30 @@ pub(super) struct FleetSpec {
     #[serde(default)]
     pub aggregate: Aggregate,
     pub synthesizer_agent: Option<AgentMember>,
+}
+
+impl FleetSpec {
+    /// Reject incomplete comparisons before the first node (including earlier
+    /// commands) can run. The host rechecks resolved inputs at dispatch.
+    fn validate_comparison(&self) -> Result<(), String> {
+        let FanOut::Members(members) = &self.fan_out else {
+            return Err("Ultra-Work requires a static list of candidates.".into());
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        if self.aggregate == Aggregate::FirstPass
+            || members.len() < 2
+            || members.iter().any(|member| {
+                let field = |name: &str| member.inputs.as_ref()?.get(name)?.as_str().map(str::trim);
+                member.agent.retries != 0
+                    || !field("hypothesis")
+                        .is_some_and(|text| !text.is_empty() && seen.insert(text))
+                    || field("falsification").is_none_or(str::is_empty)
+            })
+        {
+            return Err("Ultra-Work requires at least two distinct hypotheses, each with a falsification check. Use aggregate all without automatic retries.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

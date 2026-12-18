@@ -53,6 +53,8 @@ fn evidence(seq: u64, arguments: JsonValue, output: JsonValue) -> WorkEvidence {
         output_sha256: sha256_json(&output),
         arguments: Some(arguments),
         output: Some(output),
+        args_artifact: None,
+        output_artifact: None,
         status: "succeeded".to_string(),
         host_builtin: Some(true),
         signed_receipt: None,

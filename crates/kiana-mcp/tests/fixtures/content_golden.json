@@ -5272,6 +5272,6 @@
  ],
  "excluded": {
   "count": 52,
-  "reason": "TS emits an LlmContent field whose runtime value is undefined/null (e.g. {type:\"image\"} without data, {type:\"text\"} without text). LlmContent::{Text{text:String},Image{data:String,mime_type:String}} cannot represent an absent/null field; see spec/telemetry-mcp.md §30.12 for the analogous `{uri, text: undefined}` deviation. Rust emits an empty string instead."
+  "reason": "TS emits an LlmContent field whose runtime value is undefined/null (e.g. {type:\"image\"} without data, {type:\"text\"} without text). LlmContent::{Text{text:String},Image{data:String,mime_type:String}} cannot represent an absent/null field; see docs/wiki/reference/spec/telemetry-mcp.md §30.12 for the analogous `{uri, text: undefined}` deviation. Rust emits an empty string instead."
  }
 }

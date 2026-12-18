@@ -6,13 +6,14 @@ mod startup;
 pub use operations::ServerResult;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use serde_json::Value;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +55,23 @@ impl ServerStatus {
     /// Extracts subprocess diagnostics from the last recorded server error, when available.
     pub fn process_diagnostics(&self) -> Option<ProcessDiagnostics> {
         self.last_error.as_ref()?.process_diagnostics()
+    }
+
+    /// Returns a stable wire status label for IDE and diagnostics surfaces.
+    pub fn status_label(&self) -> &'static str {
+        match self.state {
+            ServerState::Running => "ready",
+            ServerState::Indexing => "indexing",
+            ServerState::Starting => "starting",
+            ServerState::Stopped => "stopped",
+            ServerState::Backoff => "backoff",
+            ServerState::Failed => match self.last_error {
+                Some(LspError::ServerNotFound { .. } | LspError::ServerDisabled { .. }) => {
+                    "unavailable"
+                }
+                _ => "failed",
+            },
+        }
     }
 }
 
@@ -111,10 +129,75 @@ impl LspServerManager {
         self
     }
 
+    /// Returns the workspace root bound to this language-server manager.
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// Returns the static server configuration attached to this manager.
+    pub fn config(&self) -> &LspConfig {
+        &self.config
+    }
+
+    /// Returns a synchronous snapshot of all active server instances without spawning any server.
+    pub fn all_statuses_snapshot(&self) -> Vec<(ServerId, ServerStatus)> {
+        let mut servers = crate::lock_unpoisoned(&self.servers);
+        servers
+            .iter_mut()
+            .map(|(id, server)| {
+                server.refresh(self.policy.failure_cooldown);
+                (id.clone(), server.status())
+            })
+            .collect()
+    }
+
+    /// Returns a synchronous map of language/server labels to status strings
+    /// (`ready`, `indexing`, `starting`, `stopped`, `backoff`, `failed`, `unavailable`)
+    /// without starting or probing any servers.
+    pub fn status_labels_snapshot(&self) -> BTreeMap<String, &'static str> {
+        let mut merged: BTreeMap<String, ServerStatus> = BTreeMap::new();
+        let mut disabled_labels: Vec<String> = Vec::new();
+        for (name, config) in &self.config.servers {
+            let label = server_display_label(name, config);
+            if config.disabled {
+                disabled_labels.push(label);
+            } else {
+                merged
+                    .entry(label)
+                    .and_modify(|existing| {
+                        *existing = existing.clone().merge(ServerStatus::stopped());
+                    })
+                    .or_insert_with(ServerStatus::stopped);
+            }
+        }
+        {
+            let mut servers = crate::lock_unpoisoned(&self.servers);
+            for (id, server) in servers.iter_mut() {
+                server.refresh(self.policy.failure_cooldown);
+                let label = server_display_label(&id.name, &server.launch.config);
+                let next = server.status();
+                merged
+                    .entry(label)
+                    .and_modify(|existing| {
+                        *existing = existing.clone().merge(next.clone());
+                    })
+                    .or_insert(next);
+            }
+        }
+        let mut labels: BTreeMap<String, &'static str> = merged
+            .into_iter()
+            .map(|(label, status)| (label, status.status_label()))
+            .collect();
+        for label in disabled_labels {
+            labels.entry(label).or_insert("unavailable");
+        }
+        labels
+    }
+
     /// Reports the most available state and largest restart count across this server's roots.
     pub async fn status(&self, name: &str) -> Result<Option<ServerStatus>, LspError> {
         let mut status: Option<ServerStatus> = None;
-        for (key, server) in self.servers.lock().await.iter_mut() {
+        for (key, server) in crate::lock_unpoisoned(&self.servers).iter_mut() {
             if key.name == name {
                 server.refresh(self.policy.failure_cooldown);
                 let next = server.status();
@@ -177,9 +260,7 @@ impl LspServerManager {
     pub async fn shutdown_all(&self) -> Result<(), LspError> {
         let lifecycle = Arc::clone(&self.lifecycle).write_owned().await;
         let servers = Arc::clone(&self.servers);
-        let phases: Vec<_> = servers
-            .lock()
-            .await
+        let phases: Vec<_> = crate::lock_unpoisoned(&servers)
             .iter_mut()
             .map(|(key, server)| (key.clone(), server.stop()))
             .collect();
@@ -200,7 +281,7 @@ impl LspServerManager {
                     ))
                 });
                 if let Err(error) = &shutdown {
-                    servers.lock().await[&key].shutdown_error = Some(error.clone());
+                    crate::lock_unpoisoned(&servers)[&key].shutdown_error = Some(error.clone());
                 }
                 result = result.and(shutdown);
             }
@@ -239,7 +320,7 @@ impl LspServerManager {
     async fn ensure_server(&self, key: ServerId, launch: Launch) -> StartResult {
         let result = {
             let _lifecycle = self.lifecycle.read().await;
-            let mut servers = self.servers.lock().await;
+            let mut servers = crate::lock_unpoisoned(&self.servers);
             let active = servers
                 .entry(key.clone())
                 .or_insert_with(|| ActiveServer::new(launch.clone()));
@@ -326,6 +407,9 @@ impl ServerStatus {
         self
     }
 }
+
+mod label;
+use label::server_display_label;
 
 /// Identity of a configured language server instance within a project root.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]

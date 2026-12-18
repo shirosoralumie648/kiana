@@ -1,7 +1,7 @@
 //! `ModelConfig` / `ModelsConfigSchema` / `strip_json_comments` / `format_validation_path`。
 //!
 //! TS 源：`packages/coding-agent/src/core/model-config.ts`（219 行）。
-//! 规范：`spec/ca-config-models.md` §2.18、§4.3（models.json JSONC）、§8.3 第 3 条。
+//! 规范：`docs/wiki/reference/spec/ca-config-models.md` §2.18、§4.3（models.json JSONC）、§8.3 第 3 条。
 //!
 //! [`ModelConfig::load`] 保留 TypeBox 严格的单文件兼容行为，包括错误顺序与 8 条上限。
 //! Node IO 与 V8 语法文案也由现有 fixture 锁定。运行时在创建与刷新时使用
@@ -31,6 +31,7 @@ use kiana_ai::types::{ModelCost, ModelCostTier, ModelInputLimits, ModelInputModa
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod opencode;
 mod overlays;
 mod serde_fields;
 
@@ -247,6 +248,9 @@ pub struct ModelsJsonModel {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsJsonModelOverride {
+    /// Per-model adapter for gateways that serve multiple protocols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
     /// 展示名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -598,12 +602,8 @@ fn build_model_definition_schema() -> Value {
     VALUE.clone()
 }
 
-/// `ModelOverrideSchema`：modelOverrides 条目的 schema，没有任何 required。
-///
-/// `cost` 用 `Type.Partial(ModelCostSchema)`：只删掉**顶层** `required`，嵌套的 `tiers`
-/// 条目仍然要求四个费率字段齐全（fixture 的 `tiers missing` 用例锁定）。
+/// 逐字段覆盖。仅 cost 顶层允许部分填写，tiers 条目仍要求完整。
 fn model_override_schema() -> Value {
-    // `Type.Partial(ModelCostSchema)`：去掉顶层 required，其余形状不变。
     let mut cost = model_cost_schema().clone();
     if let Value::Object(map) = &mut cost {
         map.shift_remove("required");
@@ -611,6 +611,7 @@ fn model_override_schema() -> Value {
     object_schema(
         vec![
             ("name", string_schema(Some(1))),
+            ("api", string_schema(Some(1))),
             ("reasoning", boolean_schema()),
             ("thinkingLevelMap", thinking_level_map_schema().clone()),
             ("input", array_schema(model_input_modality_schema().clone())),
@@ -1064,6 +1065,8 @@ pub struct ModelConfig {
     diagnostics: Vec<ModelConfigDiagnostic>,
     composition_diagnostics: IndexMap<String, Vec<ModelConfigDiagnostic>>,
     sources: ModelSources,
+    /// Runtime-only fallback. The imported provider is absent from user overlays.
+    imported_catalog: Option<&'static str>,
 }
 
 impl ModelConfig {

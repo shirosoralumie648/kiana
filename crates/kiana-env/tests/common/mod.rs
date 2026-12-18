@@ -1,7 +1,7 @@
 //! 黑盒测试的公共工具：启动构建出的 `kiana-env` 二进制、读握手行、按帧收发。
 //!
 //! 只用标准库 + `serde_json`（daemon 自己的依赖），不引入额外 dev-dependency。
-//! 帧格式见 `crates/kiana-env/docs/protocol.md`。
+//! 帧格式见 `crates/kiana-env/docs/wiki/reference/control-protocol-v3.md`。
 
 // 每个测试二进制只用到其中一部分帮助函数。
 #![allow(dead_code)]
@@ -28,7 +28,7 @@ pub const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 一帧（`docs/protocol.md`）。
+/// 一帧（`docs/wiki/reference/control-protocol-v3.md`）。
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub kind: u8,

@@ -1,3 +1,5 @@
+//! 组装 Bedrock 的区域、凭据和请求头，分开处理运行时配置与实际签名所需的值。
+
 use super::options::BedrockOptions;
 use crate::types::{ClientIdentity, Model, ProviderEnv, UserAgentMode};
 use crate::utils::identity::get_client_version;

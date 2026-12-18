@@ -3,7 +3,7 @@ use std::sync::{Mutex, MutexGuard};
 use kiana_core::paths::{PathInputOptions, resolve_path};
 
 // ===========================================================================
-// 逐字文案（`spec/ca-extensions.md` §3.5、§2.2.3）
+// 逐字文案（`docs/wiki/reference/spec/ca-extensions.md` §3.5、§2.2.3）
 // ===========================================================================
 
 /// `NotInitialized` 动作桩的【逐字】文案（`loader.ts:162`）。

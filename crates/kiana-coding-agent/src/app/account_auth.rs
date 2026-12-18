@@ -1,3 +1,5 @@
+//! 处理 Kiana 账号的登录、登出和状态查询，按调用环境选择交互方式和输出格式。
+
 use super::auth_dispatch::auth_command_settings;
 use crate::cli::args::Args;
 use crate::cli::auth_check::create_auth_check_model_runtime;

@@ -374,13 +374,15 @@ impl MemoryService {
             intents,
         };
         let summary = redact_secrets(reason);
-        let result = self
-            .authorize_write(&request)
-            .and_then(|()| self.store.clear_entries(&ids, &summary.text, now));
+        let result = self.authorize_write(&request).and_then(|()| {
+            self.store
+                .clear_entries(&ids, &summary.text, now, |report| {
+                    self.audit_forget(report, None, request.source, now, summary.replacements)
+                })
+        });
         match result {
             Ok(mut report) => {
                 *self.management_state() = ManagementState::default();
-                self.audit_forget(&report, None, request.source, now, summary.replacements)?;
                 report.redaction_summary.record(summary);
                 Ok(report)
             }

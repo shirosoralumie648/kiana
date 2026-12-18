@@ -1,7 +1,7 @@
-//! `core/timings.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
+//! `core/timings.ts` 的公开 API 测试（TS 无对应测试文件，按 `docs/wiki/reference/ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
 //! 格式黄金值来自 TS 参考实现的实测输出（`console.error` 的实参序列），见
-//! `spec/ca-resources.md` §2.3：
+//! `docs/wiki/reference/spec/ca-resources.md` §2.3：
 //! `\n--- Startup Timings: main ---\n  a: 0ms\n  b: 3ms\n  TOTAL: 3ms\n` + 29 个 `-` + `\n\n`。
 //!
 //! 时间值本身不可控，因此结构用正则断言；打印通道用真实的 fd 2 重定向验证。

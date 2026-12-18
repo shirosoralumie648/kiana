@@ -16,7 +16,7 @@
 //!
 //! # 在系统中的位置
 //!
-//! 位于依赖分层 L8（见 `docs/ARCHITECTURE_OVERVIEW.md` §2），只能依赖更低的层：
+//! 位于依赖分层 L8（见 `docs/wiki/reference/ARCHITECTURE_OVERVIEW.md` §2），只能依赖更低的层：
 //!
 //! - 契约来源：`kiana-ext-api` 提供 `ToolDefinition`、`ToolRenderers`、
 //!   `BashOperations` 等跨 crate 类型；`kiana-agent-core` 提供 `AgentTool` 和 agent

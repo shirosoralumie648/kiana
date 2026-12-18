@@ -13,7 +13,7 @@
 //! 下游：`output.rs` 的 `Output::control`（事件帧优先于命令的 bulk 输出）、`sys` 平台层
 //! （路径分隔符、文件身份、mtime）、`notify` crate（原生文件系统事件）。
 //! 对应 TS：`packages/durable/src/env/node-watch.ts` 的 `NodeFileWatcher`；协议语义见
-//! `spec/durable-rest.md` §2.24。
+//! `docs/wiki/reference/spec/durable-rest.md` §2.24。
 //!
 //! # 设计原因：为什么事件只当"重扫提示"
 //! 本模块的判定不依赖原生事件是否完整或逐文件：事件只用来尽快触发一次重扫，
@@ -321,7 +321,7 @@ impl FileWatcher<'_> {
     ///
     /// 只看 `Control::aborted`：普通取消会设置它。`Control::cancel(true)`（`{ mode: "kill" }`）
     /// 只设置 `killed`，本模块不读取该字段，因此 kill 模式不会让 watch 主循环退出；
-    /// `docs/protocol.md` 的取消一节只约定"watch 停止并返回 `{}`"，未单列 kill，调用方应使用普通取消。
+    /// `docs/wiki/reference/control-protocol-v3.md` 的取消一节只约定"watch 停止并返回 `{}`"，未单列 kill，调用方应使用普通取消。
     fn cancelled(&self) -> bool {
         self.control.aborted.load(Ordering::SeqCst)
     }

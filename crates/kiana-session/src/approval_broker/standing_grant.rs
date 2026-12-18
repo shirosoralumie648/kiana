@@ -1,3 +1,5 @@
+//! 管理有期限的授权及撤销结果。在可提供授权时保留撤销所需的范围和身份信息。
+
 use super::*;
 
 /// Outcome of an append-only standing grant revocation.

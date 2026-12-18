@@ -1,3 +1,5 @@
+//! 按命令类型和设置策略加载包管理所需配置，保留初始化诊断供调用方显示。
+
 use std::sync::{Arc, Mutex};
 
 use kiana_config::settings::load_policy::SettingsLoadPolicy;

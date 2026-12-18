@@ -625,38 +625,6 @@ pub(super) fn scoped_recovery_entries(
     }
 }
 
-/// 实际工作区的 revision：`git:<sha>`，有未提交改动时追加 `+dirty`。
-/// 无法读取 git（非仓库、git 不可用）时返回 `None`；调用方据此拒绝 Accepted。
-pub(super) async fn git_workspace_revision(workdir: &Path) -> Option<String> {
-    let head = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .await
-        .ok()?;
-    if !head.status.success() {
-        return None;
-    }
-    let commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
-    if commit.is_empty() {
-        return None;
-    }
-    let status = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(["status", "--porcelain"])
-        .output()
-        .await
-        .ok()?;
-    let dirty = status.status.success() && !status.stdout.is_empty();
-    Some(if dirty {
-        format!("git:{commit}+dirty")
-    } else {
-        format!("git:{commit}")
-    })
-}
-
 pub(super) fn work_store_subagent_error(
     error: crate::subagent::WorkStoreError,
 ) -> crate::subagent::SubagentError {
@@ -778,6 +746,8 @@ fn evidence_as_execution_requires_host_builtin_shell_provenance() {
             output_sha256: crate::subagent::result::sha256_json(&output),
             arguments: Some(arguments),
             output: Some(output),
+            args_artifact: None,
+            output_artifact: None,
             status: "succeeded".to_string(),
             host_builtin,
             signed_receipt: None,

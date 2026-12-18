@@ -1643,7 +1643,7 @@ pub fn create_abort_error() -> crate::error::AiError {
 /// （对应 TS 在 `new Promise` 里立即 reject），再用 `select!` 让取消与定时器赛跑。
 /// 唯一的错误是 `AbortError`；负延迟按 0 处理，小数毫秒向零截断为整毫秒
 /// （`Duration::from_millis` 只接受整数）。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定。
 #[allow(clippy::result_large_err)]
 async fn abortable_sleep(
     ms: f64,
@@ -1688,7 +1688,7 @@ async fn abortable_sleep(
 ///
 /// 本函数不设超时，也不主动取消已经发出的请求；这些由调用方的 HTTP 层负责。
 /// 注意取消**只在一次尝试失败之后**检查：signal 在首次请求前已中止时，首次请求仍会发出。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub async fn retry_provider_request<T, F, Fut>(
     mut request: F,

@@ -4,7 +4,7 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/branch-summary-message.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`BranchSummaryMessageComponent::new`]（message, markdown theme, outputPad）
 //! - `set_expanded` / `set_output_pad` / `Component::{render,invalidate}`
@@ -13,7 +13,7 @@
 //!
 //! 一条 `branchSummary` 消息（切换会话分支时生成的摘要）在转录区里的展示块。它不参与
 //! 分支切换逻辑，只把已经算好的 [`BranchSummaryMessage`] 渲染成可折叠卡片；消息来源与
-//! 调用时机由 `crate::interactive_mode::render` 负责（该文件按 message role 分派）。
+//! 宿主按消息角色选择相应的摘要组件。
 //!
 //! # 结构与交互
 //!

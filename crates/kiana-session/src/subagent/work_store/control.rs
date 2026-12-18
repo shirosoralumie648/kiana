@@ -1,3 +1,5 @@
+//! 把 Work 控制操作装入持久事务，在同一存储边界内检查运行身份并提交状态变化。
+
 use kiana_core::storage::{BoxError, SessionChange, Tx};
 
 use crate::work_d0::{
@@ -22,7 +24,14 @@ struct ControlTransaction<'a> {
 }
 
 enum ControlOperation {
+    Workflow(Box<super::WorkRecord>),
     Change(Box<WorkControlChange>),
+    VerifiedRun {
+        run_id: Option<String>,
+        accepted: bool,
+        suggestion: Option<kiana_session_core::work_protocol::partitions::MemoryCandidate>,
+        at_ms: u64,
+    },
     Verify {
         proof: WorkAcceptanceProof,
         at_ms: u64,
@@ -64,6 +73,56 @@ impl SessionChange for ControlTransaction<'_> {
         }
         let mut lifecycle = to_v3(header.state);
         let at_ms = match &self.operation {
+            ControlOperation::Workflow(run) => {
+                if !matches!(header.state, WorkLifecycle::Open | WorkLifecycle::Rejected)
+                    || header.active_run_id.is_some()
+                    || header.runs.contains_key(&run.run_id.0)
+                    || run.work_id != header.work_id
+                    || run.parent_session_id != self.owner
+                    || !run.is_terminal()
+                    || !header.control.can_start_run(run.updated_at_ms)
+                {
+                    return Err(CommitError::InvalidTransition(
+                        "The Work cannot receive this workflow result".into(),
+                    )
+                    .into());
+                }
+                super::append_record(&mut header, run)?;
+                header.control.finish_run();
+                super::mirror_tip(value, &header)?;
+                run.updated_at_ms
+            }
+            ControlOperation::VerifiedRun {
+                run_id,
+                accepted,
+                suggestion,
+                at_ms,
+            } => {
+                if lifecycle != WorkLifecycleV3::Submitted
+                    || header.active_run_id.is_some()
+                    || header.tip_run().map(|run| &run.run_id.0) != run_id.as_ref()
+                {
+                    return Err(CommitError::InvalidTransition(
+                        "Work changed before verification was committed".into(),
+                    )
+                    .into());
+                }
+                lifecycle = if *accepted {
+                    WorkLifecycleV3::Accepted
+                } else {
+                    WorkLifecycleV3::Rejected
+                };
+                if *accepted
+                    && let Some(candidate) = suggestion
+                    && !header
+                        .control
+                        .candidates
+                        .contains_key(&candidate.candidate_id)
+                {
+                    header.control.propose_memory_candidate(candidate.clone())?;
+                }
+                *at_ms
+            }
             ControlOperation::Change(change) => {
                 let active_run = header.active_run().map(|run| run.run_id.0.clone());
                 header
@@ -102,6 +161,36 @@ impl SessionChange for ControlTransaction<'_> {
 }
 
 impl DurableWorkStore {
+    /// Compare owner, epoch, revision and the terminal run in the same
+    /// transaction that records the verdict. A new submission can also be in
+    /// state Submitted, so a lifecycle-only comparison is insufficient.
+    pub(crate) async fn settle_verified_run(
+        &self,
+        owner: &str,
+        header: &WorkHeader,
+        decision: &crate::subagent::WorkAcceptanceDecision,
+        suggestion: Option<kiana_session_core::work_protocol::partitions::MemoryCandidate>,
+    ) -> Result<WorkHeader, CommitError> {
+        use crate::subagent::WorkVerdict;
+        if decision.work_id != header.work_id || decision.verdict == WorkVerdict::Unverified {
+            return Err(CommitError::InvalidTransition(
+                "Missing candidate verdict".into(),
+            ));
+        }
+        self.commit_control(
+            owner,
+            header,
+            ControlOperation::VerifiedRun {
+                run_id: decision.run_id.clone(),
+                accepted: decision.verdict == WorkVerdict::Accepted,
+                suggestion,
+                at_ms: self.clock.now_ms(),
+            },
+            None,
+        )
+        .await
+    }
+
     pub(crate) async fn apply_control(
         &self,
         owner: &str,
@@ -114,6 +203,23 @@ impl DurableWorkStore {
             header,
             ControlOperation::Change(Box::new(change)),
             before_publish,
+        )
+        .await
+    }
+
+    /// Workflows execute under a separate durable lease. Publish their
+    /// terminal and receipts atomically without submitting or accepting the Work.
+    pub(crate) async fn publish_workflow(
+        &self,
+        owner: &str,
+        header: &WorkHeader,
+        run: super::WorkRecord,
+    ) -> Result<WorkHeader, CommitError> {
+        self.commit_control(
+            owner,
+            header,
+            ControlOperation::Workflow(Box::new(run)),
+            None,
         )
         .await
     }

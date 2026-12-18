@@ -1,14 +1,14 @@
 //! 对应 core/extensions/types.ts 的公开契约。
 //! TS 源：packages/coding-agent/src/core/extensions/types.ts
 //!
-//! 本 crate 是扩展公开 API 的**唯一权威定义位置**（`ARCHITECTURE.md` §3.4/§3.5/§4.9）：
+//! 本 crate 是扩展公开 API 的**唯一权威定义位置**（`docs/wiki/reference/ARCHITECTURE.md` §3.4/§3.5/§4.9）：
 //! `kiana-tools`（L8）、`kiana-extensions`（L9）、`kiana-resources`（L10）、`kiana-session`（L11）、
 //! `kiana-interactive`（L12）、`kiana-server`、`kiana-coding-agent` 都从这里 import，不得定义第二份。
 //!
 //! 本 crate 声明扩展契约并提供可供宿主接入的通用能力与 UI 边界。
 //! Loader、runner、事件派发与运行时适配由下游实现。
 //!
-//! # 两个 future 别名（`ARCHITECTURE.md` §4.2）
+//! # 两个 future 别名（`docs/wiki/reference/ARCHITECTURE.md` §4.2）
 //!
 //! - [`BoxFuture`]（`Send`）：跨进 `kiana-tools`/`kiana-session` 的回调使用
 //!   （`kiana-agent-core` 的 `AgentToolExecute` 要求 `Send`）。
@@ -21,14 +21,14 @@
 //!
 //! # 命名
 //!
-//! TS 的 `ExtensionUIContext` 在 Rust 里是 trait [`ui::ExtensionUiContext`]（`ARCHITECTURE.md`
+//! TS 的 `ExtensionUIContext` 在 Rust 里是 trait [`ui::ExtensionUiContext`]（`docs/wiki/reference/ARCHITECTURE.md`
 //! §5.2 的冻结名）。所有 TS 接口的字段名经 `#[serde(rename_all = "camelCase")]` 保留线上 JSON 名。
 //!
 //! # 为什么需要这个 crate
 //!
 //! `types.ts` 被工具实现、扩展运行时、资源加载、会话与 UI 同时引用，而这些实现在 Rust 里
 //! 分属 L8–L13 的不同 crate。若类型跟着实现走，任一 crate 想使用另一层的类型就得反向依赖，
-//! 立刻成环（`ARCHITECTURE.md` §3.4 把它描述为 22 文件类型 SCC）。把声明集中到 L7 的独立
+//! 立刻成环（`docs/wiki/reference/ARCHITECTURE.md` §3.4 把它描述为 22 文件类型 SCC）。把声明集中到 L7 的独立
 //! crate、让所有实现层统一**向下**依赖，是打破该 SCC 的方式。配套的不变式见 §3.5：同一个符号
 //! 在整个 workspace 只能有一个 `struct`/`enum`/`trait` 定义，下游需要时只能 `pub use`。
 //!
@@ -93,14 +93,14 @@
 //!   `unwrap()`/`expect()`/`panic!`。能力门控通过 [`ExtensionApiError`] 返回结构化错误。
 //! - 线上 JSON 是冻结契约：字段名由 `camelCase` 重命名与逐字段 `rename` 决定；`f64` 字段必须经
 //!   私有 `js_number` 辅助按 ECMAScript `Number::toString` 写出（`NaN`/`±Inf` → `null`，
-//!   `-0` → `0`），不能改用 serde 默认数字格式（`ARCHITECTURE.md` §4.3）。
+//!   `-0` → `0`），不能改用 serde 默认数字格式（`docs/wiki/reference/ARCHITECTURE.md` §4.3）。
 //! - 结构体字段顺序是 TS 声明顺序，但不总是 JS 可见键序：`kiana-extensions` 的 `ts_event_json`
 //!   会对 `tool_call`/`tool_result`/`turn_end`/`agent_before_settle`/`before_agent_start`/
 //!   `provider_stream_event` 这几类事件重排；其余事件与结构体按字段声明顺序序列化。
 //! - 两个 future 别名不能互换：需要 `Send` 的边界（[`crate::tool_types::ToolDefinitionExecute`]
 //!   与 `kiana-agent-core` 的 `AgentToolExecute`）只能用 [`BoxFuture`]；返回值含 `!Send` TUI
 //!   组件的 UI 方法只能用 [`LocalBoxFuture`]。选错是编译期错误，不会在运行期暴露。
-//! - `ARCHITECTURE.md` §4.9 把 `types.rs`、`tool_types.rs`、`tool_result.rs`、`events.rs`、
+//! - `docs/wiki/reference/ARCHITECTURE.md` §4.9 把 `types.rs`、`tool_types.rs`、`tool_result.rs`、`events.rs`、
 //!   `system_prompt.rs`、`ui.rs` 列为冻结契约，公开签名只有架构者能改；改动会波及上面全部
 //!   下游 crate，并可能改变扩展作者看到的 JSON。
 //!
@@ -118,7 +118,7 @@
 //! 守卫与 41 个事件名，`js_number_contracts.rs` 钉住 JS 数字文本。
 
 // 回调类型是一一对应 TS 签名的直接表达；拆成中间别名只会分散契约定义。局部例外理由见
-// ARCHITECTURE.md §4.10（`clippy::type_complexity` 于回调别名）。
+// docs/wiki/reference/ARCHITECTURE.md §4.10（`clippy::type_complexity` 于回调别名）。
 #![allow(clippy::type_complexity)]
 
 use std::future::Future;
@@ -136,7 +136,7 @@ pub mod tool_types;
 pub mod types;
 pub mod ui;
 
-/// `f64` 字段的 serde 辅助（ARCHITECTURE.md §4.3 的 JS 数字格式）。
+/// `f64` 字段的 serde 辅助（docs/wiki/reference/ARCHITECTURE.md §4.3 的 JS 数字格式）。
 mod js_number;
 
 /// `Send` 的 boxed future：跨进 `kiana-tools`/`kiana-session` 的回调

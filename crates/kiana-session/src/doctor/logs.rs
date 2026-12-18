@@ -1,3 +1,5 @@
+//! 限制每个日志文件的读取量与保留行数，诊断导出只读取符合条件的普通文件。
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;

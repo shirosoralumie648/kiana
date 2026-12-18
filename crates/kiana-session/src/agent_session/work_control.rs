@@ -1,6 +1,18 @@
+//! 将会话拥有的 Work 记录投影到作用域快照，控制状态变化后使旧快照失效。
+
 use super::*;
 
 impl AgentSession {
+    /// 返回某个 Work 的最新 Project PM 阶段。读取完整分支中的账本回执，避免从
+    /// Home 切回 Work 后因前台投影过滤而把阶段误判为 1。
+    pub(crate) fn project_report(
+        &self,
+        header: &crate::subagent::work_store::WorkHeader,
+    ) -> Option<crate::work_context::ProjectReport> {
+        self.core
+            .with_session(|manager| crate::work_context::project_report(manager, header))
+    }
+
     pub(crate) fn invalidate_work_control_scope(&self) {
         self.core.invalidate_work_scope();
     }
@@ -9,11 +21,8 @@ impl AgentSession {
     pub async fn work_headers(
         &self,
     ) -> Result<Vec<crate::subagent::work_store::WorkHeader>, String> {
-        let Some(store) = self.durable_work_store() else {
-            return Err("Work ledger is not enabled for this session.".to_string());
-        };
-        store
-            .list_work_headers(&self.session_id())
+        self.work_engine()
+            .list()
             .await
             .map_err(|error| error.to_string())
     }
@@ -88,6 +97,9 @@ pub(super) fn attach_worker(
         request.work_id,
         &request.run_id,
     );
+    if let Some(control) = control.as_ref() {
+        let _ = runtime.work_control.set(Arc::clone(control));
+    }
     if control.is_some() || sink.is_some() {
         runtime.set_on_agent_ready(Arc::new(move |agent| {
             if let Some(control) = &control {
@@ -97,5 +109,147 @@ pub(super) fn attach_worker(
                 sink.attach_worker_agent(agent);
             }
         }));
+    }
+}
+
+impl Core {
+    pub(super) async fn attach_work_projection(
+        &self,
+        context: &mut AgentContext,
+        model: &Model,
+        scoped: &crate::work_context::ScopedProjection,
+    ) {
+        let before = context.messages.len();
+        self.attach_active_work_context(context, scoped.work_id, scoped.work_uid.as_deref())
+            .await;
+        if self.on_pm_home() {
+            self.attach_personal_recall(context, model);
+            // A provider interprets a trailing user-role attachment as a new
+            // instruction, even after a successful tool result. Keep the
+            // current question and its entire tool exchange together at the end.
+            let added = context.messages.len() - before;
+            if added != 0
+                && self.in_personal_workspace()
+                && let Some(input) = context.messages[..before]
+                    .iter()
+                    .rposition(|m| matches!(m, AgentMessage::Standard(Message::User(_))))
+            {
+                context.messages[input..].rotate_right(added);
+            }
+        }
+    }
+
+    fn attach_home_summary(
+        &self,
+        context: &mut AgentContext,
+        headers: Vec<crate::subagent::work_store::WorkHeader>,
+        view: Option<&crate::personal_home::portfolio::DeskView>,
+    ) {
+        let engagement = self.settings_manager.get_work_engagement_settings();
+        let attachment = self.with_session(|manager| {
+            crate::work_context::home_attachment(headers, manager, engagement, view)
+        });
+        context
+            .messages
+            .push(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text(attachment),
+                timestamp: now_ms(),
+            })));
+    }
+
+    /// 在请求副本中使用与状态查询相同的账本视图。摘要缺失时保留原有作用域。
+    async fn attach_active_work_context(
+        &self,
+        context: &mut AgentContext,
+        active_work: Option<crate::subagent::WorkId>,
+        active_uid: Option<&str>,
+    ) {
+        let home = active_work.is_none() && active_uid.is_none() && self.on_pm_home();
+        if !home && active_work.is_none() && active_uid.is_none() {
+            return;
+        }
+        let desk = if home { self.desk_view() } else { None };
+        if desk.as_ref().is_some_and(|v| v.topic.is_some()) {
+            // A personal topic, agenda or device request has its own scope. Do
+            // not mix in Work headers, reviewed checks or account notes.
+            self.attach_home_summary(context, Vec::new(), desk.as_ref());
+            return;
+        }
+        let Some(continuity) = self.continuity.as_ref() else {
+            return;
+        };
+        let Some(store) = continuity.work_store() else {
+            return;
+        };
+        let session_id = self.session_id();
+        let records = match crate::work_engine::records::read_records(store, &session_id).await {
+            Ok(records) => records,
+            Err(error) => {
+                continuity.push_diagnostic(format!("active Work context is unavailable: {error}"));
+                return;
+            }
+        };
+        if let Some(reviewed) = self.reviewed_pm_checks() {
+            context
+                .messages
+                .push(AgentMessage::Standard(Message::User(UserMessage {
+                    role: UserRole::User,
+                    content: UserContent::Text(reviewed),
+                    timestamp: now_ms(),
+                })));
+        }
+        if home {
+            if let Some(history) = self.pm_history() {
+                context
+                    .messages
+                    .push(AgentMessage::Standard(Message::User(UserMessage {
+                        role: UserRole::User,
+                        content: UserContent::Text(history),
+                        timestamp: now_ms(),
+                    })));
+            }
+            let headers = records
+                .iter()
+                .filter(|record| record.is_writable_by(&session_id))
+                .filter_map(|record| record.projected_header())
+                .collect();
+            // Reports are written while a Work is focused. Read the branch's
+            // bounded custom receipts directly so returning to Home can still
+            // show the latest phase without importing that Work's transcript.
+            self.attach_home_summary(context, headers, desk.as_ref());
+            return;
+        }
+        let Some(record) = records.into_iter().find(|record| {
+            active_uid.is_none_or(|uid| record.uid.as_str() == uid)
+                && active_work
+                    .is_none_or(|id| record.legacy.as_ref().is_some_and(|w| w.work_id == id))
+        }) else {
+            return;
+        };
+        let text = if let Some(header) = record.projected_header() {
+            if self.is_pm() && record.is_writable_by(&session_id) {
+                self.board_attachment(&header)
+            } else {
+                match header.tip_run() {
+                    Some(run) => {
+                        crate::work_context::work_context_attachment_with_header(run, Some(&header))
+                    }
+                    None => crate::work_context::work_header_attachment(&header),
+                }
+            }
+        } else if let Some(current) = record.current.as_ref() {
+            crate::work_context::current_work_attachment(current)
+        } else {
+            return;
+        };
+        // P2/D4：Work 内容是 user_data，不提升为 system。
+        context
+            .messages
+            .push(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text(text),
+                timestamp: now_ms(),
+            })));
     }
 }

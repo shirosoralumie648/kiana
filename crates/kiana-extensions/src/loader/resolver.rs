@@ -1,4 +1,4 @@
-//! 模块解析：Node ESM + jiti 顺序（`spec/design-extension-runtime.md` §3.8），`oxc_resolver` 驱动。
+//! 模块解析：Node ESM + jiti 顺序（`docs/wiki/reference/spec/design-extension-runtime.md` §3.8），`oxc_resolver` 驱动。
 //!
 //! 解析顺序（§3.8；与 jiti 2.7 的实测顺序逐条对齐）：
 //!

@@ -82,7 +82,7 @@
 //!
 //! # 注意事项
 //!
-//! - 常量与字段顺序是协议契约（spec/ai-auth.md §2.11），包括授权 URL 的参数顺序与
+//! - 常量与字段顺序是协议契约（docs/wiki/reference/spec/ai-auth.md §2.11），包括授权 URL 的参数顺序与
 //!   token 表单的键顺序；改动会让差分测试失败。
 //! - access token 只被当作字符串放进 `ModelAuth::api_key`；本模块不验证 JWT 签名，
 //!   解码 claim 只是为了拿到 `accountId`（token 来自 TLS 保护的服务端响应）。

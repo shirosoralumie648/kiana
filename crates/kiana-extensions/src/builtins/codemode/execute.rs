@@ -12,7 +12,7 @@
 //!   → `truncate_output` → `save_images` → `join_adjacent_text` → 头部 → 字节与行数兜底检查。
 //!
 //!   后两步不可交换：截断发生在插入图片路径标签之前，保证“已保存到 `<path>`”的路径不会被
-//!   token 预算截掉（`spec/ca-builtin-extensions.md` §2.12.11 的“顺序要点”）。
+//!   token 预算截掉（`docs/wiki/reference/spec/ca-builtin-extensions.md` §2.12.11 的“顺序要点”）。
 //!
 //! # 这个文件负责什么
 //!

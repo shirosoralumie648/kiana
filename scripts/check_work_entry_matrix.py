@@ -8,7 +8,7 @@ import re
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_PLAN = ROOT / "docs/plans/plan/v2/WP15-commands-tui.v2.md"
+DEFAULT_PLAN = ROOT / "docs/wiki/reference/work-command-matrix.md"
 PHASE = r"S[1-6]"
 AC = r"AC(?:0[1-9]|[12][0-9]|3[0-6])"
 DOC_REFERENCE = re.compile(r"(?:WP2[123]|M3[01]|模块 3[01])\s+(?:§\d+(?:\.\d+)*|D\d+[A-Z]?)")

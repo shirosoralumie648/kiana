@@ -53,13 +53,13 @@ export type SessionMode =
 
 /** Convenience settings for deriving permission mode, sandbox mode, and web fetch rules. */
 export interface CapabilitiesConfig {
-  /** Declares whether workspace reads are expected. The SDK's policy derivation does not inspect this field. */
+  /** Workspace read access is required. Setting false fails configuration validation. */
   readWorkspace?: boolean;
   /** Selects edit permissions and a writable workspace when no explicit modes are provided. */
   writeWorkspace?: boolean;
-  /** Selects workspace permissions and a writable sandbox when no explicit modes are provided. */
+  /** Requires writeWorkspace. Selects workspace permissions and a writable sandbox by default. */
   execute?: boolean;
-  /** Keeps the SDK from adding its default denial rule for `web_fetch`. */
+  /** Skips default web_fetch and web_search deny rules. Does not isolate subprocess networking. */
   network?: boolean;
 }
 
@@ -230,9 +230,27 @@ function resolveCapabilities(options: KianaOptions): ResolvedConfig {
     options.permissionMode === undefined ? "read-only" : options.permissionMode;
   let sandbox = options.sandbox;
   const permissionDeny = [...(options.permissionDeny ?? [])];
+  const mode = options.session;
+  if (mode !== undefined) {
+    if (!mode || !["continue", "resume", "fork", "no-session", "ephemeral"].includes(mode.type)) {
+      throw new KianaConfigError("session", "unsupported session mode");
+    }
+    if (mode.type === "resume" || mode.type === "fork") {
+      if (typeof mode.session !== "string" || !mode.session.trim()) {
+        throw new KianaConfigError("session", "resume and fork require a non-empty session target");
+      }
+    } else if ("session" in mode) {
+      throw new KianaConfigError("session", "a target is only valid for resume or fork");
+    }
+  }
 
   if (options.capabilities) {
     const caps = options.capabilities;
+    if (caps.readWorkspace === false || (caps.execute && !caps.writeWorkspace)) {
+      throw new KianaConfigError(
+        "capabilities", "workspace read access is required and execution requires workspace write access",
+      );
+    }
     if (options.permissionMode === undefined) {
       if (caps.execute) {
         permissionMode = "workspace";
@@ -245,8 +263,10 @@ function resolveCapabilities(options: KianaOptions): ResolvedConfig {
     if (sandbox === undefined) {
       sandbox = caps.writeWorkspace || caps.execute ? "workspace-write" : "read-only";
     }
-    if (!caps.network && !permissionDeny.includes("tool:web_fetch")) {
-      permissionDeny.push("tool:web_fetch");
+    if (!caps.network) {
+      for (const rule of ["tool:web_fetch", "tool:web_search"]) {
+        if (!permissionDeny.includes(rule)) permissionDeny.push(rule);
+      }
     }
   }
   return { executable, permissionMode, sandbox, permissionDeny };

@@ -286,7 +286,7 @@ pub fn redact_url(value: &str) -> String {
     // 这样 `a:b:https://…`、`a:a:a:…:https://…` 都能剥掉全部外层前缀（迭代扫描，
     // 嵌套层数不会造成递归）。
     //
-    // 与 `spec/ca-resources.md` §2.13.2 的有意差异：spec 的单层正则会把这些多级前缀
+    // 与 `docs/wiki/reference/spec/ca-resources.md` §2.13.2 的有意差异：spec 的单层正则会把这些多级前缀
     // 当成 WHATWG 不透明 URL 原样返回（凭据不脱敏）。bug report 会上传原始字符串，
     // 这里选择多脱敏一层；测试 `multi_level_scheme_prefixes_are_redacted` 锁定该行为。
     if let Some(start) = nested_url_start(value) {

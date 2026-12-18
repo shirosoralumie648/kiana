@@ -2,7 +2,7 @@
 //!
 //! TS 对应物：`packages/coding-agent/src/core/extensions/runner.ts` 的 `createContext`、
 //! `createToolContext`、`createCommandContext`（`ca-extensions.md` §2.3.10、
-//! `design-extension-runtime.md` §4.4/§5.2–§5.3、`ARCHITECTURE.md` §4.9）。
+//! `design-extension-runtime.md` §4.4/§5.2–§5.3、`docs/wiki/reference/ARCHITECTURE.md` §4.9）。
 //!
 //! # 合并契约（`runner-core` 在本单元之后合并）
 //!
@@ -32,7 +32,7 @@
 //!   `__kiana_ctx_make_ui(handle)`。桥未安装时：无 UI（no-op）返回与 `noOpUIContext` 等价的 JS
 //!   对象；有 UI 则抛错（宁可显式失败，也不要静默吞掉对话框）。
 //! - `ctx.signal` 是**真正的 AbortSignal**（原型是引擎的 `AbortSignal.prototype`，`instanceof`
-//!   与 `AbortSignal.any()` 都成立）。宿主用 `CancellationToken`（`ARCHITECTURE.md` §4.2）表达
+//!   与 `AbortSignal.any()` 都成立）。宿主用 `CancellationToken`（`docs/wiki/reference/ARCHITECTURE.md` §4.2）表达
 //!   信号，同一个 token 复用同一个 JS 对象；`aborted`/`reason` 读取时同步查询 token，监听器
 //!   由 16 ms 轮询转发（只在存在 `abort` 监听器时运行，abort 或退订后立即停止）。
 //! - 命令方法的 `withSession(ctx)` 通过回调桥执行：宿主**等待** JS 回调的 Promise 结束，
@@ -1729,7 +1729,7 @@ fn js_callback_id<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> EngineResu
 /// `options.signal`（任意 JS `AbortSignal`）→ 宿主 `CancellationToken` 句柄。
 ///
 /// TS 把调用方的 signal 原样转交给宿主；Rust 侧用 `CancellationToken` 表达
-/// （`ARCHITECTURE.md` §4.2），因此在 JS 线程上登记 token 并挂一个 abort 监听器：signal
+/// （`docs/wiki/reference/ARCHITECTURE.md` §4.2），因此在 JS 线程上登记 token 并挂一个 abort 监听器：signal
 /// 中止时取消 token。已经中止的 signal 立即取消。
 ///
 /// 每个调用都新建 token 并登记，而 `SIGNAL_HANDLES` 没有注销路径，所以反复传入新的

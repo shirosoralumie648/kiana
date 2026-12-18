@@ -16,7 +16,7 @@ use super::js_values::{js_error_from_ctx, json_value, value_to_json};
 
 thread_local! {
     /// 当前线程登记的引擎（按安装顺序，末尾是当前引擎）。`Rc` 保证引擎地址稳定；
-    /// 本 crate 必须跑在单线程 `LocalSet` 上（`ARCHITECTURE.md` §4.2）。
+    /// 本 crate 必须跑在单线程 `LocalSet` 上（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
     ///
     /// 登记用 `Weak`：强引用只由装配方（`Generation`/`ExtensionHost`）持有，登记本身不
     /// 延长 JS 堆的生命周期。已销毁的登记由 [`current_engine`] 惰性剔除，因此同一线程上
@@ -237,7 +237,7 @@ impl JsCallback {
     /// future 只持有 `oneshot::Receiver`（`Send`）。
     ///
     /// `ToolDefinitionExecute` / `VirtualModelRouteFn` 的返回值要求 `Send`
-    /// （`ARCHITECTURE.md` §4.2），而 `Persistent`/`JsEngine` 是 `!Send`；调用方必须在
+    /// （`docs/wiki/reference/ARCHITECTURE.md` §4.2），而 `Persistent`/`JsEngine` 是 `!Send`；调用方必须在
     /// `kiana-extensions` 的单线程 `LocalSet` 上轮询（本 crate 的既定运行方式）。
     pub(super) async fn call_async_send(
         &self,

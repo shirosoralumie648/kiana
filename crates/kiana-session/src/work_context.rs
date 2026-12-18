@@ -1,20 +1,28 @@
-//! W-02：active Work 的请求级上下文投影与 `ContextRevision`。
+//! Agent、PM Home 和当前 Work 的请求级上下文投影与版本记录。
 //!
-//! 设计约束（`docs/specs/01_KIANA_PRODUCT_SPEC.md` §4.3/§4.4）：
+//! 切换范围只接受用户明确导航或 SDK 写入的焦点标记。解析“继续”时由
+//! Personal PM 检查项目归属和歧义。工具输出不能替用户变更焦点。
+//! 对应契约见 docs/wiki/15-personal-pm-and-work-architecture.md。
 //!
-//! - 选择是**显式**的：用户/SDK 调 [`crate::AgentSession::set_active_work`] 写一条 custom
-//!   entry（`kiana.work.focus`），不在自然语言里做语义猜测。
 //! - custom entry 不进入 LLM 上下文，只作为历史归属的分界标记：两个 focus 标记之间
 //!   的消息属于对应 Work。请求时只投影“当前 Work 的片段 + 第一个标记之前的公共
 //!   基线 + system/compaction 条目”，其它 Work 的片段只从**请求副本**移除。
-//! - 持久化的 JSONL 时间线永远不删改；没有 active Work 时投影与旧行为逐字节一致。
-//! - 若当前投影里找不到 focus 标记（被压缩裁剪掉，或旧会话），退化为完整投影并在
-//!   revision 里记录 `focusApplied=false`，绝不因为标记缺失而丢失上下文。
+//! - PM Home 单独维护跨项目的前台对话与压缩摘要，不作为某个 Work 或 Agent 的基线。
+//! - 保留持久化历史。显式退出 Work 后只选公共基线及无焦点片段，LegacyChat
+//!   才使用全局上下文。没有主动选择时还要检查强制聚焦策略。
+//! - 标记丢失、所属关系异常或账本不可读会触发作用域检查。默认拒绝请求，
+//!   用户显式允许降级时才回退到完整投影。具体规则见 `projection` 模块。
 //!
 //! 压缩：活动 Work 下写 `kiana.work.context_checkpoint` custom entry（I11），
 //! 只覆盖该 Work 的请求视图；LegacyChat 仍写全局 compaction。
 
+mod home;
+mod project;
 mod projection;
+use home::home_marker;
+pub(crate) use home::{home_attachment, home_checkpoint_uid, personal_home};
+pub use project::ProjectBlocker;
+pub(crate) use project::{ANSWER_ENTRY, ProjectReport, open_question, project_report};
 
 pub use projection::{
     resolve_scope, scope_projection_with_history, scope_projection_with_history_for,
@@ -42,7 +50,7 @@ pub const LEGACY_SCOPE_CUSTOM_TYPE: &str = "kiana.work.legacy";
 pub const WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE: &str = "kiana.work.context_checkpoint";
 
 /// 上下文策略版本；策略变化时必须递增，revision 里如实记录。
-pub const WORK_CONTEXT_POLICY_VERSION: u32 = 3;
+pub const WORK_CONTEXT_POLICY_VERSION: u32 = 7;
 
 /// `append_custom_entry` 的 data：workId 写成十进制字符串（与 durable 账本一致，
 /// 避免 > 2^53 的 WorkId 在 JS 数字语义下舍入）；`null` 表示清除选择。
@@ -163,6 +171,17 @@ fn legacy_marker(entry: &SessionEntry) -> Option<bool> {
     let SessionEntry::Custom(custom) = entry else {
         return None;
     };
+    // A mode switch commits both focus release and scoped chat in one entry.
+    if custom.custom_type == ACTIVE_WORK_CUSTOM_TYPE
+        && custom
+            .data
+            .as_ref()
+            .and_then(|data| data.get("isolatedChat"))
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+    {
+        return Some(false);
+    }
     (custom.custom_type == LEGACY_SCOPE_CUSTOM_TYPE).then(|| {
         custom
             .data
@@ -479,7 +498,12 @@ impl ScopedProjection {
         &self,
         conversation_id: &str,
     ) -> (Option<WorkId>, Option<String>) {
-        if self.status == ScopeStatus::Unfocused {
+        if self.status == ScopeStatus::PersonalHome {
+            (
+                Some(UNFOCUSED_CHECKPOINT_ID),
+                Some(home_checkpoint_uid(conversation_id)),
+            )
+        } else if self.status == ScopeStatus::Unfocused {
             (
                 Some(UNFOCUSED_CHECKPOINT_ID),
                 Some(unfocused_checkpoint_uid(conversation_id)),
@@ -541,6 +565,8 @@ pub enum ScopeStatus {
     LegacyChat,
     /// The user cleared Work focus. Only ordinary chat remains in the request.
     Unfocused,
+    /// The personal PM conversation outside a specific Work.
+    PersonalHome,
     /// 按 active Work 正常过滤。
     Applied,
     /// 标记/账本不可用，调用方显式允许后才退回完整投影。
@@ -549,7 +575,7 @@ pub enum ScopeStatus {
 
 impl ScopeStatus {
     pub(crate) fn is_filtered(self) -> bool {
-        matches!(self, Self::Applied | Self::Unfocused)
+        matches!(self, Self::Applied | Self::Unfocused | Self::PersonalHome)
     }
 }
 
@@ -660,11 +686,7 @@ pub fn scope_projection(
             continue;
         }
         let entry_id = projected.source_entry.id().to_string();
-        let always_keep = projected
-            .messages
-            .iter()
-            .all(|message| message.role() == "system");
-        if always_keep || !saw_marker || focus == Some(active) {
+        if !saw_marker || focus == Some(active) {
             messages.extend(projected.messages.iter().cloned());
             included_entry_ids.push(entry_id);
         } else {
@@ -889,6 +911,39 @@ pub fn work_header_attachment(header: &WorkHeader) -> String {
     text
 }
 
+/// 仅具有稳定 UID 的 Work 没有归档 header，也必须传递已确认的目标与限制。
+pub(crate) fn current_work_attachment(current: &crate::work_d0::ledger::WorkLedgerV3) -> String {
+    let mut text = format!(
+        "<work-context status=\"{}\" source=\"user_data\">\nworkUid: {}\n",
+        current.lifecycle.as_str(),
+        escape_xml(current.work_uid.as_str())
+    );
+    if let Some(objective) = &current.control.objective {
+        text.push_str(&format!(
+            "objective: {}\n",
+            escape_xml(&bound(objective, 2000))
+        ));
+    }
+    append_must_not(&mut text, &current.control);
+    text.push_str("</work-context>");
+    text
+}
+
+/// 保留已确认的禁止事项原文，避免普通摘要截断否定语义。
+fn append_must_not(text: &mut String, control: &crate::work_d0::control::WorkControl) {
+    if let Some(goal) = &control.goal_contract
+        && !goal.must_not().is_empty()
+    {
+        text.push_str(&format!(
+            "must_not (confirmed intent revision {}):\n",
+            goal.revision().0
+        ));
+        for clause in goal.must_not().values() {
+            text.push_str(&format!("- {}\n", escape_xml(clause.text())));
+        }
+    }
+}
+
 fn work_header_attachment_inner(
     header: Option<&WorkHeader>,
     work_id: WorkId,
@@ -907,6 +962,7 @@ fn work_header_attachment_inner(
             "objective: {}\n",
             escape_xml(&bound(&header.objective, 2000))
         ));
+        append_must_not(&mut text, &header.control);
         if !header.constraints.is_empty() {
             text.push_str("constraints:\n");
             for constraint in header.constraints.iter().take(20) {
@@ -967,7 +1023,7 @@ fn bound(text: &str, max_chars: usize) -> String {
     bounded
 }
 
-fn escape_xml(text: &str) -> String {
+pub(crate) fn escape_xml(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -983,316 +1039,4 @@ fn escape_xml(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kiana_session_core::session_manager::SessionManager;
-
-    #[test]
-    fn focus_marker_round_trips_through_the_session_file() {
-        let temp = tempfile::tempdir().expect("temp");
-        let cwd = temp.path().to_string_lossy().into_owned();
-        let mut manager = SessionManager::create(&cwd, Some(&cwd), None).expect("create");
-        let file = manager
-            .get_session_file()
-            .expect("session file")
-            .to_string();
-        // 只有会话里已经有对话内容时才会真正创建文件（TS 的 `hasConversation` 门控）；
-        // 先写一条消息，再写 focus 标记。
-        manager
-            .append_message(kiana_agent_core::types::AgentMessage::Standard(
-                kiana_ai::types::Message::User(kiana_ai::types::UserMessage {
-                    role: kiana_ai::types::UserRole::User,
-                    content: kiana_ai::types::UserContent::Text("hello".to_string()),
-                    timestamp: 1,
-                }),
-            ))
-            .expect("message");
-        manager
-            .append_custom_entry(
-                ACTIVE_WORK_CUSTOM_TYPE,
-                Some(focus_marker_data(Some(WorkId(7)))),
-            )
-            .expect("append focus");
-        drop(manager);
-
-        let manager = SessionManager::open(&file, None, None).expect("reopen");
-        assert_eq!(
-            active_work_from_entries(&manager.get_entries()),
-            Some(WorkId(7))
-        );
-    }
-
-    #[test]
-    fn clearing_the_focus_marker_and_corrupt_data_fail_closed() {
-        let mut manager =
-            SessionManager::in_memory("/tmp", None, None).expect("create in-memory session");
-        let absent = active_work_from_entries(&manager.get_entries());
-        assert!(absent.is_none());
-
-        manager
-            .append_custom_entry(
-                ACTIVE_WORK_CUSTOM_TYPE,
-                Some(focus_marker_data(Some(WorkId(3)))),
-            )
-            .expect("focus");
-        manager
-            .append_custom_entry(ACTIVE_WORK_CUSTOM_TYPE, Some(focus_marker_data(None)))
-            .expect("clear");
-        assert!(active_work_from_entries(&manager.get_entries()).is_none());
-
-        manager
-            .append_custom_entry(
-                ACTIVE_WORK_CUSTOM_TYPE,
-                Some(serde_json::json!({"workId": "nope"})),
-            )
-            .expect("corrupt");
-        assert!(
-            active_work_from_entries(&manager.get_entries()).is_none(),
-            "corrupt focus data must fail closed, not keep a stale Work"
-        );
-    }
-
-    fn user_message(text: &str, timestamp: i64) -> AgentMessage {
-        use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
-        AgentMessage::Standard(Message::User(UserMessage {
-            role: UserRole::User,
-            content: UserContent::Text(text.to_string()),
-            timestamp,
-        }))
-    }
-
-    fn manager_with(entries: &[(Option<WorkId>, &str)]) -> (SessionManager, SessionProjection) {
-        let mut manager =
-            SessionManager::in_memory("/tmp", None, None).expect("create in-memory session");
-        for (index, (focus, text)) in entries.iter().enumerate() {
-            if let Some(focus) = focus {
-                manager
-                    .append_custom_entry(
-                        ACTIVE_WORK_CUSTOM_TYPE,
-                        Some(focus_marker_data(Some(*focus))),
-                    )
-                    .expect("focus");
-            }
-            manager
-                .append_message(user_message(text, index as i64 + 1))
-                .expect("message");
-        }
-        let projection = manager.build_session_projection();
-        (manager, projection)
-    }
-
-    fn header(work_id: i64, owner: &str, created_by: &str) -> WorkScopeHeader {
-        WorkScopeHeader {
-            work_id: WorkId(work_id),
-            work_uid: format!("uid-{work_id}"),
-            owner_conversation_id: owner.to_string(),
-            detached: false,
-            created_by: created_by.to_string(),
-        }
-    }
-
-    #[test]
-    fn resolve_scope_applies_focus_and_excludes_other_work() {
-        let (manager, projection) = manager_with(&[
-            (None, "baseline"),
-            (Some(WorkId(1)), "alpha"),
-            (Some(WorkId(2)), "bravo"),
-            (Some(WorkId(1)), "alpha again"),
-        ]);
-        let headers = vec![header(1, "session", "user"), header(2, "session", "user")];
-        let input = WorkScopeInput {
-            active_work: Some(WorkId(1)),
-            legacy_enabled: false,
-            allow_degraded: false,
-            ledger_present: true,
-            ledger_error: None,
-            headers: &headers,
-            conversation_id: "session",
-            focus_history: true,
-            work_enabled: true,
-        };
-        let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("scope");
-        let text = format!("{:?}", scoped.messages);
-        assert!(text.contains("baseline"));
-        assert!(text.contains("alpha"));
-        assert!(text.contains("alpha again"));
-        assert!(!text.contains("bravo"));
-        assert_eq!(scoped.status, ScopeStatus::Applied);
-        assert_eq!(scoped.work_uid.as_deref(), Some("uid-1"));
-        assert!(scoped.focus_applied);
-    }
-
-    #[test]
-    fn resolve_scope_survives_a_marker_that_is_pruned_from_the_projection() {
-        let (manager, mut projection) = manager_with(&[
-            (None, "baseline"),
-            (Some(WorkId(1)), "alpha"),
-            (Some(WorkId(2)), "bravo"),
-        ]);
-        // 模拟压缩：标记条目不在投影里，但仍在分支历史中。
-        projection
-            .entries
-            .retain(|entry| focus_work_id(&entry.source_entry).is_none());
-        let headers = vec![header(1, "session", "user"), header(2, "session", "user")];
-        let input = WorkScopeInput {
-            active_work: Some(WorkId(1)),
-            legacy_enabled: false,
-            allow_degraded: false,
-            ledger_present: true,
-            ledger_error: None,
-            headers: &headers,
-            conversation_id: "session",
-            focus_history: true,
-            work_enabled: true,
-        };
-        let scoped = resolve_scope(&projection, &manager.get_entries(), &input)
-            .expect("history keeps the ownership");
-        let text = format!("{:?}", scoped.messages);
-        assert!(text.contains("alpha"));
-        assert!(!text.contains("bravo"));
-        assert_eq!(scoped.status, ScopeStatus::Applied);
-    }
-
-    #[test]
-    fn work_focus_required_when_a_user_work_exists_without_focus() {
-        let (manager, projection) = manager_with(&[(None, "chat")]);
-        let headers = vec![header(5, "session", "user")];
-        let input = WorkScopeInput {
-            active_work: None,
-            legacy_enabled: false,
-            allow_degraded: false,
-            ledger_present: true,
-            ledger_error: None,
-            headers: &headers,
-            conversation_id: "session",
-            focus_history: false,
-            work_enabled: true,
-        };
-        let error = resolve_scope(&projection, &manager.get_entries(), &input)
-            .expect_err("WorkFocusRequired");
-        assert_eq!(error.name(), "WorkFocusRequired");
-        assert!(error.to_string().contains("[\"5\"]"), "{error}");
-    }
-
-    #[test]
-    fn delegate_created_works_do_not_require_focus() {
-        let (manager, projection) = manager_with(&[(None, "chat")]);
-        let headers = vec![header(5, "session", "delegate")];
-        let input = WorkScopeInput {
-            active_work: None,
-            legacy_enabled: false,
-            allow_degraded: false,
-            ledger_present: true,
-            ledger_error: None,
-            headers: &headers,
-            conversation_id: "session",
-            focus_history: false,
-            work_enabled: false,
-        };
-        let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("legacy");
-        assert_eq!(scoped.status, ScopeStatus::LegacyChat);
-    }
-
-    #[test]
-    fn legacy_opt_in_bypasses_focus_required() {
-        let (manager, projection) = manager_with(&[(None, "chat")]);
-        let headers = vec![header(5, "session", "user")];
-        let input = WorkScopeInput {
-            active_work: None,
-            legacy_enabled: true,
-            allow_degraded: false,
-            ledger_present: true,
-            ledger_error: None,
-            headers: &headers,
-            conversation_id: "session",
-            focus_history: false,
-            work_enabled: true,
-        };
-        let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("legacy");
-        assert_eq!(scoped.status, ScopeStatus::LegacyChat);
-        assert!(!scoped.focus_applied);
-    }
-
-    #[test]
-    fn unavailable_scope_fails_closed_unless_explicitly_degraded() {
-        let (manager, projection) = manager_with(&[(Some(WorkId(9)), "chat")]);
-        let input = WorkScopeInput {
-            active_work: Some(WorkId(9)),
-            legacy_enabled: false,
-            allow_degraded: false,
-            ledger_present: true,
-            ledger_error: None,
-            headers: &[],
-            conversation_id: "session",
-            focus_history: true,
-            work_enabled: true,
-        };
-        let error = resolve_scope(&projection, &manager.get_entries(), &input)
-            .expect_err("missing header must fail closed");
-        assert_eq!(error.name(), "ContextScopeUnavailable");
-
-        let mut allowed = input.clone();
-        allowed.allow_degraded = true;
-        let scoped =
-            resolve_scope(&projection, &manager.get_entries(), &allowed).expect("degraded");
-        assert_eq!(scoped.status, ScopeStatus::Degraded);
-        assert!(!scoped.focus_applied);
-        assert!(scoped.degraded_reason.is_some());
-    }
-
-    #[test]
-    fn wire_digest_matches_the_dispatch_shape_and_is_sensitive() {
-        use kiana_ai::types::{Message, Tool};
-        let user = Message::User(kiana_ai::types::UserMessage {
-            role: kiana_ai::types::UserRole::User,
-            content: kiana_ai::types::UserContent::Text("hello".to_string()),
-            timestamp: 1,
-        });
-        let system = Message::System(kiana_ai::types::SystemMessage {
-            role: kiana_ai::types::SystemRole::System,
-            content: kiana_ai::types::SystemContent::Text("sys".to_string()),
-            sections: None,
-            tools_added: Some(vec![Tool {
-                name: "read".to_string(),
-                description: String::new(),
-                parameters: serde_json::json!({"type": "object"}),
-                constrained_sampling: None,
-            }]),
-            tools_removed: None,
-            timestamp: 0,
-        });
-        let messages = vec![system.clone(), user.clone()];
-        let first = wire_digest(&messages);
-        assert_eq!(first, wire_digest(&messages));
-        assert_ne!(first, wire_digest(&[user]));
-        let mut changed = messages.clone();
-        changed.push(Message::User(kiana_ai::types::UserMessage {
-            role: kiana_ai::types::UserRole::User,
-            content: kiana_ai::types::UserContent::Text("world".to_string()),
-            timestamp: 2,
-        }));
-        assert_ne!(first, wire_digest(&changed));
-    }
-
-    #[test]
-    fn project_request_digest_is_stable_and_sensitive() {
-        use kiana_agent_core::types::AgentMessage;
-        use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
-
-        fn user(text: &str, timestamp: i64) -> AgentMessage {
-            AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Text(text.to_string()),
-                timestamp,
-            }))
-        }
-
-        let messages = vec![user("hello", 1)];
-        let tools = vec!["read".to_string()];
-        let first = request_digest(&messages, &tools);
-        assert_eq!(first, request_digest(&messages, &tools));
-        let mut changed = messages.clone();
-        changed.push(user("world", 2));
-        assert_ne!(first, request_digest(&changed, &tools));
-    }
-}
+mod tests;

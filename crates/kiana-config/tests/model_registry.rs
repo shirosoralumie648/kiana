@@ -1,7 +1,7 @@
 //! `model-registry.test.ts` 的移植（87 个用例）。
 //!
 //! TS 源：`packages/coding-agent/test/model-registry.test.ts`。规范：
-//! `spec/ca-config-models.md` §2.22（ModelRegistry）、§7.2（测试映射）。
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.22（ModelRegistry）、§7.2（测试映射）。
 
 #[path = "fixtures/model_runtime/mod.rs"]
 mod support;

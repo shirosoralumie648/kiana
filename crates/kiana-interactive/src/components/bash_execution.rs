@@ -4,7 +4,7 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/bash-execution.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`BashExecutionComponent::new`]（command, `Option<RequestRenderCallback>`, excludeFromContext, outputPad）
 //! - `append_output` / `set_complete` / `set_executor_error` / `set_expanded` / `set_output_pad`
@@ -18,9 +18,7 @@
 //! 上下文）命令时，用本组件在会话流里就地展示这次执行。组件只负责**渲染与状态展示**：
 //! 命令由 `kiana-session` / `kiana-tools` 执行，宿主在流式回调里调用
 //! [`BashExecutionComponent::append_output`] 推入 chunk，结束后调用
-//! [`BashExecutionComponent::set_complete`] 或 `set_executor_error` 收尾。实时执行的调用方见
-//! [`crate::interactive_mode::commands::bash_compact`]；历史消息重放的调用方见
-//! [`crate::interactive_mode::render`]。
+//! [`BashExecutionComponent::set_complete`] 或 [`BashExecutionComponent::set_executor_error`] 收尾。
 //!
 //! # 状态机
 //!
@@ -269,7 +267,7 @@ impl BashExecutionComponent {
         self.update_display();
     }
 
-    pub(crate) fn set_executor_error(&mut self, error: &str) {
+    pub fn set_executor_error(&mut self, error: &str) {
         let reason = strip_ansi(error)
             .lines()
             .map(escape_display_text)

@@ -24,6 +24,8 @@ fn registry_covers_builtin_panel_and_queue() {
     }
     assert_eq!(lookup("queue").surface.as_str(), "tui");
     assert_eq!(lookup("queue").headless_policy, HeadlessPolicy::Unsupported);
+    assert_eq!(lookup("agent").surface.as_str(), "tui");
+    assert_eq!(lookup("agent").headless_policy, HeadlessPolicy::Unsupported);
     assert_eq!(lookup("doctor").headless_policy, HeadlessPolicy::Host);
     assert_eq!(lookup("review").headless_policy, HeadlessPolicy::Prompt);
     for name in ["status", "cost", "usage", "context", "autocompact", "work"] {

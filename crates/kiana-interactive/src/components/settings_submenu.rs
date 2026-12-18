@@ -15,18 +15,14 @@
 //! * `SteppedSubmenu` 的当前步在 TS 里是可变的 `activeComponent`；Rust 用
 //!   `Rc<RefCell<...>>` 共享，使得步进回调能在组件自己的 `handleInput` 调用栈里替换下一步，
 //!   与 TS 的同步语义一致。
-//! * 步骤上下文用 [`IndexMap`]（插入序）而不是 `spec/ca-interactive-mode.md` §5.3 草案里的
+//! * 步骤上下文用 [`IndexMap`]（插入序）而不是 `docs/wiki/reference/spec/ca-interactive-mode.md` §5.3 草案里的
 //!   `BTreeMap`；回调用 `Rc<dyn Fn>` 而不是草案里的 `Arc<dyn Fn>`——组件本身不是 `Send`
 //!   （与 kiana-tui 的组件模型一致），`Arc` 会迫使闭包捕获 `Arc<Mutex<…>>`。
 //!
 //! ## 调用方与用途
 //!
-//! 本文件只提供通用构件，不含任何具体设置项；两个类型都由
-//! `crate::cockpit::settings` 使用：
-//!
-//! * [`SelectSubmenu`] 由主题面板使用：单模式菜单整体就是一个 `SelectSubmenu`
-//!   （`theme_show_single_menu`），自动模式下 Light/Dark 两个条目各自也是
-//!   （`theme_create_select`）；
+//! 本文件提供通用构件。
+//! * [`SelectSubmenu`] 用于单次选择，例如选择主题。
 //! * [`SteppedSubmenu`] 用于需要多步才能确定一个值的设置项，例如 `model-thinking` 的
 //!   “先选模型、再选思考等级”两步流程。
 //!

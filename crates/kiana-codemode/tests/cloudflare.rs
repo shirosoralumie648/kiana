@@ -1,4 +1,4 @@
-//! `cloudflare.ts` 的占位面测试（ARCHITECTURE.md §8 第 3 条：不移植）。
+//! `cloudflare.ts` 的占位面测试（docs/wiki/reference/ARCHITECTURE.md §8 第 3 条：不移植）。
 //!
 //! 占位模块**无条件编译**（与骨架和 `kiana-durable`/`kiana-chord` 的同批占位一致），所以这些
 //! 断言在默认 feature 下就运行；`cargo test -p kiana-codemode --features cloudflare` 结果相同。
@@ -19,7 +19,7 @@ fn remote_memory_limit_matches_typescript() {
     assert_eq!(DEFAULT_REMOTE_MEMORY_LIMIT_BYTES, 32 * 1024 * 1024);
 }
 
-// ARCHITECTURE.md §8 第 3 条的逐字文案。
+// docs/wiki/reference/ARCHITECTURE.md §8 第 3 条的逐字文案。
 #[test]
 fn unsupported_message_is_verbatim() {
     assert_eq!(

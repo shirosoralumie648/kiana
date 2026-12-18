@@ -1,3 +1,5 @@
+//! 集中解析外部编辑器和 shell 相关设置，供启动子进程的上层按需读取。
+
 use serde_json::Value;
 
 use super::diagnostics::SettingsDiagnostic;

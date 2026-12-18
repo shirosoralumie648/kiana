@@ -17,6 +17,9 @@ const OPEN: &str = "textDocument/didOpen";
 const CHANGE: &str = "textDocument/didChange";
 const SAVE: &str = "textDocument/didSave";
 const CLOSE: &str = "textDocument/didClose";
+const PREPARE_CALL_HIERARCHY: &str = "textDocument/prepareCallHierarchy";
+const INCOMING_CALLS: &str = "callHierarchy/incomingCalls";
+const OUTGOING_CALLS: &str = "callHierarchy/outgoingCalls";
 
 pub(super) fn is_sync(frame: &Value) -> bool {
     frame["method"].as_str().is_some_and(sync_method)
@@ -28,6 +31,7 @@ fn sync_method(method: &str) -> bool {
 
 type ContentChange = (Option<Range>, String);
 
+#[derive(Debug)]
 pub(super) struct Call<'a> {
     method: &'a str,
     params: &'a Value,
@@ -48,14 +52,20 @@ impl<'a> Call<'a> {
         }
         let method = frame["method"].as_str().ok_or(BridgeError::INVALID_FRAME)?;
         let params = &frame["params"];
-        let uri = match params.get("textDocument") {
-            Some(document) => Some(
-                document["uri"]
-                    .as_str()
-                    .ok_or(BridgeError::INVALID_PARAMS)?,
-            ),
-            None if method.starts_with("textDocument/") => return Err(BridgeError::INVALID_PARAMS),
-            None => fallback,
+        let uri = if matches!(method, INCOMING_CALLS | OUTGOING_CALLS) {
+            Some(validate_call_hierarchy_item(params)?)
+        } else {
+            match params.get("textDocument") {
+                Some(document) => Some(
+                    document["uri"]
+                        .as_str()
+                        .ok_or(BridgeError::INVALID_PARAMS)?,
+                ),
+                None if method.starts_with("textDocument/") => {
+                    return Err(BridgeError::INVALID_PARAMS);
+                }
+                None => fallback,
+            }
         };
         let path = uri.map(|uri| resolve_uri(&space.root, uri)).transpose()?;
         if let Some(edit) = params.get("edit") {
@@ -79,6 +89,9 @@ impl<'a> Call<'a> {
                 | "textDocument/rename"
                 | "textDocument/codeAction"
                 | "codeAction/resolve"
+                | PREPARE_CALL_HIERARCHY
+                | INCOMING_CALLS
+                | OUTGOING_CALLS
         ) {
             return Err(BridgeError::UNSUPPORTED);
         }
@@ -194,6 +207,32 @@ impl<'a> Call<'a> {
         Ok(Value::Null)
     }
 
+    async fn sync_query_document(
+        &self,
+        document: &LspDocument,
+        cancel: &CancellationToken,
+    ) -> Result<(), BridgeError> {
+        // Reflect changes written by another client without replacing an unsaved buffer.
+        let refresh_from_disk = matches!(
+            self.method,
+            "textDocument/hover"
+                | "textDocument/definition"
+                | "textDocument/implementation"
+                | "textDocument/references"
+                | "textDocument/documentSymbol"
+                | PREPARE_CALL_HIERARCHY
+        );
+        let first_hierarchy_query = matches!(self.method, INCOMING_CALLS | OUTGOING_CALLS)
+            && document.document_version().is_none();
+        if (refresh_from_disk || first_hierarchy_query) && !document.has_unsaved_buffer() {
+            document
+                .did_open(cancel)
+                .await
+                .map_err(|_| BridgeError::UNAVAILABLE)?;
+        }
+        Ok(())
+    }
+
     async fn query(
         &self,
         workspace: &Workspace,
@@ -201,22 +240,7 @@ impl<'a> Call<'a> {
         document: &LspDocument,
         cancel: &CancellationToken,
     ) -> Result<Value, BridgeError> {
-        if matches!(
-            self.method,
-            "textDocument/hover"
-                | "textDocument/definition"
-                | "textDocument/implementation"
-                | "textDocument/references"
-                | "textDocument/documentSymbol"
-        ) && !document.has_unsaved_buffer()
-        {
-            // Legacy editor queries also see changes written by another client when no
-            // unsaved in-memory editor buffer is active.
-            document
-                .did_open(cancel)
-                .await
-                .map_err(|_| BridgeError::UNAVAILABLE)?;
-        }
+        self.sync_query_document(document, cancel).await?;
         let result = match self.method {
             "textDocument/completion" => {
                 document
@@ -275,6 +299,36 @@ impl<'a> Call<'a> {
                     .await
                     .map_err(|_| BridgeError::UNAVAILABLE)?
                     .request(self.method, self.params.clone(), cancel)
+                    .await
+            }
+            PREPARE_CALL_HIERARCHY => {
+                let position = self.position()?;
+                workspace
+                    .bridge
+                    .route_workspace(Some(path), cancel)
+                    .await
+                    .map_err(|_| BridgeError::UNAVAILABLE)?
+                    .request(
+                        self.method,
+                        serde_json::json!({
+                            "textDocument": { "uri": document.uri() },
+                            "position": position,
+                        }),
+                        cancel,
+                    )
+                    .await
+            }
+            INCOMING_CALLS | OUTGOING_CALLS => {
+                let mut params = self.params.clone();
+                if let Some(item) = params.get_mut("item").and_then(Value::as_object_mut) {
+                    item.insert("uri".to_owned(), Value::String(document.uri().to_owned()));
+                }
+                workspace
+                    .bridge
+                    .route_workspace(Some(path), cancel)
+                    .await
+                    .map_err(|_| BridgeError::UNAVAILABLE)?
+                    .request(self.method, params, cancel)
                     .await
             }
             _ => return Err(BridgeError::UNSUPPORTED),
@@ -340,3 +394,34 @@ fn empty_list(value: Value) -> Value {
         value
     }
 }
+
+fn validate_call_hierarchy_item(params: &Value) -> Result<&str, BridgeError> {
+    let item = params
+        .get("item")
+        .and_then(Value::as_object)
+        .ok_or(BridgeError::INVALID_PARAMS)?;
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(BridgeError::INVALID_PARAMS)?;
+    if name.is_empty() {
+        return Err(BridgeError::INVALID_PARAMS);
+    }
+    item.get("kind")
+        .and_then(Value::as_u64)
+        .ok_or(BridgeError::INVALID_PARAMS)?;
+    let uri = item
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or(BridgeError::INVALID_PARAMS)?;
+    let range = item.get("range").ok_or(BridgeError::INVALID_PARAMS)?;
+    Range::deserialize(range).map_err(|_| BridgeError::INVALID_PARAMS)?;
+    let selection_range = item
+        .get("selectionRange")
+        .ok_or(BridgeError::INVALID_PARAMS)?;
+    Range::deserialize(selection_range).map_err(|_| BridgeError::INVALID_PARAMS)?;
+    Ok(uri)
+}
+
+#[cfg(test)]
+mod tests;

@@ -4,9 +4,9 @@ use super::strict::StrictDiagnosticKind::{
     self, DeprecatedKey, InvalidType, InvalidValue, ParseError, UnknownField,
 };
 
-const SETTINGS_DOC: &str = "docs/guide/settings.md";
-const PERMISSIONS_DOC: &str = "docs/guide/permissions.md";
-const HOOKS_DOC: &str = "docs/guide/hooks.md";
+const SETTINGS_DOC: &str = "docs/wiki/user/settings.md";
+const PERMISSIONS_DOC: &str = "docs/wiki/user/permissions.md";
+const HOOKS_DOC: &str = "docs/wiki/user/hooks.md";
 
 pub(super) struct ValidationTip {
     pub(super) suggestion: Option<&'static str>,

@@ -171,15 +171,15 @@ async fn matches_the_ts_noop_defaults_member_by_member() {
     );
     assert_eq!(result.error.as_deref(), Some("UI not available"));
     // 主题：`theme` 读当前全局主题。TS 的 `get theme() { return theme }` 返回 theme.ts 的
-    // 稳定 Proxy；Rust 的 `ExtensionUiContext::theme` 是冻结的 `&Theme`（无法表达“未初始化
-    // 即抛错”，见报告 deviations），这里只固定“读到当前主题 + 同一主题引用稳定”。
+    // 稳定 Proxy；Rust 的 `ExtensionUiContext::theme` 直接返回当前活跃的 `Arc<Theme>`
+    // （不保留静态历史表），这里固定“读到当前主题 + 同一主题指针身份稳定”。
     let _guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     kiana_tui::theme::theme::init_theme(Some("dark"), false);
     let theme = ui.theme();
     assert_eq!(theme.name(), Some("dark"));
-    assert!(std::ptr::eq(theme, ui.theme()));
+    assert!(Arc::ptr_eq(&theme, &ui.theme()));
     let current = kiana_tui::theme::theme::current_theme().expect("theme initialized");
-    assert!(std::ptr::eq(theme, current.as_ref()));
+    assert!(Arc::ptr_eq(&theme, &current));
 
     // 工具展开状态。
     assert!(!ui.get_tools_expanded());
@@ -198,4 +198,25 @@ fn theme_reads_the_current_global_theme_on_each_access() {
     assert_eq!(ui.theme().name(), Some("light"));
     kiana_tui::theme::theme::init_theme(Some("dark"), false);
     assert_eq!(ui.theme().name(), Some("dark"));
+}
+
+/// 连续切换主题 500 次后，被替换的旧 `Arc<Theme>` 必须全部被释放，不能被静态历史表滞留。
+#[test]
+fn repeated_theme_switches_do_not_leak_previous_theme_arcs() {
+    let _guard = THEME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let ui = no_op_ui_context();
+    let mut weak_themes = Vec::with_capacity(500);
+    for index in 0..500 {
+        let name = if index % 2 == 0 { "dark" } else { "light" };
+        kiana_tui::theme::theme::init_theme(Some(name), false);
+        let active = ui.theme();
+        assert_eq!(active.name(), Some(name));
+        weak_themes.push(Arc::downgrade(&active));
+        drop(active);
+    }
+    kiana_tui::theme::theme::init_theme(Some("dark"), false);
+    assert!(
+        weak_themes.iter().all(|weak| weak.upgrade().is_none()),
+        "all 500 replaced theme instances must drop cleanly"
+    );
 }

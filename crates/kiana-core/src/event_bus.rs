@@ -11,7 +11,7 @@
 //!   派发（Node 的 `EventEmitter` 同样先复制监听器数组）。
 //! - handler 出错（Rust 里即 panic）不会击穿 `emit`：用 `catch_unwind` 兜住，并以
 //!   `tracing::error!` 输出逐字前缀 `Event handler error ({channel}): {err}`（TS 的
-//!   `console.error` 走 `ARCHITECTURE.md` §4.4 的 tracing 映射）。panic 的默认 hook 仍会打印
+//!   `console.error` 走 `docs/wiki/reference/ARCHITECTURE.md` §4.4 的 tracing 映射）。panic 的默认 hook 仍会打印
 //!   线程信息，这一点与 TS 的 `try/catch` 不同（进程级 panic hook 不能被局部替换而不影响其它线程）。
 //! - `on` 返回取消订阅闭包；重复调用是无害的（幂等），只移除对应的那一次订阅。
 //! - `clear` 移除**全部** channel 的全部监听器。

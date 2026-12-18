@@ -1,4 +1,4 @@
-// Node globals for the kiana extension runtime (spec/design-extension-runtime.md §6.2).
+// Node globals for the kiana extension runtime (docs/wiki/reference/spec/design-extension-runtime.md §6.2).
 //
 // Installed by `kiana_extensions::loader::js_host::install` after `js/intl.js` and
 // `js/prelude_core.js`. Everything here is a real JS object; Rust only supplies

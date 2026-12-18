@@ -1,6 +1,8 @@
 //! Terminal capability types, environment probes, and thread-local overrides.
 
 use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 
 mod tmux;
 pub use tmux::query_tmux;
@@ -109,7 +111,7 @@ fn parse_boolean_capability_override(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// `detectCapabilitiesFromEnvironment(probe)`：分支顺序**不可变**（见 `spec/tui-core.md` §2.15.2）。
+/// `detectCapabilitiesFromEnvironment(probe)`：分支顺序**不可变**（见 `docs/wiki/reference/spec/tui-core.md` §2.15.2）。
 fn detect_capabilities_from_environment(probe: &mut dyn FnMut() -> bool) -> TerminalCapabilities {
     let term_program = env_var_lower("TERM_PROGRAM");
     let terminal_emulator = env_var_lower("TERMINAL_EMULATOR");
@@ -388,6 +390,11 @@ pub unsafe fn restore_capability_env(saved: Vec<(&'static str, Option<String>)>)
     }
 }
 
+mod color;
+#[cfg(test)]
+use color::cli_color_enabled_from;
+pub use color::*;
+
 /// Sets a process environment variable. Pass `None` to remove it.
 ///
 /// # Safety
@@ -404,3 +411,6 @@ pub unsafe fn set_capability_env(key: &str, value: Option<&str>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

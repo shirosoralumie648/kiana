@@ -3,7 +3,7 @@
 
 /*!
 `oauth/flow.ts`：PKCE、授权 URL、令牌请求、动态客户端注册、`runFlow` 与
-`adaptOAuthProvider`（`spec/telemetry-mcp.md` §18.4、§25 第 12–13 条、§27.3、§29）。
+`adaptOAuthProvider`（`docs/wiki/reference/spec/telemetry-mcp.md` §18.4、§25 第 12–13 条、§27.3、§29）。
 
 TS 源：`packages/mcp/src/oauth/flow.ts`
 （改编自 `modelcontextprotocol/typescript-sdk` v1.29.0 `src/client/auth.ts`，MIT，

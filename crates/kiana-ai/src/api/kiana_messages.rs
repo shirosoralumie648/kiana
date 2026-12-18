@@ -48,7 +48,7 @@
 //!   `"data:"` 开头的行，多行 `data:` 不会拼接。`[DONE]` 与空 data 被忽略。
 //! - 事件 JSON 走 `kiana_json::js_parse`，**接受范围**与 V8 `JSON.parse` 一致：孤立代理项、
 //!   溢出数字等 serde_json 会拒绝的输入也能解析。但解析出的值有已知表示偏差（见
-//!   `crates/kiana-json/src/js_parse.rs` 与 `ARCHITECTURE.md` §8 第 31/32 条）：孤立代理项
+//!   `crates/kiana-json/src/js_parse.rs` 与 `docs/wiki/reference/ARCHITECTURE.md` §8 第 31/32 条）：孤立代理项
 //!   被替换为 U+FFFD，非有限数保存为 `null`，因此并非所有观察都与 V8 等价。
 //! - `contentIndex` 接受 JSON 数字，也接受规范数组索引字符串（`"0"`、`"12"`），对应
 //!   JS 里 `arr["0"]` 与 `arr[0]` 是同一个属性。
@@ -227,7 +227,7 @@ fn format_kiana_messages_response_error(
 
 /// `createKianaMessagesResponseError(model, url, response, body)`。
 ///
-/// details 的键序与 spec/ai-api-other.md §2.10 的 TS 对象字面量一致（`JsonObject` =
+/// details 的键序与 docs/wiki/reference/spec/ai-api-other.md §2.10 的 TS 对象字面量一致（`JsonObject` =
 /// `IndexMap` 保序）。`error` 与 `body` 是互斥的条件键：未得到对象形式的 `error`（JSON
 /// 解析失败，或解析成功但 `error` 不是对象）时加 `body`；解析成功且 `error` 是对象时加
 /// `error`；两者不会同时出现。`timestampMs` 用当前 Unix 毫秒（`Date.now()` 的等价物，
@@ -849,7 +849,7 @@ fn merge_tool_call(existing: &mut ToolCall, value: &Value) {
 /// 计数类字段只接受有限非负数：缺失、负数、非数字都按 0（TS 类型上这些字段是必填
 /// number，这里是防御性收敛）。`cacheWrite1h`/`reasoning` 缺省为 `None`；`cost` 里的数字
 /// 不做过滤（与 TS 一样原样取 number）。协议允许可选的 `cost.totalFromProvider`
-/// （`spec/ai-core.md` 的 `Usage` 定义），但本函数不读取它，恒为 `None`；TS 的 `done`
+/// （`docs/wiki/reference/spec/ai-core.md` 的 `Usage` 定义），但本函数不读取它，恒为 `None`；TS 的 `done`
 /// 处理器把 `event.usage` 整体赋给 partial，会原样保留该字段——这是与 TS 的差异。
 fn usage_from_json(value: Option<&Value>) -> Usage {
     let object = value.and_then(Value::as_object);
@@ -1236,7 +1236,7 @@ impl std::ops::Deref for StreamFailure {
 ///
 /// 阶段与 TS 的 async IIFE 一一对应：
 /// 1. 校验 API key（缺失文案是 `No API key provided for provider "<provider>"`，与其它
-///    适配器的 `No API key for provider: X` 不同，见 spec/ai-api-other.md §2.10）；
+///    适配器的 `No API key for provider: X` 不同，见 docs/wiki/reference/spec/ai-api-other.md §2.10）；
 /// 2. 拼 URL 与 payload，允许 `onPayload` 整体替换；
 /// 3. 合并请求头并 `execute`（单次请求，不做重试；`max_retries` 等字段被忽略）；
 /// 4. 非 2xx → 读完整 body → `StreamFailure::Response`；

@@ -31,7 +31,7 @@ thread_local! {
 
 /// 安装扩展加载器与 `js/api.js`（幂等）。
 ///
-/// 顺序（`spec/design-extension-runtime.md` §9.2）：`install_intl` → `engine::install`
+/// 顺序（`docs/wiki/reference/spec/design-extension-runtime.md` §9.2）：`install_intl` → `engine::install`
 /// （prelude）→ `js_host::install`（Node 全局）→ 本函数 → `virtual_modules::install`。
 /// 本函数把 [`ExtensionLoader`] 装到引擎的 runtime 上（`Runtime::set_loader` 只有一份），
 /// 并把 `js/api.js` 求值进全局；`virtual_modules::install` 的导入环需要这个 loader 已就位，
@@ -83,6 +83,13 @@ pub(crate) fn prepare_install(
         loader.restrict_module_reads(config.capabilities.clone());
     }
     for (name, source) in engine.module_sources() {
+        // TypeBox imports resolve through VirtualFs, including cycles. Adding
+        // the same files to declare_all compiles transitive imports again.
+        // Keep the public re-export shims and any differing host source.
+        if name.starts_with("typebox/build/") && virtual_fs.lookup(&name) == Some(source.as_bytes())
+        {
+            continue;
+        }
         loader.register_source(name, source);
     }
     loader.install_on(
@@ -174,5 +181,47 @@ pub(super) fn js_error_message(engine: &JsEngine, error: rquickjs::Error) -> Str
             .message
     } else {
         error.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExtensionHost, loader::loader_impl::ModuleKind};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typebox_uses_the_virtual_files_once_per_host_generation() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut host = ExtensionHost::new().unwrap();
+                for generation in 0..2 {
+                    if generation == 1 {
+                        host.reload().unwrap();
+                    }
+                    let engine = host.engine();
+                    let loader = loader_for_engine(engine).unwrap();
+                    assert!(loader.source("typebox").is_some());
+                    for name in [
+                        "typebox/build/index.mjs",
+                        "typebox/build/compile/index.mjs",
+                        "typebox/build/value/index.mjs",
+                    ] {
+                        assert_eq!(
+                            loader.prepare(name).unwrap().kind(),
+                            ModuleKind::VirtualFile
+                        );
+                    }
+                    let same = engine.with_js(|ctx| {
+                        ctx.eval::<bool, _>(
+                            r#"const box = globalThis.__kiana_virtual;
+                           box.typebox.Type === box["@sinclair/typebox"].Type &&
+                           box.typebox.Type === box["@earendil-works/kiana-ai"].Type &&
+                           box.typebox.Type.String().type === "string""#,
+                        )
+                    });
+                    assert!(same.unwrap());
+                }
+            })
+            .await;
     }
 }

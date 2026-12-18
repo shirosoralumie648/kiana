@@ -692,7 +692,7 @@
       "items": {
         "type": "string"
       },
-      "description": "限定模型选择器和切换命令中的模型。"
+      "description": "影响新会话的默认候选和模型循环范围。显式 --model 可覆盖此范围。Agent 的 /model 列出全部可用模型。"
     },
     "defaultTools": {
       "type": "array",
@@ -889,7 +889,7 @@
         "fullscreen"
       ],
       "default": "regular",
-      "description": "交互界面使用普通或全屏模式。"
+      "description": "屏幕模式。Agent 默认使用普通屏幕，Work 默认使用全屏。--tui-mode 可覆盖此设置。"
     },
     "fullscreenExitOutput": {
       "type": "string",
@@ -997,6 +997,26 @@
         }
       },
       "description": "后台任务并发数和保留时长。"
+    },
+    "workEngagement": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "policy": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "direct",
+            "project"
+          ]
+        },
+        "projectPmBudget": {
+          "type": "integer",
+          "minimum": 4000,
+          "maximum": 64000
+        }
+      },
+      "description": "仅用户层有效。Personal PM 的派工偏好和 Project PM 与 Worker 共用的每次派工词元预算。"
     },
     "env": {
       "type": [

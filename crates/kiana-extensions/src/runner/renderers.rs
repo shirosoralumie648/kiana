@@ -3,7 +3,7 @@
 //! TS: `core/extensions/runner.ts#getMessageRenderer`、`getMarkdownTransformers`、
 //! `resolveToolRenderers`、`getEntryRenderer`。
 //!
-//! 规范：`spec/ca-extensions.md` §2.3.9、§2.3.13。
+//! 规范：`docs/wiki/reference/spec/ca-extensions.md` §2.3.9、§2.3.13。
 //!
 //! # 四类解析器
 //!

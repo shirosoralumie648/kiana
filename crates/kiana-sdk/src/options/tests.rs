@@ -46,6 +46,11 @@ fn capabilities_config_maps_to_least_privilege_modes_and_never_bypasses() {
     assert_eq!(read_only.permission_mode, Some(PermissionMode::ReadOnly));
     assert_eq!(read_only.sandbox, Some(SandboxMode::ReadOnly));
     assert!(read_only.permission_deny.contains(&"tool:web_fetch".into()));
+    assert!(
+        read_only
+            .permission_deny
+            .contains(&"tool:web_search".into())
+    );
     read_only.validate().unwrap();
 
     let write = KianaOptions::new().capabilities(CapabilitiesConfig::workspace_write());
@@ -321,4 +326,27 @@ fn options_clone_shares_the_handler_and_debug_redacts_sensitive_inputs() {
 fn positive_sub_millisecond_wall_clock_budget_rounds_up() {
     let options = KianaOptions::new().max_wall_clock(Duration::from_nanos(1));
     assert_eq!(options.max_wall_clock_ms, Some(1));
+}
+
+#[test]
+fn unsupported_capability_and_session_presets_are_rejected() {
+    for caps in [
+        CapabilitiesConfig {
+            read_workspace: false,
+            ..Default::default()
+        },
+        CapabilitiesConfig::read_only().with_execute(true),
+    ] {
+        assert!(KianaOptions::new().capabilities(caps).validate().is_err());
+    }
+    for mode in [
+        SessionMode::Resume(String::new()),
+        SessionMode::Fork(" ".to_owned()),
+    ] {
+        let options = KianaOptions {
+            session: Some(mode),
+            ..Default::default()
+        };
+        assert!(options.validate().is_err());
+    }
 }

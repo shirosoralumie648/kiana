@@ -32,32 +32,68 @@ pub(super) struct WorkRequest {
 
 pub(super) enum Action {
     List,
+    Timeline,
+    Workbench,
     Create {
         objective: String,
         acceptance_criteria: Vec<String>,
+        constraints: Vec<String>,
+        must_not: Vec<String>,
     },
     Focus(WorkId),
+    Home,
     Unfocus,
     FocusStatus,
 }
 
 impl Action {
     pub(super) fn mutation(&self) -> bool {
-        matches!(self, Self::Create { .. } | Self::Focus(_) | Self::Unfocus)
+        matches!(
+            self,
+            Self::Create { .. } | Self::Focus(_) | Self::Home | Self::Unfocus
+        )
     }
 
     pub(super) async fn execute(self, engine: &WorkEngine) -> Result<Value, ProtocolError> {
         let mut result = match self {
-            Self::List => json!({"works": engine.list().await.map_err(engine_error)?}),
+            Self::List => {
+                let works = engine.list().await.map_err(engine_error)?;
+                let mut response = json!({"works": works});
+                if let Some(id) = engine.active_work()
+                    && let Some((index, work)) =
+                        works.iter().enumerate().find(|(_, w)| w.work_id == id)
+                    && !work.runs.is_empty()
+                    && engine
+                        .active_work_uid()
+                        .await
+                        .map_err(engine_error)?
+                        .is_some_and(|uid| uid.as_str() == work.work_uid)
+                {
+                    // Derived from this branch, never written into a Work header.
+                    response["works"][index]["runApprovals"] =
+                        json!(engine.run_approvals(work).await);
+                }
+                response
+            }
+            Self::Timeline => return Ok(json!(engine.pm_timeline().await)),
+            Self::Workbench => {
+                let (uid, markdown) = engine
+                    .pm_workbench()
+                    .await
+                    .map_err(|_| wire_error(ErrorCode::Conflict))?;
+                return Ok(json!({"work_uid": uid, "markdown": markdown}));
+            }
             Self::Create {
                 objective,
                 acceptance_criteria,
+                constraints,
+                must_not,
             } => {
                 if objective.trim().is_empty() {
                     return Err(wire_error(ErrorCode::InvalidParams));
                 }
                 let work = engine
-                    .create(objective, acceptance_criteria)
+                    .create_with_contract(objective, acceptance_criteria, constraints, must_not)
                     .await
                     .map_err(engine_error)?;
                 json!({"work": work})
@@ -66,13 +102,18 @@ impl Action {
                 engine.focus(id).await.map_err(engine_error)?;
                 json!({})
             }
+            Self::Home => {
+                engine.open_pm_home().map_err(engine_error)?;
+                json!({})
+            }
             Self::Unfocus => {
-                engine.unfocus().map_err(engine_error)?;
+                engine.switch_to_agents().map_err(engine_error)?;
                 json!({})
             }
             Self::FocusStatus => json!({}),
         };
         result["active_work_id"] = json!(engine.active_work().map(|id| id.0));
+        result["pm_home"] = json!(engine.on_pm_home());
         result["prompt_mode"] = json!(format!("{:?}", engine.prompt_mode()));
         Ok(result)
     }
@@ -99,7 +140,10 @@ fn engine_error(error: WorkEngineError) -> ProtocolError {
 #[derive(Clone, Copy)]
 pub(super) enum Endpoint {
     Work,
+    Timeline,
+    Workbench,
     Focus,
+    Home,
     Unfocus,
     Command,
     LegacyFocus,
@@ -111,6 +155,10 @@ struct Create {
     objective: String,
     #[serde(default)]
     acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    constraints: Vec<String>,
+    #[serde(default)]
+    must_not: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,7 +175,10 @@ impl Endpoint {
     pub(super) fn at(path: &str) -> Option<Self> {
         match path {
             "/work" => Some(Self::Work),
+            "/work/timeline" => Some(Self::Timeline),
+            "/work/workbench" => Some(Self::Workbench),
             "/work/focus" => Some(Self::Focus),
+            "/work/home" => Some(Self::Home),
             "/work/unfocus" => Some(Self::Unfocus),
             "/work/command" => Some(Self::Command),
             "/api/v1/work-focus" => Some(Self::LegacyFocus),
@@ -138,6 +189,7 @@ impl Endpoint {
     pub(super) fn methods(self) -> &'static [&'static str] {
         match self {
             Self::Work => &["GET", "POST"],
+            Self::Timeline | Self::Workbench => &["GET"],
             Self::LegacyFocus => &["GET", "PUT", "DELETE"],
             _ => &["POST"],
         }
@@ -206,6 +258,12 @@ impl Endpoint {
         if matches!(self, Self::Command) {
             return command(client, gateway, params, space_id, cancel).await;
         }
+        if matches!(self, Self::Timeline | Self::Workbench) && client.expires_at_ms().is_some() {
+            return Err(Box::new(rpc_error(
+                StatusCode::FORBIDDEN,
+                ErrorCode::CapabilityDenied,
+            )));
+        }
         let action = self.action(method, params).ok_or_else(invalid)?;
         let reply = gateway
             .dispatch_work(client, WorkRequest { space_id, action }, cancel.clone())
@@ -225,19 +283,29 @@ impl Endpoint {
     fn action(self, method: Method, params: Value) -> Option<Action> {
         match (self, method) {
             (Self::Work, Method::GET) => Some(Action::List),
+            (Self::Timeline, Method::GET) => Some(Action::Timeline),
+            (Self::Workbench, Method::GET) => Some(Action::Workbench),
             (Self::Work, Method::POST) => {
                 let Create {
                     objective,
                     acceptance_criteria,
+                    constraints,
+                    must_not,
                 } = serde_json::from_value(params).ok()?;
                 Some(Action::Create {
                     objective,
                     acceptance_criteria,
+                    constraints,
+                    must_not,
                 })
             }
             (Self::Focus, Method::POST) | (Self::LegacyFocus, Method::PUT) => {
                 let Focus { work_id } = serde_json::from_value(params).ok()?;
                 Some(Action::Focus(WorkId(work_id)))
+            }
+            (Self::Home, Method::POST) => {
+                let Empty {} = serde_json::from_value(params).ok()?;
+                Some(Action::Home)
             }
             (Self::Unfocus, Method::POST) => {
                 let Empty {} = serde_json::from_value(params).ok()?;

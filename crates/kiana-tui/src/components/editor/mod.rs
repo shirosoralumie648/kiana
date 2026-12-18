@@ -311,7 +311,7 @@ enum AutocompleteState {
 ///    **宿主集成契约**（与 `Loader`/`TuiBase::set_timer` 相同）：组件内不持有异步运行时，
 ///    20ms 防抖与在飞 future 都需要宿主驱动——要么在处理完输入后调用 [`Editor::tick`]
 ///    （或渲染，[`Editor::render`] 开头会 pump），要么用 [`Editor::set_timer`] 注入真实定时器
-///    让到期的防抖请求一次重绘。默认 [`NoopTimer`] 不调度（`spec/tui-components.md` §8.2
+///    让到期的防抖请求一次重绘。默认 [`NoopTimer`] 不调度（`docs/wiki/reference/spec/tui-components.md` §8.2
 ///    明确建议“把防抖实现为 deadline、由外部渲染循环推进”）；若宿主既不 tick 也不注入
 ///    定时器，`@`/`#` 防抖补全永远不会调用 provider。
 ///
@@ -333,7 +333,7 @@ enum AutocompleteState {
 /// 7. **paste registry 顺序**：`pastes` 用 `BTreeMap`（按 id 升序）。`getExpandedText` 的
 ///    替换顺序因此是 id 升序，而 TS 是 `Map` 的插入顺序——只有"某个粘贴内容里恰好含有
 ///    另一个有效 marker 的字面文本"时才有可观察差异；重编号路径要求升序，正好与此一致。
-/// 8. **补全光标是无符号数**：`spec/tui-components.md` §5.1/§8.2 冻结的
+/// 8. **补全光标是无符号数**：`docs/wiki/reference/spec/tui-components.md` §5.1/§8.2 冻结的
 ///    [`ApplyCompletionResult`] 用 `cursor_col: usize`。TS 的 `applyCompletion` 测试辅助函数
 ///    会算出**负数** `cursorCol`（`cursorCol - prefix.length + item.value.length`），随后靠
 ///    JS 的负数 `slice` 语义回绕；Rust 的 provider 契约无法表达负数（同样的算术会下溢），

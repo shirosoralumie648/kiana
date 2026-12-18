@@ -13,7 +13,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Concatenate, Generic, Iterator, Optional, ParamSpec, TypeVar, overload
+from typing import Any, Callable, Concatenate, Generic, Iterator, Literal, Optional, ParamSpec, TypeVar, overload
 
 from .errors import (
     CiExitCode,
@@ -71,8 +71,9 @@ class CapabilitiesConfig:
     """Derive CLI permission and sandbox settings from requested capabilities.
 
     Write and execution grants select a writable sandbox when no sandbox
-    is supplied. With network disabled, the SDK adds a web_fetch denial rule.
-    The read_workspace field records intent without changing CLI arguments.
+    is supplied. Read access is required and execution requires write access.
+    Disabling network adds web_fetch and web_search denial rules. Process
+    networking and read-only built-in commands are governed by the CLI.
     """
 
     read_workspace: bool = True
@@ -171,7 +172,7 @@ class KianaOptions:
     append_system_prompt: list[str] = field(default_factory=list)
     thinking: Optional[str] = None
     offline: bool = False
-    session_mode: Optional[str] = None
+    session_mode: Optional[Literal["continue", "resume", "fork", "no-session", "ephemeral"]] = None
     session_target: Optional[str] = None
     session_id: Optional[str] = None
     session_dir: Optional[str] = None
@@ -214,6 +215,13 @@ class StructuredPromptResult:
 def _resolve_config(
     options: KianaOptions,
 ) -> tuple[str, Optional[str], Optional[str], list[str]]:
+    if options.session_mode not in (None, "continue", "resume", "fork", "no-session", "ephemeral"):
+        raise KianaConfigError("session_mode", "unsupported session mode")
+    if options.session_mode in ("resume", "fork"):
+        if not isinstance(options.session_target, str) or not options.session_target.strip():
+            raise KianaConfigError("session_target", "resume and fork require a non-empty session target")
+    elif options.session_target is not None:
+        raise KianaConfigError("session_target", "a target is only valid for resume or fork")
     if options.executable is not None:
         executable = options.executable
     else:
@@ -224,14 +232,20 @@ def _resolve_config(
     permission_deny = list(options.permission_deny)
     if options.capabilities is not None:
         caps = options.capabilities
+        if not caps.read_workspace or (caps.execute and not caps.write_workspace):
+            raise KianaConfigError(
+                "capabilities", "workspace read access is required and execution requires workspace write access"
+            )
         if options.permission_mode is None and (caps.write_workspace or caps.execute):
             permission_mode = "workspace" if caps.execute else "accept-edits"
         if sandbox is None:
             sandbox = (
                 "workspace-write" if (caps.write_workspace or caps.execute) else "read-only"
             )
-        if not caps.network and "tool:web_fetch" not in permission_deny:
-            permission_deny.append("tool:web_fetch")
+        if not caps.network:
+            for rule in ("tool:web_fetch", "tool:web_search"):
+                if rule not in permission_deny:
+                    permission_deny.append(rule)
     return executable, permission_mode, sandbox, permission_deny
 
 

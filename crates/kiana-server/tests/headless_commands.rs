@@ -10,8 +10,7 @@ use kiana_config::auth::storage::AuthStorage;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
 use kiana_core::slash_commands::{
-    HeadlessPolicy, WORK_WRITE_SUBCOMMANDS, builtin_command_metadata, builtin_slash_commands,
-    lookup_command_metadata,
+    HeadlessPolicy, WORK_WRITE_SUBCOMMANDS, builtin_slash_commands, lookup_command_metadata,
 };
 use kiana_ext_api::types::{ForkOptions, NewSessionOptions, SwitchSessionOptions};
 use kiana_ext_api::{BoxFuture, LocalBoxFuture};
@@ -321,7 +320,7 @@ async fn dispatch_matrix() {
 }
 
 #[tokio::test]
-async fn help_lists_builtin_and_panel_without_queue_and_filters_query() {
+async fn help_lists_builtin_and_panel_without_interactive_shortcuts_and_filters_query() {
     LocalSet::new()
         .run_until(async {
             let project = Project::new();
@@ -337,15 +336,20 @@ async fn help_lists_builtin_and_panel_without_queue_and_filters_query() {
                     command.strip_prefix('/').unwrap()
                 })
                 .collect();
-            let mut expected: Vec<_> = builtin_command_metadata()
+            let mut expected: Vec<_> = builtin_slash_commands()
                 .iter()
-                .map(|entry| entry.name)
-                .filter(|&name| name != "queue")
+                .map(|entry| entry.name.as_str())
+                .chain(
+                    panel_commands::PANEL_COMMANDS
+                        .iter()
+                        .map(|entry| entry.name),
+                )
                 .collect();
             expected.sort_unstable();
             assert_eq!(actual, expected);
             assert!(actual.windows(2).all(|pair| pair[0] < pair[1]));
             assert!(!actual.contains(&"mcp"));
+            assert!(!actual.contains(&"agent") && !actual.contains(&"queue"));
             let filtered = text(&session, "  /help  AUTOcompact ").await;
             filtered.assert_local_success();
             assert_eq!(
@@ -363,17 +367,36 @@ async fn help_lists_builtin_and_panel_without_queue_and_filters_query() {
 }
 
 #[tokio::test]
-async fn unknown_slash_still_reaches_model() {
+async fn unregistered_commands_do_not_start_turns_or_echo_arguments() {
     LocalSet::new()
         .run_until(async {
             let project = Project::new();
             let session = project.empty_session().await;
-            for command in ["/unregistered ask", "/mcp", "  /mcp list  "] {
+            for command in [
+                "/unregistered ask",
+                "/mcp",
+                "  /mcp list  ",
+                "/comapct private",
+                "/clear",
+                "/exit",
+            ] {
                 let outcome = text(&session, command).await;
-                assert_eq!(outcome.exit, 0, "{outcome:?}");
-                assert_eq!(outcome.prompts, [command]);
-                assert_eq!(outcome.stdout, "Assistant response\n");
-                assert!(outcome.stderr.is_empty());
+                assert_eq!(outcome.exit, 2, "{outcome:?}");
+                assert!(outcome.prompts.is_empty());
+                assert!(outcome.stdout.is_empty());
+                assert!(outcome.stderr.contains("Unknown command"));
+                assert!(!outcome.stderr.contains("private"));
+                if command.starts_with("/comapct") {
+                    assert!(outcome.stderr.contains("/compact"));
+                }
+            }
+            for literal in [
+                "/tmp/project/source.rs",
+                "Explain /unregistered",
+                "/init instructions",
+            ] {
+                let outcome = text(&session, literal).await;
+                assert_eq!(outcome.prompts, [literal]);
             }
         })
         .await;

@@ -1,6 +1,6 @@
 //! 引擎基础：prelude 安装、唯一入口 `with_js`、限制/看门狗、错误物化、泄漏。
 //!
-//! 设计文档 §2.0–§2.7、§10.5；`ARCHITECTURE.md` §5 的 `engine/mod.rs` / `engine/limits.rs`。
+//! 设计文档 §2.0–§2.7、§10.5；`docs/wiki/reference/ARCHITECTURE.md` §5 的 `engine/mod.rs` / `engine/limits.rs`。
 //! TS 对应物：无（Node/jiti 由 V8 提供这些能力）。
 
 mod support;

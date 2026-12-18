@@ -23,14 +23,7 @@ pub type ServerResult<T> = (ServerId, Result<T, LspError>);
 impl LspServerManager {
     /// Lists known instances individually so progress from different project roots stays distinct.
     pub async fn all_statuses(&self) -> Vec<(ServerId, ServerStatus)> {
-        let mut servers = self.servers.lock().await;
-        servers
-            .iter_mut()
-            .map(|(id, server)| {
-                server.refresh(self.policy.failure_cooldown);
-                (id.clone(), server.status())
-            })
-            .collect()
+        self.all_statuses_snapshot()
     }
 
     /// Starts all matching configured and discovered servers in parallel.
@@ -206,10 +199,7 @@ impl LspServerManager {
         query: &str,
         cancellation: &CancellationToken,
     ) -> Vec<ServerResult<Vec<SymbolInformation>>> {
-        let mut configs: Vec<_> = self
-            .servers
-            .lock()
-            .await
+        let mut configs: Vec<_> = crate::lock_unpoisoned(&self.servers)
             .iter()
             .map(|(id, active)| (id.clone(), active.launch.clone()))
             .collect();
@@ -256,7 +246,7 @@ impl LspServerManager {
     pub async fn restart_server(&self, id: &ServerId) -> Result<bool, LspError> {
         let result = {
             let _lifecycle = self.lifecycle.read().await;
-            let mut servers = self.servers.lock().await;
+            let mut servers = crate::lock_unpoisoned(&self.servers);
             let Some(active) = servers.get_mut(id) else {
                 return Ok(false);
             };
@@ -281,7 +271,7 @@ impl LspServerManager {
     pub async fn reload_workspace(&self) -> Result<(), LspError> {
         let running = {
             let _lifecycle = self.lifecycle.read().await;
-            let mut servers = self.servers.lock().await;
+            let mut servers = crate::lock_unpoisoned(&self.servers);
             let mut running = Vec::new();
             for (id, server) in servers.iter_mut() {
                 server.refresh(self.policy.failure_cooldown);
@@ -313,7 +303,7 @@ impl LspServerManager {
         }
         let lifecycle = Arc::clone(&self.lifecycle).write_owned().await;
         let mut phases = Vec::new();
-        for (id, server) in self.servers.lock().await.iter_mut() {
+        for (id, server) in crate::lock_unpoisoned(&self.servers).iter_mut() {
             server.refresh(self.policy.failure_cooldown);
             if let Phase::Running { client, .. } = &server.phase
                 && Arc::strong_count(client) == 1
@@ -331,7 +321,7 @@ impl LspServerManager {
             let mut first_error = None;
             for (id, result) in results {
                 if let Err(error) = result {
-                    servers.lock().await[&id].shutdown_error = Some(error.clone());
+                    crate::lock_unpoisoned(&servers)[&id].shutdown_error = Some(error.clone());
                     first_error.get_or_insert(error);
                 } else {
                     ids.push(id);

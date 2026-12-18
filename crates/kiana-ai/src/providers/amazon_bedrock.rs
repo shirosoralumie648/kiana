@@ -12,7 +12,7 @@
 //! - `resolve` 按固定顺序探测存储凭证与 ambient 环境，只回答「这个 provider 当前是否
 //!   已配置、用哪种凭据」，真正的签名与取凭证由 `bedrock-converse-stream` 适配器完成。
 //!
-//! # 解析顺序（与 spec/ai-core.md §2.3.5 一致）
+//! # 解析顺序（与 docs/wiki/reference/spec/ai-core.md §2.3.5 一致）
 //!
 //! 1. 存储凭证里的非空 `key` → `ModelAuth.api_key`（Bearer token）；
 //! 2. `AWS_BEARER_TOKEN_BEDROCK` 非空 → 已配置，但不复制 key（适配器自己读环境）；

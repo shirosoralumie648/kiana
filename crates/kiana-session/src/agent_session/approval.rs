@@ -2,6 +2,10 @@
 //! 审批 Broker 和工具调用钩子通过这些方法处理请求、决策与执行记录。
 
 mod standing;
+mod terminal;
+pub(super) use terminal::{
+    ask_for_approval, build_permission_card_request, permission_card_choice_to_decision,
+};
 
 use super::*;
 
@@ -93,104 +97,6 @@ const APPROVAL_SCOPE_PROJECT: &str = "This project";
 const APPROVAL_SCOPE_LOCAL: &str = "This machine (local)";
 /// CLI `--yes` 自动批准的审计原因（`permission_decided.reason`）。
 pub const AUTO_APPROVE_REASON: &str = "Auto-approved by --yes (no interactive UI).";
-
-/// 结构化审批：三次以内的选择（主选择 → 作用域 / 拒绝原因）。
-///
-/// 使用 `ExtensionUiContext::select` 而不是旧的 Yes/No `confirm`，这样 TUI 与 RPC 都能
-/// 展示「只允许一次 / 总是允许 / 拒绝」。选择器关闭或返回未知值时按拒绝处理
-/// （fail-closed）。
-pub(super) async fn ask_for_approval(
-    ui_context: &dyn ExtensionUiContext,
-    prompt: &str,
-) -> ApprovalDecision {
-    let title = format!("Permission required\n{prompt}");
-    let options = vec![
-        APPROVAL_ALLOW_ONCE.to_string(),
-        APPROVAL_ALWAYS.to_string(),
-        APPROVAL_REJECT.to_string(),
-    ];
-    let Some(choice) = ui_context.select(&title, &options, None).await else {
-        return ApprovalDecision::Reject {
-            reason: Some("Approval was cancelled.".to_string()),
-        };
-    };
-    match choice.as_str() {
-        APPROVAL_ALLOW_ONCE => ApprovalDecision::AllowOnce,
-        APPROVAL_ALWAYS => {
-            let scopes = vec![
-                APPROVAL_SCOPE_SESSION.to_string(),
-                APPROVAL_SCOPE_PROJECT.to_string(),
-                APPROVAL_SCOPE_LOCAL.to_string(),
-            ];
-            let Some(scope) = ui_context
-                .select("Remember this permission?", &scopes, None)
-                .await
-            else {
-                return ApprovalDecision::Reject {
-                    reason: Some("Approval was cancelled.".to_string()),
-                };
-            };
-            let scope = match scope.as_str() {
-                APPROVAL_SCOPE_SESSION => ApprovalScope::Session,
-                APPROVAL_SCOPE_PROJECT => ApprovalScope::Project,
-                APPROVAL_SCOPE_LOCAL => ApprovalScope::Local,
-                _ => {
-                    return ApprovalDecision::Reject {
-                        reason: Some("Unknown permission scope.".to_string()),
-                    };
-                }
-            };
-            ApprovalDecision::AllowAlways { scope }
-        }
-        APPROVAL_REJECT => {
-            let reason = ui_context
-                .input("Reason for rejecting (optional)", None, None)
-                .await
-                .and_then(|reason| {
-                    let reason = reason.trim().to_string();
-                    (!reason.is_empty()).then_some(reason)
-                });
-            ApprovalDecision::Reject { reason }
-        }
-        _ => ApprovalDecision::Reject {
-            reason: Some("Unknown permission choice.".to_string()),
-        },
-    }
-}
-
-/// 审批卡选择 → 权限层决策。
-pub(super) fn permission_card_choice_to_decision(choice: PermissionCardChoice) -> ApprovalDecision {
-    match choice {
-        PermissionCardChoice::AllowOnce => ApprovalDecision::AllowOnce,
-        PermissionCardChoice::AllowAlways(scope) => ApprovalDecision::AllowAlways {
-            scope: match scope {
-                PermissionScopeKind::Session => ApprovalScope::Session,
-                PermissionScopeKind::Project => ApprovalScope::Project,
-                PermissionScopeKind::Local => ApprovalScope::Local,
-            },
-        },
-        PermissionCardChoice::Reject { reason } => ApprovalDecision::Reject { reason },
-    }
-}
-
-/// 构造 per-tool 审批卡请求。
-///
-/// `dangerous` 必须来自权限层的命令分析（[`PermissionRequest::is_dangerous`]），不能用
-/// 调用方的猜测：危险动作在卡片里默认聚焦 Reject 且 Enter 不批准。
-pub(super) fn build_permission_card_request(
-    request: &PermissionRequest,
-    reason: String,
-    always_scopes: Vec<PermissionScopeKind>,
-) -> PermissionCardRequest {
-    PermissionCardRequest {
-        tool_name: request.tool_name.clone(),
-        args: request.args.clone(),
-        cwd: request.cwd.display().to_string(),
-        decision_reason: reason,
-        always_scopes,
-        dangerous: request.is_dangerous(),
-    }
-}
 
 /// PreToolUse hook 对工具调用流程的影响。
 pub(super) enum PreToolUseHookEffect {
@@ -497,6 +403,12 @@ impl Core {
                 .as_ref()
                 .and_then(|h| h.runs.get(&view.record.run_id)),
         ) && !run.is_terminal()
+            // A live worker records its own terminal receipt (with usage,
+            // previous effects and evidence). Only orphaned runs need a
+            // synthetic failure while recovering an outstanding decision.
+            && !crate::subagent::work_store::work_is_live(
+                &owner, crate::subagent::WorkId(view.record.work_id), &run.run_id
+            )
         {
             let stop_reason = if decision == ApprovalDecisionKind::Expired {
                 "approval_expired"

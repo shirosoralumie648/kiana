@@ -1,3 +1,6 @@
+//! 通过任务局部变量向嵌套调用传递工具上下文、父调用标识和预算。
+//! 当前作用域单独跟踪已记账用量，外层转发同一结果时扣除这部分，防止重复计费。
+
 use std::future::Future;
 
 use kiana_ai::types::Usage;
@@ -6,6 +9,7 @@ use super::*;
 use crate::budget::{BudgetHandle, BudgetStopReason, usage_token_count};
 
 tokio::task_local! {
+    static HOOK_LEASE: ToolHookLease;
     static TOOL_EXECUTION_SCOPE: Option<ToolExecutionScope>;
     static SYNTHETIC_TOOL_PARENT: String;
 }
@@ -157,5 +161,32 @@ impl PrepaidToolUsage {
         };
         remaining.cost.total = (usage.cost.total - self.cost).max(0.0);
         remaining
+    }
+}
+
+/// Private host resources attached to one prepared call. Dropping a deferred,
+/// blocked, panicking or cancelled call drops its guard without faking an after-hook.
+/// Model-supplied call IDs are never used to find the guard.
+#[derive(Clone, Default)]
+pub struct ToolHookLease(Arc<std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>>);
+
+impl ToolHookLease {
+    pub(super) async fn scope<F: Future>(&self, future: F) -> F::Output {
+        HOOK_LEASE.scope(self.clone(), future).await
+    }
+
+    /// Capture before crossing a task or thread boundary.
+    pub fn current() -> Option<Self> {
+        HOOK_LEASE.try_with(Clone::clone).ok()
+    }
+
+    /// Install one guard for the duration of this call, returning false on a duplicate.
+    pub fn retain<T: Send + Sync + 'static>(&self, guard: T) -> bool {
+        self.0.set(Box::new(guard)).is_ok()
+    }
+
+    /// Borrow the guard installed by the corresponding before-hook.
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.get()?.downcast_ref()
     }
 }

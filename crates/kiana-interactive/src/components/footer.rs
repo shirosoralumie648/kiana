@@ -12,13 +12,14 @@
 //! - `ReadonlyFooterDataProvider`：git 分支、扩展状态、可用 provider 数；
 //! - 进程环境：`HOME` / `USERPROFILE`（用于 `~` 缩写）。
 //!
-//! 调用方是 `interactive_mode`：本组件被包在 `Rc<RefCell<...>>` 中按帧调用
+//! 宿主可将组件包在 `Rc<RefCell<...>>` 中按帧调用
 //! `render(width)`；切换会话时调用 `set_session` 替换数据源。
 //!
 //! ## 渲染流程
 //!
-//! `render` 每次调用都重新收集数据（本实现没有跨帧缓存）：
-//! 1. 全量扫描 `session_manager.get_entries()` 汇总 usage（见 `get_session_stats`）；
+//! `render` 使用增量会话统计缓存（`SessionStatsCache`），其余只读元数据按帧刷新：
+//! 1. 按 `(session_id, entry_count, last_entry_id)` 复用或增量累加 `session_manager.get_entries()`
+//!    的 usage（见 `get_session_stats`），并在 `AgentSession` 上走 O(1) 快路径避免每帧克隆条目；
 //! 2. 第一行左侧为模型与思考强度，右侧为权限模式；
 //! 3. 第二行左侧为目录、Git 分支和会话名，右侧为上下文占用和其它用量；
 //! 4. 若扩展状态表非空，追加第三行（按键名排序、逐项清洗换行后以空格拼接）。
@@ -31,7 +32,7 @@
 //! - 返回的是带 ANSI 的字符串；同一行由多个着色片段拼接，测试通常先用
 //!   `strip_ansi` 去色再断言。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`FooterComponent::new`]（`AgentSession`, `Arc<dyn ReadonlyFooterDataProvider>`）
 //! - `set_session` / `set_auto_compact_enabled` / `invalidate` / `dispose`
@@ -164,6 +165,13 @@ pub trait FooterSession {
     fn routed_model(&self) -> Option<FooterRoutedModel>;
     /// `session.modelRuntime.isUsingSubscription(provider)`。
     fn is_using_subscription(&self, provider: &str) -> bool;
+    /// 可选的 O(1) 统计缓存键 `(session_id, entry_count, leaf_id)`。
+    ///
+    /// `AgentSession` 实现该方法以避免在缓存命中时克隆全部历史条目；替身实现可沿用
+    /// 默认 `None`，由 `FooterComponent` 退回到基于 `get_entries()` 的增量缓存。
+    fn stats_cache_key(&self) -> Option<(String, usize, Option<String>)> {
+        None
+    }
 }
 
 /// footer 需要的模型字段（`state.model` 的子集）。
@@ -228,6 +236,16 @@ impl FooterSession for AgentSession {
 
     fn is_using_subscription(&self, provider: &str) -> bool {
         self.model_runtime().is_using_subscription(provider)
+    }
+
+    fn stats_cache_key(&self) -> Option<(String, usize, Option<String>)> {
+        Some(self.with_session_manager_mut(|manager| {
+            (
+                manager.get_session_id().to_owned(),
+                manager.get_entry_count(),
+                manager.get_leaf_id().map(str::to_owned),
+            )
+        }))
     }
 }
 
@@ -442,6 +460,9 @@ pub struct FooterComponent {
     translator: Option<Translator>,
     settings: Option<kiana_config::settings::SettingsManager>,
     command_status: Vec<String>,
+    stats_cache: Option<SessionStatsCache>,
+    #[cfg(test)]
+    stats_entries_scanned: usize,
 }
 
 impl FooterComponent {
@@ -462,6 +483,9 @@ impl FooterComponent {
             translator: None,
             settings: Some(settings),
             command_status: Vec::new(),
+            stats_cache: None,
+            #[cfg(test)]
+            stats_entries_scanned: 0,
         }
     }
 
@@ -483,20 +507,25 @@ impl FooterComponent {
             translator: None,
             settings: None,
             command_status: Vec::new(),
+            stats_cache: None,
+            #[cfg(test)]
+            stats_entries_scanned: 0,
         }
     }
 
     /// `setSession(session)`。
     ///
-    /// 会话 rebind 时同步重读权限模式，避免 footer 继续显示旧会话的模式。
+    /// 会话 rebind 时同步重读权限模式并清空统计缓存，避免 footer 继续显示旧会话数据。
     pub fn set_session(&mut self, session: AgentSession) {
         self.permission_mode = session.permission_mode();
         self.settings = Some(session.settings_manager());
         self.command_status.clear();
+        self.stats_cache = None;
         self.session = Box::new(session);
     }
 
-    pub(crate) fn set_translator(&mut self, translator: Translator) {
+    /// Localize the labels of this footer.
+    pub fn set_translator(&mut self, translator: Translator) {
         self.translator = Some(translator);
     }
 
@@ -524,7 +553,8 @@ impl FooterComponent {
         self.auto_compact_enabled = enabled;
     }
 
-    pub(crate) fn set_command_status(&mut self, lines: Vec<String>) {
+    /// Replace the status lines supplied by the host command.
+    pub fn set_command_status(&mut self, lines: Vec<String>) {
         self.command_status = lines;
     }
 
@@ -533,17 +563,30 @@ impl FooterComponent {
         self.auto_compact_enabled
     }
 
-    /// `invalidate()`：no-op（git 分支缓存由 provider 负责）。
-    pub fn invalidate(&mut self) {}
+    /// `invalidate()`：清空会话统计缓存，下次渲染时完整重算（git 分支缓存由 provider 负责）。
+    pub fn invalidate(&mut self) {
+        self.stats_cache = None;
+    }
 
     /// `dispose()`：no-op。
     pub fn dispose(&mut self) {}
 }
 
 /// `getSessionStats()` 的结果。
+#[derive(Clone, Debug, PartialEq)]
 struct SessionStats {
     usage_totals: UsageTotals,
     latest_cache_hit_rate: Option<f64>,
+}
+
+/// 增量会话统计缓存，避免每帧重复扫描完整历史。
+#[derive(Clone, Debug)]
+struct SessionStatsCache {
+    session_id: String,
+    entry_count: usize,
+    last_entry_id: Option<String>,
+    fast_key: Option<(String, usize, Option<String>)>,
+    stats: SessionStats,
 }
 
 struct FooterStatus<'a> {
@@ -558,10 +601,50 @@ struct FooterStatus<'a> {
 }
 
 impl FooterComponent {
-    /// 汇总整条会话的用量。
+    fn accumulate_entry_stats(stats: &mut SessionStats, entry: &SessionEntry) {
+        match entry {
+            SessionEntry::Usage(entry) => {
+                add_usage_to_totals(&mut stats.usage_totals, &entry.usage);
+            }
+            SessionEntry::Message(entry) => match &entry.message {
+                AgentMessage::Standard(Message::Assistant(message)) => {
+                    add_usage_to_totals(&mut stats.usage_totals, &message.usage);
+                    let latest_prompt_tokens =
+                        message.usage.input + message.usage.cache_read + message.usage.cache_write;
+                    stats.latest_cache_hit_rate = if latest_prompt_tokens > 0 {
+                        Some(message.usage.cache_read as f64 / latest_prompt_tokens as f64 * 100.0)
+                    } else {
+                        None
+                    };
+                }
+                AgentMessage::Standard(Message::ToolResult(message)) => {
+                    if let Some(usage) = &message.usage {
+                        add_usage_to_totals(&mut stats.usage_totals, usage);
+                    }
+                }
+                _ => {}
+            },
+            SessionEntry::BranchSummary(entry) => {
+                if let Some(usage) = &entry.usage {
+                    add_usage_to_totals(&mut stats.usage_totals, usage);
+                }
+            }
+            SessionEntry::Compaction(entry) => {
+                if let Some(usage) = &entry.usage {
+                    add_usage_to_totals(&mut stats.usage_totals, usage);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 汇总整条会话的用量（带增量缓存）。
     ///
-    /// TS 用 `sessionManager.getEntryCount()` 作为缓存键；`ReadonlySessionManager` 没有该
-    /// 方法（冻结契约），因此每帧重算（输出相同，纯性能差异）。
+    /// 缓存键为 `(session_id, entry_count, last_entry_id)`，并在 `AgentSession` 上附带
+    /// O(1) `fast_key` 避免缓存命中时克隆条目：
+    /// - 命中：直接复用缓存，不扫描任何条目；
+    /// - 增量追加：同一会话且前缀末尾 id 匹配时，只扫描新增区间 `cached_entry_count..`；
+    /// - 会话切换、条目截断/改写或显式 `invalidate()`：完整重算。
     ///
     /// 计入的条目（其余一律忽略）：
     /// - `SessionEntry::Usage`：直接累加；
@@ -573,56 +656,71 @@ impl FooterComponent {
     /// 缓存命中率取 `get_entries()` 顺序中**最后一条** assistant 消息：分母为
     /// `input + cache_read + cache_write`（不含 output），分子为 `cache_read`，结果乘 100。
     /// 分母为 0 时置 `None`，因此此前的命中率会被覆盖掉。
-    fn get_session_stats(&self) -> SessionStats {
+    fn get_session_stats(&mut self) -> SessionStats {
         let session_manager = self.session.session_manager();
-        let mut usage_totals = create_usage_totals();
-        let mut latest_cache_hit_rate: Option<f64> = None;
+        let session_id = session_manager.get_session_id();
+        let fast_key = self
+            .session
+            .stats_cache_key()
+            .filter(|(key_session_id, _, _)| key_session_id == session_id);
 
-        for entry in session_manager.get_entries() {
-            match &entry {
-                SessionEntry::Usage(entry) => {
-                    add_usage_to_totals(&mut usage_totals, &entry.usage);
+        if let (Some(cache), Some(fast_key)) = (&self.stats_cache, &fast_key)
+            && cache.session_id == session_id
+            && cache.fast_key.as_ref() == Some(fast_key)
+        {
+            return cache.stats.clone();
+        }
+
+        let entries = session_manager.get_entries();
+        let entry_count = entries.len();
+        let last_entry_id = entries.last().map(|entry| entry.id().to_owned());
+
+        if let Some(cache) = &mut self.stats_cache
+            && cache.session_id == session_id
+        {
+            if cache.entry_count == entry_count && cache.last_entry_id == last_entry_id {
+                cache.fast_key = fast_key;
+                return cache.stats.clone();
+            }
+            let prefix_intact = cache.entry_count == 0
+                || (entry_count > cache.entry_count
+                    && entries.get(cache.entry_count - 1).map(SessionEntry::id)
+                        == cache.last_entry_id.as_deref());
+            if entry_count > cache.entry_count && prefix_intact {
+                let delta = &entries[cache.entry_count..];
+                for entry in delta {
+                    Self::accumulate_entry_stats(&mut cache.stats, entry);
                 }
-                SessionEntry::Message(entry) => match &entry.message {
-                    AgentMessage::Standard(Message::Assistant(message)) => {
-                        add_usage_to_totals(&mut usage_totals, &message.usage);
-                        let latest_prompt_tokens = message.usage.input
-                            + message.usage.cache_read
-                            + message.usage.cache_write;
-                        latest_cache_hit_rate = if latest_prompt_tokens > 0 {
-                            Some(
-                                message.usage.cache_read as f64 / latest_prompt_tokens as f64
-                                    * 100.0,
-                            )
-                        } else {
-                            None
-                        };
-                    }
-                    AgentMessage::Standard(Message::ToolResult(message)) => {
-                        if let Some(usage) = &message.usage {
-                            add_usage_to_totals(&mut usage_totals, usage);
-                        }
-                    }
-                    _ => {}
-                },
-                SessionEntry::BranchSummary(entry) => {
-                    if let Some(usage) = &entry.usage {
-                        add_usage_to_totals(&mut usage_totals, usage);
-                    }
+                #[cfg(test)]
+                {
+                    self.stats_entries_scanned += delta.len();
                 }
-                SessionEntry::Compaction(entry) => {
-                    if let Some(usage) = &entry.usage {
-                        add_usage_to_totals(&mut usage_totals, usage);
-                    }
-                }
-                _ => {}
+                cache.entry_count = entry_count;
+                cache.last_entry_id = last_entry_id;
+                cache.fast_key = fast_key;
+                return cache.stats.clone();
             }
         }
 
-        SessionStats {
-            usage_totals,
-            latest_cache_hit_rate,
+        let mut stats = SessionStats {
+            usage_totals: create_usage_totals(),
+            latest_cache_hit_rate: None,
+        };
+        for entry in &entries {
+            Self::accumulate_entry_stats(&mut stats, entry);
         }
+        #[cfg(test)]
+        {
+            self.stats_entries_scanned += entries.len();
+        }
+        self.stats_cache = Some(SessionStatsCache {
+            session_id: session_id.to_owned(),
+            entry_count,
+            last_entry_id,
+            fast_key,
+            stats: stats.clone(),
+        });
+        stats
     }
 }
 
@@ -917,101 +1015,13 @@ impl Component for FooterComponent {
     }
 
     fn invalidate(&mut self) {
-        // no-op：git 分支缓存由 provider 负责。
+        FooterComponent::invalidate(self);
     }
 }
 
-// The original footer layout is available to callers constructing the component from parts.
-fn render_legacy_rows(
-    width: usize,
-    status: FooterStatus<'_>,
-    mut stats_parts: Vec<String>,
-    context_full: &str,
-    context_color: Option<ThemeColor>,
-) -> Vec<String> {
-    let mut pwd = status.path.to_string();
-    if let Some(branch) = status.branch {
-        pwd = format!("{pwd} ({branch})");
-    }
-    if let Some(session_name) = status.session_name {
-        pwd = format!("{pwd} • {session_name}");
-    }
-    stats_parts.push(
-        context_color.map_or_else(|| context_full.to_string(), |color| fg(color, context_full)),
-    );
-    if kiana_config::defaults::are_experimental_features_enabled() {
-        stats_parts.push(format!(
-            "{} {}",
-            fg(ThemeColor::Dim, "•"),
-            bold(&fg(ThemeColor::Warning, "xp"))
-        ));
-    }
-
-    // 左栏先按完整内容测量；超过整行宽度时先截断自己，避免把右栏挤没。
-    let mut stats_left = stats_parts.join(" ");
-    let mut stats_left_width = visible_width(&stats_left);
-    if stats_left_width > width {
-        stats_left = truncate_to_width(&stats_left, width, "...", false);
-        stats_left_width = visible_width(&stats_left);
-    }
-
-    // 阶段 4：第二行右半部分。模型名缺失或为空时显示 `no-model`。
-    const MIN_PADDING: usize = 2;
-    let mut right_side_without_provider = status.model_name.to_string();
-    if let Some(effort) = status.effort {
-        right_side_without_provider.push_str(&format!(" • {effort}"));
-    }
-    if let Some(route) = status.route {
-        right_side_without_provider.push_str(&format!(" → {route}"));
-    }
-    if !status.permission.is_empty() {
-        right_side_without_provider.push_str(&format!(" • {}", status.permission));
-    }
-
-    // 有多个可用 provider 时才加 `(provider)` 前缀；若因此放不下，退回无前缀版本。
-    let mut right_side = right_side_without_provider.clone();
-    if let Some(provider) = status.provider {
-        right_side = format!("({provider}) {right_side_without_provider}");
-        if stats_left_width + MIN_PADDING + visible_width(&right_side) > width {
-            right_side = right_side_without_provider;
-        }
-    }
-
-    // 整行能容纳时用空格把右栏推到行尾；否则右栏截断，且优先让左栏完整可读。
-    let right_side_width = visible_width(&right_side);
-    let total_needed = stats_left_width + MIN_PADDING + right_side_width;
-    // `statsLine.slice(statsLeft.length)`：statsLine 总是以 statsLeft 原样开头，
-    // 因此 remainder 就是 padding + rightSide（或空串）。
-    let remainder = if total_needed <= width {
-        let padding = " ".repeat(width - stats_left_width - right_side_width);
-        format!("{padding}{right_side}")
-    } else {
-        let available_for_right = width.saturating_sub(stats_left_width + MIN_PADDING);
-        if available_for_right > 0 {
-            let truncated_right = truncate_to_width(&right_side, available_for_right, "", false);
-            let truncated_right_width = visible_width(&truncated_right);
-            let padding = " ".repeat(
-                width
-                    .saturating_sub(stats_left_width)
-                    .saturating_sub(truncated_right_width),
-            );
-            format!("{padding}{truncated_right}")
-        } else {
-            String::new()
-        }
-    };
-
-    // statsLeft 与 remainder 分别套 dim（上下文百分比段的 reset 会清掉外层 dim）。
-    let dim_stats_left = fg(ThemeColor::Dim, &stats_left);
-    let dim_remainder = fg(ThemeColor::Dim, &remainder);
-    let pwd_line = truncate_to_width(
-        &fg(ThemeColor::Dim, &pwd),
-        width,
-        &fg(ThemeColor::Dim, "..."),
-        false,
-    );
-    vec![pwd_line, format!("{dim_stats_left}{dim_remainder}")]
-}
+#[path = "footer/legacy.rs"]
+mod legacy;
+use legacy::render_legacy_rows;
 
 fn bold(text: &str) -> String {
     kiana_tui::theme::THEME
@@ -1028,56 +1038,5 @@ pub fn compare_status_keys(a: &str, b: &str) -> Ordering {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kiana_tui::text::strip_terminal_sequences;
-
-    #[test]
-    fn narrow_status_rows_keep_permission_and_fit_the_terminal() {
-        kiana_tui::theme::init_theme(Some("dark"), false);
-        let model = "long-provider-model-v2026";
-        let permission = fg(ThemeColor::Error, "跳过权限确认");
-        for width in 0..64 {
-            let model = model_status(
-                model,
-                Some("高"),
-                Some("routed model"),
-                None,
-                available_left_width(status_width(width), &permission),
-            );
-            let line = status_row(&model, &permission, width);
-            assert!(visible_width(&line) <= width, "{width}: {line:?}");
-        }
-        let width = 40;
-        let model = model_status(
-            model,
-            Some("高"),
-            None,
-            None,
-            available_left_width(status_width(width), &permission),
-        );
-        let line = strip_terminal_sequences(&status_row(&model, &permission, width));
-        assert!(line.starts_with("  long-provider-"), "{line:?}");
-        assert!(line.contains(" · 高"), "{line:?}");
-        assert!(line.ends_with("跳过权限确认"), "{line:?}");
-    }
-
-    #[test]
-    fn narrow_workspace_row_keeps_current_directory_and_branch() {
-        kiana_tui::theme::init_theme(Some("dark"), false);
-        let width = 42;
-        let context = "上下文 20%";
-        let path = workspace_status(
-            "/a/very/long/workspace/project",
-            Some("main"),
-            Some("a long session name"),
-            available_left_width(status_width(width), context),
-        );
-        let line = strip_terminal_sequences(&status_row(&path, context, width));
-        assert!(
-            line.starts_with(&format!("  …{SEP}project · main")),
-            "{line:?}"
-        );
-        assert!(line.ends_with(context), "{line:?}");
-    }
-}
+#[path = "footer/tests.rs"]
+mod tests;

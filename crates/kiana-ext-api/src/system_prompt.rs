@@ -5,7 +5,7 @@
 //! # 为什么 `Skill` 在这里
 //!
 //! `BuildSystemPromptOptions.skills` 需要 `core/skills.ts#Skill`，而 `skills.ts` 属于
-//! `kiana-resources`（L10）；`kiana-ext-api` 是 L7，不能反向依赖。`ARCHITECTURE.md` §3.5 的
+//! `kiana-resources`（L10）；`kiana-ext-api` 是 L7，不能反向依赖。`docs/wiki/reference/ARCHITECTURE.md` §3.5 的
 //! “契约类型上移”把**只读接口**移到这里，`kiana-resources::skills` 只再导出。
 //! `LoadSkillsResult`/`loadSkills`/`formatSkillsForPrompt`/`SkillFrontmatter` 仍留在
 //! `kiana-resources`。

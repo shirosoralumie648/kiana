@@ -1,3 +1,5 @@
+//! 从程序位置判断安装方式，为更新提示选择适用的安装渠道。
+
 use std::path::Path;
 
 use kiana_core::updates::standalone_root;

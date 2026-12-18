@@ -1,3 +1,5 @@
+//! 保存各作用域的原始内容、有效设置和诊断。重新读取失败时保留可用快照供后续合并。
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};

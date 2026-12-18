@@ -18,7 +18,7 @@
 //!   JSON / 字符串 / 数字语义），以及 `utils/*`（哈希、身份头、文本渲染、转录工具、
 //!   错误体截断）与 `models`（`ProviderStreams`、计费、思考档位钳制）。
 //! - 对应 TS：`packages/ai/src/api/mistral-conversations.ts`；逐条语义见
-//!   `spec/ai-api-other.md` §2.12。
+//!   `docs/wiki/reference/spec/ai-api-other.md` §2.12。
 //!
 //! # 一次请求的执行流程
 //!
@@ -509,7 +509,7 @@ pub type NormalizerHandle = Arc<dyn Fn(&str, &Model, &AssistantMessage) -> Strin
 /// 3. 否则以“清洗结果；清洗后为空则用原文”为种子，`attempt > 0` 时再拼 `:<attempt>`，
 ///    对种子取 `short_hash`，过滤出字母数字并截前 9 位。
 ///
-/// `short_hash` 的算法必须与 `spec/ai-api-other.md` §2.12.2 规定的 `shortHash` 逐位一致：
+/// `short_hash` 的算法必须与 `docs/wiki/reference/spec/ai-api-other.md` §2.12.2 规定的 `shortHash` 逐位一致：
 /// 它决定发往服务端的 id 文本，两份实现对同一原始 id 必须给出相同结果。
 pub fn derive_mistral_tool_call_id(id: &str, attempt: usize) -> String {
     let normalized: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -829,7 +829,7 @@ fn has_mistral_header_override(
 ///
 /// 与其它适配器不同，这里**不读** `KIANA_CACHE_RETENTION`：Mistral 没有
 /// `resolveCacheRetention` 这一步，环境变量对本 API 无效
-/// （`spec/ai-api-other.md` §2.12.4）。
+/// （`docs/wiki/reference/spec/ai-api-other.md` §2.12.4）。
 fn should_use_prompt_caching(options: &StreamOptions) -> bool {
     options.cache_retention != Some(CacheRetention::None)
         && options

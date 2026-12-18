@@ -51,7 +51,7 @@
 //!   `Arc<Mutex<Option<ClassifierHttpError>>>`，重试结束后按 message 匹配取回（见
 //!   `post_json` 尾段）。
 //! - header 与 payload 都在进入重试前准备好：TS 每次尝试重建 `Headers` 对象，但输入都是
-//!   不可变快照，合并结果相同（`spec/ai-api-other.md` §A.1.2）。
+//!   不可变快照，合并结果相同（`docs/wiki/reference/spec/ai-api-other.md` §A.1.2）。
 //!
 //! # 注意事项
 //!

@@ -105,8 +105,9 @@ pub enum PermissionRule {
     /// 按完整命令精确匹配。
     ///
     /// 复合命令（`echo a; rm -rf ./build`）不能安全地退化成前缀规则，所以「总是允许」
-    /// 会生成一条精确命令规则。匹配使用调用方传入的原始命令文本（含
-    /// `shellCommandPrefix`），并要求两侧 `trim` 后完全相等。
+    /// 会生成一条精确命令规则。Allow 比较含 `shellCommandPrefix` 的完整原文，
+    /// 要求两侧 `trim` 后完全相等。Ask 和 Deny 对单条命令也检查复合脚本中
+    /// 的每次调用，参数个数和内容都必须匹配。
     ExactCommand {
         /// 完整命令文本。
         command: String,
@@ -132,11 +133,11 @@ pub enum PermissionRule {
     ///
     /// 「总是允许这条精确命令」写回 settings 的形态：
     /// `{"argv": ["python3", "script.py"], "decision": "allow"}`。匹配要求 shell 词法
-    /// 归一化后的 argv 与规则**完全相等**——不是前缀，也不支持通配，并且只对单一简单
-    /// 命令生效（复合命令、重定向、命令替换没有单一 argv）。
+    /// 归一化后的 argv 与规则**完全相等**。Allow 只对单一简单命令生效。
+    /// Ask 和 Deny 按各自的 shell 方言识别每一段调用及常见包装器。
     ///
-    /// 与 [`Self::ExactCommand`] 的区别：后者比较原始命令文本，`python3 'script.py'`
-    /// 与 `python3 script.py` 不相等；本规则按词法归一化后比较，引号/空白差异不影响。
+    /// 与 [`Self::ExactCommand`] 的区别在于后者的 Allow 比较原始命令文本，
+    /// 本规则的 Allow 按词法比较，等价的引号和空白不改变 argv。
     ///
     /// Allow 型规则可以覆盖「内联解释器脚本」这一类分析不完整：用户批准的就是这段
     /// 字面代码。变量展开等其它分析不完整、网络访问、危险命令与不可信 shell 分析仍

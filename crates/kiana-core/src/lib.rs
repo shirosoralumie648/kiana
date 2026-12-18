@@ -8,24 +8,24 @@
 //!
 //! 它把 `packages/coding-agent` 里**与具体业务无关、但多个子系统都要用**的底层能力集中实现：
 //! 配置常量与路径解析、进程/终端交互、文本处理、HTTP 传输、文件与图片处理、版本与更新辅助。
-//! `ARCHITECTURE.md` §1 的映射表统计本 crate 对应 47 个 TS 文件、约 5,360 行；Rust 侧按 §5 的
+//! `docs/wiki/reference/ARCHITECTURE.md` §1 的映射表统计本 crate 对应 47 个 TS 文件、约 5,360 行；Rust 侧按 §5 的
 //! 合并规则收拢成 32 个模块（例如 `changelog` 一个模块就合并了 6 个 TS 工具文件），所以模块名
 //! 与 TS 文件名并不总是一一对应，每个源文件的 `//!` 开头都会列出它负责的 TS 源。
 //!
 //! 另一个职责是承载**上移的契约类型**：`source_info`、`diagnostics`、`timings`、`kiana_manifest`、
-//! `slash_commands` 定义在这里，而不是最初使用它们的 crate。依据是 `ARCHITECTURE.md` §3.5：
+//! `slash_commands` 定义在这里，而不是最初使用它们的 crate。依据是 `docs/wiki/reference/ARCHITECTURE.md` §3.5：
 //! 同一符号在整个 workspace 只能有一个定义，且必须放在依赖链上最低、所有读者都能访问的 crate。
 //! 本 crate 处于 L3，L4–L13 的下游都能直接引用；定义若留在高层，低层读者就只能复制定义。
 //!
 //! # 在系统中的位置
 //!
 //! - 上游（本 crate 依赖）：`kiana-ai`、`kiana-agent-core`，以及 `kiana-json`
-//!   （JS 数字/字符串语义）。依赖边与逐条理由见 `ARCHITECTURE.md` §2.2、§2.3。
+//!   （JS 数字/字符串语义）。依赖边与逐条理由见 `docs/wiki/reference/ARCHITECTURE.md` §2.2、§2.3。
 //! - 下游包括 `kiana-session-core`、
 //!   `kiana-config`、`kiana-policy`、`kiana-tui`、`kiana-ext-api`、`kiana-tools`、
 //!   `kiana-extensions`、`kiana-resources`、
 //!   `kiana-session`、`kiana-interactive`、`kiana-server`、`kiana-coding-agent` 和 `kiana-desktop-core`；分层见
-//!   `ARCHITECTURE.md` §2.1。
+//!   `docs/wiki/reference/ARCHITECTURE.md` §2.1。
 //! - 本 crate 位于 L3。§2.2 要求每条依赖边都有实际用途、不允许顺手加依赖，因此这里的
 //!   `[dependencies]` 变化会影响整个 workspace 的编译顺序，改之前先核对 §2.2。
 //!
@@ -143,6 +143,7 @@ pub mod slash_commands;
 pub mod sleep;
 pub mod source_info;
 pub mod storage;
+pub mod suggestions;
 pub mod syntax_highlight;
 pub mod terminal_capabilities;
 #[doc(hidden)]
@@ -154,7 +155,7 @@ pub mod tracing_init;
 pub mod updates;
 pub mod zip;
 
-// `ARCHITECTURE.md` §5 记录模块职责以及与历史 TS 源的对应关系。
+// `docs/wiki/reference/ARCHITECTURE.md` §5 记录模块职责以及与历史 TS 源的对应关系。
 // These exports provide the shared helper and preference APIs used by terminal and headless callers.
 
 pub use base64_decode::base64_decode;

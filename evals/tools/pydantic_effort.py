@@ -309,7 +309,7 @@ if __name__ == '__main__':
     p.add_argument('--wiretap-root',type=Path,default=Path('/data/kiana-evals/wiretap/isolated-actors-dec01'))
     p.add_argument('--tariff',type=Path,default=DEFAULT_TARIFF)
     p.add_argument('--grade-replay',type=Path,default=RUNS/'evo-pydantic-low-glm-kiana-grade-replay-dec01')
-    p.add_argument('--markdown',type=Path,default=Path(__file__).resolve().parents[2]/'docs/plans/logs/three-way-pydantic-effort.md')
+    p.add_argument('--markdown',type=Path,default=Path(__file__).resolve().parents[2]/'target/kiana-eval-reports/three-way-pydantic-effort.md')
     p.add_argument('--watch',action='store_true')
     p.add_argument('--interval',type=int,default=60)
     args = p.parse_args()

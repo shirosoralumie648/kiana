@@ -1,3 +1,5 @@
+//! 区分配置文件与模型输出的修复规则，严格解析调用方无需经过这些容错步骤。
+
 use std::borrow::Cow;
 
 use serde_json::Value;

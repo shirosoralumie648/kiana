@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -74,8 +74,23 @@ struct ArtifactRef {
     artifact_sha256: String,
 }
 
+/// Durable failure at the execution cursor. Explicit replay invalidates it
+/// together with the corresponding node checkpoints.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkflowFailure {
+    pub node_id: String,
+    pub input_identity: String,
+    pub message: String,
+}
+
 #[derive(Deserialize, Serialize)]
 struct RunManifest {
+    // Persist a new gate instance on replay, even when the same node is reached
+    // again with identical inputs, output and graph revision.
+    #[serde(default)]
+    replay_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<WorkflowFailure>,
     format_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     graph: Option<ArtifactRef>,
@@ -86,6 +101,8 @@ impl Default for RunManifest {
     fn default() -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            replay_id: String::new(),
+            failure: None,
             graph: None,
             nodes: BTreeMap::new(),
         }
@@ -254,17 +271,45 @@ impl WorkflowCheckpointStore {
             .collect()
     }
 
+    /// Publish a failed cursor without pretending that a node produced an output.
+    pub fn save_failure(&self, run_id: &str, failure: WorkflowFailure) -> Result<()> {
+        validate_id(&failure.node_id, "node ID")?;
+        let path = self.manifest_path(run_id)?;
+        let _writer = lock_manifest(&path)?;
+        let mut manifest = read_manifest(&path)?;
+        manifest.failure = Some(failure);
+        write_manifest(&path, &manifest)
+    }
+
+    /// The failed cursor, if this run is waiting for an explicit replay.
+    pub fn load_failure(&self, run_id: &str) -> Result<Option<WorkflowFailure>> {
+        Ok(read_manifest(&self.manifest_path(run_id)?)?.failure)
+    }
+
+    /// Persistent identity of the last replay, empty before the first replay.
+    pub fn replay_id(&self, run_id: &str) -> Result<String> {
+        Ok(read_manifest(&self.manifest_path(run_id)?)?.replay_id)
+    }
+
     /// Removes all specified references together. The CAS retains their immutable blobs.
     pub fn invalidate(&self, run_id: &str, node_ids: &[String]) -> Result<()> {
         let path = self.manifest_path(run_id)?;
         for node_id in node_ids {
             validate_id(node_id, "node ID")?;
         }
-        if node_ids.is_empty() || !io_at(&path, path.try_exists())? {
+        if node_ids.is_empty() {
             return Ok(());
         }
         let _writer = lock_manifest(&path)?;
         let mut manifest = read_manifest(&path)?;
+        manifest.replay_id = uuid::Uuid::new_v4().to_string();
+        if manifest
+            .failure
+            .as_ref()
+            .is_some_and(|failure| node_ids.contains(&failure.node_id))
+        {
+            manifest.failure = None;
+        }
         for node_id in node_ids {
             manifest.nodes.remove(node_id);
         }
@@ -332,7 +377,7 @@ fn validate_id(id: &str, field: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn lock_manifest(path: &Path) -> Result<File> {
+fn lock_manifest(path: &Path) -> Result<file_durability::WriterLease> {
     let directory = parent(path);
     io_at(directory, file_durability::create_dir_all(directory))?;
     let lock_path = path.with_extension("lock");

@@ -692,7 +692,7 @@
       "items": {
         "type": "string"
       },
-      "description": "限定模型选择器和切换命令中的模型。"
+      "description": "影响 Kiana 新会话默认候选和会话模型循环范围；显式 --model 覆盖此范围，Codex TUI 的 /model 列表不按此过滤。"
     },
     "defaultTools": {
       "type": "array",

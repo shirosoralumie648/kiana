@@ -508,7 +508,7 @@ async fn treats_an_empty_install_source_as_missing() {
     assert!(!workspace.settings_path().exists());
 }
 
-/// 按 `spec/design-extension-runtime.md` §9.2 的顺序装配 JS 引擎（project_trust 派发需要）。
+/// 按 `docs/wiki/reference/spec/design-extension-runtime.md` §9.2 的顺序装配 JS 引擎（project_trust 派发需要）。
 fn install_extension_engine() -> std::rc::Rc<kiana_extensions::engine::JsEngine> {
     use kiana_extensions::engine::{self, JsEngine};
     use kiana_extensions::loader;

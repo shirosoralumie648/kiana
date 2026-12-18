@@ -1,31 +1,12 @@
-//! 模型目录的编译期产物（`ARCHITECTURE.md` §8 第 5、21 条；`spec/ai-core.md` §2.3.1/§4.1）。
+//! 构建内置模型目录。普通构建直接读取包内 `data/`，无需联网或安装 Node。
+//! 设置非空的 `KIANA_MODEL_DATA_DIR` 会完整替换该目录，路径或清单无效时中止构建。
 //!
-//! TS 侧的模型目录是两段生成物：
+//! 输入按 API 分组。校验文件集合、逐文件散列、字段以及 `type:id` 到 API 的映射后，
+//! 按 `PROVIDER_ORDER` 分别生成对话、图片、分类表，写入 `OUT_DIR/model_catalog.json`。
+//! `providers::catalog` 通过 `include_str!` 嵌入结果，运行时无需重新打开这些源文件。
 //!
-//! 1. `scripts/generate-models.ts --strict --data-only` 写 `providers/data/<provider>.json`
-//!    （git-ignored 的 hydrate 产物），每个文件两层：`api -> "type:id" -> 模型对象`；
-//! 2. 每个 `<provider>.models.ts` 用 `flattenChatModelCatalog()` 把它摊平成 `{[id]: model}`，
-//!    `models.generated.ts` 再把 40 个分片聚合成 `MODELS` / `IMAGE_MODELS` / `CLASSIFIER_MODELS`。
-//!
-//! Rust 侧不手写 40 份重复代码，也不在运行期读盘：本脚本在编译期把同一批 JSON 摊平成
-//! TS 那三张表的形状，写成 `$OUT_DIR/model_catalog.json`（按 provider 顺序、组内按摊平顺序），
-//! 由 `src/providers/catalog.rs` 用 `include_str!` 引入并解析成 `IndexMap` 静态表。
-//! `serde_json` 在工作区开启了 `preserve_order`，所以 JSON 的键序就是 `IndexMap` 的键序，
-//! 生成器写入的顺序即最终查询顺序。
-//!
-//! 目录选择顺序（§8 第 21 条）：
-//!
-//! 1. `KIANA_MODEL_DATA_DIR`（若设置）——指向另一份同结构目录；
-//! 2. 仓库内 `crates/kiana-ai/data/`；
-//! 3. 两者都缺 → `panic!`（等价 TS 的 `check:model-data` 门禁；**不要**生成空表静默通过）。
-//!
-//! 校验（等价 `scripts/model-data.ts` 的 `validateModelDataDirectory` 的编译期部分）：
-//! 每个 `<provider>.json` 的字节 sha256 与 `.manifest.json` 逐一对过（兼容检出时的 CRLF 换行）。
-//! manifest 的 `schemaVersion`、`structureHash`（把每个文件重新摊平成 `{provider: {"type:id": api}}`，
-//! 两侧键都按码元序排序后 `JSON.stringify` 再 sha256）、`files` 键集合都必须吻合。每个模型对象再过
-//! `validateModelValue` 的全部字段检查（错误按 TS 的 `Invalid generated model data:` 汇总格式一次性抛出）。
-//! `generatedAt` 非法在 TS 的运行时 getter（`getBuiltinModelDataGeneratedAt()`）里得到
-//! `undefined`，Rust 侧沿用该语义输出 `null`（TS 的 `check:model-data` 另有独立校验）。
+//! `structureHash` 使用按码元排序的结构计算，与展示顺序无关。文件散列容忍检出时的 CRLF。
+//! 无法解析的 `generatedAt` 写成 `null`，使用者应允许快照时间缺失。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -37,9 +18,8 @@ use sha2::{Digest, Sha256};
 /// `.manifest.json` 允许的 schema 版本（`MODEL_DATA_SCHEMA_VERSION`）。
 const MODEL_DATA_SCHEMA_VERSION: i64 = 6;
 
-/// 40 个 provider 的**固定顺序**：`spec/ai-core.md` §2.3.1 == `models.generated.ts` 的 import 顺序
-/// == `Object.keys(MODELS)`。`.manifest.json` 的 `files` 是**码元序**，不是这个顺序
-/// （`google-vertex` 排在 `google` 前、`minimax-cn` 排在 `minimax` 前……），所以顺序以本表为准。
+/// 渠道枚举顺序是可观察行为。清单按文件名排序，直接遍历会改变相近名称的先后顺序，
+/// 例如 `google-vertex.json` 在清单中排在 `google.json` 之前。
 const PROVIDER_ORDER: &[&str] = &[
     "amazon-bedrock",
     "ant-ling",
@@ -108,7 +88,7 @@ fn main() {
         .get("files")
         .and_then(Value::as_object)
         .unwrap_or_else(|| panic!("model data manifest has no file hashes"));
-    // 顺序以 `PROVIDER_ORDER` 为准；manifest 必须恰好覆盖这 40 个文件（哈希逐个取出）。
+    // 顺序以 `PROVIDER_ORDER` 为准；manifest 必须恰好覆盖表中各文件（哈希逐个取出）。
     let provider_files: Vec<(String, String)> = PROVIDER_ORDER
         .iter()
         .map(|provider| {
@@ -303,7 +283,7 @@ fn resolve_data_dir() -> PathBuf {
     }
     panic!(
         "generated model data is missing: set KIANA_MODEL_DATA_DIR to a directory holding the 40 \
-         <provider>.json files plus .manifest.json, or restore {} (ARCHITECTURE.md §8 items 5/21; \
+         <provider>.json files plus .manifest.json, or restore {} (docs/wiki/reference/ARCHITECTURE.md §8 items 5/21; \
          in the TypeScript repo run `npm run hydrate-model-data`)",
         vendored.display()
     );

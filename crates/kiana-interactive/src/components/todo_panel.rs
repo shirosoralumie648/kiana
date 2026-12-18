@@ -20,7 +20,8 @@ impl TodoPanel {
         }
     }
 
-    pub(crate) fn dismissible(mut self, on_close: impl FnOnce() + 'static) -> Self {
+    /// Invoke the host callback when the plan is dismissed.
+    pub fn dismissible(mut self, on_close: impl FnOnce() + 'static) -> Self {
         self.on_close = Some(Box::new(on_close));
         self
     }

@@ -52,5 +52,15 @@
   "execCellMuted": "\u001b[38;2;157;165;169m",
   "verifyPassed": "\u001b[38;2;104;183;141m",
   "verifyPending": "\u001b[38;2;205;154;34m",
-  "staleBadge": "\u001b[38;2;205;154;34m"
+  "staleBadge": "\u001b[38;2;205;154;34m",
+  "radianceBrand": "\u001b[38;2;167;152;215m",
+  "radianceSky": "\u001b[38;2;167;152;215m",
+  "radianceAgent": "\u001b[38;2;167;152;215m",
+  "radianceTextSecondary": "\u001b[38;2;157;165;169m",
+  "radianceBorderInteractive": "\u001b[38;2;160;142;213m",
+  "radianceOnBrand": "\u001b[38;2;222;224;225m",
+  "radianceGradientStart": "\u001b[38;2;167;152;215m",
+  "radianceGradientMid1": "\u001b[38;2;167;152;215m",
+  "radianceGradientMid2": "\u001b[38;2;167;152;215m",
+  "radianceGradientEnd": "\u001b[38;2;104;183;141m"
 }

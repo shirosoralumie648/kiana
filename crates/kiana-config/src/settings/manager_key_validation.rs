@@ -1,3 +1,5 @@
+//! 检查点分键路径和目标值，在候选设置上应用编辑，供提交前验证。
+
 use std::path::Path;
 
 use serde_json::Value;

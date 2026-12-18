@@ -2,7 +2,7 @@
 //!
 //! 本文件是**模块根**：声明三个传输子模块，并实现 `transport.ts` 的跨单元契约
 //! （[`McpTransport`]、[`TransportEvents`]、[`McpTransportSendOptions`]、
-//! [`DEFAULT_MAX_MESSAGE_BYTES`]，见 `spec/telemetry-mcp.md` §14）。
+//! [`DEFAULT_MAX_MESSAGE_BYTES`]，见 `docs/wiki/reference/spec/telemetry-mcp.md` §14）。
 //!
 //! 子模块由各自的单元实现：
 //! - [`stdio`] — `transports/stdio.ts`（`StdioTransport`）；

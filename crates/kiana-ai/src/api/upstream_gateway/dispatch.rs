@@ -1,3 +1,5 @@
+//! 统一派发上游请求，复用客户端并统计网关调用。提供商负责构造各自协议的载荷。
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 

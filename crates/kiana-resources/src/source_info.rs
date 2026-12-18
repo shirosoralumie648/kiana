@@ -1,6 +1,6 @@
 //! `core/source-info.ts` 的**再导出面**。
 //!
-//! 定义在 `kiana_core::source_info`（理由见 `ARCHITECTURE.md` §3.5）；本模块只 re-export，
+//! 定义在 `kiana_core::source_info`（理由见 `docs/wiki/reference/ARCHITECTURE.md` §3.5）；本模块只 re-export，
 //! 保持 TS 的模块路径（`kiana_resources::source_info::SourceInfo` 与源码同名），不新增语义。
 //!
 //! TS: `packages/coding-agent/src/core/source-info.ts`。

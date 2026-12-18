@@ -1,3 +1,5 @@
+//! 检查定时任务目录和文件的类型、归属与访问权限。平台相关规则集中在此处。
+
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};

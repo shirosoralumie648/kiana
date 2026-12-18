@@ -19,7 +19,7 @@
 //!
 //! # 数据结构与不变量
 //! - `Inner.credentials` 是 `IndexMap<provider_id, Credential>`：用 `IndexMap` 而不是
-//!   `HashMap`，因为 `list()` 的输出顺序必须等于 TS `Map` 的首次插入顺序（spec/ai-auth.md
+//!   `HashMap`，因为 `list()` 的输出顺序必须等于 TS `Map` 的首次插入顺序（docs/wiki/reference/spec/ai-auth.md
 //!   §2.4）。更新已有 key 是原位替换、不改变位置；`delete` 用 `shift_remove`
 //!   （`swap_remove` 会把末尾元素挪进空位，破坏其余条目的顺序）。
 //! - `Inner.gates` 是 `HashMap<provider_id, Arc<tokio::sync::Mutex<()>>>`：同一 provider 的

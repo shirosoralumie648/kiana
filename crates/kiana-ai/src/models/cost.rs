@@ -10,7 +10,7 @@
 //! `usage.cost` 供上层展示与累计。它不发请求、不读全局状态，只依赖 `model.cost` 与
 //! `usage` 的计数字段；除写 `usage.cost` 外没有副作用。
 //!
-//! # 计费规则（与 TS 逐条对齐，`spec/ai-core.md` §2.1.3）
+//! # 计费规则（与 TS 逐条对齐，`docs/wiki/reference/spec/ai-core.md` §2.1.3）
 //!
 //! 1. 分档选择用输入侧总量 `input + cache_read + cache_write`，与每个
 //!    [`crate::types::ModelCostTier`] 的 `input_tokens_above` 做**严格大于**比较；阈值不同的

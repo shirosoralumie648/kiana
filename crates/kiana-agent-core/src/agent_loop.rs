@@ -1,16 +1,12 @@
-//! Runs a model through streamed turns and tool batches.
+//! 按回合驱动模型流和工具批次。
 //!
-//! [`run_agent_loop`] and [`run_agent_loop_continue`] await an event sink and
-//! return the new transcript messages. [`agent_loop`] and [`agent_loop_continue`]
-//! expose an observational event stream. Their background task closes the
-//! stream on normal completion. Callers that need asynchronous errors should
-//! await one of the direct entry points.
+//! [`run_agent_loop`] 与 [`run_agent_loop_continue`] 等待事件接收器并返回新增消息，
+//! 适合需要获知异步错误的调用方。[`agent_loop`] 和 [`agent_loop_continue`] 则由
+//! 后台任务推送事件，正常完成后关闭流。
 //!
-//! Each turn prepares the request, streams the assistant response, and runs the
-//! requested tools. Consecutive shared calls may run concurrently. Exclusive
-//! calls run between those groups. Completion events follow execution order
-//! while transcript tool results follow the order of the assistant's calls.
-//! [`run_tool_call`] exposes the same tool pipeline for nested callers.
+//! 每轮先准备请求，再消费助手响应，最后执行工具。共享调用可以并发，独占调用切开
+//! 前后两组。结束事件随执行完成而发，历史结果始终按模型的调用顺序排列。
+//! 嵌套调用通过 [`run_tool_call`] 复用同一条工具处理路径。
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
@@ -50,14 +46,14 @@ mod tool_scope;
 mod tool_suggestions;
 use tool_scheduler::{execute_tool_calls, wait_or_cancel, wait_or_cancel_with_grace};
 use tool_scope::PrepaidToolUsage;
-pub use tool_scope::ToolExecutionScope;
+pub use tool_scope::{ToolExecutionScope, ToolHookLease};
 use tool_suggestions::unknown_tool_message;
 
 // ---------------------------------------------------------------------------
 // 事件流
 // ---------------------------------------------------------------------------
 
-/// 一条事件的等待者（对应 TS `FifoQueue<(r: IteratorResult<T>) => void>` 的一项）。
+/// 为一个等待事件的消费者保留可回收的交付位置。
 ///
 /// 事件先写进 `slot` 再用 `tx` 唤醒，而不是把事件塞进 oneshot：接收端可能在 `send`
 /// 成功之后、poll 之前被 drop（`select!`/timeout），oneshot 会把事件一起丢掉且无法取回；
@@ -641,7 +637,7 @@ fn ai_level_to_model(level: AiThinkingLevel) -> ModelThinkingLevel {
 /// TS 的 system 判定只看 `message.role === "system"`：自定义消息只要 role 为 `"system"`
 /// 同样参与合并与工具回放（`getCurrentTools` 只看 role）。
 ///
-/// 算法（对应 `spec/agent-codemode.md` §2.1.4 的逐条伪代码）：
+/// 算法（对应 `docs/wiki/reference/spec/agent-codemode.md` §2.1.4 的逐条伪代码）：
 /// 1. 从后往前找最后一条 `role == "system"` 的 pending 消息；把它的工具字段抹掉后作为
 ///    `baseline`，再与 `context.messages` 拼接并回放出“已提交的工具集”。
 /// 2. 把 `context.tools` 投影成声明，与上一步的集合求差。
@@ -923,6 +919,7 @@ enum PreparedToolCall {
         /// 改写已反映在 `arguments` 上）。钩子、事件与最终消息都用它，而不是校验用的参数。
         tool_call: AgentToolCall,
         tool: Box<AgentTool>,
+        lease: ToolHookLease,
         /// Final parameters after validation and any `beforeToolCall` rewrite.
         args: JsonValue,
     },
@@ -1044,17 +1041,8 @@ pub async fn run_tool_call(
             is_error,
             duration_ms: None,
         },
-        PreparedToolCall::Prepared {
-            tool_call: prepared_call,
-            tool,
-            args,
-        } => {
+        prepared @ PreparedToolCall::Prepared { .. } => {
             let on_update = options.on_update.clone().unwrap_or_else(noop_update_sink);
-            let prepared = PreparedToolCall::Prepared {
-                tool_call: prepared_call,
-                tool,
-                args,
-            };
             let parent_scope = ToolExecutionScope::current();
             let scope = ToolExecutionScope::new(
                 prepared.tool_call().id.clone(),
@@ -1223,7 +1211,7 @@ fn find_tool_call_index(message: &AssistantMessage, tool_call_id: &str) -> Optio
 /// - 非对象路径手工重放 `normalizeOptionalNulls → value_convert → coerceWithJsonSchema →
 ///   checkJsonSchema`：coerce 结果只有在“与输入不同且自身通过校验”时才采用，否则退回
 ///   原值再 Check；最后按 `  - <path>: <message>` 列表报错。
-// `AiError` 的尺寸由 ARCHITECTURE.md §4.1 的公开错误契约固定（与 kiana-ai 的
+// `AiError` 的尺寸由 docs/wiki/reference/ARCHITECTURE.md §4.1 的公开错误契约固定（与 kiana-ai 的
 // `validate_tool_arguments` 相同的局部例外）。
 #[allow(clippy::result_large_err)]
 fn validate_prepared_tool_arguments(
@@ -1356,16 +1344,20 @@ async fn prepare_tool_call(
     // TS 把校验后的参数对象原样交给钩子（同一引用）：钩子的就地修改会直接传给
     // `execute()`，不再校验。Rust 用共享句柄承载同一份参数（见 [`ToolArguments`]）。
     let args = ToolArguments::new(validated_args);
+    let lease = ToolHookLease::default();
     if let Some(before_tool_call) = &hooks.before_tool_call {
-        let before_hook = before_tool_call(
-            BeforeToolCallContext {
-                assistant_message: assistant_message.clone(),
-                tool_call: mutated_call.clone(),
-                args: args.clone(),
-                context: current_context.clone(),
-            },
-            signal.clone(),
-        );
+        let before_hook = lease.scope(async {
+            before_tool_call(
+                BeforeToolCallContext {
+                    assistant_message: assistant_message.clone(),
+                    tool_call: mutated_call.clone(),
+                    args: args.clone(),
+                    context: current_context.clone(),
+                },
+                signal.clone(),
+            )
+            .await
+        });
         let before_result = wait_or_cancel(before_hook, signal.as_ref()).await.flatten();
         if is_aborted(&signal) {
             return PreparedToolCall::Immediate {
@@ -1402,6 +1394,7 @@ async fn prepare_tool_call(
     PreparedToolCall::Prepared {
         tool_call: mutated_call,
         tool: Box::new(tool),
+        lease,
         // Freeze the exact arguments used both by the scheduler and by the executor.
         args: args.get(),
     }
@@ -1518,6 +1511,7 @@ async fn execute_prepared_tool_call(
         tool_call,
         tool,
         args,
+        ..
     } = prepared
     else {
         // 调用点只在 `Prepared` 分支调用本函数；`Immediate` 在更早的分支就收尾了。
@@ -1628,7 +1622,10 @@ async fn finalize_executed_tool_call(
     signal: Option<CancellationToken>,
 ) -> FinalizedToolCallOutcome {
     let PreparedToolCall::Prepared {
-        tool_call, args, ..
+        tool_call,
+        args,
+        lease,
+        ..
     } = prepared
     else {
         unreachable!("finalize_executed_tool_call requires a prepared call");
@@ -1653,7 +1650,7 @@ async fn finalize_executed_tool_call(
             .await
         })
         .catch_unwind();
-        match wait_or_cancel(hook, signal.as_ref()).await {
+        match wait_or_cancel(lease.scope(hook), signal.as_ref()).await {
             Some(Ok(Some(after_result))) => {
                 (result, is_error) = merge_after_tool_call(result, is_error, after_result);
             }

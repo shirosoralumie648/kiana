@@ -1,7 +1,7 @@
 //! 引用解析 / scope / CLI / initial / restore（`selectReference` 6 步 + `selectFuzzy`）。
 //!
 //! TS: `packages/coding-agent/src/core/model-resolver.ts`（689 行）。规范：
-//! `spec/ca-config-models.md` §2.21（含 §2.21.1-§2.21.14）、§3.1、§3.2、§8.3 #4/#10。
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.21（含 §2.21.1-§2.21.14）、§3.1、§3.2、§8.3 #4/#10。
 //!
 //! ## 语义要点
 //!
@@ -76,7 +76,6 @@
 //!   语义」小节的私有辅助函数。
 
 use std::collections::HashSet;
-use std::io::IsTerminal;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -95,63 +94,12 @@ use crate::settings::{Settings, effective_default_thinking_level};
 // 常量与校验
 // ---------------------------------------------------------------------------
 
-/// `defaultModelPerProvider`：有内置 chat 模型的 provider 的默认模型 id。
-///
-/// **逐字**（含 `qwen3.7-max` / `qwen3.8-max` / `mimo-v2.6-pro` 三处脱敏占位符——它们是
-/// 当前检出里的字面值，测试按字面断言，不得清洗/替换）。键顺序即 TS `Object.keys` 顺序，
-/// [`find_initial_model`] / [`restore_model_from_session`] 的第 3/4 步依赖该顺序。
-///
-/// TS: `core/model-resolver.ts#defaultModelPerProvider`
+/// 离线目录的兼容偏好，按文件顺序解析。此表只在已有模型中选择，
+/// 不会向账号添加可见型号。用户选择和当前账号的目录优先。
 pub static DEFAULT_MODEL_PER_PROVIDER: LazyLock<IndexMap<&'static str, &'static str>> =
     LazyLock::new(|| {
-        let mut map = IndexMap::new();
-        for (provider, model) in [
-            ("amazon-bedrock", "us.anthropic.claude-opus-4-6-v1"),
-            ("ant-ling", "Ring-2.6-1T"),
-            ("anthropic", "claude-opus-4-8"),
-            ("openai", "gpt-5.5"),
-            ("azure", "gpt-5.4"),
-            ("openai-codex", "gpt-6.1-sol"),
-            ("radius", "balanced"),
-            ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-            ("deepseek", "deepseek-v4-pro"),
-            ("google", "gemini-3.1-pro-preview"),
-            ("google-vertex", "gemini-3.1-pro-preview"),
-            ("github-copilot", "gpt-6.1-sol"),
-            ("openrouter", "moonshotai/kimi-k2.6"),
-            ("vercel-ai-gateway", "zai/glm-5.1"),
-            ("xai", "grok-4.7"),
-            ("groq", "openai/gpt-oss-120b"),
-            ("cerebras", "gpt-oss-120b"),
-            ("zai", "glm-5.3"),
-            ("zai-coding-cn", "glm-5.3"),
-            ("mistral", "devstral-medium-latest"),
-            ("minimax", "MiniMax-M2.7"),
-            ("minimax-cn", "MiniMax-M2.7"),
-            ("moonshotai", "kimi-k2.6"),
-            ("moonshotai-cn", "kimi-k2.6"),
-            ("huggingface", "moonshotai/Kimi-K2.6"),
-            ("fireworks", "accounts/fireworks/models/kimi-k3"),
-            ("together", "moonshotai/Kimi-K3"),
-            ("baseten", "zai-org/GLM-5.2"),
-            ("kimi-coding", "kimi-for-coding"),
-            ("meta", "muse-spark-1.3"),
-            ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6"),
-            (
-                "cloudflare-ai-gateway",
-                "workers-ai/@cf/moonshotai/kimi-k2.6",
-            ),
-            ("qwen-token-plan", "qwen3.7-max"),
-            ("qwen-token-plan-cn", "qwen3.7-max"),
-            ("qwen-token-plan-individual", "qwen3.8-max"),
-            ("xiaomi", "mimo-v2.6-pro"),
-            ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
-            ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
-            ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
-        ] {
-            map.insert(provider, model);
-        }
-        map
+        serde_json::from_str(include_str!("../../data/offline-model-preferences.json"))
+            .expect("valid bundled offline model preferences")
     });
 
 /// `Object.entries(defaultModelPerProvider)`：按声明顺序的 `(provider, model)` 列表。
@@ -557,6 +505,10 @@ pub struct RestoreModelResult {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ModelResolverRuntime: Send + Sync {
+    /// True for an authenticated catalog, including a known empty one.
+    fn has_account_catalog(&self, _provider: &str) -> bool {
+        false
+    }
     /// `getModels()`（无 provider 过滤，使用全部模型）。
     fn get_models(&self) -> Vec<Model>;
     /// `getModel(provider, id)`。
@@ -575,6 +527,9 @@ pub trait ModelResolverRuntime: Send + Sync {
 
 #[async_trait]
 impl ModelResolverRuntime for ModelRuntime {
+    fn has_account_catalog(&self, provider: &str) -> bool {
+        ModelRuntime::has_account_catalog(self, provider)
+    }
     fn get_models(&self) -> Vec<Model> {
         ModelRuntime::get_models(self, None)
     }
@@ -915,7 +870,7 @@ fn with_warning(result: ModelReferenceResult, new_warning: String) -> ModelRefer
 /// `provider/rest` 只是提示；命名的 provider 若可用则胜出，否则唯一可用的裸匹配胜出；
 /// 命名的匹配即使不可用也优先于不可用的裸匹配（以便 `--api-key` 首次配置）。
 ///
-/// 步骤（与 `spec/ca-config-models.md` §2.21.7 对应）：
+/// 步骤（与 `docs/wiki/reference/spec/ca-config-models.md` §2.21.7 对应）：
 ///
 /// 1. `raw`：`id` 与全文（小写）相等的裸匹配；
 /// 2. `named`：存在 `provider/` 前缀时，依次尝试 provider 内 id 等于 `model_text` 的
@@ -4015,47 +3970,17 @@ pub fn resolve_cli_model(options: &ResolveCliModelOptions<'_>) -> ResolveCliMode
         },
         ModelReferenceResult::NotFound {
             target: Some(target),
-        } => {
-            // 只在没有显式 `--thinking` 时使用 thinking 后缀；否则它留在自定义 id 里。
-            let model_id = if cli_thinking.is_some() {
-                target.model_text.clone()
-            } else {
-                target.model_id.clone()
-            };
-            let fallback_thinking = if cli_thinking.is_some() {
-                None
-            } else {
-                target.thinking_level
-            };
-            let fallback_model = build_fallback_model(&target.provider_models, &model_id);
-            let requested_thinking = cli_thinking.or(fallback_thinking);
-            let model = if requested_thinking.is_some_and(|level| level != ModelThinkingLevel::Off)
-            {
-                Model {
-                    reasoning: Some(true),
-                    ..fallback_model
-                }
-            } else {
-                fallback_model
-            };
-            ResolveCliModelResult {
-                model: Some(model),
-                thinking_level: fallback_thinking,
-                warning: Some(format!(
-                    "Model \"{model_id}\" not found for provider \"{}\". Using custom model id.",
-                    target.provider
-                )),
-                error: None,
-            }
-        }
+        } => selection::custom_model(target, *cli_thinking, *model_runtime),
     }
 }
+
+mod selection;
 
 /// `findInitialModel(options)`：初始模型优先级。
 ///
 /// 1. 作用域模型的第一个（不在继续/恢复会话时）；
 /// 2. 设置里的已保存默认模型（且认证已配置）；
-/// 3. 第一个可用的默认 provider 模型，否则第一个可用模型；
+/// 3. 账号目录顺序，缺少账号目录时沿用内置偏好；
 /// 4. 无。
 ///
 /// The legacy options carry an explicit default for scoped and saved models.
@@ -4133,14 +4058,7 @@ fn find_initial_model_impl(
     }
 
     let available = options.model_runtime.get_available_snapshot();
-    let model = DEFAULT_MODEL_PER_PROVIDER
-        .iter()
-        .find_map(|(provider, id)| {
-            available
-                .iter()
-                .find(|model| model.provider == *provider && model.id == *id)
-        })
-        .or_else(|| available.first());
+    let model = selection::preferred(&available, provider, options.model_runtime);
     let explicit_thinking = settings
         .and(model)
         .and_then(|model| per_model(&model.provider, &model.id));
@@ -4157,8 +4075,7 @@ fn find_initial_model_impl(
 /// 1. `get_model(saved_provider, saved_model_id)` 命中**且**该 provider 已配置认证：
 ///    恢复成功；
 /// 2. 否则回退到 `current_model`（调用方当前使用的模型）；
-/// 3. 否则从 `get_available_snapshot()` 中按 [`DEFAULT_MODEL_PER_PROVIDER`] 顺序找默认
-///    模型，找不到就用第一个可用模型；
+/// 3. 按启动时的账号目录优先级回退；
 /// 4. 都没有：`model = None`、`fallback_message = None`。
 ///
 /// `fallback_message` 在 2、3 两条路径上总为 `Some`，文案里带原因（`model no longer
@@ -4203,7 +4120,12 @@ pub async fn restore_model_from_session(
     }
 
     // 已有模型时用它回退。
-    if let Some(current_model) = current_model {
+    if let Some(current_model) = current_model
+        && (!model_runtime.has_account_catalog(&current_model.provider)
+            || model_runtime
+                .get_model(&current_model.provider, &current_model.id)
+                .is_some())
+    {
         if should_print_messages {
             write_cli_stdout_line(&chalk_dim(&format!(
                 "Falling back to: {}/{}",
@@ -4221,19 +4143,9 @@ pub async fn restore_model_from_session(
 
     // 尝试任意可用模型。
     let available_models = model_runtime.get_available_snapshot();
-    if !available_models.is_empty() {
-        // 先找已知 provider 的默认模型（按 `defaultModelPerProvider` 声明顺序）。
-        let mut fallback_model: Option<&Model> = None;
-        for (provider, default_id) in DEFAULT_MODEL_PER_PROVIDER.iter() {
-            if let Some(model) = available_models
-                .iter()
-                .find(|model| model.provider == *provider && model.id == *default_id)
-            {
-                fallback_model = Some(model);
-                break;
-            }
-        }
-        let fallback_model = fallback_model.unwrap_or(&available_models[0]);
+    if let Some(fallback_model) =
+        selection::preferred(&available_models, Some(saved_provider), model_runtime)
+    {
         if should_print_messages {
             write_cli_stdout_line(&chalk_dim(&format!(
                 "Falling back to: {}/{}",
@@ -4259,215 +4171,11 @@ pub async fn restore_model_from_session(
 // chalk（§3.1）：console.warn / console.log 的颜色
 // ---------------------------------------------------------------------------
 
-/// chalk 6 的颜色使能判定（`node_modules/chalk/source/vendor/supports-color` 的
-/// `stdout` 分支，取 `level > 0`）。
+/// CLI stdout 颜色使能判定（委托给 `kiana_core::terminal_capabilities::cli_stdout_color_enabled`）。
 ///
-/// chalk 的默认实例用 **stdout** 的检测结果决定所有样式的 level（即使 `console.error`
-/// 写 stderr）；chalk 6 的 vendored `supports-color` **不**读取 `NO_COLOR`（只有
-/// `FORCE_COLOR` 与 `--no-color` 等 argv 标志），这里如实复刻。
-///
-/// 本实现的判定顺序：
-///
-/// 1. argv 的 `--no-color` / `--color` 系列（只认 `--` 终止符之前的参数）；
-/// 2. 可解析的 `FORCE_COLOR` 覆盖第 1 步：`false` / `0` 直接关闭；`true` / 空串只表示
-///    「启用」；非法值忽略，保留第 1 步结果；
-/// 3. `--color=16m` / `full` / `truecolor` 直接开启，`--color=256` 紧随其后；
-/// 4. 数字形式的 `FORCE_COLOR`（level 1–3）直接开启；
-/// 5. Azure DevOps 流水线（`TF_BUILD` 与 `AGENT_NAME` 同时存在）在任何 TTY 判断
-///    之前直接开启；
-/// 6. 非 TTY 且没有任何强制开启的来源时关闭（第 5 步命中时不会走到这里）；
-/// 7. 依次探测 `TERM=dumb`、Windows、CI 变量、`TEAMCITY_VERSION`、`COLORTERM=
-///    truecolor`、`TERM` 的特判值（kitty/ghostty/wezterm）、`TERM_PROGRAM`、
-///    `TERM` 的 256 色/基本色能力，再探 `COLORTERM` 存在性，最后回退到强制 level
-///    是否大于 0。
-///
-/// 返回值只是「是否上色」，不区分 256 色与 truecolor 的具体 level。
+/// 统一遵循全局颜色策略：`FORCE_COLOR` > 显式 CLI 标志 > 非空 `NO_COLOR` > `TERM=dumb` > TTY/CI 探测。
 fn chalk_color_enabled() -> bool {
-    let arguments = argv_strings(std::env::args_os());
-    let has_flag = |flag: &str| -> bool {
-        let prefix = if flag.starts_with('-') {
-            ""
-        } else if flag.len() == 1 {
-            "-"
-        } else {
-            "--"
-        };
-        let needle = format!("{prefix}{flag}");
-        let position = arguments.iter().position(|argument| *argument == needle);
-        let terminator = arguments.iter().position(|argument| argument == "--");
-        match position {
-            Some(position) => terminator.is_none_or(|terminator| position < terminator),
-            None => false,
-        }
-    };
-    let mut flag_force_color: Option<u8> = None;
-    if has_flag("no-color")
-        || has_flag("no-colors")
-        || has_flag("color=false")
-        || has_flag("color=never")
-    {
-        flag_force_color = Some(0);
-    } else if has_flag("color")
-        || has_flag("colors")
-        || has_flag("color=true")
-        || has_flag("color=always")
-    {
-        flag_force_color = Some(1);
-    }
-
-    let force_color_value = || -> Option<u8> {
-        let value = std::env::var_os("FORCE_COLOR")?;
-        parse_force_color_level(&value.to_string_lossy())
-    };
-    let numeric_force_color = std::env::var_os("FORCE_COLOR").is_some_and(|value| {
-        let value = value.to_string_lossy();
-        !value.is_empty() && value.chars().all(|character| character.is_ascii_digit())
-    });
-    if let Some(level) = force_color_value() {
-        flag_force_color = Some(level);
-    }
-    let force_color = flag_force_color;
-    if force_color == Some(0) {
-        return false;
-    }
-    if has_flag("color=16m") || has_flag("color=full") || has_flag("color=truecolor") {
-        return true;
-    }
-    if has_flag("color=256") {
-        return true;
-    }
-    // 数字形式的 FORCE_COLOR 指定精确 level；`true` / 空串只表示“启用”，level 继续检测。
-    if force_color.is_some() && numeric_force_color {
-        return force_color != Some(0);
-    }
-    let env_var_present = |name: &str| std::env::var_os(name).is_some();
-    let env_var_equals =
-        |name: &str, expected: &str| std::env::var_os(name).is_some_and(|value| value == expected);
-    // Azure DevOps 流水线：在 TTY 检查之前。
-    if env_var_present("TF_BUILD") && env_var_present("AGENT_NAME") {
-        return true;
-    }
-    if !std::io::stdout().is_terminal() && force_color.is_none() {
-        return false;
-    }
-    let min = force_color.unwrap_or(0);
-    if env_var_equals("TERM", "dumb") {
-        return min > 0;
-    }
-    if cfg!(windows) {
-        return true;
-    }
-    if env_var_present("CI") {
-        if ["GITHUB_ACTIONS", "GITEA_ACTIONS", "CIRCLECI"]
-            .iter()
-            .any(|name| env_var_present(name))
-        {
-            return true;
-        }
-        if ["TRAVIS", "APPVEYOR", "GITLAB_CI", "BUILDKITE", "DRONE"]
-            .iter()
-            .any(|name| env_var_present(name))
-            || env_var_equals("CI_NAME", "codeship")
-        {
-            return true;
-        }
-        return min > 0;
-    }
-    if let Some(version) = std::env::var_os("TEAMCITY_VERSION") {
-        let version = version.to_string_lossy().into_owned();
-        return teamcity_supports_color(&version);
-    }
-    if env_var_equals("COLORTERM", "truecolor") {
-        return true;
-    }
-    let term = std::env::var_os("TERM").map(|value| value.to_string_lossy().into_owned());
-    if let Some(term) = term.as_deref()
-        && matches!(term, "xterm-kitty" | "xterm-ghostty" | "wezterm")
-    {
-        return true;
-    }
-    if let Some(term_program) = std::env::var_os("TERM_PROGRAM") {
-        let term_program = term_program.to_string_lossy();
-        if term_program == "iTerm.app" || term_program == "Apple_Terminal" {
-            return true;
-        }
-    }
-    if let Some(term) = term.as_deref()
-        && (term_has_256_color(term) || term_has_basic_color(term))
-    {
-        return true;
-    }
-    if env_var_present("COLORTERM") {
-        return true;
-    }
-    min > 0
-}
-
-/// `process.argv` 的等价物：Node 把 argv 字节按 UTF-8 **有损**解码（非法字节变成
-/// U+FFFD），永远不会因为非 UTF-8 参数抛错。`std::env::args()` 会 panic，所以这里用
-/// `args_os()` + `to_string_lossy()`。
-fn argv_strings(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
-    arguments
-        .into_iter()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect()
-}
-
-/// `/^(?:9\.0*[1-9]\d*\.|\d{2,}\.)/`：TeamCity 9.1+ 支持颜色。
-fn teamcity_supports_color(version: &str) -> bool {
-    if let Some(rest) = version.strip_prefix("9.") {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            let number: String = rest.chars().take(digits).collect();
-            let significant = number.trim_start_matches('0');
-            return !significant.is_empty() && rest.as_bytes().get(digits) == Some(&b'.');
-        }
-        return false;
-    }
-    let leading_digits = version.bytes().take_while(u8::is_ascii_digit).count();
-    leading_digits >= 2 && version.as_bytes().get(leading_digits) == Some(&b'.')
-}
-
-/// `/-256(?:color)?$/i`。
-fn term_has_256_color(term: &str) -> bool {
-    let lower = term.to_lowercase();
-    lower.ends_with("-256") || lower.ends_with("-256color")
-}
-
-/// `/^screen|^xterm|^vt100|^vt220|^rxvt|color|ansi|cygwin|linux/i`。
-fn term_has_basic_color(term: &str) -> bool {
-    let lower = term.to_lowercase();
-    lower.starts_with("screen")
-        || lower.starts_with("xterm")
-        || lower.starts_with("vt100")
-        || lower.starts_with("vt220")
-        || lower.starts_with("rxvt")
-        || lower.contains("color")
-        || lower.contains("ansi")
-        || lower.contains("cygwin")
-        || lower.contains("linux")
-}
-
-/// supports-color 的 `envForceColor()`：`FORCE_COLOR` → level。
-///
-/// 数字形式对应 `Math.min(Number.parseInt(value, 10), 3)`；`parseInt` 对任意长的
-/// 数字串都成功（超出 f64 时是 Infinity），因此这里用饱和累加并在 3 处钳住，
-/// 而不是 `parse::<i64>()`（超长数字会返回 None，导致颜色被错误关闭）。
-fn parse_force_color_level(value: &str) -> Option<u8> {
-    if value == "false" {
-        return Some(0);
-    }
-    if value == "true" || value.is_empty() {
-        return Some(1);
-    }
-    if !value.chars().all(|character| character.is_ascii_digit()) {
-        return None;
-    }
-    let mut level: u8 = 0;
-    for byte in value.bytes() {
-        level = level.saturating_mul(10).saturating_add(byte - b'0').min(3);
-    }
-    Some(level)
+    kiana_core::terminal_capabilities::cli_stdout_color_enabled()
 }
 
 /// `chalk.yellow(text)`（SGR 33 / 39）。
@@ -4494,23 +4202,30 @@ mod tests {
     use kiana_ai::models::EXTENDED_THINKING_LEVELS;
 
     #[test]
-    fn argv_decoding_is_lossy_like_process_argv() {
-        // chalk/supports-color 读 `process.argv`；Node 对非法 UTF-8 做有损解码，
-        // 而 `std::env::args()` 会 panic。回归：非 UTF-8 参数被替换成 U+FFFD。
-        let mut arguments = vec![std::ffi::OsString::from("kiana")];
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            arguments.push(std::ffi::OsString::from_vec(vec![0xff, 0xfe, b'-']));
-        }
-        arguments.push(std::ffi::OsString::from("--no-color"));
-        let decoded = argv_strings(arguments);
-        assert_eq!(decoded.last().map(String::as_str), Some("--no-color"));
-        #[cfg(unix)]
-        {
-            assert_eq!(decoded.len(), 3);
-            assert!(decoded[1].contains('\u{FFFD}'));
-        }
+    fn canonical_color_policy_handles_no_color_and_force_color() {
+        use kiana_core::terminal_capabilities::{ColorPolicy, resolve_color_policy_from_env};
+        use std::ffi::OsString;
+
+        let resolve = |vars: &[(&str, &str)]| {
+            resolve_color_policy_from_env(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        };
+
+        let four_hundred_digits = "9".repeat(400);
+        assert_eq!(
+            resolve(&[("FORCE_COLOR", &four_hundred_digits), ("NO_COLOR", "1")]),
+            ColorPolicy::Enabled
+        );
+        assert_eq!(resolve(&[("FORCE_COLOR", "0")]), ColorPolicy::Disabled);
+        assert_eq!(resolve(&[("FORCE_COLOR", "false")]), ColorPolicy::Disabled);
+        assert_eq!(
+            resolve(&[("FORCE_COLOR", ""), ("NO_COLOR", "1")]),
+            ColorPolicy::Disabled
+        );
+        assert_eq!(resolve(&[("NO_COLOR", "")]), ColorPolicy::Auto);
     }
 
     #[test]
@@ -4556,25 +4271,6 @@ mod tests {
         assert!(is_alias("a-2025092x"));
         assert!(is_alias("20250929"));
         assert!(is_alias("model-20250929-1"));
-    }
-
-    #[test]
-    fn force_color_parses_arbitrarily_long_numeric_levels() {
-        // supports-color：`Math.min(Number.parseInt(value, 10), 3)`；超长数字串仍是 3。
-        assert_eq!(parse_force_color_level("0"), Some(0));
-        assert_eq!(parse_force_color_level("1"), Some(1));
-        assert_eq!(parse_force_color_level("3"), Some(3));
-        assert_eq!(parse_force_color_level("4"), Some(3));
-        assert_eq!(parse_force_color_level("007"), Some(3));
-        assert_eq!(parse_force_color_level("000"), Some(0));
-        assert_eq!(parse_force_color_level("99999999999999999999"), Some(3));
-        let four_hundred_digits = "9".repeat(400);
-        assert_eq!(parse_force_color_level(&four_hundred_digits), Some(3));
-        assert_eq!(parse_force_color_level("true"), Some(1));
-        assert_eq!(parse_force_color_level(""), Some(1));
-        assert_eq!(parse_force_color_level("false"), Some(0));
-        assert_eq!(parse_force_color_level("4abc"), None);
-        assert_eq!(parse_force_color_level("-1"), None);
     }
 
     #[test]

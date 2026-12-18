@@ -1,3 +1,5 @@
+//! 限制导出失败详情的大小，向查询方保留最近的诊断，避免错误消息无限累积。
+
 use http_body_util::BodyExt;
 use indexmap::IndexMap;
 use reqwest::Url;

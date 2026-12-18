@@ -117,6 +117,7 @@ async fn save_record(
             reason: None,
             exit_code: Some(0),
             usage: TaskUsage::default(),
+            verification: None,
             acceptance: None,
             finished_at_ms,
         }),
@@ -132,6 +133,8 @@ async fn save_record(
         work_backed: spec.work_backed,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     };
     journal
         .save(record.clone())

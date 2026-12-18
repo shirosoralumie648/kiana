@@ -370,6 +370,8 @@ pub struct TuiBase {
     next_color_query_id: usize,
     render_requested: Rc<std::cell::Cell<bool>>,
     paste_wakeup: crate::stdin::PasteWakeup,
+    /// Unified single-threaded motion scheduler (`TUI_MOTION_SPEC`).
+    motion_scheduler: Rc<crate::motion::MotionScheduler>,
     immediate_render_scheduled: bool,
     last_render_at: f64,
     timer: Box<dyn Timer>,
@@ -461,6 +463,9 @@ impl TuiBase {
             next_color_query_id: 0,
             render_requested,
             paste_wakeup: Default::default(),
+            motion_scheduler: Rc::new(crate::motion::MotionScheduler::with_real_clock(
+                crate::motion::MotionIntensity::default(),
+            )),
             immediate_render_scheduled: false,
             last_render_at: 0.0,
             timer: Box::new(NoopTimer),
@@ -484,6 +489,33 @@ impl TuiBase {
     /// 共享核心状态（测试与具体渲染器使用）。
     pub fn core(&self) -> &Rc<RefCell<TuiCore>> {
         &self.core
+    }
+
+    /// Shared unified [`MotionScheduler`](crate::motion::MotionScheduler) attached to this TUI.
+    pub fn motion_scheduler(&self) -> Rc<crate::motion::MotionScheduler> {
+        Rc::clone(&self.motion_scheduler)
+    }
+
+    /// Replace the attached [`MotionScheduler`](crate::motion::MotionScheduler)
+    /// (for injecting a deterministic `FakeClock` scheduler in tests or sharing across modes).
+    pub fn set_motion_scheduler(&mut self, scheduler: Rc<crate::motion::MotionScheduler>) {
+        self.motion_scheduler = scheduler;
+    }
+
+    /// Earliest relative wakeup delay (in milliseconds) from the attached
+    /// [`MotionScheduler`](crate::motion::MotionScheduler), or `None` when stopped, idle,
+    /// hidden, or in `Static` intensity. Returns `Some(0)` when an animation frame is due now.
+    pub fn motion_next_deadline_ms(&self) -> Option<u64> {
+        if self.stopped.get() {
+            return None;
+        }
+        let deadline_ms = self.motion_scheduler.next_deadline_ms()?;
+        let now_ms = self.motion_scheduler.clock().now_ms();
+        let remaining_ms = (deadline_ms - now_ms).max(0.0);
+        if !remaining_ms.is_finite() {
+            return None;
+        }
+        Some(remaining_ms.ceil().min(u64::MAX as f64) as u64)
     }
 
     /// 渲染请求标志的共享句柄。

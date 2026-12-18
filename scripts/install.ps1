@@ -11,7 +11,7 @@ if ($Help) {
     @'
 Usage: install.ps1 [-Version TAG] [-DryRun] [-Help]
        install.ps1 -Uninstall [-DryRun]
-Installs kiana, kiana-rpc and kiana-host from a release archive.
+Installs kiana, kiana-rpc, kiana-host and the bundled kiana-codex client when included.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
 KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
@@ -27,7 +27,8 @@ if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotmatch $versionP
 
 $root = if ($env:KIANA_INSTALL_ROOT) { $env:KIANA_INSTALL_ROOT } else { Join-Path $HOME '.kiana' }
 $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($root)
-$managedBinaries = @('kiana', 'kiana-rpc', 'kiana-host')
+$managedBinaries = @('kiana', 'kiana-rpc', 'kiana-host', 'kiana-codex')
+$codexMetadata = @('CODEX-LICENSE', 'CODEX-NOTICE', 'CODEX-REVISION')
 
 function Open-InstallLock {
     [IO.File]::Open(
@@ -60,6 +61,10 @@ if ($Uninstall) {
         try {
             $bin = Join-Path $root 'bin'
             $releases = Join-Path $root 'releases'
+            if ([IO.Directory]::Exists($releases) -and
+                ([IO.File]::GetAttributes($releases) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a directory: $releases"
+            }
             if ([IO.Directory]::Exists($bin) -and
                 ([IO.File]::GetAttributes($bin) -band [IO.FileAttributes]::ReparsePoint)) {
                 throw "Expected a directory: $bin"
@@ -90,7 +95,7 @@ if ($Uninstall) {
                         (Get-FileHash -LiteralPath $executable).Hash -cne (Get-FileHash -LiteralPath $installed).Hash) {
                         throw "Unexpected launcher: $executable"
                     }
-                    $managedLaunchers += @($executable, "$executable.old", "$executable.new")
+                    $managedLaunchers += $executable
                 }
                 $launcher = Join-Path $bin "$binary.cmd"
                 if ([IO.File]::Exists($launcher)) {
@@ -105,10 +110,27 @@ if ($Uninstall) {
                 if ($currentItem.PSIsContainer) { [IO.Directory]::Delete($current) }
                 else { [IO.File]::Delete($current) }
             }
+            # Only versions carrying the Kiana payload and installer marker
+            # belong to us. Preserve other contents under custom roots.
+            if ([IO.Directory]::Exists($releases)) {
+                foreach ($release in Get-ChildItem -LiteralPath $releases -Directory -Force) {
+                    if ($release.Name -cnotmatch $versionPattern -or
+                        ($release.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                    $marker = Join-Path $release.FullName '.archive-sha256'
+                    $payload = Join-Path (Join-Path $release.FullName 'bin') 'kiana.exe'
+                    if ([IO.File]::Exists($payload) -and [IO.File]::Exists($marker) -and
+                        -not ([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::ReparsePoint) -and
+                        [IO.File]::ReadAllText($marker).Trim() -cmatch '\A[0-9a-fA-F]{64}\z') {
+                        [IO.Directory]::Delete($release.FullName, $true)
+                    }
+                }
+            }
             foreach ($directory in @('releases', '.self-update-staging')) {
                 $path = Join-Path $root $directory
-                if ([IO.Directory]::Exists($path)) {
-                    [IO.Directory]::Delete($path, $true)
+                if ([IO.Directory]::Exists($path) -and
+                    -not ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -and
+                    [IO.Directory]::GetFileSystemEntries($path).Length -eq 0) {
+                    [IO.Directory]::Delete($path)
                 }
             }
         } finally {
@@ -291,6 +313,15 @@ try {
     if (-not [IO.Directory]::Exists($payload)) { $payload = $unpacked }
     $executable = Join-Path $payload 'kiana.exe'
     if (-not [IO.File]::Exists($executable)) { throw "$archiveName does not contain kiana.exe" }
+    # Legacy archives contain none of these files. Never install a partial client bundle.
+    $codex = Join-Path $payload 'kiana-codex.exe'
+    foreach ($name in $codexMetadata) {
+        $file = Join-Path $payload $name
+        if ([IO.File]::Exists($codex) -ne [IO.File]::Exists($file) -or
+            [IO.Directory]::Exists($codex) -or [IO.Directory]::Exists($file)) {
+            throw "$archiveName must include kiana-codex.exe and $name together"
+        }
+    }
     $binaries = $managedBinaries | Where-Object {
         [IO.File]::Exists((Join-Path $payload "$_.exe"))
     }
@@ -322,12 +353,31 @@ try {
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     if ([IO.Directory]::Exists($release)) {
         $marker = Join-Path $release '.archive-sha256'
-        if (-not [IO.File]::Exists($marker) -or [IO.File]::ReadAllText($marker).Trim() -cne $expected) {
+        # The marker binds the version to the download, not to the current on-disk binaries.
+        if (-not [IO.File]::Exists($marker) -or
+            ([IO.File]::GetAttributes($release) -band [IO.FileAttributes]::ReparsePoint) -or
+            ([IO.File]::GetAttributes((Join-Path $release 'bin')) -band [IO.FileAttributes]::ReparsePoint) -or
+            ([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::ReparsePoint) -or
+            [IO.File]::ReadAllText($marker).Trim() -cne $expected) {
             throw "Existing release differs from ${archiveName}: $release"
         }
         foreach ($binary in $binaries) {
             $installed = Join-Path $release "bin\$binary.exe"
-            if (-not [IO.File]::Exists($installed)) {
+            $source = Join-Path $payload "$binary.exe"
+            if (-not [IO.File]::Exists($installed) -or
+                ([IO.File]::GetAttributes($installed) -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-FileHash -LiteralPath $source).Hash -cne (Get-FileHash -LiteralPath $installed).Hash) {
+                throw "Existing release differs from ${archiveName}: $installed"
+            }
+        }
+        foreach ($name in @('kiana-codex.exe') + $codexMetadata) {
+            $source = Join-Path $payload $name
+            $installed = Join-Path $release "bin\$name"
+            if ([IO.Directory]::Exists($installed) -or
+                [IO.File]::Exists($source) -ne [IO.File]::Exists($installed) -or
+                ([IO.File]::Exists($installed) -and
+                    (([IO.File]::GetAttributes($installed) -band [IO.FileAttributes]::ReparsePoint) -or
+                     (Get-FileHash -LiteralPath $source).Hash -cne (Get-FileHash -LiteralPath $installed).Hash))) {
                 throw "Existing release differs from ${archiveName}: $installed"
             }
         }
@@ -339,7 +389,7 @@ try {
             $name = "$binary.exe"
             [IO.File]::Copy((Join-Path $payload $name), (Join-Path $stagedBin $name))
         }
-        foreach ($name in @('CHANGELOG.md', 'LICENSE', 'NOTICE')) {
+        foreach ($name in @('CHANGELOG.md', 'LICENSE', 'NOTICE') + $codexMetadata) {
             $source = Join-Path $payload $name
             if ([IO.File]::Exists($source)) {
                 [IO.File]::Copy($source, (Join-Path $stagedBin $name))
@@ -377,6 +427,12 @@ try {
         }
     }
     $activated = $true
+    # A version selected explicitly may predate the bundled client.
+    $clientLauncher = Join-Path $bin 'kiana-codex.cmd'
+    if (-not [IO.File]::Exists($codex) -and [IO.File]::Exists($clientLauncher) -and
+        [IO.File]::ReadAllText($clientLauncher) -ceq (Get-LauncherText 'kiana-codex')) {
+        [IO.File]::Delete($clientLauncher)
+    }
     "Installed Kiana $releaseVersion at $(Join-Path $bin 'kiana.cmd')"
 } finally {
     if (-not $activated) {

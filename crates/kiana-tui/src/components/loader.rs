@@ -54,15 +54,26 @@
 //! - `render()` 与 `tick()` 都不请求重绘；由组件自身状态变化触发的重绘统一走
 //!   `update_display()`，定时器到期则由 `AnimationClock` 直接调用同一个回调。
 
+#[path = "loader/animation.rs"]
+mod animation;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
 use crate::components::text_component::{StyleFn, Text};
+use crate::motion::{
+    AnimationHandle, AnimationKind, AnimationRepeat, AnimationSpec, MotionClock, MotionEnvironment,
+    MotionIntensity, MotionRegion, MotionScheduler,
+};
 use crate::tui::{Component, Timer};
 
 /// 动画帧（TS `DEFAULT_FRAMES`，**【逐字】**）。
 pub const DEFAULT_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// ASCII 回退动画帧（SPEC §9.5 / §16）。
+pub const ASCII_FRAMES: [&str; 4] = ["-", "\\", "|", "/"];
+/// ASCII 单帧回退指示器。
+const ASCII_STATIC_FRAMES: [&str; 1] = ["*"];
 /// 默认帧间隔（TS `DEFAULT_INTERVAL_MS`）。
 ///
 /// 保留 `f64` 以对齐 TS 的 `number`；真正排程到 [`crate::tui::Timer`] 前会经
@@ -192,96 +203,23 @@ pub struct Loader {
     interval_ms: f64,
     current_frame: usize,
     started_at: Option<Instant>,
+    clock_started_at_ms: Option<f64>,
+    running: bool,
     request_render: Option<RequestRenderCallback>,
     timer: Option<Rc<AnimationClock>>,
+    motion_scheduler: Option<MotionScheduler>,
+    motion_handle: Option<AnimationHandle>,
+    motion_clock: Option<Rc<dyn MotionClock>>,
+    motion_intensity: MotionIntensity,
     render_indicator_verbatim: bool,
     reduce_motion: bool,
+    ascii_only: bool,
     spinner_color_fn: StyleFn,
     message_color_fn: StyleFn,
     message: String,
 }
 
 impl Loader {
-    /// `constructor(ui, spinnerColorFn, messageColorFn, message = "Loading...", indicator?)`。
-    ///
-    /// `set_indicator` 配置帧表与间隔并请求重绘。默认消息可显式传入 [`DEFAULT_MESSAGE`]。
-    pub fn new(
-        request_render: Option<RequestRenderCallback>,
-        spinner_color_fn: StyleFn,
-        message_color_fn: StyleFn,
-        message: &str,
-        indicator: Option<LoaderIndicatorOptions>,
-    ) -> Self {
-        Self::with_default_frames(
-            request_render,
-            spinner_color_fn,
-            message_color_fn,
-            message,
-            indicator,
-            &DEFAULT_FRAMES,
-        )
-    }
-
-    /// Use a component-specific animation when no custom frames were supplied.
-    /// Clearing an extension's override restores this sequence.
-    pub fn with_default_frames(
-        request_render: Option<RequestRenderCallback>,
-        spinner_color_fn: StyleFn,
-        message_color_fn: StyleFn,
-        message: &str,
-        indicator: Option<LoaderIndicatorOptions>,
-        default_frames: &'static [&'static str],
-    ) -> Self {
-        let mut loader = Loader {
-            text: Text::with_padding("", 1, 0),
-            default_frames,
-            frames: Vec::new(),
-            interval_ms: DEFAULT_INTERVAL_MS,
-            current_frame: 0,
-            started_at: None,
-            request_render,
-            timer: None,
-            render_indicator_verbatim: false,
-            reduce_motion: crate::AccessibilityCapabilities::detect().reduce_motion,
-            spinner_color_fn,
-            message_color_fn,
-            message: message.to_string(),
-        };
-        loader.set_indicator(indicator);
-        loader
-    }
-
-    /// 安装/替换重绘回调。
-    ///
-    /// 若已安装 `AnimationClock`，会同步替换其中的副本，否则定时器到期仍会调用旧回调。
-    pub fn set_request_render(&mut self, request_render: Option<RequestRenderCallback>) {
-        self.request_render = request_render.clone();
-        if let Some(timer) = &self.timer {
-            *timer.request_render.borrow_mut() = request_render;
-        }
-    }
-
-    /// 安装动画节拍器（宿主事件循环的定时器，见模块文档第 1 条）。
-    ///
-    /// TS 的 `setInterval` 由构造期的 `TUI` 提供；Rust 侧改为显式注入
-    /// [`Timer`]（与 `TuiBase::set_timer` 同一抽象）。测试用可手动触发的替身，
-    /// 生产用 tokio 定时器。安装时若动画正在运行则立即开始排程。
-    ///
-    /// 重复调用会替换旧节拍器：旧 `AnimationClock` 被丢弃后，它已排程的回调因只持有
-    /// `Weak` 而不会请求重绘；但旧 [`Timer`] 不会被显式 `cancel`（随 `AnimationClock` 一起
-    /// 被丢弃），其未触发的回调是否清理取决于 `Timer` 实现。
-    pub fn set_timer(&mut self, timer: Box<dyn Timer>) {
-        let clock = Rc::new(AnimationClock::new(
-            timer,
-            timer_interval_ms(self.interval_ms),
-            self.request_render.clone(),
-        ));
-        self.timer = Some(Rc::clone(&clock));
-        if self.started_at.is_some() && self.frames.len() > 1 {
-            clock.start();
-        }
-    }
-
     /// 当前消息（不含帧与分隔空格）。
     pub fn message(&self) -> &str {
         &self.message
@@ -301,6 +239,7 @@ impl Loader {
     /// 先同步文本（可能请求重绘），再由 `restart_animation()` 决定是否建立新相位：
     /// 帧数大于 1 且用户未要求减少动效时才启动定时器。
     pub fn start(&mut self) {
+        self.running = true;
         self.update_display();
         self.restart_animation();
     }
@@ -310,11 +249,8 @@ impl Loader {
     /// 冻结动作是 `current_frame = 当前时刻的帧` 后清掉 `started_at`，所以停止后无论过多久，
     /// 渲染出来的都是停止那一刻的帧；再次 `start()` 会以它为基准继续。
     pub fn stop(&mut self) {
-        self.current_frame = self.current_frame_value();
-        self.started_at = None;
-        if let Some(timer) = &self.timer {
-            timer.stop();
-        }
+        self.running = false;
+        self.pause_timers_keeping_running_flag();
     }
 
     /// `setMessage(message)`。
@@ -337,58 +273,29 @@ impl Loader {
         self.text.set_padding_x(padding_x);
     }
 
-    /// `setIndicator(indicator)`。
-    ///
-    /// 规则（当前稳定契约，改动需同步测试）：
-    /// - `None`：使用组件的默认帧，帧经 `spinner_color_fn` 着色；
-    /// - `Some(...)`：`render_indicator_verbatim = true`，帧**原样**输出（不着色）；
-    ///   `frames` 缺省时仍用组件的默认帧，`Some(vec![])` 则隐藏指示器；
-    /// - `interval_ms` 只有在 `> 0` 时采用；0、负数与 `NaN` 回退到 [`DEFAULT_INTERVAL_MS`]。
-    ///
-    /// 结尾会重置帧相位并 `start()`；若已提供 `request_render`，`start()` 会经由
-    /// `update_display()` 请求一次重绘，未提供时不会请求任何重绘。
-    pub fn set_indicator(&mut self, indicator: Option<LoaderIndicatorOptions>) {
-        // TS 的 `setIndicator` 先 `currentFrame = 0` 再 `start()`（`start()` 里的 `stop()`
-        // 只清 interval，不动 `currentFrame`）。惰性实现必须在这里丢掉上一段动画的基准时刻，
-        // 否则 `start()` 里的 `updateDisplay()` 会用旧相位覆盖刚重置的 0。
-        self.started_at = None;
-        self.render_indicator_verbatim = indicator.is_some();
-        let frames = indicator
-            .as_ref()
-            .and_then(|options| options.frames.clone());
-        self.frames = match frames {
-            Some(frames) => frames,
-            None => self
-                .default_frames
-                .iter()
-                .map(|frame| (*frame).to_string())
-                .collect(),
-        };
-        let interval = indicator
-            .as_ref()
-            .and_then(|options| options.interval_ms)
-            .filter(|interval| *interval > 0.0);
-        self.interval_ms = interval.unwrap_or(DEFAULT_INTERVAL_MS);
-        self.current_frame = 0;
-        if let Some(timer) = &self.timer {
-            timer.interval_ms.set(timer_interval_ms(self.interval_ms));
-        }
-        self.start();
-    }
-
-    fn restart_animation(&mut self) {
-        self.stop();
-        if self.reduce_motion || self.frames.len() <= 1 {
-            return;
-        }
-        self.started_at = Some(Instant::now());
-        if let Some(timer) = &self.timer {
-            timer.start();
-        }
-    }
-
     /// 按经过时间求当前帧下标（TS 的 `currentFrame` 字段）。
     fn current_frame_value(&self) -> usize {
+        if let Some(handle) = &self.motion_handle {
+            if self.frames.is_empty() {
+                return self.current_frame;
+            }
+            let sample = handle.sample();
+            if !sample.effective_intensity.is_animated() {
+                return self.current_frame;
+            }
+            let total_steps =
+                (sample.cycle as f64 + f64::from(sample.progress)) * (self.frames.len() as f64);
+            return (self.current_frame + (total_steps + 1e-5).floor() as usize)
+                % self.frames.len();
+        }
+        if let (Some(clock), Some(start_ms)) = (&self.motion_clock, self.clock_started_at_ms) {
+            if self.frames.is_empty() || self.interval_ms <= 0.0 {
+                return self.current_frame;
+            }
+            let elapsed_ms = (clock.now_ms() - start_ms).max(0.0);
+            return (self.current_frame + (elapsed_ms / self.interval_ms).floor() as usize)
+                % self.frames.len();
+        }
         self.frame_value_at(Instant::now())
     }
 
@@ -415,25 +322,31 @@ impl Loader {
     /// 时已应用 `spinner_color_fn`；`frames` 为空时取不到帧，按空串处理（空串是否会再被
     /// 着色取决于 `render_indicator_verbatim`）。
     pub fn get_rendered_indicator(&self) -> String {
-        self.get_rendered_indicator_at(Instant::now())
+        let frame_idx = self.current_frame_value();
+        self.format_indicator_frame(frame_idx)
     }
 
     fn get_rendered_indicator_at(&self, now: Instant) -> String {
-        let frame = self
-            .frames
-            .get(self.frame_value_at(now))
-            .map_or("", String::as_str);
-        let reduce = self.reduce_motion && self.frames.len() > 1;
+        let frame_idx = self.frame_value_at(now);
+        self.format_indicator_frame(frame_idx)
+    }
+
+    fn format_indicator_frame(&self, frame_idx: usize) -> String {
+        let frame = self.frames.get(frame_idx).map_or("", String::as_str);
+        let reduce = self.is_static_motion() && self.frames.len() > 1;
         match (self.render_indicator_verbatim, reduce) {
             (true, _) => frame.to_owned(),
-            (false, true) => (self.spinner_color_fn)("◌"),
+            (false, true) => {
+                let static_glyph = if self.ascii_only { "*" } else { "◌" };
+                (self.spinner_color_fn)(static_glyph)
+            }
             (false, false) => (self.spinner_color_fn)(frame),
         }
     }
 
     /// 宿主渲染循环的节拍回调：给定时刻是否需要重绘（动画已推进到另一帧）。
     ///
-    /// 对应 `spec/tui-components.md` 的定时器建议①（暴露 `tick(now) -> bool`，由外部
+    /// 对应 `docs/wiki/reference/spec/tui-components.md` 的定时器建议①（暴露 `tick(now) -> bool`，由外部
     /// 渲染循环调用），供没有定时器堆的宿主驱动动画；与 [`Loader::set_timer`] 等价。
     ///
     /// 实现只比较"此刻应显示的文本"与 [`Text`] 里缓存的文本，不修改任何状态（`&mut` 只为
@@ -444,7 +357,14 @@ impl Loader {
 
     /// 当前时刻应显示的文本（TS `updateDisplay()` 里拼接的那一段，不含 requestRender）。
     fn display_text(&self) -> String {
-        self.display_text_at(Instant::now())
+        let rendered_frame = self.get_rendered_indicator();
+        let indicator = if rendered_frame.is_empty() {
+            String::new()
+        } else {
+            format!("{rendered_frame} ")
+        };
+        let message = (self.message_color_fn)(&self.message);
+        format!("{indicator}{message}")
     }
 
     fn display_text_at(&self, now: Instant) -> String {
@@ -486,6 +406,7 @@ impl Drop for Loader {
     fn drop(&mut self) {
         // 取消排程；即使宿主的 Timer 把回调保存在别处，回调也只持有 Weak，升级失败后不会
         // 访问已销毁的组件。
+        self.motion_handle = None;
         if let Some(timer) = &self.timer {
             timer.stop();
         }
@@ -516,204 +437,8 @@ impl Component for Loader {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::text::visible_width;
-
-    fn identity() -> StyleFn {
-        Arc::new(|text: &str| text.to_string())
-    }
-
-    #[test]
-    fn prepends_a_blank_line_and_renders_the_default_message() {
-        let mut loader = Loader::new(None, identity(), identity(), DEFAULT_MESSAGE, None);
-        let lines = loader.render(20);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "");
-        assert!(lines[1].trim_start().starts_with("⠋ Loading..."));
-        assert_eq!(visible_width(&lines[1]), 20);
-        assert!(!loader.handles_input());
-    }
-
-    #[test]
-    fn hides_the_indicator_when_frames_are_empty() {
-        let mut loader = Loader::new(
-            None,
-            identity(),
-            identity(),
-            "Working...",
-            Some(LoaderIndicatorOptions {
-                frames: Some(Vec::new()),
-                interval_ms: None,
-            }),
-        );
-        let lines = loader.render(20);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "");
-        assert!(lines[1].trim_start().starts_with("Working..."));
-    }
-
-    #[test]
-    fn renders_custom_frames_verbatim_without_colorizing() {
-        let spinner: StyleFn = Arc::new(|text: &str| format!("<{text}>"));
-        let mut loader = Loader::new(
-            None,
-            spinner,
-            identity(),
-            "msg",
-            Some(LoaderIndicatorOptions {
-                frames: Some(vec!["*".to_string()]),
-                interval_ms: None,
-            }),
-        );
-        assert_eq!(loader.get_rendered_indicator(), "*");
-        let lines = loader.render(20);
-        assert!(lines[1].trim_start().starts_with("* msg"));
-    }
-
-    #[test]
-    fn updates_the_message_and_notifies_request_render() {
-        let calls = Rc::new(Cell::new(0));
-        let sink = Rc::clone(&calls);
-        let request_render: RequestRenderCallback = Rc::new(move || sink.set(sink.get() + 1));
-        let mut loader = Loader::new(
-            Some(request_render),
-            identity(),
-            identity(),
-            DEFAULT_MESSAGE,
-            None,
-        );
-        let initial = calls.get();
-        loader.set_message("Working...");
-        assert!(calls.get() > initial);
-        assert_eq!(loader.message(), "Working...");
-        assert!(
-            loader.render(20)[1]
-                .trim_start()
-                .starts_with("⠋ Working...")
-        );
-    }
-
-    fn frames(frames: &[&str], interval_ms: f64) -> Option<LoaderIndicatorOptions> {
-        Some(LoaderIndicatorOptions {
-            frames: Some(frames.iter().map(|frame| (*frame).to_string()).collect()),
-            interval_ms: Some(interval_ms),
-        })
-    }
-
-    /// TS 的 `setInterval` 在两次渲染之间改写 `Text`；Rust 的惰性实现必须在 `render`
-    /// 时把文本同步到"此刻"的帧，否则 spinner 会冻结在构造时的帧（reviewer finding 1）。
-    #[test]
-    fn render_shows_the_frame_for_the_current_time() {
-        let mut loader = Loader::new(
-            None,
-            identity(),
-            identity(),
-            "msg",
-            frames(&["A", "B", "C", "D", "E"], 200.0),
-        );
-        assert_eq!(loader.render(20)[1].trim_end(), " A msg");
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        assert_eq!(loader.render(20)[1].trim_end(), " B msg");
-    }
-
-    /// `setIndicator` 必须从第 0 帧重新开始，而不是沿用上一段动画的相位
-    /// （reviewer finding 3）。
-    #[test]
-    fn set_indicator_restarts_the_animation_at_frame_zero() {
-        let mut loader = Loader::new(
-            None,
-            identity(),
-            identity(),
-            "msg",
-            frames(&["A", "B"], 200.0),
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        loader.set_indicator(frames(&["A", "B"], 200.0));
-        assert_eq!(loader.get_rendered_indicator(), "A");
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        assert_eq!(loader.get_rendered_indicator(), "B");
-    }
-
-    /// `tick(now)` 是 spec 建议的宿主渲染循环节拍接口。
-    #[test]
-    fn tick_reports_when_the_frame_has_advanced() {
-        let mut loader = Loader::new(
-            None,
-            identity(),
-            identity(),
-            "msg",
-            frames(&["A", "B", "C"], 100.0),
-        );
-        let now = Instant::now();
-        assert!(!loader.tick(now + std::time::Duration::from_millis(50)));
-        assert!(loader.tick(now + std::time::Duration::from_millis(150)));
-        loader.stop();
-        assert!(!loader.tick(now + std::time::Duration::from_secs(10)));
-    }
-
-    /// 简化的可手动触发定时器：记录 delay 与最后排程的回调。
-    type PendingCallback = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
-
-    struct FakeTimer {
-        pending: PendingCallback,
-        delays: Rc<RefCell<Vec<u64>>>,
-        cancels: Rc<Cell<usize>>,
-    }
-
-    impl Timer for FakeTimer {
-        fn set(&mut self, delay_ms: u64, callback: Box<dyn FnOnce()>) {
-            self.delays.borrow_mut().push(delay_ms);
-            *self.pending.borrow_mut() = Some(callback);
-        }
-
-        fn cancel(&mut self) {
-            self.cancels.set(self.cancels.get() + 1);
-            *self.pending.borrow_mut() = None;
-        }
-    }
-
-    /// 注入节拍器后，每个 interval 调用一次 requestRender 并重新排程（reviewer finding 2
-    /// 的实现路径；默认 [`crate::tui::NoopTimer`] 不调度，由宿主决定是否安装真实定时器）。
-    #[test]
-    fn timer_ticks_request_a_render_and_rearm() {
-        let calls = Rc::new(Cell::new(0));
-        let sink = Rc::clone(&calls);
-        let request_render: RequestRenderCallback = Rc::new(move || sink.set(sink.get() + 1));
-        let mut loader = Loader::new(
-            Some(request_render),
-            identity(),
-            identity(),
-            "msg",
-            frames(&["A", "B", "C"], 10.0),
-        );
-        let pending: PendingCallback = Rc::new(RefCell::new(None));
-        let delays = Rc::new(RefCell::new(Vec::new()));
-        let cancels = Rc::new(Cell::new(0));
-        loader.set_timer(Box::new(FakeTimer {
-            pending: Rc::clone(&pending),
-            delays: Rc::clone(&delays),
-            cancels: Rc::clone(&cancels),
-        }));
-
-        assert_eq!(*delays.borrow(), vec![10]);
-        let before = calls.get();
-        let callback = pending.borrow_mut().take().expect("scheduled");
-        callback();
-        assert_eq!(calls.get(), before + 1);
-        assert_eq!(*delays.borrow(), vec![10, 10], "re-armed after firing");
-        let callback = pending.borrow_mut().take().expect("re-armed");
-        callback();
-        assert_eq!(calls.get(), before + 2);
-
-        loader.stop();
-        assert!(pending.borrow().is_none());
-        assert!(cancels.get() > 0);
-    }
-}
+#[path = "loader/tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "loader/motion_tests.rs"]

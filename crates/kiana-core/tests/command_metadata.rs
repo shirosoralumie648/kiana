@@ -56,14 +56,17 @@ fn every_command_has_policy_and_surface() {
     assert!(expected.is_disjoint(&panels));
     expected.extend(&panels);
     expected.insert("queue");
+    expected.insert("agent");
 
     let metadata = builtin_command_metadata();
     let actual: BTreeSet<_> = metadata.iter().map(|entry| entry.name).collect();
     assert_eq!(actual, expected);
     for entry in metadata {
         let (policy, surface) = match entry.name {
-            "skills" | "hooks" | "theme" | "queue" | "rewind" | "undo" | "dream" | "charter"
-            | "fleet" | "workflow" => (HeadlessPolicy::Unsupported, CommandSurface::Tui),
+            "skills" | "hooks" | "theme" | "agent" | "queue" | "rewind" | "undo" | "dream"
+            | "charter" | "fleet" | "workflow" => {
+                (HeadlessPolicy::Unsupported, CommandSurface::Tui)
+            }
             "doctor" => (HeadlessPolicy::Host, CommandSurface::Both),
             "help" | "status" | "cost" | "usage" | "autocompact" => {
                 (HeadlessPolicy::Text, CommandSurface::Both)

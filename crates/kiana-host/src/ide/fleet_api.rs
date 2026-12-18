@@ -8,6 +8,7 @@ use kiana_server::daemon::{DaemonConfig, DaemonServer};
 use kiana_server::event_feed::EventFeed;
 use kiana_session::agent_session::AgentSession;
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
+use kiana_session_core::work_protocol::errors::ErrorCode;
 
 /// Mount the fleet, workflow and charter API on the host's authenticated local daemon.
 pub(crate) fn local_daemon<F, Fut>(
@@ -19,7 +20,7 @@ pub(crate) fn local_daemon<F, Fut>(
 ) -> io::Result<DaemonServer>
 where
     F: Fn(PathBuf) -> Fut + 'static,
-    Fut: Future<Output = Result<AgentSessionRuntime, String>> + 'static,
+    Fut: Future<Output = Result<AgentSessionRuntime, ErrorCode>> + 'static,
 {
-    DaemonServer::new(feed, config).with_local_http_lsp_and_spaces(cwd, session, open_space)
+    DaemonServer::new(feed, config).with_local_http_space_factory(cwd, session, open_space)
 }

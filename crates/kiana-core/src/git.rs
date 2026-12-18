@@ -3,7 +3,7 @@
 //! TS: `packages/coding-agent/src/utils/git.ts`（226 行）。
 //!
 //! `hosted-git-info` 不能直接移植，这里按其 9.0.3 的 `fromUrl` / `parseUrl` / `hosts`
-//! 逐条复刻（`spec/ca-cli.md` §2.21.36 / §8.2 第 12 条）：
+//! 逐条复刻（`docs/wiki/reference/spec/ca-cli.md` §2.21.36 / §8.2 第 12 条）：
 //!
 //! - 支持 `github.com`、`gitlab.com`、`bitbucket.org`、`gist.github.com`、`git.sr.ht`
 //!   以及 `github:` / `gitlab:` / `bitbucket:` / `gist:` / `sourcehut:` 简写；

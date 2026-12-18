@@ -1,3 +1,5 @@
+//! 按项目可信度和扩展来源准备脚本宿主。信任选择阶段和会话运行阶段使用不同的加载条件。
+
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;

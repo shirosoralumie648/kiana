@@ -71,7 +71,7 @@ fn strips_common_ansi_sequences_used_in_tool_output() {
 
 /// 黄金语料：`splitIncompleteAnsiSuffix` 与 `stripAnsi` 的 TS 真实输出。
 ///
-/// 覆盖 `spec/ca-tools-compaction-export.md` §2.28.5 的流式用例、256 code unit 窗口与
+/// 覆盖 `docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.28.5 的流式用例、256 code unit 窗口与
 /// 代理对边界。
 #[test]
 fn matches_typescript_reference_corpus() {

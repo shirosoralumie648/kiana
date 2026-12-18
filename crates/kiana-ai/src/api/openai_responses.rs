@@ -3,7 +3,7 @@
 //! OpenAI Responses 适配器：请求体构造（reasoning / prompt cache / service tier）、
 //! `processResponsesStream` 驱动与 ChatGPT 登录态的特殊处理。
 //!
-//! Rust 侧入口见 `spec/ai-api-anthropic-openai.md` §1.3/§8.5：`stream` 同步返回事件流，
+//! Rust 侧入口见 `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §1.3/§8.5：`stream` 同步返回事件流，
 //! [`stream_simple`] 缺鉴权时返回 `Err`，[`openai_responses_api`] 是 lazy 包装。
 //!
 //! # 这个模块负责什么
@@ -58,14 +58,14 @@
 //! # 注意事项
 //!
 //! - `stream_simple` 的鉴权检查与 `stream` 内部那次是重复的：后者只能变成 `error` 事件，
-//!   而 TS 契约要求 `streamSimple` 在缺鉴权时**同步抛出**（`spec/ai-api-anthropic-openai.md`
+//!   而 TS 契约要求 `streamSimple` 在缺鉴权时**同步抛出**（`docs/wiki/reference/spec/ai-api-anthropic-openai.md`
 //!   §1.3 第 2 条），所以必须在建流之前先查一次。
 //! - 本文件不实现 `fetch_deferred` / `cancel_deferred`；[`openai_responses_api`] 的
 //!   capabilities 为 `None`，`Models` 层对这些能力会得到“不支持”。
 //! - 错误前缀（`OpenAI API error` / `<provider> API error`）与两条 ChatGPT 用量提示属于
 //!   用户可见文案，改动需同步 spec §2.11.7。
 
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
 use std::sync::Arc;
@@ -1091,7 +1091,7 @@ pub fn stream(
 
 /// `streamSimple`（导出）：缺鉴权时同步返回 `Err`。
 ///
-/// 这是 TS 契约里唯一允许同步抛出的场景（`spec/ai-api-anthropic-openai.md` §1.3 第 2 条）：
+/// 这是 TS 契约里唯一允许同步抛出的场景（`docs/wiki/reference/spec/ai-api-anthropic-openai.md` §1.3 第 2 条）：
 /// 先做一次与 `run_responses_inner` 相同的鉴权检查，把 `No API key for provider: <p>` 提前
 /// 到调用点，而不是变成流里的 `error` 事件。
 ///

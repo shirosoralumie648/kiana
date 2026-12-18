@@ -1,3 +1,5 @@
+//! 读取 AWS 配置与凭据文件中的命名配置，解析角色、来源配置及区域等选项。
+
 use super::client_config::{
     BedrockClientConfig, BedrockCredentials, get_configured_bedrock_credentials,
     get_configured_bedrock_region,

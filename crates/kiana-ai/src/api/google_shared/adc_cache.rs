@@ -1,3 +1,5 @@
+//! 按凭据来源复用 Google 默认凭据的访问令牌，到期前重新获取，避免不同来源共用缓存结果。
+
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::Read;

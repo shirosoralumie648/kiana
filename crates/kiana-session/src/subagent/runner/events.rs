@@ -1,3 +1,5 @@
+//! 监听子代理事件，将工具回合收尾和共享预算停止原因反馈给执行器。
+
 use super::*;
 use kiana_agent_core::agent::{AgentListener, Subscription};
 use kiana_agent_core::types::AgentEvent;

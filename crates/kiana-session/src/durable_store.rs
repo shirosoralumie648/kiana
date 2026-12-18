@@ -4,7 +4,7 @@
 //! “一个父会话一个 durable 存储目录”工作。目录命名、owner 标记、尾部恢复规避、
 //! `SessionImpl` 复用这些细节只在这里实现一次；上层只提供自己的文档与变更类型。
 //!
-//! 约束与 `docs/adr/durable.md` 一致：本模块不是队列，不实现调度或重试；它只提供
+//! 约束与 `docs/wiki/decisions/durable.md` 一致：本模块不是队列，不实现调度或重试；它只提供
 //! durable `Session`/`Tx` 的事务入口。Work 账本和 background journal 各自使用独立的
 //! 根目录（`<state_dir>/work` 与 `<state_dir>/background`），因此同一个会话在两个
 //! 根下各有一个存储实例，互不覆盖。

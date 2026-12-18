@@ -9,7 +9,7 @@
 //!
 //! - `TUI` 参数换成 `Option<RequestRenderCallback>`（`tui.requestRender()` 的宿主注入）；
 //!   构造末尾的 `void this.refreshModels()` 用 `spawn_local` 启动（交互模式整体跑在单线程
-//!   `LocalSet` 上，见 `spec/ca-interactive-components.md` §8.1）。
+//!   `LocalSet` 上，见 `docs/wiki/reference/spec/ca-interactive-components.md` §8.1）。
 //! - `ModelRuntime` 通过 [`ModelSelectorRuntime`] 抽象注入，生产代码传真实运行时，测试可传
 //!   假运行时（对应 TS 的 `vi.spyOn(runtime, ...)`）。
 //! - `keyDisplayText` / `getKeybindings` 读 `kiana-tui` 的全局键位表。宿主必须把
@@ -17,7 +17,7 @@
 //!
 //! ## 职责与调用关系
 //!
-//! 宿主（`InteractiveMode::show_model_selector`，见 `interactive_mode/commands/model.rs`）
+//! 宿主
 //! 把当前模型、scoped 列表、默认模型引用与三个回调（`on_select` / `on_select_as_default` /
 //! `on_cancel`）交给本组件。组件只负责展示与选择，真正的模型切换由宿主在回调里完成
 //! （`session.set_model`）；本文件不写会话或配置。
@@ -92,7 +92,8 @@ use crate::model_catalog_refresh::{ModelCatalogRuntime, refresh_model_catalogs};
 use crate::model_search::{get_distinct_model_name, get_model_selector_search_text};
 use crate::render_core::i18n::{Translator, builtin_pack};
 
-pub(crate) struct ModelSelectorSettings {
+/// Callbacks for an embedded model and reasoning-level picker.
+pub struct ModelSelectorSettings {
     pub translator: Translator,
     pub thinking_for_model: Box<dyn Fn(&Model) -> ModelThinkingLevel>,
     pub on_apply: Box<dyn FnMut(Model, ModelThinkingLevel, bool)>,
@@ -1380,7 +1381,8 @@ impl ModelSelectorComponent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_model_settings(
+    /// Mount a picker that applies the model and reasoning level together.
+    pub fn with_model_settings(
         request_render: RequestRenderCallback,
         current_model: Option<Model>,
         runtime: ModelRuntime,
@@ -1439,15 +1441,13 @@ impl ModelSelectorComponent {
             .map(|item| item.model.clone())
     }
 
-    pub(crate) fn reload_models(&mut self) {
+    /// Refresh the visible models after a catalog change.
+    pub fn reload_models(&mut self) {
         self.inner.borrow_mut().reload_models(true);
     }
 
-    pub(crate) fn has_bottom_border(&self) -> bool {
-        self.inner.borrow().settings.is_none()
-    }
-
-    pub(crate) fn selected_thinking_level(&self) -> Option<ModelThinkingLevel> {
+    /// Return the draft level for the highlighted model, if available.
+    pub fn selected_thinking_level(&self) -> Option<ModelThinkingLevel> {
         let inner = self.inner.borrow();
         let item = inner.filtered_models.get(inner.selected_index)?;
         inner.thinking_draft(&item.model).map(|draft| draft.level)

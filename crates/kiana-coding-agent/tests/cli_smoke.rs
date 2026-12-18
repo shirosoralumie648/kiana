@@ -1,4 +1,4 @@
-//! `test/args.test.ts` 的 CLI 冒烟面 + `spec/ca-cli.md` §3.1/§3.2 的进程级行为。
+//! `test/args.test.ts` 的 CLI 冒烟面 + `docs/wiki/reference/spec/ca-cli.md` §3.1/§3.2 的进程级行为。
 //!
 //! TS 没有同名测试文件（`--version`/`--help`/未知选项由 `args.test.ts` 与 `stdout-cleanliness`
 //! 覆盖）；Rust 侧按 §7「CLI 端到端」把二进制的退出码与逐字 stdout/stderr 固定下来。
@@ -113,7 +113,21 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
     assert_eq!(usage.code, 1);
     assert_eq!(
         usage.stderr_text().trim(),
-        "Usage: /work [list | create <objective> [--accept <criterion>]... | focus [id] | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]"
+        concat!(
+            "Usage: /work [home | team [list|show|--json|templates|skills|flat|brief|new|delivery|export|import|run|apply]",
+            " | share <note> | offer <device> <project> <goal> --accept <criterion> | incoming | outbox | receive <id> | share-result <id>",
+            " | personal [set <topic> <text> | until <days> <topic> <text> | forget <topic>]",
+            " | agenda [add <date> <text> | change <id> <date> <text> | done <id> | reopen <id> | remove <id>]",
+            " | brief [send <key> | share <key> | discard <key>]",
+            " | portfolio [<project-or-handoff>] | take <id> | reconcile <id> | result <id> | decision <id> [--reply <key> <answer>]",
+            " | profile [report brief|balanced|detailed | inbox 1..24 | reset | share | shared | apply <id> <local-revision>]",
+            " | timeline | bench | list | memory [approve <id> confirm | discard <id>]",
+            " | create <objective> [--accept <criterion>]... | focus [id] | use <id>",
+            " | status [id] | runs <id> | submit <id> | verify <id>",
+            " | rework <id> [reason] | close <id> | archive <id> | fork <id>",
+            " | approvals [--all] | approve <approvalId>",
+            " | deny <approvalId> [--reason <text>] | legacy on|off | clear]",
+        )
     );
 }
 

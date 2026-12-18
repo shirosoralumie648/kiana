@@ -108,7 +108,7 @@
 //! [`Agent::prompt`] / [`Agent::continue_`] → `begin_run` / `claim_run` → `event_sink` /
 //! `process_events` → `finish_run`。理解与 TS 的差异先读上面的“与 TS 的形态差异”。
 //!
-//! 错误文本是用户可见的稳定契约（见 `spec/agent-codemode.md` §3.2），改动需同步测试。
+//! 错误文本是用户可见的稳定契约（见 `docs/wiki/reference/spec/agent-codemode.md` §3.2），改动需同步测试。
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -532,7 +532,7 @@ pub struct AgentOptions {
 // AgentError
 // ---------------------------------------------------------------------------
 
-/// [`Agent`] 的同步前置错误（错误文本是 `spec/agent-codemode.md` §3.2 的稳定契约，改动需同步测试）。
+/// [`Agent`] 的同步前置错误（错误文本是 `docs/wiki/reference/spec/agent-codemode.md` §3.2 的稳定契约，改动需同步测试）。
 ///
 /// run 内部失败（流函数报错等）**不**从 [`Agent::prompt`] 返回：与 TS 一样，它会被合成为一条
 /// assistant 失败消息并经事件发出。

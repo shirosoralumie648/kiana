@@ -221,7 +221,7 @@ impl ListToolsResult {
 /// 返回），因此键序是服务器的原序、`content` 缺失时才追加到末尾。Rust 侧按结构体声明序
 /// 序列化（`content` 在前）。两者**语义相同**（TS 的测试都是深比较），只有逐字节比较才可见；
 /// 要消除它需要保存原始 `Value` 并改 `Serialize`，而 `CallToolResult` 的字段面是
-/// `ARCHITECTURE.md` §4.9 冻结的契约，不由本单元单方面扩展。
+/// `docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结的契约，不由本单元单方面扩展。
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CallToolResult {

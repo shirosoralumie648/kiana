@@ -65,13 +65,13 @@ impl AgentSession {
                 manager.get_session_file().map(str::to_owned),
             )
         };
-        // ADR-007：子代理不能再次调用 task，否则会把父会话当成新的委派根。
-        let callable: Vec<kiana_agent_core::types::AgentTool> = self
+        // ADR-007：子代理不能再次委派任务，也不能操作父会话的 PM 工作台。
+        let managed = self.core.is_pm();
+        let callable = self
             .core
             .get_callable_tools()
             .into_iter()
-            .filter(|tool| !crate::subagent::task_tool::is_delegation_tool_name(&tool.name))
-            .collect();
+            .filter(|tool| super::pm_tools::worker_tool(&tool.name, managed));
         let tools = crate::subagent::ToolPool::new(callable);
         let permission_engine = lock(&self.core.permissions).clone();
         let policy = permission_engine.as_ref().map(|engine| engine.policy());
@@ -86,6 +86,9 @@ impl AgentSession {
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
                 .with_project_context(project_context)
                 .with_skills(lock(&self.core.skill_definitions).clone());
+        if let Some(store) = self.artifact_store() {
+            context = context.with_artifact_store(store);
+        }
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
         let notify_warning = Arc::new(move |event: HookEvent, message| {
@@ -272,7 +275,7 @@ impl AgentSession {
 
     /// 按名字从默认 agent 目录加载定义；名字不存在时列出可用名字。
     /// 项目目录仅在项目受信时加载。
-    pub(super) fn load_subagent_definition(
+    pub(crate) fn load_subagent_definition(
         &self,
         name: &str,
     ) -> Result<crate::agent_definition::AgentDefinition, crate::subagent::SubagentError> {
@@ -394,6 +397,10 @@ impl AgentSession {
         }
         let store: std::sync::Arc<dyn crate::subagent::WorkStore> = durable_store;
         work_options.store = Some(store);
+        let verify = runtime_options.pm_assignment
+            && runtime_options.pm_verify_on_completion
+            && self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm;
+        let notification_scope = self.core.active_notification_scope();
         let prepared = self
             .prepare_work(definition, runtime_options, prompt, work_options)
             .await?;
@@ -431,6 +438,7 @@ impl AgentSession {
         } else {
             description
         };
+        let (scope_work_id, scope_work_uid) = notification_scope;
         let spec = crate::background::BackgroundTaskSpec::new(
             parent_session_id.clone(),
             format!("work:{}", work_id.0),
@@ -440,7 +448,9 @@ impl AgentSession {
         // Work 驱动的 attempt：通用 sweep 不得替 Work 账本宣告终态。
         .with_work_backed(true)
         // 崩溃可能发生在 journal Running 之后、begin 之前：对账需要 Work 身份。
-        .with_work_identity(work_id.0, run_id.0.clone());
+        .with_work_identity(work_id.0, run_id.0.clone())
+        // 通知作用域绑定发起该后台委派时父会话的活跃 Work 焦点，避免跨 Work 泄漏。
+        .with_work_scope(scope_work_id, scope_work_uid);
 
         let session = self.clone();
         let handle = manager
@@ -482,7 +492,10 @@ impl AgentSession {
                 if let Some(forwarder) = forwarder {
                     forwarder.abort();
                 }
-                match run {
+                let stored = run
+                    .as_ref()
+                    .is_ok_and(|result| result.store_error.is_none());
+                let mut terminal = match run {
                     Ok(outcome) => match &outcome.store_error {
                         None => Self::background_task_outcome(&outcome.result),
                         Some(store_error) => {
@@ -510,7 +523,22 @@ impl AgentSession {
                         }
                     },
                     Err(error) => crate::background::TaskOutcome::failed(error.to_string()),
+                };
+                // The work owner is captured at launch. Browsing another Work
+                // never transfers an attempt or grants authority to its owner.
+                if verify {
+                    // Host verification is independent of execution and deterministic checks.
+                    let verdict = if stored && session.session_id() == parent_session_id {
+                        Box::pin(session.verify_work_run(work_id, &run_id))
+                            .await
+                            .map(|decision| decision.verdict)
+                            .unwrap_or(crate::subagent::WorkVerdict::Unverified)
+                    } else {
+                        crate::subagent::WorkVerdict::Unverified
+                    };
+                    terminal.record_verification(verdict);
                 }
+                terminal
             })
             .await
             .map_err(|error| crate::subagent::SubagentError::Agent {

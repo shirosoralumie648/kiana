@@ -3,7 +3,7 @@
 //! 语料以**逐字副本**放在 `tests/fixtures/corpus/extensions/`（80 个条目：70 个单文件 +
 //! 9 个目录 + README，共 86 个 `.ts`）；示例需要的 npm 包在
 //! `tests/fixtures/corpus/node_modules/`，因此 CI 不需要网络、不需要真实 `~/.kiana`
-//! （`ARCHITECTURE.md` §4.8 第 8 条）。
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.8 第 8 条）。
 //!
 //! 覆盖设计文档 §10.1 的四项：
 //!
@@ -470,7 +470,7 @@ impl ExtensionUiContext for RecordingUi {
         None
     }
 
-    fn theme(&self) -> &Theme {
+    fn theme(&self) -> Arc<Theme> {
         self.inner.theme()
     }
 

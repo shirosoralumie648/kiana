@@ -1,6 +1,6 @@
 //! `core/defaults.ts`、`core/experimental.ts`、`core/radius.ts`、`core/telemetry.ts`。
 //!
-//! 四个小模块从 `kiana-core` 移到本 crate，理由见 `ARCHITECTURE.md` §3.3：
+//! 四个小模块从 `kiana-core` 移到本 crate，理由见 `docs/wiki/reference/ARCHITECTURE.md` §3.3：
 //! 它们的读者要么在 `kiana-config`（`model-resolver.rs`、`client_identity.rs`），要么在上层
 //! （`kiana-coding-agent`、`kiana-interactive`、`kiana-resources`），放在 `kiana-config` 不会造成反向依赖，
 //! 且 `radius.rs` 需要 `kiana-ai` 的 `providers::radius_config`（`kiana-core` 不应承担该语义）。
@@ -161,4 +161,25 @@ pub fn is_install_telemetry_enabled_with_env(
             .any(|flag| value.eq_ignore_ascii_case(flag)),
         None => settings_manager.get_enable_install_telemetry(),
     }
+}
+
+/// Why the startup install reporter cannot send a version. The result of
+/// this policy alone says nothing about first-run stamps or HTTP delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallReportBlock {
+    Offline,
+    Disabled,
+    NoEndpoint,
+}
+
+/// Resolve the install endpoint using the same policy for startup and
+/// diagnostics. Clients displaying the decision must never expose the URL.
+pub fn install_report_endpoint(settings: &SettingsManager) -> Result<String, InstallReportBlock> {
+    if kiana_core::config::is_offline_mode_nonempty() {
+        return Err(InstallReportBlock::Offline);
+    }
+    if !is_install_telemetry_enabled(settings) {
+        return Err(InstallReportBlock::Disabled);
+    }
+    kiana_core::config::get_api_url("api/report-install").ok_or(InstallReportBlock::NoEndpoint)
 }

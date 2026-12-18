@@ -1,6 +1,8 @@
 //! Decodes workflow start, patch, and run-control requests from IDE clients.
 
 mod definitions;
+mod projection;
+use projection::{status_fields, terminal};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,14 +13,18 @@ use hyper::{Method, StatusCode};
 use kiana_session::fleet::AgentId;
 use kiana_session::role_charter::RoleCharter;
 use kiana_session::work_d0::types::WorkUid;
-use kiana_session::work_pm_v2::WorkProject;
+use kiana_session::work_engine::{WorkWorkflowTarget, WorkflowInspection};
 use kiana_session::work_pm_v2::host_authority::WorkflowCheckpointStore;
+use kiana_session::work_pm_v2::{WorkBudgetStatus, WorkProject, WorkStrategy};
+use kiana_session::workflow::WorkflowDefinition;
 use kiana_session::workflow::{
-    GateDecision, GraphEdit, NodePatch, Outcome, WorkflowError, WorkflowRun, WorkflowStatus,
+    FleetReview, GateDecision, GraphEdit, NodePatch, Outcome, WorkflowError, WorkflowRun,
+    WorkflowStatus,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 use crate::event_feed::EventChannel;
@@ -30,7 +36,9 @@ use super::{CheckpointAction, IdeError, State, WorkflowAction, engine_error, wir
 use crate::daemon::transport::ide::parse;
 
 pub(super) struct Workflows {
+    // Keyed by run ID. The same definition may run in different Works.
     runs: RefCell<BTreeMap<String, Rc<Run>>>,
+    explicit_projects: RefCell<BTreeMap<String, String>>,
     store: WorkflowCheckpointStore,
     shutdown: CancellationToken,
     governance: WorkGovernance,
@@ -52,11 +60,14 @@ struct Run {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunRequest {
+    expected_run_id: Option<String>,
+    expected_graph_revision: Option<u64>,
     #[serde(default)]
     action: RunAction,
     inputs: Option<Value>,
     output: Option<Value>,
     work: Option<WorkStart>,
+    target: Option<WorkWorkflowTarget>,
 }
 
 #[derive(Default, Deserialize)]
@@ -72,6 +83,8 @@ enum RunAction {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchRequest {
+    expected_run_id: Option<String>,
+    expected_graph_revision: Option<u64>,
     edits: Vec<WireEdit>,
 }
 
@@ -126,6 +139,8 @@ impl From<WireEdit> for GraphEdit {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplayRequest {
+    expected_run_id: Option<String>,
+    expected_graph_revision: Option<u64>,
     node_id: String,
 }
 
@@ -133,6 +148,7 @@ impl Workflows {
     pub(super) fn new(store: WorkflowCheckpointStore, shutdown: CancellationToken) -> Self {
         Self {
             runs: RefCell::default(),
+            explicit_projects: RefCell::default(),
             store,
             shutdown,
             governance: WorkGovernance::default(),
@@ -148,12 +164,66 @@ impl Workflows {
         self.governance.project_for_agent(agent)
     }
 
-    pub(super) fn checkpoint_action(
+    /// Attaching after restart must recover the same run, Work and budget.
+    /// Only an explicit mutating request may take the execution lease.
+    fn attach(&self, state: &State, run_id: &str) -> Result<Rc<Run>, IdeError> {
+        if let Some(run) = self.runs.borrow().get(run_id).cloned() {
+            if run.engine.cancellation_token().is_cancelled() {
+                return Err(IdeError::new(
+                    StatusCode::CONFLICT,
+                    "E_WORKFLOW_STATE",
+                    "The workflow run was cancelled",
+                ));
+            }
+            return Ok(run);
+        }
+        let work_uid = state
+            .engine
+            .workflow_work_uid(run_id)
+            .map_err(engine_error)?;
+        let engine = state
+            .engine
+            .attach_workflow(&state.fleet, run_id)
+            .map_err(engine_error)?;
+        let project = if let Some(uid) = &work_uid {
+            let project = state
+                .engine
+                .restore_governed_project(&state.fleet, run_id)
+                .map_err(engine_error)?;
+            self.governance.remember(uid.clone(), project.clone());
+            Some(project)
+        } else {
+            None
+        };
+        let run = Rc::new(Run::new(
+            engine.id().to_owned(),
+            engine,
+            work_uid,
+            project,
+            self.store.clone(),
+        ));
+        self.runs.borrow_mut().insert(run.id.clone(), run.clone());
+        Ok(run)
+    }
+
+    pub(super) async fn checkpoint_action(
         &self,
         state: &State,
         run_id: &str,
         action: CheckpointAction,
     ) -> Result<Value, IdeError> {
+        let actual = state
+            .engine
+            .workflow_work_uid(run_id)
+            .map_err(engine_error)?;
+        let focused = state.engine.active_work_uid().await.map_err(engine_error)?;
+        if state.engine.on_pm_home() || (focused.is_some() && actual != focused) {
+            return Err(IdeError::new(
+                StatusCode::CONFLICT,
+                "E_WORKFLOW_SCOPE",
+                "Select the Work that owns this workflow.",
+            ));
+        }
         match action {
             CheckpointAction::Status => {}
             CheckpointAction::Cancel => {
@@ -161,25 +231,12 @@ impl Workflows {
             }
             CheckpointAction::Resume => {
                 state.ensure_execution()?;
-                let engine = state
+                let run = self.attach(state, run_id)?;
+                state
                     .engine
-                    .resume_workflow(&state.fleet, run_id)
+                    .resume_workflow_checked(&state.fleet, &run.id)
+                    .await
                     .map_err(engine_error)?;
-                let live = self
-                    .runs
-                    .borrow()
-                    .values()
-                    .find(|run| run.id == engine.id())
-                    .cloned();
-                let run = live.unwrap_or_else(|| {
-                    Rc::new(Run::new(
-                        engine.id().to_owned(),
-                        engine,
-                        None,
-                        None,
-                        self.store.clone(),
-                    ))
-                });
                 run.pause_requested.set(false);
                 run.failure.take();
                 self.drive(run.engine.definition().id(), &run, state);
@@ -211,12 +268,7 @@ impl Workflows {
                 } else {
                     definitions::open(&state.root, id)?
                 };
-                let run = self.runs.borrow().get(id).map(|run| run.view());
-                let run_definition = self
-                    .runs
-                    .borrow()
-                    .get(id)
-                    .map(|run| run.engine.definition().as_value().clone());
+                let (run, run_definition) = self.document_run(state, id).await?;
                 return Ok(json!({
                     "id": id, "yaml": document.yaml, "definition": document.definition.as_value(),
                     "run": run, "run_definition": run_definition,
@@ -231,23 +283,38 @@ impl Workflows {
                 self.control(state, id, request).await?
             }
             WorkflowAction::PatchLive => {
-                let run = self.get(id)?;
                 let patch: PatchRequest = parse(body)?;
+                let run = self
+                    .get(
+                        state,
+                        id,
+                        &patch.expected_run_id,
+                        patch.expected_graph_revision,
+                    )
+                    .await?;
                 let edits = patch
                     .edits
                     .into_iter()
                     .map(GraphEdit::from)
                     .collect::<Vec<_>>();
-                run.engine
-                    .patch_live_async(&edits)
+                state
+                    .engine
+                    .workflow_patch_live(&run.id, &edits)
                     .await
-                    .map_err(workflow_error)?;
+                    .map_err(engine_error)?;
                 run
             }
             WorkflowAction::ReplayNode => {
                 state.ensure_execution()?;
-                let run = self.get(id)?;
                 let replay: ReplayRequest = parse(body)?;
+                let run = self
+                    .get(
+                        state,
+                        id,
+                        &replay.expected_run_id,
+                        replay.expected_graph_revision,
+                    )
+                    .await?;
                 run.engine
                     .replay_node_async(&replay.node_id)
                     .await
@@ -263,18 +330,29 @@ impl Workflows {
         Ok(json!({"id": id, "run": view, "run_definition": run.engine.definition().as_value()}))
     }
 
-    fn get(&self, id: &str) -> Result<Rc<Run>, IdeError> {
-        let run = self
-            .runs
-            .borrow()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| IdeError::not_found("The workflow has no active run"))?;
-        if run.engine.cancellation_token().is_cancelled() {
+    async fn get(
+        &self,
+        state: &State,
+        id: &str,
+        expected: &Option<String>,
+        revision: Option<u64>,
+    ) -> Result<Rc<Run>, IdeError> {
+        let run_id = self.selected_id(state, id).await?.ok_or_else(|| {
+            IdeError::not_found("The workflow has no active run in this conversation")
+        })?;
+        if expected.as_ref().is_some_and(|e| e != &run_id) {
             return Err(IdeError::new(
                 StatusCode::CONFLICT,
                 "E_WORKFLOW_STATE",
-                "The workflow run was cancelled",
+                "The selected workflow run has changed.",
+            ));
+        }
+        let run = self.attach(state, &run_id)?;
+        if revision.is_some_and(|expected| expected != run.engine.graph_revision()) {
+            return Err(IdeError::new(
+                StatusCode::CONFLICT,
+                "E_WORKFLOW_STATE",
+                "The workflow graph has changed.",
             ));
         }
         Ok(run)
@@ -296,15 +374,23 @@ impl Workflows {
                     id,
                     request.inputs.unwrap_or_else(|| json!({})),
                     request.work,
+                    request.target,
                 )
                 .await;
         }
-        if request.work.is_some() {
+        if request.work.is_some() || request.target.is_some() {
             return Err(IdeError::invalid(
                 "A Work context is only accepted when starting a workflow",
             ));
         }
-        let run = self.get(id)?;
+        let run = self
+            .get(
+                state,
+                id,
+                &request.expected_run_id,
+                request.expected_graph_revision,
+            )
+            .await?;
         match request.action {
             RunAction::Pause => {
                 run.engine.pause_downstream();
@@ -313,7 +399,8 @@ impl Workflows {
             RunAction::Resume => {
                 state
                     .engine
-                    .resume_workflow(&state.fleet, &run.id)
+                    .resume_workflow_checked(&state.fleet, &run.id)
+                    .await
                     .map_err(engine_error)?;
                 run.pause_requested.set(false);
                 run.failure.take();
@@ -339,25 +426,61 @@ impl Workflows {
         id: &str,
         inputs: Value,
         work: Option<WorkStart>,
+        target: Option<WorkWorkflowTarget>,
     ) -> Result<Rc<Run>, IdeError> {
         let _start = self.start_lock.lock().await;
-        if let Some(existing) = self.runs.borrow().get(id)
-            && !existing.engine.cancellation_token().is_cancelled()
-            && !matches!(
-                existing.engine.status(),
-                WorkflowStatus::Finished { .. } | WorkflowStatus::Failed { .. }
-            )
-            && existing.failure.borrow().is_none()
-        {
+        if target.is_some() && work.is_some() {
+            return Err(IdeError::invalid("Select exactly one Work start method."));
+        }
+        let focused = state.engine.active_work_uid().await.map_err(engine_error)?;
+        if focused.as_ref() != target.as_ref().map(|work| &work.work_uid) {
             return Err(IdeError::new(
                 StatusCode::CONFLICT,
-                "E_WORKFLOW_STATE",
-                "This workflow already has an active run",
+                "E_WORKFLOW_SCOPE",
+                "Workflow target does not match the focused Work.",
             ));
         }
+        if state.engine.on_pm_home() {
+            return Err(IdeError::new(
+                StatusCode::CONFLICT,
+                "E_WORKFLOW_SCOPE",
+                "Select a Work before starting a workflow.",
+            ));
+        }
+        if let Some(previous_id) = self.selected_id(state, id).await? {
+            let active = if let Some(existing) = self.runs.borrow().get(&previous_id) {
+                !existing.engine.cancellation_token().is_cancelled()
+                    && existing.failure.borrow().is_none()
+                    && !terminal(&existing.engine.status())
+            } else {
+                !terminal(
+                    &state
+                        .engine
+                        .workflow_status(&previous_id)
+                        .map_err(engine_error)?,
+                )
+            };
+            if active {
+                return Err(IdeError::new(
+                    StatusCode::CONFLICT,
+                    "E_WORKFLOW_STATE",
+                    "This workflow already has an active run. Resume the saved run.",
+                ));
+            }
+        }
+        let explicit = work.is_some();
         let document = definitions::open(&state.root, id)?;
         let run_id = uuid::Uuid::new_v4().to_string();
-        let (engine, work_uid, project) = if let Some(work) = work {
+        let (engine, work_uid, project) = if let Some(target) = target {
+            let uid = target.work_uid.clone();
+            let (engine, project) = state
+                .engine
+                .start_focused_workflow(&state.fleet, document.definition, &run_id, inputs, target)
+                .await
+                .map_err(engine_error)?;
+            self.governance.remember(uid.clone(), project.clone());
+            (engine, Some(uid), Some(project))
+        } else if let Some(work) = work {
             let (engine, uid, project) = self
                 .governance
                 .start(
@@ -389,9 +512,16 @@ impl Workflows {
             project,
             self.store.clone(),
         ));
+        if explicit {
+            self.explicit_projects
+                .borrow_mut()
+                .insert(id.to_owned(), run.id.clone());
+        } else {
+            self.explicit_projects.borrow_mut().remove(id);
+        }
         self.runs
             .borrow_mut()
-            .insert(id.to_owned(), Rc::clone(&run));
+            .insert(run.id.clone(), Rc::clone(&run));
         self.drive(id, &run, state);
         Ok(run)
     }
@@ -404,11 +534,16 @@ impl Workflows {
         let run = Rc::clone(run);
         let feed = state.feed.clone();
         let engine = state.engine.clone();
+        let session = state.session.clone();
         let shutdown = self.shutdown.clone();
         tokio::task::spawn_local(async move {
+            let mut wf_events = run.engine.subscribe();
+            let mut wf_events_closed = false;
             let execution = engine.advance_workflow(&run.engine);
             tokio::pin!(execution);
-            let mut updates = tokio::time::interval(Duration::from_millis(100));
+            // Slow fallback tick for governed budget updates; node & gate changes arrive
+            // immediately through `WorkflowEvent` push notifications.
+            let mut updates = tokio::time::interval(Duration::from_millis(500));
             updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -419,138 +554,31 @@ impl Workflows {
                         }
                         break;
                     }
+                    event = wf_events.recv(), if !wf_events_closed => {
+                        match event {
+                            Ok(_) | Err(RecvError::Lagged(_)) => { run.project(&id, &feed); }
+                            Err(RecvError::Closed) => wf_events_closed = true,
+                        }
+                    }
                     _ = updates.tick() => { run.project(&id, &feed); }
                 }
             }
             run.driving.set(false);
+            if run.work_uid.is_some() && terminal(&run.engine.status()) {
+                // The Work CAS is complete. Reload the actual owner and its
+                // revision before allowing a submit from the Evidence panel.
+                feed.publish(
+                    EventChannel::Durable,
+                    crate::daemon::work_http::WORK_UPDATED,
+                    json!({
+                        "session_id": session.session_id(),
+                        "active_work_id": session.active_work().map(|id| id.0),
+                        "pm_home": session.on_pm_home(),
+                    }),
+                );
+            }
             run.project(&id, &feed);
         });
-    }
-}
-
-impl Run {
-    fn new(
-        id: String,
-        engine: WorkflowRun,
-        work_uid: Option<WorkUid>,
-        project: Option<WorkProject>,
-        checkpoints: WorkflowCheckpointStore,
-    ) -> Self {
-        Self {
-            id,
-            work_uid,
-            project,
-            engine,
-            checkpoints,
-            driving: Cell::new(false),
-            pause_requested: Cell::new(false),
-            failure: RefCell::default(),
-            published: RefCell::default(),
-        }
-    }
-
-    fn view(&self) -> Value {
-        let (status, node_id, message, outcome) = status_fields(self.engine.status());
-        let failure = self.failure.borrow();
-        let (status, message) = match &*failure {
-            _ if self.engine.cancellation_token().is_cancelled() => {
-                ("failed", Some("workflow run cancelled"))
-            }
-            Some(error) => ("failed", Some(error.as_str())),
-            None => (status, message.as_deref()),
-        };
-        let definition = self.engine.definition();
-        let checkpoints = self.checkpoints.load_run(&self.id).unwrap_or_default();
-        let failed_checkpoint = if outcome == Some(Outcome::Failed) {
-            // A terminal failure still saves its checkpoint so the node can
-            // be replayed. The previous links distinguish it from upstream nodes.
-            let predecessors: BTreeSet<_> = checkpoints
-                .values()
-                .filter_map(|checkpoint| checkpoint.artifact["previous"].as_str())
-                .collect();
-            let mut leaves = checkpoints
-                .keys()
-                .map(String::as_str)
-                .filter(|id| !predecessors.contains(id));
-            leaves.next().filter(|_| leaves.next().is_none())
-        } else {
-            None
-        };
-        let nodes = definition.as_value()["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|node| node["id"].as_str())
-            .map(|id| {
-                let state = if node_id.as_deref() == Some(id) {
-                    status
-                } else if failed_checkpoint == Some(id) {
-                    "failed"
-                } else if checkpoints.contains_key(id) {
-                    "passed"
-                } else {
-                    "pending"
-                };
-                json!({"id": id, "status": state})
-            })
-            .collect::<Vec<_>>();
-        let budget = self
-            .project
-            .as_ref()
-            .and_then(|project| project.budget().ok())
-            .map(|budget| {
-                json!({
-                    "limit_usd": budget.limit_usd, "spent_usd": budget.spent_usd,
-                    "reserved_usd": budget.reserved_usd, "warning": budget.warning,
-                })
-            });
-        json!({
-            "run_id": self.id, "work_uid": self.work_uid,
-            "graph_revision": self.engine.graph_revision(), "status": status,
-            "node_id": node_id, "message": message, "outcome": outcome, "nodes": nodes,
-            "pause_requested": self.pause_requested.get(), "budget": budget,
-        })
-    }
-
-    fn project(&self, workflow: &str, feed: &SpaceFeed) -> Value {
-        let view = self.view();
-        let mut published = self.published.borrow_mut();
-        if published.as_ref() != Some(&view) {
-            feed.publish(
-                EventChannel::Durable,
-                "workflow.node_updated",
-                json!({
-                    "workflow_id": workflow, "node_id": view["node_id"], "run": view,
-                }),
-            );
-            *published = Some(view.clone());
-        }
-        view
-    }
-}
-
-fn status_fields(
-    status: WorkflowStatus,
-) -> (
-    &'static str,
-    Option<String>,
-    Option<String>,
-    Option<Outcome>,
-) {
-    match status {
-        WorkflowStatus::Ready => ("ready", None, None, None),
-        WorkflowStatus::Running { node_id } => ("running", Some(node_id), None, None),
-        WorkflowStatus::Paused => ("paused", None, None, None),
-        WorkflowStatus::AwaitingHuman(gate) => (
-            "awaiting_human",
-            Some(gate.node_id),
-            Some(gate.prompt),
-            None,
-        ),
-        WorkflowStatus::Failed { node_id, message } => {
-            ("failed", Some(node_id), Some(message), None)
-        }
-        WorkflowStatus::Finished { outcome, .. } => ("finished", None, None, Some(outcome)),
     }
 }
 

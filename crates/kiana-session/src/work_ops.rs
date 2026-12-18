@@ -15,6 +15,8 @@ use crate::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle, W
 
 mod verification;
 
+pub(crate) use verification::verify_record_with_artifacts;
+
 pub use verification::{
     CheckCriterion, CheckExitCode, CheckWorkOutcome, CheckWorkReport, check_work,
     verify_work_header, verify_work_record, work_evidence_id,

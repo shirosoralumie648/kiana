@@ -1,0 +1,25 @@
+//! Shared terminal primitives. Only the view produces escape sequences.
+//! Sanitize dynamic text before inline styling and column layout.
+pub(crate) mod composer;
+mod editor;
+pub(crate) mod events;
+mod frame;
+pub(crate) mod menu;
+pub(crate) mod model_catalog;
+pub(crate) mod mouse;
+pub(crate) mod prose;
+pub(crate) mod rpc;
+pub(crate) mod style;
+
+pub(crate) use editor::{Caret, Editor, clean};
+pub(crate) use frame::Screen;
+
+/// In the raw terminal Ctrl+J sends LF, whereas Enter sends CR. Keep the
+/// distinction even when the generic key parser accepts either as Enter.
+pub(crate) fn matches_key(input: &str, name: &str) -> bool {
+    if input == "\n" {
+        name == "ctrl+j"
+    } else {
+        kiana_tui::keys::matches_key(input, name)
+    }
+}

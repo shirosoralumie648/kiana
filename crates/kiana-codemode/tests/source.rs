@@ -1,6 +1,6 @@
 //! `packages/codemode/test/source.test.ts` 的逐用例移植。
 //!
-//! 每个 `describe`/`it` 标题逐字保留（ARCHITECTURE.md §4.8 第 1 条），让每条 Rust 测试与
+//! 每个 `describe`/`it` 标题逐字保留（docs/wiki/reference/ARCHITECTURE.md §4.8 第 1 条），让每条 Rust 测试与
 //! 原始用例一一对应，便于定位失败。
 //! `it` 标题里的字符（空格、`#`、冒号）在 Rust 测试名里换成 `_`，注释保留原文。
 
@@ -278,7 +278,7 @@ mod source_golden {
 }
 
 /// `@options` 里含**未配对代理项**的键：TS/V8 把它原样放进错误消息（`got `a\ud800``），
-/// Rust 的 `String` 装不下孤立代理项，`kiana_json::parse` 按 `ARCHITECTURE.md` §8 第 31 条把它
+/// Rust 的 `String` 装不下孤立代理项，`kiana_json::parse` 按 `docs/wiki/reference/ARCHITECTURE.md` §8 第 31 条把它
 /// 换成 U+FFFD。这是 recorded forced deviation；此处锁定 U+FFFD 的实际行为，避免它被无意改回
 /// 或继续漂移。
 ///

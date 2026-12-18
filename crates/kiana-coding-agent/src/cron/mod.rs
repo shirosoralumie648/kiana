@@ -5,7 +5,7 @@
 //! 本模块只保留 cron 特有的调度算法（`pending_slot` / `next_run_at` / execution 账本 /
 //! delivery claim 的**字段与推进规则**），不再自带第二套锁与 JSON 账本。
 //! 接线层把 [`scheduler::CronScheduler`] 的 [`scheduler::DispatchRequest`] 转成
-//! `AgentSession` 的 prompt（见 `docs/history/porting/handoffs/phase-12b.md`）。
+//! `AgentSession` 的 prompt，属于 `docs/wiki/04-runtime-flow.md` 描述的运行路径。
 //!
 //! # 快速使用
 //!

@@ -31,6 +31,53 @@ fn bash(command: &str) -> PermissionRequest {
 }
 
 #[test]
+fn exact_restrictions_follow_the_command_without_granting_the_whole_script() {
+    let spec = "Bash(pytest-3 -p no:cacheprovider -q test_price.py)";
+    let words = argv(&["pytest-3", "-p", "no:cacheprovider", "-q", "test_price.py"]);
+    for decision in [RuleDecision::Ask, RuleDecision::Deny] {
+        for rule in [
+            parse(spec, decision),
+            PermissionRule::exact_argv(words.clone(), decision),
+        ] {
+            let engine = PermissionEngine::new(
+                PermissionPolicy::new(PermissionMode::Workspace, std::env::temp_dir())
+                    .with_rule(rule.clone().with_reason("explicit test restriction")),
+            );
+            for script in [
+                "cd . && pytest-3 -p no:cacheprovider -q test_price.py",
+                "pytest-3 -p no:cacheprovider -q test_price.py && echo done",
+                "env CI=1 pytest-3 -p no:cacheprovider -q 'test_price.py'",
+                "sh -c 'pytest-3 -p no:cacheprovider -q test_price.py'",
+                "echo $(pytest-3 -p no:cacheprovider -q test_price.py)",
+            ] {
+                let request = bash(script);
+                let outcome = engine.evaluate(&request);
+                assert_eq!(
+                    outcome.reason(),
+                    "explicit test restriction",
+                    "{script}: {outcome:?}"
+                );
+                assert_eq!(outcome.is_deny(), decision == RuleDecision::Deny);
+                assert_eq!(outcome.is_ask(), decision == RuleDecision::Ask);
+                assert!(!parse(spec, RuleDecision::Allow).matches(&request));
+                assert!(
+                    !PermissionRule::exact_argv(words.clone(), RuleDecision::Allow)
+                        .matches(&request)
+                );
+            }
+            for script in [
+                "cd . && pytest-3 -p no:cacheprovider -q other.py",
+                "cd . && pytest-3 -p no:cacheprovider -q test_price.py -x",
+                "echo 'pytest-3 -p no:cacheprovider -q test_price.py'",
+                "pytest-3 '-p no:cacheprovider' -q test_price.py",
+            ] {
+                assert!(!rule.matches(&bash(script)), "{script}");
+            }
+        }
+    }
+}
+
+#[test]
 fn exact_restrictions_match_network_dangerous_and_dynamic_commands() {
     for (spec, command) in [
         (
@@ -156,7 +203,8 @@ fn bash_prefix_exact_wildcard_dispatch() {
         (
             "Bash(npm run test)",
             [true, false, false, false, false, false, true, false],
-            [true, false, false, false, false, false, true, false],
+            // The last script executes the restricted command as its first step.
+            [true, false, false, false, false, false, true, true],
         ),
         (
             "Bash(npm *)",

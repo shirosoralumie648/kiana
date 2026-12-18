@@ -1,6 +1,22 @@
+//! 将父会话允许的技能、角色提示和生命周期钩子上下文带入子代理运行。
+
 use kiana_resources::system_prompt::{DYNAMIC_BOUNDARY, OutputLanguage};
 
 use super::*;
+
+impl SubagentRuntimeOptions {
+    /// Choose the execution instructions from the final, merged criteria.
+    /// A family name changes guidance only. The verifier still parses and
+    /// evaluates every condition, including unrecognized or malformed ones.
+    pub(in crate::subagent) fn file_checks_only(&self) -> bool {
+        !self.acceptance_criteria.is_empty()
+            && self.acceptance_criteria.iter().all(|condition| {
+                condition.trim().split_once(':').is_some_and(|(kind, _)| {
+                    kind.eq_ignore_ascii_case("file") || kind.eq_ignore_ascii_case("file_written")
+                })
+            })
+    }
+}
 
 impl SubagentParentContext {
     /// Supply the trusted skill definitions available for profile preloading.
@@ -69,6 +85,23 @@ impl SubagentRuntime {
     /// 依次拼接定义提示词、预加载技能和允许继承的项目指令。
     pub fn system_prompt(&self) -> String {
         let mut prompt = self.definition.prompt.clone();
+        if self.options.pm_assignment {
+            prompt.push_str(
+                "\n\nYou are the worker for a project PM assignment. Implement the brief within the authorized scope. ",
+            );
+            prompt.push_str(if self.options.file_checks_only() {
+                "The host verifies the file checks after your reply. Do not run extra verification commands, \
+                 wrap file tools in a shell, or probe permissions. A permission denial stops this assignment. \
+                 Follow the requested output format. When asked for only one value, return that value alone \
+                 without labels, line numbers or commentary. Otherwise briefly report the result and any limits. \
+                 Leave the acceptance decision to the host."
+            } else {
+                "The shell starts in your assigned working directory. For verification use only the agreed test \
+                 commands, exactly as listed, once after the last edit. Do not prefix them with cd, add wrappers, \
+                 run auxiliary scripts, or probe permissions. Once the required checks pass, report the change and \
+                 evidence to your PM immediately. A permission denial stops this assignment."
+            });
+        }
         if let Some(language) = self.output_language() {
             bind_output_language(&mut prompt, OutputLanguage::from(language));
         }
@@ -119,4 +152,29 @@ fn bind_output_language(prompt: &mut String, language: OutputLanguage<'_>) {
     prompt.push_str(open);
     prompt.push_str(&rule);
     prompt.push_str(close);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_hints_require_an_explicit_wholly_file_based_contract() {
+        let mut options = SubagentRuntimeOptions::default();
+        assert!(!options.file_checks_only());
+        options.acceptance_criteria = vec![
+            " FILE:manifest.json json-exact:{\"name\":\"tests_passed:x\"}".into(),
+            "file_written:manifest.json".into(),
+        ];
+        assert!(options.file_checks_only());
+        for other in [
+            "tests_passed:cargo test",
+            "Tests_Passed:npm test",
+            "file",
+            "review",
+        ] {
+            options.acceptance_criteria[1] = other.to_owned();
+            assert!(!options.file_checks_only());
+        }
+    }
 }

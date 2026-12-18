@@ -1,3 +1,5 @@
+//! 把遥测、更新配置和本机路径汇成状态快照，供诊断与结构化输出共用。
+
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::layers::{ConfigLayers, MergedConfig};
@@ -58,10 +60,12 @@ impl OpsStatusSnapshot {
         offline: bool,
         session_id: Option<String>,
     ) -> Self {
-        let offline = offline || offline_from_env();
         let merged = config.resolve().ok();
         let value = merged.as_ref().map(MergedConfig::value);
         let disabled_reason = kiana_session::doctor::telemetry_disabled_reason(value, offline);
+        // The updater retains nonempty environment semantics. Telemetry
+        // parses KIANA_OFFLINE as a boolean in its own exporter policy.
+        let offline = offline || offline_from_env();
         let updates_enabled = value
             .and_then(|value| value.pointer("/updates/check"))
             .and_then(serde_json::Value::as_bool)

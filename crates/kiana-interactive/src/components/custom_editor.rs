@@ -12,7 +12,7 @@
 //! 无法捕获 `!Send` 的状态指示器。这里改为：回调只记录 `hiddenLineCount` 并原样返回父类
 //! 边框文本，`CustomEditor::render` 在拿到渲染结果后用记录的值重算第一行（字节结果与 TS 相同）。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`CustomEditor::new`]（[`EditorTui`], `EditorTheme`, `Arc<KeybindingsManager>`,
 //!   [`CustomEditorOptions`]）
@@ -26,14 +26,12 @@
 //!
 //! # 职责与边界
 //!
-//! 默认编辑器（`InteractiveMode` 构造时创建，见 `interactive_mode.rs`）就是本类型。
 //! 它在通用 [`Editor`] 之上补三类“应用层”行为：
 //!
 //! 1. 键位分派：在编辑器自身处理之前拦截 `app.*` 应用动作、扩展注册的快捷键、
 //!    粘贴图片、Escape 与 Ctrl+D（`handle_input`）；
 //! 2. 状态嵌入：把工作/压缩/摘要/重试状态指示器画进上边框（`embed_working_status`）；
-//! 3. 宿主接缝：回调设置、文本操作、自动补全与边框颜色，供 `InteractiveMode` 与
-//!    扩展的编辑器替换逻辑使用。
+//! 3. 宿主可配置回调、文本、自动补全与边框颜色，也可提供扩展编辑器。
 //!
 //! 它不理解会话/任务语义：动作做什么由调用方注入，本类型只决定“哪个键在什么条件下
 //! 调用哪个回调，否则交给 [`Editor`]”。
@@ -120,7 +118,6 @@ pub struct CustomEditor {
     on_ctrl_d: Option<Box<dyn FnMut()>>,
     paste_config: PasteCollapseConfig,
     paste_store: Option<Rc<PasteStore>>,
-    next_restored_paste: u64,
     image_submit: Option<Rc<std::cell::RefCell<EditorImageSubmitCallback>>>,
     on_paste_image: Option<Box<dyn FnMut()>>,
     /// 扩展快捷键处理器：返回 true 表示已处理。
@@ -130,6 +127,8 @@ pub struct CustomEditor {
     /// 上一次 `renderTopBorder` 的 hiddenLineCount（由边框回调写入）。
     top_border_hidden: Arc<Mutex<Option<usize>>>,
 }
+
+mod composer_keys;
 
 impl CustomEditor {
     /// `constructor(tui, theme, keybindings, options?)`。
@@ -167,7 +166,6 @@ impl CustomEditor {
             on_ctrl_d: None,
             paste_config: PasteCollapseConfig::default(),
             paste_store: None,
-            next_restored_paste: 1,
             image_submit: None,
             on_paste_image: None,
             on_extension_shortcut: None,
@@ -185,49 +183,13 @@ impl CustomEditor {
         self.keybindings = keybindings;
     }
 
-    pub(crate) fn composer_keys(&self) -> (Vec<String>, Vec<String>) {
-        let follow_up = "app.message.followUp";
-        let bindings = kiana_tui::get_keybindings();
-        // App actions take precedence over native submit in handle_input.
-        let reserved = [
-            "app.clipboard.pasteImage",
-            "app.interrupt",
-            "tui.editor.historyPrevious",
-            "tui.editor.historyNext",
-        ]
-        .into_iter()
-        .flat_map(|action| self.keybindings.get_keys(action))
-        .collect::<Vec<_>>();
-        let mut claimed = reserved;
-        let mut follow_up_keys = Vec::new();
-        for (action, _) in &self.action_handlers {
-            let keys = self.keybindings.get_keys(action);
-            if *action == follow_up {
-                follow_up_keys.extend(keys.iter().filter(|key| !claimed.contains(key)).cloned());
-            }
-            claimed.extend(keys);
-        }
-        claimed.extend(bindings.get_keys("tui.input.newLine"));
-        let mut submit = Vec::new();
-        if (self.editor.on_submit.is_some() || self.image_submit.is_some())
-            && !self.editor.disable_submit
-        {
-            submit.extend(
-                bindings
-                    .get_keys("tui.input.submit")
-                    .into_iter()
-                    .filter(|key| !claimed.contains(key)),
-            );
-        }
-        (submit, follow_up_keys)
-    }
-
     /// `setWorkingStatusIndicator(indicator)`（不调用 invalidate，下一次 render 生效）。
     pub fn set_working_status_indicator(&mut self, indicator: Option<Box<dyn StatusIndicator>>) {
         self.working_status_indicator = indicator;
     }
 
-    pub(crate) fn set_composer_translator(&mut self, translator: Translator) {
+    /// Use a localized prompt hint and a compact bottom border.
+    pub fn set_composer_translator(&mut self, translator: Translator) {
         if self.composer.is_none() {
             self.editor.set_bottom_border_renderer(Some(Arc::new(
                 |width, hidden_lines, color, _border| {
@@ -316,123 +278,6 @@ impl CustomEditor {
             true
         } else {
             false
-        }
-    }
-
-    pub(crate) fn insert_restored_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let line_count = text.split('\n').count();
-        let char_count = text.encode_utf16().count();
-        let config = &self.paste_config;
-        let line_limit = usize::try_from(config.max_lines).unwrap_or(usize::MAX);
-        let char_limit = usize::try_from(config.max_chars).unwrap_or(usize::MAX);
-        if config.enabled
-            && (line_count > line_limit || char_count > char_limit)
-            && let Some(store) = &self.paste_store
-        {
-            let key = store.store(text);
-            let id = self.next_restored_paste;
-            self.next_restored_paste = id.saturating_add(1);
-            if self.editor.register_stored_paste(id, key) {
-                let size = if line_count > line_limit {
-                    format!("+{line_count} lines")
-                } else {
-                    format!("{char_count} chars")
-                };
-                self.editor
-                    .insert_text_at_cursor(&format!("[paste #{id} {size}]"));
-                return;
-            }
-        }
-        self.editor.insert_text_at_cursor(text);
-    }
-
-    pub(crate) fn insert_restored_message(
-        &mut self,
-        text: &str,
-        images: &[kiana_ai::types::ImageContent],
-    ) -> bool {
-        use std::sync::LazyLock;
-        static MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"\[Image #([1-9][0-9]*)\]").expect("image marker regex")
-        });
-        static BASE64: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)?$")
-                .expect("base64 regex")
-        });
-        if images.is_empty() {
-            self.insert_restored_text(text);
-            return false;
-        }
-        let markers: std::collections::BTreeSet<_> = MARKER
-            .captures_iter(text)
-            .filter_map(|marker| marker[1].parse::<u64>().ok())
-            .collect();
-        let mut assignments: std::collections::BTreeMap<_, _> = markers
-            .into_iter()
-            .zip(images.iter())
-            .map(|(id, image)| (id, (image, None)))
-            .collect();
-        let mut invalid = false;
-        let mut position = 0;
-        for marker in MARKER.captures_iter(text) {
-            let span = marker.get(0).expect("whole marker");
-            let Some((image, inserted)) = marker[1]
-                .parse::<u64>()
-                .ok()
-                .and_then(|id| assignments.get_mut(&id))
-            else {
-                continue;
-            };
-            self.insert_restored_text(&text[position..span.start()]);
-            if image.data.is_empty() || !BASE64.is_match(&image.data) {
-                invalid = true;
-                self.editor.insert_text_at_cursor(span.as_str());
-            } else if let Some(id) = inserted {
-                self.editor.insert_text_at_cursor(&format!("[Image #{id}]"));
-            } else {
-                *inserted = Some(self.insert_image_attachment(EditorImageAttachment {
-                    mime_type: image.mime_type.clone(),
-                    data: image.data.clone(),
-                }));
-            }
-            position = span.end();
-        }
-        self.insert_restored_text(&text[position..]);
-        for image in &images[assignments.len()..] {
-            if !text.is_empty() || self.get_cursor().1 != 0 {
-                self.editor.insert_text_at_cursor(" ");
-            }
-            if !image.data.is_empty() && BASE64.is_match(&image.data) {
-                self.insert_image_attachment(EditorImageAttachment {
-                    mime_type: image.mime_type.clone(),
-                    data: image.data.clone(),
-                });
-            } else {
-                invalid = true;
-                self.editor.insert_text_at_cursor("[Image unavailable]");
-            }
-        }
-        invalid
-    }
-
-    pub(crate) fn move_to_restored_boundary(&mut self, boundary: (usize, usize)) {
-        let bindings = kiana_tui::keybindings::get_keybindings();
-        let candidates = ["\x1b[D", "\x1bOD", "\x02"];
-        let Some(left) = candidates
-            .into_iter()
-            .find(|key| bindings.matches(key, "tui.editor.cursorLeft"))
-        else {
-            return;
-        };
-        while self.editor.get_cursor() > boundary {
-            let previous = self.editor.get_cursor();
-            self.editor.handle_input_data(left);
-            if self.editor.get_cursor() >= previous {
-                break;
-            }
         }
     }
 

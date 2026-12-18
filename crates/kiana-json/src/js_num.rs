@@ -79,7 +79,7 @@ const RYU_BUFFER_LEN: usize = 24;
 /// # 为什么不直接用 `Display`
 /// Rust 的 `format!("{v}")` 使用另一套排版（大数写全、`1e-7` 写成 `0.0000001`），
 /// 与 JS 的 `JSON.stringify` 文本不同；任何浮点写出都必须经过本函数
-/// （`ARCHITECTURE.md` §4.3 第 4 条）。整数可以保持 `i64`/`u64`，但需先满足 JS 的
+/// （`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 4 条）。整数可以保持 `i64`/`u64`，但需先满足 JS 的
 /// f64 语义（[`crate::js_parse::normalize_numbers`]），或直接走
 /// [`crate::js_object::stringify`]——它在写文本时统一按 f64 处理。
 pub fn format_js_number(value: f64) -> String {
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn matches_javascript_number_to_string() {
-        // 期望值取自 Node 22 的 `JSON.stringify`（见 ARCHITECTURE.md §4.3 的黄金表）。
+        // 期望值取自 Node 22 的 `JSON.stringify`（见 docs/wiki/reference/ARCHITECTURE.md §4.3 的黄金表）。
         assert_eq!(format_js_number(0.0), "0");
         assert_eq!(format_js_number(-0.0), "0");
         assert_eq!(format_js_number(1.0), "1");

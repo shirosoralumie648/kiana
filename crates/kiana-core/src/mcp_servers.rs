@@ -3,7 +3,7 @@
 //! 本文件只做**配置校验与注册表**；连接、OAuth、工具暴露协议由 `telemetry-mcp` 单元实现。
 //!
 //! `McpServerConfig` 等类型必须在本 crate 本地定义：`kiana-mcp` 不是 `kiana-core` 的允许依赖
-//! （`ARCHITECTURE.md` §3.5 / spec §2.9.8 的 Rust 设计）。
+//! （`docs/wiki/reference/ARCHITECTURE.md` §3.5 / spec §2.9.8 的 Rust 设计）。
 //!
 //! TS: `packages/coding-agent/src/core/mcp-servers.ts`。
 //!
@@ -353,7 +353,7 @@ impl PartialEq for McpAuthConfig {
 /// 按 JS `JSON.stringify` 的规则写一个可选数字（`60` 而不是 `60.0`、`1e+21` 而不是 `1e21`）。
 ///
 /// serde 的 `f64` 序列化走 ryu（整数值会带 `.0`），与 TS 的 `JSON.stringify` 不同
-/// （`ARCHITECTURE.md` §4.3 第 4 条）。这里用 [`serde_json::value::RawValue`] 原样写出
+/// （`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 4 条）。这里用 [`serde_json::value::RawValue`] 原样写出
 /// [`kiana_json::js_num::format_js_number`] 的文本。
 ///
 /// [`McpServerConfigBase`] 自身仍派生 `Serialize`（独立序列化时按声明序）；两个 transport

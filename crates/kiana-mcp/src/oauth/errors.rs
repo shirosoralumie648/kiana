@@ -1,9 +1,9 @@
-//! `oauth/errors.ts`：OAuth 子系统的错误类（`spec/telemetry-mcp.md` §18.2、§27.2）。
+//! `oauth/errors.ts`：OAuth 子系统的错误类（`docs/wiki/reference/spec/telemetry-mcp.md` §18.2、§27.2）。
 //!
 //! TS 源：`packages/mcp/src/oauth/errors.ts`。
 //!
 //! 五个类各自是 `Error` 的子类，`name` 逐字（[`OAuthFailure::name`] 返回同一个字符串）。
-//! 它们的消息构造逐字对应 `spec/telemetry-mcp.md` §27.2：
+//! 它们的消息构造逐字对应 `docs/wiki/reference/spec/telemetry-mcp.md` §27.2：
 //!
 //! | 类 | 消息 |
 //! |---|---|

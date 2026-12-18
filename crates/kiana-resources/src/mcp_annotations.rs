@@ -1,8 +1,8 @@
 //! MCP `annotations` → 权限决策的纯策略。
 //!
 //! MCP server 在 `tools/list` 里返回的 hints 是**不可信提示**，只能收窄/触发确认，不能
-//! 当作授权（见 `docs/history/porting/plan.md` 第 5 周）。本模块把这段策略从会话里独立出来，
-//! 方便单元测试；会话接线见 `docs/history/porting/handoffs/phase-05.md`。
+//! 当作授权（见 `docs/wiki/07-safety-and-protocol.md`）。本模块把这段策略从会话里独立出来，
+//! 方便单元测试；MCP 的用户入口和配置见 `docs/wiki/user/mcp.md`。
 //!
 //! # 语义
 //!

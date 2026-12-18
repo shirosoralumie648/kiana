@@ -118,7 +118,7 @@ impl PartialEq<Vec<String>> for LineReadBatch {
 /// `serializeJsonLine(value)`：`JSON.stringify(value)` + 单个 `\n`。
 ///
 /// TS: `jsonl.ts#serializeJsonLine`。数字格式/字符串转义/键序全部走
-/// [`kiana_json::js_object::stringify`]（`ARCHITECTURE.md` §4.3）。
+/// [`kiana_json::js_object::stringify`]（`docs/wiki/reference/ARCHITECTURE.md` §4.3）。
 ///
 /// TS 的顶层 `undefined`/函数/symbol 会得到 `"undefined\n"`；[`Value`] 无法表示这些值，
 /// 因此 Rust 侧不存在该分支。

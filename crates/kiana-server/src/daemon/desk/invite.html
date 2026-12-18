@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Kiana · 协作邀请</title>
+  <link rel="stylesheet" href="/desk.css">
+  <link rel="stylesheet" href="/work.css">
+  <script defer src="/shared.js"></script>
+</head>
+<body class="invite">
+  <header>
+    <div class="brand"><strong>Kiana</strong><span>Work</span></div>
+    <button type="button" id="leave" class="icon">退出协作</button>
+  </header>
+  <main class="wk">
+    <div class="invite-body">
+      <div class="line"><span class="tag" id="kind">协作邀请</span><small id="time"></small></div>
+      <h2 id="title">正在读取邀请…</h2>
+      <p class="note" id="summary"></p>
+      <section id="material"></section>
+      <section id="fields" hidden></section>
+      <p class="issue" id="issue" role="alert" hidden></p>
+      <div class="work-actions">
+        <button type="button" class="wb primary" id="submit" hidden>提交建议</button>
+        <button type="button" class="wb light" id="again" hidden>刷新</button>
+      </div>
+      <section id="results" aria-live="polite"></section>
+    </div>
+  </main>
+</body>
+</html>

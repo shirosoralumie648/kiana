@@ -1,3 +1,5 @@
+//! 在审批等待期间协调外部提示与取消信号，释放等待任务时同步处理未完成的交互。
+
 use super::*;
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 

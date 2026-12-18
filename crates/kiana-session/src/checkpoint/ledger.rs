@@ -60,6 +60,12 @@ pub struct AgentWriteEntry {
     pub recorded_at_ms: u64,
     /// 写入时的文件字节数。
     pub bytes: u64,
+    /// A missing file is only owned by the agent after an explicit successful deletion.
+    #[serde(default)]
+    pub deleted: bool,
+    /// Both ends of a rename must remain eligible for restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_with: Option<String>,
 }
 
 /// ledger 错误。
@@ -181,6 +187,8 @@ impl AgentWriteLedger {
                 sha256: normalized_hash,
                 recorded_at_ms: now_millis(),
                 bytes,
+                deleted: false,
+                moved_with: None,
             },
         );
         Ok(relative)
@@ -210,9 +218,72 @@ impl AgentWriteLedger {
                 sha256,
                 recorded_at_ms: now_millis(),
                 bytes: bytes.len() as u64,
+                deleted: false,
+                moved_with: None,
             },
         );
         Ok(Some(relative))
+    }
+
+    /// Record an explicit deletion, preserving a paired rename only when the
+    /// destination was actually written and the original path no longer exists.
+    pub fn record_agent_deletion(
+        &mut self,
+        path: &Path,
+        destination: Option<&Path>,
+    ) -> Result<(), LedgerError> {
+        let relative = normalize_relative(&self.workdir, path)?;
+        match fs::symlink_metadata(self.workdir.join(&relative)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Ok(()),
+        }
+        let moved_with = if let Some(destination) = destination {
+            let Some(dest) = self.record_agent_write_file(destination)? else {
+                return Ok(());
+            };
+            if let Some(entry) = self.entries.get_mut(&dest) {
+                entry.moved_with = Some(relative.clone());
+            }
+            Some(dest)
+        } else {
+            None
+        };
+        self.entries.insert(
+            relative,
+            AgentWriteEntry {
+                sha256: String::new(),
+                recorded_at_ms: now_millis(),
+                bytes: 0,
+                deleted: true,
+                moved_with,
+            },
+        );
+        Ok(())
+    }
+
+    /// Record only explicit structured removals. A failed read of an ordinary
+    /// write is never sufficient evidence of an agent deletion.
+    pub(crate) fn record_removals(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<(), LedgerError> {
+        use crate::provenance::FileChangeKind;
+        for target in crate::provenance::extract_structured_tool_targets(tool_name, args, None) {
+            match target.kind {
+                FileChangeKind::Delete => {
+                    self.record_agent_deletion(Path::new(&target.path), None)?
+                }
+                FileChangeKind::Rename => {
+                    if let Some(old) = target.old_path.as_deref() {
+                        self.record_agent_deletion(Path::new(old), Some(Path::new(&target.path)))?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// 查询某路径最后一次 agent 写入。
@@ -299,6 +370,89 @@ impl AgentWriteLedger {
     /// 当前账本文件路径。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 为结构化文件修改工具（含 `write`/`edit`/`multi_edit`/`multiedit`/`write_file`/
+    /// `create_file`/`apply_patch`/`notebook_edit`/`str_replace`/`delete_file`）
+    /// 记录全部目标文件的写入哈希，供安全恢复使用。
+    pub fn record_structured_tool_writes(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<Vec<String>, LedgerError> {
+        let mut recorded = Vec::new();
+        for raw_path in crate::provenance::extract_mutated_paths_from_args(tool_name, args) {
+            if let Some(relative) = self.record_agent_write_file(&raw_path)? {
+                recorded.push(relative);
+            }
+        }
+        self.record_removals(tool_name, args)?;
+        Ok(recorded)
+    }
+
+    /// 同时更新安全恢复账本与持久化 [`crate::provenance::FileProvenanceLedger`]。
+    ///
+    /// 身份字段严格来自宿主传入的 [`crate::provenance::ProvenanceContext`]，
+    /// 绝不采信模型工具参数中的 `agent_id`/`worker`/`decision_id`。
+    pub fn record_structured_tool_provenance(
+        &mut self,
+        provenance: &mut crate::provenance::FileProvenanceLedger,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result_details: Option<&serde_json::Value>,
+        context: &crate::provenance::ProvenanceContext,
+        source: crate::provenance::AttributionSource,
+    ) -> Result<Vec<crate::provenance::FileProvenanceRecord>, LedgerError> {
+        let targets =
+            crate::provenance::extract_structured_tool_targets(tool_name, args, result_details);
+        let mut records = Vec::new();
+        for target in targets {
+            let relative = normalize_relative(&self.workdir, Path::new(&target.path))?;
+            let old_relative = target
+                .old_path
+                .as_deref()
+                .and_then(|old| normalize_relative(&self.workdir, Path::new(old)).ok());
+            let before_sha256 = self
+                .entries
+                .get(old_relative.as_deref().unwrap_or(&relative))
+                .map(|entry| entry.sha256.clone());
+            let after_sha256 = if target.kind.is_mutation() {
+                if target.kind == crate::provenance::FileChangeKind::Delete {
+                    self.record_agent_deletion(Path::new(&relative), None)?;
+                    None
+                } else {
+                    self.record_agent_write_file(&relative)?;
+                    if let Some(old) = &old_relative
+                        && old != &relative
+                    {
+                        self.record_agent_deletion(Path::new(old), Some(Path::new(&relative)))?;
+                    }
+                    self.entries
+                        .get(&relative)
+                        .map(|entry| entry.sha256.clone())
+                }
+            } else {
+                fs::read(self.workdir.join(&relative))
+                    .ok()
+                    .map(|bytes| sha256_hex(&bytes))
+            };
+
+            let mut record = crate::provenance::FileProvenanceRecord::from_context(
+                relative,
+                target.kind,
+                source,
+                context,
+            );
+            record.old_path = old_relative;
+            record.before_sha256 = before_sha256;
+            record.after_sha256 = after_sha256;
+            record.hunks = target.hunks;
+            record.reason_summary = Some(format!("{tool_name} structured tool call"));
+            if let Ok(saved) = provenance.append(record) {
+                records.push(saved);
+            }
+        }
+        Ok(records)
     }
 }
 

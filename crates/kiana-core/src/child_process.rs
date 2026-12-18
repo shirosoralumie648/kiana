@@ -1,7 +1,7 @@
 //! utils/child-process.ts。
 //!
 //! 逐字移植 `packages/coding-agent/src/utils/child-process.ts`（137 行）与
-//! `spec/ca-cli.md` §2.21.18 / `spec/ca-tools-compaction-export.md` §2.28.3 的契约。
+//! `docs/wiki/reference/spec/ca-cli.md` §2.21.18 / `docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.28.3 的契约。
 //!
 //! ## 平台
 //!
@@ -11,7 +11,7 @@
 //! - Windows：复刻 `cross-spawn`（`npm`/`pnpm`/`yarn`/`bun` 在 Windows 上是 `.cmd` shim）：
 //!   PATHEXT 解析 + shebang 探测 + `.cmd`/`.bat`/非 `.exe` 走
 //!   `cmd.exe /d /s /c "<escaped command line>"`，引号规则照搬
-//!   `cross-spawn/lib/util/escape.js`。按 `ARCHITECTURE.md` §8 第 26 条，Windows 分支只保证
+//!   `cross-spawn/lib/util/escape.js`。按 `docs/wiki/reference/ARCHITECTURE.md` §8 第 26 条，Windows 分支只保证
 //!   `cargo check --target x86_64-pc-windows-msvc` 通过，不进入黄金测试矩阵。
 //!
 //! ## spawn 错误与 spawnSync 超时

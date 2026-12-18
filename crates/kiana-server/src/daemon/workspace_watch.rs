@@ -307,6 +307,9 @@ async fn publish_changes(
                     let root = watcher.root.clone();
                     watcher.register_descendants(&root, &cancel);
                 }
+                if !cancel.is_cancelled() && !batch.paths.is_empty() {
+                    record_external_provenance(&watcher.root, &batch.space_id, &batch.paths);
+                }
                 (watcher, batch)
             }
         });
@@ -320,5 +323,69 @@ async fn publish_changes(
         if batch.rescan || !batch.paths.is_empty() {
             let _ = feed.publish(EventChannel::Durable, FILES_CHANGED, &batch);
         }
+    }
+}
+
+/// Feeds filesystem-watcher observed changes into workspace provenance tracking.
+///
+/// Marks changes [`kiana_session::provenance::AttributionSource::ExternalEditor`] when no
+/// shared-workspace mutator is active, or
+/// [`kiana_session::provenance::AttributionSource::UnknownConcurrent`] (with `agent_id: None`)
+/// when concurrent with active shared-workspace mutation.
+pub(crate) fn record_external_provenance(root: &Path, space_id: &str, paths: &BTreeSet<String>) {
+    let tracker = kiana_session::provenance::global_tracker(root);
+    for relative in paths {
+        let _ = tracker.record_external_change(relative, Some(space_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use kiana_session::provenance::{AttributionSource, FileChangeKind, global_tracker};
+
+    use super::record_external_provenance;
+
+    #[test]
+    fn watched_changes_tag_external_editor_when_idle_and_unknown_concurrent_during_mutation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let file = root.join("app.rs");
+        fs::write(&file, "fn main() {}\n").expect("write");
+
+        let paths = BTreeSet::from(["app.rs".to_owned()]);
+        // A real Space holds the watcher ledger alive between notifications.
+        let tracker = global_tracker(&root);
+        record_external_provenance(&root, "sp_test", &paths);
+
+        let (_, records) = tracker.snapshot_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].path, "app.rs");
+        assert_eq!(records[0].kind, FileChangeKind::Create);
+        assert_eq!(records[0].source, AttributionSource::ExternalEditor);
+        assert_eq!(records[0].space_id.as_deref(), Some("sp_test"));
+        assert!(records[0].agent_id.is_none());
+
+        // Byte-identical notification echo must not create a duplicate record.
+        record_external_provenance(&root, "sp_test", &paths);
+        assert_eq!(tracker.snapshot_records().1.len(), 1);
+
+        // External write while a shared-workspace mutator is active -> UnknownConcurrent.
+        let _guard = tracker.begin_shared_mutation("session:active");
+        fs::write(&file, "fn main() { println!(\"race\"); }\n").expect("race write");
+        record_external_provenance(&root, "sp_test", &paths);
+
+        let (_, records) = tracker.snapshot_records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].kind, FileChangeKind::Modify);
+        assert_eq!(records[1].source, AttributionSource::UnknownConcurrent);
+        assert!(records[1].agent_id.is_none());
+        drop(_guard);
+        let previous = std::sync::Arc::downgrade(&tracker);
+        drop(tracker);
+        assert!(previous.upgrade().is_none());
+        assert!(global_tracker(&root).snapshot_records().1.is_empty());
     }
 }

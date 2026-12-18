@@ -7,9 +7,9 @@ use kiana_session::agent_session::{AgentSession, AgentSessionEvent, AgentSession
 use kiana_session_core::work_protocol::{
     commands::{
         ApprovalCas, ApprovalDecide, ApprovalDecision, ApprovalRevokeGrant, GrantRevoked,
-        SessionPrompt, WorkCommandRequest,
+        WorkCommandRequest,
     },
-    envelope::{Frame, Request},
+    envelope::Request,
     errors::ErrorCode,
     foreground::ForegroundSnapshot,
     hello::Limits,
@@ -19,7 +19,6 @@ use kiana_session_core::work_protocol::{
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::event_feed::{EventChannel, EventFeed};
 use crate::v3_control::fanout::Fanout;
@@ -49,22 +48,37 @@ struct LocalAdapter {
     session: Arc<AgentSession>,
 }
 
-tokio::task_local! {
-    static DIRECT_PROMPT: Arc<Request>;
-}
-
 impl LocalControl {
+    pub(in crate::daemon) fn active_turn_id(&self) -> Option<String> {
+        self.dispatcher.domain().live.active_turn_id()
+    }
+
     pub(super) async fn work_http(
         &self,
         action: Action,
         cancel: &CancellationToken,
     ) -> ProtocolResult<Value> {
+        // Account history reads may involve another host. They never mutate
+        // focus and must not stall local prompts, approvals or navigation.
+        if matches!(action, Action::Timeline) {
+            let engine = self.session.work_engine();
+            return tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(wire_error(ErrorCode::Invalid)),
+                history = action.execute(&engine) => history,
+            };
+        }
         let mutates = action.mutation();
         let _focus = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(wire_error(ErrorCode::Invalid)),
             writer = self.focus_writer.lock() => writer,
         };
+        // The prompt is already reserved between run.accepted and AgentStart,
+        // even while the session is still preparing its first request.
+        if mutates && self.active_turn_id().is_some() {
+            return Err(wire_error(ErrorCode::SessionBusy));
+        }
         let result = action.execute(&self.session.work_engine()).await?;
         if mutates {
             self.publish_work_updated();
@@ -80,6 +94,7 @@ impl LocalControl {
                 "space_id": self.space_id,
                 "session_id": self.session.session_id(),
                 "active_work_id": self.session.active_work().map(|id| id.0),
+                "pm_home": self.session.on_pm_home(),
             }),
         );
     }
@@ -114,6 +129,9 @@ impl LocalControl {
     pub(super) fn subscribe(self: &Arc<Self>) -> AgentSessionUnsubscribe {
         let control = Arc::downgrade(self);
         let session_id = self.session.session_id();
+        // Label every delta, including the first one observed after a client
+        // reconnect. Do not scan branch history for each streamed token.
+        let stream = std::sync::Mutex::new(None);
         self.session.subscribe(Arc::new(move |event| {
             if matches!(
                 event,
@@ -125,13 +143,31 @@ impl LocalControl {
                 return;
             }
             if let Some(control) = control.upgrade() {
-                crate::rpc_mode::publish_session_event(
+                if matches!(event, AgentSessionEvent::AgentStart) {
+                    *crate::lock_unpoisoned(&stream) = control
+                        .session
+                        .marked_conversation()
+                        .map(|scope| json!(scope));
+                }
+                let scope = crate::lock_unpoisoned(&stream).clone();
+                crate::rpc_mode::publish_scoped_session_event(
                     control.dispatcher.fanout(),
                     &session_id,
                     event,
                     control.clock.now_ms(),
+                    scope.as_ref(),
                 );
+                if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
+                    *crate::lock_unpoisoned(&stream) = None;
+                }
                 control.publish_approval(event, &session_id);
+                if matches!(event, AgentSessionEvent::PermissionRequested { .. })
+                    || matches!(event, AgentSessionEvent::MessageEnd { message }
+                        if kiana_session_core::messages::CustomMessage::from_agent_message(message)
+                            .is_some_and(|msg| msg.custom_type == "kiana.background-task"))
+                {
+                    control.publish_work_updated();
+                }
             }
         }))
     }
@@ -214,58 +250,7 @@ impl LocalControl {
             () = cancel.cancelled() => return self.dispatcher.dispatch(client, frame, cancel).await,
             writer = self.focus_writer.lock() => writer,
         };
-        if frame["method"] == "session.prompt" && frame["params"]["expected_focus_epoch"] == 0 {
-            return self.prompt_without_work(client, frame, cancel).await;
-        }
         self.dispatcher.dispatch(client, frame, cancel).await
-    }
-
-    async fn prompt_without_work(
-        &self,
-        client: &Connection,
-        frame: Value,
-        cancel: &CancellationToken,
-    ) -> Value {
-        let Ok(Frame::Request(request)) = Frame::decode(frame.clone()) else {
-            return self.dispatcher.dispatch(client, frame, cancel).await;
-        };
-        let Ok(prompt) = request.decode_params::<SessionPrompt>() else {
-            return self.dispatcher.dispatch(client, frame, cancel).await;
-        };
-        if prompt.idempotency_key.is_empty() || prompt.idempotency_key.len() > 512 {
-            return self.dispatcher.dispatch(client, frame, cancel).await;
-        }
-
-        // Epoch zero can never own a Work lease. Use the dispatcher's rejection to
-        // validate the connection, schema, session and actual focus under the same lock.
-        let mut probe = frame.clone();
-        probe["params"]["idempotency_key"] = json!(Uuid::new_v4().to_string());
-        let reply = self.dispatcher.dispatch(client, probe, cancel).await;
-        if reply["error"]["code"] != "E_CONFLICT"
-            || reply["error"]["data"]["reason"] != "focus_epoch_mismatch"
-            || !reply
-                .pointer("/error/data/current/work_uid")
-                .is_some_and(Value::is_null)
-        {
-            return reply;
-        }
-
-        let mut direct = frame;
-        // This control slot has the same access and mutation gates as a prompt.
-        // The original prompt is supplied in task-local context, outside the wire params.
-        direct["method"] = json!("session.interrupt");
-        let params = direct["params"].take();
-        direct["params"] = json!({
-            "session_id": self.session.session_id(),
-            "idempotency_key": prompt.idempotency_key,
-            "prompt": params,
-        });
-        DIRECT_PROMPT
-            .scope(
-                Arc::new(request),
-                self.dispatcher.dispatch(client, direct, cancel),
-            )
-            .await
     }
 }
 
@@ -323,6 +308,14 @@ impl ForegroundSource for LocalAdapter {
 
 #[async_trait(?Send)]
 impl WorkCommandSink for LocalAdapter {
+    fn allows_unfocused_prompt(&self) -> bool {
+        true
+    }
+
+    fn record_inbox_action(&self, ids: &[String], read: bool) -> ProtocolResult<()> {
+        self.live.record_inbox_action(ids, read)
+    }
+
     fn session_features(&self) -> &[&'static str] {
         self.live.session_features()
     }
@@ -341,13 +334,8 @@ impl WorkCommandSink for LocalAdapter {
         context: &RequestContext<'_>,
         fanout: &Arc<Fanout>,
     ) -> ProtocolResult<Mutation<Value>> {
-        let direct = if request.method == "session.interrupt" {
-            DIRECT_PROMPT.try_with(Arc::clone).ok()
-        } else {
-            None
-        };
         self.live
-            .session_command_with_events(direct.as_deref().unwrap_or(request), context, fanout)
+            .session_command_with_events(request, context, fanout)
             .await
     }
 }

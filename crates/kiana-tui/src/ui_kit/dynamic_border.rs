@@ -23,6 +23,7 @@
 //! 共享；组件**不校验**返回值：默认实现只加 ANSI 颜色、可见宽度不变，而自定义函数若加入
 //! 可见字符，行宽会超出传入的 `width`（测试里 `from_fn` 的 `<────>` 就是这种情况）。
 
+use crate::accessibility::is_ascii_only;
 use crate::components::text_component::StyleFn;
 use crate::theme::ThemeColor;
 use crate::tui::Component;
@@ -71,11 +72,12 @@ impl Default for DynamicBorder {
 }
 
 impl Component for DynamicBorder {
-    /// 恰好一行：`color("─".repeat(max(1, width)))`（U+2500）。
+    /// 恰好一行：`color("─".repeat(max(1, width)))`（ASCII 模式下为 `"-"`）。
     ///
     /// 没有上下留白；`width == 0` 仍输出一列，调用方若要求严格不超宽需要自己跳过它。
     fn render(&mut self, width: usize) -> Vec<String> {
-        let line = "─".repeat(width.max(1));
+        let glyph = if is_ascii_only() { "-" } else { "─" };
+        let line = glyph.repeat(width.max(1));
         vec![(self.color)(&line)]
     }
 
@@ -86,5 +88,26 @@ impl Component for DynamicBorder {
 
     fn invalidate(&mut self) {
         // TS：`invalidate()` 是空实现（目前没有缓存状态）。
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accessibility::set_ascii_only_override;
+    use crate::text::strip_terminal_sequences;
+
+    #[test]
+    fn ascii_only_mode_renders_dash_border_with_zero_non_ascii_glyphs() {
+        set_ascii_only_override(Some(true));
+        let mut border = DynamicBorder::from_fn(str::to_owned);
+        let line = border.render(10).remove(0);
+        assert_eq!(line, "----------");
+        assert!(strip_terminal_sequences(&line).is_ascii());
+        assert_eq!(border.render(0), vec!["-"]);
+
+        set_ascii_only_override(Some(false));
+        assert_eq!(border.render(4), vec!["────"]);
+        set_ascii_only_override(None);
     }
 }

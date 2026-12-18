@@ -103,7 +103,7 @@ fn parses_yaml_1_2_types_used_by_skills() {
         Some(&Value::Bool(true))
     );
 
-    // YAML 1.2：`yes` 是字符串，不是布尔（spec/ca-resources.md §6.1）。
+    // YAML 1.2：`yes` 是字符串，不是布尔（docs/wiki/reference/spec/ca-resources.md §6.1）。
     let input = "---\ndisable-model-invocation: yes\n---\nBody";
     let parsed = parse_frontmatter(input).expect("valid frontmatter");
     assert_eq!(

@@ -439,7 +439,7 @@ impl ExtensionUiContext for HttpExtensionUiContext {
         None
     }
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &kiana_tui::theme::theme::Theme {
+    fn theme(&self) -> Arc<kiana_tui::theme::theme::Theme> {
         self.fallback.theme()
     }
     #[cfg(feature = "tui")]

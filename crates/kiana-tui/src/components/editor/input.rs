@@ -219,7 +219,7 @@ impl Editor {
             || (utf16_len(data) > 1 && data.contains('\x1b') && data.contains('\r'))
             || (data == "\n")
         {
-            if self.should_submit_on_backslash_enter(data, kb) {
+            if self.should_submit_on_backslash_enter(data, &kb) {
                 self.handle_backspace();
                 self.submit_value();
                 return;

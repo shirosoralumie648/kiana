@@ -3,7 +3,7 @@
 //!
 //! 这些模块解决同一个问题：**在发请求之前就知道会不会失败，失败后知道该重试、该压缩还是
 //! 该换模型**。它们都是纯函数/纯数据，不读环境、不发 IO、不持有全局状态；接线由调用方
-//! （agent loop / session / provider 适配器）负责，见 `docs/history/porting/handoffs/phase-09.md`。
+//! （agent loop / session / provider 适配器）负责，见 `docs/wiki/05-agent-model-and-tools.md`。
 //!
 //! 与 TS `packages/ai` 的关系：本模块不是 TS 的逐行移植，而是参考 cline provider-option
 //! 规则表后提炼的三件事——能力门（[`capabilities`]）、预算（[`budget`]）、分类

@@ -626,9 +626,9 @@ fn explain(
         })
         .collect();
     let doc_link = match root_key.as_str() {
-        "permissions" => "docs/guide/permissions.md",
-        "hooks" => "docs/guide/hooks.md",
-        _ => "docs/guide/settings.md",
+        "permissions" => "docs/wiki/user/permissions.md",
+        "hooks" => "docs/wiki/user/hooks.md",
+        _ => "docs/wiki/user/settings.md",
     };
     Ok(json!({
         "key": key,
@@ -787,7 +787,7 @@ fn validate(
                     "code": "unsupported-version",
                     "message": format!("策略文件的设置版本为 {found}，本程序最高支持 {supported}。"),
                     "suggestion": "请使用支持该配置版本的 Kiana。",
-                    "docLink": "docs/guide/settings.md",
+                    "docLink": "docs/wiki/user/settings.md",
                 }));
             }
         }

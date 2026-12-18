@@ -2,7 +2,7 @@
 //!
 //! 这个文件只做组装：Xiaomi 的 MiMo 平台使用 OpenAI 兼容接口，模型目录来自
 //! `crates/kiana-ai/data/xiaomi.json`（chat 表），鉴权为 `XIAOMI_API_KEY`。工厂由
-//! [`crate::providers::all::builtin_providers`] 按 `spec/ai-core.md` §2.3.1 的固定顺序调用。
+//! [`crate::providers::all::builtin_providers`] 按 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定顺序调用。
 //!
 //! # 与同族文件的关系
 //!

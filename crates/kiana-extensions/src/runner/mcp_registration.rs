@@ -1,7 +1,7 @@
 //! `registerMcpServer` 的校验、所有权与命名空间冲突检查。
 //!
 //! TS: `core/extensions/loader.ts` 的扩展 API 方法
-//! `registerMcpServer(name, config)`（`spec/ca-extensions.md` §4.4、§8.6 第 14 条）。
+//! `registerMcpServer(name, config)`（`docs/wiki/reference/spec/ca-extensions.md` §4.4、§8.6 第 14 条）。
 //!
 //! 本模块把 TS 方法体里的“校验 → 所有权 → 命名空间 → 注册”四步抽成纯 Rust 函数，
 //! 供 loader-facade（`js/api.js` 的宿主原语）调用；变更监听与 `mcp_servers_change`

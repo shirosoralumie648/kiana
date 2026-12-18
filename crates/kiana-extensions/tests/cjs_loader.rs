@@ -1,4 +1,4 @@
-//! True-CJS loader tests (`spec/design-extension-runtime.md` §3.5).
+//! True-CJS loader tests (`docs/wiki/reference/spec/design-extension-runtime.md` §3.5).
 //!
 //! The TS reference delegates CJS handling to jiti, so there is no standalone TS test to port;
 //! these tests execute the real `js/cjs.js` + `wrap_module` template against vendored npm

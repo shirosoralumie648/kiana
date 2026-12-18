@@ -1,7 +1,7 @@
 //! modes/rpc/rpc-mode.ts：RPC 服务端（JSON stdin/stdout 协议）与扩展 UI 子协议。
 //!
 //! TS 源：`packages/coding-agent/src/modes/rpc/rpc-mode.ts`（819 行）；规范：
-//! `spec/ca-rpc-print.md` §2.6、§4.4、§7.1、§8.3 步骤 5-7。
+//! `docs/wiki/reference/spec/ca-rpc-print.md` §2.6、§4.4、§7.1、§8.3 步骤 5-7。
 //!
 //! # 形态
 //!
@@ -87,7 +87,9 @@ pub use runtime::{
     run_rpc_mode, run_rpc_mode_with_host, run_rpc_mode_with_io, run_rpc_mode_with_token,
 };
 pub use server::{RpcServer, RunSignal};
-pub(crate) use session_events::{publish_session_event, sanitize_session_text};
+pub(crate) use session_events::{
+    publish_scoped_session_event, publish_session_event, sanitize_session_text,
+};
 
 // TS `rpc-mode.ts` 的再导出面：
 // `export type { RpcCommand, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse, RpcSessionState } from "./rpc-types.ts";`

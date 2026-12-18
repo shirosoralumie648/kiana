@@ -161,6 +161,18 @@ pub trait ForegroundSource {
 #[allow(clippy::double_must_use)]
 #[async_trait(?Send)]
 pub trait WorkCommandSink {
+    /// Local desktop sessions can address Agent or PM Home with no Work lease.
+    /// Remote execution domains continue to require an owned lease.
+    fn allows_unfocused_prompt(&self) -> bool {
+        false
+    }
+
+    /// Persist validated inbox facts before publishing their in-memory projection.
+    /// Test or transient sources may keep only the dispatcher's session-local state.
+    fn record_inbox_action(&self, _ids: &[String], _read: bool) -> ProtocolResult<()> {
+        Ok(())
+    }
+
     /// Reports advertised session command features supported by this domain.
     fn session_features(&self) -> &[&'static str] {
         &[]

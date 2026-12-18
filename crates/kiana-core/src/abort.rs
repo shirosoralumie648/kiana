@@ -2,7 +2,7 @@
 //!
 //! TS: `packages/coding-agent/src/utils/abort.ts`（48 行）。
 //!
-//! TS 的 `AbortSignal` → [`tokio_util::sync::CancellationToken`]（`ARCHITECTURE.md` §4.2）。
+//! TS 的 `AbortSignal` → [`tokio_util::sync::CancellationToken`]（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //!
 //! ## 为什么 `race_with_abort_signal` 会 `tokio::spawn`
 //!

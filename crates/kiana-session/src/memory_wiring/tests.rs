@@ -1,0 +1,1154 @@
+use super::*;
+use kiana_memory::WriteOpKind;
+use kiana_policy::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
+use std::time::Duration;
+use tempfile::tempdir;
+
+fn options(root: &std::path::Path) -> MemoryWiringOptions {
+    MemoryWiringOptions {
+        enabled: true,
+        auto_extract: false,
+        root: Some(root.to_path_buf()),
+        user_scope: false,
+        user_root: None,
+        session_dir: None,
+    }
+}
+
+#[test]
+fn permission_gate_can_be_enabled_after_construction() {
+    let temp = tempdir().expect("temp");
+    let cwd = temp.path().to_string_lossy().into_owned();
+    let paths = ScopePaths::legacy_project_at(&cwd);
+    let writes = MemoryWritePolicy::default();
+    let scope = ScopeMemory::new(paths, &MemoryConfig::default(), &writes, None, false, &cwd)
+        .expect("scope");
+    assert!(
+        scope.gate().is_none(),
+        "构造时没有引擎，槽位应为空而不是固化 deny-all"
+    );
+    scope.enable_permission_gate(bypass_engine(temp.path()), &cwd, &writes);
+    let gate = scope.gate().expect("gate installed");
+    let request = WriteRequest {
+        scope: MemoryScope::Project,
+        source: WriteSource::Tool,
+        intents: vec![WriteIntent {
+            kind: WriteOpKind::Add,
+            id: None,
+            name: Some("rule".to_string()),
+        }],
+    };
+    gate.authorize(&request)
+        .expect("bypass engine allows memory writes");
+}
+
+fn bypass_engine(cwd: &std::path::Path) -> Arc<PermissionEngine> {
+    Arc::new(PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::BypassPermissions,
+        cwd,
+    )))
+}
+
+fn read_only_engine(cwd: &std::path::Path) -> Arc<PermissionEngine> {
+    Arc::new(PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::ReadOnly,
+        cwd,
+    )))
+}
+
+fn default_engine(cwd: &std::path::Path) -> Arc<PermissionEngine> {
+    Arc::new(PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::Default,
+        cwd,
+    )))
+}
+
+fn engine_with_denied_path(cwd: &Path, path: &Path) -> Arc<PermissionEngine> {
+    Arc::new(PermissionEngine::new(
+        PermissionPolicy::new(PermissionMode::Default, cwd).with_rule(
+            PermissionRule::path(path, RuleDecision::Deny)
+                .with_reason(format!("memory path blocked: {}", path.display())),
+        ),
+    ))
+}
+
+#[test]
+fn deny_rule_wins_over_auto_approve() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let paths = ScopePaths::legacy_project_at(cwd);
+    let blocked_path = paths.entry_path("blocked");
+    let resolution = MemoryResolution {
+        enabled: true,
+        options: options(&paths.root),
+        config: MemoryConfig::default(),
+        writes: MemoryWritePolicy::default(),
+        diagnostics: Vec::new(),
+    };
+    let memory = SessionMemory::new_resolved(
+        &resolution,
+        cwd,
+        Some(engine_with_denied_path(dir.path(), &blocked_path)),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let add = WriteBatch::new().add(MemoryEntryDraft::new(
+        "aaa",
+        "release cadence",
+        MemoryType::Project,
+        "body",
+    ));
+    let scope = MemoryScope::Project;
+    assert!(matches!(
+        memory
+            .write_authorization(scope, &add, WriteSource::Tool)
+            .unwrap()
+            .1,
+        GateResolution::NeedsApproval { .. }
+    ));
+    let batch = add.replace(
+        "blocked",
+        MemoryEntryDraft::new("blocked", "release cadence", MemoryType::Project, "body"),
+    );
+    let (request, authorization) = memory
+        .write_authorization(scope, &batch, WriteSource::Extraction)
+        .unwrap();
+    assert!(
+        matches!(authorization, GateResolution::Denied { reason } if reason.contains("blocked.md"))
+    );
+
+    // Session approval and an exact token cannot override a Deny at apply time.
+    memory
+        .scope(scope)
+        .unwrap()
+        .gate()
+        .unwrap()
+        .record_session_approval(scope, WriteSource::Extraction);
+    memory.approve_write(&request);
+    let error = memory
+        .apply(scope, batch, WriteSource::Extraction)
+        .unwrap_err();
+    assert!(
+        matches!(error, MemoryError::PermissionDenied { reason } if reason.contains("blocked.md"))
+    );
+    assert!(!blocked_path.exists());
+    assert!(!paths.entry_path("aaa").exists());
+    assert!(
+        memory
+            .audit(scope)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.outcome != "applied")
+    );
+}
+
+#[test]
+fn invalid_memory_id_is_denied_before_engine() {
+    for (engine_enabled, permissions_disabled) in [(true, false), (false, false), (false, true)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join(".kiana/memory");
+        let memory = SessionMemory::new(
+            &options(&root),
+            dir.path().to_str().unwrap(),
+            engine_enabled.then(|| default_engine(dir.path())),
+            permissions_disabled,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let scope = MemoryScope::Project;
+        let long_id = "a".repeat(65);
+        for id in ["../../evil", "a/b", "UPPER", "", &long_id] {
+            let batch = WriteBatch::new().replace(
+                id,
+                MemoryEntryDraft::new("valid-name", "description", MemoryType::Project, "body"),
+            );
+            let expected = format!("invalid memory entry id: {id}");
+            let (_, authorization) = memory
+                .write_authorization(scope, &batch, WriteSource::Tool)
+                .unwrap();
+            assert!(
+                matches!(authorization, GateResolution::Denied { reason } if reason == expected)
+            );
+            let error = memory.apply(scope, batch, WriteSource::Tool).unwrap_err();
+            assert!(
+                matches!(error, MemoryError::PermissionDenied { reason } if reason == expected)
+            );
+        }
+        assert!(!dir.path().join(".kiana/evil.md").exists());
+        assert!(!dir.path().join("evil.md").exists());
+        assert!(
+            std::fs::read_dir(root.join("topics"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(
+            memory
+                .audit(scope)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.outcome == "rejected")
+        );
+    }
+}
+
+#[test]
+fn trusted_writes_when_permissions_disabled_are_audited_and_redacted() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let paths = ScopePaths::legacy_project_at(cwd);
+    let memory = SessionMemory::new(&options(&paths.root), cwd, None, true, true)
+        .unwrap()
+        .unwrap();
+    // Injecting an engine later must leave a Trusted slot in place.
+    memory.enable_permission_gate(read_only_engine(dir.path()), cwd);
+    let secret = format!("sk-ant-api03-{}", "A".repeat(40));
+    let batch = WriteBatch::new().add(MemoryEntryDraft::new(
+        "redaction",
+        "test redaction",
+        MemoryType::User,
+        format!("Example credential: {secret}"),
+    ));
+    let scope = MemoryScope::Project;
+    memory.apply(scope, batch, WriteSource::Tool).unwrap();
+    let body = std::fs::read_to_string(paths.entry_path("redaction")).unwrap();
+    assert!(body.contains("[REDACTED_API_KEY]"));
+    assert!(!body.contains(&secret));
+    assert!(memory.audit(scope).unwrap().iter().any(|entry| {
+        entry.source == "tool" && entry.outcome == "applied" && entry.redactions >= 1
+    }));
+}
+
+#[test]
+fn memory_writes_fail_closed_without_engine() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let paths = ScopePaths::legacy_project_at(cwd);
+    let memory = SessionMemory::new(&options(&paths.root), cwd, None, false, true)
+        .unwrap()
+        .unwrap();
+    let scope = MemoryScope::Project;
+    let batch = WriteBatch::new().add(MemoryEntryDraft::new(
+        "cadence",
+        "release cadence",
+        MemoryType::User,
+        "body",
+    ));
+    let error = memory
+        .apply(scope, batch.clone(), WriteSource::Tool)
+        .unwrap_err();
+    assert!(matches!(error, MemoryError::PermissionDenied { reason }
+        if reason == "memory writes require the permission layer to be enabled"));
+    assert!(!paths.entry_path("cadence").exists());
+
+    memory.enable_permission_gate(bypass_engine(dir.path()), cwd);
+    memory.apply(scope, batch, WriteSource::Tool).unwrap();
+    assert!(paths.entry_path("cadence").is_file());
+}
+
+struct FixedBridge {
+    response: Result<String, String>,
+    calls: Mutex<usize>,
+}
+
+impl MemoryModelBridge for FixedBridge {
+    fn complete<'a>(
+        &'a self,
+        _system: &'a str,
+        _user: &'a str,
+        _max_tokens: u64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        *lock(&self.calls) += 1;
+        let response = self.response.clone();
+        Box::pin(async move { response })
+    }
+}
+
+#[tokio::test]
+async fn memory_trust_gates_project_index_and_recall_but_preserves_user_scope() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let wiring = MemoryWiringOptions {
+        user_root: Some(dir.path().join("user")),
+        ..MemoryWiringOptions::enabled()
+    };
+    let open = |wiring, trusted| {
+        SessionMemory::new(
+            wiring,
+            cwd.to_str().unwrap(),
+            Some(bypass_engine(&cwd)),
+            false,
+            trusted,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let explicit_root = MemoryWiringOptions {
+        root: Some(dir.path().join("explicit-memory")),
+        ..wiring.clone()
+    };
+    {
+        let explicit = open(&explicit_root, true);
+        for (scope, name) in [
+            (MemoryScope::Project, "project-deployment"),
+            (MemoryScope::User, "user-deployment"),
+        ] {
+            explicit
+                .apply(
+                    scope,
+                    WriteBatch::new().add(MemoryEntryDraft::new(
+                        name,
+                        "friday deployment",
+                        MemoryType::User,
+                        format!("Friday deployment guidance from {name}."),
+                    )),
+                    WriteSource::Tool,
+                )
+                .unwrap();
+        }
+    }
+    let explicit_index =
+        ScopePaths::at_root(MemoryScope::Project, dir.path().join("explicit-memory")).index_path;
+    let index = std::fs::read_to_string(explicit_index).unwrap();
+    assert!(index.contains("project-deployment"));
+    for (options, trusted, includes_project) in [
+        (&wiring, false, false),
+        (&explicit_root, true, true),
+        (&explicit_root, false, true),
+    ] {
+        let memory = open(options, trusted);
+        assert_eq!(
+            memory.list_entries(MemoryScope::Project).is_ok(),
+            includes_project
+        );
+        let index = memory.system_prompt_index().unwrap();
+        assert!(index.contains("user-deployment"), "{index}");
+        assert_eq!(
+            index.contains("project-deployment"),
+            includes_project,
+            "{index}"
+        );
+        let recalled = memory.recall("friday deployment").await.unwrap();
+        assert!(recalled.contains("user-deployment"), "{recalled}");
+        assert_eq!(
+            recalled.contains("project-deployment"),
+            includes_project,
+            "{recalled}"
+        );
+    }
+}
+
+#[test]
+fn empty_index_is_not_injected_and_mid_session_writes_stay_frozen() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+
+    assert!(memory.system_prompt_index().is_none());
+
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "store-preference",
+                "how the user likes commits",
+                MemoryType::User,
+                "Use imperative commit subjects.",
+            )),
+            WriteSource::Tool,
+        )
+        .expect("write allowed by bypass engine");
+
+    // mid-session：磁盘已更新，但 load-time 快照不变。
+    assert!(memory.system_prompt_index().is_none());
+    let change = memory.after_compaction().unwrap();
+    assert!(change.changed);
+    let index = memory
+        .system_prompt_index()
+        .expect("index after compaction");
+    assert!(index.contains("store-preference"), "index: {index}");
+}
+
+#[tokio::test]
+async fn summary_changes_refresh_the_prompt_after_compaction() {
+    let dir = tempdir().unwrap();
+    let paths = ScopePaths::at_root(MemoryScope::Project, dir.path());
+    let store = kiana_memory::MemoryStore::open(paths.clone(), MemoryConfig::default()).unwrap();
+    MemoryService::trusted(store)
+        .apply(
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "release-checklist",
+                "how to release",
+                MemoryType::User,
+                "Follow the release checklist.",
+            )),
+            WriteSource::Test,
+        )
+        .unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let baseline = memory.system_prompt_index();
+
+    std::fs::write(&paths.summary_path, "First release summary.\n").unwrap();
+    assert_eq!(memory.system_prompt_index(), baseline);
+    let change = memory.after_compaction().unwrap();
+    assert!(change.changed);
+    assert_eq!(change.previous_revision, change.new_revision);
+    assert!(
+        memory
+            .recall("release")
+            .await
+            .unwrap()
+            .contains("First release summary.")
+    );
+    assert!(!memory.after_compaction().unwrap().changed);
+
+    std::fs::write(&paths.summary_path, "Updated release summary.\n").unwrap();
+    assert!(memory.after_compaction().unwrap().changed);
+    assert!(
+        memory
+            .recall("release")
+            .await
+            .unwrap()
+            .contains("Updated release summary.")
+    );
+
+    std::fs::remove_file(&paths.summary_path).unwrap();
+    assert!(memory.after_compaction().unwrap().changed);
+    assert_eq!(memory.system_prompt_index(), baseline);
+
+    std::fs::write(&paths.summary_path, "Summary to forget.").unwrap();
+    assert!(
+        memory
+            .recall("release")
+            .await
+            .unwrap()
+            .contains("Summary to forget.")
+    );
+    let entry = memory.list_entries(MemoryScope::Project).unwrap().remove(0);
+    memory
+        .forget(
+            MemoryScope::Project,
+            &entry.id,
+            "user request",
+            WriteSource::Test,
+        )
+        .unwrap();
+    assert!(!paths.summary_path.exists());
+    assert!(
+        !memory
+            .recall("release")
+            .await
+            .unwrap_or_default()
+            .contains("Summary to forget.")
+    );
+}
+
+#[test]
+fn read_only_permissions_deny_memory_writes() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(read_only_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    let error = memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "nope",
+                "should be denied",
+                MemoryType::User,
+                "body",
+            )),
+            WriteSource::Tool,
+        )
+        .expect_err("read-only must deny memory writes");
+    assert!(
+        matches!(error, MemoryError::PermissionDenied { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        memory
+            .list_entries(MemoryScope::Project)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn missing_permission_engine_fails_closed() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        None,
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    let error = memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "nope",
+                "should be denied",
+                MemoryType::User,
+                "body",
+            )),
+            WriteSource::Tool,
+        )
+        .expect_err("no permission engine must fail closed");
+    assert!(matches!(error, MemoryError::PermissionDenied { .. }));
+}
+
+#[tokio::test]
+async fn recall_uses_the_provider_selector_and_falls_back_on_failure() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "deployment-rule",
+                "never deploy on fridays",
+                MemoryType::Feedback,
+                "Rule: never deploy on Fridays.\nWhy: weekend coverage is thin.\nHow to apply: block Friday deploys.",
+            )),
+            WriteSource::Tool,
+        )
+        .expect("write");
+    let entry_id = memory.list_entries(MemoryScope::Project).unwrap()[0]
+        .id
+        .clone();
+
+    // 模型选择成功：策略必须是 Model，且只注入一条。
+    memory.set_model_bridge(Arc::new(FixedBridge {
+        response: Ok(format!("[\"{entry_id}\"]")),
+        calls: Mutex::new(0),
+    }));
+    let report = memory.recall_report("deployment friday").await.unwrap();
+    assert_eq!(report.strategy, kiana_memory::RecallStrategy::Model);
+    assert_eq!(report.selected.len(), 1);
+    assert!(report.message.is_some());
+
+    // 模型返回空数组：零选择不注入，也不回退启发式。
+    memory.reset_recall();
+    memory.set_model_bridge(Arc::new(FixedBridge {
+        response: Ok("[]".to_string()),
+        calls: Mutex::new(0),
+    }));
+    let report = memory.recall_report("deployment friday").await.unwrap();
+    assert_eq!(report.strategy, kiana_memory::RecallStrategy::None);
+    assert!(report.message.is_none());
+
+    // provider 失败：回退关键词启发式，仍然注入。
+    memory.reset_recall();
+    memory.set_model_bridge(Arc::new(FixedBridge {
+        response: Err("provider unavailable".to_string()),
+        calls: Mutex::new(0),
+    }));
+    let report = memory.recall_report("deployment friday").await.unwrap();
+    assert_eq!(report.strategy, kiana_memory::RecallStrategy::Heuristic);
+    assert!(report.fallback_reason.is_some());
+    assert!(report.message.is_some());
+}
+
+#[test]
+fn user_and_project_scopes_stay_isolated_and_project_wins_dedup() {
+    let dir = tempdir().unwrap();
+    let mut wiring = options(&dir.path().join("project"));
+    wiring.user_scope = true;
+    wiring.user_root = Some(dir.path().join("user"));
+    let memory = SessionMemory::new(
+        &wiring,
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+
+    memory
+        .apply(
+            MemoryScope::User,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "style",
+                "user style",
+                MemoryType::User,
+                "User scope body: prefer terse answers.",
+            )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+    memory
+        .apply(
+            MemoryScope::Project,
+            WriteBatch::new().add(MemoryEntryDraft::new(
+                "style",
+                "project style",
+                MemoryType::User,
+                "Project scope body: use the repository formatter.",
+            )),
+            WriteSource::Tool,
+        )
+        .unwrap();
+
+    assert_eq!(memory.list_entries(MemoryScope::User).unwrap().len(), 1);
+    assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+    assert!(
+        dir.path().join("user").join("MEMORY.md").exists(),
+        "user scope must live under the configured root"
+    );
+
+    // 同名条目在召回时去重，project 优先。
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let report = rt
+        .block_on(memory.recall_report("style formatter"))
+        .unwrap();
+    assert_eq!(report.selected.len(), 1, "{report:?}");
+    assert!(
+        report.selected[0].body.contains("Project scope body"),
+        "{report:?}"
+    );
+
+    // forget project 后，user 的同名条目可以再次被召回（不再是重复项）。
+    let id = memory.list_entries(MemoryScope::Project).unwrap()[0]
+        .id
+        .clone();
+    memory
+        .forget(MemoryScope::Project, &id, "rotate", WriteSource::User)
+        .unwrap();
+    memory.reset_recall();
+    let report = rt.block_on(memory.recall_report("style")).unwrap();
+    assert_eq!(report.selected.len(), 1, "{report:?}");
+    assert!(
+        report.selected[0].body.contains("User scope body"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn user_scope_denied_when_not_configured() {
+    let dir = tempdir().unwrap();
+    let memory = SessionMemory::new(
+        &options(dir.path()),
+        dir.path().to_str().unwrap(),
+        Some(bypass_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    let error = memory
+        .apply(
+            MemoryScope::User,
+            WriteBatch::new().add(MemoryEntryDraft::new("x", "x", MemoryType::User, "x")),
+            WriteSource::Tool,
+        )
+        .expect_err("user scope is disabled");
+    assert!(matches!(error, MemoryError::InvalidArgument(_)), "{error}");
+}
+
+#[test]
+fn default_mode_ask_requires_an_approval_token_before_writing() {
+    let dir = tempdir().unwrap();
+    let wiring = MemoryWiringOptions {
+        enabled: true,
+        auto_extract: false,
+        // 默认 project 路径是 `<cwd>/.kiana/memory`：受保护的 `.kiana` 子目录，
+        // default 模式会 Ask。
+        root: Some(ScopePaths::legacy_project_at(dir.path()).root),
+        user_scope: false,
+        user_root: None,
+        session_dir: None,
+    };
+    let memory = SessionMemory::new(
+        &wiring,
+        dir.path().to_str().unwrap(),
+        Some(default_engine(dir.path())),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    let batch = WriteBatch::new().add(MemoryEntryDraft::new(
+        "ask-entry",
+        "requires interactive approval",
+        MemoryType::User,
+        "body",
+    ));
+
+    let (request, authorization) = memory
+        .write_authorization(MemoryScope::Project, &batch, WriteSource::Tool)
+        .unwrap();
+    assert!(
+        matches!(authorization, GateResolution::NeedsApproval { .. }),
+        "default mode must ask before writing under .kiana"
+    );
+
+    // 没有审批 token：ask 不是 allow，写入被拒绝。
+    let error = memory
+        .apply(MemoryScope::Project, batch.clone(), WriteSource::Tool)
+        .expect_err("Ask must not write without approval");
+    assert!(
+        matches!(error, MemoryError::PermissionDenied { .. }),
+        "{error}"
+    );
+    assert!(
+        memory
+            .list_entries(MemoryScope::Project)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 审批 token 只对完全相同的 scope/source/intents 生效，且消费一次。
+    memory.approve_write(&request);
+    memory
+        .apply(MemoryScope::Project, batch.clone(), WriteSource::Tool)
+        .expect("approved write");
+    assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+    assert!(matches!(
+        memory.apply(MemoryScope::Project, batch, WriteSource::Tool),
+        Err(MemoryError::PermissionDenied { .. })
+    ));
+
+    let another = WriteBatch::new().add(MemoryEntryDraft::new(
+        "second-entry",
+        "another write",
+        MemoryType::User,
+        "body",
+    ));
+    let error = memory
+        .apply(MemoryScope::Project, another, WriteSource::Tool)
+        .expect_err("the approval token was consumed");
+    assert!(
+        matches!(error, MemoryError::PermissionDenied { .. }),
+        "{error}"
+    );
+}
+
+struct PhaseBridge {
+    include_summary: bool,
+}
+
+impl Default for PhaseBridge {
+    fn default() -> Self {
+        Self {
+            include_summary: true,
+        }
+    }
+}
+
+impl MemoryModelBridge for PhaseBridge {
+    fn complete<'a>(
+        &'a self,
+        system: &'a str,
+        _user: &'a str,
+        _max_tokens: u64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let synopsis = if self.include_summary {
+                "Tuesday releases"
+            } else {
+                ""
+            };
+            let mut entry = json!({
+                "name": "deployment policy",
+                "description": "release cadence",
+                "type": "project",
+                "body": "Fact: deploy on Tuesdays.\nWhy: team availability.\nHow to apply: use Tuesday releases.",
+                "source_key": "sess-1:0-1",
+            });
+            if system.contains("Consolidate") {
+                entry["action"] = json!("upsert");
+                Ok(json!({"operations": [entry], "synopsis": synopsis}).to_string())
+            } else {
+                Ok(json!({"memories": [entry], "synopsis": synopsis}).to_string())
+            }
+        })
+    }
+}
+
+fn write_session(dir: &std::path::Path, id: &str, parent: Option<&str>, cwd: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut lines = vec![format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"{cwd}\"}}"
+    )];
+    if let Some(parent) = parent {
+        // 重新写 header，带上 parentSession。
+        lines[0] = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"{cwd}\",\"parentSession\":\"{parent}\"}}"
+        );
+    }
+    lines.push(format!(
+        "{{\"type\":\"message\",\"id\":\"{id}-u\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"please remember the release cadence\"}}],\"timestamp\":1}}}}"
+    ));
+    lines.push(format!(
+        "{{\"type\":\"message\",\"id\":\"{id}-a\",\"parentId\":\"{id}-u\",\"timestamp\":\"2026-01-01T00:00:02Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"we deploy on Tuesdays\"}}],\"api\":\"openai-completions\",\"provider\":\"faux\",\"model\":\"faux-1\",\"usage\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}},\"stopReason\":\"stop\",\"timestamp\":2}}}}"
+    ));
+    std::fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
+}
+
+fn extraction_options(root: &std::path::Path, sessions: &std::path::Path) -> MemoryWiringOptions {
+    MemoryWiringOptions {
+        enabled: true,
+        auto_extract: true,
+        root: Some(root.to_path_buf()),
+        user_scope: false,
+        user_root: None,
+        session_dir: Some(sessions.to_path_buf()),
+    }
+}
+
+async fn extract_under_default_permissions(
+    cwd: &Path,
+    paths: &ScopePaths,
+    auto_approve_extraction: bool,
+) -> ExtractionOutcome {
+    let sessions = cwd.join("sessions");
+    write_session(&sessions, "sess-1", None, cwd.to_str().unwrap());
+    let resolution = MemoryResolution {
+        enabled: true,
+        options: extraction_options(&paths.root, &sessions),
+        config: MemoryConfig {
+            auto_extract: true,
+            ..MemoryConfig::default()
+        },
+        writes: MemoryWritePolicy {
+            auto_approve_extraction,
+            ..MemoryWritePolicy::default()
+        },
+        diagnostics: Vec::new(),
+    };
+    let memory = SessionMemory::new_resolved(
+        &resolution,
+        cwd.to_str().unwrap(),
+        Some(default_engine(cwd)),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    // The control group isolates rejection of the batch. The job handles a
+    // separate summary write error as an Err rather than a Failed outcome.
+    memory.set_model_bridge(Arc::new(PhaseBridge {
+        include_summary: auto_approve_extraction,
+    }));
+    memory
+        .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn extraction_auto_approves_protected_project_paths() {
+    let dir = tempdir().unwrap();
+    let paths = ScopePaths::legacy_project_at(dir.path());
+    let outcome = extract_under_default_permissions(dir.path(), &paths, true).await;
+    assert_eq!(
+        outcome.status,
+        kiana_memory::ExtractionStatus::Extracted,
+        "{outcome:?}"
+    );
+    assert!(outcome.entries_written >= 1);
+    assert!(outcome.errors.is_empty(), "{outcome:?}");
+    assert!(paths.entry_path("deployment-policy").is_file());
+    assert!(paths.root.join("memory_summary.md").is_file());
+    let index = std::fs::read_to_string(paths.root.join("MEMORY.md")).unwrap();
+    assert!(index.contains("<!-- revision: 1 -->"), "{index}");
+    assert!(read_audit(&paths.audit_path).unwrap().iter().any(|entry| {
+        entry.source == "extraction"
+            && entry.outcome == "applied"
+            && matches!(entry.op.as_str(), "add" | "replace" | "remove" | "patch")
+    }));
+}
+
+#[tokio::test]
+async fn extraction_denied_when_auto_approve_disabled() {
+    let dir = tempdir().unwrap();
+    let paths = ScopePaths::legacy_project_at(dir.path());
+    let outcome = extract_under_default_permissions(dir.path(), &paths, false).await;
+    assert_eq!(
+        outcome.status,
+        kiana_memory::ExtractionStatus::Failed,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.entries_written, 0);
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("interactive memory approval")),
+        "{outcome:?}"
+    );
+    assert!(
+        std::fs::read_dir(&paths.topics_dir)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        read_audit(&paths.audit_path)
+            .unwrap()
+            .iter()
+            .any(|entry| { entry.source == "extraction" && entry.outcome == "rejected" })
+    );
+}
+
+#[tokio::test]
+async fn extraction_runs_from_persisted_sessions_and_is_idempotent() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    write_session(&sessions, "sess-1", None, cwd.to_str().unwrap());
+    let memory = SessionMemory::new(
+        &extraction_options(&dir.path().join("memory"), &sessions),
+        cwd.to_str().unwrap(),
+        Some(bypass_engine(&cwd)),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    memory.set_model_bridge(Arc::new(PhaseBridge::default()));
+
+    let outcome = memory
+        .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.status,
+        kiana_memory::ExtractionStatus::Extracted,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.sessions_processed, 1);
+    assert_eq!(outcome.entries_written, 1);
+    assert!(outcome.watermark_ms > 0);
+    assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+
+    // watermark 前进后重跑不会重复产物。
+    let rerun = memory
+        .run_extraction_at(now_millis() + 700_000, None, &NoHooks)
+        .await
+        .unwrap();
+    assert_eq!(
+        rerun.status,
+        kiana_memory::ExtractionStatus::NoSessions,
+        "{rerun:?}"
+    );
+    assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn extraction_skips_current_and_subagent_sessions() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    write_session(&sessions, "current", None, cwd.to_str().unwrap());
+    write_session(
+        &sessions,
+        "sub",
+        Some("/tmp/parent.jsonl"),
+        cwd.to_str().unwrap(),
+    );
+    let memory = SessionMemory::new(
+        &extraction_options(&dir.path().join("memory"), &sessions),
+        cwd.to_str().unwrap(),
+        Some(bypass_engine(&cwd)),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    memory.set_model_bridge(Arc::new(PhaseBridge::default()));
+    let outcome = memory
+        .run_extraction_at(now_millis() + 600_000, Some("current"), &NoHooks)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.status,
+        kiana_memory::ExtractionStatus::NoSessions,
+        "{outcome:?}"
+    );
+    assert!(outcome.skipped.iter().any(|skipped| {
+        skipped.session_id == "current"
+            && skipped.reason == kiana_memory::SkipReason::CurrentSession
+    }));
+    assert!(outcome.skipped.iter().any(|skipped| {
+        skipped.session_id == "sub" && skipped.reason == kiana_memory::SkipReason::Subagent
+    }));
+    assert!(
+        memory
+            .list_entries(MemoryScope::Project)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+struct SlowPhaseBridge;
+
+impl MemoryModelBridge for SlowPhaseBridge {
+    fn complete<'a>(
+        &'a self,
+        system: &'a str,
+        _user: &'a str,
+        _max_tokens: u64,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            // 让第一个 claim 的抽取停在 side query 上，第二个 job 得以在同一窗口
+            // 尝试 claim（验证跨进程 lease 的 Busy 分支）。
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if system.contains("Consolidate") {
+                Ok(r#"{"operations":[],"synopsis":"busy"}"#.to_string())
+            } else {
+                Ok(r#"{"memories":[],"synopsis":"busy"}"#.to_string())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_extractions_claim_exactly_one_lease() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    write_session(&sessions, "sess-1", None, cwd.to_str().unwrap());
+    let wiring = extraction_options(&dir.path().join("memory"), &sessions);
+    let first = SessionMemory::new(
+        &wiring,
+        cwd.to_str().unwrap(),
+        Some(bypass_engine(&cwd)),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    let second = SessionMemory::new(
+        &wiring,
+        cwd.to_str().unwrap(),
+        Some(bypass_engine(&cwd)),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    first.set_model_bridge(Arc::new(SlowPhaseBridge));
+    second.set_model_bridge(Arc::new(SlowPhaseBridge));
+    let now = now_millis() + 600_000;
+    let first_task = {
+        let first = Arc::clone(&first);
+        tokio::spawn(async move { first.run_extraction_at(now, None, &NoHooks).await })
+    };
+    // 让第一个任务先拿到 lease 并停在模型调用上。
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let second_outcome = second.run_extraction_at(now, None, &NoHooks).await.unwrap();
+    assert_eq!(
+        second_outcome.status,
+        kiana_memory::ExtractionStatus::SkippedLeaseBusy,
+        "{second_outcome:?}"
+    );
+    let first_outcome = first_task.await.unwrap().unwrap();
+    assert_eq!(
+        first_outcome.status,
+        kiana_memory::ExtractionStatus::Extracted,
+        "{first_outcome:?}"
+    );
+}
+
+struct CrashOnce {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ExtractionHooks for CrashOnce {
+    fn before_commit(&self, _session_id: &str) -> MemoryResult<()> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Err(MemoryError::Provider("simulated crash".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn crashed_extraction_retries_without_duplicates() {
+    let dir = tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    write_session(&sessions, "sess-1", None, cwd.to_str().unwrap());
+    let memory = SessionMemory::new(
+        &extraction_options(&dir.path().join("memory"), &sessions),
+        cwd.to_str().unwrap(),
+        Some(bypass_engine(&cwd)),
+        false,
+        true,
+    )
+    .unwrap()
+    .expect("memory enabled");
+    memory.set_model_bridge(Arc::new(PhaseBridge::default()));
+    let crash = CrashOnce {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let now = now_millis() + 600_000;
+    memory
+        .run_extraction_at(now, None, &crash)
+        .await
+        .unwrap_err();
+    // 应用已写入、watermark 未提交、lease 未释放。
+    assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+    let state = FileExtractionStore::for_scope(
+        &memory.scope(MemoryScope::Project).unwrap().paths,
+        Duration::from_millis(500),
+    );
+    assert!(state.load().unwrap().lease.is_some());
+
+    // stale lease 过期后重试：source_key 幂等，不重复写。
+    let retry_now = now + memory.config.extraction.lease_ttl_ms + 1;
+    let outcome = memory
+        .run_extraction_at(retry_now, None, &NoHooks)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.status,
+        kiana_memory::ExtractionStatus::Extracted,
+        "{outcome:?}"
+    );
+    assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+}

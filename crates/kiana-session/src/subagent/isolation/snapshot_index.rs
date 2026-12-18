@@ -1,3 +1,5 @@
+//! 在单独的 Git 索引中构造工作区基线快照，避免改变用户当前的暂存选择。
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

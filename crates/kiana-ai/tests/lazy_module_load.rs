@@ -2,7 +2,7 @@
 //!
 //! TS 版本用 `node:module` 的 `registerHooks` 断言「导入根 barrel / 构建全部内置 provider /
 //! 导入 compat 入口时都不加载 SDK，只有真正 stream 时才加载对应 SDK」。Rust 是静态链接，
-//! 没有运行期模块加载；按 `spec/ai-api-anthropic-openai.md` §2.1.5 的等价约束，这里验证
+//! 没有运行期模块加载；按 `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.1.5 的等价约束，这里验证
 //! `lazy_stream` / `lazy_api` 的「同步返回、异步 setup」语义：
 //!
 //! - `lazy_stream` 同步返回：`setup()` 的同步前缀（第一个 await 之前）在返回前执行，

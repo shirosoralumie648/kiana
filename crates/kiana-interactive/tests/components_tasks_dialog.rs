@@ -121,6 +121,8 @@ fn base_record(
         work_backed: false,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     }
 }
 
@@ -145,6 +147,7 @@ fn finish(
             output_tokens: 340,
             total_tokens: 1540,
         },
+        verification: None,
         acceptance: None,
         finished_at_ms,
     });

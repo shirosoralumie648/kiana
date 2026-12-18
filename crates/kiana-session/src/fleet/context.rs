@@ -22,6 +22,36 @@ pub trait FleetExecutor {
     fn drains_on_cancel(&self) -> bool {
         false
     }
+
+    /// Permanently close request admission for a terminal agent. Return the
+    /// total committed amount only if every attempt (including retries and
+    /// calls with no usage report) is accounted for. Repeated calls are safe.
+    fn seal_request_budget(&self, _agent: AgentId) -> Option<f64> {
+        None
+    }
+
+    /// Lower the ceiling for future attempts on an already running worker.
+    /// Previously admitted requests retain their commitments.
+    fn tighten_request_budget(&self, _agent: AgentId, _limit_usd: f64) {}
+
+    /// Return a read-only metering snapshot, if the executor supports it.
+    fn provider_activity(&self, _agent: AgentId) -> Option<super::ProviderActivity> {
+        None
+    }
+}
+
+impl Fleet {
+    pub(crate) fn sealed_request_exposure(&self, agent: AgentId) -> Option<f64> {
+        let entry = self.entry(agent).ok()?;
+        let state = entry.state.borrow();
+        // A restored agent may have made unreported calls in a different
+        // process. Its original commitment remains in the durable Work ledger.
+        if state.restored || !state.status.is_terminal() {
+            return None;
+        }
+        drop(state);
+        self.0.executor.seal_request_budget(agent)
+    }
 }
 
 /// Changes reported by an agent executor since its last progress update.
@@ -180,7 +210,18 @@ impl FleetContext {
             state.stop = Some(StopRequest::Budget);
             state.cancel.cancel();
         }
+        let event = super::FleetEvent::ProgressUpdated {
+            agent_id: state.id,
+            current_tool: state.current_tool.clone(),
+            tokens: state.tokens,
+            cost_usd: state.cost,
+            needs_approval: state.needs_approval || state.pending_patch.is_some(),
+        };
+        drop(state);
         self.entry.changed.notify_waiters();
+        if let Some(fleet) = self.fleet.upgrade() {
+            Fleet(fleet).emit(event);
+        }
         Ok(())
     }
 }

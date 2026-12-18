@@ -1,7 +1,7 @@
 //! `ModelRegistry` 门面。
 //!
 //! TS: `packages/coding-agent/src/core/model-registry.ts`（244 行）。规范：
-//! `spec/ca-config-models.md` §2.22（含 §2.22.1-§2.22.2）。
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.22（含 §2.22.1-§2.22.2）。
 //!
 //! 暴露给扩展的**同步**兼容门面；coding-agent 内部直接用 [`ModelRuntime`]。读方法同步返回
 //! `ModelRuntime` 的最后快照。

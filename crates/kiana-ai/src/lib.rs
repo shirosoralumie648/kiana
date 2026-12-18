@@ -1,21 +1,8 @@
-//! 对应 packages/ai（含 ai-auth 与全部 api/provider 实现）。
+//! Kiana 模型客户端。上层传入模型、消息和调用选项，适配器负责鉴权、协议转换、请求与流式响应。
+//! 不同渠道的事件最终进入统一消息流，供 Agent 循环、会话存储和用量统计消费。
 //!
-//! TS 源：`packages/ai/src/**`。模块树与 TS 文件一一对应，见 `ARCHITECTURE.md` §5.1。
-//!
-//! 本 crate 是**单一 crate**：`api/*` 与 `models.ts` 之间存在真实环（`api/lazy.ts` 引用全部
-//! api 模块，api 模块又引用 `models.ts` 的 `calculateCost`/`clampThinkingLevel`），
-//! 拆成多个 crate 会强制引入 trait 转发层。详见 `ARCHITECTURE.md` §3.1 的 SCC 分析。
-//!
-//! # 这个 crate 解决什么问题
-//!
-//! Kiana 的 **AI 客户端层**：把「给某家大模型服务商（provider）发请求、收流式响应、登录
-//! 鉴权、模型目录管理、按 token 计费」这些与具体服务商打交道的工作，统一封装成一个库。
-//! 上层（agent、会话、配置、扩展等）只依赖本 crate 暴露的少量契约（消息/事件类型、错误、
-//! provider 工厂、`fetch` 抽象），不必关心每家服务商各自的 HTTP 细节。
-//!
-//! 通俗地说：如果把 Kiana 比作一个会写代码的助手，那么本 crate 就是它「给各家 AI 服务商
-//! 打电话」的电话本和话务规则——知道每家该怎么拨号（请求/响应格式）、怎么验明身份
-//! （OAuth / API key）、怎么计价（cost）、以及该拨哪个号码（模型目录）。
+//! 查内置能力和价格先看 `providers::catalog` 及构建脚本，排查用户设置和动态目录则从
+//! `kiana-config` 的 `models` 入手。仅修改本 crate 的静态表无法解释最终启用的模型。
 //!
 //! # 在系统中的位置
 //!
@@ -86,8 +73,7 @@
 //! # 模块地图（建议阅读顺序）
 //!
 //! 1. [`types`] 与 [`error`] —— 先读：所有模块共享的类型与错误形状。
-//! 2. [`api`] 是各家服务商的请求/响应适配器（体量最大的一块）；[`providers`] 是 42 个
-//!    builtin provider 工厂与目录级辅助模块。
+//! 2. [`api`] 是各家服务商的请求/响应适配器（体量最大的一块）；[`providers`] 包含内置渠道工厂和目录查询。
 //! 3. [`auth`] —— OAuth 与 API key 鉴权（`auth::oauth::*` 是各家的 OAuth 流程）。
 //! 4. [`models`] 与 [`model_catalog`] —— 模型目录、计费、provider 注册。
 //! 5. [`http`] —— `fetch` 抽象与默认 reqwest 实现。
@@ -127,13 +113,13 @@
 //! - 给模块写的文档请放进模块文件开头的 `//!`。本文件部分 `pub mod` 前有历史遗留的外层
 //!   `///`（`error`、`event_stream`、`http`、`types` 等）；新增模块不要再复制这种做法：
 //!   外层 `///` 与模块内 `//!` 会被 rustdoc 合并到父作用域解析链接，短链接会失效
-//!   （见 `docs/COMMENT_STYLE.md` §4.2）。
+//!   （见 `docs/wiki/maintainer/comment-standards.md` §4.2）。
 //! - `pub use types::*;` 是 glob：`types` 里新增任何 `pub` 类型都会自动成为 crate 根的
 //!   公开 API。改 `types` 的公开面等于改本 crate 的根 API，要同步核对 [`index`] 与下游。
 
 /// crate 级错误类型。
 pub mod error;
-/// `utils/event-stream.ts` 的等价实现。
+/// 异步事件流及结束通知。
 pub mod event_stream;
 /// provider `fetch` 注入点（TS 的 `FetchFunction`）；默认实现见 `http::reqwest_client`。
 pub mod http;

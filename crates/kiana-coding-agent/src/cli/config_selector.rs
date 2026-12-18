@@ -4,7 +4,7 @@
 //! 关闭时 `stopThemeWatcher()`；退出键调用 `ui.stop(); stopThemeWatcher(); process.exit(0)`。
 //! Rust 侧把退出映射为 `Err(CliExit { code: 0 })`（不终止进程）。
 //!
-//! TS 源：`packages/coding-agent/src/cli/config-selector.ts`、`spec/ca-cli.md` §2.18。
+//! TS 源：`packages/coding-agent/src/cli/config-selector.ts`、`docs/wiki/reference/spec/ca-cli.md` §2.18。
 //!
 //! # 执行流程
 //! 1. `init_theme(settingsManager.getTheme(), true)` 初始化全局主题，`true` 表示同时启动

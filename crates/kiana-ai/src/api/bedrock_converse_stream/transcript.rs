@@ -1,3 +1,5 @@
+//! 把统一消息历史重建为 Bedrock 可接收的内容块，为服务不接受的空白文本补上占位内容。
+
 use super::model::{
     is_anthropic_claude_model, supports_prompt_caching, supports_thinking_signature,
 };

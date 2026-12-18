@@ -103,13 +103,16 @@ use std::time::{Duration, Instant};
 use crate::colors::style_text_with_parts;
 use crate::terminal_image::get_terminal_color_mode_default;
 use crate::{
-    Color, ColorMixSpace, EditorTheme, MarkdownTheme, SelectListTheme, SettingsListTheme,
+    Color, ColorMixSpace, EditorTheme, MarkdownTheme, RgbColor, SelectListTheme, SettingsListTheme,
     TerminalColorMode, TerminalColorScheme, TerminalColors, TextAttributes, color_to_hex,
-    color_to_oklch, indexed_color, mix_colors, parse_color, rgb_color,
+    color_to_oklch, color_to_rgb, indexed_color, mix_colors, parse_color, rgb_color,
 };
 use indexmap::IndexMap;
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::theme::assets::{CURATED_THEME_DOCUMENTS, DARK_JSON, LIGHT_JSON};
+use crate::theme::assets::{
+    CURATED_THEME_DOCUMENTS, DARK_JSON, LIGHT_JSON, RADIANCE_THEME_DOCUMENTS,
+};
 use crate::theme::color_mode::TerminalColorMode as RenderColorMode;
 use crate::theme::system_theme::{
     SystemThemeInput, generate_system_theme_colors, reverses_without_background,
@@ -129,6 +132,33 @@ use custom_theme_files::{CustomThemeDir, read_custom_theme, theme_not_found, val
 
 /// TS: `export { SYSTEM_THEME_NAME } from "./system-theme.ts"`.
 pub use crate::theme::system_theme::SYSTEM_THEME_NAME;
+
+/// Canonical 4-stop Radiance Prism gradient (`#B4A0F4 -> #829DF9 -> #73C9F8 -> #65D7C0`).
+///
+/// Used for decorative shimmers, Aurora progress sweeps, brand marks, and context bars.
+/// Never use raw prism stops as normal body text foreground on Daylight surfaces.
+pub const RADIANCE_PRISM_STOPS: [RgbColor; 4] = [
+    RgbColor {
+        r: 0xB4,
+        g: 0xA0,
+        b: 0xF4,
+    },
+    RgbColor {
+        r: 0x82,
+        g: 0x9D,
+        b: 0xF9,
+    },
+    RgbColor {
+        r: 0x73,
+        g: 0xC9,
+        b: 0xF8,
+    },
+    RgbColor {
+        r: 0x65,
+        g: 0xD7,
+        b: 0xC0,
+    },
+];
 
 // =============================================================================
 // Types & schema
@@ -325,7 +355,7 @@ pub(crate) fn with_theme_token_fallbacks(
             continue;
         }
         let Some(value) = resolved.get(&fallback).cloned() else {
-            if token.is_cockpit() {
+            if token.is_extension() {
                 continue;
             }
             return Err(ThemeError::new(format!(
@@ -968,6 +998,106 @@ impl Theme {
         self.render_mode
     }
 
+    /// Resolved 4-stop Radiance Prism gradient (`radianceGradientStart..End`) for this theme.
+    ///
+    /// Built-in `daylight` and `aurora` return `#B4A0F4 -> #829DF9 -> #73C9F8 -> #65D7C0`;
+    /// custom themes may override individual gradient stops, while incomplete themes fall back
+    /// to [`RADIANCE_PRISM_STOPS`].
+    pub fn radiance_prism_stops(&self) -> [RgbColor; 4] {
+        let colors = self.colors();
+        let tokens = [
+            ThemeToken::RadianceGradientStart,
+            ThemeToken::RadianceGradientMid1,
+            ThemeToken::RadianceGradientMid2,
+            ThemeToken::RadianceGradientEnd,
+        ];
+        std::array::from_fn(|index| {
+            colors
+                .get(&tokens[index])
+                .copied()
+                .map(color_to_rgb)
+                .unwrap_or(RADIANCE_PRISM_STOPS[index])
+        })
+    }
+
+    /// Interpolates a single color along this theme's 4-stop Radiance Prism gradient (`0.0..=1.0`).
+    pub fn prism_gradient_color(&self, position: f64) -> Color {
+        let stops = self.radiance_prism_stops();
+        let clamped = if position.is_finite() {
+            position.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let scaled = clamped * 3.0;
+        let segment = (scaled.floor() as usize).min(2);
+        let local_t = (scaled - segment as f64).clamp(0.0, 1.0);
+        let start = stops[segment];
+        let end = stops[segment + 1];
+        let lerp = |a: u8, b: u8| f64::from(a) + (f64::from(b) - f64::from(a)) * local_t;
+        rgb_color(
+            lerp(start.r, end.r),
+            lerp(start.g, end.g),
+            lerp(start.b, end.b),
+        )
+    }
+
+    /// Styles `text` with a single interpolated foreground stop (`0.0..=1.0`) along the Radiance
+    /// Prism gradient, degrading gracefully across Truecolor, Palette256, Ansi16, and NoColor.
+    pub fn prism_gradient_fg_at(&self, position: f64, text: &str) -> String {
+        if text.is_empty() || self.render_mode == RenderColorMode::NoColor {
+            return text.to_owned();
+        }
+        let ansi = self
+            .render_mode
+            .ansi(self.prism_gradient_color(position), false);
+        format_foreground(&ansi, false, text)
+    }
+
+    /// Styles `text` across this theme's 4-stop Radiance Prism gradient (grapheme-aware),
+    /// degrading gracefully across Truecolor -> Palette256 -> Ansi16 -> NoColor.
+    pub fn prism_gradient_fg(&self, text: &str) -> String {
+        if text.is_empty() || self.render_mode == RenderColorMode::NoColor {
+            return text.to_owned();
+        }
+        let graphemes: Vec<&str> = text.graphemes(true).collect();
+        let is_break = |grapheme: &str| matches!(grapheme, "\n" | "\r\n" | "\r");
+        let total_visible = graphemes.iter().filter(|g| !is_break(g)).count();
+        if total_visible == 0 {
+            return text.to_owned();
+        }
+
+        let mut output = String::with_capacity(text.len() + total_visible * 12);
+        let mut visible_index = 0usize;
+        let mut last_ansi: Option<String> = None;
+        for grapheme in graphemes {
+            if is_break(grapheme) {
+                if last_ansi.take().is_some() {
+                    output.push_str(self.render_mode.default_ansi(false));
+                }
+                output.push_str(grapheme);
+                continue;
+            }
+            let position = if total_visible <= 1 {
+                0.0
+            } else {
+                visible_index as f64 / (total_visible - 1) as f64
+            };
+            visible_index += 1;
+            let ansi = self
+                .render_mode
+                .ansi(self.prism_gradient_color(position), false);
+            if last_ansi.as_deref() != Some(ansi.as_str()) {
+                output.push_str(&ansi);
+                last_ansi = Some(ansi);
+            }
+            output.push_str(grapheme);
+        }
+        if last_ansi.is_some() {
+            output.push_str(self.render_mode.default_ansi(false));
+        }
+        output
+    }
+
     /// TS: `getThinkingBorderColor(level)` —— thinking 等级 → 边框着色函数。
     ///
     /// `level` 用 TS 的字符串字面量（`"off"`/`"minimal"`/…/`"max"`）；未知值走 default 分支
@@ -1083,128 +1213,9 @@ fn encase_crlf_with_first_index(string: &str, prefix: &str, postfix: &str) -> St
     return_value
 }
 
-/// 一个 token 的 ANSI 预计算（`addToken`）。
-fn add_token(
-    token: ThemeToken,
-    value: &ThemeColorValue,
-    is_background: bool,
-    mode: RenderColorMode,
-    concrete_colors: &mut IndexMap<ThemeToken, Color>,
-    concrete: &mut Vec<Color>,
-    defaults: &mut Vec<ThemeToken>,
-) -> Result<String, ThemeError> {
-    if value.is_empty() {
-        defaults.push(token);
-        return Ok(mode.default_ansi(is_background).to_owned());
-    }
-    let color = match value {
-        ThemeColorValue::Str(text) => parse_color(text).ok_or_else(|| {
-            let reason = invalid_color_reason(text);
-            ThemeError::new(format!("colors.{token}: invalid color {text:?}. {reason}"))
-        })?,
-        ThemeColorValue::Index(index) => indexed_color(*index),
-    };
-    concrete_colors.insert(token, color);
-    // Keep cockpit colors and their fallback copies out of the legacy appearance heuristic.
-    if !token.is_cockpit() {
-        concrete.push(color);
-    }
-    Ok(mode.ansi(color, is_background))
-}
-
-/// `parseColor()` 失败时的逐字原因（TS 的 `oklchColor`/`okhslColor` 抛出具体文案）。
-///
-/// `crate::parse_color()` 对非法 OKLCH/OKHSL 只返回 `None`（冻结签名），但 TS 的主题
-/// 构造器直接调用 `parseColor()`，作者会看到 `s must be between 0 and 1: 1.5` 之类的
-/// 具体原因。这里用同一组正则**重新分类**失败原因（只做文本分类，不复算颜色）。
-///
-/// 正则与 kiana-tui `colors.rs` 的 `OKLCH_PATTERN`/`OKHSL_PATTERN` 相同（`\s` 用 JS 的 25 个
-/// 空白码点；`i` 是 ASCII-only 的旧式语义，逐字母展开大小写类）。
-fn invalid_color_reason(text: &str) -> String {
-    const NUMBER: &str = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?";
-    const SPACE: &str = r"[\t\n\x{0B}\x{0C}\r \x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]";
-    static OKLCH: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let source = format!(
-            r"^[oO][kK][lL][cC][hH]\({SPACE}*({NUMBER})(%)?{SPACE}+({NUMBER}){SPACE}+({NUMBER})(?:[dD][eE][gG])?{SPACE}*\)$"
-        );
-        regex::Regex::new(&source).expect("oklch failure pattern compiles")
-    });
-    static OKHSL: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let source = format!(
-            r"^[oO][kK][hH][sS][lL]\({SPACE}*({NUMBER})(?:[dD][eE][gG])?{SPACE}+({NUMBER})(%)?{SPACE}+({NUMBER})(%)?{SPACE}*\)$"
-        );
-        regex::Regex::new(&source).expect("okhsl failure pattern compiles")
-    });
-
-    // `Number.parseFloat()` 在正则已限定的输入上与 Rust 的 `f64` 解析一致（含 1e999 → ∞）。
-    let parse = |capture: &str| -> f64 { capture.parse::<f64>().unwrap_or(f64::NAN) };
-    let percent = |capture: &regex::Captures<'_>, group: usize| -> f64 {
-        if capture.get(group).is_some() {
-            100.0
-        } else {
-            1.0
-        }
-    };
-
-    if let Some(captures) = OKHSL.captures(text) {
-        let hue = parse(&captures[1]);
-        let saturation = parse(&captures[2]) / percent(&captures, 3);
-        let lightness = parse(&captures[4]) / percent(&captures, 5);
-        // TS: requireFinite(h), requireFinite(s), requireFinite(l)，再查 s/l 范围。
-        if !hue.is_finite() {
-            return "h must be finite".to_string();
-        }
-        if !saturation.is_finite() {
-            return "s must be finite".to_string();
-        }
-        if !lightness.is_finite() {
-            return "l must be finite".to_string();
-        }
-        if !(0.0..=1.0).contains(&saturation) {
-            return format!(
-                "s must be between 0 and 1: {}",
-                crate::colors::format_number(saturation)
-            );
-        }
-        if !(0.0..=1.0).contains(&lightness) {
-            return format!(
-                "l must be between 0 and 1: {}",
-                crate::colors::format_number(lightness)
-            );
-        }
-        return COLOR_FORMATS.to_string();
-    }
-
-    if let Some(captures) = OKLCH.captures(text) {
-        let lightness = parse(&captures[1]) / percent(&captures, 2);
-        let chroma = parse(&captures[3]);
-        let hue = parse(&captures[4]);
-        // TS: requireFinite(l), requireFinite(c), requireFinite(h)，再查 l 范围与 c 非负。
-        if !lightness.is_finite() {
-            return "l must be finite".to_string();
-        }
-        if !chroma.is_finite() {
-            return "c must be finite".to_string();
-        }
-        if !hue.is_finite() {
-            return "h must be finite".to_string();
-        }
-        if !(0.0..=1.0).contains(&lightness) {
-            return format!(
-                "l must be between 0 and 1: {}",
-                crate::colors::format_number(lightness)
-            );
-        }
-        if chroma < 0.0 {
-            return format!(
-                "c must not be negative: {}",
-                crate::colors::format_number(chroma)
-            );
-        }
-    }
-
-    COLOR_FORMATS.to_string()
-}
+#[path = "theme/compile_color.rs"]
+mod compile_color;
+use compile_color::add_token;
 
 // =============================================================================
 // Theme loading
@@ -1221,6 +1232,7 @@ fn builtin_themes() -> &'static IndexMap<String, ThemeJson> {
         let mut themes = IndexMap::new();
         for (name, content) in [("dark", DARK_JSON), ("light", LIGHT_JSON)]
             .into_iter()
+            .chain(RADIANCE_THEME_DOCUMENTS.iter().copied())
             .chain(CURATED_THEME_DOCUMENTS.iter().copied())
         {
             let value: serde_json::Value =
@@ -1291,6 +1303,7 @@ pub fn list_available_themes(theme_paths: &[PathBuf]) -> AvailableThemes {
     let mut result = AvailableThemes {
         themes: ["dark", "light", SYSTEM_THEME_NAME]
             .into_iter()
+            .chain(RADIANCE_THEME_DOCUMENTS.iter().map(|&(name, _)| name))
             .chain(CURATED_THEME_DOCUMENTS.iter().map(|&(name, _)| name))
             .map(|name| AvailableTheme {
                 name: name.to_string(),
@@ -1704,6 +1717,7 @@ fn create_system_theme(mode: Option<TerminalColorMode>) -> Result<Theme, ThemeEr
     let mut dim = generated.dim;
     if dim.contains(&ThemeColor::Muted) {
         dim.push(ThemeColor::ExecCellMuted);
+        dim.push(ThemeColor::RadianceTextSecondary);
     }
     let mut theme = Theme::new(
         fg_colors,
@@ -2659,6 +2673,21 @@ impl ThemeProxy {
     /// Effective color depth used by the current theme.
     pub fn terminal_color_mode(&self) -> Result<RenderColorMode, ThemeError> {
         Ok(self.current()?.terminal_color_mode())
+    }
+
+    /// Resolved 4-stop Radiance Prism gradient stops for the current theme.
+    pub fn radiance_prism_stops(&self) -> Result<[RgbColor; 4], ThemeError> {
+        Ok(self.current()?.radiance_prism_stops())
+    }
+
+    /// Styles `text` across the current theme's 4-stop Radiance Prism gradient.
+    pub fn prism_gradient_fg(&self, text: &str) -> Result<String, ThemeError> {
+        Ok(self.current()?.prism_gradient_fg(text))
+    }
+
+    /// Styles `text` with a single interpolated stop along the current theme's Radiance Prism gradient.
+    pub fn prism_gradient_fg_at(&self, position: f64, text: &str) -> Result<String, ThemeError> {
+        Ok(self.current()?.prism_gradient_fg_at(position, text))
     }
 
     /// `theme.getThinkingBorderColor(level)`：返回的闭包每次读全局主题（与 TS 的 Proxy

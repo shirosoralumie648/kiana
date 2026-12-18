@@ -1,3 +1,5 @@
+//! 把 Bedrock 请求送入 HTTP 层。合并自定义头时保留传输和签名所依赖的字段。
+
 use super::client_config::{BedrockClientConfig, BedrockUserAgent, bedrock_user_agent_version};
 use super::credentials::resolve_bedrock_credentials;
 use super::failure::BedrockFailure;

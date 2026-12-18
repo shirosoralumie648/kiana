@@ -3,7 +3,7 @@
 //! TS 源：packages/coding-agent/src/extensions/**（24 个源文件）。
 //!
 //! 每个 TS 目录对应一个 Rust 模块目录，目录内一个 TS 文件一个模块（`*.lazy.ts` 是动态 import 包装，
-//! 并入同名模块，见 `ARCHITECTURE.md` §5.2）。
+//! 并入同名模块，见 `docs/wiki/reference/ARCHITECTURE.md` §5.2）。
 //!
 //! # 对外接口（spec §5.2）
 //!

@@ -431,7 +431,7 @@ fn encode_path_carets(serialized: &str) -> String {
 /// 解析失败时返回 `AiErrorKind::Request`，消息里带的是
 /// **传进本函数的 `base_url`**（内部去尾斜杠之前的版本），文案为
 /// `Invalid Azure OpenAI base URL: ...`（当前稳定契约，改动需同步测试）。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 fn normalize_azure_base_url(base_url: &str) -> Result<String, AiError> {
     // TS 用 `String.prototype.trim()`（去掉 U+FEFF，但不去 U+0085）。
@@ -487,7 +487,7 @@ fn build_default_base_url(resource_name: &str) -> String {
 ///   URL 值。
 ///
 /// TS: `src/api/azure-openai-config.ts#resolveAzureBaseUrl`
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn resolve_azure_base_url(
     model: &Model,
@@ -567,7 +567,7 @@ pub struct AzureConfig {
 /// base URL 无法解析时原样返回 [`resolve_azure_base_url`] 的错误；API 版本解析不会失败。
 ///
 /// TS: `src/api/azure-openai-config.ts#resolveAzureConfig`
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn resolve_azure_config(
     model: &Model,

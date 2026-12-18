@@ -1,5 +1,7 @@
+//! 把会话的调用前后处理接到 Agent 工具循环，供直接请求和嵌套工具共用。
+
 use super::*;
-use kiana_agent_core::agent_loop::{ToolCallHooks, ToolExecutionScope};
+use kiana_agent_core::agent_loop::{ToolCallHooks, ToolExecutionScope, ToolHookLease};
 
 pub(super) fn session_tool_hooks(
     bridge: SessionThreadBridge,
@@ -16,13 +18,19 @@ pub(super) fn session_tool_hooks(
             let bridge = bridge.clone();
             let parent = ToolExecutionScope::synthetic_tool_parent().or_else(|| parent.clone());
             let call_signal = signal.clone();
+            let lease = ToolHookLease::current();
             Box::pin(async move {
                 bridge
                     .dispatch(signal, move || async move {
                         match lookup() {
                             Some(core) => {
-                                core.before_tool_call(context, parent, call_signal.as_ref())
-                                    .await
+                                core.before_tool_call(
+                                    context,
+                                    parent,
+                                    call_signal.as_ref(),
+                                    lease.as_ref(),
+                                )
+                                .await
                             }
                             None => Some(blocked_tool_result(
                                 "permission context unavailable: session closed".to_string(),
@@ -39,6 +47,7 @@ pub(super) fn session_tool_hooks(
         }) as kiana_agent_core::types::BeforeToolCallFn
     };
     let after_tool_call = Arc::new(move |context, signal| {
+        let lease = ToolHookLease::current();
         let lookup = Arc::clone(&lookup);
         let bridge = bridge.clone();
         let parent = ToolExecutionScope::synthetic_tool_parent().or_else(|| parent.clone());
@@ -46,7 +55,7 @@ pub(super) fn session_tool_hooks(
             bridge
                 .dispatch(signal, move || async move {
                     match lookup() {
-                        Some(core) => core.after_tool_call(context, parent).await,
+                        Some(core) => core.after_tool_call(context, parent, lease.as_ref()).await,
                         None => None,
                     }
                 })

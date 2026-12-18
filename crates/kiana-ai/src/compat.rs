@@ -11,7 +11,7 @@
 //! `images-api-registry.ts`、`index.ts`、`legacy-api-aliases.ts`、
 //! `providers/images/register-builtins.ts`，以及 type-only 的 `BuiltinProvider`。
 //!
-//! ## 模块级状态与顺序（易被忽略；已按 `spec/ai-core.md` §2.1.15b 核对）
+//! ## 模块级状态与顺序（易被忽略；已按 `docs/wiki/reference/spec/ai-core.md` §2.1.15b 核对）
 //!
 //! 1. 10 个内置 API 注册进 api-registry（[`register_built_in_api_providers`]）；
 //! 2. 之后才构造 `compatModels = builtinModels()`（42 个 provider）。
@@ -391,7 +391,7 @@ impl RegistryState {
     }
 }
 
-/// `BUILTIN_APIS`（顺序固定，`spec/ai-core.md` §2.1.11）。
+/// `BUILTIN_APIS`（顺序固定，`docs/wiki/reference/spec/ai-core.md` §2.1.11）。
 ///
 /// 顺序是外部可见契约：`register_builtins` 按此顺序首次插入，[`get_api_providers`] 的
 /// 返回顺序与测试 `builtin_apis_are_registered_in_the_fixed_order` 都依赖它。

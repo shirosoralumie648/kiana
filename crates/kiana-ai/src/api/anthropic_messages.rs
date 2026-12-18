@@ -537,7 +537,7 @@ pub fn has_request_auth(api_key: Option<&str>, headers: Option<&ProviderHeaders>
         || has_header(headers, "cf-aig-authorization")
 }
 
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` == TS 的
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` == TS 的
 // `error.message`，字段不可装箱），签名保持不变。
 #[allow(clippy::result_large_err)]
 fn assert_request_auth(

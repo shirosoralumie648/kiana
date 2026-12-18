@@ -160,7 +160,7 @@ pub struct ModelsError {
 
 /// `ModelsErrorCode = "model_source" | "model_validation" | "provider" | "stream" | "auth" | "oauth"`。
 ///
-/// TS: `utils/models-error.ts#ModelsErrorCode`（`spec/ai-auth.md` §2.5、`spec/ai-core.md` §2.2.31）。
+/// TS: `utils/models-error.ts#ModelsErrorCode`（`docs/wiki/reference/spec/ai-auth.md` §2.5、`docs/wiki/reference/spec/ai-core.md` §2.2.31）。
 /// 六个值全部保留；`Display` 输出 TS 的字面量（会话文件与 CLI 会看到它）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelsErrorCode {

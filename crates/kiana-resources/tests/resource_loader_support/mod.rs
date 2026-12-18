@@ -1,7 +1,7 @@
 //! resource-loader 集成测试的共享装配。
 //!
 //! 加载真正的 `.ts` 扩展需要 `kiana-extensions` 的 JS 引擎按
-//! `spec/design-extension-runtime.md` §9.2 的顺序安装（与 `kiana-extensions` 自己的
+//! `docs/wiki/reference/spec/design-extension-runtime.md` §9.2 的顺序安装（与 `kiana-extensions` 自己的
 //! `tests/fixtures/extensions/support.rs` 相同）。引擎是线程本地的 `Rc`，因此每个测试
 //! 在自己的线程上创建并持有它；测试结束即销毁。
 #![allow(dead_code)]

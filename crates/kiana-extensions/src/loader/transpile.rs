@@ -1,4 +1,4 @@
-//! TS 去类型（oxc）：`spec/design-extension-runtime.md` §3.2。
+//! TS 去类型（oxc）：`docs/wiki/reference/spec/design-extension-runtime.md` §3.2。
 //!
 //! 输入 `.ts/.tsx/.mts/.cts`，输出 ESM 文本；与 jiti/Babel 路径等价（含 `import.meta`、装饰器、enum）。
 //! 流水线与设计文档逐字一致：
@@ -238,7 +238,7 @@ fn line_column(source: &str, offset: usize) -> (usize, usize) {
 
 /// Strip TypeScript syntax from `source` and return ESM JavaScript text.
 ///
-/// The pipeline is the frozen one from `spec/design-extension-runtime.md` §3.2. One
+/// The pipeline is the frozen one from `docs/wiki/reference/spec/design-extension-runtime.md` §3.2. One
 /// [`Allocator`] per file; the AST never escapes this function.
 ///
 /// `name` 可带 `?v=`：解析用的扩展名经 `module_path` 去掉 query 后交给 [`source_type_for`]，

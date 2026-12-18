@@ -1,4 +1,4 @@
-//! TS `number` 字段的 serde 辅助（`ARCHITECTURE.md` §4.3）。
+//! TS `number` 字段的 serde 辅助（`docs/wiki/reference/ARCHITECTURE.md` §4.3）。
 //!
 //! JS 的 `number` 不区分整数与浮点，`JSON.stringify(2)` 是 `2`；而 serde 的 `f64`
 //! 默认走 ryu，会把 `2.0` 写成 `2.0`、把 `1e-6` 写成 `1e-6`（JS 是 `0.000001`）、

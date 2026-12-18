@@ -4,7 +4,7 @@
 //! chat 实现）交给 [`create_provider`]，本身没有网络、缓存或状态。请求构建与流解析在
 //! [`crate::api::openai_completions`]。
 //!
-//! 工厂由 [`crate::providers::all::builtin_providers`] 按 `spec/ai-core.md` §2.3.1 的固定
+//! 工厂由 [`crate::providers::all::builtin_providers`] 按 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定
 //! 顺序调用（`together` 在该表第 33 位），CLI 的 provider 列表与 help 输出依赖这个顺序。
 //!
 //! # 约束

@@ -9,16 +9,15 @@
 //!   [`crate::execution`] 的 per-session claim 对应，避免跨会话互相覆盖；
 //! - terminal 通知在 durable 里留一条 `deliveries` 记录（幂等键
 //!   `task_id:terminal_seq`），同时放进进程内待投递队列；父会话在下一轮 run 开始时取走
-//!   并作为自定义消息注入。通知失败/进程退出时，启动 sweep 会按
+//!   并作为自定义消息注入。在线 PM 还可以在空闲时直接收取所属对话的通知。
+//!   通知失败/进程退出时，启动 sweep 会按
 //!   `(task_id, terminal_seq)` 重发同一 key（at-least-once + 幂等 key）。
 //!
 //! 这里只做 id/状态映射：`BackgroundTaskRecord` 的 JSON 就是 durable 文档里的值，
 //! record 的终态转换由 [`BackgroundTaskJournal::finish`] 的 CAS 语义保证只有一次赢家。
 //! 没有新增队列，也没有第二份账本。
 //!
-//! 参考：
-//! - `docs/adr/durable.md`（事务存储设计）；
-//! - `docs/history/porting/handoffs/phase-11b.md` §2.2（journal/notifier 注入契约）。
+//! 事务存储约束见 `docs/wiki/decisions/durable.md`。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -235,6 +234,7 @@ pub struct DurableTaskJournal {
     /// task id -> session id（避免每次 load 都扫描目录）。
     task_owner: tokio::sync::Mutex<HashMap<String, String>>,
     notifications: Mutex<Vec<BackgroundTaskNotification>>,
+    pub(crate) ready: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for DurableTaskJournal {
@@ -246,6 +246,8 @@ impl std::fmt::Debug for DurableTaskJournal {
     }
 }
 
+mod deliveries;
+
 impl DurableTaskJournal {
     /// 在 `root` 下为每个会话创建独立的 durable JSONL 存储。
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -253,6 +255,7 @@ impl DurableTaskJournal {
             store: DurableSessionStore::new(root),
             task_owner: tokio::sync::Mutex::new(HashMap::new()),
             notifications: Mutex::new(Vec::new()),
+            ready: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -346,127 +349,6 @@ impl DurableTaskJournal {
             .commit(session_id, &JournalChange { op })
             .await
             .map_err(BackgroundTaskError::Journal)
-    }
-
-    /// 取走待投递的 terminal 通知（父会话在下一轮 run 开始时消费）。
-    pub fn take_notifications(&self) -> Vec<BackgroundTaskNotification> {
-        let mut notifications = self
-            .notifications
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *notifications)
-    }
-
-    /// 只取走属于指定父会话的 terminal 通知。
-    ///
-    /// durable journal 的根目录被同一进程里的多个会话共享：某个会话的启动 sweep
-    /// 可能替另一个会话落定记录，并把通知放进这个进程级队列。按 `parentSessionId`
-    /// 定向 drain，避免把兄弟会话的任务状态注入当前模型（并误 ack 它的投递）。
-    pub fn take_notifications_for(
-        &self,
-        parent_session_id: &str,
-    ) -> Vec<BackgroundTaskNotification> {
-        let mut notifications = self
-            .notifications
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut taken = Vec::new();
-        let mut index = 0;
-        while index < notifications.len() {
-            if notifications[index].parent_session_id == parent_session_id {
-                taken.push(notifications.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        taken
-    }
-
-    /// 当前待投递通知数量。
-    pub fn pending_notifications(&self) -> usize {
-        self.notifications
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
-    }
-
-    /// 把通知放进进程内待投递队列（按 `task_id:terminal_seq` 去重）。
-    fn enqueue_notification(&self, notification: BackgroundTaskNotification) {
-        let key = notification_key(&notification);
-        let mut notifications = self
-            .notifications
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !notifications
-            .iter()
-            .any(|existing| notification_key(existing) == key)
-        {
-            notifications.push(notification);
-        }
-    }
-
-    /// 重新装载“已投递、但父会话尚未消费”的 terminal 通知。
-    ///
-    /// 进程在 `notify` 之后、父会话 `take_notifications` 之前退出时，通知只存在于
-    /// durable 的 `deliveries` 里；这里在启动 sweep 时把它放回进程内队列，避免终态
-    /// 事件跨重启丢失。消费后由 [`Self::mark_deliveries_consumed`] 记下 `consumed`
-    /// 标记，下一次重启不再重放（消费确认是异步的，崩溃窗口内可能重复投递一次，
-    /// 与 `(task_id, terminal_seq)` 幂等键的 at-least-once 语义一致）。
-    ///
-    /// `session_id` 限定扫描范围：durable journal 根目录被所有会话共享，不按父会话
-    /// 过滤会把 A 会话的通知投进 B 会话，然后在 B 的消费路径上把 A 的投递标记为
-    /// 已消费。
-    pub async fn replay_unconsumed_deliveries(
-        &self,
-        session_id: Option<&str>,
-    ) -> Result<(), BackgroundTaskError> {
-        for (_, slot) in self.sessions_for(session_id).await? {
-            let snapshot = slot
-                .snapshot(&journal_target())
-                .await
-                .map_err(BackgroundTaskError::Journal)?;
-            let Some(value) = snapshot.as_ref() else {
-                continue;
-            };
-            let Some(deliveries) = value.get("deliveries").and_then(JsonValue::as_object) else {
-                continue;
-            };
-            let consumed = value
-                .get("consumedDeliveries")
-                .and_then(JsonValue::as_object);
-            for (key, encoded) in deliveries {
-                if consumed.is_some_and(|consumed| consumed.contains_key(key)) {
-                    continue;
-                }
-                let notification: BackgroundTaskNotification =
-                    serde_json::from_value(encoded.clone()).map_err(|error| {
-                        BackgroundTaskError::Journal(format!(
-                            "decoding background notification: {error}"
-                        ))
-                    })?;
-                self.enqueue_notification(notification);
-            }
-        }
-        Ok(())
-    }
-
-    /// 确认这些通知已被父会话消费（持久化 `consumed` 标记）。
-    pub async fn mark_deliveries_consumed(
-        &self,
-        notifications: &[BackgroundTaskNotification],
-    ) -> Result<(), BackgroundTaskError> {
-        let mut by_session: HashMap<String, Vec<String>> = HashMap::new();
-        for notification in notifications {
-            by_session
-                .entry(notification.parent_session_id.clone())
-                .or_default()
-                .push(notification_key(notification));
-        }
-        for (session_id, keys) in by_session {
-            self.commit(&session_id, JournalOp::ConsumeDeliveries { keys })
-                .await?;
-        }
-        Ok(())
     }
 }
 
@@ -675,6 +557,33 @@ impl BackgroundTaskNotifier for DurableTaskJournal {
     }
 }
 
+fn notification_matches_scope(
+    notification: &BackgroundTaskNotification,
+    active_work_id: Option<i64>,
+    active_work_uid: Option<&str>,
+) -> bool {
+    let notif_scoped =
+        notification.scope_work_uid.is_some() || notification.scope_work_id.is_some();
+    let active_scoped = active_work_uid.is_some() || active_work_id.is_some();
+    match (notif_scoped, active_scoped) {
+        (false, false) => true,
+        (true, true) => {
+            if let (Some(notif_uid), Some(active_uid)) =
+                (notification.scope_work_uid.as_deref(), active_work_uid)
+            {
+                notif_uid == active_uid
+            } else if let (Some(notif_id), Some(active_id)) =
+                (notification.scope_work_id, active_work_id)
+            {
+                notif_id == active_id
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn notification_key(notification: &BackgroundTaskNotification) -> String {
     format!("{}:{}", notification.task_id, notification.terminal_seq)
 }
@@ -687,362 +596,4 @@ fn now_millis() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::background::journal::{BackgroundTaskStatus, BackgroundTaskTerminal, TaskUsage};
-    use crate::durable_store::{OWNER_FILE, read_owner_record, try_lock_directory};
-
-    fn record(task_id: &str, session_id: &str) -> BackgroundTaskRecord {
-        BackgroundTaskRecord {
-            version: 1,
-            task_id: task_id.to_string(),
-            parent_session_id: session_id.to_string(),
-            parent_turn_id: "turn-1".to_string(),
-            tool: "bash".to_string(),
-            description: None,
-            status: BackgroundTaskStatus::Running,
-            terminal_seq: 0,
-            terminal: None,
-            output_path: "/tmp/out".to_string(),
-            output_bytes: 0,
-            output_truncated: false,
-            notified: false,
-            attempts: 1,
-            created_at_ms: now_millis(),
-            updated_at_ms: now_millis(),
-            pid: Some(std::process::id()),
-            process_start_token: None,
-            work_backed: false,
-            work_id: None,
-            run_id: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn load_after_a_restart_scan_reuses_the_records_parent_session() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let first = DurableTaskJournal::new(temp.path());
-        first
-            .save(record("task_scan", "session-scan"))
-            .await
-            .expect("save");
-
-        // 新实例的 task_owner 为空：第一次 load 走 all_sessions 扫描并把目录名写进
-        // 索引；第二次 load 必须仍能命中真实记录，而不是按目录名重新打开空存储。
-        let second = DurableTaskJournal::new(temp.path());
-        let loaded = second
-            .load("task_scan")
-            .await
-            .expect("first load")
-            .expect("record after scan");
-        assert_eq!(loaded.parent_session_id, "session-scan");
-        let again = second
-            .load("task_scan")
-            .await
-            .expect("second load")
-            .expect("record after cached owner");
-        assert_eq!(again.parent_session_id, "session-scan");
-    }
-
-    #[tokio::test]
-    async fn records_survive_a_new_journal_instance_and_finish_is_a_cas() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let first = DurableTaskJournal::new(temp.path());
-        first
-            .save(record("task_1", "session-a"))
-            .await
-            .expect("save");
-
-        // 新的实例（模拟进程重启）仍能读回运行中的记录。
-        let second = DurableTaskJournal::new(temp.path());
-        let loaded = second.load("task_1").await.expect("load").expect("record");
-        assert_eq!(loaded.status, BackgroundTaskStatus::Running);
-        let recoverable = second.list_recoverable().await.expect("list");
-        assert_eq!(recoverable.len(), 1);
-
-        let terminal = BackgroundTaskTerminal {
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            usage: TaskUsage::default(),
-            acceptance: None,
-            finished_at_ms: now_millis(),
-        };
-        let won = second
-            .finish("task_1", terminal.clone(), 3, false)
-            .await
-            .expect("finish")
-            .expect("first finish wins");
-        assert_eq!(won.terminal_seq, 1);
-        let lost = second
-            .finish("task_1", terminal, 3, false)
-            .await
-            .expect("second finish");
-        assert!(lost.is_none(), "terminal transition is compare-and-set");
-
-        let third = DurableTaskJournal::new(temp.path());
-        let loaded = third.load("task_1").await.expect("load").expect("record");
-        assert!(loaded.is_terminal());
-        assert_eq!(loaded.terminal_seq, 1);
-        // 终态但尚未通知的记录仍会出现在 recoverable 里（重启后 sweep 负责补通知）。
-        let pending = third.list_recoverable().await.expect("list");
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].is_terminal());
-        assert!(!pending[0].notified);
-        third
-            .mark_notified("task_1", 1)
-            .await
-            .expect("mark notified");
-        assert!(
-            DurableTaskJournal::new(temp.path())
-                .list_recoverable()
-                .await
-                .expect("list")
-                .is_empty()
-        );
-    }
-
-    fn notification_fixture(task_id: &str, parent: &str) -> BackgroundTaskNotification {
-        BackgroundTaskNotification {
-            task_id: task_id.to_string(),
-            terminal_seq: 1,
-            parent_session_id: parent.to_string(),
-            parent_turn_id: "turn-1".to_string(),
-            tool: "bash".to_string(),
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            output_path: "/tmp/out".to_string(),
-            output_bytes: 0,
-            output_truncated: false,
-            usage: TaskUsage::default(),
-            acceptance: None,
-            work_id: None,
-            run_id: None,
-        }
-    }
-
-    #[test]
-    fn take_notifications_for_drains_only_the_requested_parent_session() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let journal = DurableTaskJournal::new(temp.path());
-        journal.enqueue_notification(notification_fixture("task_a", "session-a"));
-        journal.enqueue_notification(notification_fixture("task_b", "session-b"));
-
-        let taken = journal.take_notifications_for("session-a");
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].task_id, "task_a");
-        assert_eq!(journal.pending_notifications(), 1);
-
-        let taken = journal.take_notifications_for("session-b");
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].task_id, "task_b");
-        assert_eq!(journal.pending_notifications(), 0);
-    }
-
-    #[tokio::test]
-    async fn unconsumed_deliveries_are_replayed_after_restart() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let terminal = BackgroundTaskTerminal {
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            usage: TaskUsage::default(),
-            acceptance: None,
-            finished_at_ms: now_millis(),
-        };
-        let notification = BackgroundTaskNotification {
-            task_id: "task_3".to_string(),
-            terminal_seq: 1,
-            parent_session_id: "session-c".to_string(),
-            parent_turn_id: "turn-1".to_string(),
-            tool: "bash".to_string(),
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            output_path: "/tmp/out".to_string(),
-            output_bytes: 0,
-            output_truncated: false,
-            usage: TaskUsage::default(),
-            acceptance: None,
-            work_id: None,
-            run_id: None,
-        };
-        {
-            let first = DurableTaskJournal::new(temp.path());
-            first
-                .save(record("task_3", "session-c"))
-                .await
-                .expect("save");
-            first
-                .finish("task_3", terminal, 0, false)
-                .await
-                .expect("finish");
-            first.notify(&notification).await.expect("notify");
-            first
-                .mark_notified("task_3", 1)
-                .await
-                .expect("mark notified");
-            // 进程在父会话取走通知之前退出：进程内队列随进程消失。
-            let _ = first.take_notifications();
-        }
-
-        let second = DurableTaskJournal::new(temp.path());
-        second
-            .replay_unconsumed_deliveries(Some("session-c"))
-            .await
-            .expect("replay");
-        let replayed = second.take_notifications();
-        assert_eq!(replayed.len(), 1, "delivery survives a process restart");
-        assert_eq!(replayed[0].task_id, "task_3");
-        second
-            .mark_deliveries_consumed(&replayed)
-            .await
-            .expect("mark consumed");
-
-        let third = DurableTaskJournal::new(temp.path());
-        third
-            .replay_unconsumed_deliveries(Some("session-c"))
-            .await
-            .expect("replay");
-        assert!(
-            third.take_notifications().is_empty(),
-            "consumed deliveries must not be replayed"
-        );
-    }
-
-    #[tokio::test]
-    async fn replay_is_scoped_to_the_requested_parent_session() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let terminal = BackgroundTaskTerminal {
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            usage: TaskUsage::default(),
-            acceptance: None,
-            finished_at_ms: now_millis(),
-        };
-        let journal = DurableTaskJournal::new(temp.path());
-        for (task_id, session_id) in [("task_a", "session-a"), ("task_b", "session-b")] {
-            journal
-                .save(record(task_id, session_id))
-                .await
-                .expect("save");
-            journal
-                .finish(task_id, terminal.clone(), 0, false)
-                .await
-                .expect("finish");
-            let notification = BackgroundTaskNotification {
-                task_id: task_id.to_string(),
-                terminal_seq: 1,
-                parent_session_id: session_id.to_string(),
-                parent_turn_id: "turn-1".to_string(),
-                tool: "bash".to_string(),
-                status: BackgroundTaskStatus::Completed,
-                reason: None,
-                exit_code: Some(0),
-                output_path: "/tmp/out".to_string(),
-                output_bytes: 0,
-                output_truncated: false,
-                usage: TaskUsage::default(),
-                acceptance: None,
-                work_id: None,
-                run_id: None,
-            };
-            journal.notify(&notification).await.expect("notify");
-            journal
-                .mark_notified(task_id, 1)
-                .await
-                .expect("mark notified");
-            let _ = journal.take_notifications();
-        }
-
-        let second = DurableTaskJournal::new(temp.path());
-        second
-            .replay_unconsumed_deliveries(Some("session-b"))
-            .await
-            .expect("replay");
-        let replayed = second.take_notifications();
-        assert_eq!(replayed.len(), 1, "only the requested session's delivery");
-        assert_eq!(replayed[0].task_id, "task_b");
-    }
-
-    #[tokio::test]
-    async fn notification_delivery_is_idempotent_by_task_and_terminal_seq() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let journal = DurableTaskJournal::new(temp.path());
-        journal
-            .save(record("task_2", "session-b"))
-            .await
-            .expect("save");
-        let terminal = BackgroundTaskTerminal {
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            usage: TaskUsage::default(),
-            acceptance: None,
-            finished_at_ms: now_millis(),
-        };
-        journal
-            .finish("task_2", terminal, 0, false)
-            .await
-            .expect("finish");
-        let notification = BackgroundTaskNotification {
-            task_id: "task_2".to_string(),
-            terminal_seq: 1,
-            parent_session_id: "session-b".to_string(),
-            parent_turn_id: "turn-1".to_string(),
-            tool: "bash".to_string(),
-            status: BackgroundTaskStatus::Completed,
-            reason: None,
-            exit_code: Some(0),
-            output_path: "/tmp/out".to_string(),
-            output_bytes: 0,
-            output_truncated: false,
-            usage: TaskUsage::default(),
-            acceptance: None,
-            work_id: None,
-            run_id: None,
-        };
-        journal.notify(&notification).await.expect("notify");
-        journal.notify(&notification).await.expect("notify again");
-        let delivered = journal.take_notifications();
-        assert_eq!(delivered.len(), 1, "in-process queue dedups the key");
-        assert!(journal.take_notifications().is_empty());
-    }
-
-    #[tokio::test]
-    async fn all_sessions_skips_a_store_held_by_another_lock_holder() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().join("root");
-        let directory = root.join("foreign-session");
-        std::fs::create_dir_all(&directory).expect("directory");
-        let lock = try_lock_directory(&directory)
-            .expect("lock open")
-            .expect("lock");
-        let journal = DurableTaskJournal::new(&root);
-        let sessions = journal.all_sessions().await.expect("sessions");
-        assert!(
-            sessions.is_empty(),
-            "another live process's store must not be opened: {}",
-            sessions.len()
-        );
-        drop(lock);
-    }
-
-    #[tokio::test]
-    async fn all_sessions_claims_unowned_directories_for_this_process() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path().join("root");
-        let directory = root.join("own-session");
-        std::fs::create_dir_all(&directory).expect("directory");
-
-        let journal = DurableTaskJournal::new(&root);
-        let sessions = journal.all_sessions().await.expect("sessions");
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(
-            read_owner_record(&directory.join(OWNER_FILE)).map(|owner| owner.pid),
-            Some(std::process::id())
-        );
-    }
-}
+mod tests;

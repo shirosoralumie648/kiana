@@ -2,11 +2,11 @@
 //!
 //! TS 源：packages/coding-agent/src/core/extensions/{index,loader,runner,wrapper,virtual-modules,jiti-loader,jiti-static-loader}.ts
 //!
-//! 运行时形态见 `spec/design-extension-runtime.md`：rquickjs 0.14.0 + oxc 0.155 + 单线程所有权。
+//! 运行时形态见 `docs/wiki/reference/spec/design-extension-runtime.md`：rquickjs 0.14.0 + oxc 0.155 + 单线程所有权。
 //! 公开类型契约在 `kiana-ext-api`（`core/extensions/types.ts`），本 crate 不重复定义。
 //! `core/extensions/index.ts` 的再导出面就是 [`index`]（crate 根的 `pub use index::*`）。
 //!
-//! # 与 `ARCHITECTURE.md` §5 映射的两处说明
+//! # 与 `docs/wiki/reference/ARCHITECTURE.md` §5 映射的两处说明
 //!
 //! - `jiti-loader.ts` / `jiti-static-loader.ts` 在 §5 的文件树里没有独立的 `.rs` 文件：它们
 //!   描述的是模块加载策略（原生 ESM、CJS、虚拟模块、TS 去类型），已折进
@@ -15,7 +15,7 @@
 //! - `packages/coding-agent/src/extensions/**` 中的四个内置扩展位于 [`builtins`]。
 //!   运行时对应的 TS 源位于 `packages/coding-agent/src/core/extensions/*.ts`。
 //!
-//! # Feature 门控（`ARCHITECTURE.md` §8 第 4、27 条）
+//! # Feature 门控（`docs/wiki/reference/ARCHITECTURE.md` §8 第 4、27 条）
 //!
 //! `runtime` 是唯一会把 rquickjs/oxc 拉进来的特性；没有它时本 crate 退化成
 //! `kiana-ext-api` 的再导出面（[`index`]），`cargo build -p kiana-extensions
@@ -491,7 +491,7 @@ mod assembly {
 
     /// 装配好的一“代”扩展 JS 运行时。
     ///
-    /// 一代 = 一个 `JsEngine` + 按 `spec/design-extension-runtime.md` §9.2 顺序安装的全部
+    /// 一代 = 一个 `JsEngine` + 按 `docs/wiki/reference/spec/design-extension-runtime.md` §9.2 顺序安装的全部
     /// shim、虚拟模块、扩展 API、上下文、派发与 UI 原生层。`/reload` 或会话替换等价于
     /// 销毁旧代、建立新代（§2.8）：[`ExtensionHost::reload`] 就是这么做的。最后一个克隆
     /// 释放时 `GenerationInner` 的 `Drop` 撤销全部线程本地登记，引擎随之销毁。

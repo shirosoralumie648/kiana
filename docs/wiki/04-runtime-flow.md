@@ -1,0 +1,101 @@
+# 进程启动与一次请求
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | CLI 启动、运行时组装、模式分发、Agent 请求、事件流和关闭清理 |
+| 负责维护者 | `kiana-coding-agent`、`kiana-session`、`kiana-server` 模块维护者 |
+| 最后核对 | 2026-12-15，核对个人 Work 团队入口和相关边界 |
+| 权威性 | 本页以当前 Rust 调用链为准；具体 CLI flags 以参数定义和 `kiana --help` 为准 |
+
+## 进程入口
+
+主入口位于 `crates/kiana-coding-agent/src/main.rs`。应用建立 current-thread Tokio runtime 和 `LocalSet`，然后进入库级 CLI 启动流程。使用 `LocalSet` 是因为扩展运行时和部分 session state 使用 `!Send` 类型。
+
+```text
+kiana main
+  → CLI bootstrap / 参数与环境整理
+  → 选择工作树、执行适用的迁移、加载初始设置
+  → SessionManager 打开或创建会话
+  → 工厂按会话目录处理信任、模型、资源、工具和扩展
+  → AgentSessionRuntime 与 AgentSession
+  → 按 AppMode 分发
+```
+
+上图描述需要创建会话的常规请求。排查启动问题时先判断进程走到哪一步。
+
+| 看到的现象 | 先看哪一段 | 分支与可观察结果 |
+| --- | --- | --- |
+| 只有帮助或版本信息 | [进程入口](../../crates/kiana-coding-agent/src/main.rs) | 单独的帮助和版本参数在创建 Tokio 运行时之前返回。组合参数中的帮助还可能收集扩展选项 |
+| 没有打开本地对话 | [顶层分派](../../crates/kiana-coding-agent/src/app/subcommands.rs) 和[引导流程](../../crates/kiana-coding-agent/src/app/bootstrap.rs) | 子命令可以提前返回。普通 ACP 请求把工厂交给编辑器适配层，等待工作区请求 |
+| 打开了已有的 Work | [会话选择](../../crates/kiana-coding-agent/src/app/session_selection.rs) | 显式选择、分叉、续接和命名会话优先。默认本地持久 Work 才按目录复用 `WorkspaceHome` |
+| 执行环境与启动目录不同 | [运行时工厂](../../crates/kiana-coding-agent/src/app/session_runtime.rs) | 工作树准备和会话恢复都可能影响实际目录。核对 `session_cwd` 以及该目录的信任和设置 |
+| 没出现全屏终端 | [输出分类](../../crates/kiana-coding-agent/src/app/startup_args.rs) 和[应用分派](../../crates/kiana-coding-agent/src/app/modes/application.rs) | 协议模式优先。非文本输出、打印参数或重定向都会影响交互判定。临时交互使用逐行输入，常规交互进入 Kiana 原生会话或工作台。Agent 默认使用普通屏幕 |
+
+`CliExit` 同时承载错误和提前结束。比如用户拒绝跨项目分叉时，命令可以返回 0，且没有进入模型请求。定位这类问题应同时核对退出码、诊断和是否创建了会话。
+
+## 模式分发
+
+| 模式 | 所有者 | 职责 |
+| --- | --- | --- |
+| Interactive Agent | `kiana-coding-agent` 的 `agent_tui` 和 `terminal_ui` | 进程内 RPC 接入会话，原生终端显示对话、工具和审批 |
+| 个人 Work 首页 | [交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs) → [work_tui](../../crates/kiana-coding-agent/src/app/work_tui/mod.rs) | `kiana work` 启动原生界面，个人会话处理管家消息，Office 调度团队。`/web` 共享当前会话 |
+| 浏览器工作台 | [个人工作台服务](../../crates/kiana-server/src/daemon/desk.rs) | `kiana work --web` 独立启动同一个人档案的回环服务并持有调度器 |
+| 经典 Work 和项目 Work | `agent_tui` | `kiana work --classic` 和 `kiana --app work` 保留已有焦点或打开对应 PM Home |
+| Print / JSON | `kiana-server` | 单次提示或流式事件输出 |
+| RPC | `kiana-server` | 供其他进程驱动会话的流协议入口 |
+| Daemon | `kiana-coding-agent`、session services | 无前台终端的计划任务与服务任务 |
+| ACP / Host | `kiana-host`、`kiana-server` | 适配外部编辑器与本机控制面协议 |
+
+显式 Work 缺少可持久化的账本时，应用分派返回退出码 2。打开目标失败时返回 1。这两个分支都发生在启动常规终端客户端之前。
+
+Interactive Agent 与 Work 分别由 `--app agent` 和 `--app work` 选择。它们具有独立入口，不是运行中切换同一聊天对象。启动细节见[产品模式](02-product-modes.md)与[终端 UI](09-terminal-ui.md)。
+
+## 一次模型请求
+
+```mermaid
+sequenceDiagram
+    actor User as 用户或集成客户端
+    participant UI as 终端/UI adapter
+    participant Session as AgentSession
+    participant Agent as Agent loop
+    participant Model as ModelRuntime/provider
+    participant Tool as 工具与权限管线
+    User->>UI: 提交消息
+    UI->>Session: prompt / RPC 命令
+    Session->>Agent: 追加输入并启动本轮
+    Agent->>Model: 模型请求
+    Model-->>Agent: 流式内容或工具调用
+    opt 模型请求工具
+      Agent->>Session: 工具调用
+      Session->>Tool: policy → approval → sandbox/execute
+      Tool-->>Session: 工具结果、拒绝或失败
+      Session-->>Agent: 工具结果事件
+      Agent->>Model: 后续模型请求
+    end
+    Agent-->>Session: AgentEvent 流
+    Session-->>UI: 事件、最终消息与运行状态
+    UI-->>User: 显示结果
+```
+
+每个箭头都必须有协议或类型边界。实时 UI 的进度、权限卡和最终响应是会话事件投影，不是第二套工具执行逻辑。
+
+## 会话与模型的所有权
+
+`AgentSession` 是执行门面，连接 `Agent`、`ModelRuntime`、`SessionManager`、资源、工具和监听器。`Agent` 拥有模型循环和内存中的事件状态。`SessionManager` 负责写入及恢复本地会话记录。Work 的持久工作状态由 Work Engine 管理，与会话聊天历史不是同一数据表或同一标识。
+
+上下文被转换为模型可用消息前，可能经过资源提示组装、上下文变换、压缩和工具可见性计算。模型不能直接决定 UI 权限；工具执行必须回到 session 的策略与授权链。
+
+## 流式和结束语义
+
+模型内容以事件流进入 Agent loop。单次工具结果可以晚于其他并行工具结果到达，但并入模型历史时遵守 Agent loop 为调用设置的顺序。取消、预算停止、模型流失败、工具拒绝和正常完成属于不同终态。
+
+调用方需要同时观察事件流与执行任务的错误/取消状态，不能假设没有终态消息就代表“仍在工作”。每个入口应在结束时完成事件流、关闭监听器、持久化最后状态并释放运行时资源。
+
+## 关闭和恢复
+
+- CLI 收到正常退出、用户取消或底层失败后都要调用 session/runtime 的清理路径。
+- 工具和 agent task 使用 `CancellationToken` 等明确取消信号。进程结束不能补造成功结果。
+- 持久化失败需对用户显式报错，避免把只在内存里的更改显示为已保存。
+- 恢复遵循会话格式和 Work 运行检查点。无法证明副作用是否发生时，保留不确定状态并要求查证。
+
+改动某入口时同时检查其 bootstrap、interactive/noninteractive 分发和 `dispose` 路径。

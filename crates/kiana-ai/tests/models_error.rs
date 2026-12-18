@@ -1,7 +1,7 @@
 //! `ModelsError` 的回归测试（review round 1 的 finding 8）。
 //!
 //! TS `utils/models-error.ts` 的六个 code、`name = "ModelsError"`、以及 `withCauseDetail`
-//! 的 `message` 拼接规则（`spec/ai-auth.md:93`、`spec/ai-core.md:1190`）。
+//! 的 `message` 拼接规则（`docs/wiki/reference/spec/ai-auth.md:93`、`docs/wiki/reference/spec/ai-core.md:1190`）。
 
 use kiana_ai::error::{ModelsError, ModelsErrorCode};
 

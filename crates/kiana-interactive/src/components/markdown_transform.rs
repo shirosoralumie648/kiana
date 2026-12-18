@@ -4,7 +4,7 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/markdown-transform.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`create_markdown_transform`]：生成 `Markdown` 的 transform 回调。
 //!
@@ -26,15 +26,7 @@
 //!
 //! TS 在每个 transformer 外层 `try/catch`，抛异常时保留该步之前的文本并继续。Rust 的
 //! transformer 是不可失败的闭包（扩展桥会把 JS 异常转成返回值），所以这里只处理 Rust
-//! transformer 真 panic 的情况。两个 thread-local 深度计数器与宿主 panic hook 协作：
-//!
-//! * [`catch_unwind_silent`] / [`catch_unwind_guarded`] 在调用期间递增各自的计数；
-//! * 本文件安装的静默 hook 只在静默计数大于 0 时跳过默认报告；
-//! * 宿主 hook（`interactive_mode/lifecycle.rs`）用 `panics_are_guarded` 判断 panic 是否
-//!   已被捕获，是则交回上一个 hook，不当作未捕获异常处理。
-//!
-//! 两个 hook 都查询同一组线程局部标记、未命中时转调 `previous`，因此安装先后不影响受保
-//! 护区间的输出行为。注意 hook 是进程级且只安装一次，安装后不会卸载。
+//! transformer 的 panic。静默捕获由线程局部计数器控制，其他线程保持原有的报告行为。
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
@@ -43,38 +35,17 @@ use std::sync::{Arc, Once};
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformContext, MarkdownTransformer};
 use kiana_tui::components::markdown::TransformFn;
 
-// 用深度计数而不是布尔值，嵌套保护区退出时不会把外层保护误清掉。两个计数器分开，
-// 因为静默 hook 只关心静默区间，而宿主 hook 关心两者。
 thread_local! {
     /// 当前线程处于 [`catch_unwind_silent`] 保护中的嵌套深度。
     static SILENCED_PANICS: Cell<usize> = const { Cell::new(0) };
-    /// 当前线程处于任意 [`catch_unwind_guarded`] 保护中的嵌套深度。
-    static GUARDED_PANICS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// 当前线程的 panic 是否会被调用方 `catch_unwind` 捕获（不是 Node 的
-/// `uncaughtException`）。宿主 panic hook 用它避免把 `try/catch` 语义的受保护调用当成崩溃。
-///
-/// 任一种受保护深度大于 0 就返回 `true`：静默与保留输出的两种保护区都算“已捕获”。
-/// 只反映**当前线程**，因为计数器是 `thread_local`。
-pub(crate) fn panics_are_guarded() -> bool {
-    SILENCED_PANICS.with(|depth| depth.get() > 0) || GUARDED_PANICS.with(|depth| depth.get() > 0)
-}
-
-/// 标记"panic 会被捕获"的 `catch_unwind`：保留默认 panic 输出，只让宿主 panic hook 跳过
-/// 未捕获异常处理。
-///
-/// 与 [`catch_unwind_silent`] 的区别：**不**安装静默 hook、**不**抑制 stderr 输出，适合
-/// “panic 是预期内的能力探测”场景（例如在没有 `LocalSet` 时 `spawn_local` 会 panic，
-/// 调用方只想据此降级，但仍希望看到默认报告）。返回值与 `std::panic::catch_unwind` 相同。
+/// 在保留原有 panic 报告的同时，允许组件从异常中恢复。
 pub fn catch_unwind_guarded<F, R>(f: F) -> std::thread::Result<R>
 where
     F: FnOnce() -> R + UnwindSafe,
 {
-    GUARDED_PANICS.with(|depth| depth.set(depth.get() + 1));
-    let result = catch_unwind(f);
-    GUARDED_PANICS.with(|depth| depth.set(depth.get() - 1));
-    result
+    catch_unwind(f)
 }
 
 static INSTALL_SILENT_HOOK: Once = Once::new();

@@ -1,3 +1,5 @@
+//! 处理模型输出里常见的 Markdown 围栏和非标准标识符，供显式选择宽松解析的入口使用。
+
 use super::super::prefix::is_whitespace;
 use super::{Edits, Repair};
 

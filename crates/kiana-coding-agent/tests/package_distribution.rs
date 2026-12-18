@@ -1,4 +1,4 @@
-//! `test/package-distribution.test.ts` 的 Rust 适配（`ARCHITECTURE.md` §8 G5.2）。
+//! `test/package-distribution.test.ts` 的 Rust 适配（`docs/wiki/reference/ARCHITECTURE.md` §8 G5.2）。
 //!
 //! TS 断言 npm 包的 `bin`/`main`/`exports` 布局；Rust 版是纯二进制，不发布 npm 包，因此
 //! 改为断言：

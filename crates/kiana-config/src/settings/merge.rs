@@ -460,6 +460,7 @@ impl_settings_merge!(Settings {
     fullscreen_wheel_scroll_lines: "fullscreenWheelScrollLines": (scalar),
     shell: "shell": (raw_object),
     background: "background": (raw_object),
+    work_engagement: "workEngagement": (raw_object),
     disable_all_hooks: "disableAllHooks": (scalar),
     hooks_require_approval: "hooksRequireApproval": (scalar),
     hook_trust: "hookTrust": (scalar),

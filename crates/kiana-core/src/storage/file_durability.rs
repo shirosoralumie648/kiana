@@ -77,20 +77,31 @@ pub(crate) fn is_path_link(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// A concurrent fork can hold another descriptor until the child execs.
+/// Release the advisory lock at the end of the transaction even in that gap.
+#[derive(Debug)]
+pub(crate) struct WriterLease(File);
+
+impl Drop for WriterLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Synchronous callers on an executor thread cannot yield during contention.
-pub(crate) fn lock_file(file: File) -> io::Result<File> {
+pub(crate) fn lock_file(file: File) -> io::Result<WriterLease> {
     if tokio::runtime::Handle::try_current().is_ok() {
         file.try_lock()?;
-        return Ok(file);
+        return Ok(WriterLease(file));
     }
     lock_file_blocking(file)
 }
 
-pub(crate) fn lock_file_blocking(file: File) -> io::Result<File> {
+pub(crate) fn lock_file_blocking(file: File) -> io::Result<WriterLease> {
     let mut retry = LockRetry::new();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(WriterLease(file)),
             Err(fs::TryLockError::Error(error)) => return Err(error),
             Err(fs::TryLockError::WouldBlock) => std::thread::sleep(retry.next_delay()?),
         }
@@ -245,6 +256,24 @@ mod tests {
         .unwrap();
         assert_eq!(synced, [temp.path(), parent.as_path()]);
         assert!(target.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_writer_lease_releases_even_with_a_duplicate_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("writer.lock");
+        let writer = open_lock(&path).unwrap();
+        let inherited = writer.try_clone().unwrap();
+        let lease = lock_file(writer).unwrap();
+        let contender = open_lock(&path).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(lease);
+        contender.try_lock().unwrap();
+        drop(inherited);
     }
 
     #[test]

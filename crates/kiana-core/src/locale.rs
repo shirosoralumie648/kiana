@@ -12,7 +12,7 @@ pub use collation::{
 };
 
 // ============================================================================
-// localeCompare（ARCHITECTURE.md §6.4 / §8 第 27 条）
+// localeCompare（docs/wiki/reference/ARCHITECTURE.md §6.4 / §8 第 27 条）
 // ============================================================================
 //
 // TS 的 `a.localeCompare(b)` 使用 **运行时默认 locale** 的 collation。Node 26（ICU 78.3）的

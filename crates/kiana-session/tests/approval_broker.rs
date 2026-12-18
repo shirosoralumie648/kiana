@@ -105,6 +105,16 @@ async fn approved_worker_continues_the_same_run_and_executes_once() {
                 listed.contains(&record.approval_id) && listed.contains("pending"),
                 "approvals output: {listed}"
             );
+            let activity =
+                execute_headless(&harness.session, &format!("/work runs {}", record.work_id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                activity.contains("pending=1") && activity.contains("approved=0"),
+                "{activity}"
+            );
+            assert!(!activity.contains("/etc/hostname"), "{activity}");
             let output = execute_headless(
                 &harness.session,
                 &format!("/work approve {}", record.approval_id),
@@ -135,6 +145,25 @@ async fn approved_worker_continues_the_same_run_and_executes_once() {
             .await
             .expect("runs");
         assert_eq!(runs.len(), 1, "approval must not create a continuation Run");
+        let activity =
+            execute_headless(&harness.session, &format!("/work runs {}", record.work_id))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            activity.contains("approved=1") && activity.contains("pending=0"),
+            "{activity}"
+        );
+        assert!(
+            activity.contains(&record.run_id)
+                && activity.contains("tools=1")
+                && activity.contains("read · succeeded"),
+            "{activity}"
+        );
+        assert!(
+            !activity.contains("approved result") && !activity.contains("/etc/hostname"),
+            "{activity}"
+        );
 
         // 同一审批的后续拒绝不改变 first-wins 决定。
         let again = harness
@@ -183,7 +212,10 @@ async fn denied_worker_fails_the_same_run_without_executing_the_tool() {
 
         let work = harness.session.spawn_named_subagent_with_work(
             "general-purpose",
-            SubagentRuntimeOptions::default(),
+            SubagentRuntimeOptions {
+                pm_assignment: true,
+                ..Default::default()
+            },
             "write outside the workspace".to_string(),
             None,
             work_options,
@@ -207,10 +239,27 @@ async fn denied_worker_fails_the_same_run_without_executing_the_tool() {
             !target.exists(),
             "denied tool must not execute its side effect"
         );
-        assert!(matches!(
-            outcome.result.terminal,
-            WorkTerminal::Failed { .. }
+        assert!(
+            outcome.store_error.is_none(),
+            "a denial must finish the run exactly once: {:?}",
+            outcome.store_error
+        );
+        assert!(matches!(&outcome.result.terminal,
+            WorkTerminal::Failed { stop_reason: Some(reason), .. } if reason == "permission_denied"
         ));
+        let activity =
+            execute_headless(&harness.session, &format!("/work runs {}", record.work_id))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            activity.contains("denied=1") && activity.contains("stop=permission_denied"),
+            "{activity}"
+        );
+        assert!(
+            !activity.contains("user said no") && !activity.contains("denied-side-effect"),
+            "{activity}"
+        );
         assert_eq!(
             outcome.result.run_id.as_ref().map(|run| run.0.clone()),
             Some(record.run_id.clone())

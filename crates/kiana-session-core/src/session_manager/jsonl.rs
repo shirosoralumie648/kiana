@@ -115,7 +115,7 @@ pub(super) fn incomplete_utf8_suffix_len(bytes: &[u8]) -> usize {
 ///
 /// **不修改文件**。TS 会在读取时给缺少末尾换行的文件补 `\n`；本实现把该修复推迟到
 /// 持 writer lease 的 append 路径（写前检查末字节），避免读路径在无锁情况下写文件。
-/// 行为差异见 `docs/implementation/kiana-v1/ARCHITECTURE-ADR.md` ADR-002。
+/// 行为差异见 `docs/wiki/reference/implementation/ARCHITECTURE-ADR.md` ADR-002。
 ///
 /// TS: `session-manager.ts#loadEntriesFromFile`
 pub fn load_entries_from_file(file_path: &str) -> Result<Vec<FileEntry>, SessionManagerError> {

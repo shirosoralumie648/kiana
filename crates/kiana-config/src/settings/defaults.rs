@@ -11,7 +11,7 @@
 //! [`SettingsDefaults::to_settings`]；该值的序列化键序是 `settings.rs` 的字段声明顺序
 //! （§2.8.3），不是 TS source 顺序（§2.7）。§2.7 的顺序只影响源码可读性：仓库里没有
 //! 任何测试或生成脚本依赖 `SETTINGS_DEFAULTS` 的序列化字节序（4 个 JSON Schema 产物
-//! 属于阶段 8，`ARCHITECTURE.md` §8.25）。
+//! 属于阶段 8，`docs/wiki/reference/ARCHITECTURE.md` §8.25）。
 //!
 //! # 调用方
 //!

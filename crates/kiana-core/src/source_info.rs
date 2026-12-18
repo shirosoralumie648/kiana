@@ -1,6 +1,6 @@
 //! `core/source-info.ts` 的**完整纯函数面**（`kiana-core` 持有，`kiana-resources` 只再导出）。
 //!
-//! 归属理由（`ARCHITECTURE.md` §3.5）：`SourceInfo` / `SourceScope` / `SourceOrigin` /
+//! 归属理由（`docs/wiki/reference/ARCHITECTURE.md` §3.5）：`SourceInfo` / `SourceScope` / `SourceOrigin` /
 //! `PathMetadata` / `BUILTIN_PATH_PREFIX` 与 `create*SourceInfo` / `getSyntheticPathSource` /
 //! `isSyntheticPath` 的读者分布在 `kiana-tui::theme`（L6）、`kiana-ext-api`（L7）、`kiana-extensions`（L9）
 //! 与 `kiana-resources`（L10）。若定义在 `kiana-resources`，上述 crate 都会反向依赖它，DAG 立刻成环；
@@ -62,7 +62,7 @@ pub enum SourceOrigin {
 
 /// 一个资源的来源信息。TS: `source-info.ts#SourceInfo`。
 ///
-/// 字段顺序与 TS 接口声明一致（`ARCHITECTURE.md` §4.3 第 3 条）：`path`、`source`、`scope`、
+/// 字段顺序与 TS 接口声明一致（`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 3 条）：`path`、`source`、`scope`、
 /// `origin`、`baseDir`。`path` 是 `String` 而非 `PathBuf`：合成路径（`builtin:read`、
 /// `<inline:foo>`）不是文件系统路径。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

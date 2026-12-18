@@ -1,4 +1,4 @@
-//! `oauth/types.ts`：OAuth 元数据的结构化校验（`spec/telemetry-mcp.md` §18.1）。
+//! `oauth/types.ts`：OAuth 元数据的结构化校验（`docs/wiki/reference/spec/telemetry-mcp.md` §18.1）。
 //!
 //! TS 源：`packages/mcp/src/oauth/types.ts`
 //! （改编自 `modelcontextprotocol/typescript-sdk` v1.29.0，MIT，见模块底部的许可声明）。
@@ -30,7 +30,7 @@
 //!   超长数字串→非有限→`Invalid expires_in`；`null`/`""` 是缺省（不是 `Number(null) === 0`）。
 //! - 数字字段用 `typeof === "number"` 判定，非数字（含 `null`、数字字符串）→ 省略。
 //!
-//! # 已知的被迫偏差（`ARCHITECTURE.md` §8 第 31、32 条）
+//! # 已知的被迫偏差（`docs/wiki/reference/ARCHITECTURE.md` §8 第 31、32 条）
 //!
 //! TS 的 `JSON.parse` 能表示 `Infinity`（`1e400`）与孤立代理项；`serde_json::Value` 不能。
 //! `kiana_json::js_parse::parse` 按架构决策把它们落成 `Value::Null` 与 U+FFFD，因此本模块在
@@ -42,7 +42,7 @@
 //!   → 键保留（`Infinity` 序列化成 `null`）；Rust 收到 `null` → `typeof` 不是 number，键被删除。
 //! - 字符串值里的孤立代理项：TS 原样往返成 `"\ud800"`，Rust 得到 `"\u{FFFD}"`。
 //!
-//! 三者都要改 §4.9 的数字/字符串契约才能消除，见 `ARCHITECTURE.md` §8 第 31、32 条与回归测试
+//! 三者都要改 §4.9 的数字/字符串契约才能消除，见 `docs/wiki/reference/ARCHITECTURE.md` §8 第 31、32 条与回归测试
 //! `non_finite_numbers_and_lone_surrogates_follow_the_forced_deviations`。
 //!
 //! # 不进入包根导出（§30.1）
@@ -86,7 +86,7 @@
 //! `crates/kiana-mcp/tests/oauth_core.rs` 用 TS 参照实现（Node 26）生成的黄金向量
 //! （`crates/kiana-mcp/tests/fixtures/oauth_types_golden.json` 与
 //! `oauth_types_fuzz_golden.json`）逐字比较四个 `parse_*` 的 JSON 输出与错误消息；
-//! 本文件的单元测试另外锁定错误优先级与 `ARCHITECTURE.md` §8 的被迫偏差。改动解析逻辑时
+//! 本文件的单元测试另外锁定错误优先级与 `docs/wiki/reference/ARCHITECTURE.md` §8 的被迫偏差。改动解析逻辑时
 //! 两处都必须通过，不能只更新其中一边。
 
 use serde::{Deserialize, Serialize};
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(parsed.redirect_uris(), Some(Vec::new()));
     }
 
-    /// `ARCHITECTURE.md` §8 第 31/32 条的两处**被迫**偏差在本模块的落点。
+    /// `docs/wiki/reference/ARCHITECTURE.md` §8 第 31/32 条的两处**被迫**偏差在本模块的落点。
     ///
     /// TS 的 `JSON.parse` 保留 `Infinity`（`1e400`）与孤立代理项（`"\ud800"`）；Rust 的
     /// `serde_json::Value` 表示不了它们，`kiana_json::js_parse::parse` 按架构决策分别落成
@@ -1108,7 +1108,7 @@ mod tests {
     ///    `Infinity`（`JSON.stringify` 写出 `null`）；Rust 看到 `null` → 键被 `compact` 删除。
     ///
     /// 字符串里的孤立代理项在 TS 里原样往返为 `"\ud800"`，Rust 往返成 `"\uFFFD"`。
-    /// 三者都无法在 `Value` 里补回来（要改 §4.9 的数字/字符串契约），见 `ARCHITECTURE.md`
+    /// 三者都无法在 `Value` 里补回来（要改 §4.9 的数字/字符串契约），见 `docs/wiki/reference/ARCHITECTURE.md`
     /// §8 第 31、32 条。
     #[test]
     fn non_finite_numbers_and_lone_surrogates_follow_the_forced_deviations() {

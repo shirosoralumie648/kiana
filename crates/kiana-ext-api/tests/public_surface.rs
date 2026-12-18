@@ -1,7 +1,7 @@
 //! 编译期可达性测试：`types.ts` 的 186 个公开名字在 `kiana_ext_api::` 与
 //! `kiana_ext_api::<module>::` 两个路径上都可解析；并钉住对象安全与 [`ExtensionApi`] 的 33 个成员。
 //!
-//! `ARCHITECTURE.md` §4.8 规则 9：每个 crate 的公开 API 至少被一个测试触达。本文件用
+//! `docs/wiki/reference/ARCHITECTURE.md` §4.8 规则 9：每个 crate 的公开 API 至少被一个测试触达。本文件用
 //! “导入全部名字”的方式满足该规则；导入后不实际使用，因此允许 `unused_imports`
 //! （局部例外，理由即本文件的唯一目的）。
 

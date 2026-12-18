@@ -1,3 +1,5 @@
+//! 把规划模式和权限参数投影到本次会话。无头规划使用建议模式，MCP 另需解析宿主的沙箱配置。
+
 use crate::cli::args::{Args, planning_mode_from_env};
 use kiana_config::settings::diagnostics::DiagnosticKind;
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource};

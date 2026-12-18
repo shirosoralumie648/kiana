@@ -1,6 +1,6 @@
 //! 编译期契约：上下文 trait 的成员集合被完整实现钉住。
 //!
-//! `spec/ca-extensions.md` §8.8 A3 要求 `ExtensionContext` 的 **18 个成员**、以及
+//! `docs/wiki/reference/spec/ca-extensions.md` §8.8 A3 要求 `ExtensionContext` 的 **18 个成员**、以及
 //! `ExtensionToolContext`（+2）、`ExtensionCommandContext`（+6）、`ReplacedSessionContext`（+2）
 //! 与 TS 一一对应。这里给出一个覆盖全部成员的最小 mock：向任一 trait 增加**必填**成员都会让
 //! 本文件无法编译，因此成员集合（而不只是对象安全）被编译器钉住。

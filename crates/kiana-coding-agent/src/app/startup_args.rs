@@ -1,3 +1,5 @@
+//! 解析启动参数与输入来源，校验互斥选项。在会话初始化前确定输出协议和工作树目录。
+
 use super::mcp_permissions::McpPermissionSession;
 use super::permissions::apply_planning_overrides;
 use super::support::js_truthy;
@@ -284,11 +286,8 @@ pub(super) fn prepare_startup_mode(
     })
 }
 
-/// `resolveAppMode(parsed, stdinIsTTY, stdoutIsTTY)`。
-///
-/// 优先级：`--mode rpc` > `--mode json` > `--print` 或任一标准流不是 TTY > 交互。
-/// TTY 判定由调用方传入，便于测试；stdin 或 stdout 任一被重定向都会退化为非交互的
-/// 打印模式（stdin 重定向还可能带初始消息，见第 33 步）。
+/// RPC 与 ACP 共用启动期协议分类。其余请求优先看生效的输出格式。
+/// 只有文本输出、未要求无头运行且两端都连接终端时才进入交互模式。
 pub(super) fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> AppMode {
     if matches!(parsed.mode, Some(Mode::Rpc | Mode::Acp)) {
         return AppMode::Rpc;

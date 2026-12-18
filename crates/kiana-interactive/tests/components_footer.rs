@@ -20,6 +20,7 @@ use kiana_session_core::session_manager::{
     ReadonlySessionManager, SessionEntry, SessionHeader, SessionManager, SessionProjection,
     SessionTreeNode,
 };
+use kiana_tui::theme::{THEME, TerminalColorMode, ThemeColor};
 use kiana_tui::tui::Component;
 
 use kiana_interactive::components::footer::{
@@ -331,7 +332,26 @@ fn golden(key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("missing golden {key}"))
         .iter()
-        .map(|line| line.as_str().unwrap().to_string())
+        .map(|line| {
+            let text = line.as_str().unwrap();
+            // The fixture uses the dark theme's truecolor codes. Adapt only
+            // the expected palette. Compare the rendered bytes without stripping
+            // them, including the absence of escapes with NO_COLOR.
+            match TerminalColorMode::from_environment() {
+                TerminalColorMode::NoColor => strip(text),
+                TerminalColorMode::Truecolor => text.to_owned(),
+                _ if !text.contains('\x1b') => text.to_owned(),
+                TerminalColorMode::Ansi16 | TerminalColorMode::Palette256 => text
+                    .replace(
+                        "\x1b[38;2;126;136;142m",
+                        &THEME.get_fg_ansi(ThemeColor::Dim).unwrap(),
+                    )
+                    .replace(
+                        "\x1b[38;2;234;127;129m",
+                        &THEME.get_fg_ansi(ThemeColor::Error).unwrap(),
+                    ),
+            }
+        })
         .collect()
 }
 
@@ -636,11 +656,20 @@ fn each_permission_mode_appends_text_and_color() {
     kiana_tui::theme::init_theme(Some("dark"), false);
     let (session, _manager) = create_session(SessionOptions::default());
     let mut footer = FooterComponent::from_parts(session, footer_data(1));
-    for (mode, text) in [
-        (PermissionMode::ReadOnly, "read-only"),
-        (PermissionMode::Default, "default"),
-        (PermissionMode::AcceptEdits, "accept-edits"),
-        (PermissionMode::BypassPermissions, "bypass"),
+    for (mode, text, color) in [
+        (PermissionMode::ReadOnly, "read-only", ThemeColor::Success),
+        (PermissionMode::Workspace, "workspace", ThemeColor::Accent),
+        (PermissionMode::Default, "default", ThemeColor::Dim),
+        (
+            PermissionMode::AcceptEdits,
+            "accept-edits",
+            ThemeColor::Warning,
+        ),
+        (
+            PermissionMode::BypassPermissions,
+            "bypass",
+            ThemeColor::Error,
+        ),
     ] {
         footer.set_permission_mode(Some(mode));
         assert_eq!(footer.permission_mode(), Some(mode));
@@ -650,11 +679,19 @@ fn each_permission_mode_appends_text_and_color() {
             visible.ends_with(&format!(" • {text}")),
             "missing mode segment {text:?} in {visible:?}"
         );
-        // 原始行带主题转义（颜色或加粗），保证不是纯文本段。
-        assert!(
-            line.contains('\x1b'),
-            "mode segment should be styled: {line:?}"
-        );
+        // Bypass keeps its bold warning even when color is disabled.
+        let label = if mode == PermissionMode::BypassPermissions {
+            "\x1b[1mbypass\x1b[22m"
+        } else {
+            text
+        };
+        if TerminalColorMode::from_environment().allows_color() {
+            let prefix = THEME.get_fg_ansi(color).unwrap();
+            assert!(!prefix.is_empty());
+            assert!(line.contains(&format!("{prefix}{label}")), "{line:?}");
+        } else {
+            assert_eq!(line, visible.strip_suffix(text).unwrap().to_owned() + label);
+        }
     }
     footer.set_permission_mode(None);
     assert!(!strip(&footer.render(120)[1]).contains(" • read-only"));

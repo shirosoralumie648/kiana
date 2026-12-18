@@ -5,8 +5,7 @@
 //!
 //! # 调用方与数据流
 //!
-//! 唯一的生产入口是 `interactive_mode/commands/thinking.rs` 的 `show_thinking_selector`
-//! （`/thinking` 无参数分支）：宿主传入会话当前等级、**当前模型可用**的等级集合、settings
+//! 宿主传入会话当前等级、当前模型可用的等级集合、settings
 //! 的默认等级与三个回调。可用集合在构造时被 clone 进组件（`all_items`），是打开瞬间的
 //! 快照——会话中途切换模型不会刷新已打开的选择器。
 //!

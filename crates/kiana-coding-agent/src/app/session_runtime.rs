@@ -1,22 +1,24 @@
+//! Assemble a CLI session from the resolved project, trust, model and permission settings.
+//! The factory also runs on session navigation. Keep credentials and permission overrides
+//! scoped to the newly constructed session and surface initialization failures to the caller.
+
+mod legacy_work;
+mod models;
+
 use super::mcp_permissions::{McpPermissionSession, attach_mcp_permission_tool};
 use super::permissions::{
     HEADLESS_PLAN_WARNING, apply_cli_permission_overrides, legacy_settings_plan_diagnostic,
     should_start_in_plan_mode,
 };
-use super::runtime_models::{
-    BuiltSessionOptions, TemporaryApiKey, build_session_options, resolve_runtime_model_scope,
-};
+use super::runtime_models::{BuiltSessionOptions, TemporaryApiKey};
 use super::runtime_project::{RuntimeProject, prepare_runtime_project};
 use super::runtime_services::{RuntimeIntegrations, load_runtime_services, session_ide_runtime};
-use super::support::{js_truthy, lock_diagnostics, settings_diagnostics_to_runtime};
+use super::support::{lock_diagnostics, settings_diagnostics_to_runtime};
 use crate::cli::args::Args;
 use crate::cli::project_trust::{should_warn_untrusted_project, warn_untrusted_project};
 use crate::cli::setup::{Output, Style};
-use crate::ephemeral::{SecretString, clear_credential};
-use kiana_ai::auth::types::{ApiKeyCredential, AuthOperationOptions, Credential, CredentialStore};
-use kiana_ai::models::ModelsRefreshOptions;
+use kiana_ai::auth::types::CredentialStore;
 use kiana_ai::utils::abort::AbortScope;
-use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::diagnostics::{DiagnosticKind, collect_settings_diagnostics};
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayersError};
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
@@ -77,16 +79,20 @@ pub(super) struct CreateRuntimeCaptures {
 pub(super) type IdeRuntimes =
     Arc<Mutex<HashMap<String, (IdeSettings, Weak<crate::ide::IdeRuntime>)>>>;
 
-/// Local interactive and server sessions default to checkpoints and durable Work receipts.
+/// A local Work application or server has a persistent notification channel.
+/// A standalone Agent keeps its prior opt-in background policy.
 pub fn default_interactive_continuity(
     app_mode: AppMode,
-    serve: bool,
+    work_host: bool,
     help: bool,
     has_list_models: bool,
     agent_dir: &Path,
 ) -> Option<kiana_session::continuity::ContinuityOptions> {
-    ((app_mode == AppMode::Interactive || serve) && !help && !has_list_models).then(|| {
-        kiana_session::continuity::ContinuityOptions::local_host(agent_dir.join("continuity"))
+    ((app_mode == AppMode::Interactive || work_host) && !help && !has_list_models).then(|| {
+        let mut options =
+            kiana_session::continuity::ContinuityOptions::local_host(agent_dir.join("continuity"));
+        options.background = work_host;
+        options
     })
 }
 
@@ -137,45 +143,14 @@ pub(super) async fn create_runtime_factory(
         legacy_settings_diagnostic,
         &cwd,
     );
-    let scoped_models = resolve_runtime_model_scope(
-        &captures.parsed,
-        &settings_manager,
+    let mut built = models::session_models(
+        &captures,
         &model_runtime,
-        &captures.output,
+        &settings_manager,
+        !session_manager.build_session_context().messages.is_empty(),
     )
     .await?;
-    // 阶段 6：决定会话的模型/思考级别/工具过滤（规则见 `build_session_options`），并把
-    // 它产生的诊断并入列表。`has_existing_session` 以“会话上下文是否已有消息”判断。
-    let has_existing_session = !session_manager.build_session_context().messages.is_empty();
-    let inline_api_key = captures
-        .temporary_api_key
-        .as_ref()
-        .map(|key| key.as_str())
-        .or(captures.parsed.api_key.as_deref())
-        .and_then(|key| js_truthy(Some(key)));
-    let mut built = build_session_options(
-        &captures.parsed,
-        &scoped_models,
-        has_existing_session,
-        inline_api_key.is_some(),
-        &model_runtime,
-        &settings_manager,
-    );
     diagnostics.append(&mut built.diagnostics);
-
-    // 阶段 7：`--api-key` 只能设置到已经选出的模型上；没有模型时只产生一条错误诊断，
-    // 不会设置任何密钥。
-    if let Some(api_key) = inline_api_key {
-        match built.model.as_ref() {
-            None => diagnostics.push(AgentSessionRuntimeDiagnostic::new(
-                DiagnosticKind::Error,
-                "--api-key requires a model to be specified via --model, --provider/--model, or --models",
-            )),
-            Some(model) => {
-                set_inline_api_key(&model_runtime, captures.temporary_credentials.as_deref(), &model.provider, api_key).await?;
-            }
-        }
-    }
 
     let result = create_runtime_session(RuntimeSessionOptions {
         captures,
@@ -192,47 +167,6 @@ pub(super) async fn create_runtime_factory(
     })
     .await?;
     Ok(result)
-}
-
-async fn set_inline_api_key(
-    runtime: &ModelRuntime,
-    temporary_store: Option<&dyn CredentialStore>,
-    provider: &str,
-    api_key: &str,
-) -> Result<(), AgentSessionRuntimeError> {
-    let options = AuthOperationOptions::default();
-    let Some(store) = temporary_store else {
-        return runtime
-            .set_runtime_api_key(provider, api_key, options)
-            .await
-            .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()));
-    };
-    let key = SecretString::from(api_key.to_owned());
-    let saved = store
-        .modify(
-            provider,
-            Box::new(move |previous| {
-                previous.into_iter().for_each(clear_credential);
-                Box::pin(async move {
-                    Ok(Some(Credential::ApiKey(ApiKeyCredential {
-                        key: Some(key.into_inner()),
-                        ..Default::default()
-                    })))
-                })
-            }),
-            options,
-        )
-        .await
-        .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
-    saved.into_iter().for_each(clear_credential);
-    runtime
-        .refresh(ModelsRefreshOptions {
-            allow_network: Some(false),
-            ..Default::default()
-        })
-        .await
-        .map(|_| ())
-        .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))
 }
 
 struct SessionPlanning {
@@ -418,17 +352,8 @@ async fn create_runtime_session(
             .await?;
     let (ide_runtime, git_status_snapshot) =
         runtime_workspace_integrations(&captures, &cwd, &settings_manager, &integrations).await;
-    let continuity_default = if captures.parsed.ephemeral || captures.parsed.remote.is_some() {
-        None
-    } else {
-        default_interactive_continuity(
-            captures.app_mode,
-            captures.parsed.serve,
-            captures.parsed.help,
-            captures.parsed.list_models.is_some(),
-            Path::new(&agent_dir),
-        )
-    };
+    let continuity_default =
+        legacy_work::prepare_continuity(&captures, &agent_dir, &settings_manager, &session_manager);
     let created = create_agent_session_from_services_with_continuity_default(
         CreateAgentSessionFromServicesOptions {
             services,

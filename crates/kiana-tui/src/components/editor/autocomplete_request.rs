@@ -219,6 +219,15 @@ impl Editor {
         });
     }
 
+    /// 普通补全只在斜杠命令或触发词仍位于光标处时有效。
+    fn has_autocomplete_context(&self) -> bool {
+        let Some(line) = self.state.lines.get(self.state.cursor_line) else {
+            return false;
+        };
+        let before = utf16_prefix(line, self.state.cursor_col);
+        self.is_in_slash_command_context(&before) || self.matches_trigger_pattern(&before)
+    }
+
     /// `requestAutocomplete(options)`。
     ///
     /// 执行顺序如下，顺序本身影响结果：
@@ -294,6 +303,13 @@ impl Editor {
     /// [`CancellationToken`] 传给 provider 的 `get_suggestions`。
     fn start_autocomplete_request(&mut self, start_token: u64, options: RequestOptions) -> bool {
         if start_token != self.autocomplete_start_token || !self.has_provider() {
+            return false;
+        }
+
+        // 防抖期间可能已经输入了整句（例如“工作 #1，完成。”）。不能让旧请求
+        // 把末尾分隔符当作空路径前缀，否则 Enter 会插入当前目录的首个候选。
+        if !options.force && !options.explicit_tab && !self.has_autocomplete_context() {
+            self.cancel_autocomplete();
             return false;
         }
 
@@ -558,13 +574,18 @@ impl Editor {
 
     /// `updateAutocomplete()`。
     ///
-    /// 菜单未显示或 provider 不可用时 no-op；否则用当前文本重新 `requestAutocomplete`，
+    /// 菜单未显示或 provider 不可用时 no-op；离开触发词时立即关闭普通菜单。
+    /// 其余情况用当前文本重新 `requestAutocomplete`，
     /// `force` 沿用当前菜单状态（`Force` 菜单在继续输入时仍走强制文件补全语义）。
     pub(super) fn update_autocomplete(&mut self) {
         let Some(state) = self.autocomplete_state else {
             return;
         };
         if !self.provider_available() {
+            return;
+        }
+        if state == AutocompleteState::Regular && !self.has_autocomplete_context() {
+            self.cancel_autocomplete();
             return;
         }
         self.request_autocomplete(RequestOptions {

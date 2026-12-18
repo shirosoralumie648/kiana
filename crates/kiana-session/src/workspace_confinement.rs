@@ -1,9 +1,12 @@
+//! 为工作区保存根目录身份，并用它判断路径和命令是否仍属于当前允许的空间。
+
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 
 use kiana_policy::PermissionRequest;
 
 pub(crate) const SPACE_PATH_DENIAL: &str = "Permission denied: path leaves the authorized Space";
+pub(crate) const SPACE_COMMAND_DENIAL: &str = "Permission denied: the Host cannot verify that this command stays within the authorized Space. No approval was requested.";
 
 #[derive(Clone)]
 pub(crate) struct WorkspaceConfinement {
@@ -30,26 +33,33 @@ impl WorkspaceConfinement {
     }
 
     pub(crate) fn allows(&self, request: &PermissionRequest) -> bool {
+        self.refusal(request).is_none()
+    }
+
+    /// A command with unknown effects cannot be granted by a UI decision.
+    /// Distinguish that uncertainty from an actual out-of-Space path.
+    pub(crate) fn refusal(&self, request: &PermissionRequest) -> Option<&'static str> {
         if request.analysis_incomplete && request.command.is_some() {
-            return false;
+            return Some(SPACE_COMMAND_DENIAL);
         }
         if request.builtin
             && request.tool_name == "read"
             && let Some(path) = request.args["path"].as_str()
         {
             let Some(cwd) = request.cwd.to_str() else {
-                return false;
+                return Some(SPACE_PATH_DENIAL);
             };
             if !self.contains(&kiana_tools::path_utils::resolve_read_path(path, cwd)) {
-                return false;
+                return Some(SPACE_PATH_DENIAL);
             }
         }
-        self.contains(&request.cwd)
+        let allowed = self.contains(&request.cwd)
             && request
                 .paths
                 .iter()
                 .chain(&request.read_paths)
-                .all(|path| self.contains(path))
+                .all(|path| self.contains(path));
+        (!allowed).then_some(SPACE_PATH_DENIAL)
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {

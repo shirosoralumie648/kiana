@@ -2,8 +2,8 @@
 //! `src/{native-module-path.ts,native-platform.ts,native-modifiers.ts}` 的 Rust 等价物。
 //!
 //! TS 侧通过 N-API 动态加载 `.node` 预编译产物；Rust 是单一二进制，不需要模块加载器，
-//! 平台后端改为 `#[cfg]` + 可选 feature 编译进 crate（决策见 `ARCHITECTURE.md` §8 第 17 条与
-//! `spec/GAPS.md` G1.5 的方案 (a)）。
+//! 平台后端改为 `#[cfg]` + 可选 feature 编译进 crate（决策见 `docs/wiki/reference/ARCHITECTURE.md` §8 第 17 条与
+//! `docs/wiki/reference/spec/GAPS.md` G1.5 的方案 (a)）。
 //!
 //! 三态语义（**必须保留**，来自 `native/clipboard.h` 的 `complete_clipboard_work`）：
 //!
@@ -15,7 +15,7 @@
 //! | promise reject | `Err(`[`ClipboardError`]`)` | 传输失败（`"Clipboard operation cancelled"` 等逐字消息） |
 //!
 //! 缓存的语义：缓存的是**后端是否可用**，不是 `DISPLAY` 的可用性——Linux 的
-//! `DISPLAY` 每次调用重新检查（`spec/tui-core.md` §2.17.2 的测试 4）。
+//! `DISPLAY` 每次调用重新检查（`docs/wiki/reference/spec/tui-core.md` §2.17.2 的测试 4）。
 //!
 //! # 设计原因
 //!
@@ -257,7 +257,7 @@ fn platform_helper() -> Option<SharedNativeClipboard> {
 /// Linux 的剪贴板（`getNativeClipboard()` 的 Linux 分支）：每次调用都重新检查 `DISPLAY`。
 ///
 /// TS 用真值判断（`if (!process.env.DISPLAY) return undefined`），所以**空字符串**也算没有
-/// `DISPLAY`（`spec/tui-core.md` §4.1）。
+/// `DISPLAY`（`docs/wiki/reference/spec/tui-core.md` §4.1）。
 ///
 /// 检查发生在取缓存**之前**：`DISPLAY` 被删除后立即回到 `None`，重新设置后返回的还是同一个
 /// 已缓存实例（`tests/native_platform.rs` 的 `linux_loads_x11_lazily_and_rechecks_display`

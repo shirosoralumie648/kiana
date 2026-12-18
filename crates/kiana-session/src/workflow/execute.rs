@@ -77,10 +77,15 @@ fn transition_destination(transition: &Transition) -> Destination {
 pub(super) struct Evaluation {
     pub output: Value,
     pub choice: Choice,
+    pub reviews: Vec<super::FleetReview>,
+    pub checks: Vec<super::CommandProof>,
 }
 
 pub(super) struct Executor<'a> {
     pub host: &'a dyn WorkflowHost,
+    pub run_id: &'a str,
+    pub graph_revision: u64,
+    pub command_seq: std::cell::Cell<u64>,
     pub allowed_scope: &'a [String],
     pub feedback: Option<&'a str>,
     pub cancel: &'a CancellationToken,
@@ -93,66 +98,96 @@ impl Executor<'_> {
         inputs: &'a Value,
         context: &'a Map<String, Value>,
     ) -> LocalBoxFuture<'a, Result<Evaluation, WorkflowError>> {
-        Box::pin(async move {
-            if self.cancel.is_cancelled() {
-                return Err(failure(node, CANCELLED_MESSAGE));
-            }
-            let (output, choice) = match &node.kind {
-                NodeKind::Agent(spec) => {
-                    (self.agent(node, spec, inputs, context).await?, Choice::Next)
+        Box::pin(crate::fleet::within_node(
+            self.run_id,
+            &node.id,
+            self.graph_revision,
+            async move {
+                if self.cancel.is_cancelled() {
+                    return Err(failure(node, CANCELLED_MESSAGE));
                 }
-                NodeKind::Fleet(spec) => {
-                    (self.fleet(node, spec, inputs, context).await?, Choice::Next)
-                }
-                NodeKind::Command(spec) => {
-                    let argv = graph::validate_argv(&resolve(&spec.argv, context)?)?;
-                    let snapshot = spec
-                        .snapshot
-                        .as_ref()
-                        .map(|value| resolve(value, context))
-                        .transpose()?;
-                    let request = CommandInvocation {
-                        argv,
-                        snapshot,
-                        timeout_ms: spec.timeout_ms,
-                    };
-                    let output = run_with_timeout_and_cancel(
-                        spec.timeout_ms,
-                        self.cancel,
-                        |child| async move { self.host.command_with_cancel(request, &child).await },
-                    )
-                    .await
-                    .map_err(|error| failure(node, error))?;
-                    let choice = if !context.contains_key("state") && output.exit_code != Some(0) {
-                        Choice::CommandFailed
-                    } else {
-                        Choice::Next
-                    };
-                    (
-                        json!({
-                            "snapshot": output.snapshot, "stdout": output.stdout, "stderr": output.stderr,
-                            "exit_code": output.exit_code, "receipt": output.receipt, "tokens": 0, "cost_usd": 0,
-                        }),
-                        choice,
-                    )
-                }
-                NodeKind::Router(spec) => {
-                    let mut choice = Choice::Default;
-                    for (index, case) in spec.cases.iter().enumerate() {
-                        if expression::parse(&case.when)?.test(context)? {
-                            choice = Choice::Case(index);
-                            break;
-                        }
+                let mut reviews = Vec::new();
+                let mut checks = Vec::new();
+                let (output, choice) = match &node.kind {
+                    NodeKind::Agent(spec) => {
+                        (self.agent(node, spec, inputs, context).await?, Choice::Next)
                     }
-                    (context["incoming"].clone(), choice)
-                }
-                NodeKind::Loop(spec) => self.repeat(spec, context).await?,
-                NodeKind::HumanGate { .. } => return Err(failure(node, "human decision required")),
-            };
-            let output =
-                check_schema(&node.output_schema, output).map_err(|error| failure(node, error))?;
-            Ok(Evaluation { output, choice })
-        })
+                    NodeKind::Fleet(spec) => (
+                        self.fleet(node, spec, inputs, context, &mut reviews)
+                            .await?,
+                        Choice::Next,
+                    ),
+                    NodeKind::Command(spec) => {
+                        let argv = graph::validate_argv(&resolve(&spec.argv, context)?)?;
+                        let snapshot = spec
+                            .snapshot
+                            .as_ref()
+                            .map(|value| resolve(value, context))
+                            .transpose()?;
+                        let request = CommandInvocation {
+                            argv,
+                            snapshot,
+                            timeout_ms: spec.timeout_ms,
+                        };
+                        let seq = self.command_seq.get() + 1;
+                        let step = run_with_timeout_and_cancel(
+                            spec.timeout_ms,
+                            self.cancel,
+                            |child| async move {
+                                self.host
+                                    .command_step(self.run_id, &node.id, seq, request, &child)
+                                    .await
+                            },
+                        )
+                        .await
+                        .map_err(|error| failure(node, error))?;
+                        if let Some(proof) = step.proof {
+                            self.command_seq.set(seq);
+                            checks.push(proof);
+                        }
+                        let output = step.output;
+                        let choice =
+                            if !context.contains_key("state") && output.exit_code != Some(0) {
+                                Choice::CommandFailed
+                            } else {
+                                Choice::Next
+                            };
+                        (
+                            json!({
+                                "snapshot": output.snapshot, "stdout": output.stdout, "stderr": output.stderr,
+                                "exit_code": output.exit_code, "receipt": output.receipt, "tokens": 0, "cost_usd": 0,
+                            }),
+                            choice,
+                        )
+                    }
+                    NodeKind::Router(spec) => {
+                        let mut choice = Choice::Default;
+                        for (index, case) in spec.cases.iter().enumerate() {
+                            if expression::parse(&case.when)?.test(context)? {
+                                choice = Choice::Case(index);
+                                break;
+                            }
+                        }
+                        (context["incoming"].clone(), choice)
+                    }
+                    NodeKind::Loop(spec) => {
+                        self.repeat(spec, context, &mut reviews, &mut checks)
+                            .await?
+                    }
+                    NodeKind::HumanGate { .. } => {
+                        return Err(failure(node, "human decision required"));
+                    }
+                };
+                let output = check_schema(&node.output_schema, output)
+                    .map_err(|error| failure(node, error))?;
+                Ok(Evaluation {
+                    output,
+                    choice,
+                    reviews,
+                    checks,
+                })
+            },
+        ))
     }
 
     async fn agent(
@@ -235,6 +270,7 @@ impl Executor<'_> {
         spec: &FleetSpec,
         inputs: &Value,
         context: &Map<String, Value>,
+        reviews: &mut Vec<super::FleetReview>,
     ) -> Result<Value, WorkflowError> {
         let mut invocations = Vec::new();
         match &spec.fan_out {
@@ -265,11 +301,13 @@ impl Executor<'_> {
                 invocation.output_schema.clone_from(&node.output_schema);
             }
         }
-        let mut outputs = self
+        let step = self
             .host
-            .fleet_with_cancel(invocations, first_pass, self.cancel)
+            .fleet_step(&node.id, invocations, first_pass, self.cancel)
             .await
             .map_err(|error| failure(node, error))?;
+        reviews.extend(step.review);
+        let mut outputs = step.outputs;
         if outputs.len() != if first_pass { 1 } else { count } {
             return Err(failure(
                 node,
@@ -311,12 +349,15 @@ impl Executor<'_> {
         &self,
         spec: &LoopSpec,
         context: &Map<String, Value>,
+        reviews: &mut Vec<super::FleetReview>,
+        checks: &mut Vec<super::CommandProof>,
     ) -> Result<(Value, Choice), WorkflowError> {
         let mut state = context["incoming"].clone();
         let until = expression::parse(&spec.until)?;
         for _ in 0..spec.max_iterations {
-            let (outcome, output, iteration_context) =
-                self.loop_iteration(spec, context, state).await?;
+            let (outcome, output, iteration_context) = self
+                .loop_iteration(spec, context, state, reviews, checks)
+                .await?;
             state = output;
             if outcome == Outcome::Failed {
                 break;
@@ -333,6 +374,8 @@ impl Executor<'_> {
         spec: &LoopSpec,
         context: &Map<String, Value>,
         state: Value,
+        reviews: &mut Vec<super::FleetReview>,
+        checks: &mut Vec<super::CommandProof>,
     ) -> Result<(Outcome, Value, Map<String, Value>), WorkflowError> {
         let mut node_id = graph::loop_entry(spec)?.to_owned();
         let mut context = context.clone();
@@ -342,6 +385,8 @@ impl Executor<'_> {
             let node = graph::find_node(&spec.body, &node_id)?;
             let inputs = resolve_inputs(node, &context)?;
             let result = self.execute(node, &inputs, &context).await?;
+            reviews.extend(result.reviews);
+            checks.extend(result.checks);
             let local_nodes = context
                 .get_mut("nodes")
                 .and_then(Value::as_object_mut)

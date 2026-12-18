@@ -1,4 +1,4 @@
-//! 验收清单（`spec/ai-core.md` §2.2.25、`ARCHITECTURE.md` §3.2/§4.9、ARCH §8 第 31–33 条）的
+//! 验收清单（`docs/wiki/reference/spec/ai-core.md` §2.2.25、`docs/wiki/reference/ARCHITECTURE.md` §3.2/§4.9、ARCH §8 第 31–33 条）的
 //! 一站式黄金对照：从 TS 参照实现对每个输入记录**全部**可观察量，Rust 侧逐列比对。
 //!
 //! fixture `api_golden.json` 由 `packages/ai/src/utils/json-parse.ts` +
@@ -44,7 +44,7 @@ fn js_key_order(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `parseToolCallArguments` 的两条规则（`spec/ai-core.md` §2.2.25）在 `kiana-json` 原语上的等价物。
+/// `parseToolCallArguments` 的两条规则（`docs/wiki/reference/spec/ai-core.md` §2.2.25）在 `kiana-json` 原语上的等价物。
 ///
 /// 只用于对照 fixture；`kiana-ai` 的实现必须与它逐字一致（`tests/api_golden.rs` 的 `tool_call`
 /// 列就是那份契约）。

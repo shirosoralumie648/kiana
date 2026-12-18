@@ -161,6 +161,8 @@ fn add_alt_screen_keybindings(mut add: impl FnMut(&str, KeyIdList, &str)) {
         "pageUp".into(),
         "Scroll viewport up one page",
     );
+    // Keep `alt+i` scoped to portable AltScreen page-down (never hijacked for Inspector, which
+    // uses `f3` / `alt+b`) so AltScreen navigation chords remain intact across legacy terminals.
     add(
         "tui.altScreen.pageDown",
         ["pageDown", "alt+i"].into(),
@@ -243,4 +245,65 @@ static TUI_KEYBINDINGS_STATIC: LazyLock<KeybindingDefinitions> = LazyLock::new(t
 /// 返回共享引用；需要修改时先 `.clone()`（[`super::KeybindingsManager::with_defaults`] 就是这么做的）。
 pub fn tui_keybindings_static() -> &'static KeybindingDefinitions {
     &TUI_KEYBINDINGS_STATIC
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::keybindings::KeybindingsManager;
+
+    #[test]
+    fn alt_i_stays_scoped_to_alt_screen_page_down_without_swallowing_other_nav_chords() {
+        let defaults = tui_keybindings();
+        let manager = KeybindingsManager::with_defaults();
+
+        assert!(manager.matches("\x1bi", "tui.altScreen.pageDown"));
+        assert!(manager.matches("\x1b[6~", "tui.altScreen.pageDown"));
+
+        let other_alt_screen_actions = [
+            ("tui.altScreen.pageUp", "\x1b[5~"),
+            ("tui.altScreen.halfPageUp", "\x1bh"),
+            ("tui.altScreen.halfPageDown", "\x1bl"),
+            ("tui.altScreen.lineUp", "\x1bj"),
+            ("tui.altScreen.lineDown", "\x1bg"),
+            ("tui.altScreen.previousPrompt", "\x1bm"),
+            ("tui.altScreen.nextPrompt", "\x1bn"),
+            ("tui.altScreen.search", "\x1b/"),
+            ("tui.altScreen.searchPrevious", "\x1br"),
+            ("tui.altScreen.top", "\x1b,"),
+            ("tui.altScreen.bottom", "\x1b."),
+        ];
+        for (action, seq) in other_alt_screen_actions {
+            assert!(
+                !manager.matches("\x1bi", action),
+                "alt+i must not match {action}"
+            );
+            assert!(
+                manager.matches(seq, action),
+                "{action} must retain its navigation sequence"
+            );
+            assert!(
+                !manager.matches(seq, "tui.altScreen.pageDown"),
+                "pageDown must not swallow {action}"
+            );
+        }
+
+        // Preserve Emacs primitives in core editor defaults.
+        assert!(manager.matches("\x02", "tui.editor.cursorLeft"));
+        assert!(manager.matches("\x0b", "tui.editor.deleteToLineEnd"));
+
+        // Ensure `alt+i` is only claimed by `tui.altScreen.pageDown` in core TUI defaults.
+        let alt_i_owners: HashSet<&str> = defaults
+            .iter()
+            .filter(|(_, def)| def.default_keys.normalize().iter().any(|k| k == "alt+i"))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            alt_i_owners,
+            HashSet::from(["tui.altScreen.pageDown"]),
+            "alt+i must not collide across core TUI defaults"
+        );
+    }
 }

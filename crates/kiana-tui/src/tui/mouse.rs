@@ -280,7 +280,7 @@ impl TuiBase {
         target
     }
 
-    /// `applyMouseDispatchResult(event, result)` 的焦点部分（`spec/tui-core.md` §2.13.8）：
+    /// `applyMouseDispatchResult(event, result)` 的焦点部分（`docs/wiki/reference/spec/tui-core.md` §2.13.8）：
     ///
     /// ```text
     /// focusTarget = resolveMouseFocusTarget(result.focusTarget ?? result.target.component)

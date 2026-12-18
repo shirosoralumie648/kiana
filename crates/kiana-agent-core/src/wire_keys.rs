@@ -11,8 +11,8 @@
 //! - `kiana-session-core::session_manager`（新追加会话条目的 `JSON.stringify(entry)`；
 //!   从文件加载的条目带原始对象，走逐字回放，不经过本模块）。
 //!
-//! 设计说明与各键序常量见下方注释；完整背景见 `ARCHITECTURE.md` §7.3 M3-verification
-//! 与 `spec/ca-rpc-print.md` §4.4.2。
+//! 设计说明与各键序常量见下方注释；完整背景见 `docs/wiki/reference/ARCHITECTURE.md` §7.3 M3-verification
+//! 与 `docs/wiki/reference/spec/ca-rpc-print.md` §4.4.2。
 //!
 //! # 一次典型调用
 //! 1. 调用方把记录序列化成 [`serde_json::Value`]（wire 层用 [`to_wire_value`]；远端模型的
@@ -636,7 +636,7 @@ fn reorder_model_object(map: &mut Map<String, Value>) {
     // （例如 models.json 覆盖内置 chat id：运行时对象不带 `type`、模板带 `"type":"chat"`）。
     // 没有 `type` 的对象按 modelFromJson 处理：models.json 自定义模型不写 `type`；
     // 扩展模型由 `extensionModelFromDefinition` 按 definition 展开构造
-    // （`spec/ca-config-models.md` §2.19.5），definition 未写 `type` 时同样没有 `type`，
+    // （`docs/wiki/reference/spec/ca-config-models.md` §2.19.5），definition 未写 `type` 时同样没有 `type`，
     // 也会走到这里。有 `type` 但不在目录里的（远端刷新目录）Rust 侧没有它的键序来源，
     // 保持原样。
     if !has_type {

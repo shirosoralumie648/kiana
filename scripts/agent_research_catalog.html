@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-SCRIPT_HASH'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Kiana · Agent 研究检索</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#19352e;--green:#0c6655;--paper:#fbfaf6;--muted:#546c65;--line:#d7dfd7}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 system-ui,sans-serif}
+main{width:min(1120px,92%);margin:auto;padding:38px 0 48px}
+section,header,.bar,.nav,.tools,.labels{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header,.bar,.nav{justify-content:space-between}
+header{padding-bottom:22px;border-bottom:1px solid var(--ink);margin-bottom:25px}
+.brand{font:600 24px Georgia,serif;letter-spacing:-.8px}
+.brand::before{content:"✦";margin-right:9px;color:var(--green)}
+#date,.meta,.hint,small{color:var(--muted);font-size:13px}
+h1{font-size:clamp(25px,4vw,36px);letter-spacing:-1px;margin:0}
+p{margin:6px 0 19px;color:var(--muted)}
+input,select,button{border:1px solid var(--line);font:inherit;color:inherit;background:#fff;border-radius:9px;padding:10px 14px}
+select,button{cursor:pointer}
+button:hover:not(:disabled),select:hover{border-color:var(--green)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid #ba7c25;outline-offset:3px}
+input[type=search]{min-width:160px;flex:1;font-size:16px}
+#topics{gap:7px;margin:13px 0 8px}
+#topics button{font-size:14px;border-radius:22px;padding:6px 12px;background:transparent}
+#topics [aria-pressed=true]{color:white;background:var(--green);border-color:var(--green)}
+.bar{margin:22px 0 10px}#count{font-weight:600}
+#reset{font-size:14px;border:0;background:none;color:var(--green);text-decoration:underline;text-underline-offset:3px;padding:4px}
+ol{padding:0;margin:0;border-top:1px solid var(--ink);list-style:none}
+li{display:grid;grid-template-columns:156px 1fr;gap:18px;padding:17px 2px;border-bottom:1px solid var(--line)}
+.meta{font-variant-numeric:tabular-nums;padding-top:3px;overflow-wrap:anywhere}
+.meta span{display:block;font:13px/1.7 ui-monospace,monospace}
+a{font-size:17px;text-decoration:none;color:var(--ink);font-weight:550;overflow-wrap:anywhere}
+a:hover,a:focus-visible{text-decoration:underline;text-underline-offset:4px;color:var(--green)}
+a:visited{color:#705779}
+.labels{gap:7px;margin-top:7px}
+.labels span{color:var(--green);font-size:12px;background:#e6f1e9;border-radius:5px;padding:2px 7px}
+.labels .read{color:#814513;background:#f9ead3}
+.labels a{font-size:13px;color:var(--green);text-decoration:underline;text-underline-offset:2px}
+[hidden]{display:none!important}li>div{min-width:0}
+.nav{margin:21px 0;justify-content:center}
+#empty{text-align:center;padding:40px 0}footer{border-top:1px solid var(--line);padding-top:14px}
+@media(max-width:650px){main{padding-top:22px}header{padding-bottom:13px;margin-bottom:16px}
+.tools{display:grid;grid-template-columns:1fr 1.15fr;gap:8px}
+input[type=search]{grid-column:1/-1;width:100%}select{min-width:0;font-size:14px}
+li{grid-template-columns:1fr;gap:4px}.meta span{display:inline;margin-left:10px}a{font-size:16px}
+#topics button{padding:5px 9px;font-size:13px}.bar{margin-top:16px}.nav{gap:7px}.nav button{padding:8px 10px}}
+</style>
+<main>
+<header><span class="brand">Kiana</span><span id="date"></span></header>
+<h1>Agent 研究检索</h1>
+<p id="intro">按产品问题筛选 arXiv 候选论文。标题链接打开对应版本，筛选和搜索都在本地完成。</p>
+<div class="tools" role="search">
+  <input id="search" type="search" placeholder="搜索英文标题或 arXiv 编号" aria-label="搜索英文标题或 arXiv 编号" autocomplete="off">
+  <select id="year" aria-label="首次提交年份"><option value="">全部年份</option></select>
+  <select id="set" aria-label="阅读范围"><option value="">全部候选</option><option value="yes">已收录选读</option><option value="no">尚未收录</option></select>
+  <select id="kind" aria-label="出版类型" hidden><option value="">全部类型</option><option value="inproceedings">会议论文集</option><option value="article">期刊类条目</option></select>
+</div>
+<section id="topics" aria-label="按研究问题筛选"></section>
+<div class="hint" id="hint">多选时只显示同时匹配的论文。主题由题名和摘要中的英文短语匹配，可能有误。</div>
+<div class="bar"><div id="count" role="status"></div><button id="reset">清除筛选</button></div>
+<ol id="results"></ol>
+<p id="empty" hidden>没有同时符合这些条件的论文。可以减少主题或搜索词。</p>
+<div class="nav"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+<footer><small id="source">来源为 arXiv 检索接口。按首次提交日期倒序，版本以本地采集时为准。“已收录选读”按论文编号与 Kiana 的 PDF 清单对照，阅读版本可能不同。未匹配主题的条目保留在全部候选中。</small></footer>
+</main>
+<script id="data" type="application/json">CATALOG_DATA</script>
+<script>
+'use strict';
+const {rows,start,through,publications} = JSON.parse(document.getElementById('data').textContent);
+const $ = id => document.getElementById(id);
+const labels = {execution:'执行与反馈',engineering:'软件交付',personal:'个人助理与澄清',coordination:'项目协调',teams:'多智能体',
+  memory:'长期记忆',updates:'更新与失效',tools:'工具与权限',context:'上下文管理'};
+const format = n => n.toLocaleString('zh-CN');
+const make = (tag,text) => {
+  const el = document.createElement(tag);
+  if (text) el.textContent = text;
+  return el;
+};
+const selected = new Set();
+const titles = rows.map(([id,,title,,,venue,,doi,ids]) => [id,title,venue,doi,...(ids || [])].join(' ').toLowerCase());
+const limit = 25;
+let matched = [], page = 0;
+$('date').textContent = start + ' 至 ' + through;
+if (publications) {
+  document.querySelector('h1').textContent = 'Agent 会议与期刊检索';
+  document.title = 'Kiana · Agent 会议与期刊检索';
+  $('intro').textContent = '按发表年份和会刊查找研究。题名打开 DBLP 记录，可以另查 DOI 和 arXiv 同题名候选。';
+  $('search').placeholder = '搜索题名、会刊、DOI 或编号';
+  $('search').setAttribute('aria-label',$('search').placeholder);
+  $('year').setAttribute('aria-label','发表年份');
+  $('set').setAttribute('aria-label','arXiv 题名比对');
+  $('set').options[1].textContent = '有同题名';
+  $('set').options[2].textContent = '未匹配题名';
+  $('kind').hidden = false;
+  $('hint').textContent = '多选须同时命中。主题只按题名筛选。同题名不保证是同一篇，未匹配也可能只是改过题名。';
+  $('source').textContent = 'DBLP 2026 年 12 月 1 日快照（CC0），按 DBLP 编号保留条目。仅与 Kiana 的 arXiv 候选目录比对题名。记录类型不能证明是否经过同行评审。';
+}
+for (const year of new Set(rows.map(row => row[1].slice(0,4)))) $('year').append(new Option(year+' 年',year));
+for (const [key, label] of Object.entries(labels)) {
+  const button = make('button',label);
+  button.setAttribute('aria-pressed','false');
+  button.onclick = () => {
+    if (selected.has(key)) selected.delete(key); else selected.add(key);
+    button.setAttribute('aria-pressed',String(selected.has(key)));
+    filter();
+  };
+  $('topics').append(button);
+}
+function filter(){
+  const words = $('search').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const tags = [...selected], year = $('year').value, set = $('set').value;
+  matched = rows.filter(([,day,,groups,read,,kind],i) => day.startsWith(year) &&
+    (!$('kind').value || kind === $('kind').value) &&
+    (!set || read === (set === 'yes')) && tags.every(t => groups.includes(t)) && words.every(w => titles[i].includes(w)));
+  page=0;
+  display();
+}
+function external(label,url) {
+  const link=make('a',label);
+  link.href=url; link.rel='noopener noreferrer'; link.target='_blank';
+  return link;
+}
+const arxiv = id => 'https://arxiv.org/abs/' + encodeURIComponent(id);
+function display(){
+  const unit = publications ? ' 条' : ' 篇';
+  $('count').textContent = '匹配 ' + format(matched.length) + unit + ' · 共 ' + format(rows.length) + unit + '候选';
+  $('empty').hidden = !!matched.length;
+  const list = $('results');
+  list.replaceChildren();
+  for (const [id,day,title,groups,read,venue,kind,doi,ids] of matched.slice(page*limit,(page+1)*limit)) {
+    const item = make('li'), side = make('div',day), content = make('div'), tags = make('div');
+    side.className='meta'; tags.className='labels';
+    const link = external(title,publications ? 'https://dblp.org/rec/' + id.split('/').map(encodeURIComponent).join('/') : arxiv(id));
+    if (publications) {
+      side.append(kind === 'article' ? ' · 期刊类' : ' · 会议',make('span',venue));
+      if (doi) tags.append(external('DOI','https://doi.org/' + doi.split('/').map(encodeURIComponent).join('/')));
+      for (const other of ids) tags.append(external('同题名 ' + other,arxiv(other)));
+    } else side.append(make('span',id));
+    if (read && !publications) {
+      const badge = make('span','已收录选读');
+      badge.className = 'read'; tags.append(badge);
+    }
+    for (const key of groups) tags.append(make('span', labels[key]));
+    content.append(link,tags); item.append(side,content); list.append(item);
+  }
+  $('prev').disabled = page===0;
+  $('next').disabled = (page+1)*limit>=matched.length;
+  $('page').textContent = matched.length ? (page+1)+' / '+Math.ceil(matched.length) : '0 / 0';
+}
+function move(change){
+  page+=change;display();$('count').scrollIntoView({block:'start'});
+  $('results').querySelector('a')?.focus({preventScroll:true});
+}
+$('prev').onclick = () => move(-1);
+$('next').onclick = () => move(1);
+$('search').oninput = $('year').onchange = $('set').onchange = $('kind').onchange = filter;
+$('reset').onclick = () => {
+  $('search').value = $('year').value = $('set').value = $('kind').value = '';
+  selected.clear();
+  for (const el of $('topics').children) el.setAttribute('aria-pressed','false');
+  filter();$('search').focus();
+};
+filter();
+</script>
+</html>

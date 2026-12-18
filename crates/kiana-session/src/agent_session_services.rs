@@ -2,8 +2,8 @@
 //! ResourceLoader）与扩展注册/flag 的落地。
 //!
 //! TS 源：`packages/coding-agent/src/core/agent-session-services.ts`（233 行）。规范：
-//! `spec/ca-session.md` §2.5.1-§2.5.3、§3.1；`spec/ca-extensions.md` §B.2.1-§B.2.3；
-//! `spec/ca-cli.md` §5.2。
+//! `docs/wiki/reference/spec/ca-session.md` §2.5.1-§2.5.3、§3.1；`docs/wiki/reference/spec/ca-extensions.md` §B.2.1-§B.2.3；
+//! `docs/wiki/reference/spec/ca-cli.md` §5.2。
 //!
 //! 与 TS 的差异（Rust 映射）：
 //! - `DefaultResourceLoaderOptions` 的 `Omit<..., "cwd" | "agentDir" | "settingsManager">` 在
@@ -49,9 +49,10 @@ use kiana_agent_core::budget::BudgetConfig;
 use kiana_agent_core::loop_guard::{
     DetectorThreshold, LoopDetectorKind, LoopGuard, LoopGuardConfig, LoopGuardHandle,
 };
-use kiana_ai::models::ModelsRefreshOptions;
 use kiana_config::models::composer::ProviderConfigInput;
-use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
+use kiana_config::models::runtime::{
+    CreateModelRuntimeOptions, ModelRuntime, ModelRuntimeError, ModelsPathOption,
+};
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::diagnostics::DiagnosticKind;
 use kiana_config::settings::env::EffectiveEnv;
@@ -337,7 +338,7 @@ impl std::fmt::Debug for AgentSessionServices {
 /// `applyExtensionFlagValues(resourceLoader, extensionFlagValues)`。
 ///
 /// 把 CLI 收到的未知 flag（`--name` 或 `--name value`）落到对应扩展注册的 flag 上。
-/// 规则（对应 `spec/ca-session.md` §2.5.2）：
+/// 规则（对应 `docs/wiki/reference/spec/ca-session.md` §2.5.2）：
 ///
 /// - `extension_flag_values` 为 `None` → 直接返回空，不读资源加载器；
 /// - 只认**已注册**的 flag 名；未注册的名字累积起来，最后合成一条 error 诊断
@@ -504,55 +505,37 @@ pub async fn create_agent_session_services(
         }
     };
     let extensions_result = resource_loader.get_extensions();
-    // 三个 take_* 各自"取走并清空"运行时的 pending 队列：注册责任从扩展运行时移交给
-    // 本函数，重复调用不会二次注册（spec §2.5.3 明确要求处理后清空）。三条循环单条
-    // 失败只记诊断、继续处理后续条目，使一个坏扩展不拖垮其余注册。
-    for registration in take_runtime_pending_provider_registrations(&extensions_result.runtime) {
-        match model_runtime.register_provider(
-            &registration.name,
-            provider_config_input(&registration.config),
-        ) {
-            Ok(()) => {}
-            Err(error) => diagnostics.push(AgentSessionRuntimeDiagnostic::new(
-                DiagnosticKind::Error,
-                format!(
-                    "Extension \"{}\" error: {error}",
-                    registration.extension_path
-                ),
-            )),
-        }
-    }
-    for registration in
-        take_runtime_pending_native_provider_registrations(&extensions_result.runtime)
-    {
-        match model_runtime.register_native_provider(Arc::clone(&registration.provider)) {
-            Ok(()) => {}
-            Err(error) => diagnostics.push(AgentSessionRuntimeDiagnostic::new(
-                DiagnosticKind::Error,
-                format!(
-                    "Extension \"{}\" error: {error}",
-                    registration.extension_path
-                ),
-            )),
-        }
-    }
-    for registration in take_runtime_pending_virtual_model_registrations(&extensions_result.runtime)
-    {
-        match model_runtime.register_virtual_model(registration.definition.clone()) {
-            Ok(()) => {}
-            Err(error) => diagnostics.push(AgentSessionRuntimeDiagnostic::new(
-                DiagnosticKind::Error,
-                format!(
-                    "Extension \"{}\" error: {error}",
-                    registration.extension_path
-                ),
-            )),
-        }
-    }
+    // Drain each queue once. A failed entry should not prevent other extensions
+    // from registering. Wait for one refresh before session model selection.
     model_runtime
-        .refresh(ModelsRefreshOptions {
-            allow_network: Some(false),
-            ..Default::default()
+        .register_extensions(|batch| {
+            let mut report = |path: &str, result: Result<(), ModelRuntimeError>| {
+                if let Err(error) = result {
+                    diagnostics.push(AgentSessionRuntimeDiagnostic::new(
+                        DiagnosticKind::Error,
+                        format!("Extension \"{path}\" error: {error}"),
+                    ));
+                }
+            };
+            let runtime = &extensions_result.runtime;
+            for entry in take_runtime_pending_provider_registrations(runtime) {
+                report(
+                    &entry.extension_path,
+                    batch.register_provider(&entry.name, provider_config_input(&entry.config)),
+                );
+            }
+            for entry in take_runtime_pending_native_provider_registrations(runtime) {
+                report(
+                    &entry.extension_path,
+                    batch.register_native_provider(entry.provider),
+                );
+            }
+            for entry in take_runtime_pending_virtual_model_registrations(runtime) {
+                report(
+                    &entry.extension_path,
+                    batch.register_virtual_model(entry.definition),
+                );
+            }
         })
         .await?;
     diagnostics.extend(apply_extension_flag_values(

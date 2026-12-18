@@ -34,7 +34,7 @@
 //!
 //! # 配置
 //!
-//! 把下列事件配置放在 settings 的 `hooks` 对象中。用户指南位于仓库的 `docs/hooks.md`。
+//! 把下列事件配置放在 settings 的 `hooks` 对象中。用户指南位于仓库的 `docs/wiki/reference/hooks-contract.md`。
 //!
 //! ```json
 //! {

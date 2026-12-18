@@ -2,7 +2,7 @@ use std::fs;
 
 use crate::error::{MemoryError, MemoryResult, io_error};
 
-use super::{MemoryStore, SUMMARY_FORMAT_VERSION, atomic_write};
+use super::{MemoryStore, SUMMARY_FORMAT_VERSION};
 
 const MAX_SUMMARY_CHARS: usize = 4_000;
 
@@ -47,15 +47,47 @@ impl MemoryStore {
         Ok((!body.is_empty()).then(|| body.chars().take(MAX_SUMMARY_CHARS).collect()))
     }
 
-    /// 写入 `memory_summary.md`（由抽取整合调用；调用方负责脱敏）。
-    pub(crate) fn write_summary(&self, text: &str) -> MemoryResult<()> {
+    /// The tombstone journal only grows. Capture its length before extraction and
+    /// compare under the write lease before publishing a summary derived from old data.
+    pub(crate) fn deletion_generation(&self) -> MemoryResult<u64> {
+        self.with_read_lock(|_| self.deletion_generation_locked())
+    }
+
+    fn deletion_generation_locked(&self) -> MemoryResult<u64> {
+        let path = &self.paths.tombstone_path;
+        match fs::metadata(path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(io_error(path, error)),
+        }
+    }
+
+    pub(crate) fn write_summary(
+        &self,
+        text: &str,
+        generation: u64,
+        audit: impl FnOnce() -> MemoryResult<()>,
+    ) -> MemoryResult<()> {
         let _lock = self.lock()?;
+        if generation != self.deletion_generation_locked()? {
+            return Err(MemoryError::InvalidArgument(
+                "Memory was removed during extraction. Discarding the stale summary.".into(),
+            ));
+        }
         let body = text.trim();
         let mut content = format!("<!-- kiana-memory-summary: {SUMMARY_FORMAT_VERSION} -->\n");
         if !body.is_empty() {
             content.push_str(body);
             content.push('\n');
         }
-        atomic_write(&self.paths.summary_path, content.as_bytes())
+        super::write_batch::commit_topics_with_audit(
+            &self.paths,
+            std::collections::BTreeMap::from([(
+                self.paths.summary_path.clone(),
+                Some(content.into_bytes()),
+            )]),
+            || Ok(()),
+            |()| audit(),
+        )
     }
 }

@@ -6,9 +6,8 @@ use std::sync::Mutex;
 
 use kiana_ai::providers::faux::faux_assistant_message;
 use kiana_config::settings::layers::ConfigLayerSource;
-use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions, TuiMode};
+use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions};
 use kiana_interactive::components::hooks_dialog::HooksDialog;
-use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 use kiana_session::agent_session::{AgentSession, PromptOptions};
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
@@ -294,28 +293,9 @@ async fn toggle_disable_all_hooks_persists() {
         })
         .await;
         let path = Path::new(&host.agent_dir).join("settings.json");
-        let mut mode = InteractiveMode::new(
-            host.runtime,
-            InteractiveModeOptions {
-                terminal: Some(Box::new(common::TestTerminal::new())),
-                tui_mode: Some(TuiMode::Regular),
-                ..Default::default()
-            },
-        );
-        mode.init().await;
-        let session = mode.session();
+        let session = host.runtime.session();
         let before = session.hook_audit_records().len();
         let mut expected = kiana_json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
-        // InteractiveMode `/hooks` opens the read-only inspection panel (WP15-AC26).
-        mode.test_set_editor_text("/hooks");
-        mode.test_dispatch_submit("/hooks");
-        assert!(mode.test_has_active_selector());
-        assert_eq!(mode.test_editor_text(), "");
-        mode.test_ui_handle_input("\x1b");
-        common::yield_tasks(5).await;
-        assert!(!mode.test_has_active_selector());
-
-        // Direct `HooksDialog` still preserves the WP06 toggle-all-hooks persistence path.
         let mut dialog = HooksDialog::new(session.clone(), || {});
         assert!(
             dialog
@@ -341,8 +321,7 @@ async fn toggle_disable_all_hooks_persists() {
                 before + usize::from(!disabled)
             );
         }
-        assert_eq!(mode.test_pending_user_input_count(), 0);
-        mode.session().dispose();
+        session.dispose();
     })
     .await;
 }

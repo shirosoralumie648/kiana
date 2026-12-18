@@ -1,4 +1,4 @@
-//! `?v=<generation>-<seq>` 去缓存与模块表语义（`spec/design-extension-runtime.md` §3.4）。
+//! `?v=<generation>-<seq>` 去缓存与模块表语义（`docs/wiki/reference/spec/design-extension-runtime.md` §3.4）。
 //!
 //! TS 的 `loader.ts` 用 `jiti(..., { moduleCache: false })`：每次 `jiti.import(entry)` 都重新
 //! 执行模块。Rust 侧的等价物是给入口模块名加 `<abs path>?v=<gen>-<seq>`（QuickJS 的模块表按

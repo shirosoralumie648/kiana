@@ -60,7 +60,7 @@ use kiana_ext_api::events::StreamingBehavior;
 /// `RpcSlashCommand`：可直接通过 `prompt` 触发的命令。
 ///
 /// TS: `rpc-types.ts#RpcSlashCommand`。与 `core/slash-commands.ts#SlashCommandInfo` 结构相同，
-/// 按 `ARCHITECTURE.md` §3.5 直接复用 `kiana-core` 的唯一定义（不复制第二份）。
+/// 按 `docs/wiki/reference/ARCHITECTURE.md` §3.5 直接复用 `kiana-core` 的唯一定义（不复制第二份）。
 ///
 /// 它是 `get_commands` 响应 `data.commands[]` 的元素类型。被复用的类型本身带
 /// `rename_all = "camelCase"`，字段顺序为 `name`、`description`、`source`、`sourceInfo`

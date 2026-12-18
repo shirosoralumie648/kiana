@@ -1,6 +1,6 @@
 //! ``providers/faux.ts``：可脚本化的测试 provider。
 //!
-//! TS: `packages/ai/src/providers/faux.ts`（逐条对应 `spec/ai-core.md` §2.3.13）。
+//! TS: `packages/ai/src/providers/faux.ts`（逐条对应 `docs/wiki/reference/spec/ai-core.md` §2.3.13）。
 //!
 //! 语义要点：
 //! - [`faux_provider`] 用 `createProvider` 注册一个 token 级流式输出的 provider；
@@ -1697,7 +1697,7 @@ fn joined_length(messages: &[String], count: usize) -> usize {
 /// `join("\n\n")` 的两个字符串求公共前缀等价，但不必重复比较相同的前缀消息。
 ///
 /// 比较单位是 Rust `char`（Unicode 标量值）：逐字符比较，并用 `len_utf16` 折算码元；对
-/// 合法字符串这与按 UTF-16 码元比较等价（spec/ai-core.md §2.3.13）。Rust 字符串不存在
+/// 合法字符串这与按 UTF-16 码元比较等价（docs/wiki/reference/spec/ai-core.md §2.3.13）。Rust 字符串不存在
 /// 孤立代理项，因此代理对不会被从中间切开。
 fn common_prompt_prefix_length(previous: &[String], current: &[String]) -> usize {
     let mut index = 0;

@@ -17,7 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / 'evals/tools'
-LOGS = ROOT / 'docs/plans/logs'
+LOGS = ROOT / 'target/kiana-eval-reports'
 TABLES = ROOT / 'reports/evaluations'
 DATA = Path('/data/kiana-evals')
 REPORTS = DATA / 'reports'

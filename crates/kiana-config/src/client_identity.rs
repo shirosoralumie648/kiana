@@ -1,7 +1,7 @@
 //! core/client-identity.ts。
 //!
 //! TS: `packages/coding-agent/src/core/client-identity.ts`（16 行）。规范：
-//! `spec/ca-config-models.md` §2.5。
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.5。
 //!
 //! ```ts
 //! return {
@@ -68,8 +68,8 @@ pub fn get_client_identity(settings_manager: &SettingsManager) -> ClientIdentity
 /// `telemetry_env` 是 `KIANA_TELEMETRY` 的值：`None` = 未定义（回落到设置），其余按
 /// `isInstallTelemetryEnabled` 的真值表处理。
 ///
-/// 真值表：`Some("1" | "true" | "yes")`（大小写不敏感）为真；`Some("")` 以及其余任何
-/// 字符串（含 `"0"`、`"on"`）为假。只要传入 `Some` 就完全覆盖 settings。本函数不读
+/// `1`、`true`、`yes`、`on`（忽略大小写，保留空白）为真，空串和其余值为假。
+/// 只要传入 `Some` 就完全覆盖 settings。本函数不读
 /// 进程环境，因此不会与其他测试修改环境变量发生竞争。
 pub fn get_client_identity_with_env(
     settings_manager: &SettingsManager,

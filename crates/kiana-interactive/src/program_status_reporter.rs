@@ -21,11 +21,7 @@
 //! 消息的 `role` / `stop_reason` / `error_message`。`kind` 只在 `state == blocked` 时写出。
 //!
 //! # 调用方
-//! - `InteractiveMode` 持有本类型。`subscribe_to_agent` 收到的事件经
-//!   `InteractiveMode::handle_event` 转发到这里的 `handle_event`
-//!   （`interactive_mode/events.rs`）。
-//! - 扩展对话框以 source `"extension-dialog"`、登录流程以 `"login"` 调用 `set_blocked`。
-//! - `rebind_current_session` 在切换会话前调用 `reset`。
+//! 宿主将代理事件传给 `handle_event`，用 `set_blocked` 标记阻塞操作，并在切换会话前调用 `reset`。
 //!
 //! # 状态模型
 //! 上报内容不是某个字段的直读，而是 `current_status` 按固定优先级合成：
@@ -87,8 +83,7 @@ fn first_line(text: Option<&str>) -> String {
 /// 每次 `report` 都会调用一次；getter 每次重新解析当前渲染器持有的终端
 /// （`switchTuiMode` 原地替换的是渲染器，同一个终端经 `SharedTerminal` 交给新渲染器），
 /// 因此渲染器或终端的变化无需通知本类型。
-/// 回调没有 `Send` / `Sync` 约束：上报器在 UI 的本地任务里使用（事件由 `spawn_local`
-/// 循环投递，见 `interactive_mode/events.rs`）。
+/// 回调可在 UI 本地任务中使用，无需实现 `Send` 或 `Sync`。
 pub type GetTerminal = Box<dyn Fn() -> Rc<RefCell<Box<dyn Terminal>>>>;
 
 /// 会话名 getter（TS `() => string | undefined`）。
@@ -265,7 +260,7 @@ impl ProgramStatusReporter {
     /// 只重置 run 相关字段（`run_active`、`compacting`、`run_result`、`resting_status`），
     /// 并立即上报。`blocked` 列表和 `last_report` 都保留：前者由各对话框调用方自行清除，
     /// 后者意味着重置后的状态若与上次相同不会产生新的终端写入。这两点与 TS 实现一致
-    /// （`spec/ca-interactive-mode.md` §2.11 的 `reset()` 也只复位上述四个字段）。
+    /// （`docs/wiki/reference/spec/ca-interactive-mode.md` §2.11 的 `reset()` 也只复位上述四个字段）。
     pub fn reset(&mut self) {
         self.run_active = false;
         self.compacting = false;

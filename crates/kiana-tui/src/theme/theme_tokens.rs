@@ -1,4 +1,4 @@
-//! 主题 token 元数据，含冻结的 56 个旧 token 与追加的 8 个驾驶舱 token。
+//! 主题 token 元数据，含冻结的 56 个旧 token、8 个驾驶舱 token 与追加的 14 个 Radiance token。
 //!
 //! TS: `packages/coding-agent/src/modes/interactive/theme/theme-tokens.ts`（121 行）。
 //!
@@ -101,7 +101,7 @@ macro_rules! define_theme_tokens {
         /// Token descriptors in the same order as [`ThemeToken::ALL`].
         ///
         /// A token with `fallback: None` is required in a complete theme document.
-        pub const THEME_TOKENS: [ThemeTokenDescriptor; 64] = [
+        pub const THEME_TOKENS: [ThemeTokenDescriptor; 78] = [
             $( ThemeTokenDescriptor {
                 slot: Slot::$slot,
                 description: $description,
@@ -110,13 +110,13 @@ macro_rules! define_theme_tokens {
         ];
 
         impl ThemeToken {
-            /// 全部 64 个 token，声明顺序。
+            /// 全部 78 个 token，声明顺序（56 旧 + 8 驾驶舱 + 14 Radiance）。
             ///
             /// 与 [`THEME_TOKENS`] 的下标一一对应（测试保证）。
-            pub const ALL: [ThemeToken; 64] = [ $( ThemeToken::$variant, )* ];
+            pub const ALL: [ThemeToken; 78] = [ $( ThemeToken::$variant, )* ];
 
-            /// 全部 64 个 token 的名字，声明顺序（TS: `Object.keys(THEME_TOKENS)`）。
-            pub const NAMES: [&'static str; 64] = [ $( $name, )* ];
+            /// 全部 78 个 token 的名字，声明顺序（TS: `Object.keys(THEME_TOKENS)`）。
+            pub const NAMES: [&'static str; 78] = [ $( $name, )* ];
 
             /// TS: `Object.keys(THEME_TOKENS)` 里的键名。
             pub const fn as_str(self) -> &'static str {
@@ -282,25 +282,69 @@ define_theme_tokens! {
         "Status text for pending verification or approval", Some(ThemeToken::Warning);
     StaleBadge => "staleBadge": Foreground,
         "Badge text for stale evidence or file references", Some(ThemeToken::Warning);
+    // Radiance tokens extend the frozen 64-entry (56 legacy + 8 cockpit) prefix.
+    RadianceCanvasBg => "radianceCanvasBg": Background,
+        "Radiance primary viewport canvas background", Some(ThemeToken::SelectedBg);
+    RadianceSurfaceBg => "radianceSurfaceBg": Background,
+        "Radiance elevated card and drawer surface background", Some(ThemeToken::SelectedBg);
+    RadianceSurfaceMutedBg => "radianceSurfaceMutedBg": Background,
+        "Radiance recessed surface, chip, and secondary bar background", Some(ThemeToken::SelectedBg);
+    RadianceBrandTintBg => "radianceBrandTintBg": Background,
+        "Radiance focused row and active brand selection background", Some(ThemeToken::SelectedBg);
+    RadianceBrand => "radianceBrand": Foreground,
+        "Radiance primary brand text and active indicator foreground", Some(ThemeToken::Accent);
+    RadianceSky => "radianceSky": Foreground,
+        "Radiance informational, link, and live-stream foreground", Some(ThemeToken::Accent);
+    RadianceAgent => "radianceAgent": Foreground,
+        "Radiance agent reasoning, subagent, and Work orchestration foreground", Some(ThemeToken::Accent);
+    RadianceTextSecondary => "radianceTextSecondary": Foreground,
+        "Radiance WCAG AA secondary text foreground across all surfaces", Some(ThemeToken::Muted);
+    RadianceBorderInteractive => "radianceBorderInteractive": Foreground,
+        "Radiance interactive input and focus boundary (>= 3.0:1)", Some(ThemeToken::BorderAccent);
+    RadianceOnBrand => "radianceOnBrand": Foreground,
+        "Radiance foreground rendered over solid brand pill or CTA", Some(ThemeToken::Text);
+    RadianceGradientStart => "radianceGradientStart": Foreground,
+        "Radiance prism gradient stop 1 (violet; decorative on Daylight)", Some(ThemeToken::Accent);
+    RadianceGradientMid1 => "radianceGradientMid1": Foreground,
+        "Radiance prism gradient stop 2 (indigo; decorative on Daylight)", Some(ThemeToken::Accent);
+    RadianceGradientMid2 => "radianceGradientMid2": Foreground,
+        "Radiance prism gradient stop 3 (sky; decorative on Daylight)", Some(ThemeToken::Accent);
+    RadianceGradientEnd => "radianceGradientEnd": Foreground,
+        "Radiance prism gradient stop 4 (mint; decorative on Daylight)", Some(ThemeToken::Success);
 }
 
 impl ThemeToken {
-    pub(crate) fn is_cockpit(self) -> bool {
-        (Self::IslandBg..=Self::StaleBadge).contains(&self)
+    const fn in_range(self, first: Self, last: Self) -> bool {
+        self as usize >= first as usize && self as usize <= last as usize
+    }
+
+    /// Whether this token belongs to the 8-entry cockpit extension (`56..=63`).
+    pub const fn is_cockpit(self) -> bool {
+        self.in_range(Self::IslandBg, Self::StaleBadge)
+    }
+
+    /// Whether this token belongs to the 14-entry Radiance extension (`64..=77`).
+    pub const fn is_radiance(self) -> bool {
+        self.in_range(Self::RadianceCanvasBg, Self::RadianceGradientEnd)
+    }
+
+    /// Whether this token extends the frozen 56-entry legacy vocabulary (`56..=77`).
+    pub const fn is_extension(self) -> bool {
+        self.is_cockpit() || self.is_radiance()
     }
 }
 
-/// TS: `Object.keys(THEME_TOKENS)`（64 个名字，声明顺序）。
+/// TS: `Object.keys(THEME_TOKENS)`（78 个名字，声明顺序）。
 ///
 /// 与 [`ThemeToken::NAMES`] 内容相同，保留这个名字是为了对应 TS 的导出名。
-pub const THEME_COLOR_NAMES: [&str; 64] = ThemeToken::NAMES;
+pub const THEME_COLOR_NAMES: [&str; 78] = ThemeToken::NAMES;
 
 macro_rules! define_theme_color {
     ( $( $variant:ident => $token:ident : $name:literal, )* ) => {
         /// TS: `ThemeColor`（`slot === "foreground"` 的 token）。
         ///
-        /// 54 个变体按 [`ThemeToken::ALL`] 中前景 token 的相对顺序排列；背景 token 用
-        /// [`ThemeBg`] 表示。两个枚举的 `ALL` 合起来覆盖全部 64 个 token（测试保证）。
+        /// 64 个变体按 [`ThemeToken::ALL`] 中前景 token 的相对顺序排列；背景 token 用
+        /// [`ThemeBg`] 表示。两个枚举的 `ALL` 合起来覆盖全部 78 个 token（测试保证）。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum ThemeColor {
             $(
@@ -311,7 +355,7 @@ macro_rules! define_theme_color {
 
         impl ThemeColor {
             /// 全部 foreground token，声明顺序。
-            pub const ALL: [ThemeColor; 54] = [ $( ThemeColor::$variant, )* ];
+            pub const ALL: [ThemeColor; 64] = [ $( ThemeColor::$variant, )* ];
 
             /// 对应的 [`ThemeToken`]。
             pub const fn token(self) -> ThemeToken {
@@ -404,13 +448,23 @@ define_theme_color! {
     VerifyPassed => VerifyPassed: "verifyPassed",
     VerifyPending => VerifyPending: "verifyPending",
     StaleBadge => StaleBadge: "staleBadge",
+    RadianceBrand => RadianceBrand: "radianceBrand",
+    RadianceSky => RadianceSky: "radianceSky",
+    RadianceAgent => RadianceAgent: "radianceAgent",
+    RadianceTextSecondary => RadianceTextSecondary: "radianceTextSecondary",
+    RadianceBorderInteractive => RadianceBorderInteractive: "radianceBorderInteractive",
+    RadianceOnBrand => RadianceOnBrand: "radianceOnBrand",
+    RadianceGradientStart => RadianceGradientStart: "radianceGradientStart",
+    RadianceGradientMid1 => RadianceGradientMid1: "radianceGradientMid1",
+    RadianceGradientMid2 => RadianceGradientMid2: "radianceGradientMid2",
+    RadianceGradientEnd => RadianceGradientEnd: "radianceGradientEnd",
 }
 
 macro_rules! define_theme_bg {
     ( $( $variant:ident => $token:ident : $name:literal, )* ) => {
         /// TS: `ThemeBg`（`Exclude<ThemeToken, ThemeColor>`）。
         ///
-        /// 10 个变体按 [`ThemeToken::ALL`] 中背景 token 的相对顺序排列；前景 token 用
+        /// 14 个变体按 [`ThemeToken::ALL`] 中背景 token 的相对顺序排列；前景 token 用
         /// [`ThemeColor`] 表示。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum ThemeBg {
@@ -422,7 +476,7 @@ macro_rules! define_theme_bg {
 
         impl ThemeBg {
             /// 全部 background token，声明顺序。
-            pub const ALL: [ThemeBg; 10] = [ $( ThemeBg::$variant, )* ];
+            pub const ALL: [ThemeBg; 14] = [ $( ThemeBg::$variant, )* ];
 
             /// 对应的 [`ThemeToken`]。
             pub const fn token(self) -> ThemeToken {
@@ -471,82 +525,12 @@ define_theme_bg! {
     IslandBg => IslandBg: "islandBg",
     PulseBg => PulseBg: "pulseBg",
     DecisionBg => DecisionBg: "decisionBg",
+    RadianceCanvasBg => RadianceCanvasBg: "radianceCanvasBg",
+    RadianceSurfaceBg => RadianceSurfaceBg: "radianceSurfaceBg",
+    RadianceSurfaceMutedBg => RadianceSurfaceMutedBg: "radianceSurfaceMutedBg",
+    RadianceBrandTintBg => RadianceBrandTintBg: "radianceBrandTintBg",
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn descriptors_follow_the_token_declaration_order() {
-        assert_eq!(THEME_TOKENS.len(), ThemeToken::ALL.len());
-        assert_eq!(THEME_COLOR_NAMES.len(), 64);
-        for (index, token) in ThemeToken::ALL.iter().enumerate() {
-            let descriptor = THEME_TOKENS[index];
-            assert_eq!(descriptor.slot, token.slot(), "slot of {token}");
-            assert_eq!(THEME_COLOR_NAMES[index], token.as_str());
-            assert_eq!(ThemeToken::from_str(token.as_str()), Some(*token));
-        }
-    }
-
-    #[test]
-    fn fallbacks_are_known_and_in_the_same_slot() {
-        // TS: `defineThemeTokens()` —— 同样的两条不变量，同样的错误文案。
-        for (token, descriptor) in ThemeToken::ALL.iter().zip(THEME_TOKENS.iter()) {
-            let Some(fallback) = descriptor.fallback else {
-                continue;
-            };
-            assert!(
-                ThemeToken::ALL.contains(&fallback),
-                "Theme token {token} has unknown fallback {fallback}"
-            );
-            assert_eq!(
-                fallback.slot(),
-                descriptor.slot,
-                "Theme token {token} has fallback {fallback} in a different color slot"
-            );
-        }
-        let optional: Vec<&str> = ThemeToken::ALL
-            .iter()
-            .zip(THEME_TOKENS.iter())
-            .take(56)
-            .filter(|(_, descriptor)| descriptor.fallback.is_some())
-            .map(|(token, _)| token.as_str())
-            .collect();
-        assert_eq!(
-            optional,
-            vec![
-                "scrollbarTrack",
-                "scrollbarThumb",
-                "searchMatchBg",
-                "searchMatchText",
-                "thinkingMax"
-            ]
-        );
-    }
-
-    #[test]
-    fn theme_color_and_bg_partition_every_token() {
-        assert_eq!(ThemeColor::ALL.len() + ThemeBg::ALL.len(), 64);
-        for token in ThemeToken::ALL {
-            match token.slot() {
-                Slot::Foreground => {
-                    let color = ThemeColor::from_token(token).expect("foreground token");
-                    assert_eq!(color.token(), token);
-                    assert_eq!(color.as_str(), token.as_str());
-                    assert_eq!(ThemeBg::from_token(token), None);
-                }
-                Slot::Background => {
-                    let bg = ThemeBg::from_token(token).expect("background token");
-                    assert_eq!(bg.token(), token);
-                    assert_eq!(bg.as_str(), token.as_str());
-                    assert_eq!(ThemeColor::from_token(token), None);
-                }
-            }
-        }
-        // Names in the wrong slot are rejected.
-        assert_eq!(ThemeColor::from_str("userMessageBg"), None);
-        assert_eq!(ThemeBg::from_str("accent"), None);
-        assert_eq!(ThemeColor::from_str("notAToken"), None);
-    }
-}
+#[path = "theme_tokens/tests.rs"]
+mod tests;

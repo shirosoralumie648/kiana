@@ -30,7 +30,13 @@ fn separate_instances_reserve_distinct_ids_under_the_same_session() {
 
     let recovered = second.save_with_id("100", "bash", "recovered").unwrap();
     assert!(first.save_with_id("100", "bash", "replacement").is_err());
+    assert!(first.save_with_id("100", "read", "collision").is_err());
+    assert!(first.save_with_id("00000100", "read", "collision").is_err());
     assert_eq!(first.read(&recovered.id).unwrap(), "recovered");
+    fs::write(first.root().join("00000100.read.log"), "ambiguous").unwrap();
+    assert!(first.read("100").is_err());
+    assert!(first.remove("100").is_err());
+    assert!(recovered.path.exists());
     assert_eq!(first.save("bash", "after recovery").unwrap().id, "101");
 }
 

@@ -1,4 +1,4 @@
-//! `pty`（docs/protocol.md）：覆盖启动事件、原始字节、退出码、输入与窗口调整。
+//! `pty`（docs/wiki/reference/control-protocol-v3.md）：覆盖启动事件、原始字节、退出码、输入与窗口调整。
 //!
 //! 对应 packages/env/test/terminal.test.ts（7 个用例，逐条移植）；另有一条不经过行规程缓冲的
 //! 全速输入顺序回归（`delivers_input_in_arrival_order_at_full_speed`），理由见 `keeps_input_in_order`。

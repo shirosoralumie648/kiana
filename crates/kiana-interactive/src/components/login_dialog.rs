@@ -19,8 +19,7 @@
 //!
 //! ## 边界：只负责显示与收集输入
 //!
-//! 组件不发起网络请求，也不知道 provider 细节。上游是
-//! `interactive_mode/commands/auth.rs` 的 `spawn_auth_ui_loop`：它把 runtime 推送的
+//! 组件仅显示认证状态。宿主把 runtime 推送的
 //! `AuthEvent` 翻译成 `show_auth` / `show_device_code` / `show_progress` 等调用；用户
 //! 提交的文本经 `show_manual_input` / `show_prompt` 返回的 receiver 交回
 //! `await_dialog_receiver`。因此这些 `show_*` 方法都可以在 UI 线程上同步调用。

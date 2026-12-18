@@ -233,6 +233,8 @@ async fn work_command_creates_runs_verifies_closes_and_forks() {
             .expect("ok");
         assert!(runs.contains("run-1"), "{runs}");
         assert!(runs.contains("failed"), "{runs}");
+        assert!(runs.contains("1 ms") && runs.contains("evidence=0"), "{runs}");
+        assert!(!runs.contains("ship the release") && !runs.contains("boom"), "{runs}");
 
         let refused = execute_headless(&harness.session, "/work accept 1")
             .await

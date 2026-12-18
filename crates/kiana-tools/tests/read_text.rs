@@ -56,6 +56,9 @@ async fn read_line_numbers() {
     let numbered = definition(&temp, ReadTextSettings::default());
     let plain = definition(&temp, settings(json!({"lineNumbers": false})));
     let legacy = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    assert!(numbered.description.contains("after the first TAB"));
+    assert!(!plain.description.contains("row number"));
+    assert_eq!(plain.description, legacy.description);
     let params = json!({"path": "lines.txt"});
 
     let all = read(&numbered, &temp, params.clone()).await;
@@ -76,6 +79,18 @@ async fn read_line_numbers() {
         text_output(&read(&plain, &temp, range.clone()).await).as_bytes(),
         text_output(&read(&legacy, &temp, range).await).as_bytes()
     );
+}
+
+#[test]
+fn read_description_uses_the_selected_text_limits() {
+    let temp = TempDir::new().unwrap();
+    for numbers in [false, true] {
+        let options = settings(json!({"lineNumbers": numbers, "maxOutputBytes": 8192}));
+        let tool = definition(&temp, options);
+        assert!(tool.description.contains("8192 bytes"));
+        assert!(!tool.description.contains("50KB"));
+        assert_eq!(tool.description.contains("after the first TAB"), numbers);
+    }
 }
 
 #[tokio::test]

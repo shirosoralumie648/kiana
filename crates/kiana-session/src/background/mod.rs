@@ -60,7 +60,7 @@ pub use journal::{
 pub use limits::{BackgroundDiagnostic, resolve_background_limits};
 pub use output::{AppendOutcome, BackgroundTaskOutput, DEFAULT_MAX_OUTPUT_BYTES};
 pub use retention::{DEFAULT_BACKGROUND_RETENTION_MS, PruneReport, prune_expired};
-pub use tool::wrap_bash_background;
+pub use tool::{wrap_bash_background, wrap_bash_background_scoped};
 
 /// 默认恢复尝试上限。
 pub const DEFAULT_MAX_RESUME_ATTEMPTS: u32 = 3;
@@ -181,6 +181,10 @@ pub struct BackgroundTaskSpec {
     pub work_id: Option<i64>,
     /// 关联的 Work run id。
     pub run_id: Option<String>,
+    /// 发起该后台任务时父会话的焦点 Work 数字 id（跨 Work 通知隔离）。
+    pub scope_work_id: Option<i64>,
+    /// 发起该后台任务时父会话的焦点 Work 规范 uid（跨 Work 通知隔离）。
+    pub scope_work_uid: Option<String>,
 }
 
 impl BackgroundTaskSpec {
@@ -200,6 +204,8 @@ impl BackgroundTaskSpec {
             work_backed: false,
             work_id: None,
             run_id: None,
+            scope_work_id: None,
+            scope_work_uid: None,
         }
     }
 
@@ -214,6 +220,13 @@ impl BackgroundTaskSpec {
     pub fn with_work_identity(mut self, work_id: i64, run_id: impl Into<String>) -> Self {
         self.work_id = Some(work_id);
         self.run_id = Some(run_id.into());
+        self
+    }
+
+    /// 绑定发起该后台任务时的父会话 Work 焦点作用域，避免终态通知跨 Work 泄漏。
+    pub fn with_work_scope(mut self, work_id: Option<i64>, work_uid: Option<String>) -> Self {
+        self.scope_work_id = work_id;
+        self.scope_work_uid = work_uid;
         self
     }
 
@@ -246,49 +259,7 @@ pub struct TaskOutputHandle {
     inner: Arc<Mutex<BackgroundTaskOutput>>,
 }
 
-impl TaskOutputHandle {
-    /// 测试用：直接包装一个已打开的输出文件。
-    #[cfg(test)]
-    pub(crate) fn from_output(output: BackgroundTaskOutput) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(output)),
-        }
-    }
-
-    /// 追加文本。
-    pub fn append(&self, text: &str) -> Result<AppendOutcome, BackgroundTaskError> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .append(text)
-            .map_err(BackgroundTaskError::Io)
-    }
-
-    /// 输出路径。
-    pub fn path(&self) -> PathBuf {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .path()
-            .to_path_buf()
-    }
-
-    /// 已写字节数。
-    pub fn written(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .written()
-    }
-
-    /// 是否截断。
-    pub fn is_truncated(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_truncated()
-    }
-}
+mod output_handle;
 
 /// 任务上下文。
 #[derive(Debug, Clone)]
@@ -744,6 +715,8 @@ impl BackgroundTaskManager {
             work_backed: spec.work_backed,
             work_id: spec.work_id,
             run_id: spec.run_id,
+            scope_work_id: spec.scope_work_id,
+            scope_work_uid: spec.scope_work_uid,
         };
         self.inner.options.journal.save(record).await?;
 
@@ -912,14 +885,7 @@ impl BackgroundTaskManager {
                 (output.written(), output.is_truncated())
             }
         };
-        let terminal = BackgroundTaskTerminal {
-            status: outcome.status,
-            reason: outcome.reason.clone(),
-            exit_code: outcome.exit_code,
-            usage: outcome.usage,
-            acceptance: outcome.acceptance.clone(),
-            finished_at_ms: now_millis(),
-        };
+        let terminal = outcome.into_terminal();
         let Some(finished) = self
             .inner
             .options
@@ -1175,14 +1141,7 @@ impl BackgroundTaskManager {
         if !outcome.output.is_empty() {
             let _ = output.append(&outcome.output)?;
         }
-        let terminal = BackgroundTaskTerminal {
-            status: outcome.status,
-            reason: outcome.reason,
-            exit_code: outcome.exit_code,
-            usage: outcome.usage,
-            acceptance: outcome.acceptance,
-            finished_at_ms: now_millis(),
-        };
+        let terminal = outcome.into_terminal();
         if let Some(finished) = self
             .inner
             .options
@@ -1212,6 +1171,7 @@ impl BackgroundTaskManager {
             reason: Some(reason.to_string()),
             exit_code: None,
             usage: TaskUsage::default(),
+            verification: None,
             acceptance: None,
             finished_at_ms: now_millis(),
         };
@@ -1266,9 +1226,12 @@ impl BackgroundTaskManager {
             output_bytes: current.output_bytes,
             output_truncated: current.output_truncated,
             usage: terminal.usage,
+            verification: terminal.verification,
             acceptance: terminal.acceptance.clone(),
             work_id: current.work_id,
             run_id: current.run_id.clone(),
+            scope_work_id: current.scope_work_id,
+            scope_work_uid: current.scope_work_uid.clone(),
         };
         self.inner
             .options

@@ -1,7 +1,7 @@
 //! Terminal prompt loop for a RAM-only session.
 
 use kiana_ai::types::ImageContent;
-use kiana_config::auth_guidance::format_no_models_available_message;
+use kiana_server::print_mode::NO_MODELS_HELP;
 use kiana_session::agent_session::{AgentSession, PromptOptions};
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -16,8 +16,8 @@ pub(super) async fn run(
     output: &Output,
 ) -> i32 {
     let session = runtime.session();
-    let code = if session.model().is_none() {
-        output.write_line_stderr(&format_no_models_available_message());
+    let code = if kiana_session::readonly_commands::selected_model_id(&session).is_none() {
+        output.write_line_stderr(NO_MODELS_HELP);
         1
     } else {
         tokio::select! {
@@ -89,6 +89,9 @@ async fn run_prompt(
             }
         }
         Ok(()) => {}
-        Err(error) => output.write_line_stderr(&format!("Error: {error}")),
+        Err(error) => output.write_line_stderr(&format!(
+            "Error: {}",
+            kiana_server::print_mode::terminal_prompt_error(&error)
+        )),
     }
 }

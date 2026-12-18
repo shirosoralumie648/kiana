@@ -30,7 +30,7 @@ def sources(directory):
 
 def check(root):
     shell = set(root.glob("scripts/*.sh")) | set(root.glob("protocol/tests/e2e/*.sh"))
-    desktop = set(sources(root / "desktop/src-tauri")) | set(sources(root / "desktop/scripts"))
+    desktop = set(sources(root / "desktop"))
     errors = []
     for path in sorted(shell | desktop):
         source = path.read_text(encoding="utf-8").replace("\\\n", "")

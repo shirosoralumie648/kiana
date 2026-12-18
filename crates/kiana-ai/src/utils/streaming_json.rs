@@ -1,8 +1,8 @@
 //! `utils/streaming-json.ts`——增量、宽容的 JSON 解析。
 //!
-//! TS 源共 559 行，是本次移植里最难复刻的部分（`spec/ai-core.md` §2.2.26、§8.2 第 1 条）。
+//! TS 源共 559 行，是本次移植里最难复刻的部分（`docs/wiki/reference/spec/ai-core.md` §2.2.26、§8.2 第 1 条）。
 //! [`ToolCallArgumentsStream`] 被 `kiana-agent-core` 的 `proxy.rs` 直接使用，公开形状**已冻结**
-//! （`ARCHITECTURE.md` §4.9）；本文件只填实现，并额外导出 TS 里也是公开面的
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.9）；本文件只填实现，并额外导出 TS 里也是公开面的
 //! [`StreamingJsonParser`]、[`JsonChange`]、[`JsonPath`]。
 //! Rust 侧另需 `PathSegment`（TS 的 `JsonPath` 元素是 `string | number`）以及
 //! `ToolCallArgumentsFinish`/`ToolCallArgumentsReplace` 两个返回值类型。
@@ -24,7 +24,7 @@
 //!
 //! 1. **孤立代理项**：TS 的字符串是 UTF-16，`\ud83d` 可以单独存在；Rust 的 [`String`] 不行。
 //!    解析器内部用 `Vec<u16>` 累积字符串，跨片段的代理对能正确合并，但一个**始终**没有配对的
-//!    代理项在快照里显示为 U+FFFD（`ARCHITECTURE.md` §8 第 31/32 条）。
+//!    代理项在快照里显示为 U+FFFD（`docs/wiki/reference/ARCHITECTURE.md` §8 第 31/32 条）。
 //! 2. **非有限数**：`Number("1e400")` 在 JS 里是 `Infinity`，`serde_json::Number` 存不下，
 //!    因此快照里落为 `null`（与 `kiana-json` 的 `js_parse` 同一处理，§8 第 32 条）。
 //!
@@ -114,7 +114,7 @@ use serde_json::{Map, Value};
 use crate::types::JsonObject;
 
 // ---------------------------------------------------------------------------
-// 冻结的公开类型（形状不得改，见 ARCHITECTURE.md §4.9）
+// 冻结的公开类型（形状不得改，见 docs/wiki/reference/ARCHITECTURE.md §4.9）
 // ---------------------------------------------------------------------------
 
 /// `ToolCallArgumentsStream`（`streaming-json.ts:452`）：一次流式工具调用的参数。
@@ -279,7 +279,7 @@ impl ToolCallArgumentsStream {
     /// `crates/kiana-ai/tests/streaming_json.rs` 用 `Arc::ptr_eq` 锁定了这些行为。
     ///
     /// 说明：当前 `kiana-agent-core::proxy` 直接把 [`Self::append`] 的返回值写进 content
-    /// block，并没有使用这个视图；`partial()` 是 `ARCHITECTURE.md` §4.9 冻结的公开面，
+    /// block，并没有使用这个视图；`partial()` 是 `docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结的公开面，
     /// 供需要身份比较的调用方使用。
     pub fn partial(&self) -> PartialArguments {
         PartialArguments {

@@ -1,0 +1,120 @@
+//! Controls mapped by the currently displayed Agent view.
+use super::*;
+use crate::terminal_ui::{Caret, mouse::Gesture};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Key(&'static str),
+    Command(&'static str),
+    Choice(usize),
+    DialogChoice(usize),
+    DialogBody,
+    Diff,
+    DialogList,
+    Input(Caret),
+    Compose(ComposeAction),
+    Picker,
+    Path(usize),
+    PathMenu,
+    Transcript,
+    Tool(usize, usize),
+    Latest,
+}
+
+/// Keep a click on a stable, local control if another area changed between
+/// mouse down and up. Never transfer a click to a different command or turn.
+pub(super) fn stable(before: &Hits<Target>, after: &Hits<Target>, p: mouse::Pointer) -> bool {
+    if let Some((target, _)) = after.target(p)
+        && matches!(
+            target,
+            Target::Tool(..)
+                | Target::Input(_)
+                | Target::Latest
+                | Target::Compose(ComposeAction::Take(_))
+                | Target::Key("\x0f" | "\x1c")
+        )
+    {
+        return before.target(p) == after.target(p);
+    }
+    false
+}
+
+pub(super) fn shortcut(key: &str) -> Option<Target> {
+    Some(match key {
+        "PgDn" => Target::Latest,
+        "Y" => Target::Key("y"),
+        "Y/N" => Target::Key("n"),
+        _ => Target::Key(mouse::key(key)?),
+    })
+}
+
+impl Ui {
+    pub(super) async fn pointer(
+        &mut self,
+        rpc: &mut Rpc,
+        target: Target,
+        x: usize,
+        gesture: Gesture,
+        rows: usize,
+    ) -> Result<(), String> {
+        let up = gesture == Gesture::Up;
+        match target {
+            Target::Diff => {
+                if let Some(view) = &mut self.diff {
+                    view.scroll(up, 3);
+                }
+            }
+            Target::Compose(action) => return self.compose_action(action),
+            Target::Input(row) => {
+                self.recalled = None;
+                let editor = if let Some(dialog) = self.dialogs.front_mut() {
+                    &mut dialog.input
+                } else if let Some(edit) = &mut self.plan_editor {
+                    &mut edit.text
+                } else if self.picker.is_some() {
+                    &mut self.query
+                } else {
+                    &mut self.draft
+                };
+                editor.seek(row, x);
+            }
+            Target::Key(key) => return self.key(rpc, key, rows).await,
+            Target::Command(cmd) => {
+                self.notice.clear();
+                return self.command(rpc, cmd).await;
+            }
+            Target::Choice(i) => {
+                if self.query.rejected || i >= self.choices().len() {
+                    return Ok(());
+                }
+                self.selected = i;
+                // The typed /q alias takes precedence on keyboard Enter.
+                // A click always addresses the visible row, including for /q.
+                if self.picker == Some(Picker::Actions)
+                    && matches!(self.query.text.trim(), "q" | "exit")
+                {
+                    return self.key(rpc, "\t", rows).await;
+                }
+                return self.key(rpc, "\r", rows).await;
+            }
+            Target::Path(i) => self.insert_path(i),
+            Target::PathMenu => self.step_path(!up),
+            Target::Picker => self.selected = mouse::step(self.selected, self.choices().len(), up),
+            Target::DialogChoice(_) | Target::DialogBody | Target::DialogList => {
+                if let Some(dialog) = self.dialogs.front_mut() {
+                    dialog.pointer(target, up);
+                }
+            }
+            Target::Tool(id, row) => self.feed.toggle_tool(id, row),
+            Target::Transcript => {
+                self.scroll = if up {
+                    self.scroll.saturating_add(3)
+                } else {
+                    self.scroll.saturating_sub(3)
+                }
+            }
+            Target::Latest => self.scroll = 0,
+        }
+        Ok(())
+    }
+}

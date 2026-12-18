@@ -1,7 +1,9 @@
+//! 从工具回执提取 Work 证据及其绑定信息，供核验时关联实际执行。
+
 use kiana_ai::types::JsonValue;
 use serde::{Deserialize, Serialize};
 
-use crate::subagent::result::ToolReceipt;
+use crate::subagent::result::{ArtifactRef, ToolReceipt};
 
 /// 一条可审计的工具执行证据。
 ///
@@ -28,6 +30,12 @@ pub struct WorkEvidence {
     /// 原始输出（有界；超过上限或流里没有结果时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<JsonValue>,
+    /// 超过内联上限时落盘至会话 `ArtifactStore` 的参数引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_artifact: Option<ArtifactRef>,
+    /// 超过内联上限时落盘至会话 `ArtifactStore` 的输出引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_artifact: Option<ArtifactRef>,
     /// 执行状态。
     pub status: String,
     /// 宿主签发的执行来源：`Some(true)` 为宿主内建工具，`Some(false)` 为扩展/非内建工具，
@@ -49,6 +57,8 @@ impl From<&ToolReceipt> for WorkEvidence {
             output_sha256: receipt.output_sha256.clone(),
             arguments: receipt.arguments.clone(),
             output: receipt.output.clone(),
+            args_artifact: receipt.args_artifact.clone(),
+            output_artifact: receipt.output_artifact.clone(),
             status: receipt.status.as_str().to_string(),
             host_builtin: receipt.host_builtin,
             signed_receipt: receipt.signed_receipt.clone(),

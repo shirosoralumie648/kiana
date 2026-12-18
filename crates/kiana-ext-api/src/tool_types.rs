@@ -5,7 +5,7 @@
 //!
 //! # 契约上移
 //!
-//! `ARCHITECTURE.md` §3.4/§5 决定：具体工具的 `Input`/`Details` 与 `TruncationResult` 定义在
+//! `docs/wiki/reference/ARCHITECTURE.md` §3.4/§5 决定：具体工具的 `Input`/`Details` 与 `TruncationResult` 定义在
 //! 本模块（`ToolCallEvent`/`ToolResultEvent` 引用它们，而 `kiana-tools`（L8）依赖本 crate（L7））。
 //! `kiana-tools::bash/read/edit/...` 与 `kiana-tools::truncate` 只再导出，不得复制。
 //!
@@ -117,7 +117,7 @@ pub struct ToolNamespace {
 ///
 /// TS: `types.ts#ToolLoadoutChanges`。`descriptions` 与 `hiddenDeclarations` 均可选。
 /// 映射使用 [`IndexMap`](indexmap::IndexMap) 保留插入序（spec §5.2 的 `BTreeMap` 草图被
-/// `ARCHITECTURE.md` §6.3 的键序规则取代）。
+/// `docs/wiki/reference/ARCHITECTURE.md` §6.3 的键序规则取代）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolLoadoutChanges {

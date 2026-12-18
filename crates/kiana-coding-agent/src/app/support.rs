@@ -1,3 +1,5 @@
+//! 在启动层转换诊断、路径和扩展输入，供初次创建和替换会话时复用。
+
 use crate::cli::setup::{Output, Style};
 use kiana_ai::utils::abort::AbortScope;
 use kiana_config::settings::diagnostics::DiagnosticKind;
@@ -6,13 +8,6 @@ use kiana_session::agent_session_services::AgentSessionRuntimeDiagnostic;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// 尽力冲刷进程的 stdout/stderr（TS 的 `writableLength` 等待在 Rust 没有对应物）。
-pub(super) fn flush_stdio() {
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-}
 
 /// `reportDiagnostics(diagnostics)`。
 pub(super) fn report_diagnostics(diagnostics: &[AgentSessionRuntimeDiagnostic], output: &Output) {

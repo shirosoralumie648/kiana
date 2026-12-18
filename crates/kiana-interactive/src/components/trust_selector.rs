@@ -6,8 +6,7 @@
 //!
 //! # 调用方与数据流
 //!
-//! 生产入口是 `interactive_mode/commands/auth.rs` 的 `show_trust_selector`（`/trust`
-//! 命令）：宿主传入 cwd、`trust.json` 里该目录的最近决定（读取失败按"无决定"处理）与
+//! 宿主传入 cwd、`trust.json` 里该目录的最近决定（读取失败按“无决定”处理）与
 //! 当前会话的信任状态。选项列表来自
 //! [`get_project_trust_options`]（`kiana-config`），构造时以 `include_session_only =
 //! false` 调用，因此列表固定为：`Trust` →（有父目录时）`Trust parent folder (<parent>)`

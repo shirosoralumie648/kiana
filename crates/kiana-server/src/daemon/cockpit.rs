@@ -11,7 +11,8 @@ use kiana_session::agent_session::{
 };
 use kiana_session::approval_broker::parse_decision;
 use kiana_session_core::work_protocol::{
-    SCHEMA_VERSION, TRANSPORT_VERSION, envelope::Frame, errors::ErrorCode,
+    SCHEMA_VERSION, TRANSPORT_VERSION, commands::ConversationScope, envelope::Frame,
+    errors::ErrorCode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -91,7 +92,8 @@ impl Cockpit {
         let context = Arc::clone(&self.context);
         self.session.subscribe(Arc::new(move |event| {
             let mut projection = crate::lock_unpoisoned(&projection);
-            projection.observe(event, &space, &feed);
+            let host_run_id = session.current_run_id();
+            projection.observe(event, &space, Some(&host_run_id), &feed);
             let run = projection.run.clone();
             projection
                 .touches
@@ -168,6 +170,17 @@ impl Cockpit {
         if params.session_id != self.session.session_id() {
             return failure(ErrorCode::NotFound);
         }
+        if params
+            .expected_turn_id
+            .as_deref()
+            .is_some_and(|id| dispatcher.active_turn_id().as_deref() != Some(id))
+            || params
+                .expected_scope
+                .as_ref()
+                .is_some_and(|scope| self.session.marked_conversation().as_ref() != Some(scope))
+        {
+            return failure(ErrorCode::Conflict);
+        }
         for path in params.anchors.iter().filter_map(Anchor::path) {
             if let Err(error) = self.local.ide.validate_anchor_path(&self.space_id, path) {
                 return match error.into_response().status() {
@@ -222,6 +235,8 @@ impl Cockpit {
 struct Steer {
     session_id: String,
     text: String,
+    expected_turn_id: Option<String>,
+    expected_scope: Option<ConversationScope>,
     #[serde(default)]
     anchors: Vec<Anchor>,
 }
@@ -269,14 +284,19 @@ impl Anchor {
 }
 
 impl Projection {
-    fn observe(&mut self, event: &AgentSessionEvent, space: &str, feed: &EventFeed) {
+    fn observe(
+        &mut self,
+        event: &AgentSessionEvent,
+        space: &str,
+        host_run_id: Option<&str>,
+        feed: &EventFeed,
+    ) {
         if matches!(event, AgentSessionEvent::AgentStart) {
             self.tools.clear();
-            self.run = Some(
-                self.next_run
-                    .take()
-                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            );
+            self.run = self
+                .next_run
+                .take()
+                .or_else(|| host_run_id.filter(|id| !id.is_empty()).map(str::to_owned));
             return;
         }
         let Some(run) = self.run.as_deref() else {
@@ -416,7 +436,7 @@ mod tests {
             next_run: Some("run-1".into()),
             ..Default::default()
         };
-        projection.observe(&AgentSessionEvent::AgentStart, "space-1", &feed);
+        projection.observe(&AgentSessionEvent::AgentStart, "space-1", None, &feed);
         projection.observe(
             &AgentSessionEvent::ToolExecutionStart {
                 tool_call_id: "read-1".into(),
@@ -425,6 +445,7 @@ mod tests {
                 parent_tool_call_id: None,
             },
             "space-1",
+            None,
             &feed,
         );
         projection.observe(
@@ -437,6 +458,7 @@ mod tests {
                 parent_tool_call_id: None,
             },
             "space-1",
+            None,
             &feed,
         );
         publish_decision(
@@ -465,5 +487,38 @@ mod tests {
         assert_eq!(decision["type"], "cockpit.decision");
         assert_eq!(decision["decision_id"], "decision-1");
         assert_eq!(decision["steerable"], true);
+    }
+
+    #[test]
+    fn agent_start_uses_host_issued_run_id_without_fabricating_random_uuids() {
+        let feed = EventFeed::new();
+        let mut projection = Projection::default();
+        // Without next_run or a host-issued run ID, Projection must NOT fabricate a random UUID.
+        projection.observe(&AgentSessionEvent::AgentStart, "space-1", None, &feed);
+        assert!(projection.run.is_none());
+
+        // With a host-issued run ID from the session, Projection binds to that exact ID.
+        projection.observe(
+            &AgentSessionEvent::AgentStart,
+            "space-1",
+            Some("sess-42:3"),
+            &feed,
+        );
+        assert_eq!(projection.run.as_deref(), Some("sess-42:3"));
+        projection.observe(
+            &AgentSessionEvent::ToolExecutionStart {
+                tool_call_id: "call-1".into(),
+                tool_name: "read".into(),
+                args: json!({"path": "README.md"}),
+                parent_tool_call_id: None,
+            },
+            "space-1",
+            Some("sess-42:3"),
+            &feed,
+        );
+        let events = feed.latest_page(10).events;
+        assert_eq!(events.len(), 1);
+        let frame = super::super::local_event(&events[0]).unwrap();
+        assert_eq!(frame["run_id"], "sess-42:3");
     }
 }

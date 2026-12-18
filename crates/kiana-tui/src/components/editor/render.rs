@@ -1,6 +1,7 @@
 //! 生成编辑器文本、滚动边框和补全菜单的终端布局。
 //! 将鼠标坐标转换为候选条目或文本光标位置。
 
+use crate::accessibility::is_ascii_only;
 use crate::text::{slice_by_column, visible_width};
 use crate::tui::{
     Component, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType,
@@ -10,50 +11,9 @@ use crate::tui::{
 use super::utf16::{utf16_len, utf16_prefix, utf16_slice, utf16_suffix};
 use super::{BorderRenderFn, CURSOR_MARKER, Editor, word_wrap_line};
 
-// ============================================================================
-// 滚动指示边框
-// ============================================================================
-
-/// `createScrollBorder(direction, hiddenLineCount, width)`。
-///
-/// 按可用宽度依次尝试三种形态：
-/// 1. 标签（` ↑ N more `，前后各一空格）外还能余出 2 列：标签居中，两侧用 `─` 填满；
-/// 2. 放得下左对齐的 `indicator`（`─── ↑ N more `）：右侧补 `─`；
-/// 3. 都放不下：把 `indicator` 按列宽截到 `width - visible_width(ellipsis)` 后拼 `...`，
-///    保证不切坏宽字符。
-///
-/// `width == 0` 时返回空串。返回的是未着色文本；调用方
-/// [`Editor::base_top_border`]/[`Editor::base_bottom_border`] 再统一着色。
-fn create_scroll_border(direction: &str, hidden_line_count: usize, width: usize) -> String {
-    let available_width = width;
-    let label = format!(" {direction} {hidden_line_count} more ");
-    let label_width = visible_width(&label);
-    if label_width + 2 <= available_width {
-        let left_width = (available_width - label_width) / 2;
-        return format!(
-            "{}{}{}",
-            "─".repeat(left_width),
-            label,
-            "─".repeat(available_width - left_width - label_width)
-        );
-    }
-
-    let indicator = format!("─── {direction} {hidden_line_count} more ");
-    let remaining = available_width.saturating_sub(visible_width(&indicator));
-    // `remaining >= 0` 在 usize 上恒真（JS 的 `availableWidth - visibleWidth(indicator)` 可能为负，
-    // 此时 `remaining >= 0` 为 false，落到省略号分支）。
-    if visible_width(&indicator) <= available_width {
-        return format!("{indicator}{}", "─".repeat(remaining));
-    }
-
-    let ellipsis: String = "...".chars().take(available_width).collect();
-    let indicator_width = available_width.saturating_sub(visible_width(&ellipsis));
-    format!(
-        "{}{}",
-        slice_by_column(&indicator, 0, indicator_width, true),
-        ellipsis
-    )
-}
+#[path = "render/borders.rs"]
+mod borders;
+use borders::create_scroll_border;
 
 /// 一条布局行（TS `LayoutLine`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,22 +65,32 @@ impl Editor {
 
     /// Default top border, used by custom border renderers for composition.
     pub fn base_top_border(&self, width: usize, hidden_line_count: usize) -> String {
-        let border = if hidden_line_count > 0 {
-            create_scroll_border("↑", hidden_line_count, width)
+        let (arrow, rule) = if is_ascii_only() {
+            ("^", "-")
         } else {
-            "─".repeat(width)
+            ("↑", "─")
+        };
+        let border = if hidden_line_count > 0 {
+            create_scroll_border(arrow, hidden_line_count, width)
+        } else {
+            rule.repeat(width)
         };
         (self.border_color)(&border)
     }
 
     /// TS `super.renderBottomBorder(width, hiddenLineCount)`。
     ///
-    /// 与 [`Editor::base_top_border`] 相同，只是滚动指示方向为 `↓`。
+    /// 与 [`Editor::base_top_border`] 相同，只是滚动指示方向为 `↓`（ASCII 模式下为 `v`）。
     pub fn base_bottom_border(&self, width: usize, hidden_line_count: usize) -> String {
-        let border = if hidden_line_count > 0 {
-            create_scroll_border("↓", hidden_line_count, width)
+        let (arrow, rule) = if is_ascii_only() {
+            ("v", "-")
         } else {
-            "─".repeat(width)
+            ("↓", "─")
+        };
+        let border = if hidden_line_count > 0 {
+            create_scroll_border(arrow, hidden_line_count, width)
+        } else {
+            rule.repeat(width)
         };
         (self.border_color)(&border)
     }
@@ -138,7 +108,8 @@ impl Editor {
             let scroll = if hidden_line_count == 0 {
                 String::new()
             } else {
-                format!(" ↓ {hidden_line_count}")
+                let arrow = if is_ascii_only() { "v" } else { "↓" };
+                format!(" {arrow} {hidden_line_count}")
             };
             if let Some(preview) = self.paste_preview(width.saturating_sub(visible_width(&scroll)))
             {

@@ -3,13 +3,17 @@
 
 use super::*;
 
-/// SGR 鼠标事件（TS `SgrMouseEvent`）。
+/// A decoded SGR mouse report in zero-based terminal cells.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SgrMouseEvent {
-    pub(super) button: i64,
-    pub(super) x: isize,
-    pub(super) y: isize,
-    pub(super) release: bool,
+pub struct SgrMouseEvent {
+    /// Encoded button, modifiers and motion flags.
+    pub button: i64,
+    /// Column, or -1 for an invalid zero coordinate.
+    pub x: isize,
+    /// Row, or -1 for an invalid zero coordinate.
+    pub y: isize,
+    /// Lower-case final byte in a release report.
+    pub release: bool,
 }
 
 /// 滚轮事件（TS `WheelEvent`）。
@@ -43,7 +47,7 @@ pub(super) struct ScrollToEndIndicatorRect {
 }
 
 impl TuiAltScreen {
-    /// `handleMouseEvent(raw)`（`spec/tui-core.md` §2.13.8）。
+    /// `handleMouseEvent(raw)`（`docs/wiki/reference/spec/tui-core.md` §2.13.8）。
     ///
     /// 事件类型：`m` 结尾 = Release；motion 位（32）为真时，低两位为 3（无按键）是 Move，
     /// 否则是 Drag；其余都是 Press。有 capture 或按下目标时走"重放"分支，否则依次尝试
@@ -401,7 +405,7 @@ pub(super) fn run_best_effort<F: FnOnce()>(callback: F) {
 ///
 /// 三段数字分别是按键码、1 基列、1 基行；返回时坐标转成 0 基。末尾 `M` 表示按下/移动、
 /// `m` 表示松开。空串或含非 ASCII 数字段返回 `None`；数值用饱和运算解析（超大值不会溢出）。
-pub(super) fn parse_sgr_mouse_event(data: &str) -> Option<SgrMouseEvent> {
+pub fn parse_sgr_mouse_event(data: &str) -> Option<SgrMouseEvent> {
     let rest = data.strip_prefix("\x1b[<")?;
     let mut parts = rest.split(';');
     let button = parts.next()?;

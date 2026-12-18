@@ -133,9 +133,13 @@ pub fn fixture(path: &str) -> PathBuf {
 }
 
 pub fn session(path: &Path, id: &str, date: &str, version: u32) -> Vec<u8> {
+    session_for_cwd(path, id, date, version, Path::new("/examples/demo"))
+}
+
+pub fn session_for_cwd(path: &Path, id: &str, date: &str, version: u32, cwd: &Path) -> Vec<u8> {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let entries = [
-        json!({"type":"session", "id":id, "cwd":"/examples/demo", "timestamp":date, "version":version}),
+        json!({"type":"session", "id":id, "cwd":cwd, "timestamp":date, "version":version}),
         json!({"type":"message", "id":"m1", "parentId":null, "timestamp":date,
             "message":{"role":"user","content":"fixture","timestamp":1}}),
         json!({"type":"message", "id":"m2", "parentId":"m1", "timestamp":date,

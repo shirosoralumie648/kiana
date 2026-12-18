@@ -58,7 +58,7 @@ LITERAL_RULES = (
         r"|\bdropped thinking blocks=(?:0|\{[^}]+\})",
         re.IGNORECASE,
     )),
-    ("internal-milestone", re.compile(r"\bdocs/plans/[^\s\"']*|\bWP[0-9]+\b", re.IGNORECASE)),
+    ("internal-milestone", re.compile(r"\btarget/kiana-eval-reports/[^\s\"']*|\bWP[0-9]+\b", re.IGNORECASE)),
     ("empty-placeholder", re.compile(
         r"^\s*not\s+connected[.!]?\s*$|/work\b[^\n.!?]*\b(?:is\s+)?not\s+connected\b[^\n.!?]*[.!]?\s*$",
         re.IGNORECASE,

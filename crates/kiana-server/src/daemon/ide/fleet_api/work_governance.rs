@@ -66,6 +66,10 @@ pub(super) struct WorkflowStart {
 }
 
 impl WorkGovernance {
+    pub(super) fn remember(&self, uid: WorkUid, project: WorkProject) {
+        self.projects.borrow_mut().insert(uid, project);
+    }
+
     pub(super) fn project_for_agent(&self, agent: AgentId) -> Option<WorkProject> {
         self.projects
             .borrow()
@@ -104,7 +108,7 @@ impl WorkGovernance {
         let uid = WorkUid(header.work_uid);
         let project = self.project(fleet, catalog, &uid, request)?;
         let run = engine
-            .start_governed_workflow(
+            .start_recorded_workflow(
                 &project,
                 WorkWorkflowRequest {
                     definition: workflow.definition,
@@ -113,6 +117,7 @@ impl WorkGovernance {
                     checkpoints: workflow.checkpoints,
                     packages,
                 },
+                header.revision,
             )
             .map_err(engine_error)?;
         self.projects

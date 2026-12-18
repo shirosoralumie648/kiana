@@ -8,7 +8,7 @@
 //! export function decodeHtmlEntityAt(html: string, index: number): DecodedHtmlEntity | undefined
 //! ```
 //!
-//! ## UTF-16（`ARCHITECTURE.md` §4.6，`spec/ca-cli.md` §8.2 第 8 条）
+//! ## UTF-16（`docs/wiki/reference/ARCHITECTURE.md` §4.6，`docs/wiki/reference/spec/ca-cli.md` §8.2 第 8 条）
 //!
 //! `decodeHtmlEntityAt` 的 `index` 与返回的 `length` 都按 **UTF-16 code unit** 计：
 //! `index` 指向 `&`；`html.indexOf(";", index + 1)` 上限 16 个 code unit；
@@ -23,7 +23,7 @@
 //! ## 已知偏差
 //!
 //! - 代理项码点（`0xD800..=0xDFFF`）：JS 的 `String.fromCodePoint` 会产生孤立代理项，
-//!   Rust `String` 无法表示，替换为 `U+FFFD`（同类记录见 `ARCHITECTURE.md` §8 第 31 条）。
+//!   Rust `String` 无法表示，替换为 `U+FFFD`（同类记录见 `docs/wiki/reference/ARCHITECTURE.md` §8 第 31 条）。
 //! - 输入 `&str` 中不含孤立代理项，因此 `index + 1` 落在代理对中间时 `from_utf16` 失败
 //!   等价于 JS 里得到一段含孤立代理项的实体名——它不可能匹配任何实体，返回 `None`。
 //!

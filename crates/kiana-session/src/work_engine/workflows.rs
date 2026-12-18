@@ -1,8 +1,9 @@
 //! Session authority, run discovery, and lifecycle controls for Work workflows.
 
+use crate::work_engine::storage::WorkLease;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,7 +17,7 @@ use crate::subagent::result::sha256_hex;
 use crate::work_d0::{PlanRevision, WorkUid};
 use crate::work_pm_v2::{
     ChangeApproval, ChangeRecord, WeakWorkProject, WorkActor, WorkPackage, WorkPhase, WorkProject,
-    WorkWorkflowRequest,
+    WorkStrategy, WorkWorkflowRequest,
 };
 use crate::workflow::{
     AgentInvocation, CommandInvocation, CommandOutput, FleetWorkflowHost, WeakWorkflowRun,
@@ -33,24 +34,43 @@ thread_local! {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedRun {
-    definition: Value,
-    inputs: Value,
-    scope: Vec<String>,
-    work_uid: Option<WorkUid>,
+pub(super) struct SavedRun {
+    pub(super) definition: Value,
+    pub(super) inputs: Value,
+    pub(super) scope: Vec<String>,
+    pub(super) work_uid: Option<WorkUid>,
     #[serde(default)]
-    owner: Option<String>,
+    pub(super) owner: Option<String>,
     #[serde(default)]
     governance: Option<SavedGovernance>,
-    created_at_ms: u64,
-    cancelled: bool,
+    pub(super) created_at_ms: u64,
+    pub(super) cancelled: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SavedGovernance {
     revision: PlanRevision,
     packages: Vec<WorkPackage>,
+    /// A start bound to a selected Work retains the PM conversation boundary.
+    /// An explicit Work request in Agent retains its direct session boundary.
+    #[serde(default)]
+    focused: bool,
+    /// Revision of the user's Work ledger, distinct from the project's
+    /// internal plan revision and from the workflow graph revision.
+    #[serde(default)]
+    work_revision: Option<u64>,
+    /// Older runs obtain their strategy from the Work initiation snapshot.
+    #[serde(default)]
+    strategy: Option<WorkStrategy>,
 }
+
+mod focused;
+mod governance;
+mod inspection;
+mod receipts;
+pub use focused::WorkWorkflowTarget;
+pub use inspection::WorkflowInspection;
+pub use receipts::WorkflowCheck;
 
 impl WorkEngine {
     /// Opens the checkpoint store used by workflows in this workspace.
@@ -86,13 +106,6 @@ impl WorkEngine {
         Ok(definition)
     }
 
-    /// Lists workflow run identifiers visible to this session.
-    pub fn workflow_runs(&self) -> Result<Vec<String>, WorkEngineError> {
-        let mut ids = storage::list(&self.run_directory()?, ".json")?;
-        ids.retain(|id| valid_id(id));
-        Ok(ids)
-    }
-
     /// Starts a workflow with the session Fleet as its execution host.
     pub fn start_workflow(
         &self,
@@ -101,6 +114,13 @@ impl WorkEngine {
         run_id: &str,
         inputs: Value,
     ) -> Result<WorkflowRun, WorkEngineError> {
+        if self.on_pm_home()
+            || self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm
+        {
+            return Err(WorkEngineError::Refused(
+                "Select a Work and start a governed workflow with its authorized budget.".into(),
+            ));
+        }
         let host = Rc::new(FleetWorkflowHost::for_session(
             fleet.clone(),
             self.session.clone(),
@@ -122,14 +142,43 @@ impl WorkEngine {
         project: &WorkProject,
         request: WorkWorkflowRequest,
     ) -> Result<WorkflowRun, WorkEngineError> {
+        self.start_bound_workflow(project, request, None, false)
+    }
+
+    /// A client creating or explicitly naming a Work from outside the PM
+    /// conversation still binds execution to its observed ledger revision.
+    pub fn start_recorded_workflow(
+        &self,
+        project: &WorkProject,
+        request: WorkWorkflowRequest,
+        expected_revision: u64,
+    ) -> Result<WorkflowRun, WorkEngineError> {
+        self.start_bound_workflow(project, request, Some(expected_revision), false)
+    }
+
+    fn start_bound_workflow(
+        &self,
+        project: &WorkProject,
+        request: WorkWorkflowRequest,
+        work_revision: Option<u64>,
+        focused: bool,
+    ) -> Result<WorkflowRun, WorkEngineError> {
         self.ensure_execution()?;
+        if !self.visible_in_conversation(focused.then_some(project.work_uid())) {
+            return Err(WorkEngineError::Refused(
+                "Select the Work that owns this workflow.".into(),
+            ));
+        }
         let (host, scope) =
             project.prepare_workflow_host(WorkActor::MasterPm, request.packages.clone())?;
         let revision = project
             .plan()
             .ok_or_else(|| WorkEngineError::State("Work plan is missing.".into()))?
             .revision;
-        let host = host.with_command_host(self.workflow_host(&project.fleet())?);
+        let mut host = host.with_command_host(self.workflow_host(&project.fleet())?);
+        if let Some(version) = work_revision {
+            host = host.with_work_owner(self.session.clone(), version);
+        }
         self.start_run(
             request.definition,
             &request.run_id,
@@ -141,6 +190,9 @@ impl WorkEngine {
                 SavedGovernance {
                     revision,
                     packages: request.packages,
+                    focused,
+                    work_revision,
+                    strategy: Some(project.strategy()),
                 },
             )),
         )
@@ -199,29 +251,29 @@ impl WorkEngine {
         Ok(run)
     }
 
-    /// Reads the status of a live or recorded workflow run.
-    pub fn workflow_status(&self, id: &str) -> Result<WorkflowStatus, WorkEngineError> {
-        let (id, saved) = self.find_run(id)?;
-        if saved.cancelled {
-            return Ok(WorkflowStatus::Failed {
-                node_id: id,
-                message: "workflow run cancelled".into(),
-            });
-        }
-        if let Some((_, run)) = self.live_run(&id)? {
-            return Ok(run.status());
-        }
-        let run = self.restore_run(&id, saved, Rc::new(InspectOnly))?;
-        Ok(run.inspect_status()?)
-    }
-
-    /// Returns the governed Work identifier attached to the run, when present.
-    pub fn workflow_work_uid(&self, id: &str) -> Result<Option<WorkUid>, WorkEngineError> {
-        self.find_run(id).map(|(_, saved)| saved.work_uid)
-    }
-
-    /// Opens a workflow run from persisted state or reuses its live handle.
+    /// Compatibility handle. The executor still checks authority before
+    /// advancing. Interactive clients use `resume_workflow_checked` below.
     pub fn resume_workflow(&self, fleet: &Fleet, id: &str) -> Result<WorkflowRun, WorkEngineError> {
+        let run = self.attach_workflow(fleet, id)?;
+        run.resume_downstream();
+        Ok(run)
+    }
+
+    /// Only a deliberate resume may release the paused downstream nodes.
+    pub async fn resume_workflow_checked(
+        &self,
+        fleet: &Fleet,
+        id: &str,
+    ) -> Result<WorkflowRun, WorkEngineError> {
+        let run = self.attach_workflow(fleet, id)?;
+        run.authorize().await?;
+        self.require_saved_owner(run.id(), &self.load_run(run.id())?)?;
+        run.resume_downstream();
+        Ok(run)
+    }
+
+    /// Attach a control handle without releasing a pause or accepting a gate.
+    pub fn attach_workflow(&self, fleet: &Fleet, id: &str) -> Result<WorkflowRun, WorkEngineError> {
         self.ensure_execution()?;
         let (id, saved) = self.find_run(id)?;
         self.require_saved_owner(&id, &saved)?;
@@ -236,7 +288,6 @@ impl WorkEngine {
             if let Some(governance) = &saved.governance {
                 self.executable_project(fleet, &saved, governance.revision)?;
             }
-            run.resume_downstream();
             return Ok(run);
         }
         let lease = self.run_lease(&id)?;
@@ -301,85 +352,6 @@ impl WorkEngine {
             .reject_change(change_id, approval)?)
     }
 
-    fn resume_workflow_host(
-        &self,
-        fleet: &Fleet,
-        saved: &SavedRun,
-    ) -> Result<Rc<dyn WorkflowHost>, WorkEngineError> {
-        let command_host = self.workflow_host(fleet)?;
-        let Some(governance) = &saved.governance else {
-            if saved.work_uid.is_some() {
-                return Err(WorkEngineError::State(
-                    "The saved Work has no authenticated project snapshot.".into(),
-                ));
-            }
-            return Ok(Rc::new(command_host));
-        };
-        let project = self.executable_project(fleet, saved, governance.revision)?;
-        let (host, _) =
-            project.prepare_workflow_host(WorkActor::MasterPm, governance.packages.clone())?;
-        Ok(Rc::new(host.with_command_host(command_host)))
-    }
-
-    fn executable_project(
-        &self,
-        fleet: &Fleet,
-        saved: &SavedRun,
-        revision: PlanRevision,
-    ) -> Result<WorkProject, WorkEngineError> {
-        let project = self.restore_saved_project(fleet, saved)?;
-        if project.plan().is_none_or(|plan| plan.revision != revision) {
-            return Err(WorkEngineError::State(
-                "The saved workflow's Work plan revision is stale.".into(),
-            ));
-        }
-        if !matches!(project.phase(), WorkPhase::Planned | WorkPhase::Executing) {
-            return Err(WorkEngineError::State(
-                "The governed workflow awaits change review.".into(),
-            ));
-        }
-        Ok(project)
-    }
-
-    fn restore_saved_project(
-        &self,
-        fleet: &Fleet,
-        saved: &SavedRun,
-    ) -> Result<WorkProject, WorkEngineError> {
-        let uid = saved
-            .work_uid
-            .as_ref()
-            .filter(|_| saved.governance.is_some())
-            .ok_or_else(|| {
-                WorkEngineError::State("The saved workflow has no governed Work snapshot.".into())
-            })?;
-        let path = self.project_path(uid)?;
-        if let Some(project) = LIVE_PROJECTS
-            .with_borrow(|projects| projects.get(&path).and_then(WeakWorkProject::upgrade))
-        {
-            return Ok(project);
-        }
-        let project = WorkProject::restore_snapshot(&path, uid, fleet.clone(), self.authority())?;
-        remember_project(path, &project);
-        Ok(project)
-    }
-
-    fn project_path(&self, uid: &WorkUid) -> io::Result<PathBuf> {
-        Ok(self
-            .storage()?
-            .join("projects")
-            .join(sha256_hex(self.session.session_id().as_bytes()))
-            .join(format!("{}.json", sha256_hex(uid.as_str().as_bytes()))))
-    }
-
-    fn workflow_host(&self, fleet: &Fleet) -> Result<FleetWorkflowHost, WorkEngineError> {
-        Ok(FleetWorkflowHost::for_session(
-            fleet.clone(),
-            self.session.clone(),
-            self.root()?,
-        ))
-    }
-
     pub fn cancel_workflow(&self, id: &str) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let (id, saved) = self.find_run(id)?;
@@ -416,7 +388,11 @@ impl WorkEngine {
     ) -> Result<WorkflowStatus, WorkEngineError> {
         self.ensure_execution()?;
         self.ensure_workflow_scope(run.allowed_scope())?;
-        Ok(run.run_until_blocked().await?)
+        let status = run.run_until_blocked().await?;
+        if let WorkflowStatus::Finished { outcome, .. } = &status {
+            self.publish_command_receipts(run, *outcome).await?;
+        }
+        Ok(status)
     }
 
     fn ensure_workflow_scope(&self, allowed: &[String]) -> Result<(), WorkEngineError> {
@@ -445,15 +421,17 @@ impl WorkEngine {
         )?)
     }
 
-    fn find_run(&self, id: &str) -> Result<(String, SavedRun), WorkEngineError> {
+    pub(super) fn find_run(&self, id: &str) -> Result<(String, SavedRun), WorkEngineError> {
         match self.load_run(id) {
-            Ok(saved) => return Ok((id.to_owned(), saved)),
+            Ok(saved) => {
+                self.require_saved_owner(id, &saved)?;
+                return Ok((id.to_owned(), saved));
+            }
             Err(WorkEngineError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
         let mut found = None;
-        for run_id in self.workflow_runs()? {
-            let saved = self.load_run(&run_id)?;
+        self.visit_runs(|run_id, saved| {
             if saved.definition.get("id").and_then(Value::as_str) == Some(id)
                 && found
                     .as_ref()
@@ -461,7 +439,7 @@ impl WorkEngine {
             {
                 found = Some((run_id, saved.created_at_ms, saved));
             }
-        }
+        })?;
         if let Some((id, _, saved)) = found {
             return Ok((id, saved));
         }
@@ -485,9 +463,10 @@ impl WorkEngine {
         }
     }
 
-    fn register_run(&self, run: &WorkflowRun, lease: File) -> Result<(), WorkEngineError> {
+    fn register_run(&self, run: &WorkflowRun, lease: WorkLease) -> Result<(), WorkEngineError> {
         let key = (self.run_directory()?, run.id().to_owned());
         run.hold_lease(lease);
+        self.attach_workflow_events(run);
         LIVE_RUNS.with_borrow_mut(|runs| {
             runs.retain(|_, (_, run)| run.upgrade().is_some());
             runs.insert(key, (self.session.session_id(), run.downgrade()));
@@ -495,7 +474,10 @@ impl WorkEngine {
         Ok(())
     }
 
-    fn live_run(&self, id: &str) -> Result<Option<(String, WorkflowRun)>, WorkEngineError> {
+    pub(super) fn live_run(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, WorkflowRun)>, WorkEngineError> {
         let key = (self.run_directory()?, id.to_owned());
         Ok(LIVE_RUNS.with_borrow(|runs| {
             let (session, run) = runs.get(&key)?;
@@ -503,7 +485,22 @@ impl WorkEngine {
         }))
     }
 
-    fn require_run_owner(&self, id: &str, owner: &str) -> Result<(), WorkEngineError> {
+    pub(crate) fn live_workflow_summaries(&self) -> Vec<(String, WorkflowStatus, u64)> {
+        let session_id = self.session.session_id();
+        LIVE_RUNS.with_borrow(|runs| {
+            runs.iter()
+                .filter_map(|((_, run_id), (owner, weak))| {
+                    if owner != &session_id {
+                        return None;
+                    }
+                    let run = weak.upgrade()?;
+                    Some((run_id.clone(), run.status(), run.graph_revision()))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn require_run_owner(&self, id: &str, owner: &str) -> Result<(), WorkEngineError> {
         if self.session.session_id() != owner {
             return Err(WorkEngineError::Refused(format!(
                 "Workflow run {id:?} is controlled by another session."
@@ -515,6 +512,14 @@ impl WorkEngine {
     fn require_saved_owner(&self, id: &str, saved: &SavedRun) -> Result<(), WorkEngineError> {
         if let Some(owner) = &saved.owner {
             self.require_run_owner(id, owner)?;
+        }
+        let detached = saved.governance.as_ref().is_some_and(|gov| !gov.focused);
+        if !(self.visible_in_conversation(saved.work_uid.as_ref())
+            || detached && self.visible_in_conversation(None))
+        {
+            return Err(WorkEngineError::Refused(
+                "Select the conversation that owns this workflow.".into(),
+            ));
         }
         Ok(())
     }
@@ -528,7 +533,7 @@ impl WorkEngine {
         Ok(self.run_directory()?.join(format!("{id}.json")))
     }
 
-    fn run_lease(&self, id: &str) -> Result<File, WorkEngineError> {
+    fn run_lease(&self, id: &str) -> Result<WorkLease, WorkEngineError> {
         let directory = self.run_directory()?;
         fs::create_dir_all(&directory)?;
         match storage::try_lease(&directory.join(format!("{id}.lease"))) {
@@ -548,25 +553,11 @@ impl WorkEngine {
         Ok(directory)
     }
 }
-
-struct InspectOnly;
-
 fn remember_project(path: PathBuf, project: &WorkProject) {
     LIVE_PROJECTS.with_borrow_mut(|projects| {
         projects.retain(|_, project| project.upgrade().is_some());
         projects.insert(path, project.downgrade());
     });
-}
-
-#[async_trait::async_trait(?Send)]
-impl WorkflowHost for InspectOnly {
-    async fn agent(&self, _: AgentInvocation) -> Result<Value, String> {
-        Err("workflow inspection cannot execute nodes".into())
-    }
-
-    async fn command(&self, _: CommandInvocation) -> Result<CommandOutput, String> {
-        Err("workflow inspection cannot execute nodes".into())
-    }
 }
 
 fn require_directory(path: &Path) -> io::Result<()> {

@@ -1,11 +1,4 @@
-//! 公开面编译期测试（`ARCHITECTURE.md` §5.1/§5.5、spec ca-interactive-mode §5.1、
-//! spec ca-interactive-components §5.2）。
-//!
-//! 本文件检查两类公开契约：
-//! 1. 让每个应导出的名字以**类型位置**出现一次（`Option<T>` 不需要构造，也没有副作用），
-//!    从而在编译期证明它确实从 crate 根可见；
-//! 2. 用 `type_name` 比较路径，证明 crate 根 / barrel 的再导出与子模块里的定义是**同一项**
-//!    （不是副本）。
+//! Compile-time tests for standalone SDK widgets and their re-exports.
 
 #![allow(clippy::let_underscore_untyped)]
 
@@ -86,19 +79,6 @@ fn component_barrel_types_resolve_from_crate_root() {
 }
 
 // ---------------------------------------------------------------------------
-// modes/index.ts 交互侧 + interactive-mode.ts / tui-renderer.ts 入口
-// ---------------------------------------------------------------------------
-
-#[test]
-fn mode_entry_points_resolve_from_crate_root() {
-    let _: Option<kiana_interactive::InteractiveMode> = None;
-    let _: Option<kiana_interactive::InteractiveModeOptions> = None;
-    let _: Option<kiana_interactive::InteractiveTuiOptions> = None;
-    let _: Option<kiana_interactive::InteractiveRenderer> = None;
-    let _: Option<kiana_interactive::InteractiveTuiReference> = None;
-}
-
-// ---------------------------------------------------------------------------
 // 函数再导出（逐个按值引用，不做任何求值）
 // ---------------------------------------------------------------------------
 
@@ -129,12 +109,6 @@ fn exported_functions_resolve_from_crate_root() {
     let _ = kiana_interactive::match_session;
     let _ = kiana_interactive::filter_and_sort_sessions;
     let _ = kiana_interactive::has_session_name;
-
-    // interactive-mode.ts / tui-renderer.ts。
-    let _ = kiana_interactive::format_crash_extension_hint;
-    let _ = kiana_interactive::format_resume_command;
-    let _ = kiana_interactive::create_interactive_tui;
-    let _ = kiana_interactive::create_interactive_tui_reference;
 }
 
 #[tokio::test(start_paused = true)]
@@ -275,55 +249,5 @@ fn crate_root_reexports_are_the_same_items_as_the_submodules() {
         type_name_of_val(
             &kiana_interactive::components::session_selector_search::parse_search_query
         )
-    );
-    // modes/index.ts 的交互侧与 interactive-mode.ts 是同一项。
-    assert_eq!(
-        type_name::<kiana_interactive::InteractiveMode>(),
-        type_name::<kiana_interactive::interactive_mode::InteractiveMode>()
-    );
-    assert_eq!(
-        type_name::<kiana_interactive::index::InteractiveMode>(),
-        type_name::<kiana_interactive::interactive_mode::InteractiveMode>()
-    );
-    assert_eq!(
-        type_name::<kiana_interactive::InteractiveModeOptions>(),
-        type_name::<kiana_interactive::interactive_mode::InteractiveModeOptions>()
-    );
-    assert_eq!(
-        type_name::<kiana_interactive::index::InteractiveModeOptions>(),
-        type_name::<kiana_interactive::interactive_mode::InteractiveModeOptions>()
-    );
-
-    // tui-renderer 组合根。
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::create_interactive_tui),
-        type_name_of_val(&kiana_interactive::tui_renderer::create_interactive_tui)
-    );
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::create_interactive_tui_reference),
-        type_name_of_val(&kiana_interactive::tui_renderer::create_interactive_tui_reference)
-    );
-    assert_eq!(
-        type_name::<kiana_interactive::InteractiveRenderer>(),
-        type_name::<kiana_interactive::tui_renderer::InteractiveRenderer>()
-    );
-    // interactive-mode.ts:206 也再导出了这两个函数（§5.1）。
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::interactive_mode::create_interactive_tui),
-        type_name_of_val(&kiana_interactive::tui_renderer::create_interactive_tui)
-    );
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::interactive_mode::create_interactive_tui_reference),
-        type_name_of_val(&kiana_interactive::tui_renderer::create_interactive_tui_reference)
-    );
-
-    // interactive-mode.ts 的函数只在 crate 根 / interactive_mode 出现。
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::format_crash_extension_hint),
-        type_name_of_val(&kiana_interactive::interactive_mode::format_crash_extension_hint)
-    );
-    assert_eq!(
-        type_name_of_val(&kiana_interactive::format_resume_command),
-        type_name_of_val(&kiana_interactive::interactive_mode::format_resume_command)
     );
 }

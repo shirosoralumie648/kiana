@@ -2,7 +2,7 @@
 //!
 //! TS 在 `core/resource-loader.ts` 中定义、被 `core/diagnostics.ts` 再导出；`kiana-extensions`
 //! （L9，`runner.ts`）与 `kiana-interactive` 都要用，而 `kiana-resources` 是 L10，故定义放在
-//! `kiana_core::diagnostics`，本模块只 re-export（`ARCHITECTURE.md` §3.5）。
+//! `kiana_core::diagnostics`，本模块只 re-export（`docs/wiki/reference/ARCHITECTURE.md` §3.5）。
 //!
 //! 额外再导出 [`DiagnosticKind`] / [`ResourceType`]：TS 里它们是字段上的字面量联合，
 //! Rust 侧需要具名枚举才能构造诊断；定义同样在 `kiana_core`，不新增语义。

@@ -1,6 +1,6 @@
 //! Extracts control-plane credentials from HTTP cookies.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use hyper::Request;
@@ -17,6 +17,41 @@ use crate::daemon::security::{RateWindow, one_header};
 use crate::v3_control::Connection;
 
 use super::{ControlPlane, PairedClient, TOKEN_TTL_MS, cookie_name};
+
+// Each window negotiates its own event stream and lease. The header only
+// partitions an already authenticated, non-expiring local Host credential.
+// The parent continues to own the rate limits and cancellation.
+impl PairedClient {
+    fn window(&mut self, nonce: &str) -> Result<Arc<Connection>, ErrorCode> {
+        const MAX_WINDOWS: usize = 32;
+        if nonce.len() != 32 || !nonce.bytes().all(|v| v.is_ascii_hexdigit()) {
+            return Err(ErrorCode::TokenInvalid);
+        }
+        if let Some((connection, used)) = self.windows.get_mut(nonce) {
+            if connection.cancellation().is_cancelled() {
+                return Err(ErrorCode::TokenInvalid);
+            }
+            *used = Instant::now();
+            return Ok(Arc::clone(connection));
+        }
+        if self.windows.len() >= MAX_WINDOWS {
+            let stale = self
+                .windows
+                .iter()
+                .filter(|(_, (connection, _))| Arc::strong_count(connection) == 1)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(nonce, _)| nonce.clone())
+                .ok_or(ErrorCode::RateLimited)?;
+            if let Some((old, _)) = self.windows.remove(&stale) {
+                old.cancellation().cancel();
+            }
+        }
+        let connection = Arc::new(self.connection.local_window());
+        self.windows
+            .insert(nonce.to_owned(), (Arc::clone(&connection), Instant::now()));
+        Ok(connection)
+    }
+}
 
 impl ControlPlane {
     pub(in crate::daemon) fn register_local_client(&self, purpose: ClientPurpose) -> String {
@@ -58,6 +93,7 @@ impl ControlPlane {
                 cookie: uuid::Uuid::new_v4().simple().to_string(),
                 bearer: Some(token),
                 connection,
+                windows: HashMap::new(),
                 hello_attempts: VecDeque::new(),
                 request_budget: RateWindow::default(),
             },
@@ -105,6 +141,14 @@ impl ControlPlane {
         };
         if !client.request_budget.take(client_rate, Instant::now()) {
             return Err(ErrorCode::RateLimited);
+        }
+        if self.local_http.is_some()
+            && client.bearer.is_some()
+            && client.connection.expires_at_ms().is_none()
+            && request.headers().contains_key("x-kiana-client")
+        {
+            return client
+                .window(one_header(request, "x-kiana-client").ok_or(ErrorCode::TokenInvalid)?);
         }
         Ok(Arc::clone(&client.connection))
     }

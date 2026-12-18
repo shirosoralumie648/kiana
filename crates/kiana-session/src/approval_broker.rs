@@ -1,6 +1,6 @@
 //! P3：会话级 Approval Broker（append-only 审批事实 + 同一 Run 恢复）。
 //!
-//! 设计约束（`docs/implementation/kiana-v1/APPROVAL-AND-VERIFICATION.md` §2）：
+//! 设计约束（`docs/wiki/reference/implementation/APPROVAL-AND-VERIFICATION.md` §2）：
 //!
 //! - `PermissionEngine` 仍是唯一裁决者；Broker 只消费 `Ask`，不重新裁决、不提供
 //!   全局 bypass。
@@ -177,59 +177,8 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 构造 `append_custom_entry` 的请求 data（camelCase 键）。
-pub fn request_data(record: &ApprovalRecord) -> JsonValue {
-    serde_json::json!({
-        "approvalId": record.approval_id,
-        "workUid": record.work_uid,
-        "workId": record.work_id,
-        "runId": record.run_id,
-        "toolCallId": record.tool_call_id,
-        "tool": record.tool,
-        "prompt": record.prompt,
-        "reason": record.reason,
-        "argsDigest": record.args_digest,
-        "resourceScope": record.resource_scope,
-        "policyVersion": record.policy_version,
-        "profileHash": record.profile_hash,
-        "permissionMode": record.permission_mode,
-        "createdAtMs": record.created_at_ms,
-        "expiresAtMs": record.expires_at_ms,
-    })
-}
-
-/// 构造 `append_custom_entry` 的决定 data。
-pub fn decision_data(record: &ApprovalDecisionRecord) -> JsonValue {
-    serde_json::json!({
-        "approvalId": record.approval_id,
-        "decision": record.decision.as_str(),
-        "decidedBy": record.decided_by,
-        "decidedAtMs": record.decided_at_ms,
-        "reason": record.reason,
-    })
-}
-
-/// 从一条 custom entry 解析审批请求。
-pub fn parse_request(entry: &SessionEntry) -> Option<ApprovalRecord> {
-    let SessionEntry::Custom(custom) = entry else {
-        return None;
-    };
-    if custom.custom_type != APPROVAL_REQUEST_CUSTOM_TYPE {
-        return None;
-    }
-    serde_json::from_value(custom.data.clone()?).ok()
-}
-
-/// 从一条 custom entry 解析审批决定。
-pub fn parse_decision(entry: &SessionEntry) -> Option<ApprovalDecisionRecord> {
-    let SessionEntry::Custom(custom) = entry else {
-        return None;
-    };
-    if custom.custom_type != APPROVAL_DECISION_CUSTOM_TYPE {
-        return None;
-    }
-    serde_json::from_value(custom.data.clone()?).ok()
-}
+mod journal;
+pub use journal::{decision_data, parse_decision, parse_request, request_data};
 
 /// 按 append 顺序折叠：第一条 request 与第一条 decision 生效；无 decision 时按
 /// `now_ms` 判定过期。
@@ -530,7 +479,7 @@ impl ApprovalBrokerHandle {
         input: ApprovalRequestInput,
         signal: Option<tokio_util::sync::CancellationToken>,
     ) -> ApprovalOutcome {
-        self.request_with_grant(input, signal, false).await
+        self.request_with_grant(input, signal, false, None).await
     }
 
     pub(crate) async fn request_with_grant(
@@ -538,6 +487,7 @@ impl ApprovalBrokerHandle {
         input: ApprovalRequestInput,
         signal: Option<tokio_util::sync::CancellationToken>,
         grant_eligible: bool,
+        worker_dangerous: Option<bool>,
     ) -> ApprovalOutcome {
         let Some(core) = crate::agent_session::lookup_core(self.registry_id) else {
             return ApprovalOutcome::Unavailable {
@@ -606,7 +556,26 @@ impl ApprovalBrokerHandle {
                 };
             }
         }
-        standing_grant::wait_for_decision(&core, record, receiver, signal).await
+        let wait = standing_grant::wait_for_decision(&core, record.clone(), receiver, signal);
+        tokio::pin!(wait);
+        if let Some(dangerous) = worker_dangerous
+            && let Some(args) = self.review_arguments(&approval_id)
+        {
+            let (choice, reason) = tokio::select! {
+                biased;
+                outcome = &mut wait => return outcome,
+                choice = core.worker_permission_choice(&record, args, dangerous) => choice,
+            };
+            if let Err(error) = core
+                .decide_approval(&approval_id, choice, "user", reason)
+                .await
+            {
+                return ApprovalOutcome::Unavailable {
+                    reason: error.to_string(),
+                };
+            }
+        }
+        wait.await
     }
 }
 

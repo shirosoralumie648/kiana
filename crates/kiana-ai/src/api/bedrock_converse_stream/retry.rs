@@ -1,3 +1,5 @@
+//! 在响应流交付前处理可重试的 Bedrock 发送失败，按尝试次数和退避时间限制重发。
+
 use super::client_config::BedrockClientConfig;
 use super::event_stream::{
     DESERIALIZATION_ERROR_HINT, DecodedEventStreamItem, EventStreamDecoder, EventStreamMessage,

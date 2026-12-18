@@ -13,7 +13,7 @@
 //! # 上下文
 //!
 //! TS 的 `AgentTool.execute` 没有 `ExtensionContext` 参数，包装器闭包住 `ctxFactory`
-//! （`ARCHITECTURE.md` §4.9 的冻结签名）。Rust 的 [`ToolDefinitionExecute::execute`] 需要
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.9 的冻结签名）。Rust 的 [`ToolDefinitionExecute::execute`] 需要
 //! `Arc<dyn ExtensionToolContextApi>`，因此没有工厂时使用 [`missing_tool_context`] 占位：
 //! 内置工具在 TS 里同样拿不到 `ctx`（agent loop 只传 4 个参数），它们的实现不应读取上下文；
 //! 需要真实上下文的扩展工具必须提供工厂。占位上下文的所有读取方法都返回「无 UI/无会话」的
@@ -625,14 +625,14 @@ impl ExtensionUiContext for UnavailableUi {
     }
 
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &Theme {
+    fn theme(&self) -> Arc<Theme> {
         // 内置 dark 主题总是可用；`current_theme()` 是注册表的兜底。
         static THEME: LazyLock<Arc<Theme>> = LazyLock::new(|| {
             kiana_tui::theme::theme::get_theme_by_name("dark")
                 .or_else(kiana_tui::theme::theme::current_theme)
                 .expect("no theme is available for the placeholder context")
         });
-        &THEME
+        Arc::clone(&THEME)
     }
 
     #[cfg(feature = "tui")]

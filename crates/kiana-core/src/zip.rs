@@ -2,7 +2,7 @@
 //!
 //! TS: `packages/coding-agent/src/utils/zip.ts`（72 行）。
 //!
-//! 经典 ZIP（`spec/ca-cli.md` §2.21.15 / §8.2 第 14 条）：
+//! 经典 ZIP（`docs/wiki/reference/spec/ca-cli.md` §2.21.15 / §8.2 第 14 条）：
 //!
 //! - local header 30 字节：`0x04034b50`、version 20、flags `0x0800`（UTF-8）、method 8
 //!   （deflate）、DOS time/day、CRC32、压缩长度、原始长度、name 长度；

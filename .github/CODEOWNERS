@@ -8,7 +8,7 @@
 /Cargo.toml                                   @shirosoralumie648
 /Cargo.lock                                   @shirosoralumie648
 /rust-toolchain.toml                          @shirosoralumie648
-/ARCHITECTURE.md                              @shirosoralumie648
+/docs/wiki/reference/ARCHITECTURE.md          @shirosoralumie648
 
 # Models, agents, and workflows
 /crates/kiana-ai/                             @shirosoralumie648
@@ -23,10 +23,8 @@
 /crates/kiana-interactive/                    @shirosoralumie648
 /crates/kiana-tui/                            @shirosoralumie648
 
-# Desktop IDE frontend and Tauri shell
+# VS Code extension
 /desktop/                                     @shirosoralumie648
-/desktop/ui/                                  @shirosoralumie648
-/desktop/src-tauri/                           @shirosoralumie648
 /crates/kiana-desktop-core/                   @shirosoralumie648
 
 # SDKs, protocol, and schema contracts
@@ -44,13 +42,9 @@
 /.github/CODEOWNERS                           @shirosoralumie648
 /.config/                                    @shirosoralumie648
 /scripts/                                    @shirosoralumie648
-/desktop/scripts/                            @shirosoralumie648
 /CHANGELOG.md                                 @shirosoralumie648
-/CONTRIBUTING.md                              @shirosoralumie648
 /README.md                                    @shirosoralumie648
 /docs/                                        @shirosoralumie648
-/docs/release/                                @shirosoralumie648
-/docs/protocol.md                             @shirosoralumie648
 
 # Security policy, sandboxing, permissions, and sensitive overrides
 /SECURITY.md                                  @shirosoralumie648
@@ -63,9 +57,5 @@
 /crates/kiana-config/src/trust/               @shirosoralumie648
 /crates/kiana-ai/src/auth/                    @shirosoralumie648
 /crates/kiana-coding-agent/src/self_update/   @shirosoralumie648
-/desktop/src-tauri/capabilities/              @shirosoralumie648
-/desktop/src-tauri/permissions/               @shirosoralumie648
-/desktop/src-tauri/src/security.rs            @shirosoralumie648
-/desktop/src-tauri/tauri.conf.json            @shirosoralumie648
 /scripts/install.sh                          @shirosoralumie648
 /scripts/install.ps1                          @shirosoralumie648

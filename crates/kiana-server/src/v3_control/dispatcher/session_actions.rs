@@ -1,7 +1,7 @@
 //! Validates session-scoped commands before handing them to the live session.
 
 use kiana_session_core::work_protocol::commands::{
-    SessionCompact, SessionHandoff, SessionInterrupt, SessionPrompt,
+    ConversationScope, SessionCompact, SessionHandoff, SessionInterrupt, SessionPrompt,
 };
 
 use super::{
@@ -22,18 +22,32 @@ where
         match request.method.as_str() {
             "session.prompt" => {
                 let prompt: SessionPrompt = params(request)?;
-                if prompt
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|session| session != &self.domain.session_id())
-                {
-                    return Err(wire_error(ErrorCode::NotFound));
+                if prompt.expected_focus_epoch == 0 && !self.domain.allows_unfocused_prompt() {
+                    self.check_focus(context.client_id, 0, None, context.now_ms)?;
                 }
-                self.check_focus(
-                    context.client_id,
+                let target = match prompt.expected_scope.as_ref() {
+                    Some(ConversationScope::Work { work_uid }) => {
+                        if work_uid.is_empty() || prompt.expected_focus_epoch == 0 {
+                            return Err(wire_error(ErrorCode::Conflict));
+                        }
+                        Some(work_uid.as_str())
+                    }
+                    Some(_) if prompt.expected_focus_epoch != 0 => {
+                        self.check_focus(
+                            context.client_id,
+                            prompt.expected_focus_epoch,
+                            None,
+                            context.now_ms,
+                        )?;
+                        return Err(wire_error(ErrorCode::Conflict));
+                    }
+                    _ => None,
+                };
+                self.check_session_focus(
+                    prompt.session_id.as_deref(),
                     prompt.expected_focus_epoch,
-                    None,
-                    context.now_ms,
+                    target,
+                    context,
                 )?;
             }
             "session.compact" => {

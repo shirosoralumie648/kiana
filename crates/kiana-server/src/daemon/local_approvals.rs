@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 const RUN_PREFIX: &str = "foreground-";
 
 pub(super) fn bind(session: &Arc<AgentSession>, shutdown: CancellationToken) {
+    session.bind_worker_desktop(shutdown.clone());
     session.set_external_permission_handler(Some(Arc::new(BrokerPermissionHandler {
         session: Arc::downgrade(session),
         shutdown,

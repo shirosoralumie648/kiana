@@ -58,8 +58,6 @@ use kiana_coding_agent::{
     ExtensionUIContext,
     FooterComponent,
     // modes
-    InteractiveMode,
-    InteractiveModeOptions,
     LoadExtensionsResult,
     // main.ts
     MainOptions,
@@ -165,7 +163,6 @@ fn sdk_reexports_the_release_version_and_public_types() {
     let _: Option<Args> = None;
     let _: Option<MainOptions> = None;
     let _: Option<PrintModeOptions> = None;
-    let _: Option<InteractiveModeOptions> = None;
     let _: Option<SettingsManagerCreateOptions> = None;
     let _: Option<CreateAgentSessionOptions> = None;
     let _: Option<ContextEditableContent> = None;

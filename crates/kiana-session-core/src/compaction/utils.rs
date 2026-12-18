@@ -2,7 +2,7 @@
 //!
 //! 文件操作跟踪、`computeFileLists` / `formatFileOperations`，以及把 LLM 消息序列化成
 //! 摘要 prompt 文本的 `serializeConversation`。所有 JS 字符串长度语义按 UTF-16 code unit
-//! 处理（`ARCHITECTURE.md` §4.6）。
+//! 处理（`docs/wiki/reference/ARCHITECTURE.md` §4.6）。
 //!
 //! # 这个文件解决什么问题
 //!
@@ -41,7 +41,7 @@
 //! - **输出必须确定**：集合使用插入序 `IndexSet`，最终列表再排序，相同输入总得到相同
 //!   文本；复用已有会话历史或重建摘要时，文件列表的排序和文本表示保持一致。
 //!
-//! 逐条语义见 `spec/ca-tools-compaction-export.md` §2.19。
+//! 逐条语义见 `docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.19。
 
 use std::hash::{Hash, Hasher};
 
@@ -81,7 +81,7 @@ fn utf16_cmp(left: &str, right: &str) -> std::cmp::Ordering {
 
 /// JS `String.prototype.slice(0, maxUnits)` 的 UTF-16 语义。
 ///
-/// 偏差（`spec/ca-tools-compaction-export.md` §8.2 第 2 条）：切点落在代理对中间时保留
+/// 偏差（`docs/wiki/reference/spec/ca-tools-compaction-export.md` §8.2 第 2 条）：切点落在代理对中间时保留
 /// 整个字符，而不是像 JS 那样留下孤立高代理。
 fn utf16_truncate(text: &str, max_units: usize) -> String {
     let mut out = String::new();

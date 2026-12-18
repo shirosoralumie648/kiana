@@ -1,4 +1,4 @@
-//! 线协议与文件操作（docs/protocol.md）：hello 形状、未知/畸形操作、每个文件操作、句柄上限、帧长度限制。
+//! 线协议与文件操作（docs/wiki/reference/control-protocol-v3.md）：hello 形状、未知/畸形操作、每个文件操作、句柄上限、帧长度限制。
 
 mod common;
 

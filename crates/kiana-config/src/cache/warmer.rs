@@ -1,7 +1,7 @@
 //! `CacheWarmer` + 三个格式化函数。
 //!
 //! TS: `packages/coding-agent/src/core/cache-warmer.ts`（453 行）。规范：
-//! `spec/ca-config-models.md` §2.28（含 §2.28.1-§2.28.9）、§3.7。
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.28（含 §2.28.1-§2.28.9）、§3.7。
 //!
 //! 在缓存条目过期前，用「输出上限 1 token」重发一次原请求以续命；每次成功预热记为
 //! `cache_warm` 用量。

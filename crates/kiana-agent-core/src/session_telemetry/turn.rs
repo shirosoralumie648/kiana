@@ -1,3 +1,5 @@
+//! 回合结束时汇总耗时与停止原因。首个 token 和首条消息的时间分别按实际观测记录。
+
 use kiana_telemetry::{AttributeValue, SpanAttributes, names};
 
 use super::{SessionSpan, SessionTelemetry, TurnTracker};

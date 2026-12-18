@@ -99,6 +99,8 @@ fn verified_evidence(path: &str) -> WorkEvidence {
         output_sha256: sha256_json(&output),
         arguments: Some(arguments),
         output: Some(output),
+        args_artifact: None,
+        output_artifact: None,
         status: "succeeded".to_string(),
         host_builtin: Some(true),
         signed_receipt: None,
@@ -262,12 +264,16 @@ async fn a_rechecked_success_claim_is_accepted_and_bound_to_the_git_revision() {
 #[tokio::test]
 async fn persisted_agent_tool_result_verifies_in_worktree_with_capped_unrelated_output() {
     use kiana_agent_core::types::AgentToolResult;
+    use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
     use kiana_ai::types::{TextContent, UserContentBlock};
+    use kiana_memory::{MemoryConfig, MemoryScope, MemoryStore, ScopePaths};
+    use kiana_session::agent_session::PromptOptions;
     use kiana_session::subagent::isolation::IsolationBackend;
     use kiana_session::subagent::result::{
         EVIDENCE_RAW_CAP_BYTES, ReceiptAccumulator, ReceiptStatus, SubagentStreamChunk,
     };
     use kiana_session::subagent::work::WorkIsolation;
+    use kiana_session::{memory_wiring::MemoryWiringOptions, panel_commands::execute_work};
     use serde_json::json;
 
     run(async {
@@ -283,11 +289,18 @@ async fn persisted_agent_tool_result_verifies_in_worktree_with_capped_unrelated_
             .status().unwrap().success());
         std::fs::write(worktree.join("isolated.txt"), "written in worktree").unwrap();
 
+        let memory = ScopePaths::at_root(MemoryScope::Project, state.path().join("project-memory"));
         let harness = create_harness(HarnessOptions {
+            memory: Some(MemoryWiringOptions {
+                enabled: true,
+                root: Some(memory.root.clone()),
+                ..Default::default()
+            }),
             continuity: Some(work_continuity(&state.path().join("continuity"))),
             settings_manager: Some(work_settings(state.path(), &checkout)),
             ..Default::default()
         }).await;
+        harness.session.settings_manager().set_project_trusted(true);
         let criteria = vec!["file:isolated.txt exists".to_owned(), "tests_passed:cargo test".to_owned()];
         let created = harness.session.create_work("verify isolated output", criteria.clone()).await.unwrap();
         let mut request = request(created.work_id, &checkout);
@@ -333,7 +346,68 @@ async fn persisted_agent_tool_result_verifies_in_worktree_with_capped_unrelated_
         assert_eq!(decision.verdict, WorkVerdict::Accepted, "{decision:?}");
         assert_eq!(decision.evidence_verified, 1);
         assert_eq!(decision.evidence_unverifiable, 1);
-        assert!(decision.workspace_revision.unwrap().ends_with("+dirty"));
+        let revision = decision.workspace_revision.unwrap();
+        assert!(revision.contains("+dirty:"));
+        assert_eq!(Some(revision.clone()), kiana_session::receipt::workspace_fingerprint(&worktree));
+        std::fs::write(worktree.join("isolated.txt"), "different dirty bytes").unwrap();
+        assert_ne!(Some(revision), kiana_session::receipt::workspace_fingerprint(&worktree));
+        std::fs::write(worktree.join("isolated.txt"), "written in worktree").unwrap();
+        let engine = harness.session.work_engine();
+        engine.focus(created.work_id).await.unwrap();
+        let header = engine.status(created.work_id).await.unwrap();
+        assert_eq!(header.control.candidates.len(),1);
+        let candidate = header.control.candidates.values().next().unwrap();
+        let id = &candidate.candidate_id;
+        assert!(candidate.summary_ref.ends_with("cargo test"));
+        let review = execute_work(&harness.session, "memory").await.unwrap();
+        assert!(review.contains(id));
+        assert!(!review.contains("metadata"));
+        let store = MemoryStore::open(memory,MemoryConfig::default()).unwrap();
+        assert!(store.list_entries().unwrap().is_empty());
+        assert!(execute_work(&harness.session,&format!("memory approve {id}")).await.is_err());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        harness.set_responses((0..16).map(|_| {
+            let seen = seen.clone();
+            FauxResponseStep::message_factory(move |input| {
+                let seen = seen.clone();
+                async move {
+                    let request = common::json_text(&input.context).unwrap_or_default();
+                    seen.lock().unwrap().push(request);
+                    faux_assistant_message("ok", Default::default())
+                }
+            })
+        }).collect());
+        let check_request = |prompt: &str, expected: bool| {
+            let requests = seen.lock().unwrap();
+            let request = requests.iter().rev().find(|request| request.contains(prompt) && request.contains("Work Mode (Master PM)")).expect("PM request");
+            assert_eq!(request.contains("reviewed_project_checks"), expected, "{prompt}");
+            if expected {
+                assert!(request.contains("cargo test"));
+                assert!(!request.contains("running 1 test"));
+            }
+        };
+        engine.open_pm_home().unwrap();
+        harness.session.prompt("check before review".into(), PromptOptions::default()).await.unwrap();
+        check_request("check before review", false);
+        engine.focus(created.work_id).await.unwrap();
+        let confirmed = format!("memory approve {id} confirm");
+        execute_work(&harness.session,&confirmed).await.unwrap();
+        assert!(execute_work(&harness.session,&confirmed).await.is_err());
+        let learned = store.list_entries().unwrap();
+        assert_eq!(learned.len(),1);
+        assert!(learned[0].body.contains("cargo test"));
+        assert!(!learned[0].body.contains("running 1 test"));
+        assert!(!learned[0].body.contains("metadata"));
+        engine.open_pm_home().unwrap();
+        harness.session.prompt("check after review".into(), PromptOptions::default()).await.unwrap();
+        check_request("check after review", true);
+        harness.session.settings_manager().set_project_trusted(false);
+        harness.session.prompt("check after revoking trust".into(), PromptOptions::default()).await.unwrap();
+        check_request("check after revoking trust", false);
+        harness.session.settings_manager().set_project_trusted(true);
+        kiana_memory::MemoryService::trusted(store).forget(&learned[0].id, "removed by reviewer", 1, kiana_memory::WriteSource::Approval).unwrap();
+        harness.session.prompt("check after forgetting".into(), PromptOptions::default()).await.unwrap();
+        check_request("check after forgetting", false);
         harness.cleanup();
     }).await;
 }
@@ -483,6 +557,7 @@ async fn authenticated_failure_supersedes_a_pass_when_its_output_exceeds_the_cap
             .await
             .unwrap();
         let cwd = harness.temp_dir.path();
+        init_git_repo(cwd, "artifact.txt");
         let mut request = request(created.work_id, cwd);
         request.acceptance_criteria = criteria;
         let store = harness.session.durable_work_store().unwrap();
@@ -651,6 +726,132 @@ async fn a_user_override_is_recorded_as_unverified_not_accepted() {
             json.contains("user inspected the artifact manually"),
             "{json}"
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_tests_on_the_final_authenticated_checkout_prove_acceptance() {
+    use kiana_session::subagent::result::{ReceiptAccumulator, ReceiptStatus};
+    use kiana_session::work_ops::{CheckWorkOutcome, verify_work_header};
+    use serde_json::json;
+
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let cwd = checkout.path();
+        init_git_repo(cwd, "artifact.txt");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(state.path())),
+            settings_manager: Some(work_settings(state.path(), cwd)),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        let session_id = session.session_id();
+        let criteria = vec![
+            "tests_passed:cargo test -p alpha".into(),
+            "tests_passed:cargo test -p beta".into(),
+        ];
+        let created = session
+            .create_work("verify both packages", criteria.clone())
+            .await
+            .unwrap();
+        let mut req = request(created.work_id, cwd);
+        req.acceptance_criteria = criteria;
+        let store = session.durable_work_store().unwrap();
+        let mut record = WorkRecord::new(req.clone(), &session_id, None, None, 1);
+        record.worker_session_ids = vec!["child".into()];
+        store.begin_run(record).await.unwrap();
+        let agent_dir = harness.settings_manager.agent_dir();
+        let signer = ReceiptSigner::load_or_create(&agent_dir).unwrap();
+        let mut accumulator = ReceiptAccumulator::new();
+        let mut scopes = Vec::new();
+        for (seq, package) in [(1, "old"), (2, "alpha"), (3, "beta")] {
+            if seq == 2 {
+                std::fs::write(cwd.join("artifact.txt"), "new").unwrap();
+            }
+            let mut context = ReceiptContext::for_session(&session_id, "child", cwd);
+            context.bind_work(&created.work_uid, created.work_id.0, &req.run_id.0);
+            context
+                .workspace_revision_before
+                .clone_from(&context.workspace_revision);
+            let id = format!("call-{seq}");
+            accumulator.observe_tool_started_with_origin(
+                id.clone(),
+                "bash".into(),
+                &json!({"command":format!("cargo test -p {package}")}),
+                true,
+            );
+            accumulator.finish_tool(
+                &id,
+                &json!("test result: ok. 1 passed; 0 failed"),
+                ReceiptStatus::Succeeded,
+                Some((&signer, &context)),
+            );
+            scopes.push(WorkReceiptScope {
+                first_seq: seq,
+                last_seq: seq,
+                context,
+            });
+        }
+        let mut result = success_result(
+            &req,
+            accumulator
+                .receipts()
+                .iter()
+                .map(WorkEvidence::from)
+                .collect(),
+        );
+        result.receipt_scopes = scopes;
+        store.finish(&session_id, &result).await.unwrap();
+        let mut header = store
+            .load_work(&session_id, created.work_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let check = |header: &kiana_session::subagent::work_store::WorkHeader| {
+            verify_work_header(header, Some(cwd), None, &agent_dir, true)
+        };
+        let report = check(&header);
+        assert_eq!(report.status, CheckWorkOutcome::Pass, "{report:?}");
+        let proof = report.evidence.unwrap();
+        assert_eq!(proof.unverifiable, 1);
+        assert_eq!(proof.mismatches, 0);
+        header
+            .acceptance_criteria
+            .push("tests_passed:cargo test -p old".into());
+        assert_ne!(check(&header).status, CheckWorkOutcome::Pass);
+        header.acceptance_criteria.pop();
+        std::fs::write(cwd.join("artifact.txt"), "edited after test").unwrap();
+        assert_eq!(check(&header).status, CheckWorkOutcome::Fail);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unknown_workspace_revision_on_both_sides_is_not_proof() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::write(checkout.path().join("artifact.txt"), "artifact").unwrap();
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(state.path())),
+            settings_manager: Some(work_settings(state.path(), checkout.path())),
+            ..Default::default()
+        })
+        .await;
+        let work = submitted_work(
+            &harness,
+            checkout.path(),
+            vec![verified_evidence("artifact.txt")],
+        )
+        .await;
+        let decision = harness.session.verify_work(work).await.unwrap();
+        assert_eq!(decision.verdict, WorkVerdict::Unverified);
+        assert_eq!(decision.evidence_verified, 0);
         harness.cleanup();
     })
     .await;

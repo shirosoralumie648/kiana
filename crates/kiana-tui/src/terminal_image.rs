@@ -17,7 +17,7 @@
 //!
 //! 1. **全局可变单例**：TS 的模块级 `cachedCapabilities` / `capabilityOverrides` /
 //!    `cellDimensions` / `kittyImageMetadata` 用 `thread_local!` + `RefCell` 复刻（见
-//!    `ARCHITECTURE.md` §8.2 第 2 条），语义与 JS 模块级变量一致（同一线程内共享，测试可重置）。
+//!    `docs/wiki/reference/ARCHITECTURE.md` §8.2 第 2 条），语义与 JS 模块级变量一致（同一线程内共享，测试可重置）。
 //!    `kittyImageMetadata` 用 `IndexMap` 保留插入顺序（TS `Map`），LRU 淘汰按插入序。
 //! 2. **数字**：TS 的 `number` 在 Rust 里是 `f64`（尺寸与行/列字段）。凡进入字符串的数字一律走
 //!    `js_number_text`（模板字面量语义，内部用 `kiana_json::js_num::format_js_number`），
@@ -43,14 +43,14 @@
 //!   抛 `ERR_INVALID_ARG_VALUE`（`\\server` / `\\?\UNC\server` 缺资源路径；`\\\\share\x` 空
 //!   servername）或 `ERR_INVALID_URL`（host 含空格或非法百分号转义，如 `\\a b\share\x`），
 //!   异常从 `imageFallback` 直接冒出（无 try/catch，进程崩溃）。[`image_fallback`] 的跨单元冻结
-//!   签名是 `-> String`（`spec/tui-components.md` §5.1，没有错误通道），因此 [`path_to_file_url`]
+//!   签名是 `-> String`（`docs/wiki/reference/spec/tui-components.md` §5.1，没有错误通道），因此 [`path_to_file_url`]
 //!   对这些输入退化为 `file:///...` 文本而不 panic。所有格式良好的路径（POSIX 与 Windows）逐字
 //!   一致；该偏差只影响 Windows 上 `isAbsolute` 为真却无法解析的 UNC 路径（不是可读图片路径），
-//!   Windows 也不在验收黄金测试矩阵内（`ARCHITECTURE.md` §8 第 26 条）。
+//!   Windows 也不在验收黄金测试矩阵内（`docs/wiki/reference/ARCHITECTURE.md` §8 第 26 条）。
 //!
 //! ## 模块结构与调用方
 //!
-//! - **能力层**：[`detect_capabilities`] 按固定分支顺序（`spec/tui-core.md` §2.15.2）读环境变量，
+//! - **能力层**：[`detect_capabilities`] 按固定分支顺序（`docs/wiki/reference/spec/tui-core.md` §2.15.2）读环境变量，
 //!   再用 `KIANA_HYPERLINKS` / `KIANA_IMAGE_PROTOCOL` / `KIANA_TRUE_COLOR` 覆盖；[`get_capabilities`]
 //!   把最终结果缓存在线程本地，[`set_capability_overrides`] 与 [`reset_capabilities_cache`]
 //!   负责让缓存失效。
@@ -386,7 +386,7 @@ pub fn encode_kitty(base64_data: &str, options: KittyEncodeOptions) -> String {
         params.push(format!("i={}", js_number_text(image_id)));
     }
 
-    // TS 的 `base64Data.length` 按 **UTF-16 code unit** 计（`ARCHITECTURE.md` §4.6）。
+    // TS 的 `base64Data.length` 按 **UTF-16 code unit** 计（`docs/wiki/reference/ARCHITECTURE.md` §4.6）。
     let length = base64_data.encode_utf16().count();
     if length <= KITTY_CHUNK_SIZE {
         return format!("\x1b_G{};{}\x1b\\", params.join(","), base64_data);
@@ -802,7 +802,7 @@ pub fn get_kitty_image_placement(line: &str) -> Option<KittyImagePlacement> {
     Some(KittyImagePlacement {
         image_id: metadata.image_id,
         transmission_generation: metadata.transmission_generation,
-        // TS 的字符串索引按 UTF-16 code unit（`ARCHITECTURE.md` §4.6）；终端列宽/字节配额
+        // TS 的字符串索引按 UTF-16 code unit（`docs/wiki/reference/ARCHITECTURE.md` §4.6）；终端列宽/字节配额
         // 也按 code unit 计，因此这里不用字节长度。
         transmission_bytes: utf16_len(&line[match_index..transmission_end]),
         estimated_decoded_bytes: metadata.width_px * metadata.height_px * 4.0,
@@ -1094,7 +1094,7 @@ pub fn get_png_dimensions(base64_data: &str) -> Option<ImageDimensions> {
 ///
 /// 解码后不足 2 字节或不是 `FF D8` 时返回 `None`；遇到长度字段小于 2 的非法段也返回 `None`
 /// （长度字段包含自身，`<2` 的段非法；与 TS 的 `length < 2 → null` 及
-/// `spec/tui-core.md` §2.15.7 一致）。其它段按长度跳过，只有 SOF0/SOF1/SOF2 携带尺寸。
+/// `docs/wiki/reference/spec/tui-core.md` §2.15.7 一致）。其它段按长度跳过，只有 SOF0/SOF1/SOF2 携带尺寸。
 pub fn get_jpeg_dimensions(base64_data: &str) -> Option<ImageDimensions> {
     let buffer = base64_decode(base64_data);
     if buffer.len() < 2 {

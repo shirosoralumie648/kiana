@@ -34,7 +34,7 @@ fn trim_start_js(text: &str) -> &str {
 
 /// `autocompleteTriggerPattern.test(text)` / `autocompleteDebouncePattern.test(text)` 的
 /// 等价判定（对应 TS 的 `buildTriggerPattern` / `buildDebouncePattern`，见
-/// `spec/tui-components.md` §2.15.2）。
+/// `docs/wiki/reference/spec/tui-components.md` §2.15.2）。
 ///
 /// `debounce` 为 true 时用 debounce 正则的形态（`@` 单独成支，其它触发字符的字符类排除
 /// `@`）；否则用 trigger 正则。

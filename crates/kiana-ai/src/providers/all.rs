@@ -17,7 +17,7 @@
 //! - 查询：`get_builtin_model*` 先向 `catalog` 取 `&Value`，再由私有 `parse_model` 反序列化。
 //!   未知 provider/model 返回 `None` 或空 `Vec`（对应 TS 的 `MODELS[p]?.[id]` 与 `?? {}`）。
 //! - 组装：[`builtin_providers`] 每次调用都重新实例化全部 40 个 provider，顺序固定为
-//!   `spec/ai-core.md` §2.3.1；[`builtin_models`] 在其上建一个 `Models` 集合，逐个
+//!   `docs/wiki/reference/spec/ai-core.md` §2.3.1；[`builtin_models`] 在其上建一个 `Models` 集合，逐个
 //!   `set_provider` 后返回。
 //!
 //! # 调用方
@@ -102,7 +102,7 @@ pub fn get_builtin_classifier_model(provider: &str, model_id: &str) -> Option<Mo
 /// `getBuiltinProviders()`：`Object.keys(MODELS)`（固定顺序）。
 ///
 /// 返回的切片由 `catalog` 的静态表持有，进程内多次调用返回同一份数据；顺序即
-/// `spec/ai-core.md` §2.3.1（CLI 的 `list`/help 输出依赖它，不要重排）。
+/// `docs/wiki/reference/spec/ai-core.md` §2.3.1（CLI 的 `list`/help 输出依赖它，不要重排）。
 ///
 /// TS: `providers/all.ts#getBuiltinProviders`
 pub fn get_builtin_providers() -> &'static [String] {
@@ -170,7 +170,7 @@ pub fn get_all_builtin_models(provider: &str) -> Vec<AnyModel> {
 
 /// All built-in providers, freshly constructed.
 ///
-/// 顺序固定为 `spec/ai-core.md` §2.3.1 的 40 项（与 [`get_builtin_providers`] 相同），
+/// 顺序固定为 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的 40 项（与 [`get_builtin_providers`] 相同），
 /// 其中 `radius` 使用 `RadiusProviderOptions::default()`。每次调用都会重新构造函数、
 /// 重新解析目录，返回的实例互不共享可变状态；需要长期持有时调用方应自行缓存。
 ///

@@ -1,3 +1,5 @@
+//! 扫描 JSON 前缀中的容器、字符串和转义状态，判断再接收字符是否仍可能构成完整值。
+
 use super::MAX_DEPTH;
 
 /// Whether the input forms a strict JSON value or could become one.

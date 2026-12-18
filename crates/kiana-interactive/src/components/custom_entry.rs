@@ -4,14 +4,14 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/custom-entry.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`CustomEntryComponent::new`]（entry, renderer, outputPad）
 //! - `has_content` / `set_expanded` / `set_output_pad`
 //!
 //! ## 被谁调用
 //!
-//! 宿主 `interactive_mode/render.rs` 的 `add_custom_entry_to_chat`：会话转录里出现扩展
+//! 会话转录里出现扩展
 //! 自定义条目时构造，`has_content()` 为 false 就跳过；展开开关经
 //! `set_expanded_on_any`（`extension_ui/widgets.rs` 的 downcast 清单）到达这里。
 //!

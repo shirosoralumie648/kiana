@@ -149,6 +149,13 @@ impl<'a> ExtractionJob<'a> {
             return Ok(outcome);
         }
 
+        let generation = self
+            .service
+            .store()
+            .deletion_generation()
+            .inspect_err(|_| {
+                let _ = self.state.release(&self.owner);
+            })?;
         let ProcessedSessions {
             entries_written,
             mut errors,
@@ -158,10 +165,12 @@ impl<'a> ExtractionJob<'a> {
         } = self.process_sessions(&plan.selected, state, now_ms).await?;
 
         if !last_synopsis.trim().is_empty() {
-            match self
-                .service
-                .write_summary(&last_synopsis, WriteSource::Extraction, now_ms)
-            {
+            match self.service.write_summary(
+                &last_synopsis,
+                WriteSource::Extraction,
+                now_ms,
+                generation,
+            ) {
                 Ok(summary) => redactions.merge(summary),
                 Err(error) => {
                     let _ = self.state.release(&self.owner);

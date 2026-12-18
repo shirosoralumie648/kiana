@@ -55,7 +55,7 @@ pub(super) fn request_render_from_js<'js>(
 ///
 /// kiana-tui 的组件不持有异步运行时，动画（`Loader.restartAnimation`）与
 /// 自动补全防抖（`Editor` 的 `setTimeout`）都由宿主注入 [`kiana_tui::tui::Timer`] 驱动
-/// （`spec/tui-components.md` §8.2）。JS 侧构造的组件在这里自动装上一个 tokio 计时器，
+/// （`docs/wiki/reference/spec/tui-components.md` §8.2）。JS 侧构造的组件在这里自动装上一个 tokio 计时器，
 /// 复刻 TS "构造即开始动画" 的行为；没有 tokio 运行时的线程（纯同步测试）上静默不排程。
 pub(super) struct JsIntervalTimer {
     /// 取消代次：`cancel` 后已排程的回调被丢弃（TS 的 `clearInterval`）。

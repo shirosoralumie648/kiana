@@ -1,4 +1,4 @@
-//! `index.ts` 再导出面：crate 根的公开 API 逐字等于 TS 包根（`spec/telemetry-mcp.md` §19.2）。
+//! `index.ts` 再导出面：crate 根的公开 API 逐字等于 TS 包根（`docs/wiki/reference/spec/telemetry-mcp.md` §19.2）。
 //!
 //! 顺序与 `src/index.ts` 的 `export ... from` 分组一致：auth-provider → client → content →
 //! jsonrpc → types → stdio → streamable-http → transport。
@@ -14,7 +14,7 @@
 //! 四个错误类合并之后，crate 根实际绑定 **64** 个 Rust 名字（67 个 TS 名字里有 4 个映射到
 //! 同一个 `McpError`）；`tests/api_surface.rs` 用一份逐名 `use` 清单在编译期核对它们。
 //!
-//! # 与 TS 清单的差异（全部来自 `ARCHITECTURE.md` §4.9 的冻结契约）
+//! # 与 TS 清单的差异（全部来自 `docs/wiki/reference/ARCHITECTURE.md` §4.9 的冻结契约）
 //!
 //! - TS 的 4 个错误类 `McpError` / `McpConnectionClosedError` / `McpTimeoutError` /
 //!   `McpAbortError` 在骨架里合并成 **1 个** `enum McpError`（`name()` 保留四个名字）。
@@ -58,7 +58,7 @@
 //!
 //! 下面的 `pub use` 是逐名清单而不是 glob（原因见上）：目标模块里任何一个名字被删除或改名，
 //! 本文件都会编译失败。`crates/kiana-mcp/tests/api_surface.rs` 用同样的 `use kiana_mcp::{...}`
-//! 清单做编译期断言。因此增删 crate 根名字时要同时改三处：本文件、`spec/telemetry-mcp.md`
+//! 清单做编译期断言。因此增删 crate 根名字时要同时改三处：本文件、`docs/wiki/reference/spec/telemetry-mcp.md`
 //! §19.2 的清单、`tests/api_surface.rs`；只改其中一处会让实际公开 API 与冻结契约脱节。
 
 #![allow(non_camel_case_types)]

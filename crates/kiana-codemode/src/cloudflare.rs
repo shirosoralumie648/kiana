@@ -1,4 +1,4 @@
-//! `cloudflare.ts`——**不移植**（决策：`ARCHITECTURE.md` §8 第 3 条）。
+//! `cloudflare.ts`——**不移植**（决策：`docs/wiki/reference/ARCHITECTURE.md` §8 第 3 条）。
 //!
 //! TS 的入口依赖三样 Workers 专属能力：
 //!

@@ -1,7 +1,7 @@
 //! `core/diagnostics.ts`：`ResourceCollision` / `ResourceDiagnostic`。
 //!
 //! 定义在此（而非 `kiana-resources`）是因为 `kiana-extensions::runner` 与 `kiana-interactive` 都要用，
-//! 而它们位于 `kiana-resources` 之下（`ARCHITECTURE.md` §3.5）。`kiana-resources::diagnostics` 只再导出。
+//! 而它们位于 `kiana-resources` 之下（`docs/wiki/reference/ARCHITECTURE.md` §3.5）。`kiana-resources::diagnostics` 只再导出。
 //!
 //! TS: `packages/coding-agent/src/core/diagnostics.ts`。
 //!
@@ -17,7 +17,7 @@
 //! - `Option` 字段为 `None` 时不输出该键；反序列化时缺失键同样合法。
 //!
 //! 其中 `ResourceCollision`/`ResourceDiagnostic` 还经 `kiana-coding-agent::sdk_exports`
-//! 再导出，属于公开契约（与 `spec/ca-resources.md` 的
+//! 再导出，属于公开契约（与 `docs/wiki/reference/spec/ca-resources.md` 的
 //! `export type { ResourceCollision, ResourceDiagnostic }` 一致）；`ResourceType` /
 //! `DiagnosticKind` 不在该再导出面上，只经 `kiana-core` 与 `kiana-resources::diagnostics`
 //! 公开。

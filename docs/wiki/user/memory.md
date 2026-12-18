@@ -1,0 +1,179 @@
+# 持久记忆
+
+[个人 PM 的项目记忆](agent-and-work.md#重启和记忆) 从已核验的检查产生候选，用户明确批准后才可复用。可选的设备对话记录使用独立配置，不会把这些候选一并上传。
+
+持久记忆按项目或用户保存可跨会话复用的偏好、项目事实和引用。启用后，Kiana 把索引载入系统提示，并在后续对话中按需召回条目正文。
+
+## 启用与配置
+
+记忆与后台自动抽取默认关闭。用 `kiana --memory` 为本次会话启用记忆，用 `kiana --no-memory` 为本次会话关闭记忆。两个开关同时出现时，以最后一个为准。
+
+要持久启用，可在 `<agentDir>/settings.json` 中加入下面的 `memory` 对象。
+
+```json
+{
+  "memory": {
+    "enabled": true,
+    "autoExtract": false,
+    "scopes": { "user": true },
+    "lockTimeoutMs": 2000,
+    "writes": {
+      "requireApproval": true,
+      "rememberApproval": true,
+      "autoApproveSources": ["extraction"]
+    }
+  }
+}
+```
+
+| 优先级 | 来源 | 生效规则 |
+| --- | --- | --- |
+| 1 | SDK 显式 `AgentSessionConfig.memory` | 显式接线选项优先 |
+| 2 | `--memory` / `--no-memory` | 覆盖会话开关，其余记忆配置仍按原来源解析 |
+| 3 | 合并后的 settings | 对象中的 `memory.enabled` 缺省为 `true`，`memory.autoExtract` 缺省为 `false`。也接受 `"memory": true` 或 `"memory": false` |
+| 4 | `KIANA_MEMORY`、`KIANA_MEMORY_AUTO_EXTRACT` | 仅在合并设置缺少 `memory` 键时使用。去除首尾空白后，`1`、`true`、`yes`、`on` 表示开启，大小写不限 |
+| 5 | 默认值 | 记忆和抽取均关闭 |
+
+设置中出现 `memory` 键即屏蔽这两个环境变量。无效块（例如 `null`）会关闭记忆并产生诊断，CLI 仍可覆盖会话开关。用 `/memory status` 查看解析结果和诊断。
+
+| 配置项 | 行为 |
+| --- | --- |
+| `memory.root`、`memory.userRoot` | 分别覆盖项目和用户根目录。使用绝对路径，文件系统根目录无效。项目、本地、profile 和会话层的覆盖会被忽略并产生诊断 |
+| `memory.scopes.user` | 默认为 `true`，可设为 `false` 关闭会话中的用户作用域 |
+| `memory.scopes.project` | 项目作用域已经启用时，设为 `false` 会产生诊断并保留该作用域 |
+| `memory.limits` | `maxIndexLines`（200）、`maxIndexBytes`（25,000）与 `maxTotalBytes`（2,000,000）分别限制索引和单个作用域的条目文件总量 |
+| `memory.recall` | `maxSelected`（5）与 `tokenBudget`（2,000）控制每轮召回 |
+| `memory.extraction` | `minSessionAgeMs`（300,000）、`maxRunsPerDay`（12）与 `maxBytesPerDay`（4,000,000）控制抽取门槛和每日预算 |
+| `memory.lockTimeoutMs` | 默认 2,000 毫秒。整数取值限制在 100 至 60,000，超出范围按边界值处理 |
+| `memory.redactSecrets` | 脱敏始终启用。设为 `false` 会产生诊断 |
+| `memory.writes` | 配置写入审批，见下文 |
+| `memory.model`、`memory.consolidationModel` | 保留键。设置后会产生诊断，抽取与整合仍使用当前会话的模型 |
+
+## 作用域与文件
+
+| 作用域 | 默认根目录 | 用途 |
+| --- | --- | --- |
+| `project` | `<cwd>/.kiana/memory` | 项目事实、约定与决定。未信任的项目会跳过默认项目根，显式可信配置指定的记忆根仍可用 |
+| `user` | `~/.kiana/memory` | 跨项目偏好和背景。默认用户根不可用时，项目作用域仍可用 |
+
+启用会话记忆时，Kiana 为可用作用域创建目录骨架。无法加载项目存储或显式指定的用户存储时，当前会话仍可启动，记忆初始化失败会写入诊断。管理命令可以检查已有文件。
+
+```text
+<scope root>/
+  MEMORY.md            # v1 索引，包含 revision
+  memory_summary.md    # 自动抽取整合后的摘要
+  topics/<id>.md       # 条目 frontmatter 和正文
+  audit.jsonl          # 已应用或已拒绝的写入记录
+  state/
+    extraction.json    # 抽取进度、lease 和每日预算
+    extraction.lock    # 抽取状态锁
+    audit.lock          # 审计追加锁
+    tombstones.jsonl   # forget 的墓碑记录
+  .memory.lock         # 作用域写锁
+```
+
+索引首行为 `<!-- kiana-memory-format: 1 -->`，第二行记录 revision。索引项含名称、相对 topic 路径和简述。条目的 id、类型、revision 与完整正文保存在 topic 文件中。超出索引限额时会出现截断提示，磁盘上的其他条目仍可参与召回。
+
+## 管理记忆
+
+在交互模式中可用 `/memory` 管理已有存储，即使会话的记忆开关关闭。裸命令等同于 `/memory status`。
+
+| 交互命令 | 作用 |
+| --- | --- |
+| `/memory status` | 查看开关、写策略、作用域路径、revision 和条目数量。启用记忆时还会显示自动抽取开关，有设置诊断时一并显示 |
+| `/memory list` | 按作用域列出条目，显示 id、类型和名称 |
+| `/memory show <id>` | 显示条目的元数据和完整正文 |
+| `/memory edit <id>` | 在外部编辑器打开条目 |
+| `/memory rebuild` | 从 topics 重建索引，可用 `--force` 处理未知索引版本 |
+| `/memory audit` | 显示所选作用域最近 20 条写入审计 |
+
+除 `status` 外，参数末尾可加 `--scope user` 或 `--scope project`。`list` 默认显示两个作用域，其余子命令默认使用 `project`。
+
+### 命令行
+
+```bash
+kiana memory list --json
+kiana memory show deploy-rule --scope project
+kiana memory edit deploy-rule --scope project
+kiana memory rebuild --scope project --force
+kiana memory audit --scope user --json
+```
+
+| 子命令 | 默认作用域 | 选项 |
+| --- | --- | --- |
+| `list` | `all` | `--scope user\|project\|all`、`--json` |
+| `show <id>` | `project` | `--scope user\|project`、`--json` |
+| `edit <id>` | `project` | `--scope user\|project` |
+| `rebuild` | `all` | `--scope user\|project\|all`、`--force` |
+| `audit` | `all` | `--scope user\|project\|all`、`--json` |
+
+成功退出码为 `0`。用法错误、条目未找到、操作需要已初始化的作用域但目录不存在、不可读写以及阻止操作的格式错误返回 `1`。只读列表可以报告未初始化的作用域，且不会创建目录。用 `--scope user` 查看只有用户作用域才有的条目。
+
+### 编辑、重建与写锁
+
+- `edit` 使用 `externalEditor`、`VISUAL`、`EDITOR` 或平台默认编辑器。保留条目 `id` 和原 revision，成功保存改动时 Kiana 递增 revision。交互式编辑器返回相同内容时直接结束。编辑器失败或检测到并发改动时保留原条目。正文或 frontmatter 无效时，Kiana 尝试将草稿保存在 `state/rejected-edits/`，并在错误中显示保存路径。
+- `rebuild` 以现有 topics 为准。索引已一致时保持原字节和 revision。索引损坏时先备份旧内容到 `MEMORY.md.bak`，再重建；未知格式版本需要显式 `--force` 才执行备份和重建。作用域不存在时返回未初始化错误。
+- 写入或重建等待 `.memory.lock` 达到 `memory.lockTimeoutMs` 后会返回 `memory lock timed out after … ms at …`。本次争锁超时的操作不会修改锁保护的索引、主题和业务状态文件，独立锁保护的 `audit.jsonl` 仍可能追加拒绝记录。锁释放后可重试。
+
+## 模型写入与审批
+
+记忆启用并且工具可用时，可以直接对模型说「记住这个项目只在工作日部署」。模型用 `memory` 工具写入，默认目标为 `project`，也可指定 `user`。
+
+权限引擎先检查每个写入意图，任何 `Deny` 都优先。对需要确认的写入，`memory.writes.requireApproval` 默认为 `true`，`autoApproveSources` 默认为 `["extraction"]`。交互式审批卡提供单次允许和拒绝。默认开启的 `rememberApproval` 还提供 `AllowAlways` 的 `Session` 选项，它只在当前会话中记住所选记忆作用域和写入来源的组合，无需修改 settings。显式关闭权限层时仍会校验写入 id、脱敏并记录审计。
+
+### 无 UI 时的默认处理
+
+无审批 UI 时，需要确认的工具写入默认 fail-closed 并返回 `no UI is available`。后台抽取属于默认自动批准的 `extraction` 来源。可在 `<agentDir>/settings.json` 的 `memory.writes` 中选用以下任一配置来放行需要确认的工具写入。
+
+- `"autoApproveSources": ["extraction", "tool"]`，同时自动批准这两类来源。
+- `"requireApproval": false`，取消记忆写入层的确认要求。
+
+权限引擎的 `Deny` 仍生效。两种设置影响模型工具的记忆写入审批。用户主动执行的 `edit` 和 `rebuild` 走管理命令的写入路径。
+
+### `memory` 工具
+
+| 动作 | 必需参数 | 作用 |
+| --- | --- | --- |
+| `add` | `name`、`description`、`body` | 新建条目 |
+| `replace` | `id` 或唯一名称，及 `name`、`description`、`body` | 替换条目 |
+| `patch` | `id` 或唯一名称，及 `old_text`、`new_text` | 替换正文中的一次精确匹配 |
+| `remove` | `id` 或唯一名称 | 从文件和索引中删除条目 |
+| `forget` | `id` 或唯一名称 | 删除条目及其 `derived_from` 后代，记录无正文的墓碑。可附 `reason` |
+| `list` | — | 列出 id、名称、简述和类型 |
+| `batch` | `operations` | 按顺序处理 `add`、`replace`、`remove`、`patch`，整批校验通过后写入 |
+
+可用 `target` 指定作用域。同名时应使用唯一 id。`name` 和 `description` 必须为非空单行，最多分别 120 和 300 字符。`body` 必须非空。`type` 接受 `user`、`feedback`、`project`、`reference`，缺省为 `project`。其中 `feedback` 和 `project` 条目的正文须含规则或事实、`Why:` 和 `How to apply:`。下面是一组记录部署约定的参数。
+
+```json
+{
+  "action": "add",
+  "target": "project",
+  "name": "部署时间",
+  "description": "在值班人员到岗期间安排部署",
+  "type": "project",
+  "body": "在工作日安排部署。\n\nWhy: 周末值班覆盖有限。\nHow to apply: 排期时核对值班表。"
+}
+```
+
+## 系统提示、召回与自动抽取
+
+会话加载时，含索引项的作用域会把索引放入系统提示的 `<memory>` 段。两个作用域都含索引项时，会分别显示用户和项目标题。成功压缩上下文后会刷新索引。
+
+每个新用户 turn 最多召回一次。Kiana 合并项目和用户候选，同 id 或同名时以项目为先。模型选择失败时回退到启发式匹配。命中的正文经预算裁剪后，和当轮读取的摘要一同作为 `<memory-context>` 参考资料发送。即使没有条目命中，非空摘要仍可随请求发送。
+
+摘要文件 `memory_summary.md` 支持纯文本或 v1 版本头。去掉版本头和正文首尾空白后，最多注入 4,000 个字符。`forget` 同时使该作用域的派生摘要失效，后续请求会重新读取磁盘。已发送给模型的内容、原始会话和审计记录单独保留。
+
+打开 `memory.autoExtract` 后，会话初始化会安排一次后台任务，对当前项目已落盘的旧会话做增量抽取并整合到项目作用域。抽取跳过当前会话与子代理会话，单次最多处理 10 个会话。抽取会把所需会话文本发给当前会话的模型 provider。写入路径会脱敏常见密钥和令牌。原始会话文件由会话存储独立保管，清理记忆时也可按需清理这些源会话。
+
+## 迁移旧版配置与 v1 数据
+
+- 既有 `KIANA_MEMORY=1` 仍可沿用，前提是合并设置中没有 `memory` 键。迁移到 settings 时可设 `memory.enabled: true`，并用 `memory.autoExtract` 显式表示是否启用抽取。
+- 旧版为取得记忆审批而单独设置的权限模式可以按当前会话需求重新选择。默认权限策略已接入记忆写入。无 UI 的脚本应确认所需来源已在 `memory.writes` 中放行。
+- 原有 v1 索引、topics、审计和状态文件可在原目录直接读取。先用 `/memory list` 或 `kiana memory list` 核对条目。需要从手工更新的 topics 同步索引时，再用 `rebuild`。
+
+## 相关页面
+
+- [权限与审批](permissions.md)
+- [设置（settings）](settings.md)
+- [无头模式](headless.md)
+- [会话、分支与恢复](sessions.md)

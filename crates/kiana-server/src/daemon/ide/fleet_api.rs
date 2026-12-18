@@ -17,6 +17,7 @@ use kiana_session::agent_session::AgentSession;
 use kiana_session::fleet::{Fleet, FleetError};
 use kiana_session::work_engine::{WorkEngine, WorkEngineError};
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -204,11 +205,21 @@ pub(in crate::daemon) fn space_error(code: ErrorCode) -> IdeError {
 
 async fn service(state: State, shutdown: CancellationToken, mut receiver: mpsc::Receiver<Pending>) {
     let mut active = FuturesUnordered::new();
-    let mut updates = tokio::time::interval(Duration::from_millis(200));
+    let mut orchestration = state.engine.subscribe_orchestration_events();
+    let mut orchestration_closed = false;
+    // Slow elapsed-seconds heartbeat for active agents; real state transitions arrive
+    // immediately via `orchestration` push events.
+    let mut updates = tokio::time::interval(Duration::from_secs(1));
     updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             () = shutdown.cancelled() => break,
+            event = orchestration.recv(), if !orchestration_closed => {
+                match event {
+                    Ok(_) | Err(RecvError::Lagged(_)) => state.project_fleet(),
+                    Err(RecvError::Closed) => orchestration_closed = true,
+                }
+            }
             _ = updates.tick() => state.project_fleet(),
             Some(_) = active.next(), if !active.is_empty() => {},
             request = receiver.recv(), if active.len() < MAX_IN_FLIGHT => {
@@ -243,7 +254,7 @@ impl State {
             Route::Agent(id) => self.catalog.role(&method, &id, &body),
             Route::Tree => Ok(self.control.tree(&self.fleet)),
             Route::Fleet(action) => self.fleet_action(action, &body).await,
-            Route::Tasks => self.control.tasks(&self.fleet, &method, &body),
+            Route::Tasks => self.control.tasks(self, &method, &body),
             Route::Charters => self.catalog.charters(),
             Route::Charter(id) => self.catalog.charter(&method, &id, &body, &self.feed),
             Route::Workflows => self
@@ -262,7 +273,7 @@ impl State {
                 .map(|ids| json!({"ids": ids}))
                 .map_err(engine_error),
             Route::WorkflowRun(id, operation) => {
-                self.workflows.checkpoint_action(self, &id, operation)
+                self.workflows.checkpoint_action(self, &id, operation).await
             }
         };
         let _ = pending.reply.send(result);

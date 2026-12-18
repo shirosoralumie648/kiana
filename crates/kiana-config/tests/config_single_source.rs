@@ -252,6 +252,11 @@ async fn all_typed_keys_come_from_merged_layers() {
             {"maxConcurrency": 2, "retentionMs": 0},
             background
         ),
+        key_case!(
+            "workEngagement",
+            {"policy": "project", "projectPmBudget": 24000},
+            work_engagement
+        ),
         key_case!("env", {"CI": true}, "env", json!({"CI": "true"}), env, &[]),
         key_case!("profiles", {"ci": {"theme": "dark"}}, profiles),
         key_case!(
@@ -301,11 +306,11 @@ async fn all_typed_keys_come_from_merged_layers() {
         let input = json!({(case.input_key): case.input_value});
         validate_settings_schema(&input)
             .unwrap_or_else(|error| panic!("{}: {error}", case.input_key));
-        let source = if case.input_key == "hookTrust" {
+        let source = if matches!(case.input_key, "hookTrust" | "workEngagement") {
             write_json(&local_path, &json!({}));
             write_json(
                 &paths.user_settings,
-                &json!({"$schema": schema, "hookTrust": case.input_value}),
+                &json!({"$schema": schema, (case.input_key): case.input_value}),
             );
             ConfigLayerSource::User
         } else {

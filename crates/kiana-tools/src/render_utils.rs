@@ -37,7 +37,7 @@ pub fn shorten_path(path: Option<&JsonValue>) -> String {
 /// 取不到 home 时原样返回。判断是**纯词法前缀**比较（`path.starts_with(home)`），不检查
 /// 路径分隔符也不做规范化：home 为 `/home/u` 时 `/home/ubuntu/x` 也会被写成 `~buntu/x`
 /// （TS 的 `path.startsWith(os.homedir())` 同样是这个行为，见
-/// `spec/ca-tools-compaction-export.md` §2.16）。
+/// `docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.16）。
 pub fn shorten_path_str(path: &str) -> String {
     let Some(home) = kiana_core::home_dir() else {
         return path.to_string();

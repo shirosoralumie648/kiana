@@ -1,3 +1,5 @@
+//! 保留执行者的工作区隔离方式和目录信息，供结果展示与后续恢复核对。
+
 use serde::{Deserialize, Serialize};
 
 use crate::subagent::isolation::{IsolatedWorkspace, IsolationBackend, WorkspaceDeltaSummary};

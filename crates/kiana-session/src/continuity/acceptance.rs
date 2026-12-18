@@ -1,3 +1,5 @@
+//! 按执行序号采集验收记录，签署后再加入会话记录集。关闭验收时跳过采集。
+
 use std::path::Path;
 use std::sync::atomic::Ordering;
 

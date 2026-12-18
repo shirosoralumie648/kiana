@@ -1,8 +1,9 @@
 //! Initiation and frozen planning of a governed Work.
 
+use crate::work_engine::storage::WorkLease;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -84,13 +85,13 @@ pub enum WorkActor {
 
 /// Shared state for governing a Work project and its Fleet.
 #[derive(Clone)]
-pub struct WorkProject(pub(super) Rc<Project>);
+pub struct WorkProject(pub(super) Rc<Project>, Option<WorkStrategy>);
 
 pub(crate) struct WeakWorkProject(Weak<Project>);
 
 impl WeakWorkProject {
     pub(crate) fn upgrade(&self) -> Option<WorkProject> {
-        self.0.upgrade().map(WorkProject)
+        self.0.upgrade().map(|project| WorkProject(project, None))
     }
 }
 
@@ -106,7 +107,7 @@ pub(super) struct Project {
 
 struct ProjectPersistence {
     path: PathBuf,
-    _lease: File,
+    _lease: WorkLease,
 }
 
 impl ProjectPersistence {
@@ -147,23 +148,26 @@ impl WorkProject {
     ) -> Result<Self, WorkProjectError> {
         validate_initiation(&initiation, &authority)?;
         let budget = BudgetLedger::new(initiation.max_budget_usd, authority.rules.max_budget_usd)?;
-        Ok(Self(Rc::new(Project {
-            work: initiation.work,
-            fleet,
-            authority,
-            strategy: initiation.strategy,
-            persistence: RefCell::default(),
-            pending_dispatches: Cell::default(),
-            state: RefCell::new(ProjectState {
-                goal: initiation.goal,
-                acceptance: initiation.acceptance,
-                phase: WorkPhase::Initiated,
-                plan: None,
-                budget,
-                agent_charters: BTreeMap::new(),
-                changes: BTreeMap::new(),
+        Ok(Self(
+            Rc::new(Project {
+                work: initiation.work,
+                fleet,
+                authority,
+                strategy: initiation.strategy,
+                persistence: RefCell::default(),
+                pending_dispatches: Cell::default(),
+                state: RefCell::new(ProjectState {
+                    goal: initiation.goal,
+                    acceptance: initiation.acceptance,
+                    phase: WorkPhase::Initiated,
+                    plan: None,
+                    budget,
+                    agent_charters: BTreeMap::new(),
+                    changes: BTreeMap::new(),
+                }),
             }),
-        })))
+            None,
+        ))
     }
 
     pub(crate) fn work_uid(&self) -> &WorkUid {
@@ -175,9 +179,16 @@ impl WorkProject {
         self.0.fleet.clone()
     }
 
-    /// Returns the chosen execution strategy for the Work.
+    /// The workflow strategy is pinned to a run. All runs still share the
+    /// project's original budget, plan, persistence lease and worker registry.
+    pub(crate) fn for_workflow(mut self, strategy: WorkStrategy) -> Self {
+        self.1 = Some(strategy);
+        self
+    }
+
+    /// Returns the current run's strategy, or the project's initial strategy.
     pub fn strategy(&self) -> WorkStrategy {
-        self.0.strategy
+        self.1.unwrap_or(self.0.strategy)
     }
 
     /// Returns the current phase of the Work.

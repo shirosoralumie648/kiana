@@ -1,7 +1,7 @@
 # CJS loader fixtures
 
 `vendor/` contains two unmodified npm packages, vendored so the true-CJS regression from
-`spec/design-extension-runtime.md` §10.4 item 1 can run without network access or an
+`docs/wiki/reference/spec/design-extension-runtime.md` §10.4 item 1 can run without network access or an
 `npm install`:
 
 | package | version | license | why it is here |

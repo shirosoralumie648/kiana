@@ -380,7 +380,7 @@ fn encode_uri(value: &str) -> String {
 ///
 /// - 文件不存在 → 空数组；
 /// - 识别 `## ` 开头的版本标题，支持可选的方括号、`v` 前缀和预发布标签；
-/// - `content` 是**包含标题行**的 `join("\n").trim()`（`spec/ca-cli.md` 附录 A.5）；
+/// - `content` 是**包含标题行**的 `join("\n").trim()`（`docs/wiki/reference/spec/ca-cli.md` 附录 A.5）；
 /// - 读取失败 → `tracing::error!("Warning: Could not parse changelog: …")` 后返回空数组。
 ///
 /// 与 Node 的差异：`readFileSync(path, "utf-8")` 对非法 UTF-8 用 U+FFFD 替换而不是抛错，
@@ -411,7 +411,7 @@ pub fn parse_changelog(changelog_path: &Path) -> Vec<ChangelogEntry> {
     // 开始的原始行。
     //
     // 分隔条件是字面量 `"## "`，比版本正则更严格：`##\t1.0.0` 不算新段，若前面已有版本
-    // 会被当作上一段的正文（`spec/ca-cli.md` 记录的 TS 行为）。
+    // 会被当作上一段的正文（`docs/wiki/reference/spec/ca-cli.md` 记录的 TS 行为）。
     let mut entries: Vec<ChangelogEntry> = Vec::new();
     let mut current_lines: Vec<&str> = Vec::new();
     let mut current_version: Option<(i64, i64, i64)> = None;
@@ -627,7 +627,7 @@ static EMITTED_DEPRECATION_WARNINGS: LazyLock<Mutex<HashSet<String>>> =
 
 /// `warnDeprecation(message)`：同一条消息只警告一次。
 ///
-/// TS 用 `console.warn(chalk.yellow(...))`；Rust 按 `ARCHITECTURE.md` §4.4 走 `tracing::warn!`，
+/// TS 用 `console.warn(chalk.yellow(...))`；Rust 按 `docs/wiki/reference/ARCHITECTURE.md` §4.4 走 `tracing::warn!`，
 /// 消息文本固定为 `Deprecation warning: {message}`，是本模块的稳定契约（改动需同步测试）；
 /// 颜色由 TUI subscriber 决定。
 ///
@@ -739,7 +739,7 @@ pub fn cleanup_windows_self_update_quarantine(package_dir: &Path) {
 ///
 /// **Rust 侧全平台 no-op**：TS 的数据源是 `process.report.getReport().sharedObjects`
 /// （Node 的 native addon 列表）；Rust 进程没有 JS native addon，`loaded_files` 恒为空，
-/// TS 在该情况下也会提前返回。`ARCHITECTURE.md` §8 第 26 条要求 Windows 分支照常编译，
+/// TS 在该情况下也会提前返回。`docs/wiki/reference/ARCHITECTURE.md` §8 第 26 条要求 Windows 分支照常编译，
 /// 因此保留入口与文档，不做任何文件操作（也不引入 `windows-sys` 枚举进程模块）。
 pub fn quarantine_windows_native_dependencies(_package_dir: &Path) {
     // 与 TS 的 `if (loadedFiles.length === 0) return;` 等价。

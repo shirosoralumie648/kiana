@@ -128,7 +128,7 @@ pub fn read_tool_system_prompt_contribution() -> ReadToolSystemPromptContributio
     }
 }
 
-/// `read` 的工具描述（逐字）。
+/// 无行号且使用标准输出上限时的兼容描述。
 pub const READ_TOOL_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 
 /// `[Current model does not support images. The image will be omitted from this request.]`
@@ -1741,7 +1741,7 @@ fn js_array_get<'a>(items: &'a [&'a str], index: f64) -> Option<&'a str> {
 ///
 /// TS: `createReadToolDefinition(cwd, options?)`。
 ///
-/// 组装固定值：`name`/`label` 都是 `"read"`，description 取 [`READ_TOOL_DESCRIPTION`]，
+/// `name`/`label` 都是 `"read"`，工具说明按实际行号和输出上限生成，
 /// prompt 元数据取 [`read_tool_system_prompt_contribution`]，参数/输出 schema 取
 /// [`read_parameters_schema`] / [`read_output_schema`]，受限采样固定为
 /// `{ type: "json_schema", strict: "prefer" }`。渲染器来自
@@ -1766,7 +1766,7 @@ pub fn create_read_tool_definition(
     ToolDefinition {
         name: "read".to_string(),
         label: "read".to_string(),
-        description: READ_TOOL_DESCRIPTION.to_string(),
+        description: options.text.description(),
         prompt_snippet: Some(contribution.snippet.to_string()),
         prompt_guidelines: Some(
             contribution

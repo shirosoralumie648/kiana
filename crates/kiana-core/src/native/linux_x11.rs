@@ -1,6 +1,6 @@
 //! `native/linux/src/{clipboard-worker.h,linux-platform-x11.c}` 的 Rust 等价物。
 //!
-//! 行为契约（`spec/tui-core.md` §2.16.3/§2.16.4）：
+//! 行为契约（`docs/wiki/reference/spec/tui-core.md` §2.16.3/§2.16.4）：
 //!
 //! - **一个私有工作线程**，忙时其它调用**立即返回不可用**（不排队、不阻塞事件循环）；
 //! - 硬 deadline **3 秒**（Rust 侧是 `crate::sleep::sleep_for` 的线程 + waker 定时器，等价于

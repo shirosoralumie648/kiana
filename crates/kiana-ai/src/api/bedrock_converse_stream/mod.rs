@@ -1,7 +1,7 @@
 #![allow(clippy::result_large_err)]
 //! api/bedrock-converse-stream.ts——AWS Bedrock ConverseStream。
 //!
-//! 不引入 AWS SDK（`ARCHITECTURE.md` §8 第 6 条）：
+//! 不引入 AWS SDK（`docs/wiki/reference/ARCHITECTURE.md` §8 第 6 条）：
 //! - `sigv4` 手写 SigV4 签名（sha2 + hmac）；
 //! - [`EventStreamDecoder`] 手写 `application/vnd.amazon.eventstream` 分帧；
 //! - 凭据链、region 解析与错误映射逐条对照 TS 源。

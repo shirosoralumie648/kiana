@@ -4,7 +4,7 @@
 //!
 //! TS 里这两个函数返回/接收 `AgentSessionRuntimeDiagnostic`
 //! （`{ type: "info" | "warning" | "error", message: string }`，定义在
-//! `core/agent-session-services.ts`）。该类型**不在** `ARCHITECTURE.md` §3.5 的契约上移
+//! `core/agent-session-services.ts`）。该类型**不在** `docs/wiki/reference/ARCHITECTURE.md` §3.5 的契约上移
 //! 清单里，而 `kiana-config`（L5）不能依赖 `kiana-session`（L11）。因此本模块定义：
 //!
 //! - [`DiagnosticKind`] 与本地 trait [`DiagnosticLike`]；

@@ -1,3 +1,5 @@
+//! 将父会话的沙箱约束映射到执行者工作区，处理根目录变更与不可读路径。
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

@@ -31,6 +31,9 @@ impl TuiAltScreen {
         if !matches!(decision, RenderDecision::Idle) {
             return self.base.with_paste_wakeup(decision);
         }
+        if self.base.stopped.get() {
+            return RenderDecision::Idle;
+        }
         let now = Instant::now();
         let mut next_deadline: Option<Instant> = None;
         let mut merge = |deadline: Instant| {
@@ -55,13 +58,15 @@ impl TuiAltScreen {
                 merge(deadline);
             }
         }
-        let decision = match next_deadline {
+        let timer_decision = match next_deadline {
             Some(deadline) if deadline <= now => RenderDecision::Now,
             Some(deadline) => {
                 RenderDecision::Wait(deadline.saturating_duration_since(now).as_secs_f64() * 1000.0)
             }
             None => RenderDecision::Idle,
         };
+        let decision =
+            TuiBase::merge_render_decisions(timer_decision, self.base.motion_render_decision());
         self.base.with_paste_wakeup(decision)
     }
 
@@ -213,7 +218,7 @@ impl TuiAltScreen {
 
     // -- 渲染 -------------------------------------------------------------
 
-    /// `doRender()`（`spec/tui-core.md` §2.13.12，逐句）。
+    /// `doRender()`（`docs/wiki/reference/spec/tui-core.md` §2.13.12，逐句）。
     ///
     /// 渲染路径中唯一真正写终端的地方：布局 → 高亮/合成 → 差分 → 写出 → 记录快照。
     pub(super) fn do_render(&mut self) {
@@ -221,6 +226,7 @@ impl TuiAltScreen {
         if self.base.stopped.get() || !self.state.borrow().alt_screen_active {
             return;
         }
+        self.base.tick_motion();
         let width = self.terminal_columns().max(1);
         let height = self.terminal_rows().max(1);
 
@@ -460,7 +466,7 @@ impl TuiAltScreen {
             buffer.push_str("\x1b[?25l");
         }
         buffer.push_str(END_SYNCHRONIZED_OUTPUT);
-        self.terminal_write(&buffer);
+        self.flush_frame(&buffer);
 
         // 写出之后才更新快照：下一次差分以本次实际写出的行为基准。
         {

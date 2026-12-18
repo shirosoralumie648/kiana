@@ -2,12 +2,12 @@
 //!
 //! TS 源：`packages/codemode/src/types.ts`（254 行，纯类型，无运行时代码）。
 //!
-//! 约定（ARCHITECTURE.md §4.3）：
+//! 约定（docs/wiki/reference/ARCHITECTURE.md §4.3）：
 //! - 字段顺序 == TS 接口声明顺序 == JSON 输出顺序（`serde_json` 的 `preserve_order`）；
 //! - `field?: T` → `Option<T>` + `skip_serializing_if`（TS 的 `undefined` 在 JSON 里被省略）；
 //! - `unknown` → [`serde_json::Value`]；`undefined` → `Option<Value>::None`。
 //!
-//! # JSON 文本保真（`ARCHITECTURE.md` §4.3 第 3、4 条）
+//! # JSON 文本保真（`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 3、4 条）
 //!
 //! 这些类型用于记录 Codemode 工具调用及其结果。序列化字节遵循协议的
 //! JS `JSON.stringify` 规则。
@@ -28,12 +28,12 @@
 //!   变成「未返回」（TS 的 `packages/durable/src/codemode/codemode.ts` 直接存执行结果的 JSON）。
 //!
 //! 嵌在 `unknown` 字段里的 [`serde_json::Value`] 不经过这些函数：它们的数字/键序由**写出方**
-//! 决定，按 `ARCHITECTURE.md` §4.3 必须走 `kiana_json::js_object::stringify`（本 crate 的
+//! 决定，按 `docs/wiki/reference/ARCHITECTURE.md` §4.3 必须走 `kiana_json::js_object::stringify`（本 crate 的
 //! 协议层只在 `store` 里传 JSON 文本，`Value` 形状的值来自 `kiana_json::parse`，其数字已按 JS
 //! 的 f64 语义归一化）。
 //!
 //! 与 TS 的另两处语义映射：
-//! - `AbortSignal` → [`tokio_util::sync::CancellationToken`]（ARCHITECTURE.md §4.2）；
+//! - `AbortSignal` → [`tokio_util::sync::CancellationToken`]（docs/wiki/reference/ARCHITECTURE.md §4.2）；
 //! - `Promise<unknown>` → [`BoxFuture`]，`execute` 抛出的值取 `errorMessage` 文本
 //!   （`Error` 取 `message`，否则 `String(v)`），因此 Rust 侧是 `Err(String)`。
 //!
@@ -104,7 +104,7 @@ use crate::wasm::CodemodeWasmModule;
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 // ---------------------------------------------------------------------------
-// JS 语义的 serde 辅助（`ARCHITECTURE.md` §4.3 第 3、4 条；见模块文档）
+// JS 语义的 serde 辅助（`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 3、4 条；见模块文档）
 //
 // 这些函数是 `pub(crate)` 的：`runtime::protocol.rs` 的 `HostResult.now`、`VmStartData.memoryLimitBytes`
 // 与 `VmDeterministic` 用同一套实现，避免 crate 里出现第二份数字/键序规则。它们不属于
@@ -377,7 +377,7 @@ pub struct CodemodeToolContext {
 /// 可观察差异：脚本里 `(await tools.noop()) === undefined` 在 TS 为 `true`，Rust 侧为
 /// `false`；`text(await tools.noop())` 在 TS 打印 `undefined`，Rust 侧打印 `null`。
 /// 恢复它需要把签名换成 `Option<serde_json::Value>`（args 与返回值都改），这属于
-/// `ARCHITECTURE.md` §4.9 冻结契约的变更，不在本单元权限内；记录在此供合并者决策。
+/// `docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结契约的变更，不在本单元权限内；记录在此供合并者决策。
 /// 确定性 run 的 [`CodemodeHostCall::args`] 用 `Option`，不受影响。
 pub type CodemodeToolExecute = Arc<
     dyn Fn(
@@ -550,7 +550,7 @@ pub struct CodemodeError {
 }
 
 impl std::fmt::Display for CodemodeError {
-    /// 逐字等于 TS 的 `error.message`（ARCHITECTURE.md §4.1：公开错误的 `Display` == TS message）。
+    /// 逐字等于 TS 的 `error.message`（docs/wiki/reference/ARCHITECTURE.md §4.1：公开错误的 `Display` == TS message）。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }

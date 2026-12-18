@@ -12,7 +12,7 @@
 //!
 //! # 与 TS 的对应
 //!
-//! - `AbortSignal` → [`CancellationToken`]（`ARCHITECTURE.md` §4.2）。
+//! - `AbortSignal` → [`CancellationToken`]（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //! - `proper-lockfile` 的目录锁（`<name>.lock` 目录 + mtime 心跳）在这里手写，可与 TS 版
 //!   互操作（spec §8.4 #7）。
 //! - `McpOAuthStateStore` 是异步 trait，错误用 [`OAuthFailure`]；本模块的公开错误

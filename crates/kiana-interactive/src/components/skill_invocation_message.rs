@@ -4,7 +4,7 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/skill-invocation-message.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`SkillInvocationMessageComponent::new`]（skillBlock, markdown theme, outputPad）
 //! - `set_expanded` / `set_output_pad` / `Component::{render,invalidate}`
@@ -20,16 +20,16 @@
 //! 背景色沿用 `customMessageBg`，与其它自定义消息视觉一致。
 //!
 //! 技能块**之后**的可选用户消息（`ParsedSkillBlock::user_message`）不由本组件渲染：
-//! 调用方 `interactive_mode::render` 会另建 `UserMessageComponent`，本组件只负责技能块
+//! 宿主可另建 `UserMessageComponent`，本组件只负责技能块
 //! 本体（对应 TS 注释 “Only renders the skill block itself”）。
 //!
 //! ## 调用方与交互
 //!
-//! * 构造：`interactive_mode::render` 为每条含 skill 块的用户消息创建一次，并按宿主的
+//! * 构造时为每条含 skill 块的用户消息创建一次，并按宿主的
 //!   `tool_output_expanded` 初始化展开状态；随后经
 //!   `extension_ui::widgets::register_expandable` 登记到弱引用表，供全局“展开/收起”开关
 //!   批量调用 `set_expanded`。
-//! * 设置页：`interactive_mode::commands::settings` 在 `output_pad` 变化时通过
+//! * 设置页可在 `output_pad` 变化时通过
 //!   `as_any_mut` 下转到本类型并调用 `set_output_pad`。
 //! * 鼠标：整块区域包在一个 `MouseRegion` 里，左键点击即切换展开状态。
 //!
@@ -135,8 +135,7 @@ impl SkillInvocationMessageComponent {
     ///
     /// 不重建内容、也不置 `dirty`；`BoxComponent::set_padding_x` 自身会丢弃渲染缓存，
     /// 下一次 `render` 按新留白输出。此方法由设置页 `output_pad` 变更时对所有已挂载消息
-    /// 组件统一调用（`interactive_mode::commands::settings` 的 `set_output_pad`，它通过
-    /// `as_any_mut` 下转到本类型）。
+    /// 组件统一调用，宿主可通过 `as_any_mut` 下转到本类型。
     pub fn set_output_pad(&mut self, output_pad: usize) {
         self.bx.set_padding_x(output_pad);
     }

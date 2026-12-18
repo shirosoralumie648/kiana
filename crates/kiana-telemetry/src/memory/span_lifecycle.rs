@@ -1,3 +1,5 @@
+//! 管理内存追踪中待结束的 span，在正常结算或守卫被释放时清理未完成状态。
+
 use std::sync::Arc;
 
 use super::{

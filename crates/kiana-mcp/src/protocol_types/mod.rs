@@ -2,7 +2,7 @@
 //! 内容块 → 模型内容的转换。
 //!
 //! TS 源：`packages/mcp/src/protocol/types.ts`、`packages/mcp/src/protocol/content.ts`
-//! （`spec/telemetry-mcp.md` §10、§11）。
+//! （`docs/wiki/reference/spec/telemetry-mcp.md` §10、§11）。
 //!
 //! # 形状
 //!
@@ -50,7 +50,7 @@
 //!   空串 / 默认值改写：TS 会原样保留 `{uri: 5}`、`{inputSchema: 5}`、`{capabilities: 5}`。
 //!   它们也不能在 `extra` 里再放一份（`serde(flatten)` 会写出重复键）。要逐字保留这类对象，
 //!   用兜底变体 [`ResourceContents::Other`] / [`ContentBlock::Other`]（内容块与资源已按"能逐字
-//!   表达才类型化"处理）；其余情况是 `ARCHITECTURE.md` §4.9 冻结字段面的固有局限。
+//!   表达才类型化"处理）；其余情况是 `docs/wiki/reference/ARCHITECTURE.md` §4.9 冻结字段面的固有局限。
 //! - [`ContentBlock`] 的未知/畸形块落在 [`ContentBlock::Other`]，`to_llm_content` 按原始
 //!   `Value` 的 `type` 分支（与 TS 的 `switch (block.type)` 一致）。
 //! - [`LlmContent`] 的字段是 `String`，无法表达 TS 里 `undefined`/`null`/数字导致的

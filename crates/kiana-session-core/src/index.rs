@@ -3,7 +3,7 @@
 //! TS 的 `core/index.ts` 实际上**不**导出本 crate 的任何符号（`messages.ts`、
 //! `session-cwd.ts`、`session-export.ts`、`nested-tool-calls.ts` 全部未从 `core/index.ts`
 //! 导出；`session-manager.ts` 由 `sdk.ts` 与 modes 直接 import，同样不在 barrel 里）。
-//! 按 `ARCHITECTURE.md` §4.10「跨 crate 接口一律 `pub` 且在 `lib.rs` 再导出」，本模块把
+//! 按 `docs/wiki/reference/ARCHITECTURE.md` §4.10「跨 crate 接口一律 `pub` 且在 `lib.rs` 再导出」，本模块把
 //! 数据层符号汇总为 kiana-session-core 的公开面；TS `core/index.ts` 的 `AgentSession` /
 //! event-bus / extensions 导出属于 `kiana-session`、`kiana-core`、`kiana-extensions`，**不得**在此
 //! 实现。

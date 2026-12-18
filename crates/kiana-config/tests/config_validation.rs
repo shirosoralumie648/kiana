@@ -474,7 +474,7 @@ fn type_error_points_to_value_span() {
     assert_eq!(diagnostic.message, "expected String, but received number");
     assert_eq!(
         diagnostic.doc_link.as_deref(),
-        Some("docs/guide/settings.md")
+        Some("docs/wiki/user/settings.md")
     );
     assert!(diagnostic.suggestion.is_some());
     assert_eq!((diagnostic.line, diagnostic.column), (2, 12));
@@ -552,7 +552,7 @@ fn invalid_enum_lists_allowed_values() {
         if key.starts_with("permissions.") {
             assert_eq!(
                 diagnostic.doc_link.as_deref(),
-                Some("docs/guide/permissions.md")
+                Some("docs/wiki/user/permissions.md")
             );
         }
     }

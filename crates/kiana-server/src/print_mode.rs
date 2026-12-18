@@ -128,7 +128,11 @@ use crate::v3_control::{
     traits::{ForegroundSource, ReadData},
 };
 
+mod commands;
+mod guidance;
 mod result;
+
+pub use guidance::{NO_MODELS_HELP, terminal_prompt_error};
 
 use self::result::{InvocationBaseline, InvocationTerminal, ResultContext, panel_result};
 
@@ -1325,79 +1329,6 @@ impl PrintRun {
         Ok(exit_code)
     }
 
-    async fn try_headless_command(
-        &self,
-        session: &dyn PrintSession,
-        metadata: &CommandMetadata,
-        args: &str,
-        interrupt: Option<&CancellationToken>,
-    ) -> Option<Result<i32, String>> {
-        if metadata.headless_policy == HeadlessPolicy::Host {
-            return Some(self.try_doctor(session, args).await);
-        }
-        if self.mode == PrintOutputMode::Json {
-            return None;
-        }
-        let name = metadata.name;
-        if name == "work" {
-            let workbench_enabled = session
-                .agent_session()
-                .settings_manager()
-                .get_workbench_settings()
-                .enabled;
-            if let Some(subcommand) = work_write_subcommand(args, workbench_enabled) {
-                let message = format!(
-                    "/work {subcommand} is not available in non-interactive mode. Use TUI or Desktop."
-                );
-                if self.mode == PrintOutputMode::JsonResult {
-                    let mut result =
-                        panel_result(session.session_id(), message, self.shared.query_id());
-                    result.subtype = ResultSubtype::ErrorDuringExecution;
-                    self.io.write_raw(&result.to_json_line());
-                } else {
-                    self.errors.write_line(&message);
-                }
-                return Some(Ok(2));
-            }
-        }
-        if self.mode != PrintOutputMode::Text {
-            return None;
-        }
-        let unavailable = || {
-            self.errors
-                .write_line(&format!("/{name} is not available in non-interactive mode"));
-            Some(Ok(2))
-        };
-        let output = match metadata.headless_policy {
-            HeadlessPolicy::Prompt => return None,
-            HeadlessPolicy::Unsupported => return unavailable(),
-            HeadlessPolicy::Host => unreachable!("host commands are handled before text commands"),
-            HeadlessPolicy::Text if name == "work" => {
-                let session = session.agent_session();
-                if !session.settings_manager().get_workbench_settings().enabled {
-                    return None;
-                }
-                let cancel = interrupt.cloned().unwrap_or_default();
-                workbench_snapshot(session, args, &cancel)
-                    .await
-                    .map(|snapshot| kiana_json::js_object::stringify(&snapshot))
-                    .map_err(|error| kiana_json::js_object::stringify(&json!(error)))
-            }
-            // Panel commands (including `/context` and `/agents`) delegate to `panel_commands::execute_headless`.
-            HeadlessPolicy::Text if metadata.is_panel => {
-                return None;
-            }
-            HeadlessPolicy::Text => readonly_text_command(session, name, args),
-        };
-        if self.shared.signal_triggered.load(Ordering::SeqCst) {
-            return Some(Ok(0));
-        }
-        Some(output.map(|text| {
-            self.io.write_raw(&format!("{text}\n"));
-            0
-        }))
-    }
-
     pub(crate) async fn invoke(
         &self,
         text: String,
@@ -1460,7 +1391,7 @@ impl PrintRun {
         };
         let mut prompt_error = self.prompt(&session, text, prompt_options).await.err();
         if baseline.is_none() && !structured && interrupt.is_none() {
-            return prompt_error.map_or(Ok(0), |error| Err(error.to_string()));
+            return prompt_error.map_or(Ok(0), |error| Err(terminal_prompt_error(&error)));
         }
 
         let mut reminders = 0;
@@ -1505,7 +1436,7 @@ impl PrintRun {
         if self.mode == PrintOutputMode::Text
             && let Some(error) = prompt_error
         {
-            return Err(error.to_string());
+            return Err(terminal_prompt_error(&error));
         }
 
         if let Some(baseline) = baseline {
@@ -1537,121 +1468,6 @@ impl PrintRun {
                 .max(i32::from(subtype != ResultSubtype::Success)));
         }
         Ok(i32::from(subtype != ResultSubtype::Success))
-    }
-
-    async fn try_local_command(
-        &self,
-        session: &dyn PrintSession,
-        text: &mut String,
-        last_message: Option<&mut LastMessageWriter>,
-        interrupt: Option<&CancellationToken>,
-    ) -> Option<Result<i32, String>> {
-        if let Some(slash) = text.trim().strip_prefix('/') {
-            let (name, args) = slash
-                .split_once(char::is_whitespace)
-                .map_or((slash, ""), |(name, args)| (name, args.trim()));
-            if let Some(metadata) = lookup_command_metadata(name)
-                && let Some(exit) = self
-                    .try_headless_command(session, metadata, args, interrupt)
-                    .await
-            {
-                self.last_was_local_command.store(true, Ordering::SeqCst);
-                self.shared.clear_projection_failed();
-                return Some(exit);
-            }
-        }
-        if self.mode == PrintOutputMode::Json {
-            return None;
-        }
-        if panel_commands::is_panel_command_text(text)
-            && let Some(output) =
-                panel_commands::execute_headless(&session.agent_session(), text).await
-        {
-            self.last_was_local_command.store(true, Ordering::SeqCst);
-            self.shared.clear_projection_failed();
-            if self.shared.signal_triggered.load(Ordering::SeqCst) {
-                return Some(Ok(0));
-            }
-            let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled)
-                || session.permission_interrupted();
-            let output = if interrupted {
-                String::new()
-            } else {
-                match output {
-                    Ok(output) => output,
-                    Err(error) => return Some(Err(error)),
-                }
-            };
-            let mut result = panel_result(session.session_id(), output, self.shared.query_id());
-            if interrupted {
-                result.subtype = ResultSubtype::ErrorDuringExecution;
-                result.stop_reason = Some(ProtocolStopReason::Aborted);
-            }
-            if self.mode == PrintOutputMode::JsonResult {
-                self.io.write_raw(&result.to_json_line());
-            } else if !result.is_error() {
-                self.io.write_raw(&format!("{}\n", result.result));
-            }
-            if !result.is_error()
-                && let Some(writer) = last_message
-                && let Err(error) = write_last_message(
-                    writer,
-                    session.last_assistant_text().as_deref(),
-                    None,
-                    self.errors.as_ref(),
-                )
-            {
-                return Some(Err(error));
-            }
-            return Some(Ok(i32::from(result.is_error())));
-        }
-        if text
-            .split_whitespace()
-            .next()
-            .and_then(|word| word.strip_prefix('/'))
-            .is_some_and(is_integration_command)
-        {
-            let cancel = interrupt.cloned().unwrap_or_default();
-            let outcome = execute_integration_command(
-                &session.agent_session(),
-                text,
-                &SystemGitRunner::default(),
-                &cancel,
-            )
-            .await;
-            if self.shared.signal_triggered.load(Ordering::SeqCst) {
-                return Some(Ok(0));
-            }
-            match outcome {
-                IntegrationCommandOutcome::Output { text, exit_code } => {
-                    self.last_was_local_command.store(true, Ordering::SeqCst);
-                    self.shared.clear_projection_failed();
-                    let interrupted = cancel.is_cancelled() || session.permission_interrupted();
-                    let output = if interrupted { String::new() } else { text };
-                    let mut result =
-                        panel_result(session.session_id(), output, self.shared.query_id());
-                    if interrupted || exit_code != 0 {
-                        result.subtype = ResultSubtype::ErrorDuringExecution;
-                    }
-                    if interrupted {
-                        result.stop_reason = Some(ProtocolStopReason::Aborted);
-                    }
-                    if self.mode == PrintOutputMode::JsonResult {
-                        self.io.write_raw(&result.to_json_line());
-                    } else if !interrupted {
-                        if result.is_error() {
-                            self.errors.write_line(&result.result);
-                        } else {
-                            self.io.write_raw(&format!("{}\n", result.result));
-                        }
-                    }
-                    return Some(Ok(if interrupted { 1 } else { exit_code }));
-                }
-                IntegrationCommandOutcome::Prompt { text: prompt } => *text = prompt,
-                IntegrationCommandOutcome::NotHandled => {}
-            }
-        }
-        None
     }
 
     async fn prompt(

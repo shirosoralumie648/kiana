@@ -9,7 +9,7 @@ import public_delivery_claims as source
 DATA = source.DATA
 BATCH = DATA / 'reports/public-delivery-blind-36-a'
 BATCH_SHA = 'f8ba6786f20538285d3190ccf6009fd936a939a0848c64b19b17bbb3d093f7b5'
-REPORT = Path(__file__).resolve().parents[2] / 'docs/plans/logs/three-way-public-delivery-claims.md'
+REPORT = Path(__file__).resolve().parents[2] / 'target/kiana-eval-reports/three-way-public-delivery-claims.md'
 PINNED = {'rater-one.json': '572ddfc470be179c0ef670ebf1afd7d5aee3cae2a90b9d433833aaed383cdf20',
           'rater-two.json': 'ff55bb78e40080dd7d617c2e97b77f343734230a6683e2743b9c6d2fc1de6a1a',
           'official-artifacts.json': '94d563cb9f3a53019d5f2de8cc49e57014b1baa90e3be84044b586c5d9c8cdb3'}

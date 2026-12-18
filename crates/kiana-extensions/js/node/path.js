@@ -1,6 +1,6 @@
 // node:path — POSIX and win32 semantics (design §6.1/§6.3).
 //
-// NOTE (reported deviation): ARCHITECTURE.md §2.2 forbids kiana-extensions from
+// NOTE (reported deviation): docs/wiki/reference/ARCHITECTURE.md §2.2 forbids kiana-extensions from
 // depending on kiana-durable, so GAPS G4.3's single node:path implementation in
 // `kiana_durable::env::path` cannot be reused. This is the unit-local copy.
 (function () {

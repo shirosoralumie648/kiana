@@ -9,11 +9,11 @@
 //!
 //! TypeScript 参照实现的 `packages/tui` 是一个包，内部再分 tui-core / tui-text /
 //! tui-components / tui-terminal 等单元（另有 tui-latex、tui-autocomplete）。
-//! `ARCHITECTURE.md` §1 的映射规则是“一个 TS 包对应
+//! `docs/wiki/reference/ARCHITECTURE.md` §1 的映射规则是“一个 TS 包对应
 //! 一个 crate”（唯一例外是 `packages/coding-agent`），所以 Rust 侧只有一个 `kiana-tui`，
-//! 下游只要一条依赖边即可拿到整套终端 UI。模块与 TS 文件的逐行对应见 `ARCHITECTURE.md`
-//! §5 的 `kiana-tui` 表；单元规范是 `spec/tui-core.md`、`spec/tui-text.md`、
-//! `spec/tui-components.md`。
+//! 下游只要一条依赖边即可拿到整套终端 UI。模块与 TS 文件的逐行对应见 `docs/wiki/reference/ARCHITECTURE.md`
+//! §5 的 `kiana-tui` 表；单元规范是 `docs/wiki/reference/spec/tui-core.md`、`docs/wiki/reference/spec/tui-text.md`、
+//! `docs/wiki/reference/spec/tui-components.md`。
 //!
 //! 这些单元在 Rust 侧同属一个 crate、没有各自的编译边界：`text.rs` 与
 //! `components/mod.rs` 都在模块文档里声明“本 crate 内不得出现第二份实现”。加功能前先确认
@@ -35,7 +35,7 @@
 //!
 //! - [`tui::Component`]：对象安全的渲染单元。`render(width)` 返回若干行（可含 ANSI），
 //!   键盘/鼠标输入分别走 `handle_input` / `handle_mouse`。它**不要求 `Send`**：整个 TUI
-//!   在单线程上运行（`tui.rs` 模块文档“三处有意偏差”第 3 条、`ARCHITECTURE.md` §4.2）。
+//!   在单线程上运行（`tui.rs` 模块文档“三处有意偏差”第 3 条、`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //!   需要从别的线程送输入时，用通道把数据送回 UI 线程。
 //! - 没有自己的事件循环：输入到达、定时器到期与渲染节拍都由宿主循环驱动
 //!   （`Terminal::poll_*`、`Tui::render_now`）；`ProcessTerminal` 会为 stdin 启动一个后台
@@ -131,6 +131,7 @@
 //! | [`layout_node`] | 布局协议与滚动节点（`layout-node.ts`） |
 //! | [`main_screen`] | 主屏/滚动缓冲区渲染器，按行差分（`tui-main-screen.ts`） |
 //! | [`markdown`] | marked 等价的 lexer/renderer（`marked`、`components/markdown.ts`） |
+//! | [`motion`] | 统一动效调度器、`MotionClock`/`FakeClock`、四档强度与 6 种 Radiance 事件动效 |
 //! | [`native`] | 原生平台层：剪贴板、修饰键、VT 输入（`native/**`，feature 门控） |
 //! | [`oklab`] | Oklab / OKHSL 数值转换（`oklab.ts`） |
 //! | [`program_status`] | OSC 7501 程序状态编码（`program-status.ts`） |
@@ -147,7 +148,7 @@
 // --- 子模块 ---
 // 模块职责见文件头的「模块索引」；详细文档在各模块自己的文件顶部（//!）。
 // 不要在这些 `pub mod` 前加外层 `///`：外层文档会与文件内 `//!` 合并到父模块作用域解析
-// 链接，使 `//!` 里指向本模块条目的短链接失效（docs/COMMENT_STYLE.md §4.2）。
+// 链接，使 `//!` 里指向本模块条目的短链接失效（docs/wiki/maintainer/comment-standards.md §4.2）。
 pub mod accessibility;
 pub mod alt_screen;
 pub mod alt_screen_search;
@@ -168,6 +169,7 @@ pub mod layout;
 pub mod layout_node;
 pub mod main_screen;
 pub mod markdown;
+pub mod motion;
 pub mod native;
 pub mod oklab;
 pub mod program_status;

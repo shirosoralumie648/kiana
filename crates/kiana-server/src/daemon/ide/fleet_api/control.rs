@@ -11,7 +11,7 @@ use kiana_session::fleet::{
 };
 use kiana_session::role_charter::RoleCharter;
 use kiana_session::subagent::IsolationMode;
-use kiana_session::work_engine::WorkEngine;
+use kiana_session::work_engine::{FleetTaskMutation, WorkEngine};
 use kiana_session::work_pm_v2::{WorkActor, WorkPackage};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use crate::event_feed::EventChannel;
 use super::SpaceFeed;
 
 use super::catalog::{Catalog, CharterView};
-use super::{FleetAction, IdeError, State, engine_error, fleet_error, work_governance::work_error};
+use super::{FleetAction, IdeError, State, engine_error, work_governance::work_error};
 use crate::daemon::transport::ide::parse;
 
 #[derive(Default)]
@@ -227,14 +227,13 @@ impl Control {
         action: FleetAction,
         body: &[u8],
     ) -> Result<Value, IdeError> {
-        let fleet = &state.fleet;
         let result = match action {
             FleetAction::Spawn => self.spawn(state, parse(body)?).await?,
-            FleetAction::Send => send(fleet, parse(body)?)?,
-            FleetAction::Patch => self.patch(fleet, parse(body)?)?,
+            FleetAction::Send => send(&state.engine, parse(body)?)?,
+            FleetAction::Patch => self.patch(&state.engine, parse(body)?)?,
             FleetAction::Handoff => self.handoff(state, parse(body)?).await?,
             FleetAction::Pause | FleetAction::Resume | FleetAction::Cancel => {
-                transition(fleet, action, parse(body)?).await?
+                transition(&state.engine, action, parse(body)?).await?
             }
         };
         state.project_fleet();
@@ -264,10 +263,10 @@ impl Control {
             metadata.push((info, charter));
         }
         let ids = state
-            .fleet
-            .spawn_many(requests)
+            .engine
+            .fleet_spawn_many(requests)
             .await
-            .map_err(fleet_error)?;
+            .map_err(engine_error)?;
         for (&id, (info, charter)) in ids.iter().zip(metadata) {
             self.remember(&state.catalog, &state.feed, id, info, charter);
         }
@@ -277,6 +276,10 @@ impl Control {
 
     async fn handoff(&self, state: &State, body: Handoff) -> Result<Value, IdeError> {
         let id = agent_id(&body.agent_id)?;
+        state
+            .engine
+            .check_fleet_target(&state.fleet, id)
+            .map_err(engine_error)?;
         let (request, info, charter) = prepare(&state.catalog, body.request, None)?;
         let successor = if let Some(project) = state.workflows.project_for_agent(id) {
             project
@@ -291,10 +294,10 @@ impl Control {
             ));
         } else {
             let successor = state
-                .fleet
-                .handoff(id, request)
+                .engine
+                .fleet_handoff(id, request)
                 .await
-                .map_err(fleet_error)?;
+                .map_err(engine_error)?;
             self.remember(&state.catalog, &state.feed, successor, info, charter);
             successor
         };
@@ -316,12 +319,12 @@ impl Control {
         }
     }
 
-    fn patch(&self, fleet: &Fleet, body: PatchRequest) -> Result<Value, IdeError> {
+    fn patch(&self, engine: &WorkEngine, body: PatchRequest) -> Result<Value, IdeError> {
         let id = agent_id(&body.agent_id)?;
         match (body.patch, body.approval_id, body.approved) {
             (Some(patch), None, None) => {
                 let requested = patch.thinking.clone();
-                match fleet.patch(id, patch.into()).map_err(fleet_error)? {
+                match engine.fleet_patch(id, patch.into()).map_err(engine_error)? {
                     PatchOutcome::Applied(revision) => {
                         self.update_thinking(id, requested);
                         Ok(json!({"agent_revision": revision}))
@@ -338,9 +341,9 @@ impl Control {
             }
             (None, Some(approval), Some(approved)) => {
                 let approval = agent_id(&approval)?;
-                let revision = fleet
-                    .resolve_patch(id, approval, approved)
-                    .map_err(fleet_error)?;
+                let revision = engine
+                    .fleet_resolve_patch(id, approval, approved)
+                    .map_err(engine_error)?;
                 let requested = self.pending.borrow_mut().remove(&id);
                 if let Some((recorded, thinking)) = requested
                     && recorded == approval
@@ -369,12 +372,11 @@ impl Control {
 
     pub(super) fn tasks(
         &self,
-        fleet: &Fleet,
+        state: &State,
         method: &Method,
         body: &[u8],
     ) -> Result<Value, IdeError> {
-        let board = fleet.tasks();
-        if *method == Method::POST {
+        let tasks = if *method == Method::POST {
             let task: Task = parse(body)?;
             let spec = || {
                 Ok::<_, IdeError>(TaskSpec {
@@ -392,20 +394,32 @@ impl Control {
                     .ok_or_else(|| IdeError::invalid("An agent ID is required"))
                     .and_then(agent_id)
             };
-            match task.action {
-                TaskAction::Create => board.create(spec()?),
-                TaskAction::Update => board.update(spec()?),
-                TaskAction::Claim => board.claim(&task.id, agent()?),
-                TaskAction::Complete => {
-                    board.complete(&task.id, agent()?, task.note.unwrap_or_default())
-                }
-                TaskAction::Note => {
-                    board.update_note(&task.id, agent()?, task.note.unwrap_or_default())
-                }
-            }
-            .map_err(fleet_error)?;
-        }
-        Ok(json!({"tasks": board.list()}))
+            let mutation = match task.action {
+                TaskAction::Create => FleetTaskMutation::Create { spec: spec()? },
+                TaskAction::Update => FleetTaskMutation::Update { spec: spec()? },
+                TaskAction::Claim => FleetTaskMutation::Claim {
+                    id: task.id,
+                    agent_id: agent()?,
+                },
+                TaskAction::Complete => FleetTaskMutation::Complete {
+                    id: task.id,
+                    agent_id: agent()?,
+                    note: task.note.unwrap_or_default(),
+                },
+                TaskAction::Note => FleetTaskMutation::Note {
+                    id: task.id,
+                    agent_id: agent()?,
+                    note: task.note.unwrap_or_default(),
+                },
+            };
+            state
+                .engine
+                .fleet_mutate_task(mutation)
+                .map_err(engine_error)?
+        } else {
+            state.engine.fleet_list_tasks().map_err(engine_error)?
+        };
+        Ok(json!({"tasks": tasks}))
     }
 }
 
@@ -478,34 +492,33 @@ fn handoff_package(request: SpawnRequest) -> Result<WorkPackage, IdeError> {
     })
 }
 
-fn send(fleet: &Fleet, request: Send) -> Result<Value, IdeError> {
+fn send(engine: &WorkEngine, request: Send) -> Result<Value, IdeError> {
     let id = agent_id(&request.agent_id)?;
-    let message = match request.kind.unwrap_or(MessageKind::Send) {
-        MessageKind::Send => fleet.send(None, id, request.text, request.anchors),
-        MessageKind::Steer => fleet.steer(None, id, request.text, request.anchors),
-    }
-    .map_err(fleet_error)?;
+    let kind = request.kind.unwrap_or(MessageKind::Send);
+    let message = engine
+        .fleet_send(None, id, kind, request.text, request.anchors)
+        .map_err(engine_error)?;
     Ok(json!({"message_id": message.to_string()}))
 }
 
 async fn transition(
-    fleet: &Fleet,
+    engine: &WorkEngine,
     action: FleetAction,
     request: AgentRequest,
 ) -> Result<Value, IdeError> {
     let id = agent_id(&request.agent_id)?;
-    match action {
-        FleetAction::Pause => fleet.pause(id).await,
-        FleetAction::Resume => fleet.resume(id),
+    let agent = match action {
+        FleetAction::Pause => engine.fleet_pause(id).await,
+        FleetAction::Resume => engine.fleet_resume(id),
         FleetAction::Cancel => {
-            fleet
-                .cancel(id, request.policy.unwrap_or(CancelPolicy::Retain))
+            engine
+                .fleet_cancel(id, request.policy.unwrap_or(CancelPolicy::Retain))
                 .await
         }
         _ => unreachable!("only transition actions use the agent request"),
     }
-    .map_err(fleet_error)?;
-    Ok(json!({"agent": fleet.inspect(id).map_err(fleet_error)?}))
+    .map_err(engine_error)?;
+    Ok(json!({"agent": agent}))
 }
 
 fn agent_id(value: &str) -> Result<AgentId, IdeError> {

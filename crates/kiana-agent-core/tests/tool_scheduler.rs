@@ -284,19 +284,29 @@ async fn cancelled_tool_keeps_the_error_from_cooperative_cleanup() {
             })
         }
     });
+    let retained = Arc::new(());
+    let hook_resource = retained.clone();
+    let config = AgentLoopConfig {
+        before_tool_call: Some(Arc::new(move |_, _| {
+            let lease = kiana_agent_core::agent_loop::ToolHookLease::current().unwrap();
+            assert!(lease.retain(hook_resource.clone()));
+            Box::pin(async { None })
+        })),
+        ..Default::default()
+    };
     let (results, _) = tokio::join!(
-        run_tools(
-            tool,
-            &["call"],
-            AgentLoopConfig::default(),
-            Some(signal.clone())
-        ),
+        run_tools(tool, &["call"], config, Some(signal.clone())),
         async {
             started.notified().await;
             signal.cancel();
         },
     )
     .0;
+    assert_eq!(
+        Arc::strong_count(&retained),
+        1,
+        "cancelled call leaked its lease"
+    );
     assert!(results[0].is_error);
     assert_eq!(
         kiana_agent_core::loop_guard::tool_result_text(&results[0]),

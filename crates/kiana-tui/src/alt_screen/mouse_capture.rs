@@ -37,6 +37,7 @@ impl TuiAltScreen {
 
     pub(super) fn handle_mouse_capture_input(&mut self, data: &str) -> bool {
         if data == FOCUS_OUT {
+            self.base.motion_scheduler().set_visible(false);
             let had_active_selection = self.state.borrow().selection_press_active;
             let had_non_empty_active_selection =
                 had_active_selection && self.get_selection_bounds().is_some();
@@ -70,6 +71,12 @@ impl TuiAltScreen {
             return true;
         }
         if data == FOCUS_IN {
+            let scheduler = self.base.motion_scheduler();
+            let active_before = scheduler.active_count();
+            scheduler.set_visible(true);
+            if scheduler.active_count() < active_before {
+                self.request_render(false);
+            }
             return true;
         }
 

@@ -1,3 +1,5 @@
+//! 组合诊断检查、日志、脱敏信息和清单，生成供用户导出的诊断包。
+
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File};
 use std::io;

@@ -126,7 +126,7 @@ impl Core {
         if !plan.steps.is_empty()
             && self
                 .resolve_scope_sync(&self.projection())
-                .is_ok_and(|scope| scope.status == crate::work_context::ScopeStatus::Applied)
+                .is_ok_and(|scope| scope.status.is_filtered())
         {
             plan.steps.clear();
         }

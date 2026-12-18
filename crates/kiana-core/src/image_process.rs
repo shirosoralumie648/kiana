@@ -3,16 +3,16 @@
 //!
 //! TS 源：`packages/coding-agent/src/utils/{image-process,image-convert,image-resize-core,
 //! image-resize,image-resize-worker,exif-orientation,photon,clipboard-image,
-//! tool-result-images}.ts`（9 个文件合并为一个模块，见 `ARCHITECTURE.md` §5）。
+//! tool-result-images}.ts`（9 个文件合并为一个模块，见 `docs/wiki/reference/ARCHITECTURE.md` §5）。
 //!
 //! # feature `images`
 //!
-//! 整个模块由 `images` feature 门控（`ARCHITECTURE.md` §8 第 16 条：阶段 2 起进 default）。
+//! 整个模块由 `images` feature 门控（`docs/wiki/reference/ARCHITECTURE.md` §8 第 16 条：阶段 2 起进 default）。
 //! **未启用时**模块为空：没有任何图片处理入口（等价 TS 里 Photon 始终加载失败——`processImage`
 //! 对不支持的格式返回转换失败、`resizeImage` 返回 `null`）。默认构建（`default = ["images"]`）
 //! 是完整实现。
 //!
-//! # Photon：原生 `photon-rs 0.3.3`（`ARCHITECTURE.md` §8 第 20 条）
+//! # Photon：原生 `photon-rs 0.3.3`（`docs/wiki/reference/ARCHITECTURE.md` §8 第 20 条）
 //!
 //! TS 通过 `@silvia-odwyer/photon-node` 的 wasm 做解码/缩放/编码；Rust 用同一份 Photon 源码的
 //! `photon-rs` **原生**编译，不引入 wasm 运行时。实测 JPEG 编码逐字节一致，PNG 的像素数据可能
@@ -423,7 +423,7 @@ pub fn resize_image(
 /// 半值取大；不能直接用 Rust 的 `{:.2}`，它在 `0.125` 这类值上会取偶）。
 ///
 /// `was_resized == false` 时返回 `None`（没有缩放就不需要换算坐标）。scale 只用宽度计算
-///（`original_width / width`），高度不参与；文案格式见 `spec/ca-cli.md` §2.21.21。
+///（`original_width / width`），高度不参与；文案格式见 `docs/wiki/reference/spec/ca-cli.md` §2.21.21。
 pub fn format_dimension_note(result: &ResizedImage) -> Option<String> {
     if !result.was_resized {
         return None;

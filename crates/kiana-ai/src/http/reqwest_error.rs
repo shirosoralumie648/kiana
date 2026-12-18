@@ -1,3 +1,5 @@
+//! 从 reqwest 错误链提取超时、解析与连接失败等信息，转换为客户端无关的传输错误。
+
 use std::error::Error;
 use std::io;
 

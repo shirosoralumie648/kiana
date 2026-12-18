@@ -129,6 +129,17 @@ impl Core {
 }
 
 impl AgentSession {
+    /// Recognized turn mappings in the current branch, excluding detached history.
+    pub fn branch_checkpoint_mappings(&self) -> Vec<CheckpointMapping> {
+        self.core.with_session(|manager| {
+            manager
+                .get_branch(None)
+                .iter()
+                .filter_map(CheckpointMapping::from_entry)
+                .collect()
+        })
+    }
+
     /// Read recognized mappings in session append order, including those on older branches.
     pub fn checkpoint_mappings(&self) -> Vec<CheckpointMapping> {
         self.core

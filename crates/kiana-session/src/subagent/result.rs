@@ -19,10 +19,11 @@
 //! 验收（acceptance）与持久化属于 week11b 的 ledger。
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kiana_ai::types::JsonValue;
+use kiana_core::artifact_store::{ArtifactStore, redact_secrets};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -82,6 +83,8 @@ pub enum SubagentStopReason {
     LoopCapped,
     /// 模型输出长度上限。
     ModelLengthCapped,
+    /// A PM worker reached a permission boundary. The parent must surface it.
+    PermissionDenied,
     /// 工具/模型错误。
     Error,
 }
@@ -96,6 +99,7 @@ impl SubagentStopReason {
             Self::TimeCapped => "time_capped",
             Self::LoopCapped => "loop_capped",
             Self::ModelLengthCapped => "model_length_capped",
+            Self::PermissionDenied => "permission_denied",
             Self::Error => "error",
         }
     }
@@ -330,9 +334,39 @@ impl ReceiptStatus {
 
 /// 原始参数/输出在凭证里保留的上限（字节）。
 ///
-/// 超过上限时只保留 sha256：账本不能被一次工具输出撑爆。`verify_work` 对没有
-/// 原始数据的条目返回 `Unverifiable`。验收只要求匹配 criterion 的命令有原始输出。
+/// 超过上限时优先将脱敏后的规范 JSON 落盘至会话 [`ArtifactStore`] 并写入
+/// [`ArtifactRef`]；在 Ephemeral / 无存储会话下只保留 sha256（零落盘）。
 pub const EVIDENCE_RAW_CAP_BYTES: usize = 8 * 1024;
+
+/// 落盘 artifact 的头部 UTF-8 预览上限（字节）。
+pub const ARTIFACT_PREVIEW_CAP_BYTES: usize = 512;
+
+/// 指向会话 [`ArtifactStore`] 中已脱敏、不可变证据载荷的引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRef {
+    /// `ArtifactStore` 签发的稳定句柄（`artifact://<id>`）。
+    pub uri: String,
+    /// 落盘载荷字节的 SHA-256 小写十六进制摘要。
+    pub sha256: String,
+    /// 落盘载荷字节长度（脱敏后）。
+    pub byte_len: u64,
+    /// 记录证据时的工作区修订指纹（clean 为 `git:<head>`，dirty 为 `git:<head>+dirty:<sha256>`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_revision: Option<String>,
+    /// 宿主签发的工具调用 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tool_call_id: Option<String>,
+    /// 宿主信任来源标签（如 `host_builtin` / `extension` / `unverified`）。
+    #[serde(default)]
+    pub trust_label: String,
+    /// 写入前是否触发了 secret redaction。
+    #[serde(default)]
+    pub redacted: bool,
+    /// 有界 UTF-8 头部预览（最多 512 字节），用于列表即时展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
 
 /// 从流式 chunk 累积出的工具执行凭证。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -353,6 +387,12 @@ pub struct ToolReceipt {
     /// 原始输出（有界；超过上限或流里没有结果时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<JsonValue>,
+    /// 超过内联上限时落盘到 `ArtifactStore` 的参数引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_artifact: Option<ArtifactRef>,
+    /// 超过内联上限时落盘到 `ArtifactStore` 的输出引用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_artifact: Option<ArtifactRef>,
     /// 状态。
     pub status: ReceiptStatus,
     /// 宿主签发的执行来源：`Some(true)` 表示宿主内建工具执行，`Some(false)` 表示扩展/非内建遮蔽，
@@ -384,9 +424,103 @@ impl ToolReceipt {
     }
 }
 
-/// 仅在序列化后不超过 [`EVIDENCE_RAW_CAP_BYTES`] 时保留原始值。
-fn bounded_evidence_value(value: &JsonValue) -> Option<JsonValue> {
-    (kiana_json::js_object::stringify(value).len() <= EVIDENCE_RAW_CAP_BYTES).then(|| value.clone())
+/// 仅在序列化后不超过 [`EVIDENCE_RAW_CAP_BYTES`] 时保留原始值；超出上限且有会话
+/// [`ArtifactStore`] 时将脱敏后的规范 JSON 落盘并返回 [`ArtifactRef`]。
+pub(crate) fn spill_evidence_value(
+    store: Option<&ArtifactStore>,
+    tool: &str,
+    kind: &str,
+    tool_call_id: &str,
+    value: &JsonValue,
+    host_builtin: Option<bool>,
+    workspace_revision: Option<&str>,
+) -> (Option<JsonValue>, Option<ArtifactRef>, String) {
+    let canonical = kiana_json::js_object::stringify(value);
+    if canonical.len() <= EVIDENCE_RAW_CAP_BYTES {
+        return (Some(value.clone()), None, sha256_hex(canonical.as_bytes()));
+    }
+    let Some(store) = store else {
+        return (None, None, sha256_hex(canonical.as_bytes()));
+    };
+    let (redacted_value, leaf_redacted) = redact_json_value(value);
+    let redacted_canonical = kiana_json::js_object::stringify(&redacted_value);
+    let label = if tool.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{tool}_{kind}")
+    };
+    let Ok(handle) = store.save(&label, &redacted_canonical) else {
+        return (None, None, sha256_hex(canonical.as_bytes()));
+    };
+    let Ok(persisted) = store.read(&handle.id) else {
+        return (None, None, sha256_hex(canonical.as_bytes()));
+    };
+    let persisted_sha256 = sha256_hex(persisted.as_bytes());
+    let artifact = ArtifactRef {
+        uri: handle.uri(),
+        sha256: persisted_sha256.clone(),
+        byte_len: persisted.len() as u64,
+        workspace_revision: workspace_revision.map(str::to_owned),
+        source_tool_call_id: (!tool_call_id.is_empty()).then(|| tool_call_id.to_owned()),
+        trust_label: trust_label_for(host_builtin).to_owned(),
+        redacted: leaf_redacted || handle.redacted,
+        preview: preview_head(&persisted, ARTIFACT_PREVIEW_CAP_BYTES),
+    };
+    (None, Some(artifact), persisted_sha256)
+}
+
+fn trust_label_for(host_builtin: Option<bool>) -> &'static str {
+    match host_builtin {
+        Some(true) => "host_builtin",
+        Some(false) => "extension",
+        None => "unverified",
+    }
+}
+
+fn preview_head(text: &str, max_bytes: usize) -> Option<String> {
+    if text.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    if text.len() <= max_bytes {
+        return Some(text.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (end > 0).then(|| text[..end].to_owned())
+}
+
+fn redact_json_value(value: &JsonValue) -> (JsonValue, bool) {
+    match value {
+        JsonValue::String(text) => {
+            let (safe, changed) = redact_secrets(text);
+            (JsonValue::String(safe), changed)
+        }
+        JsonValue::Array(items) => {
+            let mut changed = false;
+            let mapped = items
+                .iter()
+                .map(|item| {
+                    let (next, item_changed) = redact_json_value(item);
+                    changed |= item_changed;
+                    next
+                })
+                .collect();
+            (JsonValue::Array(mapped), changed)
+        }
+        JsonValue::Object(map) => {
+            let mut changed = false;
+            let mut next = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map {
+                let (val, item_changed) = redact_json_value(item);
+                changed |= item_changed;
+                next.insert(key.clone(), val);
+            }
+            (JsonValue::Object(next), changed)
+        }
+        other => (other.clone(), false),
+    }
 }
 
 /// 子代理流式 chunk（只覆盖结果累积需要的字段）。
@@ -466,173 +600,8 @@ impl UsageAccumulator {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PendingReceipt {
-    tool: String,
-    tool_call_id: String,
-    args_sha256: String,
-    arguments: Option<JsonValue>,
-    host_builtin: Option<bool>,
-}
-
-/// 工具凭证累积器。
-#[derive(Debug, Default)]
-pub struct ReceiptAccumulator {
-    pending: BTreeMap<String, PendingReceipt>,
-    receipts: Vec<ToolReceipt>,
-    next_seq: u64,
-}
-
-impl ReceiptAccumulator {
-    /// 新建。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn set_first_sequence(&mut self, seq: u64) {
-        self.next_seq = seq.saturating_sub(1);
-    }
-
-    /// 由宿主派发入口直接记录工具启动及是否属于宿主内建工具。
-    pub fn observe_tool_started_with_origin(
-        &mut self,
-        tool_call_id: String,
-        tool: String,
-        arguments: &JsonValue,
-        host_builtin: bool,
-    ) {
-        self.pending.insert(
-            tool_call_id.clone(),
-            PendingReceipt {
-                tool,
-                tool_call_id,
-                args_sha256: sha256_json(arguments),
-                arguments: bounded_evidence_value(arguments),
-                host_builtin: Some(host_builtin),
-            },
-        );
-    }
-
-    /// 观察一个 chunk。
-    pub fn observe(&mut self, chunk: &SubagentStreamChunk) {
-        match chunk {
-            SubagentStreamChunk::ToolCallStarted {
-                tool_call_id,
-                tool,
-                arguments,
-            } => {
-                self.pending.insert(
-                    tool_call_id.clone(),
-                    PendingReceipt {
-                        tool: tool.clone(),
-                        tool_call_id: tool_call_id.clone(),
-                        args_sha256: sha256_json(arguments),
-                        arguments: bounded_evidence_value(arguments),
-                        host_builtin: None,
-                    },
-                );
-            }
-            SubagentStreamChunk::ToolCallFinished {
-                tool_call_id,
-                output,
-                status,
-            } => {
-                self.finish_tool(tool_call_id, output, *status, None);
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn observe_stream(&mut self, chunk: &SubagentStreamChunk) {
-        match chunk {
-            SubagentStreamChunk::ToolCallStarted { tool_call_id, .. }
-            | SubagentStreamChunk::ToolCallFinished { tool_call_id, .. }
-                if self
-                    .pending
-                    .get(tool_call_id)
-                    .is_some_and(|call| call.host_builtin.is_some()) => {}
-            _ => self.observe(chunk),
-        }
-    }
-
-    pub(crate) fn finish_tool(
-        &mut self,
-        tool_call_id: &str,
-        output: &JsonValue,
-        status: ReceiptStatus,
-        signing: Option<(
-            &crate::receipt::ReceiptSigner,
-            &crate::receipt::ReceiptContext,
-        )>,
-    ) {
-        let pending = self
-            .pending
-            .remove(tool_call_id)
-            .unwrap_or_else(|| PendingReceipt {
-                tool: String::new(),
-                tool_call_id: tool_call_id.to_owned(),
-                args_sha256: sha256_json(&JsonValue::Null),
-                arguments: None,
-                host_builtin: None,
-            });
-        self.push_receipt(pending, Some(output), status, signing);
-    }
-
-    /// 把仍未结束的调用收尾（取消/崩溃路径），状态由调用方指定。
-    pub fn finalize_pending(&mut self, status: ReceiptStatus) {
-        self.finalize_pending_with_signing(status, None);
-    }
-
-    pub(crate) fn finalize_pending_with_signing(
-        &mut self,
-        status: ReceiptStatus,
-        signing: Option<(
-            &crate::receipt::ReceiptSigner,
-            &crate::receipt::ReceiptContext,
-        )>,
-    ) {
-        for pending in std::mem::take(&mut self.pending).into_values() {
-            self.push_receipt(pending, None, status, signing);
-        }
-    }
-
-    fn push_receipt(
-        &mut self,
-        pending: PendingReceipt,
-        output: Option<&JsonValue>,
-        status: ReceiptStatus,
-        signing: Option<(
-            &crate::receipt::ReceiptSigner,
-            &crate::receipt::ReceiptContext,
-        )>,
-    ) {
-        self.next_seq += 1;
-        let mut receipt = ToolReceipt {
-            tool: pending.tool,
-            tool_call_id: pending.tool_call_id,
-            args_sha256: pending.args_sha256,
-            output_sha256: sha256_json(output.unwrap_or(&JsonValue::Null)),
-            arguments: pending.arguments,
-            output: output.and_then(bounded_evidence_value),
-            status,
-            host_builtin: pending.host_builtin,
-            signed_receipt: None,
-            seq: self.next_seq,
-        };
-        if receipt.host_builtin.is_some()
-            && let Some((signer, context)) = signing
-        {
-            receipt.signed_receipt = Some(signer.sign(&receipt.binding(context)));
-        }
-        self.receipts.push(receipt);
-    }
-
-    /// 已完成的凭证。
-    pub fn receipts(&self) -> &[ToolReceipt] {
-        &self.receipts
-    }
-}
-
+mod receipts;
+pub use receipts::ReceiptAccumulator;
 /// 对 JSON 值做规范化序列化后取 sha256。
 pub fn sha256_json(value: &JsonValue) -> String {
     sha256_hex(kiana_json::js_object::stringify(value).as_bytes())

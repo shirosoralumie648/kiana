@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
+use kiana_agent_core::agent::WeakAgent;
+use kiana_agent_core::types::PrepareRequestFn;
 use kiana_agent_core::{Agent, AgentContext, AgentMessage};
 use kiana_ai::types::{Message, Model, UserContent, UserContentBlock, UserMessage, UserRole};
 use kiana_ai::utils::estimate::{estimate_message_tokens, estimate_text_tokens};
@@ -167,6 +169,65 @@ pub enum ControlError {
     Capacity,
 }
 
+type ReadPinnedFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+type ObserveXRayFn = Arc<dyn Fn(ContextXRay) + Send + Sync>;
+
+struct ActiveBinding {
+    controls: ContextControls,
+    read: ReadPinnedFn,
+    observe: ObserveXRayFn,
+    cache: Arc<CacheObserver>,
+}
+
+/// RAII guard for a [`ContextControls::bind_scoped`] hook registration.
+///
+/// Dropping this guard deactivates the `prepare_request` hook, unsubscribes and drops
+/// its `CacheObserver`, and restores the previous `prepare_request` / `transform_context`
+/// callbacks on the [`Agent`] when they are still the outermost wrappers so rebinding
+/// never permanently stacks closures.
+#[must_use = "dropping ContextBindingGuard immediately unbinds ContextControls from the Agent"]
+pub struct ContextBindingGuard {
+    agent: WeakAgent,
+    binding: Arc<Mutex<Option<ActiveBinding>>>,
+    installed_prepare: Option<PrepareRequestFn>,
+    previous_prepare: Option<PrepareRequestFn>,
+    active: bool,
+}
+
+impl ContextBindingGuard {
+    /// Explicitly unbind and restore previous hooks (equivalent to `drop(self)`).
+    pub fn unbind(self) {
+        drop(self);
+    }
+
+    /// Keep the binding attached for the lifetime of the `Agent` (used by legacy `bind`).
+    fn detach(mut self) {
+        self.active = false;
+        self.installed_prepare = None;
+        self.previous_prepare = None;
+    }
+}
+
+impl Drop for ContextBindingGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        // Drop ActiveBinding (and CacheObserver) first so transform_context & subscription
+        // unwind immediately even if an outer prepare_request wrapper exists.
+        let _ = lock(&self.binding).take();
+        if let Some(installed) = self.installed_prepare.take()
+            && let Some(agent) = self.agent.upgrade()
+            && agent
+                .prepare_request()
+                .is_some_and(|current| Arc::ptr_eq(&current, &installed))
+        {
+            agent.set_prepare_request(self.previous_prepare.take());
+        }
+    }
+}
+
 impl ContextControls {
     pub fn selection(&self) -> ContextControlSelection {
         lock(&self.0).clone()
@@ -188,27 +249,41 @@ impl ContextControls {
         set_choice(&mut controls.excluded_memory, id, excluded, MAX_EXCLUSIONS)
     }
 
-    /// Extend the existing request preparation callback before session attestation.
-    pub fn bind(
+    /// Extend the existing request preparation callback before session attestation,
+    /// returning an RAII [`ContextBindingGuard`] that cleanly unregisters the hook and
+    /// cache observer on drop so rebinding never stacks duplicate closures.
+    pub fn bind_scoped(
         &self,
         agent: &Agent,
         read: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
         observe: impl Fn(ContextXRay) + Send + Sync + 'static,
-    ) {
-        let previous = agent.prepare_request();
-        let controls = self.clone();
-        let read = Arc::new(read);
-        let observe = Arc::new(observe);
-        let cache = Arc::new(CacheObserver::bind(agent));
-        agent.set_prepare_request(Some(Arc::new(move |request, signal| {
-            let (previous, controls, read, observe, cache) = (
-                previous.clone(),
-                controls.clone(),
-                read.clone(),
-                observe.clone(),
-                cache.clone(),
-            );
+    ) -> ContextBindingGuard {
+        let previous_prepare = agent.prepare_request();
+        let binding = Arc::new(Mutex::new(Some(ActiveBinding {
+            controls: self.clone(),
+            read: Arc::new(read),
+            observe: Arc::new(observe),
+            cache: Arc::new(CacheObserver::bind(agent)),
+        })));
+        let binding_for_hook = Arc::clone(&binding);
+        let previous_for_hook = previous_prepare.clone();
+        let installed_prepare: PrepareRequestFn = Arc::new(move |request, signal| {
+            let previous = previous_for_hook.clone();
+            let active = lock(&binding_for_hook).as_ref().map(|active| {
+                (
+                    active.controls.clone(),
+                    Arc::clone(&active.read),
+                    Arc::clone(&active.observe),
+                    Arc::clone(&active.cache),
+                )
+            });
             Box::pin(async move {
+                let Some((controls, read, observe, cache)) = active else {
+                    return match previous {
+                        Some(previous) => previous(request, signal).await,
+                        None => None,
+                    };
+                };
                 let mut update = match previous {
                     Some(previous) => previous(request.clone(), signal.clone()).await?,
                     None => Default::default(),
@@ -226,7 +301,28 @@ impl ContextControls {
                 ));
                 Some(update)
             })
-        })));
+        });
+        agent.set_prepare_request(Some(Arc::clone(&installed_prepare)));
+        ContextBindingGuard {
+            agent: agent.downgrade(),
+            binding,
+            installed_prepare: Some(installed_prepare),
+            previous_prepare,
+            active: true,
+        }
+    }
+
+    /// Extend the existing request preparation callback before session attestation.
+    ///
+    /// Prefer [`Self::bind_scoped`] so the hook and cache observer are cleanly unbound on drop
+    /// (Wave-1 compatibility shim for callers migrating to `ContextBindingGuard`).
+    pub fn bind(
+        &self,
+        agent: &Agent,
+        read: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        observe: impl Fn(ContextXRay) + Send + Sync + 'static,
+    ) {
+        self.bind_scoped(agent, read, observe).detach();
     }
 
     pub fn apply(

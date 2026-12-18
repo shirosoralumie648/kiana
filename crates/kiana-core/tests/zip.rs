@@ -1,6 +1,6 @@
 //! `utils/zip.ts` 的测试（TS 无对应测试文件）。
 //!
-//! 逐字节校验 local/central/EOCD 布局（`spec/ca-cli.md` §2.21.15），并用 `flate2` 解压回读；
+//! 逐字节校验 local/central/EOCD 布局（`docs/wiki/reference/spec/ca-cli.md` §2.21.15），并用 `flate2` 解压回读；
 //! 不依赖外部 `unzip`/`python`。
 
 use std::io::Read as _;

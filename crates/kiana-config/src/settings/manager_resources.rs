@@ -1,3 +1,5 @@
+//! 读写包和扩展等资源的设置。这里维护声明，资源发现和实际加载由资源层负责。
+
 use indexmap::IndexSet;
 use serde_json::Value;
 

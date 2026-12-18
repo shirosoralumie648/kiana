@@ -514,7 +514,7 @@ fn error_codes_are_stable() {
 
 #[test]
 fn error_codes_documented() {
-    let documentation = include_str!("../../../docs/guide/cli.md");
+    let documentation = include_str!("../../../docs/wiki/user/cli.md");
     for code in ALL_AUTH_ERROR_CODES {
         assert!(
             documentation.contains(&format!("| `{code}` |")),

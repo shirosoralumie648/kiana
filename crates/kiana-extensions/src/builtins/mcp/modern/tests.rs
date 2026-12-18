@@ -156,7 +156,7 @@ impl ExtensionUiContext for ScriptedUi {
         None
     }
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &kiana_tui::theme::theme::Theme {
+    fn theme(&self) -> std::sync::Arc<kiana_tui::theme::theme::Theme> {
         unreachable!()
     }
     #[cfg(feature = "tui")]

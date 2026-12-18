@@ -137,6 +137,8 @@ pub struct KianaOptions {
     pub max_cost_usd: Option<f64>,
     pub max_wall_clock_ms: Option<u64>,
     pub sandbox: Option<SandboxMode>,
+    /// Original preset used for validation. Set via [Self::capabilities].
+    pub requested_capabilities: Option<CapabilitiesConfig>,
     /// 工具权限模式。默认为安全只读基线 `Some(PermissionMode::ReadOnly)`。
     pub permission_mode: Option<PermissionMode>,
     pub permission_allow: Vec<String>,
@@ -191,6 +193,7 @@ impl Default for KianaOptions {
             max_cost_usd: None,
             max_wall_clock_ms: None,
             sandbox: None,
+            requested_capabilities: None,
             permission_mode: Some(PermissionMode::ReadOnly),
             permission_allow: Vec::new(),
             permission_deny: Vec::new(),
@@ -278,21 +281,6 @@ impl KianaOptions {
     /// 使用安全只读基线构造默认选项。
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// 按声明式能力集配置权限与沙箱边界。永不隐式开启 `BypassPermissions`。
-    pub fn capabilities(mut self, capabilities: CapabilitiesConfig) -> Self {
-        self.permission_mode = Some(capabilities.resolved_permission_mode());
-        self.sandbox = Some(capabilities.resolved_sandbox_mode());
-        if !capabilities.network
-            && !self
-                .permission_deny
-                .iter()
-                .any(|rule| rule == "tool:web_fetch")
-        {
-            self.permission_deny.push("tool:web_fetch".into());
-        }
-        self
     }
 
     /// 清除 SDK 默认的 `--permission-mode read-only` 覆盖，沿用 CLI 与项目设置。

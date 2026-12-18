@@ -1,3 +1,5 @@
+//! 记录后台任务与执行者的关联，将后台终态映射为所属 Work 的运行结果。
+
 use super::*;
 
 impl AgentSession {
@@ -72,6 +74,7 @@ impl AgentSession {
                 output_tokens: result.usage.output_tokens,
                 total_tokens: result.usage.total_tokens,
             },
+            verification: None,
             acceptance: result
                 .acceptance
                 .as_ref()
@@ -88,6 +91,7 @@ impl AgentSession {
             exit_code: None,
             output: String::new(),
             usage: crate::background::TaskUsage::default(),
+            verification: None,
             acceptance: None,
         }
     }
@@ -100,6 +104,7 @@ impl AgentSession {
             exit_code: None,
             output: String::new(),
             usage: crate::background::TaskUsage::default(),
+            verification: None,
             acceptance: None,
         }
     }

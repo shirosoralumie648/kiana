@@ -267,7 +267,7 @@ impl TuiAltScreen {
         (!trim_js(&text).is_empty()).then_some(text)
     }
 
-    /// `copyTextToClipboard(text)`（`spec/tui-core.md` §2.13.9；异步语义见模块文档第 3 条）。
+    /// `copyTextToClipboard(text)`（`docs/wiki/reference/spec/tui-core.md` §2.13.9；异步语义见模块文档第 3 条）。
     ///
     /// `done` 是等待最终结果的调用方回调（TS `await` 的返回值）；同步路径返回前调用，
     /// 异步路径在 [`CopySelectionDone`] 到达时调用。

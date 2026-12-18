@@ -16,7 +16,7 @@ fn root() -> PathBuf {
 
 fn plan(script: &str) -> String {
     let root = root();
-    let document = root.join("docs/plans/plan/v2/WP15-commands-tui.v2.md");
+    let document = root.join("docs/wiki/reference/work-command-matrix.md");
     if document.is_file() {
         return fs::read_to_string(document).unwrap();
     }

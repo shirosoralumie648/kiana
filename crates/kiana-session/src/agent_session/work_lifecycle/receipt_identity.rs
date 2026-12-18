@@ -1,3 +1,5 @@
+//! 在派工前预留回执所用的会话身份。多阶段任务按阶段分配，恢复任务保留原身份。
+
 use crate::subagent::WorkRecord;
 
 use super::WorkLaunch;

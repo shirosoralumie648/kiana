@@ -1,3 +1,5 @@
+//! 将 URL 或 SCP 风格的远端位置分解为连接参数和工作目录，保留主机校验所需的别名。
+
 use url::Url;
 
 pub(crate) fn availability_error(args: &super::Args) -> Option<&'static str> {

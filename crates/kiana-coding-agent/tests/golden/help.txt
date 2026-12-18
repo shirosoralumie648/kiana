@@ -1,7 +1,10 @@
-kiana - AI coding assistant
+kiana - Agent for coding, Work for teams and personal tasks
 
 Usage:
   kiana [options] [--] [@files...] [messages...]
+  kiana --app agent              Open Agent here (Ctrl+P for commands)
+  kiana work                     Open the Personal PM desk (F7 for teams, F8 for help)
+  kiana --app work               Open this project’s PM session
 
 Commands:
   kiana install <source> [-l]     Install extension source and add to settings
@@ -15,7 +18,17 @@ Commands:
   kiana doctor                    Run environment diagnostics (--env, --json, --strict, --bundle)
   kiana connect [options]         Validate or open an outbound Worker Mesh relay connection
   kiana sync <command>            Inspect config and memory sync boundaries (status|plan|check-isolation)
-  kiana work                      Inspect, check, or audit durable work
+  kiana work charter <alias>      Review this project’s goal and boundaries
+  kiana work [--web]              Open the native Work desk or local browser for teams and tasks
+  kiana work team [command]       List teams, create one from a template, or queue a flow
+  kiana work --classic            Open the Personal PM in the Kiana conversation view
+  kiana work desk --web --personal-settings  Allow viewing and editing personal facts and preferences
+  kiana work --web --device-handoffs  Allow reviewed offers via the configured account channel
+  kiana work [--web] --project-dir <dir>  Review handoffs, answer questions and view project replies
+  kiana work run [--preview] <id> <dir> ...  Run reviewed handoffs in dependency order
+  kiana work take <id> [--source-dir <dir>]  Check upstream versions before running a handoff
+  kiana work result <id>          Read this accepted handoff’s reply in its project
+  kiana work <command>            Inspect, check, or audit durable work
   kiana worktree                  Manage project worktrees
   kiana auth <command>            Print credentials or check provider readiness
   kiana mcp <command>             Manage MCP servers
@@ -73,7 +86,7 @@ Options:
   --profile <name>               Select a named settings profile
   --no-config                    Skip user, project, and local settings
   --name, -n <name>              Set session display name
-  --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
+  --models <patterns>            Comma-separated model patterns for session model selection
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
   --no-tools, -nt                Disable all tools by default (built-in and extension)
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
@@ -110,7 +123,8 @@ Options:
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
-  --tui-mode <mode>              TUI mode: regular (default) or fullscreen
+  --app <agent|work>             Open Agent or the current project’s Work session
+  --tui-mode <mode>              TUI screen: regular (Agent default) or fullscreen (Work default)
   --serve                        Run the daemon event service (SSE/WebSocket/REST) and exit on SIGINT
   --serve-addr <host:port>       Daemon listen address (default 127.0.0.1:0)
   --serve-token <token>          Override the auto-generated daemon bearer token
@@ -121,7 +135,7 @@ Options:
   --offline                      Disable startup network operations (same as KIANA_OFFLINE=1)
   --                             End option parsing; treat remaining arguments as messages/files
   --help, -h                     Show this help
-  --version, -v                  Show version number
+  --version, -v, -V              Show version number
 
 Built-in Tools:
   Default tools: read, bash, edit, write, grep, find, ls
@@ -132,14 +146,14 @@ Built-in Tools:
 Extensions can register additional flags.
 
 Examples:
-  # Print a provider API key for an external client
-  kiana auth print-api-key --provider openai
-
-  # Print an OAuth bearer token for an external client (refreshes if expired)
-  kiana auth print-bearer-token --provider openai-codex
-
-  # Interactive mode
+  # Start Agent in this directory. Use /model to select a model
   kiana
+
+  # Open Work and use Ctrl+G to find a delivery needing attention
+  kiana work
+
+  # Inspect the current project's work list without a model request
+  kiana --app work -p "/work list"
 
   # Interactive mode with initial prompt
   kiana "List all .ts files in src/"

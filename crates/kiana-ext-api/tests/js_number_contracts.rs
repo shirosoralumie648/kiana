@@ -1,4 +1,4 @@
-//! 回归测试：TS `number` 的 JSON 文本（`ARCHITECTURE.md` §4.3）与 provider 模型判别式。
+//! 回归测试：TS `number` 的 JSON 文本（`docs/wiki/reference/ARCHITECTURE.md` §4.3）与 provider 模型判别式。
 //!
 //! 期望文本由 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）的 `JSON.stringify` 生成，
 //! 见 `tests/fixtures/js_numbers.json`。覆盖 reviewer 报告的三类偏差：

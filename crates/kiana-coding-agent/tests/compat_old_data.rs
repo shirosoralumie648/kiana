@@ -56,7 +56,7 @@ fn legacy_settings_without_telemetry_or_updates() {
 fn unknown_entry_survives_read_only_commands() {
     let w = Workspace::new();
     let path = w.project_sessions().join("old.jsonl");
-    let bytes = session(&path, "old", DATE, 2);
+    let bytes = ops_support::session_for_cwd(&path, "old", DATE, 2, &w.cwd);
     let list = w.run(&["sessions", "list", "--json"]);
     code(&list, 0);
     assert_eq!(json_output(&list)[0]["health"], "ok");

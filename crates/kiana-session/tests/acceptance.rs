@@ -5,7 +5,7 @@
 //! - 只有匹配到运行时打戳、哈希可复算的执行记录才可能通过；
 //! - 输出没有测试摘要形状（例如只有 BUILD SUCCESS）判 `UNVERIFIED`；
 //! - 失败摘要优先于通过摘要；
-//! - 文件 exists/non-empty/json-valid/csv-columns 用代码判定；
+//! - 文件 exists/non-empty/json-valid/json-exact/csv-columns 用代码判定；
 //! - 不可判定的 criterion 一律 `UNVERIFIED`，绝不静默通过。
 
 mod common;
@@ -547,6 +547,100 @@ fn go_and_unittest_require_an_actually_executed_test() {
         classify_test_output("Ran 0 tests in 0.000s\n\nOK\n"),
         AcceptanceStatus::Unverified
     );
+}
+
+#[test]
+fn exact_json_preserves_string_escapes_and_ignores_only_structural_whitespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let literal =
+        r#"{"a":"a b","msg":"quoted \" x \\ end csv-columns: json-exact:1","准备":[true,null,1]}"#;
+    fs::write(
+        temp.path().join("file name.json"),
+        r#"
+      { "a" : "a b",
+        "msg" : "quoted \" x \\ end csv-columns: json-exact:1",
+        "准备" : [true, null, 1] }
+    "#,
+    )
+    .unwrap();
+    let criterion = format!("file:file name.json JSON-EXACT: {literal}");
+    let ctx = context(temp.path(), &[]);
+    let report = evaluate_acceptance(
+        &[criterion.clone(), "file:file name.json json-valid".into()],
+        &ctx,
+    );
+    assert_eq!(report.status, AcceptanceStatus::Passed, "{report:?}");
+    let leaf = &report.leaves[0];
+    assert_eq!(leaf.family.as_str(), "file_json_exact");
+    assert_eq!(leaf.criterion, criterion);
+    assert!(!leaf.detail.contains("quoted"));
+    for changed in [
+        criterion.replace("a b", "ab"),
+        criterion.replace(" x ", "x"),
+        criterion.replace("true", "1"),
+        criterion.replace("null,1", "null,1.0"),
+    ] {
+        assert_eq!(
+            evaluate_acceptance(&[changed], &ctx).status,
+            AcceptanceStatus::Failed
+        );
+    }
+}
+
+#[test]
+fn valid_json_can_still_fail_the_frozen_expected_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context(temp.path(), &[]);
+    let wanted = r#"file:manifest.json json-exact:{"ready":true,"id":9007199254740993}"#;
+    for changed in [
+        r#"{"ready":false,"id":9007199254740993}"#,
+        r#"{"ready":"true","id":9007199254740993}"#,
+        r#"{"id":9007199254740993,"ready":true}"#,
+        r#"{"ready":false,"ready":true,"id":9007199254740993}"#,
+        r#"{"ready":true,"id":9007199254740992}"#,
+        r#"{"ready":true,"id":9007199254740993,"extra":null}"#,
+    ] {
+        fs::write(temp.path().join("manifest.json"), changed).unwrap();
+        let report = evaluate_acceptance(
+            &["file:manifest.json json-valid".into(), wanted.into()],
+            &ctx,
+        );
+        assert_eq!(report.status, AcceptanceStatus::Failed);
+        assert!(report.leaves[0].holds);
+        assert!(report.leaves[1].checked && !report.leaves[1].holds);
+        assert!(!report.leaves[1].detail.contains("9007199"));
+    }
+}
+
+#[test]
+fn exact_json_malformed_expectations_and_unreadable_documents_do_not_pass() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context(temp.path(), &[]);
+    let check = |expected: &str| {
+        evaluate_acceptance(&[format!("file:data json-exact:{expected}")], &ctx).status
+    };
+    for spec in [
+        "",
+        "1 2",
+        "{",
+        "undefined",
+        "NaN",
+        "[object Object]",
+        r#"{"a":true,}"#,
+        &format!("\"{}\"", "x".repeat(505)),
+    ] {
+        assert_eq!(check(spec), AcceptanceStatus::Unverified, "{spec}");
+    }
+    assert_eq!(check("null"), AcceptanceStatus::Failed);
+    let path = temp.path().join("data");
+    for invalid in [b"n ull".as_slice(), b"nu\nll", b"null false", &[0xff]] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(check("null"), AcceptanceStatus::Failed);
+    }
+    fs::write(&path, format!("null{}", " ".repeat(50_000))).unwrap();
+    assert_eq!(check("null"), AcceptanceStatus::Unverified);
+    fs::write(&path, b" \t null \r\n").unwrap();
+    assert_eq!(check("null"), AcceptanceStatus::Passed);
 }
 
 #[test]

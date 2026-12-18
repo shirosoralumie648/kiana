@@ -829,7 +829,7 @@ fn check_color_fallbacks(resolved: &[(String, ResolvedColor)]) -> Result<(), The
             continue;
         };
         let token = ThemeToken::ALL[index];
-        if token.is_cockpit()
+        if token.is_extension()
             || present.contains(token.as_str())
             || present.contains(fallback.as_str())
         {
@@ -1654,5 +1654,40 @@ mod tests {
             message,
             format!("Invalid theme \"invalid\":\n  - vars.ab: invalid color true. {COLOR_FORMATS}")
         );
+    }
+
+    #[test]
+    fn validates_radiance_builtin_documents_and_optional_radiance_tokens() {
+        for (name, content, expected_appearance) in [
+            (
+                "daylight",
+                crate::theme::assets::DAYLIGHT_JSON,
+                TerminalColorScheme::Light,
+            ),
+            (
+                "aurora",
+                crate::theme::assets::AURORA_JSON,
+                TerminalColorScheme::Dark,
+            ),
+        ] {
+            let value = kiana_json::js_parse::parse(content).expect("radiance JSON parses");
+            let parsed = validate_theme_json(name, &value).expect("radiance JSON validates");
+            assert_eq!(parsed.name.as_deref(), Some(name));
+            assert_eq!(parsed.appearance, Some(expected_appearance));
+            assert_eq!(parsed.colors.len(), ThemeToken::ALL.len());
+        }
+
+        // Legacy 56-token document omits all 22 extension tokens (8 cockpit + 14 radiance) and still validates.
+        let legacy = dark();
+        for token in ThemeToken::ALL
+            .into_iter()
+            .filter(|token| token.is_extension())
+        {
+            assert!(
+                legacy["colors"].get(token.as_str()).is_none(),
+                "dark.json should omit extension token {token}"
+            );
+        }
+        assert!(validate_theme_json("legacy", &legacy).is_ok());
     }
 }

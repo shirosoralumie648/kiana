@@ -1,19 +1,7 @@
-//! `withRemoteCatalog` / `withPersonalizedCatalog`。
+//! 服务商模型目录的本地恢复、条件请求与个性化覆盖。
 //!
-//! TS 源：`packages/coding-agent/src/core/remote-catalog-provider.ts`（240 行）。
-//! 规范：`spec/ca-config-models.md` §2.24。
-//!
-//! ## 覆盖层语义
-//!
-//! - 合并键 `` `${getModelType(model)}\0${model.id}` ``：同键后插者覆盖，保留**首次插入位置**。
-//! - 持久化条目只有比内置目录新（`lastModified > localGeneratedAt`）时才恢复/发布；
-//!   `localGeneratedAt` 缺失时一律采用。
-//! - `publish({update})` 是状态变更的**唯一入口**：返回 `false` 表示发布被取代，
-//!   必须立即中止（不联网、不改状态）。
-//! - 304 保留覆盖层只更新 `checkedAt`；404/501 视为“覆盖层不可用”并清掉 etag；
-//!   其它失败保留 etag 与缓存 body 后抛错。
-//! - 个性化目录（OpenRouter）：每次刷新把（内置 + 更新的 Kiana API 目录）交给 `personalize`，
-//!   保存**个性化结果**；跳过刷新间隔与 etag 校验，空列表回退到内置模型。
+//! 本层决定展示哪些模型及其元数据。账号凭据、渠道可用性和单次请求的能力探测
+//! 由各自的调用方处理。目录中有条目，不能单独证明当前账号有权调用这个模型。
 //!
 //! # 这个文件解决什么问题
 //! 内置 provider 的模型目录是编译进二进制的静态快照；Kiana API 会发布更新的目录（新模型、
@@ -91,7 +79,7 @@ use crate::models::catalog_http::{model_type_key, read_catalog, request_catalog}
 
 pub(super) mod gateway;
 mod preflight;
-pub use gateway::{DiscoveryError, DiscoveryResult, ModelCatalogSource};
+pub use gateway::{CatalogMetadata, DiscoveryError, DiscoveryResult, ModelCatalogSource};
 pub use preflight::{PreflightResult, effective_thinking_budget, preflight_model};
 
 /// `REMOTE_CATALOG_REFRESH_INTERVAL_MS`（4 小时）。
@@ -125,7 +113,7 @@ pub type PersonalizeFuture = Pin<Box<dyn Future<Output = Result<Vec<AnyModel>, A
 pub type PersonalizeCatalog =
     Arc<dyn Fn(Vec<AnyModel>, RefreshModelsContext) -> PersonalizeFuture + Send + Sync>;
 
-/// `Date.now()`。
+/// 返回 Unix 时间戳，单位为毫秒。
 ///
 /// 系统时钟早于 UNIX_EPOCH 时返回 `0`（而不是 panic 或负数）。单位是毫秒，与缓存里的
 /// `checked_at` / `last_modified` 一致。
@@ -135,18 +123,20 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-/// `mergeModels(baseline, dynamic)`：`(type, id)` 为键，dynamic 覆盖但保留首次位置。
+/// 按“类型、模型 ID”合并同一渠道的两份列表，原位更新已有项并在末尾追加新项。
 ///
-/// 键的构造是 `"{type}\0{id}"`（类型字符串来自 `catalog_http::model_type_key`），因此同名
-/// 但类型不同的模型是两个条目。`IndexMap::insert` 保留首次插入的下标、替换值，正好对应
-/// TS `Map` 的语义；先遍历 baseline 再遍历 dynamic，所以输出顺序 = baseline 的原有顺序
-/// （被覆盖者**原位**替换为 dynamic 的值）+ dynamic 中新增键的追加顺序。输入只被读取，
-/// 返回新 `Vec`。
+/// 聊天和图像模型可以同名。只用 ID 去重会让其中一种从选择器消失。
+/// 内置列表先入表，远端列表后入表。键重复时保留首次出现的位置和最后一次出现的值。
 pub fn merge_models(baseline: &[AnyModel], dynamic: &[AnyModel]) -> Vec<AnyModel> {
-    let mut merged: indexmap::IndexMap<String, AnyModel> = indexmap::IndexMap::new();
-    for model in baseline.iter().chain(dynamic.iter()) {
-        let key = format!("{}\0{}", model_type_key(model), model.model().id);
-        merged.insert(key, model.clone());
+    merge_entries(baseline.iter().chain(dynamic).cloned())
+}
+
+// 查询渠道时已经拿到了模型的所有权，直接移入有序表，避免再次复制完整的能力和价格数据。
+fn merge_entries(models: impl Iterator<Item = AnyModel>) -> Vec<AnyModel> {
+    let mut merged = indexmap::IndexMap::with_capacity(models.size_hint().0);
+    for model in models {
+        let key = format!("{}\0{}", model_type_key(&model), model.model().id);
+        merged.insert(key, model);
     }
     merged.into_values().collect()
 }
@@ -270,7 +260,8 @@ impl Provider for RemoteCatalogProvider {
             .filter(|model| is_model_type(model, ModelType::Chat))
             .cloned()
             .collect();
-        merge_models(&chat_any(self.inner.get_models()), &dynamic)
+        let baseline = self.inner.get_models().into_iter().map(AnyModel::Chat);
+        merge_entries(baseline.chain(dynamic))
             .into_iter()
             .filter_map(|model| match model {
                 AnyModel::Chat(chat) => Some(chat),
@@ -293,7 +284,7 @@ impl Provider for RemoteCatalogProvider {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        merge_models(&self.inner.get_all_models(), &dynamic)
+        merge_entries(self.inner.get_all_models().into_iter().chain(dynamic))
     }
 
     fn has_get_all_models(&self) -> bool {
@@ -527,13 +518,6 @@ impl Provider for RemoteCatalogProvider {
     ) -> ClassifierResult {
         self.inner.classify(model, context, options).await
     }
-}
-
-/// `[Model]` → `[AnyModel]`。
-///
-/// 内置的 chat 基线全部标记为 `Chat`；远端条目保持 `Remote`（携带原始 JSON）。
-fn chat_any(models: Vec<Model>) -> Vec<AnyModel> {
-    models.into_iter().map(AnyModel::Chat).collect()
 }
 
 /// `withRemoteCatalog(provider, catalogBaseUrl?, localGeneratedAt?)`。

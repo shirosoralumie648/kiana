@@ -1,3 +1,5 @@
+//! 为子代理构造工具授权快照，保留委派时给定的权限范围。
+
 use kiana_policy::PermissionEngine;
 use kiana_policy::cedar_engine::CedarPrincipal;
 

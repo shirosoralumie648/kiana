@@ -1,3 +1,5 @@
+//! 区分显式路径、本项目会话和其他项目的候选。只有所有选择分支都未命中时才走默认建会话路径。
+
 use super::stdin::prompt_confirm;
 use super::support::js_truthy;
 use crate::cli::args::Args;
@@ -143,7 +145,7 @@ fn fork_session_or_exit(
     .map_err(|error| report_session_error(output, &error))
 }
 
-/// `createSessionManager(parsed, cwd, sessionDir, settingsManager)`。
+/// 根据用户的会话选择和项目目录创建或恢复会话。
 ///
 /// 分支顺序固定为“先命中先返回”：
 /// 1. `--no-session` / `--help` / `--list-models`：返回内存会话，不写盘
@@ -156,10 +158,10 @@ fn fork_session_or_exit(
 /// 4. `--resume`：启动会话选择器；未选中时打印 `No session selected` 并以 0 返回。
 /// 5. `--continue`：打开最近的会话。
 /// 6. `--session-id`：当前项目已有同 id → 打开；否则打印 Warning 后新建。
-/// 7. 其余情况新建会话。
+/// 7. 未指定会话的本地 Work 复用当前目录的个人 PM 日志。其他情况新建会话。
 ///
 /// `session_dir` 会原样传给会话查找/打开/新建入口（内存会话除外）。`Err(CliExit)`
-/// 对应 TS 的 `process.exit(code)`：错误文案已写入 `output`，测试可直接断言退出码。
+/// 也可能表示用户取消选择，调用方应保留其中的退出码。
 pub async fn create_session_manager(
     parsed: &Args,
     cwd: &str,
@@ -167,8 +169,6 @@ pub async fn create_session_manager(
     settings_manager: &SettingsManager,
     output: &Output,
 ) -> CliResult<SessionManager> {
-    // `settings_manager` 只被 `--resume` 选择器使用。
-    //
     // help/list-models 也需要一个可工作的 SessionManager，但绝不能持久化：否则会得到一个
     // 持久化的 `SessionManager`（`get_session_file()` 为 `Some`，文件本身仍要等到首条
     // user/assistant 消息才真正写盘，见 `kiana-session-core` 的 `persist_last_entry`）。
@@ -234,7 +234,7 @@ pub async fn create_session_manager(
                         output.write_line_stdout(&Style::detect().dim("Aborted."));
                         return Err(CliExit::new(0));
                     }
-                    // `None`（EOF）时 TS 的 readline 回调不触发：不打印 `Aborted.`，直接以 0 退出。
+                    // EOF 没有给出明确答复。静默退出，既不复制会话也不继续提示。
                     None => return Err(CliExit::new(0)),
                 }
                 fork_session_or_exit(&path, cwd, session_dir, None, output)
@@ -269,6 +269,38 @@ pub async fn create_session_manager(
         )));
     }
 
+    default_session(parsed, cwd, session_dir, settings_manager, output)
+}
+
+/// An explicit session, fork, resume or continuation has precedence over the PM journal.
+fn default_session(
+    parsed: &Args,
+    cwd: &str,
+    session_dir: Option<&str>,
+    settings_manager: &SettingsManager,
+    output: &Output,
+) -> CliResult<SessionManager> {
+    if parsed.application == Some(crate::cli::args::Application::Work)
+        && parsed.session_id.is_none()
+        && !parsed.ephemeral
+        && parsed.remote.is_none()
+    {
+        use kiana_session::workspace_home::{WorkspaceHome, root};
+        use std::path::Path;
+        let home_root = root(&settings_manager.agent_dir(), session_dir.map(Path::new));
+        return WorkspaceHome::prepare(&home_root, Path::new(cwd))
+            .and_then(|home| home.open(cwd))
+            .map_err(|error| {
+                if parsed.pm_desk {
+                    output.write_line_stderr(&format!(
+                        "Cannot open Personal PM desk. {error}\nIf it is already running, use that terminal or browser link, or close it first."
+                    ));
+                } else {
+                    output.write_line_stderr(&format!("Cannot open this project's PM Home. {error}"));
+                }
+                CliExit::new(1)
+            });
+    }
     SessionManager::create(
         cwd,
         session_dir,

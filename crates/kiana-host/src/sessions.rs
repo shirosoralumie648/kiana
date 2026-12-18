@@ -148,17 +148,23 @@ pub(crate) async fn open_acp(
 pub(crate) async fn open_http(
     cwd: &Path,
     agent_dir: &Path,
-    session_path: &Path,
+    source: crate::http::state::SessionSource,
     no_extensions: bool,
     diagnostics: Arc<Diagnostics>,
 ) -> io::Result<AgentSessionRuntime> {
     let cwd = utf8(cwd)?;
     let agent_dir = utf8(agent_dir)?;
-    let path = utf8(session_path)?;
-    let mut manager = SessionManager::open(path, None, Some(cwd)).map_err(io::Error::other)?;
-    manager
-        .acquire_existing_writer_lease()
-        .map_err(io::Error::other)?;
+    let manager = match source {
+        crate::http::state::SessionSource::Memory(manager) => *manager,
+        crate::http::state::SessionSource::File(path) => {
+            let mut manager =
+                SessionManager::open(utf8(&path)?, None, Some(cwd)).map_err(io::Error::other)?;
+            manager
+                .acquire_existing_writer_lease()
+                .map_err(io::Error::other)?;
+            manager
+        }
+    };
     create_agent_session_runtime(
         factory(no_extensions, diagnostics, None),
         CreateAgentSessionRuntimeOptions {
@@ -234,9 +240,11 @@ async fn create_session(
 ) -> Result<CreateAgentSessionRuntimeResult, AgentSessionRuntimeError> {
     let services = runtime::create_services(cwd, agent_dir, no_extensions, diagnostics).await?;
     runtime::refresh_catalog(&services, Arc::clone(diagnostics));
-    let defaults = kiana_session::continuity::ContinuityOptions::local_host(
-        Path::new(&services.agent_dir).join("continuity"),
-    );
+    let defaults = (!crate::http::state::is_ephemeral_active()).then(|| {
+        kiana_session::continuity::ContinuityOptions::local_host(
+            Path::new(&services.agent_dir).join("continuity"),
+        )
+    });
     let result = create_agent_session_from_services_with_continuity_default(
         CreateAgentSessionFromServicesOptions {
             services: services.clone(),
@@ -255,7 +263,7 @@ async fn create_session(
             loop_guard_overrides: None,
         },
         SessionRuntimeExtensions::default(),
-        Some(defaults),
+        defaults,
     )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;

@@ -1,6 +1,6 @@
 //! `packages/codemode/test/declarations.test.ts` 的逐用例移植。
 //!
-//! 每个 `describe`/`it` 标题逐字保留（ARCHITECTURE.md §4.8 第 1 条），便于与黄金样例及历史失败报告对照。
+//! 每个 `describe`/`it` 标题逐字保留（docs/wiki/reference/ARCHITECTURE.md §4.8 第 1 条），便于与黄金样例及历史失败报告对照。
 //! 另外三组测试锁定从 TS 参照实现生成的黄金样例（`tests/fixtures/declarations/`）：
 //! - `schema_cases.json`：`declarations.test.ts` 的每条断言 + 探针用例，由 TS 的 `schemaToType` 生成；
 //! - `tool_cases.json`：工具签名、样例与输出类型的逐字输出，包括 Rust 的可选参数签名；
@@ -68,7 +68,7 @@ fn load_fixture(name: &str) -> Value {
         other => panic!("unknown fixture {other}"),
     };
     // 与生产路径同源的解析器：`serde_json` 会拒绝 `1e400`（number out of range），而 TS 的
-    // `JSON.parse` 接受它（得到 `Infinity`）；`kiana_json::parse` 按 ARCHITECTURE.md §8 第 32 条
+    // `JSON.parse` 接受它（得到 `Infinity`）；`kiana_json::parse` 按 docs/wiki/reference/ARCHITECTURE.md §8 第 32 条
     // 存成 `null`。用同一个解析器，fixture 里的数字字面量就不会出现「加载失败」这种伪差异。
     kiana_json::parse(text).expect("fixture parses")
 }
@@ -1125,7 +1125,7 @@ fn nested_object_chain(depth: usize) -> Value {
 /// 进程。现在 `to_type` 有显式深度上限（`MAX_TYPE_DEPTH = 128`），超限部分渲染 `unknown`。
 ///
 /// 栈安排：`serde_json::Value` 的 `Drop`（以及 `json!` 的 `to_value`）是递归的，深值在 2 MiB
-/// 的测试线程栈上约 810 层就会爆——那是 ARCHITECTURE.md §8 第 33 条已决的外部类型残留限制，
+/// 的测试线程栈上约 810 层就会爆——那是 docs/wiki/reference/ARCHITECTURE.md §8 第 33 条已决的外部类型残留限制，
 /// 不在本 crate 的修复范围。所以构造与析构放在 32 MiB 线程，**渲染**放在 1 MiB 线程：无深度
 /// 上限时 1000 层对象链（debug 每层约 3.5 KiB 栈）必然爆栈，有上限时最多 128 层递归
 /// （约 0.5 MiB）。
@@ -1253,7 +1253,7 @@ fn nested_type_arrays_match_the_typescript_reference() {
 }
 
 /// `JSON.parse("1e400")` 在 V8 里是 `Infinity`（`typeof` 为 `number`）；`kiana_json::parse` 按
-/// ARCHITECTURE.md §8 第 32 条把它存成 `Value::Null`，而 `Value::Null` 与真正的 JSON `null`
+/// docs/wiki/reference/ARCHITECTURE.md §8 第 32 条把它存成 `Value::Null`，而 `Value::Null` 与真正的 JSON `null`
 /// 在 `Value` 里不可区分。TS 的两处判断依赖「是不是 number / 是不是 null」，所以带非有限数的
 /// schema 会偏离。**下面的 `TS:` 字符串全部由 TS 参照实现实测得到**（`schemaToType`），
 /// `GOT:` 是 Rust 侧的输出；本测试把两者都锁住，避免把偏差写成「一致」。

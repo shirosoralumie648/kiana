@@ -364,6 +364,19 @@ impl SessionTelemetry {
         self
     }
 
+    /// Configured signals only. No endpoint, authentication or content is
+    /// exposed, and this does not imply that any upload has succeeded.
+    pub fn export_signals(&self) -> Vec<&'static str> {
+        let Some(exporter) = &self.exporter else {
+            return Vec::new();
+        };
+        kiana_telemetry::otel::OtlpSignal::ALL
+            .into_iter()
+            .filter(|signal| exporter.signal_config(*signal).enabled)
+            .map(|signal| signal.as_str())
+            .collect()
+    }
+
     /// 内容捕获是否开启。
     pub fn capture_content(&self) -> bool {
         self.capture.is_enabled()

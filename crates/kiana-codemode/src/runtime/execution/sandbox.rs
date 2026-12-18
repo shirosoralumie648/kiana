@@ -285,7 +285,7 @@ impl CodemodeSandboxBase {
         self.execute_with_abort_reason(code, options, None)
     }
 
-    /// [`execute`](Self::execute) 的带 `signal.reason` 版本（ARCHITECTURE.md §4.2 的
+    /// [`execute`](Self::execute) 的带 `signal.reason` 版本（docs/wiki/reference/ARCHITECTURE.md §4.2 的
     /// `CancellationToken` + 可选 reason）。
     ///
     /// TS 的 `Execution.onAbort` 用 `signal.reason instanceof Error ? reason.message :

@@ -2,7 +2,7 @@
 //!
 //! 逐字移植 `packages/coding-agent/src/core/skills.ts#validateName` /
 //! `#validateDescription`。长度按 JS `string.length`（UTF-16 code unit）计算
-//! （`ARCHITECTURE.md` §4.6）。
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.6）。
 //!
 //! # 为什么是 UTF-16
 //! 上限与错误消息都按 UTF-16 code unit 计数，这是稳定契约（测试逐字断言）。JS 的

@@ -1,7 +1,7 @@
 //! `core/keybindings-schema.ts`：`KeybindingsSchema` 的 JSON 值构建。
 //!
 //! TS 源：`packages/coding-agent/src/core/keybindings-schema.ts`（21 行）。
-//! 规范：`spec/ca-config-models.md` §2.26、§4.8。
+//! 规范：`docs/wiki/reference/spec/ca-config-models.md` §2.26、§4.8。
 //!
 //! ```ts
 //! const properties: Record<string, TSchema> = { $schema: Type.Optional(Type.String()) };
@@ -80,7 +80,17 @@ pub fn keybindings_schema() -> Value {
         );
     }
     for binding in cockpit_keybindings() {
-        properties[binding.id]["default"] = Value::String(binding.default_chord.to_owned());
+        properties[binding.id]["default"] = if binding.alias_chords.is_empty() {
+            Value::String(binding.default_chord.to_owned())
+        } else {
+            Value::Array(
+                binding
+                    .default_chords()
+                    .into_iter()
+                    .map(|chord| Value::String(chord.to_owned()))
+                    .collect(),
+            )
+        };
     }
 
     // 顶层键序 type → properties → additionalProperties 对应 JSON.stringify；

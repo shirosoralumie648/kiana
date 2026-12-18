@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use kiana_policy::hooks::{HookEvent, HooksConfig};
 
-const GUIDE: &str = include_str!("../../../docs/guide/hooks.md");
+const GUIDE: &str = include_str!("../../../docs/wiki/user/hooks.md");
 
 #[test]
 fn docs_event_matrix_matches_hook_event_all() {

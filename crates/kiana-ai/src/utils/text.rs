@@ -2,7 +2,7 @@
 //!
 //! 三个函数（`contentText` / `getSystemMessageText` / `renderSystemMessageUpdate`）都被
 //! provider 适配层与 transcript 复用；`ownedSlice` 在 Rust 里只是「复制一段 UTF-16 切片」，
-//! 因为 `String` 天然拥有所有权（`spec/ai-core.md` §2.2.4）。
+//! 因为 `String` 天然拥有所有权（`docs/wiki/reference/spec/ai-core.md` §2.2.4）。
 //!
 //! TS: `utils/text.ts`
 //!
@@ -324,7 +324,7 @@ pub fn render_system_message_update(message: &SystemMessage) -> String {
 ///
 /// TS 的实现 `\`${text.slice(start, end)} \`.slice(0, -1)` 只为让 V8 复制切片；Rust 的
 /// [`String`] 本就拥有数据，这里直接返回新 `String`，语义与 `slice` 一致
-/// （`ARCHITECTURE.md` §4.6）。
+/// （`docs/wiki/reference/ARCHITECTURE.md` §4.6）。
 ///
 /// # 边界行为
 /// - `start` / `end` 按 UTF-16 码元计数，越界会被夹到 `[0, len]`；`end < start` 会被抬到
@@ -343,7 +343,7 @@ pub fn owned_slice(text: &str, start: usize, end: Option<usize>) -> String {
     let len = units.len();
     let start = start.min(len);
     let mut end = end.unwrap_or(len).min(len).max(start);
-    // `ARCHITECTURE.md` §4.6 第 1 条：截断不得拆开代理对。TS 的 `slice` 会切出孤立代理项，
+    // `docs/wiki/reference/ARCHITECTURE.md` §4.6 第 1 条：截断不得拆开代理对。TS 的 `slice` 会切出孤立代理项，
     // Rust 侧改为把配对的那个码元一起包含进来。
     let is_high = |unit: u16| (0xd800..=0xdbff).contains(&unit);
     let is_low = |unit: u16| (0xdc00..=0xdfff).contains(&unit);

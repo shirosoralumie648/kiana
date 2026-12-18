@@ -5,8 +5,24 @@ use kiana_ai::fallback_models::{FallbackChain, is_overload_error};
 
 use super::fallback_models::strip_signature_blocks;
 use super::*;
-
+mod scoped_tools;
+use scoped_tools::declare_scoped_tools;
 impl Core {
+    /// Use the same authorized model view for reports and requests. The
+    /// underlying transcript and the full worker tool registry stay intact.
+    pub(super) fn scoped_request_copy(
+        &self,
+        scope: &crate::work_context::ScopedProjection,
+    ) -> AgentContext {
+        let mut context = AgentContext {
+            messages: scope.messages.clone(),
+            tools: Some(self.agent.tools()),
+        };
+        self.restrict_pm_request(&mut context);
+        declare_scoped_tools(&mut context, scope);
+        context
+    }
+
     // -- 模型辅助 -----------------------------------------------------------
 
     pub(super) fn current_model(&self) -> Option<Model> {
@@ -117,7 +133,8 @@ impl Core {
         let branch = self.branch();
         // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
         let tokens = match self.resolve_scope_sync(projection) {
-            Ok(scope) if scope.status.is_filtered() => {
+            Ok(mut scope) if scope.status.is_filtered() => {
+                self.select_desk_history(projection, &mut scope);
                 estimate_context_tokens(&scope.messages).tokens
             }
             _ => estimate_projected_context_tokens(projection, &branch).tokens,
@@ -153,6 +170,31 @@ impl Core {
         assistant_error_is_retryable(message, context_window)
     }
 
+    /// 仅在作用域和窗口检查完成后，按一致顺序附加主请求和路由请求的临时上下文。
+    async fn attach_request_contexts(
+        &self,
+        context: &mut AgentContext,
+        model: &Model,
+        scoped: &crate::work_context::ScopedProjection,
+    ) {
+        if self.on_pm_home() {
+            // Project hook hints and unscoped recovery excerpts can include
+            // source code. Consume them without replaying them on a later turn.
+            self.take_hook_contexts();
+            lock(&self.pending_recovery_attachment).take();
+        } else {
+            self.attach_hook_contexts(context);
+            self.attach_recovery_context(
+                context,
+                model,
+                scoped.work_id,
+                scoped.work_uid.as_deref(),
+            );
+            self.attach_pending_memory_overlays(context);
+        }
+        self.attach_work_projection(context, model, scoped).await;
+    }
+
     /// 把压缩后的 hidden context 注入本次请求副本。
     ///
     /// 只对请求副本生效（不持久化、不是 tool result）；如果加上附件后估算超过模型窗口，
@@ -167,21 +209,9 @@ impl Core {
         let Some(attachment) = lock(&self.pending_recovery_attachment).take() else {
             return;
         };
-        // CTX-02：恢复附件只属于生成它的 Work。`work_uid` 双方都存在时必须相等；
-        // 任一方缺失时退回数字 id；无 Work 归属的附件只进入无 Work 的请求。
-        let matches = match (attachment.work_id, current_work) {
-            (None, None) => true,
-            (Some(left), Some(right)) => {
-                left == right
-                    && match (attachment.work_uid.as_deref(), current_work_uid) {
-                        (Some(left), Some(right)) => left == right,
-                        (Some(_), None) | (None, Some(_)) => false,
-                        (None, None) => true,
-                    }
-            }
-            _ => false,
-        };
-        if !matches {
+        // 同时核对两个可选身份，避免仅有 UID 的不同 Work 共享恢复附件。
+        if attachment.work_id != current_work || attachment.work_uid.as_deref() != current_work_uid
+        {
             return;
         }
         // 脚本化测试 provider 的窗口只驱动阈值判定，不执行 provider 侧预算；注入附件
@@ -265,14 +295,16 @@ impl Core {
         self.run_auto_compaction(CompactionReason::Overflow, false)
             .await;
         let projection = self.projection();
-        let refreshed = match self.resolve_scope_sync(&projection) {
+        let mut refreshed = match self.resolve_scope_sync(&projection) {
             Ok(scoped) => scoped,
             Err(error) => {
                 *lock(&self.last_context_error) = Some(error.clone());
                 return (Some(error.to_ai_error()), None);
             }
         };
+        self.select_desk_history(&projection, &mut refreshed);
         context.messages = refreshed.messages.clone();
+        declare_scoped_tools(context, &refreshed);
         let transcript = transcript_for_context(context);
         match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => (None, Some(refreshed)),
@@ -346,13 +378,9 @@ impl Core {
                        failed: Option<AssistantMessage>| {
             let previous = previous_prepare.clone();
             async move {
-                // W-02：显式 active Work 时只投影该 Work 的片段到请求副本；
-                // 没有 active Work 时与旧行为逐字节一致。
+                // Apply Work ownership and desk turn selection before routing or extensions.
                 let (projection, scoped) = self.scoped_request_projection();
-                let canonical_context = AgentContext {
-                    messages: scoped.messages.clone(),
-                    tools: Some(self.agent.tools()),
-                };
+                let canonical_context = self.scoped_request_copy(&scoped);
                 let previous = match &previous {
                     Some(previous) => {
                         previous(
@@ -367,10 +395,11 @@ impl Core {
                     }
                     None => None,
                 };
-                let context = previous
+                let mut context = previous
                     .as_ref()
                     .and_then(|update| update.context.clone())
                     .unwrap_or(canonical_context);
+                self.restrict_pm_request(&mut context);
                 let model = previous
                     .as_ref()
                     .and_then(|update| update.model.clone())
@@ -419,15 +448,7 @@ impl Core {
             if let Some(error) = fit_error {
                 *lock(&self.pending_stream_error) = Some(error);
             } else {
-                self.attach_hook_contexts(&mut context);
-                self.attach_recovery_context(
-                    &mut context,
-                    &model,
-                    scoped.work_id,
-                    scoped.work_uid.as_deref(),
-                );
-                self.attach_pending_memory_overlays(&mut context);
-                self.attach_active_work_context(&mut context, scoped.work_id)
+                self.attach_request_contexts(&mut context, &model, &scoped)
                     .await;
             }
             if on_fallback {
@@ -538,15 +559,7 @@ impl Core {
         if let Some(error) = fit_error {
             *lock(&self.pending_stream_error) = Some(error);
         } else {
-            self.attach_hook_contexts(&mut context);
-            self.attach_recovery_context(
-                &mut context,
-                &route.model,
-                scoped.work_id,
-                scoped.work_uid.as_deref(),
-            );
-            self.attach_pending_memory_overlays(&mut context);
-            self.attach_active_work_context(&mut context, scoped.work_id)
+            self.attach_request_contexts(&mut context, &route.model, &scoped)
                 .await;
         }
         self.record_context_revision(&scoped, &context);

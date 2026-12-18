@@ -1,0 +1,448 @@
+use super::*;
+use crate::terminal_ui::style::*;
+use kiana_tui::text::{truncate_to_width, visible_width};
+
+impl Ui {
+    fn folder(&self) -> String {
+        std::path::Path::new(&self.cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.cwd)
+            .to_owned()
+    }
+    fn head(&self, w: usize) -> String {
+        let t = self.theme;
+        let mut brand = t.brand(if self.work { "Work" } else { "Agent" });
+        if self.work {
+            if let Some(id) = self.session.work_engine().active_work() {
+                brand.push_str(&t.ink(Peach, &format!("  #{}", id.0)));
+            } else if w > 46 {
+                brand.push_str(&t.ink(Hint, &format!("  {}", self.session.work_pm_label())))
+            }
+        }
+        let label = self
+            .session
+            .session_name()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                if w > 74 {
+                    format!("v{}", env!("CARGO_PKG_VERSION"))
+                } else {
+                    self.folder()
+                }
+            });
+        let label = t.ink(Text, &clip(&label, (w / 3).max(8)));
+        let path = if w > 74 {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let path = self
+                .cwd
+                .strip_prefix(&home)
+                .filter(|s| !home.is_empty() && s.starts_with('/'))
+                .map(|s| format!("~{s}"))
+                .unwrap_or_else(|| self.cwd.clone());
+            t.ink(Hint, &clip(&path, w / 3))
+        } else {
+            String::new()
+        };
+        if w > 38 {
+            brand.push_str(&format!("  {}  {label}", t.ink(Rule, "/")))
+        }
+        pair(&brand, &path, w)
+    }
+    fn splash(&self, w: usize, h: usize, hits: &mut Hits<Target>) -> Vec<String> {
+        let t = self.theme;
+        let mut out = vec![];
+        let mut controls = Hits::new(w, h);
+        if w >= 52 && h >= 12 {
+            let word = [
+                "██   ▟█▀  ▀▀                          ",
+                "██ ▟█▀    ██   ▄███▄   ██▄██▄   ▄███▄ ",
+                "████▄     ██   ▄▄▄██   ██▀ ██   ▄▄▄██ ",
+                "██ ▀██▄   ██  ██  ██   ██  ██  ██  ██ ",
+                "██   ▀██  ██  ▀███▀█   ██  ██  ▀███▀█ ",
+            ];
+            let star = [
+                "    ▄    ",
+                "   ▟█▙   ",
+                "◀███████▶",
+                "   ▜█▛   ",
+                "    ▀    ",
+            ];
+            for (i, line) in word.iter().enumerate() {
+                let icon = if i == 0 {
+                    format!("{}{}", t.ink(Mint, "    ▄   "), t.ink(Peach, "●"))
+                } else {
+                    t.ink(Mint, star[i])
+                };
+                out.push(center(&format!("{icon}   {}", t.ink(Strong, line)), w));
+            }
+            out.push(String::new());
+        }
+        let no_model = readonly_commands::selected_model_id(&self.session).is_none();
+        let title = if self.work {
+            "今天想推进哪件事？"
+        } else if no_model {
+            "选择模型，开始第一次对话"
+        } else {
+            "今天想在这个项目里做什么？"
+        };
+        out.push(center(&t.ink(Strong, title), w));
+        if h > 4 {
+            out.push(String::new());
+            let mut actions = if no_model {
+                vec![("/model", "选择模型"), ("/runtime", "检查配置")]
+            } else if self.work {
+                vec![("/work", "列出工作"), ("/work home", "回到管家")]
+            } else {
+                vec![
+                    ("/plan", "先做计划"),
+                    ("/model", "切换模型"),
+                    ("/status", "会话信息"),
+                ]
+            };
+            if !self.work && w >= 76 && self.session.session_file().is_some() {
+                actions.push(("/resume", "最近会话"));
+            }
+            if self.local_project && w >= 95 {
+                actions.push(("/diff", "查看改动"));
+            }
+            let items = actions.iter().map(|(k, s)| t.key(k, s)).collect::<Vec<_>>();
+            if w >= 56 {
+                let line = items.join("     ");
+                let mut x = w.saturating_sub(visible_width(&line)) / 2;
+                for (item, (cmd, _)) in items.iter().zip(actions) {
+                    let n = visible_width(item);
+                    controls.row(x, out.len(), n, Target::Command(cmd));
+                    x += n + 5;
+                }
+                out.push(center(&line, w))
+            } else {
+                for (item, (cmd, _)) in items.iter().zip(actions) {
+                    let n = visible_width(item);
+                    controls.row(w.saturating_sub(n) / 2, out.len(), n, Target::Command(cmd));
+                    out.push(center(item, w))
+                }
+            }
+        }
+        if no_model && h >= 11 {
+            out.push(String::new());
+            out.push(center(
+                &t.ink(Hint, "在终端运行 kiana auth login --provider 渠道名"),
+                w,
+            ));
+        }
+        let start = h.saturating_sub(out.len()) / 2;
+        hits.place(0, start, controls);
+        let mut lines = vec![String::new(); start];
+        lines.extend(out.into_iter().take(h));
+        lines
+    }
+    fn status(&self, w: usize, hits: &mut Hits<Target>, y: usize) -> String {
+        let t = self.theme;
+        let (tone, label) = self.permission();
+        let mut items = vec![t.ink(tone, label)];
+        if w >= 66
+            && let Some(p) = *self
+                .context_percent
+                .get_or_init(|| self.session.get_context_usage().and_then(|u| u.percent))
+        {
+            items.push(t.ink(
+                if p > 80. { Peach } else { Hint },
+                &format!("会话占用 {p:.0}%"),
+            ));
+        }
+        let right = items.join("   ");
+        let space = w.saturating_sub(visible_width(&right) + 4);
+        let mut left = vec![];
+        let mut commands = vec![];
+        if self.session.plan_state().plan_mode {
+            commands.push("/plan status");
+            left.push(t.chip("计划"))
+        }
+        if let Some(model) = readonly_commands::selected_model_id(&self.session) {
+            commands.push("/model");
+            left.push(t.ink(
+                Mint,
+                &clip(
+                    &model,
+                    space.saturating_sub(visible_width(&left.join(" "))).max(7),
+                ),
+            ));
+            if self.session.supports_thinking()
+                && let Some(v) = json!(self.session.thinking_level()).as_str()
+            {
+                commands.push("/effort");
+                left.push(t.ink(Text, &clip(v, 16)));
+            }
+            if w > 72
+                && let Some(model) = self.session.model()
+            {
+                commands.push("/runtime");
+                left.push(t.ink(Hint, &clip(&model.provider, 24)))
+            }
+        } else {
+            commands.push("/model");
+            left.push(t.ink(Peach, "未选模型"))
+        }
+        let text = left.join(&t.ink(Rule, " · "));
+        let text = truncate_to_width(&text, space.max(9), "…", false);
+        if self.picker.is_none() {
+            let mut x = 0;
+            let length = visible_width(&text);
+            for (item, cmd) in left.iter().zip(commands) {
+                let n = visible_width(item);
+                hits.row(x, y, n.min(length.saturating_sub(x)), Target::Command(cmd));
+                x += n + 3;
+            }
+            if let Some(mut x) = right_start(&text, &right, w) {
+                for (item, cmd) in items.iter().zip(["/permissions", "/context"]) {
+                    let n = visible_width(item);
+                    hits.row(x, y, n, Target::Command(cmd));
+                    x += n + 3;
+                }
+            }
+        }
+        pair(&text, &right, w)
+    }
+
+    fn hint(&self, w: usize, hits: &mut Hits<Target>, y: usize, mouse_enabled: bool) -> String {
+        let t = self.theme;
+        if let Some(picker) = self.picker {
+            let keys = match picker {
+                _ if w < 21 => "Enter  Esc",
+                Picker::Sessions | Picker::Fork if w >= 37 && self.events.active() => {
+                    "↑↓ 浏览   本轮结束后可切换   Esc 返回"
+                }
+                Picker::Sessions if w >= 37 => "↑↓ 选择   Enter 恢复会话   Esc 返回",
+                Picker::Fork if w >= 37 => "↑↓ 选择   Enter 创建分支   Esc 返回",
+                Picker::Sessions | Picker::Fork => "Enter 确认  Esc 返回",
+                Picker::Files if w >= 56 => {
+                    "↑↓ 选择   Enter 插入或打开   Backspace 上级   Esc 返回"
+                }
+                Picker::Files if w >= 38 => "Enter 打开或插入   退格 上级   Esc 返回",
+                Picker::Files => "Enter 选择   Esc 返回",
+                _ if w >= 45 => "↑↓ 选择   Tab 补全   Enter 确认   Esc 返回",
+                _ if w < 30 => "Enter 确认  Esc 返回",
+                _ => "↑↓ 选择  Enter 确认  Esc 返回",
+            };
+            hits.shortcuts(0, y, keys, pointer::shortcut);
+            return t.ink(Hint, keys);
+        }
+        if self.local_project && self.draft.reference().is_some() {
+            return self.path_hint(w, hits, y);
+        }
+        if self.events.active() {
+            return self.running_hint(w, hits, y);
+        }
+        self.composer_shortcuts(w, hits, y, mouse_enabled)
+    }
+    fn compose(&self, w: usize, rows: usize) -> menu::Composer {
+        let t = self.theme;
+        let (editor, prompt, placeholder) = match self.picker {
+            Some(Picker::Actions) => (&self.query, "/", "搜索命令或直接输入命令和参数"),
+            Some(_) => (&self.query, "›", "输入关键词筛选"),
+            None => (
+                &self.draft,
+                "›",
+                if self.events.active() {
+                    if w < 42 {
+                        "Enter 追加，Tab 排队…"
+                    } else {
+                        "补充要求按 Enter，下一轮再做按 Tab…"
+                    }
+                } else if self.work {
+                    if w < 29 {
+                        "告诉管家你的目标…"
+                    } else {
+                        "告诉管家你想完成什么…"
+                    }
+                } else if !self.local_project || w < 34 {
+                    "描述任务或提问…"
+                } else if w < 56 {
+                    "描述任务，@ + Tab 选择文件…"
+                } else {
+                    "描述任务或提问，输入 / 查看命令，@ + Tab 选择文件…"
+                },
+            ),
+        };
+        menu::compose(
+            t,
+            editor,
+            prompt,
+            placeholder,
+            w,
+            if rows < 15 && (!self.queue.is_empty() || self.stash.is_some()) {
+                (rows / 4).max(1)
+            } else {
+                rows.saturating_sub(6).clamp(1, rows.max(1) / 3 + 1)
+            },
+            rows >= 17 && self.picker.is_none(),
+        )
+    }
+
+    fn context_rows(&self, w: usize, rows: usize, room: usize) -> (Vec<String>, Hits<Target>) {
+        let t = self.theme;
+        let mut before = vec![];
+        let mut menu_hits = Hits::new(w, rows);
+        // Keep controls in place while a notice is visible.
+        if !self.notice.is_empty() && rows >= 6 {
+            before.push(t.ink(Peach, &clip(&self.notice, w)));
+        }
+        if rows >= 14
+            && self.picker.is_none()
+            && let Some(line) = self.feed.extension_lines().next()
+        {
+            if w >= 10 {
+                menu_hits.row(w - 7, before.len(), 7, Target::Command("/status"));
+            }
+            before.push(pair(
+                &t.ink(Blue, &clip(&line, w.saturating_sub(10))),
+                &t.ink(Hint, "/status"),
+                w,
+            ));
+        }
+        if !self.images.is_empty() && rows > 9 {
+            if self.picker.is_none() {
+                let x = visible_width(&format!("  图片 × {}   ", self.images.len()));
+                if x + 12 <= w {
+                    menu_hits.row(x, before.len(), 12, Target::Command("/detach"));
+                }
+            }
+            before.push(t.ink(
+                Blue,
+                &format!("  图片 × {}   /detach 移除", self.images.len()),
+            ));
+        }
+        if self.picker.is_none() && rows >= 9 {
+            let candidates = self.path_cap(rows);
+            self.queue.paint(
+                self.stash.as_ref(),
+                t,
+                &mut menu_hits,
+                &mut before,
+                room.saturating_sub(2 + candidates),
+                Target::Compose,
+            );
+            let cap = candidates.min(room.saturating_sub(before.len() + 1).max(1));
+            self.path_rows(w, cap, &mut before, &mut menu_hits);
+        }
+        (before, menu_hits)
+    }
+
+    pub(super) fn render(&mut self, cols: usize, rows: usize, mouse_enabled: bool) -> String {
+        let t = self.theme;
+        let pending = self.dialogs.len();
+        if let Some(req) = self.dialogs.front_mut() {
+            return req.render_into(t, cols, rows, pending, &mut self.hits);
+        }
+        if let Some(frame) = self.render_diff(cols, rows, mouse_enabled) {
+            return frame;
+        }
+        if let Some(edit) = &self.plan_editor {
+            return edit.render(t, cols, rows, &self.notice, &mut self.hits);
+        }
+        let inset = usize::from(cols >= 28) + usize::from(cols >= 74);
+        let w = cols.saturating_sub(2 * inset + 1).max(2);
+        let mut hits = Hits::new(w, rows);
+        let mut lines = Vec::new();
+        if rows >= 5 {
+            if self.picker.is_none() {
+                hits.row(
+                    0,
+                    0,
+                    visible_width(&t.brand(if self.work { "Work" } else { "Agent" })),
+                    Target::Command("/status"),
+                );
+            }
+            lines.push(self.head(w))
+        }
+        if rows >= 10 {
+            lines.push(t.rule(w))
+        }
+        let input = self.compose(w, rows);
+        if self.picker.is_none() {
+            self.wrap = input.wrap;
+        }
+        let space = rows.saturating_sub(lines.len() + input.lines.len() + 2);
+        let (mut before, mut menu_hits) = self.context_rows(w, rows, space);
+        if let Some(picker) = self.picker {
+            hits.wheel(0, 0, w, rows, Target::Picker);
+            before.extend(
+                self.picker_lines(
+                    picker,
+                    w,
+                    rows.saturating_sub(lines.len() + input.lines.len() + before.len() + 2)
+                        .min(9),
+                    &mut menu_hits,
+                    before.len(),
+                ),
+            );
+        }
+        let mut bottom = vec![];
+        if rows >= 4 {
+            bottom.push(if rows < 6 && !self.notice.is_empty() {
+                t.ink(Peach, &clip(&self.notice, w))
+            } else {
+                self.hint(
+                    w,
+                    &mut hits,
+                    rows - 1 - usize::from(rows >= 7),
+                    mouse_enabled,
+                )
+            })
+        }
+        if rows >= 7 {
+            bottom.push(self.status(w, &mut hits, rows - 1))
+        }
+        let room =
+            rows.saturating_sub(lines.len() + before.len() + input.lines.len() + bottom.len());
+        self.page = room.saturating_sub(2).max(1);
+        if self.feed.empty() && self.picker.is_none() {
+            let mut splash_hits = Hits::new(w, room);
+            let top = lines.len();
+            lines.extend(self.splash(w, room, &mut splash_hits));
+            hits.place(0, top, splash_hits);
+        } else if !self.feed.empty() {
+            if self.picker.is_none() {
+                hits.wheel(0, 0, w, rows, Target::Transcript)
+            }
+            let blank = usize::from(room >= 8);
+            let h = room.saturating_sub(2 * blank);
+            let log = self.feed.viewport(t, w, h, &mut self.scroll);
+            if blank > 0 {
+                lines.push(String::new())
+            }
+            if self.picker.is_none() {
+                for (y, id) in log.tools {
+                    hits.row(0, lines.len() + y, w, Target::Tool(id, y));
+                }
+            }
+            lines.extend(log.lines);
+        }
+        lines.resize(
+            rows.saturating_sub(before.len() + input.lines.len() + bottom.len()),
+            String::new(),
+        );
+        hits.place(0, lines.len(), menu_hits);
+        lines.extend(before);
+        input.targets(&mut hits, lines.len(), w, Target::Input);
+        if self.picker.is_none() && !self.work {
+            input.link(&mut hits, lines.len(), "/ 查看命令", Target::Key("\x10"));
+            input.link(
+                &mut hits,
+                lines.len(),
+                "@ + Tab 选择文件",
+                Target::Key("\x14"),
+            );
+        }
+        let cursor = (inset + input.cursor.0, lines.len() + input.cursor.1);
+        lines.extend(input.lines);
+        lines.extend(bottom);
+        let pad = " ".repeat(inset);
+        for line in &mut lines {
+            line.insert_str(0, &pad)
+        }
+        self.hits.place(inset, 0, hits);
+        t.frame(&lines, cols, rows, Some(cursor))
+    }
+}

@@ -1,0 +1,160 @@
+# VS Code 扩展与外部 IDE 集成
+
+## 一、VS Code 扩展
+
+扩展在 VS Code 集成终端中启动 Kiana CLI。VSIX 只包含扩展本身，不包含 Kiana CLI 或模型。使用扩展不需要配置本页后半部分介绍的 MCP 锁文件服务。
+
+### 安装与要求
+
+从 [GitHub 发布页](https://github.com/shirosoralumie648/kiana/releases/tag/v0.1.0)取得 `kiana-vscode-<版本>.vsix`，在 VS Code 扩展视图的「更多操作」中选择「从 VSIX 安装」。扩展要求 VS Code 1.85 或更新版本。
+
+在工作区所在主机安装 `kiana` 即可打开 Agent、[个人工作台](work-teams.md)和项目 Work。还没有配置模型时，在个人工作台输入 `:work agenda` 就能查看[本机安排](agent-and-work.md#管理自己的安排)。要对话或委派执行，再配置模型渠道。
+
+### 命令与终端
+
+在受信任的窗口中按 `Ctrl+Shift+P`（macOS 使用 `Cmd+Shift+P`），运行下列命令。Explorer 的「更多操作」菜单也提供 Agent 和个人工作台入口。
+
+| 命令 | 行为 |
+| --- | --- |
+| **Kiana: 打开 Agent** | 在所选项目目录中打开 Kiana Agent，直接处理编程请求。 |
+| **Kiana: 打开 Work（个人 PM）** | 通过 `kiana work desk` 打开个人工作台。按 `F7` 组队，`F8` 查帮助，或用 `/web` 打开同一会话的本机网页。 |
+| **Kiana: 打开项目 Work** | 通过 `kiana --app work` 恢复所选项目的 Work 会话，标题显示 Project PM。 |
+
+在项目终端输入 `:work home` 会回到这一个项目的首页。要接着处理其他项目或个人安排，从命令面板打开标有 Personal PM 的工作台。
+
+每次运行命令都会新建一个集成终端。Agent 和 Work 可同时使用。多根工作区的 Agent 和项目 Work 会先提示选择目录。个人工作台在受信任的空窗口也能打开。扩展把所在主机的用户主目录设为[终端初始目录](https://code.visualstudio.com/api/references/vscode-api#TerminalOptions)，管理目录由 Kiana 按个人档案确定。Agent 和项目 Work 需要至少一个可供终端访问的项目目录。关闭对应终端会结束该 Kiana 进程；重载 VS Code 窗口后，需要重新运行命令。Agent 和 Work 的使用方式见[使用 Agent 和 Work](agent-and-work.md)。
+
+### 配置
+
+在 VS Code 用户设置中搜索 `@ext:kiana.kiana-vscode`。扩展提供两个机器级设置：
+
+| 设置 | 用途 |
+| --- | --- |
+| `kiana.executablePath` | Kiana 可执行文件的绝对路径。留空时，扩展从扩展宿主 `PATH` 查找 `kiana`。 |
+| `kiana.model` | 可选的启动模型，格式为 `渠道/模型名`。留空时沿用 Kiana 配置。 |
+
+例如：
+
+```json
+{
+  "kiana.executablePath": "/home/me/.local/bin/kiana",
+  "kiana.model": "opencode-go/glm-5.3"
+}
+```
+
+`kiana.executablePath` 必须指向可执行文件。不要在设置中填写命令行、额外参数或密钥。模型认证由 Kiana 管理。扩展从用户设置读取这两个值，不采用项目提供的启动设置，也不会替用户批准工具调用。使用 Remote SSH、WSL 或开发容器时，请在远程环境安装程序并设置可供远程扩展宿主使用的路径。
+
+### 工作区信任与适用范围
+
+扩展只在受信任的工作区启用命令，不支持虚拟工作区。工作区应使用本地或 VS Code Remote 文件系统，并且 Kiana 必须能从终端访问对应目录。安装和调用扩展不会自动启用后文的 MCP 集成服务。
+
+## 二、外部 IDE 集成（MCP 锁文件协议）
+
+在外部编辑器中使用终端 `kiana` 时，Kiana 通过锁文件发现本机 IDE，并用 MCP Streamable HTTP 连接编辑器插件。
+
+### 快速开始
+
+外部 IDE 插件需要写入锁文件，并在 `127.0.0.1:<port>/mcp` 提供 MCP Streamable HTTP 端点。Kiana 提供客户端，插件由编辑器侧安装。
+
+```bash
+# 在 IDE 已打开的项目中启动
+kiana
+
+# 关闭 IDE 自动连接
+KIANA_IDE=0 kiana
+
+# 指定锁文件目录
+KIANA_IDE_DIR=/path/to/ide-locks kiana
+
+# 跳过启动时的 IDE 连接
+kiana --offline
+```
+
+默认锁文件目录是 agent 目录旁的 `ide/`。agent 目录默认为 `~/.kiana/agent`，因此通常使用 `~/.kiana/ide`。非空的 `KIANA_IDE_DIR` 按原样使用，`~` 由调用方展开。将 `KIANA_IDE` 设为 `0`、`false`、`no` 或 `off` 可关闭自动连接，忽略大小写和首尾空白。
+
+启动时找不到候选 IDE 会静默继续。连接或初始上下文推送失败时，CLI 将警告写到 stderr 并继续启动；握手超时由 `ide.initializeTimeoutMs` 控制（默认 `30000 ms`）。
+
+### 连接管理
+
+`IdeRuntime` 用 `RwLock` 管理可替换的连接。宿主可通过 `SessionRuntimeExtensions` 在连接启动前将运行时句柄注入 `AgentSession`，会话和工具随后使用同一个连接。
+
+| 命令 | 行为 |
+| --- | --- |
+| `/ide status [--json]` | 查看当前连接和发现的锁文件。默认输出文本，`--json` 输出含 `connected`、`autoConnect`、`ide` 和 `discovered` 的 JSON。 |
+| `/ide connect` | 发现并连接 IDE，已有存活连接时复用。找不到候选时返回 `No IDE lockfile found`。 |
+| `/ide disconnect` | 断开连接。重复调用会报告 `already disconnected`。 |
+| `/ide reconnect` | 先断开旧连接，再重新发现并建立连接。IDE 重启或端口变化后可用此命令恢复。 |
+
+`/ide status` 通过 `scan_lockfiles` 只读扫描。它列出可解析的锁文件，包括进程已退出、属于其它工作区、缺少 PID 或传输不受支持的条目。状态查询不会握手、清理文件或显示鉴权令牌。
+
+### 锁文件
+
+文件名通常为 `<port>.lock`。端口优先取文件名中的数字，其次取 JSON 的 `port`。文件需要有有效的非零端口。
+
+```json
+{
+  "workspacePath": "/repo",
+  "workspaceFolders": ["/repo", "/repo/sub"],
+  "port": 45123,
+  "authToken": "...",
+  "ppid": 1234,
+  "pid": 1234,
+  "ideName": "vscode",
+  "transport": "http",
+  "runningInWindows": false
+}
+```
+
+- `workspacePath` 和 `workspaceFolders` 都参与工作区匹配。锁文件中的目录可以是会话工作目录本身或其父目录。路径优先使用规范化后的形式。
+- 存活检查优先用 `pid`，缺省时用 `ppid`。Unix 使用 `kill(pid, 0)`，权限不足视作存活。非 Unix 平台保守地将有 PID 的进程视作存活。
+- 连接候选按锁文件修改时间从新到旧排列，时间相同按路径排序。Kiana 选择首个存活且匹配工作区的候选。`transport` 缺省为 `http`，`ws` 和其它传输会报错。
+- 启动和手动连接路径只清理可解析且 PID 被判定已退出的锁文件，跳过符号链接。
+
+### 连接协议
+
+| 项 | 行为 |
+| --- | --- |
+| 端点 | `POST http://127.0.0.1:<port>/mcp` |
+| 请求头 | `content-type: application/json`、`accept: application/json, text/event-stream`。有 `authToken` 时发送 `Authorization: Bearer <token>`。 |
+| 握手 | 发送 MCP `initialize`，声明 `protocolVersion: "2024-11-05"`，随后发送 `notifications/initialized`。 |
+| 握手超时 | 运行时使用 `ide.initializeTimeoutMs`，默认 `30000 ms`，可设为 `10000` 等正整数毫秒值。 |
+| 响应和通知 | 接受 JSON 或 SSE。SSE 响应按请求 ID 匹配，收到的无 ID 消息交给通知路由。 |
+| 请求失败 | HTTP `401` 或 `403` 报鉴权失败。其它非 2xx 状态报告 HTTP 状态码。 |
+
+#### 逐轮上下文
+
+启用 `ide.contextSharing.enabled` 并连接 IDE 后，会话在每个用户回合通过 `user_prompt_submit_hook` 之后、请求模型之前发送 `ide/contextUpdate`。通知失败时回合继续。
+
+插件可以用 `selection_changed` 或 `ide/selection_changed` 更新缓存。通知可带 `filePath` 和 `selection`。收到文件路径后，该路径移到最近使用列表首位，重复路径合并，最多保留 10 个。逐轮更新包含 `openFiles`、可用时的 `currentFile` 和 `selection`，以及项目的 `trust` 状态。上下文 JSON 上限是 16 KiB，超限时裁剪列表或路径并设置 `truncated: true`。
+
+#### 写入前确认差异
+
+`edit` 和 `write` 支持在权限检查通过后、写盘前调用宿主注入的 `DiffPresenter`。`ide.diffTool: "auto"` 允许运行时发送 `ide/openDiff`，请求带 `id`、`path`、`oldContent`、`newContent` 和 `readOnly`。`"native"` 使用常规写入流程。`apply_patch` 不调用 `openDiff`。
+
+- IDE 可直接接受或拒绝，也可以通过 `ide/diffAccepted` 或 `ide/diffRejected` 通知按 ID 确认。接受时写入用户确认的内容。
+- 用户拒绝或取消时，工具停止写入并保留磁盘文件。请求和等待确认共用 300 秒上限。
+- 未连接、超时或传输/协议错误时回退到常规写入流程，并在工具结果的 `details.diffFallback` 中记录原因。
+
+#### 诊断
+
+宿主接入诊断扩展后，`ide.diagnostics.enabled` 控制 `ide_diagnostics` 的注册。工具通过 `ide/getDiagnostics` 查询诊断，可传 `uri` 限定单个文件，省略时查询全部。文本摘要最多列 20 个文件，字符上限取 `ide.diagnostics.maxSummaryChars` 和 4000 中的较小值。
+
+### 外部 IDE 设置键
+
+| JSON 键 | 类型 | 默认值 | 用途 |
+| --- | --- | --- | --- |
+| `ide.autoConnect` | 布尔值 | `true` | 控制运行时自动连接外部 IDE。环境变量可关闭自动连接，手动连接由命令触发。 |
+| `ide.initializeTimeoutMs` | 正整数 | `30000` | MCP 握手超时，单位为毫秒。 |
+| `ide.diffTool` | 字符串 | `"auto"` | `"auto"` 使用可用的 IDE 差异确认，`"native"` 走常规写入流程。 |
+| `ide.contextSharing.enabled` | 布尔值 | `true` | 控制逐轮上下文推送。 |
+| `ide.diagnostics.enabled` | 布尔值 | `true` | 控制宿主诊断工具的注册。 |
+| `ide.diagnostics.maxSummaryChars` | 正整数 | `4000` | 文本摘要的字符上限，运行时最高取 4000。 |
+
+## 相关页面
+
+- [快速开始](getting-started.md)
+- [交互模式（TUI）](interactive-mode.md)
+- [IDE、Git 与审查集成](integrations.md)
+- [CLI 参考](cli.md)
+- [设置](settings.md)
+- [权限与审批](permissions.md)

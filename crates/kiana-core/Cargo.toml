@@ -29,7 +29,7 @@ mime = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 # `localeCompare`（autocomplete 的目录/条目排序）；locale 从 LC_ALL/LC_MESSAGES/LANG 解析，
-# 空/C/POSIX → en-US（ARCHITECTURE.md §6.4、§8 第 27 条）。
+# 空/C/POSIX → en-US（docs/wiki/reference/ARCHITECTURE.md §6.4、§8 第 27 条）。
 icu_collator = { workspace = true }
 icu_locale = { workspace = true }
 
@@ -85,7 +85,7 @@ objc2-app-kit = { workspace = true, optional = true }
 windows-sys = { workspace = true, optional = true }
 
 [features]
-# ARCHITECTURE.md §8 第 16 条：阶段 2 起 `images` 进 default。
+# docs/wiki/reference/ARCHITECTURE.md §8 第 16 条：阶段 2 起 `images` 进 default。
 default = ["images", "native"]
 # 图片处理（`image_process.rs`）：Photon 等价物 + 编解码 + EXIF 方向。
 images = ["dep:photon-rs", "dep:image", "dep:kamadak-exif"]

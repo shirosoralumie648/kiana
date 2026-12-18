@@ -9,11 +9,7 @@
 //!
 //! ## 被谁调用
 //!
-//! 三个宿主路径：扩展 `ui.select()`（`interactive_mode/extension_ui` 的
-//! `begin_extension_selector`）、扩展 `ui.confirm()` 的布尔选择（同一函数，布尔映射在
-//! 宿主 `resolve_responder` 里完成）、以及登录流程的临时选项提示
-//! （`interactive_mode/commands/auth.rs`）与 `/bug` 的交付方式选择（`bug_report.rs`）。
-//! 交互模式一侧的对话框都注册了 dispose（取消倒计时）。
+//! 宿主可通过此组件呈现选择列表或确认操作。销毁对话框时应调用 dispose 取消倒计时。
 //!
 //! ## 设计原因
 //!
@@ -250,7 +246,7 @@ impl ExtensionSelectorComponent {
     fn update_list(&mut self) {
         // 整表重建而非局部改样式：Container 的子项是按值持有的 Box，就地改一行需要
         // downcast + 重设文本；行数少，clear + 重建更简单（TS `updateList()` 同样是整表
-        // 重建，见 spec/ca-interactive-components.md §2.54.4）。
+        // 重建，见 docs/wiki/reference/spec/ca-interactive-components.md §2.54.4）。
         let mut list = self.list_container.borrow_mut();
         list.clear();
         for (index, option) in self.options.iter().enumerate() {

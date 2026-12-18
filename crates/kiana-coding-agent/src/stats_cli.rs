@@ -1,3 +1,5 @@
+//! 解析统计区间和输出选项，日期或参数错误在查询前返回给命令行调用方。
+
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::load_policy::SettingsLoadPolicy;

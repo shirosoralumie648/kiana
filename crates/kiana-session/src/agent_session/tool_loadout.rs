@@ -1,7 +1,7 @@
 //! 维护会话工具表、ToolLoadout、记忆工具及 system prompt。
 //! 会话配置和请求准备使用这些方法构建工具和提示词。
 
-use kiana_resources::system_prompt::{CacheTier, LayeredSystemPrompt, build_layered_system_prompt};
+use kiana_resources::system_prompt::{self as prompts, CacheTier, LayeredSystemPrompt};
 
 use super::plan_tools::plan_prompt;
 use super::*;
@@ -175,17 +175,17 @@ impl Core {
         result
     }
 
-    /// `_applyToolLoadout`：按激活名单从注册表取工具（过滤 Hidden 与不可激活项），
-    /// 对声明了 `prepare_loadout` 的工具派发 loadout hook —— hook 可以改描述或把声明
-    /// 标记为隐藏（panic 按扩展错误上报，不中断其它 hook）；隐藏集写入
-    /// `hidden_declarations`，最终把声明的工具写回 `agent.set_tools`。
-    fn apply_tool_loadout(&self, tool_names: &[String]) -> Vec<AgentTool> {
+    fn selected_session_tools(&self, tool_names: &[String]) -> Vec<AgentTool> {
         let mut seen = HashSet::new();
         let mut tools: Vec<AgentTool> = Vec::new();
         let reserved = self
             .is_reserved_tool(STRUCTURED_OUTPUT_TOOL_NAME)
             .then(|| STRUCTURED_OUTPUT_TOOL_NAME.to_string());
-        for name in tool_names.iter().chain(reserved.iter()) {
+        for name in self
+            .pm_tool_loadout(tool_names)
+            .iter()
+            .chain(reserved.iter())
+        {
             // 调用方可能仍传配置里的 `edit`；注册表键是当前实际名字。
             let name = self.canonical_tool_name(name);
             if !seen.insert(name.clone()) {
@@ -200,6 +200,15 @@ impl Core {
                 tools.push(tool);
             }
         }
+        tools
+    }
+
+    /// `_applyToolLoadout`：按激活名单从注册表取工具（过滤 Hidden 与不可激活项），
+    /// 对声明了 `prepare_loadout` 的工具派发 loadout hook —— hook 可以改描述或把声明
+    /// 标记为隐藏（panic 按扩展错误上报，不中断其它 hook）；隐藏集写入
+    /// `hidden_declarations`，最终把声明的工具写回 `agent.set_tools`。
+    fn apply_tool_loadout(&self, tool_names: &[String]) -> Vec<AgentTool> {
+        let tools = self.selected_session_tools(tool_names);
         let hooks: Vec<ToolDefinitionEntry> = tools
             .iter()
             .filter_map(|tool| {
@@ -465,6 +474,7 @@ impl Core {
         options: &NormalizedBuildSystemPromptOptions,
     ) -> Option<LayeredSystemPrompt> {
         let mut input = normalized_to_build_options(options);
+        self.restrict_pm_prompt(&mut input);
         // Full overrides are request-local. The canonical transcript retains the layered prompt.
         input.force_system_prompt = None;
         let sections = input.sections.get_or_insert_with(IndexMap::new);
@@ -478,7 +488,10 @@ impl Core {
                 .filter(|name| !options.tool_snippets.contains_key(*name))
                 .cloned(),
         );
-        build_layered_system_prompt(self.prompt_mode(), &input).ok()
+        if self.is_pm() && self.in_personal_workspace() {
+            return prompts::build_personal_desk_system_prompt(&input, !self.on_pm_home()).ok();
+        }
+        prompts::build_layered_system_prompt(self.prompt_mode(), &input).ok()
     }
 
     /// `_preparePromptAndToolLoadout(options, messages)`。

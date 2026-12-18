@@ -19,7 +19,7 @@
 //!   各码点按 `unicode-width` 计量的最大值，并在含 VS16 或 ≥2 个区域指示符时为 2
 //!   （`width.ts` 的 `clusterWidth`）。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`create_mermaid_markdown_transformer`]（[`MermaidTransformerOptions`]：`get_mode` + 可选主题）
 //! - [`MermaidTheme`] / [`GlobalMermaidTheme`]（生产主题；测试可注入假主题）
@@ -81,7 +81,7 @@
 //!   字形表或路由方式都会让这些断言失败，需要同时核对 grok-mermaid/TS 的对应输出。
 //! - 公开面只有入口及其选项、主题接口与诊断函数（含 [`DiagramKind`]）；`Graph`、`Canvas`、
 //!   `MermaidArt` 等都是私有实现，可以重组而不影响下游。
-//! - 变换器在 `interactive_mode` 组装变换器链时排在第一位，因此后续的扩展变换器看到的是
+//! - 若将此变换器排在变换器链的第一位，后续扩展变换器看到的是
 //!   已经替换好的图文本，而不是原始 Mermaid 代码块。
 
 use std::collections::HashMap;
@@ -90,9 +90,9 @@ use std::sync::Arc;
 use kiana_config::settings::MermaidRenderingMode;
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformContext, MarkdownTransformer};
 use kiana_tui::markdown::{Lexer, Token};
+use kiana_tui::text::{grapheme_width, visible_width};
 use kiana_tui::theme::theme_tokens::ThemeColor;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 // ============================================================================
 // 主题
@@ -140,7 +140,7 @@ impl MermaidTheme for GlobalMermaidTheme {
 
 /// `interface MermaidTransformerOptions`（TS 不导出）。
 ///
-/// 生产构造点在 `interactive_mode.rs`：`get_mode` 读取当前会话 `SettingsManager` 的
+/// 可通过 `get_mode` 读取当前会话 `SettingsManager` 的
 /// `mermaid_rendering_mode`（会话替换后跟着换），`theme` 是 `Arc<GlobalMermaidTheme>`。
 /// 测试用假主题替换 `theme`、用固定值替换 `get_mode`。
 pub struct MermaidTransformerOptions {
@@ -220,7 +220,7 @@ fn themed_lines(art: &MermaidArt, theme: &dyn MermaidTheme) -> Vec<String> {
 /// `createMermaidMarkdownTransformer(options)`。
 ///
 /// 返回 `MarkdownTransformer`（`Arc<dyn Fn(&str, &MarkdownTransformContext) -> String>`），
-/// 由 `InteractiveMode` 的 markdown 变换器链调用；`Markdown` 组件在渲染缓存未命中时执行
+/// 由宿主的 markdown 变换器链调用。`Markdown` 组件在渲染缓存未命中时执行
 /// 一次（缓存键是原文与终端宽度），同一原文与宽度不会重复变换。
 ///
 /// # 跳过条件（原样返回输入 markdown，不做任何改写）
@@ -246,7 +246,7 @@ fn themed_lines(art: &MermaidArt, theme: &dyn MermaidTheme) -> Vec<String> {
 /// - `get_mode` 在**每次调用**（每次变换）时读一次，而不是每个代码块读一次。
 /// - 返回的闭包持有 `Arc<MermaidTransformerOptions>`，可以克隆并跨线程传递（类型要求
 ///   `Send + Sync`）。
-/// - 若 theme 实现 panic（例如全局主题未初始化），在 `InteractiveMode` 的渲染链上会被
+/// - 若 theme 实现 panic（例如全局主题未初始化），通过本库的 Markdown 变换器链调用时会被
 ///   静默捕获并保留变换前的文本；直接调用该闭包时 panic 会向上传播。
 pub fn create_mermaid_markdown_transformer(
     options: MermaidTransformerOptions,
@@ -360,47 +360,16 @@ struct MermaidArt {
 // 宽度与标签
 // ============================================================================
 
-/// 单个码点的列宽：`unicode-width` 对单字符串的宽度（grok-mermaid `WIDTHS` 的来源）。
-fn code_point_width(ch: char) -> usize {
-    let mut buffer = [0u8; 4];
-    UnicodeWidthStr::width(ch.encode_utf8(&mut buffer))
-}
-
-/// `clusterWidth(cluster)`：簇内最宽的码点胜出；VS16 或区域指示符对强制 2 列。
-///
-/// TS 用 `Intl.Segmenter` 分簇后逐簇测量；这里用 `unicode-segmentation` 的扩展字素簇
-/// 复刻同一分簇。典型结果：`e` + 组合重音仍算 1 列；由宽 2 的 emoji 组成的 ZWJ 序列取
-/// 最大值仍是 2；带 VS16 的字符（emoji 呈现选择符）与两个区域指示符（国旗）强制算 2。
-fn cluster_width(cluster: &str) -> usize {
-    const VS16: u32 = 0xFE0F;
-    let mut width = 0usize;
-    let mut vs16 = false;
-    let mut regional = 0usize;
-    for ch in cluster.chars() {
-        let cp = ch as u32;
-        if cp == VS16 {
-            vs16 = true;
-        }
-        if (0x1F1E6..=0x1F1FF).contains(&cp) {
-            regional += 1;
-        }
-        width = width.max(code_point_width(ch));
-    }
-    if vs16 || regional >= 2 { 2 } else { width }
-}
-
-// `string_width(s)`：按扩展字素簇逐簇累加 `cluster_width`，得到终端列宽。
-// 所有宽度比较（换行、截断、available_width）都走这里，保证与绘制时用的是同一套度量。
+// `string_width(s)`：统一走 `kiana_tui::text::visible_width`，保证宽度比较（换行、截断、
+// available_width）与整个 TUI 的字素簇度量一致。
 fn string_width(text: &str) -> usize {
-    UnicodeSegmentation::graphemes(text, true)
-        .map(cluster_width)
-        .sum()
+    visible_width(text)
 }
 
 /// `measured(s)`：`(字素簇, 列宽)` 序列。
 fn measured(text: &str) -> Vec<(&str, usize)> {
     UnicodeSegmentation::graphemes(text, true)
-        .map(|cluster| (cluster, cluster_width(cluster)))
+        .map(|cluster| (cluster, grapheme_width(cluster)))
         .collect()
 }
 

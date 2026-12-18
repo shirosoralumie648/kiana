@@ -1,3 +1,5 @@
+//! 将 Bedrock 的 HTTP 错误、异常帧和本地失败转换为调用方可用的诊断，限制附带文本的长度。
+
 use super::event_stream::DESERIALIZATION_ERROR_HINT;
 use crate::types::{AssistantMessage, AssistantMessageDiagnostic, JsonObject};
 use crate::utils::diagnostics::append_assistant_message_diagnostic;

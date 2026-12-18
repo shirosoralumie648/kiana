@@ -25,7 +25,7 @@ pub(super) const PING_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const SILENCE_LIMIT_MS: u64 = 30_000;
 /// Threads for file operations; commands run on their own threads.
 /// 固定 16 个 worker 处理文件操作；`exec`/`pty`/`watch` 不经过这个池，而是各开专用线程
-/// （调度规则见 `serve_frames` 与 docs/protocol.md 的 Scheduling 一节）。
+/// （调度规则见 `serve_frames` 与 docs/wiki/reference/control-protocol-v3.md 的 Scheduling 一节）。
 pub(super) const WORKERS: usize = 16;
 /// Replies with larger payloads queue behind command output instead of going first.
 /// 阈值只看 payload 字节数（不含 JSON）。`exec`/`pty` 的终局帧不受大小影响，总是走 bulk
@@ -328,7 +328,7 @@ fn run_in_order(jobs: &Sender<Job>, handle: Arc<FileHandle>, job: Job) {
 /// 读帧主循环：唯一读线程按到达顺序分发请求，直到 stdin 干净结束（返回 `Ok`）或帧错误
 /// （返回 `Err`）。
 ///
-/// 调度规则（对应 docs/protocol.md 的 Scheduling 一节）：
+/// 调度规则（对应 docs/wiki/reference/control-protocol-v3.md 的 Scheduling 一节）：
 /// - `ptyWrite`/`ptyResize`/`ptyForeground` 在读线程内同步处理：必须按到达顺序生效，
 ///   丢进多线程池可能让两次写互换；它们不登记 `Control`，因此不可取消。
 /// - `exec`/`watch`/`pty` 各开一个 16 MiB 栈的专用线程：任务可能长期运行，而 `watch`

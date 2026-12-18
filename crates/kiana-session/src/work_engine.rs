@@ -3,8 +3,10 @@
 mod charters;
 pub(crate) mod control;
 mod memory;
+mod orchestration;
 mod read_projection;
 pub(crate) mod records;
+mod run_approvals;
 pub(crate) mod storage;
 mod verification;
 mod workflows;
@@ -32,8 +34,11 @@ use crate::workflow::WorkflowError;
 
 pub use charters::WorkCharter;
 pub use control::WorkRuntime;
+pub use orchestration::{FleetTaskMutation, OrchestrationEvent};
 pub use read_projection::project_record_receipts;
 pub use records::WorkEngineRecord;
+pub use run_approvals::RunApprovals;
+pub use workflows::{WorkWorkflowTarget, WorkflowCheck, WorkflowInspection};
 
 thread_local! {
     static FLEETS: RefCell<BTreeMap<(PathBuf, String), WeakFleet>> = RefCell::default();
@@ -96,36 +101,54 @@ impl WorkEngine {
         objective: impl Into<String>,
         criteria: Vec<String>,
     ) -> Result<WorkHeader, WorkEngineError> {
+        self.create_with_contract(objective, criteria, Vec::new(), Vec::new())
+            .await
+    }
+
+    /// Creates a Work record with optional `constraints` and `must_not` clauses,
+    /// building and persisting a structured [`crate::work_d0::intent::GoalContract`].
+    pub async fn create_with_contract(
+        &self,
+        objective: impl Into<String>,
+        criteria: Vec<String>,
+        constraints: Vec<String>,
+        must_not: Vec<String>,
+    ) -> Result<WorkHeader, WorkEngineError> {
         self.ensure_execution()?;
         self.ledger()?;
         self.session
-            .create_work(objective, criteria)
+            .create_work_with_contract(objective, criteria, constraints, must_not)
             .await
             .map_err(WorkEngineError::State)
+    }
+
+    pub(crate) fn session(&self) -> &AgentSession {
+        &self.session
     }
 
     /// Lists Work headers associated with the current session.
     pub async fn list(&self) -> Result<Vec<WorkHeader>, WorkEngineError> {
         Ok(self
-            .ledger()?
-            .list_work_headers(&self.session.session_id())
-            .await?)
+            .list_records()
+            .await?
+            .iter()
+            .filter_map(WorkEngineRecord::projected_header)
+            .collect())
     }
 
     /// Loads a Work header by its session-scoped numeric ID.
     pub async fn status(&self, work_id: WorkId) -> Result<WorkHeader, WorkEngineError> {
-        self.ledger()?
-            .load_work(&self.session.session_id(), work_id)
+        self.status_id(work_id)
             .await?
+            .projected_header()
             .ok_or(WorkEngineError::WorkNotFound(work_id))
     }
 
-    /// Lists persisted execution attempts for a Work item.
+    /// Lists persisted execution attempts, including pre-migration archives.
     pub async fn runs(&self, work_id: WorkId) -> Result<Vec<WorkRecord>, WorkEngineError> {
-        Ok(self
-            .ledger()?
-            .list_work_runs(&self.session.session_id(), work_id)
-            .await?)
+        let mut runs: Vec<_> = self.status(work_id).await?.runs.into_values().collect();
+        runs.sort_by_key(|run| run.run_seq);
+        Ok(runs)
     }
 
     /// Submits the Work for acceptance.
@@ -146,7 +169,7 @@ impl WorkEngine {
             .map_err(WorkEngineError::State)
     }
 
-    /// Returns the Work to rework and records the supplied reason, if any.
+    /// Records a change request in the review state without starting another Run.
     pub async fn rework(
         &self,
         work_id: WorkId,
@@ -226,7 +249,7 @@ impl WorkEngine {
             )));
         }
         let work_id = record.legacy.as_ref().map(|header| header.work_id);
-        self.write_focus(session_id, work_id, Some(&record.uid))
+        self.write_focus(session_id, work_id, Some(&record.uid), false)
     }
 
     /// Clears Work focus for subsequent turns.
@@ -239,7 +262,34 @@ impl WorkEngine {
         {
             return Ok(());
         }
-        self.write_focus(&session_id, None, None)
+        self.write_focus(&session_id, None, None, false)
+    }
+
+    /// Switch to the isolated Agents context atomically, even after legacy chat.
+    pub fn switch_to_agents(&self) -> Result<(), WorkEngineError> {
+        self.ensure_execution()?;
+        self.write_focus(&self.session.session_id(), None, None, true)
+    }
+
+    /// Open the personal PM conversation. The marker owns a separate transcript
+    /// projection and never binds, cancels or creates a Work or a worker run.
+    pub fn open_pm_home(&self) -> Result<(), WorkEngineError> {
+        self.ensure_execution()?;
+        if self.session.on_pm_home() {
+            return Ok(());
+        }
+        if self.session.is_streaming() || self.session.is_compacting() {
+            return Err(WorkEngineError::State(
+                "Wait for the current turn before opening PM Home.".into(),
+            ));
+        }
+        let mut data = focus_marker_data(None);
+        data["engineFocus"] = json!(true);
+        data["isolatedChat"] = json!(true);
+        data["pmHome"] = json!(true);
+        self.session
+            .append_work_control(&self.session.session_id(), ACTIVE_WORK_CUSTOM_TYPE, data)
+            .map_err(WorkEngineError::State)
     }
 
     fn write_focus(
@@ -247,6 +297,7 @@ impl WorkEngine {
         session_id: &str,
         work_id: Option<WorkId>,
         uid: Option<&WorkUid>,
+        isolated_chat: bool,
     ) -> Result<(), WorkEngineError> {
         if self.session.is_streaming() || self.session.is_compacting() {
             return Err(WorkEngineError::State(
@@ -255,6 +306,10 @@ impl WorkEngine {
         }
         let mut data = focus_marker_data(work_id);
         data["engineFocus"] = json!(true);
+        data["productScope"] = json!(true);
+        if isolated_chat {
+            data["isolatedChat"] = json!(true);
+        }
         if let Some(uid) = uid {
             data["workUid"] = json!(uid);
         }
@@ -268,16 +323,48 @@ impl WorkEngine {
         self.session.prompt_mode()
     }
 
+    /// PM Home has its own history even though its active Work is empty.
+    pub fn on_pm_home(&self) -> bool {
+        self.session.on_pm_home()
+    }
+
+    /// Read-only view bound to the personal PM's selected Work.
+    pub async fn pm_workbench(&self) -> Result<(String, String), String> {
+        self.session.pm_workbench().await
+    }
+
+    /// Account history is limited to the explicitly configured local workspace.
+    pub async fn pm_timeline(&self) -> crate::agent_session::PmTimeline {
+        self.session.pm_timeline().await
+    }
+
     /// Derives the Fleet authority ceiling from the owning session.
     pub fn authority(&self) -> FleetAuthority {
         session_authority(&self.session, "master-pm".into())
     }
 
     /// The native Fleet and its workspace lease. Retain the handle while using the fleet.
+    ///
+    /// Ephemeral and in-memory sessions stay strictly in memory and never create
+    /// `<agent_dir>/local-fleet/<hash>` directories/files or attach durable storage.
     pub fn fleet(&self) -> Result<Fleet, FleetError> {
-        let storage = self.storage()?;
         let session_id = self.session.session_id();
         let durable_id = sha256_hex(session_id.as_bytes());
+        if self.is_ephemeral() {
+            let root = self.root()?;
+            let key = (root, format!("ephemeral:{durable_id}"));
+            return FLEETS.with_borrow_mut(|fleets| {
+                fleets.retain(|_, fleet| fleet.upgrade().is_some());
+                if let Some(fleet) = fleets.get(&key).and_then(WeakFleet::upgrade) {
+                    return Ok(fleet);
+                }
+                let fleet = self.session.work_fleet(self.authority());
+                self.attach_fleet_events(&fleet);
+                fleets.insert(key, fleet.downgrade());
+                Ok(fleet)
+            });
+        }
+        let storage = self.storage()?;
         let key = (storage.clone(), durable_id.clone());
         FLEETS.with_borrow_mut(|fleets| {
             fleets.retain(|_, fleet| fleet.upgrade().is_some());
@@ -286,9 +373,19 @@ impl WorkEngine {
             }
             let fleet = self.session.work_fleet(self.authority());
             fleet.attach_durable(&storage, &durable_id)?;
+            self.attach_fleet_events(&fleet);
             fleets.insert(key, fleet.downgrade());
             Ok(fleet)
         })
+    }
+
+    fn is_ephemeral(&self) -> bool {
+        !self
+            .session
+            .with_session_manager_mut(|manager| manager.is_persisted())
+            || self.session.settings_manager().get_credentials_store()
+                == kiana_config::settings::schema::CredentialsStoreMode::Ephemeral
+            || is_ephemeral_env()
     }
 
     /// Lists Fleet roles available in this workspace.
@@ -308,6 +405,20 @@ impl WorkEngine {
 
     /// Prepare charter selection before the caller submits an entire Fleet batch.
     pub fn prepare_dispatch(&self, request: &mut SpawnRequest) -> Result<(), WorkEngineError> {
+        if self.prompt_mode() == PromptMode::WorkMasterPm || request.work_uid.is_some() {
+            return Err(WorkEngineError::Refused(
+                "Use a governed Work package or workflow to dispatch workers from Work.".into(),
+            ));
+        }
+        self.prepare_agent_workflow_node(request)
+    }
+
+    /// An authorized Agent workflow retains its original role after the user
+    /// navigates to a Work. It does not acquire that Work's authority.
+    pub(crate) fn prepare_agent_workflow_node(
+        &self,
+        request: &mut SpawnRequest,
+    ) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         if request.parent_id.is_none()
             && request.charter.is_none()
@@ -315,6 +426,30 @@ impl WorkEngine {
             && selected.charter.base_template == request.role
         {
             request.charter = Some(self.validate_charter(selected.charter)?.charter);
+        }
+        Ok(())
+    }
+
+    /// Work ownership is assigned when a worker starts. Focusing another
+    /// conversation only changes the foreground controls.
+    pub fn visible_in_conversation(&self, work_uid: Option<&WorkUid>) -> bool {
+        if self.on_pm_home() {
+            return false;
+        }
+        match work_uid {
+            None => self.prompt_mode() == PromptMode::AgentPrecision,
+            Some(uid) => {
+                let entries = self.session.session_manager().get_branch(None);
+                active_work_uid_from_entries(&entries) == Some(uid.as_str())
+            }
+        }
+    }
+
+    pub fn check_fleet_target(&self, fleet: &Fleet, agent: AgentId) -> Result<(), WorkEngineError> {
+        if !self.visible_in_conversation(fleet.inspect(agent)?.work_uid.as_ref()) {
+            return Err(WorkEngineError::Refused(
+                "Select the conversation that owns this worker.".into(),
+            ));
         }
         Ok(())
     }
@@ -350,4 +485,13 @@ impl WorkEngine {
             .join("local-fleet")
             .join(workspace_id))
     }
+}
+
+fn is_ephemeral_env() -> bool {
+    std::env::var("KIANA_EPHEMERAL").ok().is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
 }

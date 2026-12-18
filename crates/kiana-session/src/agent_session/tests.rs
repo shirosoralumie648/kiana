@@ -1109,7 +1109,7 @@ async fn asynchronous_hook_reminders_are_deduplicated_bounded_and_session_local(
 #[tokio::test]
 async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_calls() {
     use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
-    use crate::workspace_confinement::SPACE_PATH_DENIAL;
+    use crate::workspace_confinement::{SPACE_COMMAND_DENIAL, SPACE_PATH_DENIAL};
     use kiana_ai::types::Message;
     use serde_json::json;
 
@@ -1163,13 +1163,13 @@ async fn space_confinement_applies_to_host_nested_direct_shell_and_subagent_call
                         .as_deref(),
                     Some(SPACE_PATH_DENIAL),
                 );
-                for command in [
-                    format!("cat '{}'", target.display()),
-                    "cat \"$FIXTURE_PATH\"".into(),
+                for (command, refusal) in [
+                    (format!("cat '{}'", target.display()), SPACE_PATH_DENIAL),
+                    ("cat \"$FIXTURE_PATH\"".into(), SPACE_COMMAND_DENIAL),
                 ] {
                     assert_eq!(
                         session.bash_permission_refusal(&command).await.as_deref(),
-                        Some(SPACE_PATH_DENIAL),
+                        Some(refusal),
                         "{command}",
                     );
                 }

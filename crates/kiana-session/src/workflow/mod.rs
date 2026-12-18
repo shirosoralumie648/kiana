@@ -15,10 +15,17 @@ use thiserror::Error;
 
 pub use definition::{Outcome, WorkflowDefinition};
 pub use fleet_host::FleetWorkflowHost;
-pub use host::{AgentInvocation, CommandInvocation, CommandOutput, WorkflowHost};
+pub use host::{
+    AgentInvocation, CommandInvocation, CommandOutput, CommandStep, FleetReview, FleetStep,
+    WorkflowHost,
+};
+pub(crate) use host::{CommandProof, with_cancel};
 pub use patch::{GraphEdit, NodePatch};
 pub(crate) use run::WeakWorkflowRun;
-pub use run::{GateDecision, GateRequest, WorkflowRun, WorkflowStatus};
+pub use run::{
+    GateDecision, GateRequest, GateTarget, WorkflowEvent, WorkflowRun, WorkflowSnapshot,
+    WorkflowStatus,
+};
 
 /// Invalid definitions, execution or state failures, and persistence errors.
 #[derive(Debug, Error)]

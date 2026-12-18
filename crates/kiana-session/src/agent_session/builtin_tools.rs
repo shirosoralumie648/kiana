@@ -385,11 +385,9 @@ impl Core {
 
     /// `tools.apply_patch.models` 配置。
     ///
-    /// week 7 handoff 建议在 `kiana-config` 的 settings schema 增加类型化字段；本波
-    /// Wire B 的共享文件所有权不包含 `kiana-config`，因此从合并后 `Settings` 的
-    /// `tools` 原始值读取（未知键保存在 `extra`，跨层合并按对象递归）。线格式与
-    /// `ApplyPatchSettings::from_config` 完全一致（`tools.applyPatch.models` /
-    /// `tools.apply_patch.models`）。
+    /// 从跨配置层合并后的 `tools` 对象读取。两种拼写
+    /// `applyPatch.models` 和 `apply_patch.models` 统一交给
+    /// `ApplyPatchSettings::from_config` 解析。未配置时使用默认模型规则。
     pub(super) fn apply_patch_settings(&self) -> ApplyPatchSettings {
         self.settings_manager
             .get_settings()
@@ -581,6 +579,7 @@ impl Core {
             base.extend(definitions);
             if self.remote_tools.is_none() {
                 base.extend(self.task_tool_definitions());
+                base.extend(self.pm_tool_definitions());
             }
         }
         if self.is_agent_run_active.load(Ordering::SeqCst) {

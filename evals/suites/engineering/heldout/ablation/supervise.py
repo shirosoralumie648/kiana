@@ -58,7 +58,7 @@ def observe(data, state):
         return False
     output = data/'reports/kiana-work-ablation-v1.json'
     invoke(HERE/'analyze.py', '--data-root', data, '--json', output, '--markdown',
-           REPO/'docs/plans/logs/three-way-work-ablation.md')
+           REPO/'target/kiana-eval-reports/three-way-work-ablation.md')
     total = json.loads(output.read_bytes())['terminal_receipts']
     save(state, state='complete' if total == 360 else 'observing', terminal_receipts=total)
     return total == 360

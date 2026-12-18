@@ -1,7 +1,7 @@
 //! `extensions/codemode/`（4 个子模块）。
 //!
 //! 本目录移植自 TS 的 `packages/coding-agent/src/extensions/codemode/`。
-//! `execute.lazy.ts` 的动态导入包装并入 [`execute`]，见 crate 根文档与 `ARCHITECTURE.md` §5.2。
+//! `execute.lazy.ts` 的动态导入包装并入 [`execute`]，见 crate 根文档与 `docs/wiki/reference/ARCHITECTURE.md` §5.2。
 //! 对外的公开入口由 `kiana_extensions::builtins`按需再导出。
 //!
 //! # 子模块分工

@@ -1,10 +1,14 @@
-//! 持久化工作账本的只读 CLI。
+//! 本机项目登记和派工。账本查询、检查与审计继续使用只读路径。
 
+pub(crate) mod batch;
 mod current;
+mod portfolio;
 
+use crate::sessions_cli::headers::{belongs_to, open_regular, read_header};
+use crate::sessions_cli::legacy_work::{self, LEGACY_CONFLICT};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,8 +30,41 @@ use serde_json::{Value, json};
 
 use crate::cli::setup::Output;
 
-const HELP: &str = "Usage: kiana work <command>
+const HELP: &str = "Usage: kiana work [command]
 
+  work (without a command)        Open the independent Personal PM desk
+  --classic                       Open the Personal PM in the Kiana conversation view
+  --web                           Open the same local desk in a browser
+  desk [--web] [options]         Open your Personal PM in a terminal or local browser
+  --web --personal-settings       Manage personal facts, agenda and preferences
+  --web --device-handoffs         Allow reviewed offers via the configured account channel
+  --project-dir <dir>            Review F6 handoffs, questions and replies in 1–4 registered directories
+  --web --project-dir <dir>       Allow the browser to review handoffs in those directories
+  --source-dir <dir>             Verify an upstream checkout only (desk, take, run or decision reply)
+  home [--json]
+  team [list | --json | show <run>]        View your teams, active tasks and artifacts
+  team skills [name] | brief [team | run [step]]  Read PM skills or current owners and blockers
+  team flat <name> <goal> --member <owner> <output> <check> [--member ...] [--lead <owner>]
+  team flat --stdin                        Save a reviewed, piped team proposal without running it
+  team templates | new <product|editorial|personal> [name]
+  team delivery <alias> <goal> --accept <criterion> [--name <name>] [--write] [--bash]
+  team export <team> | import '<template JSON>' [name]  Reuse roles and document flows
+  team run <team> <flow> [goal] | apply '<JSON>'    Queue for your Work desk
+  link <alias> | unlink <alias>  Register or remove this project
+  charter <alias> [--json]       Inspect the project's ongoing goal and boundaries
+  charter <alias> --revision <n> --goal <goal> [--constraint <rule>] [--must-not <rule>]
+  charter <alias> --revision <n> --clear
+  portfolio [<alias-or-handoff>] [--json]  Review local handoffs and receipts
+  report <alias> [--json]        Compare this checkout with prior accepted versions
+  dispatch <alias> <objective> --accept <criterion> [--accept ...] [--after <handoff-id> ...]
+  cancel <handoff-id>            Cancel a queued handoff
+  reconcile <handoff-id>         Refresh the receipt without running the task
+  result <handoff-id>            Read the accepted worker's local reply as JSON
+  decision <handoff-id>          Show a project-local planning question as JSON
+  decision <handoff-id> --reply-stdin <key>   Resume planning with a one-line answer
+  take <handoff-id>              Run a reviewed brief in this project
+  run [--preview] [--json] [--source-dir <dir>] <handoff-id> <directory> [<handoff-id> <directory> ...]
+                                 Run 1–4 reviewed handoffs in dependency order
   list [--session <path-or-id> | --all] [--state <state>] [--json]
   show <id-or-uid> [--session <path-or-id>] [--json]
   check <id-or-uid> [--session <path-or-id>] [--workdir <path>] [--json | --ci]
@@ -95,7 +132,10 @@ fn parse(args: &[String]) -> Result<Options<'_>, CliError> {
     let (command, args) = args
         .split_first()
         .ok_or_else(|| usage("A work subcommand is required"))?;
-    if !matches!(command.as_str(), "list" | "show" | "check" | "audit") {
+    if !matches!(
+        command.as_str(),
+        "home" | "list" | "show" | "check" | "audit"
+    ) {
         return Err(usage(format!("Unknown work subcommand: {command}")));
     }
     let mut options = Options {
@@ -110,7 +150,7 @@ fn parse(args: &[String]) -> Result<Options<'_>, CliError> {
                 .ok_or_else(|| usage(format!("{arg} requires a value")))
         };
         match arg {
-            "--session" => options.session = Some(value()?),
+            "--session" if command != "home" => options.session = Some(value()?),
             "--json" => options.json = true,
             "--all" if command == "list" => options.all = true,
             "--state" if command == "list" => {
@@ -123,7 +163,7 @@ fn parse(args: &[String]) -> Result<Options<'_>, CliError> {
             "--out" if command == "audit" => options.out = Some(value()?),
             "--stdout" if command == "audit" => options.stdout = true,
             "--force" if command == "audit" => options.force = true,
-            id if command != "list"
+            id if matches!(command.as_str(), "show" | "check" | "audit")
                 && !id.is_empty()
                 && !id.starts_with('-')
                 && options.id.is_none() =>
@@ -133,7 +173,7 @@ fn parse(args: &[String]) -> Result<Options<'_>, CliError> {
             _ => return Err(usage(format!("Unexpected argument: {arg}"))),
         }
     }
-    if command != "list" && options.id.is_none() {
+    if !matches!(command.as_str(), "list" | "home") && options.id.is_none() {
         return Err(usage("A work ID or UID is required"));
     }
     if options.json && options.ci
@@ -149,6 +189,17 @@ fn parse(args: &[String]) -> Result<Options<'_>, CliError> {
 struct Session {
     id: String,
     transcript: Option<PathBuf>,
+    header: Value,
+}
+
+impl Session {
+    fn belongs_to(&self, cwd: &Path) -> bool {
+        belongs_to(&self.header, cwd)
+    }
+
+    fn work_root(&self, root: &Path) -> PathBuf {
+        kiana_session::continuity::work_root_for_header(root, &self.header)
+    }
 }
 
 fn directory_entries(path: &Path) -> io::Result<Vec<fs::DirEntry>> {
@@ -159,28 +210,8 @@ fn directory_entries(path: &Path) -> io::Result<Vec<fs::DirEntry>> {
     }
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::other("Expected a regular file"));
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Expected a regular file"));
-    }
-    Ok(file)
-}
-
 fn transcript_session(path: &Path) -> io::Result<Session> {
-    let mut header = String::new();
-    BufReader::new(open_regular(path)?.take(64 * 1024)).read_line(&mut header)?;
-    let header: Value = serde_json::from_str(&header)?;
+    let header = read_header(path)?;
     let id = header["id"]
         .as_str()
         .filter(|id| !id.is_empty() && header["type"] == "session")
@@ -188,6 +219,7 @@ fn transcript_session(path: &Path) -> io::Result<Session> {
     Ok(Session {
         id: id.to_owned(),
         transcript: Some(path.to_owned()),
+        header,
     })
 }
 
@@ -238,15 +270,29 @@ fn transcripts(
         &cwd.to_string_lossy(),
         &agent.to_string_lossy(),
     ));
-    let custom = std::env::var_os("KIANA_CODING_AGENT_SESSION_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            session_dir
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        });
+    let custom = session_dir.filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut files = session_files(custom.as_deref().unwrap_or(&project))?;
+    // The PM transcript lives beside the Host event journal, which is never
+    // a session. Include only the workspace's single regular transcript.
+    let homes = kiana_session::workspace_home::root(agent, custom.as_deref());
+    let home = kiana_session::workspace_home::directory(&homes, cwd)?;
+    let path = home.join("session.jsonl");
+    if path.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
+        files.push(path);
+        files.sort_by_cached_key(|path| {
+            std::cmp::Reverse(fs::metadata(path).and_then(|m| m.modified()).ok())
+        });
+    }
+    if global {
+        for entry in directory_entries(&homes)? {
+            if entry.path() != home && entry.file_type()?.is_dir() {
+                let path = entry.path().join("session.jsonl");
+                if path.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
+                    files.push(path);
+                }
+            }
+        }
+    }
     if global && custom.is_none() {
         let mut dirs = directory_entries(&agent.join("sessions"))?;
         dirs.sort_by_key(fs::DirEntry::file_name);
@@ -260,6 +306,7 @@ fn transcripts(
     Ok(files
         .iter()
         .filter_map(|path| transcript_session(path).ok())
+        .filter(|session| global || session.belongs_to(cwd))
         .collect())
 }
 
@@ -295,13 +342,26 @@ fn sessions(
     )
     .map_err(storage)?;
     if let Some(target) = options.session {
-        if let Some(index) = found.iter().position(|s| s.id == target) {
+        let local = found
+            .iter()
+            .position(|s| s.id == target && s.belongs_to(cwd));
+        if let Some(index) = local {
+            return Ok(vec![found.swap_remove(index)]);
+        }
+        let mut exact = found.iter().enumerate().filter(|(_, s)| s.id == target);
+        if let Some((index, _)) = exact.next() {
+            if exact.next().is_some() {
+                return Err(usage(
+                    "Session ID is ambiguous across projects. Specify a transcript path.",
+                ));
+            }
             return Ok(vec![found.swap_remove(index)]);
         }
         if root.join(ledger_name(target)).is_dir() {
             return Ok(vec![Session {
                 id: target.to_owned(),
                 transcript: None,
+                header: Value::Null,
             }]);
         }
     }
@@ -319,12 +379,17 @@ fn sessions(
                 found.push(Session {
                     id: id.to_owned(),
                     transcript: None,
+                    header: Value::Null,
                 });
             }
         }
     }
     if options.all {
-        let unique: BTreeMap<_, _> = found.into_iter().rev().map(|s| (s.id.clone(), s)).collect();
+        let unique: BTreeMap<_, _> = found
+            .into_iter()
+            .rev()
+            .map(|s| ((s.id.clone(), s.work_root(root)), s))
+            .collect();
         return Ok(unique.into_values().collect());
     }
     if let Some(target) = options.session {
@@ -332,7 +397,9 @@ fn sessions(
         let first = matches
             .next()
             .ok_or_else(|| (4, "Session not found; use kiana sessions list".to_owned()))?;
-        if matches.any(|session| session.id != first.id) {
+        if matches.any(|session| {
+            session.id != first.id || session.work_root(root) != first.work_root(root)
+        }) {
             return Err(usage("Session ID prefix is ambiguous"));
         }
         return Ok(vec![first]);
@@ -376,7 +443,7 @@ fn lock_ledger(directory: &Path) -> Result<Option<File>, CliError> {
 
 async fn records(root: &Path, session: &Session) -> Result<Vec<WorkEngineRecord>, CliError> {
     let name = ledger_name(&session.id);
-    let source = root.join(&name);
+    let source = session.work_root(root).join(&name);
     match fs::symlink_metadata(&source) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Err(storage("Expected a ledger directory")),
@@ -519,6 +586,24 @@ async fn execute(
         },
     );
     let config = settings.resolved();
+    if options.command == "home" {
+        let session_dir = crate::app::resolve_session_dir(None, &settings);
+        let root =
+            kiana_session::workspace_home::root(&agent, session_dir.as_deref().map(Path::new));
+        let identity = kiana_session::personal_home::load(&root).map_err(storage)?;
+        return Ok((
+            json!({
+                "schemaVersion": 1,
+                "ready": identity.is_some(),
+                "profileId": identity.as_ref().map(|profile| &profile.profile_id),
+                "createdAtMs": identity.as_ref().map(|profile| profile.created_at_ms),
+                "preferences": identity.as_ref().map(|profile| &profile.preferences),
+                "scope": "local_profile",
+                "projectTranscripts": "excluded",
+            }),
+            0,
+        ));
+    }
     let configured = config.value().get("continuity");
     let continuity = if configured.is_some() {
         ContinuityOptions::from_settings(configured).map(ContinuityOptions::with_env_overrides)
@@ -540,12 +625,26 @@ async fn execute(
         .ok_or_else(|| storage("Continuity work storage is disabled"))?
         .state_dir
         .join("work");
-    let session_dir = settings.get_session_dir();
+    let session_dir = crate::app::resolve_session_dir(None, &settings);
     let sessions = sessions(options, &root, &agent, &cwd, session_dir.as_deref())?;
+    let ambiguous = legacy_work::ambiguous_owners(
+        &agent,
+        session_dir.as_deref().map(Path::new),
+        sessions
+            .iter()
+            .map(|s| (s.id.as_str(), &s.header, s.transcript.as_deref())),
+    )
+    .map_err(storage)?;
+    let conflict =
+        |s: &Session| s.header.get("workStorageId").is_none() && ambiguous.contains(&s.id);
     if options.all {
         let mut listed = Vec::new();
         let mut skipped = Vec::new();
         for session in &sessions {
+            if conflict(session) {
+                skipped.push(json!({"sessionId": session.id, "reason": "ambiguous_legacy_owner"}));
+                continue;
+            }
             match records(&root, session).await {
                 Ok(records) => listed.push(json!({"sessionId": session.id, "works": summaries(&records, options.state)})),
                 Err((code, _)) => skipped.push(json!({"sessionId": session.id, "reason": if code == 3 { "live" } else { "corrupt" }})),
@@ -562,6 +661,9 @@ async fn execute(
         }
         return Err((4, "Session not found; use kiana sessions list".to_owned()));
     };
+    if conflict(session) {
+        return Err(storage(LEGACY_CONFLICT));
+    }
     let records = records(&root, session).await?;
     if options.command == "list" {
         return Ok((
@@ -587,7 +689,7 @@ async fn execute(
         "show" => Ok((current::show_record(record), 0)),
         "check" => Ok(check(record, options, &cwd, &agent)),
         "audit" => {
-            let store = DurableWorkStore::new(&root);
+            let store = DurableWorkStore::new(session.work_root(&root));
             let raw = export_work_audit(
                 &store,
                 &session.id,
@@ -646,6 +748,12 @@ pub(crate) async fn run(
         output.write_line_stdout(HELP);
         return 0;
     }
+    if args.first().is_some_and(|command| command == "run") {
+        return batch::run(&args[1..], settings_policy, output).await;
+    }
+    if let Some(code) = portfolio::dispatch(args, settings_policy, output).await {
+        return code;
+    }
     let options = match parse(args) {
         Ok(options) => options,
         Err((code, error)) => {
@@ -662,6 +770,13 @@ pub(crate) async fn run(
                 output.write_line_stdout(&canonical_lexical_json(&value));
             } else if options.json || options.ci {
                 output.write_line_stdout(&stringify(&value));
+            } else if options.command == "home" {
+                output.write_line_stdout(&match value["profileId"].as_str() {
+                    Some(id) => format!("Personal PM · 本机档案 {id} · 各项目独立保存会话"),
+                    None => {
+                        "本机尚未建立 Personal PM 档案。通过 kiana work 打开个人工作台。".to_owned()
+                    }
+                });
             } else if options.command == "audit" {
                 output.write_line_stdout(&format!(
                     "Audit bundle written (SHA-256 {})",
@@ -719,7 +834,7 @@ pub(crate) async fn run(
                     6 => "storage_unavailable",
                     _ => "runtime_error",
                 };
-                let detail = if code == 6 {
+                let detail = if code == 6 && !error.ends_with(LEGACY_CONFLICT) {
                     "Work ledger is corrupt, disabled, or unavailable"
                 } else {
                     &error

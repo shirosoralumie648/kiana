@@ -37,7 +37,7 @@ from tempfile import NamedTemporaryFile
 from check_gate_records import EVIDENCE_KINDS, SCHEMA_V2, SCOPES, validate_v2
 
 ROOT = Path(__file__).resolve().parent.parent
-BASE = ROOT / "docs" / "implementation" / "kiana-v1"
+BASE = ROOT / "artifacts" / "gates" / "kiana-v1"
 RECORDS = BASE / "gate-records"
 
 

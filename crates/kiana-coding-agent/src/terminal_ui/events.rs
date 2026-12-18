@@ -1,0 +1,378 @@
+//! One Kiana RPC run can contain many tool and model steps. Only
+//! agent_settled ends it. Both terminal clients share this projection,
+//! in particular its matching of request IDs to actual tool arguments.
+mod preview;
+mod requests;
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use self::preview::{file_changes, shell_command};
+pub(crate) fn turn(id: &str, status: &str) -> Value {
+    let running = status == "inProgress";
+    json!({
+        "id": id, "items": [], "itemsView": "full", "status": status,
+        "startedAt": running.then(||now_ms()/1000), "completedAt": (!running).then(||now_ms()/1000),
+        "durationMs": null, "error": null
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Events {
+    thread: String,
+    turn: String,
+    cwd: String,
+    active: bool,
+    sequence: usize,
+    text: String,
+    text_id: Option<String>,
+    tools: BTreeMap<String, Tool>,
+    pending: BTreeMap<String, Dialog>,
+    failure: Option<String>,
+    interrupted: bool,
+}
+
+struct Tool {
+    item: Value,
+    name: String,
+    args: Value,
+    output: String,
+    declined: bool,
+}
+
+enum Dialog {
+    Approval(String),
+    WorkerCommand,
+    Questions(Vec<Value>),
+    Input,
+    Select(Vec<Value>),
+    Confirm,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn content(message: &Value) -> String {
+    if let Some(text) = message["content"].as_str() {
+        return text.to_owned();
+    }
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect()
+}
+
+fn cancelled(id: &str) -> Value {
+    json!({"type":"extension_ui_response","id":id,"cancelled":true})
+}
+
+impl Events {
+    pub(crate) fn set_cwd(&mut self, cwd: &str) {
+        self.cwd = cwd.to_owned();
+    }
+
+    pub(crate) fn start(&mut self, thread: &str, turn: &str) {
+        // A Work broker request can outlive the PM turn that spawned it.
+        self.pending
+            .retain(|_, d| self.thread == thread && matches!(d, Dialog::WorkerCommand));
+        *self = Self {
+            thread: thread.to_owned(),
+            turn: turn.to_owned(),
+            active: true,
+            cwd: std::mem::take(&mut self.cwd),
+            pending: std::mem::take(&mut self.pending),
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn turn_id(&self) -> &str {
+        &self.turn
+    }
+
+    pub(crate) fn pending_ids(&self) -> Vec<String> {
+        self.pending.keys().cloned().collect()
+    }
+
+    pub(crate) fn local_result(&mut self, result: Result<String, String>) -> Vec<Value> {
+        let mut output = vec![];
+        match result {
+            Ok(text) => self.end_message(&text, &mut output),
+            Err(error) => self.failure = Some(error),
+        }
+        self.finish(&mut output);
+        output
+    }
+
+    fn notification(&self, method: &str, mut params: Value) -> Value {
+        params["threadId"] = json!(self.thread);
+        params["turnId"] = json!(self.turn);
+        json!({"method": method, "params":params})
+    }
+
+    fn item(&self, item: &Value, completed: bool) -> Value {
+        if completed {
+            self.notification(
+                "item/completed",
+                json!({"item":item,"completedAtMs":now_ms()}),
+            )
+        } else {
+            self.notification("item/started", json!({"item":item,"startedAtMs":now_ms()}))
+        }
+    }
+
+    fn agent_message(&self, id: &str, text: &str) -> Value {
+        json!({
+            "type":"agentMessage","id":id,"text":text,"phase":null,"memoryCitation":null,
+            "delivery":null,"questions":null,"moderation":null
+        })
+    }
+
+    fn append(&mut self, delta: &str, output: &mut Vec<Value>) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.text_id.is_none() {
+            self.sequence += 1;
+            let id = format!("{}-message-{}", self.turn, self.sequence);
+            output.push(self.item(&self.agent_message(&id, ""), false));
+            self.text_id = Some(id);
+        }
+        self.text.push_str(delta);
+        output.push(self.notification(
+            "item/agentMessage/delta",
+            json!({"itemId": self.text_id, "delta":delta}),
+        ));
+    }
+
+    fn end_message(&mut self, complete: &str, output: &mut Vec<Value>) {
+        if let Some(rest) = complete.strip_prefix(&self.text) {
+            self.append(rest, output);
+        }
+        if let Some(id) = self.text_id.take() {
+            let text = if complete.is_empty() {
+                &self.text
+            } else {
+                complete
+            };
+            output.push(self.item(&self.agent_message(&id, text), true));
+        }
+        self.text.clear();
+    }
+
+    fn finish(&mut self, output: &mut Vec<Value>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.end_message("", output);
+        self.pending.retain(|id, dialog| {
+            if matches!(dialog, Dialog::WorkerCommand) {
+                return true;
+            }
+            output.push(json!({"method":"serverRequest/resolved","params":{"threadId": self.thread,"requestId":id}}));
+            false
+        });
+        for (_, mut tool) in std::mem::take(&mut self.tools) {
+            tool.item["status"] = json!("failed");
+            output.push(self.item(&tool.item, true));
+        }
+        let status = if self.interrupted {
+            "interrupted"
+        } else if self.failure.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
+        let mut result = turn(&self.turn, status);
+        if let Some(message) = self.failure.take().filter(|_| !self.interrupted) {
+            let error = json!({"message":message,"codexErrorInfo":null,"additionalDetails":null,"misalignment":null});
+            output.push(self.notification("error", json!({"error":error,"willRetry":false})));
+            result["error"] = error;
+        }
+        output.push(
+            json!({"method":"turn/completed","params":{"threadId":self.thread,"turn":result}}),
+        );
+    }
+
+    pub(crate) fn fail(&mut self, message: &str) -> Vec<Value> {
+        self.failure = Some(message.to_owned());
+        let mut output = Vec::new();
+        self.finish(&mut output);
+        output
+    }
+
+    pub(crate) fn event(&mut self, event: &Value) -> Vec<Value> {
+        let mut output = Vec::new();
+        let kind = event["type"].as_str().unwrap_or_default();
+        if kind == "extension_ui_request" {
+            self.dialog(event, &mut output);
+            return output;
+        }
+        if kind == "extension_ui_closed" {
+            if let Some(id) = event["id"].as_str()
+                && self.pending.remove(id).is_some()
+            {
+                output.push(json!({"method":"serverRequest/resolved","params":{"threadId":self.thread,"requestId":id}}));
+            }
+            return output;
+        }
+        if !self.active {
+            return output;
+        }
+        match kind {
+            "response" if event["command"] == "prompt" => {
+                if event["success"] == false {
+                    return self.fail(
+                        event["error"]
+                            .as_str()
+                            .unwrap_or("Kiana rejected the prompt"),
+                    );
+                }
+                if event["data"]["disposition"] == "handled" {
+                    self.finish(&mut output);
+                }
+            }
+            "message_update" => {
+                let change = &event["assistantMessageEvent"];
+                if change["type"] == "text_delta" {
+                    self.append(change["delta"].as_str().unwrap_or_default(), &mut output);
+                }
+            }
+            "message_end" if event["message"]["role"] == "assistant" => {
+                let message = &event["message"];
+                self.end_message(&content(message), &mut output);
+                // An automatic retry may recover from a provider error.
+                self.failure = (message["stopReason"] == "error").then(|| {
+                    message["errorMessage"]
+                        .as_str()
+                        .unwrap_or("Model request failed")
+                        .to_owned()
+                });
+                self.interrupted = message["stopReason"] == "aborted";
+            }
+            "tool_execution_start" => self.start_tool(event, &mut output),
+            "tool_execution_update" => self.update_tool(event, &mut output),
+            "tool_execution_end" => self.end_tool(event, &mut output),
+            "agent_settled" => {
+                self.interrupted |= event["aborted"] == true;
+                self.finish(&mut output);
+            }
+            _ => {}
+        }
+        output
+    }
+
+    fn start_tool(&mut self, event: &Value, output: &mut Vec<Value>) {
+        let Some(id) = event["toolCallId"].as_str() else {
+            return;
+        };
+        let Some(name) = event["toolName"].as_str() else {
+            return;
+        };
+        // The scheduler emits raw input before the tool normalizes provider
+        // aliases. Match the same canonical arguments used by the policy hook.
+        let mut args = event["args"].clone();
+        let prepared = match name {
+            "edit" => kiana_tools::edit::prepare_edit_arguments(&mut args),
+            "apply_patch" => kiana_tools::prepare_apply_patch_arguments(&mut args),
+            _ => None,
+        };
+        let args = prepared.unwrap_or(args);
+        let item = if let Some(command) = shell_command(name, &args) {
+            json!({
+                "type":"commandExecution","id":id,"command":command,"cwd":self.cwd,
+                "source":"agent","status":"inProgress","pluginId":null,"scriptPath":null,
+                "processId":null,"commandActions":[{"type":"unknown","command":command}],
+                "aggregatedOutput":null,"exitCode":null,"durationMs":null
+            })
+        } else if let Some(changes) = file_changes(name, &args) {
+            json!({"type":"fileChange","id":id,"changes":changes,"status":"inProgress"})
+        } else {
+            json!({
+                "type":"dynamicToolCall","id":id,"namespace":"kiana","tool":name,
+                "status":"inProgress","arguments":args,"contentItems":null,"success":null,"durationMs":null
+            })
+        };
+        output.push(self.item(&item, false));
+        self.tools.insert(
+            id.to_owned(),
+            Tool {
+                item,
+                name: name.to_owned(),
+                args,
+                output: String::new(),
+                declined: false,
+            },
+        );
+    }
+
+    fn update_tool(&mut self, event: &Value, output: &mut Vec<Value>) {
+        let Some(id) = event["toolCallId"].as_str() else {
+            return;
+        };
+        let Some(tool) = self.tools.get_mut(id) else {
+            return;
+        };
+        if tool.item["type"] != "commandExecution" {
+            return;
+        }
+        // Shell partialResult contains the cumulative snapshot.
+        let snapshot = content(&event["partialResult"]);
+        if let Some(delta) = snapshot
+            .strip_prefix(&tool.output)
+            .filter(|d| !d.is_empty())
+        {
+            tool.output.push_str(delta);
+            output.push(self.notification(
+                "item/commandExecution/outputDelta",
+                json!({"itemId":id,"delta":delta}),
+            ));
+        }
+    }
+
+    fn end_tool(&mut self, event: &Value, output: &mut Vec<Value>) {
+        let Some(id) = event["toolCallId"].as_str() else {
+            return;
+        };
+        let Some(mut tool) = self.tools.remove(id) else {
+            return;
+        };
+        let result = &event["result"];
+        let text = content(result);
+        let success = event["isError"] != true && !tool.declined;
+        let item = &mut tool.item;
+        item["status"] = json!(if success {
+            "completed"
+        } else if tool.declined {
+            "declined"
+        } else {
+            "failed"
+        });
+        if item["type"] == "commandExecution" {
+            item["aggregatedOutput"] = json!(if text.is_empty() { tool.output } else { text });
+            item["exitCode"] = result["structuredContent"]["exit_code"].clone();
+            item["durationMs"] = event["durationMs"].clone();
+        } else if item["type"] == "dynamicToolCall" {
+            item["contentItems"] = json!([{"type":"inputText","text":text}]);
+            item["success"] = json!(success);
+            item["durationMs"] = event["durationMs"].clone();
+        }
+        output.push(self.item(item, true));
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,6 @@
 //! I-01：会话整文件重写的原子性与临时文件生命周期。
 //!
-//! 证据对应 `docs/implementation/kiana-v1/EVIDENCE-MATRIX.md` DUR-01。
+//! 证据对应 `docs/wiki/reference/implementation/EVIDENCE-MATRIX.md` DUR-01。
 //! 失败注入：把会话目录设为只读（非 root），使 `rewrite_file` 在创建临时文件时失败；
 //! 旧文件必须逐字节不变。
 

@@ -49,7 +49,7 @@ pub type RenderState = Arc<Mutex<JsonValue>>;
 ///
 /// TS: `types.ts#ToolRenderContext<TState = any, TArgs = any>`。Rust 侧**去掉泛型**：
 /// `args` 固定为 [`JsonValue`]，`state` 固定为 [`RenderState`]（见
-/// `ARCHITECTURE.md` §5.2 的偏离说明）。14 个字段名/顺序是当前稳定契约，改动需同步测试。
+/// `docs/wiki/reference/ARCHITECTURE.md` §5.2 的偏离说明）。14 个字段名/顺序是当前稳定契约，改动需同步测试。
 pub struct ToolRenderContext {
     /// 当前工具调用参数；同一 tool call 的 call/result 渲染共享。
     pub args: JsonValue,

@@ -1,3 +1,5 @@
+//! 提供会话保留、更新、沙箱等进程运行设置的访问入口。
+
 use std::path::Path;
 
 use kiana_core::paths::{PathInputOptions, normalize_path};
@@ -16,8 +18,33 @@ use super::schema::{
     DefaultProjectTrust, QuietStartup, SessionRetentionSettings, SteeringMode,
     UpdatesSettingsInput, WarningSettings,
 };
+use super::work_engagement::{WorkEngagementSettings, parse_work_engagement_settings};
 
 impl SettingsManager {
+    /// 读取用户层的 Personal PM 派工偏好。项目设置不能改变账号级路由预算。
+    pub fn get_work_engagement_settings(&self) -> WorkEngagementSettings {
+        self.get_work_engagement_settings_with_diagnostics().0
+    }
+
+    /// 读取用户层派工偏好及其诊断。
+    pub fn get_work_engagement_settings_with_diagnostics(
+        &self,
+    ) -> (WorkEngagementSettings, Vec<SettingsDiagnostic>) {
+        let state = self.read_state();
+        let raw = state.global_settings.raw.get("workEngagement");
+        let (settings, mut diagnostics) = parse_work_engagement_settings(raw);
+        for layer in state.layers.layers() {
+            if layer.source != ConfigLayerSource::User
+                && layer.value.get("workEngagement").is_some()
+            {
+                diagnostics.push(super::shell::warning(format!(
+                    "workEngagement from the {} layer is ignored. Use user settings for the Personal PM.", layer.source
+                )));
+            }
+        }
+        (settings, diagnostics)
+    }
+
     /// Read the effective session retention settings with defaults applied.
     pub fn get_session_retention_settings(&self) -> SessionRetentionSettings {
         self.with_settings(|settings| settings.session_retention.clone().unwrap_or_default())

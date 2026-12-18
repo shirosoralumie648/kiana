@@ -21,11 +21,24 @@ use tokio_util::sync::CancellationToken;
 const RETRY_LIMIT: u32 = 2;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 
-pub(super) fn resilient_stream(inner: StreamFn, output_language: Option<String>) -> StreamFn {
+type RunControl = std::sync::Arc<crate::work_engine::control::RuntimeControl>;
+
+pub(super) fn resilient_stream(
+    inner: StreamFn,
+    output_language: Option<String>,
+    control: Option<RunControl>,
+) -> StreamFn {
     std::sync::Arc::new(move |model, context, options| {
         let inner = inner.clone();
         let output_language = output_language.clone();
-        Box::pin(send(inner, model, context, options, output_language))
+        Box::pin(send(
+            inner,
+            model,
+            context,
+            options,
+            output_language,
+            control.clone(),
+        ))
     })
 }
 
@@ -36,6 +49,7 @@ async fn send(
     mut context: TranscriptContext,
     options: Option<SimpleStreamOptions>,
     output_language: Option<String>,
+    control: Option<RunControl>,
 ) -> Result<AssistantMessageEventStream, AiError> {
     let cancel = options
         .as_ref()
@@ -59,6 +73,16 @@ async fn send(
     }
 
     for attempt in 0..=RETRY_LIMIT {
+        // An in-flight provider request may finish. Its tools and the next model
+        // request both wait for Resume, including retry attempts.
+        if let Some(control) = &control {
+            drop(
+                control
+                    .wait_for_dispatch(Some(&cancel))
+                    .await
+                    .ok_or_else(cancelled)?,
+            );
+        }
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(cancelled()),

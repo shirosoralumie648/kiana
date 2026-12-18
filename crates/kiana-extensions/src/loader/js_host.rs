@@ -1,7 +1,7 @@
 //! rquickjs 宿主：`__kiana_host.*` 原语、`Function::call` 的 `This` 纪律、错误转换。
 //!
-//! 设计见 `spec/design-extension-runtime.md` §6（Node 内建与全局）、§7.3（真实 TCP）、
-//! §5.8（Intl）与 `ARCHITECTURE.md` §8 第 27、29 条。本文件是 **loader-host** 单元：
+//! 设计见 `docs/wiki/reference/spec/design-extension-runtime.md` §6（Node 内建与全局）、§7.3（真实 TCP）、
+//! §5.8（Intl）与 `docs/wiki/reference/ARCHITECTURE.md` §8 第 27、29 条。本文件是 **loader-host** 单元：
 //!
 //! - [`install_intl`]：安装 `Intl`（Segmenter/NumberFormat/DateTimeFormat）、`toLocale*`
 //!   覆盖与 `__kiana_host.segment`/`intlNumber`/`intlDate` 原语。**必须先于任何模块**（§9.2）。
@@ -4353,7 +4353,7 @@ mod intl {
     // 手写的 en-US 格式化。词粒度分段在开启时用 ICU4X 的 CJK 词典，关闭时退回
     // `unicode-segmentation` 的近似。
     //
-    // 已知偏差集中在 `spec/design-extension-runtime.md` §7.4（零填充/分隔符、词典覆盖），
+    // 已知偏差集中在 `docs/wiki/reference/spec/design-extension-runtime.md` §7.4（零填充/分隔符、词典覆盖），
     // 测试对本地化文本按“已实测一致的 locale 才比字节”处理。
     use rquickjs::Function;
     use unicode_segmentation::UnicodeSegmentation as _;

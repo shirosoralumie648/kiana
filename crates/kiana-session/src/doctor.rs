@@ -1,6 +1,6 @@
 //! `kiana doctor`：环境自检、脱敏预览与显式 ZIP 导出。
 //!
-//! TS 源：无。TS 参照实现没有总诊断命令（见 `docs/guide/troubleshooting.md`）；本模块是
+//! TS 源：无。TS 参照实现没有总诊断命令（见 `docs/wiki/user/troubleshooting.md`）；本模块是
 //! Kiana Native 新增的用户支持入口。
 //!
 //! # 为什么是只读的
@@ -330,22 +330,66 @@ async fn probe_updates_with_offline(
 }
 
 pub fn telemetry_disabled_reason(value: Option<&Value>, offline: bool) -> Option<&'static str> {
-    let telemetry_enabled = value
-        .and_then(|value| value.pointer("/telemetry/enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let otel_disabled = std::env::var("OTEL_SDK_DISABLED")
-        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
-        || std::env::var("KIANA_TELEMETRY").is_ok_and(|value| value.trim() == "0");
-    if offline || kiana_core::config::is_offline_mode_nonempty() {
+    telemetry_policy(
+        value,
+        offline || kiana_core::config::offline_override_enabled(),
+        &|name| std::env::var(name).ok(),
+    )
+}
+
+fn telemetry_policy(
+    value: Option<&Value>,
+    offline: bool,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<&'static str> {
+    use kiana_telemetry::otel::settings::{TelemetrySettings, export_enabled, recording_enabled};
+    let flag = |key| value.and_then(|v| v.pointer(key)).and_then(Value::as_bool);
+    // Use the exporter’s actual environment parser, including explicit
+    // opt-outs and unrecognized KIANA_TELEMETRY values.
+    let settings = TelemetrySettings {
+        offline: offline || flag("/telemetry/offline").unwrap_or(false),
+        ..Default::default()
+    };
+    if settings.offline
+        || !export_enabled(&settings, &|key| {
+            if key == "KIANA_OFFLINE" {
+                env(key)
+            } else {
+                None
+            }
+        })
+    {
         Some("offline")
-    } else if otel_disabled {
+    } else if !recording_enabled(&settings, env) {
         Some("environment")
-    } else if !telemetry_enabled {
+    } else if flag("/telemetry/enabled") == Some(false) {
         Some("settings")
     } else {
         None
     }
+}
+
+#[test]
+fn telemetry_diagnosis_matches_exporter_switches() {
+    for (name, value, expected) in [
+        ("OTEL_SDK_DISABLED", "1", Some("environment")),
+        ("OTEL_SDK_DISABLED", "on", Some("environment")),
+        ("KIANA_TELEMETRY", "false", Some("environment")),
+        ("KIANA_TELEMETRY", "unknown", Some("environment")),
+        ("KIANA_OFFLINE", "0", None),
+        ("KIANA_OFFLINE", "yes", Some("offline")),
+        ("KIANA_TELEMETRY", "true", None),
+    ] {
+        assert_eq!(
+            telemetry_policy(None, false, &|key| (key == name).then(|| value.to_owned())),
+            expected
+        );
+    }
+    let settings = serde_json::json!({"telemetry":{"offline":true}});
+    assert_eq!(
+        telemetry_policy(Some(&settings), false, &|_| None),
+        Some("offline")
+    );
 }
 
 pub fn classify_telemetry(

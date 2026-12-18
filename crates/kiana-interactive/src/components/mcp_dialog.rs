@@ -19,8 +19,7 @@
 //!
 //! # 数据源（为什么不调用 `kiana mcp list --json`）
 //!
-//! 设计文档 `docs/history/porting/tui-panels-design.md` §5.2 已明确：**不在 TUI 面板里
-//! 调用 `kiana mcp list --json`**。该命令会为每台服务器建立一次性连接（stdio 子进程、
+//! **不在 TUI 面板里调用 `kiana mcp list --json`**。该命令会为每台服务器建立一次性连接（stdio 子进程、
 //! HTTP 请求、OAuth 刷新），失败时以退出码 1 结束，而且与活会话的连接状态重复。
 //!
 //! 本组件改用两条已有的公开 API：
@@ -244,7 +243,8 @@ impl McpDialogSnapshot {
         }
     }
 
-    pub(crate) fn load_for_inspection(options: LoadMcpConfigOptions) -> Self {
+    /// Read the configuration for a standalone inspection dialog.
+    pub fn load_for_inspection(options: LoadMcpConfigOptions) -> Self {
         let mut snapshot = Self::load(options);
         for path in [&snapshot.global_config, &snapshot.project_config]
             .into_iter()
@@ -600,7 +600,8 @@ impl McpDialog {
         dialog
     }
 
-    pub(crate) fn configuration_only(options: McpDialogOptions) -> Self {
+    /// Show configuration without connecting to any servers.
+    pub fn configuration_only(options: McpDialogOptions) -> Self {
         let mut dialog = Self::new(options);
         dialog.configuration_only = true;
         dialog

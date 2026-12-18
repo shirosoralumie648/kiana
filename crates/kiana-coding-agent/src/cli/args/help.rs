@@ -1,3 +1,5 @@
+//! 按帮助模板排版内置与扩展选项。列宽按 UTF-16 单元补齐，输出风格由调用方选择。
+
 use crate::cli::setup::{Output, Style};
 use kiana_ext_api::types::{ExtensionFlag, FlagType};
 
@@ -97,7 +99,7 @@ pub fn help_text_with_style(extension_flags: Option<&[ExtensionFlag]>, style: St
 
 /// `printHelp(extensionFlags?)`：经进程 [`Output`] 写出帮助（单次 `console.log`）。
 ///
-/// 签名与 spec/ca-cli.md §A.3 冻结契约一致（`Option<&[ExtensionFlag]>`）；需要捕获输出
+/// 签名与 docs/wiki/reference/spec/ca-cli.md §A.3 冻结契约一致（`Option<&[ExtensionFlag]>`）；需要捕获输出
 /// 的调用方用 [`print_help_with_output`]。本函数内部固定使用 [`Output::process`]（真实
 /// stdout；被 `output_guard` 接管时写 stderr），不会使用调用方自己的 `Output` 句柄。
 pub fn print_help(extension_flags: Option<&[ExtensionFlag]>) {

@@ -1,5 +1,5 @@
 {
-  "note": "formUrlencoded / atobSamples 由 Node 26 生成。credentials 按冻结的 Rust Credential 序列化顺序（access、refresh、expires、extra）书写：auth/types.rs 已把 access-first 记录为 spec/ai-auth.md §4.1 示例形态（有意优先于 TS 的插入序）。TS 的 anthropic/meta/github-copilot 以 refresh 开头，因此这里的 github-copilot 条目是 Rust 形态，不是 TS 的逐字节快照。",
+  "note": "formUrlencoded / atobSamples 由 Node 26 生成。credentials 按冻结的 Rust Credential 序列化顺序（access、refresh、expires、extra）书写：auth/types.rs 已把 access-first 记录为 docs/wiki/reference/spec/ai-auth.md §4.1 示例形态（有意优先于 TS 的插入序）。TS 的 anthropic/meta/github-copilot 以 refresh 开头，因此这里的 github-copilot 条目是 Rust 形态，不是 TS 的逐字节快照。",
   "formUrlencoded": [
     {
       "pairs": [

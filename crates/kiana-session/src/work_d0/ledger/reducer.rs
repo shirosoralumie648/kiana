@@ -1,3 +1,5 @@
+//! 依据账本快照计算下一版 Work。先校验所有者、分离状态和修订号，成功后才更新日志游标。
+
 use super::*;
 use kiana_session_core::work_protocol::commands::WorkCommand;
 
@@ -33,6 +35,8 @@ pub(super) fn reduce(
         authorize(request, &state.owner, state.detached)?;
     }
     let actual = current.map_or(WorkRevision::ZERO, |state| state.revision);
+    // 请求与本次提交声明的版本不同属于输入矛盾。只有实际账本已前进时，
+    // 调用方才能通过重新读取快照判断是否仍要提交。
     if request.expected != expected {
         return Err(CommitError::InvalidChange(
             "request and commit revisions differ".into(),
@@ -156,6 +160,36 @@ fn apply_change(state: &mut WorkLedgerV3, change: &LedgerChange) -> Result<(), C
                     "audit event must be non-empty".into(),
                 ));
             }
+        }
+        LedgerChange::RecordVerificationOutcome {
+            candidate,
+            intent,
+            record,
+            ..
+        } => {
+            if state.lifecycle != WorkLifecycleV3::Submitted || state.active_run.is_some() {
+                return Err(CommitError::InvalidTransition(
+                    "verification outcome requires a submitted work with no active run".into(),
+                ));
+            }
+            let projection = evaluate_acceptance_transition(
+                &state.work_uid,
+                candidate,
+                *intent,
+                record,
+                WriteAuthoritySource::IndependentVerifier,
+            )
+            .map_err(|error| CommitError::InvalidTransition(error.to_string()))?;
+            state.lifecycle = match projection {
+                LifecycleProjection::Accepted => WorkLifecycleV3::Accepted,
+                LifecycleProjection::Rejected => WorkLifecycleV3::Rejected,
+                LifecycleProjection::ConflictEscalated => {
+                    WorkLifecycleV3::NeedsManualReconciliation
+                }
+                LifecycleProjection::UserAcceptedUnverified { .. } => {
+                    WorkLifecycleV3::UserAcceptedUnverified
+                }
+            };
         }
         LedgerChange::CreateWork { .. } => unreachable!(),
     }

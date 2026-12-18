@@ -107,9 +107,7 @@ impl WorkProject {
                 .map_err(|error| invalid(format!("worker change request: {error}")))?;
             self.request_worker_change(id, request)?;
         } else {
-            let mut state = self.0.state.borrow_mut();
-            state.budget.refresh(&self.0.fleet)?;
-            self.persist(&state)?;
+            self.save_worker_budget()?;
         }
         Ok((snapshot, read))
     }
@@ -149,6 +147,16 @@ impl WorkProject {
     ) -> Result<(), WorkProjectError> {
         let mut active = ActiveFleetAgents::new(self.0.fleet.clone(), ids.to_vec());
         hold.commit(ids.iter().copied().zip(charters))?;
+        for &id in ids {
+            let project = self.downgrade();
+            self.0.fleet.on_terminal(id, move || {
+                // A first-pass winner, timeout or cancellation may drop the
+                // collector. The durable hold remains conservative on I/O failure.
+                if let Some(project) = project.upgrade() {
+                    let _ = project.save_worker_budget();
+                }
+            })?;
+        }
         if self.dispatch_revision()? != revision {
             return Err(blocked("Work plan changed while admitting workers"));
         }
@@ -231,6 +239,7 @@ impl WorkProject {
                     .collect::<Vec<_>>(),
             ),
         );
+        request.work_uid = Some(self.0.work.clone());
         request.overrides.write_scope = Some(scope);
         request.isolation = package.isolation;
         request.charter = Some(charter);

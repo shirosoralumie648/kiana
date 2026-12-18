@@ -1,8 +1,8 @@
 //! Live Work run controls and the execution state behind them.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::{RwLock, RwLockReadGuard, watch};
 
 use kiana_agent_core::{agent::WeakAgent, types::AgentMessage};
 use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
@@ -33,7 +33,9 @@ static RUN_CONTROLS: LazyLock<Mutex<HashMap<RunKey, Arc<RuntimeControl>>>> =
 
 pub(crate) struct RuntimeControl {
     cancel: CancellationToken,
-    paused: AtomicBool,
+    paused: watch::Sender<bool>,
+    // A pause commit excludes actual dispatch, including the gap before the flag changes.
+    dispatch: RwLock<()>,
     steering: Mutex<Steering>,
 }
 
@@ -69,7 +71,8 @@ impl WorkRuntime {
         }
         let control = Arc::new(RuntimeControl {
             cancel,
-            paused: AtomicBool::new(false),
+            paused: watch::channel(false).0,
+            dispatch: RwLock::new(()),
             steering: Mutex::default(),
         });
         controls.insert(key.clone(), Arc::clone(&control));
@@ -83,7 +86,7 @@ impl WorkRuntime {
 
     /// Runners consult this at scheduling boundaries before starting more work.
     pub fn is_paused(&self) -> bool {
-        self.1.paused.load(Ordering::Acquire)
+        *self.1.paused.borrow()
     }
 }
 
@@ -100,6 +103,31 @@ impl Drop for WorkRuntime {
 }
 
 impl RuntimeControl {
+    pub(crate) async fn wait_for_dispatch(
+        &self,
+        signal: Option<&CancellationToken>,
+    ) -> Option<RwLockReadGuard<'_, ()>> {
+        let mut paused = self.paused.subscribe();
+        let signal = signal.unwrap_or(&self.cancel);
+        loop {
+            let permit = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                _ = signal.cancelled() => return None,
+                permit = self.dispatch.read() => permit,
+            };
+            if !*paused.borrow_and_update() {
+                return Some(permit);
+            }
+            drop(permit);
+            tokio::select! {
+                _ = self.cancel.cancelled() => return None,
+                _ = signal.cancelled() => return None,
+                _ = paused.changed() => {}
+            }
+        }
+    }
+
     pub(crate) fn find(session: &str, work: WorkId, run: &RunId) -> Option<Arc<Self>> {
         Self::find_key(session, RuntimeWork::Legacy(work), run)
     }
@@ -184,7 +212,7 @@ impl WorkEngine {
                 .ok_or_else(|| {
                     WorkEngineError::State("Work Run already has a runtime attached.".into())
                 })?;
-        runtime.1.paused.store(control.paused, Ordering::Release);
+        runtime.1.paused.send_replace(control.paused);
         if control.cancel_run.as_deref() == Some(run.0.as_str()) {
             runtime.1.cancel.cancel();
         }
@@ -253,11 +281,32 @@ impl WorkEngine {
                 "a tool call is executing".into(),
             ));
         }
-        if command == WorkCommand::RunSteer && runtime.is_none() {
+        let active = work.current.as_ref().map_or_else(
+            || {
+                work.legacy
+                    .as_ref()
+                    .is_some_and(|w| w.active_run().is_some())
+            },
+            |w| w.active_run.is_some(),
+        );
+        let scheduling = matches!(command, WorkCommand::RunPause | WorkCommand::RunResume);
+        if (command == WorkCommand::RunSteer || (active && scheduling)) && runtime.is_none() {
             return Err(CommitError::InvalidTransition(
                 "the Work Run is not attached to this host".into(),
             ));
         }
+        let dispatch = if scheduling {
+            runtime
+                .as_ref()
+                .map(|control| {
+                    control.dispatch.try_write().map_err(|_| {
+                        CommitError::InvalidTransition("a tool call is executing".into())
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let at_ms = change.at_ms;
         let steering = (command == WorkCommand::RunSteer)
             .then(|| {
@@ -271,17 +320,18 @@ impl WorkEngine {
             .commit_control_record(&store, &session_id, work, change)
             .await?;
         self.session.invalidate_work_control_scope();
-        if let Some(runtime) = runtime {
+        if let Some(runtime) = &runtime {
             if command == WorkCommand::RunCancel {
                 runtime.cancel.cancel();
             } else if matches!(command, WorkCommand::RunPause | WorkCommand::RunResume) {
                 runtime
                     .paused
-                    .store(command == WorkCommand::RunPause, Ordering::Release);
+                    .send_replace(command == WorkCommand::RunPause);
             } else if let Some(message) = steering {
                 runtime.steer(message, at_ms);
             }
         }
+        drop(dispatch);
         if command == WorkCommand::ContextRecompile
             && self
                 .active_work_uid()
@@ -358,5 +408,37 @@ impl WorkEngine {
                 .await
                 .map(Some)
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_blocks_dispatch_until_resume_and_cancel_wakes_waiters() {
+        let token = CancellationToken::new();
+        let run = WorkRuntime::register(
+            "dispatch-test",
+            WorkId(4),
+            &RunId::new("dispatch"),
+            token.clone(),
+        )
+        .unwrap();
+        run.1.paused.send_replace(true);
+        let wait = run.1.wait_for_dispatch(None);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut wait)
+                .await
+                .is_err()
+        );
+        run.1.paused.send_replace(false);
+        let permit = wait.await.unwrap();
+        assert!(run.1.dispatch.try_write().is_err());
+        drop(permit);
+        run.1.paused.send_replace(true);
+        token.cancel();
+        assert!(run.1.wait_for_dispatch(None).await.is_none());
     }
 }

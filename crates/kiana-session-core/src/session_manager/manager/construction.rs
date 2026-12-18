@@ -5,7 +5,7 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 
-use super::super::discovery::{default_agent_dir, read_session_header, resolve_session_dir};
+use super::super::discovery::{read_session_header, resolve_session_dir};
 use super::super::js::now_iso_string;
 use super::super::jsonl::load_stored_entries_from_file;
 use super::super::migration::{migrate_stored_to_current_version, stored_session_version};
@@ -13,8 +13,8 @@ use super::super::paths::{current_dir_string, path_dirname, path_join, resolve_p
 use super::super::stored_entry::StoredFileEntry;
 use super::super::{
     CURRENT_SESSION_VERSION, FileEntry, NewSessionOptions, SessionHeader, SessionManagerError,
-    SessionTypeMarker, assert_valid_session_id, create_session_id, entry_json_string,
-    find_most_recent_session, get_default_session_dir_path, node_fs_error,
+    SessionTypeMarker, assert_valid_session_id, create_session_id, find_most_recent_session,
+    node_fs_error,
 };
 use super::persistence::{SessionFileIdentity, stat_session_file, sync_parent_dir};
 use super::{LeafPointer, SessionManager};
@@ -81,8 +81,7 @@ impl SessionManager {
     /// （会递归创建目录）；显式目录只做归一化，目录创建由构造函数完成。`options.id` 先经
     /// `assert_valid_session_id` 校验，非法时返回 `InvalidSessionId`。
     ///
-    /// 返回时**尚未写盘**：只有出现 user/assistant 消息后才会创建文件（见
-    /// `persist_last_entry`）。目录创建失败按 Node fs 文案返回 `Io`。
+    /// 返回时尚未写盘。首条 user/assistant 消息或持久化 Work 所属会话时才创建文件。目录创建失败按 Node fs 文案返回 `Io`。
     ///
     /// TS: session-manager.ts#SessionManager.create
     pub fn create(
@@ -101,7 +100,7 @@ impl SessionManager {
     ///   时回退为全量流式加载，并用首条记录作为 header（超大 header/前缀的旧文件仍可打开）；
     /// - cwd 优先级：`cwd_override` > header 的 `cwd`（仅当是字符串）> 进程当前目录；
     /// - `session_dir` 为空/缺省时取文件所在目录（`dirname`）；
-    /// - 文件不存在时按该路径新建会话，同样延迟到首条对话消息才落盘；存在但不是合法会话
+    /// - 文件不存在时按该路径新建会话，首条对话消息或建立 Work 归属时落盘；存在但不是合法会话
     ///   （非空且无合法 header）返回 `InvalidSessionFile`，原文件不被修改；
     /// - 加载中若发生 v1/v2 迁移，会立即覆盖重写该文件。
     ///
@@ -156,20 +155,13 @@ impl SessionManager {
 
     /// `SessionManager.continueRecent(cwd, sessionDir?)`。
     ///
-    /// 打开 `session_dir` 中最近的会话；没有可用会话时新建。`session_dir` 缺省时使用默认
-    /// 目录并按默认规则检索（目录名本身已编码 cwd，不再过滤）。显式指定且该目录不等于
-    /// cwd 的默认目录时，额外要求 header 的 cwd 解析后与本 cwd 相等，避免共享目录里混入
-    /// 其它项目的会话。错误：目录解析/创建失败。
-    ///
-    /// TS: session-manager.ts#SessionManager.continueRecent
+    /// 只打开会话头声明当前 cwd 的最新会话。默认目录名是有损编码，也需核实归属。
     pub fn continue_recent(
         cwd: &str,
         session_dir: Option<&str>,
     ) -> Result<Self, SessionManagerError> {
         let dir = resolve_session_dir(cwd, session_dir)?;
-        let filter_cwd =
-            session_dir.is_some() && dir != get_default_session_dir_path(cwd, &default_agent_dir());
-        let most_recent = find_most_recent_session(&dir, filter_cwd.then_some(cwd));
+        let most_recent = find_most_recent_session(&dir, Some(cwd));
         Self::new(cwd, &dir, most_recent.as_deref(), true, None, None)
     }
 
@@ -195,23 +187,8 @@ impl SessionManager {
     ///
     /// 从另一个会话文件 fork 出新会话（例如把会话迁到另一个项目目录）。
     ///
-    /// 源文件必须非空（否则 `ForkEmptyOrInvalid`）；没有合法 header 的源文件同样返回
-    /// `ForkEmptyOrInvalid`——`load_stored_entries_from_file` 只在首个成功解析的真值条目
-    /// 是合法 header 时才返回非空 `Vec`，所以下面的 `ForkNoHeader` 分支在当前加载器下
-    /// 不可达，只是防御性映射（加载器语义改变时才可能触发）。新文件写在目标目录下，文件名
-    /// `{ISO 时间戳，:/. 替换为 -}_{id}.jsonl`，以 `create_new` 打开，绝不覆盖已有文件。
-    /// 新 header 的 `cwd` 为 `target_cwd`、`parentSession` 为解析后的源路径；源文件的
-    /// 所有非 header 条目经原始对象逐字回放（未知字段与键序保留）。
-    ///
-    /// `options.id` 非法时返回 `InvalidSessionId`。源文件读失败、目标目录创建失败或写新文件
-    /// 失败都会以 `Io` 上抛：目录创建与 `create_new` 打开用 `node_fs_error` 重建为 Node
-    /// 风格（`create_new` 的冲突是 `EEXIST`）；源文件的 `File::open`/读取与写新文件时的
-    /// `BufWriter` 写入经 `?` 原样包装，保留 Rust 原始 `io::Error` 文案（源文件末尾补换行
-    /// 的追加打开仍用 Node 文案）。
-    /// 返回的 manager 指向已写好的新文件；后续 `load_entries` 会重建索引（并把 `flushed`
-    /// 置为 true）。
-    ///
-    /// TS: session-manager.ts#SessionManager.forkFrom
+    /// 先按原版本在内存迁移副本，再替换会话头。新文件在目标目录完成写入与刷盘后
+    /// 才排他发布，源文件保持不变。未知字段沿用原始 JSON 对象。
     pub fn fork_from(
         source_path: &str,
         target_cwd: &str,
@@ -220,7 +197,7 @@ impl SessionManager {
     ) -> Result<Self, SessionManagerError> {
         let resolved_source_path = resolve_path_default(source_path);
         let resolved_target_cwd = resolve_path_default(target_cwd);
-        let source_entries = load_stored_entries_from_file(&resolved_source_path)?;
+        let mut source_entries = load_stored_entries_from_file(&resolved_source_path)?;
         if source_entries.is_empty() {
             return Err(SessionManagerError::ForkEmptyOrInvalid {
                 path: resolved_source_path,
@@ -252,13 +229,12 @@ impl SessionManager {
             cwd: Some(resolved_target_cwd.clone()),
             parent_session: Some(resolved_source_path),
         };
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&new_session_file)
+        migrate_stored_to_current_version(&mut source_entries);
+        let mut staged = tempfile::NamedTempFile::new_in(&dir)
             .map_err(|error| node_fs_error(error, "open", &new_session_file))?;
-        let mut writer = std::io::BufWriter::new(file);
-        writer.write_all(entry_json_string(&FileEntry::Header(new_header)).as_bytes())?;
+        let mut writer = std::io::BufWriter::new(staged.as_file_mut());
+        let header = StoredFileEntry::session_header(new_header, options.id.is_some());
+        writer.write_all(header.json_string().as_bytes())?;
         writer.write_all(b"\n")?;
         for entry in &source_entries {
             if entry.kind() != "session" {
@@ -269,6 +245,9 @@ impl SessionManager {
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
+        staged
+            .persist_noclobber(&new_session_file)
+            .map_err(|error| node_fs_error(error.error, "open", &new_session_file))?;
         sync_parent_dir(Path::new(&new_session_file));
         Self::new(
             &resolved_target_cwd,
@@ -283,8 +262,8 @@ impl SessionManager {
     ///
     /// 文件存在时：加载并在需要时迁移；空文件会用**新会话 id** 初始化、立即写入 header 并
     /// 置 `flushed = true`；非空但解析不出 header 的文件返回 `InvalidSessionFile`，原文件
-    /// 不被修改。文件不存在时：按该路径新建会话（`flushed` 保持 false），同样延迟到首条
-    /// 对话消息才写盘。
+    /// 不被修改。文件不存在时：按该路径新建会话（`flushed` 保持 false），在首条对话消息或
+    /// 建立 Work 归属时写盘。
     ///
     /// TS: session-manager.ts#SessionManager.setSessionFile
     pub fn set_session_file(&mut self, session_file: &str) -> Result<(), SessionManagerError> {
@@ -298,7 +277,7 @@ impl SessionManager {
     ///   `flushed = true`（`session_file` 仍是调用方给出的显式路径，而不是 `new_session`
     ///   按 session_dir 生成的新文件名）；否则返回 `InvalidSessionFile`（不修改文件）；
     /// - 文件存在、解析结果非空：`load_entries`（可能触发迁移重写），置 `flushed = true`；
-    /// - 文件不存在：新建会话并保留显式路径，`flushed` 保持 false（首条对话消息才落盘）。
+    /// - 文件不存在：新建会话并保留显式路径，`flushed` 保持 false（首条对话消息或建立 Work 归属时落盘）。
     ///
     /// `preloaded_file_entries` 由 `open` 在 header 扫描超限时传入，避免二次全量读取。
     fn set_session_file_internal(
@@ -374,7 +353,10 @@ impl SessionManager {
             cwd: Some(self.cwd.clone()),
             parent_session: options.parent_session.clone(),
         };
-        self.file_entries = vec![StoredFileEntry::new(FileEntry::Header(header))];
+        self.file_entries = vec![StoredFileEntry::session_header(
+            header,
+            self.persist && options.id.is_some(),
+        )];
         self.by_id.clear();
         self.other_index_keys.clear();
         self.undefined_index_key = false;

@@ -38,7 +38,7 @@
 //! # 注意事项
 //!
 //! - `verifier` 是秘密，不要写日志。多数流程只在 token 兑换请求体里提交它；例外是
-//!   Anthropic，它把 `verifier` 同时用作 `state` 放进授权 URL（spec/ai-auth.md §2.10）。
+//!   Anthropic，它把 `verifier` 同时用作 `state` 放进授权 URL（docs/wiki/reference/spec/ai-auth.md §2.10）。
 //! - 本模块不检查 verifier 的字符集（值由本模块自己生成），也不提供 RFC 7636 的 `plain`
 //!   方法——服务端与客户端都固定使用 S256。
 //! - [`base64url_encode`] 还是本 crate 外唯一被使用的函数：`kiana-extensions::builtins` 的
@@ -50,14 +50,14 @@ use sha2::{Digest, Sha256};
 ///
 /// `generate_pkce` 的返回值，构造后不再变化。两个字段都是 43 字符的 base64url（见模块
 /// 文档的不变量）；调用方通常把 `challenge` 发给授权端点、把 `verifier` 留给 token 兑换，
-/// 例外是 Anthropic 把 `verifier` 同时当作 `state` 发给授权端点（spec/ai-auth.md §2.10）。
+/// 例外是 Anthropic 把 `verifier` 同时当作 `state` 发给授权端点（docs/wiki/reference/spec/ai-auth.md §2.10）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pkce {
     /// 43 字符的 base64url（32 字节随机数，无填充）。
     ///
     /// 秘密值：多数流程的授权请求里只出现 `challenge`，这个字段只在兑换 token 时提交给
     /// 服务端；例外是 Anthropic，它把 `verifier` 同时用作 `state` 放进授权 URL
-    /// （spec/ai-auth.md §2.10）。任何情况下都不要写日志。
+    /// （docs/wiki/reference/spec/ai-auth.md §2.10）。任何情况下都不要写日志。
     pub verifier: String,
     /// `base64url(SHA-256(verifier))`，43 字符。
     ///

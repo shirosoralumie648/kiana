@@ -106,6 +106,42 @@ async fn offline_or_missing_endpoint_prevents_reporting() {
 }
 
 #[tokio::test]
+async fn runtime_explains_install_policy_without_exposing_the_service_address() {
+    let mock = service(200, 1).await;
+    for (endpoint, offline, switch, expected) in [
+        (true, None, "on", "allowed"),
+        (true, Some("0"), "on", "offline"),
+        (false, None, "on", "no_endpoint"),
+        (true, None, "0", "disabled"),
+    ] {
+        let workspace = Workspace::new();
+        let mut command = workspace.command();
+        command
+            .args(["--app", "agent", "-p", "/status --runtime --json"])
+            .env_remove("KIANA_OFFLINE")
+            .env("KIANA_TELEMETRY", switch)
+            .env("KIANA_SKIP_VERSION_CHECK", "1");
+        if endpoint {
+            command.env("KIANA_API_BASE_URL", mock.uri());
+        }
+        if let Some(offline) = offline {
+            command.env("KIANA_OFFLINE", offline);
+        }
+        let result = tokio::task::spawn_blocking(move || run(&mut command))
+            .await
+            .unwrap();
+        code(&result, 0);
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(!output.contains(&mock.uri()));
+        let status = kiana_json::parse(&output).unwrap();
+        assert_eq!(status["telemetry"]["installReportPolicy"], expected);
+        assert_eq!(status["telemetry"]["attributionEnabled"], switch == "on");
+        assert_eq!(workspace.agent.join(STAMP).exists(), expected == "allowed");
+    }
+    mock.verify().await;
+}
+
+#[tokio::test]
 async fn embedded_offline_skips_report_without_mutating_environment() {
     const CHILD: &str = "KIANA_TEST_EMBEDDED_OFFLINE_CHILD";
     if std::env::var_os(CHILD).is_some() {

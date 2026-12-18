@@ -109,25 +109,18 @@ impl TouchEvents {
                                 .raw("tools")
                                 .and_then(|tools| tools["read"]["lineNumbers"].as_bool())
                                 .unwrap_or(true),
-                        worker: Some(display_field(args, "worker").unwrap_or_else(|| {
-                            if parent_tool_call_id.is_some() {
-                                "Subagent".into()
-                            } else {
-                                "Agent".into()
-                            }
-                        })),
-                        step_label: display_field(args, "step_label").or_else(|| {
-                            session
-                                .plan_state()
-                                .steps
-                                .into_iter()
-                                .find(|step| step.status == PlanStepStatus::InProgress)
-                                .map(|step| step.step.chars().take(128).collect())
+                        worker: Some(if parent_tool_call_id.is_some() {
+                            "Subagent".into()
+                        } else {
+                            "Agent".into()
                         }),
-                        decision_id: self
-                            .approvals
-                            .remove(tool_call_id)
-                            .or_else(|| display_field(args, "decision_id")),
+                        step_label: session
+                            .plan_state()
+                            .steps
+                            .into_iter()
+                            .find(|step| step.status == PlanStepStatus::InProgress)
+                            .map(|step| step.step.chars().take(128).collect()),
+                        decision_id: self.approvals.remove(tool_call_id),
                     },
                 );
             }
@@ -314,13 +307,6 @@ fn patch_range(header: &str) -> Option<(u64, u64)> {
     Some((start, start.saturating_add(count - 1)))
 }
 
-fn display_field(args: &Value, key: &str) -> Option<String> {
-    args[key]
-        .as_str()
-        .filter(|text| !text.is_empty() && text.len() <= 128)
-        .map(str::to_owned)
-}
-
 fn requested_range(args: &Value) -> Option<(u64, u64)> {
     let start = args["start_line"]
         .as_u64()
@@ -356,95 +342,5 @@ fn edit_conflict(result: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::context_feed::ContextFeed;
-    use super::*;
-    use kiana_ai::types::Usage;
-    use kiana_session::cockpit_projection::ContextXRay;
-
-    #[test]
-    fn read_evidence_uses_the_line_returned_by_the_tool() {
-        let result = serde_json::json!({"content": [{"type": "text", "text": "42\tobserved contents\n43\tnext line"}]});
-        assert_eq!(observed_read_line(&result), Some(42));
-        let stub = serde_json::json!({"content": [{"type": "text", "text": "File unchanged since last read"}]});
-        assert_eq!(observed_read_line(&stub), None);
-    }
-
-    #[test]
-    fn cockpit_payloads_are_available_in_the_local_replay() {
-        let root = std::env::temp_dir().join(format!("kiana-cockpit-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let ide = Ide::new(&root).unwrap();
-        std::fs::write(root.join("tracked.txt"), "contents\n").unwrap();
-        let feed = EventFeed::default();
-        let pending = Pending {
-            scope: TouchScope {
-                space_id: ide.default_space_id().to_owned(),
-                work_uid: Some("work-1".into()),
-                run_id: "run-1".into(),
-            },
-            path: "tracked.txt".into(),
-            cwd: root.to_string_lossy().into_owned(),
-            tool: "write".into(),
-            end_line: Some(1),
-            read_range: None,
-            numbered_read: false,
-            worker: Some("worker-a".into()),
-            step_label: Some("Update fixture".into()),
-            decision_id: Some("decision-1".into()),
-        };
-        let observed = pending.finish(&ide, &Value::Null, false, &feed).unwrap();
-        assert_eq!(
-            serde_json::to_value(observed).unwrap(),
-            serde_json::json!({"path": "tracked.txt", "start_line": 1})
-        );
-        let model = kiana_ai::types::Model {
-            context_window: Some(4096),
-            ..Default::default()
-        };
-        let view = ContextXRay::from_request(
-            &kiana_agent_core::AgentContext {
-                messages: Vec::new(),
-                tools: None,
-            },
-            &model,
-        );
-        let mut context = ContextFeed::default();
-        let space_id = ide.default_space_id();
-        context.prepare(view.clone());
-        context.publish_prepared(&[], space_id, &feed);
-        context.finish(
-            &Usage {
-                input: 1,
-                cache_read: 3,
-                ..Usage::default()
-            },
-            space_id,
-            &feed,
-        );
-        context.prepare(view);
-        context.publish_prepared(&[], space_id, &feed);
-        let events = feed.latest_page(10).events;
-        let frame = |index: usize| {
-            let frame = super::super::super::local_event(&events[index]).unwrap();
-            crate::daemon::assert_local_ide_event_contract(&frame);
-            frame
-        };
-        assert_eq!(frame(0)["type"], "workspace.fs_changed");
-        let touch = frame(1);
-        assert_eq!(touch["type"], "cockpit.file_touch");
-        assert_eq!(touch["touch"], "modified");
-        assert_eq!(touch["hunks"][0]["decision_id"], "decision-1");
-        assert!(touch.get("data").is_none());
-        assert_eq!(frame(2)["type"], "cockpit.context_xray");
-        assert_eq!(frame(2)["space_id"], space_id);
-        assert_eq!(
-            frame(3)["system_prompt_layers"].as_array().unwrap().len(),
-            7
-        );
-        assert_eq!(frame(3)["cache_hit_ratio"], 0.75);
-        assert_eq!(frame(2)["context_revision"], frame(3)["context_revision"]);
-        assert_eq!(frame(4)["cache_hit_ratio"], 0.0);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+#[path = "cockpit_events/tests.rs"]
+mod tests;

@@ -1,8 +1,8 @@
-//! `packages/agent/test/proxy.test.ts`（4 个 `it`）的移植，外加 spec/agent-codemode.md §4.1
+//! `packages/agent/test/proxy.test.ts`（4 个 `it`）的移植，外加 docs/wiki/reference/spec/agent-codemode.md §4.1
 //! 线协议（请求形状、非 2xx 文案、UTF-8 流式解码、取消）的补充用例。
 //!
 //! TS 用 `vi.stubGlobal("fetch", ...)` 顶替网络；Rust 侧 `stream_proxy` 直接走 reqwest
-//! （`ARCHITECTURE.md` §8 第 18 条），所以这里用真实的本地 HTTP 服务器：
+//! （`docs/wiki/reference/ARCHITECTURE.md` §8 第 18 条），所以这里用真实的本地 HTTP 服务器：
 //! `wiremock` 覆盖普通响应与请求断言，原始 TCP 服务器覆盖“分片到达/中途取消”。
 
 use std::time::{Duration, Instant};

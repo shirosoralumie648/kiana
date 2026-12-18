@@ -1,3 +1,5 @@
+//! 仅为限定工作区内的单个内置读取请求评估限时授权资格。
+
 use super::{PermissionRequest, SubagentPermissionContext};
 
 impl SubagentPermissionContext {

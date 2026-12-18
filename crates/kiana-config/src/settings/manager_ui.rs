@@ -1,3 +1,5 @@
+//! 合成工作台、粘贴及显示选项，保留需要回报给界面的配置诊断。
+
 use serde_json::Value;
 
 use super::defaults::SETTINGS_DEFAULTS;

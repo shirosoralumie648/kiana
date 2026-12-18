@@ -1,3 +1,5 @@
+//! 提供按键路径查询、更新和删除设置的入口。通过文件指纹检查读写之间是否有外部修改。
+
 use std::path::Path;
 
 use serde_json::Value;
@@ -275,6 +277,11 @@ impl SettingsManager {
         if path[0] == "hookTrust" && scope != SettingsScope::Global && value.is_some() {
             return Err(SettingsValueError::new(
                 "hook_trust_in_project_layer_ignored: Only user settings can approve hooks.",
+            ));
+        }
+        if path[0] == "workEngagement" && scope != SettingsScope::Global && value.is_some() {
+            return Err(SettingsValueError::new(
+                "work_engagement_in_project_layer_ignored: Personal PM routing and budget are user settings.",
             ));
         }
         if let Some(value) = value {

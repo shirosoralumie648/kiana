@@ -1,9 +1,9 @@
-const REFERENCE: &str = include_str!("../../../docs/SANDBOX.md");
-const GUIDE: &str = include_str!("../../../docs/guide/sandbox.md");
-const TROUBLESHOOTING: &str = include_str!("../../../docs/guide/troubleshooting.md");
-const START_HERE: &str = include_str!("../../../docs/START_HERE.md");
-const ARCHITECTURE: &str = include_str!("../../../ARCHITECTURE.md");
-const ADR: &str = include_str!("../../../docs/implementation/kiana-v1/ADR-017-SANDBOX-PLATFORM.md");
+const REFERENCE: &str = include_str!("../../../docs/wiki/reference/sandbox.md");
+const GUIDE: &str = include_str!("../../../docs/wiki/user/sandbox.md");
+const TROUBLESHOOTING: &str = include_str!("../../../docs/wiki/user/troubleshooting.md");
+const START_HERE: &str = include_str!("../../../docs/wiki/maintainer/onboarding.md");
+const ARCHITECTURE: &str = include_str!("../../../docs/wiki/reference/ARCHITECTURE.md");
+const ADR: &str = include_str!("../../../docs/wiki/decisions/ADR-017-SANDBOX-PLATFORM.md");
 
 #[test]
 fn docs_sandbox_retires_stale_platform_claims() {

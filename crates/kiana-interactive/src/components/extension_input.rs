@@ -10,9 +10,7 @@
 //!
 //! ## 被谁调用
 //!
-//! 只有一个宿主路径：扩展 `ui.input()`（`interactive_mode/extension_ui` 的
-//! `begin_extension_input`）。宿主把提交/取消包成 `finish_dialog_token(token, …)`，并给
-//! 这个对话框注册 dispose（`DialogRuntime`）；组件被包进 `Rc<RefCell<>>` 由对话框栈共享。
+//! 单行输入组件通过提交和取消回调返回结果。宿主负责管理对话框的生命周期。
 //!
 //! ## 设计原因
 //!

@@ -1,3 +1,5 @@
+//! 按工作区复用语言服务器连接池，向会话提供与当前项目目录对应的 LSP 桥接。
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};

@@ -1,8 +1,4 @@
-//! 对应 coding-agent 会话数据层。
-//! TS 源：packages/coding-agent/src/core/{messages,session-manager,session-cwd,session-export,usage-totals,cache-stats,virtual-models,nested-tool-calls}.ts
-//!
-//! 公开面见 [`index`]（TS `core/index.ts` 不导出这些符号，本 crate 按
-//! `ARCHITECTURE.md` §4.10 统一从 crate 根再导出）。
+//! 会话数据层，负责 JSONL 记录、分支历史和请求投影。公共接口见 [`index`]。
 //!
 //! # 这个 crate 解决什么问题
 //!
@@ -88,8 +84,8 @@
 //!   `reader.read`）经 `From<io::Error>` 直接变成 `SessionManagerError::Io`，仍按 Rust 的
 //!   `Display` 输出（如 `Is a directory (os error 21)`）。展示错误时应使用该错误的
 //!   `Display`，而不是底层 `io::Error` 的 `Display`。
-//! - 首次落盘要求会话里已有 user/assistant 消息：只有 setup 条目（模型、thinking level）
-//!   的会话不会创建文件；首个 user 消息即使没有得到回复也会被保存。
+//! - 普通会话在出现用户或助手消息后才开始落盘。命名会话可通过 `persist_work_owner`
+//!   提前保存会话头，使没有对话消息的 Work 在重启后仍能找回原存储身份。
 //! - `open` 读取 header 超过 `MAX_SESSION_HEADER_SCAN_BYTES` 时回退为全量加载。
 //! - `in_memory` 构造的会话永不落盘。
 //! - 解析刻意宽松：未知条目类型保留为原始 JSON / `SessionEntry::Unknown`，不会因为单个

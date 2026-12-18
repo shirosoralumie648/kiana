@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fbfaf6">
+  <title>Kiana · 个人工作台</title>
+  <link href="/desk.css" rel="stylesheet">
+  <link href="/work.css" rel="stylesheet">
+  <script defer src="/team.js"></script>
+  <script defer src="/flow.js"></script>
+  <script defer src="/tasks.js"></script>
+  <script defer src="/mentor.js"></script>
+  <script defer src="/starters.js"></script>
+  <script defer src="/pmp.js"></script>
+  <script defer src="/work.js"></script>
+  <script defer src="/agenda.js"></script>
+  <script defer src="/settings.js"></script>
+  <script defer src="/brief.js"></script>
+  <script defer src="/devices.js"></script>
+  <script defer src="/reply.js"></script>
+  <script defer src="/desk.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+        <path d="M18 1C18 12 12 18 1 18C12 18 18 24 18 35C18 24 24 18 35 18C24 18 18 12 18 1Z" fill="#246a5a"/>
+        <circle cx="29" cy="7" r="4" fill="#e17750"/>
+      </svg>
+      <strong>Kiana</strong><span>个人工作台</span>
+    </div>
+    <div class="controls">
+      <span id="connection" role="status">连接中</span>
+      <button id="settings" class="icon" aria-label="工作台设置" title="工作台设置" disabled>
+        <svg viewBox="0 0 24 24"><path d="M3 6h6m4 0h8M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>
+      </button>
+      <button id="refresh" class="icon" aria-label="刷新工作台" title="刷新工作台" disabled>
+        <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.7M20 4v7h-7"/></svg>
+      </button>
+      <button id="lock" class="icon" aria-label="断开本页连接" title="断开本页连接" disabled>
+        <svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></svg>
+      </button>
+    </div>
+  </header>
+  <div id="offline" hidden>
+    <h1>连接你的工作台</h1>
+    <p>在本机终端运行 <code>kiana work --web</code>，打开终端显示的完整链接。</p>
+    <p>刷新页面或断开连接后，需要重新打开链接。请勿分享这个链接。</p>
+  </div>
+  <nav aria-label="工作台视图" hidden>
+    <button id="chat-tab" aria-pressed="true">对话</button>
+    <button id="work-tab" aria-pressed="false">团队</button>
+    <button id="tasks-tab" aria-pressed="false">任务</button>
+    <button id="projects-tab" aria-pressed="false">项目进展</button>
+  </nav>
+  <main hidden>
+    <section id="work-sidebar" aria-label="工作导航" class="wk"></section>
+    <section id="chat" aria-label="与 Kiana 对话">
+      <div id="scroll">
+        <div id="welcome">
+          <svg id="art" viewBox="0 0 260 140" aria-hidden="true">
+            <g stroke="#263e37" stroke-width="1.7" fill="none" stroke-linejoin="round" stroke-linecap="round">
+              <path fill="#e2eee7" d="M55 108V70a49 49 0 0 1 98 0v38z"/>
+              <circle cx="90" cy="59" r="17" fill="#eba475" stroke="none"/>
+              <path d="M55 82Q83 64 111 85T153 88V108H55Z" fill="#b7d3c2"/>
+              <path d="M55 96Q98 97 123 78T153 71V108H55Z" fill="#83af98"/>
+              <path d="M104 22v85M55 70h98M27 110h199M43 117h36m85 4h50M180 114h42"/>
+              <path d="M180 92c4-18 1-34-10-41 14-1 23 16 10 41Z" fill="#448570"/>
+              <path d="M182 92q0-24 23-28-2 14-23 28Z" fill="#8cbaa1"/>
+              <path d="M180 92q-19-7-20-19 14 0 20 19Z" fill="#b7d3c2"/>
+              <path d="m168 87 4 23h19l4-23Z" fill="#eba475"/><path d="M169 93h25"/>
+              <path d="M75 108l22-23 58 4 18 23-45 10Z" fill="#246a5a"/>
+              <path d="M85 104l19-27q23 0 32 11l20-9 10 28q-20-3-38 9-19-10-43-12Z" fill="#fffdf6"/>
+              <path d="M136 88l-8 28m-22-31q14 1 22 6m-27 0q14 1 23 6m-28 0q15 1 24 6m33-15-11 4m13 2-14 4"/>
+              <path d="M31 61h10m-5-5v10m177-24h13m-6-6v12" stroke="#cc6e46"/>
+            </g>
+          </svg>
+          <p id="date"></p>
+          <h1><span id="greeting">你好</span>，从哪件事开始？</h1>
+          <div id="suggestions"></div>
+          <div id="team-start" class="wk"></div>
+          <div id="local-start" hidden>
+            <p>先整理本机待办，选好模型后再开始对话。</p>
+            <button type="button" id="local-agenda">个人安排</button>
+            <button type="button" id="model-guide">查看模型配置步骤</button>
+          </div>
+        </div>
+        <div id="messages" role="log" aria-live="polite"></div>
+      </div>
+      <div class="bottom">
+        <p id="notice" role="alert" hidden></p>
+        <button id="draft-review" hidden>用过个人记忆，先核对委托草稿</button>
+        <div id="draft-result" role="status" hidden></div>
+        <form id="composer">
+          <textarea rows="2" maxlength="16384" aria-label="给 Kiana 发消息" placeholder="聊聊今天的安排，或交代一个项目…"></textarea>
+          <div class="send-row">
+            <button id="model" type="button" title="查看运行配置"></button>
+            <button id="mention" type="button" hidden title="选择团队成员" aria-label="选择团队成员">@</button>
+            <span class="hint">Shift + Enter 换行</span>
+            <button id="send" type="submit" aria-label="发送" title="发送">
+              <svg viewBox="0 0 24 24"><path d="m5 11 7-7 7 7M12 4v16"/></svg>
+            </button>
+            <button id="stop" type="button" aria-label="停止回答" title="停止回答" hidden>
+              <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor"/></svg>
+            </button>
+          </div>
+        </form>
+        <div class="foot">项目委托排队后，由项目端接单并验收。</div>
+      </div>
+    </section>
+    <aside aria-label="项目进展">
+      <div class="rail-head"><h2>项目进展</h2><button id="outbox" hidden>跨设备提议</button><span id="count"></span></div>
+      <div id="projects" aria-label="筛选项目"></div>
+      <div id="briefs"></div>
+      <div id="batch" hidden>
+        <div id="batch-note" role="status"></div>
+        <button id="review" disabled>核对委托</button>
+      </div>
+      <div id="summary"></div>
+    </aside>
+    <section id="work-view" class="wk" aria-label="团队工作区" hidden></section>
+  </main>
+  <div id="work-toast" class="wk" role="status" hidden></div>
+  <dialog id="work-dialog" class="wk" aria-labelledby="work-dialog-title"></dialog>
+  <dialog id="settings-panel" aria-labelledby="settings-title">
+    <div class="rail-head">
+      <h2 id="settings-title">工作台设置</h2>
+      <button id="settings-close" autofocus>完成</button>
+    </div>
+    <div class="tabs">
+      <button id="tab-runtime" type="button" aria-pressed="true">运行配置</button>
+      <button id="tab-preferences" type="button" aria-pressed="false">汇报偏好</button>
+      <button id="tab-memory" type="button" aria-pressed="false">个人记忆</button>
+      <button id="tab-agenda" type="button" aria-pressed="false">个人安排</button>
+    </div>
+    <div id="settings-body"></div>
+    <div id="settings-status" role="status"></div>
+  </dialog>
+  <dialog id="project-reply" aria-labelledby="reply-title">
+    <div class="rail-head">
+      <h2 id="reply-title">执行者答复</h2>
+      <button id="reply-close" autofocus>关闭</button>
+    </div>
+    <p id="reply-job"></p>
+    <div id="reply-body" role="status"></div>
+    <small id="reply-id"></small>
+    <p>验收只覆盖约定的检查，答复内容仍需核对。答复只在当前页面显示，不自动进入管家对话或账号频道。</p>
+  </dialog>
+  <dialog id="remote" aria-labelledby="remote-title">
+    <h2 id="remote-title">跨设备提议</h2>
+    <div class="tabs" id="device-tabs" hidden>
+      <button id="sent-tab" aria-pressed="true">我发出的</button>
+      <button id="incoming-tab" aria-pressed="false">发给本机的</button>
+    </div>
+    <p id="remote-hint"></p>
+    <div id="reports" role="status"></div>
+    <div class="actions">
+      <button id="close-remote" autofocus>返回</button>
+      <button id="summarize-remote" hidden>让管家汇总</button>
+    </div>
+  </dialog>
+  <dialog id="draft" aria-labelledby="draft-title">
+    <h2 id="draft-title">哪些内容可以交给项目？</h2>
+    <p id="draft-detail">本轮调用过个人记忆。只有确认后，下列内容才会进入项目清单，并可能发给项目使用的模型。确认后仍需单独接单。</p>
+    <div id="draft-content" class="job"></div>
+    <small>下一轮对话开始或草稿生成五分钟后失效。</small>
+    <div class="actions">
+      <button id="draft-close" autofocus>返回</button>
+      <button id="draft-discard">放弃草稿</button>
+      <button id="draft-send">加入项目清单</button>
+    </div>
+  </dialog>
+  <dialog id="approval" aria-labelledby="review-title">
+    <h2 id="review-title">确认交给本机项目</h2>
+    <p id="batch-info">各项目会用自己的模型和权限执行，可能修改文件并消耗额度。只有前置委托通过验收后，下一批才会开始。</p>
+    <p id="decision-info" hidden>答复只发送给原项目。项目 PM 会按原约定重新规划，可能启动执行、修改文件并消耗额度。</p>
+    <div id="plan"></div>
+    <div id="answer-panel" hidden>
+      <label for="answer">你的答复</label>
+      <input id="answer" type="text" maxlength="768" autocomplete="off" spellcheck="false" aria-describedby="answer-size" placeholder="在原约定内补充信息">
+      <small id="answer-size"></small>
+    </div>
+    <div class="actions">
+      <button id="cancel-review" autofocus>返回</button>
+      <button id="confirm">确认接单</button>
+    </div>
+  </dialog>
+  <noscript>工作台需要在浏览器中启用 JavaScript。</noscript>
+</body>
+</html>

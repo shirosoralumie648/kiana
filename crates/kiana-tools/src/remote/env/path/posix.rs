@@ -190,7 +190,7 @@ fn posix_cwd() -> String {
     match std::env::current_dir() {
         Ok(path) => path.to_string_lossy().into_owned(),
         // Node 的 `process.cwd()` 在 cwd 不可用时抛错；Rust 侧没有异常通道，退回根目录（绝对、
-        // 归一化结果仍然确定）。`ARCHITECTURE.md` §8 第 5 条的错误模型不允许 panic。
+        // 归一化结果仍然确定）。`docs/wiki/reference/ARCHITECTURE.md` §8 第 5 条的错误模型不允许 panic。
         Err(_) => "/".to_owned(),
     }
 }

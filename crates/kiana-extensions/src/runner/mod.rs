@@ -1903,7 +1903,7 @@ impl ExtensionRunner {
 
     /// 当前 active tools（TS `getActiveTools`）。
     ///
-    /// 先做 `assertActive()`（`spec/ca-extensions.md` §2.3.9 的
+    /// 先做 `assertActive()`（`docs/wiki/reference/spec/ca-extensions.md` §2.3.9 的
     /// `getActiveTools()` 映射），再读 runtime：实例已失效时这里直接失败，而不是返回空
     /// 列表。`kiana-ext-api` 的返回类型没有错误通道，因此用 panic 保留“陈旧实例不可继续
     /// 使用”的语义。

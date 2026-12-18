@@ -1,4 +1,4 @@
-//! `test/tui-alt-screen.test.ts` 的移植（68 个 it；逐条对应，见 `spec/tui-core.md` §7.3）。
+//! `test/tui-alt-screen.test.ts` 的移植（68 个 it；逐条对应，见 `docs/wiki/reference/spec/tui-core.md` §7.3）。
 //!
 //! ## 与 TS 测试的表示差异
 //!
@@ -3701,7 +3701,7 @@ fn keeps_viewport_scrolling_while_transcript_search_is_focused() {
 // ---------------------------------------------------------------------------
 
 /// 未 `stop()` 就退出：`restoreOnExit(before, after)` 必须带上备用屏的恢复序列
-/// （TS `getExitRestorePrefix/Suffix` 覆写；见 `spec/tui-core.md` §2.13.4）。
+/// （TS `getExitRestorePrefix/Suffix` 覆写；见 `docs/wiki/reference/spec/tui-core.md` §2.13.4）。
 #[test]
 fn alt_screen_exit_restore_prefix_and_suffix() {
     let terminal = TestTerminal::with_size(20, 4);

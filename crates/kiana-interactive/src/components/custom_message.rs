@@ -4,14 +4,14 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/custom-message.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`CustomMessageComponent::new`]（message, renderer?, markdown theme, outputPad）
 //! - `set_expanded` / `set_output_pad`
 //!
 //! ## 被谁调用
 //!
-//! 宿主 `interactive_mode/render.rs`：转录里出现 `CustomMessage` 时构造（渲染器取自
+//! 转录里出现 `CustomMessage` 时构造（渲染器取自
 //! `runner.get_message_renderer(custom_type)`），展开开关经 `set_expanded_on_any`
 //! 到达这里。与 [`crate::components::custom_entry::CustomEntryComponent`] 的差异：本组件总有内容（默认框兜底），
 //! 没有「跳过条目」的分支。

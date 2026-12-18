@@ -6,6 +6,23 @@ use crate::truncate::{DEFAULT_MAX_LINES, TruncationResult};
 
 use super::*;
 
+impl ReadTextSettings {
+    pub(super) fn description(self) -> String {
+        let mut description = if self.max_output_bytes == DEFAULT_MAX_BYTES {
+            READ_TOOL_DESCRIPTION.to_owned()
+        } else {
+            format!(
+                "Read the contents of a file. Images are sent as attachments. Text output is limited to {DEFAULT_MAX_LINES} lines or {} bytes. Use offset and limit for large files.",
+                self.max_output_bytes
+            )
+        };
+        if self.line_numbers {
+            description.push_str(" Line numbers are metadata. Each text line starts with a row number and a TAB. Read the content after the first TAB.");
+        }
+        description
+    }
+}
+
 impl ReadExecute {
     pub(super) fn render_buffered_text(
         &self,

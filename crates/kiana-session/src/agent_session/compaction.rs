@@ -7,7 +7,7 @@ impl Core {
     // -- 压缩 ---------------------------------------------------------------
 
     pub(super) fn estimate_messages_tokens(&self) -> u64 {
-        estimate_messages_tokens(&self.projection().messages)
+        estimate_messages_tokens(&self.scoped_request_projection().1.messages)
     }
 
     pub(super) async fn summarization_request_auth(

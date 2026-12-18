@@ -1,4 +1,4 @@
-// Intl + toLocale* overrides (spec/design-extension-runtime.md §5.8, §6.4).
+// Intl + toLocale* overrides (docs/wiki/reference/spec/design-extension-runtime.md §5.8, §6.4).
 //
 // Installed by `JsEngine`'s crate facade BEFORE every other module (§9.2 step
 // 3): a module-level `new Intl.Segmenter()` must see this object. Formatting is

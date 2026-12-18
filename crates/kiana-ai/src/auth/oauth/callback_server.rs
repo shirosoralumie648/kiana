@@ -1,7 +1,7 @@
 //! auth/oauth/callback-server.ts。
 //!
 //! 浏览器登录流程共享的 loopback OAuth 重定向处理器。TS 用 `node:http`；Rust 侧用
-//! `tokio::net::TcpListener` + 手写 HTTP/1.1（只需 GET 请求行与响应头，见 spec/ai-auth.md
+//! `tokio::net::TcpListener` + 手写 HTTP/1.1（只需 GET 请求行与响应头，见 docs/wiki/reference/spec/ai-auth.md
 //! §6.2 #20：测试只断言状态码与 `content-type`，头部集合可以自由扩展）。
 //!
 //! 状态机顺序（不可交换，spec §4.4）：
@@ -260,9 +260,9 @@ struct ServerOptions<T> {
 
 /// `sendPage(response, status, html)` 的迭代：`content-type` 小写、`cache-control: no-store`。
 ///
-/// 发送 spec/ai-auth.md §4.4 要求的 `content-type` 与 `cache-control: no-store`，并附加
+/// 发送 docs/wiki/reference/spec/ai-auth.md §4.4 要求的 `content-type` 与 `cache-control: no-store`，并附加
 /// `content-length`、`connection: close`、`date`；测试只断言状态码与 `content-type`
-/// （spec/ai-auth.md §6.2 #20），头部集合没有额外约束。`content-length` 是
+/// （docs/wiki/reference/spec/ai-auth.md §6.2 #20），头部集合没有额外约束。`content-length` 是
 /// body 的 UTF-8 字节数；`date` 用当前 UTC 时间。
 fn http_response(status: u16, body: &str) -> Vec<u8> {
     let reason = match status {
@@ -375,7 +375,7 @@ async fn route<T: Send + 'static>(
         None => return Reply::page(404, oauth_error_html("Callback route not found.", None)),
     };
     // 判定顺序不可交换：方法/路径（404）→ state（400）→ 重复请求（409）→ provider error
-    // （400 并 settle）→ 缺 code（400 不 settle）。spec/ai-auth.md §4.4 的表格与此一一对应。
+    // （400 并 settle）→ 缺 code（400 不 settle）。docs/wiki/reference/spec/ai-auth.md §4.4 的表格与此一一对应。
     if method != "GET" || url.path() != options.path {
         return Reply::page(404, oauth_error_html("Callback route not found.", None));
     }
@@ -600,7 +600,7 @@ async fn resolve_first_address(host: &str, port: u16) -> Result<SocketAddr, Auth
 pub async fn start_oauth_callback_server<T: Send + 'static>(
     options: OAuthCallbackServerOptions<T>,
 ) -> Result<OAuthCallbackServer<T>, AuthError> {
-    // 预取消在任何 socket 创建之前就失败（spec/ai-auth.md §2.8 步骤 1；
+    // 预取消在任何 socket 创建之前就失败（docs/wiki/reference/spec/ai-auth.md §2.8 步骤 1；
     // openrouter 的测试断言此时不 emit 任何事件）。
     if let Some(signal) = &options.signal
         && signal.is_aborted()

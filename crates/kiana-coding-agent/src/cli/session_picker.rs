@@ -30,7 +30,7 @@
 //! 调用方是 `crate::app` 的 `--resume` 分支；它负责构造两个 loader、在返回后停止主题
 //! watcher 并打开选中的会话文件。
 //!
-//! TS 源：`packages/coding-agent/src/cli/session-picker.ts`、`spec/ca-cli.md` §2.17。
+//! TS 源：`packages/coding-agent/src/cli/session-picker.ts`、`docs/wiki/reference/spec/ca-cli.md` §2.17。
 
 use std::cell::RefCell;
 use std::rc::Rc;

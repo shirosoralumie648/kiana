@@ -146,7 +146,7 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for name,default in (("report",REPORTS/"formal-900-live.json"),
             ("paired-json",PAIRED.with_suffix(".json")),("paired-markdown",PAIRED.with_suffix(".md")),
-            ("usage-json",REPORTS/"formal-900-usage.json"),("usage-markdown",REPO/"docs/plans/logs/three-way-formal-usage.md"),
+            ("usage-json",REPORTS/"formal-900-usage.json"),("usage-markdown",REPO/"target/kiana-eval-reports/three-way-formal-usage.md"),
             ("cache",REPORTS/"formal-usage-cache.json"),("wiretap-root",Path("/data/kiana-evals/wiretap/isolated-actors-dec01")),
             ("tariff",formal_usage.cost.DEFAULT_TARIFF)):
         p.add_argument("--"+name,type=Path,default=default)

@@ -1,3 +1,5 @@
+//! 提前分派渠道认证命令，按本次加载策略读取设置并将检查结果转换为退出码。
+
 use super::account_auth::run_account_auth_command;
 use super::support::abort_scope_with_timeout;
 use super::support::process_cwd;

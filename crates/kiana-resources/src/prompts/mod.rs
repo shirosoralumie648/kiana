@@ -190,7 +190,7 @@ fn load_template_from_file(
 
 /// JS `string.slice(0, max_units)`（UTF-16 code unit）。
 ///
-/// `ARCHITECTURE.md` §4.6：截断必须**不拆代理对**——切点落在代理对中间时把切点回退一个
+/// `docs/wiki/reference/ARCHITECTURE.md` §4.6：截断必须**不拆代理对**——切点落在代理对中间时把切点回退一个
 /// code unit（比 TS 的 `slice` 少一个，与 `kiana-tui` 的 `BoundedTerminalWriter` 一致）。
 /// JS 会产生孤立代理项，Rust 的 `String` 无法表示，这是类型层无法消除的差异；回退切分
 /// 避免了 `U+FFFD` 污染输出。

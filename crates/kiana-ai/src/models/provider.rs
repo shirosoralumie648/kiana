@@ -736,7 +736,7 @@ impl CreatedProvider {
     /// TS 的 `dispatch` 用 `lazyStream(... throw new ModelsError("stream", ...))`：错误码
     /// 是 `stream`（不是 `provider`），错误在流的 setup 阶段出现而不是同步返回。这里用
     /// `lazy_stream_error` 复刻，消息中的 provider 取 `self.id`（错误文案是外部契约，
-    /// 见 `spec/ai-core.md` §A.8 第 4 条）。
+    /// 见 `docs/wiki/reference/spec/ai-core.md` §A.8 第 4 条）。
     fn no_api_stream(&self, model: &Model) -> AssistantMessageEventStream {
         let error = models_error(
             TsModelsErrorCode::Stream,

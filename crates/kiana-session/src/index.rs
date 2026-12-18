@@ -1,13 +1,13 @@
 //! core/index.ts 的会话层再导出面。
 //!
 //! TS: `packages/coding-agent/src/core/index.ts`。本文件只包含 `session-assembly` 单元负责的
-//! 前三条导出（`spec/ca-session.md` §2.13）：
+//! 前三条导出（`docs/wiki/reference/spec/ca-session.md` §2.13）：
 //!
 //! - `AgentSession` 及其事件/统计类型；
 //! - `AgentSessionRuntime` / 工厂 / 结果 / `createAgentSessionRuntime`；
 //! - 服务类型与 `createAgentSessionServices` / `createAgentSessionFromServices`。
 //!
-//! `core/index.ts` 的其余条目由其它 crate 承担（`ARCHITECTURE.md` §1/§3.5）：
+//! `core/index.ts` 的其余条目由其它 crate 承担（`docs/wiki/reference/ARCHITECTURE.md` §1/§3.5）：
 //! bash-executor / cache-warmer / compaction / event-bus / experimental / extensions /
 //! source-info / tool factories 分别在自己的 crate 根再导出。`ExecOptions`/`ExecResult`
 //! 的契约对在 `kiana_ext_api::tool_result`（crate 根可见），本 crate 不重复定义。

@@ -2,7 +2,7 @@
 //!
 //! `SlashCommandInfo.sourceInfo` 是 [`crate::source_info::SourceInfo`]，`quit` 的描述含
 //! `APP_NAME`（[`crate::config`]）。`kiana-ext-api`（L7）的 `extensions/types.ts` 与
-//! `kiana-resources` 都要用，故定义在此而非 `kiana-resources`（`ARCHITECTURE.md` §3.5、§3.7）。
+//! `kiana-resources` 都要用，故定义在此而非 `kiana-resources`（`docs/wiki/reference/ARCHITECTURE.md` §3.5、§3.7）。
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 //!
@@ -430,6 +430,10 @@ const COMMANDS: &[CommandRegistration] = &[
     panel("agents"),
     panel("context"),
     CommandRegistration {
+        metadata: CommandMetadata::new("agent", &[], Unsupported, false),
+        presentation: None,
+    },
+    CommandRegistration {
         metadata: CommandMetadata::new("queue", &[], Unsupported, false),
         presentation: None,
     },
@@ -472,6 +476,7 @@ pub fn lookup_command_metadata(name: &str) -> Option<&'static CommandMetadata> {
 /// Read-only Work commands.
 pub const WORK_READ_SUBCOMMANDS: &[&str] = &[
     "list",
+    "timeline",
     "status",
     "runs",
     "receipts",
@@ -490,6 +495,9 @@ pub const WORK_READ_SUBCOMMANDS: &[&str] = &[
 
 /// Work commands that require an interactive surface.
 pub const WORK_WRITE_SUBCOMMANDS: &[&str] = &[
+    "home",
+    "new",
+    "pick",
     "create",
     "use",
     "submit",

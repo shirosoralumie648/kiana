@@ -1,3 +1,5 @@
+//! 把用户模型声明归一化为目录定义，统一推理等级、能力和模式的表示。
+
 use super::{Map, Value, merge_properties, models_json_schemas};
 
 const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -41,10 +43,37 @@ pub(super) fn normalize_model(
             entry.entry(field).or_insert(value);
         }
     }
+    if let Some(api) = entry.get_mut("api") {
+        if api == "google-genai" {
+            *api = Value::String("google-generative-ai".into());
+        } else if api.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err("api must be a non-empty string".to_owned());
+        }
+    }
     if let Some(capabilities) = entry.shift_remove("capabilities") {
         let capabilities = capabilities
             .as_object()
             .ok_or("capabilities must be an object")?;
+        if let Some(vision) = capabilities.get("vision") {
+            let enabled = vision
+                .as_bool()
+                .ok_or("capabilities.vision must be a boolean")?;
+            let mut input = vec![Value::String("text".into())];
+            if enabled {
+                input.push(Value::String("image".into()));
+            }
+            entry.entry("input").or_insert(Value::Array(input));
+        }
+        if let Some(tools) = capabilities.get("tools") {
+            let enabled = tools
+                .as_bool()
+                .ok_or("capabilities.tools must be a boolean")?;
+            let mut compat = take_object(&mut entry, "compat")?.unwrap_or_default();
+            compat
+                .entry("supportsTools")
+                .or_insert(Value::Bool(enabled));
+            entry.insert("compat".into(), Value::Object(compat));
+        }
         if let Some(reasoning) = capabilities.get("reasoning") {
             entry
                 .entry("reasoning")
@@ -61,9 +90,6 @@ pub(super) fn normalize_model(
                 .is_none_or(|url| url.trim().is_empty())
         {
             return Err("baseUrl must be a non-empty string".to_owned());
-        }
-        if entry.contains_key("api") {
-            return Err("api can only be set in a model definition".to_owned());
         }
     } else {
         entry.insert("id".to_owned(), Value::String(id.clone()));

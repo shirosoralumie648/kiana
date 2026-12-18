@@ -1,4 +1,4 @@
-//! `migrations.ts` 中三个文件移动/重命名迁移的行为测试（spec/ca-cli.md §2.7）：
+//! `migrations.ts` 中三个文件移动/重命名迁移的行为测试（docs/wiki/reference/spec/ca-cli.md §2.7）：
 //!
 //! - `migrateSessionsFromAgentRoot`：`~/.kiana/agent/*.jsonl` → `sessions/--<cwd>--/`；
 //! - `migrateToolsToBin`：`tools/{fd,rg}` → `bin/`；

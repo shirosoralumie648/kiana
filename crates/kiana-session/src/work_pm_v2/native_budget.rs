@@ -1,5 +1,8 @@
 //! Conservative provider admission for governed Work using the native Fleet executor.
 
+mod settlement;
+mod text_request;
+
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -12,14 +15,37 @@ use kiana_ai::{AiError, AiErrorKind};
 use crate::agent_session::AgentSession;
 use crate::fleet::registry::RoleRegistry;
 use crate::fleet::{
-    Fleet, FleetAuthority, FleetContext, FleetError, FleetExecutor, FleetRead, SessionFleetExecutor,
+    AgentId, Fleet, FleetAuthority, FleetContext, FleetError, FleetExecutor, FleetRead,
+    ProviderActivity, RequestActivity, RequestState, SessionFleetExecutor,
 };
+use settlement::{Grant, Pending};
 
+const DECLINED: &str =
+    "Work budget cannot cover this provider request at the configured model limits";
+
+/// Classify the host executor's fixed diagnostics. The caller must never
+/// forward a provider error body or candidate output to the public workflow.
+pub(super) fn budget_declined(read: &FleetRead) -> bool {
+    read.receipt.as_ref().is_some_and(|receipt| {
+        receipt.conclusion == "Failed"
+            && receipt.unknowns_and_risks.iter().any(|reason| {
+                reason == "agent budget exhausted"
+                    || reason.contains(DECLINED)
+                    || reason.ends_with("fleet agent budget exhausted")
+            })
+    })
+}
+
+#[derive(Default)]
 struct RequestBudget {
     /// Never return an in-flight reservation to the balance. A cancelled provider
     /// call may have incurred billable work without emitting usage.
     admitted_usd: f64,
     limit_usd: f64,
+    unpriced: bool,
+    sealed: bool,
+    pending: Option<Pending>,
+    activity: ProviderActivity,
 }
 
 #[derive(Default, Clone)]
@@ -39,24 +65,22 @@ impl AgentSession {
         let models = self.model_runtime().clone();
         let stream: StreamFn = Arc::new(move |model, context, options| {
             let mut options = options.unwrap_or_default();
-            match options
-                .base
-                .session_id
-                .as_deref()
-                .ok_or("Fleet provider request has no agent identity")
-                .and_then(|id| guard.reserve(id, &model, options.base.max_tokens))
-            {
-                // Worker-level resilient retries go through admission once per
-                // attempt. Avoid unaccounted retries inside the provider adapter.
-                Ok(true) => options.base.max_retries = Some(0),
-                Ok(false) => {}
+            let grant = match guard.admit_request(&model, &mut options.base) {
+                Ok(grant) => grant,
                 Err(message) => {
                     return Box::pin(
                         async move { Err(AiError::new(AiErrorKind::Request, message)) },
                     );
                 }
+            };
+            // Worker-level retries go through admission once per attempt.
+            if !matches!(grant, Grant::Unmetered) {
+                options.base.max_retries = Some(0);
             }
             let stream = models.stream_simple(&model, context.as_context(), options.into());
+            if let Grant::Measured(ticket) = grant {
+                guard.observe(ticket, &stream);
+            }
             Box::pin(async move { Ok(stream) })
         });
         let cwd = self.subagent_parent_context().cwd;
@@ -83,18 +107,65 @@ impl FleetExecutor for WorkFleetExecutor {
                 .or_insert(RequestBudget {
                     admitted_usd: context.usage().1,
                     limit_usd,
+                    ..Default::default()
                 });
             budget.limit_usd = budget.limit_usd.min(limit_usd);
         }
-        self.session.run(context)
+        let id = context.agent_id().to_string();
+        Box::pin(async move {
+            let result = self.session.run(context).await;
+            // Settle the final turn before Fleet saves its terminal checkpoint.
+            if let Some(budget) = self
+                .admission
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&id)
+            {
+                budget.settle();
+            }
+            result
+        })
     }
 
     fn drains_on_cancel(&self) -> bool {
         self.session.drains_on_cancel()
     }
+
+    fn seal_request_budget(&self, agent: AgentId) -> Option<f64> {
+        self.admission.seal(&agent.to_string())
+    }
+
+    fn tighten_request_budget(&self, agent: AgentId, limit_usd: f64) {
+        self.admission.tighten(&agent.to_string(), limit_usd);
+    }
+
+    fn provider_activity(&self, agent: AgentId) -> Option<ProviderActivity> {
+        let budgets = self.admission.0.lock().ok()?;
+        let budget = budgets.get(&agent.to_string())?;
+        Some(ProviderActivity {
+            committed_usd: budget.admitted_usd,
+            ..budget.activity.clone()
+        })
+    }
 }
 
 impl Admission {
+    fn tighten(&self, id: &str, limit_usd: f64) {
+        let mut budgets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(budget) = budgets.get_mut(id) {
+            budget.limit_usd = budget.limit_usd.min(limit_usd);
+        }
+    }
+
+    fn seal(&self, id: &str) -> Option<f64> {
+        let mut budgets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let budget = budgets.get_mut(id)?;
+        budget.sealed = true;
+        budget.settle();
+        (!budget.unpriced).then_some(budget.admitted_usd)
+    }
+
     fn reserve(
         &self,
         id: &str,
@@ -105,18 +176,62 @@ impl Admission {
         let Some(budget) = budgets.get_mut(id) else {
             return Ok(false);
         };
-        let charge = maximum_request_cost(model, requested_output)?;
-        if budget.admitted_usd + charge > budget.limit_usd {
-            return Err(
-                "Work budget cannot cover this provider request at the configured model limits",
-            );
-        }
-        budget.admitted_usd += charge;
+        budget.reserve(maximum_request_cost(model, requested_output)?)?;
         Ok(true)
     }
 }
 
+impl RequestBudget {
+    fn reserve(&mut self, charge: f64) -> Result<u64, &'static str> {
+        let total = self.admitted_usd + charge;
+        if self.sealed || !total.is_finite() || charge < 0.0 {
+            return Err(DECLINED);
+        }
+        let declined = total > self.limit_usd;
+        let activity = &mut self.activity;
+        let sequence = activity
+            .admitted
+            .saturating_add(activity.declined)
+            .saturating_add(1);
+        if activity.recent.len() >= 8 {
+            activity.recent.remove(0);
+        }
+        activity.recent.push(RequestActivity {
+            sequence,
+            at_ms: crate::approval_broker::now_ms(),
+            estimate_usd: charge,
+            available_usd: (self.limit_usd - self.admitted_usd).max(0.0),
+            state: if declined {
+                RequestState::Declined
+            } else {
+                RequestState::Reserved
+            },
+            settled_usd: None,
+        });
+        if declined {
+            activity.declined = activity.declined.saturating_add(1);
+            return Err(DECLINED);
+        }
+        activity.admitted = activity.admitted.saturating_add(1);
+        self.unpriced |= charge == 0.0;
+        self.admitted_usd = total;
+        Ok(sequence)
+    }
+}
+
 fn maximum_request_cost(model: &Model, requested_output: Option<u64>) -> Result<f64, &'static str> {
+    let output = model
+        .max_tokens
+        .or(model.context_window)
+        .map(|bound| bound.max(requested_output.unwrap_or_default()));
+    request_cost(model, model.context_window, output)
+}
+
+fn request_cost(
+    model: &Model,
+    input: Option<u64>,
+    output: Option<u64>,
+) -> Result<f64, &'static str> {
     // Both the provider's cache rates and any input price tier can apply to a
     // request. The metered catalog bound covers the worst of those rates.
     let prices = std::iter::once((
@@ -145,12 +260,8 @@ fn maximum_request_cost(model: &Model, requested_output: Option<u64>) -> Result<
         input_rate = input_rate.max(input * 2.0).max(cache_read).max(cache_write);
         output_rate = output_rate.max(output);
     }
-    let input = quote(model.context_window, input_rate)?;
-    let output_max = model.max_tokens.or(model.context_window);
-    let output = quote(
-        output_max.map(|bound| bound.max(requested_output.unwrap_or_default())),
-        output_rate,
-    )?;
+    let input = quote(input, input_rate)?;
+    let output = quote(output, output_rate)?;
     Ok(input + output)
 }
 
@@ -195,6 +306,7 @@ mod tests {
             RequestBudget {
                 admitted_usd: 0.0,
                 limit_usd: 1.5,
+                ..Default::default()
             },
         );
         assert!((maximum_request_cost(&model, None).unwrap() - 1.0).abs() < 1e-12);

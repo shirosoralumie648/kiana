@@ -39,7 +39,7 @@
 //! - 传输（[`OAuthFetch`]）与墙钟（[`AuthClock`]）都可注入：生产用 reqwest + 系统时钟，
 //!   测试注入脚本化 fetch 与虚拟时钟，才能精确断言 5s 单请求超时、500ms 指数退避与
 //!   `Retry-After` 的"秒数 / HTTP-date"两种解释。实现里不要绕过这两个抽象直接做网络或读系统时间。
-//! - 解析规则与错误文案逐字对齐 TS（`spec/ai-auth.md` §2.13），包括 `Number.parseFloat`
+//! - 解析规则与错误文案逐字对齐 TS（`docs/wiki/reference/spec/ai-auth.md` §2.13），包括 `Number.parseFloat`
 //!   的前缀语义、`Date.parse` 的完整语法、以及 JS 真值判断（空串 `error_description` 不追加）。
 //!   改动这些文案会同时破坏跨实现一致性与测试断言。
 //! - 取消信号 [`AbortScope`] 会传入设备码轮询器的睡眠与每轮轮询前检查、所有 HTTP 请求，
@@ -75,7 +75,7 @@ use crate::utils::sleep::sleep;
 
 /// `CLIENT_ID`（`atob("SXYxLmI1MDdhMDhjODdlY2ZlOTg=")`）。
 ///
-/// GitHub OAuth App 的公开标识；设备码流程不需要 client secret（`spec/ai-auth.md` §4.3.4）。
+/// GitHub OAuth App 的公开标识；设备码流程不需要 client secret（`docs/wiki/reference/spec/ai-auth.md` §4.3.4）。
 const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
 /// `COPILOT_HEADERS`。
@@ -90,7 +90,7 @@ const COPILOT_HEADERS: &[(&str, &str)] = &[
 ];
 /// `COPILOT_API_VERSION`。
 ///
-/// `/models` 请求的 `X-GitHub-Api-Version`；固定日期版本（`spec/ai-auth.md` §4.3.4）。
+/// `/models` 请求的 `X-GitHub-Api-Version`；固定日期版本（`docs/wiki/reference/spec/ai-auth.md` §4.3.4）。
 const COPILOT_API_VERSION: &str = "2026-06-01";
 /// catalog 表里 GitHub Copilot 的 provider id。
 const COPILOT_PROVIDER_ID: &str = "github-copilot";
@@ -469,7 +469,7 @@ impl FetchInit {
 
 /// `fetchWithRateLimitRetry(url, init, signal, retryPolicy)`。
 ///
-/// 只对 HTTP 429 做有限重试，其余状态原样返回给调用方判定。规则（`spec/ai-auth.md` §2.13）：
+/// 只对 HTTP 429 做有限重试，其余状态原样返回给调用方判定。规则（`docs/wiki/reference/spec/ai-auth.md` §2.13）：
 ///
 /// - 每个请求独立 5s 超时；若设置了总预算，超时取 `min(剩余预算, 5s)`（至少 1ms），
 ///   即同时受调用方 signal、预算 signal 与 5s 超时三者约束；

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use kiana_ai::utils::abort::AbortScope;
 
 use super::super::discovery::{
-    default_agent_dir, read_session_header_for_discovery, resolve_session_dir, session_cwd_matches,
+    read_session_header_for_discovery, resolve_session_dir, session_cwd_matches,
 };
 use super::super::listing::{
     MapFuture, build_session_infos_with_concurrency, list_sessions_from_dir, map_with_concurrency,
@@ -16,8 +16,8 @@ use super::super::listing::{
 use super::super::paths::{path_basename, path_join, resolve_path_default};
 use super::super::{
     ALL_SESSION_LIST_PUBLISH_INTERVAL, MAX_CONCURRENT_SESSION_DISCOVERY_LOADS, SessionInfo,
-    SessionListError, SessionListProgress, SessionManagerError, get_default_session_dir_path,
-    listing_call_probe, throw_if_aborted,
+    SessionListError, SessionListProgress, SessionManagerError, listing_call_probe,
+    throw_if_aborted,
 };
 use super::SessionManager;
 
@@ -26,7 +26,7 @@ impl SessionManager {
     ///
     /// 按精确 id 查找会话文件，不构建完整会话列表、也不解析消息体。只扫描
     /// `session_dir`（缺省为 cwd 的默认目录）下的直接 `.jsonl` 文件并读取 header；
-    /// 显式目录且不等于 cwd 默认目录时同样启用 cwd 过滤。
+    /// 所有目录都验证 header 中的 cwd，因为默认目录名也可能发生冲突。
     ///
     /// 目录不可读或没有匹配返回 `Ok(None)`；只有目录解析/创建失败才返回 `Err`。返回顺序
     /// 取决于底层 `read_dir`，同 id 的多个文件会返回先遇到的那个。
@@ -38,8 +38,6 @@ impl SessionManager {
         session_dir: Option<&str>,
     ) -> Result<Option<String>, SessionManagerError> {
         let dir = resolve_session_dir(cwd, session_dir)?;
-        let filter_cwd =
-            session_dir.is_some() && dir != get_default_session_dir_path(cwd, &default_agent_dir());
         let resolved_cwd = resolve_path_default(cwd);
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
             return Ok(None);
@@ -56,7 +54,7 @@ impl SessionManager {
             if header.id != id {
                 continue;
             }
-            if filter_cwd && !session_cwd_matches(header.cwd_string(), &resolved_cwd) {
+            if !session_cwd_matches(header.cwd_string(), &resolved_cwd) {
                 continue;
             }
             return Ok(Some(path));
@@ -66,8 +64,7 @@ impl SessionManager {
 
     /// `SessionManager.list(cwd, sessionDir?, onProgress?, signal?)`。
     ///
-    /// 列出 cwd 对应的会话，按 `modified` 降序返回。`filter_cwd` 仅在“显式 session_dir
-    /// 且它不是 cwd 的默认目录”时启用：header 的 cwd 必须解析后等于 `cwd`，进度快照也会
+    /// 列出 cwd 对应的会话，按 `modified` 降序返回。header 的 cwd 必须解析后等于 `cwd`，进度快照也会
     /// 被同样过滤；但 `loaded`/`total` 仍统计全部候选文件，不扣除被过滤项。
     ///
     /// 取消：`signal` 中止时返回 `SessionListError`，`name` 通常为 `"AbortError"`；若 abort
@@ -91,12 +88,10 @@ impl SessionManager {
             name: "Error".to_string(),
             message: error.to_string(),
         })?;
-        let filter_cwd =
-            session_dir.is_some() && dir != get_default_session_dir_path(cwd, &default_agent_dir());
         let resolved_cwd = resolve_path_default(cwd);
         let include_cwd = resolved_cwd.clone();
         let include = move |session: &SessionInfo| -> bool {
-            !filter_cwd || session_cwd_matches(Some(session.cwd.as_str()), &include_cwd)
+            session_cwd_matches(Some(session.cwd.as_str()), &include_cwd)
         };
         let progress: Option<SessionListProgress> = on_progress.map(|callback| {
             let resolved_cwd = resolved_cwd.clone();
@@ -106,11 +101,7 @@ impl SessionManager {
                         sessions
                             .into_iter()
                             .filter(|session| {
-                                !filter_cwd
-                                    || session_cwd_matches(
-                                        Some(session.cwd.as_str()),
-                                        &resolved_cwd,
-                                    )
+                                session_cwd_matches(Some(session.cwd.as_str()), &resolved_cwd)
                             })
                             .collect::<Vec<_>>()
                     });

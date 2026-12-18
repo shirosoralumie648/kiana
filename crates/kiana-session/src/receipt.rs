@@ -7,6 +7,9 @@ use std::path::Path;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+mod workspace;
+pub(crate) use workspace::valid_revision;
+pub use workspace::workspace_fingerprint;
 
 use crate::subagent::result::{sha256_hex, sha256_json};
 
@@ -306,6 +309,10 @@ pub struct ReceiptContext {
     pub child_session_id: String,
     pub workdir: String,
     pub workspace_revision: Option<String>,
+    /// A shell receipt can only prove tests if dispatch and completion saw the same tree.
+    /// Older receipts omit this field and retain their original signature encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_revision_before: Option<String>,
 }
 
 impl ReceiptContext {
@@ -319,15 +326,17 @@ impl ReceiptContext {
             child_session_id: child.to_owned(),
             workdir: canonical_workdir(workdir),
             workspace_revision: None,
+            workspace_revision_before: None,
         }
     }
 
-    /// Bind the admitted Work and Run and record the checkout's current Git HEAD, if available.
+    /// Bind the admitted Work and Run and record the checkout's current working-tree-aware
+    /// Git revision fingerprint, if available.
     pub fn bind_work(&mut self, work_uid: &str, work_id: i64, run_id: &str) {
         self.work_uid = Some(work_uid.to_owned());
         self.work_id = Some(work_id);
         self.run_id = Some(run_id.to_owned());
-        self.workspace_revision = workspace_head(Path::new(&self.workdir));
+        self.workspace_revision = workspace_fingerprint(Path::new(&self.workdir));
     }
 }
 
@@ -340,14 +349,18 @@ pub(crate) fn canonical_workdir(workdir: &Path) -> String {
         .into_owned()
 }
 
+/// Observe a candidate without blocking the session thread or holding a
+/// portfolio lock. Failed observations never establish a baseline.
+pub(crate) async fn git_workspace_revision(workdir: &Path) -> Option<String> {
+    let workdir = workdir.to_path_buf();
+    tokio::task::spawn_blocking(move || workspace_fingerprint(&workdir))
+        .await
+        .ok()
+        .flatten()
+}
+
 pub(crate) fn workspace_head(workdir: &Path) -> Option<String> {
-    let head = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(workdir)
-        .output()
-        .ok()?;
-    let commit = std::str::from_utf8(&head.stdout).ok()?.trim();
-    (head.status.success() && !commit.is_empty()).then(|| format!("git:{commit}"))
+    workspace_fingerprint(workdir)
 }
 
 /// Expected receipt context for the sequence range issued by one Work worker.
@@ -373,7 +386,7 @@ pub struct ReceiptBinding<'a> {
 
 impl ReceiptBinding<'_> {
     fn decision_digest(&self) -> String {
-        sha256_json(&json!({
+        let mut decision = json!({
             "kind": "host_tool_dispatch",
             "hostBuiltin": self.host_builtin,
             "seq": self.seq,
@@ -385,7 +398,11 @@ impl ReceiptBinding<'_> {
             "childSessionId": self.context.child_session_id,
             "workdir": self.context.workdir,
             "workspaceRevision": self.context.workspace_revision,
-        }))
+        });
+        if let Some(before) = &self.context.workspace_revision_before {
+            decision["workspaceRevisionBefore"] = json!(before);
+        }
+        sha256_json(&decision)
     }
 
     pub(crate) fn verify(&self, receipt: &ToolReceipt, key: &VerifyingKey) -> bool {

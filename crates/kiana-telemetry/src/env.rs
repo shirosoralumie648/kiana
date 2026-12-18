@@ -1,3 +1,5 @@
+//! 按统一规则解析遥测布尔环境变量，区分显式关闭与未识别的输入。
+
 /// Parses a boolean environment value. Callers choose the fallback for unrecognized values.
 pub(crate) fn parse_env_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {

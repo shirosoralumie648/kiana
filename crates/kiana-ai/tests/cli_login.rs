@@ -1,7 +1,7 @@
 //! `cli.ts` 的可执行文件测试（离线，全部可运行）。
 //!
 //! `packages/ai` 的 `cli.ts` 没有对应的 vitest 文件；本测试覆盖 CLI 的可观察契约
-//! （`spec/ai-core.md` §3.1 的逐字文本）：
+//! （`docs/wiki/reference/spec/ai-core.md` §3.1 的逐字文本）：
 //! - 无参数 / `help` / `--help` / `-h` → 用法 + provider 列表，退出码 0；
 //! - `list` → 每行 `<id padEnd(20)> <name>`，只含 OAuth provider；
 //! - 未知命令 → stderr `Error: Unknown command: <cmd>`，退出码 1；

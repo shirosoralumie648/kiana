@@ -71,12 +71,21 @@ impl PermissionRule {
                 command, decision, ..
             } => {
                 request.action == ActionKind::Execute
-                    && (*decision != RuleDecision::Allow || !allow_rule_blocked(request))
                     && request
                         .command
                         .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|actual| actual == command.trim())
+                        .is_some_and(|actual| match decision {
+                            RuleDecision::Allow => {
+                                !allow_rule_blocked(request) && actual.trim() == command.trim()
+                            }
+                            RuleDecision::Ask | RuleDecision::Deny => {
+                                command::any_segment_matches_exact_kind(
+                                    actual,
+                                    command::ExactRestriction::Text(command),
+                                    request_shell_kind(request),
+                                )
+                            }
+                        })
             }
             Self::CommandWildcard {
                 pattern, decision, ..
@@ -256,20 +265,22 @@ fn exact_argv_matches(
     if request.action != ActionKind::Execute {
         return false;
     }
-    // 只匹配「可执行文件 + 参数序列完全相等」的单一简单命令：不是前缀、
-    // 不支持通配；复合命令/重定向/命令替换没有单一 argv，一律不匹配。
-    let Some(words) = single_simple_command_words(request) else {
-        return false;
-    };
-    if words.is_empty() || words != argv {
-        return false;
-    }
     match decision {
-        // Allow：可以覆盖内联解释器脚本（用户批准的就是这段字面代码），
-        // 但变量展开、网络、危险命令与不可信 shell 不可覆盖。
-        RuleDecision::Allow => !precise_allow_rule_blocked(request),
-        // Ask/Deny 只会收窄权限，不受安全事实影响。
-        RuleDecision::Ask | RuleDecision::Deny => true,
+        // Approval is valid for just this one simple invocation.
+        RuleDecision::Allow => {
+            !precise_allow_rule_blocked(request)
+                && single_simple_command_words(request)
+                    .is_some_and(|words| !words.is_empty() && words == argv)
+        }
+        RuleDecision::Ask | RuleDecision::Deny => {
+            request.command.as_deref().is_some_and(|actual| {
+                command::any_segment_matches_exact_kind(
+                    actual,
+                    command::ExactRestriction::Argv(argv),
+                    request_shell_kind(request),
+                )
+            })
+        }
     }
 }
 

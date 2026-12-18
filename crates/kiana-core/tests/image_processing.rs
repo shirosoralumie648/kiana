@@ -3,7 +3,7 @@
 //! TS: `test/image-processing.test.ts`（`convertToPng` / `loadPngTranscoder` / `resizeImage` /
 //! `formatDimensionNote`），并补充 EXIF 方向矩阵（TS 只覆盖 orientation 6）。
 //!
-//! 图片字节断言按 `ARCHITECTURE.md` §8 第 20 条放宽：只比对尺寸/格式/base64 限额；PNG 允许
+//! 图片字节断言按 `docs/wiki/reference/ARCHITECTURE.md` §8 第 20 条放宽：只比对尺寸/格式/base64 限额；PNG 允许
 //! 末位差异。`formatDimensionNote` 的文本用 TS 参考实现生成的黄金向量逐字比对。
 #![cfg(feature = "images")]
 

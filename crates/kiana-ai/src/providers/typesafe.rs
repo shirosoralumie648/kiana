@@ -5,7 +5,7 @@
 //! `get_models()`（chat 目录）恒为空，模型只出现在 `get_all_models()` 的
 //! `AnyModel::Classifier` 条目里，供 `Models.classify` 使用。
 //!
-//! 工厂由 [`crate::providers::all::builtin_providers`] 按 `spec/ai-core.md` §2.3.1 的固定
+//! 工厂由 [`crate::providers::all::builtin_providers`] 按 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定
 //! 顺序调用。没有 `base_url`：每条分类模型的 `baseUrl` 来自目录数据
 //! （`crates/kiana-ai/data/typesafe.json`）。
 //!

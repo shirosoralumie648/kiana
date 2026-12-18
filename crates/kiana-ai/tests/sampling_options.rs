@@ -2,7 +2,7 @@
 //!
 //! TS 测试通过 `compat.stream` / `compat.streamSimple` 捕获 provider 请求体，验证
 //! `temperature` / `top_p` / `top_k` / `min_p` 的合并顺序。请求体由各适配器构造；共享层负责的
-//! 是 `resolveSamplingParams` + `buildBaseOptions`（见 `spec/ai-api-anthropic-openai.md`
+//! 是 `resolveSamplingParams` + `buildBaseOptions`（见 `docs/wiki/reference/spec/ai-api-anthropic-openai.md`
 //! §7 的映射表）。因此这里直接断言这两个函数，而不是起 HTTP 服务器。
 //!
 //! 两条适配器专属用例在此显式说明覆盖位置：

@@ -1,0 +1,266 @@
+//! Each child opens an ordinary Work session with its own project trust,
+//! writer lease and tool policy. Never forward a desk prompt, project output
+//! or a model-provided path between sessions. A project may recheck only the
+//! directly required source directories selected by the host for this launch.
+
+use super::*;
+use kiana_core::config::{ENV_AGENT_DIR, ENV_SESSION_DIR, offline_override_enabled};
+use kiana_session::personal_home::portfolio::{BatchStep, inspect, review_batch};
+use std::process::Stdio;
+
+mod browser;
+pub(crate) use browser::BrowserProjects;
+mod locations;
+use locations::Locations;
+
+pub(crate) const UPSTREAM_STATUS: i32 = 3;
+
+struct Job<'a> {
+    id: &'a str,
+    path: PathBuf,
+    sources: Vec<PathBuf>,
+    step: BatchStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Preview,
+    Finished,
+    Check,
+    CheckUpstream,
+    Blocked,
+}
+
+pub(super) async fn run(args: &[String], policy: SettingsLoadPolicy, output: &Output) -> i32 {
+    match execute(args, policy).await {
+        Ok((report, code)) => {
+            output.write_line_stdout(&report);
+            code
+        }
+        Err(error) => {
+            output.write_line_stderr(&format!("Error: {error}"));
+            2
+        }
+    }
+}
+
+async fn execute(mut args: &[String], policy: SettingsLoadPolicy) -> Result<(String, i32), String> {
+    let mut preview = false;
+    let mut json = false;
+    let mut sources = Vec::new();
+    while let Some((arg, tail)) = args.split_first() {
+        match arg.as_str() {
+            "--preview" => preview = true,
+            "--json" => json = true,
+            "--source-dir" => {
+                let (directory, rest) = tail
+                    .split_first()
+                    .filter(|(s, _)| !s.is_empty() && !s.starts_with('-') && sources.len() < 8)
+                    .ok_or("Use --source-dir <registered-directory> up to eight times.")?;
+                sources.push(directory.to_owned());
+                args = rest;
+                continue;
+            }
+            _ => break,
+        }
+        args = tail;
+    }
+    if !matches!(args.len(), 2 | 4 | 6 | 8) {
+        return Err(
+            "Use kiana work run [--preview] [--json] [--source-dir <dir>] <handoff-id> <directory> ... (1–4 jobs)."
+                .into(),
+        );
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let (agent, custom) = super::portfolio::profile(policy);
+    let agent = cwd.join(agent);
+    let custom = custom.map(|dir| cwd.join(dir));
+    let root = kiana_session::workspace_home::root(&agent, custom.as_deref());
+    let requested = args
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[id, dir]| (id.as_str(), Path::new(dir)))
+        .collect::<Vec<_>>();
+    let steps = review_batch(&root, &requested)?;
+    let mut locations = Locations::new(&root, &sources)?;
+    for (_, dir) in &requested {
+        locations.register(&root, dir, true)?;
+    }
+    let jobs = requested
+        .into_iter()
+        .zip(steps)
+        .map(|((id, cwd), step)| {
+            let path = cwd
+                .canonicalize()
+                .map_err(|_| "Project directory unavailable.")?;
+            let sources = locations.select(&root, &step.source_projects)?;
+            Ok(Job {
+                id,
+                path,
+                step,
+                sources,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let results = run_reviewed(
+        &jobs,
+        &agent,
+        custom.as_deref(),
+        policy.skip_user_project_local,
+        preview,
+    )
+    .await?;
+    let snapshot = inspect(&root)?;
+    Ok(report(&jobs, results, &snapshot, preview, json))
+}
+
+async fn run_reviewed(
+    jobs: &[Job<'_>],
+    agent: &Path,
+    custom: Option<&Path>,
+    no_config: bool,
+    preview: bool,
+) -> Result<Vec<Outcome>, String> {
+    let mut results = vec![Outcome::Preview; jobs.len()];
+    if !preview {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        for wave in 1..=jobs.len() {
+            let mut running = Vec::new();
+            for (i, job) in jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.step.wave == wave)
+            {
+                if job
+                    .step
+                    .predecessors
+                    .iter()
+                    .any(|&prior| results[prior] != Outcome::Finished)
+                {
+                    results[i] = Outcome::Blocked;
+                } else {
+                    running.push((i, job));
+                }
+            }
+            // No portfolio lock across a subprocess wait. Each child rechecks
+            // binding, acceptance and claim state after acquiring its own lease.
+            let futures = running
+                .iter()
+                .map(|(_, job)| take(job, &exe, agent, custom, no_config));
+            let outcomes = futures::future::join_all(futures).await;
+            for ((i, _), outcome) in running.into_iter().zip(outcomes) {
+                results[i] = outcome;
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn project_process(
+    path: &Path,
+    exe: &Path,
+    agent: &Path,
+    custom: Option<&Path>,
+    no_config: bool,
+    offline: bool,
+) -> tokio::process::Command {
+    let mut child = tokio::process::Command::new(exe);
+    child
+        .current_dir(path)
+        .env(ENV_AGENT_DIR, agent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(dir) = custom {
+        child.env(ENV_SESSION_DIR, dir);
+    }
+    if no_config {
+        child.arg("--no-config");
+    }
+    if offline || offline_override_enabled() {
+        child.arg("--offline");
+    }
+    child
+}
+
+async fn take(
+    job: &Job<'_>,
+    exe: &Path,
+    agent: &Path,
+    custom: Option<&Path>,
+    no_config: bool,
+) -> Outcome {
+    let mut child = project_process(&job.path, exe, agent, custom, no_config, false);
+    child.args(["work", "take", job.id, "--pm-expect", &job.step.review_key]);
+    for source in &job.sources {
+        child.arg("--source-dir").arg(source);
+    }
+    match child.status().await {
+        Ok(status) if status.success() => Outcome::Finished,
+        Ok(status) if status.code() == Some(UPSTREAM_STATUS) => Outcome::CheckUpstream,
+        _ => Outcome::Check,
+    }
+}
+
+fn report(
+    jobs: &[Job<'_>],
+    results: Vec<Outcome>,
+    snapshot: &Value,
+    preview: bool,
+    json: bool,
+) -> (String, i32) {
+    let mut ok = true;
+    let mut rows = Vec::new();
+    let mut lines = Vec::new();
+    for (job, outcome) in jobs.iter().zip(results) {
+        let row = snapshot["tickets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["id"] == job.id);
+        let state = row.and_then(|t| t["state"].as_str()).unwrap_or("unknown");
+        let outdated = row.is_none_or(|t| t["outdated"] != false);
+        let result = match outcome {
+            Outcome::Preview => "preview",
+            Outcome::Finished if state == "accepted" && !outdated => "verified",
+            Outcome::CheckUpstream => {
+                ok = false;
+                "check_upstream"
+            }
+            Outcome::Blocked => {
+                ok = false;
+                "blocked"
+            }
+            _ => {
+                ok = false;
+                "check_project"
+            }
+        };
+        let step = &job.step;
+        rows.push(json!({"id":job.id,"project":step.project,"wave":step.wave,"state":state,"result":result,
+            "outdated":outdated, "sourceProjects": step.source_projects, "after":row.map(|t| &t["after"]), "receipt":row.map(|t| &t["receipt"])}));
+        lines.push(format!(
+            "Wave {} · {} · {} · {state} · {result}",
+            step.wave, step.project, job.id
+        ));
+        if !step.source_projects.is_empty() {
+            lines.push(format!(
+                "  核对直接上游版本 · {}",
+                step.source_projects.join("、")
+            ));
+        }
+    }
+    if !ok {
+        lines.push("Inspect work portfolio and the receiving project's Work. Reconcile interrupted claims before issuing another brief.".into());
+    }
+    let report = if json {
+        let mut value = json!({"preview":preview,"jobs":rows});
+        sanitize(&mut value);
+        stringify(&value)
+    } else {
+        lines.join("\n")
+    };
+    (report, if ok { 0 } else { 1 })
+}

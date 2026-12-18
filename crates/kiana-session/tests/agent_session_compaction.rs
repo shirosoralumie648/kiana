@@ -558,7 +558,16 @@ async fn allows_a_queued_prompt_to_start_when_manual_compaction_ends() {
             }
         }));
 
-        harness.session.compact(None).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.session.compact(None),
+        )
+        .await
+        .expect("the next turn must not keep the old observation open")
+        .unwrap();
+        let observed = harness.session.last_condensation().unwrap();
+        assert!(observed.is_settled(), "{observed:?}");
+        assert_eq!(Some(observed.after_tokens), result.estimated_tokens_after);
         let handle = queued
             .lock()
             .unwrap()

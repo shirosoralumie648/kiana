@@ -31,6 +31,8 @@ fn running_record(task_id: &str, session_id: &str, output_path: &str) -> Backgro
         work_backed: false,
         work_id: None,
         run_id: None,
+        scope_work_id: None,
+        scope_work_uid: None,
     }
 }
 
@@ -94,4 +96,51 @@ async fn crash_leaves_a_running_record_that_the_next_process_terminalizes_once()
     assert!(record.is_terminal());
     assert_eq!(record.terminal_seq, 1);
     assert!(record.notified);
+}
+
+#[tokio::test]
+async fn restart_preserves_originating_home_or_work_and_reads_pre_scope_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("journal");
+    let outputs = temp.path().join("outputs");
+    std::fs::create_dir_all(&outputs).unwrap();
+    let scopes = [
+        ("task_home", None, Some("pm-home:session-a")),
+        ("task_project", Some(1), Some("uid1")),
+        ("task_legacy", None, None),
+    ];
+    {
+        let journal = DurableTaskJournal::new(&directory);
+        for (id, number, uid) in scopes {
+            let path = outputs.join(format!("{id}.output"));
+            std::fs::write(&path, "partial").unwrap();
+            let mut record = running_record(id, "session-a", &path.to_string_lossy());
+            record.scope_work_id = number;
+            record.scope_work_uid = uid.map(str::to_owned);
+            if uid.is_none() {
+                let json = serde_json::to_value(&record).unwrap();
+                assert!(json.get("scopeWorkId").is_none() && json.get("scopeWorkUid").is_none());
+                record = serde_json::from_value(json).unwrap();
+            }
+            journal.save(record).await.unwrap();
+        }
+    }
+    let journal = Arc::new(DurableTaskJournal::new(&directory));
+    let manager = BackgroundTaskManager::new(BackgroundTaskOptions::new(
+        &outputs,
+        journal.clone(),
+        journal.clone(),
+    ));
+    manager.sweep().await.unwrap();
+    let messages = journal.take_notifications();
+    assert_eq!(messages.len(), scopes.len());
+    for (id, number, uid) in scopes {
+        let message = messages.iter().find(|m| m.task_id == id).unwrap();
+        assert_eq!(message.scope_work_id, number);
+        assert_eq!(message.scope_work_uid.as_deref(), uid);
+        assert_eq!(message.verification, None);
+    }
+    journal.mark_deliveries_consumed(&messages).await.unwrap();
+    manager.sweep().await.unwrap();
+    assert!(journal.take_notifications().is_empty());
 }

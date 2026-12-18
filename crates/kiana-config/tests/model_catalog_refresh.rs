@@ -1,7 +1,7 @@
 //! `model-catalog-refresh.test.ts` 的运行时等价物（3 个用例）。
 //!
 //! TS 文件测试的是 `modes/interactive/model-catalog-refresh.ts` 的调用方共享逻辑，该 helper
-//! 不在本单元范围内。这里按 `spec/ca-config-models.md` §2.20.13 的 `refresh()` 语义移植同一组
+//! 不在本单元范围内。这里按 `docs/wiki/reference/spec/ca-config-models.md` §2.20.13 的 `refresh()` 语义移植同一组
 //! 可观察保证：中止的调用报告 `aborted`、已发起的 provider 刷新收到取消信号、放弃后可以重新
 //! 启动刷新。
 

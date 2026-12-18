@@ -1,4 +1,4 @@
-// 真 CJS 加载器（spec/design-extension-runtime.md §3.5）。
+// 真 CJS 加载器（docs/wiki/reference/spec/design-extension-runtime.md §3.5）。
 //
 // Rust 侧 loader/cjs.rs 把一个 CJS 文件包装成 ESM 模块，其中的 require 来自
 // globalThis.__kiana_make_require(name, dir)。递归的 require 在这里用 new Function 求值：

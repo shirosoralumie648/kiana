@@ -234,7 +234,7 @@ impl AgentSession {
     /// 因此这个入口面向外部命令/网络工作，而不是递归驱动同一个 AgentSession。
     pub async fn start_background_task<F, Fut>(
         &self,
-        spec: crate::background::BackgroundTaskSpec,
+        mut spec: crate::background::BackgroundTaskSpec,
         work: F,
     ) -> Result<crate::background::BackgroundTaskHandle, crate::background::BackgroundTaskError>
     where
@@ -244,6 +244,20 @@ impl AgentSession {
         let Some(manager) = self.background_task_manager() else {
             return Err(crate::background::BackgroundTaskError::NoRuntime);
         };
+        if spec.scope_work_id.is_none() && spec.scope_work_uid.is_none() {
+            let (active_work_id, active_work_uid) = self.core.active_notification_scope();
+            if active_work_id.is_some() || active_work_uid.is_some() {
+                spec.scope_work_id = active_work_id;
+                spec.scope_work_uid = active_work_uid;
+            } else if let Some(work_id) = spec.work_id {
+                spec.scope_work_id = Some(work_id);
+                spec.scope_work_uid = self.core.known_work_uid(crate::subagent::WorkId(work_id));
+            }
+        } else if let Some(work_id) = spec.scope_work_id
+            && spec.scope_work_uid.is_none()
+        {
+            spec.scope_work_uid = self.core.known_work_uid(crate::subagent::WorkId(work_id));
+        }
         manager.start(spec, work).await
     }
 

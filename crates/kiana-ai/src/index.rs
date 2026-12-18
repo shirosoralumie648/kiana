@@ -8,7 +8,7 @@
 //!
 //! 1. `typebox` 的 `Static`/`TSchema`/`Type`——Rust 侧没有 TypeBox；JSON Schema 由
 //!    [`crate::utils::typebox_helpers`] 与验证模块承担，因此这三项没有对应符号（见
-//!    `ARCHITECTURE.md` §8）。
+//!    `docs/wiki/reference/ARCHITECTURE.md` §8）。
 //! 2. `api/lazy.ts` 的全部导出。
 //! 3. 各 `api/*.ts` 的 `*Options` 类型（type-only；Rust 侧是普通结构体）。
 //! 4. `auth/*`、`models.ts`、`models-store.ts`、`providers/faux.ts`、

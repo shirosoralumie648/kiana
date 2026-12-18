@@ -1,3 +1,5 @@
+//! 为一次定时触发建立受限会话，限制上下文、工具、回合数与等待时间。
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;

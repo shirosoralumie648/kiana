@@ -4,7 +4,7 @@
 //! compat 自动检测与覆盖、`reasoning_details` 流式合并、Anthropic 风格 `cache_control`、
 //! `chat_template_kwargs` / thinking 字段族、工具调用分片与 grammar 工具。
 //!
-//! Rust 侧入口（`spec/ai-api-anthropic-openai.md` §1.3/§8.5）：
+//! Rust 侧入口（`docs/wiki/reference/spec/ai-api-anthropic-openai.md` §1.3/§8.5）：
 //! - [`stream`]：完整选项，**同步**返回事件流（请求期失败进入流上的 `error` 事件）；
 //! - [`stream_simple`]：简单选项，缺鉴权时返回 `Err`（TS 的同步 throw）；
 //! - [`openai_completions_api`]：`lazyApi(() => import(...))` 的 `ProviderStreams` 包装。
@@ -37,7 +37,7 @@
 //! # 关键不变量
 //!
 //! - 流式状态用**内容块下标**（`usize`）而不是 TS 的对象引用做键
-//!   （`spec/ai-api-anthropic-openai.md` §6.3.12）；`by_index` / `by_id` 把后续只带
+//!   （`docs/wiki/reference/spec/ai-api-anthropic-openai.md` §6.3.12）；`by_index` / `by_id` 把后续只带
 //!   `index` 或只带 `id` 的分片归并到同一个工具调用块。
 //! - `reasoning_details` 的运输方式是 JSON 字符串：流式期间累积成数组，收尾时
 //!   `JSON.stringify` 写进 `ThinkingContent::thinking_signature`；下一轮请求再从签名解析回来。
@@ -53,7 +53,7 @@
 //! - [`stream`] 会先对 context 调一次 `resolve_transcript`（按 compat 折叠中途 system 消息），
 //!   [`convert_messages`] 内部还会对收到的 context 再调用一次；该操作幂等，重复调用无副作用。
 
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定（`Display` 必须等于 TS 的
 // `error.message`），因此结果类型只按文档要求携带它。
 #![allow(clippy::result_large_err)]
 use std::collections::HashMap;
@@ -410,7 +410,7 @@ pub fn detect_compat(model: &Model) -> ResolvedOpenAICompletionsCompat {
     let base_url = model.base_url.as_str();
 
     // 第一层：按服务商名或域名归组。变量名沿用 TS 的 isXxx，便于与
-    // `spec/ai-api-anthropic-openai.md` §2.10.14 逐条对照。
+    // `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.10.14 逐条对照。
     let is_zai = provider == "zai"
         || provider == "zai-coding-cn"
         || base_url.contains("api.z.ai")
@@ -1266,7 +1266,7 @@ fn build_params(
 
     // 思考参数按 provider 方言分派。所有分支都先要求 `model.reasoning == Some(true)`：
     // 非推理模型即使调用方传了 reasoning_effort，也不能凭空写思考字段。
-    // 各方言写出的字段与回退规则见 `spec/ai-api-anthropic-openai.md` §2.10.7 的表格；
+    // 各方言写出的字段与回退规则见 `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §2.10.7 的表格；
     // 未匹配到任何方言（含 `"openai"`）时走最后的默认分支。
     match compat.thinking_format.as_str() {
         "zai" if model_reasoning => {
@@ -2760,7 +2760,7 @@ impl From<AiError> for CompletionsRunError {
 /// 5. 推 `start`（在 `ensure_response_body` 之前，复刻 SDK 的迭代期报错时序）；
 /// 6. SSE 循环与收尾校验（顺序见函数末尾注释）。
 ///
-/// 错误消息逐字固定（`spec/ai-api-anthropic-openai.md` §3.1.9）：缺鉴权、
+/// 错误消息逐字固定（`docs/wiki/reference/spec/ai-api-anthropic-openai.md` §3.1.9）：缺鉴权、
 /// `Request was aborted`、`Stream ended without finish_reason`、
 /// `Provider returned an error stop reason`。
 async fn run_completions_inner(
@@ -3224,7 +3224,7 @@ pub fn stream(
 /// `streamSimple`（导出）：简单选项；缺鉴权时同步返回 `Err`。
 ///
 /// 与 [`stream`] 的关键差异：`get_client_api_key` 在**同步阶段**执行，因此缺 API key
-/// 时直接返回 `Err`（同步校验鉴权失败，见 `spec/ai-api-anthropic-openai.md` §1.3）；
+/// 时直接返回 `Err`（同步校验鉴权失败，见 `docs/wiki/reference/spec/ai-api-anthropic-openai.md` §1.3）；
 /// 其余错误仍然进入流上的 `error` 事件。
 ///
 /// `options.reasoning` 先经 `clamp_thinking_level` 按模型能力夹取，`off` 映射为 `None`

@@ -34,7 +34,7 @@
 //! - 直接渲染没有高度参数：传给 `visible` 回调的视口高度取 `MAX_SAFE_INTEGER`（表示不限高）；
 //!   输出行数 = 各可见子项分配高度之和 + `gap * (可见子项数 - 1)`（没有可见子项时为 0 行）。
 //! - 测量模式下 `allocate_stack_sizes` 既不生长也不收缩（`available_size = None`），只按
-//!   `basis`/`min_size`/`max_size` 夹取自然高度，与 `spec/tui-components.md` §2.2 的 TS
+//!   `basis`/`min_size`/`max_size` 夹取自然高度，与 `docs/wiki/reference/spec/tui-components.md` §2.2 的 TS
 //!   流程一致。
 //! - `render` 不把行裁到 `width`，也不把行数裁到某个高度；每行宽度由子项自己保证
 //!   （`Text`/`TruncatedText` 会补到整宽）。

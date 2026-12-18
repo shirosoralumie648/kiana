@@ -73,6 +73,7 @@ struct PairedClient {
     cookie: String,
     bearer: Option<String>,
     connection: Arc<Connection>,
+    windows: HashMap<String, (Arc<Connection>, tokio::time::Instant)>,
     hello_attempts: VecDeque<u64>,
     request_budget: RateWindow,
 }
@@ -235,6 +236,7 @@ impl ControlPlane {
                 cookie: cookie.clone(),
                 bearer: None,
                 connection,
+                windows: HashMap::new(),
                 hello_attempts: VecDeque::new(),
                 request_budget: RateWindow::default(),
             },
@@ -295,8 +297,13 @@ impl ControlPlane {
         }
         if method == "hello" {
             let mut state = crate::lock_unpoisoned(&self.state);
-            if let Some(client) = state.clients.get_mut(client_id)
-                && !take_attempt(&mut client.hello_attempts, self.clock.now_ms())
+            if let Some(client) = state.clients.values_mut().find(|owner| {
+                owner.connection.client_id() == client_id
+                    || owner
+                        .windows
+                        .values()
+                        .any(|(window, _)| window.client_id() == client_id)
+            }) && !take_attempt(&mut client.hello_attempts, self.clock.now_ms())
             {
                 return rpc_error(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited);
             }

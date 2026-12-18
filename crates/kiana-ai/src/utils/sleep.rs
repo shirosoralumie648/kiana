@@ -46,7 +46,7 @@ use crate::utils::abort::AbortScope;
 /// 取消一旦发生就不会恢复：同一 `scope` 上的后续调用会在开头的检查里立即失败。
 ///
 /// TS: `utils/sleep.ts#sleep`
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub async fn sleep(ms: u64, scope: &AbortScope) -> Result<(), AiError> {
     if scope.is_aborted() {

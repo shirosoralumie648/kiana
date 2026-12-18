@@ -135,6 +135,15 @@ fn resolve_unfocused(
     input: &WorkScopeInput<'_>,
     current_works: &[WorkLedgerV3],
 ) -> Result<ScopedProjection, ContextScopeError> {
+    if personal_home(history.iter().rev()) {
+        let uid = home_checkpoint_uid(input.conversation_id);
+        return Ok(scope_projection_for_focus(
+            projection,
+            history,
+            Some(FocusIdentity::Home),
+            Some(&uid),
+        ));
+    }
     if engine_unfocused(history) {
         let uid = unfocused_checkpoint_uid(input.conversation_id);
         return Ok(scope_projection_for_focus(
@@ -199,8 +208,19 @@ pub fn scope_projection_with_history_for(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FocusIdentity<'a> {
+    Home,
     Legacy(WorkId),
     Uid(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryOwner<'a> {
+    /// Entry recorded before any focus marker appeared in branch history (shared baseline).
+    Baseline,
+    /// Entry recorded while a specific Work was focused.
+    Work(FocusIdentity<'a>),
+    /// Entry recorded after focus was explicitly cleared (Agents / unfocused mode).
+    Unfocused,
 }
 
 fn scope_projection_for_focus(
@@ -210,23 +230,34 @@ fn scope_projection_for_focus(
     work_uid: Option<&str>,
 ) -> ScopedProjection {
     let mut owners = std::collections::HashMap::new();
-    let mut current = None;
+    let mut current: Option<FocusIdentity<'_>> = None;
     let mut marker_found = false;
+    let mut separate_agent_history = false;
     for entry in history {
         if let Some(marker) = focus_work_id(entry) {
+            separate_agent_history |= home_marker(entry)
+                || matches!(entry,
+                SessionEntry::Custom(custom) if custom.data.as_ref()
+                    .and_then(|data| data.get("productScope")).and_then(|value| value.as_bool()) == Some(true));
             marker_found = true;
             current = marker
                 .map(FocusIdentity::Legacy)
-                .or_else(|| focus_work_uid(entry).map(FocusIdentity::Uid));
+                .or_else(|| focus_work_uid(entry).map(FocusIdentity::Uid))
+                .or_else(|| home_marker(entry).then_some(FocusIdentity::Home));
             continue;
         }
-        if active.is_none() || !marker_found || current.is_some() {
-            owners.insert(entry.id().to_string(), current);
-        }
+        let owner = if !marker_found {
+            EntryOwner::Baseline
+        } else if let Some(identity) = current {
+            EntryOwner::Work(identity)
+        } else {
+            EntryOwner::Unfocused
+        };
+        owners.insert(entry.id().to_string(), owner);
     }
     let legacy_id = active.and_then(|identity| match identity {
         FocusIdentity::Legacy(id) => Some(id),
-        FocusIdentity::Uid(_) => None,
+        FocusIdentity::Uid(_) | FocusIdentity::Home => None,
     });
     let checkpoint = latest_work_checkpoint(
         history,
@@ -268,26 +299,37 @@ fn scope_projection_for_focus(
             excluded_entries = excluded_entries.saturating_add(1);
             continue;
         }
-        let always_keep = projected
-            .messages
-            .iter()
-            .all(|message| message.role() == "system");
-        let owner = owners.get(&entry_id);
-        if owner.is_some_and(|owner| always_keep || owner.is_none() || *owner == active) {
+        // The legacy set_active_work API shared a pre-focus baseline. Product
+        // navigation assigns that baseline to the original Agent conversation.
+        let owner = owners.get(&entry_id).copied();
+        let include = match (owner, active) {
+            (Some(EntryOwner::Baseline), Some(FocusIdentity::Home)) => false,
+            (Some(EntryOwner::Baseline), Some(_)) if separate_agent_history => false,
+            (Some(EntryOwner::Baseline), _) => true,
+            (Some(EntryOwner::Work(identity)), Some(active)) => identity == active,
+            (Some(EntryOwner::Unfocused), None) => true,
+            _ => false,
+        };
+        if include {
             messages.extend(projected.messages.iter().cloned());
             included_entry_ids.push(entry_id);
         } else {
             excluded_entries = excluded_entries.saturating_add(1);
         }
     }
+    let home = active == Some(FocusIdentity::Home);
     ScopedProjection {
         messages,
         included_entry_ids,
         excluded_entries,
-        focus_applied: active.is_some(),
+        focus_applied: active.is_some() && !home,
         work_id: legacy_id,
-        status: active.map_or(ScopeStatus::Unfocused, |_| ScopeStatus::Applied),
-        work_uid: active.and(work_uid).map(str::to_owned),
+        status: match active {
+            Some(FocusIdentity::Home) => ScopeStatus::PersonalHome,
+            Some(_) => ScopeStatus::Applied,
+            None => ScopeStatus::Unfocused,
+        },
+        work_uid: active.filter(|_| !home).and(work_uid).map(str::to_owned),
         degraded_reason: None,
         marker_found,
     }

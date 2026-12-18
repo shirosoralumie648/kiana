@@ -186,6 +186,15 @@ async fn rewind_code_only_uses_mapping_and_preserves_user_and_untracked_files() 
         let file = session.session_file().unwrap();
         let bytes = std::fs::read(&file).unwrap();
 
+        let preview = session.preview_rewind(&turn).unwrap();
+        assert_eq!(preview.affected_files, ["tracked"]);
+        assert_eq!(preview.skipped_user_edits, ["user-edited"]);
+        assert_eq!(preview.skipped_no_ledger, ["untracked"]);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("tracked")).unwrap(),
+            "after"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
         let report = session.rewind(&turn, RewindMode::CodeOnly).await.unwrap();
         assert_eq!(report.warning, None);
         assert!(report.conversation.is_none());
@@ -283,6 +292,10 @@ async fn rewind_both_commits_conversation_only_after_code_succeeds() {
         record_agent_writes(&harness, &["tracked"]);
         let transcript = session.session_file().unwrap();
 
+        assert!(matches!(
+            session.preview_rewind(&turn),
+            Err(RewindError::MissingMapping(_))
+        ));
         assert!(matches!(
             session.rewind(&turn, RewindMode::CodeAndConversation).await,
             Err(RewindError::MissingMapping(_))

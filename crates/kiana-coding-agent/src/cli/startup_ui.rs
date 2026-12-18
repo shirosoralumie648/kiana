@@ -12,7 +12,7 @@
 //!
 //! TUI 类型基于 `Rc`，因此这些函数只能运行在 `LocalSet` 上（TS 里是同一个事件循环）。
 //!
-//! TS 源：`packages/coding-agent/src/cli/startup-ui.ts`、`spec/ca-cli.md` §2.19。
+//! TS 源：`packages/coding-agent/src/cli/startup-ui.ts`、`docs/wiki/reference/spec/ca-cli.md` §2.19。
 //!
 //! ## 本模块包含两类东西
 //!

@@ -98,17 +98,14 @@ pub(super) async fn set_active(
 ) -> Result<(ActiveSelection, Value), IdeError> {
     let (provider, model_id, model) = resolve_chat_model(runtime, &request).await?;
     let agent_dir = resolve_agent_dir(runtime);
-    let persisted_thinking = persist_defaults(
-        agent_dir,
-        provider.clone(),
-        model_id.clone(),
-        request.thinking_level,
-    )
-    .await?;
-    let requested_thinking = request.thinking_level.unwrap_or(persisted_thinking);
-    let clamp = clamp_thinking_level_with_info(&model, requested_thinking);
-    let mut effective_thinking = clamp.effective;
-    if let Some(synced) = sync_live_sessions(
+    let requested_thinking = match request.thinking_level {
+        Some(level) => level,
+        None => read_persisted_defaults(agent_dir.clone())
+            .await?
+            .2
+            .unwrap_or(ModelThinkingLevel::Off),
+    };
+    let synced = sync_live_sessions(
         runtime,
         &provider,
         &model_id,
@@ -116,10 +113,17 @@ pub(super) async fn set_active(
         cancel,
         feed,
     )
-    .await?
-    {
-        effective_thinking = synced;
-    }
+    .await?;
+    let effective_thinking = synced
+        .unwrap_or_else(|| clamp_thinking_level_with_info(&model, requested_thinking).effective);
+    // Do not change the saved defaults when the host rejected or did not acknowledge a switch.
+    persist_defaults(
+        agent_dir,
+        provider.clone(),
+        model_id.clone(),
+        requested_thinking,
+    )
+    .await?;
     let budget_tokens = effective_thinking_budget(&model, requested_thinking);
     let mut effort_event = json!({
         "provider": provider,
@@ -130,7 +134,9 @@ pub(super) async fn set_active(
         "budget_tokens": budget_tokens,
     });
     view::redact_provider(runtime, &provider, &mut effort_event);
-    let _ = feed.publish(EventChannel::Durable, "model.effort_applied", &effort_event);
+    if synced.is_some() {
+        let _ = feed.publish(EventChannel::Durable, "model.effort_applied", &effort_event);
+    }
     let supported = get_supported_thinking_levels(&model);
     let selection = ActiveSelection {
         provider: provider.clone(),
@@ -144,6 +150,7 @@ pub(super) async fn set_active(
         "effective_thinking": effective_thinking,
         "clamped": effective_thinking != requested_thinking,
         "budget_tokens": budget_tokens,
+        "live_applied": synced.is_some(),
         "configured": true,
         "available": true,
         "supported_thinking_levels": supported,
@@ -368,19 +375,27 @@ async fn sync_live_sessions(
         "model_id": model_id,
         "thinking_level": thinking_level,
     });
-    let _ = feed.publish(EventChannel::Volatile, "model.active_apply", &payload);
+    let unconfirmed = || {
+        IdeError::with_message(
+            StatusCode::GATEWAY_TIMEOUT,
+            "E_MODEL_SYNC_TIMEOUT",
+            "Live session model switch is unconfirmed. Defaults were not changed.",
+        )
+    };
+    feed.publish(EventChannel::Volatile, "model.active_apply", &payload)
+        .map_err(|_| unconfirmed())?;
     let deadline = tokio::time::Instant::now() + HOST_SYNC_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Ok(None);
+            return Err(unconfirmed());
         }
         let next = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(IdeError::invalid("Request cancelled")),
             event = tokio::time::timeout(remaining, ack.recv()) => match event {
                 Ok(Some(event)) => event,
-                _ => return Ok(None),
+                _ => return Err(unconfirmed()),
             },
         };
         if next.event_type() != "model.active_applied" {
@@ -397,7 +412,7 @@ async fn sync_live_sessions(
             let effective = data
                 .get("effective_thinking")
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
-            return Ok(effective);
+            return effective.map(Some).ok_or_else(unconfirmed);
         }
         let fallback = "Failed to apply active model to live session";
         let mut msg = json!({
@@ -487,11 +502,14 @@ async fn read_persisted_defaults(
                 project_trusted: Some(false),
             },
         );
-        (
-            settings.get_default_provider(),
-            settings.get_default_model(),
-            settings.get_default_thinking_level(),
-        )
+        let provider = settings.get_default_provider();
+        let model = settings.get_default_model();
+        let level = provider
+            .as_deref()
+            .zip(model.as_deref())
+            .and_then(|(provider, model)| settings.get_model_thinking_level(provider, model))
+            .or_else(|| settings.get_default_thinking_level());
+        (provider, model, level)
     })
     .await
     .map_err(|_| IdeError::internal())
@@ -501,8 +519,8 @@ async fn persist_defaults(
     agent_dir: PathBuf,
     provider: String,
     model_id: String,
-    thinking_level: Option<ModelThinkingLevel>,
-) -> Result<ModelThinkingLevel, IdeError> {
+    thinking_level: ModelThinkingLevel,
+) -> Result<(), IdeError> {
     tokio::task::spawn_blocking(move || {
         let dir = agent_dir.to_string_lossy();
         let settings = SettingsManager::create_with_options(
@@ -512,21 +530,15 @@ async fn persist_defaults(
                 project_trusted: Some(false),
             },
         );
-        settings.set_default_model_and_provider(provider, model_id);
-        if let Some(level) = thinking_level {
-            settings.set_default_thinking_level(level);
-        }
-        let errors = settings.drain_errors();
-        if let Some(first) = errors.into_iter().next() {
-            return Err(IdeError::with_message(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "E_SETTINGS_WRITE",
-                format!("Failed to persist active model settings: {}", first.error),
-            ));
-        }
-        Ok(settings
-            .get_default_thinking_level()
-            .unwrap_or(ModelThinkingLevel::Off))
+        settings
+            .set_default_model_with_thinking(provider, model_id, thinking_level)
+            .map_err(|_| {
+                IdeError::with_message(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "E_SETTINGS_WRITE",
+                    "Failed to persist the model selection. Live sessions may already use it.",
+                )
+            })
     })
     .await
     .map_err(|_| IdeError::internal())?

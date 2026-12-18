@@ -8,7 +8,7 @@
 //! 上层（agent / session / extension 运行时）通过 `recv()` 或 `take_receiver()` 消费，
 //! 只关心最终消息的调用方直接 `await result()`。
 //!
-//! Rust 侧逐条复刻这套队列语义（`ARCHITECTURE.md` §4.2/§4.9 冻结的表面：`push`/`end`/
+//! Rust 侧逐条复刻这套队列语义（`docs/wiki/reference/ARCHITECTURE.md` §4.2/§4.9 冻结的表面：`push`/`end`/
 //! `result`/`recv`）：
 //!
 //! - [`AssistantMessageEventStream::new`] 创建（对应 `new AssistantMessageEventStream()`）。
@@ -71,7 +71,7 @@ use tokio::sync::oneshot;
 
 use crate::types::{AssistantMessage, AssistantMessageEvent};
 
-/// 骨架期 mpsc 实现的事件缓冲上限（`ARCHITECTURE.md` §4.2）。
+/// 骨架期 mpsc 实现的事件缓冲上限（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 ///
 /// 现在的实现与 TS 的 `FifoQueue` 一样无上限，因此本常量不再限制事件队列；保留它是为了让按名字
 /// 引用它的代码继续编译（§4.9 记录了该常量）。

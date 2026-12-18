@@ -1,4 +1,4 @@
-//! OAuth 的 types/errors/discovery（`spec/telemetry-mcp.md` §18.1–§18.3、§27.2、§27.5）。
+//! OAuth 的 types/errors/discovery（`docs/wiki/reference/spec/telemetry-mcp.md` §18.1–§18.3、§27.2、§27.5）。
 //!
 //! 黄金数据由 TS 参照实现（`packages/mcp/src/oauth/{types,discovery}.ts`，Node 26）生成，
 //! 见 `tests/fixtures/oauth_*.json`。覆盖：

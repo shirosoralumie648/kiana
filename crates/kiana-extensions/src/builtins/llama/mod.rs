@@ -38,7 +38,7 @@
 //! # 重要约束
 //!
 //! - 扩展运行时（`kiana-extensions`）运行在单线程 `tokio::task::LocalSet` 上
-//!   （`ARCHITECTURE.md` §4.2），因此本目录的 UI 回调使用 `Rc<RefCell<_>>` 与
+//!   （`docs/wiki/reference/ARCHITECTURE.md` §4.2），因此本目录的 UI 回调使用 `Rc<RefCell<_>>` 与
 //!   `LocalBoxFuture`，不能跨线程发送。
 //! - 对外错误统一是 `kiana_ai::error::AiError`；用户可见文案是当前稳定契约（见
 //!   [`index`] 的模块文档与 `tests/llama_extension.rs`）。

@@ -1,6 +1,6 @@
 //! `extension-selector` / `extension-input` / `extension-editor` 的行为测试。
 //!
-//! TS 侧没有直接覆盖这三个组件的测试文件；这里覆盖 spec/ca-interactive-components.md
+//! TS 侧没有直接覆盖这三个组件的测试文件；这里覆盖 docs/wiki/reference/spec/ca-interactive-components.md
 //! §2.54.3–§2.54.5、§2.54.10 的关键行为（clamp、展开键、提交/取消、倒计时标题、外部编辑器）。
 
 use std::cell::{Cell, RefCell};

@@ -541,8 +541,8 @@ fn public_surface_helpers_are_callable() {
     assert_eq!(kiana_tui::theme::TERMINAL_QUERY_TIMEOUT_MS, 100);
     let descriptor: &kiana_tui::theme::ThemeTokenDescriptor = &kiana_tui::theme::THEME_TOKENS[0];
     assert_eq!(descriptor.slot, kiana_tui::theme::Slot::Foreground);
-    assert_eq!(kiana_tui::theme::ThemeToken::NAMES.len(), 64);
-    assert_eq!(kiana_tui::theme::THEME_COLOR_NAMES.len(), 64);
+    assert_eq!(kiana_tui::theme::ThemeToken::NAMES.len(), 78);
+    assert_eq!(kiana_tui::theme::THEME_COLOR_NAMES.len(), 78);
     assert_eq!(
         kiana_tui::theme::ThemeColorValue::Index(3).as_index(),
         Some(3)

@@ -1,3 +1,5 @@
+//! 从有效设置中读取默认渠道、模型和推理等级，并提供对应的更新入口。
+
 use indexmap::IndexMap;
 use serde_json::Value;
 

@@ -1,3 +1,5 @@
+//! 解析协议日志的迁移、预演与回滚选项，将文件操作委托给 `kiana-server`。
+
 use std::path::Path;
 
 pub use kiana_server::protocol_migration::migrate_if_present;

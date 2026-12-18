@@ -138,7 +138,7 @@ impl WorkEngine {
         Ok(charter)
     }
 
-    fn charter_for_role(&self, role: &str) -> Result<WorkCharter, WorkEngineError> {
+    pub(super) fn charter_for_role(&self, role: &str) -> Result<WorkCharter, WorkEngineError> {
         let mut matching = None;
         for id in self.charter_ids()? {
             let charter = self.charter(&id)?;

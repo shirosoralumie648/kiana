@@ -1,3 +1,4 @@
+use crate::accessibility::is_ascii_only;
 use crate::components::markdown::{InlineStyleContext, Markdown};
 use crate::markdown::TableToken;
 use crate::selection_metadata::mark_decoration_line;
@@ -23,9 +24,10 @@ impl Markdown {
             return lines;
         }
 
+        let rule_char = if is_ascii_only() { "-" } else { "─" };
         for (index, row) in token.rows.iter().enumerate() {
             if index > 0 {
-                lines.push(mark_decoration_line("─".repeat(width)));
+                lines.push(mark_decoration_line(rule_char.repeat(width)));
             }
             for (header, cell) in headers.iter().zip(row) {
                 let text = self.render_inline_tokens(&cell.tokens, style);

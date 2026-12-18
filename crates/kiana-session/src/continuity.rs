@@ -185,9 +185,11 @@ impl ContinuityOptions {
         }
     }
 
-    /// Enable checkpoints, durable Work records, and acceptance receipts for a local host.
+    /// Local interactive hosts keep the background journal and Work receipts.
+    /// This enables an explicit delegation. It does not resume commands at startup.
     pub fn local_host(state_dir: impl Into<PathBuf>) -> Self {
         Self {
+            background: true,
             work: true,
             acceptance: true,
             ..Self::checkpoints_only(state_dir)
@@ -472,13 +474,23 @@ impl std::fmt::Debug for ContinuityRuntime {
 impl ContinuityRuntime {
     /// 新建运行时。目录懒创建：构造本身不触碰文件系统。
     pub fn new(options: ContinuityOptions) -> Arc<Self> {
-        let execution = options.execution.then(|| {
+        Self::for_header(options, &JsonValue::Null)
+    }
+
+    fn execution_controller(
+        options: &ContinuityOptions,
+    ) -> Option<Arc<ExecutionController<FileExecutionStore>>> {
+        options.execution.then(|| {
             let controller = ExecutionController::new(Arc::new(FileExecutionStore::new(
                 options.execution_dir(),
             )))
             .with_max_attempts(options.max_execution_attempts);
             Arc::new(controller)
-        });
+        })
+    }
+
+    pub(crate) fn for_header(options: ContinuityOptions, header: &JsonValue) -> Arc<Self> {
+        let execution = Self::execution_controller(&options);
         let checkpoints = options.checkpoints.then(|| {
             CheckpointManager::new(options.checkpoint_dir(), CheckpointOptions::default())
         });
@@ -508,9 +520,12 @@ impl ContinuityRuntime {
         } else {
             (None, None, Vec::new())
         };
-        let work_store = options
-            .work
-            .then(|| Arc::new(DurableWorkStore::new(options.work_dir())));
+        let work_store = options.work.then(|| {
+            Arc::new(DurableWorkStore::new(work_root_for_header(
+                &options.work_dir(),
+                header,
+            )))
+        });
         Arc::new(Self {
             acceptance: options.acceptance,
             execution,
@@ -722,24 +737,65 @@ impl ContinuityRuntime {
             return Vec::new();
         };
         let notifications = journal.take_notifications_for(parent_session_id);
+        self.track_pending_background_acks(&notifications);
+        notifications
+    }
+
+    /// 只取走属于当前父会话且匹配当前焦点 Work 作用域的后台任务终态通知。
+    ///
+    /// 其它 Work 或不匹配作用域的通知留在队列中，等待对应作用域重新聚焦后再投递。
+    pub fn take_background_notifications_for_scope(
+        &self,
+        parent_session_id: &str,
+        active_work_id: Option<i64>,
+        active_work_uid: Option<&str>,
+    ) -> Vec<BackgroundTaskNotification> {
+        self.take_scoped_background(parent_session_id, active_work_id, active_work_uid, false)
+    }
+
+    pub(crate) fn take_scoped_background(
+        &self,
+        parent_session_id: &str,
+        active_work_id: Option<i64>,
+        active_work_uid: Option<&str>,
+        work_runs_only: bool,
+    ) -> Vec<BackgroundTaskNotification> {
+        let Some(journal) = self.background_journal.as_ref() else {
+            return Vec::new();
+        };
+        let notifications = journal.take_scoped(
+            parent_session_id,
+            active_work_id,
+            active_work_uid,
+            work_runs_only,
+        );
+        self.track_pending_background_acks(&notifications);
+        notifications
+    }
+
+    pub(crate) fn background_ready(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.background_journal
+            .as_ref()
+            .map(|journal| Arc::clone(&journal.ready))
+    }
+
+    fn track_pending_background_acks(&self, notifications: &[BackgroundTaskNotification]) {
         if notifications.is_empty() {
-            return notifications;
+            return;
         }
-        {
-            let mut pending = self
-                .pending_background_acks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for notification in &notifications {
-                let key = format!("{}:{}", notification.task_id, notification.terminal_seq);
-                if !pending.iter().any(|existing| {
-                    format!("{}:{}", existing.task_id, existing.terminal_seq) == key
-                }) {
-                    pending.push(notification.clone());
-                }
+        let mut pending = self
+            .pending_background_acks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for notification in notifications {
+            let key = format!("{}:{}", notification.task_id, notification.terminal_seq);
+            if !pending
+                .iter()
+                .any(|existing| format!("{}:{}", existing.task_id, existing.terminal_seq) == key)
+            {
+                pending.push(notification.clone());
             }
         }
-        notifications
     }
 
     /// 确认一条通知已被持久化为 canonical 条目。
@@ -849,6 +905,27 @@ impl ContinuityRuntime {
         }
     }
 
+    /// Persist paired deletion records only after a successful structured tool call.
+    pub(crate) fn record_agent_removals(&self, workdir: &Path, tool: &str, args: &JsonValue) {
+        if !matches!(tool, "apply_patch" | "delete_file") {
+            return;
+        }
+        let Some(manager) = &self.checkpoints else {
+            return;
+        };
+        match manager.ledger(workdir) {
+            Ok(mut ledger) => {
+                if let Err(error) = ledger
+                    .record_removals(tool, args)
+                    .and_then(|()| ledger.save())
+                {
+                    self.push_diagnostic(format!("agent deletion ledger update failed: {error}"));
+                }
+            }
+            Err(error) => self.push_diagnostic(format!("agent-write ledger unavailable: {error}")),
+        }
+    }
+
     /// 工具成功后把写入的文件记入 per-workdir ledger。
     pub fn record_agent_write(&self, workdir: &Path, path: &Path) {
         let Some(manager) = &self.checkpoints else {
@@ -882,6 +959,20 @@ impl ContinuityRuntime {
     }
 }
 
+/// 在线会话和离线 CLI 共用的 Work 根目录解析规则。
+///
+/// 新命名会话的公开名称可在不同项目重复。按会话头的 `workStorageId` 摘要选择实例目录，
+/// 缺少该字段则保留旧布局。此函数只计算路径，旧记录的归属歧义由调用方检查。
+pub fn work_root_for_header(root: &Path, header: &JsonValue) -> PathBuf {
+    if let Some(id) = header.get("workStorageId") {
+        // Never use a transcript field directly as a path component.
+        let digest = crate::subagent::result::sha256_json(id);
+        root.join("instances").join(digest)
+    } else {
+        root.to_path_buf()
+    }
+}
+
 impl Drop for ContinuityRuntime {
     fn drop(&mut self) {
         // `shutdown` 在 `&self` 上取锁；这里直接取内部字段，避免递归调用。
@@ -895,58 +986,8 @@ impl Drop for ContinuityRuntime {
     }
 }
 
-/// 一次工具执行是否应记录 agent 写入的路径。
-pub fn written_path_from_args(tool_name: &str, args: &JsonValue) -> Option<String> {
-    written_paths_from_args(tool_name, args).into_iter().next()
-}
-
-/// 一次工具执行实际写入的全部路径（顺序稳定、去重）。
-///
-/// - `write`/`edit`/`multi_edit` 等使用显式 `path`/`file_path` 参数；
-/// - `apply_patch` 的 schema 只有 `patch` 文本，因此解析
-///   `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:`
-///   头。旧版 patch（无 `*** Begin Patch`）同样按行首匹配。
-pub fn written_paths_from_args(tool_name: &str, args: &JsonValue) -> Vec<String> {
-    let tool = tool_name.to_ascii_lowercase();
-    if tool == "apply_patch" {
-        let Some(patch) = args.get("patch").and_then(JsonValue::as_str) else {
-            return Vec::new();
-        };
-        let mut paths = Vec::new();
-        for line in patch.lines() {
-            let trimmed = line.trim_start();
-            let path = [
-                "*** Add File:",
-                "*** Update File:",
-                "*** Delete File:",
-                "*** Move to:",
-            ]
-            .iter()
-            .find_map(|prefix| trimmed.strip_prefix(prefix));
-            let Some(path) = path else {
-                continue;
-            };
-            let path = path.trim();
-            if !path.is_empty() && !paths.iter().any(|existing| existing == path) {
-                paths.push(path.to_string());
-            }
-        }
-        return paths;
-    }
-    if !matches!(
-        tool.as_str(),
-        "write" | "edit" | "multi_edit" | "write_file" | "create_file"
-    ) {
-        return Vec::new();
-    }
-    args.get("path")
-        .or_else(|| args.get("file_path"))
-        .or_else(|| args.get("filePath"))
-        .and_then(JsonValue::as_str)
-        .map(|path| vec![path.to_string()])
-        .unwrap_or_default()
-}
-
+mod write_targets;
+pub use write_targets::{written_path_from_args, written_paths_from_args};
 /// 工具结果的完整文本（验收/ledger 使用，UI 截断版本不算证据）。
 pub fn tool_result_text(content: &[kiana_ai::types::UserContentBlock]) -> String {
     let mut out = String::new();

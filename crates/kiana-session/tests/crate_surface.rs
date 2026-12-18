@@ -1,4 +1,4 @@
-//! `kiana-session` crate 根的会话层公开面（`spec/ca-session.md` §2.13 前三条）。
+//! `kiana-session` crate 根的会话层公开面（`docs/wiki/reference/spec/ca-session.md` §2.13 前三条）。
 #![allow(clippy::arc_with_non_send_sync)]
 #![allow(dead_code)]
 

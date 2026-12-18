@@ -1,3 +1,5 @@
+//! 仅在阶段期限严格早于 Work 期限时设置阶段计时器。先记录超时原因再触发取消。
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

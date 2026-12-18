@@ -2,7 +2,13 @@
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "deny"
 # Vulnerability advisories fail the check by default. Any exception requires review.
-ignore = []
+# These two notices cover maintenance status across every published version.
+# Keep vulnerability and yanked-version checks enabled. The independent
+# cargo audit job still reports the notices. See docs/wiki/13-release-and-compatibility.md.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Review timestamp and scheduled Work compatibility before replacing chrono", expiry = "2027-03-01" },
+    { id = "RUSTSEC-2026-0555", reason = "Migrate IANA timezone conversion with chrono and test daylight-saving transitions", expiry = "2027-03-01" },
+]
 
 [licenses]
 # Only the SPDX licenses below may satisfy dependency license expressions.

@@ -3,7 +3,7 @@
 //!
 //! TS: `packages/coding-agent/src/core/resource-loader.ts` 的同名私有方法。
 //!
-//! 顺序敏感（`spec/ca-resources.md` §8.4 第 9 条）：[`find_source_info_for_path`] 先按插入序
+//! 顺序敏感（`docs/wiki/reference/spec/ca-resources.md` §8.4 第 9 条）：[`find_source_info_for_path`] 先按插入序
 //! 遍历 `extendResources` 注入的 extra source infos，再精确查 metadata，最后按插入序做前缀
 //! 匹配。`IndexMap` 的插入序就是 TS `Map` 的插入序。
 //!

@@ -1,6 +1,10 @@
+//! 将请求缓存的命中情况和未命中原因汇成只读快照，供会话诊断使用。
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kiana_agent_core::agent::Subscription;
+use kiana_agent_core::agent::{Subscription, WeakAgent};
+use kiana_agent_core::types::TransformContextFn;
 use kiana_agent_core::{Agent, AgentContext, AgentEvent, AgentMessage};
 use kiana_ai::request_policy::prompt_cache_lifetime_seconds;
 use kiana_ai::types::{Message, Model, PromptCacheTier, SystemMessage, Usage, UserContent};
@@ -67,17 +71,28 @@ pub(super) fn missed_tokens(usage: &Usage) -> u64 {
 
 pub(super) struct CacheObserver {
     ledger: Arc<Mutex<CacheLedger>>,
+    active: Arc<AtomicBool>,
     subscription: Subscription,
+    agent: WeakAgent,
+    installed_transform: Option<TransformContextFn>,
+    previous_transform: Option<TransformContextFn>,
 }
 
 impl CacheObserver {
     pub(super) fn bind(agent: &Agent) -> Self {
         let ledger = Arc::new(Mutex::new(CacheLedger::default()));
-        observe_final_prompt(agent, &ledger);
+        let active = Arc::new(AtomicBool::new(true));
+        let (installed_transform, previous_transform) =
+            observe_final_prompt(agent, &ledger, &active);
         let observed = Arc::clone(&ledger);
+        let subscription_active = Arc::clone(&active);
         let subscription = agent.subscribe(Arc::new(move |event, _| {
             let observed = Arc::clone(&observed);
+            let subscription_active = Arc::clone(&subscription_active);
             Box::pin(async move {
+                if !subscription_active.load(Ordering::Acquire) {
+                    return;
+                }
                 match event {
                     AgentEvent::MessageEnd { message } => {
                         if let Some(assistant) = message.as_assistant() {
@@ -91,7 +106,11 @@ impl CacheObserver {
         }));
         Self {
             ledger,
+            active,
             subscription,
+            agent: agent.downgrade(),
+            installed_transform,
+            previous_transform,
         }
     }
 
@@ -116,17 +135,25 @@ impl CacheObserver {
     }
 }
 
-fn observe_final_prompt(agent: &Agent, ledger: &Arc<Mutex<CacheLedger>>) {
+fn observe_final_prompt(
+    agent: &Agent,
+    ledger: &Arc<Mutex<CacheLedger>>,
+    active: &Arc<AtomicBool>,
+) -> (Option<TransformContextFn>, Option<TransformContextFn>) {
     let Some(previous) = agent.transform_context() else {
-        return;
+        return (None, None);
     };
+    let previous_for_hook = Arc::clone(&previous);
     let ledger = Arc::downgrade(ledger);
-    agent.set_transform_context(Some(Arc::new(move |messages, signal| {
-        let previous = Arc::clone(&previous);
+    let active = Arc::clone(active);
+    let installed: TransformContextFn = Arc::new(move |messages, signal| {
+        let previous = Arc::clone(&previous_for_hook);
         let ledger = ledger.clone();
+        let active = Arc::clone(&active);
         Box::pin(async move {
             let messages = previous(messages, signal.clone()).await;
-            if !signal.as_ref().is_some_and(CancellationToken::is_cancelled)
+            if active.load(Ordering::Acquire)
+                && !signal.as_ref().is_some_and(CancellationToken::is_cancelled)
                 && let Some(ledger) = ledger.upgrade()
                 && let Some(pending) = &mut lock(&ledger).pending
             {
@@ -144,12 +171,23 @@ fn observe_final_prompt(agent: &Agent, ledger: &Arc<Mutex<CacheLedger>>) {
             }
             messages
         })
-    })));
+    });
+    agent.set_transform_context(Some(Arc::clone(&installed)));
+    (Some(installed), Some(previous))
 }
 
 impl Drop for CacheObserver {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
         self.subscription.unsubscribe();
+        if let Some(installed) = self.installed_transform.take()
+            && let Some(agent) = self.agent.upgrade()
+            && agent
+                .transform_context()
+                .is_some_and(|current| Arc::ptr_eq(&current, &installed))
+        {
+            agent.set_transform_context(self.previous_transform.take());
+        }
     }
 }
 

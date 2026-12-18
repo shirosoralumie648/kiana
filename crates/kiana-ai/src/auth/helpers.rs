@@ -17,7 +17,7 @@
 //!
 //! # 注意事项
 //! - `EnvApiKeyAuth::login` 把用户输入**原样**存为 key（空串也接受），校验留给后续解析或
-//!   请求阶段（见 spec/ai-auth.md §2.3）。
+//!   请求阶段（见 docs/wiki/reference/spec/ai-auth.md §2.3）。
 //! - `lazy_oauth` 的加载结果（含失败）只算一次：失败被缓存后同一实例不会重试；需要重试时
 //!   重新构造一个 `LazyOAuthInput`。`OnceCell` 只缓存「实现加载」，不缓存登录/刷新结果。
 //! - 两个实现都按 trait 约束实现为 `Send + Sync`，可放进 `Arc` 跨任务共享；`LazyOAuth`

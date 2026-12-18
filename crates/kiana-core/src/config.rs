@@ -1,9 +1,9 @@
 //! config.ts：APP_NAME/APP_TITLE/CONFIG_DIR_NAME/VERSION/getAgentDir/getDocsPath/getSessionsDir/normalizePath/resolvePath/canonicalizePath。
 //!
 //! 逐字移植 `packages/coding-agent/src/config.ts`（656 行）。规范：
-//! `spec/ca-cli.md` §2.6（含 §2.6.1-§2.6.5）、`spec/GAPS.md` §G4.5/§G5.1。
+//! `docs/wiki/reference/spec/ca-cli.md` §2.6（含 §2.6.1-§2.6.5）、`docs/wiki/reference/spec/GAPS.md` §G4.5/§G5.1。
 //!
-//! ## 常量取值（决策：`ARCHITECTURE.md` §8 第 24 条 / GAPS G5.1）
+//! ## 常量取值（决策：`docs/wiki/reference/ARCHITECTURE.md` §8 第 24 条 / GAPS G5.1）
 //!
 //! `PACKAGE_NAME` / `APP_NAME` / `APP_TITLE` / `CONFIG_DIR_NAME` 为固定字面量，`VERSION` 取自
 //! 编译期 workspace `CARGO_PKG_VERSION`，`ENV_AGENT_DIR` / `ENV_SESSION_DIR` 由 `APP_NAME` 派生。
@@ -12,7 +12,7 @@
 //! ## 运行期检测常量
 //!
 //! 原生二进制下 `IS_BUN_BINARY = IS_BUN_RUNTIME = IS_BUNDLED_NODE = false`；分支代码保留，
-//! 便于将来换 runtime（`spec/ca-cli.md` §2.6.1）。
+//! 便于将来换 runtime（`docs/wiki/reference/spec/ca-cli.md` §2.6.1）。
 //!
 //! ## `__dirname` 的替代
 //!
@@ -33,7 +33,7 @@
 //! - [`set_entrypoint_override_for_test`] / [`clear_entrypoint_override_for_test`]：模拟
 //!   `process.argv[1]`（doc-hidden）。
 //! - [`startup_package_json_path`]：TS 模块加载时捕获的 package.json 路径（doc-hidden）；
-//!   注意 `startup_package_json_path` 在 `spec/ca-cli.md` 的“私有”清单里，这里仅作为测试缝暴露。
+//!   注意 `startup_package_json_path` 在 `docs/wiki/reference/spec/ca-cli.md` 的“私有”清单里，这里仅作为测试缝暴露。
 //!
 //! ## 已知偏差
 //!
@@ -51,7 +51,7 @@
 //! 3. `detectInstallChange` 的“启动时 package.json”在 TS 里是模块加载时捕获；Rust 用
 //!    `LazyLock`，以**首次调用** `startup_package_json_path()` 为“启动”时点。
 //! 4. `detectInstallMethod` 的路径前缀用 `get_package_dir()`（TS 的 `__dirname` 是
-//!    `<pkg>/src|dist`）。`spec/ca-cli.md` §2.6.1 把 `__dirname` 映射为“可执行文件路径或
+//!    `<pkg>/src|dist`）。`docs/wiki/reference/spec/ca-cli.md` §2.6.1 把 `__dirname` 映射为“可执行文件路径或
 //!    `KIANA_PACKAGE_DIR`”；只要 `KIANA_PACKAGE_DIR` 指向**同一个包**（其文档用途：Nix/Guix store），
 //!    两者的 `/pnpm/`、`/.pnpm/`、`/yarn/`、`/.yarn/`、`/install/global/node_modules/`、
 //!    `/npm/`、`/node_modules/` 子串判定等价。若把 `KIANA_PACKAGE_DIR` 指到与模块位置路径形状
@@ -239,7 +239,7 @@ pub struct SelfUpdateStep {
     pub display: String,
 }
 
-/// `SelfUpdateCommandStep`（`spec/ca-cli.md` §5.1 的旧名字）的别名。
+/// `SelfUpdateCommandStep`（`docs/wiki/reference/spec/ca-cli.md` §5.1 的旧名字）的别名。
 pub type SelfUpdateCommandStep = SelfUpdateStep;
 
 /// 自更新命令：安装步骤 + 可选的卸载步骤。

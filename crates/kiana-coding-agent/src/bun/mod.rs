@@ -36,6 +36,6 @@
 ///
 /// 无参数、返回 `()`、无副作用：调用零次或多次与完全不调用等价。TS 版本只在运行于 Bun
 /// 且 `Object.keys(process.env)` 为空时从 `/proc/self/environ` 逐项恢复变量
-/// （`spec/ca-cli.md` §2.20）；Rust 启动路径不需要这段逻辑，因此这里刻意保持空实现，
+/// （`docs/wiki/reference/spec/ca-cli.md` §2.20）；Rust 启动路径不需要这段逻辑，因此这里刻意保持空实现，
 /// 而不是把解析代码搬过来（本仓库没有调用方）。
 pub fn restore_sandbox_env() {}

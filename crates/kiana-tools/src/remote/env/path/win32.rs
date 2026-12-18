@@ -1,4 +1,4 @@
-//! `node:path.win32` 的函数级移植（与 [`super::posix`] 同为唯一实现，见 `ARCHITECTURE.md` §4.9 / §8 第 23 条）。
+//! `node:path.win32` 的函数级移植（与 [`super::posix`] 同为唯一实现，见 `docs/wiki/reference/ARCHITECTURE.md` §4.9 / §8 第 23 条）。
 //!
 //! 逐函数对齐 Node 的 `lib/path.js`（Node 26）：盘符（`C:`）、UNC（`\\server\share`）、设备路径
 //! （`\\.\`、`\\?\`）、盘符相对路径（`C:foo`）、保留设备名（`CON`/`COM1`/…，含 CVE-2024-36139 的

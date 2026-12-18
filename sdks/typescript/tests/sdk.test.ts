@@ -56,6 +56,7 @@ test("default options enforce safe read-only baseline and validate conflicts", (
   assert.ok(withCaps.args.includes("--sandbox"));
   assert.ok(withCaps.args.includes("workspace-write"));
   assert.ok(withCaps.args.includes("--deny=tool:web_fetch"));
+  assert.ok(withCaps.args.includes("--deny=tool:web_search"));
   assert.ok(!withCaps.args.includes("bypass"));
 
   assert.throws(() => validateOptions({ noTools: true, tools: ["read"] }), KianaConfigError);
@@ -476,4 +477,16 @@ test("initialize handshake, structured result error classification, and timeout/
   setTimeout(() => abortController.abort(), 20);
   await assert.rejects(() => abortQuery.result(), KianaCancelledError);
   await abortSession.close();
+});
+
+test("rejects unsupported CLI presets and incomplete session modes before launch", () => {
+  for (const capabilities of [{ readWorkspace: false }, { execute: true }]) {
+    assert.throws(() => validateOptions({ capabilities }), KianaConfigError);
+    assert.throws(() => buildCliArgs({ capabilities }), KianaConfigError);
+  }
+  for (const session of [{ type: "resume" }, { type: "fork", session: "  " }, { type: "frok" }, { type: "continue", session: "a" }]) {
+    const options = { session } as KianaOptions;
+    assert.throws(() => validateOptions(options), KianaConfigError);
+    assert.throws(() => buildCliArgs(options), KianaConfigError);
+  }
 });

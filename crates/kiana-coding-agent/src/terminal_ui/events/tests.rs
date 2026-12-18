@@ -1,0 +1,253 @@
+use super::requests::translate_answers;
+use super::*;
+
+fn running() -> Events {
+    let mut events = Events::default();
+    events.set_cwd("/repo");
+    events.start("thread", "turn");
+    events
+}
+
+fn shell(events: &mut Events, command: &str) -> Value {
+    let args = json!({"command":command});
+    let start = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"command1","toolName":"bash","args":args,
+    }));
+    assert_eq!(start[0]["params"]["item"]["type"], "commandExecution");
+    assert_eq!(start[0]["params"]["item"]["cwd"], "/repo");
+    json!({"type":"extension_ui_request","id":"r","method":"permission_card",
+        "toolName":"bash","args":args,"dangerous":true,"cwd":"/repo","decisionReason":"Ask"})
+}
+
+#[test]
+fn one_turn_spans_multiple_assistant_messages_and_tools() {
+    let mut events = running();
+    let start = events.event(
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"A"}}),
+    );
+    assert_eq!(start[0]["method"], "item/started");
+    assert_eq!(start[1]["method"], "item/agentMessage/delta");
+    let end = events.event(&json!({"type":"message_end","message":{"role":"assistant",
+        "content":[{"type":"text","text":"AB"},{"type":"toolCall","name":"bash"}]}}));
+    assert_eq!(end[0]["params"]["delta"], "B");
+    assert_eq!(end[1]["params"]["item"]["text"], "AB");
+    assert_eq!(end[1]["params"]["item"]["id"], start[1]["params"]["itemId"]);
+    assert!(events.event(&json!({"type":"turn_end"})).is_empty());
+    assert!(events.active());
+
+    let fallback = events
+        .event(&json!({"type":"message_end","message":{"role":"assistant","content":"done"}}));
+    assert_eq!(fallback[1]["params"]["delta"], "done");
+    assert_ne!(
+        fallback[1]["params"]["itemId"],
+        start[1]["params"]["itemId"]
+    );
+    assert!(events.event(&json!({"type":"agent_end"})).is_empty());
+    let completed = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(completed[0]["params"]["turn"]["status"], "completed");
+    assert!(!events.active());
+    assert!(events.event(&json!({"type":"agent_settled"})).is_empty());
+}
+
+#[test]
+fn approval_carries_full_command_and_replies_only_once() {
+    let mut events = running();
+    let command = format!("echo {}tail", "a".repeat(500));
+    let request = shell(&mut events, &command);
+    let packet = events.event(&request);
+    assert_eq!(packet[0]["method"], "item/commandExecution/requestApproval");
+    assert_eq!(packet[0]["params"]["command"], command);
+    assert_eq!(
+        packet[0]["params"]["availableDecisions"],
+        json!(["decline", "accept"])
+    );
+    let accept = json!({"id":"r","result":{"decision":"accept"}});
+    assert_eq!(
+        events.answer(&accept),
+        Some(json!({"type":"extension_ui_response","id":"r","value":"Allow once"}))
+    );
+    assert!(events.answer(&accept).is_none());
+    let result =
+        json!({"content":[{"type":"text","text":"tail"}],"structuredContent":{"exit_code":0}});
+    let partial =
+        json!({"type":"tool_execution_update","toolCallId":"command1","partialResult":result});
+    assert_eq!(events.event(&partial)[0]["params"]["delta"], "tail");
+    assert!(events.event(&partial).is_empty());
+    let end = events.event(&json!({"type":"tool_execution_end","toolCallId":"command1","result":result,"isError":false}));
+    assert_eq!(end[0]["params"]["item"]["aggregatedOutput"], "tail");
+    assert_eq!(end[0]["params"]["item"]["exitCode"], 0);
+}
+
+#[test]
+fn edit_preview_matches_normalized_arguments_and_has_unified_hunks() {
+    let mut events = running();
+    let start = events.event(&json!({
+        "type":"tool_execution_start","toolCallId":"edit1","toolName":"edit",
+        "args":{"path":"a.rs","oldText":"a\n","newText":"b\n"}
+    }));
+    let change = &start[0]["params"]["item"]["changes"][0];
+    assert_eq!(change["kind"]["type"], "update");
+    assert_eq!(change["diff"], "@@ -1,1 +1,1 @@\n-a\n+b\n");
+    let packet = events.event(&json!({
+        "type":"extension_ui_request","method":"permission_card","id":"r","toolName":"edit",
+        "args":{"path":"a.rs","edits":[{"oldText":"a\n","newText":"b\n"}]},
+        "cwd":"/repo","decisionReason":"Ask"
+    }));
+    assert_eq!(packet[0]["method"], "item/fileChange/requestApproval");
+    assert_eq!(packet[0]["params"]["itemId"], "edit1");
+    assert_eq!(
+        events.answer(&json!({"id":"r","result":{"decision":"decline"}})),
+        Some(cancelled("r"))
+    );
+}
+
+#[test]
+fn patch_preserves_paths_and_rejects_ambiguous_duplicate_targets() {
+    let patch = "*** Begin Patch\n*** Add File: new\n+value\n*** Update File: old\n*** Move to: dest\n@@\n-before\n+after\n*** Delete File: gone\n*** End Patch";
+    let changes = file_changes("apply_patch", &json!({"patch":patch})).unwrap();
+    assert_eq!(
+        changes[0],
+        json!({"path":"new","kind":{"type":"add"},"diff":"value\n"})
+    );
+    assert_eq!(changes[1]["kind"]["move_path"], "dest");
+    assert_eq!(changes[1]["path"], "old");
+    assert_eq!(changes[2]["kind"]["type"], "delete");
+    assert!(
+        file_changes(
+            "apply_patch",
+            &json!({"patch":patch.replace("gone", "new")})
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn unmatched_malformed_or_broader_approvals_are_cancelled() {
+    let mut events = running();
+    let mut request = shell(&mut events, "echo hello");
+    request["args"]["command"] = json!("echo something else");
+    assert_eq!(events.event(&request), vec![cancelled("r")]);
+    assert!(
+        events
+            .answer(&json!({"id":"r","result":{"decision":"accept"}}))
+            .is_none()
+    );
+    request["args"]["command"] = json!("echo hello");
+    events.event(&request);
+    assert_eq!(
+        events.answer(&json!({"id":"r","result":{"decision":"acceptForSession"}})),
+        Some(cancelled("r"))
+    );
+    let failed =
+        events.event(&json!({"type":"tool_execution_end","toolCallId":"command1","isError":true}));
+    assert_eq!(failed[0]["params"]["item"]["status"], "declined");
+    let old = json!({"type":"extension_ui_request","id":"t","method":"select","title":"Permission required\nTool: bash\nCommand: echo …","options":["Allow once","Reject"]});
+    assert_eq!(events.event(&old), vec![cancelled("t")]);
+}
+
+#[test]
+fn broker_command_can_outlive_pm_turn_and_expires_even_when_idle() {
+    let mut events = running();
+    let mut request = json!({"type":"extension_ui_request","method":"permission_card","worker":true,
+        "id":"w","toolName":"bash","args":{"command":"echo worker"},"decisionReason":"Work #2","cwd":"/work"});
+    let packet = events.event(&request);
+    assert_eq!(packet[0]["params"]["itemId"], "w");
+    assert_eq!(packet[0]["params"]["cwd"], "/work");
+    let end = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0]["method"], "turn/completed");
+    assert_eq!(
+        events
+            .answer(&json!({"id":"w","result":{"decision":"accept"}}))
+            .unwrap()["value"],
+        "Allow once"
+    );
+    request["id"] = json!("expired");
+    assert_eq!(
+        events.event(&request)[0]["method"],
+        "item/commandExecution/requestApproval"
+    );
+    let closed = events.event(&json!({"type":"extension_ui_closed","id":"expired"}));
+    assert_eq!(closed[0]["method"], "serverRequest/resolved");
+    assert_eq!(closed[0]["params"]["requestId"], "expired");
+    assert!(
+        events
+            .answer(&json!({"id":"expired","result":{"decision":"accept"}}))
+            .is_none()
+    );
+}
+
+#[test]
+fn user_questions_are_correlated_and_cancel_on_close() {
+    let mut events = running();
+    let request = json!({
+        "type":"extension_ui_request","id":"q","method":"ask_user",
+        "questions":[{"header":"Option","question":"Which?","options":[{"label":"A"},{"label":"B"}]},
+                     {"header":"Note","question":"Why?","options":[]}]
+    });
+    let packet = events.event(&request);
+    assert_eq!(packet[0]["method"], "item/tool/requestUserInput");
+    assert_eq!(
+        packet[0]["params"]["questions"][0]["options"][0]["label"],
+        "A"
+    );
+    let reply = events
+        .answer(&json!({"id":"q","result":{"answers":{
+            "0":{"answers":["B"]},"1":{"answers":["easier"]}
+        }}}))
+        .unwrap();
+    assert_eq!(
+        reply["value"],
+        json!([{"selectedIndices":[1],"other":null},{"selectedIndices":[],"other":"easier"}])
+    );
+    events.event(&request);
+    assert_eq!(
+        events.answer(&json!({"id":"q","error":{"code":-1}})),
+        Some(cancelled("q"))
+    );
+    events.event(&request);
+    let interrupted = events.event(&json!({"type":"agent_settled","aborted":true}));
+    assert_eq!(interrupted[0]["method"], "serverRequest/resolved");
+    assert_eq!(interrupted[1]["params"]["turn"]["status"], "interrupted");
+    assert!(events.answer(&json!({"id":"q"})).is_none());
+}
+
+#[test]
+fn notes_are_decoded_for_other_and_freeform_inputs() {
+    let mut events = running();
+    events
+        .event(&json!({"type":"extension_ui_request","method":"input","id":"q","title":"Reason"}));
+    let reply = events
+        .answer(&json!({"id":"q","result":{"answers":{"0":{"answers":["user_note: reason"]}}}}))
+        .unwrap();
+    assert_eq!(reply["value"], "reason");
+    let prompts = [
+        json!({"options":[{"label":"First"}]}),
+        json!({"options":[{"label":"Second"}]}),
+    ];
+    let answers = json!({"0":{"answers":["None of the above","user_note: custom"]},"1":{"answers":["Second","user_note: comment"]}});
+    assert_eq!(
+        translate_answers(&prompts, &answers).unwrap(),
+        vec![
+            json!({"selectedIndices":[],"other":"custom"}),
+            json!({"selectedIndices":[0],"other":null}),
+        ]
+    );
+}
+
+#[test]
+fn prompt_error_and_model_failure_settle_as_errors() {
+    let mut events = running();
+    let rejected = events
+        .event(&json!({"type":"response","command":"prompt","success":false,"error":"bad input"}));
+    assert_eq!(rejected[0]["method"], "error");
+    assert_eq!(
+        rejected[1]["params"]["turn"]["error"]["message"],
+        "bad input"
+    );
+    events.start("thread", "turn2");
+    events.event(&json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"offline"}}));
+    let failed = events.event(&json!({"type":"agent_settled","aborted":false}));
+    assert_eq!(failed[0]["params"]["error"]["message"], "offline");
+    assert_eq!(failed[1]["params"]["turn"]["status"], "failed");
+}

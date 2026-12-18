@@ -9,7 +9,7 @@
 //! 等）在字段里直接用到它们，再导出让调用方不必依赖 `kiana-core`。`SourceScope` 是三值
 //! 的内部作用域，公开 API 的作用域用本文件的 [`InstallScope`]（见该类型文档）。
 //!
-//! `PathMetadata` 定义在 `kiana_core::source_info`（`ARCHITECTURE.md` §3.5），这里只再导出，
+//! `PathMetadata` 定义在 `kiana_core::source_info`（`docs/wiki/reference/ARCHITECTURE.md` §3.5），这里只再导出，
 //! 不新增字段。字段顺序固定（serde 按声明顺序输出，测试逐字断言）：`source`、`scope`、
 //! `origin`、`baseDir`、`packageRoot`。
 //!

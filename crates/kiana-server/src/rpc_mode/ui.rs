@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::ui::{
+    ASK_USER_DECLINED, ASK_USER_REQUIRES_UI, AskUserPromptAnswer, AskUserRequest,
     ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, NotifyKind,
+    PermissionCardChoice, PermissionCardRequest, PlanApprovalChoice, PlanApprovalRequest,
     WidgetContent, WidgetPlacement,
 };
 #[cfg(feature = "tui")]
 use kiana_ext_api::ui::{ThemeInfo, ThemeOrName, ThemeResult};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -24,6 +26,9 @@ use crate::rpc_types::{RpcExtensionUIRequest, RpcNotifyType, RpcWidgetPlacement}
 use super::js_values::{is_truthy, js_number_string};
 use super::lock;
 
+mod permission;
+mod plan;
+
 /// 登记了 pending 请求的清理守卫。
 ///
 /// `dialog` / `editor_dialog` 的 future 可能在等待期间被丢弃（扩展任务随 session
@@ -32,32 +37,53 @@ use super::lock;
 struct PendingRequest {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     id: String,
+    on_cancel: Option<Arc<SendDialog>>,
 }
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        lock(&self.pending).remove(&self.id);
+        // The transport already removes a request before sending its reply.
+        // A remaining entry indicates timeout, cancellation or another client
+        // deciding a worker approval through the broker.
+        let unresolved = lock(&self.pending).remove(&self.id).is_some();
+        if unresolved && let Some(send) = &self.on_cancel {
+            send(&json!({"type":"extension_ui_closed","id":self.id}));
+        }
     }
 }
 
 type SendUiRequest = dyn Fn(&RpcExtensionUIRequest) -> bool + Send + Sync;
+pub(super) type SendDialog = dyn Fn(&Value) -> bool + Send + Sync;
 
 /// RPC 模式的 [`ExtensionUiContext`] 实现（TS 的 `createExtensionUIContext()`）。
 ///
 /// 每次 `rebindSession()` 新建一个，pending map 与服务器共用。
+#[derive(Clone)]
 pub(super) struct RpcUiContext {
     send_request: Arc<SendUiRequest>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    send_dialog: Option<Arc<SendDialog>>,
+    worker: bool,
 }
 
 impl RpcUiContext {
     pub(super) fn new(
         send_request: Arc<SendUiRequest>,
         pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+        send_dialog: Option<Arc<SendDialog>>,
     ) -> Self {
         Self {
             send_request,
             pending,
+            send_dialog,
+            worker: false,
+        }
+    }
+
+    pub(super) fn worker(&self) -> Self {
+        Self {
+            worker: true,
+            ..self.clone()
         }
     }
 
@@ -75,6 +101,17 @@ impl RpcUiContext {
         build: impl FnOnce(&str) -> RpcExtensionUIRequest,
         parse: impl FnOnce(&Value) -> T,
     ) -> T {
+        self.wait_for_dialog(opts, default, |id| self.send(&build(id)), parse)
+            .await
+    }
+
+    async fn wait_for_dialog<T>(
+        &self,
+        opts: Option<ExtensionUIDialogOptions>,
+        default: T,
+        send: impl FnOnce(&str) -> bool,
+        parse: impl FnOnce(&Value) -> T,
+    ) -> T {
         if let Some(signal) = opts.as_ref().and_then(|opts| opts.signal.as_ref())
             && signal.is_cancelled()
         {
@@ -87,8 +124,9 @@ impl RpcUiContext {
         let pending_guard = PendingRequest {
             pending: Arc::clone(&self.pending),
             id: id.clone(),
+            on_cancel: self.send_dialog.clone(),
         };
-        if !self.send(&build(&id)) {
+        if !send(&id) {
             return default;
         }
 
@@ -141,6 +179,7 @@ impl RpcUiContext {
         let pending_guard = PendingRequest {
             pending: Arc::clone(&self.pending),
             id: id.clone(),
+            on_cancel: self.send_dialog.clone(),
         };
         if !self.send(&RpcExtensionUIRequest::editor(
             id.clone(),
@@ -237,6 +276,61 @@ fn warn_timeout_delay(milliseconds: f64) {
 }
 
 impl ExtensionUiContext for RpcUiContext {
+    fn permission_card(
+        &self,
+        request: PermissionCardRequest,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        self.permission_card_with_options(request, None)
+    }
+
+    fn permission_card_with_options(
+        &self,
+        request: PermissionCardRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Option<PermissionCardChoice>> {
+        self.permission_dialog(request, opts)
+    }
+
+    fn plan_approval(
+        &self,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
+        self.plan_dialog(request, opts)
+    }
+
+    fn ask_user(
+        &self,
+        request: AskUserRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
+        let Some(send) = self.send_dialog.as_ref() else {
+            return Box::pin(async { Err(ASK_USER_REQUIRES_UI.into()) });
+        };
+        Box::pin(async move {
+            self.wait_for_dialog(
+                opts,
+                None,
+                |id| {
+                    send(&json!({
+                        "type":"extension_ui_request","method":"ask_user","id":id,
+                        "questions":request.questions,
+                    }))
+                },
+                |reply| {
+                    if is_truthy(reply.get("cancelled")) {
+                        return None;
+                    }
+                    let answers: Vec<AskUserPromptAnswer> =
+                        serde_json::from_value(reply["value"].clone()).ok()?;
+                    (answers.len() == request.questions.len()).then_some(answers)
+                },
+            )
+            .await
+            .ok_or_else(|| ASK_USER_DECLINED.to_owned())
+        })
+    }
+
     fn select(
         &self,
         title: &str,
@@ -405,7 +499,7 @@ impl ExtensionUiContext for RpcUiContext {
     }
 
     #[cfg(feature = "tui")]
-    fn theme(&self) -> &kiana_tui::theme::theme::Theme {
+    fn theme(&self) -> Arc<kiana_tui::theme::theme::Theme> {
         global_theme()
     }
 
@@ -435,43 +529,23 @@ impl ExtensionUiContext for RpcUiContext {
 }
 
 /// 当前全局主题（与 `kiana_extensions::runner::noop_ui::global_theme` 同法：每次访问重新读取
-/// [`kiana_tui::theme::theme::current_theme`]，未初始化时回退内置 `dark`，并用进程级历史表保证
-/// `&'static Theme` 不悬空）。
+/// [`kiana_tui::theme::theme::current_theme`]，未初始化时克隆内置 `dark` 回退实例，不保留任何
+/// 静态历史表）。
 ///
 /// 已知跨 crate 缺口（spec §8.4 第 12 项）：TS 的 `theme` 是 Proxy，未 `initTheme()` 时读取
-/// 任意属性抛 `Theme not initialized. Call initTheme() first.`。冻结的
-/// [`ExtensionUiContext::theme`] 返回 `&Theme`，没有错误通道（无法表达该异常）；而且扩展
-/// 实际拿到的是 `kiana-extensions` 的 JS 桥（`ui::theme_value_from_ref` → `live_theme_value`），
-/// 它忽略本方法的返回引用、同样回退内置 `dark`。要复刻该错误需要同时修改冻结的
-/// kiana-ext-api 签名与 kiana-extensions 的桥接层，不在本单元的可改范围内。
+/// 任意属性抛 `Theme not initialized. Call initTheme() first.`。`ExtensionUiContext::theme`
+/// 返回 `Arc<Theme>`，没有错误通道（无法表达该异常）；而且扩展实际拿到的是 `kiana-extensions`
+/// 的 JS 桥（`ui::theme_value_from_ref` → `live_theme_value`），同样回退内置 `dark`。
 #[cfg(feature = "tui")]
-fn global_theme() -> &'static kiana_tui::theme::theme::Theme {
+fn global_theme() -> Arc<kiana_tui::theme::theme::Theme> {
     use std::sync::LazyLock;
 
     static FALLBACK_THEME: LazyLock<Arc<kiana_tui::theme::theme::Theme>> = LazyLock::new(|| {
         kiana_tui::theme::theme::get_theme_by_name("dark")
             .expect("the builtin dark theme must always be available")
     });
-    static HISTORY: LazyLock<Mutex<Vec<Arc<kiana_tui::theme::theme::Theme>>>> =
-        LazyLock::new(|| Mutex::new(Vec::new()));
-    static CURRENT: LazyLock<Mutex<Option<Arc<kiana_tui::theme::theme::Theme>>>> =
-        LazyLock::new(|| Mutex::new(None));
 
-    let theme = match kiana_tui::theme::theme::current_theme() {
-        Some(theme) => theme,
-        None => Arc::clone(&FALLBACK_THEME),
-    };
-    let mut current = lock(&CURRENT);
-    let same = current
-        .as_ref()
-        .is_some_and(|existing| Arc::ptr_eq(existing, &theme));
-    if !same {
-        *current = Some(Arc::clone(&theme));
-        lock(&HISTORY).push(theme);
-    }
-    let pointer = Arc::as_ptr(current.as_ref().expect("theme just stored"));
-    // SAFETY: 该 Arc 同时保存在 HISTORY（进程级、从不清理）里，因此 Theme 活到进程结束。
-    unsafe { &*pointer }
+    kiana_tui::theme::theme::current_theme().unwrap_or_else(|| Arc::clone(&FALLBACK_THEME))
 }
 
 fn notify_type_value(kind: NotifyKind) -> RpcNotifyType {
@@ -486,5 +560,82 @@ fn widget_placement_value(placement: WidgetPlacement) -> RpcWidgetPlacement {
     match placement {
         WidgetPlacement::AboveEditor => RpcWidgetPlacement::AboveEditor,
         WidgetPlacement::BelowEditor => RpcWidgetPlacement::BelowEditor,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card() -> PermissionCardRequest {
+        PermissionCardRequest {
+            tool_name: "bash".into(),
+            args: json!({"command": "x".repeat(500)}),
+            cwd: "/work".into(),
+            decision_reason: "Work #2".into(),
+            dangerous: true,
+            always_scopes: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_card_preserves_arguments_and_closes_on_broker_cancellation() {
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ui = RpcUiContext::new(
+            Arc::new(|_| panic!("unexpected legacy select")),
+            Default::default(),
+            Some(Arc::new(move |packet| sender.send(packet.clone()).is_ok())),
+        )
+        .worker();
+        let mut prompt = ui.permission_card(card());
+        assert!(futures::poll!(&mut prompt).is_pending());
+        let packet = received.try_recv().unwrap();
+        assert_eq!(packet["worker"], true);
+        assert_eq!(packet["args"], card().args);
+        drop(prompt);
+        assert!(lock(&ui.pending).is_empty());
+        assert_eq!(
+            received.try_recv().unwrap(),
+            json!({"type":"extension_ui_closed","id":packet["id"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_transport_rejects_commands_and_declines_questions() {
+        let ui = RpcUiContext::new(
+            Arc::new(|_| false),
+            Default::default(),
+            Some(Arc::new(|_| false)),
+        );
+        assert!(matches!(
+            ui.permission_card(card()).await,
+            Some(PermissionCardChoice::Reject { .. })
+        ));
+        let request = AskUserRequest { questions: vec![] };
+        assert_eq!(
+            ui.ask_user(request, None).await.unwrap_err(),
+            ASK_USER_DECLINED
+        );
+        assert!(lock(&ui.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn regular_rpc_keeps_legacy_select_and_no_structured_questions() {
+        let ui = RpcUiContext::new(
+            Arc::new(|req| {
+                assert_eq!(req.method.as_str(), "select");
+                true
+            }),
+            Default::default(),
+            None,
+        );
+        let mut prompt = ui.permission_card(card());
+        assert!(futures::poll!(&mut prompt).is_pending());
+        drop(prompt);
+        let request = AskUserRequest { questions: vec![] };
+        assert_eq!(
+            ui.ask_user(request, None).await.unwrap_err(),
+            ASK_USER_REQUIRES_UI
+        );
     }
 }

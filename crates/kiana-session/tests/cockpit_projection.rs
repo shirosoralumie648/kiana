@@ -153,3 +153,165 @@ async fn context_projection_omits_excluded_memory_and_reports_cache_and_all_seve
         harness.cleanup();
     }).await;
 }
+
+#[tokio::test]
+async fn bind_scoped_unbinds_on_drop_and_rebinding_does_not_stack_hooks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let agent = harness.session.agent();
+        let controls = ContextControls::default();
+        controls.set_pin("src/a.rs".into(), true).unwrap();
+
+        harness.set_responses(vec![
+            faux_text_response("turn 1"),
+            faux_text_response("turn 2"),
+            faux_text_response("turn 3"),
+            faux_text_response("turn 4"),
+            faux_text_response("turn 5"),
+        ]);
+
+        // Binding before Turn 1: Turn 1 lazily installs session async-hook dispatch on top of
+        // guard_one. Dropping guard_one must deactivate guard_one without clobbering that outer hook.
+        let first_reads = Arc::new(AtomicUsize::new(0));
+        let first_observes = Arc::new(AtomicUsize::new(0));
+        let guard_one = {
+            let reads = Arc::clone(&first_reads);
+            let observes = Arc::clone(&first_observes);
+            controls.bind_scoped(
+                &agent,
+                move |path| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    (path == "src/a.rs").then(|| "first binding content".into())
+                },
+                move |_| {
+                    observes.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        };
+
+        harness
+            .session
+            .prompt("Turn 1".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(first_observes.load(Ordering::SeqCst), 1);
+
+        drop(guard_one);
+
+        // Turn 2: guard_one is unbound -> its callbacks no longer fire.
+        harness
+            .session
+            .prompt("Turn 2".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(first_observes.load(Ordering::SeqCst), 1);
+
+        // Now capture the steady-state prepare_request and transform_context callbacks.
+        // Binding guard_two, running Turn 3, and dropping guard_two must restore the exact
+        // callback pointers (zero closure stacking) and never invoke guard_one again.
+        let baseline_prepare = agent.prepare_request();
+        let baseline_transform = agent.transform_context();
+        let second_reads = Arc::new(AtomicUsize::new(0));
+        let second_observes = Arc::new(AtomicUsize::new(0));
+        let guard_two = {
+            let reads = Arc::clone(&second_reads);
+            let observes = Arc::clone(&second_observes);
+            controls.bind_scoped(
+                &agent,
+                move |path| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    (path == "src/a.rs").then(|| "second binding content".into())
+                },
+                move |_| {
+                    observes.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        };
+
+        // Turn 3: only guard_two fires once (no duplicate stacked invocations).
+        harness
+            .session
+            .prompt("Turn 3".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(first_observes.load(Ordering::SeqCst), 1);
+        assert_eq!(second_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(second_observes.load(Ordering::SeqCst), 1);
+
+        // Drop guard_two while outermost: exact original callbacks are restored on Agent.
+        drop(guard_two);
+        assert!(match (&baseline_prepare, &agent.prepare_request()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        });
+        assert!(match (&baseline_transform, &agent.transform_context()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        });
+
+        // Turn 4: after dropping guard_two, neither binding fires.
+        harness
+            .session
+            .prompt("Turn 4".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(first_observes.load(Ordering::SeqCst), 1);
+        assert_eq!(second_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(second_observes.load(Ordering::SeqCst), 1);
+
+        // Rebind guard_three and stack an explicit outer wrapper on top: dropping guard_three
+        // deactivates guard_three while keeping the outer wrapper intact.
+        let third_reads = Arc::new(AtomicUsize::new(0));
+        let third_observes = Arc::new(AtomicUsize::new(0));
+        let guard_three = {
+            let reads = Arc::clone(&third_reads);
+            let observes = Arc::clone(&third_observes);
+            controls.bind_scoped(
+                &agent,
+                move |path| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    (path == "src/a.rs").then(|| "third binding content".into())
+                },
+                move |_| {
+                    observes.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        };
+        let outer_calls = Arc::new(AtomicUsize::new(0));
+        let outer_calls_clone = Arc::clone(&outer_calls);
+        let prev = agent.prepare_request();
+        agent.set_prepare_request(Some(Arc::new(move |request, signal| {
+            let prev = prev.clone();
+            let outer_calls = Arc::clone(&outer_calls_clone);
+            Box::pin(async move {
+                outer_calls.fetch_add(1, Ordering::SeqCst);
+                match prev {
+                    Some(prev) => prev(request, signal).await,
+                    None => None,
+                }
+            })
+        })));
+        drop(guard_three);
+
+        // Turn 5: outer wrapper runs once, dropped guard_three does NOT run.
+        harness
+            .session
+            .prompt("Turn 5".into(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(outer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(third_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(third_observes.load(Ordering::SeqCst), 0);
+
+        harness.cleanup();
+    })
+    .await;
+}

@@ -14,7 +14,7 @@
 //! const MAX_PENDING_ANSI_LENGTH = 256;
 //! ```
 //!
-//! ## 正则方言（`spec/ca-cli.md` §2.21.1 / §8.2 第 8 条）
+//! ## 正则方言（`docs/wiki/reference/spec/ca-cli.md` §2.21.1 / §8.2 第 8 条）
 //!
 //! - `\u009B` 写成 `\x{009B}`；`[\s\S]` 写成 `(?s:.)`；
 //! - JS 的 `\d` 恒为 ASCII `[0-9]`（Rust `regex` 的 `\d` 是 Unicode `Nd`），显式展开；
@@ -22,7 +22,7 @@
 //!   因此该正则**手写匹配**（等价语言：OSC 起始 + 到结尾都不含 BEL/0x9C/`ESC\` 的载荷，
 //!   或恰好以 `CSI_START` 结尾）。
 //!
-//! ## UTF-16（`ARCHITECTURE.md` §4.6）
+//! ## UTF-16（`docs/wiki/reference/ARCHITECTURE.md` §4.6）
 //!
 //! `value.length` / `slice` 按 UTF-16 code unit：`MAX_PENDING_ANSI_LENGTH` 的窗口起点是
 //! `max(0, len - 256)`（code unit）。实现先把字符串转成 `Vec<u16>` 再按窗口扫描；
@@ -95,7 +95,7 @@ pub fn strip_ansi(value: &str) -> String {
 /// 输入是**已经拼接好的当前累积文本**（调用方负责把上一轮的 `pending` 加回开头），
 /// 输出见 [`AnsiSplit`]。切点按 UTF-16 code unit 定位。匹配起点恒为 `ESC`/`U+009B`
 /// （BMP 码点），理论上不会落在代理对内部；代码仍保留“落点若在代理对中间就后移一个
-/// code unit”的防御性调整（`ARCHITECTURE.md` §4.6 的「截断不拆代理对」）。
+/// code unit”的防御性调整（`docs/wiki/reference/ARCHITECTURE.md` §4.6 的「截断不拆代理对」）。
 ///
 /// 没有 `ESC`/`U+009B` 时是快速路径：整串进 `complete`，`pending` 为空。
 pub fn split_incomplete_ansi_suffix(value: &str) -> AnsiSplit {

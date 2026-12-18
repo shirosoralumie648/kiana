@@ -3,7 +3,7 @@
 //! TS: `core/extensions/runner.ts#resolveRegisteredCommands`、`getRegisteredCommands`、
 //! `getCommandDiagnostics`、`getCommand`。
 //!
-//! 规范：`spec/ca-extensions.md` §2.3.9、§3.2、§8.6 第 7 条。
+//! 规范：`docs/wiki/reference/spec/ca-extensions.md` §2.3.9、§3.2、§8.6 第 7 条。
 //!
 //! 命令顺序 = 扩展加载顺序 × 每个扩展内 `commands` Map 的插入顺序。只要同名命令出现
 //! **多于一次**，所有实例都带 `:n` 后缀（第 1 个是 `name:1`）；与其它名字撞车时向后找
@@ -131,7 +131,7 @@ pub fn get_command(extensions: &[Extension], name: &str) -> Option<ResolvedComma
 /// `getCommandDiagnostics()`：恒为空。
 ///
 /// TS 的 `getRegisteredCommands()` 每次先把 `commandDiagnostics` 重置为 `[]`，当前实现
-/// 没有任何地方 push（`spec/ca-extensions.md` §B.8.6）。这里如实返回空列表；保留函数是
+/// 没有任何地方 push（`docs/wiki/reference/spec/ca-extensions.md` §B.8.6）。这里如实返回空列表；保留函数是
 /// 为了让 runner-core 的门面与 TS 的公开方法一一对应。
 pub fn get_command_diagnostics() -> Vec<ResourceDiagnostic> {
     Vec::new()

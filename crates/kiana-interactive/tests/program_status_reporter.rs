@@ -1,6 +1,6 @@
 //! `program-status-reporter.test.ts` 的移植。
 //!
-//! 覆盖 spec/ca-interactive-mode.md §2.11：7 个用例 + OSC 7501 编码断言。
+//! 覆盖 docs/wiki/reference/spec/ca-interactive-mode.md §2.11：7 个用例 + OSC 7501 编码断言。
 
 use std::cell::RefCell;
 use std::rc::Rc;

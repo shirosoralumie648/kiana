@@ -14,7 +14,7 @@ DATA = Path('/data/kiana-evals')
 SEAL = DATA / 'reports/work-switch-formal-sealed-432.json'
 SEAL_SHA = 'e146556014dcf943b630792ffc70194366da8598b5016ea67aff3a0a4c29adb9'
 SUITE_FILE = DATA / 'datasets/work-switch-formal-20261201/manifest.json'
-REPORT = Path(__file__).resolve().parents[2] / 'docs/plans/logs/three-way-work-families.md'
+REPORT = Path(__file__).resolve().parents[2] / 'target/kiana-eval-reports/three-way-work-families.md'
 NAMES = {'kiana': 'Kiana', 'codex': 'Codex CLI', 'claude-code': 'Claude Code'}
 MODEL_NAMES = dict(zip(MODELS, ('DeepSeek', 'GLM'), strict=True))
 

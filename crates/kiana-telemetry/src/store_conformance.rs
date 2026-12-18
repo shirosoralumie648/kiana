@@ -1,7 +1,7 @@
 //! store-conformance.ts（TS 侧位于 `packages/telemetry/test/`，不是包导出）的 Rust 版。
 //!
 //! 六条共享读store检查，不含原始测量或后端持久化的假设；内存 store、chord 的 SQLite store、
-//! durable 的 JSONL store 都应能注册同一组 case（ARCHITECTURE.md §4.8 第 4 条）。
+//! durable 的 JSONL store 都应能注册同一组 case（docs/wiki/reference/ARCHITECTURE.md §4.8 第 4 条）。
 //!
 //! 与 TS 的差异（有意为之，见 spec §8）：
 //! - `vi.spyOn(Date, "now")` → 由 fixture 自身提供时钟；本模块不注入时间。

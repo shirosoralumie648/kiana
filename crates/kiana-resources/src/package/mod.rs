@@ -70,7 +70,7 @@ pub fn is_offline_mode_enabled() -> bool {
 
 /// 包管理的公开错误：`Display` 逐字等于 TS 的 `error.message`。
 ///
-/// `ARCHITECTURE.md` §4.1：跨 crate 的公开错误用手写类型 + 手写 `Display`，不使用
+/// `docs/wiki/reference/ARCHITECTURE.md` §4.1：跨 crate 的公开错误用手写类型 + 手写 `Display`，不使用
 /// `thiserror` 的字段展开。错误只承载一段展示文本，没有错误码或 `source` 链；相等性
 /// 也按文本比较，调用方只能依靠上下文（哪个方法返回的）区分错误类别。
 #[derive(Debug, Clone, PartialEq, Eq)]

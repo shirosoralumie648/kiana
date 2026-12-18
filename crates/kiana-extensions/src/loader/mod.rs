@@ -1,8 +1,8 @@
 //! `core/extensions/loader.ts`（879 行）的门面：发现、缓存、策略选择与扩展 API 事务。
 //!
 //! TS 源：`packages/coding-agent/src/core/extensions/loader.ts`。规范：
-//! `spec/ca-extensions.md` §2.2、§3.4–§3.5、§4.1–§4.2、§8.4；
-//! `spec/design-extension-runtime.md` §4.1–§4.3、§3.8、§10.1。
+//! `docs/wiki/reference/spec/ca-extensions.md` §2.2、§3.4–§3.5、§4.1–§4.2、§8.4；
+//! `docs/wiki/reference/spec/design-extension-runtime.md` §4.1–§4.3、§3.8、§10.1。
 //!
 //! # 本模块的职责
 //!
@@ -48,7 +48,7 @@
 //!    才解析引擎，避免在 JS 调用栈里重入 `with_js`。
 //! 3. 需要 `Send` 的 future（[`kiana_ext_api::BoxFuture`]，如 `ToolDefinitionExecute`）同样在
 //!    轮询时解析线程本地引擎；调用方必须在 `kiana-extensions` 的单线程 `LocalSet` 上轮询它们
-//!    （`ARCHITECTURE.md` §4.2 已要求本 crate 如此运行）。
+//!    （`docs/wiki/reference/ARCHITECTURE.md` §4.2 已要求本 crate 如此运行）。
 //!
 //! 回调 `Persistent` 寄存在**引擎自己的持久槽**（`JsEngine::put_persistent`），因此随引擎
 //! `Drop` 一起清理，不会活过 runtime。

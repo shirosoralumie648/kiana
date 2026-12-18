@@ -93,7 +93,7 @@ fn invalid_and_unreadable_theme_paths_report_diagnostics() {
     let missing_required =
         theme_common::write_theme_file(dir.path(), "missing-required.json", r#"{"colors":{}}"#);
     let listed = list_available_themes(&[missing.clone(), dir.path().to_path_buf()]);
-    assert_eq!(listed.themes.len(), 11);
+    assert_eq!(listed.themes.len(), 13);
     assert!(
         listed
             .themes

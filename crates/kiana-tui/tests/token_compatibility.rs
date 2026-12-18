@@ -119,7 +119,10 @@ fn cockpit_tokens_follow_the_frozen_vocabulary_and_use_required_same_slot_fallba
         })
     );
     let cockpit_tokens = COCKPIT_FALLBACKS.map(|(token, _, _)| token);
-    assert_eq!(ThemeToken::ALL[legacy_len..], cockpit_tokens);
+    assert_eq!(
+        ThemeToken::ALL[legacy_len..legacy_len + cockpit_tokens.len()],
+        cockpit_tokens
+    );
     assert_eq!(
         cockpit_tokens.map(ThemeToken::as_str),
         [

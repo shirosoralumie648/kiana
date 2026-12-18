@@ -1,7 +1,7 @@
 //! core/sdk.ts：`createAgentSession`（依赖 AgentSession，故放在此 crate 而非 kiana-resources）。
 //!
 //! TS 源：`packages/coding-agent/src/core/sdk.ts`（479 行）。规范：
-//! `spec/ca-resources.md` §2.12.1-§2.12.6。
+//! `docs/wiki/reference/spec/ca-resources.md` §2.12.1-§2.12.6。
 //!
 //! # 模块级副作用
 //!

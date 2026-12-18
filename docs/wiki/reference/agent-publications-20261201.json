@@ -1,0 +1,43 @@
+{
+  "arxiv_ids_titles_sha256": "9889b846d229ffce6a258e4a38e5b77a48eadccc1f6dd9330fdd99d195b832ce",
+  "arxiv_records": 20420,
+  "arxiv_through": "2026-12-14",
+  "arxiv_title_matches": 3850,
+  "count": 9456,
+  "distinct_shared_titles": 3841,
+  "eligible": {
+    "article": 1103685,
+    "inproceedings": 911814
+  },
+  "end_year": 2026,
+  "keyword_hits": 7797,
+  "metadata_sha256": "31c8554eaa01064158a107e07e0a587d66358ecc9ae9df8c044bf62b8e188a34",
+  "multiple_arxiv_ids": 2,
+  "only_by_title": 1659,
+  "patterns": [
+    "\\b(?:agentic|agentbench|swe bench|computer use agents?|function calling|context engineering|(?:coding|code generation|software|software engineering|personal|intelligent personal|generative|language|autonomous web|web|gui|computer|browser|conversational|llm|llms) agents?|personal assistants?|agent (?:memory|memories|orchestration|delegation|workflow|workflows))\\b",
+    "\\b(?:llms?|lmms?|mllms?|vlms?|language models?|foundation models?|generative ai|large multimodal models?|chatgpt|gpt [345])\\b",
+    "\\b(?:agents?|multiagents?|tool (?:use|usage|learning|calling|selection|retrieval|invocation)|program repair|repository level|code repair|long term memory|personalization|proactive assistance|context (?:switching|compression|management)|user preferences?)\\b",
+    "\\b(?:multi ?agents?|agents?)\\b",
+    "\\b(?:coordination|delegation|handoffs?|task allocation|task decomposition|orchestration|project management|project managers?)\\b"
+  ],
+  "snapshot_md5": "26d5927e5bb46929ebc2ddb85c2c7448",
+  "snapshot_sha256": "39a7fe2ee1cd2fe55923f4ec185d22a75df78000d2037fe07684799ec0dc4edf",
+  "source": "https://doi.org/10.4230/dblp.xml.2026-12-01",
+  "start_year": 2022,
+  "types": {
+    "article": 2137,
+    "inproceedings": 7319
+  },
+  "unique_titles": 9434,
+  "unmatched_records": 5606,
+  "unmatched_titles": 5593,
+  "with_doi": 7707,
+  "years": {
+    "2022": 304,
+    "2023": 407,
+    "2024": 1008,
+    "2025": 3020,
+    "2026": 4717
+  }
+}

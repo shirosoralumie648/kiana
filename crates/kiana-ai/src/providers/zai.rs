@@ -3,7 +3,7 @@
 //! 这个文件只做组装：Z.AI 的 coding 端点使用 OpenAI 兼容接口（base URL 含
 //! `/api/coding/paas/v4`，即 coding 端点路径），模型目录来自
 //! `crates/kiana-ai/data/zai.json`（chat 表），鉴权为 `ZAI_API_KEY`。工厂由
-//! [`crate::providers::all::builtin_providers`] 按 `spec/ai-core.md` §2.3.1 的固定顺序调用。
+//! [`crate::providers::all::builtin_providers`] 按 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定顺序调用。
 //!
 //! # 与 zai-coding-cn 的关系
 //!

@@ -8,11 +8,11 @@
 //! ## 为什么没有 `examples/mcp_codemode.rs`
 //!
 //! TS 示例 `examples/mcp-codemode/{main,tools}.ts` 依赖 `@earendil-works/kiana-mcp` 与
-//! `@earendil-works/kiana-codemode`。`ARCHITECTURE.md` §2.2 规定 `kiana-agent-core` 唯一的出边是
+//! `@earendil-works/kiana-codemode`。`docs/wiki/reference/ARCHITECTURE.md` §2.2 规定 `kiana-agent-core` 唯一的出边是
 //! `kiana-ai`（示例也同样不例外），所以 Rust 侧不提供可编译的该示例：`createMcpTools` /
 //! `createCodemodeTool` 需要 `McpClient` 与 `CodemodeSandbox`，属于
 //! `kiana-extensions::builtins`/`kiana-mcp` 的示例表面。本模块只保留 `kiana-agent-core` 自己能拥有的
-//! 部分：逐字的 codemode 工具描述（`spec/agent-codemode.md` §3.7）、`toToolName`，以及
+//! 部分：逐字的 codemode 工具描述（`docs/wiki/reference/spec/agent-codemode.md` §3.7）、`toToolName`，以及
 //! [`create_nested_tool_runner`]（`runToolCall` 走 agent 自己的工具管线）。
 
 #![allow(dead_code)]
@@ -152,7 +152,7 @@ pub fn create_nested_tool_runner(agent: &kiana_agent_core::agent::Agent) -> Nest
 /// `CODEMODE_TOOL_NAME = "codemode"`。
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 
-/// `createCodemodeTool` 描述的固定前 6 行（`spec/agent-codemode.md` §3.7 逐字）。
+/// `createCodemodeTool` 描述的固定前 6 行（`docs/wiki/reference/spec/agent-codemode.md` §3.7 逐字）。
 ///
 /// TS 源码里这是一个 `[string, string, string, string, "", "```ts", renderDeclarations(...), "```"]`
 /// 的数组 `.join("\n")`；第 4 项（0 基）是空行。

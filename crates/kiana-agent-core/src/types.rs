@@ -78,7 +78,7 @@ where
 /// 而非 `0`、大整数不做 f64 舍入），对象键保持插入序（JS 把整数索引键升序排最前）。
 /// TS 侧这些字段（自定义消息整对象、事件 `args`/`partialResult`/`result`、工具结果的
 /// `details`/`structuredContent`）都经过 `JSON.stringify`，落盘与上屏的字节必须一致
-/// （ARCHITECTURE.md §4.3 第 3、4 条）。
+/// （docs/wiki/reference/ARCHITECTURE.md §4.3 第 3、4 条）。
 ///
 /// 实现先把值收敛成 [`JsonValue`]，再借 [`kiana_json::js_object::stringify`] 生成文本，
 /// 最后用 [`serde_json::value::RawValue`] 原样嵌入（与 `kiana-ai`/`kiana-mcp` 同类字段一致；
@@ -264,7 +264,7 @@ pub struct AgentToolResult<T = JsonValue> {
     /// `#[serde(default)]` 保证 TS 写出的会话文件（没有 `details` 键）仍可读回；
     /// 写出方向由 `json_value_is_null` 完成：`null` 视为 `undefined` 并省略该键。
     /// `ToolResultMessage.details` 另由 agent loop 把缺省映射成 `None`
-    /// （见 ARCHITECTURE.md §4.9 冻结契约与本文件的测试注释）。
+    /// （见 docs/wiki/reference/ARCHITECTURE.md §4.9 冻结契约与本文件的测试注释）。
     #[serde(
         default,
         serialize_with = "serialize_js_json",

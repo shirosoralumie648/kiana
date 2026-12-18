@@ -1,3 +1,5 @@
+//! 将对话上下文、工具选择和推理参数组装成 Bedrock Converse 请求体。
+
 use super::model::{
     build_reasoning_fields, is_anthropic_claude_model, uses_claude_thinking_budget,
 };

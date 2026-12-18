@@ -116,6 +116,15 @@ impl KianaOptions {
     }
 
     fn validate_session(&self) -> Result<(), SdkError> {
+        if let Some(SessionMode::Resume(target) | SessionMode::Fork(target)) = &self.session
+            && target.trim().is_empty()
+        {
+            return Err(SdkError::invalid_config(
+                "session",
+                "resume and fork require a non-empty session target",
+                None,
+            ));
+        }
         if let Some(id) = &self.session_id {
             if id.trim().is_empty() {
                 return Err(SdkError::invalid_config(
@@ -145,6 +154,15 @@ impl KianaOptions {
     }
 
     fn validate_permissions(&self) -> Result<(), SdkError> {
+        if let Some(caps) = self.requested_capabilities
+            && (!caps.read_workspace || (caps.execute && !caps.write_workspace))
+        {
+            return Err(SdkError::invalid_config(
+                "capabilities",
+                "workspace read access is required and execution requires workspace write access",
+                None,
+            ));
+        }
         if self.permission_mode == Some(PermissionMode::ReadOnly)
             && self.sandbox == Some(SandboxMode::DangerFullAccess)
         {

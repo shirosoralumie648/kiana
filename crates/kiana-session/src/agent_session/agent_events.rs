@@ -192,18 +192,7 @@ impl Core {
         *lock(&self.subscription) = Some(subscription);
     }
 
-    /// `Agent` 事件的总入口（`install_agent_hooks` 订阅的监听器）。按顺序做六件事：
-    /// 1. 应用扩展 `message_end` 替换到 `agent_end`/`turn_end` 的快照消息（TS 是原地改对象）；
-    /// 2. 处理 `AgentStart` 期间的待定 abort 与嵌套工具结果的 usage 合并；
-    /// 3. 用户消息开始时把文本从 steering/follow-up 队列摘除并发 `queue_update`；
-    /// 4. 先派发扩展事件（`message_end` 可能返回替换消息），再发公开事件；
-    /// 5. 持久化 `message_end`（custom 或标准角色）——写失败时记录 `persistence_error`
-    ///    并 abort 当前 run（监听器没有错误通道），本轮后续逻辑不再执行；
-    /// 6. turn 结束时冲刷上下文型 custom 消息（`flush_pending_custom_messages`）。
-    ///
-    /// 第 9 周：把 AgentEvent 喂给 run collector，并按事件记录 OTel span/指标。
-    ///
-    /// 遥测失败只影响可观测性，不改变 agent 行为（全部忽略错误）。
+    /// 记录运行指标和用量。遥测错误不影响会话。
     async fn observe_run_telemetry(&self, event: &AgentEvent) {
         if matches!(event, AgentEvent::AgentStart) {
             let collector = Arc::new(AgentRunCollector::new());
@@ -346,6 +335,19 @@ impl Core {
         }
     }
 
+    async fn observe_original_event(&self, event: &AgentEvent) {
+        if let AgentEvent::MessageEnd { message } = event {
+            // Only the original response is evidence. Extensions may replace the public message.
+            if let Some(assistant) = message.as_assistant()
+                && let Some(model) = self.model_for_message(assistant)
+            {
+                self.model_runtime.observe_model_response(&model, assistant);
+            }
+        } else {
+            self.observe_run_telemetry(event).await;
+        }
+    }
+
     async fn handle_agent_event(&self, event: AgentEvent) {
         // TS 里 `message_end` 的替换是原地改对象，因此 `agent_end.messages` 也看到替换后的
         // 消息；Rust 的消息是值，这里用一张 run 内映射把替换应用到 agent_end 的快照。
@@ -380,9 +382,7 @@ impl Core {
             }
             other => other,
         };
-        if !matches!(event, AgentEvent::MessageEnd { .. }) {
-            self.observe_run_telemetry(&event).await;
-        }
+        self.observe_original_event(&event).await;
         match &event {
             AgentEvent::ToolExecutionStart {
                 tool_call_id,

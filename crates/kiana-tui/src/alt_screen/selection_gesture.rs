@@ -385,7 +385,7 @@ impl TuiAltScreen {
         self.request_render(false);
     }
 
-    /// `handleSelectionMouseEvent(event)`（`spec/tui-core.md` §2.13.9）。
+    /// `handleSelectionMouseEvent(event)`（`docs/wiki/reference/spec/tui-core.md` §2.13.9）。
     ///
     /// 只处理左键（兼容松开事件按键码为 3 的编码）。三个分支：
     /// - 松开：结束本次按下，判断是否算单击（未拖动且落点不变），依次尝试激活 OSC 8 链接、

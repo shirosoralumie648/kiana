@@ -1576,7 +1576,7 @@ pub struct Segments {
 ///
 /// overlay 合成用：一次扫描同时取出 overlay 之前与之后的片段，"after" 继承 overlay 之前的样式。
 /// TS 用模块级 `pooledStyleTracker`（每次调用先 `clear()`）；这里用局部 tracker，
-/// 语义等价（见 `spec/tui-text.md` §8.2 第 10 条 (a)）。
+/// 语义等价（见 `docs/wiki/reference/spec/tui-text.md` §8.2 第 10 条 (a)）。
 ///
 /// 列参数（均按显示列）：
 /// - `before_end`：overlay 左边界。`before` 只收**完整**落在 `[0, before_end)` 内的

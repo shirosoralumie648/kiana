@@ -4,7 +4,7 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/compaction-summary-message.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`CompactionSummaryMessageComponent::new`]（message, markdown theme, outputPad）
 //! - `set_expanded` / `set_output_pad` / `js_to_locale_string`
@@ -12,8 +12,7 @@
 //! # 职责与形态
 //!
 //! 一条 `compactionSummary` 消息（上下文压缩后生成的摘要）在转录区里的展示块。它不参与
-//! 压缩逻辑，只把已经算好的 [`CompactionSummaryMessage`] 渲染成可折叠卡片；调用方是
-//! `crate::interactive_mode::render` 的按 role 分派。
+//! 压缩逻辑，只把已经算好的 [`CompactionSummaryMessage`] 渲染成可折叠卡片。
 //!
 //! 结构与交互和分支摘要块一致：外层 [`BoxComponent`] 提供 `output_pad` 与
 //! `ThemeBg::CustomMessageBg` 背景，整块内容包在 [`MouseRegion`] 里，左键点击切换
@@ -24,8 +23,7 @@
 //! 折叠/展开文案里的 `tokensBefore` 在 TS 中经 `Number.prototype.toLocaleString()` 输出
 //! （见 `tests/components_messages.rs` 里以 node 结果为准的用例），而 Rust 的 `f64`
 //! 格式化规则不同：需要千分位逗号、最多 3 位小数、half-expand 舍入、指数展开与 `-0` 保号。
-//! [`js_to_locale_string`] 就是这层逐字对齐；本组件只用它格式化 `tokensBefore`，
-//! `interactive_mode/commands/session.rs` 也复用它格式化统计数字。
+//! 本组件使用 [`js_to_locale_string`] 格式化 `tokensBefore`。
 //!
 //! 数值流水线：
 //!

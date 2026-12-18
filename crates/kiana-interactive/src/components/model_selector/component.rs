@@ -34,8 +34,7 @@ impl Component for ModelSelectorComponent {
         Some(self)
     }
 
-    /// TS 的 `Component` 接口没有 `dispose`；宿主（`InteractiveMode.showSelector` 的
-    /// `dispose` 回调）需要在替换选择器时中止后台刷新，因此提供向下转型入口。
+    /// 提供向下转型入口，以便宿主在替换选择器时中止后台刷新。
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }

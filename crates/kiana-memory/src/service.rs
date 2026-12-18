@@ -5,7 +5,7 @@
 //!
 //! 1. **不绕过权限**：每次 apply/forget/approve 先调用 [`MemoryWriteGate`]。默认没有
 //!    「静默放行」——[`TrustedGate`] 是显式的测试/已审批入口，wire 层应实现基于
-//!    `kiana-policy` 的 gate（见 `docs/history/porting/handoffs/phase-10.md`）。
+//!    `kiana-policy` 的 gate（见 `docs/wiki/08-data-and-memory.md`）。
 //! 2. **不绕过脱敏**：写入前对 name/description/body/source_key 以及 forget 原因执行
 //!    [`crate::redact::redact_secrets`]，命中次数写进审计和结果（不回显原文）。
 //! 3. **每次操作一条审计**：`audit.jsonl` 每行一条 JSON；批次里每个 add/replace/remove/
@@ -275,18 +275,22 @@ impl MemoryService {
             return Err(denied);
         }
 
-        let result = if metadata.is_empty() {
-            self.store.apply_batch(&redacted_batch)
-        } else {
-            self.store
-                .apply_batch_with_metadata(&redacted_batch, metadata)
-        };
+        let result = self
+            .store
+            .apply_batch_with_metadata(&redacted_batch, metadata, |report| {
+                self.audit_applied(
+                    report,
+                    source,
+                    report
+                        .redactions
+                        .saturating_add(redaction_summary.replacements),
+                )
+            });
         match result {
             Ok(mut report) => {
                 redaction_summary.merge(report.redaction_summary);
                 report.redactions = redaction_summary.replacements;
                 report.redaction_summary = redaction_summary;
-                self.audit_applied(&report, source)?;
                 self.decorate_write_report(&mut report);
                 Ok(report)
             }
@@ -331,7 +335,15 @@ impl MemoryService {
         let redacted_reason = redaction_summary.record(redact_secrets(reason));
         let outcome = self.authorize_write(&request).and_then(|()| {
             self.store
-                .forget(id, &redacted_reason, now_ms, expected_digest)
+                .forget(id, &redacted_reason, now_ms, expected_digest, |report| {
+                    self.audit_forget(
+                        report,
+                        Some(id),
+                        source,
+                        now_ms,
+                        redaction_summary.replacements,
+                    )
+                })
         });
         let mut report = match outcome {
             Ok(report) => report,
@@ -352,13 +364,6 @@ impl MemoryService {
                 return Err(error);
             }
         };
-        self.audit_forget(
-            &report,
-            Some(id),
-            source,
-            now_ms,
-            redaction_summary.replacements,
-        )?;
         report.redaction_summary = redaction_summary;
         Ok(report)
     }
@@ -371,8 +376,9 @@ impl MemoryService {
         now_ms: u64,
         redactions: usize,
     ) -> MemoryResult<()> {
+        let mut records = Vec::with_capacity(report.removed.len());
         for removed in &report.removed {
-            self.audit_record(AuditRecord {
+            records.push(AuditRecord {
                 version: AUDIT_FORMAT_VERSION,
                 ts_ms: now_ms,
                 scope: self.store.paths().scope.as_str().to_string(),
@@ -388,9 +394,9 @@ impl MemoryService {
                 } else {
                     0
                 },
-            })?;
+            });
         }
-        Ok(())
+        self.audit_records(&records)
     }
 
     /// 审批前把 `old_text` 解析成完整条目并 pin 规范字节。
@@ -468,6 +474,7 @@ impl MemoryService {
         text: &str,
         source: WriteSource,
         now_ms: u64,
+        generation: u64,
     ) -> MemoryResult<RedactionSummary> {
         let request = WriteRequest {
             scope: self.store.paths().scope,
@@ -485,23 +492,24 @@ impl MemoryService {
         }
         let mut redaction = RedactionSummary::default();
         let text = redaction.record(redact_secrets(text));
-        if let Err(error) = self.store.write_summary(&text) {
+        if let Err(error) = self.store.write_summary(&text, generation, || {
+            self.audit_record(AuditRecord {
+                version: AUDIT_FORMAT_VERSION,
+                ts_ms: now_ms,
+                scope: self.store.paths().scope.as_str().to_string(),
+                source: source.as_str().to_string(),
+                op: "summary".into(),
+                entry: None,
+                name: Some("memory_summary.md".into()),
+                outcome: "applied".into(),
+                reason: None,
+                revision: None,
+                redactions: redaction.replacements,
+            })
+        }) {
             self.audit_rejected_request(&request, now_ms, &error)?;
             return Err(error);
         }
-        self.audit_record(AuditRecord {
-            version: AUDIT_FORMAT_VERSION,
-            ts_ms: now_ms,
-            scope: self.store.paths().scope.as_str().to_string(),
-            source: source.as_str().to_string(),
-            op: "summary".into(),
-            entry: None,
-            name: Some("memory_summary.md".into()),
-            outcome: "applied".into(),
-            reason: None,
-            revision: None,
-            redactions: redaction.replacements,
-        })?;
         Ok(redaction)
     }
 
@@ -519,10 +527,16 @@ impl MemoryService {
         self.store.load_snapshot()
     }
 
-    fn audit_applied(&self, report: &WriteReport, source: WriteSource) -> MemoryResult<()> {
+    fn audit_applied(
+        &self,
+        report: &WriteReport,
+        source: WriteSource,
+        redactions: usize,
+    ) -> MemoryResult<()> {
         let now = now_millis();
+        let mut records = Vec::with_capacity(report.applied.len());
         for operation in &report.applied {
-            self.audit_record(AuditRecord {
+            records.push(AuditRecord {
                 version: AUDIT_FORMAT_VERSION,
                 ts_ms: now,
                 scope: self.store.paths().scope.as_str().to_string(),
@@ -533,10 +547,10 @@ impl MemoryService {
                 outcome: "applied".into(),
                 reason: None,
                 revision: Some(report.revision),
-                redactions: report.redactions,
-            })?;
+                redactions,
+            });
         }
-        Ok(())
+        self.audit_records(&records)
     }
 
     fn audit_rejected(
@@ -607,12 +621,19 @@ impl MemoryService {
 
     /// 追加一条审计；同一进程/跨进程的审计写入由独立 flock 串行化，失败向上传播。
     fn audit_record(&self, record: AuditRecord) -> MemoryResult<()> {
+        self.audit_records(&[record])
+    }
+
+    fn audit_records(&self, records: &[AuditRecord]) -> MemoryResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
         self.ensure_writes()?;
         append_audit(
             &self.store.paths().audit_path,
             &self.store.paths().audit_lock_path,
             self.store.config().lock_timeout,
-            &record,
+            records,
         )
     }
 }
@@ -774,16 +795,12 @@ pub fn read_audit(path: &Path) -> MemoryResult<Vec<AuditRecord>> {
     Ok(records)
 }
 
-/// 追加一条审计记录。
-///
-/// 审计与业务写入使用**独立**的跨进程锁（`audit.lock`），因此 store 的 flock 释放后，
-/// 两个进程的 JSONL 追加仍然串行；整行（含换行）一次 `write_all` 写出，避免留下半个
-/// JSON 行。锁/打开/写入/刷盘任何一步失败都返回错误，调用方必须处理。
+/// 同一批次只获取一次审计锁。写入或刷盘失败时先截断到原长度，再由调用方回滚业务写入。
 fn append_audit(
     path: &Path,
     lock_path: &Path,
     lock_timeout: Duration,
-    record: &AuditRecord,
+    records: &[AuditRecord],
 ) -> MemoryResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
@@ -794,11 +811,21 @@ fn append_audit(
         .append(true)
         .open(path)
         .map_err(|error| io_error(path, error))?;
-    let mut line = kiana_json::stringify(&serde_json::to_value(record)?).into_bytes();
-    line.push(b'\n');
-    file.write_all(&line)
-        .and_then(|()| file.sync_data())
-        .map_err(|error| io_error(path, error))?;
+    let original_len = file
+        .metadata()
+        .map_err(|error| io_error(path, error))?
+        .len();
+    let mut lines = Vec::new();
+    for record in records {
+        lines.extend_from_slice(kiana_json::stringify(&serde_json::to_value(record)?).as_bytes());
+        lines.push(b'\n');
+    }
+    if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_data()) {
+        file.set_len(original_len)
+            .and_then(|()| file.sync_data())
+            .map_err(|rollback| io_error(path, rollback))?;
+        return Err(io_error(path, error));
+    }
     Ok(())
 }
 
@@ -819,124 +846,4 @@ pub fn open_project_service(cwd: impl AsRef<Path>) -> MemoryResult<MemoryService
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::ScopePaths;
-    use crate::entry::MemoryType;
-
-    fn service() -> (tempfile::TempDir, MemoryService) {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ScopePaths::at_root(MemoryScope::Project, dir.path().join("memory"));
-        let store = MemoryStore::open(paths, MemoryConfig::default()).unwrap();
-        (dir, MemoryService::trusted(store))
-    }
-
-    #[test]
-    fn denied_write_creates_audit_and_no_entry() {
-        let (_dir, trusted) = service();
-        let service = MemoryService::new(
-            trusted.store().clone(),
-            Arc::new(DenyAllGate::new("no approval")),
-        );
-        let error = service
-            .apply(
-                WriteBatch::new().add(MemoryEntryDraft::new("x", "d", MemoryType::User, "b")),
-                WriteSource::Tool,
-            )
-            .unwrap_err();
-        assert!(matches!(error, MemoryError::PermissionDenied { .. }));
-        assert!(service.store().read_entry("x").is_err());
-        let records = read_audit(&service.store().paths().audit_path).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].outcome, "rejected");
-    }
-
-    #[test]
-    fn write_redacts_secret_before_disk() {
-        let (_dir, service) = service();
-        service
-            .apply(
-                WriteBatch::new().add(MemoryEntryDraft::new(
-                    "x",
-                    "d",
-                    MemoryType::User,
-                    "token=super-secret-value-1234567890",
-                )),
-                WriteSource::Tool,
-            )
-            .unwrap();
-        let entry = service.store().read_entry("x").unwrap();
-        assert!(!entry.body.contains("super-secret-value"));
-        assert!(entry.body.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn audit_failure_is_not_silently_ignored() {
-        let (_dir, service) = service();
-        // 让 audit.jsonl 变成目录：打开追加必然失败。业务写入不能假装成功。
-        std::fs::create_dir_all(&service.store().paths().audit_path).unwrap();
-        let error = service
-            .apply(
-                WriteBatch::new().add(MemoryEntryDraft::new("x", "d", MemoryType::User, "b")),
-                WriteSource::Tool,
-            )
-            .expect_err("audit append failure must surface");
-        assert!(matches!(error, MemoryError::Io { .. }), "{error}");
-    }
-
-    #[test]
-    fn rejected_maintenance_operations_are_audited() {
-        let (_dir, trusted) = service();
-        let service = MemoryService::new(
-            trusted.store().clone(),
-            Arc::new(DenyAllGate::new("no approval")),
-        );
-        let error = service.rebuild_index(1).unwrap_err();
-        assert!(matches!(error, MemoryError::PermissionDenied { .. }));
-        service
-            .write_summary("summary", WriteSource::Extraction, 2)
-            .unwrap_err();
-        let records = read_audit(&service.store().paths().audit_path).unwrap();
-        assert_eq!(records.len(), 2, "{records:?}");
-        assert!(records.iter().all(|record| record.outcome == "rejected"));
-        assert!(records.iter().any(|record| record.op == "add"));
-    }
-
-    #[test]
-    fn forget_store_error_is_audited() {
-        let (_dir, service) = service();
-        service
-            .forget("missing", "cleanup", 1, WriteSource::User)
-            .unwrap_err();
-        let records = read_audit(&service.store().paths().audit_path).unwrap();
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].op, "forget");
-        assert_eq!(records[0].outcome, "rejected");
-    }
-
-    #[test]
-    fn concurrent_audit_appends_stay_well_formed() {
-        let (_dir, service) = service();
-        std::thread::scope(|scope| {
-            for index in 0..8 {
-                let service = service.clone();
-                scope.spawn(move || {
-                    service
-                        .apply(
-                            WriteBatch::new().add(MemoryEntryDraft::new(
-                                format!("entry-{index}"),
-                                "concurrent",
-                                MemoryType::User,
-                                "body",
-                            )),
-                            WriteSource::Tool,
-                        )
-                        .unwrap();
-                });
-            }
-        });
-        let records = read_audit(&service.store().paths().audit_path).unwrap();
-        assert_eq!(records.len(), 8, "{records:?}");
-        assert!(records.iter().all(|record| record.outcome == "applied"));
-    }
-}
+mod tests;

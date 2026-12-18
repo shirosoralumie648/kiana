@@ -311,6 +311,7 @@ pub async fn run_subagent(
         stream_fn: Some(request::resilient_stream(
             stream,
             runtime.output_language().map(str::to_owned),
+            runtime.work_control.get().cloned(),
         )),
         budget: shared_budget,
         // 子 Agent 是独立实例：父会话的凭据解析器（轮换/过期 token）必须一并继承。
@@ -464,7 +465,7 @@ pub async fn run_subagent(
         ),
     );
     let isolation = isolation_outcome::finish(&runtime, isolation_baseline).await;
-    let receipt_scopes = runtime.work_receipt_scope(&receipts).into_iter().collect();
+    let receipt_scopes = runtime.work_receipt_scopes();
     Ok(SubagentRunOutcome {
         terminal,
         messages,

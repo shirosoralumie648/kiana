@@ -1,7 +1,7 @@
 //! `core/resource-loader.ts`（1322 行）：`DefaultResourceLoader` / `ResourceLoader` trait /
 //! reload 步骤机。
 //!
-//! 与 TS 的并发模型差异（`spec/ca-resources.md` §8.3 的推荐方案）：TS 在单线程事件循环里原地
+//! 与 TS 的并发模型差异（`docs/wiki/reference/spec/ca-resources.md` §8.3 的推荐方案）：TS 在单线程事件循环里原地
 //! 修改 `this.xxx`；Rust 用 `&self` + `RwLock<LoaderState>`。锁**不跨 `await` 持有**：每步先在
 //! 局部变量里算出结果，再按与 TS 相同的位置写回 `state`。因此 reload 中途失败时，外部可见的
 //! 状态与 TS 一样停留在“已完成步骤”的混合状态，而不是回滚或最后一次性替换（测试
@@ -14,7 +14,7 @@
 //! `kiana-extensions` 的 `load_extensions_cached` / `load_extension_from_factory` 返回
 //! **非 `Send`** 的 future（rquickjs 的 `Persistent` 是 `!Send`），因此 [`ResourceLoader::reload`]
 //! 用 [`kiana_ext_api::LocalBoxFuture`] 而不是 `async_trait` 的 `Send` future；调用方应在
-//! `tokio::task::LocalSet` 上驱动它（`ARCHITECTURE.md` §4.2）。
+//! `tokio::task::LocalSet` 上驱动它（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //!
 //! # 这个文件负责什么
 //!
@@ -37,7 +37,7 @@
 //!    文件，解析系统提示与追加提示，置 `loaded = true`。
 //!
 //! 每个步骤的编号与 TS 的 `reload()` 一一对应；步骤之间的顺序是外部契约，改动会改变优先级、
-//! metadata 归属或诊断顺序（见 `spec/ca-resources.md` §2.11.11）。
+//! metadata 归属或诊断顺序（见 `docs/wiki/reference/spec/ca-resources.md` §2.11.11）。
 //!
 //! # 状态结构与顺序敏感点
 //!
@@ -1000,7 +1000,7 @@ impl DefaultResourceLoader {
         self.load_current_extension_set(true).await
     }
 
-    /// `reload(options?)` —— 完整 27 步（`spec/ca-resources.md` §2.11.11）。
+    /// `reload(options?)` —— 完整 27 步（`docs/wiki/reference/spec/ca-resources.md` §2.11.11）。
     ///
     /// 三个阶段：准备（1-7）、装扩展（8-20）、装其余资源（21-27）。步骤串行；单条扩展加载
     /// 失败只进 `LoadExtensionsResult.errors`，而包解析、扩展包清单读取与来源信息 `stat`

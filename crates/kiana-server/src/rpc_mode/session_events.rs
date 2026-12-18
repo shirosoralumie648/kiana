@@ -16,11 +16,24 @@ pub(crate) fn publish_session_event(
     event: &AgentSessionEvent,
     now_ms: u64,
 ) {
-    if let Some((event_type, payload)) = project_activity(event)
+    publish_scoped_session_event(fanout, session_id, event, now_ms, None);
+}
+
+pub(crate) fn publish_scoped_session_event(
+    fanout: &Fanout,
+    session_id: &str,
+    event: &AgentSessionEvent,
+    now_ms: u64,
+    scope: Option<&Value>,
+) {
+    if let Some((event_type, mut payload)) = project_activity(event)
         .or_else(|| project_permission(event))
         .or_else(|| project_status(event))
         .or_else(|| project_retry(event))
     {
+        if let Some(scope) = scope {
+            payload["conversation_scope"] = scope.clone();
+        }
         publish_session_fact(fanout, session_id, event_type, payload, now_ms);
     }
 }

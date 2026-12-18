@@ -3,7 +3,42 @@
 
 use super::*;
 
+/// Registered by an interactive host only. Headless and batch requests
+/// never wait for a decision that no client can deliver.
+#[derive(Clone)]
+pub(super) enum WorkerApprovalTransport {
+    Terminal(Arc<dyn ExtensionUiContext>),
+    Desktop(CancellationToken),
+}
+
 impl AgentSession {
+    /// Deliver pending worker actions to the terminal's permission queue.
+    pub fn bind_worker_terminal(&self, ui: Arc<dyn ExtensionUiContext>) {
+        *lock(&self.core.worker_approval_transport) = Some(WorkerApprovalTransport::Terminal(ui));
+        self.bind_pm_updates();
+    }
+
+    /// The local Host exposes pending approvals over its authenticated broker.
+    pub fn bind_worker_desktop(&self, shutdown: CancellationToken) {
+        *lock(&self.core.worker_approval_transport) =
+            Some(WorkerApprovalTransport::Desktop(shutdown));
+        self.bind_pm_updates();
+    }
+
+    fn bind_pm_updates(&self) {
+        if self.prompt_mode() == kiana_resources::system_prompt::PromptMode::WorkMasterPm {
+            self.core.bind_async_hook_dispatch();
+            self.core.rewake_ready.notify_one();
+        }
+    }
+
+    pub(crate) fn worker_approval_available(&self) -> bool {
+        match &*lock(&self.core.worker_approval_transport) {
+            Some(WorkerApprovalTransport::Terminal(_)) => true,
+            Some(WorkerApprovalTransport::Desktop(shutdown)) => !shutdown.is_cancelled(),
+            None => false,
+        }
+    }
     // -- 会话管理 -----------------------------------------------------------
 
     /// 显式选择（或清除）active Work（W-02）。
@@ -11,7 +46,13 @@ impl AgentSession {
     /// 追加一条 `kiana.work.focus` custom entry；不进入 LLM 上下文，也不修改历史
     /// 消息。写入失败走 `record_persistence_error`，在 run 结束点暴露。
     pub fn set_active_work(&self, work_id: Option<crate::subagent::WorkId>) {
-        let data = crate::work_context::focus_marker_data(work_id);
+        let mut data = crate::work_context::focus_marker_data(work_id);
+        if let Some(work_id) = work_id {
+            data["engineFocus"] = serde_json::json!(true);
+            if let Some(work_uid) = self.core.known_work_uid(work_id) {
+                data["workUid"] = serde_json::json!(work_uid);
+            }
+        }
         if let Err(error) = self.append_work_control(
             &self.session_id(),
             crate::work_context::ACTIVE_WORK_CUSTOM_TYPE,
@@ -27,20 +68,7 @@ impl AgentSession {
         entry_type: &str,
         data: JsonValue,
     ) -> Result<(), String> {
-        let entry = self.core.with_session_mut(|manager| {
-            if manager.get_session_id() != session_id {
-                return Err("The session changed while updating Work state.".to_string());
-            }
-            let id = manager
-                .append_custom_entry(entry_type, Some(data))
-                .map_err(|error| error.to_string())?;
-            Ok(manager.get_entry(&id).cloned())
-        })?;
-        self.core.invalidate_work_scope();
-        if let Some(entry) = entry {
-            self.core.emit(AgentSessionEvent::EntryAppended { entry });
-        }
-        Ok(())
+        self.core.append_work_control(session_id, entry_type, data)
     }
 
     /// Effective main-session prompt mode for the current branch.
@@ -48,9 +76,119 @@ impl AgentSession {
         self.core.prompt_mode()
     }
 
+    /// True only for a personal PM conversation without an active Work.
+    pub fn on_pm_home(&self) -> bool {
+        self.core.on_pm_home()
+    }
+
+    /// The most recent target on this branch, used to label a stream once
+    /// at its start. A numeric-only legacy marker requires ledger lookup.
+    pub fn marked_conversation(
+        &self,
+    ) -> Option<kiana_session_core::work_protocol::commands::ConversationScope> {
+        use kiana_session_core::work_protocol::commands::ConversationScope;
+        self.core.with_session(|manager| {
+            let branch = manager.get_branch(None);
+            let (active, uid, _) = crate::work_context::scope_focus(branch.iter().rev());
+            if let Some(uid) = uid {
+                Some(ConversationScope::Work {
+                    work_uid: uid.to_owned(),
+                })
+            } else if active.is_some() {
+                None
+            } else if crate::work_context::personal_home(branch.iter().rev()) {
+                Some(ConversationScope::PmHome)
+            } else {
+                Some(ConversationScope::Agent)
+            }
+        })
+    }
+
+    /// Visible transcript for a client. Full history and storage remain
+    /// untouched. Match the entry's original scope, including PM Home.
+    pub fn foreground_entries(&self) -> Vec<SessionEntry> {
+        self.visible_entries(None)
+    }
+
+    /// Project the transcript for a window without moving the session's
+    /// execution focus. A Work UID must resolve in this session before we
+    /// consider legacy markers which only have a numeric ID.
+    pub async fn conversation_entries(
+        &self,
+        scope: &kiana_session_core::work_protocol::commands::ConversationScope,
+    ) -> Result<Vec<SessionEntry>, crate::work_engine::WorkEngineError> {
+        use kiana_session_core::work_protocol::commands::ConversationScope;
+        let selected = match scope {
+            ConversationScope::Agent => (None, None, false),
+            ConversationScope::PmHome => (None, None, true),
+            ConversationScope::Work { work_uid } => {
+                let record = self
+                    .work_engine()
+                    .status_uid(&crate::work_d0::WorkUid(work_uid.clone()))
+                    .await?;
+                let id = record.legacy.as_ref().map(|header| header.work_id);
+                (id, Some(work_uid.as_str()), false)
+            }
+        };
+        Ok(self.visible_entries(Some(selected)))
+    }
+
+    fn visible_entries(
+        &self,
+        selected: Option<(Option<crate::subagent::WorkId>, Option<&str>, bool)>,
+    ) -> Vec<SessionEntry> {
+        self.core.with_session(|manager| {
+            let mut entries = manager.build_context_entries();
+            let branch = manager.get_branch(None);
+            let (active, uid, home) = if let Some(target) = selected {
+                target
+            } else {
+                let (active, uid, legacy) = crate::work_context::scope_focus(branch.iter().rev());
+                if legacy || !crate::work_context::has_focus_history(&branch) {
+                    return entries;
+                }
+                (
+                    active,
+                    uid,
+                    crate::work_context::personal_home(branch.iter().rev()),
+                )
+            };
+            let mut visible = active.is_none() && uid.is_none() && !home;
+            let mut ids = HashSet::new();
+            for entry in &branch {
+                if let Some(id) = crate::work_context::focus_work_id(entry) {
+                    let here = crate::work_context::focus_work_uid(entry);
+                    visible = (match (uid, here) {
+                        (Some(wanted), Some(found)) => wanted == found,
+                        (None, None) => active == id,
+                        _ => active.is_some() && active == id,
+                    }) && home
+                        == crate::work_context::personal_home(std::iter::once(entry));
+                } else if visible {
+                    ids.insert(entry.id());
+                }
+            }
+            entries.retain(|entry| ids.contains(entry.id()));
+            entries
+        })
+    }
+
     /// 当前分支上最后一次显式选择的 Work。
     pub fn active_work(&self) -> Option<crate::subagent::WorkId> {
         self.core.active_work_id()
+    }
+
+    /// Host-issued identity for the current run: active Work Run ID when a Work Run is live,
+    /// otherwise `<session_id>:<run_sequence>`.
+    pub fn current_run_id(&self) -> String {
+        if let Some(active_work_run) = self.core.active_work_run_id() {
+            return active_work_run;
+        }
+        format!(
+            "{}:{}",
+            self.session_id(),
+            self.core.run_sequence.load(Ordering::SeqCst)
+        )
     }
 
     /// 显式允许 Degraded 作用域退回完整投影（用户确认；默认 fail-closed）。
@@ -200,6 +338,14 @@ impl AgentSession {
 }
 
 impl Core {
+    pub(super) fn on_pm_home(&self) -> bool {
+        self.with_session(|manager| {
+            crate::work_context::personal_home(crate::work_context::work_branch_rev(manager))
+                && !crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager))
+                    .2
+        })
+    }
+
     pub(super) fn work_focus_state(&self) -> (bool, bool) {
         self.with_session(|manager| {
             let (work_id, uid, legacy) =
@@ -221,10 +367,46 @@ impl Core {
         use kiana_resources::system_prompt::PromptMode;
 
         let (focused, legacy) = self.work_focus_state();
-        if focused && !legacy {
+        if !legacy && (focused || self.on_pm_home()) {
             PromptMode::WorkMasterPm
         } else {
             PromptMode::AgentPrecision
         }
+    }
+}
+
+impl Core {
+    pub(super) fn append_work_control(
+        &self,
+        session_id: &str,
+        entry_type: &str,
+        data: JsonValue,
+    ) -> Result<(), String> {
+        let entry = self.with_session_mut(|manager| {
+            if manager.get_session_id() != session_id {
+                return Err("The session changed while updating Work state.".to_string());
+            }
+            if entry_type == crate::work_context::ACTIVE_WORK_CUSTOM_TYPE && data["pmHome"] == true
+            {
+                // An otherwise empty PM Home must survive a client reconnect
+                // before the first message. In-memory sessions remain ephemeral.
+                manager
+                    .persist_work_owner()
+                    .map_err(|error| error.to_string())?;
+            }
+            let id = manager
+                .append_custom_entry(entry_type, Some(data))
+                .map_err(|error| error.to_string())?;
+            Ok(manager.get_entry(&id).cloned())
+        })?;
+        self.invalidate_work_scope();
+        if let Some(entry) = entry {
+            self.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        if entry_type == crate::work_context::ACTIVE_WORK_CUSTOM_TYPE {
+            self.bind_async_hook_dispatch();
+            self.rewake_ready.notify_one();
+        }
+        Ok(())
     }
 }

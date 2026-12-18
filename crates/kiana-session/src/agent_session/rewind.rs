@@ -68,6 +68,31 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Resolve the active branch's turn mapping and preview file restoration.
+    pub fn preview_rewind(
+        &self,
+        turn_entry_id: &str,
+    ) -> Result<crate::checkpoint::RestorePreview, RewindError> {
+        self.check_rewind_ready()?;
+        if !self.core.with_session(|manager| manager.get_branch(None).iter().any(|entry| {
+            matches!(entry, SessionEntry::Message(msg) if msg.id == turn_entry_id && msg.message.role() == "user")
+        })) {
+            return Err(RewindError::InvalidTurn(turn_entry_id.to_owned()));
+        }
+        let mapping = self
+            .branch_checkpoint_mappings()
+            .into_iter()
+            .find(|mapping| mapping.turn_entry_id == turn_entry_id)
+            .ok_or_else(|| RewindError::MissingMapping(turn_entry_id.to_owned()))?;
+        let manager = self
+            .checkpoint_manager()
+            .ok_or(RewindError::CheckpointsDisabled)?;
+        let workdir = Path::new(&self.core.cwd);
+        let checkpoint = manager.resolve_checkpoint(workdir, &mapping.commit_sha)?;
+        let ledger = manager.ledger(workdir)?;
+        Ok(manager.preview_restore(workdir, &checkpoint.commit_sha, &ledger)?)
+    }
+
     /// Rewind to immediately before a user message on the active branch.
     pub async fn rewind(
         &self,
@@ -107,7 +132,7 @@ impl AgentSession {
         }
 
         let mapping = self
-            .checkpoint_mappings()
+            .branch_checkpoint_mappings()
             .into_iter()
             .find(|mapping| mapping.turn_entry_id == turn_entry_id);
         let runner = (mode == RewindMode::CodeAndConversation && mapping.is_some())

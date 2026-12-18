@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn command_position_distinguishes_work_from_values_prompts_and_files() {
+    let index = |words: &[&str]| {
+        first_command_word(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        index(&["--max-turns", "5", "work", "link", "gallery"]),
+        Some(2)
+    );
+    assert_eq!(index(&["--model", "work", "work", "--web"]), Some(2));
+    assert_eq!(index(&["--mode=text", "work", "-p", "hello"]), Some(1));
+    for words in [
+        &["--app", "work", "-p", "work"][..],
+        &["--model", "work"],
+        &["--session-dir", "work"],
+        &["--extension-name", "work"],
+        &["--max-turns", "5", "--", "work"],
+        &["-p", "--offline", "work"],
+        &["--print", "hello", "work"],
+        &["@file", "work"],
+    ] {
+        assert_eq!(index(words), None, "{words:?}");
+    }
+}
+
+#[test]
 fn settings_stdin_policy_matrix() {
     for (is_terminal, prompt_from_stdin, expected) in [
         (false, false, None),

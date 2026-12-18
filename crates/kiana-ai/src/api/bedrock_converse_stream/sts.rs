@@ -1,3 +1,5 @@
+//! 通过 STS 换取角色临时凭据，区分现有凭据签名与 Web 身份令牌两条路径。
+
 use super::client_config::BedrockCredentials;
 use super::credentials::ResolvedCredentials;
 use super::failure::{BedrockErrorMetadata, BedrockFailure, now_unix_ms};

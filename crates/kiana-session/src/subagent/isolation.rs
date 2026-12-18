@@ -912,6 +912,25 @@ pub struct WorkspaceDelta {
     pub changed_files: Vec<String>,
 }
 
+/// Per-file diff summary extracted from an isolated workspace delta patch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileDelta {
+    /// Path relative to the repository root (POSIX slash-separated).
+    pub path: String,
+    /// Previous path when the file was renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// Change kind (`create`, `modify`, `delete`, `rename`).
+    pub kind: crate::provenance::FileChangeKind,
+    /// Line-level unified diff hunks extracted from the isolated delta patch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hunks: Vec<crate::provenance::ProvenanceHunk>,
+    /// SHA-256 of the file after the isolated run (`None` when deleted or unreadable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_sha256: Option<String>,
+}
+
 /// File changes captured for one isolated run, relative to its starting snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -921,6 +940,9 @@ pub struct WorkspaceDeltaSummary {
     pub base_head: Option<String>,
     /// Changed paths relative to the repository root, including nested repositories.
     pub changed_files: Vec<String>,
+    /// Per-file change kinds and persisted diff hunks extracted from the delta patches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_deltas: Vec<WorkspaceFileDelta>,
 }
 
 impl WorkspaceDelta {
@@ -942,6 +964,167 @@ impl WorkspaceDelta {
                 .nested
                 .iter()
                 .all(|nested| nested.tracked_patch.is_empty() && nested.untracked_patch.is_empty())
+    }
+
+    /// Extracts structured per-file change kinds and unified diff [`crate::provenance::ProvenanceHunk`]s
+    /// from the tracked, untracked, and nested repository patches.
+    pub fn extract_file_deltas(&self) -> Vec<WorkspaceFileDelta> {
+        let mut by_path: std::collections::BTreeMap<String, WorkspaceFileDelta> =
+            std::collections::BTreeMap::new();
+
+        let mut merge_patch = |patch: &[u8], prefix: Option<&str>| {
+            for parsed in crate::provenance::parse_git_diff_hunks(patch) {
+                let path = match prefix {
+                    Some(prefix) => format!("{prefix}/{}", parsed.path),
+                    None => parsed.path,
+                };
+                let old_path = parsed.old_path.map(|old| match prefix {
+                    Some(prefix) => format!("{prefix}/{old}"),
+                    None => old,
+                });
+                let entry = by_path
+                    .entry(path.clone())
+                    .or_insert_with(|| WorkspaceFileDelta {
+                        path,
+                        old_path: old_path.clone(),
+                        kind: parsed.kind,
+                        hunks: Vec::new(),
+                        after_sha256: None,
+                    });
+                if entry.old_path.is_none() {
+                    entry.old_path = old_path;
+                }
+                if parsed.kind != crate::provenance::FileChangeKind::Modify {
+                    entry.kind = parsed.kind;
+                }
+                entry.hunks.extend(parsed.hunks);
+            }
+        };
+
+        merge_patch(&self.tracked_patch, None);
+        merge_patch(&self.untracked_patch, None);
+        for nested in &self.nested {
+            merge_patch(&nested.tracked_patch, Some(&nested.path));
+            merge_patch(&nested.untracked_patch, Some(&nested.path));
+        }
+
+        for changed in &self.changed_files {
+            by_path.entry(changed.clone()).or_insert_with(|| {
+                let exists = self.root.join(changed).symlink_metadata().is_ok();
+                WorkspaceFileDelta {
+                    path: changed.clone(),
+                    old_path: None,
+                    kind: if exists {
+                        crate::provenance::FileChangeKind::Modify
+                    } else {
+                        crate::provenance::FileChangeKind::Delete
+                    },
+                    hunks: Vec::new(),
+                    after_sha256: None,
+                }
+            });
+        }
+
+        const MAX_HASH_BYTES: u64 = 16 * 1024 * 1024;
+        for delta in by_path.values_mut() {
+            if delta.kind == crate::provenance::FileChangeKind::Delete {
+                continue;
+            }
+            let full = self.root.join(&delta.path);
+            if let Ok(meta) = std::fs::symlink_metadata(&full)
+                && meta.is_file()
+                && meta.len() <= MAX_HASH_BYTES
+                && let Ok(bytes) = std::fs::read(&full)
+            {
+                delta.after_sha256 = Some(sha256_hex(&bytes));
+            }
+        }
+
+        by_path.into_values().collect()
+    }
+
+    /// Converts this isolated workspace delta into persistent [`crate::provenance::FileProvenanceRecord`]s
+    /// tagged [`crate::provenance::AttributionSource::IsolatedWorktreeDelta`].
+    pub fn to_provenance_records(
+        &self,
+        baseline: &WorkspaceBaseline,
+        context: &crate::provenance::ProvenanceContext,
+    ) -> Vec<crate::provenance::FileProvenanceRecord> {
+        let mut baseline_untracked: std::collections::HashMap<String, String> = baseline
+            .repo
+            .untracked
+            .iter()
+            .map(|file| (file.path.clone(), file.sha256.clone()))
+            .collect();
+        for nested in &baseline.nested {
+            for file in &nested.repo.untracked {
+                baseline_untracked.insert(
+                    format!("{}/{}", nested.path, file.path),
+                    file.sha256.clone(),
+                );
+            }
+        }
+
+        let mut records = Vec::new();
+        for delta in self.extract_file_deltas() {
+            let before_key = delta.old_path.as_deref().unwrap_or(&delta.path);
+            let before_sha256 = if delta.kind == crate::provenance::FileChangeKind::Create {
+                None
+            } else {
+                baseline_untracked.get(before_key).cloned().or_else(|| {
+                    let head = baseline.repo.head.as_deref()?;
+                    let spec = format!("{head}:{before_key}");
+                    run_git(&self.root, &["show", &spec])
+                        .ok()
+                        .map(|bytes| sha256_hex(&bytes))
+                })
+            };
+
+            let mut record = crate::provenance::FileProvenanceRecord::from_context(
+                delta.path,
+                delta.kind,
+                crate::provenance::AttributionSource::IsolatedWorktreeDelta,
+                context,
+            );
+            record.old_path = delta.old_path;
+            record.before_sha256 = before_sha256;
+            record.after_sha256 = delta.after_sha256;
+            record.hunks = delta.hunks;
+            record.reason_summary = Some(match context.worktree_id.as_deref() {
+                Some(id) => format!("isolated worktree delta ({id})"),
+                None => "isolated worktree delta".to_owned(),
+            });
+            records.push(record);
+        }
+        records
+    }
+
+    /// Persists this isolated workspace delta into the target workspace's provenance ledger.
+    ///
+    /// Strictly obeys Ephemeral zero-disk constraints: writes nothing to disk when
+    /// `storage_path` is `None` or `KIANA_EPHEMERAL` is active.
+    pub fn persist_provenance(
+        &self,
+        baseline: &WorkspaceBaseline,
+        target_workdir: &Path,
+        storage_path: Option<&Path>,
+        context: &crate::provenance::ProvenanceContext,
+    ) -> Result<Vec<crate::provenance::FileProvenanceRecord>, crate::provenance::ProvenanceError>
+    {
+        let records = self.to_provenance_records(baseline, context);
+        if records.is_empty() {
+            return Ok(records);
+        }
+        let tracker = match storage_path {
+            Some(path) => crate::provenance::WorkspaceProvenanceTracker::new(
+                target_workdir,
+                path,
+                true,
+                Default::default(),
+            ),
+            None => crate::provenance::WorkspaceProvenanceTracker::new_in_memory(target_workdir),
+        };
+        tracker.record_isolated_delta(records)
     }
 }
 
@@ -2311,150 +2494,8 @@ fn probe_reflink(root: &Path) -> bool {
     }
 }
 
-fn git_toplevel(root: &Path) -> Result<PathBuf, IsolationError> {
-    let output = run_git(root, &["rev-parse", "--show-toplevel"]).map_err(|error| match error {
-        IsolationError::GitCommand { .. } => IsolationError::NotGitRepository {
-            root: root.to_path_buf(),
-        },
-        other => other,
-    })?;
-    let text = String::from_utf8_lossy(&output).trim().to_string();
-    if text.is_empty() {
-        return Err(IsolationError::NotGitRepository {
-            root: root.to_path_buf(),
-        });
-    }
-    Ok(PathBuf::from(text))
-}
-
-fn require_repository_root(root: &Path) -> Result<(), IsolationError> {
-    let actual = std::fs::canonicalize(git_toplevel(root)?)?;
-    if actual != root {
-        return Err(IsolationError::BaselineMismatch {
-            expected: root.to_path_buf(),
-            actual,
-        });
-    }
-    Ok(())
-}
-
-fn git_head(root: &Path) -> Result<Option<String>, IsolationError> {
-    match run_git(root, &["rev-parse", "HEAD"]) {
-        Ok(output) => {
-            let text = String::from_utf8_lossy(&output).trim().to_string();
-            Ok((!text.is_empty()).then_some(text))
-        }
-        Err(IsolationError::GitCommand { .. }) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, IsolationError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|error| IsolationError::GitUnavailable {
-            message: error.to_string(),
-        })?;
-    if !output.status.success() {
-        return Err(IsolationError::GitCommand {
-            args: args.join(" "),
-            status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(output.stdout)
-}
-
-/// 查找工作区里指向外部仓库的 `.git` 指针（linked worktree / submodule 的
-/// `gitdir:` 文件或符号链接）。目录形式的 `.git` 属于独立仓库，可以安全复制。
-fn find_gitdir_pointer(root: &Path, state_dir: &Path) -> Option<PathBuf> {
-    let exclude = nested_state_dir(root, state_dir);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if exclude.is_some_and(|exclude| path == exclude || path.starts_with(exclude)) {
-                continue;
-            }
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if entry.file_name() == ".git" {
-                if !metadata.is_dir() {
-                    return Some(path);
-                }
-                continue;
-            }
-            // 不跟随符号链接目录：复制阶段也只是复制链接本身。
-            if metadata.is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-    None
-}
-
-fn find_nested_repos(root: &Path, state_dir: &Path) -> Vec<PathBuf> {
-    let exclude = nested_state_dir(root, state_dir);
-    let mut results = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((directory, depth)) = stack.pop() {
-        if depth > 8 {
-            continue;
-        }
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if exclude.is_some_and(|exclude| path == exclude || path.starts_with(exclude)) {
-                continue;
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name == ".git" {
-                continue;
-            }
-            // `Path::is_dir()` 会跟随符号链接：一个 `cache -> /` 的链接会让创建隔离
-            // 工作区的同步路径遍历整个文件系统（LocalSet 被阻塞），也可能把仓库外
-            // 的 git 仓库记成 nested repo。符号链接一律不进入。
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                continue;
-            }
-            // `.git` 本身也不能跟随：linked worktree 的 `.git` 是文件，符号链接则
-            // 可能指向任意位置。只有真实的目录/普通文件才算嵌套仓库边界。
-            let has_git_entry = std::fs::symlink_metadata(path.join(".git"))
-                .is_ok_and(|entry| entry.file_type().is_dir() || entry.file_type().is_file());
-            if has_git_entry {
-                if path != root {
-                    results.push(path);
-                }
-                continue;
-            }
-            if matches!(
-                name.as_ref(),
-                "target" | "node_modules" | ".venv" | "vendor"
-            ) {
-                continue;
-            }
-            stack.push((path, depth + 1));
-        }
-    }
-    results.sort();
-    results
-}
-
+mod repository;
+use repository::*;
 fn state_dir_for(root: &Path, options: &IsolationOptions) -> PathBuf {
     options
         .state_dir

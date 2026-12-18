@@ -3,9 +3,9 @@
 //! TS 的 index.ts 是 225 行纯再导出，对外 193 个唯一名字：
 //! `types.ts` 177（167 类型 + `defineTool`/9 个 `is*` 守卫）、`loader.ts` 4、
 //! `runner.ts` 7（`ExtensionRunner` + 6 个 handler/监听器类型）、`wrapper.ts` 2、
-//! `../slash-commands.ts` 2、`../source-info.ts` 1（`spec/ca-extensions.md` §2.4）。
+//! `../slash-commands.ts` 2、`../source-info.ts` 1（`docs/wiki/reference/spec/ca-extensions.md` §2.4）。
 //!
-//! Rust 侧的命名映射（`ARCHITECTURE.md` §5.2 的冻结名）：
+//! Rust 侧的命名映射（`docs/wiki/reference/ARCHITECTURE.md` §5.2 的冻结名）：
 //! `ExtensionAPI` → [`ExtensionApi`]、`ExtensionContext` → [`ExtensionContextApi`]、
 //! `ExtensionToolContext` → [`ExtensionToolContextApi`]、
 //! `ExtensionCommandContext` → [`ExtensionCommandContextApi`]、

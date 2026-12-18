@@ -1,3 +1,5 @@
+//! 增量解码 AWS EventStream 帧。网络分块不一定对齐消息边界，长度与校验和通过后才交付完整消息。
+
 use super::failure::{BedrockErrorMetadata, BedrockFailure};
 use base64::Engine as _;
 use indexmap::IndexMap;

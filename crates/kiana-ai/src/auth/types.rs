@@ -4,11 +4,11 @@
 //! [`AuthError`]——TS 的 `Error`/`ModelsError` 在 auth 子系统的统一可观察形态）。
 //!
 //! 设计约束：
-//! - `Credential` 的 JSON 形状即 `auth.json` 的条目形状（spec/ai-auth.md §4.1）：
+//! - `Credential` 的 JSON 形状即 `auth.json` 的条目形状（docs/wiki/reference/spec/ai-auth.md §4.1）：
 //!   判别式 `type`、`api_key` 的 `key`/`env`、`oauth` 的 `access`/`refresh`/`expires`，
 //!   其余字段进 `Credential::extra`（`IndexMap` 保序、原样回写）。
 //! - `expires` 是 JS number（毫秒），Rust 用 `f64` 保留 `NaN`/小数的可观察语义。
-//! - `AbortSignal` 用 [`AbortScope`]（`ARCHITECTURE.md` §4.2）。
+//! - `AbortSignal` 用 [`AbortScope`]（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 //!
 //! # 这个文件负责什么
 //!
@@ -19,7 +19,7 @@
 //!
 //! 三类职责：
 //! 1. **持久化形状**：`ApiKeyCredential` / `OAuthCredential` / `Credential` 对应 `auth.json`
-//!    的条目，字段顺序即写出顺序，未知字段经 `extra` 保序回写（spec/ai-auth.md §4.1）；
+//!    的条目，字段顺序即写出顺序，未知字段经 `extra` 保序回写（docs/wiki/reference/spec/ai-auth.md §4.1）；
 //! 2. **解析接口**：`ApiKeyAuth` / `OAuthAuth` / `ProviderAuth` / `AuthResult` / `AuthCheck`
 //!    是 provider 工厂实现、`Models` 消费的鉴权契约；
 //! 3. **登录交互**：`AuthPrompt` / `AuthEvent` / `AuthInteraction` / `LoginOptions` 描述
@@ -50,7 +50,7 @@
 //! - `signal` 的取消语义由调用方与实现方共同维护：实现应在长操作前后检查
 //!   [`throw_if_aborted`]，并把 `signal` 传给等待/网络原语；只在入口检查一次会漏掉中途取消。
 //! - 本文件的序列化类型直接决定 `auth.json` 的字节形状，字段顺序、`rename`、
-//!   `skip_serializing_if` 都属于外部契约，改动需要同步 spec/ai-auth.md §4.1 与 fixture。
+//!   `skip_serializing_if` 都属于外部契约，改动需要同步 docs/wiki/reference/spec/ai-auth.md §4.1 与 fixture。
 //!
 //! TS: `src/auth/types.ts`
 
@@ -72,7 +72,7 @@ use crate::utils::diagnostics::{ThrownValue, format_thrown_value};
 /// `1e20` → `100000000000000000000`，`1e-6` → `0.000001`）。
 ///
 /// TS 的 `expires` 是 JS number；serde 的 `f64` 默认输出 `1767225600000.0`，
-/// 与 `auth.json` 的逐字格式不符（spec/ai-auth.md §4.1）。同一规则也被
+/// 与 `auth.json` 的逐字格式不符（docs/wiki/reference/spec/ai-auth.md §4.1）。同一规则也被
 /// [`crate::compat::extension_oauth_types`] 的可选数字字段复用。
 ///
 /// 实现用 [`serde_json::value::RawValue`] 原样写出 `format_js_number` 的文本：若先解析成
@@ -80,7 +80,7 @@ use crate::utils::diagnostics::{ThrownValue, format_thrown_value};
 /// `1e20` → `1e+20`），与 JS 输出不一致。
 ///
 /// 本类型只实现 `Serialize`（读取侧仍由 serde 按 `f64` 解析）。`NaN`/`±Infinity` 按 JS
-/// 规则写成 `null`，但 spec/ai-auth.md §4.1 要求 `auth.json` 里的 `expires` 是有限
+/// 规则写成 `null`，但 docs/wiki/reference/spec/ai-auth.md §4.1 要求 `auth.json` 里的 `expires` 是有限
 /// number，因此这类值只有写出意义，不构成可持久化往返。
 pub(crate) struct JsNumber(pub(crate) f64);
 
@@ -355,7 +355,7 @@ impl From<ModelsError> for AuthError {
 ///
 /// 无 reason 的 signal 用 [`AbortReason::fallback_abort_error`]（message 为
 /// "The operation was aborted"）；`AbortScope::abort()` 产生的 reason 则是 DOMException
-/// 文案 "This operation was aborted"（spec/ai-auth.md §4.7）。本函数只读取状态，
+/// 文案 "This operation was aborted"（docs/wiki/reference/spec/ai-auth.md §4.7）。本函数只读取状态，
 /// 不清除取消。
 ///
 /// TS: `AbortSignal.prototype.throwIfAborted`
@@ -459,7 +459,7 @@ pub struct OAuthCredentials {
 
 /// Stored canonical OAuth credential。
 ///
-/// 字段顺序即 `auth.json` 的写出顺序（spec/ai-auth.md §4.1 示例、§8.2 类型草图）：`type` 由
+/// 字段顺序即 `auth.json` 的写出顺序（docs/wiki/reference/spec/ai-auth.md §4.1 示例、§8.2 类型草图）：`type` 由
 /// `Credential` 的判别式提供，随后是 `access`、`refresh`、`expires`，未知字段（`accountId`、
 /// `clientId`、`scopes`…）按原顺序平铺在末尾。
 ///
@@ -756,7 +756,7 @@ impl AuthPrompt {
 /// 该 `signal` 只取消**这一次提示**：外部事件先到（例如回调服务器已收到 code）时 abort
 /// 它，让宿主收起提示；流程本身不等待 `prompt` 返回（竞速胜出后 prompt future 可能直接被
 /// 丢弃）。宿主通常以普通 `Error("Login cancelled")` 结束这次提示（不是 `AbortError`）；
-/// 整个登录流程的取消用 [`AuthInteraction::signal`]（见 spec/ai-auth.md §2.1）。
+/// 整个登录流程的取消用 [`AuthInteraction::signal`]（见 docs/wiki/reference/spec/ai-auth.md §2.1）。
 #[derive(Debug, Clone)]
 pub struct AuthPromptRequest {
     /// 提示内容。
@@ -1139,7 +1139,7 @@ mod tests {
     // 本模块锁定 `types.rs` 的对外可观察行为：
     // - 序列化字节形状（字段顺序、`type` 判别式、未知字段保序、JS 数字文本）；
     // - `tests/fixtures/auth-core/credential-json.json` 是 node 用 TS 形状对象字面量生成的
-    //   黄金样本（spec/ai-auth.md §7.15 第 4 条），`matches_js_stringify_golden_fixture` 逐例比对；
+    //   黄金样本（docs/wiki/reference/spec/ai-auth.md §7.15 第 4 条），`matches_js_stringify_golden_fixture` 逐例比对；
     // - 错误/中止语义（`ModelsError` 的 cause 拼接、`throwIfAborted` 文案）；
     // - 提示词辅助方法与 `AuthType` 的字面量。
     // 修改本文件序列化字段时，这些断言会直接失败，属于预期的回归保护。
@@ -1217,7 +1217,7 @@ mod tests {
     #[test]
     fn matches_js_stringify_golden_fixture() {
         // `tests/fixtures/auth-core/credential-json.json` 由 node 用 TS 形状的对象字面量生成
-        // （`json` 字段即 JS `JSON.stringify` 的输出，spec/ai-auth.md §7.15 第 4 条）。
+        // （`json` 字段即 JS `JSON.stringify` 的输出，docs/wiki/reference/spec/ai-auth.md §7.15 第 4 条）。
         let fixture: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../tests/fixtures/auth-core/credential-json.json"
         ))

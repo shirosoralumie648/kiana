@@ -6,7 +6,7 @@
 //!
 //! # 为什么需要这个文件
 //! 客户端（Durable 的 `NodeExecutionEnv` 适配层）按 Node 风格的 `code` 决定语义，例如把 `ENOENT`
-//! 映射成 `not_found`；协议规定只有 `code` 属于契约，`message` 仅供诊断（docs/protocol.md）。
+//! 映射成 `not_found`；协议规定只有 `code` 属于契约，`message` 仅供诊断（docs/wiki/reference/control-protocol-v3.md）。
 //! 因此所有失败先收敛成同一个类型，再由 `to_json` 变成线协议中的错误帧，保证每个操作的错误形状一致。
 //!
 //! # 结构
@@ -15,7 +15,7 @@
 //! - `to_json`：生成 `{ code, message, syscall?, path?, ...extra }`；`main::respond` 用它构造 ERROR 帧。
 //!
 //! # 约束与失败模式
-//! - 客户端依赖 `code`；`message` 提供操作上下文和排查建议（docs/protocol.md）。
+//! - 客户端依赖 `code`；`message` 提供操作上下文和排查建议（docs/wiki/reference/control-protocol-v3.md）。
 //! - `describe` 只覆盖 libuv 的 `uv_strerror` 表；I/O 错误的 `code` 由 `crate::sys::error_name` 给出，
 //!   表外代码的描述退化为 OS 错误文本（截掉 Rust 追加的 `" (os error N)"` 后缀并转小写）。
 //! - `extra` 只合并 JSON 对象；非对象被忽略，同名键会覆盖先写入的字段（测试锁定）。

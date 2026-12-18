@@ -4,16 +4,14 @@
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/user-message.ts`。
 //!
-//! ## Public API for InteractiveMode
+//! ## Public API
 //!
 //! - [`UserMessageComponent::new`]（text, markdown theme, outputPad, transformers, messageId, timestamp）
 //! - `set_output_pad` / `Component::{render,invalidate}`
 //!
 //! ## 在系统中的位置
 //!
-//! 由 `interactive_mode::render::add_message_to_chat` 构造并挂进聊天流（普通用户消息与
-//! 技能调用块内嵌 `user_message` 两条路径都会走到这里）；设置面板修改内边距时经
-//! `interactive_mode::commands::settings::set_output_pad` 向下转型调用
+//! 用户消息和技能块内嵌的用户文本都可使用此组件。需要调整内边距时调用
 //! [`UserMessageComponent::set_output_pad`]。行为测试在 `tests/components_messages.rs`。
 //!
 //! ## 为什么需要这个组件
@@ -136,10 +134,8 @@ impl UserMessageComponent {
         component
     }
 
-    pub(crate) fn with_transcript_translator(
-        mut self,
-        translator: Rc<RefCell<Translator>>,
-    ) -> Self {
+    /// Render message labels using the current transcript locale.
+    pub fn with_transcript_translator(mut self, translator: Rc<RefCell<Translator>>) -> Self {
         self.translator = Some(translator);
         self.rebuild();
         self

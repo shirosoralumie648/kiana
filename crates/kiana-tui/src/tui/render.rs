@@ -77,7 +77,7 @@ struct RenderedOverlay {
 }
 
 impl TuiBase {
-    /// `compositeOverlays(lines, termWidth, termHeight)`（`spec/tui-core.md` §2.9.12）。
+    /// `compositeOverlays(lines, termWidth, termHeight)`（`docs/wiki/reference/spec/tui-core.md` §2.9.12）。
     pub fn composite_overlays(
         &mut self,
         lines: Vec<String>,

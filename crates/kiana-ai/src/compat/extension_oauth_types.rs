@@ -111,7 +111,7 @@ pub struct OAuthPrompt {
 /// 旧扩展 OAuth 授权链接。
 ///
 /// 对应 TS `AuthEvent` 的 `auth_url` 分支：只能携带 `url` 与 `instructions` 两个字段
-/// （spec/ai-auth.md §A.9），新增信息需要同时确认 TS 侧的形状。
+/// （docs/wiki/reference/spec/ai-auth.md §A.9），新增信息需要同时确认 TS 侧的形状。
 ///
 /// TS: `OAuthAuthInfo`
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,7 +224,7 @@ pub type OAuthProgressHandler = Arc<dyn Fn(String) + Send + Sync>;
 /// `onManualCodeInput()`。
 ///
 /// 没有参数：提示文本由宿主固定为 `Paste the authorization code`（无冒号、无 placeholder），
-/// 是当前稳定契约（spec/ai-auth.md §A.9）。
+/// 是当前稳定契约（docs/wiki/reference/spec/ai-auth.md §A.9）。
 pub type OAuthManualCodeInputHandler = Arc<dyn Fn() -> OAuthCallbackFuture<String> + Send + Sync>;
 /// `onSelect(prompt)`（返回 `undefined` 表示取消）。
 ///

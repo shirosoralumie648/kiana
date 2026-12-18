@@ -418,6 +418,9 @@ impl AgentSession {
         // TS 的 `refreshTools()` 立即重建注册表；Rust 的刷新推迟到读取点（避开扩展派发期
         // 的重入），因此这里与 `getAllTools`/`getActiveToolNames` 一样先冲刷。
         self.core.flush_pending_tool_refresh();
+        if !self.core.visible_in_tool_catalog(name) {
+            return None;
+        }
         lock(&self.core.tool_definitions)
             .get(name)
             .map(|entry| entry.definition.clone())

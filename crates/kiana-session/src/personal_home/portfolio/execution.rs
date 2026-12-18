@@ -1,0 +1,484 @@
+//! Claim once in the receiving workspace. The caller already opened a normal
+//! Work session, including its own model, tools, trust and permission policy.
+
+use super::*;
+use crate::agent_session::AgentSession;
+use crate::subagent::task_tool::{TaskRequest, run_delegation_and_reply};
+use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
+use crate::subagent::{RunId, WorkOptions, new_run_id};
+
+mod decision;
+mod reply;
+pub(crate) use decision::decision;
+pub use decision::{
+    ProjectQuestion, answer_decision, answer_decision_with_sources, review_decision,
+};
+pub use reply::{ProjectReply, project_reply};
+
+fn project(session: &AgentSession) -> Result<(PathBuf, PathBuf)> {
+    session.with_session_manager_mut(|manager| {
+        let root = session_root(manager).ok_or("A persistent project PM session is required.")?;
+        Ok((root, PathBuf::from(manager.get_cwd())))
+    })
+}
+
+pub(super) fn queued<'a>(state: &'a Portfolio, target: &str, id: &str) -> Result<&'a Ticket> {
+    let ticket = state
+        .tickets
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("Unknown handoff.")?;
+    if state.projects.get(&ticket.project).map(String::as_str) != Some(target)
+        || ticket.binding != target
+    {
+        return Err("This handoff belongs to another project directory.".into());
+    }
+    if ticket.outdated {
+        return Err(
+            "The project or a prerequisite charter changed. Review and reissue this handoff."
+                .into(),
+        );
+    }
+    if ticket.state != State::Queued {
+        return Err("This handoff has already been claimed or cancelled.".into());
+    }
+    Ok(ticket)
+}
+
+fn pending<'a>(state: &'a Portfolio, target: &str, id: &str) -> Result<&'a Ticket> {
+    let ticket = queued(state, target, id)?;
+    let waiting = dependencies::waiting_for(state, ticket);
+    if !waiting.is_empty() {
+        return Err(format!(
+            "Awaiting accepted handoffs {}.",
+            waiting.join(", ")
+        ));
+    }
+    Ok(ticket)
+}
+
+/// Read-only batch preflight. The receiving process repeats this check
+/// under the portfolio lock. A preview never reserves a ticket.
+pub fn review(root: &Path, cwd: &Path, id: &str) -> Result<String> {
+    let state = projection::snapshot(root)?;
+    Ok(pending(&state, &binding(cwd)?, id)?.project.clone())
+}
+
+async fn claim(
+    root: &Path,
+    cwd: &Path,
+    id: &str,
+    reviewed: Option<&str>,
+    source_dirs: &[PathBuf],
+) -> Result<(Ticket, Option<charter::Charter>)> {
+    let target = binding(cwd)?;
+    let previous = projection::snapshot(root)?;
+    let original = pending(&previous, &target, id)?;
+    let sources = sources::Verified::observe(root, original, source_dirs).await?;
+    let expected = dependencies::required_revision(&previous, original)?;
+    if let Some(revision) = expected
+        && crate::receipt::git_workspace_revision(cwd).await.as_deref() != Some(revision)
+    {
+        return Err("The project changed after prerequisite acceptance. Verify the current checkout before issuing another brief.".into());
+    }
+    update(root, |state| {
+        let current = pending(state, &binding(cwd)?, id)?;
+        sources.confirm(state, current)?;
+        if original != current
+            || expected != dependencies::required_revision(state, current)?
+            || reviewed.is_some_and(|key| key != dependencies::review_key(state, current))
+        {
+            return Err("The handoff or its prerequisites changed during review.".into());
+        }
+        let policy = state.charters.get(&current.project).cloned();
+        let ticket = state
+            .tickets
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or("Unknown handoff.")?;
+        ticket.state = State::Running;
+        ticket.reserved_run_id = Some(new_run_id().0);
+        ticket.updated_at_ms = timestamp();
+        Ok((ticket.clone(), policy))
+    })
+}
+
+fn record(root: &Path, ticket: &Ticket, status: State, receipt: Option<Receipt>) -> Result<()> {
+    update(root, |state| {
+        let current = state
+            .tickets
+            .iter_mut()
+            .find(|t| t.id == ticket.id && t.binding == ticket.binding)
+            .ok_or("Handoff binding changed.")?;
+        if current.state != State::Running || current.reserved_run_id != ticket.reserved_run_id {
+            return Err("Handoff is no longer running. Reconcile with the Work ledger.".into());
+        }
+        if current.reserved_run_id.is_some()
+            && receipt
+                .as_ref()
+                .and_then(|r| r.run_id.as_ref())
+                .is_some_and(|id| Some(id) != current.reserved_run_id.as_ref())
+        {
+            return Err("The worker Run did not match the claimed handoff.".into());
+        }
+        if status != State::Running {
+            current.reserved_run_id = None;
+        }
+        current.receipt = receipt;
+        current.state = status;
+        current.updated_at_ms = timestamp();
+        Ok(())
+    })
+}
+
+fn receipt(session: &AgentSession, work: &WorkHeader, ticket: &Ticket) -> Receipt {
+    let report = session.project_report(work);
+    let run = work.tip_run();
+    let result = run.and_then(|r| r.terminal_result());
+    let acceptance = result
+        .filter(|r| {
+            r.work_id == work.work_id
+                && r.run_id.as_ref() == run.map(|r| &r.run_id)
+                && work.acceptance_criteria == ticket.acceptance_criteria
+        })
+        .and_then(|r| r.acceptance.as_ref());
+    Receipt {
+        work_id: work.work_id.0,
+        work_uid: work.work_uid.clone(),
+        run_id: run.map(|r| r.run_id.0.clone()),
+        lifecycle: work.state.as_str().into(),
+        evidence: result.map_or(0, |r| r.evidence.len()),
+        phase: report.as_ref().map(|r| r.phase),
+        progress: Some(Progress {
+            revision: work.revision,
+            workspace_revision: work
+                .control
+                .acceptance
+                .proof
+                .as_ref()
+                .filter(|p| {
+                    p.run_id.as_deref() == run.map(|r| r.run_id.0.as_str())
+                        && !work.control.acceptance.superseded
+                })
+                .and_then(|p| p.workspace_revision.as_deref())
+                .filter(|revision| crate::receipt::valid_revision(revision))
+                .map(str::to_owned),
+            milestones: report.as_ref().map(|r| r.milestones),
+            escalated: report.as_ref().is_some_and(|r| r.action == "escalate"),
+            blocker: report.as_ref().and_then(|r| r.blocker),
+            lead_tokens: report.as_ref().and_then(|r| r.lead_tokens),
+            planning_revision: report.and_then(|r| r.planning_revision),
+            worker_status: run.map(|_| result.map_or("running", |r| r.terminal.status()).into()),
+            // Only known stop codes can leave the project. Error messages
+            // may contain commands, provider responses and private paths.
+            stop_reason: result.and_then(|r| match &r.terminal {
+                crate::subagent::WorkTerminal::Failed {
+                    stop_reason: Some(code),
+                    ..
+                } => serde_json::from_value(serde_json::Value::String(code.clone())).ok(),
+                _ => None,
+            }),
+            checks: acceptance.map(|a| a.report.status),
+            check_results: acceptance
+                .map(|a| checks::summarize(&a.report, &ticket.acceptance_criteria))
+                .unwrap_or_default(),
+            worker_tokens: result.map(|r| r.usage.total_tokens),
+            tool_calls: result.map(|r| r.usage.tool_calls),
+        }),
+    }
+}
+
+/// Reconstruct the receiving Work's original contract. A later change to a
+/// constraint or exclusion must not receive credit for the earlier brief.
+fn same_contract(ticket: &Ticket, policy: Option<&charter::Charter>, work: &WorkHeader) -> bool {
+    use crate::work_d0::intent::GoalContract;
+    let (constraints, must_not) = policy.map(charter::Charter::contract).unwrap_or_default();
+    !ticket.outdated
+        && ticket.charter.as_ref() == policy.map(|p| &p.stamp)
+        && work.objective == ticket.objective
+        && work.acceptance_criteria == ticket.acceptance_criteria
+        && work.constraints == constraints
+        && GoalContract::from_work_spec(
+            &ticket.objective,
+            &ticket.acceptance_criteria,
+            &constraints,
+            &must_not,
+        )
+        .is_ok_and(|expected| {
+            work.control.intent_revision == expected.revision().0
+                && work.control.goal_contract.as_ref() == Some(&expected)
+        })
+}
+
+fn ready_to_delegate(session: &AgentSession) -> Result<()> {
+    if !session.on_pm_home()
+        || session.is_streaming()
+        || session.is_compacting()
+        || session.durable_work_store().is_none()
+    {
+        return Err("Open the receiving project's idle Work Home before taking a handoff.".into());
+    }
+    if !session
+        .get_active_tool_names()
+        .iter()
+        .any(|name| name == "task")
+    {
+        return Err("The receiving project has disabled task delegation.".into());
+    }
+    Ok(())
+}
+
+/// Accept a reviewed handoff. Completion is derived from the persisted Work
+/// and its exact tip, even if the worker's final prose claims success.
+pub async fn take(session: &AgentSession, id: &str) -> Result<String> {
+    take_reviewed(session, id, None).await
+}
+
+/// For a confirmed batch, require the same reviewed brief in every child.
+pub async fn take_reviewed(
+    session: &AgentSession,
+    id: &str,
+    reviewed: Option<&str>,
+) -> Result<String> {
+    take_reviewed_with_sources(session, id, reviewed, &[]).await
+}
+
+/// Only the receiving process uses these user-selected source directories.
+pub async fn take_reviewed_with_sources(
+    session: &AgentSession,
+    id: &str,
+    reviewed: Option<&str>,
+    source_dirs: &[PathBuf],
+) -> Result<String> {
+    ready_to_delegate(session)?;
+    let (root, cwd) = project(session)?;
+    let (ticket, policy) = claim(&root, &cwd, id, reviewed, source_dirs).await?;
+    let (constraints, must_not) = policy
+        .as_ref()
+        .map(charter::Charter::contract)
+        .unwrap_or_default();
+    let work = match session
+        .create_pm_work_with_contract(
+            ticket.objective.clone(),
+            ticket.acceptance_criteria.clone(),
+            constraints,
+            must_not,
+        )
+        .await
+    {
+        Ok(work) => work,
+        Err(e) => {
+            record(&root, &ticket, State::Failed, None)?;
+            return Err(e);
+        }
+    };
+    // A durable correlation is written before the first model call. A crash
+    // can be inspected and reconciled without automatically running it twice.
+    record(
+        &root,
+        &ticket,
+        State::Running,
+        Some(receipt(session, &work, &ticket)),
+    )?;
+    let prompt = ticket.objective.clone();
+    execute_claimed(session, &root, &ticket, policy.as_ref(), &work, prompt).await
+}
+
+/// Reuse the ordinary authenticated project worker and independent verifier
+/// after a clarification. No fresh Work, criteria or permission override.
+async fn execute_claimed(
+    session: &AgentSession,
+    root: &Path,
+    ticket: &Ticket,
+    policy: Option<&charter::Charter>,
+    work: &WorkHeader,
+    prompt: String,
+) -> Result<String> {
+    let id = &ticket.id;
+    let request = TaskRequest {
+        work_id: Some(work.work_id),
+        description: ticket.objective.chars().take(120).collect(),
+        prompt,
+        subagent_type: Some("general-purpose".into()),
+        sub_pm: None,
+        acceptance_criteria: ticket.acceptance_criteria.clone(),
+        final_submission: true,
+        run_in_background: false,
+        resumable: false,
+    };
+    // Persist the intended identity before invoking the planner. If the
+    // process dies after begin_work, the next owner can still prove which
+    // Run was ours without guessing from the Work's latest successful tip.
+    let reserved = ticket
+        .reserved_run_id
+        .as_deref()
+        .ok_or("Missing handoff reservation.")?;
+    let options = WorkOptions::default().with_run_id(RunId::new(reserved));
+    let (outcome, reply) = match Box::pin(run_delegation_and_reply(
+        session,
+        request,
+        None,
+        options,
+        ticket.assignment.as_ref().map(|a| a.tools.as_slice()),
+    ))
+    .await
+    {
+        Ok((result, reply)) => (Ok(result), reply),
+        Err(error) => (Err(error), None),
+    };
+    let latest = session
+        .work_engine()
+        .status(work.work_id)
+        .await
+        .map_err(error)?;
+    if latest.work_uid != work.work_uid || !latest.is_writable_by(&session.session_id()) {
+        return Err("The receiving Work changed ownership. Reconciliation required.".into());
+    }
+    let mut summary = receipt(session, &latest, ticket);
+    if let Ok(outcome) = &outcome
+        && let Some(run_id) = &summary.run_id
+        && outcome.details["verification"]["runId"] == *run_id
+        && let Some(value) = outcome.details["verification"]["workspaceRevision"].as_str()
+        && crate::receipt::valid_revision(value)
+        && let Some(progress) = &mut summary.progress
+    {
+        progress.workspace_revision = Some(value.to_owned());
+    }
+    let verified = outcome.as_ref().is_ok_and(|result| {
+        !result.is_error
+            && result.details["persisted"] == true
+            && result.details["workId"] == latest.work_id.0
+            && summary.run_id.is_some()
+            && result.details["runId"].as_str() == summary.run_id.as_deref()
+            && result.details["verification"]["runId"].as_str() == summary.run_id.as_deref()
+            && result.details["verification"]["verdict"] == "accepted"
+    }) && latest.state == WorkLifecycle::Accepted
+        && same_contract(ticket, policy, &latest);
+    let status = if summary.progress.as_ref().is_some_and(|p| p.escalated) {
+        State::NeedsReview
+    } else if verified {
+        State::Accepted
+    } else if outcome.is_err() && summary.run_id.is_none() {
+        State::Failed
+    } else {
+        State::NeedsReview
+    };
+    // The optional, local answer is never proof of delivery. If its write
+    // fails, still commit the independent verdict and do not retry execution.
+    if status == State::Accepted
+        && let Some(text) = reply
+    {
+        reply::save(session, ticket, &latest, &text);
+    }
+    record(root, ticket, status, Some(summary))?;
+    let message = format!(
+        "Handoff {id} · Work {} · {}",
+        work.work_id.0,
+        latest.state.as_str()
+    );
+    match outcome {
+        Ok(_) if status == State::Accepted => Ok(message),
+        Ok(_) => Err(format!(
+            "{message}. Review the project's Work before continuing."
+        )),
+        Err(e) => Err(format!("{message}. {e}")),
+    }
+}
+
+/// Refresh a prior handoff while holding the original project's writer lease.
+/// Never launch a worker, change the Work's disposition, or reuse an older
+/// acceptance for a different run. A claim interrupted before Work creation
+/// has no evidence and requires an explicit new brief.
+pub async fn reconcile(session: &AgentSession, id: &str) -> Result<String> {
+    if !session.on_pm_home()
+        || session.is_streaming()
+        || session.is_compacting()
+        || session.durable_work_store().is_none()
+    {
+        return Err("Open the receiving project's idle Work Home before reconciling.".into());
+    }
+    let (root, cwd) = project(session)?;
+    let target = binding(&cwd)?;
+    let view = projection::snapshot(&root)?;
+    let ticket = view
+        .tickets
+        .into_iter()
+        .find(|t| t.id == id && t.binding == target)
+        .ok_or("No such handoff in this project.")?;
+    if !matches!(ticket.state, State::Running | State::NeedsReview) {
+        return Err("Only running or unresolved handoffs can be reconciled.".into());
+    }
+    if ticket.outdated {
+        return Err("The project or a prerequisite changed. Review the original Work and issue a new handoff.".into());
+    }
+    let (state, latest) = match &ticket.receipt {
+        None => (State::NeedsReview, None),
+        Some(prior) => {
+            let work = session
+                .work_engine()
+                .status(crate::subagent::WorkId(prior.work_id))
+                .await
+                .map_err(error)?;
+            if !work.is_writable_by(&session.session_id())
+                || work.work_uid != prior.work_uid
+                || work.active_run_id.is_some()
+                || !same_contract(&ticket, view.charters.get(&ticket.project), &work)
+                || prior
+                    .progress
+                    .as_ref()
+                    .is_some_and(|p| p.revision > work.revision)
+            {
+                return Err(
+                    "Work is active or its original ownership and contract cannot be confirmed."
+                        .into(),
+                );
+            }
+            let latest = receipt(session, &work, &ticket);
+            // A reserved ID is not evidence that any worker ran. It only
+            // permits matching the actual Run in the original Work ledger.
+            let matches_reservation = prior.run_id.is_none()
+                && latest.run_id.is_some()
+                && latest.run_id == ticket.reserved_run_id;
+            if prior.run_id != latest.run_id && !matches_reservation {
+                if ticket.state == State::Running {
+                    // An earlier client may have crashed with no reservation.
+                    // Preserve its original evidence and release the claim
+                    // for human review. Never import an unrelated tip.
+                    record(&root, &ticket, State::NeedsReview, Some(prior.clone()))?;
+                }
+                return Err("The project's latest Run differs from this handoff. Inspect the original Work.".into());
+            }
+            let confirmed = latest.run_id.is_some()
+                && work.state == WorkLifecycle::Accepted
+                && !latest.progress.as_ref().is_some_and(|p| p.escalated);
+            (
+                if confirmed {
+                    State::Accepted
+                } else {
+                    State::NeedsReview
+                },
+                Some(latest),
+            )
+        }
+    };
+    update(&root, |portfolio| {
+        let current = portfolio
+            .tickets
+            .iter_mut()
+            .find(|t| **t == ticket)
+            .ok_or("Handoff changed during reconciliation. Read it again.")?;
+        current.state = state;
+        current.reserved_run_id = None;
+        current.receipt = latest;
+        current.updated_at_ms = timestamp();
+        Ok(())
+    })?;
+    Ok(format!(
+        "Handoff {id} · {}",
+        if state == State::Accepted {
+            "accepted"
+        } else {
+            "needs_review"
+        }
+    ))
+}

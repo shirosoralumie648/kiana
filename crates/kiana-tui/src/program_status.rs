@@ -8,7 +8,7 @@
 //! "Only the root record is supported" 是行为约束：OSC 7501 允许嵌套/子记录，本实现只处理最外层
 //! record，不对子记录做任何递归或去重。
 //!
-//! 类型 [`ProgramStatus`] 定义在 [`crate::terminal_colors`]（`ARCHITECTURE.md` §4.9 的冻结契约）；
+//! 类型 [`ProgramStatus`] 定义在 [`crate::terminal_colors`]（`docs/wiki/reference/ARCHITECTURE.md` §4.9 的冻结契约）；
 //! 本文件只放编码函数，避免出现第二份类型定义。
 //!
 //! ## 编码流程（[`format_program_status`]）

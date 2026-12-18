@@ -1,21 +1,16 @@
-//! Interactive components and public adapters to the cockpit panels.
-//!
-//! 归属划分（见 `ARCHITECTURE.md` §3.4）：
-//! - 9 个“无业务依赖的渲染小件”在 `kiana-tui::ui_kit`（`kiana-tools` 的渲染器也要用，必须位于更低的层）：
-//!   `auth-url` `bordered-loader` `countdown-timer` `diff` `dynamic-border` `keybinding-hints`
-//!   `kiana-logo` `themed-text` `visual-truncate`；本模块只做再导出。
-//! - Session and extension components are implemented here. Panel adapters re-export
-//!   the implementations from the cockpit.
-//!
-//! [`index`] 是 `components/index.ts` 的 barrel 再导出面；本模块只声明子模块并把 9 个
-//! kiana-tui::ui_kit 模块挂到与 TS 同名的路径下，不重复导出符号。
-//!
-//! 维护提示：这里的 `pub mod` 清单与 [`index`] 的 `pub use` 清单是两套独立列表。新增组件
-//! 需要同时在本文件声明模块、在 `index.rs` 再导出，否则 crate 根（只做
-//! `pub use components::index::*`，见 `lib.rs`）看不到该符号。子模块的声明顺序不参与任何
-//! 运行时或解析逻辑。
+//! Reusable SDK widgets and standalone setup and selection dialogs.
 
-// --- kiana-tui::ui_kit 再导出（TS 文件在 components/ 下，实现在 kiana-tui::ui_kit）---
+use kiana_tui::theme::{THEME, ThemeColor};
+use kiana_tui::{sanitizer::sanitize_single_line, text::truncate_to_width};
+
+fn fit_line(text: &str, width: usize) -> String {
+    truncate_to_width(&sanitize_single_line(text), width, "…", false)
+}
+
+fn paint_fg(color: ThemeColor, text: &str) -> String {
+    THEME.fg(color, text).unwrap_or_else(|_| text.to_owned())
+}
+
 pub use kiana_tui::ui_kit::{
     auth_url, bordered_loader, countdown_timer, diff, dynamic_border, keybinding_hints, kiana_logo,
     themed_text, visual_truncate,
@@ -45,7 +40,6 @@ pub mod mcp_dialog;
 pub mod mermaid;
 pub mod model_selector;
 pub mod oauth_selector;
-pub(crate) mod panel_opening;
 pub mod permissions_dialog;
 pub mod radius_login_selector;
 pub mod rewind_selector;
@@ -65,8 +59,4 @@ pub mod trust_selector;
 pub mod user_message;
 pub mod user_message_selector;
 
-pub(crate) mod agents_dialog;
-pub(crate) mod help_dialog;
-pub(crate) mod skills_dialog;
-pub(crate) mod status_dialog;
 pub(crate) mod status_line_setup;

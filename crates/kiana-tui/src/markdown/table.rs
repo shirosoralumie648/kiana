@@ -4,29 +4,18 @@
 //! 太窄时改为逐条记录的键值布局。
 //!
 //! 列数取自表头，单元格按自然宽度、最小词宽和可用空间分配。
-use unicode_width::UnicodeWidthChar;
 
+use crate::accessibility::is_ascii_only;
 use crate::components::markdown::{InlineStyleContext, Markdown};
 use crate::markdown::{TableAlign, TableToken};
 use crate::selection_metadata::{mark_decoration_line, mark_no_select};
-use crate::text::{is_js_whitespace, visible_width, wrap_text_with_ansi};
+use crate::text::{
+    get_grapheme_segmenter, grapheme_width, is_js_whitespace, visible_width, wrap_text_with_ansi,
+};
 
-fn table_row(cells: &[String]) -> String {
-    let start = mark_no_select("│ ".into());
-    let separator = mark_no_select(" │ ".into());
-    let end = mark_no_select(" │".into());
-    format!("{start}{}{end}", cells.join(&separator))
-}
-
-fn pad_cell(text: &str, width: usize, align: TableAlign) -> String {
-    let padding = width.saturating_sub(visible_width(text));
-    let left = match align {
-        TableAlign::None | TableAlign::Left => 0,
-        TableAlign::Center => padding / 2,
-        TableAlign::Right => padding,
-    };
-    format!("{}{text}{}", " ".repeat(left), " ".repeat(padding - left))
-}
+#[path = "table/cells.rs"]
+mod cells;
+use cells::{border_line, has_wide_grapheme, pad_cell, table_glyphs, table_row};
 
 impl Markdown {
     /// `getLongestWordWidth(text, maxWidth?)`：按 JS 空白切词，取可见宽度最大值。
@@ -111,10 +100,10 @@ impl Markdown {
             return lines;
         }
 
-        // 边框占用："│ " + (n-1) * " │ " + " │" = 3n + 1
+        // 边框占用："│ " + (n-1) * " │ " + " │" = 3n + 1（ASCII 模式同宽）
         let border_overhead = 3 * num_cols + 1;
         let available_for_cells = available_width.saturating_sub(border_overhead);
-        let cell_floor = if token.raw.chars().any(|ch| ch.width() == Some(2)) {
+        let cell_floor = if has_wide_grapheme(&token.raw) {
             2usize
         } else {
             1
@@ -248,15 +237,16 @@ impl Markdown {
             }
         }
 
+        let glyphs = table_glyphs();
+
         // 顶边框
-        let top_border_cells: Vec<String> = column_widths
-            .iter()
-            .map(|width| "─".repeat(*width))
-            .collect();
-        lines.push(mark_decoration_line(format!(
-            "┌─{}─┐",
-            top_border_cells.join("─┬─")
-        )));
+        lines.push(border_line(
+            &column_widths,
+            glyphs.top_left,
+            glyphs.top_mid,
+            glyphs.top_right,
+            glyphs.horizontal,
+        ));
 
         let style_prefix = style_context
             .map(|context| context.style_prefix.as_str())
@@ -287,15 +277,17 @@ impl Markdown {
                 );
                 row_parts.push((self.theme.bold)(&padded));
             }
-            lines.push(table_row(&row_parts));
+            lines.push(table_row(&row_parts, glyphs));
         }
 
         // 分隔线
-        let separator_cells: Vec<String> = column_widths
-            .iter()
-            .map(|width| "─".repeat(*width))
-            .collect();
-        let separator_line = mark_decoration_line(format!("├─{}─┤", separator_cells.join("─┼─")));
+        let separator_line = border_line(
+            &column_widths,
+            glyphs.mid_left,
+            glyphs.mid_cross,
+            glyphs.mid_right,
+            glyphs.horizontal,
+        );
         lines.push(separator_line.clone());
 
         // 数据行（带换行）
@@ -322,7 +314,7 @@ impl Markdown {
                         row[column_index].align,
                     ));
                 }
-                lines.push(table_row(&row_parts));
+                lines.push(table_row(&row_parts, glyphs));
             }
 
             if row_index + 1 < token.rows.len() {
@@ -332,14 +324,13 @@ impl Markdown {
         }
 
         // 底边框
-        let bottom_border_cells: Vec<String> = column_widths
-            .iter()
-            .map(|width| "─".repeat(*width))
-            .collect();
-        lines.push(mark_decoration_line(format!(
-            "└─{}─┘",
-            bottom_border_cells.join("─┴─")
-        )));
+        lines.push(border_line(
+            &column_widths,
+            glyphs.bottom_left,
+            glyphs.bottom_mid,
+            glyphs.bottom_right,
+            glyphs.horizontal,
+        ));
 
         if next_token_type.is_some_and(|kind| kind != "space") {
             // 表格后补空行

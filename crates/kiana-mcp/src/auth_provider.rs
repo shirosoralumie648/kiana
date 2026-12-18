@@ -1,7 +1,7 @@
 //! `auth-provider.ts`（外加 crate 内共用的 `fetch` 桥）。
 //!
 //! TS 源：`packages/mcp/src/auth-provider.ts`、`packages/mcp/src/protocol/jsonrpc.ts`（`toError`）
-//! 与 Web 平台 `fetch`/`Headers`/`Response`（`spec/telemetry-mcp.md` §12、§17.4、§21）。
+//! 与 Web 平台 `fetch`/`Headers`/`Response`（`docs/wiki/reference/spec/telemetry-mcp.md` §12、§17.4、§21）。
 //!
 //! TS 的 `McpFetch` 就是全局 `fetch` 的类型别名，传输与 OAuth 用它做**全部** HTTP 访问，因此调用方
 //! 可以整体替换 HTTP 栈（测试、代理、Cloudflare Workers）。Rust 侧保留同一能力：
@@ -14,7 +14,7 @@
 //! 分支。Rust 侧把这些收进一个可克隆的错误信封 [`McpTransportError`]：`name()` 返回逐字的
 //! JS `error.name`，`status()`/`body()`/`www_authenticate()` 等返回对应字段。所有跨层的
 //! `Result<_, McpTransportError>`（fetch、transport、auth provider）都用它，从而不需要 `anyhow`
-//! （`ARCHITECTURE.md` §4.1 禁止）。
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.1 禁止）。
 //!
 //! # 与 TS 的已知偏差
 //!
@@ -537,7 +537,7 @@ fn json_error_location(position: Option<(usize, usize)>) -> String {
 // JS `Headers`
 // ---------------------------------------------------------------------------
 
-/// WHATWG `Headers` 的兼容层（`spec/telemetry-mcp.md` §17.4 / §21 / §25 第 11 条）。
+/// WHATWG `Headers` 的兼容层（`docs/wiki/reference/spec/telemetry-mcp.md` §17.4 / §21 / §25 第 11 条）。
 ///
 /// 与 `http::HeaderMap` 的关键差异（都已在本机 Node 26 实测）：
 /// - 只裁剪**首尾** HTTP 空白（空格、`\t`、`\r`、`\n`），**内部空白原样保留**
@@ -1360,7 +1360,7 @@ impl futures_core::Stream for SingleChunk {
 /// [`FetchResponse::with_abort`] 装上）。不装时 [`FetchResponse::bytes`] 的读取不会被取消或
 /// 超时打断，只能等流自己结束或上层直接丢弃响应。
 // `async-trait` 会给每个方法生成 `#[must_use]`，clippy 因此报 `double_must_use`；
-// 这是宏产物，不是本 crate 能改的（`ARCHITECTURE.md` §4.10 的 0-warning 门槛要求显式豁免）。
+// 这是宏产物，不是本 crate 能改的（`docs/wiki/reference/ARCHITECTURE.md` §4.10 的 0-warning 门槛要求显式豁免）。
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait McpFetch: Send + Sync {

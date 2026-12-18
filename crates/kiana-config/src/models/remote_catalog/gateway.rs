@@ -2,25 +2,29 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write,
     time::Duration,
 };
 
 use kiana_ai::auth::types::ModelAuth;
 use kiana_ai::models::{ModelsStore, ModelsStoreEntry};
-use kiana_ai::types::{AnyModel, Model, ModelInputModality, ModelType};
+use kiana_ai::types::{AnyModel, Model, ModelType};
 use reqwest::StatusCode;
-use reqwest::header::{ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH};
-use serde::Serialize;
+use reqwest::header::{ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
+
+mod identity;
+mod metadata;
+use identity::discovery_headers;
+pub use metadata::CatalogMetadata;
 
 pub(crate) const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 100;
 const FETCHED_AT: &str = "fetched_at";
+const DECLARED: &str = "declared";
 
 /// Model's highest-priority catalog source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,6 +61,10 @@ pub struct DiscoveryResult {
     pub etag: Option<String>,
     pub offline: bool,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub declared: HashMap<String, CatalogMetadata>,
+    #[serde(skip)]
+    pub checked_at: i64,
 }
 
 /// Discovery errors omit request URLs, provider response bodies, and credential values.
@@ -82,11 +90,14 @@ pub enum DiscoveryError {
     InvalidCatalog,
     #[error("Unable to access models-store.json")]
     Store,
+    #[error("The model configuration or account changed during discovery")]
+    Superseded,
 }
 
 pub(in crate::models) struct GatewayCatalog {
     pub provider: String,
     pub api: String,
+    api_pinned: bool,
     base_url: Url,
     timeout_ms: u64,
 }
@@ -95,6 +106,7 @@ impl GatewayCatalog {
     pub fn new(
         provider: &str,
         api: &str,
+        api_pinned: bool,
         base_url: &str,
         timeout_ms: Option<u64>,
     ) -> Result<Self, DiscoveryError> {
@@ -102,6 +114,7 @@ impl GatewayCatalog {
         Ok(Self {
             provider: provider.to_owned(),
             api: api.to_owned(),
+            api_pinned,
             base_url,
             timeout_ms: timeout_ms
                 .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS)
@@ -109,42 +122,38 @@ impl GatewayCatalog {
         })
     }
 
-    fn store_key(&self) -> String {
-        // Namespace this cache separately from the Kiana service's built-in catalog.
-        let digest = Sha256::digest(format!("{}\0{}", self.api, self.base_url));
-        let mut key = format!("gateway:{}:", self.provider);
-        for byte in digest {
-            let _ = write!(key, "{byte:02x}");
+    fn endpoint(&self, auth: &ModelAuth) -> Result<Url, DiscoveryError> {
+        match auth.base_url.as_deref() {
+            Some(base) if !base.is_empty() => stream_url(base, &self.api),
+            _ => Ok(self.base_url.clone()),
         }
-        key
     }
 
     pub async fn restore(
         &self,
         store: &dyn ModelsStore,
+        auth: &ModelAuth,
+        reason: Option<DiscoveryError>,
     ) -> Result<Option<DiscoveryResult>, DiscoveryError> {
         let entry = store
-            .read(&self.store_key(), Default::default())
+            .read(&self.store_key(auth)?, Default::default())
             .await
             .map_err(|_| DiscoveryError::Store)?;
-        Ok(entry.map(|entry| self.project(entry, None)))
+        Ok(entry.map(|entry| self.project(entry, reason)))
     }
 
     pub async fn refresh(
         &self,
         store: &dyn ModelsStore,
         seed: &[AnyModel],
-        auth: Result<ModelAuth, DiscoveryError>,
+        auth: &ModelAuth,
     ) -> Result<DiscoveryResult, DiscoveryError> {
-        let key = self.store_key();
+        let key = self.store_key(auth)?;
         let cached = store
             .read(&key, Default::default())
             .await
             .map_err(|_| DiscoveryError::Store)?;
-        let request = match auth {
-            Ok(auth) => self.fetch(seed, &auth, cached.as_ref()).await,
-            Err(error) => Err(error),
-        };
+        let request = self.fetch(seed, auth, cached.as_ref()).await;
         match request {
             Ok(entry) => {
                 store
@@ -152,6 +161,17 @@ impl GatewayCatalog {
                     .await
                     .map_err(|_| DiscoveryError::Store)?;
                 Ok(self.project(entry, None))
+            }
+            // An explicit denial invalidates this identity's prior listing.
+            // Falling back after a timeout or a 503 is still useful offline.
+            Err(error @ DiscoveryError::Status(401 | 403)) => {
+                if cached.is_some() {
+                    store
+                        .delete(&key, Default::default())
+                        .await
+                        .map_err(|_| DiscoveryError::Store)?;
+                }
+                Err(error)
             }
             Err(error) => cached
                 .map(|entry| self.project(entry, Some(error)))
@@ -165,14 +185,16 @@ impl GatewayCatalog {
         auth: &ModelAuth,
         cached: Option<&ModelsStoreEntry>,
     ) -> Result<ModelsStoreEntry, DiscoveryError> {
-        let mut endpoint = match auth.base_url.as_deref() {
-            Some(base) if !base.is_empty() => stream_url(base, &self.api)?,
-            _ => self.base_url.clone(),
-        };
-        endpoint
-            .path_segments_mut()
-            .map_err(|_| DiscoveryError::Endpoint)?
-            .push("models");
+        let mut endpoint = self.endpoint(auth)?;
+        {
+            let mut path = endpoint
+                .path_segments_mut()
+                .map_err(|_| DiscoveryError::Endpoint)?;
+            path.push("models");
+            if self.provider == "openrouter" {
+                path.push("user");
+            }
+        }
         crate::models::runtime::ModelRuntime::ensure_safe_probe_url(&endpoint)
             .await
             .map_err(|_| DiscoveryError::Endpoint)?;
@@ -180,7 +202,12 @@ impl GatewayCatalog {
             .map_err(|_| DiscoveryError::Connect)?;
         let headers = discovery_headers(&self.api, auth)?;
         let mut conditional_headers = headers.clone();
-        if let Some(etag) = cached.and_then(|entry| entry.etag.as_deref()) {
+        // Re-parse pre-metadata listings on the first online refresh. An old
+        // cache entry may have inferred reasoning from the model name.
+        if let Some(etag) = cached
+            .filter(|entry| entry.extra.contains_key(DECLARED))
+            .and_then(|entry| entry.etag.as_deref())
+        {
             let etag = HeaderValue::from_str(etag).map_err(|_| DiscoveryError::InvalidCatalog)?;
             conditional_headers.insert(IF_NONE_MATCH, etag);
         }
@@ -215,27 +242,46 @@ impl GatewayCatalog {
         )
         .await
         .map_err(|_| DiscoveryError::Timeout)??;
-        let models = catalog_models(&rows, self, seed, auth)?;
+        let mut declared = HashMap::new();
+        let models = catalog_models(&rows, self, seed, auth, &mut declared)?;
         Ok(ModelsStoreEntry {
             models,
             checked_at: Some(now),
             // The first page's validator cannot validate subsequent pages.
             etag: etag.filter(|_| !paginated),
-            extra: [(FETCHED_AT.to_owned(), Value::from(now))]
-                .into_iter()
-                .collect(),
+            extra: [
+                (FETCHED_AT.to_owned(), Value::from(now)),
+                (DECLARED.to_owned(), serde_json::json!(declared)),
+            ]
+            .into_iter()
+            .collect(),
             ..ModelsStoreEntry::default()
         })
     }
 
     fn project(&self, entry: ModelsStoreEntry, offline: Option<DiscoveryError>) -> DiscoveryResult {
-        let inference_base_url = self.inference_base_url();
+        let declared = entry
+            .extra
+            .get(DECLARED)
+            .and_then(|value| HashMap::<String, CatalogMetadata>::deserialize(value).ok())
+            .unwrap_or_default();
         let models = entry
             .models
             .into_iter()
             .map(|row| {
                 let mut model = row.model().clone();
-                model.base_url = inference_base_url.clone();
+                if row.model_type() == ModelType::Chat
+                    && matches!(self.api.as_str(), "openai-completions" | "openai-responses")
+                {
+                    if self.api_pinned {
+                        model.api.clone_from(&self.api);
+                    } else if let Some(api @ ("openai-completions" | "openai-responses")) =
+                        declared.get(&model.id).and_then(|d| d.api.as_deref())
+                    {
+                        model.api = api.to_owned();
+                    }
+                }
+                model.base_url = self.inference_base_url(&model.api);
                 match row.model_type() {
                     ModelType::Chat => AnyModel::Chat(model),
                     ModelType::Image => AnyModel::Image(model),
@@ -245,6 +291,8 @@ impl GatewayCatalog {
             .collect();
         DiscoveryResult {
             models,
+            declared,
+            checked_at: entry.checked_at.unwrap_or_default(),
             fetched_at: entry
                 .extra
                 .get(FETCHED_AT)
@@ -256,9 +304,9 @@ impl GatewayCatalog {
         }
     }
 
-    fn inference_base_url(&self) -> String {
+    fn inference_base_url(&self, api: &str) -> String {
         let base_url = self.base_url.as_str();
-        if self.api == "anthropic-messages" {
+        if api == "anthropic-messages" {
             // The Messages adapter adds /v1/messages to the inference base.
             base_url.strip_suffix("/v1").unwrap_or(base_url).to_owned()
         } else {
@@ -316,36 +364,6 @@ fn stream_url(base: &str, api: &str) -> Result<Url, DiscoveryError> {
     };
     url.set_path(&path);
     Ok(url)
-}
-
-fn discovery_headers(api: &str, auth: &ModelAuth) -> Result<HeaderMap, DiscoveryError> {
-    let (key_header, prefix) = match api {
-        "anthropic-messages" => ("x-api-key", ""),
-        "google-generative-ai" => ("x-goog-api-key", ""),
-        _ => ("authorization", "Bearer "),
-    };
-    let mut headers = HeaderMap::new();
-    if api == "anthropic-messages" {
-        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    }
-    if let Some(key) = auth.api_key.as_ref().filter(|key| !key.is_empty()) {
-        let value =
-            HeaderValue::from_str(&format!("{prefix}{key}")).map_err(|_| DiscoveryError::Auth)?;
-        headers.insert(key_header, value);
-    }
-    for (name, value) in auth.headers.iter().flatten() {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| DiscoveryError::Auth)?;
-        match value {
-            Some(value) => {
-                let value = HeaderValue::from_str(value).map_err(|_| DiscoveryError::Auth)?;
-                headers.insert(name, value);
-            }
-            None => {
-                headers.remove(name);
-            }
-        }
-    }
-    Ok(headers)
 }
 
 fn transport_error(error: reqwest::Error) -> DiscoveryError {
@@ -443,8 +461,9 @@ fn catalog_models(
     target: &GatewayCatalog,
     seed: &[AnyModel],
     auth: &ModelAuth,
+    declared: &mut HashMap<String, CatalogMetadata>,
 ) -> Result<Vec<AnyModel>, DiscoveryError> {
-    let mut ids = HashSet::new();
+    let mut valid_id = false;
     let seed: HashMap<_, _> = seed
         .iter()
         .map(|model| (model.model().id.as_str(), model))
@@ -461,7 +480,17 @@ fn catalog_models(
                 .strip_prefix("models/")
                 .filter(|_| target.api == "google-generative-ai")
                 .unwrap_or(id);
-            if id.trim().is_empty() || contains_credential(id, auth) || !ids.insert(id) {
+            if id.trim().is_empty()
+                || id.chars().any(char::is_control)
+                || contains_credential(id, auth)
+                || declared.contains_key(id)
+            {
+                return None;
+            }
+            valid_id = true;
+            if row.get("lifecycle").and_then(Value::as_str) == Some("retired")
+                || (!seed.contains_key(id) && metadata::explicitly_non_chat(row))
+            {
                 return None;
             }
             if let Some(methods) = row
@@ -473,15 +502,13 @@ fn catalog_models(
             {
                 return None;
             }
-            Some(model_from_row(row, id, target, seed.get(id).copied(), auth))
+            let metadata = CatalogMetadata::parse(row);
+            let model = model_from_row(row, id, target, seed.get(id).copied(), auth, &metadata);
+            declared.insert(id.to_owned(), metadata);
+            Some(model)
         })
         .collect();
-    if !rows.is_empty()
-        && models.is_empty()
-        && !rows
-            .iter()
-            .any(|row| row.get("supportedGenerationMethods").is_some())
-    {
+    if !rows.is_empty() && !valid_id {
         return Err(DiscoveryError::InvalidCatalog);
     }
     Ok(models)
@@ -493,11 +520,18 @@ fn model_from_row(
     target: &GatewayCatalog,
     seed: Option<&AnyModel>,
     auth: &ModelAuth,
+    metadata: &CatalogMetadata,
 ) -> AnyModel {
     let mut model = seed.map_or_else(Model::default, |entry| entry.model().clone());
     model.id = id.to_owned();
     model.provider = target.provider.clone();
-    if model.api.is_empty() || model.model_type.is_none_or(|kind| kind == ModelType::Chat) {
+    let shared_endpoint = |api: &str| matches!(api, "openai-completions" | "openai-responses");
+    let native_messages = target.provider == "openrouter" && model.api == "anthropic-messages";
+    if model.api.is_empty()
+        || (model.model_type.is_none_or(|kind| kind == ModelType::Chat)
+            && !native_messages
+            && !(shared_endpoint(&target.api) && shared_endpoint(&model.api)))
+    {
         model.api.clone_from(&target.api);
     }
     model.base_url.clear();
@@ -506,79 +540,23 @@ fn model_from_row(
         .into_iter()
         .find_map(|field| row.get(field).and_then(Value::as_str))
         .filter(|name| {
-            !name.is_empty() && !name.starts_with("models/") && !contains_credential(name, auth)
+            !name.is_empty()
+                && !name.chars().any(char::is_control)
+                && !name.starts_with("models/")
+                && !contains_credential(name, auth)
         })
         .or_else(|| seed.map(|entry| entry.model().name.as_str()))
         .unwrap_or(id)
         .to_owned();
-    model.context_window = positive_integer(
-        row,
-        &[
-            "context_window",
-            "context_length",
-            "contextWindow",
-            "inputTokenLimit",
-            "max_input_tokens",
-        ],
-    )
-    .or(model.context_window)
-    .or(Some(8_192));
-    model.max_tokens = positive_integer(
-        row,
-        &[
-            "max_output_tokens",
-            "max_completion_tokens",
-            "maxOutputTokens",
-            "outputTokenLimit",
-            "max_tokens",
-        ],
-    )
-    .or(model.max_tokens)
-    .or(Some(4_096));
-    let lower = id.to_ascii_lowercase();
-    model.reasoning = row
-        .get("reasoning")
-        .or_else(|| row.pointer("/capabilities/reasoning"))
-        .or_else(|| row.pointer("/capabilities/thinking/supported"))
-        .or_else(|| row.get("thinking"))
-        .and_then(Value::as_bool)
-        .or(model.reasoning)
-        .or_else(|| {
-            Some(
-                [
-                    "reasoner",
-                    "deepseek-r1",
-                    "qwq",
-                    "qwen3",
-                    "gpt-5",
-                    "o1",
-                    "o3",
-                    "o4",
-                    "gemini-2.5",
-                    "gemini-3",
-                ]
-                .into_iter()
-                .any(|tag| lower.split('/').any(|part| part.starts_with(tag)))
-                    || lower.ends_with("-reasoner"),
-            )
-        });
-    if model.input.is_empty() {
-        model.input = vec![ModelInputModality::Text];
-        if row.pointer("/capabilities/vision").and_then(Value::as_bool) == Some(true) {
-            model.input.push(ModelInputModality::Image);
-        }
+    metadata.apply(&mut model);
+    if target.provider == "openrouter"
+        && let Some(pricing) = row.get("pricing").filter(|v| v.is_object())
+    {
+        model.cost = kiana_ai::providers::openrouter_api::open_router_cost(Some(pricing));
     }
     match seed.map(AnyModel::model_type) {
         Some(ModelType::Image) => AnyModel::Image(model),
         Some(ModelType::Classifier) => AnyModel::Classifier(model),
         _ => AnyModel::Chat(model),
     }
-}
-
-fn positive_integer(row: &Value, fields: &[&str]) -> Option<u64> {
-    fields.iter().find_map(|field| {
-        row.get(field)
-            .and_then(Value::as_u64)
-            .filter(|value| *value > 0)
-    })
 }

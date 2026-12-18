@@ -1,7 +1,7 @@
 //! OAuth：`oauth/{types,errors,discovery}.ts`（本单元）与 `oauth/{flow,provider,callback}.ts`
 //! （由其他单元实现）。
 //!
-//! TS 源：`packages/mcp/src/oauth/**`（`spec/telemetry-mcp.md` §18、§19.2、§20.3、§27.2、§27.5）。
+//! TS 源：`packages/mcp/src/oauth/**`（`docs/wiki/reference/spec/telemetry-mcp.md` §18、§19.2、§20.3、§27.2、§27.5）。
 //!
 //! # 这个模块负责什么
 //!
@@ -57,7 +57,7 @@
 //! `crates/kiana-mcp/tests/api_surface.rs` 使用 `kiana_mcp::oauth` 验证原有导出的公开路径。
 //! 子模块通过下方的显式清单提供本模块的再导出项。
 //!
-//! # 刻意**不**再导出的名字（`spec/telemetry-mcp.md` §30.1）
+//! # 刻意**不**再导出的名字（`docs/wiki/reference/spec/telemetry-mcp.md` §30.1）
 //!
 //! `safeUrl`、`object`、`compact`、`requiredString`、`absent`、`optionalString`、
 //! `optionalStrings`、`isHttpUrl`、`parse*`（`oauth/types.ts`）与 `pathSuffix`、`isDiscoveryMiss`、

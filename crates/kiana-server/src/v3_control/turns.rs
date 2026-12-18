@@ -11,7 +11,10 @@ use kiana_session::agent_session::{
     AgentSession, AgentSessionError, AgentSessionEvent, AgentSessionUnsubscribe, PromptOptions,
 };
 use kiana_session_core::work_protocol::{
-    commands::{PromptAccepted, PromptAttachment, SessionCompacted, SessionPrompt},
+    commands::{
+        ConversationScope, PromptAccepted, PromptAttachment, SessionCompacted, SessionInterrupt,
+        SessionPrompt,
+    },
     errors::{ErrorCode, ProtocolError},
     partitions::HandoffPacket,
 };
@@ -64,6 +67,59 @@ impl<'a> PromptBuiltin<'a> {
 }
 
 impl LiveTurns {
+    pub(super) fn active_id(&self) -> Option<String> {
+        crate::lock_unpoisoned(&self.active)
+            .as_ref()
+            .map(|turn| turn.id.clone())
+    }
+
+    pub(super) async fn validate_recipient(
+        session: &AgentSession,
+        prompt: &SessionPrompt,
+    ) -> ProtocolResult<()> {
+        if let Some(expected) = &prompt.expected_scope {
+            let current = if session.on_pm_home() {
+                ConversationScope::PmHome
+            } else if let Some(uid) = session
+                .work_engine()
+                .active_work_uid()
+                .await
+                .map_err(|_| wire_error(ErrorCode::Conflict))?
+            {
+                ConversationScope::Work { work_uid: uid.0 }
+            } else {
+                ConversationScope::Agent
+            };
+            if &current != expected {
+                return Err(ProtocolError::with_data(
+                    ErrorCode::Conflict,
+                    json!({
+                        "reason": "conversation_changed", "current": current
+                    }),
+                ));
+            }
+            // Resolve before reserving a turn. A navigation request
+            // does not authorize work under the old focus lease.
+            if let Some(target) =
+                session
+                    .pm_navigation_target(&prompt.text)
+                    .await
+                    .map_err(|_| {
+                        ProtocolError::with_data(
+                            ErrorCode::InvalidParams,
+                            json!({"reason":"work_target_unresolved"}),
+                        )
+                    })?
+            {
+                return Err(ProtocolError::with_data(
+                    ErrorCode::Conflict,
+                    json!({"reason":"work_navigation_required","target":target}),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prompt(
         &self,
         session: AgentSession,
@@ -77,6 +133,15 @@ impl LiveTurns {
         if builtin && !prompt.attachments.is_empty() {
             return Err(wire_error(ErrorCode::InvalidParams));
         }
+        if !builtin && let Some(error) = session.unknown_user_command(&prompt.text) {
+            return Err(ProtocolError::with_data(
+                ErrorCode::InvalidParams,
+                json!({
+                    "reason": "unknown_command",
+                    "suggestions": error.suggestions,
+                }),
+            ));
+        }
         let images = prompt_images(prompt.attachments)?;
         if images.is_none() && prompt.text.trim().is_empty() {
             return Err(wire_error(ErrorCode::InvalidParams));
@@ -84,6 +149,9 @@ impl LiveTurns {
         check_cancelled(context.cancellation)?;
         check_cancelled(&self.shutdown)?;
         let (turn, reservation) = self.reserve(&session, context.trace_id)?;
+        let scope = prompt
+            .expected_scope
+            .or_else(|| session.marked_conversation());
         let ActiveTurn {
             id: turn_id,
             session_id,
@@ -92,7 +160,7 @@ impl LiveTurns {
         let accepted_seq = fanout.publish(
             session_fact(
                 "run.accepted",
-                json!({"session_id": session_id, "turn_id": turn_id}),
+                json!({"session_id": session_id, "turn_id": turn_id, "conversation_scope": scope}),
             ),
             &format!("client:{}", context.client_id),
             context.trace_id,
@@ -107,6 +175,15 @@ impl LiveTurns {
         let fanout = Arc::clone(fanout);
         tokio::task::spawn_local(async move {
             let _reservation = reservation;
+            let settled = Arc::new(AtomicBool::new(false));
+            let _listener = Listener(session.subscribe(Arc::new({
+                let settled = Arc::clone(&settled);
+                move |event| {
+                    if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
+                        settled.store(true, Ordering::Release);
+                    }
+                }
+            })));
             let options = PromptOptions {
                 images,
                 source: Some(InputSource::Rpc),
@@ -121,6 +198,7 @@ impl LiveTurns {
                 payload["session_id"] = json!(session_id);
                 payload["turn_id"] = json!(turn_id);
                 payload["accepted_seq"] = json!(accepted_seq);
+                payload["conversation_scope"] = json!(scope);
                 if let Err(error) =
                     fanout.publish(session_fact(kind, payload), "srv", &turn_id, clock.now_ms())
                 {
@@ -130,7 +208,9 @@ impl LiveTurns {
             if let Some((kind, payload)) = outcome {
                 publish(kind, payload);
             }
-            if builtin {
+            // A cancellation before AgentStart has no session terminal event.
+            // Still release clients waiting on the accepted turn exactly once.
+            if !settled.load(Ordering::Acquire) && (builtin || cancel.is_cancelled()) {
                 publish("run.settled", json!({"aborted": cancel.is_cancelled()}));
             }
         });
@@ -180,12 +260,24 @@ impl LiveTurns {
     pub(super) fn interrupt(
         &self,
         session: AgentSession,
+        request: SessionInterrupt,
         context: &RequestContext<'_>,
         fanout: &Fanout,
     ) -> ProtocolResult<Mutation<Value>> {
         let session_id = session.session_id();
         let active = crate::lock_unpoisoned(&self.active);
         let turn = active.as_ref().filter(|turn| turn.session_id == session_id);
+        if request
+            .expected_turn_id
+            .as_deref()
+            .is_some_and(|id| turn.map(|turn| turn.id.as_str()) != Some(id))
+            || request
+                .expected_scope
+                .as_ref()
+                .is_some_and(|scope| session.marked_conversation().as_ref() != Some(scope))
+        {
+            return Err(wire_error(ErrorCode::Conflict));
+        }
         let interrupt_seq = fanout.publish(
             session_fact(
                 "run.interrupt_requested",

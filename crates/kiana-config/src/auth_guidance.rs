@@ -1,7 +1,7 @@
 //! core/auth-guidance.ts。
 //!
 //! TS: `packages/coding-agent/src/core/auth-guidance.ts`（25 行）。规范：
-//! `spec/ca-config-models.md` §2.6；四条文案**逐字**（文档路径取 [`get_docs_path`]，
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.6；四条文案**逐字**（文档路径取 [`get_docs_path`]，
 //! 即 `<package-dir>/docs`）。
 //!
 //! ```text
@@ -30,7 +30,7 @@
 //! 2. 返回的字符串以 `\n` 分行、**不带末尾换行**；是否换行、是否着色由调用方的输出
 //!    接口决定。
 //! 3. 文案是**逐字契约**：`tests/auth_guidance.rs` 按完整展开断言，改动空格、空行或
-//!    标点都会让测试失败，并偏离 `spec/ca-config-models.md` §2.6 的 TS 文本。
+//!    标点都会让测试失败，并偏离 `docs/wiki/reference/spec/ca-config-models.md` §2.6 的 TS 文本。
 //!
 //! # 失败模式
 //! 这里不会检查 `providers.md` / `models.md` 是否存在，也不读文件：即使文档缺失，提示

@@ -31,6 +31,7 @@ mod error;
 pub mod jsonrpc;
 pub mod manager;
 pub mod normalize;
+pub mod relations;
 pub mod workspace_edit;
 
 pub use client::{
@@ -44,6 +45,14 @@ pub use manager::{
     LspServerManager, ServerId, ServerLifecyclePolicy, ServerResult, ServerState, ServerStatus,
 };
 pub use normalize::{LspOperation, LspResponse, resolve_symbol_position};
+pub use relations::{
+    AnalysisLevel, AnchorRequest, AstLanguage, FileIndexEntry, FileRelationsSummary, FileRevision,
+    FileSymbol, HunkSymbolMapping, IndexPathError, IndexStats, IndexUpdateOutcome, LineSpan,
+    LspEnrichmentInput, LspEnrichmentOutcome, ReanchorResult, ReanchorStatus, RelationEdge,
+    RelationKind, RelationNodeRef, RelationSource, RelationsProjection, SymbolId, SymbolIndex,
+    SymbolKind, SymbolRange, enrich_file_with_live_lsp, enrich_with_lsp, extract_file_index,
+    map_hunk_to_symbols, map_hunk_with_entry, reanchor_range,
+};
 pub use workspace_edit::{WorkspaceEditError, WorkspaceEditPlan, WorkspaceFileEdit};
 
 fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

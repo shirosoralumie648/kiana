@@ -1,7 +1,7 @@
 //! utils/shell.ts。
 //!
 //! 逐字移植 `packages/coding-agent/src/utils/shell.ts`（264 行）与
-//! `spec/ca-cli.md` §2.21.27 / `spec/ca-tools-compaction-export.md` §2.28.1 的契约。
+//! `docs/wiki/reference/spec/ca-cli.md` §2.21.27 / `docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.28.1 的契约。
 //!
 //! ## 平台注入（测试缝）
 //!
@@ -706,7 +706,7 @@ fn prepend_shell_bin_dir(
 ///
 /// 保留 `\t`(0x09)、`\n`(0x0A)、`\r`(0x0D)。**ESC(0x1B) 会被删除**：TS 的正则写的是
 /// `\x0E-\x1F`，覆盖 0x1B（测试 `sanitize_binary_output_keeps_whitespace` 明确断言；
-/// `spec/ca-tools-compaction-export.md` 中“保留 \x1B”的括注与源码冲突，以源码为准）。
+/// `docs/wiki/reference/spec/ca-tools-compaction-export.md` 中“保留 \x1B”的括注与源码冲突，以源码为准）。
 /// DEL(0x7F) 与 C1 控制字符（0x80-0x9F）不在删除集合内。返回新分配的 `String`，不修改
 /// 输入；非匹配字符原样保留。
 pub fn sanitize_binary_output(str: &str) -> String {
@@ -752,7 +752,7 @@ pub fn untrack_detached_child_pid(pid: u32) {
     });
 }
 
-/// `killTrackedDetachedChildren()`：逐个 `killProcessTree` 后清空（`spec/ca-rpc-print.md` §5.1.8）。
+/// `killTrackedDetachedChildren()`：逐个 `killProcessTree` 后清空（`docs/wiki/reference/spec/ca-rpc-print.md` §5.1.8）。
 ///
 /// 先在锁内取快照并清空集合，再在锁外对每个 PID 调用 [`kill_process_tree`]，因此 kill 的
 /// 系统调用期间不会持有互斥锁。`kill_process_tree` 本身吞掉所有错误，所以本函数没有返回值，

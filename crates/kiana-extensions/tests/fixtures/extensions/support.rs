@@ -1,6 +1,6 @@
 //! loader-facade 测试的共享装配（`tests/fixtures/extensions/` 下的模块文件，不单独成为测试目标）。
 //!
-//! 装配顺序对齐 `spec/design-extension-runtime.md` §9.2：
+//! 装配顺序对齐 `docs/wiki/reference/spec/design-extension-runtime.md` §9.2：
 //! `install_intl` → `engine::install`（prelude）→ `js_host::install`（Node 全局）→
 //! `loader::install`（模块 loader + `js/api.js`）→ `virtual_modules::install`。
 #![allow(dead_code)]

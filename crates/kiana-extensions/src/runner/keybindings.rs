@@ -3,7 +3,7 @@
 //! TS: `core/extensions/runner.ts` 的 `RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS`、
 //! `buildBuiltinKeybindings` 与 `ExtensionRunner.getShortcuts`。
 //!
-//! 规范：`spec/ca-extensions.md` §2.3.1、§2.3.2、§2.3.9、§3.3、§8.6 第 7、14 条。
+//! 规范：`docs/wiki/reference/spec/ca-extensions.md` §2.3.1、§2.3.2、§2.3.9、§3.3、§8.6 第 7、14 条。
 //!
 //! # 数据流
 //!

@@ -11,7 +11,7 @@ use hyper::header::{HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
 use kiana_session::agent_session::AgentSession;
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
-use kiana_session_core::work_protocol::hello::ClientPurpose;
+use kiana_session_core::work_protocol::{errors::ErrorCode, hello::ClientPurpose};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +29,7 @@ use crate::v3_control::traits::SystemClock;
 
 use super::{
     Transport,
-    ide::{Ide, fleet_api, lsp_bridge::LspBridge, models_api},
+    ide::{Ide, fleet_api, lsp_bridge::LspBridge, models_api, relations_api},
     is_websocket_upgrade,
     terminal::Terminals,
 };
@@ -41,7 +41,9 @@ pub(in crate::daemon) mod cockpit;
 mod diagnostics_http;
 
 pub(in crate::daemon) type SpaceSessionFactory = Rc<
-    dyn Fn(PathBuf) -> kiana_ext_api::LocalBoxFuture<'static, Result<AgentSessionRuntime, String>>,
+    dyn Fn(
+        PathBuf,
+    ) -> kiana_ext_api::LocalBoxFuture<'static, Result<AgentSessionRuntime, ErrorCode>>,
 >;
 
 pub(in crate::daemon) struct LocalHttp {
@@ -76,6 +78,23 @@ impl DaemonServer {
     where
         Open: Fn(PathBuf) -> Opening + 'static,
         Opening: Future<Output = Result<AgentSessionRuntime, String>> + 'static,
+    {
+        self.with_local_http_space_factory(cwd, session, move |root| {
+            let opening = open(root);
+            async move { opening.await.map_err(|_| ErrorCode::Invalid) }
+        })
+    }
+
+    /// Open trusted spaces with a typed failure code. Keep paths and storage details in host logs.
+    pub fn with_local_http_space_factory<Open, Opening>(
+        self,
+        cwd: &Path,
+        session: AgentSession,
+        open: Open,
+    ) -> io::Result<Self>
+    where
+        Open: Fn(PathBuf) -> Opening + 'static,
+        Opening: Future<Output = Result<AgentSessionRuntime, ErrorCode>> + 'static,
     {
         let lsp = LspBridge::new(&session);
         self.configure_local_http(
@@ -348,6 +367,27 @@ impl DaemonServer {
             && is_websocket_upgrade(&request);
         if !self.authorized_ide(&request, &transport, websocket) {
             return unauthorized_ide();
+        }
+        if !space.is_empty()
+            && item.is_none()
+            && tail.is_none()
+            && matches!(collection, Some("relations" | "provenance" | "context"))
+        {
+            if request.method() != Method::GET {
+                return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+            }
+            let space_id = space.to_owned();
+            let endpoint = collection.unwrap_or_default().to_owned();
+            let query = request.uri().query().map(str::to_owned);
+            return relations_api::route(
+                &local.ide,
+                &space_id,
+                &endpoint,
+                query.as_deref(),
+                &self.feed,
+                &cancel,
+            )
+            .await;
         }
         if lsp_route && let Some(bridge) = &local.lsp {
             let space = space.to_owned();

@@ -50,7 +50,7 @@ impl TuiBase {
         self.query_cell_size();
     }
 
-    /// `handleTerminalInput(data)`——处理顺序固定（见 `spec/tui-core.md` §2.9.11）。
+    /// `handleTerminalInput(data)`——处理顺序固定（见 `docs/wiki/reference/spec/tui-core.md` §2.9.11）。
     pub fn handle_terminal_input(&mut self, data: &str) {
         // 0. overlay handle（`hide`/`setHidden`/`unfocus`…）改焦点时只写共享状态；TS 的 handle
         //    直接改组件属性，因此这里先把挂起的 `focused` 标志刷到真实组件（见

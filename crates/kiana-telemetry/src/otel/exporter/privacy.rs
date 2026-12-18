@@ -1,3 +1,5 @@
+//! 在 OTLP 编码前按隐私设置筛选属性并处理本地路径，保持进程内记录可独立查询。
+
 use crate::capture::{ContentCapture, is_content_key};
 use crate::env::parse_env_bool;
 use crate::index::{SpanStatus, StoredSpan};

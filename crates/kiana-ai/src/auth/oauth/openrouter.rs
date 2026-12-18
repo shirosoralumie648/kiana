@@ -56,7 +56,7 @@
 //!
 //! # 注意事项
 //!
-//! - 常量、请求字段顺序与错误文案按 spec/ai-auth.md §2.14 逐字对齐，改动会破坏差分测试。
+//! - 常量、请求字段顺序与错误文案按 docs/wiki/reference/spec/ai-auth.md §2.14 逐字对齐，改动会破坏差分测试。
 //! - 回调服务器绑定 `oauth_callback_host()`（环境变量 `KIANA_OAUTH_CALLBACK_HOST`，默认
 //!   `127.0.0.1`）；`callback_url` 里的主机也来自它。跨机器登录时要把它设成浏览器能访问
 //!   的地址，或改用粘贴。
@@ -348,7 +348,7 @@ impl OpenRouterOAuth {
         let redirect_uri = callback.redirect_uri().to_string();
 
         let result = async {
-            // 参数顺序即序列化顺序（spec/ai-auth.md §2.14）；`url_with_search` 会整体替换
+            // 参数顺序即序列化顺序（docs/wiki/reference/spec/ai-auth.md §2.14）；`url_with_search` 会整体替换
             // `AUTHORIZE_URL` 上原有的 query。`callback_url` 必须与服务器实际监听地址一致。
             let authorize_url = url_with_search(
                 AUTHORIZE_URL,

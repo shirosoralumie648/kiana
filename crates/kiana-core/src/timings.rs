@@ -1,7 +1,7 @@
 //! `core/timings.ts`：`reset_timings` / `time` / `print_timings`（`KIANA_TIMING=1` 启用）。
 //!
 //! `kiana-extensions::loader`（L9）与 `kiana-coding-agent::main` 都调用；`kiana-resources::timings`
-//! 只再导出（`ARCHITECTURE.md` §3.5）。
+//! 只再导出（`docs/wiki/reference/ARCHITECTURE.md` §3.5）。
 //!
 //! TS: `packages/coding-agent/src/core/timings.ts`。
 //!

@@ -1,4 +1,4 @@
-//! 属性测试（`ARCHITECTURE.md` §4.8.5）：随机 f64 → `format_js_number` 的不变量。
+//! 属性测试（`docs/wiki/reference/ARCHITECTURE.md` §4.8.5）：随机 f64 → `format_js_number` 的不变量。
 //!
 //! 黄金对照表（1200 个随机 bit 模式 + 34 条 curated）在 `js_number.rs` 里逐条比对；
 //! 这里验证的是**跨所有输入**必须成立的结构性不变量，以及 round-trip 一致性。

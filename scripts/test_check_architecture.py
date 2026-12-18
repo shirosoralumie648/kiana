@@ -13,11 +13,11 @@ BASELINE_PATH = ".config/arch-ratchet.json"
 METADATA_DOCS = (
     "CLAUDE.md",
     "README.md",
-    "ARCHITECTURE.md",
-    "docs/START_HERE.md",
-    "docs/ARCHITECTURE_OVERVIEW.md",
-    "docs/GLOSSARY.md",
-    "docs/UNDERSTANDING_GUIDE.md",
+    "docs/wiki/reference/ARCHITECTURE.md",
+    "docs/wiki/maintainer/onboarding.md",
+    "docs/wiki/reference/ARCHITECTURE_OVERVIEW.md",
+    "docs/wiki/14-glossary.md",
+    "docs/wiki/maintainer/code-reading-guide.md",
 )
 
 
@@ -490,6 +490,29 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertNotIn(f"{path}:13:", errors)
         self.assertNotIn(f"{path}:14:", errors)
 
+    def test_docs_track_normal_dependency_depth_and_missing_members(self):
+        self.write_workspace("kiana-base", "kiana-runtime")
+        self.write_member("kiana-base")
+        self.write_member("kiana-runtime", '[dependencies]\nkiana-base = { path = "../kiana-base" }')
+        path = "docs/wiki/reference/ARCHITECTURE_OVERVIEW.md"
+        self.write(path, "L0  kiana-runtime\n")
+        errors = self.check("docs", violations=True)
+        self.assertIn("kiana-runtime must appear once at layer 1", errors)
+        self.assertIn("missing layer for kiana-base", errors)
+        self.write(path, "L1  kiana-runtime\nL0  kiana-base\n")
+        self.check("docs")
+
+    def test_docs_track_local_links_but_skip_fences_urls_and_fragments(self):
+        self.write_workspace("kiana-base")
+        self.write_member("kiana-base")
+        self.write("docs/wiki/user/index.md", (
+            "[guide](some%20page.md#title) [web](https://example.org) [here](#title)\n"
+            "```md\n[example](example.md)\n```\n"
+        ))
+        self.assertIn("missing local link some%20page.md", self.check("docs", violations=True))
+        self.write("docs/wiki/user/some page.md", "# Title")
+        self.check("docs")
+
     def test_docs_accepts_current_totals_and_historical_snapshots(self):
         self.write_workspace("example", "runner")
         self.write_member("example")
@@ -499,7 +522,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write_docs(
             {
                 "README.md": "现在有 2 个 crate 和 2 个可执行目标。\n",
-                "docs/START_HERE.md": (
+                "docs/wiki/maintainer/onboarding.md": (
                     "骨架期为 30 个 crate。\n"
                     "2026-10-01 有 32 个 crate。\n"
                     "2026-11-01 有 35 个 crate。\n"
@@ -518,7 +541,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write_docs(
             {
                 "README.md": "现在有 36 个 crate。\n",
-                "docs/GLOSSARY.md": "现在有 5 个二进制目标。\n",
+                "docs/wiki/14-glossary.md": "现在有 5 个二进制目标。\n",
             }
         )
 
@@ -526,7 +549,7 @@ class CheckArchitectureTests(unittest.TestCase):
 
         self.assertIn("README.md", errors)
         self.assertIn("36", errors)
-        self.assertIn("docs/GLOSSARY.md", errors)
+        self.assertIn("docs/wiki/14-glossary.md", errors)
         self.assertIn("5", errors)
 
     def test_hygiene_rejects_nested_dirty_directories_and_empty_skeletons(self):

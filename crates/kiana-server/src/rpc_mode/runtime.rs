@@ -39,11 +39,12 @@ struct RuntimeHostAdapter {
 
 impl RuntimeHostAdapter {
     /// 安装 runtime 并返回适配器。
-    fn install(runtime: AgentSessionRuntime) -> Arc<dyn RpcSessionHost> {
+    fn install(runtime: impl Into<Rc<AgentSessionRuntime>>) -> Arc<dyn RpcSessionHost> {
+        let runtime = runtime.into();
         let fallback = runtime.session();
         let slot = NEXT_RUNTIME_SLOT.fetch_add(1, Ordering::SeqCst);
         RUNTIME_SLOTS.with(|slots| {
-            slots.borrow_mut().insert(slot, Rc::new(runtime));
+            slots.borrow_mut().insert(slot, runtime);
         });
         Arc::new(Self { slot, fallback })
     }
@@ -195,8 +196,10 @@ pub async fn run_rpc_mode_with_token(
 /// Serve a runtime using host-provided JSONL streams on a `LocalSet`.
 /// This entry point leaves the process's standard handles and environment to the caller.
 /// Set `register_signals` to `false` when the caller owns shutdown signal handling.
+/// A local view can retain an Rc to read the replacement session after the
+/// server rebinds. All mutations still pass through the host's RPC handlers.
 pub async fn run_rpc_mode_with_io<R: AsyncRead + Unpin>(
-    runtime: AgentSessionRuntime,
+    runtime: impl Into<Rc<AgentSessionRuntime>>,
     input: R,
     output: Arc<dyn RawStdout>,
     stdio_token: Option<String>,

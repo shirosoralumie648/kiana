@@ -1,7 +1,7 @@
 //! `core/key-id-schema.ts`：`KeyIdSchema` / `keybindingValueSchema` 的手写校验。
 //!
 //! TS 源：`packages/coding-agent/src/core/key-id-schema.ts`（21 行）。
-//! 规范：`spec/ca-config-models.md` §2.25（模式逐字）、§4.8、§8.3 第 7 条。
+//! 规范：`docs/wiki/reference/spec/ca-config-models.md` §2.25（模式逐字）、§4.8、§8.3 第 7 条。
 //!
 //! ## 为什么手写
 //!

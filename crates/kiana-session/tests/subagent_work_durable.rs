@@ -128,7 +128,32 @@ async fn durable_work_records_terminal_and_survives_reopen() {
             ..Default::default()
         })
         .await;
-        let artifact = harness.temp_dir.path().join("artifact.txt");
+        let cwd = harness.temp_dir.path();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(cwd)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let initial = kiana_session::receipt::workspace_fingerprint(cwd).unwrap();
+        let artifact = cwd.join("artifact.txt");
         harness.set_responses(vec![
             tool_call_message(
                 "bash",
@@ -164,6 +189,14 @@ async fn durable_work_records_terminal_and_survives_reopen() {
             .expect("work run");
         assert_eq!(work.result.terminal.status(), "success");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let final_tree = kiana_session::receipt::workspace_fingerprint(cwd).unwrap();
+        assert_ne!(initial, final_tree);
+        let scope = work
+            .result
+            .receipt_scopes
+            .last()
+            .expect("signed tool completion");
+        assert_eq!(scope.context.workspace_revision.as_ref(), Some(&final_tree));
 
         let parent_session_id = harness.session.session_id();
         let record = store

@@ -33,7 +33,7 @@ members = [
 exclude = ["desktop"]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -42,7 +42,7 @@ repository = "https://github.com/shirosoralumie648/kiana"
 
 # ---------------------------------------------------------------------------
 # Exact pins for shared dependencies. Validate the resolved workspace with
-# `cargo check --locked --workspace`. See ARCHITECTURE.md Appendix A for the
+# `cargo check --locked --workspace`. See docs/wiki/reference/ARCHITECTURE.md Appendix A for the
 # dependency table and feature sets.
 # ---------------------------------------------------------------------------
 [workspace.dependencies]
@@ -73,8 +73,8 @@ kiana-protocol = { path = "crates/kiana-protocol" }
 kiana-sdk = { path = "crates/kiana-sdk" }
 
 # serialization / JS semantics ----------------------------------------------
-serde = { version = "=1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "=1.0.154", features = ["preserve_order", "raw_value"] }
+serde = { version = "=1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order", "raw_value"] }
 indexmap = { version = "=2.14.2", features = ["serde"] }
 ryu = "=1.0.20"
 num-bigint = "=0.4.6"
@@ -86,7 +86,7 @@ unicode-segmentation = "=1.13.3"
 unicode-normalization = "=0.1.26"
 encoding_rs = "=0.8.42"
 percent-encoding = "=2.3.2"
-url = "=2.5.8"
+url = "=2.5.9"
 base64 = "=0.23.1"
 hex = "=0.4.3"
 mime = "=0.3.17"
@@ -101,7 +101,7 @@ getrandom = "=0.4.3"
 # patterns / globbing -------------------------------------------------------
 regex = "=1.13.1"
 fancy-regex = "=0.16.2"
-pulldown-cmark = { version = "=0.13.5", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 # TypeBox compiles `pattern`/`patternProperties` with `new RegExp(p, "u")` (ECMAScript syntax:
 # `\w`/`\d` ASCII-only in u-mode, `.` excludes line terminators, lookaround/backrefs, and invalid
 # patterns throw). `regress` implements EcmaScript regex syntax; pinned for schema.rs.
@@ -142,7 +142,7 @@ dirs = "=6.0.0"
 chrono = "=0.4.45"
 chrono-tz = "=0.10.4"
 errno = "=0.3.14"
-rustix = "=1.1.5"
+rustix = "=1.1.6"
 # Native clipboard and modifier-key support.
 x11rb = "=0.14.0"
 objc2 = "=0.6.5"
@@ -165,7 +165,7 @@ hyper-util = "=0.1.21"
 tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-native-roots"] }
 flate2 = "=1.1.10"
 crc32fast = "=1.5.0"
-zstd = "=0.14.3"
+zstd = "=0.14.5"
 
 # images --------------------------------------------------------------------
 image = "=0.25.10"
@@ -173,7 +173,7 @@ kamadak-exif = "=0.6.1"
 # Native Photon processing for the host's image tools.
 photon-rs = { version = "=0.3.3", default-features = false }
 
-# extension runtime (see kiana-extensions in ARCHITECTURE.md §5) -----------
+# extension runtime (see kiana-extensions in docs/wiki/reference/ARCHITECTURE.md §5) -----------
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "loader", "macro"] }
 oxc_allocator = "=0.155.0"
 oxc_ast = "=0.155.0"
@@ -183,14 +183,14 @@ oxc_transformer = "=0.155.0"
 oxc_codegen = "=0.155.0"
 oxc_span = "=0.155.0"
 oxc_resolver = "=11.24.3"
-wasmtime = "=50.0.0"
+wasmtime = "=50.0.5"
 icu_decimal = { version = "=2.4.0", default-features = false, features = ["compiled_data", "alloc"] }
 icu_datetime = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 icu_time = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 icu_locale = "=2.4.0"
 # ICU4X 的 part 注解（`formatToParts` 的 integer/group/decimal/fraction 切分）。
 writeable = "=0.6.4"
-# `localeCompare` 的等价物（autocomplete 的目录排序，见 ARCHITECTURE.md §6.4）。
+# `localeCompare` 的等价物（autocomplete 的目录排序，见 docs/wiki/reference/ARCHITECTURE.md §6.4）。
 icu_collator = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 # `Intl.Segmenter` 的 word 粒度等价物（用 dictionary 模式；`isWordLike` 由按码点生成的表另行判定，
 # 因此不需要 `auto` / LSTM 数据）。

@@ -13,7 +13,7 @@
 //!   `partial.content[contentIndex]`，越界或类型不对抛
 //!   `toolcall_start content at index <n> is not a tool call`）。
 //!
-//! ## M3 键序修复（`ARCHITECTURE.md` §7.3 M3-verification item 1）
+//! ## M3 键序修复（`docs/wiki/reference/ARCHITECTURE.md` §7.3 M3-verification item 1）
 //!
 //! TS 运行时构造序与 Rust 结构体声明序不同。`JSON.stringify` 按**插入顺序**输出对象键，
 //! 而 TS 的插入顺序由「对象字面量 + 后续赋值」决定；Rust 只能按结构体字段序序列化。
@@ -256,7 +256,7 @@ pub fn to_wire_value<T: Serialize>(value: &T) -> Result<Value, serde_json::Error
 ///
 /// 错误：`serde_json` 序列化失败（与 [`to_wire_value`] 同源）。注意数字格式、字符串转义
 /// 与键序由 [`serialize_json_line`] 统一处理，绕过本函数直接 `serde_json 的直接字符串序列化`
-/// 会破坏与 TS 的字节级一致（`ARCHITECTURE.md` §4.3）。
+/// 会破坏与 TS 的字节级一致（`docs/wiki/reference/ARCHITECTURE.md` §4.3）。
 pub fn serialize_wire_line<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
     let value = to_wire_value(value)?;
     Ok(serialize_json_line(&value))

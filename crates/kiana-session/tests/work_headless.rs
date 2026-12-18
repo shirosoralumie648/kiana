@@ -110,6 +110,21 @@ async fn read_text_write_unsupported_no_mutation() {
             );
         }
 
+        // A portfolio lookup is local and read-only. A project session
+        // cannot inspect the independent PM's receipts or trigger fallback.
+        for args in [
+            "portfolio",
+            "portfolio api",
+            "portfolio 1",
+            "portfolio api extra",
+        ] {
+            assert_eq!(work_headless_policy(args), Some(HeadlessPolicy::Text));
+            assert!(matches!(
+                execute_work_headless(session, args).await,
+                Err(HeadlessWorkError::Command(_))
+            ));
+        }
+
         for subcommand in [
             "create",
             "use",
@@ -139,7 +154,6 @@ async fn read_text_write_unsupported_no_mutation() {
             "schedule",
             "profile",
             "workspace",
-            "portfolio",
             "grants",
             "recovery",
             "connector",
@@ -247,8 +261,14 @@ async fn rework_records_a_change_request_without_finishing_verification() {
             assert_eq!(data["command"], "review.request_change");
             assert_eq!(data["workUid"], headers[0].work_uid);
             assert_eq!(data["reason"], serde_json::json!(reason));
+            let updated = session.work_headers().await.unwrap();
+            assert_eq!(updated[0].state, headers[0].state);
+            assert_eq!(
+                updated[0].control.review.disposition,
+                kiana_session::work_d0::control::ReviewDisposition::ChangeRequested
+            );
+            assert_eq!(updated[0].control.review.reason.as_deref(), reason);
         }
-        assert_eq!(session.work_headers().await.unwrap(), headers);
         let saved = fs::read_to_string(file).unwrap();
         assert_eq!(
             saved
@@ -257,6 +277,100 @@ async fn rework_records_a_change_request_without_finishing_verification() {
             2
         );
         assert_eq!(harness.faux.state().call_count(), 0);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn same_session_name_in_two_projects_keeps_distinct_work_ledgers_after_reopen() {
+    use kiana_session_core::session_manager::NewSessionOptions;
+    run(async {
+        let shared_agent = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        let mut roots = Vec::new();
+        for objective in ["first project", "second project"] {
+            let project = tempfile::tempdir().unwrap();
+            let cwd = project.path().to_str().unwrap();
+            let sessions = project.path().join("sessions");
+            let manager = SessionManager::create(
+                cwd,
+                sessions.to_str(),
+                Some(NewSessionOptions {
+                    id: Some("daily".into()),
+                    parent_session: None,
+                }),
+            )
+            .unwrap();
+            let file = manager.get_session_file().unwrap().to_owned();
+            let harness = create_harness(HarnessOptions {
+                temp_dir: Some(project),
+                session_manager: Some(manager),
+                continuity: Some(ContinuityOptions::local_host(shared_agent.path())),
+                ..Default::default()
+            })
+            .await;
+            let header = harness
+                .session
+                .create_work(objective, vec![])
+                .await
+                .unwrap();
+            assert_eq!(header.work_id, WorkId(1));
+            assert!(Path::new(&file).is_file());
+            roots.push(
+                harness
+                    .session
+                    .durable_work_store()
+                    .unwrap()
+                    .root()
+                    .to_path_buf(),
+            );
+            harness.cleanup();
+            expected.push((harness.temp_dir, file, header));
+        }
+        assert_ne!(roots[0], roots[1]);
+        for (project, file, header) in expected {
+            let manager = SessionManager::open(&file, None, None).unwrap();
+            let harness = create_harness(HarnessOptions {
+                temp_dir: Some(project),
+                session_manager: Some(manager),
+                continuity: Some(ContinuityOptions::local_host(shared_agent.path())),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(harness.session.work_headers().await.unwrap(), vec![header]);
+            harness.cleanup();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn migrated_work_status_runs_and_rework_use_the_same_record() {
+    use kiana_session::work_d0::ledger::DurableWorkLedgerV3;
+    use kiana_session::work_d0::migration::adopt_v2_to_v3;
+    run(async {
+        let harness = persisted_work_harness().await;
+        let session = &harness.session;
+        let engine = session.work_engine();
+        let work = engine.status(WorkId(1)).await.unwrap();
+        let store = session.durable_work_store().unwrap();
+        let ledger = DurableWorkLedgerV3::new(store.root(), session.session_id());
+        let backup = tempfile::tempdir().unwrap();
+        adopt_v2_to_v3(&ledger, backup.path(), "archive-read-test", |_| false)
+            .await
+            .unwrap();
+        let migrated = engine.status(work.work_id).await.unwrap();
+        assert_eq!(migrated.work_uid, work.work_uid);
+        assert_eq!(migrated.state, work.state);
+        assert!(session.work_runs(work.work_id).await.unwrap().is_empty());
+        engine
+            .rework(work.work_id, Some("new review".into()))
+            .await
+            .unwrap();
+        let current = engine.status(work.work_id).await.unwrap();
+        assert_eq!(current.control.review.reason.as_deref(), Some("new review"));
+        assert_eq!(session.work_headers().await.unwrap(), vec![current]);
         harness.cleanup();
     })
     .await;

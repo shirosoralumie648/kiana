@@ -1,3 +1,5 @@
+//! 从会话设置和读取状态注册表构造内置 read 工具的选项。
+
 use super::*;
 use kiana_config::logging::{LogLevel, log};
 

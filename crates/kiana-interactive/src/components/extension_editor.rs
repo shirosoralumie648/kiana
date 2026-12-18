@@ -13,11 +13,7 @@
 //!
 //! ## 被谁调用
 //!
-//! 两个宿主路径：扩展 `ui.editor()`（`interactive_mode/extension_ui` 的
-//! `begin_extension_editor`，压入扩展对话框栈，提交/取消经 `Weak` 回写
-//! `DialogValue::Text`；没有倒计时，宿主不为它注册 dispose 回调）和 `/bug` 流程
-//! （`bug_report.rs` 的 `input`，挂到编辑器槽位作 overlay，回调经 `OverlayFinish`
-//! 恢复编辑器并唤醒等待者）。
+//! 宿主创建多行编辑器并接收提交或取消回调。对话框生命周期由宿主管理。
 //!
 //! ## 设计原因
 //!

@@ -53,3 +53,28 @@ fn null_fields_present() {
     }
     assert_eq!(json.as_object().unwrap().len(), 7);
 }
+
+#[test]
+fn telemetry_and_updates_respect_their_own_offline_parsers() {
+    // Keep process-wide environment overrides isolated from parallel tests.
+    const PROBE: &str = "KIANA_OPS_TEST_OFFLINE_PARSER";
+    if std::env::var_os(PROBE).is_some() {
+        let status = snapshot(false);
+        assert_eq!(status.updates.status, "offline");
+        assert!(status.telemetry.enabled);
+        assert_eq!(status.telemetry.disabled_reason, None);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "telemetry_and_updates_respect_their_own_offline_parsers",
+        ])
+        .env(PROBE, "1")
+        .env("KIANA_OFFLINE", "0")
+        .env_remove("KIANA_TELEMETRY")
+        .env_remove("OTEL_SDK_DISABLED")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

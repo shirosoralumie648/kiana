@@ -1,10 +1,10 @@
 //! core/exec.ts。
 //!
-//! 逐字移植 `packages/coding-agent/src/core/exec.ts`（116 行）与 `spec/ca-session.md` §2.10。
+//! 逐字移植 `packages/coding-agent/src/core/exec.ts`（116 行）与 `docs/wiki/reference/spec/ca-session.md` §2.10。
 //!
 //! ## 唯一权威定义（跨文档冲突，见交付说明）
 //!
-//! `ARCHITECTURE.md` §3.5 把 `ExecOptions`/`ExecResult` 指派给 `kiana-ext-api::tool_result`，
+//! `docs/wiki/reference/ARCHITECTURE.md` §3.5 把 `ExecOptions`/`ExecResult` 指派给 `kiana-ext-api::tool_result`，
 //! 但 `kiana-ext-api`（L7）依赖 `kiana-core`（L3），且 `exec_command` 的实现必须在本 crate。
 //! 因此**唯一的 `struct` 定义在这里**；下游 `kiana-ext-api::tool_result` 必须
 //! `pub use kiana_core::exec::{ExecOptions, ExecResult};`，不得重复定义（workspace 单一定义规则）。

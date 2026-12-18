@@ -37,6 +37,9 @@ pub struct AgentPatch {
 /// Inputs and requested authority for a Fleet agent launch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnRequest {
+    /// Set only by the Work governor. Kept across checkpoints, patch and handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) work_uid: Option<crate::work_d0::WorkUid>,
     #[serde(default, with = "uuid_wire::optional")]
     pub parent_id: Option<AgentId>,
     pub role: String,
@@ -51,6 +54,7 @@ impl SpawnRequest {
     pub fn new(role: impl Into<String>, task: impl Into<String>) -> Self {
         Self {
             parent_id: None,
+            work_uid: None,
             role: role.into(),
             task: task.into(),
             overrides: AgentPatch::default(),
@@ -107,6 +111,8 @@ impl AgentStatus {
 /// Observable status, usage, and configuration revision for an agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_uid: Option<crate::work_d0::WorkUid>,
     #[serde(with = "uuid_wire")]
     pub agent_id: AgentId,
     #[serde(default, with = "uuid_wire::optional")]
@@ -213,6 +219,71 @@ pub struct FleetAuditEvent {
     pub agent_revision: u64,
     pub kind: AuditKind,
     pub message: Option<FleetMessage>,
+}
+
+/// Live state-transition event emitted by [`super::Fleet`] on mutations and completions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FleetEvent {
+    Spawned {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        role: String,
+        #[serde(default, with = "uuid_wire::optional")]
+        parent_id: Option<AgentId>,
+    },
+    MessageQueued {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        #[serde(with = "uuid_wire")]
+        message_id: uuid::Uuid,
+        message_kind: MessageKind,
+    },
+    PatchRequested {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        #[serde(with = "uuid_wire")]
+        approval_id: uuid::Uuid,
+    },
+    PatchResolved {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        approved: bool,
+        agent_revision: u64,
+    },
+    StatusChanged {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        status: AgentStatus,
+        agent_revision: u64,
+    },
+    ProgressUpdated {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        current_tool: Option<String>,
+        tokens: u64,
+        cost_usd: f64,
+        needs_approval: bool,
+    },
+    HandedOff {
+        #[serde(with = "uuid_wire")]
+        from_agent_id: AgentId,
+        #[serde(with = "uuid_wire")]
+        to_agent_id: AgentId,
+        role: String,
+    },
+    Completed {
+        #[serde(with = "uuid_wire")]
+        agent_id: AgentId,
+        status: AgentStatus,
+    },
+    TaskUpdated {
+        task_id: String,
+        action: String,
+        #[serde(default, with = "uuid_wire::optional")]
+        owner: Option<AgentId>,
+        completed: bool,
+    },
 }
 
 /// Applied revision or the approval required for a proposed change.

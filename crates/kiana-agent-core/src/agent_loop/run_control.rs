@@ -1,3 +1,6 @@
+//! 把本次运行的墙钟预算转换成单调时钟截止点。
+//! 有期限时使用子令牌，使本次超时只向下传播。等待模型与等待工具收尾采用不同的中断策略。
+
 use std::future::{Future, pending};
 use std::time::Duration;
 
@@ -59,6 +62,7 @@ impl RunControl {
         }
     }
 
+    /// 中断和结果同时就绪时优先返回停止原因，未完成的工作会被丢弃。
     pub(super) async fn interruptible<T>(
         &self,
         work: impl Future<Output = T>,
@@ -76,6 +80,8 @@ impl RunControl {
         }
     }
 
+    /// 工具可能已产生外部效果。到期只发取消信号，仍要等批次返回并结算。
+    /// 布尔值只在本次到期触发了尚未取消的运行时为真。
     pub(super) async fn drain_at_deadline<T>(&self, work: impl Future<Output = T>) -> (T, bool) {
         tokio::pin!(work);
         tokio::select! {

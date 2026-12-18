@@ -454,7 +454,7 @@ mod tests {
             "abc... [truncated 3 chars]"
         );
         // 不切开代理对：`😀` 占两个 UTF-16 码元。JS 的 `slice(0, 3)` 会留下一个孤立高代理项；
-        // Rust 的 `String` 表示不了，`owned_slice` 因此多取一个码元（`ARCHITECTURE.md` §8 第 31 条），
+        // Rust 的 `String` 表示不了，`owned_slice` 因此多取一个码元（`docs/wiki/reference/ARCHITECTURE.md` §8 第 31 条），
         // 于是这里得到完整的第二个 emoji。
         let text = "😀😀";
         assert_eq!(truncate_error_text(text, 3), "😀😀... [truncated 1 chars]");

@@ -29,7 +29,7 @@
 //!
 //! ## 内置 YAML 子集
 //!
-//! workspace 没有 pin 任何 YAML crate（`spec/ca-cli.md` §8.2 第 13 条、`ARCHITECTURE.md`
+//! workspace 没有 pin 任何 YAML crate（`docs/wiki/reference/spec/ca-cli.md` §8.2 第 13 条、`docs/wiki/reference/ARCHITECTURE.md`
 //! §7.0），因此这里实现 `yaml` 包在本项目里实际用到的 YAML 1.2 子集：
 //!
 //! - block mapping / block sequence（含 `- key: value` 紧凑映射、同缩进序列）；

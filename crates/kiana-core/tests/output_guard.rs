@@ -1,4 +1,4 @@
-//! `core/output-guard.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
+//! `core/output-guard.ts` 的公开 API 测试（TS 无对应测试文件，按 `docs/wiki/reference/ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
 //! 通过 `dup2` 把 fd 1 / fd 2 重定向到临时文件，验证两条通道的真实落点与字节顺序：
 //! 未接管时 `write_stdout` 与 `write_raw_stdout` 都写 stdout；接管后 `write_stdout` 写 stderr，
@@ -6,7 +6,7 @@
 //!
 //! 整个文件只有一个测试：fd 重定向是进程级的，libtest 的并行测试线程会污染捕获内容。
 //!
-//! TS: `packages/coding-agent/src/core/output-guard.ts`；契约见 spec/ca-session.md §2.11。
+//! TS: `packages/coding-agent/src/core/output-guard.ts`；契约见 docs/wiki/reference/spec/ca-session.md §2.11。
 
 #![cfg(unix)]
 

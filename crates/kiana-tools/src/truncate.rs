@@ -9,7 +9,7 @@
 //!
 //! [`TruncationResult`] 与 [`TruncatedBy`] **定义在** [`kiana_ext_api::tool_types`]：
 //! `BashToolDetails.truncation` 等会进会话文件，`kiana-tools`（L8）依赖 `kiana-ext-api`（L7），
-//! 因此这里只再导出（`ARCHITECTURE.md` §3.5 的「一份定义」规则），字段顺序即
+//! 因此这里只再导出（`docs/wiki/reference/ARCHITECTURE.md` §3.5 的「一份定义」规则），字段顺序即
 //! `JSON.stringify(details)` 的键顺序。
 //!
 //! # JS 语义

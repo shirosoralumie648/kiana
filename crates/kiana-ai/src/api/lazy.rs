@@ -1,6 +1,6 @@
 //! ``api/lazy.ts``：``LazyStreamObserver`` / ``lazyStream`` / ``lazyApi``。
 //!
-//! TS: `packages/ai/src/api/lazy.ts`（逐条对应 `spec/ai-api-other.md` §2.1）。
+//! TS: `packages/ai/src/api/lazy.ts`（逐条对应 `docs/wiki/reference/spec/ai-api-other.md` §2.1）。
 //!
 //! `Models.stream()` / `streamSimple()` / `streamDeferred()` 的「同步返回、异步 setup」
 //! 语义依赖 [`lazy_stream`]；[`lazy_api`] 把「首次调用时才加载 API 实现模块」包装成
@@ -22,7 +22,7 @@
 //! 由加载器的实现负责（通常用 `OnceLock`）；`lazy_api` 每次调用 `load()` 都会执行加载器，
 //! 与 TS 每次 `await load()` 一致。
 //!
-//! 15 个 `*.lazy.ts` 工厂（`anthropicMessagesApi()` 等）的归属见 `ARCHITECTURE.md` §5：
+//! 15 个 `*.lazy.ts` 工厂（`anthropicMessagesApi()` 等）的归属见 `docs/wiki/reference/ARCHITECTURE.md` §5：
 //! 它们与各自的适配器文件一起交付，本文件只提供通用包装。
 //!
 //! # 这个模块在系统中的位置

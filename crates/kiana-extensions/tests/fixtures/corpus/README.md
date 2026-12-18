@@ -13,7 +13,7 @@ rsync -a packages/coding-agent/examples/extensions/ \
 ## node_modules
 
 The examples import real npm packages. They are vendored so `cargo test` needs no
-network and no real `~/.kiana` (`ARCHITECTURE.md` §4.8 rule 8):
+network and no real `~/.kiana` (`docs/wiki/reference/ARCHITECTURE.md` §4.8 rule 8):
 
 | package | version | used by |
 |---|---|---|

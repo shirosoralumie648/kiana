@@ -42,7 +42,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(len(set(r.split('|')[1].strip() for r in rows)),2)
         table=report.md(data,self.root/'snapshot.json',self.root/'preview.md')
         link=table.split('[逐生成请求的独立模型与推理档位复核](',1)[1].split(')',1)[0]
-        self.assertEqual((self.root/link).resolve(),report.EVALS.parent/'docs/plans/logs/three-way-calibration-inference-review.md')
+        self.assertEqual((self.root/link).resolve(),report.EVALS.parent/'target/kiana-eval-reports/three-way-calibration-inference-review.md')
         invalid=[dict(c) for c in cells]
         invalid[0]['track']='engineering'
         with self.assertRaisesRegex(ValueError,'allocation'):

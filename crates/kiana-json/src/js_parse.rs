@@ -16,7 +16,7 @@
 //! （`crate::js_object` 的就地重排，显式栈）。重复键按 JS 语义「值取最后一个、
 //! 位置取第一个」；`"__proto__"` 是普通自有键。
 //!
-//! # 两处与 V8 的被迫偏差（`ARCHITECTURE.md` §8 第 31、32 条）
+//! # 两处与 V8 的被迫偏差（`docs/wiki/reference/ARCHITECTURE.md` §8 第 31、32 条）
 //!
 //! 1. **孤立代理项**：V8 的 `JSON.parse` 接受 `"\uD800"` 并产生一个孤立代理项。Rust 的
 //!    `String` 装不下孤立代理项（WTF-8 之外），因此本实现在解析成功后把每个未配对的
@@ -707,7 +707,7 @@ fn integer_number(value: f64) -> Option<serde_json::Number> {
     })
 }
 
-/// 把一棵值树里的整数按 JS 的 f64 语义归一化（`ARCHITECTURE.md` §4.3 第 4 条指名要求的入口）。
+/// 把一棵值树里的整数按 JS 的 f64 语义归一化（`docs/wiki/reference/ARCHITECTURE.md` §4.3 第 4 条指名要求的入口）。
 ///
 /// 场景：Rust 侧从强类型结构体（`i64`/`u64` 字段）构造出 `Value` 时，数字可能带 JS 不存在的
 /// 精度。JS 只有 f64 一个数字类型，`18446744073709551615` 在 JS 里是

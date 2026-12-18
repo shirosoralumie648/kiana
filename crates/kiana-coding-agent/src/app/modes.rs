@@ -3,9 +3,12 @@
 //! 守护进程可与 Cron 共存，退出后释放会话运行时。作用域退出时由守卫取消 IDE 连接任务。
 //! 启动校验用 `CliExit` 返回失败。模式处理器返回退出码，无界面及守护进程路径负责恢复 stdout。
 
+mod application;
+use application::dispatch_mode;
+
 use super::background::{
-    collect_startup_doctor_checks, connect_startup_ide, maybe_start_cron,
-    recover_interrupted_prompt, refresh_rpc_catalog, run_daemon_mode,
+    collect_startup_doctor_checks, connect_startup_ide, refresh_rpc_catalog, run_daemon_mode,
+    start_session_jobs,
 };
 use super::session_runtime::IdeRuntimes;
 use super::stdin::{PipedStdin, read_piped_stdin};
@@ -15,12 +18,11 @@ use crate::cli::file_processor::{ProcessFileOptions, process_file_arguments};
 use crate::cli::initial_message::{
     InitialMessageInput, InitialMessageResult, build_initial_message,
 };
-use crate::cli::list_models::list_models;
+use crate::cli::list_models::list_provider_models;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use crate::migrations::{
     MigrationResult, project_extension_deprecation_warnings, show_deprecation_warnings,
 };
-use kiana_config::auth_guidance::format_no_models_available_message;
 use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::diagnostics::{DiagnosticKind, deduplicate_diagnostics};
@@ -29,8 +31,8 @@ use kiana_core::config::VERSION;
 use kiana_core::output_guard;
 use kiana_core::timings::{TimingLabel, print_timings, time};
 use kiana_ext_api::types::ExtensionFlag;
-use kiana_interactive::{InteractiveMode, InteractiveModeOptions};
 use kiana_server::last_message::LastMessageWriter;
+use kiana_server::print_mode::NO_MODELS_HELP;
 use kiana_server::stdio_control::StdioControl;
 use kiana_server::{
     HeadlessStreamOptions, PrintModeOptions, PrintOutputMode, global_raw_stdout,
@@ -43,7 +45,6 @@ use kiana_tui::set_capability_overrides;
 use kiana_tui::theme::{init_theme, stop_theme_watcher};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct ModeStartup {
@@ -57,7 +58,6 @@ pub(super) struct ModeStartup {
     pub(super) no_config: bool,
     pub(super) agent_dir: String,
     pub(super) session_cwd: String,
-    pub(super) auto_trust_on_reload_cwd: Option<String>,
     pub(super) ide_runtimes: IdeRuntimes,
     pub(super) output: Output,
     pub(super) last_message: Option<LastMessageWriter>,
@@ -75,7 +75,6 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         no_config,
         agent_dir,
         session_cwd,
-        auto_trust_on_reload_cwd,
         ide_runtimes,
         output,
         last_message,
@@ -116,7 +115,10 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         &settings_manager,
         &session_cwd,
         &diagnostics,
-        app_mode != AppMode::Interactive && !parsed.serve && session.model().is_none(),
+        app_mode != AppMode::Interactive
+            && !parsed.serve
+            && !parsed.pm_web
+            && session.model().is_none(),
         &output,
     )
     .await?;
@@ -130,17 +132,20 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
     })?;
     // Normal runtimes already retain the host through their resource loader.
     let _ephemeral_extension_host = parsed.ephemeral.then_some(extension_host);
+    if parsed.pm_web {
+        return run_personal_browser(runtime, &parsed, &agent_dir, no_config, &output).await;
+    }
     refresh_rpc_catalog(app_mode, offline_mode || parsed.ephemeral, &model_runtime);
-    recover_interrupted_prompt(app_mode, &session, &output).await;
-    let _cron_shutdown = if parsed.ephemeral {
+    let managed = parsed.pm_desk || parsed.pm_handoff.is_some();
+    let _cron_shutdown = if managed {
         None
     } else {
-        maybe_start_cron(app_mode, &services, &parsed, &output).await
+        start_session_jobs(app_mode, &session, &services, &parsed, &output).await
     };
     let ide_cancel = CancellationToken::new();
     let _cancel_ide_on_exit = ide_cancel.clone().drop_guard();
     let ide_connection = connect_startup_ide(
-        offline_mode || parsed.ephemeral,
+        offline_mode || parsed.ephemeral || managed,
         &ide_runtimes,
         &session,
         &settings_manager,
@@ -157,7 +162,6 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         return run_startup_daemon(runtime, session, &parsed, output).await;
     }
 
-    // InteractiveMode already reports installs from a background task.
     if app_mode != AppMode::Interactive && !no_config && !parsed.ephemeral {
         crate::install_telemetry::report_install(Path::new(&agent_dir), &settings_manager, VERSION)
             .await;
@@ -167,18 +171,34 @@ pub(super) async fn run_modes(startup: ModeStartup) -> CliResult<i32> {
         runtime,
         output,
         parsed,
-        migrations,
         startup_diagnostics: diagnostics.startup_diagnostics,
         model_fallback_message,
-        auto_trust_on_reload_cwd,
         initial,
         startup_benchmark,
         stream_input,
         last_message,
         agent_dir,
+        no_config,
         session_cwd,
     }))
     .await
+}
+
+// The desk owns a personal team scheduler. It does not start project cron
+// jobs or acquire an IDE connection. Dispose its session on every exit.
+async fn run_personal_browser(
+    runtime: AgentSessionRuntime,
+    parsed: &Args,
+    agent_dir: &str,
+    no_config: bool,
+    output: &Output,
+) -> CliResult<i32> {
+    let code =
+        super::personal_desk::browser(&runtime.session(), parsed, agent_dir, no_config, output)
+            .await;
+    runtime.dispose().await;
+    output_guard::restore_stdout();
+    Ok(code)
 }
 
 async fn run_startup_daemon(
@@ -211,7 +231,7 @@ fn consolidate_diagnostics(
     //
     // 顺序固定为“启动设置诊断 → runtime 诊断”，再去重。注意 `has_runtime_errors` 只看
     // runtime 的原始诊断（不含设置诊断）：设置错误会随 `startup_diagnostics` 展示，但
-    // 不会在这里终止启动，这与 TS 的 `runtime.diagnostics.some(...)` 一致。
+    // 不会在这里终止启动。
     let runtime_diagnostics = runtime.diagnostics();
     let mut combined_diagnostics = startup_settings_diagnostics;
     combined_diagnostics.extend(runtime_diagnostics.iter().cloned());
@@ -251,10 +271,16 @@ async fn show_runtime_metadata(
             ListModelsArg::Search(pattern) => Some(pattern.as_str()),
             ListModelsArg::True => None,
         };
-        if let Err(error) = list_models(
+        let provider = parsed.provider.as_deref().map(|id| {
+            super::runtime_models::named_provider(model_runtime, id)
+                .unwrap_or_else(|| id.to_owned())
+        });
+        if let Err(error) = list_provider_models(
             model_runtime,
+            provider.as_deref(),
             search_pattern,
             Some(abort_scope_with_timeout(15_000)),
+            output,
         )
         .await
         {
@@ -281,6 +307,8 @@ async fn initialize_mode_input(
     let mut stdin_content = None;
     if *app_mode != AppMode::Rpc
         && !parsed.serve
+        && !parsed.pm_web
+        && parsed.pm_handoff.is_none()
         && !parsed.api_key_stdin
         && !stream_input
         && !settings_from_stdin
@@ -363,7 +391,7 @@ async fn validate_mode_startup(
     time("createAgentSession", TimingLabel::Main);
 
     if missing_required_model {
-        output.write_line_stderr(&Style::detect().red(&format_no_models_available_message()));
+        output.write_line_stderr(&Style::detect().red(NO_MODELS_HELP));
         return Err(CliExit::new(1));
     }
 
@@ -383,105 +411,19 @@ struct ModeDispatch {
     runtime: AgentSessionRuntime,
     output: Output,
     parsed: Args,
-    migrations: MigrationResult,
     startup_diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
     model_fallback_message: Option<String>,
-    auto_trust_on_reload_cwd: Option<String>,
     initial: InitialMessageResult,
     startup_benchmark: bool,
     stream_input: bool,
     last_message: Option<LastMessageWriter>,
     agent_dir: String,
+    no_config: bool,
     session_cwd: String,
 }
 
-async fn dispatch_mode(dispatch: ModeDispatch) -> CliResult<i32> {
-    match dispatch.app_mode {
-        AppMode::Rpc => {
-            print_timings();
-            if dispatch.parsed.ephemeral {
-                return Ok(super::ephemeral_rpc::run(dispatch.runtime, &dispatch.output).await);
-            }
-            let exit_code = run_rpc_mode(dispatch.runtime, global_raw_stdout()).await;
-            Ok(exit_code)
-        }
-        AppMode::Interactive if dispatch.parsed.ephemeral => {
-            report_diagnostics(&dispatch.startup_diagnostics, &dispatch.output);
-            Ok(super::ephemeral_terminal::run(
-                dispatch.runtime,
-                dispatch.initial,
-                dispatch.parsed.messages,
-                &dispatch.output,
-            )
-            .await)
-        }
-        AppMode::Interactive => Box::pin(run_interactive_mode(dispatch)).await,
-        AppMode::Print | AppMode::Json => Box::pin(run_headless_mode(dispatch)).await,
-    }
-}
-
-async fn run_interactive_mode(dispatch: ModeDispatch) -> CliResult<i32> {
-    let ModeDispatch {
-        runtime,
-        output,
-        parsed,
-        migrations,
-        startup_diagnostics,
-        model_fallback_message,
-        auto_trust_on_reload_cwd,
-        initial,
-        startup_benchmark,
-        agent_dir,
-        session_cwd,
-        ..
-    } = dispatch;
-    if !startup_benchmark {
-        collect_startup_doctor_checks(agent_dir, session_cwd);
-    }
-    let sessions_root = super::resolve_session_dir(
-        parsed.session_dir.as_deref(),
-        &runtime.services().settings_manager,
-    )
-    .filter(|dir| !dir.is_empty())
-    .map(std::path::PathBuf::from);
-    let mut interactive_mode = InteractiveMode::new(
-        runtime,
-        InteractiveModeOptions {
-            migrated_providers: Some(migrations.migrated_auth_providers.clone()),
-            startup_diagnostics: Some(startup_diagnostics),
-            // The interactive API accepts a fixed snapshot. Its /doctor command can
-            // still show live configuration layers while the host checks run.
-            doctor_checks: None,
-            model_fallback_message,
-            auto_trust_on_reload_cwd,
-            initial_message: initial.initial_message,
-            initial_images: initial.initial_images,
-            initial_messages: Some(parsed.messages.clone()),
-            verbose: Some(parsed.verbose),
-            tui_mode: parsed.tui_mode,
-            initial_theme_setting: parsed.use_theme.clone(),
-            sessions_root,
-            terminal: None,
-        },
-    );
-    if startup_benchmark {
-        interactive_mode.init().await;
-        time("interactiveMode.init", TimingLabel::Main);
-        // 给 TUI 的 stdin 处理器一点时间消费终端查询应答后再恢复终端。
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        interactive_mode.stop();
-        stop_theme_watcher();
-        print_timings();
-        output.flush().await;
-        super::support::flush_stdio();
-        return Ok(0);
-    }
-    print_timings();
-    interactive_mode.run().await;
-    stop_theme_watcher();
-    output.flush().await;
-    Ok(interactive_mode.exit_code())
-}
+mod interactive;
+use interactive::run_interactive_mode;
 
 async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     let ModeDispatch {
@@ -495,6 +437,17 @@ async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     } = dispatch;
     print_timings();
     let mode = to_print_output_mode(&parsed, app_mode);
+    let desk_prompt = parsed.pm_desk
+        && !stream_input
+        && mode == PrintOutputMode::Text
+        && initial
+            .initial_message
+            .iter()
+            .chain(&parsed.messages)
+            .any(|s| {
+                let text = s.trim();
+                !text.is_empty() && !text.starts_with(['/', ':', '!'])
+            });
     let io = global_raw_stdout();
     let exit_code = if stream_input {
         let stdio_control =
@@ -550,6 +503,11 @@ async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
     };
     stop_theme_watcher();
     output_guard::restore_stdout();
+    if exit_code != 0 && desk_prompt {
+        Output::process().write_line_stderr(
+            "工作台回复中断不会撤销已入队的委托。重发前请用 kiana work portfolio 核对。",
+        );
+    }
     Ok(exit_code)
 }
 

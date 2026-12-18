@@ -10,7 +10,7 @@
 //!
 //! 组件本身不持久化任何选择：三个回调（`on_select` 确认、`on_cancel` 取消、
 //! `on_preview` 光标移动）全部交给宿主。`on_preview` 在**每次光标移动**时都会带新主题名
-//! 触发，按 `spec/ca-interactive-components.md` §2.11 的描述由宿主调用 `initTheme` 做
+//! 触发，按 `docs/wiki/reference/spec/ca-interactive-components.md` §2.11 的描述由宿主调用 `initTheme` 做
 //! 实时预览；确认与取消则由 `SelectList` 的 `on_select` / `on_cancel` 转发。组件内不
 //! 保存"进入时的主题"，预览之后如何恢复由宿主决定。
 //!
@@ -112,7 +112,8 @@ impl ThemeSelectorComponent {
         )
     }
 
-    pub(crate) fn with_preview(
+    /// Preview the highlighted theme before the selection is committed.
+    pub fn with_preview(
         current_theme: &str,
         items: Vec<SelectItem>,
         on_select: impl FnMut(&str) + 'static,

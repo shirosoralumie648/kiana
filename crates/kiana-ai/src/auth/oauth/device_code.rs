@@ -1,6 +1,6 @@
 //! auth/oauth/device-code.ts——RFC 8628 设备码轮询。
 //!
-//! 常量与边界逐字（spec/ai-auth.md §2.7）：
+//! 常量与边界逐字（docs/wiki/reference/spec/ai-auth.md §2.7）：
 //! - 无 `expiresInSeconds` → deadline 为 `+∞`；
 //! - `intervalSeconds` 缺失 → 5s；`Math.floor` 后至少 1s；
 //! - `slow_down`：服务端给了有限且 > 0 的 `intervalSeconds` 就用它（至少 1s），否则 +5s；
@@ -111,7 +111,7 @@ pub struct OAuthDeviceCodePollOptions<T> {
 
 /// 可注入的墙钟（`Date.now()`）；测试用假时钟推进时间线。
 ///
-/// TS 直接用 `Date.now()`；spec/ai-auth.md §6.3 要求 Rust 侧可注入。其他 OAuth 流程也复用
+/// TS 直接用 `Date.now()`；docs/wiki/reference/spec/ai-auth.md §6.3 要求 Rust 侧可注入。其他 OAuth 流程也复用
 /// 这个 trait（例如 Anthropic 用它计算 token 的绝对过期时间），因此实现只应返回墙钟毫秒，
 /// 不要承担单调计时职责：系统时间被调整时结果会跟着跳。
 pub trait AuthClock: Send + Sync {

@@ -1,7 +1,7 @@
 //! `core/kiana-manifest.ts`：`KianaManifest` / `read_kiana_manifest`（`package.json` 的 `kiana` 字段校验）。
 //!
 //! `kiana-extensions::loader`（L9）与 `kiana-resources` 包管理（L10）共用；`kiana-resources::manifest`
-//! 只再导出（`ARCHITECTURE.md` §3.5）。
+//! 只再导出（`docs/wiki/reference/ARCHITECTURE.md` §3.5）。
 //!
 //! TS: `packages/coding-agent/src/core/kiana-manifest.ts`。
 //!

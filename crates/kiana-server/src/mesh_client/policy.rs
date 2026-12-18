@@ -269,6 +269,7 @@ impl MeshControlRequest {
         };
         let prompt = SessionPrompt {
             session_id: Some(session_id),
+            expected_scope: None,
             text: message.clone(),
             attachments: Vec::new(),
             expected_focus_epoch,

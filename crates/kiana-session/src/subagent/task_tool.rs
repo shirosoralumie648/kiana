@@ -16,9 +16,13 @@
 //! oh-my-pi 的 `task`，见 ADR-007）。
 
 mod delegation;
+mod engagement;
+mod sub_pm;
 
 pub use delegation::run_delegation;
-pub(crate) use delegation::run_delegation_with_options;
+pub(crate) use delegation::{run_delegation_and_reply, run_delegation_with_options};
+pub use sub_pm::SubPmPackage;
+pub(crate) use sub_pm::{ENTRY as SUB_PM_ENTRY, PROJECT_ENTRY};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,12 +97,18 @@ impl WorkEventSink for ChannelWorkEventSink {
 /// 一次委派请求（模型参数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRequest {
+    /// Optional existing target from the PM Home portfolio. Never changes UI focus.
+    pub work_id: Option<WorkId>,
+    /// Request host verification of this terminal run against the stored contract.
+    pub final_submission: bool,
     /// 给 UI/日志的短描述。
     pub description: String,
     /// 交给子代理的任务正文（子代理没有父会话上下文）。
     pub prompt: String,
     /// agent profile 名；缺省 `general-purpose`。
     pub subagent_type: Option<String>,
+    /// Explicit package authorization for the embedded Sub-PM.
+    pub sub_pm: Option<SubPmPackage>,
     /// 是否后台执行（W-03）。
     pub run_in_background: bool,
     /// Store the child transcript so terminal runs can receive continuations.
@@ -229,6 +239,27 @@ fn parse_request(params: &Value) -> Result<TaskRequest, AgentToolError> {
         ));
     }
     Ok(TaskRequest {
+        sub_pm: params
+            .get("sub_pm")
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|_| tool_error("sub_pm requires a worker and token_budget"))
+            })
+            .transpose()?,
+        work_id: params
+            .get("work_id")
+            .map(|value| {
+                value
+                    .as_i64()
+                    .filter(|value| *value > 0)
+                    .map(WorkId)
+                    .ok_or_else(|| tool_error("work_id must be a positive integer"))
+            })
+            .transpose()?,
+        final_submission: params
+            .get("final_submission")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         description,
         prompt,
         subagent_type,
@@ -410,6 +441,15 @@ pub fn task_parameters_schema() -> Value {
         "type": "object",
         "required": ["description", "prompt", "acceptance_criteria"],
         "properties": {
+            "work_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Project PM only. At Home, pass an existing numeric Work ID to continue that assignment. Omit for a new assignment or the currently focused Work."
+            },
+            "final_submission": {
+                "type": "boolean",
+                "description": "Project PM only. Request independent host verification of the final worker against the stored acceptance criteria, after its run is saved. Defaults to true for a non-resumable general-purpose PM task with tests_passed or file_written criteria. Set false for drafts and intermediate work. A queued background task has no verdict yet."
+            },
             "description": {
                 "type": "string",
                 "description": "Short (3-5 word) description of the delegated task for logs and UI."
@@ -421,6 +461,15 @@ pub fn task_parameters_schema() -> Value {
             "subagent_type": {
                 "type": "string",
                 "description": "Agent profile name to run. Defaults to general-purpose. Built-in profiles: general-purpose (full inherited tool set for research or implementation), explore (read-only codebase search), plan (read-only implementation planning), reviewer (read-only review with severity-tagged findings). Custom profiles loaded from agent definition files are also accepted."
+            },
+            "sub_pm": {
+                "type": "object", "additionalProperties": false,
+                "description": "Project PM only. Set subagent_type to sub-pm and authorize one foreground worker with a package token budget shared by lead and worker. Use only for a separable sub-goal.",
+                "required": ["worker", "token_budget"],
+                "properties": {
+                    "worker": { "type": "string", "enum": ["explore", "reviewer", "general-purpose"] },
+                    "token_budget": { "type": "integer", "minimum": 1 }
+                }
             },
             "run_in_background": {
                 "type": "boolean",
@@ -434,7 +483,7 @@ pub fn task_parameters_schema() -> Value {
                 "type": "array",
                 "minItems": 1,
                 "items": {"type": "string"},
-                "description": "Required deterministic acceptance checks. The Worker's completion is only a submission; a failed or unverifiable criterion rejects the Work."
+                "description": "Only these deterministic forms are supported: tests_passed:<exact test command>, file_written:<relative path>, file:<relative path> exists, file:<relative path> non-empty, file:<relative path> json-valid (syntax only), file:<relative path> json-exact:<JSON> (literal, ignores whitespace outside strings), file:<relative path> csv-columns:<columns>. List only the applicable checks. Include qualitative constraints in prompt. Natural language here is unverifiable and rejects the submission."
             }
         }
     })

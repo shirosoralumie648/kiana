@@ -179,6 +179,7 @@ impl LspClient {
                         "disabledSupport": true,
                     },
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "callHierarchy": {},
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "publishDiagnostics": {
                         "versionSupport": true, "relatedInformation": true,

@@ -2,14 +2,14 @@
 //!
 //! TS 源：`packages/coding-agent/src/core/virtual-models.ts`（238 行）。
 //!
-//! **唯一实现**在 `kiana-session-core::virtual_models`（`ARCHITECTURE.md` §5 把该文件划给
+//! **唯一实现**在 `kiana-session-core::virtual_models`（`docs/wiki/reference/ARCHITECTURE.md` §5 把该文件划给
 //! `kiana-session-core`；`kiana-config` 依赖它）。本文件只做再导出，不复制任何状态或逻辑：
 //! `VIRTUAL_MODEL_API` / `VIRTUAL_MODEL_STATE_ENTRY`、`VirtualModelDefinition` / `ModelRoute`
 //! 等类型、`create_virtual_model` / `with_virtual_models` / `get_branch_selection` /
 //! `get_virtual_model_state` / `find_latest_response` 等函数都直接来自底层 crate。
 //!
 //! # 为什么这里只有再导出
-//! `ARCHITECTURE.md` §5 把虚拟模型的实现划给 `kiana-session-core`，但公开导入路径仍需要
+//! `docs/wiki/reference/ARCHITECTURE.md` §5 把虚拟模型的实现划给 `kiana-session-core`，但公开导入路径仍需要
 //! 从本 crate 的 `models` 命名空间可达。于是本文件保留一个纯再导出模块：既没有第二份状态
 //! 或实现，也不破坏既有导入路径。
 //!

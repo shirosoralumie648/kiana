@@ -23,9 +23,9 @@
 //!   **顺序**参与测试断言（`authorization_url_uses_url_search_params_encoding`），不要重排。
 //! - token 交换**不校验**响应字段：缺 `access_token`/`refresh_token` 不报错——Rust 侧用
 //!   空串表示缺失（TS 侧是 `undefined`，JSON 序列化时字段省略），缺 `expires_in` 得到
-//!   `NaN`（`expires` 随之为 `NaN`）。不要加字段校验（spec/ai-auth.md §2.10 明确 TS 无校验）。
+//!   `NaN`（`expires` 随之为 `NaN`）。不要加字段校验（docs/wiki/reference/spec/ai-auth.md §2.10 明确 TS 无校验）。
 //! - 浏览器流程在调用前就被取消时，回调服务器的 `"Login cancelled"` 会被两层回退吞掉，
-//!   流程仍会发 `auth_url` 并进入手动提示（spec/ai-auth.md §2.10 步骤 3；`login_browser`
+//!   流程仍会发 `auth_url` 并进入手动提示（docs/wiki/reference/spec/ai-auth.md §2.10 步骤 3；`login_browser`
 //!   内有对应说明）。
 //!
 //! TS: `src/auth/oauth/anthropic.ts`
@@ -187,7 +187,7 @@ async fn post_json(
 /// 使用与授权请求相同的值（browser 用回调服务器的地址，copy_code 用固定常量），否则 token 交换会失败。
 ///
 /// 请求体键顺序参与字节级比对：`grant_type`、`client_id`、`code`、`state`、`redirect_uri`、
-/// `code_verifier`（spec/ai-auth.md §2.10）。返回的 `expires` 是
+/// `code_verifier`（docs/wiki/reference/spec/ai-auth.md §2.10）。返回的 `expires` 是
 /// `now + expires_in * 1000 - EXPIRY_MARGIN_MS`，即比服务端给的时间提前 5 分钟。
 ///
 /// 失败：传输错误/非 2xx 包装成 `Token exchange request failed. ... details=...`；响应不是
@@ -297,7 +297,7 @@ async fn refresh_anthropic_token(
 /// `complete` 只把 code 原样返回：真正的 token 交换延后到
 /// `wait_for_callback_or_manual_input` 之后，让浏览器回调与手动粘贴共用同一段交换逻辑。
 ///
-/// `state` 固定为 PKCE verifier（spec/ai-auth.md §2.10：TS 把 PKCE verifier 同时用作
+/// `state` 固定为 PKCE verifier（docs/wiki/reference/spec/ai-auth.md §2.10：TS 把 PKCE verifier 同时用作
 /// `state`），HTTP 层因此也会拒绝 state 不符的迟到/伪造请求。`host` 来自
 /// `KIANA_OAUTH_CALLBACK_HOST`（模块初始化时读取一次），
 /// `redirect_host` 固定为 `localhost`（绑定 `127.0.0.1`，但让浏览器访问 `localhost`）。

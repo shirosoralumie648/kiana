@@ -1,3 +1,5 @@
+//! 管理随会话启动的诊断、目录刷新、IDE 连接和定时任务。Cron 只能从允许的配置层读取启动策略。
+
 use super::session_runtime::IdeRuntimes;
 use super::support::abort_scope_with_timeout;
 use super::support::lock_map;
@@ -72,11 +74,7 @@ pub(super) fn refresh_rpc_catalog(
     }
 }
 
-pub(super) async fn recover_interrupted_prompt(
-    app_mode: AppMode,
-    session: &AgentSession,
-    output: &Output,
-) {
+async fn recover_interrupted_prompt(app_mode: AppMode, session: &AgentSession, output: &Output) {
     // 43. 分发先前：消费 InterruptedPrompt 的 recovery continuation。
     //
     // 用户在 prompt 之后、回答之前杀掉进程时，会话尾部留下一条没有回答的 user entry。
@@ -97,12 +95,16 @@ pub(super) async fn recover_interrupted_prompt(
     }
 }
 
-pub(super) async fn maybe_start_cron(
+/// Regular sessions may resume a prompt and then run scheduled jobs. A desk
+/// or a handoff is opened for one management action and skips both.
+pub(super) async fn start_session_jobs(
     app_mode: AppMode,
+    session: &AgentSession,
     services: &AgentSessionServices,
     args: &Args,
     output: &Output,
 ) -> Option<tokio::sync::watch::Sender<bool>> {
+    recover_interrupted_prompt(app_mode, session, output).await;
     if app_mode == AppMode::Rpc || args.ephemeral {
         return None;
     }

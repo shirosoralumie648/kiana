@@ -1,0 +1,249 @@
+//! Map a request to one runtime ID. An unsupported or stale request
+//! must fail closed even if the terminal switches focus.
+use super::*;
+
+impl Events {
+    pub(super) fn dialog(&mut self, event: &Value, output: &mut Vec<Value>) {
+        let Some(id) = event["id"].as_str() else {
+            return;
+        };
+        let method = event["method"].as_str().unwrap_or_default();
+        if matches!(
+            method,
+            "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text"
+        ) {
+            return;
+        }
+        let request = if method == "permission_card" {
+            self.approval(event)
+        } else {
+            self.question(id, method, event)
+        };
+        let Some((mut packet, dialog)) = request.filter(|(_, dialog)| {
+            (self.active || matches!(dialog, Dialog::WorkerCommand) && !self.thread.is_empty())
+                && !self.pending.contains_key(id)
+        }) else {
+            output.push(cancelled(id));
+            return;
+        };
+        self.pending.insert(id.to_owned(), dialog);
+        packet["id"] = json!(id);
+        output.push(packet);
+    }
+
+    fn approval(&self, event: &Value) -> Option<(Value, Dialog)> {
+        let name = event["toolName"].as_str()?;
+        let args = &event["args"];
+        if event["worker"] == true {
+            // Worker execution belongs to its own session. Its trusted in-process
+            // broker gives us the full action without a parent tool-start event.
+            let id = event["id"].as_str()?;
+            return Some((self.command_approval(event, id)?, Dialog::WorkerCommand));
+        }
+        let (id, tool) = self.tools.iter().find(|(id, tool)| {
+            tool.name.eq_ignore_ascii_case(name)
+                && tool.args == *args
+                && !self
+                    .pending
+                    .values()
+                    .any(|d| matches!(d,Dialog::Approval(pending) if pending == *id))
+        })?;
+        let reason = &event["decisionReason"];
+        let request = match tool.item["type"].as_str()? {
+            "commandExecution" => self.command_approval(event, id)?,
+            "fileChange" => self.notification(
+                "item/fileChange/requestApproval",
+                json!({
+                    "itemId":id,"startedAtMs":now_ms(),"reason":reason
+                }),
+            ),
+            _ => return None,
+        };
+        Some((request, Dialog::Approval(id.to_owned())))
+    }
+
+    fn command_approval(&self, event: &Value, id: &str) -> Option<Value> {
+        // Never infer a command from the legacy select title. It is truncated.
+        let command = shell_command(event["toolName"].as_str()?, &event["args"])?;
+        let cwd = event["cwd"].as_str().filter(|cwd| !cwd.is_empty())?;
+        let decisions = if event["dangerous"] == true {
+            ["decline", "accept"]
+        } else {
+            ["accept", "decline"]
+        };
+        Some(self.notification(
+            "item/commandExecution/requestApproval",
+            json!({
+                "kind":"command","itemId":id,"startedAtMs":now_ms(),"command":command,
+                "commandActions":[{"type":"unknown","command":command}],
+                "cwd":cwd,"reason":event["decisionReason"],
+                "environmentId":null,"availableDecisions":decisions
+            }),
+        ))
+    }
+
+    fn question(&self, id: &str, method: &str, event: &Value) -> Option<(Value, Dialog)> {
+        let (questions, choice) = if method == "ask_user" {
+            let prompts = event["questions"].as_array().filter(|q| !q.is_empty())?;
+            let mut questions = Vec::new();
+            for (index, prompt) in prompts.iter().enumerate() {
+                let mut options = Vec::new();
+                for option in prompt["options"].as_array()? {
+                    options.push(json!({"label":option["label"].as_str()?,
+                        "description":option["description"].as_str().unwrap_or_default()}));
+                }
+                questions.push(
+                    json!({"id":index.to_string(),"header":prompt["header"].as_str()?,
+                    "question":prompt["question"].as_str()?,"isOther":true,"isSecret":false,
+                    "options":options}),
+                );
+            }
+            (questions, Dialog::Questions(prompts.clone()))
+        } else {
+            let mut prompt = event["title"].as_str()?.to_string();
+            let (labels, choice) = match method {
+                "select" if !prompt.starts_with("Permission required\n") => {
+                    let labels = event["options"].as_array()?.clone();
+                    (labels.clone(), Dialog::Select(labels))
+                }
+                "confirm" => {
+                    if let Some(message) = event["message"].as_str() {
+                        prompt.push('\n');
+                        prompt.push_str(message);
+                    }
+                    (vec![json!("No"), json!("Yes")], Dialog::Confirm)
+                }
+                "input" | "editor" => (Vec::new(), Dialog::Input),
+                _ => return None,
+            };
+            let options = labels
+                .into_iter()
+                .map(|label| json!({"label":label,"description":""}))
+                .collect::<Vec<_>>();
+            (
+                vec![
+                    json!({"id":"0","header":"Kiana","question":prompt,"isOther":options.is_empty(),
+                "isSecret":false,"options":(!options.is_empty()).then_some(options)}),
+                ],
+                choice,
+            )
+        };
+        let packet = self.notification(
+            "item/tool/requestUserInput",
+            json!({
+                "itemId":id,"questions":questions,"isBlocking":true,"autoResolutionMs":null
+            }),
+        );
+        Some((packet, choice))
+    }
+
+    pub(crate) fn answer(&mut self, response: &Value) -> Option<Value> {
+        let id = response["id"].as_str()?;
+        let dialog = self.pending.remove(id)?;
+        let result = &response["result"];
+        let answers = &result["answers"];
+        let first = &answers["0"]["answers"][0];
+        let mut reply = json!({"id":id,"type":"extension_ui_response"});
+        let valid = response.get("error").is_none();
+        if valid
+            && result["decision"] == "decline"
+            && matches!(&dialog, Dialog::WorkerCommand | Dialog::Approval(_))
+            && let Some(reason) = result["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if let Dialog::Approval(tool_id) = &dialog
+                && let Some(tool) = self.tools.get_mut(tool_id)
+            {
+                tool.declined = true;
+            }
+            reply["value"] = json!("Reject");
+            reply["reason"] = json!(reason);
+            return Some(reply);
+        }
+        match dialog {
+            Dialog::WorkerCommand if valid && result["decision"] == "accept" => {
+                reply["value"] = json!("Allow once");
+            }
+            Dialog::Approval(tool_id) => {
+                // Session-wide decisions and persistent policy changes cannot
+                // be represented by this one-shot approval.
+                let accepted = valid && result["decision"] == "accept";
+                if let Some(tool) = self.tools.get_mut(&tool_id) {
+                    tool.declined |= !accepted;
+                    if accepted {
+                        reply["value"] = json!("Allow once");
+                        return Some(reply);
+                    }
+                }
+                return Some(cancelled(id));
+            }
+            Dialog::Questions(prompts) if valid => {
+                let Some(values) = translate_answers(&prompts, answers) else {
+                    return Some(cancelled(id));
+                };
+                reply["value"] = json!(values);
+            }
+            Dialog::Confirm if valid && (first == "Yes" || first == "No") => {
+                reply["confirmed"] = json!(first == "Yes")
+            }
+            Dialog::Select(labels) if valid && labels.contains(first) => {
+                reply["value"] = first.clone()
+            }
+            Dialog::Input if valid && first.is_string() => {
+                reply["value"] = json!(user_text(first.as_str()?))
+            }
+            _ => return Some(cancelled(id)),
+        }
+        Some(reply)
+    }
+}
+
+// Both terminal clients prefix freeform answers and option notes.
+fn user_text(value: &str) -> &str {
+    value.strip_prefix("user_note: ").unwrap_or(value)
+}
+
+pub(super) fn translate_answers(prompts: &[Value], answers: &Value) -> Option<Vec<Value>> {
+    prompts
+        .iter()
+        .enumerate()
+        .map(|(index, prompt)| {
+            let values = answers[index.to_string()]["answers"].as_array()?;
+            if values.is_empty() {
+                return None;
+            }
+            let mut selected = Vec::new();
+            let mut other = None;
+            for value in values {
+                let text = value.as_str().filter(|s| !s.trim().is_empty())?;
+                if let Some(i) = prompt["options"]
+                    .as_array()?
+                    .iter()
+                    .position(|o| o["label"] == text)
+                {
+                    if !selected.contains(&i) {
+                        selected.push(i);
+                    }
+                } else if text == "None of the above" && values.len() > 1 {
+                    // The actual freeform answer follows the synthetic label.
+                    continue;
+                } else if other.replace(user_text(text)).is_some() {
+                    return None;
+                }
+            }
+            if selected.len() + usize::from(other.is_some()) > 1 && prompt["multiSelect"] != true {
+                // A comment on a single selection is not a second choice.
+                if selected.len() != 1 || !values.last()?.as_str()?.starts_with("user_note: ") {
+                    return None;
+                }
+                other = None;
+            }
+            if selected.is_empty() && other.is_none_or(|s| s.trim().is_empty()) {
+                return None;
+            }
+            Some(json!({"selectedIndices":selected,"other":other}))
+        })
+        .collect()
+}

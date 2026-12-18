@@ -8,7 +8,7 @@
 //! export function watchWithErrorHandler(path, listener, onError): FSWatcher | null;
 //! ```
 //!
-//! `fs.watch` → `notify` 8.2.1（`ARCHITECTURE.md` §4.12 / `spec/ca-cli.md` §2.21.9）：
+//! `fs.watch` → `notify` 8.2.1（`docs/wiki/reference/ARCHITECTURE.md` §4.12 / `docs/wiki/reference/spec/ca-cli.md` §2.21.9）：
 //!
 //! - `watch(path, listener)` 的**同步**抛错（路径不存在、权限等）→ 调用 `onError()` 并返回
 //!   `null`；`RecommendedWatcher::new` 失败或 `watch(path)` 失败都走这条路径；

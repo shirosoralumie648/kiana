@@ -1,3 +1,5 @@
+//! 按循环检测器类型生成干预提示，分别引导模型停止重复动作或尝试可核验的替代步骤。
+
 use super::LoopDetectorKind;
 
 impl LoopDetectorKind {

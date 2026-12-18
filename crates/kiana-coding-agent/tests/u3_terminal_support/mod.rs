@@ -208,7 +208,7 @@ impl Terminal {
 
     pub fn first_frame(&mut self) -> Duration {
         let received = self.wait_for("first complete composer frame", |output| {
-            frames(output).any(|frame| frame.contains(MODEL) && frame.contains("Type a message"))
+            frames(output).any(|frame| frame.contains(MODEL) && frame.contains("描述任务或提问"))
         });
         received.duration_since(self.started)
     }
@@ -223,7 +223,7 @@ impl Terminal {
     }
 
     pub fn quit(mut self) {
-        self.submit("/quit");
+        self.send("\x1b[200~/quit\x1b[201~\r");
         let deadline = Instant::now() + IO_TIMEOUT;
         while self.read_until(deadline) {}
         loop {

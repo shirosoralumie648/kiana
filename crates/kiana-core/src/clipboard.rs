@@ -22,7 +22,7 @@
 //!
 //! # 原生剪贴板
 //!
-//! 原生剪贴板走 `crate::native::get_native_clipboard()`（`ARCHITECTURE.md` §8 第 17 条）：
+//! 原生剪贴板走 `crate::native::get_native_clipboard()`（`docs/wiki/reference/ARCHITECTURE.md` §8 第 17 条）：
 //! 三态 [`ClipboardValue`] 的 `Unavailable`（TS `undefined`）/ `Empty`（`null`）/
 //! `Value` 必须保留，`Unavailable` 与 `Empty` 的区分决定失败文案与回退路径。
 //!

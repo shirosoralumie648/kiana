@@ -13,7 +13,7 @@
 //!   只能在 `Client` 级配置，因此使用 `http_dispatcher` 提供的同代理/TLS 配置、
 //!   `Policy::none()` 专用 client；下载走进程级共享 client（跟随重定向）。
 //! - 解压**调用外部命令**（tar/unzip/tar.exe/PowerShell `Expand-Archive`），命令与参数固定；
-//!   **不引入** tar/zip crate（`spec/ca-tools-compaction-export.md` §2.28.9）。
+//!   **不引入** tar/zip crate（`docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.28.9）。
 //! - `ensureTool` 的 info/warning 文案、离线/Android/unsupported 分支与错误 cause 链逐字。
 //!
 //! ## 与 TS 的已知差异
@@ -60,7 +60,7 @@
 //!   （`tools-manager.ts` 第 93–98 行）说明匿名 API 配额是每 IP 每小时 60 次，共享出口
 //!   （企业代理、CI）会把它耗尽；release 页面端点没有配额，且与二进制下载同源。
 //! - 解压调用外部 `tar`/`unzip`/`powershell.exe`，而不是引入 tar/zip crate：TS 就是这样做的
-//!   （`spec/ca-tools-compaction-export.md` §2.28.9），Rust 保持同一行为。代价是宿主机缺少这些
+//!   （`docs/wiki/reference/spec/ca-tools-compaction-export.md` §2.28.9），Rust 保持同一行为。代价是宿主机缺少这些
 //!   命令时安装失败：命令根本启动不了（`Command::output()` 返回 `Err`，如命令不在 PATH 上）
 //!   时文案是 `spawnSync <cmd> <errno>`（命令不存在时 errno 为 `ENOENT`，见
 //!   `format_spawn_sync_error`）；只有命令启动成功但退出非 0 时，文案才带它的
@@ -1130,7 +1130,7 @@ async fn download_tool(tool: &str, env: &ToolsManagerEnv) -> Result<String, Down
 
 /// `ensureTool(tool, onStatus?)`：确保工具可用（必要时下载），返回路径或 `None`。
 ///
-/// 状态文案逐字（见 `spec/ca-cli.md` §2.21.31 / §2.28.9）。
+/// 状态文案逐字（见 `docs/wiki/reference/spec/ca-cli.md` §2.21.31 / §2.28.9）。
 ///
 /// 返回 `Some(path)` 表示本地 bin 或 PATH 上已有可用命令（也可能是本次刚安装的）；`None`
 /// 表示不可用——未知工具、离线、Android、平台/架构不支持、下载失败都会返回 `None`，本函数

@@ -660,9 +660,12 @@ const PANELS: [ThemeToken; 7] = [
     ThemeToken::CustomMessageBg,
 ];
 
-/// 终端背景未知时，这两个面板使用反显来保持可辨识。
+/// 终端背景未知时，选中与搜索面板使用反显来保持可辨识。
 pub(crate) fn reverses_without_background(color: ThemeBg) -> bool {
-    matches!(color, ThemeBg::SelectedBg | ThemeBg::SearchMatchBg)
+    matches!(
+        color,
+        ThemeBg::SelectedBg | ThemeBg::SearchMatchBg | ThemeBg::RadianceBrandTintBg
+    )
 }
 
 /// TS: `THINKING`。
@@ -1087,7 +1090,8 @@ pub struct SystemThemeInput {
 
 /// TS: `SystemThemeColors`。
 ///
-/// `colors` 恰好 56 项，顺序与 `TOKEN_FAMILIES` 一致；`dim` 只由无背景的退化路径填充。
+/// `colors` 包含 56 个旧 token（顺序与 `TOKEN_FAMILIES` 一致）及追加的 14 个 Radiance token；
+/// 8 个驾驶舱 token 由 `create_system_theme()` 经常规 fallback 补全。`dim` 只由无背景的退化路径填充。
 #[derive(Debug, Clone)]
 pub struct SystemThemeColors {
     /// Hex 颜色、ANSI 调色板索引，或 `""`（终端默认）。
@@ -1585,12 +1589,16 @@ pub fn generate_system_theme_colors(input: &SystemThemeInput) -> SystemThemeColo
             );
         }
     }
+    radiance::insert_system_radiance_tokens(&mut result, &solved, background);
     SystemThemeColors {
         colors: result,
         dim: Vec::new(),
         appearance: Some(appearance),
     }
 }
+
+#[path = "system_theme/radiance.rs"]
+mod radiance;
 
 /// 终端什么都没上报时的颜色：ANSI 索引 0-15 + 终端默认色。
 ///
@@ -1627,6 +1635,37 @@ fn indexed_colors(saturation: f64, appearance: Option<TerminalColorScheme>) -> S
             dim.push(color);
         }
     }
+    let indexed_or_default = |slot: u8| {
+        if saturation > 0.0 {
+            ThemeColorValue::Index(slot)
+        } else {
+            ThemeColorValue::Str(String::new())
+        }
+    };
+    for bg in [
+        ThemeToken::RadianceCanvasBg,
+        ThemeToken::RadianceSurfaceBg,
+        ThemeToken::RadianceSurfaceMutedBg,
+        ThemeToken::RadianceBrandTintBg,
+    ] {
+        colors.insert(bg, ThemeColorValue::Str(String::new()));
+    }
+    colors.insert(ThemeToken::RadianceBrand, indexed_or_default(4));
+    colors.insert(ThemeToken::RadianceSky, indexed_or_default(6));
+    colors.insert(ThemeToken::RadianceAgent, indexed_or_default(5));
+    colors.insert(
+        ThemeToken::RadianceTextSecondary,
+        ThemeColorValue::Str(String::new()),
+    );
+    colors.insert(ThemeToken::RadianceBorderInteractive, indexed_or_default(5));
+    colors.insert(
+        ThemeToken::RadianceOnBrand,
+        ThemeColorValue::Str(String::new()),
+    );
+    colors.insert(ThemeToken::RadianceGradientStart, indexed_or_default(5));
+    colors.insert(ThemeToken::RadianceGradientMid1, indexed_or_default(4));
+    colors.insert(ThemeToken::RadianceGradientMid2, indexed_or_default(6));
+    colors.insert(ThemeToken::RadianceGradientEnd, indexed_or_default(2));
     SystemThemeColors {
         colors,
         dim,
@@ -1635,119 +1674,5 @@ fn indexed_colors(saturation: f64, appearance: Option<TerminalColorScheme>) -> S
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rgb(hex: &str) -> RgbColor {
-        color_to_rgb(crate::parse_color(hex).expect("valid hex"))
-    }
-
-    #[test]
-    fn wcag_contrast_matches_the_reference_values() {
-        assert!((wcag_contrast(rgb("#000000"), rgb("#ffffff")) - 21.0).abs() < 1e-9);
-        assert!((wcag_contrast(rgb("#ffffff"), rgb("#ffffff")) - 1.0).abs() < 1e-9);
-        // #777777 与白色约 4.48:1（TS 参照实现给出 4.4783…）。
-        let contrast = wcag_contrast(rgb("#777777"), rgb("#ffffff"));
-        assert!((contrast - 4.478_089).abs() < 1e-3, "{contrast}");
-    }
-
-    #[test]
-    fn terminal_appearance_prefers_the_reported_foreground_direction() {
-        let background = RgbColor {
-            r: 118,
-            g: 118,
-            b: 118,
-        };
-        assert_eq!(
-            terminal_appearance(background, None),
-            TerminalColorScheme::Light
-        );
-        assert_eq!(
-            terminal_appearance(
-                background,
-                Some(RgbColor {
-                    r: 255,
-                    g: 255,
-                    b: 255
-                })
-            ),
-            TerminalColorScheme::Dark
-        );
-        // 中灰上白字达不到 4.5:1，退回对比度比较。
-        let mid_gray = RgbColor {
-            r: 128,
-            g: 128,
-            b: 128,
-        };
-        assert_eq!(
-            terminal_appearance(
-                mid_gray,
-                Some(RgbColor {
-                    r: 255,
-                    g: 255,
-                    b: 255
-                })
-            ),
-            TerminalColorScheme::Light
-        );
-    }
-
-    #[test]
-    fn solve_order_is_a_depth_first_post_order() {
-        let order = solve_order();
-        assert_eq!(order.len(), 56);
-        // 每个 surface 都在它自己的规则之前被 push；`scrollbarTrack` 在 `scrollbarThumb` 前。
-        let track = order.iter().position(|t| *t == ThemeToken::ScrollbarTrack);
-        let thumb = order.iter().position(|t| *t == ThemeToken::ScrollbarThumb);
-        assert!(track < thumb);
-        let background_panels: Vec<usize> = PANELS
-            .iter()
-            .map(|token| order.iter().position(|t| t == token).expect("panel solved"))
-            .collect();
-        let text = order
-            .iter()
-            .position(|t| *t == ThemeToken::Text)
-            .expect("text");
-        assert!(background_panels.iter().all(|index| *index < text));
-        // All 56 legacy tokens participate in the solver.
-        for token in &ThemeToken::ALL[..56] {
-            assert!(order.contains(token), "{token} missing from SOLVE_ORDER");
-        }
-    }
-
-    #[test]
-    fn indexed_colors_cover_the_legacy_tokens() {
-        let generated = generate_system_theme_colors(&SystemThemeInput {
-            appearance_hint: Some(TerminalColorScheme::Light),
-            ..Default::default()
-        });
-        assert_eq!(generated.colors.len(), 56);
-        assert_eq!(generated.appearance, Some(TerminalColorScheme::Light));
-        assert_eq!(
-            generated.colors.get(&ThemeToken::Error),
-            Some(&ThemeColorValue::Index(1))
-        );
-        assert_eq!(
-            generated.colors.get(&ThemeToken::UserMessageBg),
-            Some(&ThemeColorValue::Str(String::new()))
-        );
-        assert!(generated.dim.contains(&ThemeColor::Muted));
-        assert!(!generated.dim.contains(&ThemeColor::Text));
-        // 零饱和度：非中性 token 也退回终端默认色。
-        let grayscale = generate_system_theme_colors(&SystemThemeInput {
-            saturation: Some(0.0),
-            ..Default::default()
-        });
-        assert_eq!(
-            grayscale.colors.get(&ThemeToken::Error),
-            Some(&ThemeColorValue::Str(String::new()))
-        );
-        // 调色板长度不是 16 时按“没有调色板”处理。
-        let short_palette = generate_system_theme_colors(&SystemThemeInput {
-            background: Some(rgb("#1e1e1e")),
-            palette: Some(vec![rgb("#000000")]),
-            ..Default::default()
-        });
-        assert!(short_palette.colors.contains_key(&ThemeToken::Accent));
-    }
-}
+#[path = "system_theme/tests.rs"]
+mod tests;

@@ -148,7 +148,7 @@ pub trait Component {
     /// `Some(LayoutNode)`，其余返回 `None`。
     ///
     /// 每次调用都应**重新构造**节点（TS 的节点是即时视图，不是缓存对象）。见
-    /// `spec/tui-components.md` §5.1 与 `spec/tui-core.md` §2.1。
+    /// `docs/wiki/reference/spec/tui-components.md` §5.1 与 `docs/wiki/reference/spec/tui-core.md` §2.1。
     fn layout_node(&self) -> Option<crate::layout_node::LayoutNode> {
         None
     }

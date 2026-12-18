@@ -1,6 +1,7 @@
 //! Persist fleet lifecycle, configuration, mail and tasks with durable checkpoints.
 
-use std::fs::{self, File, OpenOptions};
+use crate::work_engine::storage::{WorkLease, try_lease};
+use std::fs;
 use std::path::Path;
 
 use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
@@ -17,7 +18,7 @@ pub(super) struct Durability {
     run_id: String,
     revision: u64,
     error: Option<String>,
-    pub(super) lease: Rc<File>,
+    pub(super) lease: Rc<WorkLease>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -32,6 +33,8 @@ struct Checkpoint {
 #[derive(Deserialize, Serialize)]
 struct SavedAgent {
     snapshot: AgentSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<activity::Binding>,
     request: SpawnRequest,
     role: RoleDefinition,
     config: AgentConfiguration,
@@ -43,6 +46,52 @@ struct SavedAgent {
 }
 
 impl Fleet {
+    /// Inspect saved dispatch evidence without acquiring a writer lease,
+    /// adopting a worktree, or resuming an interrupted agent.
+    pub(crate) fn saved_workflow_activity(
+        directory: &Path,
+        durable_id: &str,
+        workspace: &Path,
+        run: &str,
+        work: Option<&crate::work_d0::WorkUid>,
+    ) -> Result<WorkflowActivity, FleetError> {
+        let path = directory.join("fleet");
+        if !path.try_exists()? {
+            return Ok(WorkflowActivity::default());
+        }
+        let store = WorkflowCheckpointStore::new(path);
+        let Some(record) = store.load(durable_id, NODE).map_err(durable_error)? else {
+            return Ok(WorkflowActivity::default());
+        };
+        let checkpoint: Checkpoint =
+            serde_json::from_value(record.artifact).map_err(durable_error)?;
+        if checkpoint.version != VERSION || checkpoint.workspace != workspace {
+            return Err(durable_error(
+                "checkpoint version or owning workspace does not match",
+            ));
+        }
+        Ok(WorkflowActivity::recent(
+            checkpoint.agents.into_iter().filter_map(|row| {
+                let binding = row.binding?;
+                let mut snapshot = row.snapshot;
+                if snapshot.work_uid != row.request.work_uid
+                    || !binding.matches(run, work, snapshot.work_uid.as_ref())
+                {
+                    return None;
+                }
+                if !snapshot.status.is_terminal() {
+                    snapshot.status = AgentStatus::Paused;
+                    snapshot.needs_approval = false;
+                }
+                Some(binding.project(
+                    snapshot,
+                    row.config.max_budget_usd,
+                    binding.requests.clone(),
+                ))
+            }),
+        ))
+    }
+
     /// Attach a host-owned checkpoint directory before spawning agents. A previous
     /// process's in-flight agents reopen paused and resume only on explicit request.
     pub fn attach_durable(&self, directory: &Path, run_id: &str) -> Result<(), FleetError> {
@@ -64,13 +113,7 @@ impl Fleet {
         }
         let directory = directory.join("fleet");
         fs::create_dir_all(&directory)?;
-        let lease = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(format!("{run_id}.lease")))?;
-        lease.try_lock().map_err(durable_error)?;
+        let lease = try_lease(&directory.join(format!("{run_id}.lease"))).map_err(durable_error)?;
         let store = WorkflowCheckpointStore::new(directory);
         let mut revision = 0;
         if let Some(record) = store.load(run_id, NODE).map_err(durable_error)? {
@@ -122,7 +165,7 @@ impl Fleet {
                 .entries
                 .borrow()
                 .values()
-                .map(SavedAgent::capture)
+                .map(|entry| SavedAgent::capture(entry, self))
                 .collect(),
             tasks: self.0.tasks.list(),
             audit: self.audit(),
@@ -164,11 +207,18 @@ impl Fleet {
 }
 
 impl SavedAgent {
-    fn capture(entry: &AgentEntry) -> Self {
+    fn capture(entry: &AgentEntry, fleet: &Fleet) -> Self {
         let snapshot = entry.snapshot();
         let state = entry.state.borrow();
+        let mut binding = state.binding.clone();
+        if let Some(binding) = binding.as_mut()
+            && let Some(requests) = fleet.requests(snapshot.agent_id)
+        {
+            binding.requests = Some(requests);
+        }
         Self {
             snapshot,
+            binding,
             request: state.request.clone(),
             role: state.role.clone(),
             config: state.prepared.config.clone(),
@@ -182,6 +232,11 @@ impl SavedAgent {
 
     fn restore(self, root: &Path, authority: &FleetAuthority) -> Result<AgentEntry, FleetError> {
         let snapshot = self.snapshot;
+        if snapshot.work_uid != self.request.work_uid {
+            return Err(FleetError::Invalid(
+                "Restored worker and request disagree about their Work.".into(),
+            ));
+        }
         let had_worktree = snapshot.worktree.is_some();
         let workspace = match snapshot.worktree {
             Some(path) if path.exists() => {
@@ -208,6 +263,8 @@ impl SavedAgent {
             root,
         );
         let mut state = entry.state.borrow_mut();
+        state.restored = true;
+        state.binding = self.binding;
         state.revision = snapshot.agent_revision;
         state.tokens = snapshot.tokens;
         state.cost = snapshot.cost_usd;

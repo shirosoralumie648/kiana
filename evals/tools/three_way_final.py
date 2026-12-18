@@ -23,7 +23,7 @@ import analyze as ablation  # seal_formal adds the registered ablation suite to 
 
 SCHEMA = 'kiana-three-way-final-v1'
 REGISTRATION = seal_formal.ABLATION / 'registration.json'
-LOGS = Path(__file__).resolve().parents[2] / 'docs/plans/logs'
+LOGS = Path(__file__).resolve().parents[2] / 'target/kiana-eval-reports'
 SUPPLEMENTS = {
     '三方联通、配置与评测日志': '2026-12-01-three-way-eval.md',
     '校准任务与独立分母': 'three-way-calibration-live.md',

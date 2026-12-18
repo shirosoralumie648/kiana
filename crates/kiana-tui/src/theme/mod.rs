@@ -37,8 +37,8 @@
 //!   序列，渲染热路径只做查表与拼接。`fg`/`bg` 在主题缺少某个 token 时退化为终端默认
 //!   色（只在绕过校验器构造出不完整主题时出现）；需要 TS 的
 //!   `Unknown theme color: {token}` 报错时用 `try_fg`/`try_bg`。
-//! - [`ThemeToken`] / [`ThemeColor`] / [`ThemeBg`]：64 个 token 与它们的 slot（前景/
-//!   背景）。颜色槽不能混用；前 56 项顺序冻结，对应 [`ThemeToken::ALL`]/[`THEME_TOKENS`]
+//! - [`ThemeToken`] / [`ThemeColor`] / [`ThemeBg`]：78 个 token（56 旧 + 8 驾驶舱 + 14 Radiance）
+//!   与它们的 slot（前景/背景）。颜色槽不能混用；前 56 项顺序冻结，对应 [`ThemeToken::ALL`]/[`THEME_TOKENS`]
 //!   的下标基准，也是对外发布 JSON Schema 的属性顺序。它**不**决定主题文件键序（内置
 //!   文件只是大体一致，校验也不要求），也不保证 [`Theme::colors`] 与导出 CSS 的顺序——
 //!   后两者沿用主题文档 `colors` 的相对顺序，且构造时全部前景 token 排在背景 token 之前。
@@ -102,7 +102,7 @@
 //! 5. `theme_controller`：交互式会话中的主题设置与终端颜色绑定；
 //! 6. [`index`]：`kiana_tui::theme` 的导出表。
 pub mod assets;
-mod color_mode;
+pub(crate) mod color_mode;
 pub mod index;
 pub mod system_theme;
 // Keep the theme implementation module public alongside the theme index.

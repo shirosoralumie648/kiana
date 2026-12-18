@@ -1,0 +1,443 @@
+# 验证矩阵与产品验收
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
+| 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
+| 最后核对 | 2026-12-18，核对 Agent 和 Work 的账号模型目录与请求观测 |
+| 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
+
+## 原生团队工作台
+
+[使用示例](user/work-teams.md)与[架构和验收边界](16-work-teams.md)使用同一组入口。用当前源码构建，保证浏览器测试读取二进制内嵌的页面。`KIANA_PLAYWRIGHT` 指向本机安装的 Playwright 模块入口，`KIANA_CHROME` 可以指定 Chromium 兼容程序。缺少 Playwright 时浏览器用例会显示跳过，不能计为通过。旧版个人工作台的本机频道测试还会从相邻目录 `../kiana-cloud` 读取服务代码，可用 `KIANA_CLOUD_DIR` 更改。运行隔离试验需要 Linux、bubblewrap 和系统 pytest。
+
+```bash
+cargo check --locked --workspace --all-targets
+cargo test --locked -p kiana-resources --lib --test system_prompt_modes
+cargo test --locked -p kiana-session --lib
+cargo test --locked -p kiana-session --test task_tool --test acceptance
+cargo test --locked -p kiana-session --test subagent_read_scope --test subagent_nested_authz --test subagent_work_graph --test work_context_projection --test pm_v2_m0_hardening
+cargo test --locked -p kiana-server --lib
+cargo test --locked -p kiana-coding-agent --lib
+cargo test --locked -p kiana-coding-agent --test personal_home --test work_product_cli --test cli_smoke --test work_matrix_scripts --test u3_terminal
+build_dir=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+export KIANA_TEST_BIN="$build_dir/debug/kiana"
+python3 scripts/test_agent_tui.py
+python3 scripts/test_interaction_tui.py
+python3 scripts/test_terminal_mouse.py
+python3 scripts/test_model_catalog.py
+python3 scripts/test_work_navigation_tui.py
+python3 scripts/test_work_team_tui.py
+node --test --test-concurrency=2 scripts/test_work_team*.mjs
+node --test --test-concurrency=2 scripts/test_personal_desk_*.mjs
+python3 scripts/test_personal_desk_probe.py
+node --test desktop/test/*.js
+```
+
+终端脚本通过 POSIX 伪终端操控编译后的 Kiana，覆盖原生 Agent、个人 PM 会话和团队工作台。鼠标回归根据最后一帧中可见标签的显示列发送按下、松开和滚轮报告，检查弹窗、审批、缩放、选字及键盘回退。端到端脚本使用临时档案和回环流式接口。它们验证工作流实际调用、权限隔离、项目现场文件写入与独立验收、重启、带教、显式分享、跨界面同步和产物复用。模型回答为可重复的测试数据，不能据此推断在线模型的推理质量。下节的历史模型试验与这些功能检查分开记录。
+
+[交互回归](../../scripts/test_interaction_tui.py)使用可暂停的本机流式服务，核对实际收到的消息、顺序和次数。覆盖 Agent 回合结束时的快速发送、补充与排队、切换和分支、文件补全、本地 Git 差异面板的范围切换与草稿保留、单项工具展开，以及 Work 的回复预览、跨栏目草稿隔离、停止和服务拒绝时的恢复。两套界面都验证一次连续排入 16 条消息后，逐条发送且保留另一份草稿。小窗口检查在 36 列、10 行下核对输入框、队列、停止按钮和回复是否同时可见。
+
+### 账号模型目录与请求观测
+
+[模型目录脚本](../../scripts/test_model_catalog.py)使用独立账号目录和本机 HTTP 服务。检查启动、重启、切换密钥、离线恢复、强制刷新及列表为空时的界面。配置示例取自[模型与渠道](user/models-and-providers.md)，执行时将网关地址换成本机地址。验证请求时，分别检查实际访问的路径、档位和工具字段，以及收到回答后显示的用量和推理记录。只查看列表或模型详情时，生成请求数应为零。
+
+[运行时测试](../../crates/kiana-config/tests/gateway_model_catalog.rs)另行验证分页、缓存条件请求、认证失败和凭据切换期间迟到的响应。[Host 测试](../../crates/kiana-host/tests/http_models.rs)通过回环服务核对配置和预检。可独立运行以下两组。
+
+```bash
+cargo test --locked -p kiana-config --test gateway_model_catalog --test model_resolver
+cargo test --locked -p kiana-host --test http_models
+```
+
+### PMP 组队与工作包验收
+
+[分工测试](../../scripts/test_work_team_pmp.mjs)使用临时档案、回环流式模型和实际的 Work 进程。测试应覆盖以下行为。
+
+1. 不调用模型也能手动建立团队、列出管理技能和查看分工。单人交付没有额外汇总，多个贡献者只选一个已有成员汇总。
+2. 主 PM 和 Sub-PM 分别提出新组与同级交付。两轮建议都必须先保存，检查启动次数为零。重新打开工作台后可以核对并采用有效建议。
+3. 退回一项时，只重做这项和受影响的合并交付。工作包简报只含相邻交接，不能修改团队。交付版本变化后旧简报显示过期。
+4. 替换人员时核对资料数量、在手数量和下游自动评审独立性。开发者还可运行 `cargo test --locked -p kiana-session --lib staffing_tests`。
+5. [项目委派测试](../../crates/kiana-session/tests/task_tool.rs)核对上报中的 `teamProposal` 保留原工作编号，且不会启动 Worker。浏览器和终端用例覆盖从分工列表定位到步骤，再追问和确认交付。
+6. 明确选择补充条件时只带入关联的分工，保留独立新请求草稿。删除关联记录后不采纳在途答复。终端与手机确认窗口都可核对直接上游的验收清单，不能出现间接输入的标准。
+7. 既有项目交付可在派工前补充并行方案输入。只向项目交出用户批准的版本，保留原权限和本机独立验收，最终报告不能带出执行者私聊。
+8. `work_context_projection` 用原有 6,800 token 窗口验证两条短请求确实发送，溢出压缩仍然只带入当前工作。
+9. 在浏览器里按住保存后的刷新请求，切换到 Agent Flow，再放行刷新。页面应留在流程编辑入口。保存中按 Esc 打开下一份草稿，原请求完成时不得关闭新草稿。
+10. `team flat --stdin` 只接受一份经过核对的分工对象。空输入、超长输入、重复字段、无效 UTF-8、拼接的对象和夹带项目授权的字段都不得写入团队。分工摘要列出的查询命令应能直接读到相应步骤。
+11. 用六份独立交付填满四个并发名额。暂停后完成前四份，另两位等待恢复，汇总人等待两份输入。恢复后六份交付各执行一次，汇总请求收到六份内容和验收标准，最终交给用户确认。
+
+### 2026-12-16 组队与协作复核
+
+本次在 `integration-hardening` 的本地工作区分组验证。起点为 `2f2943d6e33ed6531c672db5e6d60bfac4851493` 及已有的未提交改动。环境为 Linux x86_64、Rust 1.99.1、Node.js 26.12.1、Python 3.10.12、Chrome 158、Playwright 1.65.2。表中每组只计一次，不叠加定位问题时的重跑。
+
+| 检查范围 | 结果 |
+| --- | --- |
+| 内置技能和提示词 | 4 份 `SKILL.md` 通过格式校验。资源库 173 项、系统提示词模式 7 项通过 |
+| Rust 单元测试 | 会话 554 项、服务端 99 项、CLI 266 项通过。另将默认跳过的 4 项手动选择器测试分别置于临时伪终端，打开并退出，均通过 |
+| Rust 集成测试 | 项目验收、子代理和上下文 63 项，个人工作台及 CLI 44 项通过 |
+| 原生团队操作 | 终端 15 项，团队 API 和浏览器 29 项通过。包含六人暂停和恢复、390 像素宽的浏览器视口 |
+| 相关功能回归 | 个人工作台 58 项、探针脚本 15 项、编辑器扩展 9 项通过 |
+
+复核中，采用成员带教建议后立刻切页，较晚结束的刷新曾把用户带回成员页。用延迟响应稳定复现后，工作台改为只在原页面仍有效时执行跳转。对保存分工期间新开的草稿也做了相同检查。两项都用真实浏览器和回环请求验证，不依赖固定的延时。
+
+主 PM 组队、Sub-PM 补人、工作包简报和团队助理的实际模型请求分别使用 2、4、2、2 份详细技能。普通成员单聊和无评审的文字交付均为零。逐项核对技能标识和可用工具，确认同一份技能不会重复装入。项目里日常 PM 只用每份技能的第一条操作规则。用相同短消息和工具声明对照估算，四份全文增加约 664 token，改用简短规则后增加约 114 token。数值来自本机的请求预算估算器，随提示词和工具定义变化，不代表模型账单。
+
+用临时空档案导入[用户手册中的分工示例](user/work-teams.md#导入分工建议)，得到两个成员和一个汇总步骤，模型请求和任务数均为零。另用伪终端确认 `--stdin` 不会停下来等人打字。同一份有效 JSON 补空格到 65,536 字节时能保存，多一个字节就拒绝。无效输入不会回显正文或创建团队文件。
+
+项目回归在临时仓库里检查了已有方案的两项补充输入。用户确认前没有工单，项目接到用户改写的方案后，按授权写出 `release.json` 并独立核对 JSON 内容。该实验使用回环服务的固定回答，覆盖派工、权限和交接行为。它没有衡量真实模型的选人质量，也没有使用实体手机。
+
+### 2026-12-15 本机复核
+
+Linux x86_64，Rust 1.99.1、Node.js 26.12.1、Python 3.10.12。在 `integration-hardening` 分支的工作区分组运行，基线为 `2f2943d6e33ed6531c672db5e6d60bfac4851493`，包含本地未提交变更。以下列出各组最近一次完整运行，不计调试重跑。全工作区检查编译所有目标，测试按上面的范围选取。
+
+| 检查 | 结果 |
+| --- | --- |
+| 三个 Rust 库 | 会话 540、服务 99、命令行 266 项通过。命令行另有 4 项原有手动终端选择器用例标为忽略 |
+| 会话集成 | 委派与验收 49 项通过，子代理权限、Work 关系、上下文和 PM 约束 13 项通过 |
+| 命令行集成 | 44 项通过，含独立工作台、项目派工、批处理、帮助文本和管理命令 |
+| 团队联调 | 12 项伪终端、11 项本机服务和 6 项 Chromium 浏览器用例通过，浏览器含窄屏、跨标签页和同时审批 |
+| 原有个人工作台和桌面 | 58 项 Node.js 工作台、15 项 Python 探针和 9 项桌面测试通过 |
+
+全工作区 `cargo check --workspace --all-targets`、架构检查和代码规范检查均通过。三个库的 Clippy 留有一条原有的 `codex_ui/mod.rs:118` 大错误值警告。一次伪终端测试在第八项后收到终止信号，未获得原因。之后两次完整运行均通过，合计数只记一轮。
+
+这些用例可以直接核对三处行为。
+
+- 在终端给已登记的工单授权后，项目执行者可以请求澄清并接收答复。核对期间工单内容变化，旧确认不会启动执行。
+- 另一个测试只授权写入临时 Git 仓库的 `report.json`，项目确实写出文件，独立规则核对 JSON 内容后才把通过状态送回团队。
+- 同时存在“阅读小组”和“阅读小组 东区”时，查东区进度时，任务摘要只含东区的任务编号和相关状态。团队名称无法解析时不发送这两组的任务编号。
+
+### 两个团队有同名成员时
+
+[成员对话用例](../../scripts/test_work_team.mjs)给 `NORTH` 和 `SOUTH` 建立相同的生活助理模板。两个“行程规划师”都用 `plan` 作为成员编号。每个成员有独立的资料标记。按北、南、北、南的顺序各问十次，第五轮后关闭并重启工作台。每条输入含团队和轮次标记，后接 256 个 `x`。固定回复含对应标记和 256 个 `y`。回环服务记录实际收到的 HTTP 请求体，在完整 JSON 中检查输入、回复与资料标记。
+
+| 当前成员的轮次 | 1 | 2 | 3 | 4 | 5 | 6 至 10，每轮 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 每个团队的请求体字节数 | 1,720 | 2,296 | 2,873 | 3,450 | 4,027 | 4,027 |
+| 进入请求的历史问答对数 | 0 | 1 | 2 | 3 | 4 | 4 |
+
+随后只修改北组行程规划师的交付标准，各问第 11 次。北组这次没有带入旧问答，南组仍有最近四组。档案中保留 22 条问答。22 个请求都未包含另一团队的标记。这些数字只衡量请求大小，无法推断模型用量、费用、延迟或回答质量。输入或知识长度变化会改变实际字节数。
+
+同一构建还重新运行了[两个项目交替 40 轮的原有检查](../../scripts/test_personal_desk_context.mjs)，与[前一日的测量](#切换项目时哪些文字真的发给了模型)一致。个人工作台的 40 次请求中没有出现另一项目的标记，第 20 轮和最后一轮都是 8,461 字节。
+
+## 个人工作台和独立 Agent 的本机验证
+
+2026-12-14，Linux x86_64，Rust 1.99.1，Node.js 26.12.1。在 `integration-hardening` 分支的工作区验证，基线为 `2f2943d6e33ed6531c672db5e6d60bfac4851493`。包含本地未提交变更，仅检出该提交无法复现本表。以下结果单列，不能与历史模型渠道验收合并计数。
+
+### 切换项目时，哪些文字真的发给了模型
+
+从两个临时项目出发，在同一档案中分别启动独立 Agent 和个人工作台的 RPC 会话。每个模式运行 40 轮。相册、账单交替各 20 轮，输入带唯一编号。每次都等上一轮 `agent_settled` 后再发送。回环 HTTP 服务以固定格式流式回答，直接记录收到的完整 JSON 请求体长度。每轮核对用户与答复编号。对于工作台，还在完整请求中查找另一个项目的别名，覆盖历史问答之外的已登记项目列表。40 次定向请求均未出现另一别名。
+
+| 方法 | 第 1 轮字节 | 第 20 轮字节 | 第 40 轮字节 | 40 轮合计字节 | 最多带入旧问答 | 含其他项目问答的请求数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 普通 Agent，实际请求 | 20,863 | 30,933 | 41,533 | 1,247,920 | 39 组 | 39 |
+| 独立工作台，实际请求 | 6,341 | 8,461 | 8,461 | 327,840 | 4 组 | 0 |
+| 同一工作台请求补回全部历史，本地计算 | 6,341 | 16,411 | 27,011 | 667,040 | 39 组 | 39 |
+
+**在这组固定输入上，工作台的历史筛选让请求体总字节数减少约 50.9%。** 对照组是表中最后一行。它保留工作台当次请求的系统提示、工具、工作摘要及当轮输入。只把筛选后的历史问答换成之前所有成对问答。先核对已选问答内容、序列化字节数和真实请求一致，再计算补回后的长度。此行没有额外调用服务。两种真实模式的工具和提示不同，不能将它们的全部差额归因于上下文筛选。普通 Agent 本来就能利用整个会话，跨项目历史不一定是错误。这里的字节数不含 HTTP 头，不能折算为真实 token、计费、速度或答题质量。个人话题、多人协作、模型推理和复杂代码任务需要另行评估。
+
+### 本地模型实测
+
+[Qwen3-4B 实测、误报复现与复核命令](reference/desk-model-probe.md)单列本地推理、工具执行、项目裁决和自然语言回答。它与下面使用程序控制回复的功能回归分别计数。
+
+[本次六组记录](reference/desk-model-validation-20261214.json)来自同一份 CLI（SHA-256 前 12 位 `96db5471eba8`）。合计 99 次 CLI 模型请求，另有 25 次独立重放。表中各项含义不同，同一次拒收会使多项观察不满足，不能加总为任务成功率。
+
+| 试验 | 模型请求 | 满足的观察 | 结论 |
+| --- | ---: | ---: | --- |
+| [个人事务、派工和切换](reference/desk-model-probe.md#从用户对话开始)，5 轮与 12 轮上限 | 22 和 24 | 57 / 60 和 58 / 60 | 两次都正确续聊和更正。账单文件三项检查通过，却分别因轮数和 token 上限被拒收。五轮组的独立 Agent 还多答了行号和字段名 |
+| [相同任务直接派工和现场规划](reference/desk-model-probe.md#按验收条件调整说明后的派工结果)，5 轮与 12 轮上限 | 18 和 17 | 两组各 39 / 39 | 12 次接单均验收。两阶段清单任务直派用 5 次请求，现场 PM 用 7 次。两次第二阶段规划都收到正确的前置状态 |
+| [查阅执行者答复](reference/desk-model-probe.md#把读文件和答对问题分别计分) | 5 | 19 / 20 | 两条路线都读到了编号，只有直接派工按要求答对。只验文件存在不能保证答复内容正确 |
+| [修复分页缺陷](reference/desk-model-probe.md#同一缺陷交给本地模型) | 13 | 23 / 23 | 独立 Agent、直派和现场 PM 三条路线都修改了代码，通过公开测试和补充边界检查。只测了一个缺陷 |
+
+### 功能核对
+
+| 验证入口 | 本轮观察范围 |
+| --- | --- |
+| [会话与派工](../../crates/kiana-session/tests/work_engine/portfolio.rs) | 同名近似别名、并列比较、个人话题与续接、章程变化、旧格式读取、前置依赖、接单中断对账、项目规划和独立验收。对照工作区变化与回执失效 |
+| [同一用户切换工作位置](../../scripts/test_personal_desk_delivery.mjs) | 依次请求个人工作台、项目 Work、个人工作台。项目侧模型看到 Project PM 角色和 `task`，没有跨项目派工工具、个人待办、对应的私事及工作台原话。返回管家时有 `dispatch_project`，没有现场提问或项目执行工具 |
+| [真实 CLI](../../crates/kiana-coding-agent/tests/personal_home.rs) | 项目登记、私有目录、跨进程恢复、不同 Git 目录并行、逆序提交的依赖图、前置未通过、章程修订和目录重绑 |
+| [模型目录](../../crates/kiana-config/tests/gateway_model_catalog.rs) 与 [适配检查](../../scripts/test_personal_desk_adapter.mjs) | 目录身份切换、无权访问后失效、临时故障回退。三种 API 分别更改两组兼容设置，对照运行时诊断与网关收到的输出上限、工具和流式字段。诊断本身没有请求模型 |
+| [工具和设置](../../scripts/test_personal_desk_adapter.mjs) | 用真实 Agent 读取临时文件，先验证默认行号，再关闭行号并改用 8,192 字节。对照提供给模型的工具说明与工具返回的实际文字 |
+| [指令发现](../../scripts/test_personal_desk_adapter.mjs) | 使用临时仓库和它的父目录，核对五次 CLI 请求里的用户指令、上级目录指令、同目录覆盖、导入文件、关闭指令发现和两个管理首页。逐项结果见[项目指令](user/project-instructions.md#为什么管家没引用项目说明) |
+| [安装统计](../../crates/kiana-coding-agent/tests/install_telemetry.rs)与[请求归因](../../scripts/test_personal_desk_adapter.mjs) | 对照启动时的允许、离线、未配置端点和禁用四种策略与实际请求、成功标记。分别用已保存偏好和 `KIANA_TELEMETRY` 的关闭、开启、无法识别值核对回环 HTTP 服务收到的归因头。诊断只列自动生成的头名 |
+| [真实工具写入](../../scripts/test_personal_desk_delivery.mjs) | 独立 Agent 写入临时项目且未创建个人档案。选中个人 Work“读书计划”没有获得项目工具。工作台在收到委托后只派单，Project PM 给出两步计划，Worker 实际写入 JSON。执行端、独立验收和 `work check --json` 均通过 `file_written`、`json-valid` 和 `json-exact`，文件随后发生变化时拒绝依赖原回执的接单 |
+| [格式正确但内容不符](../../scripts/test_personal_desk_delivery.mjs) | Worker 写入错误值后声称全部正确。项目回执仍为拒收，逐项显示格式通过、内容失败。`work check --ci` 退出码为 1，不调用模型。再次对账不能放行。后续只读提问收到检查类别与结论，没有收到实际值、期望值或执行者自评 |
+| [有测试命令的委托](../../scripts/test_personal_desk_delivery.mjs) | 在临时 Git 项目冻结相同的文件检查和 pytest 命令。没有执行授权时工具调用数为零，测试未验证。只放行本次精确命令后，第一次读到测试通过，第二次故意改错 README 读到测试失败。即使模型都说通过，只有实际通过的一次验收成功 |
+| [用项目数据核对未知答案](examples/album_answer.py) | 同一份示例在[真实 CLI 测试](../../scripts/test_personal_desk_delivery.mjs)里分别检查只读答复和授权写入的 JSON。核对只读答复之后 Git 状态仍干净，没有新增模型请求。漏掉前导零的 JSON 通过格式检查，无法通过来源比对。错误交付阻塞后续工作，接单不会请求模型。正确文件通过测试，解除等待。委托原话和普通进度摘要都不需要包含编号 |
+| [预算与验收结论](../../scripts/test_personal_desk_delivery.mjs) | 模型回复中断时保留已入队委托并提示先查清单。执行者耗尽轮数，即使文件检查通过也不放行。按[排查步骤](user/agent-and-work.md#文件检查全通过为什么还要核对)从委托找到原 Work 和 Run，检查返回 `run_not_succeeded`，对账后仍拒收，没有新增模型请求。无效 JSON 和无执行证据的测试分别显示未通过、未验证，项目命令原文不回传给工作台模型 |
+| [中断与恢复](../../scripts/test_personal_desk_recovery.mjs) | 中断工作台提问后，重新打开本地命令不会重发旧问题。在 Worker 等待响应时终止该测试创建的进程，重新对账变为待核对。模拟最后一次回执更新丢失，只有已绑定且真正验收的 Run 可恢复通过。替换编号和旧版无预留记录无法冒领。全部对账均无新增模型请求 |
+| [现场澄清](../../scripts/test_personal_desk_decision.mjs) | 现场 PM 在第一次派工前连续提问两次。每次查看和答复都用新的进程，仍然沿用同一 Work 和验收条件。旧编号、不同目录、工作区变化和过期章程均拒绝继续 |
+| [跨项目接单](../../scripts/test_personal_desk_delivery.mjs)与[答复时复查](../../scripts/test_personal_desk_web.mjs) | 第一轮已验收的仓库在第二轮被改动，第三轮集成任务保持排队。单独重试时缺目录、错目录和版本变化均未调用模型。两个进程分别从上游和下游先接单，后一个均等待冲突解除才能重新认领。只供版本核对的目录不能在网页接单。等待答复期间上游出现未跟踪文件时，现场问题保留，恢复原版本后重新答复通过 |
+| [首次启动](../../scripts/test_personal_desk_agenda.mjs) | 清空临时档案的模型配置与凭据后，CLI 指向可用命令，网页显示配置步骤。用户可建立个人记录。发送按钮禁用，直接提交对话返回 412，消息和修订号不变。配置回环模型后，首条请求未带入草稿或个人记录 |
+| [查看执行者答复](../../scripts/test_personal_desk_reply.mjs) | 已验收后用原目录 CLI、项目 PM 和网页查看，清除模型设置后仍然可读。改动执行编号或文本控制符、缺失记录、另一项目、仅上游权限、来源和会话版本不符时拒绝。真实双窗口按需读取、字面显示标记、关闭后迟到的答复不回填。核对自动回执、轮询和后续管家请求没有原文 |
+| [现场核对](../../scripts/test_personal_desk_report.mjs) | 对比已验收的临时 Git 仓库、外部新增文件、缺失的 Git 信息和还原版本。两个同一提交的仓库分别改动，调用方的 Git 环境指向另一仓库时仍以登记现场为准。检查原裁决、原更新时间和凭据不变，未授权的目录、旧修订、迟到的并发写入被拒绝。对照模型请求和用户实际看到的版本提示 |
+| [同话题续聊](../../scripts/test_personal_desk_agenda.mjs) | 在终端聊出行、切换相册项目、另聊出行预算，再到网页接着聊出行。核对实际请求中的选中问答、四组上限、只读权限、无权限的网页请求和重新启动时的显示历史。更正后、删除后、重录同样文字后，均未取回旧问答 |
+| [个人安排](../../scripts/test_personal_desk_agenda.mjs) | 没有项目也能操作个人待办。小屏增删改、版本冲突和草稿确认。只在指定日期的安排回合提供相关内容，模型即使自行要求派工也无法生成任务或草稿，切回项目时恢复工具 |
+| [浏览器](../../scripts/test_personal_desk_web.mjs) | 真实二进制和无头 Chrome，回环鉴权、两个窗口、断开与重连、取消、私人话题、个人设置授权、含私人事实的委托草稿、项目进展、答复现场问题、单次批次确认、拒绝过期预览 |
+| [账号交接](../../scripts/test_personal_desk_cloud.mjs) | 临时账号与 SQLite，独立发送端和两个接收端，使用配套服务和 PWA 的 API 客户端。检测两个 Worker 的模型请求实际重叠，以及目标设备匹配、重复导入、跨账号隔离、偏好应用、服务重启后查询。另在小屏网页起草定向委托，桌面端核对后入队、接单、验收并分享状态。覆盖频道重放和接收前章程变更。所有档案运行在同一台机器 |
+| [同名项目](../../scripts/test_personal_desk_cloud.mjs) | 按设备与项目筛选“设备进展”，无匹配时不借用本机同名项目。对照实际模型请求，检查没有个人事实、委托原文、旧问答和派工工具。带有 `docs/wiki` 等路径的本地委托仍按本地项目处理 |
+
+### 可重复的功能回归
+
+以下回归中的模型回复由本机流式测试服务产生。进程、CLI、浏览器、文件写入、Git 检查、账号频道和断线均在本机实际运行。
+
+以下为定向 Rust 测试，计入各组最末一次完整执行。多次运行同一目标只计一次。具体命令见下方展开列表。
+
+| 范围 | 通过 | 跳过 |
+| --- | ---: | ---: |
+| 模型配置、发现与缓存 | 266 | 0 |
+| 运行期遥测 | 224 | 0 |
+| Agent 循环和预算 | 119 | 0 |
+| 系统提示和角色 | 202 | 0 |
+| 模型 API 适配器 | 126 | 0 |
+| 交互终端组件 | 73 | 0 |
+| 读取工具与写入前检查 | 58 | 0 |
+| 会话、个人工作台、Work 与证据 | 776 | 0 |
+| 网页服务、文本输出和 RPC | 254 | 18 |
+| 启动、设置、CLI 与终端桥接 | 489 | 4 |
+| **合计** | **2,587** | **22** |
+
+18 个 RPC 用例需要真实 Anthropic 凭据，4 个旧终端选择器用例需要人工操作。它们保留原有的忽略标记。终端组件的 73 项在无色、16 色、256 色和真彩色下均通过，表中只计一次。原来的 8 项失败源于用真彩色样本逐字节比较无色输出。现在按终端色深转换预期值，仍逐字节检查实际输出。绕过权限时的加粗警示在无色模式下也必须出现。
+
+- 十个 Work 端到端脚本合计 **58 项通过**，未跳过浏览器场景。其中工作台 11 项、账号交接 5 项、个人话题、安排及首次配置 7 项、执行与集成 15 项、执行者答复 4 项、指令、接口和工具适配 5 项、现场核对 4 项、现场决策 3 项、恢复 3 项、上下文 1 项。另用临时 SSH 服务和 OpenSSH 端口转发单独核对两个 Chrome 窗口。一个直连，另一个经转发访问同一会话。同一条输入只产生一次模型请求。断开转发后直连页面仍能读到该回合。这个单独试验未计入仓库脚本。
+- 另用新的临时 HOME，只设置离线和关闭遥测的运行选项。没有指定包资源、个人档案和会话目录，也没有配置模型。用真实 CLI 登记临时项目、添加待办并启动个人设置网页，确认匿名请求被拒、持有本次链接能查到项目和待办。服务收到中断后退出码为零，重新启动 CLI 仍能读到同一待办。
+- 在隔离的临时档案中使用本机 Codex CLI 0.177.4 启动 `kiana --offline work`，手动检查 `:runtime`、偏好、草稿、待办新增和再次启动后的完成操作。并发打开第二个写入进程时收到占用提示。退出后用无界面命令查到同一条已完成的待办。此处未使用发行包固定的终端构建。外部 Codex 客户端退出时可能提示自己的恢复命令，重新打开个人工作台用 `kiana work`。
+- VS Code 扩展的 9 项 Node.js 测试与 VSIX 内容检查通过。另在临时用户目录安装 VSIX，使用 VS Code 1.150.0、Xvfb 和真实扩展宿主验证了两个场景。空窗口没有模型配置时，可从提示进入个人安排，新增后用 CLI 读回，模型请求为零。打开路径含空格的项目后，从命令面板对应的三个命令启动个人工作台、独立 Agent 和项目 Work。先确认三个集成终端依次显示 Personal PM、Kiana Agent 和 Project PM，再各提交一次输入。三份真实请求分别带有 `dispatch_project`、`read` 和 `task` 工具。两个管理会话的角色说明与标题一致。三个终端均收到各自的回环服务回复。两个窗口均按已信任环境运行，未信任分支只做扩展单测。
+- 两套论文检索工具共 14 项 Python 测试通过。检索快照与重新生成的统计相符，88 份 arXiv PDF 和 4 份 ACL Anthology 发表版 PDF 的 SHA-256 与各自清单相符。两项[离线目录浏览器测试](../../scripts/test_agent_catalog.mjs)在桌面与小屏 Chrome 核对了题名、标签、年份、会刊、类型、DOI、同题名、翻页和网络访问。
+- `cargo check --locked --offline --workspace --all-targets` 通过。架构检查五项通过，扫描 2,512 份文件。另通过 CPO 检查、桌面隔离、内置翻译目录和严格 WASM 可移植性检查。可移植性检查不代表已在各目标平台运行产品。
+- 定向 Clippy 检查覆盖 `kiana-session`、`kiana-coding-agent`、`kiana-config`、`kiana-interactive`、`kiana-server`、`kiana-resources`、`kiana-agent-core` 和 `kiana-tools` 的库与二进制目标。命令成功，仍有一条 `result_large_err` 警告，来自[终端桥接](../../crates/kiana-coding-agent/src/codex_ui/mod.rs)中 WebSocket 握手的回调。未使用 `-D warnings`，也没有在所有测试目标上运行 Clippy。
+- [独立 Agent 回归](../../scripts/test_agent_baseline.mjs)另有 5 项通过。真实进程检查了 JSON 与流式输出、会话分支隔离、技能发现与调用、命令钩子、stdio MCP 工具和写入前的读记录。测试模型在写入失败时也会回答完成，脚本另读磁盘核对。参见[能力对照与限制](reference/agent-capability-matrix.md)。
+- 本地模型记录的[汇总测试](../../scripts/test_personal_desk_probe.py)共 15 项通过。覆盖分页缺陷的正确与错误修复、测试命令顺序和工具回执、答复所属的运行与修订、答复文字和自动摘要分离、缺尾、重复计数、结果矛盾、对照未配对、不同版本混入、汇总不保留答复与报错正文，以及[固定工具结果重放](../../scripts/replay_worker_guidance.py)的输入配对和严格评分。
+
+### 在本地复核
+
+仓库根目录执行。使用项目的锁文件和已缓存的 Rust 依赖。脚本自行创建测试档案、回环服务和临时 Git 仓库，无须复制个人配置。下例从 Cargo 读取构建目录，也适用于在配置文件里指定了 `target-dir` 的主机。交叉编译时另行指定能在测试主机上运行的程序。
+
+```bash
+cargo check --locked --offline --workspace --all-targets
+cargo clippy --offline --locked --no-deps --lib --bins \
+  -p kiana-session -p kiana-coding-agent -p kiana-config -p kiana-interactive \
+  -p kiana-server -p kiana-resources -p kiana-agent-core -p kiana-tools
+cargo build --locked --offline -p kiana-coding-agent --bin kiana
+build_dir=$(cargo metadata --locked --offline --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+export KIANA_TEST_BIN="$build_dir/debug/kiana"
+test -x "$KIANA_TEST_BIN"
+node --test scripts/test_agent_baseline.mjs
+node --test scripts/test_personal_desk_context.mjs
+node --test scripts/test_personal_desk_delivery.mjs
+node --test scripts/test_personal_desk_recovery.mjs
+node --test scripts/test_personal_desk_decision.mjs
+node --test scripts/test_personal_desk_adapter.mjs
+node --test scripts/test_personal_desk_agenda.mjs
+node --test scripts/test_personal_desk_report.mjs
+node --test scripts/test_personal_desk_reply.mjs
+node --test scripts/test_personal_desk_web.mjs
+node --test scripts/test_personal_desk_cloud.mjs
+node --test desktop/test/extension.test.js
+python3 scripts/test_agent_research.py
+python3 scripts/test_agent_publications.py
+python3 scripts/test_personal_desk_probe.py
+sha256sum --check --quiet docs/wiki/reference/agent-papers.sha256
+sha256sum --check --quiet docs/wiki/reference/agent-publications.sha256
+node --test scripts/test_agent_catalog.mjs
+python3 scripts/check_architecture.py
+```
+
+- [切换对照脚本](../../scripts/test_personal_desk_context.mjs)输出每组的字节统计。更换工具、模型描述、系统提示或序列化方式后，数值可能变化。断言针对每轮实际选择的上下文。
+- 执行与集成脚本中的两项真实测试命令用例需要 PATH 下有 `pytest-3` 或 `pytest`，缺少时单独跳过。本轮使用 `pytest-3`。[分页修复](reference/desk-model-probe.md#代码修复能通过额外检查吗)与对应的边界值单测需要 `/usr/bin/pytest-3`。重放真实 CLI 的一项 Python 用例还需要 `KIANA_TEST_BIN` 和 `bwrap`，缺少时跳过。临时项目在提交初始版本时已忽略 Python 字节码，pytest 不写缓存。运行测试本身改变工作区版本也会影响验收，详见[同时验收文件和测试](user/agent-and-work.md#同时验收文件和测试)。
+- 浏览器用例需将 `KIANA_PLAYWRIGHT` 指向 Playwright 的 `index.mjs`，将 `KIANA_CHROME` 指向本机浏览器。未提供 Playwright 会跳过界面测试。本轮使用 Playwright 1.65.2 和 Chrome 158.0.8127.107。
+- 账号交接需要相邻的 `../kiana-cloud` 源码，或通过 `KIANA_CLOUD_DIR` 指向对应目录。本轮使用的 `worker/src/self_host/server.ts` SHA-256 为 `82364bc3cdf9f4cd2825aa6fa1ad4405d2975e9008ed96bbe3cae30b4a485ce6`，`web/src/api.ts` 为 `4d6f6502ae71cb6475f6f6f20279ae4b89ba38cecf28dd65853ad125e592924b`。测试不修改配套服务源码。
+- 此处没有调用付费推理、生产账号或真实移动设备。没有验证持续多周的工程交接、跨主机租约、外部私人事务的真实副作用或发布包。论文 PDF 要在本机 `reference_paper/pdf/` 与 `reference_paper/agent-survey/acl/` 中存在才能复核哈希。离线检索页的生成步骤见[候选检索](reference/agent-survey.md)。
+
+<details>
+<summary>展开本轮 Rust 测试的完整目标列表</summary>
+
+以下命令在仓库根目录逐条执行。测试程序会占用较多链接空间，可以分组运行。下列测试按顶层结果计数，内部再次启动的测试进程不另计。
+
+```bash
+cargo test --locked --offline -p kiana-telemetry --lib --tests \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-config --lib --test client_identity --test defaults \
+  --test gateway_model_catalog --test model_catalog_protocol --test model_catalog_refresh \
+  --test model_config --test model_overlays --test model_resolver \
+  --test model_runtime_auth_options --test model_runtime_credential_sync --test models_store \
+  --test remote_catalog_provider \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-agent-core --lib --test agent_loop \
+  --test loop_guard_budget \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-resources --lib --test system_prompt \
+  --test system_prompt_modes --test system_prompt_updates \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-ai --test compat_env --test compat_schema \
+  --test openai_completions_empty_tools --test openai_completions_provider_stream_event \
+  --test openai_completions_tool_choice --test openai_responses_compat \
+  --test openai_responses_empty_tool_result --test openai_responses_foreign_toolcall_id \
+  --test anthropic_sse_parsing --test anthropic_strict_tool_fallback \
+  --test anthropic_temperature_compat \
+  --no-fail-fast -- --test-threads=1
+env -u COLORTERM -u FORCE_COLOR TERM=xterm-256color NO_COLOR=1 cargo test --locked --offline -p kiana-interactive \
+  --lib --test components_footer \
+  --no-fail-fast -- --test-threads=1
+for depth in 1 2 3
+do
+  env -u COLORTERM TERM=xterm-256color NO_COLOR=1 FORCE_COLOR="$depth" \
+    cargo test --locked --offline -p kiana-interactive --lib --test components_footer \
+      --no-fail-fast -- --test-threads=1 || exit 1
+done
+cargo test --locked --offline -p kiana-tools --test read --test read_text --test read_large \
+  --test read_scopes --test tool_definitions_golden \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-tools --test read_before_write --test read_gate_after_compaction \
+  --test read_notebook --test read_pdf \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-session --lib --test work_engine --test task_tool \
+  --test work_d0_intent --test work_d0_verification --test signed_tool_receipt \
+  --test acceptance --test work_zero_run_header --test subagent_work_durable \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-session --test work_d6_recovery_engine \
+  --test verify_gate --test radiance_runtime_contract --test readonly_status \
+  --test work_headless --test telemetry_settings --test telemetry_wiring \
+  --test work_context_projection \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-session --test subagent_read_scope --test work_checkpoint_isolation \
+  --test work_command --test work_ops_and_worktree --test pm_v2_m0_hardening \
+  --test context_invariants --test agent_session_compaction --test context_report_wiring \
+  --test agent_session_boundaries_extra \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-server --lib --test print_integration_commands \
+  --test print_mode_parity --test daemon_local_surfaces \
+  --test daemon_post_rpc \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-server --test daemon_prompt_lifecycle \
+  --test work_d4_rpc_approval --test rpc_dispatch_parity --test rpc_client_commands \
+  --test work_d1_event_golden \
+  --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doctor \
+  --test doctor_json --test personal_home --test ops_status --test work_product_cli \
+  --test work_matrix_scripts --test install_telemetry \
+  --test regressions_gate_fixes --test ephemeral_zero_trace \
+  --no-fail-fast -- --test-threads=2
+```
+
+</details>
+
+## 按改动选择验证层
+
+| 改动类型 | 至少核对 |
+| --- | --- |
+| 单 crate 纯逻辑 | 该 crate 的窄范围 Rust tests，格式与编译 |
+| 跨 crate API/类型 | 受影响 crates 的测试、全工作区编译和 schema/调用方兼容 |
+| 权限、工具、审批 | allow/deny/ask、过期/取消/存储错误、副作用确认和 provenance |
+| Work/PM/Workflow | 创建、派工、等待/阻塞、执行、拒绝、验证、恢复、重试、重复请求 |
+| 文件/持久化 | 旧格式载入、原子写入、部分失败、并发和重启后内容一致性 |
+| 原生终端和可选兼容桥接 | 进程内事件、对话与工具、输入法和 Unicode、审批按键、调整窗口和窄屏、Agent 与 Work 入口，另测外部客户端的协议连接 |
+| 模型/provider | 认证、请求协议、流解析、工具调用、usage、失败和离线回退 |
+| SDK/RPC/Host/MCP/ACP | 协议 schema、正常/负向/断连/取消和旧版本 client |
+| 跨平台/sandbox | 各目标 OS 的真实后端、能力限制、降级和 fail-closed |
+| 发布安装/更新 | 构建归档清单、摘要/签名、安装布局、升级/回滚和发行元数据 |
+
+Work 命令与协议方法的回归脚本读取[Work 命令映射与交互验收记录](reference/work-command-matrix.md)。该记录中的 UI 列是历史设计快照。当前界面能力以[Agent 和 Work 终端界面](09-terminal-ui.md)及 Work 产品页面为准。
+
+## 基础工程检查
+
+以下为仓库常用门禁定义，不表示本页核对当天已执行。
+
+```bash
+cargo fmt --all --check
+cargo check --locked --workspace --all-targets
+cargo clippy --workspace --lib --bins --no-deps -- -D warnings
+python3 scripts/check_architecture.py
+python3 scripts/check_cpo_redlines.py --check
+python3 scripts/check_wasm_portability.py --strict-all
+python3 scripts/check_desktop_isolation.py
+python3 scripts/check_i18n_catalog.py
+```
+
+全量测试和可执行目标见 `.github/workflows/gate-check.yml`。Rust nextest 的 workspace 命令是 `COLORTERM=truecolor cargo nextest run --workspace --profile ci`。具体检查集可能因目标平台和工作流更新而变化，执行时以当前 CI YAML 为准。
+
+## 实际产品路径
+
+| 场景 | 需要的证据 |
+| --- | --- |
+| Agent 文本交互 | 当前构建的 CLI/TUI 接受多行输入，收到模型结果，错误和退出可恢复 |
+| Work 直接对话与查询 | PM Home 可显示实际工作清单，命令到 Work Engine 有返回并正确归属 |
+| Personal PM 路由 | `task_tool::engagement` 记录可解释的推荐、Work UID、交接状态，并由时间线投影为 Decision |
+| 普通 Work 派工 | Run 记录、执行者、审批、工具事件、结果和 Host/Work 验收对应同一 UID/Run |
+| 审批拒绝 | Worker 副作用不存在，决定和拒绝计数被持久化 |
+| Work 批准 | 只执行批准的命令；工具回执与验收结果分开 |
+| Work 恢复 | 关闭/重启后不重复发出已发生但结果未明的副作用 |
+| VS Code 集成 | 两条命令各自打开独立终端，会话的关闭和焦点行为明确 |
+| 真实模型渠道 | 记录 provider/model、请求编号或脱敏 trace、成本来源和上下文；说明是否真实账单环境 |
+
+当前事实、历史结果和剩余验收边界见[工程与运维](10-engineering-operations.md)与[Work 生命周期](06-work-pm-lifecycle.md)。
+
+本次 PM/Work 路由核对实际运行了以下四条命令：
+
+- cargo check --locked --offline -p kiana-session
+- cargo test --locked --offline -p kiana-session --lib --test task_tool --test radiance_runtime_contract --test work_context_projection
+- python3 scripts/check_architecture.py
+- git diff --check
+
+上述命令使用 /data/cargo-target 作为 Cargo target 目录，测试使用 Faux provider，不代表
+opencode-go/glm-5.3 或任何真实账单渠道已经完成验收。新增的自动 Project PM 测试覆盖第一阶段、
+成功后只说“继续”进入第二阶段、稳定项目 ID、不同 lead/worker 会话以及失败仍保持失败状态。
+
+## Personal PM 派工偏好定向验收
+
+2026-12-14 又补充了一条真实的 `task` 工具派工链路。测试通过用户层 `workEngagement` 设置把一个本来推荐直接执行的短任务强制送入 Project PM，再启动 Worker。结果同时检查 `recommendation`、`effectiveRoute`、`policy`、`projectPmBudget`、`executionPath` 和 Worker 成功回执。对应测试为
+`crates/kiana-session/tests/task_tool.rs::user_project_policy_routes_a_short_work_through_project_pm`。
+
+本轮本地证据保存在 `/data/kiana-comment-review-20261214/task-tool-policy-final.log`、
+`/data/kiana-comment-review-20261214/engagement-lib.log` 和
+`/data/kiana-comment-review-20261214/architecture-final-product.log`。执行环境是 Linux x86-64、离线 Cargo、Faux provider。没有把本轮结果表述为 `opencode-go/glm-5.3` 或真实账单渠道验收。
+
+本轮全工作区 `cargo check --workspace --all-targets --locked --offline` 已通过，结果记录在
+`/data/kiana-comment-review-20261214/workspace-final-product.log`，末行是 `Finished`。该检查仍然属于离线编译证据，不替代真实模型渠道验收。
+
+异常路径也已覆盖。Project PM 返回空的 `steps` 时，系统返回“package decision is empty or too long. No worker started”，并验证 Work 中没有创建 Run。对应测试为
+`crates/kiana-session/tests/task_tool.rs::invalid_project_pm_plan_stops_before_worker_creation`。
+
+### Personal PM 身份和模型请求
+
+- `cargo test --locked --offline -p kiana-coding-agent --test personal_home` 用独立临时目录运行二进制，覆盖只读查询、Agent 启动、同档案不同项目、不同档案之间的隔离。
+- `cargo test --locked --offline -p kiana-session --test work_engine --test work_headless --test work_context_projection` 覆盖实际请求投影、聚焦、同名工作区和续接歧义。2026-12-14 的 `home-wire-2.log` 记录 35 项通过。
+- `work_engine/home_context.rs` 在 Faux provider 前截取 5 个实际请求。先证明独有消息标记确实出现在 Agent 和已聚焦的请求中，再证明 Home 看不到这些标记、项目路径、项目指令和档案 ID。调整和重置偏好均在下一轮生效，摘要没有写回会话历史。这项检查不衡量真实模型的执行质量。
+
+### 2026-12-14 跨目录派工验收
+
+测试使用隔离的管理档案和 Git 项目。实际请求指定 `opencode-go/glm-5.3`，工作台使用 `workspace`，项目执行者使用 `read-only`。本次调用验证产品路径，未做模型质量对照或费用估算。初次工作台本身设为只读时，派工工具被拒绝，队列保持为空。
+
+| 实际结果 | 可核对的观察 |
+| --- | --- |
+| 项目没有 Git 提交 | Work 1 文件条件成立，2 条工具证据，账本 `submitted`。回执 `needs_review`，离线对账后未升级为成功 |
+| 建立测试项目版本基线后重新派发 | Work 2 实际产生 Run，2 条工具证据，账本与工作台均为 `accepted` |
+| 两个工作目录和另一个档案 | 当前档案的工作台在两个启动目录一致。另一档案和单个项目不会自动看到工作台会话 |
+| 模型工具与本地 API | `crates/kiana-session/tests/work_engine/portfolio.rs` 覆盖派工、接收端执行、独立验收及重复接单拒绝。CLI 集成测试覆盖登记、跨目录错误、取消和解绑 |
+
+当次主机证据在 `/data/kiana-comment-review-20261214/live-desk/` 下的 `desk2.log`、`show.json`、`check1.json`、`take2.log`、`progress.json`、`reconcile.log`。日志不随发行包分发。以上场景在一台 Linux 主机上运行，未验证不同设备之间的网络交接。
+
+## Gate 记录当前快照
+
+2026-12-13 在本机运行 `python3 scripts/check_gate_records.py` 时，HEAD 为
+`2f2943d6e33ed6531c672db5e6d60bfac4851493`，工作树为 dirty。检查器解析结果为：
+
+| Gate | 解析状态 | 证据 |
+| --- | --- | --- |
+| G0 | `UNVERIFIED` | 最新记录 `artifacts/gates/kiana-v1/gate-records/G0/20261111T215531Z-e1b90d8.json` 绑定旧提交 `e1b90d8`，被标为 `STALE` |
+| G1–G4 | `BLOCKED` | 没有当前记录，且依赖 Gate 未通过 |
+
+此次检查器以退出码 `0` 结束，只表示记录没有违反格式契约，不表示任一 Gate 已通过。工作树或记录更新后，按[门禁记录契约](reference/implementation/GATE-CONTRACT.md)重新读取当前状态。
+
+## 证据格式
+
+每项实测说明以下信息：
+
+- 日期、OS/架构、代码提交和是否包含未提交改动。
+- 实际启动的二进制路径、版本/哈希与配置来源。
+- 输入、动作顺序、环境依赖和判断标准。
+- 模拟服务或真实服务、provider/model、网络/凭据边界。
+- 期望/实际、退出代码、日志/屏幕证据的相对路径。
+- 未覆盖的面以及从测试不能推导的结论。
+
+通道的接入测试不能证明模型语义正确。模拟 WebSocket 通过不能证明真实模型请求已接通。一个 Linux sandbox 后端通过不能证明 macOS/Windows 等效。

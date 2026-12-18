@@ -1869,7 +1869,7 @@ impl PlanTerminal {
     fn approve(&mut self) {
         self.wait_for("e2e-model");
         self.submit("/plan approve");
-        self.wait_for("Approve this plan?");
+        self.wait_for("计划审批  v2");
     }
 
     fn quit(&mut self) {
@@ -1930,9 +1930,9 @@ fn resume_after_kill_during_plan_approval() {
 
     let mut first = PlanTerminal::spawn(&workspace, &["--model", "e2e/e2e-model"]);
     first.approve();
-    first.wait_for("Yes, auto-accept edits");
-    first.wait_for("Yes, manually approve edits");
-    first.wait_for("No, keep planning");
+    first.wait_for("批准并自动接受编辑");
+    first.wait_for("批准当前版本");
+    first.wait_for("› 继续规划");
     first.kill();
     let entries = read_main_session(&workspace);
     let before = plan_facts(&entries, PLAN_STATE).next_back().unwrap();
@@ -1958,8 +1958,8 @@ fn resume_after_kill_during_plan_approval() {
     );
     retry.wait_for("e2e-model");
     retry.submit("/plan status");
-    retry.wait_for("planId: crash-plan");
-    retry.wait_for("revision: 2");
+    retry.wait_for("计划编号  crash-plan");
+    retry.wait_for("计划模式 · 规划中  v2");
     retry.approve();
     retry.kill();
     let mut restarted = read_main_session(&workspace);
@@ -1985,11 +1985,11 @@ fn resume_after_kill_during_plan_approval() {
     let mut expired = PlanTerminal::spawn(&workspace, &["--resume", "--model", "e2e/e2e-model"]);
     expired.wait_for("e2e-model");
     expired.submit("/plan approve");
-    expired.wait_for("Approve this plan?");
-    expired.wait_for("› No, keep planning");
+    expired.wait_for("计划审批  v2");
+    expired.wait_for("› 继续规划");
     let after_prompt = expired.output.len();
     expired.master.write_all(b"\r").unwrap();
-    expired.wait_for_since("Plan rejected; still in plan mode", after_prompt);
+    expired.wait_for_since("已保留计划模式", after_prompt);
     expired.quit();
 
     let entries = read_main_session(&workspace);
@@ -2008,9 +2008,9 @@ fn resume_after_kill_during_plan_approval() {
     let mut rejected = PlanTerminal::spawn(&workspace, &["--resume", "--model", "e2e/e2e-model"]);
     rejected.wait_for("e2e-model");
     rejected.submit("/plan status");
-    rejected.wait_for("planId: crash-plan");
-    rejected.wait_for("revision: 2");
-    rejected.wait_for("approved: false");
+    rejected.wait_for("计划编号  crash-plan");
+    rejected.wait_for("计划模式 · 规划中  v2");
+    rejected.wait_for("审批  未批准");
     rejected.quit();
 }
 
@@ -2036,6 +2036,7 @@ fn work_d1_e2e_response(body: &serde_json::Value, seq: usize) -> Option<String> 
             })?;
             (message["role"] == "user"
                 && !content.starts_with("<work-context ")
+                && !content.starts_with("<pm-workbench ")
                 && !content.starts_with("Background task "))
             .then_some((index, content))
         })?;
@@ -2275,10 +2276,12 @@ fn work_d1_e2e_01_zero_run_works_persist_across_restart() {
     .enumerate()
     {
         let id = (index + 1) as i64;
+        // The durable PM workspace reopens the most recently created Work.
+        let active = if id == 2 { " (active)" } else { "" };
         assert!(
             restarted
                 .stdout
-                .contains(&format!("[{id}] open  runs=0  \"{objective}\"")),
+                .contains(&format!("[{id}] open{active}  runs=0  \"{objective}\"")),
             "{}",
             restarted.stdout
         );
@@ -2973,6 +2976,8 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     output_sha256: output_sha256.clone(),
                     arguments: Some(arguments.clone()),
                     output,
+                    args_artifact: None,
+                    output_artifact: None,
                     status: "succeeded".into(),
                     host_builtin: Some(true),
                     signed_receipt: None,

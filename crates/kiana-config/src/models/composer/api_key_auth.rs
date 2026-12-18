@@ -1,3 +1,5 @@
+//! 组合提供商的 API 密钥检查和登录能力，保留从基础提供商继承的凭据检查。
+
 use super::{
     ApiKeyAuth, ApiKeyAuthInput, ApiKeyCredential, Arc, AuthCheck, AuthError, AuthInteraction,
     AuthPrompt, AuthPromptRequest, AuthResult, AuthType, CommandExecutionPolicy, IndexMap,

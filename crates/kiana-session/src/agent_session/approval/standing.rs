@@ -1,3 +1,5 @@
+//! 读取当前分支的审批与已保存的撤销记录。先记录决定再推进 Work，使账本失败后仍可按原决定重试。
+
 use super::{AgentSessionError, CommitTransaction, Core};
 use crate::approval_broker::{
     APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_GRANT_REVOKED_CUSTOM_TYPE, ApprovalDecisionKind,

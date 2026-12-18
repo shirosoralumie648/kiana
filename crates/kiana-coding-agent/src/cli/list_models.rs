@@ -13,8 +13,7 @@
 //!   按代理对计 2），列间固定两个空格。
 //! - 排序先按 provider 做 `localeCompare`，同一 provider 再按 model id；fuzzy 过滤阶段
 //!   按分数产生的顺序随后被这次稳定排序重排。
-//! - `context`/`max-out` 缺失时按 0 显示；`thinking` 看 `reasoning`，`images` 看 `input`
-//!   是否包含 [`ModelInputModality::Image`]。
+//! - 远端未声明的 token 限制用 ~ 标记本地参考值，未声明的能力显示 ?。
 //!
 //! # 错误与输出通道
 //! - `models.json` 的加载/合成错误不会中止：先以黄色 `Warning:` 前缀写 stderr，再继续列表。
@@ -28,8 +27,8 @@
 use kiana_ai::auth::types::AuthError;
 use kiana_ai::types::{Model, ModelInputModality};
 use kiana_ai::utils::abort::AbortScope;
-use kiana_config::auth_guidance::format_no_models_available_message;
-use kiana_config::models::runtime::ModelRuntime;
+use kiana_config::models::runtime::{FieldSource, ModelRuntime};
+use kiana_server::print_mode::NO_MODELS_HELP;
 use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::fuzzy::fuzzy_filter;
 
@@ -74,6 +73,19 @@ struct Row {
     images: String,
 }
 
+impl Row {
+    fn cells(&self) -> [&str; 6] {
+        [
+            &self.provider,
+            &self.model,
+            &self.context,
+            &self.max_out,
+            &self.thinking,
+            &self.images,
+        ]
+    }
+}
+
 /// `listModels(modelRuntime, searchPattern?, signal?)`。
 ///
 /// 输出写到进程通道（[`Output::process`]）；测试可用 [`list_models_with_output`] 捕获。
@@ -89,15 +101,19 @@ pub async fn list_models(
     list_models_with_output(model_runtime, search_pattern, signal, &Output::process()).await
 }
 
-/// 指定 [`Output`] 的 [`list_models`]。
-///
-/// # 参数
-/// - `search_pattern`：`None` 或空串表示不过滤；非空时用 `fuzzy_filter` 对
-///   `"<provider> <id>"` 做匹配（空白或 `/` 分隔的 token 必须全部命中），之后仍会按
-///   provider/model 排序。
-/// - `signal`：透传给 `get_available`，用于取消可用性刷新。
+/// 在指定通道列出模型。可选搜索词按渠道和型号做模糊匹配。
 pub async fn list_models_with_output(
     model_runtime: &ModelRuntime,
+    search_pattern: Option<&str>,
+    signal: Option<AbortScope>,
+    output: &Output,
+) -> Result<(), AuthError> {
+    list_provider_models(model_runtime, None, search_pattern, signal, output).await
+}
+
+pub(crate) async fn list_provider_models(
+    model_runtime: &ModelRuntime,
+    provider: Option<&str>,
     search_pattern: Option<&str>,
     signal: Option<AbortScope>,
     output: &Output,
@@ -112,11 +128,14 @@ pub async fn list_models_with_output(
     }
 
     let models = model_runtime
-        .get_available(None, kiana_ai::auth::types::AuthOperationOptions { signal })
+        .get_available(
+            provider,
+            kiana_ai::auth::types::AuthOperationOptions { signal },
+        )
         .await?;
 
     if models.is_empty() {
-        output.write_line_stdout(&format_no_models_available_message());
+        output.write_line_stdout(NO_MODELS_HELP);
         return Ok(());
     }
 
@@ -146,22 +165,7 @@ pub async fn list_models_with_output(
 
     let rows: Vec<Row> = filtered_models
         .iter()
-        .map(|model| Row {
-            provider: model.provider.clone(),
-            model: model.id.clone(),
-            context: format_token_count(model.context_window.unwrap_or(0)),
-            max_out: format_token_count(model.max_tokens.unwrap_or(0)),
-            thinking: if model.reasoning.unwrap_or(false) {
-                "yes".to_string()
-            } else {
-                "no".to_string()
-            },
-            images: if model.input.contains(&ModelInputModality::Image) {
-                "yes".to_string()
-            } else {
-                "no".to_string()
-            },
-        })
+        .map(|model| model_row(model_runtime, model))
         .collect();
 
     let headers = Row {
@@ -173,99 +177,65 @@ pub async fn list_models_with_output(
         images: "images".to_string(),
     };
 
-    // 列宽 = 表头与该列所有值的 UTF-16 码元数最大值；用码元而不是字符/显示宽度，
-    // 是为了复刻 JS `padEnd(str.length)` 在 emoji 等代理对上的表现。
-    let width = |header: &str, values: &[&str]| -> usize {
-        values
-            .iter()
-            .map(|value| value.encode_utf16().count())
-            .chain(std::iter::once(header.encode_utf16().count()))
-            .max()
-            .unwrap_or(0)
-    };
-    let provider_width = width(
-        &headers.provider,
-        &rows
-            .iter()
-            .map(|row| row.provider.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let model_width = width(
-        &headers.model,
-        &rows
-            .iter()
-            .map(|row| row.model.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let context_width = width(
-        &headers.context,
-        &rows
-            .iter()
-            .map(|row| row.context.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let max_out_width = width(
-        &headers.max_out,
-        &rows
-            .iter()
-            .map(|row| row.max_out.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let thinking_width = width(
-        &headers.thinking,
-        &rows
-            .iter()
-            .map(|row| row.thinking.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let images_width = width(
-        &headers.images,
-        &rows
-            .iter()
-            .map(|row| row.images.as_str())
-            .collect::<Vec<_>>(),
-    );
-
-    // 六个单元格都按各自列宽补空格，再用两个空格连接；表头与数据行走同一个闭包，
-    // 保证列对齐一致。
-    let line = |provider: &str,
-                model: &str,
-                context: &str,
-                max_out: &str,
-                thinking: &str,
-                images: &str|
-     -> String {
-        [
-            pad_end_utf16(provider, provider_width),
-            pad_end_utf16(model, model_width),
-            pad_end_utf16(context, context_width),
-            pad_end_utf16(max_out, max_out_width),
-            pad_end_utf16(thinking, thinking_width),
-            pad_end_utf16(images, images_width),
-        ]
-        .join("  ")
-    };
-
-    output.write_line_stdout(&line(
-        &headers.provider,
-        &headers.model,
-        &headers.context,
-        &headers.max_out,
-        &headers.thinking,
-        &headers.images,
-    ));
-    for row in &rows {
-        output.write_line_stdout(&line(
-            &row.provider,
-            &row.model,
-            &row.context,
-            &row.max_out,
-            &row.thinking,
-            &row.images,
-        ));
+    // Match padEnd(str.length), including UTF-16 surrogate pairs.
+    let table = std::iter::once(&headers).chain(&rows);
+    let mut widths = [0; 6];
+    for row in table.clone() {
+        for (width, cell) in widths.iter_mut().zip(row.cells()) {
+            *width = (*width).max(cell.encode_utf16().count());
+        }
     }
-
+    for row in table {
+        let cells = row
+            .cells()
+            .into_iter()
+            .zip(widths)
+            .map(|(cell, width)| pad_end_utf16(cell, width))
+            .collect::<Vec<_>>();
+        output.write_line_stdout(&cells.join("  "));
+    }
     Ok(())
+}
+
+fn model_row(runtime: &ModelRuntime, model: &Model) -> Row {
+    let account = runtime
+        .has_account_catalog(&model.provider)
+        .then(|| runtime.model_profile(model))
+        .filter(|p| p.gateway.is_some());
+    let tokens = |count: Option<u64>, local: bool| {
+        let text = format_token_count(count.unwrap_or(0));
+        if local { format!("~{text}") } else { text }
+    };
+    let origins = account.as_ref().map(|p| &p.origins);
+    let images = model.input.contains(&ModelInputModality::Image);
+    Row {
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        context: tokens(
+            model.context_window,
+            origins.is_some_and(|f| f.context_window == FieldSource::Local),
+        ),
+        max_out: tokens(
+            model.max_tokens,
+            origins.is_some_and(|f| f.max_tokens == FieldSource::Local),
+        ),
+        thinking: match model.reasoning {
+            None if origins.is_some() => "?",
+            Some(true) => "yes",
+            _ => "no",
+        }
+        .into(),
+        images: if images {
+            "yes"
+        } else if origins
+            .is_some_and(|f| matches!(f.image_input, FieldSource::Unknown | FieldSource::Local))
+        {
+            "?"
+        } else {
+            "no"
+        }
+        .into(),
+    }
 }
 
 #[cfg(test)]

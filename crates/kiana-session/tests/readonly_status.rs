@@ -100,6 +100,16 @@ async fn status_keys_exact() {
         assert_eq!(value["sessionId"], session.session_id());
         assert_eq!(value["cwd"], harness.temp_dir.path().to_str().unwrap());
         let model = session.model().unwrap();
+        let runtime = json_output(session, "/status --runtime --json");
+        assert_eq!(runtime["model"]["id"], model.id);
+        assert_eq!(runtime["model"]["api"], model.api);
+        assert!(runtime["model"]["catalogSource"].is_string());
+        assert!(runtime["telemetry"]["exportSignals"].is_array());
+        assert!(runtime["telemetry"]["contentCapture"].is_boolean());
+        assert!(runtime["workEngagement"]["projectPmBudget"].is_number());
+        assert!(!runtime.to_string().contains("baseUrl"));
+        assert!(!runtime.to_string().contains(&session.session_id()));
+        assert!(command(session, "/status --runtime").contains("OTLP signals"));
         assert_eq!(value["model"], model.id);
         assert_eq!(value["provider"], model.provider);
         assert_eq!(
@@ -144,6 +154,7 @@ async fn status_without_a_selected_model() {
         .session;
         let value = json_output(&session, "/status --json");
         assert!(value["model"].is_null());
+        assert!(json_output(&session, "/status --runtime --json")["model"].is_null());
         assert!(value["provider"].is_null());
         assert_eq!(keys(&value["configFiles"]), ["global", "project"]);
         let context = command(&session, "/context");

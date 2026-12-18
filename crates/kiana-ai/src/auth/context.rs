@@ -3,7 +3,7 @@
 //! 默认 auth context：env 变量来自 `process.env`（浏览器里恒 `undefined`），
 //! 文件存在性用 `node:fs`（浏览器里恒 `false`）。
 //!
-//! 精确语义（spec/ai-auth.md §2.2）：
+//! 精确语义（docs/wiki/reference/spec/ai-auth.md §2.2）：
 //! - `env(name)`：仅当值为字符串且 `value.trim().length > 0` 时返回**原值**（不 trim）；
 //!   `trim` 是 JS 的 Unicode 空白（含 BOM），因此用 [`kiana_json::js_string::js_trim`]。
 //! - `fileExists(path)`：前导 `~` 用 `os.homedir() + path.slice(1)` 展开（字符串拼接，不是

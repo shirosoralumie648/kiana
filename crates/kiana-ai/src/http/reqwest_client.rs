@@ -1,4 +1,4 @@
-//! 默认 `HttpClient`：`reqwest` + `rustls`（`spec/ai-core.md` §6、`spec/ai-api-other.md` §6.2）。
+//! 默认 `HttpClient`：`reqwest` + `rustls`（`docs/wiki/reference/spec/ai-core.md` §6、`docs/wiki/reference/spec/ai-api-other.md` §6.2）。
 //!
 //! 本层是 TS 的全局 `fetch`（Node 内置 undici）在 Rust 侧的等价物。行为逐条对照：
 //!
@@ -1074,7 +1074,7 @@ pub type ReqwestByteStream = ByteStream;
 
 #[cfg(test)]
 mod tests {
-    //! `spec/ai-core.md` §4.8 第 6 条：默认 `HttpClient` 的 e2e 覆盖（真实本地服务器 + reqwest）。
+    //! `docs/wiki/reference/spec/ai-core.md` §4.8 第 6 条：默认 `HttpClient` 的 e2e 覆盖（真实本地服务器 + reqwest）。
     //!
     //! 这些测试只验证**本层**的行为；超时/取消的“文案改写”在 provider 层（见模块文档）。
     //!

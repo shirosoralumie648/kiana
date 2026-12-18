@@ -43,6 +43,7 @@ fn parses_version_flag() {
 #[test]
 fn parses_v_shorthand() {
     assert!(parse(&["-v"]).version);
+    assert!(parse(&["-V"]).version);
 }
 
 #[test]
@@ -980,6 +981,25 @@ fn parses_verbose_flag() {
 #[test]
 fn parses_offline_flag() {
     assert!(parse(&["--offline"]).offline);
+}
+
+#[test]
+fn application_selection_is_independent_of_buffer_and_protocol() {
+    use kiana_coding_agent::cli::args::Application;
+    let args = parse(&["--app", "work", "--mode", "text", "--tui-mode", "regular"]);
+    assert_eq!(args.application, Some(Application::Work));
+    assert_eq!(args.mode, Some(Mode::Text));
+    assert_eq!(args.tui_mode, Some(TuiMode::Regular));
+    assert_eq!(
+        parse(&["--app", "agent"]).application,
+        Some(Application::Agent)
+    );
+    let invalid = parse(&["--app", "--version"]);
+    assert!(invalid.version && invalid.application.is_none());
+    assert_eq!(
+        invalid.diagnostics,
+        vec![error("--app requires agent or work")]
+    );
 }
 
 // describe("--tui-mode flag")

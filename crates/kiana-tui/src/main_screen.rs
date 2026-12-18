@@ -17,7 +17,7 @@
 //!
 //! ## 组合而非继承
 //!
-//! `TuiBase` 的构造契约（`spec/tui-core.md` §2.9）把它做成"被持有"的结构体：渲染器在
+//! `TuiBase` 的构造契约（`docs/wiki/reference/spec/tui-core.md` §2.9）把它做成"被持有"的结构体：渲染器在
 //! [`TuiBase::set_lifecycle_hooks`] 注入的钩子里实现 TS 子类的 protected 覆写点。本模块的
 //! 渲染状态放在 `Rc<RefCell<RenderState>>` 里，与钩子共享（`beforeTerminalStop` 需要读
 //! `previousLines`，写由渲染器负责，而钩子对象无法借用宿主）。
@@ -34,7 +34,7 @@
 //!
 //! ## 一帧的渲染流程
 //!
-//! [`TuiMainScreen::do_render`] 是唯一的渲染出口，分支顺序与 `spec/tui-core.md` §2.10.5
+//! [`TuiMainScreen::do_render`] 是唯一的渲染出口，分支顺序与 `docs/wiki/reference/spec/tui-core.md` §2.10.5
 //! 的表格逐条对应：
 //!
 //! 1. `stopped` 为真时直接返回；否则先刷新 overlay handle 挂起的 `focused` 标志。
@@ -421,6 +421,29 @@ impl TuiMainScreen {
         &mut self.base
     }
 
+    /// Shared unified [`MotionScheduler`](crate::motion::MotionScheduler) attached to this TUI.
+    pub fn motion_scheduler(&self) -> Rc<crate::motion::MotionScheduler> {
+        self.base.motion_scheduler()
+    }
+
+    /// Replace the attached [`MotionScheduler`](crate::motion::MotionScheduler).
+    pub fn set_motion_scheduler(&mut self, scheduler: Rc<crate::motion::MotionScheduler>) {
+        self.base.set_motion_scheduler(scheduler);
+    }
+
+    /// Earliest relative wakeup delay (in milliseconds) from the attached
+    /// [`MotionScheduler`](crate::motion::MotionScheduler), or `None` when stopped, idle,
+    /// hidden, or in `Static` intensity.
+    pub fn motion_next_deadline_ms(&self) -> Option<u64> {
+        self.base.motion_next_deadline_ms()
+    }
+
+    /// Host render scheduling decision combining render requests, active motion deadlines,
+    /// and paste recovery wakeups.
+    pub fn render_decision(&mut self) -> crate::tui::RenderDecision {
+        self.base.render_decision()
+    }
+
     /// 终端句柄（与 [`TuiBase::terminal`] 同一对象）。
     pub fn terminal(&self) -> &Rc<RefCell<Box<dyn Terminal>>> {
         &self.base.terminal
@@ -733,7 +756,21 @@ impl TuiMainScreen {
         }
     }
 
-    /// 全量重绘（`fullRender(clear)`）：逐字输出顺序见 `spec/tui-core.md` §2.10.5。
+    fn new_timed_writer(&self) -> (BoundedTerminalWriter, Rc<std::cell::Cell<f64>>) {
+        let flush_elapsed_ms = Rc::new(std::cell::Cell::new(0.0_f64));
+        let write_clock = self.base.motion_scheduler().clock();
+        let write_elapsed = Rc::clone(&flush_elapsed_ms);
+        let terminal = Rc::clone(&self.base.terminal);
+        let writer = BoundedTerminalWriter::new(Box::new(move |data: &str| {
+            let start_ms = write_clock.now_ms();
+            terminal.borrow_mut().write(data);
+            let elapsed = (write_clock.now_ms() - start_ms).max(0.0);
+            write_elapsed.set(write_elapsed.get() + elapsed);
+        }));
+        (writer, flush_elapsed_ms)
+    }
+
+    /// 全量重绘（`fullRender(clear)`）：逐字输出顺序见 `docs/wiki/reference/spec/tui-core.md` §2.10.5。
     ///
     /// `clear == true` 时先删掉上一帧登记的 Kitty 图片，再输出清屏序列
     /// （`\x1b[2J` 清可视区、`\x1b[H` 回 home、`\x1b[3J` 清滚动缓冲区）；`clear == false`
@@ -747,10 +784,7 @@ impl TuiMainScreen {
         height: usize,
     ) {
         self.base.full_redraw_count += 1;
-        let terminal = Rc::clone(&self.base.terminal);
-        let mut output = BoundedTerminalWriter::new(Box::new(move |data: &str| {
-            terminal.borrow_mut().write(data);
-        }));
+        let (mut output, flush_elapsed_ms) = self.new_timed_writer();
         output.append(BEGIN_SYNCHRONIZED_OUTPUT);
         if clear {
             // 清屏前先按 id 删除上一帧登记的 Kitty 图片。
@@ -790,6 +824,7 @@ impl TuiMainScreen {
         }
         output.append(END_SYNCHRONIZED_OUTPUT);
         output.flush();
+        self.base.record_motion_frame_flush(flush_elapsed_ms.get());
 
         let mut state = self.state.borrow_mut();
         // 整帧输出结束时终端光标位于最后写出的行（空内容时没有输出，光标保持原位）。
@@ -887,7 +922,7 @@ impl TuiMainScreen {
         }
     }
 
-    /// `doRender()`：主屏差分渲染（`spec/tui-core.md` §2.10.5 的逐句算法）。
+    /// `doRender()`：主屏差分渲染（`docs/wiki/reference/spec/tui-core.md` §2.10.5 的逐句算法）。
     ///
     /// 阶段划分（`// 阶段 N` 标记与代码一一对应）：
     ///
@@ -905,6 +940,7 @@ impl TuiMainScreen {
         if self.base.stopped.get() {
             return;
         }
+        self.base.tick_motion();
         // Overlay handle（`hide()`/`setHidden()`/`unfocus()`/`focus()`）只改共享的焦点状态并
         // 置脏位；TS 里这些方法**同步**写 `component.focused`，所以紧随其后的这一帧必须看到
         // 新的焦点标志（`CURSOR_MARKER` 的产出、硬件光标定位都取决于它）。刷新必须发生在
@@ -1051,10 +1087,7 @@ impl TuiMainScreen {
         // 下面改走 full_render，会在未 flush 的情况下被丢弃——全量重绘会重写整屏。
         if first_changed >= new_lines.len() as isize {
             if previous_len > new_lines.len() {
-                let terminal = Rc::clone(&self.base.terminal);
-                let mut output = BoundedTerminalWriter::new(Box::new(move |data: &str| {
-                    terminal.borrow_mut().write(data);
-                }));
+                let (mut output, flush_elapsed_ms) = self.new_timed_writer();
                 output.append(BEGIN_SYNCHRONIZED_OUTPUT);
                 output.append(&self.delete_changed_kitty_images(first_changed, last_changed));
                 // 移到新内容末尾（空内容时夹到 0）。
@@ -1111,6 +1144,7 @@ impl TuiMainScreen {
                 }
                 output.append(END_SYNCHRONIZED_OUTPUT);
                 output.flush();
+                self.base.record_motion_frame_flush(flush_elapsed_ms.get());
                 let mut state = self.state.borrow_mut();
                 state.cursor_row = target_row;
                 state.hardware_cursor_row = target_row;
@@ -1142,10 +1176,7 @@ impl TuiMainScreen {
         // 按块写出。
         // 若目标行在上一帧视口底之下，只能靠 CRLF 滚屏把它带进视口；每滚一行，
         // prev_viewport_top 与 viewport_top 同步下移，hardware_cursor_row 直接记为滚到的目标行。
-        let terminal = Rc::clone(&self.base.terminal);
-        let mut output = BoundedTerminalWriter::new(Box::new(move |data: &str| {
-            terminal.borrow_mut().write(data);
-        }));
+        let (mut output, flush_elapsed_ms) = self.new_timed_writer();
         output.append(BEGIN_SYNCHRONIZED_OUTPUT);
         output.append(&self.delete_changed_kitty_images(first_changed, last_changed));
         let prev_viewport_bottom = prev_viewport_top + height - 1;
@@ -1253,6 +1284,7 @@ impl TuiMainScreen {
 
         output.append(END_SYNCHRONIZED_OUTPUT);
         output.flush();
+        self.base.record_motion_frame_flush(flush_elapsed_ms.get());
 
         if env_flag("KIANA_TUI_DEBUG") {
             let state = self.state.borrow();

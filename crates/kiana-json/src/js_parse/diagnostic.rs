@@ -1,3 +1,5 @@
+//! 保存解析错误及其位置，将解析器看到的偏移映射回调用方提供的原始文本。
+
 use std::fmt;
 
 use serde_json::Value;

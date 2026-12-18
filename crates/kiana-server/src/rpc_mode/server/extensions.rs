@@ -139,14 +139,29 @@ impl RpcServer {
 
     async fn bind_extensions_for_rpc(self: &Arc<Self>, session: &Arc<dyn AgentSessionFacade>) {
         let ui_server = Arc::downgrade(self);
-        let ui_context: Arc<dyn ExtensionUiContext> = Arc::new(RpcUiContext::new(
+        let ui_context = RpcUiContext::new(
             Arc::new(move |request| {
                 ui_server
                     .upgrade()
                     .is_some_and(|server| server.send_extension_ui(request))
             }),
             Arc::clone(&self.pending),
-        ));
+            self.io.structured_permissions().then(|| {
+                let server = Arc::downgrade(self);
+                Arc::new(move |request: &Value| {
+                    server
+                        .upgrade()
+                        .is_some_and(|server| server.write_legacy(|io| write_record(io, request)))
+                }) as Arc<super::super::ui::SendDialog>
+            }),
+        );
+        if self.io.structured_permissions() {
+            self.interactive_work_approval.store(true, Ordering::SeqCst);
+            session
+                .agent_session()
+                .bind_worker_terminal(Arc::new(ui_context.worker()));
+        }
+        let ui_context: Arc<dyn ExtensionUiContext> = Arc::new(ui_context);
         let shutdown_server = Arc::downgrade(self);
         let error_server = Arc::downgrade(self);
         let shutdown_handler: ShutdownHandler = Arc::new(move || {

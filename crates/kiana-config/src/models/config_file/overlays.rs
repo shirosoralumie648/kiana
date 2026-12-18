@@ -12,6 +12,7 @@ use super::{
     ModelsJsonModelOverride, ModelsJsonProvider, PARSE_ERROR_PREFIX, Value, format_validation_path,
     models_json_schemas, node_read_error_message, strip_json_comments, validate_into,
 };
+use crate::models::remote_catalog::ModelCatalogSource;
 use model::{ModelMode, normalize_model};
 
 /// A diagnostic from loading or composing an overlay entry.
@@ -95,6 +96,32 @@ struct OverlayLoader {
 }
 
 impl ModelConfig {
+    /// Distinguish an imported fallback from an explicit user definition.
+    pub(in crate::models) fn configured_model_source(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<ModelCatalogSource> {
+        let provider = self.providers.get(provider_id)?;
+        if provider
+            .model_overrides
+            .as_ref()
+            .is_some_and(|m| m.contains_key(model_id))
+        {
+            return Some(ModelCatalogSource::Override);
+        }
+        let defined = provider
+            .models
+            .iter()
+            .flatten()
+            .any(|model| model.id == model_id);
+        defined.then_some(if self.imported_catalog == Some(provider_id) {
+            ModelCatalogSource::Discovered
+        } else {
+            ModelCatalogSource::Define
+        })
+    }
+
     /// Check an in-memory models.json document using the entry-by-entry overlay rules.
     pub fn validate_overlay_document(document: &Value) -> Vec<ModelConfigDiagnostic> {
         let mut loader = OverlayLoader::default();

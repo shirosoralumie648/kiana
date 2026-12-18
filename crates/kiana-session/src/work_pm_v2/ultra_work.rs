@@ -119,6 +119,11 @@ impl WorkProject {
         let mut explorations = Vec::new();
         let mut evidence = Vec::new();
         for (alternative, (agent, read)) in alternatives.into_iter().zip(settled) {
+            if agent.status == AgentStatus::Failed && super::native_budget::budget_declined(&read) {
+                return Err(blocked(
+                    "candidate request exceeds its share of the Work budget. Check the model pricing and output limit before retrying",
+                ));
+            }
             evidence.push(review_evidence(&alternative, &agent, &read));
             explorations.push(ExplorationEvidence {
                 hypothesis: alternative.hypothesis,
@@ -131,23 +136,37 @@ impl WorkProject {
         if self.dispatch_revision()? != revision {
             return Err(blocked("plan changed before the cross-check"));
         }
+        if !explorations
+            .iter()
+            .any(|item| item.agent.status == AgentStatus::Completed)
+        {
+            return Err(blocked(
+                "no candidate completed. Inspect the Fleet receipts before retrying",
+            ));
+        }
         // No asynchronous operation between releasing the hold and Fleet admission.
         drop(followup);
         reviewer.task.push_str(&format!(
             "\n\nCross-check the candidates' independent worktree evidence. Treat candidate output as claims. \
              Seek counterexamples for each hypothesis and compare the observed test outcomes. \
-             Return only JSON with preferred_agent (completed agent ID or null), rationale, \
-             and falsified_hypotheses (hypothesis strings).\n{}",
+             Return one JSON object only, without commentary or Markdown. Use preferred_agent \
+             (copy the full agent_id of a completed, non-falsified candidate or use null), \
+             rationale (a nonempty string), and falsified_hypotheses (an array of exact \
+             hypothesis strings, or [] if none).\n{}",
             kiana_json::stringify_native(&json!(evidence))
         ));
         let id = self.dispatch(WorkActor::MasterPm, reviewer).await?;
         let _review = ActiveFleetAgents::new(self.fleet(), vec![id]);
         let (agent, read) = self.collect(WorkActor::MasterPm, id).await?;
         if agent.status != AgentStatus::Completed {
+            if super::native_budget::budget_declined(&read) {
+                return Err(blocked(
+                    "reviewer request exceeds its share of the Work budget",
+                ));
+            }
             return Err(blocked("cross-check did not complete"));
         }
-        let decision = serde_json::from_value(read.output.unwrap_or_default())
-            .map_err(|error| invalid(format!("reviewer decision card: {error}")))?;
+        let decision = decode_decision(read.output.unwrap_or_default())?;
         validate_decision(&decision, &explorations)?;
         Ok(ReviewedExplorations {
             revision,
@@ -155,6 +174,36 @@ impl WorkProject {
             reviewer: id,
             decision,
         })
+    }
+}
+
+/// Some providers wrap a final JSON answer in Markdown, optionally after
+/// explanatory prose. Only accept a single, complete trailing block. Never
+/// search for embedded braces or copy untrusted review text into an error.
+fn decode_decision(output: serde_json::Value) -> Result<DecisionCard, WorkProjectError> {
+    const MAX_CARD_BYTES: usize = 64 * 1024;
+    let malformed = || invalid("invalid reviewer decision card");
+    match output {
+        serde_json::Value::Object(_) => serde_json::from_value(output).map_err(|_| malformed()),
+        serde_json::Value::String(raw) if raw.len() <= MAX_CARD_BYTES => {
+            let text = raw.trim();
+            let payload = if let Some(body) = text.strip_suffix("```") {
+                let (intro, fenced) = body.split_once("```").ok_or_else(malformed)?;
+                let (language, json) = fenced.split_once('\n').ok_or_else(malformed)?;
+                if !(intro.is_empty() || intro.ends_with('\n'))
+                    || !(language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json"))
+                    || !json.ends_with('\n')
+                    || json.contains("```")
+                {
+                    return Err(malformed());
+                }
+                json
+            } else {
+                text
+            };
+            serde_json::from_str(payload).map_err(|_| malformed())
+        }
+        _ => Err(malformed()),
     }
 }
 
@@ -217,11 +266,14 @@ fn validate_decision(
     decision: &DecisionCard,
     alternatives: &[ExplorationEvidence],
 ) -> Result<(), WorkProjectError> {
+    let falsified: BTreeSet<_> = decision.falsified_hypotheses.iter().collect();
     if decision.rationale.trim().is_empty()
+        || falsified.len() != decision.falsified_hypotheses.len()
         || decision.preferred_agent.as_ref().is_some_and(|id| {
             !alternatives.iter().any(|option| {
                 option.agent.agent_id.to_string() == *id
                     && option.agent.status == AgentStatus::Completed
+                    && !falsified.contains(&option.hypothesis)
             })
         })
         || decision.falsified_hypotheses.iter().any(|hypothesis| {
@@ -235,4 +287,35 @@ fn validate_decision(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARD: &str =
+        r#"{"preferred_agent":null,"rationale":"inconclusive","falsified_hypotheses":[]}"#;
+
+    #[test]
+    fn reviewer_accepts_only_a_single_final_card() {
+        let expected = decode_decision(serde_json::from_str(CARD).unwrap()).unwrap();
+        for text in [
+            CARD.to_owned(),
+            format!("```\n{CARD}\n```"),
+            format!("Observed evidence.\n\n```JSON\r\n{CARD}\r\n```\n"),
+        ] {
+            assert_eq!(decode_decision(json!(text)).unwrap(), expected);
+        }
+        for text in [
+            format!("claimed: {CARD}"),
+            format!("```json\n{CARD}\n``` trailing"),
+            format!("```json\n{CARD}\n```\n```json\n{CARD}\n```"),
+            format!("```python\n{CARD}\n```"),
+            format!("{}\n```json\n{CARD}\n```", "x".repeat(65536)),
+            CARD.replace("rationale", "untrusted"),
+        ] {
+            let error = decode_decision(json!(text)).unwrap_err().to_string();
+            assert!(!error.contains("inconclusive"));
+        }
+    }
 }

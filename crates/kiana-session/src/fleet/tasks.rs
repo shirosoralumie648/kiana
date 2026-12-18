@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 use serde::{Deserialize, Serialize};
 
 use super::scope::{overlaps, validate_scope, within};
-use super::{AgentId, Fleet, FleetError, FleetInner};
+use super::{AgentId, Fleet, FleetError, FleetEvent, FleetInner};
 
 /// Task definition with dependencies and a bounded write scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +64,7 @@ impl TaskBoard {
             self.0.borrow_mut().remove(&id);
             return Err(error);
         }
+        self.emit_task(id, "create", None, false);
         Ok(())
     }
 
@@ -141,12 +142,15 @@ impl TaskBoard {
                 .spec = previous;
             return Err(error);
         }
+        self.emit_task(id, "update", None, false);
         Ok(())
     }
 
     /// Updates the task note as the agent that owns the task.
     pub fn update_note(&self, id: &str, agent: AgentId, note: String) -> Result<(), FleetError> {
-        self.with_owned(id, agent, |task| task.note = Some(note))
+        self.with_owned(id, agent, |task| task.note = Some(note))?;
+        self.emit_task(id.to_owned(), "note", Some(agent), false);
+        Ok(())
     }
 
     /// Marks the task complete as the agent that owns it.
@@ -154,7 +158,9 @@ impl TaskBoard {
         self.with_owned(id, agent, |task| {
             task.completed = true;
             task.note = Some(note);
-        })
+        })?;
+        self.emit_task(id.to_owned(), "complete", Some(agent), true);
+        Ok(())
     }
 
     /// Returns a snapshot of tasks currently on the board.
@@ -186,6 +192,17 @@ impl TaskBoard {
             .borrow()
             .upgrade()
             .map_or(Ok(()), |fleet| Fleet(fleet).flush_checkpoint())
+    }
+
+    fn emit_task(&self, task_id: String, action: &str, owner: Option<AgentId>, completed: bool) {
+        if let Some(fleet) = self.1.borrow().upgrade() {
+            Fleet(fleet).emit(FleetEvent::TaskUpdated {
+                task_id,
+                action: action.to_owned(),
+                owner,
+                completed,
+            });
+        }
     }
 
     pub(super) fn release(&self, agent: AgentId) {

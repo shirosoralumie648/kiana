@@ -1,18 +1,18 @@
 //! Presets and overrides for workspace, execution, and network capabilities.
 
-use super::{PermissionMode, SandboxMode};
+use super::{KianaOptions, PermissionMode, SandboxMode};
 
 /// 显式声明 Kiana 会话的能力集。
 ///
-/// 默认严格只读（`read_workspace = true`，写入、执行和联网均关闭），
-/// 避免应用在未声明意图的情况下意外滑向危险全放开权限。
+/// 这是 CLI 权限与沙箱预设。只读策略仍允许部分内建只读命令，
+/// network 控制内建网页获取和搜索工具的拒绝规则，不隔离进程网络。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilitiesConfig {
-    /// 允许读取工作区文件。
+    /// 必须为 true。CLI 无法表达禁止读取工作区的预设。
     pub read_workspace: bool,
     /// 允许编辑和创建工作区文件。
     pub write_workspace: bool,
-    /// 允许执行本地命令/工具。
+    /// 选择 Workspace 模式，要求同时开启工作区写入。
     pub execute: bool,
     /// 允许使用网络抓取工具。
     pub network: bool,
@@ -25,7 +25,7 @@ impl Default for CapabilitiesConfig {
 }
 
 impl CapabilitiesConfig {
-    /// 安全只读基线：仅允许读取工作区，禁止写入、执行与联网。
+    /// 选择 CLI 只读权限和只读沙箱，并拒绝网页获取和搜索工具。
     pub const fn read_only() -> Self {
         Self {
             read_workspace: true,
@@ -91,5 +91,22 @@ impl CapabilitiesConfig {
         } else {
             SandboxMode::ReadOnly
         }
+    }
+}
+
+impl KianaOptions {
+    /// 按声明式能力集配置权限与沙箱边界。永不隐式开启 `BypassPermissions`。
+    pub fn capabilities(mut self, capabilities: CapabilitiesConfig) -> Self {
+        self.requested_capabilities = Some(capabilities);
+        self.permission_mode = Some(capabilities.resolved_permission_mode());
+        self.sandbox = Some(capabilities.resolved_sandbox_mode());
+        if !capabilities.network {
+            for rule in ["tool:web_fetch", "tool:web_search"] {
+                if !self.permission_deny.iter().any(|item| item == rule) {
+                    self.permission_deny.push(rule.into());
+                }
+            }
+        }
+        self
     }
 }

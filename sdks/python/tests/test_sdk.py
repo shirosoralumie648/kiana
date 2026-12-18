@@ -61,6 +61,20 @@ def fixture_options(mode: str, **kwargs: object) -> KianaOptions:
 
 
 class KianaPythonSdkTests(unittest.TestCase):
+    def test_reject_unsupported_capabilities_and_session_modes(self) -> None:
+        for options in (
+            KianaOptions(capabilities=CapabilitiesConfig(read_workspace=False)),
+            KianaOptions(capabilities=CapabilitiesConfig(execute=True)),
+            KianaOptions(session_mode="resume"),
+            KianaOptions(session_mode="fork", session_target="   "),
+            KianaOptions(session_mode="continue", session_target="a"),
+            KianaOptions(session_mode="frok"),  # type: ignore[arg-type]
+        ):
+            for check in (validate_options, build_cli_args):
+                with self.subTest(options=options), self.assertRaises(KianaConfigError):
+                    check(options)
+        self.assertIn("--fork", build_cli_args(KianaOptions(session_mode="fork", session_target="a")))
+
     def test_nonfinite_outbound_json_is_rejected_without_sending_a_turn(self) -> None:
         with KianaClient.connect(fixture_options("structured")) as session:
             for value in (float("nan"), float("inf"), float("-inf")):
@@ -120,6 +134,7 @@ class KianaPythonSdkTests(unittest.TestCase):
         self.assertIn("--sandbox", caps_argv)
         self.assertIn("workspace-write", caps_argv)
         self.assertIn("--deny=tool:web_fetch", caps_argv)
+        self.assertIn("--deny=tool:web_search", caps_argv)
         self.assertNotIn("bypass", caps_argv)
         explicit_argv = build_cli_args(KianaOptions(
             capabilities=CapabilitiesConfig.workspace_execute(), permission_mode="read-only",

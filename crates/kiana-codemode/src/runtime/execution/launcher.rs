@@ -134,7 +134,7 @@ pub type VmLauncher = Arc<
 
 /// TS 的 `errorMessage(error)`：`Error` 取 `message`，否则 `String(error)`。
 ///
-/// Rust 侧错误的 `Display` 就是 TS 的 `message`（ARCHITECTURE.md §4.1），所以这里直接取 `Display`。
+/// Rust 侧错误的 `Display` 就是 TS 的 `message`（docs/wiki/reference/ARCHITECTURE.md §4.1），所以这里直接取 `Display`。
 /// `host.rs`/`inline.rs`/`remote.rs` 的 launcher 用它把失败文本拼进
 /// `Failed to load QuickJS: …` 这类前缀（TS 的同一个导入）。
 pub fn error_message(error: &(dyn std::error::Error + 'static)) -> String {

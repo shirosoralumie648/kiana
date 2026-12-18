@@ -41,7 +41,7 @@
 //! # 保真约束
 //!
 //! - 四个错误 `name` 与固定消息文本是跨 crate 的冻结契约（`tests/api_surface.rs` 逐字断言；
-//!   `spec/telemetry-mcp.md` §27.2）。
+//!   `docs/wiki/reference/spec/telemetry-mcp.md` §27.2）。
 //! - `id` 与 `error.code` 必须按 ECMAScript `Number::toString` 写出（`1` 而不是 `1.0`）；
 //!   否则线上字节会变化，`tests/wire.rs` 断言的是逐字文本（当前稳定契约，改动需同步测试）。
 //! - TS 的 `parseJsonRpcMessage` 在类型守卫通过后**返回入参本身**（未知顶层键与键序都保留）。
@@ -64,7 +64,7 @@ use serde_json::Value;
 
 /// `JsonRpcId`：字符串或数字。
 ///
-/// `PartialEq`/`Eq`/`Hash` 手写为 JS **SameValueZero** 语义（`spec/telemetry-mcp.md` §30.2）：
+/// `PartialEq`/`Eq`/`Hash` 手写为 JS **SameValueZero** 语义（`docs/wiki/reference/spec/telemetry-mcp.md` §30.2）：
 /// 数字 `1` 与字符串 `"1"` 是不同的键；`-0` 与 `0` 是同一个键；`NaN` 等于 `NaN`
 /// （`is_json_rpc_id` 不接受 `NaN`，但客户端可以构造出它）。
 /// 这是 `McpClient.pending` / `progressRequests` / `incoming` 三张 `Map` 的键语义。
@@ -219,7 +219,7 @@ pub struct JsonRpcNotification {
 /// `params` 的反序列化：字段缺失 → `None`，显式 `null` → `Some(Value::Null)`。
 ///
 /// 派生 `Option<Value>` 会把 `null` 折成 `None`，从而丢掉 `"params":null`（TS 保留它，
-/// `isJsonRpcNotification` 只看 `"id" in message`）。见 `spec/telemetry-mcp.md` §9。
+/// `isJsonRpcNotification` 只看 `"id" in message`）。见 `docs/wiki/reference/spec/telemetry-mcp.md` §9。
 ///
 /// 字段缺失由字段上的 `#[serde(default)]` 负责（走 `Option::default()` → `None`），
 /// 只有键存在时才会调用本函数；所以这里无条件返回 `Some(..)` 是正确的，不要把它改成

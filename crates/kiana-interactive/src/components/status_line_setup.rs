@@ -1,21 +1,15 @@
-use std::path::Path;
-use std::process::Stdio;
-use std::sync::LazyLock;
-use std::time::Duration;
+//! Operational status fields for the SDK footer.
 
 use kiana_config::settings::SettingsManager;
-use kiana_session::panel_commands::sanitize_status_text;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
 
 pub(crate) fn ops_snapshot(settings: &SettingsManager) -> Value {
     let offline = kiana_core::config::is_offline_mode_nonempty();
-    let telemetry_enabled = !offline
-        && settings.get_telemetry_settings().enabled != Some(false)
-        && !std::env::var("OTEL_SDK_DISABLED")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
-        && !std::env::var("KIANA_TELEMETRY").is_ok_and(|value| value.trim() == "0");
+    // Show the same export policy as doctor. A permitted exporter may still
+    // have no endpoint, and the updater treats a nonempty "0" as offline.
+    let telemetry_enabled =
+        kiana_session::doctor::telemetry_disabled_reason(Some(settings.resolved().value()), false)
+            .is_none();
     let cache = kiana_core::updates::VersionCache::load(&settings.agent_dir());
     let update_status = if offline {
         "offline"
@@ -54,148 +48,50 @@ pub(crate) fn ops_badge(settings: &SettingsManager) -> String {
     let ops = ops_snapshot(settings);
     let updates = ops["updates"]["status"].as_str().unwrap_or("unknown");
     let telemetry = if ops["telemetry"]["enabled"].as_bool() == Some(true) {
-        "on"
+        "allowed"
     } else {
-        "off"
+        "blocked"
     };
     let policy = if ops["policy"]["managed"].as_bool() == Some(true) {
         "managed"
     } else {
         "local"
     };
-    format!("Updates {updates} · Telemetry {telemetry} · Policy {policy}")
+    format!("Updates {updates} · OTLP {telemetry} · Policy {policy}")
 }
 
-pub(crate) fn command_payload(
-    model: Option<&str>,
-    provider: Option<&str>,
-    cwd: &str,
-    session_id: &str,
-    context_percent: Option<f64>,
-    ops: Option<Value>,
-) -> String {
-    let mut value = json!({
-        "model": model,
-        "provider": provider,
-        "cwd": cwd,
-        "sessionId": session_id,
-        "contextUsedPercent": context_percent,
-    });
-    if let Some(ops) = ops {
-        value["ops"] = ops;
-    }
-    kiana_json::js_object::stringify(&value)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(unix)]
-struct ProcessGroup(std::cell::Cell<Option<i32>>);
-
-#[cfg(unix)]
-impl ProcessGroup {
-    fn new(pid: u32) -> Self {
-        Self(std::cell::Cell::new(i32::try_from(pid).ok()))
-    }
-
-    fn disarm(&self) {
-        self.0.set(None);
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.get() {
-            // SAFETY: this is the process group created for this child and the child has not
-            // been reaped yet. A negative PID addresses the group so shell pipelines are
-            // cancelled with their parent on timeout or cancellation.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
+    #[test]
+    fn footer_distinguishes_export_policy_from_update_status() {
+        const PROBE: &str = "KIANA_FOOTER_POLICY_TEST";
+        if let Ok(expected) = std::env::var(PROBE) {
+            let settings = SettingsManager::in_memory(Default::default());
+            assert!(ops_badge(&settings).contains(&format!("Updates offline · OTLP {expected}")));
+            let disabled = SettingsManager::in_memory(
+                serde_json::from_value(json!({"telemetry":{"enabled":false}})).unwrap(),
+            );
+            assert!(ops_badge(&disabled).contains("OTLP blocked"));
+            return;
+        }
+        // Keep process-wide switches out of other tests.
+        for (telemetry, sdk_disabled, expected) in [
+            ("true", "0", "allowed"),
+            ("false", "0", "blocked"),
+            ("true", "on", "blocked"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("footer_distinguishes_export_policy_from_update_status")
+                .env(PROBE, expected)
+                .env("KIANA_OFFLINE", "0")
+                .env("KIANA_TELEMETRY", telemetry)
+                .env("OTEL_SDK_DISABLED", sdk_disabled)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         }
     }
-}
-
-pub(crate) async fn run_command(
-    command: &str,
-    cwd: &Path,
-    stdin: &str,
-    timeout_ms: u64,
-    cancel: &CancellationToken,
-) -> Option<Vec<String>> {
-    if cancel.is_cancelled() {
-        return None;
-    }
-    #[cfg(windows)]
-    let mut shell = {
-        let mut shell = tokio::process::Command::new("cmd.exe");
-        shell.args(["/D", "/C", command]);
-        shell
-    };
-    #[cfg(not(windows))]
-    let mut shell = {
-        let mut shell = tokio::process::Command::new("sh");
-        shell.args(["-c", command]);
-        shell
-    };
-    #[cfg(unix)]
-    shell.process_group(0);
-    let mut child = shell
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    #[cfg(unix)]
-    let process_group = ProcessGroup::new(child.id()?);
-    let mut input = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-    let work = async {
-        let write = async move {
-            // Commands that do not consume stdin can still produce a valid status frame.
-            let _ = input.write_all(stdin.as_bytes()).await;
-        };
-        let read = async move {
-            let mut buf = Vec::new();
-            stdout.take(65_536).read_to_end(&mut buf).await.ok()?;
-            Some(buf)
-        };
-        let ((), output) = tokio::join!(write, read);
-        let output = output?;
-        let status = child.wait().await;
-        #[cfg(unix)]
-        process_group.disarm();
-        if !status.ok()?.success() {
-            return None;
-        }
-        Some(
-            String::from_utf8_lossy(&output)
-                .lines()
-                .map(|line| sanitize_status_text(line.trim()))
-                .filter(|line| !line.trim().is_empty())
-                .take(3)
-                .collect(),
-        )
-    };
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => None,
-        result = tokio::time::timeout(Duration::from_millis(timeout_ms.clamp(100, 30_000)), work) => {
-            result.ok().flatten()
-        }
-    }
-}
-
-pub(crate) fn expand_title(template: &str, app: &str, model: &str, cwd: &str) -> String {
-    static PLACEHOLDER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\{(app|model|cwd)\}").expect("title placeholder regex")
-    });
-    PLACEHOLDER
-        .replace_all(template, |capture: &regex::Captures<'_>| {
-            match &capture[1] {
-                "app" => app,
-                "model" => model,
-                _ => cwd,
-            }
-        })
-        .into_owned()
 }

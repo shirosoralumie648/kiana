@@ -1,3 +1,5 @@
+//! 管理模型调用的传输和会话相关运行选项，写入路径沿用设置管理器的作用域规则。
+
 use kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS;
 
 use super::CACHE_WARMING_MODES;

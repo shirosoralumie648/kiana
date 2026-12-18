@@ -1,3 +1,5 @@
+//! 把工具权限回调绑定到活动会话。会话已释放时返回不可用结果，避免回调延长会话寿命。
+
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

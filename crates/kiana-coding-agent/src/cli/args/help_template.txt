@@ -1,7 +1,10 @@
-{bold_open}{app}{bold_close} - AI coding assistant
+{bold_open}{app}{bold_close} - Agent for coding, Work for teams and personal tasks
 
 {bold_open}Usage:{bold_close}
   {app} [options] [--] [@files...] [messages...]
+  {app} --app agent              Open Agent here (Ctrl+P for commands)
+  {app} work                     Open the Personal PM desk (F7 for teams, F8 for help)
+  {app} --app work               Open this project’s PM session
 
 {bold_open}Commands:{bold_close}
   {app} install <source> [-l]     Install extension source and add to settings
@@ -15,7 +18,17 @@
   {app} doctor                    Run environment diagnostics (--env, --json, --strict, --bundle)
   {app} connect [options]         Validate or open an outbound Worker Mesh relay connection
   {app} sync <command>            Inspect config and memory sync boundaries (status|plan|check-isolation)
-  {app} work                      Inspect, check, or audit durable work
+  {app} work charter <alias>      Review this project’s goal and boundaries
+  {app} work [--web]              Open the native Work desk or local browser for teams and tasks
+  {app} work team [command]       List teams, create one from a template, or queue a flow
+  {app} work --classic            Open the Personal PM in the Kiana conversation view
+  {app} work desk --web --personal-settings  Allow viewing and editing personal facts and preferences
+  {app} work --web --device-handoffs  Allow reviewed offers via the configured account channel
+  {app} work [--web] --project-dir <dir>  Review handoffs, answer questions and view project replies
+  {app} work run [--preview] <id> <dir> ...  Run reviewed handoffs in dependency order
+  {app} work take <id> [--source-dir <dir>]  Check upstream versions before running a handoff
+  {app} work result <id>          Read this accepted handoff’s reply in its project
+  {app} work <command>            Inspect, check, or audit durable work
   {app} worktree                  Manage project worktrees
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
@@ -73,7 +86,7 @@
   --profile <name>               Select a named settings profile
   --no-config                    Skip user, project, and local settings
   --name, -n <name>              Set session display name
-  --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
+  --models <patterns>            Comma-separated model patterns for session model selection
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
   --no-tools, -nt                Disable all tools by default (built-in and extension)
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
@@ -110,7 +123,8 @@
   --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
-  --tui-mode <mode>              TUI mode: regular (default) or fullscreen
+  --app <agent|work>             Open Agent or the current project’s Work session
+  --tui-mode <mode>              TUI screen: regular (Agent default) or fullscreen (Work default)
   --serve                        Run the daemon event service (SSE/WebSocket/REST) and exit on SIGINT
   --serve-addr <host:port>       Daemon listen address (default 127.0.0.1:0)
   --serve-token <token>          Override the auto-generated daemon bearer token
@@ -121,7 +135,7 @@
   --offline                      Disable startup network operations (same as KIANA_OFFLINE=1)
   --                             End option parsing; treat remaining arguments as messages/files
   --help, -h                     Show this help
-  --version, -v                  Show version number
+  --version, -v, -V              Show version number
 
 {bold_open}Built-in Tools:{bold_close}
   Default tools: read, bash, edit, write, grep, find, ls
@@ -132,14 +146,14 @@
 Extensions can register additional flags.{extension_flags_text}
 
 {bold_open}Examples:{bold_close}
-  # Print a provider API key for an external client
-  {app} auth print-api-key --provider openai
-
-  # Print an OAuth bearer token for an external client (refreshes if expired)
-  {app} auth print-bearer-token --provider openai-codex
-
-  # Interactive mode
+  # Start Agent in this directory. Use /model to select a model
   {app}
+
+  # Open Work and use Ctrl+G to find a delivery needing attention
+  {app} work
+
+  # Inspect the current project's work list without a model request
+  {app} --app work -p "/work list"
 
   # Interactive mode with initial prompt
   {app} "List all .ts files in src/"

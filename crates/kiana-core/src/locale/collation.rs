@@ -116,7 +116,7 @@ fn process_collator() -> Option<&'static icu_collator::CollatorBorrowed<'static>
 
 /// `a.localeCompare(b)`：运行时默认 locale 的 ICU collation。
 ///
-/// 无法建立 collator 时回退字节序（ARCHITECTURE.md §8 第 27 条的约定）。
+/// 无法建立 collator 时回退字节序（docs/wiki/reference/ARCHITECTURE.md §8 第 27 条的约定）。
 pub fn locale_compare(a: &str, b: &str) -> Ordering {
     match process_collator() {
         Some(collator) => collator.compare(a, b),

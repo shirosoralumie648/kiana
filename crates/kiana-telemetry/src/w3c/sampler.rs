@@ -1,3 +1,5 @@
+//! 按追踪标识作出采样决定，使同一条追踪中的采样结果可复现。
+
 use super::{TraceId, TraceParent};
 
 /// Decides whether a span's W3C sampled flag should be set.

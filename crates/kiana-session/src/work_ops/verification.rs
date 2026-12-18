@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use kiana_core::artifact_store::ArtifactStore;
 use kiana_json::stringify;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -73,6 +74,26 @@ pub struct CheckWorkReport {
 impl CheckWorkReport {
     pub fn to_json(&self) -> String {
         stringify(&json!(self))
+    }
+
+    /// Evaluate frozen criteria against the latest durable run, host receipt key,
+    /// and optional session [`ArtifactStore`] for spilled (> 8 KiB) tool evidence.
+    pub fn verify_header_with_artifacts(
+        work: &WorkHeader,
+        workdir: Option<&Path>,
+        cwd: Option<&Path>,
+        agent_dir: &Path,
+        require_receipt: bool,
+        artifact_store: Option<&ArtifactStore>,
+    ) -> Self {
+        verify_work_header_inner(
+            work,
+            workdir,
+            cwd,
+            agent_dir,
+            require_receipt,
+            artifact_store,
+        )
     }
 
     fn finish(&mut self, status: CheckWorkOutcome, exit: CheckExitCode) {
@@ -151,12 +172,22 @@ pub fn verify_work_record(
     cwd: Option<&Path>,
     agent_dir: &Path,
 ) -> CheckWorkReport {
+    verify_record_with_artifacts(record, workdir, cwd, agent_dir, None)
+}
+
+pub(crate) fn verify_record_with_artifacts(
+    record: &WorkEngineRecord,
+    workdir: Option<&Path>,
+    cwd: Option<&Path>,
+    agent_dir: &Path,
+    artifact_store: Option<&ArtifactStore>,
+) -> CheckWorkReport {
     let mut report = empty_check_report();
     report.work_uid = Some(record.uid.0.clone());
     report.work_id = record.legacy.as_ref().map(|work| work.work_id.0);
     let Some(current) = &record.current else {
         if let Some(legacy) = &record.legacy {
-            return verify_work_header(legacy, workdir, cwd, agent_dir, true);
+            return verify_work_header_inner(legacy, workdir, cwd, agent_dir, true, artifact_store);
         }
         return report;
     };
@@ -204,7 +235,7 @@ pub fn verify_work_record(
             .expect("v2 and v3 lifecycle names agree");
         header.detached = current.detached;
         header.active_run_id = None;
-        return verify_work_header(&header, workdir, cwd, agent_dir, true);
+        return verify_work_header_inner(&header, workdir, cwd, agent_dir, true, artifact_store);
     }
     if terminal.outcome == RunTerminalOutcome::Success {
         report.failures.push(json!({
@@ -229,6 +260,17 @@ pub fn verify_work_header(
     cwd: Option<&Path>,
     agent_dir: &Path,
     require_receipt: bool,
+) -> CheckWorkReport {
+    verify_work_header_inner(work, workdir, cwd, agent_dir, require_receipt, None)
+}
+
+fn verify_work_header_inner(
+    work: &WorkHeader,
+    workdir: Option<&Path>,
+    cwd: Option<&Path>,
+    agent_dir: &Path,
+    require_receipt: bool,
+    artifact_store: Option<&ArtifactStore>,
 ) -> CheckWorkReport {
     let mut report = empty_check_report();
     report.work_id = Some(work.work_id.0);
@@ -280,7 +322,8 @@ pub fn verify_work_header(
         workdir: receipt_root.map(crate::receipt::canonical_workdir),
         workspace_revision: receipt_root.and_then(crate::receipt::workspace_head),
     };
-    let (verification, executions) = verify_persisted_work(result, agent_dir, Some(&expected));
+    let (verification, executions, unattested_shell) =
+        verify_persisted_work(result, agent_dir, Some(&expected), artifact_store);
     report.workspace_revision = expected.workspace_revision;
     if verification.mismatches > 0 {
         hard_failed = true;
@@ -290,12 +333,6 @@ pub fn verify_work_header(
         }));
     }
     record_provenance_failure(&mut report, result);
-    let unattested_shell = result
-        .evidence
-        .iter()
-        .zip(&executions)
-        .any(|(item, record)| crate::acceptance::is_shell_tool(&item.tool) && record.is_none());
-    let executions: Vec<_> = executions.into_iter().flatten().collect();
     let has_verified_evidence = verification
         .evidence
         .iter()
@@ -443,146 +480,5 @@ fn evaluate_criterion(
     evaluate_file_criterion(criterion, root)
 }
 
-fn evaluate_file_criterion(criterion: &str, root: Option<&Path>) -> CriterionResult {
-    let prefix = if criterion.starts_with("file_written:") {
-        "file_written:"
-    } else {
-        "file:"
-    };
-    let Some(file) = criterion.strip_prefix(prefix) else {
-        return (
-            "unchecked",
-            "unsupported_criterion",
-            "No deterministic check for this criterion".into(),
-        );
-    };
-    let trimmed = file.trim();
-    let (file, csv_columns_json) = if let Some((p, rest)) = trimmed.split_once(" csv-columns:") {
-        (p.trim(), Some(rest.trim().to_owned()))
-    } else if let Some((p, c)) = trimmed.split_once(":col=") {
-        let cols: Vec<&str> = c.split(',').map(str::trim).collect();
-        (p.trim(), Some(stringify(&json!(cols))))
-    } else {
-        (trimmed, None)
-    };
-    let (file, mode) = [" exists", " non-empty", " json-valid"]
-        .into_iter()
-        .find_map(|suffix| file.strip_suffix(suffix).map(|path| (path, Some(suffix))))
-        .unwrap_or((file, None));
-    let path = Path::new(file);
-    let outside = || {
-        (
-            "unchecked",
-            "path_outside_workdir",
-            "Path must resolve inside the workspace".into(),
-        )
-    };
-    if file.is_empty()
-        || file.contains(['\\', ':'])
-        || path
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-    {
-        return outside();
-    }
-    let Some(root) = root else {
-        return (
-            "unchecked",
-            "workdir_unknown",
-            "Workspace root is unknown".into(),
-        );
-    };
-    let Ok(root) = root.canonicalize() else {
-        return (
-            "unchecked",
-            "workdir_unavailable",
-            "Workspace root cannot be resolved".into(),
-        );
-    };
-    if !root.is_dir() {
-        return (
-            "unchecked",
-            "workdir_unavailable",
-            "Workspace root is not a directory".into(),
-        );
-    }
-    let resolved = match resolve_criterion_file(&root, path) {
-        Ok(path) => path,
-        Err(failure) => return failure,
-    };
-    if csv_columns_json.is_some() || mode.is_some() || prefix == "file_written:" {
-        let Some(relative) = resolved.strip_prefix(&root).ok().and_then(Path::to_str) else {
-            return outside();
-        };
-        let criterion = if let Some(columns_json) = csv_columns_json {
-            format!("file:{relative} csv-columns:{columns_json}")
-        } else {
-            format!("{prefix}{relative}{}", mode.unwrap_or_default())
-        };
-        let context = AcceptanceContext::new(root, &[]);
-        if let Some(leaf) = evaluate_acceptance(&[criterion], &context)
-            .leaves
-            .into_iter()
-            .next()
-        {
-            return if !leaf.checked {
-                if leaf.detail.starts_with("refusing to follow symlink") {
-                    return symlink_escape();
-                }
-                ("unchecked", "file_unverifiable", leaf.detail)
-            } else if leaf.holds {
-                ("holds", "file_verified", leaf.detail)
-            } else {
-                ("failed", "file_check_failed", leaf.detail)
-            };
-        }
-    }
-    (
-        "holds",
-        "file_exists",
-        "Required regular file exists".into(),
-    )
-}
-
-fn symlink_escape() -> CriterionResult {
-    (
-        "unchecked",
-        "path_outside_workdir",
-        "A symlink in the file path escapes the workspace or cannot be resolved".into(),
-    )
-}
-
-fn resolve_criterion_file(root: &Path, path: &Path) -> Result<PathBuf, CriterionResult> {
-    let mut resolved = root.to_owned();
-    for part in path.components() {
-        resolved.push(part);
-        match resolved.canonicalize() {
-            Ok(candidate) if candidate.starts_with(root) => resolved = candidate,
-            Ok(_) => return Err(symlink_escape()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if resolved
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_symlink())
-                {
-                    return Err(symlink_escape());
-                }
-                return Err(("failed", "file_missing", "Required file is missing".into()));
-            }
-            Err(_) => {
-                return Err((
-                    "unchecked",
-                    "file_unavailable",
-                    "Required file cannot be inspected".into(),
-                ));
-            }
-        }
-    }
-    if !resolved.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Err((
-            "failed",
-            "not_regular_file",
-            "Required path is not a regular file".into(),
-        ));
-    }
-    Ok(resolved)
-}
+mod files;
+use files::evaluate_file_criterion;

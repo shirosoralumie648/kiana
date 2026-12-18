@@ -92,21 +92,14 @@ const LOGIN_OAUTH_OPTIONS: &[&str] = &[
 
 /// `chalk.bold` / `chalk.dim` 是否生效（非 TTY 时是纯文本）。
 ///
-/// 判定顺序：`FORCE_COLOR`（值不是 `0`/`false`）优先开启；其次只要 `NO_COLOR` 存在就关闭；
-/// 最后看 stdout 是否为终端。只检查 stdout：帮助与列表都写到 `log`（默认 stdout）；但
-/// `help_hint()` 经 [`dim`] 包装后会被拼接进错误文本（用法错误、未知子命令等），尽管这些
-/// 消息输出到 stderr，其着色与否仍跟随 stdout 的 TTY 状况。
+/// 统一委托给 `kiana_core::terminal_capabilities::env_color_policy()`：
+/// `FORCE_COLOR`（非空且非 `0`/`false` 强制开启，`0`/`false` 强制关闭）优先；其次非空
+/// `NO_COLOR`（空串 `NO_COLOR=""` 不禁用）或 `TERM=dumb` 关闭；最后看 stdout 是否为终端。
+/// 只检查 stdout：帮助与列表都写到 `log`（默认 stdout）；`help_hint()` 经 [`dim`] 包装后
+/// 拼接进错误文本时其着色与否同样跟随 stdout 的 TTY 状况。
 fn color_enabled() -> bool {
-    if let Ok(force) = std::env::var("FORCE_COLOR")
-        && force != "0"
-        && !force.eq_ignore_ascii_case("false")
-    {
-        return true;
-    }
-    if std::env::var_os("NO_COLOR").is_some() {
-        return false;
-    }
-    std::io::stdout().is_terminal()
+    kiana_core::terminal_capabilities::env_color_policy()
+        .allows_color_for_tty(std::io::stdout().is_terminal())
 }
 
 fn bold(text: &str) -> String {

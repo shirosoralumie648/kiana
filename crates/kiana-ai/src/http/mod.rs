@@ -11,7 +11,7 @@
 //! | `mod.rs` | 契约：`HttpClient`/`HttpRequest`/`HttpResponse`/`HttpError`/`ByteStream` | 已冻结（§4.9） |
 //! | `reqwest_client.rs` | 默认 `HttpClient` 实现（reqwest + rustls） | ai-team |
 //!
-//! 契约本身**不得改名**（`ARCHITECTURE.md` §4.9）；实现者只填 `reqwest_client.rs`。
+//! 契约本身**不得改名**（`docs/wiki/reference/ARCHITECTURE.md` §4.9）；实现者只填 `reqwest_client.rs`。
 //!
 //! # 为什么需要这一层
 //!

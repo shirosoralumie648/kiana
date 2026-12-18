@@ -6,7 +6,7 @@
 //!   测试名沿用 TS 的 `it` 标题。
 //! - `tests/fixtures/mcp_validation.json`：由 TS 参考实现直接生成的对拍向量（101 条校验用例 +
 //!   exposure 用例），错误串与成功时的配置对象逐字比较。
-//! - 注册表 / 工具名匹配 / 常量：TS 无测试，按 `ARCHITECTURE.md` §4.8 第 9 条新写。
+//! - 注册表 / 工具名匹配 / 常量：TS 无测试，按 `docs/wiki/reference/ARCHITECTURE.md` §4.8 第 9 条新写。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -60,7 +60,7 @@
 //! - [`parse_streaming`] 不返回 `Result`：最坏情况回退为空对象 `{}`，不会把“解析失败”
 //!   暴露给调用方；返回的 `bool` 只区分「严格/修复解析成功」与「partial 回退（含空输入）」，
 //!   是 TS 不可观察的补充信息（见 [`js_parse`](mod@js_parse)）。
-//! - 两处与 V8 的**被迫偏差**（见 `ARCHITECTURE.md` §8 第 31、32 条）：
+//! - 两处与 V8 的**被迫偏差**（见 `docs/wiki/reference/ARCHITECTURE.md` §8 第 31、32 条）：
 //!   `1e400` 这类溢出数字落为 `Value::Null`（`serde_json::Number` 存不下 `Infinity`）；
 //!   孤立 UTF-16 代理项被替换为 U+FFFD。对**解析结果**再调用
 //!   `String()`/`typeof`/truthiness 时，个别值因此与 TS 不同（见

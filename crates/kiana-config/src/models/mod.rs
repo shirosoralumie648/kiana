@@ -29,7 +29,7 @@
 //! `virtual_models` 可以最后看。
 //!
 //! # 约束
-//! 本模块不定义新的持久化格式，可观察行为以 `spec/ca-config-models.md` 为准；对外 API 的
+//! 本模块不定义新的持久化格式，可观察行为以 `docs/wiki/reference/spec/ca-config-models.md` 为准；对外 API 的
 //! 增删会同时影响 `kiana-extensions` 的 JS 桥与 `kiana-coding-agent` 的再导出面。
 
 pub mod catalog_http;

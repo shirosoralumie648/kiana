@@ -2,7 +2,7 @@
 
 use super::TuiBase;
 
-/// 定时器抽象（`spec/tui-core.md` §8.2 第 5 条）：生产实现可用 tokio，测试用可手动触发的替身。
+/// 定时器抽象（`docs/wiki/reference/spec/tui-core.md` §8.2 第 5 条）：生产实现可用 tokio，测试用可手动触发的替身。
 pub trait Timer {
     /// 在 `delay_ms` 毫秒后调用一次 `callback`。
     fn set(&mut self, delay_ms: u64, callback: Box<dyn FnOnce()>);
@@ -30,7 +30,7 @@ pub enum RenderDecision {
     Wait(f64),
 }
 
-/// 默认时钟：相对进程启动的单调毫秒（`performance.now()` 的等价物，`spec/tui-core.md` §8.2）。
+/// 默认时钟：相对进程启动的单调毫秒（`performance.now()` 的等价物，`docs/wiki/reference/spec/tui-core.md` §8.2）。
 pub fn monotonic_clock() -> f64 {
     use std::sync::OnceLock;
     use std::time::Instant;
@@ -61,6 +61,7 @@ impl TuiBase {
         self.render_requested.set(false);
         self.cancel_render_timer();
         self.last_render_at = (self.clock)();
+        self.tick_motion();
     }
 
     /// `resetRenderState()`（默认空；具体渲染器覆盖）。
@@ -104,9 +105,60 @@ impl TuiBase {
     /// 初值 0，所以**第一次**调度必然 `delay = max(0, 16 - now) = 0`，下一拍就渲染；此后每次
     /// 渲染都会把 `lastRenderAt` 推到当前时刻，节流窗口才真正生效。默认时钟
     /// （[`monotonic_clock`]）与之一致：返回值随真实时间前进，因此本方法不会永远返回 `Wait`。
+    ///
+    /// 当普通重绘标志空闲时，也会查询挂载的 [`crate::motion::MotionScheduler`]：有活跃可见动效时
+    /// 返回对应 `Wait` / `Now`，完全空闲或隐藏时返回 `Idle`（零虚假唤醒）。
     pub fn render_decision(&mut self) -> RenderDecision {
         let decision = self.frame_decision();
+        let decision = if matches!(decision, RenderDecision::Idle) {
+            self.motion_render_decision()
+        } else {
+            decision
+        };
         self.with_paste_wakeup(decision)
+    }
+
+    pub(crate) fn motion_clock_now_ms(&self) -> f64 {
+        self.motion_scheduler.clock().now_ms()
+    }
+
+    pub(crate) fn tick_motion(&self) -> bool {
+        self.motion_scheduler.tick()
+    }
+
+    pub(crate) fn record_motion_frame_flush(&self, elapsed_ms: f64) {
+        self.motion_scheduler.record_frame_flush(elapsed_ms);
+    }
+
+    pub(crate) fn motion_render_decision(&self) -> RenderDecision {
+        if self.stopped.get() {
+            return RenderDecision::Idle;
+        }
+        let Some(deadline_ms) = self.motion_scheduler.next_deadline_ms() else {
+            return RenderDecision::Idle;
+        };
+        let now_ms = self.motion_scheduler.clock().now_ms();
+        let remaining_ms = deadline_ms - now_ms;
+        if !remaining_ms.is_finite() {
+            return RenderDecision::Idle;
+        }
+        if remaining_ms <= 0.0 {
+            RenderDecision::Now
+        } else {
+            RenderDecision::Wait(remaining_ms)
+        }
+    }
+
+    pub(crate) fn merge_render_decisions(a: RenderDecision, b: RenderDecision) -> RenderDecision {
+        match (a, b) {
+            (RenderDecision::Now, _) | (_, RenderDecision::Now) => RenderDecision::Now,
+            (RenderDecision::Wait(ms_a), RenderDecision::Wait(ms_b)) => {
+                RenderDecision::Wait(ms_a.min(ms_b))
+            }
+            (RenderDecision::Wait(ms), RenderDecision::Idle)
+            | (RenderDecision::Idle, RenderDecision::Wait(ms)) => RenderDecision::Wait(ms),
+            (RenderDecision::Idle, RenderDecision::Idle) => RenderDecision::Idle,
+        }
     }
 
     pub(crate) fn with_paste_wakeup(&self, decision: RenderDecision) -> RenderDecision {
@@ -145,6 +197,7 @@ impl TuiBase {
         }
         self.render_requested.set(false);
         self.last_render_at = (self.clock)();
+        self.tick_motion();
         true
     }
 }

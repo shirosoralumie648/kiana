@@ -9,16 +9,13 @@ use crate::sync_engine::SyncScope;
 use crate::sync_layers::{MemoryLayer, MemorySyncEnvelope};
 
 use super::manifest::system_time_millis;
-use super::write_batch::{check_total_bytes, commit_topics};
+use super::write_batch::{check_total_bytes, commit_topics_with_audit};
 use super::{ForgottenEntry, MemoryStore, atomic_write, read_tombstones};
 
 pub(crate) enum SyncApplyOutcome {
     Conflict,
     Unchanged,
-    Written {
-        revision: u64,
-        cascaded: Vec<ForgottenEntry>,
-    },
+    Written,
 }
 
 impl MemoryStore {
@@ -97,6 +94,7 @@ impl MemoryStore {
         expected: Option<&MemorySyncEnvelope>,
         incoming: &MemorySyncEnvelope,
         now_ms: u64,
+        audit: impl FnOnce(u64, &[ForgottenEntry]) -> MemoryResult<()>,
     ) -> MemoryResult<SyncApplyOutcome> {
         self.check_sync_binding(incoming.layer, incoming.project_id.as_deref())?;
         if !is_valid_id(&incoming.entry_id) {
@@ -132,14 +130,15 @@ impl MemoryStore {
             .read_index_for_write()?
             .map_or(0, |index| index.revision);
         if incoming.tombstone {
-            let report =
-                self.forget_loaded(id, "remote-sync", now_ms, current_revision, by_id, true)?;
-            let mut cascaded = report.removed;
-            cascaded.retain(|entry| entry.id != *id);
-            Ok(SyncApplyOutcome::Written {
-                revision: report.revision,
-                cascaded,
-            })
+            self.forget_loaded(
+                id,
+                "remote-sync",
+                now_ms,
+                current_revision,
+                by_id,
+                |report| audit(report.revision, &report.removed),
+            )?;
+            Ok(SyncApplyOutcome::Written)
         } else {
             let mut entry = decode_sync_entry(incoming)?;
             entry.revision = current.map_or(1, |entry| entry.revision.saturating_add(1));
@@ -153,15 +152,17 @@ impl MemoryStore {
             by_id.insert(entry.id.clone(), entry);
             check_total_bytes(&by_id, self.config.limits.max_total_bytes)?;
             let revision = current_revision.saturating_add(1);
-            commit_topics(&self.paths, BTreeMap::from([(path, Some(bytes))]), || {
-                let entries = self.index_entries(by_id.into_values());
-                let index = render_index(&entries, revision, &self.config.limits);
-                atomic_write(&self.paths.index_path, index.content.as_bytes())
-            })?;
-            Ok(SyncApplyOutcome::Written {
-                revision,
-                cascaded: Vec::new(),
-            })
+            commit_topics_with_audit(
+                &self.paths,
+                BTreeMap::from([(path, Some(bytes))]),
+                || {
+                    let entries = self.index_entries(by_id.into_values());
+                    let index = render_index(&entries, revision, &self.config.limits);
+                    atomic_write(&self.paths.index_path, index.content.as_bytes())
+                },
+                |_| audit(revision, &[]),
+            )?;
+            Ok(SyncApplyOutcome::Written)
         }
     }
 

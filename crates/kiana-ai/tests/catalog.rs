@@ -1,4 +1,4 @@
-//! 生成模型目录的黄金测试（`spec/ai-core.md` §7.3「生成数据：校验 sha256 与结构」）。
+//! 生成模型目录的黄金测试（`docs/wiki/reference/spec/ai-core.md` §7.3「生成数据：校验 sha256 与结构」）。
 //!
 //! 两个 fixture 都由 TS 参考实现（`/home/ctyun/kiana-work/upstream-reference`）生成：
 //!

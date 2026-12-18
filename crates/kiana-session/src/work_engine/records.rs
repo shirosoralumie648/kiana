@@ -18,6 +18,24 @@ pub struct WorkEngineRecord {
 }
 
 impl WorkEngineRecord {
+    /// Preserve archived runs while projecting controls and ownership from the current ledger.
+    pub(crate) fn projected_header(&self) -> Option<WorkHeader> {
+        let mut header = self.legacy.clone()?;
+        if let Some(current) = &self.current {
+            header.control.clone_from(&current.control);
+            header.revision = current.revision.0;
+            header.detached = current.detached;
+            header.owner_conversation_id.clone_from(&current.owner.0);
+            header.state =
+                crate::subagent::work_store::WorkLifecycle::parse(current.lifecycle.as_str())?;
+            header.active_run_id.clone_from(&current.active_run);
+            if let Some(objective) = &current.control.objective {
+                header.objective.clone_from(objective);
+            }
+        }
+        Some(header)
+    }
+
     /// Resolve both ledger formats through the same authoritative projection.
     /// Use a private copy of the store when the original must remain read-only.
     pub async fn read_all(

@@ -6,7 +6,7 @@
 //! export { createInMemoryTransportPair, InMemoryTransport } from "../transports/in-memory.ts";
 //! ```
 //!
-//! 因此这里同样只是再导出，名字恰好两个（`spec/telemetry-mcp.md` §19.2 / §30.24）：
+//! 因此这里同样只是再导出，名字恰好两个（`docs/wiki/reference/spec/telemetry-mcp.md` §19.2 / §30.24）：
 //!
 //! - [`create_in_memory_transport_pair`]（TS `createInMemoryTransportPair`）——测试夹具的入口；
 //! - [`InMemoryTransport`]——下游测试用它做类型标注，也用它的 `emit_error` 钩子模拟传输层

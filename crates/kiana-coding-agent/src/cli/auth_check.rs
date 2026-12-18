@@ -326,7 +326,7 @@ pub(crate) async fn create_auth_model_runtime(
 /// `auth check --json` 的输出对象。
 ///
 /// 字段顺序与 TS 的对象展开顺序一致：`status`, `provider`, `reason?`, `authType?`,
-/// `credentials?`（见 spec/ca-cli.md §3.3）。
+/// `credentials?`（见 docs/wiki/reference/spec/ca-cli.md §3.3）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AuthCheckJson<'a> {
     /// `status`。

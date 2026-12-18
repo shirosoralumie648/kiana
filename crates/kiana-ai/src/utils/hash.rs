@@ -25,12 +25,12 @@
 //! - `api/mistral_conversations.rs`：由种子生成 tool call id。
 //!
 //! 这些 id 会作为消息/tool call 的一部分被持久化；算法一旦改动，跨版本 id 就不再匹配
-//! （`spec/ai-api-anthropic-openai.md` §9.1 明确要求逐位复刻）。
+//! （`docs/wiki/reference/spec/ai-api-anthropic-openai.md` §9.1 明确要求逐位复刻）。
 //!
 //! # 输出形状
 //!
 //! 结果是两段 base36 **直接拼接**：`h2` 段在前、`h1` 段在后。每段是 1–7 位 base36（无前导零）；
-//! `spec/ai-api-anthropic-openai.md` 的规范样例总长为 13/14 个字符，20 万随机样本的最大值为 14，
+//! `docs/wiki/reference/spec/ai-api-anthropic-openai.md` 的规范样例总长为 13/14 个字符，20 万随机样本的最大值为 14，
 //! 但长度**没有保证**——本文件测试中的空串与 `"abc"` 实测都是 12 位。调用方按需截取（例如取
 //! 前 8 位），但不要把它当成一个数值解析，也不要补零。
 

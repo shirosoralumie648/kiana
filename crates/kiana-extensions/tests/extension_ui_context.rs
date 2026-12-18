@@ -719,8 +719,8 @@ impl ExtensionUiContext for FakeUi {
             .clone()
     }
 
-    fn theme(&self) -> &Theme {
-        &self.theme
+    fn theme(&self) -> Arc<Theme> {
+        Arc::clone(&self.theme)
     }
 
     fn get_all_themes(&self) -> Vec<ThemeInfo> {
@@ -1084,7 +1084,7 @@ fn theme_members_use_the_same_native_instance() {
         assert_eq!(styled, theme.fg(color, "x"), "token {token}");
         checked += 1;
     }
-    assert_eq!(checked, 54);
+    assert_eq!(checked, 64);
 
     let themes: Vec<String> = fixture.eval(
         "globalThis.__ui.getAllThemes().map((theme) => theme.name + ':' + String(theme.path))",

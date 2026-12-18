@@ -10,7 +10,7 @@
 //! - 否则 `setTimeout(resolve, ms)`，abort 时清掉 timer 并 `reject(new Error("Aborted"))`。
 //!
 //! Rust 用同名文案的错误：[`AbortError`] 携带 `message = "Aborted"`（`name` 保持 TS 的
-//! `Error`；`ARCHITECTURE.md` §4.1 的「`Display` == `error.message`」）。
+//! `Error`；`docs/wiki/reference/ARCHITECTURE.md` §4.1 的「`Display` == `error.message`」）。
 //!
 //! 偏差：`setTimeout(0)` 在 Node 里至少延迟约 1ms，`tokio::time::sleep(Duration::ZERO)`
 //! 只让出一次调度；调用方（重试退避）不依赖这 1ms 的墙钟。

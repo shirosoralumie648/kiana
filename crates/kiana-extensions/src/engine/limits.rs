@@ -1,7 +1,7 @@
 //! 内存/栈/中断预算与 100 ms 看门狗（`interrupted` 标志 + `set_interrupt_handler`）。
 //!
 //! TS 对应物：无（Node 由 V8 的 isolate 限制兜底）。设计文档 §2.7、§10.5；
-//! `ARCHITECTURE.md` §5 的 `engine/limits.rs` 一行。
+//! `docs/wiki/reference/ARCHITECTURE.md` §5 的 `engine/limits.rs` 一行。
 //!
 //! 三条硬规则（§2.7 的实测结论）：
 //!

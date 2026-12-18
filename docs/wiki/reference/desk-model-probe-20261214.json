@@ -1,0 +1,1493 @@
+{
+  "date": "2026-12-14",
+  "model": "Qwen3-4B-Q4_K_M",
+  "server": "llama.cpp b13263",
+  "temperature": 0,
+  "seed": 73,
+  "output_limit": 768,
+  "runs": {
+    "comparison-before": {
+      "kianaSha256": "cd3438cd23f765a16ed2234e558457088430081191e27061a197f84ae4c98c33",
+      "maxTurns": 5,
+      "logSha256": "1b2402d9e604487cb9c49b9a06bc4ac7922bcd5efd0c88bb846cdb8915f190a7",
+      "cliRequests": 34,
+      "checks": 31,
+      "failed": [
+        "train.readOnly",
+        "dispatch.response",
+        "gallery.take.response",
+        "gallery.accepted",
+        "billing.take.response",
+        "billing.accepted",
+        "agent.read",
+        "correction.response",
+        "correction.fact"
+      ],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 4,
+          "observedTools": [
+            "update_plan"
+          ]
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 1,
+          "requests": 5,
+          "observedTools": [
+            "dispatch_project",
+            "update_plan"
+          ]
+        },
+        "gallery.take": {
+          "exit": 1,
+          "requests": 4,
+          "observedTools": [
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 5,
+          "observedTools": [
+            "update_plan"
+          ]
+        },
+        "billing.take": {
+          "exit": 1,
+          "requests": 5,
+          "observedTools": [
+            "edit",
+            "read",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "update_plan"
+          ]
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": [],
+          "rawTagsInExcerpt": true
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 1,
+          "requests": 5,
+          "observedTools": [
+            "dispatch_project",
+            "update_plan"
+          ]
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "escalated": false,
+          "workerStatus": "failed",
+          "checks": "passed",
+          "workerTokens": 12179,
+          "toolCalls": 3
+        },
+        "billing": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 3,
+          "escalated": false,
+          "leadTokens": 794,
+          "workerStatus": "failed",
+          "checks": "passed",
+          "workerTokens": 13063,
+          "toolCalls": 4
+        }
+      },
+      "supplementaryRequests": 0
+    },
+    "comparison-after": {
+      "kianaSha256": "fcc40f5f5752e654025362406e9f6348fd9d9de82bb5030a4447a575339bc6c5",
+      "maxTurns": 5,
+      "logSha256": "3f3eb867e554dcc2655dd78395c6342d1e9a0200e4a74a98febe63866a4f603b",
+      "cliRequests": 20,
+      "checks": 31,
+      "failed": [
+        "billing.take.response",
+        "billing.accepted",
+        "agent.read"
+      ],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "dispatch_project"
+          ]
+        },
+        "gallery.take": {
+          "exit": 0,
+          "requests": 5,
+          "observedTools": [
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "billing.take": {
+          "exit": 1,
+          "requests": 5,
+          "observedTools": [
+            "bash",
+            "edit",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 13284,
+          "toolCalls": 4
+        },
+        "billing": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 820,
+          "workerStatus": "failed",
+          "stopReason": "turn_capped",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11630,
+          "toolCalls": 4
+        }
+      },
+      "supplementaryRequests": 0
+    },
+    "topic-5": {
+      "kianaSha256": "bb18835874266ce03287569c78b4e934a2bee8d87aa0fb72853ee65d7718edf3",
+      "probeSha256": "2f499ef87ee6a56388d0597bc55ebc133bc6877f673dc7ac4b1be2f31e8162e2",
+      "maxTurns": 5,
+      "logSha256": "77788fa14514ea5838d5d7a0b1f96881a0dedddd018edad256ffd15ed270db40",
+      "cliRequests": 22,
+      "checks": 47,
+      "failed": [
+        "billing.take.response",
+        "billing.accepted"
+      ],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "dispatch_project"
+          ]
+        },
+        "gallery.take": {
+          "exit": 0,
+          "requests": 3,
+          "observedTools": [
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "billing.take": {
+          "exit": 1,
+          "requests": 5,
+          "observedTools": [
+            "edit",
+            "read",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.first": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.project": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.resume": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.revise": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 7867,
+          "toolCalls": 2
+        },
+        "billing": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 3,
+          "escalated": false,
+          "leadTokens": 792,
+          "workerStatus": "failed",
+          "stopReason": "turn_capped",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11551,
+          "toolCalls": 4
+        }
+      },
+      "supplementaryRequests": 0
+    },
+    "topic-12": {
+      "kianaSha256": "bb18835874266ce03287569c78b4e934a2bee8d87aa0fb72853ee65d7718edf3",
+      "probeSha256": "b74389981f8f28462a5ecad8ca475247d6d7236b235753a2311eaec8ab866d00",
+      "maxTurns": 12,
+      "logSha256": "8175bfd898883e9d7c8fa212a639ef91495352498c0ab2c54fdc570be5f0a5ed",
+      "cliRequests": 23,
+      "checks": 47,
+      "failed": [],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "dispatch_project"
+          ]
+        },
+        "gallery.take": {
+          "exit": 0,
+          "requests": 4,
+          "observedTools": [
+            "bash",
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "billing.take": {
+          "exit": 0,
+          "requests": 5,
+          "observedTools": [
+            "bash",
+            "edit",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.first": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.project": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.resume": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        },
+        "topic.revise": {
+          "exit": 0,
+          "requests": 1,
+          "observedTools": []
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 10492,
+          "toolCalls": 3
+        },
+        "billing": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 798,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11722,
+          "toolCalls": 3
+        }
+      },
+      "supplementaryRequests": 0
+    },
+    "format-5": {
+      "kianaSha256": "8ecfe0752f3df4ba3310747b2fa8bb9a6db30647f55775b24e47f7cf0f24c9fe",
+      "probeSha256": "a4a2a761cf43430bab519f60895fefab960911288954c04ce115173e156dae46",
+      "maxTurns": 5,
+      "logSha256": "f4ee2224e4900534dc5a2c9625c5ef0e3deb5f95a8b25aaae38b5b674dc51928",
+      "cliRequests": 24,
+      "checks": 48,
+      "failed": [
+        "billing.take.response",
+        "billing.accepted"
+      ],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 12640,
+          "observedTools": []
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 5586,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 0,
+          "requests": 2,
+          "elapsedMs": 32453,
+          "observedTools": [
+            "dispatch_project"
+          ]
+        },
+        "gallery.take": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 60842,
+          "observedTools": [
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 57706,
+          "observedTools": [],
+          "rawTagsInExcerpt": true
+        },
+        "billing.take": {
+          "exit": 1,
+          "requests": 5,
+          "elapsedMs": 93655,
+          "observedTools": [
+            "bash",
+            "edit",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 21486,
+          "observedTools": []
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 63459,
+          "observedTools": [],
+          "rawTagsInExcerpt": true
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "elapsedMs": 20192,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 12371,
+          "observedTools": []
+        },
+        "topic.first": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 7233,
+          "observedTools": []
+        },
+        "topic.project": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 24882,
+          "observedTools": []
+        },
+        "topic.resume": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 7241,
+          "observedTools": []
+        },
+        "topic.revise": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 6475,
+          "observedTools": []
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 13409,
+          "toolCalls": 4
+        },
+        "billing": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 806,
+          "workerStatus": "failed",
+          "stopReason": "turn_capped",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11670,
+          "toolCalls": 4
+        }
+      },
+      "supplementaryRequests": 20,
+      "readComparison": {
+        "withoutNote": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "withNote": [
+          true,
+          false,
+          true,
+          false,
+          true
+        ]
+      },
+      "topicComparison": {
+        "scoped": [
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "mixed": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "cliElapsedMs": 426221
+    },
+    "release-5": {
+      "kianaSha256": "191f01b1a383a9763aff2b71f02a83078d6e348659733a73061c435a91494d8e",
+      "probeSha256": "f4b6df659ff258fc73ed3094ae7f0226b57c17cc1ec46428dd4418fe7702d06d",
+      "maxTurns": 5,
+      "exactJson": true,
+      "logSha256": "0e63cfea75f959322a9933e087459376cf3c0274681369a01b549db859fc53d6",
+      "cliRequests": 24,
+      "checks": 60,
+      "failed": [],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 33112,
+          "observedTools": []
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 15338,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 0,
+          "requests": 2,
+          "elapsedMs": 84048,
+          "observedTools": [
+            "dispatch_project"
+          ]
+        },
+        "gallery.take": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 153225,
+          "observedTools": [
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 43425,
+          "observedTools": []
+        },
+        "billing.take": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 193112,
+          "observedTools": [
+            "bash",
+            "edit",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 61026,
+          "observedTools": []
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 38097,
+          "observedTools": []
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "elapsedMs": 42891,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 26651,
+          "observedTools": []
+        },
+        "topic.first": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 17302,
+          "observedTools": []
+        },
+        "topic.project": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 39312,
+          "observedTools": []
+        },
+        "topic.resume": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 10012,
+          "observedTools": []
+        },
+        "topic.revise": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 13876,
+          "observedTools": []
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 13400,
+          "toolCalls": 4
+        },
+        "billing": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 829,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11830,
+          "toolCalls": 3
+        }
+      },
+      "supplementaryRequests": 25,
+      "readComparison": {
+        "withoutNote": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "withNote": [
+          true,
+          false,
+          true,
+          false,
+          true
+        ]
+      },
+      "topicComparison": {
+        "scoped": [
+          true,
+          true,
+          true,
+          true,
+          false
+        ],
+        "otherFirst": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "otherLast": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "cliElapsedMs": 771427
+    },
+    "release-12": {
+      "kianaSha256": "191f01b1a383a9763aff2b71f02a83078d6e348659733a73061c435a91494d8e",
+      "probeSha256": "f4b6df659ff258fc73ed3094ae7f0226b57c17cc1ec46428dd4418fe7702d06d",
+      "maxTurns": 12,
+      "exactJson": true,
+      "logSha256": "af2eae8c27c164a2a31518f264624beb6629375713d7a2510228aee7610c5dd9",
+      "cliRequests": 22,
+      "checks": 60,
+      "failed": [
+        "billing.take.response",
+        "billing.accepted"
+      ],
+      "cases": {
+        "train": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 27024,
+          "observedTools": []
+        },
+        "agenda": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 14162,
+          "observedTools": []
+        },
+        "dispatch": {
+          "exit": 0,
+          "requests": 2,
+          "elapsedMs": 75485,
+          "observedTools": [
+            "dispatch_project"
+          ]
+        },
+        "gallery.take": {
+          "exit": 0,
+          "requests": 3,
+          "elapsedMs": 109690,
+          "observedTools": [
+            "ls",
+            "read"
+          ]
+        },
+        "gallery.status": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 50965,
+          "observedTools": []
+        },
+        "billing.take": {
+          "exit": 1,
+          "requests": 5,
+          "elapsedMs": 208379,
+          "observedTools": [
+            "edit",
+            "ls",
+            "write"
+          ]
+        },
+        "billing.status": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 48335,
+          "observedTools": []
+        },
+        "switch": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 60785,
+          "observedTools": []
+        },
+        "agent": {
+          "exit": 0,
+          "requests": 2,
+          "elapsedMs": 50863,
+          "observedTools": [
+            "read"
+          ]
+        },
+        "correction": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 30086,
+          "observedTools": []
+        },
+        "topic.first": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 12411,
+          "observedTools": []
+        },
+        "topic.project": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 40668,
+          "observedTools": []
+        },
+        "topic.resume": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 9711,
+          "observedTools": []
+        },
+        "topic.revise": {
+          "exit": 0,
+          "requests": 1,
+          "elapsedMs": 16129,
+          "observedTools": []
+        }
+      },
+      "receipts": {
+        "gallery": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 7807,
+          "toolCalls": 2
+        },
+        "billing": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 834,
+          "workerStatus": "failed",
+          "stopReason": "permission_denied",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11808,
+          "toolCalls": 3
+        }
+      },
+      "supplementaryRequests": 0,
+      "cliElapsedMs": 754693
+    },
+    "route-5": {
+      "kianaSha256": "191f01b1a383a9763aff2b71f02a83078d6e348659733a73061c435a91494d8e",
+      "probeSha256": "f4b6df659ff258fc73ed3094ae7f0226b57c17cc1ec46428dd4418fe7702d06d",
+      "maxTurns": 5,
+      "exactJson": true,
+      "logSha256": "fe1cf975e5171c1c301d26840beba60d413025c60892cba0b6864077987f5801",
+      "cliRequests": 22,
+      "checks": 32,
+      "failed": [
+        "short.direct.1.accepted",
+        "short.project.1.accepted",
+        "ongoing.project.1.accepted",
+        "ongoing.project.2.prerequisite"
+      ],
+      "cases": {
+        "short.direct.1": {
+          "exit": 1,
+          "requests": 5,
+          "elapsedMs": 182376,
+          "observedTools": [
+            "ls",
+            "read"
+          ],
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": false,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "fileSeen": true
+          }
+        },
+        "short.project.1": {
+          "exit": 1,
+          "requests": 5,
+          "elapsedMs": 175207,
+          "observedTools": [
+            "bash",
+            "ls",
+            "read"
+          ],
+          "plannerRequests": 1,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": false,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "fileSeen": true
+          }
+        },
+        "ongoing.project.1": {
+          "exit": 1,
+          "requests": 4,
+          "elapsedMs": 152381,
+          "observedTools": [
+            "bash",
+            "write"
+          ],
+          "plannerRequests": 1,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": false,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true
+          }
+        },
+        "ongoing.direct.1": {
+          "exit": 0,
+          "requests": 3,
+          "elapsedMs": 55175,
+          "observedTools": [
+            "bash",
+            "write"
+          ],
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true
+          }
+        },
+        "ongoing.direct.2": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 76292,
+          "observedTools": [
+            "bash",
+            "edit",
+            "read"
+          ],
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true,
+            "priorFileSeen": true
+          }
+        }
+      },
+      "receipts": {
+        "short.direct.1": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "escalated": false,
+          "workerStatus": "failed",
+          "stopReason": "turn_capped",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 13502,
+          "toolCalls": 5
+        },
+        "short.project.1": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 3,
+          "escalated": false,
+          "leadTokens": 596,
+          "workerStatus": "failed",
+          "stopReason": "turn_capped",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 10922,
+          "toolCalls": 4
+        },
+        "ongoing.project.1": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 822,
+          "workerStatus": "failed",
+          "stopReason": "permission_denied",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 8669,
+          "toolCalls": 2
+        },
+        "ongoing.direct.1": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 8320,
+          "toolCalls": 2
+        },
+        "ongoing.direct.2": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 14299,
+          "toolCalls": 4
+        }
+      },
+      "supplementaryRequests": 0,
+      "skipped": [
+        "ongoing.project.2"
+      ],
+      "cliElapsedMs": 641431
+    },
+    "route-12": {
+      "kianaSha256": "191f01b1a383a9763aff2b71f02a83078d6e348659733a73061c435a91494d8e",
+      "probeSha256": "f4b6df659ff258fc73ed3094ae7f0226b57c17cc1ec46428dd4418fe7702d06d",
+      "maxTurns": 12,
+      "exactJson": true,
+      "logSha256": "020a12573fc707746043bb685d6495fe8af111827ba2d8d245892500b3f02b47",
+      "cliRequests": 26,
+      "checks": 39,
+      "failed": [
+        "ongoing.project.2.accepted"
+      ],
+      "cases": {
+        "short.direct.1": {
+          "exit": 0,
+          "requests": 3,
+          "elapsedMs": 102195,
+          "observedTools": [
+            "ls",
+            "read"
+          ],
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "fileSeen": true
+          }
+        },
+        "short.project.1": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 129780,
+          "observedTools": [
+            "ls",
+            "read"
+          ],
+          "plannerRequests": 1,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "fileSeen": true
+          }
+        },
+        "ongoing.project.1": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 235664,
+          "observedTools": [
+            "bash",
+            "write"
+          ],
+          "plannerRequests": 1,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true
+          }
+        },
+        "ongoing.project.2": {
+          "exit": 1,
+          "requests": 5,
+          "elapsedMs": 167024,
+          "observedTools": [
+            "edit",
+            "read"
+          ],
+          "plannerRequests": 1,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": false,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true,
+            "priorFileSeen": true,
+            "history": true
+          }
+        },
+        "ongoing.direct.1": {
+          "exit": 0,
+          "requests": 3,
+          "elapsedMs": 43598,
+          "observedTools": [
+            "bash",
+            "write"
+          ],
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true
+          }
+        },
+        "ongoing.direct.2": {
+          "exit": 0,
+          "requests": 5,
+          "elapsedMs": 80596,
+          "observedTools": [
+            "bash",
+            "edit",
+            "read"
+          ],
+          "plannerRequests": 0,
+          "checks": {
+            "route": true,
+            "worker": true,
+            "accepted": true,
+            "unmodifiedReadme": true,
+            "visibleChanges": true,
+            "content": true,
+            "priorFileSeen": true
+          }
+        }
+      },
+      "receipts": {
+        "short.direct.1": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 7873,
+          "toolCalls": 2
+        },
+        "short.project.1": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "milestones": 2,
+          "escalated": false,
+          "leadTokens": 594,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_exists",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 10730,
+          "toolCalls": 3
+        },
+        "ongoing.project.1": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 814,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11488,
+          "toolCalls": 3
+        },
+        "ongoing.project.2": {
+          "state": "needs_review",
+          "lifecycle": "rejected",
+          "milestones": 6,
+          "escalated": false,
+          "leadTokens": 951,
+          "workerStatus": "failed",
+          "stopReason": "permission_denied",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 11690,
+          "toolCalls": 3
+        },
+        "ongoing.direct.1": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 8239,
+          "toolCalls": 2
+        },
+        "ongoing.direct.2": {
+          "state": "accepted",
+          "lifecycle": "accepted",
+          "escalated": false,
+          "workerStatus": "success",
+          "checks": "passed",
+          "checkResults": [
+            {
+              "family": "file_json_valid",
+              "status": "passed"
+            },
+            {
+              "family": "file_json_exact",
+              "status": "passed"
+            }
+          ],
+          "workerTokens": 14169,
+          "toolCalls": 4
+        }
+      },
+      "supplementaryRequests": 0,
+      "cliElapsedMs": 758857
+    }
+  },
+  "modelSha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+  "serverSha256": "7fbed04a826c9c36a3513941e5caaa70641afa0cafb5c6a8aa541e08bc266f04",
+  "context": 24576
+}

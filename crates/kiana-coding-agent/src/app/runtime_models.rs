@@ -1,3 +1,5 @@
+//! 解析临时密钥、模型作用域和会话选项。命令行密钥取出后清除参数副本，避免随运行时配置传播。
+
 use super::support::{abort_scope_with_timeout, js_truthy};
 use crate::cli::args::Args;
 use crate::cli::setup::{Output, Style};
@@ -14,6 +16,7 @@ use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::diagnostics::DiagnosticKind;
 use kiana_config::settings::layers::ConfigLayerSource;
+use kiana_config::trust::project_trust::AppMode;
 use kiana_session::agent_session::ScopedModel as SessionScopedModel;
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
 use kiana_session::agent_session_services::AgentSessionRuntimeDiagnostic;
@@ -69,6 +72,7 @@ pub(super) fn build_session_options(
     scoped_models: &[kiana_config::models::resolver::ScopedModel],
     has_existing_session: bool,
     inline_api_key: bool,
+    key_provider: Option<&str>,
     model_runtime: &ModelRuntime,
     settings_manager: &SettingsManager,
 ) -> BuiltSessionOptions {
@@ -79,6 +83,7 @@ pub(super) fn build_session_options(
 
     if js_truthy(parsed.provider.as_deref()).is_some()
         && js_truthy(parsed.model.as_deref()).is_none()
+        && parsed.list_models.is_none()
     {
         let provider = parsed.provider.clone().unwrap_or_default();
         diagnostics.push(AgentSessionRuntimeDiagnostic::new(
@@ -91,7 +96,9 @@ pub(super) fn build_session_options(
 
     if let Some(cli_model) = js_truthy(parsed.model.as_deref()).map(str::to_string) {
         let resolved = resolve_cli_model(&ResolveCliModelOptions {
-            cli_provider: parsed.provider.clone(),
+            cli_provider: key_provider
+                .map(str::to_owned)
+                .or_else(|| parsed.provider.clone()),
             cli_model: Some(cli_model),
             cli_thinking: parsed.thinking,
             inline_api_key,
@@ -216,6 +223,106 @@ fn default_session_model(
         Some(scoped.model.clone())
     } else {
         saved_model
+    }
+}
+
+pub(super) fn named_provider(runtime: &ModelRuntime, id: &str) -> Option<String> {
+    runtime
+        .get_providers()
+        .iter()
+        .find(|p| p.id().eq_ignore_ascii_case(id))
+        .map(|p| p.id().to_owned())
+}
+
+pub(super) fn provider_prefix<'a>(
+    runtime: &ModelRuntime,
+    reference: &'a str,
+) -> Option<(String, &'a str)> {
+    // Provider names may themselves contain slashes. Use the longest match.
+    reference.rmatch_indices('/').find_map(|(i, _)| {
+        let name = reference[i + 1..].trim();
+        if name.is_empty() {
+            return None;
+        }
+        named_provider(runtime, reference[..i].trim()).map(|id| (id, name))
+    })
+}
+
+/// Resolve account-visible IDs before matching --model, saved defaults and scopes.
+/// Only the selected provider receives a request when a channel was specified.
+pub(super) async fn discover_startup_models(
+    parsed: &Args,
+    runtime: &ModelRuntime,
+    inline_provider: Option<&str>,
+    app_mode: AppMode,
+    output: &Output,
+) {
+    if parsed.offline || parsed.help || parsed.version || parsed.ephemeral {
+        return;
+    }
+    let listing = parsed.list_models.is_some();
+    let provider = inline_provider
+        .map(str::to_owned)
+        .or_else(|| {
+            parsed
+                .provider
+                .as_deref()
+                .map(|id| named_provider(runtime, id).unwrap_or_else(|| id.to_owned()))
+        })
+        .or_else(|| {
+            if parsed.models.is_some() {
+                return None;
+            }
+            provider_prefix(runtime, parsed.model.as_deref()?).map(|(id, _)| id)
+        });
+    let due = (app_mode == AppMode::Interactive
+        && !listing
+        && provider.is_none()
+        && parsed.model.is_none()
+        && parsed.models.is_none()
+        && parsed.messages.is_empty()
+        && parsed.file_args.is_empty())
+    .then(|| runtime.providers_without_recent_catalog());
+    let ids = provider
+        .as_ref()
+        .map(std::slice::from_ref)
+        .or(due.as_deref());
+    let pending = runtime.discover_configured_models(ids, false);
+    // On first use of an explicit model, allow the full listing timeout.
+    let first_use = provider
+        .as_deref()
+        .zip(parsed.model.as_deref())
+        .is_some_and(|(provider, reference)| {
+            let id = reference
+                .strip_prefix(provider)
+                .and_then(|s| s.strip_prefix('/'))
+                .unwrap_or(reference);
+            !runtime.has_account_catalog(provider) && runtime.get_model(provider, id).is_none()
+        });
+    let budget =
+        std::time::Duration::from_millis(if listing || first_use { 15_000 } else { 2_500 });
+    let result = tokio::time::timeout(budget, pending).await;
+    if listing {
+        match result {
+            Ok(reports) => {
+                for report in reports {
+                    if let Some(reason) = report.warning {
+                        let source = if report.cached {
+                            "cached list"
+                        } else {
+                            "local configuration"
+                        };
+                        output.write_line_stderr(&format!(
+                            "Model discovery for {} failed ({reason}). Using {source}.",
+                            report.provider
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                output.write_line_stderr("Model discovery timed out. Showing available local data.")
+            }
+        }
     }
 }
 

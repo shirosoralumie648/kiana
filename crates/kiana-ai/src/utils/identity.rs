@@ -30,7 +30,7 @@
 //!   `kiana/<version> (browser)`。
 //! - attribution：[`get_attribution_headers`] 按 OpenRouter → NVIDIA 的顺序判定
 //!   目标，命中第一个即返回；identity 没有 attribution（`None` 或 `Some(None)`）时返回空表。
-//! - 会话头：[`get_open_code_session_headers`] 保留对外签名以兼容调用方，现恒返回 `None`。
+//! - 会话头：[`get_open_code_session_headers`] 只在 OpenCode Go 官方地址上携带当前会话标识。
 //! - 包装器：[`with_client_identity`] 不复制 `Models`，只是把所有方法委托给原对象，并在
 //!   请求类方法上把默认 identity 合并进 `options`。
 //!
@@ -48,7 +48,7 @@
 //! - **目标判定混用两种规则**：OpenRouter 用**子串**匹配 `openrouter.ai`（对齐 TS 的
 //!   `baseUrl.includes(...)`，因此 `not-a-url-openrouter.ai` 这类非法 URL 也会命中）；
 //!   NVIDIA 用 `url::Url` 解析后的 **hostname 精确相等**（解析失败为 false）。
-//!   两者不能互相替换，修改前先看 `spec/ai-core.md` §2.2.22。
+//!   两者不能互相替换，修改前先看 `docs/wiki/reference/spec/ai-core.md` §2.2.22。
 //! - **头名大小写与顺序是契约**：`get_identity_headers` 先写 `User-Agent`，再写 attribution；
 //!   测试 `identity_headers_put_user_agent_first` 锁定该顺序。header 名沿用各渠道要求的
 //!   原始大小写，后续由 `models::merge_headers` / `provider_headers_to_record` 做大小写不敏感
@@ -87,7 +87,7 @@ use crate::utils::version::KIANA_AI_VERSION;
 /// `clone()` 静态量而不是试图修改它（静态量本身没有可变入口）。
 ///
 /// 内容与 TS 的 `KIANA_ATTRIBUTION` 一致：`name = "kiana"`、`url = "https://kiana.dev"`、
-/// `categories = ["cli-agent"]`（测试与 `spec/ai-core.md` §2.2.22 均引用该值）。
+/// `categories = ["cli-agent"]`（测试与 `docs/wiki/reference/spec/ai-core.md` §2.2.22 均引用该值）。
 ///
 /// TS: `src/utils/identity.ts#KIANA_ATTRIBUTION`
 pub static KIANA_ATTRIBUTION: LazyLock<ClientAttribution> =
@@ -267,7 +267,7 @@ pub fn get_client_version(identity: Option<&ClientIdentity>) -> String {
 ///
 /// 详细格式固定为 `kiana/<version> (<platform>; <runtime>; <arch>)`；没有 runtime 时退化为
 /// `kiana/<version> (browser)`。三段的分隔符与顺序都不能改：测试用 `assert_eq!` 比较完整的
-/// UA 字符串，`spec/ca-cli.md` §2.21.4 也规定了默认格式，改动需同步该规范与测试。
+/// UA 字符串，`docs/wiki/reference/spec/ca-cli.md` §2.21.4 也规定了默认格式，改动需同步该规范与测试。
 fn format_user_agent_with_runtime(
     identity: Option<&ClientIdentity>,
     runtime: Option<&str>,
@@ -402,14 +402,32 @@ pub fn get_attribution_headers(
     ProviderHeaders::new()
 }
 
-/// 兼容保留的会话路由头入口；内置 OpenCode 预设已移除，现恒返回 `None`。
-///
-/// 保留公开函数签名以兼容外部调用方（`kiana-config` 等）。
+/// OpenCode Go requires a stable session identifier. Restrict this to the
+/// actual HTTPS provider after resolving auth overrides. Custom gateways do
+/// not inherit the caller's local session identifier.
 pub fn get_open_code_session_headers(
-    _target: &ClientIdentityTarget,
-    _session_id: Option<&str>,
+    target: &ClientIdentityTarget,
+    session_id: Option<&str>,
 ) -> Option<ProviderHeaders> {
-    None
+    if target.provider != "opencode-go" {
+        return None;
+    }
+    let url = url::Url::parse(&target.base_url).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("opencode.ai")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url.path().starts_with("/inference/go/")
+    {
+        return None;
+    }
+    let id = session_id.filter(|id| {
+        !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_graphic())
+    })?;
+    let mut headers = ProviderHeaders::new();
+    headers.insert("x-opencode-session".into(), Some(id.to_owned()));
+    Some(headers)
 }
 
 /// 身份默认头：`User-Agent` 在前，随后是 attribution。
@@ -771,166 +789,4 @@ impl MutableModels for IdentityMutableModels {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_user_agents() {
-        let runtime = runtime_description();
-        let expected = match runtime.as_deref() {
-            Some(runtime) => format!(
-                "kiana/{KIANA_AI_VERSION} ({}; {runtime}; {})",
-                node_platform(),
-                node_arch()
-            ),
-            None => format!("kiana/{KIANA_AI_VERSION} (browser)"),
-        };
-        assert_eq!(format_user_agent(None), expected);
-        assert_eq!(
-            format_user_agent(Some(&ClientIdentity {
-                version: Some("9.9.9".into()),
-                ..Default::default()
-            })),
-            expected.replace(KIANA_AI_VERSION, "9.9.9")
-        );
-        assert_eq!(
-            format_user_agent(Some(&ClientIdentity {
-                user_agent: Some(UserAgentMode::Short("short".into())),
-                version: Some("9.9.9".into()),
-                ..Default::default()
-            })),
-            "kiana"
-        );
-        assert_eq!(
-            format_user_agent(Some(&ClientIdentity {
-                user_agent: Some(UserAgentMode::Custom {
-                    custom: "acme/1.0".into()
-                }),
-                ..Default::default()
-            })),
-            "acme/1.0"
-        );
-    }
-
-    #[test]
-    fn browser_user_agent_when_no_runtime_is_available() {
-        assert_eq!(
-            format_user_agent_with_runtime(None, None),
-            format!("kiana/{KIANA_AI_VERSION} (browser)")
-        );
-        assert_eq!(
-            format_user_agent_with_runtime(None, Some("node/v22.19.0")),
-            format!(
-                "kiana/{KIANA_AI_VERSION} ({}; node/v22.19.0; {})",
-                node_platform(),
-                node_arch()
-            )
-        );
-    }
-
-    #[test]
-    fn capitalizes_only_the_first_code_unit() {
-        assert_eq!(capitalize_first(""), "");
-        assert_eq!(capitalize_first("acme"), "Acme");
-        assert_eq!(capitalize_first("Kiana"), "Kiana");
-        // TS: "😀".charAt(0) 是高代理项，toUpperCase 不变，与 slice(1) 拼回原字符。
-        assert_eq!(capitalize_first("😀acme"), "😀acme");
-        assert_eq!(capitalize_first("élan"), "Élan");
-    }
-
-    #[test]
-    fn merges_identities_field_by_field() {
-        assert!(merge_client_identity([None, None]).is_none());
-        let merged = merge_client_identity([
-            Some(ClientIdentity {
-                attribution: Some(Some(KIANA_ATTRIBUTION.clone())),
-                user_agent: Some(UserAgentMode::Short("short".into())),
-                version: None,
-            }),
-            Some(ClientIdentity {
-                attribution: None,
-                user_agent: None,
-                version: Some("1.0.0".into()),
-            }),
-        ])
-        .unwrap();
-        assert_eq!(
-            merged.user_agent,
-            Some(UserAgentMode::Short("short".into()))
-        );
-        assert_eq!(merged.attribution, Some(Some(KIANA_ATTRIBUTION.clone())));
-        assert_eq!(merged.version.as_deref(), Some("1.0.0"));
-        let cleared = merge_client_identity([
-            Some(ClientIdentity {
-                attribution: Some(Some(KIANA_ATTRIBUTION.clone())),
-                ..Default::default()
-            }),
-            Some(ClientIdentity {
-                attribution: Some(None),
-                ..Default::default()
-            }),
-        ])
-        .unwrap();
-        assert_eq!(cleared.attribution, Some(None));
-    }
-
-    #[test]
-    fn attribute_headers_follow_provider_priority() {
-        let openrouter = ClientIdentityTarget::new("openrouter", "https://openrouter.ai/api/v1");
-        let identity = ClientIdentity {
-            attribution: Some(Some(KIANA_ATTRIBUTION.clone())),
-            ..Default::default()
-        };
-        let headers = get_attribution_headers(&openrouter, Some(&identity));
-        assert_eq!(
-            headers.get("HTTP-Referer").cloned().flatten().as_deref(),
-            Some("https://kiana.dev")
-        );
-        assert_eq!(
-            headers
-                .get("X-OpenRouter-Categories")
-                .cloned()
-                .flatten()
-                .as_deref(),
-            Some("cli-agent")
-        );
-        let nvidia = ClientIdentityTarget::new("nvidia", "https://example.test/v1");
-        assert_eq!(
-            get_attribution_headers(&nvidia, Some(&identity))
-                .get("X-BILLING-INVOKE-ORIGIN")
-                .cloned()
-                .flatten()
-                .as_deref(),
-            Some("Kiana")
-        );
-        let custom = ClientIdentityTarget::new("custom", "https://example.test/v1");
-        assert!(get_attribution_headers(&custom, Some(&identity)).is_empty());
-        assert!(get_attribution_headers(&openrouter, None).is_empty());
-    }
-
-    #[test]
-    fn identity_headers_put_user_agent_first() {
-        let target = ClientIdentityTarget::new("openrouter", "https://openrouter.ai/api/v1");
-        let identity = ClientIdentity {
-            attribution: Some(Some(KIANA_ATTRIBUTION.clone())),
-            user_agent: Some(UserAgentMode::Short("short".into())),
-            ..Default::default()
-        };
-        let headers = get_identity_headers(&target, Some(&identity));
-        let keys: Vec<&String> = headers.keys().collect();
-        assert_eq!(keys[0], "User-Agent");
-        assert_eq!(
-            headers.get("User-Agent").cloned().flatten().as_deref(),
-            Some("kiana")
-        );
-    }
-
-    #[test]
-    fn session_headers_return_none_without_builtin_opencode_preset() {
-        let custom = ClientIdentityTarget::new("custom", "https://example.test/v1");
-        assert!(get_open_code_session_headers(&custom, Some("session-1")).is_none());
-        assert!(get_open_code_session_headers(&custom, None).is_none());
-        let other = ClientIdentityTarget::new("other", "https://example.test");
-        assert!(get_open_code_session_headers(&other, Some("s")).is_none());
-    }
-}
+mod tests;

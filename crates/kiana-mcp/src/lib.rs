@@ -2,7 +2,7 @@
 //!
 //! TS 源：packages/mcp/src/**
 //!
-//! 模块树与 `ARCHITECTURE.md` §5 一致（一个 TS 文件 → 一个 `.rs`；`oauth.rs`/`transports.rs`
+//! 模块树与 `docs/wiki/reference/ARCHITECTURE.md` §5 一致（一个 TS 文件 → 一个 `.rs`；`oauth.rs`/`transports.rs`
 //! 各自合并了多个 TS 文件）：
 //!
 //! | 文件 | TS 源 |
@@ -18,7 +18,7 @@
 //!
 //! # 这个 crate 解决什么问题
 //!
-//! `packages/mcp` 是一个**独立的 Model Context Protocol 客户端**（`spec/telemetry-mcp.md` §1.2）。
+//! `packages/mcp` 是一个**独立的 Model Context Protocol 客户端**（`docs/wiki/reference/spec/telemetry-mcp.md` §1.2）。
 //! 它把“coding agent 如何与外部 MCP 服务器对话”拆成四层，本 crate 逐层对应：
 //!
 //! 1. 线格式：[`jsonrpc`] 提供 JSON-RPC 2.0 消息结构、判别函数与 `McpError`；一次会话里的
@@ -43,7 +43,7 @@
 //! - 下游（依赖）：`Cargo.toml` 里唯一的 workspace 内 crate 依赖是 `kiana-json`，用于复刻
 //!   JS 的 JSON 语义（例如输出边界的 `JSON.stringify` 与键序，理由见 [`transports`] 的模块
 //!   文档）。
-//! - 冻结契约：`ARCHITECTURE.md` §4.9 把 [`jsonrpc`] 的 `parse_json_rpc_message` 判别顺序、
+//! - 冻结契约：`docs/wiki/reference/ARCHITECTURE.md` §4.9 把 [`jsonrpc`] 的 `parse_json_rpc_message` 判别顺序、
 //!   `McpError` 与 [`protocol_types`] 的 `LATEST_PROTOCOL_VERSION` 列为跨 crate 契约；
 //!   `tests/api_surface.rs` 用一份 `use` 清单在编译期断言这些公开名字存在且路径正确。
 //!
@@ -92,7 +92,7 @@
 //!
 //! - 会话与传输层的对外错误信封是 [`auth_provider::McpTransportError`]（`name()`/`status()`/
 //!   `body()` 都是访问器方法，其中 `status()`/`body()` 仅在 HTTP 错误上有值）与 [`McpError`]
-//!   （JSON-RPC 错误与请求生命周期）；工作区禁止 `anyhow`（`ARCHITECTURE.md` §4.1）。
+//!   （JSON-RPC 错误与请求生命周期）；工作区禁止 `anyhow`（`docs/wiki/reference/ARCHITECTURE.md` §4.1）。
 //!   `oauth` 子系统另有自己的信封 [`oauth::errors::OAuthFailure`] 和五个错误结构体，离开
 //!   `oauth` 时经 `From` 转成 [`auth_provider::McpTransportError`]（见 `oauth/errors.rs`
 //!   的模块文档）。
@@ -129,7 +129,7 @@ pub use index::*;
 
 /// `packages/mcp/src/protocol/` 的模块路径别名（TS 的文件树镜像）。
 ///
-/// `ARCHITECTURE.md` §5 把 `protocol/types.ts` + `protocol/content.ts` 合进了一个文件
+/// `docs/wiki/reference/ARCHITECTURE.md` §5 把 `protocol/types.ts` + `protocol/content.ts` 合进了一个文件
 /// [`protocol_types`]，但跨单元契约（以及 TS 的 import 路径）用的是 `kiana_mcp::protocol::content`
 /// 与 `kiana_mcp::protocol::types`。这里用**再导出模块**同时满足两者：
 ///

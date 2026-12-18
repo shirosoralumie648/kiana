@@ -56,7 +56,10 @@ pub use agent_session::memory_dream;
 pub mod memory_wiring;
 pub mod panel_commands;
 mod permission_audit;
+pub mod personal_home;
 mod process_identity;
+pub mod projections;
+pub mod provenance;
 pub mod readonly_commands;
 pub mod receipt;
 pub mod role_charter;
@@ -70,6 +73,7 @@ pub mod work_ops;
 pub mod work_pm_v2;
 pub mod workflow;
 mod workspace_confinement;
+pub mod workspace_home;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;

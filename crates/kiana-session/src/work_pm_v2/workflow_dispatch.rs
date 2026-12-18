@@ -1,5 +1,7 @@
 //! AF-S2 workflow graph, checkpoint, and live-control lifecycle for governed Work.
 
+mod command;
+
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -10,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::fleet::{AgentId, AgentStatus, scope};
 use crate::workflow::{
-    AgentInvocation, CommandInvocation, CommandOutput, FleetWorkflowHost, WorkflowDefinition,
-    WorkflowHost, WorkflowRun,
+    AgentInvocation, CommandInvocation, CommandOutput, FleetReview, FleetStep, FleetWorkflowHost,
+    WorkflowDefinition, WorkflowHost, WorkflowRun, with_cancel,
 };
 
 use super::dispatch::ActiveFleetAgents;
@@ -36,6 +38,7 @@ pub struct WorkWorkflowHost {
     revision: PlanRevision,
     packages: BTreeMap<String, WorkPackage>,
     command_host: Option<FleetWorkflowHost>,
+    owner: Option<(crate::AgentSession, String, u64)>,
 }
 
 impl WorkProject {
@@ -81,12 +84,19 @@ impl WorkProject {
             revision,
             packages,
             command_host: None,
+            owner: None,
         };
         Ok((host, self.0.authority.rules.write_scope.clone()))
     }
 }
 
 impl WorkWorkflowHost {
+    pub(crate) fn with_work_owner(mut self, session: crate::AgentSession, revision: u64) -> Self {
+        let id = session.session_id();
+        self.owner = Some((session, id, revision));
+        self
+    }
+
     pub(crate) fn with_command_host(mut self, command_host: FleetWorkflowHost) -> Self {
         self.command_host = Some(command_host);
         self
@@ -157,10 +167,10 @@ impl WorkWorkflowHost {
             .map_err(error_text)?;
         self.check_revision().map_err(error_text)?;
         if agent.status != AgentStatus::Completed {
-            return Err(read.receipt.map_or_else(
-                || format!("fleet agent {id} ended with {:?}", agent.status),
-                |receipt| receipt.conclusion,
-            ));
+            if super::native_budget::budget_declined(&read) {
+                return Err(format!("worker {id} exceeded its Work budget allocation"));
+            }
+            return Err(format!("worker {id} ended with {:?}", agent.status));
         }
         Ok(read.output.unwrap_or(Value::Null))
     }
@@ -203,10 +213,10 @@ impl WorkWorkflowHost {
 
     async fn compare_hypotheses(
         &self,
+        node_id: &str,
         members: Vec<AgentInvocation>,
-        packages: Vec<WorkPackage>,
         first_pass: bool,
-    ) -> Result<Vec<Value>, String> {
+    ) -> Result<FleetStep, String> {
         if first_pass || members.iter().any(|member| member.retries != 0) {
             return Err("Ultra-Work compares all declared first-round candidates; use aggregate all without automatic retries".into());
         }
@@ -217,12 +227,11 @@ impl WorkWorkflowHost {
             .ok_or("Ultra-Work requires a signed reviewer package")?;
         let alternatives = members
             .iter()
-            .zip(packages)
-            .map(|(member, package)| {
+            .map(|member| {
                 Ok(Exploration {
                     hypothesis: hypothesis_field(&member.inputs, "hypothesis")?,
                     falsification: hypothesis_field(&member.inputs, "falsification")?,
-                    package,
+                    package: self.prepare(member).map_err(error_text)?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -232,7 +241,23 @@ impl WorkWorkflowHost {
             .compare_explorations(alternatives, reviewer, &timeouts)
             .await
             .map_err(error_text)?;
-        results
+        let decision = results.decision;
+        let preferred_hypothesis = decision.preferred_agent.as_ref().and_then(|id| {
+            results
+                .explorations
+                .iter()
+                .find(|candidate| candidate.agent.agent_id.to_string() == *id)
+                .map(|candidate| candidate.hypothesis.clone())
+        });
+        let review = FleetReview {
+            node_id: node_id.to_string(),
+            reviewer: results.reviewer.to_string(),
+            preferred_agent: decision.preferred_agent,
+            preferred_hypothesis,
+            rationale: decision.rationale,
+            falsified_hypotheses: decision.falsified_hypotheses,
+        };
+        let outputs = results
             .explorations
             .into_iter()
             .zip(members)
@@ -245,12 +270,28 @@ impl WorkWorkflowHost {
                 }
                 output_schema(&member, candidate.output.unwrap_or_default())
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(FleetStep {
+            outputs,
+            review: Some(review),
+        })
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl WorkflowHost for WorkWorkflowHost {
+    fn authorization(&self) -> Option<futures::future::LocalBoxFuture<'_, Result<(), String>>> {
+        let (session, owner, revision) = self.owner.as_ref()?;
+        Some(Box::pin(async move {
+            session
+                .work_engine()
+                .workflow_contract(self.work.work_uid(), *revision, owner)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.check_revision().map_err(error_text)
+        }))
+    }
+
     async fn agent(&self, invocation: AgentInvocation) -> Result<Value, String> {
         let package = self.prepare(&invocation).map_err(error_text)?;
         let id = self
@@ -260,6 +301,18 @@ impl WorkflowHost for WorkWorkflowHost {
             .map_err(error_text)?;
         let _active = ActiveFleetAgents::new(self.work.fleet(), vec![id]);
         self.finish(id).await
+    }
+
+    async fn command_step(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        seq: u64,
+        invocation: CommandInvocation,
+        cancel: &CancellationToken,
+    ) -> Result<crate::workflow::CommandStep, String> {
+        self.governed_command(run_id, node_id, seq, invocation, cancel)
+            .await
     }
 
     async fn command(&self, invocation: CommandInvocation) -> Result<CommandOutput, String> {
@@ -287,14 +340,17 @@ impl WorkflowHost for WorkWorkflowHost {
         members: Vec<AgentInvocation>,
         first_pass: bool,
     ) -> Result<Vec<Value>, String> {
+        if self.work.strategy() == WorkStrategy::UltraWork {
+            return Ok(self
+                .compare_hypotheses("fleet", members, first_pass)
+                .await?
+                .outputs);
+        }
         let packages = members
             .iter()
             .map(|member| self.prepare(member))
             .collect::<Result<Vec<_>, _>>()
             .map_err(error_text)?;
-        if self.work.strategy() == WorkStrategy::UltraWork {
-            return self.compare_hypotheses(members, packages, first_pass).await;
-        }
         let ids = self
             .work
             .dispatch_batch(WorkActor::MasterPm, packages)
@@ -320,6 +376,27 @@ impl WorkflowHost for WorkWorkflowHost {
             }
         }
         Err(last_error)
+    }
+
+    async fn fleet_step(
+        &self,
+        node_id: &str,
+        members: Vec<AgentInvocation>,
+        first_pass: bool,
+        cancel: &CancellationToken,
+    ) -> Result<FleetStep, String> {
+        if self.work.strategy() == WorkStrategy::UltraWork {
+            with_cancel(
+                cancel,
+                self.compare_hypotheses(node_id, members, first_pass),
+            )
+            .await
+        } else {
+            Ok(FleetStep {
+                outputs: self.fleet_with_cancel(members, first_pass, cancel).await?,
+                review: None,
+            })
+        }
     }
 }
 

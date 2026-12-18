@@ -1,6 +1,6 @@
 //! api 目录：每个 API 实现一个文件。
 //!
-//! TS: `packages/ai/src/api/*.ts`。映射规则见 `ARCHITECTURE.md` §5：
+//! TS: `packages/ai/src/api/*.ts`。映射规则见 `docs/wiki/reference/ARCHITECTURE.md` §5：
 //! 一个 TS 文件一个 `.rs` 文件；唯一合并是 `cloudflare.rs`（同时承载 `cloudflare.ts` 与
 //! `cloudflare-ai-binding.ts`）。15 个 `*.lazy.ts` 的动态 import 包装合并进 [`lazy`]
 //! （[`lazy::lazy_api`]），各 API 的 `xxxApi()` 工厂与对应适配器文件一起交付。
@@ -14,7 +14,7 @@
 //!
 //! 适配器文件由 `ai-api-*` 各单元实现；本 crate 内不得出现第二份实现。
 //!
-//! ## 适配器入口的同步错误契约（`spec/ai-api-anthropic-openai.md` §1.3 / §8.5）
+//! ## 适配器入口的同步错误契约（`docs/wiki/reference/spec/ai-api-anthropic-openai.md` §1.3 / §8.5）
 //!
 //! TS 的 `stream` / `streamSimple` 同步返回流，**唯一例外**是缺少鉴权时 `streamSimple`
 //! **同步抛出** `No API key for provider: <provider>`（`pre_generation_error.test.ts` 对 7 个
@@ -48,7 +48,7 @@
 //! # 注意事项
 //!
 //! - 子模块都是 `pub`，`kiana_ai::api::<module>` 是 crate 外可见路径；重命名/移动属于
-//!   公开 API 变更，需同步 `lib.rs` 的文档与下游（映射规则见 `ARCHITECTURE.md` §5）。
+//!   公开 API 变更，需同步 `lib.rs` 的文档与下游（映射规则见 `docs/wiki/reference/ARCHITECTURE.md` §5）。
 //! - 本文件不重导出子模块的符号，调用方一律使用完整路径；新增模块时只加 `pub mod`，
 //!   不要在声明之间插入初始化代码或 `use`。
 //! - 分类器（[`llama_cpp_classify`]、`openai_decisions`、`typesafe_system_one`，实现

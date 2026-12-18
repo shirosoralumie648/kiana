@@ -1,4 +1,4 @@
-//! 切换三个独立发布程序的启动入口，由自更新安装流程在安装锁内调用。
+//! 切换独立发布程序及随附 Codex 客户端的启动入口，由自更新安装流程在安装锁内调用。
 //!
 //! # 切换与进程中断恢复
 //! 先在暂存区准备新入口和发布指针，写下 `pending` 后才改动生效目录。
@@ -11,7 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::install::{
-    BINARIES, STAGING_DIR, has_entry, recover_binary, remove_if_exists, replace_binary,
+    BINARIES, CODEX_BINARY, STAGING_DIR, has_entry, recover_binary, remove_if_exists,
+    replace_binary,
 };
 
 const PENDING: &str = "pending";
@@ -22,7 +23,12 @@ const ADDITIONS: &str = "planned-additions";
 const REPLACE: &str = "replace-launcher";
 const BACKUP: &str = "previous-launcher";
 #[cfg(windows)]
-const SCRIPTS: [&str; 3] = ["kiana.cmd", "kiana-rpc.cmd", "kiana-host.cmd"];
+const SCRIPTS: [&str; BINARIES.len()] = [
+    "kiana.cmd",
+    "kiana-rpc.cmd",
+    "kiana-host.cmd",
+    "kiana-codex.cmd",
+];
 
 pub(super) fn recover(root: &Path) -> io::Result<()> {
     let staging = root.join(STAGING_DIR);
@@ -71,13 +77,14 @@ pub(super) fn activate(root: &Path, version: &str, staging: &Path) -> io::Result
     }
     let current = root.join("current");
     let version_file = prepare_current(&current, &staging.join(NEXT_CURRENT), root, version)?;
-    prepare_launchers(
-        &bin,
-        staging,
-        &root.join("releases").join(version),
-        version_file,
-    )?;
+    let release = root.join("releases").join(version);
+    let with_codex = has_entry(&release.join("bin").join(CODEX_BINARY))?;
+    prepare_launchers(&bin, staging, &release, version_file, with_codex)?;
     fs::File::create_new(staging.join(PENDING))?.sync_all()?;
+    if !with_codex {
+        // Keep the old launcher in the normal rollback journal until the pointer commits.
+        retire_codex(root, &staging.join(BACKUP))?;
+    }
     for name in launcher_names() {
         let destination = bin.join(name);
         let replacement = staging.join(REPLACE).join(name);
@@ -165,9 +172,29 @@ fn prepare_current(current: &Path, next: &Path, _root: &Path, version: &str) -> 
 }
 
 #[cfg(unix)]
-fn prepare_launchers(bin: &Path, staging: &Path, _release: &Path, _: bool) -> io::Result<()> {
+fn retire_codex(root: &Path, backup: &Path) -> io::Result<()> {
+    let launcher = root.join("bin").join(CODEX_BINARY);
+    if launcher.is_symlink()
+        && fs::read_link(&launcher)? == Path::new("../current/bin").join(CODEX_BINARY)
+    {
+        fs::rename(launcher, backup.join(CODEX_BINARY))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_launchers(
+    bin: &Path,
+    staging: &Path,
+    _release: &Path,
+    _: bool,
+    with_codex: bool,
+) -> io::Result<()> {
     use std::os::unix::fs::symlink;
     for name in BINARIES {
+        if name == CODEX_BINARY && !with_codex {
+            continue;
+        }
         let launcher = bin.join(name);
         let target = Path::new("../current/bin").join(name);
         let replace = match launcher.symlink_metadata() {
@@ -230,13 +257,36 @@ fn prepare_current(current: &Path, next: &Path, root: &Path, version: &str) -> i
 }
 
 #[cfg(windows)]
+fn retire_codex(root: &Path, backup: &Path) -> io::Result<()> {
+    let bin = root.join("bin");
+    let executable = bin.join(CODEX_BINARY);
+    if has_entry(&executable)?
+        && let Some(current) = current_bin(root)?
+        && current.join(CODEX_BINARY).is_file()
+        && executable.symlink_metadata()?.is_file()
+        && super::install::same_contents(&executable, &current.join(CODEX_BINARY))?
+    {
+        fs::rename(executable, backup.join(CODEX_BINARY))?;
+    }
+    let script = bin.join("kiana-codex.cmd");
+    if script.is_file() && fs::read(&script)? == cmd_launcher(CODEX_BINARY).as_bytes() {
+        fs::rename(script, backup.join("kiana-codex.cmd"))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn prepare_launchers(
     bin: &Path,
     staging: &Path,
     release: &Path,
     version_file: bool,
+    with_codex: bool,
 ) -> io::Result<()> {
     for (binary, script) in BINARIES.into_iter().zip(SCRIPTS) {
+        if binary == CODEX_BINARY && !with_codex {
+            continue;
+        }
         let executable = bin.join(binary);
         let direct = has_entry(&executable)?;
         if direct && !executable.symlink_metadata()?.is_file() {
@@ -245,7 +295,9 @@ fn prepare_launchers(
                 executable.display()
             )));
         }
-        if direct || !version_file {
+        // A legacy bin/kiana.exe looks for the client beside itself, even with a version file.
+        let beside_kiana = binary == CODEX_BINARY && bin.join(super::install::BINARY).is_file();
+        if direct || !version_file || beside_kiana {
             let next = staged_launcher(staging, binary, direct)?;
             fs::copy(release.join("bin").join(binary), &next)?;
             fs::OpenOptions::new().write(true).open(next)?.sync_all()?;
@@ -260,7 +312,7 @@ fn prepare_launchers(
                         launcher.display()
                     )));
                 }
-            } else if !direct {
+            } else if !direct && !beside_kiana {
                 fs::write(staged_launcher(staging, script, false)?, expected)?;
             }
         }
@@ -284,7 +336,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switches_all_three_launchers() {
+    fn adds_bundled_client_when_switching_legacy_launchers() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let installed = root.join("bin");
@@ -296,7 +348,9 @@ mod tests {
         #[cfg(windows)]
         fs::write(root.join("current"), "1.0.0\r\n").unwrap();
         for name in BINARIES {
-            fs::write(installed.join(name), "old").unwrap();
+            if name != CODEX_BINARY {
+                fs::write(installed.join(name), "old").unwrap();
+            }
             fs::write(release.join(name), name).unwrap();
         }
         activate(root, "2.0.0", &staging).unwrap();
@@ -307,6 +361,25 @@ mod tests {
         assert_eq!(
             crate::install_context::active_release(root),
             root.join("releases/2.0.0").canonicalize().ok()
+        );
+
+        // A later three-binary release must not leave a dangling or stale Codex launcher.
+        fs::remove_dir_all(&staging).unwrap();
+        fs::create_dir(&staging).unwrap();
+        let without_client = root.join("releases/3.0.0/bin");
+        fs::create_dir_all(&without_client).unwrap();
+        for name in BINARIES {
+            if name != CODEX_BINARY {
+                fs::write(without_client.join(name), "updated").unwrap();
+            }
+        }
+        activate(root, "3.0.0", &staging).unwrap();
+        recover(root).unwrap();
+        assert!(!has_entry(&installed.join(CODEX_BINARY)).unwrap());
+        assert!(release.join(CODEX_BINARY).is_file());
+        assert_eq!(
+            fs::read_to_string(installed.join(super::super::install::BINARY)).unwrap(),
+            "updated"
         );
     }
 
@@ -337,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn recovers_all_three_launchers_after_interruption() {
+    fn recovers_all_launchers_after_interruption() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let installed = root.join("bin");
@@ -386,7 +459,7 @@ mod tests {
         }
         fs::write(staging.join(PENDING), []).unwrap();
         fs::write(staging.join(NEXT_CURRENT), []).unwrap();
-        let [original, added, pending] = BINARIES;
+        let [original, _, pending, added] = BINARIES;
         fs::write(installed.join(original), original).unwrap();
         fs::write(installed.join(added), added).unwrap();
         fs::write(staged_launcher(&staging, pending, false).unwrap(), pending).unwrap();

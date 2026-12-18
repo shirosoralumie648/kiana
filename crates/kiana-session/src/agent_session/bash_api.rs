@@ -29,6 +29,16 @@ impl AgentSession {
         self.core.bash_refusal(&resolved, &cwd).await
     }
 
+    /// Local repository fingerprints cannot attest remote commands, or a
+    /// shell prefix which can redirect control flow or override the program.
+    pub(crate) fn can_attest_workflow_shell(&self) -> bool {
+        self.core.remote_tools.is_none()
+            && self
+                .settings_manager()
+                .get_shell_command_prefix()
+                .is_none_or(|value| value.is_empty())
+    }
+
     pub async fn execute_bash(
         &self,
         command: String,

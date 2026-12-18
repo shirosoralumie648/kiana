@@ -1,3 +1,5 @@
+//! 将多处 HTTP Hook 地址限制合并为策略。重叠限制取交集，格式错误的列表不能放宽范围。
+
 use kiana_config::settings::schema::http_hook_allowlist;
 use kiana_policy::hooks::HttpHookPolicy;
 use serde_json::Value;

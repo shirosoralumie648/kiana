@@ -1,3 +1,5 @@
+//! 按上下文来源分组展示提示与消息占用，让调用方能追查请求内容来自哪一层。
+
 use kiana_agent_core::{AgentContext, AgentMessage};
 use kiana_ai::types::{
     Message, Model, SystemContent, Usage, UserContent, UserContentBlock, UserMessage,

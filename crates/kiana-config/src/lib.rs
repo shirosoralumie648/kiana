@@ -1,14 +1,4 @@
-//! 对应 ca-config-models 单元：settings / auth / models / trust / keybindings / cache。
-//!
-//! TS 源：packages/coding-agent/src/core/{settings-manager,settings-schema,settings-defaults,settings-diagnostics,
-//! provider-composer,model-resolver,auth-storage,cache-warmer,keybindings,keybindings-schema,key-id-schema,
-//! resolve-config-value,trust-manager,model-runtime,model-registry,remote-catalog-provider,model-config,
-//! models-store,http-dispatcher,usage-totals,runtime-credentials,auth-guidance,client-identity,telemetry,
-//! project-trust,radius,experimental,defaults}.ts
-//!
-//! 说明：`core/defaults.ts` / `experimental.ts` / `radius.ts` / `telemetry.ts` 从 `kiana-core` 移到这里，
-//! 理由见 `ARCHITECTURE.md` §3.3。`http-dispatcher.ts` 留在 `kiana-core`（它是 `reqwest` 客户端装配，
-//! 不读 settings），`usage-totals.ts` 留在 `kiana-session-core`（它读 `SessionEntry`）。
+//! 配置、凭据、信任和模型目录的装配层。启动时提供有效视图，运行时负责分层更新与重载。
 //!
 //! # 这个 crate 解决什么问题
 //!
@@ -29,14 +19,9 @@
 //! `auth.json` 中未知条目的保留、锁目录布局，都有黄金测试或互操作要求。改动持久化
 //! 代码前先读对应子模块的 `//!` 与 `tests/`。
 //!
-//! 多数有行为逻辑的子模块移植自 TS 的 `packages/coding-agent/src/core/*.ts`；各子模块
-//! 的 `//!` 按需给出 TS 源路径、`spec/ca-config-models.md` 的对应章节与已知差异——
-//! 不逐文件保证三项都有（`index` 与各级纯索引 `mod.rs` 没有 TS 对应，部分叶子模块
-//! 也无 spec 章节或差异小节）。本文只给出 crate 的地图，具体行为以子模块文档为准。
-//!
 //! # 在系统中的位置
 //!
-//! 本 crate 位于依赖分层 L5（`ARCHITECTURE.md` §2.1），只依赖更低层，不依赖任何前端
+//! 本 crate 位于依赖分层 L5（`docs/wiki/reference/ARCHITECTURE.md` §2.1），只依赖更低层，不依赖任何前端
 //! crate，因此可以被所有前端共用。
 //!
 //! - 上游（`Cargo.toml` 中的依赖）：`kiana-ai`（模型/provider 类型与内置目录）、

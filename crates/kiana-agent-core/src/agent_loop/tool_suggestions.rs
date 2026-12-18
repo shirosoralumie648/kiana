@@ -1,3 +1,5 @@
+//! 从本轮可见的工具中匹配名称或动作名，最多给出三个纠错建议。建议不会替换或执行原调用。
+
 use crate::types::AgentTool;
 
 pub(super) fn unknown_tool_message(requested: &str, tools: &[AgentTool]) -> String {

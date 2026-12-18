@@ -196,10 +196,22 @@ pub struct PromptAttachment {
     pub media_type: String,
 }
 
+/// The conversation shown to the sender. PM Home and Agent can both have
+/// an empty Work lease, so an epoch on its own cannot identify the recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConversationScope {
+    Agent,
+    PmHome,
+    Work { work_uid: String },
+}
+
 /// User prompt and attachments for a specific session and expected focus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPrompt {
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_scope: Option<ConversationScope>,
     pub text: String,
     pub attachments: Vec<PromptAttachment>,
     pub expected_focus_epoch: u64,
@@ -259,6 +271,12 @@ pub struct SessionHandoffResult {
 pub struct SessionInterrupt {
     pub session_id: String,
     pub idempotency_key: String,
+    /// Older clients can still interrupt the whole session. Desktop binds
+    /// the button to the exact turn and conversation visible in its window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_scope: Option<ConversationScope>,
 }
 
 /// Request to assign the active focus slot to a client and Work.

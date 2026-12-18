@@ -1,0 +1,261 @@
+# Work 与个人 PM 生命周期
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | 当前 Work 数据模型、个人 PM、执行委派、运行、工作流、审批、证据、验收、持久化和用户入口 |
+| 负责维护者 | Work 领域由 `kiana-session` 维护者负责。启动与两种原生终端由 `kiana-coding-agent` 维护者负责。Work 角色提示由 `kiana-resources` 维护者负责。跨模块行为由集成负责人核对 |
+| 最后核对 | 2026-12-14，源码核对；`cargo check -p kiana-session`、路由单元测试和 PM Sub-PM 集成测试已通过。完整产品验收仍未完成 |
+| 权威性 | 以当前 Rust 类型、Reducer、会话适配器与 UI 桥接为实现依据。产品目标另标为计划中 |
+
+本页是 Work 和 PM 生命周期的工程入口。产品模式边界见[产品模式与边界](02-product-modes.md)，数据格式与记忆见[数据、会话与记忆](08-data-and-memory.md)，终端显示入口见[Kiana 终端界面](09-terminal-ui.md)，授权模型见[安全与协议边界](07-safety-and-protocol.md)。
+
+## 状态口径
+
+| 状态 | 含义 |
+| --- | --- |
+| 已实现 | 当前源码中有可追踪的实现路径 |
+| 部分实现 | 核心后端已存在，产品入口、跨端呈现或生命周期的一部分尚未闭合 |
+| 计划中 | 产品资料明确要求，当前源码尚未形成对应完整用户路径 |
+| 未验证 | 本页仅据源码核对，未证明当前构建、平台或模型服务的运行结果 |
+
+截至核对日，Work 账本、PM 角色约束、普通委派、Run 记录、审批关联和主验收路径均有实现。独立 Work 首页、工作列表、运行详情与证据审阅界面仍属部分实现。源码核对不能替代端到端验收。
+
+跨项目路径由 [Personal PM 工作台](15-personal-pm-and-work-architecture.md) 发起。派工编号用于联系两端。接单前没有 Work 或 Run，接单后的权威记录仍在项目。工作台只读取有限回执，不能用另一项目的编号做本地验收。
+
+Personal PM 的任务路由已经有一条确定性观测路径。`task_tool::engagement` 根据当前
+模式、已有 Work、Sub-PM、后台执行、验收条件数量、目标长度和持续性信号生成
+`recommendation`。PM 委派会把 `kiana.work.engagement_route` 的 `planned` 事件写入当前
+会话的 Work 控制日志。复杂 Work 在合约绑定阶段会实际启动一次无工具、预算受限的
+Project PM 当前阶段规划，规划回执通过后才启动原 Worker。路由事件仍保留“待交接”状态，
+Project PM 规划完成后追加 project_pm_planned 事件，避免把建议误报成已执行。
+
+Project PM 回执使用 kiana.work.project-pm.v1，包含 owner、Work UID、稳定
+projectPmId、leadSessionId、workerSessionId、revision、phase 和 milestones。Worker
+结束后会追加同一项目的 worker_result 回执，带 Run、终态和 workerSucceeded。后台路径会先追加
+worker_started 回执，终态由后台通知和 Work 账本提供，不能把 queued 当成成功。下一次同一
+Work 的“继续项目”只在上一次成功回执存在时进入下一阶段。失败、取消、未验证或中断都停留在
+当前阶段。Home 只投影当前 owner 对应 Work 的最新阶段摘要，不读取其他项目的完整 transcript。
+实现位于 subagent/task_tool/sub_pm.rs、subagent/task_tool/delegation/contract.rs、
+subagent/task_tool/delegation/outcome.rs、work_context/home.rs 和
+agent_session/work_control.rs。
+
+## 产品角色和边界
+
+### 已实现的角色分工
+
+| 角色 | 当前职责 | 关键约束 |
+| --- | --- | --- |
+| Agent | 直接接受用户指令并使用会话授权的工具，也可发起 Fleet 或非 Work 工作流 | 用户控制任务范围和执行请求 |
+| Master PM | Work 应用中的个人 PM，回答问题、梳理目标、有限查证、派工、跟进阻塞与交付 | 不拥有 shell、普通读写工具或生产代码写权限。直接 Fleet 派工会被拒绝，需使用 Work 包或受治理工作流 |
+| Worker | 接收绑定到 Work 的任务包并在其权限、预算和目录范围内执行 | 执行权限仍经过工具策略、沙箱和可用的人工审批 |
+| Sub-PM | 可选的单次包负责人，给一个预先选定的 Worker 拟定里程碑 | 一次无工具模型调用，不能自行选择其他 Worker、改预算或改验收条件，也不能继续委派 |
+| 独立验收路径 | Host 根据冻结目标、Run 证据和工作区状态核验提交 | PM 或 Worker 的文字自述不能单独产生 Accepted |
+
+PM 的固定提示在 [templates.rs](../../crates/kiana-resources/src/system_prompt/templates.rs)，角色与工具公布约束在 [pm_tools.rs](../../crates/kiana-session/src/agent_session/pm_tools.rs)。Work 的产品边界和仍待交付的 Work 首页目标见 [AGENT_AND_WORK.md](product/agent-and-work-contract.md)。
+
+### PM Home 与 Work 对话
+
+**已实现**。`WorkEngine::open_pm_home` 写入带 `pmHome` 与 `isolatedChat` 的会话控制标记。`AgentSession` 按 Agent、PM Home 或 Work UID 投影可见对话，焦点标记不会自行创建、取消或重新归属一个 Run。
+
+这些范围由同一会话管理器中的历史与标记投影而来。个人工作台提供管家首页、团队任务、流程步骤、产物和项目工单核对。项目 Work 会话通过 `/work` 命令读取账本。工作台上的团队任务与项目 Work 记录有独立的编号和状态。
+
+相关实现见 [work_engine.rs](../../crates/kiana-session/src/work_engine.rs)、[session_admin.rs](../../crates/kiana-session/src/agent_session/session_admin.rs) 和 [feed.rs](../../crates/kiana-coding-agent/src/agent_tui/feed.rs)。
+
+### 独立工作台的执行边界
+
+项目的长期约定保存在[章程](../../crates/kiana-session/src/personal_home/portfolio/charter.rs)。版本随委派冻结到接收项目的 Work 合约。章程变更时，旧委派以及依赖它的工作按建立顺序标记为过期。历史验收仍然可读。已过期的派工不能继续认领、放行下游或通过对账继承另一份交付。
+
+用户可以用 `work run` 批量接单或选用[网页核对](user/personal-desk-web.md)。两种入口都检查目录、工作树和先决条件。每个子进程在持锁认领时比对本次审阅的任务和章程摘要，只有独立核验通过才能将成功传播给下游。接单和现场澄清都要重新核对[直接前置的版本](user/agent-and-work.md#让集成检查等待上游交付)。跨项目可以用 `--source-dir` 补充只供核对的目录。版本不符不会消费待答复的问题，也不改写历史验收。
+
+在 `kiana work` 的首页，Personal PM 按用户原始输入选择派工回执，仅向已登记项目提交请求。项目所在进程负责检查目录、写租约、任务权限和验收。跨端提议还需用户在目标工作台接收。项目内的 `--app work` 仍可使用下文的 `task`。批量运行、设备交接与回执格式见[工作台与现场的交接](15-personal-pm-and-work-architecture.md#工作台与现场的交接)。
+
+用户可以在原项目[单独查看已验收的执行者答复](user/agent-and-work.md#查看执行者答复)。回复只能说明该次 Worker 说了什么。留存或读取失败不改变验收，不重复执行，也不能用另一条成功的 Run 来补全。
+
+## 身份、账本和运行记录
+
+### Work 身份
+
+一个 Work 包含以下不同身份与状态字段。
+
+- `work_uid` 是稳定 Work 身份，用于账本和跨适配器引用。
+- `work_id` 是会话内数字编号，供当前 `/work` 命令、旧接口和 Worker 记录使用。
+- `owner_conversation_id` 或 v3 中的 `owner` 决定唯一写入会话。其他会话只能读到允许投影的引用。
+- `revision` 在修改时单调增长。命令请求携带期望修订号，Reducer 用它拒绝过期写入。
+- `active_run_id` 指向当前唯一活动 Run。终态 Run 保留在按 `run_id` 索引的历史中。
+
+数据定义见 [work_store.rs](../../crates/kiana-session/src/subagent/work_store.rs) 和 [ledger.rs](../../crates/kiana-session/src/work_d0/ledger.rs)。
+
+### 当前写入与兼容投影
+
+WorkEngine 读取 [WorkEngineRecord](../../crates/kiana-session/src/work_engine/records.rs)，把 v3 `kiana.work_ledger_v3` 状态与旧版 `kiana.work_records` 中保留的 Work Header 和 Run 历史合并。存在 v3 状态时，v3 是所有者、修订号和生命周期的当前权威。兼容 Header 继续提供已有 Run 详情。升级账本时旧记录会被归档并投影，不能假定两个格式各自代表一份独立 Work。
+
+v3 账本由 `DurableWorkLedgerV3` 经 `DurableSessionStore` 的 Session/Tx 事务写入。每次提交包含状态和顺序连续的 journal 事件，并校验 Work UID、调用会话与期望修订号。旧版 Header 也由同一 durable session document 存储。具体根目录由 Continuity 配置提供，调用方不应自行拼接用户数据路径。
+
+### Work 生命周期
+
+旧版 `WorkLifecycle` 与 v3 `WorkLifecycleV3` 表达相同的核心状态。受 Reducer 和验证守卫约束，合法变化不能仅由界面自行设置。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open
+    Open --> Running: 开始 Run
+    Running --> AwaitingApproval: 工具操作待审批
+    AwaitingApproval --> Running: 操作继续
+    Running --> Submitted: Run 终态
+    Open --> Submitted: 显式提交空 Run 工作
+    Rejected --> Submitted: 再次请求验收
+    Submitted --> Accepted: 验收通过且证据可绑定
+    Submitted --> Rejected: 验收失败
+    Submitted --> Submitted: 证据不足或版本未知
+    Rejected --> Running: 重新派工
+    Submitted --> Running: 返工后重新派工
+    Submitted --> NeedsManualReconciliation: Run 执行结果不确定
+    Open --> Closed
+    Submitted --> Closed
+    Accepted --> Closed
+    Rejected --> Closed
+    Closed --> Archived
+```
+
+生命周期实现还保留 `UserAcceptedUnverified`。该状态表示用户覆盖未通过或无法完成的自动验收，不能当作系统验证通过。当前 `/work accept` 与 `/work reject` 文本命令已移除。`accept`、`reject` 会提示使用独立 Acceptance Gate，v3 的用户覆盖数据操作受独立控制命令约束。
+
+`Open`、`Submitted` 和 `Rejected` 可以开始新 Run。`Running` 与 `AwaitingApproval` 要求存在活动 Run。`Accepted`、`UserAcceptedUnverified`、`NeedsManualReconciliation`、`Closed` 和 `Archived` 不会由普通完成事件自动推进。需要人工对账的状态不能自动重放。
+
+### 如何追踪一次未通过的验收
+
+1. 从 [Worker 会话预留](../../crates/kiana-session/src/agent_session/work_lifecycle/receipt_identity.rs) 取得执行者身份。普通新运行使用已有或新分配的会话 ID，多阶段运行按阶段分配，续跑沿用已记录的身份。界面上的 Work 短编号不能替代这些标识。
+2. 到[执行记录](../../crates/kiana-session/src/continuity/acceptance.rs)和[执行者回执](../../crates/kiana-session/src/subagent/runtime/receipts.rs)核对是否实际执行、是否启用证据采集。没有采集记录时，仅凭文本回复无法证明运行成功。
+3. 到[验收证明](../../crates/kiana-session/src/work_d0/control/acceptance_proof.rs)核对提交状态和终态 Run。通过结论还要求存在 Run、候选版本和证据引用。拒绝会转入 `Rejected`，无法核验会保存证明并留在 `Submitted`。
+4. 若调用直接返回提交错误，到[账本变更检查](../../crates/kiana-session/src/work_d0/ledger/reducer.rs)核对所有者和修订号。请求与提交声明的版本不一致属于输入错误。账本版本已变化时，先读取最新状态再决定是否仍需操作。
+
+### Run 生命周期
+
+**已实现**。派工开始前写入 Work/Run 关联。一个 Work 同时最多有一个非终态 Run。完成、失败、取消、超时、挂起或跳过都会形成终态记录。重复派工产生新的 `RunId`，不会覆写之前的运行历史。启动恢复代码会检查遗留运行、审批执行状态与不确定结果。
+
+Work v3 的 `BeginTopLevelRun` 与 `FinishTopLevelRun` 将活动 Run 和终态摘要写进账本。兼容 Header 的 `runs` 保存更详细的请求、执行者、结果、时间、用量与证据。当前 `:work runs <id>` 展示可用的运行明细。运行结果是否成功与 Work 是否 Accepted 是两个独立事实。
+
+## 个人 PM 派工
+
+### 普通 Worker 路径
+
+**已实现**。PM 通过 `task` 委派工具创建前台或请求的后台执行。新的具体委派在 PM Home 建立 Work 记录。普通问题直接由 PM 回答，不需要创建空 Work。对既有 Work 派工时，请求必须属于当前焦点和唯一写入所有者。
+
+大致顺序如下。
+
+1. 会话确认是 Master PM，账本可用，当前 Work 合法且所有权未变化。
+2. Host 创建或选定 Work，关联目标、验收条件、约束与 `work_uid`。
+3. 若用户要求最终提交，冻结的原验收条件会并入 Worker 请求。通用实现任务包含 `tests_passed:` 或 `file_written:` 检查时，PM 工具会默认请求最终提交。调研角色、可续跑任务、Sub-PM 包和显式草稿保留各自语义。
+4. Host 解析 Worker 角色和工具范围，分配 Work/Run 身份，再由 `AgentSession` 驱动子 Agent。
+5. 工具使用遵循普通权限、沙箱和审批检查。Worker 的成功终态最多表示已提交候选，不代表验收成功。
+6. 用户或 PM 可以对提交的精确 Work 和 Run 请求 Host 验收。失败时按原 Work 和原验收条件返工。
+
+逻辑由 [delegation.rs](../../crates/kiana-session/src/subagent/task_tool/delegation.rs)、[task_tool.rs](../../crates/kiana-session/src/subagent/task_tool.rs)、[work_lifecycle.rs](../../crates/kiana-session/src/agent_session/work_lifecycle.rs) 与 [work_api.rs](../../crates/kiana-session/src/agent_session/work_api.rs) 连接。PM Home 当前焦点为空时，只有明确的任务委派才建立 Work。
+
+### Sub-PM 包
+
+**已实现但能力有限**。PM 可为一个前台工作包指定允许的 Worker 与正数 token 额度。Sub-PM 只运行一轮、没有工具，只能返回 1 到 6 个非空步骤或说明需要升级给 Master PM。Host 校验 Work UID、revision、所有者、焦点、活动 Run、预算和取消状态后，最多启动一个预先授权的 Worker。无效计划或预算耗尽时不启动 Worker。
+
+当显式选择 `sub-pm` 的包需要多份独立文字交付时，上报可以附上 `team`。宿主按[同一套分工约束](16-work-teams.md#管理技能与分工)核对 2 至 6 份交付，作为 `subPm.teamProposal` 写入工具回执和 `kiana.work.sub-pm.v1`，保留原 Work UID 和预算。此时 `status=escalated`，没有 Worker 或新团队。自动插入的现场 Project PM 不接受该字段。主 PM 可与用户核对目标和交付标准。需要保留时，用户取出 `teamProposal` 的值，检查没有项目路径、私有稿件或凭据，按[导入分工建议](user/work-teams.md#导入分工建议)显式建立文字流程。
+
+路径见 [sub_pm.rs](../../crates/kiana-session/src/subagent/task_tool/sub_pm.rs)。产品目标和限制也列在 [agent-and-work.md](user/agent-and-work.md)。
+
+### Fleet 与 Work 工作流
+
+**基础工作流已实现，Work 专属的受治理路径部分实现**。
+
+- Agent 可以通过 Fleet 和 Workflow 调度角色。
+- Master PM 不能把普通 Fleet 派工当成 Work 委派。`prepare_dispatch` 会拒绝 PM 直接派工，并要求从已授权 Work package 或 governed workflow 进入。
+- 工作流定义从工作区 `.kiana/workflows` 读取。Work 工作流绑定稳定 UID、所有者、Work revision、计划 revision、角色包、策略和预算。
+- 执行前检查目标所有权、焦点、计划、角色、暂停状态和累计预算。角色必须来自已授权的 charter。预算属于整个 Work，后续执行需扣除已支出与预留额度。
+- Fleet 和 Workflow 运行事件进入 session-scoped 广播流。读取状态或检查点走只读路径，不会隐式恢复、批准或派工。
+- 工作流可以为 Work 形成签名命令回执。它仍须进入 Work 提交和独立验收流程。
+
+主要入口见 [workflows.rs](../../crates/kiana-session/src/work_engine/workflows.rs)、[focused.rs](../../crates/kiana-session/src/work_engine/workflows/focused.rs)、[orchestration.rs](../../crates/kiana-session/src/work_engine/orchestration.rs) 和 [receipts.rs](../../crates/kiana-session/src/work_engine/workflows/receipts.rs)。通用 Workflow 存在不表示 PM 的独立工作流设计、运行面板和跨设备调度都已经交付。
+
+## 审批、证据与验收
+
+### 工具审批
+
+**已实现**。Worker 的操作请求由普通工具权限层判定。交互会话有可用审批通道时，PM 委派使用 Interactive approval。没有通道时走 Headless 策略，不会无限等待一个不可见的用户界面。待决、批准待执行、拒绝与过期的审批状态按 Work UID、会话内 Work ID 和 Run ID 关联。
+
+审批批准仅允许操作继续，不表示操作已执行。实际 dispatch、工具结果和终态回执分别记录。`:work runs` 的文本输出会显示当前会话分支中可以同时匹配工作和运行的审批投影。见 [approval.rs](../../crates/kiana-session/src/agent_session/approval.rs) 与 [run_approvals.rs](../../crates/kiana-session/src/work_engine/run_approvals.rs)。
+
+### 提交和独立验收
+
+**已实现**。`submit` 将可提交的 Work 标为 `Submitted`。运行中的 Work 要等 Run 终态后再提交。`verify` 只允许检查 Submitted 状态，并绑定当前最新终态 Run 与当时观察到的账本修订。
+
+Host 按冻结的验收标准检查运行回执与产物，验证证据引用来自该 Run，读取当前工作区，并尝试取得 Git workspace revision。通过结论需要有可验证证据且能绑定到已知版本。证据缺失、校验冲突或工作区版本未知会返回 `Unverified`，Work 保持等待验证。确定性失败会记为 `Rejected`。修订冲突、非 owner 写入或非当前 Run 的证据会被拒绝。
+
+`verify_submission(work_id, run_id)` 是 PM 可用的 Host 工具，会重新检查确切提交及 Run。PM 不能传入 verdict、证据或新的验收标准。`/work verify <id>` 调用同一类宿主验收。验收代码见 [verification.rs](../../crates/kiana-session/src/agent_session/work_api/verification.rs)、[work_engine/verification.rs](../../crates/kiana-session/src/work_engine/verification.rs) 和 [acceptance_proof.rs](../../crates/kiana-session/src/work_d0/control/acceptance_proof.rs)。
+
+**部分实现**。账本包含用户未验证接受、变更控制、记忆候选、预算和审查状态等更丰富字段，但不能据此推断这些状态都有对应的终端交互或完整跨端验收。Acceptance 数据模型与用户可用命令必须分别核对。
+
+## 持久化与恢复
+
+| 数据 | 当前归属 | 实现状态 |
+| --- | --- | --- |
+| Work Header、Run 历史和兼容迁移 | `DurableWorkStore` 中的 session-scoped `kiana.work_records` 文档 | 已实现 |
+| Work v3 权威状态与有序 journal | 同一 durable session store 的 `kiana.work_ledger_v3` 文档 | 已实现 |
+| Work UID、所有者、焦点和 PM Home 标记 | UID 与所有者存于 Work 账本，焦点和 PM Home 由会话 custom entries 投影 | 已实现 |
+| Worker transcript、工具回执与 artifacts | transcript 按子会话与续跑策略保存，回执由 AgentSession 关联，产物由 artifact store 管理 | 已实现，普通任务与可恢复任务的保留范围不同 |
+| 工作流定义 | 项目内 `.kiana/workflows/*.yaml` | 已实现 |
+| 工作流 Run、项目快照和检查点 | 用户 agent data 下按 workspace、session、Work UID 派生的存储位置 | 已实现 |
+| 个人团队任务和交付审阅 | `kiana work` 的 F2 任务、F3 产物、F6 项目 | 已接入团队记录。项目 Work 账本仍用会话命令查询 |
+
+旧账本在首次写迁移时转换并留有归档窗口。读取路径投影兼容数据时不会因读取而执行迁移写入。运行时对不确定的已批准操作进入 `NeedsManualReconciliation`，等待人类给出已执行、未执行可重试或放弃的决定。恢复不会把审批记录当成执行回执，也不会静默重放未知副作用。
+
+路径和恢复实现见 [durable_store.rs](../../crates/kiana-session/src/durable_store.rs)、[work_store.rs](../../crates/kiana-session/src/subagent/work_store.rs)、[migration.rs](../../crates/kiana-session/src/work_d0/migration.rs)、[startup_recovery.rs](../../crates/kiana-session/src/agent_session/startup_recovery.rs)、[workflows/governance.rs](../../crates/kiana-session/src/work_engine/workflows/governance.rs)。
+
+## 命令与当前界面
+
+### 交互式 Work 命令
+
+Work 的会话视图接收 `:work` 与 `/work` 文本，并把调用交给 `panel_commands::execute_work`。常用命令见下表。
+
+| 用途 | 命令 |
+| --- | --- |
+| PM Home 与列表 | `/work home`、`/work list` |
+| 建立工作或更换焦点 | `/work create <objective> [--accept <criterion>]`、`/work use <id>`、`/work focus <id>`、`/work clear` |
+| 查看状态和记录 | `/work status [id]`、`/work runs <id>`、`/work timeline`、`/work bench`、`/work approvals [--all]` |
+| 交付生命周期 | `/work submit <id>`、`/work verify <id>`、`/work rework <id> [reason]`、`/work close <id>`、`/work archive <id>`、`/work fork <id>` |
+| 审批 | `/work approve <approvalId>`、`/work deny <approvalId> [--reason <text>]` |
+| 项目记忆 | `/work memory`、`/work memory approve <id> confirm`、`/work memory discard <id>` |
+
+准确用法以 [panel_commands.rs](../../crates/kiana-session/src/panel_commands.rs) 为准。headless 行为取决于 `workbench.enabled`。启用 Workbench 后，文本模式只允许读操作，写操作会被拒绝。旧兼容路径下会调用交互 Work handler，仍支持部分写命令，但审批决定及直接接受或拒绝验收始终不可在 headless 完成。命令支持不代表有专用 TUI panel，`PANEL_COMMANDS` 当前将 Work 命令标为 `tui: false`。
+
+### 当前界面与产品缺口
+
+- **已实现**：CLI 有 Agent 与 Work 两种启动入口。Work 入口使用 Master PM 提示与工具装配。
+- Work 会话用 `:work`、`/work` 查询和管理工作记录。个人工作台还提供 `Ctrl+G` 定位、`Ctrl+F` 查找和 `F8` 帮助。
+- **部分实现**：Work 页面标题显示个人 PM，启动历史含当前 Work 列表摘要。Work 的主要交互仍通过同一聊天布局和文本命令完成。
+- VS Code 扩展可从集成终端打开 Agent、个人工作台和项目 Work。个人工作台的团队看板、流程和任务审阅与独立终端相同。
+- **计划中**：独立 Work 首页、工作列表和焦点导航、单个 Work 的计划/预算/审批/运行时间线、证据详情与交付审阅视图。产品目标列于 [AGENT_AND_WORK.md](product/agent-and-work-contract.md)。
+- **未验证**：本页没有运行编译、自动化测试、真实模型派工、真实审批或重启恢复验收。
+
+相关入口见[交互分派](../../crates/kiana-coding-agent/src/app/modes/interactive.rs)、[会话命令](../../crates/kiana-coding-agent/src/agent_tui/commands.rs)、[个人工作台](../../crates/kiana-coding-agent/src/app/work_tui/mod.rs)和 [VS Code 扩展](../../desktop/extension.js)。
+
+## 主要实现地图与维护角色
+
+| 变更内容 | 第一维护责任 | 核对入口 |
+| --- | --- | --- |
+| Work ID、Run、账本迁移和生命周期 | `kiana-session` Work 存储维护者 | `subagent/work_store.rs`、`work_d0/ledger.rs`、`work_engine/records.rs` |
+| Work 状态命令、控制修订与恢复 | `kiana-session` 会话维护者 | `work_engine.rs`、`agent_session/work_api*`、`agent_session/startup_recovery.rs` |
+| PM 派工、Sub-PM 和工具限制 | `kiana-session` subagent 与 AgentSession 维护者 | `subagent/task_tool*`、`agent_session/pm_tools*`、`agent_session/tool_policy/pm.rs` |
+| 工作流预算、授权、检查点和回执 | `kiana-session` Workflow/Fleet 维护者 | `work_engine/workflows*`、`work_pm_v2/`、`workflow/`、`fleet/` |
+| 验收证据、Host verdict 和审批关联 | `kiana-session` 验收与安全维护者 | `agent_session/work_api/verification.rs`、`work_engine/verification.rs`、`agent_session/approval.rs`、`work_engine/run_approvals.rs` |
+| 命令文本与 headless 策略 | `kiana-session` 命令入口维护者 | `panel_commands.rs`、`panel_commands/work.rs` |
+| 应用模式、工作台和会话命令 | `kiana-coding-agent` CLI/UI 维护者 | `app/modes/interactive.rs`、`app/work_tui/`、`agent_tui/` |
+| Master PM、Sub-PM 与验收者角色契约 | `kiana-resources` prompt 维护者 | `system_prompt/templates.rs`、`system_prompt/layered.rs` |
+
+涉及多个边界的功能应由各模块维护者分别核对，集成负责人核验从入口、授权、账本到结果投影的完整链路。
+
+## 更新检查清单
+
+- [ ] 新增或改变 Work 状态时，核对 v2 Header、v3 Reducer、迁移投影与合法状态变化。
+- [ ] 新增派工路径时，追踪 PM 请求、权限、Work/Run 绑定、Worker 启动、终态结果和错误恢复。
+- [ ] 改变提交或验收时，确认验收条件来源、精确 Run、账本 revision、证据真实性、候选版本和 `Unverified` 行为。
+- [ ] 改变审批时，区分审批决定、实际 dispatch、工具结果和操作未知，不用授权结果代替证据。
+- [ ] 改变持久化时，核对 session 文档、durable store root、迁移备份、所有权租约和恢复兼容性。
+- [ ] 新增 `/work` 命令时，同时更新交互解析、headless 读写策略、CLI 帮助或协议映射与本页命令表。
+- [ ] 改变 UI 时，标清通用聊天、Work 命令和独立 Work 面板各自的完成状态，不以桥接可达推断界面完整。
+- [ ] 结束实现时，记录实际运行的平台、入口、命令、模型来源、是否真实服务、提交版本与验收证据，并更新核对日期。

@@ -110,6 +110,11 @@ impl Fleet {
             return Err(error);
         }
         entry.changed.notify_waiters();
+        self.emit(FleetEvent::MessageQueued {
+            agent_id: to,
+            message_id: id,
+            message_kind: kind,
+        });
         Ok(id)
     }
 
@@ -135,6 +140,10 @@ impl Fleet {
                 self.0.audit.borrow_mut().truncate(audit_length);
                 return Err(error);
             }
+            self.emit(FleetEvent::PatchRequested {
+                agent_id: agent,
+                approval_id: id,
+            });
             return Ok(PatchOutcome::NeedsApproval(id));
         }
         self.apply_patch(&entry, request, role, prepared)
@@ -160,9 +169,18 @@ impl Fleet {
             (patch.patch.clone(), patch.config.clone())
         };
         if !approved {
-            entry.state.borrow_mut().pending_patch = None;
+            let revision = {
+                let mut state = entry.state.borrow_mut();
+                state.pending_patch = None;
+                state.revision
+            };
             self.record(&entry, AuditKind::PatchDenied, None);
             self.flush_checkpoint()?;
+            self.emit(FleetEvent::PatchResolved {
+                agent_id: agent,
+                approved: false,
+                agent_revision: revision,
+            });
             return Ok(None);
         }
         let (request, role, prepared) = self.prepare_patch(&entry, patch)?;
@@ -294,10 +312,23 @@ impl Fleet {
             self.0.audit.borrow_mut().truncate(audit_length);
             return Err(error);
         }
-        if budget_exceeded {
-            entry.state.borrow().cancel.cancel();
+        // A running executor may reuse its admission ledger across generation
+        // changes. Apply a tighter ceiling before waking it, only after commit.
+        let state = entry.state.borrow();
+        let agent_id = state.id;
+        if let Some(limit) = state.prepared.config.max_budget_usd {
+            self.0.executor.tighten_request_budget(agent_id, limit);
         }
+        if budget_exceeded {
+            state.cancel.cancel();
+        }
+        drop(state);
         entry.changed.notify_waiters();
+        self.emit(FleetEvent::PatchResolved {
+            agent_id,
+            approved: true,
+            agent_revision: revision,
+        });
         Ok(revision)
     }
 
@@ -319,6 +350,15 @@ impl Fleet {
         }
         self.record(&entry, AuditKind::Pause, None);
         self.flush_checkpoint()?;
+        let (status, agent_revision) = {
+            let state = entry.state.borrow();
+            (state.status, state.revision)
+        };
+        self.emit(FleetEvent::StatusChanged {
+            agent_id: agent,
+            status,
+            agent_revision,
+        });
         let stopped = entry.wait_idle().await;
         if stopped.status != AgentStatus::Paused {
             return Err(bad_status("pause", stopped.status));
@@ -329,10 +369,22 @@ impl Fleet {
     /// Starts another execution generation for a paused agent.
     pub fn resume(&self, agent: AgentId) -> Result<(), FleetError> {
         let entry = self.entry(agent)?;
-        if entry.state.borrow().status != AgentStatus::Paused {
-            return Err(bad_status("resume", entry.state.borrow().status));
+        let state = entry.state.borrow();
+        if state.status != AgentStatus::Paused {
+            return Err(bad_status("resume", state.status));
         }
-        self.parent_authority(entry.state.borrow().request.parent_id, true)?;
+        // An interrupted process may have issued requests since its last
+        // checkpoint. A new in-memory ledger cannot safely reuse this share.
+        if state.restored
+            && state.request.work_uid.is_some()
+            && state.prepared.config.max_budget_usd.is_some()
+        {
+            return Err(FleetError::Permission(
+                "Interrupted Work worker retains its budget allocation. Dispatch a new worker through Work.".into(),
+            ));
+        }
+        self.parent_authority(state.request.parent_id, true)?;
+        drop(state);
         let (request, role, prepared) = self.prepare_patch(&entry, AgentPatch::default())?;
         let state = entry.state.borrow();
         if widens(&prepared.config, &state.prepared.config) {
@@ -355,7 +407,13 @@ impl Fleet {
         }
         self.record(&entry, AuditKind::Resume, None);
         self.flush_checkpoint()?;
+        let agent_revision = entry.state.borrow().revision;
         self.launch(entry);
+        self.emit(FleetEvent::StatusChanged {
+            agent_id: agent,
+            status: AgentStatus::Running,
+            agent_revision,
+        });
         Ok(())
     }
 
@@ -399,7 +457,17 @@ impl Fleet {
             entry.changed.notify_waiters();
         }
         self.record(&entry, AuditKind::Cancel, None);
-        self.flush_checkpoint()
+        self.flush_checkpoint()?;
+        let (status, agent_revision) = {
+            let state = entry.state.borrow();
+            (state.status, state.revision)
+        };
+        self.emit(FleetEvent::StatusChanged {
+            agent_id: agent,
+            status,
+            agent_revision,
+        });
+        Ok(())
     }
 
     /// Transfers the task and captured state to another Fleet role.
@@ -409,6 +477,11 @@ impl Fleet {
         mut request: SpawnRequest,
     ) -> Result<AgentId, FleetError> {
         let source = self.entry(agent)?;
+        if source.state.borrow().request.work_uid != request.work_uid {
+            return Err(FleetError::Permission(
+                "Handoff cannot change the worker's Work.".into(),
+            ));
+        }
         let (parent, status) = {
             let state = source.state.borrow();
             if state.workspace.is_none() {
@@ -477,7 +550,13 @@ impl Fleet {
             state.pending_patch = pending_patch;
             return Err(error);
         }
+        let role_name = successor.state.borrow().prepared.config.role.clone();
         self.launch(successor);
+        self.emit(FleetEvent::HandedOff {
+            from_agent_id: agent,
+            to_agent_id: id,
+            role: role_name,
+        });
         Ok(id)
     }
 

@@ -1,3 +1,5 @@
+//! 将定时任务和执行记录映射到文件集合，异步调用通过阻塞任务执行文件操作。
+
 use super::*;
 use kiana_core::storage::record_store::JsonRecordStore;
 

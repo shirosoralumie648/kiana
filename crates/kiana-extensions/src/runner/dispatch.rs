@@ -1,6 +1,6 @@
 //! 泛型 `emit` 与 13 个专用派发器（`emitBoundary`…`emitInput`、`emitProjectTrust`）。
 //!
-//! 合并语义（引用相等、`undefined` 键存在性、原地修改）在 `spec/design-extension-runtime.md`
+//! 合并语义（引用相等、`undefined` 键存在性、原地修改）在 `docs/wiki/reference/spec/design-extension-runtime.md`
 //! §4.6 要求**用 JS 逐行移植**（`js/dispatch.js`），本模块只做 Rust 侧入口与桥接：
 //!
 //! 1. 每次派发取一次 handler 快照（扩展注册顺序 × 扩展内注册顺序），把 handler 闭包放进

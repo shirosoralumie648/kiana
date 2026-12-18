@@ -464,3 +464,56 @@ fn a_failed_checkpoint_does_not_poison_turn_deduplication() {
         "a failed checkpoint must not be remembered as AlreadyCheckedThisTurn"
     );
 }
+
+#[test]
+fn restore_distinguishes_structured_renames_and_deletes_from_missing_user_files() {
+    for edit_destination in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let workdir = temp.path().join("project");
+        for file in ["old.txt", "delete.txt", "user.txt"] {
+            write(&workdir.join(file), file);
+        }
+        let manager = manager(&temp, CheckpointOptions::default());
+        let CheckpointOutcome::Created(checkpoint) =
+            manager.ensure_checkpoint(&workdir, "start").unwrap()
+        else {
+            panic!("expected a checkpoint")
+        };
+        let mut ledger = manager.ledger(&workdir).unwrap();
+        fs::rename(workdir.join("old.txt"), workdir.join("new.txt")).unwrap();
+        fs::remove_file(workdir.join("delete.txt")).unwrap();
+        ledger.record_structured_tool_writes("apply_patch", &serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n*** Delete File: delete.txt\n*** End Patch"
+        })).unwrap();
+        write(&workdir.join("user.txt"), "agent changed");
+        ledger.record_agent_write_file("user.txt").unwrap();
+        ledger.save().unwrap();
+        fs::remove_file(workdir.join("user.txt")).unwrap();
+        if edit_destination {
+            write(&workdir.join("new.txt"), "user changed");
+        }
+        let ledger = manager.ledger(&workdir).unwrap();
+        let report = manager
+            .restore(&workdir, Some(&checkpoint.commit), &ledger)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(workdir.join("delete.txt")).unwrap(),
+            "delete.txt"
+        );
+        assert!(!workdir.join("user.txt").exists());
+        assert!(report.skipped_user_edits.iter().any(|p| p == "user.txt"));
+        if edit_destination {
+            assert!(!workdir.join("old.txt").exists());
+            assert_eq!(
+                fs::read_to_string(workdir.join("new.txt")).unwrap(),
+                "user changed"
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(workdir.join("old.txt")).unwrap(),
+                "old.txt"
+            );
+            assert!(!workdir.join("new.txt").exists());
+        }
+    }
+}

@@ -15,7 +15,7 @@
 //! - `cli.ts` 的逐字输出与退出码契约集中在 `cli.rs` 及其模块文档里，两个入口各写一份会
 //!   逐渐产生分歧。
 //!
-//! 因此本文件保持「薄入口」：`ARCHITECTURE.md` 也明确要求 bin 只调用 `cli.rs`，不要把
+//! 因此本文件保持「薄入口」：`docs/wiki/reference/ARCHITECTURE.md` 也明确要求 bin 只调用 `cli.rs`，不要把
 //! `cli.ts` 的逻辑搬进 `main.rs`。
 //!
 //! # 执行流程与运行时

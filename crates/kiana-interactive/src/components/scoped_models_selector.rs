@@ -21,7 +21,7 @@
 //!
 //! - 选择只作用于当前会话：每次修改先更新本组件的 `enabled_ids`，再通过 `on_change` 通知宿主；
 //!   只有 `app.models.save` 才调用 `on_persist`。组件自身不读写 settings，也不解释启用列表如
-//!   何变成 session 的 scoped models（那由 `interactive_mode/commands/model.rs` 完成）。
+//!   何变成 session 的 scoped models。
 //! - 两种启用状态互斥：`None` 表示「全部启用」（不筛选，新模型自动算启用）；`Some(list)` 是
 //!   显式且有序的启用集合，`Some(vec![])` 表示全部禁用。显式列表允许包含目录中已不存在的
 //!   id，它们仍会显示（删除线 + `[unavailable]`），便于用户按 Enter 移除。
@@ -29,7 +29,7 @@
 //!
 //! ## 主要流程
 //!
-//! 1. 宿主 `InteractiveMode::show_models_selector` 用目录快照、当前启用集合和可选的刷新状态行
+//! 1. 宿主用目录快照、当前启用集合和可选的刷新状态行
 //!    构造组件，再把它放进 overlay；构造过程不调用任何回调。
 //! 2. 每帧 `render` 先 `update_list()` 重建列表行，再按 `children_mut()` 的固定顺序渲染子组件，
 //!    同时缓存各子组件的行高到 `mouse_layout` 供鼠标命中测试。
@@ -96,7 +96,7 @@ fn strikethrough(text: &str) -> String {
 /// `onChange` / `onPersist` 的返回值（TS `void | Promise<void>`）。
 ///
 /// 与 TS 一样不要求 `Send`：组件跑在单线程 `LocalSet` 上（`run_callback` 用 `spawn_local`），
-/// 宿主回调可以捕获 `Rc<RefCell<…>>` 形式的 `InteractiveMode` 状态。
+/// 宿主回调可以捕获 `Rc<RefCell<…>>` 形式的共享状态。
 pub type ModelsCallbackFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
 /// TS: `ModelsConfig`。
@@ -364,7 +364,7 @@ fn run_callback(future: ModelsCallbackFuture) {
 ///
 /// # 生命周期
 ///
-/// 宿主（`interactive_mode/commands/model.rs` 的 `show_models_selector`）在覆盖层打开时构造，
+/// 宿主在覆盖层打开时构造，
 /// 后台目录刷新完成后调用 `update_models*`；用户按键经 `handle_input` 进入，渲染经 `render`。
 /// 本组件不持有定时器或后台任务，也不需要 `dispose`：需要取消的外部工作（目录刷新）由宿主
 /// 自己的 dispose 回调负责。

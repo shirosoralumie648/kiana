@@ -1,12 +1,12 @@
 //! `ModelRuntime`（实现 `kiana_ai::models::Models`）。
 //!
 //! TS: `packages/coding-agent/src/core/model-runtime.ts`（1049 行）。规范：
-//! `spec/ca-config-models.md` §2.20（含 §2.20.1-§2.20.15）。
+//! `docs/wiki/reference/spec/ca-config-models.md` §2.20（含 §2.20.1-§2.20.15）。
 //!
 //! 组合层：内置 provider + models.json + 原生扩展 provider + 扩展注册 + 虚拟模型。读访问同步
 //! 返回最后一份快照；网络访问只发生在 [`ModelRuntime::refresh`] 里。
 //!
-//! ## 并发模型（`ARCHITECTURE.md` §8.2）
+//! ## 并发模型（`docs/wiki/reference/ARCHITECTURE.md` §8.2）
 //!
 //! - 快照与 provider 映射用 `std::sync::Mutex` 保护；**任何锁都不跨 `await` 持有**。
 //! - 三个序号（`availability_refresh_seq` / `availability_error_seq` /
@@ -63,7 +63,16 @@
 #![allow(clippy::result_large_err)]
 
 mod discovery;
+mod registration;
+mod transport;
+
 use discovery::model_config_path;
+pub use discovery::{
+    CatalogRefresh, FieldSource, GatewayModelInfo, ModelFieldSources, ModelObservations,
+    ModelProfile,
+};
+pub use registration::ExtensionRegistrations;
+pub use transport::runtime_http_client;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,8 +91,6 @@ use kiana_ai::auth::types::{
 };
 use kiana_ai::error::{AiError, AiErrorKind};
 use kiana_ai::event_stream::AssistantMessageEventStream;
-use kiana_ai::http::HttpClient;
-use kiana_ai::http::reqwest_client::ReqwestHttpClient;
 use kiana_ai::models::{
     CreateModelsOptions, GetAuthTarget, Models, ModelsClassifierOptions,
     ModelsDeferredCancelOptions, ModelsDeferredFetchOptions, ModelsImagesOptions,
@@ -111,7 +118,6 @@ use kiana_ai::utils::model_operations::{
 };
 use kiana_ai::utils::models_error::{TsModelsErrorCode, models_error};
 use kiana_ai::utils::transcript::normalize_context;
-use kiana_core::http_dispatcher::http_idle_read_timeout;
 use kiana_session_core::virtual_models::{
     ModelRoute, ModelRouteReason, ModelRouteRequest, RouteFailure, RouteFuture, RouteModelRef,
     VirtualModelDefinition, VirtualModelRouteError, create_virtual_model, find_latest_response,
@@ -137,34 +143,6 @@ use crate::settings::SettingsManager;
 
 tokio::task_local! {
     static SESSION_CREDENTIAL_SETTINGS: (String, SettingsManager);
-}
-
-fn runtime_http_client(no_redirects: bool) -> Result<Arc<dyn HttpClient>, AiError> {
-    type CachedClient = Mutex<Option<(Option<Duration>, Arc<dyn HttpClient>)>>;
-    static CLIENT: CachedClient = Mutex::new(None);
-    static NO_REDIRECT_CLIENT: CachedClient = Mutex::new(None);
-    let cache = if no_redirects {
-        &NO_REDIRECT_CLIENT
-    } else {
-        &CLIENT
-    };
-    let mut cached = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let read_timeout = http_idle_read_timeout();
-    if let Some((timeout, client)) = cached.as_ref()
-        && *timeout == read_timeout
-    {
-        return Ok(Arc::clone(client));
-    }
-    let client = if no_redirects {
-        ReqwestHttpClient::with_read_timeout_no_redirects(read_timeout)
-    } else {
-        ReqwestHttpClient::with_read_timeout(read_timeout)
-    }?
-    .shared();
-    *cached = Some((read_timeout, Arc::clone(&client)));
-    Ok(client)
 }
 
 /// `ModelRuntimeAuthOverrides extends AuthOperationOptions`。
@@ -288,13 +266,13 @@ pub struct CreateModelRuntimeOptions {
     pub models_store_path: Option<String>,
     /// 允许 `create()` 联网刷新模型目录；默认 `false`。
     ///
-    /// 实际是否联网还要看环境变量 `KIANA_OFFLINE`：它存在时无条件禁用网络，即使这里为
-    /// `true`。
+    /// 启用离线模式时，即使这里为 `true` 也跳过启动刷新。环境变量
+    /// `KIANA_OFFLINE` 使用布尔值解析，`0` 不会禁用启动刷新。
     pub allow_model_network: bool,
     /// create 时网络刷新的超时（毫秒）。
     ///
-    /// 只在真正会联网（`allow_model_network` 为 `true` 且 `KIANA_OFFLINE` 未设置）且当前
-    /// 有 tokio 运行时时启动计时任务；到点会中止内部 AbortScope，而不是取消外层 future。
+    /// 只有启动阶段允许联网且当前有 tokio 运行时才会启动计时任务。
+    /// 超时会中止内部 AbortScope，外层 future 仍可完成。
     pub model_refresh_timeout_ms: Option<u64>,
     /// `catalogBaseUrl`：远程目录基地址；缺省读 `KIANA_API_BASE_URL`。
     pub catalog_base_url: Option<String>,
@@ -693,7 +671,7 @@ fn typed_any_model(model: &Model) -> AnyModel {
 /// [`AiError`] → `imageErrorResult`/`classifierErrorResult` 的抛出值。
 ///
 /// 只搬运 name/message；`stack`/`code` 固定为 `None`（`AiError` 本身不携带 stack/code；
-/// 另见 spec/ai-api-other.md §A.3.1：V8 的 `Error.stack` 不可逐字节复现）。
+/// 另见 docs/wiki/reference/spec/ai-api-other.md §A.3.1：V8 的 `Error.stack` 不可逐字节复现）。
 fn to_thrown_value(error: &AiError) -> ThrownValue {
     ThrownValue::Error(kiana_ai::types::DiagnosticErrorInfo {
         name: Some(error.name.clone()),
@@ -815,7 +793,7 @@ impl ModelRuntime {
         let credentials = Arc::new(RuntimeCredentials::new(store));
         let models_path = options.models_path.authorized_path();
         let (path, user_path) = model_config_path(models_path.as_ref());
-        let config = ModelConfig::load_overlays_with_authority(path, user_path).await;
+        let config = ModelConfig::for_runtime(path, user_path, &credentials).await;
         let models_store: Arc<dyn ModelsStore> = match &options.models_store {
             Some(store) => Arc::clone(store),
             None => match path.filter(|path| !path.is_empty()) {
@@ -864,7 +842,7 @@ impl ModelRuntime {
             credentials,
             config,
             models_path,
-            models_store,
+            discovery::GatewayCatalogs::new(models_store, catalog_base_url.is_some()),
             providers,
             !kiana_core::config::is_offline_mode_enabled(),
             options.auth_context,
@@ -925,7 +903,7 @@ impl ModelRuntime {
         credentials: Arc<RuntimeCredentials>,
         config: ModelConfig,
         models_path: Option<(String, bool)>,
-        models_store: Arc<dyn ModelsStore>,
+        gateway_catalogs: discovery::GatewayCatalogs,
         providers: Vec<Arc<dyn Provider>>,
         model_network_enabled: bool,
         auth_context: Option<Arc<dyn AuthContext>>,
@@ -937,14 +915,14 @@ impl ModelRuntime {
         let builtins = default_builtins.clone();
         let models = create_models(CreateModelsOptions {
             credentials: Some(Arc::clone(&credentials) as Arc<dyn CredentialStore>),
-            models_store: Some(Arc::clone(&models_store)),
+            models_store: Some(Arc::clone(&gateway_catalogs.store)),
             auth_context,
             identity: None,
         });
         let runtime = ModelRuntime {
             inner: Arc::new(ModelRuntimeInner {
                 models,
-                gateway_catalogs: discovery::GatewayCatalogs::new(models_store),
+                gateway_catalogs,
                 credentials,
                 default_builtins,
                 builtins: Mutex::new(builtins),
@@ -1010,8 +988,6 @@ impl ModelRuntime {
         }
     }
 
-    /// `providerIds()`：五个来源按插入序的并集。
-    ///
     /// 顺序固定为 `builtins` → 原生扩展 → models.json → 扩展注册 → 虚拟模型；重复 id 保留
     /// 第一次出现的位置。`rebuild_providers` 按这个顺序逐个重组。
     fn provider_ids(&self) -> Vec<String> {
@@ -1069,14 +1045,16 @@ impl ModelRuntime {
         // `config` 的保护范围覆盖下面的 compose 调用与 composition_errors 更新；
         // 加锁顺序固定为 config → composition_errors。
         let mut config = lock(&self.inner.config);
-        let (sanitized, diagnostics) =
-            validate_overlay_definitions(provider_id, base.as_ref(), &config, &discovered);
+        let (sanitized, diagnostics) = validate_overlay_definitions(
+            provider_id,
+            base.as_ref(),
+            &config,
+            discovered.as_deref(),
+        );
         config.set_composition_diagnostics(provider_id, diagnostics);
         let sanitized = sanitized.map(|provider| config.with_provider(provider_id, provider));
         let config = sanitized.as_ref().unwrap_or(&config);
-        if discovered.is_empty()
-            && config.get_provider(provider_id).is_none()
-            && extension.is_none()
+        if discovered.is_none() && config.get_provider(provider_id).is_none() && extension.is_none()
         {
             lock(&self.inner.composition_errors).shift_remove(provider_id);
             return base;
@@ -1964,8 +1942,8 @@ impl ModelRuntime {
         signal: &AbortScope,
     ) -> Result<(), CredentialSynchronizationError> {
         let result: Result<(), AiError> = async {
+            self.restore_credential_catalog(provider_id, signal).await;
             throw_if_aborted(signal).map_err(|error| error.to_ai_error())?;
-            self.recompose_provider(provider_id);
             if let Some(composition_error) = lock(&self.inner.composition_errors)
                 .get(provider_id)
                 .cloned()
@@ -2322,16 +2300,8 @@ impl ModelRuntime {
         ))
     }
 
-    // -----------------------------------------------------------------------
-    // 流式接口
-    // -----------------------------------------------------------------------
-
-    /// `stream(model, context, options?)`。
-    ///
-    /// 同步返回惰性流。返回前 `lazy_stream` 会同步 poll setup 一次：`assert_chat_model`
-    /// 立即执行，[`ModelRuntime::prepare_request`] 在 setup 内启动到第一个 await，其余在
-    /// 后台任务完成。setup 失败（未知 provider、未配置、非 chat 模型等）不会从本方法返回
-    /// `Err`，而是由 `lazy_stream` 转成 `stopReason: "error"` 的 assistant 消息。
+    /// 同步返回惰性流，首次 poll 就开始准备请求。准备失败时用错误消息结束流。
+    /// 最终选中的模型决定是否发送工具声明。
     pub fn stream(
         &self,
         model: &Model,
@@ -2347,9 +2317,11 @@ impl ModelRuntime {
             let prepared = ModelRuntime { inner }
                 .prepare_request(&model_for_setup, options)
                 .await?;
-            Ok(prepared
-                .provider
-                .stream(&prepared.model, &transcript, prepared.options))
+            Ok(prepared.provider.stream(
+                &prepared.model,
+                &discovery::model_transcript(&prepared.model, &transcript),
+                prepared.options,
+            ))
         });
         lazy_stream(model, setup, None)
     }
@@ -2399,6 +2371,7 @@ impl ModelRuntime {
             let (provider, request_model, request_options) = runtime
                 .prepare_simple_request(&model_for_setup, options)
                 .await?;
+            let transcript = discovery::model_transcript(&request_model, &transcript);
             Ok(provider.stream_simple(&request_model, &transcript, request_options))
         });
         lazy_stream(model, setup, None)
@@ -2470,7 +2443,8 @@ impl ModelRuntime {
         assert_chat_model(&typed_any_model(&route.model)).map_err(ai_error_from_models_error)?;
         let (provider, request_model, request_options) =
             self.prepare_simple_request(&route.model, next).await?;
-        Ok(provider.stream_simple(&request_model, transcript, request_options))
+        let transcript = discovery::model_transcript(&request_model, transcript);
+        Ok(provider.stream_simple(&request_model, &transcript, request_options))
     }
 
     /// `completeSimple(model, context, options?)`。
@@ -2813,15 +2787,8 @@ impl ModelRuntime {
 
     /// `refresh(options?)`：每次重读 models.json，重组 provider 并刷新可用性。
     ///
-    /// 步骤：
-    /// 1. 重读 models.json 与 models.d（IO/解析错误记录在配置对象
-    ///    里，之后由 [`ModelRuntime::get_error`] 暴露）；
-    /// 2. 按新配置重新配置 radius provider；
-    /// 3. `options.providers` 为 `Some` 时只重组这些 id（先按插入序去重），否则全量
-    ///    `rebuild_providers`；
-    /// 4. 调底层 `Models::refresh`（`allow_network` 缺省取运行时的网络开关）；
-    /// 5. 局部刷新：对每个 provider 做可用性刷新，把非中止错误并入返回的 `errors`；全量：
-    ///    忽略可用性刷新错误（由全局错误字段记录）。
+    /// 重读用户配置和缓存，刷新 provider 与凭证可用性。显式允许联网时，再读取
+    /// 账号可见的模型列表。未指定网络选项的内部调用保留原有 provider 刷新策略。
     ///
     /// 注意：配置对象被整体替换，但局部路径只有列出的 provider 会重新合成/登记，其余
     /// provider 保持旧组合直到下一次全量重建。底层 `Models::refresh` 返回 `Err` 时，前面的
@@ -2835,17 +2802,10 @@ impl ModelRuntime {
             .as_ref()
             .map(|providers| unique_ids(providers));
         self.reload_model_catalogs(providers.as_deref()).await;
-        // 网络开关：调用方显式值优先，否则用运行时构建时的 KIANA_OFFLINE 结论。
-        let refresh_options = ModelsRefreshOptions {
-            allow_network: Some(
-                options
-                    .allow_network
-                    .unwrap_or(self.inner.model_network_enabled),
-            ),
-            providers: options.providers.clone(),
-            force: options.force,
-            signal: options.signal.clone(),
-        };
+        let mut refresh_options = options.clone();
+        refresh_options
+            .allow_network
+            .get_or_insert(self.inner.model_network_enabled);
         let result = self.inner.models.refresh(refresh_options).await?;
         let mut errors = result.errors.clone();
         self.update_model_snapshot();
@@ -2884,25 +2844,24 @@ impl ModelRuntime {
                     .await;
             }
         }
-        let aborted = result.aborted || options.signal.as_ref().is_some_and(AbortScope::is_aborted);
-        Ok(ModelsRefreshResult { aborted, errors })
+        let cancel = operation_signal(options.signal).token();
+        if options.allow_network == Some(true) && !result.aborted && !cancel.is_cancelled() {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = self.discover_after_refresh(providers.as_deref(), options.force == Some(true)) => {}
+            }
+        }
+        Ok(ModelsRefreshResult {
+            aborted: result.aborted || cancel.is_cancelled(),
+            errors,
+        })
     }
 
     // -----------------------------------------------------------------------
     // 注册 / 注销
     // -----------------------------------------------------------------------
 
-    /// `registerNativeProvider(provider)`。
-    ///
-    /// - id `trim()` 后为空 → `Message` 错误，状态不变；
-    /// - 同 id 的扩展注册配置会被移除（该 id 之后只保留原生实例 + models.json 覆盖）；
-    /// - 登记后立即重组、更新快照，并按 provider 声明的 auth 能力（有 oauth 且无 api_key
-    ///   记为 OAuth，否则 ApiKey）做临时配置标记；
-    /// - 最后触发一次后台禁网刷新（返回值被丢弃）。
-    pub fn register_native_provider(
-        &self,
-        provider: Arc<dyn Provider>,
-    ) -> Result<(), ModelRuntimeError> {
+    fn apply_native_provider(&self, provider: Arc<dyn Provider>) -> Result<(), ModelRuntimeError> {
         if !provider_id_trimmed(&provider) {
             return Err(ModelRuntimeError::Message(
                 "Provider id must not be empty.".to_string(),
@@ -2926,7 +2885,6 @@ impl ModelRuntime {
             configured_request_auth_status(config.as_deref(), None),
             auth_type,
         );
-        self.spawn_background_refresh();
         Ok(())
     }
 
@@ -2970,15 +2928,7 @@ impl ModelRuntime {
         snapshot.available = available;
     }
 
-    /// `registerProvider(providerId, config)`：**先**校验，失败时不改动已存配置。
-    ///
-    /// 校验用 `validate_extension_provider`（以内置 provider 与 models.json 配置为参考）。
-    /// 成功后：
-    /// - 移除同 id 的原生 provider，使该 id 的 base 回退到内置实现（若存在）再叠加扩展配置；
-    /// - 新旧配置按“已定义键覆盖”合并（见 `merge_provider_config`）；`images`/`classifiers`
-    ///   显式空表也视为已定义，可用来清除旧实现；
-    /// - 重组、更新快照、临时配置标记，再触发后台禁网刷新。
-    pub fn register_provider(
+    fn apply_provider(
         &self,
         provider_id: &str,
         config: ProviderConfigInput,
@@ -2990,7 +2940,7 @@ impl ModelRuntime {
                 provider_id,
                 base.as_ref(),
                 &config,
-                &self.inner.gateway_catalogs.models(provider_id),
+                self.inner.gateway_catalogs.models(provider_id).as_deref(),
             );
             let sanitized = sanitized.map(|provider| config.with_provider(provider_id, provider));
             sanitized
@@ -3029,7 +2979,6 @@ impl ModelRuntime {
             configured_request_auth_status(models_config.as_deref(), Some(&effective)),
             auth_type,
         );
-        self.spawn_background_refresh();
         Ok(())
     }
 
@@ -3045,17 +2994,7 @@ impl ModelRuntime {
         self.spawn_background_refresh();
     }
 
-    /// `registerVirtualModel(definition)`。
-    ///
-    /// 校验：
-    /// - provider id 与 model id `trim()` 后都非空；
-    /// - 同 id 已存在且是**物理**模型 → 冲突错误（同名虚拟模型允许覆盖重注册）。
-    ///
-    /// 成功后用 `create_virtual_model` 生成目录条目，连同路由回调存入注册表；若该 provider
-    /// 重组后没有可用的物理/合成 provider（`recompose_provider` 返回 `None`）且快照未视为
-    /// 已配置，则立即标记为已配置（`source: "virtual"`，纯虚拟 provider 不需要凭证）；最后
-    /// 更新快照并触发后台禁网刷新。注册本身不会调用路由回调。
-    pub fn register_virtual_model(
+    fn apply_virtual_model(
         &self,
         definition: VirtualModelDefinition,
     ) -> Result<(), ModelRuntimeError> {
@@ -3103,7 +3042,6 @@ impl ModelRuntime {
             snapshot.configured_providers = configured_providers;
         }
         self.update_model_snapshot();
-        self.spawn_background_refresh();
         Ok(())
     }
 
@@ -3617,7 +3555,7 @@ mod tests {
             .expect("simple request");
         assert!(prepared.base.fetch.is_some());
 
-        let custom = ReqwestHttpClient::with_read_timeout(None)
+        let custom = kiana_ai::http::reqwest_client::ReqwestHttpClient::with_read_timeout(None)
             .expect("custom client")
             .shared();
         let prepared = runtime

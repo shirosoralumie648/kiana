@@ -1,3 +1,5 @@
+//! 统一解析控制命令的文本、引用、截止时间和确认字段。缺省值和格式错误分别处理。
+
 use serde_json::Value;
 
 use super::{CommitError, WorkLifecycleV3, invalid};

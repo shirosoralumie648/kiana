@@ -74,6 +74,15 @@ impl BudgetLedger {
             let snapshot = fleet.inspect(id)?;
             charge.spent = charge.spent.max(snapshot.cost_usd);
             charge.active = !snapshot.status.is_terminal();
+            if !charge.active
+                && let Some(committed) = fleet.sealed_request_exposure(id)
+                && committed.is_finite()
+                && committed >= 0.0
+            {
+                // Only release the unused part of a worker allocation. The
+                // committed amount covers every request, even after cancellation.
+                charge.limit = charge.limit.min(committed);
+            }
         }
         self.warn();
         Ok(())
@@ -129,11 +138,19 @@ impl BudgetLedger {
     }
 
     fn status(&self) -> WorkBudgetStatus {
-        let spent_usd = self.agents.values().map(|charge| charge.spent).sum();
+        let spent_usd: f64 = self.agents.values().map(|charge| charge.spent).sum();
+        let reserved = self.exposure() - spent_usd;
+        // The admission check uses the ledger directly. Only suppress
+        // floating-point noise in the projected remainder.
+        let reserved_usd = if reserved.abs() <= spent_usd * f64::EPSILON * 8.0 {
+            0.0
+        } else {
+            reserved.max(0.0)
+        };
         WorkBudgetStatus {
             limit_usd: self.limit,
             spent_usd,
-            reserved_usd: self.exposure() - spent_usd,
+            reserved_usd,
             warning: self.warning,
         }
     }
@@ -141,18 +158,37 @@ impl BudgetLedger {
 
 impl Charge {
     fn exposure(&self) -> f64 {
-        // Keep the commitment after terminal states. Cancelled calls may have
-        // consumed provider budget without returning usage for settlement.
+        // Never discount reported spend. If admission cannot certify which
+        // calls were made, the entire original allocation stays committed.
         self.limit.max(self.spent)
     }
 }
 
 impl WorkProject {
+    /// Read a frozen budget for an offline view without acquiring the project
+    /// writer lease or reattaching workers.
+    pub(crate) fn saved_budget(
+        path: &std::path::Path,
+        work: &crate::work_d0::WorkUid,
+        issuer: &str,
+    ) -> Result<WorkBudgetStatus, WorkProjectError> {
+        Ok(super::snapshot::load(path, work, issuer)?
+            .state
+            .budget
+            .status())
+    }
+
     /// Returns the budget after refreshing usage from Fleet workers.
     pub fn budget(&self) -> Result<WorkBudgetStatus, WorkProjectError> {
         let mut state = self.0.state.borrow_mut();
         state.budget.refresh(&self.0.fleet)?;
         Ok(state.budget.status())
+    }
+
+    pub(super) fn save_worker_budget(&self) -> Result<(), WorkProjectError> {
+        let mut state = self.0.state.borrow_mut();
+        state.budget.refresh(&self.0.fleet)?;
+        self.persist(&state)
     }
 
     pub(super) fn hold_budget(

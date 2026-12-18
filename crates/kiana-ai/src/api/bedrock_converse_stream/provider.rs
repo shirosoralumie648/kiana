@@ -1,3 +1,5 @@
+//! 把 Bedrock Converse 流注册到统一的模型接口，提供可替换的模块入口供测试注入。
+
 use super::model::{effective_reasoning, uses_claude_thinking_budget};
 use super::options::{BedrockOptions, bedrock_options_from_stream_options};
 use super::streaming::stream;

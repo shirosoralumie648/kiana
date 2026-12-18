@@ -27,6 +27,9 @@ use super::{
     BackgroundTaskContext, BackgroundTaskManager, BackgroundTaskSpec, TaskOutcome, TaskUsage,
 };
 
+/// 后台工具调用时捕获父会话的当前 Work 焦点 `(work_id, work_uid)`。
+pub type BackgroundScopeProvider = Arc<dyn Fn() -> (Option<i64>, Option<String>) + Send + Sync>;
+
 /// 用后台执行能力包装内建 `bash` 工具。
 ///
 /// `manager` 为 `None`（continuity/background 关闭）时仍包装：`background: true` 会得到
@@ -35,6 +38,16 @@ pub fn wrap_bash_background(
     tool: AgentTool,
     manager: Option<Arc<BackgroundTaskManager>>,
     parent_session_id: String,
+) -> AgentTool {
+    wrap_bash_background_scoped(tool, manager, parent_session_id, None)
+}
+
+/// [`wrap_bash_background`] 的带焦点作用域版本：启动后台命令时记录当前活跃 Work 身份。
+pub fn wrap_bash_background_scoped(
+    tool: AgentTool,
+    manager: Option<Arc<BackgroundTaskManager>>,
+    parent_session_id: String,
+    scope_provider: Option<BackgroundScopeProvider>,
 ) -> AgentTool {
     let inner = Arc::clone(&tool.execute);
     // 只在会话拥有后台任务管理器时声明 `background`，让工具 schema 反映可用能力。
@@ -48,6 +61,7 @@ pub fn wrap_bash_background(
             inner,
             manager,
             parent_session_id,
+            scope_provider,
         }),
         parameters,
         ..tool
@@ -79,6 +93,7 @@ struct BashBackgroundExecute {
     inner: Arc<dyn AgentToolExecute>,
     manager: Option<Arc<BackgroundTaskManager>>,
     parent_session_id: String,
+    scope_provider: Option<BackgroundScopeProvider>,
 }
 
 impl AgentToolExecute for BashBackgroundExecute {
@@ -113,24 +128,7 @@ impl AgentToolExecute for BashBackgroundExecute {
             if let Some(object) = params.as_object_mut() {
                 object.remove("background");
             }
-            let command = params
-                .get("command")
-                .and_then(JsonValue::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let description = command
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let spec = BackgroundTaskSpec::new(
-                self.parent_session_id.clone(),
-                format!("tool:{tool_call_id}"),
-                "bash",
-            )
-            .with_description(description);
-
+            let spec = self.task_spec(tool_call_id, &params);
             let executor = Arc::clone(&self.inner);
             let call_id = tool_call_id.to_string();
             let initial_update = on_update.clone();
@@ -175,6 +173,34 @@ impl AgentToolExecute for BashBackgroundExecute {
                 terminate: None,
             })
         })
+    }
+}
+
+impl BashBackgroundExecute {
+    fn task_spec(&self, tool_call_id: &str, params: &JsonValue) -> BackgroundTaskSpec {
+        let command = params
+            .get("command")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let description = command
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let (scope_work_id, scope_work_uid) = self
+            .scope_provider
+            .as_ref()
+            .map(|provider| provider())
+            .unwrap_or((None, None));
+        BackgroundTaskSpec::new(
+            self.parent_session_id.clone(),
+            format!("tool:{tool_call_id}"),
+            "bash",
+        )
+        .with_description(description)
+        .with_work_scope(scope_work_id, scope_work_uid)
     }
 }
 
@@ -259,6 +285,7 @@ async fn run_background_bash(
                     exit_code,
                     output: String::new(),
                     usage: usage.unwrap_or_default(),
+                    verification: None,
                     acceptance,
                 };
             }
@@ -270,131 +297,12 @@ async fn run_background_bash(
     }
 }
 
-/// 输出文件只允许追加；`text` 是工具的累积快照，`previous` 是上次写入的快照。
-///
-/// 快照通常是上一份的扩展，直接追加后缀即可。输出超过上限后 bash 会做**尾部截断**
-/// （丢掉头部），此时两份快照不构成前缀关系；按“旧快照后缀 == 新快照前缀”的最大
-/// 重叠来找真正新增的尾巴。找不到重叠（例如工具整段重写结果）就整段追加：宁可重复，
-/// 也不能丢输出或按错误字节偏移切片。
-fn stream_snapshot(output: &super::TaskOutputHandle, previous: &mut String, text: &str) {
-    stream_snapshot_with(
-        |chunk| {
-            let _ = output.append(chunk);
-        },
-        previous,
-        text,
-    );
-}
-
-/// [`stream_snapshot`] 的追加回调版本（便于单测不依赖输出句柄）。
-fn stream_snapshot_with(mut append: impl FnMut(&str), previous: &mut String, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    if text.starts_with(previous.as_str()) {
-        let delta = &text[previous.len()..];
-        if !delta.is_empty() {
-            append(delta);
-        }
-        previous.clear();
-        previous.push_str(text);
-        return;
-    }
-    let overlap = suffix_prefix_overlap(previous, text);
-    if overlap < text.len() {
-        append(&text[overlap..]);
-    }
-    previous.clear();
-    previous.push_str(text);
-}
-
-/// 旧快照的后缀与新快照的前缀的最长重叠字节数（KMP，O(n)；只接受 UTF-8 字符边界）。
-///
-/// 滚动窗口每次只丢一小段，真正的重叠通常接近整个窗口；用 KMP 求 `text` 的最长前缀
-/// 同时是 `previous` 的后缀，避免逐长度回扫在 100 KiB 级窗口上退化成二次复杂度。
-fn suffix_prefix_overlap(previous: &str, text: &str) -> usize {
-    let text_bytes = text.as_bytes();
-    let previous_bytes = previous.as_bytes();
-    if text_bytes.is_empty() || previous_bytes.is_empty() {
-        return 0;
-    }
-    // `text` 的 KMP 前缀函数。
-    let mut prefix = vec![0usize; text_bytes.len()];
-    let mut matched = 0usize;
-    for index in 1..text_bytes.len() {
-        while matched > 0 && text_bytes[index] != text_bytes[matched] {
-            matched = prefix[matched - 1];
-        }
-        if text_bytes[index] == text_bytes[matched] {
-            matched += 1;
-        }
-        prefix[index] = matched;
-    }
-    // 在 `previous` 上跑自动机；结束时 `matched` 是最长「text 前缀 == previous 后缀」。
-    matched = 0;
-    for &byte in previous_bytes {
-        while matched > 0 && (matched == text_bytes.len() || byte != text_bytes[matched]) {
-            matched = prefix[matched - 1];
-        }
-        if matched < text_bytes.len() && byte == text_bytes[matched] {
-            matched += 1;
-        }
-    }
-    if matched > 0
-        && text.is_char_boundary(matched)
-        && previous.is_char_boundary(previous.len() - matched)
-    {
-        matched
-    } else {
-        0
-    }
-}
-
+mod stream;
+use stream::stream_snapshot;
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stream(chunks: &[&str]) -> String {
-        let mut previous = String::new();
-        let mut written = String::new();
-        for chunk in chunks {
-            stream_snapshot_with(|text| written.push_str(text), &mut previous, chunk);
-        }
-        written
-    }
-
-    #[test]
-    fn appends_only_the_new_tail_of_a_growing_snapshot() {
-        assert_eq!(stream(&["", "a", "ab", "abc"]), "abc");
-    }
-
-    #[test]
-    fn rolling_truncated_snapshots_append_only_new_output() {
-        // 窗口丢掉头部后，新快照不再以上一份快照为前缀；按后缀/前缀重叠找回新增尾巴。
-        assert_eq!(stream(&["abcdef", "cdefgh", "efghij"]), "abcdefghij");
-    }
-
-    #[test]
-    fn rewritten_snapshots_do_not_lose_output() {
-        // 完全重写且没有重叠：整段追加，宁可重复也不丢输出。
-        assert_eq!(stream(&["abc", "xyz"]), "abcxyz");
-    }
-
-    #[test]
-    fn overlapping_snapshots_respect_utf8_boundaries() {
-        assert_eq!(stream(&["一二三四", "二三四五"]), "一二三四五");
-        // 新快照完全包含在旧快照尾部：没有新增内容。
-        assert_eq!(stream(&["a一二三", "二三"]), "a一二三");
-    }
-
-    #[test]
-    fn longest_overlap_is_exact() {
-        assert_eq!(suffix_prefix_overlap("abcabc", "abcx"), 3);
-        assert_eq!(suffix_prefix_overlap("xyz", "abc"), 0);
-        assert_eq!(suffix_prefix_overlap("", "abc"), 0);
-        assert_eq!(suffix_prefix_overlap("abc", ""), 0);
-    }
-}
+use stream::{stream_snapshot_with, suffix_prefix_overlap};
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod execution_tests {

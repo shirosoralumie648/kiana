@@ -492,7 +492,7 @@ ui_methods! {
                 let Some(ui) = self.ui() else {
                     return Ok(Value::new_undefined(ctx.clone()));
                 };
-                theme_value_from_ref(&ctx, ui.theme())
+                theme_value_from_ref(&ctx, ui.theme().as_ref())
             })
         }
 

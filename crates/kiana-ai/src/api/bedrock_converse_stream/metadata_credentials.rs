@@ -1,3 +1,5 @@
+//! 解析容器和实例角色提供的临时凭据，供本地配置未提供完整凭据时使用。
+
 use super::client_config::{BedrockClientConfig, BedrockCredentials};
 use super::credentials::ResolvedCredentials;
 use super::failure::BedrockFailure;

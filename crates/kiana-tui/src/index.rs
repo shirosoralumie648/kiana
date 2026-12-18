@@ -1,11 +1,11 @@
 //! `index.ts`：`kiana-tui` 的公共导出面（176 个符号：91 运行时 + 85 类型）。
 //!
 //! 本模块只是**再导出**，不定义任何东西。分节顺序与 `packages/tui/src/index.ts` 的源码顺序
-//! 一致（见 `spec/tui-core.md` §2.18）；节内成员顺序不等同于 TS，核对应以符号集合为准。
+//! 一致（见 `docs/wiki/reference/spec/tui-core.md` §2.18）；节内成员顺序不等同于 TS，核对应以符号集合为准。
 //!
 //! ## 覆盖状态
 //!
-//! 全部单元已合并：除 `marked` 的 `Marked`/`Token`/`Tokens` 外（按 `spec/tui-core.md`
+//! 全部单元已合并：除 `marked` 的 `Marked`/`Token`/`Tokens` 外（按 `docs/wiki/reference/spec/tui-core.md`
 //! §6 的决策省略——Rust 侧 markdown 由本 crate 自实现，没有等价的 `Token` 结构），
 //! `index.ts` 的每个具名符号在这里都有对应再导出。
 //!
@@ -32,7 +32,9 @@
 //! - 本模块没有逻辑：行为问题应到各节指向的模块排查，这里只负责可见性。
 //! - 所有再导出目标都必须是 `pub`；子模块里的私有项不能出现在导出面里。
 
-pub use crate::accessibility::{AccessibilityCapabilities, ColorPolicy};
+pub use crate::accessibility::{
+    AccessibilityCapabilities, ColorPolicy, is_ascii_only, set_ascii_only_override,
+};
 
 // ---------------------------------------------------------------------------
 // autocomplete.ts
@@ -98,9 +100,9 @@ pub use crate::fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_match};
 // keybindings.ts
 // ---------------------------------------------------------------------------
 pub use crate::keybindings::{
-    KEYBINDING_IDS, Keybinding, KeybindingConflict, KeybindingDefinition, KeybindingDefinitions,
-    KeybindingWarning, KeybindingsConfig, KeybindingsManager, get_keybindings, set_keybindings,
-    tui_keybindings_static,
+    GlobalKeybindings, KEYBINDING_IDS, Keybinding, KeybindingConflict, KeybindingDefinition,
+    KeybindingDefinitions, KeybindingWarning, KeybindingsConfig, KeybindingsManager,
+    get_keybindings, get_keybindings_rc, set_keybindings, tui_keybindings_static, with_keybindings,
 };
 // 命名差异（TS → Rust）：
 // * `TUI_KEYBINDINGS`（`as const` 对象）→ [`tui_keybindings_static`]（惰性构造的 `&'static` 表）；
@@ -118,6 +120,23 @@ pub use crate::keys::{
 // latex.ts
 // ---------------------------------------------------------------------------
 pub use crate::latex::{RenderLatexOptions, render_latex};
+
+// ---------------------------------------------------------------------------
+// motion (Kiana Radiance unified motion engine)
+// ---------------------------------------------------------------------------
+pub use crate::motion::{
+    AGENT_FLOW_DURATION_MS, AURORA_PROGRESS_PERIOD_MS, AnimationHandle, AnimationId, AnimationKind,
+    AnimationRepeat, AnimationSpec, CODE_SPARK_DURATION_MS, CODE_SPARK_MAX_DURATION_MS,
+    CODE_SPARK_MIN_DURATION_MS, CONTEXT_BLOOM_DURATION_MS, DirtyArea, FakeClock, IntoMillis,
+    MotionBudget, MotionClock, MotionColorMode, MotionEnvironment, MotionIntensity, MotionKind,
+    MotionRegion, MotionRenderContext, MotionSample, MotionScheduler, ParseMotionIntensityError,
+    RADIANCE_PRISM_STOPS, RADIANT_PULSE_PERIOD_MS, RealClock, STATE_MORPH_DURATION_MS,
+    SystemMotionClock, TransportEnvironment, detect_motion_intensity, ease_out_cubic,
+    ease_pulse_sine, interpolate_context_bloom, interpolate_rgb,
+    motion_environment_from_accessibility, render_agent_flow, render_aurora_progress,
+    render_code_spark, render_radiant_pulse_glyph, render_radiant_spinner, render_state_morph,
+    resolve_motion_budget, sample_prism_gradient,
+};
 
 // ---------------------------------------------------------------------------
 // native-platform.ts

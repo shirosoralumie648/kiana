@@ -1,3 +1,5 @@
+//! 在模型和集成服务创建前应用 HTTP 配置，避免各客户端自行解释启动参数。
+
 use super::support::select_http_proxy_settings;
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use kiana_config::settings::SettingsManager;

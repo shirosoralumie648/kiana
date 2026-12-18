@@ -1,6 +1,6 @@
 //! `client.ts`：`McpClient` 状态机、pending 表、超时、取消与分页。
 //!
-//! TS 源：`packages/mcp/src/client.ts`。规格：`spec/telemetry-mcp.md` §13（§13.1–§13.8）、§27.3、
+//! TS 源：`packages/mcp/src/client.ts`。规格：`docs/wiki/reference/spec/telemetry-mcp.md` §13（§13.1–§13.8）、§27.3、
 //! §30.2/§30.4/§30.5/§30.8/§30.25/§30.27/§30.30。
 //!
 //! # 结构

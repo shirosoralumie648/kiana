@@ -30,8 +30,12 @@ pub(super) struct Workspace {
 
 impl Workspaces {
     pub(super) fn new(session: &AgentSession) -> Self {
+        let default = session.lsp_bridge().map(|bridge| {
+            Space::register_lsp_manager(bridge.manager().workspace_root(), bridge.manager());
+            Workspace::retained(bridge)
+        });
         Self {
-            default: session.lsp_bridge().map(Workspace::retained),
+            default,
             settings: session.settings_manager(),
             others: Mutex::default(),
         }
@@ -39,10 +43,12 @@ impl Workspaces {
 
     pub(super) fn get(&self, space: &Space, default: bool) -> Option<Arc<Workspace>> {
         if default && let Some(workspace) = &self.default {
+            Space::register_lsp_manager(&space.root, workspace.bridge.manager());
             return Some(workspace.clone());
         }
         let mut others = crate::lock_unpoisoned(&self.others);
         if let Some(workspace) = others.get(&space.root) {
+            Space::register_lsp_manager(&space.root, workspace.bridge.manager());
             return Some(workspace.clone());
         }
 
@@ -55,6 +61,7 @@ impl Workspaces {
             &space.root,
             &settings,
         )?);
+        Space::register_lsp_manager(&space.root, workspace.bridge.manager());
         others.insert(space.root.clone(), workspace.clone());
         Some(workspace)
     }
@@ -110,5 +117,14 @@ impl Workspace {
             diagnostics: DiagnosticUpdates::new(),
             _reaper: reaper,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(bridge: SharedLspBridge) -> Self {
+        Self {
+            bridge,
+            diagnostics: DiagnosticUpdates::new(),
+            _reaper: None,
+        }
     }
 }

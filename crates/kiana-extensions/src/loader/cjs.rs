@@ -1,5 +1,5 @@
 //! 真 CJS：预登记模块记录 + sloppy `new Function` 求值 + Node/jiti ESM 互操作
-//! （`spec/design-extension-runtime.md` §3.5）。
+//! （`docs/wiki/reference/spec/design-extension-runtime.md` §3.5）。
 //!
 //! 一个 CJS 文件在模块图里表现为**一个 ESM 模块**：其 `default` 是 CJS 加载器求值后的
 //! `module.exports`（jiti 的 interop 规则，见下），其具名导出是 Node `cjs-module-lexer` 能静态
@@ -124,7 +124,7 @@ use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
-/// `spec/design-extension-runtime.md` §3.5 的 `require` 实现，注册在 `globalThis.__kiana_make_require`。
+/// `docs/wiki/reference/spec/design-extension-runtime.md` §3.5 的 `require` 实现，注册在 `globalThis.__kiana_make_require`。
 ///
 /// 由 loader-host 单元决定何时求值（prelude 或 `Module::declare`）；本单元只用它做真实执行测试。
 ///

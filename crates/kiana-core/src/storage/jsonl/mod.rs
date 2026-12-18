@@ -5,7 +5,6 @@ mod disk;
 mod format;
 mod recovery;
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +21,7 @@ pub struct JsonlStorage {
     pub(super) memory: MemoryStorage,
     directory: PathBuf,
     options: JsonlStorageOptions,
-    lock: Mutex<Option<File>>,
+    lock: Mutex<Option<file_durability::WriterLease>>,
 }
 
 #[derive(Debug, Clone, Copy)]

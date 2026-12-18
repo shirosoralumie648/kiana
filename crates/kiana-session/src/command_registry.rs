@@ -1,5 +1,5 @@
 //! Unified slash command registry combining `kiana-core` command metadata with
-//! `kiana-session`'s `PANEL_COMMANDS` descriptions and `/queue`.
+//! `kiana-session`'s `PANEL_COMMANDS` descriptions and interactive commands.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -10,6 +10,9 @@ use kiana_core::slash_commands::{
 };
 
 use crate::panel_commands::PANEL_COMMANDS;
+
+mod guard;
+pub use guard::UnknownUserCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandMetadata {
@@ -22,6 +25,7 @@ pub struct CommandMetadata {
 }
 
 const QUEUE_DESCRIPTION: &str = "Inspect and edit queued messages";
+pub const AGENT_DESCRIPTION: &str = "Open the direct Agent workspace";
 
 static COMMAND_REGISTRY: LazyLock<Vec<CommandMetadata>> = LazyLock::new(|| {
     let builtins = builtin_slash_commands();
@@ -38,6 +42,8 @@ static COMMAND_REGISTRY: LazyLock<Vec<CommandMetadata>> = LazyLock::new(|| {
                 panel.argument_hint
             };
             (panel.description, hint)
+        } else if entry.name == "agent" {
+            (AGENT_DESCRIPTION, None)
         } else if entry.name == "queue" {
             (QUEUE_DESCRIPTION, None)
         } else {

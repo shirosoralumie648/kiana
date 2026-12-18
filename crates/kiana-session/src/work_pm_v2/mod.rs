@@ -1,6 +1,7 @@
 //! Governance and authority used by the Work workflow host.
 
 pub mod host_authority;
+pub mod notes;
 pub mod peek;
 pub mod roles;
 

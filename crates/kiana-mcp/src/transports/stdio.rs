@@ -1,6 +1,6 @@
 //! `transports/stdio.ts`（`StdioTransport`）：按行分帧的 stdio 传输。
 //!
-//! TS 源：`packages/mcp/src/transports/stdio.ts`；行为清单见 `spec/telemetry-mcp.md` §15、§20.1、
+//! TS 源：`packages/mcp/src/transports/stdio.ts`；行为清单见 `docs/wiki/reference/spec/telemetry-mcp.md` §15、§20.1、
 //! §27.3、§30.6、§30.22。
 //!
 //! # 线格式（§20.1 / §15.4）

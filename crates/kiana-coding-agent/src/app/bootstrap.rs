@@ -1,3 +1,5 @@
+//! 串联参数、工作树、设置与运行时。无需对话的子命令经 `CliExit` 提前返回，ACP 单独接收工厂。
+
 use super::MainOptions;
 use super::acp_runtime::run_acp_mode;
 use super::auth_dispatch::run_auth_command;
@@ -52,7 +54,7 @@ pub(super) async fn run_main(
 ) -> CliResult<i32> {
     let output = Output::process();
 
-    // 保留 spec/ca-cli.md §2.4.7 的启动顺序。工作树目录恢复守卫存活至本次运行结束。
+    // 先在调用目录解析启动参数。切换工作树后，迁移、设置和会话都使用新的 cwd。
     let Bootstrap {
         cwd,
         agent_dir,
@@ -66,6 +68,8 @@ pub(super) async fn run_main(
         cli_layer,
         settings_from_stdin,
     } = parse_startup_args(&args, &cwd, &output)?;
+    let cwd =
+        super::personal_desk::workspace(&mut parsed, cwd, &agent_dir, settings_policy, &output)?;
     let temporary_api_key = TemporaryApiKey::take_from_args(&mut parsed, &mut args);
     let temporary_api_key = if parsed.api_key_stdin && !parsed.help {
         Some(TemporaryApiKey::read_stdin().await.map_err(|message| {
@@ -84,6 +88,7 @@ pub(super) async fn run_main(
         mcp_permission_session,
         extension_factories,
     } = prepare_startup_mode(&parsed, cli_layer.as_ref(), extension_factories, &output)?;
+    // 必须持有守卫直到运行结束，包括后续启动失败和 ACP 提前返回。
     let (cwd, _restore_directory) =
         prepare_worktree(&mut parsed, cwd, &agent_dir, no_config, &output).await?;
     let migrations = if parsed.ephemeral {
@@ -133,7 +138,6 @@ pub(super) async fn run_main(
     let StartupRuntime {
         runtime,
         session_cwd,
-        auto_trust_on_reload_cwd,
         ide_runtimes,
     } = build_startup_runtime(runtime_options, session_manager).await?;
     let offline_mode = offline_mode || parsed.offline;
@@ -148,7 +152,6 @@ pub(super) async fn run_main(
         no_config,
         agent_dir,
         session_cwd,
-        auto_trust_on_reload_cwd,
         ide_runtimes,
         output,
         last_message,
@@ -174,7 +177,7 @@ async fn initialize(
     // `main` 可以在同一进程内多次调用（SDK/测试）；每次启动重置 `promptConfirm` 的状态。
     reset_prompt_stdin();
 
-    // 1. `resetTimings()` / `setThemeJsonValidator(validateThemeJson)`。
+    // 计时基准属于本次调用，主题校验器要在资源加载前就绪。
     reset_timings(TimingLabel::Main);
     set_theme_json_validator(Box::new(validate_theme_json));
     let ephemeral = EphemeralSessionGuard::active_store().is_some();
@@ -198,7 +201,7 @@ async fn initialize(
     let no_config = flags.no_config;
     let settings_policy = flags.settings_policy();
 
-    // 2. `extensionFactories = [...builtInExtensions, ...options?.extensionFactories]`。
+    // 临时会话同时跳过内置和嵌入方注入的扩展。
     let extension_factories = if ephemeral {
         Vec::new()
     } else {

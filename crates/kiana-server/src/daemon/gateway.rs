@@ -450,7 +450,7 @@ impl LocalSessions {
         if let Some((session, _)) = spaces.get(space_id) {
             return Ok(Rc::clone(session));
         }
-        let runtime = open(root.clone()).await.map_err(|_| ErrorCode::Invalid)?;
+        let runtime = open(root.clone()).await?;
         let session = runtime.session();
         if std::path::Path::new(&session.session_cwd()) != root
             || !session.settings_manager().is_project_trusted()

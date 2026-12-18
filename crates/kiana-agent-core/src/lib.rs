@@ -23,7 +23,7 @@
 //!
 //! # 阅读顺序
 //! 先读 [`types`] 和 [`agent`]，再沿 [`agent_loop`] 看模型、工具和事件的运行顺序。
-//! 下方 README 保留工作区接入示例与诊断接口说明。
+//! 工作区接入示例与诊断说明见 `docs/wiki/reference/kiana-agent-core-api.md`。
 
 #![doc = include_str!("../README.md")]
 

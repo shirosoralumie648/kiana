@@ -26,7 +26,7 @@
 //!
 //! 这些步骤放在 [`lazy_stream`] 的 setup 里：`stream()` 必须同步返回事件流，而
 //! 「端点没配置」这类错误应作为流上的 `error` 事件出现，而不是从 `stream()` 抛出
-//! （spec/ai-core.md §2.3.12 的注释）。
+//! （docs/wiki/reference/spec/ai-core.md §2.3.12 的注释）。
 //!
 //! # 约束
 //!

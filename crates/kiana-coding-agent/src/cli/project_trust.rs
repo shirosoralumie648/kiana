@@ -33,7 +33,7 @@
 //! - `config` 视图的 `ui` 恒为 `Some`；`has_ui == false` 时由 kiana-config 的决策逻辑先
 //!   短路，不会调用 `select`。
 //!
-//! TS 源：`packages/coding-agent/src/cli/project-trust.ts`、`spec/ca-cli.md` §2.16 / §5.4。
+//! TS 源：`packages/coding-agent/src/cli/project-trust.ts`、`docs/wiki/reference/spec/ca-cli.md` §2.16 / §5.4。
 
 use std::sync::Arc;
 

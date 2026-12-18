@@ -10,7 +10,7 @@ from check_architecture import rust_files
 
 
 ROOT = Path(__file__).resolve().parent.parent
-PLAN_PATH = "docs/plans/plan/v2/WP15-commands-tui.v2.md"
+PLAN_PATH = "docs/wiki/reference/work-command-matrix.md"
 CONTROL_PATH = "crates/kiana-server/src/v3_control"
 ERROR_CODE_ALIAS = re.compile(r"\b(?:r#)?ErrorCode\s+as\s+(?:r#)?([^\W\d]\w*)")
 DEFERRED_VARIANT = r"\b(?:r#)?FeatureDeferred\b"

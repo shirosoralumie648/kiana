@@ -1,7 +1,7 @@
 #![cfg(feature = "runtime")]
 
 //! `rquickjs::Loader` 实现：`Module::declare`、`?v=<gen>-<seq>` 去缓存、真 CJS `require`
-//! （`spec/design-extension-runtime.md` §3.1、§3.4、§3.5、§3.9；`ARCHITECTURE.md` §2.2）。
+//! （`docs/wiki/reference/spec/design-extension-runtime.md` §3.1、§3.4、§3.5、§3.9；`docs/wiki/reference/ARCHITECTURE.md` §2.2）。
 //!
 //! TS 对应物是 `core/extensions/loader.ts` 的 `loadExtensionModule()`：它建一个
 //! `moduleCache: false` 的 jiti，`jiti.import(extensionPath, { default: true })` 把入口模块

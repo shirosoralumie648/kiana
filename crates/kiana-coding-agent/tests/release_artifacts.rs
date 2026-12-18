@@ -34,18 +34,29 @@ fn manifest_matches_workflow() {
                 .any(|line| line.trim() == format!("archive: {archive}"))
         );
     }
-    let (_, packaging) = WORKFLOW
-        .split_once("name: Collect installers and package signed binaries")
-        .unwrap();
-    let (packaging, verification) = packaging.split_once("  verify:\n").unwrap();
-    assert!(packaging.contains(r#"("kiana", "kiana-rpc", "kiana-host")"#));
-    assert!(packaging.contains(r#"("CHANGELOG.md", "LICENSE", "NOTICE")"#));
-    assert!(packaging.contains("zipfile.ZipFile(archive_path"));
-    assert!(packaging.contains("tarfile.open(archive_path"));
-    assert!(verification.contains("python3 scripts/check_release_artifacts.py --dir dist"));
-    assert!(verification.contains(r#"root / "manifest.json.sig""#));
-    assert!(verification.contains("sha256sum --strict -c SHA256SUMS"));
-    assert!(verification.contains("--notes-file dist/CHANGELOG.md"));
+    // Exercise the real packaging entrypoint in scripts/test_wave_d1_scripts.py.
+    // This test guards the CI handoff, not a particular inline Python snippet.
+    for required in [
+        "scripts/release.py package",
+        "scripts/release.py seal",
+        "scripts/check_release_artifacts.py --dir dist --candidate",
+        "scripts/release_ci.py evidence",
+        "scripts/release.py sign",
+        "uses: actions/attest@",
+        "sha256sum --strict -c SHA256SUMS",
+        "scripts/release.py verify",
+        "scripts/release_ci.py publish",
+    ] {
+        assert!(WORKFLOW.contains(required), "missing {required}");
+    }
+    assert_eq!(WORKFLOW.matches("contents: write").count(), 1);
+    assert!(
+        WORKFLOW
+            .split("  release:\n")
+            .last()
+            .unwrap()
+            .contains("contents: write")
+    );
 }
 
 #[test]
@@ -79,10 +90,12 @@ fn release_archive_without_changelog_is_rejected() {
 #[test]
 fn release_doc_updated() {
     let doc = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/release/release-process.md"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/wiki/13-release-and-compatibility.md"),
     )
     .unwrap();
-    assert!(doc.contains("## 7. 自更新闭环"));
+    assert!(doc.contains("## 构建证明、签名和自更新"));
+    assert!(doc.contains("KIANA_RELEASE_UPDATE_KEYS"));
     assert!(doc.contains("scripts/check_release_artifacts.py"));
     assert!(doc.contains("SHA256SUMS"));
 }

@@ -1,3 +1,5 @@
+//! 为 OpenAI Responses 选择流式请求路由，并按客户端需要处理 API 密钥。
+
 use super::{build_url, default_http_client};
 use crate::error::{AiError, AiErrorKind};
 use crate::http::SharedHttpClient;

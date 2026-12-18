@@ -19,7 +19,7 @@
 //! `Infinity`，见 `js_parse` 模块文档）。对**解析结果**调用本模块时因此可观察到差异：
 //! TS 的 `String(JSON.parse("1e400"))` 是 `"Infinity"`，这里是 `"null"`；
 //! `Boolean(..)` 是 `true` vs `false`；`typeof ..` 是 `"number"` vs `"object"`。
-//! 这无法在 `Value` 层面修复（§4.9 冻结签名），故记为 `ARCHITECTURE.md` §8 第 32 条的
+//! 这无法在 `Value` 层面修复（§4.9 冻结签名），故记为 `docs/wiki/reference/ARCHITECTURE.md` §8 第 32 条的
 //! 一部分。本模块**自身**的非有限数处理是正确的：只要能构造出 `Value::Number`，就按
 //! JS 的 `NaN`/`Infinity`/`-Infinity` 输出（见本文件内 `js_number_to_string`）。
 //!

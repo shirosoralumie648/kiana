@@ -1,6 +1,6 @@
 //! `colors.ts`：颜色解析、色彩空间变换与 ANSI 序列拼接。
 //!
-//! 类型定义在 [`crate::terminal_colors`]（与 `terminal-colors.ts` 合并，见 `ARCHITECTURE.md` §3），
+//! 类型定义在 [`crate::terminal_colors`]（与 `terminal-colors.ts` 合并，见 `docs/wiki/reference/ARCHITECTURE.md` §3），
 //! 本模块只提供函数：
 //!
 //! | TS | Rust |
@@ -13,7 +13,7 @@
 //!
 //! 色彩数学（OKLab/OKHSL）在 `oklab.rs`；本文件只做分派与 ANSI 编码。
 //!
-//! ## 与 TS 的两处签名差异（骨架已冻结，见 `ARCHITECTURE.md` §4.9）
+//! ## 与 TS 的两处签名差异（骨架已冻结，见 `docs/wiki/reference/ARCHITECTURE.md` §4.9）
 //!
 //! 1. TS 的构造函数与 `parseColor` 会抛异常（`ANSI color index must be an integer from 0 to
 //!    255: 256` 之类）；冻结签名收窄了入参（`index: u8`、`parse_color(&str) -> Option<Color>`），

@@ -1,3 +1,5 @@
+//! 向 SDK 暴露扩展运行时的请求与响应回调，把同步和异步负载处理接入同一宿主。
+
 use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::TransformContextFn;

@@ -127,6 +127,17 @@ impl SessionManager {
                 reason: "header session id changed".to_string(),
             });
         }
+        // A named session may be replaced by another file with the same public ID.
+        // Its Work store is bound at startup, so adopting a different owner would
+        // append this session's history to the other project's transcript.
+        if header.to_json_value().get("workStorageId")
+            != self.get_header_json().get("workStorageId")
+        {
+            return Err(SessionManagerError::SessionFileConflict {
+                path: path.to_string(),
+                reason: "header Work storage identity changed".to_string(),
+            });
+        }
         let selected = self.leaf_selected.then(|| self.leaf_id.clone());
         if let Some(LeafPointer::Id(id)) = &selected
             && !entries.iter().any(|entry| entry.string_id() == Some(id))
@@ -250,13 +261,27 @@ impl SessionManager {
 
     /// `_persist(entry)`：写入最近追加的条目（含 `parentId` 省略覆盖）。
     ///
-    /// 两种模式：
-    /// - `flushed == false`：还没有成功落盘过。若尚未出现 user/assistant 消息则什么都不做；
-    ///   否则用 `create_new`（`wx`）一次写出全部条目并置 `flushed = true`。`create_new`
-    ///   在文件已存在时失败（`EEXIST`），不会覆盖别人的文件；
-    /// - `flushed == true`：以 append 模式只写最后一条。注意这里用了 `create(true)`：
-    ///   文件被外部删除后会被重建为“只含最后一条记录”的文件（没有 header）。
+    /// 首次发布以临时文件刷盘后排他发布。后续只追加，文件消失时拒绝重建残缺会话。
     pub(super) fn persist_last_entry(&mut self) -> Result<(), SessionManagerError> {
+        self.persist_entries(false)
+    }
+
+    /// Establish the durable owner of a Work before writing to its separate ledger.
+    /// Visiting an empty session still leaves no file, and memory sessions stay in memory.
+    pub fn persist_work_owner(&mut self) -> Result<(), SessionManagerError> {
+        if !self.persist || self.flushed {
+            return Ok(());
+        }
+        self.with_refreshed_writer(|manager| {
+            if manager.flushed {
+                Ok(())
+            } else {
+                manager.persist_entries(true)
+            }
+        })
+    }
+
+    fn persist_entries(&mut self, work_owner: bool) -> Result<(), SessionManagerError> {
         if !self.persist {
             return Ok(());
         }
@@ -265,7 +290,7 @@ impl SessionManager {
         };
         // 调用方（`append_entry`）已经取 lease、持进程内写锁并 refresh；这里只负责写。
         if !self.flushed {
-            if !self.has_conversation() {
+            if !work_owner && !self.has_conversation() {
                 return Ok(());
             }
             let parent = Path::new(&session_file).parent().unwrap_or(Path::new("."));

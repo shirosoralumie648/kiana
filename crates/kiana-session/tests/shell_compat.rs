@@ -224,6 +224,7 @@ async fn legacy_background_journal_is_readable_and_pruned_by_retention() {
             reason: None,
             exit_code: Some(0),
             usage: TaskUsage::default(),
+            verification: None,
             acceptance: None,
             finished_at_ms: stale,
         }),

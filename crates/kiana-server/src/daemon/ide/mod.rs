@@ -7,6 +7,7 @@ mod git;
 pub(super) mod lsp_bridge;
 pub(super) mod models_api;
 mod paths;
+pub(super) mod relations_api;
 mod replace;
 mod search;
 mod space;

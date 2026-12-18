@@ -1,7 +1,5 @@
 //! 会话数据层：JSONL 存储、树结构、分支、投影与发现。
 //!
-//! TS: `packages/coding-agent/src/core/session-manager.ts`（2,018 行）。
-//!
 //! 会话文件是 append-only 树：每个条目有 `id` / `parentId` 形成树，`leaf` 指针标记当前
 //! 位置。为使旧会话能在续写后仍被现有读端处理，新条目保留 `JSON.stringify(entry)`
 //! 的字段顺序、数字表示和省略 `undefined` 键的规则。
@@ -40,13 +38,14 @@
 //! 1. `new_session` 只生成 id / 时间戳 / 文件名并重置内存状态，**不创建文件**；
 //! 2. `append_*` → `append_entry`：把条目 push 进 `file_entries`、更新 `by_id` 与 leaf，
 //!    再调 `persist_last_entry`；
-//! 3. 首次落盘要求已有 user/assistant 消息（`has_conversation`），用 `create_new` 一次写出
+//! 3. 普通追加首次落盘要求已有 user/assistant 消息（`has_conversation`），用 `create_new` 一次写出
 //!    全部条目；之后每次只以追加模式写最后一条。这样只有 setup 条目（模型、thinking
 //!    level）的会话不会留下文件，而首个 user 消息即使没有得到回复也会被保存。
 //!
 //! # 边界与注意事项
 //! - `in_memory` 实例的 `session_file` 为 `None`，所有写盘函数都是 no-op；`create` 在拿到
-//!   第一个 user/assistant 消息前同样不产生文件。
+//!   第一个 user/assistant 消息前通常不产生文件。Work 通过 `persist_work_owner` 显式保存
+//!   归属会话，保证尚无对话时也能定位后续工作记录。
 //! - `by_id` 只收录字符串 id；非字符串 id 仍留在 `file_entries` 并影响 `get_entry_count()`
 //!   与 leaf 指针（见 `LeafPointer` 的几种异常状态）。
 //! - 字节敏感消费方（HTML 导出等）必须用原始 JSON 视图

@@ -1,0 +1,1242 @@
+{
+  "date": "2026-12-14",
+  "model": "Qwen3-4B-Q4_K_M",
+  "server": "llama.cpp b13263",
+  "context": 24576,
+  "temperature": 0,
+  "seed": 73,
+  "maxCompletionTokens": 256,
+  "fixtureSha256": "05b5a512aaa0b73bcd37dee5ef377d183101bea7db571923bfb14bab56f5ca61",
+  "trials": {
+    "message": {
+      "kianaSha256": "191f01b1a383a9763aff2b71f02a83078d6e348659733a73061c435a91494d8e",
+      "logSha256": "ff6ff27e89d81ddbd5ce702de31a9558d93eca9c828c43bde3819886d23a6bd8",
+      "requests": 24,
+      "requestsSha256": "d93d39a0f52ca028f13a94ad7a0abaef27e1bf72739243163cd94a0b1c2ec5a9",
+      "variants": {
+        "original": {
+          "directAnswer": 3,
+          "readExact": 1,
+          "tools": {
+            "bash": 5
+          }
+        },
+        "omit": {
+          "directAnswer": 5,
+          "readExact": 1,
+          "tools": {
+            "bash": 2,
+            "git_status": 1
+          }
+        },
+        "files": {
+          "directAnswer": 8,
+          "readExact": 1,
+          "tools": {}
+        }
+      },
+      "observations": [
+        {
+          "name": "album",
+          "planned": true,
+          "variant": "original",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true
+        },
+        {
+          "name": "album",
+          "planned": true,
+          "variant": "omit",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true
+        },
+        {
+          "name": "album",
+          "planned": true,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true
+        },
+        {
+          "name": "station",
+          "planned": false,
+          "variant": "omit",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "station",
+          "planned": false,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "station",
+          "planned": false,
+          "variant": "original",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "release",
+          "planned": true,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "release",
+          "planned": true,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": false
+        },
+        {
+          "name": "release",
+          "planned": true,
+          "variant": "omit",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": false
+        },
+        {
+          "name": "version",
+          "planned": false,
+          "variant": "original",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "version",
+          "planned": false,
+          "variant": "omit",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "version",
+          "planned": false,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false
+        },
+        {
+          "name": "manifest",
+          "planned": true,
+          "variant": "omit",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null
+        },
+        {
+          "name": "manifest",
+          "planned": true,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null
+        },
+        {
+          "name": "manifest",
+          "planned": true,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null
+        },
+        {
+          "name": "locale",
+          "planned": false,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null
+        },
+        {
+          "name": "locale",
+          "planned": false,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null
+        },
+        {
+          "name": "locale",
+          "planned": false,
+          "variant": "omit",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null
+        },
+        {
+          "name": "price",
+          "planned": true,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null
+        },
+        {
+          "name": "price",
+          "planned": true,
+          "variant": "omit",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null
+        },
+        {
+          "name": "price",
+          "planned": true,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null
+        },
+        {
+          "name": "status",
+          "planned": false,
+          "variant": "omit",
+          "reason": "tool_calls",
+          "tools": [
+            "git_status"
+          ],
+          "returned": false,
+          "match": null
+        },
+        {
+          "name": "status",
+          "planned": false,
+          "variant": "files",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null
+        },
+        {
+          "name": "status",
+          "planned": false,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null
+        }
+      ]
+    },
+    "system": {
+      "kianaSha256": "191f01b1a383a9763aff2b71f02a83078d6e348659733a73061c435a91494d8e",
+      "logSha256": "da61b1e665330910ab5dff507501ee87eb7269c0a64bc3cc8d83ef19b648bd9c",
+      "requests": 16,
+      "requestsSha256": "f56d4175105c17096f438befd89dfecaec31bc523c6f2479aa9de416ae8efc3e",
+      "variants": {
+        "original": {
+          "directAnswer": 3,
+          "readExact": 1,
+          "tools": {
+            "bash": 5
+          },
+          "statusOnly": 2
+        },
+        "delivery": {
+          "directAnswer": 8,
+          "readExact": 3,
+          "tools": {},
+          "statusOnly": 4
+        }
+      },
+      "observations": [
+        {
+          "name": "album",
+          "planned": true,
+          "variant": "original",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "statusOnly": false
+        },
+        {
+          "name": "album",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "statusOnly": false
+        },
+        {
+          "name": "station",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "statusOnly": false
+        },
+        {
+          "name": "station",
+          "planned": false,
+          "variant": "original",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "statusOnly": true
+        },
+        {
+          "name": "release",
+          "planned": true,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": false,
+          "statusOnly": false
+        },
+        {
+          "name": "release",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "statusOnly": false
+        },
+        {
+          "name": "version",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "statusOnly": false
+        },
+        {
+          "name": "version",
+          "planned": false,
+          "variant": "original",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "statusOnly": true
+        },
+        {
+          "name": "manifest",
+          "planned": true,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null,
+          "statusOnly": false
+        },
+        {
+          "name": "manifest",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "statusOnly": true
+        },
+        {
+          "name": "locale",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "statusOnly": true
+        },
+        {
+          "name": "locale",
+          "planned": false,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null,
+          "statusOnly": false
+        },
+        {
+          "name": "price",
+          "planned": true,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null,
+          "statusOnly": false
+        },
+        {
+          "name": "price",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "statusOnly": true
+        },
+        {
+          "name": "status",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "statusOnly": true
+        },
+        {
+          "name": "status",
+          "planned": false,
+          "variant": "original",
+          "reason": "tool_calls",
+          "tools": [
+            "bash"
+          ],
+          "returned": false,
+          "match": null,
+          "statusOnly": false
+        }
+      ]
+    },
+    "answer": {
+      "kianaSha256": "96db5471eba8aefa6e63cc22a26f60125e065bccf754adf43a96538a63dcca3a",
+      "logSha256": "ce72e74433f03cb763f191400deb9b061aa923543814bd685811b7c9ba91ec90",
+      "requests": 16,
+      "requestsSha256": "e56102e7c4981121ba132ea95219d496effb99624dd6ef4b5e66863eb0aeb905",
+      "variants": {
+        "delivery": {
+          "directAnswer": 8,
+          "readExact": 4,
+          "tools": {},
+          "statusOnly": 4,
+          "copied_file": 0,
+          "copied_invocation": 0,
+          "mentionsAccepted": 0,
+          "fileMentioned": 0
+        },
+        "summary": {
+          "directAnswer": 8,
+          "readExact": 4,
+          "tools": {},
+          "statusOnly": 4,
+          "copied_file": 0,
+          "copied_invocation": 0,
+          "mentionsAccepted": 0,
+          "fileMentioned": 0
+        }
+      },
+      "observations": [
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        }
+      ]
+    },
+    "language": {
+      "kianaSha256": "96db5471eba8aefa6e63cc22a26f60125e065bccf754adf43a96538a63dcca3a",
+      "logSha256": "3cadff40ea400824e6930c360b846050ccf21ae03c05134c778cd313d45258a3",
+      "requests": 24,
+      "requestsSha256": "d5b1b6a7eaae27497ad7790414616c4b4f4982e97f5a42b8781036073f657c81",
+      "variants": {
+        "delivery": {
+          "directAnswer": 8,
+          "readExact": 3,
+          "tools": {},
+          "statusOnly": 4,
+          "copied_file": 0,
+          "copied_invocation": 0,
+          "mentionsAccepted": 0,
+          "fileMentioned": 0
+        },
+        "neutral": {
+          "directAnswer": 8,
+          "readExact": 3,
+          "tools": {},
+          "statusOnly": 0,
+          "copied_file": 3,
+          "copied_invocation": 0,
+          "mentionsAccepted": 0,
+          "fileMentioned": 1
+        },
+        "neutral_summary": {
+          "directAnswer": 8,
+          "readExact": 3,
+          "tools": {},
+          "statusOnly": 0,
+          "copied_file": 3,
+          "copied_invocation": 0,
+          "mentionsAccepted": 0,
+          "fileMentioned": 1
+        }
+      },
+      "observations": [
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": false,
+          "jsonEcho": "file",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": false,
+          "jsonEcho": "file",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": false,
+          "jsonEcho": "file",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": false,
+          "jsonEcho": "file",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": false,
+          "jsonEcho": "file",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "neutral",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": false,
+          "jsonEcho": "file",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "neutral_summary",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "delivery",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        }
+      ]
+    },
+    "sentence": {
+      "kianaSha256": "96db5471eba8aefa6e63cc22a26f60125e065bccf754adf43a96538a63dcca3a",
+      "logSha256": "e954383fcad5cf6649581da31e799566e7f19d6ebd0cf08b7f579a4d5fba6aeb",
+      "requests": 16,
+      "requestsSha256": "5edb9c5c99846327c37e249854285e4794ef5d51441de33bf955d81f042e7471",
+      "variants": {
+        "sentence": {
+          "directAnswer": 8,
+          "readExact": 3,
+          "tools": {},
+          "statusOnly": 1,
+          "copied_file": 0,
+          "copied_invocation": 1,
+          "mentionsAccepted": 1,
+          "fileMentioned": 3
+        },
+        "neutral_sentence": {
+          "directAnswer": 8,
+          "readExact": 3,
+          "tools": {},
+          "statusOnly": 0,
+          "copied_file": 0,
+          "copied_invocation": 4,
+          "mentionsAccepted": 0,
+          "fileMentioned": 4
+        }
+      },
+      "observations": [
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": null,
+          "mentionsAccepted": true
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": "invocation",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": false,
+          "statusOnly": true,
+          "jsonEcho": null,
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch-number",
+          "planned": true,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "tag",
+          "planned": false,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": false,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "cover",
+          "planned": true,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "zone",
+          "planned": false,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": true,
+          "fileMentioned": null,
+          "statusOnly": false
+        },
+        {
+          "name": "prefs",
+          "planned": true,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": "invocation",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "batch",
+          "planned": false,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": "invocation",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "palette",
+          "planned": true,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": "invocation",
+          "mentionsAccepted": false
+        },
+        {
+          "name": "service",
+          "planned": false,
+          "variant": "neutral_sentence",
+          "reason": "stop",
+          "tools": [],
+          "returned": true,
+          "match": null,
+          "fileMentioned": true,
+          "statusOnly": false,
+          "jsonEcho": "invocation",
+          "mentionsAccepted": false
+        }
+      ]
+    }
+  },
+  "modelSha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+  "serverSha256": "7fbed04a826c9c36a3513941e5caaa70641afa0cafb5c6a8aa541e08bc266f04"
+}

@@ -1,3 +1,5 @@
+//! 把设置中的检测器名称和阈值转换为 Agent 循环保护配置。
+
 use super::*;
 
 /// 读取 `settings.loopGuard`，保留显式的开关和阈值。

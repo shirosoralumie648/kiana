@@ -1,0 +1,159 @@
+# Agent、模型与工具执行
+
+| 页面字段 | 内容 |
+| --- | --- |
+| 页面范围 | Agent 多轮执行、模型/provider 调用与目录、工具注册和执行边界 |
+| 负责维护者 | `kiana-agent-core`、`kiana-ai`、`kiana-config`、`kiana-session`、`kiana-tools` 模块维护者，按各自源码目录维护对应章节 |
+| 最后核对 | 2026-12-14 |
+| 权威性 | 描述当前 Rust 实现。遇到文档和实现冲突时，以对应源码与协议契约为准，并更新本页 |
+
+## 当前行为
+
+从 Codex 或 Claude Code 转到 Kiana 时，可以先按[独立 Agent 能力对照](reference/agent-capability-matrix.md)复查项目指令、Skill、MCP、钩子、权限和会话分叉。每一项都标明了核对入口和证据范围。
+
+Agent 的模型执行循环由 `kiana-agent-core` 驱动。会话层提供模型流函数、当前消息、激活的工具、权限前置与工具结果处理。模型请求通过 `kiana-ai` 的 `Models` 抽象交给 provider 实现。交互 UI 不直接调用 provider，也不拥有会话或工具执行状态。
+
+一次普通 Agent 运行大致经过以下路径：
+
+1. `kiana-session` 根据工作区设置构造或更新 `AgentSession`，准备模型运行时、资源与工具定义。
+2. Agent 收到输入后组装本轮上下文，调用 `kiana-agent-core` 的 `run_agent_loop` 或继续运行入口。
+3. `kiana-config::models::runtime::ModelRuntime` 根据当前模型选择 provider、解析凭据并请求 `kiana-ai` 流接口。
+4. 流式响应被转换为统一的助手消息事件。若包含工具调用，Agent loop 交给调度器执行，并把工具结果放入后续模型上下文。
+5. `kiana-session` 接收 Agent 事件，处理会话历史、审批、扩展生命周期、用量与运行状态。
+
+## 模块职责
+
+| 模块 | 职责 | 主要入口 |
+| --- | --- | --- |
+| `kiana-agent-core` | Agent 状态机、单轮/多轮循环、事件、预算、循环检测与工具调度 | `crates/kiana-agent-core/src/agent.rs`、`agent_loop.rs`、`agent_loop/run_turns.rs`、`agent_loop/tool_scheduler.rs` |
+| `kiana-ai` | Provider API 适配、消息和流事件类型、模型目录、鉴权协议辅助、HTTP 抽象 | `crates/kiana-ai/src/lib.rs`、`api/`、`providers/`、`models/`、`auth/`、`event_stream.rs` |
+| `kiana-config` | 用户/项目设置、凭据存储、模型配置合成、`ModelRuntime`、目录缓存与刷新 | `crates/kiana-config/src/models/runtime.rs`、`models/config_file.rs`、`models/composer/`、`models/remote_catalog/`、`auth/` |
+| `kiana-session` | Agent 会话、工具注册、权限衔接、提示词/资源衔接、持久化和 Work/Fleet 编排 | `crates/kiana-session/src/agent_session/`、`agent_session_services.rs`、`agent_session_runtime.rs` |
+| `kiana-tools` | 内置文件、搜索、shell 等工具的定义、执行与呈现 | `crates/kiana-tools/src/index.rs`、`definition.rs`、各工具模块、`bash_executor/`、`renderers/` |
+| `kiana-policy` | 工具调用的授权决策、规则解析与 hook 策略 | `crates/kiana-policy/src/lib.rs`、`policy.rs`、`request.rs`、`hooks/` |
+| `kiana-sandbox` | 命令进程的文件系统和网络隔离后端 | `crates/kiana-sandbox/src/lib.rs`、`spawn.rs`、`execution_policy.rs` |
+
+这些职责有意分开。`kiana-policy` 判定一次操作是否可以继续或需要询问，`kiana-sandbox` 实施进程隔离。工具执行器负责真正读写文件或启动命令。Agent loop 负责安排模型轮次、处理取消/预算及工具结果。
+
+## Agent 执行与工具循环
+
+核心循环位于 `crates/kiana-agent-core/src/agent_loop/`。每轮准备模型请求、接收流式响应、记录 usage，并从助手消息中提取工具调用。终止预算、取消、模型错误、循环保护或最终回复策略可以阻止后续工具调用；这些调用会获得明确的未执行结果。
+
+多个工具调用由 `tool_scheduler.rs` 调度。并发数量受会话配置限制；标记为可共享的调用可以分组并行。排他调用会等待前一组结束。调度期间检测 steering 输入或取消后，尚未开始的调用会被跳过，并产生工具结果以保持对话协议完整。结果按原始调用顺序并入后续消息。
+
+### 工具进度与最终历史为何顺序不同
+
+假设模型依次请求 A、B、C。A、B 都允许共享，并发上限至少为 2，C 需要独占。若 B 先完成，用户可能先看到 B 的结束事件。模型历史仍按 A、B 排列，C 要等这一组收尾才执行。如果 B 在准备阶段被钩子改写成独占调用，调度器将保留它的准备结果，等 A 收尾后单独处理 B。
+
+| 调试位置 | 需要区分的状态 |
+| --- | --- |
+| [并发分类](../../crates/kiana-agent-core/src/tool_concurrency.rs) | 整轮串行或工具强制串行时不合组。其余按参数分类，再回退到工具声明。没有声明时默认独占 |
+| [批次准备与结算](../../crates/kiana-agent-core/src/agent_loop/tool_scheduler.rs) | `ToolExecutionStart` 在准备阶段发出，不能用来统计实际执行次数。用调用 ID 关联审批、结束事件和最终结果 |
+| [停止控制](../../crates/kiana-agent-core/src/agent_loop/run_control.rs) | `interruptible` 优先报告中断，工具批次的 `drain_at_deadline` 到期后仍等待结算。墙钟上限不能保证外部操作在同一时刻结束 |
+| [嵌套工具](../../crates/kiana-agent-core/src/agent_loop/tool_scope.rs) | 父工具可能转发子调用用量。复核预算时需要扣除已记账部分，不能直接把每层上报值相加 |
+
+### 工具定义和可执行实例
+
+- `ToolDefinition` 是工具目录定义，包含名称、JSON Schema、提示贡献、暴露级别、渲染器和执行逻辑。类型由 `kiana-ext-api` 定义，工具通过 `kiana-tools` 或扩展注册提供。
+- `AgentTool` 是 Agent loop 执行所需的精简表示。会话使用 `kiana-extensions` 的适配逻辑将定义包装为 Agent 工具，并将执行连接到会话上下文和策略。
+
+内置工具由 `AgentSession::build_runtime` 相关构造路径准备，主要逻辑见 `crates/kiana-session/src/agent_session/builtin_tools.rs`。会话工具注册、激活名单和模型可见工具表在 `agent_session/tool_registry.rs` 管理。工具成功时返回给模型的 `content`，以及给 UI/调用方消费的 `details` 和可选 `structured_content`，用途不同，不应随意互换。
+
+## 模型目录与请求
+
+`kiana-ai` 提供 provider 协议适配和统一流类型。`kiana-config::models::runtime::ModelRuntime` 组合以下来源并实现模型运行时查询：
+
+- 内置 provider 及其编译期模型目录。
+- 用户 `models.json` 配置和模型 drop-in。
+- 原生扩展 provider、配置式扩展 provider 与虚拟模型。
+- 对受支持 provider 的远程目录包装、缓存和刷新。
+- 用户凭据、进程内临时凭据和可选 OAuth 流程。
+
+Provider 注册和模型配置合成由 `ModelRuntime` 管理。显式允许联网的 `refresh` 会在校验凭据后查询账号目录。原生终端和 CLI 在解析首选模型前调用 `discover_configured_models`，同步查询只读快照。账号列表取代渠道的参考名单，同 ID 的内置资料补全稀疏字段，最后应用用户的定义和覆盖。详见[账号目录与模型详情](user/models-and-providers.md#账号目录与模型详情)。
+
+[目录解析器](../../crates/kiana-config/src/models/remote_catalog/gateway/metadata.rs)提取有类型的语义字段。[模型详情](../../crates/kiana-config/src/models/runtime/discovery/profile.rs)为每个字段标出来源。[本地请求统计](../../crates/kiana-config/src/models/runtime/discovery/observations.rs)在扩展替换消息前只处理成功的助手响应，按渠道、模型和接口聚合。不会根据观察到的峰值调高上下文预算。
+
+编译目录位于 `crates/kiana-ai/data/`，由 `build.rs` 验证 manifest/hash 并生成 Rust 表。它支持首次启动与离线回退。具体模型元数据可以由运行时目录和用户配置覆盖或扩展，不能把编译表误认为实时目录。OpenCode Go 目前从本机 OpenCode 模型缓存导入兼容模型描述；该来源尚未通过 Kiana 远程目录刷新。
+
+**目录来源与选中原因要分开看。** 编译快照提供初始能力数据，用户配置和发现结果可以覆盖它。新会话优先使用明确指定的模型、作用域和已保存偏好。缺省时，[模型解析器](../../crates/kiana-config/src/models/resolver/selection.rs)先看可用账号目录，只有缺少相应条目时才依照[离线偏好文件](../../crates/kiana-config/data/offline-model-preferences.json)的顺序，在已有模型中选择。已有会话先尝试恢复上次选择，只有无法恢复才按当前配置回退。更新目录不会自动改变已保存的模型偏好。要稳定复现一次 Agent 和 Work 的对照，给两边显式传同一 `--model PROVIDER/MODEL_ID`，然后核对接口、选项与权限。参见[启动优先级](user/models-and-providers.md#启动时的模型与思考等级优先级)。
+
+一次请求经过以下组件。
+
+```text
+AgentSession
+  → ModelRuntime / kiana_ai::Models
+  → provider API adapter
+  → HttpClient 或 provider 专用传输
+  → provider event stream
+  → AssistantMessageEventStream
+  → agent loop
+```
+
+`kiana-ai` 的流式 setup 错误通常作为终态错误事件进入流，而不是在同步创建流时返回。排障时需要区分 provider 配置/认证、网络传输、流解析、Agent 预算和会话处理阶段。
+
+### 确认实际模型和遥测
+
+在 Agent 或 Work 输入 `/runtime` 或 `/runtime --json`，无界面运行 `kiana --offline --app agent -p '/status --runtime --json'`。原 `/status --json` 字段不变。新视图读取当前模型的 provider、模型 ID、API、目录来源、窗口、最大输出、推理能力，以及会话实际装配的 OTLP 信号、内容采集、日志桥、安装统计偏好、分析偏好与派工预算。不包含模型 URL、认证头、目录和会话标识。该查询本身不触发模型发现。离线启动会关闭当前会话的网络导出，核对在线运行时应在该会话中查看。
+
+来源 `seed` 指基础目录，`discovered` 指网关发现，`override`、`define` 指覆盖或新增，`unlisted` 指选择的模型不在运行时目录。来源仅表示最高优先级的一层。没有选定模型时为 null。没有导出信号、未捕获内容、没有安装统计授权是三个独立状态。已配置导出不证明服务收到数据。Doctor 检查开关策略，运行时视图检查会话实际装配。
+
+在 `telemetry` 中分别检查保存的 `installPreference`、启动安装上报的 `installReportPolicy`，以及模型请求的 `attributionEnabled` 和 `attributionSource`。例如启动时带 `KIANA_TELEMETRY=on` 和 `--offline`，安装上报会跳过，模型请求仍可能带归因头。`attributionHeaders` 只列出当前渠道按身份策略自动生成的头名，不包含值、认证字段或用户自定义头。详见[遥测与离线](user/telemetry-and-offline.md#归因请求头)。
+
+`model.adapter` 复用 HTTP 适配器合并内置默认值和模型覆盖项后的结果。它表示当前客户端构造请求时使用的协议选项。请求是否带某个字段还取决于本轮有没有设置该参数。远端是否接受要结合真实服务的回执判断。
+
+| 接口 | `outputLimitField` | 还可以查看 |
+| --- | --- | --- |
+| `openai-completions` | `max_tokens` 或 `max_completion_tokens`。其他名称只显示 `custom` | 流式用量、推理档位、开发者角色、动态增加工具、工具结果名称 |
+| `openai-responses` | `max_output_tokens`。禁用该字段时为 `null` | 工具搜索、附加工具、开发者角色、显式提示缓存 |
+| `anthropic-messages` | `max_tokens` | 温度、工具输入流式输出、工具缓存控制、会话中更换工具 |
+
+三者均展示 `supportsStrictTools`、`supportsLongCacheRetention` 和 `supportsMidConvoSystemMessages`。支持工具严格格式时，具体工具仍需按其 schema 和调用选项决定是否开启。未支持的适配器返回 `adapter: null`。诊断不回显任意兼容参数、模板、请求头或端点。实现见 `crates/kiana-session/src/readonly_commands/adapter.rs`，本机三协议对照见[验证记录](12-validation.md#个人工作台和独立-agent-的本机验证)。
+
+[网关目录](../../crates/kiana-config/src/models/remote_catalog/gateway.rs) 使用 `gateway:v2:` 与供应商、API、实际请求地址、按名称排序的最终请求头的长度分隔摘要标识缓存。换凭据或租户不会把旧 ETag 发给新身份。旧键保留但不读取。重启时只用可在本机直接还原的静态配置或环境变量，无法无副作用确认身份时等待显式重新发现。刷新失败且没有匹配缓存时移除先前的内存发现列表。暂时不可用时可以返回同身份的缓存和告警。收到 401 或 403 时删除该身份对应的目录项，不再使用旧列表。缓存中的模型名和验证器仍是用户数据。
+
+### 模型只输出状态词时查什么
+
+例如，读完文件后执行者只返回 `Submitted`。先检查本轮真正发出的系统提示和任务说明。项目的文件条件是否混入了测试命令说明？[输出语言规则](../../crates/kiana-core/src/locale/output_language.rs)是否举了协议字段的例子？执行者是否看到了工具返回的正文？这些区别在用户输入框里都看不到。
+
+可以用[同一工具结果的配对重放](reference/desk-model-probe.md#输出语言设置是否影响汇报)定位可能的影响。在本机的小模型上，去掉语言规则中的状态词示例后，有的答复直接复制了文件。改动提示时应一起检查多余的工具调用、遗漏信息、误报验收和不必要的正文披露。排查使用合成输入，避免为此打开生产会话的正文采集。
+
+## 工具权限、审批与沙箱
+
+工具调用在执行前会经过会话的 `before_tool_call` 链路，主要实现位于 `crates/kiana-session/src/agent_session/tool_policy.rs`。执行顺序包括角色/会话限制、安全地板、PreToolUse hook、扩展回调、权限判断、工作区约束复核，以及变更工具执行前的 provenance/checkpoint 记录。扩展或 hook 改写参数时，相关安全检查会对最终参数重新进行。
+
+`kiana-policy` 返回规则允许、拒绝或需要询问等决策。`Ask` 是否展示给用户由会话审批层处理。`crates/kiana-session/src/agent_session/approval.rs` 和 `approval_broker/` 管理待批准操作、决定及 Work 状态关联。审批存储失败时必须保持 fail-closed，不能静默继续执行。
+
+`kiana-sandbox` 包装需隔离的进程。Linux 自动选择通常优先 bubblewrap，必要时可以回退 Landlock；macOS 走 Seatbelt。Landlock 不支持在可写根中表达所有 bubblewrap 可表达的只读子路径约束，因此降级信息应纳入运行诊断。沙箱不负责审批，审批系统也不负责创建隔离环境。
+
+改动 shell 或文件工具时，分别检查：
+
+1. 工具参数如何变成权限请求和最终执行参数。
+2. 是否经过用户可见审批以及审批结果绑定到哪个工具调用。
+3. 工具采用何种执行策略和沙箱后端，降级/拒绝是否可观察。
+4. 执行前后是否记录 provenance、审计、运行账本或恢复所需信息。
+
+## 当前边界与限制
+
+- Agent 的交互终端由 `agent_tui` 绘制。模型、会话、工具执行与权限策略由运行时管理。
+- Agent/Work 共享 `kiana-agent-core` 和模型/工具底层。Work 的 PM 调度、工作账本和独立验收由会话层 Work 子系统负责，细节见工作编排 Wiki 页面。
+- 同步模型读取使用缓存快照；需要验证目录刷新时应检查网络允许配置、provider 刷新结果和缓存状态。
+- 模型目录中的静态数据是构建时快照，来源与生成日期见 `docs/wiki/reference/model-catalog-data.md`。修改模型数据必须同步 manifest 和生成/验证流程。
+- 在线 provider、真实 OAuth、外部命令工具及不同平台沙箱的完整行为不能仅凭单元测试推出。具体运行验收需注明模型渠道、平台、沙箱后端和模拟/真实服务边界。
+- `kiana-tools` 的部分搜索工具依赖 `rg`、`fd` 等外部可执行程序；缺少它们会返回工具错误或触发安装/解析路径，不应描述为纯 Rust 内置搜索。
+
+## Personal PM 派工偏好
+
+Work 模式的路由偏好由用户层 `workEngagement` 设置提供。`kiana-config` 负责 schema、范围校验和诊断，`kiana-session::subagent::task_tool::engagement` 负责确定性推荐并把推荐与有效路径同时写入回执。Project PM 的预算在 `projectPmBudget` 中声明，规划调用和 Worker 共享这一额度。项目目录不能提高个人预算。用量在回合结束后核对，因此[最终数值可能超过阈值](15-personal-pm-and-work-architecture.md#实际用量为什么可能超过预算)。
+
+## 变更检查清单
+
+- [ ] Agent loop 的正常完成、工具循环、模型错误、预算停止、steering 和取消都能生成闭合且可解释的事件/消息。
+- [ ] 工具 schema、模型可见名称、暴露级别、提示片段、渲染 `details` 与执行结果结构同步更新。
+- [ ] 并发/顺序分类正确，文件写入和其他排他工具不会因并行分组产生竞争。
+- [ ] 权限最终判定针对经过 hook/扩展改写后的参数执行；安全地板、deny 优先级和角色边界仍有效。
+- [ ] 审批决定绑定当前调用、Work 和 Run。拒绝、过期、取消及持久化失败不会执行未授权操作。
+- [ ] 沙箱实现与实际配置一致；后端选择、能力差异、降级和 fail-closed 行为有明确诊断。
+- [ ] provider 目录配置、目录刷新、认证、请求协议、事件解析、usage/cost 和错误阶段一致。
+- [ ] 更新 `crates/kiana-ai/data/` 时重建 manifest/hash，并验证 provider 顺序和编译生成表。
+- [ ] 改动 UI 可观察字段时核对协议桥接和用户可见说明，但不把 UI 的显示行为误当成后端策略。
+- [ ] 若公开 API、协议结构或稳定用户文案变化，同步更新相应协议/Wiki 页面和兼容契约。

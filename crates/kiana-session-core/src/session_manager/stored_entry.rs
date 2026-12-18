@@ -36,6 +36,20 @@ pub(super) struct StoredFileEntry {
 }
 
 impl StoredFileEntry {
+    /// A supplied session name is local to a project. Keep the storage identity
+    /// in the header so resuming a session or moving its file does not change it.
+    pub(super) fn session_header(header: SessionHeader, named: bool) -> Self {
+        let mut stored = Self::new(FileEntry::Header(header));
+        if named && let JsonValue::Object(mut map) = stored.to_json_value() {
+            map.insert(
+                "workStorageId".into(),
+                JsonValue::String(super::create_session_id()),
+            );
+            stored.raw = Some(kiana_ai::utils::json_parse::json_object_from_map(map));
+        }
+        stored
+    }
+
     /// 新建条目（无原始对象）。
     pub(super) fn new(entry: FileEntry) -> Self {
         StoredFileEntry { entry, raw: None }

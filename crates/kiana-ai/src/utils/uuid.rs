@@ -3,7 +3,7 @@
 //! TS 用模块级可变状态（`lastOrdinaryTimestamp`、`sequence`）保证同一毫秒内生成的 id
 //! 单调：无参调用取 `max(now, lastOrdinaryTimestamp)` 并回写；带参调用按原值生成且**不**更新
 //! `lastOrdinaryTimestamp`（follower id），但仍会推进共享的 `sequence`。Rust 用 `Mutex`
-//! 串行化（`spec/ai-core.md` §2.2.6）。
+//! 串行化（`docs/wiki/reference/spec/ai-core.md` §2.2.6）。
 //!
 //! 字节布局（RFC 9562）：48 位大端毫秒时间戳 + 版本 7 + 41 位序列 + variant 10。
 //!

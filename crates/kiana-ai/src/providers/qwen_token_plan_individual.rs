@@ -9,7 +9,7 @@
 //! 和同一个环境变量 `QWEN_TOKEN_PLAN_API_KEY`，但 provider id、展示名与模型目录不同
 //! （`data/qwen-token-plan-individual.json`，只有 chat 模型）。
 //!
-//! `spec/ai-core.md`（约 3703-3704 行）说明了两者的目录差异：Individual 只暴露其订阅
+//! `docs/wiki/reference/spec/ai-core.md`（约 3703-3704 行）说明了两者的目录差异：Individual 只暴露其订阅
 //! 文档中的模型，existing（即 `qwen-token-plan`）保留更宽目录以向后兼容；凭证按
 //! provider 作用域存储。
 //!

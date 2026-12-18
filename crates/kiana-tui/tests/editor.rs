@@ -2259,22 +2259,50 @@ fn autocomplete_ends_unquoted_trigger_and_debounce_contexts_at_whitespace_or_cjk
             );
 
             h.input(separator);
-            flush(&mut h.editor);
-            assert_eq!(
-                *requests.lock().unwrap(),
-                vec![prefix.clone(), format!("{prefix}{separator}")]
-            );
+            // 分隔符和 Enter 可能同批到达，不能等下一次渲染才关菜单。
             assert!(!h.editor.is_showing_autocomplete());
+            flush(&mut h.editor);
 
             h.input("文");
             clock.advance(20.0);
             flush(&mut h.editor);
-            assert_eq!(
-                *requests.lock().unwrap(),
-                vec![prefix.clone(), format!("{prefix}{separator}")]
-            );
+            assert_eq!(*requests.lock().unwrap(), vec![prefix]);
         }
     }
+}
+
+#[test]
+fn autocomplete_expired_trigger_does_not_capture_enter_after_a_typing_burst() {
+    let base = TempDir::new("kiana-editor-autocomplete-");
+    std::fs::create_dir(base.path.join(".git")).unwrap();
+    let mut h = Harness::new();
+    let clock = with_fake_clock(&mut h);
+    h.editor
+        .set_autocomplete_provider(Box::new(CombinedAutocompleteProvider::new(
+            Vec::new(),
+            base.str(),
+            None,
+        )));
+    let submitted = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&submitted);
+    h.editor.on_submit = Some(Box::new(move |text| {
+        sink.borrow_mut().push(text.to_owned())
+    }));
+
+    let prompt = "请核验工作 #1，简短报告。";
+    type_text(&mut h, prompt);
+    clock.advance(30.0);
+    flush(&mut h.editor);
+    assert!(!h.editor.is_showing_autocomplete());
+    h.input("\r");
+    assert_eq!(submitted.borrow().as_slice(), &[prompt]);
+    assert_eq!(h.text(), "");
+
+    // 同一位置的显式 Tab 仍允许列目录并应用唯一候选。
+    type_text(&mut h, prompt);
+    h.input("\t");
+    flush(&mut h.editor);
+    assert_eq!(h.text(), format!("{prompt}.git/"));
 }
 
 #[test]

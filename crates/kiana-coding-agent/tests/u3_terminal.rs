@@ -126,26 +126,39 @@ fn terminal_color_width_and_palette_matrix() {
         {
             let output = String::from_utf8_lossy(&terminal.output);
             let frame = frames(&output)
-                .find(|frame| frame.contains("Type a message"))
+                .find(|frame| frame.contains("描述任务或提问"))
                 .expect("composer frame");
             assert_eq!(color_depth(frame), expected_depth, "{name}");
-            assert!(
-                frame
-                    .lines()
-                    .all(|line| visible_width(line) <= usize::from(columns)),
-                "frame content exceeded the {columns}-column PTY for {name}"
+            // The final cursor visibility escape is a DEC private mode, not
+            // part of the text measured by visible_width.
+            let painted = frame.strip_suffix("\x1b[?25h").expect("visible caret");
+            let content: Vec<_> = painted.split("\x1b[2K").skip(1).collect();
+            assert_eq!(
+                content.len(),
+                usize::from(rows),
+                "paint every row for {name}"
             );
+            for (i, line) in content.iter().enumerate() {
+                assert!(
+                    visible_width(line) < usize::from(columns),
+                    "row {} exceeded the {columns}-column PTY margin for {name}: {line:?}",
+                    i + 1
+                );
+            }
         }
         terminal.output.clear();
         terminal.send("\x1bk"); // Legacy Alt+K.
-        terminal.wait_for_text("Command palette");
+        terminal.wait_for_text("搜索命令或直接输入");
+        terminal.wait_for_text("/model");
         terminal.output.clear();
         terminal.send("\x1b");
-        terminal.wait_for("main screen input after palette dismissal", |output| {
-            output
-                .split_once("\x1b[?1049l")
-                .is_some_and(|(_, restored)| restored.contains("\x1b[?2004h"))
-        });
+        terminal.wait_for_text("描述任务或提问");
+        assert!(!String::from_utf8_lossy(&terminal.output).contains("\x1b[?1049h"));
+        terminal.send("继续输入");
+        terminal.wait_for_text("继续输入");
+        terminal.output.clear();
+        terminal.send("\x03");
+        terminal.wait_for_text("描述任务或提问");
         terminal.quit();
         println!("terminal profile {name} ({term}, {columns}×{rows}): {expected_depth:?}");
     }
@@ -163,46 +176,41 @@ fn cjk_composer_repositions_visible_hardware_cursor_by_display_columns() {
     terminal.output.clear();
     // One ASCII and two double-width characters precede B.
     terminal.send("A界文B");
-    assert_cjk_cursor(&mut terminal, "A界文B", 10);
+    // At 60 columns the Kiana composer uses a one-cell inset and " › ".
+    assert_cjk_cursor(&mut terminal, "A界文B", 11);
 
     // Legacy Left crosses B, then a second Left crosses a full-width character.
     terminal.output.clear();
     terminal.send("\x1b[D");
     terminal.wait_for("cursor left across ASCII", |output| {
-        output.contains(&cursor_at(9))
+        output.contains(&cursor_at(10))
     });
     terminal.output.clear();
     terminal.send("\x1b[D");
     terminal.wait_for("cursor left across CJK", |output| {
-        output.contains(&cursor_at(7))
+        output.contains(&cursor_at(8))
     });
     terminal.output.clear();
     terminal.send("\x1b[3~");
-    assert_cjk_cursor(&mut terminal, "A界B", 7);
+    assert_cjk_cursor(&mut terminal, "A界B", 8);
     terminal.output.clear();
     terminal.send("\x03");
-    terminal.wait_for_text("Type a message");
+    terminal.wait_for_text("描述任务或提问");
     terminal.quit();
 }
 
 fn cursor_at(column: usize) -> String {
-    format!("\x1b[{column}G\x1b[?25h")
+    format!(";{column}H\x1b[?25h")
 }
 
 fn assert_cjk_cursor(terminal: &mut Terminal, text: &str, column: usize) {
     let position = cursor_at(column);
     terminal.wait_for(text, |output| {
-        output.split("\x1b[?2026h").skip(1).any(|region| {
-            let Some((frame, cursor)) = region.split_once("\x1b[?2026l") else {
-                return false;
-            };
-            frame.lines().any(|line| {
+        frames(output).any(|frame| {
+            frame.split("\x1b[2K").skip(1).any(|line| {
                 let plain = strip_terminal_sequences(line);
-                plain
-                    .trim_start_matches('\r')
-                    .starts_with(&format!("▏  {text}"))
-                    && visible_width(line) == 60
-            }) && cursor.contains(&position)
+                plain.starts_with(&format!("  › {text}")) && visible_width(line) == 58
+            }) && frame.contains(&position)
         })
     });
 }
@@ -270,9 +278,9 @@ async fn non_csi_u_tab_rejects_approval_with_feedback() {
     });
     terminal.first_frame();
     terminal.submit("Request a shell action");
-    terminal.wait_for_text("[Tab] Deny with reason");
+    terminal.wait_for_text("Tab 填写拒绝理由");
     terminal.send("\t");
-    terminal.wait_for_text("Deny with reason · Enter to send");
+    terminal.wait_for_text("Enter 拒绝并发送理由");
     terminal.submit(DENY_REASON);
     terminal.wait_for_text("Denial received by provider.");
     assert!(!fixture.project().join("must-not-run.txt").exists());

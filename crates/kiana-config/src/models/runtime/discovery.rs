@@ -1,17 +1,24 @@
 //! Inference gateway catalog integration with the active model runtime.
 
+mod auth;
+mod catalogs;
+mod observations;
+mod profile;
+pub(super) use catalogs::GatewayCatalogs;
+pub use catalogs::{CatalogRefresh, GatewayModelInfo};
+pub use observations::ModelObservations;
+pub(super) use profile::model_transcript;
+pub use profile::{FieldSource, ModelFieldSources, ModelProfile};
+
 use std::net::{IpAddr, Ipv4Addr};
 
 use futures::future::join_all;
 use url::{Host, Url};
 
-use super::{
-    Arc, IndexMap, ModelAuth, ModelConfig, ModelRuntime, ModelsStore, Mutex, lock,
-    runtime_http_client,
-};
+use super::{Arc, ModelConfig, ModelRuntime, lock, runtime_http_client};
 use crate::models::config_file::ModelsJsonProvider;
+use crate::models::remote_catalog::DiscoveryError;
 use crate::models::remote_catalog::gateway::{DEFAULT_PROBE_TIMEOUT_MS, GatewayCatalog};
-use crate::models::remote_catalog::{DiscoveryError, DiscoveryResult, ModelCatalogSource};
 use kiana_ai::api::google_shared::{
     self, GoogleClientConfig, GoogleParamsOptions, GoogleStreamState, GoogleThinkingOption,
 };
@@ -23,9 +30,9 @@ use kiana_ai::api::simple_options::{
 use kiana_ai::error::AiError;
 use kiana_ai::event_stream::AssistantMessageEventStream;
 use kiana_ai::http::HttpClient;
-use kiana_ai::models::{ModelsRequestTransforms, Provider, merge_headers};
+use kiana_ai::models::{ModelsRequestTransforms, Provider};
 use kiana_ai::types::{
-    AnyModel, AssistantMessage, AssistantMessageEvent, Context, DoneReason, ErrorReason, Model,
+    AssistantMessage, AssistantMessageEvent, Context, DoneReason, ErrorReason, Model,
     SimpleStreamOptions, StopReason, StreamOptions, ThinkingLevel, ToolChoice, TranscriptContext,
 };
 use kiana_ai::utils::transcript::normalize_context;
@@ -35,30 +42,6 @@ pub(super) fn model_config_path(path: Option<&(String, bool)>) -> (Option<&str>,
     path.map_or((None, false), |(path, trusted)| {
         (Some(path.as_str()), *trusted)
     })
-}
-
-pub(super) struct GatewayCatalogs {
-    store: Arc<dyn ModelsStore>,
-    models: Mutex<IndexMap<String, Arc<[AnyModel]>>>,
-    /// Serialize reloading the config and publishing a network refresh.
-    update: tokio::sync::Mutex<()>,
-}
-
-impl GatewayCatalogs {
-    pub fn new(store: Arc<dyn ModelsStore>) -> Self {
-        Self {
-            store,
-            models: Mutex::new(IndexMap::new()),
-            update: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    pub fn models(&self, provider_id: &str) -> Arc<[AnyModel]> {
-        lock(&self.models)
-            .get(provider_id)
-            .cloned()
-            .unwrap_or_default()
-    }
 }
 
 impl ModelRuntime {
@@ -78,63 +61,6 @@ impl ModelRuntime {
     /// IDs with a model configuration entry, even if they have no effective models.
     pub fn model_config_provider_ids(&self) -> Vec<String> {
         lock(&self.inner.config).get_provider_ids()
-    }
-
-    /// Provenance of an effective catalog model.
-    pub fn model_catalog_source(&self, provider_id: &str, model_id: &str) -> ModelCatalogSource {
-        if let Some(config) = self.model_provider_config(provider_id) {
-            if config
-                .model_overrides
-                .as_ref()
-                .is_some_and(|models| models.contains_key(model_id))
-            {
-                return ModelCatalogSource::Override;
-            }
-            if config
-                .models
-                .iter()
-                .flatten()
-                .any(|model| model.id == model_id)
-            {
-                return ModelCatalogSource::Define;
-            }
-        }
-        if self
-            .inner
-            .gateway_catalogs
-            .models(provider_id)
-            .iter()
-            .any(|model| model.model().id == model_id)
-        {
-            ModelCatalogSource::Discovered
-        } else {
-            ModelCatalogSource::Seed
-        }
-    }
-
-    /// Discover models at the provider endpoint and publish them below model patches.
-    pub async fn discover_models(
-        &self,
-        provider_id: &str,
-    ) -> Result<DiscoveryResult, DiscoveryError> {
-        let state = &self.inner.gateway_catalogs;
-        let _update = state.update.lock().await;
-        let base = self.gateway_base(provider_id);
-        let target = self.gateway_target(provider_id, base.as_deref())?;
-        let seed = base
-            .as_ref()
-            .map(|provider| provider.get_all_models())
-            .unwrap_or_default();
-        let auth = if self.model_probes_online() {
-            self.gateway_auth(provider_id).await
-        } else {
-            Err(DiscoveryError::Offline)
-        };
-        let result = target.refresh(state.store.as_ref(), &seed, auth).await?;
-        lock(&state.models).insert(provider_id.to_owned(), Arc::from(result.models.clone()));
-        self.recompose_provider(provider_id);
-        self.update_model_snapshot();
-        Ok(result)
     }
 
     pub(in crate::models) fn model_probes_online(&self) -> bool {
@@ -287,23 +213,6 @@ impl ModelRuntime {
         Ok(())
     }
 
-    async fn gateway_auth(&self, provider_id: &str) -> Result<ModelAuth, DiscoveryError> {
-        let provider = self
-            .get_provider(provider_id)
-            .ok_or(DiscoveryError::UnknownProvider)?;
-        let resolution = tokio::time::timeout(
-            std::time::Duration::from_millis(self.model_probe_timeout_ms(provider_id)),
-            self.get_auth_for_provider(provider_id, Default::default()),
-        )
-        .await
-        .map_err(|_| DiscoveryError::Timeout)?;
-        let mut auth = resolution
-            .map_err(|_| DiscoveryError::Auth)?
-            .map_or_else(ModelAuth::default, |result| result.auth);
-        auth.headers = merge_headers(provider.headers().cloned(), auth.headers);
-        Ok(auth)
-    }
-
     fn gateway_base(&self, provider_id: &str) -> Option<Arc<dyn Provider>> {
         lock(&self.inner.native_extension_providers)
             .get(provider_id)
@@ -336,15 +245,19 @@ impl ModelRuntime {
             .or_else(|| base.and_then(Provider::base_url))
             .or_else(|| builtin_model.as_ref().map(|model| model.base_url.as_str()))
             .ok_or(DiscoveryError::Endpoint)?;
-        let api = extension
+        let configured_api = extension
             .as_ref()
             .and_then(|config| config.api.as_deref())
-            .or_else(|| config.as_ref().and_then(|config| config.api.as_deref()))
+            .or_else(|| config.as_ref().and_then(|config| config.api.as_deref()));
+        let api = configured_api
+            // OpenRouter's list uses Bearer auth even if the first seed uses Messages.
+            .or_else(|| (provider_id == "openrouter").then_some("openai-completions"))
             .or_else(|| builtin_model.as_ref().map(|model| model.api.as_str()))
             .unwrap_or("openai-completions");
         GatewayCatalog::new(
             provider_id,
             api,
+            configured_api.is_some(),
             base_url,
             config.as_ref().and_then(|config| config.timeout_ms),
         )
@@ -352,39 +265,45 @@ impl ModelRuntime {
 
     pub(super) async fn reload_model_catalogs(&self, providers: Option<&[String]>) {
         let state = &self.inner.gateway_catalogs;
-        let _update = state.update.lock().await;
+        let mut revisions = state.revisions.lock().await;
+        for (id, revision) in revisions.iter_mut() {
+            if providers.is_none_or(|ids| ids.contains(id)) {
+                *revision += 1;
+            }
+        }
         let (path, user_path) = model_config_path(self.inner.models_path.as_ref());
-        let config = ModelConfig::load_overlays_with_authority(path, user_path).await;
+        let config = ModelConfig::for_runtime(path, user_path, &self.inner.credentials).await;
         *lock(&self.inner.config) = config;
         self.configure_radius_providers();
 
         let ids = providers.map_or_else(|| self.provider_ids(), <[String]>::to_vec);
+        let stored = self.list_credentials(Default::default()).await.ok();
+        let stored = &stored;
         let restored = join_all(ids.iter().map(|id| async move {
-            let target = self.gateway_target(id, self.gateway_base(id).as_deref());
-            match target {
-                Ok(target) => target
-                    .restore(state.store.as_ref())
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|entry| entry.models),
-                Err(_) => None,
+            let has_credential = stored
+                .as_ref()?
+                .iter()
+                .any(|entry| entry.provider_id == *id);
+            // Most providers are unconfigured. Avoid cloning their bundled model
+            // lists to resolve an endpoint until a local cache identity exists.
+            if self
+                .model_provider_config(id)
+                .is_some_and(|p| p.discover_models == Some(false))
+            {
+                return None;
             }
+            let auth = self.local_catalog_auth(id, has_credential).await?;
+            let target = self
+                .gateway_target(id, self.gateway_base(id).as_deref())
+                .ok()?;
+            target
+                .restore(state.store.as_ref(), &auth, None)
+                .await
+                .ok()
+                .flatten()
         }))
         .await;
-        {
-            let mut models = lock(&state.models);
-            if providers.is_none() {
-                models.clear();
-            }
-            for (id, models_result) in ids.into_iter().zip(restored) {
-                if let Some(restored) = models_result.filter(|models| !models.is_empty()) {
-                    models.insert(id, Arc::from(restored));
-                } else {
-                    models.shift_remove(&id);
-                }
-            }
-        }
+        state.replace_cached(providers.is_none(), ids.into_iter().zip(restored));
         if let Some(providers) = providers {
             for provider_id in providers {
                 self.recompose_provider(provider_id);

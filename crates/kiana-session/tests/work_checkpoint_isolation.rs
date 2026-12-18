@@ -170,6 +170,17 @@ fn work_checkpoint_isolates_compaction_between_works() {
             .prompt("after-switch".to_string(), PromptOptions::default())
             .await
             .expect("B prompt after switch");
+        let report = harness
+            .session
+            .context_report(kiana_agent_core::context_report::ContextReportOptions::new(
+                "continue",
+            ))
+            .unwrap();
+        let preview = common::json_text(&report).unwrap();
+        assert!(preview.contains("bravo-secret-456"));
+        assert!(!preview.contains("alpha-token-123"));
+        assert!(!preview.contains("scoped-alpha"));
+        assert!(!preview.contains("current-token-999"));
         {
             let requests = requests.lock().unwrap_or_else(|p| p.into_inner());
             let request = request_containing(&requests, "after-switch");

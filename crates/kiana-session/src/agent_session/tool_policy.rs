@@ -3,10 +3,19 @@
 mod authorization;
 mod confinement;
 mod direct;
+mod pm;
 mod prompt;
 
 use super::*;
+use crate::provenance::{ToolCapture, WorkspaceProvenanceTracker};
 use kiana_agent_core::ConcurrencySafety;
+use kiana_agent_core::agent_loop::ToolHookLease;
+
+pub(super) struct ProvenanceSink {
+    session_id: String,
+    storage: Option<PathBuf>,
+    tracker: Arc<WorkspaceProvenanceTracker>,
+}
 use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
@@ -40,9 +49,16 @@ impl Core {
         context: BeforeToolCallContext,
         parent_tool_call_id: Option<String>,
         signal: Option<&CancellationToken>,
+        lease: Option<&ToolHookLease>,
     ) -> Option<BeforeToolCallResult> {
         if self.side_active() {
             return Some(blocked_tool_result(side::SIDE_TOOLS_DENIED.to_string()));
+        }
+        if let Some(reason) = self.check_pm_call(&context) {
+            return Some(blocked_tool_result(reason));
+        }
+        if let Some(reason) = self.admit_pm_tool(&context) {
+            return Some(blocked_tool_result(reason));
         }
         let mut hook_allow = match self.pre_tool_hook_with_safety_floor(&context).await {
             Ok(allow) => allow,
@@ -50,6 +66,7 @@ impl Core {
         };
 
         let pre_extension_args = context.args.get();
+        let provenance_parent = parent_tool_call_id.clone();
         let extension_result = self
             .extension_before_tool_call(&context, parent_tool_call_id)
             .await;
@@ -77,10 +94,19 @@ impl Core {
         {
             return Some(blocked_tool_result(reason));
         }
+        // Hooks and interactive approval can replace arguments. Reapply the host
+        // role ceiling to the final input, even under a permissive tool profile.
+        if let Some(reason) = self.check_pm_call(&context) {
+            return Some(blocked_tool_result(reason));
+        }
 
         // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
         // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
         self.checkpoint_before_mutating_tool(&context);
+        if let Some(lease) = lease {
+            self.begin_tool_provenance(&context, provenance_parent.as_deref(), lease)
+                .await;
+        }
 
         extension_result
     }
@@ -144,8 +170,165 @@ impl Core {
         }
     }
 
-    /// 工具完成后的账本与验收采集（continuity 关闭时是 no-op）。
-    fn record_tool_effects(&self, context: &AfterToolCallContext) {
+    /// 为当前会话构造宿主签发的溯源上下文（绝不信任模型工具参数中的身份字段）。
+    fn host_provenance_context(
+        &self,
+        tool_name: &str,
+        tool_call_id: &str,
+        parent_tool_call_id: Option<&str>,
+    ) -> crate::provenance::ProvenanceContext {
+        let session_id = self.session_id();
+        let work_uid = self
+            .active_work_id()
+            .and_then(|work_id| self.known_work_uid(work_id))
+            .or_else(|| {
+                lock(&self.last_context_revision)
+                    .as_ref()
+                    .and_then(|revision| revision.work_uid.clone())
+            });
+        let run_id = self.active_work_run_id().unwrap_or_else(|| {
+            format!("{session_id}:{}", self.run_sequence.load(Ordering::SeqCst))
+        });
+        let agent_id = match parent_tool_call_id {
+            Some(parent) => format!("subagent:{parent}"),
+            None => format!("session:{session_id}"),
+        };
+        crate::provenance::ProvenanceContext {
+            space_id: None,
+            session_id: Some(session_id),
+            work_uid,
+            run_id: Some(run_id),
+            agent_id: Some(agent_id),
+            task_id: None,
+            workflow_node_id: None,
+            tool_name: Some(tool_name.to_owned()),
+            tool_call_id: Some(tool_call_id.to_owned()),
+            decision_id: None,
+            evidence_id: None,
+            worktree_id: None,
+        }
+    }
+
+    /// 获取当前工作区的溯源跟踪器；严格遵守 Ephemeral 零落盘约束。
+    fn provenance_tracker_for(
+        &self,
+        workdir: &Path,
+    ) -> Arc<crate::provenance::WorkspaceProvenanceTracker> {
+        let persisted = self.with_session(SessionManager::is_persisted)
+            && self.settings_manager.get_credentials_store()
+                != kiana_config::settings::schema::CredentialsStoreMode::Ephemeral
+            && !crate::provenance::is_ephemeral_env();
+        let storage = persisted.then(|| {
+            let state_dir = self
+                .continuity
+                .as_ref()
+                .map(|continuity| continuity.options().state_dir.clone())
+                .unwrap_or_else(|| self.settings_manager.agent_dir().join("continuity"));
+            crate::provenance::FileProvenanceLedger::default_storage_path(&state_dir, workdir)
+        });
+        let session_id = self.session_id();
+        let mut current = lock(&self.provenance_sink);
+        if let Some(sink) = current.as_ref()
+            && sink.session_id == session_id
+            && sink.storage == storage
+            && sink.tracker.workdir() == workdir
+        {
+            return sink.tracker.clone();
+        }
+        let tracker = match &storage {
+            Some(path) => WorkspaceProvenanceTracker::new(workdir, path, true, Default::default()),
+            None => WorkspaceProvenanceTracker::new_in_memory(workdir),
+        };
+        *current = Some(ProvenanceSink {
+            session_id,
+            storage,
+            tracker: tracker.clone(),
+        });
+        tracker
+    }
+
+    /// 工具执行前的溯源快照钩子（远程工具不扫描本地目录）。
+    async fn begin_tool_provenance(
+        &self,
+        context: &BeforeToolCallContext,
+        parent_tool_call_id: Option<&str>,
+        lease: &ToolHookLease,
+    ) {
+        if self.remote_tools.is_some() && self.tool_is_builtin(&context.tool_call.name) {
+            return;
+        }
+        let workdir = self.bash_cwd_for_spawn();
+        let tracker = self.provenance_tracker_for(&workdir);
+        let identity = self.host_provenance_context(
+            &context.tool_call.name,
+            &context.tool_call.id,
+            parent_tool_call_id,
+        );
+        let args = context.args.get();
+        let name = context.tool_call.name.clone();
+        if !crate::provenance::is_structured_file_tool(&name)
+            && !crate::provenance::is_black_box_mutating_tool(&name)
+        {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || {
+            ToolCapture::start(tracker, &name, &args, identity)
+        })
+        .await
+        {
+            Ok(capture) => {
+                lease.retain(capture);
+            }
+            Err(error) => kiana_config::logging::log(
+                kiana_config::logging::LogLevel::Warn,
+                "provenance",
+                &format!("workspace capture failed: {error}"),
+            ),
+        }
+    }
+
+    // The matching guard retains the original workspace and identity even if
+    // another session has become active before the result arrives.
+    async fn finish_tool_provenance(
+        context: &AfterToolCallContext,
+        lease: Option<&ToolHookLease>,
+    ) -> Vec<crate::provenance::FileProvenanceRecord> {
+        let Some(lease) = lease
+            .filter(|lease| lease.get::<ToolCapture>().is_some())
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let (name, args, details, error) = (
+            context.tool_call.name.clone(),
+            context.args.clone(),
+            context.result.details.clone(),
+            context.is_error,
+        );
+        tokio::task::spawn_blocking(move || {
+            lease
+                .get::<ToolCapture>()
+                .map(|capture| capture.finish(&name, &args, &details, error))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            kiana_config::logging::log(
+                kiana_config::logging::LogLevel::Warn,
+                "provenance",
+                &format!("workspace delta failed: {error}"),
+            );
+            Vec::new()
+        })
+    }
+
+    /// 工具完成后记录账本与验收证据。关闭 continuity 时仍保留文件溯源。
+    async fn record_tool_effects(
+        &self,
+        context: &AfterToolCallContext,
+        lease: Option<&ToolHookLease>,
+    ) {
+        let provenance_records = Self::finish_tool_provenance(context, lease).await;
         let Some(continuity) = &self.continuity else {
             return;
         };
@@ -179,8 +362,25 @@ impl Core {
         if context.is_error {
             return;
         }
-        // 只对能枚举路径的文件工具记 ledger；bash 的任意写入无法枚举。
-        for relative in written_paths_from_args(&context.tool_call.name, &context.args) {
+        let mut ledger_paths = written_paths_from_args(&context.tool_call.name, &context.args);
+        for extra in crate::provenance::extract_mutated_paths_from_args(
+            &context.tool_call.name,
+            &context.args,
+        ) {
+            if !ledger_paths.iter().any(|existing| existing == &extra) {
+                ledger_paths.push(extra);
+            }
+        }
+        for record in &provenance_records {
+            if record.source == crate::provenance::AttributionSource::RecordedTool
+                && record.kind.is_mutation()
+                && record.kind != crate::provenance::FileChangeKind::Delete
+                && !ledger_paths.iter().any(|existing| existing == &record.path)
+            {
+                ledger_paths.push(record.path.clone());
+            }
+        }
+        for relative in ledger_paths {
             let path = if Path::new(&relative).is_absolute() {
                 PathBuf::from(&relative)
             } else {
@@ -188,118 +388,8 @@ impl Core {
             };
             continuity.record_agent_write(&workdir, &path);
         }
-    }
-
-    /// 把待投递的后台任务 terminal 通知转成下一轮请求里的自定义消息。
-    ///
-    /// 通知来自 durable journal 的进程内投递队列（见 `background::durable`）；这里取走
-    /// 后由 agent 的 MessageEnd 持久化为 `kiana.background-task` 自定义条目，因此父会话
-    /// 之后的轮次仍能在 canonical 里看到它。
-    pub(super) fn take_background_notification_messages(&self) -> Vec<CustomMessage> {
-        if self.side_active() {
-            return Vec::new();
-        }
-        let Some(continuity) = &self.continuity else {
-            return Vec::new();
-        };
-        let notifications = continuity.take_background_notifications(&self.session_id());
-        let mut hook_inputs = Vec::with_capacity(notifications.len());
-        let messages = notifications
-            .into_iter()
-            .map(|notification| {
-                let summary = match (&notification.reason, notification.exit_code) {
-                    (Some(reason), _) => reason.clone(),
-                    (None, Some(code)) => format!("exit code {code}"),
-                    (None, None) => "no reason recorded".to_string(),
-                };
-                // `content` 必须是字符串：custom-role 投影把非 string/array 内容
-                // 转成空 user turn，模型只看到一条空消息。结构化字段放进 details，
-                // ack 也从 details 读取。
-                let status = notification.status.as_str();
-                let truncated = if notification.output_truncated {
-                    ", truncated"
-                } else {
-                    ""
-                };
-                let content = format!(
-                    "Background task {} finished: status={status}, summary={summary}, output={} ({} bytes{truncated}).",
-                    notification.task_id, notification.output_path, notification.output_bytes,
-                );
-                hook_inputs.push(self.hook_input(HookEvent::Notification).with_notification(
-                    "background_task_completed",
-                    content.clone(),
-                    "Background task finished",
-                ));
-                CustomMessage {
-                    role: kiana_session_core::messages::CustomRole::Custom,
-                    custom_type: "kiana.background-task".to_string(),
-                    content: serde_json::Value::String(content),
-                    display: true,
-                    details: Some(serde_json::json!({
-                        "taskId": notification.task_id,
-                        "terminalSeq": notification.terminal_seq,
-                        "status": status,
-                        "reason": notification.reason,
-                        "exitCode": notification.exit_code,
-                        "outputPath": notification.output_path,
-                        "outputBytes": notification.output_bytes,
-                        "outputTruncated": notification.output_truncated,
-                        "summary": summary,
-                        "parentSessionId": notification.parent_session_id,
-                        "parentTurnId": notification.parent_turn_id,
-                        "tool": notification.tool,
-                    })),
-                    timestamp: now_ms() as f64,
-                }
-            })
-            .collect();
-        if !hook_inputs.is_empty() {
-            // 只为本次取走的通知派发 hook，模型消息的投递与确认照常进行。
-            self.spawn_notification_hooks(hook_inputs);
-        }
-        messages
-    }
-
-    /// `kiana.background-task` 自定义消息落盘后确认对应的 durable 投递。
-    pub(super) fn ack_background_notification_message(&self, custom: &CustomMessage) {
-        if custom.custom_type != "kiana.background-task" {
-            return;
-        }
-        let details = custom.details.as_ref();
-        let task_id = details
-            .and_then(|details| details.get("taskId"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                custom
-                    .content
-                    .get("taskId")
-                    .and_then(serde_json::Value::as_str)
-            });
-        let Some(task_id) = task_id else {
-            return;
-        };
-        let terminal_seq = details
-            .and_then(|details| details.get("terminalSeq"))
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| {
-                custom
-                    .content
-                    .get("terminalSeq")
-                    .and_then(serde_json::Value::as_u64)
-            });
-        let Some(terminal_seq) = terminal_seq else {
-            return;
-        };
-        // take 已按父会话过滤；这里再防御一次，避免持久化旧格式消息时误 ack 兄弟会话。
-        if details
-            .and_then(|details| details.get("parentSessionId"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|parent| parent != self.session_id())
-        {
-            return;
-        }
-        if let Some(continuity) = self.continuity.as_ref() {
-            continuity.ack_background_notification(task_id, terminal_seq);
+        if self.tool_is_builtin(&context.tool_call.name) {
+            continuity.record_agent_removals(&workdir, &context.tool_call.name, &context.args);
         }
     }
 
@@ -320,6 +410,11 @@ impl Core {
         args: JsonValue,
     ) -> PermissionRequest {
         let builtin = self.tool_is_builtin(tool_name);
+        // A PM excerpt inherits every read rule, including paths marked
+        // sensitive. The excerpt reader is bound to the original workspace.
+        if builtin && tool_name == "peek_source" {
+            return PermissionRequest::from_tool_call("read", &args, PathBuf::from(&self.cwd));
+        }
         let shell_prefix = (builtin && tool_name == "bash")
             .then(|| self.settings_manager.get_shell_command_prefix())
             .flatten();
@@ -824,10 +919,11 @@ impl Core {
         &self,
         context: AfterToolCallContext,
         parent_tool_call_id: Option<String>,
+        lease: Option<&ToolHookLease>,
     ) -> Option<AfterToolCallResult> {
         // 第 11 周后半：先按运行时看到的完整结果采集验收证据并记录 agent 写入，
         // 再做 PostToolUse / 扩展钩子（钩子只影响反馈，不能撤销副作用）。
-        self.record_tool_effects(&context);
+        self.record_tool_effects(&context, lease).await;
         // PostToolUse / PostToolUseFailure：在扩展 `tool_result` 之前看到执行结果，
         // 其结果只做反馈合并（不能撤销已执行的副作用）。
         let post_hook = self
@@ -842,34 +938,7 @@ impl Core {
         let runner = self.runner();
         let hook_result = match &runner {
             Some(runner) if runner.has_handlers("tool_result") => {
-                let mut value = serde_json::json!({
-                    "type": "tool_result",
-                    "toolName": context.tool_call.name,
-                    "toolCallId": context.tool_call.id,
-                    "input": context.args,
-                    "content": context.result.content,
-                    "isError": context.is_error,
-                });
-                if let Some(object) = value.as_object_mut() {
-                    if let Some(parent) = &parent_tool_call_id {
-                        object.insert(
-                            "parentToolCallId".to_string(),
-                            serde_json::Value::String(parent.clone()),
-                        );
-                    }
-                    if !context.result.details.is_null() {
-                        object.insert("details".to_string(), context.result.details.clone());
-                    }
-                    if let Some(structured) = &context.result.structured_content {
-                        object.insert("structuredContent".to_string(), structured.clone());
-                    }
-                    if let Some(usage) = &context.result.usage {
-                        object.insert(
-                            "usage".to_string(),
-                            serde_json::to_value(usage).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                }
+                let value = tool_result_payload(&context, parent_tool_call_id);
                 match tool_result_event_from_json(value) {
                     Some(event) => runner.emit_tool_result(event).await.ok().flatten(),
                     None => None,
@@ -1184,4 +1253,39 @@ fn direct_tool_error(message: String) -> AgentToolError {
         name: None,
         stack: None,
     }
+}
+
+fn tool_result_payload(
+    context: &AfterToolCallContext,
+    parent_tool_call_id: Option<String>,
+) -> JsonValue {
+    let mut value = serde_json::json!({
+        "type": "tool_result",
+        "toolName": context.tool_call.name,
+        "toolCallId": context.tool_call.id,
+        "input": context.args,
+        "content": context.result.content,
+        "isError": context.is_error,
+    });
+    if let Some(object) = value.as_object_mut() {
+        if let Some(parent) = &parent_tool_call_id {
+            object.insert(
+                "parentToolCallId".to_string(),
+                serde_json::Value::String(parent.clone()),
+            );
+        }
+        if !context.result.details.is_null() {
+            object.insert("details".to_string(), context.result.details.clone());
+        }
+        if let Some(structured) = &context.result.structured_content {
+            object.insert("structuredContent".to_string(), structured.clone());
+        }
+        if let Some(usage) = &context.result.usage {
+            object.insert(
+                "usage".to_string(),
+                serde_json::to_value(usage).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+    value
 }

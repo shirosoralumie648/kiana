@@ -1,6 +1,6 @@
 //! `cli/args.ts`（479 行）：`Args` / `Diagnostic` / `parse_args` / `print_help` / thinking 校验。
 //!
-//! 逐条复刻 `parseArgs` 的分支顺序与边角行为（spec/ca-cli.md §2.5.2 + Audit §A.1）：
+//! 逐条复刻 `parseArgs` 的分支顺序与边角行为（docs/wiki/reference/spec/ca-cli.md §2.5.2 + Audit §A.1）：
 //! 末尾缺值的长选项落入未知长选项分支、`--name` 会消费以 `-` 开头的值、
 //! `--print` 只消费非 `@` 且（非 `-` 或 `---`）开头的下一项，等等。
 //!
@@ -155,7 +155,56 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-/// `Args`（spec/ca-cli.md §2.5.1 全字段）。
+/// The initial product surface, independent of the I/O protocol and screen buffer.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Application {
+    Agent,
+    Work,
+}
+
+/// Project-side operations are mutually exclusive. The answer text itself
+/// travels over stdin, never in a process argument or environment variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handoff {
+    Take {
+        id: String,
+        reviewed: Option<String>,
+    },
+    Reconcile {
+        id: String,
+    },
+    Result {
+        id: String,
+    },
+    Decision {
+        id: String,
+        reply_key: Option<String>,
+        answer: Option<crate::ephemeral::SecretString>,
+    },
+}
+
+impl Handoff {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Take { id, .. }
+            | Self::Reconcile { id }
+            | Self::Result { id }
+            | Self::Decision { id, .. } => id,
+        }
+    }
+
+    pub fn reads_stdin(&self) -> bool {
+        matches!(
+            self,
+            Self::Decision {
+                reply_key: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+/// `Args`（docs/wiki/reference/spec/ca-cli.md §2.5.1 全字段）。
 ///
 /// 纯数据产物：`Option` 表示“用户是否给了这个选项”（因此 `--name ""` 是
 /// `Some("")`，非空校验留给调用方）；`bool` 只表示选项出现；可重复选项追加进
@@ -164,6 +213,24 @@ pub struct Diagnostic {
 /// 值但保留首次出现的位置），[`Args::diagnostics`] 按解析顺序累积。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Args {
+    /// Direct Agent workspace or personal PM Home.
+    pub application: Option<Application>,
+    /// Use the persistent Personal PM workspace instead of the caller's project.
+    pub pm_desk: bool,
+    /// Open the Personal PM in the Kiana conversation view.
+    pub pm_classic: bool,
+    /// Serve only the dedicated Personal PM Home in a local browser.
+    pub pm_web: bool,
+    /// Explicit access to the personal fact editor and preference changes.
+    pub pm_personal_settings: bool,
+    /// Allow the link holder to confirm cross-device proposals.
+    pub pm_device_handoffs: bool,
+    /// Registered local directories nominated for this terminal or browser launch only.
+    pub pm_project_dirs: Vec<String>,
+    /// Local directories eligible only for prerequisite version checks.
+    pub pm_source_dirs: Vec<String>,
+    /// A local operation on a single handoff in this project.
+    pub pm_handoff: Option<Handoff>,
     /// SSH endpoint and optional remote workspace directory.
     pub remote: Option<String>,
     /// Explicit remote working directory, overriding the endpoint's path.
@@ -656,6 +723,88 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_handoff_option(arg: &str, args: &[String], i: &mut usize, result: &mut Args) {
+    let value = args
+        .get(*i + 1)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'));
+    match (arg, value) {
+        ("--pm-expect" | "--reply-stdin", Some(key)) => {
+            let (field, length) = match (arg, result.pm_handoff.as_mut()) {
+                ("--pm-expect", Some(Handoff::Take { reviewed, .. })) => (reviewed, 64),
+                ("--reply-stdin", Some(Handoff::Decision { reply_key, .. })) => (reply_key, 24),
+                _ => return push_error(result, "unexpected handoff option"),
+            };
+            if field.is_some() || key.len() != length || !key.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return push_error(result, "invalid handoff review key");
+            }
+            *field = Some(key.clone());
+        }
+        ("--pm-expect" | "--reply-stdin", _) => {
+            return push_error(result, "invalid handoff review key");
+        }
+        ("--project-dir", Some(dir)) if result.pm_project_dirs.len() < 4 => {
+            result.pm_project_dirs.push(dir.clone());
+        }
+        ("--source-dir", Some(dir)) if result.pm_source_dirs.len() < 8 => {
+            result.pm_source_dirs.push(dir.clone());
+        }
+        ("--source-dir", _) => {
+            return push_error(
+                result,
+                "use --source-dir <registered-directory> up to eight times",
+            );
+        }
+        ("--project-dir", _) => {
+            return push_error(
+                result,
+                "use --project-dir <registered-directory> up to four times",
+            );
+        }
+        ("--pm-take" | "--pm-reconcile" | "--pm-decision" | "--pm-result", Some(id))
+            if result.pm_handoff.is_none() =>
+        {
+            let id = id.clone();
+            result.pm_handoff = Some(match arg {
+                "--pm-decision" => Handoff::Decision {
+                    id,
+                    reply_key: None,
+                    answer: None,
+                },
+                "--pm-reconcile" => Handoff::Reconcile { id },
+                "--pm-result" => Handoff::Result { id },
+                _ => Handoff::Take { id, reviewed: None },
+            });
+        }
+        _ => return push_error(result, "provide exactly one handoff ID"),
+    }
+    *i += 1;
+}
+
+fn parse_application_option(arg: &str, args: &[String], i: &mut usize, result: &mut Args) {
+    let value = option_value(None, args, i);
+    if arg == "--app" {
+        result.application = match value {
+            Some("agent") => Some(Application::Agent),
+            Some("work") => Some(Application::Work),
+            _ => {
+                push_error(result, "--app requires agent or work");
+                None
+            }
+        };
+    } else {
+        match value {
+            Some("regular") => result.tui_mode = Some(TuiMode::Regular),
+            Some("fullscreen") => result.tui_mode = Some(TuiMode::Fullscreen),
+            Some(mode) => push_error(
+                result,
+                format!("Invalid TUI mode \"{mode}\". Valid values: regular, fullscreen"),
+            ),
+            None => push_error(result, "--tui-mode requires regular or fullscreen"),
+        }
+    }
+}
+
 fn parse_explicit_mode(arg: &str, args: &[String], index: &mut usize, result: &mut Args) -> bool {
     match option_value(arg.strip_prefix("--mode="), args, index) {
         None => push_error(result, "--mode requires text, json, rpc, or acp"),
@@ -673,7 +822,7 @@ fn parse_explicit_mode(arg: &str, args: &[String], index: &mut usize, result: &m
     false
 }
 
-/// `parseArgs(args)`（逐字规则见 spec/ca-cli.md §2.5.2）。
+/// `parseArgs(args)`（逐字规则见 docs/wiki/reference/spec/ca-cli.md §2.5.2）。
 ///
 /// # 输入与输出
 /// 输入是**不含程序名**的参数切片（调用方先去掉 `argv[0]`）；输出总是 [`Args`]，
@@ -685,7 +834,7 @@ fn parse_explicit_mode(arg: &str, args: &[String], index: &mut usize, result: &m
 ///   长选项 `--model` 变成 `unknown_flags["model"] = Bool(true)`，短选项 `-t` 变成
 ///   `Unknown option: -t` 错误诊断。例外：`--name` / `-n` 在末尾缺值会报
 ///   `--name requires a value` 错误（`reports_missing_value`）。
-/// - `--mode` / `--use-theme` / `--tui-mode` 是“缺值即 error 且不消费下一项”的
+/// - `--app` / `--mode` / `--use-theme` / `--tui-mode` 是“缺值即 error 且不消费下一项”的
 ///   选项；`--mode` 的下一项即使以 `-` 开头也不会被当作值消费。
 /// - 无头选项支持 `--flag=value`；分离取值时，缺值不会消费后续以 `-` 开头的选项。
 /// - `--name` / `-n` 只要还有下一项就消费，哪怕它是 `--foo`。
@@ -698,7 +847,18 @@ fn parse_explicit_mode(arg: &str, args: &[String], index: &mut usize, result: &m
 /// - 未知长选项：`--x=v` 一定取 `v`（`v` 可为空串）；`--x v` 仅在 `v` 不以
 ///   `-`/`@` 开头时消费 `v`，否则记 `Bool(true)` 且 `v` 留给后续分支。
 pub fn parse_args(args: &[String]) -> Args {
+    parse_with_position(args).0
+}
+
+/// Index of the first bare word, if it could be a command. An option value,
+/// a print prompt, a file, or a literal following `--` never names a command.
+pub(crate) fn first_command_word(args: &[String]) -> Option<usize> {
+    parse_with_position(args).1
+}
+
+fn parse_with_position(args: &[String]) -> (Args, Option<usize>) {
     let mut result = Args::default();
+    let mut first_word = None;
     let mut used_plan_alias = false;
     let mut acp_alias = false;
     let mut saw_non_acp_mode = false;
@@ -743,7 +903,7 @@ pub fn parse_args(args: &[String]) -> Args {
                     );
                 }
             }
-        } else if arg == "--version" || arg == "-v" {
+        } else if matches!(arg, "--version" | "-v" | "-V") {
             result.version = true;
         } else if arg == "--acp" {
             acp_alias = true;
@@ -1008,30 +1168,26 @@ pub fn parse_args(args: &[String]) -> Args {
                 }
                 _ => result.list_models = Some(ListModelsArg::True),
             }
-        } else if arg == "--tui-mode" {
-            match args.get(i + 1).map(String::as_str) {
-                Some("regular") => {
-                    result.tui_mode = Some(TuiMode::Regular);
-                    i += 1;
-                }
-                Some("fullscreen") => {
-                    result.tui_mode = Some(TuiMode::Fullscreen);
-                    i += 1;
-                }
-                Some(mode) if mode.starts_with('-') => {
-                    push_error(&mut result, "--tui-mode requires regular or fullscreen");
-                }
-                Some(mode) => {
-                    i += 1;
-                    push_error(
-                        &mut result,
-                        format!("Invalid TUI mode \"{mode}\". Valid values: regular, fullscreen"),
-                    );
-                }
-                None => {
-                    push_error(&mut result, "--tui-mode requires regular or fullscreen");
-                }
-            }
+        } else if matches!(
+            arg,
+            "--pm-take" | "--pm-reconcile" | "--pm-decision" | "--pm-result"
+        ) || matches!(arg, "--pm-expect" | "--reply-stdin") && result.pm_handoff.is_some()
+            || arg == "--project-dir" && result.pm_desk
+            || arg == "--source-dir" && (result.pm_desk || result.pm_handoff.is_some())
+        {
+            parse_handoff_option(arg, args, &mut i, &mut result);
+        } else if arg == "--pm-desk" {
+            result.pm_desk = true;
+        } else if arg == "--classic" && result.pm_desk {
+            result.pm_classic = true;
+        } else if arg == "--web" && result.pm_desk {
+            result.pm_web = true;
+        } else if arg == "--personal-settings" && result.pm_desk {
+            result.pm_personal_settings = true;
+        } else if arg == "--device-handoffs" && result.pm_desk {
+            result.pm_device_handoffs = true;
+        } else if arg == "--app" || arg == "--tui-mode" {
+            parse_application_option(arg, args, &mut i, &mut result);
         } else if arg == "--serve" {
             result.serve = true;
         } else if arg == "--serve-control" {
@@ -1221,6 +1377,9 @@ pub fn parse_args(args: &[String]) -> Args {
             push_error(&mut result, format!("Unknown option: {arg}"));
         } else {
             // 其余 token 是位置消息；`@file` 已在上面的分支单独收集。
+            if !result.print && result.messages.is_empty() && result.file_args.is_empty() {
+                first_word = Some(i);
+            }
             result.messages.push(arg.to_string());
         }
 
@@ -1266,7 +1425,7 @@ pub fn parse_args(args: &[String]) -> Args {
         result.mode = Some(Mode::Acp);
     }
     validate_combinations(&mut result);
-    result
+    (result, first_word)
 }
 
 fn validate_combinations(args: &mut Args) {

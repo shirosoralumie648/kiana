@@ -1,3 +1,5 @@
+//! 读写遥测偏好，区分安装统计选项和运行时遥测设置。导出器由上层按生效值装配。
+
 use serde_json::Value;
 
 use super::defaults::SETTINGS_DEFAULTS;

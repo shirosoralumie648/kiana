@@ -4,7 +4,7 @@
 //! 签发的 client id；凭证保存 `clientId` 与 `scopes`。
 //!
 //! 本文件**自带**一套回调服务器（不复用 `callback-server.ts`），与通用实现的三处差异必须保留
-//! （spec/ai-auth.md §2.12）：
+//! （docs/wiki/reference/spec/ai-auth.md §2.12）：
 //! - 不检查 HTTP 方法（只看 pathname）；
 //! - 回调解析失败时只回 400 页面，`result` 保持 pending（只有 `error` 查询参数会 reject）；
 //! - 监听失败（EADDRINUSE）转成明确的端口占用文案，不换端口。
@@ -39,7 +39,7 @@
 //!    任何监听/网络动作之前失败（对应 TS 在创建服务器之前求值）。
 //! 2. `generate_pkce()` 生成 verifier/challenge；`random_value()` 生成 `state` 与 `nonce`。
 //! 3. 启动回调服务器；绑定失败时把 `EADDRINUSE` 换成固定的端口占用文案。
-//! 4. 拼授权 URL 并 `notify(AuthEvent::AuthUrl)`，参数顺序与 spec/ai-auth.md §2.12 一致。
+//! 4. 拼授权 URL 并 `notify(AuthEvent::AuthUrl)`，参数顺序与 docs/wiki/reference/spec/ai-auth.md §2.12 一致。
 //! 5. 让「浏览器回调」与「用户粘贴回调 URL」两个 future 竞争，先完成者生效。
 //! 6. 用 `code` + `verifier` + 回调里签发的 `client_id` 兑换 token，校验 `id_token` 与
 //!    `chatgpt.tokens.use.direct` scope 后生成 `OAuthCredential`。
@@ -69,7 +69,7 @@
 //!
 //! # 注意事项
 //!
-//! - 所有字符串文案、表单字段顺序、授权 URL 参数顺序都按 spec/ai-auth.md §2.12 逐字对齐，
+//! - 所有字符串文案、表单字段顺序、授权 URL 参数顺序都按 docs/wiki/reference/spec/ai-auth.md §2.12 逐字对齐，
 //!   改动会破坏与 TS 的差分测试，不是「顺手美化」的对象。
 //! - `REDIRECT_URI` 是字面量 `127.0.0.1`；`KIANA_OAUTH_CALLBACK_HOST` 只影响监听地址
 //!   （`oauth_callback_host_at_init()`），不会改变授权/兑换/粘贴校验里使用的回调地址。
@@ -179,7 +179,7 @@ fn random_value() -> String {
 
 /// `authorizationResultFromCallback(url, expectedState)`。
 ///
-/// 校验顺序与错误文案是当前稳定契约（spec/ai-auth.md §2.12）：
+/// 校验顺序与错误文案是当前稳定契约（docs/wiki/reference/spec/ai-auth.md §2.12）：
 /// 1. 缺 `code` → `Missing authorization code`；
 /// 2. 缺 `state` → `Missing OAuth state`；
 /// 3. `state` 不等于期望值 → `OAuth state mismatch`；
@@ -443,7 +443,7 @@ impl ChatGptCallbackServer {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _peer)) => {
                             // `closeAllConnections()` 必须能断开已经 accept、尚未发请求的
-                            // 空闲连接（浏览器会预开）；见 spec/ai-auth.md §2.12。
+                            // 空闲连接（浏览器会预开）；见 docs/wiki/reference/spec/ai-auth.md §2.12。
                             let connection_shared = Arc::clone(&accept_shared);
                             let connection_expected = Arc::clone(&accept_expected);
                             tokio::spawn(async move {
@@ -536,7 +536,7 @@ fn page_outcome(status: u16, body: String) -> HandlerOutcome {
 /// 按 UTF-8 字节数计算；`Connection: close` 表示每个连接只服务一个请求，写完即关。
 ///
 /// 与 Node `sendHtml` 的差异：TS 不设 `Content-Length`（走分块传输），这里显式给出长度；
-/// 测试契约只断言状态码与 `content-type`（spec/ai-auth.md §6.2 #20），不受影响。
+/// 测试契约只断言状态码与 `content-type`（docs/wiki/reference/spec/ai-auth.md §6.2 #20），不受影响。
 fn html_response(status: u16, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
@@ -672,7 +672,7 @@ async fn handle_connection(
 //
 // 兑换与刷新共用 requestToken + credentialFromTokenResponse；两者的区别只在表单字段
 // （兑换带 code/verifier/redirect_uri，刷新带旧 refresh_token、不带 scope）以及兑换额外
-// 要求 id_token 存在。所有字段顺序都按 spec/ai-auth.md §2.12 固定。
+// 要求 id_token 存在。所有字段顺序都按 docs/wiki/reference/spec/ai-auth.md §2.12 固定。
 
 /// 流程的 token 响应字段（`TokenResponse`）。
 ///
@@ -783,7 +783,7 @@ fn credential_from_token_response(
 
 /// `exchangeAuthorizationCode(code, verifier, clientId, signal)`。
 ///
-/// 表单字段顺序是当前稳定契约（spec/ai-auth.md §2.12）：`grant_type`、`client_id`、`code`、
+/// 表单字段顺序是当前稳定契约（docs/wiki/reference/spec/ai-auth.md §2.12）：`grant_type`、`client_id`、`code`、
 /// `code_verifier`、`redirect_uri`、`resource`。`client_id` 必须是回调里签发的 id（不是
 /// `DYNAMIC_CLIENT_ID`），`redirect_uri` 必须与授权请求里的完全相同。
 ///
@@ -1215,7 +1215,7 @@ mod tests {
     /// `closeAllConnections()` 必须断开已经 accept、尚未发请求的空闲连接。
     ///
     /// 回归：只取消 accept 循环时，旧 handler 仍然阻塞在读取请求上，这条连接会活到进程结束，
-    /// 下一次登录的回调可能沿它送达并被旧 state 拒绝（spec/ai-auth.md §2.12）。
+    /// 下一次登录的回调可能沿它送达并被旧 state 拒绝（docs/wiki/reference/spec/ai-auth.md §2.12）。
     #[tokio::test]
     async fn close_all_connections_drops_idle_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -1,12 +1,47 @@
-//! Environment preferences for terminal color, motion, and cursor display.
+//! Environment preferences for terminal color, motion, ASCII fallback, and cursor display.
 
 use std::borrow::Cow;
-use std::ffi::OsStr;
+use std::cell::Cell;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 
 use crate::colors::{BASIC_COLORS, color_distance, indexed_to_rgb, rgb_to_ansi256};
 use crate::sanitizer::{control_string, csi};
 use crate::terminal_colors::RgbColor;
+use crate::theme::color_mode::{
+    ForceColorDirective, TerminalColorMode, detect_depth_from_env, parse_force_color,
+    resolve_color_policy_from_env,
+};
+
+thread_local! {
+    static ASCII_ONLY_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Explicitly override ASCII-only fallback rendering on the current thread.
+///
+/// Passing `Some(true)` forces ASCII fallback glyphs regardless of environment variables;
+/// `Some(false)` forces Unicode glyphs; `None` restores environment detection
+/// (`KIANA_ASCII` / `TERM=dumb`).
+pub fn set_ascii_only_override(enabled: Option<bool>) {
+    ASCII_ONLY_OVERRIDE.with(|cell| cell.set(enabled));
+}
+
+/// Returns whether ASCII-only fallback rendering is active on the current thread.
+pub fn is_ascii_only() -> bool {
+    if let Some(overridden) = ASCII_ONLY_OVERRIDE.with(Cell::get) {
+        return overridden;
+    }
+    ascii_only_from_env(|name| std::env::var_os(name))
+}
+
+fn ascii_only_from_env(mut read: impl FnMut(&str) -> Option<OsString>) -> bool {
+    if let Some(value) = read("KIANA_ASCII")
+        && !value.is_empty()
+    {
+        return enabled(&value);
+    }
+    read("TERM").is_some_and(|term| term.to_string_lossy().eq_ignore_ascii_case("dumb"))
+}
 
 /// Color preference applied by both screen renderers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -23,26 +58,29 @@ pub struct AccessibilityCapabilities {
     pub color_policy: ColorPolicy,
     pub reduce_motion: bool,
     pub prefer_hardware_cursor: bool,
+    pub ascii_only: bool,
 }
 
 impl AccessibilityCapabilities {
-    /// `FORCE_COLOR` takes precedence over `NO_COLOR`. `KIANA_REDUCED_MOTION` overrides
-    /// the generic motion preferences. `KIANA_ACCESSIBLE` also reduces motion.
+    /// `FORCE_COLOR` takes precedence over `NO_COLOR` and `TERM=dumb`.
+    /// `KIANA_REDUCED_MOTION` overrides the generic motion preferences.
+    /// `KIANA_ACCESSIBLE` also reduces motion.
+    /// `KIANA_ASCII` (or `TERM=dumb`, or [`set_ascii_only_override`]) enables ASCII fallback glyphs.
     pub fn detect() -> Self {
-        Self::from_env(|name| std::env::var_os(name))
+        let mut caps = Self::from_env(|name| std::env::var_os(name));
+        if let Some(overridden) = ASCII_ONLY_OVERRIDE.with(Cell::get) {
+            caps.ascii_only = overridden;
+        }
+        caps
     }
 
-    fn from_env(mut read: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Self {
-        let color_policy = match read("FORCE_COLOR").as_deref() {
-            Some(value) if value == OsStr::new("0") || value == OsStr::new("false") => {
-                ColorPolicy::Disabled
-            }
-            Some(_) => ColorPolicy::Enabled,
-            None if read("NO_COLOR").is_some_and(|value| !value.is_empty()) => {
-                ColorPolicy::Disabled
-            }
-            None => ColorPolicy::Auto,
-        };
+    /// Returns whether color output is permitted by the resolved policy.
+    pub const fn allows_color(self) -> bool {
+        !matches!(self.color_policy, ColorPolicy::Disabled)
+    }
+
+    fn from_env(mut read: impl FnMut(&str) -> Option<OsString>) -> Self {
+        let color_policy = resolve_color_policy_from_env(&mut read);
         let prefer_hardware_cursor = read("KIANA_ACCESSIBLE").as_deref().is_some_and(enabled);
         let reduce_motion = prefer_hardware_cursor
             || read("KIANA_REDUCED_MOTION").as_deref().map_or_else(
@@ -53,10 +91,12 @@ impl AccessibilityCapabilities {
                 },
                 enabled,
             );
+        let ascii_only = ascii_only_from_env(&mut read);
         Self {
             color_policy,
             reduce_motion,
             prefer_hardware_cursor,
+            ascii_only,
         }
     }
 }
@@ -78,63 +118,30 @@ pub(crate) enum RenderColorMode {
     Unchanged,
 }
 
+impl From<TerminalColorMode> for RenderColorMode {
+    fn from(mode: TerminalColorMode) -> Self {
+        match mode {
+            TerminalColorMode::NoColor => Self::Monochrome,
+            TerminalColorMode::Ansi16 => Self::Ansi16,
+            TerminalColorMode::Palette256 => Self::Palette256,
+            TerminalColorMode::Truecolor => Self::Unchanged,
+        }
+    }
+}
+
 impl RenderColorMode {
     pub(crate) fn detect(policy: ColorPolicy) -> Self {
         Self::from_env(policy, |name| std::env::var_os(name))
     }
 
-    fn from_env(
-        policy: ColorPolicy,
-        mut read: impl FnMut(&str) -> Option<std::ffi::OsString>,
-    ) -> Self {
-        let term = read("TERM").unwrap_or_default();
-        let term = term.to_string_lossy().to_ascii_lowercase();
-        if policy == ColorPolicy::Disabled || (term == "dumb" && policy == ColorPolicy::Auto) {
-            return Self::Monochrome;
-        }
-
-        // A multiplexer can advertise fewer colors than the outer terminal.
-        if read("TMUX").is_some_and(|value| !value.is_empty())
-            || term.starts_with("tmux")
-            || term.starts_with("screen")
-        {
-            return if term.contains("256color") || term.ends_with("-direct") {
-                Self::Palette256
-            } else {
-                Self::Ansi16
-            };
-        }
-        // Terminal.app supports 256 colors, but direct colors may still be advertised
-        // by inherited environment variables.
-        let term_program = read("TERM_PROGRAM").unwrap_or_default();
-        if term_program.eq_ignore_ascii_case(OsStr::new("Apple_Terminal")) {
-            return Self::Palette256;
-        }
-
-        let color_term = read("COLORTERM").unwrap_or_default();
-        let direct = color_term.eq_ignore_ascii_case(OsStr::new("truecolor"))
-            || color_term.eq_ignore_ascii_case(OsStr::new("24bit"))
-            || term.ends_with("-direct");
-        if term.ends_with("-16color")
-            || (!direct
-                && (term.starts_with("vt")
-                    || matches!(
-                        term.as_str(),
-                        "ansi"
-                            | "console"
-                            | "cygwin"
-                            | "dumb"
-                            | "linux"
-                            | "pcansi"
-                            | "rxvt"
-                            | "xterm"
-                    )))
-        {
-            Self::Ansi16
-        } else if !direct && term.ends_with("-256color") {
-            Self::Palette256
-        } else {
-            Self::Unchanged
+    fn from_env(policy: ColorPolicy, mut read: impl FnMut(&str) -> Option<OsString>) -> Self {
+        match policy {
+            ColorPolicy::Disabled => Self::Monochrome,
+            ColorPolicy::Enabled => match parse_force_color(read("FORCE_COLOR").as_deref()) {
+                Some(ForceColorDirective::Depth(mode)) => mode.into(),
+                _ => detect_depth_from_env(read).into(),
+            },
+            ColorPolicy::Auto => TerminalColorMode::from_env_reader(read).into(),
         }
     }
 
@@ -287,111 +294,5 @@ impl ExtendedColor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn detect(vars: &[(&str, &str)]) -> AccessibilityCapabilities {
-        AccessibilityCapabilities::from_env(|name| {
-            vars.iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.into())
-        })
-    }
-
-    #[test]
-    fn environment_preferences_resolve_color_precedence_and_accessibility() {
-        assert_eq!(
-            detect(&[("NO_COLOR", "")]),
-            AccessibilityCapabilities::default()
-        );
-        assert_eq!(
-            detect(&[("NO_COLOR", "0")]).color_policy,
-            ColorPolicy::Disabled
-        );
-        assert_eq!(
-            detect(&[("NO_COLOR", "1"), ("FORCE_COLOR", "1")]).color_policy,
-            ColorPolicy::Enabled
-        );
-        assert_eq!(
-            detect(&[("FORCE_COLOR", "0")]).color_policy,
-            ColorPolicy::Disabled
-        );
-        assert!(detect(&[("KIANA_REDUCED_MOTION", "true")]).reduce_motion);
-        assert!(detect(&[("PREFERS_REDUCED_MOTION", "1")]).reduce_motion);
-        assert!(detect(&[("REDUCE_MOTION", "1")]).reduce_motion);
-        assert!(!detect(&[("REDUCE_MOTION", "0")]).reduce_motion);
-        assert!(!detect(&[("KIANA_REDUCED_MOTION", "off"), ("REDUCED_MOTION", "1")]).reduce_motion);
-        let accessible = detect(&[("KIANA_ACCESSIBLE", "1")]);
-        assert!(accessible.prefer_hardware_cursor && accessible.reduce_motion);
-    }
-
-    #[test]
-    fn color_filter_preserves_attributes_and_links() {
-        let colored =
-            "\x1b[1;38;2;0;1;2;4m中\x1b[48:5:42;91m\x1b]8;;https://example.com\x07文\x1b[0m";
-        assert_eq!(
-            RenderColorMode::Monochrome.filter_line(colored),
-            "\x1b[1;4m中\x1b]8;;https://example.com\x07文\x1b[0m"
-        );
-        assert!(matches!(
-            RenderColorMode::Unchanged.filter_line(colored),
-            Cow::Borrowed(_)
-        ));
-    }
-
-    #[test]
-    fn classic_terminal_profiles_cap_colors_even_with_a_truecolor_host() {
-        use RenderColorMode::*;
-
-        let cases = [
-            ("xterm-kitty", "kitty", "", "truecolor", Unchanged),
-            (
-                "xterm-256color",
-                "Apple_Terminal",
-                "",
-                "truecolor",
-                Palette256,
-            ),
-            ("tmux-256color", "WezTerm", "/tmux", "truecolor", Palette256),
-            ("screen", "WezTerm", "/tmux", "truecolor", Ansi16),
-            ("screen", "Apple_Terminal", "/tmux", "truecolor", Ansi16),
-            ("xterm-256color", "", "", "", Palette256),
-            ("linux-16color", "", "", "truecolor", Ansi16),
-            ("vt220", "", "", "", Ansi16),
-            ("dumb", "", "", "truecolor", Monochrome),
-        ];
-        for (term, program, tmux, colorterm, expected) in cases {
-            let mode = RenderColorMode::from_env(ColorPolicy::Auto, |name| {
-                match name {
-                    "TERM" => Some(term),
-                    "TERM_PROGRAM" => Some(program),
-                    "TMUX" => Some(tmux),
-                    "COLORTERM" => Some(colorterm),
-                    _ => None,
-                }
-                .map(Into::into)
-            });
-            assert_eq!(mode, expected, "{term} {program}");
-        }
-    }
-
-    #[test]
-    fn classic_color_output_quantizes_foreground_and_background_and_preserves_controls() {
-        let line = concat!(
-            "\x1b[?25l\x1b[1;38;2;255;0;0;48:2::0:0:255m中",
-            "\x1b[4;38;5;46m文\x1b[7m字\x1b[27m\x1b[39;49m"
-        );
-        assert_eq!(
-            RenderColorMode::Palette256.filter_line(line),
-            "\x1b[?25l\x1b[1;38;5;196;48;5;21m中\x1b[4;38;5;46m文\x1b[7m字\x1b[27m\x1b[39;49m"
-        );
-        assert_eq!(
-            RenderColorMode::Ansi16.filter_line(line),
-            "\x1b[?25l\x1b[1;91;104m中\x1b[4;92m文\x1b[7m字\x1b[27m\x1b[39;49m"
-        );
-        assert_eq!(
-            RenderColorMode::Monochrome.filter_line(line),
-            "\x1b[?25l\x1b[1m中\x1b[4m文\x1b[7m字\x1b[27m"
-        );
-    }
-}
+#[path = "accessibility/tests.rs"]
+mod tests;

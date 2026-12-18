@@ -14,7 +14,9 @@ use kiana_config::settings::schema::ModelThinkingLevel;
 use kiana_server::daemon::DaemonConfig;
 use kiana_server::event_feed::{EventChannel, EventFeed, Subscription};
 use kiana_session::agent_session::{AgentSession, ModelMutationOptions};
-use kiana_session_core::work_protocol::{SCHEMA_VERSION, framing::encode_frame};
+use kiana_session_core::session_manager::SessionManagerError;
+use kiana_session_core::session_writer_lease::SessionWriterLeaseError;
+use kiana_session_core::work_protocol::{SCHEMA_VERSION, errors::ErrorCode, framing::encode_frame};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +27,7 @@ use crate::logging::Diagnostics;
 use crate::sessions;
 
 #[path = "http_state.rs"]
-mod state;
+pub(crate) mod state;
 
 pub(crate) async fn serve(
     options: Options,
@@ -51,7 +53,7 @@ pub(crate) async fn serve(
         opened = sessions::open_http(
             &cwd,
             &agent_dir,
-            &state.session_path,
+            state.session,
             options.no_extensions,
             Arc::clone(diagnostics),
         ) => opened?,
@@ -110,40 +112,31 @@ async fn open_space_session(
     no_extensions: bool,
     diagnostics: Arc<Diagnostics>,
     tracked_sessions: Rc<RefCell<Vec<AgentSession>>>,
-) -> Result<kiana_session::agent_session_runtime::AgentSessionRuntime, String> {
-    let opened = match state::prepare_space_session(&agent_dir, &root) {
-        Ok(session_path) => {
-            match sessions::open_http(
-                &root,
-                &agent_dir,
-                &session_path,
-                no_extensions,
-                Arc::clone(&diagnostics),
-            )
-            .await
-            {
-                Ok(opened) => Ok(opened),
-                Err(_) => {
-                    sessions::open_in_memory(
-                        &root,
-                        &agent_dir,
-                        None,
-                        no_extensions,
-                        Arc::clone(&diagnostics),
-                    )
-                    .await
-                }
+) -> Result<kiana_session::agent_session_runtime::AgentSessionRuntime, ErrorCode> {
+    // Only an explicit ephemeral request may bypass persistent storage. A failed
+    // lease or damaged session must be visible instead of silently losing history.
+    let opened = if state::is_ephemeral_active() {
+        sessions::open_in_memory(
+            &root,
+            &agent_dir,
+            None,
+            no_extensions,
+            Arc::clone(&diagnostics),
+        )
+        .await
+    } else {
+        match state::prepare_space_session(&agent_dir, &root) {
+            Ok(path) => {
+                sessions::open_http(
+                    &root,
+                    &agent_dir,
+                    state::SessionSource::File(path),
+                    no_extensions,
+                    Arc::clone(&diagnostics),
+                )
+                .await
             }
-        }
-        Err(_) => {
-            sessions::open_in_memory(
-                &root,
-                &agent_dir,
-                None,
-                no_extensions,
-                Arc::clone(&diagnostics),
-            )
-            .await
+            Err(error) => Err(error),
         }
     };
     match opened {
@@ -156,7 +149,19 @@ async fn open_space_session(
                 LogLevel::Warn,
                 &format!("cannot open Space session: {error}"),
             );
-            Err(error.to_string())
+            let cause = error.get_ref();
+            let busy = matches!(
+                cause.and_then(|e| e.downcast_ref::<SessionWriterLeaseError>()),
+                Some(SessionWriterLeaseError::Busy { .. })
+            ) || matches!(
+                cause.and_then(|e| e.downcast_ref::<SessionManagerError>()),
+                Some(SessionManagerError::SessionBusy { .. })
+            );
+            Err(if busy {
+                ErrorCode::SessionBusy
+            } else {
+                ErrorCode::Invalid
+            })
         }
     }
 }
@@ -198,6 +203,9 @@ async fn sync_active_models(
         let active_sessions: Vec<AgentSession> = sessions.borrow().clone();
         let mut effective: Option<ModelThinkingLevel> = None;
         let mut error_message: Option<String> = None;
+        // Validate every space first. If a session write fails after mutation, restore its
+        // previous model as well as any earlier successful switches before reporting the error.
+        let mut prepared = Vec::new();
         for session in active_sessions {
             session.settings_manager().reload().await;
             let mut refresh = default_options_for(ModelRuntime::refresh);
@@ -205,29 +213,63 @@ async fn sync_active_models(
             refresh.providers = Some(vec![provider.to_owned()]);
             let _ = session.model_runtime().refresh(refresh).await;
             let Some(model) = session.model_runtime().get_model(provider, model_id) else {
-                if error_message.is_none() {
-                    error_message = Some(format!("Unknown chat model '{provider}/{model_id}'"));
-                }
-                continue;
+                error_message = Some(format!("Unknown chat model '{provider}/{model_id}'"));
+                break;
             };
-            let mutation = ModelMutationOptions {
-                persist: Some(false),
-            };
-            let applied = match thinking {
-                Some(level) => {
-                    session
-                        .set_model_with_thinking(model, level, mutation)
-                        .await
-                }
-                None => session.set_model(model, mutation).await,
-            };
-            match applied {
-                Ok(()) => effective = Some(session.thinking_level()),
-                Err(error) => {
-                    if error_message.is_none() {
-                        error_message = Some(error.to_string());
+            if !matches!(
+                session
+                    .model_runtime()
+                    .check_auth(provider, Default::default())
+                    .await,
+                Ok(Some(_))
+            ) {
+                error_message =
+                    Some("Provider authentication is unavailable in a live session".into());
+                break;
+            }
+            prepared.push((session, model));
+        }
+        if error_message.is_none() {
+            let mut previous = Vec::new();
+            for (session, model) in prepared {
+                previous.push((session.clone(), session.model(), session.thinking_level()));
+                let mutation = ModelMutationOptions {
+                    persist: Some(false),
+                };
+                let applied = match thinking {
+                    Some(level) => {
+                        session
+                            .set_model_with_thinking(model, level, mutation)
+                            .await
                     }
+                    None => session.set_model(model, mutation).await,
+                };
+                if let Err(error) = applied {
+                    let mut restored = true;
+                    for (session, model, level) in previous.into_iter().rev() {
+                        let Some(model) = model else {
+                            restored = false;
+                            continue;
+                        };
+                        restored &= session
+                            .set_model_with_thinking(
+                                model,
+                                level,
+                                ModelMutationOptions {
+                                    persist: Some(false),
+                                },
+                            )
+                            .await
+                            .is_ok();
+                    }
+                    error_message = Some(if restored {
+                        error.to_string()
+                    } else {
+                        format!("{error}. Some sessions could not be restored")
+                    });
+                    break;
                 }
+                effective = Some(session.thinking_level());
             }
         }
         let _ = feed.publish(

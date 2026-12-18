@@ -3,11 +3,11 @@
 //! 另有 [`crate::ui::ReadonlyFooterDataProvider`]：TS 的 `types.ts` 从 `footer-data-provider.ts`
 //! 导入该接口，而 `footer-data-provider.ts` 属于 `kiana-resources`（L10），`kiana-ext-api` 是 L7。
 //! 因此把**只读接口**上移为本 crate 的 trait，`kiana-resources::FooterDataProvider` 实现它
-//! （`ARCHITECTURE.md` §3.5 的“契约类型上移”）。
+//! （`docs/wiki/reference/ARCHITECTURE.md` §3.5 的“契约类型上移”）。
 //!
 //! # ExecOptions / ExecResult 的归属
 //!
-//! `ARCHITECTURE.md` §3.5 与 §5 把 `ExecOptions`/`ExecResult` 指派给本模块，它们是扩展
+//! `docs/wiki/reference/ARCHITECTURE.md` §3.5 与 §5 把 `ExecOptions`/`ExecResult` 指派给本模块，它们是扩展
 //! `kiana.exec()` 面向 JS 的契约；这里给出**唯一权威定义**（`kiana-tools`/`kiana-session` 只再导出）。
 //!
 //! `kiana-core`（L3）不能依赖 `kiana-ext-api`（L7），因此 `kiana-core::exec` 另有一套**低层**同名
@@ -61,7 +61,7 @@ use crate::BoxFuture;
 /// `ExtensionApi::exec` 的 JS 桥会把本字段作为位置参数 cwd（缺省回落到扩展自身的 cwd），
 /// 因此从 JS 传入 `cwd` 会改变子进程目录。这是当前的实现行为，不是纯签名兼容字段。
 ///
-/// `signal` 是 TS 的 `AbortSignal` → [`CancellationToken`]（`ARCHITECTURE.md` §4.2）。
+/// `signal` 是 TS 的 `AbortSignal` → [`CancellationToken`]（`docs/wiki/reference/ARCHITECTURE.md` §4.2）。
 #[derive(Debug, Clone, Default)]
 pub struct ExecOptions {
     /// 取消信号（TS 的 `AbortSignal`）。
@@ -227,7 +227,7 @@ pub struct BashExecResult {
 /// 已取消，则改为返回已产生的输出并把 `exit_code` 置为 `None`。
 ///
 /// 对象安全：`Box<dyn BashOperations>`/`Arc<dyn BashOperations>` 可以使用
-/// （`ARCHITECTURE.md` §5.2 要求 `Box<dyn BashOperations>`）。
+/// （`docs/wiki/reference/ARCHITECTURE.md` §5.2 要求 `Box<dyn BashOperations>`）。
 pub trait BashOperations: Send + Sync {
     /// Whether the caller should seed overrides from the local process environment.
     fn uses_local_environment(&self) -> bool {
@@ -242,7 +242,7 @@ pub trait BashOperations: Send + Sync {
     /// TS 的 `exec` 返回 `Promise<{ exitCode: number | null }>`；信号终止按 `128 + signal`
     /// 报告，`null` 退出码被视为失败命令。实现抛出的任意值以
     /// `Box<dyn Error + Send + Sync>` 透传（消息逐字保留，避免丢失实现抛出的原始错误上下文；
-    /// `ARCHITECTURE.md` §4.1）。
+    /// `docs/wiki/reference/ARCHITECTURE.md` §4.1）。
     ///
     /// 返回 [`BoxFuture`]（`Send`）：工具执行会跨进 `kiana-tools`/`kiana-session` 的异步管线。
     fn exec<'a>(

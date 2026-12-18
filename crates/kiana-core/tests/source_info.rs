@@ -1,4 +1,4 @@
-//! `core/source-info.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
+//! `core/source-info.ts` 的公开 API 测试（TS 无对应测试文件，按 `docs/wiki/reference/ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
 //! TS: `packages/coding-agent/src/core/source-info.ts`、`core/package-manager.ts#PathMetadata`。
 

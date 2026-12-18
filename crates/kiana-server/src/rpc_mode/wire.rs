@@ -10,7 +10,7 @@ use crate::json_event::serialize_wire_line;
 use crate::logging::stderr_line;
 use crate::rpc_types::RpcResponse;
 
-/// 单条记录的统一出口：经 [`serialize_wire_line`]（遵守 `ARCHITECTURE.md` §4.3 的写出
+/// 单条记录的统一出口：经 [`serialize_wire_line`]（遵守 `docs/wiki/reference/ARCHITECTURE.md` §4.3 的写出
 /// 纪律），序列化失败只写 stderr，循环继续。
 pub(super) fn write_record<T: Serialize>(io: &Arc<dyn RawStdout>, record: &T) {
     match serialize_wire_line(record) {

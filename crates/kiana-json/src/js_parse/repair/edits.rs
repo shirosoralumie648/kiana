@@ -1,3 +1,5 @@
+//! 记录修复时替换的文本范围，让后续解析错误仍能指向原始输入。
+
 use std::{borrow::Cow, ops::Range};
 
 pub(super) struct Edits<'a> {

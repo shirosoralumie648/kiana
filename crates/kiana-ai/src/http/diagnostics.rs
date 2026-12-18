@@ -1,3 +1,5 @@
+//! 把 HTTP 状态与底层连接错误分开表示，供多个提供商共用重试判断和诊断提示。
+
 use url::{Host, Url};
 
 use super::reqwest_client::{ABORTED_MESSAGE, TIMEOUT_MESSAGE};

@@ -1,3 +1,5 @@
+//! 依次装载启动设置、打开会话、创建可复用工厂。恢复会话时还要处理原目录已不存在的情况。
+
 use super::http_startup::configure_startup_http;
 use super::mcp_permissions::McpPermissionSession;
 use super::runtime_models::TemporaryApiKey;
@@ -290,7 +292,6 @@ async fn prompt_for_missing_session_cwd(
 pub(super) struct StartupRuntime {
     pub(super) runtime: AgentSessionRuntime,
     pub(super) session_cwd: String,
-    pub(super) auto_trust_on_reload_cwd: Option<String>,
     pub(super) ide_runtimes: IdeRuntimes,
 }
 
@@ -317,14 +318,6 @@ pub(super) async fn build_startup_runtime(
     session_manager: SessionManager,
 ) -> CliResult<StartupRuntime> {
     let session_cwd = session_manager.get_cwd().to_string();
-    let auto_trust_on_reload_cwd = crate::cli::project_trust::auto_trust_candidate(
-        scoped_project_trust(
-            options.parsed.project_trust_override,
-            Path::new(options.cwd).canonicalize().ok().as_deref(),
-            &session_cwd,
-        ),
-        &session_cwd,
-    );
     let agent_dir = options.agent_dir;
     let output = options.output;
     let ide_runtimes = IdeRuntimes::default();
@@ -333,7 +326,6 @@ pub(super) async fn build_startup_runtime(
     Ok(StartupRuntime {
         runtime,
         session_cwd,
-        auto_trust_on_reload_cwd,
         ide_runtimes,
     })
 }

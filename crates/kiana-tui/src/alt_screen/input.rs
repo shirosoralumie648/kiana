@@ -56,7 +56,7 @@ impl TuiAltScreen {
         }
     }
 
-    /// `handleViewportInput(data)`（`spec/tui-core.md` §2.13.6，顺序不可变）。
+    /// `handleViewportInput(data)`（`docs/wiki/reference/spec/tui-core.md` §2.13.6，顺序不可变）。
     ///
     /// 返回 `None` 表示未处理（继续交给 `TuiBase` 与组件）；否则返回"消费"结果。
     /// 匹配到快捷键的按键**即使是松开事件**也返回消费（只是不执行动作），避免松开事件

@@ -283,7 +283,7 @@ pub fn format_validation_path(error: &ValidationError) -> String {
 /// 返回强制转换后的参数值（工具参数通常是对象）；工具不存在时返回
 /// `AiErrorKind::Request` 的 `Tool "<name>" not found`，参数不合法时错误由
 /// [`validate_tool_arguments`] 生成。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn validate_tool_call(tools: &[Tool], tool_call: &ToolCall) -> Result<JsonValue, AiError> {
     let Some(tool) = tools.iter().find(|tool| tool.name == tool_call.name) else {
@@ -305,7 +305,7 @@ pub fn validate_tool_call(tools: &[Tool], tool_call: &ToolCall) -> Result<JsonVa
 /// `AiErrorKind::Request`：`arguments_error` 原样拼接；非法正则是
 /// `Invalid regular expression: ...`；校验失败是文件开头的多行模板（错误列表为空时用
 /// `Unknown validation error` 兜底）。
-// `AiError` 的尺寸由 `ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
+// `AiError` 的尺寸由 `docs/wiki/reference/ARCHITECTURE.md` §4.1 的公开错误契约固定，签名保持不变。
 #[allow(clippy::result_large_err)]
 pub fn validate_tool_arguments(tool: &Tool, tool_call: &ToolCall) -> Result<JsonValue, AiError> {
     if let Some(arguments_error) = &tool_call.arguments_error {

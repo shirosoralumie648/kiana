@@ -1,3 +1,5 @@
+//! 提取命令名前的全局选项。顶层子命令直接返回，依赖项目资源的命令稍后由引导流程调用。
+
 use super::support::clone_inline_extensions;
 use super::support::process_cwd;
 use crate::cli::setup::Output;

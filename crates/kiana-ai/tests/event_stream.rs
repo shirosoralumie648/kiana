@@ -2,7 +2,7 @@
 //!
 //! TS 的 `EventStream<T, R>` 是**泛型**队列（`FifoQueue` + 等待者队列）；Rust 侧冻结的
 //! [`AssistantMessageEventStream`] 只针对 `AssistantMessageEvent`/`AssistantMessage`
-//! （`ARCHITECTURE.md` §4.9），没有泛型版本。因此下面用 `text_delta` 事件表达“编号事件”、
+//! （`docs/wiki/reference/ARCHITECTURE.md` §4.9），没有泛型版本。因此下面用 `text_delta` 事件表达“编号事件”、
 //! 用 `Done`/`End` 表达“完成事件 + 最终结果”。映射与差异逐条写在测试的文档里：
 //!
 //! | TS | Rust |
@@ -331,7 +331,7 @@ async fn wakes_a_waiting_consumer_when_the_stream_ends() {
     assert_eq!(a, b);
 }
 
-/// 冻结签名里的 `StreamEndedWithoutResult` 文本（`ARCHITECTURE.md` §4.9 的错误契约）。
+/// 冻结签名里的 `StreamEndedWithoutResult` 文本（`docs/wiki/reference/ARCHITECTURE.md` §4.9 的错误契约）。
 #[test]
 fn stream_ended_without_result_message_is_stable() {
     assert_eq!(

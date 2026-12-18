@@ -1,10 +1,10 @@
 //! modes/rpc/rpc-client.ts：RPC 客户端（子进程生命周期 + 33 个命令的类型化 API）。
 //!
 //! TS: `packages/coding-agent/src/modes/rpc/rpc-client.ts`（617 行）。
-//! Spec: `spec/ca-rpc-print.md` §2.7.1-§2.7.13、§2.4、§3.4、§4.4.1、§6.1/§6.2/§6.3、§7.1、
+//! Spec: `docs/wiki/reference/spec/ca-rpc-print.md` §2.7.1-§2.7.13、§2.4、§3.4、§4.4.1、§6.1/§6.2/§6.3、§7.1、
 //! §7.4 第 7 条、§8.4 第 10 条、§8.5、附录 A.8 第 5/8/9 条。
 //!
-//! ## 唯一允许的行为差异（`ARCHITECTURE.md` §6 / §8 第 8 条）
+//! ## 唯一允许的行为差异（`docs/wiki/reference/ARCHITECTURE.md` §6 / §8 第 8 条）
 //!
 //! TS 默认 `spawn("node", [dist/cli.js, ...])`；Rust 侧默认用
 //! [`std::env::current_exe`] 作为可执行文件并**直接** spawn（不经过 `node`）。

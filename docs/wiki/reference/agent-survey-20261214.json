@@ -1,0 +1,82 @@
+{
+  "combined": {
+    "count": 20420,
+    "metadata_sha256": "99d6a2030709e22fa413bc95a57491601fa4a3514b367347e2c0f740afea1df7",
+    "no_topic": 8737,
+    "overlapping_topics": {
+      "context": 868,
+      "coordination": 1918,
+      "engineering": 2995,
+      "execution": 867,
+      "memory": 899,
+      "personal": 708,
+      "teams": 4935,
+      "tools": 1941,
+      "updates": 522
+    },
+    "sorted_ids_sha256": "e30aa8e385034efb7fca09845f180e20e3f5f97eac293fc686754c4f0f537b7a",
+    "years": {
+      "2022": 29,
+      "2023": 369,
+      "2024": 1579,
+      "2025": 4774,
+      "2026": 13669
+    }
+  },
+  "count": 20395,
+  "curated_count": 88,
+  "curated_matches": 63,
+  "curated_missing": [
+    "2210.03629",
+    "2305.10601",
+    "2307.03172",
+    "2307.16789",
+    "2310.08560",
+    "2410.10813",
+    "2506.07982",
+    "2508.04664",
+    "2510.02557",
+    "2511.14937",
+    "2602.07072",
+    "2603.20953",
+    "2604.11716",
+    "2605.17634",
+    "2606.00832",
+    "2606.03115",
+    "2607.23809",
+    "2608.01652",
+    "2608.17534",
+    "2609.26779",
+    "2610.05281",
+    "2610.34425",
+    "2611.09798",
+    "2611.19859",
+    "2612.16892"
+  ],
+  "metadata_sha256": "8c6ae2e5949de27a4bd23c2273a4c9d4f736d6275df9451f3de071c5807cbe2e",
+  "no_topic": 8732,
+  "overlapping_topics": {
+    "context": 859,
+    "coordination": 1913,
+    "engineering": 2990,
+    "execution": 864,
+    "memory": 895,
+    "personal": 707,
+    "teams": 4930,
+    "tools": 1938,
+    "updates": 518
+  },
+  "query": "(((ti:agent OR ti:agents OR ti:agentic OR ti:multiagent OR ti:\"multi-agent\" OR ti:\"function calling\" OR ti:\"tool use\" OR ti:\"computer use\" OR ti:\"context engineering\" OR ti:\"program repair\" OR ti:\"repository-level\" OR ti:\"long-term memory\" OR ti:\"personal assistant\") AND (abs:LLM OR abs:LLMs OR abs:\"language model\" OR abs:\"language models\" OR abs:\"foundation models\" OR abs:\"coding agent\")) OR (abs:\"software engineering agents\" OR abs:\"software engineering agent\" OR abs:\"coding agent\" OR abs:\"coding agents\" OR abs:\"personal agent\" OR abs:\"personal agents\" OR abs:\"LLM agent\" OR abs:\"LLM agents\" OR abs:\"language agent\" OR abs:\"language agents\" OR ti:\"SWE-bench\" OR ti:AgentBench))",
+  "sorted_ids_sha256": "50cb6d67cd2d599f772e9ec8b49ae7004662c92cb158a083e148290202dcf29f",
+  "source": "https://export.arxiv.org/api/query",
+  "start": "2022-01-01",
+  "terms_sha256": "64a8b621fe00e40f80a9dd7f73870f1eac08b1e2e01c274c9ca0750d28ec3ec2",
+  "through": "2026-12-14",
+  "years": {
+    "2022": 28,
+    "2023": 365,
+    "2024": 1578,
+    "2025": 4770,
+    "2026": 13654
+  }
+}

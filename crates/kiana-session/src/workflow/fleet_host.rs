@@ -67,6 +67,21 @@ impl FleetWorkflowHost {
         }
     }
 
+    /// Work checks require a real session. Custom callbacks and injected
+    /// workflow hosts cannot issue acceptance receipts.
+    pub(crate) fn command_session(&self) -> Result<(&AgentSession, &Path), String> {
+        let CommandHost::Session {
+            session,
+            owner,
+            root,
+        } = &self.commands
+        else {
+            return Err("Missing Work command session".into());
+        };
+        check_owner(session, owner)?;
+        Ok((session, root))
+    }
+
     fn request(&self, invocation: &AgentInvocation) -> Result<SpawnRequest, String> {
         let task = format!(
             "{}\n\nWorkflow inputs:\n{}\n\nOutput schema:\n{}",
@@ -82,7 +97,9 @@ impl FleetWorkflowHost {
         request.isolation = invocation.isolation;
         if let CommandHost::Session { session, owner, .. } = &self.commands {
             check_owner(session, owner)?;
-            session.work_engine().prepare_dispatch(&mut request)?;
+            session
+                .work_engine()
+                .prepare_agent_workflow_node(&mut request)?;
         }
         Ok(request)
     }

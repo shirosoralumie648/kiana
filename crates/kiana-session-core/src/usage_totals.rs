@@ -257,7 +257,7 @@ fn add_usage_numbers(totals: &mut BreakdownTotals, usage: &UsageNumbers) {
 /// 为 `f64`）。TS 在 `usage.cost` 缺失时抛 TypeError；Rust 的签名没有错误通道，用 `cost: NaN`
 /// 承载（该桶只有在 token 为正时才会出现）。
 ///
-/// # 分桶规则（与 TS 逐条对应，见 `spec/ca-config-models.md` §2.30.2）
+/// # 分桶规则（与 TS 逐条对应，见 `docs/wiki/reference/spec/ca-config-models.md` §2.30.2）
 ///
 /// - `message` 且 role 为 `assistant` → `{provider}/{responseModel ?? model}`；
 /// - `message` 且 role 为 `toolResult` 且有 usage → `"Tools/summaries"`；

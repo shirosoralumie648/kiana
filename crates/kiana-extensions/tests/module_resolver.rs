@@ -1,4 +1,4 @@
-//! Module resolution tests (`spec/design-extension-runtime.md` §3.8).
+//! Module resolution tests (`docs/wiki/reference/spec/design-extension-runtime.md` §3.8).
 //!
 //! The TS reference has no dedicated resolver test: jiti's resolver is exercised indirectly by
 //! `packages/coding-agent/test/extensions-discovery.test.ts` ("resolves dependencies from

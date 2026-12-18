@@ -16,12 +16,14 @@
 use std::path::Path;
 
 use ed25519_dalek::VerifyingKey;
+use kiana_ai::types::JsonValue;
+use kiana_core::artifact_store::{ARTIFACT_SCHEME, ArtifactError, ArtifactStore};
 use serde::{Deserialize, Serialize};
 
 use crate::acceptance::ExecutionRecord;
 use crate::receipt::ReceiptContext;
 
-use super::result::{ReceiptStatus, ToolReceipt, matches_json_digest};
+use super::result::{ArtifactRef, ReceiptStatus, ToolReceipt, matches_json_digest, sha256_hex};
 use super::work::{WorkEvidence, WorkId, WorkResult};
 
 /// 单条证据的复核结论。
@@ -147,7 +149,16 @@ pub fn verify_work(result: &WorkResult) -> WorkVerification {
 
 /// Verify persisted receipts using the host key from the configured agent directory.
 pub fn verify_work_at_agent_dir(result: &WorkResult, agent_dir: &Path) -> WorkVerification {
-    verify_persisted_work(result, agent_dir, None).0
+    verify_work_at_agent_dir_with_artifacts(result, agent_dir, None)
+}
+
+/// Verify persisted receipts using the host key and an optional session [`ArtifactStore`].
+pub fn verify_work_at_agent_dir_with_artifacts(
+    result: &WorkResult,
+    agent_dir: &Path,
+    artifact_store: Option<&ArtifactStore>,
+) -> WorkVerification {
+    verify_persisted_work(result, agent_dir, None, artifact_store).0
 }
 
 /// Expected identity from the Work header and its selected workspace.
@@ -165,7 +176,8 @@ pub(crate) fn verify_persisted_work(
     result: &WorkResult,
     agent_dir: &Path,
     expected: Option<&WorkReceiptExpectation<'_>>,
-) -> (WorkVerification, Vec<Option<ExecutionRecord>>) {
+    artifact_store: Option<&ArtifactStore>,
+) -> (WorkVerification, Vec<ExecutionRecord>, bool) {
     let key = result
         .evidence
         .iter()
@@ -174,30 +186,80 @@ pub(crate) fn verify_persisted_work(
         .flatten();
     let mut evidence = Vec::new();
     let mut executions = Vec::new();
-    for item in &result.evidence {
-        let (proof, execution) = match authenticate_evidence(item, result, key.as_ref(), expected) {
-            Ok((context, key)) => {
-                let proof = verify_complete_evidence(item);
-                let execution = expected.and_then(|_| {
-                    if proof.verdict == EvidenceVerdict::Verified {
-                        evidence_as_execution(item, context, key)
-                    } else if item.output.is_none() {
-                        // The authenticated command and status still supersede a previous match.
-                        // This execution carries no output and cannot prove that tests passed.
-                        signed_shell_execution(item, context, key)
-                    } else {
-                        None
-                    }
-                });
-                (proof, execution)
-            }
-            Err(proof) => (proof, None),
-        };
-        evidence.push(proof);
-        if expected.is_some() {
-            executions.push(execution);
+    let mut unattested_shell = false;
+    let mut current_snapshot = true;
+    let mut latest_authenticated = true;
+    let mut next_seq = None;
+    // Only the final contiguous run of the same authenticated snapshot can prove
+    // current tests. An older write or a previous test remains independently
+    // verifiable, but cannot supply a pass even if a later edit restores its bytes.
+    for item in result.evidence.iter().rev() {
+        let authenticated =
+            authenticate_evidence(item, result, key.as_ref(), expected, artifact_store);
+        if next_seq.is_some_and(|seq| item.seq >= seq) {
+            evidence.push(verdict(
+                item,
+                EvidenceVerdict::Mismatch,
+                "receipt sequence is not increasing",
+            ));
+            continue;
         }
+        next_seq = Some(item.seq);
+        let (context, key, args, output) = match authenticated {
+            Ok(authenticated) => authenticated,
+            Err(proof) => {
+                unattested_shell |= crate::acceptance::is_shell_tool(&item.tool);
+                evidence.push(proof);
+                continue;
+            }
+        };
+        let proof = verify_complete_evidence(item, args.as_ref(), output.as_ref());
+        if let Some(expected) = expected {
+            let known =
+                context.workspace_revision.is_some() && expected.workspace_revision.is_some();
+            let matches = known && context.workspace_revision == expected.workspace_revision;
+            let stale_tip = latest_authenticated && known && !matches;
+            latest_authenticated = false;
+            current_snapshot &= matches;
+            if !current_snapshot {
+                evidence.push(if stale_tip {
+                    verdict(item, EvidenceVerdict::Mismatch,
+                        "receipt workspace revision is stale or does not match the current workspace state")
+                } else {
+                    verdict(item, EvidenceVerdict::Unverifiable,
+                        "authenticated history does not prove the final workspace revision")
+                });
+                continue;
+            }
+            if context
+                .workspace_revision_before
+                .as_ref()
+                .is_some_and(|before| Some(before) != context.workspace_revision.as_ref())
+            {
+                current_snapshot = false;
+                evidence.push(verdict(
+                    item,
+                    EvidenceVerdict::Unverifiable,
+                    "workspace changed during shell execution; rerun tests on the final tree",
+                ));
+                continue;
+            }
+            if crate::acceptance::is_shell_tool(&item.tool) {
+                // A signed non-success still supersedes an earlier pass when
+                // the full output is unavailable.
+                if let Some(execution) =
+                    signed_shell_execution_with_payloads(item, args, output, context, key)
+                {
+                    executions.push(execution);
+                } else {
+                    unattested_shell = true;
+                }
+            }
+        }
+        evidence.push(proof);
     }
+    evidence.reverse();
+    executions.reverse();
     let mismatches = evidence
         .iter()
         .filter(|item| item.verdict == EvidenceVerdict::Mismatch)
@@ -216,15 +278,23 @@ pub(crate) fn verify_persisted_work(
         mismatches,
         unverifiable,
     };
-    (verification, executions)
+    (verification, executions, unattested_shell)
 }
+
+type AuthenticatedEvidence<'a> = (
+    &'a ReceiptContext,
+    &'a VerifyingKey,
+    Option<JsonValue>,
+    Option<JsonValue>,
+);
 
 fn authenticate_evidence<'a>(
     evidence: &WorkEvidence,
     result: &'a WorkResult,
     key: Option<&'a VerifyingKey>,
     expected: Option<&WorkReceiptExpectation<'_>>,
-) -> Result<(&'a ReceiptContext, &'a VerifyingKey), EvidenceVerification> {
+    artifact_store: Option<&ArtifactStore>,
+) -> Result<AuthenticatedEvidence<'a>, EvidenceVerification> {
     let Some(receipt) = &evidence.signed_receipt else {
         return Err(verdict(
             evidence,
@@ -253,21 +323,22 @@ fn authenticate_evidence<'a>(
             "receipt contains a malformed digest",
         ));
     }
-    for (raw, digest, label) in [
-        (&evidence.arguments, &evidence.args_sha256, "argument"),
-        (&evidence.output, &evidence.output_sha256, "output"),
-    ] {
-        if raw
-            .as_ref()
-            .is_some_and(|value| !matches_json_digest(value, digest))
-        {
-            return Err(verdict(
-                evidence,
-                EvidenceVerdict::Mismatch,
-                format!("{label} digest does not match the recorded {label}"),
-            ));
-        }
-    }
+    let resolved_args = resolve_evidence_payload(
+        evidence,
+        evidence.arguments.as_ref(),
+        evidence.args_artifact.as_ref(),
+        &evidence.args_sha256,
+        "argument",
+        artifact_store,
+    )?;
+    let resolved_output = resolve_evidence_payload(
+        evidence,
+        evidence.output.as_ref(),
+        evidence.output_artifact.as_ref(),
+        &evidence.output_sha256,
+        "output",
+        artifact_store,
+    )?;
     let mut scopes = result
         .receipt_scopes
         .iter()
@@ -290,7 +361,7 @@ fn authenticate_evidence<'a>(
     if scopes.next().is_some()
         || context.work_id != Some(result.work_id.0)
         || context.run_id.as_deref() != result.run_id.as_ref().map(|run| run.0.as_str())
-        || expected.is_some_and(|expected| !expected.matches(context))
+        || expected.is_some_and(|expected| !expected.matches_identity(context))
     {
         return Err(verdict(
             evidence,
@@ -305,24 +376,111 @@ fn authenticate_evidence<'a>(
             "receipt signature does not match the evidence and trusted Work receipt key",
         ));
     }
-    Ok((context, key))
+    Ok((context, key, resolved_args, resolved_output))
+}
+
+fn resolve_evidence_payload(
+    evidence: &WorkEvidence,
+    inline: Option<&JsonValue>,
+    artifact: Option<&ArtifactRef>,
+    expected_digest: &str,
+    label: &str,
+    artifact_store: Option<&ArtifactStore>,
+) -> Result<Option<JsonValue>, EvidenceVerification> {
+    if let Some(value) = inline {
+        if !matches_json_digest(value, expected_digest) {
+            return Err(verdict(
+                evidence,
+                EvidenceVerdict::Mismatch,
+                format!("{label} digest does not match the recorded {label}"),
+            ));
+        }
+        if let Some(art) = artifact
+            && art.sha256 != expected_digest
+        {
+            return Err(verdict(
+                evidence,
+                EvidenceVerdict::Mismatch,
+                format!("{label} artifact digest does not match the recorded {label} digest"),
+            ));
+        }
+        return Ok(Some(value.clone()));
+    }
+    let Some(art) = artifact else {
+        return Ok(None);
+    };
+    if !is_sha256(&art.sha256) {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Mismatch,
+            format!("{label} artifact contains a malformed digest"),
+        ));
+    }
+    if art.sha256 != expected_digest {
+        return Err(verdict(
+            evidence,
+            EvidenceVerdict::Mismatch,
+            format!("{label} artifact digest does not match the signed {label} digest"),
+        ));
+    }
+    let Some(store) = artifact_store else {
+        return Ok(None);
+    };
+    let id = art.uri.strip_prefix(ARTIFACT_SCHEME).unwrap_or(&art.uri);
+    match store.read(id) {
+        Ok(raw) => {
+            if raw.len() as u64 != art.byte_len || sha256_hex(raw.as_bytes()) != art.sha256 {
+                return Err(verdict(
+                    evidence,
+                    EvidenceVerdict::Mismatch,
+                    format!("{label} artifact content does not match its recorded SHA-256 digest"),
+                ));
+            }
+            let parsed: JsonValue = kiana_json::parse(&raw).map_err(|_| {
+                verdict(
+                    evidence,
+                    EvidenceVerdict::Mismatch,
+                    format!("{label} artifact payload is not valid JSON"),
+                )
+            })?;
+            if !matches_json_digest(&parsed, expected_digest) {
+                return Err(verdict(
+                    evidence,
+                    EvidenceVerdict::Mismatch,
+                    format!("{label} artifact JSON digest does not match the recorded {label}"),
+                ));
+            }
+            Ok(Some(parsed))
+        }
+        Err(ArtifactError::PathTraversal(_)) => Err(verdict(
+            evidence,
+            EvidenceVerdict::Mismatch,
+            format!("{label} artifact URI `{}` is invalid", art.uri),
+        )),
+        Err(_) => Ok(None),
+    }
 }
 
 impl WorkReceiptExpectation<'_> {
-    fn matches(&self, context: &ReceiptContext) -> bool {
+    fn matches_identity(&self, context: &ReceiptContext) -> bool {
         context.work_uid.as_deref() == Some(self.work_uid)
             && context.work_id == Some(self.work_id.0)
             && context.run_id.as_deref() == Some(self.run_id)
             && context.parent_session_id == self.parent_session_id
             && (self.worker_session_ids.is_empty()
                 || self.worker_session_ids.contains(&context.child_session_id))
-            && self.workdir.as_ref().is_some_and(|workdir| {
-                context.workdir == *workdir && context.workspace_revision == self.workspace_revision
-            })
+            && self
+                .workdir
+                .as_ref()
+                .is_some_and(|workdir| context.workdir == *workdir)
     }
 }
 
-fn verify_complete_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
+fn verify_complete_evidence(
+    evidence: &WorkEvidence,
+    resolved_args: Option<&JsonValue>,
+    resolved_output: Option<&JsonValue>,
+) -> EvidenceVerification {
     if evidence.host_builtin != Some(true) {
         return verdict(
             evidence,
@@ -330,16 +488,21 @@ fn verify_complete_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
             "receipt lacks host built-in execution provenance",
         );
     }
-    for (raw, label) in [
-        (&evidence.arguments, "arguments"),
-        (&evidence.output, "output"),
+    for (raw, artifact, label) in [
+        (resolved_args, evidence.args_artifact.as_ref(), "arguments"),
+        (resolved_output, evidence.output_artifact.as_ref(), "output"),
     ] {
         if raw.is_none() {
-            return verdict(
-                evidence,
-                EvidenceVerdict::Unverifiable,
-                format!("raw {label} were not persisted; a digest alone cannot be re-checked"),
-            );
+            let detail = match artifact {
+                Some(art) => format!(
+                    "persisted {label} artifact `{}` could not be loaded from the artifact store",
+                    art.uri
+                ),
+                None => {
+                    format!("raw {label} were not persisted; a digest alone cannot be re-checked")
+                }
+            };
+            return verdict(evidence, EvidenceVerdict::Unverifiable, detail);
         }
     }
     verdict(
@@ -367,17 +530,26 @@ fn is_sha256(value: &str) -> bool {
 }
 
 /// Reconstruct fully verified shell evidence as an execution without replacing the signature.
+#[allow(dead_code)]
 pub(crate) fn evidence_as_execution(
     evidence: &WorkEvidence,
     context: &ReceiptContext,
     key: &VerifyingKey,
 ) -> Option<ExecutionRecord> {
     evidence.output.as_ref()?;
-    signed_shell_execution(evidence, context, key)
+    signed_shell_execution_with_payloads(
+        evidence,
+        evidence.arguments.clone(),
+        evidence.output.clone(),
+        context,
+        key,
+    )
 }
 
-fn signed_shell_execution(
+fn signed_shell_execution_with_payloads(
     evidence: &WorkEvidence,
+    arguments: Option<JsonValue>,
+    output: Option<JsonValue>,
     context: &ReceiptContext,
     key: &VerifyingKey,
 ) -> Option<ExecutionRecord> {
@@ -397,8 +569,10 @@ fn signed_shell_execution(
         tool_call_id: evidence.tool_call_id.clone()?,
         args_sha256: evidence.args_sha256.clone(),
         output_sha256: evidence.output_sha256.clone(),
-        arguments: evidence.arguments.clone(),
-        output: evidence.output.clone(),
+        arguments,
+        output,
+        args_artifact: evidence.args_artifact.clone(),
+        output_artifact: evidence.output_artifact.clone(),
         status,
         host_builtin: evidence.host_builtin,
         signed_receipt: Some(evidence.signed_receipt.clone()?),
@@ -406,3 +580,6 @@ fn signed_shell_execution(
     };
     ExecutionRecord::from_persisted_receipt(receipt, context, key)
 }
+
+mod workbench;
+pub(crate) use workbench::workbench_output;

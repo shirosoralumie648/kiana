@@ -36,7 +36,7 @@ pub const AUTH_FILE: &str = "auth.json";
 /// 只保留 `message`：顶层 [`main`] 打印 `Error: <message>`，所以 [`AuthError`] 的
 /// `name`/`code`/`details`、[`crate::error::AiError`] 的分类信息与 `std::io::Error` 的
 /// `kind` 在这里都被丢弃、不再可观察。这是刻意的投影——TS 的顶层 `catch` 也只读
-/// `error.message`（spec/ai-core.md §3.1）。
+/// `error.message`（docs/wiki/reference/spec/ai-core.md §3.1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
     /// `error.message`。
@@ -647,11 +647,11 @@ impl AuthInteraction for CliInteraction {
     }
 
     fn notify(&self, event: &AuthEvent) {
-        // 输出文本是契约的一部分（spec/ai-core.md §3.1）：auth_url 与 device_code 都先打印
+        // 输出文本是契约的一部分（docs/wiki/reference/spec/ai-core.md §3.1）：auth_url 与 device_code 都先打印
         // 一个空行 + `Open this URL in your browser:`；instructions 为空串时不打印；
         // device_code 的 openBrowserOnConfirm/copyCodeOnConfirm/interval/expires 在本 CLI
         // 中不使用：本 crate 没有打开浏览器的代码（无 xdg-open / webbrowser 之类调用），各
-        // OAuth 实现也都传 `open_browser_on_confirm: None`（spec/ai-auth.md §3.4：本单元
+        // OAuth 实现也都传 `open_browser_on_confirm: None`（docs/wiki/reference/spec/ai-auth.md §3.4：本单元
         // 从不设置它）；provider 只负责设备码轮询，用户需要自行打开 URL。
         match event {
             AuthEvent::AuthUrl { url, instructions } => {
@@ -690,7 +690,7 @@ impl AuthInteraction for CliInteraction {
 /// `type` 始终在最前，未知字段（`enterpriseUrl`、`availableModelIds`、`clientId`、
 /// `scopes`、`accountId`、`scope`…）保持 `OAuthCredential::extra` 的顺序。
 ///
-/// TS 的 `JSON.stringify` 保留对象字面量的插入顺序（spec/ai-auth.md §7.15 第 4 条要求
+/// TS 的 `JSON.stringify` 保留对象字面量的插入顺序（docs/wiki/reference/spec/ai-auth.md §7.15 第 4 条要求
 /// `auth.json` 字节一致）；Rust 的 [`OAuthCredential`] 是结构体、字段顺序固定，所以在
 /// 写出前按 provider 重排。
 ///

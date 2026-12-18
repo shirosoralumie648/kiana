@@ -17,13 +17,14 @@ use crate::{
 };
 
 mod layered;
+pub mod pmp;
 mod templates;
 
 pub use kiana_ai::utils::text::{CacheTier, DYNAMIC_BOUNDARY, order_layered_prompt_sections};
 pub use kiana_core::locale::{OutputLanguage, output_language_system_rule};
 pub use layered::{
     LayeredSystemPrompt, PromptMode, PromptSectionEstimate, build_delegated_system_prompt,
-    build_layered_system_prompt,
+    build_layered_system_prompt, build_personal_desk_system_prompt,
 };
 
 /// 有序的系统提示段，可用 [`CacheTier::for_section`] 查询每段的缓存层级。

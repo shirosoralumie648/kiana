@@ -29,7 +29,7 @@
 //!   才把 code 交给 [`parse_codemode_source`]，再选择一个 sandbox 执行
 //!   （`crates/kiana-extensions/src/builtins/codemode/{tool,execute}.rs`）。
 //!
-//! 上游（本 crate 依赖的东西）：仓库内只有 `kiana-json`（见 `Cargo.toml` 与 ARCHITECTURE.md
+//! 上游（本 crate 依赖的东西）：仓库内只有 `kiana-json`（见 `Cargo.toml` 与 docs/wiki/reference/ARCHITECTURE.md
 //! 的依赖表）。默认 feature `wasm` 打开 `wasmtime`，用来嵌入与 TS 侧同一份 `quickjs.wasm`；
 //! `rquickjs` 是未启用的备选后端；`libc` 只在 unix 上使用：`readFile` 的 errno 文案，以及
 //! 本地时区偏移（`localtime_r`，供 Date 的 `getTimezoneOffset()`；确定性模式与非 unix 下恒为 0）。
@@ -91,7 +91,7 @@
 //!
 //! - **逐字对齐 TS**：这是 `@earendil-works/kiana-codemode` 的移植，公开名字与 JSON 线上形状
 //!   必须保持稳定；声明文本与错误消息由锁定测试逐字复核，各模块文档列明已知差异。
-//!   改公开类型或序列化前，先读对应的 TS 源与 `spec/agent-codemode.md`。
+//!   改公开类型或序列化前，先读对应的 TS 源与 `docs/wiki/reference/spec/agent-codemode.md`。
 //! - **一个 TS 文件一个模块**：见 [`runtime`] 的模块文档；实现只允许存在一份，[`index`] 与
 //!   [`portable`] 只是再导出面，本身不含实现。
 //! - **VM 与宿主解耦**：三个后端共用 [`runtime::execution`] 的宿主逻辑与
@@ -107,7 +107,7 @@
 //! | `./declarations` | [`declarations`] |
 //! | `./source` | [`source`] |
 //! | `./portable` | [`portable`] |
-//! | `./cloudflare` | [`cloudflare`]（不移植的占位，见 ARCHITECTURE.md §8 第 3 条） |
+//! | `./cloudflare` | [`cloudflare`]（不移植的占位，见 docs/wiki/reference/ARCHITECTURE.md §8 第 3 条） |
 //! | `./worker` | [`runtime::worker`] |
 //!
 //! 根面**就是** [`index`] 的面（`pub use index::*`），避免与 `index.ts` 的逐字清单漂移；

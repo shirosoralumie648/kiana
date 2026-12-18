@@ -19,7 +19,6 @@
 //! # 调用方
 //! - `crate::components::model_selector`：列表搜索文本与名称去重显示；
 //! - `crate::components::scoped_models_selector`：同上；
-//! - `crate::interactive_mode`：`/model <prefix>` 参数补全。
 
 use std::collections::HashSet;
 use std::sync::LazyLock;

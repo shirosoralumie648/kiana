@@ -12,12 +12,11 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-import struct
-import subprocess
 import sys
 import tarfile
 import tempfile
 from typing import BinaryIO
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -34,24 +33,18 @@ PLATFORMS = (
     ("windows-x86_64.zip", "windows-x64.zip"),
 )
 OPTIONAL_PLATFORMS = (("linux-aarch64.tar.gz", "linux-arm64.tar.gz"),)
-INSTALLERS = {
-    "linux-x86_64.AppImage": "x86_64-unknown-linux-gnu",
-    "linux-x86_64.deb": "x86_64-unknown-linux-gnu",
-    "macos-aarch64.dmg": "aarch64-apple-darwin",
-    "macos-x86_64.dmg": "x86_64-apple-darwin",
-    "windows-x86_64.msi": "x86_64-pc-windows-msvc",
-}
-SBOMS = (
-    "sbom-rust.cdx.json",
-    "sbom-desktop-rust.cdx.json",
-    "sbom-desktop-ui.cdx.json",
-    "sbom-sdk-typescript.cdx.json",
-)
+VSIX_SBOM = "sbom-vscode.cdx.json"
+SBOMS = ("sbom-rust.cdx.json", "sbom-sdk-typescript.cdx.json", VSIX_SBOM)
 RELEASE_METADATA = {"CHANGELOG.md", "LICENSE", "NOTICE"}
+ARCHIVE_METADATA = RELEASE_METADATA | {"CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"}
+BINARIES = ("kiana", "kiana-rpc", "kiana-host", "kiana-codex")
 CHECKSUM_EXCLUSIONS = {"SHA256SUMS", "manifest.json", "manifest.json.sig"}
 TAR_SUFFIXES = (".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")
 BLOCK_SIZE = 1024 * 1024
-FORBIDDEN_TEXT = ("opencode.ai", "@opencode/", "sentry.io")
+# OpenCode Go is a supported Kiana model provider. Keep its official API host
+# available in release binaries while still rejecting bundled OpenCode SDKs and
+# Sentry telemetry endpoints.
+FORBIDDEN_TEXT = ("@opencode/", "sentry.io")
 FORBIDDEN_BYTES = {
     marker.encode(encoding): marker
     for marker in FORBIDDEN_TEXT
@@ -150,7 +143,7 @@ def scan_member(
     notice: bool = False,
 ) -> None:
     lowered = name.lower()
-    if not lowered.endswith((".zip", *TAR_SUFFIXES)):
+    if not lowered.endswith((".zip", ".vsix", *TAR_SUFFIXES)):
         nonblank = scan_bytes(file, display, notice=notice)
         if release_text and not nonblank:
             raise ValueError(f"{display}: empty release metadata")
@@ -170,9 +163,7 @@ def inspect_archive(
     display: str,
     depth: int = 0,
     *,
-    preserve_links: bool = False,
     text_paths: frozenset[str] = frozenset(),
-    allow_notice_member: bool = False,
 ) -> dict[str, tuple[int, int]]:
     """Return sizes and modes of regular members after checking every entry."""
     regular = {}
@@ -181,7 +172,7 @@ def inspect_archive(
     def check_name(raw_name: str) -> str:
         normalized = member_name(raw_name, f"{display}:{raw_name}")
         # Portable release archives can be unpacked on a case-insensitive disk.
-        key = normalized if preserve_links else normalized.casefold()
+        key = normalized.casefold()
         if key in seen:
             raise ValueError(f"{display}: duplicate archive member {raw_name!r}")
         seen.add(key)
@@ -189,17 +180,14 @@ def inspect_archive(
 
     def check_member(member: BinaryIO, normalized: str, location: str) -> None:
         release_text = normalized in text_paths
-        is_notice = (
-            (release_text or allow_notice_member)
-            and PurePosixPath(normalized).name == "NOTICE"
-        )
+        is_notice = release_text and PurePosixPath(normalized).name == "NOTICE"
         scan_member(
             member, normalized, location, depth,
             release_text=release_text or is_notice,
             notice=is_notice,
         )
 
-    if name.endswith(".zip"):
+    if name.endswith((".zip", ".vsix")):
         with zipfile.ZipFile(file) as archive:
             scan_bytes_from_metadata(archive.comment, display)
             for entry in archive.infolist():
@@ -228,8 +216,6 @@ def inspect_archive(
                     with member:
                         check_member(member, normalized, location)
                     regular[normalized] = (entry.size, entry.mode)
-                elif preserve_links and (entry.issym() or entry.islnk()):
-                    scan_path_text(entry.linkname, location)
                 elif not entry.isdir():
                     raise ValueError(f"{location}: unsupported tar member type")
     return regular
@@ -243,41 +229,27 @@ def check_archive_contents(archive: Path) -> None:
     windows = archive.name.endswith(".zip")
     suffix = ".zip" if windows else ".tar.gz"
     package = archive.name[: -len(suffix)]
-    binaries = [name + (".exe" if windows else "") for name in ("kiana", "kiana-rpc", "kiana-host")]
-    text_paths = frozenset(RELEASE_METADATA | {f"{package}/{name}" for name in RELEASE_METADATA})
+    binaries = [name + (".exe" if windows else "") for name in BINARIES]
+    text_paths = frozenset(ARCHIVE_METADATA | {f"{package}/{name}" for name in ARCHIVE_METADATA})
     with archive.open("rb") as file:
         members = inspect_archive(file, archive.name, archive.name, text_paths=text_paths)
-    for name in sorted(RELEASE_METADATA) + binaries:
+    directories = set()
+    for name in sorted(ARCHIVE_METADATA) + binaries:
         names = members.keys() & {name, f"{package}/{name}"}
         if len(names) != 1:
             raise ValueError(f"{archive.name} must contain exactly one {name}")
-        size, mode = members[names.pop()]
+        member = names.pop()
+        directories.add(PurePosixPath(member).parent)
+        size, mode = members[member]
         if not size or (not windows and name in binaries and not mode & 0o111):
             raise ValueError(f"{archive.name} contains an invalid {name}")
+    if len(directories) != 1:
+        raise ValueError(f"{archive.name} must keep all binaries and release metadata together")
 
 
-def run_inspector(
-    args: list[str], *, stdout=subprocess.PIPE, cwd: Path | None = None
-) -> bytes:
-    try:
-        result = subprocess.run(
-            args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE, cwd=cwd
-        )
-    except FileNotFoundError as error:
-        raise ValueError(f"install {args[0]} to inspect release installers") from error
-    if result.returncode:
-        detail = result.stderr or result.stdout or b""
-        message = detail.decode(errors="replace")[-2000:].strip()
-        raise ValueError(f"{args[0]} inspection failed ({result.returncode}): {message}")
-    return result.stdout or b""
-
-
-def scan_tree(
-    root: Path, *, installer: str | None = None, allow_notice: bool | None = None
-) -> set[str]:
+def scan_tree(root: Path) -> set[str]:
     if not root.is_dir() or root.is_symlink():
         raise ValueError(f"{root}: expected a directory")
-    allow_installer_notice = bool(installer) if allow_notice is None else allow_notice
     files = set()
 
     def fail_walk(error):
@@ -287,142 +259,64 @@ def scan_tree(
         for name in sorted(dirs + names):
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
-            location = f"{installer}:{relative}" if installer else relative
-            member_name(relative, location)
+            member_name(relative, relative)
             mode = path.lstat().st_mode
             if stat.S_ISDIR(mode):
                 continue
-            if installer and stat.S_ISLNK(mode):
-                scan_path_text(os.readlink(path), location)
-                continue
             if not stat.S_ISREG(mode):
-                raise ValueError(f"{location}: expected a regular file")
-            is_notice = allow_installer_notice and PurePosixPath(relative).name == "NOTICE"
+                raise ValueError(f"{relative}: expected a regular file")
             with path.open("rb") as file:
-                scan_member(
-                    file, relative, location, release_text=is_notice, notice=is_notice
-                )
+                scan_member(file, relative, relative)
             files.add(relative)
     return files
 
 
-def appimage_offset(file: BinaryIO, name: str) -> int:
-    # Compute the end of the ELF runtime as type2-runtime does. Never launch
-    # the AppImage to obtain the offset of its appended SquashFS.
-    header = file.read(64)
-    if (
-        len(header) != 64
-        or header[:4] != b"\x7fELF"
-        or header[8:11] != b"AI\x02"
-        or header[4] not in (1, 2)
-        or header[5] not in (1, 2)
-    ):
-        raise ValueError(f"{name}: expected a type 2 AppImage")
-    endian = "<" if header[5] == 1 else ">"
-    is_64bit = header[4] == 2
-    elf_word = "Q" if is_64bit else "I"
-    table_offset, = struct.unpack_from(endian + elf_word, header, 40 if is_64bit else 32)
-    entry_size, count = struct.unpack_from(endian + "HH", header, 58 if is_64bit else 46)
-    if entry_size != (64 if is_64bit else 40) or not count or table_offset < 52:
-        raise ValueError(f"{name}: invalid AppImage ELF section table")
-    end_of_table = table_offset + entry_size * count
-    file.seek(end_of_table - entry_size)
-    last_entry = file.read(entry_size)
-    if len(last_entry) != entry_size:
-        raise ValueError(f"{name}: truncated AppImage ELF section table")
-    start, length = struct.unpack_from(endian + elf_word * 2, last_entry, 24 if is_64bit else 16)
-    offset = max(end_of_table, start + length)
-    file.seek(offset)
-    if file.read(4) != b"hsqs":
-        raise ValueError(f"{name}: missing AppImage SquashFS payload")
-    return offset
+def check_vsix(path: Path) -> dict:
+    """Inspect the complete dependency-free extension before signing its digest."""
+    required = frozenset({
+        "extension.vsixmanifest", "[Content_Types].xml", "extension/package.json",
+        "extension/extension.js", "extension/readme.md", "extension/LICENSE.txt",
+    })
+    with path.open("rb") as file:
+        members = inspect_archive(file, path.name, path.name, text_paths=required)
+    if members.keys() != required:
+        raise ValueError(f"{path.name}: unexpected or missing VSIX files: {sorted(members.keys() ^ required)}")
+    with zipfile.ZipFile(path) as archive:
+        package = json.loads(archive.read("extension/package.json"), object_pairs_hook=unique_object)
+        try:
+            manifest = ET.fromstring(archive.read("extension.vsixmanifest"))
+        except ET.ParseError as error:
+            raise ValueError(f"{path.name}: invalid VSIX manifest") from error
+    version = package.get("version") if isinstance(package, dict) else None
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError(f"{path.name}: invalid extension version")
+    identity = manifest.find("{*}Metadata/{*}Identity")
+    expected = {"Id": "kiana-vscode", "Publisher": "kiana", "Version": version}
+    if (path.name != f"kiana-vscode-{version}.vsix" or identity is None
+            or any(identity.get(key) != value for key, value in expected.items())
+            or package.get("name") != expected["Id"] or package.get("publisher") != expected["Publisher"]
+            or package.get("main") != "./extension.js"):
+        raise ValueError(f"{path.name}: incorrect VSIX identity or entrypoint")
+    if any(package.get(key) for key in ("dependencies", "optionalDependencies", "extensionDependencies")):
+        raise ValueError(f"{path.name}: the standalone VSIX must have no runtime dependencies")
+    contributes = package.get("contributes")
+    commands = contributes.get("commands") if isinstance(contributes, dict) else None
+    if (not isinstance(commands, list) or not {"kiana.openAgent", "kiana.openWork"}.issubset(
+        entry.get("command") for entry in commands if isinstance(entry, dict)
+    )):
+        raise ValueError(f"{path.name}: missing Agent or Work command")
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "components": [{
+            "type": "application", "name": package["name"], "version": version,
+            "hashes": [{"alg": "SHA-256", "content": sha256(path)}],
+        }],
+    }
 
 
-def inspect_deb(path: Path) -> None:
-    for flag in ("--ctrl-tarfile", "--fsys-tarfile"):
-        with tempfile.TemporaryFile() as payload:
-            run_inspector(["dpkg-deb", flag, str(path)], stdout=payload)
-            payload.seek(0)
-            members = inspect_archive(
-                payload,
-                "payload.tar",
-                path.name,
-                preserve_links=True,
-                allow_notice_member=flag == "--fsys-tarfile",
-            )
-        if not members:
-            raise ValueError(f"{path.name}: empty Debian {flag} archive")
-
-
-def extract_dmg(path: Path, root: Path) -> None:
-    seven_zip = shutil.which("7zz") or shutil.which("7z")
-    if not seven_zip:
-        raise ValueError("install 7-Zip (7zz or 7z) to inspect DMG installers")
-    listing = run_inspector([seven_zip, "l", "-slt", str(path)]).decode(errors="strict")
-    types, separator, entries = listing.partition("\n----------\n")
-    if not separator or "Type = Dmg" not in types.splitlines():
-        raise ValueError(f"{path.name}: expected a DMG image")
-    for line in entries.splitlines():
-        if line.startswith("Path = "):
-            member_name(line.removeprefix("Path = "), path.name)
-    run_inspector([seven_zip, "x", "-y", "-bd", f"-o{root}", str(path)])
-
-
-def extract_msi(path: Path, root: Path) -> set[str]:
-    listing = run_inspector(["msiextract", "--list", str(path)]).decode(errors="strict")
-    expected = {member_name(name, f"{path.name}:{name}") for name in listing.splitlines()}
-    if not expected:
-        raise ValueError(f"{path.name}: empty MSI file table")
-    # Summary fields and installer tables can contain policy-relevant strings
-    # and binary objects separate from the files installed by the MSI.
-    metadata = root.parent / "metadata"
-    metadata.mkdir()
-    summary = run_inspector(["msiinfo", "suminfo", str(path)])
-    scan_bytes_from_metadata(summary, path.name)
-    tables = run_inspector(["msiinfo", "tables", str(path)]).decode(errors="strict")
-    for table in tables.splitlines():
-        if table in {"_SummaryInformation", "_ForceCodepage"}:
-            continue
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table):
-            raise ValueError(f"{path.name}: unsafe MSI table name {table!r}")
-        fields = run_inspector(["msiinfo", "export", str(path), table], cwd=metadata)
-        scan_bytes_from_metadata(fields, f"{path.name}:{table}")
-    scan_tree(metadata, installer=path.name, allow_notice=False)
-    root.mkdir()
-    run_inspector(["msiextract", "-C", str(root), str(path)])
-    return expected
-
-
-def inspect_installer(path: Path) -> None:
-    if path.suffix == ".deb":
-        inspect_deb(path)
-        return
-    with tempfile.TemporaryDirectory(prefix="kiana-release-check-") as temporary:
-        root = Path(temporary) / "payload"
-        expected = None
-        if path.suffix == ".dmg":
-            extract_dmg(path, root)
-        elif path.suffix == ".msi":
-            expected = extract_msi(path, root)
-        else:
-            with path.open("rb") as file:
-                offset = appimage_offset(file, path.name)
-                file.seek(0)
-                scan_bytes(file, f"{path.name}:ELF runtime", limit=offset)
-            run_inspector([
-                "unsquashfs", "-no-progress", "-no-xattrs", "-strict-errors",
-                "-processors", "2", "-offset", str(offset), "-dest", str(root), str(path),
-            ])
-        members = scan_tree(root, installer=path.name)
-        if not members:
-            raise ValueError(f"{path.name}: empty installer payload")
-        if expected and (missing := expected - members):
-            raise ValueError(f"{path.name}: incomplete MSI payload (missing {min(missing)})")
-        if path.suffix == ".dmg" and not any(".app/Contents/MacOS/" in name for name in members):
-            raise ValueError(f"{path.name}: no macOS application payload")
-
-
-def check_required_assets(files: set[str], version: str) -> tuple[set[str], dict[str, str]]:
+def check_required_assets(files: set[str], version: str, *, signed: bool = True) -> tuple[set[str], str]:
     archives = {name for name in files if name.endswith((".tar.gz", ".zip"))}
     accepted: set[str] = set()
     for group in PLATFORMS + OPTIONAL_PLATFORMS:
@@ -435,53 +329,30 @@ def check_required_assets(files: set[str], version: str) -> tuple[set[str], dict
         accepted.update(present)
     if archives != accepted:
         raise ValueError(f"unexpected archives: {', '.join(sorted(archives - accepted))}")
-    installers = {
-        f"kiana-desktop-{version}-{platform}": target for platform, target in INSTALLERS.items()
-    }
-    other_installers = {
-        name for name in files if name.lower().endswith((".appimage", ".deb", ".dmg", ".msi"))
-    } - installers.keys()
-    if other_installers:
-        raise ValueError(f"unexpected installers: {', '.join(sorted(other_installers))}")
-    required = RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | installers.keys()
-    required |= {f"{name}.update.json" for name in installers}
+    base = version.removeprefix("v").split("-", 1)[0].split("+", 1)[0]
+    vsix = f"kiana-vscode-{base}.vsix"
+    for name in files - {vsix}:
+        if name.lower().endswith((".appimage", ".deb", ".dmg", ".msi", ".update.json", ".vsix")):
+            raise ValueError(f"unexpected desktop asset: {name}")
+    required = RELEASE_METADATA | CHECKSUM_EXCLUSIONS | set(SBOMS) | {vsix}
+    if not signed:
+        required.remove("manifest.json.sig")
+        if "manifest.json.sig" in files:
+            raise ValueError("unexpected signature in an unsigned candidate or a GitHub-only release")
     if missing := required - files:
         raise ValueError(f"missing release assets: {', '.join(sorted(missing))}")
-    return archives, installers
+    return archives, vsix
 
 
-def check_desktop_manifest(
-    path: Path, name: str, version: str, target: str, digest: str, key_id: str
-) -> None:
-    candidate = read_json(path)
-    expected_fields = {
-        "version": version.removeprefix("v"),
-        "sha256": digest,
-        "target_triple": target,
-        "component": "kiana-desktop-shell",
-        "key_id": key_id,
-    }
-    if not isinstance(candidate, dict) or candidate.keys() != (
-        expected_fields.keys() | {"source", "kill_switch", "signature"}
-    ):
-        raise ValueError(f"{path.name}: unexpected Desktop update manifest fields")
-    for field, expected in expected_fields.items():
-        if candidate[field] != expected:
-            raise ValueError(f"{path.name}: incorrect {field}")
-    source = candidate["source"]
-    asset_path = re.escape(f"/releases/download/{version}/{name}")
-    if not isinstance(source, str) or not re.fullmatch(
-        r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+" + asset_path, source
-    ):
-        raise ValueError(f"{path.name}: update source must reference this GitHub release asset")
-    if candidate["kill_switch"] is not False:
-        raise ValueError(f"{path.name}: candidate kill_switch must be false")
-    signature = candidate["signature"]
-    if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-fA-F]{128}", signature):
-        raise ValueError(f"{path.name}: expected a hex Ed25519 signature")
+def check_release(directory: Path, *, candidate: bool = False, github_only: bool = False) -> tuple[int, int]:
+    """Check payload structure. Authenticity requires the trusted key or a GitHub attestation.
 
-
-def check_release(directory: Path) -> tuple[int, int]:
+    Only the workflow selects an alternate policy. The manifest must never be
+    able to opt itself out of the default signed-release checks.
+    """
+    if candidate and github_only:
+        raise ValueError("choose exactly one release verification mode")
+    signed = not (candidate or github_only)
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError(f"{directory}: expected a release directory")
     directory = directory.absolute()
@@ -503,9 +374,12 @@ def check_release(directory: Path) -> tuple[int, int]:
     if not isinstance(version, str) or TAG.fullmatch(version) is None:
         raise ValueError("manifest version must be a release tag")
     key_id = manifest.get("keyId")
-    if not isinstance(key_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", key_id):
+    if github_only or (candidate and key_id is None):
+        if manifest.get("verification") != "github" or "keyId" not in manifest or key_id is not None:
+            raise ValueError("expected a GitHub-only release manifest without a signing key")
+    elif not isinstance(key_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", key_id):
         raise ValueError("manifest keyId must identify a release signing key")
-    archives, installers = check_required_assets(files, version)
+    archives, vsix = check_required_assets(files, version, signed=signed)
     checksums = read_checksums(directory / "SHA256SUMS")
     expected_names = files - CHECKSUM_EXCLUSIONS
     if checksums.keys() != expected_names:
@@ -524,10 +398,6 @@ def check_release(directory: Path) -> tuple[int, int]:
         raise ValueError("manifest archives do not match SHA256SUMS")
     if manifest.get("distribution") != checksums:
         raise ValueError("manifest distribution does not match SHA256SUMS")
-    for name, target in installers.items():
-        check_desktop_manifest(
-            directory / f"{name}.update.json", name, version, target, checksums[name], key_id
-        )
 
     for path in sorted(directory.iterdir()):
         name = path.name
@@ -535,8 +405,9 @@ def check_release(directory: Path) -> tuple[int, int]:
             raise ValueError(f"SHA256 mismatch for {name}")
         if name in archives:
             check_archive_contents(path)
-        elif name in installers:
-            inspect_installer(path)
+        elif name == vsix:
+            if check_vsix(path) != read_json(directory / VSIX_SBOM):
+                raise ValueError(f"{name}: extension SBOM does not match the VSIX")
         else:
             with path.open("rb") as file:
                 scan_member(file, name, name, notice=name == "NOTICE")
@@ -548,14 +419,13 @@ def check_release(directory: Path) -> tuple[int, int]:
         sbom = read_json(directory / name)
         if not isinstance(sbom, dict) or sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
             raise ValueError(f"{name}: expected a CycloneDX JSON SBOM with components")
-    if (directory / "manifest.json.sig").stat().st_size != 64:
+    if signed and (directory / "manifest.json.sig").stat().st_size != 64:
         raise ValueError("manifest.json.sig must be a raw 64-byte Ed25519 signature")
-    return len(archives), len(installers)
+    return len(archives), 1
 
 
 def self_test() -> int:
     import unittest
-    from unittest.mock import patch
 
     class ReleaseChecks(unittest.TestCase):
         version = "v1.0.0"
@@ -566,31 +436,15 @@ def self_test() -> int:
             self.addCleanup(temporary.cleanup)
             self.directory = Path(temporary.name)
             self.archives = [f"kiana-{self.version}-{group[0]}" for group in PLATFORMS]
-            self.installers = {
-                f"kiana-desktop-{self.version}-{suffix}": target
-                for suffix, target in INSTALLERS.items()
-            }
+            self.vsix = "kiana-vscode-1.0.0.vsix"
             for name in self.archives:
                 self.write_archive(name)
-            for name, target in self.installers.items():
-                # Native installers use external readers. Mock that boundary in
-                # these portable fixtures and assert all five are dispatched.
-                (self.directory / name).write_bytes(b"installer")
-                candidate = {
-                    "version": self.version.removeprefix("v"),
-                    "source": f"https://github.com/kiana/kiana/releases/download/{self.version}/{name}",
-                    "sha256": sha256(self.directory / name),
-                    "kill_switch": False,
-                    "target_triple": target,
-                    "component": "kiana-desktop-shell",
-                    "key_id": self.key_id,
-                    "signature": "0" * 128,
-                }
-                self.write_json(f"{name}.update.json", candidate)
             for name in SBOMS:
                 (self.directory / name).write_text(
                     '{"bomFormat":"CycloneDX","components":[{"name":"fixture"}]}', encoding="utf-8"
                 )
+            self.write_vsix()
+            self.write_json(VSIX_SBOM, check_vsix(self.directory / self.vsix))
             for name in RELEASE_METADATA:
                 data = "Attribution: https://opencode.ai/" if name == "NOTICE" else "Release text"
                 (self.directory / name).write_text(data, encoding="utf-8")
@@ -600,16 +454,32 @@ def self_test() -> int:
         def write_json(self, name, contents):
             (self.directory / name).write_text(json.dumps(contents), encoding="utf-8")
 
+        def write_vsix(self, *, js=b"exports.activate = () => {}", commands=("kiana.openAgent", "kiana.openWork")):
+            with zipfile.ZipFile(self.directory / self.vsix, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("extension.vsixmanifest", (
+                    '<PackageManifest><Metadata><Identity Id="kiana-vscode" Publisher="kiana" '
+                    'Version="1.0.0" /></Metadata></PackageManifest>'
+                ))
+                archive.writestr("[Content_Types].xml", "<Types/>")
+                archive.writestr("extension/LICENSE.txt", "MIT License")
+                archive.writestr("extension/readme.md", "Kiana for VS Code")
+                archive.writestr("extension/extension.js", js)
+                archive.writestr("extension/package.json", json.dumps({
+                    "name": "kiana-vscode", "publisher": "kiana", "version": "1.0.0",
+                    "main": "./extension.js",
+                    "contributes": {"commands": [{"command": name} for name in commands]},
+                }))
+
         def write_archive(self, name, extra=None, *, omit=None):
             windows = name.endswith(".zip")
             suffix = ".zip" if windows else ".tar.gz"
             package = name.removesuffix(suffix)
             contents = {
                 f"{package}/{base}{'.exe' if windows else ''}": b"binary"
-                for base in ("kiana", "kiana-rpc", "kiana-host")
+                for base in BINARIES
                 if base != omit
             }
-            contents.update({f"{package}/{base}": b"Release text" for base in RELEASE_METADATA})
+            contents.update({f"{package}/{base}": b"Release text" for base in ARCHIVE_METADATA if base != omit})
             contents[f"{package}/NOTICE"] = b"Attribution https://opencode.ai/"
             contents.update(extra or {})
             file = self.directory / name
@@ -643,15 +513,38 @@ def self_test() -> int:
             })
 
         def check(self):
-            with patch(f"{__name__}.inspect_installer") as inspect:
-                result = check_release(self.directory)
-                self.assertEqual(
-                    {called.args[0].name for called in inspect.call_args_list}, set(self.installers)
-                )
-                return result
+            return check_release(self.directory)
 
         def test_compliant_release_and_notice(self):
-            self.assertEqual(self.check(), (4, 5))
+            self.assertEqual(self.check(), (4, 1))
+
+        def test_missing_extension(self):
+            (self.directory / self.vsix).unlink()
+            with self.assertRaisesRegex(ValueError, "missing release assets: kiana-vscode"):
+                self.check()
+
+        def test_unexpected_desktop_installer(self):
+            (self.directory / "kiana.msi").write_bytes(b"installer")
+            with self.assertRaisesRegex(ValueError, "unexpected desktop asset"):
+                self.check()
+
+        def test_agent_and_work_must_both_be_available(self):
+            self.write_vsix(commands=("kiana.openAgent",))
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "missing Agent or Work command"):
+                self.check()
+
+        def test_extension_payload_scan(self):
+            self.write_vsix(js=b"import '@opencode/client'")
+            self.write_integrity_files()
+            with self.assertRaisesRegex(ValueError, "forbidden marker @opencode/"):
+                self.check()
+
+        def test_extension_identity(self):
+            path = self.directory / self.vsix
+            path = path.rename(self.directory / "kiana-vscode-2.0.0.vsix")
+            with self.assertRaisesRegex(ValueError, "incorrect VSIX identity"):
+                check_vsix(path)
 
         def test_reference_project_in_tar(self):
             self.write_archive(self.archives[0], {"reference_project/NOTICE": b"attribution"})
@@ -659,11 +552,10 @@ def self_test() -> int:
             with self.assertRaisesRegex(ValueError, "forbidden reference_project path"):
                 self.check()
 
-        def test_opencode_in_zip_contents(self):
+        def test_supported_opencode_go_endpoint_in_zip_contents(self):
             self.write_archive(self.archives[-1], {"runtime.js": b"https://OpenCode.ai/api"})
             self.write_integrity_files()
-            with self.assertRaisesRegex(ValueError, r"runtime\.js: forbidden marker opencode\.ai"):
-                self.check()
+            self.check()
 
         def test_utf16_marker_spanning_blocks(self):
             data = b"\0" * (BLOCK_SIZE - 3) + "sentry.io".encode("utf-16-le")
@@ -684,6 +576,32 @@ def self_test() -> int:
             self.write_integrity_files()
             with self.assertRaisesRegex(ValueError, "must contain exactly one kiana-host"):
                 self.check()
+
+        def test_codex_client_and_metadata_required_on_all_platforms(self):
+            for archive in self.archives:
+                for name in ("kiana-codex", "CODEX-LICENSE", "CODEX-NOTICE", "CODEX-REVISION"):
+                    with self.subTest(archive=archive, missing=name):
+                        self.write_archive(archive, omit=name)
+                        with self.assertRaisesRegex(ValueError, f"must contain exactly one {name}"):
+                            check_archive_contents(self.directory / archive)
+
+        def test_codex_payload_validation(self):
+            archive = self.archives[0]
+            prefix = archive.removesuffix(".tar.gz")
+            for name, data, error in (
+                ("kiana-codex", b"", "invalid kiana-codex"),
+                ("CODEX-LICENSE", b" \n", "empty release metadata"),
+                ("CODEX-REVISION", b"", "empty release metadata"),
+                ("CODEX-NOTICE", b"sentry.io", "forbidden marker"),
+                ("kiana-codex", b"compiled sentry.io", "forbidden marker"),
+            ):
+                with self.subTest(member=name, error=error):
+                    self.write_archive(archive, {f"{prefix}/{name}": data})
+                    with self.assertRaisesRegex(ValueError, error):
+                        check_archive_contents(self.directory / archive)
+            self.write_archive(archive, {"kiana-codex": b"binary"}, omit="kiana-codex")
+            with self.assertRaisesRegex(ValueError, "together"):
+                check_archive_contents(self.directory / archive)
 
         def test_tampered_archive(self):
             with (self.directory / self.archives[0]).open("ab") as archive:
@@ -712,13 +630,10 @@ def self_test() -> int:
             with self.assertRaisesRegex(ValueError, "manifest distribution does not match"):
                 self.check()
 
-        def test_desktop_update_digest_must_match_installer(self):
-            name = f"{next(iter(self.installers))}.update.json"
-            candidate = read_json(self.directory / name)
-            candidate["sha256"] = "0" * 64
-            self.write_json(name, candidate)
+        def test_vsix_sbom_digest_must_match(self):
+            self.write_vsix(js=b"edited")
             self.write_integrity_files()
-            with self.assertRaisesRegex(ValueError, "incorrect sha256"):
+            with self.assertRaisesRegex(ValueError, "extension SBOM does not match"):
                 self.check()
 
         def test_standalone_payload_scan(self):
@@ -727,54 +642,6 @@ def self_test() -> int:
                 (root / "bundle.js").write_bytes(b"https://sentry.io")
                 with self.assertRaisesRegex(ValueError, r"bundle\.js: forbidden marker sentry\.io"):
                     scan_tree(root)
-
-        def test_desktop_installer_notice_compliance(self):
-            with tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                resources = root / "Contents" / "Resources"
-                resources.mkdir(parents=True)
-                (resources / "LICENSE").write_text("MIT License\n", encoding="utf-8")
-                (resources / "NOTICE").write_text(
-                    "Attribution: https://opencode.ai/\n", encoding="utf-8"
-                )
-                installer = "kiana-desktop-v1.0.0-macos-aarch64.dmg"
-                members = scan_tree(root, installer=installer)
-                self.assertIn("Contents/Resources/NOTICE", members)
-                with self.assertRaisesRegex(ValueError, r"NOTICE: forbidden marker opencode\.ai"):
-                    scan_tree(root)
-                with self.assertRaisesRegex(ValueError, r"NOTICE: forbidden marker opencode\.ai"):
-                    scan_tree(root, installer=installer, allow_notice=False)
-                (resources / "NOTICE").write_text("   \n", encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, r"NOTICE: empty release metadata"):
-                    scan_tree(root, installer=installer)
-                (resources / "NOTICE").write_text(
-                    "Attribution: https://opencode.ai/\n", encoding="utf-8"
-                )
-                (resources / "app.js").write_text("https://opencode.ai/api", encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, r"app\.js: forbidden marker opencode\.ai"):
-                    scan_tree(root, installer=installer)
-
-            payload = BytesIO()
-            with tarfile.open(fileobj=payload, mode="w") as archive:
-                for member, data in (
-                    ("usr/lib/Kiana Desktop/NOTICE", b"Attribution: https://opencode.ai/\n"),
-                    ("usr/lib/Kiana Desktop/LICENSE", b"MIT License\n"),
-                ):
-                    entry = tarfile.TarInfo(member)
-                    entry.size = len(data)
-                    archive.addfile(entry, BytesIO(data))
-            payload.seek(0)
-            members = inspect_archive(
-                payload, "payload.tar", "kiana-desktop-v1.0.0-linux-x86_64.deb",
-                preserve_links=True, allow_notice_member=True,
-            )
-            self.assertIn("usr/lib/Kiana Desktop/NOTICE", members)
-            payload.seek(0)
-            with self.assertRaisesRegex(ValueError, r"NOTICE: forbidden marker opencode\.ai"):
-                inspect_archive(
-                    payload, "payload.tar", "kiana-desktop-v1.0.0-linux-x86_64.deb",
-                    preserve_links=True, allow_notice_member=False,
-                )
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseChecks)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
@@ -787,23 +654,37 @@ def main() -> int:
     modes.add_argument("--dir", type=Path, help="check a complete release directory")
     modes.add_argument("--scan-dir", type=Path, help="scan a payload directory for forbidden markers")
     modes.add_argument("--self-test", action="store_true", help="run temporary release fixture tests")
+    modes.add_argument("--vsix", type=Path, help="check a packaged VS Code extension")
+    parser.add_argument("--write-vsix-sbom", action="store_true", help="write the extension SBOM beside the VSIX")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--candidate", action="store_true", help="validate an unpublished, unsigned candidate")
+    profiles.add_argument("--github-only", action="store_true", help="check files, verify GitHub attestations separately")
     args = parser.parse_args()
-    if args.directory and (args.dir or args.scan_dir or args.self_test):
+    if (args.github_only or args.candidate) and not args.dir:
+        parser.error("--candidate and --github-only require --dir")
+    if args.write_vsix_sbom and args.vsix is None:
+        parser.error("--write-vsix-sbom requires --vsix")
+    if args.directory and (args.dir or args.scan_dir or args.self_test or args.vsix):
         parser.error("use only one check mode")
     if args.self_test:
         return self_test()
     directory = args.dir or args.directory
-    if directory is None and args.scan_dir is None:
-        parser.error("--dir, --scan-dir, or --self-test is required")
+    if directory is None and args.scan_dir is None and args.vsix is None:
+        parser.error("--dir, --scan-dir, --vsix, or --self-test is required")
     try:
-        if args.scan_dir is not None:
+        if args.vsix is not None:
+            sbom = check_vsix(args.vsix)
+            if args.write_vsix_sbom:
+                args.vsix.with_name(VSIX_SBOM).write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+            print(f"Verified VSIX {args.vsix}")
+        elif args.scan_dir is not None:
             count = len(scan_tree(args.scan_dir))
             if not count:
                 raise ValueError(f"{args.scan_dir}: empty payload directory")
             print(f"Scanned {count} files in {args.scan_dir}")
         else:
-            archives, installers = check_release(directory)
-            print(f"Verified {archives} release archives and {installers} installers in {directory}")
+            archives, extensions = check_release(directory, candidate=args.candidate, github_only=args.github_only)
+            print(f"Verified {archives} release archives and {extensions} VSIX in {directory}")
     except (ValueError, OSError, EOFError, OverflowError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"check_release_artifacts: {error}", file=sys.stderr)
         return 1

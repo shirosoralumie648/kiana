@@ -14,8 +14,7 @@
 //!
 //! `/fork` 需要让用户选一条历史用户消息作为分叉点。选择器把宿主已经投影好的纯文本消息
 //! （[`UserMessageItem::text`]）排成一个可上下移动的列表，确认时只把选中条目的
-//! **entry id** 回调出去；真正的会话分叉由调用方完成（见
-//! `interactive_mode::commands::session::InteractiveMode::show_user_message_selector`）。
+//! **entry id** 回调出去。会话分叉由调用方完成。
 //! 组件本身不访问 session，也不解析消息内容。
 //!
 //! ## 数据结构与执行流程

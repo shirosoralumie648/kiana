@@ -1,3 +1,5 @@
+//! 将不同读取工具的路径、偏移和行数归一为读取区间，供循环保护区分重复读取和向后翻页。
+
 use indexmap::IndexMap;
 use serde_json::Value;
 

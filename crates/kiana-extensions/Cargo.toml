@@ -29,7 +29,7 @@ kiana-ext-api = { workspace = true, default-features = false }
 kiana-json = { workspace = true }
 kiana-tui = { workspace = true, optional = true }
 
-# ---- 运行时第三方依赖（spec/design-extension-runtime.md §1.2）----
+# ---- 运行时第三方依赖（docs/wiki/reference/spec/design-extension-runtime.md §1.2）----
 # Node 内建与全局：url/percent-encoding（node:url）、base64（Buffer/atob）、
 # sha2（crypto.subtle.digest）、getrandom（crypto.getRandomValues）、uuid（randomUUID）、
 # flate2（node:zlib）、notify（fs.watch）、libc（process.kill）、tracing（宿主日志）、
@@ -59,7 +59,7 @@ kiana-codemode = { workspace = true, optional = true }
 kiana-mcp = { workspace = true, optional = true }
 kiana-sandbox = { workspace = true, optional = true }
 
-# ---- 扩展运行时（spec/design-extension-runtime.md §1.2）----
+# ---- 扩展运行时（docs/wiki/reference/spec/design-extension-runtime.md §1.2）----
 # 骨架期默认不编译（编译 C/oxc 很重）；阶段 5 起把 `runtime` 加进 default。
 rquickjs = { workspace = true, optional = true }
 oxc_allocator = { workspace = true, optional = true }
@@ -90,11 +90,11 @@ tempfile = { workspace = true }
 insta = { workspace = true }
 wiremock = { workspace = true }
 # 仅测试构建启用 tokio 的 mock 时钟（`start_paused`），引擎的定时器测试因此不依赖墙钟
-# （ARCHITECTURE.md §4.8 第 8 条）。普通依赖不启用 test-util。
+# （docs/wiki/reference/ARCHITECTURE.md §4.8 第 8 条）。普通依赖不启用 test-util。
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-# 阶段 5 末把 `runtime` 与 `locale-data` 加进 default（ARCHITECTURE.md §8 第 4、27 条）。
+# 阶段 5 末把 `runtime` 与 `locale-data` 加进 default（docs/wiki/reference/ARCHITECTURE.md §8 第 4、27 条）。
 # `--no-default-features` 时全部运行期模块按 `#[cfg(feature = "runtime")]` 消失，crate
 # 退化为 `kiana-ext-api` 的再导出面；该构建已验证为绿色（`cargo check -p kiana-extensions
 # --no-default-features`）。

@@ -1,3 +1,5 @@
+//! 在写锁内组合设置变更和保存操作，避免并发更新分别基于过期的内存视图提交。
+
 use super::manager::{SettingsManager, record_global_edit_error_locked};
 use super::manager_state::ManagerState;
 use super::manager_types::{PROJECT_NOT_TRUSTED_WRITE_MESSAGE, SettingsScope, SettingsValueError};

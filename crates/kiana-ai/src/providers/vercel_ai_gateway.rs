@@ -10,7 +10,7 @@
 //! chat 模型都走 [`anthropic_messages_api`]（不按 `model.api` 再查表）；分类实现放在 map
 //! 里，由 `create_provider` 按 `model.api` 查找，命中 [`typesafe_system_one_api`]。
 //!
-//! 工厂由 [`crate::providers::all::builtin_providers`] 按 `spec/ai-core.md` §2.3.1 的固定
+//! 工厂由 [`crate::providers::all::builtin_providers`] 按 `docs/wiki/reference/spec/ai-core.md` §2.3.1 的固定
 //! 顺序调用。base URL 固定为 `https://ai-gateway.vercel.sh`，鉴权只声明
 //! `AI_GATEWAY_API_KEY`（工厂不读环境变量）。
 //!

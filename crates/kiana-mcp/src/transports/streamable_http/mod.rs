@@ -1,6 +1,6 @@
 //! `transports/streamable-http.ts`：SSE 解析器 + `StreamableHttpTransport`。
 //!
-//! 源：`packages/mcp/src/transports/streamable-http.ts`（`spec/telemetry-mcp.md` §17、§20.2、
+//! 源：`packages/mcp/src/transports/streamable-http.ts`（`docs/wiki/reference/spec/telemetry-mcp.md` §17、§20.2、
 //! §25 第 8–11 条、§27.3、§30.7/13/14/19/28/29）。
 //!
 //! # 结构
