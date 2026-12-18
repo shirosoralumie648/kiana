@@ -30,9 +30,8 @@
 //! 1. 工具渲染器侧：`kiana-tools` 的 renderer 在生成结果时调用 `render_diff`
 //!    （`renderers/edit.rs`），或把 `key_hint("app.tools.expand", "to expand")` 拼进折叠提示
 //!    （`renderers/find.rs`）。
-//! 2. 交互界面侧：`kiana-interactive` 的对话框把 `DynamicBorder::default()` 存为字段
-//!    （如 `components/model_selector.rs`），在会话/重载等界面把 `ThemedText` 加为子项
-//!    （`interactive_mode/session.rs`、`interactive_mode/reload.rs`）；`VisualLinePreview`
+//! 2. `kiana-interactive/src/components/model_selector.rs` 等对话框将
+//!    `DynamicBorder::default()` 存为字段。`VisualLinePreview`
 //!    则由 `kiana-tools`（`renderers/bash.rs`）与 `kiana-extensions`
 //!    （`mcp/tools.rs`、`codemode/renderer.rs`）用作折叠子项，宿主重绘时
 //!    调用 `render(width)` 逐层转发。

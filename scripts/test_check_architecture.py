@@ -502,16 +502,30 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write(path, "L1  kiana-runtime\nL0  kiana-base\n")
         self.check("docs")
 
-    def test_docs_track_local_links_but_skip_fences_urls_and_fragments(self):
+    def test_docs_track_local_links_but_skip_fences_and_urls(self):
         self.write_workspace("kiana-base")
         self.write_member("kiana-base")
         self.write("docs/wiki/user/index.md", (
-            "[guide](some%20page.md#title) [web](https://example.org) [here](#title)\n"
+            "# Title\n[guide](some%20page.md#title) [web](https://example.org) [here](#title)\n"
             "```md\n[example](example.md)\n```\n"
         ))
         self.assertIn("missing local link some%20page.md", self.check("docs", violations=True))
         self.write("docs/wiki/user/some page.md", "# Title")
         self.check("docs")
+
+    def test_docs_track_translated_headings_and_readme_links(self):
+        self.write_workspace("kiana-base")
+        self.write_member("kiana-base")
+        guide = "docs/wiki/user/guide.md"
+        self.write(guide, (
+            "# 安装 `CLI`\n## 小节\n## 小节\n<a id='manual'></a>\n"
+            "[self](#小节-1) [manual](#manual) `[example](#invalid)`\n"
+            "~~~\n## Example\n~~~\n"
+        ))
+        self.write("README.md", f"[open]({guide}#%E5%AE%89%E8%A3%85-cli)\n")
+        self.check("docs")
+        self.write("README.md", f"[open]({guide}#example)\n")
+        self.assertIn(f"README.md:1: missing local heading {guide}#example", self.check("docs", violations=True))
 
     def test_docs_accepts_current_totals_and_historical_snapshots(self):
         self.write_workspace("example", "runner")

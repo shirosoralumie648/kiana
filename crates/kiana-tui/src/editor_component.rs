@@ -22,8 +22,8 @@
 //!   （`call_optional` 的语义）。
 //! - `kiana-interactive` 的 `CustomEditor`（`crates/kiana-interactive/src/components/custom_editor.rs`）
 //!   实现本 trait，并通过 `as_editor_component()` 以 `&mut dyn EditorComponent` 暴露自身。
-//! - 宿主以 `Box<dyn EditorComponent>` 存放替换后的编辑器
-//!   （见 `crates/kiana-interactive/src/interactive_mode/reload.rs` 与 `EditorFactory`）。
+//! - 宿主通过 `kiana_ext_api::ui::EditorFactory` 持有替换编辑器的工厂。
+//!   此处只约定编辑能力，工厂的安装与撤销由扩展宿主管理。
 //!
 //! ## 实现约定
 //!

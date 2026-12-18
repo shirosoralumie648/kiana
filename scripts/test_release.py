@@ -123,6 +123,14 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             release.verify(TAG, SHA, self.dist)
 
+    def test_private_key_does_not_silently_fall_back_to_github(self):
+        release.seal(TAG, SHA, self.dist)
+        os.environ["PRIVATE_KEY"] = "unexpected fixture"
+        with self.assertRaisesRegex(ValueError, "Unexpected private key"):
+            release.verify(TAG, SHA, self.dist, sign=True)
+        self.assertNotIn("PRIVATE_KEY", os.environ)
+        self.assertFalse((self.dist / "manifest.json.sig").exists())
+
     def test_no_unlisted_file_or_changed_installer(self):
         extra = self.dist / "secret.key"
         extra.write_text("must stay out")
@@ -146,7 +154,8 @@ class DistributionTests(unittest.TestCase):
 class PromotionTests(unittest.TestCase):
     def setUp(self):
         context = patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO, "GITHUB_SHA": SHA,
-                                         "GITHUB_REF": "refs/tags/" + TAG, "GITHUB_EVENT_NAME": "push"})
+                                         "GITHUB_REF": "refs/tags/" + TAG, "GITHUB_EVENT_NAME": "push",
+                                         "PLATFORM_SIGNING": "false", "PUBLISH": "false"})
         context.start()
         self.addCleanup(context.stop)
 
@@ -158,6 +167,28 @@ class PromotionTests(unittest.TestCase):
                         dict(row, head_repository={"full_name": "fork/kiana"}),
                         dict(row, head_branch="master"), dict(row, path="other"), dict(row, conclusion="failure")):
             self.assertFalse(ci.trusted_run([invalid], SHA, "release", "release/" + TAG))
+
+    @patch.object(ci, "gh_git_head", return_value=SHA)
+    @patch.object(ci, "tag_commit", return_value=SHA)
+    def test_promotion_reuses_only_unexpired_matching_candidates(self, *_):
+        common = dict(head_sha=SHA, head_repository={"full_name": REPO}, head_branch="release/" + TAG,
+                      conclusion="success", event="push")
+        runs = [dict(common, path=".github/workflows/gate-check.yml", id=21),
+                dict(common, path=".github/workflows/release.yml", id=22)]
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci, "workflow_runs", return_value=runs):
+            output = Path(directory) / "output"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                for signed, expired, expected in (("false", False, "22"), ("false", True, ""), ("true", False, "")):
+                    os.environ["PLATFORM_SIGNING"] = signed
+                    output.write_text("")
+                    artifacts = {"artifacts": [{"name": "release-candidate", "expired": expired}]}
+                    with patch.object(ci, "api", return_value=artifacts):
+                        ci.resolve()
+                    entries = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(entries, dict(sha=SHA, tag=TAG, publish="true", gate="21", candidate=expected))
+                os.environ["PLATFORM_SIGNING"] = "typo"
+                with self.assertRaisesRegex(ValueError, "KIANA_PLATFORM_SIGNING"):
+                    ci.resolve()
 
     @patch.object(ci, "gh_git_head", return_value=SHA)
     @patch.object(ci, "tag_commit", return_value=SHA)
@@ -184,11 +215,36 @@ class PromotionTests(unittest.TestCase):
             with patch.object(ci, "api", side_effect=[[draft], [dict(row, digest="sha256:0")]]):
                 with self.assertRaises(ValueError):
                     ci.publish(TAG, SHA, dist)
+            with patch.object(ci, "api", side_effect=[[draft], [row], [row], dict(draft, body="edited")]):
+                with self.assertRaisesRegex(ValueError, "edited"):
+                    ci.publish(TAG, SHA, dist)
             ref.side_effect = [SHA, "c" * 40]
-            with patch.object(ci, "api", side_effect=[[draft], [row], [row]]):
+            with patch.object(ci, "api", side_effect=[[draft], [row], [row], draft]):
                 with self.assertRaisesRegex(ValueError, "moved"):
                     ci.publish(TAG, SHA, dist)
             command.assert_not_called()
+
+    @patch.object(ci, "gh_git_head", return_value=SHA)
+    @patch.object(ci, "tag_commit", return_value=SHA)
+    @patch.object(ci, "gh")
+    def test_resume_matching_draft_uploads_only_missing_files(self, command, *_):
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            (dist / "CHANGELOG.md").write_text("Notes")
+            (dist / "LICENSE").write_text("Terms")
+            draft = dict(tag_name=TAG, id=31, name=f"Kiana {TAG}", draft=True, prerelease=False,
+                         body=f"Notes\n\n<!-- kiana-release:{SHA} -->")
+            rows = [dict(name=name, digest="sha256:" + checks.sha256(dist / name), state="uploaded")
+                    for name in ("CHANGELOG.md", "LICENSE")]
+            command.return_value = json.dumps(dict(draft=False, tag_name=TAG, html_url="fixture"))
+            with patch.object(ci, "api", side_effect=[[draft], rows[:1], rows, draft]):
+                ci.publish(TAG, SHA, dist)
+            self.assertEqual(command.call_count, 2)
+            upload, publish = command.call_args_list
+            self.assertEqual(upload.args, ("release", "upload", TAG, str(dist / "LICENSE")))
+            self.assertIn(f"repos/{REPO}/releases/31", publish.args)
+            self.assertIn("draft=false", publish.args)
+            self.assertIn("make_latest=true", publish.args)
 
 
 if __name__ == "__main__":

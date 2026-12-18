@@ -35,9 +35,8 @@
 //! - `kiana-coding-agent` 的 SDK 导出面：按 TS `src/index.ts` 的名字重导出
 //!   [`create_codemode_extension`]、[`create_mcp_extension`]、
 //!   [`create_tool_search_extension`] 与相关选项类型（`src/sdk_exports.rs`）。
-//! - `kiana-interactive`：为 Radius provider 写入 MCP 服务器时直接使用 `mcp::config` 的
-//!   `load_mcp_config` / `add_mcp_server_config`（`src/interactive_mode/commands/auth.rs`）。
-//!   该模块不在根部的重导出清单里，但 `pub mod mcp;` 使这个路径成为公开 API。
+//! - `kiana-interactive/src/components/mcp_dialog.rs` 通过 `mcp::config` 加载服务器。
+//!   CLI 添加服务器时由 `mcp/cli.rs` 校验后调用 `add_mcp_server_config`。
 //!
 //! 被调用方（下游）与直接依赖：`kiana-mcp`、`kiana-codemode`、`kiana-ai`、
 //! `kiana-ext-api`、`kiana-tui`、`kiana-tools`、

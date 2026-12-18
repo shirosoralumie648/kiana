@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn footer_distinguishes_export_policy_from_update_status() {
-        const PROBE: &str = "KIANA_FOOTER_POLICY_TEST";
+        const PROBE: &str = "KIANA_TEST_FOOTER_POLICY";
         if let Ok(expected) = std::env::var(PROBE) {
             let settings = SettingsManager::in_memory(Default::default());
             assert!(ops_badge(&settings).contains(&format!("Updates offline · OTLP {expected}")));

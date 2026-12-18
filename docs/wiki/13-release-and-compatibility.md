@@ -74,12 +74,13 @@
 3. **核对两个工作流的结果。** 查看同一 SHA 的两条运行记录。修复问题时在原候选分支增加提交，重新选定 `sha`。本机检查、其他提交的绿灯或 PR 产生的工件都不能替代该提交的 push 验证。
 
    ```bash
-   gh run view "$ci_run" --log-failed
+   gh run watch "$ci_run" --exit-status || exit 1
+   gh run watch "$candidate_run" --exit-status || exit 1
    gh run download "$candidate_run" -n release-candidate -D dist
    python3 scripts/check_release_artifacts.py --dir dist --candidate
    ```
 
-   上述两个运行编号取自上一步的列表。`dist` 应为新目录，避免混入旧包。若两项都成功，再标记刚才核对过的提交。
+   上述两个运行编号取自上一步的列表。失败时用 `gh run view "$ci_run" --log-failed` 查询问题，候选构建失败时换成对应编号。`dist` 应为新目录，避免混入旧包。若两项都成功，再标记刚才核对过的提交。
 
 4. **推送标签。** 把标签精确地指向已验证的 SHA。标签任务重新核对远端引用、仓库、工作流、G0 运行编号、提交与文件树。只复用同仓库、同 SHA、同名候选分支成功 push 产生的有效候选。缺少候选时重新构建，缺少通过的 G0 时停止。
 

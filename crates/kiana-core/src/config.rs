@@ -89,8 +89,8 @@
 //! - `kiana-coding-agent` 的 `package_manager_cli`：`get_self_update_command` /
 //!   `get_self_update_unavailable_instruction` 驱动包管理 CLI 的 update 流程，按
 //!   `SelfUpdateCommand::steps` 逐条执行（有卸载步骤时先卸载旧包名）。
-//! - `kiana-interactive` 的 `interactive_mode::session`：`detect_install_change(None)` 决定
-//!   是否提示“运行期间安装被更新/移除”。
+//! - 宿主可调用 `detect_install_change(None)` 比较包内版本与当前进程版本。
+//!   调用方决定是否通知用户，探测本身不会替换正在运行的程序。
 //! - `kiana-extensions` 的 `virtual_modules`、`kiana-resources`、`kiana-tui::theme` 等：读取
 //!   常量与目录辅助函数。
 //!

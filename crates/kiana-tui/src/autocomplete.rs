@@ -30,9 +30,9 @@
 //!   期间 Editor 会把 provider 从自己的槽位里取出；取消时用令牌通知，应用选中项时则
 //!   直接丢弃该 future 来取回 provider。
 //! - 下游：`fd` 子进程（`tokio::process`）、同步 `std::fs::read_dir`、ICU4X collator。
-//! - 构造方：`kiana-interactive` 的 interactive_mode 用斜杠命令表、会话 cwd 与 `fd` 路径
-//!   构造 [`CombinedAutocompleteProvider`]；`kiana-extensions` 把 JS provider 包装成同一
-//!   trait（本模块不感知 JS）。
+//! - 宿主将斜杠命令表、会话目录和 `fd` 路径传给 [`CombinedAutocompleteProvider`]。
+//!   `kiana-extensions` 通过同一 trait 适配 JS provider。原生会话的文件名索引
+//!   则由 `kiana-coding-agent/src/agent_tui/paths.rs` 管理。
 //!
 //! ## 一次 getSuggestions 的执行流程
 //!

@@ -208,7 +208,7 @@ jobs:
             --certification ci \
             --reviewer-json "$GATE_REVIEWER_JSON" \
             --author-context-id "$GATE_AUTHOR_CONTEXT_ID" \
-            --notes "This record attests that controlled CI automation passed on the checked-out commit/tree. Branch protection and PR reviews enforce independent human code review."
+            --notes "This record covers the automated checks on the checked-out commit and tree. It makes no claim of human approval."
       - name: Re-run the gate checker with the CI record
         run: python3 scripts/check_gate_records.py --require-certified G0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

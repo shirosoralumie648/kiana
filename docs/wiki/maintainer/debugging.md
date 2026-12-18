@@ -34,7 +34,7 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 | 启动即退出 | 参数诊断、认证、模型、信任、端点 | `app/mod.rs` 入口与 `app/bootstrap.rs` 的 `run_main` |
 | 模型请求失败 | 代理、TLS、认证、SSE、超时 | `kiana-ai/src/http/`、`src/api/` |
 | 工具行为异常 | 路径解析、权限/信任、输出截断、沙箱 | `kiana-tools`、`kiana-extensions::builtins` |
-| TUI 花屏/输入异常 | 终端能力、备用屏、resize、转义序列 | `kiana-tui`、`kiana-interactive` |
+| TUI 花屏/输入异常 | 终端能力、备用屏、resize、转义序列 | [终端输入与帧](../../../crates/kiana-coding-agent/src/terminal_ui/mod.rs)、`kiana-tui` |
 | 扩展加载失败 | `ExtensionHost` 生命周期、loader、JS 栈 | `kiana-extensions` |
 | 会话丢失/格式错误 | JSONL 写入、键序、cwd、迁移 | `kiana-session-core` |
 | 卡死/不返回 | 事件流未 end、取消未传播、锁重入 | `agent_loop.rs`、`local` set |
@@ -134,14 +134,11 @@ cargo test -p kiana-ai --test <相关测试> -- --nocapture
 
 ## 7. TUI 问题
 
-- **非 TTY**：print/json/rpc 模式不初始化 TUI；若在管道里跑 interactive 会异常。
-- **终端能力**：颜色、超链接、图片协议、剪贴板都有环境变量覆盖
-  （见[架构参考](../reference/ARCHITECTURE.md) §4.5 的终端行为变量）。
-- 默认在主屏渲染。`--tui-mode fullscreen` 使用 `alt_screen.rs` 的备用屏。异常退出后终端未恢复时运行 `reset`。
-- **panic**：交互模式安装了自己的 panic 钩子（`interactive_mode/lifecycle.rs`），
-  会尽量恢复终端并写崩溃日志。
-- **崩溃日志**：`~/.kiana/agent/crashes.json`（`kiana_resources::crash_log::crash_log_path`），
-  最多保留 5 条、7 天有效；`/bug` 会读取并附加。
+1. 先检查是否重定向了标准输入或输出。打印、JSON 和 RPC 模式不启动 TUI。临时终端使用逐行输入。
+2. 以相同参数分别尝试 `--tui-mode regular` 和 `--tui-mode fullscreen`。Agent 默认普通屏，Work 默认全屏。记录 `TERM`、`COLORTERM`、终端尺寸和是否经过 tmux 或 SSH，避免附上整个环境变量表。
+3. 点击异常时查看[鼠标解析](../../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs)和对应视图的 `pointer.rs`。先缩放窗口再复现一次，区分命中区域过期和输入事件未送达。
+4. 正常退出由 [`Screen::drop`](../../../crates/kiana-coding-agent/src/terminal_ui/frame.rs) 关闭鼠标、恢复光标和屏幕模式，并停止终端。强制终止进程可能跳过清理。在 Unix 终端执行 `reset` 可恢复显示。
+5. 排查崩溃时可用 `RUST_BACKTRACE=1` 在本地复现，分享前移除用户名、路径、提示词和凭据。仅当宿主调用过 [crash_log](../../../crates/kiana-resources/src/crash_log.rs) 的记录接口时，才会有相应的 `crashes.json`。不要把缺少记录当作没有崩溃的证据。
 
 ---
 
@@ -149,7 +146,7 @@ cargo test -p kiana-ai --test <相关测试> -- --nocapture
 
 1. 确认 `ExtensionHost` 已创建且存活（见 §4）；
 2. 看加载器错误：TS 路径解析、去类型、CJS 转换、虚拟模块；
-3. JS 异常会带 JS 栈；`kiana-interactive` 会尝试把栈映射回扩展源码；
+3. JS 异常先保留脱敏后的栈与扩展入口文件名，核对实际加载的路径和版本。
 4. 事件顺序：扩展的 `on(...)` 回调与代理事件同线程分发；如果事件“丢了”，先确认
    扩展是否在加载完成前注册、是否被 `dispose` 取消；
 5. 关闭：扩展运行时在 Drop 时显式关闭；不要在回调里 `tokio::spawn` 持有 JS 值。

@@ -59,6 +59,8 @@ def resolve() -> None:
         require(ref.startswith("refs/heads/release/v"), "Choose a release/v* branch or a v* tag")
         tag = ref.removeprefix("refs/heads/release/")
     version(tag)
+    platform_signing = os.environ.get("PLATFORM_SIGNING", "false")
+    require(platform_signing in ("true", "false"), "KIANA_PLATFORM_SIGNING must be true or false")
     requested = os.environ.get("PUBLISH", "false") == "true"
     require(not requested or ref == "refs/tags/" + tag, "Publishing requires running on the exact tag")
     publish = requested or (ref.startswith("refs/tags/") and os.environ["GITHUB_EVENT_NAME"] == "push")
@@ -68,7 +70,7 @@ def resolve() -> None:
         runs = workflow_runs(sha)
         gate = trusted_run(runs, sha, "gate-check")
         require(bool(gate), f"No successful gate-check push for {sha}. Run CI on this commit first.")
-        if os.environ.get("PLATFORM_SIGNING") != "true":
+        if platform_signing == "false":
             candidate = trusted_run(runs, sha, "release", f"release/{tag}")
             if candidate:
                 entries = api(f"actions/runs/{candidate}/artifacts?per_page=100")["artifacts"]
@@ -125,14 +127,21 @@ def publish(tag: str, sha: str, dist: Path) -> None:
         matching = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
     require(len(matching) == 1, "Cannot find the new draft")
     release = matching[0]
-    require(release["draft"] and release["name"] == title and release["prerelease"] == ("-" in tag)
-            and (release["body"] or "").replace("\r\n", "\n").strip() == notes,
-            "Release is public or the draft was edited. Inspect it before retrying.")
+
+    def check_draft(current: dict) -> None:
+        require(current["draft"] and current["id"] == release["id"] and current["tag_name"] == tag
+                and current["name"] == title and current["prerelease"] == ("-" in tag)
+                and (current["body"] or "").replace("\r\n", "\n").strip() == notes,
+                "Release is public or the draft was edited. Inspect it before retrying.")
+
+    check_draft(release)
     endpoint = f"releases/{release['id']}/assets?per_page=100"
     missing = missing_assets(api(endpoint), dist)
     if missing:
         gh("release", "upload", tag, *(str(dist / name) for name in missing))
     require(not missing_assets(api(endpoint), dist), "GitHub did not receive every asset")
+    # A maintainer may have edited the release while the large archives were uploading.
+    check_draft(api(f"releases/{release['id']}"))
     require(tag_commit(tag) == sha, "Release tag moved during upload")
     # Patch the exact draft we inspected, not another draft sharing its tag.
     result = json.loads(gh("api", "-X", "PATCH",

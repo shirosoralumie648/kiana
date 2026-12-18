@@ -58,13 +58,12 @@
 //! - 写入失败最终由 [`ClipboardUnavailableError`] 给出按环境定制的可操作提示；
 //!   [`read_clipboard_text`] 则把一切失败压成 `None`。
 //! - 「没有文件路径」与「原生读取失败」在公开版 [`read_clipboard_file_paths`] 中不可区分；
-//!   需要区分的调用方（`kiana-interactive` 的粘贴处理）使用注入版，后者用 `Err` 保留拒绝。
+//!   需要区分时使用注入版，后者用 `Err` 保留读取失败。
 //!
 //! # 注意事项
 //!
-//! - 注入项全部带 `#[doc(hidden)]`：它们服务于 `crates/kiana-core/tests/*` 与
-//!   `kiana-interactive` 的粘贴输入（`interactive_mode/input.rs` 用
-//!   `ClipboardTestIo::from_process()` 构造读取源），不是稳定 API。
+//! - `#[doc(hidden)]` 注入项供 `crates/kiana-core/tests/` 模拟进程和平台。
+//!   使用注入路径时不要再隐式读取系统剪贴板，以免测试依赖本机状态。
 //! - WSL 的 PowerShell 通路会写一个 `mode(0o600)` 临时文件再删除；文件名含随机 UUID，
 //!   每次调用独立。用文件而不是 stdin，是因为 PowerShell 的 stdin 会按控制台代码页解码。
 //! - 剪贴板读写相关的公开函数是 `async fn`，内部使用 `tokio::process` 与

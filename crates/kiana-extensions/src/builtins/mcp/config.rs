@@ -40,8 +40,8 @@
 //!   [`load_mcp_config`] 取得合并结果，其中 `list` 把 `errors` 非空当作命令失败。
 //! - [`crate::builtins::mcp::index`]：`session_start` 用 [`load_mcp_config`] 载入条目，`/mcp` 的保存
 //!   动作按 `override_ ?? source` 选择文件后调用 [`update_mcp_server_config`]。
-//! - `kiana-interactive`（`interactive_mode/commands/auth.rs`）：Radius 授权时用
-//!   [`load_mcp_config`]/[`add_mcp_server_config`] 把服务器写进全局 `mcp.json`。
+//! - `kiana-interactive/src/components/mcp_dialog.rs` 通过 [`load_mcp_config`]
+//!   读取合并结果，对话框与 CLI 应使用相同的来源优先级。
 //! - `tests/mcp_config.rs`：锁定错误文案、条目顺序与重写后的字节。
 //!
 //! # 读取流程（[`load_mcp_config`]）

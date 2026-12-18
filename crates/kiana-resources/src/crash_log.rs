@@ -8,12 +8,12 @@
 //!
 //! # 这个模块解决什么问题
 //!
-//! 交互进程（`kiana-interactive`）在未捕获异常或致命错误时必须立即退出，用户来不及描述现场。
-//! 这里把崩溃摘要追加到 agent 目录下的 `crashes.json`，下次启动时由 `InteractiveMode::run`
-//! 调用 [`take_unnotified_crash`] 提示用户运行 `/bug`；`/bug` 的 diagnostics 收集会带上该文件
-//! （`kiana_resources::bug_report` 中的 `collect_bug_report_diagnostics`），报告写入会话成功
-//! 且诊断里确有崩溃记录时，由 `kiana-interactive` 调用 [`clear_crash_log`] 删除。没有这个文件，
-//! 进程重启后就找不到上次崩溃的摘要（stderr 上的输出已随终端滚走）。
+//! 宿主需要在下次启动后追溯故障时，可用 [`record_crash`] 将摘要追加到
+//! agent 目录的 `crashes.json`。本模块不会自行安装 panic 钩子。
+//!
+//! [`take_unnotified_crash`] 会写回通知标记，查看日志应调用只读的 [`read_crash_log`]。
+//! 读取与清理分开，宿主确认诊断信息已保存后才能调用 [`clear_crash_log`]。
+//! 文件缺失既可能表示从未记录，也可能表示故障发生在记录之前。
 //!
 //! # 文件格式与不变量
 //!

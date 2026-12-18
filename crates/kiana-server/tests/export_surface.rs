@@ -13,8 +13,8 @@
 //!
 //! 刻意不在 `index` 里的名字：`RpcSlashCommand`、`RpcCommandType`、
 //! `to_json_event`、`serialize_json_line`、`attach_jsonl_line_reader`；它们只在 crate 根
-//! 可用。`InteractiveMode` / `InteractiveModeOptions` 属 `kiana-interactive`，本 crate 不依赖
-//! TUI 子树，因此也不在 `index` 里（spec §2.1 的依赖副作用说明）。
+//! 可用。旧 TS 入口里的 `InteractiveMode` 和 `InteractiveModeOptions` 属于交互层。
+//! 本测试只核对 RPC 导出面，原生终端由 `kiana-coding-agent` 分派。
 
 #![allow(non_snake_case)]
 

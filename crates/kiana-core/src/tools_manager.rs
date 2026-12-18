@@ -87,8 +87,7 @@
 //!   future 中止，但不会运行 `download_tool` 的清理代码，可能留下未下载完的归档。
 //! - 下载与解压混用异步 IO（`reqwest`/`tokio::fs`）和同步 IO（`std::fs`、
 //!   `std::process::Command`）。同步调用会阻塞当前运行时线程直到完成（对齐 TS 的同步
-//!   `fs`/`child_process` API）；调用点主要在启动期（`kiana-interactive` 的
-//!   `interactive_mode` 第 8 步）与首次使用搜索工具时。
+//!   `fs`/`child_process` API）。搜索工具需要在探测可用命令后再启动子进程。
 //! - `download_tool` 对同一工具的并发调用没有互斥：它们写同一个归档路径和最终二进制路径
 //!   （TS 相同）；`extract_tmp_*` 的唯一目录名只解决 fd 与 rg 之间的竞争。
 //! - 返回给调用方的路径经过 `to_string_lossy`（`get_tool_path_with` / `download_tool`），
@@ -314,9 +313,9 @@ fn host_arch() -> String {
 /// 只要进程能启动（无论退出码）`result.error` 就是 undefined → 存在。
 ///
 /// 探测子进程继承当前进程的环境与 PATH，stdin/stdout/stderr 全部指向空设备（不读取、不转发
-/// 输出）；`.status()` 同步等待子进程退出，没有超时。与 `spawnSync` 一样，它不是只在启动期
-/// 运行：`kiana-interactive` 的 `interactive_mode` 启动时，以及 `kiana-tools` 的 `find`/`grep`
-/// 每次执行（经 [`ensure_tool_without_status`] → `get_tool_path_with`）时都会走这里探测 PATH。
+/// 输出）。`.status()` 同步等待子进程退出且没有超时。`kiana-tools` 中的
+/// `find` 和 `grep` 通过 [`ensure_tool_without_status`] 探测工具路径，
+/// 因此不要在每次终端重绘时调用此函数。
 fn default_command_exists(command: &str) -> bool {
     Command::new(command)
         .arg("--version")
@@ -341,9 +340,8 @@ pub enum ToolStatusKind {
 /// TS 的字段名是 `type`；`type` 在 Rust 里是关键字，因此用 [`ToolStatus::kind`]
 /// （文档注明对应关系）。
 ///
-/// `message` 是逐字契约（`ensure_tool` 生成的 info/warning 文本保持固定），本类型不负责
-/// 展示格式。下游 `kiana-interactive` 的 `show_managed_tool_status` 会给 `Warning` 加
-/// `Warning: ` 前缀并使用警告色，`Info` 用暗色。
+/// `message` 保留调用方可直接展示的原文。宿主需要突出显示警告时应根据
+/// 等级选择样式，不要通过匹配消息前缀判断严重性。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolStatus {
     /// 对应 TS 的 `type` 字段。

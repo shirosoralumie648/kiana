@@ -1,8 +1,8 @@
 //! `test/model-selector.test.ts`、`test/scoped-models-selector.test.ts` 与
 //! 回归测试 3217 / 6949 / 6999 / 7153 / 7209 的**选择器级**断言。
 //!
-//! 命令级 / `InteractiveMode` 级断言见 `im-commands` 单元（`showModelSelector` /
-//! `showModelsSelector` 的接线）；本文件只覆盖组件本身。
+//! 本文件测试可复用的选择器组件。原生会话和 Work 工作台的模型发现、
+//! 刷新与点击切换由 `scripts/test_model_catalog.py` 驱动真实 CLI 验证。
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

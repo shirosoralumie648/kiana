@@ -12,11 +12,12 @@
 //!
 //! # 在启动流程中的位置
 //!
-//! 生产调用方只有 [`crate::app::main`]：启动第 17 步同步执行 [`run_migrations`]（在创建
-//! 启动设置与 session/runtime 之前），第 36 步在 Interactive 模式下把
-//! `deprecation_warnings` 交给 [`show_deprecation_warnings`] 展示并等待一次按键；
-//! `migrated_auth_providers` 原样传入 `InteractiveModeOptions::migrated_providers`
-//! （见 `crates/kiana-coding-agent/src/app.rs`）。
+//! `app/startup_session.rs` 在确认项目信任前只迁移全局数据。
+//! 禁用配置或不允许改写旧凭据时，跳过认证迁移，仍会迁移会话与工具目录。
+//!
+//! `app/modes.rs` 在交互模式下合并全局警告与受信任项目的弃用警告，
+//! 再调用 [`show_deprecation_warnings`]。`migrated_auth_providers` 供调用方
+//! 核对迁移结果，不能据此判断凭据是否仍然有效。
 //!
 //! # 执行流程与失败语义
 //!

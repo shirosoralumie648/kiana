@@ -127,10 +127,9 @@ pub use crate::wrapper::{wrap_registered_tool, wrap_registered_tools};
 // （shutdown）的字段里。公开面要求 TS 的 6 个类型（5 个 handler + 监听器）都可用，
 // 因此这里补齐缺的 5 个；签名与 `kiana-ext-api` 的字段类型逐字一致，可以直接赋值。
 //
-// 类型形状有两条约束：闭包对象本身是 `Send + Sync`（可以跨线程持有），但返回的
-// `LocalBoxFuture` 不是 `Send`。TUI 实现（如 kiana-interactive 的 `InteractiveMode`）
-// 在异步体里借用线程本地的 `Rc` 状态，因此只能在驱动器所在线程上 poll，不能
-// `tokio::spawn` 到多线程运行时。
+// 闭包本身是 `Send + Sync`，返回的 `LocalBoxFuture` 可以借用线程本地的 `Rc`。
+// 在驱动器所在线程上轮询 future。跨线程传递闭包的能力不适用于已经创建的
+// future，因此无法将它交给多线程运行时的 `tokio::spawn`。
 
 use std::sync::Arc;
 

@@ -334,6 +334,42 @@ fn telemetry_empty_overrides_settings() {
 }
 
 #[test]
+fn terminal_launch_settings_are_process_only() {
+    use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
+    use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};
+
+    let names = [
+        "KIANA_CODEX_BIN",
+        "KIANA_TERMINAL_CLIENT",
+        "KIANA_TUI_MOUSE",
+        "KIANA_UI_APP",
+        "KIANA_UI_TOKEN",
+    ];
+    assert!(resolve_alias("KIANA_UI_TOKEN").unwrap().secret);
+    // Include a case variant to exercise the Windows path on every host.
+    let mut env = serde_json::json!({});
+    for name in names {
+        env[name.to_ascii_lowercase()] = serde_json::json!("synthetic-value");
+    }
+    for source in ConfigLayerSource::ALL {
+        let mut layers = ConfigLayers::new();
+        layers.push(ConfigLayer::new(source, serde_json::json!({"env": env})));
+        let effective = EffectiveEnv::from_layers(
+            &layers,
+            Some(ConfigLayerSource::User),
+            &EnvSnapshot::default(),
+        );
+        assert!(effective.child_env().is_empty());
+        assert!(effective.auth_overlay().is_empty());
+        assert_eq!(effective.diagnostics().len(), names.len());
+        for diagnostic in effective.diagnostics() {
+            assert!(diagnostic.message.contains("process environment"));
+            assert!(!diagnostic.message.contains("synthetic-value"));
+        }
+    }
+}
+
+#[test]
 fn settings_cannot_set_b_class() {
     use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
     use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers};

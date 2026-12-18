@@ -218,6 +218,7 @@ def verify(tag: str, sha: str, dist: Path, *, sign: bool = False) -> None:
     # Never pass the private key to child processes or sign an unchecked manifest.
     private = os.environ.pop("PRIVATE_KEY", "")
     key_id, public = signing_keys()
+    require(not private or (sign and key_id), "Unexpected private key for this operation or signing policy")
     require(artifacts.read_json(dist / "manifest.json") == expected_manifest(tag, sha, dist),
             "Release manifest does not match the expected tag, commit, signing policy or assets")
     if sign:

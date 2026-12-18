@@ -2285,8 +2285,8 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 
 | crate | 版本 | 工作区设置 |
 |---|---|---|
-| `serde` | 1.0.229 | `derive`, `rc` |
-| `serde_json` | 1.0.154 | `preserve_order`, `raw_value` |
+| `serde` | 1.0.230 | `derive`, `rc` |
+| `serde_json` | 1.0.157 | `preserve_order`, `raw_value` |
 | `indexmap` | 2.14.2 | `serde` |
 | `ryu` | 1.0.20 | — |
 | `num-bigint` | 0.4.6 | — |
@@ -2296,7 +2296,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `unicode-normalization` | 0.1.26 | — |
 | `encoding_rs` | 0.8.42 | — |
 | `percent-encoding` | 2.3.2 | — |
-| `url` | 2.5.8 | — |
+| `url` | 2.5.9 | — |
 | `base64` | 0.23.1 | — |
 | `hex` | 0.4.3 | — |
 | `mime` | 0.3.17 | — |
@@ -2307,7 +2307,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `getrandom` | 0.4.3 | — |
 | `regex` | 1.13.1 | — |
 | `fancy-regex` | 0.16.2 | — |
-| `pulldown-cmark` | 0.13.5 | `default-features = false` |
+| `pulldown-cmark` | 0.13.6 | `default-features = false` |
 | `regress` | 0.10.4 | — |
 | `glob` | 0.3.3 | — |
 | `globset` | 0.4.20 | — |
@@ -2338,7 +2338,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `chrono` | 0.4.45 | — |
 | `chrono-tz` | 0.10.4 | — |
 | `errno` | 0.3.14 | — |
-| `rustix` | 1.1.5 | — |
+| `rustix` | 1.1.6 | — |
 | `x11rb` | 0.14.0 | — |
 | `objc2` | 0.6.5 | — |
 | `objc2-foundation` | 0.3.2 | — |
@@ -2353,7 +2353,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `tokio-tungstenite` | 0.30.0 | `rustls-tls-native-roots` |
 | `flate2` | 1.1.10 | — |
 | `crc32fast` | 1.5.0 | — |
-| `zstd` | 0.14.3 | — |
+| `zstd` | 0.14.5 | — |
 | `image` | 0.25.10 | — |
 | `kamadak-exif` | 0.6.1 | — |
 | `photon-rs` | 0.3.3 | `default-features = false` |
@@ -2366,7 +2366,7 @@ TS 侧由 `bun build --compile` 打包的 `image-resize-worker` 和 `codemode/wo
 | `oxc_codegen` | 0.155.0 | — |
 | `oxc_span` | 0.155.0 | — |
 | `oxc_resolver` | 11.24.3 | — |
-| `wasmtime` | 50.0.0 | — |
+| `wasmtime` | 50.0.5 | — |
 | `icu_decimal` | 2.4.0 | `default-features = false`, `compiled_data`, `alloc` |
 | `icu_datetime` | 2.4.0 | `default-features = false`, `compiled_data` |
 | `icu_time` | 2.4.0 | `default-features = false`, `compiled_data` |

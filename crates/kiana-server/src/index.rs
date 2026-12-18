@@ -1,10 +1,10 @@
 //! `modes/index.ts` 再导出面（spec §2.1、§2.9、§5.4）。
 //!
 //! TS 的 `modes/index.ts` 是纯再导出入口（16 行，无运行时代码），共 **15** 个名字。
-//! 本 crate 只负责其中 **13** 个非交互名字；两个交互模式名字
-//! `InteractiveMode` / `InteractiveModeOptions` 属于 `kiana-interactive` crate
-//! （TS 的 `modes/index.ts` 顶部有值再导出，会把整个 TUI 子树拖进 RPC 二进制；
-//! spec §2.1 明确要求 Rust 侧按 crate 拆分，因此这里**故意不导出**）。
+//! 本 crate 导出其中 13 个非交互名字。原 TS 入口中的 `InteractiveMode` 和
+//! `InteractiveModeOptions` 不在 Rust 协议层重导出。原生终端的分派见
+//! `kiana-coding-agent/src/app/modes/interactive.rs`。这里保持单向依赖，
+//! 让不启动终端的 RPC 宿主也能独立使用这些协议类型。
 //!
 //! | TS 名字 | Rust 名字 |
 //! |---|---|

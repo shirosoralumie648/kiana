@@ -6,8 +6,8 @@
 //! 本组件把任意文本压成一行内容：只取首个 `\n` 之前的内容，按可用宽度截断（带省略号），
 //! 并把内容行补白到 `width` 列（留白过宽时的例外见下方“注意事项”）。它适合作为单行行式
 //! 组件放进按行排列的容器（`Container`、[`crate::components::v_stack::VStack`] 等）；
-//! 仓库内的调用方见 `kiana-interactive` 的登录对话框、选择器与状态提示行
-//! （`login_dialog.rs`、`oauth_selector.rs`、`interactive_mode/render.rs`）。
+//! `kiana-interactive` 的登录对话框和 OAuth 选择器会使用此组件。
+//! 原生会话视图的布局见 `kiana-coding-agent/src/agent_tui/render.rs`。
 //!
 //! # 职责边界
 //! - 只做展示：不处理键盘输入（[`crate::tui::Component::handles_input`] 返回 false），

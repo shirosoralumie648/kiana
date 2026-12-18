@@ -24,8 +24,8 @@ const MAX_CACHE_ENTRIES: usize = 32;
 const MAX_RECORD: usize = HEADER_LEN + MAX_METADATA + MAX_PAYLOAD + 32;
 const SECRET_FILE: &str = "codemode-cache.key";
 const NATIVE_ABI: u16 = 1;
-// Keep the native cache key aligned with the Cranelift release resolved in Cargo.lock.
-const CRANELIFT_VERSION: &str = "0.137.0";
+// A compiler patch changes native code even when the Wasm bytes and cache format are unchanged.
+const CRANELIFT_VERSION: &str = "0.137.5";
 
 pub(super) struct DiskCache {
     path: PathBuf,

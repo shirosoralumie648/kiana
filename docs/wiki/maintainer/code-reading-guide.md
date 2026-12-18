@@ -1,10 +1,6 @@
 # 理解指南：按什么顺序读、每个 crate 看什么
 
-> 本文是 [START_HERE.md](onboarding.md) 之后的地图。它不重复架构细节，而是回答：
-> **“我现在要理解 X，应该按什么顺序打开哪些文件？”**
->
-> 所有路径都相对于仓库根。每个 crate 的小节包含：一句话职责、推荐阅读顺序、
-> 读完后应该能回答的问题、以及最容易踩的坑。
+> 读过[开发入门](onboarding.md)后，可以按下面的路径追踪一次实际请求。每节的文件名相对于该 crate 的 `src/`，跨 crate 的路径从仓库根目录开始。
 
 ---
 
@@ -18,7 +14,7 @@
 | **扩展链** | ext-api → extensions → resources 与 codemode | 想写或改 TypeScript 扩展 |
 | **Work 与远端执行** | WorkEngine → 工作流与检查点，tools::remote → env | 想理解会话、Work 同步和远端执行 |
 
-每条主线都从 `START_HERE.md` 的心智模型开始。SDK 宿主工具、ACP、Cloud Mesh Sync、
+SDK 宿主工具、ACP、Cloud Mesh Sync、
 Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECTURE_OVERVIEW.md#七项原生能力)。
 
 ---
@@ -217,12 +213,17 @@ Cedar / OAP 与网关池等入口见 [七项原生能力](../reference/ARCHITECT
 - **坑**：没有 main；宿主必须循环调用 `poll_input`/`poll_timers`/`poll_resize`；
   单线程非 `Send`，不要给组件树加锁。
 
-### `kiana-interactive`
+### 原生终端与 `kiana-interactive`
 
-- **职责**：交互模式状态机、组件、命令、会话分享、模型刷新。
-- **顺序**：`lib.rs` → `interactive_mode.rs` 模块文档 → `interactive_mode/` 的
-  `lifecycle`/`events`/`commands` → `components/` → `tui_renderer.rs`。
-- **读完应能回答**：交互模式的事件循环？命令如何分发？崩溃如何恢复终端？
+从 [CLI 的交互分派](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs)开始。先确认启动参数、会话焦点和授权目录，再追到相应的事件循环。
+
+| 想理解的行为 | 顺序 | 需要保持的约束 |
+| --- | --- | --- |
+| Agent 发送消息、排队和插话 | [会话输入](../../../crates/kiana-coding-agent/src/agent_tui/composer.rs) → [RPC](../../../crates/kiana-coding-agent/src/terminal_ui/rpc.rs) → [回合事件](../../../crates/kiana-coding-agent/src/terminal_ui/events.rs) | 收到最后一段正文后，工具或审批仍可能占用本轮 |
+| Work 首页、切换对话和项目派工 | [工作台](../../../crates/kiana-coding-agent/src/app/work_tui/mod.rs) → [对话](../../../crates/kiana-coding-agent/src/app/work_tui/reply.rs) → [团队管理](../16-work-teams.md) | 草稿属于对话，切换页面不能给工作台增加项目目录权限 |
+| 按键、点击与退出 | [公共输入](../../../crates/kiana-coding-agent/src/terminal_ui/mod.rs) → [鼠标命中](../../../crates/kiana-coding-agent/src/terminal_ui/mouse.rs) → [终端帧](../../../crates/kiana-coding-agent/src/terminal_ui/frame.rs) | 终端帧负责恢复光标、鼠标和屏幕模式 |
+
+[`kiana-interactive`](../../../crates/kiana-interactive/src/lib.rs) 提供独立的 CLI 选择器、扩展组件和 SDK 渲染辅助。改会话选择器时从 `components/` 找组件，改外部编辑器时看 `external_editor.rs`。两种原生终端的完整职责见[终端界面](../09-terminal-ui.md)。
 
 ### `kiana-server`
 

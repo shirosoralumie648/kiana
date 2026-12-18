@@ -90,10 +90,10 @@ main()
 | `AppMode` | 调用 | 说明 |
 |---|---|---|
 | `Rpc` | `run_rpc_mode(runtime, global_raw_stdout())` | 行协议 JSON-RPC |
-| `Interactive` | `InteractiveMode::new(...).run()` | 主屏 TUI，可用 `--tui-mode fullscreen` 切到备用屏 |
-| `Print` / `Json` | `run_print_mode(...)` | 单次执行 / 逐行 JSON |
+| `Interactive` | [`run_interactive_mode`](../../../crates/kiana-coding-agent/src/app/modes/interactive.rs) | Agent 默认普通屏，Work 默认全屏。显式的 `--tui-mode` 和用户设置优先 |
+| `Print` / `Json` | `run_headless_mode` | 单次执行 / 逐行 JSON |
 
-RPC 模式在分发前还会后台刷新模型目录（15 秒超时），不阻塞启动。
+[应用分派](../../../crates/kiana-coding-agent/src/app/modes/application.rs)先恢复 Agent 或 Work 焦点，再选择处理器。临时交互会话走 `ephemeral_terminal`，临时 RPC 走 `ephemeral_rpc`。Work 首页在没有初始消息和图片时可直接进入个人工作台。已选中具体工作时，启动会保留焦点，详见[终端界面](../09-terminal-ui.md)。
 
 ---
 
@@ -242,7 +242,8 @@ run_agent_loop
 
 不同前端的消费方式：
 
-- **interactive**：`kiana-interactive` 订阅事件，驱动 TUI 重绘、工具面板、状态行；
+- **会话视图**经[事件适配](../../../crates/kiana-coding-agent/src/terminal_ui/events.rs)关联工具、回合和审批请求，再由 `agent_tui` 重绘。
+- **个人工作台**经 [DeskClient](../../../crates/kiana-server/src/daemon/desk/local.rs) 和 Office 查询或修改团队状态。前端只保留导航、草稿和选中项。
 - **print**：只关心最终 assistant 文本与退出码；
 - **json**：每个事件编码成一行 JSON（键序走 `kiana-json`）；
 - **rpc**：把事件包装成协议消息，并处理 stdout 背压。

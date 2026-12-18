@@ -322,6 +322,13 @@ cargo test --locked --offline -p kiana-coding-agent --lib --test args --test doc
 
 </details>
 
+## 文档、注释与发行前检查
+
+- 调整 Wiki 或 README 后运行 `python3 scripts/check_architecture.py --check-docs`。它离线核对本地链接、Markdown 标题和显式锚点，跳过代码块和外部网址。链接到同名小节时，第二个标题使用 `-1` 后缀。改名后也要核对其他页面的入口。
+- 只改注释时，先按[注释规范](maintainer/comment-standards.md)保存原文件，再用 `scripts/check_comment_only_diff.py` 比较代码。文档链接还需用 `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` 检查。
+- 升级 Wasmtime 后，核对 [Cargo.lock](../../Cargo.lock) 中的 `cranelift-codegen` 与[本机代码缓存指纹](../../crates/kiana-codemode/src/wasm/disk_cache.rs)。即使输入的 Wasm 字节未变，编译器补丁也可能改变生成的原生代码。Linux 上运行 `cargo test --locked -p kiana-codemode --lib wasm::disk_cache` 验证。
+- 变更版本、安装脚本或发布流水线后，按[候选构建、验证和发布](13-release-and-compatibility.md)的顺序操作。候选包可以先下载验收，标签只指向通过检查的提交。
+
 ## 按改动选择验证层
 
 | 改动类型 | 至少核对 |

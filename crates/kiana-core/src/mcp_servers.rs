@@ -50,8 +50,8 @@
 //! - `kiana-ext-api`：`ExtensionRuntimeState` 内嵌 [`McpServerRegistry`]
 //!   （`crates/kiana-ext-api/src/types.rs`）；`McpServersChangeEvent` 反序列化时调用
 //!   [`validate_mcp_server_config`]（`crates/kiana-ext-api/src/events.rs`）。
-//! - `kiana-interactive`：`/login` 的 auth 命令直接构造 `McpAuthConfig`/`McpHttpServerConfig`
-//!   （`crates/kiana-interactive/src/interactive_mode/commands/auth.rs`）。
+//! - `kiana-extensions/src/builtins/mcp/cli.rs` 将命令行参数转换为服务器配置。
+//!   配置的读写和来源合并由同目录下的 `config.rs` 负责。
 //!
 //! # 一次校验的执行流程
 //!

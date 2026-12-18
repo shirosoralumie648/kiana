@@ -181,6 +181,8 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_CODEMODE_MAX_TIMEOUT_MS", EnvClass::B).with_default("300000"),
     fallback("KIANA_CODEMODE_MAX_WORKERS", None).with_default("2"),
     EnvVarSpec::new("KIANA_CODEMODE_WARM_CACHE_PROBE", EnvClass::Internal),
+    // Only the launching process may select the executable that receives the UI token.
+    EnvVarSpec::new("KIANA_CODEX_BIN", EnvClass::B),
     EnvVarSpec::new("KIANA_CODING_AGENT", EnvClass::Internal),
     fallback("KIANA_CODING_AGENT_DIR", None),
     fallback("KIANA_CODING_AGENT_SESSION_DIR", None),
@@ -265,12 +267,18 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_STARTUP_BENCHMARK", EnvClass::Internal),
     EnvVarSpec::new("KIANA_TELEMETRY", EnvClass::B)
         .with_settings_key(Some("enableInstallTelemetry")),
+    EnvVarSpec::new("KIANA_TERMINAL_CLIENT", EnvClass::B),
     EnvVarSpec::new("KIANA_TIMING", EnvClass::Internal),
     fallback("KIANA_TRUE_COLOR", None),
     EnvVarSpec::new("KIANA_TUI_DEBUG", EnvClass::B),
     EnvVarSpec::new("KIANA_TUI_DEBUG_REDRAW", EnvClass::B),
     EnvVarSpec::new("KIANA_TUI_ESC_TIMEOUT", EnvClass::Internal),
+    EnvVarSpec::new("KIANA_TUI_MOUSE", EnvClass::B),
     EnvVarSpec::new("KIANA_TUI_WRITE_LOG", EnvClass::Internal),
+    // The local bridge supplies both per launch. Ignore settings.env in every layer,
+    // including user settings, and redact the one-session bearer token in diagnostics.
+    EnvVarSpec::new("KIANA_UI_APP", EnvClass::B),
+    EnvVarSpec::new("KIANA_UI_TOKEN", EnvClass::B).with_secret(),
     EnvVarSpec::new("KIANA_USER_AGENT_RE", EnvClass::Internal).without_wiring(),
     credential("KIMI_API_KEY"),
     credential("KIMI_CODE_OAUTH_HOST"),

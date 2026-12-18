@@ -15,9 +15,9 @@ This product includes software derived from:
 
 The historical TypeScript implementation is kept only as a porting reference and is
 not a long-term compatibility target (see
-docs/wiki/decisions/ADR-015-KIANA-NATIVE-PI-EXIT.md). Third-party projects
-under reference_project/ are not vendored into the shipped binaries; their licenses
-remain with their respective copyright holders.
+docs/wiki/decisions/ADR-015-KIANA-NATIVE-PI-EXIT.md). Developer checkouts under
+reference_project/ are excluded from release archives. The optional compatibility
+client described below is built from a separately verified upstream revision.
 
 Additional third-party components and design references
 
@@ -45,8 +45,12 @@ removed native desktop prototype. They do not describe current runtime dependenc
 
 - OpenAI Codex CLI (https://github.com/openai/codex)
   Copyright 2025 OpenAI
-  Licensed under the Apache License 2.0. Design reference for TUI ExecCell and
-  BottomPane interactions and agent collaboration contracts.
+  Licensed under the Apache License 2.0. Native Kiana archives include a separate
+  compatibility executable named kiana-codex. Its source revision, license and
+  upstream notices accompany the binary in CODEX-REVISION, CODEX-LICENSE and
+  CODEX-NOTICE. The release build disables the upstream feedback endpoint in
+  codex-rs/feedback/src/lib.rs. See scripts/build_codex_ui.py for the exact change.
+  Source checkouts include the pinned TUI and notices in third_party/codex/.
 
 - Orca (https://github.com/stablyai/orca)
   Copyright (c) 2026 Lovecast Inc.

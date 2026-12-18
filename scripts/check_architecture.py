@@ -920,27 +920,63 @@ def _layer_errors(root: Path, members: list[WorkspaceMember]) -> Iterator[str]:
                 yield f"{relative}: missing layer for {name}"
 
 
+def _guide_lines(path: Path) -> Iterator[tuple[int, str]]:
+    """Keep real source line numbers while skipping fenced examples."""
+    fence = None
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if marker := re.match(r"^\s*(```+|~~~+)", line):
+            if fence is None:
+                fence = marker[1]
+            elif marker[1].startswith(fence):
+                fence = None
+            continue
+        if not fence:
+            yield number, line
+
+
+def _guide_anchors(path: Path) -> set[str]:
+    """Support the ATX headings and explicit HTML anchors used by the Wiki."""
+    anchors: set[str] = set()
+    for _, line in _guide_lines(path):
+        anchors.update(re.findall(r"""<[^>]+\s(?:id|name)=["']([^"']+)["']""", line))
+        heading = re.match(r"^ {0,3}#{1,6}\s+(.+)", line)
+        if not heading:
+            continue
+        title = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading[1])
+        slug = re.sub(r"[^\w -]", "", title.lower()).strip().replace(" ", "-")
+        candidate = slug
+        suffix = 0
+        while candidate in anchors:
+            suffix += 1
+            candidate = f"{slug}-{suffix}"
+        anchors.add(candidate)
+    return anchors
+
+
 def _guide_link_errors(root: Path) -> Iterator[str]:
-    """Check ordinary inline links without opening external URLs or interpreting anchors."""
-    paths = sorted((root / "docs/wiki").rglob("*.md"))
-    for path in paths:
+    """Check local Markdown links in user entry points and the Wiki, entirely offline."""
+    pages = sorted((root / "docs/wiki").rglob("*.md"))
+    pages.extend(root / name for name in ("README.md", "CHANGELOG.md", "CLAUDE.md", "SECURITY.md", "desktop/README.md"))
+    anchors: dict[Path, set[str]] = {}
+    root_dir = root.resolve()
+    for path in pages:
         if not path.is_file():
             continue
-        fence = None
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if marker := re.match(r"^\s*(```+|~~~+)", line):
-                if fence is None:
-                    fence = marker[1]
-                elif marker[1].startswith(fence):
-                    fence = None
-                continue
-            if fence:
-                continue
-            for target in re.findall(r"\]\(([^\s)#?]+)", re.sub(r"`[^`]*`", "", line)):
+        for number, line in _guide_lines(path):
+            for target in re.findall(r"\]\(([^\s)]+)", re.sub(r"`[^`]*`", "", line)):
                 if target.startswith("/") or ":" in target:
                     continue
-                if not (path.parent / unquote(target)).exists():
-                    yield f"{path.relative_to(root)}:{number}: missing local link {target}"
+                url, _, fragment = target.partition("#")
+                filename = unquote(url.partition("?")[0])
+                linked = ((path.parent / filename) if filename else path).resolve()
+                location = f"{path.relative_to(root)}:{number}"
+                if not linked.is_relative_to(root_dir) or not linked.exists():
+                    yield f"{location}: missing local link {target}"
+                elif fragment and linked.suffix.lower() == ".md" and linked.is_file():
+                    if linked not in anchors:
+                        anchors[linked] = _guide_anchors(linked)
+                    if unquote(fragment) not in anchors[linked]:
+                        yield f"{location}: missing local heading {target}"
 
 
 def check_docs(root: Path) -> list[str]:

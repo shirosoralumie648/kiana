@@ -62,7 +62,7 @@ flowchart BT
 | `kiana-session` | AgentSession 装配、业务会话 API 与 Work Engine | `crates/kiana-session/src/` |
 | `kiana-lsp` | 连接外部 LSP server 的 JSON-RPC 客户端生命周期 | `crates/kiana-lsp/src/` |
 | `kiana-server` | Print、JSONL、RPC 服务模式和客户端适配 | `crates/kiana-server/src/` |
-| `kiana-interactive` | 经典会话交互控制和组件。原生个人工作台由 CLI 直接驱动 `kiana-tui` | `crates/kiana-interactive/src/` |
+| `kiana-interactive` | 独立 CLI 选择器、扩展组件、外部编辑器与 SDK 渲染辅助。[Agent 与 Work 的事件循环](09-terminal-ui.md)由 `kiana-coding-agent` 持有 | `crates/kiana-interactive/src/` |
 | `kiana-host` | 本机控制面、多客户端协议和 ACP 宿主 | `crates/kiana-host/src/` |
 | `kiana-coding-agent` | CLI、启动编排、模式分发、Agent 和 Work 原生终端、可选兼容客户端、升级和 SDK 导出 | `crates/kiana-coding-agent/src/` |
 | `kiana-evals` | 私有 Docker/native 任务评测运行器与报告生成 | `crates/kiana-evals/src/` |

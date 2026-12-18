@@ -18,7 +18,7 @@ python3 scripts/try_personal_desk.py
 
 ## 版本说明
 
-`kiana --version`、`kiana-rpc --version` 输出 `0.1.0`，`kiana-host --version` 在标准错误流中输出 `kiana-host 0.1.0`。CLI 归档包含三个 Kiana 程序、可选兼容客户端及 `CHANGELOG.md`、`LICENSE`、`NOTICE`。Agent 和 Work 终端都内置在 `kiana` 中。VS Code 扩展是跨平台的 `kiana-vscode-<版本>.vsix`，只负责启动终端。
+`kiana --version`、`kiana-rpc --version` 输出 `0.1.0`，`kiana-host --version` 在标准错误流中输出 `kiana-host 0.1.0`。CLI 归档包含三个 Kiana 程序、可选兼容客户端及 `CHANGELOG.md`、`LICENSE`、`NOTICE`。Agent 和 Work 终端都内置在 `kiana` 中。兼容客户端 `kiana-codex` 的源码版本、许可证与声明分别见同目录的 `CODEX-REVISION`、`CODEX-LICENSE` 和 `CODEX-NOTICE`。VS Code 扩展是跨平台的 `kiana-vscode-<版本>.vsix`，只负责启动终端。
 
 ## 1. 安装
 
@@ -96,7 +96,8 @@ for asset in "$file" SHA256SUMS; do
     --signer-workflow "$repo/.github/workflows/release.yml" \
     --source-ref "refs/tags/$tag" || exit 1
 done
-sha256sum -c SHA256SUMS --ignore-missing
+awk -v file="$file" '$2 == file { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS > selected.sha256 || exit 1
+sha256sum --strict -c selected.sha256 || exit 1
 ```
 
 如果验证失败，先保留下载文件、错误信息和版本号，再核实仓库、文件名与标签。不要直接执行验证失败的文件。
@@ -109,15 +110,17 @@ sha256sum -c SHA256SUMS --ignore-missing
 TAG=v0.1.0
 PLATFORM=linux-x86_64
 BASE="https://github.com/shirosoralumie648/kiana/releases/download/${TAG}"
-curl -fsSLO "${BASE}/kiana-${TAG}-${PLATFORM}.tar.gz"
-curl -fsSLO "${BASE}/SHA256SUMS"
+file="kiana-${TAG}-${PLATFORM}.tar.gz"
+curl -fsSLO "${BASE}/$file" || exit 1
+curl -fsSLO "${BASE}/SHA256SUMS" || exit 1
 
-# Linux 校验
-sha256sum -c SHA256SUMS --ignore-missing
-
-# macOS（无 sha256sum 时）
-shasum -a 256 "kiana-${TAG}-${PLATFORM}.tar.gz"
-grep -F "kiana-${TAG}-${PLATFORM}.tar.gz" SHA256SUMS
+# 只接受目标归档唯一的一条校验记录
+awk -v file="$file" '$2 == file { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS > selected.sha256 || exit 1
+if command -v sha256sum >/dev/null; then
+  sha256sum --strict -c selected.sha256 || exit 1
+else
+  shasum -a 256 -c selected.sha256 || exit 1
+fi
 ```
 
 Windows PowerShell：
@@ -126,10 +129,12 @@ Windows PowerShell：
 $Tag = "v0.1.0"
 $Platform = "windows-x86_64"
 $Base = "https://github.com/shirosoralumie648/kiana/releases/download/$Tag"
-Invoke-WebRequest -Uri "$Base/kiana-$Tag-$Platform.zip" -OutFile "kiana-$Tag-$Platform.zip"
-Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile "SHA256SUMS"
-(Get-FileHash "kiana-$Tag-$Platform.zip" -Algorithm SHA256).Hash.ToLower()
-Get-Content SHA256SUMS | Select-String "windows-x86_64"
+$File = "kiana-$Tag-$Platform.zip"
+Invoke-WebRequest -Uri "$Base/$File" -OutFile $File -ErrorAction Stop
+Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile SHA256SUMS -ErrorAction Stop
+$Expected = @(Get-Content SHA256SUMS | Where-Object { $_ -cmatch ('^[a-f0-9]{64}  ' + [regex]::Escape($File) + '$') })
+$Actual = (Get-FileHash $File -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+if ($Expected.Count -ne 1 -or $Expected[0] -cne "$Actual  $File") { throw "SHA-256 mismatch" }
 ```
 
 哈希必须完全一致。不一致时不要运行。
