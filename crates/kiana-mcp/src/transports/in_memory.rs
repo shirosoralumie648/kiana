@@ -25,9 +25,9 @@
 //!   单线程事件循环的语义**串行**执行，多个发送方并发 `send` 时按入队顺序投递。监听器调用
 //!   期间**不持任何锁**，两个传输互相投递不会 AB/BA 死锁。
 //! - **监听器里重入 `send`**：TS 里监听器再 `send` 只是 `queueMicrotask`，消息在本轮 emit
-//!   之后才投递（probe：`[1, "send-returned", 2]`）。Rust 的监听器是同步 `Fn`，只能在里面
-//!   `block_in_place` + `block_on`；[`InMemoryTransport::send`] 检测到当前线程正在投递时
-//!   只入队、不等待（否则自锁），消息仍按 FIFO 排在本轮 emit 之后。
+//!   之后才投递（probe：`[1, "send-returned", 2]`）。[`InMemoryTransport::send`] 在同步监听器内
+//!   只入队、不等待，避免自锁。所有回复共享本轮 emit 的就绪标志，已在排空队列的对端
+//!   看到未就绪的队首时也要停下。最后一个监听器返回后再放行，后续消息无法越过队首。
 //! - **peer 是强引用**（TS `private peer: InMemoryTransport`）：一侧的句柄被丢弃后，另一侧
 //!   仍通过自己的 `peer` 字段持有该对象，`send`/`close` 照常可达（TS 的对象由 GC 保活）。
 //!   代价是双向连接形成 `Arc` 环（TS 由 GC 回收）。这里用「外部句柄计数」兜底：最后一个
@@ -65,17 +65,17 @@
 //!    `started`/`closed`；任一不满足就返回 `McpConnectionClosedError`（消息见该方法文档）。
 //! 2. 消息按值推入**对端**的投递队列 `DeliveryState`；入队与「这次是否由我负责排空」在同一个
 //!    临界区决定（不丢唤醒的前提）。
-//! 3. 此前没有排空者时，调用方 spawn 一个排空 task（等价 TS 的 `queueMicrotask`；没有 tokio
+//! 3. 队首可投递且没有排空者时，调用方 spawn 一个排空 task（等价 TS 的 `queueMicrotask`；没有 tokio
 //!    runtime 时退化为当前栈上同步排空）；已有排空者时由它顺带处理。
 //! 4. 排空者逐条取队首：`closed` 为真则把本条与整队一起丢弃并结束；否则调用
 //!    [`TransportEvents::emit_message`]（同步、串行），随后给该条的发送方发完成信号。
-//! 5. 发送方 await 自己那条的完成信号，然后返回 `Ok`。若第 2 步之后发现调用发生在监听器
-//!    内部（线程局部标记），则不等待，避免自锁。
+//! 5. 发送方等待本条的完成信号后返回 `Ok`。监听器内的回复只入队，整轮 emit 结束后
+//!    才通知对端取走，避免同步重入和跨线程抢跑。
 //!
 //! # 并发与锁
 //!
 //! - `Inner::peer` 与 `Inner::delivery` 各有一把 `Mutex`；临界区只做队列、`draining`/
-//!   `drainer` 标志与 `Arc`/peer 边的短操作（`enqueue`/`drain`/`DrainSession::drop` 改标志，
+//!   `drainer` 标志与 `Arc`/peer 边的短操作（`start_drain`/`drain`/`DrainSession::drop` 改标志，
 //!   `connect_peer` 置位 `connected` 后写槽，`close`/`Drop` 取走 peer 边），**监听器调用期间
 //!   不持任何锁**。所以监听器里可以再 `send`/`close`，双向同时投递也不会形成 AB/BA 死锁
 //!   （测试 `bidirectional_sends_from_two_threads_do_not_deadlock`）。
@@ -98,7 +98,9 @@
 //!
 //! TS: `packages/mcp/src/transports/in-memory.ts`
 
-use std::cell::Cell;
+mod emission;
+
+use emission::Emission;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -120,43 +122,11 @@ fn peer_not_connected() -> McpTransportError {
     McpError::connection_closed_with("In-memory MCP peer is not connected").into()
 }
 
-thread_local! {
-    /// 当前线程是否正在执行某次 in-memory 投递（含其中的 message 监听器）。
-    ///
-    /// TS 的监听器运行在 microtask 上：监听器里再 `send` 只会排进队列，不会重入投递。
-    /// Rust 的监听器是同步 `Fn`，只能用同样的办法避免自锁：在投递过程中发起的 `send` 只入队、
-    /// 不等待投递完成。
-    ///
-    /// 用线程局部量而不是全局量：只有"与监听器同步地跑在同一线程上"的 `send` 才会自锁。
-    /// 监听器另行 spawn 的 task 里发起的 `send` 不在监听器调用栈上，之后执行时读到的是 0
-    /// （排空返回时 [`DeliveryMarker`] 已复位），应当正常等待投递完成。
-    static DELIVERY_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// [`DELIVERY_DEPTH`] 的守卫（panic 展开时也会复位）。
-struct DeliveryMarker;
-
-impl DeliveryMarker {
-    fn enter() -> Self {
-        DELIVERY_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        DeliveryMarker
-    }
-}
-
-impl Drop for DeliveryMarker {
-    fn drop(&mut self) {
-        DELIVERY_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-/// 当前线程是否正在跑某次投递（`DELIVERY_DEPTH > 0`），见 [`DELIVERY_DEPTH`]。
-fn inside_delivery() -> bool {
-    DELIVERY_DEPTH.with(|depth| depth.get() > 0)
-}
-
 /// 排队中的一条消息：`peer.deliver(copy)` 以及「本条已处理完」的信号。
 struct Pending {
     message: Value,
+    /// 监听器发出的回复立即占据 FIFO 位置，等发起它的整轮监听器结束后才可投递。
+    ready: Option<Arc<AtomicBool>>,
     /// 本条处理完（投递过或按 `closed` 检查被丢弃）时触发；`send` 在返回前等它。
     ///
     /// 丢弃发送端（例如关闭后清空队列）会让等待者收到 `Err`，`send` 仍然返回 `Ok`——
@@ -220,6 +190,18 @@ struct DeliveryState {
     drainer: u64,
 }
 
+impl DeliveryState {
+    // 只看队首。正在运行的排空者也可能遇到来自另一线程、还不能投递的回复。
+    fn front_ready(&self) -> bool {
+        self.queue.front().is_some_and(|pending| {
+            pending
+                .ready
+                .as_ref()
+                .is_none_or(|ready| ready.load(Ordering::Acquire))
+        })
+    }
+}
+
 impl Inner {
     /// 取 `peer` 锁；锁中毒时继续使用内部值。
     ///
@@ -251,54 +233,53 @@ impl Inner {
     /// 返回等待「本条已处理完」的接收端：
     ///
     /// - `Some(rx)`：调用方不在投递过程中，等它即可得到 TS `await send` 的可观察语义；
-    /// - `None`：本条已在当前栈上同步投递完（无 tokio runtime 的退化路径），或调用方正处于
-    ///   投递过程中（监听器里重入 `send`），不能等待（否则自锁）。
-    ///
-    /// 「入队」与「是否由我排空」在同一个临界区决定，因此不会出现消息已经入队、却没有任何
-    /// 排空者会再来看它的窗口。
+    /// - `None`：监听器内重入发送，不可等待当前 emit 自己结束。
     fn enqueue(self: &Arc<Self>, message: Value) -> Option<oneshot::Receiver<()>> {
-        let (done, wait) = oneshot::channel();
-        let drainer_id = {
-            let mut state = self.lock_delivery();
-            state.queue.push_back(Pending {
-                message,
-                done: Some(done),
-            });
-            if state.draining {
-                None
-            } else {
-                state.draining = true;
-                state.drainer += 1;
-                Some(state.drainer)
-            }
+        let ready = Emission::defer_reply(self);
+        let (done, wait) = if ready.is_none() {
+            let (sender, receiver) = oneshot::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
         };
-        if let Some(drainer_id) = drainer_id {
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    let inner = Arc::clone(self);
-                    // 守卫在投递开始前就构造，随 future 一起被丢弃：即使 task 在第一次 poll
-                    // 之前就被运行时丢弃，也会归还「排空者」角色。
-                    let guard = DrainTaskGuard {
-                        inner: Arc::clone(self),
-                        drainer_id,
-                    };
-                    handle.spawn(async move {
-                        let _guard = guard;
-                        inner.drain();
-                    });
-                }
-                // 没有 tokio runtime（纯同步调用场景）：退化为当前栈上同步排空。此时监听器会
-                // 在调用方栈上运行，但这是唯一能保证消息不丢的办法（文档已注明）。
-                Err(_) => {
-                    self.drain();
-                    return None;
-                }
-            }
-        }
-        if inside_delivery() { None } else { Some(wait) }
+        let mut state = self.lock_delivery();
+        state.queue.push_back(Pending {
+            message,
+            ready,
+            done,
+        });
+        self.start_drain(state);
+        wait
     }
 
-    /// 排空投递队列，直到为空；监听器运行期间不持任何锁。
+    /// 入队和解除延迟都在持有队列锁时决定是否启动排空，派发前必须释放锁。
+    fn start_drain(self: &Arc<Self>, mut state: MutexGuard<'_, DeliveryState>) {
+        if state.draining || !state.front_ready() {
+            return;
+        }
+        state.draining = true;
+        state.drainer += 1;
+        let drainer_id = state.drainer;
+        drop(state);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let inner = Arc::clone(self);
+                // 在 spawn 之前创建守卫，task 未被首次 poll 就取消时也能归还角色。
+                let guard = DrainTaskGuard {
+                    inner: Arc::clone(self),
+                    drainer_id,
+                };
+                handle.spawn(async move {
+                    let _guard = guard;
+                    inner.drain();
+                });
+            }
+            // 纯同步调用也必须等到整轮 emit 结束才能排空回复。
+            Err(_) => self.drain(),
+        }
+    }
+
+    /// 排空投递队列，直到为空或队首仍在等待发送方退出监听器。调用监听器时不持锁。
     ///
     /// 队列空与 `draining` 复位在同一个临界区完成（不丢唤醒）。排空过程中
     /// [`Inner::closed`] 为真时，本条与队列里剩下的消息都被丢弃（TS 里每条 microtask 的
@@ -308,24 +289,17 @@ impl Inner {
             inner: self,
             finished: false,
         };
-        // 整个排空过程（含监听器调用）都标记为"投递中"：监听器里同步发起的 `send` 只入队、
-        // 不等待，否则可能等待本线程正在执行的排空者（自连接时即自己）。线程局部标记不区分
-        // 目标，因此该线程上的 `send` 一律不等待；普通双向 pair 里服务端监听器回复客户端时，
-        // 等的是客户端队列上的另一个排空 task，这里只是为自连接/同线程重入做的保守处理。
-        let _marker = DeliveryMarker::enter();
         loop {
             let next = {
                 let mut state = self.lock_delivery();
-                match state.queue.pop_front() {
-                    Some(pending) => pending,
-                    None => {
-                        // 队列空与 `draining` 复位在同一个临界区完成；`finished` 告诉
-                        // `DrainSession::drop` 这是正常收尾，不要另起排空者。
-                        state.draining = false;
-                        session.finished = true;
-                        return;
-                    }
+                if !state.front_ready() {
+                    // 归还角色与检查队首不可分开。队首就绪后 Emission 会在同一把锁下
+                    // 再检查一次，确保已有的排空者和唤醒者中至少有一方接手。
+                    state.draining = false;
+                    session.finished = true;
+                    return;
                 }
+                state.queue.pop_front().expect("ready front under lock")
             };
             if self.closed.load(Ordering::SeqCst) {
                 // 本条与之后排队的消息都丢弃；「清空队列」与「复位 draining」同一临界区。
@@ -343,9 +317,12 @@ impl Inner {
             }
             // TS 的监听器异常冒到投递 microtask 上成为 `uncaughtException`：发送方不受影响，
             // 同一次 emit 的后续监听器不再调用，之后的消息照常投递。这里吞掉 panic 并继续。
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = self.events.emit_message(&next.message);
-            }));
+            {
+                let _emission = Emission::begin();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = self.events.emit_message(&next.message);
+                }));
+            }
             // 完成信号在 emit 之后**无条件**发送：监听器返回 `Err` 或 panic 都不改变
             // 发送方的结果（发送方只关心"本条已处理完"）。
             if let Some(done) = next.done {

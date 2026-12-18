@@ -380,19 +380,17 @@ fn scheduler_from_fn_delegates_to_the_closure() {
 
 #[test]
 fn deferred_scheduler_never_runs_on_the_calling_stack_without_a_tokio_runtime() {
-    let ran = Arc::new(AtomicBool::new(false));
-    let ran_in_task = Arc::clone(&ran);
-    DeferredScheduler::default()
-        .schedule(Box::new(move || ran_in_task.store(true, Ordering::SeqCst)));
-    // 设计文档 §2.5：事件绝不在调用方的同步栈上发出；没有 tokio 运行时也不能退化为内联。
-    assert!(!ran.load(Ordering::SeqCst));
-    for _ in 0..200 {
-        if ran.load(Ordering::SeqCst) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(ran.load(Ordering::SeqCst));
+    // 后台线程可能先于 schedule 返回而运行。直接验证事件确实离开了调用线程，
+    // 不依赖两个线程谁先获得 CPU。
+    let caller = std::thread::current().id();
+    let (sent, received) = std::sync::mpsc::channel();
+    DeferredScheduler::default().schedule(Box::new(move || {
+        sent.send(std::thread::current().id()).unwrap();
+    }));
+    let worker = received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_ne!(worker, caller);
 }
 
 #[test]

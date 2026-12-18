@@ -196,6 +196,17 @@ CLI、RPC 与 Host 二进制都安装了 Kiana 的 stderr subscriber。默认级
 
 ---
 
+### 10.5 监听器的回调顺序偶尔出错
+
+先记录发送、各个监听器的进入和退出、对端收到消息这几个事件。后台线程有可能先于调度函数返回就开始工作。检查扩展 UI 是否在调用方的同步栈内执行时，直接比较[调度线程和回调线程](../../../crates/kiana-extensions/tests/extension_ui_prompt.rs)的 ID。增加休眠时间容易掩盖问题。
+
+[MCP 进程内传输](../../../crates/kiana-mcp/src/transports/in_memory.rs)用于在测试中连接客户端和模拟服务。监听器里的回复会立刻占据队列位置，等本轮所有监听器退出才交给对端。若对端已经在处理上一条消息，它也要在未就绪的队首停下。排查时同时检查[发送侧的就绪标志](../../../crates/kiana-mcp/src/transports/in_memory/emission.rs)与接收侧的 `front_ready`。这个顺序约定只适用于进程内传输，不能据此推断外部 stdio 或 HTTP 服务的响应时序。
+
+```sh
+cargo test --locked -p kiana-mcp --test in_memory
+cargo test --locked -p kiana-extensions --test extension_ui_prompt
+```
+
 ## 11. 常用命令
 
 ```bash
