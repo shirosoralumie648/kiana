@@ -30,7 +30,7 @@ impl Execution {
     ) -> Result<(), HostFailure> {
         const MAX_QUEUED_CALLS: usize = 1024;
         let mut shared = self.shared.lock().expect("shared mutex");
-        if self.is_finished() {
+        if self.calls_stopped() {
             return Ok(());
         }
         shared.admit_call(id)?;
@@ -82,7 +82,7 @@ impl Execution {
             let started = Instant::now();
             let (controller, drain) = {
                 let mut shared = self.shared.lock().expect("shared mutex");
-                if self.is_finished() {
+                if self.calls_stopped() {
                     return;
                 }
                 let Some(pending) = shared.pending.get_mut(&call.id) else {
@@ -98,7 +98,7 @@ impl Execution {
                 (pending.controller.clone(), drain)
             };
             self.drain_events(drain);
-            if controller.is_cancelled() || self.is_finished() {
+            if controller.is_cancelled() || self.calls_stopped() {
                 return;
             }
 
@@ -123,7 +123,7 @@ impl Execution {
 
             let (drain, next) = {
                 let mut shared = self.shared.lock().expect("shared mutex");
-                if self.is_finished() {
+                if self.calls_stopped() {
                     return;
                 }
                 let Some(pending) = shared.pending.remove(&call.id) else {

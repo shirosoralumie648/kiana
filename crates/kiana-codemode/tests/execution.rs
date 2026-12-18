@@ -881,6 +881,9 @@ async fn a_channel_installed_after_the_execution_finished_is_stopped_not_used() 
 // abort / timeout / close
 // ---------------------------------------------------------------------------
 
+#[path = "execution/cancellation.rs"]
+mod cancellation;
+
 #[tokio::test]
 async fn aborting_the_signal_ends_the_execution() {
     let launcher = FakeLauncher::new();

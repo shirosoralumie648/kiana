@@ -1952,6 +1952,42 @@ async fn serve_drops_its_state_after_the_script_ends() {
     }
 }
 
+/// 等待工具回复的脚本不能在该工具取消执行后继续运行。取消只影响当前执行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_cancellation_cannot_resume_a_script_or_poison_the_next_one() {
+    for backend in BACKENDS {
+        let signal = CancellationToken::new();
+        let stop = signal.clone();
+        let cancel = tool("cancel", move |_, _| {
+            stop.cancel();
+            Box::pin(async { Ok(Value::Null) })
+        });
+        let sandbox = create_sandbox(backend, vec![cancel]).await;
+        let result = run_with(
+            &sandbox,
+            "text('before'); await tools.cancel(); text('after'); return 42;",
+            CodemodeExecuteOptions {
+                signal: Some(signal),
+                ..Default::default()
+            },
+        )
+        .await;
+        let err = err_of(&result);
+        assert_eq!(err.error.kind, CodemodeErrorKind::Aborted, "{backend:?}");
+        assert_eq!(
+            err.output,
+            vec![CodemodeOutputItem::text("before")],
+            "{backend:?}"
+        );
+        assert_eq!(
+            value_of(&run(&sandbox, "return 7;").await),
+            json!(7),
+            "{backend:?}"
+        );
+        sandbox.close().await;
+    }
+}
+
 /// `aborts via signal and cancels in-flight calls`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aborts_via_signal_and_cancels_in_flight_calls() {

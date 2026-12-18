@@ -62,6 +62,8 @@ kiana list
 
 ## 启动失败
 
+如果连 `kiana --version` 都无法执行，先核对[下载的架构和运行库](getting-started.md#运行环境)。Linux 提示 `GLIBC_2.35` 缺失或 Windows 提示找不到 `VCRUNTIME140.dll` 时，程序还没有读到用户设置，重置登录信息无助于解决问题。能启动后再用 `kiana doctor --offline` 排查配置。
+
 ### 现象总表
 
 | 现象 | 常见原因 | 处理入口 |

@@ -83,8 +83,7 @@ fn is_terminal(message: &WorkerToHostMessage) -> bool {
 
 /// 转发队列的一项。
 enum ForwardItem {
-    /// VM 在宿主线程上产生的一条消息。先攒着，等这一轮同步执行结束再批量交付
-    /// （`queueMicrotask` 的语义：计算中途不跑宿主代码）。
+    /// VM 发出的消息。通常在让出时批量交付，实时输出或工具调用可以提前冲刷。
     Message(WorkerToHostMessage),
     /// VM 让出了宿主（`startVm` 或 `deliver` 返回）。处理到这里时把这一轮的消息按序交给宿主，
     /// 然后放开宿主事件循环闸门——微任务先于定时器与 abort 事件。
@@ -247,55 +246,50 @@ async fn forward_messages(
     // 结果已定，之后的消息都会被宿主丢弃，转发任务不再需要 `events`，就此退出。
     let mut finished = false;
     while let Some(item) = receiver.recv().await {
-        match item {
-            ForwardItem::Message(message)
-                if !stopped.load(Ordering::SeqCst)
-                    && ((live && matches!(message, WorkerToHostMessage::Output { .. }))
-                        || (stream_calls
-                            && matches!(message, WorkerToHostMessage::Call { .. }))) =>
-            {
-                events.message(
-                    serde_json::to_value(message).expect("WorkerToHostMessage serializes"),
-                );
+        let token = match item {
+            ForwardItem::Message(message) => {
+                // 提前转发调用时也要先交付它之前的输出。远端工具可能立即取消
+                // 执行，若让调用越过缓冲区，宿主将永远收不到取消前的输出。
+                let flush = (live && matches!(message, WorkerToHostMessage::Output { .. }))
+                    || (stream_calls && matches!(message, WorkerToHostMessage::Call { .. }));
+                batch.push(message);
+                if !flush {
+                    continue;
+                }
+                None
             }
-            ForwardItem::Message(message) => batch.push(message),
-            ForwardItem::Yield(token) => {
-                for message in batch.drain(..) {
-                    // TS：`queueMicrotask(() => { if (stopped) return; … })`——
-                    // 停下之后排队的微任务整条丢弃。
-                    if stopped.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    // 中断最终表现为 crash；报告真正的原因。
-                    if exhausted.load(Ordering::SeqCst) && is_terminal(&message) {
-                        events.failure(CodemodeError::new(
-                            CodemodeErrorKind::Timeout,
-                            format!(
-                                "JavaScript CPU budget exhausted after {interrupt_budget} interrupt checks."
-                            ),
-                        ));
-                        finished = true;
-                        continue;
-                    }
-                    // `post` 只放行第一条终态消息，因此这里最多遇到一次。
-                    if is_terminal(&message) {
-                        finished = true;
-                    }
-                    events.message(
-                        serde_json::to_value(&message).expect("WorkerToHostMessage serializes"),
-                    );
-                }
-                // 这一轮的微任务交付完，宿主的定时器与 abort 事件才可以跑。
-                if let (Some(gate), Some(token)) = (&host_event_loop, token) {
-                    gate.set_idle(token);
-                }
-                if finished {
-                    break;
-                }
-            }
-            // `stop()`：执行已经结束（或宿主不再要结果），排队的消息按 `stopped`
-            // 丢弃，然后退出并释放 `events`（见 `ForwardItem::Shutdown`）。
+            ForwardItem::Yield(token) => token,
             ForwardItem::Shutdown => break,
+        };
+        for message in batch.drain(..) {
+            // TS：`queueMicrotask(() => { if (stopped) return; … })`——
+            // 停下之后排队的微任务整条丢弃。
+            if stopped.load(Ordering::SeqCst) {
+                continue;
+            }
+            // 中断最终表现为 crash；报告真正的原因。
+            if exhausted.load(Ordering::SeqCst) && is_terminal(&message) {
+                events.failure(CodemodeError::new(
+                    CodemodeErrorKind::Timeout,
+                    format!(
+                        "JavaScript CPU budget exhausted after {interrupt_budget} interrupt checks."
+                    ),
+                ));
+                finished = true;
+                continue;
+            }
+            // `post` 只放行第一条终态消息，因此这里最多遇到一次。
+            if is_terminal(&message) {
+                finished = true;
+            }
+            events.message(serde_json::to_value(&message).expect("WorkerToHostMessage serializes"));
+        }
+        // 只有 VM 真正让出时才放开宿主闸门。提前冲刷不会缩短这一轮的占用。
+        if let (Some(gate), Some(token)) = (&host_event_loop, token) {
+            gate.set_idle(token);
+        }
+        if finished {
+            break;
         }
     }
 }

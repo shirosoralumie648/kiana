@@ -15,10 +15,21 @@ use super::bridge::{HostFailure, parse_bridge_value};
 use super::{Control, Execution, call_host};
 
 impl Execution {
+    /// 工具或事件回调可以在当前任务里取消脚本，早于 abort 监听任务获得调度。
+    /// 立即停止派工和回复，避免 VM 收到普通结果后继续执行。监听任务仍按原有
+    /// 的宿主事件顺序结算，统一取消在途调用并关闭 VM。
+    pub(super) fn calls_stopped(&self) -> bool {
+        self.is_finished()
+            || self
+                .abort_signal
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
     /// `CodemodeRun.deliver()`。
     ///
-    /// 校验顺序与 TS 逐条一致：已结束静默返回 → `now` 有限 → `seq` 是 1 起、只用一次的正整数 →
-    /// 调用在等待 → `properties` 是对象 → 序列化（先于记录任何状态）。
+    /// 取消请求发出后，忽略迟到的回复。仍在执行时先校验时钟、结果序号和
+    /// 等待中的调用，再序列化结果。只有这些步骤都成功后才占用序号。
     pub(super) fn deliver(
         &self,
         seq: f64,
@@ -26,7 +37,7 @@ impl Execution {
         id: u64,
         outcome: CodemodeOutcome,
     ) -> Result<(), String> {
-        if self.is_finished() {
+        if self.calls_stopped() {
             return Ok(());
         }
         // TS 在模板字面量里插值 `${seq}`：那是 `Number::toString`（`String(NaN)` = `"NaN"`、
@@ -132,7 +143,7 @@ impl Execution {
         let started_at = Instant::now();
         {
             let mut shared = self.shared.lock().expect("shared mutex");
-            if self.is_finished() {
+            if self.calls_stopped() {
                 return Ok(());
             }
             shared.admit_call(id)?;

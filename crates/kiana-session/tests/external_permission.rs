@@ -192,7 +192,16 @@ async fn codemode_stops_immediately_and_propagates_nested_termination() {
                     replay: None,
                     execute: Arc::new(StopScript(terminate)),
                 });
-            let codemode = create_codemode_tool_definition(CodemodeToolOptions::default());
+            // store 在停止请求之前执行。只有脚本成功结束，才允许写回会话。
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let entries = Arc::clone(&writes);
+            let codemode = create_codemode_tool_definition(CodemodeToolOptions {
+                append_entry: Some(Arc::new(move |kind, data| {
+                    entries.lock().unwrap().push((kind, data));
+                    Box::pin(async {})
+                })),
+                ..Default::default()
+            });
             let session = session_with_tools(&fixture, vec![codemode, nested]).await;
             session.add_permission_rules([
                 PermissionRule::tool("codemode", RuleDecision::Allow),
@@ -204,7 +213,7 @@ async fn codemode_stops_immediately_and_propagates_nested_termination() {
                 tool_response(vec![tool_call(
                     "termination",
                     "codemode",
-                    json!({"code": "await tools.stopScript({}); text('script continued');"}),
+                    json!({"code": "store('draft', 1); await tools.stopScript({}); text('script continued');"}),
                 )]),
                 faux_assistant_message("done", Default::default()).into(),
             ]);
@@ -236,8 +245,9 @@ async fn codemode_stops_immediately_and_propagates_nested_termination() {
                     _ => None,
                 })
                 .expect("codemode result");
-            assert!(result.is_error);
             let output = kiana_agent_core::loop_guard::tool_result_text(&result);
+            assert!(result.is_error, "{output}");
+            assert!(writes.lock().unwrap().is_empty(), "aborted script committed its store");
             assert!(output.contains("Script aborted"), "{output}");
             assert!(!output.contains("script continued"), "{output}");
             assert_eq!(result.usage.unwrap().total_tokens, 7);

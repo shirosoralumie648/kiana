@@ -91,6 +91,8 @@ sequenceDiagram
 
 调用方需要同时观察事件流与执行任务的错误/取消状态，不能假设没有终态消息就代表“仍在工作”。每个入口应在结束时完成事件流、关闭监听器、持久化最后状态并释放运行时资源。
 
+在 Code Mode 中，嵌套工具可以要求停止当前脚本。[调用队列](../../crates/kiana-codemode/src/runtime/execution/queue.rs)在派工前和工具返回后都检查取消信号。即使监听任务尚未运行，也不会把普通回复交给脚本继续执行，排队的下一项也会停下。已发生的外部操作仍需核查。被中止的脚本保留先前输出，未提交的 `store()` 更新不会写入会话。可用[调度测试](../../crates/kiana-codemode/tests/execution/cancellation.rs)和[会话测试](../../crates/kiana-session/tests/external_permission.rs)复核这些行为。
+
 ## 关闭和恢复
 
 - CLI 收到正常退出、用户取消或底层失败后都要调用 session/runtime 的清理路径。

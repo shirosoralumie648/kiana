@@ -190,6 +190,8 @@ pub(crate) struct Execution {
     /// `start` 路径的宿主回调；`None` 表示 `execute` 路径（宿主自己执行工具）。
     control: Option<Control>,
     events: Option<EventEmitter>,
+    /// 调用队列同步查看这次执行的取消请求，监听任务负责最终结算。
+    abort_signal: Option<CancellationToken>,
     /// `signal.reason` 是 `Error` 时的 `message`（TS: `Execution.onAbort`）。
     abort_reason: Option<String>,
     /// launcher 返回的 VM 句柄，以及 channel 就绪前的待发回复。
@@ -237,6 +239,7 @@ impl Execution {
             executors: options.executors,
             control: options.control,
             events: options.on_event.map(EventEmitter::new),
+            abort_signal: options.signal,
             abort_reason: options.abort_reason,
             channel: Mutex::new(ChannelState::default()),
             shared: Mutex::new(Shared::with_limits(options.tool_call_limits)),
@@ -255,7 +258,7 @@ impl Execution {
         drop(timer);
 
         // 2. abort：已取消则立即结束，否则挂一个监听（`{once:true}`，finish 时移除）。
-        if let Some(signal) = &options.signal {
+        if let Some(signal) = &execution.abort_signal {
             if signal.is_cancelled() {
                 execution.on_abort();
             } else {
@@ -414,7 +417,7 @@ impl Execution {
     /// 有 channel 直接投递，否则排队等 channel 到达。
     fn post(&self, message: HostToWorkerMessage) {
         let mut state = self.channel.lock().expect("channel mutex");
-        if self.is_finished() {
+        if self.calls_stopped() {
             return;
         }
         match &state.channel {
@@ -441,6 +444,9 @@ impl Execution {
         let unsent = std::mem::take(&mut state.unsent);
         drop(state);
         for message in unsent {
+            if self.calls_stopped() {
+                break;
+            }
             channel.post(message);
         }
     }

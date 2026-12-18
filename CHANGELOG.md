@@ -31,6 +31,7 @@ Kiana 首个公开发行版。可在同一个终端程序里直接处理代码�
 ### 升级和限制
 
 - 若用过标为 `1.0.0` 的开发构建，请先退出旧客户端并备份 `personal-pm` 和会话目录，按版本显式安装。旧程序可能无法读取新版团队记录。详见[数据兼容说明](https://github.com/shirosoralumie648/kiana/blob/v0.1.0/docs/wiki/13-release-and-compatibility.md)。
+- Linux x86_64 预编译包需要 glibc 2.35 或更新版本。Windows x64 缺少 `VCRUNTIME140.dll` 时，请先按[运行环境说明](https://github.com/shirosoralumie648/kiana/blob/v0.1.0/docs/wiki/user/getting-started.md#运行环境)安装 Visual C++ 运行库。
 - 同一项目中的会话可能共用文件。并行修改前请先隔离工作目录。终端草稿和未发出的排队消息不会跨进程保存。
 - 本版提供 GitHub 构建证明、SHA256 清单与 SBOM，未做 Apple Developer ID 公证或 Windows Authenticode 签名。原生自更新需要独立的 Ed25519 密钥，本版请通过发布页或安装脚本更新。
 

@@ -41,6 +41,14 @@ python3 scripts/try_personal_desk.py
 
 本版没有 Apple 开发者证书公证或 Windows Authenticode 签名。下载前核对仓库名和版本，校验不符时停止安装。若系统策略要求平台签名，可[从源码构建](#13-从源码构建备选)。
 
+### 运行环境
+
+下载前请核对处理器架构和系统运行库。
+
+- **Linux x86_64** 需要 glibc 2.35 或更高版本和 `libgcc_s.so.1`。用 `getconf GNU_LIBC_VERSION` 查看本机版本。只有可选的兼容客户端 `kiana-codex` 还要加载 `libssl.so.3` 和 `libcrypto.so.3`。
+- **macOS** 用 `uname -m` 确认当前终端的架构。`arm64` 对应 `macos-aarch64`，`x86_64` 对应 `macos-x86_64`。归档中程序标记的最低系统版本分别为 11.0 和 10.12。两种架构均在 macOS 15 上验证过启动，较早的系统版本未逐一实测。
+- **Windows x64** 的三个 Kiana 程序依赖 `VCRUNTIME140.dll`。缺失时按 [Microsoft 的安装说明](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist?view=msvc-170)安装或修复 Visual C++ v14 x64 运行库，再重新运行 `kiana --version`。
+
 ### 使用安装脚本
 
 从版本标签检出仓库后，在仓库根目录运行对应平台的脚本。
@@ -183,7 +191,7 @@ cargo build --locked --release -p kiana-coding-agent -p kiana-host
 
 无需先配置模型就可以试用[浏览器工作台](personal-desk-web.md#选择对话模型)。用 `kiana work --web` 查看项目进展。要先整理个人待办和记忆，可在自己的电脑上使用 `kiana work --web --personal-settings`，持有本次完整链接的人也有读写权限。
 
-完成下节的模型认证后，在项目目录启动执行 Agent，或从任意目录启动个人工作台。
+新机器上若 `kiana --list-models` 显示 `No models available.`，先按[下一节](#3-模型认证与凭据)登录或[配置本地模型](models-and-providers.md)。再运行 `kiana --list-models` 查看可用名称，进入会话后用 `/model` 选择。
 
 ```bash
 kiana --app agent
@@ -192,7 +200,7 @@ kiana work
 
 `kiana --app work` 可在指定项目目录恢复该项目的 PM 会话。跨项目管理请使用个人工作台，登记和接单步骤见[使用 Agent 和 Work](agent-and-work.md)。
 
-在 VS Code 中，安装 [Kiana 扩展](ide.md)后打开受信任的项目，在命令面板选择 **Kiana: 打开 Agent** 或 **Kiana: 打开 Work（个人 PM）**。两条命令分别创建集成终端。
+在 VS Code 中，安装 [Kiana 扩展](ide.md)后，用命令面板里的 **Kiana: 打开 Agent** 或 **Kiana: 打开项目 Work** 进入所选项目。**Kiana: 打开 Work（个人 PM）** 可直接从受信任的空窗口启动。每次调用都会新建集成终端。
 
 ## 3. 模型认证与凭据
 
