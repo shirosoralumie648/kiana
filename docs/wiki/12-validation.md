@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | Rust/JavaScript/Python 检查、集成场景、真实渠道证据和发布验收界限 |
 | 负责维护者 | 变更所属 crate 维护者；门禁由 `scripts/` 与 `.github/workflows/` 维护者负责 |
-| 最后核对 | 2026-12-18，核对 Agent 和 Work 的账号模型目录与请求观测 |
+| 最后核对 | 2026-12-19，核对发布检查、终端交互和隔离修复测试环境 |
 | 权威性 | 测试结果需绑定当前代码树和运行证据；不以旧报告替代当前结果 |
 
 ## 原生团队工作台
@@ -36,6 +36,13 @@ node --test desktop/test/*.js
 ```
 
 运行脚本测试时指定 `KIANA_TEST_BIN` 为刚构建的 `kiana` 的绝对路径。发布清单检查需要 Python 3.11 及以上的 `tomllib`。Linux 代码修复对照测试还依赖 `bwrap` 和 `/usr/bin/pytest-3`，Ubuntu 可通过 `bubblewrap` 和 `python3-pytest` 安装。若测试报告有跳过项，请先看缺失的前置条件。Python SDK 单独按最低支持版本 3.10 测试。
+
+CI 的 `sdk-real-binary` 在与 Linux 发布包相同的 Ubuntu 22.04 镜像上运行，脚本套件使用 Python 3.12。更换镜像时，先用普通用户执行下面的检查。若出现 `Failed RTM_NEWADDR`，隔离环境连回环接口都未能建立，修复任务尚未运行。请检查主机是否允许在独立网络命名空间中配置回环接口，或换到支持该操作的环境。保留 `--unshare-net`，避免让测试中的代码使用主机网络。
+
+```bash
+bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
+  --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
+```
 
 终端脚本通过 POSIX 伪终端操控编译后的 Kiana，覆盖原生 Agent、个人 PM 会话和团队工作台。鼠标回归根据最后一帧中可见标签的显示列发送按下、松开和滚轮报告，检查弹窗、审批、缩放、选字及键盘回退。端到端脚本使用临时档案和回环流式接口。它们验证工作流实际调用、权限隔离、项目现场文件写入与独立验收、重启、带教、显式分享、跨界面同步和产物复用。模型回答为可重复的测试数据，不能据此推断在线模型的推理质量。下节的历史模型试验与这些功能检查分开记录。
 

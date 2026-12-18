@@ -294,7 +294,9 @@ jobs:
           if-no-files-found: error
 
   sdk-real-binary:
-    runs-on: ubuntu-24.04
+    # Match the Linux release image. The 24.04 runner denies loopback setup
+    # in the probe's private network namespace. Never fall back to host networking.
+    runs-on: ubuntu-22.04
     timeout-minutes: 125
     env:
       CARGO_BUILD_JOBS: "4"
@@ -308,15 +310,24 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: sdks/typescript/package-lock.json
+      - name: Install the isolated Agent and Work repair test dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap python3-pytest
+          test -x /usr/bin/pytest-3
+          command -v bwrap
+          # Fail before compiling if this image cannot run the repair probe.
+          bwrap --unshare-net --unshare-pid --unshare-ipc --die-with-parent \
+            --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 /usr/bin/true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.10"
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: kiana-sdk-ci
+          shared-key: kiana-sdk-ci-ubuntu22
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
@@ -326,21 +337,17 @@ jobs:
           kiana_bin="$GITHUB_WORKSPACE/target/debug/kiana"
           test -x "$kiana_bin"
           printf 'KIANA_BIN=%s\n' "$kiana_bin" >> "$GITHUB_ENV"
-      - name: Install the isolated Agent and Work repair test dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap python3-pytest
-          test -x /usr/bin/pytest-3
-          command -v bwrap
       - name: Exercise every script, including both native terminals and the model gateway
         run: |
-          # Release checks need tomllib. Keep Python 3.10 on PATH for the SDK's
-          # minimum-version tests, and use Ubuntu's Python for the repository suite.
-          /usr/bin/python3 -c 'import tomllib'
-          KIANA_TEST_BIN="$KIANA_BIN" /usr/bin/python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
+          python3 -c 'import tomllib'
+          KIANA_TEST_BIN="$KIANA_BIN" python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Build and test the TypeScript SDK
         working-directory: sdks/typescript
         run: npm ci && npm run build && npm test
+      # Exercise the lowest supported SDK version independently of the release tooling.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
       - name: Test the Python SDK
         working-directory: sdks/python
         run: python3 -m unittest discover -s tests -v
