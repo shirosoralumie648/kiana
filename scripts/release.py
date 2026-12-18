@@ -13,8 +13,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.parse import unquote
 import zipfile
 
+from check_architecture import guide_anchors, guide_links
 import check_release_artifacts as artifacts
 
 PLATFORMS = {
@@ -67,6 +69,27 @@ def changelog(tag: str, source: str) -> str:
     return f"{lines[start]}\n\n{body}\n"
 
 
+def check_package_guides(root: Path, repository: str, tag: str) -> None:
+    """The VSIX and SDK readers see these links outside a Git checkout."""
+    wiki = (root / "docs/wiki").resolve()
+    prefix = f"{repository}/blob/{tag}/docs/wiki/"
+    for name in ("desktop/README.md", "sdks/python/README.md", "sdks/typescript/README.md"):
+        found = False
+        for number, link in guide_links(root / name):
+            if not (link.startswith(repository + "/blob/") and "/docs/wiki/" in link):
+                continue
+            location = f"{name}:{number}"
+            require(link.startswith(prefix), f"{location}: link the Wiki for {tag}, got {link}")
+            url, _, fragment = link[len(prefix):].partition("#")
+            page = (wiki / unquote(url.partition("?")[0])).resolve()
+            require(page.is_relative_to(wiki) and page.is_file() and page.suffix == ".md",
+                    f"{location}: missing Wiki page {link}")
+            require(not fragment or unquote(fragment) in guide_anchors(page),
+                    f"{location}: missing Wiki heading {link}")
+            found = True
+        require(found, f"{name}: expected a packaged guide link under {prefix}")
+
+
 def metadata(root: Path, tag: str) -> tuple[str, str]:
     try:
         import tomllib
@@ -98,6 +121,11 @@ def metadata(root: Path, tag: str) -> tuple[str, str]:
     pin = (root / "third_party/codex/REVISION").read_text(encoding="ascii").strip()
     require(bool(re.fullmatch("[0-9a-f]{40}", pin)), "Expected a pinned 40-digit compatibility client revision")
     notes = changelog(tag, (root / "CHANGELOG.md").read_text(encoding="utf-8"))
+    # Standalone installs must carry their own copy even outside the source tree.
+    license_text = (root / "LICENSE").read_text(encoding="utf-8")
+    for name in ("desktop/LICENSE", "sdks/python/LICENSE", "sdks/typescript/LICENSE"):
+        require((root / name).read_text(encoding="utf-8") == license_text, f"{name} differs from LICENSE")
+    check_package_guides(root, workspace["package"]["repository"], tag)
     return pin, notes
 
 

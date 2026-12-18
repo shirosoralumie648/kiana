@@ -508,6 +508,8 @@ JSONL 协议交换初始化、输入、事件、权限请求和结果。它们�
 认证、策略或沙箱。使用前请安装兼容版本的 Kiana CLI、配置可用的模型渠道和凭据，并确保 SDK
 能找到 `kiana`。默认从 `PATH` 查找；各语言也支持在选项中指定可执行文件。
 
+v0.1.0 的三个 SDK 随[版本源码](https://github.com/shirosoralumie648/kiana/tree/v0.1.0)提供。本次发布没有向 crates.io、PyPI 或 npm 上传包。使用以下示例前，在 Kiana 源码根目录运行 `kiana --version`，确认命令行程序也报告 `0.1.0`。
+
 三种 SDK 的常用能力包括一次性提示、可复用会话、流式文本与事件、结构化输出、图像输入、宿主自定义
 工具回调、权限提示处理、取消与语义化错误。聚合回合结果可以携带文本、思考、命令输出、工具调用、
 权限事件、Work 事件和协议结果。具体类型名依语言而异，以下各节给出对应入口。
@@ -519,10 +521,13 @@ JSONL 协议交换初始化、输入、事件、权限请求和结果。它们�
 
 ### Rust SDK
 
-Rust crate 名称为 `kiana-sdk`，当前位于仓库 workspace，`Cargo.toml` 的 `publish = false` 表示尚未发布到
-crates.io。该 SDK 使用异步 API，需要 Tokio 运行时和 Rust 1.97 或更新版本。仓库内使用时，将 crate 加入
-workspace 并按本地路径依赖。入口包括 `KianaClient`、`KianaSession`、`KianaOptions`、`Query`、
-`TurnSummary` 和 `SdkError`。
+Rust SDK 使用 Tokio 运行时，要求 Rust 1.97 或更新版本。保留完整的 Kiana 源码目录。若应用与 `kiana` 是同级目录，在应用的 `Cargo.toml` 中加入以下依赖。已有 `[dependencies]` 时只添加其中的两行。
+
+```toml
+[dependencies]
+kiana-sdk = { path = "../kiana/crates/kiana-sdk" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
 
 ```rust
 use kiana_sdk::{KianaClient, KianaOptions, ResultObjectExt};
@@ -544,10 +549,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Python SDK
 
-Python 包名为 `kiana-sdk`，要求 Python 3.10 或更新版本，运行时只使用标准库。仓库源码可从仓库根目录安装：
+Python 包名为 `kiana-sdk`，要求 Python 3.10 或更新版本，运行时只使用标准库。构建时由 pip 安装 `setuptools>=77.0.3`。先激活应用的虚拟环境，再在 Kiana 源码根目录运行下面两条命令。第二条只读已安装的版本，无需模型凭据。
 
 ```bash
 python -m pip install ./sdks/python
+python -c "from importlib.metadata import version; print(version('kiana-sdk'))"
 ```
 
 ```python
@@ -566,11 +572,22 @@ print(result.session_id, answer.text)
 
 ### TypeScript SDK
 
-npm 包名为 `@kiana/sdk`，要求 Node.js 22 或更新版本，且无运行时依赖。仓库源码可从仓库根目录安装：
+`@kiana/sdk` 要求 Node.js 22 或更新版本，没有第三方运行时依赖。从 Kiana 源码根目录开始，先按锁文件安装构建工具，再打包。`npm pack` 会自动运行 `prepack`，生成 JavaScript 和类型声明。
 
 ```bash
-npm install ./sdks/typescript
+cd sdks/typescript
+npm ci
+npm pack
 ```
+
+切换到调用方项目目录，把下面的路径换成上一步生成的文件。第二条命令应输出 `function`，无需模型凭据。如果直接安装未经构建的源码目录，Node.js 导入时可能找不到 `dist/index.js`。
+
+```bash
+npm install /path/to/kiana/sdks/typescript/kiana-sdk-0.1.0.tgz
+node --input-type=module -e 'import { KianaClient } from "@kiana/sdk"; console.log(typeof KianaClient.prompt)'
+```
+
+下面的示例使用 ES 模块。TypeScript 项目需要匹配 Node.js 版本的 `@types/node` 开发依赖。如果 `tsconfig.json` 限制了 `types`，请在列表中加入 `node`。本例已用 TypeScript 6、Node.js 22 类型声明和 `NodeNext` 模块模式检查。
 
 ```ts
 import { assertResultOk, KianaClient } from "@kiana/sdk";

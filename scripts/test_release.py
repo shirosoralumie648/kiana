@@ -63,6 +63,32 @@ class MetadataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cargo.toml version"):
             release.metadata(ROOT, "v9876.0.0")
 
+    def test_packaged_guides_resolve_against_the_exact_release(self):
+        repo = "https://github.com/" + REPO
+        tag = TAG + "-rc.1"
+        base = f"{repo}/blob/{tag}/docs/wiki/"
+        guide = f"[SDK]({base}guide.md#example-sdk)"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs/wiki").mkdir(parents=True)
+            (root / "docs/outside.md").write_text("# Example SDK\n")
+            (root / "docs/wiki/guide.md").write_text("# Example SDK\n")
+            for folder in ("desktop", "sdks/typescript", "sdks/python"):
+                (root / folder).mkdir(parents=True)
+                (root / folder / "README.md").write_text(guide)
+            release.check_package_guides(root, repo, tag)
+            for broken, reason in (
+                (guide.replace(tag, "main"), "link the Wiki"),
+                (guide.replace(tag, TAG), "link the Wiki"),
+                (guide.replace("guide.md", "other.md"), "missing Wiki page"),
+                (guide.replace("guide.md", "%2e%2e/outside.md"), "missing Wiki page"),
+                (guide.replace("example-sdk", "missing"), "missing Wiki heading"),
+                (f"`{guide}`", "expected a packaged guide"),
+            ):
+                (root / "sdks/python/README.md").write_text(broken)
+                with self.subTest(link=broken), self.assertRaisesRegex(ValueError, reason):
+                    release.check_package_guides(root, repo, tag)
+
     def test_prerelease_needs_its_own_notes_but_not_a_final_release(self):
         candidate = TAG + "-rc.2"
         source = "## [v0.1.0-rc.2]\n\nCandidate only\n"

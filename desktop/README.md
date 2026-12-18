@@ -15,4 +15,4 @@
 
 在命令面板中运行 **Kiana: 打开 Agent**，或运行 **Kiana: 打开 Work（个人 PM）**。Explorer 的「更多操作」菜单也提供这两个命令。个人工作台在受信任的空窗口中也能启动。Agent 和项目 Work 需要打开项目目录。命令面板里的 **Kiana: 打开项目 Work** 可恢复单个项目会话。
 
-安装、设置、远程主机和兼容客户端的详细说明见[VS Code 与 IDE 使用文档](https://github.com/shirosoralumie648/kiana/blob/main/docs/wiki/user/ide.md)。
+安装、设置、远程主机和兼容客户端的详细说明见[VS Code 与 IDE 使用文档](https://github.com/shirosoralumie648/kiana/blob/v0.1.0/docs/wiki/user/ide.md)。

@@ -934,7 +934,7 @@ def _guide_lines(path: Path) -> Iterator[tuple[int, str]]:
             yield number, line
 
 
-def _guide_anchors(path: Path) -> set[str]:
+def guide_anchors(path: Path) -> set[str]:
     """Support the ATX headings and explicit HTML anchors used by the Wiki."""
     anchors: set[str] = set()
     for _, line in _guide_lines(path):
@@ -953,30 +953,39 @@ def _guide_anchors(path: Path) -> set[str]:
     return anchors
 
 
+def guide_links(path: Path) -> Iterator[tuple[int, str]]:
+    """Yield Markdown destinations outside fenced examples and inline code."""
+    for number, line in _guide_lines(path):
+        for target in re.findall(r"\]\(([^\s)]+)", re.sub(r"`[^`]*`", "", line)):
+            yield number, target
+
+
 def _guide_link_errors(root: Path) -> Iterator[str]:
     """Check local Markdown links in user entry points and the Wiki, entirely offline."""
     pages = sorted((root / "docs/wiki").rglob("*.md"))
-    pages.extend(root / name for name in ("README.md", "CHANGELOG.md", "CLAUDE.md", "SECURITY.md", "desktop/README.md"))
+    pages.extend(root / name for name in (
+        "README.md", "CHANGELOG.md", "CLAUDE.md", "SECURITY.md",
+        "desktop/README.md", "sdks/python/README.md", "sdks/typescript/README.md",
+    ))
     anchors: dict[Path, set[str]] = {}
     root_dir = root.resolve()
     for path in pages:
         if not path.is_file():
             continue
-        for number, line in _guide_lines(path):
-            for target in re.findall(r"\]\(([^\s)]+)", re.sub(r"`[^`]*`", "", line)):
-                if target.startswith("/") or ":" in target:
-                    continue
-                url, _, fragment = target.partition("#")
-                filename = unquote(url.partition("?")[0])
-                linked = ((path.parent / filename) if filename else path).resolve()
-                location = f"{path.relative_to(root)}:{number}"
-                if not linked.is_relative_to(root_dir) or not linked.exists():
-                    yield f"{location}: missing local link {target}"
-                elif fragment and linked.suffix.lower() == ".md" and linked.is_file():
-                    if linked not in anchors:
-                        anchors[linked] = _guide_anchors(linked)
-                    if unquote(fragment) not in anchors[linked]:
-                        yield f"{location}: missing local heading {target}"
+        for number, target in guide_links(path):
+            if target.startswith("/") or ":" in target:
+                continue
+            url, _, fragment = target.partition("#")
+            filename = unquote(url.partition("?")[0])
+            linked = ((path.parent / filename) if filename else path).resolve()
+            location = f"{path.relative_to(root)}:{number}"
+            if not linked.is_relative_to(root_dir) or not linked.exists():
+                yield f"{location}: missing local link {target}"
+            elif fragment and linked.suffix.lower() == ".md" and linked.is_file():
+                if linked not in anchors:
+                    anchors[linked] = guide_anchors(linked)
+                if unquote(fragment) not in anchors[linked]:
+                    yield f"{location}: missing local heading {target}"
 
 
 def check_docs(root: Path) -> list[str]:

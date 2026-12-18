@@ -34,13 +34,11 @@ stdout 仅承载协议，stderr 与滚动文件诊断均脱敏，token 不进入
 
 ## 安装与更新验证
 
-安装脚本要求目标平台归档在 `SHA256SUMS` 中有条目，并在解包前验证 SHA256。
-原生更新沿用同一强校验契约。缺失清单、缺少条目或摘要不一致时中止，旧版本仍可使用。
-安装将新版本先暂存到版本化目录，校验完成后切换 `current`，失败时保留或恢复旧入口。
+**v0.1.0 提供 GitHub 构建证明和 SHA256 校验。** 下载后、执行前，请按[核对发布来源](docs/wiki/user/getting-started.md#核对发布来源)验证脚本或压缩包的仓库、工作流和标签。SHA256 可确认文件与清单一致，无法单独确认发布者身份。本版未做 Apple Developer ID 公证或 Windows Authenticode 签名。
 
-安装与更新会验证发布清单签名和归档摘要。macOS 与 Windows 的平台签名由发布工作流按配置执行。
-SHA256 只能证明文件与清单一致，不能单独证明发布者身份。当前受支持的发布验证范围见
-[发布、版本与兼容性](docs/wiki/13-release-and-compatibility.md)。
+- 安装脚本在解包前核对 `SHA256SUMS`。清单或目标条目缺失、摘要不一致时中止。新版本先写入暂存目录，验证后切换 `current`。
+- 对提供 Ed25519 签名的发行版，设置 `KIANA_RELEASE_PUBLIC_KEY` 后，安装脚本还会核验 `manifest.json.sig` 和签名清单中的归档摘要。公钥应通过独立可信渠道取得。
+- `kiana update --self` 要求受信任的更新密钥和有效签名。v0.1.0 没有提供这套签名，请通过[发布页或安装脚本](docs/wiki/user/getting-started.md#1-安装)更新。签名配置见[发布、版本与兼容性](docs/wiki/13-release-and-compatibility.md#构建证明签名和自更新)。
 
 ## 漏洞报告与协调披露
 

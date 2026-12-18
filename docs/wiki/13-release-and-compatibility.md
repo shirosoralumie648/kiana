@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 版本来源、发布门禁、发行工件、协议兼容和升级责任 |
 | 负责维护者 | 发布负责人协调流程；CLI 与原生终端、Host、兼容客户端、VS Code 扩展和 SDK 维护者分别维护自己的版本及工件 |
-| 最后核对 | 2026-12-18 |
+| 最后核对 | 2026-12-19 |
 | 权威性 | 当前发布行为以 `.github/workflows/release.yml`、门禁工作流、安装脚本和版本检查器为准；本页说明责任与兼容边界 |
 
 ## 本版交付范围
@@ -41,7 +41,9 @@
 
 以根 `Cargo.toml` 的 `workspace.package.version` 为程序版本。所有成员必须以相同版本出现在 `Cargo.lock`。同步修改 `desktop/package.json`、`sdks/python/pyproject.toml`、`sdks/typescript/package.json` 和 TypeScript 锁文件的两处根版本。包版本和协议协商版本分别演进。
 
-[`release.py`](../../scripts/release.py) 以 `v主版本.次版本.补丁` 为标签，允许 `-rc.1` 等预发行后缀。后缀只进入标签、归档名和版本摘要。扩展与 CLI 继续报告三段式包版本。根 `CHANGELOG.md` 需要唯一、非空、与完整标签对应的二级标题。发布只提取这一节，避免把开发记录或旧版本说明带进压缩包。
+VS Code 与 Python、TypeScript SDK 的 README 会随包分发。更新 `desktop/README.md`、`sdks/python/README.md` 和 `sdks/typescript/README.md` 时，把 Wiki 链接固定到将要发布的完整标签，包括预发行后缀。版本检查会在本地核对标签、目标页面和小节标题，并确认上述三个包内的 `LICENSE` 与根目录一致。
+
+[`release.py`](../../scripts/release.py) 以 `v主版本.次版本.补丁` 为标签，允许 `-rc.1` 等预发行后缀。后缀用于标签、归档名、文档链接和版本摘要。扩展与 CLI 继续报告三段式包版本。根 `CHANGELOG.md` 需要唯一、非空、与完整标签对应的二级标题。发布只提取这一节，避免把开发记录或旧版本说明带进压缩包。
 
 ## 当前发布流程
 

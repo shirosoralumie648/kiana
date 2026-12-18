@@ -4,7 +4,7 @@
 | --- | --- |
 | 页面范围 | 扩展 API 与运行时、MCP、受限 Codemode、LSP、headless 协议和各语言 SDK |
 | 负责维护者 | 扩展契约由 `kiana-ext-api` 维护者负责；扩展运行时、MCP、LSP 和 SDK 分别由 `kiana-extensions`、`kiana-mcp`、`kiana-lsp`、`kiana-sdk` 与 `sdks/` 维护者负责 |
-| 最后核对 | 2026-12-13 |
+| 最后核对 | 2026-12-19，复核三语言 SDK 的源码安装与导入 |
 | 权威性 | 类型与行为以 crate 源码、`protocol/` schema、SDK 源码和 CI 契约为准；本页说明模块边界与调用路径 |
 
 ## 接口分层
@@ -68,6 +68,8 @@ LSP 配置指定命令、参数、环境、文件匹配规则、项目根标记�
 | Rust | `crates/kiana-sdk/` | 本地 workspace crate；客户端、会话、回调、结果类型和内存测试传输 |
 | Python | `sdks/python/` | Python 3.10+，标准库实现；`pyproject.toml` 定义发行包元数据 |
 | TypeScript | `sdks/typescript/` | Node.js 22+，零运行时依赖；`package-lock.json` 锁定包版本和开发依赖 |
+
+从标签源码接入项目时，按[三语言 SDK 安装和示例](user/headless.md#三语言-sdk)操作。TypeScript 的 `npm pack` 会编译源码，CI 会在新项目里从生成的压缩包导入客户端。
 
 三个 SDK 共用协议能力，但语言包装、取消方式和错误类型不完全相同。新增字段或事件时，先在 `kiana-protocol` 更新协议和 schema，再更新所有 SDK 的解码、语义错误与测试夹具。结果终态、退出码、权限拒绝、取消和超时必须保持可区分。
 

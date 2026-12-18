@@ -344,6 +344,23 @@ jobs:
       - name: Build and test the TypeScript SDK
         working-directory: sdks/typescript
         run: npm ci && npm run build && npm test
+      - name: Verify the TypeScript SDK from a clean consumer project
+        working-directory: sdks/typescript
+        run: |
+          set -euo pipefail
+          project=$(mktemp -d "$RUNNER_TEMP/sdk.XXXXXXXX")
+          npm pack --pack-destination "$project"
+          cd "$project"
+          printf '%s\n' '{"private":true,"type":"module"}' > package.json
+          npm install --offline --ignore-scripts --no-audit --no-fund ./kiana-sdk-*.tgz
+          cmp "$GITHUB_WORKSPACE/LICENSE" node_modules/@kiana/sdk/LICENSE
+          test -s node_modules/@kiana/sdk/dist/index.d.ts
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { KianaClient, assertResultOk } from "@kiana/sdk";
+          assert.equal(typeof KianaClient.prompt, "function");
+          assert.equal(typeof assertResultOk, "function");
+          JS
       # Exercise the lowest supported SDK version independently of the release tooling.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
